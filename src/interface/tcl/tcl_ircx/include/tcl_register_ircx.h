@@ -27,6 +27,10 @@ int registerCmdRCX()
   // rcx
   registerTclCmd(TclInitRCX, "init_rcx");
   registerTclCmd(TclRunRCX, "run_rcx");
+  registerTclCmd(TclUseFS, "use_fs");
+  registerTclCmd(TclSetFS, "set_fs");
+  registerTclCmd(TclCaptabGen, "captab_gen");
+  registerTclCmd(TclFSFRW, "fs_frw");
   registerTclCmd(TclDestroyRCX, "destroy_rcx");
   // aux
   registerTclCmd(TclCompareSpef, "compare_spef");

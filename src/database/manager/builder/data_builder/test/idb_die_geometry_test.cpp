@@ -29,6 +29,21 @@ void requireRect(idb::IdbRect* rect, int32_t lx, int32_t ly, int32_t ux, int32_t
   require(rect->get_low_x() == lx && rect->get_low_y() == ly && rect->get_high_x() == ux && rect->get_high_y() == uy, message);
 }
 
+void testPolygonArea()
+{
+  idb::IdbDie die;
+  die.add_point(10, 20);
+  die.add_point(10, 120);
+  die.add_point(60, 120);
+  die.add_point(60, 20);
+  require(die.get_area() == 5000, "four point rectangle must close");
+  die.add_point(60, 10);
+  die.add_point(10, 10);
+  require(die.get_area() == 5500, "adding points must invalidate the cached area");
+  die.add_point(10, 20);
+  require(die.get_area() == 5500, "closing the ring twice must not change the area");
+}
+
 void testCoreDoesNotAliasDieBoundingBox()
 {
   idb::IdbLayout layout;
@@ -97,6 +112,7 @@ void testArchiveWithoutDiePointsUsesSerializedGeometry()
 int main()
 {
   try {
+    testPolygonArea();
     testCoreDoesNotAliasDieBoundingBox();
     testArchiveUsesDiePointsAsCanonicalGeometry();
     testArchiveWithoutDiePointsUsesSerializedGeometry();

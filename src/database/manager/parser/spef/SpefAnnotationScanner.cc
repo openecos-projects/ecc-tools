@@ -1,11 +1,11 @@
 #include "SpefAnnotationScanner.hh"
 
 #include <cctype>
-#include <fstream>
 #include <optional>
 #include <string_view>
 #include <utility>
 
+#include "GzipStream.h"
 #include "SpefText.hh"
 #include "utility/logger/Logger.hpp"
 
@@ -166,12 +166,12 @@ void applyResCapGeometry(ResCap& res_cap,
 
 }  // namespace
 
-void augmentAnnotations(Exchange& exchange)
+bool augmentAnnotations(Exchange& exchange)
 {
-  std::ifstream file(exchange.file_name);
+  ecc::BufferedGzipInput file(exchange.file_name);
   if (!file.is_open()) {
     ECCLOG.warn(ecc::Loc::current(), "open SPEF annotation scan file failed: ", exchange.file_name);
-    return;
+    return false;
   }
 
   AnnotationSection section = AnnotationSection::kNone;
@@ -193,7 +193,8 @@ void augmentAnnotations(Exchange& exchange)
   };
 
   std::string line_storage;
-  while (std::getline(file, line_storage)) {
+  bool ok;
+  while (file.getline(line_storage, ok)) {
     std::string_view line(line_storage);
     std::string_view normalized = text::trimView(line);
     if (text::startsWith(normalized, "//")) {
@@ -284,6 +285,11 @@ void augmentAnnotations(Exchange& exchange)
       ++induc_idx;
     }
   }
+  if (!file.finish() || !ok) {
+    ECCLOG.warn(ecc::Loc::current(), "Failed to read SPEF annotations: ", exchange.file_name);
+    return false;
+  }
+  return true;
 }
 
 }  // namespace spef

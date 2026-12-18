@@ -1003,6 +1003,7 @@ bool RTInterface::runRT()
   if (completed && start <= kTrackAssign && stop >= kTrackAssign) {
     TARouter::initInst();
     RTTR.route();
+    RTDM.getDatabase().get_summary().ta_measured = true;
     TARouter::destroyInst();
     RTUTIL.releaseMemory("TARouter");
     save(CheckpointStage::kTA);
@@ -1036,6 +1037,7 @@ bool RTInterface::runRT()
     RTUTIL.releaseMemory("SpacingOptimizer");
     ViolationReporter::initInst();
     RTVR.report();
+    RTDM.getDatabase().get_summary().vr_measured = true;
     ViolationReporter::destroyInst();
   }
 
@@ -2597,6 +2599,14 @@ void RTInterface::outputSummary()
 
   Summary& rt_summary = RTDM.getDatabase().get_summary();
 
+  top_rt_summary = {};
+  top_rt_summary.dr_connectivity_checked = rt_summary.dr_connectivity_checked;
+  top_rt_summary.committed_dr_iter = rt_summary.committed_dr_iter;
+  top_rt_summary.sa_measured = rt_summary.sa_measured;
+  top_rt_summary.la_measured = rt_summary.la_measured;
+  top_rt_summary.pr_measured = rt_summary.pr_measured;
+  top_rt_summary.ta_measured = rt_summary.ta_measured;
+  top_rt_summary.vr_measured = rt_summary.vr_measured;
   // pa_summary
   {
     for (auto& [iter, pa_summary] : rt_summary.iter_pa_summary_map) {

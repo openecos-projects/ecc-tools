@@ -24,6 +24,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 namespace vcd {
@@ -180,6 +181,8 @@ class VcdFileParser
   }
 
   const std::vector<std::string>& get_window_signal_name_list() const { return _window.signal_name_list; }
+  double beginTimeNs() const { return static_cast<double>(_start_time) * _time_resolution * _time_unit_scale; }
+  double endTimeNs() const { return static_cast<double>(_end_time) * _time_resolution * _time_unit_scale; }
 
  private:
   // 窗口模式的全部状态：openWindow() 装配，advanceWindow() 推进，flushWindow() 结算。
@@ -190,7 +193,6 @@ class VcdFileParser
     double length_ns = 0.0;
     int64_t length_ticks = 1;
     int64_t begin = 0;
-    int64_t end = 0;
     std::size_t index = 0;
     std::vector<SignalState*> signal_list;
     std::vector<std::string> signal_name_list;
@@ -361,7 +363,10 @@ class VcdFileParser
 
   void parseTime(std::string& token)
   {
-    int64_t time = getInteger64(token.substr(1));
+    const int64_t time = getInteger64(token.substr(1));
+    if (_window.is_active && (time < 0 || (_has_time && time < _current_time))) {
+      throw std::invalid_argument("VCD window timestamps must be nonnegative and nondecreasing");
+    }
     if (!_has_time) {
       _start_time = time;
       _has_time = true;
@@ -456,10 +461,17 @@ class VcdFileParser
 
   void startWindow()
   {
-    double tick_to_ns = _time_resolution * _time_unit_scale;
-    _window.length_ticks = std::max<int64_t>(static_cast<int64_t>(std::llround(_window.length_ns / tick_to_ns)), 1);
+    const double ticks = _window.length_ns / (_time_resolution * _time_unit_scale);
+    const double rounded = std::round(ticks);
+    constexpr double max_exact_ticks = static_cast<double>(int64_t{1} << std::numeric_limits<double>::digits);
+    if (!std::isfinite(ticks) || rounded >= max_exact_ticks) {
+      throw std::invalid_argument("window_ns exceeds the exact VCD tick range");
+    }
+    if (rounded < 1 || std::abs(ticks - rounded) > 4 * std::numeric_limits<double>::epsilon() * rounded) {
+      throw std::invalid_argument("window_ns must be a positive whole number of VCD ticks");
+    }
+    _window.length_ticks = static_cast<int64_t>(rounded);
     _window.begin = _start_time;
-    _window.end = _start_time + _window.length_ticks;
   }
 
   void buildWindowSignalList()
@@ -473,10 +485,9 @@ class VcdFileParser
   // 窗口是左闭右开 [k * length, (k + 1) * length)：正好落在边界上的事件归右窗，
   // 也就是"第 k 个时钟沿之后那一个周期"。采样点 t 覆盖 [t, t + cycle)，
   // 边界事件算在采样点自己的周期里。
-  bool isWindowComplete() const { return _current_time >= _window.end; }
+  bool isWindowComplete() const { return _current_time >= _window.begin && _current_time - _window.begin >= _window.length_ticks; }
 
-  // 文件末尾不足一窗的余量也要吐出去；正好停在边界上时最后那个时间点的翻转会
-  // 落进一个零长窗口，引擎侧按截断窗跳过（文档里说明的行为）。
+  // Only a nonempty remainder at the end of the file produces a partial window.
   bool hasPendingWindow() const { return _window.begin < _end_time; }
 
   // 结算 [max(_last_time, 窗口左边界), to_time) 这段高电平；左边界之前已在上一窗结算。
@@ -518,20 +529,19 @@ class VcdFileParser
   void flushWindow(VcdWindowSignalActivity& window_activity)
   {
     double tick_to_ns = _time_resolution * _time_unit_scale;
-    int64_t window_end = std::min(_window.end, _end_time);
+    const bool complete = isWindowComplete();
+    const int64_t window_end = complete ? _window.begin + _window.length_ticks : _end_time;
     double window_duration = static_cast<double>(window_end - _window.begin) * tick_to_ns;
-    window_activity.set_window(_window.index, static_cast<double>(_window.begin) * tick_to_ns,
-                               static_cast<double>(window_end) * tick_to_ns);
+    const double begin_ns = static_cast<double>(_window.begin) * tick_to_ns;
+    const double end_ns = static_cast<double>(window_end) * tick_to_ns;
+    if (!std::isfinite(end_ns) || end_ns <= begin_ns) {
+      throw std::invalid_argument("VCD window bounds cannot be represented as distinct finite times in ns");
+    }
+    window_activity.set_window(_window.index, begin_ns, end_ns, complete);
     for (std::size_t signal_index = 0; signal_index < _window.signal_list.size(); signal_index++) {
       settleSignalWindow(*_window.signal_list[signal_index], signal_index, window_end, window_duration, window_activity);
     }
-    slideWindow();
-  }
-
-  void slideWindow()
-  {
-    _window.begin = _window.end;
-    _window.end += _window.length_ticks;
+    _window.begin = window_end;
     _window.index++;
   }
 
@@ -729,6 +739,8 @@ class VcdFileParser
     errno = 0;
     long long number = std::strtoll(value.c_str(), &end, 10);
     if (errno != 0 || end == value.c_str() || *end != '\0') {
+      if (_window.is_active)
+        throw std::invalid_argument("Invalid VCD window timestamp " + value);
       return 0;
     }
     return static_cast<int64_t>(number);
@@ -754,7 +766,11 @@ class VcdFileParser
 bool VcdReader::read(const std::string& file_path, const ActivityModelOptions& options)
 {
   VcdFileParser parser;
-  return parser.read(file_path, options, _signal_activity_map);
+  _signal_activity_map.clear();
+  const bool ok = parser.read(file_path, options, _signal_activity_map);
+  _begin_time_ns = parser.beginTimeNs();
+  _end_time_ns = parser.endTimeNs();
+  return ok;
 }
 
 class VcdWindowReader::Impl

@@ -23,6 +23,8 @@
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "IdbBlockages.h"
+#include "IdbHalo.h"
 #include "Logger.hpp"
 #include "Utility.hpp"
 #include "def_read.h"
@@ -88,9 +90,30 @@ bool testLegacyMacroConfig(const std::string& directory)
     passed = check(rejected == expected_rejection, "Macro config compatibility/validation failed for mode: " + mode) && passed;
     if (!expected_rejection) {
       passed = check(FPDM.getConfig().input_macro_path == directory + "/macro.tcl", "file_path must remain the macro placement source") && passed;
+      const auto& settings = FPDM.getConfig();
+      passed = check(!settings.macro_adaptive_halo_spacing && !settings.macro_dynamic_halo && !settings.macro_sole_layer_blockage
+                         && !settings.macro_placement_halo_explicit && settings.macro_spacing_micron == -1 && settings.macro_route_bottom_layer.empty()
+                         && settings.macro_route_top_layer.empty(),
+                     "Legacy macro config must leave automatic halo and routing settings disabled")
+               && passed;
     }
   }
-  return passed;
+  config = makeTestConfig();
+  config["macro_placer"].update({{"adaptive_halo_spacing", true},
+                                 {"dynamic_halo", true},
+                                 {"sole_layer_blockage", true},
+                                 {"macro_placement_halo_explicit", true},
+                                 {"spacing_micron", 19.6},
+                                 {"route_bottom_layer", "MET2"},
+                                 {"route_top_layer", "MET5"}});
+  std::ofstream(path) << config.dump();
+  FPI.wrapConfig(config_map);
+  const auto& settings = FPDM.getConfig();
+  return check(settings.macro_adaptive_halo_spacing && settings.macro_dynamic_halo && settings.macro_sole_layer_blockage
+                   && settings.macro_placement_halo_explicit && settings.macro_spacing_micron == 19.6 && settings.macro_route_bottom_layer == "MET2"
+                   && settings.macro_route_top_layer == "MET5",
+               "Optional macro config fields did not load")
+         && passed;
 }
 
 bool testRemovedRingConfig(const std::string& directory)
@@ -158,6 +181,120 @@ bool testIOCellSupplyNets(const std::string& directory)
   }
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
+
+bool testMacroPlacementRoundTrip(const std::string& directory)
+{
+  const std::string lef_path = directory + "/placement.lef";
+  const std::string def_path = directory + "/placement.def";
+  const std::string config_path = directory + "/placement.json";
+  const std::string tcl_path = directory + "/macro_location.tcl";
+  std::ofstream lef(lef_path);
+  lef << R"(VERSION 5.8 ;
+UNITS DATABASE MICRONS 1000 ; END UNITS
+MANUFACTURINGGRID 0.005 ;
+LAYER wireA
+  TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.2 ; WIDTH 0.1 ; SPACING 0.1 ;
+END wireA
+LAYER contact
+  TYPE CUT ; SPACING 0.1 ;
+END contact
+LAYER wireB
+  TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.2 ; WIDTH 0.1 ; SPACING 0.1 ;
+END wireB
+SITE SITE
+  CLASS CORE ; SIZE 1 BY 1 ;
+END SITE
+MACRO memory
+  CLASS BLOCK ; SIZE 40 BY 34 ; SYMMETRY X Y ;
+)";
+  for (int idx = 0; idx < 80; ++idx) {
+    double start = 4 + idx * 0.4;
+    lef << "  PIN data" << idx << " DIRECTION INPUT ; USE SIGNAL ; PORT LAYER wireB ; RECT " << start << " 0 " << start + 0.1 << " 0.2 ; END END data" << idx
+        << "\n";
+  }
+  lef << "  OBS LAYER wireA ; RECT 0 0 40 34 ; END\nEND memory\nEND LIBRARY\n";
+  lef.close();
+  std::ofstream def(def_path);
+  def << R"(VERSION 5.8 ;
+DESIGN placement ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 300000 300000 ) ;
+)";
+  for (int row = 0; row < 260; ++row) {
+    def << "ROW row" << row << " SITE 20000 " << 20000 + row * 1000 << " N DO 260 BY 1 STEP 1000 0 ;\n";
+  }
+  def << R"(COMPONENTS 2 ;
+- lower memory + UNPLACED ;
+- upper memory + FIXED ( 210000 210000 ) N ;
+END COMPONENTS
+END DESIGN
+)";
+  def.close();
+  if (!check(dmInst->readLef(std::vector<std::string>{lef_path}) && dmInst->readDef(def_path), "Read placement fixture")) {
+    return false;
+  }
+  auto config = makeTestConfig();
+  config["ifp"]["temp_directory_path"] = "placement";
+  config["macro_placer"].update({{"file_path", ""}, {"adaptive_halo_spacing", true}, {"route_bottom_layer", "wireA"}, {"route_top_layer", "wireB"}});
+  config["die_builder"]["die_size"] = {{"width_micron", 300.0}, {"height_micron", 300.0}};
+  for (auto& margin : config["die_builder"]["margin"]) {
+    margin = 20.0;
+  }
+  config["io_placer"]["io_pin"]["io_layer_list"] = {"wireA", "wireB"};
+  config["phy_placer"]["well_tap"]["cell_name"] = "";
+  config["phy_placer"]["side_endcap"] = {{"left_cell_name", ""}, {"right_cell_name", ""}};
+  config["phy_placer"]["edge_endcap"] = nlohmann::json::object();
+  config["phy_placer"]["boundary_tap"] = {{"rule_micron", 0.0}};
+  std::ofstream(config_path) << config.dump();
+  FPDM.getDatabase().get_new_track_list().emplace_back();
+  FPI.initFP({{"-config", config_path}});
+  bool passed = check(FPDM.getDatabase().get_new_track_list().empty(), "Discard generated tracks from the previous floorplan");
+  FPI.runMacroPlacement();
+  auto* design = dmInst->get_idb_design();
+  passed = check(dmInst->saveMacroTCL(tcl_path), "Save macro placement") && passed;
+  std::ifstream tcl(tcl_path);
+  for (auto* instance : design->get_instance_list()->get_instance_list()) {
+    auto* point = instance->get_coordinate();
+    passed = check(instance->is_fixed() && point->get_x() % 5 == 0 && point->get_y() % 5 == 0 && point->get_x() >= 20000 && point->get_x() <= 240000
+                       && point->get_y() >= 20000 && point->get_y() <= 246000,
+                   "Immediate FIXED commit on the manufacturing grid")
+             && passed;
+    std::string command, name, orient, status;
+    double horizontal = 0, vertical = 0;
+    tcl >> command >> name >> horizontal >> vertical >> orient;
+    std::getline(tcl >> std::ws, status);
+    passed
+        = check(command == "placeInstance" && name == instance->get_name() && std::llround(horizontal * 1000) == point->get_x()
+                    && std::llround(vertical * 1000) == point->get_y() && !orient.empty() && status == "setInstancePlacementStatus -status fixed -name " + name,
+                "TCL placement and fixed status")
+          && passed;
+  }
+  FPI.destroyFP();
+  config["macro_placer"].update({{"file_path", tcl_path}, {"dynamic_halo", true}, {"sole_layer_blockage", true}});
+  std::ofstream(config_path) << config.dump();
+  FPI.initFP({{"-config", config_path}});
+  FPI.runFP();
+  FPI.destroyFP();
+  DataManager::initInst();
+  for (auto* instance : design->get_instance_list()->get_instance_list()) {
+    auto* halo = instance->get_halo();
+    passed = check(instance->is_fixed() && halo && halo->get_extend_bottom() != halo->get_extend_top(), "Asymmetric macro halo after TCL import") && passed;
+  }
+  const auto blockages = design->get_blockage_list()->get_blockage_list();
+  passed = check(blockages.size() == 2, "One sole-layer blockage per macro") && passed;
+  for (auto* blockage : blockages) {
+    auto* route = dynamic_cast<idb::IdbRoutingBlockage*>(blockage);
+    passed = check(route && route->is_except_pgnet() && route->get_layer_name() == "wireB", "Unexpected sole-layer blockage") && passed;
+  }
+  const std::string output = directory + "/placement_out.def";
+  passed = check(idb::DefWrite(dmInst->get_idb_def_service()).writeDb(output.c_str()), "Write placed DEF") && passed;
+  std::ifstream stream(output);
+  const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+  passed = check(text.find("+ HALO") != std::string::npos && text.find("EXCEPTPGNET") != std::string::npos, "Missing DEF routing constraints") && passed;
+  dmInst->reset();
+  FPInterface::destroyInst();
   return passed;
 }
 
@@ -260,6 +397,14 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
   macro_master->set_type("BLOCK");
   macro_master->set_width(1000);
   macro_master->set_height(1000);
+  auto* clock = macro_master->add_term("CK");
+  clock->set_type(idb::IdbConnectType::kClock);
+  clock->set_direction(idb::IdbConnectDirection::kInput);
+  auto* signal = clock->add_port()->add_layer_shape();
+  signal->set_type_rect();
+  signal->set_layer(met1);
+  signal->add_rect(100, 100, 300, 200);
+  signal->add_rect(300, 200, 500, 300);
   {
     idb::IdbTerm* term = macro_master->add_term("VDD");
     term->set_type(idb::IdbConnectType::kPower);
@@ -316,6 +461,8 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
       inst.set_placement_updated(true);
     } else if (inst.get_name() == "u_macro") {
       inst.get_routing_halo_rect().set_rect(800, 800, 2200, 2200);
+      inst.get_placement_halo_rect().set_rect(900, 600, 2100, 2100);
+      db.get_macro_routing_blockage_list().push_back({"MET4", inst.get_bounding_rect(), true});
     }
   }
 
@@ -335,7 +482,25 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
            && passed;
 
   FPI.outputMacroRouteHalo();
+  FPI.outputMacroHalo();
+  FPI.outputMacroRoutingBlockages();
+  FPI.outputMacroRoutingBlockages();
+  const auto& imported = db.get_cell_master_map().at("MACRO_WITH_CUT_PIN");
+  passed = check(imported.get_block() && imported.get_sequential() && imported.get_signal_pin_count() == 1
+                     && imported.get_pin_directions().at("CK") == IOPinDirection::kInput && imported.get_signal_pin_shapes().size() == 2
+                     && imported.get_pin_centers_dbu().at("CK") == std::make_pair(300.0, 200.0) && imported.get_obs_only_shapes().empty()
+                     && imported.get_obstruction_shapes().size() == 2 && imported.get_pg_pin_shapes().size() == 1,
+                 "Signal geometry must remain separate from PG and OBS geometry")
+           && passed;
+  auto blockages = design->get_blockage_list()->get_blockage_list();
+  auto* route = blockages.size() == 1 ? dynamic_cast<idb::IdbRoutingBlockage*>(blockages.front()) : nullptr;
+  passed = check(route && route->get_layer() == met4 && route->is_except_pgnet() && route->get_rect_num() == 1,
+                 "Repeated macro export must produce one EXCEPTPGNET blockage")
+           && passed;
   idb::IdbInstance* idb_macro = design->get_instance_list()->find_instance("u_macro");
+  passed = check(idb_macro && idb_macro->get_halo() && idb_macro->get_halo()->get_extend_bottom() == 400 && idb_macro->get_halo()->get_extend_top() == 100,
+                 "Macro DEF output must use the asymmetric placement halo")
+           && passed;
   passed = check(idb_macro != nullptr && idb_macro->get_route_halo() != nullptr && idb_macro->get_route_halo()->get_layer_top() == met4,
                  "outputMacroRouteHalo must ignore higher-order CUT layers on macro pins and pick MET4")
            && passed;
@@ -978,6 +1143,7 @@ bool testIOCellRingCellsExport(const std::string& directory)
   const std::string capacity_path = directory + "/ring_cells/io_placer/io_capacity.rpt";
   std::ifstream cap2_stream(capacity_path);
   const std::string cap2_text((std::istreambuf_iterator<char>(cap2_stream)), std::istreambuf_iterator<char>());
+  cap2_stream.close();
   passed = check(cap2_text.find("right (DBU): line=180000 power=20000 signal=0 free=150000") != std::string::npos
                      && cap2_text.find("top (DBU): line=180000 power=20000 signal=0 free=150000") != std::string::npos
                      && cap2_text.find("left (DBU): line=180000 power=20000 signal=0 free=160000") != std::string::npos,
@@ -993,6 +1159,7 @@ bool testIOCellRingCellsExport(const std::string& directory)
   passed = run_pass(1) && passed;
   std::ifstream cap1_stream(capacity_path);
   const std::string cap1_text((std::istreambuf_iterator<char>(cap1_stream)), std::istreambuf_iterator<char>());
+  cap1_stream.close();
   idb::IdbInstance* poc0 = design->get_instance_list()->find_instance("IO_RING_PVDDPOC_0");
   passed = check(cap1_text.find("right (DBU): line=180000 power=20000 signal=0 free=150000") != std::string::npos
                      && cap1_text.find("top (DBU): line=180000 power=20000 signal=0 free=160000") != std::string::npos && poc0 != nullptr
@@ -1060,6 +1227,7 @@ int main(int argc, char* argv[])
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;
   passed = ifp::testIOCellRingCellsExport(directory) && passed;
   passed = ifp::testInstanceSyncAndRouteHaloAndTracks(directory) && passed;
+  passed = ifp::testMacroPlacementRoundTrip(directory) && passed;
   passed = ifp::testFailedRunCleanup() && passed;
   ifp::Utility::destroyInst();
   ifp::Logger::destroyInst();

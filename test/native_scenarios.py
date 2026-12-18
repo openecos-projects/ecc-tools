@@ -66,6 +66,31 @@ def antenna(manifest: dict[str, Any]) -> dict[str, Path]:
     return {"report": report_file}
 
 
+def filler_report(manifest: dict[str, Any]) -> dict[str, Path]:
+    manifest["pdk"]["lefs"] = [manifest["inputs"]["lef"]]
+    _setup(manifest)
+    _read_design(manifest)
+    before = _output(manifest, "before.json")
+    after = _output(manifest, "after.json")
+    _require(ecc_py.feature_tool(str(before), "filler"), "feature_tool")
+    _require(ecc_py.init_mj("", {"-temp_directory_path": str(_output(manifest, "mj"))}), "init_mj")
+    _require(ecc_py.insert_filler(), "insert_filler")
+    _require(ecc_py.destroy_mj(), "destroy_mj")
+    _require(ecc_py.feature_tool(str(after), "filler"), "feature_tool")
+    return {"before": before, "after": after}
+
+
+def utilization(manifest: dict[str, Any]) -> dict[str, Path]:
+    manifest["pdk"]["lefs"].append(manifest["inputs"]["lef"])
+    _setup(manifest)
+    _read_design(manifest)
+    output = _output(manifest, "summary.json")
+    _require(ecc_py.feature_summary(str(output)), "feature_summary")
+    written = _output(manifest, "area.def")
+    _require(ecc_py.def_save(str(written)), "def_save")
+    return {"summary": output, "def": written}
+
+
 def def_round_trip(manifest: dict[str, Any]) -> dict[str, Path]:
     _setup(manifest)
     _read_design(manifest)
@@ -916,10 +941,12 @@ def routing(manifest: dict[str, Any]) -> dict[str, Path]:
         _require(ecc_py.run_rt(), "run_rt")
     finally:
         ecc_py.destroy_rt()
+    summary = _output(manifest, "routing.step.json")
+    _require(ecc_py.feature_tool(str(summary), "routing"), "feature_tool")
     output = _output(manifest, "routing.def")
     _require(ecc_py.def_save(str(output)), "def_save")
     _require_file(output)
-    return {"def": output}
+    return {"def": output, "summary": summary}
 
 
 def drc(manifest: dict[str, Any]) -> dict[str, Path]:
@@ -989,11 +1016,11 @@ def power(manifest: dict[str, Any]) -> dict[str, Path]:
         "init_pw",
     )
     try:
-        _require(ecc_py.run_pw(), "run_pw")
+        power_dataset = ecc_py.run_pw(mode="average")
     finally:
         ecc_py.destroy_pw()
     report = output_dir / "power_reporter" / "power.rpt"
-    instance_power = output_dir / "power_reporter" / "instance_power.tsv"
+    instance_power = power_dataset.path
     for path in (report, instance_power):
         _require_file(path)
     return {"report": report, "instance_power": instance_power}
@@ -1107,6 +1134,8 @@ SCENARIOS = {
     "combined_io": combined_io,
     "cts": cts,
     "def_round_trip": def_round_trip,
+    "utilization": utilization,
+    "filler_report": filler_report,
     "def_verify": def_verify,
     "drc": drc,
     "floorplan": floorplan,

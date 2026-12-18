@@ -11,6 +11,7 @@ add_library(idm
     idm_design_pdn.cpp
     idm_design_blockage.cpp
     idm_layout.cpp
+    idm_placement.cpp
     idm_save.cpp
     # idm_pa.cpp
     idm_transform.cpp

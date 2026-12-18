@@ -767,6 +767,145 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     passed = check(all_vias_covered, "Post-pruning via enclosure adjustment must cover all remaining and newly added vias") && passed;
   }
 
+  // Sub-case 3: Flush core-boundary macro (body.ll_y == core.ll_y, zero interior
+  // perimeter channel) blocking M10/M2, with wide shallow bottom/top IO bars
+  // (16um wide x 1.5um deep) stepping up M10 -> T4 (6um wide vertical stripe)
+  // inside the empty IO-to-core margin [10000, 20000] / [100000, 110000].
+  {
+    initFixture(directory);
+    addLayer("T4", 25, Direction::kVertical);
+    auto& db3 = FPDM.getDatabase();
+    db3.set_micron_dbu(1000);
+    db3.set_manufacture_grid(5);
+    db3.get_die().set_rect(0, 0, 120000, 120000);
+    db3.get_core().set_rect(20000, 20000, 100000, 100000);
+    db3.get_routing_layer_list()[db3.get_routing_layer_name_to_idx_map()["M10"]].set_max_width(10000);
+    db3.get_routing_layer_list()[db3.get_routing_layer_name_to_idx_map()["M2"]].set_max_width(10000);
+    db3.get_routing_layer_list()[db3.get_routing_layer_name_to_idx_map()["T4"]].set_max_width(20000);
+
+    auto& cfg3 = FPDM.getConfig();
+    cfg3.pg_io_core_connect.enabled = true;
+    cfg3.pg_io_core_connect.nets = {"VDD_A", "VSS_B"};
+    cfg3.pg_io_core_connect.fail_on_unresolved = true;
+    auto add_stripe3 = [&](const std::string& layer, double width, double pitch, double offset) {
+      PGStripe s;
+      s.set_layer_name(layer);
+      s.set_width_micron(width);
+      s.set_pitch_micron(pitch);
+      s.set_offset_micron(offset);
+      cfg3.pg_stripe_list.push_back(s);
+    };
+    add_stripe3("M10", 1.0, 16.0, 0.5);
+    add_stripe3("M2", 1.0, 16.0, 0.5);
+    add_stripe3("T4", 6.0, 16.0, 0.5);
+    addConnect("M99", "M10");
+    addConnect("M10", "M2");
+    addConnect("M2", "T4");
+
+    auto add_flush_macro = [&](const std::string& name, int32_t llx, int32_t lly, int32_t urx, int32_t ury) {
+      Instance macro;
+      macro.set_name(name);
+      macro.set_macro(true);
+      macro.set_placed(true);
+      macro.set_coord(llx, lly);
+      macro.set_width(urx - llx);
+      macro.set_height(ury - lly);
+      macro.set_orient(PlacementOrientation::kN);
+      macro.set_bounding_rect(llx, lly, urx, ury);
+      macro.get_placement_halo_rect().set_rect(llx - 5000, lly - 5000, urx + 5000, ury + 5000);
+      macro.get_routing_halo_rect().set_rect(llx - 3000, lly - 3000, urx + 3000, ury + 3000);
+      CellMaster master;
+      master.set_name(name + "_master");
+      master.set_width(urx - llx);
+      master.set_height(ury - lly);
+      InstancePinShape obs_m10;
+      obs_m10.set_layer_name("M10");
+      obs_m10.set_rect(0, 0, urx - llx, ury - lly);
+      master.get_obstruction_shapes().push_back(obs_m10);
+      db3.get_cell_master_map()[master.get_name()] = master;
+      macro.set_master_name(master.get_name());
+      db3.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db3.get_instance_list().size());
+      db3.get_instance_list().push_back(macro);
+    };
+    add_flush_macro("flush_sram_bot", 20000, 20000, 100000, 45000);
+    add_flush_macro("flush_sram_top", 20000, 75000, 100000, 100000);
+
+    addLine("VDD_A", "M99", PGSegmentType::kFollowPin, 20000, 56000, 100000, 56000, 400);
+    addLine("VSS_B", "M99", PGSegmentType::kFollowPin, 20000, 62000, 100000, 62000, 400);
+
+    for (const auto& [mname, pname, ntype, top_side] :
+         {std::tuple{"flush_bot_vdd", "PWR", PGNetType::kPower, false}, std::tuple{"flush_top_vss", "GND", PGNetType::kGround, true}}) {
+      CellMaster pad;
+      pad.set_name(mname);
+      pad.set_width(24000);
+      pad.set_height(10000);
+      pad.set_pad(true);
+      pad.get_pg_pin_types()[pname] = ntype;
+      InstancePinShape bar;
+      bar.set_pin_name(pname);
+      bar.set_layer_name("M10");
+      bar.set_core_port(true);
+      // Shallow 1.5um normal depth x 20um tangential width (< 6um T4 width along normal, >= 6um along tangent).
+      bar.set_rect(2000, top_side ? 0 : 8500, 22000, top_side ? 1500 : 10000);
+      pad.get_pg_pin_shapes().push_back(bar);
+      db3.get_cell_master_map()[pad.get_name()] = pad;
+    }
+
+    auto add_tb_pad = [&](const std::string& name, const std::string& mname, const std::string& net, const std::string& pin, int32_t x, int32_t y) {
+      Instance inst;
+      inst.set_name(name);
+      inst.set_master_name(mname);
+      inst.set_coord(x, y);
+      inst.set_width(24000);
+      inst.set_height(10000);
+      inst.set_bounding_rect(x, y, x + 24000, y + 10000);
+      inst.set_orient(PlacementOrientation::kN);
+      inst.set_placed(true);
+      inst.set_io_cell_net_name(net);
+      inst.set_io_cell_pin_name(pin);
+      db3.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db3.get_instance_list().size());
+      db3.get_instance_list().push_back(inst);
+    };
+    add_tb_pad("pad_flush_bot_vdd", "flush_bot_vdd", "VDD_A", "PWR", 30000, 0);
+    add_tb_pad("pad_flush_top_vss", "flush_top_vss", "VSS_B", "GND", 38000, 110000);
+
+    FPI.resetPGViaAdjustment();
+    FPPG.generate();
+
+    std::ifstream rpt3(directory + "/io_core_connect.rpt");
+    const std::string text3{std::istreambuf_iterator<char>(rpt3), std::istreambuf_iterator<char>()};
+    passed = check(text3.find("Connected ports: 2\nUnresolved ports: 0\n") != std::string::npos,
+                   "Flush core-boundary macros must connect wide shallow IO pads via step-up onto T4")
+             && passed;
+    passed = check(text3.find("mode=step_up_extension") != std::string::npos && text3.find("segments=1") != std::string::npos,
+                   "Flush core-boundary macro connection must use single-layer T4 step_up_extension mode")
+             && passed;
+
+    bool no_m10_iowire = true;
+    bool has_bot_pin_via = false;
+    bool has_top_pin_via = false;
+    bool has_bot_t4_iowire = false;
+    bool has_top_t4_iowire = false;
+    for (const auto& seg : db3.get_pg_segment_list()) {
+      if (seg.get_type() == PGSegmentType::kIoWire && seg.get_layer_name() == "M10") {
+        no_m10_iowire = false;
+      }
+      if (seg.get_type() == PGSegmentType::kIoWire && seg.get_layer_name() == "T4") {
+        const int32_t y1 = std::min(seg.get_start_y(), seg.get_end_y());
+        const int32_t y2 = std::max(seg.get_start_y(), seg.get_end_y());
+        has_bot_t4_iowire |= seg.get_net_name() == "VDD_A" && y1 == 8500 && y2 == 20000;
+        has_top_t4_iowire |= seg.get_net_name() == "VSS_B" && y1 == 100000 && y2 == 111500;
+      }
+      if (seg.get_type() == PGSegmentType::kVia && seg.get_bottom_layer_name() == "M10" && seg.get_top_layer_name() == "T4") {
+        has_bot_pin_via |= seg.get_net_name() == "VDD_A" && seg.get_start_y() >= 8500 && seg.get_start_y() <= 10000;
+        has_top_pin_via |= seg.get_net_name() == "VSS_B" && seg.get_start_y() >= 110000 && seg.get_start_y() <= 111500;
+      }
+    }
+    passed = check(no_m10_iowire && has_bot_pin_via && has_top_pin_via && has_bot_t4_iowire && has_top_t4_iowire,
+                   "Step-up must punch M10->T4 stacked vias directly on IO pad pins and emit only single-layer T4 IOWIREs")
+             && passed;
+  }
+
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);

@@ -1,6 +1,5 @@
-"""Exercise missing/invalid EM rule semantics through file import and real solves."""
+"""Exercise missing/invalid/case-folded EM rule semantics through real solves and canonical outputs."""
 import csv
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,54 +13,60 @@ def main():
     with tempfile.TemporaryDirectory(prefix="iemir_em_rules_") as directory:
         root = Path(directory)
         write_inputs(root)
-        for name, em in (("missing", ""), ("zero", "EM 0"), ("negative", "EM -1"),
-                         ("nan", "EM nan"), ("infinite", "EM inf"), ("valid", "EM 1")):
-            (root / "tech.txt").write_text(f"METAL M1 {{ RESISTANCE 0.1 {em} }}\n")
+        cases = (
+            ("missing", "METAL M1 { RESISTANCE 0.1 }", 0, 4, 0),
+            ("zero", "METAL M1 { RESISTANCE 0.1 EM 0 }", 0, 0, 4),
+            ("negative", "METAL M1 { RESISTANCE 0.1 EM -1 }", 0, 0, 4),
+            ("nan", "METAL M1 { RESISTANCE 0.1 EM nan }", 0, 4, 0),
+            ("infinite", "METAL M1 { RESISTANCE 0.1 EM inf }", 0, 4, 0),
+            ("valid", "METAL M1 { RESISTANCE 0.1 EM 1 }", 4, 0, 0),
+            ("case_folded", "metal m1 { Resistance 0.1 em 1 }", 4, 0, 0),
+        )
+        for name, tech_text, exp_eval, exp_no_rule, exp_invalid in cases:
+            (root / "tech.txt").write_text(tech_text + "\n")
             script = root / "run.tcl"
             script.write_text(f'''tech_lef_init -path pads.lef
 def_init -path io.def
-init_emir -temp_directory_path {name} -instance_power_file_path power.tsv -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
+init_emir -temp_directory_path {name} -power power.tsv -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
 run_emir
 destroy_emir
 flow_exit
 ''')
-            full_env = {**os.environ, "ECC_EMIR_FULL_REPORTS": "1"}
-            result = subprocess.run([binary, "-script", str(script)], cwd=root, env=full_env,
+            result = subprocess.run([binary, "-script", str(script)], cwd=root,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     universal_newlines=True)
             assert result.returncode == 0, result.stdout + result.stderr
-            with (root / name / "emir_reporter/em_evaluation.csv").open() as stream:
-                rows = [row for row in csv.DictReader(stream) if row["status"] != "EXCLUDED"]
-            expected = "NO_RULE" if name in ("missing", "nan", "infinite") else "EVALUATED" if name == "valid" else "INVALID_LIMIT"
-            assert rows and all(row["status"] == expected for row in rows), (name, rows)
-            if expected != "EVALUATED":
-                assert all(row["ratio_percent"] == "N/A" and row["result"] != "PASS" for row in rows)
-
-        for name, limit, expected in (("legacy_alias", "MET1 2", "EVALUATED"),
-                                      ("legacy_trailing", "M1 2junk", "NO_RULE"),
-                                      ("legacy_nonfinite", "M1 inf", "NO_RULE")):
-            (root / "tech.txt").write_text("METAL M1 { RESISTANCE 0.1 }\n")
-            (root / "em_limits.txt").write_text(limit + "\n")
-            script = root / "run.tcl"
-            script.write_text(f'''tech_lef_init -path pads.lef
-def_init -path io.def
-init_emir -temp_directory_path {name} -instance_power_file_path power.tsv -technology_file_path tech.txt -em_limit_file_path em_limits.txt -add_ploc_from_top_def 1 -thread_number 1
-run_emir
-destroy_emir
-flow_exit
-''')
-            full_env = {**os.environ, "ECC_EMIR_FULL_REPORTS": "1"}
-            result = subprocess.run([binary, "-script", str(script)], cwd=root, env=full_env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    universal_newlines=True)
-            assert result.returncode == 0, result.stdout + result.stderr
-            with (root / name / "emir_reporter/em_evaluation.csv").open() as stream:
-                rows = [row for row in csv.DictReader(stream) if row["status"] != "EXCLUDED"]
-            assert rows and all(row["status"] == expected for row in rows), (name, rows)
-            if expected == "EVALUATED":
-                assert all(row["rule"] == "MET1" and row["match"] == "ALIAS" for row in rows), rows
+            rep = root / name / "emir_reporter"
+            with (rep / "em_summary.csv").open() as stream:
+                row = next(csv.DictReader(stream))
+            assert int(row["evaluated"]) == exp_eval, (name, row)
+            assert int(row["no_rule"]) == exp_no_rule, (name, row)
+            assert int(row["invalid_input"]) == exp_invalid, (name, row)
+            em_rpt = (rep / "em.rpt").read_text()
+            if exp_eval == 0:
+                assert "\tN/A\t" in em_rpt, (name, em_rpt)
             else:
-                assert all(row["ratio_percent"] == "N/A" and row["result"] == "NOT_EVALUATED" for row in rows), rows
+                assert "%" in em_rpt and "\tN/A\t" not in em_rpt, (name, em_rpt)
+            # Legacy dump files must never be produced.
+            assert not (rep / "em_evaluation.csv").exists()
+            assert not (rep / "ir_drop.json").exists()
+
+        # Verify hardcoded MET1 alias no longer matches LEF layer M1.
+        (root / "tech.txt").write_text("METAL MET1 { RESISTANCE 0.1 EM 1 }\n")
+        script = root / "run_alias.tcl"
+        script.write_text('''tech_lef_init -path pads.lef
+def_init -path io.def
+init_emir -temp_directory_path alias_rejected -power power.tsv -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
+if {![catch {run_emir} msg]} { error "accepted legacy MET1 alias for M1" }
+if {![string match {*no sheet resistance for routing layer M1*} $msg]} { error "unexpected: $msg" }
+destroy_emir
+set fh [open alias_rejected_ok w]
+puts $fh OK
+close $fh
+flow_exit
+''')
+        result = subprocess.run([binary, "-script", str(script)], cwd=root, capture_output=True, text=True)
+        assert result.returncode == 0 and (root / "alias_rejected_ok").exists(), result.stdout + result.stderr
         print("EM rule file integration passed")
 
 

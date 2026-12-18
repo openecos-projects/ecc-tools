@@ -22,7 +22,6 @@ target_link_libraries(ircx_var_processor
     ircx_data_manager
     ircx_process_evaluator
     ircx_metal_density
-    ircx_module
     ircx_toolkit
 )
 

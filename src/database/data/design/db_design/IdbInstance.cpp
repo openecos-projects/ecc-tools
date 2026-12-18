@@ -34,6 +34,8 @@
 #include <algorithm>
 #include <unordered_set>
 
+#include "IdbArea.h"
+
 using namespace std;
 namespace idb {
 namespace {
@@ -988,8 +990,7 @@ uint64_t IdbInstanceList::get_area(CellMasterType type)
   uint64_t inst_area = 0;
   for (auto inst : _instance_list) {
     if (type == CellMasterType::kMax || inst->get_cell_master()->get_type() == type) {
-      uint64_t area = inst->get_cell_master()->get_width() * inst->get_cell_master()->get_height();
-      inst_area += area;
+      inst_area += masterArea(inst->get_cell_master());
     }
   }
 
@@ -1001,8 +1002,7 @@ uint64_t IdbInstanceList::get_area_by_master_type_range(CellMasterType type_begi
   uint64_t inst_area = 0;
   for (auto inst : _instance_list) {
     if (inst->get_cell_master()->get_type() >= type_begin && inst->get_cell_master()->get_type() <= type_end) {
-      uint64_t area = inst->get_cell_master()->get_width() * inst->get_cell_master()->get_height();
-      inst_area += area;
+      inst_area += masterArea(inst->get_cell_master());
     }
   }
 
@@ -1014,8 +1014,7 @@ uint64_t IdbInstanceList::get_area_core_logic()
   uint64_t inst_area = 0;
   for (auto inst : _instance_list) {
     if (inst->get_cell_master()->get_type() == CellMasterType::kCore && inst->get_cell_master()->is_logic()) {
-      uint64_t area = inst->get_cell_master()->get_width() * inst->get_cell_master()->get_height();
-      inst_area += area;
+      inst_area += masterArea(inst->get_cell_master());
     }
   }
 
@@ -1029,8 +1028,7 @@ uint64_t IdbInstanceList::get_area_physics()
     auto cell_type = inst->get_cell_master()->get_type();
     if (cell_type == CellMasterType::kCover || cell_type == CellMasterType::kCoverBump || cell_type == CellMasterType::kPadSpacer
         || (cell_type >= CellMasterType::kCoreSpacer && cell_type <= CellMasterType::kEndcapBottomRight)) {
-      uint64_t area = inst->get_cell_master()->get_width() * inst->get_cell_master()->get_height();
-      inst_area += area;
+      inst_area += masterArea(inst->get_cell_master());
     }
   }
 
@@ -1042,8 +1040,7 @@ uint64_t IdbInstanceList::get_area_clock()
   uint64_t inst_area = 0;
   for (auto inst : _instance_list) {
     if (inst->is_clock_instance()) {
-      uint64_t area = inst->get_cell_master()->get_width() * inst->get_cell_master()->get_height();
-      inst_area += area;
+      inst_area += masterArea(inst->get_cell_master());
     }
   }
 

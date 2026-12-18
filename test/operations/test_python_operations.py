@@ -1,6 +1,22 @@
 import json
+from pathlib import Path
 
 from support import assert_nonempty_file, run_scenario
+
+
+def test_filler_report(test_roots):
+    data = Path(__file__).resolve().parents[2] / "src/operation/iMJ/test/test_filler_inserter/data"
+    result = run_scenario(
+        test_roots,
+        "filler_report",
+        timeout=120,
+        input_overrides={"lef": data / "filler.lef", "def": data / "filler.def.in"},
+    )
+    assert json.loads(result.output_path("before").read_text())["filler"] is None
+    summary = json.loads(result.output_path("after").read_text())["filler"]
+    assert summary["inserted_count"] == 4
+    assert summary["inserted_area_um2"] > 0
+    assert summary["unfilled_sites"] == summary["short_gaps"] == 0
 
 
 def test_floorplan(test_roots):
@@ -26,6 +42,11 @@ def test_cts(test_roots):
 
 def test_routing(test_roots):
     result = run_scenario(test_roots, "routing", timeout=480)
+    route = json.loads(result.output_path("summary").read_text())["routing"]
+    assert route["stage_measured"]["DR"] and route["stage_measured"]["VR"]
+    assert route["LA"] is None and not route["stage_measured"]["LA"]
+    assert route["active_nets_connected"] and route["wirelength_unit"] == "um"
+    assert sum(row["iter"] == route["committed_dr_iter"] for row in route["DR"]) == 1
     output = result.output_path("def")
 
     assert_nonempty_file(output)
@@ -62,7 +83,7 @@ def test_power(test_roots):
     for name in ("report", "instance_power"):
         assert_nonempty_file(result.output_path(name))
     instance_power_text = result.output_path("instance_power").read_text(encoding="utf-8")
-    assert "# iEMIR_INSTANCE_POWER_V2" in instance_power_text
+    assert instance_power_text.startswith("# mode=average\nwindow_index\tbegin_time_ns\tend_time_ns\tinstance_name\t")
 
 
 def test_lvs(test_roots):

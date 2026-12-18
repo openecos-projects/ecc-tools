@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <algorithm>
+
 namespace ipw {
 
 class PowerValue
@@ -28,6 +30,14 @@ class PowerValue
   double get_switching_power() const { return _switching_power; }
   double get_leakage_power() const { return _leakage_power; }
   double get_total_power() const { return _internal_power + _switching_power + _leakage_power; }
+  // Liberty internal energy can be negative. Keep the signed analysis result
+  // intact and use the same nonnegative load for window selection and export.
+  PowerValue withClampedInternalPower() const
+  {
+    PowerValue load = *this;
+    load._internal_power = std::max(0.0, _internal_power);
+    return load;
+  }
   // setter
   // function
   void add_internal_power(const double internal_power) { _internal_power += internal_power; }

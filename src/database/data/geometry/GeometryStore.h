@@ -136,6 +136,7 @@ class GeometryStore
   void append_delta(GeometryDeltaOp op, ShapeId shape_id, ShapeVersion old_version, ShapeVersion new_version, Rect32 old_bbox,
                     Rect32 new_bbox, uint64_t command_id = 0);
   bool replace_names(std::vector<GeometryNameRecord> name_records, std::vector<std::byte> name_payloads);
+  NameId append_name(OwnerType type, OwnerId owner_id, const std::string& name);
   void rebuild_name_index();
 
   ShapeIdAllocator _shape_ids;
@@ -143,6 +144,8 @@ class GeometryStore
   std::vector<OwnerRef> _owners;
   std::vector<GeometryNameRecord> _name_records;
   std::vector<std::byte> _name_payloads;
+  std::unordered_map<std::string, NameId> _local_name_ids;
+  std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> _interned_name_payloads;
   std::vector<GeometryDeltaEvent> _delta_events;
   uint64_t _next_delta_sequence = 1;
   std::unordered_map<LayerId, std::vector<ShapeId>> _layer_index;

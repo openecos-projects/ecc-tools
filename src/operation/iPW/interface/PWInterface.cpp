@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <stdexcept>
 #include <unordered_set>
 
 #ifdef __GLIBC__
@@ -37,6 +39,7 @@
 #include "PowerAnalyzer.hpp"
 #include "PowerPropagator.hpp"
 #include "PowerReporter.hpp"
+#include "PowerDatasetWriter.hpp"
 #include "PWHeader.hpp"
 #include "SignalPropagator.hpp"
 #include "Utility.hpp"
@@ -94,12 +97,37 @@ void PWInterface::initPW(std::map<std::string, std::any> config_map)
   PWLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void PWInterface::runPW(bool is_peak, const bool is_avg)
+ecc::PowerDataset PWInterface::runPW(ecc::PowerMode mode, std::optional<double> window_ns)
 {
   Monitor monitor;
-  PWLOG.info(Loc::current(), "Starting...");
-
-  const bool run_peak_flow = resolvePeakFlow(is_peak, is_avg);
+  PWLOG.info(Loc::current(), "Starting ", std::string(ecc::powerModeName(mode)), " power analysis");
+  if (mode == ecc::PowerMode::kAverage && window_ns) {
+    throw std::invalid_argument("window_ns only applies to windowed power analysis");
+  }
+  if (mode == ecc::PowerMode::kWindowed) {
+    if (!window_ns || !std::isfinite(*window_ns) || *window_ns <= 0.0) {
+      throw std::invalid_argument("Windowed power analysis requires a finite positive window_ns");
+    }
+    if (dmInst->get_config().get_vcd_path().empty()) {
+      throw std::invalid_argument("Windowed power analysis requires VCD input");
+    }
+  }
+  PowerDatasetWriter writer(PWDM.getConfig().pr_temp_directory_path);
+  // Every analysis stage can throw when an embedding application handles errors.
+  struct Cleanup
+  {
+    ~Cleanup()
+    {
+      PowerReporter::destroyInst();
+      PeakPowerEngine::destroyInst();
+      PowerAnalyzer::destroyInst();
+      PowerPropagator::destroyInst();
+      SignalPropagator::destroyInst();
+      ClockPropagator::destroyInst();
+      GraphBuilder::destroyInst();
+      PWDC.destroy();
+    }
+  } cleanup;
 
   PWDC.init();
 
@@ -111,63 +139,42 @@ void PWInterface::runPW(bool is_peak, const bool is_avg)
   PWCP.propagate();
   ClockPropagator::destroyInst();
 
-  if (run_peak_flow) {
-    runPeakPower();
+  if (mode == ecc::PowerMode::kWindowed) {
+    PowerPropagator::initInst();
+    PowerAnalyzer::initInst();
+    PeakPowerEngine::initInst();
+    PWPE.run(dmInst->get_config().get_vcd_path(), *window_ns, writer);
   } else {
     runAveragedPower();
   }
-
-  PWDC.destroy();
-
-  PWLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-}
-
-// -peak 与 -avg 同时给出时 -avg 优先；都不给时按平均值流程处理。
-bool PWInterface::resolvePeakFlow(const bool is_peak, const bool is_avg)
-{
-  if (is_peak && is_avg) {
-    PWLOG.warn(Loc::current(), "Both -peak and -avg are specified; -avg takes precedence.");
-    return false;
-  }
-  if (!is_peak && !is_avg) {
-    PWLOG.info(Loc::current(), "Neither -avg nor -peak is specified; running the averaged power flow.");
-  }
-  return is_peak;
+  PowerReporter::initInst();
+  PWPR.report();
+  const auto* trace = dmInst->get_vcd_reader();
+  const auto dataset
+      = mode == ecc::PowerMode::kWindowed
+            ? writer.publishWindows(PWDM.getDatabase().get_peak_power_summary().get_window_list().size())
+            : writer.publishAverage(trace ? trace->get_begin_time_ns() : 0.0, trace ? trace->get_end_time_ns() : 0.0);
+  PWLOG.info(Loc::current(), "Power dataset written to ", dataset.path.string(), monitor.getStatsInfo());
+  return dataset;
 }
 
 void PWInterface::runAveragedPower()
 {
+  auto& peaks = PWDM.getDatabase().get_peak_power_summary();
+  if (peaks.get_is_enabled()) {
+    peaks.reset();
+  }
+
+  // vcd_init can replace the trace between two calls to run_pw.
+  wrapVcdActivity();
   SignalPropagator::initInst();
   PWSP.propagate();
   SignalPropagator::destroyInst();
 
   PowerPropagator::initInst();
   PWPP.propagate();
-  PowerPropagator::destroyInst();
-
   PowerAnalyzer::initInst();
   PWPA.analyze();
-  PowerAnalyzer::destroyInst();
-
-  PowerReporter::initInst();
-  PWPR.report();
-  PowerReporter::destroyInst();
-}
-
-void PWInterface::runPeakPower()
-{
-  PowerPropagator::initInst();
-  PowerAnalyzer::initInst();
-  PeakPowerEngine::initInst();
-  PWPE.run(dmInst->get_config().get_vcd_path());
-  PeakPowerEngine::destroyInst();
-
-  PowerReporter::initInst();
-  PWPR.report();
-  PowerReporter::destroyInst();
-
-  PowerAnalyzer::destroyInst();
-  PowerPropagator::destroyInst();
 }
 
 void PWInterface::destroyPW()
@@ -276,12 +283,9 @@ void PWInterface::wrapDatabase()
   wrapInstanceList();
   wrapPortList();
   wrapNetList();
-  // VCD 注解（wrapVcdActivity）需要按 pin 索引写入，因此索引与每窗口容器
-  // 必须在它之前准备好。
   wrapPowerIndex();
   wrapTimingLibrary();
   wrapParasiticLibrary();
-  wrapVcdActivity();
 }
 
 // 给 instance/pin/net 分配稠密索引，并分配按 id 索引的每窗口容器。

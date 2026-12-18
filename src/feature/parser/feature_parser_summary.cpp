@@ -76,8 +76,35 @@ json FeatureParser::buildSummaryLayout()
 
   node["core_area"] = db_summary.layout.core_area;
   node["core_usage"] = db_summary.layout.core_usage;
+  const auto nullable = [](const auto& value) { return value ? json(*value) : json(nullptr); };
+  node["unplaced_std_cells"] = nullable(db_summary.layout.unplaced_std_cells);
+  node["unplaced_macros"] = nullable(db_summary.layout.unplaced_macros);
+  node["placed_macros"] = nullable(db_summary.layout.placed_macros);
+  node["filler_count"] = nullable(db_summary.layout.filler_count);
+  node["unplaced_io_pins"] = nullable(db_summary.layout.unplaced_io_pins);
+  node["macro_overlap_pairs"] = nullable(db_summary.layout.macro_overlap_pairs);
+  node["macro_halo_conflicts"] = nullable(db_summary.layout.macro_halo_conflicts);
+  node["std_cell_demand_area"] = nullable(db_summary.layout.std_cell_demand_area);
+  node["row_area"] = nullable(db_summary.layout.row_area);
+  node["usable_row_area"] = nullable(db_summary.layout.usable_row_area);
+  node["filler_area"] = nullable(db_summary.layout.filler_area);
+  node["overlap_excess_area"] = nullable(db_summary.layout.overlap_excess_area);
+  node["outside_die_area"] = nullable(db_summary.layout.outside_die_area);
+  node["macro_outside_core_area"] = nullable(db_summary.layout.macro_outside_core_area);
+  node["std_cell_outside_core_area"] = nullable(db_summary.layout.std_cell_outside_core_area);
+  node["std_cell_blocked_area"] = nullable(db_summary.layout.std_cell_blocked_area);
+  node["std_cell_off_row_area"] = nullable(db_summary.layout.std_cell_off_row_area);
+  node["uncovered_row_area"] = nullable(db_summary.layout.uncovered_row_area);
+  node["std_cell_utilization"] = nullable(db_summary.layout.std_cell_utilization);
+  node["core_physical_occupancy"] = nullable(db_summary.layout.core_physical_occupancy);
+  node["die_physical_occupancy"] = nullable(db_summary.layout.die_physical_occupancy);
   node["core_bounding_width"] = db_summary.layout.core_bounding_width;
   node["core_bounding_height"] = db_summary.layout.core_bounding_height;
+  if (db_summary.layout.design_dbu <= 0) {
+    for (auto& value : node) {
+      value = nullptr;
+    }
+  }
 
   return node;
 }

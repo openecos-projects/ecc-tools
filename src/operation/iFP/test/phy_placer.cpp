@@ -378,6 +378,45 @@ bool testMacroCutRow(int32_t narrow_width, int32_t expected_side_count)
   return passed;
 }
 
+bool testWellTapOnly()
+{
+  initFixture(1200);
+  Config& config = FPDM.getConfig();
+  config.corner_cell_names.clear();
+  config.left_endcap_name.clear();
+  config.right_endcap_name.clear();
+  config.top_endcap_name_list.clear();
+  config.bottom_endcap_name_list.clear();
+  config.top_boundary_tap_name_list.clear();
+  config.bottom_boundary_tap_name_list.clear();
+  config.boundary_tap_rule_micron = 0.0;
+
+  const auto& instances = FPDM.getDatabase().get_instance_list();
+  const auto macro = instances.front().get_bounding_rect();
+  FPPP.place();
+  bool passed = true;
+  int32_t tap_count = 0;
+  for (const Instance& instance : instances) {
+    if (instance.get_macro()) {
+      continue;
+    }
+    passed = check(instance.get_master_name() == "TAP", "Well-tap-only placement must insert only TAP cells") && passed;
+    passed = check(instance.get_x() + instance.get_width() <= macro.get_ll_x() || instance.get_x() >= macro.get_ur_x(), "Well taps must avoid the macro")
+             && passed;
+    ++tap_count;
+  }
+  passed = check(tap_count > 0, "Well-tap-only placement must insert taps") && passed;
+
+  config.left_endcap_name = "SIDE";
+  bool rejected = false;
+  try {
+    FPPP.place();
+  } catch (const std::runtime_error& error) {
+    rejected = std::string(error.what()).find("Incomplete physical-cell configuration") != std::string::npos;
+  }
+  return check(rejected, "Partial endcap configuration must be rejected") && passed;
+}
+
 bool testReplayObjectNames()
 {
   initFixture(1200);
@@ -500,6 +539,7 @@ int main()
   passed = ifp::testMacroCutRow(400, 1) && passed;
   passed = ifp::testMacroCutRow(600, 0) && passed;
   passed = ifp::testMacroCutRow(800, 2) && passed;
+  passed = ifp::testWellTapOnly() && passed;
   passed = ifp::testPowerChannel(200, false) && passed;
   passed = ifp::testPowerChannel(1200, false) && passed;
   passed = ifp::testPowerChannel(2000, false) && passed;
