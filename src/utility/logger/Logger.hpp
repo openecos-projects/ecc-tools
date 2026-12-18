@@ -37,6 +37,22 @@ namespace ecc {
 
 using Loc = std::experimental::source_location;
 
+// Typed native tool error carrying structured rule identity across C++ -> pybind11 boundary (P1-N10).
+class LoggerToolError : public std::runtime_error {
+ public:
+  LoggerToolError(std::string rule_id, std::string substage, std::string message)
+      : std::runtime_error(message),
+        rule_id_(std::move(rule_id)),
+        substage_(std::move(substage)) {}
+
+  const std::string& rule_id() const noexcept { return rule_id_; }
+  const std::string& substage() const noexcept { return substage_; }
+
+ private:
+  std::string rule_id_;
+  std::string substage_;
+};
+
 #define ECCLOG (ecc::Logger::getInst())
 
 class Logger
@@ -99,7 +115,8 @@ class Logger
     const char* throw_env = std::getenv("ECC_LOGGER_THROW_ON_ERROR");
     if (throw_env != nullptr && throw_env[0] != '\0' && std::string(throw_env) != "0"
         && std::string(throw_env) != "false" && std::string(throw_env) != "FALSE") {
-      throw std::runtime_error(message);
+      const char* fn = location.function_name();
+      throw LoggerToolError("ecc_tools.logger_error", fn ? std::string(fn) : std::string("unknown"), message);
     }
     closeLogFileStream();
     std::exit(EXIT_FAILURE);

@@ -17,6 +17,7 @@
 #include "ScriptEngine.hh"
 #include "ecos_native/CrashSignalHandler.hpp"
 #include "ecos_native/ToolResultWriter.hpp"
+#include "utility/logger/Logger.hpp"
 #include "py_register_config.h"
 #include "py_register_feature.h"
 #include "py_register_flow.h"
@@ -59,8 +60,23 @@ class NativeToolError : public std::runtime_error {
 
 PYBIND11_MODULE(ecc_py, m)
 {
-  // Module-local exception type so multiple pybind11 extensions never collide globally.
-  py::register_local_exception<NativeToolError>(m, "NativeToolError", PyExc_RuntimeError);
+  // Module-local exception types with structured rule_id / substage attributes (P1-N10).
+  auto native_exc = py::register_local_exception<NativeToolError>(m, "NativeToolError", PyExc_RuntimeError);
+  py::register_exception_translator([native_exc](std::exception_ptr p) {
+    try {
+      if (p) std::rethrow_exception(p);
+    } catch (const ecc::LoggerToolError& e) {
+      py::object py_err = native_exc(e.what());
+      py_err.attr("rule_id") = py::str(e.rule_id());
+      py_err.attr("substage") = py::str(e.substage());
+      PyErr_SetObject(native_exc.ptr(), py_err.ptr());
+    } catch (const NativeToolError& e) {
+      py::object py_err = native_exc(e.what());
+      py_err.attr("rule_id") = py::str(e.rule_id());
+      py_err.attr("substage") = py::str(e.substage());
+      PyErr_SetObject(native_exc.ptr(), py_err.ptr());
+    }
+  });
 
   m.def(
       "install_crash_handler",
@@ -70,7 +86,16 @@ PYBIND11_MODULE(ecc_py, m)
       },
       py::arg("crash_raw_path") = "",
       py::arg("disable_core") = true,
-      "Install async-signal-safe per-thread crash fact capture and enforce RLIMIT_CORE=0.");
+      "Install async-signal-safe per-thread crash fact capture (FIFO path or no-pipe) and enforce RLIMIT_CORE=0.");
+
+  m.def(
+      "install_crash_handler_fd",
+      [](int pipe_fd, bool disable_core) -> bool {
+        return ecos::diag::CrashSignalGuard::InstallWithPipeFd(pipe_fd, disable_core);
+      },
+      py::arg("pipe_fd") = -1,
+      py::arg("disable_core") = true,
+      "Install async-signal-safe crash fact capture using a supervisor pre-opened non-blocking pipe FD.");
 
   m.def(
       "set_crash_stage_id",
