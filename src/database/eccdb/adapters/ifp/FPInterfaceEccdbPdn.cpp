@@ -178,6 +178,53 @@ std::vector<PgViaEdge> pgViaEdges(const eccdb::PhysicalDesignService& physical, 
   return edges;
 }
 
+// The requested rectangle bounds the via. Each metal layer starts at its
+// own rule enclosure and grows only when its minimum area requires it.
+struct PadAxis
+{
+  int64_t cuts;
+  int64_t enclosure;
+  int64_t limit;
+
+  int64_t span() const { return cuts + 2 * enclosure; }
+};
+
+std::optional<eccdb::Point> fitPgEnclosure(PadAxis x, PadAxis y, int64_t area, int64_t grid)
+{
+  if (x.span() * y.span() >= area)
+    return eccdb::Point{static_cast<int32_t>(x.enclosure), static_cast<int32_t>(y.enclosure)};
+
+  x.limit = x.limit / grid * grid;
+  y.limit = y.limit / grid * grid;
+  if (x.limit < x.enclosure || y.limit < y.enclosure || (x.cuts + 2 * x.limit) * (y.cuts + 2 * y.limit) < area)
+    return std::nullopt;
+
+  const auto grow = [area, grid](PadAxis& axis, int64_t other_span) {
+    const int64_t required = 1 + (area - 1) / other_span;
+    const int64_t extra = std::max<int64_t>(0, required - axis.cuts);
+    const int64_t aligned = (extra + 2 * grid - 1) / (2 * grid) * grid;
+    axis.enclosure = std::clamp(aligned, axis.enclosure, axis.limit);
+  };
+
+  // Match iFP's X-first tie break after minimizing growth, then area.
+  std::optional<eccdb::Point> best;
+  std::pair<int64_t, int64_t> best_cost;
+  for (bool vertical_first : {false, true}) {
+    auto a = x;
+    auto b = y;
+    auto& first = vertical_first ? b : a;
+    auto& second = vertical_first ? a : b;
+    grow(first, second.span());
+    grow(second, first.span());
+    const auto cost = std::pair{a.enclosure + b.enclosure, a.span() * b.span()};
+    if (!best || cost < best_cost) {
+      best_cost = cost;
+      best = eccdb::Point{static_cast<int32_t>(a.enclosure), static_cast<int32_t>(b.enclosure)};
+    }
+  }
+  return best;
+}
+
 std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesignService& physical,
                                                     const PgViaTechnology& technology, const PgViaEdge& edge,
                                                     const PGSegment& segment)
@@ -239,8 +286,11 @@ std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesign
       uint32_t rows = 0;
       uint32_t columns = 0;
       uint64_t cuts = 0;
+      eccdb::Point bottom;
+      eccdb::Point top;
     };
     Choice best;
+    const auto grid = std::max(physical.manufacturingGrid().value_or(1), 1);
     for (int bottom_swap = 0; bottom_swap < 2; ++bottom_swap) {
       const int64_t bottom_x = std::max(bottom_swap == 0 ? bottom.enclosure_overhang1 : bottom.enclosure_overhang2, 0);
       const int64_t bottom_y = std::max(bottom_swap == 0 ? bottom.enclosure_overhang2 : bottom.enclosure_overhang1, 0);
@@ -255,18 +305,23 @@ std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesign
         const auto columns = static_cast<uint32_t>(1 + (requested_width - minimum_width) / pitch_x);
         const auto rows = static_cast<uint32_t>(1 + (requested_height - minimum_height) / pitch_y);
         const auto cuts = static_cast<uint64_t>(rows) * columns;
-        if (cuts > best.cuts) {
-          best = Choice{.rows = rows, .columns = columns, .cuts = cuts};
-        }
+        if (cuts <= best.cuts)
+          continue;
+        const int64_t width = cut_size_x + (columns - 1u) * pitch_x;
+        const int64_t height = cut_size_y + (rows - 1u) * pitch_y;
+        const auto fit = [&](eccdb::TechRoutingLayerId layer, int64_t x, int64_t y) {
+          return fitPgEnclosure({width, x, (requested_width - width) / 2}, {height, y, (requested_height - height) / 2},
+                                physical.routingLayer(layer).area, grid);
+        };
+        const auto lower = fit(bottom_layer, bottom_x, bottom_y);
+        const auto upper = fit(top_layer, top_x, top_y);
+        if (lower && upper)
+          best = Choice{.rows = rows, .columns = columns, .cuts = cuts, .bottom = *lower, .top = *upper};
       }
     }
     if (best.cuts == 0) {
       continue;
     }
-    const int64_t array_width = cut_size_x + static_cast<int64_t>(best.columns - 1u) * pitch_x;
-    const int64_t array_height = cut_size_y + static_cast<int64_t>(best.rows - 1u) * pitch_y;
-    const auto enclosure_x = static_cast<int32_t>((requested_width - array_width) / 2);
-    const auto enclosure_y = static_cast<int32_t>((requested_height - array_height) / 2);
     return GeneratedPgViaSpec{.rule = selected,
                               .bottom_layer = bottom_layer,
                               .cut_layer = cut.layer,
@@ -277,10 +332,10 @@ std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesign
                               .cut_size_y = static_cast<int32_t>(cut_size_y),
                               .cut_spacing_x = static_cast<int32_t>(cut_spacing_x),
                               .cut_spacing_y = static_cast<int32_t>(cut_spacing_y),
-                              .bottom_enclosure_x = enclosure_x,
-                              .bottom_enclosure_y = enclosure_y,
-                              .top_enclosure_x = enclosure_x,
-                              .top_enclosure_y = enclosure_y,
+                              .bottom_enclosure_x = best.bottom.x,
+                              .bottom_enclosure_y = best.bottom.y,
+                              .top_enclosure_x = best.top.x,
+                              .top_enclosure_y = best.top.y,
                               .rows = best.rows,
                               .columns = best.columns};
   }
@@ -371,14 +426,16 @@ PGSegment effectiveViaSegment(const eccdb::PhysicalDesignService& physical, PgVi
   }
   const eccdb::ViaArrayGeometry array({}, spec->rows, spec->columns, {spec->cut_size_x, spec->cut_size_y},
                                       {spec->cut_spacing_x, spec->cut_spacing_y});
-  const auto pad = array.enclosure({spec->top_enclosure_x, spec->top_enclosure_y});
-  const int32_t dx = pad.ur_x - pad.ll_x;
-  const int32_t dy = pad.ur_y - pad.ll_y;
-  for (const auto layer : {edge.entry, edge.exit}) {
+  const auto legal = [&](eccdb::TechRoutingLayerId layer, eccdb::Point enclosure) {
+    const auto pad = array.enclosure(enclosure);
+    const int32_t dx = pad.ur_x - pad.ll_x;
+    const int32_t dy = pad.ur_y - pad.ll_y;
     const auto& metal = physical.routingLayer(layer);
-    if (std::min(dx, dy) < metal.min_width || int64_t{dx} * dy < metal.area) {
-      return segment;
-    }
+    return std::min(dx, dy) >= metal.min_width && int64_t{dx} * dy >= metal.area;
+  };
+  if (!legal(spec->bottom_layer, {spec->bottom_enclosure_x, spec->bottom_enclosure_y})
+      || !legal(spec->top_layer, {spec->top_enclosure_x, spec->top_enclosure_y})) {
+    return segment;
   }
   return capped;
 }

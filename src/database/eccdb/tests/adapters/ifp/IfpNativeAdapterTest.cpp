@@ -1624,11 +1624,11 @@ TEST_F(IfpNativeAdapterTest, UnresolvableViaFailsWithoutOverwritingExistingDefin
   EXPECT_TRUE(placedVias().empty());
 }
 
-TEST_F(IfpNativeAdapterTest, GeneratedViaEnclosureFillsRequestedArea)
+TEST_F(IfpNativeAdapterTest, GeneratedViaEnclosuresGrowIndependentlyToMeetArea)
 {
   const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 2});
   const auto upper = technology.createRoutingLayer(
-      {.name = "M2"}, {.direction = eccdb::TechRoutingDirection::kVertical, .width = 10, .min_width = 10});
+      {.name = "M2"}, {.direction = eccdb::TechRoutingDirection::kVertical, .width = 10, .min_width = 10, .area = 160});
   const auto rule = createViaRule("GEN12", routing_layer, cut, upper, true);
   ASSERT_NO_THROW(FPI.wrapDatabase());
   requestVia("M1", "M2", {40, 20}, 14, 14);
@@ -1645,10 +1645,10 @@ TEST_F(IfpNativeAdapterTest, GeneratedViaEnclosureFillsRequestedArea)
   EXPECT_EQ(generated.column_count, 2u);
   EXPECT_EQ(generated.cut_spacing_x, 4);
   EXPECT_EQ(generated.cut_spacing_y, 4);
-  EXPECT_EQ(generated.bottom_enclosure_x, 3);
-  EXPECT_EQ(generated.bottom_enclosure_y, 3);
+  EXPECT_EQ(generated.bottom_enclosure_x, 2);
+  EXPECT_EQ(generated.bottom_enclosure_y, 2);
   EXPECT_EQ(generated.top_enclosure_x, 3);
-  EXPECT_EQ(generated.top_enclosure_y, 3);
+  EXPECT_EQ(generated.top_enclosure_y, 2);
 
   std::vector<eccdb::Rect> metal_rectangles;
   std::vector<eccdb::Rect> cut_rectangles;
@@ -1662,8 +1662,46 @@ TEST_F(IfpNativeAdapterTest, GeneratedViaEnclosureFillsRequestedArea)
                                     }});
   EXPECT_EQ(cut_rectangles.size(), 4u);
   ASSERT_EQ(metal_rectangles.size(), 2u);
-  EXPECT_EQ(metal_rectangles[0], (eccdb::Rect{-7, -7, 7, 7}));
-  EXPECT_EQ(metal_rectangles[1], (eccdb::Rect{-7, -7, 7, 7}));
+  EXPECT_EQ(metal_rectangles[0], (eccdb::Rect{-6, -6, 6, 6}));
+  EXPECT_EQ(metal_rectangles[1], (eccdb::Rect{-7, -6, 7, 6}));
+}
+
+TEST_F(IfpNativeAdapterTest, GeneratedViaAreaRespectsGridAndRejectsInfeasiblePads)
+{
+  technology.globalStorage().setManufacturingGrid(2);
+  const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 2});
+  const auto upper = technology.createRoutingLayer(
+      {.name = "M2"}, {.direction = eccdb::TechRoutingDirection::kVertical, .width = 10, .min_width = 10, .area = 160});
+  ASSERT_TRUE(createViaRule("GEN12", routing_layer, cut, upper, true));
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  requestVia("M1", "M2", {40, 20}, 17, 15);
+  auto& via = FPDM.getDatabase().get_pg_segment_list().back();
+  const auto pads = FPI.getPGViaShapes(via);
+  ASSERT_EQ(pads.size(), 2u);
+  EXPECT_EQ(pads[0].get_width(), 12);
+  EXPECT_EQ(pads[1].get_width(), 16);
+  EXPECT_EQ(pads[1].get_height(), 12);
+
+  via.set_via_width(15);
+  EXPECT_TRUE(FPI.getPGViaShapes(via).empty());
+}
+
+TEST_F(IfpNativeAdapterTest, GeneratedViaChoosesSmallerGrowthOnSecondAxis)
+{
+  const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 2});
+  const auto upper = technology.createRoutingLayer(
+      {.name = "M2"}, {.direction = eccdb::TechRoutingDirection::kVertical, .width = 10, .min_width = 10, .area = 250});
+  ASSERT_TRUE(createViaRule("GEN12", routing_layer, cut, upper, true));
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  requestVia("M1", "M2", {40, 20}, 22, 14);
+  const auto pads = FPI.getPGViaShapes(FPDM.getDatabase().get_pg_segment_list().back());
+  ASSERT_EQ(pads.size(), 2u);
+  // The lower metal needs no growth. On M2, growing Y by one DBU per
+  // side reaches 252 DBU² while growing X needs two DBU per side.
+  EXPECT_EQ(pads[0].get_width(), 18);
+  EXPECT_EQ(pads[0].get_height(), 12);
+  EXPECT_EQ(pads[1].get_width(), 18);
+  EXPECT_EQ(pads[1].get_height(), 14);
 }
 
 TEST_F(IfpNativeAdapterTest, GeneratedViaUsesIdbCompatibleName)
@@ -1799,7 +1837,9 @@ TEST_F(IfpNativeAdapterTest, FollowpinStackRespectsIntermediateCoreObsInPreviewA
   const auto fallback = FPI.getPGViaShapes(rail);
   ASSERT_EQ(fallback.size(), 4u);
   for (const auto& pad : fallback) {
-    EXPECT_EQ(pad.get_height(), 16);
+    const bool middle_metal = pad.get_layer_name() == "M2";
+    EXPECT_EQ(pad.get_height(), middle_metal ? 16 : 12);
+    EXPECT_EQ(pad.get_width(), middle_metal ? 14 : 12);
   }
   layer.area = 0;
   ASSERT_NO_THROW(FPI.output());
