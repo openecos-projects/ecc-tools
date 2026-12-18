@@ -64,23 +64,33 @@ py::dict netInfo(const DesignNetlistStorage& store, DesignNetId id)
                   "block_terms"_a = packed<DesignBlockTermId>(store.blockTerms(id)));
 }
 
-// A downstream optimizer can split a shared output net and move its
-// namesake port to a different segment. Give the original wire a separate
-// identity before exporting the DEF/Verilog pair on a private session.
+// The same name can identify an output port and the wire upstream of
+// its buffer. Use the Verilog exporter's alias in the DEF too, or Sizer
+// may reconnect the cell driver to the port when it writes its netlist.
 std::map<std::string, std::string> renameSharedOutputNets(const Netlist& view)
 {
   const auto& store = view.design().netlistStorage();
   ConnectivityService connectivity(view.db->context());
+  const auto signal = [&](DesignNetId net) {
+    return net && !store.isSpecialNet(net) && store.net(net).use == DesignSignalUse::kSignal;
+  };
+  const auto output = [&](DesignBlockTermId id) {
+    const auto& port = store.blockTerm(id);
+    return port.direction == DesignBlockTermDirection::kOutput && port.use == DesignSignalUse::kSignal;
+  };
+
   std::map<std::string, std::string> renamed;
   for (const auto id : store.blockTerms()) {
     const auto& port = store.blockTerm(id);
-    const auto net = port.net;
-    if (!net || store.isSpecialNet(net) || store.net(net).use != DesignSignalUse::kSignal || store.net(net).name != port.name)
+    if (!output(id) || !signal(port.net))
+      continue;
+    const auto net = store.findNet(port.name);
+    if (!signal(net))
       continue;
     const auto ports = store.blockTerms(net);
-    if (ports.size() < 2 || !std::ranges::all_of(ports, [&](auto term) {
-          return store.blockTerm(term).direction == DesignBlockTermDirection::kOutput;
-        }))
+    // Protect still-shared outputs before Sizer can split them, and handle
+    // already-split outputs even if the old wire still drives another port.
+    if ((net == port.net && ports.size() < 2) || !std::ranges::all_of(ports, output))
       continue;
     const auto name = verilog_detail::internalWireName(store, port.name);
     renamed.emplace(port.name, name);
