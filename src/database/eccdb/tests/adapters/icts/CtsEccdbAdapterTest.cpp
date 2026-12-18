@@ -18,7 +18,9 @@
 #include "Lib.hh"
 #include "Wrapper.hh"
 #include "adapter/sdc/ClockTrace.hh"
+#include "connectivity/ConnectivityService.h"
 #include "context/DatabaseContext.h"
+#include "design/routing/storage/DesignRoutingStorage.h"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
@@ -613,6 +615,153 @@ TEST_F(NativeCtsEccdbAdapterTest, WritesBufferTreeThroughServicesAndPreservesFan
   EXPECT_TRUE(containsId(netlist.instanceTerms(buffered_net_id), buffer_output_term));
   EXPECT_TRUE(containsId(netlist.instanceTerms(buffered_net_id), sink_one_clock));
   EXPECT_TRUE(containsId(netlist.instanceTerms(buffered_net_id), sink_two_clock));
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, RefusesClockRoutingAddedBetweenReadAndWrite)
+{
+  const auto source = makeSource();
+  ::icts::Wrapper wrapper;
+  wrapper.init(source);
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_late_route");
+  ASSERT_NE(clock, nullptr);
+  EXPECT_FALSE(source->isPreexistingRoutedNet("clk_src"));
+  const auto wire = design.routingStorage().createWire(DesignWire{.net = source_net, .status = DesignWireStatus::kFixed});
+  ASSERT_TRUE(wire);
+  EXPECT_TRUE(source->isPreexistingRoutedNet("clk_src"));
+  const auto result = wrapper.writeClocksDetailed(local, {clock});
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "preexisting_routed_clock_net_unsupported:clk_src");
+  EXPECT_FALSE(design.netlistStorage().findInstance("cts_late_route"));
+  EXPECT_EQ(design.netlistStorage().instanceTerm(sink_one_clock).net, source_net);
+  EXPECT_TRUE(design.routingStorage().contains(wire));
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, DetectsDirectNetGeometryAndIgnoresUnrelatedRouting)
+{
+  const auto source = makeSource();
+  const auto wire = design.routingStorage().createWire(DesignWire{.net = unrelated_net});
+  ASSERT_TRUE(wire);
+  EXPECT_TRUE(source->isPreexistingRoutedNet("data_keep"));
+  EXPECT_FALSE(source->isPreexistingRoutedNet("clk_src"));
+  const auto layer = technology.createRoutingLayer(TechLayerInfo{.name = "M3"}, TechRoutingLayer{.width = 100});
+  const auto trunk = design.netlistStorage().createSpecialNet(DesignNet{.name = "clk_src"});
+  static_cast<void>(design.routingStorage().appendNetShape(trunk, DesignNetRectangle{.layer = layer, .rectangle = {100, 100, 200, 200}}));
+  EXPECT_TRUE(source->isPreexistingRoutedNet("clk_src"));
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, ProtectedInputSurvivesCloneAndCannotBeSplit)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_protected");
+  ASSERT_NE(clock, nullptr);
+  auto constraints = makeClockData();
+  constraints.dont_touch_nets.insert("clk_src");
+  local.applyEditConstraints(constraints);
+  auto copy = local.clone();
+  const auto result = wrapper.writeClocksDetailed(*copy, copy->get_clocks());
+  EXPECT_FALSE(result.success);
+  EXPECT_NE(result.reason.find("protected_cts_connection_edit:"), std::string::npos);
+  EXPECT_EQ(result.inserted_inst_count, 0U);
+  EXPECT_EQ(result.inserted_net_count, 0U);
+  EXPECT_FALSE(design.netlistStorage().findInstance("cts_protected"));
+  EXPECT_EQ(design.netlistStorage().instanceTerm(sink_one_clock).net, source_net);
+  EXPECT_EQ(design.netlistStorage().instanceTerm(sink_two_clock).net, source_net);
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, PreservesUnchangedProtectedNetWithoutRewritingItsUse)
+{
+  auto& netlist = design.netlistStorage();
+  auto properties = netlist.net(source_net);
+  properties.use = DesignSignalUse::kSignal;
+  ConnectivityService{*context}.setNetProperties(source_net, properties);
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  auto constraints = makeClockData();
+  constraints.dont_touch_nets.insert("clk_src");
+  auto trace = wrapper.traceSdcClocks({.clock_data = &constraints});
+  ASSERT_TRUE(trace.ok());
+  ::icts::Design local;
+  ASSERT_TRUE(wrapper.readTraceClockTargets(local, trace.output.clock_targets));
+  local.applyEditConstraints(constraints);
+  const auto result = wrapper.writeClocksDetailed(local, local.get_clocks());
+  EXPECT_TRUE(result.success) << result.reason;
+  EXPECT_EQ(netlist.net(source_net).use, DesignSignalUse::kSignal);
+  EXPECT_EQ(netlist.instanceTerms(source_net).size(), 2U);
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, ProtectedAndSizeOnlySinkCannotBeRewired)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_rewire");
+  ASSERT_NE(clock, nullptr);
+  for (const bool size_only : {false, true}) {
+    auto constraints = makeClockData();
+    (size_only ? constraints.size_only_insts : constraints.dont_touch_insts).insert("sink_one");
+    local.applyEditConstraints(constraints);
+    const auto result = wrapper.writeClocksDetailed(local, {clock});
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.reason.find("protected_cts_connection_edit:"), std::string::npos);
+    EXPECT_FALSE(design.netlistStorage().findInstance("cts_rewire"));
+    EXPECT_EQ(design.netlistStorage().instanceTerm(sink_one_clock).net, source_net);
+  }
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, RejectsGeneratedNameCollisionWithUnrelatedNet)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_collision");
+  ASSERT_NE(clock, nullptr);
+  const auto collision = design.netlistStorage().createNet(DesignNet{.name = "clk_cts_collision"});
+  ASSERT_TRUE(collision);
+  const auto result = wrapper.writeClocksDetailed(local, {clock});
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "cts_net_input_changed_or_name_collision:clk_cts_collision");
+  EXPECT_FALSE(design.netlistStorage().findInstance("cts_collision"));
+  EXPECT_EQ(design.netlistStorage().net(collision).use, DesignSignalUse::kNone);
+  EXPECT_EQ(design.netlistStorage().instanceTerm(sink_one_clock).net, source_net);
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, CannotStealPinFromAnUntracedNetAfterMaterialization)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_stale");
+  ASSERT_NE(clock, nullptr);
+  auto& netlist = design.netlistStorage();
+  netlist.disconnect(sink_one_clock);
+  netlist.connect(sink_one_clock, unrelated_net);
+  const auto result = wrapper.writeClocksDetailed(local, {clock});
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "cts_cannot_detach_from_input_net:data_keep");
+  EXPECT_FALSE(netlist.findInstance("cts_stale"));
+  EXPECT_EQ(netlist.instanceTerm(sink_one_clock).net, unrelated_net);
+  EXPECT_EQ(netlist.instanceTerm(sink_two_clock).net, source_net);
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, CannotDropNewFanoutAddedAfterMaterialization)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_extra_load");
+  ASSERT_NE(clock, nullptr);
+  auto& netlist = design.netlistStorage();
+  const auto monitor = netlist.createBlockTerm({.name = "new_monitor", .direction = DesignBlockTermDirection::kOutput});
+  netlist.connect(monitor, source_net);
+  const auto result = wrapper.writeClocksDetailed(local, {clock});
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "cts_unclaimed_input_connection:clk_src");
+  EXPECT_FALSE(netlist.findInstance("cts_extra_load"));
+  EXPECT_EQ(netlist.blockTerm(monitor).net, source_net);
+  EXPECT_EQ(netlist.instanceTerm(sink_one_clock).net, source_net);
 }
 
 TEST_F(NativeCtsEccdbAdapterTest, RollsBackClockWritebackAfterInvalidEndpoint)

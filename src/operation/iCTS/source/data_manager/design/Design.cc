@@ -36,6 +36,7 @@
 #include "data_manager/design/ClockDAG.hh"
 #include "data_manager/design/Inst.hh"
 #include "data_manager/design/Pin.hh"
+#include "data_manager/timing/TimingConstraints.hh"
 
 namespace icts {
 namespace {
@@ -89,6 +90,35 @@ Design::Design() = default;
 
 Design::~Design() = default;
 
+void Design::rememberInputObjects()
+{
+  _input_insts.clear();
+  _input_nets.clear();
+  for (const auto* inst : get_insts()) {
+    _input_insts.insert(inst->get_name());
+  }
+  for (const auto* net : get_nets()) {
+    _input_nets.insert(net->get_name());
+  }
+}
+
+void Design::applyEditConstraints(const SdcClockData& constraints)
+{
+  _dont_touch_insts = constraints.dont_touch_insts;
+  _size_only_insts = constraints.size_only_insts;
+  _dont_touch_nets = constraints.dont_touch_nets;
+}
+
+auto Design::protectsConnections(const Net& net) const -> bool
+{
+  const auto protected_pin = [&](const Pin* pin) {
+    const auto* inst = pin ? pin->get_inst() : nullptr;
+    return inst && (_dont_touch_insts.contains(inst->get_name()) || _size_only_insts.contains(inst->get_name()));
+  };
+  return _dont_touch_nets.contains(net.get_name()) || protected_pin(net.get_driver()) || std::ranges::any_of(net.get_loads(), protected_pin)
+         || std::ranges::any_of(net.get_ignore_loads(), protected_pin);
+}
+
 auto Design::reset() -> void
 {
   clearClocks();
@@ -98,6 +128,11 @@ auto Design::reset() -> void
 auto Design::clone() const -> std::unique_ptr<Design>
 {
   auto cloned = std::make_unique<Design>();
+  cloned->_input_insts = _input_insts;
+  cloned->_input_nets = _input_nets;
+  cloned->_dont_touch_insts = _dont_touch_insts;
+  cloned->_size_only_insts = _size_only_insts;
+  cloned->_dont_touch_nets = _dont_touch_nets;
   std::unordered_map<const Inst*, Inst*> inst_map;
   std::unordered_map<const Pin*, Pin*> pin_map;
   std::unordered_map<const Net*, Net*> net_map;
@@ -491,6 +526,11 @@ auto Design::commitNet(std::unique_ptr<Net> net) -> Net*
 
 auto Design::clearTopologyObjects() -> void
 {
+  _input_insts.clear();
+  _input_nets.clear();
+  _dont_touch_insts.clear();
+  _size_only_insts.clear();
+  _dont_touch_nets.clear();
   for (auto* clock : get_clocks()) {
     if (clock == nullptr) {
       continue;

@@ -486,7 +486,11 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
   }
   try {
     NativeDesignMaterializer materializer{*_context, _liberty_cell_lookup, design};
-    return materializer.materialize(clock_targets);
+    if (!materializer.materialize(clock_targets)) {
+      return false;
+    }
+    design.rememberInputObjects();
+    return true;
   } catch (const std::exception& error) {
     design.clearClocks();
     design.clearTopologyObjects();

@@ -24,6 +24,7 @@
 #pragma once
 
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -169,6 +170,9 @@ struct SdcConstraintIssue
 struct SdcClockData
 {
   std::vector<SdcClockDecl> clocks;
+  std::set<std::string> dont_touch_insts;
+  std::set<std::string> dont_touch_nets;
+  std::set<std::string> size_only_insts;
   std::vector<SdcCaseAnalysis> case_analyses;
   std::vector<std::string> diagnostics;
   std::vector<SdcClockTransition> clock_transitions;

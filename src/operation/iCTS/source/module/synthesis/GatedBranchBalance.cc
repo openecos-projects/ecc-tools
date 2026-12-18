@@ -160,6 +160,9 @@ auto balanceGatedBranches(DataManager& dm, std::unique_ptr<Design>& design, Cloc
       continue;
     }
     const auto* net = arc.input_pin->get_net();
+    if (design->protectsConnections(*net)) {
+      continue;
+    }
     for (const auto* pin : net->get_loads()) {
       if (directSink(pin)) {
         direct.insert(Design::getPinFullName(pin));

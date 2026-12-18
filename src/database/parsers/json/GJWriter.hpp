@@ -61,6 +61,7 @@ class JsonTextWriter
   // members
   JsonData* _data = nullptr;
   std::ofstream* _stream = nullptr;
+  std::size_t _next_struct = 0;
   bool _has_data_entry = false;
 
   void flush();

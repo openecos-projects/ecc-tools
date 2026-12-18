@@ -53,6 +53,7 @@ class CtsEccdbAdapter final : public ::icts::CtsDesignSource
   [[nodiscard]] auto isLayoutReady() const noexcept -> bool override;
   [[nodiscard]] auto readClockData(const std::string& work_dir) const -> ::icts::SdcClockData override;
   [[nodiscard]] auto findLibertyCell(const std::string& cell_master) const -> idb::LibCell* override;
+  [[nodiscard]] auto isPreexistingRoutedNet(const std::string& name) const -> bool override;
   [[nodiscard]] auto queryDbUnit() const -> std::optional<int32_t> override;
   [[nodiscard]] auto withinCore(int32_t point_x, int32_t point_y) const -> std::optional<bool> override;
   [[nodiscard]] auto queryInstGeometry(const std::string& inst_name) const -> std::optional<::icts::WrapperCellGeometry> override;

@@ -289,7 +289,11 @@ auto ClockSynthesisRun::runClockTree() -> ClockSynthesisSummary
                                     _design->get_clock_dag().get_status());
     return ClockSynthesisSummary{.success = false, .skipped = false};
   }
-  Topology::resetClockTopology(*_design, *_clock);
+  const auto* source = _clock->get_clock_source_net();
+  const bool protected_source = source && _design->protectsConnections(*source);
+  if (!protected_source) {
+    Topology::resetClockTopology(*_design, *_clock);
+  }
 
   const auto [clock_source, clock_source_net] = ensureClockSource();
   if (clock_source == nullptr) {
@@ -319,7 +323,8 @@ auto ClockSynthesisRun::runClockTree() -> ClockSynthesisSummary
   ClockLayoutBuilder::appendSinkInsts(_per_clock_layout, *_clock, _clock_index, terminal_partition.macro_sinks, SinkDomainKind::kHardMacro);
   ClockLayoutBuilder::appendSinkInsts(_per_clock_layout, *_clock, _clock_index, terminal_partition.regular_sinks, SinkDomainKind::kRegular);
 
-  if (synthesis_frontier.isFullyCoveredTracedTopology()) {
+  if (protected_source || synthesis_frontier.isFullyCoveredTracedTopology()) {
+    const auto* detail = protected_source ? "sdc_protected_clock_net" : "traced_input_fully_covered";
     if (!_design->rebuildClockDAG()) {
       _status_recorder.appendNoDomain(*_clock, DomainStatus::kFailed, valid_sinks, valid_sinks, _design->get_clock_dag().get_status());
       return ClockSynthesisSummary{.success = false, .skipped = false};
@@ -327,12 +332,12 @@ auto ClockSynthesisRun::runClockTree() -> ClockSynthesisSummary
     if (!terminal_partition.macro_sinks.empty()) {
       ++_counters->total_sink_domains;
       _status_recorder.append(*_clock, DomainStatus::kFinished, SinkDomainKind::kHardMacro, valid_sinks, terminal_partition.macro_sinks.size(),
-                              "traced_input_fully_covered");
+                              detail);
     }
     if (!terminal_partition.regular_sinks.empty()) {
       ++_counters->total_sink_domains;
       _status_recorder.append(*_clock, DomainStatus::kFinished, SinkDomainKind::kRegular, valid_sinks, terminal_partition.regular_sinks.size(),
-                              "traced_input_fully_covered");
+                              detail);
     }
     ClockLayoutBuilder::merge(*_clock_layout, _per_clock_layout);
     return ClockSynthesisSummary{.success = true, .skipped = false};

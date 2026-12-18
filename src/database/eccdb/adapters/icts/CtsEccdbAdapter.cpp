@@ -15,6 +15,7 @@
 #include "context/DatabaseContext.h"
 #include "data_manager/DataManager.hpp"
 #include "design/DesignStore.h"
+#include "design/routing/storage/DesignRoutingStorage.h"
 #include "geometry/PhysicalDesignService.h"
 #include "liberty/Lib.hh"
 #include "library/LibraryStore.h"
@@ -120,6 +121,22 @@ void CtsEccdbAdapter::setLibertyCellLookup(CtsLibertyCellLookup liberty_cell_loo
     return rejected(::icts::SdcConstraintStatusCode::kUnsupported, diagnostic);
   }
   return ::icts::IstaConstraintReader::snapshot(ista::DataManager::getInst().getDatabase());
+}
+
+bool CtsEccdbAdapter::isPreexistingRoutedNet(const std::string& name) const
+{
+  if (!isDesignReady() || name.empty()) {
+    return true;
+  }
+  const auto& design = _context->design();
+  const auto& nets = design.netlistStorage();
+  const auto& routing = design.routingStorage();
+  const auto net = nets.findRegularNet(name);
+  // A wire records a route even if only its first via is present. DEF can
+  // also attach geometry directly to the net, outside any wire.
+  const auto routed = [&](DesignNetId id) { return !routing.wireIds(id).empty() || !routing.netShapes(id).empty(); };
+  const auto special = nets.findSpecialNet(name);
+  return !net || routed(net) || (special && routed(special));
 }
 
 idb::LibCell* CtsEccdbAdapter::findLibertyCell(const std::string& cell_master) const

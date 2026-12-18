@@ -556,6 +556,15 @@ auto DataManager::readClockData() -> DataManagerStatus
     return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_materialization_failed");
   }
 
+  _design->applyEditConstraints(sdc_clock_data);
+  // Materialization owns all traced nets, including the source and each
+  // intermediate stage. Unrelated routed signal nets are deliberately excluded.
+  for (const auto* net : _design->get_nets()) {
+    if (_design_source->isPreexistingRoutedNet(net->get_name())) {
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "preexisting_routed_clock_net_unsupported:" + net->get_name());
+    }
+  }
+
   if (!_design->rebuildClockDAG()) {
     return makeClockGraphFailureStatus(DataManagerStatusCode::kExternalDataError, "clock_input_graph_invalid", _design->get_clock_dag());
   }

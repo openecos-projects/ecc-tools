@@ -183,6 +183,10 @@ auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
 {
   SdcClockData data;
   auto& sdc = database.sdc();
+  // iSTA has already expanded collections, set_dont_touch_network and false overrides.
+  data.dont_touch_insts = sdc.dontTouchInsts();
+  data.dont_touch_nets = sdc.dontTouchNets();
+  data.size_only_insts = sdc.sizeOnlyInsts();
   for (auto& [name, clock] : sdc.get_clock_map()) {
     data.clocks.push_back(clockDeclaration(database, name, clock));
     if (clock.get_is_propagated()) {

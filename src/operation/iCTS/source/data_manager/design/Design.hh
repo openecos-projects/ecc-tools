@@ -24,6 +24,7 @@
 #pragma once
 
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +37,7 @@
 namespace icts {
 
 class Clock;
+struct SdcClockData;
 class Design
 {
  public:
@@ -51,6 +53,16 @@ class Design
   // Reset design data
   auto reset() -> void;
   auto clone() const -> std::unique_ptr<Design>;
+
+  // Preserve input ownership and the resolved SDC policy across speculative CTS clones.
+  void rememberInputObjects();
+  void applyEditConstraints(const SdcClockData& constraints);
+  auto isInputInst(const std::string& name) const -> bool { return _input_insts.contains(name); }
+  auto isInputNet(const std::string& name) const -> bool { return _input_nets.contains(name); }
+  auto dont_touch_insts() const -> const std::set<std::string>& { return _dont_touch_insts; }
+  auto size_only_insts() const -> const std::set<std::string>& { return _size_only_insts; }
+  auto dont_touch_nets() const -> const std::set<std::string>& { return _dont_touch_nets; }
+  auto protectsConnections(const Net& net) const -> bool;
 
   // Getter
   auto get_clocks() const -> std::vector<Clock*>;
@@ -99,6 +111,11 @@ class Design
   std::unordered_map<std::string, Net*> _net_by_name;
   std::unordered_map<const Net*, std::string> _net_name_by_net;
   ClockDAG _clock_dag;
+  std::set<std::string> _input_insts;
+  std::set<std::string> _input_nets;
+  std::set<std::string> _dont_touch_insts;
+  std::set<std::string> _size_only_insts;
+  std::set<std::string> _dont_touch_nets;
 };
 
 }  // namespace icts

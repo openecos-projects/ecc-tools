@@ -19,6 +19,7 @@ class CtsDesignSource
   virtual auto isLayoutReady() const noexcept -> bool = 0;
   virtual auto readClockData(const std::string& work_dir) const -> SdcClockData = 0;
   virtual auto findLibertyCell(const std::string& master) const -> idb::LibCell* = 0;
+  virtual auto isPreexistingRoutedNet(const std::string& name) const -> bool = 0;
   virtual auto queryDbUnit() const -> std::optional<int32_t> = 0;
   virtual auto withinCore(int32_t x, int32_t y) const -> std::optional<bool> = 0;
   virtual auto queryInstGeometry(const std::string& name) const -> std::optional<WrapperCellGeometry> = 0;

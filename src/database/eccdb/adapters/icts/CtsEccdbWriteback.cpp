@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <map>
 #include <optional>
@@ -178,6 +179,8 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
     ::icts::Inst* cts = nullptr;
     LibraryCellMasterId master;
     std::vector<CtsPgTermBinding> pg_bindings;
+    bool write_instance;
+    bool size_only;
   };
   std::vector<InstancePlan> instances;
   instances.reserve(design.get_insts().size());
@@ -192,18 +195,30 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
       return summary;
     }
     const auto existing = netlist.findInstance(cts_instance->get_name());
+    if (static_cast<bool>(existing) != design.isInputInst(cts_instance->get_name())) {
+      summary.reason = "cts_instance_input_changed_or_name_collision:" + cts_instance->get_name();
+      return summary;
+    }
+    const bool size_only = design.size_only_insts().contains(cts_instance->get_name());
     bool writes_instance = true;
     if (existing) {
       const auto& current = netlist.instance(existing);
+      const bool fixed = current.placement_status == DesignPlacementStatus::kFixed || current.placement_status == DesignPlacementStatus::kCover;
+      const bool immutable = fixed || design.dont_touch_insts().contains(current.name);
+      const bool moved = current.origin != Point{cts_instance->get_location().get_x(), cts_instance->get_location().get_y()};
+      if ((immutable && current.master != master) || ((immutable || size_only) && moved)) {
+        summary.reason = "protected_cts_instance_edit:" + current.name;
+        return summary;
+      }
       if (current.source != DesignInstanceSource::kTiming && current.master != master) {
         summary.reason = "non_timing_instance_master_conflict:" + cts_instance->get_name();
         return summary;
       }
-      writes_instance = current.source == DesignInstanceSource::kTiming;
+      writes_instance = current.source == DesignInstanceSource::kTiming && !immutable && (moved || current.master != master);
     }
 
     std::vector<CtsPgTermBinding> pg_bindings;
-    if (writes_instance) {
+    if (writes_instance && !size_only) {
       for (const auto master_term_id : master_terms.masterTerms(master)) {
         const auto& master_term = master_terms.masterTerm(master_term_id);
         const auto resolved = resolveCtsPgBinding(pg_binding_index, master_term);
@@ -230,28 +245,112 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
         }
       }
     }
-    instances.push_back(InstancePlan{.cts = cts_instance, .master = master, .pg_bindings = std::move(pg_bindings)});
+    instances.push_back(InstancePlan{.cts = cts_instance, .master = master, .pg_bindings = std::move(pg_bindings),
+                                     .write_instance = writes_instance, .size_only = size_only});
   }
 
-  std::unordered_map<const ::icts::Pin*, const ::icts::Net*> owner_by_pin;
+  // Validate both ends of a rewire under the same lock used to commit it.
+  // A route may have been added since input, and an edit may target a fresh
+  // net while detaching its load from a protected or unrelated source.
+  std::unordered_set<const ::icts::Net*> preserved_nets;
+  std::unordered_set<const ::icts::Pin*> claimed_pins;
+  std::unordered_set<uint64_t> claimed_instance_terms;
+  std::unordered_set<uint64_t> claimed_block_terms;
   for (auto* cts_net : nets) {
     if (cts_net == nullptr || cts_net->get_name().empty() || cts_net->get_driver() == nullptr) {
       summary.reason = "invalid_cts_net";
       summary.failed_net = cts_net == nullptr ? std::string{} : cts_net->get_name();
       return summary;
     }
-    const auto claim = [&](const ::icts::Pin* pin) { return pin != nullptr && owner_by_pin.emplace(pin, cts_net).second; };
-    if (!claim(cts_net->get_driver())) {
-      summary.reason = "cts_pin_drives_multiple_clock_nets";
-      summary.failed_net = cts_net->get_name();
+    const auto& name = cts_net->get_name();
+    const auto existing = netlist.findRegularNet(name);
+    if (static_cast<bool>(existing) != design.isInputNet(name) || (!existing && netlist.findSpecialNet(name))) {
+      summary.reason = "cts_net_input_changed_or_name_collision:" + name;
+      summary.failed_net = name;
       return summary;
     }
-    for (const auto* pin : cts_net->get_loads()) {
-      if (!claim(pin)) {
+    if (existing && isPreexistingRoutedNet(name)) {
+      summary.reason = "preexisting_routed_clock_net_unsupported:" + name;
+      summary.failed_net = name;
+      return summary;
+    }
+    const bool preserved = design.protectsConnections(*cts_net);
+    const auto claim = [&](const ::icts::Pin* pin) {
+      if (!pin || !claimed_pins.insert(pin).second) {
         summary.reason = "cts_pin_belongs_to_multiple_clock_nets";
-        summary.failed_net = cts_net->get_name();
+        return false;
+      }
+      DesignNetId source;
+      if (const auto* inst = pin->get_inst()) {
+        const auto instance = netlist.findInstance(inst->get_name());
+        if (instance) {
+          const auto term = netlist.findInstanceTerm(instance, pin->get_name());
+          if (!term) {
+            summary.reason = "cts_instance_term_missing:" + inst->get_name() + "/" + pin->get_name();
+            return false;
+          }
+          if (!claimed_instance_terms.insert(term.packed()).second) {
+            summary.reason = "duplicate_cts_instance_term:" + inst->get_name() + "/" + pin->get_name();
+            return false;
+          }
+          source = netlist.instanceTerm(term).net;
+        }
+      } else {
+        const auto term = netlist.findBlockTerm(pin->get_name());
+        if (!term) {
+          summary.reason = "cts_block_term_missing:" + pin->get_name();
+          return false;
+        }
+        if (!claimed_block_terms.insert(term.packed()).second) {
+          summary.reason = "duplicate_cts_block_term:" + pin->get_name();
+          return false;
+        }
+        source = netlist.blockTerm(term).net;
+      }
+      if (preserved && (!existing || source != existing)) {
+        summary.reason = "protected_cts_connection_edit:" + name;
+        return false;
+      }
+      if (source && source != existing) {
+        const auto& origin = netlist.net(source).name;
+        if (!design.isInputNet(origin) || design.dont_touch_nets().contains(origin) || isPreexistingRoutedNet(origin)) {
+          summary.reason = "cts_cannot_detach_from_input_net:" + origin;
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!claim(cts_net->get_driver()) || !std::ranges::all_of(cts_net->get_loads(), claim)
+        || !std::ranges::all_of(cts_net->get_ignore_loads(), claim)) {
+      summary.failed_net = name;
+      return summary;
+    }
+    if (preserved) {
+      const auto count = 1U + cts_net->get_loads().size() + cts_net->get_ignore_loads().size();
+      if (netlist.instanceTerms(existing).size() + netlist.blockTerms(existing).size() != count) {
+        summary.reason = "protected_cts_connection_edit:" + name;
+        summary.failed_net = name;
         return summary;
       }
+      preserved_nets.insert(cts_net);
+    }
+  }
+
+  // replaceNetConnections also disconnects omitted terminals. Every original
+  // endpoint must therefore have a destination, even when a split moves it
+  // from the input clock to a newly created branch.
+  for (const auto* net : nets) {
+    const auto existing = netlist.findRegularNet(net->get_name());
+    if (!existing) {
+      continue;
+    }
+    const auto missing_instance = [&](auto id) { return !claimed_instance_terms.contains(id.packed()); };
+    const auto missing_port = [&](auto id) { return !claimed_block_terms.contains(id.packed()); };
+    if (std::ranges::any_of(netlist.instanceTerms(existing), missing_instance)
+        || std::ranges::any_of(netlist.blockTerms(existing), missing_port)) {
+      summary.reason = "cts_unclaimed_input_connection:" + net->get_name();
+      summary.failed_net = net->get_name();
+      return summary;
     }
   }
 
@@ -261,19 +360,20 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
     CtsWritebackRollback rollback(*_context, instances.size(), nets.size());
 
     for (const auto& plan : instances) {
+      if (!plan.write_instance) {
+        continue;
+      }
       const auto existing = netlist.findInstance(plan.cts->get_name());
       if (existing) {
         const auto& current = netlist.instance(existing);
-        const auto is_timing_instance = current.source == DesignInstanceSource::kTiming;
-        if (!is_timing_instance) {
-          continue;
-        }
         rollback.rememberInstance(existing);
         if (current.master != plan.master) {
           instance_service.swapMasterCompatible(existing, plan.master);
         }
-        instance_service.place(existing, Point{plan.cts->get_location().get_x(), plan.cts->get_location().get_y()}, DesignOrientation::kN,
-                               DesignPlacementStatus::kPlaced);
+        if (!plan.size_only) {
+          instance_service.place(existing, Point{plan.cts->get_location().get_x(), plan.cts->get_location().get_y()}, current.orientation,
+                                 DesignPlacementStatus::kPlaced);
+        }
       } else {
         rollback.created_instances.push_back(
             instance_service.create(DesignInstance{.name = plan.cts->get_name(),
@@ -314,6 +414,9 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
     }
 
     for (auto* cts_net : nets) {
+      if (preserved_nets.contains(cts_net)) {
+        continue;
+      }
       auto net = netlist.findRegularNet(cts_net->get_name());
       if (!net) {
         net = connectivity_service.createNet(

@@ -272,6 +272,9 @@ auto CollectClockSizingBuffers(const Design& design, const FastSTA& fast_sta, Fa
       ++not_buffer_count;
       continue;
     }
+    if (design.dont_touch_insts().contains(inst->get_name())) {
+      continue;
+    }
     if (FindMasterInfo(master_infos, fast_sta_buffer.cell_master) == nullptr) {
       ++master_mismatch_count;
       continue;
