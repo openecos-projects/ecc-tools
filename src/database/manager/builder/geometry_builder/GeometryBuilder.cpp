@@ -6,12 +6,14 @@
 #include <limits>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <algorithm>
 #include <limits>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "IdbBlockages.h"
@@ -1314,7 +1316,7 @@ void visit_regular_metal(idb::IdbRegularWireSegment* segment, OwnerRef owner, Em
 
 // Rebuild and incremental sync must assign identical paths, including each polyline leg.
 template <class EmitMetal, class EmitVia>
-void visit_special_wires(idb::IdbSpecialWireList* wires, OwnerType type, OwnerId owner_id, EmitMetal emit_metal, EmitVia emit_via)
+void visit_special_wires(const idb::IdbSpecialWireList* wires, OwnerType type, OwnerId owner_id, EmitMetal emit_metal, EmitVia emit_via)
 {
   if (!wires) {
     return;
@@ -1699,7 +1701,7 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
       }
 
       visit_special_wires(
-          net->get_special_wire_list(), OwnerType::kNetWireSegment, net_owner_id,
+          std::as_const(*net).get_special_wire_list(), OwnerType::kNetWireSegment, net_owner_id,
           [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
             result.net_wire_shape_count += emit_rect_if_present(store, layer, bbox, owner, flags) != 0;
           },
@@ -2286,7 +2288,7 @@ GeometrySyncResult GeometryBuilder::sync_net(idb::IdbDesign& design, idb::IdbNet
   }
 
   visit_special_wires(
-      net.get_special_wire_list(), OwnerType::kNetWireSegment, owner_id,
+      std::as_const(net).get_special_wire_list(), OwnerType::kNetWireSegment, owner_id,
       [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
         reconcile_rect_shape(store, owner.type, owner.owner_id, layer, bbox, owner, seen_shape_ids, result, flags);
       },

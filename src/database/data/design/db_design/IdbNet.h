@@ -67,9 +67,9 @@ END NETS
 #include "../IdbEnum.h"
 // #include "IdbInstance.h"
 #include "../../../basic/geometry/IdbGeometry.h"
+#include "../IdbNonDefaultRule.h"
 #include "../IdbObject.h"
 #include "IdbPins.h"
-#include "../IdbNonDefaultRule.h"
 #include "IdbRegularWire.h"
 #include "IdbSpecialWire.h"
 
@@ -102,10 +102,10 @@ class IdbNet : public IdbObject
   IdbNet();
   ~IdbNet();
 
-  const std::string& get_non_default_rule_name() const { return _non_default_rule_name; }
-  void set_non_default_rule_name(const std::string& name) { _non_default_rule_name = name; }
+  const std::string& get_non_default_rule_name() const;
+  void set_non_default_rule_name(const std::string& name);
   const IdbNonDefaultRule* find_non_default_rule(const std::string& name) const;
-  const IdbNonDefaultRule* get_non_default_rule() const { return find_non_default_rule(_non_default_rule_name); }
+  const IdbNonDefaultRule* get_non_default_rule() const { return find_non_default_rule(get_non_default_rule_name()); }
 
   // getter
   const string& get_net_name() const { return _net_name; }
@@ -121,12 +121,12 @@ class IdbNet : public IdbObject
   bool is_pdn() const { return _connect_type == IdbConnectType::kPower || _connect_type == IdbConnectType::kGround; }
   bool is_power() { return _connect_type == IdbConnectType::kPower ? true : false; }
   bool is_ground() { return _connect_type == IdbConnectType::kGround ? true : false; }
-  const IdbInstanceType get_source_type() { return _source_type; }
-  const int32_t get_weight() { return _weight; }
+  IdbInstanceType get_source_type() { return _source_type; }
+  int32_t get_weight() { return _weight; }
   const string get_original_net_name() const { return _original_net_name ? *_original_net_name : string{}; }
-  const int32_t get_xtalk() { return _xtalk; }
-  const bool is_fix_bump() { return _fix_bump; }
-  const double get_frequency() { return _frequency; }
+  int32_t get_xtalk() { return _xtalk; }
+  bool is_fix_bump() { return _fix_bump; }
+  double get_frequency() { return _frequency; }
 
   IdbCoordinate<int32_t>* get_average_coordinate() { return _has_average_coordinate ? &_average_coordinate : nullptr; }
   const string& get_net_name_ref() const { return _net_name; }
@@ -153,7 +153,7 @@ class IdbNet : public IdbObject
       }
     };
     traverse(wires());
-    traverse(_special_wire_list->get_wire_list());
+    traverse(special_wires());
   }
 
   // Separate array members are electrically independent until metal connects them.
@@ -162,10 +162,13 @@ class IdbNet : public IdbObject
   IdbInstanceList* get_instance_list() { return _instance_list; }
   IdbRegularWireList* get_wire_list();
   const std::vector<IdbRegularWire*>& wires() const;
-  IdbSpecialWireList* get_special_wire_list() { return _special_wire_list; }
-  const IdbSpecialWireList* get_special_wire_list() const { return _special_wire_list; }
-  bool has_special_wires() const { return _special_wire_list->get_num() != 0; }
-  void clear_special_wire_list() { _special_wire_list->reset(); }
+  // Use the const view for traversal, even on a mutable net. Only writers
+  // request a mutable list and materialize the optional DEF attributes.
+  IdbSpecialWireList* get_special_wire_list();
+  const IdbSpecialWireList* get_special_wire_list() const;
+  const std::vector<IdbSpecialWire*>& special_wires() const { return get_special_wire_list()->get_wire_list(); }
+  bool has_special_wires() const { return !special_wires().empty(); }
+  void clear_special_wire_list();
   bool has_regular_def_section() const { return _has_regular_def_section; }
   bool has_special_def_section() const { return _has_special_def_section; }
   bool has_explicit_non_pg_special_use() const
@@ -176,12 +179,12 @@ class IdbNet : public IdbObject
   // and unexpanded wildcard connections visible to connectivity checks.
   bool is_pinless_special_net() const
   {
-    return has_special_def_section() && !has_regular_def_section() && _special_pin_patterns.empty() && get_pin_number() == 0;
+    return has_special_def_section() && !has_regular_def_section() && get_special_pin_patterns().empty() && get_pin_number() == 0;
   }
   void set_has_regular_def_section(bool value = true) { _has_regular_def_section = value; }
   void set_has_special_def_section(bool value = true) { _has_special_def_section = value; }
-  const auto& get_special_pin_patterns() const { return _special_pin_patterns; }
-  void clear_special_pin_patterns() { _special_pin_patterns.clear(); }
+  const std::vector<std::string>& get_special_pin_patterns() const;
+  void clear_special_pin_patterns();
   void add_special_pin_pattern(const std::string& pattern);
 
   bool has_unmodeled_def_routing() const { return _has_unmodeled_def_routing; }
@@ -240,13 +243,15 @@ class IdbNet : public IdbObject
 
   int32_t _weight;
   int32_t _xtalk;
-  std::string _non_default_rule_name;
   IdbInstanceType _source_type;
   IdbConnectType _connect_type = IdbConnectType::kNone;
   bool _fix_bump;
+  bool _has_average_coordinate = false;
+  bool _has_regular_def_section = false;
+  bool _has_special_def_section = false;
+  bool _has_unmodeled_def_routing = false;
   double _frequency;
   IdbCoordinate<int32_t> _average_coordinate;
-  bool _has_average_coordinate = false;
 
   //------------------------tbd----------------
   // shiled Net
@@ -262,11 +267,10 @@ class IdbNet : public IdbObject
   IdbPins* _instance_pin_list;
   IdbInstanceList* _instance_list;
   std::unique_ptr<IdbRegularWireList> _wire_list;
-  IdbSpecialWireList* _special_wire_list;
-  bool _has_regular_def_section = false;
-  bool _has_special_def_section = false;
-  std::vector<std::string> _special_pin_patterns;
-  bool _has_unmodeled_def_routing = false;
+
+  struct SpecialData;
+  SpecialData& ensure_special();
+  std::unique_ptr<SpecialData> _special;
 };
 
 class IdbNetList

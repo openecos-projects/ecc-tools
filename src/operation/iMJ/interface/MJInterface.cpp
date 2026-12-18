@@ -619,7 +619,9 @@ void MJInterface::wrapCutRouteList(DCNet& net)
   } else {
     auto* owner = design->get_net_list()->get_net_list()[net.get_source_idx()];
     append(owner->get_wire_list());
-    append(owner->get_special_wire_list());
+    if (owner->has_special_wires()) {
+      append(owner->get_special_wire_list());
+    }
   }
 }
 

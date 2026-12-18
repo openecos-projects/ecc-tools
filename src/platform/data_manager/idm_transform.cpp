@@ -301,7 +301,7 @@ bool DataManager::transformByDie()
         alignSignalSegment(segment);
       }
     }
-    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+    for (auto* wire : net->special_wires()) {
       for (auto* segment : wire->get_segment_list()) {
         alignSpecialSegment(segment);
       }

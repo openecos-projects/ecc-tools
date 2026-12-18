@@ -1941,7 +1941,9 @@ void RTInterface::wrapObstacleList()
       if ((net->has_special_wires() || net->get_wire_list()->get_num()) && should_skip(net)) {
         // Skipped nets receive no replacement. Both sections remain fixed.
         add_fixed(net->get_wire_list(), -1);
-        add_fixed(net->get_special_wire_list(), -1);
+        if (net->has_special_wires()) {
+          add_fixed(net->get_special_wire_list(), -1);
+        }
       }
     }
     // io pin without net

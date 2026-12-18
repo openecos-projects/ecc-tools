@@ -840,7 +840,7 @@ int32_t Def2GdsWrite::write_net()
     auto* cell = createCell(net->get_net_name());
     addReferenceDefault(cell);
 
-    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+    for (auto* wire : net->special_wires()) {
       write_specialnet_wire(cell, wire);
     }
     if (net->get_wire_list() != nullptr && net->get_wire_list()->get_num() > 0) {

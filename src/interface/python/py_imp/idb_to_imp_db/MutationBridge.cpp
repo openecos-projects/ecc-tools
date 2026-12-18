@@ -798,7 +798,7 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
           }
         }
       }
-      special = net->get_special_wire_list()->get_wire_list();
+      special = net->special_wires();
       patterns = net->get_special_pin_patterns();
       regular_section = net->has_regular_def_section();
       special_section = net->has_special_def_section();
@@ -815,7 +815,9 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
         segment->set_taper_rule_name("");
         segment->set_taper(taper);
       }
-      net->get_special_wire_list()->get_wire_list() = special;
+      if (!special.empty() || net->has_special_wires()) {
+        net->get_special_wire_list()->get_wire_list() = special;
+      }
       net->clear_special_pin_patterns();
       for (const auto& pattern : patterns) {
         net->add_special_pin_pattern(pattern);

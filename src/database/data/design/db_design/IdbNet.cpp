@@ -42,6 +42,65 @@ namespace idb {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+struct IdbNet::SpecialData
+{
+  std::string rule_name;
+  IdbSpecialWireList wires;
+  std::vector<std::string> pin_patterns;
+};
+
+IdbNet::SpecialData& IdbNet::ensure_special()
+{
+  if (!_special) {
+    _special = std::make_unique<SpecialData>();
+  }
+  return *_special;
+}
+
+const std::string& IdbNet::get_non_default_rule_name() const
+{
+  static const std::string empty;
+  return _special ? _special->rule_name : empty;
+}
+
+void IdbNet::set_non_default_rule_name(const std::string& name)
+{
+  if (_special || !name.empty()) {
+    ensure_special().rule_name = name;
+  }
+}
+
+IdbSpecialWireList* IdbNet::get_special_wire_list()
+{
+  return &ensure_special().wires;
+}
+
+const IdbSpecialWireList* IdbNet::get_special_wire_list() const
+{
+  static const IdbSpecialWireList empty;
+  return _special ? &_special->wires : &empty;
+}
+
+void IdbNet::clear_special_wire_list()
+{
+  if (_special) {
+    _special->wires.reset();
+  }
+}
+
+const std::vector<std::string>& IdbNet::get_special_pin_patterns() const
+{
+  static const std::vector<std::string> empty;
+  return _special ? _special->pin_patterns : empty;
+}
+
+void IdbNet::clear_special_pin_patterns()
+{
+  if (_special) {
+    _special->pin_patterns.clear();
+  }
+}
+
 IdbNet::IdbNet()
 {
   _net_name = "";
@@ -54,13 +113,10 @@ IdbNet::IdbNet()
   _frequency = -1;
   _instance_pin_list = new IdbPins();
   _instance_list = new IdbInstanceList();
-
-  _special_wire_list = new IdbSpecialWireList();
 }
 
 IdbNet::~IdbNet()
 {
-  delete _special_wire_list;
   delete _instance_pin_list;
   _instance_list->reset(false);
   delete _instance_list;
@@ -220,8 +276,9 @@ IdbRect* IdbNet::get_bounding_box()
 
 void IdbNet::add_special_pin_pattern(const std::string& pattern)
 {
-  if (std::find(_special_pin_patterns.begin(), _special_pin_patterns.end(), pattern) == _special_pin_patterns.end()) {
-    _special_pin_patterns.push_back(pattern);
+  auto& patterns = ensure_special().pin_patterns;
+  if (std::find(patterns.begin(), patterns.end(), pattern) == patterns.end()) {
+    patterns.push_back(pattern);
   }
 }
 
@@ -465,7 +522,7 @@ uint64_t IdbNet::get_segment_num() const
   for (auto* wire : wires()) {
     count += wire->get_num();
   }
-  for (auto* wire : _special_wire_list->get_wire_list()) {
+  for (auto* wire : special_wires()) {
     count += wire->get_num();
   }
   return count;
@@ -491,7 +548,7 @@ uint IdbNet::get_via_num() const
   for (auto* wire : wires()) {
     count += wire->get_via_num();
   }
-  for (auto* wire : _special_wire_list->get_wire_list()) {
+  for (auto* wire : special_wires()) {
     count += wire->get_via_num();
   }
   return count;
@@ -500,7 +557,7 @@ uint IdbNet::get_via_num() const
 uint64_t IdbNet::wireLength()
 {
   uint64_t length = _wire_list ? _wire_list->wireLength() : 0;
-  for (auto* wire : _special_wire_list->get_wire_list()) {
+  for (auto* wire : special_wires()) {
     for (auto* segment : wire->segments()) {
       length += segment->length();
     }
@@ -516,7 +573,7 @@ uint64_t IdbNet::get_via_number()
       number += segment->get_via_list().size();
     }
   }
-  for (auto* wire : _special_wire_list->get_wire_list()) {
+  for (auto* wire : special_wires()) {
     number += wire->get_via_num();
   }
   return number;

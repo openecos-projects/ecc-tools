@@ -720,10 +720,12 @@ bool IdbDesign::mergeNetInto(const std::string& target_net_name, const std::stri
       target_net->get_wire_list()->add_wire(wire);
     }
     source_wires.clear();
-    auto& target_special = target_net->get_special_wire_list()->get_wire_list();
-    auto& source_special = source_net->get_special_wire_list()->get_wire_list();
-    target_special.insert(target_special.end(), source_special.begin(), source_special.end());
-    source_special.clear();
+    if (source_net->has_special_wires()) {
+      auto& target_special = target_net->get_special_wire_list()->get_wire_list();
+      auto& source_special = source_net->get_special_wire_list()->get_wire_list();
+      target_special.insert(target_special.end(), source_special.begin(), source_special.end());
+      source_special.clear();
+    }
     for (const auto& pattern : source_net->get_special_pin_patterns()) {
       target_net->add_special_pin_pattern(pattern);
     }

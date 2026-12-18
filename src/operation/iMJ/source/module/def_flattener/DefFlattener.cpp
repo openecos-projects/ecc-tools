@@ -901,7 +901,7 @@ bool DefFlattener::validateDFDesignData(DFModel&, idb::IdbDesign* source_design)
     if (source_net == nullptr) {
       continue;
     }
-    for (auto* wire : source_net->get_special_wire_list()->get_wire_list()) {
+    for (auto* wire : source_net->special_wires()) {
       if (!validateDFSpecialWire(wire)) {
         return false;
       }
@@ -1405,7 +1405,7 @@ void DefFlattener::copyRegularNetWireList(DFModel& df_model, idb::IdbDesign* out
       for (const auto& pattern : source_net->get_special_pin_patterns()) {
         output_pg_net->add_wildcard_instance_pin(pattern);
       }
-      for (auto* wire : source_net->get_special_wire_list()->get_wire_list()) {
+      for (auto* wire : source_net->special_wires()) {
         copySpecialWire(output_design, output_pg_net->get_wire_list(), wire, transform);
       }
       for (idb::IdbRegularWire* source_wire : source_net->get_wire_list()->get_wire_list()) {
@@ -1422,7 +1422,7 @@ void DefFlattener::copyRegularNetWireList(DFModel& df_model, idb::IdbDesign* out
       }
       output_net->set_non_default_rule_name(source_rule);
     }
-    for (auto* wire : source_net->get_special_wire_list()->get_wire_list()) {
+    for (auto* wire : source_net->special_wires()) {
       copySpecialWire(output_design, output_net->get_special_wire_list(), wire, transform);
     }
     for (idb::IdbRegularWire* source_wire : source_net->get_wire_list()->get_wire_list()) {

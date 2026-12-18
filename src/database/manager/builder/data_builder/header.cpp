@@ -1193,7 +1193,7 @@ IdbSpecialWire* read_special_wire(BinaryReader& reader, IdbLayers* layers, IdbVi
   return wire;
 }
 
-void write_special_wire_list(BinaryWriter& writer, IdbSpecialWireList* list)
+void write_special_wire_list(BinaryWriter& writer, const IdbSpecialWireList* list)
 {
   const auto& wires = list->get_wire_list();
   writer.write(static_cast<uint64_t>(wires.size()));
@@ -1202,13 +1202,14 @@ void write_special_wire_list(BinaryWriter& writer, IdbSpecialWireList* list)
   }
 }
 
-void read_special_wire_list(BinaryReader& reader, IdbSpecialWireList* list, IdbLayout* layout, IdbVias* vias)
+template <class GetList>
+void read_special_wire_list(BinaryReader& reader, GetList get_list, IdbLayout* layout, IdbVias* vias)
 {
   uint64_t count = 0;
   reader.read(count);
   for (uint64_t i = 0; i < count; ++i) {
     if (auto* wire = read_special_wire(reader, layout->get_layers(), layout->get_via_rule_list(), vias, layout->get_via_list())) {
-      list->add_wire(wire);
+      get_list()->add_wire(wire);
     }
   }
 }
@@ -2398,7 +2399,7 @@ void write_design_nets(const std::string& folder, IdbDesign* design)
     for (const auto& pattern : net->get_special_pin_patterns()) {
       writer.write_string(pattern);
     }
-    write_special_wire_list(writer, net->get_special_wire_list());
+    write_special_wire_list(writer, std::as_const(*net).get_special_wire_list());
   }
 }
 
@@ -2466,7 +2467,7 @@ void read_design_nets(const std::string& folder, IdbDesign* design, IdbLayout* l
         for (uint64_t j = 0; j < patterns; ++j) {
           net->add_special_pin_pattern(reader.read_string());
         }
-        read_special_wire_list(reader, net->get_special_wire_list(), layout, design->get_via_list());
+        read_special_wire_list(reader, [net] { return net->get_special_wire_list(); }, layout, design->get_via_list());
       } else {
         net->set_has_regular_def_section();
         net->set_has_special_def_section(false);
@@ -2546,7 +2547,7 @@ void read_design_special_nets(const std::string& folder, IdbDesign* design, IdbL
       }
     }
 
-    read_special_wire_list(reader, net->get_wire_list(), layout, design->get_via_list());
+    read_special_wire_list(reader, [net] { return net->get_wire_list(); }, layout, design->get_via_list());
   }
 }
 

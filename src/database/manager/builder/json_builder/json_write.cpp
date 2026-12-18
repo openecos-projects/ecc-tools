@@ -719,7 +719,7 @@ int32_t Gds2JsonWrite::write_net()
 
     JsonStruct* json_struct = new JsonStruct(net->get_net_name());
 
-    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+    for (auto* wire : net->special_wires()) {
       write_specialnet_wire(json_struct, wire);
     }
     if (net->get_wire_list()->get_num() > 0) {

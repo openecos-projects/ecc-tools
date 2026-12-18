@@ -1097,7 +1097,7 @@ int32_t DefWrite::write_special_net()
     if (!mixed || !net->is_pdn()) {
       write_net_attributes(net, mixed);
     }
-    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+    for (auto* wire : net->special_wires()) {
       if (write_specialnet_wire(wire) != kDbSuccess) {
         ECCLOG.warn(ecc::Loc::current(), "Invalid SPECIALNETS geometry on net ", net->get_net_name());
         return kDbFail;
