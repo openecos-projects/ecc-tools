@@ -48,11 +48,13 @@ inline void validateSupplyName(idb::IdbDesign& design, const std::string& name, 
   if (!logical) {
     return;
   }
-  // A Verilog supply can initially be a plain unrouted signal. Only these
-  // aliases can be removed after checking the PG terminal coverage.
+  // A Verilog supply can initially be a plain unrouted signal, including after
+  // passing through an intermediate pre-PDN DEF (pre_floorplan -> DEF -> post_floorplan).
+  // Only unrouted aliases without an existing SPECIALNETS entry can be removed
+  // after checking PG terminal coverage in outputPGNetList().
   const auto type = logical->get_connect_type();
-  const bool alias = (type == Type::kNone || type == Type::kSignal) && !logical->has_regular_def_section() && !logical->has_special_def_section()
-                     && logical->get_segment_num() == 0;
+  const bool alias = (type == Type::kNone || type == Type::kSignal) && !logical->has_special_def_section() && !logical->has_special_wires()
+                     && logical->get_segment_num() == 0 && (!logical->has_regular_def_section() || supply == nullptr);
   const bool matching_pg = (logical->is_pdn() && type == expected) || matchesPhysicalSupply(*logical, supply);
   if (!alias && !matching_pg) {
     FPLOG.error(Loc::current(), "SPECIALNETS/NETS name conflict: '", name, "'.");
