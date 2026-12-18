@@ -108,6 +108,7 @@ class PWInterface
   void initPW(std::map<std::string, std::any> config_map);
   // After initialization (including SDC), the caller may release the borrowed inputs.
   void releaseTransientInputs() noexcept;
+  [[nodiscard]] std::optional<double> shortestClockPeriodNs() const;
   ecc::PowerDataset runPW(
       ecc::PowerMode mode = ecc::PowerMode::kAverage,
       std::optional<double> window_ns = std::nullopt

@@ -707,6 +707,9 @@ std::filesystem::path runPw(eccdb::DatabaseContext& context, const Json& options
         liberty.clear();
         spef.reset();
         vcd.reset();
+        // Only the legacy peak flag inferred a window from the SDC clocks.
+        // Explicit windowed mode still requires the caller's duration.
+        if (peak && !window_ns) window_ns = interface.shortestClockPeriodNs();
         dataset = interface.runPW(mode, window_ns).path;
         interface.destroyPW();
       });

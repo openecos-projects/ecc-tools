@@ -120,6 +120,18 @@ void PWInterface::initPW(std::map<std::string, std::any> config_map)
   PWLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
+std::optional<double> PWInterface::shortestClockPeriodNs() const
+{
+  std::optional<double> result;
+  for (const auto& [name, clock] : PWDM.getDatabase().get_timing_constraint().get_clock_map()) {
+    const double period = clock.get_period();
+    if (std::isfinite(period) && period > 0.0 && (!result || period < *result)) {
+      result = period;
+    }
+  }
+  return result;
+}
+
 ecc::PowerDataset PWInterface::runPW(ecc::PowerMode mode, std::optional<double> window_ns)
 {
   Monitor monitor;

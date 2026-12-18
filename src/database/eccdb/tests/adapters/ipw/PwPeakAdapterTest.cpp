@@ -144,6 +144,16 @@ $end
   const nlohmann::json options{{"temp_directory_path", output.string()}, {"thread_number", 1}, {"peak", peak},
                               {"average", !peak}, {"liberty_files", {liberty.string()}},
                               {"sdc_file", sdc.string()}, {"spef_file", spef.string()}, {"vcd_file", vcd.string()}};
+  if (peak) {
+    auto explicit_mode = options;
+    explicit_mode.erase("peak");
+    explicit_mode.erase("average");
+    explicit_mode["mode"] = "windowed";
+    explicit_mode["temp_directory_path"] = (_dir / "windowed").string();
+    EXPECT_THROW(ecc::scripting::runTool(database, "pw", {}, explicit_mode.dump()), std::invalid_argument);
+    explicit_mode["window_ns"] = 4.0;
+    ASSERT_NO_THROW(ecc::scripting::runTool(database, "pw", {}, explicit_mode.dump()));
+  }
   ASSERT_NO_THROW(ecc::scripting::runTool(database, "pw", {}, options.dump()));
   for (const auto& path : fs::recursive_directory_iterator(output)) {
     if (path.path().filename() != "power.rpt") continue;

@@ -113,8 +113,10 @@ db.write_def("out/edited.def")
 ```
 
 The MJ temporary directory is recreated by the tool. Give each stage its own
-output directory. In this checkout, PW uses the averaged `runPW()` API;
-`peak=True` raises an error because the newer peak-flow API is unavailable.
+output directory. PW returns the path of the published power dataset. It
+defaults to `mode="average"`. For windowed analysis, pass `mode="windowed"`,
+a positive `window_ns` and a `vcd_file`. The legacy `peak=True` option uses the
+shortest positive SDC clock period if no window duration is supplied.
 
 Binary v3 supports a single bundle or separate technology, library, and design
 archives. The three-file format requires matching Tech, Library, and Design schema revisions. Liberty, SDC, and SPEF files are explicit tool
