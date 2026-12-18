@@ -525,7 +525,9 @@ auto ResetTiming(FastStaContext& context) -> void
   context.logic_tags_valid = false;
   context.logic_tags_by_node.clear();
   for (auto& node : context.nodes) {
-    if (node.hasSide()) {
+    const auto& previous = node.side();
+    if (previous.clock_scalar_timing.hasValue() || previous.early_timing.hasValue() || previous.late_timing.hasValue() || previous.clock_early_timing.hasValue()
+        || previous.clock_late_timing.hasValue() || !previous.clock_worst_slew_timing.empty()) {
       auto& side = node.editSide();
       side.clock_scalar_timing = {};
       side.early_timing = {};

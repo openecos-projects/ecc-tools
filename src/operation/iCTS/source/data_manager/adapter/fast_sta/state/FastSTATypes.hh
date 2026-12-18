@@ -263,9 +263,32 @@ struct FastStaGateResizeMeasurements
   std::map<std::string, double> arrival_ns;
   std::map<std::string, double> electrical_excess;
   std::map<std::string, double> pulse_margin_ns;
-  std::map<std::string, double> slack_ns;
+  struct Relation
+  {
+    double slack_ns;
+    double directed_skew_ns;
+    bool hold;
+    auto operator==(const Relation&) const -> bool = default;
+  };
+  std::map<std::string, Relation> relations;
+  // Keep the gate's own hold relations available for final certification.
   std::map<std::string, double> hold_slack_ns;
-  std::map<std::string, double> directed_skew_ns;
+  // A bypass only edits the synthesized overlay. Resident pin indexes keep
+  // their identity across the incumbent and trial in the same transaction.
+  struct SkewWitness
+  {
+    FastStaNodeId launch;
+    FastStaNodeId capture;
+    std::string launch_clock;
+    std::string capture_clock;
+    FastStaTransition launch_edge;
+    FastStaTransition capture_edge;
+    FastStaTransition reference_edge;
+    bool setup;
+    double allowed_ns;
+    auto operator==(const SkewWitness&) const -> bool = default;
+  };
+  std::vector<SkewWitness> bypass_skew_witnesses;
   double gate_load_cap_excess_pf = 0.0;
   auto operator==(const FastStaGateResizeMeasurements&) const -> bool = default;
 };
@@ -315,6 +338,7 @@ struct FastStaClockPathLimit
   FastStaTransition late_edge;
   FastStaTransition early_edge;
   double slack_at_zero_skew_ns;
+  FastStaTimingCheckKind kind = FastStaTimingCheckKind::kSetup;
 };
 
 struct FastStaClockPathLimits
@@ -424,6 +448,10 @@ struct FastStaBuildInput
   bool collect_clock_scopes = false;
   // A caller that owns the input snapshot can release it after the final import.
   std::function<void()> release_timing_graph = {};
+  // Gate-resize trials retain rollback state for the whole logic publication.
+  bool compact_trial_timing = false;
+  const FastStaGateResizeMeasurements* gate_trial_baseline = nullptr;
+  bool gate_bypass_trial = false;
 };
 
 struct FastStaBuildResult

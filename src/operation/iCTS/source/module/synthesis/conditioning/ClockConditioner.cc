@@ -629,7 +629,8 @@ auto timingFamily(Wrapper& wrapper, const Config& config, const ClockRouteSegmen
     }
   }
   const auto cap = config.has_sdc_max_cap() ? config.get_sdc_max_cap_pf() : config.get_max_cap();
-  return StageTimingModel::calibrate(drivers, rc, cap, slew);
+  const double design_limit = config.has_sdc_max_transition() ? config.get_sdc_max_transition_ns() : config.get_max_buf_tran();
+  return StageTimingModel::calibrate(drivers, rc, cap, slew, design_limit);
 }
 
 auto safeMuxCap(Wrapper& wrapper, const StageTimingModel& family, const ClockRouteSegmentRc& rc, const std::string& master, const std::string& input,

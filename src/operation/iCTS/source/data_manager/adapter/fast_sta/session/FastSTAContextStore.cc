@@ -243,7 +243,8 @@ void FastStaContextStore::ClockTopologyState::swap(FastStaContext& context)
   std::swap(active_clock_scope_index, context.active_clock_scope_index);
 }
 
-FastStaContextStore::TimingEditState::TimingEditState(FastStaContext& context, const FastStaDirtyRegion* region, bool preserve_power)
+FastStaContextStore::TimingEditState::TimingEditState(FastStaContext& context, const FastStaDirtyRegion* region, bool preserve_power,
+                                                      bool preserve_compact_logic)
     : skew(context.skew),
       summary(context.timing_summary),
       power(context.power),
@@ -252,7 +253,9 @@ FastStaContextStore::TimingEditState::TimingEditState(FastStaContext& context, c
       logic_tags_valid(context.logic_tags_valid),
       clock_timing_valid(context.clock_timing_valid)
 {
-  context.expandLogicTiming();
+  if (!preserve_compact_logic) {
+    context.expandLogicTiming();
+  }
   // Only explicit recovery from an invalid starting state needs a cold
   // snapshot. Normal complete updates keep unchanged logic topology/RC resident.
   if (region == nullptr) {
@@ -298,6 +301,9 @@ void FastStaContextStore::TimingEditState::swap(FastStaContext& context)
   if (topology != nullptr) {
     topology->swap(context);
   }
+  if (signal_rc_storage) {
+    std::swap(context.signal_rc_storage, *signal_rc_storage);
+  }
   for (auto& [id, node] : nodes) {
     std::swap(context.nodes.at(id), node);
   }
@@ -309,6 +315,11 @@ void FastStaContextStore::TimingEditState::swap(FastStaContext& context)
   }
   for (auto& state : logic) {
     state.swap(context);
+  }
+  if (logic_publication) {
+    std::swap(context.logic_timing, logic_publication->timing);
+    std::swap(context.compact_logic_timing, logic_publication->compact_timing);
+    std::swap(context.logic_tags_by_node, logic_publication->tags);
   }
   for (auto& [id, values] : additional_node_power) {
     auto& node = context.nodes.at(id);

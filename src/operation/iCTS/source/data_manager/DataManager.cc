@@ -672,7 +672,7 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
                                                 .defer_logic_timing = true,
                                                 .use_design_clock_order = true,
                                                 .collect_clock_scopes = true});
-    if (!shared.ok()) {
+    if (!shared.ok() || !shared.context_id) {
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_shared_candidate_rejected:" + shared.failure_reason);
     }
     const auto owner = *shared.context_id;
@@ -786,7 +786,7 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
 }
 
 auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts,
-                                        ScopedFastStaContext* reusable_routes) -> DataManagerStatus
+                                        ScopedFastStaContext* reusable_routes, ScopedFastStaContext* verified_timing) -> DataManagerStatus
 {
   if (_timing_contexts.clocks.empty() && !_timing_contexts.unclocked) {
     return design.get_clocks().empty() && !hasTimingConstraints(_timing_constraints)
@@ -800,6 +800,31 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
   }
   TimingContextSet candidate;
   const auto& clocks = design.get_clocks();
+  if (verified_timing != nullptr) {
+    if (const auto id = verified_timing->id(); id && clocks.size() == 1U && _timing_contexts.clocks.size() == 1U && !_timing_contexts.unclocked) {
+      const auto* owner = clocks.front();
+      // The gate hold transaction has already measured this topology with
+      // power enabled. The standard synchronization checks exact input
+      // identity before it can reuse the pending publication.
+      const auto result = _fast_sta.synchronizeClockContext(*id,
+                                                            {.clock = owner,
+                                                             .constraints = &_timing_constraints,
+                                                             .require_power = true,
+                                                             .committed_design = &design,
+                                                             .committed_layout = &clock_layout,
+                                                             .propagate_all_clocks = true},
+                                                            reusable_routes == nullptr ? std::nullopt : reusable_routes->id());
+      if (result.ok()) {
+        if (const auto released = verified_timing->release()) {
+          candidate.clocks.emplace(std::pair{owner->get_clock_name(), owner->get_clock_net_name()}, *released);
+          CTSLOG.info(Loc::current(), "FastSTA synthesis commit reused gate hold timing");
+          contexts = std::move(candidate);
+          return okStatus("CTS clock topology and affected timing prepared.");
+        }
+      }
+    }
+    verified_timing->reset();
+  }
   const bool multi_clock = clocks.size() > 1U;
   // Declared clocks have one unambiguous set of sources and timing constraints
   // across the physical views. Keep the resident graph in one transaction.
@@ -808,7 +833,7 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
     const auto* owner = clocks.front();
     const auto source = _timing_contexts.clocks.at({owner->get_clock_name(), owner->get_clock_net_name()});
     const auto pending = _fast_sta.beginContextTransaction(source);
-    if (!pending.ok()) {
+    if (!pending.ok() || !pending.context_id) {
       return failureStatus(DataManagerStatusCode::kCommitError, pending.failure_reason);
     }
     const auto declarations = std::ranges::any_of(_timing_contexts.clocks, [](const auto& entry) { return entry.first.second.empty(); });
@@ -1012,8 +1037,8 @@ void DataManager::releaseTimingContexts(TimingContextSet& contexts)
 }
 
 auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical,
-                                  ScopedFastStaContext* reusable_routes, OptimizationSummary* optimization, bool reject_electrical_regression)
-    -> DataManagerStatus
+                                  ScopedFastStaContext* reusable_routes, OptimizationSummary* optimization, bool reject_electrical_regression,
+                                  ScopedFastStaContext* verified_timing) -> DataManagerStatus
 {
   Monitor commit_monitor;
   if (_state != CTSRunState::kInputReady && _state != CTSRunState::kSynthesisCommitted) {
@@ -1027,7 +1052,7 @@ auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout cl
   }
   TimingContextSet contexts;
   Monitor timing_monitor;
-  auto timing_status = prepareTimingContexts(*design, clock_layout, contexts, reusable_routes);
+  auto timing_status = prepareTimingContexts(*design, clock_layout, contexts, reusable_routes, verified_timing);
   const double timing_wall_s = timing_monitor.getElapsedSeconds();
   const double timing_cpu_s = timing_monitor.getCPUSeconds();
   CTSLOG.info(Loc::current(), "FastSTA synthesis commit timing: operation=clock_topology_synchronization, wall_s=", timing_wall_s, ", cpu_s=", timing_cpu_s,
@@ -1113,7 +1138,7 @@ auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout cl
       total_violations.fanout += violations.fanout;
     }
   }
-  const auto commit_status = commitPreparedTimingContexts(contexts);
+  auto commit_status = commitPreparedTimingContexts(contexts);
   if (!commit_status.ok()) {
     return commit_status;
   }

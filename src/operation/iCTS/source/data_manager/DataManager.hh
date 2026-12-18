@@ -125,8 +125,8 @@ class DataManager final
                                bool require_power = false, const std::unordered_set<std::string>* dirty_nets = nullptr) -> FastStaClockProposalBatch;
 
   auto commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical = false,
-                       ScopedFastStaContext* reusable_routes = nullptr, OptimizationSummary* optimization = nullptr, bool reject_electrical_regression = false)
-      -> DataManagerStatus;
+                       ScopedFastStaContext* reusable_routes = nullptr, OptimizationSummary* optimization = nullptr, bool reject_electrical_regression = false,
+                       ScopedFastStaContext* verified_timing = nullptr) -> DataManagerStatus;
   auto commitInstantiation(const InstantiationSummary& summary) -> DataManagerStatus;
   auto commitEvaluation(EvaluationState state) -> DataManagerStatus;
 
@@ -162,8 +162,8 @@ class DataManager final
   auto readClockData() -> DataManagerStatus;
   auto initializeTiming() -> DataManagerStatus;
   auto buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts) -> DataManagerStatus;
-  auto prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts, ScopedFastStaContext* reusable_routes = nullptr)
-      -> DataManagerStatus;
+  auto prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts, ScopedFastStaContext* reusable_routes = nullptr,
+                             ScopedFastStaContext* verified_timing = nullptr) -> DataManagerStatus;
   auto commitPreparedTimingContexts(TimingContextSet& contexts) -> DataManagerStatus;
   auto releaseTimingContexts(TimingContextSet& contexts) -> void;
   auto replaceCommittedDesign(std::unique_ptr<Design> design, ClockLayout clock_layout, TimingContextSet contexts) -> void;

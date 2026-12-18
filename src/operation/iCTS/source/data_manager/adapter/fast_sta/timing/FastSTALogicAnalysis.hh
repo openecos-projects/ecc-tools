@@ -185,7 +185,7 @@ class LogicScratchRows
     static_assert(std::is_nothrow_default_constructible_v<Row>);
     const auto count = std::min(rows_per_block, _size - i * rows_per_block);
     const auto bytes = count * sizeof(Row);
-    if (bytes < 128U * 1024U) {
+    if (bytes < std::size_t{128U} * 1024U) {
       _blocks[i] = Block(new Row[count]{}, Release{.bytes = 0U});
       return;
     }
@@ -260,7 +260,8 @@ class LogicTagRows
   auto get(std::size_t slot) const -> const FastStaLogicTags&
   {
     static const FastStaLogicTags empty;
-    return getOrDefault(slot, empty);
+    const auto* block = std::atomic_ref(_blocks.at(slot / kRows)).load(std::memory_order_acquire);
+    return block ? block[slot % kRows] : empty;
   }
 
   auto take(std::size_t slot) -> FastStaLogicTags
@@ -283,12 +284,6 @@ class LogicTagRows
   }
 
  private:
-  auto getOrDefault(std::size_t slot, const FastStaLogicTags& empty) const -> const FastStaLogicTags&
-  {
-    const auto* block = std::atomic_ref(_blocks.at(slot / kRows)).load(std::memory_order_acquire);
-    return block ? block[slot % kRows] : empty;
-  }
-
   auto clear() noexcept -> void
   {
     for (auto* block : _blocks) {
@@ -422,6 +417,7 @@ struct LogicAnalysis : LogicTimingBuffers
   bool dense_publication = false;
   bool compact_publication = false;
   bool capture_paths_only = false;
+  std::vector<bool> gate_control_fanin;
   std::size_t node_count = 0U;
   LogicTagRows tagged_early;
   LogicTagRows tagged_late;
@@ -976,8 +972,10 @@ auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<Fas
 auto SeedLogicRootSlew(const FastStaContext& context, const LogicTraversal& traversal, LogicAnalysis& result) -> void;
 auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& traversal, LogicAnalysis& result, LogicResponseCache* response_cache = nullptr,
                           LogicSlewSnapshot* slew_snapshot = nullptr, LogicSlewSnapshot* retained_slew = nullptr) -> bool;
+auto CollectDeferredClockPathLimits(const FastStaContext& context, std::span<const FastStaNodeId> late, std::span<const FastStaNodeId> early)
+    -> std::optional<FastStaClockPathLimits>;
 auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas,
-                  std::span<FastStaClockPathCapture> path_limits = {}, bool compact_checks = false) -> LogicAnalysis;
+                  std::span<FastStaClockPathCapture> path_limits = {}, bool compact_checks = false, bool compact_replacement = false) -> LogicAnalysis;
 auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const FastStaLogicAdjacency<LogicEdge>& outgoing,
                         const std::vector<FastStaNodeId>* changed_launch_clocks = nullptr) -> std::vector<bool>;
 auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region,

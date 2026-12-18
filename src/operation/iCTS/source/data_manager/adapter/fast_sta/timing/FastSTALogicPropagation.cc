@@ -362,7 +362,11 @@ auto mergeLogicPoint(LogicAnalysis& analysis, FastStaNodeId node, FastStaTransit
     scratch = analysis.point(node, early, index);
   }
   auto& aggregate = compact ? scratch : analysis.mutableStates(node, early).at(index);
-  const bool distinct_tag = analysis.tagged && aggregate.valid && !FastStaEvents::sameTag(aggregate, candidate);
+  const bool keep_launch = !analysis.gate_control_fanin.empty() && analysis.gate_control_fanin[node];
+  const auto same_tag = [&](const FastStaTimingPoint& point) {
+    return FastStaEvents::sameTag(point, candidate) && (!keep_launch || point.launch_node_id == candidate.launch_node_id);
+  };
+  const bool distinct_tag = analysis.tagged && aggregate.valid && !same_tag(aggregate);
   if (analysis.tagged && (distinct_tag || !analysis.tagStates(node, early).at(index).empty())) {
     auto& states = analysis.mutableTagStates(node, early).at(index);
     if (states.empty()) {
@@ -370,7 +374,7 @@ auto mergeLogicPoint(LogicAnalysis& analysis, FastStaNodeId node, FastStaTransit
       states.reserve(2U);
       states.push_back(aggregate);
     }
-    const auto found = std::ranges::find_if(states, [&](const auto& state) -> bool { return FastStaEvents::sameTag(state, candidate); });
+    const auto found = std::ranges::find_if(states, same_tag);
     if (found == states.end()) {
       states.push_back(candidate);
     } else {
@@ -628,6 +632,35 @@ auto SeedLogicRootSlew(const FastStaContext& context, const LogicTraversal& trav
 auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& traversal, LogicAnalysis& result, LogicResponseCache* response_cache,
                           LogicSlewSnapshot* slew_snapshot, LogicSlewSnapshot* retained_slew) -> bool
 {
+  if (result.tagged) {
+    // Composed gating checks use each launch's own slew and relation. Retain
+    // launch identity through the logic fan-in of clock-driving cells.
+    std::vector<FastStaNodeId> pending;
+    const auto include = [&](FastStaNodeId id) {
+      if (context.nodes[id].domain != FastStaNodeDomain::kLogic) {
+        return;
+      }
+      if (result.gate_control_fanin.empty()) {
+        result.gate_control_fanin.resize(context.nodes.size());
+      }
+      if (!result.gate_control_fanin[id]) {
+        result.gate_control_fanin[id] = true;
+        pending.push_back(id);
+      }
+    };
+    for (const auto& arc : context.logicGraph().arcs) {
+      if (context.nodes[arc.to_node_id].domain == FastStaNodeDomain::kClock) {
+        include(arc.from_node_id);
+      }
+    }
+    while (!pending.empty()) {
+      const auto id = pending.back();
+      pending.pop_back();
+      for (const auto& [source, edge] : traversal.incoming.at(id)) {
+        include(source);
+      }
+    }
+  }
   if (result.path_timing && !result.electrical_pass) {
     // A dirty region can receive tags from the existing logic publication.
     if (!result.local_index.empty()) {
@@ -1049,7 +1082,10 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
     }
     return true;
   };
-  const auto worker_count = static_cast<int>(std::clamp(context.worker_count, std::size_t{1}, std::size_t{16}));
+  // Logic propagation synchronizes at every graph level and stores a
+  // separate arc memo per worker. Bound this team for the shared timing data.
+  constexpr std::size_t max_propagation_workers = 8U;
+  const auto worker_count = static_cast<int>(std::clamp(context.worker_count, std::size_t{1}, max_propagation_workers));
   std::vector<std::vector<std::size_t>> release_drivers;
   std::vector<std::vector<std::size_t>> release_inputs;
   if (slew_snapshot != nullptr && !traversal.nodes_by_level.empty()) {

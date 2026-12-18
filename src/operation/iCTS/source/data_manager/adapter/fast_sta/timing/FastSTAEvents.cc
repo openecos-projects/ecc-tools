@@ -186,7 +186,7 @@ auto FastStaStoredCheck::captureClock(const FastStaContext& context) const -> co
   return context.indexedTimingClock(static_cast<std::uint16_t>(clocks >> 16U));
 }
 
-auto FastStaStoredCheck::materialize(const FastStaContext& context) const -> FastStaTimingRelationFact
+auto FastStaStoredCheck::identity(const FastStaContext& context) const -> std::string
 {
   const FastStaTimingCheck model{.data_node_id = capture_node_id,
                                  .clock_node_id = capture_clock_node_id,
@@ -196,7 +196,12 @@ auto FastStaStoredCheck::materialize(const FastStaContext& context) const -> Fas
                                  .asynchronous = asynchronous};
   const FastStaTimingPoint data{.launch_node_id = launch_node_id, .launch_clock_transition = launch_clock_transition, .clock = &launchClock(context)};
   const FastStaTimingPoint capture{.launch_clock_transition = capture_clock_transition, .clock = &captureClock(context)};
-  return {.relation_id = FastStaEvents::relationIdentity(context, model, data_transition, data, capture),
+  return FastStaEvents::relationIdentity(context, model, data_transition, data, capture);
+}
+
+auto FastStaStoredCheck::materialize(const FastStaContext& context) const -> FastStaTimingRelationFact
+{
+  return {.relation_id = identity(context),
           .launch_pin_name = context.nodes.at(launch_node_id).name(),
           .capture_pin_name = context.nodes.at(capture_node_id).name(),
           .launch_node_id = launch_node_id,

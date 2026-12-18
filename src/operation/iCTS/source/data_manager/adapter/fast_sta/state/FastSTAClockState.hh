@@ -1046,6 +1046,7 @@ struct FastStaStoredCheck
 
   auto launchClock(const FastStaContext& context) const -> const std::string&;
   auto captureClock(const FastStaContext& context) const -> const std::string&;
+  auto identity(const FastStaContext& context) const -> std::string;
   auto materialize(const FastStaContext& context) const -> FastStaTimingRelationFact;
 };
 static_assert(sizeof(FastStaStoredCheck) <= 64U);

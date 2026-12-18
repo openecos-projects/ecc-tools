@@ -23,12 +23,15 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "state/FastSTATypes.hh"
@@ -109,7 +112,8 @@ class FastSTA
   auto captureClockPathLimits(FastStaContextId committed_id, const FastStaBuildInput& input, std::optional<FastStaContextId> route_source_context,
                               FastStaClockPathLimits& limits, ScopedFastStaContext* captured_routes = nullptr) -> FastStaBuildResult;
   auto captureAllClockPathLimits(FastStaContextId committed_id, const FastStaBuildInput& input, std::optional<FastStaContextId> route_source_context,
-                                 std::span<FastStaClockPathCapture> captures, ScopedFastStaContext* captured_routes = nullptr) -> FastStaBuildResult;
+                                 std::span<FastStaClockPathCapture> captures, ScopedFastStaContext* captured_routes = nullptr,
+                                 ScopedFastStaContext* captured_timing = nullptr) -> FastStaBuildResult;
   auto beginContextTransaction(FastStaContextId context_id) -> FastStaBuildResult;
   auto commitContextTransaction(FastStaContextId pending_id) -> bool;
   auto commitContextTransactions(std::span<const FastStaContextId> pending_ids) -> bool;
@@ -120,13 +124,22 @@ class FastSTA
   auto reset() -> void;
 
   auto clockGateResizeCanImprove(FastStaContextId context_id, const FastStaGateResizeTarget& target, const std::string& master) const -> bool;
-  auto measureClockGateResize(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> std::optional<FastStaGateResizeMeasurements>;
+  auto clockGateResizeResponse(FastStaContextId context_id, const FastStaGateResizeTarget& target, const std::string& master) const
+      -> std::optional<std::array<double, 3U>>;
+  auto measureClockGateResize(FastStaContextId context_id, const FastStaGateResizeTarget& target,
+                              std::optional<double> bypass_skew_bound_ns = std::nullopt) const -> std::optional<FastStaGateResizeMeasurements>;
+  [[nodiscard]] auto hasCombinationalClockGateTiming(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> bool;
   auto queryClockElectricalScope(FastStaContextId context_id) const -> std::optional<FastStaClockElectricalScope>;
   // Owned clock topology and committed early/late timing states. The graph is
   // a value snapshot: callers may retain it after the context is erased.
   auto collectClockGraph(FastStaContextId context_id, bool include_topology = true) const -> std::optional<FastStaClockGraph>;
   auto clockTimingView(FastStaContextId context_id) const -> std::optional<FastStaClockTimingView>;
-  auto collectClockPathLimits(FastStaContextId context_id) const -> std::optional<FastStaClockPathLimits>;
+  // Optional endpoint sets only gate deferred analysis. A positive query
+  // returns limits for the whole clock, never a subset of its checks.
+  auto collectClockPathLimits(FastStaContextId context_id, std::span<const FastStaClockGraphNode* const> late = {},
+                              std::span<const FastStaClockGraphNode* const> early = {}) const -> std::optional<FastStaClockPathLimits>;
+  // Capture only clocks belonging to the same deferred, immutable input graph.
+  auto collectSharedClockPathLimits(std::span<const FastStaContextId> contexts, std::span<FastStaClockPathCapture> captures) const -> bool;
   auto resolveClockArcCell(FastStaContextId context_id, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
                            const std::string& output_port, FastStaLibertyCell& out) const -> bool;
   auto queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>;
@@ -147,6 +160,9 @@ class FastSTA
                                    std::span<FastStaClockPathCapture> inspect_paths, bool defer_logic_until_commit = false,
                                    std::unique_ptr<FastStaContext>* captured_routes = nullptr, ScopedFastStaContext* last_route_owner = nullptr,
                                    std::optional<FastStaContextId> shared_logic_source = std::nullopt) -> FastStaBuildResult;
+  static auto gateBypassFailsSkewChecks(const FastStaContext& context, std::span<const FastStaGateResizeMeasurements::SkewWitness> witnesses) -> bool;
+  static auto gateTrialFailsPulseChecks(const FastStaContext& context, std::span<const FastStaNodeId> clock_nodes,
+                                        const FastStaGateResizeMeasurements& baseline, std::span<const std::string> resized_instances) -> bool;
   auto makeClockScopeHandle(FastStaContextId owner, std::size_t scope) -> FastStaContextId;
   auto prepareClockScopes(FastStaContextId owner, bool include_declarations) -> bool;
   auto queryContext(FastStaContextId context_id, std::optional<std::size_t> scope = std::nullopt) const -> const FastStaContext*;
@@ -185,6 +201,12 @@ class ScopedFastStaContext
   ~ScopedFastStaContext() { reset(); }
 
   [[nodiscard]] auto id() const -> std::optional<FastStaContextId> { return _id; }
+
+  auto release() -> std::optional<FastStaContextId>
+  {
+    _sta = nullptr;
+    return std::exchange(_id, std::nullopt);
+  }
 
   auto reset() -> void
   {

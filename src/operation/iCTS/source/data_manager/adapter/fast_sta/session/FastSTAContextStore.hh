@@ -152,13 +152,21 @@ struct FastStaContextStore
     FastStaPowerSummary power;
     std::unique_ptr<FastStaContext> cold_state;
     std::unique_ptr<ClockTopologyState> topology;
+    std::optional<std::vector<std::shared_ptr<const void>>> signal_rc_storage;
+    struct LogicPublication
+    {
+      LogicTimingBuffers timing;
+      std::shared_ptr<const fast_sta::LogicAnalysis> compact_timing;
+      std::unordered_map<FastStaNodeId, FastStaNodeLogicTags> tags;
+    };
+    std::optional<LogicPublication> logic_publication;
     bool complete = false;
     bool timing_valid = false;
     bool power_valid = false;
     bool logic_tags_valid = false;
     bool clock_timing_valid = false;
 
-    TimingEditState(FastStaContext& context, const FastStaDirtyRegion* region = nullptr, bool preserve_power = false);
+    TimingEditState(FastStaContext& context, const FastStaDirtyRegion* region = nullptr, bool preserve_power = false, bool preserve_compact_logic = false);
 
     // Swapping is an exact inverse, including published tags/relations and
     // electrical reductions. No propagation or library access occurs here.

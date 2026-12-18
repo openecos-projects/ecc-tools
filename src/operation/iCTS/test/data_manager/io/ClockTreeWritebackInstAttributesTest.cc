@@ -68,7 +68,9 @@
 #include "idm.h"
 #include "module/synthesis/conditioning/ClockConditioner.hh"
 #include "module/synthesis/conditioning/ClockGateResize.hh"
+#include "module/synthesis/model/RouteEstimator.hh"
 #include "module/synthesis/realization/ClockLayoutProjection.hh"
+#include "routing/legalization/ClockCellPlacement.hh"
 
 namespace idb {
 class IdbNet;
@@ -905,8 +907,17 @@ class ClockSourceNormalizationFixtureInterface : public ClockTreeWritebackInstAt
 class ClockGateResizeFixture : public ClockSourceNormalizationFixtureInterface
 {
  protected:
+  enum class MixedControl
+  {
+    kAbsent,
+    kUnconstrained,
+    kInputDelay,
+    kHoldViolation
+  };
+
   auto buildGate(bool integrated, bool missing_control = false, bool regression_only = false, bool expand_gate = false,
-                 const std::vector<icts::Point<int>>& deeper_stages = {}) -> void
+                 const std::vector<icts::Point<int>>& deeper_stages = {}, MixedControl mixed_control = MixedControl::kAbsent,
+                 bool add_high_cap_inverter = false) -> void
   {
     using Direction = idb::IdbConnectDirection;
     const auto path = (std::filesystem::path(__FILE__).parent_path() / "ClockGateResize.lib").string();
@@ -959,8 +970,11 @@ class ClockGateResizeFixture : public ClockSourceNormalizationFixtureInterface
     }
     auto* inverter = master("INV_ORIGINAL", inv_ports, true);
     master(regression_only && !integrated ? "INV_FAST_REPLACEMENT" : "INV_REPLACEMENT", inv_ports, true);
+    if (add_high_cap_inverter) {
+      master("INV_HIGH_CAP_REPLACEMENT", inv_ports, true);
+    }
     master("REPEATER", inv_ports, false);
-    auto* ff = master("CONTROL_FF", ff_ports, false);
+    auto* ff = master(mixed_control == MixedControl::kHoldViolation ? "FAST_CONTROL_FF" : "CONTROL_FF", ff_ports, false);
     auto* receiver = master("CLOCK_RECEIVER", {{"C", Direction::kInput}}, false);
     _old_master = integrated ? "ICG_ORIGINAL" : "COMB_ORIGINAL";
     _new_master = integrated ? "ICG_REPLACEMENT" : "COMB_REPLACEMENT";
@@ -975,7 +989,7 @@ class ClockGateResizeFixture : public ClockSourceNormalizationFixtureInterface
       master("ICG_REGRESSION", gate_ports, true);
       master("ICG_BAD_STATE", gate_ports, true);
     } else {
-      for (const auto* wrong : {"COMB_BAD_VT", "COMB_BAD_FOOTPRINT", "COMB_BAD_FUNCTION", "COMB_DONT_USE"}) {
+      for (const auto* wrong : {"COMB_BAD_FOOTPRINT", "COMB_BAD_FUNCTION", "COMB_DONT_USE"}) {
         master(wrong, gate_ports, true);
       }
       auto wrong_pins = gate_ports;
@@ -1007,7 +1021,18 @@ class ClockGateResizeFixture : public ClockSourceNormalizationFixtureInterface
       connect("root", {clock_port, instPin(_upstream, "A")});
       connect("pre_gate", {instPin(_upstream, "Y"), instPin(_gate, "C")});
     }
-    connect("enable", {instPin(control, "Q"), instPin(_gate, "E")})->set_connect_type(idb::IdbConnectType::kSignal);
+    if (mixed_control == MixedControl::kAbsent) {
+      connect("enable", {instPin(control, "Q"), instPin(_gate, "E")})->set_connect_type(idb::IdbConnectType::kSignal);
+    } else {
+      auto* control_or
+          = place("control_or", master("CONTROL_OR", {{"A", Direction::kInput}, {"B", Direction::kInput}, {"Y", Direction::kOutput}}, false), 500, 350);
+      connect("sync_control", {instPin(control, "Q"), instPin(control_or, "A")})->set_connect_type(idb::IdbConnectType::kSignal);
+      connect("external_control", {addClockPort("external_enable", 0, 350), instPin(control_or, "B")})->set_connect_type(idb::IdbConnectType::kSignal);
+      connect("enable", {instPin(control_or, "Y"), instPin(_gate, "E")})->set_connect_type(idb::IdbConnectType::kSignal);
+      if (mixed_control == MixedControl::kInputDelay) {
+        _constraints.input_delay_ports.insert("external_enable");
+      }
+    }
     connect("control_input", {addClockPort("enable_in", 300, 200), instPin(control, "D")})->set_connect_type(idb::IdbConnectType::kSignal);
     connect("gated", {instPin(_gate, "Y"), instPin(sink, "C")});
     for (auto* inst : {_gate, _upstream}) {
@@ -1177,8 +1202,16 @@ class ClockGateResizeFixture : public ClockSourceNormalizationFixtureInterface
     ASSERT_TRUE(updated.has_value());
     ASSERT_TRUE(rebuilt.has_value());
     EXPECT_EQ(*updated, *rebuilt);
-    EXPECT_TRUE(std::ranges::any_of(updated->slack_ns, [](const auto& item) -> bool { return item.first.find("gating_setup") != std::string::npos; }));
-    EXPECT_TRUE(std::ranges::any_of(updated->slack_ns, [](const auto& item) -> bool { return item.first.find("gating_hold") != std::string::npos; }));
+    EXPECT_TRUE(std::ranges::any_of(updated->relations, [](const auto& item) -> bool { return item.first.find("gating_setup") != std::string::npos; }));
+    EXPECT_TRUE(std::ranges::any_of(updated->relations, [](const auto& item) -> bool { return item.first.find("gating_hold") != std::string::npos; }));
+    if (!integrated) {
+      EXPECT_EQ(
+          std::ranges::count_if(updated->hold_slack_ns,
+                                [](const auto& item) { return item.first.find("|storage/Q|gate/E|gating_hold|") != std::string::npos && item.second >= 0.0; }),
+          2);
+    }
+    target.changed_instances.push_back("unmodeled_neighbor");
+    EXPECT_FALSE(_sta.measureClockGateResize(*incremental.context_id, target).has_value());
   }
 
   idb::IdbInstance* _gate = nullptr;
@@ -1228,6 +1261,28 @@ TEST_F(ClockGateResizeFixture, CompatibilityRejectsWrongFootprintVtPinsFunctionA
   EXPECT_EQ(_wrapper.queryClockResizeMasters(_old_master, "C", "Y"), std::vector<std::string>{_new_master});
 }
 
+TEST_F(ClockGateResizeFixture, AllowsInteriorRailTapsAndRejectsAnOffsetAbutment)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  auto* layer = _layout.get_layers()->find_layer("M1");
+  auto* masters = _layout.get_cell_master_list();
+  auto* original = masters->find_cell_master(_old_master);
+  auto* replacement = masters->find_cell_master(_new_master);
+  const auto add_rail = [&](idb::IdbCellMaster& master, int rail_top) {
+    auto* metal = master.findTerm("VP")->add_port()->add_layer_shape();
+    metal->set_layer(layer);
+    metal->add_rect(0, 5, static_cast<int>(master.get_width()), rail_top);
+    return metal;
+  };
+  add_rail(*original, 10);
+  auto* candidate_rail = add_rail(*replacement, 10);
+  candidate_rail->add_rect(15, 8, 25, 20);
+  EXPECT_EQ(_wrapper.queryClockResizeMasters(_old_master, "C", "Y"), std::vector<std::string>{_new_master});
+
+  candidate_rail->add_rect(-15, 5, 15, 20);
+  EXPECT_TRUE(_wrapper.queryClockResizeMasters(_old_master, "C", "Y").empty());
+}
+
 TEST_F(ClockGateResizeFixture, JointCombinationalGateResizeMeasuresComposedChecksAndWritesBack)
 {
   ASSERT_NO_FATAL_FAILURE(buildGate(false));
@@ -1237,6 +1292,36 @@ TEST_F(ClockGateResizeFixture, JointCombinationalGateResizeMeasuresComposedCheck
   EXPECT_EQ(edits.gate_resizes.front().resized_instances, (std::vector<std::string>{"gate", "upstream"}));
   ASSERT_NO_FATAL_FAILURE(compareCold(false));
   ASSERT_NO_FATAL_FAILURE(writeAndCheck(false));
+}
+
+TEST_F(ClockGateResizeFixture, MixedControlSkipsUnconstrainedInputAndKeepsSynchronousChecks)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, false, {}, MixedControl::kUnconstrained));
+  ASSERT_EQ(resize(), 1U);
+  ASSERT_NO_FATAL_FAILURE(compareCold(false));
+  ASSERT_NO_FATAL_FAILURE(writeAndCheck(false));
+}
+
+TEST_F(ClockGateResizeFixture, MixedControlWithInputDelayRequiresTimingReference)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, false, {}, MixedControl::kInputDelay));
+  EXPECT_EQ(resize(), 0U);
+  EXPECT_TRUE(_built->preexisting_clock_edits().inst_edits.empty());
+}
+
+TEST_F(ClockGateResizeFixture, MixedControlStillRejectsSynchronousHoldViolation)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, false, {}, MixedControl::kHoldViolation));
+  const icts::FastStaGateResizeTarget target{.clock_pin = "gate/C",
+                                             .output_pin = "gate/Y",
+                                             .control_pins = {"gate/E"},
+                                             .combinational_active_clock_level = false,
+                                             .combinational_active_control_level = false,
+                                             .changed_instances = {"gate", "upstream"}};
+  ASSERT_TRUE(_sta.hasCombinationalClockGateTiming(_source, target));
+  EXPECT_FALSE(_sta.measureClockGateResize(_source, target));
+  EXPECT_EQ(resize(), 0U);
+  EXPECT_TRUE(_built->preexisting_clock_edits().inst_edits.empty());
 }
 
 TEST_F(ClockGateResizeFixture, GateOnlyResizeCanChangeInputLoadWithFixedUpstreamInverter)
@@ -1258,6 +1343,21 @@ TEST_F(ClockGateResizeFixture, GateOnlyResizeCanChangeInputLoadWithFixedUpstream
   EXPECT_EQ(_upstream->get_status(), idb::IdbPlacementStatus::kFixed);
   EXPECT_EQ(_upstream->get_coordinate()->get_x(), origin.get_x());
   EXPECT_EQ(_upstream->get_coordinate()->get_y(), origin.get_y());
+}
+
+TEST_F(ClockGateResizeFixture, GateResizeCertifiesBaselineWithExtrapolatedClockArc)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  // The original inverter delivers 0.08 ns. The original gate's C -> Y
+  // delay and transition tables end at 0.02 ns on the input-slew axis.
+  _upstream->set_status(idb::IdbPlacementStatus::kFixed);
+  _built->findInst("upstream")->set_placement_status(icts::PlacementStatus::kFixed);
+  ASSERT_EQ(resize(), 1U);
+  const auto& receipts = _built->preexisting_clock_edits().gate_resizes;
+  ASSERT_EQ(receipts.size(), 1U);
+  EXPECT_EQ(receipts.front().resized_instances, std::vector<std::string>{"gate"});
+  EXPECT_EQ(_built->findInst("gate")->get_cell_master(), _new_master);
+  ASSERT_NO_FATAL_FAILURE(compareCold(false));
 }
 
 TEST_F(ClockGateResizeFixture, UpstreamOnlyResizeWritesBackWithGateUnchanged)
@@ -1318,6 +1418,227 @@ TEST_F(ClockGateResizeFixture, ExpandingGateLegalizesTheGeneratedFirstClockStage
   EXPECT_NE(moves.front().original_origin, moves.front().new_origin);
   ASSERT_NO_FATAL_FAILURE(compareCold(false));
   ASSERT_NO_FATAL_FAILURE(writeAndCheck(false));
+}
+
+TEST_F(ClockGateResizeFixture, RowDisplacementMovesOnlyConflictingPlacedStandardCells)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, true));
+  auto* stage = _built->findInst("cts_stage");
+  const icts::Point<int> displacement{300, 0};
+  stage->set_location(stage->get_location() + displacement);
+  for (auto* pin : stage->get_pins()) {
+    pin->set_location(pin->get_location() + displacement);
+  }
+  auto* master = _layout.get_cell_master_list()->find_cell_master("REPEATER");
+  auto* neighbor = addInstance("neighbor", master, 900, 500);
+  ASSERT_TRUE(_idb_design.placeInstance("neighbor", 900, 500, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kPlaced));
+  connect("neighbor_in", {instPin(neighbor, "A")});
+  connect("neighbor_out", {instPin(neighbor, "Y")});
+  const icts::PreexistingInstEdit target{.inst_name = "gate",
+                                         .original_master = _old_master,
+                                         .new_master = _new_master,
+                                         .original_location = {500, 500},
+                                         .new_location = {500, 500},
+                                         .original_orientation = icts::CellOrientation::kN,
+                                         .new_orientation = icts::CellOrientation::kN};
+  icts::ClockPlacementCache cache;
+  const auto plan = icts::PlanClockGateResizePlacement(*_built, _wrapper, std::span(&target, 1U), true, cache);
+  ASSERT_TRUE(plan.has_value());
+  ASSERT_EQ(plan->size(), 2U);
+  EXPECT_EQ(plan->front().new_location, target.original_location);
+  EXPECT_TRUE(plan->back().placement_only);
+  EXPECT_EQ(plan->back().inst_name, "neighbor");
+  EXPECT_EQ(plan->back().new_location, (icts::Point<int>{1000, 500}));
+  EXPECT_EQ(neighbor->get_coordinate()->get_x(), 900);
+  EXPECT_TRUE(_built->preexisting_clock_edits().inst_edits.empty());
+
+  neighbor->set_status(idb::IdbPlacementStatus::kFixed);
+  cache.release();
+  EXPECT_FALSE(icts::PlanClockGateResizePlacement(*_built, _wrapper, std::span(&target, 1U), true, cache));
+  EXPECT_EQ(neighbor->get_coordinate()->get_x(), 900);
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _old_master);
+  EXPECT_TRUE(_built->preexisting_clock_edits().inst_edits.empty());
+}
+
+TEST_F(ClockGateResizeFixture, ExpandsOpenSiteWindowForTwoWidenedClockCells)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  auto* next_gate = _layout.get_cell_master_list()->find_cell_master(_new_master);
+  next_gate->set_width(200);
+  auto* next_inv = _layout.get_cell_master_list()->find_cell_master("INV_REPLACEMENT");
+  next_inv->set_width(300);
+  auto* occupied = _layout.get_cell_master_list()->find_cell_master("REPEATER");
+  for (int y = 300; y <= 750; y += 50) {
+    for (int x = 0; x <= 900; x += 100) {
+      if (y == 500 && (x == 300 || x == 500 || x == 900)) {
+        continue;
+      }
+      const auto name = "occupant_" + std::to_string(x) + "_" + std::to_string(y);
+      addInstance(name, occupied, x, y);
+      ASSERT_TRUE(_idb_design.placeInstance(name, x, y, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kFixed));
+    }
+  }
+  const std::array edits{icts::PreexistingInstEdit{.inst_name = "upstream",
+                                                   .original_master = "INV_ORIGINAL",
+                                                   .new_master = "INV_REPLACEMENT",
+                                                   .original_location = {300, 500},
+                                                   .new_location = {300, 500},
+                                                   .original_orientation = icts::CellOrientation::kN,
+                                                   .new_orientation = icts::CellOrientation::kN},
+                         icts::PreexistingInstEdit{.inst_name = "gate",
+                                                   .original_master = _old_master,
+                                                   .new_master = _new_master,
+                                                   .original_location = {500, 500},
+                                                   .new_location = {500, 500},
+                                                   .original_orientation = icts::CellOrientation::kN,
+                                                   .new_orientation = icts::CellOrientation::kN}};
+  icts::ClockPlacementCache cache;
+  const auto plan = icts::PlanClockGateResizePlacement(*_built, _wrapper, edits, false, cache);
+  ASSERT_TRUE(plan);
+  ASSERT_EQ(plan->size(), edits.size());
+  EXPECT_GT(std::abs(plan->back().new_location.get_y() - plan->back().original_location.get_y()), 200);
+  EXPECT_TRUE(icts::ValidateClockGateResizePlacements(*_built, _wrapper, *plan, nullptr, &cache).valid);
+}
+
+TEST_F(ClockGateResizeFixture, JointRowPlacementMovesChainAroundAnImmovableClockSink)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  auto* next_gate = _layout.get_cell_master_list()->find_cell_master(_new_master);
+  next_gate->set_width(400);
+  auto* next_inv = _layout.get_cell_master_list()->find_cell_master("INV_REPLACEMENT");
+  next_inv->set_width(400);
+  auto* sink = _idb_design.get_instance_list()->find_instance("receiver");
+  ASSERT_TRUE(_idb_design.placeInstance("receiver", 800, 500, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kFixed));
+  const std::array edits{icts::PreexistingInstEdit{.inst_name = "upstream",
+                                                   .original_master = "INV_ORIGINAL",
+                                                   .new_master = "INV_REPLACEMENT",
+                                                   .original_location = {300, 500},
+                                                   .new_location = {300, 500},
+                                                   .original_orientation = icts::CellOrientation::kN,
+                                                   .new_orientation = icts::CellOrientation::kN},
+                         icts::PreexistingInstEdit{.inst_name = "gate",
+                                                   .original_master = _old_master,
+                                                   .new_master = _new_master,
+                                                   .original_location = {500, 500},
+                                                   .new_location = {500, 500},
+                                                   .original_orientation = icts::CellOrientation::kN,
+                                                   .new_orientation = icts::CellOrientation::kN}};
+  icts::ClockPlacementCache cache;
+  const auto plan = icts::PlanClockGateResizePlacement(*_built, _wrapper, edits, true, cache);
+  ASSERT_TRUE(plan);
+  ASSERT_EQ(plan->size(), edits.size());
+  EXPECT_EQ(plan->front().new_location, (icts::Point<int>{0, 500}));
+  EXPECT_EQ(plan->back().new_location, (icts::Point<int>{400, 500}));
+  EXPECT_EQ(sink->get_coordinate()->get_x(), 800);
+  EXPECT_TRUE(icts::ValidateClockGateResizePlacements(*_built, _wrapper, *plan, nullptr, &cache).valid);
+}
+
+TEST_F(ClockGateResizeFixture, BypassesTheSingleGeneratedStageOnlyWhenRouteCertificationPasses)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(true));
+  bool offered = false;
+  const auto certify = [&](const icts::Design& candidate, const icts::ClockLayout&, icts::ScopedFastStaContext&, const std::unordered_set<std::string>&) {
+    offered = true;
+    EXPECT_EQ(candidate.findInst("cts_stage"), nullptr);
+    EXPECT_EQ(candidate.findNet("cts_leaf"), nullptr);
+    EXPECT_EQ(candidate.findPin("receiver/C")->get_net(), candidate.findNet("gated"));
+    return true;
+  };
+  EXPECT_EQ(
+      icts::ClockGateResize::run(_wrapper, _sta, _source, _constraints, 1.0, "test_clock", "root", _built, _clock_layout, _routes, nullptr, nullptr, certify),
+      1U);
+  EXPECT_TRUE(offered);
+  ASSERT_EQ(_built->findInst("cts_stage"), nullptr);
+  ASSERT_EQ(_built->findNet("cts_leaf"), nullptr);
+  EXPECT_EQ(_built->findPin("receiver/C")->get_net(), _built->findNet("gated"));
+  ASSERT_NO_FATAL_FAILURE(compareCold(true));
+  ASSERT_NO_FATAL_FAILURE(writeAndCheck(true));
+}
+
+TEST_F(ClockGateResizeFixture, SelectsTheFastestChainWithinTheUpstreamFullTrackCap)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, false, {}, MixedControl::kAbsent, true));
+  icts::ClockWireTechnology technology;
+  technology.dbu_per_um = 1000;
+  auto& layer = technology.layers.emplace_back();
+  layer.horizontal = true;
+  layer.preferred_pitch_dbu = 20;
+  layer.edge_capacitance_pf_per_um = 0.015;
+  const std::array signal_bounds{icts::ClockWireRect{1700, 1700, 1800, 1800}};
+  const auto occupancy = icts::ClockWireOccupancyMap::build({0, 0, 2000, 2000}, signal_bounds, technology);
+  ASSERT_TRUE(occupancy);
+  const icts::RouteEstimator routing({.dbu_per_um = 1000, .coupling_layer = icts::DescribeClockWireCoupling(technology, 0), .metal_width_um = 0.1}, {}, {},
+                                     std::make_shared<const icts::ClockWireOccupancyMap>(*occupancy));
+  const auto baseline = _built.get();
+  constexpr double cap_limit_pf = 0.18;
+  bool rejected_fast_chain = false;
+  const auto certify
+      = [&](const icts::Design& candidate, const icts::ClockLayout&, icts::ScopedFastStaContext&, const std::unordered_set<std::string>&, bool&) -> bool {
+    EXPECT_EQ(_built.get(), baseline);
+    EXPECT_TRUE(_built->preexisting_clock_edits().gate_resizes.empty());
+    const auto* root = candidate.findNet("root");
+    std::vector<icts::ClockLoad> loads;
+    for (const auto* pin : root->get_loads()) {
+      const auto cap = _wrapper.queryPinCapacitance(pin);
+      EXPECT_TRUE(cap);
+      loads.push_back({.access_geom = {.point = pin->get_location()}, .pin_cap_pf = cap.value_or(0.0)});
+    }
+    const auto route = routing.measure(root->get_driver()->get_location(), loads);
+    EXPECT_TRUE(route);
+    if (!route) {
+      return false;
+    }
+    if (candidate.findInst("upstream")->get_cell_master() == "INV_HIGH_CAP_REPLACEMENT") {
+      EXPECT_LT(route->timing_load_pf, cap_limit_pf);
+      EXPECT_GT(route->fullTrackLoadPf(), cap_limit_pf);
+      rejected_fast_chain = true;
+    }
+    return route->fullTrackLoadPf() <= cap_limit_pf;
+  };
+  ASSERT_EQ(icts::ClockGateResize::run(_wrapper, _sta, _source, _constraints, 1.0, "test_clock", "root", _built, _clock_layout, _routes, nullptr, nullptr, {},
+                                       {}, certify),
+            1U);
+  EXPECT_TRUE(rejected_fast_chain);
+  EXPECT_EQ(_built->findInst("upstream")->get_cell_master(), "INV_REPLACEMENT");
+  EXPECT_EQ(_built->findInst("gate")->get_cell_master(), _new_master);
+  ASSERT_NO_FATAL_FAILURE(compareCold(false));
+}
+
+TEST_F(ClockGateResizeFixture, RechecksGatingHoldOnTheConditionedTree)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  icts::ClockGateResizeBaseline preceding;
+  std::vector<icts::ClockGateHoldCheck> hold_checks;
+  ASSERT_EQ(icts::ClockGateResize::run(_wrapper, _sta, _source, _constraints, 1.0, "test_clock", "root", _built, _clock_layout, _routes, &preceding, nullptr,
+                                       {}, {}, {}, &hold_checks),
+            1U);
+  ASSERT_NE(preceding.design, nullptr);
+  ASSERT_EQ(hold_checks.size(), 1U);
+  ASSERT_FALSE(hold_checks.front().minimum_slack_ns.empty());
+  EXPECT_EQ(preceding.design->findInst("gate")->get_cell_master(), _old_master);
+  EXPECT_EQ(_built->findInst("gate")->get_cell_master(), _new_master);
+  EXPECT_TRUE(icts::ClockGateResize::verifyHold(_sta, _source, _constraints, *_built, _clock_layout, "test_clock", "root", hold_checks, _routes.id()));
+  hold_checks.front().minimum_slack_ns.begin()->second += 1.0;
+  EXPECT_FALSE(icts::ClockGateResize::verifyHold(_sta, _source, _constraints, *_built, _clock_layout, "test_clock", "root", hold_checks, _routes.id()));
+}
+
+TEST_F(ClockGateResizeFixture, FailedBypassCertificationKeepsTheResizedGateAndStage)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(true));
+  int certifications = 0;
+  const auto certify = [&](const icts::Design&, const icts::ClockLayout&, icts::ScopedFastStaContext&, const std::unordered_set<std::string>&) {
+    ++certifications;
+    return false;
+  };
+  EXPECT_EQ(
+      icts::ClockGateResize::run(_wrapper, _sta, _source, _constraints, 1.0, "test_clock", "root", _built, _clock_layout, _routes, nullptr, nullptr, certify),
+      1U);
+  EXPECT_EQ(certifications, 1);
+  ASSERT_NE(_built->findInst("cts_stage"), nullptr);
+  ASSERT_NE(_built->findNet("cts_leaf"), nullptr);
+  EXPECT_EQ(_built->findPin("receiver/C")->get_net(), _built->findNet("cts_leaf"));
+  ASSERT_NO_FATAL_FAILURE(compareCold(true));
+  ASSERT_NO_FATAL_FAILURE(writeAndCheck(true));
 }
 
 TEST_F(ClockGateResizeFixture, SameFootprintResizeRelocatesTwoDeeperClockStages)

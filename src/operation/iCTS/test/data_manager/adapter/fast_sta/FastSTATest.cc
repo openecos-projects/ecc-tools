@@ -986,6 +986,43 @@ TEST(FastSTATest, DeferredLogicPublicationPreservesTimingAndRelationFacts)
   }
 }
 
+TEST(FastSTATest, DeferredBoundarySkipsDisconnectedLogicAndPreservesDirectedClockLimits)
+{
+  auto context = MakeClockAndLogicContext();
+  context.editLogicGraph().launches.front().clock_node_id = 1U;
+  ASSERT_TRUE(icts::FastStaTiming::update(context, true));
+  ASSERT_FALSE(context.logic_tags_valid);
+  const std::array<icts::FastStaNodeId, 1> launch{1U}, capture{3U}, unrelated{0U};
+  using icts::fast_sta::CollectDeferredClockPathLimits;
+  // A full analysis would return the other pair's limits even for this query.
+  EXPECT_FALSE(CollectDeferredClockPathLimits(context, unrelated, capture));
+  const auto full = CollectDeferredClockPathLimits(context, {}, {});
+  ASSERT_TRUE(full);
+  ASSERT_FALSE(full->checks.empty());
+  for (const auto& pair : {std::pair{launch, capture}, std::pair{capture, launch}}) {
+    const auto filtered = CollectDeferredClockPathLimits(context, pair.first, pair.second);
+    ASSERT_TRUE(filtered);
+    EXPECT_EQ(filtered->pins, full->pins);
+    ASSERT_EQ(filtered->checks.size(), full->checks.size());
+    for (std::size_t i = 0; i < full->checks.size(); ++i) {
+      const auto& a = filtered->checks[i];
+      const auto& b = full->checks[i];
+      EXPECT_EQ(a.kind, b.kind);
+      EXPECT_EQ(a.late_pin, b.late_pin);
+      EXPECT_EQ(a.early_pin, b.early_pin);
+      EXPECT_EQ(a.late_edge, b.late_edge);
+      EXPECT_EQ(a.early_edge, b.early_edge);
+      EXPECT_EQ(a.slack_at_zero_skew_ns, b.slack_at_zero_skew_ns);
+    }
+  }
+  auto& checks = context.editLogicGraph().checks;
+  std::erase_if(checks, [](const auto& check) { return check.kind == icts::FastStaTimingCheckKind::kHold; });
+  EXPECT_FALSE(CollectDeferredClockPathLimits(context, capture, launch));
+  EXPECT_TRUE(CollectDeferredClockPathLimits(context, launch, capture));
+  context.nodes[checks.front().data_node_id].case_value = false;
+  EXPECT_FALSE(CollectDeferredClockPathLimits(context, launch, capture));
+}
+
 TEST(FastSTATest, DirectClockPathCaptureMatchesPublishedRelationProjection)
 {
   auto context = MakeClockAndLogicContext();

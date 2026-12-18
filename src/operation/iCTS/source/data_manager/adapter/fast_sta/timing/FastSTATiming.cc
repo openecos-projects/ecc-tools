@@ -56,7 +56,6 @@ using fast_sta::AnalyzeLogicRegion;
 using fast_sta::FillLogicSummary;
 using fast_sta::HasCompleteSinkTiming;
 using fast_sta::HasTimingPropagationState;
-using fast_sta::MakeLogicPreparation;
 using fast_sta::PropagateReadyQueue;
 using fast_sta::PublishLogicAnalysis;
 using fast_sta::ResetTiming;
@@ -84,7 +83,7 @@ auto launchClockWaveform(const FastStaContext& context, FastStaNodeId id) -> Fas
   return result;
 }
 
-auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_nodes, bool defer_logic_timing) -> bool
+auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_nodes, bool defer_logic_timing, bool compact_trial_timing) -> bool
 {
   const auto start = std::chrono::steady_clock::now();
   const auto clock_start = start;
@@ -122,7 +121,7 @@ auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_n
   if (context.nodes.size() >= 65536U) {
     (void) Utility::releaseMemory();
   }
-  auto analysis = AnalyzeLogic(context, {});
+  auto analysis = AnalyzeLogic(context, {}, {}, compact_trial_timing, compact_trial_timing);
   FillLogicSummary(context, analysis, summary);
   if (!analysis.complete()) {
     summary.status = FastStaTimingStatus::kUnsupported;
@@ -141,9 +140,9 @@ auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_n
 
 }  // namespace
 
-auto FastStaTiming::update(FastStaContext& context, bool defer_logic_timing, const FastStaContext* shared_live_graph) -> bool
+auto FastStaTiming::update(FastStaContext& context, bool defer_logic_timing, const FastStaContext* shared_live_graph, bool compact_trial_timing) -> bool
 {
-  return prepare(context, nullptr, shared_live_graph) && updatePrepared(context, defer_logic_timing);
+  return prepare(context, nullptr, shared_live_graph) && updatePrepared(context, defer_logic_timing, compact_trial_timing);
 }
 
 auto FastStaTiming::updateClockProjection(FastStaContext& context, const FastStaContext& complete_source, const FastStaContext* previous,
@@ -198,9 +197,19 @@ auto FastStaTiming::prepare(FastStaContext& context, const FastStaContext* compl
   return true;
 }
 
-auto FastStaTiming::updatePrepared(FastStaContext& context, bool defer_logic_timing) -> bool
+auto FastStaTiming::updatePrepared(FastStaContext& context, bool defer_logic_timing, bool compact_trial_timing) -> bool
 {
-  context.expandLogicTiming();
+  if (compact_trial_timing) {
+    // A full analysis replaces the prior publication. The transaction keeps
+    // its own copy for rollback, so there is no need to expand the old rows.
+    context.compact_logic_timing.reset();
+    context.logic_timing = {};
+    context.stored_checks = {};
+    context.timing_relations = {};
+    context.timing_relation_seeds = {};
+  } else {
+    context.expandLogicTiming();
+  }
   ResetTiming(context);
   SeedClockSources(context);
 
@@ -209,7 +218,7 @@ auto FastStaTiming::updatePrepared(FastStaContext& context, bool defer_logic_tim
     ready_nodes.push(source_id);
   }
 
-  const auto unified_timing_valid = propagateTiming(context, ready_nodes, defer_logic_timing);
+  const auto unified_timing_valid = propagateTiming(context, ready_nodes, defer_logic_timing, compact_trial_timing);
   context.skew = calcSkew(context);
   context.timing_valid = HasCompleteSinkTiming(context) && unified_timing_valid;
   context.clock_timing_valid = context.timing_valid;
@@ -238,7 +247,8 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
                                         const FastStaLaunchClockSnapshot* previous_launch_clocks,
                                         const std::function<void(const fast_sta::LogicAnalysis&)>& before_publish, std::span<FastStaClockPathCapture> inspect,
                                         fast_sta::PendingLogicPublication* deferred, bool defer_logic_timing,
-                                        const std::function<const FastStaTimingSummary*()>& reuse_logic) -> bool
+                                        const std::function<const FastStaTimingSummary*()>& reuse_logic, bool compact_trial_timing,
+                                        const std::function<bool()>& reject_clock_trial) -> bool
 {
   if (!dirty_region.valid) {
     return false;
@@ -262,6 +272,10 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
     ready.push(source);
   }
   PropagateReadyQueue(context, ready, !HasTimingPropagationState(context));
+  if (reject_clock_trial && reject_clock_trial()) {
+    context.timing_summary.fallback_reason = "gate_trial_pulse_rejected";
+    return false;
+  }
   FastStaTimingSummary summary;
   summary.clock_propagation_runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   summary.updated_clock_node_count = dirty_region.node_ids.size();
@@ -281,7 +295,8 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
     summary.visited_logic_node_count = 0U;
   } else if (!defer_logic_timing && HasTimingPropagationState(context)) {
     std::optional<std::vector<FastStaNodeId>> changed;
-    if (previous_launch_clocks != nullptr && previous_launch_clocks->reusable && previous_launch_clocks->case_values == context.case_values) {
+    if (!compact_trial_timing && previous_launch_clocks != nullptr && previous_launch_clocks->reusable
+        && previous_launch_clocks->case_values == context.case_values) {
       changed.emplace();
       for (const auto& launch : context.logicGraph().launches) {
         const auto before = previous_launch_clocks->clocks.find(launch.clock_node_id);
@@ -297,7 +312,8 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
                   ", rss_after_trim_mib=", memory.rss_after_mb);
     }
     const auto logic_started = std::chrono::steady_clock::now();
-    auto analysis = AnalyzeLogicRegion(context, dirty_region, changed ? &*changed : nullptr, inspect, deferred != nullptr);
+    auto analysis = compact_trial_timing ? AnalyzeLogic(context, {}, inspect, true, true)
+                                         : AnalyzeLogicRegion(context, dirty_region, changed ? &*changed : nullptr, inspect, deferred != nullptr);
     if (!analysis.complete()) {
       context.timing_summary = {.status = FastStaTimingStatus::kUnsupported, .fallback_reason = analysis.diagnostic};
       return false;

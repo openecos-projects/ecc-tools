@@ -74,7 +74,8 @@ class FastStaTiming
  public:
   FastStaTiming() = delete;
 
-  static auto update(FastStaContext& context, bool defer_logic_timing = false, const FastStaContext* shared_live_graph = nullptr) -> bool;
+  static auto update(FastStaContext& context, bool defer_logic_timing = false, const FastStaContext* shared_live_graph = nullptr,
+                     bool compact_trial_timing = false) -> bool;
   static auto updateClockProjection(FastStaContext& context, const FastStaContext& complete_source, const FastStaContext* previous = nullptr,
                                     const std::unordered_set<std::string>* dirty_nets = nullptr, std::vector<bool>* updated_scopes = nullptr) -> bool;
   static auto captureLaunchClocks(const FastStaContext& context) -> FastStaLaunchClockSnapshot;
@@ -82,12 +83,13 @@ class FastStaTiming
                                   const FastStaLaunchClockSnapshot* previous_launch_clocks = nullptr,
                                   const std::function<void(const fast_sta::LogicAnalysis&)>& before_publish = {},
                                   std::span<FastStaClockPathCapture> inspect = {}, fast_sta::PendingLogicPublication* deferred = nullptr,
-                                  bool defer_logic_timing = false, const std::function<const FastStaTimingSummary*()>& reuse_logic = {}) -> bool;
+                                  bool defer_logic_timing = false, const std::function<const FastStaTimingSummary*()>& reuse_logic = {},
+                                  bool compact_trial_timing = false, const std::function<bool()>& reject_clock_trial = {}) -> bool;
   static auto calcSkew(const FastStaContext& context) -> FastStaSkewSummary;
 
  private:
   static auto prepare(FastStaContext& context, const FastStaContext* complete_source = nullptr, const FastStaContext* shared_live_graph = nullptr) -> bool;
-  static auto updatePrepared(FastStaContext& context, bool defer_logic_timing = false) -> bool;
+  static auto updatePrepared(FastStaContext& context, bool defer_logic_timing = false, bool compact_trial_timing = false) -> bool;
 };
 
 }  // namespace icts
