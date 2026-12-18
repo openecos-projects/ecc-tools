@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <algorithm>
 #include <boost/polygon/polygon.hpp>
+#include <cassert>
 #include <limits>
+#include <numeric>
 #include <ranges>
 #include <unordered_map>
 
@@ -29,6 +31,27 @@ Rect rect(const Box& b)
 void appendRect(std::vector<int32_t>& column, Rect r)
 {
   column.insert(column.end(), {r.ll_x, r.ll_y, r.ur_x, r.ur_y});
+}
+
+// Group exported pins by node without changing their order within a node.
+// Master terminal order differs from connectivity order and includes unconnected pins.
+void buildNodePinMap(PlaceTable& table, std::size_t node_count, const std::vector<int32_t>& pin_nodes)
+{
+  auto& starts = table.column<int32_t>("flat_node2pin_start_map");
+  auto& pins = table.column<int32_t>("flat_node2pin_map");
+  starts.assign(node_count + 1, 0);
+  for (const auto node : pin_nodes) {
+    assert(node >= 0 && static_cast<std::size_t>(node) < node_count);
+    ++starts[static_cast<std::size_t>(node) + 1];
+  }
+  std::partial_sum(starts.begin(), starts.end(), starts.begin());
+
+  auto next = starts;
+  pins.resize(pin_nodes.size());
+  for (std::size_t pin = 0; pin < pin_nodes.size(); ++pin) {
+    const auto node = pin_nodes[pin];
+    pins[next[node]++] = static_cast<int32_t>(pin);
+  }
 }
 
 bool macro(LibraryCellMasterType type)
@@ -245,7 +268,6 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   auto& net_pins = t.column<int32_t>("flat_net2pin_map");
   auto& net_start = t.column<int32_t>("flat_net2pin_start_map");
   auto& weights = t.column<float>("net_weights");
-  std::unordered_map<uint64_t, int32_t> instance_pins, block_pins;
   int32_t movable_pins = 0;
   net_start.push_back(0);
   const auto regular_nets = netlist.regularNets();
@@ -270,7 +292,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     };
     physical.forEachNetPin(id, {
                                    .instance_pin =
-                                       [&](auto pin, const auto& term, const auto& inst, const auto& master_term) {
+                                       [&](auto, const auto& term, const auto& inst, const auto& master_term) {
                                          const auto anchor = anchors.get(term.master_term);
                                          Point point{-1 - inst.origin.x, -1 - inst.origin.y};
                                          if (anchor && inst.placement_status == DesignPlacementStatus::kUnplaced) {
@@ -281,7 +303,6 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
                                          }
                                          const auto index
                                              = addPin(instance_nodes.at(term.instance.packed()), inst.name + ":" + master_term.name, point);
-                                         instance_pins.emplace(pin.packed(), index);
                                          if (driver < 0
                                              && (master_term.direction == LibraryMasterTermDirection::kOutput
                                                  || master_term.direction == LibraryMasterTermDirection::kOutputTriState))
@@ -290,7 +311,6 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
                                    .io_pin =
                                        [&](auto pin, const auto& term) {
                                          const auto index = addPin(io_nodes.at(pin.packed()), term.name, {});
-                                         block_pins.emplace(pin.packed(), index);
                                          if (first_io < 0)
                                            first_io = index;
                                          if (io_input < 0 && term.direction == DesignBlockTermDirection::kInput)
@@ -310,21 +330,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     weights.push_back(1.0f);
   }
 
-  auto& node_pins = t.column<int32_t>("flat_node2pin_map");
-  auto& node_start = t.column<int32_t>("flat_node2pin_start_map");
-  for (std::size_t i = 0; i < static_cast<std::size_t>(movable + terminals); ++i) {
-    node_start.push_back(node_pins.size());
-    if (auto id = node_to_instance[i])
-      for (const auto pin : physical.instanceTerms(id))
-        if (auto found = instance_pins.find(pin.packed()); found != instance_pins.end())
-          node_pins.push_back(found->second);
-  }
-  for (const auto id : io_order) {
-    node_start.push_back(node_pins.size());
-    if (auto found = block_pins.find(id.packed()); found != block_pins.end())
-      node_pins.push_back(found->second);
-  }
-  node_start.push_back(node_pins.size());
+  buildNodePinMap(t, names.size(), pin_node);
 
   auto& fence_map = t.column<int32_t>("node2fence_region_map");
   fence_map.assign(names.size(), std::numeric_limits<int32_t>::max());

@@ -109,6 +109,30 @@ TEST_F(PlaceSessionTest, PlacementUsesRowsAndPublishesOneRevision)
   EXPECT_EQ(column<float>(session->physicalTable(), "node_x"), (std::vector<float>{100, 500}));
 }
 
+TEST_F(PlaceSessionTest, NodePinsFollowExportedPinOrderAcrossRebuilds)
+{
+  ConnectivityService connectivity(db->context());
+  const auto input = connectivity.createNet({.name = "input", .use = DesignSignalUse::kSignal});
+  ASSERT_TRUE(connectivity.createBlockTerm({.name = "unused", .direction = DesignBlockTermDirection::kInput}));
+  const auto port = connectivity.createBlockTerm({.name = "in", .direction = DesignBlockTermDirection::kInput});
+  connectivity.connect(port, input);
+  const auto& netlist = db->design().netlistStorage();
+  connectivity.connect(netlist.findInstanceTerm(driver, "A"), input);
+
+  // The master declares A before Y, but the signal net exported Y first.
+  const auto table = session->physicalTable();
+  EXPECT_EQ(table->strings.at("pin_names"), (std::vector<std::string>{"driver:Y", "sink:A", "driver:A", "in"}));
+  EXPECT_EQ(column<int32_t>(table, "pin2node_map"), (std::vector<int32_t>{0, 1, 0, 3}));
+  EXPECT_EQ(column<int32_t>(table, "flat_node2pin_map"), (std::vector<int32_t>{0, 2, 1, 3}));
+  EXPECT_EQ(column<int32_t>(table, "flat_node2pin_start_map"), (std::vector<int32_t>{0, 2, 3, 3, 4}));
+  EXPECT_EQ(column<int32_t>(table, "flat_net2pin_map"), (std::vector<int32_t>{0, 1, 3, 2}));
+
+  connectivity.disconnect(netlist.findInstanceTerm(sink, "A"));
+  const auto rebuilt = session->physicalTable();
+  EXPECT_EQ(column<int32_t>(rebuilt, "flat_node2pin_map"), (std::vector<int32_t>{0, 1, 2}));
+  EXPECT_EQ(column<int32_t>(rebuilt, "flat_node2pin_start_map"), (std::vector<int32_t>{0, 2, 2, 2, 3}));
+}
+
 TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
 {
   const auto revision = db->context().revision();
