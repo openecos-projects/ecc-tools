@@ -303,12 +303,9 @@ auto ClusterConstraintEvaluator::estimateExactCap(const std::vector<Pin*>& loads
 
     if (config.router_kind == ClusterRouterKind::kFlute) {
       clock_tree = Router::buildFluteTree(driver_terminal, clock_terminals);
-    } else if (config.router_kind == ClusterRouterKind::kSalt) {
-      clock_tree = Router::buildSaltTree(driver_terminal, clock_terminals);
     } else {
       const auto bst_parameters = BuildBstParameters(config, estimate.legalized_root);
-      clock_tree = (config.router_kind == ClusterRouterKind::kBst) ? Router::buildBstTree(clock_terminals, bst_parameters)
-                                                                   : Router::buildCbsTree(clock_terminals, bst_parameters);
+      clock_tree = Router::buildBstTree(clock_terminals, bst_parameters);
     }
   }
 

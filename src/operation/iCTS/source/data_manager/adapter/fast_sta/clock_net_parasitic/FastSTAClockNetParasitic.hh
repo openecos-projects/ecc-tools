@@ -25,11 +25,7 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdint>
 #include <functional>
-#include <memory>
-#include <span>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -58,33 +54,21 @@ struct FastStaPiModel
 
 struct FastStaRcNode
 {
-  struct Details
-  {
-    std::string name;
-    std::vector<FastStaNodeId> terminals;
-    double ground_cap_pf = 0.0;
-    double coupling_cap_pf = 0.0;
-    double cap_pf = 0.0;
-    double downstream_cap_pf = 0.0;
-    double elmore_delay_ns = 0.0;
-    std::array<std::array<double, 2U>, 2U> elmore_delay_ns_by_timing{};
-    int routing_layer = -1;
-  };
-
+  std::string name;
+  double ground_cap_pf = 0.0;
+  double coupling_cap_pf = 0.0;
   double wire_cap_pf = 0.0;
   double driver_wire_cap_pf = 0.0;
   double pin_cap_pf = 0.0;
+  double cap_pf = 0.0;
+  double driver_cap_pf = 0.0;
+  double downstream_cap_pf = 0.0;
+  double driver_downstream_cap_pf = 0.0;
+  double elmore_delay_ns = 0.0;
+  std::array<std::array<double, 2U>, 2U> elmore_delay_ns_by_timing{};
   FastStaNodeId terminal_node_id = kInvalidFastStaNodeId;
   std::vector<FastStaNodeId> terminal_node_ids;
 };
-
-static_assert(sizeof(FastStaRcNode) <= 64U);
-
-inline auto FastStaRcNodeName(const std::string& net_name, const FastStaRcNode& node) -> std::string
-{
-  const auto& name = node.details().name;
-  return name.empty() ? net_name + "@(" + std::to_string(node.location.x_dbu) + "," + std::to_string(node.location.y_dbu) + ")" : name;
-}
 
 struct FastStaRcEdge
 {
@@ -98,53 +82,23 @@ struct FastStaRcEdge
   double driver_capacitance_pf = 0.0;
 };
 
-using FastStaElmoreProfile = std::array<std::array<double, 2U>, 2U>;
-
-using FastStaTimingPiModels = std::array<std::array<FastStaPiModel, 2U>, 2U>;
-
-struct FastStaSignalReduction
-{
-  const FastStaElmoreProfile* loads = nullptr;
-  const std::vector<FastStaPiModel>* profiles = nullptr;
-  double lateral_cap_pf = 0.0;
-  std::uint32_t profile_begin = 0U;
-  std::uint32_t node_count = 0U;
-  std::uint32_t edge_count = 0U;
-  std::uint32_t pin_cap_count = 0U;
-  std::array<unsigned char, 4U> profile_indices{};
-
-  [[nodiscard]] auto pi(std::size_t analysis, std::size_t edge) const -> const FastStaPiModel&
-  {
-    return (*profiles)[profile_begin + profile_indices[analysis * 2U + edge]];
-  }
-};
-
-struct FastStaSignalRc
-{
-  std::shared_ptr<const std::vector<FastStaRcSegment>> segment_storage;
-  std::uint32_t segment_begin = 0U;
-  std::uint32_t segment_count = 0U;
-  const FastStaSignalReduction* reduction = nullptr;
-  double wire_resistance_ohm = 0.0;
-  int64_t total_wirelength_dbu = 0;
-  double max_fanout = 0.0;
-
-  [[nodiscard]] auto segments() const -> std::span<const FastStaRcSegment> { return std::span(*segment_storage).subspan(segment_begin, segment_count); }
-};
-
-static_assert(sizeof(FastStaSignalRc) <= 64U);
-
 struct FastStaNetParasitic
 {
   std::vector<FastStaRcNode> rc_nodes;
   std::vector<FastStaRcEdge> rc_edges;
+  std::unordered_map<std::string, FastStaRcNodeId> rc_node_id_by_name;
+  FastStaRcNodeId root_rc_node_id = kInvalidFastStaRcNodeId;
+  FastStaPiModel pi;
+  FastStaPiModel driver_pi;
+  std::array<std::array<FastStaPiModel, 2U>, 2U> pi_by_timing{};
+  std::array<std::array<FastStaPiModel, 2U>, 2U> driver_pi_by_timing{};
+  double ground_cap_pf = 0.0;
+  double coupling_cap_pf = 0.0;
+  double timing_coupling_factor = 0.0;
   double total_cap_pf = 0.0;
   double driver_total_cap_pf = 0.0;
   bool pre_reduced_pi_elmore = false;
-  bool terminals_are_slots = false;
   bool valid = false;
 };
-
-static_assert(sizeof(FastStaNetParasitic) <= 112U);
 
 }  // namespace icts

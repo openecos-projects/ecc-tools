@@ -63,19 +63,15 @@ struct FastSTA::ContextStore
 
   struct NodePreparationSnapshot
   {
-    struct PinFacts
-    {
-      std::string clock_name;
-      std::string clock_from_port;
-      std::string clock_to_port;
-      std::optional<FastStaPinCaps> caps;
-    };
-    std::unique_ptr<PinFacts> pin_facts;
     FastStaNodeId id;
-    double input_cap;
     FastStaNodeKind kind;
     FastStaNodeDomain domain;
+    std::string clock_name;
+    std::string clock_from_port;
+    std::string clock_to_port;
     std::optional<bool> case_value;
+    std::array<std::array<double, 2U>, 2U> caps;
+    double input_cap;
     bool clock_inactive;
     bool clock_edge_triggered;
     FastStaTransition clock_trigger_transition;
@@ -110,7 +106,6 @@ struct FastSTA::ContextStore
     std::shared_ptr<const FastStaLogicPreparation> logic_preparation;
     FastStaNodeId source;
     std::string clock_name;
-    std::string clock_net_name;
     double period;
     bool owner_scope;
 
@@ -157,7 +152,6 @@ struct FastSTA::ContextStore
     std::vector<std::pair<FastStaNodeId, std::array<double, 3U>>> additional_node_power;
     std::vector<std::pair<FastStaNetId, double>> additional_net_power;
     std::vector<FastStaTimingRelationFact> relations;
-    std::vector<FastStaStoredCheck> stored_checks;
     FastStaTimingSeedSet seeds;
     FastStaSkewSummary skew;
     FastStaTimingSummary summary;

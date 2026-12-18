@@ -47,9 +47,7 @@ struct BiPartitionConfig
 enum class ClusterRouterKind
 {
   kFlute,
-  kSalt,
   kBst,
-  kCbs,
 };
 
 enum class ClusterRootPolicy

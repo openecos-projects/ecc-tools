@@ -43,7 +43,11 @@ auto FLUTERouter::buildTree(const ClockTerminal& driver_terminal, const std::vec
   terminal_ids.reserve(load_terminals.size() + 1U);
   const auto add_terminal = [&](const ClockTerminal& terminal) {
     coordinates.emplace_back(terminal.location.get_x(), terminal.location.get_y());
-    return clock_tree.addNode(terminal.name, terminal.location, true, terminal.pin_cap, terminal.insertion_delay);
+    const auto id = clock_tree.addNode(terminal.name, terminal.location, true, terminal.pin_cap, terminal.insertion_delay);
+    if (id == ClockSteinerTreeType::kInvalidId) {
+      CTSLOG.error(Loc::current(), "Empty or duplicate FLUTE terminal name: ", terminal.name);
+    }
+    return id;
   };
   terminal_ids.push_back(add_terminal(driver_terminal));
   clock_tree.setRoot(terminal_ids.front());
@@ -56,10 +60,19 @@ auto FLUTERouter::buildTree(const ClockTerminal& driver_terminal, const std::vec
 
   bool valid_edges = true;
   auto next_steiner_id = coordinates.size();
+  const auto add_steiner = [&](FluteCoordinate point) {
+    std::string name;
+    do {
+      name = "steiner_" + std::to_string(next_steiner_id++);
+    } while (clock_tree.findNode(name) != nullptr);
+    return clock_tree.addNode(name, Point<int>(point.first, point.second));
+  };
   const bool routed = VisitRootedFluteTree(coordinates, true, [&](FluteCoordinate point, std::size_t terminal, std::size_t parent, FluteCoordinate) {
-    const auto id = terminal == kNoFluteNode ? clock_tree.addNode("steiner_" + std::to_string(next_steiner_id++), Point<int>(point.first, point.second))
-                                             : terminal_ids[terminal];
-    if (parent != kNoFluteNode && id != ClockSteinerTreeType::kInvalidId && parent != ClockSteinerTreeType::kInvalidId) {
+    const auto id = terminal == kNoFluteNode ? add_steiner(point) : terminal_ids[terminal];
+    if (id == ClockSteinerTreeType::kInvalidId) {
+      CTSLOG.error(Loc::current(), "Unable to add a FLUTE tree node.");
+    }
+    if (parent != kNoFluteNode) {
       const auto distance = geometry::Manhattan(clock_tree.get_node(parent)->location, clock_tree.get_node(id)->location);
       valid_edges &= distance >= 0 && clock_tree.addEdge(parent, id, distance, distance) != ClockSteinerTreeType::kInvalidId;
     }

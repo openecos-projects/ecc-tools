@@ -108,7 +108,10 @@ class PWInterface
   void initPW(std::map<std::string, std::any> config_map);
   // After initialization (including SDC), the caller may release the borrowed inputs.
   void releaseTransientInputs() noexcept;
-  void runPW(bool is_peak = false, bool is_avg = false);
+  ecc::PowerDataset runPW(
+      ecc::PowerMode mode = ecc::PowerMode::kAverage,
+      std::optional<double> window_ns = std::nullopt
+  );
   void destroyPW();
   // Releases an incomplete PW session without producing reports.
   void abortPW() noexcept;
@@ -195,6 +198,8 @@ class PWInterface
   static PWInterface* _pw_interface_instance;
   std::function<void(const NativePowerInputs&)> _database_wrapper;
   NativePowerInputs _native_power_inputs;
+  double _trace_begin_ns = 0.0;
+  double _trace_end_ns = 0.0;
 
   PWInterface() = default;
   PWInterface(const PWInterface& other) = delete;

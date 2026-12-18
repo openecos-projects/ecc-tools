@@ -32,10 +32,9 @@
 #include "RCXInterface.hpp"
 #include "Utility.hpp"
 #include "grid/PatternGrid.hpp"
-#include "idm.h"
 #include "sfs/sfs.hpp"
-#include "../../source/field_solver/sfs/src/sfs/frw/GreenTable.hpp"
-#include "../../source/field_solver/sfs/src/sfs/frw/LayeredGreenTable.hpp"
+#include "../source/field_solver/sfs/src/sfs/frw/GreenTable.hpp"
+#include "../source/field_solver/sfs/src/sfs/frw/LayeredGreenTable.hpp"
 
 namespace {
 
@@ -359,12 +358,52 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
     "corners": [{"name": "TYP", "temperature": [25.0], "process_file": "frw.itf", "captab_file": "frw.captab"}]
   })");
 
-  // 2. Construct minimal in-memory LEF/DEF design with 2 parallel coupled nets on MET1
-  idb::IdbLefService lef_service;
-  idb::IdbDefService def_service{lef_service.get_layout()};
-  dmInst->set_idb_lef_service(&lef_service);
-  dmInst->set_idb_def_service(&def_service);
-
+  // 2. Exercise the same design-source interface as the native EccDB projection.
+  struct ParallelWires final : ircx::RCXDesignSource
+  {
+    void wrapDatabase(ircx::Database& db) override
+    {
+      auto& layers = db.get_layer_table();
+      layers.register_design_layer(0, "SUBSTRATE");
+      layers.register_design_layer(3, "VIA1");
+      auto& layout = db.get_layout_data();
+      layout.set_design_name("frw_smoke");
+      layout.set_dbu_per_micron(1000);
+      layout.set_die_shape(GTLRectInt(0, 0, 20000, 20000));
+      for (int32_t index : {1, 2}) {
+        const std::string name = index == 1 ? "MET1" : "MET2";
+        layers.register_design_layer(index, name);
+        auto& layer = layout.get_routing_layer_map()[index];
+        layer.set_layer_idx(index);
+        layer.set_layer_name(name);
+        layer.set_layer_width(100);
+        layer.set_is_prefer_horizontal(index == 1);
+        ircx::TrackInfo tracks;
+        tracks.set_x_origin(0);
+        tracks.set_y_origin(0);
+        tracks.set_x_step(200);
+        tracks.set_y_step(200);
+        tracks.set_x_count(100);
+        tracks.set_y_count(100);
+        layer.set_track_info(tracks);
+      }
+      // Two 10um MET1 wires with 200nm pitch and 100nm drawn gap.
+      for (int32_t index : {0, 1}) {
+        const std::string name = index == 0 ? "net_a" : "net_b";
+        db.get_spef_name_data().get_net_name_list().push_back(name);
+        auto& net = layout.get_net_list().emplace_back();
+        net.set_net_idx(index);
+        net.set_net_name(name);
+        const int32_t y = 2000 + 200 * index;
+        auto& segment = net.get_segment_list().emplace_back();
+        segment.set_layer_idx(1);
+        segment.set_start_point(GTLPointInt(1000, y));
+        segment.set_end_point(GTLPointInt(11000, y));
+        segment.set_shape(GTLRectInt(950, y - 50, 11050, y + 50));
+      }
+    }
+  };
+  RCXI.setDesignSource(std::make_shared<ParallelWires>());
   struct CleanupGuard
   {
     ~CleanupGuard()
@@ -373,52 +412,8 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
       ircx::RCXInterface::destroyInst();
       ircx::Utility::destroyInst();
       ircx::Logger::destroyInst();
-      dmInst->set_idb_def_service(nullptr);
-      dmInst->set_idb_lef_service(nullptr);
     }
   } guard;
-
-  auto* layout = lef_service.get_layout();
-  layout->get_die()->add_point(0, 0);
-  layout->get_die()->add_point(20000, 20000);
-  layout->get_die()->set_bounding_box();
-
-  for (const char* lname : {"MET1", "MET2"}) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout->get_layers()->set_layer(lname, "ROUTING"));
-    require(layer != nullptr, "cannot create routing layer");
-    layer->set_type(idb::IdbLayerType::kLayerRouting);
-    layer->set_width(100);
-    layer->set_direction(std::string(lname) == "MET1" ? "HORIZONTAL" : "VERTICAL");
-    layout->get_layers()->add_routing_layer(layer);
-    for (auto dir : {idb::IdbTrackDirection::kDirectionX, idb::IdbTrackDirection::kDirectionY}) {
-      auto* grid = layout->get_track_grid_list()->add_track_grid();
-      grid->set_track_number(100);
-      grid->get_track()->set_direction(dir);
-      grid->get_track()->set_start(0);
-      grid->get_track()->set_pitch(200);
-      grid->add_layer_list(layer);
-      layer->add_track_grid(grid);
-    }
-  }
-  auto* cut_layer = layout->get_layers()->set_layer("VIA1", "CUT");
-  require(cut_layer != nullptr, "cannot create cut layer");
-  layout->get_layers()->add_cut_layer(cut_layer);
-
-  auto* met1 = dynamic_cast<idb::IdbLayerRouting*>(layout->get_layers()->find_layer("MET1"));
-  auto* design = def_service.get_design();
-  design->set_design_name("frw_smoke");
-  design->get_units()->set_microns_dbu(1000);
-
-  // Two parallel 10um MET1 wires separated by 100nm center-to-center (200nm pitch -> 100nm drawn gap)
-  auto add_wire_net = [&](const std::string& name, int32_t y_dbu) {
-    auto* net = design->get_net_list()->add_net(name);
-    auto* seg = net->get_wire_list()->add_wire()->add_segment();
-    seg->set_layer(met1);
-    seg->add_point(1000, y_dbu);
-    seg->add_point(11000, y_dbu);
-  };
-  add_wire_net("net_a", 2000);
-  add_wire_net("net_b", 2200);
 
   // 3. init_rcx -> verify default preset is Balanced, then test use_fs & set_fs & transactional rollback
   RCXI.initRCX({{"-config", cfg_path}});

@@ -111,6 +111,20 @@ bool isSpacer(eccdb::LibraryCellMasterType type) noexcept
   return type == eccdb::LibraryCellMasterType::kCoreSpacer;
 }
 
+IOPinDirection toFpIoDirection(eccdb::LibraryMasterTermDirection direction) noexcept
+{
+  using Direction = eccdb::LibraryMasterTermDirection;
+  switch (direction) {
+    case Direction::kInput: return IOPinDirection::kInput;
+    case Direction::kOutput: return IOPinDirection::kOutput;
+    case Direction::kOutputTriState: return IOPinDirection::kOutputTriState;
+    case Direction::kInOut: return IOPinDirection::kInOut;
+    case Direction::kFeedThru: return IOPinDirection::kFeedThru;
+    case Direction::kNone: return IOPinDirection::kNone;
+  }
+  return IOPinDirection::kNone;
+}
+
 IOPinDirection toFpIoDirection(eccdb::DesignBlockTermDirection direction) noexcept
 {
   switch (direction) {
@@ -241,6 +255,7 @@ void appendNetPins(const eccdb::PhysicalDesignService& physical, eccdb::DesignNe
         NetPin pin;
         pin.set_instance_name(instance.name);
         pin.set_pin_name(master_term.name);
+        pin.set_direction(toFpIoDirection(master_term.direction));
         pin.set_offset_x(offset.x);
         pin.set_offset_y(offset.y);
         const bool placed = instance.placement_status != eccdb::DesignPlacementStatus::kUnplaced;
@@ -254,6 +269,7 @@ void appendNetPins(const eccdb::PhysicalDesignService& physical, eccdb::DesignNe
       .io_pin = [&](eccdb::DesignBlockTermId term_id, const eccdb::DesignBlockTerm& term) {
         NetPin pin;
         pin.set_pin_name(term.name);
+        pin.set_direction(toFpIoDirection(term.direction));
         pin.set_io(true);
         PinAnchor anchor;
         eccdb::Point fallback{};
@@ -343,6 +359,7 @@ void clearNativeInput(Database& database)
   database.get_pg_net_list().clear();
   database.get_pg_segment_list().clear();
   database.get_row_list().clear();
+  database.get_macro_routing_blockage_list().clear();
   database.get_new_row_list().clear();
   database.get_new_track_list().clear();
   database.get_instance_name_to_idx_map().clear();
@@ -384,7 +401,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   }
   auto& context = *_database_context;
   const auto& config = FPDM.getConfig();
-  if (config.io_placer_mode == IOPlacerMode::kIOCell) {
+  if (!_macro_only && config.io_placer_mode == IOPlacerMode::kIOCell) {
     auto& netlist = context.design().netlistStorage();
     for (const auto& rule : config.pg_connect_list) {
       const auto& name = rule.get_net_name();
@@ -412,6 +429,13 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     target.set_name(source.name);
     target.set_width(source.width);
     target.set_height(source.height);
+    target.set_symmetry(source.symmetry_x, source.symmetry_y, source.symmetry_r90);
+    switch (source.site_class) {
+      case eccdb::LibrarySiteClass::kCore: target.set_site_class(SiteClass::kCore); break;
+      case eccdb::LibrarySiteClass::kPad: target.set_site_class(SiteClass::kPad); break;
+      case eccdb::LibrarySiteClass::kCorner: target.set_site_class(SiteClass::kCorner); break;
+      default: break;
+    }
     database.get_site_map().insert_or_assign(source.name, std::move(target));
   });
   physical.forEachMaster([&](eccdb::LibraryCellMasterId id, const eccdb::LibraryCellMaster& source) {
@@ -422,6 +446,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     target.set_symmetry_x(source.symmetry_x);
     target.set_symmetry_y(source.symmetry_y);
     target.set_pad(isPad(source.type));
+    target.set_block(isMacro(source.type));
     target.set_pad_filler(source.pad_filler || isPadFiller(source.type));
     target.set_spacer(source.core_filler || isSpacer(source.type));
     target.set_corner(source.site.has_value() && physical.site(*source.site).site_class == eccdb::LibrarySiteClass::kCorner);
@@ -429,6 +454,13 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
       const auto& term = physical.masterTerm(term_id);
       const bool power = term.use == eccdb::LibraryMasterTermUse::kPower;
       const bool pg = power || term.use == eccdb::LibraryMasterTermUse::kGround;
+      target.get_pin_directions()[term.name] = toFpIoDirection(term.direction);
+      if (term.use == eccdb::LibraryMasterTermUse::kClock || term.name == "CK" || term.name == "CLK" || term.name == "CP") {
+        target.set_sequential(true);
+      }
+      if (!pg) target.set_signal_pin_count(target.get_signal_pin_count() + 1);
+      double center_x = 0, center_y = 0;
+      size_t rectangles = 0;
       if (pg) {
         target.get_pg_pin_types().emplace(term.name, power ? PGNetType::kPower : PGNetType::kGround);
       }
@@ -445,10 +477,26 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
           shape.set_core_port(port.port_class == eccdb::LibraryMasterPortClass::kCore);
           const auto& box = rectangle.rectangle;
           shape.set_rect(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
+          if (!pg) {
+            target.get_signal_pin_shapes().push_back(shape);
+            center_x += 0.5 * box.ll_x + 0.5 * box.ur_x;
+            center_y += 0.5 * box.ll_y + 0.5 * box.ur_y;
+            ++rectangles;
+          }
           shapes.push_back(std::move(shape));
         }});
         ++port_index;
       }
+      if (rectangles) target.get_pin_centers_dbu()[term.name] = {center_x / rectangles, center_y / rectangles};
+    }
+    if (target.get_block()) {
+      physical.forEachMasterObstructionGeometry(id, {.rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
+        if (physical.layerKind(rectangle.layer) != eccdb::GeometryLayerKind::kRouting) return;
+        auto& shape = target.get_obs_only_shapes().emplace_back();
+        shape.set_layer_name(physical.layerInfo(rectangle.layer).name);
+        const auto& box = rectangle.rectangle;
+        shape.set_rect(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
+      }});
     }
     database.get_cell_master_map().insert_or_assign(source.name, std::move(target));
   });
@@ -480,6 +528,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     const auto bounds = physical.dieBounds();
     database.get_die().set_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
   }
+  database.get_core().set_core_site_name(config.die_site_name);
   if (physical.hasCoreArea()) {
     const auto bounds = physical.coreBounds();
     database.get_core().set_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
@@ -494,6 +543,15 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     target.set_y(source.origin.y);
     target.set_orient(toFpOrientation(source.orientation));
     target.set_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
+    if (!physical.hasCoreArea()) {
+      auto& core = database.get_core();
+      if (database.get_row_list().empty()) {
+        core.set_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
+      } else {
+        core.set_rect(std::min(core.get_ll_x(), bounds.ll_x), std::min(core.get_ll_y(), bounds.ll_y),
+                      std::max(core.get_ur_x(), bounds.ur_x), std::max(core.get_ur_y(), bounds.ur_y));
+      }
+    }
     database.get_row_list().push_back(std::move(target));
   });
 
@@ -516,6 +574,13 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
       target.set_coord(source.origin.x, source.origin.y);
       const auto bounds = instanceBounds(source, master);
       target.set_bounding_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
+      if (target.get_macro() && (source.flags & eccdb::DesignInstanceFlag::kHasHalo)) {
+        const auto& halo = source.halo;
+        target.set_imported_placement_halo_rect(PlanarRect(
+            eccdb::checkedDbu(int64_t{bounds.ll_x} - halo.left), eccdb::checkedDbu(int64_t{bounds.ll_y} - halo.bottom),
+            eccdb::checkedDbu(int64_t{bounds.ur_x} + halo.right), eccdb::checkedDbu(int64_t{bounds.ur_y} + halo.top)));
+        target.set_has_imported_placement_halo(true);
+      }
     }
     const bool pad = isPad(master.type);
     if (pad || target.get_macro()) {
@@ -611,13 +676,13 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
 
 namespace eccdb::adapters {
 
-void bindFpSource(ifp::FPInterface& interface, DatabaseContext* context)
+void bindFpSource(ifp::FPInterface& interface, DatabaseContext* context, bool macro_only)
 {
   if (context == nullptr) {
     interface.setDesignSource(std::shared_ptr<ifp::FPDesignSource>{});
     return;
   }
-  interface.setDesignSource(std::make_shared<ifp::EccdbFpSource>(interface, context));
+  interface.setDesignSource(std::make_shared<ifp::EccdbFpSource>(interface, context, macro_only));
 }
 
 }  // namespace eccdb::adapters

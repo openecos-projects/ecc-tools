@@ -158,7 +158,7 @@ TEST(FastSTATest, ConditionalOneEdgeClockGateStopsOnlyTheDisabledBranch)
     icts::fast_sta::PropagateReadyQueue(context, ready);
     const auto& sink = context.nodes.at(3U);
     EXPECT_EQ(sink.clock_inactive, enable == false);
-    EXPECT_EQ(sink.clockTiming().valid, enable != false);
+    EXPECT_EQ(sink.timing.valid, enable != false);
   }
 }
 
@@ -247,7 +247,7 @@ TEST(FastSTATest, ClockContextBuildDoesNotRequireBufferModelForNonPropagationSin
   const auto context = icts::FastStaClockTree::buildFromClock(clock);
   ASSERT_EQ(context.nodes.size(), 1U);
   EXPECT_EQ(context.nodes.front().kind, icts::FastStaNodeKind::kSink);
-  EXPECT_EQ(context.nodes.front().cellMaster(), "DFFQX1H7L");
+  EXPECT_EQ(context.nodes.front().cell_master, "DFFQX1H7L");
   EXPECT_TRUE(context.liberty_cell_by_master.empty());
 }
 
@@ -310,11 +310,11 @@ TEST(FastSTATest, TwoBufferPropagationMatchesReferenceValues)
   context.root_input_slew_ns = 0.2;
   ASSERT_TRUE(icts::FastStaTiming::update(context));
 
-  ASSERT_TRUE(context.nodes.at(1U).clockTiming().valid);
-  ASSERT_TRUE(context.nodes.at(2U).clockTiming().valid);
-  ASSERT_TRUE(context.nodes.at(3U).clockTiming().valid);
-  ASSERT_TRUE(context.nodes.at(4U).clockTiming().valid);
-  ASSERT_TRUE(context.nodes.at(5U).clockTiming().valid);
+  ASSERT_TRUE(context.nodes.at(1U).timing.valid);
+  ASSERT_TRUE(context.nodes.at(2U).timing.valid);
+  ASSERT_TRUE(context.nodes.at(3U).timing.valid);
+  ASSERT_TRUE(context.nodes.at(4U).timing.valid);
+  ASSERT_TRUE(context.nodes.at(5U).timing.valid);
 
   EXPECT_NEAR(context.nodes.at(1U).timing.arrival_ns, 0.0, 1e-9);
   EXPECT_NEAR(context.nodes.at(1U).timing.slew_ns, 0.199999988, 1e-6);
@@ -341,7 +341,7 @@ TEST(FastSTATest, SignedSlackReducesTransitionsOncePerEndpoint)
       std::ranges::fill(table.values, 0.05);
     }
   }
-  context.editLogicGraph().checks.back().requirement_override_ns = 0.40;
+  context.timing_checks.back().requirement_override_ns = 0.40;
 
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   ASSERT_EQ(context.timing_relations.size(), 4U);
@@ -363,7 +363,7 @@ TEST(FastSTATest, SignedSlackReducesTransitionsOncePerEndpoint)
 TEST(FastSTATest, PositiveWnsRemainsSigned)
 {
   auto context = MakeClockAndLogicContext();
-  context.editLogicGraph().checks.back().requirement_override_ns = 10.0;
+  context.timing_checks.back().requirement_override_ns = 10.0;
 
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   EXPECT_GT(context.timing_summary.setup_wns_ns, 0.0);
@@ -386,8 +386,8 @@ TEST(FastSTATest, TimingUsesContextRootSlewWithoutConfigMutation)
   slow_context.root_input_slew_ns = 0.48;
   ASSERT_TRUE(icts::FastStaTiming::update(slow_context));
 
-  EXPECT_NEAR(fast_context.nodes.at(1U).clockTiming().slew_ns, 0.12, 1e-12);
-  EXPECT_NEAR(slow_context.nodes.at(1U).clockTiming().slew_ns, 0.48, 1e-12);
+  EXPECT_NEAR(fast_context.nodes.at(1U).timing.slew_ns, 0.12, 1e-12);
+  EXPECT_NEAR(slow_context.nodes.at(1U).timing.slew_ns, 0.48, 1e-12);
   EXPECT_NEAR(CTSDM.getConfig().get_root_input_slew(), 0.777, 1e-12);
 }
 
@@ -398,8 +398,8 @@ TEST(FastSTATest, TimingUpdateRejectsMissingDriverTimingTable)
 
   EXPECT_FALSE(icts::FastStaTiming::update(context));
   EXPECT_FALSE(context.timing_valid);
-  EXPECT_FALSE(context.nodes.at(2U).clockTiming().valid);
-  EXPECT_FALSE(context.nodes.at(3U).clockTiming().valid);
+  EXPECT_FALSE(context.nodes.at(2U).timing.valid);
+  EXPECT_FALSE(context.nodes.at(3U).timing.valid);
 }
 
 TEST(FastSTATest, ClockDriverResponsesPreserveEachElectricalStateAndArrival)
@@ -476,15 +476,15 @@ TEST(FastSTATest, DmpTablePreparationRevalidatesEverySolve)
 TEST(FastSTATest, SourceBoundaryNetUsesNormalNetLoadAndCapFields)
 {
   auto context = MakeTinyContext();
-  context.nets.at(0U).editClockState().max_cap_pf = 0.15;
+  context.nets.at(0U).max_cap_pf = 0.15;
 
   icts::FastStaParasitics::updateNetLoads(context);
 
   const auto& source_boundary_net = context.nets.at(0U);
   EXPECT_EQ(source_boundary_net.driver_node_id, context.source_node_id);
   EXPECT_NEAR(source_boundary_net.load_cap_pf, 0.20, 1e-12);
-  EXPECT_NEAR(source_boundary_net.clockState().max_cap_pf, 0.15, 1e-12);
-  EXPECT_GT(source_boundary_net.load_cap_pf, source_boundary_net.clockState().max_cap_pf);
+  EXPECT_NEAR(source_boundary_net.max_cap_pf, 0.15, 1e-12);
+  EXPECT_GT(source_boundary_net.load_cap_pf, source_boundary_net.max_cap_pf);
 }
 
 TEST(FastSTATest, PiElmoreReductionPropagatesDownstreamCapAndElmore)
@@ -494,11 +494,11 @@ TEST(FastSTATest, PiElmoreReductionPropagatesDownstreamCapAndElmore)
 
   ASSERT_TRUE(icts::FastStaParasitics::reduceToPiElmore(context, 0U));
 
-  const auto& parasitic = context.nets.at(0U).parasitic();
+  const auto& parasitic = context.nets.at(0U).parasitic;
   EXPECT_TRUE(parasitic.valid);
   EXPECT_NEAR(parasitic.total_cap_pf, 0.20, 1e-12);
-  EXPECT_NEAR(parasitic.rc_nodes.at(1U).details().downstream_cap_pf, 0.20, 1e-12);
-  EXPECT_NEAR(parasitic.rc_nodes.at(1U).details().elmore_delay_ns, 0.02, 1e-12);
+  EXPECT_NEAR(parasitic.rc_nodes.at(1U).downstream_cap_pf, 0.20, 1e-12);
+  EXPECT_NEAR(parasitic.rc_nodes.at(1U).elmore_delay_ns, 0.02, 1e-12);
 }
 
 TEST(FastSTATest, TimingPowerAndMasterChangeUpdateContext)
@@ -508,7 +508,7 @@ TEST(FastSTATest, TimingPowerAndMasterChangeUpdateContext)
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   EXPECT_TRUE(context.skew.valid);
   EXPECT_EQ(context.skew.max_sink_name, "sink/CLK");
-  EXPECT_GT(context.nodes.at(3U).clockTiming().arrival_ns, 0.0);
+  EXPECT_GT(context.nodes.at(3U).timing.arrival_ns, 0.0);
   EXPECT_TRUE(icts::FastStaPower::update(context));
   EXPECT_NEAR(context.power.area_um2, 1.5, 1e-12);
   EXPECT_GT(context.power.switching_power_w, 0.0);

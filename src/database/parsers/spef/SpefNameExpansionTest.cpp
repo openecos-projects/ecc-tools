@@ -134,12 +134,26 @@ void testParserExpandsDirectEscapedNamesWithoutNameMap()
           "direct RES escaped node names were not pairwise decoded");
 }
 
+void testPreserveDeclaredStructure()
+{
+  spef::Exchange exchange("custom.spef");
+  exchange.header = {{"*DIVIDER", "."}, {"*DELIMITER", "|"}, {"*BUS_DELIMITER", "< >"}};
+  exchange.index_to_name_map[1] = R"(a\.b\<0\>\$)";
+  constexpr auto preserve = spef::NameExpansion::kPreserveStructure;
+  require(spef::expandName(exchange, R"(*1|p\|x)", preserve) == R"(a\.b\<0\>$|p\|x)",
+          "topology expansion discarded declared structure or retained a nonstructural escape");
+  require(spef::expandName(exchange, "*1:wrong", preserve) == "*1:wrong",
+          "topology expansion silently accepted a different pin delimiter");
+  require(spef::expandName(exchange, "*1") == "a.b<0>$", "topology mode changed the timing default");
+}
+
 }  // namespace
 
 int main()
 {
   try {
     testPairwiseEscapeDecoding();
+    testPreserveDeclaredStructure();
     testParserExpandsNameMapNamesAndSuffixes();
     testParserExpandsDirectEscapedNamesWithoutNameMap();
   } catch (const std::exception& error) {

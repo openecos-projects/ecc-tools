@@ -33,7 +33,7 @@
 #include "ClockTreePackBuilder.h"
 #include "CtsEccdbAdapter.hh"
 #include "DRCInterface.hpp"
-#include "EMIRInterface.hpp"
+#include "EMIRSession.hpp"
 #include "FPInterface.hpp"
 #include "Lib.hh"
 #include "LibParserCpp.hh"
@@ -144,7 +144,7 @@ using ConfigMap = std::map<std::string, std::any>;
 {
   const auto plain = undashed(key);
   return plain == "liberty_files" || plain == "sdc_file" || plain == "spef_file" || plain == "vcd_file" || plain == "work_dir"
-         || plain == "simple" || plain == "operation" || plain == "peak" || plain == "average" || plain == "reference_verilog"
+         || plain == "simple" || plain == "macro_only" || plain == "operation" || plain == "peak" || plain == "average" || plain == "reference_verilog"
          || plain == "top_module" || plain == "extract_lib" || plain == "step_json" || plain == "timing_json"
          || plain == "capture_clock_tree" || plain == "clock_tree_stage" || plain == "clock_tree_rc_corner"
          || plain == "clock_tree_liberty_corner" || plain == "clock_tree_temperature_c" || plain == "clock_tree_diagnostics";
@@ -154,7 +154,7 @@ using ConfigMap = std::map<std::string, std::any>;
 {
   static const std::set<std::string, std::less<>> keys{
       "-thread_number", "-output_inter_result", "-output_timing_reports", "-output_timing_features", "-timing_path_limit",
-      "-min_slew_degradation", "-max_paths", "-nworst", "-max_path", "-path_report_number", "-add_ploc_from_top_def",
+      "-min_slew_degradation", "-max_paths", "-nworst", "-max_path", "-path_report_number",
       "-ir_solver_max_iterations"};
   return keys.contains(key);
 }
@@ -492,15 +492,22 @@ void runFp(eccdb::DatabaseContext& context, const std::filesystem::path& config,
   for (auto it = options.begin(); it != options.end(); ++it) {
     if (it.key() == "-thread_number") {
       init_config.emplace("-thread_number", positiveThreadNumber(it.value(), "thread_number"));
-    } else if (it.key() != "simple") {
+    } else if (it.key() != "simple" && it.key() != "macro_only") {
       throw std::invalid_argument("fp configuration overrides are unsupported; update its iFP JSON file instead");
     }
   }
+  const bool simple = boolOption(options, "simple");
+  const bool macro_only = boolOption(options, "macro_only");
+  if (simple && macro_only) {
+    throw std::invalid_argument("fp simple and macro_only are mutually exclusive");
+  }
   auto& interface = FPI;
   runNativeStage([&] { interface.abortFP(); }, [&] { eccdb::adapters::bindFpSource(interface, nullptr); }, [&] {
-    eccdb::adapters::bindFpSource(interface, &context);
+    eccdb::adapters::bindFpSource(interface, &context, macro_only);
     interface.initFP(init_config);
-    if (boolOption(options, "simple")) {
+    if (macro_only) {
+      interface.runMacroPlacement();
+    } else if (simple) {
       interface.runSimpleFP();
     } else {
       interface.runFP();
@@ -545,7 +552,12 @@ void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config
         if (const auto path = optionalString(options, "timing_json"); path && !path->empty()) {
           writeCtsTiming(*path);
         }
-        auto clock_tree = capture ? buildCtsClockTreePack(context, icts::CTSAPI::outputClockGraph()) : nullptr;
+        std::unique_ptr<eccdb::ClockTreePack> clock_tree;
+        if (capture) {
+          auto exported = icts::CTSAPI::outputClockGraph();
+          if (!exported.ok()) throw std::runtime_error("CTS graph export failed: " + exported.status.message);
+          clock_tree = buildCtsClockTreePack(context, exported.graph);
+        }
         const auto destroyed = icts::CTSAPI::destroyCTS();
         if (!destroyed.ok()) throw std::runtime_error("CTS writeback failed: " + destroyed.message);
         if (clock_tree) *out_clock_tree = std::move(clock_tree);
@@ -656,17 +668,28 @@ void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
       });
 }
 
-void runPw(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
+std::filesystem::path runPw(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
 {
+  const auto mode_name = optionalString(options, "mode");
   const bool peak = boolOption(options, "peak");
   const bool average = boolOption(options, "average");
-  const auto vcd_path = optionalString(options, "vcd_file").value_or("");
-  if (peak && !average && !std::filesystem::is_regular_file(vcd_path)) {
-    throw std::invalid_argument("peak power requires an existing vcd_file");
+  if ((mode_name && (peak || average)) || (peak && average)) {
+    throw std::invalid_argument("Specify only one of mode, peak or average");
   }
+  const auto mode = ecc::parsePowerMode(mode_name.value_or(peak ? "windowed" : "average"));
+  std::optional<double> window_ns;
+  if (const auto* window = findValue(options, "window_ns"); window && !window->is_null()) {
+    window_ns = jsonDouble(*window, "window_ns");
+  }
+  const auto vcd_path = optionalString(options, "vcd_file").value_or("");
+  if (mode == ecc::PowerMode::kWindowed && !std::filesystem::is_regular_file(vcd_path)) {
+    throw std::invalid_argument("Windowed power requires an existing vcd_file");
+  }
+  std::filesystem::path dataset;
   LibertyInputs liberty{stringList(options, "liberty_files", true)};
   auto spef = loadSpef(options);
-  auto vcd = loadVcd(options);
+  // Windowed analysis streams the trace directly from the source path.
+  auto vcd = mode == ecc::PowerMode::kAverage ? loadVcd(options) : nullptr;
   auto& interface = PWI;
   runNativeStage(
       [&] { interface.abortPW(); },
@@ -684,21 +707,42 @@ void runPw(eccdb::DatabaseContext& context, const Json& options, const ConfigMap
         liberty.clear();
         spef.reset();
         vcd.reset();
-        interface.runPW(peak, average);
+        dataset = interface.runPW(mode, window_ns).path;
         interface.destroyPW();
       });
+  return dataset;
 }
 
-void runEmir(eccdb::DatabaseContext& context, const ConfigMap& config)
+void runEmir(eccdb::DatabaseContext& context, const Json& options)
 {
-  auto& interface = EMIRI;
-  runNativeStage([&] { interface.abortEMIR(); }, [&] { eccdb::adapters::bindEmirSource(interface, nullptr); }, [&] {
-    eccdb::adapters::bindEmirSource(interface, &context);
-    interface.initEMIR(config);
-    interface.runEMIR();
-    interface.destroyEMIR();
-  });
+  iemir::Config config;
+  config.power = requiredString(options, "power");
+  config.technology_file = requiredString(options, "technology_file_path");
+  if (auto output = optionalString(options, "temp_directory_path")) config.output_directory = *output;
+  if (auto solver = optionalString(options, "ir_solver")) config.solver.method = iemir::parseSolverMethod(*solver);
+  if (const auto* value = findValue(options, "ir_solver_tolerance")) config.solver.relative_tolerance = jsonDouble(*value, "ir_solver_tolerance");
+  if (const auto* value = findValue(options, "ir_solver_max_iterations")) config.solver.max_iterations = jsonInt32(*value, "ir_solver_max_iterations");
+  if (const auto* value = findValue(options, "temperature_c")) config.temperature_c = jsonDouble(*value, "temperature_c");
+  if (const auto* value = findValue(options, "thread_number")) config.thread_number = jsonInt32(*value, "thread_number");
+  if (const auto* value = findValue(options, "em_violation_threshold_percent")) {
+    config.em_violation_threshold_percent = jsonDouble(*value, "em_violation_threshold_percent");
+  }
+  if (const auto* value = findValue(options, "supply_ground_pins")) {
+    config.supply_ground_pins = value->get<std::map<std::string, std::string>>();
+  }
+  config.allow_unmapped_pg_pins = boolOption(options, "allow_unmapped_pg_pins");
+  const bool top = boolOption(options, "add_ploc_from_top_def");
+  const auto paths = stringList(options, "ploc_files", !top);
+  if (top) {
+    if (!paths.empty()) throw std::invalid_argument("add_ploc_from_top_def and ploc_files are mutually exclusive");
+    config.sources = iemir::TopDefSources{};
+  } else {
+    config.sources = iemir::PlocFiles{{paths.begin(), paths.end()}};
+  }
+  iemir::Session session(std::move(config), eccdb::adapters::extractEmirDesign(context, top));
+  session.run();
 }
+
 
 void writeAntennaStep(const std::string& path, const imj::NativeAntennaSummary& summary)
 {
@@ -812,8 +856,10 @@ bool staCapturesClockTree(const std::filesystem::path& config, const std::string
 
 void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
              const std::filesystem::path& config, const std::string& options_json,
-             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree)
+             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree,
+             std::filesystem::path* out_power_dataset)
 {
+  if (out_power_dataset) out_power_dataset->clear();
   if (out_clock_tree) out_clock_tree->reset();
   const auto tool = lower(requested_tool);
   if (tool.empty()) {
@@ -856,6 +902,10 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
     native_options.erase("-signoff");
     native_options.erase("-max_parallel_corners");
   }
+  if (tool == "pw") {
+    native_options.erase("-mode");
+    native_options.erase("-window_ns");
+  }
   const ConfigMap tool_config = configMapFromJson(native_options);
   if (tool == "rt") {
     runRt(context, options, tool_config);
@@ -864,9 +914,10 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
   } else if (tool == "sta") {
     runSta(context, options, tool_config, out_clock_tree);
   } else if (tool == "pw") {
-    runPw(context, options, tool_config);
+    auto dataset = runPw(context, options, tool_config);
+    if (out_power_dataset) *out_power_dataset = std::move(dataset);
   } else if (tool == "emir") {
-    runEmir(context, tool_config);
+    runEmir(context, options);
   } else if (tool == "mj") {
     runMj(context, options, tool_config);
   } else if (tool == "lvs") {

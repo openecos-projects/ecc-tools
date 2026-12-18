@@ -20,14 +20,9 @@
  */
 #pragma once
 
-#include <memory>
 #include <string>
 
 #include "timing/TimingConstraints.hh"
-
-namespace idm {
-class RawLibertyGeneration;
-}
 
 namespace ista {
 class Database;

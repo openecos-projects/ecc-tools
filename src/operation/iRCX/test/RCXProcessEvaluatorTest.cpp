@@ -3,6 +3,7 @@
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 #include "ProcessEvaluator.hpp"
@@ -173,6 +174,44 @@ int main()
              POLYNOMIAL_COEFFICIENTS {.2} POLYNOMIAL_COEFFICIENTS {.3}
            }})");
          near(checked(evaluateWireGeometry(model.conductors[0], {1.0000000000000002}, ProcessEffectType::kResistance)).thickness, .24);
+       }},
+      {"capacitance grid preserves signed gaps from the final etch snapshot", [] {
+         const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 ETCH=-.009}");
+         const auto* c = &model.conductors[0];
+         std::vector<WireGeometryInput> wires{{c, 0, .09, {{0, 1, kNoWireNeighbor, 1}, {1, 2}}},
+                                              {c, .0945, .09, {{0, 1, 0, kNoWireNeighbor}}}};
+         auto grid = [&] { return evaluateCapacitanceGridProfiles(wires); };
+         const auto profiles = grid();
+         near(checked(profiles)[0][0].upper_spacing, -.0135);
+         near(checked(profiles)[1][0].lower_spacing, -.0135);
+         near(checked(profiles)[0][0].geometry.width, .108);
+         near(checked(profiles)[1][0].geometry.width, .108);
+         near(checked(profiles)[0][1].geometry.width, .108);
+         near(checked(profiles)[0][1].upper_spacing, -1);
+         rejects([&] { return evaluateWireEtchProfiles(wires, ProcessEffectType::kResistance); });
+         rejects([&] { return evaluateWireEtchProfiles(wires, ProcessEffectType::kCapacitance); });
+         wires[1].center = .108;
+         near(checked(grid())[0][0].upper_spacing, 0);
+         near(checked(grid())[0][0].geometry.width, .108);
+         wires[1].center = .11;
+         near(checked(grid())[0][0].upper_spacing, .002);
+         near(checked(grid())[0][0].geometry.width, .108);
+         wires[0].center = -std::numeric_limits<double>::max();
+         wires[1].center = std::numeric_limits<double>::max();
+         rejects(grid);
+       }},
+      {"a gap closed by a table is independent of unrelated layer stages", [] {
+         const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
+           ETCH_VS_WIDTH_AND_SPACING CAPACITIVE_ONLY {WIDTHS {.1} VALUES {-.009}}}
+           CONDUCTOR M2 {THICKNESS=.2 RPSQ=.12
+           ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1} VALUES {.001}}
+           ETCH_VS_WIDTH_AND_SPACING {SPACINGS {.1} VALUES {.001}}})");
+         const auto* c = &model.conductors[0];
+         std::vector<WireGeometryInput> wires{{c, 0, .1, {{0, 1, kNoWireNeighbor, 1}}},
+                                              {c, .105, .1, {{0, 1, 0, kNoWireNeighbor}}}, {&model.conductors[1], 0, .1, {{0, 1}}}};
+         const auto result = evaluateCapacitanceGridProfiles(wires);
+         near(checked(result)[0][0].upper_spacing, -.013);
+         near(checked(result)[1][0].lower_spacing, -.013);
        }},
       {"finalized trapezoids cannot introduce overlap between separated wires", [] {
          const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=.1}");
@@ -579,6 +618,13 @@ int main()
          near(profiles[1][0].lower_spacing, 0.0);
          if (const auto valid = validateWireGeometryProfiles(same_net, profiles, ProcessEffectType::kCapacitance); !valid)
            throw std::runtime_error(valid.error);
+         // The same pair of walls closes by 4 nm in the grid model for
+         // either ownership. Neither lookup changes the electrical topology.
+         for (const auto* pair : {&same_net, &different_nets}) {
+           const auto grid = checked(evaluateCapacitanceGridProfiles(*pair));
+           near(grid[0][0].upper_spacing, -.004);
+           near(grid[1][0].lower_spacing, -.004);
+         }
        }},
   };
   return ircx::test::runTests(tests);

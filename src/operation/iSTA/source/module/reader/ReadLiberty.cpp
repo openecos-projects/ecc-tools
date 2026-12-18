@@ -12,16 +12,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "Lib.hh"
 #include "Logger.hpp"
 #include "Monitor.hpp"
-#include "ReadNetwork.hpp"
 #include "Utility.hpp"
 #include "liberty/LibertyLibrary.hpp"
 #include "network/Network.hpp"
@@ -110,48 +107,7 @@ void ReadLiberty::checkCellReferences() const
   throw std::runtime_error(message.str());
 }
 
-bool ReadLiberty::readMetadataFromIdb(std::shared_ptr<const idm::RawLibertyGeneration> generation)
-{
-  if (!generation) {
-    generation = dmInst->get_liberty_generation();
-  }
-  if (!generation) {
-    return false;
-  }
-  std::vector<idb::LibLibrary*> libraries;
-  std::unordered_set<std::string_view> modeled_cells;
-  for (const auto& library : generation->get_libraries()) {
-    if (library) {
-      libraries.push_back(library.get());
-      for (const auto& cell : library->get_cells()) {
-        modeled_cells.insert(cell->get_cell_name());
-      }
-    }
-  }
-  MasterCounts counts;
-  for (auto* instance : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
-    auto* master = instance->get_cell_master();
-    if (master == nullptr) {
-      return false;
-    }
-    ++counts[master->get_name()];
-    for (auto* pin : instance->get_pin_list()->get_pin_list()) {
-      if (!read_network_detail::isSignalPin(pin)) {
-        continue;
-      }
-      const auto direction = pin->get_term()->get_direction();
-      if (!modeled_cells.contains(master->get_name())
-          || (direction != idb::IdbConnectDirection::kInput && direction != idb::IdbConnectDirection::kOutput
-              && direction != idb::IdbConnectDirection::kOutputTriState && direction != idb::IdbConnectDirection::kInOut)) {
-        return false;
-      }
-    }
-  }
-  readLibraryInfo(libraries, counts);
-  return true;
-}
-
-void ReadLiberty::readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts)
+void ReadLiberty::readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list)
 {
   std::vector<std::string> library_name_list;
   for (idb::LibLibrary* lib : lib_list) {
@@ -160,7 +116,7 @@ void ReadLiberty::readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list,
     }
   }
   _liberty.set_library_name_list(library_name_list);
-  idb::LibLibrary* reference_lib = findReferenceLibrary(lib_list, counts);
+  idb::LibLibrary* reference_lib = findReferenceLibrary(lib_list);
   if (reference_lib == nullptr) {
     return;
   }
@@ -195,18 +151,19 @@ void ReadLiberty::readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list,
   timing_library.set_slew_derate_from_library(reference_lib->get_slew_derate_from_library());
 }
 
-idb::LibLibrary* ReadLiberty::findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts)
+idb::LibLibrary* ReadLiberty::findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list)
 {
   std::map<idb::LibLibrary*, std::pair<int32_t, int32_t>> lib_usage_map;
-  for (const auto& [master, count] : counts) {
+  for (const std::pair<const std::string, Instance>& instance_pair : _network.instances()) {
+    const Instance& instance = instance_pair.second;
     for (idb::LibLibrary* lib : lib_list) {
-      idb::LibCell* lib_cell = lib->findCell(master.c_str());
+      idb::LibCell* lib_cell = lib->findCell(instance.get_cell_name().c_str());
       if (lib_cell == nullptr) {
         continue;
       }
-      lib_usage_map[lib].first += count;
+      lib_usage_map[lib].first++;
       if (!lib_cell->isMacroCell()) {
-        lib_usage_map[lib].second += count;
+        lib_usage_map[lib].second++;
       }
     }
   }
@@ -331,8 +288,8 @@ LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
     group.is_latch = sequential.is_latch;
     group.state_variables = sequential.state_variables;
     for (const auto& [name, value] : sequential.attributes) {
-      if (name == "clocked_on" || name == "clocked_on_also" || name == "next_state" || name == "data_in" || name == "enable" || name == "enable_also"
-          || name == "clear" || name == "preset" || name == "power_down_function") {
+      if (name == "clocked_on" || name == "clocked_on_also" || name == "next_state" || name == "data_in" || name == "enable"
+          || name == "enable_also" || name == "clear" || name == "preset" || name == "power_down_function") {
         LogicExpression expression = readLogicExpression(value);
         if (!expression.get_is_empty()) {
           group.expressions.emplace(name, std::move(expression));

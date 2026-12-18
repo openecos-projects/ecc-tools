@@ -99,6 +99,12 @@ auto calcHpwlDbu(const Net* net) -> int64_t
   return static_cast<int64_t>(max_x - min_x) + static_cast<int64_t>(max_y - min_y);
 }
 
+auto containsClockLoad(const Clock& clock, const Pin* pin) -> bool
+{
+  const auto& clock_loads = clock.get_loads();
+  return std::ranges::find(clock_loads, pin) != clock_loads.end();
+}
+
 auto addWirelengthByRole(Qor& statistics, ClockNetRole role, double wirelength_um, double hpwl_um) -> void
 {
   switch (role) {
@@ -218,7 +224,7 @@ auto AppendPathDepthStats(const ClockDAG::PathBufferStats& path_stats, QorSummar
   summary.max_clock_network_level = path_stats.max_buffer_count;
 }
 
-auto ClassifyClockNet(const Clock& clock, const Net* net, const std::unordered_set<const Pin*>& clock_loads) -> ClockNetRole
+auto ClassifyClockNet(const Clock& clock, const Net* net) -> ClockNetRole
 {
   if (net == nullptr) {
     return ClockNetRole::kTrunk;
@@ -232,7 +238,7 @@ auto ClassifyClockNet(const Clock& clock, const Net* net, const std::unordered_s
       continue;
     }
     const auto* inst = load->get_inst();
-    if (clock_loads.contains(load) || inst == nullptr || clock.findPropagationArc(inst) == nullptr) {
+    if (containsClockLoad(clock, load) || inst == nullptr || clock.findPropagationArc(inst) == nullptr) {
       return ClockNetRole::kLeaf;
     }
   }

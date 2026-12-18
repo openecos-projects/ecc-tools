@@ -162,12 +162,11 @@ void FPInterface::runFP()
 
 void FPInterface::runMacroPlacement()
 {
-  _run_state = RunCommitState::kFailed;
+  _run_failed = true;
   MacroPlacer::initInst();
   FPMP.placeMacros();
   MacroPlacer::destroyInst();
-  outputMacroPlacement();
-  _run_state = RunCommitState::kCommitted;
+  _run_failed = false;
 }
 
 void FPInterface::runSimpleFP()
@@ -357,6 +356,7 @@ void FPInterface::inputMacroPlacement(const std::string& macro_place_file_path)
 
   for (const MacroPlacement& placement : placement_list) {
     Instance& instance = *placement.instance;
+    instance.set_has_imported_placement_halo(false);
     instance.set_coord(placement.x, placement.y);
     instance.set_orient(placement.orient);
     instance.set_placed(true);
@@ -467,7 +467,18 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   }
 
   nlohmann::json& macro_placer_json = config_json["macro_placer"];
-  checkKeys(macro_placer_json, {"mode", "file_path", "macro_placement_halo", "macro_routing_halo"}, "macro_placer");
+  checkKeys(macro_placer_json,
+            {"mode", "file_path", "macro_placement_halo", "macro_routing_halo", "adaptive_halo_spacing", "dynamic_halo", "sole_layer_blockage",
+             "macro_placement_halo_explicit", "spacing_micron", "route_bottom_layer", "route_top_layer"},
+            "macro_placer");
+  config.macro_adaptive_halo_spacing = macro_placer_json.value("adaptive_halo_spacing", false);
+  config.macro_dynamic_halo = macro_placer_json.value("dynamic_halo", false);
+  config.macro_sole_layer_blockage = macro_placer_json.value("sole_layer_blockage", false);
+  config.macro_placement_halo_explicit = macro_placer_json.value("macro_placement_halo_explicit", false);
+  config.macro_spacing_micron
+      = macro_placer_json.contains("spacing_micron") ? macro_placer_json.at("spacing_micron").get<double>() : -1.0;
+  config.macro_route_bottom_layer = macro_placer_json.value("route_bottom_layer", "");
+  config.macro_route_top_layer = macro_placer_json.value("route_top_layer", "");
   // Older ECC configurations write mode; placement is now selected by file_path.
   if (macro_placer_json.contains("mode")) {
     std::string mode = macro_placer_json["mode"].get<std::string>();

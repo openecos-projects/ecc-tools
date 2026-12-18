@@ -119,7 +119,7 @@ std::unique_ptr<ChipSession> timingSession(const Database& db)
   return session;
 }
 
-void runTool(Database& db, const std::string& tool, const std::optional<fs::path>& config, const py::object& options)
+py::object runTool(Database& db, const std::string& tool, const std::optional<fs::path>& config, const py::object& options)
 {
   if (!options.is_none() && !py::isinstance<py::dict>(options)) {
     throw py::type_error("options must be a dict or None");
@@ -132,13 +132,16 @@ void runTool(Database& db, const std::string& tool, const std::optional<fs::path
       && !ecc::scripting::staCapturesClockTree(config_path, json)) {
     auto session = timingSession(db);
     ecc::scripting::runTool(session->context(), tool, config_path, json);
-    return;
+    return py::none();
   }
-  ecc::scripting::runTool(db.context(), tool, config_path, json, &clock_tree);
+  fs::path power_dataset;
+  ecc::scripting::runTool(db.context(), tool, config_path, json, &clock_tree, &power_dataset);
   if (clock_tree) {
     db.session().attachPack(std::move(clock_tree));
     db.changed();
   }
+  if (!power_dataset.empty()) return py::cast(power_dataset);
+  return py::none();
 }
 
 }  // namespace
@@ -154,7 +157,7 @@ void bindTools(py::module_& module, DatabaseClass& db)
   for (const auto& name : tools) {
     const auto method = "run_" + name;
     const auto call = [tool = name == "ifp" ? "fp" : name](Database& database, const std::optional<fs::path>& config,
-                                                           const py::object& options) { runTool(database, tool, config, options); };
+                                                           const py::object& options) { return runTool(database, tool, config, options); };
     module.def(method.c_str(), call, "database"_a, "config"_a = "", "options"_a = py::none());
     db.def(method.c_str(), call, "config"_a = "", "options"_a = py::none());
   }

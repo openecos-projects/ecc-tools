@@ -63,10 +63,10 @@ bool SpefReader::read(const std::string& file_path)
   return spef_file_ != nullptr;
 }
 
-void SpefReader::expandName()
+void SpefReader::expandName(NameExpansion mode)
 {
   if (spef_file_ != nullptr) {
-    expandAllNames(*spef_file_);
+    expandAllNames(*spef_file_, mode);
   }
 }
 

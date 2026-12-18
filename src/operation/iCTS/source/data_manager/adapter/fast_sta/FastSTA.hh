@@ -30,8 +30,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_set>
-#include <utility>
 #include <vector>
 
 namespace icts {
@@ -667,7 +665,6 @@ class FastSTA
   auto beginContextTransaction(FastStaContextId context_id) -> FastStaBuildResult;
   auto commitContextTransaction(FastStaContextId pending_id) -> bool;
   auto discardContextTransaction(FastStaContextId pending_id) -> bool;
-  auto rollbackClockContextUpdate(FastStaContextId pending_id) -> bool;
   static auto collectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_index) -> FastStaClockRouteGeometry;
   auto eraseContext(FastStaContextId context_id) -> bool;
   auto reset() -> void;
@@ -725,56 +722,6 @@ class FastSTA
 
   std::unique_ptr<ContextStore> _contexts;
   std::optional<FastStaEnvironment> _environment = std::nullopt;
-};
-
-class ScopedFastStaContext
-{
- public:
-  ScopedFastStaContext() = default;
-  ScopedFastStaContext(FastSTA* sta, FastStaContextId context_id) : _sta(sta), _id(context_id) {}
-  ScopedFastStaContext(const ScopedFastStaContext&) = delete;
-  auto operator=(const ScopedFastStaContext&) -> ScopedFastStaContext& = delete;
-
-  ScopedFastStaContext(ScopedFastStaContext&& other) noexcept : _sta(other._sta), _id(other._id)
-  {
-    other._sta = nullptr;
-    other._id.reset();
-  }
-
-  auto operator=(ScopedFastStaContext&& other) noexcept -> ScopedFastStaContext&
-  {
-    if (this != &other) {
-      reset();
-      _sta = other._sta;
-      _id = other._id;
-      other._sta = nullptr;
-      other._id.reset();
-    }
-    return *this;
-  }
-
-  ~ScopedFastStaContext() { reset(); }
-
-  [[nodiscard]] auto id() const -> std::optional<FastStaContextId> { return _id; }
-
-  auto release() -> std::optional<FastStaContextId>
-  {
-    _sta = nullptr;
-    return std::exchange(_id, std::nullopt);
-  }
-
-  auto reset() -> void
-  {
-    if (_sta != nullptr && _id.has_value()) {
-      (void) _sta->eraseContext(*_id);
-    }
-    _sta = nullptr;
-    _id.reset();
-  }
-
- private:
-  FastSTA* _sta = nullptr;
-  std::optional<FastStaContextId> _id = std::nullopt;
 };
 
 }  // namespace icts

@@ -3,17 +3,14 @@
 
 #pragma once
 
+#include "Design.hpp"
+
 namespace eccdb {
 class DatabaseContext;
 }
 
-namespace iemir {
-class EMIRInterface;
-}
-
 namespace eccdb::adapters {
 
-// Installs or clears the borrowed EccDB projection for one iEMIR session.
-void bindEmirSource(iemir::EMIRInterface& interface, DatabaseContext* context);
+[[nodiscard]] iemir::Design extractEmirDesign(DatabaseContext& context, bool include_top_def_sources);
 
 }  // namespace eccdb::adapters

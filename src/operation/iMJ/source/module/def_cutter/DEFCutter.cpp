@@ -361,8 +361,8 @@ std::string DEFCutter::getIOPinLayerName(DCModel& dc_model, std::vector<int32_t>
 
 bool DEFCutter::isBoundaryRect(const DCRect& rect, const DCRect& die)
 {
-  return die.contains(rect)
-         && (rect.get_ll_x() == die.get_ll_x() || rect.get_ll_y() == die.get_ll_y() || rect.get_ur_x() == die.get_ur_x() || rect.get_ur_y() == die.get_ur_y());
+  return die.contains(rect) && (rect.get_ll_x() == die.get_ll_x() || rect.get_ll_y() == die.get_ll_y()
+                               || rect.get_ur_x() == die.get_ur_x() || rect.get_ur_y() == die.get_ur_y());
 }
 
 DCPinType DEFCutter::getIOPinType(DCModel& dc_model, std::vector<int32_t>& net_idx_list)
@@ -587,8 +587,8 @@ void DEFCutter::buildIOSlotRTree(DCModel& model, DCIOModel& io_model)
   for (int32_t idx = 0; idx < static_cast<int32_t>(slot_list.size()); idx++) {
     DCLayerRect& shape = slot_list[idx].get_shape();
     DCRect& rect = shape.get_rect();
-    layer_value_map[shape.get_layer_name()].emplace_back(BGRectInt(BGPointInt(rect.get_ll_x(), rect.get_ll_y()), BGPointInt(rect.get_ur_x(), rect.get_ur_y())),
-                                                         idx);
+    layer_value_map[shape.get_layer_name()].emplace_back(
+        BGRectInt(BGPointInt(rect.get_ll_x(), rect.get_ll_y()), BGPointInt(rect.get_ur_x(), rect.get_ur_y())), idx);
   }
   for (auto& [layer_name, value_list] : layer_value_map) {
     io_model.get_layer_slot_rtree_map().emplace(layer_name, DCIOModel::SlotRTree(value_list.begin(), value_list.end()));
@@ -634,10 +634,11 @@ void DEFCutter::blockIOSlotList(DCModel& model, DCIOModel& io_model, DCLayerRect
   DCRect& rect = obstacle.get_rect();
   int32_t spacing = io_model.get_layer_max_spacing_map()[obstacle.get_layer_name()];
   // Use the full table maximum only for the broad phase; keep exact width/PRL checks below.
-  BGRectInt query_rect(BGPointInt(static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_x()) - spacing)),
-                                  static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_y()) - spacing))),
-                       BGPointInt(static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_x()) + spacing)),
-                                  static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_y()) + spacing))));
+  BGRectInt query_rect(
+      BGPointInt(static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_x()) - spacing)),
+                 static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_y()) - spacing))),
+      BGPointInt(static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_x()) + spacing)),
+                 static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_y()) + spacing))));
   DCIOModel::SlotRTree& slot_rtree = layer_iter->second;
   for (auto iter = slot_rtree.qbegin(bgi::intersects(query_rect)); iter != slot_rtree.qend(); ++iter) {
     DCIOSlot& slot = io_model.get_slot_list()[iter->second];

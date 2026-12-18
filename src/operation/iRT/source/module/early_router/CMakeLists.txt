@@ -9,6 +9,7 @@ endif()
 add_library(irt_early_router
     ## module early_router
     ${IRT_MODULE}/early_router/EarlyRouter.cpp
+    ${IRT_MODULE}/early_router/ExactEgr.cpp
 )
 
 target_link_libraries(irt_early_router
@@ -16,12 +17,11 @@ target_link_libraries(irt_early_router
     irt_data_manager
     irt_module
     irt_toolkit
+    PRIVATE flute
 )
 
 target_include_directories(irt_early_router
     PUBLIC
     ${IRT_MODULE}/early_router/er_data_manager
     ${IRT_MODULE}/early_router
-    PRIVATE
-    ${IRT_INTERFACE}
 )

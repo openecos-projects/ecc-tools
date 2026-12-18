@@ -23,8 +23,6 @@
 
 #include "FastSTA.hh"
 
-#include <omp.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <memory>
@@ -56,151 +54,6 @@
 
 namespace icts {
 namespace {
-
-auto shareLiveTimingGraph(const FastStaContext& base, const Clock* owner) -> FastStaBuilder::BuildResult
-{
-  FastStaContext context = base;
-  context.owned_clock_node_ids.clear();
-  context.owned_clock_sink_node_ids.clear();
-  context.owner_clock_scope_available = owner != nullptr;
-  context.clock_name.clear();
-  context.clock_net_name.clear();
-  context.clock_period_ns = 0.0;
-  context.source_node_id = kInvalidFastStaNodeId;
-  context.constraints = context.input_constraints;
-  if (owner != nullptr) {
-    FastStaContext owner_graph;
-    std::string failure;
-    if (!fast_sta::AppendClock(*owner, true, owner_graph, failure)) {
-      return {.failure_reason = std::move(failure)};
-    }
-    const auto remap = [&](const auto& local_ids, auto& shared_ids) -> bool {
-      shared_ids.reserve(local_ids.size());
-      for (const auto id : local_ids) {
-        const auto found = context.findNodeId(owner_graph.nodes[id].name());
-        if (found == kInvalidFastStaNodeId) {
-          return false;
-        }
-        shared_ids.push_back(found);
-      }
-      return true;
-    };
-    if (!remap(owner_graph.owned_clock_node_ids, context.owned_clock_node_ids)
-        || !remap(owner_graph.owned_clock_sink_node_ids, context.owned_clock_sink_node_ids)) {
-      return {.failure_reason = "shared_timing_graph_owner_unavailable"};
-    }
-    context.clock_name = owner->get_clock_name();
-    context.clock_net_name = owner->get_clock_net_name();
-    context.clock_period_ns = owner->get_clock_period_ns();
-    context.source_node_id = context.findNodeId(Design::getPinFullName(owner->get_clock_source()));
-  }
-  return {.context = std::move(context), .failure_reason = {}};
-}
-
-// Commit candidates originate from the same live graph. Clock propagation
-// still runs on each view. Reuse logic only when the graph and the observable
-// clock waveforms have identical coordinates and values.
-auto matchesLogicPublication(const FastStaContext& source, const FastStaContext& target) -> bool
-{
-  if (source.live_pins == nullptr || source.live_pins != target.live_pins || &source.logicGraph() != &target.logicGraph()
-      || source.timing_clock_names != target.timing_clock_names || source.input_constraints != target.input_constraints
-      || source.case_values != target.case_values || source.nodes.size() != target.nodes.size() || source.nets.size() != target.nets.size()
-      || source.clock_overlay_node_ids != target.clock_overlay_node_ids || source.clock_overlay_net_ids != target.clock_overlay_net_ids) {
-    return false;
-  }
-  for (FastStaNodeId id = 0U; id < source.nodes.size(); ++id) {
-    const auto& a = source.nodes[id];
-    const auto& b = target.nodes[id];
-    if (a.domain != b.domain || a.case_value != b.case_value || a.kind != b.kind || a.top_level != b.top_level || a.input != b.input || a.output != b.output
-        || a.source_pin != b.source_pin || a.incoming_net_id != b.incoming_net_id || !std::ranges::equal(a.output_net_ids, b.output_net_ids)
-        || a.inputCapPf() != b.inputCapPf() || a.maxSlewNs() != b.maxSlewNs() || a.source_model != b.source_model || a.location != b.location
-        || a.physical_orientation != b.physical_orientation) {
-      return false;
-    }
-    if (a.domain == FastStaNodeDomain::kClock) {
-      if (a.name() != b.name() || a.clock_inactive != b.clock_inactive || a.clockTiming() != b.clockTiming()) {
-        return false;
-      }
-      for (std::size_t edge = 0; edge < 2U; ++edge) {
-        if (a.side().early_timing[edge] != b.side().early_timing[edge] || a.side().late_timing[edge] != b.side().late_timing[edge]) {
-          return false;
-        }
-      }
-    }
-  }
-  for (FastStaNetId id = 0U; id < source.nets.size(); ++id) {
-    const auto& a = source.nets[id];
-    const auto& b = target.nets[id];
-    if (a.domain != FastStaNetDomain::kLogic && b.domain != FastStaNetDomain::kLogic) {
-      continue;
-    }
-    if (a.domain != b.domain || a.name() != b.name() || a.driver_node_id != b.driver_node_id || a.external_pad_boundary != b.external_pad_boundary
-        || !std::ranges::equal(source.netLoads(a), target.netLoads(b)) || a.signal_rc != b.signal_rc || a.wire_cap_pf != b.wire_cap_pf
-        || a.load_cap_pf != b.load_cap_pf || a.source_net != b.source_net || a.maxFanout() != b.maxFanout()) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void shareLogicPublication(const FastStaContext& source, FastStaContext& target)
-{
-  target.compact_logic_timing = source.compact_logic_timing;
-  target.stored_checks = source.stored_checks;
-  target.timing_relations = source.timing_relations;
-  target.timing_relation_seeds = source.timing_relation_seeds;
-  target.logic_tags_valid = source.logic_tags_valid;
-  target.logic_tags_by_node = source.logic_tags_by_node;
-}
-
-auto makeRouteSource(const FastStaContext& context) -> std::unique_ptr<FastStaContext>
-{
-  auto routes = std::make_unique<FastStaContext>();
-  routes->wrapper = context.wrapper;
-  routes->liberty_revision = context.liberty_revision;
-  routes->dbu_per_um = context.dbu_per_um;
-  routes->routing_layer = context.routing_layer;
-  routes->clock_layers = context.clock_layers;
-  routes->wire_width_um = context.wire_width_um;
-  routes->clock_wire_technology = context.clock_wire_technology;
-  routes->clock_wire_occupancy = context.clock_wire_occupancy;
-  routes->clock_wire_physical_environment = context.clock_wire_physical_environment;
-  routes->input_constraints = context.input_constraints;
-  routes->propagate_all_clocks = context.propagate_all_clocks;
-  return routes;
-}
-
-auto captureRouteNets(const FastStaContext& source, FastStaContext& routes) -> void
-{
-  routes.nets.reserve(source.clock_overlay_net_ids.size());
-  routes.net_id_by_name.reserve(source.clock_overlay_net_ids.size());
-  std::vector<FastStaNodeId> ids;
-  for (const auto id : source.clock_overlay_net_ids) {
-    const auto& net = source.nets[id];
-    auto& copy = routes.nets.emplace_back();
-    copy.setName(net.name());
-    copy.setDriver(net.driver_node_id);
-    const auto loads = source.netLoads(net);
-    copy.mutableLoads().assign(loads.begin(), loads.end());
-    copy.external_pad_boundary = net.external_pad_boundary;
-    copy.has_routed_clock_geometry = net.has_routed_clock_geometry;
-    copy.load_cap_pf = net.load_cap_pf;
-    copy.shareLoadRcNodes(net);
-    copy.reduction_captured = net.reduction_captured;
-    copy.shareParasitic(net);
-    routes.net_id_by_name.emplace(net.name(), routes.nets.size() - 1U);
-    ids.push_back(net.driver_node_id);
-    ids.insert(ids.end(), loads.begin(), loads.end());
-  }
-  std::ranges::sort(ids);
-  ids.erase(std::ranges::unique(ids).begin(), ids.end());
-  routes.route_source_nodes.reserve(ids.size());
-  for (const auto id : ids) {
-    const auto& node = source.nodes.at(id);
-    routes.route_source_nodes.emplace(id, FastStaRouteTerminal{node.name(), node.cellMaster(), node.location, node.physical_orientation, node.kind});
-  }
-  routes.input_net_count = routes.nets.size();
-}
 
 auto requireEnvironment(const std::optional<FastStaEnvironment>& environment) -> const FastStaEnvironment*
 {
@@ -242,15 +95,12 @@ auto FastSTA::bindEnvironment(const FastStaEnvironment& environment) -> void
   if (environment.routing_layer <= 0) {
     CTSLOG.error(Loc::current(), "FastSTA: cannot bind invalid routing layer.");
   }
-  if (!_environment) {
-    _contexts->driver_response_memo = std::make_shared<FastStaDriverResponseMemo>(environment.worker_count);
-  }
   _environment = environment;
 }
 
 auto FastSTA::buildContext(const FastStaBuildInput& input) -> FastStaBuildResult
 {
-  if (input.clock == nullptr && input.timing_graph == nullptr && !input.read_live_timing_graph) {
+  if (input.clock == nullptr && input.timing_graph == nullptr) {
     return FastStaBuildResult{.failure_reason = "clock_and_timing_graph_unavailable"};
   }
   const auto* environment = requireEnvironment(_environment);
@@ -260,9 +110,6 @@ auto FastSTA::buildContext(const FastStaBuildInput& input) -> FastStaBuildResult
   auto build = FastStaBuilder::buildContext(*environment, input);
   if (!build.context.has_value()) {
     return FastStaBuildResult{.failure_reason = std::move(build.failure_reason)};
-  }
-  if (input.release_timing_graph) {
-    input.release_timing_graph();
   }
   auto context = std::make_unique<FastStaContext>(std::move(build.context).value());
   if (!input.defer_timing_update) {
@@ -283,9 +130,6 @@ auto FastSTA::buildContext(const FastStaBuildInput& input) -> FastStaBuildResult
   }
 
   const auto context_id = _contexts->contexts.size();
-  if (input.read_live_timing_graph) {
-    _environment->clock_wire_occupancy = context->clock_wire_occupancy;
-  }
   _contexts->contexts.push_back(std::move(context));
   _contexts->context_valid.push_back(true);
   return FastStaBuildResult{.context_id = context_id, .failure_reason = {}};
@@ -349,11 +193,11 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
       || (input.clock != nullptr
           && (context->clock_name != input.clock->get_clock_name() || context->clock_net_name != input.clock->get_clock_net_name()
               || context->clock_period_ns != input.clock->get_clock_period_ns() || context->source_node_id >= context->nodes.size()
-              || context->nodes.at(context->source_node_id).name() != Design::getPinFullName(input.clock->get_clock_source())))) {
+              || context->nodes.at(context->source_node_id).name != Design::getPinFullName(input.clock->get_clock_source())))) {
     // Five comparisons can reject here, so name the one that did.
     if (input.clock != nullptr) {
       const auto source_name
-          = context->source_node_id < context->nodes.size() ? context->nodes.at(context->source_node_id).name() : std::string{"<out_of_range>"};
+          = context->source_node_id < context->nodes.size() ? context->nodes.at(context->source_node_id).name : std::string{"<out_of_range>"};
       CTSLOG.warn(Loc::current(), "FastSTA: clock input changed for \"", context->clock_name, "\": name \"", context->clock_name, "\" -> \"",
                   input.clock->get_clock_name(), "\", net \"", context->clock_net_name, "\" -> \"", input.clock->get_clock_net_name(), "\", period ",
                   context->clock_period_ns, " -> ", input.clock->get_clock_period_ns(), ", source \"", source_name, "\" -> \"",
@@ -363,46 +207,33 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
     }
     return {.failure_reason = "clock_topology_clock_input_changed"};
   }
-  if (!input.collect_clock_scopes && (context->logic_tags_valid || (input.defer_logic_timing && inspect_paths.empty()))
-      && FastStaBuilder::matchesClockInput(*context, input)) {
+  if (FastStaBuilder::matchesClockInput(*context, input)) {
     if (input.require_power && !context->power_valid) {
       return {.failure_reason = "clock_topology_complete_power_unavailable"};
-    }
-    for (auto& capture : inspect_paths) {
-      capture.limits = fast_sta::ProjectClockPathLimits(*context, capture.clock_name);
     }
     return {.context_id = pending_id, .failure_reason = {}};
   }
   auto clock_input = input;
   clock_input.timing_graph = nullptr;
-  const FastStaContext* route_source = nullptr;
-  if (route_source_context && !_contexts->transactions.contains(*route_source_context) && !_contexts->pending_by_committed.contains(*route_source_context)) {
-    // A proposal owns independent storage. Querying the original committed
-    // or pending context here could swap the transaction's active state.
-    route_source = queryContext(*route_source_context);
-  }
-  auto build = FastStaBuilder::buildContext(*requireEnvironment(_environment), clock_input, context, route_source);
+  auto build = FastStaBuilder::buildContext(*requireEnvironment(_environment), clock_input, context);
   if (!build.context.has_value()) {
     return {.failure_reason = std::move(build.failure_reason)};
   }
   std::unordered_set<FastStaNodeId> nodes(context->clock_overlay_node_ids.begin(), context->clock_overlay_node_ids.end());
   std::unordered_set<FastStaNetId> nets(context->clock_overlay_net_ids.begin(), context->clock_overlay_net_ids.end());
-  for (const auto id : context->clock_overlay_node_ids) {
-    nodes.at(id) = true;
-  }
   for (FastStaNodeId id = 0U; id < context->nodes.size(); ++id) {
-    if (context->nodes[id].domain == FastStaNodeDomain::kClock) {
-      nodes[id] = true;
+    if (context->nodes.at(id).domain == FastStaNodeDomain::kClock) {
+      nodes.insert(id);
     }
   }
   for (FastStaNetId id = 0U; id < context->nets.size(); ++id) {
-    if (context->nets[id].domain == FastStaNetDomain::kClock) {
+    if (context->nets.at(id).domain == FastStaNetDomain::kClock) {
       nets.insert(id);
     }
   }
   for (const auto& node : build.context->nodes) {
-    if (const auto found = context->findNodeId(node.name()); found < context->nodes.size()) {
-      nodes[found] = true;
+    if (const auto found = context->node_id_by_name.find(node.name); found != context->node_id_by_name.end()) {
+      nodes.insert(found->second);
     }
   }
   FastStaDirtyRegion before_region{
@@ -422,32 +253,16 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
   std::erase_if(original.additional_net_power, [&](const auto& entry) -> bool { return entry.first >= context->input_net_count; });
   if (context->power_valid) {
     for (FastStaNodeId id = 0U; id < context->input_node_count; ++id) {
-      const auto& node = context->nodes[id];
-      if (!source_edits->inst_edits.contains(node.instName())) {
-        continue;
+      if (!nodes.contains(id)) {
+        const auto& node = context->nodes.at(id);
+        original.additional_node_power.push_back({id, {node.internal_power_w, node.leakage_power_w, node.area_um2}});
       }
-      nodes[id] = true;
-      const auto record = [&](FastStaNetId net) {
-        if (net < context->input_net_count && context->nets[net].domain == FastStaNetDomain::kLogic) {
-          edited_signal_nets.insert(net);
-        }
-      };
-      record(node.incoming_net_id);
-      std::ranges::for_each(node.output_net_ids, record);
     }
-    nets.insert(edited_signal_nets.begin(), edited_signal_nets.end());
-  }
-  FastStaDirtyRegion before_region{.valid = true, .node_ids = {}, .net_ids = {nets.begin(), nets.end()}, .load_update_net_ids = {}, .start_node_ids = {}};
-  for (FastStaNodeId id = 0U; id < context->input_node_count; ++id) {
-    if (nodes[id]) {
-      before_region.node_ids.push_back(id);
+    for (FastStaNetId id = 0U; id < context->input_net_count; ++id) {
+      if (!nets.contains(id)) {
+        original.additional_net_power.emplace_back(id, context->nets.at(id).switching_power_w);
+      }
     }
-  }
-  std::erase_if(before_region.net_ids, [&](auto id) -> bool { return id >= context->input_net_count; });
-  FastStaContextStore::TimingEditState original(*context, &before_region, false, input.compact_trial_timing);
-  original.topology = std::make_unique<FastStaContextStore::ClockTopologyState>(*context);
-  if (!edited_signal_nets.empty()) {
-    original.signal_rc_storage = context->signal_rc_storage;
   }
   std::vector<FastStaNetDomain> old_net_domains;
   old_net_domains.reserve(context->input_net_count);
@@ -456,13 +271,7 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
   }
   auto failure = FastStaBuilder::spliceClockContext(*context, std::move(*build.context), *input.constraints);
   if (!failure.has_value()) {
-    std::vector<bool> recorded(context->input_node_count);
-    failure = FastStaConstraints::prepare(*context, nullptr, [&](FastStaNodeId id) {
-      if (id < context->input_node_count && !nodes[id] && !recorded[id]) {
-        original.topology->preparation.emplace_back(id, context->nodes[id]);
-        recorded[id] = true;
-      }
-    });
+    failure = FastStaConstraints::prepare(*context);
   }
   // Domain preparation can discover clock-as-data dependencies. Preserve any
   // newly reached original net before clock propagation mutates its reductions.
@@ -471,6 +280,7 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
       original.nets.emplace_back(id, context->nets.at(id));
       original.nets.back().second.domain = old_net_domains.at(id);
       nets.insert(id);
+      std::erase_if(original.additional_net_power, [&](const auto& entry) -> bool { return entry.first == id; });
     }
   }
   if (failure.has_value()) {
@@ -480,7 +290,7 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
   context->logic_preparation.reset();
   FastStaDirtyRegion region{.valid = true, .node_ids = {}, .net_ids = {}, .load_update_net_ids = {}, .start_node_ids = {}};
   for (FastStaNodeId id = 0U; id < context->nodes.size(); ++id) {
-    if (context->nodes.at(id).domain == FastStaNodeDomain::kClock || (id < context->input_node_count && nodes[id])) {
+    if (context->nodes.at(id).domain == FastStaNodeDomain::kClock || (id < context->input_node_count && nodes.contains(id))) {
       region.node_ids.push_back(id);
     }
   }
@@ -510,11 +320,6 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
     return {.failure_reason = "clock_topology_power_analysis_failed"};
   }
   transaction->second.edits.push_back(std::move(original));
-  if (reused_logic) {
-    transaction->second.shared_logic_source = shared_logic_source;
-  } else {
-    transaction->second.deferred_logic = std::move(deferred);
-  }
   return {.context_id = pending_id, .failure_reason = {}};
 }
 
@@ -580,9 +385,6 @@ auto FastSTA::commitContextTransaction(FastStaContextId pending_id) -> bool
 
 auto FastSTA::discardContextTransaction(FastStaContextId pending_id) -> bool
 {
-  if (const auto scope = _contexts->clock_scope_handles.find(pending_id); scope != _contexts->clock_scope_handles.end()) {
-    pending_id = scope->second.owner;
-  }
   const auto found = _contexts->transactions.find(pending_id);
   if (found == _contexts->transactions.end()) {
     return false;
@@ -590,7 +392,6 @@ auto FastSTA::discardContextTransaction(FastStaContextId pending_id) -> bool
   auto& transaction = found->second;
   transaction.activate(*_contexts->contexts.at(transaction.committed_id), false);
   _contexts->context_valid.at(pending_id) = false;
-  _contexts->primary_scope_indices.erase(pending_id);
   _contexts->pending_by_committed.erase(transaction.committed_id);
   _contexts->transactions.erase(found);
   return true;
@@ -622,10 +423,6 @@ auto FastSTA::collectClockRouteGeometry(const ClockLayout& layout, std::size_t c
 
 auto FastSTA::eraseContext(FastStaContextId context_id) -> bool
 {
-  if (_contexts->clock_scope_handles.erase(context_id) != 0U) {
-    _contexts->context_valid.at(context_id) = false;
-    return true;
-  }
   if (_contexts->transactions.contains(context_id)) {
     return discardContextTransaction(context_id);
   }
@@ -658,8 +455,6 @@ auto FastSTA::reset() -> void
   _contexts->clock_trials.clear();
   _contexts->transactions.clear();
   _contexts->pending_by_committed.clear();
-  _contexts->clock_scope_handles.clear();
-  _contexts->primary_scope_indices.clear();
 }
 
 auto FastSTA::buildCharContext(const FastStaCharTopologySpec& spec) -> FastStaCharBuildResult
@@ -846,13 +641,10 @@ auto FastSTA::injectNetRouteTree(FastStaContextId context_id, const Net& net, co
   return true;
 }
 
-auto FastSTA::queryContext(FastStaContextId context_id, std::optional<std::size_t> scope_index) const -> const FastStaContext*
+auto FastSTA::queryContext(FastStaContextId context_id) const -> const FastStaContext*
 {
   if (context_id >= _contexts->contexts.size() || context_id >= _contexts->context_valid.size() || !_contexts->context_valid.at(context_id)) {
     return nullptr;
-  }
-  if (const auto view = _contexts->clock_scope_handles.find(context_id); view != _contexts->clock_scope_handles.end()) {
-    return queryContext(view->second.owner, view->second.scope);
   }
   auto storage_id = context_id;
   if (const auto transaction = _contexts->transactions.find(context_id); transaction != _contexts->transactions.end()) {
@@ -861,21 +653,12 @@ auto FastSTA::queryContext(FastStaContextId context_id, std::optional<std::size_
   } else if (const auto pending = _contexts->pending_by_committed.find(context_id); pending != _contexts->pending_by_committed.end()) {
     _contexts->transactions.at(pending->second).activate(*_contexts->contexts.at(storage_id), false);
   }
-  auto* context = _contexts->contexts.at(storage_id).get();
+  const auto* context = _contexts->contexts.at(storage_id).get();
   if (context == nullptr) {
     return nullptr;
   }
   if (context->wrapper != nullptr && context->liberty_revision != 0U && context->liberty_revision != context->wrapper->queryLibertyRevision()) {
     return nullptr;
-  }
-  if (!scope_index) {
-    if (const auto scope = _contexts->primary_scope_indices.find(context_id); scope != _contexts->primary_scope_indices.end()) {
-      scope_index = scope->second;
-    }
-  }
-  if (scope_index && *scope_index < context->clock_scopes.size() && context->active_clock_scope_index != scope_index) {
-    applyClockScope(*context, context->clock_scopes[*scope_index]);
-    context->active_clock_scope_index = scope_index;
   }
   return context;
 }

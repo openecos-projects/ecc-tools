@@ -60,7 +60,7 @@ TEST(FastSTAPowerTest, EachNetUsesItsDriverVoltageAndIncrementalMatchesFullUpdat
   context.liberty_cell_by_master.at("BUF_X2").voltage_v = 2.97;
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   ASSERT_TRUE(icts::FastStaPower::update(context));
-  const auto original_leaf_power = context.nets.at(2U).clockState().switching_power_w;
+  const auto original_leaf_power = context.nets.at(2U).switching_power_w;
 
   auto full = context;
   ASSERT_TRUE(icts::FastStaIncremental::changeBufferMaster(full, 3U, "BUF_X2"));
@@ -108,7 +108,7 @@ TEST(FastSTAPowerTest, MissingDriverSupplyCannotBeReplacedByAnUnrelatedCell)
 {
   auto context = MakeTinyContext();
   ASSERT_TRUE(icts::FastStaTiming::update(context));
-  context.nodes.at(0U).setCellMaster("UNKNOWN_DRIVER");
+  context.nodes.at(0U).cell_master = "UNKNOWN_DRIVER";
   EXPECT_FALSE(icts::FastStaPower::update(context));
   EXPECT_FALSE(context.power_valid);
 }
@@ -118,8 +118,8 @@ TEST(FastSTAPowerTest, PrimaryInputWithConflictingLoadSuppliesHasNoInferredSwing
   auto context = MakeTinyContext();
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   context.liberty_cell_by_master.at("BUF_X2").voltage_v = 2.97;
-  context.nodes.at(3U).setCellMaster("BUF_X2");
-  context.nets.at(0U).mutableLoads().push_back(3U);
+  context.nodes.at(3U).cell_master = "BUF_X2";
+  context.nets.at(0U).load_node_ids.push_back(3U);
   EXPECT_FALSE(icts::FastStaPower::update(context));
   EXPECT_FALSE(context.power_valid);
 }

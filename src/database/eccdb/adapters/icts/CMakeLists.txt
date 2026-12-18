@@ -20,6 +20,8 @@ target_include_directories(
   PRIVATE
     ${HOME_DATABASE}/parsers/liberty
     ${HOME_DATABASE}/parsers
+    ${HOME_THIRDPARTY}
+    ${HOME_OPERATION}/iCTS/source/toolkit
     ${HOME_OPERATION}/iSTA/source
     ${ECCDB_SOURCE_DIR}/adapters/ista
 )
@@ -39,7 +41,7 @@ target_link_libraries(
     icts_source_data_manager_design
     icts_source_toolkit_logger
     liberty
-    salt
+    flute
 )
 
 if(ECCDB_BUILD_TESTS AND NOT ECCDB_STANDALONE)

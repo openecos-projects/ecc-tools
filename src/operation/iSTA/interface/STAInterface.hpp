@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -52,8 +51,7 @@ class STAInterface
   void releaseTransientInputs() noexcept;
   // Load only the native Network, shared Liberty and SDC; do not import SPEF or
   // run timing. Exceptions become owned diagnostics. Caller owns session cleanup.
-  bool tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network = false,
-                          std::shared_ptr<const idm::RawLibertyGeneration> liberty = {});
+  bool tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic);
   // Build structural timing state without numeric clock/data propagation.
   void prepareTimingModel();
   void runSTA();
@@ -92,8 +90,7 @@ class STAInterface
   enum class InputScope
   {
     kTiming,
-    kConstraints,
-    kPortConstraints
+    kConstraints
   };
   bool initialize(std::map<std::string, std::any> config_map, InputScope scope);
   void readDesign(std::map<std::string, std::any>& config_map, InputScope scope);

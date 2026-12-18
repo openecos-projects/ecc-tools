@@ -24,11 +24,12 @@ struct GRParams
 {
   static constexpr double kInf = 1e18;
   static constexpr double kEpsilon = 1e-6;
+
   // Default global routing cost parameters.
   static constexpr double kDefaultUnitWireCost = 1.0;
   static constexpr double kDefaultInitialCostWeight = 10.0;
   static constexpr double kDefaultCongestionHotspotRatio = 0.9;
-  static constexpr double kDefaultViaBaseCost = 4.0;
+  static constexpr double kDefaultViaBaseCost = 2.0;
   static constexpr double kDefaultViaDemand = 0.5;
   static constexpr double kDefaultLayerBalanceWeight = 8.0;
   static constexpr double kDefaultLayerBalanceStartUtil = 0.55;
@@ -41,9 +42,9 @@ struct GRParams
   double initial_cost_weight = kDefaultInitialCostWeight;
   double cost_weight = initial_cost_weight;
   double max_cost_weight = 40.0;
-  double congestion_hotspot_ratio = 0.9;
-  double via_base_cost = 2.0;
-  double via_demand = 0.5;
+  double congestion_hotspot_ratio = kDefaultCongestionHotspotRatio;
+  double via_base_cost = kDefaultViaBaseCost;
+  double via_demand = kDefaultViaDemand;
   double maze_wire_length_weight = 0.5;
   double maze_detour_ratio_weight = 10.0;
   double maze_detour_ratio_free = 1.5;

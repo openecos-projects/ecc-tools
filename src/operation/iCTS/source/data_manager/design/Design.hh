@@ -25,7 +25,6 @@
 
 #include <memory>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -51,19 +50,13 @@ class Design
 
   // Reset design data
   auto reset() -> void;
-  enum class ClockGraphClone
-  {
-    kRebuild,
-    // Use for unpublished edits that rebuild and validate the resulting graph.
-    kDeferRebuild,
-  };
-  auto clone(ClockGraphClone clock_graph = ClockGraphClone::kRebuild) const -> std::unique_ptr<Design>;
+  auto clone() const -> std::unique_ptr<Design>;
 
   // Getter
   auto get_clocks() const -> std::vector<Clock*>;
+  auto hasNullClock() const -> bool;
   auto get_insts() const -> std::vector<Inst*>;
   auto get_pins() const -> std::vector<Pin*>;
-  auto containsPin(const Pin* pin) const -> bool { return _pin_full_name_by_pin.contains(pin); }
   auto get_nets() const -> std::vector<Net*>;
 
   // Adder
@@ -99,12 +92,12 @@ class Design
   std::vector<std::unique_ptr<Pin>> _pins;
   std::vector<std::unique_ptr<Net>> _nets;
   std::unordered_map<std::string, std::unordered_map<std::string, Clock*>> _clock_by_name_and_net;
+  std::unordered_map<std::string, Inst*> _inst_by_name;
   std::unordered_map<const Inst*, std::string> _inst_name_by_inst;
-  std::unordered_map<std::string_view, Inst*> _inst_by_name;
+  std::unordered_map<std::string, Pin*> _pin_by_full_name;
   std::unordered_map<const Pin*, std::string> _pin_full_name_by_pin;
-  std::unordered_map<std::string_view, Pin*> _pin_by_full_name;
+  std::unordered_map<std::string, Net*> _net_by_name;
   std::unordered_map<const Net*, std::string> _net_name_by_net;
-  std::unordered_map<std::string_view, Net*> _net_by_name;
   ClockDAG _clock_dag;
 };
 

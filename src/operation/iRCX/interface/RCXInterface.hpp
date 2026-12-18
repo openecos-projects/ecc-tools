@@ -19,6 +19,7 @@
 #include <memory>
 
 #include "RCXDesignSource.hpp"
+#include "FieldSolverConfig.hpp"
 #include "RCXHeader.hpp"
 
 #if 1

@@ -29,6 +29,7 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -103,7 +104,7 @@ class LibAxis : public LibObject
 
   const char* get_axis_name() { return _axis_name.c_str(); }
 
-  void set_axis_values(std::vector<std::unique_ptr<LibAttrValue>>&& table_values) { _axis_values = std::move(table_values); }
+  void set_axis_values(std::vector<double>&& table_values) { _axis_values = std::move(table_values); }
   void set_value_scale(LibValueScale value_scale) { _value_scale = value_scale; }
   LibValueScale get_value_scale() const { return _value_scale; }
 
@@ -115,7 +116,7 @@ class LibAxis : public LibObject
  private:
   std::string _axis_name;  //!< The axis name.
 
-  std::vector<std::unique_ptr<LibAttrValue>> _axis_values;  //!< The axis sample values.
+  std::vector<double> _axis_values;  //!< The axis sample values.
   LibValueScale _value_scale = LibValueScale::kInternal;
 
   FORBIDDEN_COPY(LibAxis);
@@ -176,8 +177,8 @@ class LibTable : public LibObject
   std::vector<std::unique_ptr<LibAxis>>& get_axes();
   auto getAxesSize() { return _axes.size(); }
 
-  void addTableValue(std::unique_ptr<LibAttrValue> table_value) { _table_values.emplace_back(std::move(table_value)); }
-  void set_table_values(std::vector<std::unique_ptr<LibAttrValue>>&& table_values) { _table_values = std::move(table_values); }
+  void addTableValue(double table_value) { _table_values.push_back(table_value); }
+  void set_table_values(std::vector<double>&& table_values) { _table_values = std::move(table_values); }
   void set_value_scale(LibValueScale value_scale) { _value_scale = value_scale; }
   LibValueScale get_value_scale() const { return _value_scale; }
   auto& get_table_values() { return _table_values; }
@@ -198,9 +199,9 @@ class LibTable : public LibObject
   // Liberty LUT templates and tables use zero through three axes in the
   // supported models. Keep arbitrary-axis compatibility through the vector's
   // heap spill path without reserving 64 pointers in every object.
-  std::vector<std::unique_ptr<LibAxis>> _axes;               //!< May be zero, one, two, three axes.
-  std::vector<std::unique_ptr<LibAttrValue>> _table_values;  //!< The axis values.
-  TableType _table_type;                                     //!< The table type.
+  std::vector<std::unique_ptr<LibAxis>> _axes;  //!< May be zero, one, two, three axes.
+  std::vector<double> _table_values;            //!< The axis values.
+  TableType _table_type;                        //!< The table type.
 
   CornerType _corner_type = CornerType::kDefault;
   LibLutTableTemplate* _table_template;  //!< The lut template.
@@ -739,19 +740,19 @@ class LibType : public LibObject
   void set_bit_width(unsigned bit_width) { _bit_width = bit_width; }
   [[nodiscard]] unsigned get_bit_width() const { return _bit_width; }
 
-  void set_bit_from(unsigned bit_from) { _bit_from = bit_from; }
-  [[nodiscard]] unsigned get_bit_from() const { return _bit_from; }
+  void set_bit_from(int bit_from) { _bit_from = bit_from; }
+  [[nodiscard]] int get_bit_from() const { return _bit_from; }
 
-  void set_bit_to(unsigned bit_to) { _bit_to = bit_to; }
-  [[nodiscard]] unsigned get_bit_to() const { return _bit_to; }
+  void set_bit_to(int bit_to) { _bit_to = bit_to; }
+  [[nodiscard]] int get_bit_to() const { return _bit_to; }
 
  private:
   std::string _type_name;
   std::string _base_type;
   std::string _data_type;
   unsigned _bit_width = 0;
-  unsigned _bit_from = 0;
-  unsigned _bit_to = 0;
+  int _bit_from = 0;
+  int _bit_to = 0;
   bool _downto = false;
 };
 
@@ -1155,6 +1156,12 @@ class LibCell : public LibObject
   LibCell& operator=(LibCell&& rhs) noexcept;
 
   const char* get_cell_name() const { return _cell_name.c_str(); }
+  void set_cell_footprint(std::string value) { _cell_footprint = std::move(value); }
+  const std::string& get_cell_footprint() const { return _cell_footprint; }
+  void set_threshold_voltage_group(std::string value) { _threshold_voltage_group = std::move(value); }
+  const std::string& get_threshold_voltage_group() const { return _threshold_voltage_group; }
+  void set_unmodeled_resize_semantics() { _unmodeled_resize_semantics = true; }
+  bool has_unmodeled_resize_semantics() const { return _unmodeled_resize_semantics; }
   std::map<std::string, LibSupplyPin>& get_supply_pins() { return _supply_pins; }
   const std::map<std::string, LibSupplyPin>& get_supply_pins() const { return _supply_pins; }
   auto& get_cell_arcs() { return _cell_arcs; }
@@ -1240,7 +1247,10 @@ class LibCell : public LibObject
   double convertTablePowerToMw(double query_table_power);
 
  private:
-  std::string _cell_name;                         //!< The liberty cell name.
+  std::string _cell_name;  //!< The liberty cell name.
+  std::string _cell_footprint;
+  std::string _threshold_voltage_group;
+  bool _unmodeled_resize_semantics = false;
   std::map<std::string, LibSupplyPin> _supply_pins;
   double _cell_area;                              //!< The liberty cell area.
   double _cell_leakage_power = 0.0;               //!< The cell leakage power of the cell.
@@ -1475,6 +1485,7 @@ class LibLibrary : public LibObject
 
   LibLibrary(LibLibrary&& other) noexcept
       : _lib_name(std::move(other._lib_name)),
+        _declared_cell_names(std::move(other._declared_cell_names)),
         _cells(std::move(other._cells)),
         _comment(std::move(other._comment)),
         _simulation(other._simulation),
@@ -1500,6 +1511,7 @@ class LibLibrary : public LibObject
   LibLibrary& operator=(LibLibrary&& rhs) noexcept
   {
     _lib_name = std::move(rhs._lib_name);
+    _declared_cell_names = std::move(rhs._declared_cell_names);
     _cells = std::move(rhs._cells);
     _comment = std::move(rhs._comment);
     _simulation = rhs._simulation;
@@ -1652,6 +1664,25 @@ class LibLibrary : public LibObject
   double get_power_unit_mw_scale() const { return _power_unit_mw_scale; }
   double convert_power_unit_to_mw(double src_value) const { return src_value * _power_unit_mw_scale; }
 
+  struct CellHeader
+  {
+    std::string footprint;
+    std::string threshold_voltage_group;
+    bool dont_use = false;
+  };
+
+  void registerCellName(std::string_view name) { _declared_cell_names.insert_or_assign(std::string(name), std::nullopt); }
+  void registerCellHeader(std::string_view name, CellHeader header)
+  {
+    _declared_cell_names.insert_or_assign(std::string(name), std::move(header));
+  }
+  [[nodiscard]] bool declaresCell(const std::string& name) const { return _declared_cell_names.contains(name); }
+  [[nodiscard]] const CellHeader* findCellHeader(const std::string& name) const
+  {
+    const auto found = _declared_cell_names.find(name);
+    return found != _declared_cell_names.end() && found->second ? &*found->second : nullptr;
+  }
+
   std::vector<std::unique_ptr<LibCell>>& get_cells() { return _cells; }
   auto& get_lut_templates() { return _lut_templates; }
   auto& get_types() { return _types; }
@@ -1735,6 +1766,7 @@ class LibLibrary : public LibObject
 
  private:
   std::string _lib_name;
+  std::map<std::string, std::optional<CellHeader>> _declared_cell_names;
   std::vector<std::unique_ptr<LibCell>> _cells;  //!< The liberty cell, perserve the cell read order.
   std::map<std::string, LibCell*> _str2cell;
 
@@ -1879,15 +1911,12 @@ class LibStrValue : public LibAttrValue
 class LibBuilder
 {
  public:
-  enum class LibertyOwnPortType
+  enum class ArcAttributeOwner
   {
-    kTimingArc = 1,
-    kPowerArc = 2
-  };
-  enum class LibertyOwnPgOrWhenType
-  {
-    kLibertyLeakagePower = 1,
-    kPowerArc = 2
+    kNone,
+    kTiming,
+    kInternalPower,
+    kLeakagePower,
   };
   explicit LibBuilder(const char* lib_name) : _lib(std::make_unique<LibLibrary>(lib_name)) {}
   ~LibBuilder() = default;
@@ -1929,28 +1958,23 @@ class LibBuilder
     _current_table = table;
   }
   LibCCSTable* get_current_table() { return _current_table; }
-  void set_own_port_type(LibertyOwnPortType own_port_type) { _own_port_type = own_port_type; }
-  LibertyOwnPortType get_own_port_type() { return _own_port_type; }
-
-  void set_own_pg_or_when_type(LibertyOwnPgOrWhenType own_pg_or_when_type) { _own_pg_or_when_type = own_pg_or_when_type; }
-  LibertyOwnPgOrWhenType get_own_pg_or_when_type() { return _own_pg_or_when_type; }
+  auto exchange_arc_attribute_owner(ArcAttributeOwner owner) -> ArcAttributeOwner { return std::exchange(_arc_attribute_owner, owner); }
+  auto get_arc_attribute_owner() const -> ArcAttributeOwner { return _arc_attribute_owner; }
 
  private:
   std::unique_ptr<LibLibrary> _lib;  //!< The current lib.
 
-  LibObject* _obj = nullptr;                    //< The current library obj except the object below.
-  LibCell* _cell = nullptr;                     //!< The parsed cell.
-  LibLeakagePower* _leakage_power = nullptr;    //!< The parsed leakage power.
-  LibPort* _port = nullptr;                     //!< The parsed port.
-  LibPortBus* _port_bus = nullptr;              //!< The parsed port bus.
-  LibArc* _arc = nullptr;                       //!< The parsed timing arc.
-  LibPowerArc* _power_arc = nullptr;            //!< The parsed power arc.
-  LibTableModel* _table_model = nullptr;        //!< The parsed table model.
-  LibTable* _table = nullptr;                   //!< The parsed table.
-  LibCCSTable* _current_table = nullptr;        //!< The parsed current table.
-  LibertyOwnPortType _own_port_type;            //!< The flag of port own timing arc or power arc.
-  LibertyOwnPgOrWhenType _own_pg_or_when_type;  //!< The flag of pg port/when own leakage power
-                                                //!< or power arc.
+  LibObject* _obj = nullptr;                  //< The current library obj except the object below.
+  LibCell* _cell = nullptr;                   //!< The parsed cell.
+  LibLeakagePower* _leakage_power = nullptr;  //!< The parsed leakage power.
+  LibPort* _port = nullptr;                   //!< The parsed port.
+  LibPortBus* _port_bus = nullptr;            //!< The parsed port bus.
+  LibArc* _arc = nullptr;                     //!< The parsed timing arc.
+  LibPowerArc* _power_arc = nullptr;          //!< The parsed power arc.
+  LibTableModel* _table_model = nullptr;      //!< The parsed table model.
+  LibTable* _table = nullptr;                 //!< The parsed table.
+  LibCCSTable* _current_table = nullptr;      //!< The parsed current table.
+  ArcAttributeOwner _arc_attribute_owner = ArcAttributeOwner::kNone;
   FORBIDDEN_COPY(LibBuilder);
 };
 

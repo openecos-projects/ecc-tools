@@ -301,7 +301,7 @@ TEST(FastSTATest, NativeDesignLimitsAlsoBoundImportedLogicPinsAndNets)
   graph.status = icts::WrapperTimingGraphStatus::kComplete;
   for (const auto& node : context.nodes) {
     graph.nodes.push_back(
-        {.pin_name = node.name(), .inst_name = node.instName(), .cell_master = node.cellMaster(), .max_slew_ns = node.name() == "buf2/A" ? 0.05 : 0.3});
+        {.pin_name = node.name, .inst_name = node.inst_name, .cell_master = node.cell_master, .max_slew_ns = node.name == "buf2/A" ? 0.05 : 0.3});
   }
   for (auto& net : context.nets) {
     net.domain = icts::FastStaNetDomain::kLogic;

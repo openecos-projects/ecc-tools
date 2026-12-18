@@ -63,7 +63,9 @@ class RcxProjection
 
  private:
   void loadLayers();
-  void loadPins(DesignNetId net_id, ircx::Net& net);
+  void loadPins(DesignNetId regular, DesignNetId special, ircx::Net& net);
+  bool isGrounded(DesignNetId regular, DesignNetId special) const;
+  void appendGround(TechLayerId layer, Rect rect);
   void loadWires(DesignNetId net_id, ircx::Net& net, bool special);
   void loadDensityGeometry();
   void appendDensity(TechLayerId layer, Rect rect);
@@ -122,7 +124,21 @@ void RcxProjection::loadLayers()
   });
 }
 
-void RcxProjection::loadPins(DesignNetId net_id, ircx::Net& net)
+bool RcxProjection::isGrounded(DesignNetId regular, DesignNetId special) const
+{
+  const auto& netlist = _physical.design().netlistStorage();
+  // A terminal can be attached to just one of two same-name DEF records.
+  // Supply classification must match the merged net in either direction.
+  if (!regular && special) regular = netlist.findRegularNet(netlist.net(special).name);
+  if (regular) {
+    const auto& net = netlist.net(regular);
+    if (isSupply(net.use)) return true;
+    if (!special) special = netlist.findSpecialNet(net.name);
+  }
+  return special ? isSupply(netlist.net(special).use) : !regular;
+}
+
+void RcxProjection::loadPins(DesignNetId regular, DesignNetId special, ircx::Net& net)
 {
   auto& pins = net.get_pin_list();
   std::vector<unsigned> priority;
@@ -131,7 +147,7 @@ void RcxProjection::loadPins(DesignNetId net_id, ircx::Net& net)
     pin.set_pin_name(std::move(name));
     pin.set_direction(direction);
     const auto append_shape = [&](TechLayerId layer, Rect rect) {
-      if (const auto index = layerIndex(layer); index >= 0) {
+      if (const auto index = layerIndex(layer); index > 0) {
         pin.get_layer_shape_list().emplace_back(index, rcxRect(rect));
       }
     };
@@ -147,30 +163,42 @@ void RcxProjection::loadPins(DesignNetId net_id, ircx::Net& net)
     priority.push_back(driver_priority);
   };
   const auto& netlist = _physical.design().netlistStorage();
-  for (const auto id : netlist.blockTerms(net_id)) {
-    const auto& port = netlist.blockTerm(id);
-    if (isSupply(port.use) || (port.flags & DesignBlockTermFlag::kSpecial)) continue;
-    const unsigned rank = port.direction == DesignBlockTermDirection::kInput ? 1
-                          : port.direction == DesignBlockTermDirection::kInOut ? 2 : 3;
-    append_pin(ircx::escapeSPEFName(port.name), pinDirection(port.direction), rank,
-               [&](const auto& visitor) { _physical.forEachIoPinGeometry(id, visitor); });
-  }
-  netlist.forEachConnectedInstanceTerm(net_id, [&](auto id) {
-    const auto& pin = _physical.instanceTerm(id);
-    const auto& instance = _physical.instance(pin.instance);
-    const auto& term = _physical.masterTerm(pin.master_term);
-    const auto direction = pinDirection(term.direction);
-    append_pin(ircx::escapeSPEFName(instance.name) + ":" + ircx::escapeSPEFName(term.name), direction,
-               direction == ircx::Direction::kOutput ? 0 : 4, [&](const auto& visitor) {
-      if (_physical.isPlaced(pin.instance)) {
-        _physical.forEachPlacedInstancePinGeometry(id, visitor);
-      }
+  for (const auto net_id : {regular, special}) {
+    if (!net_id) continue;
+    for (const auto id : netlist.blockTerms(net_id)) {
+      const auto& port = netlist.blockTerm(id);
+      if (isSupply(port.use) || (net_id == special && regular && port.net == regular)) continue;
+      const unsigned rank = port.direction == DesignBlockTermDirection::kInput ? 1
+                            : port.direction == DesignBlockTermDirection::kInOut ? 2 : 3;
+      append_pin(ircx::escapeSPEFName(port.name), pinDirection(port.direction), rank,
+                 [&](const auto& visitor) { _physical.forEachIoPinGeometry(id, visitor); });
+    }
+    netlist.forEachConnectedInstanceTerm(net_id, [&](auto id) {
+      const auto& pin = _physical.instanceTerm(id);
+      if (net_id == special && regular && pin.net == regular) return;
+      const auto& instance = _physical.instance(pin.instance);
+      const auto& term = _physical.masterTerm(pin.master_term);
+      const auto direction = pinDirection(term.direction);
+      append_pin(ircx::escapeSPEFName(instance.name) + ":" + ircx::escapeSPEFName(term.name), direction,
+                 direction == ircx::Direction::kOutput ? 0 : 4, [&](const auto& visitor) {
+        if (_physical.isPlaced(pin.instance)) {
+          _physical.forEachPlacedInstancePinGeometry(id, visitor);
+        }
+      });
     });
-  });
+  }
   if (!priority.empty()) {
     const auto driver = pins.begin() + std::distance(priority.begin(), std::min_element(priority.begin(), priority.end()));
     std::rotate(pins.begin(), driver, driver + 1);
     pins.front().set_is_driver(true);
+  }
+}
+
+void RcxProjection::appendGround(TechLayerId layer, Rect rect)
+{
+  const auto index = layerIndex(layer);
+  if (index > 0 && rect.ll_x < rect.ur_x && rect.ll_y < rect.ur_y) {
+    _output.get_layout_data().get_env_ground_shapes().emplace_back(index, rcxRect(rect));
   }
 }
 
@@ -196,6 +224,7 @@ void RcxProjection::appendVia(TechViaMasterId tech, DesignViaId design, Point or
   std::vector<ircx::LayerShape> cuts;
   const auto append_shape = [&](TechLayerId layer, Rect rect) {
     const auto index = layerIndex(layer);
+    if (!net || net == &_output.get_layout_data().get_special_net()) appendGround(layer, rect);
     if (_physical.layerKind(layer) == GeometryLayerKind::kRouting) {
       appendDensity(layer, rect);
       if (net) routing[index].emplace_back(index, rcxRect(rect));
@@ -221,77 +250,111 @@ void RcxProjection::appendVia(TechViaMasterId tech, DesignViaId design, Point or
     }
     return ircx::LayerShape(shapes.front().get_layer_idx(), box);
   };
-  via.set_bottom_layer_shape(bounds(routing.begin()->second));
-  via.set_top_layer_shape(bounds(routing.rbegin()->second));
+  // One placement joins two electrical nodes. Disjoint enclosures are not
+  // conducting across their gap, and cuts contribute parallel resistances.
+  via.set_bottom_layer_shape(routing.begin()->second.front());
+  via.set_top_layer_shape(routing.rbegin()->second.front());
+  for (const auto& [layer, faces] : routing) {
+    auto& extra = via.get_additional_enclosures();
+    extra.insert(extra.end(), faces.begin() + 1, faces.end());
+  }
   via.set_cut_layer_shape(bounds(cuts));
+  if (cuts.size() > 1) {
+    for (const auto& cut : cuts) via.get_cut_rects().push_back(cut.get_shape());
+  }
   net->get_via_list().push_back(std::move(via));
 }
 
 void RcxProjection::loadWires(DesignNetId net_id, ircx::Net& net, bool special)
 {
-  // The service traverses the compact wire primitives; routing resolves
-  // their width, NDR and flush extensions for the conductor bounds.
-  _physical.design().routingStorage().forEachNetWireShape(net_id, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
+  const auto& routing = _physical.design().routingStorage();
+  const bool grounded = &net == &_output.get_layout_data().get_special_net();
+  if (_physical.nonDefaultRule(net_id)) net.mark_ndr_routing();
+  const auto add_patch = [&](TechLayerId layer, Rect rect) {
+    auto& patch = net.get_patch_list().emplace_back();
+    patch.set_layer_idx(layerIndex(layer));
+    patch.set_shape(rcxRect(rect));
+    if (special) appendDensity(layer, rect);
+    if (grounded) appendGround(layer, rect);
+  };
+  routing.forEachNetWireShape(net_id, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
     const TechLayerId layer{shape.layer.entity()};
+    if (special) net.set_has_special_routing(true);
+    if (shape.flags & DesignWirePathFlag::kHasTaperRule) net.mark_ndr_routing();
     if (const auto* path = std::get_if<DesignRouteSegment>(&shape.geometry)) {
-      const auto bounds = _physical.design().routingStorage().shapeBoundingBox(id);
-      ircx::Segment segment;
+      if (special && path->begin.position == path->end.position) return;
+      if (special && path->begin.position.x != path->end.position.x && path->begin.position.y != path->end.position.y) {
+        throw std::invalid_argument("iRCX does not support nonorthogonal special routing on "
+                                    + _physical.design().netlistStorage().net(net_id).name);
+      }
+      const auto bounds = routing.shapeBoundingBox(id);
+      auto& segment = net.get_segment_list().emplace_back();
       segment.set_layer_idx(layerIndex(layer));
       segment.set_start_point(rcxPoint(path->begin.position));
       segment.set_end_point(rcxPoint(path->end.position));
       segment.set_shape(rcxRect(bounds));
-      net.get_segment_list().push_back(std::move(segment));
       if (special) appendDensity(layer, bounds);
+      if (grounded) appendGround(layer, bounds);
     } else if (const auto* rect = std::get_if<DesignRoutePatch>(&shape.geometry)) {
-      if (special) {
-        appendDensity(layer, rect->rectangle);
-      } else {
-        ircx::Patch patch;
-        patch.set_layer_idx(layerIndex(layer));
-        patch.set_shape(rcxRect(rect->rectangle));
-        net.get_patch_list().push_back(std::move(patch));
-      }
+      add_patch(layer, rect->rectangle);
     } else if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry)) {
       forEachRouteViaPlacement(*via, [&](const auto& via) {
-        appendVia(via.tech_via, via.design_via, via.origin, via.orientation, special ? nullptr : &net);
+        appendVia(via.tech_via, via.design_via, via.origin, via.orientation, &net);
       });
     }
   });
   if (special) {
-    _physical.design().routingStorage().forEachNetGeometry(net_id, {
-        .rectangle = [&](const auto& rect) { appendDensity(TechLayerId{rect.layer.entity()}, rect.rectangle); },
+    routing.forEachNetGeometry(net_id, {
+        .rectangle = [&](const auto& rect) {
+          net.set_has_special_routing(true);
+          add_patch(TechLayerId{rect.layer.entity()}, rect.rectangle);
+        },
         .polygon = [&](const auto& polygon) {
-          for (const auto rect : decomposePolygonToRectangles(polygon.points)) {
-            appendDensity(TechLayerId{polygon.layer.entity()}, rect);
-          }
+          net.set_has_special_routing(true);
+          for (const auto rect : decomposePolygonToRectangles(polygon.points)) add_patch(TechLayerId{polygon.layer.entity()}, rect);
         },
         .via = [&](const auto& via) {
-          for (const auto origin : via.origins) {
-            appendVia(via.tech_via, via.design_via, origin, via.orientation, nullptr);
-          }
+          net.set_has_special_routing(true);
+          for (const auto origin : via.origins) appendVia(via.tech_via, via.design_via, origin, via.orientation, &net);
         }});
   }
 }
 
 void RcxProjection::loadDensityGeometry()
 {
+  bool grounded = false;
+  bool obstruction = false;
+  const auto append = [&](TechLayerId layer, Rect rect) {
+    if (!obstruction) appendDensity(layer, rect);
+    if (grounded) appendGround(layer, rect);
+  };
   const PhysicalGeometryVisitor shapes{
-      .rectangle = [&](const auto& shape) { appendDensity(shape.layer, shape.rectangle); },
+      .rectangle = [&](const auto& shape) { append(shape.layer, shape.rectangle); },
       .polygon = [&](const auto& shape) {
-        for (const auto rect : decomposePolygonToRectangles(shape.points)) appendDensity(shape.layer, rect);
+        for (const auto rect : decomposePolygonToRectangles(shape.points)) append(shape.layer, rect);
       }};
   auto visitor = shapes;
   visitor.via = [&](const auto& via) { visitVia(via, shapes); };
   _physical.forEachInstanceTerm([&](auto id, const auto& pin) {
     if (_physical.isPlaced(pin.instance)) {
+      grounded = isGrounded(pin.net, pin.special_net);
       _physical.forEachPlacedInstancePinGeometry(id, visitor);
     }
   });
-  _physical.forEachBlockTerm([&](auto id, const auto&) { _physical.forEachIoPinGeometry(id, visitor); });
+  _physical.forEachBlockTerm([&](auto id, const auto& pin) {
+    grounded = isGrounded(pin.net, pin.special_net);
+    _physical.forEachIoPinGeometry(id, visitor);
+  });
+  grounded = true;
+  obstruction = true;
+  _physical.forEachInstance([&](auto id, const auto&, auto) {
+    if (_physical.isPlaced(id)) _physical.forEachPlacedMasterObstructionGeometry(id, visitor);
+  });
+  obstruction = false;
   const auto& fills = _physical.design().fillStorage();
   for (const auto id : fills.fills()) {
     const auto& fill = fills.fill(id);
-    forEachGeometryRect(fill.geometry, [&](Rect rect) { appendDensity(fill.layer, rect); });
+    forEachGeometryRect(fill.geometry, [&](Rect rect) { append(fill.layer, rect); });
     for (const auto origin : fill.origins) {
       appendVia(fill.tech_via, fill.design_via, origin, DesignOrientation::kN, nullptr);
     }
@@ -308,7 +371,7 @@ void RcxProjection::load()
 
   auto& names = _output.get_spef_name_data();
   _physical.forEachBlockTerm([&](auto, const auto& port) {
-    if (!port.net || isSupply(port.use) || (port.flags & DesignBlockTermFlag::kSpecial)) return;
+    if (isSupply(port.use) || isGrounded(port.net, port.special_net)) return;
     names.get_port_name_list().push_back(ircx::escapeSPEFName(port.name));
     const auto direction = port.direction == DesignBlockTermDirection::kInput ? ircx::Direction::kInput
                            : port.direction == DesignBlockTermDirection::kOutput ? ircx::Direction::kOutput : ircx::Direction::kInOut;
@@ -319,19 +382,30 @@ void RcxProjection::load()
     names.get_instance_name_list().push_back(name);
     names.get_instance_name_to_cell_name_map().emplace(name, ircx::escapeSPEFName(_physical.master(instance.master).name));
   });
-  _physical.forEachRegularNet([&](auto id, const auto& source) {
-    if (isSupply(source.use)) return;
-    const auto name = ircx::escapeSPEFName(source.name);
+  // DEF NETS and SPECIALNETS are separate EccDB records. A signal can
+  // span both sections, while PG conductors belong to the ground model.
+  const auto& netlist = _physical.design().netlistStorage();
+  const auto load_net = [&](DesignNetId regular, DesignNetId special) {
+    if (isGrounded(regular, special)) {
+      if (regular) loadWires(regular, layout.get_special_net(), false);
+      if (special) loadWires(special, layout.get_special_net(), true);
+      return;
+    }
+    const auto name = ircx::escapeSPEFName(netlist.net(regular ? regular : special).name);
     names.get_net_name_list().push_back(name);
     auto& nets = layout.get_net_list();
     const auto index = static_cast<int32_t>(nets.size());
     auto& net = nets.emplace_back();
     net.set_net_idx(index);
     net.set_net_name(name);
-    loadPins(id, net);
-    loadWires(id, net, false);
+    loadPins(regular, special, net);
+    if (regular) loadWires(regular, net, false);
+    if (special) loadWires(special, net, true);
+  };
+  _physical.forEachRegularNet([&](auto id, const auto& source) { load_net(id, netlist.findSpecialNet(source.name)); });
+  _physical.forEachSpecialNet([&](auto id, const auto& source) {
+    if (!netlist.findRegularNet(source.name)) load_net({}, id);
   });
-  _physical.forEachSpecialNet([&](auto id, const auto&) { loadWires(id, layout.get_special_net(), true); });
   loadDensityGeometry();
 }
 

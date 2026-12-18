@@ -36,8 +36,8 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   target_link_libraries(eccdb_iemir_adapter
       PUBLIC
         iemir_interface
+        iemir_core
       PRIVATE
-        iemir_source
         eccdb_polygon_decomposition
         eccdb_core
   )

@@ -36,6 +36,11 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+  add_executable(ircx_field_solver_test RCXFieldSolverTest.cpp)
+  target_link_libraries(ircx_field_solver_test PRIVATE ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility)
+  target_compile_options(ircx_field_solver_test PRIVATE -UNDEBUG)
+  add_test(NAME ircx_field_solver_test COMMAND ircx_field_solver_test)
+
   add_executable(ircx_grid_layer_names_test RCXGridLayerNamesTest.cpp)
   target_link_libraries(ircx_grid_layer_names_test PRIVATE ircx_cap_extractor)
   add_test(NAME ircx_grid_layer_names_test COMMAND ircx_grid_layer_names_test)

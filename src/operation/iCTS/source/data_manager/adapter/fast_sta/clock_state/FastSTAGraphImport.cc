@@ -25,15 +25,10 @@
 
 #include <algorithm>
 #include <array>
-#include <boost/container_hash/hash.hpp>
-#include <boost/unordered/unordered_flat_map.hpp>
 #include <cstddef>
 #include <optional>
 #include <ranges>
-#include <set>
 #include <string>
-#include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -56,77 +51,37 @@ auto toFastStaTransition(WrapperTimingTransition transition) -> FastStaTransitio
   return transition == WrapperTimingTransition::kRise ? FastStaTransition::kRise : FastStaTransition::kFall;
 }
 
-struct SnapshotNode
-{
-  FastStaPoint location;
-  FastStaNodeId id;
-};
-
-struct SnapshotNodes
-{
-  const FastStaContext& context;
-  std::size_t clock_node_count;
-  std::unordered_map<FastStaNodeId, FastStaPoint> overlapped;
-  std::unordered_map<std::string, std::unordered_map<std::string, const FastStaPinModel*>> live_pin_models;
-
-  auto idOf(const std::string& name, const idb::IdbPin* pin = nullptr) const -> FastStaNodeId
-  {
-    if (pin && context.live_pins) {
-      const auto found = context.live_pins->ids.find(pin);
-      if (found != context.live_pins->ids.end()) {
-        return found->second;
-      }
-    }
-    return context.findNodeId(name);
-  }
-
-  auto find(const std::string& name, const idb::IdbPin* pin = nullptr) const -> std::optional<SnapshotNode>
-  {
-    const auto id = idOf(name, pin);
-    if (id == kInvalidFastStaNodeId) {
-      return std::nullopt;
-    }
-    if (id >= clock_node_count) {
-      return SnapshotNode{context.nodes.at(id).location, id};
-    }
-    const auto input = overlapped.find(id);
-    if (input == overlapped.end()) {
-      return std::nullopt;
-    }
-    return SnapshotNode{input->second, id};
-  }
-
-  auto contains(const std::string& name, const idb::IdbPin* pin) const -> bool { return find(name, pin).has_value(); }
-};
-
-auto matchesSnapshotNet(const WrapperTimingNet& snapshot, const FastStaNet& net, const FastStaContext& context, const SnapshotNodes& snapshot_nodes) -> bool
+auto matchesSnapshotNet(const WrapperTimingNet& snapshot, const FastStaNet& net, const FastStaContext& context,
+                        const std::unordered_map<std::string, const WrapperTimingNode*>& snapshot_nodes) -> bool
 {
   // The input graph lists every pin of the net, including ignore terminals
   // (top-level pins that are not clock loads). They take part in the identity
   // check so that an unchanged net keeps its input RC; they are never attached
   // as RC terminals.
-  const auto terminal_count = context.netLoads(net).size() + net.clockState().ignore_terminals.size();
-  if (net.driver_node_id >= context.nodes.size() || context.nodes.at(net.driver_node_id).name() != snapshot.driver_pin
+  const auto terminal_count = net.load_node_ids.size() + net.ignore_terminals.size();
+  if (net.driver_node_id >= context.nodes.size() || context.nodes.at(net.driver_node_id).name != snapshot.driver_pin
       || terminal_count != snapshot.load_pins.size()) {
     return false;
   }
   const std::unordered_set<std::string> load_names(snapshot.load_pins.begin(), snapshot.load_pins.end());
   const auto snapshot_at = [&](const std::string& name, const FastStaPoint& location) -> bool {
     const auto source = snapshot_nodes.find(name);
-    return source && source->location.x_dbu == location.x_dbu && source->location.y_dbu == location.y_dbu;
+    return source != snapshot_nodes.end() && source->second->x_dbu == location.x_dbu && source->second->y_dbu == location.y_dbu;
   };
   const auto& nodes = context.nodes;
-  return snapshot_at(nodes.at(net.driver_node_id).name(), nodes.at(net.driver_node_id).location) && load_names.size() == terminal_count
+  return snapshot_at(nodes.at(net.driver_node_id).name, nodes.at(net.driver_node_id).location) && load_names.size() == terminal_count
          && std::ranges::all_of(
-             context.netLoads(net),
-             [&](auto id) -> bool { return load_names.contains(nodes.at(id).name()) && snapshot_at(nodes.at(id).name(), nodes.at(id).location); })
-         && std::ranges::all_of(net.clockState().ignore_terminals, [&](const auto& terminal) -> bool {
+             net.load_node_ids,
+             [&](auto id) -> bool { return load_names.contains(nodes.at(id).name) && snapshot_at(nodes.at(id).name, nodes.at(id).location); })
+         && std::ranges::all_of(net.ignore_terminals, [&](const auto& terminal) -> bool {
               return load_names.contains(terminal.name) && snapshot_at(terminal.name, terminal.location);
             });
 }
 
 auto applySnapshotRc(const WrapperTimingNet& source, FastStaNetId net_id, FastStaContext& context, std::string& failure_reason) -> bool
 {
+  std::vector<FastStaRcSegment> segments;
+  segments.reserve(source.rc_segments.size());
   for (const auto& segment : source.rc_segments) {
     segments.push_back(FastStaRcSegment{
         .begin = {.x_dbu = segment.begin_x_dbu, .y_dbu = segment.begin_y_dbu},
@@ -141,20 +96,9 @@ auto applySnapshotRc(const WrapperTimingNet& source, FastStaNetId net_id, FastSt
     return false;
   }
   auto& net = context.nets.at(net_id);
-  if (net.domain == FastStaNetDomain::kLogic) {
-    auto signal = std::make_shared<FastStaSignalRc>();
-    signal->segment_count = FastStaPointIndexOf(segments->size());
-    signal->segment_storage = std::move(segments);
-    signal->wire_resistance_ohm = source.wire_resistance_ohm;
-    signal->total_wirelength_dbu = source.total_wirelength_dbu;
-    signal->max_fanout = max_fanout;
-    net.signal_rc = signal.get();
-    context.signal_rc_storage.push_back(std::move(signal));
-  } else {
-    net.editClockState().wire_resistance_ohm = source.wire_resistance_ohm;
-    net.editClockState().total_wirelength_dbu = source.total_wirelength_dbu;
-  }
+  net.wire_resistance_ohm = source.wire_resistance_ohm;
   net.wire_cap_pf = source.wire_cap_pf;
+  net.total_wirelength_dbu = source.total_wirelength_dbu;
   return true;
 }
 
@@ -181,55 +125,40 @@ auto MergeLibertyCell(FastStaLibertyCell model, FastStaContext& context) -> void
   }
 }
 
-namespace {
-
-auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, SnapshotNodes& snapshot_nodes,
-                       std::string& failure_reason) -> bool
+auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool
 {
   if (!graph.complete()) {
     failure_reason = graph.diagnostic.empty() ? "timing_graph_unavailable" : graph.diagnostic;
     return false;
   }
   auto& wrapper = *environment.wrapper;
-  if (!graph.nodes.empty()) {
-    const auto expected = std::max(context.nodes.size() + graph.nodes.size(), graph.node_capacity_hint + snapshot_nodes.clock_node_count);
-    if (context.nodes.capacity() < expected
-        && (graph.node_capacity_hint == 0U || context.nodes.capacity() < graph.node_capacity_hint + snapshot_nodes.clock_node_count)) {
-      context.nodes.reserve(expected);
-      if (context.live_pins) {
-        context.live_pins->ids.reserve(expected);
-      } else {
-        context.node_id_by_name.reserve(expected);
-      }
-    }
-  }
-  context.nets.reserve(std::max(context.nets.size() + graph.nets.size(), graph.net_capacity_hint));
-  context.editLogicGraph().arcs.reserve(std::max(graph.arcs.size(), graph.arc_capacity_hint));
-  context.editLogicGraph().launches.reserve(graph.launches.size());
-  context.editLogicGraph().checks.reserve(graph.checks.size());
-  if (context.live_pins && graph.net_capacity_hint != 0U && context.live_pins->nets.empty()) {
-    context.live_pins->nets.reserve(graph.net_capacity_hint);
-  }
+  const auto additional_nodes = static_cast<std::size_t>(
+      std::ranges::count_if(graph.nodes, [&](const auto& node) -> bool { return !context.node_id_by_name.contains(node.pin_name); }));
+  context.nodes.reserve(context.nodes.size() + additional_nodes);
+  context.node_id_by_name.reserve(context.nodes.size() + additional_nodes);
+  context.nets.reserve(context.nets.size() + graph.nets.size());
+  context.timing_arcs.reserve(graph.arcs.size());
+  context.timing_launches.reserve(graph.launches.size());
+  context.timing_checks.reserve(graph.checks.size());
+  std::unordered_map<std::string, FastStaNodeId> node_ids;
+  node_ids.reserve(graph.nodes.size());
+  std::unordered_map<std::string, const WrapperTimingNode*> snapshot_nodes;
+  snapshot_nodes.reserve(graph.nodes.size());
   for (const auto& source_node : graph.nodes) {
     if (source_node.pin_name.empty()) {
       failure_reason = "timing_graph_node_name_empty";
       return false;
     }
-    if (source_node.source_pin && context.live_pins && context.live_pins->ids.contains(source_node.source_pin)) {
-      continue;
-    }
+    snapshot_nodes.emplace(source_node.pin_name, &source_node);
     if (const auto existing = context.node_id_by_name.find(source_node.pin_name); existing != context.node_id_by_name.end()) {
-      if (source_node.source_pin != nullptr && context.live_pins) {
-        context.live_pins->ids.try_emplace(source_node.source_pin, FastStaPointIndexOf(existing->second));
-      }
       auto& node = context.nodes.at(existing->second);
       // The complete graph owns non-clock pin facts. Physical buffer pairs are
       // retained, while clock reachability is re-established by the SDC/DAG
       // resolver instead of making every pin on a clock inst a clock signal.
       node.domain = FastStaNodeDomain::kLogic;
-      if (node.cellMaster() == source_node.cell_master) {
-        node.setInputCapPf(source_node.input_cap_pf);
-        node.setInputCaps(source_node.input_cap_pf_by_timing);
+      if (node.cell_master == source_node.cell_master) {
+        node.input_cap_pf = source_node.input_cap_pf;
+        node.input_cap_pf_by_timing = source_node.input_cap_pf_by_timing;
         node.input_cap_profile_available = source_node.input_cap_profile_available;
         node.max_slew_ns = source_node.max_slew_ns;
         node.slew_limit_from_master = source_node.slew_limit_from_master;
@@ -240,9 +169,7 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
       node.output = source_node.output;
       node.clock_pin = source_node.clock_pin;
       node.top_level = source_node.top_level;
-      if (existing->second < snapshot_nodes.clock_node_count) {
-        snapshot_nodes.overlapped.try_emplace(existing->second, FastStaPoint{source_node.x_dbu, source_node.y_dbu});
-      }
+      node_ids.emplace(source_node.pin_name, existing->second);
       continue;
     }
     const auto node_id = context.nodes.size();
@@ -287,29 +214,10 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
     return false;
   }
 
-  struct SignalBatch
-  {
-    std::shared_ptr<std::vector<FastStaRcSegment>> segments = std::make_shared<std::vector<FastStaRcSegment>>();
-    std::vector<FastStaSignalRc> nets;
-  };
-  std::shared_ptr<SignalBatch> signal_batch;
-  if (!graph.nets.empty()) {
-    signal_batch = std::make_shared<SignalBatch>();
-    context.signal_rc_storage.push_back(signal_batch);
-    signal_batch->nets.reserve(graph.nets.size());
-    std::size_t segment_count = 0U;
-    for (const auto& net : graph.nets) {
-      segment_count += net.rc_segments.size();
-    }
-    signal_batch->segments->reserve(segment_count);
-  }
   for (const auto& source_net : graph.nets) {
     if (source_net.net_name.empty() || source_net.driver_pin.empty() || source_net.load_pins.empty()) {
       failure_reason = "timing_graph_net_is_incomplete:" + source_net.net_name;
       return false;
-    }
-    if (source_net.source_net && context.live_pins && context.live_pins->nets.contains(source_net.source_net)) {
-      continue;
     }
     if (const auto existing = context.net_id_by_name.find(source_net.net_name); existing != context.net_id_by_name.end()) {
       const auto& net = context.nets.at(existing->second);
@@ -321,48 +229,42 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
       }
       continue;
     }
-    const auto driver_iter = snapshot_nodes.find(source_net.driver_pin, source_net.source_driver);
-    if (!driver_iter) {
+    const auto driver_iter = node_ids.find(source_net.driver_pin);
+    if (driver_iter == node_ids.end()) {
       failure_reason = "timing_graph_driver_pin_unindexed:" + source_net.driver_pin;
       return false;
     }
-    const auto find_load = [&](std::size_t index) {
-      return snapshot_nodes.find(source_net.load_pins[index], source_net.source_loads.empty() ? nullptr : source_net.source_loads[index]);
-    };
-    bool superseded = std::ranges::any_of(context.nodes.at(driver_iter->id).output_net_ids,
-                                          [&](auto id) { return context.nets.at(id).domain == FastStaNetDomain::kClock; });
-    for (std::size_t index = 0; !superseded && index < source_net.load_pins.size(); ++index) {
-      if (const auto node = find_load(index)) {
-        const auto incoming = context.nodes.at(node->id).incoming_net_id;
-        superseded = incoming < context.nets.size() && context.nets.at(incoming).domain == FastStaNetDomain::kClock;
-      }
-    }
+    const auto superseded = std::ranges::any_of(context.nodes.at(driver_iter->second).output_net_ids,
+                                                [&](auto id) -> bool { return context.nets.at(id).domain == FastStaNetDomain::kClock; })
+                            || std::ranges::any_of(source_net.load_pins, [&](const auto& pin) -> bool {
+                                 const auto node = node_ids.find(pin);
+                                 if (node == node_ids.end()) {
+                                   return false;
+                                 }
+                                 const auto incoming = context.nodes.at(node->second).incoming_net_id;
+                                 return incoming < context.nets.size() && context.nets.at(incoming).domain == FastStaNetDomain::kClock;
+                               });
     if (superseded) {
       continue;
     }
     FastStaNet net;
-    net.source_net = source_net.source_net;
-    if (net.source_net == nullptr) {
-      net.setName(source_net.net_name);
-    }
-    net.setDriver(driver_iter->id);
+    net.name = source_net.net_name;
+    net.driver_node_id = driver_iter->second;
     net.domain = FastStaNetDomain::kLogic;
-    const auto csr_begin = context.logicGraph().signal_net_loads.size();
-    FastStaNodeId previous_load = kInvalidFastStaNodeId;
-    for (std::size_t index = 0; index < source_net.load_pins.size(); ++index) {
-      const auto load_iter = find_load(index);
-      if (!load_iter || load_iter->id == net.driver_node_id) {
-        failure_reason = "timing_graph_load_pin_unindexed:" + source_net.load_pins[index];
+    net.wire_resistance_ohm = source_net.wire_resistance_ohm;
+    net.wire_cap_pf = source_net.wire_cap_pf;
+    net.total_wirelength_dbu = source_net.total_wirelength_dbu;
+    net.wire_delay_precomputed = false;
+    for (const auto& load_pin : source_net.load_pins) {
+      const auto load_iter = node_ids.find(load_pin);
+      if (load_iter == node_ids.end() || load_iter->second == net.driver_node_id) {
+        failure_reason = "timing_graph_load_pin_unindexed:" + load_pin;
         return false;
       }
-      if (load_iter->id != previous_load) {
-        context.editLogicGraph().signal_net_loads.push_back(load_iter->id);
-        previous_load = load_iter->id;
-      }
-      context.nodes.at(load_iter->id).incoming_net_id = context.nets.size();
+      net.load_node_ids.push_back(load_iter->second);
+      context.nodes.at(load_iter->second).incoming_net_id = context.nets.size();
     }
-    net.load_begin = FastStaPointIndexOf(csr_begin);
-    net.load_count = FastStaPointIndexOf(context.logicGraph().signal_net_loads.size() - csr_begin);
+    net.load_node_ids.erase(std::ranges::unique(net.load_node_ids).begin(), net.load_node_ids.end());
     const auto net_id = context.nets.size();
     context.net_id_by_name.emplace(net.name, net_id);
     context.nodes.at(net.driver_node_id).output_net_ids.push_back(net_id);
@@ -370,121 +272,93 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
     if (!applySnapshotRc(source_net, net_id, context, failure_reason)) {
       return false;
     }
-    context.nodes.at(net.driver_node_id).output_net_ids.push_back(net_id);
-    auto& signal = signal_batch->nets.emplace_back();
-    signal.segment_storage = signal_batch->segments;
-    signal.segment_begin = FastStaPointIndexOf(signal_batch->segments->size());
-    signal.segment_count = FastStaPointIndexOf(source_net.rc_segments.size());
-    signal.wire_resistance_ohm = source_net.wire_resistance_ohm;
-    signal.total_wirelength_dbu = source_net.total_wirelength_dbu;
-    signal.max_fanout = std::max(0.0, environment.max_fanout);
-    appendSignalSegments(source_net, *signal_batch->segments);
-    net.signal_rc = &signal;
-    net.wire_cap_pf = source_net.wire_cap_pf;
-    context.nets.push_back(std::move(net));
   }
 
-  using ArcKey = std::tuple<std::string_view, std::string_view, std::string_view>;
-  using ArcSymbols = std::array<FastStaSymbolId, 3>;
-  boost::unordered_flat_map<ArcKey, ArcSymbols, boost::hash<ArcKey>> imported_arcs;
-  using LaunchKey = std::tuple<std::string_view, std::string_view, std::string_view, WrapperTimingTransition>;
-  boost::unordered_flat_map<LaunchKey, ArcSymbols, boost::hash<LaunchKey>> imported_launches;
-  boost::unordered_flat_map<ArcKey, ArcSymbols, boost::hash<ArcKey>> imported_checks;
-  const auto symbols = [&](const std::string& cell, const std::string& first, const std::string& second) {
-    return ArcSymbols{context.intern(cell), context.intern(first), context.intern(second)};
-  };
   for (const auto& source_arc : graph.arcs) {
-    const auto from_iter = snapshot_nodes.find(source_arc.input_pin, source_arc.source_input);
-    const auto to_iter = snapshot_nodes.find(source_arc.output_pin, source_arc.source_output);
-    if (!from_iter || !to_iter || source_arc.cell_master.empty() || source_arc.input_port.empty() || source_arc.output_port.empty()) {
-      failure_reason = "timing_graph_arc_is_incomplete:" + (source_arc.source_input ? wrapper.timingPinName(source_arc.source_input) : source_arc.inst_name);
+    const auto from_iter = node_ids.find(source_arc.input_pin);
+    const auto to_iter = node_ids.find(source_arc.output_pin);
+    if (from_iter == node_ids.end() || to_iter == node_ids.end() || source_arc.cell_master.empty() || source_arc.input_port.empty()
+        || source_arc.output_port.empty()) {
+      failure_reason = "timing_graph_arc_is_incomplete:" + source_arc.inst_name;
       return false;
     }
     // Immutable signal connectivity does not make an original buffer master
     // immutable: accepted CTS sizing is owned by the current Design overlay.
-    const auto& cell_master = context.nodes.at(from_iter->id).cellMaster();
-    if (cell_master.empty() || context.nodes.at(to_iter->id).cellMaster() != cell_master) {
-      failure_reason
-          = "timing_graph_arc_master_join_invalid:" + (source_arc.source_input ? wrapper.timingPinName(source_arc.source_input) : source_arc.inst_name);
+    const auto& cell_master = context.nodes.at(from_iter->second).cell_master;
+    if (cell_master.empty() || context.nodes.at(to_iter->second).cell_master != cell_master) {
+      failure_reason = "timing_graph_arc_master_join_invalid:" + source_arc.inst_name;
       return false;
     }
-    const auto [entry, inserted] = imported_arcs.try_emplace({cell_master, source_arc.input_port, source_arc.output_port});
-    if (inserted) {
-      const auto liberty = context.liberty_cell_by_master.find(cell_master);
-      const bool known = liberty != context.liberty_cell_by_master.end() && std::ranges::any_of(liberty->second.timing_arcs, [&](const auto& arc) {
-                           return arc.from_port == source_arc.input_port && arc.to_port == source_arc.output_port;
-                         });
-      if (!known) {
+    auto liberty_iter = context.liberty_cell_by_master.find(cell_master);
+    if (liberty_iter == context.liberty_cell_by_master.end()) {
+      const auto model = FastStaLiberty::extractCellArc(wrapper, cell_master, source_arc.input_port, source_arc.output_port);
+      if (!model.has_value()) {
+        failure_reason = "timing_graph_liberty_arc_unavailable:" + cell_master + ":" + source_arc.input_port + ":" + source_arc.output_port;
+        return false;
+      }
+      MergeLibertyCell(*model, context);
+      liberty_iter = context.liberty_cell_by_master.find(cell_master);
+    } else {
+      const auto exists = std::ranges::find_if(liberty_iter->second.timing_arcs, [&](const auto& timing_arc) -> bool {
+        return timing_arc.from_port == source_arc.input_port && timing_arc.to_port == source_arc.output_port;
+      });
+      if (exists == liberty_iter->second.timing_arcs.end()) {
         const auto model = FastStaLiberty::extractCellArc(wrapper, cell_master, source_arc.input_port, source_arc.output_port);
-        if (!model) {
+        if (!model.has_value()) {
           failure_reason = "timing_graph_liberty_arc_unavailable:" + cell_master + ":" + source_arc.input_port + ":" + source_arc.output_port;
           return false;
         }
         MergeLibertyCell(*model, context);
       }
-      entry->second = symbols(cell_master, source_arc.input_port, source_arc.output_port);
     }
-    const auto& [master, from, to] = entry->second;
-    context.editLogicGraph().arcs.push_back(FastStaTimingArc{.from_node_id = FastStaPointIndexOf(from_iter->id),
-                                                             .to_node_id = FastStaPointIndexOf(to_iter->id),
-                                                             .cell_master = master,
-                                                             .from_port = from,
-                                                             .to_port = to,
-                                                             .positive_unate = source_arc.positive_unate,
-                                                             .negative_unate = source_arc.negative_unate,
-                                                             .clock_gate_boundary = source_arc.clock_gate_boundary});
+    context.timing_arcs.push_back(FastStaTimingArc{.from_node_id = from_iter->second,
+                                                   .to_node_id = to_iter->second,
+                                                   .cell_master = cell_master,
+                                                   .from_port = source_arc.input_port,
+                                                   .to_port = source_arc.output_port,
+                                                   .positive_unate = source_arc.positive_unate,
+                                                   .negative_unate = source_arc.negative_unate,
+                                                   .clock_gate_boundary = source_arc.clock_gate_boundary});
   }
   for (const auto& source_launch : graph.launches) {
-    const auto output_iter = snapshot_nodes.find(source_launch.output_pin, source_launch.source_output);
-    const auto clock_iter = snapshot_nodes.idOf(source_launch.clock_pin, source_launch.source_clock);
-    if (!output_iter || clock_iter == kInvalidFastStaNodeId) {
+    const auto output_iter = node_ids.find(source_launch.output_pin);
+    const auto clock_iter = context.node_id_by_name.find(source_launch.clock_pin);
+    if (output_iter == node_ids.end() || clock_iter == context.node_id_by_name.end()) {
       failure_reason = "timing_graph_launch_node_join_invalid:" + source_launch.output_pin + ":" + source_launch.clock_pin;
       return false;
     }
-    const auto [entry, inserted]
-        = imported_launches.try_emplace({source_launch.cell_master, source_launch.clock_port, source_launch.output_port, source_launch.clock_transition});
-    if (inserted) {
-      const auto model = FastStaLiberty::extractLaunchArc(wrapper, source_launch.cell_master, source_launch.clock_port, source_launch.output_port,
-                                                          toFastStaTransition(source_launch.clock_transition));
-      if (!model.has_value()) {
-        failure_reason = "timing_graph_launch_arc_unavailable:" + source_launch.cell_master + ":" + source_launch.clock_port + ":" + source_launch.output_port;
-        return false;
-      }
-      MergeLibertyCell(*model, context);
-      entry->second = symbols(source_launch.cell_master, source_launch.clock_port, source_launch.output_port);
+    const auto model = FastStaLiberty::extractLaunchArc(wrapper, source_launch.cell_master, source_launch.clock_port, source_launch.output_port,
+                                                        toFastStaTransition(source_launch.clock_transition));
+    if (!model.has_value()) {
+      failure_reason = "timing_graph_launch_arc_unavailable:" + source_launch.cell_master + ":" + source_launch.clock_port + ":" + source_launch.output_port;
+      return false;
     }
-    const auto& [master, clock, output] = entry->second;
-    context.editLogicGraph().launches.push_back(FastStaTimingLaunch{
-        .output_node_id = FastStaPointIndexOf(output_iter->id),
-        .clock_node_id = FastStaPointIndexOf(clock_iter),
-        .cell_master = master,
-        .clock_port = clock,
-        .output_port = output,
+    MergeLibertyCell(*model, context);
+    context.timing_launches.push_back(FastStaTimingLaunch{
+        .output_node_id = output_iter->second,
+        .clock_node_id = clock_iter->second,
+        .cell_master = source_launch.cell_master,
+        .clock_port = source_launch.clock_port,
+        .output_port = source_launch.output_port,
         .clock_transition = toFastStaTransition(source_launch.clock_transition),
     });
   }
   for (const auto& source_check : graph.checks) {
-    const auto data_iter = snapshot_nodes.find(source_check.data_pin, source_check.source_data);
-    const auto clock_iter = snapshot_nodes.idOf(source_check.clock_pin, source_check.source_clock);
-    if (!data_iter || clock_iter == kInvalidFastStaNodeId) {
+    const auto data_iter = node_ids.find(source_check.data_pin);
+    const auto clock_iter = context.node_id_by_name.find(source_check.clock_pin);
+    if (data_iter == node_ids.end() || clock_iter == context.node_id_by_name.end()) {
       failure_reason = "timing_graph_check_node_join_invalid:" + source_check.data_pin + ":" + source_check.clock_pin;
       return false;
     }
-    const auto [entry, inserted] = imported_checks.try_emplace({source_check.cell_master, source_check.clock_port, source_check.data_port});
-    if (inserted) {
-      entry->second = symbols(source_check.cell_master, source_check.clock_port, source_check.data_port);
-    }
-    const auto& [master, clock, data] = entry->second;
-    context.editLogicGraph().checks.push_back(FastStaTimingCheck{
-        .data_node_id = FastStaPointIndexOf(data_iter->id),
-        .clock_node_id = FastStaPointIndexOf(clock_iter),
-        .cell_master = master,
-        .clock_port = clock,
-        .data_port = data,
+    context.timing_checks.push_back(FastStaTimingCheck{
+        .data_node_id = data_iter->second,
+        .clock_node_id = clock_iter->second,
+        .cell_master = source_check.cell_master,
+        .clock_port = source_check.clock_port,
+        .data_port = source_check.data_port,
         .kind = source_check.kind == WrapperTimingCheckKind::kSetup ? FastStaTimingCheckKind::kSetup : FastStaTimingCheckKind::kHold,
         .clock_transition = toFastStaTransition(source_check.clock_transition),
         .clock_gating = source_check.clock_gating,
-        .asynchronous = source_check.asynchronous,
     });
   }
   if (context.sdc_max_transition_ns.has_value()) {
@@ -522,42 +396,6 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
       }
     }
   }
-  return true;
-}
-
-auto AppendLiveTimingGraph(const FastStaEnvironment& environment, FastStaContext& context, std::string& failure_reason) -> bool
-{
-  Monitor monitor;
-  context.live_pins = std::make_shared<FastStaLivePins>();
-  SnapshotNodes nodes{.context = context, .clock_node_count = context.nodes.size(), .overlapped = {}, .live_pin_models = {}};
-  std::array<std::size_t, 5U> counts{};
-  std::vector<ClockWireRect> signal_bounds;
-  const bool build_occupancy = context.clock_wire_technology && !context.clock_wire_occupancy;
-  const auto source = environment.wrapper->collectTimingGraph(
-      [&](const WrapperTimingGraph& batch) {
-        counts[0] += batch.nodes.size();
-        counts[1] += batch.nets.size();
-        counts[2] += batch.arcs.size();
-        counts[3] += batch.launches.size();
-        counts[4] += batch.checks.size();
-        return appendTimingBatch(environment, batch, context, nodes, failure_reason);
-      },
-      build_occupancy ? &signal_bounds : nullptr);
-  if (!source.complete()) {
-    if (failure_reason.empty()) {
-      failure_reason = source.diagnostic;
-    }
-    return false;
-  }
-  if (build_occupancy) {
-    context.clock_wire_occupancy = environment.wrapper->buildClockWireOccupancy(*context.clock_wire_technology, signal_bounds);
-  }
-  std::vector<ClockWireRect>{}.swap(signal_bounds);
-  (void) Utility::releaseMemory();
-  CTSLOG.info(Loc::current(), "FastSTA timing graph: nodes=", counts[0], ", nets=", counts[1], ", arcs=", counts[2], ", launches=", counts[3],
-              ", checks=", counts[4], ", graph_construction_runtime_s=", source.graph_construction_runtime_s,
-              ", logic_rc_construction_runtime_s=", source.logic_rc_construction_runtime_s, ", snapshot_wall_s=", monitor.getElapsedSeconds(),
-              ", snapshot_cpu_s=", monitor.getCPUSeconds(), ", phase=pre_synthesis.");
   return true;
 }
 

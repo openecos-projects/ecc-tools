@@ -43,7 +43,8 @@ void writePgSegments(eccdb::DatabaseContext& context, Database& database, FPInte
 }  // namespace eccdb_detail
 class EccdbFpSource final : public FPDesignSource {
  public:
-  EccdbFpSource(FPInterface& interface, eccdb::DatabaseContext* context) : _interface(&interface), _database_context(context) {}
+  EccdbFpSource(FPInterface& interface, eccdb::DatabaseContext* context, bool macro_only = false)
+      : _interface(&interface), _database_context(context), _macro_only(macro_only) {}
   void wrapDatabase(Database& database, bool use_macro_placement) override;
   void output(Database& database) override;
   std::vector<InstancePinShape> pgViaShapes(const PGSegment& segment) override;
@@ -51,6 +52,7 @@ class EccdbFpSource final : public FPDesignSource {
  private:
   FPInterface* _interface;
   eccdb::DatabaseContext* _database_context;
+  bool _macro_only;
   std::optional<eccdb_detail::PgViaTechnology> _via_technology;
 };
 }  // namespace ifp

@@ -24,14 +24,11 @@
 #pragma once
 
 #include <algorithm>
-#include <limits>
 #include <string>
-#include <utility>
 #include <vector>
 
-#include "Pin.hh"
-
 namespace icts {
+class Pin;
 
 class Net
 {
@@ -58,7 +55,6 @@ class Net
       return;
     }
     _loads.push_back(load);
-    indexPin(load);
   }
   auto add_ignore_load(Pin* ignore_load) -> void
   {
@@ -66,42 +62,9 @@ class Net
       return;
     }
     _ignore_loads.push_back(ignore_load);
-    indexPin(ignore_load);
   }
 
  private:
-  friend class Design;
-  friend class Pin;
-  static constexpr std::size_t kUnowned = std::numeric_limits<std::size_t>::max();
-
-  auto indexPin(Pin* pin) const -> void
-  {
-    if (_design_slot != kUnowned && pin != nullptr) {
-      ++pin->_net_memberships;
-    }
-  }
-  auto unindexPin(Pin* pin) const -> void
-  {
-    if (_design_slot != kUnowned && pin != nullptr) {
-      --pin->_net_memberships;
-    }
-  }
-  auto replacePins(std::vector<Pin*>& current, std::vector<Pin*> replacement) -> void
-  {
-    if (_design_slot != kUnowned) {
-      for (auto* pin : current) {
-        unindexPin(pin);
-      }
-      for (auto* pin : replacement) {
-        indexPin(pin);
-      }
-    }
-    current = std::move(replacement);
-  }
-
-  std::size_t _design_slot = kUnowned;
-  // Design-owned pins naming this net, including pins detached on the net side.
-  std::size_t _pin_back_references = 0U;
   std::string _name = "";
   Pin* _driver = nullptr;
   std::vector<Pin*> _loads;

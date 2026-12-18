@@ -13,11 +13,11 @@ namespace eccdb::adapters {
 
 // The source borrows context for the complete iFP session. Bind or detach it
 // only outside init/run/destroy (including abort) of that session.
-void bindFpSource(ifp::FPInterface& interface, DatabaseContext* context);
+void bindFpSource(ifp::FPInterface& interface, DatabaseContext* context, bool macro_only = false);
 
-inline void bindFpSource(ifp::FPInterface& interface, DatabaseContext& context)
+inline void bindFpSource(ifp::FPInterface& interface, DatabaseContext& context, bool macro_only = false)
 {
-  bindFpSource(interface, &context);
+  bindFpSource(interface, &context, macro_only);
 }
 
 }  // namespace eccdb::adapters

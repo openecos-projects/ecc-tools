@@ -331,7 +331,6 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
     database.get_net_map().try_emplace(net_name, std::move(target));
   });
 
-  // These helpers select NativePowerInputs while this wrapper is active and
   interface.wrapPowerIndex();
   interface.wrapTimingLibrary();
   interface.wrapParasiticLibrary();

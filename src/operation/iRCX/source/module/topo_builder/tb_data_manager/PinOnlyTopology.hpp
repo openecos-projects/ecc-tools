@@ -5,41 +5,29 @@
 //
 // iEDA is licensed under Mulan PSL v2.
 // You can use this software according to the terms and conditions of the Mulan PSL v2.
-// You may obtain a copy of Mulan PSL v2 at:
+// You may obtain a copy of the License at:
 // http://license.coscl.org.cn/MulanPSL2
 //
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
-/**
- * @file SALTRouter.hh
- * @author Dawn Li (dawnli619215645@gmail.com)
- * @date 2026-03-15
- * @brief SALT router adapter for Steiner tree construction.
- */
-
 #pragma once
 
 #include <vector>
 
-#include "RoutingTerminal.hh"
-#include "SteinerTree.hh"
+#include "Database.hpp"
+#include "Net.hpp"
+#include "NetNodeRegistry.hpp"
+#include "TopoEdge.hpp"
+#include "Via.hpp"
 
-namespace icts {
+namespace ircx {
 
-class SALTRouter
-{
- public:
-  using ClockTerminal = ClockRoutingTerminal;
-  using ClockSteinerTreeType = ClockSteinerTree<>;
+// On unrouted (pin-only) nets, pin metal and LEF PORT cuts form the conductor.
+// Keep this synthesis local so routed nets never acquire secondary cell paths.
+void appendPinOnlyNetGeometry(Database& database, Net& net, NetNodeRegistry& nodes,
+                              std::vector<TopoEdge>& edges, std::vector<Via>& pin_vias);
 
-  SALTRouter() = delete;
-  ~SALTRouter() = default;
-
-  static auto buildTree(const ClockTerminal& driver_terminal, const std::vector<ClockTerminal>& load_terminals) -> ClockSteinerTreeType;
-};
-
-}  // namespace icts
+}  // namespace ircx

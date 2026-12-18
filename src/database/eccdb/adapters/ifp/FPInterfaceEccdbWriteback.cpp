@@ -13,7 +13,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,6 +39,7 @@
 #include "library/master_port/model/MasterPortComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "service/connectivity/ConnectivityService.h"
+#include "service/constraint/ConstraintService.h"
 #include "service/floorplan/FloorplanService.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/instance/InstanceService.h"
@@ -427,6 +430,28 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
   }
 }
 
+void writeMacroBlockages(eccdb::DatabaseContext& context, const Database& database)
+{
+  if (database.get_macro_routing_blockage_list().empty()) return;
+  const eccdb::PhysicalDesignService physical{context};
+  eccdb::ConstraintService constraints{context};
+  std::set<std::tuple<uint64_t, bool, int32_t, int32_t, int32_t, int32_t>> seen;
+  physical.forEachRoutingBlockage([&](auto, const eccdb::DesignBlockage& blockage) {
+    const bool except_pg = (blockage.flags & eccdb::DesignBlockageFlag::kExceptPgNet) != 0;
+    for (const auto& rect : blockage.geometry.rects) {
+      seen.emplace(blockage.layer.packed(), except_pg, rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y);
+    }
+  });
+  for (const auto& [name, rect, except_pg] : database.get_macro_routing_blockage_list()) {
+    const auto layer = requireRoutingLayer(physical, name);
+    const eccdb::Rect box{rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()};
+    if (!seen.emplace(layer.packed(), except_pg, box.ll_x, box.ll_y, box.ur_x, box.ur_y).second) continue;
+    const auto flags = eccdb::DesignBlockageFlag::kHasLayer | (except_pg ? eccdb::DesignBlockageFlag::kExceptPgNet : 0u);
+    static_cast<void>(constraints.createBlockage({.kind = eccdb::DesignBlockageKind::kRouting,
+                                                  .flags = flags, .layer = layer, .geometry = {.rects = {box}}}));
+  }
+}
+
 void writePgNets(eccdb::DatabaseContext& context, Database& database)
 {
   const eccdb::PhysicalDesignService physical{context};
@@ -516,6 +541,10 @@ void EccdbFpSource::output(Database& database)
   const eccdb::PhysicalDesignService physical{context};
   eccdb::FloorplanService floorplan{context};
 
+  if (_macro_only) {
+    writeInstances(context, database);
+    return;
+  }
   if (database.is_die_updated()) {
     floorplan.setDieArea({.boundary = rectangleBoundary(database.get_die())});
     database.set_die_updated(false);
@@ -582,6 +611,7 @@ void EccdbFpSource::output(Database& database)
   }
 
   writeInstances(context, database);
+  writeMacroBlockages(context, database);
   writeIoPins(context, database);
   writePgNets(context, database);
   eccdb_detail::writePgSegments(context, database, *_interface);

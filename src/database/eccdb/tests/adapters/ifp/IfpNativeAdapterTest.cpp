@@ -779,6 +779,44 @@ TEST_F(IfpNativeAdapterTest, WritesGeneratedPowerShapeSemanticsToDef)
   EXPECT_NE(def.find("+ SHAPE STRIPE"), std::string::npos);
 }
 
+TEST_F(IfpNativeAdapterTest, MacroStagePreservesNonPlacementStateAndPublishesBlockagesOnlyInFullFlow)
+{
+  const auto master = library.cellMasterStorage().createCellMaster(
+      {.name = "SRAM", .type = eccdb::LibraryCellMasterType::kBlock, .width = 20, .height = 10});
+  const auto clk = library.masterTermStorage().createMasterTerm(
+      master, {.name = "CK", .direction = eccdb::LibraryMasterTermDirection::kInput, .use = eccdb::LibraryMasterTermUse::kClock});
+  static_cast<void>(library.masterPortStorage().createMasterPort(
+      clk, eccdb::LibraryMasterPort{.layer_clauses = {{.layer = eccdb::TechLayerId{routing_layer.entity()},
+                                                       .geometry = {.rects = {{1, 2, 5, 6}}}}}}));
+  eccdb::InstanceService instances{context};
+  const auto id = instances.create({.name = "sram", .master = master, .origin = {50, 40},
+                                    .placement_status = eccdb::DesignPlacementStatus::kFixed});
+  eccdb::FloorplanService{context}.setInstanceHalo(id, {.left = 2, .bottom = 3, .right = 4, .top = 5}, false);
+  eccdb::adapters::bindFpSource(FPI, &context, true);
+  FPI.wrapDatabase();
+  auto& db = FPDM.getDatabase();
+  const auto& cell = db.get_cell_master_map().at("SRAM");
+  EXPECT_TRUE(cell.get_block());
+  EXPECT_TRUE(cell.get_sequential());
+  EXPECT_EQ(cell.get_signal_pin_count(), 1);
+  EXPECT_EQ(cell.get_pin_directions().at("CK"), ifp::IOPinDirection::kInput);
+  EXPECT_EQ(cell.get_pin_centers_dbu().at("CK"), std::make_pair(3., 4.));
+  const auto& sram = db.get_instance_list().at(db.get_instance_name_to_idx_map().at("sram"));
+  ASSERT_TRUE(sram.has_imported_placement_halo());
+  EXPECT_EQ(sram.get_imported_placement_halo_rect(), ifp::PlanarRect(48, 37, 74, 55));
+  const auto count = design.constraintStorage().blockages().size();
+  db.get_macro_routing_blockage_list().push_back({"M1", ifp::PlanarRect(50, 40, 70, 50), true});
+  FPI.output();
+  EXPECT_EQ(design.constraintStorage().blockages().size(), count);
+  eccdb::adapters::bindFpSource(FPI, context);
+  FPI.output();
+  FPI.output();
+  ASSERT_EQ(design.constraintStorage().blockages().size(), count + 1);
+  const auto& blockage = design.constraintStorage().blockage(design.constraintStorage().blockages().back());
+  EXPECT_EQ(blockage.layer, routing_layer);
+  EXPECT_NE(blockage.flags & eccdb::DesignBlockageFlag::kExceptPgNet, 0u);
+}
+
 TEST_F(IfpNativeAdapterTest, WrapsMacroPortsAndWritesRouteHalo)
 {
   const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 2});

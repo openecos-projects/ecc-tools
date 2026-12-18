@@ -12,6 +12,7 @@ include(${IRCX_SOURCE}/field_solver/field_solver.cmake)
 
 add_library(ircx_interface
     ${IRCX_INTERFACE}/RCXInterface.cpp
+    ${IRCX_FIELD_SOLVER_SOURCES}
 )
 
 add_subdirectory(${IRCX_INTERFACE}/spef_tools)

@@ -1392,31 +1392,35 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
   ScratchArray<float, 64> penalty_scratch(degree);
   penalty = penalty_scratch.data();
 
-        // A diagonal split can remove just one pin per recursive call on
-        // ordered coordinates. For large nets use the scored, bounded split
-        // below instead of growing the stack linearly in the pin count.
-        const auto balanced = [d](int left, int right) {
-                return d <= kStackDeg || std::max(left, right) <= d - d / 8;
-        };
-        if (s[0] < s[d - 1]) {
-                ms = std::max(s[0], s[1]);
-                for (i = 2; i <= ms; i++)
-                        ms = std::max(ms, s[i]);
-                if (ms <= d - 3 && balanced(ms + 2, d - ms)) {
-                        for (i = 0; i <= ms; i++) {
-                                x1[i] = xs[i];
-                                y1[i] = ys[i];
-                                s1[i] = s[i];
-                        }
-                        x1[ms + 1] = xs[ms];
-                        y1[ms + 1] = ys[ms];
-                        s1[ms + 1] = ms + 1;
+  ScratchArray<DTYPE, 64> x1_scratch(degree);
+  x1 = x1_scratch.data();
+  ScratchArray<DTYPE, 64> x2_scratch(degree);
+  x2 = x2_scratch.data();
+  ScratchArray<DTYPE, 64> y1_scratch(degree);
+  y1 = y1_scratch.data();
+  ScratchArray<DTYPE, 64> y2_scratch(degree);
+  y2 = y2_scratch.data();
+  ScratchArray<DTYPE, 64> distx_scratch(degree);
+  distx = distx_scratch.data();
+  ScratchArray<DTYPE, 64> disty_scratch(degree);
+  disty = disty_scratch.data();
+  ScratchArray<int, 64> si_scratch(degree);
+  si = si_scratch.data();
+  ScratchArray<int, 64> s1_scratch(degree);
+  s1 = s1_scratch.data();
+  ScratchArray<int, 64> s2_scratch(degree);
+  s2 = s2_scratch.data();
 
+  // A diagonal split can remove just one pin per recursive call on ordered
+  // coordinates. Prefer the bounded, scored split below for large skewed nets.
+  const auto balanced = [d](int left, int right) {
+    return d <= 128 || std::max(left, right) <= d - d / 8;
+  };
   if (s[0] < s[d - 1]) {
     ms = std::max(s[0], s[1]);
     for (i = 2; i <= ms; i++)
       ms = std::max(ms, s[i]);
-    if (ms <= d - 3) {
+    if (ms <= d - 3 && balanced(ms + 2, d - ms)) {
       for (i = 0; i <= ms; i++) {
         x1[i] = xs[i];
         y1[i] = ys[i];
@@ -1426,32 +1430,9 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
       y1[ms + 1] = ys[ms];
       s1[ms + 1] = ms + 1;
 
-                        t1 = flutes_LMD(ms + 2, x1, y1, s1, acc);
-                        t2 = flutes_LMD(d - ms, xs + ms, ys + ms, s2, acc);
-                        t = dmergetree(t1, t2);
-                        free(t1.branch);
-                        free(t2.branch);
-                        
-                        free_bufs();
-                        
-                        return t;
-                }
-        } else {  // (s[0] > s[d-1])
-                ms = std::min(s[0], s[1]);
-                for (i = 2; i <= d - 1 - ms; i++)
-                        ms = std::min(ms, s[i]);
-                if (ms >= 2 && balanced(d + 1 - ms, ms + 1)) {
-                        x1[0] = xs[ms];
-                        y1[0] = ys[0];
-                        s1[0] = s[0] - ms + 1;
-                        for (i = 1; i <= d - 1 - ms; i++) {
-                                x1[i] = xs[i + ms - 1];
-                                y1[i] = ys[i];
-                                s1[i] = s[i] - ms + 1;
-                        }
-                        x1[d - ms] = xs[d - 1];
-                        y1[d - ms] = ys[d - 1 - ms];
-                        s1[d - ms] = 0;
+      s2[0] = 0;
+      for (i = 1; i <= d - 1 - ms; i++)
+        s2[i] = s[i + ms] - ms;
 
       t1 = flutes_LMD(ms + 2, x1, y1, s1, acc);
       t2 = flutes_LMD(d - ms, xs + ms, ys + ms, s2, acc);
@@ -1465,7 +1446,7 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
     ms = std::min(s[0], s[1]);
     for (i = 2; i <= d - 1 - ms; i++)
       ms = std::min(ms, s[i]);
-    if (ms >= 2) {
+    if (ms >= 2 && balanced(d + 1 - ms, ms + 1)) {
       x1[0] = xs[ms];
       y1[0] = ys[0];
       s1[0] = s[0] - ms + 1;

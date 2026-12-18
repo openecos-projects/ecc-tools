@@ -2,8 +2,11 @@
 
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
+
+#include "utility/logger/Logger.hpp"
 
 namespace spef {
 namespace {
@@ -232,8 +235,112 @@ std::string removeEscapes(const std::string& name)
   return result;
 }
 
-std::string expandName(const Exchange& exchange, const std::string& name)
+namespace {
+
+char firstNonSpace(const std::string& text, char fallback)
 {
+  for (unsigned char ch : text) {
+    if (!std::isspace(ch)) {
+      return static_cast<char>(ch);
+    }
+  }
+  return fallback;
+}
+
+char declaredPinDelimiter(const Exchange& exchange)
+{
+  for (const auto& entry : exchange.header) {
+    if (entry.key == "*DELIMITER") {
+      return firstNonSpace(entry.value, ':');
+    }
+  }
+  return ':';
+}
+
+std::string structuralDelimiters(const Exchange& exchange)
+{
+  char divider = '/';
+  char delimiter = ':';
+  std::string bus = "[]";
+  for (const auto& entry : exchange.header) {
+    if (entry.key == "*DIVIDER") {
+      divider = firstNonSpace(entry.value, divider);
+    } else if (entry.key == "*DELIMITER") {
+      delimiter = firstNonSpace(entry.value, delimiter);
+    } else if (entry.key == "*BUS_DELIMITER") {
+      std::string parsed;
+      for (unsigned char ch : entry.value) {
+        if (!std::isspace(ch)) {
+          parsed.push_back(static_cast<char>(ch));
+        }
+      }
+      if (!parsed.empty()) {
+        bus = std::move(parsed);
+      }
+    }
+  }
+  std::string delims;
+  delims.push_back(divider);
+  delims.push_back(delimiter);
+  delims.push_back('\\');
+  delims += bus;
+  return delims;
+}
+
+std::string unescapeNonStructural(std::string_view name, const std::string& structural, bool mapped = false)
+{
+  std::string result;
+  result.reserve(name.size());
+  for (std::size_t idx = 0; idx < name.size(); ++idx) {
+    if (name[idx] == '\\' && idx + 1 < name.size()) {
+      const char next = name[idx + 1];
+      // An escape before an identifier character in a map value quotes that
+      // character. In a direct name or pin suffix the backslash is literal.
+      if (structural.find(next) != std::string::npos) {
+        result.push_back('\\');
+      } else if (std::isalnum(static_cast<unsigned char>(next)) || next == '_') {
+        if (!mapped)
+          result.push_back('\\');
+      }
+      result.push_back(next);
+      ++idx;
+      continue;
+    }
+    result.push_back(name[idx]);
+  }
+  return result;
+}
+
+std::string expandNameWith(const Exchange& exchange, const std::string& name, char pin_delimiter, const std::string& structural)
+{
+  if (!text::startsWithNameIndex(name)) {
+    return unescapeNonStructural(name, structural);
+  }
+
+  std::size_t index = 0;
+  const char* end = name.data() + name.size();
+  const auto [suffix, error] = std::from_chars(name.data() + 1, end, index);
+  const auto map_it = exchange.index_to_name_map.find(index);
+  if (error != std::errc{} || (suffix != end && (*suffix != pin_delimiter || suffix + 1 == end))
+      || map_it == exchange.index_to_name_map.end()) {
+    ECCLOG.warn(ecc::Loc::current(), exchange.file_name, " invalid or undefined NAME_MAP reference ", name);
+    return name;
+  }
+
+  std::string expanded = unescapeNonStructural(map_it->second, structural, true);
+  if (suffix != end) {
+    expanded += unescapeNonStructural(std::string_view(suffix, end), structural);
+  }
+  return expanded;
+}
+
+}  // namespace
+
+std::string expandName(const Exchange& exchange, const std::string& name, NameExpansion mode)
+{
+  if (mode == NameExpansion::kPreserveStructure) {
+    return expandNameWith(exchange, name, declaredPinDelimiter(exchange), structuralDelimiters(exchange));
+  }
   if (!text::startsWithNameIndex(name)) {
     return removeEscapes(name);
   }
@@ -256,46 +363,52 @@ std::string expandName(const Exchange& exchange, const std::string& name)
   return expanded;
 }
 
-void expandAllNames(Exchange& exchange)
+void expandAllNames(Exchange& exchange, NameExpansion mode)
 {
+  const bool preserve = mode == NameExpansion::kPreserveStructure;
+  const char delimiter = preserve ? declaredPinDelimiter(exchange) : ':';
+  const std::string structural = preserve ? structuralDelimiters(exchange) : std::string{};
+  const auto expand = [&](const std::string& name) {
+    return preserve ? expandNameWith(exchange, name, delimiter, structural) : expandName(exchange, name);
+  };
   for (auto& port : exchange.ports) {
-    port.name = expandName(exchange, port.name);
+    port.name = expand(port.name);
   }
 
   for (auto& net : exchange.nets) {
     const std::string current_net_name = net.name;
-    net.name = expandName(exchange, net.name);
+    net.name = expand(net.name);
     for (auto& conn : net.conns) {
-      conn.pin_port_name = expandName(exchange, conn.pin_port_name);
+      conn.pin_port_name = expand(conn.pin_port_name);
     }
     for (auto& cap : net.caps) {
-      cap.node1 = expandName(exchange, cap.node1);
+      cap.node1 = expand(cap.node1);
       if (!cap.node2.empty()) {
-        cap.node2 = expandName(exchange, cap.node2);
+        cap.node2 = expand(cap.node2);
       } else if (cap.node1 == current_net_name) {
         cap.node1 = net.name;
       }
     }
     for (auto& res : net.ress) {
-      res.node1 = expandName(exchange, res.node1);
+      res.node1 = expand(res.node1);
       if (!res.node2.empty()) {
-        res.node2 = expandName(exchange, res.node2);
+        res.node2 = expand(res.node2);
       }
     }
     for (auto& inductance : net.inductances) {
-      inductance.node1 = expandName(exchange, inductance.node1);
+      inductance.node1 = expand(inductance.node1);
       if (!inductance.node2.empty()) {
-        inductance.node2 = expandName(exchange, inductance.node2);
+        inductance.node2 = expand(inductance.node2);
       }
     }
   }
 
   for (auto& reduced_net : exchange.reduced_nets) {
-    reduced_net.name = expandName(exchange, reduced_net.name);
+    reduced_net.name = expand(reduced_net.name);
     for (auto& driver : reduced_net.drivers) {
-      driver.pin_name = expandName(exchange, driver.pin_name);
+      driver.pin_name = expand(driver.pin_name);
       for (auto& load : driver.loads) {
-        load.pin_name = expandName(exchange, load.pin_name);
+        load.pin_name = expand(load.pin_name);
       }
     }
   }

@@ -24,12 +24,14 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "CTSAPI.hh"
 #include "ClockLayout.hh"
 #include "Design.hh"
 #include "QOR.hh"
@@ -46,6 +48,39 @@ auto MakeUniqueOutputDir() -> std::filesystem::path
 {
   const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
   return std::filesystem::temp_directory_path() / ("icts_data_manager_" + std::to_string(suffix));
+}
+
+TEST(CTSAPILifecycleTest, OutputClockGraphRequiresInitialization)
+{
+  ASSERT_TRUE(icts::CTSAPI::destroyCTS().ok());
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  EXPECT_FALSE(exported.ok());
+  EXPECT_EQ(exported.status.code, icts::CTSStatusCode::kNotInitialized);
+  EXPECT_FALSE(exported.status.message.empty());
+  EXPECT_TRUE(exported.graph.clocks.empty());
+}
+
+TEST(CTSAPILifecycleTest, FailedInitializationLeavesNoActiveDesignOrStaleExports)
+{
+  const auto output_dir = MakeUniqueOutputDir();
+  ASSERT_TRUE(std::filesystem::create_directories(output_dir));
+  const auto config = output_dir / "cts.json";
+  std::ofstream(config) << R"({"obsolete_key":true})";
+  const auto status = icts::CTSAPI::init(config.string(), output_dir.string());
+  ASSERT_FALSE(status.diagnostics.empty());
+  EXPECT_NE(status.diagnostics.front().find("obsolete_key"), std::string::npos);
+  EXPECT_EQ(status.code, icts::CTSStatusCode::kConfigError);
+  EXPECT_FALSE(icts::DataManager::hasInst());
+  const auto snapshot = icts::CTSAPI::lastStatusSnapshot();
+  EXPECT_EQ(snapshot.status.message, status.message);
+  EXPECT_EQ(snapshot.init_diagnostics, status.diagnostics);
+  EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNotInitialized);
+  EXPECT_EQ(icts::CTSAPI::initDiagnostics(), status.diagnostics);
+  EXPECT_TRUE(icts::CTSAPI::outputClockTimingResult().clocks.empty());
+  EXPECT_EQ(icts::CTSAPI::outputSummaryResult().summary.buffer_num, 0);
+  EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
+  EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
+  std::filesystem::remove_all(output_dir);
 }
 
 TEST(DataManagerTest, LeafSkewKeepsGateObservationsSeparate)

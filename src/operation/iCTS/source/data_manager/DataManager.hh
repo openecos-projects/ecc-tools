@@ -93,6 +93,7 @@ class DataManager final
   explicit DataManager(ConstructionKey);
 
   static void initInst();
+  static auto hasInst() -> bool { return _instance != nullptr; }
   static auto getInst() -> DataManager&;
   static void destroyInst();
 
@@ -101,6 +102,7 @@ class DataManager final
   auto input(const DataManagerInput& input) -> DataManagerStatus;
   void reset();
 
+  void markFailed() { _state = CTSRunState::kFailed; }
   auto getState() const -> CTSRunState { return _state; }
   auto isInputReady() const -> bool { return _state >= CTSRunState::kInputReady && _state != CTSRunState::kFailed; }
   auto getLogPath() const -> const std::string& { return _config.get_log_file(); }
@@ -167,8 +169,6 @@ class DataManager final
   {
     std::map<std::pair<std::string, std::string>, FastStaContextId> clocks;
     std::optional<FastStaContextId> unclocked;
-
-    auto uniqueIds() const -> std::vector<FastStaContextId>;
   };
 
   auto readClockData() -> DataManagerStatus;
@@ -191,6 +191,7 @@ class DataManager final
   Wrapper _wrapper;
   FastSTA _fast_sta;
   SdcClockData _timing_constraints;
+  std::optional<WrapperTimingGraph> _timing_graph;
   TimingContextSet _timing_contexts;
   TimingContextSet _optimization_timing_contexts;
   ClockLayout _clock_layout;

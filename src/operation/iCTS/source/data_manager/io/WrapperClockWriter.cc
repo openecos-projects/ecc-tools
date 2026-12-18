@@ -36,7 +36,6 @@
 #include "design/ClockDAG.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
-#include "design/InstEditAuthority.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "spatial/Point.hh"

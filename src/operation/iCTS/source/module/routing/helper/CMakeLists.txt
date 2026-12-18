@@ -1,7 +1,6 @@
 add_library(
   icts_source_module_routing_helper
   ${ICTS_MODULE_ROUTING}/helper/PinLocationHelper.cc
-  ${ICTS_MODULE_ROUTING}/helper/SaltPinBuilder.cc
 )
 
 target_link_libraries(
@@ -11,7 +10,6 @@ target_link_libraries(
   icts_source_data_manager_spatial
   PRIVATE
   icts_source_data_manager_design
-  salt
 )
 
 target_include_directories(

@@ -27,12 +27,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <span>
-#include <stdexcept>
 #include <string>
-#include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -42,14 +38,9 @@
 #include "timing/FastSTAClockTiming.hh"
 #include "timing/TimingConstraints.hh"
 
-namespace idb {
-class IdbNet;
-class IdbPin;
-}  // namespace idb
-
 namespace icts {
 
-enum class FastStaNodeKind : std::uint8_t
+enum class FastStaNodeKind
 {
   kSource,
   kBufferInput,
@@ -57,13 +48,13 @@ enum class FastStaNodeKind : std::uint8_t
   kSink
 };
 
-enum class FastStaNodeDomain : std::uint8_t
+enum class FastStaNodeDomain
 {
   kClock,
   kLogic
 };
 
-enum class FastStaNetDomain : std::uint8_t
+enum class FastStaNetDomain
 {
   kClock,
   kLogic
@@ -71,136 +62,10 @@ enum class FastStaNetDomain : std::uint8_t
 
 struct FastStaNode
 {
-  FastStaOutputNets output_net_ids;
-  const idb::IdbPin* source_pin = nullptr;
-  const FastStaPinModel* source_model = nullptr;
-
- private:
-  FastStaNodeSideRef _side;
-
- public:
-  FastStaPoint location{};
-  FastStaIncomingNet incoming_net_id;
-
-  FastStaOptionalOrientation physical_orientation;
-  FastStaOptionalBool case_value;
-  FastStaNodeKind kind : 2 = FastStaNodeKind::kSink;
-  FastStaNodeDomain domain : 2 = FastStaNodeDomain::kClock;
-  FastStaTransition clock_trigger_transition : 1 = FastStaTransition::kRise;
-  bool pin_name_is_canonical : 1 = false;
-  bool top_level : 1 = false;
-  bool input : 1 = false;
-  bool output : 1 = false;
-  bool inout : 1 = false;
-  bool clock_pin : 1 = false;
-  bool clock_inactive : 1 = false;
-  bool clock_edge_triggered : 1 = false;
-  bool input_cap_profile_available : 1 = false;
-  bool slew_limit_from_master : 1 = false;
-
-  [[nodiscard]] auto side() const -> const FastStaNodeSide&
-  {
-    static const FastStaNodeSide empty;
-    return _side ? *_side : empty;
-  }
-  auto editSide() -> FastStaNodeSide&
-  {
-    if (!_side) {
-      _side = FastStaNodeSideRef::make();
-    } else if (!_side.unique()) {
-      _side = _side.clone();
-    }
-    return *_side;
-  }
-  [[nodiscard]] auto hasSide() const -> bool { return static_cast<bool>(_side); }
-
-  [[nodiscard]] auto name() const -> std::string;
-  [[nodiscard]] auto instName() const -> const std::string&;
-
-  // Synthetic records and retired live pins own their identity.
-  auto setName(std::string name) -> void { editSide().name = std::move(name); }
-  auto setInstName(std::string name) -> void { editSide().inst_name = std::move(name); }
-  auto retainIdentity() -> void
-  {
-    if (source_pin != nullptr) {
-      setName(name());
-      setInstName(instName());
-      source_pin = nullptr;
-    }
-  }
-
-  [[nodiscard]] auto cellMaster() const -> const std::string& { return text(side().master, &FastStaPinModel::master); }
-  [[nodiscard]] auto portName() const -> const std::string& { return text(side().port, &FastStaPinModel::port); }
-  [[nodiscard]] auto logicFunction() const -> const std::string& { return text(side().function, &FastStaPinModel::function); }
-  [[nodiscard]] auto threeStateFunction() const -> const std::string& { return text(side().three_state, &FastStaPinModel::three_state); }
-  [[nodiscard]] auto inputCaps() const -> const FastStaPinCaps&
-  {
-    static const FastStaPinCaps empty{};
-    const auto& caps = side().caps;
-    return caps ? *caps : source_model ? source_model->capacitance : empty;
-  }
-
-  auto setCellMaster(std::string name) -> void { editSide().master = std::move(name); }
-  auto setPortName(std::string name) -> void { editSide().port = std::move(name); }
-  auto setLogicFunction(std::string value) -> void { editSide().function = std::move(value); }
-  auto setThreeStateFunction(std::string value) -> void { editSide().three_state = std::move(value); }
-  auto setInputCaps(const FastStaPinCaps& caps) -> void { editSide().caps = caps; }
-
-  [[nodiscard]] auto pinName() const -> std::string { return pin_name_is_canonical ? name() : side().pin_alias; }
-  auto setPinName(const std::string& value) -> void
-  {
-    pin_name_is_canonical = value == name();
-    if (hasSide() || (!pin_name_is_canonical && !value.empty())) {
-      editSide().pin_alias = pin_name_is_canonical ? std::string{} : value;
-    }
-  }
-
-  [[nodiscard]] auto clockTiming() const -> const FastStaTimingPoint& { return side().clock_scalar_timing.at(0U); }
-  auto setClockTiming(const FastStaTimingPoint& value) -> void
-  {
-    if (value.valid) {
-      editSide().clock_scalar_timing.at(0U) = value;
-    } else if (hasSide()) {
-      editSide().clock_scalar_timing = {};
-    }
-  }
-
-  [[nodiscard]] auto inputCapPf() const -> double { return side().input_cap_pf.value_or(source_model ? source_model->input_cap_pf : 0.0); }
-
-  auto setInputCapPf(double cap) -> void
-  {
-    if (cap != inputCapPf()) {
-      editSide().input_cap_pf = cap;
-    }
-  }
-
-  [[nodiscard]] auto maxSlewNs() const -> double { return side().max_slew_ns.value_or(source_model ? source_model->max_slew_ns : 0.0); }
-
-  auto setUniformSlewLimit(double limit_ns, bool from_master) -> void
-  {
-    if (limit_ns != maxSlewNs()) {
-      editSide().max_slew_ns = limit_ns;
-    }
-    slew_limit_from_master = from_master;
-  }
-
- private:
-  [[nodiscard]] auto text(const std::optional<std::string>& custom, const std::string* FastStaPinModel::* model) const -> const std::string&
-  {
-    static const std::string empty;
-    return custom ? *custom : source_model != nullptr ? *(source_model->*model) : empty;
-  }
-};
-
-static_assert(sizeof(FastStaOutputNets) == 8U);
-static_assert(sizeof(FastStaNodeSideRef) == 8U);
-static_assert(sizeof(FastStaNode) <= 48U);
-
-struct FastStaNodeInit
-{
   FastStaNodeKind kind = FastStaNodeKind::kSink;
   std::string name = "";
   std::string inst_name = "";
+  std::string pin_name = "";
   std::string cell_master = "";
   FastStaPoint location{};
   double input_cap_pf = 0.0;
@@ -208,6 +73,7 @@ struct FastStaNodeInit
   double max_slew_ns = 0.0;
   FastStaNetId incoming_net_id = kInvalidFastStaNetId;
   std::vector<FastStaNetId> output_net_ids;
+  FastStaTimingPoint timing{};
   double internal_power_w = 0.0;
   double leakage_power_w = 0.0;
   double area_um2 = 0.0;
@@ -219,6 +85,8 @@ struct FastStaNodeInit
   double arrival_seed_late_ns = 0.0;
   double slew_seed_early_ns = 0.0;
   double slew_seed_late_ns = 0.0;
+  double clock_arrival_early_ns = 0.0;
+  double clock_arrival_late_ns = 0.0;
   bool top_level = false;
   FastStaNodeDomain domain = FastStaNodeDomain::kClock;
   std::string port_name = "";
@@ -273,11 +141,11 @@ struct FastStaNet
 
 struct FastStaTimingArc
 {
-  FastStaPointIndex from_node_id = kInvalidFastStaPointIndex;
-  FastStaPointIndex to_node_id = kInvalidFastStaPointIndex;
-  FastStaSymbolId cell_master = 0U;
-  FastStaSymbolId from_port = 0U;
-  FastStaSymbolId to_port = 0U;
+  FastStaNodeId from_node_id = kInvalidFastStaNodeId;
+  FastStaNodeId to_node_id = kInvalidFastStaNodeId;
+  std::string cell_master = "";
+  std::string from_port = "";
+  std::string to_port = "";
   bool positive_unate = false;
   bool negative_unate = false;
   bool clock_gate_boundary = false;
@@ -285,62 +153,39 @@ struct FastStaTimingArc
 
 struct FastStaTimingLaunch
 {
-  FastStaPointIndex output_node_id = kInvalidFastStaPointIndex;
-  FastStaPointIndex clock_node_id = kInvalidFastStaPointIndex;
-  FastStaSymbolId cell_master = 0U;
-  FastStaSymbolId clock_port = 0U;
-  FastStaSymbolId output_port = 0U;
+  FastStaNodeId output_node_id = kInvalidFastStaNodeId;
+  FastStaNodeId clock_node_id = kInvalidFastStaNodeId;
+  std::string cell_master = "";
+  std::string clock_port = "";
+  std::string output_port = "";
   FastStaTransition clock_transition = FastStaTransition::kRise;
 };
 
 struct FastStaTimingCheck
 {
-  FastStaPointIndex data_node_id = kInvalidFastStaPointIndex;
-  FastStaPointIndex clock_node_id = kInvalidFastStaPointIndex;
-  FastStaSymbolId cell_master = 0U;
-  FastStaSymbolId clock_port = 0U;
-  FastStaSymbolId data_port = 0U;
+  FastStaNodeId data_node_id = kInvalidFastStaNodeId;
+  FastStaNodeId clock_node_id = kInvalidFastStaNodeId;
+  std::string cell_master = "";
+  std::string clock_port = "";
+  std::string data_port = "";
   FastStaTimingCheckKind kind = FastStaTimingCheckKind::kSetup;
   FastStaTransition clock_transition = FastStaTransition::kRise;
+  std::optional<double> requirement_override_ns = std::nullopt;
   bool clock_gating = false;
-  bool asynchronous = false;
-  double requirement_override_ns = std::numeric_limits<double>::quiet_NaN();
 };
-
-static_assert(sizeof(FastStaTimingArc) <= 24U);
-static_assert(sizeof(FastStaTimingLaunch) <= 24U);
-static_assert(sizeof(FastStaTimingCheck) <= 32U);
 
 struct FastStaLogicEdge
 {
-  FastStaPointIndex to_node_id = kInvalidFastStaPointIndex;
-  FastStaPointIndex model_index = 0U;
-  // Cell arcs have no load slot. All stored net slots are checked indexes.
-  FastStaPointIndex load_index = kInvalidFastStaPointIndex;
-
-  [[nodiscard]] auto isNet() const -> bool { return load_index != kInvalidFastStaPointIndex; }
-};
-
-static_assert(sizeof(FastStaLogicEdge) == 3U * sizeof(FastStaPointIndex));
-
-template <typename Edge>
-struct FastStaLogicAdjacency
-{
-  std::vector<std::size_t> offsets;
-  std::vector<Edge> edges;
-
-  [[nodiscard]] auto size() const -> std::size_t { return offsets.empty() ? 0U : offsets.size() - 1U; }
-  [[nodiscard]] auto at(std::size_t node) const -> std::span<const Edge>
-  {
-    const auto begin = offsets.at(node);
-    return std::span{edges}.subspan(begin, offsets.at(node + 1U) - begin);
-  }
+  FastStaNodeId to_node_id = kInvalidFastStaNodeId;
+  std::size_t model_index = 0U;
+  std::size_t load_index = 0U;
+  bool net = false;
 };
 
 struct FastStaLogicTraversal
 {
-  FastStaLogicAdjacency<std::pair<FastStaPointIndex, FastStaLogicEdge>> incoming;
-  std::vector<std::vector<FastStaPointIndex>> nodes_by_level;
+  std::vector<std::vector<std::pair<FastStaNodeId, FastStaLogicEdge>>> incoming;
+  std::vector<std::vector<FastStaNodeId>> nodes_by_level;
 };
 
 struct FastStaLogicPreparation
@@ -357,89 +202,6 @@ struct FastStaLogicPreparation
 
 struct FastStaContext
 {
-  [[nodiscard]] auto logicGraph() const -> const FastStaLogicGraph&
-  {
-    static const FastStaLogicGraph empty;
-    return _logic_graph ? *_logic_graph : empty;
-  }
-
-  auto editLogicGraph() -> FastStaLogicGraph&
-  {
-    if (!_logic_graph) {
-      _logic_graph = std::make_shared<FastStaLogicGraph>();
-    } else if (!_logic_graph.unique()) {
-      _logic_graph = std::make_shared<FastStaLogicGraph>(*_logic_graph);
-    }
-    return *_logic_graph;
-  }
-
-  struct TimingClockNames
-  {
-    std::unordered_map<std::string, std::size_t> ids;
-    std::vector<const std::string*> names{nullptr};
-  };
-  // Only retained clock-only proposals use this compact terminal snapshot.
-  std::vector<FastStaPointIndex> retained_clock_terminal_slots;
-  std::vector<FastStaClockTerminalTiming> retained_clock_terminals;
-  std::shared_ptr<TimingClockNames> timing_clock_names;
-
-  [[nodiscard]] auto timingClockIndex(const std::string& name) const -> std::uint16_t { return name.empty() ? 0U : timing_clock_names->ids.at(name); }
-
-  [[nodiscard]] auto indexedTimingClock(std::uint16_t id) const -> const std::string&
-  {
-    static const std::string empty;
-    return id == 0U ? empty : *timing_clock_names->names.at(id);
-  }
-
-  auto timingClockName(const std::string& name) -> const std::string*
-  {
-    if (name.empty()) {
-      return nullptr;
-    }
-    if (!timing_clock_names) {
-      timing_clock_names = std::make_shared<TimingClockNames>();
-    }
-    auto& index = *timing_clock_names;
-    if (const auto found = index.ids.find(name); found != index.ids.end()) {
-      return &found->first;
-    }
-    const auto [entry, inserted] = index.ids.try_emplace(name, index.names.size());
-    index.names.push_back(&entry->first);
-    return &entry->first;
-  }
-
-  using PinModelKey = std::tuple<FastStaSymbolId, FastStaSymbolId, FastStaSymbolId, FastStaSymbolId, FastStaPinCaps, double, double>;
-  std::shared_ptr<FastStaSymbols> symbols;
-  std::shared_ptr<std::map<PinModelKey, FastStaPinModel>> pin_models;
-
-  auto pinModel(const std::string& master, const std::string& port, const std::string& function, const std::string& three_state, const FastStaPinCaps& caps,
-                double input_cap_pf, double max_slew_ns) -> const FastStaPinModel*
-  {
-    if (!pin_models) {
-      pin_models = std::make_shared<std::map<PinModelKey, FastStaPinModel>>();
-    }
-    const PinModelKey key{intern(master), intern(port), intern(function), intern(three_state), caps, input_cap_pf, max_slew_ns};
-    const auto& [m, p, f, t, profile, cap, slew] = key;
-    return &pin_models->try_emplace(key, FastStaPinModel{&symbol(m), &symbol(p), &symbol(f), &symbol(t), profile, cap, slew}).first->second;
-  }
-
-  auto intern(const std::string& name) -> FastStaSymbolId
-  {
-    if (name.empty()) {
-      return 0U;
-    }
-    if (!symbols) {
-      symbols = std::make_shared<FastStaSymbols>();
-    }
-    return symbols->intern(name);
-  }
-
-  [[nodiscard]] auto symbol(FastStaSymbolId id) const -> const std::string&
-  {
-    static const FastStaSymbols empty;
-    return (symbols ? *symbols : empty).get(id);
-  }
-
   Wrapper* wrapper = nullptr;
   std::string clock_name = "";
   std::string clock_net_name = "";
@@ -448,95 +210,19 @@ struct FastStaContext
   std::size_t worker_count = 4U;
   int32_t dbu_per_um = 0;
   int routing_layer = 0;
-  std::vector<unsigned> clock_layers;
   std::optional<double> wire_width_um = std::nullopt;
   // Design-wide SDC capacitance limit, empty when no SDC rule governs the nets. It
   // survives incremental resizing because a new master may only tighten it.
   std::optional<double> sdc_max_cap_pf = std::nullopt;
   std::optional<double> sdc_max_transition_ns = std::nullopt;
   FastStaNodeId source_node_id = kInvalidFastStaNodeId;
-  // Complete logic waveforms are published separately from physical nodes.
-  LogicTimingBuffers logic_timing;
-
-  std::shared_ptr<const fast_sta::LogicAnalysis> compact_logic_timing;
-
-  [[nodiscard]] auto nodeTiming(FastStaNodeId id, bool early) const -> FastStaTimingEdges;
-  [[nodiscard]] auto logicTimingSources(FastStaNodeId id, bool early, std::size_t edge, FastStaTimingPoint& scratch) const
-      -> std::span<const FastStaTimingPoint>;
-  void expandLogicTiming();
-
-  [[nodiscard]] auto logicTags(FastStaNodeId id, bool early) const -> const FastStaLogicTags&
-  {
-    static const FastStaLogicTags empty;
-    const auto found = logic_tags_by_node.find(id);
-    if (found == logic_tags_by_node.end()) {
-      return empty;
-    }
-    return early ? found->second.early : found->second.late;
-  }
-
-  auto takeLogicTags(FastStaNodeId id, bool early) -> FastStaLogicTags
-  {
-    const auto found = logic_tags_by_node.find(id);
-    if (found == logic_tags_by_node.end()) {
-      return {};
-    }
-    auto& tags = early ? found->second.early : found->second.late;
-    FastStaLogicTags result = std::move(tags);
-    if (!found->second.early.hasValue() && !found->second.late.hasValue()) {
-      logic_tags_by_node.erase(found);
-    }
-    return result;
-  }
-
-  auto setLogicTags(FastStaNodeId id, bool early, FastStaLogicTags tags) -> void
-  {
-    const auto found = logic_tags_by_node.find(id);
-    if (!tags.hasValue()) {
-      if (found != logic_tags_by_node.end()) {
-        auto& destination = early ? found->second.early : found->second.late;
-        destination = {};
-        if (!found->second.early.hasValue() && !found->second.late.hasValue()) {
-          logic_tags_by_node.erase(found);
-        }
-      }
-      return;
-    }
-    auto& destination = early ? logic_tags_by_node[id].early : logic_tags_by_node[id].late;
-    destination = std::move(tags);
-  }
-
-  auto swapLogicTags(FastStaNodeId id, bool early, FastStaLogicTags& tags) -> void
-  {
-    auto found = logic_tags_by_node.find(id);
-    if (found == logic_tags_by_node.end() && !tags.hasValue()) {
-      return;
-    }
-    auto& entry = logic_tags_by_node[id];
-    auto& destination = early ? entry.early : entry.late;
-    std::swap(destination, tags);
-    if (!entry.early.hasValue() && !entry.late.hasValue()) {
-      logic_tags_by_node.erase(id);
-    }
-  }
-
   std::vector<FastStaNode> nodes;
-  std::unordered_map<FastStaNodeId, FastStaNodeLogicTags> logic_tags_by_node;
-  // A route-only snapshot can preserve resident terminal IDs without keeping
-  // a dense copy of all signal pins.
-  std::unordered_map<FastStaNodeId, FastStaRouteTerminal> route_source_nodes;
   std::vector<FastStaNet> nets;
-  std::vector<std::shared_ptr<const void>> signal_rc_storage;
-  [[nodiscard]] auto netLoads(const FastStaNet& net) const -> std::span<const FastStaNodeId> { return net.loads(logicGraph().signal_net_loads); }
-
   std::unordered_map<std::string, FastStaNodeId> node_id_by_name;
-  std::shared_ptr<FastStaLivePins> live_pins;
-  [[nodiscard]] auto findNodeId(const std::string& name) const -> FastStaNodeId;
   std::unordered_map<std::string, FastStaNodeId> buffer_input_node_id_by_inst;
   std::unordered_map<std::string, FastStaNodeId> buffer_output_node_id_by_inst;
   std::unordered_map<std::pair<int, int>, FastStaNodeId, FastStaPointKeyHash> node_id_by_location;
   std::unordered_map<std::string, FastStaNetId> net_id_by_name;
-  [[nodiscard]] auto findNetId(const std::string& name) const -> FastStaNetId;
   std::unordered_map<std::string, FastStaLibertyCell> liberty_cell_by_master;
   FastStaSkewSummary skew{};
   FastStaPowerSummary power{};
@@ -547,23 +233,10 @@ struct FastStaContext
   // Clock-only candidate propagation is usable for skew/electrical screening;
   // a complete timing publication still requires FastStaTiming::update.
   bool clock_timing_valid = false;
+  std::vector<FastStaTimingArc> timing_arcs;
+  std::vector<FastStaTimingLaunch> timing_launches;
+  std::vector<FastStaTimingCheck> timing_checks;
   std::vector<FastStaTimingRelationFact> timing_relations;
-  std::vector<FastStaStoredCheck> stored_checks;
-
-  // Deferred synthesis publication keeps the exact numeric facts and resolves
-  // display names only when a caller requests a full relation.
-  auto materializeTimingRelations() const -> std::vector<FastStaTimingRelationFact>
-  {
-    if (stored_checks.empty()) {
-      return timing_relations;
-    }
-    std::vector<FastStaTimingRelationFact> result;
-    result.reserve(stored_checks.size());
-    for (const auto& check : stored_checks) {
-      result.push_back(check.materialize(*this));
-    }
-    return result;
-  }
   FastStaTimingSeedSet timing_relation_seeds{};
   FastStaTimingSummary timing_summary{};
   SdcClockData constraints{};
@@ -571,36 +244,9 @@ struct FastStaContext
   SdcClockData input_constraints{};
   std::unordered_map<std::string, bool> case_values;
   std::vector<FastStaNodeId> clock_source_node_ids;
-  using InitialNodeState = std::pair<FastStaNodeKind, FastStaNodeDomain>;
-  std::unordered_map<FastStaNodeId, InitialNodeState> initial_clock_nodes;
-  std::unordered_map<FastStaNetId, FastStaNetDomain> initial_clock_nets;
-  bool clock_domain_initialized = false;
-  // Scoped to constraint preparation of an in-place topology transaction.
-  const std::function<void(FastStaNodeId)>* prepare_node_undo = nullptr;
-
-  auto editPreparedNode(FastStaNodeId id) -> FastStaNode&
-  {
-    if (prepare_node_undo) {
-      (*prepare_node_undo)(id);
-    }
-    return nodes.at(id);
-  }
-
-  [[nodiscard]] auto initialNodeState(FastStaNodeId id) const -> InitialNodeState
-  {
-    if (const auto found = initial_clock_nodes.find(id); found != initial_clock_nodes.end()) {
-      return found->second;
-    }
-    return {nodes[id].kind, nodes[id].domain};
-  }
-
-  auto editClockDomainNode(FastStaNodeId id) -> FastStaNode&
-  {
-    auto& node = editPreparedNode(id);
-    initial_clock_nodes.try_emplace(id, InitialNodeState{static_cast<FastStaNodeKind>(node.kind), static_cast<FastStaNodeDomain>(node.domain)});
-    return node;
-  }
-
+  std::vector<FastStaNodeKind> initial_node_kinds;
+  std::vector<FastStaNodeDomain> initial_node_domains;
+  std::vector<FastStaNetDomain> initial_net_domains;
   std::unordered_map<std::string, FastStaNodeId> initial_buffer_inputs;
   std::unordered_map<std::string, FastStaNodeId> initial_buffer_outputs;
   std::uint64_t liberty_revision = 0U;
@@ -615,11 +261,7 @@ struct FastStaContext
   std::vector<FastStaNodeId> clock_overlay_node_ids;
   std::vector<FastStaNetId> clock_overlay_net_ids;
   std::vector<FastStaClockRouteGeometry> clock_routes;
-  bool clock_routes_complete = true;
   std::shared_ptr<const FastStaLogicPreparation> logic_preparation;
-
- private:
-  std::shared_ptr<FastStaLogicGraph> _logic_graph;
 };
 
 }  // namespace icts

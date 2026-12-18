@@ -34,6 +34,5 @@ struct WrapperTimingGraph;
 namespace fast_sta {
 auto MergeLibertyCell(FastStaLibertyCell model, FastStaContext& context) -> void;
 auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool;
-auto AppendLiveTimingGraph(const FastStaEnvironment& environment, FastStaContext& context, std::string& failure_reason) -> bool;
 }  // namespace fast_sta
 }  // namespace icts

@@ -17,7 +17,7 @@ Context for the duration of the run:
 | iCTS | `icts/CtsEccdbAdapter.hh` | `eccdb::adapter::icts::CtsEccdbAdapter` passed to `CTSAPI::setDesignSource` | `eccdb_icts_adapter` |
 | iRT | `irt/RTInterfaceEccdb.h` | `bindRtSource(tool, context)` | `eccdb_irt_adapter` |
 | iDRC | `idrc/DRCInterfaceEccdb.h` | `bindDrcSource(tool, context)` | `eccdb_idrc_adapter` |
-| iEMIR | `iemir/EMIRInterfaceEccdb.h` | `bindEmirSource(tool, context)` | `eccdb_iemir_adapter` |
+| iEMIR | `iemir/EMIRInterfaceEccdb.h` | `extractEmirDesign(context, include_top_def_sources)` | `eccdb_iemir_adapter` |
 | iLVS | `ilvs/LVSInterfaceEccdb.h` | `bindLvsSource(tool, context, reference)` | `eccdb_ilvs_adapter` |
 | iRCX | `ircx/RCXInterfaceEccdb.h` | `bindRcxSource(tool, context)` | `eccdb_ircx_adapter` |
 | iMJ | `imj/MJInterfaceEccdb.h` | `bindMjSource(tool, context)` | `eccdb_imj_adapter` |

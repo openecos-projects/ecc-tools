@@ -51,14 +51,21 @@ auto Failure(ClockPropagationMutationCode code, std::string message) -> ClockPro
 
 auto Clock::findPropagationArc(const Inst* inst) const -> const ClockPropagationArc*
 {
-  const auto iter = _arc_by_inst.find(inst);
-  return iter == _arc_by_inst.end() ? nullptr : &_propagation_arcs[iter->second];
+  if (inst == nullptr) {
+    return nullptr;
+  }
+  const auto iter = std::ranges::find_if(_propagation_arcs, [inst](const ClockPropagationArc& arc) -> bool { return arc.inst == inst; });
+  return iter == _propagation_arcs.end() ? nullptr : &(*iter);
 }
 
 auto Clock::findPropagationArc(const Pin* pin) const -> const ClockPropagationArc*
 {
-  const auto iter = _arc_by_pin.find(pin);
-  return iter == _arc_by_pin.end() ? nullptr : &_propagation_arcs[iter->second];
+  if (pin == nullptr) {
+    return nullptr;
+  }
+  const auto iter
+      = std::ranges::find_if(_propagation_arcs, [pin](const ClockPropagationArc& arc) -> bool { return arc.input_pin == pin || arc.output_pin == pin; });
+  return iter == _propagation_arcs.end() ? nullptr : &(*iter);
 }
 
 auto Clock::validatePropagationArc(const ClockPropagationArc& arc) const -> ClockPropagationMutationStatus
@@ -96,42 +103,36 @@ auto Clock::addPropagationArc(const ClockPropagationArc& arc) -> ClockPropagatio
     return validation;
   }
 
-  const auto index = _propagation_arcs.size();
   _propagation_arcs.push_back(arc);
-  _insts.push_back(arc.inst);
-  _arc_by_inst.emplace(arc.inst, index);
-  _arc_by_pin.emplace(arc.input_pin, index);
-  _arc_by_pin.emplace(arc.output_pin, index);
+  appendUnique(_insts, arc.inst);
   return {};
 }
 
 auto Clock::removePropagationArcsFor(const Inst* inst) -> void
 {
-  if (const auto found = _arc_by_inst.find(inst); found != _arc_by_inst.end()) {
-    removePropagationArc(found->second);
+  if (inst == nullptr) {
+    return;
   }
+  std::erase_if(_propagation_arcs, [inst](const ClockPropagationArc& arc) -> bool { return arc.inst == inst; });
+  std::erase(_insts, inst);
 }
 
 auto Clock::removePropagationArcsFor(const Pin* pin) -> void
 {
-  if (const auto found = _arc_by_pin.find(pin); found != _arc_by_pin.end()) {
-    removePropagationArc(found->second);
+  if (pin == nullptr) {
+    return;
   }
-}
-
-auto Clock::removePropagationArc(std::size_t index) -> void
-{
-  const auto& arc = _propagation_arcs[index];
-  _arc_by_inst.erase(arc.inst);
-  _arc_by_pin.erase(arc.input_pin);
-  _arc_by_pin.erase(arc.output_pin);
-  _insts.erase(_insts.begin() + index);
-  _propagation_arcs.erase(_propagation_arcs.begin() + index);
-  for (; index < _propagation_arcs.size(); ++index) {
-    const auto& retained = _propagation_arcs[index];
-    _arc_by_inst.at(retained.inst) = index;
-    _arc_by_pin.at(retained.input_pin) = index;
-    _arc_by_pin.at(retained.output_pin) = index;
+  std::vector<Inst*> affected_insts;
+  for (const auto& arc : _propagation_arcs) {
+    if (arc.input_pin == pin || arc.output_pin == pin) {
+      affected_insts.push_back(arc.inst);
+    }
+  }
+  std::erase_if(_propagation_arcs, [pin](const ClockPropagationArc& arc) -> bool { return arc.input_pin == pin || arc.output_pin == pin; });
+  for (auto* inst : affected_insts) {
+    if (findPropagationArc(inst) == nullptr) {
+      std::erase(_insts, inst);
+    }
   }
 }
 

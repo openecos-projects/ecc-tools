@@ -14,6 +14,13 @@ namespace eccdb::test {
 TEST_F(RoutedViaFixture, RcxPreservesMulticutSignalVia)
 {
   addRoute(false, 1, 1);
+  auto& routing = design.routingStorage();
+  const auto via_id = routing.findVia("MULTICUT");
+  auto source = routing.via(via_id);
+  const auto bottom = TechLayerId{tech.findLayer("M1").entity()};
+  source.rectangles.front() = {bottom, {-30, -8, -8, 15}};
+  source.rectangles.push_back({bottom, {8, -8, 24, 15}});
+  routing.updateVia(via_id, std::move(source));
   ircx::DataManager::initInst();
   struct Cleanup
   {
@@ -26,10 +33,115 @@ TEST_F(RoutedViaFixture, RcxPreservesMulticutSignalVia)
   auto& vias = nets.front().get_via_list();
   ASSERT_EQ(vias.size(), 1);
   const auto& cut = vias.front().get_cut_layer_shape().get_shape();
+  ASSERT_EQ(vias.front().get_additional_enclosures().size(), 1U);
+  const auto& first = vias.front().get_bottom_layer_shape().get_shape();
+  const auto& second = vias.front().get_additional_enclosures().front().get_shape();
+  EXPECT_EQ(boost::polygon::yh(first), 192);
+  EXPECT_EQ(boost::polygon::yl(second), 208);
   EXPECT_EQ(boost::polygon::xl(cut), 95);
   EXPECT_EQ(boost::polygon::xh(cut), 105);
   EXPECT_EQ(boost::polygon::yl(cut), 180);
   EXPECT_EQ(boost::polygon::yh(cut), 220);
+  const auto& cuts = vias.front().get_cut_rects();
+  ASSERT_EQ(cuts.size(), 2U);
+  for (int32_t y : {180, 210}) {
+    EXPECT_TRUE(std::ranges::any_of(cuts, [&](const auto& box) {
+      return boost::polygon::xl(box) == 95 && boost::polygon::xh(box) == 105
+             && boost::polygon::yl(box) == y && boost::polygon::yh(box) == y + 10;
+    }));
+  }
+  EXPECT_FALSE(nets.front().needs_metal_contacts());
+}
+
+TEST_F(RoutedViaFixture, RcxMergesSpecialSignalRoutingAndKeepsSpecialOnlyClock)
+{
+  addRoute(false, 1, 1);
+  const auto layer = TechRoutingLayerId{tech.findLayer("M1").entity()};
+  for (const auto& net : {DesignNet{.name = "signal", .use = DesignSignalUse::kSignal},
+                          DesignNet{.name = "clk", .use = DesignSignalUse::kClock}}) {
+    const auto special = design.netlistStorage().createSpecialNet(net);
+    static_cast<void>(design.routingStorage().appendNetShape(
+        special, DesignNetRectangle{.layer = layer, .rectangle = {0, 0, 100, 20}}));
+  }
+  ircx::DataManager::initInst();
+  struct Cleanup
+  {
+    ~Cleanup() { RCXI.abortRCX(); }
+  } cleanup;
+  adapters::bindRcxSource(RCXI, &context);
+  RCXI.wrapDatabase();
+  auto& layout = RCXDM.getDatabase().get_layout_data();
+  ASSERT_EQ(layout.get_net_list().size(), 2U);
+  for (auto& net : layout.get_net_list()) {
+    EXPECT_TRUE(net.has_special_routing());
+    EXPECT_TRUE(net.needs_metal_contacts());
+    EXPECT_EQ(net.get_patch_list().size(), 1U);
+    EXPECT_EQ(net.get_via_list().size(), net.get_net_name() == "signal" ? 1U : 0U);
+  }
+  EXPECT_TRUE(layout.get_env_ground_shapes().empty());
+  EXPECT_TRUE(layout.get_special_net().get_patch_list().empty());
+}
+
+TEST_F(RoutedViaFixture, RcxUsesRegularSupplyClassificationForSpecialOnlyPort)
+{
+  addRoute(false, 1, 1);
+  auto& netlist = design.netlistStorage();
+  static_cast<void>(netlist.createNet({.name = "rail", .use = DesignSignalUse::kPower}));
+  const auto special = netlist.createSpecialNet({.name = "rail"});
+  netlist.connect(netlist.createBlockTerm({.name = "PAD", .direction = DesignBlockTermDirection::kInput}), special);
+  ircx::DataManager::initInst();
+  struct Cleanup
+  {
+    ~Cleanup() { RCXI.abortRCX(); }
+  } cleanup;
+  adapters::bindRcxSource(RCXI, &context);
+  RCXI.wrapDatabase();
+  EXPECT_TRUE(RCXDM.getDatabase().get_spef_name_data().get_port_name_list().empty());
+  EXPECT_EQ(RCXDM.getDatabase().get_layout_data().get_net_list().size(), 1U);
+}
+
+TEST_F(RoutedViaFixture, RcxRejectsDiagonalSpecialRouteInsteadOfFillingItsBoundingBox)
+{
+  addRoute(true, 1, 1);
+  const auto supply = design.netlistStorage().findSpecialNet("VDD");
+  const auto bottom = TechRoutingLayerId{tech.findLayer("M1").entity()};
+  RoutingService routing(context);
+  const auto wire = routing.createWire({.net = supply});
+  static_cast<void>(routing.createShape(wire, {.wire = wire, .layer = bottom, .flags = DesignWirePathFlag::kHasWidth,
+      .geometry = DesignRouteSegment{.begin = {.position = {0, 0}}, .end = {.position = {100, 100}}}},
+      DesignRouteShapeAttributes{.width = 40}));
+  ircx::DataManager::initInst();
+  struct Cleanup
+  {
+    ~Cleanup() { RCXI.abortRCX(); }
+  } cleanup;
+  adapters::bindRcxSource(RCXI, &context);
+  EXPECT_THROW(RCXI.wrapDatabase(), std::invalid_argument);
+}
+
+TEST_F(RoutedViaFixture, RcxMarksNonDefaultRoutingForMetalContactDetection)
+{
+  addRoute(false, 1, 1);
+  const auto layer = TechLayerId{tech.findLayer("M1").entity()};
+  const auto rule = design.routingStorage().createNonDefaultRule(
+      DesignNonDefaultRule{.name = "RULE", .layer_rules = {{.layer = layer, .width = 80}}});
+  auto& netlist = design.netlistStorage();
+  const auto id = netlist.findRegularNet("signal");
+  auto value = netlist.net(id);
+  value.design_non_default_rule = rule;
+  value.flags |= DesignNetFlag::kHasNonDefaultRule;
+  netlist.updateNet(id, std::move(value));
+  ircx::DataManager::initInst();
+  struct Cleanup
+  {
+    ~Cleanup() { RCXI.abortRCX(); }
+  } cleanup;
+  adapters::bindRcxSource(RCXI, &context);
+  RCXI.wrapDatabase();
+  auto& nets = RCXDM.getDatabase().get_layout_data().get_net_list();
+  ASSERT_EQ(nets.size(), 1U);
+  EXPECT_TRUE(nets.front().needs_metal_contacts());
+  EXPECT_FALSE(nets.front().has_special_routing());
 }
 
 TEST_F(RoutedViaFixture, RcxProjectsSharedMasterPortsAtIndependentInstanceOrientations)
@@ -98,6 +210,13 @@ TEST_F(RoutedViaFixture, RcxCombinesOwnerPolygonAndViaDensityWithCompactWire)
   const auto& layer_indices = RCXDM.getDatabase().get_layer_table().get_design_name_to_idx_map();
   const auto m1_index = layer_indices.at("M1");
   const auto m2_index = layer_indices.at("M2");
+  auto& layout = RCXDM.getDatabase().get_layout_data();
+  EXPECT_TRUE(layout.get_net_list().empty());
+  EXPECT_EQ(layout.get_special_net().get_patch_list().size(), 3U);
+  EXPECT_EQ(layout.get_special_net().get_via_list().size(), 8U);
+  EXPECT_EQ(std::ranges::count_if(layout.get_env_ground_shapes(), [&](const auto& shape) {
+    return shape.get_layer_idx() == layer_indices.at("V1");
+  }), 16);
   const auto has = [&](int32_t layer_index, Rect expected) {
     return std::ranges::any_of(density, [&](const auto& shape) {
       const auto& box = shape.get_shape();

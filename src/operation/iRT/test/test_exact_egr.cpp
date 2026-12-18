@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "ExactEgr.hpp"
+#include "flute.h"
 
 namespace {
 
@@ -188,6 +189,8 @@ void testIncrementalZeroDriftAndConcurrentTrial()
   cfg.num_threads = 4;
   auto session = ExactEgrSession::fromSpec(spec, cfg);
   session->buildInitial();
+  // Simulate another native routing stage shutting down between session calls.
+  Flute::deleteLUT();
   check(session->verifyUsageZeroDrift(), "initial usage zero drift");
 
   // Concurrent read-only trialRouteNets calls must not mutate grid usage or epoch.

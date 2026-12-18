@@ -1,1 +1,5 @@
 add_subdirectory(${IFP_TEST}/test_phy_placer)
+
+add_executable(test_ifp_macro_placer macro_placer.cpp)
+target_link_libraries(test_ifp_macro_placer PRIVATE ifp_interface ifp_macro_placer ifp_toolkit)
+add_test(NAME test_ifp_macro_placer COMMAND test_ifp_macro_placer)

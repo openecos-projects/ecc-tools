@@ -41,10 +41,8 @@
 #include "RoutingTerminal.hh"
 #include "SteinerTree.hh"
 #include "bound_skew_tree/BSTRouter.hh"
-#include "concurrent_bst_salt/CBSRouter.hh"
 #include "flute/FLUTERouter.hh"
 #include "geometry/Geometry.hh"
-#include "salt/SALTRouter.hh"
 
 namespace icts {
 namespace {
@@ -263,19 +261,9 @@ auto Router::buildFluteTree(const ClockTerminal& driver_terminal, const std::vec
   return FLUTERouter::buildTree(driver_terminal, LegalizeFluteLoadTerminals(driver_terminal, load_terminals));
 }
 
-auto Router::buildSaltTree(const ClockTerminal& driver_terminal, const std::vector<ClockTerminal>& load_terminals) -> Router::ClockSteinerTreeType
-{
-  return SALTRouter::buildTree(driver_terminal, load_terminals);
-}
-
 auto Router::buildBstTree(const std::vector<ClockTerminal>& load_terminals, const BSTRoutingConfig& parameters) -> Router::ClockSteinerTreeType
 {
   return BSTRouter::buildTree(load_terminals, parameters);
-}
-
-auto Router::buildCbsTree(const std::vector<ClockTerminal>& load_terminals, const BSTRoutingConfig& parameters) -> Router::ClockSteinerTreeType
-{
-  return CBSRouter::buildTree(load_terminals, parameters);
 }
 
 auto Router::buildClockNetTree(const Net& net) -> Router::ClockSteinerTreeType

@@ -161,7 +161,7 @@ bool STAInterface::initSTA(std::map<std::string, std::any> config_map)
   return initialize(std::move(config_map), InputScope::kTiming);
 }
 
-bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> liberty)
+bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputScope scope)
 {
   for (const std::string key : {"-min_slew_degradation", "-adjust_driver_resistance", "-small_rc_fanout_reduction", "-check_constant_capacitance"}) {
     if (config_map.contains(key)) {
@@ -209,13 +209,11 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   return true;
 }
 
-bool STAInterface::tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network,
-                                      std::shared_ptr<const idm::RawLibertyGeneration> liberty)
+bool STAInterface::tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic)
 {
   diagnostic.clear();
   try {
-    const auto scope = defer_internal_network && !config_map.contains("-hierarchy_verilog") ? InputScope::kPortConstraints : InputScope::kConstraints;
-    if (initialize(std::move(config_map), scope, std::move(liberty)))
+    if (initialize(std::move(config_map), InputScope::kConstraints))
       return true;
     const auto& errors = SdcCommand::getInst().getErrors();
     diagnostic = errors.empty() ? "native_sdc_load_failed" : "line " + std::to_string(errors.front().line_number) + ": " + errors.front().message;
@@ -462,7 +460,7 @@ void STAInterface::readDesign(std::map<std::string, std::any>& config_map, Input
   const auto hierarchy = config_map.find("-hierarchy_verilog");
   wrapDatabase(scope, hierarchy != config_map.end() ? std::any_cast<std::string>(hierarchy->second) : "");
   ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).checkCellReferences();
-  STADM.buildDesign();
+  STADM.buildDesign(scope == InputScope::kTiming);
   STALOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 

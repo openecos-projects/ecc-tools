@@ -9,9 +9,6 @@ add_library(
 
 target_include_directories(
   icts_source_data_manager_io
-  PRIVATE
-  ${HOME_THIRDPARTY}
-  ${ICTS_SOURCE}/toolkit
   PUBLIC
   ${ICTS_DATA_MANAGER_IO}
   ${ICTS_DATA_MANAGER}
@@ -30,7 +27,6 @@ target_link_libraries(
   icts_source_toolkit_logger
   icts_source_toolkit_monitor
   liberty
-  flute
 )
 
 if(DEBUG_ICTS_SOURCE_DATA_MANAGER_IO)

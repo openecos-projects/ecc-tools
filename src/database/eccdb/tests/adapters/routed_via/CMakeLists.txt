@@ -3,7 +3,7 @@
 find_package(GTest REQUIRED)
 
 add_executable(eccdb_emir_routed_via_test EmirRoutedViaTest.cpp)
-target_link_libraries(eccdb_emir_routed_via_test PRIVATE eccdb_iemir_adapter eccdb_core iemir_source GTest::gtest_main)
+target_link_libraries(eccdb_emir_routed_via_test PRIVATE eccdb_iemir_adapter eccdb_core iemir_core GTest::gtest_main)
 
 add_executable(eccdb_lvs_routed_via_test LvsRoutedViaTest.cpp)
 target_link_libraries(eccdb_lvs_routed_via_test PRIVATE eccdb_ilvs_adapter eccdb_core ilvs_source ilvs_interface GTest::gtest_main)

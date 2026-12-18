@@ -5,36 +5,21 @@
 //
 // iEDA is licensed under Mulan PSL v2.
 // You can use this software according to the terms and conditions of the Mulan PSL v2.
-// You may obtain a copy of Mulan PSL v2 at:
+// You may obtain a copy of the License at:
 // http://license.coscl.org.cn/MulanPSL2
 //
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
-/**
- * @file SaltPinBuilder.hh
- * @author Dawn Li (dawnli619215645@gmail.com)
- * @date 2026-04-10
- * @brief Shared ClockRoutingTerminal to salt::Pin conversion helper.
- */
-
 #pragma once
 
-#include <memory>
-#include <vector>
+#include "LayoutData.hpp"
 
-namespace salt {
-class Pin;
-}  // namespace salt
+namespace ircx {
 
-namespace icts {
+// Detect and log same-layer drawn routing shorts between distinct regular nets.
+void reportDrawnRoutingShorts(LayoutData& layout);
 
-struct ClockRoutingTerminal;
-
-auto BuildSaltPins(const ClockRoutingTerminal& driver_terminal, const std::vector<ClockRoutingTerminal>& load_terminals)
-    -> std::vector<std::shared_ptr<salt::Pin>>;
-
-}  // namespace icts
+}  // namespace ircx

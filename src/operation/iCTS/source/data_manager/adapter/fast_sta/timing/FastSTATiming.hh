@@ -32,10 +32,6 @@ namespace icts {
 
 struct FastStaContext;
 struct FastStaDirtyRegion;
-namespace fast_sta {
-struct LogicAnalysis;
-struct PendingLogicPublication;
-}  // namespace fast_sta
 
 class FastStaTiming
 {

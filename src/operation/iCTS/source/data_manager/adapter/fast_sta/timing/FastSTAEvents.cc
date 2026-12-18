@@ -28,7 +28,6 @@
 #include <limits>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -63,19 +62,26 @@ auto periodLattice(double launch, double capture) -> double
 
 }  // namespace
 
-auto FastStaEvents::sameTag(const FastStaTimingPoint& lhs, const FastStaTimingPoint& rhs) -> bool
+auto FastStaEvents::startPath(const FastStaContext& context, FastStaTimingPoint& point, FastStaTransition transition) -> void
 {
-  return lhs.clock == rhs.clock && lhs.launch_clock_transition == rhs.launch_clock_transition;
+  (void) context;
+  point.launch_data_transition = transition;
 }
 
-auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
-                            double requirement_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas) -> RelationTiming
+auto FastStaEvents::sameTag(const FastStaTimingPoint& lhs, const FastStaTimingPoint& rhs) -> bool
+{
+  return lhs.clock_name == rhs.clock_name && lhs.launch_clock_transition == rhs.launch_clock_transition;
+}
+
+auto FastStaEvents::relation(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition, const FastStaTimingPoint& data,
+                             const FastStaTimingPoint& capture, double requirement_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas)
+    -> std::optional<FastStaTimingRelationFact>
 {
   const auto setup = check.kind == FastStaTimingCheckKind::kSetup;
-  const auto launch_period = FastStaConstraints::period(context, data.clockName());
-  const auto capture_period = FastStaConstraints::period(context, capture.clockName());
-  const auto launch_phase = FastStaConstraints::phase(context, data.clockName(), data.launch_clock_transition);
-  const auto capture_phase = FastStaConstraints::phase(context, capture.clockName(), capture.launch_clock_transition);
+  const auto launch_period = FastStaConstraints::period(context, data.clock_name);
+  const auto capture_period = FastStaConstraints::period(context, capture.clock_name);
+  const auto launch_phase = FastStaConstraints::phase(context, data.clock_name, data.launch_clock_transition);
+  const auto capture_phase = FastStaConstraints::phase(context, capture.clock_name, capture.launch_clock_transition);
   const auto lattice = periodLattice(launch_period, capture_period);
   auto separation = std::fmod(capture_phase - launch_phase, lattice);
   if (separation <= 16.0 * std::numeric_limits<double>::epsilon() * lattice) {
@@ -101,16 +107,8 @@ auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCh
   }
   auto arrival = data.arrival_ns + launch_event - launch_phase;
   auto required = launch_event + separation + capture.arrival_ns + delta(clock_deltas, check.clock_node_id) + (setup ? -requirement_ns : requirement_ns);
-  return {arrival, required, setup ? required - arrival : arrival - required,
-          (setup ? 1.0 : -1.0) * (data.launch_clock_arrival_ns - capture.arrival_ns - delta(clock_deltas, check.clock_node_id))};
-}
-
-auto FastStaEvents::relationIdentity(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition,
-                                     const FastStaTimingPoint& data, const FastStaTimingPoint& capture) -> std::string
-{
-  const bool setup = check.kind == FastStaTimingCheckKind::kSetup;
-  const auto& launch_name = context.nodes.at(data.launch_node_id).name();
-  const auto& endpoint_name = context.nodes.at(check.data_node_id).name();
+  const auto& launch_name = context.nodes.at(data.launch_node_id).name;
+  const auto& endpoint_name = context.nodes.at(check.data_node_id).name;
   const auto edge_name = [](FastStaTransition edge) -> const char* { return edge == FastStaTransition::kRise ? "rise" : "fall"; };
   auto identity = data.clock_name + "|" + capture.clock_name + "|" + launch_name + "|" + endpoint_name + "|" + (check.clock_gating ? "gating_" : "")
                   + (setup ? "setup" : "hold") + "|" + edge_name(transition) + "|" + edge_name(data.launch_clock_transition) + "|"

@@ -3,8 +3,6 @@
 
 #include "EMIRInterfaceEccdb.h"
 
-#include "EMIRInterface.hpp"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,14 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "DataManager.hpp"
-#include "Database.hpp"
-#include "Logger.hpp"
-#include "PowerNet.hpp"
-#include "PowerNetType.hpp"
-#include "PowerPin.hpp"
-#include "PowerVia.hpp"
-#include "PowerWireSegment.hpp"
 #include "common/Polygon.h"
 #include "adapters/common/PolygonRectDecomposer.h"
 #include "service/context/DatabaseContext.h"
@@ -32,20 +22,19 @@
 #include "storage/design/DesignStore.h"
 #include "storage/library/LibraryStore.h"
 #include "storage/tech/TechStore.h"
-#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
 namespace iemir {
 namespace {
 
-[[nodiscard]] PowerNetType toPowerNetType(const eccdb::DesignSignalUse use)
+[[nodiscard]] std::optional<NetType> toNetType(const eccdb::DesignSignalUse use)
 {
   if (use == eccdb::DesignSignalUse::kPower) {
-    return PowerNetType::kPower;
+    return NetType::kPower;
   }
   if (use == eccdb::DesignSignalUse::kGround) {
-    return PowerNetType::kGround;
+    return NetType::kGround;
   }
-  return PowerNetType::kNone;
+  return std::nullopt;
 }
 
 [[nodiscard]] int32_t layerIndex(const eccdb::TechLayerId layer)
@@ -53,28 +42,21 @@ namespace {
   return static_cast<int32_t>(layer.packed());
 }
 
-void appendSegment(PowerNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::TechRoutingLayerId layer,
+void appendSegment(PhysicalNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::TechRoutingLayerId layer,
                    const eccdb::Point begin, const eccdb::Point end, const int32_t width)
 {
   if (begin.x != end.x && begin.y != end.y) {
-    EMIRLOG.warn(Loc::current(), "Native EMIR skips non-Manhattan power segment on layer ", physical.layerInfo(eccdb::TechLayerId{layer.entity()}).name,
-                 ".");
-    return;
+    throw std::invalid_argument("Native EMIR requires Manhattan power segments on " + power_net.name);
   }
-  const auto& routing = physical.routingLayer(layer);
-  PowerWireSegment target;
-  target.set_layer_idx(layerIndex(eccdb::TechLayerId{layer.entity()}));
-  target.set_layer_name(physical.layerInfo(eccdb::TechLayerId{layer.entity()}).name);
-  target.set_first_x(begin.x);
-  target.set_first_y(begin.y);
-  target.set_second_x(end.x);
-  target.set_second_y(end.y);
-  target.set_width(width > 0 ? width : routing.width);
-  target.set_resistance_per_square(routing.resistance);
-  power_net.get_wire_segment_list().push_back(std::move(target));
+  const auto id = eccdb::TechLayerId{layer.entity()};
+  power_net.wires.push_back({.layer_id = layerIndex(id),
+                             .layer_name = physical.layerInfo(id).name,
+                             .start = {begin.x, begin.y},
+                             .end = {end.x, end.y},
+                             .width = width > 0 ? width : physical.routingLayer(layer).width});
 }
 
-void appendRectangle(PowerNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::TechRoutingLayerId layer,
+void appendRectangle(PhysicalNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::TechRoutingLayerId layer,
                      const eccdb::Rect rectangle)
 {
   // Each EMIR edge stores both its length and width in signed DBU.
@@ -90,7 +72,7 @@ void appendRectangle(PowerNet& power_net, const eccdb::PhysicalDesignService& ph
   }
 }
 
-void appendPolygon(PowerNet& power_net, const eccdb::PhysicalDesignService& physical,
+void appendPolygon(PhysicalNet& power_net, const eccdb::PhysicalDesignService& physical,
                    const eccdb::TechRoutingLayerId layer, std::span<const eccdb::Point> source)
 {
   const auto points = eccdb::openPolygonPoints(source);
@@ -98,7 +80,7 @@ void appendPolygon(PowerNet& power_net, const eccdb::PhysicalDesignService& phys
     const auto begin = points[index];
     const auto end = points[(index + 1) % points.size()];
     if (begin.x != end.x && begin.y != end.y) {
-      throw std::invalid_argument("Native EMIR requires Manhattan special-net polygons on " + power_net.get_net_name());
+      throw std::invalid_argument("Native EMIR requires Manhattan special-net polygons on " + power_net.name);
     }
   }
   // A staircase cover would change conductor area and resistance. Only exact
@@ -128,88 +110,20 @@ void includeBounds(std::optional<eccdb::Rect>& bounds, const eccdb::Rect rectang
   bounds->ur_y = std::max(bounds->ur_y, rectangle.ur_y);
 }
 
-[[nodiscard]] double viaResistance(const eccdb::PhysicalDesignService& physical, const eccdb::PhysicalViaPlacement& placement,
-                                   const ViaData& data)
-{
-  const auto generatedRuleResistance = [&](const eccdb::TechViaRuleGenerateId rule) {
-    if (!rule || data.cut_count <= 0) {
-      return 0.0;
-    }
-    const auto resistance = physical.tech().viaRuleGenerateStorage().cutLayer(rule).resistance_per_cut;
-    return resistance > 0.0 ? resistance / data.cut_count : 0.0;
-  };
-
-  bool generated = false;
-  if (placement.tech_via) {
-    const auto& storage = physical.tech().viaMasterStorage();
-    const auto& via = storage.viaMaster(placement.tech_via);
-    if (via.resistance > 0.0) {
-      return via.resistance;
-    }
-    if (storage.hasGeneratedViaMaster(placement.tech_via)) {
-      generated = true;
-      if (const auto resistance = generatedRuleResistance(storage.generatedViaMaster(placement.tech_via).via_rule_generate); resistance > 0.0) {
-        return resistance;
-      }
-    }
-  }
-  if (placement.design_via) {
-    const auto& via = physical.design().routingStorage().via(placement.design_via);
-    if ((via.flags & eccdb::DesignViaFlag::kGenerated) != 0u) {
-      generated = true;
-      if (const auto resistance = generatedRuleResistance(via.generated.via_rule); resistance > 0.0) {
-        return resistance;
-      }
-    }
-  }
-
-  // DEF generated VIAs often inherit a VIARULE without a resistance field.
-  // Match the main iDB fallback: use an unambiguous fixed DEFAULT one-cut
-  // technology VIA on the same layer triplet. No synthetic resistance is made.
-  if (generated && data.cut_layer && data.cut_count > 0) {
-    const auto layers = physical.routingViaLayers(placement.tech_via, placement.design_via);
-    const auto& technology = physical.tech();
-    const auto& storage = technology.viaMasterStorage();
-    double resistance_per_cut = 0.0;
-    bool ambiguous = false;
-    physical.forEachTechVia([&](const eccdb::TechViaMasterId candidate_id, const eccdb::TechViaMaster& candidate,
-                                const eccdb::TechViaGeometry& geometry) {
-      if (ambiguous || !storage.hasFixedViaMaster(candidate_id) || (candidate.flags & eccdb::TechViaMasterFlag::kDefault) == 0u
-          || candidate.resistance <= 0.0 || geometry.cut_layer.entity() != data.cut_layer->entity()
-          || geometry.cut_geometry.rects.size() + geometry.cut_geometry.polygons.size() != 1u) {
-        return;
-      }
-      const auto candidate_layers = physical.routingViaLayers(candidate_id, {});
-      if (candidate_layers.bottom.entity() != layers.bottom.entity() || candidate_layers.top.entity() != layers.top.entity()) {
-        return;
-      }
-      if (resistance_per_cut == 0.0) {
-        resistance_per_cut = candidate.resistance;
-      } else if (std::abs(resistance_per_cut - candidate.resistance) > EMIR_ERROR) {
-        ambiguous = true;
-      }
-    });
-    if (!ambiguous && resistance_per_cut > 0.0) {
-      return resistance_per_cut / data.cut_count;
-    }
-  }
-  return 0.0;
-}
-
-void appendVia(PowerNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::PhysicalViaPlacement& placement)
+void appendVia(PhysicalNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::PhysicalViaPlacement& placement)
 {
   const auto layers = physical.routingViaLayers(placement.tech_via, placement.design_via);
   const auto bottom_layer = eccdb::TechLayerId{layers.bottom.entity()};
   const auto top_layer = eccdb::TechLayerId{layers.top.entity()};
   ViaData data;
-  PowerVia target;
-  target.set_via_name(std::string{physical.viaName(placement.tech_via, placement.design_via)});
-  target.set_bottom_layer_name(physical.layerInfo(bottom_layer).name);
-  target.set_top_layer_name(physical.layerInfo(top_layer).name);
-  target.set_bottom_layer_idx(layerIndex(bottom_layer));
-  target.set_top_layer_idx(layerIndex(top_layer));
-  target.set_x(placement.origin.x);
-  target.set_y(placement.origin.y);
+  PhysicalVia target;
+  target.name = std::string{physical.viaName(placement.tech_via, placement.design_via)};
+  target.bottom_layer_name = physical.layerInfo(bottom_layer).name;
+  target.top_layer_name = physical.layerInfo(top_layer).name;
+  target.bottom_layer_id = layerIndex(bottom_layer);
+  target.top_layer_id = layerIndex(top_layer);
+  target.location.x = placement.origin.x;
+  target.location.y = placement.origin.y;
   const int32_t dbu_per_micron = physical.databaseUnitsPerMicron();
   const auto append_cut = [&](const eccdb::TechLayerId layer, const eccdb::Rect bounds, double area_dbu2) {
     data.cut_layer = layer;
@@ -241,21 +155,20 @@ void appendVia(PowerNet& power_net, const eccdb::PhysicalDesignService& physical
     physical.forEachDesignViaGeometry(placement.design_via, placement.origin, placement.orientation, visitor);
   }
   if (data.cut_layer) {
-    target.set_cut_layer_name(physical.layerInfo(*data.cut_layer).name);
+    target.cut_layer_name = physical.layerInfo(*data.cut_layer).name;
   }
-  target.set_cut_num(data.cut_count);
+  target.cut_count = data.cut_count;
   if (data.cut_bounds) {
-    target.set_cut_low_x(data.cut_bounds->ll_x - placement.origin.x);
-    target.set_cut_low_y(data.cut_bounds->ll_y - placement.origin.y);
-    target.set_cut_high_x(data.cut_bounds->ur_x - placement.origin.x);
-    target.set_cut_high_y(data.cut_bounds->ur_y - placement.origin.y);
+    target.cut_box.low_x = data.cut_bounds->ll_x - placement.origin.x;
+    target.cut_box.low_y = data.cut_bounds->ll_y - placement.origin.y;
+    target.cut_box.high_x = data.cut_bounds->ur_x - placement.origin.x;
+    target.cut_box.high_y = data.cut_bounds->ur_y - placement.origin.y;
   }
-  target.set_cut_area_um2(data.cut_area_um2);
-  target.set_resistance(viaResistance(physical, placement, data));
-  power_net.get_via_list().push_back(std::move(target));
+  target.cut_area_um2 = data.cut_area_um2;
+  power_net.vias.push_back(std::move(target));
 }
 
-void appendRouteShape(PowerNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::DesignRouteShape& shape,
+void appendRouteShape(PhysicalNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::DesignRouteShape& shape,
                       const eccdb::DesignRouteShapeAttributes* attributes)
 {
   std::visit(
@@ -275,36 +188,16 @@ void appendRouteShape(PowerNet& power_net, const eccdb::PhysicalDesignService& p
       shape.geometry);
 }
 
-void appendPin(PowerNet& power_net, const uint64_t instance_id, const eccdb::DesignInstance& instance,
-               const eccdb::LibraryMasterTerm& term, const eccdb::PhysicalLayerRect& rectangle)
+void appendPin(PhysicalNet& net, uint64_t instance_id, const std::string& name, const eccdb::PhysicalLayerRect& rectangle, bool source)
 {
-  PowerPin target;
-  target.set_instance_id(instance_id);
-  target.set_pin_name(instance.name + ":" + term.name);
-  target.set_layer_idx(layerIndex(rectangle.layer));
-  target.set_x((int64_t{rectangle.rectangle.ll_x} + rectangle.rectangle.ur_x) / 2);
-  target.set_y((int64_t{rectangle.rectangle.ll_y} + rectangle.rectangle.ur_y) / 2);
-  target.set_low_x(rectangle.rectangle.ll_x);
-  target.set_low_y(rectangle.rectangle.ll_y);
-  target.set_high_x(rectangle.rectangle.ur_x);
-  target.set_high_y(rectangle.rectangle.ur_y);
-  target.set_is_source(false);
-  power_net.get_pin_list().push_back(std::move(target));
-}
-
-void appendIoPin(PowerNet& power_net, const eccdb::DesignBlockTerm& pin, const eccdb::PhysicalLayerRect& rectangle)
-{
-  PowerPin target;
-  target.set_pin_name(pin.name);
-  target.set_layer_idx(layerIndex(rectangle.layer));
-  target.set_x((int64_t{rectangle.rectangle.ll_x} + rectangle.rectangle.ur_x) / 2);
-  target.set_y((int64_t{rectangle.rectangle.ll_y} + rectangle.rectangle.ur_y) / 2);
-  target.set_low_x(rectangle.rectangle.ll_x);
-  target.set_low_y(rectangle.rectangle.ll_y);
-  target.set_high_x(rectangle.rectangle.ur_x);
-  target.set_high_y(rectangle.rectangle.ur_y);
-  target.set_is_source(true);
-  power_net.get_pin_list().push_back(std::move(target));
+  const auto& box = rectangle.rectangle;
+  net.pin_shapes.push_back({.instance_id = instance_id,
+                            .pin_name = name,
+                            .layer_id = layerIndex(rectangle.layer),
+                            .center = {static_cast<int32_t>((int64_t{box.ll_x} + box.ur_x) / 2),
+                                       static_cast<int32_t>((int64_t{box.ll_y} + box.ur_y) / 2)},
+                            .box = {box.ll_x, box.ll_y, box.ur_x, box.ur_y},
+                            .is_source = source});
 }
 
 [[nodiscard]] eccdb::Rect placedBounds(const eccdb::PhysicalDesignService& physical, const eccdb::DesignInstanceId instance,
@@ -370,40 +263,37 @@ void addViaPinLayerBoxes(std::vector<PinLayerBox>& boxes, const eccdb::PhysicalD
 
 }  // namespace
 
-static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
+static Design projectDesign(eccdb::DatabaseContext& context, bool include_top_def_sources)
 {
   if (context.technology() == nullptr || context.library() == nullptr) {
-    EMIRLOG.error(Loc::current(), "Native iEMIR requires EccDB Design, Tech, and Library stores.");
-    return;
+    throw std::invalid_argument("Native iEMIR requires EccDB Design, Tech, and Library stores.");
   }
 
   const eccdb::PhysicalDesignService physical{context};
   const auto& design = context.design();
   const auto& netlist = design.netlistStorage();
-  auto& database = EMIRDM.getDatabase();
-  database.get_instance_id_set().clear();
-  database.get_instance_name_to_id_map().clear();
-  database.get_power_net_map().clear();
-  database.get_instance_power_map().clear();
-  database.get_power_graph_map().clear();
+  Design database;
   if (physical.hasDesignInfo()) {
-    database.set_design_name(design.globalStorage().info().name);
-    database.set_micron_dbu(physical.databaseUnitsPerMicron());
+    database.name = design.globalStorage().info().name;
+    database.micron_dbu = physical.databaseUnitsPerMicron();
   }
+  physical.forEachRoutingLayer([&](auto id, auto, auto, const auto& info, const auto&) {
+    database.layer_names.emplace(layerIndex(eccdb::TechLayerId{id.entity()}), info.name);
+  });
   netlist.forEachInstance([&](const auto id, const auto& instance, const auto) {
     const auto instance_id = static_cast<uint64_t>(id.packed());
-    database.get_instance_id_set().insert(instance_id);
-    database.get_instance_name_to_id_map()[instance.name] = instance_id;
+    database.instance_name_to_id.emplace(instance.name, instance_id);
+    database.instance_id_to_name.emplace(instance_id, instance.name);
   });
 
   physical.forEachSpecialNet([&](const auto net_id, const auto& net) {
-    const auto type = toPowerNetType(net.use);
-    if (type == PowerNetType::kNone) {
+    const auto type = toNetType(net.use);
+    if (!type) {
       return;
     }
-    PowerNet target;
-    target.set_net_name(net.name);
-    target.set_type(type);
+    PhysicalNet target;
+    target.name = net.name;
+    target.type = *type;
     physical.design().routingStorage().forEachNetWireShape(net_id, [&](const auto, const auto&, const auto, const auto& shape, const auto* attributes) {
       appendRouteShape(target, physical, shape, attributes);
     });
@@ -420,9 +310,9 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
          }});
     physical.forEachNetPin(
         net_id,
-        {.instance_pin = [&](const auto pin_id, const auto& instance_pin, const auto& instance, const auto& term) {
+        {.instance_pin = [&](const auto pin_id, const auto& instance_pin, const auto&, const auto& term) {
            const auto instance_id = static_cast<uint64_t>(instance_pin.instance.packed());
-           bool& has_geometry = target.get_pin_has_geometry()[{instance_id, term.name}];
+           bool& has_geometry = target.pin_has_geometry[{instance_id, term.name}];
            if (!physical.isPlaced(instance_pin.instance)) {
              has_geometry = true;
              return;
@@ -443,8 +333,8 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
                  includeBounds(bounds, placedBounds(physical, instance_pin.instance, polygon.bounds()));
                }
                if (bounds) {
-                 appendPin(target, instance_id, instance, term,
-                           eccdb::PhysicalLayerRect{.layer = clause.layer, .rectangle = *bounds});
+                 appendPin(target, instance_id, term.name,
+                           eccdb::PhysicalLayerRect{.layer = clause.layer, .rectangle = *bounds}, false);
                }
              }
              physical.forEachPlacedInstanceMasterPinGeometry(
@@ -454,14 +344,14 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
                    addViaPinLayerBoxes(boxes, physical, via);
                    has_geometry |= !boxes.empty();
                    for (const auto& box : boxes) {
-                     appendPin(target, instance_id, instance, term,
-                               eccdb::PhysicalLayerRect{.layer = box.layer, .rectangle = box.bounds});
+                     appendPin(target, instance_id, term.name,
+                               eccdb::PhysicalLayerRect{.layer = box.layer, .rectangle = box.bounds}, false);
                    }
                  }});
            }
          },
          .io_pin = [&](const auto pin_id, const auto& pin) {
-           if (!EMIRDM.getConfig().add_ploc_from_top_def) {
+           if (!include_top_def_sources) {
              return;
            }
            for (const auto block_pin : physical.blockPins(pin_id)) {
@@ -476,28 +366,24 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
                   },
                   .via = [&](const eccdb::PhysicalViaPlacement& via) { addViaPinLayerBoxes(boxes, physical, via); }});
              for (const auto& box : boxes) {
-               appendIoPin(target, pin, eccdb::PhysicalLayerRect{.layer = box.layer, .rectangle = box.bounds});
+               appendPin(target, 0, pin.name, eccdb::PhysicalLayerRect{.layer = box.layer, .rectangle = box.bounds}, true);
              }
            }
          }});
-    if (!target.get_wire_segment_list().empty() || !target.get_via_list().empty() || !target.get_pin_list().empty()) {
-      database.get_power_net_map()[target.get_net_name()] = std::move(target);
+    if (!target.wires.empty() || !target.vias.empty() || !target.pin_shapes.empty() || !target.pin_has_geometry.empty()) {
+      database.nets.push_back(std::move(target));
     }
   });
-  EMIRLOG.info(Loc::current(), "Wrapped native EccDB power nets: ", database.get_power_net_map().size(), ".");
+  return database;
 }
 
 }  // namespace iemir
 
 namespace eccdb::adapters {
 
-void bindEmirSource(iemir::EMIRInterface& interface, DatabaseContext* context)
+iemir::Design extractEmirDesign(DatabaseContext& context, bool include_top_def_sources)
 {
-  if (context == nullptr) {
-    interface.setDatabaseWrapper({});
-    return;
-  }
-  interface.setDatabaseWrapper([context] { iemir::populateEmirDatabaseFromEccdb(*context); });
+  return iemir::projectDesign(context, include_top_def_sources);
 }
 
 }  // namespace eccdb::adapters

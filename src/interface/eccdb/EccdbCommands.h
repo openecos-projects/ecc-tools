@@ -29,9 +29,11 @@ namespace ecc::scripting {
 // spef_file and vcd_file. LVS imports reference_verilog (and optional
 // top_module) into a separate logical design sharing the loaded library.
 // CTS and STA can return a native clock tree when capture_clock_tree is set.
+// PW returns the actual dataset path, which may be uniquified on reruns.
 void runTool(eccdb::DatabaseContext& context, const std::string& tool,
              const std::filesystem::path& config, const std::string& options_json,
-             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree = nullptr);
+             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree = nullptr,
+             std::filesystem::path* out_power_dataset = nullptr);
 
 void runTool(eccdb::Database& database, const std::string& tool,
              const std::filesystem::path& config = {}, const std::string& options_json = "{}");

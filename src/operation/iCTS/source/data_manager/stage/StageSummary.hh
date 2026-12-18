@@ -73,17 +73,6 @@ struct SynthesisTraceSummary
   std::vector<SynthesisTraceStatusRecord> domain_status;
 };
 
-struct ClockElectricalViolations
-{
-  std::size_t cap = 0U;
-  std::size_t slew = 0U;
-  std::size_t fanout = 0U;
-  // Full-track violations are already included in the capacitance count.
-  std::size_t full_track = 0U;
-
-  [[nodiscard]] auto total() const -> std::size_t { return cap + slew + fanout; }
-};
-
 struct ClockTimingSummary
 {
   std::string clock;
@@ -111,8 +100,6 @@ struct OptimizationSummary
   std::string status = "no_op";
   std::string reason = "n/a";
   std::vector<ClockTimingSummary> clock_timing;
-  ClockElectricalViolations electrical_violations;
-  std::optional<ClockElectricalViolations> committed_electrical_violations;
 };
 
 struct InstantiationSummary

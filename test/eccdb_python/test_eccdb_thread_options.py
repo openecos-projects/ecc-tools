@@ -81,6 +81,46 @@ def test_run_fp_with_thread_override(lefs, tmp_path, openmp, include_thread_numb
     assert db.floorplan.core_bounds is not None
 
 
+def test_macro_only_places_movable_block_and_preserves_fixed_block(lefs, tmp_path, openmp):
+    cells = tmp_path / "macros.lef"
+    cells.write_text(lefs[1].read_text().replace("CLASS CORE", "CLASS BLOCK"))
+    rows = "\n".join(
+        f"ROW c{i} CORE 2000 {2000 + i * 1000} N DO 100 BY 1 STEP 1000 0 ;" for i in range(100)
+    )
+    design = tmp_path / "macros.def"
+    design.write_text(f"""VERSION 5.8 ;
+DESIGN macro ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 105000 105000 ) ;
+{rows}
+COMPONENTS 2 ;
+- U0 BUF + UNPLACED ;
+- U1 BUF + FIXED ( 40000 40000 ) N ;
+END COMPONENTS
+NETS 1 ;
+- n ( U0 Y ) ( U1 A ) ;
+END NETS
+END DESIGN
+""")
+    db = eccdb.Database.open_lef_def([lefs[0], cells], design)
+    settings = json.loads((GCD_CONFIG / "floorplan_ecc.json").read_text())
+    settings["macro_placer"].update(file_path="", adaptive_halo_spacing=True)
+    settings["die_builder"].update(mode="die_size", site_name="CORE")
+    settings["io_placer"]["io_layer_list"] = ["M1"]
+    config = tmp_path / "fp.json"
+    config.write_text(json.dumps(settings))
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        db.run_fp(config, options={"simple": True, "macro_only": True})
+    db.run_fp(config, options={"macro_only": True, "thread_number": 2})
+    assert openmp.omp_get_max_threads() == 2
+    assert db.netlist.find_instance("U0")["status"] == eccdb.PlacementStatus.FIXED
+    fixed = db.netlist.find_instance("U1")
+    assert fixed["status"] == eccdb.PlacementStatus.FIXED
+    assert (fixed["origin"].x, fixed["origin"].y) == (40000, 40000)
+    assert db.netlist.instance_count() == 2
+
+
 @pytest.mark.parametrize(
     "options",
     [

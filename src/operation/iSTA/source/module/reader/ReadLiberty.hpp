@@ -17,8 +17,6 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,10 +30,6 @@ class LibTable;
 }  // namespace idb
 
 struct LibertyExpr;
-
-namespace idm {
-class RawLibertyGeneration;
-}
 
 namespace ista {
 class LogicExpression;

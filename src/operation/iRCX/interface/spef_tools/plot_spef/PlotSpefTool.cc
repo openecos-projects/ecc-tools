@@ -132,7 +132,7 @@ auto PlotSpefTool::run(plot_spef::Config config) -> bool
     RCXLOG.warn(Loc::current(), "plot_spef failed: read external SPEF failed: ", config.spef_file);
     return false;
   }
-  reader.expandName();
+  reader.expandName(spef::NameExpansion::kPreserveStructure);
 
   const spef::Exchange* exchange = reader.getSpefFile();
   if (exchange == nullptr) {

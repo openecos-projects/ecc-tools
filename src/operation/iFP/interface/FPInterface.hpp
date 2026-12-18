@@ -73,8 +73,8 @@ class FPInterface
 #if 1  // iFP
   void initFP(std::map<std::string, std::any> config_map);
   void runSimpleFP();
-  void runMacroPlacement();
   void runFP();
+  void runMacroPlacement();
   void destroyFP();
   // Drops the private iFP work model after a failed stage.  Unlike destroyFP,
   // this deliberately does not submit partially computed data to a database.

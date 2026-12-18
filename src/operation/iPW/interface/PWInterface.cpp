@@ -66,6 +66,8 @@ void PWInterface::setDatabaseWrapper(std::function<void(const NativePowerInputs&
 
 void PWInterface::setPowerInputs(NativePowerInputs inputs)
 {
+  _trace_begin_ns = inputs.vcd_reader ? inputs.vcd_reader->get_begin_time_ns() : 0.0;
+  _trace_end_ns = inputs.vcd_reader ? inputs.vcd_reader->get_end_time_ns() : 0.0;
   _native_power_inputs = std::move(inputs);
 }
 
@@ -129,7 +131,7 @@ ecc::PowerDataset PWInterface::runPW(ecc::PowerMode mode, std::optional<double> 
     if (!window_ns || !std::isfinite(*window_ns) || *window_ns <= 0.0) {
       throw std::invalid_argument("Windowed power analysis requires a finite positive window_ns");
     }
-    if (dmInst->get_config().get_vcd_path().empty()) {
+    if (_native_power_inputs.vcd_path.empty()) {
       throw std::invalid_argument("Windowed power analysis requires VCD input");
     }
   }
@@ -164,17 +166,16 @@ ecc::PowerDataset PWInterface::runPW(ecc::PowerMode mode, std::optional<double> 
     PowerPropagator::initInst();
     PowerAnalyzer::initInst();
     PeakPowerEngine::initInst();
-    PWPE.run(dmInst->get_config().get_vcd_path(), *window_ns, writer);
+    PWPE.run(_native_power_inputs.vcd_path, *window_ns, writer);
   } else {
     runAveragedPower();
   }
   PowerReporter::initInst();
   PWPR.report();
-  const auto* trace = dmInst->get_vcd_reader();
   const auto dataset
       = mode == ecc::PowerMode::kWindowed
             ? writer.publishWindows(PWDM.getDatabase().get_peak_power_summary().get_window_list().size())
-            : writer.publishAverage(trace ? trace->get_begin_time_ns() : 0.0, trace ? trace->get_end_time_ns() : 0.0);
+            : writer.publishAverage(_trace_begin_ns, _trace_end_ns);
   PWLOG.info(Loc::current(), "Power dataset written to ", dataset.path.string(), monitor.getStatsInfo());
   return dataset;
 }
@@ -186,8 +187,6 @@ void PWInterface::runAveragedPower()
     peaks.reset();
   }
 
-  // vcd_init can replace the trace between two calls to run_pw.
-  wrapVcdActivity();
   SignalPropagator::initInst();
   PWSP.propagate();
   SignalPropagator::destroyInst();
@@ -196,27 +195,6 @@ void PWInterface::runAveragedPower()
   PWPP.propagate();
   PowerAnalyzer::initInst();
   PWPA.analyze();
-  PowerAnalyzer::destroyInst();
-
-  PowerReporter::initInst();
-  PWPR.report();
-  PowerReporter::destroyInst();
-}
-
-void PWInterface::runPeakPower()
-{
-  PowerPropagator::initInst();
-  PowerAnalyzer::initInst();
-  PeakPowerEngine::initInst();
-  PWPE.run(_native_power_inputs.vcd_path);
-  PeakPowerEngine::destroyInst();
-
-  PowerReporter::initInst();
-  PWPR.report();
-  PowerReporter::destroyInst();
-
-  PowerAnalyzer::destroyInst();
-  PowerPropagator::destroyInst();
 }
 
 void PWInterface::destroyPW()

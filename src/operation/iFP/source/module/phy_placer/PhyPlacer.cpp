@@ -119,10 +119,7 @@ void PhyPlacer::placePhyCell(PPModel& pp_model)
   if (config.tap_distance_micron <= 0.0 || config.boundary_tap_rule_micron <= 0.0 || config.tapcell_name.empty() || config.left_endcap_name.empty()
       || config.right_endcap_name.empty() || config.top_endcap_name_list.empty() || config.bottom_endcap_name_list.empty()
       || config.top_boundary_tap_name_list.empty() || config.bottom_boundary_tap_name_list.empty()) {
-    if (!config.tapcell_name.empty() || !config.left_endcap_name.empty() || !config.right_endcap_name.empty()
-        || !config.top_endcap_name_list.empty() || !config.bottom_endcap_name_list.empty()) {
-      FPLOG.error(Loc::current(), "Incomplete physical-cell configuration: provide tap, side, edge and boundary-tap rules together.");
-    }
+    FPLOG.error(Loc::current(), "Incomplete physical-cell configuration: provide tap, side, edge and boundary-tap rules together.");
     return;
   }
 

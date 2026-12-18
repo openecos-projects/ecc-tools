@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 add_executable(iemir_ir_em_test ${IEMIR_TEST}/iemir_ir_em_test.cpp)
-target_link_libraries(iemir_ir_em_test PRIVATE iemir_core iemir_interface geometry_data)
+target_link_libraries(iemir_ir_em_test PRIVATE iemir_core iemir_interface ecc_replay_capture)
 target_include_directories(iemir_ir_em_test PRIVATE ${IEMIR_SOURCE}/report)
 add_test(NAME iemir_ir_em_test COMMAND iemir_ir_em_test)
 
@@ -15,21 +15,27 @@ target_include_directories(iemir_power_source_test PRIVATE ${IEMIR_SOURCE}/repor
 add_test(NAME iemir_power_source_test COMMAND iemir_power_source_test)
 
 add_executable(iemir_ir_solver_test ${IEMIR_TEST}/ir_linear_solver_test.cpp)
-target_link_libraries(iemir_ir_solver_test PRIVATE iemir_ir_solver)
+target_link_libraries(iemir_ir_solver_test PRIVATE iemir_core)
 add_test(NAME iemir_ir_solver_test COMMAND iemir_ir_solver_test)
 
 add_executable(iemir_ir_analytic_golden_test ${IEMIR_TEST}/ir_analytic_golden_test.cpp)
-target_link_libraries(iemir_ir_analytic_golden_test PRIVATE iemir_ir_solver)
+target_link_libraries(iemir_ir_analytic_golden_test PRIVATE iemir_core)
 add_test(NAME iemir_ir_analytic_golden_test COMMAND iemir_ir_analytic_golden_test)
 
 add_executable(iemir_ir_solver_benchmark ${IEMIR_TEST}/ir_solver_benchmark.cpp)
-target_link_libraries(iemir_ir_solver_benchmark PRIVATE iemir_ir_solver)
-
+target_link_libraries(iemir_ir_solver_benchmark PRIVATE iemir_core)
 
 add_executable(iemir_supply_current_test ${IEMIR_TEST}/supply_current_test.cpp)
-target_link_libraries(iemir_supply_current_test PRIVATE iemir_ir_analyzer iemir_graph_builder iemir_toolkit gtest)
+target_link_libraries(iemir_supply_current_test PRIVATE iemir_core iemir_interface gtest)
+target_include_directories(iemir_supply_current_test PRIVATE ${IEMIR_SOURCE}/report)
 add_test(NAME iemir_supply_current_test COMMAND iemir_supply_current_test)
 
-add_executable(iemir_instance_power_test instance_power_test.cpp)
+add_executable(iemir_instance_power_test ${IEMIR_TEST}/instance_power_test.cpp)
 target_link_libraries(iemir_instance_power_test PRIVATE iemir_data_manager ecc_gzip)
 add_test(NAME iemir_instance_power_test COMMAND iemir_instance_power_test)
+
+if(BUILD_PYTHON)
+    add_test(NAME iemir_window_ir_command_test
+        COMMAND Python::Interpreter -B ${IEMIR_TEST}/window_ir_command_test.py $<TARGET_FILE_DIR:ecc_py>)
+    set_tests_properties(iemir_window_ir_command_test PROPERTIES TIMEOUT 60)
+endif()

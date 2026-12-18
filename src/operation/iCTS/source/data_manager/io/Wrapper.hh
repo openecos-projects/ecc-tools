@@ -29,7 +29,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -194,7 +193,6 @@ struct WrapperTimingNode
   bool clock_pin = false;
   bool input_cap_profile_available = false;
   bool slew_limit_from_master = false;
-  const idb::IdbPin* source_pin = nullptr;
 };
 
 struct WrapperTimingRcSegment
@@ -217,9 +215,6 @@ struct WrapperTimingNet
   int64_t total_wirelength_dbu = 0;
   std::vector<WrapperTimingRcSegment> rc_segments;
   bool physically_zero_length = false;
-  const idb::IdbNet* source_net = nullptr;
-  const idb::IdbPin* source_driver = nullptr;
-  std::vector<const idb::IdbPin*> source_loads;
 };
 
 struct WrapperTimingArc
@@ -233,8 +228,6 @@ struct WrapperTimingArc
   bool positive_unate = false;
   bool negative_unate = false;
   bool clock_gate_boundary = false;
-  const idb::IdbPin* source_input = nullptr;
-  const idb::IdbPin* source_output = nullptr;
 };
 
 enum class WrapperTimingTransition
@@ -252,8 +245,6 @@ struct WrapperTimingLaunch
   std::string clock_pin = "";
   std::string output_pin = "";
   WrapperTimingTransition clock_transition = WrapperTimingTransition::kRise;
-  const idb::IdbPin* source_clock = nullptr;
-  const idb::IdbPin* source_output = nullptr;
 };
 
 enum class WrapperTimingCheckKind
@@ -273,9 +264,6 @@ struct WrapperTimingCheck
   WrapperTimingCheckKind kind = WrapperTimingCheckKind::kSetup;
   WrapperTimingTransition clock_transition = WrapperTimingTransition::kRise;
   bool clock_gating = false;
-  bool asynchronous = false;
-  const idb::IdbPin* source_clock = nullptr;
-  const idb::IdbPin* source_data = nullptr;
 };
 
 enum class WrapperTimingGraphStatus
@@ -301,10 +289,6 @@ struct WrapperTimingGraph
   double graph_construction_runtime_s = 0.0;
   double logic_rc_construction_runtime_s = 0.0;
   std::string diagnostic = "";
-
-  std::size_t node_capacity_hint = 0U;
-  std::size_t net_capacity_hint = 0U;
-  std::size_t arc_capacity_hint = 0U;
 
   [[nodiscard]] auto complete() const -> bool { return status == WrapperTimingGraphStatus::kComplete; }
 };
@@ -382,7 +366,6 @@ class Wrapper
   auto is_design_ready() const -> bool;
   auto is_layout_ready() const -> bool;
   auto queryCellSupplyVoltage(const std::string& cell_master) const -> std::optional<double>;
-  auto prepareClockLiberty(const Config& config) -> std::shared_ptr<const idm::RawLibertyGeneration>;
   auto queryLibertyRevision() const -> std::uint64_t;
   auto queryWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
   auto queryWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;

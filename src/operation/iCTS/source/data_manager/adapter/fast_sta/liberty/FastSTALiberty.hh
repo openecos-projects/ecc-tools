@@ -24,7 +24,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -70,8 +69,7 @@ class FastStaLiberty
   static auto queryTimingCheck(Wrapper& wrapper, const std::string& cell_master, const std::string& clock_port, const std::string& data_port,
                                FastStaTimingCheckKind kind, FastStaTransition clock_transition, FastStaTransition data_transition, double clock_slew_ns,
                                double data_slew_ns, std::size_t& conditional_fallback_count, std::size_t& conditional_extrema_count,
-                               const FastStaCondition::PinValueLookup& case_lookup, bool asynchronous = false, bool require_characterized = false)
-      -> FastStaCheckValue;
+                               const FastStaCondition::PinValueLookup& case_lookup) -> FastStaCheckValue;
 };
 
 }  // namespace icts

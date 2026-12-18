@@ -24,7 +24,6 @@
 #include "PWInterface.hpp"
 #include "SupplyPower.hpp"
 #include "Utility.hpp"
-#include "idm.h"
 
 namespace {
 
@@ -126,7 +125,6 @@ TEST_F(SupplyPowerTest, LibertyRailsDriveVoltageAndPerRailLeakageExport)
 class PeakSupplyTest : public SupplyPowerTest
 {
  protected:
-  std::string previous_vcd_path;
 
   void SetUp() override
   {
@@ -172,8 +170,7 @@ class PeakSupplyTest : public SupplyPowerTest
     })");
     ipw::DelayCalculator::initInst();
     ipw::LogicExpression::invalidateThreadBddCache();
-    previous_vcd_path = dmInst->get_config().get_vcd_path();
-    dmInst->get_config().set_vcd_path((directory / "activity.vcd").string());
+    PWI.setPowerInputs({.vcd_path = (directory / "activity.vcd").string()});
     PWDM.getConfig().pr_temp_directory_path = directory.string() + "/";
     PWDM.getConfig().include_initial_x_transitions = false;
     auto& database = PWDM.getDatabase();
@@ -183,7 +180,7 @@ class PeakSupplyTest : public SupplyPowerTest
 
   void TearDown() override
   {
-    dmInst->get_config().set_vcd_path(previous_vcd_path);
+    PWI.setPowerInputs({});
     ipw::DelayCalculator::destroyInst();
     SupplyPowerTest::TearDown();
   }

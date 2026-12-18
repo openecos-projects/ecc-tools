@@ -280,8 +280,11 @@ std::string tokenToString(const char* text);
 std::string stripQuotes(std::string text);
 ConnectionDirection parseDirection(const char* text);
 ConnectionType parseConnectionType(const char* text);
-void expandAllNames(Exchange& exchange);
-std::string expandName(const Exchange& exchange, const std::string& name);
+// Timing binds decoded ECCDB names. Topology must distinguish escaped
+// delimiters from hierarchy, bus and pin boundaries during lookup.
+enum class NameExpansion { kDecoded, kPreserveStructure };
+void expandAllNames(Exchange& exchange, NameExpansion mode = NameExpansion::kDecoded);
+std::string expandName(const Exchange& exchange, const std::string& name, NameExpansion mode = NameExpansion::kDecoded);
 std::string removeEscapes(const std::string& name);
 
 Exchange* parseSpefFile(const char* spef_path);
@@ -299,7 +302,7 @@ class SpefReader
   Exchange* getSpefFile() { return spef_file_.get(); }
   const Exchange* getSpefFile() const { return spef_file_.get(); }
 
-  void expandName();
+  void expandName(NameExpansion mode = NameExpansion::kDecoded);
   std::string getSpefCapUnit() const;
   std::string getSpefResUnit() const;
 

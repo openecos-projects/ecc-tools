@@ -22,9 +22,7 @@
 #include "geometry/PhysicalDesignService.h"
 #include "liberty/Lib.hh"
 #include "library/LibraryStore.h"
-#include "salt/base/flute.h"
-#include "salt/base/net.h"
-#include "salt/base/tree.h"
+#include "RootedFlute.hh"
 
 namespace eccdb::adapter::icts {
 
@@ -281,7 +279,7 @@ auto buildNativeNetWireModel(const std::vector<NativeEndpoint>& endpoints, std::
   }
   const auto& horizontal = *authority.horizontal;
   const auto& vertical = *authority.vertical;
-  std::vector<std::pair<int32_t, int32_t>> locations;
+  std::vector<::icts::FluteCoordinate> locations;
   locations.reserve(load_indices.size() + 1U);
   locations.emplace_back(endpoints[driver_index].location.x, endpoints[driver_index].location.y);
   for (const auto index : load_indices) {
@@ -326,29 +324,9 @@ auto buildNativeNetWireModel(const std::vector<NativeEndpoint>& endpoints, std::
   if (locations.size() == 2U) {
     append_segment(locations[0].first, locations[0].second, locations[1].first, locations[1].second);
   } else if (locations.size() > 2U) {
-    std::vector<std::shared_ptr<salt::Pin>> pins;
-    pins.reserve(locations.size());
-    for (std::size_t index = 0U; index < locations.size(); ++index) {
-      pins.push_back(std::make_shared<salt::Pin>(locations[index].first, locations[index].second, static_cast<int>(index), 0.0));
-    }
-    salt::Net net;
-    net.init(0, result.net_name, pins);
-    salt::Tree tree;
-    salt::FluteBuilder builder;
-    builder.Run(net, tree);
-    tree.UpdateId();
-    if (tree.source == nullptr) {
+    if (!::icts::VisitRootedFluteEdges(locations, append_segment)) {
       return false;
     }
-    salt::TreeNode::preOrder(tree.source, [&](const std::shared_ptr<salt::TreeNode>& node) {
-      if (node == nullptr || node == tree.source || node->parent == nullptr) {
-        if (node != nullptr && node != tree.source && node->parent == nullptr) {
-          valid = false;
-        }
-        return;
-      }
-      append_segment(node->loc.x, node->loc.y, node->parent->loc.x, node->parent->loc.y);
-    });
   }
   if (!valid || horizontal_dbu > std::numeric_limits<int64_t>::max() - vertical_dbu) {
     return false;
