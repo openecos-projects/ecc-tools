@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 # Copyright (c) 2026 Peng Cheng Laboratory
 
+from pathlib import Path
+
 import pytest
 from ecc_py import eccdb
 
@@ -267,3 +269,56 @@ END DESIGN
     assert layout["macro_overlap_pairs"] == 1
     assert layout["macro_halo_conflicts"] == 1
     assert layout["std_cell_utilization"] is None
+
+
+def _evaluate_wirelength(tmp_path, points):
+    # BUF.A and BUF.Y are centered at (50, 500) and (950, 500) DBU.
+    # Shift the sinks to make the relative pin locations equal to points.
+    components = [
+        f"- n{i} BUF + PLACED ( {x + (900 if i else 0)} {y} ) N ;"
+        for i, (x, y) in enumerate(points)
+    ]
+    sinks = " ".join(f"( n{i} A )" for i in range(1, len(points)))
+    width = max(x for x, _ in points) + 2000
+    height = max(y for _, y in points) + 1000
+    rows = "\n".join(components)
+    definition = tmp_path / "placement.def"
+    definition.write_text(f"""VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( {width} {height} ) ;
+COMPONENTS {len(points) + 1} ;
+{rows}
+- pending BUF + UNPLACED ;
+END COMPONENTS
+NETS 2 ;
+- test ( n0 Y ) {sinks} ;
+- short ( n1 Y ) ( pending A ) ;
+END NETS
+END DESIGN
+""")
+    fixture = Path(__file__).resolve().parents[1] / "native" / "fixtures" / "ilvs-ecc-py"
+    db = eccdb.Database.open_lef_def([fixture / "tech.lef", fixture / "cells.lef"], definition)
+    return db.placement_eval()
+
+
+def test_steiner_length_uses_distinct_placed_pin_centers_in_dbu(tmp_path):
+    # A rectangular tree needs two short edges and one long edge.
+    points = [(0, 0), (2000, 0), (0, 1000), (2000, 1000), (0, 1000)]
+    assert _evaluate_wirelength(tmp_path, points)["Wirelength"] == {"HPWL": 3000, "FLUTE": 4000}
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_large_diagonal_net_has_bounded_recursion(tmp_path, descending):
+    # Removing just one endpoint per split used to exhaust an 8 MiB stack.
+    n = 4096
+    points = [(i * 1000, (n - 1 - i if descending else i) * 1000) for i in range(n)]
+    length = 2000 * (n - 1)
+    assert _evaluate_wirelength(tmp_path, points)["Wirelength"] == {"HPWL": length, "FLUTE": length}
+
+
+def test_unsupported_tree_span_does_not_publish_a_partial_flute_total(tmp_path):
+    side = 1_100_000_000
+    report = _evaluate_wirelength(tmp_path, [(0, 0), (side, 0), (0, side), (side, side)])
+    assert report["Wirelength"] == {"HPWL": 2 * side}
+    assert "limits" in report["flute_unavailable_reason"]

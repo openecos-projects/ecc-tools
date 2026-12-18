@@ -39,7 +39,7 @@ target_include_directories(py_eccdb PRIVATE
     ${PROJECT_SOURCE_DIR}/src/database/eccdb/io
     ${PROJECT_SOURCE_DIR}/src/database/eccdb/storage
 )
-target_link_libraries(py_eccdb PRIVATE ecc_replay_capture eccdb_binary_v3 eccdb_place_adapter eccdb_irt_adapter)
+target_link_libraries(py_eccdb PRIVATE ecc_replay_capture eccdb_binary_v3 eccdb_place_adapter eccdb_irt_adapter flute)
 
 if(ECCDB_BUILD_TESTS AND TARGET eccdb_lef_import AND TARGET eccdb_def_import)
     add_test(NAME eccdb_service_bindings_smoke

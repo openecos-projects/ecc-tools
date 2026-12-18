@@ -4,12 +4,15 @@
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
 #include <fstream>
+#include <vector>
 
 #include "adapters/common/PinCenter.h"
 #include "adapters/irt/NativeEarlyRoute.h"
@@ -20,6 +23,7 @@
 #include "bindings.h"
 #include "def/DefDesignExporter.h"
 #include "design/netlist/storage/DesignInstanceSpatialIndex.h"
+#include "flute3/flute.h"
 #include "gds/GdsDesignExporter.h"
 #include "geometry/PhysicalDesignService.h"
 #include "lef/AbstractLefExporter.h"
@@ -393,14 +397,21 @@ py::dict placementEval(Database& database)
   const auto& session = database.session();
   const auto freeze = session.design().freezeReads();
   const PhysicalDesignService physical(session.context());
+  const Flute::LutLease lut;
+  std::vector<std::pair<int32_t, int32_t>> pins;
+  std::vector<Flute::DTYPE> xs, ys;
+  std::string flute_error;
   int64_t hpwl = 0;
+  int64_t flute = 0;
   uint64_t placed = 0;
   uint64_t unplaced = 0;
   physical.forEachInstance([&](auto id, const auto&, auto) { physical.isPlaced(id) ? ++placed : ++unplaced; });
   physical.forEachRegularNet([&](auto id, const DesignNet& net) {
     if (net.use == DesignSignalUse::kPower || net.use == DesignSignalUse::kGround) return;
+    pins.clear();
     std::optional<Rect> bounds;
     const auto add = [&](Point p) {
+      pins.emplace_back(p.x, p.y);
       const Rect point{p.x, p.y, p.x, p.y};
       bounds = bounds ? bounds->united(point) : point;
     };
@@ -412,12 +423,45 @@ py::dict placementEval(Database& database)
         [&](auto pin, const DesignBlockTerm&) {
           if (const auto point = adapters::pinCenter([&](const auto& visitor) { physical.forEachIoPinGeometry(pin, visitor); })) add(*point);
         }});
-    if (bounds) hpwl += bounds->width() + bounds->height();
+    if (!bounds) return;
+    const auto span = bounds->width() + bounds->height();
+    hpwl += span;
+    // Up to three pins the rectilinear Steiner length is exactly the half perimeter.
+    if (pins.size() <= 3 || !bounds->hasArea()) {
+      flute += span;
+      return;
+    }
+    if (!flute_error.empty()) return;
+    std::sort(pins.begin(), pins.end());
+    pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
+    // FLUTE uses signed int for both 2*(degree+1) storage and per-tree length.
+    if (pins.size() >= std::numeric_limits<int>::max() / 2 || span >= std::numeric_limits<Flute::DTYPE>::max()) {
+      flute_error = "net exceeds FLUTE degree or coordinate limits";
+      return;
+    }
+    xs.clear();
+    ys.clear();
+    for (const auto& [x, y] : pins) {
+      xs.push_back(x);
+      ys.push_back(y);
+    }
+    // Match the iDB evaluator's tree accuracy and accumulate in DBU.
+    const auto tree = Flute::flute(static_cast<int>(xs.size()), xs.data(), ys.data(), 8);
+    if (tree.length < span) flute_error = "FLUTE tree shorter than net half perimeter";
+    flute += tree.length;
+    Flute::free_tree(tree);
   });
   const auto dbu = physical.hasDesignInfo() ? physical.databaseUnitsPerMicron() : 0;
-  return py::dict("Wirelength"_a = py::dict("HPWL"_a = hpwl), "hpwl_dbu"_a = hpwl,
+  py::dict wirelength("HPWL"_a = hpwl);
+  py::dict result("Wirelength"_a = wirelength, "hpwl_dbu"_a = hpwl,
                   "hpwl_um"_a = dbu > 0 ? static_cast<double>(hpwl) / dbu : 0.0,
                   "placed_instances"_a = placed, "unplaced_instances"_a = unplaced);
+  if (flute_error.empty()) {
+    wirelength["FLUTE"] = flute;
+  } else {
+    result["flute_unavailable_reason"] = flute_error;
+  }
+  return result;
 }
 
 struct OverflowStats
