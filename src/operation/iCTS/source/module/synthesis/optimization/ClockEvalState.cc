@@ -593,6 +593,60 @@ auto slewViolated(const Limits& limits, const std::string& pin) -> bool
   return slew != nullptr && slew->violated;
 }
 
+auto irreducibleSourceFullTrackFloor(const Branch& branch, std::span<const Branch> nodes, const ClockOptContext& facts, bool independent_routes)
+    -> std::optional<double>
+{
+  if (facts.routing == nullptr || facts.environment.placement == nullptr || facts.masters.empty()) {
+    return std::nullopt;
+  }
+  const auto& driver = branch.driverData();
+  const double cap_limit = driver.cap_limit_pf;
+  if (!(cap_limit > 0.0)) {
+    return std::nullopt;
+  }
+  const bool trunk = RequiresDetailedTrunkCap(branch, nodes);
+  const bool leaf = RequiresDetailedLeafCap(branch, nodes);
+  std::vector<Rect<int>> reserved;
+  for (const auto& node : nodes) {
+    if (!node.active || !node.generated || !node.driverData().placement) {
+      continue;
+    }
+    if (node.parent != kNoNode && &nodes[node.parent] == &branch) {
+      continue;
+    }
+    const auto& placed = *node.driverData().placement;
+    reserved.emplace_back(placed.origin, Point<int>{placed.origin.get_x() + placed.geometry.width_dbu, placed.origin.get_y() + placed.geometry.height_dbu});
+  }
+  std::optional<double> floor_pf;
+  for (const auto& master : facts.masters) {
+    if (!master.liberty.timing_arc.positive_unate) {
+      continue;
+    }
+    const auto placed = LocalLegalization::planCellAnchors({
+        .cells = {{.name = "source_entry", .desired_output = driver.output, .geometry = master.geometry}},
+        .prepared_environment = facts.environment.placement,
+        .additional_reserved_rects = reserved,
+    });
+    if (!placed.success || placed.placements.empty()) {
+      continue;
+    }
+    const auto& cell = placed.placements.front();
+    const ClockLoad load{
+        .kind = LoadKind::kBuiltBuffer,
+        .access_geom = {.point = cell.origin + cell.geometry.input_offset_dbu, .pin_layers = master.input_layers},
+        .pin_cap_pf = master.liberty.input_cap_pf,
+    };
+    const auto route = facts.routing->measure(driver.output, std::span(&load, 1U), driver.output_layers.value());
+    if (!route || std::max(route->physical_load_pf, route->timing_load_pf) > cap_limit) {
+      continue;
+    }
+    const double projected = RouteEstimator::projectedDriverLoadPf(*route, cap_limit, trunk, leaf, independent_routes);
+    const double candidate = std::max(route->fullTrackLoadPf(), projected);
+    floor_pf = floor_pf ? std::min(*floor_pf, candidate) : candidate;
+  }
+  return floor_pf;
+}
+
 auto needsOutputRepair(const Net& net, const Limits& limits, const std::string& driver) -> bool
 {
   return limits.netViolated(limits.pins->netId(net.get_name())) || slewViolated(limits, driver)
@@ -1012,9 +1066,17 @@ auto readBranches(const Design& design, const Clock& clock, Wrapper& wrapper, Cl
         return false;
       }
       branch.editDriver().full_track_trunk_load_pf = *loads[index];
-      if (branch.driverData().full_track_trunk_load_pf > branch.driverData().cap_limit_pf) {
+      if (!branch.generated && branch.driverData().full_track_trunk_load_pf > branch.driverData().cap_limit_pf
+          && std::max(branch.driverData().cap_pf, branch.driverData().timing_cap_pf) <= branch.driverData().cap_limit_pf) {
+        if (const auto floor_pf = irreducibleSourceFullTrackFloor(branch, nodes, facts, eval_state.independent_routes);
+            floor_pf && *floor_pf > branch.driverData().cap_limit_pf) {
+          constexpr double kFullTrackFloorTolerance = 1e-9;
+          branch.editDriver().full_track_cap_floor_pf = *floor_pf + kFullTrackFloorTolerance;
+        }
+      }
+      if (const double full_track_limit = branch.driverData().fullTrackCapLimitPf(); branch.driverData().full_track_trunk_load_pf > full_track_limit) {
         CTSLOG.warn(Loc::current(), "Materialized clock net fails projected capacitance check: net=", branch.driverData().net.value(),
-                    ", limit_pf=", branch.driverData().cap_limit_pf, ", full_track_pf=", branch.driverData().full_track_trunk_load_pf);
+                    ", limit_pf=", full_track_limit, ", full_track_pf=", branch.driverData().full_track_trunk_load_pf);
         ++eval_state.full_track_violations;
         branch.edit_net = branch.edit_net || branch.conditional_output_repair;
         const auto* status = limits.net(branch.driverData().net.value());
@@ -1023,7 +1085,7 @@ auto readBranches(const Design& design, const Clock& clock, Wrapper& wrapper, Cl
           branch.materialized_output_drv = true;
           eval_state.violations.violating_nodes.push_back(id);
         }
-        recordViolation(eval_state, "full_track_cap", nets[id], nets[id]->get_driver(), &branch, *loads[index], branch.driverData().cap_limit_pf);
+        recordViolation(eval_state, "full_track_cap", nets[id], nets[id]->get_driver(), &branch, *loads[index], full_track_limit);
       }
       if (RequiresDetailedTrunkCap(branch, nodes) && branch.hasOutputLimit() && branch.driverData().cell != nullptr
           && *loads[index] > branch.driverData().timing_cap_pf) {

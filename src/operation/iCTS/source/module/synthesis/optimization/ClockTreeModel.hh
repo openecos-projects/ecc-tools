@@ -203,6 +203,7 @@ struct BranchDriverData : boost::intrusive_ref_counter<BranchDriverData>
   double cap_pf = 0.0;
   double timing_cap_pf = 0.0;
   double full_track_trunk_load_pf = 0.0;
+  double full_track_cap_floor_pf = 0.0;
   double route_load_reserve_pf = 0.0;
   double output_limit_ns = 0.0;
   std::array<double, 2> output_limit_by_edge_ns{0.0, 0.0};
@@ -210,6 +211,8 @@ struct BranchDriverData : boost::intrusive_ref_counter<BranchDriverData>
   std::size_t fanout_limit = 0;
   bool driver_cap_forced = false;
   bool output_edge_limits_resolved = false;
+
+  [[nodiscard]] auto fullTrackCapLimitPf() const -> double { return std::max(cap_limit_pf, full_track_cap_floor_pf); }
 };
 
 struct BranchInputData

@@ -9065,4 +9065,62 @@ TEST(UnifiedCluster, WeakSourceWithWeakFirstHopMasterStillSubdividesDownstreamLe
   expectLegalMaterializedTree(input, result, metrics);
 }
 
+TEST(UnifiedCluster, IrreducibleSourceEntranceGapBoundsFullTrackGuardWhileEnforcingRealCap)
+{
+  auto tech = std::make_shared<icts::ClockWireTechnology>();
+  tech->dbu_per_um = 10;
+  tech->horizontal_layer = 0;
+  tech->vertical_layer = 1;
+  tech->layers.resize(2);
+  for (std::size_t i = 0U; i < tech->layers.size(); ++i) {
+    auto& layer = tech->layers[i];
+    layer.horizontal = i == 0U;
+    layer.preferred_pitch_dbu = 2;
+    layer.width_dbu = 1;
+    layer.sheet_resistance_ohm = 1.0;
+    layer.area_capacitance_pf_per_um2 = 0.001;
+    layer.edge_capacitance_pf_per_um = 0.00045;
+  }
+  // Base ground cap on horizontal layer is 0.1 * 0.001 + 2 * 0.00045 = 0.001 pF/um;
+  // full-track occupancy doubles it to 0.002 pF/um. A sparse occupancy tile keeps
+  // real physical/timing load near 0.001 pF/um while fullTrackLoadPf() is ~0.002 pF/um.
+  const std::array signals{icts::ClockWireRect{0, 0, 1, 1}};
+  const auto map = icts::ClockWireOccupancyMap::build({0, 0, 2000, 200}, signals, *tech);
+  ASSERT_TRUE(map.has_value());
+
+  ClusterFixture fixture({10, 40}, 4U, 1200, 10);
+  auto& input = fixture.input;
+  input.technology = tech;
+  input.occupancy = std::make_shared<const icts::ClockWireOccupancyMap>(*map);
+  input.route_rc = {
+      .dbu_per_um = 10,
+      .resistance_per_um_ohm = 1.0,
+      .capacitance_per_um_pf = 0.001,
+      .timing_capacitance_per_um_pf = 0.001,
+      .coupling_layer = icts::DescribeClockWireCoupling(*tech, 0),
+      .metal_width_um = 0.1,
+  };
+  input.max_cap_pf = 0.08;
+  input.source.cap_limit_pf = 0.08;
+  input.source.liberty = makeMaster(false, 0.5).liberty;
+  input.source.slew_ns = {0.05, 0.05};
+  fixture.addLoad({900, 40}, {.kind = LoadKind::kExistingClockBranch});
+
+  // Block placement across the full core height within 50 um of the source:
+  // real cap ~0.055 pF <= 0.08 pF, while full-track cap ~0.105 pF > 0.08 pF is irreducible.
+  input.placement.blockages.push_back({.bounds = {0, 0, 510, 2000}, .max_density = std::nullopt});
+  ClusterSynthMetrics metrics;
+  const auto feasible = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(feasible.summary.success) << feasible.summary.failure_reason;
+  EXPECT_GT(metrics.source_full_track_load_pf, input.source.cap_limit_pf);
+  ASSERT_EQ(feasible.output.tree_output.root_input_pins.size(), 1U);
+  EXPECT_LE(feasible.output.tree_output.root_input_pins.front()->get_location().get_x(), 540);
+
+  // Pushing the blockage to 90 um makes real physical/timing cap > 0.08 pF;
+  // real electrical capacitance must still be enforced strictly.
+  input.placement.blockages.back().bounds = {0, 0, 910, 2000};
+  const auto infeasible = ClusterSynthesizer::build(input);
+  EXPECT_FALSE(infeasible.summary.success);
+}
+
 }  // namespace

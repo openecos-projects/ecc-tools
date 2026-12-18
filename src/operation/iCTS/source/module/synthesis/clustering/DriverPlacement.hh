@@ -175,7 +175,15 @@ class DriverPlacement
   [[nodiscard]] auto selectRepeaterAt(const ClockLoad& child, const Point<int>& point, double input_cap_limit_pf,
                                       SingleLoadFallback fallback = SingleLoadFallback::kAllow, const MasterTiming* required_master = nullptr,
                                       bool optimize_delay = false) const -> std::optional<DriverChoice>;
+  struct SingleEntrySourceCap
+  {
+    double actual_pf = 0.0;
+    double full_track_pf = 0.0;
+  };
+
   [[nodiscard]] auto minSingleEntryCapFromSource() const -> std::optional<double>;
+  [[nodiscard]] auto minSingleEntrySourceCap(const std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>& placement_override = nullptr,
+                                             double cap_limit_pf = 0.0, bool independent_routes = false) const -> std::optional<SingleEntrySourceCap>;
   [[nodiscard]] auto recertifyAt(const DriverChoice& current, const MasterTiming& master, std::span<const ClockLoad> loads) const
       -> std::optional<DriverChoice>;
   [[nodiscard]] auto exteriorPull() const -> ExteriorPull { return _exterior_pull; }

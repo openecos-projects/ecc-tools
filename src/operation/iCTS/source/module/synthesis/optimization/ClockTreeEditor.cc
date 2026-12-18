@@ -1426,7 +1426,8 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> Edit
           return EditRejection::kTrunkCap;
         }
       }
-      if (!within(old.driverData().full_track_trunk_load_pf, node.driverData().full_track_trunk_load_pf, node.driverData().cap_limit_pf, ctx.objective)) {
+      if (!within(old.driverData().full_track_trunk_load_pf, node.driverData().full_track_trunk_load_pf, node.driverData().fullTrackCapLimitPf(),
+                  ctx.objective)) {
         if (ctx.sizing_cache != nullptr) {
           ctx.sizing_cache->rejected_trunk = id;
         }

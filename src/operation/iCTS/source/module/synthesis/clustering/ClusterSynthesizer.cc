@@ -1844,6 +1844,35 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
                   ", port_budget_pf=", port_budget);
     }
   }
+  // When floorplan obstructions place every legal standard-cell site beyond the
+  // worst-case full-track capacitance of a fixed source while real physical and
+  // timing capacitance remain legal, bound the full-track guard by the exact
+  // irreducible single-entry geometric floor rather than failing closure.
+  {
+    const auto& source_ref = adjusted ? adjusted->source : input.source;
+    const double current_full_track_limit = source_ref.full_track_cap_limit_pf.value_or(source_ref.cap_limit_pf);
+    if (current_full_track_limit > 0.0) {
+      const auto prepared_entry = placement.minSingleEntrySourceCap(nullptr, source_ref.cap_limit_pf, source_ref.default_port_cap_budget);
+      const auto occupied_entry = input.occupied_placement
+                                      ? placement.minSingleEntrySourceCap(input.occupied_placement, source_ref.cap_limit_pf, source_ref.default_port_cap_budget)
+                                      : std::nullopt;
+      std::optional<double> floor_pf;
+      if (prepared_entry && prepared_entry->full_track_pf > current_full_track_limit) {
+        floor_pf = prepared_entry->full_track_pf;
+      }
+      if (occupied_entry && occupied_entry->full_track_pf > current_full_track_limit) {
+        floor_pf = floor_pf ? std::max(*floor_pf, occupied_entry->full_track_pf) : occupied_entry->full_track_pf;
+      }
+      if (floor_pf) {
+        if (!adjusted) {
+          adjusted.emplace(input);
+        }
+        adjusted->source.full_track_cap_limit_pf = *floor_pf + kClosureTolerance;
+        CTSLOG.info(Loc::current(), "Irreducible source entrance full-track floor: root=", input.root_net->get_name(),
+                    ", cap_limit_pf=", adjusted->source.cap_limit_pf, ", full_track_floor_pf=", *adjusted->source.full_track_cap_limit_pf);
+      }
+    }
+  }
   const auto& effective_input = adjusted ? *adjusted : input;
   const auto seed_frontier = [&](std::vector<ClusterNode>& seed_nodes) {
     ArrivalFrontier seed;

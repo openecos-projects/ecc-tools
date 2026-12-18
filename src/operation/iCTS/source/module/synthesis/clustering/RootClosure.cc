@@ -222,12 +222,15 @@ auto needsSeparateEarlyTiming(const SourceTiming& source) -> bool
          || (source.liberty.has_value() && source.liberty->timing_arcs.size() > 1U);
 }
 
-auto sourceHopLegal(const ClusterSynthInput& input, const ClockLoad& load, double physical_cap_pf, double timing_cap_pf, double elmore_ns, std::size_t legs)
-    -> bool
+auto sourceHopLegal(const ClusterSynthInput& input, const ClockLoad& load, double physical_cap_pf, double timing_cap_pf, double elmore_ns, std::size_t legs,
+                    std::optional<double> full_track_cap_pf = std::nullopt) -> bool
 {
   const auto& source = input.source;
   const auto branch_count = static_cast<double>(legs);
-  if (std::max(physical_cap_pf, timing_cap_pf) * branch_count > LoadConstrainedCap(source.cap_limit_pf, source.electrical.cap_forced, std::span(&load, 1U))) {
+  const double planning_limit = LoadConstrainedCap(source.cap_limit_pf, source.electrical.cap_forced, std::span(&load, 1U));
+  const double full_track_limit
+      = LoadConstrainedCap(source.full_track_cap_limit_pf.value_or(source.cap_limit_pf), source.electrical.cap_forced, std::span(&load, 1U));
+  if (std::max(physical_cap_pf, timing_cap_pf) * branch_count > planning_limit || (full_track_cap_pf && *full_track_cap_pf * branch_count > full_track_limit)) {
     return false;
   }
   const auto check = [&](const EdgeValues& slew, FastStaAnalysisKind analysis) {
@@ -1766,7 +1769,9 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
           driver.reset();
         } else if (first_hop != nullptr) {
           const auto route = routing.measure(input.source.point, std::span(&driver->load, 1U), input.source.pin_layers);
-          if (!route || !sourceHopLegal(input, driver->load, route->physical_load_pf, route->timing_load_pf, route->elmore_ns.front(), first_hop->legs)) {
+          if (!route
+              || !sourceHopLegal(input, driver->load, route->physical_load_pf, route->timing_load_pf, route->elmore_ns.front(), first_hop->legs,
+                                 route->fullTrackLoadPf())) {
             driver.reset();
             source_rejected = true;
           }
@@ -2449,9 +2454,11 @@ auto electricalFirstHops(const ClusterSynthInput& input, const RouteEstimator& r
     const auto legal = [&](double dbu) {
       const double length = dbu / rc.dbu_per_um;
       const double full_track_wire = routing.fullTrackExtensionCapPf(dbu);
+      const double physical_wire = length > 0.0 ? rc.capacitance_per_um_pf * length + 2.0 * rc.capacitance_end_pf : 0.0;
       const double timing_wire = length > 0.0 ? rc.timing_capacitance_per_um_pf * length + 2.0 * rc.timing_capacitance_end_pf : 0.0;
       const double elmore = rc.resistance_per_um_ohm * length * (receiver.pin_cap_pf + std::midpoint(0.0, timing_wire)) * kOhmPfToNs;
-      return sourceHopLegal(input, receiver, receiver.pin_cap_pf + full_track_wire, receiver.pin_cap_pf + timing_wire, elmore, legs);
+      return sourceHopLegal(input, receiver, receiver.pin_cap_pf + physical_wire, receiver.pin_cap_pf + timing_wire, elmore, legs,
+                            receiver.pin_cap_pf + full_track_wire);
     };
     if (!legal(0.0)) {
       continue;

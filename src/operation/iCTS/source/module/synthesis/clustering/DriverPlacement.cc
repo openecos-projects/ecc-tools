@@ -1013,6 +1013,46 @@ auto DriverPlacement::minSingleEntryCapFromSource() const -> std::optional<doubl
   return minimum;
 }
 
+auto DriverPlacement::minSingleEntrySourceCap(const std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>& placement_override, double cap_limit_pf,
+                                              bool independent_routes) const -> std::optional<SingleEntrySourceCap>
+{
+  std::optional<SingleEntrySourceCap> minimum;
+  const DriverAnchor source_anchor{AnchorKind::kExplicit, _source};
+  for (const auto* master : _masters_by_area) {
+    const auto& cell = master->driver.liberty;
+    if (!cell.timing_arc.positive_unate) {
+      continue;
+    }
+    const auto placed
+        = placement_override ? place(placement_override, source_anchor, master->driver.geometry) : placeAnchor(source_anchor, master->driver.geometry);
+    if (!placed) {
+      continue;
+    }
+    const auto input = terminalAt(*placed, placed->geometry.input_offset_dbu);
+    const ClockLoad load{
+        .kind = LoadKind::kBuiltBuffer,
+        .access_geom = {.point = input, .pin_layers = master->driver.input_layers},
+        .pin_cap_pf = cell.input_cap_pf,
+    };
+    const auto route = _routing->measure(_source, std::span(&load, 1U), _source_layers);
+    if (!route) {
+      continue;
+    }
+    const double actual = std::max(route->physical_load_pf, route->timing_load_pf);
+    if (cap_limit_pf > 0.0 && actual > cap_limit_pf) {
+      continue;
+    }
+    double full_track = route->fullTrackLoadPf();
+    if (_routing->hasPinAccessObstructions() && _routing->hasSpatialCoupling() && cap_limit_pf > 0.0) {
+      full_track = std::max(full_track, RouteEstimator::projectedDriverLoadPf(*route, cap_limit_pf, true, false, independent_routes));
+    }
+    if (!minimum || full_track < minimum->full_track_pf || (full_track == minimum->full_track_pf && actual < minimum->actual_pf)) {
+      minimum = SingleEntrySourceCap{.actual_pf = actual, .full_track_pf = full_track};
+    }
+  }
+  return minimum;
+}
+
 auto DriverPlacement::selectRepeaterAt(const ClockLoad& child, const Point<int>& point, double input_cap_limit_pf, SingleLoadFallback fallback,
                                        const MasterTiming* required_master, bool optimize_delay) const -> std::optional<DriverChoice>
 {
