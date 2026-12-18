@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MulanPSL-2.0
 #include <Eigen/SparseLU>
 #include <cmath>
 #include <iostream>
@@ -9,13 +10,15 @@
 
 using iemir::IRLinearSolver;
 using iemir::IRSolverOptions;
+using iemir::SolverMethod;
 using ir_test::Matrix;
 
 namespace {
 void require(bool condition, const char* message)
 {
-  if (!condition)
+  if (!condition) {
     throw std::runtime_error(message);
+  }
 }
 
 template <class F>
@@ -44,7 +47,7 @@ void check_backends()
   Matrix a = ir_test::mesh(35, points);
   Eigen::VectorXd b = ir_test::load(a.rows());
   auto expected = reference(a, b);
-  for (const std::string method : {"hierarchical", "iccg", "sparse_lu", "auto"}) {
+  for (const SolverMethod method : {SolverMethod::kHierarchical, SolverMethod::kIccg}) {
     IRSolverOptions options;
     options.method = method;
     options.leaf_size = 32;
@@ -53,10 +56,12 @@ void check_backends()
     auto x = solver.solve(b);
     require((x - expected).lpNorm<Eigen::Infinity>() < 1.e-10, "backend differs from SparseLU");
     require((a * x - b).norm() / b.norm() < 1.e-8, "bad true residual");
-    if (method == "hierarchical")
+    if (method == SolverMethod::kHierarchical) {
       require(solver.stats().partition_count > 1, "no nested partitions built");
-    if (method == "iccg")
+    }
+    if (method == SolverMethod::kIccg) {
       require(!solver.stats().fallback, "ordinary mesh unexpectedly fell back");
+    }
   }
 }
 
@@ -65,7 +70,7 @@ void check_lifecycle()
   ir_test::Points points;
   Matrix a = ir_test::mesh(18, points);
   IRSolverOptions options;
-  options.method = "hierarchical";
+  options.method = SolverMethod::kHierarchical;
   options.leaf_size = 24;
   IRLinearSolver solver;
   solver.prepare(a, points, options);
@@ -105,14 +110,13 @@ void check_fallback_and_warm_start()
   Matrix a = ir_test::mesh(30, points);
   auto b = ir_test::load(a.rows());
   IRSolverOptions options;
-  options.method = "iccg";
+  options.method = SolverMethod::kIccg;
   IRLinearSolver solver;
   solver.prepare(a, points, options);
   auto x = solver.solve(b);
   solver.solve(b);
   require(solver.stats().iterations <= 1, "warm start did not reuse converged solution");
   require(solver.solve(Eigen::VectorXd::Zero(a.rows())).isZero(0), "zero RHS preserved previous voltage");
-  // A strictly grounded mesh needs no direct factorization until ICCG fails.
   a.diagonal().array() += 0.1;
   options.max_iterations = 1;
   solver.prepare(a, points, options);
@@ -138,7 +142,6 @@ void check_ladder_and_rc_operator()
   Eigen::Vector2d b(-1.e-9, -1.e-9);
   Eigen::Vector2d expected(-2.e-9, -3.e-9);
   require((solver.solve(b) - expected).norm() < 1.e-20, "tiny-load ladder inaccurate");
-  // Future backward-Euler callers supply the effective SPD operator and RHS.
   Matrix effective = g;
   effective.coeffRef(0, 0) += 0.5;
   effective.coeffRef(1, 1) += 0.25;
@@ -160,16 +163,15 @@ void check_ladder_and_rc_operator()
 
 void check_components_and_geometry()
 {
-  // Two separately grounded components, with coincident coordinates across
-  // layers and a long cross-partition link inside one component.
   ir_test::Points points;
   Matrix block = ir_test::mesh(12, points);
   const int n = block.rows();
   std::vector<Eigen::Triplet<double>> entries;
   for (int offset : {0, n}) {
     for (int col = 0; col < block.outerSize(); ++col) {
-      for (Matrix::InnerIterator it(block, col); it; ++it)
+      for (Matrix::InnerIterator it(block, col); it; ++it) {
         entries.emplace_back(it.row() + offset, col + offset, it.value());
+      }
     }
   }
   entries.emplace_back(0, 0, 0.3);
@@ -181,7 +183,7 @@ void check_components_and_geometry()
   auto second_points = points;
   points.insert(points.end(), second_points.begin(), second_points.end());
   auto b = ir_test::load(a.rows());
-  for (const std::string method : {"hierarchical", "iccg"}) {
+  for (const SolverMethod method : {SolverMethod::kHierarchical, SolverMethod::kIccg}) {
     IRSolverOptions options;
     options.method = method;
     options.leaf_size = 12;
@@ -210,7 +212,7 @@ void check_invalid()
     solver.solve(Eigen::Vector2d(1, 0));
   });
   IRSolverOptions iccg;
-  iccg.method = "iccg";
+  iccg.method = SolverMethod::kIccg;
   rejects([&] {
     solver.prepare(singular, {}, iccg);
     solver.solve(Eigen::Vector2d::Zero());
@@ -242,10 +244,11 @@ void check_invalid()
   Eigen::VectorXd b = ir_test::load(a.rows());
   b[0] = std::numeric_limits<double>::quiet_NaN();
   rejects([&] { solver.solve(b); });
+  rejects([&] { (void) iemir::parseSolverMethod("auto"); });
+  rejects([&] { (void) iemir::parseSolverMethod("sparse_lu"); });
+  rejects([&] { (void) iemir::parseSolverMethod("unknown"); });
   IRSolverOptions options;
-  options.method = "unknown";
-  rejects([&] { solver.prepare(a, points, options); });
-  options.method = "iccg";
+  options.method = SolverMethod::kIccg;
   options.relative_tolerance = -1;
   rejects([&] { solver.prepare(a, points, options); });
 }

@@ -1,24 +1,29 @@
-// Copyright (c) 2023-2025 Peng Cheng Laboratory
-// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
-// iEDA is licensed under Mulan PSL v2.
-
-#include <filesystem>
-#include <functional>
-#include <iostream>
+// SPDX-License-Identifier: MulanPSL-2.0
 #include <unistd.h>
 
-#include "DataManager.hpp"
-#include "GraphBuilder.hpp"
-#include "Logger.hpp"
-#include "PowerSourceReader.hpp"
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+#include "Design.hpp"
+#include "GridBuilder.hpp"
+#include "PowerSources.hpp"
+#include "Reports.hpp"
+#include "Technology.hpp"
 
 namespace {
 using namespace iemir;
 
 void require(bool condition, const std::string& message)
 {
-  if (!condition) throw std::runtime_error(message);
+  if (!condition) {
+    throw std::runtime_error(message);
+  }
 }
 
 void expectFailure(const std::function<void()>& action, const std::string& detail)
@@ -28,230 +33,189 @@ void expectFailure(const std::function<void()>& action, const std::string& detai
     action();
   } catch (const std::exception& error) {
     failed = true;
-    require(std::string(error.what()).find(detail) != std::string::npos, "missing error context: " + std::string(error.what()));
+    require(std::string(error.what()).find(detail) != std::string::npos,
+            "missing error context '" + detail + "' in: " + error.what());
   }
   require(failed, "accepted invalid supply input: " + detail);
 }
 
-void addNet(const std::string& name, PowerNetType type = PowerNetType::kPower)
+Technology makeTestTech()
 {
-  auto& net = EMIRDM.getDatabase().get_power_net_map()[name];
-  net.set_net_name(name);
-  net.set_type(type);
-  net.set_has_explicit_parasitics(true);
-  PowerWireSegment wire;
-  wire.set_layer_idx(1);
-  wire.set_layer_name("M1");
-  wire.set_first_x(0);
-  wire.set_first_y(0);
-  wire.set_second_x(100);
-  wire.set_second_y(0);
-  wire.set_width(10);
-  wire.set_resistance(1.0);
-  net.get_wire_segment_list().push_back(wire);
+  Technology tech;
+  MetalRule m1;
+  m1.name = "M1";
+  m1.resistance_per_square = 0.1;  // 100 DBU length / 10 DBU width = 10 squares -> 1.0 ohm
+  tech.addMetalRule(m1);
+  ViaRule v1;
+  v1.name = "V1";
+  v1.resistance_per_cut = 1.0;
+  tech.addViaRule(v1);
+  return tech;
 }
 
-PowerSource source(const std::string& name, const std::string& net, PowerNetType type = PowerNetType::kPower)
+Design makeWireDesign(const std::vector<std::string>& net_names)
 {
-  PowerSource value;
-  value.set_name(name);
-  value.set_net_name(net);
-  value.set_net_type(type);
-  value.set_layer_name("M1");
-  value.set_x(50);
-  value.set_y(2);
-  return value;
+  Design design;
+  design.name = "source_test";
+  design.micron_dbu = 1000;
+  design.layer_names[1] = "M1";
+  design.layer_names[2] = "M2";
+  for (const auto& name : net_names) {
+    PhysicalNet net;
+    net.name = name;
+    net.type = NetType::kPower;
+    net.wires.push_back(WireSegment{1, "M1", {0, 0}, {100, 0}, 10, true});
+    design.nets.push_back(std::move(net));
+  }
+  return design;
 }
 
-void reset()
+PowerSource makeSource(const std::string& name, const std::string& net)
 {
-  EMIRDM.getDatabase() = Database();
-  EMIRDM.getDatabase().set_micron_dbu(1000);
+  return PowerSource{name, {50, 2}, "M1", net};
 }
 
 void checkSourceReader(const std::filesystem::path& directory)
 {
-  auto file = directory / "sources.ploc";
-  auto read = [&](const std::string& text, int32_t dbu = 1000) {
+  const auto file = directory / "sources.ploc";
+  auto readOne = [&](const std::string& text, int32_t dbu = 1000) {
     std::ofstream(file) << text;
-    return PowerSourceReader::read(file.string(), dbu);
+    return readPlocFiles({file}, dbu);
   };
-  auto records = read("# source coordinates in microns\n"
-                      "bump17 0.025 -0.005 M1 VDD_A # explicit network\n"
-                      "bump18 0.05 0.002 M1 POWER net=VDD_B\n"
-                      "VSS_GROUND_0 0 0 M1 GROUND\n");
-  require(records.size() == 3, "incorrect source record count");
-  require(records[0].get_name() == "bump17" && records[0].get_net_name() == "VDD_A"
-              && records[0].get_x() == 25 && records[0].get_y() == -5,
+
+  auto records = readOne("# source coordinates in microns\n"
+                         "bump17 0.025 -0.005 M1 VDD_A # explicit network\n"
+                         "bump18 0.05 0.002 M1 VDD_B\n");
+  require(records.size() == 2, "incorrect source record count");
+  require(records[0].name == "bump17" && records[0].net_name == "VDD_A"
+              && records[0].location.x == 25 && records[0].location.y == -5,
           "explicit net/DBU coordinates not preserved");
-  require(records[1].get_net_name() == "VDD_B" && records[1].get_net_type() == PowerNetType::kPower, "typed net lost");
-  require(records[2].get_net_name() == "VSS", "legacy source-name compatibility lost");
+  require(records[1].net_name == "VDD_B", "second net not preserved");
 
-  // Local coordinate definitions must never become absolute PLOC records.
-  for (const auto& suffix : {".pad", ".pcell"}) {
-    auto definition = directory / (std::string("local") + suffix);
-    std::ofstream(definition) << "u0 2 3 M1 POWER\n";
-    expectFailure([&] { PowerSourceReader::read(definition.string(), 1000); }, "pre-generated PLOC");
+  // Local pad definitions must be rejected.
+  for (const auto* suffix : {".pad", ".pcell"}) {
+    const auto def_file = directory / (std::string("local") + suffix);
+    std::ofstream(def_file) << "u0 2 3 M1 VDD\n";
+    expectFailure([&] { readPlocFiles({def_file}, 1000); }, "pre-generated PLOC");
   }
-  records = read("*PLOC\nbump17 0.025 -0.005 M1 VDD_A\n*PLOC\nbump18 0.05 0 M1 VDD_B\n");
+
+  records = readOne("*PLOC\nbump17 0.025 -0.005 M1 VDD_A\n*PLOC\nbump18 0.05 0 M1 VDD_B\n");
   require(records.size() == 2, "absolute-only sections lost");
-  for (const auto& marker : {"*PAD", "*PCELL", "*PAD_PSS", "*PLOC_PSS"}) {
-    expectFailure([&] { read(std::string(marker) + "\nu0 2 3 M1 POWER\n"); }, "pre-generated PLOC");
-  }
-  auto other = directory / "other.ploc";
-  std::ofstream(file) << "UNRELATED_POWER_0 1 2 M1 POWER\n";
-  std::ofstream(other) << "ground 3 4 M1 GROUND net=VSS\n";
-  const std::vector<std::string> files{file.string(), other.string()};
-  records = PowerSourceReader::read(files, 1000);
-  require(records.size() == 2 && records[0].get_name() == "UNRELATED_POWER_0" && records[0].get_net_name().empty()
-              && records[1].get_net_name() == "VSS", "PLOC list inferred a net from source identity or lost a file");
-  std::ofstream(other) << "UNRELATED_POWER_0 3 4 M1 VSS\n";
-  expectFailure([&] { PowerSourceReader::read(files, 1000); }, "duplicate supply source name");
-  std::ofstream(other) << "# empty second file\n";
-  expectFailure([&] { PowerSourceReader::read(files, 1000); }, "other.ploc: no supply contacts");
-  expectFailure([&] { PowerSourceReader::read(std::vector<std::string>{}, 1000); }, "No supply contact files");
 
-  reset();
-  addNet("VDD_A");
-  addNet("VDD_B");
-  for (const std::string& text : {"bump17 0.05 0.002 M1 VDD_A\n", "VDD_B_POWER_9 0.05 0.002 M1 POWER net=VDD_A\n",
-                                 "VDD_A_POWER_0 0.05 0.002 M1 POWER\n"}) {
-    EMIRDM.getDatabase().get_power_source_list() = read(text);
-    EMIRGB.build();
-    auto& graphs = EMIRDM.getDatabase().get_power_graph_map();
-    require(graphs.size() == 1 && graphs.count("VDD_A"), "source name changed an explicit network binding");
-    auto& graph = graphs.at("VDD_A");
-    auto id = graph.get_source_node_id_list().at(0);
-    require(graph.get_node_list()[id].get_x() == 50 && graph.get_node_list()[id].get_y() == 0, "equivalent input changed contact");
-    require(graph.get_edge_list().size() == 2, "supply contact did not split resistor");
-    require(std::abs(graph.get_edge_list()[0].get_resistance() + graph.get_edge_list()[1].get_resistance() - 1.0) < 1.e-12,
-            "supply contact changed total resistance");
+  for (const auto* marker : {"*PAD", "*PCELL", "*PAD_PSS", "*PLOC_PSS"}) {
+    expectFailure([&] { readOne(std::string(marker) + "\nu0 2 3 M1 VDD\n"); }, "pre-generated PLOC");
   }
+
+  const auto other = directory / "other.ploc";
+  std::ofstream(file) << "src_a 1 2 M1 VDD\n";
+  std::ofstream(other) << "src_b 3 4 M1 VSS\n";
+  records = readPlocFiles({file, other}, 1000);
+  require(records.size() == 2 && records[0].net_name == "VDD" && records[1].net_name == "VSS",
+          "multi-file PLOC reading failed");
+
+  std::ofstream(other) << "src_a 3 4 M1 VSS\n";
+  expectFailure([&] { readPlocFiles({file, other}, 1000); }, "duplicate supply source name");
+
+  std::ofstream(other) << "# empty second file\n";
+  expectFailure([&] { readPlocFiles({file, other}, 1000); }, "other.ploc: no supply contacts");
+  expectFailure([&] { readPlocFiles({}, 1000); }, "No supply contact files");
+
+  // Reject legacy 6-column net=NAME and invalid coordinate/column counts.
   for (const std::string& invalid : {
-           "s nan 0 M1 POWER\n", "s inf 0 M1 POWER\n", "s 1e100 0 M1 POWER\n", "s 2147483.648 0 M1 POWER\n",
-           "s -2147483.649 0 M1 POWER\n", "s 1um 0 M1 POWER\n", "s 0 0 M1\n", "s 0 0 M1 POWER net=\n",
-           "s 0 0 M1 POWER r=1\n", "s 0 0 M1 VDD_A net=VDD_B\n", "s 0 0 M1 POWER net=VDD_A unexpected\n"}) {
-    expectFailure([&] { read(invalid); }, "line 1");
+           "s nan 0 M1 VDD\n", "s inf 0 M1 VDD\n", "s 1e100 0 M1 VDD\n", "s 2147483.648 0 M1 VDD\n",
+           "s -2147483.649 0 M1 VDD\n", "s 1um 0 M1 VDD\n", "s 0 0 M1\n",
+           "s 0 0 M1 POWER net=VDD\n", "s 0 0 M1 POWER r=1\n", "s 0 0 M1 VDD unexpected\n"}) {
+    expectFailure([&] { readOne(invalid); }, "line 1");
   }
-  expectFailure([&] { read("s 0 0 M1 VDD_A\ns 1 0 M1 VDD_A\n"); }, "line 2");
-  expectFailure([&] { read("# no sources\n"); }, "no supply");
-  expectFailure([&] { read("s 0 0 M1 VDD_A\n", 0); }, "units");
-  expectFailure([&] { PowerSourceReader::read((directory / "missing.ploc").string(), 1000); }, "missing.ploc");
+  expectFailure([&] { readOne("s 0 0 M1 VDD_A\ns 1 0 M1 VDD_A\n"); }, "line 2");
+  expectFailure([&] { readOne("# no sources\n"); }, "no supply");
+  expectFailure([&] { readOne("s 0 0 M1 VDD_A\n", 0); }, "units");
+  expectFailure([&] { readPlocFiles({directory / "missing.ploc"}, 1000); }, "missing.ploc");
 }
 
 void checkContactDiagnostics(const std::filesystem::path& directory)
 {
-  reset();
-  addNet("VDD");
-  EMIRDM.getDatabase().get_power_source_list() = {source("projected", "VDD")};
-  EMIRGB.build();
-  auto report = directory / "source_connections.csv";
-  auto contents = [&] {
+  const auto tech = makeTestTech();
+  const auto report = directory / "source_connections.csv";
+  auto readText = [&] {
     std::ifstream input(report);
     require(input.good(), "supply connection diagnostics missing");
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
   };
-  auto text = contents();
+
+  auto design = makeWireDesign({"VDD"});
+  auto grid = buildPowerGrid(design, tech, {makeSource("projected", "VDD")}, 25.0);
+  require(grid.nets.size() == 1 && grid.nets[0].edges.size() == 2, "supply contact did not split wire");
+  require(std::abs(grid.nets[0].edges[0].resistance_ohm + grid.nets[0].edges[1].resistance_ohm - 1.0) < 1e-12,
+          "supply contact changed total wire resistance");
+  writeSourceConnectionsDiagnostic(report, grid.source_contacts);
+  auto text = readText();
   require(text.find("requested_x_dbu,requested_y_dbu,node_id,node_x_dbu,node_y_dbu,displacement_dbu,contact_kind,element_index") != std::string::npos,
           "diagnostics lack contact coordinates");
-  require(text.find("projected,VDD,M1,50,2,2,50,0,2,wire,0\n") != std::string::npos, "diagnostics do not describe accepted projection");
+  require(text.find("projected,VDD,M1,50,2,2,50,0,2,wire,0\n") != std::string::npos,
+          "diagnostics do not describe accepted projection");
 
-  // Two wire objects meeting at the contact must remain a single ideal node.
-  auto& net = EMIRDM.getDatabase().get_power_net_map().at("VDD");
-  net.get_wire_segment_list().front().set_second_x(50);
-  auto wire = net.get_wire_segment_list().front();
-  wire.set_first_x(50);
-  wire.set_second_x(100);
-  net.get_wire_segment_list().push_back(wire);
-  EMIRDM.getDatabase().get_power_source_list() = {source("shared", "VDD")};
-  EMIRGB.build();
-  text = contents();
-  require(text.find("projected") == std::string::npos, "diagnostics retained a previous build");
+  // Two wire segments meeting at the contact remain a single ideal node.
+  design.nets[0].wires[0].end.x = 50;
+  design.nets[0].wires.push_back(WireSegment{1, "M1", {50, 0}, {100, 0}, 10, true});
+  grid = buildPowerGrid(design, tech, {makeSource("shared", "VDD")}, 25.0);
+  writeSourceConnectionsDiagnostic(report, grid.source_contacts);
+  text = readText();
+  require(text.find("projected") == std::string::npos, "diagnostics retained previous build");
   require(std::count(text.begin(), text.end(), '\n') == 3, "shared endpoint should report both attached wires");
-  require(EMIRDM.getDatabase().get_power_graph_map().at("VDD").get_source_node_id_list().size() == 1, "shared contact became extra ideal sources");
+  require(grid.nets[0].source_node_ids.size() == 1, "shared contact created extra ideal sources");
 
-  EMIRDM.getDatabase().get_power_source_list() = {source("pad,\"17\"", "VDD")};
-  EMIRGB.build();
-  require(contents().find("\"pad,\"\"17\"\"\",VDD,") != std::string::npos, "source identity is not CSV escaped");
+  grid = buildPowerGrid(design, tech, {makeSource("pad,\"17\"", "VDD")}, 25.0);
+  writeSourceConnectionsDiagnostic(report, grid.source_contacts);
+  require(readText().find("\"pad,\"\"17\"\"\",VDD,") != std::string::npos, "source identity not CSV escaped");
 
-  auto bad = source("wrong_layer", "VDD");
-  bad.set_layer_name("MISSING_LAYER");
-  EMIRDM.getDatabase().get_power_source_list() = {bad};
-  expectFailure([] { EMIRGB.build(); }, "MISSING_LAYER");
-  require(contents().find("pad,") == std::string::npos, "failed build retained stale accepted contacts");
+  auto bad = makeSource("wrong_layer", "VDD");
+  bad.layer_name = "MISSING_LAYER";
+  expectFailure([&] { buildPowerGrid(design, tech, {bad}, 25.0); }, "MISSING_LAYER");
 
-  bad = source("unconnected", "VDD");
-  bad.set_y(20);
-  EMIRDM.getDatabase().get_power_source_list() = {bad};
-  expectFailure([] { EMIRGB.build(); }, "unconnected");
+  bad = makeSource("unconnected", "VDD");
+  bad.location.y = 20;
+  expectFailure([&] { buildPowerGrid(design, tech, {bad}, 25.0); }, "unconnected");
 
-  // A source on either side of an offset via must refer to that side's node.
-  reset();
-  addNet("VDD");
-  auto& via_net = EMIRDM.getDatabase().get_power_net_map().at("VDD");
-  via_net.get_wire_segment_list().clear();
-  PowerVia via;
-  via.set_bottom_layer_name("M1");
-  via.set_top_layer_name("M2");
-  via.set_bottom_layer_idx(1);
-  via.set_top_layer_idx(2);
-  via.set_bottom_x(50);
-  via.set_bottom_y(0);
-  via.set_top_x(60);
-  via.set_top_y(10);
-  via.set_resistance(1.0);
-  via_net.get_via_list().push_back(via);
+  // Via source on bottom vs top side.
+  Design via_design;
+  via_design.name = "via_source";
+  via_design.micron_dbu = 1000;
+  via_design.layer_names[1] = "M1";
+  via_design.layer_names[2] = "M2";
+  PhysicalNet vnet;
+  vnet.name = "VDD";
+  vnet.type = NetType::kPower;
+  vnet.vias.push_back(PhysicalVia{"V1_0", "M1", "M2", "V1", 1, 2, {50, 0}, 1, 0.01, {}});
+  via_design.nets.push_back(std::move(vnet));
   for (bool top : {false, true}) {
-    auto contact = source("via_supply", "VDD");
-    contact.set_layer_name(top ? "M2" : "M1");
-    contact.set_x(top ? 60 : 50);
-    contact.set_y(top ? 10 : 0);
-    EMIRDM.getDatabase().get_power_source_list() = {contact};
-    EMIRGB.build();
-    require(contents().find(top ? "via_supply,VDD,M2,60,10,1,60,10,0,via_top,0\n"
+    PowerSource src{"via_supply", {50, 0}, top ? "M2" : "M1", "VDD"};
+    grid = buildPowerGrid(via_design, tech, {src}, 25.0);
+    writeSourceConnectionsDiagnostic(report, grid.source_contacts);
+    require(readText().find(top ? "via_supply,VDD,M2,50,0,1,50,0,0,via_top,0\n"
                                 : "via_supply,VDD,M1,50,0,0,50,0,0,via_bottom,0\n") != std::string::npos,
-            "via source audit selected the wrong side");
+            "via source audit selected wrong side");
   }
 }
+
 }  // namespace
 
 int main()
 {
-  setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
-  iemir::Logger::initInst();
-  iemir::DataManager::initInst();
-  iemir::GraphBuilder::initInst();
-  auto directory = std::filesystem::temp_directory_path() / ("iemir_supply_" + std::to_string(getpid()));
+  const auto directory = std::filesystem::temp_directory_path() / ("iemir_supply_" + std::to_string(getpid()));
   std::filesystem::create_directories(directory);
-  EMIRDM.getConfig().gb_temp_directory_path = directory.string() + "/";
   int result = 0;
   try {
-    reset();
-    addNet("VDD_A");
-    addNet("VDD_B");
-    EMIRDM.getDatabase().get_power_source_list() = {source("bump17", "VDD_A")};
-    EMIRGB.build();
-    require(EMIRDM.getDatabase().get_power_graph_map().size() == 1, "explicit source drove another domain");
-    require(EMIRDM.getDatabase().get_power_graph_map().at("VDD_A").get_source_node_id_list().size() == 1, "missing ideal contact");
+    const auto tech = makeTestTech();
+    auto design = makeWireDesign({"VDD_A", "VDD_B"});
+    auto grid = buildPowerGrid(design, tech, {makeSource("bump17", "VDD_A")}, 25.0);
+    require(grid.nets.size() == 1 && grid.nets[0].net_name == "VDD_A", "explicit source drove another domain");
+    require(grid.nets[0].source_node_ids.size() == 1, "missing ideal contact");
 
-    EMIRDM.getDatabase().get_power_source_list().push_back(source("missing", "ABSENT"));
-    expectFailure([] { EMIRGB.build(); }, "ABSENT");
+    expectFailure([&] { buildPowerGrid(design, tech, {makeSource("bump17", "VDD_A"), makeSource("missing", "ABSENT")}, 25.0); },
+                  "ABSENT");
+    expectFailure([&] { buildPowerGrid(design, tech, {makeSource("empty_net", "")}, 25.0); }, "explicit PG net");
 
-    EMIRDM.getDatabase().get_power_source_list() = {source("ambiguous", "")};
-    expectFailure([] { EMIRGB.build(); }, "ambiguous");
-
-    EMIRDM.getDatabase().get_power_source_list() = {source("wrong_type", "VDD_A", PowerNetType::kGround)};
-    expectFailure([] { EMIRGB.build(); }, "wrong_type");
-
-    EMIRDM.getDatabase().get_power_source_list() = {source("untyped", "VDD_B", PowerNetType::kNone)};
-    EMIRGB.build();
-    require(EMIRDM.getDatabase().get_power_graph_map().count("VDD_B") == 1, "explicit net did not resolve its PG type");
-
-    reset();
-    addNet("VDD");
-    EMIRDM.getDatabase().get_power_source_list() = {source("unique", "")};
-    EMIRGB.build();
-    require(EMIRDM.getDatabase().get_power_source_list().front().get_net_name() == "VDD", "single-domain identity stayed unresolved");
     checkSourceReader(directory);
     checkContactDiagnostics(directory);
     std::cout << "Supply source tests passed\n";
@@ -259,9 +223,6 @@ int main()
     std::cerr << "Supply source test failed: " << error.what() << '\n';
     result = 1;
   }
-  iemir::GraphBuilder::destroyInst();
-  iemir::DataManager::destroyInst();
-  iemir::Logger::destroyInst();
   std::filesystem::remove_all(directory);
   return result;
 }
