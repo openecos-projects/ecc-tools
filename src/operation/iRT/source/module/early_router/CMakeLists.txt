@@ -10,6 +10,7 @@ add_library(irt_early_router
     ## module early_router
     ${IRT_MODULE}/early_router/EarlyRouter.cpp
     ${IRT_MODULE}/early_router/ExactEgr.cpp
+    ${IRT_MODULE}/early_router/FastEgr.cpp
 )
 
 target_link_libraries(irt_early_router

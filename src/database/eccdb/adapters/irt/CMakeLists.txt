@@ -7,6 +7,7 @@ add_library(eccdb_irt_adapter STATIC
   RTInterfaceEccdbObstacles.cpp
   RTInterfaceEccdbNets.cpp
   NativeEarlyRoute.cpp
+  NativeFastEgr.cpp
   NativeRudyEval.cpp
 )
 
@@ -25,6 +26,7 @@ target_link_libraries(
     irt_interface
   PRIVATE
     irt_data_manager
+    irt_early_router
     irt_source
     idrc_interface
     eccdb_idrc_adapter

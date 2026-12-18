@@ -673,3 +673,71 @@ END PINS""",
     assert ".Y(OUT_internal_1)" in netlist
     logical = eccdb.Database.open_lef_verilog(lefs, paired_verilog, "top")
     assert logical.netlist.instance_count() == 2
+
+
+def test_fast_egr_supply_is_local_to_the_design_and_grid(db, lefs, tmp_path):
+    blocked_def = tmp_path / "blocked.def"
+    blocked_def.write_text(
+        (FIXTURE / "design.def").read_text().replace(
+            "END DESIGN", "BLOCKAGES 1 ;\n- LAYER M1 RECT ( 0 0 ) ( 1000 1000 ) ;\nEND BLOCKAGES\nEND DESIGN"
+        )
+    )
+    blocked = eccdb.Database.open_lef_def(lefs, blocked_def)
+    options = {"nx": 4, "ny": 1, "num_threads": 1}
+    clear = eccdb.FastEgrSession(db, options)
+    occupied = eccdb.FastEgrSession(blocked, options)
+    fine = eccdb.FastEgrSession(db, dict(options, nx=8))
+    del blocked
+    pins = dict(
+        pin_x=np.array([100.0, 3000.0]),
+        pin_y=np.array([250.0, 500.0]),
+        flat_net2pin=np.array([0, 1]),
+        flat_net2pin_start=np.array([0, 2]),
+    )
+    info = clear.get_grid_info()
+    assert info["bottom_layer_name"] == info["top_layer_name"] == "M1"
+    assert info["x_edges"] == [0, 1000, 2000, 3000, 4000]
+    assert info["bottom_layer_pitch"] == 200
+    assert fine.refresh(**pins)["raw_capacity_h"].shape == (8, 1)
+    assert occupied.refresh(**pins)["fix_usage_h"][0, 0] > 0
+    clear.reset_history()
+    result = clear.refresh(**pins)
+    np.testing.assert_array_equal(result["raw_capacity_h"], np.full((4, 1), 5))
+    np.testing.assert_array_equal(result["fix_usage_h"], np.zeros((4, 1)))
+
+
+def test_fast_egr_requires_valid_layers_and_external_topology(db):
+    with pytest.raises(ValueError, match="external"):
+        eccdb.FastEgrSession(db, {"build_netlist_from_idb": True})
+    with pytest.raises(ValueError, match="Unknown FastEGR routing layer"):
+        eccdb.FastEgrSession(db, {"top_routing_layer": "unknown"})
+    session = eccdb.FastEgrSession(db, {"nx": 4, "ny": 1, "num_threads": 1})
+    with pytest.raises(ValueError, match="external"):
+        session.refresh()
+    with pytest.raises(ValueError, match="Inconsistent"):
+        session.refresh(pin_x=np.array([100.0]))
+
+
+@pytest.mark.parametrize(
+    ("routing", "usage"),
+    [
+        ("FIXED M1 ( 50 500 ) ( 300 500 )", 0.8),
+        ("FIXED M1 ( 50 500 ) ( 1050 500 )", 2.65),
+        ("FIXED M1 ( 50 500 ) ( 300 500 ) + ROUTED M1 ( 700 500 ) ( 900 500 )", 2.25),
+    ],
+)
+def test_fast_egr_reserves_pins_for_complete_or_mixed_fixed_routes(lefs, tmp_path, routing, usage):
+    definition = tmp_path / "fixed.def"
+    design = (FIXTURE / "design.def").read_text().replace("+ PLACED ( 1000", "+ FIXED ( 1000")
+    definition.write_text(design.replace("ROUTED M1 ( 50 500 ) ( 1050 500 )", routing))
+    database = eccdb.Database.open_lef_def(lefs, definition)
+    session = eccdb.FastEgrSession(database, {"nx": 8, "ny": 4, "num_threads": 1})
+    result = session.refresh(
+        pin_x=np.array([100.0, 3000.0]),
+        pin_y=np.array([250.0, 500.0]),
+        flat_net2pin=np.array([0, 1]),
+        flat_net2pin_start=np.array([0, 2]),
+    )
+    # All three designs consume fixed metal. Only the unfinished trunk
+    # without a routed branch leaves the pins active for the router.
+    assert result["fix_usage_h"].sum() == pytest.approx(usage)

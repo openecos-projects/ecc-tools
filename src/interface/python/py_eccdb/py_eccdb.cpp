@@ -22,6 +22,7 @@ void register_eccdb(pybind11::module_& module)
   sdk::bindGeometryView(sdk_module, database);
   sdk::bindColumnar(sdk_module, database);
   sdk::bindPlaceSession(sdk_module);
+  sdk::bindFastEgr(sdk_module);
   sdk::bindTools(sdk_module, database);
 }
 
