@@ -2402,9 +2402,14 @@ unsigned LibertyReader::readLib()
   return 1;
 }
 
-unsigned LibertyReader::readAndLinkLib()
+unsigned LibertyReader::readAndLinkLib(bool selected_cells_only)
 {
   liberty_ast::LibertyDriver driver;
+  if (selected_cells_only) {
+    driver.setRootGroupFilter([&](const liberty_ast::LibGroup& root, liberty_ast::LibGroup& cell) {
+      return isEqual(root.getGroupType(), "library") && isEqual(cell.getGroupType(), "cell") && !isNeedBuild(getGroupAttriName(&cell));
+    });
+  }
   std::optional<std::size_t> header_size;
   unsigned linked = 1U;
   driver.setRootGroupVisitor([&](liberty_ast::LibGroup& root, liberty_ast::LibGroup& child) {

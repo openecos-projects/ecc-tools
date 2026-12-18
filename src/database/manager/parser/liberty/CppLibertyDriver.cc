@@ -389,9 +389,11 @@ bool LibertyDriver::parseGroupMember(LibertyScanner& scanner, int first_token, Y
 
     token = scanner.yylex(&yylval, &yylloc);
     if (token == '{') {
+      const auto* parent = _group_stack.top();
       beginGroup(name, values.release(), line, _filename.c_str());
       free((void*) name);
-      if (!parseGroupBody(scanner)) {
+      const bool skip = _group_stack.size() == 2U && _root_group_filter && _root_group_filter(*parent, *_group_stack.top());
+      if (!(skip ? scanner.skipGroupBody() : parseGroupBody(scanner))) {
         return false;
       }
       endGroup();

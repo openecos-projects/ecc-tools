@@ -442,7 +442,7 @@ class LibertyReader
 
   unsigned readLib();
   unsigned linkLib();
-  unsigned readAndLinkLib();
+  unsigned readAndLinkLib(bool selected_cells_only = false);
 
   void set_library_builder(LibBuilder* library_builder);
   auto* get_library_builder() { return _library_builder.get(); }

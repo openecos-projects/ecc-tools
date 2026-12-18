@@ -145,7 +145,7 @@ std::shared_ptr<const RawLibertyGeneration> DataManager::loadLibertyImpl(const v
             idb::LibertyReader reader(lib_paths[lib_index].c_str());
             reader.set_build_cells(cells);
             parse_count.fetch_add(1U, std::memory_order_relaxed);
-            if (reader.readAndLinkLib() == 0U) {
+            if (reader.readAndLinkLib(reuse_worker_team) == 0U) {
               errors[lib_index] = "parse or link failed";
               continue;
             }
