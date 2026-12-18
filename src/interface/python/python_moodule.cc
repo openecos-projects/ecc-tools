@@ -8,13 +8,15 @@
 // You may obtain a copy of Mulan PSL v2 at:
 // http://license.coscl.org.cn/MulanPSL2
 //
-// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
+// BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "ScriptEngine.hh"
+#include "ecos_native/CrashSignalHandler.hpp"
+#include "ecos_native/ToolResultWriter.hpp"
 #include "py_register_config.h"
 #include "py_register_feature.h"
 #include "py_register_flow.h"
@@ -33,10 +35,49 @@
 #include "py_register_report.h"
 #include "python_module.h"
 
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+
 namespace python_interface {
+
+// Structured module-local native exception bridged across pybind11 without ABI coupling (S8).
+class NativeToolError : public std::runtime_error {
+ public:
+  NativeToolError(std::string rule_id, std::string substage, std::string message)
+      : std::runtime_error(message),
+        rule_id_(std::move(rule_id)),
+        substage_(std::move(substage)) {}
+
+  const std::string& rule_id() const noexcept { return rule_id_; }
+  const std::string& substage() const noexcept { return substage_; }
+
+ private:
+  std::string rule_id_;
+  std::string substage_;
+};
 
 PYBIND11_MODULE(ecc_py, m)
 {
+  // Module-local exception type so multiple pybind11 extensions never collide globally.
+  py::register_local_exception<NativeToolError>(m, "NativeToolError", PyExc_RuntimeError);
+
+  m.def(
+      "install_crash_handler",
+      [](const std::string& crash_raw_path, bool disable_core) -> bool {
+        const char* p = crash_raw_path.empty() ? std::getenv("ECOS_CRASH_RAW_PATH") : crash_raw_path.c_str();
+        return ecos::diag::CrashSignalGuard::InstallProcessHandlers(p, disable_core);
+      },
+      py::arg("crash_raw_path") = "",
+      py::arg("disable_core") = true,
+      "Install async-signal-safe per-thread crash fact capture and enforce RLIMIT_CORE=0.");
+
+  m.def(
+      "set_crash_stage_id",
+      [](uint32_t stage_id) { ecos::diag::CrashSignalGuard::SetStageId(stage_id); },
+      py::arg("stage_id"),
+      "Record numeric stage identifier for async-signal-safe crash attribution.");
+
   register_config(m);
   register_flow(m);
   register_icts(m);

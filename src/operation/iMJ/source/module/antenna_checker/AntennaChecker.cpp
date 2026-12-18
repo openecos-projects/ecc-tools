@@ -61,7 +61,7 @@ AntennaChecker& AntennaChecker::getInst()
 {
   if (_ac_instance == nullptr) {
     MJLOG.error(Loc::current(), "The instance not initialized!");
-    abort();
+    throw std::runtime_error("AntennaChecker instance not initialized");
   }
 
   return *_ac_instance;
