@@ -272,7 +272,10 @@ auto CollectClockSizingBuffers(const Design& design, const FastSTA& fast_sta, Fa
       ++not_buffer_count;
       continue;
     }
-    if (design.dont_touch_insts().contains(inst->get_name())) {
+    const auto protected_pin = [&](const Pin* pin) {
+      return pin && pin->get_net() && design.dont_touch_nets().contains(pin->get_net()->get_name());
+    };
+    if (design.dont_touch_insts().contains(inst->get_name()) || std::ranges::any_of(inst->get_pins(), protected_pin)) {
       continue;
     }
     if (FindMasterInfo(master_infos, fast_sta_buffer.cell_master) == nullptr) {

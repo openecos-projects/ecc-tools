@@ -394,7 +394,19 @@ int main()
   ClockGatingChecker(db).infer();
   require(db.graph().clockGatingChecks().contains("gate:E"), "exported generated clock lost upstream gate checks without register fanout");
   {
-    auto analyze_latch_gating = [&](bool ff_rise, bool latch_open_rise, double comb_delay, bool gate_high = true) {
+    struct LatchTiming
+    {
+      double data_delay = 0.2;
+      double clock_delay = 0.2;
+      std::optional<double> fall_data_delay;
+      std::optional<double> fall_clock_delay;
+      double rise_latency = 0.0;
+      double fall_latency = 0.0;
+      double late_latency = 0.0;
+      std::vector<double> waveform;
+      bool inverted_clock = false;
+    };
+    auto analyze_latch_gating = [&](bool ff_rise, bool latch_open_rise, double comb_delay, bool gate_high = true, LatchTiming timing = {}) {
       Database latch_db;
       latch_db.network().setName("latch_clock_gating");
       auto& clock = latch_db.sdc().get_clock_map()["clk"];
@@ -403,6 +415,9 @@ int main()
       clock.set_rise_edge(0.0);
       clock.set_fall_edge(5.0);
       clock.set_source_list({"clk"});
+      if (!timing.waveform.empty()) {
+        clock.set_waveform(timing.waveform);
+      }
 
       auto add_pin = [&](const std::string& name, const std::string& instance, const std::string& port, PinDirection direction, bool is_port) {
         auto& pin = latch_db.network().pins()[name];
@@ -434,7 +449,7 @@ int main()
         arc.set_is_latch_data_arc(is_latch_data);
         TimingArc variant;
         variant.set_arc_idx(0);
-        variant.set_sense(TimingArcSense::kPositive);
+        variant.set_sense(is_clock ? TimingArcSense::kNonUnate : TimingArcSense::kPositive);
         if (trigger != TransType::kNone) {
           variant.set_trigger_trans_type(trigger);
         }
@@ -463,7 +478,33 @@ int main()
       add_pin("gate:E", "gate", "E", PinDirection::kInput, false);
       add_pin("gate:Y", "gate", "Y", PinDirection::kOutput, false);
 
-      add_net("clk_net", {"clk", "ff_launch:CK", "latch:GN", "gate:C"});
+      if (timing.inverted_clock) {
+        add_pin("inv:A", "inv", "A", PinDirection::kInput, false);
+        add_pin("inv:Y", "inv", "Y", PinDirection::kOutput, false);
+        add_net("clk_net", {"clk", "ff_launch:CK", "inv:A", "gate:C"});
+        add_net("latch_clk_net", {"inv:Y", "latch:GN"});
+        auto& cell = latch_db.liberty().get_cell_map()["INV"];
+        cell.set_cell_name("INV");
+        cell.get_port_map()["A"].set_port_name("A");
+        cell.get_port_map()["A"].set_is_input(true);
+        cell.get_port_map()["Y"].set_port_name("Y");
+        cell.get_port_map()["Y"].set_is_output(true);
+        LogicExpressionTerm input, invert;
+        input.set_operation_type(LogicOperationType::kPort);
+        input.set_port_name("A");
+        invert.set_operation_type(LogicOperationType::kNot);
+        LogicExpression function;
+        function.set_term_list({input, invert});
+        cell.get_port_map()["Y"].set_function_expression(function);
+        auto inverter_arc = make_arc("A", "Y", 0.0, false, TransType::kNone, false);
+        inverter_arc.get_timing_arc_list().front().set_sense(TimingArcSense::kNegative);
+        cell.get_cell_arc_list().push_back(inverter_arc);
+        auto& inverter = latch_db.network().instances()["inv"];
+        inverter.set_instance_name("inv");
+        inverter.set_cell_name("INV");
+      } else {
+        add_net("clk_net", {"clk", "ff_launch:CK", "latch:GN", "gate:C"});
+      }
       add_net("in_net", {"data", "ff_launch:D", "ff_end:D"});
       add_net("ff_q_net", {"ff_launch:Q", "comb:A"});
       add_net("latch_d_net", {"comb:Y", "latch:D"});
@@ -508,8 +549,14 @@ int main()
       latch_cell.get_port_map()["D"].set_is_input(true);
       latch_cell.get_port_map()["Q"].set_port_name("Q");
       latch_cell.get_port_map()["Q"].set_is_output(true);
-      latch_cell.get_cell_arc_list().push_back(make_arc("GN", "Q", 0.2, true, latch_open_rise ? TransType::kRise : TransType::kFall, false));
-      latch_cell.get_cell_arc_list().push_back(make_arc("D", "Q", 0.2, false, TransType::kNone, true));
+      latch_cell.get_cell_arc_list().push_back(make_arc("GN", "Q", timing.clock_delay, true, latch_open_rise ? TransType::kRise : TransType::kFall, false));
+      latch_cell.get_cell_arc_list().push_back(make_arc("D", "Q", timing.data_delay, false, TransType::kNone, true));
+      if (timing.fall_clock_delay) {
+        latch_cell.get_cell_arc_list()[0].get_timing_arc_list().front().get_delay_table_map()[TransType::kFall].set_value_list({*timing.fall_clock_delay});
+      }
+      if (timing.fall_data_delay) {
+        latch_cell.get_cell_arc_list()[1].get_timing_arc_list().front().get_delay_table_map()[TransType::kFall].set_value_list({*timing.fall_data_delay});
+      }
 
       const std::string gate_cell_name = gate_high ? "ANDCG" : "ORCG";
       auto& gate_cell = latch_db.liberty().get_cell_map()[gate_cell_name];
@@ -569,6 +616,14 @@ int main()
       ff_end.set_output_pin_name("ff_end:Q");
       ff_end.set_clock_to_q_arc(end_ctq);
 
+      if (timing.rise_latency != 0.0 || timing.fall_latency != 0.0 || timing.late_latency != 0.0) {
+        for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
+          auto& latency = latch_db.sdc().clockPinConstraints()["latch:GN"]["clk"].network_latency[mode];
+          const double late = mode == AnalysisType::kMax ? timing.late_latency : 0.0;
+          latency[TransType::kRise] = timing.rise_latency + late;
+          latency[TransType::kFall] = timing.fall_latency + late;
+        }
+      }
       Config config;
       DelayCalculator delay(latch_db, config);
       TimingAnalyzer(latch_db, delay).analyze();
@@ -594,11 +649,13 @@ int main()
       return worst;
     };
 
-    auto max_gate_arrival = [&](const Database& latch_db) {
+    auto max_gate_arrival = [&](const Database& latch_db, TransType output = TransType::kNone) {
       std::optional<double> max_arrival;
       const auto& reg_map = latch_db.graph().points().at("gate:E").get_path_state_map().at(AnalysisType::kMax).at(PathSourceType::kRegister);
       for (const auto& [edge, states] : reg_map) {
-        (void) edge;
+        if (output != TransType::kNone && output != edge) {
+          continue;
+        }
         for (const auto& [tag, state] : states) {
           (void) tag;
           if (!max_arrival || state.get_arrival() > *max_arrival) {
@@ -653,6 +710,136 @@ int main()
           }
         }
       }
+    }
+
+    // A delayed closing edge leaves the preceding transparency window open.
+    for (bool negative : {true, false}) {
+      const auto latch_db = analyze_latch_gating(negative, !negative, negative ? 0.1 : 0.0, negative, {.rise_latency = 1.0, .fall_latency = 1.0});
+      const auto hold = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold.has_value(), "skewed latch lost its gate hold check");
+      near(*hold, negative ? -4.5 : -4.6, "delayed closing edge hid transparent latch propagation");
+    }
+
+    // Unequal edge latencies and a late-only closing edge must also preserve hold paths.
+    for (const LatchTiming& timing : {LatchTiming{.rise_latency = 1.0}, LatchTiming{.late_latency = 1.0}}) {
+      const auto latch_db = analyze_latch_gating(true, false, 0.1, true, timing);
+      const auto hold = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold.has_value(), "latch with unequal edge latencies lost its gate hold check");
+      near(*hold, -4.5, "hold propagation ignored the late closing edge");
+    }
+
+    // A slower D-to-Q arc can determine Q even when D precedes opening.
+    for (bool negative : {true, false}) {
+      const auto latch_db = analyze_latch_gating(negative, !negative, 4.6, negative, {.data_delay = 0.6});
+      const auto arrival = max_gate_arrival(latch_db);
+      require(arrival.has_value(), "negative borrowing lost the gate arrival");
+      near(*arrival, negative ? 5.4 : 10.4, "negative borrowing lost the late data candidate");
+    }
+
+    // Conversely, an early D candidate covered by the clock launch stays suppressed.
+    {
+      const auto latch_db = analyze_latch_gating(true, false, 4.6, true, {.clock_delay = 0.6});
+      const auto arrival = max_gate_arrival(latch_db);
+      require(arrival.has_value(), "clock-controlled latch lost the gate arrival");
+      near(*arrival, 5.6, "clock-controlled latch did not retain its clock-to-Q delay");
+      const auto hold = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold && *hold >= 0.0, "early data bypassed the clock-controlled latch");
+    }
+
+    // The preceding window is specific to each pulse, including the period boundary.
+    {
+      const auto latch_db = analyze_latch_gating(true, false, 0.1, true, {.rise_latency = 0.5, .fall_latency = 0.5, .waveform = {0.0, 2.0, 5.0, 7.0}});
+      const auto hold = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold.has_value(), "multi-pulse latch lost its gate hold check");
+      near(*hold, -1.5, "multi-pulse latch selected the wrong transparency window");
+    }
+
+    // The local opening transition may originate from the opposite source edge.
+    for (double latency : {0.0, 1.0}) {
+      const auto latch_db = analyze_latch_gating(true, true, 0.1, true, {.rise_latency = latency, .fall_latency = latency, .inverted_clock = true});
+      const auto hold = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold.has_value(), "inverted latch clock lost its gate hold check");
+      near(*hold, latency == 0.0 ? 0.2 : -4.5, "inverted latch clock selected the wrong source edges");
+    }
+
+    // Only the output transition whose D-to-Q candidate is later should borrow.
+    for (bool fall_late : {false, true}) {
+      const auto latch_db = analyze_latch_gating(true, false, 4.6, true, {.data_delay = fall_late ? 0.2 : 0.6, .fall_data_delay = fall_late ? 0.6 : 0.2});
+      const auto rise = max_gate_arrival(latch_db, TransType::kRise);
+      const auto fall = max_gate_arrival(latch_db, TransType::kFall);
+      require(rise && fall, "latch lost one output transition");
+      near(*rise, fall_late ? 5.2 : 5.4, "rise borrowing used the wrong data delay");
+      near(*fall, fall_late ? 5.4 : 5.2, "fall borrowing used the wrong data delay");
+    }
+    {
+      const auto latch_db = analyze_latch_gating(true, false, 4.6, true, {.data_delay = 0.6, .fall_clock_delay = 0.6});
+      const auto rise = max_gate_arrival(latch_db, TransType::kRise);
+      const auto fall = max_gate_arrival(latch_db, TransType::kFall);
+      require(rise && fall, "asymmetric clock-to-Q lost one output transition");
+      near(*rise, 5.4, "rise borrowing used the wrong clock-to-Q delay");
+      near(*fall, 5.6, "fall clock launch used the wrong clock-to-Q delay");
+    }
+
+    // At closing the latch ceases to be transparent; at opening it becomes transparent.
+    for (double closing : {0.3 - 1e-6, 0.3, 0.3 + 1e-6}) {
+      const auto latch_db = analyze_latch_gating(true, false, 0.1, true, {.rise_latency = closing});
+      const auto hold = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold.has_value(), "closing boundary lost the gate hold check");
+      near(*hold, closing > 0.3 ? -4.5 : 0.2, "latch closing boundary changed transparency");
+    }
+    {
+      const auto latch_db = analyze_latch_gating(true, false, 4.8);
+      const auto arrival = max_gate_arrival(latch_db);
+      require(arrival.has_value(), "opening boundary lost the gate arrival");
+      near(*arrival, 5.2, "latch opening boundary changed the data arrival");
+    }
+
+    // Exercise the resolver against evaluated graph delays and unavailable replacement paths.
+    {
+      auto latch_db = analyze_latch_gating(true, false, 4.6, true, {.data_delay = 0.6});
+      TimingStateQuery query(latch_db);
+      auto find_arc = [&](const std::string& source) -> Arc& {
+        for (auto& arc : latch_db.graph().arcs()) {
+          if (arc.get_source_pin() == source && arc.get_sink_pin() == "latch:Q") {
+            return arc;
+          }
+        }
+        throw std::runtime_error("latch test arc is missing");
+      };
+      auto& dq = find_arc("latch:D");
+      auto& cq = find_arc("latch:GN");
+      const auto& source = latch_db.graph()
+                               .points()
+                               .at("latch:D")
+                               .get_path_state_map()
+                               .at(AnalysisType::kMax)
+                               .at(PathSourceType::kRegister)
+                               .at(TransType::kRise)
+                               .begin()
+                               ->second;
+      auto resolve = [&](AnalysisType mode) { return query.resolveDataArcLaunchArrival(dq, source, mode, TransType::kRise, 0.6); };
+      const auto borrowed = resolve(AnalysisType::kMax);
+      require(borrowed.has_value(), "evaluated data candidate was discarded");
+      near(*borrowed, 4.8, "negative borrowing retimed the original data launch");
+      cq.get_graph_delay_map()[AnalysisType::kMin][TransType::kFall][TransType::kRise] = 0.8;
+      require(!resolve(AnalysisType::kMin), "min analysis used the max clock-to-Q delay");
+      cq.set_is_disable_arc(true);
+      const auto disabled = resolve(AnalysisType::kMax);
+      require(disabled.has_value(), "disabled clock-to-Q incorrectly replaced the data path");
+      near(*disabled, 5.0, "uncovered data was not clamped to latch opening");
+      cq.set_is_disable_arc(false);
+      // An inout clock pin can retain a driver seed while its receiver blocks the opening edge.
+      latch_db.network().pins().at("latch:GN").set_direction(PinDirection::kInout);
+      latch_db.graph().simValues().setValue("latch:GN", TimingCaseValue::kNone, true);
+      latch_db.graph().simValues().setValue("latch:GN", TimingCaseValue::kRise);
+      const auto blocked = query.resolveDataArcLaunchArrival(dq, source, AnalysisType::kMax, TransType::kRise, 0.2);
+      require(blocked.has_value(), "blocked clock receiver incorrectly replaced the data path");
+      near(*blocked, 5.0, "blocked clock receiver did not retain the opening clamp");
+      latch_db.graph().simValues().setValue("latch:GN", TimingCaseValue::kNone);
+      latch_db.graph().points().at("latch:GN").get_path_state_map().clear();
+      const auto unseeded = resolve(AnalysisType::kMax);
+      require(unseeded.has_value(), "unseeded clock metadata incorrectly replaced the data path");
+      near(*unseeded, 5.0, "unseeded latch did not retain its opening clamp");
     }
   }
 }

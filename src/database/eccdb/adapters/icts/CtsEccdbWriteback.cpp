@@ -215,6 +215,25 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
         return summary;
       }
       writes_instance = current.source == DesignInstanceSource::kTiming && !immutable && (moved || current.master != master);
+      // Placement and resizing change pin access even if the endpoint list
+      // stays identical. Check all physical terms, including non-clock pins
+      // that are absent from the local CTS graph.
+      if (writes_instance) {
+        for (const auto term_id : netlist.instanceTerms(existing)) {
+          const auto& term = netlist.instanceTerm(term_id);
+          if (term.net) {
+            const auto& name = netlist.net(term.net).name;
+            if (design.dont_touch_nets().contains(name) || isPreexistingRoutedNet(name)) {
+              summary.reason = "protected_cts_instance_connection:" + current.name + "/" + name;
+              return summary;
+            }
+          }
+          if (term.special_net && !pgSignalUse(master_terms.masterTerm(term.master_term).use)) {
+            summary.reason = "protected_cts_instance_connection:" + current.name + "/" + netlist.net(term.special_net).name;
+            return summary;
+          }
+        }
+      }
     }
 
     std::vector<CtsPgTermBinding> pg_bindings;
@@ -306,6 +325,12 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
           return false;
         }
         source = netlist.blockTerm(term).net;
+      }
+      // Every existing endpoint came from a connected input clock net.
+      // Only pins of a planned new instance can legitimately lack a source.
+      if (!source && (!pin->get_inst() || design.isInputInst(pin->get_inst()->get_name()))) {
+        summary.reason = "cts_input_pin_disconnected:" + ::icts::Design::getPinFullName(pin);
+        return false;
       }
       if (preserved && (!existing || source != existing)) {
         summary.reason = "protected_cts_connection_edit:" + name;

@@ -764,6 +764,71 @@ TEST_F(NativeCtsEccdbAdapterTest, CannotDropNewFanoutAddedAfterMaterialization)
   EXPECT_EQ(netlist.instanceTerm(sink_one_clock).net, source_net);
 }
 
+TEST_F(NativeCtsEccdbAdapterTest, CannotMoveTimingInstanceOnProtectedNetEvenWhenConnectivityMatches)
+{
+  auto& netlist = design.netlistStorage();
+  auto cell = netlist.instance(sink_one);
+  cell.source = DesignInstanceSource::kTiming;
+  netlist.updateInstance(sink_one, cell);
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  auto constraints = makeClockData();
+  constraints.dont_touch_nets.insert("clk_src");
+  auto trace = wrapper.traceSdcClocks({.clock_data = &constraints});
+  ASSERT_TRUE(trace.ok());
+  ::icts::Design local;
+  ASSERT_TRUE(wrapper.readTraceClockTargets(local, trace.output.clock_targets));
+  local.applyEditConstraints(constraints);
+  ASSERT_NE(local.findInst("sink_one"), nullptr);
+  local.findInst("sink_one")->set_location({900, 200});
+  const auto result = wrapper.writeClocksDetailed(local, local.get_clocks());
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "protected_cts_instance_connection:sink_one/clk_src");
+  EXPECT_EQ(netlist.instance(sink_one).origin, cell.origin);
+  EXPECT_EQ(netlist.instanceTerm(sink_one_clock).net, source_net);
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, RejectsMovingClockCellWithRoutedNonClockPin)
+{
+  auto& netlist = design.netlistStorage();
+  auto cell = netlist.instance(sink_one);
+  cell.source = DesignInstanceSource::kTiming;
+  netlist.updateInstance(sink_one, cell);
+  netlist.connect(netlist.findInstanceTerm(sink_one, "D"), unrelated_net);
+  const auto wire = design.routingStorage().createWire(DesignWire{.net = unrelated_net});
+  ASSERT_TRUE(wire);
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_routed_data");
+  ASSERT_NE(clock, nullptr);
+  ASSERT_NE(local.findInst("sink_one"), nullptr);
+  local.findInst("sink_one")->set_location({900, 200});
+  const auto result = wrapper.writeClocksDetailed(local, {clock});
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "protected_cts_instance_connection:sink_one/data_keep");
+  EXPECT_FALSE(netlist.findInstance("cts_routed_data"));
+  EXPECT_EQ(netlist.instance(sink_one).origin, cell.origin);
+  EXPECT_TRUE(design.routingStorage().contains(wire));
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, CannotReconnectDetachedClockPinAfterMaterialization)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_detached");
+  ASSERT_NE(clock, nullptr);
+  auto& netlist = design.netlistStorage();
+  netlist.disconnect(sink_one_clock);
+  const auto result = wrapper.writeClocksDetailed(local, {clock});
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "cts_input_pin_disconnected:sink_one/CK");
+  EXPECT_FALSE(netlist.findInstance("cts_detached"));
+  EXPECT_FALSE(netlist.instanceTerm(sink_one_clock).net);
+  EXPECT_EQ(netlist.instanceTerm(sink_two_clock).net, source_net);
+}
+
 TEST_F(NativeCtsEccdbAdapterTest, RollsBackClockWritebackAfterInvalidEndpoint)
 {
   ::icts::Wrapper wrapper;
