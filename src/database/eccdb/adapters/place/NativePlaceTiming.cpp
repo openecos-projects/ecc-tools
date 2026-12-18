@@ -95,31 +95,7 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
       for (auto& [name, inst] : timing.network().instances()) {
         if (!changed.contains(inst.get_instance_id()))
           continue;
-        const DesignInstanceId id{static_cast<DesignEntity>(inst.get_instance_id())};
-        const auto& current = physical.design().netlistStorage().instance(id);
-        // Drop linked clock/check metadata before LinkNetwork binds the new
-        // Liberty cell. The topology and named pin/net records stay in place.
-        ista::Instance replacement;
-        replacement.set_instance_id(inst.get_instance_id());
-        replacement.set_instance_name(name);
-        replacement.set_cell_name(physical.master(current.master).name);
-        replacement.set_is_io_cell(inst.get_is_io_cell());
-        for (const auto& pin_name : inst.get_pin_name_list()) {
-          auto& pin = timing.network().pins().at(pin_name);
-          const auto terminal = physical.design().netlistStorage().findInstanceTerm(id, pin.get_pin_name());
-          if (!terminal)
-            continue;
-          Rect bounds;
-          bool found = false;
-          if (physical.isPlaced(id))
-            physical.forEachPlacedInstancePinGeometry(terminal, {.rectangle = [&](const auto& shape) {
-                                                        bounds = found ? bounds.united(shape.rectangle) : shape.rectangle;
-                                                        found = true;
-                                                      }});
-          pin.set_x(found ? (static_cast<double>(bounds.ll_x) + bounds.ur_x) / 2 : current.origin.x);
-          pin.set_y(found ? (static_cast<double>(bounds.ll_y) + bounds.ur_y) / 2 : current.origin.y);
-        }
-        inst = std::move(replacement);
+        adapters::refreshSizedStaInstance(physical, timing.network(), inst);
       }
     });
   }

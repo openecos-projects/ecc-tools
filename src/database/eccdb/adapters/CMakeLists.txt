@@ -146,6 +146,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
       PUBLIC
         ista_interface
       PRIVATE
+        eccdb_polygon_decomposition
         eccdb_core
         verilog
   )

@@ -22,6 +22,7 @@
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "service/connectivity/ConnectivityService.h"
+#include "service/geometry/PhysicalDesignService.h"
 #include "service/instance/InstanceService.h"
 #include "SpefParser.hh"
 #include "tech/TechStore.h"
@@ -159,6 +160,120 @@ class StaNativeAdapterTest : public testing::Test
   eccdb::DesignInstanceId sink;
   eccdb::DesignNetId net;
 };
+
+TEST_F(StaNativeAdapterTest, UsesIdbMasterPinAveragesBeforePlacementTransform)
+{
+  using namespace eccdb;
+  const auto layer = technology.createRoutingLayer(TechLayerInfo{.name = "M1"}, TechRoutingLayer{.width = 1});
+  const TechLayerId m1{layer.entity()};
+  const auto cell
+      = library.cellMasterStorage().createCellMaster({.name = "MULTI", .type = LibraryCellMasterType::kCore, .width = 40, .height = 40});
+  const auto a = library.masterTermStorage().createMasterTerm(
+      cell, {.name = "A", .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kSignal});
+  const auto b = library.masterTermStorage().createMasterTerm(
+      cell, {.name = "B", .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kSignal});
+  auto& ports = library.masterPortStorage();
+  ASSERT_TRUE(ports.createMasterPort(a, {.layer_clauses = {{.layer = m1, .geometry = {.rects = {{2, 5, 4, 10}}}}}}));
+  ASSERT_TRUE(ports.createMasterPort(a, {.layer_clauses = {{.layer = m1, .geometry = {.rects = {{12, 18, 20, 25}}}}}}));
+  const Polygon shape{{{0, 0}, {10, 0}, {10, 4}, {4, 4}, {4, 12}, {0, 12}}};
+  ASSERT_TRUE(ports.createMasterPort(b, {.layer_clauses = {{.layer = m1, .geometry = {.polygons = {shape}}}}}));
+  auto& netlist = design.netlistStorage();
+  ASSERT_TRUE(netlist.createInstance({.name = "normal",
+                                      .master = cell,
+                                      .origin = {100, 200},
+                                      .orientation = DesignOrientation::kN,
+                                      .placement_status = DesignPlacementStatus::kPlaced}));
+  ASSERT_TRUE(netlist.createInstance({.name = "rotated",
+                                      .master = cell,
+                                      .origin = {100, 200},
+                                      .orientation = DesignOrientation::kS,
+                                      .placement_status = DesignPlacementStatus::kPlaced}));
+
+  ASSERT_NO_THROW(ista::STAInterface::getInst().wrapDatabase());
+  const auto& pins = ista::DataManager::getInst().getDatabase().network().pins();
+  // iDB truncates the local average (9.5, 14.5) before rotating the pin.
+  EXPECT_EQ(pins.at("normal:A").get_x(), 109);
+  EXPECT_EQ(pins.at("normal:A").get_y(), 214);
+  EXPECT_EQ(pins.at("rotated:A").get_x(), 131);
+  EXPECT_EQ(pins.at("rotated:A").get_y(), 226);
+  // The equivalent vertical rectangles are (0,0)-(4,12) and (4,0)-(10,4).
+  EXPECT_EQ(pins.at("normal:B").get_x(), 104);
+  EXPECT_EQ(pins.at("normal:B").get_y(), 204);
+  EXPECT_EQ(pins.at("rotated:B").get_x(), 136);
+  EXPECT_EQ(pins.at("rotated:B").get_y(), 236);
+}
+
+TEST_F(StaNativeAdapterTest, IncrementalSizingMatchesFullProjectionForRotatedRectanglesAndPolygons)
+{
+  using namespace eccdb;
+  const auto layer = technology.createRoutingLayer(TechLayerInfo{.name = "M1"}, TechRoutingLayer{.width = 1});
+  const TechLayerId m1{layer.entity()};
+  const auto create_cell = [&](const std::string& name, uint32_t width) {
+    const auto cell
+        = library.cellMasterStorage().createCellMaster({.name = name, .type = LibraryCellMasterType::kCore, .width = width, .height = 40});
+    for (const auto* pin : {"A", "B"}) {
+      EXPECT_TRUE(library.masterTermStorage().createMasterTerm(
+          cell, {.name = pin, .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kSignal}));
+    }
+    return cell;
+  };
+  const auto small = create_cell("SMALL", 20);
+  const auto large = create_cell("LARGE", 40);
+  const auto a = library.masterTermStorage().findMasterTerm(large, "A");
+  const auto b = library.masterTermStorage().findMasterTerm(large, "B");
+  auto& ports = library.masterPortStorage();
+  ASSERT_TRUE(ports.createMasterPort(a, {.layer_clauses = {{.layer = m1, .geometry = {.rects = {{2, 5, 4, 10}, {12, 18, 20, 25}}}}}}));
+  const Polygon shape{{{0, 0}, {10, 0}, {10, 4}, {4, 4}, {4, 12}, {0, 12}}};
+  ASSERT_TRUE(ports.createMasterPort(b, {.layer_clauses = {{.layer = m1, .geometry = {.polygons = {shape}}}}}));
+  InstanceService instances{context};
+  const auto id = instances.create({.name = "resize",
+                                    .master = small,
+                                    .origin = {100, 200},
+                                    .orientation = DesignOrientation::kS,
+                                    .placement_status = DesignPlacementStatus::kPlaced});
+  STAI.wrapDatabase();
+  auto incremental = std::move(STADM.getDatabase().network());
+  auto& inst = incremental.instances().at("resize");
+  // LinkNetwork normally records these names after the initial projection.
+  inst.set_pin_name_list({"resize:A", "resize:B"});
+  instances.swapMasterCompatible(id, large);
+  adapters::refreshSizedStaInstance(PhysicalDesignService{context}, incremental, inst);
+  EXPECT_EQ(inst.get_cell_name(), "LARGE");
+  STAI.wrapDatabase();
+  const auto& full = STADM.getDatabase().network().pins();
+  for (const auto* name : {"resize:A", "resize:B"}) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(incremental.pins().at(name).get_x(), full.at(name).get_x());
+    EXPECT_EQ(incremental.pins().at(name).get_y(), full.at(name).get_y());
+  }
+}
+
+TEST_F(StaNativeAdapterTest, DistinguishesExplicitPortOriginsFromImplicitPinRectangles)
+{
+  using namespace eccdb;
+  const auto layer = technology.createRoutingLayer(TechLayerInfo{.name = "M1"}, TechRoutingLayer{.width = 1});
+  const TechLayerId m1{layer.entity()};
+  auto& netlist = design.netlistStorage();
+  DesignBlockPin first{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
+                       .placement_status = DesignPlacementStatus::kFixed,
+                       .origin = {100, 200},
+                       .orientation = DesignOrientation::kW,
+                       .rectangles = {{.layer = m1, .rectangle = {2, 4, 6, 8}}}};
+  auto second = first;
+  second.origin = {800, 400};
+  ASSERT_TRUE(netlist.createBlockTerm({.name = "ports", .direction = DesignBlockTermDirection::kInput}, {first, second}));
+  first.flags = DesignBlockPinFlag::kHasPlacement;
+  first.rectangles = {{.layer = m1, .rectangle = {-4, 5, -2, 10}}, {.layer = m1, .rectangle = {-20, 18, -12, 25}}};
+  ASSERT_TRUE(netlist.createBlockTerm({.name = "implicit", .direction = DesignBlockTermDirection::kInput}, {first}));
+
+  ASSERT_NO_THROW(ista::STAInterface::getInst().wrapDatabase());
+  const auto& pins = ista::DataManager::getInst().getDatabase().network().pins();
+  EXPECT_EQ(pins.at("ports").get_x(), 100);
+  EXPECT_EQ(pins.at("ports").get_y(), 200);
+  // Truncate (-9.5, 14.5) locally, then apply W and translate.
+  EXPECT_EQ(pins.at("implicit").get_x(), 86);
+  EXPECT_EQ(pins.at("implicit").get_y(), 191);
+}
 
 TEST_F(StaNativeAdapterTest, ProjectsSupplyAndTieDriverConstants)
 {

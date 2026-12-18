@@ -14,6 +14,7 @@
 #include "CtsEccdbAdapter.hh"
 #include "CtsEccdbEndpointDetail.h"
 #include "Logger.hh"
+#include "adapters/common/TimingPinLocation.h"
 #include "context/DatabaseContext.h"
 #include "design/Clock.hh"
 #include "design/Design.hh"
@@ -35,41 +36,6 @@ auto isOutputLike(LibraryMasterTermDirection direction) -> bool
 {
   return direction == LibraryMasterTermDirection::kOutput || direction == LibraryMasterTermDirection::kOutputTriState;
 }
-
-auto averageInstancePinLocation(const PhysicalDesignService& physical, DesignInstanceTermId pin, Point fallback) -> Point
-{
-  int64_t sum_x = 0;
-  int64_t sum_y = 0;
-  int64_t count = 0;
-  if (physical.isPlaced(physical.design().netlistStorage().instanceTerm(pin).instance)) {
-    physical.forEachPlacedInstancePinGeometry(pin, PhysicalGeometryVisitor{.rectangle =
-                                                                               [&](const PhysicalLayerRect& shape) {
-                                                                                 const auto center = shape.rectangle.center();
-                                                                                 sum_x += center.x;
-                                                                                 sum_y += center.y;
-                                                                                 ++count;
-                                                                               },
-                                                                           .polygon =
-                                                                               [&](const PhysicalLayerPolygon& shape) {
-                                                                                 for (const auto point : shape.points) {
-                                                                                   sum_x += point.x;
-                                                                                   sum_y += point.y;
-                                                                                   ++count;
-                                                                                 }
-                                                                               }});
-  }
-  if (count == 0) {
-    return fallback;
-  }
-  return Point{static_cast<int32_t>(sum_x / count), static_cast<int32_t>(sum_y / count)};
-}
-
-// Match iDB's RECT pin-anchor arithmetic: sum master-local rectangle
-// endpoints, divide once, then apply the instance placement transform.
-// Keep the original placed-center algorithm above for polygon pins: iDB
-// decomposes those into rectangles, which is a separate compatibility case.
-// This matches direct RECT inputs; expanded PATH/ITERATE geometry no longer
-// carries the LEF item provenance needed to reproduce iDB's ignored items.
 
 }  // namespace
 
@@ -120,34 +86,15 @@ auto averageInstancePinLocationLikeIdb(const PhysicalDesignService& physical, De
     return fallback;
   }
 
-  int64_t sum_x = 0;
-  int64_t sum_y = 0;
-  int64_t endpoint_count = 0;
-  bool has_polygon = false;
-  const PhysicalGeometryVisitor visitor{.rectangle =
-                                            [&](const PhysicalLayerRect& shape) {
-                                              const auto& rectangle = shape.rectangle;
-                                              sum_x += static_cast<int64_t>(rectangle.ll_x) + rectangle.ur_x;
-                                              sum_y += static_cast<int64_t>(rectangle.ll_y) + rectangle.ur_y;
-                                              endpoint_count += 2;
-                                            },
-                                        .polygon = [&](const PhysicalLayerPolygon&) { has_polygon = true; }};
-  for (const auto master_pin : physical.masterPorts(instance_term.master_term)) {
-    physical.forEachMasterPinGeometry(master_pin, visitor);
-  }
-  if (has_polygon) {
-    return averageInstancePinLocation(physical, pin, fallback);
-  }
-  if (endpoint_count == 0) {
-    return fallback;
-  }
-
-  const Point master_average{static_cast<int32_t>(sum_x / endpoint_count), static_cast<int32_t>(sum_y / endpoint_count)};
-  return physical.placeInstanceMasterPoint(instance_term.instance, master_average);
+  const auto anchor = adapters::timingMasterPinLocation(physical, instance_term.master_term);
+  return anchor ? physical.placeInstanceMasterPoint(instance_term.instance, *anchor) : fallback;
 }
 
 auto averageBlockPinLocation(const PhysicalDesignService& physical, DesignBlockTermId pin, Point fallback) -> Point
 {
+  if (const auto anchor = adapters::timingBlockPinLocation(physical, pin)) {
+    return *anchor;
+  }
   int64_t sum_x = 0;
   int64_t sum_y = 0;
   int64_t count = 0;

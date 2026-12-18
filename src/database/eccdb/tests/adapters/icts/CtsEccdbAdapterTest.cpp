@@ -279,6 +279,39 @@ TEST_F(NativeCtsEccdbAdapterTest, TracesSdcPortAndMaterializesWithoutIdbDesign)
   EXPECT_EQ(clock->get_loads().size(), 2U);
 }
 
+TEST_F(NativeCtsEccdbAdapterTest, MaterializesClockPortAndPolygonLeafAtIdbTimingAnchors)
+{
+  auto& netlist = design.netlistStorage();
+  const auto m1 = technology.findLayer("M1");
+  ASSERT_TRUE(m1);
+  DesignBlockPin port{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
+                      .placement_status = DesignPlacementStatus::kFixed,
+                      .origin = {100, 200},
+                      .orientation = DesignOrientation::kW,
+                      .rectangles = {{.layer = m1, .rectangle = {2, 4, 6, 8}}}};
+  ASSERT_TRUE(netlist.createBlockPin(clock_port, port));
+  port.origin = {800, 400};
+  ASSERT_TRUE(netlist.createBlockPin(clock_port, port));
+  const auto term = netlist.instanceTerm(sink_one_clock).master_term;
+  const Polygon shape{{{0, 0}, {10, 0}, {10, 4}, {4, 4}, {4, 12}, {0, 12}}};
+  ASSERT_TRUE(library.masterPortStorage().createMasterPort(term, {.layer_clauses = {{.layer = m1, .geometry = {.polygons = {shape}}}}}));
+
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  const auto clock_data = makeClockData();
+  const auto trace = wrapper.traceSdcClocks(::icts::SdcClockTraceInput{.clock_data = &clock_data, .max_fanout = 32U});
+  ASSERT_TRUE(trace.ok()) << trace.message;
+  ::icts::Design cts_design;
+  ASSERT_TRUE(wrapper.readTraceClockTargets(cts_design, trace.output.clock_targets));
+  const auto* clock = cts_design.findClock("CLK", "clk_src");
+  ASSERT_NE(clock, nullptr);
+  ASSERT_NE(clock->get_clock_source(), nullptr);
+  EXPECT_EQ(clock->get_clock_source()->get_location(), (::icts::Point<int>{100, 200}));
+  const auto* leaf = cts_design.findPin("sink_one/CK");
+  ASSERT_NE(leaf, nullptr);
+  EXPECT_EQ(leaf->get_location(), (::icts::Point<int>{504, 104}));
+}
+
 TEST_F(NativeCtsEccdbAdapterTest, TracesIcgAndMaterializesGatedSinks)
 {
   idb::LibCell gate("ICG", nullptr);

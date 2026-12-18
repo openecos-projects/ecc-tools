@@ -25,6 +25,7 @@
 #include "ReadParasitics.hpp"
 #include "spef/SpefParser.hh"
 #include "adapters/common/LogicConstants.h"
+#include "adapters/common/TimingPinLocation.h"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "storage/design/DesignStore.h"
@@ -216,6 +217,19 @@ struct BoundsAccumulator
   }
 };
 
+void setInstancePinLocation(Pin& pin, const eccdb::PhysicalDesignService& physical, eccdb::DesignInstanceId instance,
+                            eccdb::LibraryMasterTermId term, eccdb::Point location, eccdb::adapters::MasterPinAnchors* cache = nullptr)
+{
+  if (physical.isPlaced(instance)) {
+    const auto anchor = cache ? cache->get(term) : eccdb::adapters::timingMasterPinLocation(physical, term);
+    if (anchor) {
+      location = physical.placeInstanceMasterPoint(instance, *anchor);
+    }
+  }
+  pin.set_x(location.x);
+  pin.set_y(location.y);
+}
+
 void setLocation(Pin& pin, const BoundsAccumulator& bounds, const eccdb::Point fallback)
 {
   if (bounds.has_value) {
@@ -255,6 +269,7 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
   std::unordered_map<std::string, std::string> net_names;
   std::unordered_map<uint64_t, std::string> instance_pin_names;
   std::unordered_map<uint64_t, std::string> io_pin_names;
+  eccdb::adapters::MasterPinAnchors master_anchors{physical};
 
   if (physical.hasDesignInfo()) {
     network.setName(design.globalStorage().info().name);
@@ -308,13 +323,7 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
       if (const auto value = constants.pinValue(instance_pin.net, instance_pin.special_net)) {
         target_pin.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
       }
-      BoundsAccumulator bounds;
-      if (physical.isPlaced(instance_id)) {
-        physical.forEachPlacedInstancePinGeometry(
-            pin_id, {.rectangle = [&](const auto& rectangle) { bounds.add(rectangle.rectangle); },
-                     .polygon = [&](const auto& polygon) { bounds.add(polygon.points); }});
-      }
-      setLocation(target_pin, bounds, instance.origin);
+      setInstancePinLocation(target_pin, physical, instance_id, instance_pin.master_term, instance.origin, &master_anchors);
       network.pins().try_emplace(full_name, std::move(target_pin));
       instance_pin_names.emplace(static_cast<uint64_t>(pin_id.packed()), full_name);
     }
@@ -335,10 +344,15 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
       target.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
     }
     target.set_is_port(true);
-    BoundsAccumulator bounds;
-    physical.forEachIoPinGeometry(pin_id, {.rectangle = [&](const auto& rectangle) { bounds.add(rectangle.rectangle); },
+    if (const auto anchor = eccdb::adapters::timingBlockPinLocation(physical, pin_id)) {
+      target.set_x(anchor->x);
+      target.set_y(anchor->y);
+    } else {
+      BoundsAccumulator bounds;
+      physical.forEachIoPinGeometry(pin_id, {.rectangle = [&](const auto& rectangle) { bounds.add(rectangle.rectangle); },
                                             .polygon = [&](const auto& polygon) { bounds.add(polygon.points); }});
-    setLocation(target, bounds, {});
+      setLocation(target, bounds, {});
+    }
     network.pins().try_emplace(pin_name, std::move(target));
     io_pin_names.emplace(static_cast<uint64_t>(pin_id.packed()), pin_name);
   });
@@ -395,6 +409,28 @@ void bindStaSource(ista::STAInterface& interface, DatabaseContext* context, ista
   interface.setDatabaseWrapper([context](const ista::NativeTimingInputs& timing_inputs) {
     ista::detail::populateDatabaseFromEccdb(*context, timing_inputs);
   });
+}
+
+void refreshSizedStaInstance(const PhysicalDesignService& physical, ista::Network& network, ista::Instance& inst)
+{
+  const DesignInstanceId id{static_cast<DesignEntity>(inst.get_instance_id())};
+  const auto& current = physical.design().netlistStorage().instance(id);
+  // Drop linked clock/check metadata before LinkNetwork binds the new
+  // Liberty cell. The topology and named pin/net records stay in place.
+  ista::Instance replacement;
+  replacement.set_instance_id(inst.get_instance_id());
+  replacement.set_instance_name(inst.get_instance_name());
+  replacement.set_cell_name(physical.master(current.master).name);
+  replacement.set_is_io_cell(inst.get_is_io_cell());
+  for (const auto& pin_name : inst.get_pin_name_list()) {
+    auto& pin = network.pins().at(pin_name);
+    const auto terminal = physical.design().netlistStorage().findInstanceTerm(id, pin.get_pin_name());
+    if (!terminal)
+      continue;
+    const auto master_term = physical.design().netlistStorage().instanceTerm(terminal).master_term;
+    ista::setInstancePinLocation(pin, physical, id, master_term, current.origin);
+  }
+  inst = std::move(replacement);
 }
 
 }  // namespace eccdb::adapters

@@ -109,6 +109,7 @@ def test_sta_captures_filler_clock_tree(gcd_inputs, tmp_path, load_mask):
 def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
     open_design, libs = gcd_inputs
     db = open_design("cts")
+    initial_instances = db.netlist.instance_count()
     summary = tmp_path / "cts.step.json"
     timing = tmp_path / "cts.timing.json"
     db.run_cts(FIXTURE / "config/cts_ecc.json", {
@@ -121,7 +122,8 @@ def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
     })
 
     cts = json.loads(summary.read_text())["cts"]
-    assert cts["buffer_num"] == 6
+    added_buffers = db.netlist.instance_count() - initial_instances
+    assert cts["buffer_num"] == added_buffers > 0
     assert cts["buffer_area"] > 0
     assert 0 < cts["clock_path_min_buffer"] <= cts["clock_path_max_buffer"]
     assert 0 < cts["max_clock_wirelength"] <= cts["total_clock_wirelength"]
@@ -131,8 +133,16 @@ def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
     assert facts["availability"] == "available"
     assert facts["analysis_stage"] == "cts_fast_sta_post_optimization"
     assert facts["clock_count"] == len(facts["clocks"]) == 1
-    assert facts["clocks"][0]["sink_count"] == 36
-    assert db.packs.clock_tree_summary()["nodes"] == 51
+    clock = facts["clocks"][0]
+    assert clock["sink_count"] == 36
+    assert clock["leaf_sink_count"] == 34
+    assert clock["gate_input_count"] == 2
+    # One root, all sink pins (including gate inputs), the gate outputs,
+    # and both pins of every buffer inserted into this single clock tree.
+    tree = db.packs.clock_tree_summary()
+    assert tree["roots"] == 1
+    assert tree["nodes"] == 1 + clock["sink_count"] + clock["gate_input_count"] + 2 * added_buffers
+    assert tree["edges"] == tree["nodes"] - 1
     assert facts["worst_optimized_skew_ns"] == max(c["optimized_skew_ns"] for c in facts["clocks"])
     assert facts["worst_max_insertion_latency_ns"] == max(c["max_insertion_latency_ns"] for c in facts["clocks"])
     assert facts["target_unmet_count"] == sum(not c["target_met"] for c in facts["clocks"])

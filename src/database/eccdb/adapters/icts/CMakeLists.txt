@@ -31,6 +31,7 @@ target_link_libraries(
     icts_source_data_manager_io
     icts_source_data_manager_adapter_sdc
   PRIVATE
+    eccdb_polygon_decomposition
     eccdb_core
     ecc_replay_capture
     eccdb_ista_adapter

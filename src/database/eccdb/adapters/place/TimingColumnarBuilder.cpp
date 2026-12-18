@@ -8,6 +8,7 @@
 
 #include "TimingColumns.h"
 #include "TimingData.hpp"
+#include "adapters/common/TimingPinLocation.h"
 #include "geometry/PhysicalDesignService.h"
 #include "storage/library/LibraryStore.h"
 
@@ -360,12 +361,12 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
       const auto term = master_id ? physical.library().masterTermStorage().findMasterTerm(master_id, port.name) : LibraryMasterTermId{};
       Rect bounds;
       bool found = false;
-      if (term)
-        for (auto port_id : physical.masterPorts(term))
-          physical.forEachMasterPinGeometry(port_id, {.rectangle = [&](const PhysicalLayerRect& shape) {
-                                              bounds = found ? bounds.united(shape.rectangle) : shape.rectangle;
-                                              found = true;
-                                            }});
+      if (term) {
+        adapters::forEachMasterPinRectangle(physical, term, [&](Rect rect) {
+          bounds = found ? bounds.united(rect) : rect;
+          found = true;
+        });
+      }
       const auto center = bounds.center();
       flat_lib_pin_offset_x.push_back(center.x);
       flat_lib_pin_offset_y.push_back(center.y);

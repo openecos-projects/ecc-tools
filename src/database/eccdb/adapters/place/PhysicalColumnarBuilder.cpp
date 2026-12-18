@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "PlaceSession.h"
+#include "adapters/common/TimingPinLocation.h"
 #include "geometry/PhysicalDesignService.h"
 #include "session/ChipSession.h"
 
@@ -45,24 +46,6 @@ const char* orientation(DesignOrientation value)
   constexpr const char* names[] = {"N_R0", "S_R180", "E_R270", "W_R90", "FN_MY", "FS_MX", "FE_MY90", "FW_MX90"};
   return names[static_cast<unsigned>(value)];
 }
-
-struct PinCenter
-{
-  int64_t x = 0;
-  int64_t y = 0;
-  int count = 0;
-
-  PhysicalGeometryVisitor visitor()
-  {
-    return {.rectangle = [this](const PhysicalLayerRect& shape) {
-      x += static_cast<int64_t>(shape.rectangle.ll_x) + shape.rectangle.ur_x;
-      y += static_cast<int64_t>(shape.rectangle.ll_y) + shape.rectangle.ur_y;
-      count += 2;
-    }};
-  }
-
-  Point value(Point fallback) const { return count ? Point{static_cast<int32_t>(x / count), static_cast<int32_t>(y / count)} : fallback; }
-};
 
 }  // namespace
 
@@ -219,29 +202,31 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   obstacles &= box(core);
   const auto fixed_area = static_cast<double>(bp::area(obstacles));
 
+  adapters::MasterPinAnchors anchors{physical};
   std::vector<DesignBlockTermId> io_order = netlist.blockTerms();
   std::ranges::reverse(io_order);
   for (const auto id : io_order) {
     const auto& term = netlist.blockTerm(id);
-    PinCenter center;
-    Point fallback{-1, -1};
+    Point point{-1, -1};
     bool placed = false;
     if (!term.pins.empty()) {
       const auto& pin = netlist.blockPin(term.pins.front());
       placed = (pin.flags & DesignBlockPinFlag::kHasPlacement) && pin.placement_status != DesignPlacementStatus::kUnplaced;
-      if (placed)
-        fallback = pin.origin;
-      if (pin.flags & DesignBlockPinFlag::kExplicit)
-        physical.forEachBlockPinGeometry(term.pins.front(), center.visitor());
+      if (placed) {
+        point = pin.origin;
+      } else if (pin.flags & DesignBlockPinFlag::kExplicit) {
+        // Preserve the existing geometry fallback for an unplaced PORT.
+        adapters::detail::TimingPinAverage average;
+        physical.forEachBlockPinGeometry(term.pins.front(), {.rectangle = [&](const auto& shape) { average.add(shape.rectangle); }});
+        point = average.location().value_or(point);
+      }
     }
-    Point point = center.value(fallback);
     if (!placed && term.net) {
-      physical.forEachNetPin(term.net, {.instance_pin = [&](auto pin, const auto&, const auto& inst, const auto& master_term) {
+      physical.forEachNetPin(term.net, {.instance_pin = [&](auto, const auto& iterm, const auto& inst, const auto& master_term) {
                                if (master_term.name == "PAD" && pad(physical.master(inst.master).type)
                                    && inst.placement_status != DesignPlacementStatus::kUnplaced) {
-                                 PinCenter pad_center;
-                                 physical.forEachPlacedInstancePinGeometry(pin, pad_center.visitor());
-                                 point = pad_center.value(inst.origin);
+                                 const auto local = anchors.get(iterm.master_term);
+                                 point = local ? physical.placeInstanceMasterPoint(iterm.instance, *local) : inst.origin;
                                }
                              }});
     }
@@ -286,10 +271,14 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     physical.forEachNetPin(id, {
                                    .instance_pin =
                                        [&](auto pin, const auto& term, const auto& inst, const auto& master_term) {
-                                         PinCenter center;
-                                         for (const auto port : master_term.ports)
-                                           physical.forEachMasterPinGeometry(port, center.visitor());
-                                         const auto point = center.value({-1 - inst.origin.x, -1 - inst.origin.y});
+                                         const auto anchor = anchors.get(term.master_term);
+                                         Point point{-1 - inst.origin.x, -1 - inst.origin.y};
+                                         if (anchor && inst.placement_status == DesignPlacementStatus::kUnplaced) {
+                                           point = *anchor;
+                                         } else if (anchor) {
+                                           const auto& master = physical.master(inst.master);
+                                           point = placeMasterPoint(*anchor, {}, inst.orientation, master.width, master.height);
+                                         }
                                          const auto index
                                              = addPin(instance_nodes.at(term.instance.packed()), inst.name + ":" + master_term.name, point);
                                          instance_pins.emplace(pin.packed(), index);

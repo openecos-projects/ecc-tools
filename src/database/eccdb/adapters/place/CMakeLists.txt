@@ -11,7 +11,7 @@ add_library(eccdb_place_adapter
 )
 target_compile_features(eccdb_place_adapter PUBLIC cxx_std_20)
 target_link_libraries(eccdb_place_adapter PUBLIC eccdb_core
-    PRIVATE eccdb_ista_adapter eccdb_irt_adapter ista_data_manager liberty spef)
+    PRIVATE eccdb_ista_adapter eccdb_irt_adapter eccdb_polygon_decomposition ista_data_manager liberty spef)
 if(NOT TARGET Boost::polygon)
     add_library(Boost::polygon INTERFACE IMPORTED)
     target_link_libraries(Boost::polygon INTERFACE Boost::headers)

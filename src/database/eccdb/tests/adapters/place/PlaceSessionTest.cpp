@@ -127,39 +127,18 @@ TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
   EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
 }
 
-TEST_F(PlaceSessionTest, SizingAndBufferCommitsPublishBeforeConcurrentReads)
+// Both timing tests use a compatible pair of Liberty cells.
+struct BufferLibrary
 {
-  struct PublicationObserver final : DatabaseObserver
-  {
-    explicit PublicationObserver(DatabaseContext& context) : context(context) {}
+  std::filesystem::path path;
+  ~BufferLibrary() { std::filesystem::remove_all(path); }
+};
 
-    void afterChange(const DatabaseChange&) noexcept override
-    {
-      ++publications;
-      EXPECT_THROW(static_cast<void>(context.freezeReads()), std::logic_error);
-      startReader();
-      reader_started.wait(false);
-    }
-
-    void startReader()
-    {
-      publishing.store(true);
-      publishing.notify_one();
-    }
-
-    DatabaseContext& context;
-    std::atomic<bool> publishing{false};
-    std::atomic<bool> reader_started{false};
-    unsigned publications = 0;
-  };
-
+void writeBufferLibrary(BufferLibrary& scratch)
+{
   auto pattern = (std::filesystem::temp_directory_path() / "place-timing-test-XXXXXX").string();
   ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
-  struct ScratchDirectory
-  {
-    std::filesystem::path path;
-    ~ScratchDirectory() { std::filesystem::remove_all(path); }
-  } scratch{pattern};
+  scratch.path = pattern;
   const auto liberty = scratch.path / "buffers.lib";
   {
     std::ofstream output(liberty);
@@ -191,11 +170,98 @@ TEST_F(PlaceSessionTest, SizingAndBufferCommitsPublishBeforeConcurrentReads)
     }
     output << "}\n";
   }
+}
 
+TEST_F(PlaceSessionTest, SizingPreservesOrientedPhysicalOffsetsAndLocalLibertyBounds)
+{
+  BufferLibrary scratch;
+  ASSERT_NO_FATAL_FAILURE(writeBufferLibrary(scratch));
+  const auto layer = db->technology().createRoutingLayer(TechLayerInfo{.name = "M1"}, TechRoutingLayer{.width = 1});
+  const TechLayerId m1{layer.entity()};
+  auto& terms = db->library().masterTermStorage();
+  auto& ports = db->library().masterPortStorage();
+  const auto a = terms.findMasterTerm(small, "A");
+  const auto y = terms.findMasterTerm(large, "Y");
+  ASSERT_TRUE(ports.createMasterPort(a, {.layer_clauses = {{.layer = m1, .geometry = {.rects = {{2, 5, 4, 10}, {12, 18, 20, 25}}}}}}));
+  const Polygon shape{{{0, 0}, {10, 0}, {10, 4}, {4, 4}, {4, 12}, {0, 12}}};
+  ASSERT_TRUE(ports.createMasterPort(y, {.layer_clauses = {{.layer = m1, .geometry = {.polygons = {shape}}}}}));
+  PlaceSession place(
+      db, {.timing_model_only = true, .liberty_paths = {(scratch.path / "buffers.lib").string()}, .work_dir = scratch.path.string()});
+  const std::array x{100.0, 500.0}, row{200.0, 200.0};
+  ASSERT_EQ(place.applyPlacement(x, row, "row"), 2);
+  ASSERT_NO_THROW(place.refreshTiming("full_rebuild"));
+  ASSERT_EQ(place.applySizing(std::array{0}, std::array<std::string, 1>{"BUF2"}), 1);
+  const auto physical = place.physicalTable();
+  ASSERT_EQ(physical->strings.at("pin_names"), (std::vector<std::string>{"driver:Y", "sink:A"}));
+  // FS mirrors the local anchors (4,4) and (9,14) in a 200 DBU row.
+  EXPECT_EQ(column<float>(physical, "pin_offset_x"), (std::vector<float>{4, 9}));
+  EXPECT_EQ(column<float>(physical, "pin_offset_y"), (std::vector<float>{196, 186}));
+  const auto timing = place.refreshTiming("incremental_sizing");
+  EXPECT_EQ(std::get<std::string>(timing->scalars.at("timing_refresh_mode")), "incremental_sizing");
+  // Unlike placed pin offsets, the library table carries local bounding-box centers.
+  const auto& cells = timing->strings.at("flat_libcell_names");
+  const auto cell = std::ranges::find(cells, "BUF2");
+  ASSERT_NE(cell, cells.end());
+  const auto& starts = column<int32_t>(timing, "cell_id_2_libpin_id_start");
+  const auto& pins = timing->strings.at("flat_lib_pin_names");
+  const auto index = cell - cells.begin();
+  const auto end = pins.begin() + starts.at(index + 1);
+  const auto pin = std::find(pins.begin() + starts.at(index), end, "Y");
+  ASSERT_NE(pin, end);
+  EXPECT_EQ(column<float>(timing, "flat_lib_pin_offset_x").at(pin - pins.begin()), 5);
+  EXPECT_EQ(column<float>(timing, "flat_lib_pin_offset_y").at(pin - pins.begin()), 6);
+}
+
+TEST_F(PlaceSessionTest, ExplicitIoNodeUsesPortOrigin)
+{
+  const auto layer = db->technology().createRoutingLayer(TechLayerInfo{.name = "M1"}, TechRoutingLayer{.width = 1});
+  const DesignBlockPin port{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
+                            .placement_status = DesignPlacementStatus::kFixed,
+                            .origin = {100, 200},
+                            .orientation = DesignOrientation::kW,
+                            .rectangles = {{.layer = TechLayerId{layer.entity()}, .rectangle = {2, 4, 6, 8}}}};
+  ASSERT_TRUE(db->design().netlistStorage().createBlockTerm({.name = "io", .direction = DesignBlockTermDirection::kInput}, {port}));
+  const auto physical = session->physicalTable();
+  const auto& names = physical->strings.at("node_names");
+  const auto node = std::ranges::find(names, "io");
+  ASSERT_NE(node, names.end());
+  EXPECT_EQ(column<float>(physical, "node_x").at(node - names.begin()), 100);
+  EXPECT_EQ(column<float>(physical, "node_y").at(node - names.begin()), 200);
+}
+
+TEST_F(PlaceSessionTest, SizingAndBufferCommitsPublishBeforeConcurrentReads)
+{
+  struct PublicationObserver final : DatabaseObserver
+  {
+    explicit PublicationObserver(DatabaseContext& context) : context(context) {}
+
+    void afterChange(const DatabaseChange&) noexcept override
+    {
+      ++publications;
+      EXPECT_THROW(static_cast<void>(context.freezeReads()), std::logic_error);
+      startReader();
+      reader_started.wait(false);
+    }
+
+    void startReader()
+    {
+      publishing.store(true);
+      publishing.notify_one();
+    }
+
+    DatabaseContext& context;
+    std::atomic<bool> publishing{false};
+    std::atomic<bool> reader_started{false};
+    unsigned publications = 0;
+  };
+
+  BufferLibrary scratch;
+  ASSERT_NO_FATAL_FAILURE(writeBufferLibrary(scratch));
+  const auto liberty = scratch.path / "buffers.lib";
   auto& context = db->context();
   PublicationObserver observer{context};
   context.addObserver(observer);
-  PlaceSession peer(db, {.timing_model_only = true, .liberty_paths = {liberty.string()}, .work_dir = pattern});
+  PlaceSession peer(db, {.timing_model_only = true, .liberty_paths = {liberty.string()}, .work_dir = scratch.path.string()});
   const auto check_commit = [&](const auto& mutate, const std::vector<float>& widths, std::size_t net_count, std::string_view sink_net) {
     const auto before_timing = peer.refreshTiming("incremental_sizing");
     const auto revision = context.revision();
