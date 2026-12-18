@@ -22,10 +22,12 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ClockTreeModel.hh"
@@ -80,7 +82,9 @@ struct ClockEvalState
   std::vector<Branch> branches;
   TimingWindow endpoints;
   Electrical violations;
+  std::array<std::size_t, 3> native_violations{};
   std::size_t full_track_violations = 0U;
+  std::size_t projected_slew_violations = 0U;
   std::optional<std::vector<std::string>> external_pad_cap_violations = std::nullopt;
   double late_rise_sum_ns = 0.0;
   std::size_t late_rise_sinks = 0;
@@ -91,8 +95,38 @@ struct ClockEvalState
   std::string clock_name = {};
   std::vector<ClockPathBudget> clock_paths;
   bool has_fixed_subtree_boundary = false;
+  bool independent_routes = false;
   std::vector<EditableSubtreeTiming> editable_subtrees;
+  [[nodiscard]] auto sharedBoundary() const -> bool { return !independent_routes && has_fixed_subtree_boundary; }
 };
+
+struct ClockWns
+{
+  double setup = 0.0;
+  double hold = 0.0;
+  bool valid = true;
+};
+
+auto MeasureClockWns(std::span<const ClockEvalState> clocks) -> ClockWns;
+struct DelayConflict
+{
+  NodeId early;
+  NodeId late;
+};
+auto PreservesMainRise(Checkpoint checkpoint, const ClockEvalState& before, const ClockEvalState& after, double target_ns,
+                       std::vector<DelayConflict>* conflicts = nullptr) -> bool;
+auto PreservesConnectedDelay(const ClockEvalState& before, const ClockEvalState& after, double target_ns, std::vector<DelayConflict>* conflicts = nullptr)
+    -> bool;
+
+struct ConnectedTimingSummary
+{
+  std::size_t connected_groups = 0U;
+  std::size_t unpaired_leaves = 0U;
+  double main_connected_leaf_skew_ns = 0.0;
+};
+
+auto lateRiseSkew(const ClockEvalState& clock) -> std::optional<double>;
+auto reportConnectedTiming(const ClockEvalState& clock, double target_ns, std::string_view label = "Clock timing connectivity") -> ConnectedTimingSummary;
 
 auto PreservesMaterializedElectrical(const ClockEvalState& before, const ClockEvalState& after) -> bool;
 auto AcceptElectricalRepair(const ClockEvalState& before, const ClockEvalState& after) -> bool;
@@ -104,7 +138,11 @@ auto PreservesEditableSubtreeSkew(const ClockEvalState& before, const ClockEvalS
 auto AcceptAreaRecovery(const ClockEvalState& before, const ClockEvalState& after, double delay_baseline_ns, double target_ns) -> bool;
 auto AcceptFinalAreaRecovery(const ClockEvalState& before, const ClockEvalState& after, double target_ns) -> bool;
 auto ExcludeRefinementCulprits(std::vector<ClockTreeEdit>& edits, const ClockEvalState& before, const ClockEvalState& after, double allowed_latest_ns,
-                               double allowed_skew_ns, bool protects_clock_paths = false, double target_ns = 0.0) -> void;
+                               double allowed_skew_ns, bool protects_clock_paths = false, double target_ns = 0.0,
+                               std::span<const std::size_t> failed_checks = {}, std::span<const DelayConflict> conflicts = {}, bool trace_supply = false)
+    -> void;
+
+using FullTrackLoads = std::unordered_map<std::string_view, double>;
 
 struct ClockOptContext
 {
@@ -131,7 +169,8 @@ auto BuildDesignNetOwnership(const Design& design) -> DesignNetOwnership;
 auto ClockSlewLimitByEdge(const Config& config, const SdcClockData& constraints, const std::string& clock_name) -> std::array<double, 2>;
 
 auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, const FastSTA& sta, FastStaContextId timing,
-                        double slew_target_ns, const std::array<double, 2>& hard_slew_limit_by_edge_ns, const DesignNetOwnership* ownership = nullptr)
+                        double slew_target_ns, const std::array<double, 2>& hard_slew_limit_by_edge_ns, const DesignNetOwnership* ownership = nullptr,
+                        const FullTrackLoads* unchanged_full_track = nullptr, const std::unordered_set<std::string>* dirty_nets = nullptr)
     -> std::optional<ClockEvalState>;
 class ClockPlacementJournal
 {
@@ -156,6 +195,18 @@ class ClockPlacementJournal
   std::unique_ptr<Graph> _graph;
 };
 
+// A materialization view lets a checkpoint release all pricing scratch
+// before submitting the independently proposed clocks to FastSTA.
+struct ClockEditView
+{
+  const std::vector<Branch>& nodes;
+  const Wrapper* wrapper;
+  bool topology;
+};
+
+auto ApplyClockTreeEdits(Design& design, ClockLayout& layout, std::size_t clock_index, unsigned checkpoint, ClockEditView view,
+                         std::unordered_set<std::string>& inserted_balancing, ClockPlacementJournal* placement_undo = nullptr,
+                         std::unordered_set<std::string>* edited_nets = nullptr, ClockLayoutJournal* layout_undo = nullptr) -> bool;
 auto ApplyClockTreeEdits(Design& design, ClockLayout& layout, std::size_t clock_index, unsigned checkpoint, const ClockTreeModel& tree,
                          std::unordered_set<std::string>& inserted_balancing, ClockPlacementJournal* placement_undo = nullptr,
                          std::unordered_set<std::string>* edited_nets = nullptr, ClockLayoutJournal* layout_undo = nullptr) -> bool;

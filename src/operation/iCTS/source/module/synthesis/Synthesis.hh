@@ -37,7 +37,7 @@ struct DataManagerStatus;
 
 auto CommitSynthesisCandidate(DataManager& data_manager, std::unique_ptr<Design> design, ClockLayout clock_layout, SynthesisTraceSummary summary,
                               DataManagerStatus& commit_status, ScopedFastStaContext* reusable_routes = nullptr, OptimizationSummary* optimization = nullptr,
-                              bool reject_electrical_regression = false) -> SynthesisTraceSummary;
+                              bool reject_electrical_regression = false, ScopedFastStaContext* verified_timing = nullptr) -> SynthesisTraceSummary;
 
 class Synthesis
 {

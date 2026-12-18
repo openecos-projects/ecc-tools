@@ -186,13 +186,21 @@ auto ApplyClockTreeEdits(Design& design, ClockLayout& layout, std::size_t clock_
                          std::unordered_set<std::string>& inserted_balancing, ClockPlacementJournal* placement_undo,
                          std::unordered_set<std::string>* edited_nets, ClockLayoutJournal* layout_undo) -> bool
 {
+  return ApplyClockTreeEdits(design, layout, clock_index, checkpoint, ClockEditView{tree.nodes(), tree.environment().wrapper, tree.hasTopologyEdits()},
+                             inserted_balancing, placement_undo, edited_nets, layout_undo);
+}
+
+auto ApplyClockTreeEdits(Design& design, ClockLayout& layout, std::size_t clock_index, unsigned checkpoint, ClockEditView view,
+                         std::unordered_set<std::string>& inserted_balancing, ClockPlacementJournal* placement_undo,
+                         std::unordered_set<std::string>* edited_nets, ClockLayoutJournal* layout_undo) -> bool
+{
   auto* clock = design.get_clocks().at(clock_index);
   auto* projected = layout.findClock(clock_index);
   if (clock == nullptr || projected == nullptr) {
     return false;
   }
-  const auto& nodes = tree.nodes();
-  if (placement_undo != nullptr && tree.hasTopologyEdits()
+  const auto& nodes = view.nodes;
+  if (placement_undo != nullptr && view.topology
       && std::ranges::any_of(nodes, [](const Branch& branch) { return branch.new_buffer ? branch.active : !branch.active; })) {
     return false;
   }
@@ -228,7 +236,7 @@ auto ApplyClockTreeEdits(Design& design, ClockLayout& layout, std::size_t clock_
       const auto in_use = [&](const std::string& stem) {
         const auto inst_name = stem + "_buf";
         const auto net_name = stem + "_net";
-        const auto* wrapper = tree.environment().wrapper;
+        const auto* wrapper = view.wrapper;
         return design.findInst(inst_name) != nullptr || design.findNet(net_name) != nullptr || design.findPin(inst_name + "/" + cell.input_port) != nullptr
                || design.findPin(inst_name + "/" + cell.output_port) != nullptr
                || (wrapper != nullptr && wrapper->hasPreexistingClockEditName(inst_name, net_name));

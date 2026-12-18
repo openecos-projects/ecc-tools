@@ -1208,23 +1208,25 @@ END BUF_X2
         models.replace(cap, std::string_view("capacitance : 0.01;").size(), "capacitance : 0.003;");
       }
       constexpr int columns = 80;
-      constexpr int rows = 32;
+      // Interleave empty rows for the inserted gate feeders in the scale fixture.
+      const int row_pitch = stress_slew ? 1 : 2;
+      const int rows = 32 * row_pitch;
       std::ostringstream def;
       def << "VERSION 5.8 ; DIVIDERCHAR \"/\" ; BUSBITCHARS \"[]\" ; DESIGN cascade ; UNITS DISTANCE MICRONS 1000 ;\n"
           << "DIEAREA ( 0 0 ) ( " << columns * 1000 << ' ' << rows * 1000 << " ) ;\n";
       for (int row = 0; row < rows; ++row) {
         def << "ROW row" << row << " LIFECYCLE_SITE 0 " << row * 1000 << " N DO " << columns * 10 << " BY 1 STEP 100 0 ;\n";
       }
-      def << "TRACKS X 0 DO 801 STEP 100 LAYER M1 M2 ; TRACKS Y 0 DO 321 STEP 100 LAYER M1 M2 ;\n"
+      def << "TRACKS X 0 DO " << columns * 10 + 1 << " STEP 100 LAYER M1 M2 ; TRACKS Y 0 DO " << rows * 10 + 1 << " STEP 100 LAYER M1 M2 ;\n"
           << "COMPONENTS " << cascaded_gate_count + terminal_count + 1U << " ;\n"
           << "- parent PARENT_GATE + FIXED ( 1000 1000 ) N ;\n"
           << "- sink DFF_X1 + PLACED ( 4000 1000 ) N ;\n";
       for (std::size_t gate = 1U; gate < cascaded_gate_count; ++gate) {
         def << "- child" << gate << " CHILD_GATE + " << (stress_slew ? "FIXED" : "PLACED") << " ( " << (gate % columns) * 1000 << ' '
-            << (gate / columns + 2) * 1000 << " ) N ;\n";
+            << (gate / columns + 2) * row_pitch * 1000 << " ) N ;\n";
       }
       for (std::size_t load = 0; load < terminal_count; ++load) {
-        def << "- sink" << load << " DFF_X1 + PLACED ( " << (load % columns) * 1000 << ' ' << (load / columns + 15) * 1000 << " ) N ;\n";
+        def << "- sink" << load << " DFF_X1 + PLACED ( " << (load % columns) * 1000 << ' ' << (load / columns + 15) * row_pitch * 1000 << " ) N ;\n";
       }
       def << "END COMPONENTS\nPINS 2 ;\n"
           << "- clk_in + NET clk_net + DIRECTION INPUT + USE CLOCK + LAYER M1 ( -30 -30 ) ( 30 30 ) + PLACED ( 500 1500 ) N ;\n"

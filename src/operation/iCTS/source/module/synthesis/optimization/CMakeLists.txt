@@ -21,6 +21,8 @@ target_link_libraries(
   icts_source_module_routing_legalization
   icts_source_module_synthesis_model
   PRIVATE
+  icts_source_module_routing_flute
+  icts_source_module_synthesis_conditioning
   icts_source_module_synthesis_realization
   icts_source_toolkit_logger
   icts_source_toolkit_monitor

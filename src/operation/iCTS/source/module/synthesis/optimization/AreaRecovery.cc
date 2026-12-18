@@ -16,11 +16,15 @@
 // ***************************************************************************************
 /** @file AreaRecovery.cc @brief Reclaim strength and under-filled trunks with late slack. */
 #include <algorithm>
+#include <map>
+#include <sstream>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "ClockTreeModel.hh"
+#include "Logger.hh"
 
 namespace icts::optimization {
 namespace {
@@ -42,19 +46,10 @@ auto neighbors(const ClockTreeModel& tree, NodeId id) -> std::vector<NodeId>
   };
   append(parent);
   if (ancestor != kNoNode) {
-    // Only the closest adjacent parent contributes candidates.
-    const auto point = nodes[id].input;
-    std::optional<std::pair<double, NodeId>> nearest;
     for (const auto other : nodes[ancestor].driverData().children) {
       if (other != parent && nodes[other].generated && !nodes[other].driverData().children.empty() && !tree.leaf(other)) {
-        const auto key = std::pair{icts::ManhattanDbu(point, nodes[other].driverData().output), other};
-        if (!nearest || key < *nearest) {
-          nearest = key;
-        }
+        append(other);
       }
-    }
-    if (nearest) {
-      append(nearest->second);
     }
   }
   std::ranges::sort(result, {}, [&](NodeId peer) -> std::pair<double, NodeId> {
@@ -63,11 +58,42 @@ auto neighbors(const ClockTreeModel& tree, NodeId id) -> std::vector<NodeId>
   return result;
 }
 
-auto downsize(ClockTreeModel& tree, NodeId id, Objective objective, const TimingWindow* baseline = nullptr) -> void
+struct DownsizeCounts
 {
-  const double area = tree.nodes()[id].driverData().cell->area_um2;
+  // Count candidate attempts, including multiple smaller masters per stage.
+  std::map<std::tuple<std::string_view, std::string_view, bool, std::string_view>, std::size_t> attempts;
+
+  auto report(const ClockTreeModel& tree, std::string_view objective) const -> void
+  {
+    std::ostringstream detail;
+    std::size_t total = 0U;
+    std::size_t accepted = 0U;
+    for (const auto& [key, count] : attempts) {
+      const auto& [from, to, trunk, reason] = key;
+      total += count;
+      if (reason == "accepted") {
+        accepted += count;
+      }
+      detail << " " << from << ">" << to << "/" << (trunk ? "trunk" : "leaf") << "/" << reason << "=" << count;
+    }
+    CTSLOG.info(Loc::current(), "Clock downsize outcomes: clock=", tree.environment().clock_name, ", objective=", objective, ", attempts=", total,
+                ", accepted=", accepted, ", outcomes=", detail.str());
+  }
+};
+
+auto downsize(ClockTreeModel& tree, NodeId id, Objective objective, const TimingWindow* baseline = nullptr, DownsizeCounts* counts = nullptr) -> void
+{
+  const auto* original = tree.nodes()[id].driverData().cell;
   for (const auto& master : tree.environment().masters) {
-    if (master.liberty.area_um2 >= area || tree.resize(id, master, objective, baseline)) {
+    if (master.liberty.area_um2 >= original->area_um2) {
+      break;
+    }
+    const bool accepted = tree.resize(id, master, objective, baseline);
+    if (counts) {
+      const auto reason = accepted ? std::string_view{"accepted"} : tree.lastDownsizeReason();
+      ++counts->attempts[{original->cell_master, master.liberty.cell_master, !tree.leaf(id), reason}];
+    }
+    if (accepted) {
       break;
     }
   }
@@ -95,7 +121,8 @@ auto mergeBranches(ClockTreeModel& tree, NodeId id, const TimingWindow* baseline
   }
 }
 
-auto recoverySweep(ClockTreeModel& tree, Objective strength_objective, const TimingWindow* baseline = nullptr) -> void
+auto recoverySweep(ClockTreeModel& tree, Objective strength_objective, DownsizeCounts& counts, const TimingWindow* baseline = nullptr,
+                   bool topology_only = false, double area_floor = 0.0) -> void
 {
   std::vector<std::tuple<double, double, NodeId>> strength_order;
   std::vector<std::tuple<bool, double, double, NodeId>> merge_order;
@@ -105,10 +132,12 @@ auto recoverySweep(ClockTreeModel& tree, Objective strength_objective, const Tim
     if (!stage.generated || stage.parent == kNoNode) {
       continue;
     }
-    const auto smallest = std::ranges::find_if(
-        masters, [&](const auto& master) -> bool { return master.liberty.area_um2 < stage.driverData().cell->area_um2 && tree.canResize(id, master); });
-    if (smallest != masters.end()) {
-      strength_order.emplace_back(smallest->liberty.area_um2 - stage.driverData().cell->area_um2, stage.driverData().timing_cap_pf, id);
+    if (!topology_only) {
+      const auto smallest = std::ranges::find_if(
+          masters, [&](const auto& master) -> bool { return master.liberty.area_um2 < stage.driverData().cell->area_um2 && tree.canResize(id, master); });
+      if (smallest != masters.end()) {
+        strength_order.emplace_back(smallest->liberty.area_um2 - stage.driverData().cell->area_um2, stage.driverData().timing_cap_pf, id);
+      }
     }
     const bool terminal = tree.leaf(id);
     if (strength_objective == Objective::kFinalDownsize && (!terminal || tree.environment().routing->hasSpatialCoupling())) {
@@ -116,27 +145,43 @@ auto recoverySweep(ClockTreeModel& tree, Objective strength_objective, const Tim
     }
   }
   const auto eligible = [&](NodeId id) -> bool { return baseline == nullptr || hasRecoverySlack(tree, id); };
+  const auto recover_topology = [&] {
+    std::ranges::sort(merge_order);
+    for (const auto& [terminal, area, cap, id] : merge_order) {
+      if (tree.nodes()[id].active && eligible(id)) {
+        mergeBranches(tree, id, baseline);
+      }
+    }
+  };
+  const bool topology_first = tree.environment().checkpoint == Checkpoint::kPowerAreaRecovery && tree.environment().independent_routes;
+  if (topology_first) {
+    recover_topology();
+  }
   std::ranges::sort(strength_order);
   for (const auto& [area, cap, id] : strength_order) {
-    if (eligible(id)) {
+    if (strength_objective == Objective::kSlewFundingDownsize && tree.area() <= area_floor)
+      break;
+    if (tree.nodes()[id].active && eligible(id)) {
       const auto before = tree.edits();
       if (strength_objective == Objective::kFinalDownsize && hasRecoverySlack(tree, id)) {
         DownsizeEarlyBranch(tree, id);
       }
       if (tree.edits() == before) {
-        downsize(tree, id, strength_objective, baseline);
+        downsize(tree, id, strength_objective, baseline, &counts);
       }
     }
   }
-  std::ranges::sort(merge_order);
-  for (const auto& [terminal, area, cap, id] : merge_order) {
-    if (tree.nodes()[id].active && eligible(id)) {
-      mergeBranches(tree, id, baseline);
-    }
+  if (!topology_first) {
+    recover_topology();
   }
 }
 
 }  // namespace
+
+auto ClockTreeModel::improvesEarlyBranchSkew(Objective objective, const TimingWindow& before, const TimingWindow& after) -> bool
+{
+  return objective == Objective::kEarlyDownsize && after.skew() < before.skew() - kTimingEpsilonNs;
+}
 
 auto DownsizeEarlyBranch(ClockTreeModel& tree, NodeId id) -> void
 {
@@ -145,17 +190,50 @@ auto DownsizeEarlyBranch(ClockTreeModel& tree, NodeId id) -> void
   }
 }
 
-auto FundLoadedSlewRecovery(ClockTreeModel& tree) -> void
+auto FundLoadedSlewRecovery(ClockTreeModel& tree, double required_area) -> void
 {
-  recoverySweep(tree, Objective::kSlewFundingDownsize);
+  if (!(required_area > 0.0))
+    return;
+  DownsizeCounts counts;
+  recoverySweep(tree, Objective::kSlewFundingDownsize, counts, nullptr, false, tree.area() - required_area);
+  counts.report(tree, "slew_funding");
 }
 
-auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery) -> void
+auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery, bool coupling_recovered) -> void
 {
+  DownsizeCounts counts;
+  const bool topology_only = final_recovery && coupling_recovered && tree.environment().checkpoint == Checkpoint::kPowerAreaRecovery;
+  if (tree.environment().checkpoint == Checkpoint::kPowerAreaRecovery) {
+    auto stages = tree.stageIds();
+    const bool topology_first = tree.environment().independent_routes && tree.environment().routing->hasTrackPromotion();
+    if (topology_first) {
+      std::ranges::stable_sort(stages, {}, [&](NodeId id) { return tree.nodes()[id].driverData().children.size(); });
+    }
+    for (const auto id : stages) {
+      const auto& branch = tree.nodes()[id];
+      if (!branch.active || !branch.generated || !tree.leaf(id) || branch.parent == kNoNode) {
+        continue;
+      }
+      if (topology_first && hasRecoverySlack(tree, id) && tree.distributeUnderfilledLeaf(id)) {
+        continue;
+      }
+      if (!topology_only) {
+        downsize(tree, id, Objective::kFinalDownsize, nullptr, &counts);
+      }
+      if (!topology_first && hasRecoverySlack(tree, id)) {
+        tree.distributeUnderfilledLeaf(id);
+      }
+    }
+  }
   if (final_recovery) {
     const auto baseline = tree.window();
-    recoverySweep(tree, Objective::kFinalDownsize);
-    recoverySweep(tree, Objective::kFinalDownsize, &baseline);
+    // Funding has already swept the legal drive strengths on a committed
+    // coupling pass. Revisit merges only if the first sweep changed the tree.
+    const auto initial_edits = tree.edits();
+    recoverySweep(tree, Objective::kFinalDownsize, counts, nullptr, topology_only);
+    if (!topology_only || tree.edits() != initial_edits) {
+      recoverySweep(tree, Objective::kFinalDownsize, counts, &baseline, topology_only);
+    }
     for (const auto id : tree.stageIds()) {
       const auto& stage = tree.nodes()[id];
       if (stage.active && stage.balancing && hasRecoverySlack(tree, id)) {
@@ -165,14 +243,17 @@ auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery) -> void
       if (tree.bypass(id, Objective::kRepeaterCollapse) || tree.bypassWithParentRecenter(id, Objective::kRepeaterCollapse)) {
         continue;
       }
-      if (stage.generated && !stage.balancing && stage.driverData().children.size() == 2U && tree.environment().routing->hasSpatialCoupling()
-          && !tree.bypass(id, Objective::kFinalMerge)) {
-        tree.bypassWithParentRecenter(id, Objective::kFinalMerge);
+      if (stage.active && stage.generated && !stage.balancing && stage.parent != kNoNode && !tree.leaf(id) && hasRecoverySlack(tree, id)) {
+        const auto& parent = tree.nodes()[stage.parent].driverData();
+        if (parent.children.size() - 1U + stage.driverData().children.size() <= parent.fanout_limit && !tree.bypass(id, Objective::kFinalMerge)) {
+          tree.bypassWithParentRecenter(id, Objective::kFinalMerge);
+        }
       }
     }
+    counts.report(tree, "final");
     return;
   }
-  for (unsigned round = 0U; round < 2U; ++round) {
+  for (;;) {
     const auto before = tree.edits();
     std::vector<std::tuple<double, double, NodeId>> slack_order;
     for (const auto id : tree.stageIds()) {
@@ -209,6 +290,7 @@ auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery) -> void
       break;
     }
   }
+  counts.report(tree, "final");
 }
 
 }  // namespace icts::optimization
