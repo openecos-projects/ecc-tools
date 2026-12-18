@@ -2,10 +2,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -127,14 +129,14 @@ TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
   EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
 }
 
-// Both timing tests use a compatible pair of Liberty cells.
+// Timing tests use a compatible pair of Liberty cells.
 struct BufferLibrary
 {
   std::filesystem::path path;
   ~BufferLibrary() { std::filesystem::remove_all(path); }
 };
 
-void writeBufferLibrary(BufferLibrary& scratch)
+void writeBufferLibrary(BufferLibrary& scratch, std::string_view extra_cells = {})
 {
   auto pattern = (std::filesystem::temp_directory_path() / "place-timing-test-XXXXXX").string();
   ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
@@ -168,8 +170,77 @@ void writeBufferLibrary(BufferLibrary& scratch)
   }
 )";
     }
-    output << "}\n";
+    output << extra_cells << "}\n";
   }
+}
+
+TEST_F(PlaceSessionTest, EndpointLoadsUseSdcPortsWithoutDoubleCountingLibertyPins)
+{
+  BufferLibrary scratch;
+  ASSERT_NO_FATAL_FAILURE(writeBufferLibrary(scratch, "cell (LOAD) { pin (A) { direction : input; capacitance : 0.05; } }\n"));
+  const auto sdc = scratch.path / "loads.sdc";
+  {
+    std::ofstream output(sdc);
+    ASSERT_TRUE(output);
+    output << "set_load -max -rise 0.15 [get_ports OUT]\n"
+              "set_load -max -fall 0.2 [get_ports OUT]\n"
+              "set_load -min 0.1 [get_ports OUT]\n"
+              "set_load -max 0.25 [get_ports BIDIR]\n"
+              "set_load -min 0.05 [get_ports BIDIR]\n"
+              "set_load -max 0.9 [get_ports MISSING]\n";
+  }
+
+  ConnectivityService connectivity(db->context());
+  for (const auto* name : {"OUT", "UNLOADED"}) {
+    const auto port = connectivity.createBlockTerm({.name = name, .direction = DesignBlockTermDirection::kOutput});
+    connectivity.connect(port, signal);
+  }
+  const auto bidir = connectivity.createBlockTerm({.name = "BIDIR", .direction = DesignBlockTermDirection::kInOut});
+  connectivity.connect(bidir, signal);
+  // An unconnected port is present in STA but absent from the placement pin table.
+  ASSERT_TRUE(connectivity.createBlockTerm({.name = "MISSING", .direction = DesignBlockTermDirection::kOutput}));
+  auto& library = db->library();
+  const auto master = library.cellMasterStorage().createCellMaster(
+      {.name = "LOAD", .type = LibraryCellMasterType::kCore, .site = site, .width = 100, .height = 200});
+  ASSERT_TRUE(library.masterTermStorage().createMasterTerm(master, {.name = "A", .direction = LibraryMasterTermDirection::kInput}));
+  const auto load = InstanceService(db->context()).create(
+      {.name = "load", .master = master, .origin = {800, 0}, .placement_status = DesignPlacementStatus::kPlaced});
+  connectivity.connect(db->design().netlistStorage().findInstanceTerm(load, "A"), signal);
+
+  PlaceSession place(db, {.timing_model_only = true,
+                          .liberty_paths = {(scratch.path / "buffers.lib").string()},
+                          .sdc_path = sdc.string(),
+                          .work_dir = scratch.path.string()});
+  const auto physical = place.physicalTable();
+  const auto timing = place.refreshTiming("full_rebuild");
+  const auto& endpoints = column<int32_t>(timing, "end_points");
+  const auto& loads = column<float>(timing, "outcaps");
+  const auto& max_rise = column<float>(timing, "out_rcaps");
+  const auto& max_fall = column<float>(timing, "out_fcaps");
+  const auto& min_rise = column<float>(timing, "min_outcaps_rise");
+  const auto& min_fall = column<float>(timing, "min_outcaps_fall");
+  ASSERT_EQ(loads.size(), endpoints.size());
+  ASSERT_EQ(max_rise.size(), endpoints.size());
+  ASSERT_EQ(max_fall.size(), endpoints.size());
+  ASSERT_EQ(min_rise.size(), endpoints.size());
+  ASSERT_EQ(min_fall.size(), endpoints.size());
+  using EndpointLoads = std::map<std::string, std::array<float, 5>>;
+  EndpointLoads by_name;
+  for (std::size_t i = 0; i < endpoints.size(); ++i) {
+    const auto& name = physical->strings.at("pin_names").at(endpoints[i]);
+    const std::array caps{loads[i], max_rise[i], max_fall[i], min_rise[i], min_fall[i]};
+    ASSERT_TRUE(by_name.emplace(name, caps).second);
+  }
+  const EndpointLoads expected{{"OUT", {0.2f, 0.15f, 0.2f, 0.1f, 0.1f}},
+                               {"BIDIR", {0.25f, 0.25f, 0.25f, 0.05f, 0.05f}},
+                               {"UNLOADED", {}},
+                               {"load:A", {}}};
+  EXPECT_EQ(by_name, expected);
+  const auto& cells = timing->strings.at("flat_libcell_names");
+  const auto cell = std::ranges::find(cells, "LOAD");
+  ASSERT_NE(cell, cells.end());
+  const auto index = column<int32_t>(timing, "cell_id_2_libpin_id_start").at(cell - cells.begin());
+  EXPECT_FLOAT_EQ(column<float>(timing, "flat_lib_pin_cap").at(index), 0.05f);
 }
 
 TEST_F(PlaceSessionTest, SignalRcUsesRoutingFloorAndSupportsLayerOverride)

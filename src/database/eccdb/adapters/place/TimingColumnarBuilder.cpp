@@ -133,6 +133,8 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   auto& net_flat_arcs = table.column<int32_t>("net_flat_arcs", {2});
   auto& net_flat_arcs_start = table.column<int32_t>("net_flat_arcs_start");
   auto& outcaps = table.column<float>("outcaps");
+  auto& out_rcaps = table.column<float>("out_rcaps");
+  auto& out_fcaps = table.column<float>("out_fcaps");
   auto& pin_2_libpin_offset = table.column<int32_t>("pin_2_libpin_offset");
   auto& pin_pred_arc_id = table.column<int32_t>("pin_pred_arc_id");
   auto& pin_pred_pin = table.column<int32_t>("pin_pred_pin");
@@ -243,7 +245,10 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     end_points.push_back(id);
     const auto pin_it = timing_pins.find(name);
     const TimingPinData& pin = pin_it == timing_pins.end() ? empty_pin : *pin_it->second;
-    outcaps.push_back(0.0);
+    // DreamPlace adds this external load on top of the Liberty pin capacitance.
+    outcaps.push_back(pin.is_port ? pin.capacitance_pf : 0.0);
+    out_rcaps.push_back(pin.is_port ? pin.rise_capacitance_pf : 0.0);
+    out_fcaps.push_back(pin.is_port ? pin.fall_capacitance_pf : 0.0);
     appendQualification(endpoints_max_valid, endpoints_max_reason, pin.max_qualification);
     // Python subtracts setup at the current data slew. Restore the capture
     // deadline here; retain the native checked RAT in backend_endpoint_* below.
