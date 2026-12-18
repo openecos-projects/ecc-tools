@@ -102,6 +102,81 @@ END DESIGN
   EXPECT_EQ(pins(second), pins(first));
 }
 
+TEST_F(DefDesignRoundTripTest, PreservesComponentAndRegularNetOrderAcrossReloads)
+{
+  constexpr std::string_view input = R"DEF(VERSION 5.8 ;
+DESIGN ordered ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 1000 1000 ) ;
+COMPONENTS 3 ;
+- z INVX1 + PLACED ( 30 40 ) N ;
+- a INVX1 ;
+- b INVX1 ;
+END COMPONENTS
+PINS 1 ;
+- out + NET last + DIRECTION OUTPUT ;
+END PINS
+NETS 3 ;
+- mid ( z Y ) ( a A ) ;
+- last ( b Y ) ( PIN out ) ;
+- next ( a Y ) ( b A ) ;
+END NETS
+END DESIGN
+)DEF";
+  std::string source(input);
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE(round);
+    DesignStore design(tech, library.libraryRegistry());
+    DefDesignImporter(design).import(writeInput(source, "eccdb_placement_order.def"));
+    source = DefDesignExporter(design).exportText();
+    const auto z = source.find("- z INVX1");
+    const auto a = source.find("- a INVX1");
+    const auto b = source.find("- b INVX1");
+    ASSERT_NE(b, std::string::npos);
+    EXPECT_LT(z, a);
+    EXPECT_LT(a, b);
+    const auto mid = source.find("- mid");
+    const auto last = source.find("- last");
+    const auto next = source.find("- next");
+    ASSERT_NE(next, std::string::npos);
+    EXPECT_LT(mid, last);
+    EXPECT_LT(last, next);
+  }
+}
+
+TEST_F(DefDesignRoundTripTest, PreservesExportedOrderAfterRemovingMiddleRecords)
+{
+  constexpr std::string_view input = R"DEF(VERSION 5.8 ;
+DESIGN edited ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 1000 1000 ) ;
+COMPONENTS 3 ;
+- z INVX1 ;
+- spare INVX1 ;
+- a INVX1 ;
+END COMPONENTS
+NETS 3 ;
+- first ( z Y ) ;
+- unused ;
+- second ( a A ) ;
+END NETS
+END DESIGN
+)DEF";
+  DesignStore first(tech, library.libraryRegistry());
+  DefDesignImporter(first).import(writeInput(input, "eccdb_edited_before.def"));
+  auto& netlist = first.netlistStorage();
+  ASSERT_TRUE(netlist.destroyNet(netlist.findRegularNet("unused")));
+  ASSERT_TRUE(netlist.destroyInstance(netlist.findInstance("spare")));
+  const auto edited = DefDesignExporter(first).exportText();
+  EXPECT_EQ(edited.find("spare"), std::string::npos);
+  EXPECT_EQ(edited.find("unused"), std::string::npos);
+
+  DesignStore second(tech, library.libraryRegistry());
+  DefDesignImporter(second).import(writeInput(edited, "eccdb_edited_after.def"));
+  const auto reloaded = DefDesignExporter(second).exportText();
+  EXPECT_EQ(reloaded, edited);
+}
+
 TEST_F(DefDesignRoundTripTest, PreservesCompactSpecialNetWildcardConnections)
 {
   constexpr std::string_view input = R"DEF(VERSION 5.8 ;

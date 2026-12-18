@@ -106,7 +106,10 @@ void DefDesignExporter::write(std::ostream& stream) const
   // AntennaService exposes the optional term component without coupling the
   // DEF writer to EnTT storage.
   const AntennaService antenna_service(_design);
-  const auto instances = netlist.instances();
+  // EnTT visits packed storage backwards. Emit components in forward
+  // storage order so a DEF handoff to Sizer keeps the placement tie-breaks.
+  auto instances = netlist.instances();
+  std::ranges::reverse(instances);
   const auto regions = constraints.regions();
 
   // COMPONENT inline REGION boxes are obsolete in DEF 5.5 and later. Keep

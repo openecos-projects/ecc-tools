@@ -468,7 +468,10 @@ void writeNets(DefTextOutput& output, const DesignStore& design, const DefNameCa
   std::stable_sort(special_nets.begin(), special_nets.end(),
                    [&](auto lhs, auto rhs) { return wildcard_order(lhs) < wildcard_order(rhs); });
   writeNetSection(output, design, names, special_nets, "SPECIALNETS");
-  writeNetSection(output, design, names, netlist.regularNets(), "NETS");
+  // Match COMPONENTS and PINS without changing wildcard precedence.
+  auto regular_nets = netlist.regularNets();
+  std::ranges::reverse(regular_nets);
+  writeNetSection(output, design, names, regular_nets, "NETS");
 }
 
 }  // namespace eccdb::def_detail
