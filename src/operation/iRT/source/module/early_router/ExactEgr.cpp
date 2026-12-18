@@ -40,11 +40,11 @@
 
 namespace irt {
 
-// The standalone ExactEgr model retains its upstream via cost (4.0).
-// Native global routing still uses 2.0. Keep the shared defaults aligned.
+// Keep default cost constants aligned with GRParams.
 static_assert(ExactEgrConfig::kDefaultUnitWireCost == GRParams::kDefaultUnitWireCost);
 static_assert(ExactEgrConfig::kDefaultCostWeight == GRParams::kDefaultInitialCostWeight);
 static_assert(ExactEgrConfig::kDefaultCongestionHotspotRatio == GRParams::kDefaultCongestionHotspotRatio);
+static_assert(ExactEgrConfig::kDefaultViaBaseCost == GRParams::kDefaultViaBaseCost);
 static_assert(static_cast<double>(ExactEgrConfig::kDefaultViaDemandUnits) / static_cast<double>(kExactEgrTrackUnit) == GRParams::kDefaultViaDemand);
 static_assert(ExactEgrConfig::kDefaultLayerBalanceWeight == GRParams::kDefaultLayerBalanceWeight);
 static_assert(ExactEgrConfig::kDefaultLayerBalanceStartUtil == GRParams::kDefaultLayerBalanceStartUtil);

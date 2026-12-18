@@ -27,6 +27,8 @@
 
 namespace irt {
 
+struct GRSpeculativeTarget;
+
 struct GRDetourGrid
 {
   static GRDetourGrid build(const GRGridGraph& grid);
@@ -43,7 +45,7 @@ bool buildPatternTree(const GRNet& net, const GRGridGraph& grid, const GRParams&
 bool buildDetourTree(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const GRDetourGrid& detour_grid, GRTree& routing_tree,
                      bool& detour_shifted);
 bool buildTreeFromPaths(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const std::vector<std::vector<PlanarCoord>>& path_list,
-                        GRTree& routing_tree);
+                        GRTree& routing_tree, const GRSpeculativeTarget* cancel = nullptr);
 void buildDirectTree(const GRNet& net, const GRGridGraph& grid, GRTree& routing_tree);
 
 }  // namespace irt

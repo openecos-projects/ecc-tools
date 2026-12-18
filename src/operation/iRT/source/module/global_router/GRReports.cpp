@@ -110,44 +110,4 @@ void GlobalRouter::reportSupplyReserve(const std::string& stage) const
              total_usable_supply, ", reserved edge num ", total_reserved_edge_num);
 }
 
-void GlobalRouter::uploadGRResult()
-{
-  auto& database = RTDM.getDatabase();
-  auto& summary = database.get_summary().la_summary;
-  auto& gcell_map = database.get_gcell_map();
-  auto& via_masters = database.get_layer_via_master_list();
-  const double dbu = database.get_micron_dbu();
-  for (GRNet& net : net_list_) {
-    int32_t net_idx = net.get_origin_net()->get_net_idx();
-    std::vector<Segment<LayerCoord>>& result_list = database.get_net_global_result_map()[net_idx];
-    result_list.reserve(result_list.size() + net.get_tree().wire_list.size() + net.get_tree().via_list.size());
-    for (const GRWireSegment& wire_segment : net.get_tree().wire_list) {
-      if (wire_segment.first == wire_segment.second) {
-        continue;
-      }
-      const auto& first = wire_segment.first;
-      const auto& second = wire_segment.second;
-      auto first_center = gcell_map[first.get_x()][first.get_y()].getMidPoint();
-      auto second_center = gcell_map[second.get_x()][second.get_y()].getMidPoint();
-      const double length = RTUTIL.getManhattanDistance(first_center, second_center) / dbu;
-      summary.routing_wire_length_map[first.get_layer_idx()] += length;
-      summary.total_wire_length += length;
-      result_list.emplace_back(first, second);
-    }
-    for (const GRViaStack& via_stack : net.get_tree().via_list) {
-      if (via_stack.bottom_layer_idx >= via_stack.top_layer_idx) {
-        continue;
-      }
-      for (int32_t layer = via_stack.bottom_layer_idx; layer < via_stack.top_layer_idx; ++layer) {
-        if (layer < 0 || static_cast<std::size_t>(layer) >= via_masters.size() || via_masters[layer].empty()) {
-          continue;
-        }
-        ++summary.cut_via_num_map[via_masters[layer].front().get_cut_layer_idx()];
-        ++summary.total_via_num;
-      }
-      result_list.emplace_back(LayerCoord(via_stack.coord, via_stack.bottom_layer_idx), LayerCoord(via_stack.coord, via_stack.top_layer_idx));
-    }
-  }
-}
-
 }  // namespace irt

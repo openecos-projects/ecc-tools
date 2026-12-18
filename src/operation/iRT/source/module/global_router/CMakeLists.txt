@@ -9,6 +9,9 @@ add_library(irt_global_router
     ${IRT_MODULE}/global_router/GRSnapshotWriter.cpp
     ${IRT_MODULE}/global_router/GRReports.cpp
     ${IRT_MODULE}/global_router/GRSupplyTrial.cpp
+
+    ${IRT_MODULE}/global_router/refinement/GRRefinementCore.cpp
+    ${IRT_MODULE}/global_router/refinement/GRRefinement.cpp
 )
 
 find_package(ZLIB REQUIRED)

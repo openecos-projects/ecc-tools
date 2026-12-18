@@ -1550,12 +1550,12 @@ class Utility
   /**
    * 计算边界包含的刻度列表,如果边界与刻度重合,那么也会包含在内
    */
-  static std::vector<int32_t> getScaleList(int32_t begin_line, int32_t end_line, std::vector<ScaleGrid>& scale_grid_list)
+  static std::vector<int32_t> getScaleList(int32_t begin_line, int32_t end_line, const std::vector<ScaleGrid>& scale_grid_list)
   {
     swapByASC(begin_line, end_line);
 
     std::vector<int32_t> scale_line_list;
-    for (ScaleGrid& scale_grid : scale_grid_list) {
+    for (const ScaleGrid& scale_grid : scale_grid_list) {
       if (scale_grid.get_step_length() == 0) {
         if (begin_line <= scale_grid.get_start_line() && scale_grid.get_start_line() <= end_line) {
           scale_line_list.push_back(scale_grid.get_start_line());
