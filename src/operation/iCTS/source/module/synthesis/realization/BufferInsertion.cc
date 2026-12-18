@@ -143,6 +143,7 @@ auto CreateNet(ClockBuildOutput& output, const std::string& net_name, Pin* drive
 SourceNetSideEffectGuard::SourceNetSideEffectGuard(Net& source_net, Pin* clock_source, const std::vector<Pin*>& root_inputs)
     : _source_net(source_net), _original_driver(source_net.get_driver()), _original_loads(source_net.get_loads())
 {
+  _pin_nets.reserve(1U + _original_loads.size() + root_inputs.size());
   appendPinNet(clock_source);
   for (auto* load : _original_loads) {
     appendPinNet(load);
@@ -168,11 +169,9 @@ auto SourceNetSideEffectGuard::restore() -> void
 
 auto SourceNetSideEffectGuard::appendPinNet(Pin* pin) -> void
 {
-  if (pin == nullptr) {
-    return;
-  }
-  const auto iter = std::ranges::find_if(_pin_nets, [pin](const auto& pin_net) -> bool { return pin_net.first == pin; });
-  if (iter == _pin_nets.end()) {
+  // The constructor captures all bindings before any edit. A pin which
+  // appears twice has the same original net, and restoring it is idempotent.
+  if (pin != nullptr) {
     _pin_nets.emplace_back(pin, pin->get_net());
   }
 }
