@@ -264,6 +264,30 @@ TEST(TopologyTest, DesignCommitRejectsFinalNameCollisions)
   EXPECT_EQ(CTSDM.getDesign().get_nets().size(), 1U);
 }
 
+TEST(TopologyTest, ProtectedIntermediateNetRemainsCoveredAboveFanoutLimit)
+{
+  const ScopedConfigReset scoped_config_reset;
+  auto& design = CTSDM.getDesign();
+  icts::Clock clock("clk", "clk_root");
+  const icts::Point<int> location(10, 10);
+  auto* buffer = makeDesignInst("u_buf", "BUF_X1", icts::InstType::kBuffer, location);
+  auto* input = makeDesignPin(buffer, "A", icts::PinType::kIn, location);
+  auto* output = makeDesignPin(buffer, "Y", icts::PinType::kOut, location);
+  auto* a = makeDesignPin(makeDesignInst("a", "REG_X1", icts::InstType::kFlipFlop, location), "CK", icts::PinType::kClock, location);
+  auto* b = makeDesignPin(makeDesignInst("b", "REG_X1", icts::InstType::kFlipFlop, location), "CK", icts::PinType::kClock, location);
+  auto* net = makeDesignNet("clk_mid", output, {a, b});
+  ASSERT_NE(net, nullptr);
+  clock.add_net(net);
+  clock.set_loads({a, b});
+  ASSERT_TRUE(clock.addPropagationArc({.inst = buffer, .input_pin = input, .output_pin = output,
+                                       .kind = icts::ClockPropagationKind::kBuffer, .origin = icts::ClockPropagationOrigin::kTracedInput}).ok());
+  EXPECT_EQ(icts::ClockTreeRealization::deriveSynthesisFrontier(clock, 1U, &design).uncovered_terminal_loads.size(), 2U);
+  icts::SdcClockData constraints;
+  constraints.dont_touch_nets.insert("clk_mid");
+  design.applyEditConstraints(constraints);
+  EXPECT_TRUE(icts::ClockTreeRealization::deriveSynthesisFrontier(clock, 1U, &design).isFullyCoveredTracedTopology());
+}
+
 TEST(TopologyTest, DesignOwnsFinalObjectsAndClockKeepsMembershipOnly)
 {
   const ScopedConfigReset scoped_config_reset;

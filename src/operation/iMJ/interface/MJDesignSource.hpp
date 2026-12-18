@@ -40,6 +40,11 @@ struct NativeAntennaSummary
   // Number of antenna oxide models omitted because native checking currently
   // selects only the default/first model.
   uint64_t unsupported_oxide_model_count = 0;
+  // Diagnostic only, outside the iDB checker scope. Count canonical
+  // pin annotations on signal nets, per occurrence, not violations.
+  uint64_t unmodeled_max_area_car_count = 0;
+  uint64_t unmodeled_max_side_area_car_count = 0;
+  uint64_t unmodeled_max_cut_car_count = 0;
   uint64_t unsupported_polygon_count = 0;
   uint64_t unsupported_route_shape_count = 0;
   uint64_t via_geometry_count = 0;

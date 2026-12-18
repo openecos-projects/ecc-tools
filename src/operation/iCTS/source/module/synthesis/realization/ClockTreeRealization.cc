@@ -311,7 +311,7 @@ auto ClockTreeRealization::partitionClockSinks(const std::vector<Pin*>& sinks) -
   return output;
 }
 
-auto ClockTreeRealization::deriveSynthesisFrontier(const Clock& clock, unsigned max_fanout) -> ClockSynthesisFrontier
+auto ClockTreeRealization::deriveSynthesisFrontier(const Clock& clock, unsigned max_fanout, const Design* design) -> ClockSynthesisFrontier
 {
   ClockSynthesisFrontier frontier;
   std::unordered_set<const Pin*> traced_outputs;
@@ -324,7 +324,12 @@ auto ClockTreeRealization::deriveSynthesisFrontier(const Clock& clock, unsigned 
     if (arc.output_pin != nullptr) {
       traced_outputs.insert(arc.output_pin);
       if (arc.kind == ClockPropagationKind::kBuffer || arc.kind == ClockPropagationKind::kInverter) {
-        traced_tree_outputs.insert(arc.output_pin);
+        // A protected intermediate buffer remains the owner of its sinks
+        // even when the original branch exceeds the target fanout.
+        const auto* net = arc.output_pin->get_net();
+        if (!design || !net || !design->protectsConnections(*net)) {
+          traced_tree_outputs.insert(arc.output_pin);
+        }
       }
     }
   }

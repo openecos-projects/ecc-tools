@@ -6,6 +6,9 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <string_view>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -192,6 +195,29 @@ void mergeAntenna(LibraryMasterTermAntenna& target, LibraryMasterTermAntenna sou
   target.layer_values.insert(target.layer_values.end(), std::make_move_iterator(source.layer_values.begin()),
                              std::make_move_iterator(source.layer_values.end()));
   target.models.insert(target.models.end(), std::make_move_iterator(source.models.begin()), std::make_move_iterator(source.models.end()));
+}
+
+// AntennaService retains the last entry for each canonical key. LEF
+// terminal areas are additive within the same oxide, metric and layer,
+// including when one logical PIN was split into multiple declarations.
+void accumulateTerminalAreas(LibraryMasterTermAntenna& pin)
+{
+  using Key = std::tuple<std::string_view, AntennaMetric, std::string_view>;
+  std::map<Key, double> totals;
+  const auto add = [&](auto& entry, std::string_view oxide, std::string_view layer) {
+    if (entry.metric == AntennaMetric::kGateArea || entry.metric == AntennaMetric::kDiffArea
+        || entry.metric == AntennaMetric::kPartialMetalArea || entry.metric == AntennaMetric::kPartialMetalSideArea
+        || entry.metric == AntennaMetric::kPartialCutArea) {
+      entry.value = (totals[{oxide, entry.metric, layer}] += entry.value);
+    }
+  };
+  for (auto& entry : pin.values) add(entry, {}, {});
+  for (auto& entry : pin.layer_values) add(entry, {}, entry.layer);
+  for (auto& model : pin.models) {
+    const auto oxide = model.oxide.empty() ? std::string_view{"OXIDE1"} : std::string_view{model.oxide};
+    for (auto& entry : model.values) add(entry, oxide, {});
+    for (auto& entry : model.layer_values) add(entry, oxide, entry.layer);
+  }
 }
 
 LibraryMasterPortClass portClass(const char* value)
@@ -477,6 +503,7 @@ void writeTerm(Staging& staging, LibraryCellMasterId master, StagedTerm& source)
       mergeAntenna(merged, std::move(source.antenna));
       source.antenna = std::move(merged);
     }
+    accumulateTerminalAreas(source.antenna);
     antenna_service.setMasterTermAntenna(term, std::move(source.antenna));
   }
   for (const auto& port : source.ports) {

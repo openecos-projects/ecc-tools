@@ -144,6 +144,7 @@ auto Design::clone() const -> std::unique_ptr<Design>
     auto* cloned_inst = cloned->makeInst(inst->get_name());
     cloned_inst->set_cell_master(inst->get_cell_master());
     cloned_inst->set_type(inst->get_type());
+    cloned_inst->set_allows_sizing(inst->allows_sizing());
     cloned_inst->set_location(inst->get_location());
     inst_map.emplace(inst, cloned_inst);
   }

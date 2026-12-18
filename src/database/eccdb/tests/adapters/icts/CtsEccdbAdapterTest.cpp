@@ -829,6 +829,44 @@ TEST_F(NativeCtsEccdbAdapterTest, CannotReconnectDetachedClockPinAfterMaterializ
   EXPECT_EQ(netlist.instanceTerm(sink_two_clock).net, source_net);
 }
 
+TEST_F(NativeCtsEccdbAdapterTest, RejectsDetachingFromOmittedInputNet)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design local;
+  auto* clock = makeBufferedClockTree(wrapper, local, "cts_replacement");
+  ASSERT_NE(clock, nullptr);
+  clock->get_clock_source_net()->set_name("new_root");
+  const auto result = wrapper.writeClocksDetailed(local, {clock});
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "cts_cannot_detach_from_input_net:clk_src");
+  EXPECT_FALSE(design.netlistStorage().findRegularNet("new_root"));
+  EXPECT_FALSE(design.netlistStorage().findInstance("cts_replacement"));
+  EXPECT_EQ(design.netlistStorage().blockTerm(clock_port).net, source_net);
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, SizingEligibilityMatchesPhysicalInputAndSurvivesClone)
+{
+  auto& netlist = design.netlistStorage();
+  auto timing = netlist.instance(sink_two);
+  timing.source = DesignInstanceSource::kTiming;
+  const auto source = makeSource();
+  const auto data = makeClockData();
+  const auto trace = source->traceSdcClocks({.clock_data = &data});
+  ASSERT_TRUE(trace.ok());
+  for (const auto status : {DesignPlacementStatus::kPlaced, DesignPlacementStatus::kFixed, DesignPlacementStatus::kCover}) {
+    timing.placement_status = status;
+    netlist.updateInstance(sink_two, timing);
+    ::icts::Design local;
+    ASSERT_TRUE(source->readTraceClockTargets(local, trace.output.clock_targets));
+    const auto copy = local.clone();
+    ASSERT_NE(copy->findInst("sink_one"), nullptr);
+    ASSERT_NE(copy->findInst("sink_two"), nullptr);
+    EXPECT_FALSE(copy->findInst("sink_one")->allows_sizing());
+    EXPECT_EQ(copy->findInst("sink_two")->allows_sizing(), status == DesignPlacementStatus::kPlaced);
+  }
+}
+
 TEST_F(NativeCtsEccdbAdapterTest, RollsBackClockWritebackAfterInvalidEndpoint)
 {
   ::icts::Wrapper wrapper;

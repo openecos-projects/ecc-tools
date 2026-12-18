@@ -22,6 +22,8 @@
 
 #include "AntennaDisplay.h"
 #include "MJInterface.hpp"
+#include "MJHeader.hpp"
+#include "Utility.hpp"
 #include "ReplayCapture.h"
 #include "AntennaKernel.hpp"
 #include "ACModel.hpp"
@@ -43,18 +45,6 @@ namespace {
 [[nodiscard]] bool isSignalNet(eccdb::DesignSignalUse use) noexcept
 {
   return use != eccdb::DesignSignalUse::kPower && use != eccdb::DesignSignalUse::kGround;
-}
-
-[[nodiscard]] bool isOutputLike(eccdb::LibraryMasterTermDirection direction) noexcept
-{
-  return direction == eccdb::LibraryMasterTermDirection::kOutput
-         || direction == eccdb::LibraryMasterTermDirection::kOutputTriState
-         || direction == eccdb::LibraryMasterTermDirection::kInOut;
-}
-
-[[nodiscard]] bool isOutputLike(eccdb::DesignBlockTermDirection direction) noexcept
-{
-  return direction == eccdb::DesignBlockTermDirection::kOutput || direction == eccdb::DesignBlockTermDirection::kInOut;
 }
 
 [[nodiscard]] std::string violationTypeName(ACViolationType type)
@@ -79,11 +69,19 @@ namespace {
 
 struct PinAntennaInfo
 {
-  double gate_area = 0.0;
-  double diff_area = 0.0;
-  bool provides_diff = false;
+  struct Areas {
+    double gate = 0.0;
+    double diffusion = 0.0;
+
+    [[nodiscard]] bool empty() const
+    {
+      return Utility::equalDoubleByError(gate, 0.0, MJ_ERROR) && Utility::equalDoubleByError(diffusion, 0.0, MJ_ERROR);
+    }
+  };
+  Areas base;
+  std::map<int, Areas> qualified;
   bool has_gate_annotation = false;
-  bool has_any_annotation = false;
+  bool has_diff_annotation = false;
   struct PartialArea {
     eccdb::AntennaMetric metric = eccdb::AntennaMetric::kUnknown;
     std::string layer;
@@ -92,27 +90,43 @@ struct PinAntennaInfo
   std::vector<PartialArea> partial_areas;
 };
 
-void appendPinValues(PinAntennaInfo& output,
+void appendPinValues(PinAntennaInfo& output, const eccdb::PhysicalDesignService& physical,
+                     std::set<std::string>& gaps, NativeAntennaSummary& summary,
                      const std::vector<eccdb::AntennaValue>& values,
                      const std::vector<eccdb::AntennaLayerValue>& layer_values)
 {
-  const auto consume = [&output](eccdb::AntennaMetric metric, std::string_view layer, double value) {
+  const auto consume = [&](eccdb::AntennaMetric metric, const std::string& layer, double value) {
     switch (metric) {
       case eccdb::AntennaMetric::kGateArea:
-        output.gate_area += value;
-        output.has_gate_annotation = true;
-        output.has_any_annotation = true;
+      case eccdb::AntennaMetric::kDiffArea: {
+        auto* areas = &output.base;
+        if (!layer.empty()) {
+          const auto id = physical.tech().findLayer(layer);
+          const auto order = id ? physical.layerPosition(id) : std::nullopt;
+          if (!order) {
+            gaps.insert("unknown gate/diffusion antenna layer " + layer);
+            return;
+          }
+          areas = &output.qualified[static_cast<int>(*order)];
+        }
+        if (metric == eccdb::AntennaMetric::kGateArea) {
+          areas->gate += value;
+          output.has_gate_annotation = true;
+        } else {
+          areas->diffusion += value;
+          output.has_diff_annotation = true;
+        }
         break;
-      case eccdb::AntennaMetric::kDiffArea:
-        output.diff_area += value;
-        output.provides_diff = true;
-        output.has_any_annotation = true;
-        break;
+      }
+      // These cumulative ratios are not terminal areas. Preserve iDB's
+      // signoff scope while making the unmodeled inputs visible.
+      case eccdb::AntennaMetric::kMaxAreaCar: ++summary.unmodeled_max_area_car_count; break;
+      case eccdb::AntennaMetric::kMaxSideAreaCar: ++summary.unmodeled_max_side_area_car_count; break;
+      case eccdb::AntennaMetric::kMaxCutCar: ++summary.unmodeled_max_cut_car_count; break;
       case eccdb::AntennaMetric::kPartialMetalArea:
       case eccdb::AntennaMetric::kPartialMetalSideArea:
       case eccdb::AntennaMetric::kPartialCutArea:
         output.partial_areas.push_back({.metric = metric, .layer = std::string{layer}, .value = value});
-        output.has_any_annotation = true;
         break;
       default: break;
     }
@@ -128,19 +142,19 @@ void appendPinValues(PinAntennaInfo& output,
 template <typename PinAntenna>
 [[nodiscard]] PinAntennaInfo readPinAntenna(const PinAntenna* antenna,
                                              const eccdb::AntennaModel* selected_model,
-                                             bool output_like,
+                                             const eccdb::PhysicalDesignService& physical,
+                                             std::set<std::string>& gaps,
                                              NativeAntennaSummary& summary,
                                              std::string_view owner)
 {
   PinAntennaInfo result;
   if (antenna == nullptr) {
-    result.provides_diff = output_like;
     return result;
   }
-  appendPinValues(result, antenna->values, antenna->layer_values);
+  appendPinValues(result, physical, gaps, summary, antenna->values, antenna->layer_values);
 
   if (selected_model != nullptr) {
-    appendPinValues(result, selected_model->values, selected_model->layer_values);
+    appendPinValues(result, physical, gaps, summary, selected_model->values, selected_model->layer_values);
     if (antenna->models.size() > 1u) {
       summary.unsupported_oxide_model_count += antenna->models.size() - 1u;
       summary.coverage_diagnostics.push_back("multiple ANTENNAMODEL entries on " + std::string{owner}
@@ -150,7 +164,6 @@ template <typename PinAntenna>
     summary.unsupported_oxide_model_count += antenna->models.size();
     summary.coverage_diagnostics.push_back("no OXIDE1 ANTENNAMODEL entry on " + std::string{owner});
   }
-  result.provides_diff = result.provides_diff || output_like;
   return result;
 }
 
@@ -244,7 +257,9 @@ struct NetGraphBuilder
   const eccdb::PhysicalDesignService& physical;
   NativeAntennaSummary& summary;
   const std::set<int>& conductive_masterslice_layers;
+  std::set<std::string>& pin_gaps;
   AntennaGraphInput graph;
+  int next_pin_id = 0;
   bool saw_pin = false;
   bool saw_gate_annotation = false;
   bool saw_terminal_antenna_info = false;
@@ -257,20 +272,20 @@ struct NetGraphBuilder
     return position.has_value() ? static_cast<int>(*position) : -1;
   }
 
-  [[nodiscard]] int addGate(const PinAntennaInfo& antenna)
+  [[nodiscard]] int addTerminal(const PinAntennaInfo::Areas& areas, std::string_view pin_name,
+                                std::string_view instance_name, int pin_id = -1, int layer_order = -1)
   {
-    if (!antenna.has_any_annotation && !antenna.provides_diff) {
-      return -1;
-    }
+    if (areas.empty()) return -1;
     const int id = static_cast<int>(graph.nodes.size());
     graph.nodes.push_back({.id = id,
-                           .time = 0,
-                           .is_conductor = false,
-                           .gate_area = antenna.gate_area,
-                           .diff_area = antenna.diff_area,
-                           .provides_diff = antenna.provides_diff});
-    saw_gate_annotation = saw_gate_annotation || antenna.has_gate_annotation;
-    saw_terminal_antenna_info = saw_terminal_antenna_info || antenna.gate_area > 0.0 || antenna.diff_area > 0.0;
+                           .gate_area = areas.gate,
+                           .diff_area = areas.diffusion,
+                           .provides_diff = !Utility::equalDoubleByError(areas.diffusion, 0.0, MJ_ERROR),
+                           .pin_id = pin_id,
+                           .layer_order = layer_order,
+                           .pin_name = std::string{pin_name},
+                           .instance_name = std::string{instance_name}});
+    saw_terminal_antenna_info = true;
     return id;
   }
 
@@ -372,14 +387,10 @@ struct NetGraphBuilder
   }
 
   template <typename GeometryFunction>
-  [[nodiscard]] int appendPinGeometry(GeometryFunction&& visit_geometry, int attachment)
+  void appendPinGeometry(GeometryFunction&& visit_geometry, int attachment)
   {
-    int first_conductor = -1;
     const auto append_rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
       const int node = addConductor(rectangle.layer, {rectangle.rectangle});
-      if (first_conductor < 0) {
-        first_conductor = node;
-      }
       connect(attachment, node, layerOrder(rectangle.layer));
     };
     const auto append_polygon = [&](const eccdb::PhysicalLayerPolygon& polygon) {
@@ -388,33 +399,100 @@ struct NetGraphBuilder
         ++summary.unsupported_polygon_count;
       }
       const int node = addConductor(polygon.layer, rectangles);
-      if (first_conductor < 0) {
-        first_conductor = node;
-      }
       connect(attachment, node, layerOrder(polygon.layer));
     };
     const auto append_via = [&](const eccdb::PhysicalViaPlacement& via) {
       appendVia(via.tech_via, via.design_via, via.origin, via.orientation, attachment);
     };
-    visit_geometry(eccdb::PhysicalGeometryVisitor{.rectangle = append_rectangle, .polygon = append_polygon, .via = append_via});
-    return first_conductor;
+    // Shapes in a single LEF PORT are internally connected as their layers
+    // become active. Different PORTs must remain independent until joined.
+    int first = static_cast<int>(graph.nodes.size());
+    const auto finish_port = [&] {
+      const int end = static_cast<int>(graph.nodes.size());
+      if (attachment < 0 && first < end) {
+        int earliest = first;
+        for (int node = first + 1; node < end; ++node) {
+          if (graph.nodes[node].time < graph.nodes[earliest].time) earliest = node;
+        }
+        for (int node = first; node < end; ++node) connect(earliest, node, graph.nodes[node].time);
+      }
+      first = end;
+    };
+    visit_geometry(eccdb::PhysicalGeometryVisitor{.rectangle = append_rectangle, .polygon = append_polygon, .via = append_via},
+                   finish_port);
   }
 
-  void appendPartialAreas(const PinAntennaInfo& antenna, int anchor)
+  template <typename GeometryFunction>
+  void appendPin(const PinAntennaInfo& info, std::string_view pin_name, std::string_view instance_name,
+                 GeometryFunction&& visit_geometry)
   {
-    for (const auto& partial : antenna.partial_areas) {
-      if (anchor < 0 || partial.layer.empty()) {
+    saw_pin = true;
+    saw_gate_annotation |= info.has_gate_annotation;
+    const int pin_id = next_pin_id++;
+    const int gate = addTerminal(info.base, pin_name, instance_name);
+    const int begin = static_cast<int>(graph.nodes.size());
+    appendPinGeometry(visit_geometry, gate);
+    const int end = static_cast<int>(graph.nodes.size());
+
+    // Each exposed shape can be in a separate component. ACUnionFind keeps
+    // the highest active gate and diffusion orders independently per pin,
+    // including when a later via joins two ports of the same pin.
+    const auto attach = [&](int anchor, int time) {
+      for (const auto& [order, areas] : info.qualified) {
+        connect(addTerminal(areas, pin_name, instance_name, pin_id, order), anchor, std::max(time, order));
+      }
+    };
+    if (!info.qualified.empty()) {
+      for (int node = begin; node < end; ++node) attach(node, graph.nodes[node].time);
+      if (begin == end) {
+        if (gate >= 0) attach(gate, 0);
+        else pin_gaps.insert("layer-qualified antenna pin has no port geometry");
+      }
+    }
+
+    for (const auto& partial : info.partial_areas) {
+      const auto layer = physical.tech().findLayer(partial.layer);
+      const int order = layer ? layerOrder(layer) : -1;
+      if (order < 0 || (gate < 0 && begin == end)) {
         ++summary.partial_areas_dropped;
         continue;
       }
-      const auto layer = physical.tech().findLayer(partial.layer);
-      if (!layer) {
-        ++summary.partial_areas_dropped;
-        continue;
+      // Prefer the unqualified gate, then an exposed shape on this layer,
+      // the nearest lower one, or the first reachable upper one.
+      int anchor = gate;
+      int anchor_order = order;
+      if (gate < 0) {
+        for (int node = begin; node < end; ++node) {
+          const int candidate = graph.nodes[node].time;
+          if (anchor < 0 || (candidate <= order && (anchor_order > order || candidate > anchor_order))
+              || (candidate > order && candidate < anchor_order)) {
+            anchor = node;
+            anchor_order = candidate;
+          }
+        }
       }
       const bool side = partial.metric == eccdb::AntennaMetric::kPartialMetalSideArea;
       const int node = addConductor(layer, {}, partial.value, side);
-      connect(anchor, node, layerOrder(layer));
+      if (node < 0) continue;
+      connect(anchor, node, std::max(order, anchor_order));
+      if (anchor_order > order) {
+        // Internal metal can exist before the first PORT. Use the latest
+        // reached value, or the first value exposed up to that PORT.
+        int gate_order = -1, diff_order = -1;
+        for (const auto& [stage, areas] : info.qualified) {
+          if (stage > anchor_order) break;
+          if (!Utility::equalDoubleByError(areas.gate, 0.0, MJ_ERROR) && (stage <= order || gate_order < 0)) gate_order = stage;
+          if (!Utility::equalDoubleByError(areas.diffusion, 0.0, MJ_ERROR) && (stage <= order || diff_order < 0)) diff_order = stage;
+        }
+        if (gate_order >= 0) {
+          const auto area = info.qualified.at(gate_order).gate;
+          connect(addTerminal({.gate = area}, pin_name, instance_name, pin_id, gate_order), node, order);
+        }
+        if (diff_order >= 0) {
+          const auto area = info.qualified.at(diff_order).diffusion;
+          connect(addTerminal({.diffusion = area}, pin_name, instance_name, pin_id, diff_order), node, order);
+        }
+      }
     }
   }
 };
@@ -561,6 +639,7 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
   std::vector<ACViolation> violations;
   std::set<int> covered_layers;
   std::set<int> missing_rule_layers;
+  std::set<std::string> pin_gaps;
   uint64_t signal_nets = 0;
   physical.forEachRegularNet([&](eccdb::DesignNetId net_id, const eccdb::DesignNet& net) {
     if (!isSignalNet(net.use)) {
@@ -571,49 +650,34 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
     NetGraphBuilder builder{.physical = physical,
                             .summary = summary,
                             .conductive_masterslice_layers = conductive_masterslice_layers,
+                            .pin_gaps = pin_gaps,
                             .graph = {.net_name = net.name}};
 
     physical.forEachNetPin(net_id, {
-                                        .instance_pin = [&](eccdb::DesignInstanceTermId term_id,
-                                                            const eccdb::DesignInstanceTerm& term,
-                                                            const eccdb::DesignInstance& instance,
-                                                            const eccdb::LibraryMasterTerm& master_term) {
-                                          builder.saw_pin = true;
-                                          const auto* pin_antenna = antenna.masterTermAntenna(term.master_term);
-                                          const auto* model = antenna.masterTermAntennaModel(term.master_term, "OXIDE1");
-                                          const auto info = readPinAntenna(pin_antenna, model,
-                                                                           isOutputLike(master_term.direction), summary,
-                                                                           master_term.name);
-                                          if (!info.has_gate_annotation && !info.has_any_annotation) {
-                                            ++summary.pins_missing_antenna_info;
-                                          }
-                                          if (info.gate_area > 0.0) {
-                                            ++summary.pins_with_gate_area;
-                                          }
-                                          const int gate = builder.addGate(info);
-                                          if (gate >= 0) {
-                                            builder.graph.nodes[gate].pin_name = master_term.name;
-                                            builder.graph.nodes[gate].instance_name = instance.name;
-                                          }
-                                          const int first = builder.appendPinGeometry(
-                                              [&](const eccdb::PhysicalGeometryVisitor& visitor) {
-                                                physical.forEachPlacedInstancePinGeometry(term_id, visitor);
-                                              },
-                                              gate);
-                                          builder.appendPartialAreas(info, gate >= 0 ? gate : first);
-                                        },
-                                        .io_pin = [&](eccdb::DesignBlockTermId term_id, const eccdb::DesignBlockTerm& term) {
-                                          builder.saw_pin = true;
-                                          const auto* pin_antenna = antenna.blockTermAntenna(term_id);
-                                          const auto* model = antenna.blockTermAntennaModel(term_id, "OXIDE1");
-                                          const auto info = readPinAntenna(pin_antenna, model, isOutputLike(term.direction),
-                                                                           summary, term.name);
-                                          const int gate = builder.addGate(info);
-                                          const int first = builder.appendPinGeometry(
-                                              [&](const eccdb::PhysicalGeometryVisitor& visitor) { physical.forEachIoPinGeometry(term_id, visitor); },
-                                              gate);
-                                          builder.appendPartialAreas(info, gate >= 0 ? gate : first);
-                                        }});
+        .instance_pin = [&](eccdb::DesignInstanceTermId term_id, const eccdb::DesignInstanceTerm& term,
+                            const eccdb::DesignInstance& instance, const eccdb::LibraryMasterTerm& master_term) {
+          const auto info = readPinAntenna(antenna.masterTermAntenna(term.master_term),
+                                           antenna.masterTermAntennaModel(term.master_term, "OXIDE1"),
+                                           physical, pin_gaps, summary, master_term.name);
+          if (!info.has_gate_annotation && !info.has_diff_annotation) ++summary.pins_missing_antenna_info;
+          if (info.has_gate_annotation) ++summary.pins_with_gate_area;
+          builder.appendPin(info, master_term.name, instance.name, [&](const auto& visitor, const auto& finish_port) {
+            for (const auto port : master_term.ports) {
+              physical.forEachPlacedInstanceMasterPinGeometry(term_id, port, visitor);
+              finish_port();
+            }
+          });
+        },
+        .io_pin = [&](eccdb::DesignBlockTermId term_id, const eccdb::DesignBlockTerm& term) {
+          const auto info = readPinAntenna(antenna.blockTermAntenna(term_id), antenna.blockTermAntennaModel(term_id, "OXIDE1"),
+                                           physical, pin_gaps, summary, term.name);
+          builder.appendPin(info, term.name, {}, [&](const auto& visitor, const auto& finish_port) {
+            physical.design().netlistStorage().forEachBlockPin(term_id, [&](eccdb::DesignBlockPinId pin, const auto&) {
+              physical.forEachBlockPinGeometry(pin, visitor);
+              finish_port();
+            });
+          });
+        }});
 
     summary.wire_count += physical.design().routingStorage().wireIds(net_id).size();
     physical.design().routingStorage().forEachNetWireShape(net_id, [&](eccdb::DesignWireId,
@@ -671,9 +735,19 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
     summary.coverage_diagnostics.push_back(std::to_string(summary.pins_missing_antenna_info)
                                            + " instance pins have no antenna gate/diffusion annotation");
   }
+  const auto report_unmodeled = [&](const char* metric, uint64_t count) {
+    if (count != 0u) {
+      summary.coverage_diagnostics.push_back(std::to_string(count) + " " + metric
+                                             + " pin annotations were not evaluated (outside the iDB check scope)");
+    }
+  };
+  report_unmodeled("ANTENNAMAXAREACAR", summary.unmodeled_max_area_car_count);
+  report_unmodeled("ANTENNAMAXSIDEAREACAR", summary.unmodeled_max_side_area_car_count);
+  report_unmodeled("ANTENNAMAXCUTCAR", summary.unmodeled_max_cut_car_count);
   appendViolationStrings(summary, violations);
   summary.checked = true;
-  summary.coverage_complete = summary.net_count != 0u && summary.skipped_rule_layer_count == 0u
+  summary.coverage_diagnostics.insert(summary.coverage_diagnostics.end(), pin_gaps.begin(), pin_gaps.end());
+  summary.coverage_complete = pin_gaps.empty() && summary.net_count != 0u && summary.skipped_rule_layer_count == 0u
                               && summary.unsupported_polygon_count == 0u && summary.unsupported_route_shape_count == 0u
                               && summary.pins_missing_antenna_info == 0u && summary.nets_without_terminal_antenna_info == 0u
                               && summary.skipped_segments == 0u && summary.conductors_out_of_range == 0u

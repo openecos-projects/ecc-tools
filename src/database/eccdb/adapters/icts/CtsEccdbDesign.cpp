@@ -396,6 +396,9 @@ class NativeDesignMaterializer
     }
     inst->set_name(instance.name);
     inst->set_cell_master(master.name);
+    // The writeback contract permits only movable timing instances to swap masters.
+    inst->set_allows_sizing(instance.source == DesignInstanceSource::kTiming && instance.placement_status != DesignPlacementStatus::kFixed
+                            && instance.placement_status != DesignPlacementStatus::kCover);
     inst->set_type(classifyInst(master, _liberty_cell_lookup ? _liberty_cell_lookup(master.name) : nullptr));
     inst->set_location(::icts::Point<int>{instance.origin.x, instance.origin.y});
     _inst_by_id.emplace(key, inst);

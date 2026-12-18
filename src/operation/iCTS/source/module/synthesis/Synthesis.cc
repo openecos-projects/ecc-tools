@@ -283,13 +283,13 @@ auto ClockSynthesisRun::runClockTree() -> ClockSynthesisSummary
 {
   _per_clock_layout.ensureClock(_clock->get_clock_name(), _clock->get_clock_net_name(), _clock_index);
 
-  const auto synthesis_frontier = ClockTreeRealization::deriveSynthesisFrontier(*_clock, _config->get_max_fanout());
+  const auto synthesis_frontier = ClockTreeRealization::deriveSynthesisFrontier(*_clock, _config->get_max_fanout(), _design);
   if (synthesis_frontier.hasTracedTopology() && !_design->rebuildClockDAG()) {
     _status_recorder.appendNoDomain(*_clock, DomainStatus::kFailed, _clock->get_loads().size(), _clock->get_loads().size(),
                                     _design->get_clock_dag().get_status());
     return ClockSynthesisSummary{.success = false, .skipped = false};
   }
-  const auto* source = _clock->get_clock_source_net();
+  const auto* source = ensureClockSource().second;
   const bool protected_source = source && _design->protectsConnections(*source);
   if (!protected_source) {
     Topology::resetClockTopology(*_design, *_clock);

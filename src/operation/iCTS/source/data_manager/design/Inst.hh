@@ -83,6 +83,8 @@ class Inst
     _pins.push_back(pin);
   }
   // Boolean functions
+  auto allows_sizing() const -> bool { return _allows_sizing; }
+  void set_allows_sizing(bool allowed) { _allows_sizing = allowed; }
   auto is_buffer() const -> bool { return _type == InstType::kBuffer; }
   auto is_flipflop() const -> bool { return _type == InstType::kFlipFlop; }
   auto is_latch() const -> bool { return _type == InstType::kLatch; }
@@ -102,6 +104,7 @@ class Inst
   InstType _type = InstType::kUnknown;
   Point<int> _location = Point<int>(-1, -1);
   std::vector<Pin*> _pins;
+  bool _allows_sizing = true;
 };
 
 }  // namespace icts

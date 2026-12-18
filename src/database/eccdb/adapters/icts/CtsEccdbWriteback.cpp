@@ -271,6 +271,22 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
   // Validate both ends of a rewire under the same lock used to commit it.
   // A route may have been added since input, and an edit may target a fresh
   // net while detaching its load from a protected or unrelated source.
+  std::unordered_set<uint64_t> input_nets;
+  std::unordered_set<uint64_t> protected_inputs;
+  for (const auto* net : nets) {
+    const auto id = netlist.findRegularNet(net->get_name());
+    if (!id || !design.isInputNet(net->get_name())) {
+      continue;
+    }
+    input_nets.insert(id.packed());
+    const auto protected_endpoint = [&](DesignInstanceTermId term) {
+      const auto& name = netlist.instance(netlist.instanceTerm(term).instance).name;
+      return design.dont_touch_insts().contains(name) || design.size_only_insts().contains(name);
+    };
+    if (design.dont_touch_nets().contains(net->get_name()) || std::ranges::any_of(netlist.instanceTerms(id), protected_endpoint)) {
+      protected_inputs.insert(id.packed());
+    }
+  }
   std::unordered_set<const ::icts::Net*> preserved_nets;
   std::unordered_set<const ::icts::Pin*> claimed_pins;
   std::unordered_set<uint64_t> claimed_instance_terms;
@@ -293,7 +309,7 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
       summary.failed_net = name;
       return summary;
     }
-    const bool preserved = design.protectsConnections(*cts_net);
+    const bool preserved = design.protectsConnections(*cts_net) || (existing && protected_inputs.contains(existing.packed()));
     const auto claim = [&](const ::icts::Pin* pin) {
       if (!pin || !claimed_pins.insert(pin).second) {
         summary.reason = "cts_pin_belongs_to_multiple_clock_nets";
@@ -338,7 +354,7 @@ auto clockNets(const ::icts::Design& design, const std::vector<::icts::Clock*>& 
       }
       if (source && source != existing) {
         const auto& origin = netlist.net(source).name;
-        if (!design.isInputNet(origin) || design.dont_touch_nets().contains(origin) || isPreexistingRoutedNet(origin)) {
+        if (!input_nets.contains(source.packed()) || protected_inputs.contains(source.packed()) || isPreexistingRoutedNet(origin)) {
           summary.reason = "cts_cannot_detach_from_input_net:" + origin;
           return false;
         }
