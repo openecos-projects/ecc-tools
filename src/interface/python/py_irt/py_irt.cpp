@@ -74,6 +74,16 @@ bool runRT()
   return true;
 }
 
+std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox)
+{
+  return RTI.checkGlobalRouteRegion(bbox);
+}
+
+std::string checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps)
+{
+  return RTI.checkGlobalRouteRegions(bboxes, export_overflow_maps);
+}
+
 bool destroyRT()
 {
   RTI.destroyRT();

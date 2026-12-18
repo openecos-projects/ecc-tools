@@ -82,9 +82,8 @@ double WireDelayCalculator::calcParasiticSlew(Arc& arc, AnalysisType analysis_ty
     static const char* sp = std::getenv("ISTA_DUMP_SLEWSRC");
     if (sp != nullptr) {
       if (FILE* fp = std::fopen(sp, "a"); fp != nullptr) {
-        std::fprintf(fp, "SS,%s,%s,%d,%d,%.15g,arnoldi=%d,%.15g\n", arc.get_source_pin().c_str(),
-                     arc.get_sink_pin().c_str(), static_cast<int>(analysis_type), static_cast<int>(trans_type),
-                     input_slew, cached_load_slew ? 1 : 0, cached_load_slew ? *cached_load_slew : 0.0);
+        std::fprintf(fp, "SS,%s,%s,%d,%d,%.15g,arnoldi=%d,%.15g\n", arc.get_source_pin().c_str(), arc.get_sink_pin().c_str(), static_cast<int>(analysis_type),
+                     static_cast<int>(trans_type), input_slew, cached_load_slew ? 1 : 0, cached_load_slew ? *cached_load_slew : 0.0);
         std::fclose(fp);
       }
     }
@@ -115,9 +114,8 @@ double WireDelayCalculator::calcParasiticSlew(Arc& arc, AnalysisType analysis_ty
     static const char* sp = std::getenv("ISTA_DUMP_SLEWSRC");
     if (sp != nullptr) {
       if (FILE* fp = std::fopen(sp, "a"); fp != nullptr) {
-        std::fprintf(fp, "SS,%s,%s,%d,%d,%.15g,sqrt=1,%.15g,impulse=%.15g\n", arc.get_source_pin().c_str(),
-                     arc.get_sink_pin().c_str(), static_cast<int>(analysis_type), static_cast<int>(trans_type),
-                     input_slew, output_slew, impulse);
+        std::fprintf(fp, "SS,%s,%s,%d,%d,%.15g,sqrt=1,%.15g,impulse=%.15g\n", arc.get_source_pin().c_str(), arc.get_sink_pin().c_str(),
+                     static_cast<int>(analysis_type), static_cast<int>(trans_type), input_slew, output_slew, impulse);
         std::fclose(fp);
       }
     }
@@ -167,14 +165,18 @@ double WireDelayCalculator::calcParasiticDelay(Arc& arc, AnalysisType analysis_t
 
 double WireDelayCalculator::calcParasiticDelay(Arc& arc, AnalysisType analysis_type, TransType trans_type, double input_slew)
 {
-
+  auto observed = [&](double delay, bool applied) {
+    if (std::isfinite(input_slew))
+      arc.recordRcUse(analysis_type, trans_type, applied && std::isfinite(delay));
+    return delay;
+  };
   Database& database = _database;
   ParasiticNet& parasitic_net = database.parasitics().nets()[arc.get_owner_name()];
   if (_rc.hasDisabledDriver(arc.get_owner_name(), arc.get_source_pin()) || _rc.hasIncompleteNetwork(parasitic_net, arc.get_source_pin())) {
     double delay = _rc.balancedDelay(parasitic_net, arc.get_source_pin(), arc.get_sink_pin(), analysis_type, trans_type);
     double slew = input_slew;
     _threshold.adjustSignalLevel(arc.get_source_pin(), arc.get_sink_pin(), analysis_type, trans_type, delay, slew);
-    return delay;
+    return observed(delay, false);
   }
 
   std::string source_node_name = _rc.nodeName(parasitic_net, arc.get_source_pin());
@@ -183,7 +185,7 @@ double WireDelayCalculator::calcParasiticDelay(Arc& arc, AnalysisType analysis_t
     double source_capacitance = _rc.nodeCapacitance(parasitic_net, arc.get_source_pin());
     double sink_capacitance = _rc.nodeCapacitance(parasitic_net, arc.get_sink_pin());
     double resistance = _rc.totalResistance(parasitic_net);
-    return resistance * (source_capacitance + sink_capacitance) * 0.5 * 1E-3;
+    return observed(resistance * (source_capacitance + sink_capacitance) * 0.5 * 1E-3, false);
   }
 
   if (_arnoldi.loadFailed(arc, analysis_type, trans_type, input_slew) || _dmp.loadFailed(arc, analysis_type, trans_type, input_slew)) {
@@ -202,7 +204,7 @@ double WireDelayCalculator::calcParasiticDelay(Arc& arc, AnalysisType analysis_t
   if (!prefer_dmp) {
     cached_wire_delay = _arnoldi.wireDelay(arc, analysis_type, trans_type, input_slew);
     if (cached_wire_delay) {
-      return *cached_wire_delay;
+      return observed(*cached_wire_delay, true);
     }
   }
   cached_wire_delay = _dmp.wireDelay(arc, analysis_type, trans_type, input_slew);
@@ -210,19 +212,18 @@ double WireDelayCalculator::calcParasiticDelay(Arc& arc, AnalysisType analysis_t
     static const char* sp = std::getenv("ISTA_DUMP_WIRESRC");
     if (sp != nullptr) {
       if (FILE* fp = std::fopen(sp, "a"); fp != nullptr) {
-        std::fprintf(fp, "WS,%s,%s,%d,%d,%d,%.15g\n", arc.get_source_pin().c_str(), arc.get_sink_pin().c_str(),
-                     static_cast<int>(analysis_type), static_cast<int>(trans_type), cached_wire_delay ? 1 : 0,
-                     cached_wire_delay ? *cached_wire_delay : 0.0);
+        std::fprintf(fp, "WS,%s,%s,%d,%d,%d,%.15g\n", arc.get_source_pin().c_str(), arc.get_sink_pin().c_str(), static_cast<int>(analysis_type),
+                     static_cast<int>(trans_type), cached_wire_delay ? 1 : 0, cached_wire_delay ? *cached_wire_delay : 0.0);
         std::fclose(fp);
       }
     }
   }
   if (cached_wire_delay) {
-    return *cached_wire_delay;
+    return observed(*cached_wire_delay, true);
   }
   std::optional<double> input_port_delay = _input_port.delay(parasitic_net, source_node_name, sink_node_name, analysis_type, trans_type, input_slew);
   if (input_port_delay) {
-    return *input_port_delay;
+    return observed(*input_port_delay, true);
   }
   if (_input_port.loadFailed(parasitic_net, source_node_name, sink_node_name, analysis_type, trans_type, input_slew)) {
     markFailed(arc, analysis_type, trans_type);
@@ -230,7 +231,8 @@ double WireDelayCalculator::calcParasiticDelay(Arc& arc, AnalysisType analysis_t
   }
 
   _rc.analyze(parasitic_net, source_node_name, analysis_type, trans_type);
-  return _rc.delay(parasitic_net.get_net_name(), analysis_type, trans_type, sink_node_name).value_or(0.0);
+  const auto delay = _rc.delay(parasitic_net.get_net_name(), analysis_type, trans_type, sink_node_name);
+  return observed(delay.value_or(0.0), delay.has_value());
 }
 
 }  // namespace ista

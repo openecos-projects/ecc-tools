@@ -1,10 +1,102 @@
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <optional>
+
 #include "DataManager.hpp"
 #include "GlobalRouter.hpp"
+#include "GridMap.hpp"
 #include "ReplayCapture.h"
 #include "ReplayShapeKey.h"
 #include "Utility.hpp"
 
 namespace irt {
+nlohmann::json GlobalRouter::regionOverflow(const std::array<int32_t, 4>& bbox) const
+{
+  auto& db = RTDM.getDatabase();
+  auto& axis = db.get_gcell_axis();
+  int64_t chip_edges = 0, region_edges = 0;
+  double chip_overflow = 0, peak = 0;
+  std::vector<std::string> layers;
+  for (int layer = grid_graph_.getBottomLayerIdx(); layer <= grid_graph_.getTopLayerIdx(); ++layer) {
+    const auto& edges = grid_graph_.getEdgeMap(layer);
+    bool affected = false;
+    for (int x = 0; x < edges.get_x_size(); ++x) {
+      for (int y = 0; y < edges.get_y_size(); ++y) {
+        if (!grid_graph_.hasWireEdge({x, y, layer}))
+          continue;
+        const double overflow = edges[x][y].getOverflow();
+        if (overflow <= GRParams::kEpsilon)
+          continue;
+        ++chip_edges;
+        chip_overflow += overflow;
+        const auto rect = RTUTIL.getRealRectByGCell(PlanarCoord(x, y), axis);
+        if (rect.get_ll_x() >= bbox[2] || rect.get_ur_x() <= bbox[0] || rect.get_ll_y() >= bbox[3] || rect.get_ur_y() <= bbox[1])
+          continue;
+        ++region_edges;
+        peak = std::max(peak, overflow);
+        affected = true;
+      }
+    }
+    if (affected)
+      layers.push_back(db.get_routing_layer_list().at(layer).get_layer_name());
+  }
+  return {{"stage", "global_routing"},
+          {"bbox_dbu", bbox},
+          {"dbu_per_um", db.get_micron_dbu()},
+          {"units", "tracks"},
+          {"region_overflow_edges", region_edges},
+          {"region_max_overflow", peak},
+          {"affected_layers", layers},
+          {"chip_overflow_edges", chip_edges},
+          {"chip_total_overflow", chip_overflow}};
+}
+
+void GlobalRouter::exportOverflowMaps(const std::filesystem::path& output_dir) const
+{
+  std::filesystem::create_directories(output_dir);
+  const auto write_csv = [&](const std::string& name, const GridMap<double>& values) {
+    std::ofstream file(output_dir / name);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file << std::setprecision(std::numeric_limits<double>::max_digits10);
+    for (int32_t y = values.get_y_size() - 1; y >= 0; --y) {
+      for (int32_t x = 0; x < values.get_x_size(); ++x) {
+        if (x != 0) {
+          file << ',';
+        }
+        file << values[x][y];
+      }
+      file << '\n';
+    }
+    file.close();
+  };
+
+  auto& layers = RTDM.getDatabase().get_routing_layer_list();
+  std::optional<GridMap<double>> h_sum, v_sum;
+  for (int32_t layer = grid_graph_.getBottomLayerIdx(); layer <= grid_graph_.getTopLayerIdx(); ++layer) {
+    const auto& edges = grid_graph_.getEdgeMap(layer);
+    auto& sum = grid_graph_.isHorizontalLayer(layer) ? h_sum : v_sum;
+    if (!sum) {
+      sum.emplace(edges.get_x_size(), edges.get_y_size(), 0.0);
+    }
+    GridMap<double> values(edges.get_x_size(), edges.get_y_size());
+    for (int32_t x = 0; x < edges.get_x_size(); ++x) {
+      for (int32_t y = 0; y < edges.get_y_size(); ++y) {
+        const double overflow = edges[x][y].getOverflow();
+        values[x][y] = overflow > GRParams::kEpsilon ? overflow : 0.0;
+        (*sum)[x][y] += values[x][y];
+      }
+    }
+    write_csv("overflow_map_" + layers.at(layer).get_layer_name() + ".csv", values);
+  }
+  if (h_sum) {
+    write_csv("h_overflow_map.csv", *h_sum);
+  }
+  if (v_sum) {
+    write_csv("v_overflow_map.csv", *v_sum);
+  }
+}
+
 void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics) const
 {
   ecc::replay::guarded([&] {
@@ -33,11 +125,12 @@ void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics)
     double demand = 0, supply = 0, overflow = 0;
     for (int layer = grid_graph_.getBottomLayerIdx(); layer <= grid_graph_.getTopLayerIdx(); ++layer) {
       const auto& edges = grid_graph_.getEdgeMap(layer);
-      for (int x = 0; x < edges.get_x_size(); ++x)
+      for (int x = 0; x < edges.get_x_size(); ++x) {
+        const auto column = edges[x];
         for (int y = 0; y < edges.get_y_size(); ++y) {
           if (!grid_graph_.hasWireEdge({x, y, layer}))
             continue;
-          const auto& edge = edges[x][y];
+          const auto& edge = column[y];
           demand += edge.getDemand();
           supply += edge.getUsableSupply();
           overflow += edge.getOverflow();
@@ -55,6 +148,7 @@ void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics)
                  {"blocked", edge.getUsableSupply() <= 0},
                  {"units", "tracks"}};
         }
+      }
     }
     if (metrics.is_null())
       metrics = nlohmann::json::object();

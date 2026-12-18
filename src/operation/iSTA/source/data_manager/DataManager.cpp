@@ -81,6 +81,8 @@ void DataManager::readConfig(std::map<std::string, std::any>& config_map)
   }
   config.output_timing_reports = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_reports", 1);
   config.output_timing_features = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_features", 1);
+  config.output_parasitic_usage
+      = config_map.contains("-output_parasitic_usage") && STAUTIL.getConfigValue<int32_t>(config_map, "-output_parasitic_usage", 0) != 0;
   config.timing_path_limit = STAUTIL.getConfigValue<int32_t>(config_map, "-timing_path_limit", 20);
   config.min_slew_degradation = STAUTIL.getConfigValue<int32_t>(config_map, "-min_slew_degradation", 0);
   config.adjust_driver_resistance = STAUTIL.getConfigValue<int32_t>(config_map, "-adjust_driver_resistance", 0);

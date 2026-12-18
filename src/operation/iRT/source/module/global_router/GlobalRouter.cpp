@@ -37,9 +37,9 @@
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "Net.hpp"
+#include "RTInterface.hpp"
 #include "ReplayCapture.h"
 #include "RoutingLayer.hpp"
-#include "RTInterface.hpp"
 #include "Segment.hpp"
 #include "Utility.hpp"
 #include "refinement/GRRefinement.hpp"
@@ -58,8 +58,8 @@ bool isEmpty(const GRTree& tree)
   return tree.wire_list.empty() && tree.via_list.empty();
 }
 
-void updateRerouteUsage(GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree,
-                        GRDemandOverride* demand, GRReadRecorder* recorder, bool commit)
+void updateRerouteUsage(GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree, GRDemandOverride* demand, GRReadRecorder* recorder,
+                        bool commit)
 {
   if (commit) {
     if (demand) {
@@ -111,15 +111,9 @@ class EdgeEpoch
 
   void publish(GRGridGraph& grid, const GRDemandOverride& demand, GRBasePlanarPrices* prices = nullptr) { demand.publish(grid, epochs_, epoch_, prices); }
 
-  void commit(GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree)
-  {
-    net.commitUsage(grid, params, tree, epochs_, epoch_);
-  }
+  void commit(GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree) { net.commitUsage(grid, params, tree, epochs_, epoch_); }
 
-  void markUsage(const GRGridGraph& grid, const GRNet& net, const GRTree& tree)
-  {
-    net.markUsageEpochs(grid, tree, epochs_, epoch_);
-  }
+  void markUsage(const GRGridGraph& grid, const GRNet& net, const GRTree& tree) { net.markUsageEpochs(grid, tree, epochs_, epoch_); }
 
   // Track rounding and clamping when live demand falls outside the exact update lattice.
   void updateTrialUsage(GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree, double sign)
@@ -321,8 +315,7 @@ double getRoutedLength(const GRNet& net, const GridMap<PlanarRect>& gcell_map, i
     }
     const PlanarRect& first_rect = gcell_map[wire_segment.first.get_x()][wire_segment.first.get_y()];
     const PlanarRect& second_rect = gcell_map[wire_segment.second.get_x()][wire_segment.second.get_y()];
-    routed_length += static_cast<double>(RTUTIL.getManhattanDistance(first_rect.getMidPoint(), second_rect.getMidPoint()))
-                     / static_cast<double>(micron_dbu);
+    routed_length += static_cast<double>(RTUTIL.getManhattanDistance(first_rect.getMidPoint(), second_rect.getMidPoint())) / static_cast<double>(micron_dbu);
   }
   return routed_length;
 }
@@ -354,7 +347,7 @@ void GlobalRouter::destroyInst()
   }
 }
 
-bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resume_refinement, bool stop_after_basegr)
+bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resume_refinement, bool stop_after_basegr, bool fast_probe)
 {
   params_.enable_layer_balance = false;
   params_.trial_usage_prior = nullptr;
@@ -394,13 +387,17 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
     reportDetourStat("GR detour");
     mazeRouteFailedNets();
     reportDetourStat("GR maze failed");
-    mazeRerouteOverflowNets();
-    reportDetourStat("GR maze overflow");
+    if (!fast_probe) {
+      mazeRerouteOverflowNets();
+      reportDetourStat("GR maze overflow");
+    }
     fallbackRoute();
     reportDetourStat("GR fallback");
-    cleanupDetourNets();
-    reportDetourStat("GR cleanup");
-    if (!checkpoint_dir.empty()) {
+    if (!fast_probe) {
+      cleanupDetourNets();
+      reportDetourStat("GR cleanup");
+    }
+    if (!checkpoint_dir.empty() && !fast_probe) {
       RTInterface::saveBaseGRCheckpoint(checkpoint_dir, *this);
     }
   }
@@ -555,7 +552,7 @@ void GlobalRouter::initNetList()
       }
     }
     net_list_.resize(active_nets.size());
-#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if(num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1)
     for (size_t i = 0; i < active_nets.size(); ++i) {
       net_list_[i].init(*active_nets[i], grid_graph_);
     }
@@ -565,7 +562,7 @@ void GlobalRouter::initNetList()
   maze_cost_context_.init(RTDM.getDatabase().get_gcell_map(), RTDM.getDatabase().get_micron_dbu(), net_list_, RTDM.getDatabase().get_net_steiner_length_map());
 
   size_t local_net_num = 0;
-#pragma omp parallel for schedule(static) reduction(+ : local_net_num) num_threads(num_threads) if(num_threads > 1)
+#pragma omp parallel for schedule(static) reduction(+ : local_net_num) num_threads(num_threads) if (num_threads > 1)
   for (size_t i = 0; i < net_list_.size(); ++i) {
     const auto& pins = net_list_[i].get_pin_list();
     if (!pins.empty() && std::all_of(pins.begin() + 1, pins.end(), [&](const GRPin& pin) { return pin.grid_coord == pins.front().grid_coord; })) {
@@ -661,7 +658,7 @@ void GlobalRouter::clearTrialRoute()
 void GlobalRouter::refreshNetExemptEdgeSet()
 {
   const int num_threads = routingThreadCount();
-#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if(num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1)
   for (size_t i = 0; i < net_list_.size(); ++i) {
     net_list_[i].refreshExemptEdgeSet(grid_graph_);
   }
@@ -684,8 +681,7 @@ void GlobalRouter::patternRoute(const std::string& stage)
   };
   const size_t num_threads = routingThreadCount();
   // Route retries in place when an existing tree can affect edges outside its replacement.
-  const bool speculate = num_threads > 1
-                         && std::all_of(net_list_.begin(), net_list_.end(), [](const GRNet& net) { return isEmpty(net.get_tree()); });
+  const bool speculate = num_threads > 1 && std::all_of(net_list_.begin(), net_list_.end(), [](const GRNet& net) { return isEmpty(net.get_tree()); });
   auto paramsForNet = [&](size_t i) {
     GRParams local = params_;
     local.trial_prior_remaining_ratio = use_trial_prior ? double(net_list_.size() - i) / double(net_list_.size()) : 0.0;
@@ -725,10 +721,8 @@ void GlobalRouter::patternRoute(const std::string& stage)
     evaluate(i, job, nullptr);
     commit(i, job, &writes);
   };
-  const RoutingWindow window{num_threads * 8, std::min<size_t>(num_threads, 8),
-                             std::min<size_t>(num_threads * 8, std::max<size_t>(num_threads * 2, 16))};
-  runSpeculativeRouting<PatternWork>(grid_graph_, net_list_.size(), speculate ? num_threads : 1, window, routed_label, evaluate, commit,
-                                     retry, true);
+  const RoutingWindow window{num_threads * 8, std::min<size_t>(num_threads, 8), std::min<size_t>(num_threads * 8, std::max<size_t>(num_threads * 2, 16))};
+  runSpeculativeRouting<PatternWork>(grid_graph_, net_list_.size(), speculate ? num_threads : 1, window, routed_label, evaluate, commit, retry, true);
   if (use_trial_prior) {
     params_.trial_prior_remaining_ratio = 0.0;
   }
@@ -751,13 +745,12 @@ void GlobalRouter::detourRoute()
     return;
   }
   GRDetourGrid detour_grid = GRDetourGrid::build(grid_graph_);
-  std::sort(overflow_net_list.begin(), overflow_net_list.end(),
-            [](const std::pair<double, size_t>& first, const std::pair<double, size_t>& second) {
-              if (first.first == second.first) {
-                return first.second < second.second;
-              }
-              return first.first > second.first;
-            });
+  std::sort(overflow_net_list.begin(), overflow_net_list.end(), [](const std::pair<double, size_t>& first, const std::pair<double, size_t>& second) {
+    if (first.first == second.first) {
+      return first.second < second.second;
+    }
+    return first.first > second.first;
+  });
   double before_overflow = grid_graph_.getTotalOverflow();
   int32_t accepted_num = 0;
   int32_t rolled_back_num = 0;
@@ -829,9 +822,8 @@ void GlobalRouter::detourRoute()
     update(old_tree, true);
   };
 
-  auto evaluateSlot = [&](size_t i, DetourWork& job, GRReadRecorder* recorder) {
-    evaluate(netAt(i), job, recorder ? &job.demand : nullptr, recorder, nullptr);
-  };
+  auto evaluateSlot
+      = [&](size_t i, DetourWork& job, GRReadRecorder* recorder) { evaluate(netAt(i), job, recorder ? &job.demand : nullptr, recorder, nullptr); };
   auto commit = [&](size_t i, DetourWork& job, EdgeEpoch* writes) {
     if (writes) {
       writes->publish(grid_graph_, job.demand);
@@ -866,7 +858,7 @@ std::vector<double> GlobalRouter::getNetOverflowList() const
 {
   const int num_threads = routingThreadCount();
   std::vector<double> overflows(net_list_.size());
-#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if(num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1)
   for (size_t i = 0; i < net_list_.size(); ++i) {
     const GRNet& net = net_list_[i];
     overflows[i] = treeOverflow(grid_graph_, net, net.get_tree());
@@ -1002,13 +994,16 @@ void GlobalRouter::mazeRerouteOverflowNets()
     }
     const size_t accepted_num = routeMazeCandidates(indices, params_, false, 0.0, "Maze routed");
     const double after_overflow = grid_graph_.getTotalOverflow();
-    RTLOG.info(Loc::current(), "Maze reroute iteration ", iteration, ": nets ", overflow_net_list.size(), ", accepted ", accepted_num,
-               ", overflow ", before_overflow, " -> ", after_overflow, ", cost_weight ", params_.cost_weight);
+    RTLOG.info(Loc::current(), "Maze reroute iteration ", iteration, ": nets ", overflow_net_list.size(), ", accepted ", accepted_num, ", overflow ",
+               before_overflow, " -> ", after_overflow, ", cost_weight ", params_.cost_weight);
     if (iteration == 0 && accepted_num > 0) {
       ecc::replay::guarded([&] {
-        captureReplay("global_reroute_accepted",
-                      {{"iteration", iteration + 1}, {"affected_nets", indices.size()}, {"accepted_nets", accepted_num},
-                       {"before_overflow", before_overflow}, {"candidate_overflow", after_overflow}, {"accepted", true}});
+        captureReplay("global_reroute_accepted", {{"iteration", iteration + 1},
+                                                  {"affected_nets", indices.size()},
+                                                  {"accepted_nets", accepted_num},
+                                                  {"before_overflow", before_overflow},
+                                                  {"candidate_overflow", after_overflow},
+                                                  {"accepted", true}});
       });
     }
 
@@ -1106,8 +1101,8 @@ void applyMazeUsage(GRGridGraph& grid, const GRParams& params, const GRCommitted
 }
 }  // namespace
 
-void GlobalRouter::finishMazeCandidate(const GRNet& net, const GRParams& params, MazeCandidate& candidate, GRDemandOverride* demand,
-                                       GRReadRecorder* recorder, GRCommittedUsage& usage)
+void GlobalRouter::finishMazeCandidate(const GRNet& net, const GRParams& params, MazeCandidate& candidate, GRDemandOverride* demand, GRReadRecorder* recorder,
+                                       GRCommittedUsage& usage)
 {
   usage.assign(net, grid_graph_, candidate.tree);
   if (!candidate.reweighted) {
@@ -1136,8 +1131,8 @@ void GlobalRouter::finishMazeCandidate(const GRNet& net, const GRParams& params,
   }
 }
 
-size_t GlobalRouter::routeMazeCandidates(const std::vector<size_t>& indices, const GRParams& search_params, bool cleanup,
-                                         double accept_length_ratio, const std::string& label)
+size_t GlobalRouter::routeMazeCandidates(const std::vector<size_t>& indices, const GRParams& search_params, bool cleanup, double accept_length_ratio,
+                                         const std::string& label)
 {
   struct MazeWork : SpeculativeSlot
   {
@@ -1261,14 +1256,13 @@ void GlobalRouter::cleanupDetourNets()
   constexpr double accept_length_ratio = 0.98;
   const int32_t only_pitch = RTDM.getOnlyPitch();
   constexpr int32_t min_excess_pitches = std::min<int32_t>(kCleanupMinExcessPitches, 20);
-  const double min_excess_length
-      = (only_pitch > 0 && micron_dbu > 0)
-            ? (static_cast<double>(min_excess_pitches) * static_cast<double>(only_pitch) / static_cast<double>(micron_dbu))
-            : params_.cleanup_min_excess_length;
+  const double min_excess_length = (only_pitch > 0 && micron_dbu > 0)
+                                       ? (static_cast<double>(min_excess_pitches) * static_cast<double>(only_pitch) / static_cast<double>(micron_dbu))
+                                       : params_.cleanup_min_excess_length;
   const int num_threads = routingThreadCount();
   constexpr double ineligible = -1.0;
   std::vector<double> detour_ratios(net_list_.size(), ineligible);
-#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if(num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1)
   for (size_t net_idx = 0; net_idx < net_list_.size(); net_idx++) {
     GRNet& net = net_list_[net_idx];
     if (net.hasOverflow(grid_graph_)) {
@@ -1348,7 +1342,7 @@ void GlobalRouter::uploadGRResult()
 
   std::vector<std::vector<Segment<LayerCoord>>> results(count);
   const int num_threads = routingThreadCount();
-#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if(num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1)
   for (size_t slot = 0; slot < count; ++slot) {
     const auto& tree = net_list_[order[slot].second].get_tree();
     auto& result = results[slot];
@@ -1389,7 +1383,7 @@ void GlobalRouter::reportDetourStat(const std::string& stage)
   int32_t micron_dbu = RTDM.getDatabase().get_micron_dbu();
   const int num_threads = routingThreadCount();
   std::vector<std::pair<int32_t, double>> lengths(net_list_.size());
-#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if(num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1)
   for (size_t i = 0; i < net_list_.size(); ++i) {
     const auto& net = net_list_[i];
     lengths[i] = {net.get_origin_net()->get_net_idx(), getRoutedLength(net, gcell_map, micron_dbu)};

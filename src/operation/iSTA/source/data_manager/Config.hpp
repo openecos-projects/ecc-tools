@@ -36,6 +36,7 @@ class Config
   int32_t output_timing_reports = 1;
   int32_t output_timing_features = 1;
   bool output_sdf = true;
+  bool output_parasitic_usage = false;
   int32_t timing_path_limit = 20;
   int32_t min_slew_degradation = 0;
   int32_t adjust_driver_resistance = 0;

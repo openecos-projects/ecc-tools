@@ -82,6 +82,7 @@ void register_idb_op(pybind11::module& m)
   m.def("delete_net", idbDeleteNet, py::arg("net_name"));
   m.def("create_inst", idbCreateInstance, py::arg("inst_name"), py::arg("cell_master"), py::arg("coord_x") = 0, py::arg("coord_y") = 0,
         py::arg("orient") = "", py::arg("type") = "", py::arg("status") = "");
+  m.def("replace_instance_master", idbReplaceInstanceMaster, py::arg("inst_name"), py::arg("new_master"), py::arg("preserve_pins") = true);
   m.def("create_net", idbCreateNet, py::arg("net_name"), py::arg("conn_type") = "");
   m.def("connect_pin_to_net", idbConnectPinToNet, py::arg("inst_name"), py::arg("pin_name"), py::arg("net_name"));
   m.def("disconnect_pin_from_net", idbDisconnectPinFromNet, py::arg("inst_name"), py::arg("pin_name"));

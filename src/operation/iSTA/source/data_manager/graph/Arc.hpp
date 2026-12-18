@@ -42,6 +42,17 @@ class Arc
   bool rcNonbounding() const { return !_rc_failures.empty(); }
   void setRcFailed(AnalysisType mode, TransType edge) { _rc_failures.insert({mode, edge}); }
   void clearRcFailures() { _rc_failures.clear(); }
+  void clearRcObservations()
+  {
+    clearRcFailures();
+    _rc_applied = _rc_fallback = 0;
+  }
+  void recordRcUse(AnalysisType mode, TransType edge, bool applied) { (applied ? _rc_applied : _rc_fallback) |= rcLane(mode, edge); }
+  bool rcApplied(AnalysisType mode, TransType edge) const
+  {
+    const auto lane = rcLane(mode, edge);
+    return (_rc_applied & lane) && !(_rc_fallback & lane) && !rcNonbounding();
+  }
   int32_t get_source_vertex_idx() const { return _source_vertex_idx; }
   int32_t get_sink_vertex_idx() const { return _sink_vertex_idx; }
   std::string& get_arc_name() { return _arc_name; }
@@ -150,7 +161,10 @@ class Arc
 
  private:
   std::set<std::tuple<int32_t, AnalysisType, TransType, TransType>> _timing_arc_delay_zero_slew_key_set;
+  static uint8_t rcLane(AnalysisType mode, TransType edge) { return 1u << ((mode == AnalysisType::kMin ? 2 : 0) + (edge == TransType::kFall ? 1 : 0)); }
   std::set<std::pair<AnalysisType, TransType>> _rc_failures;
+  uint8_t _rc_applied = 0;
+  uint8_t _rc_fallback = 0;
   int32_t _source_vertex_idx = -1;
   int32_t _sink_vertex_idx = -1;
   std::string _arc_name;
