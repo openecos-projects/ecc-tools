@@ -24,4 +24,10 @@ if(BUILD_TESTING)
   )
   target_link_libraries(idb_die_geometry_test PRIVATE data_process idb geometry_db ecc_logger)
   add_test(NAME idb_die_geometry_test COMMAND idb_die_geometry_test)
+
+  add_executable(idb_routing_spacing_test
+      test/idb_routing_spacing_test.cpp
+  )
+  target_link_libraries(idb_routing_spacing_test PRIVATE data_process idb geometry_db ecc_logger)
+  add_test(NAME idb_routing_spacing_test COMMAND idb_routing_spacing_test)
 endif()
