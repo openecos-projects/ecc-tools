@@ -502,6 +502,45 @@ TEST_F(IfpNativeAdapterTest, UpdatedImplicitIoPortListReplacesOldGeometryAtTheSh
   EXPECT_TRUE(pin.get_new_port_list().empty());
 }
 
+TEST_F(IfpNativeAdapterTest, AutoIoPlacementUsesInputOrderAndDistributesRemainderFromLeft)
+{
+  eccdb::ConnectivityService connectivity{context};
+  auto& netlist = design.netlistStorage();
+  const auto supply = netlist.findBlockTerm("VDD");
+  netlist.disconnect(supply);
+  ASSERT_TRUE(netlist.destroyBlockTerm(supply));
+  const std::array names = {"clk", "z", "a", "b", "y"};
+  for (const auto* name : names) {
+    const auto net = connectivity.createNet({.name = name}, false);
+    connectivity.connect(connectivity.createBlockTerm({.name = name, .direction = eccdb::DesignBlockTermDirection::kInput}), net);
+  }
+  static_cast<void>(technology.createRoutingLayer(
+      {.name = "M2"}, {.direction = eccdb::TechRoutingDirection::kVertical, .width = 10, .min_width = 10, .pitch_x = 20, .pitch_y = 20,
+                       .offset_x = 10, .offset_y = 10}));
+  FPDM.getConfig().io_pin_layer_name_list = {"M1", "M2"};
+  auto& db = FPDM.getDatabase();
+  for (int pass = 0; pass < 2; ++pass) {
+    FPI.wrapDatabase();
+    db.get_core().set_rect(0, 0, 100, 100);
+    ifp::IOPlacer::initInst();
+    ifp::IOPlacer::getInst().placeAuto();
+    ifp::IOPlacer::destroyInst();
+    const auto& pins = db.get_io_pin_list();
+    ASSERT_EQ(pins.size(), 5u);
+    for (size_t i = 0; i < names.size(); ++i) {
+      EXPECT_EQ(pins[i].get_name(), names[i]);
+      EXPECT_EQ(db.get_io_pin_name_to_idx_map().at(names[i]), static_cast<int32_t>(i));
+    }
+    EXPECT_LT(pins[0].get_x(), 20);
+    EXPECT_EQ(pins[0].get_x(), pins[1].get_x());
+    EXPECT_LT(pins[0].get_y(), pins[1].get_y());
+    EXPECT_GT(pins[2].get_x(), 80);
+    EXPECT_LT(pins[3].get_y(), 20);
+    EXPECT_GT(pins[4].get_y(), 80);
+    FPI.output();
+  }
+}
+
 TEST_F(IfpNativeAdapterTest, AutoIoPlacementReplacesExplicitPortWithoutAccumulation)
 {
   const auto term = design.netlistStorage().findBlockTerm("VDD");

@@ -594,36 +594,18 @@ void IOPlacer::autoPlacePins(std::vector<std::string>& layer_name_list)
     return;
   }
 
-  int32_t counts[4] = {0, 0, 0, 0};
+  std::array<int32_t, 4> counts{};
   int32_t remaining = io_pin_num;
-  for (int32_t idx = 0; idx < 3; ++idx) {
+  for (size_t idx = 0; idx < counts.size(); ++idx) {
     counts[idx] = static_cast<int32_t>((static_cast<int64_t>(io_pin_num) * slot_counts[idx]) / total_slots);
     remaining -= counts[idx];
   }
-  counts[3] = remaining;
-  // The proportional split can leave more pins on the last edge than its
-  // tracks can host when the edge lengths differ. Move that excess to edges
-  // with free capacity without changing the normal distribution.
-  if (counts[3] > slot_counts[3]) {
-    int32_t excess = counts[3] - slot_counts[3];
-    counts[3] = slot_counts[3];
-    int32_t edge_cursor = 0;
-    while (excess > 0) {
-      bool moved = false;
-      for (int32_t offset = 0; offset < 4 && excess > 0; ++offset) {
-        const int32_t edge_idx = (edge_cursor + offset) % 4;
-        if (counts[edge_idx] < slot_counts[edge_idx]) {
-          ++counts[edge_idx];
-          --excess;
-          edge_cursor = (edge_idx + 1) % 4;
-          moved = true;
-          break;
-        }
-      }
-      if (!moved) {
-        FPLOG.error(Loc::current(), "IO pins exceed the legal track capacity on the edges.");
-        return;
-      }
+  // Match iFP's left, right, bottom, top tie-break for fractional shares.
+  // The capacity check above guarantees room for every remaining pin.
+  for (size_t idx = 0; remaining > 0; idx = (idx + 1) % counts.size()) {
+    if (counts[idx] < slot_counts[idx]) {
+      ++counts[idx];
+      --remaining;
     }
   }
 

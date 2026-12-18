@@ -2,6 +2,7 @@
 #include "def/detail/DefExportWriter.h"
 #include "def/detail/GzipDef.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -170,7 +171,10 @@ void DefDesignExporter::write(std::ostream& stream) const
     output << "END COMPONENTS\n\n";
   }
 
-  const auto io_pins = netlist.blockTerms();
+  // Preserve the packed port order used by iFP. EnTT enumerates this
+  // storage backwards, while the DEF reader creates terminals in file order.
+  auto io_pins = netlist.blockTerms();
+  std::ranges::reverse(io_pins);
   if (!io_pins.empty()) {
     output << "PINS " << io_pins.size() << " ;\n";
     for (const auto id : io_pins) {

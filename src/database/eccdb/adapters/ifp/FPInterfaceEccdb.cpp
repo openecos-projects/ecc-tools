@@ -668,6 +668,9 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     }
     database.get_io_pin_list().push_back(std::move(target));
   });
+  // EnTT visits block terminals in reverse storage order. Match the port
+  // sequence exposed to placement, before building the name-to-index map.
+  std::ranges::reverse(database.get_io_pin_list());
   rebuildNativeMaps(database);
 }
 

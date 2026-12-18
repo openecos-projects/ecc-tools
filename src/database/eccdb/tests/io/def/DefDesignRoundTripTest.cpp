@@ -60,6 +60,48 @@ std::string singleRouteDef(std::string_view route, std::string_view via_section 
   return text;
 }
 
+TEST_F(DefDesignRoundTripTest, PreservesPinOrderAcrossReloadAndTerminalReplacement)
+{
+  constexpr std::string_view input = R"DEF(VERSION 5.8 ;
+DESIGN ordered ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 1000 1000 ) ;
+PINS 3 ;
+- z + NET z + DIRECTION INPUT + LAYER M1 ( -5 -5 ) ( 5 5 ) + FIXED ( 5 40 ) N ;
+- a + NET a + DIRECTION OUTPUT ;
+- b + NET b + DIRECTION INPUT ;
+END PINS
+NETS 3 ;
+- z ( PIN z ) ;
+- a ( PIN a ) ;
+- b ( PIN b ) ;
+END NETS
+END DESIGN
+)DEF";
+  DesignStore first(tech, library.libraryRegistry());
+  DefDesignImporter(first).import(writeInput(input, "eccdb_pin_order.def"));
+  const auto pins = [](const DesignStore& design) {
+    const auto text = DefDesignExporter(design).exportText();
+    const auto start = text.find("PINS ");
+    return text.substr(start, text.find("END PINS", start) - start);
+  };
+  const auto original = pins(first);
+  ASSERT_NE(original.find("- b\n"), std::string::npos);
+  EXPECT_LT(original.find("- z\n"), original.find("- a\n"));
+  EXPECT_LT(original.find("- a\n"), original.find("- b\n"));
+  EXPECT_NE(original.find("FIXED ( 5 40 ) N"), std::string::npos);
+
+  auto& netlist = first.netlistStorage();
+  const auto old = netlist.findBlockTerm("a");
+  const auto net = netlist.blockTerm(old).net;
+  netlist.disconnect(old);
+  ASSERT_TRUE(netlist.destroyBlockTerm(old));
+  netlist.connect(netlist.createBlockTerm({.name = "a", .direction = DesignBlockTermDirection::kOutput}), net);
+  DesignStore second(tech, library.libraryRegistry());
+  DefDesignImporter(second).import(writeInput(DefDesignExporter(first).exportText(), "eccdb_pin_order_reloaded.def"));
+  EXPECT_EQ(pins(second), pins(first));
+}
+
 TEST_F(DefDesignRoundTripTest, PreservesCompactSpecialNetWildcardConnections)
 {
   constexpr std::string_view input = R"DEF(VERSION 5.8 ;
