@@ -66,7 +66,7 @@ class InterfaceFixture
       "thread_num": 1,
       "output": "output",
       "mapping_file": "mapping.map",
-      "corners": [{"name":"TYPICAL", "itf_file":"typical.itf", "captab_file":"typical.captab"}]
+      "corners": [{"name":"TYPICAL", "process_file":"typical.itf", "captab_file":"typical.captab"}]
     })");
 
     connectDatabase(has_lef, has_def);
@@ -216,6 +216,7 @@ void checkPatternGridInput(const std::string& scenario);
 void checkGridGeometry(const std::string& scenario);
 void checkPartitionedCapacitance();
 void checkSpefEscaping();
+void checkGzipSpef();
 void checkSpefWriter(bool check_names);
 
 }  // namespace ircx::test

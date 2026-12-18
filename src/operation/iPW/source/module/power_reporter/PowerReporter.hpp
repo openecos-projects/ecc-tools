@@ -52,9 +52,8 @@ class PowerReporter
   void outputPowerGroupList(std::ofstream* power_report_file);
   void outputPowerGroup(std::ofstream* power_report_file, PowerGroupType power_group_type);
   void outputPowerAttribute(std::ofstream* power_report_file);
-  void outputInstancePower();
+  void outputPeakStatistics();
   void outputInstancePowerGeometry();
-  void outputPeakInstancePower(std::ofstream* instance_power_file);
   void outputCellPowerReport(
       const std::string& directory_path,
       std::vector<std::pair<std::string, InstancePower*>>& cell_power_list,

@@ -83,7 +83,6 @@ struct FastEgrRefreshConfig
   bool return_net_overflow = false;
   bool net_overflow_interior_only = false;
   int32_t net_overflow_min_span_bins = 0;
-  int32_t ignore_net_degree = 100;
   int32_t flute_accuracy = 3;
   bool update_history = true;
   bool enable_macro_outbox_u = false;
@@ -355,7 +354,6 @@ inline FastEgrRefreshConfig fastEgrRefreshOptions(const FastEgrOptions& options)
   readOption(options, "return_net_overflow", config.return_net_overflow);
   readOption(options, "net_overflow_interior_only", config.net_overflow_interior_only);
   readOption(options, "net_overflow_min_span_bins", config.net_overflow_min_span_bins);
-  readOption(options, "ignore_net_degree", config.ignore_net_degree);
   readOption(options, "update_history", config.update_history);
   readOption(options, "enable_macro_outbox_u", config.enable_macro_outbox_u);
   readOption(options, "max_outbox_detour_bins", config.max_outbox_detour_bins);
@@ -500,11 +498,11 @@ struct FastEgrSupplyBuilder
 
 struct FastEgrFluteManager
 {
-  // Populate a global pin prefix and append Steiner vertices/edges grouped by net.
+  // Populate a global pin prefix and append Steiner/MST vertices/edges grouped by net.
   static void buildFromPins(FastEgrResult& result, const FastEgrExternalPinNetlistInput& pin_netlist, const std::vector<uint8_t>& ignored_nets,
-                            int32_t degree_limit, int32_t accuracy, int32_t num_threads);
-  static void build(FastEgrResult& topology, const FastEgrNetlist& netlist, const float* node_x, const float* node_y, int32_t degree_limit, int32_t accuracy,
-                    int32_t num_threads);
+                            int32_t accuracy, int32_t num_threads);
+  static void build(FastEgrResult& topology, const FastEgrNetlist& netlist, const float* node_x, const float* node_y, const std::vector<uint8_t>& ignored_nets,
+                    int32_t accuracy, int32_t num_threads);
 };
 
 class FastEgrSession
@@ -525,7 +523,8 @@ class FastEgrSession
   int32_t get_active_v_layers() const { return _active_v_layers; }
   // function
   FastEgrResult refresh(const float* node_x, const float* node_y, int32_t num_nodes, const FastEgrExternalSteinerInput* ext_steiner,
-                        const FastEgrRefreshConfig& config = {}, const FastEgrExternalPinNetlistInput* pin_netlist = nullptr);
+                        const FastEgrRefreshConfig& config = {}, const FastEgrExternalPinNetlistInput* pin_netlist = nullptr,
+                        const int32_t* ignored_net_ids = nullptr, int32_t num_ignored_nets = 0);
   void resetHistory();
 
  private:

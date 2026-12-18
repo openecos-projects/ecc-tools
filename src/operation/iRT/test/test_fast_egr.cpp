@@ -351,10 +351,8 @@ void movableAndFlute()
       near(disabled.mov_usage_v[i], 0);
     }
     c.mov_pin_weight = 1;
-    c.ignore_net_degree = 2;
     c.include_mov_usage_in_solver = false;
     auto second = s->refresh(nullptr, nullptr, 0, nullptr, c);
-    assert(second.edge_net_id.size() == 1);
     float expected_h_util_max = 0.0f;
     for (int i = 0; i < 25; ++i) {
       const float no_mov_total = second.fix_usage_h[i] + second.wire_demand_h[i] + second.via_demand_h[i];
@@ -394,16 +392,13 @@ void externalPinNetlist()
   auto ref = s->refresh(nullptr, nullptr, 0, nullptr, c);
   FastEgrExternalPinNetlistInput pins{nl.node_x.data(), nl.node_y.data(), 5, nl.pin_node.data(), 5, nl.offsets.data(), 2};
   auto run = [&] { return s->refresh(nullptr, nullptr, 0, nullptr, c, &pins); };
-  for (int limit : {100, 0}) {
-    c.ignore_net_degree = limit;
-    auto r = run();
-    assert(r.edge_net_id == ref.edge_net_id && r.mov_usage_h == ref.mov_usage_h && r.wire_demand_h == ref.wire_demand_h && r.wire_demand_v == ref.wire_demand_v
-           && r.inflation_overflow == ref.inflation_overflow);
-    assert(std::equal(nl.node_x.begin(), nl.node_x.end(), r.steiner_x.begin()));
-    assert(s->refresh(nullptr, nullptr, 0, nullptr, c).edge_net_id == ref.edge_net_id);
-    near(r.elapsed_ms, r.prep_ms + r.topo_ms + r.solver_ms + r.output_ms);
-    assert(r.topo_ms > 0);
-  }
+  auto ref_ext = run();
+  assert(ref_ext.edge_net_id == ref.edge_net_id && ref_ext.mov_usage_h == ref.mov_usage_h && ref_ext.wire_demand_h == ref.wire_demand_h
+         && ref_ext.wire_demand_v == ref.wire_demand_v && ref_ext.inflation_overflow == ref.inflation_overflow);
+  assert(std::equal(nl.node_x.begin(), nl.node_x.end(), ref_ext.steiner_x.begin()));
+  assert(s->refresh(nullptr, nullptr, 0, nullptr, c).edge_net_id == ref.edge_net_id);
+  near(ref_ext.elapsed_ms, ref_ext.prep_ms + ref_ext.topo_ms + ref_ext.solver_ms + ref_ext.output_ms);
+  assert(ref_ext.topo_ms > 0);
   int skip = 1;
   uint8_t movable[]{1, 0, 1, 1, 1};
   pins.ignored_net_ids = &skip;

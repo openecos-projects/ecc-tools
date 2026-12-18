@@ -22,29 +22,38 @@
 
 namespace imj {
 
+struct FillerStats
+{
+  int32_t inserted = 0;
+  int64_t unfilled_sites = 0;
+  int64_t short_gaps = 0;
+  double inserted_area_dbu2 = 0;
+};
+
 class FIModel
 {
  public:
   FIModel() = default;
   ~FIModel() = default;
+  FillerStats& stats() { return _stats; }
   // getter
   std::vector<FIMaster>& get_filler_master_list() { return _filler_master_list; }
   std::vector<FIRow>& get_row_list() { return _row_list; }
   int32_t get_min_filler_site_count() const { return _min_filler_site_count; }
-  int32_t get_inserted_filler_num() const { return _inserted_filler_num; }
+  int32_t get_inserted_filler_num() const { return _stats.inserted; }
   // setter
   void set_filler_master_list(const std::vector<FIMaster>& filler_master_list) { _filler_master_list = filler_master_list; }
   void set_row_list(const std::vector<FIRow>& row_list) { _row_list = row_list; }
   void set_min_filler_site_count(const int32_t min_filler_site_count) { _min_filler_site_count = min_filler_site_count; }
-  void set_inserted_filler_num(const int32_t inserted_filler_num) { _inserted_filler_num = inserted_filler_num; }
+  void set_inserted_filler_num(const int32_t inserted_filler_num) { _stats.inserted = inserted_filler_num; }
   // function
-  void addInsertedFillerNum() { ++_inserted_filler_num; }
+  void addInsertedFillerNum() { ++_stats.inserted; }
 
  private:
   std::vector<FIMaster> _filler_master_list;
   std::vector<FIRow> _row_list;
   int32_t _min_filler_site_count = 1;
-  int32_t _inserted_filler_num = 0;
+  FillerStats _stats;
 };
 
 }  // namespace imj

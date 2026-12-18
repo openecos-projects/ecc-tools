@@ -15,6 +15,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <mutex>
+
 #include "Database.hpp"
 #include "PPModel.hpp"
 #include "VcdParser.hh"
@@ -36,7 +38,7 @@ class PowerPropagator
   // function
   void propagate();
   static std::size_t annotateVcdActivity(const std::map<std::string, vcd::VcdSignalActivity>& signal_activity_map);
-  static std::size_t annotateVcdActivity(const vcd::VcdWindowSignalActivity& window_activity);
+  void annotateVcdActivity(const vcd::VcdWindowSignalActivity& window_activity);
 
  private:
   // self
@@ -119,6 +121,13 @@ class PowerPropagator
   bool isOutputPin(uint32_t pin_index);
   bool isClockSource(std::string& pin_name);
   bool simulateVectorlessActivity(double reference_period);
+
+  // The propagator lives for one run. Workers share only these read-only
+  // inputs, while activity values stay in their own workspaces.
+  std::once_flag _model_ready;
+  PPModel _model;
+  std::once_flag _window_pins_ready;
+  std::vector<std::pair<std::size_t, std::vector<uint32_t>>> _window_pins;
 
   // indexed by Pin::get_index()
   std::vector<double> _pin_minimum_slew_list;

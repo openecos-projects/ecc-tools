@@ -123,6 +123,13 @@ struct RTSummary
   TASummary ta_summary;
   std::map<int32_t, DRSummary> iter_dr_summary_map;
   VRSummary vr_summary;
+  bool dr_connectivity_checked = false;
+  int32_t committed_dr_iter = -1;
+  bool sa_measured = false;
+  bool pr_measured = false;
+  bool la_measured = false;
+  bool ta_measured = false;
+  bool vr_measured = false;
 };
 
 /// ###################################################################################///

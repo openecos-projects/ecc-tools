@@ -17,6 +17,7 @@
 #include "PeakPowerEngine.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <vector>
 
 #include "DataManager.hpp"
@@ -24,13 +25,12 @@
 #include "Monitor.hpp"
 #include "PowerAnalyzer.hpp"
 #include "PowerPropagator.hpp"
+#include "PowerDatasetWriter.hpp"
 #include "PWHeader.hpp"
 
 namespace ipw {
 
 namespace {
-// 窗口时长由 tick 换算而来，留一点余量，避免浮点误差把完整窗判成截断窗。
-constexpr double WINDOW_LENGTH_EPSILON = 1E-9;
 // Every worker keeps its own window state, so the thread count also drives peak memory.
 constexpr int32_t kMaxPeakThreadNum = 32;
 }  // namespace
@@ -64,20 +64,12 @@ PeakPowerEngine* PeakPowerEngine::_pe_instance = nullptr;
 
 // function
 
-void PeakPowerEngine::run(const std::string& vcd_file_path)
+void PeakPowerEngine::run(const std::string& vcd_file_path, double window_length, const PowerDatasetWriter& writer)
 {
   Monitor monitor;
   PWLOG.info(Loc::current(), "Starting...");
 
-  const double window_length = check(vcd_file_path);
-  if (window_length <= 0.0) {
-    return;
-  }
   Database& database = PWDM.getDatabase();
-  PeakPowerSummary& peak_power_summary = database.get_peak_power_summary();
-  peak_power_summary.reset();
-  peak_power_summary.set_is_enabled(true);
-
   const vcd::ActivityModelOptions activity_options = buildActivityModelOptions();
   PWLOG.info(
       Loc::current(),
@@ -99,11 +91,23 @@ void PeakPowerEngine::run(const std::string& vcd_file_path)
     database.resizePowerWorkspace(workspace);
   }
   std::vector<WindowWorkerResult> worker_result_list(thread_num);
+  std::vector<std::exception_ptr> errors(thread_num);
 
 #pragma omp parallel for schedule(static, 1) num_threads(thread_num)
   for (int32_t worker_id = 0; worker_id < thread_num; worker_id++) {
-    worker_result_list[worker_id]
-        = analyzeWindows(vcd_file_path, window_length, worker_id, thread_num, workspace_list[worker_id]);
+    try {
+      worker_result_list[worker_id]
+          = analyzeWindows(vcd_file_path, window_length, worker_id, thread_num, workspace_list[worker_id], writer);
+    } catch (...) {
+      // Exceptions must not escape an OpenMP region or leave a dangling workspace on a pool thread.
+      database.set_workspace(nullptr);
+      errors[worker_id] = std::current_exception();
+    }
+  }
+  for (const auto& error : errors) {
+    if (error) {
+      std::rethrow_exception(error);
+    }
   }
 
   bool is_open = true;
@@ -111,8 +115,7 @@ void PeakPowerEngine::run(const std::string& vcd_file_path)
     is_open = is_open && worker_result.is_open;
   }
   if (!is_open) {
-    PWLOG.error(Loc::current(), "Failed to open VCD file '", vcd_file_path, "'!");
-    return;
+    throw std::runtime_error("Cannot open VCD file " + vcd_file_path);
   }
 
   std::size_t window_num = 0;
@@ -130,8 +133,7 @@ void PeakPowerEngine::run(const std::string& vcd_file_path)
     );
   }
   if (window_num == 0) {
-    PWLOG.error(Loc::current(), "The VCD holds no complete ", window_length, " ns window; check the waveform!");
-    return;
+    throw std::invalid_argument("The VCD does not contain a complete window of the requested duration");
   }
 
   const PeakPowerValue& total_peak_value = database.get_peak_power_summary().get_total_peak_value();
@@ -152,49 +154,6 @@ void PeakPowerEngine::run(const std::string& vcd_file_path)
 
 // private
 
-double PeakPowerEngine::check(const std::string& vcd_file_path)
-{
-  if (vcd_file_path.empty()) {
-    PWLOG.error(Loc::current(), "The VCD file path is empty!");
-    return 0.0;
-  }
-  const double window_length = resolveWindowLength();
-  if (window_length <= 0.0) {
-    PWLOG.error(Loc::current(), "No reference clock found for peak power analysis!");
-    return 0.0;
-  }
-  return window_length;
-}
-
-double PeakPowerEngine::resolveWindowLength()
-{
-  std::map<std::string, TimingClock>& clock_map = PWDM.getDatabase().get_timing_constraint().get_clock_map();
-  double window_length = 0.0;
-  std::string reference_clock_name;
-  for (std::pair<const std::string, TimingClock>& clock_pair : clock_map) {
-    const double clock_period = clock_pair.second.get_period();
-    PWLOG.info(Loc::current(), "Clock '", clock_pair.first, "' period = ", clock_period, " ns");
-    if (clock_period <= 0.0) {
-      continue;
-    }
-    if (window_length <= 0.0 || clock_period < window_length) {
-      window_length = clock_period;
-      reference_clock_name = clock_pair.first;
-    }
-  }
-  if (window_length > 0.0) {
-    PWLOG.info(
-        Loc::current(),
-        "Reference clock '",
-        reference_clock_name,
-        "' period ",
-        window_length,
-        " ns is used as the peak analysis window."
-    );
-  }
-  return window_length;
-}
-
 int32_t PeakPowerEngine::resolveThreadNum()
 {
   const int32_t thread_num = PWDM.getConfig().thread_number;
@@ -210,7 +169,8 @@ PeakPowerEngine::WindowWorkerResult PeakPowerEngine::analyzeWindows(
     const double window_length,
     const int32_t worker_id,
     const int32_t worker_num,
-    Database::PowerWorkspace& workspace
+    Database::PowerWorkspace& workspace,
+    const PowerDatasetWriter& writer
 )
 {
   WindowWorkerResult result;
@@ -232,14 +192,15 @@ PeakPowerEngine::WindowWorkerResult PeakPowerEngine::analyzeWindows(
       continue;
     }
     // 波形末尾不足一窗的余量里可能挤进整周期的跳变（速率被抬高），不能参与峰值竞争。
-    if (window_activity.get_window_duration() < window_length - WINDOW_LENGTH_EPSILON) {
+    if (!window_activity.is_complete()) {
       result.truncated_window_num++;
       continue;
     }
-    PowerPropagator::annotateVcdActivity(window_activity);
+    PWPP.annotateVcdActivity(window_activity);
     PWPP.propagate();
     PWPA.analyze();
     updatePeakPower(window_activity);
+    writer.writeWindow(window_index, window_activity.get_window_begin_time(), window_activity.get_window_end_time());
     result.window_num++;
     result.last_window_index = window_index;
     result.has_window = true;
@@ -277,12 +238,16 @@ void PeakPowerEngine::mergeWorkerResults(
 
   Database& database = PWDM.getDatabase();
   const Database::PowerWorkspace& last_window_workspace = workspace_list[last_worker_id];
-  database.get_workspace().vcd_touched_pin_list = last_window_workspace.vcd_touched_pin_list;
+  // Keep the main workspace's VCD pin list paired with its full-trace
+  // activities and generation stamps for a subsequent averaged run.
   database.get_instance_power_list() = last_window_workspace.instance_power_list;
   database.get_net_power_list() = last_window_workspace.net_power_list;
   database.get_power_summary() = last_window_workspace.power_summary;
 
+  // Commit only after every worker succeeded and at least one window was complete.
   PeakPowerSummary& peak_power_summary = database.get_peak_power_summary();
+  peak_power_summary.reset();
+  peak_power_summary.set_is_enabled(true);
   for (const Database::PowerWorkspace& workspace : workspace_list) {
     peak_power_summary.get_total_peak_value().merge(workspace.peak_power_summary.get_total_peak_value());
     peak_power_summary.mergeInstancePeakValues(workspace.peak_power_summary);
@@ -328,8 +293,21 @@ void PeakPowerEngine::updatePeakPower(const vcd::VcdWindowSignalActivity& window
       .update(database.get_power_summary().get_total_power_value(), window_begin_time, window_end_time, window_index);
   std::vector<InstancePower>& instance_power_list = database.get_instance_power_list();
   for (std::size_t instance_id = 0; instance_id < instance_power_list.size(); instance_id++) {
-    peak_power_summary.getOrCreateInstancePeakValue(static_cast<uint32_t>(instance_id))
-        .update(instance_power_list[instance_id].get_power_value(), window_begin_time, window_end_time, window_index);
+    InstancePower& instance_power = instance_power_list[instance_id];
+    PeakPowerValue& instance_peak = peak_power_summary.getOrCreateInstancePeakValue(static_cast<uint32_t>(instance_id));
+    // Each exported load competes after clamping. The chip waveform above
+    // keeps the signed power of all instances in the same window.
+    instance_peak.update(
+        instance_power.get_power_value().withClampedInternalPower(),
+        window_begin_time,
+        window_end_time,
+        window_index
+    );
+    // 每电源轨峰值与实例总值同窗竞争，但独立取峰：各轨可落在不同窗口。
+    for (const auto& [power_pin, rail] : instance_power.get_supply_power()) {
+      instance_peak.getOrCreateRailPeakValue(power_pin)
+          .update(rail.power.withClampedInternalPower(), window_begin_time, window_end_time, window_index);
+    }
   }
 }
 

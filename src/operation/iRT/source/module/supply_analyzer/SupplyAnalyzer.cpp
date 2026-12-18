@@ -296,6 +296,7 @@ void SupplyAnalyzer::updateSummary()
   std::vector<GridMap<RoutingEdge>>& routing_h_edge_map = RTDM.getDatabase().get_routing_h_edge_map();
   std::vector<GridMap<RoutingEdge>>& routing_v_edge_map = RTDM.getDatabase().get_routing_v_edge_map();
   Summary& summary = RTDM.getDatabase().get_summary();
+  summary.sa_measured = true;
 
   std::map<int32_t, int32_t>& routing_supply_map = summary.sa_summary.routing_supply_map;
   int32_t& total_supply = summary.sa_summary.total_supply;

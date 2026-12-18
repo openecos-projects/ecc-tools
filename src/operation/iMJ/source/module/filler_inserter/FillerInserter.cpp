@@ -51,7 +51,7 @@ void FillerInserter::destroyInst()
 
 // function
 
-void FillerInserter::insert(std::map<std::string, std::any> config_map)
+FillerStats FillerInserter::insert(std::map<std::string, std::any> config_map)
 {
   Monitor monitor;
   MJLOG.info(Loc::current(), "Starting...");
@@ -69,6 +69,7 @@ void FillerInserter::insert(std::map<std::string, std::any> config_map)
   MJLOG.info(Loc::current(), "Inserted ", fi_model.get_inserted_filler_num(), " filler cells");
 
   MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  return fi_model.stats();
 }
 
 // private
@@ -377,6 +378,11 @@ void FillerInserter::addFillerToSegment(FIModel& fi_model, FIRow& fi_row, FISegm
       break;
     }
   }
+  const auto remaining = right_site_idx - left_site_idx + 1;
+  if (remaining > 0) {
+    fi_model.stats().unfilled_sites += remaining;
+    fi_model.stats().short_gaps += remaining < fi_model.get_min_filler_site_count();
+  }
 }
 
 idb::IdbInstance* FillerInserter::addFillerInstance(FIModel& fi_model, FIRow& fi_row, FIMaster& fi_master, int32_t begin_site_idx, idb::IdbDesign* idb_design)
@@ -395,6 +401,7 @@ idb::IdbInstance* FillerInserter::addFillerInstance(FIModel& fi_model, FIRow& fi
   }
   fi_master.addInsertedNum();
   fi_model.addInsertedFillerNum();
+  fi_model.stats().inserted_area_dbu2 += static_cast<double>(fi_master.get_master()->get_width()) * fi_master.get_master()->get_height();
   return idb_instance;
 }
 

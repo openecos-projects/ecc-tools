@@ -9,6 +9,7 @@ target_link_libraries(ipw_peak_power_engine
     ipw_power_propagator
     ipw_power_analyzer
     vcd
+    PRIVATE ipw_power_reporter
 )
 
 target_include_directories(ipw_peak_power_engine

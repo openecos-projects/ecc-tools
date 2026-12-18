@@ -477,6 +477,145 @@ void checkOffsetPinToViaContact()
   }
 }
 
+void checkTopoRebuildAndPinOnlySpan()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.addNet("n1", 3000);
+  fixture.init();
+  auto& database = RCXDM.getDatabase();
+
+  // 1. Rebuilding TopoBuilder twice on a multi-net design must keep all node indices valid and stable.
+  TopoBuilder::initInst();
+  RCXTB.build();
+  const auto first_nodes_0 = database.get_topo_pool().get_net_node_list(0).size();
+  const auto first_nodes_1 = database.get_topo_pool().get_net_node_list(1).size();
+  RCXTB.build();
+  TopoBuilder::destroyInst();
+  auto& pool = database.get_topo_pool();
+  require(pool.get_net_node_list(0).size() == first_nodes_0 && pool.get_net_node_list(1).size() == first_nodes_1
+              && pool.get_node_pool().size() == first_nodes_0 + first_nodes_1,
+          "rebuilding TopoBuilder changed multi-net node counts");
+  const auto total_nodes = static_cast<int32_t>(pool.get_node_pool().size());
+  for (int32_t net_idx = 0; net_idx < 2; ++net_idx) {
+    for (const auto& edge : pool.get_net_edge_list(net_idx)) {
+      require(edge.get_start_node_idx() >= 0 && edge.get_start_node_idx() < total_nodes
+                  && edge.get_end_node_idx() >= 0 && edge.get_end_node_idx() < total_nodes,
+              "rebuilding TopoBuilder left out-of-range edge node indices");
+    }
+  }
+
+  // 2. Pin-only net: a disconnected wider same-layer pin shape must not shorten the narrow shape's span,
+  //    whereas a touching wider same-layer pin shape must shorten the crossing end by half width.
+  auto& net0 = database.get_layout_data().get_net_list().at(0);
+  const auto layer = net0.get_segment_list().front().get_layer_idx();
+  for (const bool touching : {false, true}) {
+    net0.get_segment_list().clear();
+    net0.get_via_list().clear();
+    net0.get_pin_list().clear();
+    Pin pin;
+    pin.set_pin_name("p_span");
+    pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(0, 0, 1000, 100));
+    if (touching) {
+      pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(-100, -100, 100, 200));
+    } else {
+      pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(-100, 500, 100, 900));
+    }
+    net0.get_pin_list().push_back(std::move(pin));
+
+    TopoBuilder::initInst();
+    RCXTB.build();
+    TopoBuilder::destroyInst();
+    auto nodes = database.get_topo_pool().get_net_node_list(0);
+    bool has_x0 = false;
+    bool has_x50 = false;
+    for (auto& node : nodes) {
+      if (node.get_point() == GTLPointInt(0, 50)) {
+        has_x0 = true;
+      }
+      if (node.get_point() == GTLPointInt(50, 50)) {
+        has_x50 = true;
+      }
+    }
+    if (touching) {
+      require(!has_x0 && has_x50, "touching wider same-layer shape failed to shorten pin crossing end");
+    } else {
+      require(has_x0 && !has_x50, "disconnected wider same-layer shape falsely shortened pin span");
+    }
+  }
+
+  // 3. Independent R/C initialization: re-running CapExtractor must not double-accumulate,
+  //    re-running ResExtractor must not erase previously extracted ground or coupling
+  //    capacitance, and resistance-only extraction must leave RCData valid for SPEFWriter.
+  {
+    InterfaceFixture rc_fixture;
+    rc_fixture.prepare();
+    {
+      std::ofstream captab(rc_fixture.directory() / "typical.captab", std::ios::trunc);
+      captab << "P M1 SUBSTRATE - .2\n"
+             << "-1 -1 0.10 0 0\n"
+             << "-1 .2 0.08 0 0.05\n"
+             << ".2 -1 0.08 0.05 0\n"
+             << ".2 .2 0.06 0.05 0.05\n";
+    }
+    rc_fixture.addNet("n1", 1400);
+    rc_fixture.init();
+    RCXI.runRCX();
+    auto& rc = RCXDM.getDatabase().get_rc_data();
+    const double initial_res = rc.get_corner_net_resistance_list({0, 0}).at(0);
+    const double initial_cap = rc.get_corner_net_ground_capacitance_list({0, 0}).at(0);
+    const auto initial_coupling = rc.get_merged_coupling_capacitance_map();
+    require(initial_res > 0.0, "expected positive resistance for R/C re-run test");
+    require(initial_cap > 0.0, "expected positive ground capacitance for R/C re-run test");
+    require(!initial_coupling.empty() && initial_coupling.begin()->second.at(0) > 0.0,
+            "expected positive coupling capacitance for R/C re-run test");
+
+    CapExtractor::initInst();
+    RCXCE.extract();
+    CapExtractor::destroyInst();
+    require(rc.get_corner_net_ground_capacitance_list({0, 0}).at(0) == initial_cap,
+            "re-running CapExtractor changed ground capacitance");
+    require(rc.get_merged_coupling_capacitance_map() == initial_coupling,
+            "re-running CapExtractor changed coupling capacitance");
+    require(rc.get_corner_net_resistance_list({0, 0}).at(0) == initial_res,
+            "re-running CapExtractor altered resistance");
+
+    ResExtractor::initInst();
+    RCXRE.extract();
+    ResExtractor::destroyInst();
+    require(rc.get_corner_net_resistance_list({0, 0}).at(0) == initial_res,
+            "re-running ResExtractor changed resistance");
+    require(rc.get_corner_net_ground_capacitance_list({0, 0}).at(0) == initial_cap,
+            "re-running ResExtractor wiped ground capacitance");
+    require(rc.get_merged_coupling_capacitance_map() == initial_coupling,
+            "re-running ResExtractor wiped coupling capacitance");
+    RCXI.destroyRCX();
+
+    // Resistance-only extraction before SPEFWriter must keep capacitance pools safely initialized.
+    InterfaceFixture res_only_fixture;
+    res_only_fixture.prepare();
+    res_only_fixture.init();
+    TopoBuilder::initInst();
+    RCXTB.build();
+    TopoBuilder::destroyInst();
+    EnvBuilder::initInst();
+    RCXEB.build();
+    EnvBuilder::destroyInst();
+    VarProcessor::initInst();
+    RCXVP.process();
+    VarProcessor::destroyInst();
+    ResExtractor::initInst();
+    RCXRE.extract();
+    ResExtractor::destroyInst();
+    SPEFWriter::initInst();
+    RCXSW.write();
+    SPEFWriter::destroyInst();
+    require(std::filesystem::exists(res_only_fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef"),
+            "resistance-only extraction followed by SPEFWriter failed to write SPEF");
+    RCXI.destroyRCX();
+  }
+}
+
 void checkMissingDatabase(bool has_lef, bool has_def, bool retry = false)
 {
   InterfaceFixture fixture;
@@ -508,8 +647,7 @@ int main(int argc, char** argv)
   using namespace ircx::test;
   try {
     require(setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1) == 0, "cannot enable exception error reporting");
-    for (const char* name : {"IRCX_MULTI_MODE", "IRCX_MULTI_RANK", "IRCX_PATTERN_GRID", "IRCX_PATTERN_TABLE", "IRCX_MULTI_OUTPUT",
-                             "IRCX_XLAYER_TABLE"}) unsetenv(name);
+    for (const char* name : {"IRCX_PATTERN_GRID", "IRCX_MULTI_OUTPUT"}) unsetenv(name);
     const std::string scenario = argc > 1 ? argv[1] : "extract";
     if (scenario == "extract") {
       checkExtraction();
@@ -519,6 +657,7 @@ int main(int argc, char** argv)
     } else if (scenario == "pin_via_contact") {
       checkPinToViaContact();
       checkOffsetPinToViaContact();
+      checkTopoRebuildAndPinOnlySpan();
     } else if (scenario == "touching_routes") {
       checkTouchingRoutes();
       checkDuplicateContacts();
@@ -547,6 +686,8 @@ int main(int argc, char** argv)
       checkMissingDatabase(true, false);
     } else if (scenario == "retry_after_missing_database") {
       checkMissingDatabase(false, false, true);
+    } else if (scenario == "spef_gzip") {
+      checkGzipSpef();
     } else if (scenario == "spef_escaping") {
       checkSpefEscaping();
     } else if (scenario == "spef_writer_sections") {

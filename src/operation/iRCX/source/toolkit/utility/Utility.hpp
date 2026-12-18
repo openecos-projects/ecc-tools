@@ -594,7 +594,7 @@ class Utility
 
 #endif
 
-#if 1  // std数据结构工具函数
+#if 1
 
   template <typename T>
   static void normalizeInterval(T& start, T& end)

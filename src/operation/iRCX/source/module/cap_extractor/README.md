@@ -43,10 +43,7 @@ P M1 SUBSTRATE - 0.1
 ```
 
 `IRCX_PATTERN_GRID=/absolute/path/to/grid.captab` can override the configured
-grid for an extraction with exactly one corner. `IRCX_MULTI_MODE=grid` and
-`IRCX_MULTI_RANK=1` are unnecessary but accepted for existing grid invocations;
-other values, `IRCX_PATTERN_TABLE` and `IRCX_XLAYER_TABLE` fail instead of
-selecting another method.
+grid for an extraction with exactly one corner.
 Set `IRCX_MULTI_OUTPUT` to an existing directory to write `grid_stats.txt`,
 including queried, duplicate, overlapping and clamped lengths.
 

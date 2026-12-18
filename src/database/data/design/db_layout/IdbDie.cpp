@@ -29,8 +29,11 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-#include "utility/logger/Logger.hpp"
 #include "IdbDie.h"
+
+#include <cmath>
+
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
@@ -48,7 +51,11 @@ uint64_t IdbDie::get_area()
 {
   if (_area == 0) {
     if (is_polygon()) {
-      _area = bg::area(_polygon);
+      // DEF accepts open rings in either winding order. Preserve its point order.
+      bg::model::polygon<bg::model::d2::point_xy<long double>> outline;
+      bg::convert(_polygon, outline);
+      bg::correct(outline);
+      _area = static_cast<uint64_t>(std::round(std::abs(bg::area(outline))));
     } else {
       _area = ((uint64_t) get_width()) * ((uint64_t) get_height());
     }
@@ -59,6 +66,7 @@ uint64_t IdbDie::get_area()
 
 uint32_t IdbDie::add_point(IdbCoordinate<int32_t>* pt)
 {
+  _area = 0;
   _points.push_back(pt);
   bg::append(_polygon, point_t(pt->get_x(), pt->get_y()));
 

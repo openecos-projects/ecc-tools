@@ -116,22 +116,12 @@ PowerPropagator* PowerPropagator::_pp_instance = nullptr;
 
 PPModel& PowerPropagator::initPPModel()
 {
-  // 这三个列表都只依赖设计（窗口无关），而峰值流程每个窗口都会调到这里。
-  // 按 (设计名, 实例数) 缓存在 thread_local：整个 run 只建一次，调用方只读它。
-  static thread_local PPModel cached_model;
-  static thread_local std::string cached_design_name;
-  static thread_local std::size_t cached_instance_num = 0;
-  Database& database = PWDM.getDatabase();
-  const std::size_t instance_num = database.get_instance_map().size();
-  if (cached_instance_num != instance_num || cached_design_name != database.get_design_name()) {
-    cached_model = PPModel();
-    buildMinimumClockPeriod(cached_model);
-    buildSeedPinList(cached_model);
-    buildSequentialInstanceNameList(cached_model);
-    cached_design_name = database.get_design_name();
-    cached_instance_num = instance_num;
-  }
-  return cached_model;
+  std::call_once(_model_ready, [this] {
+    buildMinimumClockPeriod(_model);
+    buildSeedPinList(_model);
+    buildSequentialInstanceNameList(_model);
+  });
+  return _model;
 }
 
 void PowerPropagator::buildMinimumClockPeriod(PPModel& pp_model)
@@ -258,53 +248,34 @@ std::size_t PowerPropagator::annotateVcdActivity(
   return matched_net_num;
 }
 
-std::size_t PowerPropagator::annotateVcdActivity(const vcd::VcdWindowSignalActivity& window_activity)
+void PowerPropagator::annotateVcdActivity(const vcd::VcdWindowSignalActivity& window_activity)
 {
   Database& database = PWDM.getDatabase();
   database.beginVcdAnnotation();
-  const std::vector<std::string>& signal_name_list = window_activity.get_signal_name_list();
-  const std::size_t signal_num = signal_name_list.size();
-  // 波形里的信号 -> 该 net 上所有 pin 的索引列表，在 run 内是固定的：
-  // 第一个窗口解析一次（net_map/pin_map 字符串查找），之后每个窗口只写活动值。
-  static thread_local std::vector<std::vector<uint32_t>> signal_pin_index_list;
-  static thread_local std::vector<uint8_t> signal_is_matched;
-  static thread_local std::string cached_design_name;
-  static thread_local std::size_t cached_signal_num = 0;
-  if (cached_signal_num != signal_num || cached_design_name != database.get_design_name()) {
-    signal_pin_index_list.assign(signal_num, std::vector<uint32_t>());
-    signal_is_matched.assign(signal_num, 0);
-    cached_signal_num = signal_num;
-    cached_design_name = database.get_design_name();
-    for (std::size_t signal_index = 0; signal_index < signal_num; signal_index++) {
-      std::string net_name = wrapVcdPinName(signal_name_list[signal_index]);
-      if (net_name.empty()) {
+  std::call_once(_window_pins_ready, [&] {
+    const auto& names = window_activity.get_signal_name_list();
+    for (std::size_t index = 0; index < names.size(); ++index) {
+      const auto name = wrapVcdPinName(names[index]);
+      if (name.empty()) {
         continue;
       }
-      auto net_iter = database.get_net_map().find(net_name);
-      if (net_iter == database.get_net_map().end()) {
+      const auto net = database.get_net_map().find(name);
+      if (net == database.get_net_map().end()) {
         continue;
       }
-      signal_is_matched[signal_index] = 1;
-      std::vector<uint32_t>& pin_index_list = signal_pin_index_list[signal_index];
-      for (std::string& pin_name : net_iter->second.get_pin_name_list()) {
-        auto pin_iter = database.get_pin_map().find(pin_name);
-        if (pin_iter == database.get_pin_map().end()) {
-          continue;
+      std::vector<uint32_t> pins;
+      for (const auto& pin_name : net->second.get_pin_name_list()) {
+        const auto pin = database.get_pin_map().find(pin_name);
+        if (pin != database.get_pin_map().end()) {
+          pins.push_back(static_cast<uint32_t>(pin->second.get_index()));
         }
-        pin_index_list.push_back(static_cast<uint32_t>(pin_iter->second.get_index()));
+      }
+      if (!pins.empty()) {
+        _window_pins.emplace_back(index, std::move(pins));
       }
     }
-  }
-  std::size_t matched_net_num = 0;
-  for (std::size_t signal_index = 0; signal_index < signal_num; signal_index++) {
-    if (signal_is_matched[signal_index] == 0) {
-      continue;
-    }
-    matched_net_num++;
-    const std::vector<uint32_t>& pin_index_list = signal_pin_index_list[signal_index];
-    if (pin_index_list.empty()) {
-      continue;
-    }
+  });
+  for (const auto& [signal_index, pin_index_list] : _window_pins) {
     PowerActivity activity;
     activity.set_rise_transition_density(window_activity.get_rise_transition_density(signal_index));
     activity.set_fall_transition_density(window_activity.get_fall_transition_density(signal_index));
@@ -315,7 +286,6 @@ std::size_t PowerPropagator::annotateVcdActivity(const vcd::VcdWindowSignalActiv
       database.setVcdActivity(pin_index, activity);
     }
   }
-  return matched_net_num;
 }
 
 bool PowerPropagator::annotateVcdSignal(const std::string& vcd_signal_name, PowerActivity& activity)
@@ -344,12 +314,7 @@ bool PowerPropagator::annotateVcdSignal(const std::string& vcd_signal_name, Powe
 std::string PowerPropagator::wrapVcdPinName(const std::string& vcd_signal_name)
 {
   Database& database = PWDM.getDatabase();
-  // The design-scope prefix never changes during a run: build it once per thread
-  // instead of concatenating it for every signal of every window.
-  static thread_local std::string top_scope_path;
-  if (top_scope_path.empty()) {
-    top_scope_path = database.get_design_name() + "/";
-  }
+  const std::string top_scope_path = database.get_design_name() + "/";
   std::size_t top_scope_pos = vcd_signal_name.find(top_scope_path);
   if (top_scope_pos == std::string::npos || (top_scope_pos != 0 && vcd_signal_name[top_scope_pos - 1] != '/')) {
     return "";

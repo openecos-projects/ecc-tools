@@ -822,6 +822,7 @@ void LayerAssigner::updateSummary(LAModel& la_model)
   GridMap<PlanarRect>& gcell_map = RTDM.getDatabase().get_gcell_map();
   std::vector<std::vector<ViaMaster>>& layer_via_master_list = RTDM.getDatabase().get_layer_via_master_list();
   Summary& summary = RTDM.getDatabase().get_summary();
+  summary.la_measured = true;
 
   std::map<int32_t, double>& routing_demand_map = summary.la_summary.routing_demand_map;
   double& total_demand = summary.la_summary.total_demand;

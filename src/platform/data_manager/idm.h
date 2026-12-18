@@ -165,10 +165,10 @@ class DataManager
   void initDie(int ll_x, int ll_y, int ur_x, int ur_y);
   uint64_t dieArea();
   double dieAreaUm();
-  float dieUtilization();
+  double dieUtilization();
   uint64_t coreArea();
   double coreAreaUm();
-  float coreUtilization();
+  double coreUtilization();
 
   /// basic config
   IdbOrient getDefaultOrient(int32_t coord_x, int32_t coord_y);

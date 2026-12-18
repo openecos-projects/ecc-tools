@@ -56,23 +56,33 @@ class RCData
     _merged_coupling_capacitance_map = merged_coupling_capacitance_map;
   }
   // function
+  void initResistance(int32_t corner_num, int32_t net_num, TopoPool& topo_pool)
+  {
+    const bool cap_compatible = isPoolCompatible(_corner_net_ground_capacitance_pool, corner_num, net_num, topo_pool)
+                                && static_cast<int32_t>(_net_coupling_cap_entry_list.size()) == net_num;
+    _corner_num = corner_num;
+    _net_num = net_num;
+    resetResistancePool(corner_num, net_num, topo_pool);
+    if (!cap_compatible) {
+      resetCapacitancePool(corner_num, net_num, topo_pool);
+    }
+  }
+  void initCapacitance(int32_t corner_num, int32_t net_num, TopoPool& topo_pool)
+  {
+    const bool res_compatible = isPoolCompatible(_corner_net_resistance_pool, corner_num, net_num, topo_pool);
+    _corner_num = corner_num;
+    _net_num = net_num;
+    resetCapacitancePool(corner_num, net_num, topo_pool);
+    if (!res_compatible) {
+      resetResistancePool(corner_num, net_num, topo_pool);
+    }
+  }
   void init(int32_t corner_num, int32_t net_num, TopoPool& topo_pool)
   {
     _corner_num = corner_num;
     _net_num = net_num;
-    _corner_net_resistance_pool.init(_corner_num, _net_num);
-    _corner_net_ground_capacitance_pool.init(_corner_num, _net_num);
-    _net_coupling_cap_entry_list.assign(_net_num, std::vector<CouplingCapEntry>());
-    _merged_coupling_capacitance_map.clear();
-
-    for (int32_t corner_idx = 0; corner_idx < _corner_num; ++corner_idx) {
-      for (int32_t net_idx = 0; net_idx < _net_num; ++net_idx) {
-        CornerNetIdx corner_net_idx(corner_idx, net_idx);
-        int32_t edge_num = static_cast<int32_t>(topo_pool.get_net_edge_list(net_idx).size());
-        _corner_net_resistance_pool.get_item(corner_net_idx).assign(edge_num, 0.0);
-        _corner_net_ground_capacitance_pool.get_item(corner_net_idx).assign(edge_num, 0.0);
-      }
-    }
+    resetResistancePool(corner_num, net_num, topo_pool);
+    resetCapacitancePool(corner_num, net_num, topo_pool);
   }
   std::vector<double>& get_corner_net_resistance_list(CornerNetIdx corner_net_idx) { return _corner_net_resistance_pool.get_item(corner_net_idx); }
   std::vector<double>& get_corner_net_ground_capacitance_list(CornerNetIdx corner_net_idx)
@@ -98,6 +108,46 @@ class RCData
   }
 
  private:
+  static bool isPoolCompatible(CornerNetPool<std::vector<double>>& pool, int32_t corner_num, int32_t net_num, TopoPool& topo_pool)
+  {
+    if (pool.get_corner_num() != corner_num || pool.get_net_num() != net_num) {
+      return false;
+    }
+    if (static_cast<int32_t>(pool.get_item_list().size()) != corner_num * net_num) {
+      return false;
+    }
+    for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
+      for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
+        if (pool.get_item(CornerNetIdx(corner_idx, net_idx)).size() != topo_pool.get_net_edge_list(net_idx).size()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  void resetResistancePool(int32_t corner_num, int32_t net_num, TopoPool& topo_pool)
+  {
+    _corner_net_resistance_pool.init(corner_num, net_num);
+    for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
+      for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
+        const int32_t edge_num = static_cast<int32_t>(topo_pool.get_net_edge_list(net_idx).size());
+        _corner_net_resistance_pool.get_item(CornerNetIdx(corner_idx, net_idx)).assign(edge_num, 0.0);
+      }
+    }
+  }
+  void resetCapacitancePool(int32_t corner_num, int32_t net_num, TopoPool& topo_pool)
+  {
+    _corner_net_ground_capacitance_pool.init(corner_num, net_num);
+    _net_coupling_cap_entry_list.assign(net_num, std::vector<CouplingCapEntry>());
+    _merged_coupling_capacitance_map.clear();
+    for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
+      for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
+        const int32_t edge_num = static_cast<int32_t>(topo_pool.get_net_edge_list(net_idx).size());
+        _corner_net_ground_capacitance_pool.get_item(CornerNetIdx(corner_idx, net_idx)).assign(edge_num, 0.0);
+      }
+    }
+  }
+
   int32_t _corner_num = 0;
   int32_t _net_num = 0;
   CornerNetPool<std::vector<double>> _corner_net_resistance_pool;

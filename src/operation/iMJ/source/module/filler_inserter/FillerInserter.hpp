@@ -33,7 +33,7 @@ class FillerInserter
   static FillerInserter& getInst();
   static void destroyInst();
   // function
-  void insert(std::map<std::string, std::any> config_map);
+  FillerStats insert(std::map<std::string, std::any> config_map);
 
  private:
   // self
