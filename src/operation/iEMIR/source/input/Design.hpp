@@ -53,6 +53,12 @@ struct PhysicalVia
   int32_t cut_count = 0;
   double cut_area_um2 = 0.0;
   Rect cut_box;  // Relative to location in DBU.
+  // Relative landing metal rectangles in DBU. When has_explicit_landing_geometry
+  // is true, only these rectangles can contact pins (empty means no metal).
+  // When false (synthetic vias without landing shapes), the via center is used.
+  std::vector<Rect> bottom_boxes;
+  std::vector<Rect> top_boxes;
+  bool has_explicit_landing_geometry = false;
 };
 
 struct PinKey

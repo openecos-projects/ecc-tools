@@ -31,13 +31,6 @@ void connectDeviceLayerPins(const PhysicalNet& phys_net, NetGrid& net_grid)
 namespace detail {
 namespace {
 
-void addUnique(std::vector<std::size_t>& list, std::size_t id)
-{
-  if (std::find(list.begin(), list.end(), id) == list.end()) {
-    list.push_back(id);
-  }
-}
-
 struct ViaPointKey
 {
   std::string layer_name;
@@ -187,13 +180,35 @@ void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex
   }
 }
 
-void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& index, NetGrid& net_grid,
-                    NetBuildScratch& scratch)
+void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& wire_index, const ViaSpatialIndex& via_index,
+                    NetGrid& net_grid, NetBuildScratch& scratch)
 {
+  constexpr std::size_t kHashSetThreshold = 16;
   std::vector<std::size_t> candidates;
+  // Allocate hash sets lazily only for high-fanout pins (e.g. macro PG grids)
+  // so 1-contact standard cells pay zero auxiliary memory overhead.
+  std::unordered_map<uint64_t, std::unordered_set<std::size_t>> inst_hash;
+  std::map<PinKey, std::unordered_set<std::size_t>> pin_hash;
+
+  auto appendUnique = [&](std::vector<std::size_t>& list, auto& hash_map, const auto& key, std::size_t node_id) {
+    if (auto it = hash_map.find(key); it != hash_map.end()) {
+      if (it->second.insert(node_id).second) {
+        list.push_back(node_id);
+      }
+      return;
+    }
+    if (std::find(list.begin(), list.end(), node_id) != list.end()) {
+      return;
+    }
+    list.push_back(node_id);
+    if (list.size() >= kHashSetThreshold) {
+      hash_map.emplace(key, std::unordered_set<std::size_t>(list.begin(), list.end()));
+    }
+  };
+
   for (const auto& pin : phys_net.pin_shapes) {
     std::set<std::size_t> pin_nodes;
-    index.queryBox(pin.layer_id, pin.box.low_x, pin.box.low_y, pin.box.high_x, pin.box.high_y, candidates);
+    wire_index.queryBox(pin.layer_id, pin.box.low_x, pin.box.low_y, pin.box.high_x, pin.box.high_y, candidates);
     for (std::size_t seg_idx : candidates) {
       const auto& seg = phys_net.wires[seg_idx];
       Point contact;
@@ -203,13 +218,36 @@ void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& index, 
         pin_nodes.insert(node_id);
       }
     }
-    for (std::size_t node_id : pin_nodes) {
-      if (pin.is_source) {
-        markSourceNodeId(net_grid, scratch, node_id);
-        continue;
+    // Per-PinShape wire-first, via-fallback: when a pin rectangle already
+    // connects to a same-layer wire (e.g. standard-cell M1 rail), do not also
+    // inject current at overlapping via origins (which would skew local drop).
+    // Pin rectangles with no same-layer wire (e.g. macro MET4 fingers fed by
+    // VIA4 from MET5) attach to all overlapping via landings on that layer.
+    if (pin_nodes.empty()) {
+      via_index.queryBox(pin.layer_id, pin.box.low_x, pin.box.low_y, pin.box.high_x, pin.box.high_y, candidates);
+      for (std::size_t via_idx : candidates) {
+        const auto& via = phys_net.vias[via_idx];
+        if (pinViaLandingOverlaps(via, pin.layer_id, pin)) {
+          const std::size_t node_id = getOrCreateNode(net_grid, scratch, pin.layer_id, via.location, pin.is_source);
+          pin_nodes.insert(node_id);
+        }
       }
-      addUnique(net_grid.instance_nodes[pin.instance_id], node_id);
-      addUnique(net_grid.instance_pin_nodes[PinKey{pin.instance_id, pin.pin_name}], node_id);
+    }
+    if (pin_nodes.empty()) {
+      continue;
+    }
+    if (pin.is_source) {
+      for (std::size_t node_id : pin_nodes) {
+        markSourceNodeId(net_grid, scratch, node_id);
+      }
+      continue;
+    }
+    auto& inst_list = net_grid.instance_nodes[pin.instance_id];
+    const PinKey key{pin.instance_id, pin.pin_name};
+    auto& pin_list = net_grid.instance_pin_nodes[key];
+    for (std::size_t node_id : pin_nodes) {
+      appendUnique(inst_list, inst_hash, pin.instance_id, node_id);
+      appendUnique(pin_list, pin_hash, key, node_id);
     }
   }
   connectDeviceLayerPins(phys_net, net_grid);
