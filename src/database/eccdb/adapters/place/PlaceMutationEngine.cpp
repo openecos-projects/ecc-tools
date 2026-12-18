@@ -17,9 +17,9 @@
 namespace eccdb {
 namespace {
 
-int32_t coordinate(double value)
+int32_t coordinate(double value, bool global_placement)
 {
-  const double rounded = std::round(value);
+  const double rounded = global_placement ? std::trunc(value) : std::round(value);
   if (!std::isfinite(rounded) || rounded < std::numeric_limits<int32_t>::min() || rounded > std::numeric_limits<int32_t>::max())
     throw std::invalid_argument("placement coordinate is outside int32 DBU range");
   return static_cast<int32_t>(rounded);
@@ -35,8 +35,9 @@ int32_t count(const PlaceTable& table, const char* column)
 std::size_t PlaceSession::applyPlacement(std::span<const double> x, std::span<const double> y, const std::string& orient_mode,
                                          std::span<const uint8_t> target_mask)
 {
-  if (orient_mode != "row" && orient_mode != "preserve" && orient_mode != "macro")
-    throw std::invalid_argument("placement orientation mode must be row, preserve or macro");
+  const bool global_placement = orient_mode == "global";
+  if (!global_placement && orient_mode != "row" && orient_mode != "preserve" && orient_mode != "macro")
+    throw std::invalid_argument("placement orientation mode must be global, row, preserve or macro");
   std::lock_guard lock(_mutex);
   auto& context = _db->context();
   const auto revision = context.revision();
@@ -60,13 +61,19 @@ std::size_t PlaceSession::applyPlacement(std::span<const double> x, std::span<co
     const auto& inst = netlist.instance(instance);
     if (inst.placement_status == DesignPlacementStatus::kCover)
       continue;
+    const bool row_cell = !_movable_blocks_and_pads.contains(instance.packed());
+    if (global_placement && row_cell && _rows.empty())
+      continue;
     const bool haloed = inst.flags & DesignInstanceFlag::kHasHalo;
-    const Point position{coordinate(x[i] + (haloed ? inst.halo.left : 0)), coordinate(y[i] + (haloed ? inst.halo.bottom : 0))};
+    const Point position{coordinate(x[i] + (haloed ? inst.halo.left : 0), global_placement),
+                         coordinate(y[i] + (haloed ? inst.halo.bottom : 0), global_placement)};
     auto orient = inst.orientation;
-    if (orient_mode == "row") {
-      const auto row
-          = std::lower_bound(_rows.begin(), _rows.end(), position.y, [](const auto& value, int32_t y) { return value.first < y; });
-      if (row != _rows.end() && row->first == position.y)
+    if (row_cell && !_rows.empty() && (orient_mode == "row" || global_placement)) {
+      // Early routing consumes snapshots before legalization. Use the first
+      // row at or above the integer Y, without snapping the cell to that row.
+      const auto y_key = std::min(position.y, _rows.back().first);
+      const auto row = std::lower_bound(_rows.begin(), _rows.end(), y_key, [](const auto& entry, int32_t y) { return entry.first < y; });
+      if (global_placement || row->first == position.y)
         orient = row->second;
     }
     placements.push_back({instance, position, orient, DesignPlacementStatus::kPlaced});

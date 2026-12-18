@@ -109,6 +109,75 @@ TEST_F(PlaceSessionTest, PlacementUsesRowsAndPublishesOneRevision)
   EXPECT_EQ(column<float>(session->physicalTable(), "node_x"), (std::vector<float>{100, 500}));
 }
 
+TEST_F(PlaceSessionTest, GlobalWritebackUsesIntegerDbuAndTheNextRowOrientation)
+{
+  // Placement is still continuous when the early router requests a snapshot.
+  const std::array x{100.75, -2.75}, y{100.75, 11801.75};
+  ASSERT_EQ(session->applyPlacement(x, y, "global"), 2);
+  const auto& netlist = db->design().netlistStorage();
+  EXPECT_EQ(netlist.instance(driver).origin, (Point{100, 100}));
+  EXPECT_EQ(netlist.instance(sink).origin, (Point{-2, 11801}));
+  EXPECT_EQ(netlist.instance(driver).orientation, DesignOrientation::kFS);
+  EXPECT_EQ(netlist.instance(sink).orientation, DesignOrientation::kFS);
+
+  // Truncate before looking up the row. The masked sink keeps its prior orientation.
+  const std::array<uint8_t, 2> mask{1, 0};
+  ASSERT_EQ(session->applyPlacement(x, std::array{400.9, 0.0}, "global", mask), 1);
+  EXPECT_EQ(netlist.instance(driver).origin, (Point{100, 400}));
+  EXPECT_EQ(netlist.instance(driver).orientation, DesignOrientation::kN);
+  EXPECT_EQ(netlist.instance(sink).orientation, DesignOrientation::kFS);
+
+  ASSERT_EQ(session->applyPlacement(x, y, "row"), 2);
+  EXPECT_EQ(netlist.instance(driver).origin, (Point{101, 101}));
+  EXPECT_EQ(netlist.instance(driver).orientation, DesignOrientation::kN);
+}
+
+TEST_F(PlaceSessionTest, GlobalWritebackKeepsMovableBlocksAndPadsInPlaceOrder)
+{
+  auto create = [&](const char* name, LibraryCellMasterType type) {
+    const auto master = db->library().cellMasterStorage().createCellMaster(
+        {.name = name, .type = type, .site = site, .width = 300, .height = 400});
+    return InstanceService(db->context()).create({.name = name, .master = master, .orientation = DesignOrientation::kFN,
+                                                   .placement_status = DesignPlacementStatus::kUnplaced});
+  };
+  const auto ram = create("ram", LibraryCellMasterType::kBlock);
+  const auto pad = create("pad", LibraryCellMasterType::kPad);
+  const auto tail = create("tail", LibraryCellMasterType::kCore);
+  const auto before = session->physicalTable();
+  const std::array x{100.0, 500.0, 1000.0, 2000.0, 3000.0}, y{0.0, 0.0, 200.0, 200.0, 200.0};
+  ASSERT_EQ(session->applyPlacement(x, y, "global"), 5);
+  const auto& netlist = db->design().netlistStorage();
+  EXPECT_EQ(netlist.instance(ram).orientation, DesignOrientation::kFN);
+  EXPECT_EQ(netlist.instance(pad).orientation, DesignOrientation::kFN);
+  EXPECT_EQ(session->physicalTable(true)->strings.at("node_names"), before->strings.at("node_names"));
+
+  const std::array next{200.0, 600.0, 1100.0, 2100.0, 3100.0};
+  EXPECT_EQ(session->applyPlacement(next, y, "global"), 5);
+  EXPECT_EQ(netlist.instance(ram).origin, (Point{1100, 200}));
+  EXPECT_EQ(netlist.instance(pad).origin, (Point{2100, 200}));
+  EXPECT_EQ(netlist.instance(tail).origin, (Point{3100, 200}));
+
+  EXPECT_EQ(session->applyPlacement(x, y, "macro"), 1);
+  EXPECT_EQ(netlist.instance(ram).origin, (Point{1000, 200}));
+  EXPECT_EQ(netlist.instance(pad).origin, (Point{2100, 200}));
+  EXPECT_EQ(session->applyPlacement(next, y, "row"), 5);
+  EXPECT_EQ(netlist.instance(ram).orientation, DesignOrientation::kFN);
+  EXPECT_EQ(netlist.instance(pad).orientation, DesignOrientation::kFN);
+
+  // A new placement session sees already placed macros as obstacles.
+  EXPECT_EQ(std::get<int32_t>(PlaceSession(db).physicalTable()->scalars.at("num_terminals")), 2);
+  InstanceService(db->context()).place(ram, {1200, 200}, DesignOrientation::kN, DesignPlacementStatus::kFixed);
+  EXPECT_EQ(std::get<int32_t>(session->physicalTable()->scalars.at("num_terminals")), 1);
+}
+
+TEST_F(PlaceSessionTest, GlobalWritebackSkipsStandardCellsWithoutRows)
+{
+  static_cast<void>(db->design().floorplanStorage().replaceRows({}));
+  const std::array x{100.0, 500.0}, y{100.0, 200.0};
+  EXPECT_EQ(session->applyPlacement(x, y, "global"), 0);
+  EXPECT_EQ(db->design().netlistStorage().instance(driver).origin, (Point{0, 0}));
+}
+
 TEST_F(PlaceSessionTest, NodePinsFollowExportedPinOrderAcrossRebuilds)
 {
   ConnectivityService connectivity(db->context());

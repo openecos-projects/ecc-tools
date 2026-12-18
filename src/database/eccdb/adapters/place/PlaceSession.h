@@ -7,6 +7,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -83,6 +84,8 @@ class PlaceSession final : private DatabaseObserver
   std::shared_ptr<PlaceTable> refreshTiming(const std::string& mode);
   std::shared_ptr<PlaceTable> computeEgrCongestion(int grid_x, int grid_y, const std::string& method, const std::string& stage,
                                                    const std::string& resolve_congestion);
+  // "global" truncates continuous placement to DBU and uses the next row's
+  // orientation for standard cells. "row" rounds and matches only exact rows.
   std::size_t applyPlacement(std::span<const double> x, std::span<const double> y, const std::string& orient_mode,
                              std::span<const uint8_t> target_mask = {});
   std::size_t applySizing(std::span<const int32_t> nodes, std::span<const std::string> masters);
@@ -102,6 +105,9 @@ class PlaceSession final : private DatabaseObserver
   std::mutex _mutex;
   std::atomic<bool> _physical_dirty{true};
   std::atomic<bool> _topology_dirty{true};
+  // A block or pad initially unplaced in this session stays movable across
+  // snapshots. A new session treats already placed blocks and pads as obstacles.
+  std::unordered_set<uint64_t> _movable_blocks_and_pads;
   std::vector<DesignInstanceId> _node_to_instance;
   std::vector<std::pair<int32_t, DesignOrientation>> _rows;
   std::shared_ptr<PlaceTable> _physical;

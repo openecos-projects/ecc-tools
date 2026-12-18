@@ -111,12 +111,15 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     bool fixed;
   };
   std::vector<InstanceRow> instances;
+  decltype(_movable_blocks_and_pads) movable_blocks_and_pads;
   physical.forEachInstance([&](auto id, const DesignInstance& inst, auto) {
     const auto type = physical.master(inst.master).type;
     const auto status = inst.placement_status;
-    const bool fixed
-        = status == DesignPlacementStatus::kFixed || status == DesignPlacementStatus::kCover
-          || ((macro(type) || pad(type)) && status != DesignPlacementStatus::kUnplaced);
+    const bool block_or_pad = macro(type) || pad(type);
+    const bool fixed = status == DesignPlacementStatus::kFixed || status == DesignPlacementStatus::kCover
+                       || (block_or_pad && status == DesignPlacementStatus::kPlaced && !_movable_blocks_and_pads.contains(id.packed()));
+    if (block_or_pad && !fixed)
+      movable_blocks_and_pads.insert(id.packed());
     instances.push_back({id, static_cast<int32_t>(instances.size()), fixed});
   });
   // EnTT views iterate in reverse dense order. Consume insertion order to
@@ -147,7 +150,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     }
     instance_nodes.emplace(entry.id.packed(), names.size());
     addNode(inst.name, orientation(orient), entry.fixed ? body : expanded, entry.id, entry.ordinal, macro(master.type),
-            macro(master.type) && inst.placement_status == DesignPlacementStatus::kUnplaced);
+            macro(master.type) && !entry.fixed);
   }
 
   auto& row_boxes = t.column<int32_t>("rows", {4});
@@ -384,6 +387,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
       {"total_space_area", static_cast<double>(core.area()) - fixed_area},
       {"m2_pg_rail_blockage_rects", static_cast<int32_t>(rail_boxes.size() / 4)},
   };
+  _movable_blocks_and_pads = std::move(movable_blocks_and_pads);
   _node_to_instance = std::move(node_to_instance);
   _rows = std::move(row_orientations);
   return result;
