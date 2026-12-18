@@ -5,6 +5,7 @@
 #include <limits>
 #include <numeric>
 #include <ranges>
+#include <span>
 #include <unordered_map>
 
 #include "PlaceSession.h"
@@ -33,9 +34,9 @@ void appendRect(std::vector<int32_t>& column, Rect r)
   column.insert(column.end(), {r.ll_x, r.ll_y, r.ur_x, r.ur_y});
 }
 
-// Group exported pins by node without changing their order within a node.
-// Master terminal order differs from connectivity order and includes unconnected pins.
-void buildNodePinMap(PlaceTable& table, std::size_t node_count, const std::vector<int32_t>& pin_nodes)
+// An empty ordinal span preserves the pin order of the connectivity export.
+void buildNodePinMap(PlaceTable& table, std::size_t node_count, const std::vector<int32_t>& pin_nodes,
+                     std::span<const uint16_t> terminal_ordinals)
 {
   auto& starts = table.column<int32_t>("flat_node2pin_start_map");
   auto& pins = table.column<int32_t>("flat_node2pin_map");
@@ -51,6 +52,14 @@ void buildNodePinMap(PlaceTable& table, std::size_t node_count, const std::vecto
   for (std::size_t pin = 0; pin < pin_nodes.size(); ++pin) {
     const auto node = pin_nodes[pin];
     pins[next[node]++] = static_cast<int32_t>(pin);
+  }
+  if (terminal_ordinals.empty())
+    return;
+
+  assert(terminal_ordinals.size() == pins.size());
+  for (std::size_t node = 0; node < node_count; ++node) {
+    std::sort(pins.begin() + starts[node], pins.begin() + starts[node + 1],
+              [&](int32_t a, int32_t b) { return terminal_ordinals[a] < terminal_ordinals[b]; });
   }
 }
 
@@ -271,6 +280,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   auto& net_pins = t.column<int32_t>("flat_net2pin_map");
   auto& net_start = t.column<int32_t>("flat_net2pin_start_map");
   auto& weights = t.column<float>("net_weights");
+  std::vector<uint16_t> terminal_ordinals;
   int32_t movable_pins = 0;
   net_start.push_back(0);
   const auto regular_nets = netlist.regularNets();
@@ -282,11 +292,13 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
       continue;
     const int32_t first = pin_names.size();
     int32_t driver = -1, first_io = -1, io_input = -1, io_inout = -1;
-    auto addPin = [&](int32_t node, std::string name, Point offset) {
+    auto addPin = [&](int32_t node, std::string name, Point offset, uint16_t ordinal) {
       const int32_t index = pin_names.size();
       pin_names.push_back(std::move(name));
       pin_direct.push_back(orients[node]);
       pin_node.push_back(node);
+      if (!_options.node_pins_in_connectivity_order)
+        terminal_ordinals.push_back(ordinal);
       pin_net.push_back(net_names.size());
       offset_x.push_back(offset.x);
       offset_y.push_back(offset.y);
@@ -304,8 +316,8 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
                                            const auto& master = physical.master(inst.master);
                                            point = placeMasterPoint(*anchor, {}, inst.orientation, master.width, master.height);
                                          }
-                                         const auto index
-                                             = addPin(instance_nodes.at(term.instance.packed()), inst.name + ":" + master_term.name, point);
+                                         const auto node = instance_nodes.at(term.instance.packed());
+                                         const auto index = addPin(node, inst.name + ":" + master_term.name, point, term.term_ordinal);
                                          if (driver < 0
                                              && (master_term.direction == LibraryMasterTermDirection::kOutput
                                                  || master_term.direction == LibraryMasterTermDirection::kOutputTriState))
@@ -313,7 +325,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
                                        },
                                    .io_pin =
                                        [&](auto pin, const auto& term) {
-                                         const auto index = addPin(io_nodes.at(pin.packed()), term.name, {});
+                                         const auto index = addPin(io_nodes.at(pin.packed()), term.name, {}, 0);
                                          if (first_io < 0)
                                            first_io = index;
                                          if (io_input < 0 && term.direction == DesignBlockTermDirection::kInput)
@@ -333,7 +345,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     weights.push_back(1.0f);
   }
 
-  buildNodePinMap(t, names.size(), pin_node);
+  buildNodePinMap(t, names.size(), pin_node, terminal_ordinals);
 
   auto& fence_map = t.column<int32_t>("node2fence_region_map");
   fence_map.assign(names.size(), std::numeric_limits<int32_t>::max());

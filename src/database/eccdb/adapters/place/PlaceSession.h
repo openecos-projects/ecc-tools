@@ -25,6 +25,9 @@ struct PlaceOptions
   bool include_m2_pg_rail_density = false;
   bool with_routability = false;
   bool timing_model_only = false;
+  // Rebuilt timing carriers group pins in connectivity order. Native placement
+  // visits each instance in LEF terminal order. Neither changes pin IDs.
+  bool node_pins_in_connectivity_order = false;
   int grid_x = 512;
   int grid_y = 512;
   int threads = 1;

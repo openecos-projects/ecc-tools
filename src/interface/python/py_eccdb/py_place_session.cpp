@@ -27,6 +27,7 @@ struct BoundSession
                         .include_m2_pg_rail_density = option(options, "include_m2_pg_rail_density", false),
                         .with_routability = option(options, "with_routability", false),
                         .timing_model_only = option(options, "timing_model_only", false),
+                        .node_pins_in_connectivity_order = option(options, "node_pins_in_connectivity_order", false),
                         .grid_x = option(options, "grid_x", 512),
                         .grid_y = option(options, "grid_y", 512),
                         .threads = option(options, "threads", 1),

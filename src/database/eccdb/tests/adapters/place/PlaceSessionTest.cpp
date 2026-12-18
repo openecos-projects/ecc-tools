@@ -178,7 +178,7 @@ TEST_F(PlaceSessionTest, GlobalWritebackSkipsStandardCellsWithoutRows)
   EXPECT_EQ(db->design().netlistStorage().instance(driver).origin, (Point{0, 0}));
 }
 
-TEST_F(PlaceSessionTest, NodePinsFollowExportedPinOrderAcrossRebuilds)
+TEST_F(PlaceSessionTest, NodePinOrderDoesNotRenumberPinsAcrossRebuilds)
 {
   ConnectivityService connectivity(db->context());
   const auto input = connectivity.createNet({.name = "input", .use = DesignSignalUse::kSignal});
@@ -189,7 +189,13 @@ TEST_F(PlaceSessionTest, NodePinsFollowExportedPinOrderAcrossRebuilds)
   connectivity.connect(netlist.findInstanceTerm(driver, "A"), input);
 
   // The master declares A before Y, but the signal net exported Y first.
-  const auto table = session->physicalTable();
+  PlaceSession carrier(db, {.node_pins_in_connectivity_order = true});
+  const auto table = carrier.physicalTable();
+  const auto native = session->physicalTable();
+  EXPECT_EQ(column<int32_t>(native, "flat_node2pin_map"), (std::vector<int32_t>{2, 0, 1, 3}));
+  EXPECT_EQ(native->strings.at("pin_names"), table->strings.at("pin_names"));
+  for (const auto* name : {"flat_node2pin_start_map", "pin2node_map", "flat_net2pin_map", "pin2net_map"})
+    EXPECT_EQ(column<int32_t>(native, name), column<int32_t>(table, name));
   EXPECT_EQ(table->strings.at("pin_names"), (std::vector<std::string>{"driver:Y", "sink:A", "driver:A", "in"}));
   EXPECT_EQ(column<int32_t>(table, "pin2node_map"), (std::vector<int32_t>{0, 1, 0, 3}));
   EXPECT_EQ(column<int32_t>(table, "flat_node2pin_map"), (std::vector<int32_t>{0, 2, 1, 3}));
@@ -197,7 +203,8 @@ TEST_F(PlaceSessionTest, NodePinsFollowExportedPinOrderAcrossRebuilds)
   EXPECT_EQ(column<int32_t>(table, "flat_net2pin_map"), (std::vector<int32_t>{0, 1, 3, 2}));
 
   connectivity.disconnect(netlist.findInstanceTerm(sink, "A"));
-  const auto rebuilt = session->physicalTable();
+  const auto rebuilt = carrier.physicalTable();
+  EXPECT_EQ(column<int32_t>(session->physicalTable(), "flat_node2pin_map"), (std::vector<int32_t>{1, 0, 2}));
   EXPECT_EQ(column<int32_t>(rebuilt, "flat_node2pin_map"), (std::vector<int32_t>{0, 1, 2}));
   EXPECT_EQ(column<int32_t>(rebuilt, "flat_node2pin_start_map"), (std::vector<int32_t>{0, 2, 2, 2, 3}));
 }

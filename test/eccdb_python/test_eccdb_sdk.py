@@ -55,6 +55,34 @@ END DESIGN""",
     return eccdb.Database.open_lef_def(lefs, definition)
 
 
+def test_place_session_node_pin_order(lefs, tmp_path):
+    # Export Y before A, opposite to their order in the BUF master.
+    source = (FIXTURE / "design.def").read_text()
+    header, nets = source.split("NETS 3 ;")
+    _, footer = nets.split("END NETS")
+    design = tmp_path / "reordered.def"
+    design.write_text(
+        header + "NETS 3 ;\n"
+        "- OUT ( U1 Y ) ( PIN OUT ) ;\n"
+        "- MID ( U0 Y ) ( U1 A ) ;\n"
+        "- IN ( PIN IN ) ( U0 A ) ;\n"
+        "END NETS" + footer
+    )
+    db = eccdb.Database.open_lef_def(lefs, design)
+    native = eccdb.PlaceSession(db, {}).physical_table()
+    carrier = eccdb.PlaceSession(
+        db, {"node_pins_in_connectivity_order": True}
+    ).physical_table()
+    assert native.pin_names == carrier.pin_names
+    assert list(native.flat_net2pin_map) == list(carrier.flat_net2pin_map)
+    assert list(native.flat_node2pin_map) != list(carrier.flat_node2pin_map)
+    for i in range(2):
+        start, end = native.flat_node2pin_start_map[i : i + 2]
+        pins = native.flat_node2pin_map[start:end]
+        assert [native.pin_names[p].split(":")[-1] for p in pins] == ["A", "Y"]
+        assert list(carrier.flat_node2pin_map[start:end]) == sorted(pins)
+
+
 def xy(point):
     return point.x, point.y
 
