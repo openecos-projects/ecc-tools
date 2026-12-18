@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "DRCEngine.hpp"
 #include "DRCInterface.hpp"
@@ -767,6 +768,32 @@ void RTInterface::destroyInst()
 
 void RTInterface::initRT(std::map<std::string, std::any> config_map)
 {
+  _eco_dirty_nets_enabled = false;
+  _eco_routing_succeeded = false;
+  _eco_dirty_nets.clear();
+  if (const char* path = std::getenv("ECC_RT_DIRTY_NETS_FILE"); path && *path) {
+    _eco_dirty_nets_enabled = true;
+    std::ifstream input(path);
+    std::string name;
+    while (std::getline(input, name)) {
+      if (!name.empty() && name.back() == '\r') {
+        name.pop_back();
+      }
+      if (!name.empty()) {
+        _eco_dirty_nets.insert(name);
+      }
+    }
+    if (!input.eof()) {
+      throw std::runtime_error(std::string("Cannot read ECC_RT_DIRTY_NETS_FILE: ") + path);
+    }
+  }
+  const char* directory = std::getenv("ECC_RT_CHECKPOINT_DIR");
+  const char* resume_env = std::getenv("ECC_RT_RESUME_FROM");
+  if (_eco_dirty_nets_enabled && ((directory && *directory) || (resume_env && *resume_env))) {
+    _eco_dirty_nets.clear();
+    throw std::invalid_argument("ECC_RT_DIRTY_NETS_FILE cannot be combined with routing checkpoints or ECC_RT_RESUME_FROM");
+  }
+
   Logger::initInst();
   // clang-format off
   RTLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
@@ -899,18 +926,30 @@ bool RTInterface::runRT()
 
 std::string RTInterface::checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox)
 {
+  return nlohmann::json::parse(checkGlobalRouteRegions({bbox}, false)).at(0).dump();
+}
+
+std::string RTInterface::checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps)
+{
   if (!_rt_initialized) {
     throw std::logic_error("init_rt must be called before routing or regional global-route checks");
   }
-  const auto& die = RTDM.getDatabase().get_die().get_real_rect();
-  if (bbox[0] >= bbox[2] || bbox[1] >= bbox[3] || bbox[0] < die.get_ll_x() || bbox[1] < die.get_ll_y() || bbox[2] > die.get_ur_x()
-      || bbox[3] > die.get_ur_y()) {
+  if (_eco_dirty_nets_enabled) {
     destroyRT(false);
-    throw std::invalid_argument("Global routing region must have positive area inside the die (DBU)");
+    throw std::invalid_argument("ECC_RT_DIRTY_NETS_FILE cannot be combined with regional global-route checks");
+  }
+  const auto& die = RTDM.getDatabase().get_die().get_real_rect();
+  const auto invalid = [&](const auto& bbox) {
+    return bbox[0] >= bbox[2] || bbox[1] >= bbox[3] || bbox[0] < die.get_ll_x() || bbox[1] < die.get_ll_y() || bbox[2] > die.get_ur_x()
+           || bbox[3] > die.get_ur_y();
+  };
+  if (bboxes.empty() || std::ranges::any_of(bboxes, invalid)) {
+    destroyRT(false);
+    throw std::invalid_argument("Expected one or more global routing regions with positive area inside the die (DBU)");
   }
   std::string evidence;
   try {
-    runRouting(&bbox, evidence);
+    runRouting(&bboxes, evidence, export_overflow_maps);
   } catch (...) {
     destroyRT(false);
     throw;
@@ -918,20 +957,28 @@ std::string RTInterface::checkGlobalRouteRegion(const std::array<int32_t, 4>& bb
   return evidence;
 }
 
-bool RTInterface::runRouting(const std::array<int32_t, 4>* bbox, std::string& evidence)
+bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, std::string& evidence, bool export_overflow_maps)
 {
   if (!_rt_initialized) {
     throw std::logic_error("init_rt must be called before routing or regional global-route checks");
+  }
+  const char* directory = std::getenv("ECC_RT_CHECKPOINT_DIR");
+  const std::filesystem::path checkpoint_dir(directory ? directory : "");
+  const char* resume_env = std::getenv("ECC_RT_RESUME_FROM");
+  std::string resume = resume_env ? resume_env : "";
+  if (_eco_dirty_nets_enabled && (!resume.empty() || !checkpoint_dir.empty())) {
+    throw std::invalid_argument("ECC_RT_DIRTY_NETS_FILE cannot be combined with routing checkpoints or ECC_RT_RESUME_FROM");
+  }
+  if (!bboxes && _eco_dirty_nets_enabled && RTDM.getDatabase().get_net_list().empty()) {
+    RTLOG.info(Loc::current(), "No routable dirty nets; skipping incremental routing.");
+    _eco_routing_succeeded = true;
+    return true;
   }
   if (ecc::replay::enabled()) {
     ecc::replay::sample("routing_start", "run routing", nlohmann::json::object(), "patch", "analysis_state");
   }
   Config& config = RTDM.getConfig();
   config.stop_after_stage = readRoutingStageStop();
-  const char* directory = std::getenv("ECC_RT_CHECKPOINT_DIR");
-  const std::filesystem::path checkpoint_dir(directory ? directory : "");
-  const char* resume_env = std::getenv("ECC_RT_RESUME_FROM");
-  std::string resume = resume_env ? resume_env : "";
   std::ranges::transform(resume, resume.begin(), [](unsigned char c) { return std::tolower(c); });
   const auto start = std::ranges::find(kRoutingStages, resume, &RoutingStage::resume_from) - kRoutingStages.begin();
   const auto stop
@@ -952,7 +999,7 @@ bool RTInterface::runRouting(const std::array<int32_t, 4>* bbox, std::string& ev
   if (stop < start) {
     throw std::invalid_argument("ECC_RT_STOP_AFTER precedes ECC_RT_RESUME_FROM");
   }
-  if (bbox && (start > kGlobalRoute || stop < kBaseGR)) {
+  if (bboxes && (start > kGlobalRoute || stop < kBaseGR)) {
     throw std::invalid_argument("Regional overflow checks require a routing stage range that includes global routing");
   }
   if (!checkpoint_dir.empty()) {
@@ -1018,10 +1065,17 @@ bool RTInterface::runRouting(const std::array<int32_t, 4>* bbox, std::string& ev
     GlobalRouter::initInst();
     try {
       completed = RTGR.route(checkpoint_dir, resume_refinement, stop_after_basegr);
-      if (bbox != nullptr) {
-        auto report = RTGR.regionOverflow(*bbox);
-        report["global_route_gate_passed"] = completed;
-        evidence = report.dump();
+      if (export_overflow_maps) {
+        RTGR.exportOverflowMaps(std::filesystem::path(config.temp_directory_path) / "global_router");
+      }
+      if (bboxes != nullptr) {
+        auto reports = nlohmann::json::array();
+        for (const auto& bbox : *bboxes) {
+          auto report = RTGR.regionOverflow(bbox);
+          report["global_route_gate_passed"] = completed;
+          reports.push_back(std::move(report));
+        }
+        evidence = reports.dump();
       }
     } catch (...) {
       GlobalRouter::destroyInst();
@@ -1033,7 +1087,7 @@ bool RTInterface::runRouting(const std::array<int32_t, 4>* bbox, std::string& ev
       save(CheckpointStage::kGR);
     }
   }
-  if (!bbox && completed && start <= kTrackAssign && stop >= kTrackAssign) {
+  if (!bboxes && completed && start <= kTrackAssign && stop >= kTrackAssign) {
     TARouter::initInst();
     RTTR.route();
     RTDM.getDatabase().get_summary().ta_measured = true;
@@ -1041,7 +1095,7 @@ bool RTInterface::runRouting(const std::array<int32_t, 4>* bbox, std::string& ev
     RTUTIL.releaseMemory("TARouter");
     save(CheckpointStage::kTA);
   }
-  if (!bbox && completed && start <= kDRDone && stop >= kDRIter1) {
+  if (!bboxes && completed && start <= kDRDone && stop >= kDRIter1) {
     DetailedRouter::initInst();
     try {
       completed = RTDR.route({checkpoint_dir, resume_mid_dr ? kRoutingStages[start - 1].dr_checkpoint : DRCheckpointStage::kNone,
@@ -1056,13 +1110,13 @@ bool RTInterface::runRouting(const std::array<int32_t, 4>* bbox, std::string& ev
       save(CheckpointStage::kDR);
     }
   }
-  if (!bbox && completed && stop >= kDRDone) {
+  if (!bboxes && completed && stop >= kDRDone) {
     RTDM.releaseAfterDR();
   }
-  if (!bbox && completed && stop != kEnd) {
+  if (!bboxes && completed && stop != kEnd) {
     RTLOG.info(Loc::current(), "Diagnostic stop after ", kRoutingStages[stop].diagnostic_name, " (ECC_RT_STOP_AFTER=", config.stop_after_stage, ")");
   }
-  if (!bbox && completed && stop == kEnd) {
+  if (!bboxes && completed && stop == kEnd) {
     SpacingOptimizer::initInst();
     RTSO.optimize();
     SpacingOptimizer::destroyInst();
@@ -1076,7 +1130,10 @@ bool RTInterface::runRouting(const std::array<int32_t, 4>* bbox, std::string& ev
   stage_services.reset();
 
   RTLOG.info(Loc::current(), completed ? "Completed" : "Stopped early", monitor.getStatsInfo());
-  if (bbox || !completed) {
+  if (!bboxes && completed) {
+    _eco_routing_succeeded = true;
+  }
+  if (bboxes || !completed) {
     destroyRT(false);
   }
   return completed;
@@ -1191,9 +1248,12 @@ void RTInterface::destroyRT(bool write_result)
   GDSPlotter::destroyInst();
   DRCEngine::destroyInst();
   TOPOBuilder::destroyInst();
-  if (write_result) {
+  if (write_result && (!_eco_dirty_nets_enabled || (_eco_routing_succeeded && !_eco_dirty_nets.empty()))) {
     RTDM.output();
   }
+  _eco_dirty_nets_enabled = false;
+  _eco_routing_succeeded = false;
+  _eco_dirty_nets.clear();
   DataManager::destroyInst();
   RTUTIL.releaseMemory("DataManager");
 
@@ -1929,7 +1989,7 @@ void RTInterface::wrapObstacleList()
       }
     }
     auto& nets = RTDM.getDatabase().get_net_list();
-    const auto add_fixed = [&](auto* wires, int32_t owner) {
+    const auto add_fixed = [&](auto* wires, int32_t owner, bool fixed_only = false) {
       const auto first = routing_obstacle_list.size();
       std::vector<std::pair<size_t, size_t>> via_landings;
       const auto append = [&](idb::IdbLayer* layer, const idb::IdbRect& rect) {
@@ -1943,8 +2003,14 @@ void RTInterface::wrapObstacleList()
         obstacle.set_real_ur(rect.get_high_x(), rect.get_high_y());
       };
       for (auto* wire : wires->get_wire_list()) {
-        if (!wire)
+        if (!wire) {
           continue;
+        }
+        if constexpr (std::is_same_v<decltype(wires), idb::IdbRegularWireList*>) {
+          if (fixed_only && !wire->is_fixed()) {
+            continue;
+          }
+        }
         visitWireShapes(*wire, append, [&](idb::IdbVia& via) {
           const auto start = routing_obstacle_list.size();
           visitViaShapes(via, append);
@@ -1964,7 +2030,7 @@ void RTInterface::wrapObstacleList()
     for (size_t idx = 0; idx < nets.size(); ++idx) {
       auto* net = nets[idx].get_idb_net();
       if (net->get_wire_list()->has_fixed_wire()) {
-        add_fixed(net->get_wire_list(), static_cast<int32_t>(idx));
+        add_fixed(net->get_wire_list(), static_cast<int32_t>(idx), _eco_dirty_nets_enabled);
       }
       if (net->has_special_wires()) {
         add_fixed(net->get_special_wire_list(), static_cast<int32_t>(idx));
@@ -1972,8 +2038,7 @@ void RTInterface::wrapObstacleList()
     }
     for (auto* net : idb_design->get_net_list()->get_net_list()) {
       if ((net->has_special_wires() || net->get_wire_list()->get_num()) && should_skip(net)) {
-        // Skipped nets receive no replacement. Both sections remain fixed.
-        add_fixed(net->get_wire_list(), -1);
+        add_fixed(net->get_wire_list(), -1, _eco_dirty_nets_enabled && _eco_dirty_nets.contains(net->get_net_name()));
         if (net->has_special_wires()) {
           add_fixed(net->get_special_wire_list(), -1);
         }
@@ -2182,7 +2247,7 @@ void RTInterface::wrapNetList()
 
 bool RTInterface::isSkipping(idb::IdbNet* idb_net, bool with_log)
 {
-  if (idb_net == nullptr) {
+  if (idb_net == nullptr || (_eco_dirty_nets_enabled && !_eco_dirty_nets.contains(idb_net->get_net_name()))) {
     return true;
   }
   bool has_io_pin = false;
@@ -2221,6 +2286,9 @@ bool RTInterface::isSkipping(idb::IdbNet* idb_net, bool with_log)
     if (with_log) {
       RTLOG.warn(Loc::current(), "The ultra large net: ", idb_net->get_net_name(), " has ", pin_num, " pins!");
     }
+  }
+  if (_eco_dirty_nets_enabled) {
+    return idb_net->get_wire_list()->has_fixed_wire() && (idb_net->has_special_wires() || fixedGeometryConnectsPins(*idb_net));
   }
   return preserveFixedRouting(*idb_net);
 }
@@ -2546,6 +2614,16 @@ void RTInterface::outputNetList(bool release_routes)
     std::vector<EXTLayerRect>* rectangles;
     idb::IdbNet* idb_net;
   };
+  if (_eco_dirty_nets_enabled) {
+    for (auto* idb_net : idb_net_list->get_net_list()) {
+      if (idb_net && _eco_dirty_nets.contains(idb_net->get_net_name())) {
+        if (auto* wires = idb_net->get_wire_list()) {
+          clearRoutedWires(*wires);
+        }
+      }
+    }
+  }
+
   std::vector<NetOutput> work;
   work.reserve(std::max(routes.size(), patches.size()));
   auto route = routes.begin();
@@ -2574,7 +2652,9 @@ void RTInterface::outputNetList(bool release_routes)
     if (!idb_wire_list) {
       RTLOG.error(Loc::current(), "The idb wire list is empty!");
     }
-    clearRoutedWires(*idb_wire_list);
+    if (!_eco_dirty_nets_enabled) {
+      clearRoutedWires(*idb_wire_list);
+    }
     auto* idb_wire = idb_wire_list->add_wire();
     idb_wire->set_wire_state(idb::IdbWiringStatement::kRouted);
     bool first = true;

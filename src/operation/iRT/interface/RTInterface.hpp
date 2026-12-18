@@ -23,6 +23,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../../../database/interaction/RT_DRC/ids.hpp"
@@ -92,6 +93,7 @@ class RTInterface
   void runERT(std::map<std::string, std::any> config_map);
   bool runRT();
   std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox);
+  std::string checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps = false);
   enum class CheckpointStage : uint32_t
   {
     kPA = 1,
@@ -191,6 +193,9 @@ class RTInterface
 
   static RTInterface* _rt_interface_instance;
   bool _rt_initialized = false;
+  bool _eco_dirty_nets_enabled = false;
+  bool _eco_routing_succeeded = false;
+  std::unordered_set<std::string> _eco_dirty_nets;
 
   RTInterface() = default;
   RTInterface(const RTInterface& other) = delete;
@@ -200,7 +205,7 @@ class RTInterface
   RTInterface& operator=(RTInterface&& other) = delete;
   // function
   void initRegionRoute();
-  bool runRouting(const std::array<int32_t, 4>* bbox, std::string& evidence);
+  bool runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, std::string& evidence, bool export_overflow_maps = false);
   void initNetSteinerLengthMap();
   void destroyRT(bool write_result);
   void outputDef(const std::string& def_name);

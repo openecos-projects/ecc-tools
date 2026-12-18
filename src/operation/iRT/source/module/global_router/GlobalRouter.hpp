@@ -50,6 +50,7 @@ class GlobalRouter
   static void destroyInst();
   bool route(const std::filesystem::path& checkpoint_dir = {}, bool resume_refinement = false, bool stop_after_basegr = false);
   nlohmann::json regionOverflow(const std::array<int32_t, 4>& bbox) const;
+  void exportOverflowMaps(const std::filesystem::path& output_dir) const;
 
  private:
   friend class RTInterface;
