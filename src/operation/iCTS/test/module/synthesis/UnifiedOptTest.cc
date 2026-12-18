@@ -7364,5 +7364,68 @@ TEST(UnifiedOpt, BypassRejectsMergingTrunkWhenChildWireSlewExceedsRobustLimit)
   }
 }
 
+TEST(UnifiedOpt, ElectricalRepairSplitsDriverOfPreservedClockBranchesWithoutAddingDepth)
+{
+  for (const bool allow_repair_reconnect : {true, false}) {
+    SCOPED_TRACE(allow_repair_reconnect ? "reconnectable preserved gates" : "protected preserved gates");
+    Design design;
+    Wrapper wrapper;
+    icts::ClockRowRepair repair(design, wrapper, {});
+    TreeFixture fixture(20.0, 0.001);
+    fixture.environment.checkpoint = Checkpoint::kElectricalClosure;
+    fixture.environment.preserve_closure_depth = true;
+    fixture.environment.row_repair = &repair;
+
+    const auto supply = fixture.stage(0U, 103, 3U);
+    const auto donor = fixture.stage(supply, 233, 3U);
+    const auto add_preserved_gate = [&](int x) {
+      const auto gate = fixture.stage(donor, x);
+      auto& branch = fixture.nodes[gate];
+      branch.generated = false;
+      branch.clock_gate = true;
+      branch.move = false;
+      branch.resize = false;
+      branch.remove = false;
+      branch.reconnect = false;
+      branch.repair_reconnect = allow_repair_reconnect;
+      branch.edit_net = false;
+      branch.editInput().pin_cap_pf = 0.025;
+      fixture.endpoint(gate, x);
+      return gate;
+    };
+    const auto near_gate = add_preserved_gate(203);
+    const auto far_gate = add_preserved_gate(263);
+
+    // Donor (already at the midpoint and largest master) drives two fixed clock
+    // gates whose combined pin capacitance (0.050 pF) exceeds its 0.040 pF limit;
+    // only a depth-preserving sibling split under supply can close the DRV.
+    fixture.nodes[supply].editDriver().cap_limit_pf = 0.08;
+    fixture.nodes[donor].editDriver().cap_limit_pf = 0.04;
+    fixture.nodes[donor].editDriver().driver_cap_limit_pf = 0.04;
+    fixture.nodes[donor].editDriver().full_track_trunk_load_pf = 0.056;
+    fixture.nodes[donor].materialized_output_drv = true;
+
+    ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+    const auto before_depth = tree.window().generated_depth;
+    ASSERT_GT(tree.nodes()[donor].driverData().full_track_trunk_load_pf, tree.nodes()[donor].driverData().cap_limit_pf);
+
+    RepairClockDrv(tree, std::array{donor}, true);
+
+    EXPECT_EQ(tree.window().generated_depth, before_depth);
+    if (allow_repair_reconnect) {
+      EXPECT_GT(tree.edits(), 0U);
+      EXPECT_LE(tree.nodes()[donor].driverData().full_track_trunk_load_pf, tree.nodes()[donor].driverData().cap_limit_pf);
+      EXPECT_NE(tree.nodes()[near_gate].parent, tree.nodes()[far_gate].parent);
+      const auto sibling = tree.nodes()[far_gate].parent == donor ? tree.nodes()[near_gate].parent : tree.nodes()[far_gate].parent;
+      EXPECT_EQ(tree.nodes()[sibling].parent, supply);
+      EXPECT_LE(tree.nodes()[sibling].driverData().full_track_trunk_load_pf, tree.nodes()[sibling].driverData().cap_limit_pf);
+    } else {
+      EXPECT_EQ(tree.edits(), 0U);
+      EXPECT_EQ(tree.nodes()[near_gate].parent, donor);
+      EXPECT_EQ(tree.nodes()[far_gate].parent, donor);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace icts::optimization

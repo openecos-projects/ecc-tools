@@ -1523,7 +1523,8 @@ auto ClockTreeModel::splitBranch(NodeId donor, std::span<const NodeId> children,
   for (const auto child : children) {
     const auto& receiver = _nodes[child];
     const bool generated_branch = objective == Objective::kMaterializedMargin && receiver.generated;
-    if (receiver.parent != donor || (!receiver.endpoint && !generated_branch) || !receiver.reconnect) {
+    const bool preserved_branch = objective == Objective::kMaterializedMargin && !receiver.generated && receiver.driver() && receiver.repair_reconnect;
+    if (receiver.parent != donor || (!receiver.endpoint && !generated_branch && !preserved_branch) || (!receiver.reconnect && !preserved_branch)) {
       return false;
     }
     auto moved = _nodes[child];

@@ -736,6 +736,13 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
       branch.conditional_output_repair = true;
       branch.edit_net = needsOutputRepair(net, limits, output_name);
     }
+    if (arc != nullptr && arc->inst != nullptr && input != nullptr && !input->is_io() && !arc->inst->is_dont_touch() && !arc->inst->is_size_only()) {
+      if (const auto* input_net = input->get_net(); input_net != nullptr) {
+        const bool input_protected = binding.dont_touch_nets != nullptr && binding.dont_touch_nets->contains(input_net->get_name());
+        const bool input_routed = wrapper.isPreexistingRoutedNet(input_net->get_name()) || wrapper.hasPreexistingRoutedInstConnection(arc->inst->get_name());
+        branch.repair_reconnect = !input_protected && !input_routed && !clock.isExternalPadBoundaryNet(*input_net);
+      }
+    }
     return branch;
   }
   const auto& instance = *arc->inst;

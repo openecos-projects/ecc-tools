@@ -376,7 +376,8 @@ auto relieveElectricalOnce(ClockTreeModel& tree, NodeId id, Objective objective,
     // A median near the receivers can exceed the parent wire budget.
     // Share the donor's input corridor first, then try a junction on the
     // parent-to-donor path. A split adds no stage to either clock path.
-    if (leaf && objective == Objective::kMaterializedMargin && tree.environment().row_repair && branch.parent != kNoNode) {
+    const bool has_fixed_receiver = leaf || std::ranges::any_of(children, [&](NodeId child) { return !tree.nodes()[child].generated; });
+    if (has_fixed_receiver && objective == Objective::kMaterializedMargin && tree.environment().row_repair && branch.parent != kNoNode) {
       const auto supply = tree.nodes()[branch.parent].driverData().output;
       const auto output = branch.driverData().output;
       const auto corridor = Rect<int>{Point<int>{std::min(supply.get_x(), output.get_x()), std::min(supply.get_y(), output.get_y())},

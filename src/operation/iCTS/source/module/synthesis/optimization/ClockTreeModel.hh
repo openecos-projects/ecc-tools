@@ -295,6 +295,7 @@ struct Branch
   bool move : 1 = false;
   bool remove : 1 = false;
   bool reconnect : 1 = false;
+  bool repair_reconnect : 1 = false;
   bool edit_net : 1 = false;
   bool new_buffer : 1 = false;
   bool materialized_input_drv : 1 = false;
