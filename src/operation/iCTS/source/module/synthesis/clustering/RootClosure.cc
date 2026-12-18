@@ -1142,11 +1142,12 @@ class RootClosureCache
     corridors.clear();
   }
 
-  auto reach(double length_um, const ClockLoad* load = nullptr) -> double
+  auto reach(double length_um, const ClockLoad* load = nullptr, bool include_endpoint = false) -> double
   {
     const auto length = doubleBits(length_um);
-    return _reaches.get((length >> 12U) ^ (length >> 30U) ^ (length >> 48U), {length, load ? std::optional{repeaterElectricalKey(*load)} : std::nullopt},
-                        [&] { return repeaterReach(_timing, _routing, _input.max_slew_ns, length_um, false, load); });
+    return _reaches.get((length >> 12U) ^ (length >> 30U) ^ (length >> 48U) ^ static_cast<std::size_t>(include_endpoint),
+                        {length, include_endpoint, load ? std::optional{repeaterElectricalKey(*load)} : std::nullopt},
+                        [&] { return repeaterReach(_timing, _routing, _input.max_slew_ns, length_um, include_endpoint, load); });
   }
 
   auto measureSourceLeg(const ClockLoad& load) -> std::shared_ptr<const NetParasitics>
@@ -1255,7 +1256,7 @@ class RootClosureCache
   std::vector<Rect<int>> _obstacles;
   using LegPrefixKey = std::tuple<LoadKey, std::vector<Point<int>>, std::uint64_t, std::uint64_t, std::size_t, SingleLoadFallback>;
   ClosureMemo<LegPrefixKey, std::shared_ptr<const BufferedLegPrefix>> _leg_prefixes;
-  ClosureMemo<std::tuple<std::uint64_t, std::optional<decltype(repeaterElectricalKey(std::declval<const ClockLoad&>()))>>, double> _reaches;
+  ClosureMemo<std::tuple<std::uint64_t, bool, std::optional<decltype(repeaterElectricalKey(std::declval<const ClockLoad&>()))>>, double> _reaches;
   ClosureMemo<std::tuple<LoadKey, std::pair<int, int>, std::uint64_t, SingleLoadFallback>, std::shared_ptr<const DriverChoice>> _repeaters;
   ClosureMemo<std::tuple<LoadKey, std::pair<int, int>, bool>, std::optional<DriverChoice>> _advances;
 };
@@ -1497,7 +1498,8 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
     const std::size_t local_before = nodes.size();
     const auto distances = pathDistances(leg_path);
     const double length = distances.back();
-    const double reach = repeater_reach.reach(length / dbu) * dbu;
+    const double reach_um = repeater_reach.reach(length / dbu, nullptr, true);
+    const double reach = reach_um > 0.0 && reach_um >= length / dbu ? length : reach_um * dbu;
     if (reach <= 0.0) {
       return std::nullopt;
     }
@@ -1557,6 +1559,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
       const auto prefix = nodes.timingCache() != nullptr ? repeater_reach.bufferedLegPrefix(load, leg_path, first, step, count, fallback, evaluate_prefix)
                                                          : evaluate_prefix();
       bool blocked = prefix->blocked;
+      bool source_rejected = false;
       std::shared_ptr<const DriverChoice> driver;
       const auto point = pathPoint(leg_path, distances, first + 0.0 * step);
       const auto& child = prefix->stages.empty() ? load : prefix->stages.back()->load;
@@ -1576,6 +1579,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
           const auto route = routing.measure(input.source.point, std::span(&driver->load, 1U), input.source.pin_layers);
           if (!route || !sourceHopLegal(input, driver->load, route->physical_load_pf, route->timing_load_pf, route->elmore_ns.front(), first_hop->legs)) {
             driver.reset();
+            source_rejected = true;
           }
         }
       }
@@ -1607,7 +1611,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
                           std::move(paths)};
       }
       nodes.resize(local_before);
-      if (blocked || count == last) {
+      if (blocked || source_rejected || count == last) {
         break;
       }
       count += std::min(increment, last - count);
@@ -2296,8 +2300,8 @@ auto closeElectricalBuffered(const ClusterSynthInput& input, const RouteEstimato
       }
       // The affine reach is a station estimate. If the legalized pins or
       // routed metal exceed it, reserve snap distance and then shorten the hop.
-      reach = reach == hop.reach_dbu ? std::max(0.0, reach - snap_dbu)
-                                     : std::floor(std::midpoint(0.0, reach) / input.minimum_route_pitch_dbu) * input.minimum_route_pitch_dbu;
+      const double reserved = reach == hop.reach_dbu ? reach - snap_dbu : 0.0;
+      reach = reserved > 0.0 ? reserved : std::floor(std::midpoint(0.0, reach) / input.minimum_route_pitch_dbu) * input.minimum_route_pitch_dbu;
     }
   }
   return std::nullopt;

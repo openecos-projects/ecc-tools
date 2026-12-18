@@ -6413,4 +6413,139 @@ TEST(UnifiedCluster, SingleInvertedRawLoadFallsBackToNonInvertingLeafDriverWhenI
   EXPECT_TRUE(std::ranges::any_of(tree.output.inserted_insts, [](const auto& inst) -> bool { return inst->get_cell_master() == "WEAK_INV"; }));
 }
 
+TEST(UnifiedCluster, WeakSourceSnapRejectionShortensFirstHopWithoutRepeaterChainExplosion)
+{
+  constexpr double slew_limit = 0.10;
+  for (const bool require_zero_reach : {false, true}) {
+    SCOPED_TRACE(require_zero_reach ? "shrinks to zero reach" : "shrinks to intermediate reach");
+    const Point<int> source{10000, 18000};
+    const Point<int> sink{48000, 18000};
+    ClusterFixture fixture(source, 4U, 80000, 1800);
+    auto& input = fixture.input;
+    input.minimum_route_pitch_dbu = 200.0;
+    input.placement.rows.front().site_width_dbu = 200;
+    input.placement.rows.front().pitch_x_dbu = 200;
+    input.placement.rows.front().site_height_dbu = 1800;
+    input.placement.rows.front().pitch_y_dbu = 1800;
+    input.placement.rows.front().count_x = 400;
+    input.placement.rows.front().count_y = 40;
+    input.route_rc = {.dbu_per_um = 1000, .resistance_per_um_ohm = 0.9, .capacitance_per_um_pf = 0.00025, .timing_capacitance_per_um_pf = 0.00025};
+
+    // Place buffer input +2 um east of its output so targeting output at hop.reach_dbu
+    // pushes the legalized input pin past the weak source's slew-limited reach.
+    auto& buf = input.masters.front();
+    buf.liberty.input_cap_pf = 0.0035;
+    buf.liberty.output_cap_limit_pf = 0.15;
+    buf.geometry.width_dbu = 8000;
+    buf.geometry.height_dbu = 1800;
+    buf.geometry.input_offset_dbu = {2400, 0};
+    buf.geometry.output_offset_dbu = {400, 0};
+
+    input.source.cap_limit_pf = 0.05;
+    input.source.slew_ns = {0.05, 0.05};
+    input.source.liberty = makeMaster(false, input.source.cap_limit_pf).liberty;
+    auto& gate = *input.source.liberty;
+    gate.cell_master = "WEAK_ICG";
+    gate.output_slew_limit_ns = slew_limit;
+    gate.clock_gate
+        = icts::FastStaClockGateModel{.clock_port = gate.input_port, .output_port = gate.output_port, .enable_ports = {"EN"}, .output_expression = "A & EN"};
+    // Require wire <= ~2.05 um (require_zero_reach=true: pin offset 2.0 um forces reach
+    // all the way to 0.0) or wire <= ~3.14 um (intermediate reach works after shortening,
+    // whereas unfixed count-doubling explodes to 64 repeaters on the 38 um leg).
+    const double cap_slope = require_zero_reach ? 14.95 : 14.0;
+    for (auto& table : gate.timing_arc.slew_tables) {
+      table.values.clear();
+      for (const double slew : table.axes[0].values) {
+        for (const double cap : table.axes[1].values) {
+          table.values.push_back(0.015 + 0.5 * slew + cap_slope * cap);
+        }
+      }
+    }
+    fixture.addLoad(sink, {.kind = LoadKind::kExistingClockBranch});
+
+    const RouteEstimator routing(input.route_rc, input.obstructions);
+    const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+    ASSERT_TRUE(timing);
+    const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+    std::vector<ClusterNode> nodes{{.load = input.loads.front(), .children = {}}};
+    AssignmentWork work;
+    const auto closed = CloseTree(input, routing, placement, *timing, nodes, {0U}, work);
+    ASSERT_TRUE(closed);
+    ASSERT_EQ(closed->roots.size(), 1U);
+    // Single-stage closure: shortening reach avoids power-of-2 repeater chain explosion
+    // and keeps minimum == 1 even when reach shrinks to 0.0.
+    EXPECT_EQ(nodes.size(), 2U);
+
+    ClusterSynthMetrics metrics;
+    const auto result = ClusterSynthesizer::build(input, &metrics);
+    ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+    EXPECT_EQ(result.output.inserted_insts.size(), 1U);
+    EXPECT_EQ(metrics.depths, (std::vector<std::size_t>{1U}));
+    expectLegalMaterializedTree(input, result, metrics);
+  }
+}
+
+TEST(UnifiedCluster, WeakSourceWithWeakFirstHopMasterStillSubdividesDownstreamLeg)
+{
+  constexpr double slew_limit = 0.10;
+  const Point<int> source{10000, 18000};
+  const Point<int> sink{110000, 18000};
+  ClusterFixture fixture(source, 4U, 140000, 1800);
+  auto& input = fixture.input;
+  input.minimum_route_pitch_dbu = 200.0;
+  input.placement.rows.front().site_width_dbu = 200;
+  input.placement.rows.front().pitch_x_dbu = 200;
+  input.placement.rows.front().site_height_dbu = 1800;
+  input.placement.rows.front().pitch_y_dbu = 1800;
+  input.placement.rows.front().count_x = 700;
+  input.placement.rows.front().count_y = 60;
+  input.route_rc = {.dbu_per_um = 1000, .resistance_per_um_ohm = 0.9, .capacitance_per_um_pf = 0.00025, .timing_capacitance_per_um_pf = 0.00025};
+
+  // SMALL_BUF is the only master light enough for the weak source, but its own
+  // output cap can only reach ~20 um, so the 100 um leg still requires downstream repeaters.
+  auto& small = input.masters.front();
+  small.liberty.cell_master = "SMALL_BUF";
+  small.liberty.input_cap_pf = 0.003;
+  small.liberty.output_cap_limit_pf = 0.025;
+  small.geometry.width_dbu = 2000;
+  small.geometry.height_dbu = 1800;
+  small.geometry.input_offset_dbu = {1600, 0};
+  small.geometry.output_offset_dbu = {200, 0};
+
+  auto large = small;
+  large.liberty.cell_master = "LARGE_BUF";
+  large.liberty.input_cap_pf = 0.015;
+  large.liberty.output_cap_limit_pf = 0.15;
+  large.liberty.area_um2 = 2.0 * small.liberty.area_um2;
+  large.geometry.width_dbu = 4000;
+  input.masters.push_back(large);
+
+  input.source.cap_limit_pf = 0.05;
+  input.source.slew_ns = {0.05, 0.05};
+  input.source.liberty = makeMaster(false, input.source.cap_limit_pf).liberty;
+  auto& gate = *input.source.liberty;
+  gate.cell_master = "WEAK_ICG";
+  gate.output_slew_limit_ns = slew_limit;
+  gate.clock_gate
+      = icts::FastStaClockGateModel{.clock_port = gate.input_port, .output_port = gate.output_port, .enable_ports = {"EN"}, .output_expression = "A & EN"};
+  for (auto& table : gate.timing_arc.slew_tables) {
+    table.values.clear();
+    for (const double slew : table.axes[0].values) {
+      for (const double cap : table.axes[1].values) {
+        table.values.push_back(0.015 + 0.5 * slew + 15.0 * cap);
+      }
+    }
+  }
+  fixture.addLoad(sink, {.kind = LoadKind::kExistingClockBranch});
+
+  ClusterSynthMetrics metrics;
+  const auto result = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+  ASSERT_EQ(result.output.tree_output.root_input_pins.size(), 1U);
+  EXPECT_EQ(result.output.tree_output.root_input_pins.front()->get_inst()->get_cell_master(), "SMALL_BUF");
+  EXPECT_GE(result.output.inserted_insts.size(), 2U);
+  EXPECT_LE(result.output.inserted_insts.size(), 8U);
+  expectLegalMaterializedTree(input, result, metrics);
+}
+
 }  // namespace
