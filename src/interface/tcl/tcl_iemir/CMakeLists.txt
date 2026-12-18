@@ -1,17 +1,15 @@
 add_library(tcl_iemir
-    ${HOME_INTERFACE}/tcl/tcl_iemir/src/tcl_init_emir.cpp
-    ${HOME_INTERFACE}/tcl/tcl_iemir/src/tcl_run_emir.cpp
-    ${HOME_INTERFACE}/tcl/tcl_iemir/src/tcl_destroy_emir.cpp
+    tcl_iemir.cpp
 )
 
 target_link_libraries(tcl_iemir
     PUBLIC
-    tcl
+        tcl
     PRIVATE
-    iemir_interface
+        iemir_interface
 )
 
 target_include_directories(tcl_iemir
     PUBLIC
-    ${HOME_INTERFACE}/tcl/tcl_iemir/include
+        ${CMAKE_CURRENT_SOURCE_DIR}
 )

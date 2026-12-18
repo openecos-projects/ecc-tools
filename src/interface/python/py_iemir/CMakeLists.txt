@@ -1,6 +1,6 @@
-aux_source_directory(. PY_IEMIR_SRC)
-
-add_library(py_iemir ${PY_IEMIR_SRC})
+add_library(py_iemir
+    py_iemir.cpp
+)
 
 target_link_libraries(py_iemir
     PUBLIC

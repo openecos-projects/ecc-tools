@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <unistd.h>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <source_location>
@@ -14,8 +15,9 @@ using iemir::InstancePowerReader;
 
 static void require(bool condition, std::source_location location = std::source_location::current())
 {
-  if (!condition)
+  if (!condition) {
     throw std::runtime_error("Instance power stream check failed at line " + std::to_string(location.line()));
+  }
 }
 
 static void reject(const fs::path& path, const std::string& diagnostic = {})
@@ -68,22 +70,32 @@ int main()
     reject(gzip, "Cannot open");
   }
 
-  // Multi-window gzip and plain datasets must read every window accurately.
+  // Multi-window gzip and plain datasets: verify both random-access read() and sequential openStream().
   {
-    const std::string text = "# mode=windowed\r\n" + header
-                             + "\r\n0\t0\t10\tcell\tVDD\tVSS\t2\t1\t2\t3"
-                             + "\r\n1\t10\t20\tcell\tVDD\tVSS\t2\t0\t0\t4\r\n";
+    std::string text = "# mode=windowed\r\n" + header;
+    for (int w = 0; w < 6; ++w) {
+      text += "\r\n" + std::to_string(w) + "\t" + std::to_string(w * 10) + "\t" + std::to_string((w + 1) * 10)
+              + "\tcell\tVDD\tVSS\t2\t0\t" + std::to_string(w + 1) + "\t0";
+    }
+    text += "\r\n";
     std::ofstream(plain, std::ios::binary) << text;
     ecc::GzipOutputStream out(gzip);
     out << text;
     require(out.finish());
     for (const auto& path : {plain, gzip}) {
       const auto windows = InstancePowerReader::readWindowIndex(path.string());
-      require(windows.size() == 2 && windows[0].index == 0 && windows[1].index == 1);
-      const auto w0 = InstancePowerReader::read(path.string(), windows[0]);
-      const auto w1 = InstancePowerReader::read(path.string(), windows[1]);
-      require(w0.size() == 1 && w0[0].averageCurrent() == 3);
-      require(w1.size() == 1 && w1[0].averageCurrent() == 2);
+      require(windows.size() == 6);
+      auto stream = InstancePowerReader::openStream(path.string(), windows);
+      for (std::size_t i = 0; i < windows.size(); ++i) {
+        require(stream.hasNext());
+        iemir::InstancePowerWindow w_meta;
+        const auto streamed = stream.readNext(&w_meta);
+        const auto direct = InstancePowerReader::read(path.string(), windows[i]);
+        require(w_meta.index == i && streamed.size() == 1 && direct.size() == 1);
+        require(std::abs(streamed[0].averageCurrent() - static_cast<double>(i + 1) / 2.0) < 1e-12);
+        require(std::abs(direct[0].averageCurrent() - streamed[0].averageCurrent()) < 1e-12);
+      }
+      require(!stream.hasNext());
     }
   }
 
@@ -105,7 +117,8 @@ int main()
     fs::create_directory(plain);
     require(!blocked.finish());
   }
-  for (const auto& entry : fs::directory_iterator(dir))
+  for (const auto& entry : fs::directory_iterator(dir)) {
     require(entry.path() == plain || entry.path() == gzip);
+  }
   fs::remove_all(dir);
 }
