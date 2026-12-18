@@ -93,9 +93,12 @@ class Logger
   {
     std::string message = getString(value, args...);
     printLog(LogLevel::kError, location, value, args...);
-    // Hosts embedding ecc-tools (the Python module) set ECC_LOGGER_THROW_ON_ERROR
+    // Hosts embedding ecc-tools (the Python module) set ECC_LOGGER_THROW_ON_ERROR=1
     // so that errors surface as exceptions instead of terminating the host process.
-    if (std::getenv("ECC_LOGGER_THROW_ON_ERROR") != nullptr) {
+    // Explicitly honor falsy values ("0", "false", "FALSE", "") so disabling works.
+    const char* throw_env = std::getenv("ECC_LOGGER_THROW_ON_ERROR");
+    if (throw_env != nullptr && throw_env[0] != '\0' && std::string(throw_env) != "0"
+        && std::string(throw_env) != "false" && std::string(throw_env) != "FALSE") {
       throw std::runtime_error(message);
     }
     closeLogFileStream();
