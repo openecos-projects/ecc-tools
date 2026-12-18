@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -61,9 +62,10 @@ struct GlobalRouterTestAccess
   static void checkOverflowRerouteCheckpoint(const std::filesystem::path& directory)
   {
     GlobalRouter without_maze;
+    GlobalRouter probe;
     GlobalRouter routed;
     GlobalRouter restored;
-    for (auto* router : {&without_maze, &routed, &restored}) {
+    for (auto* router : {&without_maze, &probe, &routed, &restored}) {
       router->params_.enable_supply_trial = false;
       router->params_.max_detour_offset = 0;
     }
@@ -79,6 +81,8 @@ struct GlobalRouterTestAccess
     without_maze.cleanupDetourNets();
     const double skipped_overflow = without_maze.grid_graph_.getTotalOverflow();
     assert(skipped_overflow > GRParams::kEpsilon);
+    assert(probe.route({}, false, true, true));
+    assert(probe.grid_graph_.getTotalOverflow() == skipped_overflow);
 
     if (!routed.route(directory, false, true) || !restored.route(directory, true, true)) {
       throw std::runtime_error("Base GR checkpoint round trip failed");
@@ -525,7 +529,59 @@ END DESIGN
   std::cout << "PASS: Dirty-net ECO removes stale ROUTED wire and preserves the clean route\n";
 }
 
-void testBaseGROverflowRerouteCheckpoint()
+void testFastGRProbe(const std::filesystem::path& work)
+{
+  const auto lef = work / "probe.lef";
+  const auto def = work / "probe.def";
+  writeRoutingFixtureLef(lef);
+  std::ofstream(def) << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN fast_probe ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 500000 500000 ) ;
+ROW ROW0 CORE 0 0 N DO 500 BY 1 STEP 1000 0 ;
+TRACKS X 2000 DO 249 STEP 2000 LAYER M1 M2 ;
+TRACKS Y 2000 DO 249 STEP 2000 LAYER M1 M2 ;
+COMPONENTS 0 ; END COMPONENTS
+PINS 2 ;
+- A + NET n0 + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 76000 256000 ) N ;
+- B + NET n0 + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 406000 256000 ) N ;
+END PINS
+BLOCKAGES 1 ;
+- LAYER M1 RECT ( 190000 170000 ) ( 310000 320000 ) ;
+END BLOCKAGES
+NETS 1 ;
+- n0 ( PIN A ) ( PIN B ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)";
+  unsetenv("ECC_RT_CHECKPOINT_DIR");
+  unsetenv("ECC_RT_RESUME_FROM");
+  unsetenv("ECC_RT_DIRTY_NETS_FILE");
+  setenv("ECC_RT_STOP_AFTER", "basegr", 1);
+  if (!dmInst->readLef({lef.string()}, true) || !dmInst->readDef(def.string())) {
+    throw std::runtime_error("Cannot load fast GR probe fixture");
+  }
+  RTI.initRT({{"-temp_directory_path", work.string()}, {"-thread_number", 1}});
+  try {
+    RTI.runRT();
+    throw std::runtime_error("Normal base GR accepted a missing checkpoint directory");
+  } catch (const std::invalid_argument&) {
+  }
+  const auto reports = nlohmann::json::parse(RTI.checkGlobalRouteRegions({{190000, 170000, 310000, 320000}}));
+  assert(reports.at(0).at("global_route_gate_passed") == true);
+  assert(reports.at(0).at("region_overflow_edges") == 0);
+  std::ifstream log(work / "rt.log");
+  const std::string stages{std::istreambuf_iterator<char>(log), std::istreambuf_iterator<char>()};
+  assert(stages.find("Maze routing pattern-failed nets: 1") != std::string::npos);
+  assert(stages.find("GR maze failed signal detour: valid_net=1") != std::string::npos);
+  assert(stages.find("GR maze overflow") == std::string::npos);
+  assert(stages.find("GR cleanup") == std::string::npos);
+  std::cout << "PASS: Fast regional GR routes around blockages without a checkpoint\n";
+}
+
+void testBaseGR()
 {
   struct CheckpointDirectory
   {
@@ -605,6 +661,7 @@ void testBaseGROverflowRerouteCheckpoint()
   Logger::destroyInst();
   std::cout << "PASS: Base GR checkpoint preserves maze overflow reduction\n";
   testDirtyNetStaleRouting(directory.path);
+  testFastGRProbe(directory.path);
 }
 
 void testMazeSpeculationThreadParity()
@@ -1095,10 +1152,10 @@ void testParallelDependencies()
 int main()
 {
   testBaseGlobalRouterThreadParity();
-  testBaseGROverflowRerouteCheckpoint();
   testMazeSpeculationThreadParity();
   testPagedMaze();
   testUploadGRResult();
   testRefinementThreadParity();
   testParallelDependencies();
+  testBaseGR();
 }
