@@ -63,15 +63,7 @@ void PhyPlacer::place()
 
 void PhyPlacer::placePhyCell(PPModel& pp_model)
 {
-  _placed_macro_idx_list.clear();
-  _occupied_region_indices.clear();
-  for (int32_t idx = 0; idx < static_cast<int32_t>(FPDM.getDatabase().get_instance_list().size()); idx++) {
-    Instance& instance = FPDM.getDatabase().get_instance_list()[idx];
-    if (instance.get_macro() && instance.get_placed()) {
-      _placed_macro_idx_list.push_back(idx);
-    }
-  }
-
+  seedOccupancy(pp_model);
   Config& config = FPDM.getConfig();
   Database& database = FPDM.getDatabase();
   const bool has_boundary_cells = !config.corner_cell_names.empty() || !config.left_endcap_name.empty() || !config.right_endcap_name.empty()
@@ -161,7 +153,7 @@ void PhyPlacer::placePhyCell(PPModel& pp_model)
     }
   }
   FPLOG.info(Loc::current(), "Placed ", endcap_idx - 1, " endcaps/corners, ", boundary_tap_idx - 1,
-             " boundary taps and ", tapcell_idx - 1, " internal taps; all boundary intervals covered.");
+             " boundary taps and ", tapcell_idx - 1, " internal taps.");
 }
 
 void PhyPlacer::adjustTapDistance(int32_t& inst_space)
@@ -177,16 +169,57 @@ void PhyPlacer::adjustTapDistance(int32_t& inst_space)
   inst_space = inst_space / core_site.get_width() * core_site.get_width();
 }
 
+void PhyPlacer::occupy(PPModel& model, int32_t y, int32_t start, int32_t end)
+{
+  auto& occupied = model.get_occupied_region_list();
+  _occupied_region_indices[y].push_back(occupied.size());
+  auto& region = occupied.emplace_back();
+  region.set_y_coord(y);
+  region.set_start_coord(start);
+  region.set_end_coord(end);
+}
+
+void PhyPlacer::seedOccupancy(PPModel& model)
+{
+  _macro_halos.clear();
+  _occupied_region_indices.clear();
+  auto& database = FPDM.getDatabase();
+  // Multiple fragments at a given y share the same occupancy index.
+  std::map<int32_t, int32_t> levels;
+  for (const Row& row : database.get_row_list()) {
+    auto it = levels.emplace(row.get_y(), row.get_ur_y()).first;
+    it->second = std::max(it->second, row.get_ur_y());
+  }
+  for (const auto& instance : database.get_instance_list()) {
+    if (!instance.get_placed() || instance.is_delete_instance()) {
+      continue;
+    }
+    if (instance.get_macro()) {
+      _macro_halos.push_back(instance.get_placement_halo_rect());
+      continue;
+    }
+    const auto& rect = instance.get_bounding_rect();
+    auto it = levels.upper_bound(rect.get_ll_y());
+    if (it != levels.begin()) {
+      --it;
+    }
+    for (; it != levels.end() && it->first < rect.get_ur_y(); ++it) {
+      if (rect.get_ll_y() < it->second) {
+        occupy(model, it->first, rect.get_ll_x(), rect.get_ur_x());
+      }
+    }
+  }
+}
+
 int32_t PhyPlacer::buildPPRegionList(PPModel& pp_model)
 {
-  std::vector<Row>& row_list = FPDM.getDatabase().get_row_list();
-  int32_t row_idx = -1;
-  int32_t previous_y_coord = INT32_MIN;
-  for (Row& row : row_list) {
-    if (row.get_y() != previous_y_coord) {
-      row_idx++;
-      previous_y_coord = row.get_y();
+  Database& database = FPDM.getDatabase();
+  for (Row& row : database.get_row_list()) {
+    const int32_t height = database.get_site_map().at(row.get_site_name()).get_height();
+    if (height <= 0) {
+      FPLOG.error(Loc::current(), "Invalid site height on row '", row.get_name(), "'.");
     }
+    const int32_t row_idx = (static_cast<int64_t>(row.get_y()) - database.get_core().get_ll_y()) / height;
     buildPPRegionInRow(pp_model, row, row_idx);
     pp_model.set_top_y_coord(std::max(pp_model.get_top_y_coord(), row.get_y()));
     pp_model.set_bottom_y_coord(std::min(pp_model.get_bottom_y_coord(), row.get_y()));
@@ -239,9 +272,7 @@ std::vector<std::pair<int32_t, int32_t>> PhyPlacer::getMacroBlockageIntervalList
   Site& site = database.get_site_map()[row.get_site_name()];
   std::vector<std::pair<int32_t, int32_t>> macro_blockage_interval_list;
   int32_t rail_margin = getPdnRailMargin();
-  for (int32_t instance_idx : _placed_macro_idx_list) {
-    Instance& instance = database.get_instance_list()[instance_idx];
-    PlanarRect& placement_halo_rect = instance.get_placement_halo_rect();
+  for (const auto& placement_halo_rect : _macro_halos) {
     if (row.get_ur_y() + rail_margin <= placement_halo_rect.get_ll_y() || placement_halo_rect.get_ur_y() <= row.get_ll_y() - rail_margin) {
       continue;
     }
@@ -284,46 +315,43 @@ void PhyPlacer::addPPRegion(PPModel& pp_model, Row& row, int32_t row_idx, int32_
 
 void PhyPlacer::buildPPBoundaryRegionList(PPModel& pp_model)
 {
-  std::map<int32_t, std::vector<PPRegion*>> rows;
+  std::map<int64_t, std::vector<PPRegion*>> rows;
   for (auto& region : pp_model.get_pp_region_list()) {
     rows[region.get_y_coord()].push_back(&region);
   }
   for (auto& [y_coord, regions] : rows) {
-    std::sort(regions.begin(), regions.end(), [](const PPRegion* first, const PPRegion* second) {
-      return first->get_start_coord() < second->get_start_coord();
-    });
+    std::sort(regions.begin(), regions.end(),
+              [](const PPRegion* first, const PPRegion* second) { return first->get_start_coord() < second->get_start_coord(); });
+  }
+  for (auto& [y_coord, regions] : rows) {
     const int32_t site_height = regions.front()->get_site_height();
-    if (site_height > 0) {
-      if (rows.find(y_coord - site_height) == rows.end()) {
-        for (PPRegion* region : regions) {
-          addPPBoundaryRegion(pp_model, *region, region->get_start_coord(), region->get_end_coord(), PPBoundaryType::kBottom);
-        }
-      }
-      if (rows.find(y_coord + site_height) == rows.end()) {
-        for (PPRegion* region : regions) {
-          addPPBoundaryRegion(pp_model, *region, region->get_start_coord(), region->get_end_coord(), PPBoundaryType::kTop);
-        }
-      }
+    if (site_height <= 0) {
+      continue;
     }
-    for (size_t index = 0; index + 1 < regions.size(); ++index) {
-      const int32_t gap_start = regions[index]->get_end_coord();
-      const int32_t gap_end = regions[index + 1]->get_start_coord();
-      if (gap_start >= gap_end) {
-        continue;
-      }
-      const int32_t site_height = regions[index]->get_site_height();
-      for (int32_t offset : {-site_height, site_height}) {
-        auto adjacent_iter = rows.find(y_coord + offset);
-        if (adjacent_iter == rows.end()) {
-          continue;
-        }
-        const PPBoundaryType boundary_type = offset > 0 ? PPBoundaryType::kBottom : PPBoundaryType::kTop;
-        for (PPRegion* adjacent : adjacent_iter->second) {
-          const int32_t start_coord = std::max(gap_start, adjacent->get_start_coord());
-          const int32_t end_coord = std::min(gap_end, adjacent->get_end_coord());
-          if (start_coord < end_coord) {
-            addPPBoundaryRegion(pp_model, *adjacent, start_coord, end_coord, boundary_type);
+    for (const auto& [offset, boundary_type] : {std::pair{-site_height, PPBoundaryType::kBottom}, std::pair{site_height, PPBoundaryType::kTop}}) {
+      auto adjacent_iter = rows.find(y_coord + offset);
+      for (PPRegion* region : regions) {
+        int32_t cursor = region->get_start_coord();
+        const int32_t region_end = region->get_end_coord();
+        if (adjacent_iter != rows.end()) {
+          for (const PPRegion* adjacent : adjacent_iter->second) {
+            if (adjacent->get_end_coord() <= cursor) {
+              continue;
+            }
+            if (adjacent->get_start_coord() >= region_end) {
+              break;
+            }
+            if (adjacent->get_start_coord() > cursor) {
+              addPPBoundaryRegion(pp_model, *region, cursor, std::min(region_end, adjacent->get_start_coord()), boundary_type);
+            }
+            cursor = std::max(cursor, adjacent->get_end_coord());
+            if (cursor >= region_end) {
+              break;
+            }
           }
+        }
+        if (cursor < region_end) {
+          addPPBoundaryRegion(pp_model, *region, cursor, region_end, boundary_type);
         }
       }
     }
@@ -487,7 +515,12 @@ void PhyPlacer::addPhyCell(PPModel& pp_model, PPRegion& pp_region, std::string i
 {
   Database& database = FPDM.getDatabase();
   CellMaster& cell_master = database.get_cell_master_map()[cell_master_name];
-  if (!isPhyCellOnSite(pp_region, cell_master, x_coord)) {
+  const int32_t cell_width = getCellMasterWidthByOrient(cell_master, pp_region.get_orient());
+  const int32_t site = pp_region.get_site_width();
+  if (cell_width <= 0 || site <= 0 || pp_region.get_site_height() <= 0 || x_coord < pp_region.get_start_coord()
+      || int64_t{x_coord} + cell_width > pp_region.get_end_coord() || (int64_t{x_coord} - pp_region.get_site_origin_x()) % site != 0
+      || cell_width % site != 0 || cell_master.get_height() != pp_region.get_site_height()
+      || int64_t{pp_region.get_y_coord()} + pp_region.get_site_height() > INT32_MAX) {
     FPLOG.error(Loc::current(), "Physical cell '", cell_master_name, "' does not fit its row/site interval.");
   }
   auto orient = pp_region.get_orient();
@@ -505,15 +538,25 @@ void PhyPlacer::addPhyCell(PPModel& pp_model, PPRegion& pp_region, std::string i
   if (!legal_orient) {
     FPLOG.error(Loc::current(), "Physical-cell orientation is not permitted by LEF SYMMETRY for '", cell_master_name, "', role '", role, "'.");
   }
-  if (!isCellAvailable(pp_model, x_coord, x_coord + cell_master.get_width(), pp_region.get_y_coord())) {
+  if (!isCellAvailable(pp_model, x_coord, x_coord + cell_width, pp_region.get_y_coord())) {
     FPLOG.error(Loc::current(), "Overlapping physical cell '", instance_name, "'.");
   }
-  int32_t cell_width = getCellMasterWidthByOrient(cell_master, pp_region.get_orient());
+  const int32_t y = pp_region.get_y_coord();
+  const int32_t height = cell_master.get_height();
+  auto& indices = database.get_instance_name_to_idx_map();
+  if (indices.contains(instance_name)) {
+    const auto base = instance_name;
+    int32_t suffix = 0;
+    do {
+      instance_name = base + "_" + std::to_string(++suffix);
+    } while (indices.contains(instance_name));
+  }
   Instance instance;
   instance.set_name(instance_name);
   instance.set_master_name(cell_master_name);
   instance.set_orient(orient);
-  instance.set_coord(x_coord, pp_region.get_y_coord());
+  instance.set_coord(x_coord, y);
+  instance.set_bounding_rect(x_coord, y, x_coord + cell_width, y + height);
   instance.set_width(cell_master.get_width());
   instance.set_height(cell_master.get_height());
   instance.set_fixed(true);
@@ -521,30 +564,9 @@ void PhyPlacer::addPhyCell(PPModel& pp_model, PPRegion& pp_region, std::string i
   instance.set_new_instance(true);
   int32_t instance_idx = static_cast<int32_t>(database.get_instance_list().size());
   database.get_instance_list().push_back(instance);
-  database.get_instance_name_to_idx_map()[instance_name] = instance_idx;
+  indices[instance_name] = instance_idx;
 
-  PPRegion occupied_region;
-  occupied_region.set_start_coord(x_coord);
-  occupied_region.set_end_coord(x_coord + cell_width);
-  occupied_region.set_site_origin_x(pp_region.get_site_origin_x());
-  occupied_region.set_site_width(pp_region.get_site_width());
-  occupied_region.set_site_height(pp_region.get_site_height());
-  occupied_region.set_y_coord(pp_region.get_y_coord());
-  occupied_region.set_orient(pp_region.get_orient());
-  size_t occupied_region_idx = pp_model.get_occupied_region_list().size();
-  pp_model.get_occupied_region_list().push_back(occupied_region);
-  _occupied_region_indices[occupied_region.get_y_coord()].push_back(occupied_region_idx);
-}
-
-bool PhyPlacer::isPhyCellOnSite(PPRegion& pp_region, CellMaster& cell_master, int32_t x_coord)
-{
-  int32_t cell_width = getCellMasterWidthByOrient(cell_master, pp_region.get_orient());
-  if (cell_width <= 0 || pp_region.get_site_width() <= 0 || pp_region.get_site_height() <= 0 || x_coord < pp_region.get_start_coord()
-      || pp_region.get_end_coord() < x_coord + cell_width || (x_coord - pp_region.get_site_origin_x()) % pp_region.get_site_width() != 0
-      || cell_width % pp_region.get_site_width() != 0 || cell_master.get_height() != pp_region.get_site_height()) {
-    return false;
-  }
-  return true;
+  occupy(pp_model, y, x_coord, x_coord + cell_width);
 }
 
 void PhyPlacer::insertWellTap(PPModel& pp_model, int32_t tap_distance, int32_t& tapcell_idx)
@@ -578,12 +600,11 @@ void PhyPlacer::insertWellTapInRegion(PPModel& pp_model, PPRegion& pp_region, in
   const int32_t row_ll_y = pp_region.get_y_coord();
   const int32_t row_ur_y = row_ll_y + pp_region.get_site_height();
   auto near_macro_edge = [&](int32_t x_coord, int32_t cell_width) {
-    for (int32_t macro_idx : _placed_macro_idx_list) {
-      const PlanarRect& halo = database.get_instance_list()[macro_idx].get_placement_halo_rect();
+    for (const auto& halo : _macro_halos) {
       if (halo.get_ur_y() <= row_ll_y || row_ur_y <= halo.get_ll_y()) {
         continue;
       }
-      for (int32_t edge : {halo.get_ll_x(), halo.get_ur_x()}) {
+      for (int64_t edge : {halo.get_ll_x(), halo.get_ur_x()}) {
         if (x_coord < edge + boundary_guard && edge - boundary_guard < x_coord + cell_width) {
           return true;
         }
@@ -596,7 +617,7 @@ void PhyPlacer::insertWellTapInRegion(PPModel& pp_model, PPRegion& pp_region, in
       if (std::abs(boundary.get_y_coord() - row_ll_y) > pp_region.get_site_height()) {
         continue;
       }
-      for (int32_t edge : {boundary.get_start_coord(), boundary.get_end_coord()}) {
+      for (int64_t edge : {boundary.get_start_coord(), boundary.get_end_coord()}) {
         if (x_coord < edge + boundary_guard && edge - boundary_guard < x_coord + cell_width) {
           return true;
         }
@@ -604,22 +625,50 @@ void PhyPlacer::insertWellTapInRegion(PPModel& pp_model, PPRegion& pp_region, in
     }
     return false;
   };
-  int32_t x_coord = pp_region.get_site_origin_x() + tap_offset;
+  int32_t placed_count = 0;
+  int64_t x_coord = static_cast<int64_t>(pp_region.get_site_origin_x()) + tap_offset;
   while (x_coord < pp_region.get_start_coord()) {
     x_coord += tap_distance;
   }
   while (x_coord + tapcell_width <= pp_region.get_end_coord()) {
-    int32_t search_end_coord = std::min(pp_region.get_end_coord(), x_coord + tap_distance);
+    int32_t search_end_coord = std::min<int64_t>(pp_region.get_end_coord(), x_coord + tap_distance);
     int32_t available_x_coord = getAvailableCellCoord(pp_model, pp_region, x_coord, search_end_coord, tapcell_master);
     if (available_x_coord >= 0) {
-      const bool inside_endcap_guard = available_x_coord < pp_region.get_start_coord() + boundary_guard
-                                       || pp_region.get_end_coord() - boundary_guard < available_x_coord + tapcell_width;
-      if (!inside_endcap_guard && !near_macro_edge(available_x_coord, tapcell_width)
-          && !near_boundary_edge(available_x_coord, tapcell_width)) {
+      const bool inside_endcap_guard
+          = available_x_coord < pp_region.get_start_coord() + boundary_guard || pp_region.get_end_coord() - boundary_guard < available_x_coord + tapcell_width;
+      if (!inside_endcap_guard && !near_macro_edge(available_x_coord, tapcell_width) && !near_boundary_edge(available_x_coord, tapcell_width)) {
         addPhyCell(pp_model, pp_region, "WELLTAP_" + std::to_string(tapcell_idx++), config.tapcell_name, available_x_coord);
+        ++placed_count;
       }
     }
     x_coord += tap_distance;
+  }
+  if (placed_count == 0 && config.left_endcap_name != config.tapcell_name && config.right_endcap_name != config.tapcell_name) {
+    const int32_t interior_start = pp_region.get_start_coord() + boundary_guard;
+    const int32_t interior_end = pp_region.get_end_coord() - boundary_guard;
+    const int32_t site_width = pp_region.get_site_width();
+    if (site_width > 0 && interior_end - interior_start >= tapcell_width && tapcell_width % site_width == 0
+        && tapcell_master.get_height() == pp_region.get_site_height()) {
+      const int32_t center_x
+          = pp_region.get_site_origin_x()
+            + FPUTIL.alignDown(interior_start + (interior_end - interior_start - tapcell_width) / 2 - pp_region.get_site_origin_x(), site_width);
+      int32_t best_x = -1;
+      int32_t best_dist = INT32_MAX;
+      int32_t first_site = pp_region.get_site_origin_x() + FPUTIL.alignUp(interior_start - pp_region.get_site_origin_x(), site_width);
+      for (int32_t candidate_x = first_site; int64_t{candidate_x} + tapcell_width <= interior_end; candidate_x += site_width) {
+        if (!near_macro_edge(candidate_x, tapcell_width) && !near_boundary_edge(candidate_x, tapcell_width)
+            && isCellAvailable(pp_model, candidate_x, candidate_x + tapcell_width, pp_region.get_y_coord())) {
+          const int32_t dist = std::abs(candidate_x - center_x);
+          if (dist < best_dist) {
+            best_dist = dist;
+            best_x = candidate_x;
+          }
+        }
+      }
+      if (best_x >= 0) {
+        addPhyCell(pp_model, pp_region, "WELLTAP_" + std::to_string(tapcell_idx++), config.tapcell_name, best_x);
+      }
+    }
   }
 }
 
@@ -632,7 +681,7 @@ int32_t PhyPlacer::getAvailableCellCoord(PPModel& pp_model, PPRegion& pp_region,
   }
   int32_t relative_start_coord = start_coord - pp_region.get_site_origin_x();
   int32_t x_coord = pp_region.get_site_origin_x() + FPUTIL.alignUp(relative_start_coord, site_width);
-  for (; x_coord + cell_width <= end_coord; x_coord += site_width) {
+  for (; int64_t{x_coord} + cell_width <= end_coord; x_coord += site_width) {
     if (isCellAvailable(pp_model, x_coord, x_coord + cell_width, pp_region.get_y_coord())) {
       return x_coord;
     }
@@ -659,22 +708,64 @@ bool PhyPlacer::isCellAvailable(PPModel& pp_model, int32_t start_coord, int32_t 
 
 void PhyPlacer::insertBoundaryTap(PPModel& pp_model, int32_t boundary_tap_rule, int32_t& boundary_tap_idx)
 {
+  auto find_rightmost_available = [&](PPRegion& region, int32_t start_coord, int32_t max_left_coord, CellMaster& cell_master) -> int32_t {
+    const int32_t site_width = region.get_site_width();
+    const int32_t cell_width = getCellMasterWidthByOrient(cell_master, region.get_orient());
+    if (site_width <= 0 || cell_width <= 0 || cell_width % site_width != 0 || cell_master.get_height() != region.get_site_height()) {
+      return -1;
+    }
+    const int32_t high = std::min(max_left_coord, region.get_end_coord() - cell_width);
+    if (high < start_coord) {
+      return -1;
+    }
+    int32_t x_coord = region.get_site_origin_x() + FPUTIL.alignDown(high - region.get_site_origin_x(), site_width);
+    for (; x_coord >= start_coord; x_coord -= site_width) {
+      if (isCellAvailable(pp_model, x_coord, x_coord + cell_width, region.get_y_coord())) {
+        return x_coord;
+      }
+    }
+    return -1;
+  };
+
   for (PPRegion& boundary_region : pp_model.get_boundary_region_list()) {
     std::vector<std::string>& boundary_tap_name_list = getBoundaryTapNameList(boundary_region.get_boundary_type());
-    int32_t x_coord = boundary_region.get_start_coord();
-    while (x_coord < boundary_region.get_end_coord()) {
-      int32_t search_end_coord = std::min(boundary_region.get_end_coord(), x_coord + boundary_tap_rule);
+    const int32_t region_start = boundary_region.get_start_coord();
+    const int32_t region_end = boundary_region.get_end_coord();
+    int32_t covered_until = region_start;
+    bool placed_any = false;
+    while (covered_until < region_end) {
+      bool placed = false;
       for (std::string& boundary_tap_name : boundary_tap_name_list) {
         CellMaster& boundary_tap_master = FPDM.getDatabase().get_cell_master_map()[boundary_tap_name];
-        int32_t available_x_coord = getAvailableCellCoord(pp_model, boundary_region, x_coord, search_end_coord, boundary_tap_master);
+        const int32_t cell_width = getCellMasterWidthByOrient(boundary_tap_master, boundary_region.get_orient());
+        int32_t max_left = std::min<int64_t>(region_end, static_cast<int64_t>(covered_until) + boundary_tap_rule);
+        if (!placed_any && region_end - region_start <= 2LL * boundary_tap_rule + cell_width) {
+          max_left = std::min(max_left, std::max(region_start, region_start + (region_end - region_start - cell_width) / 2));
+        }
+        // The right cap may occupy the entire uncovered tail. A tap just before it can still extend coverage.
+        const int32_t low = std::max<int64_t>(region_start, static_cast<int64_t>(covered_until) - boundary_tap_rule);
+        int32_t available_x_coord = find_rightmost_available(boundary_region, low, max_left, boundary_tap_master);
         if (available_x_coord < 0) {
+          available_x_coord = getAvailableCellCoord(pp_model, boundary_region, covered_until, region_end, boundary_tap_master);
+        }
+        const int64_t next = static_cast<int64_t>(available_x_coord) + cell_width + boundary_tap_rule;
+        if (available_x_coord < 0 || next <= covered_until) {
           continue;
+        }
+        if (available_x_coord > static_cast<int64_t>(covered_until) + boundary_tap_rule) {
+          FPLOG.warn(Loc::current(), "Boundary tap coverage gap at x=", covered_until, ", y=", boundary_region.get_y_coord(), ".");
         }
         addPhyCell(pp_model, boundary_region, "BNDRY_CAP_TAP_" + std::to_string(boundary_tap_idx++), boundary_tap_name, available_x_coord,
                    boundary_region.get_boundary_type() == PPBoundaryType::kTop ? "top" : "bottom");
+        covered_until = std::min<int64_t>(next, region_end);
+        placed_any = true;
+        placed = true;
         break;
       }
-      x_coord += 2 * boundary_tap_rule;
+      if (!placed) {
+        FPLOG.warn(Loc::current(), "No legal boundary tap for interval [", covered_until, ",", region_end, ") at y=", boundary_region.get_y_coord(), ".");
+        break;
+      }
     }
   }
 }
