@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include "adapters/common/NativeStageMutex.h"
-#include "adapters/common/ParallelLibertyLoader.h"
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <unordered_set>
@@ -11,11 +10,29 @@
 #include "STAInterface.hpp"
 #include "SpefParser.hh"
 #include "TimingColumns.h"
+#include "adapters/common/NativeStageMutex.h"
+#include "adapters/common/ParallelLibertyLoader.h"
 #include "adapters/ista/STAInterfaceEccdb.h"
 #include "geometry/PhysicalDesignService.h"
 #include "session/ChipSession.h"
 
 namespace eccdb {
+
+namespace {
+
+bool hasPropagatedClock(const ista::Database& timing)
+{
+  const auto& sdc = timing.sdc();
+  if (std::ranges::any_of(sdc.get_clock_map(), [](const auto& entry) { return entry.second.get_is_propagated(); }))
+    return true;
+  for (const auto& [pin, constraints] : sdc.clockPinConstraints()) {
+    if (std::ranges::any_of(constraints, [](const auto& entry) { return entry.second.propagated.value_or(false); }))
+      return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 struct PlaceSession::LibertyInputs
 {
@@ -112,10 +129,11 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
   const auto snapshot = _options.timing_model_only ? STAI.exportTimingModel() : STAI.exportTimingData();
   auto next = std::make_shared<PlaceTable>();
   next->scalars["timing_preparation_mode"] = _options.timing_model_only ? "model_only" : "complete";
-  buildBaseTiming(*next, *geometry, PhysicalDesignService(_db->context()), snapshot, _options.signal_rc_layer);
+  buildBaseTiming(*next, *geometry, PhysicalDesignService(_db->context()), snapshot, _options);
   buildHoldColumns(*next, *geometry, snapshot);
   buildSparseColumns(*next, *geometry, snapshot);
   auto& timing = STADM.getDatabase();
+  next->scalars["has_propagated_clock"] = static_cast<int32_t>(hasPropagatedClock(timing));
   _liberty->network.emplace(std::move(timing.network()));
   _liberty->linked_liberty.emplace(std::move(timing.liberty()));
   _liberty->parasitics.emplace(std::move(timing.parasitics()));

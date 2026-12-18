@@ -71,7 +71,7 @@ def test_place_session_node_pin_order(lefs, tmp_path):
     db = eccdb.Database.open_lef_def(lefs, design)
     native = eccdb.PlaceSession(db, {}).physical_table()
     carrier = eccdb.PlaceSession(
-        db, {"node_pins_in_connectivity_order": True}
+        db, {"rebuild_timing_carrier": True}
     ).physical_table()
     assert native.pin_names == carrier.pin_names
     assert list(native.flat_net2pin_map) == list(carrier.flat_net2pin_map)

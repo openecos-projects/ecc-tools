@@ -189,7 +189,7 @@ TEST_F(PlaceSessionTest, NodePinOrderDoesNotRenumberPinsAcrossRebuilds)
   connectivity.connect(netlist.findInstanceTerm(driver, "A"), input);
 
   // The master declares A before Y, but the signal net exported Y first.
-  PlaceSession carrier(db, {.node_pins_in_connectivity_order = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
   const auto table = carrier.physicalTable();
   const auto native = session->physicalTable();
   EXPECT_EQ(column<int32_t>(native, "flat_node2pin_map"), (std::vector<int32_t>{2, 0, 1, 3}));
@@ -207,6 +207,82 @@ TEST_F(PlaceSessionTest, NodePinOrderDoesNotRenumberPinsAcrossRebuilds)
   EXPECT_EQ(column<int32_t>(session->physicalTable(), "flat_node2pin_map"), (std::vector<int32_t>{1, 0, 2}));
   EXPECT_EQ(column<int32_t>(rebuilt, "flat_node2pin_map"), (std::vector<int32_t>{0, 1, 2}));
   EXPECT_EQ(column<int32_t>(rebuilt, "flat_node2pin_start_map"), (std::vector<int32_t>{0, 2, 2, 2, 3}));
+}
+
+TEST_F(PlaceSessionTest, TimingCarrierReordersSignalPinsOnlyAfterSuccessfulSizing)
+{
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  const auto& netlist = db->design().netlistStorage();
+  const auto pin = netlist.findInstanceTerm(driver, "Y");
+  const auto initial = carrier.physicalTable();
+  ASSERT_EQ(initial->strings.at("pin_names"), (std::vector<std::string>{"driver:Y", "sink:A"}));
+  const std::array nodes{0, 1};
+  const std::array<std::string, 2> rejected{"BUF2", "INCOMPATIBLE"};
+  EXPECT_THROW(carrier.applySizing(nodes, rejected), std::invalid_argument);
+  EXPECT_EQ(netlist.instanceTerms(signal).front(), pin);
+
+  const std::array<int32_t, 1> changed{0};
+  const std::array<std::string, 1> masters{"BUF2"};
+  EXPECT_EQ(carrier.applySizing(changed, masters), 1);
+  EXPECT_EQ(netlist.instanceTerms(signal).front(), pin);
+  EXPECT_EQ(session->physicalTable()->strings.at("pin_names"), initial->strings.at("pin_names"));
+  EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
+  const auto updated = carrier.physicalTable();
+  EXPECT_EQ(updated->strings.at("pin_names"), (std::vector<std::string>{"sink:A", "driver:Y"}));
+  EXPECT_EQ(column<int32_t>(updated, "flat_net2pin_map"), (std::vector<int32_t>{1, 0}));
+  EXPECT_EQ(initial->strings.at("pin_names").front(), "driver:Y");
+}
+
+TEST_F(PlaceSessionTest, CarrierSizingPreservesSeparateSpecialNetConnections)
+{
+  auto connectivity = ConnectivityService(db->context());
+  const auto supply = connectivity.createNet({.name = "VDD", .use = DesignSignalUse::kPower}, true);
+  const auto& netlist = db->design().netlistStorage();
+  const auto pin = netlist.findInstanceTerm(driver, "A");
+  connectivity.connect(pin, supply);
+  ASSERT_FALSE(netlist.instanceTerm(pin).net);
+  ASSERT_EQ(netlist.instanceTerm(pin).special_net, supply);
+
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  const std::array<int32_t, 1> nodes{0};
+  const std::array<std::string, 1> masters{"BUF2"};
+  ASSERT_EQ(carrier.applySizing(nodes, masters), 1);
+  EXPECT_EQ(netlist.instanceTerm(pin).special_net, supply);
+  EXPECT_EQ(carrier.physicalTable()->strings.at("pin_names"), (std::vector<std::string>{"sink:A", "driver:Y"}));
+}
+
+TEST_F(PlaceSessionTest, RebuiltCarrierKeepsHighFanoutOrderPrivateAcrossRepeatedSwaps)
+{
+  const auto& netlist = db->design().netlistStorage();
+  InstanceService instances(db->context());
+  ConnectivityService connectivity(db->context());
+  for (int i = 0; i < 64; ++i) {
+    auto leaf = instances.create({.name = "leaf" + std::to_string(i), .master = small});
+    connectivity.connect(netlist.findInstanceTerm(leaf, "A"), signal);
+  }
+  // Two pins of one cell share the same net. Preserve the old terminal order
+  // of both pins while leaving the other 65 connections in place.
+  connectivity.connect(netlist.findInstanceTerm(sink, "Y"), signal);
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  const auto initial = carrier.physicalTable();
+  const auto& names = initial->strings.at("node_names");
+  const auto find_node = [&](const auto& name) { return static_cast<int32_t>(std::ranges::find(names, name) - names.begin()); };
+  const std::array nodes{find_node("sink"), find_node("leaf0")};
+  const std::array<std::string, 2> changed{"BUF2", "BUF2"};
+  ASSERT_EQ(carrier.applySizing(nodes, changed), nodes.size());
+  auto expected = initial->strings.at("pin_names");
+  for (const auto* name : {"sink:A", "sink:Y", "leaf0:A"}) {
+    ASSERT_EQ(std::erase(expected, name), 1u);
+    expected.emplace_back(name);
+  }
+  EXPECT_EQ(carrier.physicalTable()->strings.at("pin_names"), expected);
+  const std::array<int32_t, 1> undo_node{nodes.front()};
+  const std::array<std::string, 1> undo_master{"BUF1"};
+  ASSERT_EQ(carrier.applySizing(undo_node, undo_master), 1);
+  std::rotate(expected.end() - 3, expected.end() - 1, expected.end());
+  EXPECT_EQ(carrier.physicalTable()->strings.at("pin_names"), expected);
+  EXPECT_EQ(session->physicalTable()->strings.at("pin_names"), initial->strings.at("pin_names"));
+  EXPECT_EQ(netlist.instanceTerms(signal).size(), 67u);
 }
 
 TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
@@ -274,6 +350,25 @@ void writeBufferLibrary(BufferLibrary& scratch, std::string_view extra_cells = {
   }
 }
 
+TEST_F(PlaceSessionTest, TimingSnapshotReportsPropagatedClocks)
+{
+  BufferLibrary scratch;
+  ASSERT_NO_FATAL_FAILURE(writeBufferLibrary(scratch, ""));
+  const auto sdc = scratch.path / "clock.sdc";
+  ConnectivityService connectivity(db->context());
+  const auto net = connectivity.createNet({.name = "clk", .use = DesignSignalUse::kClock});
+  const auto clk = connectivity.createBlockTerm({.name = "clk", .direction = DesignBlockTermDirection::kInput});
+  connectivity.connect(clk, net);
+  connectivity.connect(db->design().netlistStorage().findInstanceTerm(driver, "A"), net);
+  for (const auto* command : {"", "set_propagated_clock [get_clocks master]", "set_propagated_clock [get_ports clk]"}) {
+    std::ofstream(sdc) << "create_clock -name master -period 10 [get_ports clk]\n" << command << "\n";
+    PlaceSession place(
+        db, {.liberty_paths = {(scratch.path / "buffers.lib").string()}, .sdc_path = sdc.string(), .work_dir = scratch.path.string()});
+    const auto timing = place.refreshTiming("full_rebuild");
+    EXPECT_EQ(std::get<int32_t>(timing->scalars.at("has_propagated_clock")), *command != '\0') << command;
+  }
+}
+
 TEST_F(PlaceSessionTest, EndpointLoadsUseSdcPortsWithoutDoubleCountingLibertyPins)
 {
   BufferLibrary scratch;
@@ -314,33 +409,39 @@ TEST_F(PlaceSessionTest, EndpointLoadsUseSdcPortsWithoutDoubleCountingLibertyPin
   const auto physical = place.physicalTable();
   const auto timing = place.refreshTiming("full_rebuild");
   const auto& endpoints = column<int32_t>(timing, "end_points");
-  const auto& loads = column<float>(timing, "outcaps");
-  const auto& max_rise = column<float>(timing, "out_rcaps");
-  const auto& max_fall = column<float>(timing, "out_fcaps");
-  const auto& min_rise = column<float>(timing, "min_outcaps_rise");
-  const auto& min_fall = column<float>(timing, "min_outcaps_fall");
+  const auto& loads = column<double>(timing, "outcaps");
+  const auto& max_rise = column<double>(timing, "out_rcaps");
+  const auto& max_fall = column<double>(timing, "out_fcaps");
+  const auto& min_rise = column<double>(timing, "min_outcaps_rise");
+  const auto& min_fall = column<double>(timing, "min_outcaps_fall");
   ASSERT_EQ(loads.size(), endpoints.size());
   ASSERT_EQ(max_rise.size(), endpoints.size());
   ASSERT_EQ(max_fall.size(), endpoints.size());
   ASSERT_EQ(min_rise.size(), endpoints.size());
   ASSERT_EQ(min_fall.size(), endpoints.size());
-  using EndpointLoads = std::map<std::string, std::array<float, 5>>;
+  using EndpointLoads = std::map<std::string, std::array<double, 5>>;
   EndpointLoads by_name;
   for (std::size_t i = 0; i < endpoints.size(); ++i) {
     const auto& name = physical->strings.at("pin_names").at(endpoints[i]);
     const std::array caps{loads[i], max_rise[i], max_fall[i], min_rise[i], min_fall[i]};
     ASSERT_TRUE(by_name.emplace(name, caps).second);
   }
-  const EndpointLoads expected{{"OUT", {0.2f, 0.15f, 0.2f, 0.1f, 0.1f}},
-                               {"BIDIR", {0.25f, 0.25f, 0.25f, 0.05f, 0.05f}},
+  const EndpointLoads expected{{"OUT", {0.2, 0.15, 0.2, 0.1, 0.1}},
+                               {"BIDIR", {0.25, 0.25, 0.25, 0.05, 0.05}},
                                {"UNLOADED", {}},
                                {"load:A", {}}};
-  EXPECT_EQ(by_name, expected);
+  ASSERT_EQ(by_name.size(), expected.size());
+  for (const auto& [name, caps] : expected) {
+    SCOPED_TRACE(name);
+    ASSERT_TRUE(by_name.contains(name));
+    for (std::size_t i = 0; i < caps.size(); ++i)
+      EXPECT_DOUBLE_EQ(by_name.at(name)[i], caps[i]);
+  }
   const auto& cells = timing->strings.at("flat_libcell_names");
   const auto cell = std::ranges::find(cells, "LOAD");
   ASSERT_NE(cell, cells.end());
   const auto index = column<int32_t>(timing, "cell_id_2_libpin_id_start").at(cell - cells.begin());
-  EXPECT_FLOAT_EQ(column<float>(timing, "flat_lib_pin_cap").at(index), 0.05f);
+  EXPECT_DOUBLE_EQ(column<double>(timing, "flat_lib_pin_cap").at(index), 0.05);
 }
 
 TEST_F(PlaceSessionTest, SignalRcUsesRoutingFloorAndSupportsLayerOverride)

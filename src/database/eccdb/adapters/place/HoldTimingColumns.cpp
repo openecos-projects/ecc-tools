@@ -31,8 +31,8 @@ void buildHoldColumns(PlaceTable& table, const PlaceTable& geometry, const ista:
   auto& min_inftrans = table.column<float>("min_inftrans");
   auto& min_inrdelays = table.column<float>("min_inrdelays");
   auto& min_inrtrans = table.column<float>("min_inrtrans");
-  auto& min_outcaps_fall = table.column<float>("min_outcaps_fall");
-  auto& min_outcaps_rise = table.column<float>("min_outcaps_rise");
+  auto& min_outcaps_fall = table.column<double>("min_outcaps_fall");
+  auto& min_outcaps_rise = table.column<double>("min_outcaps_rise");
   auto& startpoints_min_valid = table.column<int32_t>("startpoints_min_valid", {2});
   // Hold has an independent payload contract.  Sparse setup export may use
   // TimingData schema v3, but that must not silently change the min consumer

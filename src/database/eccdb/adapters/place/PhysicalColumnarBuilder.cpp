@@ -297,7 +297,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
       pin_names.push_back(std::move(name));
       pin_direct.push_back(orients[node]);
       pin_node.push_back(node);
-      if (!_options.node_pins_in_connectivity_order)
+      if (!_options.rebuild_timing_carrier)
         terminal_ordinals.push_back(ordinal);
       pin_net.push_back(net_names.size());
       offset_x.push_back(offset.x);
@@ -305,24 +305,38 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
       movable_pins += node < movable;
       return index;
     };
+    auto pins = netlist.instanceTerms(id);
+    std::vector<DesignInstanceTermId> ordered;
+    if (const auto found = _carrier_pin_order.find(id.packed()); found != _carrier_pin_order.end()) {
+      const auto& order = found->second;
+      ordered.assign(pins.begin(), pins.end());
+      // Newly inserted buffer pins follow the pre-existing pins in connection order.
+      std::ranges::stable_sort(ordered, {}, [&](auto pin) {
+        const auto it = order.rank.find(pin.packed());
+        return it == order.rank.end() ? order.next : it->second;
+      });
+      pins = ordered;
+    }
+    for (const auto pin : pins) {
+      const auto& term = physical.instanceTerm(pin);
+      const auto& inst = physical.instance(term.instance);
+      const auto& master_term = physical.masterTerm(term.master_term);
+      const auto anchor = anchors.get(term.master_term);
+      Point point{-1 - inst.origin.x, -1 - inst.origin.y};
+      if (anchor && inst.placement_status == DesignPlacementStatus::kUnplaced) {
+        point = *anchor;
+      } else if (anchor) {
+        const auto& master = physical.master(inst.master);
+        point = placeMasterPoint(*anchor, {}, inst.orientation, master.width, master.height);
+      }
+      const auto node = instance_nodes.at(term.instance.packed());
+      const auto index = addPin(node, inst.name + ":" + master_term.name, point, term.term_ordinal);
+      if (driver < 0
+          && (master_term.direction == LibraryMasterTermDirection::kOutput
+              || master_term.direction == LibraryMasterTermDirection::kOutputTriState))
+        driver = index;
+    }
     physical.forEachNetPin(id, {
-                                   .instance_pin =
-                                       [&](auto, const auto& term, const auto& inst, const auto& master_term) {
-                                         const auto anchor = anchors.get(term.master_term);
-                                         Point point{-1 - inst.origin.x, -1 - inst.origin.y};
-                                         if (anchor && inst.placement_status == DesignPlacementStatus::kUnplaced) {
-                                           point = *anchor;
-                                         } else if (anchor) {
-                                           const auto& master = physical.master(inst.master);
-                                           point = placeMasterPoint(*anchor, {}, inst.orientation, master.width, master.height);
-                                         }
-                                         const auto node = instance_nodes.at(term.instance.packed());
-                                         const auto index = addPin(node, inst.name + ":" + master_term.name, point, term.term_ordinal);
-                                         if (driver < 0
-                                             && (master_term.direction == LibraryMasterTermDirection::kOutput
-                                                 || master_term.direction == LibraryMasterTermDirection::kOutputTriState))
-                                           driver = index;
-                                       },
                                    .io_pin =
                                        [&](auto pin, const auto& term) {
                                          const auto index = addPin(io_nodes.at(pin.packed()), term.name, {}, 0);

@@ -142,6 +142,42 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
   std::ranges::sort(changed_nets, {}, [](auto id) { return id.packed(); });
   changed_nets.erase(std::unique(changed_nets.begin(), changed_nets.end()), changed_nets.end());
 
+  // Stage the view change before touching the database. Preserve the old
+  // master order even if the replacement declares its terminals differently.
+  decltype(_carrier_pin_order) next_order;
+  if (_options.rebuild_timing_carrier) {
+    const auto& netlist = _db->design().netlistStorage();
+    for (const auto net : changed_nets) {
+      if (netlist.isSpecialNet(net))
+        continue;
+      const auto previous = _carrier_pin_order.find(net.packed());
+      auto& order = next_order[net.packed()];
+      const auto pins = netlist.instanceTerms(net);
+      order.rank.reserve(pins.size());
+      if (previous != _carrier_pin_order.end())
+        order.next = previous->second.next;
+      for (const auto pin : pins) {
+        if (previous != _carrier_pin_order.end()) {
+          const auto& ranks = previous->second.rank;
+          if (const auto it = ranks.find(pin.packed()); it != ranks.end()) {
+            order.rank.emplace(pin.packed(), it->second);
+            continue;
+          }
+        }
+        order.rank.emplace(pin.packed(), order.next++);
+      }
+    }
+    for (const auto instance : changed_instances) {
+      for (const auto pin : netlist.instanceTerms(instance)) {
+        const auto net = netlist.instanceTerm(pin).net;
+        if (!net)
+          continue;
+        auto& order = next_order.at(net.packed());
+        order.rank.at(pin.packed()) = order.next++;
+      }
+    }
+  }
+
   if (_sizing_revision != revision) {
     _sizing_instances.clear();
     _sizing_base_revision = revision;
@@ -165,6 +201,10 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
       throw;
     }
   }
+  // Transferring the staged map nodes needs no allocation after commit.
+  for (const auto& [net, order] : next_order)
+    _carrier_pin_order.erase(net);
+  _carrier_pin_order.merge(next_order);
   using D = DatabaseChangeDomain;
   context.notifyAfter({.domains = D::kInstances | D::kGeometry | D::kPinAccess, .instances = changed_instances, .nets = changed_nets});
   _sizing_revision = context.revision();

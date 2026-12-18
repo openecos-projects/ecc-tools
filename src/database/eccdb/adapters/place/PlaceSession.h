@@ -7,6 +7,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <variant>
 #include <vector>
@@ -27,7 +28,7 @@ struct PlaceOptions
   bool timing_model_only = false;
   // Rebuilt timing carriers group pins in connectivity order. Native placement
   // visits each instance in LEF terminal order. Neither changes pin IDs.
-  bool node_pins_in_connectivity_order = false;
+  bool rebuild_timing_carrier = false;
   int grid_x = 512;
   int grid_y = 512;
   int threads = 1;
@@ -120,6 +121,15 @@ class PlaceSession final : private DatabaseObserver
   uint64_t _sizing_base_revision = 0;
   uint64_t _sizing_revision = 0;
   std::vector<DesignInstanceId> _sizing_instances;
+
+  // Pin identities are stable across a master swap. Only this session's
+  // timing carrier treats the replacement terminals as newly connected.
+  struct NetPinOrder
+  {
+    std::unordered_map<uint64_t, std::size_t> rank;
+    std::size_t next = 0;
+  };
+  std::map<uint64_t, NetPinOrder> _carrier_pin_order;
 };
 
 }  // namespace eccdb

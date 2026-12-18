@@ -38,8 +38,8 @@ void appendQualification(std::vector<int32_t>& valid, std::vector<int32_t>& reas
   appendTimingRow(reasons, qualification.reason[0], qualification.reason[1]);
 }
 
-void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical,
-                         const TimingData& snapshot, std::string_view signal_rc_layer)
+void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical, const TimingData& snapshot,
+                         const PlaceOptions& options)
 {
   const auto& pin_names = geometry.strings.at("pin_names");
   const auto& node_names = geometry.strings.at("node_names");
@@ -91,16 +91,17 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   auto& endpoints_timing_check_max_valid = table.column<int32_t>("endpoints_timing_check_max_valid", {2});
   auto& flat_inst_arcs_by_level = table.column<int32_t>("flat_inst_arcs_by_level", {8});
   auto& flat_inst_arcs_by_level_start = table.column<int32_t>("flat_inst_arcs_by_level_start");
-  auto& flat_lib_pin_cap = table.column<float>("flat_lib_pin_cap");
-  auto& flat_lib_pin_cap_limit = table.column<float>("flat_lib_pin_cap_limit");
-  auto& flat_lib_pin_fcap = table.column<float>("flat_lib_pin_fcap");
-  auto& flat_lib_pin_min_fcap = table.column<float>("flat_lib_pin_min_fcap");
-  auto& flat_lib_pin_min_rcap = table.column<float>("flat_lib_pin_min_rcap");
+  // Repair planning consumes Liberty precision before placement casts to its tensor dtype.
+  auto& flat_lib_pin_cap = table.column<double>("flat_lib_pin_cap");
+  auto& flat_lib_pin_cap_limit = table.column<double>("flat_lib_pin_cap_limit");
+  auto& flat_lib_pin_fcap = table.column<double>("flat_lib_pin_fcap");
+  auto& flat_lib_pin_min_fcap = table.column<double>("flat_lib_pin_min_fcap");
+  auto& flat_lib_pin_min_rcap = table.column<double>("flat_lib_pin_min_rcap");
   auto& flat_lib_pin_names = table.strings["flat_lib_pin_names"];
   auto& flat_lib_pin_offset_x = table.column<float>("flat_lib_pin_offset_x");
   auto& flat_lib_pin_offset_y = table.column<float>("flat_lib_pin_offset_y");
-  auto& flat_lib_pin_rcap = table.column<float>("flat_lib_pin_rcap");
-  auto& flat_lib_pin_slew_limit = table.column<float>("flat_lib_pin_slew_limit");
+  auto& flat_lib_pin_rcap = table.column<double>("flat_lib_pin_rcap");
+  auto& flat_lib_pin_slew_limit = table.column<double>("flat_lib_pin_slew_limit");
   auto& flat_libarc_check_types = table.column<int32_t>("flat_libarc_check_types");
   auto& flat_libarc_info_indices = table.column<int32_t>("flat_libarc_info_indices", {4});
   auto& flat_libarc_is_latch_data = table.column<int32_t>("flat_libarc_is_latch_data");
@@ -132,9 +133,9 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   auto& net2driver_pin_map = table.column<int32_t>("net2driver_pin_map");
   auto& net_flat_arcs = table.column<int32_t>("net_flat_arcs", {2});
   auto& net_flat_arcs_start = table.column<int32_t>("net_flat_arcs_start");
-  auto& outcaps = table.column<float>("outcaps");
-  auto& out_rcaps = table.column<float>("out_rcaps");
-  auto& out_fcaps = table.column<float>("out_fcaps");
+  auto& outcaps = table.column<double>("outcaps");
+  auto& out_rcaps = table.column<double>("out_rcaps");
+  auto& out_fcaps = table.column<double>("out_fcaps");
   auto& pin_2_libpin_offset = table.column<int32_t>("pin_2_libpin_offset");
   auto& pin_pred_arc_id = table.column<int32_t>("pin_pred_arc_id");
   auto& pin_pred_pin = table.column<int32_t>("pin_pred_pin");
@@ -163,7 +164,7 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   // Match the signal routing floor used by placement. M1 is usually reserved for rails.
   std::string rc_source = "fallback constants (LEF routing RC unavailable)";
   physical.forEachRoutingLayer([&](auto, auto, uint32_t level, const TechLayerInfo& info, const TechRoutingLayer& layer) {
-    if (signal_rc_layer.empty() ? level > 2 : info.name != signal_rc_layer)
+    if (options.signal_rc_layer.empty() ? level > 2 : info.name != options.signal_rc_layer)
       return;
     const double width = static_cast<double>(layer.width) / physical.databaseUnitsPerMicron();
     if (width <= 0 || layer.capacitance < 0 || layer.resistance <= 0)
@@ -501,10 +502,16 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   net2driver_pin_map.reserve(net_rows.size());
   for (std::size_t net_id = 0; net_id < net_rows.size(); ++net_id) {
     int32_t driver = -1;
-    if (!net_rows[net_id].empty())
-      driver = net_rows[net_id].front().first;
+    auto& rows = net_rows[net_id];
+    if (!rows.empty())
+      driver = rows.front().first;
+    // Keep multi-driver priority intact. A rebuilt single-driver carrier
+    // enumerates sinks by physical pin ID, independent of STA traversal.
+    if (options.rebuild_timing_carrier && rows.size() > 1
+        && std::ranges::all_of(rows, [driver](const auto& row) { return row.first == driver; }))
+      std::ranges::sort(rows, {}, &std::pair<int32_t, int32_t>::second);
     net2driver_pin_map.push_back(driver);
-    for (const auto& [source, sink] : net_rows[net_id]) {
+    for (const auto& [source, sink] : rows) {
       appendTimingRow(net_flat_arcs, source, sink);
       ++net_arc_count;
     }
@@ -672,10 +679,10 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
 
 }  // namespace
 
-void buildBaseTiming(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical,
-                     const ista::TimingData& snapshot, std::string_view signal_rc_layer)
+void buildBaseTiming(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical, const ista::TimingData& snapshot,
+                     const PlaceOptions& options)
 {
-  buildBaseTimingImpl(table, geometry, physical, snapshot, signal_rc_layer);
+  buildBaseTimingImpl(table, geometry, physical, snapshot, options);
 }
 
 }  // namespace eccdb
