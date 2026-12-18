@@ -19,6 +19,14 @@ class TclRemoveClockUncertainty : public SdcTclCmd
   unsigned exec() override;
 };
 
+class TclRemoveMaxArea : public SdcTclCmd
+{
+ public:
+  TclRemoveMaxArea(const char* cmd_name, ClientData client_data);
+  unsigned check() override { return 1; }
+  unsigned exec() override;
+};
+
 class TclRemovePropagatedClock : public SdcTclCmd
 {
  public:

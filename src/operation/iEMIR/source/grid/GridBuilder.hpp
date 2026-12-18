@@ -70,6 +70,24 @@ class WireSpatialIndex
   std::unique_ptr<Impl> _impl;
 };
 
+// Pure-STL per-layer 64-bit 2D BVH index over via landing metal enclosures.
+class ViaSpatialIndex
+{
+ public:
+  explicit ViaSpatialIndex(const std::vector<PhysicalVia>& vias);
+  ~ViaSpatialIndex();
+
+  ViaSpatialIndex(const ViaSpatialIndex&) = delete;
+  ViaSpatialIndex& operator=(const ViaSpatialIndex&) = delete;
+
+  void queryBox(int32_t layer_id, int64_t min_x, int64_t min_y, int64_t max_x, int64_t max_y,
+                std::vector<std::size_t>& out_indices) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> _impl;
+};
+
 std::size_t getOrCreateNode(NetGrid& net_grid, NetBuildScratch& scratch, int32_t layer_id, Point pt, bool is_source);
 void appendSegmentNode(NetBuildScratch& scratch, std::size_t segment_idx, std::size_t node_id);
 void markSourceNodeId(NetGrid& net_grid, NetBuildScratch& scratch, std::size_t node_id);
@@ -78,6 +96,7 @@ bool isPointOnWireSegment(const WireSegment& segment, Point pt);
 bool wireIntersectionPoint(const WireSegment& first, const WireSegment& second, Point& out);
 bool projectPointToWireSegment(const WireSegment& segment, Point pt, Point& out);
 bool pinWireConnectionPoint(const WireSegment& segment, const PinShape& pin, Point& out);
+bool pinViaLandingOverlaps(const PhysicalVia& via, int32_t layer_id, const PinShape& pin);
 void addWireEndpointAndIntersectionNodes(const PhysicalNet& phys_net, const WireSpatialIndex& index, NetGrid& net_grid,
                                          NetBuildScratch& scratch);
 
@@ -86,8 +105,8 @@ void attachViaNodes(const PhysicalNet& phys_net, const WireSpatialIndex& index, 
 void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex& index,
                              const std::vector<PowerSource>& sources, NetGrid& net_grid, NetBuildScratch& scratch,
                              std::vector<SourceContactRecord>& records);
-void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& index, NetGrid& net_grid,
-                    NetBuildScratch& scratch);
+void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& wire_index, const ViaSpatialIndex& via_index,
+                    NetGrid& net_grid, NetBuildScratch& scratch);
 
 }  // namespace detail
 }  // namespace iemir

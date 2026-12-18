@@ -86,6 +86,14 @@ class TclSetLoad : public SdcTclCmd
   bool acceptsPortView() override { return hasOnlyPortObjects("objects"); }
 };
 
+class TclSetMaxArea : public SdcTclCmd
+{
+ public:
+  TclSetMaxArea(const char* cmd_name, ClientData client_data);
+  unsigned check() override { return 1; }
+  unsigned exec() override;
+};
+
 class TclSetMaxFanout : public SdcTclCmd
 {
  public:

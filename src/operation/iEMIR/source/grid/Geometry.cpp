@@ -48,6 +48,20 @@ Box64 conservativeSegmentBox(const WireSegment& seg)
   return Box64{x0 - hw, y0 - hw, x1 + hw, y1 + hw};
 }
 
+Box64 viaLandingBox(Point location, const Rect& rel_box)
+{
+  const int64_t rel_lo_x = std::min(rel_box.low_x, rel_box.high_x);
+  const int64_t rel_hi_x = std::max(rel_box.low_x, rel_box.high_x);
+  const int64_t rel_lo_y = std::min(rel_box.low_y, rel_box.high_y);
+  const int64_t rel_hi_y = std::max(rel_box.low_y, rel_box.high_y);
+  return Box64{
+      static_cast<int64_t>(location.x) + rel_lo_x,
+      static_cast<int64_t>(location.y) + rel_lo_y,
+      static_cast<int64_t>(location.x) + rel_hi_x,
+      static_cast<int64_t>(location.y) + rel_hi_y,
+  };
+}
+
 struct BvhNode
 {
   Box64 bounds;
@@ -221,6 +235,52 @@ void WireSpatialIndex::queryLayerNamePoint(const std::string& layer_name, Point 
   std::sort(out_indices.begin(), out_indices.end());
 }
 
+struct ViaSpatialIndex::Impl
+{
+  std::unordered_map<int32_t, LayerBvh> by_layer_id;
+};
+
+ViaSpatialIndex::ViaSpatialIndex(const std::vector<PhysicalVia>& vias) : _impl(std::make_unique<Impl>())
+{
+  auto addLanding = [&](int32_t layer_id, std::size_t via_idx, const Box64& box) {
+    const int64_t cx = box.min_x + box.max_x;
+    const int64_t cy = box.min_y + box.max_y;
+    _impl->by_layer_id[layer_id].items.push_back(LayerBvh::Item{via_idx, box, cx, cy});
+  };
+  auto indexSide = [&](int32_t layer_id, std::size_t via_idx, const PhysicalVia& via, const std::vector<Rect>& boxes) {
+    if (!boxes.empty()) {
+      for (const Rect& rel_box : boxes) {
+        addLanding(layer_id, via_idx, viaLandingBox(via.location, rel_box));
+      }
+    } else if (!via.has_explicit_landing_geometry) {
+      addLanding(layer_id, via_idx, viaLandingBox(via.location, Rect{}));
+    }
+  };
+  for (std::size_t i = 0; i < vias.size(); ++i) {
+    const auto& via = vias[i];
+    indexSide(via.bottom_layer_id, i, via, via.bottom_boxes);
+    indexSide(via.top_layer_id, i, via, via.top_boxes);
+  }
+  for (auto& [layer_id, bvh] : _impl->by_layer_id) {
+    bvh.build();
+  }
+}
+
+ViaSpatialIndex::~ViaSpatialIndex() = default;
+
+void ViaSpatialIndex::queryBox(int32_t layer_id, int64_t min_x, int64_t min_y, int64_t max_x, int64_t max_y,
+                               std::vector<std::size_t>& out_indices) const
+{
+  out_indices.clear();
+  const auto it = _impl->by_layer_id.find(layer_id);
+  if (it == _impl->by_layer_id.end()) {
+    return;
+  }
+  it->second.query(min_x, min_y, max_x, max_y, out_indices);
+  std::sort(out_indices.begin(), out_indices.end());
+  out_indices.erase(std::unique(out_indices.begin(), out_indices.end()), out_indices.end());
+}
+
 bool isPointOnWireSegment(const WireSegment& segment, Point pt)
 {
   const int64_t half_width = segment.width / 2;
@@ -320,6 +380,33 @@ bool pinWireConnectionPoint(const WireSegment& segment, const PinShape& pin, Poi
     out = {segment.start.x, std::clamp(pin.center.y, overlap_low_y, overlap_high_y)};
   }
   return true;
+}
+
+bool pinViaLandingOverlaps(const PhysicalVia& via, int32_t layer_id, const PinShape& pin)
+{
+  auto matchesSide = [&](const std::vector<Rect>& boxes) {
+    if (!boxes.empty()) {
+      for (const Rect& rel_box : boxes) {
+        const Box64 box = viaLandingBox(via.location, rel_box);
+        if (box.overlaps(pin.box.low_x, pin.box.low_y, pin.box.high_x, pin.box.high_y)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (via.has_explicit_landing_geometry) {
+      return false;
+    }
+    const Box64 box = viaLandingBox(via.location, Rect{});
+    return box.overlaps(pin.box.low_x, pin.box.low_y, pin.box.high_x, pin.box.high_y);
+  };
+  if (via.bottom_layer_id == layer_id && matchesSide(via.bottom_boxes)) {
+    return true;
+  }
+  if (via.top_layer_id == layer_id && matchesSide(via.top_boxes)) {
+    return true;
+  }
+  return false;
 }
 
 void addWireEndpointAndIntersectionNodes(const PhysicalNet& phys_net, const WireSpatialIndex& index, NetGrid& net_grid,

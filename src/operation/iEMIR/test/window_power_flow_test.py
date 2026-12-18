@@ -211,7 +211,9 @@ def main():
         with (root / "windows/emir_reporter/ir_windows.tsv").open() as stream:
             rows = list(csv.DictReader(stream, delimiter="\t"))
         assert len(rows) == 6, rows
-        assert math.isclose(max(float(r["max_drop_v"]) for r in rows), 0.024, abs_tol=1e-12)
+        # VP has two disjoint M1 shapes ([1,4] center 2.5 and [6,8] center 7.0),
+        # so exact per-rect extraction yields 24.5 mV on VDD (19.0 mV on VSS).
+        assert math.isclose(max(float(r["max_drop_v"]) for r in rows), 0.0245, abs_tol=1e-12), rows
         assert "IR window 2 [20, 30)" in (root / "windows/emir_reporter/ir.rpt").read_text()
         for net in ("VDD", "VSS"):
             by_net = [r for r in rows if r["net"] == net]

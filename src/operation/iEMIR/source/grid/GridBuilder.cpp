@@ -221,12 +221,13 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
     net_grid.net_type = phys_net.type;
 
     const detail::WireSpatialIndex wire_index(phys_net.wires);
+    const detail::ViaSpatialIndex via_index(phys_net.vias);
     detail::NetBuildScratch scratch(phys_net.wires.size());
 
     detail::addWireEndpointAndIntersectionNodes(phys_net, wire_index, net_grid, scratch);
     detail::attachViaNodes(phys_net, wire_index, net_grid, scratch);
     detail::attachConfiguredSources(phys_net, wire_index, sources, net_grid, scratch, grid.source_contacts);
-    detail::attachPinNodes(phys_net, wire_index, net_grid, scratch);
+    detail::attachPinNodes(phys_net, wire_index, via_index, net_grid, scratch);
     buildWireEdges(phys_net, technology, temperature_c, net_grid, scratch);
     buildViaEdges(phys_net, technology, net_grid, scratch);
     verifyConnectivity(net_grid);

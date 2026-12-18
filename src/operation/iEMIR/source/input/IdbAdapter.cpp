@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "IdbAdapter.hpp"
 
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -29,26 +30,55 @@ void rememberLayer(Design& design, int32_t id, const std::string& name)
   }
 }
 
+bool isDeviceLayer(const idb::IdbLayer* layer)
+{
+  if (layer == nullptr) {
+    return false;
+  }
+  const auto type = layer->get_type();
+  return type == idb::IdbLayerType::kLayerMasterslice || type == idb::IdbLayerType::kLayerImplant;
+}
+
+int32_t safeRelativeOffset(int32_t coord, int32_t origin)
+{
+  const int64_t diff = static_cast<int64_t>(coord) - static_cast<int64_t>(origin);
+  if (diff < std::numeric_limits<int32_t>::min() || diff > std::numeric_limits<int32_t>::max()) {
+    throw std::runtime_error("Via relative geometry offset exceeds 32-bit DBU range");
+  }
+  return static_cast<int32_t>(diff);
+}
+
+int32_t safeMidpoint(int32_t lo, int32_t hi)
+{
+  return static_cast<int32_t>((static_cast<int64_t>(lo) + static_cast<int64_t>(hi)) / 2);
+}
+
 void wrapWireSegment(Design& design, PhysicalNet& net, idb::IdbSpecialWireSegment* segment)
 {
   auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
   if (layer == nullptr) {
     throw std::runtime_error("Power wire segment has an invalid routing layer on net " + net.name);
   }
-  auto* first = segment->get_point_start();
-  auto* second = segment->get_point_second();
-  if (first == nullptr || second == nullptr) {
+  const auto& points = segment->get_point_list();
+  if (points.size() < 2) {
     throw std::runtime_error("Power wire segment has missing coordinates on net " + net.name);
   }
-  WireSegment wire;
-  wire.layer_id = layer->get_id();
-  wire.layer_name = layer->get_name();
-  wire.start = {first->get_x(), first->get_y()};
-  wire.end = {second->get_x(), second->get_y()};
-  wire.width = segment->get_route_width();
-  wire.em_checkable = true;
-  rememberLayer(design, wire.layer_id, wire.layer_name);
-  net.wires.push_back(std::move(wire));
+  rememberLayer(design, layer->get_id(), layer->get_name());
+  for (std::size_t i = 1; i < points.size(); ++i) {
+    auto* first = points[i - 1];
+    auto* second = points[i];
+    if (first == nullptr || second == nullptr) {
+      throw std::runtime_error("Power wire segment has missing coordinates on net " + net.name);
+    }
+    WireSegment wire;
+    wire.layer_id = layer->get_id();
+    wire.layer_name = layer->get_name();
+    wire.start = {first->get_x(), first->get_y()};
+    wire.end = {second->get_x(), second->get_y()};
+    wire.width = segment->get_route_width();
+    wire.em_checkable = true;
+    net.wires.push_back(std::move(wire));
+  }
 }
 
 void wrapVia(Design& design, PhysicalNet& net, idb::IdbVia* idb_via)
@@ -89,11 +119,34 @@ void wrapVia(Design& design, PhysicalNet& net, idb::IdbVia* idb_via)
 
   idb::IdbRect cut_bbox = idb_via->get_cut_bounding_box();
   via.cut_box = {
-      cut_bbox.get_low_x() - coordinate->get_x(),
-      cut_bbox.get_low_y() - coordinate->get_y(),
-      cut_bbox.get_high_x() - coordinate->get_x(),
-      cut_bbox.get_high_y() - coordinate->get_y(),
+      safeRelativeOffset(cut_bbox.get_low_x(), coordinate->get_x()),
+      safeRelativeOffset(cut_bbox.get_low_y(), coordinate->get_y()),
+      safeRelativeOffset(cut_bbox.get_high_x(), coordinate->get_x()),
+      safeRelativeOffset(cut_bbox.get_high_y(), coordinate->get_y()),
   };
+  via.has_explicit_landing_geometry = true;
+  for (idb::IdbRect* rect : bottom_shape.get_rect_list()) {
+    if (rect == nullptr) {
+      continue;
+    }
+    via.bottom_boxes.push_back({
+        safeRelativeOffset(rect->get_low_x(), coordinate->get_x()),
+        safeRelativeOffset(rect->get_low_y(), coordinate->get_y()),
+        safeRelativeOffset(rect->get_high_x(), coordinate->get_x()),
+        safeRelativeOffset(rect->get_high_y(), coordinate->get_y()),
+    });
+  }
+  for (idb::IdbRect* rect : top_shape.get_rect_list()) {
+    if (rect == nullptr) {
+      continue;
+    }
+    via.top_boxes.push_back({
+        safeRelativeOffset(rect->get_low_x(), coordinate->get_x()),
+        safeRelativeOffset(rect->get_low_y(), coordinate->get_y()),
+        safeRelativeOffset(rect->get_high_x(), coordinate->get_x()),
+        safeRelativeOffset(rect->get_high_y(), coordinate->get_y()),
+    });
+  }
 
   rememberLayer(design, via.bottom_layer_id, via.bottom_layer_name);
   rememberLayer(design, via.top_layer_id, via.top_layer_name);
@@ -103,25 +156,52 @@ void wrapVia(Design& design, PhysicalNet& net, idb::IdbVia* idb_via)
 void wrapPin(Design& design, PhysicalNet& net, idb::IdbPin* idb_pin, bool is_source)
 {
   const bool is_io = idb_pin->is_io_pin();
-  if (!is_io) {
-    net.pin_has_geometry[{idb_pin->get_instance()->get_id(), idb_pin->get_pin_name()}] = !idb_pin->get_port_box_list().empty();
-  }
+  // Only genuinely device-layer / geometry-free pins may inherit another same-net
+  // pin's contacts via connectDeviceLayerPins(). Any routing, cut, pin-via, or
+  // unresolved physical geometry sets has_non_device_geometry = true so strict
+  // supply validation cannot be bypassed.
+  bool has_non_device_geometry = !idb_pin->get_via_list().empty();
   for (idb::IdbLayerShape* shape : idb_pin->get_port_box_list()) {
-    if (shape == nullptr || shape->get_layer() == nullptr) {
+    if (shape == nullptr) {
+      has_non_device_geometry = true;
       continue;
     }
-    idb::IdbRect bbox = shape->get_bounding_box();
-    PinShape pin;
-    if (!is_io) {
-      pin.instance_id = idb_pin->get_instance()->get_id();
+    idb::IdbLayer* layer = shape->get_layer();
+    if (layer == nullptr) {
+      has_non_device_geometry = true;
+      continue;
     }
-    pin.pin_name = idb_pin->get_pin_name();
-    pin.layer_id = shape->get_layer()->get_id();
-    pin.center = {(bbox.get_low_x() + bbox.get_high_x()) / 2, (bbox.get_low_y() + bbox.get_high_y()) / 2};
-    pin.box = {bbox.get_low_x(), bbox.get_low_y(), bbox.get_high_x(), bbox.get_high_y()};
-    pin.is_source = is_source;
-    rememberLayer(design, pin.layer_id, shape->get_layer()->get_name());
-    net.pin_shapes.push_back(std::move(pin));
+    if (isDeviceLayer(layer)) {
+      continue;
+    }
+    has_non_device_geometry = true;
+    if (!layer->is_routing()) {
+      continue;
+    }
+    const auto& rects = shape->get_rect_list();
+    if (rects.empty()) {
+      continue;
+    }
+    const int32_t layer_id = layer->get_id();
+    rememberLayer(design, layer_id, layer->get_name());
+    for (idb::IdbRect* rect : rects) {
+      if (rect == nullptr) {
+        continue;
+      }
+      PinShape pin;
+      if (!is_io) {
+        pin.instance_id = idb_pin->get_instance()->get_id();
+      }
+      pin.pin_name = idb_pin->get_pin_name();
+      pin.layer_id = layer_id;
+      pin.center = {safeMidpoint(rect->get_low_x(), rect->get_high_x()), safeMidpoint(rect->get_low_y(), rect->get_high_y())};
+      pin.box = {rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()};
+      pin.is_source = is_source;
+      net.pin_shapes.push_back(std::move(pin));
+    }
+  }
+  if (!is_io) {
+    net.pin_has_geometry[{idb_pin->get_instance()->get_id(), idb_pin->get_pin_name()}] = has_non_device_geometry;
   }
 }
 
@@ -144,7 +224,7 @@ Design extractDesignFromIdb(bool include_top_def_sources)
 
   if (auto* layers = idb_layout->get_layers()) {
     for (auto* layer : layers->get_layers()) {
-      if (layer != nullptr) {
+      if (layer != nullptr && layer->is_routing()) {
         rememberLayer(design, layer->get_id(), layer->get_name());
       }
     }
@@ -176,7 +256,14 @@ Design extractDesignFromIdb(bool include_top_def_sources)
         if (segment->get_point_num() >= 2) {
           wrapWireSegment(design, net, segment);
         }
-        if (segment->is_via()) {
+        const auto vias = segment->get_via_list();
+        if (!vias.empty()) {
+          for (idb::IdbVia* via : vias) {
+            if (via != nullptr) {
+              wrapVia(design, net, via);
+            }
+          }
+        } else if (segment->is_via() && segment->get_via() != nullptr) {
           wrapVia(design, net, segment->get_via());
         }
       }

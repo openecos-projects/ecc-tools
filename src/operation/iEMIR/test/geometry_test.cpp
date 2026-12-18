@@ -164,6 +164,14 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
           pin_nodes.insert(id);
         }
       }
+      if (pin_nodes.empty()) {
+        for (const auto& via : phys_net.vias) {
+          if (detail::pinViaLandingOverlaps(via, pin.layer_id, pin)) {
+            const std::size_t id = getNode(pin.layer_id, via.location, pin.is_source);
+            pin_nodes.insert(id);
+          }
+        }
+      }
       for (std::size_t id : pin_nodes) {
         if (pin.is_source) {
           addUnique(net_grid.source_node_ids, id);
@@ -522,6 +530,148 @@ void checkBoundedTopKReports(const std::filesystem::path& workdir)
   require(sum_text.find("2998,2998,0,0,0,") != std::string::npos, "EM summary must count all untruncated edges");
 }
 
+void checkMacroViaOnlyPinContact()
+{
+  Technology tech;
+  for (const char* name : {"MET4", "MET5"}) {
+    MetalRule m;
+    m.name = name;
+    m.resistance_per_square = 0.1;
+    m.has_em_rule = true;
+    m.em_limit_ma_per_um = 1.0;
+    tech.addMetalRule(m);
+  }
+  ViaRule v4;
+  v4.name = "VIA4";
+  v4.resistance_per_cut = 1.0;
+  v4.has_em_rule = true;
+  v4.em_limit_ma = 1.0;
+  tech.addViaRule(v4);
+
+  Design design;
+  design.name = "macro_via_only";
+  design.micron_dbu = 1000;
+  design.layer_names = {{4, "MET4"}, {5, "MET5"}};
+  design.instance_id_to_name[5458] = "u_fb.u_macro";
+  design.instance_name_to_id["u_fb.u_macro"] = 5458;
+
+  // Macro exposes MET4 pin fingers; PDN delivers MET5 stripes with VIA4 drops directly onto MET4 pins (no MET4 wires).
+  auto makeRail = [&](const std::string& name, NetType type, int32_t stripe_y, int32_t finger1_x, int32_t finger2_x) {
+    PhysicalNet net;
+    net.name = name;
+    net.type = type;
+    net.wires.push_back(WireSegment{5, "MET5", {0, stripe_y}, {20000, stripe_y}, 1000, true});
+    // Two VIA4 drops landing directly inside the two MET4 pin fingers.
+    net.vias.push_back(PhysicalVia{"V4_0", "MET4", "MET5", "VIA4", 4, 5, {finger1_x, stripe_y}, 2, 0.02, {},
+                                   {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
+    net.vias.push_back(PhysicalVia{"V4_1", "MET4", "MET5", "VIA4", 4, 5, {finger2_x, stripe_y}, 2, 0.02, {},
+                                   {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
+    // Via in the gap between finger1 and finger2: must NOT attach to the pin.
+    net.vias.push_back(PhysicalVia{"V4_GAP", "MET4", "MET5", "VIA4", 4, 5, {(finger1_x + finger2_x) / 2, stripe_y}, 1, 0.01, {},
+                                   {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
+    // Via whose bottom enclosure touches finger2's right edge even though its center is 30 DBU outside.
+    net.vias.push_back(PhysicalVia{"V4_EDGE", "MET4", "MET5", "VIA4", 4, 5, {finger2_x + 230, stripe_y}, 2, 0.02, {},
+                                   {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
+    // Multi-rect via whose two bottom metal rectangles straddle finger1 without touching it.
+    net.vias.push_back(PhysicalVia{"V4_MULTI_GAP", "MET4", "MET5", "VIA4", 4, 5, {finger1_x + 40, stripe_y}, 2, 0.02, {},
+                                   {{-300, -50, -250, 50}, {250, -50, 300, 50}}, {{-50, -50, 50, 50}}, true});
+    // Explicit-geometry via with empty bottom metal shapes must not create a point contact at origin.
+    net.vias.push_back(PhysicalVia{"V4_EMPTY_BOT", "MET4", "MET5", "VIA4", 4, 5, {finger1_x + 50, stripe_y}, 2, 0.02, {},
+                                   {}, {{-50, -50, 50, 50}}, true});
+
+    net.pin_has_geometry[{5458, name}] = true;
+    net.pin_shapes.push_back(PinShape{5458, name, 4, {finger1_x, 5000}, {finger1_x - 200, 0, finger1_x + 200, 10000}, false});
+    net.pin_shapes.push_back(PinShape{5458, name, 4, {finger2_x, 5000}, {finger2_x - 200, 0, finger2_x + 200, 10000}, false});
+    return net;
+  };
+  design.nets.push_back(makeRail("VDD", NetType::kPower, 3000, 2000, 8000));
+  design.nets.push_back(makeRail("VSS", NetType::kGround, 7000, 3000, 9000));
+
+  const std::vector<PowerSource> sources = {
+      {"S_VDD", {0, 3000}, "MET5", "VDD"},
+      {"S_VSS", {0, 7000}, "MET5", "VSS"},
+  };
+
+  const PowerGrid grid = buildPowerGrid(design, tech, sources, 25.0);
+  const PowerGrid oracle = buildPowerGridBruteForceOracle(design, tech, sources, 25.0);
+  assertGridsIdentical(grid, oracle, "macro_via_only");
+
+  const NetGrid* vdd = grid.findNet("VDD");
+  const NetGrid* vss = grid.findNet("VSS");
+  require(vdd != nullptr && vss != nullptr, "macro_via_only nets missing");
+  // Exactly 3 vias contact VDD (V4_0, V4_1, V4_EDGE); V4_GAP is excluded.
+  require(vdd->instance_pin_nodes.at({5458, "VDD"}).size() == 3U, "expected 3 VDD via contacts (gap via excluded)");
+  require(vss->instance_pin_nodes.at({5458, "VSS"}).size() == 3U, "expected 3 VSS via contacts (gap via excluded)");
+
+  FrameLoads loads;
+  loads.instances[5458] = std::vector<SupplyLoad>{{"VDD", "VSS", 1.2, 0.006}};
+  const SupplyCoverage cov = computeSupplyCoverage(design, grid, loads, false);
+  require(cov.supplies_without_both_contacts == 0U && cov.gaps.empty(), "strict supply coverage must pass for via-only macro pins");
+
+  PreparedIR prepared = prepareIR(grid, SolverConfig{});
+  const Snapshot snap = solveIRSnapshot(design, grid, prepared, loads, false);
+  const EMResult em = evaluateEM(design, grid, tech, snap, 100.0);
+  require(snap.nets.size() == 2U && snap.nets[0].max_drop_v > 0.0, "via-only macro IR solve failed");
+  require(em.nets.size() == 2U && em.summary.evaluated > 0U, "via-only macro EM evaluation failed");
+  // Each of V4_0, V4_1, V4_EDGE carries exactly 0.006 / 3 = 0.002 A; V4_GAP, V4_MULTI_GAP, V4_EMPTY_BOT carry 0 A.
+  std::set<std::string> conducting_vias;
+  for (std::size_t ei = 0; ei < vdd->edges.size(); ++ei) {
+    if (vdd->edges[ei].kind == EdgeKind::kVia && em.nets[0].edges[ei].current_a > 1e-9) {
+      require(std::abs(em.nets[0].edges[ei].current_a - 0.002) < 1e-9, "unexpected VIA4 current share on macro pin");
+      conducting_vias.insert(vdd->edges[ei].via.via_name);
+    }
+  }
+  require(conducting_vias == std::set<std::string>({"V4_0", "V4_1", "V4_EDGE"}),
+          "conducting via set mismatch (gap/multi-gap/empty-bottom vias must not conduct)");
+
+  // On a wire-connected pin (e.g. standard cell M1 rail), a nearby/dangling via
+  // inside the pin rectangle must not inject current or distort IR drop.
+  {
+    Design rail_design;
+    rail_design.name = "wire_first_no_via_skew";
+    rail_design.micron_dbu = 1000;
+    rail_design.layer_names = {{1, "MET4"}, {2, "MET5"}};
+    PhysicalNet rnet;
+    rnet.name = "VDD";
+    rnet.type = NetType::kPower;
+    rnet.wires.push_back(WireSegment{1, "MET4", {0, 0}, {10000, 0}, 200, true});
+    rnet.vias.push_back(PhysicalVia{"V_DANGLING", "MET4", "MET5", "VIA4", 1, 2, {2000, 0}, 1, 0.01, {},
+                                    {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
+    rnet.pin_has_geometry[{1, "VDD"}] = true;
+    rnet.pin_shapes.push_back(PinShape{1, "VDD", 1, {5000, 0}, {0, -100, 10000, 100}, false});
+    rail_design.nets.push_back(std::move(rnet));
+    const PowerGrid rgrid = buildPowerGrid(rail_design, tech, {{"S0", {0, 0}, "MET4", "VDD"}}, 25.0);
+    const auto& contacts = rgrid.nets[0].instance_pin_nodes.at({1, "VDD"});
+    require(contacts.size() == 1U && rgrid.nets[0].nodes[contacts[0]].location == Point{5000, 0},
+            "wire-connected pin must not double-attach overlapping dangling via");
+    FrameLoads rloads;
+    rloads.instances[1] = GenericLoad{1.0, 0.002};
+    PreparedIR rprep = prepareIR(rgrid, SolverConfig{});
+    const Snapshot rsnap = solveIRSnapshot(rail_design, rgrid, rprep, rloads, false);
+    // R = 0.1 * (5000 / 200) = 2.5 ohm; drop = 2.5 * 0.002 = 5.0 mV (must NOT drop to 3.5 mV).
+    require(std::abs(rsnap.nets[0].max_drop_v - 0.005) < 1e-12, "dangling via distorted wire-connected pin IR drop");
+  }
+
+  // Also verify top-layer via landing (e.g., MET5 pin contacted from MET4 below) and source pin via contact.
+  Design top_design;
+  top_design.name = "via_top_and_source";
+  top_design.micron_dbu = 1000;
+  top_design.layer_names = {{4, "MET4"}, {5, "MET5"}};
+  PhysicalNet tnet;
+  tnet.name = "VDD";
+  tnet.type = NetType::kPower;
+  tnet.wires.push_back(WireSegment{4, "MET4", {0, 0}, {4000, 0}, 500, true});
+  tnet.vias.push_back(PhysicalVia{"V_SRC", "MET4", "MET5", "VIA4", 4, 5, {0, 0}, 2, 0.02, {}});
+  tnet.vias.push_back(PhysicalVia{"V_LOAD", "MET4", "MET5", "VIA4", 4, 5, {4000, 0}, 2, 0.02, {}});
+  tnet.pin_shapes.push_back(PinShape{0, "PVDD", 5, {0, 0}, {-100, -100, 100, 100}, true});
+  tnet.pin_has_geometry[{1, "VDD"}] = true;
+  tnet.pin_shapes.push_back(PinShape{1, "VDD", 5, {4000, 0}, {3900, -100, 4100, 100}, false});
+  top_design.nets.push_back(std::move(tnet));
+  const PowerGrid top_grid = buildPowerGrid(top_design, tech, {}, 25.0);
+  require(top_grid.nets.size() == 1 && top_grid.nets[0].source_node_ids.size() == 1U, "via-contacted source pin missing");
+  require(top_grid.nets[0].instance_pin_nodes.at({1, "VDD"}).size() == 1U, "top-layer via-contacted load pin missing");
+}
+
 void checkLargeMeshScale()
 {
   const Technology tech = makeMeshTech();
@@ -578,6 +728,7 @@ int main()
   int status = 0;
   try {
     checkAdversarialAndRandomizedDifferential();
+    checkMacroViaOnlyPinContact();
     checkBoundedTopKReports(workdir);
     checkLargeMeshScale();
     std::cout << "All geometry differential and top-k report tests passed\n";
