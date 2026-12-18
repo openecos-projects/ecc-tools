@@ -58,23 +58,34 @@ class NativeToolError : public std::runtime_error {
   std::string substage_;
 };
 
+static PyObject* g_native_tool_error_type = nullptr;
+
 PYBIND11_MODULE(ecc_py, m)
 {
-  // Module-local exception types with structured rule_id / substage attributes (P1-N10).
-  auto native_exc = py::register_local_exception<NativeToolError>(m, "NativeToolError", PyExc_RuntimeError);
-  py::register_exception_translator([native_exc](std::exception_ptr p) {
+  // Module-local exception types with structured rule_id / substage attributes (P0-R01 / P1-N10).
+  static py::exception<NativeToolError> native_exc(m, "NativeToolError", PyExc_RuntimeError);
+  g_native_tool_error_type = native_exc.ptr();
+  py::register_local_exception_translator([](std::exception_ptr p) {
     try {
       if (p) std::rethrow_exception(p);
     } catch (const ecc::LoggerToolError& e) {
-      py::object py_err = native_exc(e.what());
-      py_err.attr("rule_id") = py::str(e.rule_id());
-      py_err.attr("substage") = py::str(e.substage());
-      PyErr_SetObject(native_exc.ptr(), py_err.ptr());
+      if (g_native_tool_error_type != nullptr) {
+        py::object py_err = py::handle(g_native_tool_error_type)(e.what());
+        py_err.attr("rule_id") = py::str(e.rule_id());
+        py_err.attr("substage") = py::str(e.substage());
+        PyErr_SetObject(g_native_tool_error_type, py_err.ptr());
+      } else {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+      }
     } catch (const NativeToolError& e) {
-      py::object py_err = native_exc(e.what());
-      py_err.attr("rule_id") = py::str(e.rule_id());
-      py_err.attr("substage") = py::str(e.substage());
-      PyErr_SetObject(native_exc.ptr(), py_err.ptr());
+      if (g_native_tool_error_type != nullptr) {
+        py::object py_err = py::handle(g_native_tool_error_type)(e.what());
+        py_err.attr("rule_id") = py::str(e.rule_id());
+        py_err.attr("substage") = py::str(e.substage());
+        PyErr_SetObject(g_native_tool_error_type, py_err.ptr());
+      } else {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+      }
     }
   });
 
