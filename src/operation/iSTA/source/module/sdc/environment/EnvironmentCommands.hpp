@@ -70,6 +70,14 @@ class TclSetLoad : public SdcTclCmd
   unsigned exec() override;
 };
 
+class TclSetMaxArea : public SdcTclCmd
+{
+ public:
+  TclSetMaxArea(const char* cmd_name, ClientData client_data);
+  unsigned check() override { return 1; }
+  unsigned exec() override;
+};
+
 class TclSetMaxFanout : public SdcTclCmd
 {
  public:
