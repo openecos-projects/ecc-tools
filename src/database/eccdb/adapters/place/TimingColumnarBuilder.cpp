@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -37,7 +38,8 @@ void appendQualification(std::vector<int32_t>& valid, std::vector<int32_t>& reas
   appendTimingRow(reasons, qualification.reason[0], qualification.reason[1]);
 }
 
-void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical, const TimingData& snapshot)
+void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical,
+                         const TimingData& snapshot, std::string_view signal_rc_layer)
 {
   const auto& pin_names = geometry.strings.at("pin_names");
   const auto& node_names = geometry.strings.at("node_names");
@@ -156,15 +158,23 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   timing_clock_names = snapshot.clock_names;
   r_unit = 2.535;
   c_unit = 0.16e-3;
-  bool found_rc = false;
-  physical.forEachRoutingLayer([&](auto, auto, auto, const auto&, const TechRoutingLayer& layer) {
+  // Match the signal routing floor used by placement. M1 is usually reserved for rails.
+  std::string rc_source = "fallback constants (LEF routing RC unavailable)";
+  physical.forEachRoutingLayer([&](auto, auto, uint32_t level, const TechLayerInfo& info, const TechRoutingLayer& layer) {
+    if (signal_rc_layer.empty() ? level > 2 : info.name != signal_rc_layer)
+      return;
     const double width = static_cast<double>(layer.width) / physical.databaseUnitsPerMicron();
-    if (!found_rc && width > 0 && layer.capacitance > 0 && layer.resistance > 0) {
-      r_unit = layer.resistance / width;
-      c_unit = layer.capacitance * width + 2 * std::max(0.0, layer.edge_capacitance);
-      found_rc = true;
-    }
+    if (width <= 0 || layer.capacitance < 0 || layer.resistance <= 0)
+      return;
+    const double resistance = layer.resistance / width;
+    const double capacitance = layer.capacitance * width + 2 * std::max(0.0, layer.edge_capacitance);
+    if (!std::isfinite(resistance) || !std::isfinite(capacitance) || capacitance <= 0)
+      return;
+    r_unit = resistance;
+    c_unit = capacitance;
+    rc_source = "LEF routing layer " + info.name + " (pF/um, ohm/um)";
   });
+  timing_diagnostics.push_back("DreamPlace RC units: " + rc_source);
 
   std::unordered_map<std::string_view, int32_t> pin_ids;
   pin_ids.reserve(pin_names.size());
@@ -657,9 +667,10 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
 
 }  // namespace
 
-void buildBaseTiming(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical, const ista::TimingData& snapshot)
+void buildBaseTiming(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical,
+                     const ista::TimingData& snapshot, std::string_view signal_rc_layer)
 {
-  buildBaseTimingImpl(table, geometry, physical, snapshot);
+  buildBaseTimingImpl(table, geometry, physical, snapshot, signal_rc_layer);
 }
 
 }  // namespace eccdb

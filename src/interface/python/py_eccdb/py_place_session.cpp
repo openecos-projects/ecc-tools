@@ -34,7 +34,8 @@ struct BoundSession
                         .sdc_path = option(options, "sdc_path", std::string{}),
                         .spef_path = option(options, "spef_path", std::string{}),
                         .hierarchy_verilog = option(options, "hierarchy_verilog", std::string{}),
-                        .work_dir = option(options, "work_dir", std::string{})})
+                        .work_dir = option(options, "work_dir", std::string{}),
+                        .signal_rc_layer = option(options, "signal_rc_layer", std::string{})})
   {
   }
 

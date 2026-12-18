@@ -112,7 +112,7 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
   const auto snapshot = _options.timing_model_only ? STAI.exportTimingModel() : STAI.exportTimingData();
   auto next = std::make_shared<PlaceTable>();
   next->scalars["timing_preparation_mode"] = _options.timing_model_only ? "model_only" : "complete";
-  buildBaseTiming(*next, *geometry, PhysicalDesignService(_db->context()), snapshot);
+  buildBaseTiming(*next, *geometry, PhysicalDesignService(_db->context()), snapshot, _options.signal_rc_layer);
   buildHoldColumns(*next, *geometry, snapshot);
   buildSparseColumns(*next, *geometry, snapshot);
   auto& timing = STADM.getDatabase();

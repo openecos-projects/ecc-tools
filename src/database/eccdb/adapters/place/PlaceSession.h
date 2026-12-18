@@ -32,6 +32,7 @@ struct PlaceOptions
   std::string spef_path;
   std::string hierarchy_verilog;
   std::string work_dir;
+  std::string signal_rc_layer;
 };
 
 using PlaceColumnData

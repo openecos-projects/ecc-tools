@@ -172,6 +172,28 @@ void writeBufferLibrary(BufferLibrary& scratch)
   }
 }
 
+TEST_F(PlaceSessionTest, SignalRcUsesRoutingFloorAndSupportsLayerOverride)
+{
+  BufferLibrary scratch;
+  ASSERT_NO_FATAL_FAILURE(writeBufferLibrary(scratch));
+  auto& tech = db->technology();
+  static_cast<void>(tech.createRoutingLayer({.name = "M1"}, {.width = 100, .resistance = 0.2, .capacitance = 0.01}));
+  static_cast<void>(tech.createRoutingLayer({.name = "M2"}, {.width = 200, .resistance = 0.3, .edge_capacitance = 0.002}));
+  static_cast<void>(tech.createRoutingLayer({.name = "M3"}, {.width = 400, .resistance = 0.4, .capacitance = 0.02}));
+  const auto check = [&](const std::string& layer, double resistance, double capacitance) {
+    PlaceSession place(db, {.timing_model_only = true,
+                            .liberty_paths = {(scratch.path / "buffers.lib").string()},
+                            .work_dir = scratch.path.string(),
+                            .signal_rc_layer = layer});
+    const auto timing = place.refreshTiming("full_rebuild");
+    EXPECT_DOUBLE_EQ(std::get<double>(timing->scalars.at("r_unit")), resistance);
+    EXPECT_DOUBLE_EQ(std::get<double>(timing->scalars.at("c_unit")), capacitance);
+  };
+  check("", 1.5, 0.004);
+  check("M3", 1.0, 0.008);
+  check("M1", 2.0, 0.001);
+}
+
 TEST_F(PlaceSessionTest, SizingPreservesOrientedPhysicalOffsetsAndLocalLibertyBounds)
 {
   BufferLibrary scratch;
