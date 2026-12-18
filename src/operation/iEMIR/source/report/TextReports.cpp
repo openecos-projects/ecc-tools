@@ -27,6 +27,22 @@ struct TempFileGuard
   }
 };
 
+template <typename T, typename Compare>
+void pushBoundedTopK(std::vector<T>& heap, std::size_t limit, T&& item, const Compare& before)
+{
+  if (limit == 0) {
+    return;
+  }
+  if (heap.size() < limit) {
+    heap.push_back(std::move(item));
+    std::push_heap(heap.begin(), heap.end(), before);
+  } else if (before(item, heap.front())) {
+    std::pop_heap(heap.begin(), heap.end(), before);
+    heap.back() = std::move(item);
+    std::push_heap(heap.begin(), heap.end(), before);
+  }
+}
+
 std::string formatFixed(double value, int precision)
 {
   if (std::abs(value) < 0.5 * std::pow(10.0, -precision)) {
@@ -136,47 +152,29 @@ void writeAtomicFile(const std::filesystem::path& path, WriterFn&& writer_fn)
 
 void writeIRReport(const std::filesystem::path& path, const Design& design, const PowerGrid& grid, const Snapshot& snapshot)
 {
-  struct IRRow
+  struct IRCandidate
   {
     double severity = 0.0;
     double voltage = 0.0;
     double ideal_voltage = 0.0;
-    std::string net_name;
+    std::size_t net_idx = 0;
     int32_t x_dbu = 0;
     int32_t y_dbu = 0;
-    std::string layer_name;
+    const std::string* layer_name = nullptr;
     std::size_t node_id = 0;
   };
 
-  std::vector<IRRow> rows;
-  std::size_t total_nodes = 0;
-  for (const auto& net : grid.nets) {
-    total_nodes += net.nodes.size();
-  }
-  rows.reserve(total_nodes);
-
-  for (std::size_t net_idx = 0; net_idx < grid.nets.size(); ++net_idx) {
-    const auto& net_grid = grid.nets[net_idx];
-    const auto& ir_sol = snapshot.nets[net_idx];
-    const double ideal = ir_sol.source_voltage_v;
-    for (std::size_t node_id = 0; node_id < net_grid.nodes.size(); ++node_id) {
-      const auto& node = net_grid.nodes[node_id];
-      const double v = ir_sol.node_voltages_v[node_id];
-      const double severity = std::abs(v - ideal);
-      rows.push_back(IRRow{
-          severity,
-          v,
-          ideal,
-          net_grid.net_name,
-          node.location.x,
-          node.location.y,
-          design.layerName(node.layer_id),
-          node_id,
-      });
+  // Cache resolved layer names once so heap comparisons do zero allocations.
+  std::unordered_map<int32_t, std::string> layer_cache;
+  auto cachedLayerName = [&](int32_t layer_id) -> const std::string* {
+    auto [it, inserted] = layer_cache.try_emplace(layer_id);
+    if (inserted) {
+      it->second = design.layerName(layer_id);
     }
-  }
+    return &it->second;
+  };
 
-  std::sort(rows.begin(), rows.end(), [](const IRRow& lhs, const IRRow& rhs) {
+  auto irBefore = [&](const IRCandidate& lhs, const IRCandidate& rhs) {
     const bool lhs_fin = std::isfinite(lhs.severity);
     const bool rhs_fin = std::isfinite(rhs.severity);
     if (lhs_fin != rhs_fin) {
@@ -185,11 +183,15 @@ void writeIRReport(const std::filesystem::path& path, const Design& design, cons
     if (lhs_fin && lhs.severity != rhs.severity) {
       return lhs.severity > rhs.severity;
     }
-    if (lhs.net_name != rhs.net_name) {
-      return lhs.net_name < rhs.net_name;
+    if (lhs.net_idx != rhs.net_idx) {
+      const auto& ln = grid.nets[lhs.net_idx].net_name;
+      const auto& rn = grid.nets[rhs.net_idx].net_name;
+      if (ln != rn) {
+        return ln < rn;
+      }
     }
-    if (lhs.layer_name != rhs.layer_name) {
-      return lhs.layer_name < rhs.layer_name;
+    if (*lhs.layer_name != *rhs.layer_name) {
+      return *lhs.layer_name < *rhs.layer_name;
     }
     if (lhs.x_dbu != rhs.x_dbu) {
       return lhs.x_dbu < rhs.x_dbu;
@@ -198,7 +200,40 @@ void writeIRReport(const std::filesystem::path& path, const Design& design, cons
       return lhs.y_dbu < rhs.y_dbu;
     }
     return lhs.node_id < rhs.node_id;
-  });
+  };
+
+  std::vector<IRCandidate> selected;
+  std::size_t omitted = 0;
+
+  for (std::size_t net_idx = 0; net_idx < grid.nets.size(); ++net_idx) {
+    const auto& net_grid = grid.nets[net_idx];
+    const auto& ir_sol = snapshot.nets[net_idx];
+    const double ideal = ir_sol.source_voltage_v;
+
+    std::vector<IRCandidate> net_heap;
+    net_heap.reserve(std::min(net_grid.nodes.size(), kIrTopNodesPerNet));
+    for (std::size_t node_id = 0; node_id < net_grid.nodes.size(); ++node_id) {
+      const auto& node = net_grid.nodes[node_id];
+      const double v = ir_sol.node_voltages_v[node_id];
+      IRCandidate cand{
+          std::abs(v - ideal),
+          v,
+          ideal,
+          net_idx,
+          node.location.x,
+          node.location.y,
+          cachedLayerName(node.layer_id),
+          node_id,
+      };
+      pushBoundedTopK(net_heap, kIrTopNodesPerNet, std::move(cand), irBefore);
+    }
+    if (net_grid.nodes.size() > net_heap.size()) {
+      omitted += net_grid.nodes.size() - net_heap.size();
+    }
+    selected.insert(selected.end(), net_heap.begin(), net_heap.end());
+  }
+
+  std::sort(selected.begin(), selected.end(), irBefore);
 
   writeAtomicFile(path, [&](std::ofstream& out) {
     out << "# iEMIR static IR report\n";
@@ -210,18 +245,11 @@ void writeIRReport(const std::filesystem::path& path, const Design& design, cons
     out << "#Report locations (x, y) with worst voltage_drops/ground_bounces\n";
     out << "#voltage #ideal_volt   #net      #x_y_location     #layer_name\n";
 
-    std::unordered_map<std::string, std::size_t> written_per_net;
-    std::size_t omitted = 0;
-    for (const auto& row : rows) {
-      auto& count = written_per_net[row.net_name];
-      if (count >= kIrTopNodesPerNet) {
-        ++omitted;
-        continue;
-      }
-      ++count;
+    for (const auto& row : selected) {
       out << std::setw(13) << formatFixed(row.voltage, 9) << " " << std::setw(13) << formatFixed(row.ideal_voltage, 9) << " "
-          << std::setw(8) << row.net_name << " (" << std::setw(10) << formatFixed(design.dbuToMicron(row.x_dbu), 3) << ","
-          << std::setw(10) << formatFixed(design.dbuToMicron(row.y_dbu), 3) << ")  " << row.layer_name << "\n";
+          << std::setw(8) << grid.nets[row.net_idx].net_name << " (" << std::setw(10)
+          << formatFixed(design.dbuToMicron(row.x_dbu), 3) << "," << std::setw(10)
+          << formatFixed(design.dbuToMicron(row.y_dbu), 3) << ")  " << *row.layer_name << "\n";
     }
     if (omitted > 0) {
       out << "# Truncated: omitted " << omitted << " lower-severity nodes (top " << kIrTopNodesPerNet
@@ -233,75 +261,17 @@ void writeIRReport(const std::filesystem::path& path, const Design& design, cons
 void writeEMReport(const std::filesystem::path& path, const Design& design, const PowerGrid& grid, const Snapshot& snapshot,
                    const EMResult& em_result)
 {
-  struct EMRow
+  struct EMCandidate
   {
+    std::size_t net_idx = 0;
+    std::size_t edge_idx = 0;
     std::size_t order = 0;
-    bool is_via = false;
     bool has_em_limit = false;
     double em_ratio_percent = 0.0;
     double current_a = 0.0;
-    std::string object_name;
-    std::string net_name;
-    double first_x = 0.0;
-    double first_y = 0.0;
-    double second_x = 0.0;
-    double second_y = 0.0;
-    double width_um = 0.0;
-    std::string cut_box;
-    std::string direction;
   };
 
-  std::vector<EMRow> rows;
-  std::size_t total_edges = 0;
-  for (const auto& net : grid.nets) {
-    total_edges += net.edges.size();
-  }
-  rows.reserve(total_edges);
-
-  std::size_t order = 0;
-  for (std::size_t net_idx = 0; net_idx < grid.nets.size(); ++net_idx) {
-    const auto& net_grid = grid.nets[net_idx];
-    const auto& ir_sol = snapshot.nets[net_idx];
-    const auto& net_em = em_result.nets[net_idx];
-    for (std::size_t edge_idx = 0; edge_idx < net_grid.edges.size(); ++edge_idx) {
-      const auto& edge = net_grid.edges[edge_idx];
-      if (!edge.em_checkable) {
-        continue;
-      }
-      if (edge.first_node >= net_grid.nodes.size() || edge.second_node >= net_grid.nodes.size()) {
-        continue;
-      }
-      const auto& eval = net_em.edges[edge_idx];
-      const auto& n0 = net_grid.nodes[edge.first_node];
-      const auto& n1 = net_grid.nodes[edge.second_node];
-
-      EMRow row;
-      row.order = order++;
-      row.is_via = edge.kind == EdgeKind::kVia;
-      row.has_em_limit = eval.isEvaluated();
-      row.em_ratio_percent = (row.has_em_limit && eval.em_ratio_percent > 0.0) ? eval.em_ratio_percent : 0.0;
-      row.current_a = std::abs(eval.current_a);
-      row.net_name = net_grid.net_name;
-
-      if (row.is_via) {
-        row.object_name = resolvedViaName(design, net_grid, edge);
-        row.first_x = row.second_x = design.dbuToMicron(edge.via.physical_location.x);
-        row.first_y = row.second_y = design.dbuToMicron(edge.via.physical_location.y);
-        row.cut_box = formatViaCutBox(design, edge.via.cut_box);
-        row.direction = viaDirection(net_grid, ir_sol, edge);
-      } else {
-        row.object_name = edge.wire.layer_name.empty() ? design.layerName(edge.wire.layer_id) : edge.wire.layer_name;
-        row.first_x = design.dbuToMicron(n0.location.x);
-        row.first_y = design.dbuToMicron(n0.location.y);
-        row.second_x = design.dbuToMicron(n1.location.x);
-        row.second_y = design.dbuToMicron(n1.location.y);
-        row.width_um = design.dbuToMicron(edge.wire.width);
-      }
-      rows.push_back(std::move(row));
-    }
-  }
-
-  std::sort(rows.begin(), rows.end(), [](const EMRow& lhs, const EMRow& rhs) {
+  auto emBefore = [](const EMCandidate& lhs, const EMCandidate& rhs) {
     if (lhs.has_em_limit != rhs.has_em_limit) {
       return lhs.has_em_limit;
     }
@@ -317,7 +287,38 @@ void writeEMReport(const std::filesystem::path& path, const Design& design, cons
       return lhs.current_a > rhs.current_a;
     }
     return lhs.order < rhs.order;
-  });
+  };
+
+  std::vector<EMCandidate> top_heap;
+  top_heap.reserve(kEmTopEdges);
+  std::size_t total_checkable = 0;
+
+  for (std::size_t net_idx = 0; net_idx < grid.nets.size(); ++net_idx) {
+    const auto& net_grid = grid.nets[net_idx];
+    const auto& net_em = em_result.nets[net_idx];
+    for (std::size_t edge_idx = 0; edge_idx < net_grid.edges.size(); ++edge_idx) {
+      const auto& edge = net_grid.edges[edge_idx];
+      if (!edge.em_checkable) {
+        continue;
+      }
+      if (edge.first_node >= net_grid.nodes.size() || edge.second_node >= net_grid.nodes.size()) {
+        continue;
+      }
+      const auto& eval = net_em.edges[edge_idx];
+      const bool has_limit = eval.isEvaluated();
+      EMCandidate cand{
+          net_idx,
+          edge_idx,
+          total_checkable++,
+          has_limit,
+          (has_limit && eval.em_ratio_percent > 0.0) ? eval.em_ratio_percent : 0.0,
+          std::abs(eval.current_a),
+      };
+      pushBoundedTopK(top_heap, kEmTopEdges, std::move(cand), emBefore);
+    }
+  }
+
+  std::sort_heap(top_heap.begin(), top_heap.end(), emBefore);
 
   writeAtomicFile(path, [&](std::ofstream& out) {
     out << "# iEMIR static EM/current report\n";
@@ -332,24 +333,39 @@ void writeEMReport(const std::filesystem::path& path, const Design& design, cons
     out << "# For wires: #layer #end-to-end_coordinates #EM_Ratio #Current_value #net #width #blech_length\n";
     out << "# For vias:  #via_name #x-y_coordinates #EM_Ratio #Current_value #net #via_cut_bounding_box #Direction #blech_length\n\n";
 
-    const std::size_t emit_count = std::min(rows.size(), kEmTopEdges);
-    for (std::size_t i = 0; i < emit_count; ++i) {
-      const auto& row = rows[i];
-      std::string prefix = (row.is_via ? "via " : "") + row.object_name + "  (" + formatFixed(row.first_x, 3) + ","
-                           + formatFixed(row.first_y, 3);
-      if (!row.is_via) {
-        prefix += " " + formatFixed(row.second_x, 3) + "," + formatFixed(row.second_y, 3);
+    for (const auto& cand : top_heap) {
+      const auto& net_grid = grid.nets[cand.net_idx];
+      const auto& ir_sol = snapshot.nets[cand.net_idx];
+      const auto& edge = net_grid.edges[cand.edge_idx];
+      const bool is_via = edge.kind == EdgeKind::kVia;
+      const auto& n0 = net_grid.nodes[edge.first_node];
+      const auto& n1 = net_grid.nodes[edge.second_node];
+
+      const std::string object_name = is_via
+                                          ? resolvedViaName(design, net_grid, edge)
+                                          : (edge.wire.layer_name.empty() ? design.layerName(edge.wire.layer_id)
+                                                                          : edge.wire.layer_name);
+      const double first_x = design.dbuToMicron(is_via ? edge.via.physical_location.x : n0.location.x);
+      const double first_y = design.dbuToMicron(is_via ? edge.via.physical_location.y : n0.location.y);
+
+      std::string prefix = (is_via ? "via " : "") + object_name + "  (" + formatFixed(first_x, 3) + ","
+                           + formatFixed(first_y, 3);
+      if (!is_via) {
+        prefix += " " + formatFixed(design.dbuToMicron(n1.location.x), 3) + ","
+                  + formatFixed(design.dbuToMicron(n1.location.y), 3);
       }
-      prefix += ")\t" + (row.has_em_limit ? formatPercent(row.em_ratio_percent) : "N/A");
-      const std::string current = formatScientific(row.current_a, 6);
-      if (row.is_via) {
-        out << prefix << " " << current << " " << row.net_name << "  " << row.cut_box << " " << row.direction << "  0.000\n";
+      prefix += ")\t" + (cand.has_em_limit ? formatPercent(cand.em_ratio_percent) : "N/A");
+      const std::string current = formatScientific(cand.current_a, 6);
+      if (is_via) {
+        out << prefix << " " << current << " " << net_grid.net_name << "  "
+            << formatViaCutBox(design, edge.via.cut_box) << " " << viaDirection(net_grid, ir_sol, edge) << "  0.000\n";
       } else {
-        out << prefix << "\t" << current << "  " << row.net_name << "  " << formatCompactFixed(row.width_um, 6) << "  0.000\n";
+        out << prefix << "\t" << current << "  " << net_grid.net_name << "  "
+            << formatCompactFixed(design.dbuToMicron(edge.wire.width), 6) << "  0.000\n";
       }
     }
-    if (rows.size() > emit_count) {
-      out << "# Truncated: omitted " << (rows.size() - emit_count) << " lower-severity edges (top " << kEmTopEdges
+    if (total_checkable > top_heap.size()) {
+      out << "# Truncated: omitted " << (total_checkable - top_heap.size()) << " lower-severity edges (top " << kEmTopEdges
           << " worst edges kept)\n";
     }
   });
