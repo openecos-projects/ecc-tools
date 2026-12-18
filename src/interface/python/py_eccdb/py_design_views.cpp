@@ -3,12 +3,16 @@
 
 #include <pybind11/stl.h>
 
+#include <algorithm>
+#include <map>
+
 #include "binary/v3/ChunkData.h"
 #include "bindings.h"
 #include "connectivity/ConnectivityService.h"
 #include "instance/InstanceService.h"
 #include "ClockTreePackBuilder.h"
 #include "session/SignoffDrcPack.h"
+#include "verilog/VerilogSignalName.h"
 
 namespace python_interface::sdk {
 using namespace eccdb;
@@ -58,6 +62,31 @@ py::dict netInfo(const DesignNetlistStorage& store, DesignNetId id)
   return py::dict("id"_a = id.packed(), "name"_a = store.net(id).name, "special"_a = store.isSpecialNet(id),
                   "instance_terms"_a = packed<DesignInstanceTermId>(store.resolvedInstanceTerms(id)),
                   "block_terms"_a = packed<DesignBlockTermId>(store.blockTerms(id)));
+}
+
+// A downstream optimizer can split a shared output net and move its
+// namesake port to a different segment. Give the original wire a separate
+// identity before exporting the DEF/Verilog pair on a private session.
+std::map<std::string, std::string> renameSharedOutputNets(const Netlist& view)
+{
+  const auto& store = view.design().netlistStorage();
+  ConnectivityService connectivity(view.db->context());
+  std::map<std::string, std::string> renamed;
+  for (const auto id : store.blockTerms()) {
+    const auto& port = store.blockTerm(id);
+    const auto net = port.net;
+    if (!net || store.isSpecialNet(net) || store.net(net).use != DesignSignalUse::kSignal || store.net(net).name != port.name)
+      continue;
+    const auto ports = store.blockTerms(net);
+    if (ports.size() < 2 || !std::ranges::all_of(ports, [&](auto term) {
+          return store.blockTerm(term).direction == DesignBlockTermDirection::kOutput;
+        }))
+      continue;
+    const auto name = verilog_detail::internalWireName(store, port.name);
+    renamed.emplace(port.name, name);
+    connectivity.renameNet(net, name);
+  }
+  return renamed;
 }
 
 DesignInstanceTermId pin(const DesignNetlistStorage& store, uint64_t instance, const std::string& name)
@@ -164,6 +193,7 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
   py::class_<Netlist>(module, "Netlist")
       .def("find_instance_id", findInstanceId, "name"_a)
       .def("find_net_id", findNetId, "name"_a)
+      .def("rename_shared_output_nets", renameSharedOutputNets)
       .def("instance_count",
            [](const Netlist& view) {
              return count(*view.db, &v3::DesignGlobalPod::instance_count,

@@ -114,6 +114,7 @@ COMPONENTS 2
     destination = tmp_path / "placement.map.json"
     result = db.eval_map(json_path=destination, work_dir=tmp_path)
     assert json.loads(destination.read_text()) == result
+    assert result["Wirelength"]["FLUTE"] == result["Wirelength"]["HPWL"] == 1300
     congestion = result["Congestion"]
     assert set(congestion["overflow"]) == {"max", "top_average", "total"}
     assert set(congestion["utilization"]) == {"rudy", "lutrudy"}
@@ -640,3 +641,35 @@ def test_clear_drc_keeps_empty_pack_in_archive(db, tmp_path, initially_attached)
     restored.packs.clear_drc_violations(detach=True)
     restored.write_binary(restored_path)
     assert 0x000E not in binary_chunk_types(restored_path)
+
+
+def test_shared_output_names_survive_paired_export(lefs, tmp_path):
+    definition = tmp_path / "shared.def"
+    source = (FIXTURE / "design.def").read_text()
+    source = source.replace("PINS 2 ;", "PINS 4 ;").replace(
+        "END PINS",
+        """- PASS + NET IN + DIRECTION OUTPUT + USE SIGNAL ;
+- COPY + NET OUT + DIRECTION OUTPUT + USE SIGNAL ;
+END PINS""",
+    )
+    definition.write_text(
+        source.replace("( PIN IN )", "( PIN IN ) ( PIN PASS )")
+        .replace("( PIN OUT )", "( PIN OUT ) ( PIN COPY )")
+        .replace("MID", "OUT_internal")
+    )
+    db = eccdb.Database.open_lef_def(lefs, definition)
+    before = db.netlist.find_net("OUT")
+    assert db.netlist.rename_shared_output_nets() == {"OUT": "OUT_internal_1"}
+    assert db.netlist.find_net("OUT_internal_1") == {**before, "name": "OUT_internal_1"}
+    assert db.netlist.rename_shared_output_nets() == {}
+    paired_def, paired_verilog = tmp_path / "export.def", tmp_path / "export.v"
+    db.write_def(paired_def)
+    db.write_verilog(paired_verilog)
+    reloaded = eccdb.Database.open_lef_def(lefs, paired_def)
+    assert len(reloaded.netlist.find_net("OUT_internal_1")["block_terms"]) == 2
+    netlist = paired_verilog.read_text()
+    assert "assign OUT = OUT_internal_1;" in netlist
+    assert "assign COPY = OUT_internal_1;" in netlist
+    assert ".Y(OUT_internal_1)" in netlist
+    logical = eccdb.Database.open_lef_verilog(lefs, paired_verilog, "top")
+    assert logical.netlist.instance_count() == 2
