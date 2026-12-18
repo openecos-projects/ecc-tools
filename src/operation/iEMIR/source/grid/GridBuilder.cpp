@@ -7,6 +7,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace iemir {
 
@@ -14,7 +15,7 @@ namespace detail {
 
 std::size_t getOrCreateNode(NetGrid& net_grid, NetBuildScratch& scratch, int32_t layer_id, Point pt, bool is_source)
 {
-  const auto key = std::make_tuple(layer_id, pt.x, pt.y);
+  const NodeCoordKey key{layer_id, pt.x, pt.y};
   if (auto found = scratch.coord_to_node.find(key); found != scratch.coord_to_node.end()) {
     if (is_source) {
       net_grid.nodes[found->second].is_source = true;
@@ -29,9 +30,13 @@ std::size_t getOrCreateNode(NetGrid& net_grid, NetBuildScratch& scratch, int32_t
 
 void appendSegmentNode(NetBuildScratch& scratch, std::size_t segment_idx, std::size_t node_id)
 {
-  auto& list = scratch.segment_nodes[segment_idx];
-  if (std::find(list.begin(), list.end(), node_id) == list.end()) {
-    list.push_back(node_id);
+  scratch.segment_nodes[segment_idx].push_back(node_id);
+}
+
+void markSourceNodeId(NetGrid& net_grid, NetBuildScratch& scratch, std::size_t node_id)
+{
+  if (scratch.source_node_set.insert(node_id).second) {
+    net_grid.source_node_ids.push_back(node_id);
   }
 }
 
@@ -39,23 +44,29 @@ void appendSegmentNode(NetBuildScratch& scratch, std::size_t segment_idx, std::s
 
 namespace {
 
-bool hasDuplicateWireEdge(const NetGrid& net_grid, std::size_t first, std::size_t second)
+struct WireEdgeKey
 {
-  for (const auto& edge : net_grid.edges) {
-    if (edge.kind != EdgeKind::kWire) {
-      continue;
-    }
-    if ((edge.first_node == first && edge.second_node == second)
-        || (edge.first_node == second && edge.second_node == first)) {
-      return true;
-    }
+  std::size_t lo = 0;
+  std::size_t hi = 0;
+  bool operator==(const WireEdgeKey&) const = default;
+};
+
+struct WireEdgeKeyHash
+{
+  std::size_t operator()(const WireEdgeKey& key) const noexcept
+  {
+    std::size_t h = std::hash<std::size_t>{}(key.lo);
+    h ^= std::hash<std::size_t>{}(key.hi) + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
+    return h;
   }
-  return false;
-}
+};
 
 void buildWireEdges(const PhysicalNet& phys_net, const Technology& technology, double temperature_c,
                     NetGrid& net_grid, detail::NetBuildScratch& scratch)
 {
+  std::unordered_set<WireEdgeKey, WireEdgeKeyHash> seen_wire_edges;
+  seen_wire_edges.reserve(phys_net.wires.size() * 2);
+
   for (std::size_t seg_idx = 0; seg_idx < phys_net.wires.size(); ++seg_idx) {
     const auto& seg = phys_net.wires[seg_idx];
     auto& node_ids = scratch.segment_nodes[seg_idx];
@@ -63,8 +74,14 @@ void buildWireEdges(const PhysicalNet& phys_net, const Technology& technology, d
     std::sort(node_ids.begin(), node_ids.end(), [&](std::size_t a, std::size_t b) {
       const auto& na = net_grid.nodes[a];
       const auto& nb = net_grid.nodes[b];
-      return sort_by_x ? na.location.x < nb.location.x : na.location.y < nb.location.y;
+      const int32_t ca = sort_by_x ? na.location.x : na.location.y;
+      const int32_t cb = sort_by_x ? nb.location.x : nb.location.y;
+      if (ca != cb) {
+        return ca < cb;
+      }
+      return a < b;
     });
+    node_ids.erase(std::unique(node_ids.begin(), node_ids.end()), node_ids.end());
 
     const MetalRule* rule = technology.findMetal(seg.layer_name);
     if (rule == nullptr || rule->resistance_per_square <= 0.0) {
@@ -84,7 +101,11 @@ void buildWireEdges(const PhysicalNet& phys_net, const Technology& technology, d
       const auto& p0 = net_grid.nodes[n0].location;
       const auto& p1 = net_grid.nodes[n1].location;
       const int32_t length = std::abs(p0.x - p1.x) + std::abs(p0.y - p1.y);
-      if (length == 0 || hasDuplicateWireEdge(net_grid, n0, n1)) {
+      if (length == 0) {
+        continue;
+      }
+      const WireEdgeKey key{std::min(n0, n1), std::max(n0, n1)};
+      if (!seen_wire_edges.insert(key).second) {
         continue;
       }
       const double resistance = r_per_sq * static_cast<double>(length) / static_cast<double>(seg.width);
@@ -121,6 +142,7 @@ void buildViaEdges(const PhysicalNet& phys_net, const Technology& technology, Ne
       throw std::runtime_error("Invalid computed via resistance on cut layer " + via.cut_layer_name);
     }
 
+    // Parallel physical vias are intentionally preserved as separate electrical branches.
     GridEdge edge;
     edge.id = net_grid.edges.size();
     edge.kind = EdgeKind::kVia;
@@ -197,12 +219,14 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
     NetGrid net_grid;
     net_grid.net_name = phys_net.name;
     net_grid.net_type = phys_net.type;
-    detail::NetBuildScratch scratch;
 
-    detail::addWireEndpointAndIntersectionNodes(phys_net, net_grid, scratch);
-    detail::attachViaNodes(phys_net, net_grid, scratch);
-    detail::attachConfiguredSources(phys_net, sources, net_grid, scratch, grid.source_contacts);
-    detail::attachPinNodes(phys_net, net_grid, scratch);
+    const detail::WireSpatialIndex wire_index(phys_net.wires);
+    detail::NetBuildScratch scratch(phys_net.wires.size());
+
+    detail::addWireEndpointAndIntersectionNodes(phys_net, wire_index, net_grid, scratch);
+    detail::attachViaNodes(phys_net, wire_index, net_grid, scratch);
+    detail::attachConfiguredSources(phys_net, wire_index, sources, net_grid, scratch, grid.source_contacts);
+    detail::attachPinNodes(phys_net, wire_index, net_grid, scratch);
     buildWireEdges(phys_net, technology, temperature_c, net_grid, scratch);
     buildViaEdges(phys_net, technology, net_grid, scratch);
     verifyConnectivity(net_grid);
