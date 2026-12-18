@@ -199,6 +199,7 @@ class IdbRegularWire
 
   // getter
   vector<IdbRegularWireSegment*>& get_segment_list() { return _segment_list; }
+  const vector<IdbRegularWireSegment*>& segments() const { return _segment_list; }
   int32_t get_num() { return _segment_list.size(); }
   uint get_via_num();
   uint64_t get_wire_num()

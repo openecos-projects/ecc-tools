@@ -23,14 +23,20 @@
 
 #include "FastSTAConstraints.hh"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <map>
+#include <numeric>
 #include <queue>
 #include <ranges>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,16 +57,16 @@ auto ensureGraphNameIndexes(FastStaContext& context) -> void
 {
   // Built contexts already maintain these indexes. Standalone graphs can
   // reach timing preparation with only the node and net vectors populated.
-  if (context.node_id_by_name.size() < context.nodes.size()) {
+  if (!context.live_pins && context.node_id_by_name.size() < context.nodes.size()) {
     context.node_id_by_name.reserve(context.nodes.size());
     for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-      context.node_id_by_name.try_emplace(context.nodes.at(id).name, id);
+      context.node_id_by_name.try_emplace(context.nodes.at(id).name(), id);
     }
   }
-  if (context.net_id_by_name.size() < context.nets.size()) {
+  if (!context.live_pins && context.net_id_by_name.size() < context.nets.size()) {
     context.net_id_by_name.reserve(context.nets.size());
     for (FastStaNetId id = 0U; id < context.nets.size(); ++id) {
-      context.net_id_by_name.try_emplace(context.nets.at(id).name, id);
+      context.net_id_by_name.try_emplace(context.nets.at(id).name(), id);
     }
   }
 }
@@ -70,9 +76,8 @@ auto containsConstraintObject(const FastStaContext& context, const SdcObjectRef&
   if (object.kind == SdcObjectKind::kClock)
     return std::ranges::any_of(context.constraints.clocks, [&](const auto& clock) -> bool { return clock.clock_name == object.name; });
   if (object.kind == SdcObjectKind::kNet)
-    return context.net_id_by_name.contains(object.name);
-  const auto found = context.node_id_by_name.find(object.name);
-  return found != context.node_id_by_name.end() && FastStaConstraints::matches(context, object, found->second);
+    return context.findNetId(object.name) != kInvalidFastStaNetId;
+  return FastStaConstraints::matches(context, object, context.findNodeId(object.name));
 }
 
 auto validateConstraintObjects(const FastStaContext& context) -> std::optional<std::string>
@@ -140,11 +145,30 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
   // unchanged complete SDC/data graph (for example a mux's static select pin).
   // Recompute every pin inside the edited projection from its actual topology.
   context.case_values = complete_source == nullptr ? std::unordered_map<std::string, bool>{} : complete_source->case_values;
-  for (auto& node : context.nodes) {
-    context.case_values.erase(node.name);
-    node.case_value.reset();
-    node.clock_inactive = false;
+  for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
+    const auto& node = context.nodes[id];
+    if (!context.case_values.empty()) {
+      context.case_values.erase(node.name());
+    }
+    if (node.case_value.has_value() || node.clock_inactive) {
+      auto& edited = context.editPreparedNode(id);
+      edited.case_value.reset();
+      edited.clock_inactive = false;
+    }
   }
+  std::unordered_map<std::string, FastStaLogicValue> unknown_input_values;
+  const auto evaluate = [&](const FastStaNode& node, const std::string& expression) {
+    if (!context.case_values.empty()) {
+      return FastStaCondition::evaluate(expression, FastStaConstraints::caseLookup(context, node.instName()));
+    }
+    const auto cached = unknown_input_values.find(expression);
+    if (cached != unknown_input_values.end()) {
+      return cached->second;
+    }
+    const auto value = FastStaCondition::evaluate(expression, [](const std::string&) -> std::optional<bool> { return std::nullopt; });
+    unknown_input_values.emplace(expression, value);
+    return value;
+  };
   for (const auto& assignment : context.constraints.case_analyses) {
     if (assignment.value != SdcCaseValue::kZero && assignment.value != SdcCaseValue::kOne) {
       return "case_analysis_value_not_boolean";
@@ -156,10 +180,10 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
           auto& node = context.nodes.at(node_id);
           const auto value = assignment.value == SdcCaseValue::kOne;
           if (node.case_value.has_value() && *node.case_value != value) {
-            return "conflicting_case_analysis:" + node.name;
+            return "conflicting_case_analysis:" + node.name();
           }
-          node.case_value = value;
-          context.case_values[node.name] = value;
+          context.editPreparedNode(node_id).case_value = value;
+          context.case_values[node.name()] = value;
           found = true;
         }
       }
@@ -171,8 +195,8 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
   // A Boolean fact can become known only once. Propagate that fact along its
   // wires and reevaluate functions of the same cell instead of rescanning the
   // entire placed graph until a long control chain happens to settle.
-  std::vector<FastStaNetId> first_net(context.nodes.size(), kInvalidFastStaNetId);
-  std::vector<FastStaNetId> next_net(context.nets.size(), kInvalidFastStaNetId);
+  std::vector<FastStaPointIndex> first_net(context.nodes.size(), kInvalidFastStaPointIndex);
+  std::vector<FastStaPointIndex> next_net(context.nets.size(), kInvalidFastStaPointIndex);
   for (auto id = context.nets.size(); id > 0U; --id) {
     const auto net_id = id - 1U;
     const auto& net = context.nets.at(net_id);
@@ -180,11 +204,26 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
       continue;
     }
     if (net.driver_node_id >= context.nodes.size())
-      return "case_net_driver_unavailable:" + net.name;
+      return "case_net_driver_unavailable:" + net.name();
     next_net.at(net_id) = first_net.at(net.driver_node_id);
-    first_net.at(net.driver_node_id) = net_id;
+    first_net.at(net.driver_node_id) = FastStaPointIndexOf(net_id);
   }
-  std::unordered_map<std::string, std::vector<FastStaNodeId>> functions;
+  std::optional<std::unordered_map<std::string_view, std::vector<FastStaNodeId>>> functions;
+  const auto function_pins = [&](const std::string& instance) -> std::span<const FastStaNodeId> {
+    if (!functions) {
+      // Only a newly known value can revisit another pin on its instance.
+      // Build the dependency index on the first such event, in node order.
+      functions.emplace();
+      for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
+        const auto& node = context.nodes[id];
+        if (!node.logicFunction().empty() || !node.threeStateFunction().empty()) {
+          (*functions)[node.instName()].push_back(id);
+        }
+      }
+    }
+    const auto found = functions->find(instance);
+    return found == functions->end() ? std::span<const FastStaNodeId>{} : std::span<const FastStaNodeId>(found->second);
+  };
   std::queue<FastStaNodeId> ready;
   std::vector<bool> pending(context.nodes.size(), false);
   const auto enqueue = [&](FastStaNodeId id) -> void {
@@ -195,64 +234,75 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
   };
   for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
     const auto& node = context.nodes.at(id);
-    if (!node.logic_function.empty() || !node.three_state_function.empty())
-      functions[node.inst_name].push_back(id);
     // Evaluate initially even with no known input, since a function can be a
     // constant or a tautology. Later evaluations are dependency driven.
-    if (node.case_value.has_value() || !node.logic_function.empty())
+    if (node.case_value.has_value() || !node.logicFunction().empty())
       enqueue(id);
   }
+  std::unordered_map<const std::string*, const FastStaClockGateModel*> source_gates;
+  const auto clock_gate = [&](const FastStaNode& node) -> const FastStaClockGateModel* {
+    const auto& master = node.cellMaster();
+    const auto find_gate = [&]() -> const FastStaClockGateModel* {
+      const auto cell = context.liberty_cell_by_master.find(master);
+      return cell != context.liberty_cell_by_master.end() && cell->second.clock_gate ? &*cell->second.clock_gate : nullptr;
+    };
+    if (node.source_model == nullptr || node.hasSide()) {
+      return find_gate();
+    }
+    // Unmodified live pin models share the interned master name.
+    const auto [entry, inserted] = source_gates.try_emplace(&master);
+    if (inserted) {
+      entry->second = find_gate();
+    }
+    return entry->second;
+  };
   while (!ready.empty()) {
     const auto id = ready.front();
     ready.pop();
     pending.at(id) = false;
     auto& node = context.nodes.at(id);
-    if (!node.three_state_function.empty()
-        && FastStaCondition::evaluate(node.three_state_function, FastStaConstraints::caseLookup(context, node.inst_name)) == FastStaLogicValue::kInvalid) {
-      return "invalid_liberty_three_state:" + node.name + ":" + node.three_state_function;
+    if (!node.threeStateFunction().empty() && evaluate(node, node.threeStateFunction()) == FastStaLogicValue::kInvalid) {
+      return "invalid_liberty_three_state:" + node.name() + ":" + node.threeStateFunction();
     }
-    if (!node.case_value.has_value() && !node.logic_function.empty()) {
-      const auto lookup = FastStaConstraints::caseLookup(context, node.inst_name);
+    if (!node.case_value.has_value() && !node.logicFunction().empty()) {
       // Matching iSTA LogicSimulator: an output/inout with a three_state
       // attribute does not internally drive a constant unless three_state is
       // known false (0); unknown or disabled (1) leaves the pin undriven by function.
-      const bool driver_enabled
-          = node.three_state_function.empty() || FastStaCondition::evaluate(node.three_state_function, lookup) == FastStaLogicValue::kZero;
+      const bool driver_enabled = node.threeStateFunction().empty() || evaluate(node, node.threeStateFunction()) == FastStaLogicValue::kZero;
       if (driver_enabled) {
-        auto expression = node.logic_function;
-        const auto cell = context.liberty_cell_by_master.find(node.cell_master);
-        if (cell != context.liberty_cell_by_master.end() && cell->second.clock_gate.has_value()) {
-          const auto& gate = *cell->second.clock_gate;
-          if (gate.output_port == node.port_name && (!gate.latch_based || !gate.data_expression.empty()))
-            expression = expandedGateFunction(gate);
+        const auto* expression = &node.logicFunction();
+        std::string expanded;
+        if (const auto* gate = clock_gate(node); gate && gate->output_port == node.portName() && (!gate->latch_based || !gate->data_expression.empty())) {
+          expanded = expandedGateFunction(*gate);
+          expression = &expanded;
         }
-        const auto value = FastStaCondition::evaluate(expression, lookup);
+        const auto value = evaluate(node, *expression);
         if (value == FastStaLogicValue::kInvalid)
-          return "invalid_liberty_function:" + node.name + ":" + expression;
+          return "invalid_liberty_function:" + node.name() + ":" + *expression;
         if (value == FastStaLogicValue::kZero || value == FastStaLogicValue::kOne) {
-          node.case_value = value == FastStaLogicValue::kOne;
-          context.case_values[node.name] = *node.case_value;
+          context.editPreparedNode(id).case_value = value == FastStaLogicValue::kOne;
+          context.case_values[node.name()] = *node.case_value;
         }
       }
     }
     if (!node.case_value.has_value())
       continue;
-    for (auto net_id = first_net.at(id); net_id != kInvalidFastStaNetId; net_id = next_net.at(net_id)) {
-      for (const auto load_id : context.nets.at(net_id).load_node_ids) {
+    for (auto net_id = first_net.at(id); net_id != kInvalidFastStaPointIndex; net_id = next_net.at(net_id)) {
+      for (const auto load_id : context.netLoads(context.nets.at(net_id))) {
         auto& load = context.nodes.at(load_id);
         if (load.case_value.has_value() && load.case_value != node.case_value)
-          return "conflicting_case_connectivity:" + load.name;
+          return "conflicting_case_connectivity:" + load.name();
         if (!load.case_value.has_value()) {
-          load.case_value = node.case_value;
-          context.case_values[load.name] = *node.case_value;
+          context.editPreparedNode(load_id).case_value = node.case_value;
+          context.case_values[load.name()] = *node.case_value;
           enqueue(load_id);
         }
       }
     }
-    if (const auto affected = functions.find(node.inst_name); affected != functions.end()) {
-      for (const auto output : affected->second)
-        if (!context.nodes.at(output).case_value.has_value())
-          enqueue(output);
+    for (const auto output : function_pins(node.instName())) {
+      if (!context.nodes.at(output).case_value.has_value()) {
+        enqueue(output);
+      }
     }
   }
   return std::nullopt;
@@ -260,30 +310,39 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
 
 auto resetClockDomainState(FastStaContext& context) -> void
 {
-  if (context.initial_node_kinds.empty()) {
-    for (const auto& node : context.nodes) {
-      context.initial_node_kinds.push_back(node.kind);
-      context.initial_node_domains.push_back(node.domain);
+  const auto clear_clock_facts = [](FastStaNode& node) {
+    const auto& facts = node.side();
+    if (!facts.clock_name.empty() || !facts.clock_from_port.empty() || !facts.clock_to_port.empty()) {
+      auto& side = node.editSide();
+      side.clock_name.clear();
+      side.clock_from_port.clear();
+      side.clock_to_port.clear();
     }
-    for (const auto& net : context.nets) {
-      context.initial_net_domains.push_back(net.domain);
+    node.clock_edge_triggered = false;
+  };
+  if (!context.clock_domain_initialized) {
+    for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
+      const auto& node = context.nodes[id];
+      const auto& facts = node.side();
+      if (node.clock_edge_triggered || !facts.clock_name.empty() || !facts.clock_from_port.empty() || !facts.clock_to_port.empty()) {
+        clear_clock_facts(context.editPreparedNode(id));
+      }
     }
     context.initial_buffer_inputs = context.buffer_input_node_id_by_inst;
     context.initial_buffer_outputs = context.buffer_output_node_id_by_inst;
+    context.clock_domain_initialized = true;
   }
-  for (std::size_t index = 0U; index < context.nodes.size(); ++index) {
-    auto& node = context.nodes.at(index);
-    node.kind = context.initial_node_kinds.at(index);
-    node.domain = context.initial_node_domains.at(index);
-    node.clock_name.clear();
-    node.clock_inactive = false;
-    node.clock_from_port.clear();
-    node.clock_to_port.clear();
-    node.clock_edge_triggered = false;
+  for (const auto& [id, state] : context.initial_clock_nodes) {
+    auto& node = context.editPreparedNode(id);
+    node.kind = state.first;
+    node.domain = state.second;
+    clear_clock_facts(node);
   }
-  for (std::size_t index = 0U; index < context.nets.size(); ++index) {
-    context.nets.at(index).domain = context.initial_net_domains.at(index);
+  context.initial_clock_nodes.clear();
+  for (const auto& [id, domain] : context.initial_clock_nets) {
+    context.nets.at(id).domain = domain;
   }
+  context.initial_clock_nets.clear();
   context.buffer_input_node_id_by_inst = context.initial_buffer_inputs;
   context.buffer_output_node_id_by_inst = context.initial_buffer_outputs;
   context.clock_cell_inputs_by_output.clear();
@@ -298,25 +357,48 @@ auto resetClockDomainState(FastStaContext& context) -> void
   }
 }
 
-auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* complete_source, std::vector<std::string>& declared_clock)
-    -> std::optional<std::string>
+using DeclaredClocks = std::map<FastStaNodeId, std::string>;
+using ClockAdjacency = FastStaLogicAdjacency<FastStaPointIndex>;
+
+auto declaredClock(const DeclaredClocks& declarations, FastStaNodeId id) -> const std::string&
+{
+  static const std::string empty;
+  const auto declaration = declarations.find(id);
+  return declaration == declarations.end() ? empty : declaration->second;
+}
+
+auto buildClockAdjacency(std::size_t nodes, const auto& visit_edges) -> ClockAdjacency
+{
+  ClockAdjacency result;
+  result.offsets.resize(nodes + 1U);
+  visit_edges([&](FastStaNodeId from, std::size_t) { ++result.offsets[from + 1U]; });
+  std::partial_sum(result.offsets.begin(), result.offsets.end(), result.offsets.begin());
+  result.edges.resize(result.offsets.back());
+  // Fill from row starts, then restore the offsets from the row ends.
+  visit_edges([&](FastStaNodeId from, std::size_t to) { result.edges[result.offsets[from]++] = FastStaPointIndexOf(to); });
+  std::move_backward(result.offsets.begin(), std::prev(result.offsets.end()), result.offsets.end());
+  result.offsets.front() = 0U;
+  return result;
+}
+
+auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* complete_source, DeclaredClocks& declared_clock) -> std::optional<std::string>
 {
   const auto find_target = [&](const SdcObjectRef& target) -> FastStaNodeId {
     if (target.kind == SdcObjectKind::kNet) {
-      const auto net = context.net_id_by_name.find(target.name);
-      return net == context.net_id_by_name.end() ? kInvalidFastStaNodeId : context.nets.at(net->second).driver_node_id;
+      const auto net = context.findNetId(target.name);
+      return net == kInvalidFastStaNetId ? kInvalidFastStaNodeId : context.nets.at(net).driver_node_id;
     }
-    const auto node = context.node_id_by_name.find(target.name);
-    return node != context.node_id_by_name.end() && FastStaConstraints::matches(context, target, node->second) ? node->second : kInvalidFastStaNodeId;
+    const auto node = context.findNodeId(target.name);
+    return FastStaConstraints::matches(context, target, node) ? node : kInvalidFastStaNodeId;
   };
   for (const auto& declaration : context.constraints.clocks) {
     for (const auto& target : declaration.targets) {
       const auto node_id = find_target(target);
       if (node_id < context.nodes.size()) {
-        if (!declared_clock.at(node_id).empty() && declared_clock.at(node_id) != declaration.clock_name) {
-          return "multiple_clocks_on_one_source:" + context.nodes.at(node_id).name;
+        if (!declaredClock(declared_clock, node_id).empty() && declaredClock(declared_clock, node_id) != declaration.clock_name) {
+          return "multiple_clocks_on_one_source:" + context.nodes.at(node_id).name();
         }
-        declared_clock.at(node_id) = declaration.clock_name;
+        declared_clock[node_id] = declaration.clock_name;
         if (declaration.kind == SdcClockDecl::Kind::kPrimary) {
           context.clock_source_node_ids.push_back(node_id);
         }
@@ -328,7 +410,7 @@ auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* com
         // graph. Preserve the already identified physical source when the
         // source net is the declared clock target, so the clock-only context
         // uses the same SDC authority as its complete parent context.
-        declared_clock.at(context.source_node_id) = declaration.clock_name;
+        declared_clock[context.source_node_id] = declaration.clock_name;
         context.clock_source_node_ids.push_back(context.source_node_id);
         continue;
       }
@@ -336,7 +418,7 @@ auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* com
       if (!declaration.is_virtual) {
         for (const auto& scope : context.clock_scopes) {
           if (declaration.clock_name == scope.clock_name && target.name == scope.clock_net_name && scope.source_node_id < context.nodes.size()) {
-            declared_clock.at(scope.source_node_id) = declaration.clock_name;
+            declared_clock[scope.source_node_id] = declaration.clock_name;
             context.clock_source_node_ids.push_back(scope.source_node_id);
             found = true;
           }
@@ -354,7 +436,7 @@ auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* com
   context.clock_source_node_ids.erase(std::ranges::unique(context.clock_source_node_ids).begin(), context.clock_source_node_ids.end());
   if (context.source_node_id == kInvalidFastStaNodeId && !context.clock_source_node_ids.empty()) {
     context.source_node_id = context.clock_source_node_ids.front();
-    context.clock_name = declared_clock.at(context.source_node_id);
+    context.clock_name = declaredClock(declared_clock, context.source_node_id);
     if (const auto* declaration = FastStaConstraints::clock(context, context.clock_name); declaration != nullptr) {
       context.clock_period_ns = declaration->period_ns;
     }
@@ -389,7 +471,7 @@ auto findClockCellOutput(const FastStaContext& context, FastStaNodeId input_id, 
   if (const auto direct = context.clock_cell_output_by_input.find(input_id); direct != context.clock_cell_output_by_input.end()) {
     return direct->second;
   }
-  if (const auto fallback = context.buffer_output_node_id_by_inst.find(input_node.inst_name); fallback != context.buffer_output_node_id_by_inst.end()) {
+  if (const auto fallback = context.buffer_output_node_id_by_inst.find(input_node.instName()); fallback != context.buffer_output_node_id_by_inst.end()) {
     return fallback->second;
   }
   return kInvalidFastStaNodeId;
@@ -422,12 +504,12 @@ auto copyCompleteSourceClockArcs(FastStaContext& context, const FastStaContext& 
       continue;
     }
     const auto& src_out = complete_source.nodes.at(src_out_id);
-    const auto dst_out_it = context.node_id_by_name.find(src_out.name);
-    if (dst_out_it == context.node_id_by_name.end() || context.nodes.at(dst_out_it->second).cell_master != src_out.cell_master) {
+    const auto dst_out_it = context.node_id_by_name.find(src_out.name());
+    if (dst_out_it == context.node_id_by_name.end() || context.nodes.at(dst_out_it->second).cellMaster() != src_out.cellMaster()) {
       continue;
     }
-    auto& dst_out = context.nodes.at(dst_out_it->second);
-    const auto existing_in = context.buffer_input_node_id_by_inst.find(dst_out.inst_name);
+    auto& dst_out = context.editClockDomainNode(dst_out_it->second);
+    const auto existing_in = context.buffer_input_node_id_by_inst.find(dst_out.instName());
     const bool has_existing_in = existing_in != context.buffer_input_node_id_by_inst.end();
     std::optional<FastStaNodeId> first_copied_in;
     std::string first_from_port;
@@ -438,8 +520,8 @@ auto copyCompleteSourceClockArcs(FastStaContext& context, const FastStaContext& 
         continue;
       }
       const auto& src_in = complete_source.nodes.at(arc.input_node_id);
-      const auto dst_in_it = context.node_id_by_name.find(src_in.name);
-      if (dst_in_it == context.node_id_by_name.end() || context.nodes.at(dst_in_it->second).inst_name != dst_out.inst_name) {
+      const auto dst_in_it = context.node_id_by_name.find(src_in.name());
+      if (dst_in_it == context.node_id_by_name.end() || context.nodes.at(dst_in_it->second).instName() != dst_out.instName()) {
         continue;
       }
       if (!first_copied_in.has_value()) {
@@ -450,109 +532,109 @@ auto copyCompleteSourceClockArcs(FastStaContext& context, const FastStaContext& 
       if (has_existing_in && existing_in->second == dst_in_it->second) {
         existing_in_copied = true;
       }
-      auto& dst_in = context.nodes.at(dst_in_it->second);
+      auto& dst_in = context.editClockDomainNode(dst_in_it->second);
       dst_in.kind = FastStaNodeKind::kBufferInput;
       dst_in.input = true;
       dst_in.inout = src_in.inout;
-      dst_in.port_name = src_in.port_name;
+      dst_in.setPortName(src_in.portName());
       if (!dst_in.input_cap_profile_available && src_in.input_cap_profile_available) {
-        dst_in.input_cap_pf = src_in.input_cap_pf;
-        dst_in.input_cap_pf_by_timing = src_in.input_cap_pf_by_timing;
+        dst_in.setInputCapPf(src_in.inputCapPf());
+        dst_in.setInputCaps(src_in.inputCaps());
         dst_in.input_cap_profile_available = true;
       }
-      if ((dst_in.slew_limit_from_master || dst_in.max_slew_ns <= 0.0) && src_in.max_slew_ns > 0.0) {
-        dst_in.setUniformSlewLimit(src_in.max_slew_ns, src_in.slew_limit_from_master);
+      if ((dst_in.slew_limit_from_master || dst_in.maxSlewNs() <= 0.0) && src_in.maxSlewNs() > 0.0) {
+        dst_in.setUniformSlewLimit(src_in.maxSlewNs(), src_in.slew_limit_from_master);
       }
       dst_out.kind = FastStaNodeKind::kBufferOutput;
       dst_out.clock_edge_triggered = dst_out.clock_edge_triggered || arc.edge_triggered;
       if (arc.edge_triggered) {
         dst_out.clock_trigger_transition = arc.trigger_transition;
       }
-      if (dst_out.clock_from_port.empty()) {
-        dst_out.clock_from_port = arc.from_port;
-        dst_out.clock_to_port = arc.to_port;
+      if (dst_out.side().clock_from_port.empty()) {
+        dst_out.editSide().clock_from_port = arc.from_port;
+        dst_out.editSide().clock_to_port = arc.to_port;
       }
       recordClockCellArc(context, dst_in_it->second, dst_out_it->second, arc.from_port, arc.to_port, arc.edge_triggered, arc.trigger_transition);
     }
     if (first_copied_in.has_value()) {
       dst_out.output = true;
       dst_out.inout = src_out.inout;
-      dst_out.port_name = src_out.port_name;
-      if (!src_out.logic_function.empty() && dst_out.logic_function.empty()) {
-        dst_out.logic_function = src_out.logic_function;
+      dst_out.setPortName(src_out.portName());
+      if (!src_out.logicFunction().empty() && dst_out.logicFunction().empty()) {
+        dst_out.setLogicFunction(src_out.logicFunction());
       }
-      if (!src_out.three_state_function.empty() && dst_out.three_state_function.empty()) {
-        dst_out.three_state_function = src_out.three_state_function;
+      if (!src_out.threeStateFunction().empty() && dst_out.threeStateFunction().empty()) {
+        dst_out.setThreeStateFunction(src_out.threeStateFunction());
       }
-      if (!dst_out.cell_master.empty()) {
-        if (const auto model = complete_source.liberty_cell_by_master.find(dst_out.cell_master); model != complete_source.liberty_cell_by_master.end()) {
+      if (!dst_out.cellMaster().empty()) {
+        if (const auto model = complete_source.liberty_cell_by_master.find(dst_out.cellMaster()); model != complete_source.liberty_cell_by_master.end()) {
           mergeSourceLibertyCell(model->second, context);
         }
       }
-      if (!dst_out.inst_name.empty()) {
-        context.buffer_output_node_id_by_inst.try_emplace(dst_out.inst_name, dst_out_it->second);
+      if (!dst_out.instName().empty()) {
+        context.buffer_output_node_id_by_inst.try_emplace(dst_out.instName(), dst_out_it->second);
         if (has_existing_in && !existing_in_copied) {
           if (existing_in->second < context.nodes.size()) {
             auto& stale = context.nodes.at(existing_in->second);
             if (stale.kind == FastStaNodeKind::kBufferInput && !context.clock_cell_output_by_input.contains(existing_in->second)) {
-              stale.kind = FastStaNodeKind::kSink;
+              context.editClockDomainNode(existing_in->second).kind = FastStaNodeKind::kSink;
             }
           }
-          context.buffer_input_node_id_by_inst[dst_out.inst_name] = *first_copied_in;
-          dst_out.clock_from_port = first_from_port;
-          dst_out.clock_to_port = first_to_port;
+          context.buffer_input_node_id_by_inst[dst_out.instName()] = *first_copied_in;
+          dst_out.editSide().clock_from_port = first_from_port;
+          dst_out.editSide().clock_to_port = first_to_port;
         } else if (!has_existing_in) {
-          context.buffer_input_node_id_by_inst.try_emplace(dst_out.inst_name, *first_copied_in);
+          context.buffer_input_node_id_by_inst.try_emplace(dst_out.instName(), *first_copied_in);
         }
       }
     }
   }
 }
 
-auto seedClockSourceNode(FastStaContext& context, const std::vector<std::string>& declared_clock, std::vector<bool>& clock_sources, std::vector<bool>& reached,
+auto seedClockSourceNode(FastStaContext& context, const DeclaredClocks& declared_clock, std::vector<bool>& clock_sources, std::vector<bool>& reached,
                          std::queue<FastStaNodeId>& ready, FastStaNodeId node_id) -> void
 {
   clock_sources.at(node_id) = true;
-  auto& node = context.nodes.at(node_id);
-  node.clock_name = declared_clock.at(node_id).empty() ? context.clock_name : declared_clock.at(node_id);
+  auto& node = context.editClockDomainNode(node_id);
+  node.editSide().clock_name = declaredClock(declared_clock, node_id).empty() ? context.clock_name : declaredClock(declared_clock, node_id);
   node.domain = FastStaNodeDomain::kClock;
   // A characterization topology deliberately starts at a buffer's input.
   // Only an explicit create_clock target cuts the upstream propagation arc.
-  if (!declared_clock.at(node_id).empty()) {
+  if (!declaredClock(declared_clock, node_id).empty()) {
     node.kind = FastStaNodeKind::kSource;
   }
   ready.push(node_id);
   reached.at(node_id) = true;
 }
 
-auto reachClockNode(FastStaContext& context, const std::vector<std::string>& declared_clock, const std::vector<bool>& clock_sources, std::vector<bool>& reached,
+auto reachClockNode(FastStaContext& context, const DeclaredClocks& declared_clock, const std::vector<bool>& clock_sources, std::vector<bool>& reached,
                     std::queue<FastStaNodeId>& ready, FastStaNodeId node_id, const std::string& parent_clock) -> void
 {
   if (clock_sources.at(node_id)) {
     return;
   }
-  auto& node = context.nodes.at(node_id);
+  auto& node = context.editClockDomainNode(node_id);
   node.domain = FastStaNodeDomain::kClock;
-  node.clock_name = declared_clock.at(node_id).empty() ? parent_clock : declared_clock.at(node_id);
+  node.editSide().clock_name = declaredClock(declared_clock, node_id).empty() ? parent_clock : declaredClock(declared_clock, node_id);
   if (!reached.at(node_id)) {
     reached.at(node_id) = true;
     ready.push(node_id);
   }
 }
 
-auto propagateClockCellArcs(FastStaContext& context, const std::vector<std::string>& declared_clock, const std::vector<std::vector<std::size_t>>& cell_arcs,
+auto propagateClockCellArcs(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& cell_arcs,
                             const std::vector<bool>& clock_sources, std::vector<bool>& reached, std::queue<FastStaNodeId>& ready, FastStaNodeId node_id,
                             FastStaNode& node) -> void
 {
   for (const auto arc_index : cell_arcs.at(node_id)) {
-    const auto& arc = context.timing_arcs.at(arc_index);
+    const auto& arc = context.logicGraph().arcs.at(arc_index);
     if (clock_sources.at(arc.to_node_id)) {
       continue;
     }
-    auto& output = context.nodes.at(arc.to_node_id);
-    const auto& model = context.liberty_cell_by_master.at(arc.cell_master);
-    const auto lookup = FastStaConstraints::caseLookup(context, output.inst_name);
-    if (!output.three_state_function.empty() && FastStaCondition::evaluate(output.three_state_function, lookup) == FastStaLogicValue::kOne) {
+    const auto& output = context.nodes.at(arc.to_node_id);
+    const auto& model = context.liberty_cell_by_master.at(context.symbol(arc.cell_master));
+    const auto lookup = FastStaConstraints::caseLookup(context, output.instName());
+    if (!output.threeStateFunction().empty() && FastStaCondition::evaluate(output.threeStateFunction(), lookup) == FastStaLogicValue::kOne) {
       continue;
     }
     const auto arc_enabled = [&](const std::string& from_port, const std::string& to_port) -> bool {
@@ -565,25 +647,25 @@ auto propagateClockCellArcs(FastStaContext& context, const std::vector<std::stri
       if (!active) {
         return false;
       }
-      return output.logic_function.empty() || FastStaCondition::isSensitized(output.logic_function, from_port, lookup) != FastStaLogicValue::kZero;
+      return output.logicFunction().empty() || FastStaCondition::isSensitized(output.logicFunction(), from_port, lookup) != FastStaLogicValue::kZero;
     };
-    if (!arc_enabled(arc.from_port, arc.to_port)) {
+    if (!arc_enabled(context.symbol(arc.from_port), context.symbol(arc.to_port))) {
       continue;
     }
-    const auto existing = context.buffer_input_node_id_by_inst.find(output.inst_name);
+    const auto existing = context.buffer_input_node_id_by_inst.find(output.instName());
     if (existing != context.buffer_input_node_id_by_inst.end() && existing->second != node_id) {
-      const auto existing_output = context.buffer_output_node_id_by_inst.find(output.inst_name);
+      const auto existing_output = context.buffer_output_node_id_by_inst.find(output.instName());
       const bool valid_existing = existing->second < context.nodes.size() && existing_output != context.buffer_output_node_id_by_inst.end()
                                   && existing_output->second == arc.to_node_id;
       const auto& existing_input = valid_existing ? context.nodes.at(existing->second) : node;
-      const auto& primary_from = output.clock_from_port.empty() ? existing_input.port_name : output.clock_from_port;
-      const auto& primary_to = output.clock_to_port.empty() ? arc.to_port : output.clock_to_port;
+      const auto& primary_from = output.side().clock_from_port.empty() ? existing_input.portName() : output.side().clock_from_port;
+      const auto& primary_to = output.side().clock_to_port.empty() ? context.symbol(arc.to_port) : output.side().clock_to_port;
       const bool primary_enabled = valid_existing && arc_enabled(primary_from, primary_to);
       if (!valid_existing || primary_enabled || model.clock_gate.has_value() || output.clock_edge_triggered) {
-        const bool same_clock_reconvergent = valid_existing && !model.clock_gate.has_value() && !output.clock_edge_triggered && !node.clock_name.empty()
-                                             && (output.clock_name.empty() || output.clock_name == node.clock_name)
-                                             && (existing_input.clock_name.empty() || existing_input.clock_name == node.clock_name)
-                                             && arc.from_port != existing_input.port_name;
+        const bool same_clock_reconvergent = valid_existing && !model.clock_gate.has_value() && !output.clock_edge_triggered && !node.side().clock_name.empty()
+                                             && (output.side().clock_name.empty() || output.side().clock_name == node.side().clock_name)
+                                             && (existing_input.side().clock_name.empty() || existing_input.side().clock_name == node.side().clock_name)
+                                             && context.symbol(arc.from_port) != existing_input.portName();
         if (!same_clock_reconvergent) {
           // The clock tree already decided which input this instance takes the clock from,
           // from the trace's own propagation arc: a clock gate, an IO pad, or a stage whose
@@ -592,75 +674,79 @@ auto propagateClockCellArcs(FastStaContext& context, const std::vector<std::stri
           continue;
         }
         recordClockCellArc(context, existing->second, arc.to_node_id, primary_from, primary_to, output.clock_edge_triggered, output.clock_trigger_transition);
-        recordClockCellArc(context, node_id, arc.to_node_id, arc.from_port, arc.to_port, false, FastStaTransition::kRise);
+        recordClockCellArc(context, node_id, arc.to_node_id, context.symbol(arc.from_port), context.symbol(arc.to_port), false, FastStaTransition::kRise);
         node.kind = FastStaNodeKind::kBufferInput;
-        reachClockNode(context, declared_clock, clock_sources, reached, ready, arc.to_node_id, node.clock_name);
+        reachClockNode(context, declared_clock, clock_sources, reached, ready, arc.to_node_id, node.side().clock_name);
         continue;
       }
       if (!context.clock_cell_output_by_input.contains(existing->second) && context.nodes.at(existing->second).kind == FastStaNodeKind::kBufferInput) {
-        context.nodes.at(existing->second).kind = FastStaNodeKind::kSink;
+        context.editClockDomainNode(existing->second).kind = FastStaNodeKind::kSink;
       }
     }
     node.kind = FastStaNodeKind::kBufferInput;
-    output.kind = FastStaNodeKind::kBufferOutput;
-    context.buffer_input_node_id_by_inst[output.inst_name] = node_id;
-    context.buffer_output_node_id_by_inst[output.inst_name] = arc.to_node_id;
-    output.clock_from_port = arc.from_port;
-    output.clock_to_port = arc.to_port;
-    recordClockCellArc(context, node_id, arc.to_node_id, arc.from_port, arc.to_port, false, FastStaTransition::kRise);
-    reachClockNode(context, declared_clock, clock_sources, reached, ready, arc.to_node_id, node.clock_name);
+    auto& edited_output = context.editClockDomainNode(arc.to_node_id);
+    edited_output.kind = FastStaNodeKind::kBufferOutput;
+    context.buffer_input_node_id_by_inst[output.instName()] = node_id;
+    context.buffer_output_node_id_by_inst[output.instName()] = arc.to_node_id;
+    edited_output.editSide().clock_from_port = context.symbol(arc.from_port);
+    edited_output.editSide().clock_to_port = context.symbol(arc.to_port);
+    recordClockCellArc(context, node_id, arc.to_node_id, context.symbol(arc.from_port), context.symbol(arc.to_port), false, FastStaTransition::kRise);
+    reachClockNode(context, declared_clock, clock_sources, reached, ready, arc.to_node_id, node.side().clock_name);
   }
 }
 
-auto propagateClockGraph(FastStaContext& context, const std::vector<std::string>& declared_clock, const std::vector<std::vector<std::size_t>>& cell_arcs,
-                         const std::vector<std::vector<std::size_t>>& launch_arcs, const std::vector<bool>& clock_sources, std::vector<bool>& reached,
-                         std::queue<FastStaNodeId>& ready) -> std::optional<std::string>
+auto propagateClockGraph(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& cell_arcs, const ClockAdjacency& launch_arcs,
+                         const std::vector<bool>& clock_sources, std::vector<bool>& reached, std::queue<FastStaNodeId>& ready) -> std::optional<std::string>
 {
   while (!ready.empty()) {
     const auto node_id = ready.front();
     ready.pop();
-    auto& node = context.nodes.at(node_id);
+    auto& node = context.editClockDomainNode(node_id);
     for (const auto net_id : node.output_net_ids) {
       auto& net = context.nets.at(net_id);
-      net.domain = FastStaNetDomain::kClock;
-      for (const auto load_id : net.load_node_ids) {
-        reachClockNode(context, declared_clock, clock_sources, reached, ready, load_id, node.clock_name);
+      if (net.domain != FastStaNetDomain::kClock) {
+        context.initial_clock_nets.try_emplace(net_id, net.domain);
+        net.domain = FastStaNetDomain::kClock;
+      }
+      for (const auto load_id : context.netLoads(net)) {
+        reachClockNode(context, declared_clock, clock_sources, reached, ready, load_id, node.side().clock_name);
       }
     }
     propagateClockCellArcs(context, declared_clock, cell_arcs, clock_sources, reached, ready, node_id, node);
     for (const auto launch_index : launch_arcs.at(node_id)) {
-      const auto& launch = context.timing_launches.at(launch_index);
-      if (declared_clock.at(launch.output_node_id).empty() || clock_sources.at(launch.output_node_id)) {
+      const auto& launch = context.logicGraph().launches.at(launch_index);
+      if (declaredClock(declared_clock, launch.output_node_id).empty() || clock_sources.at(launch.output_node_id)) {
         continue;
       }
-      const auto* declaration = FastStaConstraints::clock(context, declared_clock.at(launch.output_node_id));
+      const auto* declaration = FastStaConstraints::clock(context, declaredClock(declared_clock, launch.output_node_id));
       if (declaration != nullptr && declaration->combinational) {
         return "generated_combinational_clock_crosses_sequential_arc:" + declaration->clock_name;
       }
-      auto& output = context.nodes.at(launch.output_node_id);
+      auto& output = context.editClockDomainNode(launch.output_node_id);
       node.kind = FastStaNodeKind::kBufferInput;
       output.kind = FastStaNodeKind::kBufferOutput;
-      output.clock_from_port = launch.clock_port;
-      output.clock_to_port = launch.output_port;
+      output.editSide().clock_from_port = context.symbol(launch.clock_port);
+      output.editSide().clock_to_port = context.symbol(launch.output_port);
       output.clock_edge_triggered = true;
       output.clock_trigger_transition = launch.clock_transition;
-      context.buffer_input_node_id_by_inst[output.inst_name] = node_id;
-      context.buffer_output_node_id_by_inst[output.inst_name] = launch.output_node_id;
-      recordClockCellArc(context, node_id, launch.output_node_id, launch.clock_port, launch.output_port, true, launch.clock_transition);
-      reachClockNode(context, declared_clock, clock_sources, reached, ready, launch.output_node_id, node.clock_name);
+      context.buffer_input_node_id_by_inst[output.instName()] = node_id;
+      context.buffer_output_node_id_by_inst[output.instName()] = launch.output_node_id;
+      recordClockCellArc(context, node_id, launch.output_node_id, context.symbol(launch.clock_port), context.symbol(launch.output_port), true,
+                         launch.clock_transition);
+      reachClockNode(context, declared_clock, clock_sources, reached, ready, launch.output_node_id, node.side().clock_name);
     }
     if (node.kind == FastStaNodeKind::kBufferInput) {
       const auto output_id = findClockCellOutput(context, node_id, node);
       if (output_id < context.nodes.size() && !clock_sources.at(output_id)) {
-        reachClockNode(context, declared_clock, clock_sources, reached, ready, output_id, node.clock_name);
+        reachClockNode(context, declared_clock, clock_sources, reached, ready, output_id, node.side().clock_name);
       }
     }
   }
   return std::nullopt;
 }
 
-auto reportClockCycleDiagnostic(const FastStaContext& context, const std::vector<std::vector<FastStaNodeId>>& clock_edges,
-                                const std::vector<std::size_t>& indegree, std::size_t clock_node_count, std::size_t visited, std::size_t visited_all) -> void
+auto reportClockCycleDiagnostic(const FastStaContext& context, const ClockAdjacency& clock_edges, const std::vector<std::size_t>& indegree,
+                                std::size_t clock_node_count, std::size_t visited, std::size_t visited_all) -> void
 {
   std::vector<unsigned char> color(context.nodes.size(), 0U);
   std::vector<FastStaNodeId> parent(context.nodes.size(), kInvalidFastStaNodeId);
@@ -680,7 +766,7 @@ auto reportClockCycleDiagnostic(const FastStaContext& context, const std::vector
         stack.pop_back();
         continue;
       }
-      const auto child = edges.at(next_edge++);
+      const auto child = edges[next_edge++];
       if (color.at(child) == 0U) {
         color.at(child) = 1U;
         parent.at(child) = node_id;
@@ -703,7 +789,7 @@ auto reportClockCycleDiagnostic(const FastStaContext& context, const std::vector
       if (!detail.empty()) {
         detail += " -> ";
       }
-      detail += node.name + "[kind=" + std::to_string(static_cast<int>(node.kind)) + ",clock=" + node.clock_name
+      detail += node.name() + "[kind=" + std::to_string(static_cast<int>(node.kind)) + ",clock=" + node.side().clock_name
                 + ",indegree=" + std::to_string(indegree.at(node_id)) + "]";
     }
     CTSLOG.warn(Loc::current(), "FastSTA clock cycle: ", detail, ".");
@@ -723,20 +809,21 @@ auto reportClockCycleDiagnostic(const FastStaContext& context, const std::vector
     if (!residual.empty()) {
       residual += " -> ";
     }
-    residual += node.name + "[kind=" + std::to_string(static_cast<int>(node.kind)) + ",clock=" + node.clock_name
+    residual += node.name() + "[kind=" + std::to_string(static_cast<int>(node.kind)) + ",clock=" + node.side().clock_name
                 + ",indegree=" + std::to_string(indegree.at(node_id)) + ",outdegree=" + std::to_string(clock_edges.at(node_id).size()) + "]";
   }
   CTSLOG.warn(Loc::current(), "FastSTA clock cycle details unavailable: clock_nodes=", clock_node_count, ", visited_clock=", visited,
               ", visited_all=", visited_all, ", residual_clock_nodes=", residual_count, ", sample=", residual, ".");
 }
 
-auto buildAndValidateClockGraph(const FastStaContext& context, const std::vector<bool>& clock_sources, std::vector<std::vector<FastStaNodeId>>& clock_edges)
+auto buildAndValidateClockGraph(const FastStaContext& context, const std::vector<bool>& clock_sources, ClockAdjacency& clock_edges)
     -> std::optional<std::string>
 {
-  clock_edges.assign(context.nodes.size(), {});
+  clock_edges.offsets.resize(context.nodes.size() + 1U);
   std::vector<std::size_t> indegree(context.nodes.size(), 0U);
   std::size_t clock_node_count = 0U;
   for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
+    clock_edges.offsets[node_id] = clock_edges.edges.size();
     const auto& node = context.nodes.at(node_id);
     if (node.domain != FastStaNodeDomain::kClock) {
       continue;
@@ -745,20 +832,21 @@ auto buildAndValidateClockGraph(const FastStaContext& context, const std::vector
     if (node.kind == FastStaNodeKind::kBufferInput) {
       const auto output_id = findClockCellOutput(context, node_id, node);
       if (output_id < context.nodes.size() && !clock_sources.at(output_id)) {
-        clock_edges.at(node_id).push_back(output_id);
+        clock_edges.edges.push_back(FastStaPointIndexOf(output_id));
         ++indegree.at(output_id);
       }
     }
     for (const auto net_id : node.output_net_ids) {
-      for (const auto load_id : context.nets.at(net_id).load_node_ids) {
+      for (const auto load_id : context.netLoads(context.nets.at(net_id))) {
         if (clock_sources.at(load_id)) {
           continue;
         }
-        clock_edges.at(node_id).push_back(load_id);
+        clock_edges.edges.push_back(FastStaPointIndexOf(load_id));
         ++indegree.at(load_id);
       }
     }
   }
+  clock_edges.offsets.back() = clock_edges.edges.size();
   std::queue<FastStaNodeId> ready;
   for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
     if (context.nodes.at(node_id).domain == FastStaNodeDomain::kClock && indegree.at(node_id) == 0U) {
@@ -802,9 +890,8 @@ struct OwnedClockScopeScratch
   std::uint32_t generation = 0U;
 };
 
-auto expandOwnedClockScopeFor(const FastStaContext& context, const std::vector<std::vector<FastStaNodeId>>& clock_edges,
-                              const std::vector<std::vector<FastStaNodeId>>& reverse_edges, OwnedClockScopeScratch& scratch, const std::string& clock_name,
-                              std::vector<FastStaNodeId>& owned_nodes) -> void
+auto expandOwnedClockScopeFor(const FastStaContext& context, const ClockAdjacency& clock_edges, const ClockAdjacency& reverse_edges,
+                              OwnedClockScopeScratch& scratch, const std::string& clock_name, std::vector<FastStaNodeId>& owned_nodes) -> void
 {
   if (owned_nodes.empty()) {
     return;
@@ -815,7 +902,7 @@ auto expandOwnedClockScopeFor(const FastStaContext& context, const std::vector<s
       return false;
     }
     const auto& node = context.nodes.at(id);
-    return node.domain == FastStaNodeDomain::kClock && (clock_name.empty() || node.clock_name == clock_name);
+    return node.domain == FastStaNodeDomain::kClock && (clock_name.empty() || node.side().clock_name == clock_name);
   };
   ++scratch.generation;
   if (scratch.generation == 0U) {
@@ -832,7 +919,7 @@ auto expandOwnedClockScopeFor(const FastStaContext& context, const std::vector<s
   }
 
   scratch.forward_visited.clear();
-  const auto run_bfs = [&](const std::vector<std::vector<FastStaNodeId>>& adj, std::vector<std::uint32_t>& mark, bool record_visited) -> void {
+  const auto run_bfs = [&](const ClockAdjacency& adj, std::vector<std::uint32_t>& mark, bool record_visited) -> void {
     scratch.queue.clear();
     for (const auto id : owned_nodes) {
       if (same_owner_clock(id) && mark.at(id) != gen) {
@@ -871,7 +958,7 @@ auto expandOwnedClockScopeFor(const FastStaContext& context, const std::vector<s
   owned_nodes.insert(owned_nodes.end(), scratch.additions.begin(), scratch.additions.end());
 }
 
-auto expandOwnedClockScope(FastStaContext& context, const std::vector<std::vector<FastStaNodeId>>& clock_edges) -> void
+auto expandOwnedClockScope(FastStaContext& context, const ClockAdjacency& clock_edges) -> void
 {
   const bool has_primary = context.owner_clock_scope_available && !context.owned_clock_node_ids.empty();
   const bool has_scoped = std::ranges::any_of(context.clock_scopes, [](const auto& scope) { return !scope.owned_clock_node_ids.empty(); });
@@ -879,17 +966,15 @@ auto expandOwnedClockScope(FastStaContext& context, const std::vector<std::vecto
     return;
   }
   const auto node_count = context.nodes.size();
-  std::vector<std::vector<FastStaNodeId>> reverse_edges(node_count);
-  for (FastStaNodeId from = 0U; from < clock_edges.size(); ++from) {
-    if (from >= node_count || context.nodes.at(from).domain != FastStaNodeDomain::kClock) {
-      continue;
-    }
-    for (const auto to : clock_edges.at(from)) {
-      if (to < node_count && context.nodes.at(to).domain == FastStaNodeDomain::kClock) {
-        reverse_edges.at(to).push_back(from);
+  const auto reverse_edges = buildClockAdjacency(node_count, [&](const auto& add) {
+    for (FastStaNodeId from = 0U; from < clock_edges.size(); ++from) {
+      for (const auto to : clock_edges.at(from)) {
+        if (context.nodes[to].domain == FastStaNodeDomain::kClock) {
+          add(to, from);
+        }
       }
     }
-  }
+  });
   OwnedClockScopeScratch scratch;
   scratch.forward_mark.assign(node_count, 0U);
   scratch.backward_mark.assign(node_count, 0U);
@@ -934,8 +1019,7 @@ auto cacheResidentClockBridgeFacts(FastStaContext& context) -> void
   }
 }
 
-auto resolveGeneratedClocks(FastStaContext& context, const std::vector<std::string>& declared_clock, const std::vector<std::vector<FastStaNodeId>>& clock_edges)
-    -> std::optional<std::string>
+auto resolveGeneratedClocks(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& clock_edges) -> std::optional<std::string>
 {
   std::queue<FastStaNodeId> ready;
   for (auto& declaration : context.constraints.clocks) {
@@ -947,13 +1031,14 @@ auto resolveGeneratedClocks(FastStaContext& context, const std::vector<std::stri
     for (const auto& source : declaration.generated_sources) {
       for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
         const auto& node = context.nodes.at(node_id);
-        if (node.clock_name.empty() || node.clock_name == declaration.clock_name || !FastStaConstraints::matches(context, source, node_id, node.clock_name)) {
+        if (node.side().clock_name.empty() || node.side().clock_name == declaration.clock_name
+            || !FastStaConstraints::matches(context, source, node_id, node.side().clock_name)) {
           continue;
         }
-        if (!master.empty() && master != node.clock_name) {
+        if (!master.empty() && master != node.side().clock_name) {
           return "generated_clock_master_ambiguous:" + declaration.clock_name;
         }
-        master = node.clock_name;
+        master = node.side().clock_name;
         source_nodes.push_back(node_id);
       }
     }
@@ -980,13 +1065,13 @@ auto resolveGeneratedClocks(FastStaContext& context, const std::vector<std::stri
         }
       }
     }
-    for (FastStaNodeId node_id = 0U; node_id < declared_clock.size(); ++node_id) {
-      if (declared_clock.at(node_id) == declaration.clock_name && !source_reachable.at(node_id)) {
+    for (const auto& [node_id, name] : declared_clock) {
+      if (name == declaration.clock_name && !source_reachable.at(node_id)) {
         // The target cannot be reached from the source through the clock graph. That is
         // expected when a black box sits in between, as with a PLL output, and is not
         // evidence that the declaration is wrong: the waveform is resolved from the
         // declaration itself. Report it, and keep the source checks above fatal.
-        CTSLOG.warn(Loc::current(), "FastSTA: generated clock \"", declaration.clock_name, "\" target \"", context.nodes.at(node_id).name,
+        CTSLOG.warn(Loc::current(), "FastSTA: generated clock \"", declaration.clock_name, "\" target \"", context.nodes.at(node_id).name(),
                     "\" is not reachable from its source through the clock graph; a black-box boundary is assumed.");
       }
     }
@@ -1013,33 +1098,40 @@ auto resolveGeneratedClocks(FastStaContext& context, const std::vector<std::stri
 auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete_source) -> std::optional<std::string>
 {
   resetClockDomainState(context);
-  std::vector<std::string> declared_clock(context.nodes.size());
+  DeclaredClocks declared_clock;
   if (auto error = bindDeclaredClockTargets(context, complete_source, declared_clock); error.has_value()) {
     return error;
   }
-  std::vector<std::vector<std::size_t>> cell_arcs(context.nodes.size());
-  std::vector<std::vector<std::size_t>> launch_arcs(context.nodes.size());
-  for (std::size_t index = 0U; index < context.timing_launches.size(); ++index) {
-    const auto& launch = context.timing_launches.at(index);
+  for (const auto& launch : context.logicGraph().launches) {
     if (launch.clock_node_id >= context.nodes.size() || launch.output_node_id >= context.nodes.size()) {
       return "clock_launch_node_out_of_range";
     }
-    launch_arcs.at(launch.clock_node_id).push_back(index);
   }
-  for (std::size_t arc_index = 0U; arc_index < context.timing_arcs.size(); ++arc_index) {
-    const auto& arc = context.timing_arcs.at(arc_index);
+  for (const auto& arc : context.logicGraph().arcs) {
     if (arc.from_node_id >= context.nodes.size() || arc.to_node_id >= context.nodes.size()) {
       return "clock_arc_node_out_of_range";
     }
-    cell_arcs.at(arc.from_node_id).push_back(arc_index);
   }
+  auto cell_arcs = buildClockAdjacency(context.nodes.size(), [&](const auto& add) {
+    for (std::size_t i = 0U; i < context.logicGraph().arcs.size(); ++i) {
+      add(context.logicGraph().arcs[i].from_node_id, i);
+    }
+  });
+  auto launch_arcs = buildClockAdjacency(context.nodes.size(), [&](const auto& add) {
+    for (std::size_t i = 0U; i < context.logicGraph().launches.size(); ++i) {
+      const auto& launch = context.logicGraph().launches[i];
+      if (declared_clock.contains(launch.output_node_id)) {
+        add(launch.clock_node_id, i);
+      }
+    }
+  });
   std::queue<FastStaNodeId> ready;
   std::vector<bool> clock_sources(context.nodes.size(), false);
   std::vector<bool> reached(context.nodes.size(), false);
   for (const auto node_id : context.clock_source_node_ids) {
     seedClockSourceNode(context, declared_clock, clock_sources, reached, ready, node_id);
   }
-  if (complete_source != nullptr && context.timing_arcs.empty()) {
+  if (complete_source != nullptr && context.logicGraph().arcs.empty()) {
     copyCompleteSourceClockArcs(context, *complete_source);
   }
   if (auto error = propagateClockGraph(context, declared_clock, cell_arcs, launch_arcs, clock_sources, reached, ready); error.has_value()) {
@@ -1050,8 +1142,8 @@ auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete
     if (declaration.kind != SdcClockDecl::Kind::kGenerated) {
       continue;
     }
-    for (FastStaNodeId node_id = 0U; node_id < declared_clock.size(); ++node_id) {
-      if (declared_clock.at(node_id) != declaration.clock_name || reached.at(node_id)) {
+    for (const auto& [node_id, name] : declared_clock) {
+      if (name != declaration.clock_name || reached.at(node_id)) {
         continue;
       }
       // A generated clock whose target is separated from its master by a black
@@ -1075,22 +1167,24 @@ auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete
       continue;
     }
     const auto& output = context.nodes.at(output_id);
-    const auto primary = context.buffer_input_node_id_by_inst.find(output.inst_name);
+    const auto primary = context.buffer_input_node_id_by_inst.find(output.instName());
     const auto primary_id = primary != context.buffer_input_node_id_by_inst.end() ? primary->second : kInvalidFastStaNodeId;
     std::erase_if(arcs, [&](const FastStaClockCellArc& arc) -> bool {
       if (arc.input_node_id == primary_id || arc.input_node_id >= context.nodes.size()) {
         return false;
       }
-      auto& input = context.nodes.at(arc.input_node_id);
-      if (input.clock_name == output.clock_name) {
+      const auto& input = context.nodes.at(arc.input_node_id);
+      if (input.side().clock_name == output.side().clock_name) {
         return false;
       }
-      input.kind = context.initial_node_kinds.at(arc.input_node_id);
+      context.editPreparedNode(arc.input_node_id).kind = context.initialNodeState(arc.input_node_id).first;
       context.clock_cell_output_by_input.erase(arc.input_node_id);
       return true;
     });
   }
-  std::vector<std::vector<FastStaNodeId>> clock_edges;
+  cell_arcs = {};
+  launch_arcs = {};
+  ClockAdjacency clock_edges;
   if (auto error = buildAndValidateClockGraph(context, clock_sources, clock_edges); error.has_value()) {
     return error;
   }
@@ -1103,6 +1197,9 @@ auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete
 
 auto FastStaConstraints::caseLookup(const FastStaContext& context, const std::string& inst_name) -> FastStaCondition::PinValueLookup
 {
+  if (context.case_values.empty()) {
+    return [](const std::string&) -> std::optional<bool> { return std::nullopt; };
+  }
   return [&context, inst_name](const std::string& port) -> std::optional<bool> {
     const auto name = inst_name.empty() ? port : inst_name + "/" + port;
     const auto found = context.case_values.find(name);
@@ -1145,13 +1242,13 @@ auto FastStaConstraints::matches(const FastStaContext& context, const SdcObjectR
     return false;
   }
   if (object.kind == SdcObjectKind::kNet) {
-    if (node.incoming_net_id < context.nets.size() && (object.name == context.nets.at(node.incoming_net_id).name)) {
+    if (node.incoming_net_id < context.nets.size() && (object.name == context.nets.at(node.incoming_net_id).name())) {
       return true;
     }
     return std::ranges::any_of(node.output_net_ids,
-                               [&](auto net_id) -> bool { return net_id < context.nets.size() && (object.name == context.nets.at(net_id).name); });
+                               [&](auto net_id) -> bool { return net_id < context.nets.size() && (object.name == context.nets.at(net_id).name()); });
   }
-  return node.name == object.name;
+  return node.name() == object.name;
 }
 
 auto FastStaConstraints::clock(const FastStaContext& context, const std::string& name) -> const SdcClockDecl*
@@ -1182,12 +1279,19 @@ auto FastStaConstraints::phase(const FastStaContext& context, const std::string&
   return transition == FastStaTransition::kRise ? 0.0 : 0.5 * context.clock_period_ns;
 }
 
-auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* complete_source) -> std::optional<std::string>
+auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* complete_source, const std::function<void(FastStaNodeId)>& record)
+    -> std::optional<std::string>
 {
+  struct ResetJournal
+  {
+    FastStaContext& context;
+    ~ResetJournal() { context.prepare_node_undo = nullptr; }
+  } reset{context};
+  context.prepare_node_undo = record ? &record : nullptr;
   if (complete_source != nullptr) {
     if (!complete_source->timing_valid || !context.propagate_all_clocks || !complete_source->propagate_all_clocks
         || context.input_constraints != complete_source->input_constraints || context.clock_name != complete_source->clock_name
-        || context.clock_net_name != complete_source->clock_net_name || !context.timing_arcs.empty() || !context.timing_launches.empty())
+        || context.clock_net_name != complete_source->clock_net_name || !context.logicGraph().arcs.empty() || !context.logicGraph().launches.empty())
       return "clock_projection_constraint_authority_mismatch";
     context.constraints = complete_source->constraints;
   }
@@ -1214,25 +1318,69 @@ auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* 
   // Invalid syntax or an incomplete gate model is a cell-model property.
   // Keep actual case/sensitization evaluation in propagation, but do not repeat
   // the identical validity check for every instance and every pin of a master.
-  std::unordered_set<std::string> validated_models;
-  for (const auto& node : context.nodes) {
-    const auto model = context.liberty_cell_by_master.find(node.cell_master);
-    if (model == context.liberty_cell_by_master.end() || !validated_models.insert(node.cell_master).second) {
-      continue;
+  const auto validate_model = [&](const FastStaNode& node) -> std::optional<std::string> {
+    const auto model = context.liberty_cell_by_master.find(node.cellMaster());
+    if (model == context.liberty_cell_by_master.end()) {
+      return std::nullopt;
     }
+    const auto lookup = caseLookup(context, node.instName());
     for (const auto& arc : model->second.timing_arcs) {
-      if (FastStaCondition::evaluate(arc.when, caseLookup(context, node.inst_name)) == FastStaLogicValue::kInvalid) {
-        return "invalid_liberty_when:" + node.name;
+      if (FastStaCondition::evaluate(arc.when, lookup) == FastStaLogicValue::kInvalid) {
+        return "invalid_liberty_when:" + node.name();
       }
     }
-    if (model->second.clock_gate.has_value() && gateActive(context, node.inst_name, *model->second.clock_gate) == FastStaLogicValue::kInvalid) {
-      return "invalid_liberty_clock_gate:" + node.name;
+    if (model->second.clock_gate && gateActive(context, node.instName(), *model->second.clock_gate) == FastStaLogicValue::kInvalid) {
+      return "invalid_liberty_clock_gate:" + node.name();
+    }
+    return std::nullopt;
+  };
+  const auto workers = !omp_in_parallel() && context.nodes.size() >= 65536U ? static_cast<int>(context.worker_count) : 1;
+  if (workers > 1) {
+    std::vector<std::unordered_map<std::string_view, FastStaNodeId>> first_models(workers);
+    std::vector<std::exception_ptr> errors(workers);
+#pragma omp parallel for schedule(static) num_threads(workers)
+    for (int shard = 0; shard < workers; ++shard) {
+      try {
+        const auto end = context.nodes.size() * (shard + 1U) / workers;
+        for (FastStaNodeId id = context.nodes.size() * shard / workers; id < end; ++id) {
+          first_models[shard].try_emplace(context.nodes[id].cellMaster(), id);
+        }
+      } catch (...) {
+        errors[shard] = std::current_exception();
+      }
+    }
+    std::unordered_set<std::string_view> seen;
+    std::vector<FastStaNodeId> first_nodes;
+    for (int shard = 0; shard < workers; ++shard) {
+      if (errors[shard]) {
+        std::rethrow_exception(errors[shard]);
+      }
+      for (const auto& [master, id] : first_models[shard]) {
+        if (seen.insert(master).second) {
+          first_nodes.push_back(id);
+        }
+      }
+    }
+    std::ranges::sort(first_nodes);
+    for (const auto id : first_nodes) {
+      if (auto error = validate_model(context.nodes[id])) {
+        return error;
+      }
+    }
+  } else {
+    std::unordered_set<std::string_view> seen;
+    for (const auto& node : context.nodes) {
+      if (seen.insert(node.cellMaster()).second) {
+        if (auto error = validate_model(node)) {
+          return error;
+        }
+      }
     }
   }
   for (const auto& [node_id, caps] : context.unconstrained_io_caps) {
-    auto& node = context.nodes.at(node_id);
-    node.input_cap_pf_by_timing = caps;
-    node.input_cap_pf = std::max({caps.at(0).at(0), caps.at(0).at(1), caps.at(1).at(0), caps.at(1).at(1)});
+    auto& node = context.editPreparedNode(node_id);
+    node.setInputCaps(caps);
+    node.setInputCapPf(std::max({caps.at(0).at(0), caps.at(0).at(1), caps.at(1).at(0), caps.at(1).at(1)}));
   }
   if (auto error = resolveClockDomains(context, complete_source); error.has_value()) {
     return error;

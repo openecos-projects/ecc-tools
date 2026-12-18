@@ -439,7 +439,9 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
       = design->createInstance("OLD_PWR_PAD", "IO_FILL_A", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, 0, 0);
   design->connectPinToSpecialNet(rename_inst->get_pin("VDD"), vdd_snet);
 
-  design->createInstance("u_macro", "MACRO_WITH_CUT_PIN", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, 1000, 1000);
+  auto* macro = design->createInstance("u_macro", "MACRO_WITH_CUT_PIN", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0,
+                                       1000, 1000);
+  const bool pg_pin_was_lazy = macro != nullptr && macro->find_existing_pin("VDD") == nullptr;
   design->createInstance("pad_pll_avdd", "PAD_AVDD", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, 1000, 0);
 
   FPDM.getConfig() = Config();
@@ -526,6 +528,10 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
   idb::IdbPin* avdd_io = design->get_io_pin_list()->find_pin("PLL_AVDD");
   passed = check(avdd_io != nullptr && avdd_io->is_special_net_pin() && avdd_io->get_term() != nullptr && avdd_io->get_term()->is_special_net(),
                  "Standalone netlist supply PAD bound via scoped PG rule must export a + SPECIAL top-level pin")
+           && passed;
+  auto* macro_pin = macro == nullptr ? nullptr : macro->find_existing_pin("VDD");
+  passed = check(pg_pin_was_lazy && macro_pin != nullptr && macro_pin->get_port_box_list().size() == 2,
+                 "iFP must wrap the placed macro's initially lazy PG pin with both port shapes")
            && passed;
 
   const std::string out_def = directory + "/sync_halo_tracks.def";

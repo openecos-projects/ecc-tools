@@ -24,12 +24,16 @@
 #include "data_manager/design/ClockDAG.hh"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <compare>
 #include <deque>
 #include <limits>
 #include <queue>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -49,6 +53,23 @@ constexpr std::size_t kMaxClockGraphIssues = 64U;
 auto PinName(const Pin* pin) -> std::string
 {
   return Design::getPinFullName(pin);
+}
+
+auto SortPinsByName(const std::vector<Pin*>& pins) -> std::vector<Pin*>
+{
+  auto sorted = pins;
+  if (pins.size() < 16U) {
+    std::ranges::sort(sorted, [](const Pin* lhs, const Pin* rhs) { return PinName(lhs) < PinName(rhs); });
+    return sorted;
+  }
+  std::vector<std::pair<std::string, Pin*>> named;
+  named.reserve(pins.size());
+  for (auto* pin : pins) {
+    named.emplace_back(PinName(pin), pin);
+  }
+  std::ranges::sort(named, {}, &std::pair<std::string, Pin*>::first);
+  std::ranges::transform(named, sorted.begin(), &std::pair<std::string, Pin*>::second);
+  return sorted;
 }
 
 auto NetName(const Net* net) -> std::string
@@ -255,48 +276,32 @@ auto SetIssueCode(ClockGraphIssue& issue, ClockGraphIssueCode code) -> void
 
 auto FinishTopologicalOrder(ClockDAG::ClockGraph& graph) -> bool
 {
-  std::unordered_map<const Pin*, std::size_t> in_degree;
-  in_degree.reserve(graph.pins.size());
-  for (auto* pin : graph.pins) {
-    in_degree[pin] = 0U;
-  }
-  for (const auto& [unused_pin, arcs] : graph.outgoing_arcs) {
-    (void) unused_pin;
-    for (const auto& arc : arcs) {
-      ++in_degree[arc.to];
-    }
-  }
-
-  struct ReadyPin
+  struct OrderedPin
   {
     std::string name;
-    std::size_t ordinal = 0U;
-    Pin* pin = nullptr;
+    std::size_t in_degree = 0U;
   };
-  const auto ready_greater = [](const ReadyPin& lhs, const ReadyPin& rhs) -> bool {
-    if (lhs.name != rhs.name) {
-      return lhs.name > rhs.name;
-    }
-    return lhs.ordinal > rhs.ordinal;
-  };
-  std::unordered_map<const Pin*, std::size_t> pin_ordinals;
-  pin_ordinals.reserve(graph.pins.size());
-  for (std::size_t ordinal = 0U; ordinal < graph.pins.size(); ++ordinal) {
-    pin_ordinals.emplace(graph.pins.at(ordinal), ordinal);
+  std::vector<OrderedPin> pins;
+  pins.reserve(graph.pins.size());
+  boost::unordered_flat_map<const Pin*, std::size_t> ordinals;
+  ordinals.reserve(graph.pins.size());
+  for (auto* pin : graph.pins) {
+    ordinals.emplace(pin, pins.size());
+    pins.push_back({PinName(pin), 0U});
   }
-  for (auto& [unused_pin, arcs] : graph.outgoing_arcs) {
-    (void) unused_pin;
-    std::ranges::sort(arcs, [&pin_ordinals](const ClockDAG::Arc& lhs, const ClockDAG::Arc& rhs) -> bool {
-      const auto lhs_name = PinName(lhs.to);
-      const auto rhs_name = PinName(rhs.to);
-      return lhs_name != rhs_name ? lhs_name < rhs_name : pin_ordinals.at(lhs.to) < pin_ordinals.at(rhs.to);
-    });
+  const auto key = [&](std::size_t ordinal) { return std::tuple<std::string_view, std::size_t>{pins[ordinal].name, ordinal}; };
+  for (auto& [pin, arcs] : graph.outgoing_arcs) {
+    for (const auto& arc : arcs) {
+      ++pins[ordinals.at(arc.to)].in_degree;
+    }
+    std::ranges::sort(arcs, [&](const ClockDAG::Arc& lhs, const ClockDAG::Arc& rhs) { return key(ordinals.at(lhs.to)) < key(ordinals.at(rhs.to)); });
   }
 
-  std::priority_queue<ReadyPin, std::vector<ReadyPin>, decltype(ready_greater)> ready(ready_greater);
-  for (auto* pin : graph.pins) {
-    if (in_degree[pin] == 0U) {
-      ready.push(ReadyPin{.name = PinName(pin), .ordinal = pin_ordinals.at(pin), .pin = pin});
+  const auto ready_greater = [&](std::size_t lhs, std::size_t rhs) { return key(lhs) > key(rhs); };
+  std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(ready_greater)> ready(ready_greater);
+  for (std::size_t ordinal = 0U; ordinal < pins.size(); ++ordinal) {
+    if (pins[ordinal].in_degree == 0U) {
+      ready.push(ordinal);
       ++graph.build_work.ready_push_count;
     }
   }
@@ -304,7 +309,7 @@ auto FinishTopologicalOrder(ClockDAG::ClockGraph& graph) -> bool
   graph.topological_pins.clear();
   graph.topological_pins.reserve(graph.pins.size());
   while (!ready.empty()) {
-    auto* pin = ready.top().pin;
+    auto* pin = graph.pins[ready.top()];
     ready.pop();
     ++graph.build_work.ready_pop_count;
     graph.topological_pins.push_back(pin);
@@ -314,13 +319,9 @@ auto FinishTopologicalOrder(ClockDAG::ClockGraph& graph) -> bool
     }
     for (const auto& arc : arc_iter->second) {
       ++graph.build_work.arc_relaxation_count;
-      auto degree_iter = in_degree.find(arc.to);
-      if (degree_iter == in_degree.end() || degree_iter->second == 0U) {
-        continue;
-      }
-      --degree_iter->second;
-      if (degree_iter->second == 0U) {
-        ready.push(ReadyPin{.name = PinName(arc.to), .ordinal = pin_ordinals.at(arc.to), .pin = arc.to});
+      const auto ordinal = ordinals.at(arc.to);
+      if (pins[ordinal].in_degree != 0U && --pins[ordinal].in_degree == 0U) {
+        ready.push(ordinal);
         ++graph.build_work.ready_push_count;
       }
     }
@@ -548,7 +549,7 @@ auto ClockDAG::rebuild(const std::vector<Clock*>& clocks) -> bool
     }
     std::ranges::sort(nets, NetLess);
 
-    std::unordered_map<const Pin*, const Net*> owning_net_by_pin;
+    boost::unordered_flat_map<const Pin*, const Net*> owning_net_by_pin;
     for (auto* net : nets) {
       AppendNet(graph, net);
       auto* driver = net->get_driver();
@@ -575,9 +576,9 @@ auto ClockDAG::rebuild(const std::vector<Clock*>& clocks) -> bool
         AppendPin(graph, driver);
       }
 
-      auto loads = net->get_loads();
-      std::ranges::sort(loads, [](const Pin* lhs, const Pin* rhs) -> bool { return PinName(lhs) < PinName(rhs); });
-      std::unordered_set<const Pin*> local_loads;
+      const auto loads = SortPinsByName(net->get_loads());
+      boost::unordered_flat_set<const Pin*> local_loads;
+      local_loads.reserve(loads.size());
       for (auto* load : loads) {
         if (load == nullptr) {
           auto issue = MakeIssue(clock, ClockGraphIssueCode::kMissingNetLoad, "explicit clock net contains a null load pin");
@@ -692,8 +693,7 @@ auto ClockDAG::rebuild(const std::vector<Clock*>& clocks) -> bool
       add_issue(graph, MakeIssue(clock, ClockGraphIssueCode::kGraphCycle, "clock graph contains a cycle"));
     } else {
       const auto reachable = ReachablePins(graph, source_pin);
-      auto declared_loads = clock->get_loads();
-      std::ranges::sort(declared_loads, [](const Pin* lhs, const Pin* rhs) -> bool { return PinName(lhs) < PinName(rhs); });
+      const auto declared_loads = SortPinsByName(clock->get_loads());
       for (auto* load : declared_loads) {
         if (load == nullptr || !graph.pin_set.contains(load)) {
           auto issue = MakeIssue(clock, ClockGraphIssueCode::kForeignPinMembership, "declared clock sink is absent from explicit net membership");

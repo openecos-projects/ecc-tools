@@ -25,6 +25,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,7 +36,7 @@ namespace fast_sta_dmp {
 class DriverRampSolver;
 }
 
-enum class FastStaTransition
+enum class FastStaTransition : std::uint8_t
 {
   kRise,
   kFall

@@ -10,6 +10,7 @@ struct LibSupplyPin
 {
   std::string pg_type;
   std::string voltage_name;
+  auto operator==(const LibSupplyPin&) const -> bool = default;
 };
 
 }  // namespace idb

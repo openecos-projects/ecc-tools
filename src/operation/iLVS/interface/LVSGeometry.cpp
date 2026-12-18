@@ -586,7 +586,7 @@ void LVSInterface::wrapSpecialNetWireData(idb::IdbDesign* design, DefData& def_d
           if (wire == nullptr) {
             continue;
           }
-          for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+          for (idb::IdbSpecialWireSegment* segment : wire->segments()) {
             if (segment == nullptr || segment->get_layer() == nullptr || !segment->get_layer()->is_routing()) {
               continue;
             }
@@ -642,7 +642,7 @@ void LVSInterface::wrapSpecialNetViaData(idb::IdbDesign* design, DefData& def_da
           if (wire == nullptr) {
             continue;
           }
-          for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+          for (idb::IdbSpecialWireSegment* segment : wire->segments()) {
             if (segment != nullptr && segment->is_via()) {
               for (auto* via : segment->get_via_list()) {
                 wrapRoutingDataVia(via, *routing_graph);

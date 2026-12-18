@@ -43,9 +43,14 @@ END DESIGN
 """
     (root / "io.def").write_text(design.format(pins=pins, power_io="( PIN PVDD )", ground_io="( PIN PVSS )"))
     (root / "no_io.def").write_text(design.format(pins="", power_io="", ground_io=""))
+    wildcard = design.replace("( u0 VP )", "( * VP )").replace("( u0 VG )", "( * VG )")
+    (root / "wildcard.def").write_text(wildcard.format(pins=pins, power_io="( PIN PVDD )", ground_io="( PIN PVSS )"))
     (root / "supply.ploc").write_text("supply 108 203 M1 VDD\nreturn 108 211 M1 VSS\n")
     (root / "power.tsv").write_text(
         "# mode=average\n" + POWER_HEADER + "0\t\t\tu0\t\t\t1\t0.001\t0\t0\n"
+    )
+    (root / "pin_power.tsv").write_text(
+        "# mode=average\n" + POWER_HEADER + "0\t\t\tu0\tVP\tVG\t1\t0.001\t0\t0\n"
     )
     (root / "tech.txt").write_text("METAL M1 { RESISTANCE 0.1 EM 1 }\nMETAL M2 { RESISTANCE 0.1 EM 1 }\n")
     (root / "protected").mkdir()
@@ -111,6 +116,10 @@ destroy_emir
 init_emir {*}$common -temp_directory_path protected -add_ploc_from_top_def 1
 run_emir
 destroy_emir
+def_init -path wildcard.def
+init_emir -power pin_power.tsv -technology_file_path tech.txt -thread_number 1 -temp_directory_path tcl_wildcard -ploc_files {supply.ploc}
+run_emir
+destroy_emir
 set fh [open passed w]
 puts $fh PASS
 close $fh
@@ -119,8 +128,21 @@ flow_exit
     result = subprocess.run([binary, "-script", str(script)], cwd=root, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0 and (root / "passed").exists(), result.stdout + result.stderr
     assert (root / "protected" / "keep").read_text() == "prior result"
-    for name in ("tcl_io", "tcl_file", "tcl_zero", "protected"):
+    for name in ("tcl_io", "tcl_file", "tcl_zero", "protected", "tcl_wildcard"):
         assert source_counts(root / name) == {"VDD": 1, "VSS": 1}, name
+
+    coverage = root / "tcl_wildcard" / "emir_reporter" / "supply_coverage.rpt"
+    summary = {}
+    for line in coverage.read_text().splitlines():
+        if line and not line.startswith("#"):
+            key, value = line.split()
+            summary[key] = float(value)
+    assert math.isclose(summary["total_explicit_supply_power_w"], 0.001, rel_tol=1e-9, abs_tol=1e-12), summary
+    assert math.isclose(summary["power_side_analyzed_w"], 0.001, rel_tol=1e-9, abs_tol=1e-12), summary
+    assert summary["incomplete_supply_power_w"] == 0.0, summary
+    assert summary["unmapped_power_current_a"] == 0.0, summary
+    assert summary["unmapped_ground_current_a"] == 0.0, summary
+    assert summary["supplies_without_both_contacts"] == 0.0, summary
 
     # Opt-in does not invent a source when DEF has only routed PG geometry.
     # Also verify recoverable error in Tcl catch without ECC_LOGGER_THROW_ON_ERROR.

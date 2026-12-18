@@ -25,6 +25,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -51,11 +52,41 @@ enum class Polarity
   kInverted,
 };
 
+// Extrema in one timing analysis, indexed by the transition at the input.
+struct EdgeArrivalWindow
+{
+  std::array<double, 2U> min_ns{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+  std::array<double, 2U> max_ns{-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+
+  void include(const EdgeArrivalWindow& other)
+  {
+    for (std::size_t edge = 0U; edge < min_ns.size(); ++edge) {
+      min_ns[edge] = std::min(min_ns[edge], other.min_ns[edge]);
+      max_ns[edge] = std::max(max_ns[edge], other.max_ns[edge]);
+    }
+  }
+
+  [[nodiscard]] auto spread() const -> double { return std::max({0.0, max_ns[0] - min_ns[0], max_ns[1] - min_ns[1]}); }
+
+  [[nodiscard]] auto followedBy(const EdgeArrivalWindow& next, bool inverts = false) const -> EdgeArrivalWindow
+  {
+    EdgeArrivalWindow result;
+    for (std::size_t edge = 0U; edge < min_ns.size(); ++edge) {
+      const auto local = edge ^ static_cast<std::size_t>(inverts);
+      result.min_ns[edge] = min_ns[edge] + next.min_ns[local];
+      result.max_ns[edge] = max_ns[edge] + next.max_ns[local];
+    }
+    return result;
+  }
+};
+
 struct LoadAccessGeometry
 {
   Point<int> point;
   std::optional<Rect<int>> macro_box = std::nullopt;
   std::optional<std::vector<int32_t>> pin_layers = std::nullopt;
+  double movable_cell_span_dbu = 0.0;
+  std::optional<Rect<int>> cell_footprint = std::nullopt;
 };
 
 struct ClockLoad
@@ -72,6 +103,22 @@ struct ClockLoad
   Pin* pin = nullptr;
   const FastStaLibertyCell* receiver_cell = nullptr;
   ClockPinElectricalLimits electrical{};
+  std::size_t downstream_depth = 0U;
+  std::size_t downstream_buffers = 0U;
+  std::optional<std::size_t> downstream_generated_depth = std::nullopt;
+  EdgeArrivalWindow late_arrivals;
+
+  [[nodiscard]] auto lateWindow() const -> EdgeArrivalWindow
+  {
+    auto window = late_arrivals;
+    for (std::size_t edge = 0U; edge < window.min_ns.size(); ++edge) {
+      if (window.min_ns[edge] > window.max_ns[edge]) {
+        window.min_ns[edge] = arrival_min_ns;
+        window.max_ns[edge] = arrival_max_ns;
+      }
+    }
+    return window;
+  }
 
   [[nodiscard]] auto acceptsSlew(const std::array<double, 2U>& slew) const -> bool
   {

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "ClockWireTechnology.hh"
+#include "FLUTERouter.hh"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbDie.h"
@@ -101,6 +102,81 @@ auto ExpectSteinerNodeDefaults(const Router::ClockSteinerTreeType& clock_tree) -
     }
     EXPECT_DOUBLE_EQ(node.pin_cap, 0.0);
     EXPECT_DOUBLE_EQ(node.insertion_delay, 0.0);
+  }
+}
+
+TEST(RouterClockTreeTest, FluteRootsADeepLinearChainIteratively)
+{
+  constexpr int terminal_count = 100000;
+  const Router::ClockTerminal driver{{"root", Point(0, 0)}};
+  std::vector<Router::ClockTerminal> loads;
+  loads.reserve(terminal_count - 1);
+  for (int x = 1; x < terminal_count; ++x) {
+    loads.push_back({{"load_" + std::to_string(x), Point(x, 0)}});
+  }
+
+  const auto tree = icts::FLUTERouter::buildTree(driver, loads);
+  ASSERT_TRUE(tree.validate());
+  ASSERT_EQ(tree.node_count(), terminal_count);
+  ASSERT_EQ(tree.edge_count(), terminal_count - 1);
+  ASSERT_EQ(tree.get_root(), 0U);
+  for (const auto& edge : tree.get_edges()) {
+    ASSERT_EQ(edge.source_node_id + 1U, edge.target_node_id);
+    ASSERT_EQ(edge.distance, 1);
+  }
+}
+
+TEST(RouterClockTreeTest, FlutePreservesAllCoincidentTerminals)
+{
+  const Router::ClockTerminal driver{{"root", Point(0, 0)}};
+  const std::vector<Router::ClockTerminal> loads{
+      {{"root_alias", Point(0, 0)}},
+      {{"load", Point(10, 0)}},
+      {{"load_alias", Point(10, 0)}},
+  };
+  const auto tree = icts::FLUTERouter::buildTree(driver, loads);
+  ASSERT_TRUE(tree.validate());
+  ASSERT_EQ(tree.node_count(), 4U);
+  ASSERT_EQ(tree.get_root(), 0U);
+  const auto& edges = tree.get_edges();
+  ASSERT_EQ(edges.size(), 3U);
+  EXPECT_EQ(edges[0].source_node_id, 0U);
+  EXPECT_EQ(edges[0].target_node_id, 3U);
+  EXPECT_EQ(edges[0].distance, 10);
+  EXPECT_EQ(edges[1].source_node_id, 0U);
+  EXPECT_EQ(edges[1].target_node_id, 1U);
+  EXPECT_EQ(edges[1].distance, 0);
+  EXPECT_EQ(edges[2].source_node_id, 3U);
+  EXPECT_EQ(edges[2].target_node_id, 2U);
+  EXPECT_EQ(edges[2].distance, 0);
+}
+
+TEST(RouterClockTreeTest, FluteRootsAMediumNetAtAnInteriorTerminal)
+{
+  constexpr int span = 32;
+  const Router::ClockTerminal driver{{"root", Point(span / 2, 0)}};
+  std::vector<Router::ClockTerminal> loads;
+  for (int x = 0; x <= span; ++x) {
+    if (x != span / 2) {
+      loads.push_back({{"load_" + std::to_string(x), Point(x, 0)}});
+    }
+  }
+  loads.push_back({{"root_alias", driver.location}});
+  const auto tree = icts::FLUTERouter::buildTree(driver, loads);
+  ASSERT_TRUE(tree.validate());
+  ASSERT_EQ(tree.node_count(), loads.size() + 1U);
+
+  for (const auto& edge : tree.get_edges()) {
+    const auto& parent = *tree.get_node(edge.source_node_id);
+    const auto& child = *tree.get_node(edge.target_node_id);
+    const auto x = child.location.get_x();
+    if (x == span / 2) {
+      EXPECT_EQ(parent.id, tree.get_root());
+      EXPECT_EQ(edge.distance, 0);
+    } else {
+      EXPECT_EQ(parent.location.get_x(), x + (x < span / 2 ? 1 : -1));
+      EXPECT_EQ(edge.distance, 1);
+    }
   }
 }
 
@@ -865,6 +941,20 @@ TEST(RouterClockTreeTest, ConfiguredLayersOnlyClosesAnUnsaturatedMacroBypass)
   EXPECT_TRUE(extraction.direct(Point(150, 50), Point(150, 250)));
   EXPECT_FALSE(synthesis.direct(Point(350, 50), Point(350, 250)));
   EXPECT_FALSE(extraction.direct(Point(350, 50), Point(350, 250)));
+
+  auto* first = design.get_instance_list()->find_instance("block_100");
+  ASSERT_NE(first, nullptr);
+  auto* wide_stripe = design.get_special_net_list()->add_net("supply")->get_wire_list()->add_wire()->add_segment();
+  wide_stripe->set_layer(layers[1]);
+  wide_stripe->set_is_rect(true);
+  wide_stripe->set_delta_rect(100, 50, 400, 250);
+  for (const auto& [location, channel, clear] : {std::tuple{193, 296, false}, std::tuple{170, 280, true}}) {
+    first->set_coodinate(location, 100);
+    wrapper.set_idb_design(&design);
+    const auto keepouts = wrapper.queryClockRouteObstructions({1U}, std::nullopt, Policy::kCapacityAwareUpperBypass);
+    const icts::ClockRouteObstacles route(keepouts.vertical_blocked, {});
+    EXPECT_EQ(route.direct(Point(channel, 50), Point(channel, 250)), clear);
+  }
 }
 
 TEST(RouterClockTreeTest, CachedDetourBelongsToTheInstalledObstructions)
@@ -983,6 +1073,80 @@ TEST(RouterClockTreeTest, ClockRouteReachesAPinInsideARegionFromItsNearestEdge)
   EXPECT_EQ(ClockRoutePath(below.front(), below.back()), below);
   // From the far side the pin is still entered through its own edge, not through the region.
   EXPECT_EQ(ClockRouteLengthDbu(Point(200, 250), Point(200, 101)), 351);
+}
+
+TEST(RouterClockTreeTest, PlacementHaloPinchRetainsPhysicalChannelsWhileRouteHaloClosesBoth)
+{
+  idb::IdbLayout layout;
+  idb::IdbCellMaster master;
+  idb::IdbDesign design(&layout);
+  master.set_type(idb::CellMasterType::kBlock);
+  master.set_width(100);
+  master.set_height(100);
+  auto* vertical = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer("vertical", "ROUTING"));
+  ASSERT_NE(vertical, nullptr);
+  vertical->set_direction(idb::IdbLayerDirection::kVertical);
+  layout.get_layers()->add_routing_layer(vertical);
+  auto* metal = master.add_obs()->add_obs_layer()->get_shape();
+  metal->set_layer(vertical);
+  metal->add_rect(0, 0, 100, 100);
+
+  auto* first = design.get_instance_list()->add_instance("first");
+  auto* second = design.get_instance_list()->add_instance("second");
+  for (auto* inst : {first, second}) {
+    inst->set_cell_master(&master);
+    inst->set_orient(idb::IdbOrient::kN_R0, false);
+    inst->set_status_placed();
+  }
+  first->set_coodinate(100, 100);
+  second->set_coodinate(230, 100);
+  for (auto* inst : {first, second}) {
+    auto* halo = inst->set_halo();
+    halo->set_extend_lef(15);
+    halo->set_extend_right(15);
+    halo->set_soft(false);
+  }
+  icts::Wrapper wrapper;
+  wrapper.set_idb_layout(&layout);
+  wrapper.set_idb_design(&design);
+
+  const auto placement_only = wrapper.queryClockRouteObstructions({1U});
+  EXPECT_TRUE(placement_only.has_placement_halo_pinch);
+  const icts::ClockRouteObstacles pinched(placement_only.vertical_blocked, placement_only.horizontal_blocked, placement_only.via_blocked);
+  const icts::ClockRouteObstacles physical(placement_only.physical_vertical_blocked, placement_only.physical_horizontal_blocked, placement_only.via_blocked);
+  EXPECT_FALSE(pinched.direct(Point(215, 50), Point(215, 250)));
+  EXPECT_TRUE(physical.direct(Point(215, 50), Point(215, 250)));
+  EXPECT_FALSE(physical.direct(Point(150, 50), Point(150, 250)));
+  EXPECT_FALSE(physical.direct(Point(280, 50), Point(280, 250)));
+
+  // An explicit ROUTEHALO covering the same gap closes the physical channel too.
+  for (auto* inst : {first, second}) {
+    auto* route_halo = inst->set_route_halo();
+    route_halo->set_route_distance(15);
+    route_halo->set_layer_bottom(vertical);
+    route_halo->set_layer_top(vertical);
+  }
+  const auto with_route_halo = wrapper.queryClockRouteObstructions({1U});
+  EXPECT_FALSE(with_route_halo.has_placement_halo_pinch);
+  const icts::ClockRouteObstacles route_blocked(with_route_halo.vertical_blocked, with_route_halo.horizontal_blocked, with_route_halo.via_blocked);
+  EXPECT_FALSE(route_blocked.direct(Point(215, 50), Point(215, 250)));
+}
+
+TEST(RouterClockTreeTest, EscapeCornersExposeBothSidesOfBlockingObstacle)
+{
+  const icts::ClockRouteObstacles vertical_wall({{100, 100, 300, 200}}, {}, {});
+  const auto vertical_corners = vertical_wall.escapeCorners(Point(200, 50), Point(200, 250));
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(100, 50)), vertical_corners.end());
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(300, 50)), vertical_corners.end());
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(100, 250)), vertical_corners.end());
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(300, 250)), vertical_corners.end());
+
+  const icts::ClockRouteObstacles horizontal_wall({}, {{100, 100, 200, 300}}, {});
+  const auto horizontal_corners = horizontal_wall.escapeCorners(Point(50, 200), Point(250, 200));
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(50, 100)), horizontal_corners.end());
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(50, 300)), horizontal_corners.end());
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(250, 100)), horizontal_corners.end());
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(250, 300)), horizontal_corners.end());
 }
 
 }  // namespace

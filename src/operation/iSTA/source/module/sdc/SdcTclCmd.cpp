@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #include "SdcTclCmd.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <iomanip>
@@ -108,6 +109,9 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
     setInterpreterError(interp);
     return TCL_ERROR;
   }
+  if (DataManager::isInitialized() && STADM.hasDeferredSdcNetwork() && !acceptsPortView()) {
+    STADM.ensureSdcNetwork(get_cmd_name());
+  }
   // Mutators return status; queries replace it with their own typed result.
   Tcl_SetObjResult(interp, Tcl_NewIntObj(1));
   if (!exec()) {
@@ -132,6 +136,16 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
     Tcl_SetObjResult(interp, Tcl_NewStringObj(_result.c_str(), static_cast<int>(_result.size())));
   }
   return TCL_OK;
+}
+
+bool SdcTclCmd::hasOnlyObjects(const std::string& argument, std::initializer_list<SdcObjectType> types)
+{
+  for (auto* object : getOptionObjects(argument)) {
+    if (std::ranges::find(types, SdcObject::getType(object)) == types.end()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 double SdcTclCmd::timeValue(const std::string& option)

@@ -282,7 +282,7 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryLayers()
   }
   for (auto* net : idb_design->get_special_net_list()->get_net_list()) {
     for (auto* wire : net->get_wire_list()->get_wire_list()) {
-      for (auto* segment : wire->get_segment_list()) {
+      for (auto* segment : wire->segments()) {
         record_segment(layer_specialnet_value_list, segment);
       }
     }

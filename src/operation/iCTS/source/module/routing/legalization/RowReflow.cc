@@ -33,7 +33,7 @@
 
 namespace icts {
 
-auto LocalLegalization::reflowRow(const RowReflowProblem& problem) -> RowReflowOutput
+auto LocalLegalization::reflowRow(const RowReflowProblem& problem, RowInsertion mode) -> RowReflowOutput
 {
   const auto reject = [](const char* reason) -> RowReflowOutput { return {.failure_reason = reason, .original_origins = {}}; };
   const auto& row = problem.row;
@@ -78,29 +78,50 @@ auto LocalLegalization::reflowRow(const RowReflowProblem& problem) -> RowReflowO
       return reject("row_reflow_initial_overlap");
     }
   }
-  const auto insertion_begin = inserted->first;
-  const auto insertion_end = inserted->first + inserted->second;
-  std::size_t first_rank = 0U;
-  while (first_rank < order.size() && original[order[first_rank]] + widths[order[first_rank]] <= insertion_begin) {
-    ++first_rank;
+  const bool bounded = mode == RowInsertion::kNearestBounded;
+  const auto target = inserted->first;
+  const auto span = inserted->second;
+  const auto n = order.size();
+  // For every rank, pack the prefix to the left and the suffix to the
+  // right, respecting each fixed anchor and each movable cell's reach.
+  // Their two frontiers describe all attainable insertion sites at that
+  // rank. Only ranks tied for the nearest site need an L1 evaluation.
+  std::vector<int64_t> left(n + 1, 0);
+  std::vector<int64_t> right(n + 1, row.count_x);
+  const auto reach = [&](std::size_t id) -> int64_t { return problem.cells[id].movable ? (bounded ? span : row.count_x) : 0; };
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto a = order[i];
+    const auto b = order[n - 1 - i];
+    left[i + 1] = std::max(left[i], original[a] - reach(a)) + widths[a];
+    right[n - 1 - i] = std::min(right[n - i] - widths[b], original[b] + reach(b));
   }
-  std::size_t last_rank = order.size();
-  while (last_rank > first_rank && original[order[last_rank - 1U]] >= insertion_end) {
-    --last_rank;
+  std::vector<std::pair<std::size_t, int64_t>> ranks;
+  int64_t distance = bounded ? row.count_x : 0;
+  for (std::size_t i = 0; i <= n; ++i) {
+    if (left[i] + span > right[i])
+      continue;
+    const auto x = std::clamp(target, left[i], right[i] - span);
+    const auto delta = std::abs(x - target);
+    if (delta < distance) {
+      ranks.clear();
+      distance = delta;
+    }
+    if (delta == distance)
+      ranks.emplace_back(i, x);
   }
-  // Assigning an already disjoint left cell to the right (or vice versa) can
-  // only add displacement. Only ranks induced by overlapping input cells remain.
   std::optional<int64_t> best_cost;
   std::vector<int64_t> best;
+  int64_t chosen = target;
   bool overflow = false;
-  for (std::size_t rank = first_rank; rank <= last_rank; ++rank) {
+  for (const auto& [rank, insertion_begin] : ranks) {
+    const auto insertion_end = insertion_begin + span;
     auto candidate = original;
     auto boundary = insertion_begin;
     bool feasible = true;
     for (std::size_t slot = rank; slot > 0U; --slot) {
       const auto index = order[slot - 1U];
       const auto x = std::min(original[index], boundary - widths[index]);
-      if (x < 0 || (!problem.cells[index].movable && x != original[index])) {
+      if (x < 0 || std::abs(x - original[index]) > reach(index)) {
         feasible = false;
         break;
       }
@@ -111,7 +132,7 @@ auto LocalLegalization::reflowRow(const RowReflowProblem& problem) -> RowReflowO
     for (std::size_t slot = rank; feasible && slot < order.size(); ++slot) {
       const auto index = order[slot];
       const auto x = std::max(original[index], boundary);
-      if (x > static_cast<int64_t>(row.count_x) - widths[index] || (!problem.cells[index].movable && x != original[index])) {
+      if (x > static_cast<int64_t>(row.count_x) - widths[index] || std::abs(x - original[index]) > reach(index)) {
         feasible = false;
         break;
       }
@@ -132,6 +153,7 @@ auto LocalLegalization::reflowRow(const RowReflowProblem& problem) -> RowReflowO
       cost += distance;
     }
     if (feasible && (!best_cost.has_value() || cost < *best_cost)) {
+      chosen = insertion_begin;
       best = std::move(candidate);
       best_cost = cost;
     }
@@ -142,7 +164,7 @@ auto LocalLegalization::reflowRow(const RowReflowProblem& problem) -> RowReflowO
   RowReflowOutput result{.success = true,
                          .failure_reason = {},
                          .original_origins = {},
-                         .inserted_origin = problem.inserted_bounds.get_lower_left(),
+                         .inserted_origin = PointType(static_cast<int>(begin + chosen * pitch), row.origin.get_y()),
                          .total_displacement = *best_cost};
   for (const auto x : best) {
     result.original_origins.emplace_back(static_cast<int>(begin + x * pitch), row.origin.get_y());

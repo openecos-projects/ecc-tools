@@ -28,7 +28,8 @@
 
 namespace icts::clustering {
 
-auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode> nodes, std::span<const std::size_t> roots) -> ClockBuildResult
+auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode> nodes, std::span<const std::size_t> roots,
+                     std::span<const std::size_t> delay_nodes) -> ClockBuildResult
 {
   ClockBuildResult result;
   std::vector<std::pair<std::size_t, int>> order;
@@ -38,6 +39,7 @@ auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode
   std::vector<topology::BufferCreation> created(nodes.size());
   std::vector<std::size_t> level_counts;
   std::size_t escape_drivers = 0U;
+  std::size_t source_facing_drivers = 0U;
   for (std::size_t index = 0U; index < order.size(); ++index) {
     const auto [id, level] = order[index];
     const auto& node = nodes[id];
@@ -49,10 +51,12 @@ auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode
     if (choice.anchor == AnchorKind::kMacroEscape) {
       ++escape_drivers;
     }
+    source_facing_drivers += static_cast<std::size_t>(choice.anchor == AnchorKind::kSourceFacing);
     const auto& master = choice.master->driver.liberty;
     const auto name = topology::MakeObjectName(input.object_name_prefix, "unified_buf_" + std::to_string(index));
     const auto buffer = topology::CreateBufferInstance(result.output, name, master.cell_master, master.input_port, master.output_port, choice.placement.origin);
     buffer.inst->set_master_pin_geometry(choice.placement.orientation);
+    buffer.inst->set_boundary_delay(std::ranges::binary_search(delay_nodes, id));
     buffer.input_pin->set_location(node.load.access_geom.point);
     buffer.output_pin->set_location(choice.output);
     if (master.timing_arc.negative_unate) {
@@ -81,7 +85,7 @@ auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode
       loads.push_back(created[child].input_pin);
     }
     const auto name = topology::MakeObjectName(input.object_name_prefix, "unified_net_" + std::to_string(index));
-    auto* net = topology::CreateNet(result.output, name, created[id].output_pin, loads);
+    auto* net = topology::CreateNet(result.output, name, created[id].output_pin, loads, !input.defer_connections);
     result.output.inserted_net_levels.push_back({net, level, level_counts[static_cast<std::size_t>(level)]++});
   }
   auto& tree = result.output.tree_output;
@@ -105,7 +109,7 @@ auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode
   result.summary.topology_inserted_buffer_count = result.output.inserted_insts.size();
   result.summary.topology_inserted_net_count = result.output.inserted_nets.size();
   CTSLOG.info(Loc::current(), "UnifiedCluster retained anchors: root=", input.root_net->get_name(), ", drivers=", result.output.inserted_insts.size(),
-              ", macro_escape=", escape_drivers);
+              ", macro_escape=", escape_drivers, ", source_facing=", source_facing_drivers);
   return result;
 }
 

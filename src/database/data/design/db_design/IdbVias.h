@@ -33,6 +33,8 @@
 
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 // #include "IdbViaMaster.h"
@@ -48,6 +50,7 @@ using std::vector;
 
 class IdbViaRuleGenerate;
 class IdbViaMaster;
+class IdbVias;
 class IdbLayerCut;
 class IdbLayerCutArraySpacing;
 
@@ -73,7 +76,7 @@ class IdbVia : public IdbObject
   IdbViaMask get_mask() const { return _mask; }
   void set_mask(IdbViaMask mask) { _mask = mask; }
   IdbOrient get_orient() const { return _orient; }
-  IdbCoordinate<int32_t>* get_coordinate() { return _coordinate; }
+  IdbCoordinate<int32_t>* get_coordinate() { return &_coordinate; }
 
   IdbLayerShape get_bottom_layer_shape();
   IdbRect get_bottom_bounding_box();
@@ -83,13 +86,13 @@ class IdbVia : public IdbObject
   IdbRect get_cut_bounding_box();
 
   // setter
-  void set_name(string name) { _name = name; }
+  void set_name(string name);
   void set_orient(IdbOrient orient) { _orient = orient; }
   void set_instance(IdbViaMaster* instance);
   void set_instance_reference(IdbViaMaster* instance);
   void reset_instance(IdbViaMaster* instance);
   void set_coordinate(IdbCoordinate<int32_t>* point);
-  void set_coordinate(int32_t x, int32_t y) { _coordinate->set_xy(x, y); }
+  void set_coordinate(int32_t x, int32_t y) { _coordinate.set_xy(x, y); }
 
   // operator
   IdbVia* clone();
@@ -100,12 +103,15 @@ class IdbVia : public IdbObject
  private:
   void place_shape(IdbLayerShape& shape) const;
 
+  friend class IdbVias;
+
+  IdbVias* _owner = nullptr;
   string _name;
   IdbViaMask _mask;
   IdbOrient _orient = IdbOrient::kNone;
   IdbViaMaster* _master_instance;
   bool _b_master_clone = false;
-  IdbCoordinate<int32_t>* _coordinate;
+  IdbCoordinate<int32_t> _coordinate;
 };
 
 class IdbVias
@@ -117,7 +123,7 @@ class IdbVias
   // getter
   vector<IdbVia*>& get_via_list() { return _via_list; }
   const size_t get_num_via() const { return _num_vias; }
-  IdbVia* find_via(const string& name);
+  IdbVia* find_via(std::string_view name);
   IdbVia* find_via(size_t index);
   IdbVia* find_via_generate(IdbLayerCut* layer_cut, int32_t width = 0, int32_t height = 0, string via_name = "");
 
@@ -127,17 +133,13 @@ class IdbVias
   IdbVia* add_via(IdbVia* via = nullptr);
   IdbVia* add_via(string name);
 
-  void reset(){
-    for (IdbVia* via : _via_list) {
-      if (via != nullptr) {
-        delete via;
-        via = nullptr;
-      }
-    }
-    _via_list.clear();
-    _num_vias = 0;
+  void reset();
+  void swap(IdbVias& other);
+  void init_via_list(int32_t size)
+  {
+    _via_list.reserve(size);
+    _via_index.reserve(size);
   }
-  void init_via_list(int32_t size) { _via_list.reserve(size); }
 
   // operator
   IdbVia* createVia(string via_name, IdbLayerCut* layer_cut, int32_t width_design = 0, int32_t height_design = 0,
@@ -152,9 +154,18 @@ class IdbVias
   string transInt8ToHex(uint8_t value);
 
  private:
+  friend class IdbVia;
+  void invalidate_index()
+  {
+    _via_index.clear();
+    _index_dirty = true;
+  }
+
   constexpr static size_t kMinRowColNum = 1;
   size_t _num_vias;
   vector<IdbVia*> _via_list;
+  std::unordered_map<std::string_view, IdbVia*> _via_index;
+  bool _index_dirty = false;
 };
 
 }  // namespace idb

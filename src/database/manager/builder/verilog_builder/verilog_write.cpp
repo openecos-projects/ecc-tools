@@ -127,7 +127,8 @@ class Serializer
     std::string name;
     do {
       name = std::string(prefix) + std::to_string(_next++);
-    } while (!_used.insert(name).second);
+    } while (_port_names.contains(name) || _design.get_instance_list()->find_instance(name) != nullptr
+             || _design.get_net_list()->find_net(name) != nullptr);
     return name;
   }
   void prepareNames()
@@ -142,23 +143,15 @@ class Serializer
       _ports.push_back(pin);
       _port_names.insert(pin->get_pin_name());
       port_nets.emplace(pin->get_pin_name(), pin->get_net());
-      _used.insert(pin->get_pin_name());
     }
-    std::unordered_set<std::string> instance_names;
-    for (auto* cell : _design.get_instance_list()->get_instance_list()) {
-      _used.insert(cell->get_name());
-      instance_names.insert(cell->get_name());
-    }
-    for (auto* net : _design.get_net_list()->get_net_list())
-      _used.insert(net->get_net_name());
-    std::unordered_set<std::string> chosen;
     for (auto* net : _design.get_net_list()->get_net_list()) {
-      const auto& name = net->get_net_name();
+      const auto& name = net->get_net_name_ref();
       const auto port = port_nets.find(name);
-      if ((port != port_nets.end() && port->second != net) || instance_names.count(name) || chosen.count(name))
+      if ((port != port_nets.end() && port->second != net) || _design.get_instance_list()->find_instance(name)
+          || _design.get_net_list()->find_net(name) != net) {
         throw std::runtime_error("iDB net name conflicts with a port or instance: " + name
                                  + "; canonicalize net names after the topology edit, before initializing timing");
-      chosen.insert(name);
+      }
     }
   }
   const std::vector<ExportPort>& ports(IdbCellMaster& master)
@@ -196,7 +189,7 @@ class Serializer
       std::vector<IdbNet*> nets;
       bool connected = false;
       for (const auto& name : port.pins) {
-        auto* pin = instance.get_pin(name);
+        auto* pin = instance.find_existing_pin(name);
         auto* net = pin ? pin->get_net() : nullptr;
         nets.push_back(net);
         connected |= net != nullptr;
@@ -233,7 +226,7 @@ class Serializer
   const std::set<std::string>& _excluded;
   std::vector<IdbPin*> _ports;
   std::unordered_map<IdbCellMaster*, std::vector<ExportPort>> _interfaces;
-  std::unordered_set<std::string> _used, _port_names;
+  std::unordered_set<std::string> _port_names;
   uint64_t _next = 0;
 };
 }  // namespace

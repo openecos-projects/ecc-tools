@@ -49,11 +49,6 @@ auto makeNodeName(const Pin* pin) -> std::string
   return Design::getPinFullName(pin);
 }
 
-auto makeLocationKey(const FastStaPoint& point) -> std::pair<int, int>
-{
-  return {point.x_dbu, point.y_dbu};
-}
-
 struct ClockPinState
 {
   FastStaNodeKind kind = FastStaNodeKind::kSink;
@@ -81,32 +76,25 @@ auto appendPinNode(ClockPinStates& pin_states, Pin* pin, FastStaContext& context
   const auto* inst = pin->get_inst();
   const auto location = FastStaPoint{.x_dbu = pin->get_location().get_x(), .y_dbu = pin->get_location().get_y()};
   const auto node_id = node_iter->second;
-  context.node_id_by_location.emplace(makeLocationKey(location), node_id);
   const auto node_kind = pin_state.kind;
   const auto inst_name = inst != nullptr ? inst->get_name() : std::string{};
-  context.nodes.push_back(FastStaNode{
+  context.nodes.push_back(MakeFastStaNode({
       .kind = node_kind,
       .name = node_name,
       .inst_name = inst_name,
-      .pin_name = pin->get_name(),
       .cell_master = inst != nullptr ? inst->get_cell_master() : std::string{},
       .location = location,
       .physical_orientation = inst == nullptr ? std::nullopt : inst->get_orientation(),
       .output_net_ids = {},
-      .timing = {},
-      .early_timing = {},
-      .late_timing = {},
-      .clock_worst_slew_timing = {},
       .arrival_seed_early_ns = 0.0,
       .arrival_seed_late_ns = 0.0,
       .slew_seed_early_ns = 0.0,
       .slew_seed_late_ns = 0.0,
-      .clock_arrival_early_ns = 0.0,
-      .clock_arrival_late_ns = 0.0,
       .top_level = pin->is_io(),
       .domain = FastStaNodeDomain::kClock,
       .port_name = pin->get_name(),
-  });
+  }));
+  context.nodes.back().setPinName(pin->get_name());
   if (!inst_name.empty()) {
     if (node_kind == FastStaNodeKind::kBufferInput) {
       context.buffer_input_node_id_by_inst[inst_name] = node_id;
@@ -176,10 +164,10 @@ auto FastStaClockTree::buildFromClock(const Clock& clock) -> FastStaContext
     }
     const auto net_id = net_iter->second;
     FastStaNet fast_net;
-    fast_net.name = net->get_name();
+    fast_net.setName(net->get_name());
     fast_net.external_pad_boundary = clock.isExternalPadBoundaryNet(*net);
-    fast_net.load_node_ids.reserve(net->get_loads().size());
-    fast_net.driver_node_id = appendPinNode(pin_states, net->get_driver(), context);
+    fast_net.mutableLoads().reserve(net->get_loads().size());
+    fast_net.setDriver(appendPinNode(pin_states, net->get_driver(), context));
     if (fast_net.driver_node_id != kInvalidFastStaNodeId) {
       context.nodes.at(fast_net.driver_node_id).output_net_ids.push_back(net_id);
     }
@@ -188,15 +176,15 @@ auto FastStaClockTree::buildFromClock(const Clock& clock) -> FastStaContext
       if (load_node_id == kInvalidFastStaNodeId) {
         continue;
       }
-      fast_net.load_node_ids.push_back(load_node_id);
+      fast_net.mutableLoads().push_back(load_node_id);
       context.nodes.at(load_node_id).incoming_net_id = net_id;
     }
-    fast_net.ignore_terminals.reserve(net->get_ignore_loads().size());
+    fast_net.editClockState().ignore_terminals.reserve(net->get_ignore_loads().size());
     for (auto* ignore_load : net->get_ignore_loads()) {
       if (ignore_load == nullptr) {
         continue;
       }
-      fast_net.ignore_terminals.push_back(FastStaNetIgnoreTerminal{
+      fast_net.editClockState().ignore_terminals.push_back(FastStaNetIgnoreTerminal{
           .name = makeNodeName(ignore_load),
           .location = FastStaPoint{.x_dbu = ignore_load->get_location().get_x(), .y_dbu = ignore_load->get_location().get_y()},
       });

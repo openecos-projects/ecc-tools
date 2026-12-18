@@ -172,7 +172,7 @@ Design extractDesignFromIdb(bool include_top_def_sources)
     net.type = net_type;
 
     for (idb::IdbSpecialWire* wire : special_net->get_wire_list()->get_wire_list()) {
-      for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+      for (idb::IdbSpecialWireSegment* segment : wire->segments()) {
         if (segment->get_point_num() >= 2) {
           wrapWireSegment(design, net, segment);
         }

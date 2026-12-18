@@ -19,6 +19,7 @@ class TclSetElectricalLimit : public SdcTclCmd
   unsigned exec() override;
 
  private:
+  bool acceptsPortView() override { return hasOnlyObjects("objects", {SdcObjectType::kDesign, SdcObjectType::kPort, SdcObjectType::kClock}); }
   bool _transition;
 };
 
@@ -28,6 +29,9 @@ class TclSetTimingDerate : public SdcTclCmd
   TclSetTimingDerate(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return getOptionObject("objects") == nullptr; }
 };
 
 class TclSetInputDelay : public SdcTclCmd
@@ -36,6 +40,9 @@ class TclSetInputDelay : public SdcTclCmd
   TclSetInputDelay(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyPortObjects("-reference_pin"); }
 };
 
 class TclSetOutputDelay : public SdcTclCmd
@@ -44,6 +51,9 @@ class TclSetOutputDelay : public SdcTclCmd
   TclSetOutputDelay(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyPortObjects("-reference_pin"); }
 };
 
 class TclSetInputTransition : public SdcTclCmd
@@ -52,6 +62,9 @@ class TclSetInputTransition : public SdcTclCmd
   TclSetInputTransition(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclSetDrivingCell : public SdcTclCmd
@@ -68,6 +81,9 @@ class TclSetLoad : public SdcTclCmd
   TclSetLoad(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyPortObjects("objects"); }
 };
 
 class TclSetMaxFanout : public SdcTclCmd
@@ -76,6 +92,9 @@ class TclSetMaxFanout : public SdcTclCmd
   TclSetMaxFanout(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclSetCaseAnalysis : public SdcTclCmd

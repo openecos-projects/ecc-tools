@@ -24,6 +24,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "FastSTATypes.hh"
@@ -38,8 +39,9 @@ namespace fast_sta {
 auto RequiresPropagationBufferModel(const FastStaNode& node) -> bool;
 auto AppendClock(const Clock& clock, bool owner, FastStaContext& context, std::string& failure_reason, FastStaClockScope* out_scope = nullptr) -> bool;
 auto CollectClocks(const FastStaBuildInput& input) -> std::vector<const Clock*>;
-auto CollectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_index) -> FastStaClockRouteGeometry;
-auto CollectRoutes(const FastStaBuildInput& input) -> std::vector<FastStaClockRouteGeometry>;
+auto CollectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_index, const std::unordered_set<std::string>* dirty_nets = nullptr)
+    -> FastStaClockRouteGeometry;
+auto CollectRoutes(const FastStaBuildInput& input, const std::unordered_set<std::string>* dirty_nets = nullptr) -> std::vector<FastStaClockRouteGeometry>;
 auto RoutesMatch(const std::vector<FastStaClockRouteGeometry>& lhs, const std::vector<FastStaClockRouteGeometry>& rhs) -> bool;
 }  // namespace fast_sta
 }  // namespace icts

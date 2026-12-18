@@ -133,7 +133,7 @@ idb::IdbSpecialWireSegment* find_special_segment(idb::IdbDesign& design, OwnerRe
 {
   if (owner.type == OwnerType::kNetWireSegment && (owner.path0 & kSpecialWirePathBit)) {
     auto* net = find_regular_net(design, owner.owner_id);
-    auto* wire = net ? net->get_special_wire_list()->find_wire(owner.path0 & ~kSpecialWirePathBit) : nullptr;
+    auto* wire = net && net->has_special_wires() ? net->get_special_wire_list()->find_wire(owner.path0 & ~kSpecialWirePathBit) : nullptr;
     auto* segment = wire ? wire->get_segment(owner.path1) : nullptr;
     // An edit to one rectangle cannot safely reposition other legs or an attached via.
     if (!segment || segment->is_via() || segment->is_polygon() || segment->get_metal_rects().size() != 1 || owner.path2 != 0) {

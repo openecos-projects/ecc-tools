@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -47,7 +48,8 @@ class Logger
   // function
   void openLogFileStream(const std::string& log_file_path)
   {
-    closeLogFileStream();
+    const std::lock_guard lock(_log_mutex);
+    closeLogFileStreamUnlocked();
     _log_file_path = log_file_path;
     std::filesystem::path parent_path = std::filesystem::path(_log_file_path).parent_path();
     if (!parent_path.empty()) {
@@ -58,17 +60,19 @@ class Logger
 
   void closeLogFileStream()
   {
-    if (_log_file != nullptr) {
-      _log_file->close();
-      delete _log_file;
-      _log_file = nullptr;
-    }
+    const std::lock_guard lock(_log_mutex);
+    closeLogFileStreamUnlocked();
   }
 
   void printLogFilePath()
   {
-    if (!_log_file_path.empty()) {
-      info(Loc::current(), "The log file path is '", _log_file_path, "'!");
+    std::string path;
+    {
+      const std::lock_guard lock(_log_mutex);
+      path = _log_file_path;
+    }
+    if (!path.empty()) {
+      info(Loc::current(), "The log file path is '", path, "'!");
     }
   }
 
@@ -101,7 +105,9 @@ class Logger
  private:
   // self
   static Logger* _log_instance;
+  static std::mutex _instance_mutex;
   // config & database
+  std::mutex _log_mutex;
   std::string _log_file_path;
   std::ofstream* _log_file = nullptr;
   std::vector<std::string> _temp_log_list;
@@ -112,6 +118,15 @@ class Logger
   ~Logger() { closeLogFileStream(); }
   Logger& operator=(const Logger& other) = delete;
   Logger& operator=(Logger&& other) = delete;
+  void closeLogFileStreamUnlocked()
+  {
+    if (_log_file != nullptr) {
+      _log_file->close();
+      delete _log_file;
+      _log_file = nullptr;
+    }
+  }
+
   // function
   template <typename T, typename... Args>
   void printLog(LogLevel log_level, Loc location, const T& value, const Args&... args)
@@ -145,13 +160,15 @@ class Logger
       std::string::size_type pos = file_name.find_last_of('/') + 1;
       file_name = file_name.substr(pos, file_name.length() - pos);
     }
-    std::string prefix = getString("[ECC ", getTimestamp(), " ", getCompressedBase62(std::stoul(getString(std::this_thread::get_id()))), " ", file_name, " ");
+    std::string prefix = getString("[ECC ", getTimestamp(), " ", getCompressedBase62(std::stoul(getString(std::this_thread::get_id()))),
+                                   " ", file_name, " ");
     std::string suffix = getString(" ", location.function_name());
     std::string message = getString(value, args...);
 
     std::string origin_log = getString(prefix, log_level_char, suffix, "] ", message, "\n");
     std::string color_log = getString(prefix, log_color_start, log_level_char, log_color_end, suffix, "] ", message, "\n");
 
+    const std::lock_guard lock(_log_mutex);
     if (_log_file != nullptr) {
       if (!_temp_log_list.empty()) {
         for (std::string& temp_log : _temp_log_list) {
@@ -195,12 +212,12 @@ class Logger
     std::string timestamp;
 
     std::time_t now = std::time(nullptr);
-    std::tm* t = std::localtime(&now);
-    char* buffer = new char[32];
-    std::strftime(buffer, 32, "%Y%m%d %H:%M:%S", t);
-    timestamp = buffer;
-    delete[] buffer;
-    buffer = nullptr;
+    std::tm time{};
+    char buffer[32]{};
+    if (localtime_r(&now, &time) != nullptr) {
+      std::strftime(buffer, sizeof(buffer), "%Y%m%d %H:%M:%S", &time);
+      timestamp = buffer;
+    }
     return timestamp;
   }
 

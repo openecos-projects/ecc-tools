@@ -18,6 +18,7 @@ class Network;
 
 // Import the current iDB design without clearing or building derived STA state.
 void readNetwork(Network& network);
+void readPortNetwork(Network& network);
 class Net;
 class Pin;
 enum class PinDirection;

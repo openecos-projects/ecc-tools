@@ -70,6 +70,16 @@ class Logger final
     printLog(LogLevel::kWarn, location, std::forward<T>(value), std::forward<Args>(args)...);
   }
 
+  struct NonFatal
+  {
+  };
+
+  template <typename... Args>
+  void error(Loc location, NonFatal, Args&&... args)
+  {
+    writeLog(LogLevel::kError, location, buildString(std::forward<Args>(args)...));
+  }
+
   template <typename T, typename... Args>
   [[noreturn]] void error(Loc location, T&& value, Args&&... args)
   {

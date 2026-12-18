@@ -51,11 +51,11 @@ auto isValidLocation(const Point<int>& point) -> bool
   return point.get_x() >= 0 && point.get_y() >= 0;
 }
 
-auto makeSegment(const ClockLayoutClock& clock, const ClockLayoutSegment& segment, ClockLayoutMode view) -> DrawingSegment
+auto makeSegment(const ClockLayoutClock& clock, const ClockLayoutNet& net, const ClockLayoutSegment& segment, ClockLayoutMode view) -> DrawingSegment
 {
   return DrawingSegment{
       .clock_name = clock.clock_name,
-      .net_name = segment.net_name,
+      .net_name = net.net_name,
       .begin = segment.begin,
       .end = segment.end,
       .view = view,
@@ -76,12 +76,12 @@ auto appendViewSegments(const ClockLayout& clock_layout, Drawing& model) -> void
     for (const auto& net : clock.nets) {
       for (const auto& segment : net.routed_segments) {
         if (isValidLocation(segment.begin) && isValidLocation(segment.end)) {
-          model.design_segments.push_back(makeSegment(clock, segment, ClockLayoutMode::kDesign));
+          model.design_segments.push_back(makeSegment(clock, net, segment, ClockLayoutMode::kDesign));
         }
       }
       for (const auto& segment : net.flyline_segments) {
         if (isValidLocation(segment.begin) && isValidLocation(segment.end)) {
-          model.flyline_segments.push_back(makeSegment(clock, segment, ClockLayoutMode::kFlyline));
+          model.flyline_segments.push_back(makeSegment(clock, net, segment, ClockLayoutMode::kFlyline));
         }
       }
     }
