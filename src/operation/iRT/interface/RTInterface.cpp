@@ -985,6 +985,7 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
       = config.stop_after_stage.empty() ? kEnd : std::ranges::find(kRoutingStages, config.stop_after_stage, &RoutingStage::stop_after) - kRoutingStages.begin();
   const bool resume_refinement = start == kGlobalRoute;
   const bool stop_after_basegr = stop == kBaseGR;
+  const bool fast_probe = bboxes != nullptr && !export_overflow_maps && stop_after_basegr && checkpoint_dir.empty();
   const bool stop_mid_dr = kDRIter1 <= stop && stop < kDRDone;
   const bool resume_mid_dr = kDRIter1 < start && start <= kDRDone;
   const bool save_mid_dr = readDRCheckpointEnabled();
@@ -993,7 +994,7 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
         "ECC_RT_RESUME_FROM requires ECC_RT_CHECKPOINT_DIR and a stage of gr, gr_refine, ta, dr, dr_iter2, dr_middleclean, "
         "dr_middleclean_after, dr_prerepair, dr_finalclean, dr_residual, dr_postclean, or so");
   }
-  if ((stop_after_basegr || stop_mid_dr) && checkpoint_dir.empty()) {
+  if (((stop_after_basegr && !fast_probe) || stop_mid_dr) && checkpoint_dir.empty()) {
     throw std::invalid_argument("ECC_RT_STOP_AFTER=" + config.stop_after_stage + " requires ECC_RT_CHECKPOINT_DIR");
   }
   if (stop < start) {
@@ -1064,7 +1065,7 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
   if (start <= kGlobalRoute && stop >= kBaseGR) {
     GlobalRouter::initInst();
     try {
-      completed = RTGR.route(checkpoint_dir, resume_refinement, stop_after_basegr);
+      completed = RTGR.route(checkpoint_dir, resume_refinement, stop_after_basegr, fast_probe);
       if (export_overflow_maps) {
         RTGR.exportOverflowMaps(std::filesystem::path(config.temp_directory_path) / "global_router");
       }
