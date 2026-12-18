@@ -28,7 +28,8 @@
 
 namespace icts::clustering {
 
-auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode> nodes, std::span<const std::size_t> roots) -> ClockBuildResult
+auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode> nodes, std::span<const std::size_t> roots,
+                     std::span<const std::size_t> delay_nodes) -> ClockBuildResult
 {
   ClockBuildResult result;
   std::vector<std::pair<std::size_t, int>> order;
@@ -55,6 +56,7 @@ auto MaterializeTree(const ClusterSynthInput& input, std::span<const ClusterNode
     const auto name = topology::MakeObjectName(input.object_name_prefix, "unified_buf_" + std::to_string(index));
     const auto buffer = topology::CreateBufferInstance(result.output, name, master.cell_master, master.input_port, master.output_port, choice.placement.origin);
     buffer.inst->set_master_pin_geometry(choice.placement.orientation);
+    buffer.inst->set_boundary_delay(std::ranges::binary_search(delay_nodes, id));
     buffer.input_pin->set_location(node.load.access_geom.point);
     buffer.output_pin->set_location(choice.output);
     if (master.timing_arc.negative_unate) {

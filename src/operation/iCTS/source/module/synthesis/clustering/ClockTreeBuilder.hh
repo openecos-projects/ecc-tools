@@ -27,6 +27,10 @@
 #include "FastSTALiberty.hh"
 #include "synthesis/model/ClockBuildResult.hh"
 
+namespace icts {
+struct FastStaClockPathLimits;
+}
+
 namespace icts::clustering {
 
 struct BoundaryArrivalWindow
@@ -34,13 +38,18 @@ struct BoundaryArrivalWindow
   double min_ns;
   double max_ns;
   std::size_t endpoints;
+  std::size_t max_depth = 0U;
+  std::size_t buffer_count = 0U;
+  EdgeArrivalWindow late;
+  std::size_t generated_depth = 0U;
 };
 
 class ClockTreeBuilder
 {
  public:
-  explicit ClockTreeBuilder(const SdcClockData& constraints, ClusterPreparation* preparation = nullptr, std::mutex* shared_preparation = nullptr)
-      : _limits(constraints), _preparation(preparation), _preparation_lock(shared_preparation ? shared_preparation : &_preparation_mutex)
+  explicit ClockTreeBuilder(const SdcClockData& constraints, ClusterPreparation* preparation = nullptr, std::mutex* shared_preparation = nullptr,
+                            const FastStaClockPathLimits* paths = nullptr)
+      : _limits(constraints), _preparation(preparation), _preparation_lock(shared_preparation ? shared_preparation : &_preparation_mutex), _paths(paths)
   {
   }
   auto buildForNet(const ClockBuildRequest& request) -> ClockBuildResult;
@@ -64,6 +73,7 @@ class ClockTreeBuilder
   DriverAnchorPullStats _driver_pulls;
   std::mutex _preparation_mutex;
   std::mutex* _preparation_lock;
+  const FastStaClockPathLimits* _paths;
   std::map<std::string, std::vector<std::pair<const Pin*, BoundaryArrivalWindow>>> _pending_windows;
 };
 

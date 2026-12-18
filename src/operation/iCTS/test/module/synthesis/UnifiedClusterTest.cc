@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include "FastSTAClockNetParasitic.hh"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbLayer.h"
@@ -102,6 +103,7 @@ using icts::clustering::ClusterSynthInput;
 using icts::clustering::ClusterSynthMetrics;
 using icts::clustering::DiscardUnusedHubs;
 using icts::clustering::DriverAnchorPullStats;
+using icts::clustering::DriverChoice;
 using icts::clustering::DriverPlacement;
 using icts::clustering::LoadGroup;
 using icts::clustering::MakeDriverAnchors;
@@ -401,6 +403,28 @@ TEST(UnifiedCluster, MultipleArcsProduceAnEarlyWindowWithAnIdenticalSourceSlew)
   EXPECT_NEAR(buffered_metrics.arrival_max_ns, 0.08, kTolerance);
 }
 
+TEST(UnifiedCluster, BottomUpCommitUsesVacanciesAndPreservesShallowTopology)
+{
+  ClusterFixture fixture({0, 40}, 4U);
+  fixture.input.root_ignore_fanout = 3U;
+  for (const int x : {20, 30, 40}) {
+    fixture.addLoad({x, 40});
+  }
+  auto fixed = fixture.input.placement;
+  fixed.reserved_rects.emplace_back(0, 0, 60, 400);
+  fixture.input.occupied_placement = icts::LocalLegalization::prepareCellEnvironment(fixed);
+  ClusterSynthMetrics metrics;
+  const auto result = ClusterSynthesizer::build(fixture.input, &metrics);
+  ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+  ASSERT_EQ(result.output.inserted_insts.size(), 1U);
+  EXPECT_GE(result.output.inserted_insts.front()->get_location().get_x(), 60);
+  EXPECT_EQ(metrics.depths, std::vector<std::size_t>(3U, 1U));
+  const auto retry = ClusterSynthesizer::build(fixture.input);
+  ASSERT_TRUE(retry.summary.success) << retry.summary.failure_reason;
+  ASSERT_EQ(retry.output.inserted_insts.size(), 1U);
+  EXPECT_EQ(retry.output.inserted_insts.front()->get_location(), result.output.inserted_insts.front()->get_location());
+}
+
 TEST(UnifiedCluster, PropagatesArrivalArcWaveformAndChecksOtherArcSlewAtReceiver)
 {
   auto master = makeMaster();
@@ -528,7 +552,20 @@ TEST(UnifiedCluster, LibertyFixedPointAndHandCalculatedFluteElmore)
   const RouteEstimator routing(rc, empty);
   const std::array loads{ClockLoad{.access_geom = {.point = {10, 0}}, .pin_cap_pf = 0.05}, ClockLoad{.access_geom = {.point = {20, 0}}, .pin_cap_pf = 0.07},
                          ClockLoad{.access_geom = {.point = {0, 0}}, .pin_cap_pf = 0.01}};
-  const auto route = routing.measure({0, 0}, loads);
+  icts::FastStaPiModel pi;
+  const auto leg = routing.measure({0, 0}, std::span(loads).first(1U), std::nullopt, &pi);
+  ASSERT_TRUE(leg);
+  EXPECT_NEAR(pi.near_cap_pf, 0.0505, kTolerance);
+  EXPECT_NEAR(pi.far_cap_pf, 0.1005, kTolerance);
+  EXPECT_NEAR(pi.resistance_ohm, 20.0, kTolerance);
+  const auto wave = icts::FastStaDmpCeff::calcDriverTiming(master.liberty, pi, icts::FastStaTransition::kRise, kSourceSlew);
+  ASSERT_TRUE(wave.valid);
+  const auto projected = StageTimingModel::projectedDriverSlew(master.liberty, {kSourceSlew, kSourceSlew}, pi, leg->timing_load_pf, nominal_load,
+                                                               icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(projected);
+  EXPECT_NEAR(projected->front(), wave.driver_slew_ns + 0.20 * (nominal_load - leg->timing_load_pf), kTolerance);
+  const auto route = routing.measure({0, 0}, loads, std::nullopt, &pi);
+  EXPECT_NEAR(pi.near_cap_pf + pi.far_cap_pf, 0.332, kTolerance);
   if (!route) {
     FAIL() << "route is unavailable";
   }
@@ -625,6 +662,68 @@ TEST(UnifiedCluster, PricesHorizontalAndVerticalWireOnTheirOwnLayers)
       EXPECT_NEAR(route->elmore_ns.front(), 1e-3 * 4.0 * layer.sheet_resistance_ohm / width * (0.01 + wire / 2.0), 1e-12);
     }
   }
+}
+
+TEST(UnifiedCluster, ProjectsAdjacentRoutingPlaneAndViaLandingFromTechnology)
+{
+  auto tech = std::make_shared<icts::ClockWireTechnology>();
+  tech->dbu_per_um = 10;
+  tech->horizontal_layer = 0;
+  tech->vertical_layer = 1;
+  tech->layers.resize(3);
+  for (std::size_t i = 0; i < tech->layers.size(); ++i) {
+    auto& layer = tech->layers[i];
+    layer.id = static_cast<int32_t>(i + 1);
+    layer.horizontal = i != 1;
+    layer.preferred_pitch_dbu = 5;
+    layer.width_dbu = 2;
+    layer.sheet_resistance_ohm = 1.0;
+    layer.area_capacitance_pf_per_um2 = i == 2 ? 0.02 : 0.001;
+    layer.edge_capacitance_pf_per_um = i == 2 ? 0.004 : 0.001;
+  }
+  const icts::ClockWireVia via{.name = {}, .bottom_metal = {{-2, -1, 2, 1}}, .top_metal = {{-1, -1, 1, 1}}};
+  tech->vias = {via, via};
+  const std::array signals{icts::ClockWireRect{80, 30, 120, 60}};
+  const auto map = icts::ClockWireOccupancyMap::build({0, 0, 160, 160}, signals, *tech);
+  ASSERT_TRUE(map);
+  const auto occupancy = std::make_shared<const icts::ClockWireOccupancyMap>(*map);
+  const ClockRouteSegmentRc rc{
+      .dbu_per_um = 10, .resistance_per_um_ohm = 5.0, .coupling_layer = icts::DescribeClockWireCoupling(*tech, 0), .metal_width_um = 0.2};
+  const RouteEstimator routing(rc, {}, {}, occupancy, tech);
+  const auto rate = [&](std::size_t layer) {
+    const auto coeff = icts::DescribeClockWireCoupling(*tech, layer);
+    return 0.2 * coeff.area_capacitance_pf_per_um2 + 2.0 * coeff.edge_capacitance_pf_per_um
+           + icts::MeasureClockWireCoupling(coeff, {1.0, 1.0}, 0.2, 2.0).physicalPf();
+  };
+  const auto landing = [&](std::size_t layer, double area, double perimeter) {
+    const auto coeff = icts::DescribeClockWireCoupling(*tech, layer);
+    return area * coeff.area_capacitance_pf_per_um2 + perimeter * coeff.edge_capacitance_pf_per_um
+           + icts::MeasureClockWireCoupling(coeff, {1.0, 1.0}, area, perimeter).physicalPf();
+  };
+  const double drop = 1.5 * std::max(rate(0), rate(1)) + landing(1, 0.08, 1.2) + landing(2, 0.04, 0.8);
+  EXPECT_NEAR(routing.detailedTrunkReservePf(40.0, 2U), 4.0 * (rate(2) - rate(0)) + 2.0 * drop, kTolerance);
+  const ClockLoad load{.kind = LoadKind::kBuiltBuffer, .access_geom = {.point = {50, 40}}, .pin_cap_pf = 0.01};
+  const auto route = routing.measure({10, 10}, std::span(&load, 1U));
+  ASSERT_TRUE(route);
+  const double nominal = route->fullTrackLoadPf();
+  EXPECT_NEAR(route->detailed_route_reserve_pf, 4.0 * (rate(2) - rate(0)) + drop, kTolerance);
+  EXPECT_DOUBLE_EQ(RouteEstimator::projectedDetailedLoadPf(*route, 1.0), nominal);
+  const double promoted = load.pin_cap_pf + route->via_cap_pf + drop + 4.0 * rate(2) + 3.0 * rate(1);
+  EXPECT_NEAR(RouteEstimator::projectedDetailedLoadPf(*route, 1.0, true), promoted, kTolerance);
+  EXPECT_DOUBLE_EQ(icts::DescribeClockWireCoupling(*tech, 0).sidewall_capacitance_pf_per_um, tech->layers[0].edge_capacitance_pf_per_um);
+  EXPECT_NEAR(RouteEstimator::projectedDriverLoadPf(*route, 1.0, true, false, true), promoted, kTolerance);
+  auto saturated = *route;
+  saturated.macro_escape_reserve_pf = 0.02;
+  saturated.detailed_route_reserve_pf = 0.0;
+  saturated.promoted_exterior_load_pf = 0.0;
+  EXPECT_DOUBLE_EQ(RouteEstimator::projectedDriverLoadPf(saturated, 1.0, true, false, true), nominal + saturated.macro_escape_reserve_pf);
+  const std::array compact_loads{load, ClockLoad{.kind = LoadKind::kBuiltBuffer, .access_geom = {.point = {30, 40}}, .pin_cap_pf = 0.01}};
+  const auto compact = routing.measure({40, 40}, compact_loads);
+  ASSERT_TRUE(compact);
+  EXPECT_DOUBLE_EQ(RouteEstimator::projectedDetailedLoadPf(*compact, 1.0), compact->fullTrackLoadPf());
+  const auto exterior = routing.measure({10, 10}, compact_loads);
+  ASSERT_TRUE(exterior);
+  EXPECT_GT(RouteEstimator::projectedDetailedLoadPf(*exterior, 1.0), exterior->fullTrackLoadPf());
 }
 
 TEST(UnifiedCluster, PricesTerminalAndTurnViaMetalOnPhysicalLayers)
@@ -962,6 +1061,43 @@ TEST(UnifiedCluster, TrunkFullTrackCapAppliesToEveryRepeaterFallback)
   EXPECT_LE(safe->route.fullTrackLoadPf(), master.hard_cap_pf);
 }
 
+TEST(UnifiedCluster, ReanchoringALongTrunkReducesProjectedRoutedLoad)
+{
+  ClusterFixture fixture({10, 40}, 4U);
+  auto& input = fixture.input;
+  fixture.addLoad({260, 40}, {.kind = LoadKind::kBuiltBuffer});
+  fixture.addLoad({270, 40}, {.kind = LoadKind::kBuiltBuffer});
+  icts::ClockWireTechnology technology;
+  technology.dbu_per_um = input.route_rc.dbu_per_um;
+  technology.layers.resize(1);
+  auto& layer = technology.layers.front();
+  layer.horizontal = true;
+  layer.preferred_pitch_dbu = 2;
+  layer.edge_capacitance_pf_per_um = 0.002;
+  input.route_rc.coupling_layer = icts::DescribeClockWireCoupling(technology, 0);
+  input.route_rc.metal_width_um = 1.0;
+  const std::array signals{icts::ClockWireRect{390, 390, 400, 400}};
+  const auto occupancy = icts::ClockWireOccupancyMap::build({0, 0, 400, 400}, signals, technology);
+  ASSERT_TRUE(occupancy.has_value());
+  const RouteEstimator routing(input.route_rc, {}, {}, std::make_shared<const icts::ClockWireOccupancyMap>(*occupancy));
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns, {}, DriverPlacement::TrunkAnchors::kSourceFacing);
+  const auto choice = placement.selectAt(input.loads, Polarity::kNonInverted, {140, 40});
+  const auto near_loads = placement.selectAt(input.loads, Polarity::kNonInverted, {245, 40});
+  ASSERT_TRUE(choice.has_value());
+  const auto limits = choice->master->hard_cap_pf;
+  const auto cap = input.loads[0].pin_cap_pf + input.loads[1].pin_cap_pf;
+  const auto far = input.loads.back().access_geom.point;
+  const auto span_um = ManhattanDbu(choice->output, far) / input.route_rc.dbu_per_um;
+  EXPECT_LE(choice->route.fullTrackLoadPf(), limits);
+  ASSERT_TRUE(near_loads.has_value());
+  const auto near_span_um = ManhattanDbu(near_loads->output, far) / input.route_rc.dbu_per_um;
+  EXPECT_LT(near_loads->route.projectedTrunkLoadPf(cap, near_span_um, limits), choice->route.projectedTrunkLoadPf(cap, span_um, limits));
+  EXPECT_LE(near_loads->route.fullTrackLoadPf(), limits);
+  EXPECT_EQ(choice->load.sink_weight, input.loads[0].sink_weight + input.loads[1].sink_weight);
+}
+
 TEST(UnifiedCluster, ReservesFullTrackLoadForMovableTrunkTerminals)
 {
   ClusterFixture fixture({10, 40}, 4U);
@@ -1006,6 +1142,210 @@ TEST(UnifiedCluster, TrunkReserveAccountsForOverlappingChildFootprints)
 
   input.loads.back().access_geom.cell_footprint = icts::Rect<int>{49, 40, 59, 50};
   EXPECT_DOUBLE_EQ(icts::clustering::TrunkCapReservePf(routing, geometry, input.loads), routing.fullTrackExtensionCapPf(span + span + span));
+}
+
+auto transitionLimitedFamily() -> std::vector<DriverMaster>
+{
+  auto weak = makeMaster();
+  auto strong = makeMaster();
+  strong.liberty.cell_master = "WIDE";
+  strong.liberty.area_um2 = 2.0;
+  strong.liberty.input_cap_pf = 0.015;
+  for (auto& table : weak.liberty.timing_arc.slew_tables) {
+    auto it = table.values.begin();
+    for (double slew : table.axes.front().values)
+      for (double cap : table.axes.back().values)
+        *it++ = 0.02 + 0.1 * slew + 3.0 * cap;
+  }
+  return {weak, strong};
+}
+
+TEST(UnifiedCluster, OperatingLoadPreservesPhysicalAndProjectedCorners)
+{
+  const auto drivers = transitionLimitedFamily();
+  const ClockRouteSegmentRc rc{.dbu_per_um = 10, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002};
+  const auto tier = StageTimingModel::calibrateTopology(drivers, rc, 0.2, 0.5);
+  const auto opt = StageTimingModel::calibrate(drivers, rc, 0.2, 0.5);
+  ASSERT_TRUE(tier && opt);
+  ASSERT_TRUE(tier->reservesAccess());
+  ASSERT_EQ(tier->masters().size(), drivers.size());
+  const auto& weak = tier->masters().front();
+  const auto& strong = tier->masters().back();
+  EXPECT_LT(weak.safe_slew_ns, 0.5);
+  EXPECT_LT(weak.safe_cap_pf, strong.safe_cap_pf);
+  EXPECT_DOUBLE_EQ(weak.hard_cap_pf, 0.2);
+  EXPECT_DOUBLE_EQ(weak.transition_budget_ns, opt->masters().front().transition_budget_ns);
+  EXPECT_DOUBLE_EQ(weak.safe_cap_pf, opt->masters().front().safe_cap_pf);
+  icts::NetParasitics net;
+  net.physical_load_pf = 0.10;
+  net.timing_load_pf = 0.11;
+  net.wirelength_um = 40;
+  EXPECT_NEAR(weak.operatingLoadPf(net, 0, 0), 0.11 + 2 * 0.8 * 0.002, kTolerance);
+  EXPECT_NEAR(weak.operatingLoadPf(net, 0, 4), 0.11 + 0.8 * 0.002, kTolerance);
+  EXPECT_DOUBLE_EQ(weak.operatingLoadPf(net, 0.17, 4), 0.17);
+  net.remaining_coupling.coplanar_pf = 0.08;
+  EXPECT_DOUBLE_EQ(weak.operatingLoadPf(net, 0.17, 4), net.fullTrackLoadPf());
+  auto drops = rc;
+  drops.access_stack_pf = 0.001;
+  const auto via = StageTimingModel::calibrate(drivers, drops, 0.2, 0.5);
+  ASSERT_TRUE(via);
+  EXPECT_NEAR(via->masters().front().accessReservePf(3) - weak.accessReservePf(0), 4 * *drops.access_stack_pf, kTolerance);
+  EXPECT_NEAR(via->masters().back().accessReservePf(3) - strong.accessReservePf(3), 4 * *drops.access_stack_pf, kTolerance);
+  const auto cool = StageTimingModel::calibrate(std::span(drivers).last(1), rc, 0.2, 0.5);
+  ASSERT_TRUE(cool);
+  EXPECT_FALSE(cool->reservesAccess());
+}
+
+TEST(UnifiedCluster, NominalChainKeepsAccessInsideElectricalEnvelope)
+{
+  const auto family = transitionLimitedFamily();
+  const ClockRouteSegmentRc rc{.dbu_per_um = 10, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002};
+  const auto tier = StageTimingModel::calibrateTopology(family, rc, 0.2, 0.5);
+  ASSERT_TRUE(tier);
+  const auto& weak = tier->masters().front();
+  const auto& strong = tier->masters().back();
+  EXPECT_NEAR(weak.safe_cap_pf, (0.5 - 0.02 - 0.1 * 0.5) / 3.0, kTolerance);
+  EXPECT_NEAR(weak.safe_slew_ns, (0.02 + 3.0 * (weak.safe_cap_pf - weak.access_pf)) / 0.9, kTolerance);
+  EXPECT_DOUBLE_EQ(strong.safe_cap_pf, strong.hard_cap_pf);
+  const auto corner = weak.worstOutputSlew(weak.safe_cap_pf);
+  ASSERT_TRUE(corner);
+  EXPECT_NEAR(std::ranges::max(*corner), weak.operatingLimitNs(false), kTolerance);
+  EXPECT_GT(weak.operatingLimitNs(false), weak.safe_slew_ns);
+}
+
+TEST(UnifiedCluster, LoadedPadsPreferDelayPerAreaWithinElectricalLimits)
+{
+  auto family = transitionLimitedFamily();
+  // The larger cell buys more delay per stage, but less per unit area.
+  for (auto& table : family.front().liberty.timing_arc.delay_tables)
+    std::ranges::fill(table.values, 0.1);
+  for (auto& table : family.back().liberty.timing_arc.delay_tables)
+    std::ranges::fill(table.values, 0.15);
+  const ClockRouteSegmentRc rc{.dbu_per_um = 10, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002};
+  const auto tier = StageTimingModel::calibrateTopology(family, rc, 0.2, 0.5);
+  ASSERT_TRUE(tier);
+  const auto pads = icts::BalancingWorkpoints(*tier, rc, rc.capacitance_per_um_pf, 0.5);
+  ASSERT_EQ(pads.size(), family.size());
+  EXPECT_LT(pads.front().delay_ns, pads.back().delay_ns);
+  EXPECT_LT(pads.front().master->driver.liberty.area_um2 / pads.front().delay_ns, pads.back().master->driver.liberty.area_um2 / pads.back().delay_ns);
+}
+
+TEST(UnifiedCluster, SnappedBufferTrialsAreBoundedByCellPitchNotDatabaseResolution)
+{
+  using icts::clustering::BufferedLegStageLimit;
+  // When snap uncertainty exceeds half the leg, finer route coordinates
+  // cannot create new legal repeater stations.
+  for (const double scale : {1.0, 1000.0}) {
+    EXPECT_EQ(BufferedLegStageLimit(63 * scale, 1, 4 * scale, 63 * scale, 8 * scale, 20 * scale, 1), 16);
+    EXPECT_EQ(BufferedLegStageLimit(3 * scale, 1, 4 * scale, 3 * scale, scale, 20 * scale, 1), 1);
+  }
+}
+
+TEST(UnifiedCluster, MixedBufferRecoveryNeedsTwoReachableOriginalFrontierPins)
+{
+  ClusterFixture fixture({0, 40}, 4U);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.01;
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto candidates = input.max_fanout + 1U;
+  std::vector<ClusterNode> nodes;
+  LoadGroup frontier;
+  for (unsigned i = 0; i < candidates; ++i) {
+    fixture.addLoad({200 + int(i), 40}, {.kind = LoadKind::kBuiltBuffer});
+    frontier.push_back(nodes.size());
+    nodes.push_back({input.loads.back(), {}});
+  }
+  const auto reachable = [&] { return icts::clustering::CanRetainMixedRoots(input, routing, nodes, frontier); };
+  EXPECT_FALSE(reachable());
+  nodes[0].load.access_geom.point = {10, 40};
+  EXPECT_FALSE(reachable());
+  nodes[1].load.access_geom.point = {20, 40};
+  EXPECT_TRUE(reachable());
+  input.source.liberty = makeMaster().liberty;
+  for (auto& table : input.source.liberty->timing_arc.slew_tables)
+    std::ranges::fill(table.values, input.max_slew_ns * 2);
+  EXPECT_FALSE(reachable());
+}
+
+TEST(UnifiedCluster, TerminalLoadUsesSinglePassEnvelopeAndOnlyMissingAccess)
+{
+  const auto family = transitionLimitedFamily();
+  const ClockRouteSegmentRc rc{.dbu_per_um = 10, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002, .access_stack_pf = 0.001};
+  const auto tier = StageTimingModel::calibrateTopology(family, rc, 0.2, 0.5);
+  const auto opt = StageTimingModel::calibrate(family, rc, 0.2, 0.5);
+  ASSERT_TRUE(tier && opt);
+  const auto& weak = tier->masters().front();
+  EXPECT_GE(weak.loadLimitPf(true), weak.loadLimitPf(false));
+  EXPECT_GT(weak.wireLimitUm(true), weak.wireLimitUm(false));
+  EXPECT_DOUBLE_EQ(weak.loadLimitPf(true), opt->masters().front().loadLimitPf(true));
+  const auto sample = weak.worstOutputSlew(weak.loadLimitPf(true));
+  ASSERT_TRUE(sample);
+  EXPECT_NEAR(std::ranges::max(*sample), weak.slewLimitNs(true), kTolerance);
+  EXPECT_NEAR(weak.accessReservePf(4U) - weak.accessReservePf(1U), 3 * *rc.access_stack_pf, kTolerance);
+  EXPECT_NEAR(weak.accessReservePf(1U), weak.access_pf, kTolerance);
+  icts::NetParasitics net;
+  net.wirelength_um = 10;
+  net.physical_load_pf = net.timing_load_pf = 0.1;
+  const double projected = 0.1 + weak.accessReservePf(4U);
+  EXPECT_DOUBLE_EQ(weak.operatingLoadPf(net, projected, 4U), projected);
+}
+
+TEST(UnifiedCluster, OperatingTargetDoesNotRedefineTheElectricalCeiling)
+{
+  auto family = std::array{makeMaster()};
+  const ClockRouteSegmentRc rc{.dbu_per_um = 10, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002};
+  const double target = 0.08;
+  auto& driver = family.front();
+  driver.input_limits.slew_ns = {target, target};
+  driver.output_limits.slew_ns = {target, target};
+  const auto tier = StageTimingModel::calibrateTopology(family, rc, 0.2, target, 0.5);
+  const auto opt = StageTimingModel::calibrate(family, rc, 0.2, target, 0.5);
+  ASSERT_TRUE(tier && opt);
+  EXPECT_FALSE(tier->reservesAccess());
+  EXPECT_FALSE(opt->reservesAccess());
+  EXPECT_LT(tier->masters().front().safe_cap_pf, 0.2);
+  EXPECT_LE(tier->masters().front().safe_slew_ns, target);
+  EXPECT_DOUBLE_EQ(tier->masters().front().safe_cap_pf, opt->masters().front().safe_cap_pf);
+  const auto limited = StageTimingModel::calibrate(family, rc, 0.2, target, target);
+  ASSERT_TRUE(limited);
+  EXPECT_TRUE(limited->reservesAccess());
+}
+
+TEST(UnifiedCluster, OperatingLeafUpsizesBeforeSplittingLongLoads)
+{
+  ClusterFixture fixture({20, 40}, 8U, 1400);
+  auto& input = fixture.input;
+  input.masters = transitionLimitedFamily();
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  const auto tier = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(tier);
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const DriverPlacement placement(*tier, routing, input.placement, input.source.point, input.max_slew_ns);
+  for (int x : {100, 500})
+    fixture.addLoad({x, 40}, {.kind = LoadKind::kSinkFF});
+  auto choice = placement.selectRobustAt(input.loads, input.source.polarity, {100, 40});
+  ASSERT_TRUE(choice);
+  EXPECT_EQ(choice->master->driver.liberty.cell_master, "TESTBUF");
+  AssignmentWork work;
+  const auto groups = [&]() { return AssignClockLoads(input.loads, routing, tier->masters().back(), input.max_fanout, 1U, work); };
+  EXPECT_EQ(groups().size(), 1U);
+  // The fixed receiver already includes its row distance. The old
+  // double-escape reserve would have split this legal single-stage net.
+  input.loads.back().access_geom.point = {990, 40};
+  choice = placement.selectRobustAt(input.loads, input.source.polarity, {100, 40});
+  ASSERT_TRUE(choice);
+  EXPECT_EQ(choice->master->driver.liberty.cell_master, "WIDE");
+  EXPECT_EQ(groups().size(), 1U);
+  // A slightly longer span still fits nominally but has no room for
+  // the driver's own station escape, even with the strongest master.
+  input.loads.back().access_geom.point = {995, 40};
+  EXPECT_LT(0.02 + 89.5 * 0.002, input.max_cap_pf);
+  EXPECT_FALSE(placement.selectRobustAt(input.loads, input.source.polarity, {100, 40}));
+  EXPECT_EQ(groups().size(), 2U);
+  input.loads.back().access_geom.point = {120, 40};
+  choice = placement.selectRobustAt(input.loads, input.source.polarity, {100, 40});
+  ASSERT_TRUE(choice);
+  EXPECT_EQ(choice->master->driver.liberty.cell_master, "TESTBUF");
 }
 
 TEST(UnifiedCluster, ClipsLoadedSlewToCharacterizedPositiveUnateCeiling)
@@ -2546,8 +2886,19 @@ TEST(UnifiedCluster, SharedTrunkStaysOnLoadSideOfConfiguredLayerWall)
   const DriverPlacement unrestricted(*timing, bypass, input.placement, input.source.point, input.max_slew_ns);
   const auto polarity = input.source.polarity;
   EXPECT_EQ(routing.pinAccessDetours(input.source.point, input.loads, icts::PinAccessLoads::kAll), 2U);
-  EXPECT_EQ(routing.pinAccessDetours(input.source.point, std::span(input.loads).first(1), icts::PinAccessLoads::kAll), 0U);
+  const auto singleton = std::span(input.loads).first(1);
+  EXPECT_EQ(routing.pinAccessDetours(input.source.point, singleton, icts::PinAccessLoads::kAll), 1U);
+  auto macro_pin = singleton.front();
+  macro_pin.kind = LoadKind::kSinkMacro;
+  EXPECT_EQ(routing.pinAccessDetours(input.source.point, std::span(&macro_pin, 1U), icts::PinAccessLoads::kAll), 0U);
   EXPECT_TRUE(placement.selectRepeaterAt(input.loads.front(), input.source.point, input.source.cap_limit_pf));
+  const auto repeater = placement.selectRobustAt(singleton, polarity, {180, 120});
+  ASSERT_TRUE(repeater);
+  EXPECT_EQ(repeater->pin_access_detours, 0U);
+  if (const auto moved = placement.pullTrunkTowardSource(*repeater, singleton, input.target_skew_ns, 1.0)) {
+    EXPECT_EQ(moved->pin_access_detours, 0U);
+    EXPECT_FALSE(routing.blocksPinAccessMove(repeater->output, moved->output));
+  }
 
   AssignmentWork work;
   const auto clusters = BuildClusterLevel(input.loads, *timing, routing, placement, {input.max_fanout, polarity}, work);
@@ -2586,6 +2937,23 @@ TEST(UnifiedCluster, SharedTrunkStaysOnLoadSideOfConfiguredLayerWall)
   const auto split = placement.selectRobustAt(split_loads, polarity, input.source.point);
   ASSERT_TRUE(split);
   EXPECT_EQ(split->pin_access_detours, 1U);
+}
+
+TEST(UnifiedCluster, ClusteringCreditsPullOnlyOnTheReachableSideOfTheMacro)
+{
+  const icts::ClockWireRect wall{80, 0, 120, 200};
+  const ClockRouteSegmentRc rc{.dbu_per_um = 100, .capacitance_per_um_pf = 0.02, .timing_capacitance_per_um_pf = 0.02};
+  const RouteEstimator open(rc, {}, {.vertical_blocked = {wall}, .horizontal_blocked = {wall}});
+  const std::array loads{ClockLoad{.kind = LoadKind::kBuiltBuffer, .access_geom = {.point = {40, 100}}, .pin_cap_pf = 0.01},
+                         ClockLoad{.kind = LoadKind::kBuiltBuffer, .access_geom = {.point = {160, 100}}, .pin_cap_pf = 0.01}};
+  const icts::MasterTiming capacity{.safe_cap_pf = 0.03, .hard_cap_pf = 0.03, .safe_wirelength_um = 10.0};
+  const std::array pull{60.0, 60.0};
+  AssignmentWork work;
+  EXPECT_EQ(icts::clustering::AssignClockLoads(loads, open, capacity, 4U, 1U, work, pull, nullptr, true).size(), 2U);
+  EXPECT_EQ(icts::clustering::AssignClockLoads(loads, RouteEstimator(rc, {}), capacity, 4U, 1U, work, pull).size(), 1U);
+  EXPECT_DOUBLE_EQ(open.detourLowerBound(loads.front().access_geom.point, loads.back().access_geom.point), 0.0);
+  EXPECT_GT(open.pinAccessDetourLowerBound(loads.front().access_geom.point, loads.back().access_geom.point), 0.0);
+  EXPECT_TRUE(open.measure(loads.front().access_geom.point, std::span(loads).last(1)));
 }
 
 TEST(UnifiedCluster, PullsTopLevelRootsTowardSourceToEnableDirectClosure)
@@ -3006,6 +3374,1154 @@ TEST(UnifiedCluster, ConsolidatesTrunksWithinRoutedSiblingReachAndArrivalBudget)
     middle[i].pin->set_location(point);
   }
   run(Veto::kWire);
+}
+
+TEST(UnifiedCluster, CorridorFacesSourceAndPairsEqualDepthNeighbors)
+{
+  using namespace icts::clustering;
+  const Point<int> source{20, 100};
+  ClusterFixture fixture(source, 2U, 1000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  std::vector<ClusterNode> nodes;
+  for (const int x : {200, 300, 400, 500}) {
+    const bool deep = x == 200 || x == 500;
+    const double delay = deep ? 1.0 : 0.0;
+    fixture.addLoad({x, 100}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = delay, .arrival_max_ns = delay});
+    nodes.push_back({.load = input.loads.back(), .children = {}, .height = deep ? 6U : 1U});
+  }
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2, 3}, *cache, GeometricTiming::kSpatialCorridor);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  // The source projection stays at the nearest terminal. The two
+  // shallow arms merge first despite equal gaps on either side.
+  EXPECT_EQ(nodes[roots->front()].driver->output, Point<int>(200, 100));
+  bool paired = false;
+  LoadGroup visit = *roots;
+  for (std::size_t i = 0; i < visit.size(); ++i) {
+    const auto& node = nodes[visit[i]];
+    visit.insert(visit.end(), node.children.begin(), node.children.end());
+    if (node.children.size() != 2U)
+      continue;
+    auto children = node.children;
+    for (auto& id : children) {
+      while (nodes[id].origin == TrunkOrigin::kPadding)
+        id = nodes[id].children.front();
+    }
+    std::ranges::sort(children);
+    paired |= children == LoadGroup{1U, 2U};
+  }
+  EXPECT_TRUE(paired);
+}
+
+TEST(UnifiedCluster, CorridorSharesLocalTriplesAcrossUnequalMergeHeights)
+{
+  using namespace icts::clustering;
+  const Point<int> source{270, 100};
+  ClusterFixture fixture(source, 3U, 1000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  // After each outer pair joins, the remaining pin on its side is
+  // closer than the opposite pin. Charging a full height mismatch
+  // instead pairs the two inner pins and strands both outer pairs.
+  for (const int x : {200, 220, 260, 315, 355, 375})
+    fixture.addLoad({x, 100}, {.kind = LoadKind::kExistingClockBranch});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}});
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2, 3, 4, 5}, *cache, GeometricTiming::kSpatialCorridor);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  const auto& root = nodes[roots->front()];
+  ASSERT_TRUE(root.driver);
+  EXPECT_EQ(root.driver->output, source);
+  ASSERT_EQ(root.children.size(), 2U);
+  std::vector<LoadGroup> groups;
+  for (const auto id : root.children) {
+    const auto& hub = nodes[id];
+    EXPECT_EQ(hub.origin, TrunkOrigin::kJunction);
+    auto& pins = groups.emplace_back(hub.children);
+    std::ranges::sort(pins);
+  }
+  std::ranges::sort(groups);
+  EXPECT_EQ(groups, (std::vector<LoadGroup>{{0U, 1U, 2U}, {3U, 4U, 5U}}));
+}
+
+TEST(UnifiedCluster, CorridorRechecksReceiverSlewAtOccupiedSite)
+{
+  using namespace icts::clustering;
+  const Point<int> source{20, 100};
+  ClusterFixture fixture(source, 3U, 1000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  auto strong = makeMaster();
+  strong.liberty.cell_master = "TESTSTRONG";
+  strong.liberty.area_um2 *= 2.0;
+  for (auto& table : strong.liberty.timing_arc.slew_tables)
+    for (auto& value : table.values)
+      value *= 0.5;
+  input.masters.push_back(strong);
+  for (const int x : {100, 120, 140})
+    fixture.addLoad({x, 100}, {.kind = LoadKind::kExistingClockBranch});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  const auto nominal = placement.selectRobustAt(input.loads, input.source.polarity, {100, 100});
+  ASSERT_TRUE(nominal);
+  ASSERT_EQ(nominal->master->driver.liberty.cell_master, "TESTBUF");
+  const auto& weak = *nominal->master;
+  const auto moved = routing.measure({600, 100}, input.loads, weak.driver.output_layers);
+  ASSERT_TRUE(moved);
+  ASSERT_LT(moved->fullTrackLoadPf(), weak.hard_cap_pf);
+  const auto transition = [&](double cap) {
+    const auto slew = weak.safe_slew_ns;
+    return StageTimingModel::evaluateDriver(weak.driver.liberty, {slew, slew}, cap, icts::FastStaAnalysisKind::kLate);
+  };
+  const auto a = transition(nominal->route.timing_load_pf);
+  const auto b = transition(moved->timing_load_pf);
+  ASSERT_TRUE(a && b);
+  ASSERT_LT(a->slew_ns[0], b->slew_ns[0]);
+  input.loads.front().slew_limit_ns = std::midpoint(a->slew_ns[0], b->slew_ns[0]);
+  const auto check = [&](const std::string& master) {
+    std::vector<ClusterNode> nodes;
+    for (const auto& load : input.loads)
+      nodes.push_back({.load = load, .children = {}});
+    const auto cache = MakeRootClosureCache(input, *timing, routing);
+    const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2}, *cache, GeometricTiming::kSpatialCorridor);
+    ASSERT_TRUE(roots);
+    ASSERT_EQ(roots->size(), 1U);
+    const auto& root = nodes[roots->front()];
+    ASSERT_TRUE(root.driver);
+    EXPECT_EQ(root.children.size(), 3U);
+    EXPECT_EQ(root.driver->master->driver.liberty.cell_master, master);
+  };
+  check("TESTBUF");
+  auto occupied = input.placement;
+  occupied.reserved_rects.emplace_back(0, 0, 600, 1000);
+  input.occupied_placement = icts::LocalLegalization::prepareCellEnvironment(occupied);
+  check("TESTSTRONG");
+}
+
+TEST(UnifiedCluster, CorridorRecoversBlockedPairWithoutDiscardingNeighbor)
+{
+  using namespace icts::clustering;
+  const Point<int> source{1100, 100};
+  ClusterFixture fixture(source, 2U, 2000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  for (const int x : {100, 120, 1700, 1720})
+    fixture.addLoad({x, 100}, {.kind = LoadKind::kExistingClockBranch});
+  // Nearest free output is 91 um away from the first pin. Its
+  // two-receiver wire budget is 90 um, the single-arm reach is 95 um.
+  auto occupied = input.placement;
+  occupied.reserved_rects.emplace_back(0, 0, 1010, 2000);
+  input.occupied_placement = icts::LocalLegalization::prepareCellEnvironment(occupied);
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto pair = routing.measure({1010, 100}, std::span(input.loads).first(2U), input.masters.front().output_layers);
+  ASSERT_TRUE(pair);
+  ASSERT_GT(pair->fullTrackLoadPf(), input.max_cap_pf);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}});
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2, 3}, *cache, GeometricTiming::kSpatialCorridor);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  LoadGroup visit = *roots;
+  LoadGroup leaves;
+  bool intact = false;
+  bool relieved = false;
+  for (std::size_t i = 0; i < visit.size(); ++i) {
+    const auto& node = nodes[visit[i]];
+    if (!node.driver) {
+      leaves.push_back(visit[i]);
+      continue;
+    }
+    visit.insert(visit.end(), node.children.begin(), node.children.end());
+    auto children = node.children;
+    // Timing balance can pad one arm without changing the pairing.
+    for (auto& id : children) {
+      while (nodes[id].origin == TrunkOrigin::kPadding) {
+        ASSERT_EQ(nodes[id].children.size(), 1U);
+        id = nodes[id].children.front();
+      }
+    }
+    std::ranges::sort(children);
+    intact |= children == LoadGroup{2U, 3U};
+    if (node.origin == TrunkOrigin::kRepeater && children == LoadGroup{0U}) {
+      EXPECT_GE(node.driver->output.get_x(), 1010);
+      relieved = true;
+    }
+    EXPECT_LE(node.driver->route.fullTrackLoadPf(), node.driver->master->hard_cap_pf);
+  }
+  std::ranges::sort(leaves);
+  EXPECT_EQ(leaves, (LoadGroup{0U, 1U, 2U, 3U}));
+  EXPECT_TRUE(intact);
+  EXPECT_TRUE(relieved);
+}
+
+TEST(UnifiedCluster, CorridorSplitsForkOverBudgetAtOccupiedRowSite)
+{
+  using namespace icts::clustering;
+  const Point<int> source{10, 100};
+  ClusterFixture fixture(source, 3U, 2000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  for (const int x : {100, 120, 140})
+    fixture.addLoad({x, 100}, {.kind = LoadKind::kExistingClockBranch});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  const auto check = [&](std::size_t fanout) {
+    const auto cache = MakeRootClosureCache(input, *timing, routing);
+    std::vector<ClusterNode> nodes;
+    for (const auto& load : input.loads)
+      nodes.push_back({.load = load, .children = {}});
+    const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2}, *cache, GeometricTiming::kSpatialCorridor);
+    ASSERT_TRUE(roots);
+    ASSERT_EQ(roots->size(), 1U);
+    EXPECT_EQ(nodes[roots->front()].children.size(), fanout);
+  };
+  check(3U);
+  // The unoccupied row starts 88 um from the first pin. Two pin
+  // capacitances fit the remaining load budget, three no longer fit.
+  auto occupied = input.placement;
+  occupied.reserved_rects.emplace_back(0, 0, 980, 2000);
+  input.occupied_placement = icts::LocalLegalization::prepareCellEnvironment(occupied);
+  const auto shifted = routing.measure({980, 100}, input.loads, input.masters.front().output_layers);
+  ASSERT_TRUE(shifted);
+  EXPECT_GT(shifted->fullTrackLoadPf(), input.max_cap_pf);
+  check(2U);
+}
+
+TEST(UnifiedCluster, CorridorHandsLocalRegionsToSourceFacingSkeleton)
+{
+  using namespace icts::clustering;
+  const Point<int> source{5000, 100};
+  ClusterFixture fixture(source, 4U, 10000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  // Four dense islands. Local fanout is inexpensive, but joining the
+  // central pair at the lower level would cross the source cut.
+  for (int x : {500, 4500, 5500, 9500})
+    for (int offset : {-10, 0, 10})
+      fixture.addLoad({x + offset, 100}, {.kind = LoadKind::kExistingClockBranch, .downstream_depth = 1U});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  LoadGroup frontier;
+  for (const auto& load : input.loads) {
+    frontier.push_back(nodes.size());
+    nodes.push_back({.load = load, .children = {}});
+  }
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, frontier, *cache, GeometricTiming::kSpatialCorridor);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  const auto& top = nodes[roots->front()];
+  ASSERT_TRUE(top.driver);
+  EXPECT_EQ(top.driver->output, source);
+  ASSERT_EQ(top.children.size(), 2U);
+  std::vector<LoadGroup> halves, triples;
+  const auto collect = [&](auto&& self, std::size_t id) -> LoadGroup {
+    if (nodes[id].children.empty())
+      return {id};
+    LoadGroup pins;
+    for (auto c : nodes[id].children) {
+      const auto part = self(self, c);
+      pins.insert(pins.end(), part.begin(), part.end());
+    }
+    std::ranges::sort(pins);
+    if (nodes[id].children.size() == 3U)
+      triples.push_back(pins);
+    return pins;
+  };
+  for (auto arm : top.children)
+    halves.push_back(collect(collect, arm));
+  std::ranges::sort(halves);
+  std::ranges::sort(triples);
+  EXPECT_EQ(halves, (std::vector<LoadGroup>{{0, 1, 2, 3, 4, 5}, {6, 7, 8, 9, 10, 11}}));
+  EXPECT_EQ(triples, (std::vector<LoadGroup>{{0, 1, 2}, {3, 4, 5}, {6, 7, 8}, {9, 10, 11}}));
+}
+
+TEST(UnifiedCluster, CorridorClosesOppositeRegionsNearSource)
+{
+  using namespace icts::clustering;
+  const Point<int> source{4000, 100};
+  ClusterFixture fixture(source, 2U, 6000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  for (const int x : {300, 5500})
+    fixture.addLoad({x, 100}, {.kind = LoadKind::kExistingClockBranch, .downstream_depth = 1U});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  GeometricTrunkStats stats;
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1}, *cache, GeometricTiming::kSpatialCorridor, &stats);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  const auto& root = nodes[roots->front()];
+  ASSERT_TRUE(root.driver);
+  ASSERT_EQ(root.children.size(), 2U);
+  EXPECT_EQ(root.driver->output, source);
+  EXPECT_EQ(stats.feeder_stages, 0U);
+  for (auto id : root.children) {
+    auto p = source;
+    double length = 0.0;
+    while (nodes[id].driver) {
+      length += icts::ManhattanDbu(p, nodes[id].load.access_geom.point);
+      p = nodes[id].driver->output;
+      ASSERT_EQ(nodes[id].children.size(), 1U);
+      id = nodes[id].children.front();
+    }
+    length += icts::ManhattanDbu(p, nodes[id].load.access_geom.point);
+    EXPECT_EQ(length, icts::ManhattanDbu(source, nodes[id].load.access_geom.point));
+  }
+}
+
+TEST(UnifiedCluster, CorridorBuildsSeparateSkeletonsForDistinctArrivalBands)
+{
+  using namespace icts::clustering;
+  const Point<int> source{4000, 100};
+  ClusterFixture fixture(source, 4U, 8000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  // Each of two arrival bands contains two local triples. The opposite
+  // arms cannot share a lower region even though they share a band.
+  for (double arrival : {0.0, 2.0})
+    for (int x : {400, 7600})
+      for (int off : {-10, 0, 10})
+        fixture.addLoad({x + off, 100}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = arrival, .arrival_max_ns = arrival, .downstream_depth = 1U});
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  LoadGroup frontier;
+  for (const auto& load : input.loads) {
+    frontier.push_back(nodes.size());
+    nodes.push_back({.load = load, .children = {}});
+  }
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  GeometricTrunkStats stats;
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, frontier, *cache, GeometricTiming::kSpatialCorridor, &stats);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  EXPECT_EQ(stats.arrival_splits, 1U);
+  const auto& root = nodes[roots->front()];
+  ASSERT_EQ(root.children.size(), 2U);
+  std::vector<LoadGroup> bands;
+  for (auto arm : root.children) {
+    LoadGroup visit{arm};
+    auto& pins = bands.emplace_back();
+    std::size_t triples = 0;
+    while (!visit.empty()) {
+      auto id = visit.back();
+      visit.pop_back();
+      const auto& children = nodes[id].children;
+      if (children.empty())
+        pins.push_back(id);
+      if (children.size() == 3U)
+        ++triples;
+      visit.insert(visit.end(), children.begin(), children.end());
+    }
+    EXPECT_EQ(triples, 2U);
+    std::ranges::sort(pins);
+  }
+  std::ranges::sort(bands);
+  EXPECT_EQ(bands, (std::vector<LoadGroup>{{0, 1, 2, 3, 4, 5}, {6, 7, 8, 9, 10, 11}}));
+}
+
+TEST(UnifiedCluster, CorridorIndexesOnlyMinimumWireRegion)
+{
+  using namespace icts::clustering;
+  const Point<int> source{10, 100};
+  ClusterFixture fixture(source, 2U, 1000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  for (const int x : {100, 175, 235, 255, 280})
+    fixture.addLoad({x, 100}, {.kind = LoadKind::kExistingClockBranch});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  input.target_skew_ns = static_cast<double>(std::bit_width(input.loads.size() - 1U)) * timing->stageDelay();
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2, 3, 4}, *cache, GeometricTiming::kSpatialCorridor);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  const auto& top = nodes[roots->front()];
+  ASSERT_EQ(top.children.size(), 2U);
+  // [235,255] joined to 280 has locus [255,280]. Pin 175 is
+  // closer to 100 (75) than to this subtree (80). Extending the
+  // locus to 235 would incorrectly price the latter distance at 60.
+  std::vector<LoadGroup> partitions;
+  for (auto child : top.children) {
+    auto& pins = partitions.emplace_back();
+    LoadGroup pending{child};
+    while (!pending.empty()) {
+      const auto id = pending.back();
+      pending.pop_back();
+      if (nodes[id].children.empty())
+        pins.push_back(id);
+      else
+        pending.insert(pending.end(), nodes[id].children.begin(), nodes[id].children.end());
+    }
+    std::ranges::sort(pins);
+  }
+  std::ranges::sort(partitions);
+  EXPECT_EQ(partitions, (std::vector<LoadGroup>{{0U, 1U}, {2U, 3U, 4U}}));
+  ASSERT_TRUE(top.driver);
+  EXPECT_EQ(top.driver->output, Point<int>(175, 100));
+}
+
+TEST(UnifiedCluster, CorridorSeparatesWideArrivalBandsBeforeSpatialMerging)
+{
+  using namespace icts::clustering;
+  const Point<int> source{2000, 100};
+  ClusterFixture fixture(source, 4U, 4000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  // Each arrival band straddles both sides of the source. The local
+  // triples fit a driver, but even a pair across the gap cannot.
+  for (const int x : {400, 3500, 410, 3510, 420, 3520}) {
+    const double arrival = static_cast<double>(input.loads.size() / 2U);
+    fixture.addLoad({x, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = arrival, .arrival_max_ns = arrival});
+  }
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  GeometricTrunkStats stats;
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2, 3, 4, 5}, *cache, GeometricTiming::kSpatialCorridor, &stats);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  EXPECT_EQ(stats.arrival_splits, 2U);
+  EXPECT_DOUBLE_EQ(stats.max_split_spread_ns, 2.0);
+  // Every separated queue must close on both sides before meeting
+  // another queue. Check actual descendants, including padded arms.
+  std::vector<LoadGroup> pairs;
+  const auto collect = [&](auto&& self, std::size_t id) -> LoadGroup {
+    if (nodes[id].children.empty())
+      return {id};
+    LoadGroup leaves;
+    for (const auto child : nodes[id].children) {
+      auto pins = self(self, child);
+      leaves.insert(leaves.end(), pins.begin(), pins.end());
+    }
+    std::ranges::sort(leaves);
+    if (nodes[id].children.size() == 2U && leaves.size() == 2U)
+      pairs.push_back(leaves);
+    return leaves;
+  };
+  EXPECT_EQ(collect(collect, roots->front()), (LoadGroup{0U, 1U, 2U, 3U, 4U, 5U}));
+  std::ranges::sort(pairs);
+  EXPECT_EQ(pairs, (std::vector<LoadGroup>{{0U, 1U}, {2U, 3U}, {4U, 5U}}));
+}
+
+TEST(UnifiedCluster, CorridorMergesSpatialNeighborsBeforeInsertingRepeaters)
+{
+  using namespace icts::clustering;
+  const Point<int> source{2000, 100};
+  ClusterFixture fixture(source, 4U, 4000);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  // Within one resolvable band local triples fit a single driver,
+  // but even a pair across the gap cannot.
+  for (const int x : {400, 3500, 410, 3510, 420, 3520}) {
+    const double arrival = static_cast<double>(input.loads.size() / 2U) * timing->stageDelay();
+    fixture.addLoad({x, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = arrival, .arrival_max_ns = arrival});
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  GeometricTrunkStats stats;
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1, 2, 3, 4, 5}, *cache, GeometricTiming::kSpatialCorridor, &stats);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  EXPECT_EQ(stats.arrival_splits, 0U);
+  LoadGroup visit = *roots;
+  std::vector<LoadGroup> clusters;
+  std::size_t repeaters = 0;
+  for (std::size_t index = 0; index < visit.size(); ++index) {
+    const auto& node = nodes[visit[index]];
+    if (!node.driver)
+      continue;
+    visit.insert(visit.end(), node.children.begin(), node.children.end());
+    if (node.origin == TrunkOrigin::kRepeater) {
+      ++repeaters;
+      EXPECT_EQ(node.children.size(), 1U);
+    }
+    if (node.children.size() == 3U) {
+      EXPECT_EQ(node.origin, TrunkOrigin::kJunction);
+      auto& children = clusters.emplace_back(node.children);
+      for (auto& child : children) {
+        while (nodes[child].origin == TrunkOrigin::kPadding) {
+          ASSERT_EQ(nodes[child].children.size(), 1U);
+          child = nodes[child].children.front();
+        }
+      }
+      std::ranges::sort(children);
+    }
+  }
+  std::ranges::sort(clusters);
+  EXPECT_EQ(clusters, (std::vector<LoadGroup>{{0, 2, 4}, {1, 3, 5}}));
+  EXPECT_GT(repeaters, 0U);
+}
+
+TEST(UnifiedCluster, GeometricMergeStagesAnEarlyArmWithinTheLateArmsDepth)
+{
+  const Point<int> source{100, 1000};
+  ClusterFixture fixture(source, 4U);
+  auto& input = fixture.input;
+  input.target_skew_ns = 0.01;
+  fixture.addLoad({1000, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 0.0, .arrival_max_ns = 0.0});
+  fixture.addLoad({2000, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 0.4, .arrival_max_ns = 0.4});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  const std::vector<ClusterNode> input_nodes{{.load = input.loads[0], .children = {}, .height = 1U}, {.load = input.loads[1], .children = {}, .height = 4U}};
+  auto shortest_nodes = input_nodes;
+  const auto shortest_cache = icts::clustering::MakeRootClosureCache(input, *timing, routing);
+  const auto shortest = icts::clustering::BuildGeometricTrunk(input, routing, placement, *timing, shortest_nodes, {0U, 1U}, *shortest_cache,
+                                                              icts::clustering::GeometricTiming::kShortestRoute);
+  ASSERT_TRUE(shortest);
+  const auto& unbalanced = shortest_nodes[shortest->front()];
+  auto nodes = input_nodes;
+  const auto cache = icts::clustering::MakeRootClosureCache(input, *timing, routing);
+  const auto roots = icts::clustering::BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0U, 1U}, *cache);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  const auto& root = nodes[roots->front()];
+  EXPECT_EQ(root.height, unbalanced.height);
+  EXPECT_LE(root.load.arrival_max_ns, 1.05 * unbalanced.load.arrival_max_ns);
+  EXPECT_LT(root.load.arrival_max_ns - root.load.arrival_min_ns, 0.90 * (unbalanced.load.arrival_max_ns - unbalanced.load.arrival_min_ns));
+  EXPECT_GT(nodes.size(), 3U);
+  EXPECT_LE(nodes.size(), 6U);
+  EXPECT_EQ(static_cast<std::size_t>(std::ranges::count(nodes, icts::clustering::TrunkOrigin::kPadding, &ClusterNode::origin)), nodes.size() - 3U);
+}
+
+TEST(UnifiedCluster, ProjectedEntranceKeepsArrivalCohortsAndRollsBackBetweenTrials)
+{
+  using namespace icts::clustering;
+  const Point<int> source{100, 1000};
+  ClusterFixture fixture(source, 4U);
+  auto& input = fixture.input;
+  input.target_skew_ns = 0.01;
+  fixture.addLoad({1000, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 0.0, .arrival_max_ns = 0.0});
+  fixture.addLoad({2000, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 0.4, .arrival_max_ns = 0.4});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes{{.load = input.loads[0], .children = {}, .height = 1U}, {.load = input.loads[1], .children = {}, .height = 4U}};
+  const auto prefix = nodes.size();
+  std::optional<double> projected_latest;
+  for (const auto mode : {GeometricTiming::kProjectedCohorts, GeometricTiming::kArrivalBalanced, GeometricTiming::kProjectedCohorts}) {
+    const auto cache = MakeRootClosureCache(input, *timing, routing);
+    GeometricTrunkStats stats;
+    const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0U, 1U}, *cache, mode, &stats);
+    ASSERT_TRUE(roots);
+    ASSERT_EQ(roots->size(), 1U);
+    EXPECT_TRUE(stats.source_facing);
+    EXPECT_EQ(stats.arrival_splits, 1U);
+    if (mode == GeometricTiming::kProjectedCohorts) {
+      const auto latest = nodes[roots->front()].load.arrival_max_ns;
+      if (projected_latest) {
+        EXPECT_DOUBLE_EQ(latest, *projected_latest);
+      }
+      projected_latest = latest;
+    }
+    nodes.resize(prefix);
+  }
+}
+
+TEST(UnifiedCluster, FlatRegionsSeparateByBufferedSourceFlight)
+{
+  using namespace icts::clustering;
+  const Point<int> source{100, 100};
+  ClusterFixture fixture(source, 4U, 20000);
+  auto& input = fixture.input;
+  input.source.preserved_cell = true;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  for (int x : {300, 16000})
+    for (int y : {300, 3500})
+      for (int dx : {-10, 0, 10})
+        fixture.addLoad({x + dx, y});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  LoadGroup frontier;
+  for (const auto& load : input.loads) {
+    frontier.push_back(nodes.size());
+    nodes.push_back({.load = load, .children = {}});
+  }
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  GeometricTrunkStats stats;
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, frontier, *cache, GeometricTiming::kSpatialCorridor, &stats);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  EXPECT_GT(stats.arrival_splits, 0U);
+  EXPECT_GT(stats.max_split_spread_ns, 0.0);
+  EXPECT_LE(stats.final_depth, stats.depth_cap);
+}
+
+TEST(UnifiedCluster, SharedBudgetPricesLoadedPadsEvenWithSparePathDepth)
+{
+  using namespace icts::clustering;
+  // One shared prefix needs two stages. Its two child arms need one
+  // stage each. Extra depth on either child cannot buy another slot.
+  const std::array demand{ArmDemand{1.2, 0.8}, ArmDemand{0.4, 0.4}, ArmDemand{0.4, 0.4}};
+  const auto plan = AllocateSharedPads(demand, 0.4, 4U);
+  EXPECT_EQ(plan.slots, 4U);
+  EXPECT_DOUBLE_EQ(plan.uncovered_ns, 0.0);
+  EXPECT_NEAR(plan.rate(4U, 1.2, 120U), 0.4, kClosureTolerance);
+  EXPECT_NEAR(plan.rate(4U, 1.2, 2U), 0.6, kClosureTolerance);
+  const auto limited = AllocateSharedPads(demand, 0.4, 3U);
+  EXPECT_EQ(limited.slots, 2U);
+  EXPECT_NEAR(limited.uncovered_ns, 0.4, kClosureTolerance);
+}
+
+TEST(UnifiedCluster, RadialSplitMustPayForTheWholeSourceConnection)
+{
+  using namespace icts::clustering;
+  ClusterSynthMetrics whole;
+  whole.arrival_max_ns = 2.0;
+  whole.routed_wirelength_um = 800.0;
+  whole.max_path_depth = 12U;
+  auto split = whole;
+  split.arrival_max_ns = 1.0;
+  split.routed_wirelength_um -= 50.0;
+  split.max_path_depth -= 1U;
+  GeometricTrunkStats baseline;
+  baseline.feeder_stages = 5U;
+  auto candidate = baseline;
+  EXPECT_TRUE(KeepSourceFlight(split, candidate, whole, baseline, 0.1));
+  // Two more feeder stages consume a local saving of one stage.
+  candidate.feeder_stages += 2U;
+  EXPECT_FALSE(KeepSourceFlight(split, candidate, whole, baseline, 0.1));
+  candidate.feeder_stages = baseline.feeder_stages;
+  split.max_path_depth = whole.max_path_depth + 1U;
+  EXPECT_FALSE(KeepSourceFlight(split, candidate, whole, baseline, 0.1));
+  split.max_path_depth = whole.max_path_depth;
+  split.routed_wirelength_um = whole.routed_wirelength_um + 50.0;
+  EXPECT_FALSE(KeepSourceFlight(split, candidate, whole, baseline, 0.1));
+  whole.buffer_area_um2 = 20.0;
+  split.buffer_area_um2 = 22.0;
+  EXPECT_TRUE(KeepSourceFlight(split, candidate, whole, baseline, 0.1));
+  split.buffer_area_um2 = 44.0;
+  EXPECT_FALSE(KeepSourceFlight(split, candidate, whole, baseline, 0.1));
+  baseline.inserted_pads = baseline.pad_budget = 1U;
+  split.arrival_max_ns = 0.08;
+  EXPECT_TRUE(KeepSourceFlight(split, candidate, whole, baseline, 0.1));
+}
+
+TEST(UnifiedCluster, CompactPadUsesAvailableStraightLeg)
+{
+  using namespace icts::clustering;
+  const Point<int> source{10000, 10000};
+  ClusterFixture fixture(source, 4U, 20000);
+  auto& input = fixture.input;
+  input.source.preserved_cell = true;
+  input.source.feeds_parent_region = true;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  input.target_skew_ns = 0.01;
+  fixture.addLoad({9700, 10000});
+  fixture.addLoad({10300, 10000}, {.arrival_min_ns = 0.24, .arrival_max_ns = 0.24, .downstream_depth = 8U});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}, .height = load.downstream_depth});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  GeometricTrunkStats stats;
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1}, *cache, GeometricTiming::kSpatialCorridor, &stats);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  EXPECT_GT(stats.inserted_pads, 0U);
+  EXPECT_LT(stats.final_skew_ns, stats.initial_skew_ns);
+  EXPECT_LE(stats.final_depth, stats.depth_cap);
+  for (const auto& node : nodes)
+    if (node.origin == TrunkOrigin::kPadding) {
+      ASSERT_TRUE(node.driver);
+      EXPECT_EQ(node.driver->output.get_y(), source.get_y());
+    }
+}
+
+TEST(UnifiedCluster, EarliestBandPrecedesHeavyArmAtSharedFork)
+{
+  using namespace icts::clustering;
+  const Point<int> source{10000, 10000};
+  ClusterFixture fixture(source, 4U, 20000);
+  auto& input = fixture.input;
+  input.masters = transitionLimitedFamily();
+  input.source.preserved_cell = true;
+  input.source.feeds_parent_region = true;
+  input.target_skew_ns = 0.01;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  fixture.addLoad({9900, 10000});
+  fixture.addLoad({10100, 10000}, {.arrival_min_ns = 0.45, .arrival_max_ns = 0.45, .sink_weight = 32U});
+  fixture.addLoad({10000, 10200}, {.arrival_min_ns = 0.9, .arrival_max_ns = 0.9, .downstream_depth = 6U});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing && timing->reservesAccess());
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  auto hub = placement.selectRobustAt(input.loads, input.source.polarity, source);
+  ASSERT_TRUE(hub);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}, .height = load.downstream_depth});
+  const auto first = nodes.size();
+  nodes.push_back({hub->load, {0, 1, 2}, *hub, 7U});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  GeometricTrunkStats stats;
+  stats.pad_budget = 1U;
+  ASSERT_TRUE(BalanceGeometricTrunk(input, routing, placement, *timing, nodes, first, {first}, first, *cache, stats));
+  EXPECT_EQ(stats.first_padded_endpoints, 1U);
+  EXPECT_NE(nodes[first].children.front(), 0U);
+  EXPECT_LT(stats.final_skew_ns, stats.initial_skew_ns);
+  EXPECT_LE(stats.inserted_pads, stats.pad_budget);
+  EXPECT_LE(stats.final_depth, stats.depth_cap);
+}
+
+TEST(UnifiedCluster, RepeaterRefinesRejectedFullStepOnLegalRows)
+{
+  using namespace icts::clustering;
+  ClusterFixture fixture({100, 505}, 4U, 2000, 10);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  fixture.addLoad({1500, 505});
+  const auto& load = input.loads.front();
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const double reach = RepeaterReachUm(*timing, routing, input.max_slew_ns, 140.0, load);
+  const int full = static_cast<int>(std::floor(reach * input.route_rc.dbu_per_um));
+  // Both endpoints sit between rows. Snapping a full leg adds wire
+  // beyond the limit, even with the last grid point removed.
+  ASSERT_FALSE(placement.selectRepeaterAt(load, {1500 - full + 1, 505}, input.max_cap_pf, SingleLoadFallback::kDisallow));
+  fixture.addLoad({100, 505});
+  std::vector<ClusterNode> nodes;
+  for (const auto& endpoint : input.loads)
+    nodes.push_back({.load = endpoint, .children = {}});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  const auto roots = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0, 1}, *cache, GeometricTiming::kSpatialCorridor);
+  ASSERT_TRUE(roots);
+  ASSERT_EQ(roots->size(), 1U);
+  const auto hop = std::ranges::find_if(
+      nodes, [](const auto& node) { return node.origin == TrunkOrigin::kRepeater && node.children.size() == 1U && node.children.front() == 0U; });
+  ASSERT_NE(hop, nodes.end());
+  ASSERT_TRUE(hop->driver);
+  EXPECT_GT(1500 - hop->driver->output.get_x(), 0.8 * full);
+  EXPECT_LE(hop->driver->route.fullTrackLoadPf(), input.max_cap_pf);
+  EXPECT_EQ(hop->driver->placement.origin.get_y() % 10, 0);
+}
+
+TEST(UnifiedCluster, GeometricBalancePricesDeliveredSlewAcrossTheFrontier)
+{
+  using namespace icts::clustering;
+  const Point<int> source{10, 10};
+  ClusterFixture fixture(source, 4U);
+  auto& input = fixture.input;
+  // Leave the topology unchanged so that the test isolates timing.
+  input.target_skew_ns = 1.0;
+  fixture.addLoad({80, 30});
+  fixture.addLoad({120, 30});
+  fixture.addLoad({220, 30});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads)
+    nodes.push_back({.load = load, .children = {}});
+  const auto cache = MakeRootClosureCache(input, *timing, routing);
+  const auto first = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0U, 1U}, *cache, GeometricTiming::kShortestRoute);
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->size(), 1U);
+  const auto shared = first->front();
+  const auto reference = nodes[shared].load.lateWindow();
+  const auto root_driver = placement.selectRobustAt(std::array{nodes[shared].load, nodes[2].load}, input.source.polarity, {160, 70});
+  ASSERT_TRUE(root_driver);
+  const auto start = nodes.size();
+  nodes.push_back({root_driver->load, {shared, 2U}, *root_driver, 2U});
+  const auto stored = nodes.back().load.lateWindow().spread();
+  GeometricTrunkStats stats;
+  ASSERT_TRUE(BalanceGeometricTrunk(input, routing, placement, *timing, nodes, start, {start}, 2U, *cache, stats));
+  EXPECT_EQ(stats.inserted_pads, 0U);
+  EXPECT_EQ(stats.feeder_stages, 0U);
+  EXPECT_EQ(nodes[shared].load.lateWindow().max_ns, reference.max_ns);
+  AssignmentWork work;
+  const auto closed = CloseTree(input, routing, placement, *timing, nodes, {start}, work);
+  ASSERT_TRUE(closed);
+  EXPECT_GT(std::abs(stored - closed->metrics.skewNs()), kTolerance);
+  EXPECT_NEAR(stats.final_skew_ns, closed->metrics.skewNs(), kTolerance);
+}
+
+TEST(UnifiedCluster, GeometricPaddingRequiresADirectedCheckAtRetainedBoundaries)
+{
+  const Point<int> source{100, 1000};
+  ClusterFixture fixture(source, 4U);
+  auto& input = fixture.input;
+  input.target_skew_ns = 0.01;
+  fixture.addLoad({1000, 1000}, {.kind = LoadKind::kExistingClockBranch, .downstream_depth = 1U});
+  fixture.addLoad({2000, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 0.4, .arrival_max_ns = 0.4, .downstream_depth = 4U});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  for (bool linked : {false, true}) {
+    input.timed_early_loads = [linked](std::span<const ClockLoad> loads, std::size_t late) {
+      EXPECT_EQ(loads.size(), 2U);
+      EXPECT_EQ(late, 1U);
+      return std::vector<bool>{linked, false};
+    };
+    std::vector<ClusterNode> nodes;
+    for (const auto& load : input.loads) {
+      nodes.push_back({.load = load, .children = {}, .height = load.downstream_depth});
+    }
+    const auto cache = icts::clustering::MakeRootClosureCache(input, *timing, routing);
+    icts::clustering::GeometricTrunkStats stats;
+    ASSERT_TRUE(icts::clustering::BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0U, 1U}, *cache,
+                                                      icts::clustering::GeometricTiming::kArrivalBalanced, &stats));
+    EXPECT_EQ(stats.inserted_pads > 0U, linked);
+    if (!linked) {
+      EXPECT_EQ(stats.edge_attempts, 0U);
+      EXPECT_EQ(stats.initial_depth, stats.final_depth);
+      EXPECT_DOUBLE_EQ(stats.initial_skew_ns, stats.final_skew_ns);
+    }
+  }
+}
+
+TEST(UnifiedCluster, OneBoundaryWitnessDoesNotExcludeOtherEarlyArms)
+{
+  using namespace icts::clustering;
+  const Point<int> source{100, 1000};
+  ClusterFixture fixture(source, 4U);
+  auto& input = fixture.input;
+  input.target_skew_ns = 0.01;
+  fixture.addLoad({1000, 1000});
+  fixture.addLoad({1020, 1000});
+  fixture.addLoad({2000, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 0.4, .arrival_max_ns = 0.4, .downstream_depth = 4U});
+  fixture.addLoad({2020, 1000}, {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 0.35, .arrival_max_ns = 0.35, .downstream_depth = 4U});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  for (bool linked : {false, true}) {
+    input.timed_early_loads = [linked](std::span<const ClockLoad>, std::size_t late) {
+      EXPECT_EQ(late, 2U);
+      // The selected late reference only checks the other boundary.
+      // The two loads on the early arm have no direct check to it.
+      return std::vector<bool>{false, false, false, linked};
+    };
+    std::vector<ClusterNode> nodes;
+    for (const auto& load : input.loads) {
+      nodes.push_back({.load = load, .children = {}, .height = load.downstream_depth});
+    }
+    const auto cache = MakeRootClosureCache(input, *timing, routing);
+    const auto arm = BuildGeometricTrunk(input, routing, placement, *timing, nodes, {0U, 1U}, *cache, GeometricTiming::kShortestRoute);
+    ASSERT_TRUE(arm);
+    ASSERT_EQ(arm->size(), 1U);
+    GeometricTrunkStats stats;
+    ASSERT_TRUE(BuildGeometricTrunk(input, routing, placement, *timing, nodes, {arm->front(), 2U, 3U}, *cache, GeometricTiming::kArrivalBalanced, &stats));
+    EXPECT_EQ(stats.inserted_pads > 0U, linked);
+    EXPECT_EQ(stats.max_padded_endpoints, linked ? 2U : 0U);
+  }
+}
+
+TEST(UnifiedCluster, GeometricTiersInheritDrivenSourcePricingWithoutReusingCandidates)
+{
+  for (bool price : {false, true}) {
+    icts::clustering::ClosureSelectionState state;
+    state.price_driven_source = price;
+    for (auto tier : {1U, 2U}) {
+      state.best.emplace();
+      state.best->metrics.pin_access_crossed_nets = tier;
+      state.priced_frontiers = tier;
+      const auto incumbent = state.takeTier();
+      ASSERT_TRUE(incumbent.best);
+      EXPECT_EQ(incumbent.best->metrics.pin_access_crossed_nets, tier);
+      EXPECT_EQ(incumbent.price_driven_source, price);
+      EXPECT_EQ(state.price_driven_source, price);
+      EXPECT_FALSE(state.best);
+      EXPECT_EQ(state.priced_frontiers, 0U);
+    }
+  }
+}
+
+TEST(UnifiedCluster, CompactTierChargesDepthAndSkewToTheSameCharacterizedDelay)
+{
+  ClusterSynthMetrics direct;
+  direct.max_path_depth = 12U;
+  direct.max_generated_depth = 10U;
+  direct.internal_fanouts.resize(15U);
+  direct.routed_wirelength_um = 240.0;
+  direct.arrival_min_ns = 1.0;
+  direct.arrival_max_ns = 2.0;
+  auto tier = direct;
+  tier.internal_fanouts.resize(12U);
+  tier.routed_wirelength_um = 220.0;
+  tier.max_path_depth += 2U;
+  tier.max_generated_depth += 2U;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.2, 0.0));
+  tier.arrival_min_ns -= 0.4;
+  tier.arrival_max_ns -= 0.4;
+  EXPECT_TRUE(icts::clustering::KeepLowerCostTier(tier, direct, 0.2, 0.0));
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.21, 0.0));
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.0, 0.0));
+  ++tier.max_generated_depth;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.2, 0.0));
+  --tier.max_generated_depth;
+  tier.arrival_min_ns -= 0.01;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.2, 0.0));
+  tier.arrival_min_ns += 0.01;
+  tier.routed_wirelength_um = direct.routed_wirelength_um;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.2, 0.0));
+  tier.routed_wirelength_um -= 1.0;
+  tier.internal_fanouts.resize(14U);
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.2, 0.0));
+}
+
+TEST(UnifiedCluster, CompactTierSpendsSkewGainOnlyWhenSavingStagesWithoutDepthOrWireGrowth)
+{
+  ClusterSynthMetrics direct;
+  direct.max_generated_depth = direct.max_path_depth = 3U;
+  direct.arrival_min_ns = 1.0;
+  direct.arrival_max_ns = 2.0;
+  direct.routed_wirelength_um = 100.0;
+  direct.internal_fanouts.resize(2U);
+  auto tier = direct;
+  tier.internal_fanouts.pop_back();
+  tier.arrival_max_ns += 0.125;
+  tier.arrival_min_ns += 0.25;
+  EXPECT_TRUE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
+  auto worse = tier;
+  worse.arrival_min_ns -= 0.01;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(worse, direct, 0.05, 0.0));
+  worse = tier;
+  worse.max_generated_depth++;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(worse, direct, 0.05, 0.0));
+  worse = tier;
+  worse.routed_wirelength_um += 1.0;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(worse, direct, 0.05, 0.0));
+  tier.internal_fanouts = direct.internal_fanouts;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
+}
+
+TEST(UnifiedCluster, ProjectedEntranceCanBeatIncumbentBehindLosingLocalWinner)
+{
+  using icts::clustering::WinsProjectedHandoff;
+  ClusterSynthMetrics direct;
+  direct.max_generated_depth = direct.max_path_depth = 5U;
+  direct.arrival_min_ns = 2.0;
+  direct.arrival_max_ns = 2.5;
+  direct.routed_wirelength_um = 100.0;
+  direct.internal_fanouts.resize(4U);
+  auto local = direct;
+  local.internal_fanouts.resize(5U);
+  local.arrival_min_ns -= 0.4;
+  local.arrival_max_ns -= 0.4;
+  auto projected = direct;
+  projected.max_generated_depth = projected.max_path_depth = 4U;
+  projected.arrival_min_ns -= 0.25;
+  projected.arrival_max_ns -= 0.2;
+  projected.routed_wirelength_um -= 1.0;
+  projected.internal_fanouts.pop_back();
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(projected, local, 0.1, 0.0));
+  EXPECT_TRUE(WinsProjectedHandoff(projected, local, &direct, 0.1, 0.0, false, 0U));
+  EXPECT_FALSE(WinsProjectedHandoff(projected, local, nullptr, 0.1, 0.0, false, 0U));
+  local.internal_fanouts.resize(3U);
+  EXPECT_FALSE(WinsProjectedHandoff(projected, local, &direct, 0.1, 0.0, false, 0U));
+}
+
+TEST(UnifiedCluster, TierWindowSavingsRequireUnresolvedSkewAndOneStageCover)
+{
+  using icts::clustering::KeepLowerCostTier;
+  ClusterSynthMetrics direct;
+  direct.max_generated_depth = direct.max_path_depth = 3U;
+  direct.arrival_min_ns = 2.0;
+  direct.arrival_max_ns = 3.0;
+  direct.routed_wirelength_um = 10.0;
+  direct.internal_fanouts.resize(3U);
+  auto tier = direct;
+  tier.internal_fanouts.pop_back();
+  tier.arrival_max_ns -= 0.125;
+  tier.arrival_min_ns -= 0.375;
+  tier.routed_wirelength_um = 9.0;
+  EXPECT_TRUE(KeepLowerCostTier(tier, direct, 0.125, 0.5));
+  EXPECT_FALSE(KeepLowerCostTier(tier, direct, 0.0625, 0.5));
+  EXPECT_FALSE(KeepLowerCostTier(tier, direct, 0.125, 1.0));
+  tier.routed_wirelength_um = 9.875;
+  EXPECT_FALSE(KeepLowerCostTier(tier, direct, 0.125, 0.5));
+  tier.routed_wirelength_um = 9.0;
+  tier.arrival_min_ns = 1.8125;
+  EXPECT_FALSE(KeepLowerCostTier(tier, direct, 0.125, 1.0));
+  tier.arrival_min_ns = 1.625;
+  tier.internal_fanouts = direct.internal_fanouts;
+  EXPECT_FALSE(KeepLowerCostTier(tier, direct, 0.125, 0.5));
+}
+
+TEST(UnifiedCluster, PaddedLocalWinnerCanYieldToCheaperProjectedEntrance)
+{
+  using namespace icts::clustering;
+  ClusterSynthMetrics direct;
+  direct.max_generated_depth = direct.max_path_depth = 5U;
+  direct.arrival_max_ns = 3.0;
+  direct.arrival_min_ns = 2.0;
+  direct.internal_fanouts.resize(4U);
+  direct.routed_wirelength_um = 10.0;
+  auto local = direct;
+  local.max_generated_depth = local.max_path_depth = 3U;
+  local.internal_fanouts.pop_back();
+  local.routed_wirelength_um = 9.0;
+  ASSERT_TRUE(KeepLowerCostTier(local, direct, 0.1, 0.5));
+  auto projected = local;
+  projected.max_generated_depth = projected.max_path_depth = 4U;
+  projected.arrival_min_ns += 0.25;
+  projected.arrival_max_ns += 0.25;
+  projected.internal_fanouts.pop_back();
+  projected.routed_wirelength_um = 8.0;
+  EXPECT_TRUE(WinsProjectedHandoff(projected, local, &direct, 0.1, 0.5, true, 0U));
+  EXPECT_TRUE(WinsProjectedHandoff(projected, local, nullptr, 0.1, 0.5, true, 4U));
+  EXPECT_FALSE(WinsProjectedHandoff(projected, local, nullptr, 0.1, 0.5, true, 3U));
+  EXPECT_FALSE(WinsProjectedHandoff(projected, local, &direct, 0.1, 0.5, false, 5U));
+  projected.routed_wirelength_um = 8.5;
+  EXPECT_FALSE(WinsProjectedHandoff(projected, local, &direct, 0.1, 0.5, true, 5U));
+  projected.routed_wirelength_um = 8.0;
+  projected.arrival_min_ns -= 0.125;
+  EXPECT_FALSE(WinsProjectedHandoff(projected, local, &direct, 0.1, 0.5, true, 5U));
+}
+
+TEST(UnifiedCluster, CompactFrontierExtendsItsSingleTierOnlyWithBothSavings)
+{
+  using icts::clustering::ExtendCompactTierSearch;
+  constexpr std::size_t fanout = 4U;
+  const auto before = fanout * fanout - 1U;
+  unsigned limit = before > fanout * fanout ? 2U : 1U;
+  ASSERT_EQ(limit, 1U);
+  EXPECT_FALSE(ExtendCompactTierSearch(1U, limit, before - 1U, fanout, false, true));
+  EXPECT_FALSE(ExtendCompactTierSearch(1U, limit, before - 1U, fanout, true, false));
+  ASSERT_TRUE(ExtendCompactTierSearch(1U, limit, before - 1U, fanout, true, true));
+  ++limit;
+  EXPECT_FALSE(ExtendCompactTierSearch(1U, limit, before - 1U, fanout, true, true));
+  EXPECT_FALSE(ExtendCompactTierSearch(2U, limit, fanout, fanout, true, true));
+  EXPECT_FALSE(ExtendCompactTierSearch(2U, limit, 2U * fanout * fanout + 1U, fanout, true, true));
+  ASSERT_TRUE(ExtendCompactTierSearch(2U, limit, fanout + 2U, fanout, true, true));
+  ++limit;
+  EXPECT_FALSE(ExtendCompactTierSearch(3U, limit, fanout + 1U, fanout, true, true));
+}
+
+TEST(UnifiedCluster, TierPricesWireDelayDespiteProvisionalDriveArea)
+{
+  ClusterSynthMetrics direct;
+  direct.routed_wirelength_um = 100.0;
+  direct.buffer_area_um2 = 20.0;
+  direct.max_generated_depth = direct.max_path_depth = 3U;
+  direct.arrival_min_ns = 1.0;
+  direct.arrival_max_ns = 2.0;
+  direct.internal_fanouts.resize(3U);
+  auto tier = direct;
+  tier.internal_fanouts.pop_back();
+  tier.arrival_max_ns += 0.1;
+  tier.arrival_min_ns += 0.15;
+  tier.routed_wirelength_um = 90.0;
+  tier.buffer_area_um2 = 18.0;
+  EXPECT_TRUE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
+  auto worse = tier;
+  worse.buffer_area_um2 = direct.buffer_area_um2 + 1.0;
+  EXPECT_TRUE(icts::clustering::KeepLowerCostTier(worse, direct, 0.05, 0.0));
+  worse.internal_fanouts = direct.internal_fanouts;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(worse, direct, 0.05, 0.0));
+  worse = tier;
+  worse.routed_wirelength_um = 99.0;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(worse, direct, 0.05, 0.0));
+  worse = tier;
+  ++worse.max_generated_depth;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(worse, direct, 0.05, 0.0));
+  tier.arrival_min_ns = direct.arrival_min_ns;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
+}
+
+TEST(UnifiedCluster, ResidualTierLatencyNeedsStrictWireDelaySavings)
+{
+  using namespace icts::clustering;
+  ClusterSynthMetrics direct;
+  direct.arrival_min_ns = 1.0;
+  direct.arrival_max_ns = 3.0;
+  direct.routed_wirelength_um = 4.0;
+  direct.internal_fanouts.resize(2U);
+  auto tier = direct;
+  tier.internal_fanouts.pop_back();
+  tier.arrival_min_ns = 2.5;
+  tier.arrival_max_ns = 4.0;
+  tier.routed_wirelength_um = 3.0;
+  ASSERT_DOUBLE_EQ(tier.routed_wirelength_um * tier.arrival_max_ns, direct.routed_wirelength_um * direct.arrival_max_ns);
+  EXPECT_FALSE(KeepLowerCostTier(tier, direct, 0.1, 0.0));
+  tier.routed_wirelength_um = 2.5;
+  EXPECT_TRUE(KeepLowerCostTier(tier, direct, 0.1, 0.0));
+  ++tier.max_path_depth;
+  EXPECT_FALSE(KeepLowerCostTier(tier, direct, 0.1, 0.0));
+}
+
+TEST(UnifiedCluster, CompactTierDoesNotTradeAwayLatestOrRoutingBudget)
+{
+  ClusterSynthMetrics direct;
+  direct.routed_wirelength_um = 120.0;
+  direct.arrival_min_ns = 1.0;
+  direct.arrival_max_ns = 1.5;
+  direct.buffer_area_um2 = 10.0;
+  direct.switching_energy_pj = 1.0;
+  auto tier = direct;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
+  tier.routed_wirelength_um += 1.0;
+  tier.buffer_area_um2 -= 1.0;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
+  tier.switching_energy_pj -= 0.01;
+  EXPECT_TRUE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
+  tier.arrival_min_ns += 0.1;
+  tier.arrival_max_ns += 0.01;
+  EXPECT_FALSE(icts::clustering::KeepLowerCostTier(tier, direct, 0.05, 0.0));
 }
 
 TEST(UnifiedCluster, CompactsRegionalTrunksInSharedAscentRounds)
@@ -5311,6 +6827,8 @@ TEST(UnifiedCluster, PrepareAppliesPerClockSdcTransitionBudgetWhenTighterThanMax
     FAIL() << "Expected tightened UnifiedCluster input.";
   }
   EXPECT_DOUBLE_EQ(tightened->max_slew_ns, 0.15);
+  ASSERT_TRUE(tightened->design_slew_ns);
+  EXPECT_DOUBLE_EQ(*tightened->design_slew_ns, 0.5);
   ASSERT_EQ(tightened->loads.size(), 1U);
   EXPECT_DOUBLE_EQ(tightened->loads.front().slew_limit_ns, 0.15);
 
@@ -5382,6 +6900,32 @@ TEST(UnifiedCluster, SingleLoadLibertySourceClosesWithoutBufferWhenElectricallyL
   const auto long_result = ClusterSynthesizer::build(long_fixture.input);
   ASSERT_TRUE(long_result.summary.success) << long_result.summary.failure_reason;
   EXPECT_FALSE(long_result.output.inserted_insts.empty());
+}
+
+TEST(UnifiedCluster, StrongerDriverCompressionMustReduceDepthWithinTimingAndAreaBudgets)
+{
+  using icts::clustering::PrefersDepthCompression;
+  ClusterSynthMetrics incumbent;
+  incumbent.depths = {4U, 5U};
+  incumbent.terminal_count = 2U;
+  incumbent.buffer_area_um2 = 10.0;
+  incumbent.weighted_arrival_sum_ns = 0.70;
+  incumbent.arrival_min_ns = 0.32;
+  incumbent.arrival_max_ns = 0.38;
+
+  auto candidate = incumbent;
+  candidate.depths = {4U, 4U};
+  candidate.buffer_area_um2 = 11.0;
+  candidate.weighted_arrival_sum_ns = 0.65;
+  EXPECT_TRUE(PrefersDepthCompression(candidate, incumbent, 1.0, 0.08));
+  EXPECT_FALSE(PrefersDepthCompression(candidate, incumbent, 0.5, 0.08));
+  EXPECT_FALSE(PrefersDepthCompression(incumbent, candidate, 1.0, 0.08));
+
+  candidate.arrival_max_ns = 0.39;
+  EXPECT_FALSE(PrefersDepthCompression(candidate, incumbent, 1.0, 0.08));
+  candidate.arrival_max_ns = 0.38;
+  candidate.arrival_min_ns = 0.28;
+  EXPECT_FALSE(PrefersDepthCompression(candidate, incumbent, 1.0, 0.08));
 }
 
 TEST(UnifiedCluster, ShouldDropRootRepeaterUsesObjectiveConsistentGuard)
@@ -5516,6 +7060,34 @@ TEST(CostDrivenKMeansTest, NearestGroupsQueriesClosestCentersAndOmitsSelf)
   EXPECT_EQ(bounded[0U].front(), 10U);
   ASSERT_EQ(bounded[1U].size(), 12U);
   EXPECT_EQ(bounded[1U].front(), 0U);
+}
+
+TEST(CostDrivenKMeansTest, LowerPlaneWallPricesLeavesAndUnpromotedTrunks)
+{
+  ClusterFixture fixture({175, 120}, 2U);
+  auto& input = fixture.input;
+  const icts::ClockWireRect wall{60, 190, 350, 210};
+  const ClockRouteObstructions access{.vertical_blocked = {wall}, .horizontal_blocked = {wall}};
+  for (const int y : {185, 215}) {
+    fixture.addLoad({175, y});
+    fixture.addLoad({218, y});
+  }
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const RouteEstimator routing(input.route_rc, {}, access);
+  const auto across_wall = [&](std::span<const ClockLoad> loads, bool promoted) {
+    AssignmentWork work;
+    const auto groups = AssignClockLoads(loads, routing, timing->masters().front(), input.max_fanout, 2U, work, {}, nullptr, true, promoted);
+    return std::ranges::any_of(groups, [&](const auto& group) {
+      return group.size() == 2U && loads[group[0]].access_geom.point.get_y() != loads[group[1]].access_geom.point.get_y();
+    });
+  };
+  EXPECT_FALSE(across_wall(input.loads, true));
+  for (auto& load : input.loads) {
+    load.kind = LoadKind::kBuiltBuffer;
+  }
+  EXPECT_FALSE(across_wall(input.loads, false));
+  EXPECT_TRUE(across_wall(input.loads, true));
 }
 
 TEST(CostDrivenKMeansTest, AssignClockLoadsReturnsEmptyOnEmptyInput)
@@ -6248,6 +7820,951 @@ TEST(UnifiedCluster, AdvanceIsolatedLoadBridgesUnplaceableSpanBeyondRobustTrunkR
   }
   EXPECT_GT(bridged_wire_slew, wire_slew_limit);
   EXPECT_LE(std::ranges::max(bridged_child.worst_slew_ns), far_trunk.slew_limit_ns);
+}
+
+TEST(UnifiedCluster, PacksTrunkFanoutUsingTheSmallestElectricallyLegalMaster)
+{
+  ClusterFixture fixture({20, 40}, 12U);
+  auto& input = fixture.input;
+  input.masters = {makeMaster(false, 0.06), makeMaster(false, 0.12), makeMaster(false, 0.2)};
+  input.masters[1].liberty.cell_master = "MID";
+  input.masters[1].liberty.area_um2 = 2.0;
+  input.masters[2].liberty.cell_master = "LARGE";
+  input.masters[2].liberty.area_um2 = 3.0;
+  for (int x = 30; x < 40; ++x) {
+    fixture.addLoad({x, 40}, {.kind = LoadKind::kBuiltBuffer, .sink_weight = 16U});
+  }
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  const RouteEstimator routing(input.route_rc, {});
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  AssignmentWork work;
+  const auto result = BuildClusterLevel(input.loads, *timing, routing, placement, {input.max_fanout, input.source.polarity}, work);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->size(), 1U);
+  const auto& trunk = result->front();
+  ASSERT_TRUE(trunk.driver.has_value());
+  EXPECT_EQ(trunk.members.size(), input.loads.size());
+  EXPECT_EQ(trunk.driver->master->driver.liberty.cell_master, "MID");
+  EXPECT_LE(trunk.driver->route.fullTrackLoadPf(), trunk.driver->master->hard_cap_pf);
+}
+
+TEST(UnifiedCluster, ShallowerClosureWinsWhenItAlsoReducesLatestArrival)
+{
+  icts::clustering::ClosedTree deep;
+  deep.metrics.depths = {5U, 6U};
+  deep.metrics.arrival_min_ns = 0.25;
+  deep.metrics.arrival_max_ns = 0.30;
+  auto shallow = deep;
+  shallow.metrics.depths = {4U, 5U};
+  shallow.metrics.arrival_min_ns = 0.15;
+  shallow.metrics.arrival_max_ns = 0.28;
+  EXPECT_TRUE(BetterClosure(shallow, deep, 0.08, true));
+  EXPECT_FALSE(BetterClosure(deep, shallow, 0.08, true));
+}
+
+TEST(UnifiedCluster, ShallowerClosureMustPreserveLatestArrival)
+{
+  icts::clustering::ClosedTree deep;
+  deep.metrics.depths = {4U, 5U};
+  deep.metrics.arrival_min_ns = 0.10;
+  deep.metrics.arrival_max_ns = 0.30;
+  auto shallow = deep;
+  shallow.metrics.depths = {3U, 4U};
+  shallow.metrics.arrival_min_ns = 0.14;
+  shallow.metrics.arrival_max_ns = 0.30;
+  EXPECT_TRUE(BetterClosure(shallow, deep, 0.08, true, 0.05));
+  shallow.metrics.arrival_max_ns = 0.36;
+  EXPECT_FALSE(BetterClosure(shallow, deep, 0.08, true, 0.05));
+}
+
+TEST(UnifiedCluster, ClosesNarrowFrontierWithThreeParallelTrunksInOneLevel)
+{
+  ClusterFixture fixture({30, 40}, 6U);
+  auto& input = fixture.input;
+  input.root_ignore_fanout = 3U;
+  input.source.cap_limit_pf = 0.05;
+  input.masters.front().liberty.output_cap_limit_pf = 0.025;
+  for (const int x : {30, 40, 130, 140, 230, 240}) {
+    fixture.addLoad({x, 40});
+    fixture.addLoad({x, 50});
+  }
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads) {
+    nodes.push_back({load, {}});
+  }
+  LoadGroup frontier;
+  for (std::size_t index = 0U; index < input.loads.size(); index += 2U) {
+    const auto driver = placement.select(std::span(input.loads).subspan(index, 2U), input.source.polarity);
+    ASSERT_TRUE(driver);
+    frontier.push_back(nodes.size());
+    nodes.push_back({driver->load, {index, index + 1U}, driver, 1U});
+  }
+  AssignmentWork work;
+  auto tight_nodes = nodes;
+  auto tight_source = input;
+  tight_source.source.cap_limit_pf = 0.029;
+  EXPECT_FALSE(CloseTree(tight_source, routing, placement, *timing, tight_nodes, frontier, work));
+
+  const auto closed = CloseTree(input, routing, placement, *timing, nodes, frontier, work);
+  ASSERT_TRUE(closed);
+  EXPECT_EQ(closed->candidate_kind, "narrow_partition");
+  EXPECT_EQ(closed->metrics.depths, std::vector<std::size_t>(input.loads.size(), 2U));
+  ASSERT_EQ(closed->roots.size(), 3U);
+  std::vector<ClockLoad> entries;
+  for (const auto id : closed->roots) {
+    ASSERT_TRUE(nodes[id].driver);
+    EXPECT_EQ(nodes[id].children.size(), 2U);
+    EXPECT_LE(nodes[id].driver->route.fullTrackLoadPf(), nodes[id].driver->master->hard_cap_pf);
+    entries.push_back(nodes[id].load);
+  }
+  const auto source = routing.measure(input.source.point, entries);
+  ASSERT_TRUE(source);
+  EXPECT_LE(source->fullTrackLoadPf(), input.source.cap_limit_pf);
+}
+
+TEST(UnifiedCluster, PromotedTrunkClosureKeepsTheDeepestReceiverOnTheSource)
+{
+  ClusterFixture fixture({10, 40}, 4U, 1200);
+  auto& input = fixture.input;
+  input.source.default_port_cap_budget = true;
+  input.source.cap_limit_pf = 0.10;
+  input.route_rc.resistance_per_um_ohm = 0.1;
+  input.route_rc.capacitance_per_um_pf = 0.002;
+  input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  const icts::ClockRouteObstructions pin_access{.vertical_blocked = {{450, 75, 550, 175}}};
+  const RouteEstimator routing(input.route_rc, {}, pin_access);
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns, {}, DriverPlacement::TrunkAnchors::kSourceFacing,
+                                  nullptr, DriverPlacement::ExteriorPull::kBoundedLeavesAndTrunks, true, DriverPlacement::TrunkAccess::kPromotedPartition);
+  std::vector<ClusterNode> nodes;
+  for (const auto& [x, levels] : std::array{std::pair{170, 5}, std::pair{650, 4}, std::pair{820, 4}}) {
+    fixture.addLoad({x, 40});
+    for (int level = 1; level <= levels; ++level) {
+      for (const int offset : {-4, 4, 8}) {
+        fixture.addLoad({x + offset, 40 + 10 * level});
+      }
+    }
+  }
+  for (const auto& load : input.loads) {
+    nodes.emplace_back().load = load;
+  }
+  LoadGroup frontier;
+  std::size_t terminal = 0U;
+  for (const auto& [x, levels] : std::array{std::pair{170, 5U}, std::pair{650, 4U}, std::pair{820, 4U}}) {
+    auto child = terminal++;
+    for (std::size_t level = 1; level <= levels; ++level) {
+      const auto y = 40 + 10 * static_cast<int>(level);
+      LoadGroup children{child, terminal, terminal + 1U, terminal + 2U};
+      terminal += 3U;
+      std::vector<ClockLoad> loads;
+      for (const auto id : children) {
+        loads.push_back(nodes[id].load);
+      }
+      auto driver = placement.selectAt(loads, Polarity::kNonInverted, {x, y});
+      ASSERT_TRUE(driver);
+      const auto parent = nodes.size();
+      nodes.push_back({driver->load, std::move(children), std::move(driver), level});
+      child = parent;
+    }
+    frontier.push_back(child);
+  }
+  AssignmentWork work;
+  const auto closed = CloseTree(input, routing, placement, *timing, nodes, frontier, work);
+  ASSERT_TRUE(closed);
+  EXPECT_EQ(std::ranges::max(closed->metrics.depths), 5U);
+  EXPECT_LE(closed->metrics.source_full_track_load_pf, input.source.cap_limit_pf);
+  EXPECT_EQ(closed->metrics.terminal_count, input.loads.size());
+
+  const DriverPlacement recovery(*timing, routing, input.placement, input.source.point, input.max_slew_ns, {}, DriverPlacement::TrunkAnchors::kSourceFacing,
+                                 nullptr, DriverPlacement::ExteriorPull::kUnrestricted, true, DriverPlacement::TrunkAccess::kPromotedReach);
+  auto recovered = CloseTree(input, routing, recovery, *timing, nodes, frontier, work);
+  ASSERT_TRUE(recovered);
+  const auto attainable_depth = std::ranges::max(frontier, {}, [&](auto id) { return nodes[id].height; });
+  const auto exterior_bound = icts::clustering::TrunkExtensionDbu(nodes, closed->roots);
+  icts::clustering::CompactClosedTree(input, routing, recovery, *timing, nodes, *recovered);
+  EXPECT_EQ(std::ranges::max(recovered->metrics.depths), nodes[attainable_depth].height);
+  EXPECT_LE(icts::clustering::TrunkExtensionDbu(nodes, recovered->roots), exterior_bound);
+  EXPECT_LE(recovered->metrics.source_full_track_load_pf, input.source.cap_limit_pf);
+}
+
+TEST(UnifiedCluster, PromotedTrunkCompactionSharesParallelEntries)
+{
+  ClusterFixture fixture({10, 40}, 4U, 800);
+  auto& input = fixture.input;
+  input.source.default_port_cap_budget = true;
+  input.route_rc.resistance_per_um_ohm = 0.5;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  fixture.addLoad({610, 40});
+  fixture.addLoad({620, 40});
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns, {}, DriverPlacement::TrunkAnchors::kSourceFacing,
+                                  nullptr, DriverPlacement::ExteriorPull::kUnrestricted, true, DriverPlacement::TrunkAccess::kPromotedReach);
+  std::vector<ClusterNode> nodes{{.load = input.loads[0]}, {.load = input.loads[1]}};
+  const auto append = [&](std::size_t child, const Point<int>& position) {
+    auto driver = placement.selectRobustAt(std::span(&nodes[child].load, 1U), input.source.polarity, position);
+    EXPECT_TRUE(driver);
+    if (driver) {
+      const auto height = nodes[child].height + 1U;
+      nodes.push_back({driver->load, {child}, std::move(driver), height});
+    }
+    return nodes.size() - 1U;
+  };
+  const auto first_hub = append(0U, {609, 40});
+  const auto second_hub = append(1U, {619, 40});
+  const auto first = append(first_hub, {25, 40});
+  const auto second = append(second_hub, {35, 40});
+  ASSERT_EQ(nodes.size(), 6U);
+  ClosedTree tree{.roots = {first, second}};
+  const auto initial = icts::clustering::CertifyRadialTree(input, routing, placement, *timing, nodes, tree.roots);
+  ASSERT_TRUE(initial);
+  tree.metrics = *initial;
+  const auto exterior = icts::clustering::TrunkExtensionDbu(nodes, tree.roots);
+
+  icts::clustering::CompactPromotedTrunks(input, routing, placement, nodes, tree);
+
+  ASSERT_EQ(tree.roots.size(), 1U);
+  EXPECT_EQ(nodes[tree.roots.front()].children, (LoadGroup{first_hub, second_hub}));
+  EXPECT_EQ(tree.metrics.depths, initial->depths);
+  EXPECT_LT(tree.metrics.buffer_area_um2, initial->buffer_area_um2);
+  EXPECT_LT(tree.metrics.routed_wirelength_um, initial->routed_wirelength_um);
+  EXPECT_LT(icts::clustering::TrunkExtensionDbu(nodes, tree.roots), exterior);
+  EXPECT_LE(tree.metrics.source_full_track_load_pf, input.source.cap_limit_pf);
+}
+
+TEST(UnifiedCluster, PromotedTrunkCompactionUsesOnlyAvailableSourceHeadroom)
+{
+  ClusterFixture fixture({10, 40}, 4U, 800);
+  auto& input = fixture.input;
+  input.source.default_port_cap_budget = true;
+  input.source.cap_limit_pf = 0.05;
+  input.source.full_track_cap_limit_pf = 0.05;
+  input.route_rc.resistance_per_um_ohm = 0.5;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  fixture.addLoad({610, 40});
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns, {}, DriverPlacement::TrunkAnchors::kSourceFacing,
+                                  nullptr, DriverPlacement::ExteriorPull::kUnrestricted, true, DriverPlacement::TrunkAccess::kPromotedReach);
+  auto hub = placement.selectRobustAt(input.loads, input.source.polarity, {609, 40});
+  ASSERT_TRUE(hub);
+  auto entry = placement.selectRobustAt(std::span(&hub->load, 1U), input.source.polarity, {25, 40});
+  ASSERT_TRUE(entry);
+  std::vector<ClusterNode> nodes{{.load = input.loads.front()}, {hub->load, {0U}, hub, 1U}, {entry->load, {1U}, entry, 2U}};
+  ClosedTree tree{.roots = {2U}};
+  const auto initial = icts::clustering::CertifyRadialTree(input, routing, placement, *timing, nodes, tree.roots);
+  ASSERT_TRUE(initial);
+  tree.metrics = *initial;
+  const auto exterior = icts::clustering::TrunkExtensionDbu(nodes, tree.roots);
+
+  icts::clustering::CompactPromotedTrunks(input, routing, placement, nodes, tree);
+
+  EXPECT_EQ(tree.roots, (LoadGroup{2U}));
+  EXPECT_EQ(nodes[2U].children, (LoadGroup{1U}));
+  EXPECT_EQ(tree.metrics.depths, initial->depths);
+  EXPECT_GT(tree.metrics.source_full_track_load_pf, initial->source_full_track_load_pf);
+  EXPECT_LE(tree.metrics.source_full_track_load_pf, *input.source.full_track_cap_limit_pf);
+  EXPECT_LT(icts::clustering::TrunkExtensionDbu(nodes, tree.roots), exterior);
+  EXPECT_LE(tree.metrics.weighted_arrival_sum_ns, initial->weighted_arrival_sum_ns);
+}
+
+TEST(UnifiedCluster, SingleSourceEntryBalancesMoreBranchesThanItsDepth)
+{
+  ClusterFixture fixture({10, 40}, 32U, 1200);
+  auto& input = fixture.input;
+  input.masters = {makeMaster(false, 0.5)};
+  input.max_cap_pf = 0.5;
+  input.source.liberty = makeMaster().liberty;
+  input.root_ignore_fanout = 31U;
+  input.target_skew_ns = 0.03;
+  const ClockRouteObstructions access{.vertical_blocked = {{900, 400, 950, 500}}};
+  const RouteEstimator routing(input.route_rc, {}, access);
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  const auto append = [&](LoadGroup children, Point<int> point) -> std::optional<std::size_t> {
+    std::vector<ClockLoad> loads;
+    std::size_t height = 0U;
+    for (const auto child : children) {
+      loads.push_back(nodes[child].load);
+      height = std::max(height, nodes[child].height);
+    }
+    auto driver = placement.selectAt(loads, Polarity::kNonInverted, point, true);
+    if (!driver) {
+      return std::nullopt;
+    }
+    const auto id = nodes.size();
+    nodes.push_back({driver->load, std::move(children), std::move(driver), height + 1U});
+    return id;
+  };
+  constexpr int early_count = 6;
+  constexpr int groups = 16;
+  constexpr int leaves_per_group = 20;
+  const auto anchor_at = [](int group) { return Point<int>{180 + group % 4 * 150, 160 + group / 4 * 120}; };
+  for (int index = 0; index < early_count; ++index) {
+    fixture.addLoad({73 + index * 2, 40});
+  }
+  for (int group = 0; group < groups; ++group) {
+    for (int index = 0; index < leaves_per_group; ++index) {
+      fixture.addLoad(anchor_at(group) + Point<int>{11 + index % 10 * 8, index / 10 * 10});
+    }
+  }
+  for (const auto& load : input.loads) {
+    nodes.emplace_back().load = load;
+  }
+  const auto leaf = [&](std::size_t terminal) { return append({terminal}, input.loads[terminal].access_geom.point - Point<int>{3, 0}); };
+  LoadGroup branches;
+  std::size_t terminal = 0U;
+  for (int index = 0; index < early_count; ++index) {
+    const auto early = leaf(terminal++);
+    ASSERT_TRUE(early);
+    branches.push_back(*early);
+  }
+  for (int group = 0; group < groups; ++group) {
+    LoadGroup leaves;
+    for (int index = 0; index < leaves_per_group; ++index) {
+      const auto child = leaf(terminal++);
+      ASSERT_TRUE(child);
+      leaves.push_back(*child);
+    }
+    const auto trunk = append(std::move(leaves), anchor_at(group));
+    ASSERT_TRUE(trunk);
+    branches.push_back(*trunk);
+  }
+  const auto root = append(std::move(branches), {60, 40});
+  ASSERT_TRUE(root);
+  AssignmentWork work;
+  auto closed = CloseTree(input, routing, placement, *timing, nodes, {*root}, work);
+  ASSERT_TRUE(closed);
+  ASSERT_EQ(closed->roots.size(), 1U);
+  ASSERT_EQ(std::ranges::count(closed->metrics.depths, 2U), early_count);
+  const auto initial = closed->metrics;
+
+  icts::clustering::BalanceDrivenRootStages(input, routing, placement, nodes, *closed);
+
+  EXPECT_EQ(closed->roots.size(), 1U);
+  EXPECT_EQ(std::ranges::count(closed->metrics.depths, 3U), input.loads.size());
+  EXPECT_LT(closed->metrics.skewNs(), initial.skewNs());
+  EXPECT_LE(closed->metrics.buffer_area_um2, initial.buffer_area_um2 * 1.02);
+  const auto result = MaterializeTree(input, nodes, closed->roots);
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, result, closed->metrics));
+}
+
+TEST(UnifiedCluster, ContractsBothDeepestSpinesWithoutAddingSourceFanout)
+{
+  ClusterFixture fixture({10, 40}, 4U);
+  auto& input = fixture.input;
+  input.root_ignore_fanout = 3U;
+  input.target_skew_ns = 0.2;
+  for (const int x : {70, 88, 110, 128}) {
+    fixture.addLoad({x, 40});
+  }
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads) {
+    nodes.emplace_back().load = load;
+  }
+  const auto append = [&](LoadGroup children, int x) -> std::optional<std::size_t> {
+    std::vector<ClockLoad> loads;
+    std::size_t height = 0U;
+    for (const auto child : children) {
+      loads.push_back(nodes[child].load);
+      height = std::max(height, nodes[child].height);
+    }
+    auto driver = placement.selectAt(loads, input.source.polarity, {x, 40});
+    if (!driver) {
+      return std::nullopt;
+    }
+    const auto id = nodes.size();
+    nodes.push_back({driver->load, std::move(children), std::move(driver), height + 1U});
+    return id;
+  };
+  const auto first = append({0U, 1U}, 70);
+  const auto second = append({2U, 3U}, 110);
+  ASSERT_TRUE(first && second);
+  const auto first_trunk = append({*first}, 62);
+  const auto second_trunk = append({*second}, 102);
+  ASSERT_TRUE(first_trunk && second_trunk);
+  const auto shared = append({*first_trunk, *second_trunk}, 50);
+  ASSERT_TRUE(shared);
+  AssignmentWork work;
+  auto closed = CloseTree(input, routing, placement, *timing, nodes, {*shared}, work);
+  ASSERT_TRUE(closed);
+  ASSERT_EQ(closed->metrics.depths, LoadGroup(4U, 3U));
+
+  icts::clustering::ContractTreeDepth(input, routing, placement, *timing, nodes, *closed);
+
+  EXPECT_EQ(closed->metrics.depths, LoadGroup(4U, 2U));
+  EXPECT_EQ(closed->roots.size(), 1U);
+  EXPECT_EQ(closed->metrics.terminal_count, input.loads.size());
+  const auto result = MaterializeTree(input, nodes, closed->roots);
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, result, closed->metrics));
+}
+
+TEST(UnifiedCluster, PricesContractionWireAndExteriorReachIndependently)
+{
+  using icts::clustering::ContractionRouteReserve;
+  const ContractionRouteReserve joint{.wire_um = 100.0};
+  const ContractionRouteReserve independent{.wire_um = 300.0, .exterior_um = 40.0};
+
+  EXPECT_FALSE(joint.permits(180.0, 30.0));
+  EXPECT_TRUE(independent.permits(180.0, 30.0));
+  EXPECT_TRUE(independent.permits(300.0, 40.0));
+  EXPECT_FALSE(independent.permits(-100.0, 41.0));
+  EXPECT_FALSE(independent.permits(301.0, -100.0));
+}
+
+TEST(UnifiedCluster, CompletesDepthContractionAcrossProvisionalSourceDelay)
+{
+  ClusterFixture fixture({100, 40}, 4U);
+  auto& input = fixture.input;
+  input.target_skew_ns = 0.2;
+  input.masters = {makeMaster(false, 0.06), makeMaster()};
+  auto& repeater = input.masters.front().liberty;
+  auto& receiver = input.masters.back().liberty;
+  receiver.cell_master = "receiver";
+  receiver.area_um2 = 2.0;
+  receiver.input_cap_pf = 0.055;
+  for (auto& table : repeater.timing_arc.delay_tables) {
+    table.values.assign(table.values.size(), 0.15);
+  }
+  for (auto& table : receiver.timing_arc.delay_tables) {
+    table.values.assign(table.values.size(), 0.03);
+  }
+  input.source.liberty = makeMaster().liberty;
+  for (auto& table : input.source.liberty->timing_arc.delay_tables) {
+    table.axes[1].values = {0.0, 0.02, 0.065, 0.2};
+    table.values = {0.02, 0.02, 0.14, 0.14, 0.02, 0.02, 0.14, 0.14, 0.02, 0.02, 0.14, 0.14};
+  }
+  for (const int x : {20, 34, 166, 180}) {
+    fixture.addLoad({x, 40});
+    input.loads.back().pin_cap_pf = 0.04;
+  }
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads) {
+    nodes.emplace_back().load = load;
+  }
+  const auto append = [&](LoadGroup children, int x, const FastStaLibertyCell& cell) -> std::size_t {
+    LoadGroup::value_type height = 0U;
+    std::vector<ClockLoad> loads;
+    for (const auto child : children) {
+      height = std::max(height, nodes[child].height);
+      loads.push_back(nodes[child].load);
+    }
+    const auto master
+        = std::ranges::find(timing->masters(), cell.cell_master, [](const MasterTiming& candidate) { return candidate.driver.liberty.cell_master; });
+    if (master == timing->masters().end()) {
+      return nodes.size();
+    }
+    auto driver = placement.selectAt(loads, input.source.polarity, {x, 40});
+    if (!driver || driver->master != &*master) {
+      return nodes.size();
+    }
+    nodes.push_back({driver->load, std::move(children), std::move(driver), height + 1U});
+    return nodes.size() - 1U;
+  };
+  const auto left_leaf = append({0U, 1U}, 30, receiver);
+  ASSERT_LT(left_leaf, nodes.size());
+  const auto right_leaf = append({2U, 3U}, 170, receiver);
+  ASSERT_LT(right_leaf, nodes.size());
+  const auto left = append({left_leaf}, 60, repeater);
+  ASSERT_LT(left, nodes.size());
+  const auto right = append({right_leaf}, 140, repeater);
+  ASSERT_LT(right, nodes.size());
+  LoadGroup roots{left, right};
+  const auto certified = icts::clustering::CertifyRadialTree(input, routing, placement, *timing, nodes, roots);
+  ASSERT_TRUE(certified);
+  ASSERT_EQ(certified->depths, LoadGroup(4U, 2U));
+  ClosedTree closed{.roots = roots, .metrics = *certified};
+  const auto& before = *certified;
+  const std::array partial_loads{nodes[left_leaf].load, nodes[right].load};
+  const auto partial = routing.measure(input.source.point, partial_loads);
+  ASSERT_TRUE(partial);
+  ASSERT_LE(partial->fullTrackLoadPf(), input.source.cap_limit_pf);
+  const auto source = StageTimingModel::evaluateDriver(*input.source.liberty, input.source.slew_ns, partial->timing_load_pf, icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(source);
+  // The untouched spine has constant cell delays, so this increase at its
+  // source raises its provisional arrival by the same amount.
+  ASSERT_GT(std::ranges::max(source->delay_ns) - before.source_cell_delay_max_ns, timing->stageDelay());
+
+  auto constrained = input;
+  constrained.source.cap_limit_pf = 0.09;
+  ASSERT_LE(partial->fullTrackLoadPf(), constrained.source.cap_limit_pf);
+  auto constrained_nodes = nodes;
+  auto unchanged = closed;
+  icts::clustering::ContractTreeDepth(constrained, routing, placement, *timing, constrained_nodes, unchanged);
+  EXPECT_EQ(unchanged.roots, closed.roots);
+  EXPECT_EQ(unchanged.metrics.depths, before.depths);
+  EXPECT_EQ(constrained_nodes.size(), nodes.size());
+
+  icts::clustering::ContractTreeDepth(input, routing, placement, *timing, nodes, closed);
+  EXPECT_EQ(closed.metrics.depths, LoadGroup(4U, 1U));
+  EXPECT_LT(closed.metrics.arrival_max_ns, before.arrival_max_ns);
+  EXPECT_LE(closed.metrics.routed_wirelength_um, before.routed_wirelength_um);
+  EXPECT_LE(closed.metrics.source_full_track_load_pf, input.source.cap_limit_pf);
+  const auto result = MaterializeTree(input, nodes, closed.roots);
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, result, closed.metrics));
+}
+
+TEST(UnifiedCluster, TrunkAndLeafSelectionRetainCompactDriversWithHighSinkWeight)
+{
+  ClusterFixture fixture({0, 40}, 12U);
+  auto strong = makeMaster(false, 0.2, 0.5);
+  strong.liberty.cell_master = "STRONG";
+  strong.liberty.area_um2 = 2.0;
+  fixture.input.masters.push_back(strong);
+  fixture.addLoad({20, 40});
+  fixture.addLoad({24, 40});
+  for (auto& load : fixture.input.loads) {
+    load.sink_weight = 16U;
+  }
+  const auto timing = StageTimingModel::calibrate(fixture.input.masters, fixture.input.route_rc, fixture.input.max_cap_pf, fixture.input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  const RouteEstimator routing(fixture.input.route_rc, {});
+  const DriverPlacement placement(*timing, routing, fixture.input.placement, fixture.input.source.point, fixture.input.max_slew_ns);
+  const auto leaf = placement.select(fixture.input.loads, Polarity::kNonInverted);
+  ASSERT_TRUE(leaf.has_value());
+  EXPECT_EQ(leaf->master->driver.liberty.cell_master, "TESTBUF");
+  for (auto& load : fixture.input.loads) {
+    load.kind = LoadKind::kBuiltBuffer;
+    load.receiver_cell = &timing->masters().front().driver.liberty;
+  }
+  const auto trunk = placement.select(fixture.input.loads, Polarity::kNonInverted);
+  ASSERT_TRUE(trunk.has_value());
+  EXPECT_EQ(trunk->master->driver.liberty.cell_master, "TESTBUF");
+  EXPECT_EQ(trunk->load.sink_weight, 32U);
+  EXPECT_LE(trunk->route.fullTrackLoadPf(), trunk->master->hard_cap_pf);
+}
+
+TEST(UnifiedCluster, UpperTrunkStrengthClosesWithOneFewerStage)
+{
+  ClusterFixture fixture({100, 40}, 8U);
+  auto& input = fixture.input;
+  input.source.cap_limit_pf = 0.017;
+  input.route_rc.resistance_per_um_ohm = 2.0;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  input.masters.front() = makeMaster(false, 0.045);
+  for (const int x : {80, 92, 108, 120}) {
+    fixture.addLoad({x, 40}, {.kind = LoadKind::kExistingClockBranch});
+    input.loads.back().pin_cap_pf = 0.02;
+  }
+  ClusterSynthMetrics weak_metrics;
+  const auto weak_tree = ClusterSynthesizer::build(input, &weak_metrics);
+  ASSERT_TRUE(weak_tree.summary.success) << weak_tree.summary.failure_reason;
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, weak_tree, weak_metrics));
+
+  auto strong = makeMaster(false, 0.15, 0.4);
+  strong.liberty.cell_master = "DENSE_TRUNK";
+  strong.liberty.area_um2 = 1.6;
+  input.masters.push_back(std::move(strong));
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  auto built_loads = input.loads;
+  for (auto& load : built_loads) {
+    load.kind = LoadKind::kBuiltBuffer;
+    load.receiver_cell = &timing->masters().front().driver.liberty;
+  }
+  const auto upper = placement.selectDepthDriver(built_loads, Polarity::kNonInverted);
+  ASSERT_TRUE(upper);
+  EXPECT_EQ(upper->master->driver.liberty.cell_master, "DENSE_TRUNK");
+  EXPECT_LE(upper->route.fullTrackLoadPf(), upper->master->hard_cap_pf);
+
+  ClusterSynthMetrics strong_metrics;
+  const auto strong_tree = ClusterSynthesizer::build(input, &strong_metrics);
+  ASSERT_TRUE(strong_tree.summary.success) << strong_tree.summary.failure_reason;
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, strong_tree, strong_metrics));
+  EXPECT_EQ(std::ranges::max(strong_metrics.depths) + 1U, std::ranges::max(weak_metrics.depths));
+  EXPECT_EQ(std::ranges::max(strong_metrics.depths), 1U);
+  ASSERT_EQ(strong_tree.output.propagation_arcs.size(), 1U);
+  const auto& arc = strong_tree.output.propagation_arcs.front();
+  EXPECT_EQ(arc.inst->get_cell_master(), "DENSE_TRUNK");
+  const auto route = routing.measure(arc.output_pin->get_location(), input.loads);
+  ASSERT_TRUE(route);
+  EXPECT_LE(route->fullTrackLoadPf(), input.masters.back().liberty.output_cap_limit_pf);
+  EXPECT_GT(route->fullTrackLoadPf(), input.masters.front().liberty.output_cap_limit_pf);
+}
+
+TEST(UnifiedCluster, RadialTargetAccountsForSourceFanoutAndElectricalReach)
+{
+  ClusterFixture fixture({0, 40}, 4U, 1300);
+  auto& input = fixture.input;
+  input.root_ignore_fanout = 2U;
+  input.source.cap_limit_pf = 0.06;
+  input.route_rc.capacitance_per_um_pf = 0.006;
+  input.route_rc.timing_capacitance_per_um_pf = 0.006;
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  std::vector<ClusterNode> nodes;
+  for (int x = 200; x < 209; ++x) {
+    fixture.addLoad({x, 40}, {.kind = LoadKind::kExistingClockBranch});
+    nodes.emplace_back().load = input.loads.back();
+  }
+  LoadGroup frontier(nodes.size());
+  std::iota(frontier.begin(), frontier.end(), 0U);
+  EXPECT_EQ(icts::clustering::TargetRadialDepth(input, *timing, routing, nodes, frontier), 2U);
+  nodes.back().load.access_geom.point = {1100, 40};
+  EXPECT_EQ(icts::clustering::TargetRadialDepth(input, *timing, routing, nodes, frontier), 3U);
+}
+
+TEST(UnifiedCluster, RadialAdvancePaysForBranchPinsAndLocalWire)
+{
+  ClusterFixture fixture({0, 40}, 8U, 1300);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const auto reach = [&](std::size_t fanout, double span_dbu) {
+    return icts::clustering::LoadedRadialAdvanceUm(*timing, routing, input.max_slew_ns, 1000.0, fanout,
+                                                   fanout * timing->masters().front().driver.liberty.input_cap_pf, span_dbu);
+  };
+  EXPECT_GT(reach(4U, 50.0), 0.0);
+  EXPECT_GT(reach(1U, 0.0), reach(4U, 0.0));
+  EXPECT_GT(reach(4U, 0.0), reach(4U, 50.0));
+}
+
+TEST(UnifiedCluster, UpperMergePrefersClearAnchorAtTheSameStageCount)
+{
+  ClusterFixture fixture({8, 10}, 4U);
+  auto& input = fixture.input;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  const ClockRouteObstructions access{.vertical_blocked = {{49, 43, 64, 62}}, .horizontal_blocked = {{49, 43, 64, 62}}};
+  const RouteEstimator routing(input.route_rc, {}, access);
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto load = [&](Point<int> point) {
+    return ClockLoad{.kind = LoadKind::kBuiltBuffer,
+                     .access_geom = {.point = point},
+                     .pin_cap_pf = timing->masters().front().driver.liberty.input_cap_pf,
+                     .slew_limit_ns = input.max_slew_ns,
+                     .receiver_cell = &timing->masters().front().driver.liberty};
+  };
+  const std::array loads{load({35, 90}), load({90, 30}), load({95, 80})};
+  const auto crossing = placement.selectMergeAt(loads, Polarity::kNonInverted, {35, 30});
+  ASSERT_TRUE(crossing);
+  EXPECT_GT(routing.trunkPinAccessCrossingUm(crossing->output, loads), 0.0);
+  EXPECT_DOUBLE_EQ(routing.pinAccessCrossingUm({20, 50}, {80, 50}), 1.5);
+  const auto clear = placement.selectMerge(loads, Polarity::kNonInverted);
+  ASSERT_TRUE(clear);
+  EXPECT_EQ(clear->master, crossing->master);
+  EXPECT_DOUBLE_EQ(routing.trunkPinAccessCrossingUm(clear->output, loads), 0.0);
+  EXPECT_LE(clear->route.fullTrackLoadPf(), clear->master->hard_cap_pf);
+}
+
+TEST(UnifiedCluster, TrunkReachRetainsOrthogonalBypassThroughADirectionalSlit)
+{
+  const ClockRouteObstructions access{.vertical_blocked = {{40, 40, 60, 60}}, .horizontal_blocked = {{40, 40, 60, 60}}};
+  const ClockRouteObstructions capacity{.vertical_blocked = access.vertical_blocked};
+  const RouteEstimator routing({.dbu_per_um = 10}, capacity, access);
+  const Point<int> west{30, 50};
+  const Point<int> east{70, 50};
+  const Point<int> south{50, 30};
+  const Point<int> north{50, 70};
+
+  EXPECT_TRUE(routing.blocksPinAccessMove(west, east));
+  EXPECT_FALSE(routing.blocksTrunkAccessMove(west, east));
+  EXPECT_FALSE(routing.blocksTrunkAccessMove(east, west));
+  EXPECT_DOUBLE_EQ(routing.distance(west, east), 40.0);
+  EXPECT_TRUE(routing.blocksTrunkAccessMove(south, north));
+  EXPECT_GT(routing.distance(south, north), 40.0);
+  EXPECT_TRUE(routing.blocksTrunkAccessMove(south, {50, 50}));
+  EXPECT_EQ(routing.trunkAccessTarget(south, {55, 70}), (Point<int>{55, 30}));
+  EXPECT_EQ(routing.trunkAccessTarget(west, east), east);
+}
+
+TEST(UnifiedCluster, RadialDeficitPullClosesTheFifthTierWithoutExtendingAnInReachTrunk)
+{
+  ClusterFixture fixture({0, 40}, 4U, 600);
+  auto& input = fixture.input;
+  input.source.cap_limit_pf = 0.03;
+  input.route_rc.capacitance_per_um_pf = 0.006;
+  input.route_rc.timing_capacitance_per_um_pf = 0.006;
+  const ClockRouteObstructions access{.vertical_blocked = {{220, 100, 260, 180}}};
+  const RouteEstimator routing(input.route_rc, {}, access);
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto& master = timing->masters().front();
+  const auto load = [&](int x) {
+    return ClockLoad{.kind = LoadKind::kBuiltBuffer,
+                     .access_geom = {.point = {x, 40}},
+                     .pin_cap_pf = master.driver.liberty.input_cap_pf,
+                     .slew_limit_ns = input.max_slew_ns,
+                     .receiver_cell = &master.driver.liberty};
+  };
+  const std::array far{load(409), load(423)};
+  const std::array near{load(215), load(229)};
+  const auto far_driver = placement.selectMergeAt(far, Polarity::kNonInverted, far.front().access_geom.point);
+  const auto near_driver = placement.selectMergeAt(near, Polarity::kNonInverted, near.front().access_geom.point);
+  ASSERT_TRUE(far_driver);
+  ASSERT_TRUE(near_driver);
+  const double wire_rate = routing.minFullTrackCapPerUm() / input.route_rc.dbu_per_um;
+  const double reach = (input.source.cap_limit_pf + master.hard_cap_pf - 2.0 * master.driver.liberty.input_cap_pf) / wire_rate;
+  const auto deficit
+      = [&](const DriverChoice& driver) { return std::max(0.0, icts::ManhattanDbu(input.source.point, driver.load.access_geom.point) - std::floor(reach)); };
+  const auto pull = [&](const DriverChoice& driver, std::span<const ClockLoad> receivers) {
+    return placement.pullTrunkTowardSource(driver, receivers, input.target_skew_ns, 1.0, DriverPlacement::TrunkPull::kRadialDeficit, deficit(driver));
+  };
+  std::array<ClusterNode, 2U> frontier{{{near_driver->load, {}, near_driver, 4U}, {far_driver->load, {}, far_driver, 4U}}};
+  const LoadGroup roots{0U, 1U};
+  EXPECT_EQ(icts::clustering::TargetRadialDepth(input, *timing, routing, frontier, roots), 6U);
+  EXPECT_DOUBLE_EQ(deficit(*near_driver), 0.0);
+  EXPECT_FALSE(pull(*near_driver, near));
+  const auto moved = pull(*far_driver, far);
+  ASSERT_TRUE(moved);
+  EXPECT_LE(icts::ManhattanDbu(far_driver->output, moved->output), deficit(*far_driver));
+  EXPECT_LE(icts::ManhattanDbu(input.source.point, moved->load.access_geom.point), reach);
+  EXPECT_LE(moved->route.fullTrackLoadPf(), master.hard_cap_pf);
+  frontier[1].load = moved->load;
+  EXPECT_EQ(icts::clustering::TargetRadialDepth(input, *timing, routing, frontier, roots), 5U);
+}
+
+TEST(UnifiedCluster, RadialPlanPullsSectorDriversInsideSourceReach)
+{
+  ClusterFixture fixture({0, 40}, 4U);
+  auto& input = fixture.input;
+  input.root_ignore_fanout = 2U;
+  input.source.cap_limit_pf = 0.06;
+  input.route_rc.resistance_per_um_ohm = 0.1;
+  input.route_rc.capacitance_per_um_pf = 0.006;
+  input.route_rc.timing_capacitance_per_um_pf = 0.006;
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (auto p : {Point<int>{210, 30}, {214, 30}, {218, 30}, {210, 50}, {214, 50}, {218, 50}}) {
+    fixture.addLoad(p, {.kind = LoadKind::kExistingClockBranch});
+    nodes.emplace_back().load = input.loads.back();
+  }
+  const LoadGroup frontier{0U, 1U, 2U, 3U, 4U, 5U};
+  EXPECT_FALSE(icts::clustering::PlanRadialTree(input, *timing, routing, placement, nodes, frontier, 0U));
+  const auto plan = icts::clustering::PlanRadialTree(input, *timing, routing, placement, nodes, frontier, 1U);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->tree.roots.size(), 2U);
+  EXPECT_EQ(plan->tree.metrics.depths, (LoadGroup{1U, 1U, 1U, 1U, 1U, 1U}));
+  for (const auto id : plan->tree.roots) {
+    ASSERT_TRUE(plan->nodes[id].driver);
+    EXPECT_LT(plan->nodes[id].driver->output.get_x(), 100);
+    EXPECT_LE(plan->nodes[id].driver->route.fullTrackLoadPf(), input.max_cap_pf);
+  }
+  std::vector<ClockLoad> entries;
+  for (const auto id : plan->tree.roots) {
+    entries.push_back(plan->nodes[id].load);
+  }
+  const auto route = routing.measure(input.source.point, entries, input.source.pin_layers);
+  ASSERT_TRUE(route);
+  EXPECT_LE(route->fullTrackLoadPf(), input.source.cap_limit_pf);
+  for (auto& entry : entries) {
+    entry.access_geom.point = {entry.access_geom.point.get_x() + 100, entry.access_geom.point.get_y()};
+  }
+  const auto less_pull = routing.measure(input.source.point, entries, input.source.pin_layers);
+  ASSERT_TRUE(less_pull);
+  EXPECT_GT(less_pull->fullTrackLoadPf(), input.source.cap_limit_pf);
+  const auto result = MaterializeTree(input, plan->nodes, plan->tree.roots);
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, result, plan->tree.metrics));
+}
+
+TEST(UnifiedCluster, BoundaryAlignmentRequiresDirectedTimingAndStopsAtTheEarliestReference)
+{
+  ClusterFixture fixture({100, 1000}, 4U, 6000, 10);
+  auto& input = fixture.input;
+  input.target_skew_ns = 0.08;
+  input.route_rc = {.dbu_per_um = 10, .resistance_per_um_ohm = 0.9, .capacitance_per_um_pf = 0.00018, .timing_capacitance_per_um_pf = 0.0002};
+  fixture.addLoad({1150, 1000},
+                  {.kind = LoadKind::kExistingClockBranch, .arrival_min_ns = 1.02, .arrival_max_ns = 1.2, .sink_weight = 8U, .downstream_depth = 16U});
+  for (const int x : {1300, 1340, 1380}) {
+    fixture.addLoad({x, 1000});
+  }
+  bool linked = false;
+  input.timed_early_loads = [&](std::span<const ClockLoad> loads, std::size_t reference) {
+    EXPECT_EQ(reference, 0U);
+    std::vector<bool> mask(loads.size(), linked);
+    mask[reference] = false;
+    return mask;
+  };
+  ClusterSynthMetrics isolated;
+  ASSERT_TRUE(ClusterSynthesizer::build(input, &isolated).summary.success);
+  EXPECT_EQ(isolated.boundary_delay_stages, 0U);
+  linked = true;
+  ClusterSynthMetrics timed;
+  const auto result = ClusterSynthesizer::build(input, &timed);
+  ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+  EXPECT_GT(timed.boundary_delay_stages, 0U);
+  EXPECT_LT(timed.skewNs(), isolated.skewNs());
+  EXPECT_LE(timed.max_path_depth, isolated.max_path_depth);
+  // The latest endpoint remains in the retained region. An early leg
+  // crossing the lower edge would shrink this window below its own spread.
+  EXPECT_GE(timed.skewNs() + kTolerance, input.loads.front().arrival_max_ns - input.loads.front().arrival_min_ns);
+  expectLegalMaterializedTree(input, result, timed);
+}
+
+TEST(UnifiedCluster, RadialAreaBudgetExcludesFixedDownstreamDelay)
+{
+  // A single source entry with the source at the receiver-box center
+  // makes every partition order compare the same one-stage candidate.
+  ClusterFixture fixture({160, 40}, 4U);
+  auto& input = fixture.input;
+  input.root_ignore_fanout = input.max_fanout - 1U;
+  input.source.cap_limit_pf = 0.06;
+  input.route_rc.resistance_per_um_ohm = 0.1;
+  input.route_rc.capacitance_per_um_pf = 0.006;
+  input.route_rc.timing_capacitance_per_um_pf = 0.006;
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  LoadGroup frontier;
+  constexpr double fixed_ns = 2.0;
+  for (auto point : {Point<int>{110, 40}, {166, 40}, {210, 40}}) {
+    fixture.addLoad(point, {.kind = LoadKind::kExistingClockBranch,
+                            .arrival_min_ns = fixed_ns,
+                            .arrival_max_ns = fixed_ns,
+                            .downstream_depth = 1U,
+                            .downstream_generated_depth = 0U});
+    frontier.push_back(nodes.size());
+    nodes.emplace_back().load = input.loads.back();
+  }
+  const auto plan = [&](const ClusterSynthMetrics* incumbent) {
+    return icts::clustering::PlanRadialTree(input, *timing, routing, placement, nodes, frontier, 1U, incumbent);
+  };
+  const auto shallow = plan(nullptr);
+  ASSERT_TRUE(shallow);
+  const auto& candidate = shallow->tree.metrics;
+  ASSERT_EQ(candidate.max_generated_depth, 1U);
+  ASSERT_GT(candidate.terminal_count, 0U);
+  const double mean = candidate.weighted_arrival_sum_ns / candidate.terminal_count;
+  ASSERT_GT(mean, fixed_ns);
+
+  // The incumbent adds one stage but uses less area. The common latency
+  // reverses the area-delay comparison even though the local tree wins.
+  auto incumbent = candidate;
+  ++incumbent.max_path_depth;
+  ++incumbent.max_generated_depth;
+  incumbent.buffer_area_um2 *= 0.75;
+  incumbent.weighted_arrival_sum_ns += timing->stageDelay() * candidate.terminal_count;
+  incumbent.arrival_max_ns += timing->stageDelay();
+  const double baseline_mean = incumbent.weighted_arrival_sum_ns / incumbent.terminal_count;
+  ASSERT_GT(candidate.buffer_area_um2 * mean, incumbent.buffer_area_um2 * baseline_mean);
+  ASSERT_LT(candidate.buffer_area_um2 * (mean - fixed_ns), incumbent.buffer_area_um2 * (baseline_mean - fixed_ns));
+  ASSERT_LT(candidate.buffer_area_um2 * candidate.max_generated_depth, incumbent.buffer_area_um2 * incumbent.max_generated_depth);
+  EXPECT_TRUE(plan(&incumbent));
+
+  auto equal_depth = incumbent;
+  equal_depth.max_generated_depth = candidate.max_generated_depth;
+  EXPECT_FALSE(plan(&equal_depth));
+  auto earlier = incumbent;
+  earlier.arrival_max_ns = candidate.arrival_max_ns - timing->stageDelay();
+  EXPECT_FALSE(plan(&earlier));
+  auto tied_mean = incumbent;
+  tied_mean.weighted_arrival_sum_ns = candidate.weighted_arrival_sum_ns;
+  EXPECT_FALSE(plan(&tied_mean));
+  incumbent.buffer_area_um2 = candidate.buffer_area_um2 / incumbent.max_generated_depth;
+  EXPECT_TRUE(plan(&incumbent));
+  incumbent.buffer_area_um2 = std::nextafter(incumbent.buffer_area_um2, 0.0);
+  EXPECT_FALSE(plan(&incumbent));
+}
+
+TEST(UnifiedCluster, RadialPlanConnectsNearLeavesOneStageEarlier)
+{
+  ClusterFixture fixture({0, 40}, 6U, 1000);
+  auto& input = fixture.input;
+  input.root_ignore_fanout = input.max_fanout - 1U;
+  input.source.cap_limit_pf = 0.12;
+  input.route_rc.resistance_per_um_ohm = 0.1;
+  input.route_rc.capacitance_per_um_pf = 0.006;
+  input.route_rc.timing_capacitance_per_um_pf = 0.006;
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  for (const int x : {210, 220, 602, 610, 618, 626, 630}) {
+    fixture.addLoad({x, 40});
+  }
+
+  std::vector<ClusterNode> nodes;
+  for (const auto& terminal : input.loads) {
+    nodes.emplace_back().load = terminal;
+  }
+  LoadGroup frontier;
+  for (std::size_t id = 0; id < input.loads.size(); ++id) {
+    const auto& load = input.loads[id];
+    auto driver = placement.selectRadialAt(std::span(&load, 1U), Polarity::kNonInverted, load.access_geom.point, 0.0, 0.0);
+    ASSERT_TRUE(driver);
+    frontier.push_back(nodes.size());
+    nodes.push_back({driver->load, {id}, std::move(driver), 1U});
+  }
+
+  const auto plan = icts::clustering::PlanRadialTree(input, *timing, routing, placement, nodes, frontier, 3U);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->tree.roots.size(), 1U);
+  EXPECT_EQ(plan->tree.metrics.depths, (LoadGroup{2U, 2U, 3U, 3U, 3U, 3U, 3U}));
+  const auto result = MaterializeTree(input, plan->nodes, plan->tree.roots);
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, result, plan->tree.metrics));
+}
+
+TEST(UnifiedCluster, RejectsSourceRouteWhichOnlyPassesAtNominalOccupancy)
+{
+  ClusterFixture fixture({0, 40}, 4U);
+  auto& input = fixture.input;
+  input.source.default_port_cap_budget = true;
+  fixture.addLoad({200, 40});
+  icts::ClockWireTechnology technology;
+  technology.dbu_per_um = input.route_rc.dbu_per_um;
+  technology.layers.resize(1U);
+  auto& layer = technology.layers.front();
+  layer.horizontal = true;
+  layer.preferred_pitch_dbu = 10;
+  layer.area_capacitance_pf_per_um2 = 0.001;
+  layer.edge_capacitance_pf_per_um = 0.001;
+  input.route_rc.metal_width_um = 1.0;
+  input.route_rc.coupling_layer = icts::DescribeClockWireCoupling(technology, 0);
+  const std::array wires{icts::ClockWireRect{380, 380, 390, 390}};
+  const auto occupancy = icts::ClockWireOccupancyMap::build({0, 0, 400, 400}, wires, technology);
+  ASSERT_TRUE(occupancy.has_value());
+  input.occupancy = std::make_shared<const icts::ClockWireOccupancyMap>(*occupancy);
+  const RouteEstimator routing(input.route_rc, {}, {}, input.occupancy);
+  const auto route = routing.measure(input.source.point, input.loads);
+  ASSERT_TRUE(route.has_value());
+  ASSERT_GT(route->fullTrackLoadPf(), std::max(route->physical_load_pf, route->timing_load_pf));
+  input.source.cap_limit_pf = std::midpoint(route->fullTrackLoadPf(), std::max(route->physical_load_pf, route->timing_load_pf));
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes{{input.loads.front(), {}}};
+  AssignmentWork work;
+  icts::clustering::DirectClosureRejections rejections;
+  const auto closed = CloseTree(input, routing, placement, *timing, nodes, {0U}, work, nullptr, &rejections);
+  EXPECT_GT(rejections.cap, 0U);
+  if (closed) {
+    EXPECT_NE(closed->candidate_kind, "direct");
+  }
 }
 
 TEST(UnifiedCluster, SingleSinkLeafUsesOpenUpperBypassInsteadOfBasePairDetour)

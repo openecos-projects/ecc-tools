@@ -65,8 +65,8 @@ auto place(const std::shared_ptr<const LocalLegalization::PreparedCellEnvironmen
 }
 
 auto evaluateSite(const MasterTiming& master, const NetParasitics& route, std::span<const ClockLoad> loads, double slew_limit_ns, double hard_slew_limit_ns,
-                  std::optional<double> built_buffer_wire_slew_limit_ns, EdgeValues& input_limits, std::vector<ArrivalWindow>* child_delays)
-    -> std::optional<ArrivalWindow>
+                  std::optional<double> built_buffer_wire_slew_limit_ns, EdgeValues& input_limits, bool& safe_output_slew,
+                  std::vector<ArrivalWindow>* child_delays) -> std::optional<ArrivalWindow>
 {
   const auto& cell = master.driver.liberty;
   // Price arrival at the fixed point, while certifying every input slew
@@ -85,7 +85,10 @@ auto evaluateSite(const MasterTiming& master, const NetParasitics& route, std::s
   if (!early_driver || !early_driver->acceptsSlew(limits, fallback)) {
     return std::nullopt;
   }
-  const auto window = EvaluateNet(multi_arc ? *early_driver : *late_driver, *late_driver, route, loads, built_buffer_wire_slew_limit_ns, child_delays);
+  const auto safe_limit = std::min(master.slewLimitNs(std::ranges::all_of(loads, terminal)), fallback);
+  safe_output_slew = late_driver->acceptsSlew(limits, safe_limit) && early_driver->acceptsSlew(limits, safe_limit);
+  const auto window = EvaluateNet(multi_arc ? *early_driver : *late_driver, *late_driver, route, loads, built_buffer_wire_slew_limit_ns, child_delays,
+                                  cell.timing_arc.negative_unate);
   if (!window) {
     return std::nullopt;
   }
@@ -257,8 +260,15 @@ auto EvaluateNet(const DriverTiming& driver, const NetParasitics& route, std::sp
   return EvaluateNet(driver, driver, route, loads);
 }
 
+auto IncludeRoutedArrival(ArrivalWindow& window, const ArrivalWindow& delay, const ClockLoad& load, bool inverts) -> void
+{
+  window.min_ns = std::min(window.min_ns, delay.min_ns + load.arrival_min_ns);
+  window.max_ns = std::max(window.max_ns, delay.max_ns + load.arrival_max_ns);
+  window.late.include(delay.late.followedBy(load.lateWindow(), inverts));
+}
+
 auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driver, const NetParasitics& route, std::span<const ClockLoad> loads,
-                 std::optional<double> built_buffer_wire_slew_limit_ns, std::vector<ArrivalWindow>* child_delays) -> std::optional<ArrivalWindow>
+                 std::optional<double> built_buffer_wire_slew_limit_ns, std::vector<ArrivalWindow>* child_delays, bool inverts) -> std::optional<ArrivalWindow>
 {
   ArrivalWindow window{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
   const bool separate_early = &early_driver != &late_driver;
@@ -289,10 +299,14 @@ auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driv
       min_delay = std::ranges::min(early_timing.delay_ns);
     }
     const double max_delay = std::ranges::max(late_timing.delay_ns);
-    window.min_ns = std::min(window.min_ns, min_delay + load.arrival_min_ns);
-    window.max_ns = std::max(window.max_ns, max_delay + load.arrival_max_ns);
+    auto late_delays = late_timing.delay_ns;
+    if (inverts) {
+      std::ranges::reverse(late_delays);
+    }
+    const ArrivalWindow delay{min_delay, max_delay, {late_delays, late_delays}};
+    IncludeRoutedArrival(window, delay, load, inverts);
     if (child_delays != nullptr) {
-      child_delays->push_back({min_delay, max_delay});
+      child_delays->push_back(delay);
     }
   }
   return window;
@@ -300,7 +314,8 @@ auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driv
 
 DriverPlacement::DriverPlacement(const StageTimingModel& timing, const RouteEstimator& routing, const CellPlacementEnvironment& environment,
                                  const Point<int>& source, double slew_limit_ns, const std::optional<std::vector<int32_t>>& source_layers,
-                                 TrunkAnchors trunk_anchors, std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> prepared)
+                                 TrunkAnchors trunk_anchors, std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> prepared,
+                                 ExteriorPull exterior_pull, bool independent_route, TrunkAccess trunk_access, TrunkSizing trunk_sizing)
     : _timing(&timing),
       _routing(&routing),
       _environment(prepared ? std::move(prepared) : LocalLegalization::prepareCellEnvironment(environment)),
@@ -308,6 +323,10 @@ DriverPlacement::DriverPlacement(const StageTimingModel& timing, const RouteEsti
       _source_layers(source_layers),
       _slew_limit_ns(slew_limit_ns),
       _trunk_anchors(trunk_anchors),
+      _exterior_pull(exterior_pull),
+      _independent_route(independent_route),
+      _trunk_access(trunk_access),
+      _trunk_sizing(trunk_sizing),
       _placement_revision(placement_revision.fetch_add(1U, std::memory_order_relaxed) + 1U)
 {
   _masters_by_area.reserve(timing.masters().size());
@@ -353,10 +372,20 @@ auto DriverPlacement::placeAnchor(const DriverAnchor& anchor, const ClockCellGeo
   return entry.placement;
 }
 
-auto DriverPlacement::select(std::span<const ClockLoad> loads, Polarity upstream_polarity) const -> std::optional<DriverChoice>
+auto DriverPlacement::select(std::span<const ClockLoad> loads, Polarity upstream_polarity, bool pack) const -> std::optional<DriverChoice>
 {
-  const auto anchors = MakeDriverAnchors(loads, *_routing);
-  auto centered = selectFrom(loads, upstream_polarity, anchors, Selection::kLevel);
+  auto anchors = MakeDriverAnchors(loads, *_routing);
+  if (!anchors.empty() && pricesPromotedPartitions() && std::ranges::none_of(loads, terminal)) {
+    const auto facing = LoadBounds(loads).clamp(_source);
+    const auto median = anchors.front().point;
+    const Point<int> compromise{std::midpoint(median.get_x(), facing.get_x()), std::midpoint(median.get_y(), facing.get_y())};
+    for (const auto& point : {facing, compromise}) {
+      if (std::ranges::find(anchors, point, &DriverAnchor::point) == anchors.end()) {
+        anchors.push_back({AnchorKind::kSourceFacing, point});
+      }
+    }
+  }
+  auto centered = selectFrom(loads, upstream_polarity, anchors, pack ? Selection::kPack : Selection::kLevel);
   if (_trunk_anchors == TrunkAnchors::kSourceFacing && centered) {
     auto facing = pullTrunkWithinLoads(*centered, loads, 0.0);
     if (facing && facing->route.wirelength_um <= centered->route.wirelength_um && facing->route.physical_load_pf <= centered->route.physical_load_pf
@@ -369,7 +398,63 @@ auto DriverPlacement::select(std::span<const ClockLoad> loads, Polarity upstream
   return centered;
 }
 
-auto DriverPlacement::selectMerge(std::span<const ClockLoad> loads, Polarity upstream_polarity) const -> std::optional<DriverChoice>
+auto DriverPlacement::selectDepthDriver(std::span<const ClockLoad> loads, Polarity upstream_polarity) const -> std::optional<DriverChoice>
+{
+  auto anchors = MakeDriverAnchors(loads, *_routing);
+  if (anchors.empty()) {
+    return std::nullopt;
+  }
+  const auto corner = LoadBounds(loads).clamp(_source);
+  if (std::ranges::find(anchors, corner, &DriverAnchor::point) == anchors.end()) {
+    anchors.push_back({AnchorKind::kSourceFacing, corner});
+  }
+  // This candidate competes against the ordinary minimum-area ascent after
+  // complete closure. Use characterized drive and real receiver slew budgets.
+  return selectWithLimits(loads, upstream_polarity, anchors, Selection::kDepth, false);
+}
+
+auto DriverPlacement::selectRadialAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point, double area_price,
+                                     double input_cap_price) const -> std::optional<DriverChoice>
+{
+  if (loads.empty() || std::ranges::any_of(loads, [&](const auto& load) { return load.polarity != loads.front().polarity; })) {
+    return std::nullopt;
+  }
+  const auto weight = std::accumulate(loads.begin(), loads.end(), std::size_t{0U}, [](auto sum, const auto& load) { return sum + load.sink_weight; });
+  const DriverAnchor anchor{AnchorKind::kSourceFacing, point};
+  const double unit_area = _masters_by_area.front()->driver.liberty.area_um2;
+  PinAccessCache access;
+  std::optional<DriverChoice> best;
+  for (const auto* master : _masters_by_area) {
+    const auto& cell = master->driver.liberty;
+    if (cell.timing_arc.negative_unate != (upstream_polarity != loads.front().polarity)) {
+      continue;
+    }
+    auto choice = certify(*master, anchor, loads, upstream_polarity, weight, false, true, &access);
+    if (!choice || choice->route.fullTrackLoadPf() > LoadConstrainedCap(master->hard_cap_pf, master->driver.output_limits.cap_forced, loads)) {
+      continue;
+    }
+    const auto wave = StageTimingModel::evaluateDriver(cell, _timing->referenceSlew(), choice->route.timing_load_pf, FastStaAnalysisKind::kLate);
+    if (!wave) {
+      continue;
+    }
+    double delay = 0.0;
+    for (std::size_t i = 0; i < loads.size(); ++i) {
+      const auto child = StageTimingModel::evaluateChild(*wave, choice->route.elmore_ns[i], loads[i].receiver_cell);
+      const double slew_cost = loads[i].receiver_cell ? std::ranges::max(child.slew_ns) / 4.0 : 0.0;
+      delay += loads[i].sink_weight * (std::ranges::max(child.delay_ns) + slew_cost);
+    }
+    // A stage that serves more sinks can justify more area for the same gain.
+    const double area = (cell.area_um2 / unit_area - 1.0) * area_price / std::sqrt(std::max(1.0, static_cast<double>(weight)));
+    choice->score_ns = delay / std::max(1.0, static_cast<double>(weight)) + area + input_cap_price * cell.input_cap_pf;
+    if (!best || std::tie(choice->pin_access_detours, choice->score_ns) < std::tie(best->pin_access_detours, best->score_ns)) {
+      best = std::move(choice);
+    }
+  }
+  return best;
+}
+
+auto DriverPlacement::selectMerge(std::span<const ClockLoad> loads, Polarity upstream_polarity, std::optional<double> replacement_area) const
+    -> std::optional<DriverChoice>
 {
   if (_certifications && !loads.empty()) {
     const double pin_cap = std::accumulate(loads.begin(), loads.end(), 0.0, [](double sum, const ClockLoad& load) { return sum + load.pin_cap_pf; });
@@ -389,7 +474,8 @@ auto DriverPlacement::selectMerge(std::span<const ClockLoad> loads, Polarity ups
         return false;
       }
       return loads.size() == 1U ? pin_cap <= cap_limit
-                                : pin_cap <= LoadConstrainedCap(master->safe_cap_pf, force, loads) && span_um <= master->safe_wirelength_um;
+                                : pin_cap <= LoadConstrainedCap(master->loadLimitPf(std::ranges::all_of(loads, terminal)), force, loads)
+                                      && span_um <= master->wireLimitUm(std::ranges::all_of(loads, terminal));
     };
     if (std::ranges::none_of(_masters_by_area, could_certify)) {
       return std::nullopt;
@@ -403,7 +489,16 @@ auto DriverPlacement::selectMerge(std::span<const ClockLoad> loads, Polarity ups
       anchors.push_back({AnchorKind::kSourceFacing, corner});
     }
   }
+  if (replacement_area) {
+    return selectWithLimits(loads, upstream_polarity, anchors, Selection::kContraction, false, *replacement_area);
+  }
   return selectFrom(loads, upstream_polarity, anchors, Selection::kMerge);
+}
+
+auto DriverPlacement::selectMergeAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point) const -> std::optional<DriverChoice>
+{
+  const DriverAnchor anchor{AnchorKind::kSourceFacing, point};
+  return selectFrom(loads, upstream_polarity, std::span(&anchor, 1U), Selection::kMerge);
 }
 
 auto DriverPlacement::sourceDistanceUm(const ClockLoad& load) const -> double
@@ -412,10 +507,12 @@ auto DriverPlacement::sourceDistanceUm(const ClockLoad& load) const -> double
   return route ? route->wirelength_um : std::numeric_limits<double>::infinity();
 }
 
-auto DriverPlacement::selectAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point) const -> std::optional<DriverChoice>
+auto DriverPlacement::selectAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point, bool allow_hard_trunk) const
+    -> std::optional<DriverChoice>
 {
   const DriverAnchor anchor{AnchorKind::kExplicit, point};
-  return selectFrom(loads, upstream_polarity, std::span(&anchor, 1U), Selection::kClosure);
+  auto choice = selectFrom(loads, upstream_polarity, std::span(&anchor, 1U), Selection::kClosure);
+  return !choice && allow_hard_trunk ? selectWithLimits(loads, upstream_polarity, std::span(&anchor, 1U), Selection::kClosure, false) : std::move(choice);
 }
 
 auto DriverPlacement::selectRobustAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point) const -> std::optional<DriverChoice>
@@ -442,7 +539,7 @@ auto DriverPlacement::repositionRobustAt(const DriverChoice& driver, std::span<c
     const auto high = bounds.get_upper_right();
     const auto distance = ManhattanDbu(low, high) + ManhattanDbu(point, bounds.clamp(point));
     const auto lower_wire = (distance - movement) / _routing->rc().dbu_per_um;
-    if (lower_wire > driver.master->safe_wirelength_um) {
+    if (lower_wire > driver.master->wireLimitUm(std::ranges::all_of(loads, terminal))) {
       return std::nullopt;
     }
     const auto min_full_track = _routing->minFullTrackCapPerUm();
@@ -458,6 +555,24 @@ auto DriverPlacement::repositionRobustAt(const DriverChoice& driver, std::span<c
   return moved && moved->pin_access_detours <= driver.pin_access_detours ? std::move(moved) : std::nullopt;
 }
 
+auto DriverPlacement::routedStageDelays(const DriverChoice& driver, std::span<const ClockLoad> loads) const -> std::vector<ArrivalWindow>
+{
+  const auto& master = *driver.master;
+  const auto& cell = master.driver.liberty;
+  const EdgeValues input{master.safe_slew_ns, master.safe_slew_ns};
+  const auto late = StageTimingModel::evaluateDriver(cell, input, driver.route.timing_load_pf, FastStaAnalysisKind::kLate);
+  const bool multi_arc = cell.timing_arcs.size() > 1U && std::ranges::none_of(cell.timing_arcs, [](const auto& arc) { return arc.conditional; });
+  const auto early = multi_arc ? StageTimingModel::evaluateDriver(cell, input, driver.route.timing_load_pf, FastStaAnalysisKind::kEarly) : late;
+  std::vector<ArrivalWindow> delays;
+  if (early && late) {
+    delays.reserve(loads.size());
+    if (!EvaluateNet(multi_arc ? *early : *late, *late, driver.route, loads, std::nullopt, &delays, cell.timing_arc.negative_unate)) {
+      delays.clear();
+    }
+  }
+  return delays;
+}
+
 auto DriverPlacement::pullTrunkWithinLoads(const DriverChoice& current, std::span<const ClockLoad> loads, double target_skew_ns) const
     -> std::optional<DriverChoice>
 {
@@ -468,6 +583,7 @@ auto DriverPlacement::pullTrunkWithinLoads(const DriverChoice& current, std::spa
   const auto corner = bounds.clamp(_source);
   const auto origin = bounds.clamp(current.output);
   const double source_um = sourceDistanceUm(current.load);
+  const double crossings = _routing->trunkPinAccessCrossingUm(current.output, loads);
   const double skew_budget = std::max(target_skew_ns, current.load.arrival_max_ns - current.load.arrival_min_ns);
   const Point<int> middle{std::midpoint(corner.get_x(), origin.get_x()), std::midpoint(corner.get_y(), origin.get_y())};
   for (const auto& point : {corner, middle}) {
@@ -476,6 +592,7 @@ auto DriverPlacement::pullTrunkWithinLoads(const DriverChoice& current, std::spa
     }
     auto moved = certify(*current.master, {AnchorKind::kSourceFacing, point}, loads, current.load.polarity, current.load.sink_weight, true);
     if (!moved || moved->output != bounds.clamp(moved->output) || moved->pin_access_detours > current.pin_access_detours
+        || (!_independent_route && _routing->trunkPinAccessCrossingUm(moved->output, loads) > crossings) || blocksTrunkAccessMove(current.output, moved->output)
         || moved->load.arrival_max_ns - moved->load.arrival_min_ns > skew_budget) {
       continue;
     }
@@ -531,7 +648,8 @@ auto TrunkCapReservePf(const RouteEstimator& routing, const ClockCellGeometry& g
 }
 
 auto DriverPlacement::pullTrunkTowardSource(const DriverChoice& current, std::span<const ClockLoad> loads, double target_skew_ns, double min_step_dbu,
-                                            TrunkPull objective, double max_requested_pull_dbu) const -> std::optional<DriverChoice>
+                                            TrunkPull objective, double max_requested_pull_dbu, std::optional<ArrivalWindow> arrival_window) const
+    -> std::optional<DriverChoice>
 {
   if (loads.empty() || std::ranges::all_of(loads, terminal) || current.master == nullptr) {
     return std::nullopt;
@@ -546,21 +664,40 @@ auto DriverPlacement::pullTrunkTowardSource(const DriverChoice& current, std::sp
     return std::nullopt;
   }
   const auto& master = *current.master;
+  const bool limits_trunk_pull = _exterior_pull == ExteriorPull::kBoundedLeavesAndTrunks;
   const bool wire_neutral = objective == TrunkPull::kWireNeutral;
+  const bool radial_deficit = objective == TrunkPull::kRadialDeficit;
   const double safe_cap = LoadConstrainedCap(master.safe_cap_pf, master.driver.output_limits.cap_forced, loads);
   const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads)
                           - TrunkCapReservePf(*_routing, master.driver.geometry, loads, &current.placement);
-  const double cap_headroom
-      = std::min(safe_cap - std::max(current.route.physical_load_pf, current.route.timing_load_pf), hard_cap - current.route.fullTrackLoadPf());
-  const double full_track_cap_per_um = _routing->fullTrackExtensionCapPf(dbu);
+  const double routed_load = limits_trunk_pull ? RouteEstimator::projectedDetailedLoadPf(current.route, hard_cap, true) : current.route.fullTrackLoadPf();
+  const double cap_headroom = std::min(safe_cap - std::max(current.route.physical_load_pf, current.route.timing_load_pf), hard_cap - routed_load);
+  const double full_track_cap_per_um = limits_trunk_pull ? _routing->promotedTrackExtensionCapPf(dbu) : _routing->fullTrackExtensionCapPf(dbu);
   if (!(full_track_cap_per_um > 0.0)) {
     return std::nullopt;
   }
   const double wl_headroom_um = std::min(master.safe_wirelength_um - current.route.wirelength_um, cap_headroom / full_track_cap_per_um);
+  const auto radial_headroom = [&](const MasterTiming& candidate) {
+    const auto forced = candidate.driver.output_limits.cap_forced;
+    const auto cap = LoadConstrainedCap(candidate.hard_cap_pf, forced, loads)
+                     - TrunkCapReservePf(*_routing, candidate.driver.geometry, loads, &candidate == &master ? &current.placement : nullptr);
+    return (cap - current.route.fullTrackLoadPf()) / full_track_cap_per_um * dbu;
+  };
+  double radial_headroom_dbu = 0.0;
+  if (radial_deficit) {
+    for (const auto* candidate : _masters_by_area) {
+      if (candidate->driver.liberty.timing_arc.negative_unate == master.driver.liberty.timing_arc.negative_unate) {
+        radial_headroom_dbu = std::max(radial_headroom_dbu, radial_headroom(*candidate));
+      }
+    }
+  }
+  const bool preserve_crossings = !_independent_route || (radial_deficit && !usesPromotedTrunkAccess());
+  const double old_crossing_um = preserve_crossings ? _routing->trunkPinAccessCrossingUm(current.output, loads) : 0.0;
   const double step_floor_dbu = std::max(min_step_dbu, CellSpanDbu(current.placement.geometry));
-  const double skew_budget = std::max(target_skew_ns, current.load.arrival_max_ns - current.load.arrival_min_ns);
+  const double old_skew = current.load.arrival_max_ns - current.load.arrival_min_ns;
+  const double skew_budget = arrival_window ? arrival_window->spread() : std::max(target_skew_ns, old_skew);
   const double old_total_wire_um = current.route.wirelength_um + old_source_um;
-  const double snap_tol_um = step_floor_dbu / dbu;
+  const double snap_tol_um = arrival_window ? 0.0 : step_floor_dbu / dbu;
 
   std::optional<DriverChoice> best;
   double best_source_um = old_source_um;
@@ -571,15 +708,31 @@ auto DriverPlacement::pullTrunkTowardSource(const DriverChoice& current, std::sp
       return;
     }
     const auto distances = RoutePathDistances(path);
-    const double wire_budget_dbu = wire_neutral ? wl_headroom_um * dbu : distances.back();
+    const double wire_budget_dbu = radial_deficit ? radial_headroom_dbu : wire_neutral || limits_trunk_pull ? wl_headroom_um * dbu : distances.back();
     const double max_pull_dbu = std::min({distances.back(), wire_budget_dbu, max_requested_pull_dbu});
     if (!(max_pull_dbu >= step_floor_dbu)) {
       return;
     }
     const auto try_pull = [&](double pull_dbu) -> bool {
       const auto point = RoutePathPoint(path, distances, distances.back() - pull_dbu);
+      if (blocksTrunkAccessMove(current.output, point)) {
+        return false;
+      }
       auto moved = certify(master, {AnchorKind::kSourceFacing, point}, loads, current.load.polarity, current.load.sink_weight, true);
-      if (!moved || moved->pin_access_detours > current.pin_access_detours || moved->load.arrival_max_ns - moved->load.arrival_min_ns > skew_budget) {
+      if (!moved && radial_deficit) {
+        moved = certify(master, {AnchorKind::kSourceFacing, point}, loads, current.load.polarity, current.load.sink_weight, false);
+      }
+      if ((!moved || (radial_deficit && pull_dbu > radial_headroom(*moved->master))) && !wire_neutral) {
+        moved = selectMergeAt(loads, current.load.polarity, point);
+      }
+      if (!moved || (limits_trunk_pull && RouteEstimator::projectedDetailedLoadPf(moved->route, hard_cap, true) > hard_cap)
+          || (radial_deficit && ManhattanDbu(current.output, moved->output) > std::min(max_pull_dbu, radial_headroom(*moved->master)))
+          || moved->pin_access_detours > current.pin_access_detours || blocksTrunkAccessMove(current.output, moved->output)
+          || (preserve_crossings && _routing->trunkPinAccessCrossingUm(moved->output, loads) > old_crossing_um)
+          || moved->load.arrival_max_ns - moved->load.arrival_min_ns > skew_budget) {
+        return false;
+      }
+      if (arrival_window && (moved->load.arrival_max_ns > arrival_window->max_ns || moved->load.arrival_min_ns < arrival_window->min_ns)) {
         return false;
       }
       const double next_source_um = sourceDistanceUm(moved->load);
@@ -610,14 +763,15 @@ auto DriverPlacement::pullTrunkTowardSource(const DriverChoice& current, std::sp
       }
     }
   };
-  if (!wire_neutral) {
+  const bool search_radial = !wire_neutral || arrival_window.has_value();
+  if (search_radial) {
     search(radial);
   }
   const auto orthogonal = _routing->path(_source, output);
-  if (wire_neutral || orthogonal != radial) {
+  if (!search_radial || orthogonal != radial) {
     search(orthogonal);
   }
-  if (!wire_neutral) {
+  if (!wire_neutral || arrival_window) {
     const auto alternate = _routing->alternatePath(_source, output);
     if (alternate != radial && alternate != orthogonal) {
       search(alternate);
@@ -657,12 +811,13 @@ auto DriverPlacement::certify(const MasterTiming& master, const DriverAnchor& an
     if (driver) {
       driver->anchor = anchor.kind;
       driver->load.sink_weight = weight;
-      driver->load.arrival_min_ns = std::numeric_limits<double>::infinity();
-      driver->load.arrival_max_ns = -driver->load.arrival_min_ns;
+      ArrivalWindow window{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
       for (std::size_t i = 0; i < loads.size(); ++i) {
-        driver->load.arrival_min_ns = std::min(driver->load.arrival_min_ns, cached.delays[i].min_ns + loads[i].arrival_min_ns);
-        driver->load.arrival_max_ns = std::max(driver->load.arrival_max_ns, cached.delays[i].max_ns + loads[i].arrival_max_ns);
+        IncludeRoutedArrival(window, cached.delays[i], loads[i], master.driver.liberty.timing_arc.negative_unate);
       }
+      driver->load.arrival_min_ns = window.min_ns;
+      driver->load.arrival_max_ns = window.max_ns;
+      driver->load.late_arrivals = window.late;
       if (child_delays != nullptr) {
         *child_delays = cached.delays;
       }
@@ -684,7 +839,8 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
                                       std::size_t weight, bool robust, bool enforce_trunk_slew, PinAccessCache* access_cache,
                                       std::vector<ArrivalWindow>* child_delays) const -> std::optional<DriverChoice>
 {
-  const double cap_limit = LoadConstrainedCap(robust ? master.safe_cap_pf : master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
+  const bool leaf = std::ranges::all_of(loads, terminal);
+  const double cap_limit = LoadConstrainedCap(robust ? master.loadLimitPf(leaf) : master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
   const double full_track_limit = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
   int min_x = std::numeric_limits<int>::max();
   int min_y = min_x;
@@ -707,7 +863,7 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
   };
   // The load-only span and pin cap apply at every legal placement.
   const double load_span = loads.empty() ? 0.0 : hpwl(min_x, max_x, min_y, max_y);
-  if (pin_cap > cap_limit || (robust && load_span > master.safe_wirelength_um)) {
+  if (pin_cap > cap_limit || (robust && load_span > master.wireLimitUm(leaf))) {
     return std::nullopt;
   }
   const double min_full_track = has_built ? _routing->minFullTrackCapPerUm() : 0.0;
@@ -725,10 +881,10 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
     return std::nullopt;
   }
   const double hard_cap_limit = full_track_limit - TrunkCapReservePf(*_routing, master.driver.geometry, loads, &*pose);
-  const double slew_limit = robust ? std::min(master.safe_slew_ns, _slew_limit_ns) : _slew_limit_ns;
+  const double slew_limit = robust ? std::min(master.slewLimitNs(leaf), _slew_limit_ns) : _slew_limit_ns;
   const double hpwl_um
       = hpwl(std::min(min_x, output.get_x()), std::max(max_x, output.get_x()), std::min(min_y, output.get_y()), std::max(max_y, output.get_y()));
-  if (robust && hpwl_um > master.safe_wirelength_um) {
+  if (robust && hpwl_um > master.wireLimitUm(leaf)) {
     return std::nullopt;
   }
   if (min_full_track > 0.0 && pin_cap + hpwl_um * min_full_track > hard_cap_limit) {
@@ -743,19 +899,59 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
     return std::nullopt;
   }
   auto route = _routing->measure(output, loads, master.driver.output_layers);
-  if (!route || (robust && route->wirelength_um > master.safe_wirelength_um) || std::max(route->physical_load_pf, route->timing_load_pf) > cap_limit) {
+  if (!route || (robust && route->wirelength_um > master.wireLimitUm(leaf)) || std::max(route->physical_load_pf, route->timing_load_pf) > cap_limit) {
     return std::nullopt;
   }
   if (has_built && route->fullTrackLoadPf() > hard_cap_limit) {
     return std::nullopt;
   }
+  // Reach recovery builds provisional groups before their drivers have
+  // row sites. Use the measured pin/wire load and the hard trunk track
+  // budget above for those anchors. The detailed detour and drop reserves
+  // depend on the eventual sites and are priced in assignDriverSites and
+  // rechecked on the materialized routes.
+  const bool trunk = has_built || std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kExistingClockBranch; });
+  const bool provisional = usesPromotedReach() || _trunk_access == TrunkAccess::kDepthReach;
+  const bool checks_projected = _routing->hasPinAccessObstructions() && _routing->hasSpatialCoupling() && !provisional;
+  const auto projected = checks_projected ? RouteEstimator::projectedDriverLoadPf(*route, full_track_limit, trunk, !trunk, _independent_route)
+                                          : (trunk ? route->fullTrackLoadPf() : std::max(route->physical_load_pf, route->timing_load_pf));
+  if (projected > full_track_limit) {
+    return std::nullopt;
+  }
+  // A weaker master can run out of transition before the net runs out
+  // of capacitance. Try the other legal strengths before asking the
+  // clusterer to split. The parent is priced with this master's Cin.
+  const bool operating = master.reservesAccess();
+  const double working_load = operating ? master.operatingLoadPf(*route, projected, trunk ? 0U : loads.size()) : projected;
+  if (operating && working_load > std::min(full_track_limit, master.loadLimitPf(leaf)))
+    return std::nullopt;
   const std::optional<double> trunk_wire_slew_limit
       = (robust && enforce_trunk_slew) ? std::optional{RobustTrunkWireSlewLimit(master.safe_slew_ns)} : std::nullopt;
   EdgeValues input_limits{master.driver.input_limits.slew_ns[0].value_or(master.safe_input_slew_ns),
                           master.driver.input_limits.slew_ns[1].value_or(master.safe_input_slew_ns)};
-  const auto window = evaluateSite(master, *route, loads, slew_limit, _slew_limit_ns, trunk_wire_slew_limit, input_limits, child_delays);
+  bool safe_output_slew = false;
+  const auto window = evaluateSite(master, *route, loads, slew_limit, _slew_limit_ns, trunk_wire_slew_limit, input_limits, safe_output_slew, child_delays);
   if (!window) {
     return std::nullopt;
+  }
+  // A repeater or a reach-limited trunk must propagate the projected
+  // input budget immediately. Local forks can still redistribute loads.
+  // Check those at site assignment once their children have row sites.
+  if ((operating || (checks_projected && trunk && (loads.size() == 1U || needsLongTrunk()))) && working_load > route->timing_load_pf) {
+    const auto worst = master.worstOutputSlew(working_load);
+    const auto limit = std::min(operating ? master.operatingLimitNs(leaf) : _slew_limit_ns,
+                                UsableElectricalLimit(master.driver.liberty.output_slew_limit_ns).value_or(_slew_limit_ns));
+    const auto& pins = master.driver.output_limits.slew_ns;
+    const EdgeValues ceilings{std::min(limit, pins[0].value_or(limit)), std::min(limit, pins[1].value_or(limit))};
+    if (!worst || (*worst)[0] > ceilings[0] || (*worst)[1] > ceilings[1]) {
+      const auto allowed = master.constrainInputSlew(working_load, ceilings);
+      if (!allowed) {
+        return std::nullopt;
+      }
+      for (std::size_t edge = 0; edge < input_limits.size(); ++edge) {
+        input_limits[edge] = std::min(input_limits[edge], (*allowed)[edge]);
+      }
+    }
   }
   ClockLoad load{
       .kind = LoadKind::kBuiltBuffer,
@@ -769,12 +965,14 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
       .sink_weight = weight,
       .receiver_cell = &master.driver.liberty,
       .electrical = master.driver.input_limits,
+      .late_arrivals = window->late,
   };
   load.electrical.slew_ns = {input_limits[0], input_limits[1]};
-  if (has_built && !access.built_buffer_detours) {
+  if (has_built && !usesPromotedTrunkAccess() && !pricesPromotedPartitions() && (!usesPromotedReach() || loads.size() > 1U) && !access.built_buffer_detours) {
     access.built_buffer_detours = _routing->pinAccessDetours(output, loads, PinAccessLoads::kBuiltBuffers);
   }
-  return DriverChoice{&master, *pose, anchor.kind, load, output, std::move(*route), 0.0, access.built_buffer_detours.value_or(0U), _placement_revision};
+  return DriverChoice{&master,         *pose, anchor.kind, load, output, std::move(*route), 0.0, access.built_buffer_detours.value_or(0U), _placement_revision,
+                      safe_output_slew};
 }
 
 auto DriverPlacement::recertifyAt(const DriverChoice& current, const MasterTiming& master, std::span<const ClockLoad> loads) const
@@ -816,23 +1014,24 @@ auto DriverPlacement::minSingleEntryCapFromSource() const -> std::optional<doubl
 }
 
 auto DriverPlacement::selectRepeaterAt(const ClockLoad& child, const Point<int>& point, double input_cap_limit_pf, SingleLoadFallback fallback,
-                                       const MasterTiming* required_master) const -> std::optional<DriverChoice>
+                                       const MasterTiming* required_master, bool optimize_delay) const -> std::optional<DriverChoice>
 {
   const DriverAnchor anchor{AnchorKind::kExplicit, point};
-  if (auto choice = selectRepeater(child, anchor, input_cap_limit_pf, true, true, required_master)) {
+  if (auto choice = selectRepeater(child, anchor, input_cap_limit_pf, true, true, required_master, optimize_delay)) {
     return choice;
   }
   if (fallback == SingleLoadFallback::kDisallow) {
     return std::nullopt;
   }
-  if (auto choice = selectRepeater(child, anchor, input_cap_limit_pf, true, false, required_master)) {
+  if (auto choice = selectRepeater(child, anchor, input_cap_limit_pf, true, false, required_master, optimize_delay)) {
     return choice;
   }
-  return fallback == SingleLoadFallback::kAllow ? selectRepeater(child, anchor, input_cap_limit_pf, false, false, required_master) : std::nullopt;
+  return fallback == SingleLoadFallback::kAllow ? selectRepeater(child, anchor, input_cap_limit_pf, false, false, required_master, optimize_delay)
+                                                : std::nullopt;
 }
 
 auto DriverPlacement::selectRepeater(const ClockLoad& child, const DriverAnchor& anchor, double input_cap_limit_pf, bool robust, bool enforce_trunk_slew,
-                                     const MasterTiming* required_master) const -> std::optional<DriverChoice>
+                                     const MasterTiming* required_master, bool optimize_delay) const -> std::optional<DriverChoice>
 {
   std::optional<DriverChoice> best;
   for (const auto* master : _masters_by_area) {
@@ -840,10 +1039,10 @@ auto DriverPlacement::selectRepeater(const ClockLoad& child, const DriverAnchor&
       continue;
     }
     const auto& cell = master->driver.liberty;
-    if (best && cell.area_um2 > best->master->driver.liberty.area_um2) {
+    if (!optimize_delay && best && cell.area_um2 > best->master->driver.liberty.area_um2) {
       break;
     }
-    const double cap_limit = robust ? master->safe_cap_pf : master->hard_cap_pf;
+    const double cap_limit = robust ? master->loadLimitPf(terminal(child)) : master->hard_cap_pf;
     if (!cell.timing_arc.positive_unate || child.pin_cap_pf > cap_limit || cell.input_cap_pf > input_cap_limit_pf) {
       continue;
     }
@@ -851,8 +1050,11 @@ auto DriverPlacement::selectRepeater(const ClockLoad& child, const DriverAnchor&
     if (!choice || choice->load.access_geom.point == child.access_geom.point || choice->output == child.access_geom.point) {
       continue;
     }
-    // Compare delay and wire only among the minimum-area legal masters.
+    // Include the loading cost on the previous repeater when pricing a long edge.
     choice->score_ns = choice->load.arrival_max_ns - child.arrival_max_ns;
+    if (optimize_delay) {
+      choice->score_ns += master->slope_ns_per_pf * cell.input_cap_pf;
+    }
     if (!best || std::pair{choice->score_ns, choice->route.wirelength_um} < std::pair{best->score_ns, best->route.wirelength_um}) {
       best = std::move(choice);
     }
@@ -864,11 +1066,15 @@ auto DriverPlacement::selectFrom(std::span<const ClockLoad> loads, Polarity upst
     -> std::optional<DriverChoice>
 {
   auto choice = selectWithLimits(loads, upstream_polarity, anchors, selection, true);
-  return !choice && loads.size() == 1U ? selectWithLimits(loads, upstream_polarity, anchors, selection, false) : std::move(choice);
+  const bool aggregate_trunks = (selection == Selection::kPack || selection == Selection::kMerge)
+                                && std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; });
+  // A packed trunk can use more of its characterized slew range while the
+  // driver, every receiver and the full-track route still pass their hard limits.
+  return !choice && (loads.size() == 1U || aggregate_trunks) ? selectWithLimits(loads, upstream_polarity, anchors, selection, false) : std::move(choice);
 }
 
 auto DriverPlacement::selectWithLimits(std::span<const ClockLoad> loads, Polarity upstream_polarity, std::span<const DriverAnchor> anchors, Selection selection,
-                                       bool robust) const -> std::optional<DriverChoice>
+                                       bool robust, double max_area) const -> std::optional<DriverChoice>
 {
   if (loads.empty() || std::ranges::any_of(loads, [&](const auto& load) -> bool { return load.polarity != loads.front().polarity; })) {
     return std::nullopt;
@@ -879,21 +1085,38 @@ auto DriverPlacement::selectWithLimits(std::span<const ClockLoad> loads, Polarit
   const auto pin_cap = std::accumulate(loads.begin(), loads.end(), 0.0, [](double sum, const auto& load) -> double { return sum + load.pin_cap_pf; });
   const auto& upstream_master = _timing->masters().front();
   const bool all_terminal = std::ranges::all_of(loads, terminal);
-  const bool prices_source = selection == Selection::kClosure || selection == Selection::kMerge;
+  const bool hard_trunk = !robust && std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; });
+  const bool contraction = selection == Selection::kContraction;
+  const bool depth = selection == Selection::kDepth;
+  const bool upper_partition = !all_terminal && pricesPromotedPartitions();
+  const bool upper_merge
+      = upper_partition || (!usesPromotedReach() && _independent_route && _routing->hasTrackPromotion() && (selection == Selection::kMerge || depth));
+  const bool prices_crossing = !_independent_route && !all_terminal && _routing->hasPinAccessObstructions()
+                               && (selection == Selection::kMerge || selection == Selection::kClosure || depth);
+  const bool prices_source = selection == Selection::kClosure || selection == Selection::kMerge || contraction || depth;
+  // A wide local trunk trades drive strength against routed delay and
+  // the input load passed to the next stage. Closure and leaf choices
+  // continue to use their area and source-route objectives.
+  const bool prices_trunk_delay = needsLongTrunk() && !all_terminal && loads.size() >= 2U
+                                  && (selection == Selection::kLevel || selection == Selection::kPack || selection == Selection::kMerge);
   const bool prices_source_wire = selection == Selection::kClosure && !all_terminal;
   std::optional<DriverChoice> minimum;
-  std::tuple<std::size_t, double, double, double> minimum_key;
+  std::tuple<std::size_t, bool, double, double, double, double> minimum_key;
   PinAccessCache access_cache;
   auto* cached = _routing->hasPinAccessObstructions() && loads.size() > 1U ? &access_cache : nullptr;
   std::optional<double> fully_legal_area;
   for (const auto* entry : _masters_by_area) {
     const auto& master = *entry;
     const auto& cell = master.driver.liberty;
-    if ((minimum && minimum->pin_access_detours == 0U && cell.area_um2 > minimum->master->driver.liberty.area_um2)
-        || (fully_legal_area && cell.area_um2 > *fully_legal_area)) {
+    if (cell.area_um2 > max_area) {
       break;
     }
-    const double cap_limit = robust ? master.safe_cap_pf : master.hard_cap_pf;
+    if (!contraction && !depth && !hard_trunk && !prices_trunk_delay
+        && ((minimum && (upper_merge || minimum->pin_access_detours == 0U) && cell.area_um2 > minimum->master->driver.liberty.area_um2)
+            || (fully_legal_area && cell.area_um2 > *fully_legal_area))) {
+      break;
+    }
+    const double cap_limit = robust ? master.loadLimitPf(all_terminal) : master.hard_cap_pf;
     if (cell.timing_arc.negative_unate != invert || pin_cap > cap_limit) {
       continue;
     }
@@ -907,6 +1130,11 @@ auto DriverPlacement::selectWithLimits(std::span<const ClockLoad> loads, Polarit
       const auto& load = choice->load;
       const double stage_cost = load.arrival_max_ns + upstream_master.slope_ns_per_pf * cell.input_cap_pf;
       choice->score_ns = stage_cost + (load.arrival_max_ns - load.arrival_min_ns);
+      if (upper_partition && (selection == Selection::kLevel || selection == Selection::kPack)) {
+        const double limit = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
+        const double projected = RouteEstimator::projectedDriverLoadPf(choice->route, limit, true, false, true);
+        choice->score_ns += master.slope_ns_per_pf * std::max(0.0, projected - choice->route.timing_load_pf);
+      }
       if (prices_source) {
         const double distance_um = _routing->distance(_source, load.access_geom.point) / _routing->rc().dbu_per_um;
         choice->score_ns += _timing->bufferedDelayPerUm() * distance_um;
@@ -922,7 +1150,15 @@ auto DriverPlacement::selectWithLimits(std::span<const ClockLoad> loads, Polarit
       }
       // Keep explicit closure joins ordered on their real source leg.
       const auto [first, second] = prices_source_wire ? std::pair{wire, choice->score_ns} : std::pair{choice->score_ns, wire};
-      const auto key = std::tuple{choice->pin_access_detours, cell.area_um2, first, second};
+      // A qualified upper merge is already priced on the capacity-aware map.
+      const auto crossing_cost = upper_merge ? 0U : choice->pin_access_detours;
+      const double crossing_um = prices_crossing ? _routing->trunkPinAccessCrossingUm(choice->output, loads)
+                                                       + (prices_source_wire ? _routing->pinAccessCrossingUm(_source, load.access_geom.point) : 0.0)
+                                                 : 0.0;
+      // A hard-slew fallback compares end-to-end delay before area.
+      const auto key = contraction || depth || prices_trunk_delay ? std::tuple{crossing_cost, false, crossing_um, choice->score_ns, cell.area_um2, wire}
+                       : hard_trunk && !choice->safe_output_slew  ? std::tuple{crossing_cost, true, crossing_um, stage_cost, cell.area_um2, wire}
+                                                                  : std::tuple{crossing_cost, false, crossing_um, cell.area_um2, first, second};
       if (!minimum || key < minimum_key) {
         minimum_key = key;
         minimum = std::move(choice);
@@ -943,7 +1179,9 @@ auto DriverPlacement::selectWithLimits(std::span<const ClockLoad> loads, Polarit
     }
     // Legalization can snap a median across a wall. The load locations
     // provide additional local anchors when the usual candidates cross it.
-    if (!all_terminal && minimum && minimum->pin_access_detours != 0U && (selection == Selection::kLevel || selection == Selection::kMerge)) {
+    if (!all_terminal && minimum
+        && ((minimum->pin_access_detours != 0U && (selection == Selection::kLevel || selection == Selection::kPack || selection == Selection::kMerge))
+            || (std::get<2>(minimum_key) > 0.0 && ((selection == Selection::kMerge && anchors.size() > 1U) || depth)))) {
       for (const auto& load : loads) {
         const auto point = load.access_geom.point;
         if (std::ranges::find(anchors, point, &DriverAnchor::point) == anchors.end()) {

@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -41,27 +40,6 @@
 #include "utility/Utility.hh"
 
 namespace icts::clustering {
-namespace {
-
-auto minimumRoutePitch(const ClockWireTechnology* technology) -> double
-{
-  double pitch = std::numeric_limits<double>::infinity();
-  if (technology != nullptr) {
-    const std::array layers{technology->horizontal_layer, technology->vertical_layer};
-    for (const auto layer : layers) {
-      for (const auto& track : technology->layers[layer].tracks) {
-        if (track.pitch_dbu > 0) {
-          pitch = std::min(pitch, static_cast<double>(track.pitch_dbu));
-        }
-      }
-    }
-  }
-  // The obstruction router also supports designs with only a DBU grid.
-  return std::isfinite(pitch) ? pitch : 1.0;
-}
-
-}  // namespace
-
 auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& root_net, std::span<const ClockLoad> loads, const EdgeValues& source_slew_ns,
                                  const std::string& object_name_prefix, const ScopedElectricalLimits& limits, std::string_view clock_name, bool use_slew_target,
                                  ClusterPreparation* cache, std::string* diagnostic) -> std::optional<ClusterSynthInput>
@@ -87,7 +65,8 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
     CTSLOG.info(Loc::current(), "CTS cluster memory: stage=placement_input, rss_mib=", Utility::currentRssMb().value_or(0.0));
   }
   const double cap = config.has_sdc_max_cap() ? config.get_sdc_max_cap_pf() : config.get_max_cap();
-  double slew = config.has_sdc_max_transition() ? config.get_sdc_max_transition_ns() : config.get_max_buf_tran();
+  const double design_limit = config.has_sdc_max_transition() ? config.get_sdc_max_transition_ns() : config.get_max_buf_tran();
+  double slew = design_limit;
   if (use_slew_target) {
     if (const auto clock_tran = config.get_sdc_clock_transition_ns(clock_name); clock_tran.has_value() && std::isfinite(*clock_tran) && *clock_tran > 0.0) {
       slew = std::min(slew, *clock_tran);
@@ -150,11 +129,12 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
         .technology = technology ? std::make_shared<const ClockWireTechnology>(*technology) : nullptr,
         .obstructions = wrapper.queryClockRouteObstructions(layers, width, ClockMacroBypassPolicy::kCapacityAwareUpperBypass),
         .pin_access_obstructions = technology ? wrapper.queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
-        .minimum_route_pitch_dbu = minimumRoutePitch(technology ? &*technology : nullptr),
         .routing = nullptr,
     };
+    physical.statistics_dir = config.get_statistics_dir();
     physical.routing = std::make_shared<const RouteEstimator>(physical.route_rc, physical.obstructions, physical.pin_access_obstructions, physical.occupancy,
                                                               physical.technology);
+    physical.minimum_route_pitch_dbu = physical.routing->minimumRoutePitchDbu();
     facts.physical = std::make_shared<const ClusterPhysicalFacts>(std::move(physical));
     CTSLOG.info(Loc::current(), "CTS cluster memory: stage=cluster_spatial_environment, rss_mib=", Utility::currentRssMb().value_or(0.0));
   }
@@ -180,11 +160,13 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
       .placement = {},
       .shared_placement = placement,
       .prepared_placement = prepared_placement,
+      .occupied_placement = facts.placement.preparedOccupied(wrapper),
       .physical = facts.physical,
       .max_fanout = config.get_max_fanout(),
       .root_ignore_fanout = root_net.get_ignore_loads().size(),
       .max_cap_pf = cap,
       .max_slew_ns = slew,
+      .design_slew_ns = design_limit,
       .target_skew_ns = config.get_skew_bound(),
       .object_name_prefix = object_name_prefix,
       .minimum_route_pitch_dbu = physical.minimum_route_pitch_dbu,
@@ -261,7 +243,7 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
   } else {
     auto& timing = facts.timing[use_slew_target];
     if (!timing) {
-      if (auto model = StageTimingModel::calibrate(*cached_masters, input.route_rc, input.max_cap_pf, input.max_slew_ns)) {
+      if (auto model = StageTimingModel::calibrateTopology(*cached_masters, input.route_rc, input.max_cap_pf, input.max_slew_ns, design_limit)) {
         timing = std::make_shared<const StageTimingModel>(std::move(*model));
       } else {
         for (const auto& driver : *cached_masters) {

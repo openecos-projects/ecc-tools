@@ -76,9 +76,18 @@ struct GroupStats
 
   [[nodiscard]] auto spread() const -> double { return count == 0U ? 0.0 : max_arrival - min_arrival; }
 
-  auto priceDetour(const RouteEstimator& routing) -> void
+  auto priceDetour(const RouteEstimator& routing, bool local_access) -> void
   {
-    detour_dbu = count > 1U ? routing.detourLowerBound(bounds.get_lower_left(), bounds.get_upper_right()) : 0.0;
+    if (count <= 1U) {
+      detour_dbu = 0.0;
+      return;
+    }
+    const auto low = bounds.get_lower_left();
+    const auto high = bounds.get_upper_right();
+    detour_dbu = routing.detourLowerBound(low, high);
+    if (local_access) {
+      detour_dbu = std::max(detour_dbu, routing.pinAccessDetourLowerBound(low, high));
+    }
   }
 
   auto add(const ClockLoad& load) -> void
@@ -108,19 +117,33 @@ struct AssignmentCost
   double cap_per_dbu;
   double delay_per_dbu;
   double safe_cap_pf;
+  double terminal_stack_pf;
   double full_track_cap_per_dbu;
   double hard_cap_pf;
   unsigned max_fanout;
+  bool local_access;
+  bool promoted_trunks;
+  bool promoted_partitions;
+  bool promoted_reach;
 
+  [[nodiscard]] auto load(const GroupStats& group, double hpwl) const -> double
+  {
+    const auto extra = group.count > 0U ? group.count - 1U : 0U;
+    return group.cap_pf + hpwl * cap_per_dbu + (hpwl > 0.0 ? terminal_stack_pf * extra : 0.0);
+  }
   [[nodiscard]] auto feasible(const GroupStats& group, double hpwl) const -> bool
   {
-    return group.count <= max_fanout && group.cap_pf + hpwl * cap_per_dbu <= safe_cap_pf
-           && (!group.has_built || group.cap_pf + hpwl * full_track_cap_per_dbu <= hard_cap_pf);
+    return group.count <= max_fanout && load(group, hpwl) <= safe_cap_pf && (!group.has_built || group.cap_pf + hpwl * full_track_cap_per_dbu <= hard_cap_pf);
   }
 
   [[nodiscard]] auto feasible(const GroupStats& group) const -> bool { return feasible(group, group.hpwl()); }
 
-  [[nodiscard]] auto distance(const Point<int>& center, const ClockLoad& load) const -> double { return routing->distance(center, load.access_geom.point); }
+  [[nodiscard]] auto distance(const Point<int>& center, const ClockLoad& load) const -> double
+  {
+    const auto& point = load.access_geom.point;
+    const auto distance = routing->distance(center, point);
+    return local_access ? std::max(distance, ManhattanDbu(center, point) + routing->pinAccessDetourLowerBound(center, point)) : distance;
+  }
 };
 
 auto summarize(std::span<const ClockLoad> loads, std::span<const std::size_t> members, std::size_t omitted) -> GroupStats
@@ -146,14 +169,18 @@ auto mean(std::span<const ClockLoad> loads, const LoadGroup& members) -> Point<i
   return {static_cast<int>(std::round(x / count)), static_cast<int>(std::round(y / count))};
 }
 
-auto shrunkHpwl(std::span<const ClockLoad> loads, std::span<const std::size_t> region, const Rect<int>& bounds, std::span<const double> pull_budgets_dbu)
-    -> double
+auto shrunkHpwl(std::span<const ClockLoad> loads, std::span<const std::size_t> region, const Rect<int>& bounds, std::span<const double> pull_budgets_dbu,
+                const AssignmentCost& cost) -> double
 {
   const Point<int> target{std::midpoint(bounds.get_min_x(), bounds.get_max_x()), std::midpoint(bounds.get_min_y(), bounds.get_max_y())};
   auto low = bounds.get_upper_right();
   auto high = bounds.get_lower_left();
   for (const auto id : region) {
-    const auto point = PullToward(loads[id].access_geom.point, target, pull_budgets_dbu[id]);
+    const auto& origin = loads[id].access_geom.point;
+    const auto pulled = PullToward(origin, target, pull_budgets_dbu[id]);
+    const auto point = cost.promoted_trunks                                                        ? cost.routing->trunkAccessTarget(origin, pulled)
+                       : !cost.promoted_reach && cost.routing->blocksPinAccessMove(origin, pulled) ? origin
+                                                                                                   : pulled;
     low = {std::min(low.get_x(), point.get_x()), std::min(low.get_y(), point.get_y())};
     high = {std::max(high.get_x(), point.get_x()), std::max(high.get_y(), point.get_y())};
   }
@@ -162,7 +189,7 @@ auto shrunkHpwl(std::span<const ClockLoad> loads, std::span<const std::size_t> r
 
 // Keep a single region when its children can physically shrink its bounding box.
 auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std::size_t count, const AssignmentCost& cost, bool all_terminal,
-          std::span<const double> pull_budgets_dbu) -> std::vector<Cluster>
+          std::span<const double> pull_budgets_dbu, AssignmentSplits* splits) -> std::vector<Cluster>
 {
   std::vector<Cluster> clusters;
   clusters.reserve(count);
@@ -173,14 +200,24 @@ auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std:
     auto stats = summarize(loads, region, loads.size());
     if (groups == 1U
         && (region.size() == 1U || cost.feasible(stats)
-            || (!pull_budgets_dbu.empty() && cost.feasible(stats, shrunkHpwl(loads, region, stats.bounds, pull_budgets_dbu))))) {
-      stats.priceDetour(*cost.routing);
+            || (!pull_budgets_dbu.empty() && cost.feasible(stats, shrunkHpwl(loads, region, stats.bounds, pull_budgets_dbu, cost))))) {
+      stats.priceDetour(*cost.routing, cost.local_access);
       LoadGroup members_to_assign(region.begin(), region.end());
       const auto center = mean(loads, members_to_assign);
       clusters.push_back({std::move(members_to_assign), stats, center});
       continue;
     }
 
+    if (groups == 1U && splits != nullptr) {
+      const auto hpwl = pull_budgets_dbu.empty() ? stats.hpwl() : shrunkHpwl(loads, region, stats.bounds, pull_budgets_dbu, cost);
+      if (stats.count > cost.max_fanout) {
+        ++splits->fanout;
+      } else if (cost.load(stats, hpwl) > cost.safe_cap_pf) {
+        ++splits->cap;
+      } else {
+        ++splits->full_track;
+      }
+    }
     groups = std::max(groups, std::size_t{2U});
     const auto left = groups / 2U;
     // Share the rounding slack across the two sides instead of leaving a
@@ -188,13 +225,14 @@ auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std:
     const auto balanced = (region.size() * left + groups / 2U) / groups;
     const bool along_x
         = static_cast<double>(stats.bounds.get_max_x()) - stats.bounds.get_min_x() >= static_cast<double>(stats.bounds.get_max_y()) - stats.bounds.get_min_y();
-    const bool obstructed = all_terminal && cost.routing->intersectsObstructions(stats.bounds);
+    const bool price_both_axes = all_terminal || cost.promoted_partitions;
+    const bool obstructed = cost.local_access || (price_both_axes && cost.routing->intersectsObstructions(stats.bounds));
     const auto price = [&](std::span<const std::size_t> indices, std::size_t cut) -> std::tuple<double, double, double, double> {
       auto first = summarize(loads, indices.first(cut), loads.size());
       auto second = summarize(loads, indices.subspan(cut), loads.size());
       if (obstructed) {
-        first.priceDetour(*cost.routing);
-        second.priceDetour(*cost.routing);
+        first.priceDetour(*cost.routing, cost.local_access);
+        second.priceDetour(*cost.routing, cost.local_access);
       }
       return std::tuple{std::max(first.detour_dbu, second.detour_dbu), first.detour_dbu + second.detour_dbu, first.hpwl() + second.hpwl(),
                         std::max(first.hpwl(), second.hpwl())};
@@ -205,7 +243,7 @@ auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std:
         return x_axis ? std::tuple{point.get_x(), point.get_y(), member} : std::tuple{point.get_y(), point.get_x(), member};
       };
       const auto fanout = static_cast<std::size_t>(cost.max_fanout);
-      if (!all_terminal || groups != 2U || indices.size() >= 2U * fanout) {
+      if (!price_both_axes || groups != 2U || indices.size() >= 2U * fanout) {
         std::nth_element(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(balanced), indices.end(),
                          [&](auto lhs, auto rhs) -> bool { return key(lhs) < key(rhs); });
         return balanced;
@@ -232,21 +270,21 @@ auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std:
       return balanced;
     };
     auto cut = partition(region, along_x);
-    if (all_terminal) {
+    if (price_both_axes) {
       LoadGroup alternate(region.begin(), region.end());
       const auto alternate_cut = partition(alternate, !along_x);
       if (price(alternate, alternate_cut) < price(region, cut)) {
         std::ranges::copy(alternate, region.begin());
         cut = alternate_cut;
       }
-    } else if (cost.routing->intersectsObstructions(stats.bounds)) {
+    } else if (cost.local_access || cost.routing->intersectsObstructions(stats.bounds)) {
       LoadGroup alternate(region.begin(), region.end());
       partition(alternate, !along_x);
       const auto detours = [&](std::span<const std::size_t> indices) -> std::pair<double, double> {
         auto first = summarize(loads, indices.first(balanced), loads.size());
         auto second = summarize(loads, indices.subspan(balanced), loads.size());
-        first.priceDetour(*cost.routing);
-        second.priceDetour(*cost.routing);
+        first.priceDetour(*cost.routing, cost.local_access);
+        second.priceDetour(*cost.routing, cost.local_access);
         return {std::max(first.detour_dbu, second.detour_dbu), first.detour_dbu + second.detour_dbu};
       };
       if (detours(alternate) < detours(region)) {
@@ -315,8 +353,8 @@ struct Reassignment
     if (!cost.feasible(from) || !cost.feasible(to)) {
       return;
     }
-    from.priceDetour(*cost.routing);
-    to.priceDetour(*cost.routing);
+    from.priceDetour(*cost.routing, cost.local_access);
+    to.priceDetour(*cost.routing, cost.local_access);
     const double hpwl_delta = from.hpwl() + to.hpwl() - old_sender.stats.hpwl() - old_receiver.stats.hpwl();
     const double detour_delta = from.detour_dbu + to.detour_dbu - old_sender.stats.detour_dbu - old_receiver.stats.detour_dbu;
     const double wire_delta = hpwl_delta + detour_delta;
@@ -538,7 +576,8 @@ auto PullToward(const Point<int>& origin, const Point<int>& target, double budge
 }
 
 auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& routing, const MasterTiming& capacity, unsigned max_fanout,
-                      std::size_t minimum_clusters, AssignmentWork& work, std::span<const double> pull_budgets_dbu) -> std::vector<LoadGroup>
+                      std::size_t minimum_clusters, AssignmentWork& work, std::span<const double> pull_budgets_dbu, AssignmentSplits* splits,
+                      bool leaf_adjacent, bool promoted_trunks, bool promoted_partitions, bool promoted_reach) -> std::vector<LoadGroup>
 {
   const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
   if (loads.empty()) {
@@ -549,18 +588,24 @@ auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& ro
   const double delay_per_um = cap_per_um * capacity.slope_ns_per_pf + capacity.intercept_ns / std::max(1.0, capacity.safe_wirelength_um);
   // When the RC model has no wire cap, use one DBU of physical improvement as
   // a tie-break for equal arrival windows.
-  const AssignmentCost cost{&routing,
-                            cap_per_um / rc.dbu_per_um,
-                            std::max(delay_per_um / rc.dbu_per_um, std::numeric_limits<double>::epsilon()),
-                            capacity.safe_cap_pf,
-                            routing.minFullTrackCapPerUm() / rc.dbu_per_um,
-                            capacity.hard_cap_pf,
-                            max_fanout};
+  const bool all_terminal = std::ranges::all_of(loads, terminal);
+  const AssignmentCost cost{
+      &routing,
+      cap_per_um / rc.dbu_per_um,
+      std::max(delay_per_um / rc.dbu_per_um, std::numeric_limits<double>::epsilon()),
+      capacity.loadLimitPf(all_terminal) - (all_terminal ? capacity.accessReservePf(1U) : 0.0),
+      all_terminal ? capacity.terminal_stack_pf : 0.0,
+      routing.minFullTrackCapPerUm() / rc.dbu_per_um,
+      capacity.hard_cap_pf,
+      max_fanout,
+      !promoted_reach && (all_terminal || (leaf_adjacent && !promoted_trunks && !promoted_partitions)) && routing.hasPinAccessObstructions(),
+      !all_terminal && promoted_trunks,
+      !all_terminal && promoted_partitions,
+      promoted_reach};
   LoadGroup order(loads.size());
   std::iota(order.begin(), order.end(), 0U);
   const auto count = std::clamp(std::max(minimum_clusters, (loads.size() + max_fanout - 1U) / max_fanout), std::size_t{1U}, loads.size());
-  const bool all_terminal = std::ranges::all_of(loads, terminal);
-  auto clusters = seed(loads, order, count, cost, all_terminal, pull_budgets_dbu);
+  auto clusters = seed(loads, order, count, cost, all_terminal, pull_budgets_dbu, splits);
   std::vector<std::size_t> owners(loads.size());
   for (std::size_t index = 0U; index < clusters.size(); ++index) {
     for (const auto member : clusters[index].members) {

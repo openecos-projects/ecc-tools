@@ -7,6 +7,7 @@ add_library(
   ClusterSynthesizer.cc
   CostDrivenKMeans.cc
   DriverPlacement.cc
+  RadialTopology.cc
   RootClosure.cc
   TreeMaterializer.cc
 )

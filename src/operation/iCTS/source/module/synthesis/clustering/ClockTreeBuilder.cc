@@ -25,6 +25,7 @@
 #include <exception>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -62,7 +63,7 @@ struct BoundaryTiming
       nodes.emplace(node.id, &node);
     }
     for (const auto& edge : graph->edges) {
-      children[edge.from_node_id].push_back(edge.to_node_id);
+      children[edge.from_node_id].push_back({edge.to_node_id, edge.cell_arc});
       parents[edge.to_node_id].push_back(edge.from_node_id);
     }
   }
@@ -121,13 +122,27 @@ struct BoundaryTiming
   {
     std::array<Window, 4U> events;
     std::size_t endpoints = 0;
+    std::size_t max_depth = 0U;
+    std::size_t generated_depth = 0U;
+    std::size_t buffer_count = 0U;
     bool rebuilt = false;
+  };
+
+  struct Child
+  {
+    FastStaNodeId id;
+    bool cell_arc;
   };
 
   static auto eventIndex(const FastStaClockGraphTimingState& state) -> std::size_t
   {
     return static_cast<std::size_t>(state.analysis == FastStaClockGraphAnalysis::kLate) * 2U
            + static_cast<std::size_t>(state.source_transition == FastStaClockGraphTransition::kFall);
+  }
+
+  static auto localEdge(const FastStaClockGraphTimingState& state) -> std::size_t
+  {
+    return static_cast<std::size_t>(state.local_transition == FastStaClockGraphTransition::kFall);
   }
 
   void publish(const Pin& pin, BoundaryArrivalWindow window)
@@ -159,20 +174,38 @@ struct BoundaryTiming
       load.arrival_min_ns = built->second.min_ns;
       load.arrival_max_ns = built->second.max_ns;
       load.sink_weight = built->second.endpoints;
+      load.downstream_depth = built->second.max_depth;
+      load.downstream_generated_depth = built->second.generated_depth;
+      load.downstream_buffers = built->second.buffer_count;
+      load.late_arrivals = built->second.late;
       return {true, true};
     }
     const auto& next = children.at(boundary->id);
     Window downstream;
     std::size_t endpoints = 0;
+    std::size_t max_depth = 0U;
+    std::size_t generated_depth = 0U;
+    std::size_t buffer_count = 0U;
     bool rebuilt = false;
-    for (const auto child : next) {
+    for (const auto& [child, cell_arc] : next) {
       const auto& summary = summarize(child);
       endpoints += summary.endpoints;
+      if (summary.endpoints != 0U) {
+        max_depth = std::max(max_depth, summary.max_depth + cell_arc);
+        generated_depth = std::max(generated_depth, summary.generated_depth);
+      }
+      buffer_count += summary.buffer_count;
       rebuilt |= summary.rebuilt;
       for (const auto& origin : boundary->timing_states) {
         const auto& event = summary.events[eventIndex(origin)];
         if (std::isfinite(origin.arrival_ns) && std::isfinite(event.max_ns) && event.max_ns >= origin.arrival_ns) {
           downstream.include(std::max(0.0, event.min_ns - origin.arrival_ns), event.max_ns - origin.arrival_ns);
+          if (origin.analysis == FastStaClockGraphAnalysis::kLate) {
+            const auto edge = localEdge(origin);
+            auto& late = load.late_arrivals;
+            late.min_ns[edge] = std::min(late.min_ns[edge], std::max(0.0, event.min_ns - origin.arrival_ns));
+            late.max_ns[edge] = std::max(late.max_ns[edge], event.max_ns - origin.arrival_ns);
+          }
         }
       }
     }
@@ -182,6 +215,9 @@ struct BoundaryTiming
     load.arrival_min_ns = downstream.min_ns;
     load.arrival_max_ns = downstream.max_ns;
     load.sink_weight = endpoints;
+    load.downstream_depth = max_depth;
+    load.downstream_generated_depth = generated_depth;
+    load.downstream_buffers = buffer_count;
     return {true, rebuilt};
   }
 
@@ -199,7 +235,7 @@ struct BoundaryTiming
       const auto next = children.find(id);
       if (!expanded && built == built_windows.end() && next != children.end()) {
         pending.emplace_back(id, true);
-        for (const auto child : next->second) {
+        for (const auto& [child, cell_arc] : next->second) {
           pending.emplace_back(child, false);
         }
         continue;
@@ -208,9 +244,16 @@ struct BoundaryTiming
       if (built != built_windows.end()) {
         result.rebuilt = true;
         result.endpoints = built->second.endpoints;
+        result.max_depth = built->second.max_depth;
+        result.generated_depth = built->second.generated_depth;
+        result.buffer_count = built->second.buffer_count;
         for (const auto& state : node.timing_states) {
           if (std::isfinite(state.arrival_ns)) {
-            result.events[eventIndex(state)].include(state.arrival_ns + built->second.min_ns, state.arrival_ns + built->second.max_ns);
+            const auto& window = built->second;
+            const auto edge = localEdge(state);
+            const bool late = state.analysis == FastStaClockGraphAnalysis::kLate;
+            result.events[eventIndex(state)].include(state.arrival_ns + (late ? window.late.min_ns[edge] : window.min_ns),
+                                                     state.arrival_ns + (late ? window.late.max_ns[edge] : window.max_ns));
           }
         }
         continue;
@@ -224,9 +267,14 @@ struct BoundaryTiming
         }
       }
       if (next != children.end()) {
-        for (const auto child : next->second) {
+        for (const auto& [child, cell_arc] : next->second) {
           const auto& downstream = summaries.at(child);
           result.endpoints += downstream.endpoints;
+          if (downstream.endpoints != 0U) {
+            result.max_depth = std::max(result.max_depth, downstream.max_depth + cell_arc);
+            result.generated_depth = std::max(result.generated_depth, downstream.generated_depth);
+          }
+          result.buffer_count += downstream.buffer_count;
           result.rebuilt |= downstream.rebuilt;
           for (std::size_t event = 0; event < result.events.size(); ++event) {
             result.events[event].include(downstream.events[event].min_ns, downstream.events[event].max_ns);
@@ -239,7 +287,7 @@ struct BoundaryTiming
 
   std::unordered_map<std::string_view, const FastStaClockGraphNode*> pins;
   std::unordered_map<FastStaNodeId, const FastStaClockGraphNode*> nodes;
-  std::unordered_map<FastStaNodeId, std::vector<FastStaNodeId>> children;
+  std::unordered_map<FastStaNodeId, std::vector<Child>> children;
   std::unordered_map<FastStaNodeId, std::vector<FastStaNodeId>> parents;
   std::unordered_map<FastStaNodeId, BoundaryArrivalWindow> built_windows;
   std::unordered_map<FastStaNodeId, Summary> summaries;
@@ -256,13 +304,190 @@ auto failure(std::string reason) -> ClockBuildResult
 
 struct ClockTreeBuilder::TimingSnapshot
 {
-  TimingSnapshot(const FastSTA& sta, FastStaContextId id) : authority(&sta), context_id(id), graph(sta.collectClockGraph(id)), boundary(graph) {}
+  TimingSnapshot(const FastSTA& sta, FastStaContextId id, const FastStaClockPathLimits* paths)
+      : authority(&sta), context_id(id), graph(sta.collectClockGraph(id)), boundary(graph)
+  {
+    if (paths) {
+      indexPaths(*paths);
+    }
+  }
 
   const FastSTA* authority;
   FastStaContextId context_id;
 
   const std::optional<FastStaClockGraph> graph;
   BoundaryTiming boundary;
+
+  // The logic graph can be deferred. Resolve directed checks lazily once
+  // per input clock, only if a retained boundary could need alignment.
+  auto timedEarlyLoads(std::span<const ClockLoad> loads, std::size_t late) -> std::vector<bool>
+  {
+    std::vector<bool> eligible(loads.size());
+    const auto resolve = [&](const ClockLoad& load) { return load.pin ? boundary.at(Design::getPinFullName(load.pin)) : nullptr; };
+    const auto* reference = resolve(loads[late]);
+    if (!reference) {
+      return eligible;
+    }
+    // Use the original fanout for both sides, including branches already rebuilt.
+    const auto& original = std::as_const(boundary);
+    using Pins = std::vector<const FastStaClockGraphNode*>;
+    const auto descendants = [&](Pins pins) {
+      std::vector<bool> seen(graph->nodes.size());
+      for (const auto* node : pins) {
+        seen[node->id] = true;
+      }
+      for (std::size_t i = 0; i < pins.size(); ++i) {
+        if (const auto found = original.children.find(pins[i]->id); found != original.children.end()) {
+          for (const auto& edge : found->second) {
+            if (!seen[edge.id]) {
+              seen[edge.id] = true;
+              pins.push_back(&graph->nodes[edge.id]);
+            }
+          }
+        }
+      }
+      return pins;
+    };
+    const auto references = descendants({reference});
+    std::unique_lock lock(index_mutex);
+    if (!indexed) {
+      Pins candidates;
+      for (std::size_t i = 0; i < loads.size(); ++i) {
+        if (const auto* pin = resolve(loads[i]); i != late && pin) {
+          candidates.push_back(pin);
+        }
+      }
+      if (candidates.empty()) {
+        return eligible;
+      }
+      const auto paths = authority->collectClockPathLimits(context_id, references, descendants(std::move(candidates)));
+      if (!paths) {
+        // A disconnected boundary says nothing about other boundaries of the clock.
+        return eligible;
+      }
+      indexPaths(*paths);
+    }
+    lock.unlock();
+    std::unordered_set<FastStaNodeId> early;
+    // A gate-enable check is timed at the boundary input itself. Its
+    // capture edge does not traverse the rebuilt subtree. Keep that
+    // check in the timing index, but never use it to justify padding
+    // a direct sink to the arrival of a downstream endpoint.
+    for (const auto* node : references) {
+      if (node == reference && loads[late].kind == LoadKind::kExistingClockBranch && original.children.contains(node->id))
+        continue;
+      for (const auto& pair : std::ranges::equal_range(paths_by_late, node->id, {}, &Path::first)) {
+        early.insert(pair.second);
+      }
+    }
+    std::vector<FastStaNodeId> pending(early.begin(), early.end());
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+      if (const auto found = original.parents.find(pending[i]); found != original.parents.end()) {
+        for (const auto parent : found->second) {
+          if (early.insert(parent).second) {
+            pending.push_back(parent);
+          }
+        }
+      }
+    }
+    for (std::size_t id = 0; id < loads.size(); ++id) {
+      if (const auto* node = resolve(loads[id]); id != late && node != nullptr) {
+        eligible[id] = early.contains(node->id);
+      }
+    }
+    return eligible;
+  }
+
+ private:
+  // Keep the evidence for direct sinks separate from a boundary's
+  // aggregate eligibility. A finite check in one direction does not
+  // justify padding every sibling on the root net.
+  auto reportRootChecks(const FastStaClockPathLimits& paths, const std::vector<FastStaNodeId>& pins) const -> void
+  {
+    if (!graph)
+      return;
+    std::vector<FastStaNodeId> direct;
+    std::vector<FastStaNodeId> downstream;
+    for (const auto root : graph->root_node_ids) {
+      if (const auto found = boundary.children.find(root); found != boundary.children.end()) {
+        for (const auto [id, cell] : found->second) {
+          if (cell || graph->nodes[id].inactive)
+            continue;
+          if (boundary.children.contains(id))
+            downstream.push_back(id);
+          else if (graph->nodes[id].sink)
+            direct.push_back(id);
+        }
+      }
+    }
+    if (direct.empty() || downstream.empty())
+      return;
+    const std::unordered_set<FastStaNodeId> entries(downstream.begin(), downstream.end());
+    std::vector<bool> behind(graph->nodes.size());
+    for (std::size_t i = 0; i < downstream.size(); ++i) {
+      if (const auto found = boundary.children.find(downstream[i]); found != boundary.children.end()) {
+        for (const auto& child : found->second) {
+          if (!behind[child.id] && !graph->nodes[child.id].inactive) {
+            behind[child.id] = true;
+            downstream.push_back(child.id);
+          }
+        }
+      }
+    }
+    std::vector<bool> on_root(graph->nodes.size());
+    for (auto id : direct)
+      on_root[id] = true;
+    std::unordered_set<FastStaNodeId> early;
+    std::unordered_set<FastStaNodeId> late;
+    std::unordered_set<FastStaNodeId> boundary_checks;
+    for (const auto& check : paths.checks) {
+      const auto from = pins.at(check.late_pin);
+      const auto to = pins.at(check.early_pin);
+      if (from == kInvalidFastStaNodeId || to == kInvalidFastStaNodeId || !std::isfinite(check.slack_at_zero_skew_ns))
+        continue;
+      if ((on_root[to] && entries.contains(from)) || (on_root[from] && entries.contains(to))) {
+        const auto sink = on_root[to] ? to : from;
+        if (boundary_checks.insert(sink).second && boundary_checks.size() == 1U) {
+          CTSLOG.info(Loc::current(), "Root input check: clock=", graph->clock_name, ", late=", graph->nodes[from].name, ", early=", graph->nodes[to].name,
+                      ", kind=", check.kind == FastStaTimingCheckKind::kSetup ? "setup" : "hold", ", zero_skew_ns=", check.slack_at_zero_skew_ns);
+        }
+      }
+      if ((on_root[to] && behind[from] && early.insert(to).second) || (on_root[from] && behind[to] && late.insert(from).second)) {
+        if ((on_root[to] && early.size() > 1U) || (on_root[from] && late.size() > 1U))
+          continue;
+        CTSLOG.info(Loc::current(), "Root boundary witness: clock=", graph->clock_name, ", late=", graph->nodes[from].name, ", early=", graph->nodes[to].name,
+                    ", kind=", check.kind == FastStaTimingCheckKind::kSetup ? "setup" : "hold", ", zero_skew_ns=", check.slack_at_zero_skew_ns);
+      }
+    }
+    CTSLOG.info(Loc::current(), "Root boundary checks: clock=", graph->clock_name, ", direct=", direct.size(), ", checked_at_input=", boundary_checks.size(),
+                ", timed_early=", early.size(), ", timed_late=", late.size());
+  }
+
+  auto indexPaths(const FastStaClockPathLimits& paths) -> void
+  {
+    std::vector<FastStaNodeId> pins;
+    pins.reserve(paths.pins.size());
+    for (const auto& pin : paths.pins) {
+      const auto* endpoint = boundary.at(pin);
+      pins.push_back(endpoint && !endpoint->inactive ? endpoint->id : kInvalidFastStaNodeId);
+    }
+    reportRootChecks(paths, pins);
+    for (const auto& check : paths.checks) {
+      const auto from = pins.at(check.late_pin);
+      const auto to = pins.at(check.early_pin);
+      if (from != kInvalidFastStaNodeId && to != kInvalidFastStaNodeId && from != to && std::isfinite(check.slack_at_zero_skew_ns)) {
+        paths_by_late.emplace_back(from, to);
+      }
+    }
+    std::ranges::sort(paths_by_late);
+    paths_by_late.erase(std::unique(paths_by_late.begin(), paths_by_late.end()), paths_by_late.end());
+    indexed = true;
+  }
+
+  using Path = std::pair<FastStaNodeId, FastStaNodeId>;
+  std::mutex index_mutex;
+  bool indexed = false;
+  std::vector<Path> paths_by_late;
 };
 
 auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBuildResult
@@ -279,7 +504,7 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
   std::unique_lock preparation_lock(*_preparation_lock);
   if (request.timing_context
       && (_timing_snapshot == nullptr || _timing_snapshot->context_id != *request.timing_context || _timing_snapshot->authority != request.fast_sta)) {
-    _timing_snapshot = std::make_shared<TimingSnapshot>(*request.fast_sta, *request.timing_context);
+    _timing_snapshot = std::make_shared<TimingSnapshot>(*request.fast_sta, *request.timing_context, _paths);
   }
   BoundaryTiming empty_boundary(std::nullopt);
   auto& boundary = !request.timing_context ? empty_boundary : _timing_snapshot->boundary;
@@ -408,6 +633,22 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
     input->concise = request.concise;
     input->defer_connections = request.defer_connections;
     input->report_failure = !use_slew_target;
+    input->source.preserved_cell = source_arc != nullptr;
+    const auto* clock_source = request.timing_owner->get_clock_source_net();
+    input->align_boundary_latency = input->source.preserved_cell || request.root_net == clock_source;
+    if (input->align_boundary_latency && request.timing_context && _timing_snapshot) {
+      input->timed_early_loads
+          = [snapshot = _timing_snapshot](std::span<const ClockLoad> loads, std::size_t late) { return snapshot->timedEarlyLoads(loads, late); };
+    }
+    if (source_arc != nullptr && source_arc->input_pin != nullptr) {
+      const auto* upstream = source_arc->input_pin->get_net();
+      input->source.feeds_parent_region = upstream != nullptr && upstream != clock_source && request.timing_owner->containsNet(upstream);
+      if (input->source.feeds_parent_region && upstream->get_driver() != nullptr) {
+        if (const auto* enclosing = boundary.at(Design::getPinFullName(upstream->get_driver())); enclosing != nullptr) {
+          input->source.enclosing_generated_depth = boundary.summarize(enclosing->id).generated_depth;
+        }
+      }
+    }
     const auto set_source_slews = [&](const Pin& slew_pin) -> void {
       input->source.slew_ns = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kLate);
       auto early_slew = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kEarly);
@@ -521,18 +762,33 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
     }
   };
   if (result.summary.success) {
-    publish(*arrival_reference, {metrics.arrival_min_ns, metrics.arrival_max_ns, metrics.terminal_count});
+    std::size_t buffer_count = result.output.inserted_insts.size();
+    for (const auto& load : loads) {
+      buffer_count += load.downstream_buffers;
+    }
+    const EdgeArrivalWindow late{metrics.edge_arrival_min_ns, metrics.edge_arrival_max_ns};
+    const auto reference_depth = metrics.max_path_depth + static_cast<std::size_t>(arrival_reference != source);
+    publish(*arrival_reference,
+            {metrics.arrival_min_ns, metrics.arrival_max_ns, metrics.terminal_count, reference_depth, buffer_count, late, metrics.max_generated_depth});
     if (arrival_reference != source) {
       const double post_min = std::max(0.0, metrics.arrival_min_ns - metrics.source_cell_delay_min_ns);
       const double post_max = std::max(post_min, metrics.arrival_max_ns - metrics.source_cell_delay_max_ns);
-      publish(*source, {post_min, post_max, metrics.terminal_count});
+      EdgeArrivalWindow post;
+      for (std::size_t edge = 0U; edge < post.min_ns.size(); ++edge) {
+        const auto upstream = edge ^ static_cast<std::size_t>(metrics.source_inverts);
+        const auto arc_delay = metrics.source_cell_late_delay_ns[edge];
+        post.min_ns[edge] = std::max(0.0, late.min_ns[upstream] - arc_delay);
+        post.max_ns[edge] = std::max(post.min_ns[edge], late.max_ns[upstream] - arc_delay);
+      }
+      publish(*source, {post_min, post_max, metrics.terminal_count, metrics.max_path_depth, buffer_count, post, metrics.max_generated_depth});
     }
   }
   CTSLOG.info(Loc::current(), "Unified clock clustering: clock=", request.timing_owner->get_clock_name(), ", root=", Design::getPinFullName(source),
               ", loads=", loads.size(), ", endpoints=", metrics.terminal_count, ", rebuilt_boundary_loads=", rebuilt_boundary_loads,
               ", downstream_window_max_ns=", downstream_window_max_ns, ", buffers=", result.output.inserted_insts.size(),
-              ", checked_nets=", metrics.checked_net_count, ", preparation_cpu_s=", preparation_cpu_s, ", clustering_cpu_s=", build_monitor.getCPUSeconds(),
-              ", clustering_wall_s=", build_monitor.getElapsedSeconds(), ", success=", result.summary.success);
+              ", delay_stages=", metrics.boundary_delay_stages, ", checked_nets=", metrics.checked_net_count, ", preparation_cpu_s=", preparation_cpu_s,
+              ", clustering_cpu_s=", build_monitor.getCPUSeconds(), ", clustering_wall_s=", build_monitor.getElapsedSeconds(),
+              ", success=", result.summary.success);
   return result;
 }
 
