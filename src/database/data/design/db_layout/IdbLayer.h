@@ -839,7 +839,7 @@ class IdbLayerCutSpacing
  private:
   int32_t _spacing;
   std::optional<AdjacentCuts> _adjacnet_cuts;
-  bool _has_same_net;
+  bool _has_same_net = false;
 };
 
 class IdbLayerCut : public IdbLayer

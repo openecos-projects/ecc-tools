@@ -441,6 +441,10 @@ std::vector<idb::IdbLayerCut*> resolvePGViaCutLayers(const PGSegment& pg_segment
   return cuts;
 }
 
+// Cut pitch of a generated array before any ADJACENTCUTS rule applies. All cuts
+// of one array are on the same net, so a SAMENET spacing replaces the plain
+// SPACING; ADJACENTCUTS spacings only bind dense arrays (resolveArrayCutPitch).
+// VIARULE GENERATE SPACING is a centre-to-centre pitch.
 std::pair<int32_t, int32_t> resolveCutPitch(idb::IdbLayerCut* idb_cut_layer, idb::IdbViaRuleGenerate* idb_via_rule)
 {
   if (idb_via_rule == nullptr || idb_via_rule->get_cut_rect() == nullptr) {
@@ -448,13 +452,87 @@ std::pair<int32_t, int32_t> resolveCutPitch(idb::IdbLayerCut* idb_cut_layer, idb
   }
   const int32_t cut_size_x = idb_via_rule->get_cut_rect()->get_width();
   const int32_t cut_size_y = idb_via_rule->get_cut_rect()->get_height();
+  int32_t plain_spacing = -1;
+  int32_t same_net_spacing = -1;
+  for (idb::IdbLayerCutSpacing* rule : idb_cut_layer->get_spacings()) {
+    if (rule == nullptr || rule->get_adjacent_cuts().has_value()) {
+      continue;
+    }
+    int32_t& spacing = rule->get_has_same_net() ? same_net_spacing : plain_spacing;
+    spacing = std::max(spacing, rule->get_spacing());
+  }
+  const int32_t cut_spacing = same_net_spacing >= 0 ? same_net_spacing : plain_spacing;
   int32_t cut_pitch_x = idb_via_rule->get_spacing_x();
   int32_t cut_pitch_y = idb_via_rule->get_spacing_y();
-  const std::vector<idb::IdbLayerCutSpacing*> idb_cut_spacing_list = idb_cut_layer->get_spacings();
-  if (!idb_cut_spacing_list.empty()) {
-    const int32_t cut_spacing = idb_cut_spacing_list.front()->get_spacing();
+  if (cut_spacing >= 0) {
     cut_pitch_x = std::max(cut_pitch_x, cut_size_x + cut_spacing);
     cut_pitch_y = std::max(cut_pitch_y, cut_size_y + cut_spacing);
+  }
+  return {cut_pitch_x, cut_pitch_y};
+}
+
+// True when a cut of a row_num x col_num array at this pitch breaks the rule:
+// it has at least adjacent_cuts cuts closer than cut_within, and one of them is
+// closer than the rule spacing. Distances are edge to edge, as in iDRC.
+bool violatesAdjacentCuts(const idb::IdbLayerCutSpacing& rule, int32_t row_num, int32_t col_num, int32_t cut_size_x, int32_t cut_size_y, int32_t cut_pitch_x,
+                          int32_t cut_pitch_y)
+{
+  const auto adjacent = rule.get_adjacent_cuts();
+  if (!adjacent.has_value() || row_num <= 0 || col_num <= 0 || cut_pitch_x <= 0 || cut_pitch_y <= 0) {
+    return false;
+  }
+  const int64_t within = adjacent->get_cut_within();
+  const int64_t spacing = rule.get_spacing();
+  auto gap
+      = [](int32_t steps, int32_t pitch, int32_t size) -> int64_t { return steps == 0 ? 0 : std::max<int64_t>(0, static_cast<int64_t>(steps) * pitch - size); };
+  const int32_t reach_x = std::min(col_num - 1, static_cast<int32_t>(within / cut_pitch_x) + 1);
+  const int32_t reach_y = std::min(row_num - 1, static_cast<int32_t>(within / cut_pitch_y) + 1);
+  // The centre cut of the array has the most neighbours; others have a subset.
+  const int32_t row = row_num / 2;
+  const int32_t col = col_num / 2;
+  int32_t count = 0;
+  bool too_close = false;
+  for (int32_t dr = -reach_y; dr <= reach_y; ++dr) {
+    for (int32_t dc = -reach_x; dc <= reach_x; ++dc) {
+      if ((dr == 0 && dc == 0) || row + dr < 0 || row + dr >= row_num || col + dc < 0 || col + dc >= col_num) {
+        continue;
+      }
+      const int64_t dx = gap(std::abs(dc), cut_pitch_x, cut_size_x);
+      const int64_t dy = gap(std::abs(dr), cut_pitch_y, cut_size_y);
+      const int64_t distance_sq = dx * dx + dy * dy;
+      if (distance_sq < within * within) {
+        ++count;
+        too_close = too_close || distance_sq < spacing * spacing;
+      }
+    }
+  }
+  return count >= adjacent->get_adjacent_cuts() && too_close;
+}
+
+// Widens the pitch until no ADJACENTCUTS rule of the layer binds the array that
+// fits the via footprint. fit_array returns the {row_num, col_num} for a pitch.
+template <typename FitArray>
+std::pair<int32_t, int32_t> resolveArrayCutPitch(idb::IdbLayerCut* idb_cut_layer, idb::IdbViaRuleGenerate* idb_via_rule, FitArray fit_array)
+{
+  auto [cut_pitch_x, cut_pitch_y] = resolveCutPitch(idb_cut_layer, idb_via_rule);
+  if (cut_pitch_x <= 0 || cut_pitch_y <= 0) {
+    return {cut_pitch_x, cut_pitch_y};
+  }
+  const int32_t cut_size_x = idb_via_rule->get_cut_rect()->get_width();
+  const int32_t cut_size_y = idb_via_rule->get_cut_rect()->get_height();
+  // Each pass can only widen the pitch, so this ends after at most one pass per rule.
+  for (bool changed = true; changed;) {
+    changed = false;
+    const auto [row_num, col_num] = fit_array(cut_pitch_x, cut_pitch_y);
+    for (idb::IdbLayerCutSpacing* rule : idb_cut_layer->get_spacings()) {
+      if (rule == nullptr || !violatesAdjacentCuts(*rule, row_num, col_num, cut_size_x, cut_size_y, cut_pitch_x, cut_pitch_y)) {
+        continue;
+      }
+      cut_pitch_x = std::max(cut_pitch_x, cut_size_x + rule->get_spacing());
+      cut_pitch_y = std::max(cut_pitch_y, cut_size_y + rule->get_spacing());
+      changed = true;
+      break;
+    }
   }
   return {cut_pitch_x, cut_pitch_y};
 }
@@ -501,9 +579,8 @@ std::vector<InstancePinShape> FPInterface::getPGViaShapes(PGSegment& pg_segment)
       if (geometry.cut_row_num == 0 || geometry.cut_col_num == 0) {
         return {};
       }
-      const auto [cut_pitch_x, cut_pitch_y] = resolveCutPitch(cut, rule);
-      const int32_t cut_width = rule->get_cut_rect()->get_width() + (geometry.cut_col_num - 1) * cut_pitch_x;
-      const int32_t cut_height = rule->get_cut_rect()->get_height() + (geometry.cut_row_num - 1) * cut_pitch_y;
+      const int32_t cut_width = rule->get_cut_rect()->get_width() + (geometry.cut_col_num - 1) * geometry.cut_pitch_x;
+      const int32_t cut_height = rule->get_cut_rect()->get_height() + (geometry.cut_row_num - 1) * geometry.cut_pitch_y;
       const int32_t cut_ll_x = -cut_width / 2;
       const int32_t cut_ll_y = -cut_height / 2;
       const int32_t cut_ur_x = cut_ll_x + cut_width;
@@ -769,9 +846,8 @@ idb::IdbVia* FPInterface::buildIDBVia(std::string via_name, idb::IdbLayerCut* id
 
   int32_t cut_size_x = idb_via_rule->get_cut_rect()->get_width();
   int32_t cut_size_y = idb_via_rule->get_cut_rect()->get_height();
-  auto [cut_spacing_x, cut_spacing_y] = resolveCutPitch(idb_cut_layer, idb_via_rule);
-  cut_spacing_x -= cut_size_x;
-  cut_spacing_y -= cut_size_y;
+  int32_t cut_spacing_x = geometry.cut_pitch_x - cut_size_x;
+  int32_t cut_spacing_y = geometry.cut_pitch_y - cut_size_y;
 
   int32_t cut_width = cut_col_num * cut_size_x + (cut_col_num - 1) * cut_spacing_x;
   int32_t cut_height = cut_row_num * cut_size_y + (cut_row_num - 1) * cut_spacing_y;
@@ -828,8 +904,6 @@ PGViaGeometry FPInterface::getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PG
   if (cut_size_x <= 0 || cut_size_y <= 0 || idb_via_rule->get_spacing_x() <= 0 || idb_via_rule->get_spacing_y() <= 0) {
     return result;
   }
-  auto [cut_pitch_x, cut_pitch_y] = resolveCutPitch(idb_cut_layer, idb_via_rule);
-
   int32_t bottom_overhang_1 = std::max(idb_via_rule->get_enclosure_bottom()->get_overhang_1(), 0);
   int32_t bottom_overhang_2 = std::max(idb_via_rule->get_enclosure_bottom()->get_overhang_2(), 0);
   int32_t top_overhang_1 = std::max(idb_via_rule->get_enclosure_top()->get_overhang_1(), 0);
@@ -848,8 +922,11 @@ PGViaGeometry FPInterface::getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PG
       if (pg_segment.get_via_width() < min_width || pg_segment.get_via_height() < min_height) {
         continue;
       }
-      int32_t candidate_row_num = 1 + (pg_segment.get_via_height() - min_height) / cut_pitch_y;
-      int32_t candidate_col_num = 1 + (pg_segment.get_via_width() - min_width) / cut_pitch_x;
+      auto fit_array = [&](int32_t pitch_x, int32_t pitch_y) {
+        return std::make_pair(1 + (pg_segment.get_via_height() - min_height) / pitch_y, 1 + (pg_segment.get_via_width() - min_width) / pitch_x);
+      };
+      const auto [cut_pitch_x, cut_pitch_y] = resolveArrayCutPitch(idb_cut_layer, idb_via_rule, fit_array);
+      const auto [candidate_row_num, candidate_col_num] = fit_array(cut_pitch_x, cut_pitch_y);
       int32_t cut_width = cut_size_x + (candidate_col_num - 1) * cut_pitch_x;
       int32_t cut_height = cut_size_y + (candidate_row_num - 1) * cut_pitch_y;
       int32_t candidate_bottom_x = bottom_enclosure_x;
@@ -869,6 +946,8 @@ PGViaGeometry FPInterface::getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PG
         result.bottom_enclosure_y = candidate_bottom_y;
         result.top_enclosure_x = candidate_top_x;
         result.top_enclosure_y = candidate_top_y;
+        result.cut_pitch_x = cut_pitch_x;
+        result.cut_pitch_y = cut_pitch_y;
       }
     }
   }
