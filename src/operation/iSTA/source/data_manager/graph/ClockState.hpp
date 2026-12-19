@@ -8,24 +8,25 @@
 
 #include "common/AnalysisType.hpp"
 #include "common/TransType.hpp"
+#include "common/TimingValues.hpp"
 
 namespace ista {
 // One clock at one graph point. Effective values drive timing analysis;
 // physical values retain the calculated waveform and insertion trace.
 struct ClockWaveform
 {
-  std::map<AnalysisType, std::map<TransType, double>> arrival_map;
-  std::map<AnalysisType, std::map<TransType, double>> slew_map;
-  std::map<AnalysisType, std::map<TransType, double>> physical_arrival_map;
-  std::map<AnalysisType, std::map<TransType, double>> physical_slew_map;
-  std::map<AnalysisType, std::map<TransType, std::string>> predecessor_map;
-  std::map<AnalysisType, std::map<TransType, double>> predecessor_arc_delay_map;
-  std::map<AnalysisType, std::map<TransType, TransType>> predecessor_trans_type_map;
-  std::map<AnalysisType, std::map<TransType, std::string>> physical_predecessor_map;
-  std::map<AnalysisType, std::map<TransType, int32_t>> predecessor_vertex_map;
-  std::map<AnalysisType, std::map<TransType, TransType>> predecessor_source_map;
-  std::map<AnalysisType, std::map<TransType, double>> physical_predecessor_arc_delay_map;
-  std::map<AnalysisType, std::map<TransType, TransType>> physical_predecessor_trans_type_map;
+  EnumTable<double, AnalysisType, TransType> arrival_map;
+  EnumTable<double, AnalysisType, TransType> slew_map;
+  EnumTable<double, AnalysisType, TransType> physical_arrival_map;
+  EnumTable<double, AnalysisType, TransType> physical_slew_map;
+  SparseEnumTable<std::string, AnalysisType, TransType> predecessor_map;
+  EnumTable<double, AnalysisType, TransType> predecessor_arc_delay_map;
+  EnumTable<TransType, AnalysisType, TransType> predecessor_trans_type_map;
+  SparseEnumTable<std::string, AnalysisType, TransType> physical_predecessor_map;
+  EnumTable<int32_t, AnalysisType, TransType> predecessor_vertex_map;
+  EnumTable<TransType, AnalysisType, TransType> predecessor_source_map;
+  EnumTable<double, AnalysisType, TransType> physical_predecessor_arc_delay_map;
+  EnumTable<TransType, AnalysisType, TransType> physical_predecessor_trans_type_map;
   std::optional<double> arrival(AnalysisType analysis, TransType transition) const { return findValue(arrival_map, analysis, transition); }
   std::optional<double> slew(AnalysisType analysis, TransType transition) const { return findValue(slew_map, analysis, transition); }
 
@@ -58,7 +59,7 @@ struct ClockWaveform
   }
 
  private:
-  static std::optional<double> findValue(const std::map<AnalysisType, std::map<TransType, double>>& values, AnalysisType analysis, TransType transition)
+  static std::optional<double> findValue(const EnumTable<double, AnalysisType, TransType>& values, AnalysisType analysis, TransType transition)
   {
     const auto mode = values.find(analysis);
     if (mode == values.end())
@@ -78,7 +79,7 @@ struct ClockState : ClockWaveform
   // numeric clock propagation has run.  It is consumed only by queries that
   // need legal source-edge identity, never as a numeric arrival/slew value.
   bool is_structural = false;
-  std::map<TransType, ClockWaveform> waveforms;
+  SparseEnumTable<ClockWaveform, TransType> waveforms;
 
   const ClockWaveform* waveform(std::optional<TransType> source = std::nullopt) const
   {

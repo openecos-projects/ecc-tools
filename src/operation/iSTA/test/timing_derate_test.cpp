@@ -29,22 +29,22 @@ static void reconvergentCandidates(bool variation)
   auto& graph = db.graph();
   for (const auto& name : {std::string("a:CK"), std::string("b:CK"), std::string("end")}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_load_vertex_idx(graph.vertices().size());
-    pin.set_instance_name(name.substr(0, 1));
+    pin.set_instance_name(db.strings(), name.substr(0, 1));
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(graph.vertices().size() - 1);
     if (name == "end")
       continue;
-    auto& instance = db.network().instances()[pin.get_instance_name()];
+    auto& instance = db.network().instances()[pin.get_instance_name(db.strings())];
     instance.set_is_sequential(true);
     instance.set_clock_pin_name(name);
     instance.set_output_pin_name(name.substr(0, 1) + ":Q");
     point.set_is_clock_point(true);
-    point.setLaunchClock("clk");
+    point.setLaunchClock(db.strings(), "clk");
     auto& state = point.get_clock_state("clk");
     for (auto edge : {TransType::kRise, TransType::kFall}) {
       state.waveforms[edge].arrival_map[AnalysisType::kMin][edge] = name == "a:CK" ? 1. : 1.2;
@@ -54,8 +54,8 @@ static void reconvergentCandidates(bool variation)
     state.summarize();
     Arc arc;
     arc.set_type(ArcType::kCell);
-    arc.set_source_pin(name);
-    arc.set_sink_pin("end");
+    arc.set_source_pin(db.strings(), name);
+    arc.set_sink_pin(db.strings(), "end");
     for (auto mode : {AnalysisType::kMax, AnalysisType::kMin})
       for (auto edge : {TransType::kRise, TransType::kFall})
         arc.get_input_output_delay_map()[mode][edge][edge] = 0.;
@@ -93,12 +93,12 @@ static void dominatedLaunch(double downstream = 0., bool opposite_capture = fals
   std::vector<std::string> starts{"a:CK", "b:CK", "c:CK"};
   for (const auto& name : {std::string("a:CK"), std::string("b:CK"), std::string("c:CK"), std::string("end")}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_load_vertex_idx(graph.vertices().size());
-    pin.set_instance_name(name.substr(0, 1));
+    pin.set_instance_name(db.strings(), name.substr(0, 1));
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(graph.vertices().size() - 1);
     if (name == "end") {
@@ -106,12 +106,12 @@ static void dominatedLaunch(double downstream = 0., bool opposite_capture = fals
       pin.set_direction(PinDirection::kOutput);
       continue;
     }
-    auto& instance = db.network().instances()[pin.get_instance_name()];
+    auto& instance = db.network().instances()[pin.get_instance_name(db.strings())];
     instance.set_is_sequential(true);
     instance.set_clock_pin_name(name);
     instance.set_output_pin_name(name.substr(0, 1) + ":Q");
     point.set_is_clock_point(true);
-    point.setLaunchClock("clk");
+    point.setLaunchClock(db.strings(), "clk");
     auto& state = point.get_clock_state("clk");
     for (auto edge : {TransType::kRise, TransType::kFall}) {
       state.waveforms[edge].arrival_map[AnalysisType::kMin][edge] = name == "a:CK" ? 1. : name == "b:CK" ? 1.2 : 0.;
@@ -120,8 +120,8 @@ static void dominatedLaunch(double downstream = 0., bool opposite_capture = fals
     state.summarize();
     Arc arc;
     arc.set_type(ArcType::kCell);
-    arc.set_source_pin(name);
-    arc.set_sink_pin("end");
+    arc.set_source_pin(db.strings(), name);
+    arc.set_sink_pin(db.strings(), "end");
     arc.set_source_vertex_idx(graph.vertices().size() - 1);
     arc.set_sink_vertex_idx(3);
     for (auto mode : {AnalysisType::kMax, AnalysisType::kMin})
@@ -147,19 +147,19 @@ static void dominatedLaunch(double downstream = 0., bool opposite_capture = fals
   db.sdc().get_port_constraint_map()["end"].set_output_delays(outputs, false);
   if (downstream > 0.) {
     auto& pin = db.network().pins()["other"];
-    pin.set_full_name("other");
+    pin.set_full_name(db.strings(), "other");
     pin.set_is_port(true);
     pin.set_direction(PinDirection::kOutput);
     pin.set_load_vertex_idx(4);
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name("other");
+    vertex.set_pin_name(db.strings(), "other");
     vertex.set_timing_point(&graph.points()["other"]);
     graph.vertexOrder().push_back(4);
     graph.endpoints().push_back("other");
     Arc arc;
     arc.set_type(ArcType::kNet);
-    arc.set_source_pin("end");
-    arc.set_sink_pin("other");
+    arc.set_source_pin(db.strings(), "end");
+    arc.set_sink_pin(db.strings(), "other");
     arc.set_source_vertex_idx(3);
     arc.set_sink_vertex_idx(4);
     for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
@@ -274,12 +274,12 @@ static void cumulativeMergeTolerance(bool hold)
   const std::vector<std::string> names{"a:CK", "b:CK", "u", "m1", "m2", "m3", "m4", "m5", "m6", "end"};
   for (const auto& name : names) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_load_vertex_idx(graph.vertices().size());
-    pin.set_instance_name(name.substr(0, 1));
+    pin.set_instance_name(db.strings(), name.substr(0, 1));
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(graph.vertices().size() - 1);
     if (name == "end") {
@@ -287,12 +287,12 @@ static void cumulativeMergeTolerance(bool hold)
       pin.set_direction(PinDirection::kOutput);
     }
     if (name == "a:CK" || name == "b:CK") {
-      auto& instance = db.network().instances()[pin.get_instance_name()];
+      auto& instance = db.network().instances()[pin.get_instance_name(db.strings())];
       instance.set_is_sequential(true);
       instance.set_clock_pin_name(name);
       instance.set_output_pin_name(name.substr(0, 1) + ":Q");
       point.set_is_clock_point(true);
-      point.setLaunchClock("clk");
+      point.setLaunchClock(db.strings(), "clk");
       auto& state = point.get_clock_state("clk");
       for (auto edge : {TransType::kRise, TransType::kFall}) {
         const double early = name == "a:CK" ? .9 : .900005;
@@ -311,8 +311,8 @@ static void cumulativeMergeTolerance(bool hold)
     }
     Arc arc;
     arc.set_type(ArcType::kCell);
-    arc.set_source_pin(names[from]);
-    arc.set_sink_pin(names[to]);
+    arc.set_source_pin(db.strings(), names[from]);
+    arc.set_sink_pin(db.strings(), names[to]);
     arc.set_source_vertex_idx(from);
     arc.set_sink_vertex_idx(to);
     for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
@@ -388,12 +388,12 @@ int main()
   instance.get_pin_name_list() = {"buf:A", "buf:Y"};
   for (const auto& name : {std::string("in"), std::string("out"), std::string("buf:A"), std::string("buf:Y")}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_is_port(name == "in" || name == "out");
-    pin.set_pin_name(pin.get_is_port() ? name : name.substr(4));
-    pin.set_instance_name(pin.get_is_port() ? "" : "buf");
+    pin.set_pin_name(db.strings(), pin.get_is_port() ? name : name.substr(4));
+    pin.set_instance_name(db.strings(), pin.get_is_port() ? "" : "buf");
     pin.set_direction(name == "in" || name == "buf:A" ? PinDirection::kInput : PinDirection::kOutput);
-    pin.set_net_name(name == "in" || name == "buf:A" ? "n1" : "n2");
+    pin.set_net_name(db.strings(), name == "in" || name == "buf:A" ? "n1" : "n2");
   }
   for (auto name : {"n1", "n2"}) {
     auto& net = db.network().nets()[name];

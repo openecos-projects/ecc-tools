@@ -60,8 +60,8 @@ int endpointSelectorSpecificity(const Network& network, const ExceptionObjects& 
       = (objects.contains({ExceptionObjectType::kPort, std::string(pin_name)}) || objects.contains({ExceptionObjectType::kPin, std::string(pin_name)}));
   const auto pin = network.pins().find(std::string(pin_name));
   if (pin != network.pins().end() && !pin->second.get_is_port()) {
-    concrete = concrete || objects.contains({ExceptionObjectType::kCell, pin->second.get_instance_name()});
-    const auto instance = network.instances().find(pin->second.get_instance_name());
+    concrete = concrete || objects.contains({ExceptionObjectType::kCell, pin->second.get_instance_name(network.strings())});
+    const auto instance = network.instances().find(pin->second.get_instance_name(network.strings()));
     concrete
         = concrete || (start && instance != network.instances().end() && objects.contains({ExceptionObjectType::kPin, instance->second.get_clock_pin_name()}));
   }
@@ -74,7 +74,7 @@ int endpointSelectorSpecificity(const Network& network, const ExceptionObjects& 
 int getSpecificity(const Network& network, const TimingException& exception, std::string_view start, std::string_view launch_clock, std::string_view end,
                    std::string_view capture_clock)
 {
-  // Keep these bits aligned with OpenSTA's endpoint/through priority order.
+  // Endpoint selectors rank above through selectors; keep these bits distinct.
   int score = endpointSelectorSpecificity(network, exception.get_from_objects(), start, launch_clock, true, 1 << 6, 1 << 3)
               + endpointSelectorSpecificity(network, exception.get_to_objects(), end, capture_clock, false, 1 << 5, 1 << 2);
   if (!exception.get_through_list().empty()) {
@@ -182,7 +182,7 @@ std::vector<int32_t> ExceptionMatcher::advanceState(const ExceptionThroughIndex&
       if (!net_checked) {
         const auto sink = _network.pins().find(std::string(pin_name));
         if (sink != _network.pins().end())
-          net = &sink->second.get_net_name();
+          net = &sink->second.get_net_name(_network.strings());
         net_checked = true;
       }
       const TimingExceptionThrough& through = through_list[state];
@@ -325,9 +325,9 @@ bool ExceptionMatcher::matchesThroughObjects(const ExceptionObjects& objects, st
   for (const auto& name : _network.pinNets(std::string(pin_name)))
     if (objects.contains({ExceptionObjectType::kNet, name}))
       return true;
-  return (!pin->second.get_instance_name().empty() && objects.contains({ExceptionObjectType::kCell, pin->second.get_instance_name()}))
-         || (_network.netSegments().empty() && !pin->second.get_net_name().empty()
-             && objects.contains({ExceptionObjectType::kNet, pin->second.get_net_name()}));
+  return (!pin->second.get_instance_name(_network.strings()).empty() && objects.contains({ExceptionObjectType::kCell, pin->second.get_instance_name(_network.strings())}))
+         || (_network.netSegments().empty() && !pin->second.get_net_name(_network.strings()).empty()
+             && objects.contains({ExceptionObjectType::kNet, pin->second.get_net_name(_network.strings())}));
 }
 
 bool ExceptionMatcher::matchesEndpointObjects(const ExceptionObjects& objects, std::string_view pin_name, std::string_view clock_name, bool start) const
@@ -341,7 +341,7 @@ bool ExceptionMatcher::matchesEndpointObjects(const ExceptionObjects& objects, s
   if (pin == _network.pins().end() || pin->second.get_is_port()) {
     return false;
   }
-  const auto instance = _network.instances().find(pin->second.get_instance_name());
+  const auto instance = _network.instances().find(pin->second.get_instance_name(_network.strings()));
   if (instance == _network.instances().end()) {
     return false;
   }

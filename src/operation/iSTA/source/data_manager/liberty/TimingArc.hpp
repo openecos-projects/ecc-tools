@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "common/TimingValues.hpp"
 
 #include <cstdint>
 #include <map>
@@ -67,10 +68,10 @@ class TimingArc
   double get_output_threshold_pct_rise() const { return _output_threshold_pct_rise; }
   double get_input_threshold_pct_fall() const { return _input_threshold_pct_fall; }
   double get_output_threshold_pct_fall() const { return _output_threshold_pct_fall; }
-  std::map<TransType, TimingTable>& get_delay_table_map() { return _delay_table_map; }
-  std::map<TransType, TimingTable>& get_slew_table_map() { return _slew_table_map; }
-  const std::map<TransType, TimingTable>& get_check_table_map() const { return _check_table_map; }
-  std::map<TransType, TimingTable>& get_check_table_map() { return _check_table_map; }
+  SparseEnumTable<TimingTable, TransType>& get_delay_table_map() { return _delay_table_map; }
+  SparseEnumTable<TimingTable, TransType>& get_slew_table_map() { return _slew_table_map; }
+  const SparseEnumTable<TimingTable, TransType>& get_check_table_map() const { return _check_table_map; }
+  SparseEnumTable<TimingTable, TransType>& get_check_table_map() { return _check_table_map; }
   // setter
   void set_nom_voltage(double voltage) { _nom_voltage = voltage; }
   void set_when_expression(const LogicExpression& expression) { _when_expression = expression; }
@@ -91,9 +92,9 @@ class TimingArc
   void set_output_threshold_pct_rise(const double output_threshold_pct_rise) { _output_threshold_pct_rise = output_threshold_pct_rise; }
   void set_input_threshold_pct_fall(const double input_threshold_pct_fall) { _input_threshold_pct_fall = input_threshold_pct_fall; }
   void set_output_threshold_pct_fall(const double output_threshold_pct_fall) { _output_threshold_pct_fall = output_threshold_pct_fall; }
-  void set_delay_table_map(const std::map<TransType, TimingTable>& delay_table_map) { _delay_table_map = delay_table_map; }
-  void set_slew_table_map(const std::map<TransType, TimingTable>& slew_table_map) { _slew_table_map = slew_table_map; }
-  void set_check_table_map(const std::map<TransType, TimingTable>& check_table_map) { _check_table_map = check_table_map; }
+  template <typename Values> void set_delay_table_map(const Values& delay_table_map) { _delay_table_map = delay_table_map; }
+  template <typename Values> void set_slew_table_map(const Values& slew_table_map) { _slew_table_map = slew_table_map; }
+  template <typename Values> void set_check_table_map(const Values& check_table_map) { _check_table_map = check_table_map; }
   // function
 
  private:
@@ -119,9 +120,9 @@ class TimingArc
   double _output_threshold_pct_rise = 0.5;
   double _input_threshold_pct_fall = 0.5;
   double _output_threshold_pct_fall = 0.5;
-  std::map<TransType, TimingTable> _delay_table_map;
-  std::map<TransType, TimingTable> _slew_table_map;
-  std::map<TransType, TimingTable> _check_table_map;
+  SparseEnumTable<TimingTable, TransType> _delay_table_map;
+  SparseEnumTable<TimingTable, TransType> _slew_table_map;
+  SparseEnumTable<TimingTable, TransType> _check_table_map;
 };
 
 }  // namespace ista

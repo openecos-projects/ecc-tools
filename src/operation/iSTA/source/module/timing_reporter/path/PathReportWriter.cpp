@@ -94,6 +94,7 @@ void PathReportWriter::outputPathGroupList(std::ostream& report_file, DelayType 
   }
   for (std::pair<std::string, TimingPath*>& timing_path_pair : timing_path_list) {
     outputTimingPath(report_file, *timing_path_pair.second, timing_path_pair.first, delay_type);
+    timing_path_pair.second->releasePointList();
   }
 }
 

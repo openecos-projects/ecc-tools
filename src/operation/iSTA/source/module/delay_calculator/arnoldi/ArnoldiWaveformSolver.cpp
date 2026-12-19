@@ -19,19 +19,60 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <numeric>
 #include <utility>
 #include <vector>
+#include <stdexcept>
 
-#include "ThresholdNormalizer.hpp"
+#include <omp.h>
+
 #include "TimingTolerance.hpp"
 
 namespace ista {
+std::optional<InputPortDelayResult> ArnoldiWaveformSolver::terminalResponse(double ramp, double start,
+                                                                          const ParasiticArnoldiPoleResidue& waveform,
+                                                                          const WaveformThresholds& thresholds, int threads)
+{
+  if (threads < 1)
+    throw std::invalid_argument("Arnoldi terminal threads must be positive");
+  if (!waveform.get_is_valid() || !(ramp >= 0.) || !std::isfinite(ramp) || !std::isfinite(start)
+      || !(thresholds.delay > 0. && thresholds.delay < 1. && thresholds.lower > 0. && thresholds.upper < 1.
+           && thresholds.upper > thresholds.lower && thresholds.derate > 0.) || !std::isfinite(thresholds.derate))
+    return std::nullopt;
+  const auto count = waveform.get_residue_list().size();
+  InputPortDelayResult result{std::vector<double>(count, std::numeric_limits<double>::quiet_NaN()),
+                              std::vector<double>(count, std::numeric_limits<double>::quiet_NaN())};
+  std::vector<std::uint8_t> valid(count, 0);
+  // Avoid nested teams and team setup for ordinary small-fanout nets. Leave
+  // at least 32 terminals per worker even when the configured count is large.
+  const int workers = count < 128 || omp_in_parallel() ? 1
+      : std::min({threads, static_cast<int>(std::min<std::size_t>(count / 32, 1024)), omp_get_thread_limit()});
+  const auto solve = [&](std::size_t term) {
+    double early = 0., middle = 0., late = 0.;
+    crossingTime(ramp, waveform, term, thresholds.upper, early, thresholds.delay, middle, thresholds.lower, late);
+    if (!std::isfinite(early) || !std::isfinite(middle) || !std::isfinite(late) || late < early)
+      return;
+    result.delays[term] = middle + start;
+    result.slews[term] = (late - early) / thresholds.derate;
+    valid[term] = 1;
+  };
+  if (workers > 1) {
+#pragma omp parallel for num_threads(workers) schedule(static)
+    for (std::size_t term = 0; term < count; ++term)
+      solve(term);
+  } else {
+    for (std::size_t term = 0; term < count; ++term)
+      solve(term);
+  }
+  for (std::size_t term = 0; term < count; ++term)
+    if (!valid[term])
+      return std::nullopt;
+  return result;
+}
+
 namespace {
 // Integral from 0 to x of (1 - exp(-u)). Direct subtraction loses the
 // charge of slow modes when their time constant greatly exceeds the ramp.
@@ -41,6 +82,64 @@ double integratedDecay(double x)
     return x * x * (.5 + x * (-1. / 6. + x * (1. / 24. + x * (-1. / 120. + x / 720.))));
   }
   return x + std::expm1(-x);
+}
+
+// Mean exponential response over a ramp. The limit at zero avoids 0/0
+// when a positive rate times a positive duration underflows.
+double meanDecay(double x)
+{
+  return x == 0. ? 1. : -std::expm1(-x) / x;
+}
+
+// Newton accelerates a sign-changing bracket; bisection supplies progress
+// when the derivative vanishes or the Newton step leaves the interval.
+// The stopping criterion is relative to the root's units and double precision.
+template <typename Function>
+double bracketedRoot(Function&& evaluate, double low, double high, double initial = std::numeric_limits<double>::quiet_NaN())
+{
+  const double failure = std::numeric_limits<double>::quiet_NaN();
+  if (!std::isfinite(low) || !std::isfinite(high) || high < low)
+    return failure;
+  double low_value = evaluate(low).first;
+  const double high_value = evaluate(high).first;
+  if (!std::isfinite(low_value) || !std::isfinite(high_value))
+    return failure;
+  if (low_value == 0.)
+    return low;
+  if (high_value == 0.)
+    return high;
+  if (std::signbit(low_value) == std::signbit(high_value))
+    return failure;
+
+  double point = std::isfinite(initial) && initial > low && initial < high ? initial : std::midpoint(low, high);
+  double previous_step = high - low;
+  for (int iteration = 0; iteration < 4 * std::numeric_limits<double>::digits; ++iteration) {
+    const auto [value, derivative] = evaluate(point);
+    if (!std::isfinite(value))
+      return failure;
+    if (value == 0.)
+      return point;
+    if (std::signbit(value) == std::signbit(low_value)) {
+      low = point;
+      low_value = value;
+    } else {
+      high = point;
+    }
+    const double midpoint = std::midpoint(low, high);
+    const double tolerance = 8. * std::numeric_limits<double>::epsilon() * std::max(std::abs(low), std::abs(high));
+    if (midpoint == low || midpoint == high || high - low <= tolerance)
+      return midpoint;
+
+    double next = midpoint;
+    if (std::isfinite(derivative) && derivative != 0.) {
+      const double candidate = point - value / derivative;
+      if (std::isfinite(candidate) && candidate > low && candidate < high && std::abs(candidate - point) < .5 * previous_step)
+        next = candidate;
+    }
+    previous_step = std::abs(next - point);
+    point = next;
+  }
+  return failure;
 }
 }  // namespace
 
@@ -143,50 +242,7 @@ ParasiticArnoldiPoleResidue ArnoldiWaveformSolver::poleResidue(const ParasiticAr
 
   std::vector<double> diagonal_list = arnoldi_model.get_diagonal_list();
   std::vector<double> off_diagonal_list = arnoldi_model.get_off_diagonal_list();
-  // reference treats rd as an external source impedance (report_driver_model,
-  // Tool Commands U-2022.12 p.1483). iSTA instead folds rd*C_total into the
-  // reduced Arnoldi [0][0], which is a rank-1 modification of the reduced
-  // matrix rather than of the original network. Scaling this
-  // term is the only knob that changes how rd enters the model, so sweep it to
-  // test whether the fold-in is the residual slew error.
-  static const double rdc_scale = [] {
-    const char* e = std::getenv("ISTA_ARNOLDI_RDC_SCALE");
-    return e != nullptr ? std::atof(e) : 1.0;
-  }();
-  // ISTA_DRIVE_RES_SERIES=1 means the caller already placed rd as a real branch
-  // of the original RC tree, so folding rd*C_total in again would double count
-  // it. The fold also cannot represent the distributed interaction between rd
-  // and the network R, which is the residual this mode removes.
-  static const bool rd_is_series = [] {
-    const char* e = std::getenv("ISTA_DRIVE_RES_SERIES");
-    return e != nullptr && *e != '0';
-  }();
-  const double rd_c_term = rd_is_series ? 0. : rdc_scale * drive_resistance * arnoldi_model.get_total_capacitance();
-  diagonal_list.front() += rd_c_term;
-  {
-    static const char* pr = std::getenv("ISTA_DUMP_TAU");
-    static const double want_rd = [] {
-      const char* e = std::getenv("ISTA_DUMP_TAU_RD");
-      return e != nullptr ? std::atof(e) : -1.0;
-    }();
-    const bool want = pr != nullptr
-        && (want_rd < 0. || std::abs(drive_resistance - want_rd) < 1e-4);
-    static FILE* tf = [] {
-      const char* q = std::getenv("ISTA_DUMP_TAU");
-      return q != nullptr ? std::fopen(q, "a") : static_cast<FILE*>(nullptr);
-    }();
-    if (pr != nullptr && tf != nullptr) {
-      FILE* const fp = tf;
-      std::fprintf(fp, "TAU,rd=%.9f,Ctot=%.12f,rdC=%.12f,diag0_before=%.12f,diag0_after=%.12f,nord=%d,tid=%p\n",
-                   drive_resistance, arnoldi_model.get_total_capacitance(), rd_c_term,
-                   diagonal_list.front() - rd_c_term, diagonal_list.front(),
-                   static_cast<int>(arnoldi_model.get_order()),
-                   static_cast<const void*>(&arnoldi_model));
-      for (int32_t q = 0; q < arnoldi_model.get_order() && q < 8; ++q)
-        std::fprintf(fp, "TAUD,%d,%.12e,%.12e\n", q, diagonal_list[q],
-                     q + 1 < arnoldi_model.get_order() ? off_diagonal_list[q] : 0.0);
-    }
-  }
+  diagonal_list.front() += drive_resistance * arnoldi_model.get_total_capacitance();
 
   std::vector<double> eigenvalue_list;
   std::vector<std::vector<double>> eigenvector_list;
@@ -277,171 +333,159 @@ bool ArnoldiWaveformSolver::solveTridiagonal(const std::vector<double>& diagonal
   return true;
 }
 
-void ArnoldiWaveformSolver::thresholds(const TimingArc& timing_arc, TransType trans_type, double& slew_derate, double& lower_threshold, double& upper_threshold,
-                                       double& voltage_log, double& min_slew_factor, double& x1, double& y1)
-{
-  slew_derate = timing_arc.get_slew_derate();
-  if (trans_type == TransType::kFall) {
-    lower_threshold = timing_arc.get_slew_lower_threshold_pct_fall();
-    upper_threshold = timing_arc.get_slew_upper_threshold_pct_fall();
-  } else {
-    lower_threshold = timing_arc.get_slew_lower_threshold_pct_rise();
-    upper_threshold = timing_arc.get_slew_upper_threshold_pct_rise();
-  }
-  lower_threshold = normalizedThreshold(lower_threshold);
-  upper_threshold = normalizedThreshold(upper_threshold);
-  if (!(lower_threshold > 0.01 && upper_threshold < 0.99 && upper_threshold > lower_threshold && slew_derate > 0.0)) {
-    lower_threshold = 0.1;
-    upper_threshold = 0.9;
-    slew_derate = 0.8;
-  }
-  voltage_log = std::log(upper_threshold / lower_threshold);
-  thresholdFactor(lower_threshold, upper_threshold, min_slew_factor, x1, y1);
-}
-
-void ArnoldiWaveformSolver::thresholds(const LibertyLibrary& timing_library, TransType trans_type, double& slew_derate, double& lower_threshold,
-                                       double& upper_threshold, double& voltage_log, double& min_slew_factor, double& x1, double& y1)
-{
-  slew_derate = timing_library.get_slew_derate_from_library();
-  if (trans_type == TransType::kFall) {
-    lower_threshold = timing_library.get_slew_lower_threshold_pct_fall();
-    upper_threshold = timing_library.get_slew_upper_threshold_pct_fall();
-  } else {
-    lower_threshold = timing_library.get_slew_lower_threshold_pct_rise();
-    upper_threshold = timing_library.get_slew_upper_threshold_pct_rise();
-  }
-  lower_threshold = normalizedThreshold(lower_threshold);
-  upper_threshold = normalizedThreshold(upper_threshold);
-  if (!(lower_threshold > 0.01 && upper_threshold < 0.99 && upper_threshold > lower_threshold && slew_derate > 0.0)) {
-    lower_threshold = 0.1;
-    upper_threshold = 0.9;
-    slew_derate = 0.8;
-  }
-  voltage_log = std::log(upper_threshold / lower_threshold);
-  thresholdFactor(lower_threshold, upper_threshold, min_slew_factor, x1, y1);
-}
-
-void ArnoldiWaveformSolver::thresholdFactor(double lower_threshold, double upper_threshold, double& min_slew_factor, double& x1, double& y1)
-{
-  double upper_log = std::log(1.0 / upper_threshold);
-  min_slew_factor = upper_log + hInverse((1.0 - upper_threshold) / upper_threshold - upper_log);
-  double lower_log = std::log(1.0 / lower_threshold);
-  double lower_factor = lower_log + hInverse((1.0 - lower_threshold) / lower_threshold - lower_log);
-  double lower_ratio = (std::exp(lower_factor) - 1.0) / lower_factor;
-  double denominator = std::log(lower_ratio / lower_threshold) - hInverse((1.0 - upper_threshold) * lower_factor);
-  x1 = (upper_threshold - lower_threshold) / denominator;
-  y1 = lower_factor * x1;
-}
-
 double ArnoldiWaveformSolver::hInverse(double value)
 {
-  double x = 0.0;
-  if (value < 1.0) {
-    x = std::sqrt(2.0 * value) + 0.4 * value;
-    if (value < 1E-4) {
-      return x;
-    }
-  } else {
-    x = value + 1.0;
-  }
-  for (int32_t iter = 0; iter < 4; iter++) {
-    double exp_x = std::exp(-x);
-    double function_value = x + exp_x - 1.0 - value;
-    x += function_value / (exp_x - 1.0);
-  }
-  return x;
+  if (!std::isfinite(value) || value < 0.)
+    return std::numeric_limits<double>::quiet_NaN();
+  if (value == 0.)
+    return 0.;
+  // h(x)=x+exp(-x)-1 is increasing for x>=0 and h^-1(y) lies in [y,y+1].
+  // Near zero h(x)~x^2/2; this seed also avoids a very wide relative bracket.
+  const double initial = value < 1. ? std::sqrt(value) * std::sqrt(2.) : value + 1.;
+  double upper = value + 1.;
+  // Addition can round the analytical upper bound below the root near a
+  // binade boundary. Enclose the evaluated root before starting bisection.
+  if (integratedDecay(upper) < value)
+    upper = std::nextafter(upper, std::numeric_limits<double>::infinity());
+  return bracketedRoot([value](double x) { return std::pair{integratedDecay(x) - value, -std::expm1(-x)}; }, value, upper, initial);
 }
 
 void ArnoldiWaveformSolver::solveRamp(double pole, double transition_time, double lower_threshold, double upper_threshold, double& ramp)
 {
-  for (int32_t iter = 0; iter < 5; iter++) {
-    double lower_pole_time = 0.0;
-    double lower_derivative = 0.0;
-    double upper_pole_time = 0.0;
-    double upper_derivative = 0.0;
-    rampPoint(pole * ramp, lower_threshold, lower_pole_time, lower_derivative);
-    rampPoint(pole * ramp, upper_threshold, upper_pole_time, upper_derivative);
-    double function_value = (lower_pole_time - upper_pole_time) / pole - transition_time;
-    double derivative = lower_derivative - upper_derivative;
-    if (std::abs(derivative) < ista::kTimingTolerance) {
-      return;
-    }
-    ramp -= function_value / derivative;
-    if (std::abs(function_value) < 1E-6) {
-      return;
-    }
+  const double initial = pole * ramp;
+  ramp = std::numeric_limits<double>::quiet_NaN();
+  if (!(pole > 0. && transition_time > 0. && lower_threshold > 0. && upper_threshold < 1. && lower_threshold < upper_threshold)
+      || !std::isfinite(pole) || !std::isfinite(transition_time))
+    return;
+  const double target = pole * transition_time;
+  if (!std::isfinite(target))
+    return;
+  // A step has the minimum span. If both crossings follow the ramp, this
+  // span is independent of ramp width; choose the zero-width limit there.
+  const double minimum_span = std::log(upper_threshold) - std::log(lower_threshold);
+  const double tolerance = 8. * std::numeric_limits<double>::epsilon() * std::max(target, minimum_span);
+  if (target < minimum_span - tolerance)
+    return;
+  if (target <= minimum_span + tolerance) {
+    ramp = 0.;
+    return;
   }
+  const auto span = [&](double width) {
+    double lower_time = 0., upper_time = 0., lower_derivative = 0., upper_derivative = 0.;
+    rampPoint(width, lower_threshold, lower_time, lower_derivative);
+    rampPoint(width, upper_threshold, upper_time, upper_derivative);
+    return std::pair{lower_time - upper_time - target, lower_derivative - upper_derivative};
+  };
+  // An RC low-pass cannot slew faster than its ramp input, giving this
+  // upper bound on the input width. Work in dimensionless pole*time units.
+  double high = target / (upper_threshold - lower_threshold);
+  double high_value = span(high).first;
+  // Rounding can put the analytic bound just below the root. Establish
+  // the sign change with evaluated values before starting the solve.
+  while (std::isfinite(high_value) && high_value < 0.) {
+    const double previous = high;
+    high = high <= .5 * std::numeric_limits<double>::max() ? 2. * high : std::numeric_limits<double>::max();
+    if (high == previous)
+      return;
+    high_value = span(high).first;
+  }
+  const double width = bracketedRoot(span, 0., high, initial);
+  if (std::isfinite(width) && width >= 0. && std::isfinite(width / pole))
+    ramp = width / pole;
 }
 
 double ArnoldiWaveformSolver::rampTime(double pole, double ramp, double voltage)
 {
-  double pole_ramp = pole * ramp;
-  if (pole_ramp > 30.0) {
-    return (1.0 + pole_ramp * (1.0 - voltage)) / pole;
-  }
-  double exp_pole_ramp = std::exp(pole_ramp);
-  if ((1.0 - pole_ramp * voltage) * exp_pole_ramp >= 1.0) {
-    return std::log((exp_pole_ramp - 1.0) / (pole_ramp * voltage)) / pole;
-  }
-  return hInverse((1.0 - voltage) * pole_ramp) / pole;
+  if (!(pole > 0. && ramp >= 0.) || !std::isfinite(pole) || !std::isfinite(ramp))
+    return std::numeric_limits<double>::quiet_NaN();
+  double time = 0., derivative = 0.;
+  rampPoint(pole * ramp, voltage, time, derivative);
+  return time / pole;
 }
 
 void ArnoldiWaveformSolver::rampPoint(double pole_ramp, double voltage, double& pole_time, double& derivative)
 {
-  if (pole_ramp > 30.0) {
-    pole_time = 1.0 + pole_ramp * (1.0 - voltage);
-    derivative = 1.0 - voltage;
+  pole_time = derivative = std::numeric_limits<double>::quiet_NaN();
+  if (!(pole_ramp >= 0. && voltage > 0. && voltage < 1.) || !std::isfinite(pole_ramp))
+    return;
+  if (pole_ramp == 0.) {
+    pole_time = -std::log(voltage);
+    derivative = .5;
     return;
   }
-  double exp_pole_ramp = std::exp(pole_ramp);
-  if ((1.0 - pole_ramp * voltage) * exp_pole_ramp >= 1.0) {
-    pole_time = std::log((exp_pole_ramp - 1.0) / (pole_ramp * voltage));
-    derivative = exp_pole_ramp / (exp_pole_ramp - 1.0) - 1.0 / pole_ramp;
+  const double end_voltage = meanDecay(pole_ramp);
+  if (voltage < end_voltage) {
+    pole_time = pole_ramp + std::log(end_voltage) - std::log(voltage);
+    // Bernoulli expansion of 1 + 1/(exp(u)-1) - 1/u avoids cancellation.
+    if (pole_ramp < 1e-3) {
+      const double squared = pole_ramp * pole_ramp;
+      derivative = .5 + pole_ramp * (1. / 12. + squared * (-1. / 720. + squared / 30240.));
+    } else {
+      derivative = 1. + std::exp(-pole_ramp) / -std::expm1(-pole_ramp) - 1. / pole_ramp;
+    }
     return;
   }
   pole_time = hInverse((1.0 - voltage) * pole_ramp);
-  derivative = (1.0 - voltage) / (pole_time - (1.0 - voltage) * pole_ramp);
+  derivative = (1.0 - voltage) / -std::expm1(-pole_time);
 }
 
-std::optional<double> ArnoldiWaveformSolver::crossingCapacitance(double driver_ramp, double drive_resistance, double total_capacitance, double crossing_time,
-                                                                 double voltage)
+double ArnoldiWaveformSolver::rampTimeSensitivity(double pole, double ramp, double voltage)
+{
+  if (!(pole > 0. && ramp >= 0. && voltage > 0. && voltage < 1.) || !std::isfinite(pole) || !std::isfinite(ramp))
+    return std::numeric_limits<double>::quiet_NaN();
+  const double width = pole * ramp;
+  if (width == 0.)
+    return -std::log(voltage);
+  double time = 0., derivative = 0.;
+  rampPoint(width, voltage, time, derivative);
+  if (time <= width) {
+    // 1 - x/(exp(x)-1), evaluated without cancellation or overflow.
+    if (time < 1e-3) {
+      const double squared = time * time;
+      return .5 * time - squared * (1. / 12. + squared * (-1. / 720. + squared / 30240.));
+    }
+    return 1. - time * std::exp(-time) / -std::expm1(-time);
+  }
+  const double decay = meanDecay(width);
+  return 1. + std::log(decay) - std::log(voltage) - width * std::exp(-width) / -std::expm1(-width);
+}
+
+std::optional<double> ArnoldiWaveformSolver::crossingCapacitance(double driver_ramp, double drive_resistance, double total_capacitance,
+                                                                 double crossing_time, double voltage)
 {
   if (!(driver_ramp > 0. && drive_resistance > 0. && total_capacitance > 0. && crossing_time > 0. && voltage > 0. && voltage < 1.)
       || !std::isfinite(driver_ramp) || !std::isfinite(drive_resistance) || !std::isfinite(total_capacitance) || !std::isfinite(crossing_time))
     return std::nullopt;
   const double ideal_time = driver_ramp * (1. - voltage);
-  const double tolerance = 1e-10 * std::max(crossing_time, 1e-6);
+  const double tolerance = 64. * std::numeric_limits<double>::epsilon() * std::max(crossing_time, driver_ramp);
   if (crossing_time < ideal_time - tolerance)
     return std::nullopt;
-  {
-    static const char* ceff_dump = std::getenv("ISTA_DUMP_CEFF_PATH");
-    if (ceff_dump != nullptr) {
-      const double lump_time = rampTime(1. / (drive_resistance * total_capacitance), driver_ramp, voltage);
-      if (FILE* ceff_fp = std::fopen(ceff_dump, "a"); ceff_fp != nullptr) {
-        std::fprintf(ceff_fp, "%.12g,%.12g,%.12g,%.12g,%d\n", crossing_time, lump_time, total_capacitance, driver_ramp,
-                     crossing_time >= lump_time ? 1 : 0);
-        std::fclose(ceff_fp);
-      }
-    }
-  }
-  if (crossing_time >= rampTime(1. / (drive_resistance * total_capacitance), driver_ramp, voltage))
+  const double maximum_crossing = rampTime(1. / (drive_resistance * total_capacitance), driver_ramp, voltage);
+  // A distributed RC tail can cross late thresholds after the lumped total
+  // load does. Its inverse then lies outside the permitted capacitance range;
+  // clipping it would turn an infeasible equation into a false residual zero.
+  if (!std::isfinite(maximum_crossing) || crossing_time > maximum_crossing + tolerance)
+    return std::nullopt;
+  if (std::abs(crossing_time - maximum_crossing) <= tolerance)
     return total_capacitance;
   double lower = 0., upper = total_capacitance;
-  double capacitance = std::clamp((crossing_time - ideal_time) / drive_resistance, total_capacitance * 1e-12, total_capacitance);
-  for (int iteration = 0; iteration < 40; ++iteration) {
+  double capacitance = .5 * total_capacitance;
+  for (int iteration = 0; iteration < 2 * std::numeric_limits<double>::digits; ++iteration) {
     const double tau = drive_resistance * capacitance;
     const double ramp_ratio = driver_ramp / tau;
     double normalized_time = 0., ramp_derivative = 0.;
     rampPoint(ramp_ratio, voltage, normalized_time, ramp_derivative);
     const double residual = tau * normalized_time - crossing_time;
+    if (!std::isfinite(residual))
+      return std::nullopt;
     if (std::abs(residual) <= tolerance)
       return capacitance;
     if (residual < 0.)
       lower = capacitance;
     else
       upper = capacitance;
-    // t = R*C*f(ramp/(R*C)); differentiate with respect to capacitance.
-    const double derivative = drive_resistance * (normalized_time - ramp_ratio * ramp_derivative);
+    // t = R*C*f(ramp/(R*C)); retain the physical bracket if Newton leaves it.
+    const double derivative = drive_resistance * rampTimeSensitivity(1. / tau, driver_ramp, voltage);
     const double candidate = derivative > 0. ? capacitance - residual / derivative : 0.;
     capacitance = std::isfinite(candidate) && candidate > lower && candidate < upper ? candidate : lower + .5 * (upper - lower);
   }
@@ -489,286 +533,52 @@ void ArnoldiWaveformSolver::crossingTime(double driver_ramp, const ParasiticArno
                                          double& waveform_time)
 {
   waveform_time = std::numeric_limits<double>::quiet_NaN();
-  if (!(voltage > 0. && voltage < 1. && driver_ramp > 0.) || term_idx >= pole_residue.get_residue_list().size())
+  if (!(voltage > 0. && voltage < 1. && driver_ramp > 0.) || !std::isfinite(driver_ramp)
+      || term_idx >= pole_residue.get_residue_list().size())
     return;
   const auto& poles = pole_residue.get_pole_list();
   const auto& residues = pole_residue.get_residue_list()[term_idx];
-  double longest = 0.;
-  for (double pole : poles) {
-    if (!(pole > 0.))
-      return;
-    if (std::isfinite(pole))
-      longest = std::max(longest, 1. / pole);
-  }
-  double low = 0., high = driver_ramp + 64. * longest;
-  if (!std::isfinite(high) || !(voltageAt(low, driver_ramp, poles, residues) >= voltage) || !(voltageAt(high, driver_ramp, poles, residues) <= voltage))
+  if (poles.empty() || poles.size() != residues.size())
     return;
-  // Keep a genuine voltage bracket for arbitrary receiver thresholds. The old
-  // midpoint-oriented starting guesses could invert it for 10/90% crossings.
-  for (int iteration = 0; iteration < 80; ++iteration) {
-    const double mid = low + .5 * (high - low);
-    const double value = voltageAt(mid, driver_ramp, poles, residues);
-    if (!std::isfinite(value))
+  for (std::size_t index = 0; index < poles.size(); ++index) {
+    if (!(poles[index] > 0.) || !std::isfinite(residues[index]))
       return;
-    if (value > voltage)
-      low = mid;
-    else
-      high = mid;
   }
-  waveform_time = low + .5 * (high - low);
+  const auto response = [&](double time) {
+    double value = 0., derivative = 0.;
+    voltageDerivative(time, driver_ramp, poles, residues, value, derivative);
+    return std::pair{value - voltage, derivative};
+  };
+  double low = 0., high = driver_ramp;
+  const double initial_voltage = voltageAt(low, driver_ramp, poles, residues);
+  if (!std::isfinite(initial_voltage) || initial_voltage < voltage)
+    return;
+  double high_voltage = voltageAt(high, driver_ramp, poles, residues);
+  // Grow from the source ramp instead of using the slowest pole: an almost
+  // weightless slow mode must not set the time resolution of every crossing.
+  while (std::isfinite(high_voltage) && high_voltage > voltage) {
+    low = high;
+    high = high <= .5 * std::numeric_limits<double>::max() ? 2. * high : std::numeric_limits<double>::max();
+    if (high == low)
+      return;
+    high_voltage = voltageAt(high, driver_ramp, poles, residues);
+  }
+  if (std::isfinite(high_voltage))
+    waveform_time = bracketedRoot(response, low, high);
 }
 
 void ArnoldiWaveformSolver::crossingTime(double driver_ramp, const ParasiticArnoldiPoleResidue& pole_residue, std::size_t term_idx, double upper_threshold,
                                          double& upper_time, double mid_threshold, double& mid_time, double lower_threshold, double& lower_time)
 {
-  const std::vector<double>& source_pole_list = pole_residue.get_pole_list();
-  const std::vector<double>& source_residue_list = pole_residue.get_residue_list()[term_idx];
-  int32_t order = pole_residue.get_order();
-  static const double trunc_eps = [] {
-    const char* env = std::getenv("ISTA_TRUNC_EPS");
-    return env != nullptr ? std::atof(env) : 1E-8;
-  }();
-  while (order > 1 && source_residue_list[order - 1] < trunc_eps && source_residue_list[order - 1] > -trunc_eps) {
-    order--;
-  }
-  if (order <= 0) {
-    upper_time = 0.0;
-    mid_time = 0.0;
-    lower_time = 0.0;
-    return;
-  }
-
-  std::vector<double> pole_list;
-  std::vector<double> residue_list;
-  for (int32_t idx = 0; idx < order; idx++) {
-    pole_list.push_back(source_pole_list[idx]);
-    residue_list.push_back(source_residue_list[idx]);
-  }
-
-  int32_t pole_idx = 0;
-  if (residue_list[0] < 0.5) {
-    for (int32_t idx = 1; idx < order; idx++) {
-      if (residue_list[idx] > 0.3 && residue_list[idx] > residue_list[0]) {
-        pole_idx = idx;
-        break;
-      }
-    }
-  }
-  double search_pole = std::min(pole_list[pole_idx], 10.0);
-  double waveform_at_ramp = 0.0;
-  for (int32_t idx = 0; idx < order; idx++) {
-    double pole_ramp = pole_list[idx] * driver_ramp;
-    waveform_at_ramp += residue_list[idx] * (1.0 - std::exp(-pole_ramp)) / pole_ramp;
-  }
-
-  double hi_min_time = 0.0;
-  double hi_max_time = 0.0;
-  double hi_min_voltage = 0.0;
-  double hi_max_voltage = 0.0;
-  double mid_min_time = 0.0;
-  double mid_max_time = 0.0;
-  double mid_min_voltage = 0.0;
-  double mid_max_voltage = 0.0;
-  double lo_min_time = 0.0;
-  double lo_max_time = 0.0;
-  double lo_min_voltage = 0.0;
-  double lo_max_voltage = 0.0;
-
-  if (waveform_at_ramp < lower_threshold) {
-    lo_max_time = driver_ramp;
-    lo_max_voltage = waveform_at_ramp;
-    double candidate_time = upper_threshold * driver_ramp;
-    double candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    if (candidate_voltage < mid_threshold) {
-      hi_max_time = candidate_time;
-      mid_max_time = candidate_time;
-      lo_min_time = candidate_time;
-      hi_max_voltage = candidate_voltage;
-      mid_max_voltage = candidate_voltage;
-      lo_min_voltage = candidate_voltage;
-      candidate_time = mid_threshold * driver_ramp;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-      if (candidate_voltage > upper_threshold) {
-        hi_min_time = candidate_time;
-        mid_min_time = candidate_time;
-        lo_min_time = candidate_time;
-        hi_min_voltage = candidate_voltage;
-        mid_min_voltage = candidate_voltage;
-        lo_min_voltage = candidate_voltage;
-        if (candidate_voltage < mid_threshold) {
-          mid_max_time = candidate_time;
-          mid_max_voltage = candidate_voltage;
-        } else {
-          mid_min_time = candidate_time;
-          mid_min_voltage = candidate_voltage;
-        }
-      } else {
-        hi_max_time = candidate_time;
-        mid_min_time = candidate_time;
-        hi_max_voltage = candidate_voltage;
-        mid_min_voltage = candidate_voltage;
-        candidate_time = lower_threshold * driver_ramp;
-        candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-        hi_min_time = candidate_time;
-        hi_min_voltage = candidate_voltage;
-      }
-    } else {
-      mid_min_time = candidate_time;
-      lo_min_time = candidate_time;
-      mid_min_voltage = candidate_voltage;
-      lo_min_voltage = candidate_voltage;
-      mid_max_time = lo_max_time;
-      mid_max_voltage = lo_max_voltage;
-      if (candidate_voltage > upper_threshold) {
-        hi_min_time = mid_min_time;
-        hi_min_voltage = mid_min_voltage;
-        hi_max_time = mid_max_time;
-        hi_max_voltage = mid_max_voltage;
-      } else {
-        hi_max_time = mid_min_time;
-        hi_max_voltage = mid_min_voltage;
-        candidate_time = lower_threshold * driver_ramp;
-        candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-        hi_min_time = candidate_time;
-        hi_min_voltage = candidate_voltage;
-      }
-    }
-  } else if (waveform_at_ramp < mid_threshold) {
-    hi_max_time = driver_ramp;
-    mid_max_time = driver_ramp;
-    lo_min_time = driver_ramp;
-    hi_max_voltage = waveform_at_ramp;
-    mid_max_voltage = waveform_at_ramp;
-    lo_min_voltage = waveform_at_ramp;
-    double candidate_time = driver_ramp + 1.6 / search_pole;
-    double candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    while (candidate_voltage > lower_threshold) {
-      lo_min_time = candidate_time;
-      lo_min_voltage = candidate_voltage;
-      candidate_time += 1.0 / search_pole;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    }
-    lo_max_time = candidate_time;
-    lo_max_voltage = candidate_voltage;
-    candidate_time = mid_threshold * driver_ramp;
-    candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    mid_min_time = candidate_time;
-    mid_min_voltage = candidate_voltage;
-    if (candidate_voltage > upper_threshold) {
-      hi_min_time = candidate_time;
-      hi_min_voltage = candidate_voltage;
-    } else {
-      hi_max_time = candidate_time;
-      hi_max_voltage = candidate_voltage;
-      candidate_time = lower_threshold * driver_ramp;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-      hi_min_time = candidate_time;
-      hi_min_voltage = candidate_voltage;
-    }
-  } else if (waveform_at_ramp < upper_threshold) {
-    hi_max_time = driver_ramp;
-    mid_min_time = driver_ramp;
-    lo_min_time = driver_ramp;
-    hi_max_voltage = waveform_at_ramp;
-    mid_min_voltage = waveform_at_ramp;
-    lo_min_voltage = waveform_at_ramp;
-    double candidate_time = lower_threshold * driver_ramp;
-    double candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    hi_min_time = candidate_time;
-    hi_min_voltage = candidate_voltage;
-    candidate_time = driver_ramp + 0.7 / search_pole;
-    candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    while (candidate_voltage > mid_threshold) {
-      mid_min_time = candidate_time;
-      lo_min_time = candidate_time;
-      mid_min_voltage = candidate_voltage;
-      lo_min_voltage = candidate_voltage;
-      candidate_time += 0.7 / search_pole;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    }
-    mid_max_time = candidate_time;
-    mid_max_voltage = candidate_voltage;
-    if (candidate_voltage < lower_threshold) {
-      lo_max_time = candidate_time;
-      lo_max_voltage = candidate_voltage;
-    } else {
-      lo_min_time = candidate_time;
-      lo_min_voltage = candidate_voltage;
-      candidate_time += 1.0 / search_pole;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-      while (candidate_voltage > lower_threshold) {
-        lo_min_time = candidate_time;
-        lo_min_voltage = candidate_voltage;
-        candidate_time += 1.0 / search_pole;
-        candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-      }
-      lo_max_time = candidate_time;
-      lo_max_voltage = candidate_voltage;
-    }
-  } else {
-    double candidate_time = driver_ramp;
-    double candidate_voltage = waveform_at_ramp;
-    hi_min_time = candidate_time;
-    mid_min_time = candidate_time;
-    lo_min_time = candidate_time;
-    hi_min_voltage = candidate_voltage;
-    mid_min_voltage = candidate_voltage;
-    lo_min_voltage = candidate_voltage;
-    while (candidate_voltage > upper_threshold) {
-      hi_min_time = candidate_time;
-      mid_min_time = candidate_time;
-      lo_min_time = candidate_time;
-      hi_min_voltage = candidate_voltage;
-      mid_min_voltage = candidate_voltage;
-      lo_min_voltage = candidate_voltage;
-      candidate_time += 1.0 / search_pole;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    }
-    hi_max_time = candidate_time;
-    hi_max_voltage = candidate_voltage;
-    while (candidate_voltage > mid_threshold) {
-      mid_min_time = candidate_time;
-      lo_min_time = candidate_time;
-      mid_min_voltage = candidate_voltage;
-      lo_min_voltage = candidate_voltage;
-      candidate_time += 1.0 / search_pole;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    }
-    mid_max_time = candidate_time;
-    mid_max_voltage = candidate_voltage;
-    while (candidate_voltage > lower_threshold) {
-      lo_min_time = candidate_time;
-      lo_min_voltage = candidate_voltage;
-      candidate_time += 1.0 / search_pole;
-      candidate_voltage = voltageAt(candidate_time, driver_ramp, pole_list, residue_list);
-    }
-    lo_max_time = candidate_time;
-    lo_max_voltage = candidate_voltage;
-  }
-
-  upper_time = bracketedTime(driver_ramp, pole_list, residue_list, upper_threshold, hi_min_time, hi_max_time, hi_min_voltage, hi_max_voltage);
-  mid_time = bracketedTime(driver_ramp, pole_list, residue_list, mid_threshold, mid_min_time, mid_max_time, mid_min_voltage, mid_max_voltage);
-  lower_time = bracketedTime(driver_ramp, pole_list, residue_list, lower_threshold, lo_min_time, lo_max_time, lo_min_voltage, lo_max_voltage);
+  crossingTime(driver_ramp, pole_residue, term_idx, upper_threshold, upper_time);
+  crossingTime(driver_ramp, pole_residue, term_idx, mid_threshold, mid_time);
+  crossingTime(driver_ramp, pole_residue, term_idx, lower_threshold, lower_time);
 }
 
 double ArnoldiWaveformSolver::voltageAt(double time, double driver_ramp, const std::vector<double>& pole_list, const std::vector<double>& residue_list)
 {
-  double voltage = 0.0;
-  for (std::size_t pole_idx = 0; pole_idx < pole_list.size(); pole_idx++) {
-    if (std::isinf(pole_list[pole_idx])) {
-      voltage += residue_list[pole_idx] * std::max(0., 1. - time / driver_ramp);
-      continue;
-    }
-    double pole_time = pole_list[pole_idx] * time;
-    double pole_ramp = pole_list[pole_idx] * driver_ramp;
-    double response = 0.0;
-    if (time < driver_ramp) {
-      response = 1.0 - time / driver_ramp - std::expm1(-pole_time) / pole_ramp;
-    } else {
-      response = -std::exp(pole_ramp - pole_time) * std::expm1(-pole_ramp) / pole_ramp;
-    }
-    voltage += residue_list[pole_idx] * response;
-  }
+  double voltage = 0., derivative = 0.;
+  voltageDerivative(time, driver_ramp, pole_list, residue_list, voltage, derivative);
   return voltage;
 }
 
@@ -790,11 +600,11 @@ void ArnoldiWaveformSolver::voltageDerivative(double time, double driver_ramp, c
     double response = 0.0;
     double response_derivative = 0.0;
     if (time < driver_ramp) {
-      double ramp_response = -std::expm1(-pole_time) / pole_ramp;
-      response = 1.0 - time / driver_ramp + ramp_response;
-      response_derivative = -pole * ramp_response;
+      const double fraction = time / driver_ramp;
+      response = 1. - fraction + fraction * meanDecay(pole_time);
+      response_derivative = std::expm1(-pole_time) / driver_ramp;
     } else {
-      response = -std::exp(pole_ramp - pole_time) * std::expm1(-pole_ramp) / pole_ramp;
+      response = meanDecay(pole_ramp) * std::exp(-pole * (time - driver_ramp));
       response_derivative = -pole * response;
     }
     voltage += residue_list[pole_idx] * response;
@@ -802,122 +612,68 @@ void ArnoldiWaveformSolver::voltageDerivative(double time, double driver_ramp, c
   }
 }
 
-double ArnoldiWaveformSolver::bracketedTime(double driver_ramp, const std::vector<double>& pole_list, const std::vector<double>& residue_list, double voltage,
-                                            double lower_time, double upper_time, double lower_voltage, double upper_voltage)
-{
-  double lower_function = lower_voltage - voltage;
-  double upper_function = upper_voltage - voltage;
-  if (lower_function == 0.0) {
-    return lower_time;
-  }
-  if (upper_function == 0.0) {
-    return upper_time;
-  }
-
-  double result_time = (lower_function * upper_time - upper_function * lower_time) / (lower_function - upper_function);
-  double low_time = lower_time;
-  double high_time = upper_time;
-  if (lower_function < upper_function) {
-    low_time = lower_time;
-    high_time = upper_time;
-    if (0.0 < lower_function) {
-      return lower_time;
-    }
-    if (upper_function < 0.0) {
-      return upper_time;
-    }
-  } else {
-    low_time = upper_time;
-    high_time = lower_time;
-    if (0.0 < upper_function) {
-      return upper_time;
-    }
-    if (lower_function < 0.0) {
-      return lower_time;
-    }
-  }
-
-  double old_delta = std::abs(upper_time - lower_time);
-  double delta = old_delta;
-  double function_value = 0.0;
-  double derivative = 0.0;
-  voltageDerivative(result_time, driver_ramp, pole_list, residue_list, function_value, derivative);
-  function_value -= voltage;
-  double last_function_value = 0.0;
-  for (int32_t iter = 1; iter < 10; iter++) {
-    if ((((result_time - high_time) * derivative - function_value) * ((result_time - low_time) * derivative - function_value) >= 0.0)
-        || (std::abs(2.0 * function_value) > std::abs(old_delta * derivative))) {
-      old_delta = delta;
-      delta = 0.5 * (high_time - low_time);
-      if (last_function_value * function_value > 0.0) {
-        if (function_value < 0.0) {
-          delta = 0.9348 * (high_time - low_time);
-        } else {
-          delta = 0.0625 * (high_time - low_time);
-        }
-      }
-      last_function_value = function_value;
-      result_time = low_time + delta;
-      if (low_time == result_time) {
-        return result_time;
-      }
-    } else {
-      old_delta = delta;
-      delta = function_value / derivative;
-      last_function_value = 0.0;
-      double temp_time = result_time;
-      result_time -= delta;
-      if (temp_time == result_time) {
-        return result_time;
-      }
-    }
-    if (std::abs(delta) < 1E-6) {
-      return result_time;
-    }
-    voltageDerivative(result_time, driver_ramp, pole_list, residue_list, function_value, derivative);
-    function_value -= voltage;
-    if (function_value < 0.0) {
-      low_time = result_time;
-    } else {
-      high_time = result_time;
-    }
-  }
-  if (std::abs(function_value) < 1E-6) {
-    return result_time;
-  }
-  return 0.5 * (low_time + high_time);
-}
-
 double ArnoldiWaveformSolver::inputPortCrossing(const std::vector<double>& time_constants, const std::vector<double>& weights, double ramp, double voltage)
 {
   // Integrate each exponential step response over the source ramp. Remaining
   // voltage is the falling waveform, or one minus the rising waveform.
-  double low = 0.0;
-  double high = ramp + 64.0 * *std::max_element(time_constants.begin(), time_constants.end());
-  for (int32_t iteration = 0; iteration < 64; ++iteration) {
-    double time = 0.5 * (low + high);
-    double remaining = 0.0;
+  const double failure = std::numeric_limits<double>::quiet_NaN();
+  if (time_constants.empty() || time_constants.size() != weights.size() || !(ramp >= 0.) || !std::isfinite(ramp)
+      || !(voltage > 0. && voltage < 1.))
+    return failure;
+  double fastest = std::numeric_limits<double>::infinity();
+  for (std::size_t index = 0; index < time_constants.size(); ++index) {
+    const double tau = time_constants[index];
+    if (!(tau >= 0.) || !std::isfinite(tau) || !std::isfinite(weights[index]))
+      return failure;
+    if (tau > 0. && weights[index] != 0.)
+      fastest = std::min(fastest, tau);
+  }
+  const auto evaluate = [&](double time) {
+    double remaining = 0., derivative = 0.;
     for (std::size_t index = 0; index < time_constants.size(); ++index) {
-      double tau = time_constants[index];
-      double response = 0.0;
-      if (tau == 0.0) {
-        response = ramp > 0.0 ? std::max(0.0, 1.0 - time / ramp) : 0.0;
-      } else if (ramp == 0.0) {
+      if (weights[index] == 0.)
+        continue;
+      const double tau = time_constants[index];
+      double response = 0., slope = 0.;
+      if (tau == 0.) {
+        if (ramp > 0. && time < ramp) {
+          response = 1. - time / ramp;
+          slope = -1. / ramp;
+        }
+      } else if (ramp == 0.) {
         response = std::exp(-time / tau);
+        slope = -response / tau;
       } else if (time < ramp) {
-        response = 1.0 - time / ramp - tau / ramp * std::expm1(-time / tau);
+        const double fraction = time / ramp;
+        response = 1. - fraction + fraction * meanDecay(time / tau);
+        slope = std::expm1(-time / tau) / ramp;
       } else {
-        response = -tau / ramp * std::expm1(-ramp / tau) * std::exp(-(time - ramp) / tau);
+        response = meanDecay(ramp / tau) * std::exp(-(time - ramp) / tau);
+        slope = -response / tau;
       }
       remaining += weights[index] * response;
+      derivative += weights[index] * slope;
     }
-    if (remaining > voltage) {
-      low = time;
-    } else {
-      high = time;
-    }
+    return std::pair{remaining - voltage, derivative};
+  };
+  const double initial = evaluate(0.).first;
+  if (!std::isfinite(initial))
+    return failure;
+  if (initial <= 0.)
+    return 0.;  // A step can cross immediately through algebraic feedthrough.
+  double low = 0., high = ramp > 0. ? ramp : fastest;
+  if (!std::isfinite(high))
+    return failure;
+  // An unobservable slow mode must not determine the crossing resolution.
+  double value = evaluate(high).first;
+  while (std::isfinite(value) && value > 0.) {
+    low = high;
+    high = high <= .5 * std::numeric_limits<double>::max() ? 2. * high : std::numeric_limits<double>::max();
+    if (high == low)
+      return failure;
+    value = evaluate(high).first;
   }
-  return 0.5 * (low + high);
+  return std::isfinite(value) ? bracketedRoot(evaluate, low, high) : failure;
 }
 
 }  // namespace ista

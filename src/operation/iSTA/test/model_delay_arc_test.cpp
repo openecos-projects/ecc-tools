@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <cmath>
 #include <map>
@@ -29,8 +30,8 @@ void require(bool condition, const char* message)
 void addPort(Database& db, const std::string& name, PinDirection direction)
 {
   auto& pin = db.network().pins()[name];
-  pin.set_full_name(name);
-  pin.set_pin_name(name);
+  pin.set_full_name(db.strings(), name);
+  pin.set_pin_name(db.strings(), name);
   pin.set_is_port(true);
   pin.set_direction(direction);
 }
@@ -58,27 +59,27 @@ void addPath(Database& db, const std::string& from, const std::string& to, PathS
 {
   const auto index = db.graph().arcs().size();
   Arc arc;
-  arc.set_source_pin(from);
-  arc.set_sink_pin(to);
+  arc.set_source_pin(db.strings(), from);
+  arc.set_sink_pin(db.strings(), to);
   arc.set_type(ArcType::kNet);
   db.graph().arcs().push_back(arc);
   const std::string tag = "path_" + std::to_string(index);
   const ExceptionMatcher matcher(db.sdc(), db.network());
   for (auto analysis : {AnalysisType::kMax, AnalysisType::kMin}) {
     TimingPathState start;
-    start.set_start_point(from);
-    start.set_clock_name("clk");
+    start.set_start_point(db.strings(), from);
+    start.set_clock_name(db.strings(), "clk");
     start.set_trans_type(input);
-    start.set_path_state_tag(tag);
+    start.set_path_state_tag(db.strings(), tag);
     start.set_arrival(0.0);
     start.set_exception_state_list(matcher.initState(from, "clk", input, analysis, TransType::kRise));
     db.graph().points()[from].get_path_state_map()[analysis][source][input][tag] = start;
     auto end = start;
     end.set_trans_type(output);
-    end.set_predecessor(from);
+    end.set_predecessor(db.strings(), from);
     end.set_predecessor_arc_idx(index);
     end.set_predecessor_trans_type(input);
-    end.set_predecessor_path_state_tag(tag);
+    end.set_predecessor_path_state_tag(db.strings(), tag);
     end.set_predecessor_arc_delay(analysis == AnalysisType::kMax ? maximum : minimum);
     end.set_arrival(analysis == AnalysisType::kMax ? maximum : minimum);
     db.graph().points()[to].get_path_state_map()[analysis][source][output][tag] = end;
@@ -127,9 +128,9 @@ void testExtraction()
   ff.set_is_sequential(true);
   ff.set_output_pin_name("ff:Q");
   auto& q = db.network().pins()["ff:Q"];
-  q.set_full_name("ff:Q");
-  q.set_pin_name("Q");
-  q.set_instance_name("ff");
+  q.set_full_name(db.strings(), "ff:Q");
+  q.set_pin_name(db.strings(), "Q");
+  q.set_instance_name(db.strings(), "ff");
   TimingArc trigger;
   trigger.set_trigger_trans_type(TransType::kRise);
   ff.get_clock_to_q_arc().get_timing_arc_list().push_back(trigger);
@@ -194,10 +195,10 @@ void addCellLoadPin(Database& db, const std::string& net_name, const std::string
 
   const std::string full_name = inst_name + ":" + pin_name;
   auto& pin = db.network().pins()[full_name];
-  pin.set_full_name(full_name);
-  pin.set_pin_name(pin_name);
-  pin.set_instance_name(inst_name);
-  pin.set_net_name(net_name);
+  pin.set_full_name(db.strings(), full_name);
+  pin.set_pin_name(db.strings(), pin_name);
+  pin.set_instance_name(db.strings(), inst_name);
+  pin.set_net_name(db.strings(), net_name);
   pin.set_is_port(false);
   pin.set_direction(PinDirection::kInput);
 
@@ -214,34 +215,34 @@ void testPortCapacitance()
 
   // 1. Input port with matched lumped + node_map SPEF (uses lumped without double counting).
   addPort(db, "clk_lumped", PinDirection::kInput);
-  db.network().pins()["clk_lumped"].set_net_name("clk_lumped");
+  db.network().pins()["clk_lumped"].set_net_name(db.strings(), "clk_lumped");
   db.network().nets()["clk_lumped"].set_net_name("clk_lumped");
   addCellLoadPin(db, "clk_lumped", "u_lump", "BUF_LUMP", "A", 0.010);
   auto& lump_spef = db.parasitics().nets()["clk_lumped"];
   lump_spef.set_net_name("clk_lumped");
   lump_spef.set_lumped_capacitance(0.025);
-  lump_spef.get_node_map()["clk_lumped"].set_capacitance(0.015);
-  lump_spef.get_node_map()["u_lump:A"].set_capacitance(0.010);
+  ista::fixtureNodes(lump_spef)["clk_lumped"].set_capacitance(0.015);
+  ista::fixtureNodes(lump_spef)["u_lump:A"].set_capacitance(0.010);
 
   // 2. Input port with distributed node_map SPEF only (lumped == 0).
   addPort(db, "clk_dist", PinDirection::kInput);
-  db.network().pins()["clk_dist"].set_net_name("clk_dist");
+  db.network().pins()["clk_dist"].set_net_name(db.strings(), "clk_dist");
   db.network().nets()["clk_dist"].set_net_name("clk_dist");
   addCellLoadPin(db, "clk_dist", "u_dist", "BUF_DIST", "A", 0.012);
   auto& dist_spef = db.parasitics().nets()["clk_dist"];
   dist_spef.set_net_name("clk_dist");
-  dist_spef.get_node_map()["clk_dist"].set_capacitance(0.018);
-  dist_spef.get_node_map()["u_dist:A"].set_capacitance(0.007);
+  ista::fixtureNodes(dist_spef)["clk_dist"].set_capacitance(0.018);
+  ista::fixtureNodes(dist_spef)["u_dist:A"].set_capacitance(0.007);
 
   // 3. Input port without SPEF entry (pin cap only).
   addPort(db, "clk_no_spef", PinDirection::kInput);
-  db.network().pins()["clk_no_spef"].set_net_name("clk_no_spef");
+  db.network().pins()["clk_no_spef"].set_net_name(db.strings(), "clk_no_spef");
   db.network().nets()["clk_no_spef"].set_net_name("clk_no_spef");
   addCellLoadPin(db, "clk_no_spef", "u_nospef", "BUF_NOSPEF", "A", 0.008);
 
   // 4. Output port with matched SPEF and internal feedback load (must remain 0.0).
   addPort(db, "out_port", PinDirection::kOutput);
-  db.network().pins()["out_port"].set_net_name("out_net");
+  db.network().pins()["out_port"].set_net_name(db.strings(), "out_net");
   db.network().nets()["out_net"].set_net_name("out_net");
   addCellLoadPin(db, "out_net", "u_out_fb", "BUF_OUT", "A", 0.015);
   auto& out_spef = db.parasitics().nets()["out_net"];

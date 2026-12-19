@@ -55,9 +55,9 @@ int main(int argc, char** argv)
   for (const auto* name : {"CLK", "Q"}) {
     const std::string full_name = std::string("sram0:") + name;
     auto& pin = database.network().pins()[full_name];
-    pin.set_full_name(full_name);
-    pin.set_instance_name("sram0");
-    pin.set_pin_name(name);
+    pin.set_full_name(database.strings(), full_name);
+    pin.set_instance_name(database.strings(), "sram0");
+    pin.set_pin_name(database.strings(), name);
     pin.set_direction(std::string(name) == "CLK" ? PinDirection::kInput : PinDirection::kOutput);
   }
   // Instance pin lists have not been linked at the reader stage. The check

@@ -33,7 +33,7 @@ class LoadCalculator
   LoadCalculator(const LoadCalculator&) = delete;
   LoadCalculator& operator=(const LoadCalculator&) = delete;
   double arcLoad(Arc& arc, AnalysisType analysis_type, TransType output_trans_type);
-  double pinLoad(std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type);
+  double pinLoad(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type);
 
  private:
   double netLoad(Net& net, const std::string& driver_pin, AnalysisType analysis_type, TransType output_trans_type);

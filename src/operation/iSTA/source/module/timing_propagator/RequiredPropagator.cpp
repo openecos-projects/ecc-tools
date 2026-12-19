@@ -17,6 +17,9 @@
 #include "RequiredPropagator.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <omp.h>
 #include <cmath>
 #include <cstddef>
 #include <deque>
@@ -30,6 +33,7 @@
 
 #include "CaptureRequiredFrontier.hpp"
 #include "ClockReconvergenceCalculator.hpp"
+#include "PhaseProgress.hpp"
 #include "TimingTolerance.hpp"
 #include "data/TransitionFilter.hpp"
 
@@ -39,6 +43,7 @@ void RequiredPropagator::propagate()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kRequired);
   Database& database = _database;
+  PhaseProgress required("required_propagation");
   _required.clear();
   _setup_checks.clear();
   _through_index.rebuild(database.sdc(), database.network());
@@ -49,7 +54,9 @@ void RequiredPropagator::propagate()
   if (exhaustive) {
     seedEndPointRequired(required_time);
 
+    PhaseProgress reverse("required_reverse", "vertices", database.graph().vertexOrder().size());
     for (auto iter = database.graph().vertexOrder().rbegin(); iter != database.graph().vertexOrder().rend(); ++iter) {
+      reverse.visit();
       for (std::size_t arc_idx : database.graph().vertices()[*iter].get_outgoing_arc_list()) {
         if (_query.isDisableArc(database.graph().arcs()[arc_idx])) {
           continue;
@@ -60,9 +67,11 @@ void RequiredPropagator::propagate()
         propagateRequiredArc(database.graph().arcs()[arc_idx]);
       }
     }
+    reverse.finish();
   }
   if (capture_required)
     propagateCaptureRequired(required_time);
+  required.finish();
   updateSlack();
 }
 
@@ -70,8 +79,7 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
 {
   using Candidates = detail::CaptureRequiredFrontier;
   using Groups = std::map<TimingStateQuery::PathStateGroup, Candidates>;
-  using Edges = std::map<TransType, Groups>;
-  using Sources = std::map<PathSourceType, Edges>;
+  using Sources = SparseEnumTable<Groups, PathSourceType, TransType>;
   // Capture metadata is invariant along the data cone. Own each endpoint
   // check once; deque insertion keeps references stable for the whole pass.
   std::deque<PathCheck> checks;
@@ -84,7 +92,9 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
   const ExceptionMatcher matcher(_database.sdc(), _database.network());
   // Only these endpoint cones have the single-capture guarantee. Other cones
   // retain every launch state and use ordinary required propagation above.
+  PhaseProgress seed("required_capture_seed", "endpoints", _database.graph().endpoints().size());
   for (const auto& endpoint : _database.graph().endpoints()) {
+    seed.visit();
     const auto& captures = _database.graph().captureRequiredClocks();
     if (!captures.empty() && !captures.contains(endpoint))
       continue;
@@ -119,8 +129,11 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
         }
       }
   }
+  seed.finish();
+  PhaseProgress consumers("required_capture_consumers", "vertices", _database.graph().vertexOrder().size());
   std::unordered_map<TimingPoint*, std::size_t> remaining_consumers;
   for (const auto vertex_idx : _database.graph().vertexOrder()) {
+    consumers.visit();
     auto& vertex_obj = _database.graph().vertices()[vertex_idx];
     const auto& point = vertex_obj.get_timing_point();
     if (point.get_path_state_map().find(AnalysisType::kMax) == point.get_path_state_map().end())
@@ -132,7 +145,10 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
       ++remaining_consumers[&_database.graph().sinkPoint(arc)];
     }
   }
+  consumers.finish();
+  PhaseProgress reverse("required_capture_reverse", "vertices", _database.graph().vertexOrder().size());
   for (auto vertex = _database.graph().vertexOrder().rbegin(); vertex != _database.graph().vertexOrder().rend(); ++vertex) {
+    reverse.visit();
     auto& point = _database.graph().vertices()[*vertex].get_timing_point();
     const auto mode = point.get_path_state_map().find(AnalysisType::kMax);
     if (mode == point.get_path_state_map().end())
@@ -146,10 +162,10 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
       auto found = frontiers.find(&sink);
       if (found != frontiers.end()) {
         for (auto input : {TransType::kRise, TransType::kFall}) {
-          if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_source_pin(), input, arc.get_type() == ArcType::kNet))
+          if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_source_pin(_database.strings()), input, arc.get_type() == ArcType::kNet))
             continue;
           for (auto output : _query.getOutputTransTypeList(arc, AnalysisType::kMax, input)) {
-            if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_sink_pin(), output, arc.get_type() == ArcType::kCell))
+            if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_sink_pin(_database.strings()), output, arc.get_type() == ArcType::kCell))
               continue;
             const double delay = _query.getDataArcDelay(arc, AnalysisType::kMax, input, output);
             for (const auto& [source, edges] : mode->second) {
@@ -166,10 +182,10 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
                 if (!visited.insert(group).second)
                   continue;
                 if (state.get_is_clock_source_path() && arc.get_type() == ArcType::kNet
-                    && !_database.sdc().clockAllowsNetArc(_database.network(), state.get_clock_name(), arc.get_source_pin(), arc.get_sink_pin()))
+                    && !_database.sdc().clockAllowsNetArc(_database.network(), state.get_clock_name(), arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))
                   continue;
-                const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(), output,
-                                                           arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
+                const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(_database.strings()), output,
+                                                           arc.get_type() == ArcType::kNet ? arc.get_source_pin(_database.strings()) : "");
                 const auto candidates = sink_edge->second.find(_query.pathStateGroup(state, &progress));
                 if (candidates == sink_edge->second.end())
                   continue;
@@ -220,25 +236,31 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
     if (!remaining_consumers.contains(&point) || target.empty())
       frontiers.erase(&point);
   }
+  reverse.finish();
 }
 
 double RequiredPropagator::resolveRequiredTime()
 {
   Database& database = _database;
   double worst_arrival = 0.0;
+  PhaseProgress progress("required_resolve", "endpoints", database.graph().endpoints().size());
   for (const std::string& end_point : database.graph().endpoints()) {
+    progress.visit();
     TimingPoint& timing_point = database.graph().points()[end_point];
     if (_query.isFinite(timing_point.get_arrival())) {
       worst_arrival = std::max(worst_arrival, timing_point.get_arrival());
     }
   }
+  progress.finish();
   return worst_arrival;
 }
 
 void RequiredPropagator::seedEndPointRequired(double required_time)
 {
   Database& database = _database;
+  PhaseProgress progress("required_seed", "endpoints", database.graph().endpoints().size());
   for (const std::string& end_point : database.graph().endpoints()) {
+    progress.visit();
     TimingPoint& point = database.graph().points()[end_point];
     auto mode = point.get_path_state_map().find(AnalysisType::kMax);
     if (mode == point.get_path_state_map().end()) {
@@ -255,6 +277,7 @@ void RequiredPropagator::seedEndPointRequired(double required_time)
             _required[&state] = required_time;
         }
   }
+  progress.finish();
 }
 
 void RequiredPropagator::propagateRequiredArc(Arc& arc)
@@ -285,10 +308,10 @@ void RequiredPropagator::propagateRequiredArc(Arc& arc)
         const double delay = _query.getDataArcDelay(arc, AnalysisType::kMax, input_edge, output_edge);
         for (auto& [tag, state] : states) {
           if (state.get_is_clock_source_path() && arc.get_type() == ArcType::kNet
-              && !database.sdc().clockAllowsNetArc(database.network(), state.get_clock_name(), arc.get_source_pin(), arc.get_sink_pin()))
+              && !database.sdc().clockAllowsNetArc(database.network(), state.get_clock_name(), arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))
             continue;
-          const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(), output_edge,
-                                                     arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
+          const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(_database.strings()), output_edge,
+                                                     arc.get_type() == ArcType::kNet ? arc.get_source_pin(_database.strings()) : "");
           const auto target_tag = matcher.makePathStateTag(state.get_clock_name(), state.get_launch_clock_trans_type(), progress,
                                                            state.get_is_clock_source_path(), state.crprPathTag(), state.get_launch_clock_edge_index());
           const auto target = sink_edge->second.find(target_tag);
@@ -309,7 +332,9 @@ void RequiredPropagator::propagateRequiredArc(Arc& arc)
 void RequiredPropagator::updateSlack()
 {
   Database& database = _database;
-  for (GraphVertex& vertex : database.graph().vertices()) {
+  const auto& required_values = _required;
+  const auto& setup_checks = _setup_checks;
+  const auto update = [&](GraphVertex& vertex) {
     TimingPoint& timing_point = vertex.get_timing_point();
     const TimingPathState* worst = nullptr;
     double slack = std::numeric_limits<double>::infinity(), required = 0.0;
@@ -318,8 +343,8 @@ void RequiredPropagator::updateSlack()
       for (const auto& [source, edges] : mode->second)
         for (const auto& [edge, states] : edges)
           for (const auto& [tag, state] : states) {
-            const auto value = _required.find(&state);
-            if (value != _required.end() && value->second - state.get_arrival() < slack) {
+            const auto value = required_values.find(&state);
+            if (value != required_values.end() && value->second - state.get_arrival() < slack) {
               slack = value->second - state.get_arrival();
               required = value->second;
               worst = &state;
@@ -330,11 +355,52 @@ void RequiredPropagator::updateSlack()
       timing_point.set_required(required);
       timing_point.set_slack(slack);
       timing_point.set_launch_time(worst->get_launch_time());
-      timing_point.setLaunchClock(worst->get_clock_name());
-      if (auto check = _setup_checks.find(worst); check != _setup_checks.end())
+      timing_point.setLaunchClockId(database.strings(), worst->clockNameId());
+      if (auto check = setup_checks.find(worst); check != setup_checks.end())
         timing_point.set_setup_check_time(check->second);
     }
+  };
+  auto& vertices = database.graph().vertices();
+  const int workers = omp_in_parallel() ? 1 : std::max(1, std::min({_threads, static_cast<int>(vertices.size() / 128), omp_get_thread_limit()}));
+  PhaseProgress progress("slack", "vertices", vertices.size());
+  if (workers == 1) {
+    for (auto& vertex : vertices) {
+      progress.visit();
+      update(vertex);
+    }
+    progress.finish();
+    return;
   }
+  std::vector<std::exception_ptr> errors(workers);
+  std::atomic<bool> failed{false};
+#pragma omp parallel num_threads(workers)
+  {
+    std::size_t pending = 0;
+#pragma omp for schedule(static) nowait
+    for (std::size_t index = 0; index < vertices.size(); ++index) {
+      if (failed.load(std::memory_order_relaxed))
+        continue;
+      try {
+        update(vertices[index]);
+        if (++pending == 256) {
+          progress.completeBatch(pending);
+          pending = 0;
+        }
+      } catch (...) {
+        errors[omp_get_thread_num()] = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+    try {
+      progress.completeBatch(pending);
+    } catch (...) {
+      errors[omp_get_thread_num()] = std::current_exception();
+    }
+  }
+  for (const auto& error : errors)
+    if (error)
+      std::rethrow_exception(error);
+  progress.finish();
 }
 
 }  // namespace ista

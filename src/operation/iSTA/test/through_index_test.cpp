@@ -28,8 +28,8 @@ std::vector<int32_t> reference(Database& db, std::vector<int32_t> state, const s
       auto pin = db.network().pins().find(sink);
       bool direct = names.contains({ExceptionObjectType::kPin, sink})
                     || (pin != db.network().pins().end()
-                        && (names.contains({ExceptionObjectType::kCell, pin->second.get_instance_name()})
-                            || names.contains({ExceptionObjectType::kNet, pin->second.get_net_name()})));
+                        && (names.contains({ExceptionObjectType::kCell, pin->second.get_instance_name(db.strings())})
+                            || names.contains({ExceptionObjectType::kNet, pin->second.get_net_name(db.strings())})));
       int crossing = direct ? std::numeric_limits<int>::max() : std::numeric_limits<int>::min();
       for (const auto& object : names) {
         if (object.type != ExceptionObjectType::kPin)
@@ -56,8 +56,8 @@ std::vector<int32_t> reference(Database& db, std::vector<int32_t> state, const s
 void addPin(Database& db, const std::string& name, const std::string& instance, const std::string& net, PinDirection direction, size_t order)
 {
   auto& pin = db.network().pins()[name];
-  pin.set_instance_name(instance);
-  pin.set_net_name(net);
+  pin.set_instance_name(db.strings(), instance);
+  pin.set_net_name(db.strings(), net);
   pin.set_direction(direction);
   db.network().hierarchyIndices()[instance] = order;
 }

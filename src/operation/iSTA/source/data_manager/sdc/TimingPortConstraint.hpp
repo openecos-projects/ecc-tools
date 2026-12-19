@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "common/TimingValues.hpp"
 
 #include <algorithm>
 #include <map>
@@ -170,7 +171,7 @@ class TimingPortConstraint
     }
     return &_driving_cell_map.at(analysis_type).at(trans_type);
   }
-  const std::map<AnalysisType, std::map<TransType, TimingDrivingCell>>& drivingCells() const { return _driving_cell_map; }
+  const SparseEnumTable<TimingDrivingCell, AnalysisType, TransType>& drivingCells() const { return _driving_cell_map; }
   bool get_has_load() const { return !_loads.empty(); }
   void removeClock(const std::string& name)
   {
@@ -216,7 +217,8 @@ class TimingPortConstraint
     // while preserving other explicitly assigned transition values.
     _driving_cell_map.clear();
     for (auto& [mode, edges] : _input_drive_type_map)
-      std::erase_if(edges, [](const auto& value) { return value.second == TimingInputDriveType::kDrivingCell; });
+      for (auto edge : {TransType::kNone, TransType::kRise, TransType::kFall})
+        if (edges.contains(edge) && edges.at(edge) == TimingInputDriveType::kDrivingCell) edges.erase(edge);
     _input_transition = input_transition;
     _input_transition_map[analysis_type][trans_type] = input_transition;
     _input_drive_type_map[analysis_type][trans_type] = TimingInputDriveType::kInputTransition;
@@ -316,9 +318,9 @@ class TimingPortConstraint
 
   std::string _port_name;
   double _input_transition = 0.0;
-  std::map<AnalysisType, std::map<TransType, double>> _input_transition_map;
-  std::map<AnalysisType, std::map<TransType, TimingInputDriveType>> _input_drive_type_map;
-  std::map<AnalysisType, std::map<TransType, TimingDrivingCell>> _driving_cell_map;
+  AnalysisEdgeValues _input_transition_map;
+  EnumTable<TimingInputDriveType, AnalysisType, TransType> _input_drive_type_map;
+  SparseEnumTable<TimingDrivingCell, AnalysisType, TransType> _driving_cell_map;
   std::vector<TimingIoDelay> _input_delay_list;
   std::vector<TimingIoDelay> _output_delay_list;
   std::vector<TimingPortLoad> _loads;

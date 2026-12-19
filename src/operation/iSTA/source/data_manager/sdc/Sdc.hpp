@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "common/TimingValues.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -103,7 +104,7 @@ class TimingLoadConstraint
   void set(AnalysisType analysis_type, TransType trans_type, double value) { _load_map[analysis_type][trans_type] = value; }
 
  private:
-  std::map<AnalysisType, std::map<TransType, double>> _load_map;
+  AnalysisEdgeValues _load_map;
 };
 
 class Sdc

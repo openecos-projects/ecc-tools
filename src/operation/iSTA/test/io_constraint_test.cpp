@@ -17,14 +17,14 @@ int main()
   auto& port = database.network().pins()["io"];
   port.set_is_port(true);
   port.set_direction(PinDirection::kInout);
-  port.set_full_name("io");
+  port.set_full_name(database.strings(), "io");
   database.network().nets()["io"].set_net_name("io");
   database.network().nets()["io"].set_driver_pin("io");
   database.network().nets()["io"].set_load_pin_list({"receiver:I"});
-  port.set_net_name("io");
+  port.set_net_name(database.strings(), "io");
   database.network().instances()["receiver"].set_cell_name("PAD");
-  database.network().pins()["receiver:I"].set_instance_name("receiver");
-  database.network().pins()["receiver:I"].set_pin_name("I");
+  database.network().pins()["receiver:I"].set_instance_name(database.strings(), "receiver");
+  database.network().pins()["receiver:I"].set_pin_name(database.strings(), "I");
   database.network().nets()["wire"].set_net_name("wire");
   auto& cell = database.liberty().get_cell_map()["PAD"];
   cell.set_cell_name("PAD");

@@ -59,8 +59,8 @@ class SdfWriter
   bool hasSdfCellDelay(Instance& instance);
   bool hasSdfTimingCheck(Instance& instance);
   void outputSdfCellDelay(std::ostream& sdf_file, Instance& instance);
-  void outputSdfCellArcDelayMap(std::ostream& sdf_file, std::string& source_port_name, std::string& sink_port_name, SdfCellArcDelayMap& cell_arc_delay_map);
-  void outputSdfCellArc(std::ostream& sdf_file, std::string& source_port_name, std::string& sink_port_name, std::string& condition, TransType input_trans_type,
+  void outputSdfCellArcDelayMap(std::ostream& sdf_file, const std::string& source_port_name, const std::string& sink_port_name, SdfCellArcDelayMap& cell_arc_delay_map);
+  void outputSdfCellArc(std::ostream& sdf_file, const std::string& source_port_name, const std::string& sink_port_name, const std::string& condition, TransType input_trans_type,
                         SdfDelay& sdf_delay, SdfDelay* retaining = nullptr);
   void outputSdfTimingCheckList(std::ostream& sdf_file, Instance& instance);
   void outputSdfTimingCheck(std::ostream& sdf_file, Instance& instance, TimingCheckArc& timing_check_arc);

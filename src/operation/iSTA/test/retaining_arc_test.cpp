@@ -26,7 +26,7 @@ static void verify(const char* path)
   instance.set_instance_name("u"); instance.set_cell_name("memory");
   for (const char* name : {"CLK", "EN", "Q", "R"}) {
     auto& pin = db.network().pins()[std::string("u:") + name];
-    pin.set_full_name(std::string("u:") + name); pin.set_instance_name("u"); pin.set_pin_name(name);
+    pin.set_full_name(db.strings(), std::string("u:") + name); pin.set_instance_name(db.strings(), "u"); pin.set_pin_name(db.strings(), name);
   }
   DelayCalculator calculator(db, config);
   std::size_t cell_index = 0;
@@ -41,8 +41,8 @@ static void verify(const char* path)
                 && cell_arc.get_timing_arc_list()[0].get_arc_idx() != cell_arc.get_timing_arc_list()[1].get_arc_idx(),
             "retaining candidate lost its distinct identity");
     auto& arc = db.graph().arcs().emplace_back();
-    arc.set_type(ArcType::kCell); arc.set_owner_name("u"); arc.set_source_pin("u:CLK"); arc.set_sink_pin(pin);
-    arc.setLibertyArcId(LibertyArcId{"memory", cell_index++});
+    arc.set_type(ArcType::kCell); arc.set_owner_name(db.strings(), "u"); arc.set_source_pin(db.strings(), "u:CLK"); arc.set_sink_pin(db.strings(), pin);
+    arc.setLibertyArcId(db.strings(), LibertyArcId{"memory", cell_index++});
     for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) for (auto edge : {ista::TransType::kRise, ista::TransType::kFall}) {
       auto result = calculator.cellDelay(pin, cell_arc, mode, trigger, edge, .2);
       auto graph_result = calculator.arcDelay(arc, mode, trigger, edge, .2);
@@ -70,8 +70,8 @@ static void verify(const char* path)
   require(both.str().find("R (RETAIN (0.5000000000::0.5000000000) ())") != std::string::npos,
           "missing retain fall was serialized as a shared rise/fall value");
   for (auto& arc : db.graph().arcs()) {
-    if (arc.get_sink_pin() != "u:Q") continue;
-    auto& family = *db.liberty().findCellArc(*arc.libertyArcId());
+    if (arc.get_sink_pin(db.strings()) != "u:Q") continue;
+    auto& family = *db.liberty().findCellArcView(*arc.libertyArcId(db.strings()));
     for (auto& variant : family.get_timing_arc_list())
       if (!variant.isRetaining()) arc.get_timing_arc_delay_map().erase(variant.get_arc_idx());
     arc.get_graph_delay_map()[AnalysisType::kMin][ista::TransType::kRise][ista::TransType::kRise] = .5;

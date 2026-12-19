@@ -11,7 +11,6 @@
 
 namespace ista {
 class Network;
-class ParasiticNet;
 
 struct SpefElement
 {
@@ -35,7 +34,6 @@ struct SpefBinding
   struct Connection
   {
     std::string name;
-    spef::Coord coordinate;
     bool internal = false;
   };
   std::vector<Connection> conns;
@@ -66,7 +64,9 @@ struct SpefNameSyntax
   std::unordered_set<std::string_view> declared_nets;
 
   bool read(const spef::Exchange& file);
+  std::string couplingName(const std::string& name, spef::NameOrigin origin) const;
   SpefNetMatch findNet(const Network& network, const spef::Net& source) const;
-  SpefBinding::Status bind(const Network& network, const spef::Net& source, const std::string& target, ParasiticNet* previous, SpefBinding& result) const;
+  SpefBinding::Status bind(const Network& network, const spef::Net& source, const std::string& target, const std::unordered_set<std::string>* previous,
+                           SpefBinding& result) const;
 };
 }  // namespace ista

@@ -27,11 +27,11 @@ static void makeDesign(Database& database, double input_delay, double output_del
   auto& network = database.network();
   for (const auto* name : {"in", "out"}) {
     auto& pin = network.pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(name);
+    pin.set_full_name(database.strings(), name);
+    pin.set_pin_name(database.strings(), name);
     pin.set_is_port(true);
     pin.set_direction(std::string(name) == "in" ? PinDirection::kInput : PinDirection::kOutput);
-    pin.set_net_name("wire");
+    pin.set_net_name(database.strings(), "wire");
   }
   auto& net = network.nets()["wire"];
   net.set_net_name("wire");
@@ -83,9 +83,9 @@ static void structuralFfPath()
 
   auto add_pin = [&](const std::string& name, const std::string& instance, const std::string& pin_name, PinDirection direction, bool is_port) {
     auto& pin = database.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(pin_name);
-    pin.set_instance_name(instance);
+    pin.set_full_name(database.strings(), name);
+    pin.set_pin_name(database.strings(), pin_name);
+    pin.set_instance_name(database.strings(), instance);
     pin.set_is_port(is_port);
     pin.set_direction(direction);
     if (!instance.empty())
@@ -115,7 +115,7 @@ static void structuralFfPath()
     net.set_net_name(name);
     net.set_pin_name_list(std::move(pins));
     for (const auto& pin : net.get_pin_name_list())
-      database.network().pins().at(pin).set_net_name(name);
+      database.network().pins().at(pin).set_net_name(database.strings(), name);
   };
   add_net("data_net", {"data", "inv:A", "buf:A", "unclocked:CK", "unclocked:D", "latch:GN"});
   add_net("inv_net", {"inv:Y", "merge:A"});

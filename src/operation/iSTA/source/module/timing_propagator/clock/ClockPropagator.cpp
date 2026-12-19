@@ -47,7 +47,7 @@ void ClockPropagator::propagateSources(std::vector<ClockSource>& sources)
     propagateClockSlewDelay(clock);
     for (int32_t vertex_idx : database.graph().vertexOrder()) {
       GraphVertex& vertex = database.graph().vertices()[vertex_idx];
-      std::string& pin_name = vertex.get_pin_name();
+      const std::string& pin_name = vertex.get_pin_name();
       if (TimingPoint& timing_point = vertex.get_timing_point();
           !timing_point.has_clock_state(clock.get_clock_name()) || ClockNetworkBuilder(_database).stopsAt(pin_name)) {
         continue;
@@ -69,7 +69,7 @@ void ClockPropagator::propagateClockSlewDelay(ClockSource& clock)
   Database& database = _database;
   for (int32_t vertex_idx : database.graph().vertexOrder()) {
     GraphVertex& vertex = database.graph().vertices()[vertex_idx];
-    std::string& pin_name = vertex.get_pin_name();
+    const std::string& pin_name = vertex.get_pin_name();
     TimingPoint& timing_point = vertex.get_timing_point();
     if (!timing_point.has_clock_state(clock.get_clock_name()) || ClockNetworkBuilder(_database).stopsAt(pin_name)) {
       continue;

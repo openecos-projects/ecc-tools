@@ -28,25 +28,24 @@ namespace ista {
 class DataSlewPropagator
 {
  public:
-  explicit DataSlewPropagator(Database& database, DelayCalculator& delay) : _database(database), _delay(delay), _path_query(database) {}
+  explicit DataSlewPropagator(Database& database, DelayCalculator& delay, int threads = 1)
+      : _database(database), _delay(delay), _path_query(database), _threads(threads) {}
   void propagate();
 
  private:
   bool shouldStopDataSlewPropagation(Arc& arc);
-  static bool constant_driven_arc_enabled();
-  bool is_constant_driven_arc(Arc& arc);
-  static bool cell_arc_slew_enabled();
   void propagateDataSlewDelayArc(std::size_t arc_idx);
-  void propagateDataSlewDelayArc(std::size_t arc_idx, AnalysisType analysis_type, TransType input_trans_type, bool force = true);
+  void propagateDataSlewDelayArc(std::size_t arc_idx, AnalysisType analysis_type, TransType input_trans_type);
   void updateDataSlewDelay(Arc& arc, TimingPoint& source_point, TimingPoint& sink_point, AnalysisType analysis_type, TransType input_trans_type,
-                           TransType output_trans_type, bool force = false);
-  void updateGraphArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double arc_delay, bool force = false);
-  void updateDataSlew(TimingPoint& timing_point, AnalysisType analysis_type, TransType trans_type, double data_slew, bool force = false);
+                           TransType output_trans_type);
+  void updateGraphArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double arc_delay);
+  void updateDataSlew(TimingPoint& timing_point, AnalysisType analysis_type, TransType trans_type, double data_slew);
   bool hasDataSlew(TimingPoint& timing_point, AnalysisType analysis_type, TransType trans_type);
   bool isBetterDelay(double candidate_delay, double current_delay, AnalysisType analysis_type);
   bool isBetterSlew(double candidate_slew, double current_slew, AnalysisType analysis_type);
   Database& _database;
   DelayCalculator& _delay;
   TimingStateQuery _path_query;
+  int _threads;
 };
 }  // namespace ista

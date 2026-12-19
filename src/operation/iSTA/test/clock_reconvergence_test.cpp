@@ -22,14 +22,14 @@ void inoutSource()
     pin.set_is_port(true);
     pin.set_load_vertex_idx(graph.vertices().size());
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&graph.points()[name]);
   }
   auto& pin = db.network().pins().at("clk");
   pin.set_direction(PinDirection::kInout);
   pin.set_driver_vertex_idx(graph.vertices().size());
   auto& driver = graph.vertices().emplace_back();
-  driver.set_pin_name("clk");
+  driver.set_pin_name(db.strings(), "clk");
   driver.set_is_driver(true);
   driver.set_timing_point(&graph.driverPoints()["clk"]);
   auto& clock = db.sdc().get_clock_map()["core"];
@@ -76,7 +76,7 @@ int main()
     pin.set_is_port(true);
     pin.set_load_vertex_idx(graph.vertices().size());
     GraphVertex vertex;
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(database.strings(), name);
     vertex.set_timing_point(&graph.points()[name]);
     graph.vertices().push_back(vertex);
   }
@@ -103,15 +103,15 @@ int main()
   buffer.get_pin_name_list() = {"root"};
   auto& root_pin = database.network().pins()["root"];
   root_pin.set_is_port(false);
-  root_pin.set_instance_name("buffer");
-  root_pin.set_net_name("leaves");
+  root_pin.set_instance_name(graph.strings(), "buffer");
+  root_pin.set_net_name(graph.strings(), "leaves");
   root_pin.set_direction(PinDirection::kOutput);
   auto& net = database.network().nets()["leaves"];
   net.get_load_pin_list() = {"launch", "capture"};
   for (const auto* name : {"launch", "capture"}) {
     auto& pin = database.network().pins()[name];
     pin.set_is_port(false);
-    pin.set_instance_name(name);
+    pin.set_instance_name(database.strings(), name);
     auto& instance = database.network().instances()[name];
     instance.set_is_sequential(true);
     instance.set_clock_pin_name(name);
@@ -120,7 +120,7 @@ int main()
   source_pin.set_is_port(true);
   source_pin.set_load_vertex_idx(3);
   auto& source_vertex = graph.vertices().emplace_back();
-  source_vertex.set_pin_name("source");
+  source_vertex.set_pin_name(database.strings(), "source");
   source_vertex.set_timing_point(&graph.points()["source"]);
   for (const auto* clock : {"launch_clock", "capture_clock"})
     for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
