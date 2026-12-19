@@ -856,6 +856,116 @@ TEST_F(IfpNativeAdapterTest, MacroStagePreservesNonPlacementStateAndPublishesBlo
   EXPECT_NE(blockage.flags & eccdb::DesignBlockageFlag::kExceptPgNet, 0u);
 }
 
+TEST_F(IfpNativeAdapterTest, RecognizesCornerSitesAndDirectionalEndcapsWithoutTreatingRowEndcapsAsCorners)
+{
+  using Type = eccdb::LibraryCellMasterType;
+  const auto pad = library.siteStorage().createSite(
+      {.name = "PAD", .width = 10, .height = 10, .site_class = eccdb::LibrarySiteClass::kPad});
+  const auto corner = library.siteStorage().createSite(
+      {.name = "CORNER", .width = 10, .height = 10, .site_class = eccdb::LibrarySiteClass::kCorner});
+  auto& masters = library.cellMasterStorage();
+  static_cast<void>(masters.createCellMaster({.name = "SITE_ONLY", .type = Type::kCore, .site = corner, .width = 10, .height = 10}));
+  auto add = [&](const char* name, Type type) {
+    static_cast<void>(masters.createCellMaster({.name = name, .type = type, .site = pad, .width = 10, .height = 10}));
+  };
+  add("TL", Type::kEndcapTopLeft);
+  add("TR", Type::kEndcapTopRight);
+  add("BL", Type::kEndcapBottomLeft);
+  add("BR", Type::kEndcapBottomRight);
+  add("END", Type::kEndcap);
+  add("PRE", Type::kEndcapPre);
+  add("POST", Type::kEndcapPost);
+
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  const auto& cells = FPDM.getDatabase().get_cell_master_map();
+  for (const auto* name : {"SITE_ONLY", "TL", "TR", "BL", "BR"}) {
+    EXPECT_TRUE(cells.at(name).get_corner()) << name;
+  }
+  for (const auto* name : {"END", "PRE", "POST", "CORECELL"}) {
+    EXPECT_FALSE(cells.at(name).get_corner()) << name;
+  }
+}
+
+TEST_F(IfpNativeAdapterTest, HonorsConfiguredCornerMasterOnlyInIoCellMode)
+{
+  for (const auto* name : {"RING_CORNER", "RING_CORNER_ALT"}) {
+    static_cast<void>(library.cellMasterStorage().createCellMaster(
+        {.name = name, .type = eccdb::LibraryCellMasterType::kEndcap, .width = 10, .height = 10}));
+  }
+  auto& config = FPDM.getConfig();
+  config.io_cell_definition_file = IFP_TEST_IO_DEFINITION;
+  config.io_placer_mode = ifp::IOPlacerMode::kIOPin;
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  EXPECT_FALSE(FPDM.getDatabase().get_cell_master_map().at("RING_CORNER").get_corner());
+
+  config.io_placer_mode = ifp::IOPlacerMode::kIOCell;
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  const auto& cells = FPDM.getDatabase().get_cell_master_map();
+  EXPECT_TRUE(cells.at("RING_CORNER").get_corner());
+  EXPECT_FALSE(cells.at("RING_CORNER_ALT").get_corner());
+}
+
+TEST_F(IfpNativeAdapterTest, ChecksIoCellDefinitionBeforeCreatingSupplyNets)
+{
+  auto& config = FPDM.getConfig();
+  config.io_placer_mode = ifp::IOPlacerMode::kIOCell;
+  config.io_cell_definition_file = std::string(IFP_TEST_IO_DEFINITION) + ".missing";
+  config.pg_connect_list.emplace_back().set_net_name("VDDIO");
+  EXPECT_THROW(FPI.wrapDatabase(), std::runtime_error);
+  EXPECT_FALSE(design.netlistStorage().findRegularNet("VDDIO"));
+
+  config.io_placer_mode = ifp::IOPlacerMode::kIOPin;
+  EXPECT_NO_THROW(FPI.wrapDatabase());
+}
+
+TEST_F(IfpNativeAdapterTest, ComputesCoreDemandWithoutPadsPhysicalCellsOrSupplyOnlyDecaps)
+{
+  using Type = eccdb::LibraryCellMasterType;
+  using Source = eccdb::DesignInstanceSource;
+  eccdb::InstanceService instances{context};
+  auto add = [&](const char* name, Type type, Source source = Source::kNetlist) {
+    const auto id = library.cellMasterStorage().createCellMaster({.name = name, .type = type, .width = 20, .height = 10});
+    static_cast<void>(instances.create({.name = name, .master = id, .source = source}));
+  };
+  // The fixture's CORECELL has only a VDD pin. Count both kinds of logic, the macro and the timing buffer.
+  const auto gate = library.cellMasterStorage().createCellMaster({.name = "GATE", .type = Type::kCore, .width = 20, .height = 10});
+  static_cast<void>(library.masterTermStorage().createMasterTerm(
+      gate, {.name = "A", .direction = eccdb::LibraryMasterTermDirection::kInput, .use = eccdb::LibraryMasterTermUse::kSignal}));
+  static_cast<void>(instances.create({.name = "U_GATE", .master = gate}));
+  add("LOGIC", Type::kCore);
+  add("SRAM", Type::kBlock, Source::kUser);
+  add("BUFFER", Type::kCore, Source::kTiming);
+  add("PHYSICAL", Type::kCore, Source::kDist);
+  add("PAD", Type::kPadInput);
+  add("AREA_IO", Type::kPadAreaIo);
+  add("FILL", Type::kPadSpacer);
+  add("END", Type::kEndcapPre);
+  add("COVER", Type::kCoverBump);
+  add("RING", Type::kRing);
+  add("TAP", Type::kCoreWelltap);
+  add("ANTENNA", Type::kCoreAntennaCell);
+  add("SPACER", Type::kCoreSpacer);
+  add("RING_CORNER", Type::kCore);
+  auto& config = FPDM.getConfig();
+  config.io_placer_mode = ifp::IOPlacerMode::kIOCell;
+  config.io_cell_definition_file = IFP_TEST_IO_DEFINITION;
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  EXPECT_DOUBLE_EQ(FPDM.getDatabase().get_cell_area(), 800.0 / 1000 / 1000);
+  EXPECT_EQ(FPDM.getDatabase().get_instance_list().size(), 16u);
+}
+
+TEST_F(IfpNativeAdapterTest, RejectsOverflowInsteadOfWrappingCoreDemand)
+{
+  constexpr uint32_t size = 2'000'000'000;
+  const auto block = library.cellMasterStorage().createCellMaster(
+      {.name = "LARGE", .type = eccdb::LibraryCellMasterType::kBlock, .width = size, .height = size});
+  eccdb::InstanceService instances{context};
+  for (int i = 0; i < 5; ++i) {
+    static_cast<void>(instances.create({.name = "BLOCK" + std::to_string(i), .master = block}));
+  }
+  EXPECT_THROW(FPI.wrapDatabase(), std::overflow_error);
+}
+
 TEST_F(IfpNativeAdapterTest, WrapsMacroPortsAndWritesRouteHalo)
 {
   const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 2});

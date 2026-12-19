@@ -10,6 +10,7 @@ add_executable(ifp_native_adapter_test
 
 target_compile_features(ifp_native_adapter_test PUBLIC cxx_std_20)
 target_compile_definitions(ifp_native_adapter_test PRIVATE
+    IFP_TEST_IO_DEFINITION="${CMAKE_CURRENT_SOURCE_DIR}/io_cells.json"
     IFP_TEST_CONFIG="${CMAKE_SOURCE_DIR}/test/fixtures/gcd/v2/config/floorplan_ecc.json")
 
 

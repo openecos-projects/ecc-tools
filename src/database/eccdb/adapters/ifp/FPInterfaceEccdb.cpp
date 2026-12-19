@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -32,6 +33,7 @@
 #include "design/netlist/storage/DesignNetlistStorage.h"
 #include "design/routing/component/RoutingComponents.h"
 #include "design/routing/via/ViaComponents.h"
+#include "json.hpp"
 #include "library/LibraryStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_port/model/MasterPortComponents.h"
@@ -94,6 +96,24 @@ PlacementOrientation toFpOrientation(eccdb::DesignOrientation orientation) noexc
   return PlacementOrientation::kNone;
 }
 
+std::string configuredCornerMaster(const Config& config)
+{
+  const auto& path = config.io_cell_definition_file;
+  if (config.io_placer_mode != IOPlacerMode::kIOCell || path.empty()) {
+    return {};
+  }
+  std::ifstream stream(path);
+  if (!stream) {
+    throw std::runtime_error("Cannot read IO cell definition '" + path + "'.");
+  }
+  try {
+    const auto definition = nlohmann::json::parse(stream);
+    return definition.value("corner", nlohmann::json::object()).value("master", "");
+  } catch (const nlohmann::json::exception& error) {
+    throw std::invalid_argument("Invalid IO cell definition '" + path + "': " + error.what());
+  }
+}
+
 bool isPad(eccdb::LibraryCellMasterType type) noexcept
 {
   using Type = eccdb::LibraryCellMasterType;
@@ -109,6 +129,22 @@ bool isPadFiller(eccdb::LibraryCellMasterType type) noexcept
 bool isSpacer(eccdb::LibraryCellMasterType type) noexcept
 {
   return type == eccdb::LibraryCellMasterType::kCoreSpacer;
+}
+
+uint64_t coreDemandArea(const eccdb::LibraryCellMaster& master, const CellMaster& cell)
+{
+  using Type = eccdb::LibraryCellMasterType;
+  const auto type = master.type;
+  if (cell.get_corner() || cell.get_pad() || cell.get_pad_filler() || cell.get_spacer() || type == Type::kPadAreaIo
+      || type == Type::kCover || type == Type::kCoverBump || type == Type::kRing || type == Type::kCoreWelltap
+      || type == Type::kCoreAntennaCell || (type >= Type::kEndcap && type <= Type::kEndcapBottomRight)) {
+    return 0;
+  }
+  // PG-only CORE decaps occupy rows but do not drive die sizing. A pinless CORE still counts.
+  if (type == Type::kCore && !master.terms.empty() && cell.get_signal_pin_count() == 0) {
+    return 0;
+  }
+  return uint64_t{master.width} * master.height;
 }
 
 IOPinDirection toFpIoDirection(eccdb::LibraryMasterTermDirection direction) noexcept
@@ -401,6 +437,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   }
   auto& context = *_database_context;
   const auto& config = FPDM.getConfig();
+  const auto corner_master = configuredCornerMaster(config);
   if (!_macro_only && config.io_placer_mode == IOPlacerMode::kIOCell) {
     auto& netlist = context.design().netlistStorage();
     for (const auto& rule : config.pg_connect_list) {
@@ -438,6 +475,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     }
     database.get_site_map().insert_or_assign(source.name, std::move(target));
   });
+  std::unordered_map<eccdb::LibraryEntity, uint64_t> demand_by_master;
   physical.forEachMaster([&](eccdb::LibraryCellMasterId id, const eccdb::LibraryCellMaster& source) {
     CellMaster target;
     target.set_name(source.name);
@@ -449,7 +487,11 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     target.set_block(isMacro(source.type));
     target.set_pad_filler(source.pad_filler || isPadFiller(source.type));
     target.set_spacer(source.core_filler || isSpacer(source.type));
-    target.set_corner(source.site.has_value() && physical.site(*source.site).site_class == eccdb::LibrarySiteClass::kCorner);
+    // A directional corner may use a PAD site, while PRE/POST endcaps still require rows.
+    using Type = eccdb::LibraryCellMasterType;
+    const bool corner_endcap = source.type >= Type::kEndcapTopLeft && source.type <= Type::kEndcapBottomRight;
+    const bool corner_site = source.site && physical.site(*source.site).site_class == eccdb::LibrarySiteClass::kCorner;
+    target.set_corner(corner_endcap || corner_site || (!corner_master.empty() && source.name == corner_master));
     for (auto term_id : context.library()->masterTermStorage().masterTerms(id)) {
       const auto& term = physical.masterTerm(term_id);
       const bool power = term.use == eccdb::LibraryMasterTermUse::kPower;
@@ -498,6 +540,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
         shape.set_rect(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
       }});
     }
+    demand_by_master.emplace(id.entity(), coreDemandArea(source, target));
     database.get_cell_master_map().insert_or_assign(source.name, std::move(target));
   });
 
@@ -555,7 +598,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     database.get_row_list().push_back(std::move(target));
   });
 
-  double cell_area = 0.0;
+  uint64_t cell_area = 0;
   physical.forEachInstance([&](eccdb::DesignInstanceId, const eccdb::DesignInstance& source,
                               std::span<const eccdb::DesignInstanceTermId> terms) {
     const auto& master = physical.master(source.master);
@@ -586,11 +629,16 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     if (pad || target.get_macro()) {
       appendMacroPinShapes(physical, pad || use_macro_placement || !target.get_placed(), terms, target);
     }
-    cell_area += static_cast<double>(master.width) * static_cast<double>(master.height)
-                 / (static_cast<double>(info.database_units_per_micron) * info.database_units_per_micron);
+    if (source.source != eccdb::DesignInstanceSource::kDist) {
+      const auto area = demand_by_master.at(source.master.entity());
+      if (area > std::numeric_limits<uint64_t>::max() - cell_area) {
+        throw std::overflow_error("iFP core demand exceeds the DBU area range");
+      }
+      cell_area += area;
+    }
     database.get_instance_list().push_back(std::move(target));
   });
-  database.set_cell_area(cell_area);
+  database.set_cell_area(static_cast<double>(cell_area) / info.database_units_per_micron / info.database_units_per_micron);
 
   const auto add_net = [&](eccdb::DesignNetId net_id, const eccdb::DesignNet& source) {
     Net target;
