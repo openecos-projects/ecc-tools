@@ -34,6 +34,15 @@ double parseSmallNetLimit(const std::string& text)
     throw std::invalid_argument("-small_net_limit_ps must be finite and nonnegative");
   return value;
 }
+
+bool parseOutputSdf(const std::string& value)
+{
+  if (value == "0" || value == "false")
+    return false;
+  if (value == "1" || value == "true")
+    return true;
+  throw std::invalid_argument("-output_sdf must be 0, 1, false or true");
+}
 }  // namespace
 
 bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std::any>& config_map)
@@ -45,6 +54,14 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
 
   nlohmann::json json;
   config_file >> json;
+
+  const auto& sta = json.contains("STA") ? json.at("STA") : json;
+  for (const auto* key : {"output_sdf", "-output_sdf"}) {
+    if (sta.contains(key)) {
+      const auto& flag = sta.at(key);
+      config_map["-output_sdf"] = parseOutputSdf(flag.is_string() ? flag.get<std::string>() : flag.dump());
+    }
+  }
 
   std::string hierarchy = ecc::getJsonData(json, {"STA", "-hierarchy_verilog"});
   if (!hierarchy.empty())
@@ -69,8 +86,7 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
   if (!value.empty()) {
     config_map.insert(std::make_pair("-timing_path_limit", std::stoi(value)));
   }
-  for (const std::string key :
-       {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
+  for (const std::string key : {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
     value = ecc::getJsonData(json, {"STA", key});
     if (!value.empty()) {
       if (value != "0" && value != "1")
@@ -114,6 +130,8 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
 
 void initStaConfigMapByDict(std::map<std::string, std::string>& config_dict, std::map<std::string, std::any>& config_map)
 {
+  if (config_dict.contains("-output_sdf"))
+    config_map["-output_sdf"] = parseOutputSdf(config_dict.at("-output_sdf"));
   if (config_dict.contains("-hierarchy_verilog"))
     config_map["-hierarchy_verilog"] = config_dict["-hierarchy_verilog"];
   if (config_dict.count("-temp_directory_path") > 0 && !config_dict["-temp_directory_path"].empty()) {
@@ -131,8 +149,7 @@ void initStaConfigMapByDict(std::map<std::string, std::string>& config_dict, std
   if (config_dict.count("-timing_path_limit") > 0 && !config_dict["-timing_path_limit"].empty()) {
     config_map["-timing_path_limit"] = std::stoi(config_dict["-timing_path_limit"]);
   }
-  for (const std::string key :
-       {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
+  for (const std::string key : {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
     const auto found = config_dict.find(key);
     if (found != config_dict.end() && !found->second.empty()) {
       const std::string& value = found->second;

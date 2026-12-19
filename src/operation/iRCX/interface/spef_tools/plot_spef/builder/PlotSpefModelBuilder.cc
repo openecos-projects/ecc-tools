@@ -20,6 +20,9 @@
  */
 #include "builder/PlotSpefModelBuilder.hh"
 
+#include <stdexcept>
+
+#include "GzipStream.h"
 #include "ParallelUtils.hh"
 #include "PathUtils.hh"
 #include "RCXHeader.hpp"
@@ -266,15 +269,14 @@ class TextGeometryAugmenter
 
   auto run() -> void
   {
-    std::ifstream file(config_.spef_file);
-    if (!file.is_open()) {
-      return;
-    }
-
+    ecc::BufferedGzipInput file(config_.spef_file);
     std::string line;
-    while (std::getline(file, line)) {
+    bool ok;
+    while (file.getline(line, ok)) {
       scanLine(line);
     }
+    if (!file.finish() || !ok)
+      throw std::runtime_error("Failed to read SPEF geometry: " + config_.spef_file);
   }
 
  private:

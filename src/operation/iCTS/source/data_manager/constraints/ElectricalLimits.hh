@@ -102,6 +102,11 @@ class ScopedElectricalLimits
     return _clock_scoped.at(static_cast<std::size_t>(rule)).at(clock_path);
   }
 
+  [[nodiscard]] auto hasNamedPinLimits(bool top_level) const -> bool
+  {
+    return !_by_scope.at(index(top_level ? SdcElectricalScope::kPort : SdcElectricalScope::kPin)).empty();
+  }
+
   [[nodiscard]] auto hasExplicitPortLimit(SdcElectricalRule rule, std::string_view port_name) const -> bool
   {
     const auto& entries = _by_scope.at(index(SdcElectricalScope::kPort));

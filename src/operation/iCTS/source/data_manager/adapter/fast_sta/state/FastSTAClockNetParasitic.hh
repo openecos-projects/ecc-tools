@@ -25,7 +25,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -55,27 +59,59 @@ struct FastStaPiModel
 
 struct FastStaRcNode
 {
-  std::string name;
-  double ground_cap_pf = 0.0;
-  double coupling_cap_pf = 0.0;
+  struct Details
+  {
+    std::string name;
+    std::vector<FastStaNodeId> terminals;
+    double ground_cap_pf = 0.0;
+    double coupling_cap_pf = 0.0;
+    double cap_pf = 0.0;
+    double downstream_cap_pf = 0.0;
+    double elmore_delay_ns = 0.0;
+    std::array<std::array<double, 2U>, 2U> elmore_delay_ns_by_timing{};
+    int routing_layer = -1;
+  };
+
   double wire_cap_pf = 0.0;
   double driver_wire_cap_pf = 0.0;
-  // Lateral (LEF edge) share of wire_cap_pf. It is grounded in the early
-  // analysis and fully Miller-coupled in the late analysis, which bounds the
-  // unknown neighbor switching without fabricating neighbor geometry.
+  // The lateral share of wire capacitance is grounded early and
+  // fully Miller-coupled late.
   double lateral_cap_pf = 0.0;
   double pin_cap_pf = 0.0;
-  double cap_pf = 0.0;
-  double driver_cap_pf = 0.0;
-  double downstream_cap_pf = 0.0;
-  double driver_downstream_cap_pf = 0.0;
-  double elmore_delay_ns = 0.0;
-  std::array<std::array<double, 2U>, 2U> elmore_delay_ns_by_timing{};
   FastStaNodeId terminal_node_id = kInvalidFastStaNodeId;
-  std::vector<FastStaNodeId> terminal_node_ids;
   FastStaPoint location{};
-  int routing_layer = -1;
+
+  FastStaRcNode() = default;
+
+  FastStaRcNode(double wire_cap, FastStaNodeId terminal) : wire_cap_pf(wire_cap), terminal_node_id(terminal) {}
+
+  [[nodiscard]] auto details() const -> const Details&
+  {
+    static const Details empty{};
+    return _details ? *_details : empty;
+  }
+
+  auto editDetails() -> Details&
+  {
+    if (!_details) {
+      _details = std::make_shared<Details>();
+    } else if (!_details.unique()) {
+      _details = std::make_shared<Details>(*_details);
+    }
+    return *_details;
+  }
+
+ private:
+  std::shared_ptr<Details> _details;
 };
+
+static_assert(sizeof(FastStaRcNode) <= 64U);
+
+inline auto FastStaRcNodeName(const std::string& net_name, const FastStaRcNode& node) -> std::string
+{
+  const auto& name = node.details().name;
+  return name.empty() ? net_name + "@(" + std::to_string(node.location.x_dbu) + "," + std::to_string(node.location.y_dbu) + ")" : name;
+}
 
 struct FastStaRcEdge
 {
@@ -89,29 +125,100 @@ struct FastStaRcEdge
   double driver_capacitance_pf = 0.0;
 };
 
+using FastStaElmoreProfile = std::array<std::array<double, 2U>, 2U>;
+
+using FastStaTimingPiModels = std::array<std::array<FastStaPiModel, 2U>, 2U>;
+
+struct FastStaSignalReduction
+{
+  const FastStaElmoreProfile* loads = nullptr;
+  const std::vector<FastStaPiModel>* profiles = nullptr;
+  double lateral_cap_pf = 0.0;
+  std::uint32_t profile_begin = 0U;
+  std::uint32_t node_count = 0U;
+  std::uint32_t edge_count = 0U;
+  std::uint32_t pin_cap_count = 0U;
+  std::array<unsigned char, 4U> profile_indices{};
+
+  [[nodiscard]] auto pi(std::size_t analysis, std::size_t edge) const -> const FastStaPiModel&
+  {
+    return (*profiles)[profile_begin + profile_indices[analysis * 2U + edge]];
+  }
+};
+
+struct FastStaSignalRc
+{
+  std::shared_ptr<const std::vector<FastStaRcSegment>> segment_storage;
+  std::uint32_t segment_begin = 0U;
+  std::uint32_t segment_count = 0U;
+  const FastStaSignalReduction* reduction = nullptr;
+  double wire_resistance_ohm = 0.0;
+  int64_t total_wirelength_dbu = 0;
+  double max_fanout = 0.0;
+
+  [[nodiscard]] auto segments() const -> std::span<const FastStaRcSegment> { return std::span(*segment_storage).subspan(segment_begin, segment_count); }
+};
+
+static_assert(sizeof(FastStaSignalRc) <= 64U);
+
 struct FastStaNetParasitic
 {
   std::vector<FastStaRcNode> rc_nodes;
   std::vector<FastStaRcEdge> rc_edges;
-  std::unordered_map<std::string, FastStaRcNodeId> rc_node_id_by_name;
-  FastStaRcNodeId root_rc_node_id = kInvalidFastStaRcNodeId;
-  FastStaPiModel pi;
-  FastStaPiModel driver_pi;
-  std::array<std::array<FastStaPiModel, 2U>, 2U> pi_by_timing{};
-  std::array<std::array<FastStaPiModel, 2U>, 2U> driver_pi_by_timing{};
-  double ground_cap_pf = 0.0;
-  double coupling_cap_pf = 0.0;
-  double timing_coupling_factor = 0.0;
   double total_cap_pf = 0.0;
-  double driver_total_cap_pf = 0.0;
   // Sum of the RC nodes' lateral shares added to the nominal load at late.
   // The stored load stays nominal for power; spatial cap checks use late load.
   double lateral_cap_pf = 0.0;
+  FastStaPiModel pi;
   bool pre_reduced_pi_elmore = false;
+  bool terminals_are_slots = false;
   bool valid = false;
-  // Driver followed by ordered loads, captured when this geometry is built.
-  // Scalar sizing can update node masters while retaining the existing RC.
-  std::vector<std::string> terminal_cell_masters;
+
+  auto rootRcNodeId() const -> FastStaRcNodeId { return _root == kInvalidRoot ? kInvalidFastStaRcNodeId : _root; }
+  void setRootRcNodeId(FastStaRcNodeId id)
+  {
+    if (id != kInvalidFastStaRcNodeId && id >= kInvalidRoot) {
+      throw std::length_error("FastSTA RC tree has too many nodes");
+    }
+    _root = id == kInvalidFastStaRcNodeId ? kInvalidRoot : static_cast<std::uint32_t>(id);
+  }
+
+  auto driverPiByTiming() const -> const FastStaTimingPiModels&
+  {
+    static const FastStaTimingPiModels empty{};
+    return _details ? _details->driver_pi_by_timing : empty;
+  }
+  auto editDriverPiByTiming() -> FastStaTimingPiModels& { return editDetails().driver_pi_by_timing; }
+
+  auto terminalCellMasters() const -> const std::vector<std::string>&
+  {
+    static const std::vector<std::string> empty;
+    return _details ? _details->terminal_cell_masters : empty;
+  }
+  auto editTerminalCellMasters() -> std::vector<std::string>& { return editDetails().terminal_cell_masters; }
+  void resetReduction() { _details.reset(); }
+
+ private:
+  static constexpr auto kInvalidRoot = std::numeric_limits<std::uint32_t>::max();
+  struct Details
+  {
+    FastStaTimingPiModels driver_pi_by_timing{};
+    // Driver followed by ordered loads as recorded when the geometry was built.
+    std::vector<std::string> terminal_cell_masters;
+  };
+  auto editDetails() -> Details&
+  {
+    if (!_details) {
+      _details = std::make_shared<Details>();
+    } else if (!_details.unique()) {
+      _details = std::make_shared<Details>(*_details);
+    }
+    return *_details;
+  }
+  std::uint32_t _root = kInvalidRoot;
+  std::shared_ptr<Details> _details;
 };
+
+static_assert(sizeof(FastStaNetParasitic) <= 112U);
 
 }  // namespace icts

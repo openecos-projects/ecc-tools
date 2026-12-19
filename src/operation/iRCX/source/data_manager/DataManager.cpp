@@ -16,8 +16,6 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
-#include <tuple>
-
 #include "grid/PatternGrid.hpp"
 #include "Corner.hpp"
 #include "CornerData.hpp"
@@ -181,15 +179,12 @@ void DataManager::buildDatabase()
 std::vector<CornerData> DataManager::buildCornerDataList()
 {
   std::vector<CornerData> result;
-  using SourceKey = std::tuple<std::string, std::size_t, std::size_t>;
-  std::map<SourceKey, std::shared_ptr<const ProcessTechnology>> sources;
+  std::map<std::string, std::shared_ptr<const ProcessTechnology>> sources;
   for (Corner& corner : _config.corner_list) {
     const auto path = std::filesystem::weakly_canonical(corner.get_process_file_path()).string();
-    const auto& options = corner.get_process_options();
-    const SourceKey key{path, options.max_nesting, options.max_expression_nodes};
-    auto& model = sources[key];
+    auto& model = sources[path];
     if (!model) {
-      auto parsed = readProcessFile(path, corner.get_process_options());
+      auto parsed = readProcessFile(path);
       std::ostringstream errors;
       for (const auto& diagnostic : parsed.diagnostics) {
         const auto message = diagnostic.source_name + ":" + std::to_string(diagnostic.begin.line) + ":"
@@ -271,6 +266,8 @@ void DataManager::printConfig()
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.thread_number);
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "output_directory_path");
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.output_directory_path);
+  RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "compress_spef");
+  RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.compress_spef);
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "report_geometry");
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.report_geometry);
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "mapping_file_path");

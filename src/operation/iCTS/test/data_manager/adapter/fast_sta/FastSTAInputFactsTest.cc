@@ -225,16 +225,16 @@ TEST_F(FastSTAInputFactsTestInterface, SourceToSequentialPinsUsesTheirLibraryWit
   context.clock_timing_valid = true;
   icts::FastStaNode clock_source;
   clock_source.kind = icts::FastStaNodeKind::kSource;
-  clock_source.name = "clk";
+  clock_source.setName("clk");
   icts::FastStaNode clock_sink;
   clock_sink.kind = icts::FastStaNodeKind::kSink;
-  clock_sink.name = "ff/CLK";
-  clock_sink.cell_master = "SEQ";
+  clock_sink.setName("ff/CLK");
+  clock_sink.setCellMaster("SEQ");
   context.nodes = {std::move(clock_source), std::move(clock_sink)};
   icts::FastStaNet clock_net;
-  clock_net.name = "clk";
+  clock_net.setName("clk");
   clock_net.driver_node_id = 0U;
-  clock_net.load_node_ids = {1U};
+  clock_net.mutableLoads() = {1U};
   clock_net.load_cap_pf = 0.01;
   context.nets = {std::move(clock_net)};
   ASSERT_TRUE(context.liberty_cell_by_master.empty());
@@ -330,15 +330,24 @@ TEST(FastSTAParsedInputTest, NativeBoundNamesAreExactIdentitiesNotPatterns)
 {
   icts::FastStaContext context;
   context.nodes.resize(2U);
-  context.nodes.at(0U).name = "bus[0]";
+  context.nodes.at(0U).setName("bus[0]");
   context.nodes.at(0U).top_level = true;
-  context.nodes.at(1U).name = "bus0";
+  context.nodes.at(1U).setName("bus0");
   context.nodes.at(1U).top_level = true;
   const icts::SdcObjectRef bound{.kind = icts::SdcObjectKind::kPort, .name = "bus[0]"};
   EXPECT_TRUE(icts::FastStaConstraints::matches(context, bound, 0U));
   EXPECT_FALSE(icts::FastStaConstraints::matches(context, bound, 1U));
   const icts::SdcObjectRef literal_star{.kind = icts::SdcObjectKind::kClock, .name = "*"};
   EXPECT_FALSE(icts::FastStaConstraints::matches(context, literal_star, 0U, "C"));
+}
+
+auto MakeNamedNet(std::string name, icts::FastStaNodeId driver, std::initializer_list<icts::FastStaNodeId> loads) -> icts::FastStaNet
+{
+  icts::FastStaNet net;
+  net.setName(std::move(name));
+  net.setDriver(driver);
+  net.mutableLoads() = loads;
+  return net;
 }
 
 auto ParsedClockGraph(const std::string& commands) -> icts::FastStaContext
@@ -350,14 +359,14 @@ auto ParsedClockGraph(const std::string& commands) -> icts::FastStaContext
   EXPECT_TRUE(context.constraints.ok());
   for (const auto* name : {"clkA", "clkB", "out", "branch", "nested", "inst/A"}) {
     icts::FastStaNode node;
-    node.name = name;
-    node.top_level = node.name != "inst/A";
-    node.input = node.name == "clkA" || node.name == "clkB" || !node.top_level;
+    node.setName(name);
+    node.top_level = node.name() != "inst/A";
+    node.input = node.name() == "clkA" || node.name() == "clkB" || !node.top_level;
     node.output = !node.input;
     node.domain = icts::FastStaNodeDomain::kLogic;
     node.kind = node.input ? icts::FastStaNodeKind::kSource : icts::FastStaNodeKind::kSink;
     node.input_cap_profile_available = true;
-    context.node_id_by_name[node.name] = context.nodes.size();
+    context.node_id_by_name[node.name()] = context.nodes.size();
     context.nodes.push_back(std::move(node));
   }
   context.nodes.at(1U).output_net_ids = {0U};
@@ -365,20 +374,7 @@ auto ParsedClockGraph(const std::string& commands) -> icts::FastStaContext
   context.nodes.at(3U).incoming_net_id = 0U;
   context.nodes.at(2U).output_net_ids = {1U};
   context.nodes.at(4U).incoming_net_id = 1U;
-  context.nets = {{.name = "root",
-                   .driver_node_id = 1U,
-                   .load_node_ids = {2U, 3U},
-                   .load_rc_node_ids = {},
-                   .ignore_terminals = {},
-                   .driver_timing_by_state = {},
-                   .clock_worst_slew_driver_timing = {}},
-                  {.name = "child",
-                   .driver_node_id = 2U,
-                   .load_node_ids = {4U},
-                   .load_rc_node_ids = {},
-                   .ignore_terminals = {},
-                   .driver_timing_by_state = {},
-                   .clock_worst_slew_driver_timing = {}}};
+  context.nets = {MakeNamedNet("root", 1U, {2U, 3U}), MakeNamedNet("child", 2U, {4U})};
   return context;
 }
 
@@ -391,7 +387,7 @@ TEST(FastSTAParsedInputTest, GeneratedClockRequiresItsActualMasterAndSourcePath)
   const auto* generated = icts::FastStaConstraints::clock(context, "G");
   ASSERT_NE(generated, nullptr);
   EXPECT_DOUBLE_EQ(generated->period_ns, 40.0);
-  EXPECT_EQ(context.nodes.at(2U).clock_name, "G");
+  EXPECT_EQ(context.nodes.at(2U).side().clock_name, "G");
 
   auto wrong_master = ParsedClockGraph(ReplaceInput(correct, "-master_clock B", "-master_clock A"));
   const auto master_error = icts::FastStaConstraints::prepare(wrong_master);
@@ -425,7 +421,7 @@ TEST(FastSTAParsedInputTest, GeneratedClockRequiresItsActualMasterAndSourcePath)
   const auto nested_error = icts::FastStaConstraints::prepare(nested);
   ASSERT_FALSE(nested_error.has_value()) << nested_error.value_or("");
   EXPECT_DOUBLE_EQ(icts::FastStaConstraints::clock(nested, "H")->period_ns, 80.0);
-  EXPECT_EQ(nested.nodes.at(4U).clock_name, "H");
+  EXPECT_EQ(nested.nodes.at(4U).side().clock_name, "H");
 }
 
 TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClockTree)
@@ -438,64 +434,44 @@ TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClock
   context.constraints = NativeConstraintFacts(sdc.path(), {"ref", "PLL/CKOUT"});
   ASSERT_TRUE(context.constraints.ok());
   context.nodes = {
-      {.kind = icts::FastStaNodeKind::kSource,
-       .name = "ref",
-       .output_net_ids = {},
-       .clock_worst_slew_timing = {},
-       .top_level = true,
-       .domain = icts::FastStaNodeDomain::kLogic,
-       .input = true},
-      {.kind = icts::FastStaNodeKind::kSink,
-       .name = "PLL/CKOUT",
-       .output_net_ids = {},
-       .clock_worst_slew_timing = {},
-       .domain = icts::FastStaNodeDomain::kLogic,
-       .output = true},
-      {.kind = icts::FastStaNodeKind::kBufferInput,
-       .name = "buf/A",
-       .inst_name = "buf",
-       .pin_name = "A",
-       .output_net_ids = {},
-       .clock_worst_slew_timing = {},
-       .domain = icts::FastStaNodeDomain::kLogic,
-       .input = true},
-      {.kind = icts::FastStaNodeKind::kBufferOutput,
-       .name = "buf/Y",
-       .inst_name = "buf",
-       .pin_name = "Y",
-       .output_net_ids = {},
-       .clock_worst_slew_timing = {},
-       .domain = icts::FastStaNodeDomain::kLogic,
-       .output = true},
-      {.kind = icts::FastStaNodeKind::kSink,
-       .name = "sink/CLK",
-       .inst_name = "sink",
-       .pin_name = "CLK",
-       .output_net_ids = {},
-       .clock_worst_slew_timing = {},
-       .domain = icts::FastStaNodeDomain::kLogic,
-       .input = true},
+      icts::MakeFastStaNode({.kind = icts::FastStaNodeKind::kSource,
+                             .name = "ref",
+                             .output_net_ids = {},
+                             .top_level = true,
+                             .domain = icts::FastStaNodeDomain::kLogic,
+                             .input = true}),
+      icts::MakeFastStaNode(
+          {.kind = icts::FastStaNodeKind::kSink, .name = "PLL/CKOUT", .output_net_ids = {}, .domain = icts::FastStaNodeDomain::kLogic, .output = true}),
+      icts::MakeFastStaNode({.kind = icts::FastStaNodeKind::kBufferInput,
+                             .name = "buf/A",
+                             .inst_name = "buf",
+                             .output_net_ids = {},
+                             .domain = icts::FastStaNodeDomain::kLogic,
+                             .input = true}),
+      icts::MakeFastStaNode({.kind = icts::FastStaNodeKind::kBufferOutput,
+                             .name = "buf/Y",
+                             .inst_name = "buf",
+                             .output_net_ids = {},
+                             .domain = icts::FastStaNodeDomain::kLogic,
+                             .output = true}),
+      icts::MakeFastStaNode({.kind = icts::FastStaNodeKind::kSink,
+                             .name = "sink/CLK",
+                             .inst_name = "sink",
+                             .output_net_ids = {},
+                             .domain = icts::FastStaNodeDomain::kLogic,
+                             .input = true}),
   };
+  context.nodes[2].setPinName("A");
+  context.nodes[3].setPinName("Y");
+  context.nodes[4].setPinName("CLK");
   context.nodes.at(0U).output_net_ids = {};
   context.nodes.at(1U).output_net_ids = {0U};
   context.nodes.at(2U).incoming_net_id = 0U;
   context.nodes.at(3U).output_net_ids = {1U};
   context.nodes.at(4U).incoming_net_id = 1U;
   context.nets = {
-      {.name = "pll_clock",
-       .driver_node_id = 1U,
-       .load_node_ids = {2U},
-       .load_rc_node_ids = {},
-       .ignore_terminals = {},
-       .driver_timing_by_state = {},
-       .clock_worst_slew_driver_timing = {}},
-      {.name = "leaf_clock",
-       .driver_node_id = 3U,
-       .load_node_ids = {4U},
-       .load_rc_node_ids = {},
-       .ignore_terminals = {},
-       .driver_timing_by_state = {},
-       .clock_worst_slew_driver_timing = {}},
+      MakeNamedNet("pll_clock", 1U, {2U}),
+      MakeNamedNet("leaf_clock", 3U, {4U}),
   };
   context.buffer_input_node_id_by_inst = {{"buf", 2U}};
   context.buffer_output_node_id_by_inst = {{"buf", 3U}};
@@ -504,10 +480,10 @@ TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClock
   ASSERT_FALSE(error.has_value()) << error.value_or("");
   EXPECT_EQ(context.nodes.at(1U).kind, icts::FastStaNodeKind::kSource);
   EXPECT_EQ(context.nodes.at(1U).domain, icts::FastStaNodeDomain::kClock);
-  EXPECT_EQ(context.nodes.at(1U).clock_name, "PLL");
+  EXPECT_EQ(context.nodes.at(1U).side().clock_name, "PLL");
   for (const auto node_id : {2U, 3U, 4U}) {
     EXPECT_EQ(context.nodes.at(node_id).domain, icts::FastStaNodeDomain::kClock);
-    EXPECT_EQ(context.nodes.at(node_id).clock_name, "PLL");
+    EXPECT_EQ(context.nodes.at(node_id).side().clock_name, "PLL");
   }
   EXPECT_NE(std::ranges::find(context.clock_source_node_ids, 1U), context.clock_source_node_ids.end());
 }

@@ -22,6 +22,7 @@ namespace python_interface {
 
 bool init_fp(const std::filesystem::path& config);
 bool run_simple_fp();
+bool run_macro_placement();
 bool run_fp();
 bool destroy_fp();
 

@@ -25,17 +25,13 @@
 #pragma once
 #include <map>
 #include <memory>
-#include <string>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include <optional>
 
 namespace idb {
 enum class AnalysisMode;
-}
-namespace salt {
-class Pin;
 }
 
 namespace ivec {
@@ -47,7 +43,8 @@ namespace ieval {
 struct TimingNet;
 
 /// @brief The timing node features.
-struct TimingNodeFeature {
+struct TimingNodeFeature
+{
   using Coord = std::pair<double, double>;
   /// quad data, assume order is max rise, max fall, min rise, min fall.
   using QuadData = std::tuple<double, double, double, double>;
@@ -63,20 +60,21 @@ struct TimingNodeFeature {
   QuadData _node_slews = {0.0, 0.0, 0.0, 0.0};
   QuadData _node_caps = {0.0, 0.0, 0.0, 0.0};
   /// node arrive time
-  QuadData _node_ats = {0.0, 0.0, 0.0, 0.0};  
-  /// node required time 
+  QuadData _node_ats = {0.0, 0.0, 0.0, 0.0};
+  /// node required time
   QuadData _node_rats = {0.0, 0.0, 0.0, 0.0};
   /// node net load delays.
   QuadData _node_net_delays = {0.0, 0.0, 0.0, 0.0};
 };
 
 /// @brief The power node features.
-struct PowerNodeFeature {
+struct PowerNodeFeature
+{
   using QuadData = std::tuple<double, double, double, double>;
 
   double _toggle = 0.125;
   double _sp = 0.5;
-  
+
   // input pin internal power.
   double _node_internal_power = 0.0;
   // net power annotated to the driver node.
@@ -84,7 +82,8 @@ struct PowerNodeFeature {
 };
 
 /// @brief The timing wire graph for weiguo used.
-struct TimingWireNode {
+struct TimingWireNode
+{
   std::string _name;  //!< for pin/port name or node id.
   bool _is_pin = false;
   bool _is_port = false;
@@ -94,7 +93,8 @@ struct TimingWireNode {
 };
 
 /// @brief The timing edge feature.
-struct TimingEdgeFeature {
+struct TimingEdgeFeature
+{
   using QuadData = std::tuple<double, double, double, double>;
 
   QuadData _edge_delay = {0.0, 0.0, 0.0, 0.0};
@@ -102,7 +102,8 @@ struct TimingEdgeFeature {
 };
 
 /// @brief The power edge feature.
-struct PowerEdgeFeature {
+struct PowerEdgeFeature
+{
   double _inst_arc_internal_power = 0.0;
 };
 
@@ -117,19 +118,21 @@ struct TimingWireEdge
 };
 
 ///@brief The timing instance node feature.
-struct TimingInstanceNodeFeature {
+struct TimingInstanceNodeFeature
+{
   double _leakage_power = 0.0;
 };
 
-
 /// @brief The timing instance node for wangrui used.
-struct TimingInstanceNode {
-  std::string _name; //!< instance name
+struct TimingInstanceNode
+{
+  std::string _name;  //!< instance name
 
   TimingInstanceNodeFeature _node_feature;
 };
 
-struct TimingNetEdge {
+struct TimingNetEdge
+{
   int64_t _from_node = -1;
   int64_t _to_node = -1;
 };
@@ -141,7 +144,7 @@ struct TimingGraph
   std::vector<U> _edges;
 
  private:
-  std::map<std::string, unsigned> _node2index_map;  //!< node name to node index map.
+  std::map<std::string, unsigned> _node2index_map;                    //!< node name to node index map.
   std::map<std::pair<unsigned, unsigned>, unsigned> _edge2index_map;  //!< edge from/to node index to edge index map.
 
  public:
@@ -182,8 +185,7 @@ struct TimingGraph
     wire_graph_edge._to_node = wire_to_node_index;
 
     auto edge_key = std::make_pair(wire_from_node_index, wire_to_node_index);
-    if (_edge2index_map.find(edge_key) != _edge2index_map.end())
-    {
+    if (_edge2index_map.find(edge_key) != _edge2index_map.end()) {
       return _edges[_edge2index_map[edge_key]];
     }
 
@@ -193,19 +195,18 @@ struct TimingGraph
   }
 };
 
-
 /**
  * @brief The timing wire graph for weiguo used.
  */
-struct TimingWireGraph : public TimingGraph<TimingWireNode, TimingWireEdge> {
-
+struct TimingWireGraph : public TimingGraph<TimingWireNode, TimingWireEdge>
+{
 };
 
 /**
  * @brief The timing instance graph for wangrui used.
  */
-struct TimingInstanceGraph : public TimingGraph<TimingInstanceNode, TimingNetEdge> {
-
+struct TimingInstanceGraph : public TimingGraph<TimingInstanceNode, TimingNetEdge>
+{
 };
 
 /// @brief  save timing graph to yaml file.
@@ -283,7 +284,6 @@ class InitSTA
   std::map<int, double> patchIRDropMap(std::map<int, std::pair<std::pair<int, int>, std::pair<int, int>>>& patch);
 
  private:
-  void leaglization(const std::vector<std::shared_ptr<salt::Pin>>& pins);
   void initStaEngine();
   void callRT(const std::string& routing_type);
 

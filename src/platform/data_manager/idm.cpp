@@ -105,7 +105,7 @@ void DataManager::reset()
 void DataManager::resetData()
 {
   std::lock_guard<std::mutex> liberty_load_lock(_liberty_load_mutex);
-  if(_idb_verilog_service != nullptr){
+  if (_idb_verilog_service != nullptr) {
     delete _idb_verilog_service;
     _idb_verilog_service = nullptr;
   }
@@ -189,8 +189,7 @@ void DataManager::write_placement_back(const float* x, const float* y, int len)
     }
     sorted_rows.emplace_back(row_y, row);
   }
-  std::stable_sort(sorted_rows.begin(), sorted_rows.end(),
-                   [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
+  std::stable_sort(sorted_rows.begin(), sorted_rows.end(), [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
   for (auto name : this->get_idb_design()->m_instID2Name) {
     // std::string name;
     if (i >= len) {
@@ -320,11 +319,7 @@ bool DataManager::addVerilog(string path, string top_module)
 
 bool DataManager::readLib(vector<string> lib_paths)
 {
-  if (!initLib(lib_paths)) {
-    return false;
-  }
-
-  return true;
+  return loadLibertyImpl(lib_paths, {}, true) != nullptr;
 }
 
 bool DataManager::readSpef(string spef_path)

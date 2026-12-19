@@ -24,8 +24,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "liberty_model/FastSTACondition.hh"
@@ -34,7 +36,7 @@
 namespace icts {
 
 class Wrapper;
-enum class FastStaTimingCheckKind;
+enum class FastStaTimingCheckKind : std::uint8_t;
 
 enum class FastStaCheckStatus
 {
@@ -57,7 +59,7 @@ class FastStaLiberty
 
   // Read the receiving waveform convention without requiring a driver arc.
   static auto extractReceiverCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>;
-  static auto extractBufferCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>;
+  static auto extractBufferCell(Wrapper& wrapper, const std::string& cell_master, std::string_view* diagnostic = nullptr) -> std::optional<FastStaLibertyCell>;
   static auto extractCellArc(Wrapper& wrapper, const std::string& cell_master, const std::string& input_port, const std::string& output_port)
       -> std::optional<FastStaLibertyCell>;
   static auto extractLaunchArc(Wrapper& wrapper, const std::string& cell_master, const std::string& clock_port, const std::string& output_port,
@@ -65,7 +67,8 @@ class FastStaLiberty
   static auto queryTimingCheck(Wrapper& wrapper, const std::string& cell_master, const std::string& clock_port, const std::string& data_port,
                                FastStaTimingCheckKind kind, FastStaTransition clock_transition, FastStaTransition data_transition, double clock_slew_ns,
                                double data_slew_ns, std::size_t& conditional_fallback_count, std::size_t& conditional_extrema_count,
-                               const FastStaCondition::PinValueLookup& case_lookup) -> FastStaCheckValue;
+                               const FastStaCondition::PinValueLookup& case_lookup, bool asynchronous = false, bool require_characterized = false)
+      -> FastStaCheckValue;
 };
 
 class FastStaReceiverCellCache

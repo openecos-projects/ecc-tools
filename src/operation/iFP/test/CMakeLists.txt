@@ -19,6 +19,10 @@ add_test(NAME test_ifp_pdn_generator
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/test_pdn_generator
 )
 
+add_executable(test_ifp_macro_placer macro_placer.cpp)
+target_link_libraries(test_ifp_macro_placer PRIVATE ifp_interface ifp_macro_placer ifp_toolkit)
+add_test(NAME test_ifp_macro_placer COMMAND test_ifp_macro_placer)
+
 add_executable(test_ifp_phy_placer phy_placer.cpp)
 
 target_link_libraries(test_ifp_phy_placer

@@ -60,6 +60,7 @@ void testConstraintFamilies()
     set_load -wire_load -max -rise 0.25 [get_ports out]
     set_load -min 0 [get_nets sink_net]
     set_case_analysis 1 [get_ports reset]
+    set_max_area -0.0
     set_max_fanout 20 [current_design]
     set_max_fanout 0 [get_ports in]
     set_clock_groups -name groups -comment {test groups} -asynchronous -allow_paths -group [get_clocks z_master] -group [get_clocks virtual]
@@ -93,6 +94,7 @@ void testConstraintFamilies()
           "input drive precedence changed");
   require(c.get_port_constraint_map().at("out").get_load(AnalysisType::kMax, TransType::kRise) == 0.75, "pin/wire loads changed");
   require(c.get_net_load_map().at("sink_net").has(AnalysisType::kMin, TransType::kRise), "zero net load lost");
+  require(c.get_max_area() == 0, "max_area constraint lost");
   require(c.get_max_fanout() == 20 && c.get_port_max_fanout_map().at("in") == 0, "fanout constraints lost");
   require(c.get_case_analysis_map().at("reset") == TimingCaseValue::kOne, "case analysis lost");
   require(c.get_clock_group_list().size() == 1 && c.get_clock_group_list()[0].get_allow_paths(), "clock group options lost");

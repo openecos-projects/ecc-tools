@@ -5,6 +5,8 @@ add_library(py_imj ${PY_IMJ_SRC})
 target_link_libraries(py_imj
     PUBLIC
         imj_interface
+        ecc_feature
+        idm
         tcl
         pybind11::pybind11
         ecc_logger

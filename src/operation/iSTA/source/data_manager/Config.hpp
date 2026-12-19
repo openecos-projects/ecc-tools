@@ -35,6 +35,7 @@ class Config
   int32_t endpoint_path_report_number = 1;  // optional, report_timing -nworst
   int32_t output_timing_reports = 1;
   int32_t output_timing_features = 1;
+  bool output_sdf = true;
   int32_t timing_path_limit = 20;
   // Legacy configuration inputs; ordinary RC propagation is used for either value.
   int32_t min_slew_degradation = 0;

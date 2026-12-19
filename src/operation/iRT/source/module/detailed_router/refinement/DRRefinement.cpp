@@ -7552,6 +7552,14 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
   if (connected) {
     RTLOG.info(Loc::current(), "Final route connectivity check: all active nets connected");
   }
+  // Best-result selection and final repairs may change the last sampled iteration.
+  auto& summary = RTDM.getDatabase().get_summary();
+  summary.dr_connectivity_checked = true;
+  summary.committed_dr_iter = -1;
+  if (connected) {
+    _router.updateSummary(dr_model);
+    summary.committed_dr_iter = dr_model.get_iter();
+  }
   _router.reportDetourStat(dr_model, "DR final");
   if (replay_on) {
     _router.captureReplay(dr_model, "detailed_route_final");

@@ -113,7 +113,7 @@ evaluation/api文件夹提供外部使用的接口，根据指标进行分类，
 |  `egrCongestion(string)` |     拥塞图保存路径           |       最大溢出值，总溢出值            | 调用egr评估拥塞，保存拥塞图，返回最大溢出值和总溢出值  |
 ### Timing(Power) API
 
-支持通过五种不同的线长模型（HPWL，FLUTE，SALT，EGR，DR）完成RC Tree的构建，并进行静态时序分析和功耗分析。支持时序、功耗各项指标的计算，支持设计级、线网级、路径级的时序和功耗指标查询。值得注意的是，时序评估器尚未支持直接基于布线结果(route.def)构建RCTree进行时序和功耗分析，目前EGR和DR需要调用iRT分别执行完对应GR和DR的流程，较为耗时。
+支持通过四种不同的线长模型（HPWL，FLUTE，EGR，DR）完成RC Tree的构建，并进行静态时序分析和功耗分析。支持时序、功耗各项指标的计算，支持设计级、线网级、路径级的时序和功耗指标查询。值得注意的是，时序评估器尚未支持直接基于布线结果(route.def)构建RCTree进行时序和功耗分析，目前EGR和DR需要调用iRT分别执行完对应GR和DR的流程，较为耗时。
 - 时序：setup_tns, setup_wns, hold_tns, hold_wns, suggest_freq
 - 功耗：static_power, dynamic_power
 

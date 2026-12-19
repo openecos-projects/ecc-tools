@@ -22,6 +22,8 @@
 #include "Config.hpp"
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "IdbArea.h"
+#include "IdbHalo.h"
 #include "IdbNet.h"
 #include "IdbObs.h"
 #include "IdbOrientTransform.h"
@@ -38,6 +40,31 @@
 namespace ifp {
 
 namespace {
+
+bool isClockTerm(const idb::IdbTerm& term)
+{
+  const auto& name = term.get_name();
+  return term.get_type() == idb::IdbConnectType::kClock || name == "CK" || name == "CLK" || name == "CP";
+}
+
+IOPinDirection pinDirection(const idb::IdbTerm& term)
+{
+  using Direction = idb::IdbConnectDirection;
+  switch (term.get_direction()) {
+    case Direction::kInput:
+      return IOPinDirection::kInput;
+    case Direction::kOutput:
+      return IOPinDirection::kOutput;
+    case Direction::kOutputTriState:
+      return IOPinDirection::kOutputTriState;
+    case Direction::kInOut:
+      return IOPinDirection::kInOut;
+    case Direction::kFeedThru:
+      return IOPinDirection::kFeedThru;
+    default:
+      return IOPinDirection::kNone;
+  }
+}
 
 bool isConfiguredSupply(const Config& config, const std::string& name)
 {
@@ -111,6 +138,7 @@ void FPInterface::input(std::map<std::string, std::any>& config_map)
 void FPInterface::wrapDatabase()
 {
   FPDM.getDatabase().get_instance_rename_map().clear();
+  FPDM.getDatabase().get_macro_routing_blockage_list().clear();
   wrapMicronDBU();
   wrapDBInfo();
   wrapManufactureGrid();
@@ -126,7 +154,28 @@ void FPInterface::wrapDatabase()
 
 void FPInterface::wrapDBInfo()
 {
-  FPDM.getDatabase().set_design_name(dmInst->get_idb_design()->get_design_name());
+  auto& database = FPDM.getDatabase();
+  database.set_design_name(dmInst->get_idb_design()->get_design_name());
+  auto* layout = dmInst->get_idb_layout();
+  auto* die = layout->get_die();
+  if (!die->get_points().empty()) {
+    database.get_die().set_rect(die->get_llx(), die->get_lly(), die->get_urx(), die->get_ury());
+    const auto* core = layout->get_core()->get_bounding_box();
+    database.get_core().set_rect(core->get_low_x(), core->get_low_y(), core->get_high_x(), core->get_high_y());
+    database.get_core().set_core_site_name(FPDM.getConfig().die_site_name);
+  }
+  auto& rows = database.get_row_list();
+  rows.clear();
+  for (auto* source : layout->get_rows()->get_row_list()) {
+    const auto* box = source->get_bounding_box();
+    if (box && source->get_site() && source->get_site()->is_core_site()) {
+      auto& row = rows.emplace_back();
+      row.set_name(source->get_name());
+      row.set_site_name(source->get_site()->get_name());
+      row.set_y(box->get_low_y());
+      row.set_rect(box->get_low_x(), box->get_low_y(), box->get_high_x(), box->get_high_y());
+    }
+  }
 }
 
 int32_t FPInterface::checkedMicronDBU()
@@ -157,23 +206,8 @@ void FPInterface::wrapManufactureGrid()
 void FPInterface::wrapCellArea()
 {
   const auto io_corner = configuredIOCorner(FPDM.getConfig());
-  double cell_area = 0.0;
-  int32_t micron_dbu = FPDM.getDatabase().get_micron_dbu();
-  for (idb::IdbInstance* idb_instance : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
-    idb::IdbCellMaster* idb_cell_master = idb_instance->get_cell_master();
-    // The die utilization target describes core logic, not the IO ring.  IO
-    // pads, fillers and corners are placed around the die edge and would
-    // otherwise inflate the area used by die_util, especially across repeated
-    // runs where the generated ring cells are already present in the IDB.
-    const bool corner_master = isCornerMaster(*idb_cell_master) || idb_cell_master->get_name() == io_corner;
-    if (idb_instance->is_physical() || idb_cell_master->is_pad() || idb_cell_master->is_pad_filler() || idb_cell_master->is_spacer() || corner_master) {
-      continue;
-    }
-    double width_micron = idb_cell_master->get_width() / 1.0 / micron_dbu;
-    double height_micron = idb_cell_master->get_height() / 1.0 / micron_dbu;
-    cell_area += width_micron * height_micron;
-  }
-  FPDM.getDatabase().set_cell_area(cell_area);
+  const auto area = idb::utilizationArea(dmInst->get_idb_design()->get_instance_list(), io_corner);
+  FPDM.getDatabase().set_cell_area(idb::areaMicrons(area, FPDM.getDatabase().get_micron_dbu()));
 }
 
 void FPInterface::wrapSiteMap()
@@ -215,6 +249,7 @@ void FPInterface::wrapCellMasterMap()
     cell_master.set_width(idb_cell_master->get_width());
     cell_master.set_height(idb_cell_master->get_height());
     cell_master.set_pad(idb_cell_master->is_pad());
+    cell_master.set_block(idb_cell_master->is_block());
     cell_master.set_symmetry_x(idb_cell_master->is_symmetry_x());
     cell_master.set_symmetry_y(idb_cell_master->is_symmetry_y());
     cell_master.set_pad_filler(idb_cell_master->is_pad_filler());
@@ -222,8 +257,15 @@ void FPInterface::wrapCellMasterMap()
     cell_master.set_corner(isCornerMaster(*idb_cell_master) || idb_cell_master->get_name() == io_corner);
     for (idb::IdbTerm* term : idb_cell_master->get_term_list()) {
       const bool pg = term->is_power() || term->is_ground();
+      cell_master.set_sequential(cell_master.get_sequential() || isClockTerm(*term));
+      cell_master.get_pin_directions()[term->get_name()] = pinDirection(*term);
+      double center_x = 0.0;
+      double center_y = 0.0;
+      int32_t rectangles = 0;
       if (pg) {
         cell_master.get_pg_pin_types()[term->get_name()] = term->is_power() ? PGNetType::kPower : PGNetType::kGround;
+      } else {
+        cell_master.set_signal_pin_count(cell_master.get_signal_pin_count() + 1);
       }
       int32_t port_idx = 0;
       for (idb::IdbPort* port : term->get_port_list()) {
@@ -239,9 +281,18 @@ void FPInterface::wrapCellMasterMap()
             pin_shape.set_core_port(port->get_port_class() == idb::IdbPortClass::kCore);
             pin_shape.set_rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
             (pg ? cell_master.get_pg_pin_shapes() : cell_master.get_obstruction_shapes()).push_back(pin_shape);
+            if (!pg) {
+              cell_master.get_signal_pin_shapes().push_back(pin_shape);
+              center_x += 0.5 * rect->get_low_x() + 0.5 * rect->get_high_x();
+              center_y += 0.5 * rect->get_low_y() + 0.5 * rect->get_high_y();
+              ++rectangles;
+            }
           }
         }
         ++port_idx;
+      }
+      if (rectangles > 0) {
+        cell_master.get_pin_centers_dbu()[term->get_name()] = {center_x / rectangles, center_y / rectangles};
       }
     }
     // IDB stores OBS rectangles in the same normalized frame as the pin
@@ -258,6 +309,7 @@ void FPInterface::wrapCellMasterMap()
           obstruction.set_layer_name(shape->get_layer()->get_name());
           obstruction.set_rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
           cell_master.get_obstruction_shapes().push_back(obstruction);
+          cell_master.get_obs_only_shapes().push_back(obstruction);
         }
       }
     }
@@ -283,6 +335,9 @@ void FPInterface::wrapRoutingLayerList()
 {
   std::vector<RoutingLayer>& routing_layer_list = FPDM.getDatabase().get_routing_layer_list();
   routing_layer_list.clear();
+  FPDM.getDatabase().get_new_track_list().clear();
+  auto& tracks = FPDM.getDatabase().get_track_list();
+  tracks.clear();
   for (idb::IdbLayer* idb_layer : dmInst->get_idb_layout()->get_layers()->get_routing_layers()) {
     idb::IdbLayerRouting* idb_routing_layer = dynamic_cast<idb::IdbLayerRouting*>(idb_layer);
     RoutingLayer routing_layer;
@@ -334,6 +389,16 @@ void FPInterface::wrapRoutingLayerList()
     if (nonprefer_track_grid != nullptr && nonprefer_track_grid->get_track() != nullptr) {
       routing_layer.set_nonprefer_track_pitch(nonprefer_track_grid->get_track()->get_pitch());
     }
+    const int preferred = routing_layer.get_prefer_track_pitch();
+    const int other = routing_layer.get_nonprefer_track_pitch();
+    if (preferred > 0 || other > 0) {
+      auto& track = tracks.emplace_back();
+      track.set_layer_name(routing_layer.get_name());
+      const int horizontal = idb_routing_layer->is_horizontal() ? preferred : other;
+      const int vertical = idb_routing_layer->is_horizontal() ? other : preferred;
+      track.set_x_pitch(vertical > 0 ? vertical : horizontal);
+      track.set_y_pitch(horizontal > 0 ? horizontal : vertical);
+    }
     routing_layer_list.push_back(routing_layer);
   }
 }
@@ -359,6 +424,20 @@ void FPInterface::wrapInstanceList()
       idb_instance->set_bounding_box();
       instance.set_bounding_rect(idb_instance->get_bounding_box()->get_low_x(), idb_instance->get_bounding_box()->get_low_y(),
                                  idb_instance->get_bounding_box()->get_high_x(), idb_instance->get_bounding_box()->get_high_y());
+    }
+
+    if (instance.get_macro() && instance.get_placed()) {
+      if (idb::IdbHalo* idb_halo = idb_instance->get_halo(); idb_halo != nullptr) {
+        const int32_t el = idb_halo->get_extend_lef();
+        const int32_t eb = idb_halo->get_extend_bottom();
+        const int32_t er = idb_halo->get_extend_right();
+        const int32_t et = idb_halo->get_extend_top();
+        if (el > 0 || eb > 0 || er > 0 || et > 0) {
+          const auto& b = instance.get_bounding_rect();
+          instance.set_imported_placement_halo_rect(PlanarRect(b.get_ll_x() - el, b.get_ll_y() - eb, b.get_ur_x() + er, b.get_ur_y() + et));
+          instance.set_has_imported_placement_halo(true);
+        }
+      }
     }
 
     if (idb_instance->get_cell_master()->is_io_cell()) {
@@ -461,6 +540,8 @@ void FPInterface::wrapNetList()
       const auto& instance = *instance_map.at(pin->get_instance()->get_name());
       NetPin net_pin;
       net_pin.set_instance_name(instance.get_name());
+      net_pin.set_direction(pinDirection(*pin->get_term()));
+      net_pin.set_is_clock(isClockTerm(*pin->get_term()));
       net_pin.set_pin_name(pin->get_pin_name());
       net_pin.set_offset_x(pin->get_term()->get_average_position().get_x());
       net_pin.set_offset_y(pin->get_term()->get_average_position().get_y());
@@ -487,6 +568,8 @@ void FPInterface::wrapNetList()
       net_pin.set_coord(pin->get_average_coordinate()->get_x(), pin->get_average_coordinate()->get_y());
       net_pin.set_placed(pin->get_term()->is_placed());
       net_pin.set_io(true);
+      net_pin.set_direction(pinDirection(*pin->get_term()));
+      net_pin.set_is_clock(isClockTerm(*pin->get_term()));
       net.get_net_pin_list().push_back(net_pin);
     }
     net.set_pin_num(static_cast<int32_t>(net.get_net_pin_list().size()));

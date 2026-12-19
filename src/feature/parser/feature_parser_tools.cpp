@@ -204,12 +204,49 @@ json FeatureParser::buildSummaryRT()
     json_rt["VR"] = vr_json;
   }
 
+  // A diagnostic or resumed run may lack evidence for individual stages.
+  json_rt["wirelength_unit"] = "um";
+  json_rt["stage_measured"] = {{"PA", !summary_irt.iter_pa_summary_map.empty()},
+                               {"SA", summary_irt.sa_measured},
+                               {"PR", summary_irt.pr_measured},
+                               {"LA", summary_irt.la_measured},
+                               {"SR", !summary_irt.iter_sr_summary_map.empty()},
+                               {"TA", summary_irt.ta_measured},
+                               {"DR", summary_irt.committed_dr_iter >= 0},
+                               {"VR", summary_irt.vr_measured}};
+  if (summary_irt.committed_dr_iter < 0 && !json_rt["DR"].empty()) {
+    json_rt["DR_samples"] = json_rt["DR"];
+  }
+  for (const auto& [stage, measured] : json_rt["stage_measured"].items()) {
+    if (!measured.get<bool>()) {
+      json_rt[stage] = nullptr;
+    }
+  }
+  if (summary_irt.committed_dr_iter >= 0) {
+    json_rt["committed_dr_iter"] = summary_irt.committed_dr_iter;
+  }
+  if (summary_irt.dr_connectivity_checked) {
+    json_rt["active_nets_connected"] = summary_irt.committed_dr_iter >= 0;
+  }
   return json_rt;
 }
 
 json FeatureParser::buildSummaryPL(std::string step)
 {
   json summary_pl;
+
+  if (step == "filler") {
+    if (!_summary->filler) {
+      return nullptr;
+    }
+    // Per invocation. ECC calls insert_filler once, before antenna repair.
+    const auto& stats = *_summary->filler;
+    return {{"scope", "last_insertion"},
+            {"inserted_count", stats.inserted},
+            {"inserted_area_um2", stats.inserted_area_um2 ? json(*stats.inserted_area_um2) : json(nullptr)},
+            {"unfilled_sites", stats.unfilled_sites},
+            {"short_gaps", stats.short_gaps}};
+  }
 
   PlaceSummary& pl_summary = _summary->get_summary_ipl();
 

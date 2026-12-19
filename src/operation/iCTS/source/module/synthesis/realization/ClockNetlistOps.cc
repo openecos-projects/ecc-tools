@@ -97,27 +97,27 @@ auto makeSinkDomainName(SinkDomainKind sink_domain) -> std::string
 auto ClockNetlistOps::deriveSynthesisFrontier(const Clock& clock, unsigned max_fanout) -> ClockSynthesisFrontier
 {
   ClockSynthesisFrontier frontier;
-  std::unordered_set<const Pin*> traced_outputs;
+  std::unordered_set<const Pin*> covered_outputs;
   std::unordered_set<const Pin*> traced_tree_outputs;
   for (const auto& arc : clock.get_propagation_arcs()) {
-    if (arc.origin != ClockPropagationOrigin::kTracedInput) {
+    if (arc.output_pin == nullptr) {
       continue;
     }
-    frontier.has_traced_topology = true;
-    if (arc.output_pin != nullptr) {
-      traced_outputs.insert(arc.output_pin);
+    covered_outputs.insert(arc.output_pin);
+    if (arc.origin == ClockPropagationOrigin::kTracedInput) {
+      frontier.has_traced_topology = true;
       if (arc.kind == ClockPropagationKind::kBuffer || arc.kind == ClockPropagationKind::kInverter) {
         traced_tree_outputs.insert(arc.output_pin);
       }
     }
   }
 
-  const auto is_driven_by_traced_output = [&traced_outputs](const Pin* pin) -> bool {
+  const auto is_covered = [&covered_outputs](const Pin* pin) -> bool {
     const auto* net = pin == nullptr ? nullptr : pin->get_net();
-    return net != nullptr && traced_outputs.contains(net->get_driver());
+    return net != nullptr && covered_outputs.contains(net->get_driver());
   };
   for (const auto& arc : clock.get_propagation_arcs()) {
-    if (arc.origin == ClockPropagationOrigin::kTracedInput && arc.input_pin != nullptr && !is_driven_by_traced_output(arc.input_pin)) {
+    if (arc.origin == ClockPropagationOrigin::kTracedInput && arc.input_pin != nullptr && !is_covered(arc.input_pin)) {
       frontier.top_level_traced_inputs.push_back(arc.input_pin);
     }
   }
@@ -133,18 +133,33 @@ auto ClockNetlistOps::deriveSynthesisFrontier(const Clock& clock, unsigned max_f
     // continues the distribution from its output.
     const bool tree_stage_over_limit = max_fanout != 0U && load_driver != nullptr && traced_tree_outputs.contains(load_driver)
                                        && load_net->get_loads().size() + load_net->get_ignore_loads().size() > max_fanout;
-    if (!is_driven_by_traced_output(terminal_load) || tree_stage_over_limit) {
+    if (!is_covered(terminal_load) || tree_stage_over_limit) {
       frontier.uncovered_terminal_loads.push_back(terminal_load);
     }
   }
 
-  const auto pin_less = [](const Pin* lhs, const Pin* rhs) -> bool { return Design::getPinFullName(lhs) < Design::getPinFullName(rhs); };
-  std::ranges::sort(frontier.top_level_traced_inputs, pin_less);
-  std::ranges::sort(frontier.uncovered_terminal_loads, pin_less);
-  frontier.pins.reserve(frontier.top_level_traced_inputs.size() + frontier.uncovered_terminal_loads.size());
-  frontier.pins.insert(frontier.pins.end(), frontier.top_level_traced_inputs.begin(), frontier.top_level_traced_inputs.end());
-  frontier.pins.insert(frontier.pins.end(), frontier.uncovered_terminal_loads.begin(), frontier.uncovered_terminal_loads.end());
-  std::ranges::sort(frontier.pins, pin_less);
+  using NamedPin = std::pair<std::string, Pin*>;
+  const auto order_by_name = [](auto& pins) {
+    std::vector<NamedPin> ordered;
+    ordered.reserve(pins.size());
+    for (auto* pin : pins) {
+      ordered.emplace_back(Design::getPinFullName(pin), pin);
+    }
+    std::ranges::sort(ordered, {}, &NamedPin::first);
+    std::ranges::transform(ordered, pins.begin(), &NamedPin::second);
+    return ordered;
+  };
+  const auto top = order_by_name(frontier.top_level_traced_inputs);
+  const auto uncovered = order_by_name(frontier.uncovered_terminal_loads);
+  auto next_top = top.begin();
+  auto next_uncovered = uncovered.begin();
+  frontier.pins.reserve(top.size() + uncovered.size());
+  while (next_top != top.end() && next_uncovered != uncovered.end()) {
+    frontier.pins.push_back(next_uncovered->first < next_top->first ? (next_uncovered++)->second : (next_top++)->second);
+  }
+  const auto pin = [](const NamedPin& entry) { return entry.second; };
+  std::transform(next_top, top.end(), std::back_inserter(frontier.pins), pin);
+  std::transform(next_uncovered, uncovered.end(), std::back_inserter(frontier.pins), pin);
   const auto duplicate_pins = std::ranges::unique(frontier.pins);
   frontier.pins.erase(duplicate_pins.begin(), duplicate_pins.end());
   return frontier;
@@ -382,12 +397,7 @@ auto ClockNetlistOps::attachInsertedObjects(const InsertedObjectAttachInput& inp
     return false;
   }
 
-  std::unordered_set<const Pin*> known_pin_objects = inserted_pin_objects;
-  for (const auto* pin : candidate_design.get_pins()) {
-    if (pin != nullptr) {
-      known_pin_objects.insert(pin);
-    }
-  }
+  const auto known_pin = [&](const Pin* pin) { return inserted_pin_objects.contains(pin) || candidate_design.containsPin(pin); };
   std::unordered_set<std::string> net_names;
   for (const auto& net : inserted_nets) {
     if (net == nullptr) {
@@ -408,14 +418,14 @@ auto ClockNetlistOps::attachInsertedObjects(const InsertedObjectAttachInput& inp
       return false;
     }
     auto* driver = net->get_driver();
-    if (driver == nullptr || !known_pin_objects.contains(driver) || driver->get_net() != net.get()) {
+    if (driver == nullptr || !known_pin(driver) || driver->get_net() != net.get()) {
       CTSLOG.warn(Loc::current(), "ClockTreeRealization: reject algorithm net \"", net->get_name(),
                   "\" because its driver is missing, foreign, or inconsistently connected.");
       return false;
     }
     std::unordered_set<const Pin*> net_loads;
     for (auto* load : net->get_loads()) {
-      if (load == nullptr || !known_pin_objects.contains(load) || load->get_net() != net.get() || !net_loads.insert(load).second) {
+      if (load == nullptr || !known_pin(load) || load->get_net() != net.get() || !net_loads.insert(load).second) {
         CTSLOG.warn(Loc::current(), "ClockTreeRealization: reject algorithm net \"", net->get_name(),
                     "\" because a load is null, foreign, duplicated, or inconsistently connected.");
         return false;

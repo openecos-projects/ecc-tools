@@ -1,0 +1,420 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
+#include <omp.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <numeric>
+#include <random>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "ExactEgr.hpp"
+
+namespace {
+
+using namespace irt;
+
+void check(bool cond, const char* msg)
+{
+  if (!cond) {
+    std::fprintf(stderr, "TEST FAILED: %s\n", msg);
+    std::abort();
+  }
+}
+
+bool isTreeGraph(int32_t nv, const std::vector<std::pair<int32_t, int32_t>>& edges)
+{
+  if (nv <= 0 || static_cast<int32_t>(edges.size()) != nv - 1) {
+    return false;
+  }
+  std::vector<int32_t> parent(static_cast<size_t>(nv));
+  std::iota(parent.begin(), parent.end(), 0);
+  auto find = [&](int32_t x) {
+    while (parent[x] != x) {
+      x = parent[x] = parent[parent[x]];
+    }
+    return x;
+  };
+  for (const auto& [u, v] : edges) {
+    const int32_t ru = find(u), rv = find(v);
+    if (ru == rv) {
+      return false;
+    }
+    parent[rv] = ru;
+  }
+  const int32_t r0 = find(0);
+  for (int32_t i = 1; i < nv; ++i) {
+    if (find(i) != r0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void assertValidTree(const ExactEgrNetRouteView& v, int32_t num_all_layers, bool check_expanded_via_tree = false)
+{
+  if (v.status == ExactEgrNetStatus::kExcluded) {
+    return;
+  }
+  if (v.status == ExactEgrNetStatus::kCoincident) {
+    check(v.num_edges == 0 && v.num_vertices >= 1, "coincident net must have >= 1 vertex and 0 edges");
+    for (const auto& p : v.pins) {
+      check(p.vertex_idx >= 0 && p.vertex_idx < v.num_vertices && p.access_layer == v.vertices[p.vertex_idx].layer, "invalid coincident pin attachment");
+    }
+    return;
+  }
+  check(v.status == ExactEgrNetStatus::kRouted && v.num_vertices >= 1 && v.num_edges == v.num_vertices - 1, "routed net must be a tree (E == V - 1)");
+  for (int32_t i = 0; i < v.num_vertices; ++i) {
+    check(v.vertices[i].layer >= 0 && v.vertices[i].layer < num_all_layers, "vertex layer OOB");
+  }
+  std::vector<std::pair<int32_t, int32_t>> native_edges;
+  native_edges.reserve(static_cast<size_t>(v.num_edges));
+  for (int32_t e = 0; e < v.num_edges; ++e) {
+    const auto& ed = v.edges[e];
+    check(ed.from >= 0 && ed.from < v.num_vertices && ed.to >= 0 && ed.to < v.num_vertices && ed.from != ed.to, "invalid edge endpoints");
+    const auto& a = v.vertices[ed.from];
+    const auto& b = v.vertices[ed.to];
+    if (ed.kind == 0) {
+      check(a.layer == b.layer && ((a.x_dbu == b.x_dbu) != (a.y_dbu == b.y_dbu)), "wire edge must be strictly orthogonal and non-zero");
+    } else if (ed.kind == 1) {
+      check(a.x_dbu == b.x_dbu && a.y_dbu == b.y_dbu && std::abs(a.layer - b.layer) == 1, "via must connect adjacent layers at same (x,y)");
+    } else {
+      check(false, "unknown edge kind");
+    }
+    native_edges.emplace_back(ed.from, ed.to);
+  }
+  check(isTreeGraph(v.num_vertices, native_edges), "native route must be a connected acyclic tree");
+  for (const auto& p : v.pins) {
+    check(p.vertex_idx >= 0 && p.vertex_idx < v.num_vertices && p.access_layer == v.vertices[p.vertex_idx].layer && p.physical_layer >= 0
+              && p.physical_layer < num_all_layers,
+          "invalid pin attachment");
+  }
+  if (!check_expanded_via_tree) {
+    return;
+  }
+
+  using Key3 = std::tuple<int32_t, int32_t, int8_t>;
+  std::map<Key3, int32_t> coord_to_id;
+  auto intern = [&](const Key3& k) -> int32_t { return coord_to_id.emplace(k, static_cast<int32_t>(coord_to_id.size())).first->second; };
+  for (int32_t i = 0; i < v.num_vertices; ++i) {
+    const Key3 k{v.vertices[i].x_dbu, v.vertices[i].y_dbu, v.vertices[i].layer};
+    check(!coord_to_id.count(k), "native vertices must have unique (x, y, layer)");
+    intern(k);
+  }
+  std::set<std::pair<int32_t, int32_t>> expanded_edges;
+  auto addEdge = [&](int32_t a, int32_t b) {
+    check(a != b, "expanded coordinate self-loop edge");
+    expanded_edges.insert(a < b ? std::make_pair(a, b) : std::make_pair(b, a));
+  };
+  for (int32_t i = 0; i < v.num_edges; ++i) {
+    const auto& a = v.vertices[v.edges[i].from];
+    const auto& b = v.vertices[v.edges[i].to];
+    addEdge(intern({a.x_dbu, a.y_dbu, a.layer}), intern({b.x_dbu, b.y_dbu, b.layer}));
+  }
+  for (const auto& p : v.pins) {
+    const auto& av = v.vertices[p.vertex_idx];
+    for (int32_t l = std::min<int32_t>(p.physical_layer, p.access_layer), hi = std::max<int32_t>(p.physical_layer, p.access_layer); l < hi; ++l) {
+      addEdge(intern({av.x_dbu, av.y_dbu, static_cast<int8_t>(l)}), intern({av.x_dbu, av.y_dbu, static_cast<int8_t>(l + 1)}));
+    }
+  }
+  std::vector<std::pair<int32_t, int32_t>> exp_list(expanded_edges.begin(), expanded_edges.end());
+  check(isTreeGraph(static_cast<int32_t>(coord_to_id.size()), exp_list), "expanded coordinate graph must be a connected acyclic tree");
+}
+
+ExactEgrDesignSpec makeBaseSpec(int32_t die_w, int32_t die_h)
+{
+  ExactEgrDesignSpec spec;
+  spec.micron_dbu = 1000;
+  spec.die = {0, 0, die_w, die_h};
+  spec.row_height = 1400;
+  auto addLayer = [&](const char* name, bool horiz) {
+    ExactEgrLayerSpec l;
+    l.name = name;
+    l.horizontal = horiz;
+    l.pitch = 200;
+    l.min_width = 100;
+    l.spacing = 100;
+    l.track_offset = 100;
+    const int32_t span = horiz ? die_h : die_w;
+    l.track_grids.push_back({horiz, 100, 200, std::max(1, (span - 100) / 200 + 1)});
+    spec.layers.push_back(std::move(l));
+  };
+  addLayer("M1", true);
+  addLayer("M2", true);
+  addLayer("M3", false);
+  addLayer("M4", true);
+  addLayer("M5", false);
+  return spec;
+}
+
+void testIncrementalZeroDriftAndConcurrentTrial()
+{
+  auto spec = makeBaseSpec(84000, 84000);
+  std::mt19937 rng(12345);
+  std::uniform_int_distribution<int32_t> coord_dist(500, 83500);
+  const int32_t init_nets = 200;
+  for (int32_t i = 0; i < init_nets; ++i) {
+    ExactEgrNetSpec ns;
+    ns.net_id = i;
+    ns.name = "n" + std::to_string(i);
+    for (int32_t p = 0; p < 2 + (i % 5); ++p) {
+      ns.pins.push_back({"p" + std::to_string(i) + "_" + std::to_string(p), coord_dist(rng), coord_dist(rng), 0, p == 0});
+    }
+    spec.nets.push_back(std::move(ns));
+  }
+
+  ExactEgrConfig cfg;
+  cfg.num_threads = 4;
+  auto session = ExactEgrSession::fromSpec(spec, cfg);
+  session->buildInitial();
+  check(session->verifyUsageZeroDrift(), "initial usage zero drift");
+
+  // Concurrent read-only trialRouteNets calls must not mutate grid usage or epoch.
+  const auto usage_before = session->usageSnapshot();
+  const uint64_t epoch_before = session->currentEpoch();
+  std::vector<ExactEgrNetUpdate> trials(1000);
+  for (int32_t i = 0; i < 1000; ++i) {
+    trials[i] = {i % init_nets,
+                 "trial_" + std::to_string(i),
+                 false,
+                 false,
+                 2,
+                 -1,
+                 -1,
+                 0.0f,
+                 {{"d", coord_dist(rng), coord_dist(rng), 0, true}, {"s", coord_dist(rng), coord_dist(rng), 0, false}}};
+  }
+  int32_t trial_ok = 0;
+#pragma omp parallel for num_threads(8) reduction(+ : trial_ok)
+  for (int32_t i = 0; i < 1000; ++i) {
+    auto res = session->trialRouteNets({trials[i]});
+    if (res.size() == 1 && (res[0].status == ExactEgrNetStatus::kRouted || res[0].status == ExactEgrNetStatus::kCoincident)) {
+      ++trial_ok;
+    }
+  }
+  check(trial_ok == 1000 && session->usageSnapshot() == usage_before && session->currentEpoch() == epoch_before,
+        "concurrent trialRouteNets must succeed without mutating usage or epoch");
+
+  // Mixed incremental ECO updates must maintain zero usage drift.
+  int32_t next_id = init_nets;
+  int32_t fastpath_hits = 0;
+  std::vector<int32_t> active_ids(static_cast<size_t>(init_nets));
+  std::iota(active_ids.begin(), active_ids.end(), 0);
+  const auto& gi = session->gridInfo();
+  for (int32_t step = 0; step < 10000; ++step) {
+    const int32_t op = step % 5;
+    if (op == 0 && !active_ids.empty()) {
+      const int32_t nid = active_ids[step % active_ids.size()];
+      const auto view = session->getNetRoute(nid);
+      if (view.status == ExactEgrNetStatus::kRouted && !view.pins.empty()) {
+        ExactEgrNetUpdate upd;
+        upd.net_id = nid;
+        upd.name = view.name;
+        for (const auto& p : view.pins) {
+          const int32_t nx = std::clamp(p.x_dbu + ((step & 1) ? 5 : -5), gi.x_edges[p.gx] + 2, gi.x_edges[p.gx + 1] - 2);
+          upd.pins.push_back({p.name, nx, p.y_dbu, p.physical_layer, p.is_driver});
+        }
+        const auto u_snap = session->usageSnapshot();
+        const auto st = session->applyChanges({}, {upd});
+        fastpath_hits += st.same_gcell_fastpath_hits;
+        if (st.same_gcell_fastpath_hits > 0) {
+          check(session->usageSnapshot() == u_snap, "same-GCell fast path must not mutate usage");
+        }
+      }
+    } else if (op == 1 && !active_ids.empty()) {
+      const int32_t nid = active_ids[step % active_ids.size()];
+      session->applyChanges({}, {{nid,
+                                  "n" + std::to_string(nid),
+                                  false,
+                                  false,
+                                  2,
+                                  -1,
+                                  -1,
+                                  0.0f,
+                                  {{"d", coord_dist(rng), coord_dist(rng), 0, true},
+                                   {"s1", coord_dist(rng), coord_dist(rng), 0, false},
+                                   {"s2", coord_dist(rng), coord_dist(rng), 0, false}}}});
+    } else if (op == 2) {
+      const int32_t nid = active_ids[step % active_ids.size()];
+      const int32_t new_id = next_id++;
+      const int32_t bx = coord_dist(rng), by = coord_dist(rng);
+      std::vector<ExactEgrCellDelta> cds{{new_id, false, {}, 0, true, {bx, by, bx + 400, by + 1400}, 1}};
+      session->applyChanges(
+          {},
+          {{nid, "n" + std::to_string(nid), false, false, 2, -1, -1, 0.0f, {{"d", coord_dist(rng), coord_dist(rng), 0, true}, {"buf:A", bx, by, 0, false}}},
+           {new_id,
+            "n" + std::to_string(new_id),
+            false,
+            false,
+            2,
+            -1,
+            -1,
+            0.0f,
+            {{"buf:Y", bx + 100, by, 0, true}, {"s", coord_dist(rng), coord_dist(rng), 0, false}}}},
+          &cds);
+      active_ids.push_back(new_id);
+    } else if (op == 3 && active_ids.size() > 150) {
+      session->applyChanges({active_ids.back()}, {});
+      active_ids.pop_back();
+    } else {
+      std::vector<ExactEgrNetUpdate> batch;
+      for (int32_t b = 0; b < 4 && !active_ids.empty(); ++b) {
+        const int32_t nid = active_ids[(step + b * 7) % active_ids.size()];
+        batch.push_back({nid,
+                         "n" + std::to_string(nid),
+                         false,
+                         false,
+                         2,
+                         -1,
+                         -1,
+                         0.0f,
+                         {{"d", coord_dist(rng), coord_dist(rng), 0, true}, {"s", coord_dist(rng), coord_dist(rng), 0, false}}});
+      }
+      session->applyChanges({}, batch);
+    }
+  }
+  int64_t max_diff = -1;
+  int32_t neg_edges = -1;
+  check(fastpath_hits > 500 && session->verifyUsageZeroDrift(&max_diff, &neg_edges) && max_diff == 0 && neg_edges == 0,
+        "10k ECO stream must hit fastpath and maintain zero usage drift");
+  for (int32_t nid : active_ids) {
+    assertValidTree(session->getNetRoute(nid), 5);
+  }
+  std::printf("[PASS] testIncrementalZeroDriftAndConcurrentTrial (fastpath_hits=%d)\n", fastpath_hits);
+}
+
+void testDeterminismAndFullFlowStress()
+{
+  // Multi-thread determinism across normal nets, partial preroutes, macro OBS, RRR, and ECO updates.
+  auto spec = makeBaseSpec(56000, 56000);
+  std::mt19937 rng(777);
+  std::uniform_int_distribution<int32_t> cd(1500, 54500);
+  for (int32_t l = 1; l <= 4; ++l) {
+    spec.static_obstacles.push_back({l, 22400, 22400, 30800, 30800, ExactEgrObstacleClass::kMacroObs});
+  }
+  for (int32_t i = 0; i < 15; ++i) {
+    ExactEgrNetSpec ns;
+    ns.net_id = i;
+    ns.name = "pdet_" + std::to_string(i);
+    ns.has_fixed_preroute = true;
+    const int32_t y = 4000 + i * 3200;
+    ns.pins = {{"d", 4000, y, 0, true, false, false, {{0, 3900, y - 100, 4100, y + 100}}},
+               {"f1", 32000, y, 1, false, false, false, {{1, 31900, y - 100, 32100, y + 100}}},
+               {"e1", 5000, std::min(54000, y + 6000), 0, false},
+               {"e2", 34000, std::max(2000, y - 6000), 0, false}};
+    ns.fixed_vias = {{4000, y, 0, 1, {3950, y - 50, 4050, y + 50}, {3950, y - 50, 4050, y + 50}, true}};
+    ns.fixed_metal_rects = {{1, 3950, y - 50, 32050, y + 50}};
+    spec.static_obstacles.push_back({1, 3950, y - 50, 32050, y + 50, ExactEgrObstacleClass::kPreroute});
+    spec.nets.push_back(std::move(ns));
+  }
+  for (int32_t i = 15; i < 400; ++i) {
+    ExactEgrNetSpec ns;
+    ns.net_id = i;
+    ns.name = "det_" + std::to_string(i);
+    for (int32_t p = 0; p < 2 + (i % 5); ++p) {
+      ns.pins.push_back({"p" + std::to_string(p), cd(rng), cd(rng), 0, p == 0});
+    }
+    spec.nets.push_back(std::move(ns));
+  }
+  std::vector<ExactEgrNetUpdate> big_batch;
+  for (int32_t i = 0; i < 100; ++i) {
+    const int32_t nid = 20 + i * 3;
+    big_batch.push_back({nid,
+                         "det_" + std::to_string(nid),
+                         false,
+                         false,
+                         2,
+                         -1,
+                         -1,
+                         0.0f,
+                         {{"d", cd(rng), cd(rng), 0, true}, {"s1", cd(rng), cd(rng), 0, false}, {"s2", cd(rng), cd(rng), 0, false}}});
+  }
+  auto run = [&](int32_t threads) {
+    ExactEgrConfig cfg;
+    cfg.num_threads = threads;
+    cfg.parallel_min_nets = 16;
+    auto s = ExactEgrSession::fromSpec(spec, cfg);
+    auto sum = s->buildInitial();
+    s->applyChanges({16, 17, 19}, big_batch);
+    return std::make_pair(std::move(s), sum);
+  };
+  auto [s1, sum1] = run(1);
+  auto [s8, sum8] = run(8);
+  auto [s16, sum16] = run(16);
+
+  check(sum1.partial_preroute_nets == 15 && sum1.partial_fixed_tree_wl_um == sum16.partial_fixed_tree_wl_um && sum1.partial_gap_wl_um == sum16.partial_gap_wl_um
+            && sum1.partial_fixed_tree_vias == sum16.partial_fixed_tree_vias && sum1.partial_gap_vias == sum16.partial_gap_vias,
+        "1 vs 16 threads partial preroute summary must be bit-identical");
+  check(s1->usageSnapshot() == s8->usageSnapshot() && s1->usageSnapshot() == s16->usageSnapshot(), "1 vs 8 vs 16 threads usage must be bit-identical");
+  for (int32_t i = 0; i < s1->numNets(); ++i) {
+    const auto v1 = s1->getNetRoute(i);
+    const auto v16 = s16->getNetRoute(i);
+    if (i < 15) {
+      assertValidTree(v1, 5, /*check_expanded_via_tree=*/true);
+    }
+    check(v1.status == v16.status && v1.num_vertices == v16.num_vertices && v1.num_edges == v16.num_edges, "1 vs 16 threads route size mismatch");
+    for (int32_t k = 0; k < v1.num_vertices; ++k) {
+      check(v1.vertices[k].x_dbu == v16.vertices[k].x_dbu && v1.vertices[k].y_dbu == v16.vertices[k].y_dbu && v1.vertices[k].layer == v16.vertices[k].layer,
+            "1 vs 16 threads vertex mismatch");
+    }
+    for (int32_t k = 0; k < v1.num_edges; ++k) {
+      check(v1.edges[k].from == v16.edges[k].from && v1.edges[k].to == v16.edges[k].to && v1.edges[k].kind == v16.edges[k].kind,
+            "1 vs 16 threads edge mismatch");
+    }
+  }
+  s1->repairLocalOverflow({0, 0, 56000, 56000}, 64);
+  check(s1->verifyUsageZeroDrift() && s16->verifyUsageZeroDrift(), "determinism & repair must have zero drift");
+
+  // High-fanout 50k-pin net stress test.
+  auto giant_spec = makeBaseSpec(700000, 700000);
+  ExactEgrNetSpec giant;
+  giant.net_id = 0;
+  giant.name = "giant_50k";
+  giant.pins.reserve(50000);
+  std::mt19937 grng(42);
+  std::uniform_int_distribution<int32_t> gd(1000, 699000);
+  for (int32_t i = 0; i < 50000; ++i) {
+    giant.pins.push_back({"g" + std::to_string(i), gd(grng), gd(grng), 0, i == 0});
+  }
+  giant_spec.nets.push_back(std::move(giant));
+  ExactEgrConfig gcfg;
+  gcfg.num_threads = 4;
+  auto gs = ExactEgrSession::fromSpec(giant_spec, gcfg);
+  const double t0 = omp_get_wtime();
+  const auto gsum = gs->buildInitial();
+  const double ms = (omp_get_wtime() - t0) * 1000.0;
+  check(gsum.routed_nets == 1 && gsum.giant_signal_nets == 1 && ms < 10000.0 && gs->verifyUsageZeroDrift(), "50k giant net must route quickly with zero drift");
+  assertValidTree(gs->getNetRoute(0), 5);
+  std::printf("[PASS] testDeterminismAndFullFlowStress (50k routed in %.1f ms)\n", ms);
+}
+
+}  // namespace
+
+int main()
+{
+  testIncrementalZeroDriftAndConcurrentTrial();
+  testDeterminismAndFullFlowStress();
+  std::printf("ALL ExactEgr C++ UNIT TESTS PASSED!\n");
+  return 0;
+}

@@ -32,6 +32,8 @@ struct ClockWireRect
   int64_t ymin = 0;
   int64_t xmax = 0;
   int64_t ymax = 0;
+
+  auto operator==(const ClockWireRect&) const -> bool = default;
 };
 
 // Sweep along x for horizontal travel and y for vertical travel.
@@ -67,6 +69,12 @@ struct ClockRouteObstructions
   std::vector<ClockWireRect> vertical_blocked;
   std::vector<ClockWireRect> horizontal_blocked;
   std::vector<ClockWireRect> via_blocked;
+  // Physical-only channel obstacles (same metal OBS, saturated bypass keepouts,
+  // and ROUTEHALO, omitting placement-HALO channel pinching). Populated only
+  // when placement-HALO pinching closed at least one additional channel.
+  std::vector<ClockWireRect> physical_vertical_blocked;
+  std::vector<ClockWireRect> physical_horizontal_blocked;
+  bool has_placement_halo_pinch = false;
 };
 
 struct ClockWireTrack
@@ -127,7 +135,7 @@ class ClockWireOccupancyMap
 {
  public:
   static auto build(const ClockWireRect& die, std::span<const ClockWireRect> signal_bounds, const ClockWireTechnology& technology,
-                    std::optional<uint32_t> signal_anchor_order = std::nullopt, std::span<const ClockWirePinMetal> obstructions = {})
+                    std::optional<uint32_t> signal_anchor_order = std::nullopt, std::span<const ClockWirePinMetal> obstructions = {}, int workers = 1)
       -> std::optional<ClockWireOccupancyMap>;
   [[nodiscard]] auto querySegmentOccupancy(const ClockWireRect& segment) const -> ClockWireOccupancy;
 
@@ -147,7 +155,6 @@ struct ClockWireCouplingLayer
   double sidewall_capacitance_pf_per_um = 0.0;
   bool horizontal = false;
   std::optional<bool> above_horizontal;
-  std::optional<bool> below_horizontal;
 
   auto operator==(const ClockWireCouplingLayer&) const -> bool = default;
 };

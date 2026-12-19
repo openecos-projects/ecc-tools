@@ -20,6 +20,8 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
+#include <string>
 #include <string_view>
 
 #include "constraints/ElectricalLimits.hh"
@@ -28,6 +30,7 @@ namespace icts {
 struct FastStaContext;
 struct FastStaNet;
 struct FastStaNode;
+class Wrapper;
 
 namespace fast_sta {
 struct NetCapLimit
@@ -36,9 +39,19 @@ struct NetCapLimit
   ResolvedElectricalLimit net;
 };
 
-auto ResolvePinSlewLimit(const FastStaContext& context, const FastStaNode& node, std::string_view clock, bool clock_path, std::size_t edge)
-    -> ResolvedElectricalLimit;
-auto ResolveNetCapLimit(const FastStaContext& context, const FastStaNet& net, std::string_view clock, bool clock_path, std::size_t edge) -> NetCapLimit;
+class LibertyElectricalLookup
+{
+ public:
+  auto get(const Wrapper& wrapper, std::string_view master, const std::string& port) -> const LibertyElectricalPin&;
+
+ private:
+  std::map<std::string_view, std::map<std::string, LibertyElectricalPin, std::less<>>> _pins;
+};
+
+auto ResolvePinSlewLimit(const FastStaContext& context, const FastStaNode& node, std::string_view clock, bool clock_path, std::size_t edge,
+                         LibertyElectricalLookup* lookup = nullptr) -> ResolvedElectricalLimit;
+auto ResolveNetCapLimit(const FastStaContext& context, const FastStaNet& net, std::string_view clock, bool clock_path, std::size_t edge,
+                        LibertyElectricalLookup* lookup = nullptr) -> NetCapLimit;
 
 }  // namespace fast_sta
 }  // namespace icts

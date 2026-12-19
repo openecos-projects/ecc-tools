@@ -17,12 +17,19 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
 #include "ClusterSynthesizer.hh"
 #include "FastSTALiberty.hh"
 #include "synthesis/model/ClockBuildResult.hh"
+
+namespace icts {
+struct FastStaClockPathLimits;
+}
 
 namespace icts::clustering {
 
@@ -31,20 +38,43 @@ struct BoundaryArrivalWindow
   double min_ns;
   double max_ns;
   std::size_t endpoints;
+  std::size_t max_depth = 0U;
+  std::size_t buffer_count = 0U;
+  EdgeArrivalWindow late;
+  std::size_t generated_depth = 0U;
 };
 
 class ClockTreeBuilder
 {
  public:
-  explicit ClockTreeBuilder(const SdcClockData& constraints) : _limits(constraints) {}
+  explicit ClockTreeBuilder(const SdcClockData& constraints, ClusterPreparation* preparation = nullptr, std::mutex* shared_preparation = nullptr,
+                            const FastStaClockPathLimits* paths = nullptr)
+      : _limits(constraints), _preparation(preparation), _preparation_lock(shared_preparation ? shared_preparation : &_preparation_mutex), _paths(paths)
+  {
+  }
   auto buildForNet(const ClockBuildRequest& request) -> ClockBuildResult;
+  void publishBoundaryWindows();
   auto logDriverPulls(const std::string& clock_name) const -> void;
 
  private:
-  std::unordered_map<std::string, BoundaryArrivalWindow> _built_windows;
+  struct LoadLibraryFacts
+  {
+    std::optional<double> capacitance;
+    std::array<std::optional<double>, 2U> slew_limits;
+    const LibertyElectricalPin* electrical = nullptr;
+    const FastStaLibertyCell* receiver = nullptr;
+  };
+  std::map<std::pair<std::string, std::string>, LoadLibraryFacts> _library_facts;
+  struct TimingSnapshot;
+  std::shared_ptr<TimingSnapshot> _timing_snapshot;
   FastStaReceiverCellCache _receiver_cells;
   ScopedElectricalLimits _limits;
+  ClusterPreparation* _preparation;
   DriverAnchorPullStats _driver_pulls;
+  std::mutex _preparation_mutex;
+  std::mutex* _preparation_lock;
+  const FastStaClockPathLimits* _paths;
+  std::map<std::string, std::vector<std::pair<const Pin*, BoundaryArrivalWindow>>> _pending_windows;
 };
 
 }  // namespace icts::clustering

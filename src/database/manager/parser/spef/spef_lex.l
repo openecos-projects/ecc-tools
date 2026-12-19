@@ -3,6 +3,21 @@
 #include <cstring>
 
 #include "spef_parser.hpp"
+#include "GzipStream.h"
+
+static ecc::BufferedGzipInput* active_input = nullptr;
+static spef::ParserContext* active_context = nullptr;
+
+static int read_spef(char* buf, size_t capacity)
+{
+  bool ok;
+  const auto count = active_input->read(buf, capacity, ok);
+  if (!ok)
+    active_context->setError("Failed to read SPEF stream");
+  return static_cast<int>(count);
+}
+
+#define YY_INPUT(buf, result, max_size) ((result) = read_spef((buf), (max_size)))
 
 static char* spef_strdup_text(const char* text)
 {
@@ -126,3 +141,14 @@ NAME       [^ \t\r\n]+
                               }
 
 %%
+
+void spef_bind_input(ecc::BufferedGzipInput* input, spef::ParserContext* context)
+{
+  active_input = input;
+  active_context = context;
+  if (input) {
+    yyrestart(nullptr);
+    BEGIN(INITIAL);
+    yylineno = 1;
+  }
+}

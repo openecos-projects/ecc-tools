@@ -31,6 +31,22 @@
 
 namespace ista::sdc {
 
+bool TclPathException::acceptsPortView()
+{
+  // Each option occurrence is checked independently, including repeated through clauses.
+  for (const auto& [option, value] : getOptionObjectValueList()) {
+    if (!option.ends_with("from") && !option.ends_with("to") && !option.ends_with("through")) {
+      continue;
+    }
+    for (auto* object : SdcObject::collection(value)) {
+      if (SdcObject::getType(object) != SdcObjectType::kPort && SdcObject::getType(object) != SdcObjectType::kClock) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 TclPathException::TclPathException(const char* cmd_name, ClientData client_data, bool comment_option) : SdcTclCmd(cmd_name, client_data)
 {
   addOption(new ecc::TclStringListOption("-from", 0));

@@ -14,11 +14,11 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <cmath>
+
 #include "STAInterface.hpp"
 #include "tcl_sta.h"
 #include "tcl_util.h"
-
-#include <cmath>
 
 namespace tcl {
 
@@ -31,6 +31,7 @@ TclInitSTA::TclInitSTA(const char* cmd_name) : TclCmd(cmd_name)
   _config_list.push_back(std::make_pair("-temp_directory_path", ValueType::kString));
   // int32_t thread_number;            // optional
   _config_list.push_back(std::make_pair("-thread_number", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-output_sdf", ValueType::kString));
   // int32_t output_timing_reports;     // optional
   _config_list.push_back(std::make_pair("-output_timing_reports", ValueType::kInt));
   // int32_t output_timing_features;    // optional
@@ -72,11 +73,12 @@ unsigned TclInitSTA::exec()
       return 0;
     }
   }
-  for (const std::string key :
-       {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
+  for (const std::string key : {"-output_sdf", "-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
     if (!config_map.contains(key))
       continue;
     std::string value = std::any_cast<std::string>(config_map.at(key));
+    if (key == "-output_sdf" && (value == "true" || value == "false"))
+      value = value == "true" ? "1" : "0";
     if (value != "0" && value != "1") {
       const std::string message = key + " must be 0 or 1";
       Tcl_SetObjResult(ecc::ScriptEngine::getOrCreateInstance()->get_interp(), Tcl_NewStringObj(message.c_str(), -1));

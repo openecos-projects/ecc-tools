@@ -21,6 +21,7 @@
 #include "FPInterface.hpp"
 #include "Fixtures.hpp"
 #include "PDNGenerator.hpp"
+#include "idb/PGNetValidation.hpp"
 #include "Utility.hpp"
 #include "def_read.h"
 #include "def_write.h"
@@ -893,6 +894,97 @@ bool testFollowpinViaObsClearance(const std::string& directory)
   return passed;
 }
 
+bool testPrePdnDefRoundTripShadowPGNet(const std::string& directory)
+{
+  idb::IdbLefService lef;
+  idb::IdbDefService pre_pdn_def(lef.get_layout());
+  auto* pre_design = pre_pdn_def.get_design();
+  pre_design->set_design_name("PRE_PDN_SHADOW");
+  pre_design->get_units()->set_microns_dbu(1000);
+  lef.get_layout()->get_units()->set_microns_dbu(1000);
+  lef.get_layout()->get_die()->add_point(0, 0);
+  lef.get_layout()->get_die()->add_point(20000, 20000);
+
+  auto* master = lef.get_layout()->get_cell_master_list()->set_cell_master("IO_PAD");
+  master->set_type("PAD");
+  master->set_width(1000);
+  master->set_height(1000);
+  master->add_term("VDD");
+  auto* pad = pre_design->get_instance_list()->add_instance("u_pad");
+  pad->set_cell_master(master);
+  pad->set_orient(idb::IdbOrient::kN_R0);
+  pad->set_status_fixed();
+  pad->set_coodinate(1000, 1000);
+
+  for (const std::string name : {"VDD", "VSS", "DATA"}) {
+    pre_design->get_net_list()->add_net(name, idb::IdbConnectType::kSignal);
+  }
+  pre_design->connectInstancePinToNet("u_pad", "VDD", "VDD");
+
+  // Simulate pre_floorplan -> DEF -> post_floorplan where explicit Verilog PG
+  // wires are serialized into NETS and reloaded with has_regular_def_section().
+  const std::string pre_def_path = directory + "/pre_pdn_shadow.def";
+  idb::DefWrite writer(&pre_pdn_def);
+  bool passed = check(writer.writeDb(pre_def_path.c_str()), "Pre-PDN shadow DEF must be written");
+
+  idb::IdbDefService post_def(lef.get_layout());
+  idb::DefRead reader(&post_def);
+  passed = check(reader.createDb(pre_def_path.c_str()), "Pre-PDN shadow DEF must reload") && passed;
+
+  auto* post_design = post_def.get_design();
+  auto* reloaded_vdd = post_design->get_net_list()->find_net("VDD");
+  passed = check(reloaded_vdd != nullptr && reloaded_vdd->has_regular_def_section()
+                     && post_design->get_special_net_list()->find_net("VDD") == nullptr,
+                 "Reloaded pre-PDN DEF must mark VDD with has_regular_def_section() before PDN")
+           && passed;
+
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&post_def);
+  FPInterface::destroyInst();
+  initFixture(directory);
+  FPDM.getConfig().core_power_net = "VDD";
+  FPDM.getConfig().core_ground_net = "VSS";
+  FPDM.getDatabase().get_pg_net_list().clear();
+  PGNet vdd_net;
+  vdd_net.set_name("VDD");
+  vdd_net.set_type(PGNetType::kPower);
+  vdd_net.add_instance_pin("u_pad", "VDD");
+  PGNet vss_net;
+  vss_net.set_name("VSS");
+  vss_net.set_type(PGNetType::kGround);
+  FPDM.getDatabase().get_pg_net_list().push_back(vdd_net);
+  FPDM.getDatabase().get_pg_net_list().push_back(vss_net);
+
+  FPI.outputPGNetList();
+  passed = check(post_design->get_net_list()->find_net("VDD") == nullptr && post_design->get_net_list()->find_net("VSS") == nullptr
+                     && post_design->get_net_list()->find_net("DATA") != nullptr,
+                 "Post-PDN export must remove reloaded shadow PG NETS and keep unrelated signal NETS")
+           && passed;
+  auto* special_vdd = post_design->get_special_net_list()->find_net("VDD");
+  passed = check(special_vdd != nullptr && special_vdd->get_instance_pin_list()->contains("VDD", "u_pad"),
+                 "Reloaded shadow PG terminal must migrate onto exported SPECIALNETS VDD")
+           && passed;
+
+  // Negative check: an existing SPECIALNETS VDD (POWER) plus a regular NETS VDD (SIGNAL)
+  // must still be rejected as a SPECIALNETS/NETS name conflict.
+  auto* conflict_net = post_design->get_net_list()->add_net("VDD", idb::IdbConnectType::kSignal);
+  conflict_net->set_has_regular_def_section();
+  bool conflict_rejected = false;
+  try {
+    validateSupplyName(*post_design, "VDD", idb::IdbConnectType::kPower);
+  } catch (const std::runtime_error& error) {
+    conflict_rejected = std::string(error.what()).find("SPECIALNETS/NETS name conflict") != std::string::npos;
+  }
+  passed = check(conflict_rejected, "Existing SPECIALNETS + regular SIGNAL NETS with same PG name must still be rejected") && passed;
+
+  FPInterface::destroyInst();
+  dmInst->set_idb_lef_service(previous_lef);
+  dmInst->set_idb_def_service(previous_def);
+  return passed;
+}
+
 }  // namespace
 
 bool testPDNViaExport(const std::string& directory)
@@ -901,6 +993,7 @@ bool testPDNViaExport(const std::string& directory)
   passed = testConfiguredRailWidth(directory) && passed;
   passed = testViaMinimumArea(directory) && passed;
   passed = testFollowpinViaObsClearance(directory) && passed;
+  passed = testPrePdnDefRoundTripShadowPGNet(directory) && passed;
   return passed;
 }
 

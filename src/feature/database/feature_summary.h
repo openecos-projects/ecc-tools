@@ -32,6 +32,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,14 @@ class FeatureSummary
   FeatureSummary();
   ~FeatureSummary();
 
+  struct FillerSummary
+  {
+    int32_t inserted;
+    int64_t unfilled_sites;
+    int64_t short_gaps;
+    std::optional<double> inserted_area_um2;
+  };
+  std::optional<FillerSummary> filler;
   // getter
   DBSummary& get_db() { return _db; }
   PlaceSummary& get_summary_ipl() { return _summary_ipl; }

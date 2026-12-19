@@ -17,7 +17,6 @@
 #pragma once
 
 #include "Instance.hpp"
-#include "MPComParam.hpp"
 #include "Row.hpp"
 
 namespace ifp {
@@ -32,6 +31,7 @@ class MacroPlacer
   static void destroyInst();
   // function
   void place();
+  void placeMacros();
 
  private:
   // self
@@ -45,10 +45,9 @@ class MacroPlacer
   MacroPlacer& operator=(MacroPlacer&& other) = delete;
   // function
 
-  void setMPComParam(MPComParam& mp_com_param);
   void checkMacroPlacement();
   void checkMacroInCore();
-  void buildMacroHalos(const MPComParam& mp_com_param);
+  void buildMacroHalos(double placement_halo, double routing_halo);
   void cutRowList();
   int32_t getMinPGChannelWidth();
   void checkPlacedCells(const std::vector<Row>& usable_rows);

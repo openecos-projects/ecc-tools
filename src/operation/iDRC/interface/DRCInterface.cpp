@@ -850,7 +850,7 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
   for (size_t i = 0; i < idb_special_net_list.size(); ++i) {
     const auto net_id = static_cast<int32_t>(idb_net_list.size() + i);
     for (auto* wire : idb_special_net_list[i]->get_wire_list()->get_wire_list()) {
-      for (auto* segment : wire->get_segment_list()) {
+      for (auto* segment : wire->segments()) {
         append_special(segment, net_id, Source::kSpecialWire);
       }
     }
@@ -897,7 +897,7 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
   std::string violation_json_file_path = DRCUTIL.getString(temp_directory_path, "violation_map.json");
   std::ofstream* violation_json_file = DRCUTIL.getOutputFileStream(violation_json_file_path);
   *violation_json_file << '[';
-  bool is_first_violation = true;
+  nlohmann::json sample_violation;
   size_t total_violations = 0;
   std::map<std::string, std::map<std::string, int64_t>> distribution_counts;
   for (auto& [type, violation_list] : type_violation_map) {
@@ -922,11 +922,15 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
       for (int32_t net_idx : violation.violation_net_set) {
         violation_json["net"].push_back(getNetName(net_idx, idb_net_list, idb_special_net_list, "obs"));
       }
-      if (!is_first_violation) {
+      if (total_violations == 0) {
+        sample_violation = {{"rule", violation.violation_type},
+                            {"layer", mapped_layer},
+                            {"x", (int64_t{violation.ll_x} + violation.ur_x) / 2},
+                            {"y", (int64_t{violation.ll_y} + violation.ur_y) / 2}};
+      } else {
         *violation_json_file << ',';
       }
       *violation_json_file << violation_json;
-      is_first_violation = false;
       ++total_violations;
       ++distribution_counts[violation.violation_type][mapped_layer];
     }
@@ -946,6 +950,8 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
   std::string summary_file_path = DRCUTIL.getString(temp_directory_path, "drc_summary.json");
   std::ofstream* summary_file = DRCUTIL.getOutputFileStream(summary_file_path);
   nlohmann::json summary = {{"drc", {{"number", total_violations}, {"distribution", std::move(distribution)}}}};
+  if (total_violations > 0)
+    summary["drc"]["sample_violation"] = std::move(sample_violation);
   *summary_file << summary.dump() << '\n';
   DRCUTIL.closeFileStream(summary_file);
 }

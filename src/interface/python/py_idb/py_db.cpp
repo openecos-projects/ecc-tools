@@ -24,6 +24,7 @@
 
 #include "GeometryEditSession.h"
 #include "GeometrySnapshotExporter.h"
+#include "GeometrySnapshotWriter.h"
 #include "IdbDesign.h"
 #include "IdbNet.h"
 #include "IdbSpecialNet.h"
@@ -217,6 +218,42 @@ bool saveJson(const std::filesystem::path& path)
   return dmInst->saveJSON(path.string(), options);
 }
 
+static ecc::geometry::GeometryDrcDistribution collectDrcDistribution(idb::IdbDesign& design)
+{
+  ecc::geometry::GeometryDrcDistribution drc;
+  const auto& nets = design.get_net_list()->get_net_list();
+  const auto& special_nets = design.get_special_net_list()->get_net_list();
+  for (const auto& [type, layers] : featureInst->get_type_layer_violation_map()) {
+    for (const auto& [layer, violations] : layers) {
+      auto& records = drc[type][layer];
+      records.reserve(violations.size());
+      for (const ids::Violation& violation : violations) {
+        ecc::geometry::GeometryDrcViolation record;
+        record.bbox = {violation.ll_x, violation.ll_y, violation.ur_x, violation.ur_y};
+        record.required_size = violation.required_size;
+        for (int32_t net_idx : violation.violation_net_set) {
+          if (net_idx >= 0 && net_idx < static_cast<int32_t>(nets.size())) {
+            record.nets.push_back(nets[net_idx]->get_net_name());
+          } else {
+            const int32_t special_idx = net_idx - static_cast<int32_t>(nets.size());
+            record.nets.push_back(special_idx >= 0 && special_idx < static_cast<int32_t>(special_nets.size())
+                                      ? special_nets[special_idx]->get_net_name()
+                                      : "obs");
+          }
+        }
+        records.push_back(std::move(record));
+      }
+    }
+  }
+  return drc;
+}
+
+bool exportGeometryDrcDisplay(const std::filesystem::path& output_path)
+{
+  auto* design = dmInst->get_idb_design();
+  return design && ecc::geometry::export_geometry_drc_display(output_path, collectDrcDistribution(*design));
+}
+
 bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_drc,
                           const std::optional<std::filesystem::path>& thumbnail_path, const std::optional<std::string>& clock_tree_stage,
                           const pybind11::object& clock_tree_graph)
@@ -229,31 +266,7 @@ bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_
 
   std::optional<ecc::geometry::GeometryDrcDistribution> drc;
   if (include_drc) {
-    drc.emplace();
-    const auto& nets = design->get_net_list()->get_net_list();
-    const auto& special_nets = design->get_special_net_list()->get_net_list();
-    for (const auto& [type, layers] : featureInst->get_type_layer_violation_map()) {
-      for (const auto& [layer, violations] : layers) {
-        auto& records = (*drc)[type][layer];
-        records.reserve(violations.size());
-        for (const ids::Violation& violation : violations) {
-          ecc::geometry::GeometryDrcViolation record;
-          record.bbox = {violation.ll_x, violation.ll_y, violation.ur_x, violation.ur_y};
-          record.required_size = violation.required_size;
-          for (int32_t net_idx : violation.violation_net_set) {
-            if (net_idx >= 0 && net_idx < static_cast<int32_t>(nets.size())) {
-              record.nets.push_back(nets[net_idx]->get_net_name());
-            } else {
-              const int32_t special_idx = net_idx - static_cast<int32_t>(nets.size());
-              record.nets.push_back(special_idx >= 0 && special_idx < static_cast<int32_t>(special_nets.size())
-                                        ? special_nets[special_idx]->get_net_name()
-                                        : "obs");
-            }
-          }
-          records.push_back(std::move(record));
-        }
-      }
-    }
+    drc = collectDrcDistribution(*design);
   }
 
   std::optional<ecc::geometry::ClockTreeCollectOptions> clock_tree_options;

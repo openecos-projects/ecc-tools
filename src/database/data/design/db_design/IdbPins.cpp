@@ -29,7 +29,6 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-#include "utility/logger/Logger.hpp"
 #include "IdbPins.h"
 
 #include <algorithm>
@@ -37,54 +36,114 @@
 
 #include "IdbInstance.h"
 #include "IdbNet.h"
+#include "IdbSpecialNet.h"
+#include "utility/logger/Logger.hpp"
 
 using namespace std;
 namespace idb {
 
-IdbPin::IdbPin()
+struct IdbPin::PinExtra
 {
-  _pin_name = "";
-  _io_term = nullptr;
-  _b_new_term = false;
-  _net_name = "";
-  _is_io_pin = false;
-  _net = nullptr;
-  _special_net = nullptr;
-  _instance = nullptr;
-  _orient = IdbOrient::kN_R0;
+  std::string pin_name;
+  std::string net_name;
+  IdbCoordinate<int32_t> location{-1, -1};
+  std::vector<IdbLayerShape*> shapes;
+  std::vector<IdbVia*> vias;
+  bool shapes_cached = false;
+  bool vias_cached = false;
+};
 
-  _average_coordinate = new IdbCoordinate<int32_t>(-1, -1);
-  _location = new IdbCoordinate<int32_t>(-1, -1);
-  _grid_coordinate = new IdbCoordinate<int32_t>(-1, -1);
-}
+IdbPin::IdbPin() = default;
 
 IdbPin::~IdbPin()
 {
-  if (_b_new_term && _io_term != nullptr) {
+  invalidate_port_geometry();
+  if (_b_new_term) {
     delete _io_term;
-    _io_term = nullptr;
   }
+}
 
-  if (_average_coordinate != nullptr) {
-    delete _average_coordinate;
-    _average_coordinate = nullptr;
+IdbPin::PinExtra& IdbPin::extra()
+{
+  if (!_extra) {
+    _extra = std::make_unique<PinExtra>();
   }
+  return *_extra;
+}
 
-  if (_location != nullptr) {
-    delete _location;
-    _location = nullptr;
+const std::string& IdbPin::get_pin_name() const
+{
+  static const std::string empty;
+  if (_extra && !_extra->pin_name.empty()) {
+    return _extra->pin_name;
   }
+  return _io_term != nullptr ? _io_term->get_name() : empty;
+}
 
-  if (_grid_coordinate != nullptr) {
-    delete _grid_coordinate;
-    _grid_coordinate = nullptr;
+void IdbPin::set_pin_name(std::string name)
+{
+  if (_io_term != nullptr && _io_term->get_name() == name) {
+    if (_extra) {
+      _extra->pin_name.clear();
+    }
+  } else {
+    extra().pin_name = std::move(name);
   }
+}
 
-  clear_port_layer_shape();
+const std::string& IdbPin::get_net_name() const
+{
+  static const std::string empty;
+  if (_net != nullptr) {
+    return _net->get_net_name_ref();
+  }
+  if (_special_net != nullptr) {
+    return _special_net->get_net_name_ref();
+  }
+  return _extra ? _extra->net_name : empty;
+}
+
+void IdbPin::set_net_name(std::string name)
+{
+  if (_net == nullptr && _special_net == nullptr && !name.empty()) {
+    extra().net_name = std::move(name);
+  } else if (_extra) {
+    _extra->net_name.clear();
+  }
+}
+
+void IdbPin::set_net(IdbNet* net)
+{
+  _net = net;
+  if (_extra) {
+    _extra->net_name.clear();
+  }
+}
+
+void IdbPin::set_special_net(IdbSpecialNet* net)
+{
+  _special_net = net;
+  if (_extra) {
+    _extra->net_name.clear();
+  }
+}
+
+IdbCoordinate<int32_t>* IdbPin::get_location()
+{
+  return &extra().location;
+}
+
+IdbCoordinate<int32_t>* IdbPin::get_cached_location()
+{
+  return _extra ? &_extra->location : nullptr;
 }
 
 IdbTerm* IdbPin::set_term(IdbTerm* term)
 {
+  std::string pin_name;
+  if (_io_term != nullptr && _io_term != term && (term == nullptr || get_pin_name() != term->get_name())) {
+    pin_name = get_pin_name();
+  }
   if (_b_new_term && _io_term != nullptr && _io_term != term) {
     delete _io_term;
   }
@@ -95,8 +154,15 @@ IdbTerm* IdbPin::set_term(IdbTerm* term)
     _b_new_term = false;
   }
 
+  if (_io_term != term) {
+    invalidate_port_geometry();
+  }
   _io_term = term;
-
+  if (!pin_name.empty()) {
+    set_pin_name(std::move(pin_name));
+  } else if (_extra && _extra->pin_name == term->get_name()) {
+    _extra->pin_name.clear();
+  }
   return _io_term;
 }
 
@@ -142,22 +208,22 @@ void IdbPin::set_orient_by_enum(int32_t lef_orient)
 bool IdbPin::set_bounding_box()
 {
   set_pin_bounding_box();
-  set_port_layer_shape();
-  set_port_vias();
+  invalidate_port_geometry();
+  _has_port_geometry = true;
   return true;
 }
 
 void IdbPin::set_average_coordinate(int32_t x, int32_t y)
 {
-  _average_coordinate->set_xy(x, y);
+  _average_coordinate.set_xy(x, y);
 
   if (!is_io_pin()) {
     IdbOrientTransform db_transform(_instance->get_orient(), _instance->get_coordinate(), _instance->get_cell_master()->get_width(),
                                     _instance->get_cell_master()->get_height());
-    db_transform.transformCoordinate(_average_coordinate);
+    db_transform.transformCoordinate(&_average_coordinate);
   } else {
     IdbOrientTransform db_transform(this->get_orient(), this->get_location(), 0, 0);
-    db_transform.transformCoordinate(_average_coordinate);
+    db_transform.transformCoordinate(&_average_coordinate);
   }
 }
 
@@ -170,24 +236,31 @@ void IdbPin::set_grid_coordinate(int32_t x, int32_t y)
   }
 
   if (x == -1 || y == -1) {
-    if (_io_term != nullptr && (_io_term->is_power() || _io_term->is_ground()) && !_layer_shape_list.empty() && _via_list.empty()
-        && std::all_of(_layer_shape_list.begin(), _layer_shape_list.end(), [](IdbLayerShape* shape) {
-             const auto* layer = shape->get_layer();
-             return layer != nullptr && layer->get_type() == IdbLayerType::kLayerMasterslice;
-           })) {
-      return;
+    if (_io_term != nullptr && (_io_term->is_power() || _io_term->is_ground())) {
+      bool has_shape = false;
+      bool masterslice_only = true;
+      visit_port_shapes([&](const PortShape& port) {
+        has_shape = true;
+        const auto* layer = port.shape->get_layer();
+        masterslice_only &= layer != nullptr && layer->get_type() == IdbLayerType::kLayerMasterslice;
+      });
+      if (has_shape && masterslice_only
+          && std::all_of(_io_term->get_port_list().begin(), _io_term->get_port_list().end(),
+                         [](IdbPort* port) { return port->get_via_list().empty(); })) {
+        return;
+      }
     }
     calculateGridCoordinate();
 
   } else {
-    _grid_coordinate->set_xy(x, y);
+    _grid_coordinate.set_xy(x, y);
   }
 
   //   IdbOrientTransform db_transform(_instance->get_orient(), _instance->get_coordinate(),
   //                                   _instance->get_cell_master()->get_width(),
   //                                   _instance->get_cell_master()->get_height());
   //   db_transform.transformCoordinate(_grid_coordinate);
-  if (_grid_coordinate->get_x() == -1 || _grid_coordinate->get_y() == -1) {
+  if (_grid_coordinate.get_x() == -1 || _grid_coordinate.get_y() == -1) {
     ECCLOG.warn(ecc::Loc::current(), "Error : no grid coordinate in this instance");
   }
 }
@@ -201,7 +274,7 @@ IdbLayerShape* IdbPin::get_bottom_routing_layer_shape()
 {
   IdbLayerShape* bottom_layer = nullptr;
 
-  for (IdbLayerShape* layer_shape : _layer_shape_list) {
+  for (IdbLayerShape* layer_shape : get_port_box_list()) {
     // A shape without a layer comes from a layer that failed to parse; it can
     // never be the bottom routing shape and must not be dereferenced.
     IdbLayer* layer = layer_shape == nullptr ? nullptr : layer_shape->get_layer();
@@ -216,7 +289,7 @@ IdbLayerShape* IdbPin::get_bottom_routing_layer_shape()
   }
 
   if (bottom_layer == nullptr) {
-    ECCLOG.warn(ecc::Loc::current(), "[IdbPin Error] : can not find layer shape for this Pin = ", _pin_name);
+    ECCLOG.warn(ecc::Loc::current(), "[IdbPin Error] : can not find layer shape for this Pin = ", get_pin_name());
   }
 
   return bottom_layer;
@@ -225,21 +298,21 @@ IdbLayerShape* IdbPin::get_bottom_routing_layer_shape()
 bool IdbPin::calculateGridCoordinate()
 {
   /// find first routing layer
-  IdbLayerShape* first_layer_shape = get_bottom_routing_layer_shape();
-  if (first_layer_shape == nullptr) {
+  auto port = routing_port_shape(true);
+  if (port.shape == nullptr) {
+    ECCLOG.warn(ecc::Loc::current(), "[IdbPin Error] : can not find layer shape for this Pin = ", get_pin_name());
     return false;
   }
 
-  /// get track grid
-  IdbLayerRouting* routing_layer = dynamic_cast<IdbLayerRouting*>(first_layer_shape->get_layer());
+  auto* routing_layer = static_cast<IdbLayerRouting*>(port.shape->get_layer());
 
   IdbTrackGrid* track_grid_prefer = routing_layer->get_prefer_track_grid();
   IdbTrackGrid* track_grid_nonprefer = routing_layer->get_nonprefer_track_grid();
 
   if (track_grid_prefer == nullptr || track_grid_nonprefer == nullptr) {
     /// set coordinate to shape
-    for (IdbRect* rect : first_layer_shape->get_rect_list()) {
-      _grid_coordinate->set_xy(rect->get_middle_point().get_x(), rect->get_middle_point().get_y());
+    if (!port.shape->get_rect_list().empty()) {
+      _grid_coordinate = port.transform(port.shape->get_rect_list().front()).get_middle_point();
       return true;
     }
 
@@ -265,8 +338,15 @@ bool IdbPin::calculateGridCoordinate()
   }
 
   ///
-  vector<IdbCoordinate<int32_t>> point_list;
-  for (IdbRect* rect : first_layer_shape->get_rect_list()) {
+  int32_t min_distance = INT32_MAX;
+  bool found_point = false;
+  std::optional<IdbCoordinate<int32_t>> fallback;
+  for (IdbRect* source : port.shape->get_rect_list()) {
+    auto projected = port.transform(source);
+    auto* rect = &projected;
+    if (rect->get_area() > 0) {
+      fallback = rect->get_middle_point();
+    }
     // int32_t low_index_x  = std::ceil((low_x - start_x) / pitch_x) * pitch_x + start_x;
     // int32_t high_index_x = std::floor((high_x - start_x) / pitch_x) * pitch_x + start_x;
 
@@ -298,41 +378,21 @@ bool IdbPin::calculateGridCoordinate()
           ECCLOG.warn(ecc::Loc::current(), "Error pin grid coordinate, pin list empty.");
           continue;
         }
-        point_list.emplace_back(i, j);
+        IdbCoordinate<int32_t> point(i, j);
+        found_point = true;
+        const auto distance = getManhattanDistance(_average_coordinate, point);
+        if (distance < min_distance) {
+          min_distance = distance;
+          _grid_coordinate = point;
+        }
       }
     }
   }
-
-  if (point_list.empty()) {
-    // ECCLOG.warn(ecc::Loc::current(), "Can not find pin in track grid coordinate.");
-
-    /// if points in grid not exist, find the average point in the rect with max area
-    IdbRect* rect_max_area = nullptr;
-    constexpr uint64_t area = 0;
-    for (IdbRect* rect : first_layer_shape->get_rect_list()) {
-      rect_max_area = rect->get_area() > area ? rect : rect_max_area;
-    }
-
-    if (rect_max_area != nullptr) {
-      _grid_coordinate->set_xy(rect_max_area->get_middle_point().get_x(), rect_max_area->get_middle_point().get_y());
-    } else {
-      _grid_coordinate->set_xy(_average_coordinate->get_x(), _average_coordinate->get_y());
-      //   ECCLOG.warn(ecc::Loc::current(), "Can not find pin in rect.");
-    }
-  } else {
-    int32_t min_distance = INT32_MAX;
-
-    for (size_t i = 0; i < point_list.size(); i++) {
-      IdbCoordinate<int32_t>& point = point_list[i];
-      int32_t curr_distance = getManhattanDistance(*_average_coordinate, point);
-      if (curr_distance < min_distance) {
-        min_distance = curr_distance;
-        _grid_coordinate->set_xy(point.get_x(), point.get_y());
-      }
-    }
+  if (!found_point) {
+    _grid_coordinate = fallback.value_or(_average_coordinate);
   }
 
-  if (_grid_coordinate->get_x() == -1 || _grid_coordinate->get_y() == -1) {
+  if (_grid_coordinate.get_x() == -1 || _grid_coordinate.get_y() == -1) {
     ECCLOG.warn(ecc::Loc::current(), "Error pin grid coordinate", get_pin_name());
   }
 
@@ -343,8 +403,8 @@ void IdbPin::set_pin_bounding_box()
 {
   IdbRect* rect = get_bounding_box();
 
-  int32_t lacation_x = is_io_pin() ? _location->get_x() : _instance->get_coordinate()->get_x();
-  int32_t lacation_y = is_io_pin() ? _location->get_y() : _instance->get_coordinate()->get_y();
+  int32_t lacation_x = is_io_pin() ? get_location()->get_x() : _instance->get_coordinate()->get_x();
+  int32_t lacation_y = is_io_pin() ? get_location()->get_y() : _instance->get_coordinate()->get_y();
 
   int32_t ll_x = lacation_x + _io_term->get_bounding_box()->get_low_x();
   int32_t ll_y = lacation_y + _io_term->get_bounding_box()->get_low_y();
@@ -363,82 +423,142 @@ void IdbPin::set_pin_bounding_box()
   }
 }
 
-// tbd  ---- not good design
-void IdbPin::clear_port_layer_shape()
+IdbRect IdbPin::PortShape::transform(IdbRect* source) const
 {
-  for (auto& layer_shape : _layer_shape_list) {
-    if (layer_shape != nullptr) {
-      delete layer_shape;
-      layer_shape = nullptr;
+  IdbRect rect(source);
+  if (origin != nullptr) {
+    rect.moveByStep(origin->get_x(), origin->get_y());
+    IdbOrientTransform transform(orient, origin, width, height);
+    transform.transformRect(&rect);
+  }
+  return rect;
+}
+
+void IdbPin::visit_port_shapes(const std::function<void(const PortShape&)>& visit)
+{
+  if (_extra && _extra->shapes_cached) {
+    for (auto* shape : _extra->shapes) {
+      if (shape != nullptr) {
+        visit({shape});
+      }
+    }
+    return;
+  }
+  if (!_has_port_geometry || _io_term == nullptr || (is_io_pin() && !_io_term->is_placed())) {
+    return;
+  }
+
+  for (auto* port : _io_term->get_port_list()) {
+    PortShape projected;
+    if (is_io_pin()) {
+      projected.origin = _io_term->is_port_exist() ? port->get_coordinate() : get_location();
+      projected.orient = _io_term->is_port_exist() ? port->get_orient() : get_orient();
+    } else if (_instance != nullptr && _instance->get_cell_master() != nullptr) {
+      projected.origin = _instance->get_coordinate();
+      projected.orient = _instance->get_orient();
+      projected.width = _instance->get_cell_master()->get_width();
+      projected.height = _instance->get_cell_master()->get_height();
+    } else {
+      continue;
+    }
+
+    for (auto* shape : port->get_layer_shape()) {
+      if (shape != nullptr) {
+        projected.shape = shape;
+        visit(projected);
+      }
     }
   }
-  _layer_shape_list.clear();
+}
+
+IdbPin::PortShape IdbPin::routing_port_shape(bool bottom)
+{
+  PortShape result;
+  visit_port_shapes([&](const PortShape& port) {
+    auto* layer = port.shape->get_layer();
+    if (layer != nullptr && layer->is_routing()
+        && (result.shape == nullptr || (bottom && layer->get_order() < result.shape->get_layer()->get_order()))) {
+      result = port;
+    }
+  });
+  return result;
+}
+
+const std::vector<IdbLayerShape*>& IdbPin::cached_port_boxes() const
+{
+  static const std::vector<IdbLayerShape*> empty;
+  return _extra ? _extra->shapes : empty;
+}
+
+std::vector<IdbLayerShape*>& IdbPin::get_port_box_list()
+{
+  auto& data = extra();
+  if (!data.shapes_cached) {
+    visit_port_shapes([&](const PortShape& port) {
+      auto* shape = new IdbLayerShape();
+      shape->set_layer(port.shape->get_layer());
+      for (auto* rect : port.shape->get_rect_list()) {
+        shape->add_rect(port.transform(rect));
+      }
+      data.shapes.emplace_back(shape);
+    });
+    data.shapes_cached = true;
+  }
+  return data.shapes;
+}
+
+void IdbPin::clear_port_layer_shape()
+{
+  _has_port_geometry = false;
+  if (_extra) {
+    for (auto* shape : _extra->shapes) {
+      delete shape;
+    }
+    _extra->shapes.clear();
+    _extra->shapes_cached = false;
+  }
+}
+
+void IdbPin::invalidate_port_geometry()
+{
+  const bool was_initialized = _has_port_geometry;
+  clear_port_layer_shape();
+  _has_port_geometry = was_initialized;
+  if (_extra) {
+    for (auto* via : _extra->vias) {
+      delete via;
+    }
+    _extra->vias.clear();
+    _extra->vias_cached = false;
+  }
 }
 
 void IdbPin::set_port_layer_shape()
 {
-  if (_io_term->get_port_list().size() <= 0)
-    return;
   clear_port_layer_shape();
+  _has_port_geometry = true;
+}
 
-  if (is_io_pin()) {
-    if (!_io_term->is_placed())
-      return;
-
-    if (_io_term->is_port_exist()) {
-      for (IdbPort* port : _io_term->get_port_list()) {
-        IdbOrientTransform db_transform(port->get_orient(), port->get_coordinate(), 0, 0);
-        for (IdbLayerShape* layer_shape : port->get_layer_shape()) {
-          IdbLayerShape* layer_shape_transform = new IdbLayerShape();
-          layer_shape_transform->set_layer(layer_shape->get_layer());
-          for (IdbRect* rect : layer_shape->get_rect_list()) {
-            IdbRect* rect_transform = new IdbRect(rect);
-            rect_transform->moveByStep(port->get_coordinate()->get_x(), port->get_coordinate()->get_y());
-            db_transform.transformRect(rect_transform);
-            layer_shape_transform->add_rect(rect_transform);
-          }
-          _layer_shape_list.emplace_back(layer_shape_transform);
-        }
-      }
-    } else {
-      IdbOrientTransform db_transform(this->get_orient(), this->get_location(), 0, 0);
-      for (IdbPort* port : _io_term->get_port_list()) {
-        for (IdbLayerShape* layer_shape : port->get_layer_shape()) {
-          IdbLayerShape* layer_shape_transform = new IdbLayerShape();
-          layer_shape_transform->set_layer(layer_shape->get_layer());
-          for (IdbRect* rect : layer_shape->get_rect_list()) {
-            IdbRect* rect_transform = new IdbRect(rect);
-            rect_transform->moveByStep(_location->get_x(), _location->get_y());
-            db_transform.transformRect(rect_transform);
-            layer_shape_transform->add_rect(rect_transform);
-          }
-          _layer_shape_list.emplace_back(layer_shape_transform);
-        }
-      }
-    }
-  } else {
-    IdbOrientTransform db_transform(_instance->get_orient(), _instance->get_coordinate(), _instance->get_cell_master()->get_width(),
-                                    _instance->get_cell_master()->get_height());
-    for (IdbPort* port : _io_term->get_port_list()) {
-      for (IdbLayerShape* layer_shape : port->get_layer_shape()) {
-        IdbLayerShape* layer_shape_transform = new IdbLayerShape();
-        layer_shape_transform->set_layer(layer_shape->get_layer());
-        for (IdbRect* rect : layer_shape->get_rect_list()) {
-          IdbRect* rect_transform = new IdbRect(rect);
-          rect_transform->moveByStep(_instance->get_coordinate()->get_x(), _instance->get_coordinate()->get_y());
-          db_transform.transformRect(rect_transform);
-          layer_shape_transform->add_rect(rect_transform);
-        }
-        _layer_shape_list.emplace_back(layer_shape_transform);
-      }
-    }
+std::vector<IdbVia*>& IdbPin::get_via_list()
+{
+  auto& data = extra();
+  if (!data.vias_cached && _has_port_geometry) {
+    set_port_vias();
   }
+  return data.vias;
 }
 
 void IdbPin::set_port_vias()
 {
-  for_each(_via_list.begin(), _via_list.end(), [](IdbVia*& via) { delete via; });
-  _via_list.clear();
+  auto& data = extra();
+  for (auto* via : data.vias) {
+    delete via;
+  }
+  data.vias.clear();
+  data.vias_cached = true;
+  if (_io_term == nullptr || (!is_io_pin() && _instance == nullptr)) {
+    return;
+  }
 
   auto cloneVia = [&](IdbVia* via, int32_t x_off = 0, int32_t y_off = 0) {
     auto* pin_via = via->clone();
@@ -465,20 +585,20 @@ void IdbPin::set_port_vias()
       for (IdbPort* port : _io_term->get_port_list()) {
         for (IdbVia* via : port->get_via_list()) {
           auto* coord = port->get_coordinate();
-          _via_list.push_back(cloneVia(via, coord->get_x(), coord->get_y()));
+          data.vias.push_back(cloneVia(via, coord->get_x(), coord->get_y()));
         }
       }
     } else {
       for (IdbPort* port : _io_term->get_port_list()) {
         for (IdbVia* via : port->get_via_list()) {
-          _via_list.push_back(cloneVia(via, _location->get_x(), _location->get_y()));
+          data.vias.push_back(cloneVia(via, get_location()->get_x(), get_location()->get_y()));
         }
       }
     }
   } else {
     for (IdbPort* port : _io_term->get_port_list()) {
       for (IdbVia* via : port->get_via_list()) {
-        _via_list.push_back(cloneVia(via, _instance->get_coordinate()->get_x(), _instance->get_coordinate()->get_y()));
+        data.vias.push_back(cloneVia(via, _instance->get_coordinate()->get_x(), _instance->get_coordinate()->get_y()));
       }
     }
   }
@@ -488,13 +608,13 @@ void IdbPin::adjustIOStripe(IdbCoordinate<int32_t>* start, IdbCoordinate<int32_t
 {
   if (start->get_y() == end->get_y()) {
     // horizontal
-    start->set_y(_average_coordinate->get_y());
-    end->set_y(_average_coordinate->get_y());
+    start->set_y(_average_coordinate.get_y());
+    end->set_y(_average_coordinate.get_y());
 
   } else {
     /// vertical
-    start->set_x(_average_coordinate->get_x());
-    end->set_x(_average_coordinate->get_x());
+    start->set_x(_average_coordinate.get_x());
+    end->set_x(_average_coordinate.get_x());
   }
 }
 
@@ -526,7 +646,8 @@ uint32_t IdbPins::get_net_pin_num()
 {
   uint32_t num = 0;
   for (auto pin : _pin_list) {
-    if (pin->get_term()->is_pdn()) {
+    auto* term = pin->get_term();
+    if (term != nullptr && (term->is_power() || term->is_ground() || term->is_pdn())) {
       continue;
     }
 
@@ -556,13 +677,11 @@ IdbPin* IdbPins::find_pin(IdbPin* pin)
     return nullptr;
   }
 
-  for (IdbPin* pin_iter : _pin_list) {
-    if (pin->get_instance() == pin_iter->get_instance() && pin_iter->get_pin_name() == pin->get_pin_name()) {
-      return pin_iter;
-    }
+  if (_pin_ref_index != nullptr) {
+    return _pin_ref_index->contains(pin) ? pin : nullptr;
   }
 
-  return nullptr;
+  return std::find(_pin_list.begin(), _pin_list.end(), pin) == _pin_list.end() ? nullptr : pin;
 }
 
 IdbPin* IdbPins::find_pin(string pin_name, std::string instance_name)
@@ -596,7 +715,7 @@ bool IdbPins::contains(std::string pin_name, std::string instance_name)
 IdbPin* IdbPins::find_pin_by_term(string term_name)
 {
   for (IdbPin* pin : _pin_list) {
-    if (pin->get_term_name() == term_name) {
+    if (pin != nullptr && pin->get_term() != nullptr && pin->get_term_name() == term_name) {
       return pin;
     }
   }
@@ -719,34 +838,9 @@ IdbPin* IdbPins::add_pin_ref_unique(IdbPin* pin)
 
 void IdbPins::add_pin_refs_unique(const std::vector<IdbPin*>& pins)
 {
-  struct PinHash
-  {
-    size_t operator()(IdbPin* pin) const
-    {
-      return std::hash<IdbInstance*>{}(pin->get_instance()) ^ (std::hash<std::string>{}(pin->get_pin_name()) << 1);
-    }
-  };
-  struct PinEqual
-  {
-    bool operator()(IdbPin* first, IdbPin* second) const
-    {
-      return first->get_instance() == second->get_instance() && first->get_pin_name() == second->get_pin_name();
-    }
-  };
-
-  std::unordered_set<IdbPin*, PinHash, PinEqual> pin_index;
-  pin_index.reserve(_pin_list.size() + pins.size());
-  for (auto* pin : _pin_list) {
-    if (pin != nullptr) {
-      pin_index.insert(pin);
-    }
-  }
   _pin_list.reserve(_pin_list.size() + pins.size());
   for (auto* pin : pins) {
-    if (pin != nullptr && pin_index.insert(pin).second) {
-      _pin_list.emplace_back(pin);
-      update_pin_ref_index(pin);
-    }
+    add_pin_ref_unique(pin);
   }
 }
 

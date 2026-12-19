@@ -82,6 +82,17 @@ void DataManager::readConfig(std::map<std::string, std::any>& config_map)
   // reflect an explicit thread count from the previous STA session.
   const int available_threads = std::max(1, std::min(omp_get_num_procs(), omp_get_thread_limit()));
   config.thread_number = STAUTIL.getConfigValue<int32_t>(config_map, "-thread_number", available_threads);
+  config.output_sdf = true;
+  if (auto it = config_map.find("-output_sdf"); it != config_map.end()) {
+    if (const auto* flag = std::any_cast<bool>(&it->second)) {
+      config.output_sdf = *flag;
+    } else {
+      const auto value = std::any_cast<int32_t>(it->second);
+      if (value != 0 && value != 1)
+        throw std::invalid_argument("-output_sdf must be 0 or 1");
+      config.output_sdf = value != 0;
+    }
+  }
   config.output_timing_reports = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_reports", 1);
   config.output_timing_features = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_features", 1);
   config.timing_path_limit = STAUTIL.getConfigValue<int32_t>(config_map, "-timing_path_limit", 20);
@@ -122,12 +133,23 @@ DataManager* DataManager::_dm_instance = nullptr;
 
 #if 1  // build
 
-void DataManager::buildDesign()
+void DataManager::buildDesign(bool copy_instance_timing_tables)
 {
   buildConfig();
-  LinkNetwork(_database.network(), _database.liberty()).link();
+  LinkNetwork(_database.network(), _database.liberty(), copy_instance_timing_tables).link();
   printConfig();
   printDatabase();
+}
+
+void DataManager::ensureSdcNetwork(std::string_view command)
+{
+  ++_sdc_network_requests;
+  if (_load_sdc_network) {
+    if (_first_sdc_network_promotion_command.empty())
+      _first_sdc_network_promotion_command = command;
+    _load_sdc_network();
+    _load_sdc_network = {};
+  }
 }
 
 void DataManager::buildConfig()
@@ -213,6 +235,8 @@ void DataManager::printConfig()
   STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(2), _config.has_timing_report_slack_greater_than);
   STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(1), "timing_report_slack_greater_than");
   STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(2), _config.timing_report_slack_greater_than);
+  STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(1), "output_sdf");
+  STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(2), _config.output_sdf);
   STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(1), "output_timing_reports");
   STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(2), _config.output_timing_reports);
   STALOG.info(Loc::current(), STAUTIL.getSpaceByTabNum(1), "output_timing_features");

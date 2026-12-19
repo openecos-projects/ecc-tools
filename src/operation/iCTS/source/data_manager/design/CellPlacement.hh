@@ -212,6 +212,12 @@ struct PlacementInstance
   // Ordinary placed core cells are handled by the external legalizer.
   bool hard_obstacle = true;
 };
+struct PlacementFootprint
+{
+  Rect<int> bounds;
+  bool hard_obstacle;
+};
+
 struct PlacementFenceRegion
 {
   std::string region_name;
@@ -230,6 +236,17 @@ struct CellPlacementEnvironment
   // Complete input identity namespace, including cells without a placed footprint.
   // An unplaced input has no invented obstacle but must never be claimed as new.
   std::vector<std::string> input_instance_names;
+  std::vector<PlacementFootprint> footprints;
+
+  void visitFootprints(const auto& visit) const
+  {
+    for (const auto& instance : placed_instances) {
+      visit(instance.bounds, instance.hard_obstacle);
+    }
+    for (const auto& footprint : footprints) {
+      visit(footprint.bounds, footprint.hard_obstacle);
+    }
+  }
 };
 
 inline auto RectContainedInRectUnion(const Rect<int>& query, const std::vector<Rect<int>>& union_rects) -> bool

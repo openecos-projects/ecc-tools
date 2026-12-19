@@ -40,8 +40,7 @@ void IdbBuilder::buildBus()
     }
 
     // parse io pin bus
-    auto* io_pins = net->get_io_pins();
-    for (auto* io_pin : io_pins->get_pin_list()) {
+    for (auto* io_pin : net->io_pins()) {
       auto io_bus_info = IdbBus::parseBusName(io_pin->get_pin_name(), *bus_bit_chars);
       if (io_bus_info) {
         bus_list->addOrUpdate(io_bus_info.value(), [io_pin, &io_bus_info](IdbBus& bus) {
@@ -55,9 +54,10 @@ void IdbBuilder::buildBus()
   auto* instance_list = design->get_instance_list();
   if (instance_list) {
     for (auto* inst : instance_list->get_instance_list()) {
-      for (auto* pin : inst->get_pin_list()->get_pin_list()) {
-        auto pin_bus_info = IdbBus::parseBusName(pin->get_instance()->get_name() + "/" + pin->get_pin_name(), *bus_bit_chars);
+      for (auto* pin : inst->get_existing_pin_list()->get_pin_list()) {
+        auto pin_bus_info = IdbBus::parseBusName(pin->get_pin_name(), *bus_bit_chars);
         if (pin_bus_info) {
+          pin_bus_info->first.insert(0, inst->get_name() + "/");
           bus_list->addOrUpdate(pin_bus_info.value(), [pin, &pin_bus_info](IdbBus& bus) {
             bus.set_type(IdbBus::kBusInstancePin);
             bus.addPin(pin, pin_bus_info->second);

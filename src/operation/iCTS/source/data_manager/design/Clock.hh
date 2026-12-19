@@ -27,6 +27,8 @@
 #include <cstdint>
 #include <ranges>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -96,7 +98,9 @@ class Clock
   auto get_clock_source() const -> Pin* { return _clock_source; }
   auto get_clock_source_net() const -> Net* { return _clock_source_net; }
   auto get_loads() const -> const std::vector<Pin*>& { return _loads; }
+  auto containsLoad(const Pin* pin) const -> bool { return _load_membership.contains(pin); }
   auto get_insts() const -> const std::vector<Inst*>& { return _insts; }
+  auto containsNet(const Net* net) const -> bool { return _net_membership.contains(net) || _clock_source_net == net; }
   auto get_nets() const -> const std::vector<Net*>& { return _nets; }
   auto get_propagation_arcs() const -> const std::vector<ClockPropagationArc>& { return _propagation_arcs; }
   auto findPropagationArc(const Inst* inst) const -> const ClockPropagationArc*;
@@ -114,12 +118,41 @@ class Clock
   auto set_clock_source_net(Net* clock_source_net) -> void { _clock_source_net = clock_source_net; }
 
   // Membership helpers.
-  auto add_load(Pin* load) -> void { appendUnique(_loads, load); }
-  auto remove_load(const Pin* load) -> void { std::erase(_loads, load); }
-  auto set_loads(const std::vector<Pin*>& loads) -> void { _loads = loads; }
-  auto clear_loads() -> void { _loads.clear(); }
-  auto add_net(Net* net) -> void { appendUnique(_nets, net); }
-  auto remove_net(const Net* net) -> void { std::erase(_nets, net); }
+  auto add_load(Pin* load) -> void
+  {
+    if (load != nullptr && _load_membership.insert(load).second) {
+      _loads.push_back(load);
+    }
+  }
+  auto remove_load(const Pin* load) -> void
+  {
+    if (_load_membership.erase(load) != 0U) {
+      std::erase(_loads, load);
+    }
+  }
+  auto set_loads(std::vector<Pin*> loads) -> void
+  {
+    _load_membership.clear();
+    _load_membership.insert(loads.begin(), loads.end());
+    _loads = std::move(loads);
+  }
+  auto clear_loads() -> void
+  {
+    _loads.clear();
+    _load_membership.clear();
+  }
+  auto add_net(Net* net) -> void
+  {
+    if (net != nullptr && _net_membership.insert(net).second) {
+      _nets.push_back(net);
+    }
+  }
+  auto remove_net(const Net* net) -> void
+  {
+    if (_net_membership.erase(net) != 0U) {
+      std::erase(_nets, net);
+    }
+  }
   auto validatePropagationArc(const ClockPropagationArc& arc) const -> ClockPropagationMutationStatus;
   auto addPropagationArc(const ClockPropagationArc& arc) -> ClockPropagationMutationStatus;
   auto removePropagationArcsFor(const Inst* inst) -> void;
@@ -128,32 +161,18 @@ class Clock
   {
     _propagation_arcs.clear();
     _insts.clear();
+    _arc_by_inst.clear();
+    _arc_by_pin.clear();
   }
   auto clearMembership() -> void
   {
-    _propagation_arcs.clear();
-    _insts.clear();
+    clearPropagationArcs();
     _nets.clear();
+    _net_membership.clear();
   }
 
  private:
-  static auto appendUnique(std::vector<std::string>& values, const std::string& value) -> void
-  {
-    if (value.empty() || std::ranges::find(values, value) != values.end()) {
-      return;
-    }
-    values.push_back(value);
-  }
-
-  template <typename T>
-  static auto appendUnique(std::vector<T*>& objects, T* object) -> void
-  {
-    if (object == nullptr || std::ranges::find(objects, object) != objects.end()) {
-      return;
-    }
-    objects.push_back(object);
-  }
-
+  auto removePropagationArc(std::size_t index) -> void;
   std::string _clock_name = "";
   std::string _clock_net_name = "";
   double _clock_period_ns = 0.0;
@@ -165,6 +184,10 @@ class Clock
   std::vector<Inst*> _insts;
   std::vector<Net*> _nets;
   std::vector<ClockPropagationArc> _propagation_arcs;
+  std::unordered_set<const Pin*> _load_membership;
+  std::unordered_set<const Net*> _net_membership;
+  std::unordered_map<const Inst*, std::size_t> _arc_by_inst;
+  std::unordered_map<const Pin*, std::size_t> _arc_by_pin;
 };
 
 }  // namespace icts

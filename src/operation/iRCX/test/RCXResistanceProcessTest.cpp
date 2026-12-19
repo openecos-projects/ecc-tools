@@ -27,26 +27,26 @@ std::vector<Test> processInputTests()
          if (mapping.size() != 3 || mapping.contains("MARK"))
            throw std::runtime_error("nonconductive mapping was imported");
        }},
-      {"cache distinguishes files and accepts the obsolete extension spelling",
+      {"cache distinguishes files and shares canonical paths",
        [] {
          ResistanceFixture fixture;
          fixture.writeProcess("a", "metal metal1 {Thickness .1 Resistance .12}");
          fixture.writeProcess("b", "metal metal1 {Thickness .1 Resistance .24}");
          fixture.loadConfiguration(R"([{"name":"A","process_file":"a","captab_file":"zero.captab"},
            {"name":"B","process_file":"b","captab_file":"zero.captab"},
-           {"name":"C","process_file":"a","captab_file":"zero.captab","process_options":{"extensions":["dielectric_surface_fields"]}}])");
+           {"name":"C","process_file":"./a","captab_file":"zero.captab"}])");
          const auto& corners = RCXDM.getDatabase().get_corner_data_list();
          if (corners[0].get_process_technology() == corners[1].get_process_technology()
              || corners[0].get_process_technology() != corners[2].get_process_technology())
-           throw std::runtime_error("cache ignored source/options");
+           throw std::runtime_error("cache ignored canonical process source");
          expectNear(corners[1].get_process_conductor_list()[0].get_sheet_resistance(), .24);
        }},
-      {"equivalent aliases and extensionless paths work, missing inputs fail",
+      {"extensionless process_file works and missing or legacy itf_file inputs fail",
        [] {
          ResistanceFixture fixture;
          fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}", "process");
-         fixture.loadConfiguration(R"([{"name":"A","process_file":"process","itf_file":"./process","captab_file":"zero.captab"}])");
          for (const auto& corner : {R"([{"name":"A","captab_file":"zero.captab"}])",
+                                   R"([{"name":"A","itf_file":"process","captab_file":"zero.captab"}])",
                                    R"([{"name":"A","process_file":"missing","captab_file":"zero.captab"}])"}) {
            bool failed = false;
            try {
@@ -55,7 +55,7 @@ std::vector<Test> processInputTests()
              failed = true;
            }
            if (!failed)
-             throw std::runtime_error("missing source accepted");
+             throw std::runtime_error("missing or legacy source accepted");
          }
        }},
       {"used layers without a matching model cannot produce zero resistance",
@@ -154,8 +154,7 @@ std::vector<Test> processInputTests()
               {std::string("["), std::string("null"), std::string("[7]"),
                std::string(R"([{"name":7,"process_file":"process.data","captab_file":"zero.captab"}])"),
                std::string(R"([{"name":"A","process_file":7,"captab_file":"zero.captab"}])"),
-               std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":["hot"]}])"),
-               std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","process_options":{"extensions":[7]}}])")}) {
+               std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":["hot"]}])")}) {
            bool logged_error = false;
            try {
              fixture.loadConfiguration(corners);
@@ -168,34 +167,18 @@ std::vector<Test> processInputTests()
              throw std::runtime_error("failed configuration replaced previous model");
          }
        }},
-      {"process options and temperature require documented containers",
+      {"temperature requires an array container",
        [] {
          ResistanceFixture fixture;
          fixture.writeProcess("process.data", "metal metal1 {Thickness .1 Resistance .12}");
-         for (const auto& tail : {R"("temperature":25)", R"("process_options":{"extensions":"dielectric_surface_fields"})"}) {
-           bool failed = false;
-           try {
-             fixture.loadConfiguration(std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab",)") + tail + "}]");
-           } catch (const std::runtime_error&) {
-             failed = true;
-           }
-           if (!failed)
-             throw std::runtime_error("invalid configuration container accepted");
-         }
-       }},
-      {"conflicting input aliases fail without replacing model",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}");
-         const auto original = RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology();
          bool failed = false;
          try {
-           fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","itf_file":"other.data","captab_file":"zero.captab"}])");
-         } catch (const std::exception&) {
+           fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":25}])");
+         } catch (const std::runtime_error&) {
            failed = true;
          }
-         if (!failed || RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology() != original)
-           throw std::runtime_error("conflicting aliases accepted");
+         if (!failed)
+           throw std::runtime_error("invalid configuration container accepted");
        }},
 
       {"ITF through neutral path",
@@ -212,10 +195,10 @@ std::vector<Test> processInputTests()
          fixture.addGeometry();
          fixture.extractAndExpect(0.6);
        }},
-      {"Tech through legacy path alias",
+      {"Tech temperature coefficient through process_file",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 { Thickness .1 Resistance .12 Tnom 25 Coeff_RT1 .003 }", "process", true, 125);
+         fixture.loadInput("metal metal1 { Thickness .1 Resistance .12 Tnom 25 Coeff_RT1 .003 }", "process", 125);
          fixture.addGeometry();
          fixture.extractAndExpect(0.78);
        }},

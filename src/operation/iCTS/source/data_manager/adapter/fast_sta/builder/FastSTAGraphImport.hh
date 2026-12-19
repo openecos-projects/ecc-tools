@@ -34,8 +34,10 @@ struct WrapperTimingGraph;
 struct WrapperTimingNet;
 
 namespace fast_sta {
-auto ApplySignalNetRc(const WrapperTimingNet& source, std::size_t net_id, FastStaContext& context, std::string& failure_reason) -> bool;
+auto ApplySignalNetRc(const WrapperTimingNet& source, std::size_t net_id, FastStaContext& context, std::string& failure_reason, double max_fanout = 0.0)
+    -> bool;
 auto MergeLibertyCell(FastStaLibertyCell model, FastStaContext& context) -> void;
 auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool;
+auto AppendLiveTimingGraph(const FastStaEnvironment& environment, FastStaContext& context, std::string& failure_reason) -> bool;
 }  // namespace fast_sta
 }  // namespace icts

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,15 @@ int main()
   // Windowed read: the file spans 35ns, so 10ns windows split it into
   // [10, 20), [20, 30), [30, 40) and the trailing partial window [40, 45).
   vcd::VcdWindowReader window_reader;
+  for (const double invalid : {0.5, 1.0e16}) {
+    bool rejected = false;
+    try {
+      window_reader.open(VCD_TEST_FILE_PATH, invalid);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
   assert(window_reader.open(VCD_TEST_FILE_PATH, 10.0));
 
   std::vector<std::string> signal_name_list;
@@ -125,6 +135,7 @@ int main()
       a_index = std::find(signal_name_list.begin(), signal_name_list.end(), "top/a") - signal_name_list.begin();
     }
     assert(window_activity.get_signal_name_list() == signal_name_list);
+    assert(window_activity.is_complete() == (window_num < 3));
     const double window_duration = window_activity.get_window_duration();
     duration_list.push_back(window_duration);
     total_duration += window_duration;

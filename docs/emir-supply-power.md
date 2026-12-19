@@ -45,8 +45,13 @@ Geometry-free device-layer PG pins may use the same instance's physical
 contacts only when DEF explicitly connects both to the same net. This does not
 repair an unconnected physical metal pin. `ir_analyzer/supply_coverage.tsv`
 records selected/unselected power and ground contacts; omitted source domains
-are not signed off. Multi-supply peak-window export is not implemented and is
-rejected rather than exporting averaged per-rail values as peak values.
+are not signed off. Peak-window analysis exports per-supply peaks under
+`# iEMIR_INSTANCE_POWER_V3`: one row per power rail carrying that rail's own
+peak-window power (rails may peak in different windows than the instance total;
+averaged per-rail values are never exported as peak values). The V3 rows use the
+same nine columns as V2. Instances without PG metadata keep a single generic row
+with both pin fields empty, and when no instance carries PG metadata at all the
+legacy seven-column V1 shape is kept unchanged.
 
 In exploratory mode, the missing side omits its current and an available
 opposite contact still receives it. `supply_coverage.rpt` reports incomplete

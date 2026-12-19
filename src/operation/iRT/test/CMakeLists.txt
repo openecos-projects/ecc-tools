@@ -36,6 +36,18 @@ target_compile_options(test_fast_egr PRIVATE -UNDEBUG)
 set_target_properties(test_fast_egr PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME test_fast_egr COMMAND test_fast_egr)
 
+add_executable(test_exact_egr "${IRT_TEST}/test_exact_egr.cpp")
+target_link_libraries(test_exact_egr PRIVATE irt_early_router flute)
+target_compile_options(test_exact_egr PRIVATE -UNDEBUG)
+set_target_properties(test_exact_egr PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME test_exact_egr COMMAND test_exact_egr)
+
+add_executable(test_access_point "${IRT_TEST}/test_access_point.cpp")
+target_link_libraries(test_access_point PRIVATE irt_early_router flute)
+target_compile_options(test_access_point PRIVATE -UNDEBUG)
+set_target_properties(test_access_point PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME test_access_point COMMAND test_access_point)
+
 if(BUILD_TESTING)
     add_executable(irt_fixed_routing_test
         ${IRT_TEST}/FixedRoutingTest.cpp)

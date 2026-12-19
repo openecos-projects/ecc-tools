@@ -109,7 +109,6 @@ bool FeatureManager::save_pl_eval(std::string json_path, int32_t grid_size)
   // builder.evalTiming("EGR", true);
   // builder.evalTiming("HPWL");
   // builder.evalTiming("FLUTE");
-  // builder.evalTiming("SALT");
 
   // auto union_timing_db = builder.buildTimingUnionEvalSummary();
   // _summary->set_timing_eval(union_timing_db);
@@ -143,7 +142,6 @@ bool FeatureManager::save_cts_eval(std::string json_path, int32_t grid_size)
 
   // builder.evalTiming("HPWL");
   // builder.evalTiming("FLUTE");
-  // builder.evalTiming("SALT");
 
   // auto union_timing_db = builder.buildTimingUnionEvalSummary();
   // _summary->set_timing_eval(union_timing_db);

@@ -62,6 +62,8 @@ struct SnapshotWriteResult
   uint64_t epoch = 0;
 };
 
+bool export_geometry_drc_display(const std::filesystem::path& output_path, const GeometryDrcDistribution& distribution);
+
 class GeometrySnapshotWriter
 {
  public:

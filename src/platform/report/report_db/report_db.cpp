@@ -63,17 +63,17 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryTable()
   int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
                                                           : idb_design->get_units()->get_micron_dbu();
 
-  auto* idb_die = idb_layout->get_die();
-  auto die_width = ((double) idb_die->get_width()) / dbu;
-  auto die_height = ((double) idb_die->get_height()) / dbu;
-  *tbl << "DIE Area ( um^2 )" << ReportBase::format("%f = %03f * %03f", die_width * die_height, die_width, die_height) << TABLE_ENDLINE;
+  auto format_area = [dbu](double area, const auto* box) {
+    if (dbu <= 0) {
+      return ReportBase::format("%f", area);
+    }
+    const double width = static_cast<double>(box->get_width()) / dbu;
+    const double height = static_cast<double>(box->get_height()) / dbu;
+    return ReportBase::format("%f (bbox %03f * %03f)", area, width, height);
+  };
+  *tbl << "DIE Area ( um^2 )" << format_area(dmInst->dieAreaUm(), idb_layout->get_die()->get_bounding_box()) << TABLE_ENDLINE;
   *tbl << "DIE Usage" << ReportBase::format("%f", dmInst->dieUtilization()) << TABLE_ENDLINE;
-
-  /// Core
-  auto idb_core_box = idb_layout->get_core()->get_bounding_box();
-  auto core_width = ((double) idb_core_box->get_width()) / dbu;
-  auto core_height = ((double) idb_core_box->get_height()) / dbu;
-  *tbl << "CORE Area ( um^2 )" << ReportBase::format("%f = %03f * %03f", core_width * core_height, core_width, core_height) << TABLE_ENDLINE;
+  *tbl << "CORE Area ( um^2 )" << format_area(dmInst->coreAreaUm(), idb_layout->get_core()->get_bounding_box()) << TABLE_ENDLINE;
   *tbl << "CORE Usage" << ReportBase::format("%f", dmInst->coreUtilization()) << TABLE_ENDLINE;
 
   *tbl << TABLE_SKIP << TABLE_SKIP << TABLE_ENDLINE;
@@ -282,7 +282,7 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryLayers()
   }
   for (auto* net : idb_design->get_special_net_list()->get_net_list()) {
     for (auto* wire : net->get_wire_list()->get_wire_list()) {
-      for (auto* segment : wire->get_segment_list()) {
+      for (auto* segment : wire->segments()) {
         record_segment(layer_specialnet_value_list, segment);
       }
     }

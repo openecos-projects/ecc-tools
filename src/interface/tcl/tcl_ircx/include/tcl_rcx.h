@@ -50,6 +50,62 @@ class TclRunRCX : public TclCmd
   std::vector<std::pair<std::string, ValueType>> _config_list;
 };
 
+class TclUseFS : public TclCmd
+{
+ public:
+  explicit TclUseFS(const char* cmd_name);
+  ~TclUseFS() override = default;
+
+  unsigned check() override;
+
+  unsigned exec() override;
+
+ private:
+  std::vector<std::pair<std::string, ValueType>> _config_list;
+};
+
+class TclSetFS : public TclCmd
+{
+ public:
+  explicit TclSetFS(const char* cmd_name);
+  ~TclSetFS() override = default;
+
+  unsigned check() override { return 1; };
+
+  unsigned exec() override;
+
+ private:
+  std::vector<std::pair<std::string, ValueType>> _config_list;
+};
+
+class TclCaptabGen : public TclCmd
+{
+ public:
+  explicit TclCaptabGen(const char* cmd_name);
+  ~TclCaptabGen() override = default;
+
+  unsigned check() override { return 1; };
+
+  unsigned exec() override;
+
+ private:
+  std::vector<std::pair<std::string, ValueType>> _config_list;
+};
+
+class TclFSFRW : public TclCmd
+{
+ public:
+  explicit TclFSFRW(const char* cmd_name);
+  ~TclFSFRW() override = default;
+
+  unsigned check() override { return 1; };
+
+  unsigned exec() override;
+
+ private:
+  std::vector<std::pair<std::string, ValueType>> _config_list;
+};
+
 class TclDestroyRCX : public TclCmd
 {
  public:

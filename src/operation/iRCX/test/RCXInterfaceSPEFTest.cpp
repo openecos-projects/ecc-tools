@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "support/InterfaceFixture.hpp"
 
+#include "json.hpp"
+
 namespace ircx::test {
 
 bool hasUnescapedDollar(const std::string& text)
@@ -229,6 +231,58 @@ void checkSpefEscaping()
   require(saw_escaped_sig, "config-relative sanitizer failed to escape relative output dir SPEF");
 }
 
+void checkGzipSpef()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  const auto config_path = fixture.directory() / "ircx.config";
+  auto config = nlohmann::json::parse(std::ifstream(config_path));
+  config["compress_spef"] = true;
+  config["report_geometry"] = true;
+  std::ofstream(config_path) << config;
+  fixture.init();
+  setenv("ECC_REPLAY_CAPTURE_DIR", fixture.directory().c_str(), 1);
+  RCXI.runRCX();
+  unsetenv("ECC_REPLAY_CAPTURE_DIR");
+  RCXI.destroyRCX();
+
+  const auto directory = fixture.directory() / "output/spef_writer";
+  const std::string stem = "interface_test_TYPICAL_25C";
+  const auto path = directory / (stem + ".spef.gz");
+  auto read_bytes = [](const auto& file) {
+    std::ifstream stream(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(stream), {});
+  };
+  const auto bytes = read_bytes(path);
+  require(bytes.starts_with("\x1f\x8b") && !std::filesystem::exists(directory / (stem + ".spef")), "missing gzip output");
+  const auto display = read_bytes(directory / (stem + ".gdisplay"));
+  require(display.starts_with("ECOSDSP1") && !std::filesystem::exists(directory / (stem + ".spef.gdisplay")), "wrong display path");
+  uint32_t metadata_size = 0;
+  for (unsigned i = 0; i < 4; ++i)
+    metadata_size |= uint32_t{static_cast<uint8_t>(display.at(16 + i))} << (8 * i);
+  const auto metadata = nlohmann::json::parse(display.substr(40, metadata_size));
+  require(metadata.at("key") == "rcx:" + stem && metadata.at("label") == stem + " · SPEF extraction", "wrong display identity");
+
+  spef::SpefReader reader;
+  require(reader.read(path.string()), "compressed writer output failed to parse");
+  const auto* exchange = reader.getSpefFile();
+  require(exchange->nets.size() == 1 && !exchange->layer_map.empty(), "gzip lost nets or geometry annotations");
+  const auto line = exchange->nets.front().line_no;
+  ircx::compare_spef::Data data;
+  require(ircx::compare_spef::SpefReader().read(path.string(), data) && data.nets.size() == 1, "compare SPEF rejected gzip");
+
+  const auto bad = directory / "bad.spef.gz";
+  std::ofstream(bad, std::ios::binary) << bytes.substr(0, bytes.size() - 1);
+  require(!reader.read(bad.string()), "missing trailer accepted");
+  auto corrupt = bytes;
+  corrupt[corrupt.size() - 8] ^= 1;
+  std::ofstream(bad, std::ios::binary) << corrupt;
+  require(!reader.read(bad.string()), "incorrect gzip CRC accepted");
+  std::ofstream(bad) << "*D_NET n 0\n*END\n";
+  require(!reader.read(bad.string()), "plain file with gzip extension accepted");
+  require(reader.read(path.string()) && reader.getSpefFile()->nets.front().line_no == line, "lexer state survived a failed read");
+}
+
 void checkSpefWriter(bool check_names)
 {
   InterfaceFixture fixture;
@@ -258,16 +312,77 @@ void checkSpefWriter(bool check_names)
     pin.set_pin_name(R"(u\.x:B[3])");
     pin.set_direction(ircx::Direction::kInput);
     database.get_layout_data().get_net_list()[0].get_pin_list().push_back(pin);
+    database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, 0)).at(0) = 2.0;
     const std::string text = write_spef();
-    require(text.find("*I u\\.x:B[3] I") != std::string::npos, "writer changed an unmapped bus pin into a scalar name");
+    require(text.find("\n*3 u\\.x\n") != std::string::npos && text.find("*I *3:B[3] I") != std::string::npos
+                && text.find("\n*D_NET *1 ") != std::string::npos && text.find("\n*PORTS\n\n*2 I\n") != std::string::npos
+                && text.find("\n*CAP\n1 *2 ") != std::string::npos && text.find("\n2 *3:B[3] ") != std::string::npos
+                && text.find("\n*RES\n1 *2 *3:B[3] ") != std::string::npos,
+            "writer did not map the net, port and topology-only instance consistently");
     spef::SpefReader reader;
     require(reader.read(path.string()), "cannot read writer pin names");
+    require(text.find("*P *2 I") != std::string::npos && text.find("*2 port\\:1") != std::string::npos,
+            "writer dropped the port connection or changed its escaped colon");
+    const auto& file = *reader.getSpefFile();
+    const auto& net = file.nets.at(0);
+    const auto& connections = net.conns;
+    require(connections.size() == 2 && connections[0].pin_port_name == "*2" && connections[1].pin_port_name == "*3:B[3]",
+            "reader lost a mapped terminal before expansion");
     reader.expandName();
-    const auto& connections = reader.getSpefFile()->nets.at(0).conns;
-    require(connections.size() == 2 && connections[0].conn_type == spef::ConnectionType::kExternal
-                && connections[0].pin_port_name == R"(port\:1)" && connections[1].conn_type == spef::ConnectionType::kInternal
-                && connections[1].pin_port_name == "u.x:B[3]",
-            "writer treated an escaped colon in a port as a pin delimiter");
+    require(connections.size() == 2, "name expansion changed the connection count");
+    const auto& port = connections[0];
+    const auto& instance_pin = connections[1];
+    require(port.conn_type == spef::ConnectionType::kExternal && port.pin_port_name == R"(port\:1)",
+            "the literal colon in a mapped port was treated as a pin separator");
+    require(instance_pin.conn_type == spef::ConnectionType::kInternal && instance_pin.pin_port_name == "u.x:B[3]",
+            "mapped instance expansion changed the pin suffix");
+    require(file.ports.at(0).name == port.pin_port_name && net.caps.at(0).node1 == port.pin_port_name
+                && net.caps.at(1).node1 == instance_pin.pin_port_name && net.ress.at(0).node1 == port.pin_port_name
+                && net.ress.at(0).node2 == instance_pin.pin_port_name,
+            "port, connection and RC records disagree after name expansion");
+
+    names.get_net_name_list().clear();
+    names.get_port_name_list().clear();
+    names.get_port_direction_list().clear();
+    database.get_layout_data().get_net_list()[0].set_net_name("blk/u.$[2]");
+    nodes[1].set_pin_name("");
+    const auto topology_only = write_spef();
+    require(topology_only.find("\n*1 blk/u\\.\\$[2]\n") != std::string::npos,
+            "writer escaped the final bus index or dropped literal punctuation");
+    require(topology_only.find("\n*D_NET *1 ") != std::string::npos
+                && topology_only.find("\n*2 port\\:1\n") != std::string::npos && topology_only.find("\n*PORTS\n\n*2 B\n") != std::string::npos
+                && topology_only.find("\n*P *2 B ") != std::string::npos && topology_only.find("\n*N *1:2 ") != std::string::npos
+                && topology_only.find("\n1 *2 *1:2 ") != std::string::npos,
+            "topology-only names were not mapped in all sections");
+
+    // Backslash before identifier characters ('p\x', 'u\x:A') must round-trip without losing the literal backslash.
+    nodes[0].set_pin_name(R"(p\x)");
+    nodes[1].set_pin_name(R"(u\x:A)");
+    database.get_layout_data().get_net_list()[0].set_net_name(R"(n\x)");
+    const auto escaped_ident = write_spef();
+    require(escaped_ident.find(R"(*P p\x B )") != std::string::npos && escaped_ident.find(R"(*I u\x:A B )") != std::string::npos,
+            "writer lost literal backslash before identifier characters");
+    spef::SpefReader ident_reader;
+    require(ident_reader.read(path.string()), "cannot parse SPEF with backslash before identifier characters");
+    ident_reader.expandName();
+    const auto& ident_file = *ident_reader.getSpefFile();
+    const auto& ident_net = ident_file.nets.at(0);
+    require(ident_net.name == R"(n\x)" && ident_file.ports.size() == 1 && ident_file.ports.at(0).name == R"(p\x)"
+                && ident_net.conns.size() == 2 && ident_net.conns.at(0).pin_port_name == R"(p\x)"
+                && ident_net.conns.at(1).pin_port_name == R"(u\x:A)" && ident_net.caps.at(0).node1 == R"(p\x)"
+                && ident_net.ress.at(0).node1 == R"(p\x)" && ident_net.ress.at(0).node2 == R"(u\x:A)",
+            "literal backslash before identifier characters did not round-trip intact");
+
+    // Unnamed layout nets (with no topology nodes) must never produce an empty *NAME_MAP record.
+    ircx::Net empty_net;
+    empty_net.set_net_idx(1);
+    empty_net.set_net_name("");
+    database.get_layout_data().get_net_list().push_back(std::move(empty_net));
+    const auto with_empty_net = write_spef();
+    require(with_empty_net.find("*1 \n") == std::string::npos && with_empty_net.find("*2 \n") == std::string::npos,
+            "writer emitted an empty *NAME_MAP entry for an unnamed net");
+    spef::SpefReader empty_net_reader;
+    require(empty_net_reader.read(path.string()), "SPEF with an unnamed nodeless net failed to parse");
   } else {
     auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, 0));
     require(ground.size() == 1, "writer fixture needs one capacitance edge");

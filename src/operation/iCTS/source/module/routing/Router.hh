@@ -55,6 +55,7 @@ class Router
 
   // The regions of the design a vertical and a horizontal clock wire cannot cross. Every clock tree
   // this process builds afterwards, and every length it measures, follows the routes around them.
+  static auto installClockRouteObstructions(ClockRouteObstructions obstructions) -> void;
   static auto installClockRouteObstructions(std::vector<ClockWireRect> vertical_blocked, std::vector<ClockWireRect> horizontal_blocked,
                                             std::vector<ClockWireRect> via_blocked = {}) -> void;
   static auto clearClockRouteObstructions() -> void;
