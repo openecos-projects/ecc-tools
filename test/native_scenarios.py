@@ -7,6 +7,7 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
+from data.placement_writeback import write_placements
 from data.timing_defaults import assert_placement_timing_defaults
 from data.timing_qualification import assert_endpoint_qualification
 from ecc_tools_bin import ecc_py
@@ -115,6 +116,12 @@ def def_verify(manifest: dict[str, Any]) -> dict[str, Path]:
     _setup(manifest)
     _read_design(manifest)
     return {}
+
+
+def placement_writeback(manifest: dict[str, Any]) -> dict[str, Path]:
+    _setup(manifest)
+    profile = manifest["profile"]
+    return write_placements(Path(manifest["output_dir"]), profile["site"], profile["sample_cell"])
 
 
 def pyplacedb_rows(manifest: dict[str, Any]) -> dict[str, Path]:
@@ -1143,6 +1150,7 @@ SCENARIOS = {
     "lvs": lvs,
     "placement_map": placement_map,
     "power": power,
+    "placement_writeback": placement_writeback,
     "pyplacedb_rows": pyplacedb_rows,
     "pyplacedb_timing": pyplacedb_timing,
     "sizing_mutation": sizing_mutation,
