@@ -144,6 +144,55 @@ TEST_F(RoutedViaFixture, RcxMarksNonDefaultRoutingForMetalContactDetection)
   EXPECT_FALSE(nets.front().has_special_routing());
 }
 
+TEST_F(RoutedViaFixture, RcxDoesNotGroundSignalPinsConnectedBySpecialNetWildcard)
+{
+  addRoute(false, 1, 1);
+  auto& netlist = design.netlistStorage();
+  const auto layer = TechLayerId{tech.findLayer("M1").entity()};
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "CELL", .width = 100, .height = 80});
+  const auto add_pin = [&](const char* name, int x) {
+    const auto term = library.masterTermStorage().createMasterTerm(
+        master, {.name = name, .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kSignal});
+    static_cast<void>(library.masterPortStorage().createMasterPort(term,
+        {.layer_clauses = {{.layer = layer, .geometry = {.rects = {{x, 2, x + 10, 6}}}}}}));
+  };
+  add_pin("A", 1);
+  add_pin("B", 21);
+  add_pin("C", 41);
+  const auto instance = netlist.createInstance({.name = "load", .master = master, .origin = {2000, 3000},
+      .orientation = DesignOrientation::kN, .placement_status = DesignPlacementStatus::kPlaced});
+  const auto signal = netlist.findRegularNet("signal");
+  const auto special = netlist.createSpecialNet({.name = "signal", .use = DesignSignalUse::kSignal});
+  const auto power = netlist.createSpecialNet({.name = "VDD", .use = DesignSignalUse::kPower});
+  netlist.addSpecialNetWildcard(special, "A");
+  netlist.addSpecialNetWildcard(power, "B");
+  netlist.connect(netlist.findInstanceTerm(instance, "B"), signal);
+  const auto explicit_pin = netlist.findInstanceTerm(instance, "C");
+  netlist.connect(explicit_pin, signal);
+  netlist.connect(explicit_pin, power);
+
+  ircx::DataManager::initInst();
+  struct Cleanup
+  {
+    ~Cleanup() { RCXI.abortRCX(); }
+  } cleanup;
+  adapters::bindRcxSource(RCXI, &context);
+  RCXI.wrapDatabase();
+  auto& layout = RCXDM.getDatabase().get_layout_data();
+  const auto has_pin = [](const auto& shapes, int x) {
+    return std::ranges::any_of(shapes, [&](const auto& shape) {
+      const auto& box = shape.get_shape();
+      return boost::polygon::xl(box) == x && boost::polygon::yl(box) == 3002;
+    });
+  };
+  for (const int x : {2001, 2021, 2041}) {
+    EXPECT_TRUE(has_pin(layout.get_density_metal_shapes(), x));
+  }
+  EXPECT_FALSE(has_pin(layout.get_env_ground_shapes(), 2001));
+  EXPECT_FALSE(has_pin(layout.get_env_ground_shapes(), 2021));
+  EXPECT_TRUE(has_pin(layout.get_env_ground_shapes(), 2041));
+}
+
 TEST_F(RoutedViaFixture, RcxProjectsSharedMasterPortsAtIndependentInstanceOrientations)
 {
   addRoute(false, 1, 1);

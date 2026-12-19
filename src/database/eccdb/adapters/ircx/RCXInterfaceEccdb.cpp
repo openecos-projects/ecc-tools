@@ -337,7 +337,10 @@ void RcxProjection::loadDensityGeometry()
   visitor.via = [&](const auto& via) { visitVia(via, shapes); };
   _physical.forEachInstanceTerm([&](auto id, const auto& pin) {
     if (_physical.isPlaced(pin.instance)) {
-      grounded = isGrounded(pin.net, pin.special_net);
+      // Preserve explicit supply geometry on dual-connected pins. A broad
+      // wildcard is only a fallback for pins without a regular connection.
+      const auto special = pin.net ? pin.special_net : _physical.design().netlistStorage().specialNetForInstanceTerm(id);
+      grounded = isGrounded(pin.net, special);
       _physical.forEachPlacedInstancePinGeometry(id, visitor);
     }
   });

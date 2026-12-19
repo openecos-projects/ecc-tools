@@ -41,13 +41,13 @@ class ClockTracer
 
  private:
   auto resolve(const SdcObjectRef& ref) const -> DesignNetId;
-  auto caseValue(const DesignInstance& inst, const LibraryMasterTerm& master, const DesignInstanceTerm& term) const
+  auto caseValue(const DesignInstance& inst, const LibraryMasterTerm& master, DesignInstanceTermId id) const
       -> std::optional<SdcCaseValue>;
   auto cell(const DesignInstance& instance) const -> idb::LibCell*
   {
     return _lookup ? _lookup(_physical.master(instance.master).name) : nullptr;
   }
-  auto transitions(DesignNetId net, const DesignInstanceTerm& pin, const DesignInstance& inst,
+  auto transitions(DesignNetId net, DesignInstanceId instance, const DesignInstance& inst,
                    const LibraryMasterTerm& input, idb::LibCell& lib, bool primary) const -> std::vector<Step>;
   auto hasClockSinks(DesignNetId net) const -> bool;
   void trace(const SdcClockDecl& declaration, DesignNetId root);
@@ -126,16 +126,17 @@ auto ClockTracer::resolve(const SdcObjectRef& ref) const -> DesignNetId
   return {};
 }
 
-auto ClockTracer::caseValue(const DesignInstance& inst, const LibraryMasterTerm& master, const DesignInstanceTerm& term) const
+auto ClockTracer::caseValue(const DesignInstance& inst, const LibraryMasterTerm& master, DesignInstanceTermId id) const
     -> std::optional<SdcCaseValue>
 {
   for (const auto& name : {inst.name + "/" + master.name, inst.name + ":" + master.name, master.name}) {
     if (const auto entry = _pin_cases.find(name); entry != _pin_cases.end()) return entry->second;
   }
-  if (term.net) {
-    if (const auto entry = _net_cases.find(term.net.packed()); entry != _net_cases.end()) return entry->second;
+  const auto regular = _netlist.instanceTerm(id).net;
+  if (regular) {
+    if (const auto entry = _net_cases.find(regular.packed()); entry != _net_cases.end()) return entry->second;
   }
-  const auto supply = term.net ? term.net : term.special_net;
+  const auto supply = regular ? regular : _netlist.specialNetForInstanceTerm(id);
   if (supply) {
     const auto use = _netlist.net(supply).use;
     if (use == DesignSignalUse::kPower) return SdcCaseValue::kOne;
@@ -172,11 +173,11 @@ auto ClockTracer::hasClockSinks(DesignNetId seed) const -> bool
   return false;
 }
 
-auto ClockTracer::transitions(DesignNetId net, const DesignInstanceTerm& pin, const DesignInstance& inst,
+auto ClockTracer::transitions(DesignNetId net, DesignInstanceId instance, const DesignInstance& inst,
                               const LibraryMasterTerm& input, idb::LibCell& lib, bool primary) const -> std::vector<Step>
 {
   using enum LibraryMasterTermDirection;
-  if ((input.direction != kInput && input.direction != kInOut) || caseValue(inst, input, pin)
+  if ((input.direction != kInput && input.direction != kInOut)
       || (lib.isSequentialCell() && !lib.isICG())) {
     return {};
   }
@@ -194,11 +195,11 @@ auto ClockTracer::transitions(DesignNetId net, const DesignInstanceTerm& pin, co
 
   CaseValues cases;
   bool other_inputs_constrained = true;
-  for (const auto id : _netlist.instanceTerms(pin.instance)) {
+  for (const auto id : _netlist.instanceTerms(instance)) {
     const auto& other = _netlist.instanceTerm(id);
     const auto& term = _physical.masterTerm(other.master_term);
     if (term.name == input.name || (term.direction != kInput && term.direction != kInOut)) continue;
-    if (const auto value = caseValue(inst, term, other)) cases.emplace(term.name, *value);
+    if (const auto value = caseValue(inst, term, id)) cases.emplace(term.name, *value);
     else if (term.use != LibraryMasterTermUse::kPower && term.use != LibraryMasterTermUse::kGround) other_inputs_constrained = false;
   }
   if (kind == Kind::kClockMux && !primary && !other_inputs_constrained) return {};
@@ -211,11 +212,11 @@ auto ClockTracer::transitions(DesignNetId net, const DesignInstanceTerm& pin, co
   };
 
   std::vector<Step> result;
-  for (const auto id : _netlist.instanceTerms(pin.instance)) {
+  for (const auto id : _netlist.instanceTerms(instance)) {
     const auto& output = _netlist.instanceTerm(id);
     const auto& term = _physical.masterTerm(output.master_term);
     if (!output.net || output.net == net || (term.direction != kOutput && term.direction != kOutputTriState)
-        || caseValue(inst, term, output)) continue;
+        || caseValue(inst, term, id)) continue;
     if (buffer || inverter) {
       if (!buffer_input || !buffer_output || input.name != buffer_input->get_port_name() || term.name != buffer_output->get_port_name()) continue;
     } else {
@@ -311,7 +312,7 @@ void ClockTracer::trace(const SdcClockDecl& declaration, DesignNetId root)
     std::size_t sequential = 0, macros = 0, gates = 0;
     bool io_boundary = false;
     _physical.forEachNetPin(visit.net, {
-        .instance_pin = [&](auto, const auto& pin, const auto& inst, const auto& input) {
+        .instance_pin = [&](auto pin_id, const auto& pin, const auto& inst, const auto& input) {
           auto* lib = cell(inst);
           const auto type = _physical.master(inst.master).type;
           if (input.direction == LibraryMasterTermDirection::kInput && clockInput(lib, input)) {
@@ -319,12 +320,12 @@ void ClockTracer::trace(const SdcClockDecl& declaration, DesignNetId root)
             else if (type >= LibraryCellMasterType::kBlock && type <= LibraryCellMasterType::kBlockSoft) ++macros;
             else if (!lib || lib->isSequentialCell()) ++sequential;
           }
-          if (caseValue(inst, input, pin)) {
+          if (caseValue(inst, input, pin_id)) {
             record(name, "trace_stop", "case_analysis_boundary", visit.path, inst.name + "/" + input.name);
             return;
           }
           if (!lib) return;
-          for (auto step : transitions(visit.net, pin, inst, input, *lib, primary)) {
+          for (auto step : transitions(visit.net, pin.instance, inst, input, *lib, primary)) {
             const auto next = _netlist.findRegularNet(step.output_net_name);
             if (!next || visited.contains(next.packed())) continue;
             step.clock_name = clock;

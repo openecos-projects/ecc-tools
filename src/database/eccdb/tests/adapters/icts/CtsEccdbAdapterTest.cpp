@@ -234,6 +234,37 @@ class NativeCtsEccdbAdapterTest : public testing::Test
     context = std::make_unique<DatabaseContext>(technology, library, design);
   }
 
+  void addClockGate(idb::LibCell& gate, const char* enable = nullptr)
+  {
+    gate.set_is_clock_gating_integrated_cell(true);
+    auto arc = std::make_unique<idb::LibArc>();
+    arc->set_src_port("CK");
+    arc->set_snk_port("Q");
+    arc->set_timing_type("combinational");
+    arc->set_timing_sense("positive_unate");
+    if (enable) arc->set_when(enable);
+    gate.addLibertyArc(std::move(arc));
+
+    const auto master = library.cellMasterStorage().createCellMaster({.name = "ICG", .type = LibraryCellMasterType::kCore,
+                                                                     .width = 100, .height = 100});
+    static_cast<void>(library.masterTermStorage().createMasterTerm(
+        master, {.name = "CK", .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kClock}));
+    static_cast<void>(library.masterTermStorage().createMasterTerm(master, {.name = "Q", .direction = LibraryMasterTermDirection::kOutput}));
+    if (enable) {
+      static_cast<void>(library.masterTermStorage().createMasterTerm(master, {.name = enable, .direction = LibraryMasterTermDirection::kInput}));
+    }
+    auto& netlist = design.netlistStorage();
+    const auto inst = InstanceService(*context).create({.name = "u_top/u_clk/u_gate", .master = master,
+                                                        .placement_status = DesignPlacementStatus::kPlaced});
+    const auto gated = netlist.createNet({.name = "gated"});
+    netlist.connect(netlist.findInstanceTerm(inst, "CK"), source_net);
+    netlist.connect(netlist.findInstanceTerm(inst, "Q"), gated);
+    netlist.disconnect(sink_two_clock);
+    netlist.connect(sink_two_clock, gated);
+    const auto output = netlist.createBlockTerm({.name = "clock_observer", .direction = DesignBlockTermDirection::kOutput});
+    netlist.connect(output, gated);
+  }
+
   TechStore technology;
   LibraryStore library{technology.techRegistry()};
   DesignStore design{technology.techRegistry(), library.libraryRegistry()};
@@ -314,33 +345,33 @@ TEST_F(NativeCtsEccdbAdapterTest, MaterializesClockPortAndPolygonLeafAtIdbTiming
   EXPECT_EQ(leaf->get_location(), (::icts::Point<int>{504, 104}));
 }
 
+TEST_F(NativeCtsEccdbAdapterTest, HonorsWildcardGateEnableAndExplicitCaseOverride)
+{
+  idb::LibCell gate("ICG", nullptr);
+  addClockGate(gate, "EN");
+  auto& netlist = design.netlistStorage();
+  const auto ground = netlist.createSpecialNet({.name = "VSS", .use = DesignSignalUse::kGround});
+  netlist.addSpecialNetWildcard(ground, "EN");
+
+  auto source = makeSource({}, [&](const std::string& name) { return name == "ICG" ? &gate : nullptr; });
+  auto data = makeClockData();
+  const auto stopped = source->traceSdcClocks({.clock_data = &data});
+  ASSERT_TRUE(stopped.ok()) << stopped.message;
+  ASSERT_EQ(stopped.output.clock_targets.size(), 1);
+  EXPECT_TRUE(stopped.output.clock_targets.front().propagation_steps.empty());
+
+  data.case_analyses.push_back({.value = ::icts::SdcCaseValue::kOne,
+      .objects = {{.kind = ::icts::SdcObjectKind::kPin, .name = "u_top/u_clk/u_gate/EN"}}});
+  const auto enabled = source->traceSdcClocks({.clock_data = &data});
+  ASSERT_TRUE(enabled.ok()) << enabled.message;
+  ASSERT_EQ(enabled.output.clock_targets.size(), 1);
+  EXPECT_EQ(enabled.output.clock_targets.front().propagation_steps.size(), 1);
+}
+
 TEST_F(NativeCtsEccdbAdapterTest, TracesIcgAndMaterializesGatedSinks)
 {
   idb::LibCell gate("ICG", nullptr);
-  gate.set_is_clock_gating_integrated_cell(true);
-  auto arc = std::make_unique<idb::LibArc>();
-  arc->set_src_port("CK");
-  arc->set_snk_port("Q");
-  arc->set_timing_type("combinational");
-  arc->set_timing_sense("positive_unate");
-  gate.addLibertyArc(std::move(arc));
-
-  const auto master = library.cellMasterStorage().createCellMaster({.name = "ICG", .type = LibraryCellMasterType::kCore,
-                                                                   .width = 100, .height = 100});
-  static_cast<void>(library.masterTermStorage().createMasterTerm(
-      master, {.name = "CK", .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kClock}));
-  static_cast<void>(library.masterTermStorage().createMasterTerm(master, {.name = "Q", .direction = LibraryMasterTermDirection::kOutput}));
-  auto& netlist = design.netlistStorage();
-  const auto inst = InstanceService(*context).create({.name = "u_top/u_clk/u_gate", .master = master,
-                                                      .placement_status = DesignPlacementStatus::kPlaced});
-  const auto gated = netlist.createNet({.name = "gated"});
-  netlist.connect(netlist.findInstanceTerm(inst, "CK"), source_net);
-  netlist.connect(netlist.findInstanceTerm(inst, "Q"), gated);
-  netlist.disconnect(sink_two_clock);
-  netlist.connect(sink_two_clock, gated);
-  const auto output = netlist.createBlockTerm({.name = "clock_observer", .direction = DesignBlockTermDirection::kOutput});
-  netlist.connect(output, gated);
-
+  addClockGate(gate);
   auto source = makeSource({}, [&](const std::string& name) { return name == "ICG" ? &gate : nullptr; });
   const auto data = makeClockData();
   const auto trace = source->traceSdcClocks({.clock_data = &data});

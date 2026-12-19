@@ -320,7 +320,7 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
       target_pin.set_full_name(full_name);
       target_pin.set_instance_name(instance_name);
       target_pin.set_direction(toDirection(term.direction));
-      if (const auto value = constants.pinValue(instance_pin.net, instance_pin.special_net)) {
+      if (const auto value = constants.instancePinValue(pin_id)) {
         target_pin.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
       }
       setInstancePinLocation(target_pin, physical, instance_id, instance_pin.master_term, instance.origin, &master_anchors);

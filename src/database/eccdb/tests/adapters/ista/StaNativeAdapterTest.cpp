@@ -298,6 +298,24 @@ TEST_F(StaNativeAdapterTest, ProjectsSupplyAndTieDriverConstants)
   EXPECT_EQ(pins.at(R"(load:B\[0\])").get_constant_value(), ista::TimingCaseValue::kZero);
 }
 
+TEST_F(StaNativeAdapterTest, ResolvesWildcardSupplyConstantsAfterRegularAndExplicitConnections)
+{
+  auto& netlist = design.netlistStorage();
+  const auto power = netlist.createSpecialNet({.name = "VDD", .use = eccdb::DesignSignalUse::kPower});
+  const auto ground = netlist.createSpecialNet({.name = "VSS", .use = eccdb::DesignSignalUse::kGround});
+  netlist.addSpecialNetWildcard(ground, "A");
+  netlist.addSpecialNetWildcard(power, "A");
+  const auto load = eccdb::InstanceService(context).create({.name = "load", .master = master});
+  const auto override_load = eccdb::InstanceService(context).create({.name = "override_load", .master = master});
+  netlist.connect(netlist.findInstanceTerm(override_load, input), ground);
+  STAI.wrapDatabase();
+  const auto& pins = STADM.getDatabase().network().pins();
+  EXPECT_EQ(pins.at("load:A").get_constant_value(), ista::TimingCaseValue::kOne);
+  EXPECT_EQ(pins.at("override_load:A").get_constant_value(), ista::TimingCaseValue::kZero);
+  EXPECT_EQ(pins.at(R"(u_sink\[0\]:A)").get_constant_value(), ista::TimingCaseValue::kNone);
+  EXPECT_FALSE(netlist.instanceTerm(netlist.findInstanceTerm(load, input)).special_net);
+}
+
 TEST_F(StaNativeAdapterTest, LinksHierarchyVerilogToFlatEccdbNames)
 {
   design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});

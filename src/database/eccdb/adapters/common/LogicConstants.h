@@ -30,6 +30,12 @@ class LogicConstants
     });
   }
 
+  [[nodiscard]] std::optional<bool> instancePinValue(DesignInstanceTermId id) const
+  {
+    const auto regular = _netlist.instanceTerm(id).net;
+    return pinValue(regular, regular ? DesignNetId{} : _netlist.specialNetForInstanceTerm(id));
+  }
+
   [[nodiscard]] std::optional<bool> pinValue(DesignNetId regular, DesignNetId special) const
   {
     if (regular) {

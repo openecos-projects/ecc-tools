@@ -278,7 +278,7 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
       target_pin.set_pin_name(pin_name);
       target_pin.set_instance_name(instance_name);
       target_pin.set_direction(toDirection(term.direction));
-      if (const auto value = constants.pinValue(source_pin.net, source_pin.special_net)) {
+      if (const auto value = constants.instancePinValue(pin_id)) {
         target_pin.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
       }
       database.get_pin_map().try_emplace(full_name, std::move(target_pin));
