@@ -35,6 +35,7 @@ std::vector<TimingPath> PathSearcher::findPathEnds(const std::string& end_point)
   if (!_query.isConstrainedEndPoint(end_point)) {
     return timing_path_list;
   }
+  timing_path_list.reserve(4);
   // Complete DAG propagation already retained every non-dominated launch.
   // Diversion repair must not reinsert candidates removed by proven bounds.
   if (!_database.graph().pathStatesPruned())
@@ -120,7 +121,7 @@ void PathSearcher::buildPathDiversionState(AnalysisType analysis_type, PathSourc
     return;
   }
   double arrival = _query.roundTime(*launch_arrival + diversion_arc_delay);
-  std::string predecessor = diversion_arc.get_source_pin();
+  std::string predecessor = diversion_arc.get_source_pin(database.strings());
   TimingPathState* current_path_state = updateDiversionPathState(path_pin_name_list[sink_idx], analysis_type, source_type, sink_trans_type, source_path_state,
                                                                  predecessor, diversion_arc_idx, diversion_arc_delay, input_trans_type, arrival);
   if (current_path_state == nullptr) {
@@ -183,16 +184,16 @@ TimingPathState* PathSearcher::updateDiversionPathState(const std::string& pin_n
   path_state = source_path_state;
   path_state.set_arrival(arrival);
   path_state.set_slew(_query.getDataSlew(timing_point, analysis_type, trans_type));
-  path_state.set_start_point(source_path_state.get_start_point());
-  path_state.set_predecessor(predecessor);
+  path_state.set_start_point(database.strings(), source_path_state.get_start_point());
+  path_state.set_predecessor(database.strings(), predecessor);
   path_state.set_predecessor_arc_idx(predecessor_arc_idx);
   path_state.set_predecessor_arc_delay(predecessor_arc_delay);
   path_state.set_launch_time(source_path_state.get_launch_time());
-  path_state.set_clock_name(source_path_state.get_clock_name());
+  path_state.set_clock_name(database.strings(), source_path_state.get_clock_name());
   path_state.set_is_clock_source_path(source_path_state.get_is_clock_source_path());
-  path_state.set_crpr_clock_pin(source_path_state.get_crpr_clock_pin());
-  path_state.set_path_state_tag(path_state_tag);
-  path_state.set_predecessor_path_state_tag(source_path_state.get_path_state_tag());
+  path_state.set_crpr_clock_pin(database.strings(), source_path_state.get_crpr_clock_pin());
+  path_state.set_path_state_tag(database.strings(), path_state_tag);
+  path_state.set_predecessor_path_state_tag(database.strings(), source_path_state.get_path_state_tag());
   path_state.set_exception_state_list(exception_state_list);
   path_state.set_trans_type(trans_type);
   path_state.set_predecessor_trans_type(predecessor_trans_type);

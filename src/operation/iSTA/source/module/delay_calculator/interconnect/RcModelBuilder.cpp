@@ -16,17 +16,14 @@
 // ***************************************************************************************
 #include "RcModelBuilder.hpp"
 
-#include <cstdio>
-#include <cstdlib>
-
 #include <Eigen/Eigenvalues>
 #include <Eigen/IterativeLinearSolvers>
 #include <Eigen/SparseCore>
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -40,62 +37,98 @@
 
 namespace ista {
 namespace {
-// ISTA_DRIVE_RES_SERIES=1 enables the physically exact source model: the driver
-// resistance becomes a real branch between a new root node and the original
-// source, and ArnoldiWaveformSolver::poleResidue drops its rank-1 fold of
-// rd*C_total into the reduced [0][0]. Default off keeps every existing result
-// bit-identical.
-constexpr const char* kSeriesSourceNodeName = "__ista_source_r__";
-
-bool driveResSeriesEnabled()
+// Ideal resistors identify voltages exactly. Contract their connected
+// components before forming conductances, preserving parallel branches and
+// every terminal's projection into the resulting network.
+bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vector<RcNodeId>& names,
+                    std::vector<int32_t>& parents, std::vector<double>& resistances, std::vector<double>& capacitances,
+                    std::vector<std::size_t>& terminals)
 {
-  static const bool enabled = [] {
-    const char* e = std::getenv("ISTA_DRIVE_RES_SERIES");
-    return e != nullptr && *e != '0';
-  }();
-  return enabled;
-}
-
-// Total-RC time constant below which the lumped small-net response (R*C*ln2)
-// replaces the full network solve. Override with the environment variable
-// ISTA_SMALL_NET_CUTOFF_PS (ps) for calibration experiments.
-double smallNetCutoff()
-{
-  static const double value = [] {
-    const char* text = std::getenv("ISTA_SMALL_NET_CUTOFF_PS");
-    if (text == nullptr || *text == '\0')
-      return .002;
-    char* end = nullptr;
-    const double parsed = std::strtod(text, &end);
-    return (end != text && parsed >= 0.) ? parsed * 1e-3 : .002;
-  }();
-  return value;
-}
-
-// The reduced small-net capacitance divider. Enabled by default;
-// ISTA_MODEL_BALANCED=0 restores the plain total-RC response for A/B runs.
-bool balancedTreeEnabled()
-{
-  static const bool value = [] {
-    const char* text = std::getenv("ISTA_MODEL_BALANCED");
-    return text == nullptr || *text != '0';
-  }();
-  return value;
-}
-// reference also applies the reduced small-net response to networks with
-// parallel edges. Enabled by default; ISTA_LOOPED_SMALLNET=0 restores the
-// tree-only guard.
-bool loopedSmallNetEnabled()
-{
-  static const bool value = [] {
-    const char* text = std::getenv("ISTA_LOOPED_SMALLNET");
-    return text == nullptr || *text != '0';
-  }();
-  return value;
+  const auto count = names.size();
+  for (RcNodeId id = 0; id < original.node_count(); ++id) contracted.addNode();
+  std::map<RcNodeId, std::size_t> indices;
+  std::vector<std::size_t> roots(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    indices[names[i]] = i;
+    roots[i] = i;
+  }
+  const auto root = [&](std::size_t node) {
+    while (roots[node] != node) {
+      roots[node] = roots[roots[node]];
+      node = roots[node];
+    }
+    return node;
+  };
+  for (auto& resistor : original.resistors()) {
+    if (!indices.contains(resistor.u) || !indices.contains(resistor.v))
+      continue;
+    if (!(resistor.get_resistance() >= 0.) || !std::isfinite(resistor.get_resistance()))
+      return false;
+    if (resistor.get_resistance() == 0.) {
+      const auto a = root(indices.at(resistor.u)), b = root(indices.at(resistor.v));
+      roots[std::max(a, b)] = std::min(a, b);
+    }
+  }
+  std::vector<double> merged_caps(count);
+  for (std::size_t i = 0; i < count; ++i)
+    merged_caps[root(i)] += capacitances[i];
+  std::vector<std::vector<std::pair<std::size_t, double>>> adjacency(count);
+  for (auto& resistor : original.resistors()) {
+    if (!indices.contains(resistor.u) || !indices.contains(resistor.v))
+      continue;
+    const auto a = root(indices.at(resistor.u)), b = root(indices.at(resistor.v));
+    if (a == b)
+      continue;
+    adjacency[a].emplace_back(b, resistor.get_resistance() * 1e-3);
+    adjacency[b].emplace_back(a, resistor.get_resistance() * 1e-3);
+    auto branch = resistor;
+    branch.u = names[a];
+    branch.v = names[b];
+    contracted.resistors().push_back(std::move(branch));
+  }
+  std::vector<std::size_t> order{root(0)};
+  std::vector<std::size_t> mapped(count, count);
+  mapped[order.front()] = 0;
+  parents = {-1};
+  resistances = {0.};
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    for (const auto& [next, resistance] : adjacency[order[i]]) {
+      if (mapped[next] != count)
+        continue;
+      mapped[next] = order.size();
+      order.push_back(next);
+      parents.push_back(static_cast<int32_t>(i));
+      resistances.push_back(resistance);
+    }
+  }
+  for (auto& terminal : terminals) {
+    terminal = mapped[root(terminal)];
+    if (terminal == count)
+      return false;
+  }
+  std::vector<RcNodeId> merged_names;
+  capacitances.clear();
+  for (const auto group : order) {
+    merged_names.push_back(names[group]);
+    capacitances.push_back(merged_caps[group]);
+  }
+  names = std::move(merged_names);
+  return true;
 }
 }  // namespace
 
-std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+
+ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type)
+{
+  selectNet(parasitic_net.get_net_name());
+  std::string dmp_model_key = getParasiticDmpModelKey(parasitic_net, source_node_name, analysis_type, trans_type);
+  if (_parasitic_dmp_model_cache.count(dmp_model_key) == 0) {
+    _parasitic_dmp_model_cache[dmp_model_key] = buildParasiticDmpModel(parasitic_net, source_node_name, analysis_type, trans_type);
+  }
+  return _parasitic_dmp_model_cache[dmp_model_key];
+}
+
+std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                     TransType trans_type)
 {
   std::stringstream key_stream;
@@ -104,20 +137,11 @@ std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net,
   return key_stream.str();
 }
 
-ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type)
-{
-  std::string dmp_model_key = getParasiticDmpModelKey(parasitic_net, source_node_name, analysis_type, trans_type);
-  if (_parasitic_dmp_model_cache.count(dmp_model_key) == 0) {
-    _parasitic_dmp_model_cache[dmp_model_key] = buildParasiticDmpModel(parasitic_net, source_node_name, analysis_type, trans_type);
-  }
-  return _parasitic_dmp_model_cache[dmp_model_key];
-}
-
-ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                          TransType trans_type)
 {
   ParasiticDmpModel dmp_model;
-  std::vector<std::string> node_name_list;
+  std::vector<RcNodeId> node_name_list;
   std::vector<int32_t> parent_idx_list;
   std::vector<double> resistance_list;
   std::vector<double> capacitance_list;
@@ -130,7 +154,7 @@ ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic
   if (!dmp_model.get_is_valid()) {
     return dmp_model;
   }
-  buildParasiticDmpLoadModelList(dmp_model, node_name_list, parent_idx_list, resistance_list, capacitance_list, source_node_name);
+  buildParasiticDmpLoadModelList(dmp_model, parasitic_net, node_name_list, parent_idx_list, resistance_list, capacitance_list, source_node_name);
   return dmp_model;
 }
 
@@ -186,9 +210,9 @@ void RcModelBuilder::buildParasiticDmpPiModel(ParasiticDmpModel& dmp_model, std:
   dmp_model.set_load_capacitance(load_capacitance);
 }
 
-void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, std::vector<std::string>& node_name_list,
+void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list,
                                                     std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
-                                                    std::vector<double>& capacitance_list, std::string& source_node_name)
+                                                    std::vector<double>& capacitance_list, const std::string& source_node_name)
 {
   Database& database = _database;
   std::vector<std::vector<double>> moment_list(4, std::vector<double>(node_name_list.size(), 0.0));
@@ -213,7 +237,7 @@ void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model
   }
 
   for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
-    std::string& node_name = node_name_list[node_idx];
+    const auto& node_name = _rc.pinName(parasitic_net,node_name_list[node_idx]);
     if (node_name == source_node_name) {
       continue;
     }
@@ -269,34 +293,28 @@ ParasiticDmpLoadModel RcModelBuilder::buildParasiticDmpLoadModel(double moment1,
   return load_model;
 }
 
-ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
-                                                    TransType trans_type, double drive_resistance)
+ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
+                                                    TransType trans_type)
 {
-  ArnoldiModelKey arnoldi_model_key = getParasiticArnoldiModelKey(parasitic_net, source_node_name, analysis_type, trans_type, drive_resistance);
+  selectNet(parasitic_net.get_net_name());
+  ArnoldiModelKey arnoldi_model_key = getParasiticArnoldiModelKey(parasitic_net, source_node_name, analysis_type, trans_type);
   if (_parasitic_arnoldi_model_cache.count(arnoldi_model_key) == 0) {
-    _parasitic_arnoldi_model_cache[arnoldi_model_key]
-        = buildParasiticArnoldiModel(parasitic_net, source_node_name, analysis_type, trans_type, drive_resistance);
+    _parasitic_arnoldi_model_cache[arnoldi_model_key] = buildParasiticArnoldiModel(parasitic_net, source_node_name, analysis_type, trans_type);
   }
   return _parasitic_arnoldi_model_cache[arnoldi_model_key];
 }
 
-RcModelBuilder::ArnoldiModelKey RcModelBuilder::getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, std::string& source_node_name,
-                                                                            AnalysisType analysis_type, TransType trans_type, double drive_resistance)
+RcModelBuilder::ArnoldiModelKey RcModelBuilder::getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name,
+                                                                            AnalysisType analysis_type, TransType trans_type)
 {
-  // ISTA_DRIVE_RES_SERIES makes the source resistance a real branch of the
-  // original tree, so two arcs that differ only in rd need two distinct models.
-  // Quantize rd to 1 mOhm to keep the bucket count bounded.
-  int64_t rd_bucket = 0;
-  if (driveResSeriesEnabled() && drive_resistance > 0. && std::isfinite(drive_resistance))
-    rd_bucket = static_cast<int64_t>(std::llround(drive_resistance * 1E6));
-  return std::make_tuple(parasitic_net.get_net_name(), source_node_name, analysis_type, trans_type, rd_bucket);
+  return std::make_tuple(parasitic_net.get_net_name(), source_node_name, analysis_type, trans_type);
 }
 
-ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
-                                                                 TransType trans_type, double drive_resistance)
+ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
+                                                                 TransType trans_type)
 {
   ParasiticArnoldiModel arnoldi_model;
-  std::vector<std::string> node_name_list;
+  std::vector<RcNodeId> node_name_list;
   std::vector<int32_t> parent_idx_list;
   std::vector<double> resistance_list;
   std::vector<double> capacitance_list;
@@ -305,56 +323,15 @@ ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& p
     return arnoldi_model;
   }
 
-  initParasiticArnoldiTerm(arnoldi_model, node_name_list, source_node_name);
+  initParasiticArnoldiTerm(arnoldi_model, parasitic_net, node_name_list, source_node_name);
   if (arnoldi_model.get_term_node_list().empty()) {
     return arnoldi_model;
   }
 
-  {
-    // Diagnostic only: compare the tree model's summed capacitance against the
-    // SPEF net so a mismatch is attributable to buildTree rather than to the
-    // downstream solver. ISTA_DUMP_MODEL_CAP gates the log.
-    static const char* mc = std::getenv("ISTA_DUMP_MODEL_CAP");
-    if (mc != nullptr) {
-      double sum_c = 0.;
-      for (double cv : capacitance_list) sum_c += cv;
-      double net_c = 0.;
-      for (auto& kv : parasitic_net.get_node_map()) net_c += kv.second.get_capacitance();
-      if (FILE* fp = std::fopen(mc, "a"); fp != nullptr) {
-        std::fprintf(fp, "MC,%s,%s,%zu,%zu,%.12g,%.12g,%zu\n", parasitic_net.get_net_name().c_str(),
-                     source_node_name.c_str(), node_name_list.size(),
-                     parasitic_net.get_node_map().size(), sum_c, net_c,
-                     parasitic_net.get_resistor_list().size());
-        std::fclose(fp);
-      }
-    }
-  }
-  if (driveResSeriesEnabled() && drive_resistance > 0. && std::isfinite(drive_resistance) && node_name_list.size() > 1
-      && node_name_list[0] != kSeriesSourceNodeName) {
-    // Insert the driver resistance as a real branch above the original source.
-    // buildTree emits the root at index 0 with parent -1, and every node's
-    // parent index is smaller than its own, so the new root must occupy index 0
-    // and shift everything by one to preserve that ordering invariant.
-    // Capacitance of the new node is 0: total load is unchanged, which keeps
-    // this purely a source-impedance change. resistance_list is in kOhm.
-    node_name_list.insert(node_name_list.begin(), kSeriesSourceNodeName);
-    capacitance_list.insert(capacitance_list.begin(), 0.);
-    resistance_list.insert(resistance_list.begin(), drive_resistance);
-    parent_idx_list.insert(parent_idx_list.begin(), -1);
-    for (std::size_t node_idx = 1; node_idx < parent_idx_list.size(); ++node_idx) {
-      if (parent_idx_list[node_idx] >= 0)
-        parent_idx_list[node_idx] += 1;
-      else
-        parent_idx_list[node_idx] = 0;  // the old root now hangs from the new one
-    }
-    // The old root had resistance 0 (nothing above it); its branch is now rd.
-    resistance_list[1] = drive_resistance;
-  }
-
   std::vector<std::size_t> term_point_idx_list;
-  for (std::string& term_node_name : arnoldi_model.get_term_node_list()) {
+  for (const std::string& term_node_name : arnoldi_model.get_term_node_list()) {
     for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
-      if (node_name_list[node_idx] == term_node_name) {
+      if (node_name_list[node_idx] == parasitic_net.pinNode(term_node_name)) {
         term_point_idx_list.push_back(node_idx);
         break;
       }
@@ -364,202 +341,28 @@ ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& p
     return arnoldi_model;
   }
 
-  updateParasiticArnoldiModel(arnoldi_model, parasitic_net, node_name_list, parent_idx_list, resistance_list, capacitance_list, term_point_idx_list);
-  // Summed resistance is a tree approximation, so parallel edges and loops keep
-  // the conductance-aware model built above. reference still applies its
-  // reduced small-net response to those networks, so the lumped branch below
-  // is allowed for them as well; ISTA_LOOPED_SMALLNET=0 restores the old guard.
-  const bool tree_like = parasitic_net.get_resistor_list().size() + 1 == node_name_list.size();
-  if (!tree_like && !loopedSmallNetEnabled())
-    return arnoldi_model;
-  const auto net = _database.network().nets().find(parasitic_net.get_net_name());
-  if (!arnoldi_model.get_is_valid() || net == _database.network().nets().end() || net->second.get_driver_pin_list().size() != 1
-      || net->second.get_driver_pin_list().front() != _rc.pinName(source_node_name))
-    return arnoldi_model;
-  const auto& loads = net->second.get_load_pin_list();
-  if (loads.empty() || loads.size() + 1 != arnoldi_model.get_term_pin_list().size())
-    return arnoldi_model;
-  for (const auto& pin : loads)
-    if (pin == _rc.pinName(source_node_name) || !arnoldi_model.get_term_index_map().contains(pin))
+  const bool has_short = std::any_of(parasitic_net.resistors().begin(), parasitic_net.resistors().end(),
+                                     [](const auto& resistor) { return resistor.get_resistance() == 0.; });
+  if (has_short) {
+    ParasiticNet contracted;
+    if (!contractShorts(parasitic_net, contracted, node_name_list, parent_idx_list, resistance_list, capacitance_list, term_point_idx_list))
       return arnoldi_model;
-  double wire_capacitance = 0.;
-  for (const auto& [name, node] : parasitic_net.get_node_map())
-    wire_capacitance += node.get_capacitance();
-  const double resistance = _rc.totalResistance(parasitic_net) * 1e-3;
-  // The driver resistance can be folded into the network with a floor tied to
-  // the net resistance. The per-sink merge computes
-  //   rd_eff = rd + min(rd, threshold * rnet)
-  // branch-free, with threshold defaulting to 0.45. Off by default: the only
-  // consumer of drive_resistance is the series-insertion path, which needs
-  // ISTA_DRIVE_RES_SERIES and measurably degrades the net delay on its own
-  // (picorv32a >0.1ps 2.89% -> 5.40%).
-  {
-    static const double rd_floor = [] {
-      const char* e = std::getenv("ISTA_RD_LESS_THAN_RNET");
-      return e != nullptr ? std::atof(e) : 0.0;
-    }();
-    if (rd_floor > 0. && std::isfinite(resistance) && resistance > 0. && std::isfinite(drive_resistance) && drive_resistance > 0.) {
-      double rd = drive_resistance;
-      if (rd < rd_floor * resistance)
-        rd += rd;
-      else
-        rd += rd_floor * resistance;
-      drive_resistance = rd;
-    }
-  }
-  // Fanout ceiling for the small-net reduction branch. The limit is not
-  // publish the limit; it is exposed so the modelled fanout range can be swept
-  // against reference instead of being fixed at the historical value.
-  static const std::size_t fanout_limit = [] {
-    const char* e = std::getenv("ISTA_FANOUT_LIMIT");
-    return e != nullptr ? static_cast<std::size_t>(std::atoi(e)) : std::size_t{5};
-  }();
-  const double count = static_cast<double>(loads.size());
-  PinCapacitanceCalculator pin_capacitance(_database);
-  std::array<double, 2> constants, reduced_constants, total_constants;
-  for (auto edge : {TransType::kRise, TransType::kFall}) {
-    double pin_load = pin_capacitance.driverCapacitance(_rc.pinName(source_node_name), analysis_type, edge);
-    for (auto pin : loads)
-      pin_load += pin_capacitance.pinCapacitance(pin, analysis_type, edge);
-    if (!std::isfinite(pin_load) || pin_load < 0.)
-      return arnoldi_model;
-    // The enhanced balanced range is limited to five receivers. Other
-    // networks use total RC for the ordinary low-RC cutoff and response.
-    // The enhancement also bounds the reduction to 10% of total RC.
-    const double total_load = wire_capacitance + pin_load;
-    const double reduced_load = std::max(wire_capacitance / (count + 1.) + pin_load / count, .1 * total_load);
-    // Ordinary total RC keeps priority: when the network already fits below the
-    // small-net cutoff the plain total-RC value wins and the enhanced fanout
-    // reduction only extends that range (see reduced_load).
-    // A small net's response is ln2 * R * (Cw/(n+1) + Cp/n) even when the total
-    // RC is already below the 2 ps cutoff, so the spread form is the response
-    // value for n <= 5.
-    // The plain total-RC constant is kept separately because the balanced flag
-    // (source-correction policy) must not be decided by the smaller value.
-    // The balanced case-tree response, which a per-arc delay report prints
-    // verbatim for the constant-driven fanout cone:
-    //   RC delay: (r_wire/load_count) * (c_pin + c_wire/load_count)
-    // Algebraically R * (n*c_pin + c_wire) / n^2 == R * totalC / n^2.  Both
-    // r_wire and c_wire are byte-identical to this builder's resistance and
-    // wire_capacitance, and n*c_pin equals pin_load, so the printed form
-    // collapses onto the total RC divided by n^2.  ArnoldiResponseCalculator
-    // multiplies the constant by ln2, hence the divisor below.
-    static const bool balanced_tree = [] {
-      const char* e = std::getenv("ISTA_MODEL_BALANCED_TREE");
-      return e == nullptr ? true : std::atoi(e) != 0;
-    }();
-    // Only the constant-driven cone takes this branch: the report announces
-    // "RC delay calculation is being skipped because the driver from-pin is
-    // constant" for exactly that population and still emits a number, while
-    // every other net keeps the full RC solve.
-    bool constant_driver = false;
-    if (balanced_tree) {
-      const auto& sim = _database.graph().simValues();
-      for (bool as_driver : {true, false}) {
-        const auto logic = sim.value(net->second.get_driver_pin_list().front(), as_driver);
-        if (logic.has_value()
-            && (*logic == TimingCaseValue::kZero || *logic == TimingCaseValue::kOne || *logic == TimingCaseValue::kStatic))
-          constant_driver = true;
-      }
-    }
-    double response_load = total_load;
-    if (balancedTreeEnabled() && loads.size() <= fanout_limit)
-      response_load = wire_capacitance / (count + 1.) + pin_load / count;
-    else if (constant_driver && count > 0.)
-      response_load = total_load / (count * count * std::log(2.));
-    constants[edge == TransType::kRise ? 0 : 1] = resistance * response_load;
-    reduced_constants[edge == TransType::kRise ? 0 : 1] = resistance * reduced_load;
-    total_constants[edge == TransType::kRise ? 0 : 1] = resistance * total_load;
-    arnoldi_model.setTotalTimeConstants(total_constants);
-    {
-      static const bool use_lumped_ln2 = [] {
-        const char* e = std::getenv("ISTA_MODEL_LUMPED_LN2");
-        return e == nullptr ? true : std::atoi(e) != 0;
-      }();
-      // The plain single-pole form is used as soon as the
-      // receiver count passes the reduced-fanout range: measured alpha =
-      // REF/(TotalR*TotalC) is 0.6935 +- 0.002 for every fanout >= 6 (1,839
-      // corners) and the reduced form is exact for fanout <= 5.
-      if (use_lumped_ln2 && !constant_driver && loads.size() > fanout_limit)
-        arnoldi_model.setLumpedMode(1);
-    }
-    {
-      static const char* rc_dump = std::getenv("ISTA_DUMP_NET_RC");
-      if (rc_dump != nullptr) {
-        if (FILE* rf = std::fopen(rc_dump, "a"); rf != nullptr) {
-          std::fprintf(rf, "%s,%d,%d,%zu,%.12g,%.12g,%.12g,%.12g\n", parasitic_net.get_net_name().c_str(),
-                       static_cast<int>(analysis_type), static_cast<int>(edge), loads.size(), resistance,
-                       total_load, resistance * total_load, wire_capacitance);
-          std::fclose(rf);
-        }
-      }
-    }
-  }
-  // Ordinary total RC has priority. The enhanced model extends the small-net
-  // range; applying it inside the ordinary range understates every wire delay.
-  const bool balanced
-      = _config.small_rc_fanout_reduction != 0 && std::max(total_constants[0], total_constants[1]) >= smallNetCutoff() && loads.size() <= fanout_limit;
-  if (balanced)
-    constants = reduced_constants;
-  // Both low-RC models use a 2 ps cutoff. Select both edges together;
-  // never replace a partially annotated
-  // or multi-driver network with this approximation.
-  if (std::isfinite(resistance) && resistance > 0. && constants[0] >= 0. && constants[1] >= 0. && std::max(constants[0], constants[1]) < smallNetCutoff()) {
-    const std::unordered_set<std::string> connected(node_name_list.begin(), node_name_list.end());
-    for (const auto& [name, node] : parasitic_net.get_node_map())
-      if (!connected.contains(name) || !std::isfinite(node.get_capacitance()) || node.get_capacitance() < 0.)
-        return arnoldi_model;
-    for (auto& resistor : parasitic_net.get_resistor_list())
-      if (!connected.contains(resistor.get_source_node()) || !connected.contains(resistor.get_sink_node()) || !std::isfinite(resistor.get_resistance())
-          || resistor.get_resistance() < 0.)
-        return arnoldi_model;
-    static const int force_corr = [] {
-      const char* e = std::getenv("ISTA_FORCE_SMALLNET_CORR");
-      return e != nullptr ? std::atoi(e) : 2;
-    }();
-    // The small-net source correction (K = K0*6/(N+1)) applies
-    // up to tau ~ 5 ps on cx55/prince; the former 0.3 ps cutoff left every
-    // multi-load net uncorrected. Measured 19-case <0.1ps 92.1434% -> 94.0238%
-    //.
-    static const double corr_rc_max = [] {
-      const char* e = std::getenv("ISTA_SMALLNET_CORR_RC_MAX_PS");
-      return e != nullptr ? std::atof(e) * 1e-3 : 5.0e-3;
-    }();
-    // 1 = always, 2 = only when tau <= corr_rc_max
-    bool apply_corr = balanced;
-    if (force_corr == 1) {
-      apply_corr = true;
-    } else if (force_corr == 2) {
-      const double tau_max = std::max(constants[0], constants[1]);
-      apply_corr = (corr_rc_max >= 0.0) ? (tau_max <= corr_rc_max) : true;
-    }
-    // A per-arc delay report fixes this boundary: for the single-pole regime
-    // outside the reduced-fanout range it prints
-    //   To_pin transition time == hypot(From_pin transition time, tau*slew_factor)
-    // with From_pin transition time equal to the library output transition and
-    // no source correction at all (exact to 0.0000 ps on _23271_/Y->_24468_/B).
-    // Inside the reduced range (fanout <= fanout_limit)
-    // the correction is required. Gating at fanout_limit measured 19-case
-    // slews: >0.1ps 10.30% -> 8.23%.
-    static const int corr_fanout = [] {
-      const char* e = std::getenv("ISTA_SMALLNET_CORR_FANOUT");
-      return e != nullptr ? std::atoi(e) : static_cast<int>(fanout_limit);
-    }();
-    if (corr_fanout >= 0 && static_cast<int>(loads.size()) > corr_fanout)
-      apply_corr = false;
-    arnoldi_model.setSmallNetTimeConstants(constants, apply_corr);
+    updateParasiticArnoldiModel(arnoldi_model, contracted, node_name_list, parent_idx_list, resistance_list, capacitance_list, term_point_idx_list);
+  } else {
+    updateParasiticArnoldiModel(arnoldi_model, parasitic_net, node_name_list, parent_idx_list, resistance_list, capacitance_list, term_point_idx_list);
   }
   return arnoldi_model;
 }
 
-void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, std::vector<std::string>& node_name_list, std::string& source_node_name)
+void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list, const std::string& source_node_name)
 {
   Database& database = _database;
   arnoldi_model.get_term_node_list().push_back(source_node_name);
   arnoldi_model.get_term_pin_list().push_back(_rc.pinName(source_node_name));
   arnoldi_model.get_term_index_map()[source_node_name] = 0;
   arnoldi_model.get_term_index_map()[arnoldi_model.get_term_pin_list().front()] = 0;
-  for (std::string& node_name : node_name_list) {
+  for (const auto node_id : node_name_list) {
+    const auto& node_name = _rc.pinName(parasitic_net,node_id);
     if (node_name == source_node_name) {
       continue;
     }
@@ -575,7 +378,7 @@ void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_mod
   }
 }
 
-void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<std::string>& node_name_list,
+void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list,
                                                  std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
                                                  std::vector<double>& capacitance_list, std::vector<std::size_t>& term_point_idx_list)
 {
@@ -588,17 +391,13 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
   }
 
   std::size_t node_num = capacitance_list.size();
-  // The reduced response must be able to separate the receiver terminals of a
-  // multi-fanout net; a fixed small order cannot, and the per-terminal slew
-  // then collapses onto the driver value.
-  static const int32_t max_order = [] {
-    const char* e = std::getenv("ISTA_ARNOLDI_MAX_ORDER");
-    return e != nullptr ? static_cast<int32_t>(std::atoi(e)) : int32_t{5};
-  }();
+  constexpr int32_t max_order = 5;
   int32_t order = std::min(static_cast<int32_t>(node_num), max_order);
   double sqrt_total_capacitance = std::sqrt(total_capacitance);
   std::vector<double> current_basis_list(node_num, 1.0 / sqrt_total_capacitance);
   std::vector<double> previous_basis_list(node_num, 0.0);
+  std::vector<std::vector<double>> basis_list;
+  basis_list.reserve(order);
   std::vector<double> diagonal_list(order, 0.0);
   std::vector<double> off_diagonal_list(order, 0.0);
   std::vector<std::vector<double>> projection_list(order, std::vector<double>(term_point_idx_list.size(), 0.0));
@@ -608,14 +407,14 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
     zero_capacitance_terms.push_back(capacitance_list[node] == 0.);
   std::vector<std::vector<double>> response_projection(order, std::vector<double>(term_point_idx_list.size()));
 
-  std::map<std::string, std::size_t> node_idx_map;
+  std::map<RcNodeId, std::size_t> node_idx_map;
   for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
     node_idx_map[node_name_list[node_idx]] = node_idx;
   }
   std::size_t network_resistance_num = 0;
-  for (ParasiticResistor& parasitic_resistor : parasitic_net.get_resistor_list()) {
-    if (node_idx_map.count(parasitic_resistor.get_source_node()) == 0 || node_idx_map.count(parasitic_resistor.get_sink_node()) == 0
-        || parasitic_resistor.get_source_node() == parasitic_resistor.get_sink_node()) {
+  for (const auto& parasitic_resistor : parasitic_net.resistors()) {
+    if (node_idx_map.count(parasitic_resistor.u) == 0 || node_idx_map.count(parasitic_resistor.v) == 0
+        || parasitic_resistor.u == parasitic_resistor.v) {
       continue;
     }
     network_resistance_num++;
@@ -626,12 +425,12 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
   Eigen::ConjugateGradient<Eigen::SparseMatrix<double>, Eigen::Lower | Eigen::Upper, Eigen::IncompleteCholesky<double>> conductance_solver;
   if (has_resistance_loop) {
     std::vector<Eigen::Triplet<double>> conductance_triplet_list;
-    for (ParasiticResistor& parasitic_resistor : parasitic_net.get_resistor_list()) {
-      if (node_idx_map.count(parasitic_resistor.get_source_node()) == 0 || node_idx_map.count(parasitic_resistor.get_sink_node()) == 0) {
+    for (const auto& parasitic_resistor : parasitic_net.resistors()) {
+      if (node_idx_map.count(parasitic_resistor.u) == 0 || node_idx_map.count(parasitic_resistor.v) == 0) {
         continue;
       }
-      std::size_t source_idx = node_idx_map[parasitic_resistor.get_source_node()];
-      std::size_t sink_idx = node_idx_map[parasitic_resistor.get_sink_node()];
+      std::size_t source_idx = node_idx_map[parasitic_resistor.u];
+      std::size_t sink_idx = node_idx_map[parasitic_resistor.v];
       if (source_idx == sink_idx) {
         continue;
       }
@@ -654,6 +453,7 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
   }
 
   for (int32_t order_idx = 0; order_idx < order; order_idx++) {
+    basis_list.push_back(current_basis_list);
     updateParasiticArnoldiProjection(arnoldi_model, current_basis_list, term_point_idx_list, order_idx);
     if (arnoldi_model.get_projection_list().empty()) {
       arnoldi_model.set_projection_list(projection_list);
@@ -687,18 +487,15 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
       response_projection[order_idx][term] = response_list[term_point_idx_list[term]];
 
     double diagonal = 0.0;
+    double response_norm_squared = 0.0;
     for (std::size_t node_idx = 1; node_idx < node_num; node_idx++) {
       diagonal += current_basis_list[node_idx] * capacitance_list[node_idx] * response_list[node_idx];
+      response_norm_squared += capacitance_list[node_idx] * response_list[node_idx] * response_list[node_idx];
     }
     diagonal_list[order_idx] = diagonal;
     if (order_idx == order - 1) {
       break;
     }
-    if (diagonal < ista::kTimingTolerance) {
-      final_order = order_idx + 1;
-      break;
-    }
-
     for (std::size_t node_idx = 0; node_idx < node_num; node_idx++) {
       response_list[node_idx] -= diagonal * current_basis_list[node_idx];
       if (order_idx > 0) {
@@ -706,15 +503,32 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
       }
     }
 
+    // The RC operator is self-adjoint in the capacitance inner product.
+    // Reorthogonalize the Lanczos residual to suppress duplicate modes when
+    // roundoff spoils the three-term recurrence. Zero-C nodes contribute no
+    // weight; their algebraic response is retained in response_projection.
+    for (int pass = 0; pass < 2; ++pass) {
+      for (const auto& basis : basis_list) {
+        double projection = 0.;
+        for (std::size_t node_idx = 0; node_idx < node_num; ++node_idx)
+          projection += basis[node_idx] * capacitance_list[node_idx] * response_list[node_idx];
+        for (std::size_t node_idx = 0; node_idx < node_num; ++node_idx)
+          response_list[node_idx] -= projection * basis[node_idx];
+      }
+    }
+
     double off_diagonal = 0.0;
     for (std::size_t node_idx = 0; node_idx < node_num; node_idx++) {
       off_diagonal += capacitance_list[node_idx] * response_list[node_idx] * response_list[node_idx];
     }
-    if (off_diagonal < ista::kTimingTolerance * ista::kTimingTolerance) {
+    off_diagonal = std::sqrt(off_diagonal);
+    // Dot-product roundoff grows with the number of summed terms. A relative
+    // breakdown bound preserves the same basis when all RC times are scaled.
+    const double breakdown = std::numeric_limits<double>::epsilon() * node_num * std::sqrt(response_norm_squared);
+    if (!(off_diagonal > breakdown)) {
       final_order = order_idx + 1;
       break;
     }
-    off_diagonal = std::sqrt(off_diagonal);
     off_diagonal_list[order_idx] = off_diagonal;
 
     previous_basis_list = current_basis_list;
@@ -734,15 +548,6 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
   arnoldi_model.setZeroCapacitanceTerms(std::move(zero_capacitance_terms));
   arnoldi_model.setResponseProjection(std::move(response_projection));
   arnoldi_model.set_is_valid(final_order > 0);
-  {
-    static const char* order_dump = std::getenv("ISTA_DUMP_ARNOLDI_ORDER");
-    if (order_dump != nullptr) {
-      if (FILE* order_fp = std::fopen(order_dump, "a"); order_fp != nullptr) {
-        std::fprintf(order_fp, "%zu,%d,%d\n", node_num, max_order, final_order);
-        std::fclose(order_fp);
-      }
-    }
-  }
   arnoldi_model.set_order(final_order);
   arnoldi_model.set_total_capacitance(total_capacitance);
   arnoldi_model.set_sqrt_total_capacitance(sqrt_total_capacitance);

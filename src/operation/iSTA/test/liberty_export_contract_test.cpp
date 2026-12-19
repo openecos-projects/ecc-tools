@@ -372,8 +372,8 @@ void checkEndpointIdentity()
     cell.set_cell_name("FF");
     for (const auto* name : {"CK", "D"}) {
       auto& pin = db.network().pins()[std::string("ff:") + name];
-      pin.set_instance_name("ff");
-      pin.set_pin_name(name);
+      pin.set_instance_name(db.strings(), "ff");
+      pin.set_pin_name(db.strings(), name);
     }
     for (auto edge : {TransType::kRise, TransType::kFall}) {
       TimingCheckArc check;

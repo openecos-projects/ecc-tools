@@ -16,11 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,30 +29,16 @@ class ParasiticArnoldiModel
 {
  public:
   ParasiticArnoldiModel() = default;
+  ParasiticArnoldiModel(const ParasiticArnoldiModel&) = default;
+  ParasiticArnoldiModel& operator=(const ParasiticArnoldiModel&) = default;
+  ParasiticArnoldiModel(ParasiticArnoldiModel&&) noexcept = default;
+  ParasiticArnoldiModel& operator=(ParasiticArnoldiModel&&) noexcept = default;
   ~ParasiticArnoldiModel() = default;
   // getter
   bool get_is_valid() const { return _is_valid; }
   int32_t get_order() const { return _order; }
   double get_total_capacitance() const { return _total_capacitance; }
   double get_sqrt_total_capacitance() const { return _sqrt_total_capacitance; }
-  // Small-network rise/fall time constants in ns. Only the balanced,
-  // limited-fanout model corrects the capacitive table source response.
-  const std::optional<std::array<double, 2>>& smallNetTimeConstants() const { return _small_net_time_constants; }
-  bool hasSmallNetSourceCorrection() const { return _small_net_source_correction; }
-  // Total RC (resistance * total load) per edge, in ns. The report shows the
-  // net slew degradation as a function of this quantity.
-  const std::array<double, 2>& totalTimeConstants() const { return _total_time_constants; }
-  void setTotalTimeConstants(std::array<double, 2> values) { _total_time_constants = values; }
-  // The single-pole regime for nets outside the reduced-fanout range: the net
-  // delay is ln2 * TotalR * TotalC for every receiver, which is the closed form
-  // of a first-order RC 50% crossing.
-  const int& lumpedMode() const { return _lumped_mode; }
-  void setLumpedMode(int value) { _lumped_mode = value; }
-  void setSmallNetTimeConstants(std::array<double, 2> values, bool correct_source)
-  {
-    _small_net_time_constants = values;
-    _small_net_source_correction = correct_source;
-  }
   std::vector<std::string>& get_term_node_list() { return _term_node_list; }
   const std::vector<std::string>& get_term_node_list() const { return _term_node_list; }
   std::vector<std::string>& get_term_pin_list() { return _term_pin_list; }
@@ -87,14 +71,10 @@ class ParasiticArnoldiModel
   // function
 
  private:
-  std::array<double, 2> _total_time_constants{0., 0.};
-  int _lumped_mode{0};
   bool _is_valid = false;
   int32_t _order = 0;
   double _total_capacitance = 0.0;
   double _sqrt_total_capacitance = 0.0;
-  std::optional<std::array<double, 2>> _small_net_time_constants;
-  bool _small_net_source_correction = false;
   std::vector<std::string> _term_node_list;
   std::vector<std::string> _term_pin_list;
   std::map<std::string, std::size_t> _term_index_map;
@@ -109,6 +89,10 @@ class ParasiticArnoldiPoleResidue
 {
  public:
   ParasiticArnoldiPoleResidue() = default;
+  ParasiticArnoldiPoleResidue(const ParasiticArnoldiPoleResidue&) = default;
+  ParasiticArnoldiPoleResidue& operator=(const ParasiticArnoldiPoleResidue&) = default;
+  ParasiticArnoldiPoleResidue(ParasiticArnoldiPoleResidue&&) noexcept = default;
+  ParasiticArnoldiPoleResidue& operator=(ParasiticArnoldiPoleResidue&&) noexcept = default;
   ~ParasiticArnoldiPoleResidue() = default;
   // getter
   bool get_is_valid() const { return _is_valid; }

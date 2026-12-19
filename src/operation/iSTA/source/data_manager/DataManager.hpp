@@ -19,6 +19,7 @@
 #include <any>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -49,13 +50,15 @@ class DataManager
 
   Config& getConfig() { return _config; }
   Database& getDatabase() { return _database; }
+  // Follow the live database even when a design reload replaces its network.
+  StringTable& getStringTable() { return _database.strings(); }
 
  private:
   static DataManager* _dm_instance;
 
   // config & database
   Config _config;
-  Database _database;
+  Database _database{std::make_shared<StringTable>()};
   std::function<void()> _load_sdc_network;
   std::size_t _sdc_network_requests = 0;
   std::string _first_sdc_network_promotion_command;

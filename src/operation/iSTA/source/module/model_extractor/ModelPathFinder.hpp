@@ -30,16 +30,16 @@ class ModelPathFinder
   explicit ModelPathFinder(Database& database) : _database(database) {}
   std::vector<TimingPath*> getTimingPathList(AnalysisType analysis_type);
   std::vector<TimingPath> findOutputPaths(AnalysisType analysis_type, PathChecker& check);
-  bool isInputPort(std::string& pin_name);
-  bool isOutputPort(std::string& pin_name);
-  bool isClockPort(std::string& pin_name);
-  bool isRegisterStartPoint(std::string& pin_name);
-  bool isRegisterEndPoint(std::string& pin_name);
+  bool isInputPort(const std::string& pin_name);
+  bool isOutputPort(const std::string& pin_name);
+  bool isClockPort(const std::string& pin_name);
+  bool isRegisterStartPoint(const std::string& pin_name);
+  bool isRegisterEndPoint(const std::string& pin_name);
   std::string getRelatedClockPort(std::string clock_name);
 
  private:
   bool isMatchAnalysisType(TimingPath& timing_path, AnalysisType analysis_type);
-  bool isPort(std::string& pin_name);
+  bool isPort(const std::string& pin_name);
   Database& _database;
 };
 }  // namespace ista

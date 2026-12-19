@@ -42,7 +42,7 @@ static void inactiveExceptions()
 {
   Database db;
   const std::string sink(1024, 's');
-  db.network().pins()[sink].set_net_name("net");
+  db.network().pins()[sink].set_net_name(db.strings(), "net");
   ExceptionThroughIndex index;
   ExceptionMatcher matcher(db.sdc(), db.network());
   TimingException exception;
@@ -82,31 +82,31 @@ static std::size_t requiredAllocations(std::size_t name_size)
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 1.;
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMax][TransType::kRise] = 1.5;
   waveform.summarize();
-  db.network().pins()[capture].set_full_name(capture);
+  db.network().pins()[capture].set_full_name(graph.strings(), capture);
   db.network().pins()[capture].set_load_vertex_idx(count);
   for (std::size_t i = 0; i < count; ++i) {
     const auto name = "p" + std::to_string(i);
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_load_vertex_idx(i);
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(i);
     auto& path = point.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][TransType::kRise]["clk"];
-    path.set_clock_name("clk");
-    path.set_start_point("p0");
+    path.set_clock_name(db.strings(), "clk");
+    path.set_start_point(db.strings(), "p0");
     path.set_trans_type(TransType::kRise);
-    path.set_crpr_clock_pin(capture);
+    path.set_crpr_clock_pin(db.strings(), capture);
     path.set_crpr_clock_trans_type(TransType::kRise);
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_arrival(2. + i * .125);
     if (i + 1 < count) {
       Arc arc;
       arc.set_type(ArcType::kNet);
-      arc.set_source_pin(name);
-      arc.set_sink_pin("p" + std::to_string(i + 1));
+      arc.set_source_pin(db.strings(), name);
+      arc.set_sink_pin(db.strings(), "p" + std::to_string(i + 1));
       arc.set_source_vertex_idx(i);
       arc.set_sink_vertex_idx(i + 1);
       arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = .125;
@@ -126,7 +126,7 @@ static std::size_t requiredAllocations(std::size_t name_size)
     }
   }
   auto& clock_vertex = graph.vertices().emplace_back();
-  clock_vertex.set_pin_name(capture);
+  clock_vertex.set_pin_name(db.strings(), capture);
   clock_vertex.set_timing_point(&clock_point);
   graph.vertexOrder().push_back(count);
   graph.setPathStatesPruned(true);
@@ -168,25 +168,25 @@ static void diamondFrontierRetirement()
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 1.;
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMax][TransType::kRise] = 1.5;
   waveform.summarize();
-  db.network().pins()[capture].set_full_name(capture);
+  db.network().pins()[capture].set_full_name(graph.strings(), capture);
   db.network().pins()[capture].set_load_vertex_idx(4);
 
   const std::string names[4] = {"p0", "p1", "p2", "p3"};
   const double arrivals[4] = {2.0, 2.2, 2.5, 3.0};
   for (std::size_t i = 0; i < 4; ++i) {
     auto& pin = db.network().pins()[names[i]];
-    pin.set_full_name(names[i]);
+    pin.set_full_name(db.strings(), names[i]);
     pin.set_load_vertex_idx(i);
     auto& point = graph.points()[names[i]];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(names[i]);
+    vertex.set_pin_name(db.strings(), names[i]);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(i);
     auto& path = point.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][TransType::kRise]["clk"];
-    path.set_clock_name("clk");
-    path.set_start_point("p0");
+    path.set_clock_name(db.strings(), "clk");
+    path.set_start_point(db.strings(), "p0");
     path.set_trans_type(TransType::kRise);
-    path.set_crpr_clock_pin(capture);
+    path.set_crpr_clock_pin(db.strings(), capture);
     path.set_crpr_clock_trans_type(TransType::kRise);
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_arrival(arrivals[i]);
@@ -194,8 +194,8 @@ static void diamondFrontierRetirement()
   const auto add_arc = [&](std::size_t src, std::size_t dst, double d) {
     Arc arc;
     arc.set_type(ArcType::kNet);
-    arc.set_source_pin(names[src]);
-    arc.set_sink_pin(names[dst]);
+    arc.set_source_pin(db.strings(), names[src]);
+    arc.set_sink_pin(db.strings(), names[dst]);
     arc.set_source_vertex_idx(src);
     arc.set_sink_vertex_idx(dst);
     arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = d;
@@ -220,7 +220,7 @@ static void diamondFrontierRetirement()
   db.sdc().get_port_constraint_map()["p3"].set_output_delays({output}, false);
 
   auto& clock_vertex = graph.vertices().emplace_back();
-  clock_vertex.set_pin_name(capture);
+  clock_vertex.set_pin_name(db.strings(), capture);
   clock_vertex.set_timing_point(&clock_point);
   graph.vertexOrder().push_back(4);
   graph.setPathStatesPruned(true);

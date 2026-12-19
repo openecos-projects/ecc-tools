@@ -37,8 +37,8 @@ void addPinConnectedNet(const Network& network, const std::string& pin_name, std
 {
   const auto pin = network.pins().find(pin_name);
   if (pin != network.pins().end()) {
-    if (!pin->second.get_net_name().empty() && network.hasNet(pin->second.get_net_name())) {
-      nets.insert(network.physicalNet(pin->second.get_net_name()));
+    if (!pin->second.get_net_name(network.strings()).empty() && network.hasNet(pin->second.get_net_name(network.strings()))) {
+      nets.insert(network.physicalNet(pin->second.get_net_name(network.strings())));
     }
     return;
   }
@@ -56,10 +56,10 @@ void addPinTarget(const Network& network, const std::string& pin_name, bool incl
   const auto pin = network.pins().find(pin_name);
   if (pin != network.pins().end()) {
     if (include_inst && !pin->second.get_is_port()) {
-      targets.insts.insert(pin->second.get_instance_name());
+      targets.insts.insert(pin->second.get_instance_name(network.strings()));
     }
-    if (!pin->second.get_net_name().empty() && network.hasNet(pin->second.get_net_name())) {
-      targets.nets.insert(network.physicalNet(pin->second.get_net_name()));
+    if (!pin->second.get_net_name(network.strings()).empty() && network.hasNet(pin->second.get_net_name(network.strings()))) {
+      targets.nets.insert(network.physicalNet(pin->second.get_net_name(network.strings())));
     }
     return;
   }
@@ -78,11 +78,11 @@ void addPinTarget(const Network& network, const std::string& pin_name, bool incl
 PinDirection resolvePinDirection(const Database& database, const Pin& pin)
 {
   const auto& network = database.network();
-  const auto instance = network.instances().find(pin.get_instance_name());
+  const auto instance = network.instances().find(pin.get_instance_name(network.strings()));
   if (!pin.get_is_port() && instance != network.instances().end()) {
     const auto cell = database.liberty().get_cell_map().find(instance->second.get_cell_name());
     if (cell != database.liberty().get_cell_map().end()) {
-      const auto port = cell->second.get_port_map().find(pin.get_pin_name());
+      const auto port = cell->second.get_port_map().find(pin.get_pin_name(database.strings()));
       if (port != cell->second.get_port_map().end()) {
         if (port->second.get_is_input() && port->second.get_is_output()) {
           return PinDirection::kInout;
@@ -113,19 +113,19 @@ bool isClockGatingTriggerPin(Database& database, const Instance& instance, const
   if (!instance.get_is_clock_gating()) {
     return false;
   }
-  if (!instance.get_clock_pin_name().empty() && pin.get_full_name() == instance.get_clock_pin_name()) {
+  if (!instance.get_clock_pin_name().empty() && pin.get_full_name(database.strings()) == instance.get_clock_pin_name()) {
     return true;
   }
   auto cell = database.liberty().get_cell_map().find(instance.get_cell_name());
   if (cell == database.liberty().get_cell_map().end()) {
     return false;
   }
-  const auto port = cell->second.get_port_map().find(pin.get_pin_name());
+  const auto port = cell->second.get_port_map().find(pin.get_pin_name(database.strings()));
   if (port != cell->second.get_port_map().end() && port->second.get_is_clock()) {
     return true;
   }
   for (TimingCellArc& arc : cell->second.get_cell_arc_list()) {
-    if (arc.get_is_clock_arc() && arc.get_source_port() == pin.get_pin_name()) {
+    if (arc.get_is_clock_arc() && arc.get_source_port() == pin.get_pin_name(database.strings())) {
       return true;
     }
   }
@@ -138,7 +138,7 @@ void addNetworkSeedFromPin(const Database& database, const std::string& pin_name
   const auto& network = database.network();
   const auto pin = network.pins().find(pin_name);
   if (pin != network.pins().end()) {
-    const auto& net_name = pin->second.get_net_name();
+    const auto& net_name = pin->second.get_net_name(database.strings());
     if (!net_name.empty() && network.hasNet(net_name)) {
       const auto& phys = network.physicalNet(net_name);
       if (isDriverPin(database, pin->second)) {
@@ -148,7 +148,7 @@ void addNetworkSeedFromPin(const Database& database, const std::string& pin_name
       }
     }
     if (!pin->second.get_is_port() && !isDriverPin(database, pin->second)) {
-      seed_input_pins.push_back(pin->second.get_full_name());
+      seed_input_pins.push_back(pin->second.get_full_name(database.strings()));
     }
     return;
   }
@@ -218,7 +218,7 @@ void propagateDontTouchNetwork(Database& database, const std::vector<std::string
       if (out_pin == network.pins().end() || out_pin->second.get_is_port() || !isDriverPin(database, out_pin->second)) {
         continue;
       }
-      const auto& out_net = out_pin->second.get_net_name();
+      const auto& out_net = out_pin->second.get_net_name(database.strings());
       if (!out_net.empty() && network.hasNet(out_net)) {
         pending_nets.push(network.physicalNet(out_net));
       }
@@ -228,7 +228,7 @@ void propagateDontTouchNetwork(Database& database, const std::vector<std::string
   const auto enqueue_instance_outputs_for_input = [&](const Instance& instance, const Pin& input_pin) -> void {
     const auto cell = database.liberty().get_cell_map().find(instance.get_cell_name());
     if (cell == database.liberty().get_cell_map().end()) {
-      enqueue_all_instance_outputs(instance, input_pin.get_full_name());
+      enqueue_all_instance_outputs(instance, input_pin.get_full_name(database.strings()));
       return;
     }
     std::set<std::string> modeled_outputs;
@@ -238,19 +238,19 @@ void propagateDontTouchNetwork(Database& database, const std::vector<std::string
         continue;
       }
       modeled_outputs.insert(arc.get_sink_port());
-      if (arc.get_source_port() == input_pin.get_pin_name()) {
+      if (arc.get_source_port() == input_pin.get_pin_name(database.strings())) {
         target_ports.insert(arc.get_sink_port());
       }
     }
     for (const auto& out_pin_name : instance.get_pin_name_list()) {
-      if (out_pin_name == input_pin.get_full_name()) {
+      if (out_pin_name == input_pin.get_full_name(database.strings())) {
         continue;
       }
       const auto out_pin = network.pins().find(out_pin_name);
       if (out_pin == network.pins().end() || out_pin->second.get_is_port() || !isDriverPin(database, out_pin->second)) {
         continue;
       }
-      const auto& output = out_pin->second.get_pin_name();
+      const auto& output = out_pin->second.get_pin_name(database.strings());
       if (!target_ports.contains(output)) {
         const auto port = cell->second.get_port_map().find(output);
         bool modeled = modeled_outputs.contains(output);
@@ -259,7 +259,7 @@ void propagateDontTouchNetwork(Database& database, const std::vector<std::string
           for (auto* expression : {&port->second.get_function_expression(), &port->second.get_three_state_expression()}) {
             if (!expression->get_is_empty()) {
               modeled = true;
-              sensitive = sensitive || expression->is_sensitive_to(input_pin.get_pin_name(), {});
+              sensitive = sensitive || expression->is_sensitive_to(input_pin.get_pin_name(database.strings()), {});
             }
           }
         }
@@ -267,7 +267,7 @@ void propagateDontTouchNetwork(Database& database, const std::vector<std::string
           continue;
         }
       }
-      const auto& out_net = out_pin->second.get_net_name();
+      const auto& out_net = out_pin->second.get_net_name(database.strings());
       if (!out_net.empty() && network.hasNet(out_net)) {
         pending_nets.push(network.physicalNet(out_net));
       }
@@ -308,7 +308,7 @@ void propagateDontTouchNetwork(Database& database, const std::vector<std::string
   for (const auto& pin_name : seed_input_pins) {
     const auto pin = network.pins().find(pin_name);
     if (pin != network.pins().end() && !pin->second.get_is_port()) {
-      visit_instance_input(pin->second.get_instance_name(), pin_name);
+      visit_instance_input(pin->second.get_instance_name(database.strings()), pin_name);
     }
   }
 
@@ -332,7 +332,7 @@ void propagateDontTouchNetwork(Database& database, const std::vector<std::string
       if (pin == network.pins().end() || pin->second.get_is_port() || !isLoadPin(database, pin->second)) {
         continue;
       }
-      visit_instance_input(pin->second.get_instance_name(), pin_name);
+      visit_instance_input(pin->second.get_instance_name(database.strings()), pin_name);
     }
   }
 }
@@ -525,7 +525,7 @@ std::set<std::string> resolveSizeOnlyTargets(Tcl_Interp* interp, Database& datab
       if (pin == network.pins().end() || pin->second.get_is_port()) {
         throw std::invalid_argument("set_size_only pin does not belong to an instance: " + name);
       }
-      insts.insert(pin->second.get_instance_name());
+      insts.insert(pin->second.get_instance_name(database.strings()));
       continue;
     }
     if (type != SdcObjectType::kNone) {
@@ -540,7 +540,7 @@ std::set<std::string> resolveSizeOnlyTargets(Tcl_Interp* interp, Database& datab
           insts.insert(match);
         } else if (const auto pin = network.pins().find(match); pin != network.pins().end() && !pin->second.get_is_port()) {
           matched = true;
-          insts.insert(pin->second.get_instance_name());
+          insts.insert(pin->second.get_instance_name(database.strings()));
         }
       }
     }

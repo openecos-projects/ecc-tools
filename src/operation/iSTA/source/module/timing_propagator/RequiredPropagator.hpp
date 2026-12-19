@@ -28,13 +28,14 @@ namespace ista {
 class RequiredPropagator
 {
  public:
-  RequiredPropagator(Database& database, PathChecker& check) : _database(database), _query(database), _check(check) {}
+  RequiredPropagator(Database& database, PathChecker& check, int threads = 1) : _database(database), _query(database), _check(check), _threads(threads) {}
   void propagate();
 
  private:
   Database& _database;
   TimingStateQuery _query;
   PathChecker& _check;
+  int _threads;
   ExceptionThroughIndex _through_index;
   std::unordered_map<const TimingPathState*, double> _required;
   std::unordered_map<const TimingPathState*, double> _setup_checks;

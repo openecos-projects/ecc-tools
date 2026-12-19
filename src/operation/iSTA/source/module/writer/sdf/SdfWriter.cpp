@@ -56,8 +56,6 @@ void SdfWriter::write(std::ostream& sdf_file)
   outputSdfHeader(sdf_file);
   outputSdfInterconnect(sdf_file);
   outputSdfCellList(sdf_file);
-  if (const char* slew_path = std::getenv("ISTA_DUMP_PIN_SLEW"); slew_path != nullptr && *slew_path != '\0')
-    _values.dumpPinSlew(slew_path);
   sdf_file << ")\n";
   if (!sdf_file) {
     throw std::runtime_error("Failed to write SDF");
@@ -115,16 +113,8 @@ void SdfWriter::outputSdfInterconnect(std::ostream& sdf_file)
   sdf_file << "  (DELAY\n";
   sdf_file << "   (ABSOLUTE\n";
   for (Arc& arc : database.graph().arcs()) {
-    if (arc.get_type() != ArcType::kNet || arc.get_is_loop_disable() || isSdfOutputOnlyCellArc(arc)) {
+    if (arc.get_type() != ArcType::kNet || arc.get_is_disable_arc() || arc.get_is_loop_disable() || isSdfOutputOnlyCellArc(arc)) {
       continue;
-    }
-    // A constant-driven net is marked is_disable_arc for path enumeration, but
-    // reference still reports its INTERCONNECT arc, so keep it in the SDF.
-    if (arc.get_is_disable_arc()) {
-      SdfDelay arc_delay = _values.arcDelay(arc);
-      if (!_values.hasDelay(arc_delay)) {
-        continue;
-      }
     }
     outputSdfInterconnectArc(sdf_file, arc);
   }
@@ -136,15 +126,15 @@ void SdfWriter::outputSdfInterconnect(std::ostream& sdf_file)
 void SdfWriter::outputSdfInterconnectArc(std::ostream& sdf_file, Arc& arc)
 {
   Database& database = _database;
-  if (database.network().pins().count(arc.get_source_pin()) == 0 || database.network().pins().count(arc.get_sink_pin()) == 0) {
+  if (database.network().pins().count(arc.get_source_pin(database.strings())) == 0 || database.network().pins().count(arc.get_sink_pin(database.strings())) == 0) {
     return;
   }
   SdfDelay sdf_delay = _values.arcDelay(arc);
   if (!_values.hasDelay(sdf_delay)) {
     return;
   }
-  std::string source_pin_name = _format.pathName(database.network().pins()[arc.get_source_pin()]);
-  std::string sink_pin_name = _format.pathName(database.network().pins()[arc.get_sink_pin()]);
+  std::string source_pin_name = _format.pathName(database.network().pins()[arc.get_source_pin(database.strings())]);
+  std::string sink_pin_name = _format.pathName(database.network().pins()[arc.get_sink_pin(database.strings())]);
   sdf_file << "    (INTERCONNECT " << source_pin_name << " " << sink_pin_name << " ";
   _format.delay(sdf_file, sdf_delay);
   sdf_file << ")\n";
@@ -153,17 +143,17 @@ void SdfWriter::outputSdfInterconnectArc(std::ostream& sdf_file, Arc& arc)
 bool SdfWriter::isSdfOutputOnlyCellArc(Arc& arc)
 {
   Database& database = _database;
-  auto source_pin_it = database.network().pins().find(arc.get_source_pin());
+  auto source_pin_it = database.network().pins().find(arc.get_source_pin(database.strings()));
   if (source_pin_it == database.network().pins().end() || source_pin_it->second.get_is_port()) {
     return false;
   }
-  auto instance_it = database.network().instances().find(source_pin_it->second.get_instance_name());
+  auto instance_it = database.network().instances().find(source_pin_it->second.get_instance_name(database.strings()));
   if (instance_it == database.network().instances().end()) {
     return false;
   }
 
   bool has_output_pin = false;
-  for (std::string& pin_name : instance_it->second.get_pin_name_list()) {
+  for (const std::string& pin_name : instance_it->second.get_pin_name_list()) {
     auto pin_it = database.network().pins().find(pin_name);
     if (pin_it == database.network().pins().end()) {
       continue;
@@ -194,15 +184,10 @@ void SdfWriter::buildInstanceCellArcMap()
   Database& database = _database;
   _instance_cell_arcs.clear();
   for (Arc& arc : database.graph().arcs()) {
-    if (arc.get_type() != ArcType::kCell || arc.get_is_loop_disable()) {
+    if (arc.get_type() != ArcType::kCell || arc.get_is_disable_arc() || arc.get_is_loop_disable()) {
       continue;
     }
-    // is_disable_arc also flags the constant-driven cone, which reference still
-    // reports as IOPATH; keep any cell arc that carries a resolved delay.
-    if (arc.get_is_disable_arc() && arc.get_input_output_delay_map().empty()) {
-      continue;
-    }
-    _instance_cell_arcs[arc.get_owner_name()].push_back(&arc);
+    _instance_cell_arcs[arc.get_owner_name(_database.strings())].push_back(&arc);
   }
 }
 
@@ -272,15 +257,15 @@ void SdfWriter::outputSdfCellDelay(std::ostream& sdf_file, Instance& instance)
   if (_instance_cell_arcs.count(instance.get_instance_name()) > 0) {
     for (Arc* arc : _instance_cell_arcs[instance.get_instance_name()]) {
       auto& pins = _database.network().pins();
-      if (pins.contains(arc->get_source_pin()) && pins.contains(arc->get_sink_pin()))
-        merge(_format.portName(pins.at(arc->get_source_pin())), _format.portName(pins.at(arc->get_sink_pin())), _values.graphCellArcDelays(*arc));
+      if (pins.contains(arc->get_source_pin(_database.strings())) && pins.contains(arc->get_sink_pin(_database.strings())))
+        merge(_format.portName(pins.at(arc->get_source_pin(_database.strings()))), _format.portName(pins.at(arc->get_sink_pin(_database.strings()))), _values.graphCellArcDelays(*arc));
     }
   }
   if (auto* cell = _values.timingCell(instance)) {
     for (auto& arc : cell->get_cell_arc_list()) {
       if (arc.get_is_timing_graph_arc() || arc.get_is_clear_preset_arc() || arc.get_is_disable_arc() || !_values.hasCellArcPins(instance, arc))
         continue;
-      merge(_format.escapeName(arc.get_source_port()), _format.escapeName(arc.get_sink_port()), _values.cellArcDelays(arc));
+      merge(_format.escapeName(arc.get_source_port()), _format.escapeName(arc.get_sink_port()), _values.cellArcDelays(instance, arc));
     }
   }
   sdf_file << "  (DELAY\n";
@@ -293,7 +278,7 @@ void SdfWriter::outputSdfCellDelay(std::ostream& sdf_file, Instance& instance)
   sdf_file << "  )\n";
 }
 
-void SdfWriter::outputSdfCellArcDelayMap(std::ostream& sdf_file, std::string& source_port_name, std::string& sink_port_name,
+void SdfWriter::outputSdfCellArcDelayMap(std::ostream& sdf_file, const std::string& source_port_name, const std::string& sink_port_name,
                                          SdfCellArcDelayMap& cell_arc_delay_map)
 {
   for (std::pair<const SdfCellArcKey, SdfDelay>& cell_arc_delay_pair : cell_arc_delay_map) {
@@ -312,7 +297,7 @@ void SdfWriter::outputSdfCellArcDelayMap(std::ostream& sdf_file, std::string& so
   }
 }
 
-void SdfWriter::outputSdfCellArc(std::ostream& sdf_file, std::string& source_port_name, std::string& sink_port_name, std::string& condition,
+void SdfWriter::outputSdfCellArc(std::ostream& sdf_file, const std::string& source_port_name, const std::string& sink_port_name, const std::string& condition,
                                  TransType input_trans_type, SdfDelay& sdf_delay, SdfDelay* retaining)
 {
   if (!_values.hasDelay(sdf_delay) && (!retaining || !_values.hasDelay(*retaining))) {

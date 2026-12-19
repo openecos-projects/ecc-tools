@@ -78,7 +78,7 @@ std::pair<std::string, std::string> objectQuery(Database& database, const std::s
   if (const auto pin = database.network().pins().find(name); pin != database.network().pins().end()) {
     if (pin->second.get_is_port())
       return {"get_ports", name};
-    return {"get_pins", pin->second.get_instance_name() + "/" + pin->second.get_pin_name()};
+    return {"get_pins", pin->second.get_instance_name(database.strings()) + "/" + pin->second.get_pin_name(database.strings())};
   }
   if (const auto pin = database.network().hierarchyPins().find(name); pin != database.network().hierarchyPins().end()) {
     return {"get_pins", pin->second.instance + "/" + pin->second.port};

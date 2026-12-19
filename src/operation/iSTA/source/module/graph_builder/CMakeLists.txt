@@ -1,6 +1,6 @@
 # Logic simulation is also independently testable against the graph value model.
 add_library(ista_logic_simulator LogicSimulator.cpp)
-target_link_libraries(ista_logic_simulator PUBLIC ista_model)
+target_link_libraries(ista_logic_simulator PUBLIC ista_model PRIVATE ista_logger)
 target_include_directories(ista_logic_simulator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 # These classes cooperate to build one topology, with one public component target.

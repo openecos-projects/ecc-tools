@@ -18,9 +18,9 @@ int main()
   auto& cell = db.liberty().get_cell_map()["FF"];
   cell.set_library_name("lib");
   auto& pin = db.network().pins()["block/ff:CK"];
-  pin.set_full_name("block/ff:CK");
-  pin.set_instance_name("block/ff");
-  pin.set_pin_name("CK");
+  pin.set_full_name(db.strings(), "block/ff:CK");
+  pin.set_instance_name(db.strings(), "block/ff");
+  pin.set_pin_name(db.strings(), "CK");
   auto& clock = db.sdc().get_clock_map()["clk"];
   clock.set_clock_name("clk");
   clock.set_period(2.);
@@ -94,7 +94,7 @@ int main()
     near(result.actual, result.type == TimingCheckType::kPeriod ? 1.9 : .9, "local propagated pulse separation incorrect");
   }
   db.sdc().clockPinConstraints().clear();
-  // PT's single-pin pulse lookup uses the checked edge's slew on both
+  // A single-pin pulse lookup uses the checked edge's slew on both
   // related/constrained axes, not the closing edge's different slew.
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
     state.waveforms[TransType::kFall].slew_map[mode][TransType::kFall] = .08;

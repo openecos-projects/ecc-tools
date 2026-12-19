@@ -44,7 +44,7 @@ std::string_view PathChecker::getClockName(const std::string& pin_name)
   if (point != points.end() && point->second.get_is_clock_point() && !point->second.launchClock().empty())
     return point->second.launchClock();
   if (pin != pins.end() && !pin->second.get_is_port()) {
-    const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+    const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
     if (instance != _database.network().instances().end() && instance->second.get_is_sequential()) {
       const auto clock_point = points.find(instance->second.get_clock_pin_name());
       if (clock_point != points.end() && !clock_point->second.launchClock().empty())
@@ -268,7 +268,7 @@ bool PathChecker::isCheckVariantEnabled(const TimingCheckArc& arc, const TimingA
   for (const auto& term : condition.get_term_list()) {
     if (term.get_operation_type() != LogicOperationType::kPort)
       continue;
-    const auto value = _database.graph().simValues().value(pin.get_instance_name() + ":" + term.get_port_name());
+    const auto value = _database.graph().simValues().value(pin.get_instance_name(_database.strings()) + ":" + term.get_port_name());
     if (value && (*value == TimingCaseValue::kZero || *value == TimingCaseValue::kOne))
       values[term.get_port_name()] = *value == TimingCaseValue::kOne;
   }
@@ -433,7 +433,7 @@ double PathChecker::getClockReconvergencePessimism(const TimingPathState& path, 
     const auto pin = _database.network().pins().find(path.get_start_point());
     if (pin == _database.network().pins().end() || pin->second.get_is_port())
       return 0.0;
-    const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+    const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
     if (instance == _database.network().instances().end() || !instance->second.get_is_sequential())
       return 0.0;
     launch_pin = instance->second.get_clock_pin_name();
@@ -451,7 +451,7 @@ std::vector<TimingCheckArc*> PathChecker::getCheckArcs(const std::string& end_po
 {
   std::vector<TimingCheckArc*> arcs;
   const auto& pin = _database.network().pins().at(end_point);
-  const auto instance = _database.network().instances().find(pin.get_instance_name());
+  const auto instance = _database.network().instances().find(pin.get_instance_name(_database.strings()));
   if (pin.get_is_port() || instance == _database.network().instances().end())
     return arcs;
   const auto gating = _database.graph().clockGatingChecks().find(end_point);

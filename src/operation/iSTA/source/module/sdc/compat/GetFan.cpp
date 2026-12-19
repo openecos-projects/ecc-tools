@@ -102,11 +102,11 @@ bool TclGetFan::isLoad(Pin& pin)
 PinDirection TclGetFan::getDirection(Pin& pin)
 {
   Database& database = STADM.getDatabase();
-  auto instance = database.network().instances().find(pin.get_instance_name());
+  auto instance = database.network().instances().find(pin.get_instance_name(database.strings()));
   if (!pin.get_is_port() && instance != database.network().instances().end()) {
     auto cell = database.liberty().get_cell_map().find(instance->second.get_cell_name());
     if (cell != database.liberty().get_cell_map().end()) {
-      auto port = cell->second.get_port_map().find(pin.get_pin_name());
+      auto port = cell->second.get_port_map().find(pin.get_pin_name(database.strings()));
       if (port != cell->second.get_port_map().end()) {
         if (port->second.get_is_input() && port->second.get_is_output()) {
           return PinDirection::kInout;
@@ -144,7 +144,7 @@ std::set<std::string> TclGetFan::findFan(const std::set<std::string>& roots, boo
       if (!only_cells) {
         result.insert(pin_name);
       } else if (!pin.get_is_port()) {
-        result.insert(pin.get_instance_name());
+        result.insert(pin.get_instance_name(database.strings()));
       }
     }
     pending.insert(pending.end(), adjacent.begin(), adjacent.end());
@@ -155,7 +155,7 @@ std::set<std::string> TclGetFan::findFan(const std::set<std::string>& roots, boo
 bool TclGetFan::isRegisterBoundary(Pin& pin)
 {
   Database& database = STADM.getDatabase();
-  auto instance = database.network().instances().find(pin.get_instance_name());
+  auto instance = database.network().instances().find(pin.get_instance_name(database.strings()));
   if (pin.get_is_port() || instance == database.network().instances().end()) {
     return false;
   }
@@ -163,20 +163,20 @@ bool TclGetFan::isRegisterBoundary(Pin& pin)
     if (!instance->second.get_is_sequential()) {
       return false;
     }
-    if (pin.get_full_name() == instance->second.get_clock_pin_name()) {
+    if (pin.get_full_name(database.strings()) == instance->second.get_clock_pin_name()) {
       return true;
     }
     auto cell = database.liberty().get_cell_map().find(instance->second.get_cell_name());
     if (cell != database.liberty().get_cell_map().end()) {
       for (TimingCellArc& arc : cell->second.get_cell_arc_list()) {
-        if (arc.get_is_clock_arc() && pin.get_pin_name() == arc.get_source_port()) {
+        if (arc.get_is_clock_arc() && pin.get_pin_name(database.strings()) == arc.get_source_port()) {
           return true;
         }
       }
     }
   } else {
     for (TimingCheckArc& check : instance->second.get_check_arc_list()) {
-      if (pin.get_full_name() == check.get_data_port()) {
+      if (pin.get_full_name(database.strings()) == check.get_data_port()) {
         return true;
       }
     }
@@ -192,18 +192,18 @@ std::vector<std::string> TclGetFan::getAdjacentPins(Pin& pin, bool fanin)
     return adjacent;
   }
   if (fanin ? isLoad(pin) : isDriver(pin)) {
-    auto net = database.network().nets().find(pin.get_net_name());
+    auto net = database.network().nets().find(pin.get_net_name(database.strings()));
     if (net != database.network().nets().end()) {
       for (const std::string& other_name : net->second.get_pin_name_list()) {
         auto other = database.network().pins().find(other_name);
-        if (other != database.network().pins().end() && other_name != pin.get_full_name() && (fanin ? isDriver(other->second) : isLoad(other->second))
+        if (other != database.network().pins().end() && other_name != pin.get_full_name(database.strings()) && (fanin ? isDriver(other->second) : isLoad(other->second))
             && isSearchPin(other->second)) {
           adjacent.push_back(other_name);
         }
       }
     }
   }
-  auto instance = database.network().instances().find(pin.get_instance_name());
+  auto instance = database.network().instances().find(pin.get_instance_name(database.strings()));
   if (pin.get_is_port() || instance == database.network().instances().end()) {
     return adjacent;
   }
@@ -217,7 +217,7 @@ std::vector<std::string> TclGetFan::getAdjacentPins(Pin& pin, bool fanin)
     if (!arc.get_is_timing_graph_arc() || arc.get_is_disable_arc() || arc.get_is_clear_preset_arc() || (!_is_fanin && arc.get_is_clock_arc())) {
       continue;
     }
-    if (pin.get_pin_name() != (fanin ? arc.get_sink_port() : arc.get_source_port())) {
+    if (pin.get_pin_name(database.strings()) != (fanin ? arc.get_sink_port() : arc.get_source_port())) {
       continue;
     }
     std::string other_name = instance->first + ":" + (fanin ? arc.get_source_port() : arc.get_sink_port());
@@ -232,7 +232,7 @@ std::vector<std::string> TclGetFan::getAdjacentPins(Pin& pin, bool fanin)
 bool TclGetFan::isSearchPin(Pin& pin)
 {
   std::map<std::string, TimingCaseValue>& values = STADM.getDatabase().sdc().get_case_analysis_map();
-  auto value = values.find(pin.get_full_name());
+  auto value = values.find(pin.get_full_name(STADM.getDatabase().strings()));
   return value == values.end()
          || (value->second != TimingCaseValue::kZero && value->second != TimingCaseValue::kOne && value->second != TimingCaseValue::kStatic);
 }

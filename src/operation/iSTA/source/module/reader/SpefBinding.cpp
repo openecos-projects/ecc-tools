@@ -9,7 +9,6 @@
 
 #include "Logger.hpp"
 #include "network/Network.hpp"
-#include "parasitics/Parasitics.hpp"
 
 namespace ista {
 
@@ -172,6 +171,11 @@ Name literalName(const SpefNameSyntax& syntax, std::string_view token, spef::Nam
 
 }  // namespace
 
+std::string SpefNameSyntax::couplingName(const std::string& name, spef::NameOrigin origin) const
+{
+  return translate(*this, name, origin, false).decoded;
+}
+
 SpefNetMatch SpefNameSyntax::findNet(const Network& network, const spef::Net& source) const
 {
   using Rank = SpefNetMatch::Rank;
@@ -187,7 +191,7 @@ SpefNetMatch SpefNameSyntax::findNet(const Network& network, const spef::Net& so
       // An assign can leave the extracted port and linked wire with different names.
       const auto port = network.pins().find(key);
       if (port != network.pins().end() && port->second.get_is_port())
-        it = nets.find(port->second.get_net_name());
+        it = nets.find(port->second.get_net_name(network.strings()));
     }
     return {it == nets.end() ? nullptr : &it->first, &source, rank == Rank::kExact ? Rank::kAlias : rank};
   };
@@ -253,8 +257,8 @@ class Connectivity
 };
 }  // namespace
 
-SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net& source, const std::string& target, ParasiticNet* previous,
-                                         SpefBinding& result) const
+SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net& source, const std::string& target,
+                                         const std::unordered_set<std::string>* previous, SpefBinding& result) const
 {
   using Status = SpefBinding::Status;
   const auto& pins = network.nets().at(target).get_pin_name_list();
@@ -270,7 +274,12 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
 
   // Resolve against the entire design before falling back to a decoded name.
   // A known pin on another net must never turn into a numbered wire node.
-  enum class Kind { kLocal, kForeign, kUnknown };
+  enum class Kind
+  {
+    kLocal,
+    kForeign,
+    kUnknown
+  };
   const auto classify = [&](const std::string& key) {
     if (local.contains(key))
       return Kind::kLocal;
@@ -281,7 +290,13 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
       return Kind::kUnknown;
     return boundary->second.error.empty() && boundary->second.net == target ? Kind::kLocal : Kind::kForeign;
   };
-  enum class Use { kTerminal, kInternal, kLocal, kCoupling };
+  enum class Use
+  {
+    kTerminal,
+    kInternal,
+    kLocal,
+    kCoupling
+  };
   const auto resolve = [&](const std::string& token, spef::NameOrigin origin, Use use) -> std::string {
     auto name = translate(*this, token, origin, false, !instance_paths.empty() && instance_paths.contains(token));
     if (name.exact.empty())
@@ -355,7 +370,7 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
     std::string unique = key;
     if (previous) {
       size_t suffix = 0;
-      while (previous->get_node_map().contains(unique) || local.contains(unique))
+      while (previous->contains(unique) || local.contains(unique))
         unique = key + "#" + std::to_string(++suffix);
     }
     internal.emplace(key, unique);
@@ -377,7 +392,7 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
       stale = true;
       continue;
     }
-    result.conns.push_back({std::move(name), conn.coordinate, wire});
+    result.conns.push_back({std::move(name), wire});
   }
 
   Connectivity paths;
@@ -389,7 +404,8 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
       return reject("invalid RES endpoint", a.empty() ? res.node1 : res.node2);
     // A connected resistor tree can corroborate stale CONN metadata. With
     // valid names the timing engine checks reachability on the merged net.
-    if (stale) paths.connect(a, b);
+    if (stale)
+      paths.connect(a, b);
     result.ress.push_back({std::move(a), std::move(b), res.res_or_cap});
   }
   if (stale) {
@@ -421,9 +437,9 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
       continue;
     }
     if (a.empty())
-      result.caps[i] = {std::move(b), translate(*this, cap.node1, cap.node1_origin, false).decoded, cap.res_or_cap, true};
+      result.caps[i] = {std::move(b), couplingName(cap.node1, cap.node1_origin), cap.res_or_cap, true};
     else if (b.empty())
-      result.caps[i] = {std::move(a), translate(*this, cap.node2, cap.node2_origin, false).decoded, cap.res_or_cap, true};
+      result.caps[i] = {std::move(a), couplingName(cap.node2, cap.node2_origin), cap.res_or_cap, true};
     else
       result.caps[i] = {std::move(a), std::move(b), cap.res_or_cap};
   }
@@ -432,14 +448,14 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
   // at least one local terminal in CONN, RES or CAP to confirm the match.
   if (!has_terminal && source.name != target) {
     const auto port = network.pins().find(source.name);
-    if (port != network.pins().end() && port->second.get_is_port() && port->second.get_net_name() == target)
+    if (port != network.pins().end() && port->second.get_is_port() && port->second.get_net_name(network.strings()) == target)
       return Status::kInvalid;
   }
   if (previous) {
     if (terminals.empty())
       return reject("unconfirmed duplicate for", target);
     for (const auto& name : pins) {
-      if (previous->get_node_map().contains(name) != terminals.contains(name)) {
+      if (previous->contains(name) != terminals.contains(name)) {
         STALOG.warn(Loc::current(), "Conflicting SPEF sections for ", target, " at terminal ", name);
         return Status::kConflict;
       }

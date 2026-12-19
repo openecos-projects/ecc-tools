@@ -35,13 +35,13 @@ std::string SdfFormatter::pathName(Pin& pin)
     return portName(pin);
   }
 
-  Instance& instance = _network.instances()[pin.get_instance_name()];
+  Instance& instance = _network.instances()[pin.get_instance_name(_network.strings())];
   return STAUTIL.getString(instanceName(instance), "/", portName(pin));
 }
 
 std::string SdfFormatter::portName(Pin& pin)
 {
-  return escapeName(pin.get_pin_name());
+  return escapeName(pin.get_pin_name(_network.strings()));
 }
 
 std::string SdfFormatter::instanceName(Instance& instance)
@@ -49,7 +49,7 @@ std::string SdfFormatter::instanceName(Instance& instance)
   return escapeName(instance.get_instance_name());
 }
 
-std::string SdfFormatter::escapeName(std::string& name)
+std::string SdfFormatter::escapeName(const std::string& name)
 {
   std::string sdf_name;
   for (std::size_t index = 0; index < name.size(); index++) {

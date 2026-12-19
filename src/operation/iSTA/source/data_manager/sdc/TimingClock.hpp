@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "common/TimingValues.hpp"
 
 #include <cstddef>
 #include <map>
@@ -64,14 +65,14 @@ constexpr ClockVariation clockVariation(AnalysisType analysis)
 {
   return analysis == AnalysisType::kMin ? ClockVariation::kEarly : ClockVariation::kLate;
 }
-using ClockSourceLatency = std::map<AnalysisType, std::map<ClockVariation, std::map<TransType, double>>>;
+using ClockSourceLatency = EnumTable<double, AnalysisType, ClockVariation, TransType>;
 
 // Explicit pin/port annotations; an empty clock selector in Sdc means all clocks.
 struct ClockPinConstraint
 {
   std::optional<bool> propagated;
   ClockSourceLatency source_latency;
-  std::map<AnalysisType, std::map<TransType, double>> network_latency;
+  AnalysisEdgeValues network_latency;
   std::optional<double> setup_uncertainty, hold_uncertainty;
 };
 
@@ -118,7 +119,7 @@ class TimingClock
   const std::string& get_comment() const { return _comment; }
   bool get_is_generated() const { return !_master_clock_name.empty(); }
   const std::optional<GeneratedClockDefinition>& get_generated_clock_definition() const { return _generated_clock_definition; }
-  std::map<AnalysisType, std::map<TransType, double>>& get_transition_map() { return _transition_map; }
+  AnalysisEdgeValues& get_transition_map() { return _transition_map; }
   double get_source_latency(AnalysisType analysis_type, ClockVariation variation, TransType trans_type) const
   {
     const auto analysis = _source_latency_map.find(analysis_type);
@@ -167,7 +168,7 @@ class TimingClock
   }
   void set_network_latency(AnalysisType analysis_type, TransType trans_type, double latency) { _network_latency_map[analysis_type][trans_type] = latency; }
   const ClockSourceLatency& get_source_latency_map() const { return _source_latency_map; }
-  const std::map<AnalysisType, std::map<TransType, double>>& get_network_latency_map() const { return _network_latency_map; }
+  const AnalysisEdgeValues& get_network_latency_map() const { return _network_latency_map; }
   void clear_source_latency() { _source_latency_map.clear(); }
   void clear_network_latency() { _network_latency_map.clear(); }
   // Preserve identity-bound annotations when a clock definition changes.
@@ -196,9 +197,9 @@ class TimingClock
   double _setup_uncertainty = 0.0;
   double _hold_uncertainty = 0.0;
   bool _is_propagated = false;
-  std::map<AnalysisType, std::map<TransType, double>> _transition_map;
+  AnalysisEdgeValues _transition_map;
   ClockSourceLatency _source_latency_map;
-  std::map<AnalysisType, std::map<TransType, double>> _network_latency_map;
+  AnalysisEdgeValues _network_latency_map;
   std::vector<double> _waveform;
   std::string _comment;
 };
