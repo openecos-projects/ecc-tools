@@ -144,6 +144,34 @@ END DESIGN
   }
 }
 
+TEST_F(DefDesignRoundTripTest, WritesRegularNetPortsFirstAndKeepsOrderWithinEachGroup)
+{
+  std::string source = R"DEF(VERSION 5.8 ;
+DESIGN endpoint_order ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 1000 1000 ) ;
+COMPONENTS 2 ;
+- a INVX1 ;
+- z INVX1 ;
+END COMPONENTS
+PINS 2 ;
+- out_a + NET fanout + DIRECTION OUTPUT ;
+- out_z + NET fanout + DIRECTION OUTPUT ;
+END PINS
+NETS 1 ;
+- fanout ( z Y ) ( PIN out_z ) ( a A ) ( PIN out_a ) ;
+END NETS
+END DESIGN
+)DEF";
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE(round);
+    DesignStore design(tech, library.libraryRegistry());
+    DefDesignImporter(design).import(writeInput(source, "eccdb_endpoint_order.def"));
+    source = DefDesignExporter(design).exportText();
+    EXPECT_NE(source.find("- fanout\n  ( PIN out_z )\n  ( PIN out_a )\n  ( z Y )\n  ( a A )"), std::string::npos);
+  }
+}
+
 TEST_F(DefDesignRoundTripTest, PreservesExportedOrderAfterRemovingMiddleRecords)
 {
   constexpr std::string_view input = R"DEF(VERSION 5.8 ;
@@ -707,6 +735,8 @@ END DESIGN
 
   const auto text = DefDesignExporter(first).exportText();
   EXPECT_NE(text.find("+ SPECIAL"), std::string::npos);
+  EXPECT_NE(text.find("- shared\n  ( u1 A )\n  ( PIN IO )\n  + USE POWER"), std::string::npos);
+  EXPECT_NE(text.find("- shared\n  ( PIN IO )\n  ( u1 A )\n  + USE SIGNAL"), std::string::npos);
   const auto output = writeInput(text, "eccdb_shared_regular_special_output.def");
   DesignStore second{tech, library.libraryRegistry()};
   DefDesignImporter(second).import(output);

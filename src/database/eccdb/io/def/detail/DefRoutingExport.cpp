@@ -315,6 +315,16 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
         output << "\n  ( * " << selector.term_name << " )";
       }
     }
+    // Placement GR consumes regular net endpoints in DEF order. Keep the
+    // port-first convention without changing storage or special net order.
+    const auto write_ports = [&] {
+      for (const auto pin_id : io_pins) {
+        output << "\n  ( PIN " << netlist.blockTerm(pin_id).name << " )";
+      }
+    };
+    if (!special) {
+      write_ports();
+    }
     for (std::size_t index = first_instance_pin; index < instance_pins.size(); ++index) {
       const auto pin_id = instance_pins[index];
       const auto& pin = netlist.instanceTerm(pin_id);
@@ -322,8 +332,8 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
       const auto& term = library.get<const LibraryMasterTerm>(pin.master_term.entity());
       output << "\n  ( " << instance.name << ' ' << term.name << " )";
     }
-    for (const auto pin_id : io_pins) {
-      output << "\n  ( PIN " << netlist.blockTerm(pin_id).name << " )";
+    if (special) {
+      write_ports();
     }
     if (const auto use = signalUseName(net.use); !use.empty()) {
       output << "\n  + USE " << use;
