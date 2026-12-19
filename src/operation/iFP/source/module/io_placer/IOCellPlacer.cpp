@@ -237,6 +237,41 @@ std::optional<EmbeddedPort> buildEmbeddedPort(const PlanarRect& pad_rect, const 
 
 }  // namespace
 
+std::optional<IOPort> IOCellPlacer::supplyPadPort(const Database& database, const Instance& pad, const std::vector<InstancePinShape>& shapes)
+{
+  const auto& layers = database.get_routing_layer_name_to_idx_map();
+  std::optional<IOPort> result;
+  std::tuple<bool, int32_t, int64_t> best{};
+  for (const auto& shape : shapes) {
+    if (shape.get_pin_name() != pad.get_io_cell_pin_name()) {
+      continue;
+    }
+    const auto iter = layers.find(shape.get_layer_name());
+    if (iter == layers.end()) {
+      continue;
+    }
+    const auto& layer = database.get_routing_layer_list().at(iter->second);
+    const auto rect = placeRect(pad, {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()});
+    const auto candidate = buildEmbeddedPort(rect, layer, database.get_manufacture_grid());
+    if (!candidate) {
+      continue;
+    }
+    // Prefer external pad access over core-facing rails, then the highest layer and largest opening.
+    const auto area = (int64_t{rect.get_ur_x()} - rect.get_ll_x()) * (int64_t{rect.get_ur_y()} - rect.get_ll_y());
+    const auto rank = std::tuple{!shape.is_core_port(), layer.get_order(), area};
+    if (!result || rank > best) {
+      best = rank;
+      auto& port = result.emplace();
+      port.set_layer_name(shape.get_layer_name());
+      port.set_coord(candidate->x, candidate->y);
+      port.set_placed(true);
+      const auto& box = candidate->rect;
+      port.set_rect(box.get_ll_x(), box.get_ll_y(), box.get_ur_x(), box.get_ur_y());
+    }
+  }
+  return result;
+}
+
 bool IOCellPlacer::isPowerMaster(const IOCellDefinition& definition, const std::string& master)
 {
   for (const IOCellPowerMember& member : definition.power_members) {

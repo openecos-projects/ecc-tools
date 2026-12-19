@@ -1203,6 +1203,138 @@ TEST_F(IfpNativeAdapterTest, DesignSourceDispatchesOnDestroyAndDetachReleasesIt)
   EXPECT_TRUE(aborted_source.expired());
 }
 
+class IfpSupplyPadTest : public IfpNativeAdapterTest
+{
+ protected:
+  void bindPads()
+  {
+    const auto pad = library.cellMasterStorage().createCellMaster(
+        {.name = "POWER_PAD", .type = eccdb::LibraryCellMasterType::kPadPower, .width = 40, .height = 40});
+    const auto pin = library.masterTermStorage().createMasterTerm(
+        pad, {.name = "VDD", .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kPower});
+    const auto layer = eccdb::TechLayerId{routing_layer.entity()};
+    static_cast<void>(library.masterPortStorage().createMasterPort(
+        pin, {.port_class = eccdb::LibraryMasterPortClass::kCore, .layer_clauses = {{.layer = layer, .geometry = {.rects = {{0, 0, 40, 40}}}}}}));
+    static_cast<void>(library.masterPortStorage().createMasterPort(
+        pin, {.layer_clauses = {{.layer = layer, .geometry = {.rects = {{0, 0, 20, 20}}}}}}));
+    eccdb::InstanceService instances{context};
+    for (const auto* name : {"PAD_B", "PAD_A", "OTHER"}) {
+      static_cast<void>(instances.create({.name = name, .master = pad, .origin = {10, 20},
+                                          .orientation = eccdb::DesignOrientation::kE, .placement_status = eccdb::DesignPlacementStatus::kFixed}));
+    }
+    FPDM.getConfig().io_placer_mode = ifp::IOPlacerMode::kIOCell;
+    FPI.wrapDatabase();
+    for (auto& cell : FPDM.getDatabase().get_instance_list()) {
+      if (cell.get_name() == "PAD_A" || cell.get_name() == "PAD_B") {
+        cell.set_io_cell_net_name("VDD");
+        cell.set_io_cell_pin_name("VDD");
+        if (cell.get_name() == "PAD_B") {
+          cell.set_coord(50, 20);
+        }
+      }
+    }
+  }
+};
+
+TEST_F(IfpSupplyPadTest, RejectsSignalCollisionBeforeWritingPhysicalChanges)
+{
+  eccdb::ConnectivityService connectivity{context};
+  auto& netlist = design.netlistStorage();
+  ASSERT_TRUE(connectivity.deleteBlockTerm(netlist.findBlockTerm("VDD")));
+  const auto signal = connectivity.createNet({.name = "DATA"}, false);
+  const auto term = connectivity.createBlockTerm(
+      {.name = "VDD", .direction = eccdb::DesignBlockTermDirection::kInput, .use = eccdb::DesignSignalUse::kSignal});
+  connectivity.connect(term, signal);
+  bindPads();
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+  EXPECT_EQ(netlist.blockTerm(term).net, signal);
+  EXPECT_FALSE(netlist.blockTerm(term).special_net);
+  EXPECT_TRUE(netlist.blockTerm(term).pins.empty());
+  EXPECT_EQ(netlist.instance(netlist.findInstance("PAD_B")).origin.x, 10);
+}
+
+TEST_F(IfpSupplyPadTest, RejectsConflictingSupplyBindingsBeforeWritingPorts)
+{
+  bindPads();
+  auto& nets = FPDM.getDatabase().get_pg_net_list();
+  nets.front().set_type(ifp::PGNetType::kGround);
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+  nets.front().set_type(ifp::PGNetType::kPower);
+  auto& other = nets.emplace_back();
+  other.set_name("VDDIO");
+  other.set_type(ifp::PGNetType::kPower);
+  other.add_io_pin("VDD", ifp::IOPinDirection::kInOut);
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+  const auto& netlist = design.netlistStorage();
+  EXPECT_FALSE(netlist.findSpecialNet("VDDIO"));
+  EXPECT_TRUE(netlist.blockTerm(netlist.findBlockTerm("VDD")).pins.empty());
+}
+
+TEST_F(IfpSupplyPadTest, CreatesMissingSpecialInoutForIoCellModeOnly)
+{
+  eccdb::ConnectivityService connectivity{context};
+  const auto& netlist = design.netlistStorage();
+  ASSERT_TRUE(connectivity.deleteBlockTerm(netlist.findBlockTerm("VDD")));
+  bindPads();
+  FPDM.getConfig().io_placer_mode = ifp::IOPlacerMode::kIOPin;
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_FALSE(netlist.findBlockTerm("VDD"));
+
+  FPDM.getConfig().io_placer_mode = ifp::IOPlacerMode::kIOCell;
+  ASSERT_NO_THROW(FPI.output());
+  const auto term = netlist.findBlockTerm("VDD");
+  ASSERT_TRUE(term);
+  const auto& supply = netlist.blockTerm(term);
+  EXPECT_EQ(supply.special_net, vdd);
+  EXPECT_EQ(supply.direction, eccdb::DesignBlockTermDirection::kInOut);
+  EXPECT_EQ(supply.use, eccdb::DesignSignalUse::kPower);
+  EXPECT_NE(supply.flags & eccdb::DesignBlockTermFlag::kSpecial, 0u);
+  EXPECT_EQ(supply.pins.size(), 2u);
+}
+
+TEST_F(IfpSupplyPadTest, PreservesExistingSupplyIdentityAndMarksSpecialEvenWithASameNameRegularNet)
+{
+  eccdb::ConnectivityService connectivity{context};
+  const auto regular = connectivity.createNet({.name = "VDD", .use = eccdb::DesignSignalUse::kPower}, false);
+  const auto& netlist = design.netlistStorage();
+  const auto term = netlist.findBlockTerm("VDD");
+  connectivity.connect(term, regular);
+  bindPads();
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_EQ(netlist.findBlockTerm("VDD"), term);
+  EXPECT_EQ(netlist.blockTerm(term).net, regular);
+  EXPECT_EQ(netlist.blockTerm(term).special_net, vdd);
+  EXPECT_NE(netlist.blockTerm(term).flags & eccdb::DesignBlockTermFlag::kSpecial, 0u);
+  const auto def = eccdb::DefDesignExporter{design}.exportText();
+  EXPECT_NE(def.find("+ NET VDD\n  + SPECIAL"), std::string::npos);
+}
+
+TEST_F(IfpSupplyPadTest, PublishesPhysicalSupplyPortsOnlyForBoundIoPads)
+{
+  bindPads();
+  const auto layer = eccdb::TechLayerId{routing_layer.entity()};
+  const auto& netlist = design.netlistStorage();
+  const auto term = netlist.findBlockTerm("VDD");
+  const eccdb::PhysicalDesignService physical{context};
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_NO_THROW(FPI.output());
+    EXPECT_EQ(netlist.blockTerm(term).special_net, vdd);
+    const auto pins = physical.blockPins(term);
+    ASSERT_EQ(pins.size(), 2u);
+    for (int i = 0; i < 2; ++i) {
+      const auto& port = physical.blockPin(pins[i]);
+      EXPECT_EQ(port.origin.x, 20 + i * 40);
+      EXPECT_EQ(port.origin.y, 50);
+      EXPECT_EQ(port.placement_status, eccdb::DesignPlacementStatus::kFixed);
+      EXPECT_NE(port.flags & eccdb::DesignBlockPinFlag::kExplicit, 0u);
+      ASSERT_EQ(port.rectangles.size(), 1u);
+      EXPECT_EQ(port.rectangles.front().layer, layer);
+      EXPECT_EQ(port.rectangles.front().rectangle.ll_x, -5);
+      EXPECT_EQ(port.rectangles.front().rectangle.ur_y, 5);
+    }
+  }
+}
+
 TEST_F(IfpNativeAdapterTest, PowerPinNamesAreUniqueAndWritebackConnectsNewOccurrences)
 {
   eccdb::InstanceService instances{context};

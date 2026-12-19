@@ -19,13 +19,16 @@
 #include "FPHeader.hpp"
 #include "IOEdgeType.hpp"
 #include "Instance.hpp"
+#include "IOPort.hpp"
 #include "PlacementOrientation.hpp"
 
 #include <array>
+#include <optional>
 
 namespace ifp {
 
 class Config;
+class Database;
 
 struct IOSideCapacity
 {
@@ -57,6 +60,7 @@ class IOCellPlacer
   explicit IOCellPlacer(const Config& config) : _config(config) {}
   bool place();
   IOCapacityReport checkCapacity();
+  static std::optional<IOPort> supplyPadPort(const Database& database, const Instance& pad, const std::vector<InstancePinShape>& shapes);
 
  private:
   const Config& _config;

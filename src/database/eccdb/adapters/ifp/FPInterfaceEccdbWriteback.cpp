@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "DataManager.hpp"
+#include "IOCellPlacer.hpp"
+#include "Logger.hpp"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "design/floorplan/model/FloorplanComponents.h"
@@ -452,11 +454,94 @@ void writeMacroBlockages(eccdb::DatabaseContext& context, const Database& databa
   }
 }
 
-void writePgNets(eccdb::DatabaseContext& context, Database& database)
+using SupplyPorts = std::map<std::string, std::vector<eccdb::DesignBlockPin>>;
+
+eccdb::DesignBlockPin supplyBlockPin(const eccdb::PhysicalDesignService& physical, const IOPort& port)
+{
+  const auto layer = requireRoutingLayer(physical, port.get_layer_name());
+  const auto x = port.get_x();
+  const auto y = port.get_y();
+  const eccdb::Rect box{port.get_ll_x() - x, port.get_ll_y() - y, port.get_ur_x() - x, port.get_ur_y() - y};
+  return {.flags = eccdb::DesignBlockPinFlag::kExplicit | eccdb::DesignBlockPinFlag::kHasPlacement,
+          .placement_status = eccdb::DesignPlacementStatus::kFixed,
+          .origin = {x, y},
+          .orientation = eccdb::DesignOrientation::kN,
+          .rectangles = {{.layer = eccdb::TechLayerId{layer.entity()}, .rectangle = box}}};
+}
+
+SupplyPorts planSupplyPorts(const eccdb::PhysicalDesignService& physical, const Database& database)
+{
+  if (FPDM.getConfig().io_placer_mode != IOPlacerMode::kIOCell || database.get_pg_net_list().empty()) {
+    return {};
+  }
+  // Only power pads bound by IOCellPlacer provide external access. Matching a
+  // wildcard supply on a signal pad or a ring filler is insufficient.
+  std::map<std::string, std::map<std::string, const Instance*>> pads;
+  for (const auto& pad : database.get_instance_list()) {
+    if (!pad.get_io_cell_net_name().empty() && !pad.get_io_cell_pin_name().empty() && pad.get_placed()
+        && !pad.is_delete_instance() && !pad.get_macro()) {
+      pads[pad.get_io_cell_net_name()].emplace(pad.get_name(), &pad);
+    }
+  }
+  SupplyPorts result;
+  const auto& netlist = physical.design().netlistStorage();
+  for (const auto& net : database.get_pg_net_list()) {
+    const auto& name = net.get_name();
+    const auto group = pads.find(name);
+    if (group == pads.end()) {
+      continue;
+    }
+    std::vector<eccdb::DesignBlockPin> ports;
+    for (const auto& [instance, pad] : group->second) {
+      const auto& master = database.get_cell_master_map().at(pad->get_master_name());
+      if (!master.get_pad() || master.get_pad_filler() || master.get_corner() || master.get_spacer()) {
+        continue;
+      }
+      const auto& pin = pad->get_io_cell_pin_name();
+      const auto type = master.get_pg_pin_types().find(pin);
+      if (type != master.get_pg_pin_types().end() && type->second != net.get_type()) {
+        throw std::invalid_argument("iFP supply type disagrees with pad terminal: " + instance + "/" + pin);
+      }
+      if (const auto port = IOCellPlacer::supplyPadPort(database, *pad, master.get_pg_pin_shapes())) {
+        ports.push_back(supplyBlockPin(physical, *port));
+      } else {
+        FPLOG.warn(Loc::current(), "No routing access rectangle for PG pin '", name, "' on PAD '", instance, "/", pin, "'.");
+      }
+    }
+    if (ports.empty()) {
+      continue;
+    }
+    const auto use = toSignalUse(net.get_type());
+    const auto special = netlist.findSpecialNet(name);
+    if (use == eccdb::DesignSignalUse::kNone || (special && netlist.net(special).use != use)) {
+      throw std::invalid_argument("iFP supply net type mismatch: " + name);
+    }
+    if (const auto id = netlist.findBlockTerm(name)) {
+      const auto& term = netlist.blockTerm(id);
+      if (term.use != use || (term.special_net && term.special_net != special)
+          || (term.net && (netlist.net(term.net).name != name || netlist.net(term.net).use != use))) {
+        throw std::invalid_argument("iFP supply port conflicts with an existing terminal: " + name);
+      }
+    }
+    if (!result.emplace(name, std::move(ports)).second) {
+      throw std::invalid_argument("Duplicate iFP supply port: " + name);
+    }
+  }
+  for (const auto& net : database.get_pg_net_list()) {
+    for (const auto& [pin, direction] : net.get_io_pin_name_to_direction_map()) {
+      if (pin != net.get_name() && result.contains(pin)) {
+        throw std::invalid_argument("iFP supply port belongs to another PG net: " + pin);
+      }
+    }
+  }
+  return result;
+}
+
+void writePgNets(eccdb::DatabaseContext& context, Database& database, const SupplyPorts& supply_ports)
 {
   const eccdb::PhysicalDesignService physical{context};
   eccdb::ConnectivityService connectivity{context};
-  const auto& netlist = context.design().netlistStorage();
+  auto& netlist = context.design().netlistStorage();
   struct PgBinding
   {
     eccdb::DesignNetId net;
@@ -487,8 +572,29 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
   std::size_t index = 0;
   for (const auto& pg_net : database.get_pg_net_list()) {
     const auto& [id, wildcard_names] = bindings[index++];
+    const auto& name = pg_net.get_name();
+    const auto plan = supply_ports.find(name);
+    if (plan != supply_ports.end()) {
+      auto term = netlist.findBlockTerm(name);
+      if (!term) {
+        term = connectivity.createBlockTerm({.name = name,
+                                             .direction = eccdb::DesignBlockTermDirection::kInOut,
+                                             .use = toSignalUse(pg_net.get_type()),
+                                             .flags = eccdb::DesignBlockTermFlag::kSpecial});
+      } else if (!(netlist.blockTerm(term).flags & eccdb::DesignBlockTermFlag::kSpecial)) {
+        // DEF needs + SPECIAL to resolve a same-name regular and special pair on import.
+        auto supply = netlist.blockTerm(term);
+        supply.flags |= eccdb::DesignBlockTermFlag::kSpecial;
+        netlist.updateBlockTerm(term, std::move(supply));
+      }
+      connectivity.connect(term, id);
+      static_cast<void>(eccdb::FloorplanService{context}.replaceAllBlockPinPorts(term, plan->second));
+    }
     for (const auto& [pin_name, direction] : pg_net.get_io_pin_name_to_direction_map()) {
-      auto term = physical.design().netlistStorage().findBlockTerm(pin_name);
+      if (plan != supply_ports.end() && pin_name == name) {
+        continue;
+      }
+      auto term = netlist.findBlockTerm(pin_name);
       if (!term) {
         term = connectivity.createBlockTerm(eccdb::DesignBlockTerm{.name = pin_name, .direction = toIoDirection(direction),
                                                                       .use = toSignalUse(pg_net.get_type())});
@@ -545,6 +651,7 @@ void EccdbFpSource::output(Database& database)
     writeInstances(context, database);
     return;
   }
+  const auto supply_ports = planSupplyPorts(physical, database);
   if (database.is_die_updated()) {
     floorplan.setDieArea({.boundary = rectangleBoundary(database.get_die())});
     database.set_die_updated(false);
@@ -613,7 +720,7 @@ void EccdbFpSource::output(Database& database)
   writeInstances(context, database);
   writeMacroBlockages(context, database);
   writeIoPins(context, database);
-  writePgNets(context, database);
+  writePgNets(context, database, supply_ports);
   eccdb_detail::writePgSegments(context, database, *_interface);
 }
 
