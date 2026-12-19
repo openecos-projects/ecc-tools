@@ -16,7 +16,9 @@
 // ***************************************************************************************
 #include <tcl_util.h>
 
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -26,13 +28,24 @@
 namespace python_interface {
 
 namespace {
+constexpr auto kSmallNetLimitError = "-small_net_limit_ps must be a finite nonnegative number";
+
+double checkedSmallNetLimit(double value)
+{
+  if (!std::isfinite(value) || value < 0.)
+    throw std::invalid_argument(kSmallNetLimitError);
+  return value == 0. ? 0. : value;
+}
+
 double parseSmallNetLimit(const std::string& text)
 {
-  std::size_t consumed = 0;
-  const double value = std::stod(text, &consumed);
-  if (consumed != text.size() || !std::isfinite(value) || value < 0.)
-    throw std::invalid_argument("-small_net_limit_ps must be finite and nonnegative");
-  return value;
+  const char* begin = text.c_str();
+  char* end = nullptr;
+  errno = 0;
+  const double value = std::strtod(begin, &end);
+  if (end == begin || end != begin + text.size() || (errno == ERANGE && value == 0.))
+    throw std::invalid_argument(kSmallNetLimitError);
+  return checkedSmallNetLimit(value);
 }
 
 bool parseOutputSdf(const std::string& value)
@@ -95,11 +108,19 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
     }
   }
   value = ecc::getJsonData(json, {"STA", "-timing_corner"});
-  const auto small_net_limit = ecc::getJsonData(json, {"STA", "-small_net_limit_ps"});
-  if (!small_net_limit.empty())
-    config_map["-small_net_limit_ps"] = parseSmallNetLimit(small_net_limit);
   if (!value.empty()) {
     config_map.insert(std::make_pair("-timing_corner", value));
+  }
+  const auto small_net_limit = ecc::getJsonData(json, {"STA", "-small_net_limit_ps"});
+  if (small_net_limit.is_number()) {
+    config_map["-small_net_limit_ps"] = checkedSmallNetLimit(small_net_limit.get<double>());
+  } else if (small_net_limit.is_string()) {
+    const auto& text = small_net_limit.get_ref<const std::string&>();
+    if (!text.empty()) {
+      config_map["-small_net_limit_ps"] = parseSmallNetLimit(text);
+    }
+  } else {
+    throw std::invalid_argument(kSmallNetLimitError);
   }
   value = ecc::getJsonData(json, {"STA", "-max_paths"});
   if (!value.empty()) {
