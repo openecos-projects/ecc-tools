@@ -71,12 +71,19 @@ std::map<std::string, std::string> renameSharedOutputNets(const Netlist& view)
 {
   const auto& store = view.design().netlistStorage();
   ConnectivityService connectivity(view.db->context());
+  // DEF defaults an omitted USE to SIGNAL, but the importer preserves the
+  // omission as kNone so round trips do not add attributes to the source.
+  const auto signal_use = [](DesignSignalUse use) { return use == DesignSignalUse::kSignal || use == DesignSignalUse::kNone; };
   const auto signal = [&](DesignNetId net) {
-    return net && !store.isSpecialNet(net) && store.net(net).use == DesignSignalUse::kSignal;
+    if (!net || store.isSpecialNet(net))
+      return false;
+    const auto& wire = store.net(net);
+    return !(wire.flags & DesignNetFlag::kMustJoin) && signal_use(wire.use);
   };
   const auto output = [&](DesignBlockTermId id) {
     const auto& port = store.blockTerm(id);
-    return port.direction == DesignBlockTermDirection::kOutput && port.use == DesignSignalUse::kSignal;
+    return port.direction == DesignBlockTermDirection::kOutput && signal_use(port.use) && !port.special_net
+           && !(port.flags & DesignBlockTermFlag::kSpecial);
   };
 
   std::map<std::string, std::string> renamed;
