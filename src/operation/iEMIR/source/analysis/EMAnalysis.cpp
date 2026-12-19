@@ -2,18 +2,14 @@
 #include "Analysis.hpp"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace iemir {
 namespace {
 
-EMRuleMatch classifyMatch(const std::string& queried, const std::string& declared)
-{
-  return queried == declared ? EMRuleMatch::kExact : EMRuleMatch::kCaseFolded;
-}
-
-EdgeEMEvaluation evaluateEdge(const Design& design, const Technology& technology, const NetGrid& net_grid,
-                              const NetIRSolution& ir_sol, const GridEdge& edge, double threshold_percent)
+EdgeEMEvaluation evaluateEdge(const Design& design, const Technology& technology, const NetIRSolution& ir_sol,
+                              const GridEdge& edge, double threshold_percent)
 {
   EdgeEMEvaluation eval;
   const std::size_t node_count = ir_sol.node_voltages_v.size();
@@ -58,7 +54,6 @@ EdgeEMEvaluation evaluateEdge(const Design& design, const Technology& technology
       eval.status = EMEvalStatus::kNoRule;
       return eval;
     }
-    eval.match = classifyMatch(edge.wire.layer_name, rule->name);
     eval.rule_name = rule->name;
     eval.effective_width_um = design.dbuToMicron(edge.wire.width) * technology.halfNodeScaleFactor() - rule->em_adjust_um;
     if (design.micron_dbu <= 0 || edge.wire.width <= 0 || !std::isfinite(eval.effective_width_um) || eval.effective_width_um <= 0.0) {
@@ -72,7 +67,6 @@ EdgeEMEvaluation evaluateEdge(const Design& design, const Technology& technology
       eval.status = EMEvalStatus::kNoRule;
       return eval;
     }
-    eval.match = classifyMatch(edge.via.cut_layer_name, rule->name);
     eval.rule_name = rule->name;
     if (edge.via.cut_count <= 0) {
       eval.status = EMEvalStatus::kInvalidGeometry;
@@ -120,7 +114,7 @@ EMResult evaluateEM(const Design& design, const PowerGrid& grid, const Technolog
     net_em.edges.reserve(net_grid.edges.size());
 
     for (const auto& edge : net_grid.edges) {
-      EdgeEMEvaluation eval = evaluateEdge(design, technology, net_grid, ir_sol, edge, threshold_percent);
+      EdgeEMEvaluation eval = evaluateEdge(design, technology, ir_sol, edge, threshold_percent);
       if (!edge.em_checkable) {
         ++result.summary.excluded;
       } else {

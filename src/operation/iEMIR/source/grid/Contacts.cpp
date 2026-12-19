@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include "GridBuilder.hpp"
+#include "GridBuilderInternal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -53,9 +53,16 @@ struct ViaPointHash
 struct ViaLandingRef
 {
   std::size_t via_idx = 0;
-  int32_t layer_id = -1;
+  bool is_top = false;
   const char* kind = nullptr;
 };
+
+int64_t squaredDistance64(Point a, Point b)
+{
+  const int64_t dx = static_cast<int64_t>(a.x) - static_cast<int64_t>(b.x);
+  const int64_t dy = static_cast<int64_t>(a.y) - static_cast<int64_t>(b.y);
+  return dx * dx + dy * dy;
+}
 
 }  // namespace
 
@@ -63,23 +70,61 @@ void attachViaNodes(const PhysicalNet& phys_net, const WireSpatialIndex& index, 
                     NetBuildScratch& scratch)
 {
   std::vector<std::size_t> candidates;
-  for (const auto& via : phys_net.vias) {
-    const std::size_t bottom_id = getOrCreateNode(net_grid, scratch, via.bottom_layer_id, via.location, false);
-    const std::size_t top_id = getOrCreateNode(net_grid, scratch, via.top_layer_id, via.location, false);
+  struct Touch
+  {
+    std::size_t seg_idx = 0;
+    Point projected;
+    int64_t dist_sq = 0;
+  };
+  std::vector<Touch> touches;
 
-    index.queryPoint(via.bottom_layer_id, via.location, candidates);
+  auto attachSide = [&](int32_t layer_id, Point via_loc) -> std::size_t {
+    index.queryPoint(layer_id, via_loc, candidates);
+    touches.clear();
     for (std::size_t seg_idx : candidates) {
-      if (isPointOnWireSegment(phys_net.wires[seg_idx], via.location)) {
-        appendSegmentNode(scratch, seg_idx, bottom_id);
+      const auto& seg = phys_net.wires[seg_idx];
+      if (!isPointOnWireSegment(seg, via_loc)) {
+        continue;
       }
+      const Point proj = projectOntoWireCenterline(seg, via_loc);
+      touches.push_back(Touch{seg_idx, proj, squaredDistance64(via_loc, proj)});
+    }
+    if (touches.empty()) {
+      return getOrCreateNode(net_grid, scratch, layer_id, via_loc, false);
     }
 
-    index.queryPoint(via.top_layer_id, via.location, candidates);
-    for (std::size_t seg_idx : candidates) {
-      if (isPointOnWireSegment(phys_net.wires[seg_idx], via.location)) {
-        appendSegmentNode(scratch, seg_idx, top_id);
+    // Project via terminal onto nearest wire centerline so off-center vias
+    // preserve exact longitudinal wire resistance.
+    const Touch* best = &touches.front();
+    for (std::size_t k = 1; k < touches.size(); ++k) {
+      if (touches[k].dist_sq < best->dist_sq) {
+        best = &touches[k];
       }
     }
+    const std::size_t via_node = getOrCreateNode(net_grid, scratch, layer_id, best->projected, false);
+    for (const auto& touch : touches) {
+      if (touch.projected == best->projected) {
+        appendSegmentNode(scratch, touch.seg_idx, via_node);
+      } else {
+        const std::size_t other_node = getOrCreateNode(net_grid, scratch, layer_id, touch.projected, false);
+        appendSegmentNode(scratch, touch.seg_idx, other_node);
+        const auto& seg = phys_net.wires[touch.seg_idx];
+        scratch.transverse_bridges.push_back(TransverseBridge{
+            via_node,
+            other_node,
+            layer_id,
+            seg.layer_name,
+            seg.width,
+        });
+      }
+    }
+    return via_node;
+  };
+
+  for (std::size_t via_idx = 0; via_idx < phys_net.vias.size(); ++via_idx) {
+    const auto& via = phys_net.vias[via_idx];
+    scratch.via_bottom_nodes[via_idx] = attachSide(via.bottom_layer_id, via.location);
+    scratch.via_top_nodes[via_idx] = attachSide(via.top_layer_id, via.location);
   }
 }
 
@@ -103,9 +148,9 @@ void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex
   for (std::size_t via_idx = 0; via_idx < phys_net.vias.size(); ++via_idx) {
     const auto& via = phys_net.vias[via_idx];
     via_landings[ViaPointKey{via.bottom_layer_name, via.location.x, via.location.y}].push_back(
-        ViaLandingRef{via_idx, via.bottom_layer_id, "via_bottom"});
+        ViaLandingRef{via_idx, false, "via_bottom"});
     via_landings[ViaPointKey{via.top_layer_name, via.location.x, via.location.y}].push_back(
-        ViaLandingRef{via_idx, via.top_layer_id, "via_top"});
+        ViaLandingRef{via_idx, true, "via_top"});
   }
 
   std::vector<std::size_t> wire_indices;
@@ -114,9 +159,10 @@ void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex
       continue;
     }
     bool connected = false;
-    auto markSource = [&](int32_t layer_id, Point snapped, const char* kind, std::size_t element_index) {
-      const std::size_t node_id = getOrCreateNode(net_grid, scratch, layer_id, snapped, true);
+    auto recordSourceNode = [&](std::size_t node_id, const char* kind, std::size_t element_index) {
+      net_grid.nodes[node_id].is_source = true;
       markSourceNodeId(net_grid, scratch, node_id);
+      const Point snapped = net_grid.nodes[node_id].location;
       const double displacement = std::hypot(static_cast<double>(snapped.x) - source.location.x,
                                              static_cast<double>(snapped.y) - source.location.y);
       records.push_back(SourceContactRecord{
@@ -137,7 +183,8 @@ void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex
     if (const auto found = via_landings.find(ViaPointKey{source.layer_name, source.location.x, source.location.y});
         found != via_landings.end()) {
       for (const auto& ref : found->second) {
-        markSource(ref.layer_id, source.location, ref.kind, ref.via_idx);
+        const std::size_t node_id = ref.is_top ? scratch.via_top_nodes[ref.via_idx] : scratch.via_bottom_nodes[ref.via_idx];
+        recordSourceNode(node_id, ref.kind, ref.via_idx);
       }
     }
 
@@ -169,7 +216,8 @@ void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex
         continue;
       }
       const auto& seg = phys_net.wires[candidate.segment_idx];
-      const std::size_t node_id = markSource(seg.layer_id, candidate.snapped, "wire", candidate.segment_idx);
+      const std::size_t node_id = getOrCreateNode(net_grid, scratch, seg.layer_id, candidate.snapped, true);
+      recordSourceNode(node_id, "wire", candidate.segment_idx);
       appendSegmentNode(scratch, candidate.segment_idx, node_id);
     }
 
@@ -213,7 +261,7 @@ void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& wire_in
       const auto& seg = phys_net.wires[seg_idx];
       Point contact;
       if (pinWireConnectionPoint(seg, pin, contact)) {
-        const std::size_t node_id = getOrCreateNode(net_grid, scratch, pin.layer_id, contact, pin.is_source);
+        const std::size_t node_id = getOrCreateNode(net_grid, scratch, pin.layer_id, contact, false);
         appendSegmentNode(scratch, seg_idx, node_id);
         pin_nodes.insert(node_id);
       }
@@ -228,18 +276,13 @@ void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& wire_in
       for (std::size_t via_idx : candidates) {
         const auto& via = phys_net.vias[via_idx];
         if (pinViaLandingOverlaps(via, pin.layer_id, pin)) {
-          const std::size_t node_id = getOrCreateNode(net_grid, scratch, pin.layer_id, via.location, pin.is_source);
+          const std::size_t node_id = (via.top_layer_id == pin.layer_id) ? scratch.via_top_nodes[via_idx]
+                                                                         : scratch.via_bottom_nodes[via_idx];
           pin_nodes.insert(node_id);
         }
       }
     }
     if (pin_nodes.empty()) {
-      continue;
-    }
-    if (pin.is_source) {
-      for (std::size_t node_id : pin_nodes) {
-        markSourceNodeId(net_grid, scratch, node_id);
-      }
       continue;
     }
     auto& inst_list = net_grid.instance_nodes[pin.instance_id];

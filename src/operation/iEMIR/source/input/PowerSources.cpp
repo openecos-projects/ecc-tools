@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "PowerSources.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <limits>
@@ -60,11 +58,6 @@ std::vector<PowerSource> readPlocFiles(const std::vector<std::filesystem::path>&
   std::set<std::string> names;
 
   for (const auto& path : paths) {
-    std::string suffix = path.extension().string();
-    std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (suffix == ".pad" || suffix == ".pcell") {
-      throw std::runtime_error(path.string() + ": local pad definitions are unsupported; provide pre-generated PLOC with absolute coordinates");
-    }
     std::ifstream input(path);
     if (!input) {
       throw std::runtime_error("Cannot read supply contacts: " + path.string());
@@ -90,7 +83,7 @@ std::vector<PowerSource> readPlocFiles(const std::vector<std::filesystem::path>&
         continue;
       }
       if (fields[0][0] == '*') {
-        throw std::runtime_error(context + ": unsupported source section; provide pre-generated PLOC with absolute coordinates");
+        throw std::runtime_error(context + ": unsupported source section: " + fields[0]);
       }
       PowerSource source = parsePlocRecord(fields, micron_dbu, context);
       if (!names.insert(source.name).second) {

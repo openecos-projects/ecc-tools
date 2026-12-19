@@ -15,6 +15,9 @@ WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid
     throw std::runtime_error("IR analysis requires at least one selected power or ground graph");
   }
 
+  // Precompute immutable design/grid pin mappings once across all power windows.
+  const SupplyLookup supply_lookup = buildSupplyLookup(design, grid);
+
   WindowAnalysisResult result;
   SupplyConsistencyTracker tracker;
   std::optional<Snapshot> worst;
@@ -27,7 +30,7 @@ WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid
 
     Snapshot snapshot;
     try {
-      snapshot = solveIRSnapshot(design, grid, prepared, loads, allow_unmapped_pg_pins);
+      snapshot = solveIRSnapshot(design, grid, prepared, loads, allow_unmapped_pg_pins, &supply_lookup);
     } catch (const std::exception& error) {
       if (window.mode == ecc::PowerMode::kWindowed) {
         throw std::runtime_error("IR window " + std::to_string(window.index) + ": " + error.what());

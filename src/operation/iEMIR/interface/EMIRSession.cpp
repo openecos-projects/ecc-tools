@@ -13,7 +13,6 @@
 #include "Analysis.hpp"
 #include "Design.hpp"
 #include "GridBuilder.hpp"
-#include "IRLinearSolver.hpp"
 #include "IdbAdapter.hpp"
 #include "InstancePowerReader.hpp"
 #include "PowerSources.hpp"
@@ -77,6 +76,9 @@ void validateConfig(Config& config)
   if (config.technology_file.empty()) {
     throw std::invalid_argument("technology_file_path is required for internal power-grid resistance extraction!");
   }
+  if (config.ploc_files.empty()) {
+    throw std::invalid_argument("ploc_files is required and must contain at least one supply input file");
+  }
   if (!std::isfinite(config.temperature_c)) {
     throw std::invalid_argument("temperature_c must be finite");
   }
@@ -86,44 +88,24 @@ void validateConfig(Config& config)
   if (config.thread_number < 1) {
     throw std::invalid_argument("thread_number must be >= 1");
   }
-  for (const auto& [power_pin, ground_pin] : config.supply_ground_pins) {
-    if (power_pin.empty() || ground_pin.empty() || power_pin == ground_pin) {
-      throw std::invalid_argument("supply_ground_pins requires distinct, nonempty power/ground pin names");
-    }
-  }
-
-  IRSolverOptions solver_options;
-  solver_options.method = config.solver.method;
-  solver_options.relative_tolerance = config.solver.relative_tolerance;
-  solver_options.max_iterations = config.solver.max_iterations;
-  IRLinearSolver::validateOptions(solver_options);
-  if (solver_options.relative_tolerance > 1.e-8) {
-    throw std::invalid_argument("ir_solver_tolerance must be <= 1e-8 to preserve IR residual/current-balance checks");
-  }
+  validateSupplyGroundPins(config.supply_ground_pins);
+  validateIRSolverConfig(config.solver);
 
   const auto output_dir = normalizeOutputDirectory(config.output_directory);
   validateInputPathOutsideOutput(config.power, output_dir);
   validateInputPathOutsideOutput(config.technology_file, output_dir);
-
-  if (const auto* ploc = std::get_if<PlocFiles>(&config.sources)) {
-    if (ploc->paths.empty()) {
-      throw std::invalid_argument("No supply inputs: provide -ploc_files or explicitly enable -add_ploc_from_top_def 1");
+  for (const auto& path : config.ploc_files) {
+    if (path.empty()) {
+      throw std::invalid_argument("empty supply input path");
     }
-    for (const auto& path : ploc->paths) {
-      if (path.empty()) {
-        throw std::invalid_argument("empty supply input path");
-      }
-      validateInputPathOutsideOutput(path, output_dir);
-    }
+    validateInputPathOutsideOutput(path, output_dir);
   }
 
   config.output_directory = output_dir;
   config.power = std::filesystem::absolute(config.power);
   config.technology_file = std::filesystem::absolute(config.technology_file);
-  if (auto* ploc = std::get_if<PlocFiles>(&config.sources)) {
-    for (auto& path : ploc->paths) {
-      path = std::filesystem::absolute(path);
-    }
+  for (auto& path : config.ploc_files) {
+    path = std::filesystem::absolute(path);
   }
 }
 
@@ -163,15 +145,10 @@ Session::Session(Config config)
 {
   validateConfig(config);
   auto windows = InstancePowerReader::readWindowIndex(config.power.string());
-  const bool use_top_def_sources = std::holds_alternative<TopDefSources>(config.sources);
-  Design design = extractDesignFromIdb(use_top_def_sources);
+  Design design = extractDesignFromIdb();
   Technology technology = Technology::parseFile(config.technology_file);
-
-  std::vector<PowerSource> sources;
-  if (const auto* ploc = std::get_if<PlocFiles>(&config.sources)) {
-    sources = readPlocFiles(ploc->paths, design.micron_dbu);
-    validatePowerSources(sources, design);
-  }
+  std::vector<PowerSource> sources = readPlocFiles(config.ploc_files, design.micron_dbu);
+  validatePowerSources(sources, design);
 
   _impl = std::make_unique<Impl>(std::move(config), std::move(windows), std::move(design), std::move(technology),
                                  std::move(sources));

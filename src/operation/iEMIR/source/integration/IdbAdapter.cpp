@@ -48,6 +48,16 @@ int32_t safeRelativeOffset(int32_t coord, int32_t origin)
   return static_cast<int32_t>(diff);
 }
 
+Rect relativeRect(const idb::IdbRect& rect, Point origin)
+{
+  return Rect{
+      safeRelativeOffset(rect.get_low_x(), origin.x),
+      safeRelativeOffset(rect.get_low_y(), origin.y),
+      safeRelativeOffset(rect.get_high_x(), origin.x),
+      safeRelativeOffset(rect.get_high_y(), origin.y),
+  };
+}
+
 int32_t safeMidpoint(int32_t lo, int32_t hi)
 {
   return static_cast<int32_t>((static_cast<int64_t>(lo) + static_cast<int64_t>(hi)) / 2);
@@ -88,7 +98,8 @@ void wrapVia(Design& design, PhysicalNet& net, idb::IdbVia* idb_via)
   auto cut_shape = idb_via->get_cut_layer_shape();
   auto* coordinate = idb_via->get_coordinate();
   auto* via_master = idb_via->get_instance();
-  if (coordinate == nullptr || bottom_shape.get_layer() == nullptr || top_shape.get_layer() == nullptr || cut_shape.get_layer() == nullptr) {
+  if (coordinate == nullptr || bottom_shape.get_layer() == nullptr || top_shape.get_layer() == nullptr
+      || cut_shape.get_layer() == nullptr) {
     throw std::runtime_error("Power via has incomplete layer or coordinate data on net " + net.name);
   }
 
@@ -117,35 +128,17 @@ void wrapVia(Design& design, PhysicalNet& net, idb::IdbVia* idb_via)
   }
   via.cut_area_um2 = cut_area_um2;
 
-  idb::IdbRect cut_bbox = idb_via->get_cut_bounding_box();
-  via.cut_box = {
-      safeRelativeOffset(cut_bbox.get_low_x(), coordinate->get_x()),
-      safeRelativeOffset(cut_bbox.get_low_y(), coordinate->get_y()),
-      safeRelativeOffset(cut_bbox.get_high_x(), coordinate->get_x()),
-      safeRelativeOffset(cut_bbox.get_high_y(), coordinate->get_y()),
-  };
+  via.cut_box = relativeRect(idb_via->get_cut_bounding_box(), via.location);
   via.has_explicit_landing_geometry = true;
   for (idb::IdbRect* rect : bottom_shape.get_rect_list()) {
-    if (rect == nullptr) {
-      continue;
+    if (rect != nullptr) {
+      via.bottom_boxes.push_back(relativeRect(*rect, via.location));
     }
-    via.bottom_boxes.push_back({
-        safeRelativeOffset(rect->get_low_x(), coordinate->get_x()),
-        safeRelativeOffset(rect->get_low_y(), coordinate->get_y()),
-        safeRelativeOffset(rect->get_high_x(), coordinate->get_x()),
-        safeRelativeOffset(rect->get_high_y(), coordinate->get_y()),
-    });
   }
   for (idb::IdbRect* rect : top_shape.get_rect_list()) {
-    if (rect == nullptr) {
-      continue;
+    if (rect != nullptr) {
+      via.top_boxes.push_back(relativeRect(*rect, via.location));
     }
-    via.top_boxes.push_back({
-        safeRelativeOffset(rect->get_low_x(), coordinate->get_x()),
-        safeRelativeOffset(rect->get_low_y(), coordinate->get_y()),
-        safeRelativeOffset(rect->get_high_x(), coordinate->get_x()),
-        safeRelativeOffset(rect->get_high_y(), coordinate->get_y()),
-    });
   }
 
   rememberLayer(design, via.bottom_layer_id, via.bottom_layer_name);
@@ -153,9 +146,12 @@ void wrapVia(Design& design, PhysicalNet& net, idb::IdbVia* idb_via)
   net.vias.push_back(std::move(via));
 }
 
-void wrapPin(Design& design, PhysicalNet& net, idb::IdbPin* idb_pin, bool is_source)
+void wrapInstancePin(Design& design, PhysicalNet& net, idb::IdbPin* idb_pin)
 {
-  const bool is_io = idb_pin->is_io_pin();
+  if (idb_pin->is_io_pin() || idb_pin->get_instance() == nullptr) {
+    return;
+  }
+  const uint64_t instance_id = idb_pin->get_instance()->get_id();
   // Only genuinely device-layer / geometry-free pins may inherit another same-net
   // pin's contacts via connectDeviceLayerPins(). Any routing, cut, pin-via, or
   // unresolved physical geometry sets has_non_device_geometry = true so strict
@@ -189,25 +185,20 @@ void wrapPin(Design& design, PhysicalNet& net, idb::IdbPin* idb_pin, bool is_sou
         continue;
       }
       PinShape pin;
-      if (!is_io) {
-        pin.instance_id = idb_pin->get_instance()->get_id();
-      }
+      pin.instance_id = instance_id;
       pin.pin_name = idb_pin->get_pin_name();
       pin.layer_id = layer_id;
       pin.center = {safeMidpoint(rect->get_low_x(), rect->get_high_x()), safeMidpoint(rect->get_low_y(), rect->get_high_y())};
       pin.box = {rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()};
-      pin.is_source = is_source;
       net.pin_shapes.push_back(std::move(pin));
     }
   }
-  if (!is_io) {
-    net.pin_has_geometry[{idb_pin->get_instance()->get_id(), idb_pin->get_pin_name()}] = has_non_device_geometry;
-  }
+  net.pin_has_geometry[{instance_id, idb_pin->get_pin_name()}] = has_non_device_geometry;
 }
 
 }  // namespace
 
-Design extractDesignFromIdb(bool include_top_def_sources)
+Design extractDesignFromIdb()
 {
   auto* idb_design = dmInst->get_idb_design();
   auto* idb_layout = dmInst->get_idb_layout();
@@ -256,15 +247,10 @@ Design extractDesignFromIdb(bool include_top_def_sources)
         if (segment->get_point_num() >= 2) {
           wrapWireSegment(design, net, segment);
         }
-        const auto vias = segment->get_via_list();
-        if (!vias.empty()) {
-          for (idb::IdbVia* via : vias) {
-            if (via != nullptr) {
-              wrapVia(design, net, via);
-            }
+        for (idb::IdbVia* via : segment->get_via_list()) {
+          if (via != nullptr) {
+            wrapVia(design, net, via);
           }
-        } else if (segment->is_via() && segment->get_via() != nullptr) {
-          wrapVia(design, net, segment->get_via());
         }
       }
     }
@@ -272,7 +258,7 @@ Design extractDesignFromIdb(bool include_top_def_sources)
     std::unordered_set<idb::IdbPin*> wrapped_pins;
     for (idb::IdbPin* pin : special_net->get_instance_pin_list()->get_pin_list()) {
       if (pin != nullptr && wrapped_pins.insert(pin).second) {
-        wrapPin(design, net, pin, false);
+        wrapInstancePin(design, net, pin);
       }
     }
     if (special_net->has_wildcard_instance_pins()) {
@@ -282,15 +268,8 @@ Design extractDesignFromIdb(bool include_top_def_sources)
         }
         for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
           if (pin != nullptr && idb_design->findSpecialNetForInstancePin(pin) == special_net && wrapped_pins.insert(pin).second) {
-            wrapPin(design, net, pin, false);
+            wrapInstancePin(design, net, pin);
           }
-        }
-      }
-    }
-    if (include_top_def_sources) {
-      for (idb::IdbPin* pin : special_net->get_io_pin_list()->get_pin_list()) {
-        if (pin != nullptr && wrapped_pins.insert(pin).second) {
-          wrapPin(design, net, pin, true);
         }
       }
     }

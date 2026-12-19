@@ -75,7 +75,6 @@ struct PinShape
   int32_t layer_id = -1;
   Point center;
   Rect box;
-  bool is_source = false;
 };
 
 struct PhysicalNet

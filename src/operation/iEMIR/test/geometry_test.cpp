@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include <unistd.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <random>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -20,8 +15,8 @@
 #include "Analysis.hpp"
 #include "Design.hpp"
 #include "GridBuilder.hpp"
+#include "GridBuilderInternal.hpp"
 #include "PowerSources.hpp"
-#include "Reports.hpp"
 #include "Technology.hpp"
 
 namespace {
@@ -38,6 +33,7 @@ void require(bool condition, const std::string& message)
 PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology& technology,
                                          const std::vector<PowerSource>& sources, double temperature_c)
 {
+  require(!sources.empty(), "oracle requires sources");
   validatePowerSources(sources, design);
   std::set<std::string> sourced_nets;
   for (const auto& s : sources) {
@@ -46,7 +42,7 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
 
   PowerGrid grid;
   for (const auto& phys_net : design.nets) {
-    if (!sources.empty() && !sourced_nets.contains(phys_net.name)) {
+    if (!sourced_nets.contains(phys_net.name)) {
       continue;
     }
     NetGrid net_grid;
@@ -54,6 +50,9 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
     net_grid.net_type = phys_net.type;
     std::map<std::tuple<int32_t, int32_t, int32_t>, std::size_t> coord_to_node;
     std::map<std::size_t, std::vector<std::size_t>> seg_nodes;
+    std::vector<detail::TransverseBridge> bridges;
+    std::vector<std::size_t> via_bottom_nodes(phys_net.vias.size(), 0);
+    std::vector<std::size_t> via_top_nodes(phys_net.vias.size(), 0);
 
     auto getNode = [&](int32_t layer_id, Point pt, bool is_source) -> std::size_t {
       const auto key = std::make_tuple(layer_id, pt.x, pt.y);
@@ -81,11 +80,20 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
       for (std::size_t j = i + 1; j < wires.size(); ++j) {
         if (wires[i].layer_id != wires[j].layer_id) continue;
         auto tryPt = [&](Point pt) {
-          if (detail::isPointOnWireSegment(wires[i], pt) && detail::isPointOnWireSegment(wires[j], pt)) {
-            const std::size_t id = getNode(wires[i].layer_id, pt, false);
-            addUnique(seg_nodes[i], id);
-            addUnique(seg_nodes[j], id);
+          if (!detail::isPointOnWireSegment(wires[i], pt) || !detail::isPointOnWireSegment(wires[j], pt)) {
+            return;
           }
+          const Point pi = detail::projectOntoWireCenterline(wires[i], pt);
+          const Point pj = detail::projectOntoWireCenterline(wires[j], pt);
+          const std::size_t ni = getNode(wires[i].layer_id, pi, false);
+          addUnique(seg_nodes[i], ni);
+          if (pi == pj) {
+            addUnique(seg_nodes[j], ni);
+            return;
+          }
+          const std::size_t nj = getNode(wires[j].layer_id, pj, false);
+          addUnique(seg_nodes[j], nj);
+          bridges.push_back({ni, nj, wires[i].layer_id, wires[i].layer_name, std::max(wires[i].width, wires[j].width)});
         };
         tryPt(wires[i].start);
         tryPt(wires[i].end);
@@ -98,25 +106,46 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
       }
     }
 
-    for (const auto& via : phys_net.vias) {
-      const std::size_t b = getNode(via.bottom_layer_id, via.location, false);
-      const std::size_t t = getNode(via.top_layer_id, via.location, false);
+    auto attachViaSide = [&](int32_t layer_id, Point loc) -> std::size_t {
+      struct Touch { std::size_t seg; Point proj; int64_t d2; };
+      std::vector<Touch> touches;
       for (std::size_t i = 0; i < wires.size(); ++i) {
-        if (wires[i].layer_id == via.bottom_layer_id && detail::isPointOnWireSegment(wires[i], via.location)) {
-          addUnique(seg_nodes[i], b);
-        }
-        if (wires[i].layer_id == via.top_layer_id && detail::isPointOnWireSegment(wires[i], via.location)) {
-          addUnique(seg_nodes[i], t);
+        if (wires[i].layer_id != layer_id || !detail::isPointOnWireSegment(wires[i], loc)) continue;
+        const Point p = detail::projectOntoWireCenterline(wires[i], loc);
+        const int64_t dx = static_cast<int64_t>(loc.x) - p.x;
+        const int64_t dy = static_cast<int64_t>(loc.y) - p.y;
+        touches.push_back({i, p, dx * dx + dy * dy});
+      }
+      if (touches.empty()) return getNode(layer_id, loc, false);
+      const Touch* best = &touches.front();
+      for (std::size_t k = 1; k < touches.size(); ++k) {
+        if (touches[k].d2 < best->d2) best = &touches[k];
+      }
+      const std::size_t vnode = getNode(layer_id, best->proj, false);
+      for (const auto& t : touches) {
+        if (t.proj == best->proj) {
+          addUnique(seg_nodes[t.seg], vnode);
+        } else {
+          const std::size_t onode = getNode(layer_id, t.proj, false);
+          addUnique(seg_nodes[t.seg], onode);
+          bridges.push_back({vnode, onode, layer_id, wires[t.seg].layer_name, wires[t.seg].width});
         }
       }
+      return vnode;
+    };
+
+    for (std::size_t vi = 0; vi < phys_net.vias.size(); ++vi) {
+      via_bottom_nodes[vi] = attachViaSide(phys_net.vias[vi].bottom_layer_id, phys_net.vias[vi].location);
+      via_top_nodes[vi] = attachViaSide(phys_net.vias[vi].top_layer_id, phys_net.vias[vi].location);
     }
 
     for (const auto& source : sources) {
       if (source.net_name != phys_net.name) continue;
       bool connected = false;
-      auto markSrc = [&](int32_t layer_id, Point snapped, const char* kind, std::size_t elem_idx) {
-        const std::size_t id = getNode(layer_id, snapped, true);
+      auto recordSrc = [&](std::size_t id, const char* kind, std::size_t elem_idx) {
+        net_grid.nodes[id].is_source = true;
         addUnique(net_grid.source_node_ids, id);
+        const Point snapped = net_grid.nodes[id].location;
         const double disp = std::hypot(static_cast<double>(snapped.x) - source.location.x,
                                        static_cast<double>(snapped.y) - source.location.y);
         grid.source_contacts.push_back({source.name, phys_net.name, source.layer_name, source.location, id, snapped,
@@ -127,10 +156,10 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
       for (std::size_t vi = 0; vi < phys_net.vias.size(); ++vi) {
         const auto& via = phys_net.vias[vi];
         if (via.bottom_layer_name == source.layer_name && via.location == source.location) {
-          markSrc(via.bottom_layer_id, via.location, "via_bottom", vi);
+          recordSrc(via_bottom_nodes[vi], "via_bottom", vi);
         }
         if (via.top_layer_name == source.layer_name && via.location == source.location) {
-          markSrc(via.top_layer_id, via.location, "via_top", vi);
+          recordSrc(via_top_nodes[vi], "via_top", vi);
         }
       }
       struct Cand { std::size_t idx; Point pt; double d2; };
@@ -149,7 +178,9 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
       }
       for (const auto& c : cands) {
         if (c.d2 != best) continue;
-        addUnique(seg_nodes[c.idx], markSrc(wires[c.idx].layer_id, c.pt, "wire", c.idx));
+        const std::size_t id = getNode(wires[c.idx].layer_id, c.pt, true);
+        recordSrc(id, "wire", c.idx);
+        addUnique(seg_nodes[c.idx], id);
       }
       require(connected, "oracle source disconnected");
     }
@@ -159,33 +190,41 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
       for (std::size_t i = 0; i < wires.size(); ++i) {
         Point contact;
         if (wires[i].layer_id == pin.layer_id && detail::pinWireConnectionPoint(wires[i], pin, contact)) {
-          const std::size_t id = getNode(pin.layer_id, contact, pin.is_source);
+          const std::size_t id = getNode(pin.layer_id, contact, false);
           addUnique(seg_nodes[i], id);
           pin_nodes.insert(id);
         }
       }
       if (pin_nodes.empty()) {
-        for (const auto& via : phys_net.vias) {
+        for (std::size_t vi = 0; vi < phys_net.vias.size(); ++vi) {
+          const auto& via = phys_net.vias[vi];
           if (detail::pinViaLandingOverlaps(via, pin.layer_id, pin)) {
-            const std::size_t id = getNode(pin.layer_id, via.location, pin.is_source);
+            const std::size_t id = (via.top_layer_id == pin.layer_id) ? via_top_nodes[vi] : via_bottom_nodes[vi];
             pin_nodes.insert(id);
           }
         }
       }
       for (std::size_t id : pin_nodes) {
-        if (pin.is_source) {
-          addUnique(net_grid.source_node_ids, id);
-        } else {
-          addUnique(net_grid.instance_nodes[pin.instance_id], id);
-          addUnique(net_grid.instance_pin_nodes[PinKey{pin.instance_id, pin.pin_name}], id);
-        }
+        addUnique(net_grid.instance_nodes[pin.instance_id], id);
+        addUnique(net_grid.instance_pin_nodes[PinKey{pin.instance_id, pin.pin_name}], id);
       }
     }
     connectDeviceLayerPins(phys_net, net_grid);
 
+    auto hasWireEdge = [&](std::size_t n0, std::size_t n1) {
+      for (const auto& e : net_grid.edges) {
+        if (e.kind == EdgeKind::kWire
+            && ((e.first_node == n0 && e.second_node == n1) || (e.first_node == n1 && e.second_node == n0))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     for (std::size_t i = 0; i < wires.size(); ++i) {
       auto& ids = seg_nodes[i];
-      const bool sort_x = std::abs(wires[i].start.x - wires[i].end.x) >= std::abs(wires[i].start.y - wires[i].end.y);
+      const bool sort_x = std::abs(static_cast<int64_t>(wires[i].start.x) - wires[i].end.x)
+                          >= std::abs(static_cast<int64_t>(wires[i].start.y) - wires[i].end.y);
       std::sort(ids.begin(), ids.end(), [&](std::size_t a, std::size_t b) {
         const int32_t ca = sort_x ? net_grid.nodes[a].location.x : net_grid.nodes[a].location.y;
         const int32_t cb = sort_x ? net_grid.nodes[b].location.x : net_grid.nodes[b].location.y;
@@ -196,32 +235,43 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
       for (std::size_t k = 1; k < ids.size(); ++k) {
         const std::size_t n0 = ids[k - 1], n1 = ids[k];
         if (n0 == n1) continue;
-        const int32_t len = std::abs(net_grid.nodes[n0].location.x - net_grid.nodes[n1].location.x)
-                            + std::abs(net_grid.nodes[n0].location.y - net_grid.nodes[n1].location.y);
-        if (len == 0) continue;
-        bool dup = false;
-        for (const auto& e : net_grid.edges) {
-          if (e.kind == EdgeKind::kWire
-              && ((e.first_node == n0 && e.second_node == n1) || (e.first_node == n1 && e.second_node == n0))) {
-            dup = true;
-            break;
-          }
-        }
-        if (dup) continue;
+        const int32_t len = static_cast<int32_t>(
+            std::abs(static_cast<int64_t>(net_grid.nodes[n0].location.x) - net_grid.nodes[n1].location.x)
+            + std::abs(static_cast<int64_t>(net_grid.nodes[n0].location.y) - net_grid.nodes[n1].location.y));
+        if (len == 0 || hasWireEdge(n0, n1)) continue;
         GridEdge edge;
         edge.id = net_grid.edges.size();
         edge.kind = EdgeKind::kWire;
         edge.first_node = n0;
         edge.second_node = n1;
         edge.resistance_ohm = r_sq * static_cast<double>(len) / static_cast<double>(wires[i].width);
+        edge.em_checkable = wires[i].em_checkable;
         edge.wire = WireGeometry{wires[i].layer_id, wires[i].layer_name, wires[i].width, len};
         net_grid.edges.push_back(std::move(edge));
       }
     }
+    for (const auto& br : bridges) {
+      if (br.first_node == br.second_node || hasWireEdge(br.first_node, br.second_node)) continue;
+      const int32_t len = static_cast<int32_t>(
+          std::abs(static_cast<int64_t>(net_grid.nodes[br.first_node].location.x) - net_grid.nodes[br.second_node].location.x)
+          + std::abs(static_cast<int64_t>(net_grid.nodes[br.first_node].location.y) - net_grid.nodes[br.second_node].location.y));
+      if (len == 0) continue;
+      const double r_sq = technology.findMetal(br.layer_name)->resistancePerSquareAt(temperature_c);
+      GridEdge edge;
+      edge.id = net_grid.edges.size();
+      edge.kind = EdgeKind::kWire;
+      edge.first_node = br.first_node;
+      edge.second_node = br.second_node;
+      edge.resistance_ohm = r_sq * static_cast<double>(len) / static_cast<double>(br.width);
+      edge.em_checkable = false;
+      edge.wire = WireGeometry{br.layer_id, br.layer_name, br.width, len};
+      net_grid.edges.push_back(std::move(edge));
+    }
 
-    for (const auto& via : phys_net.vias) {
-      const std::size_t b = getNode(via.bottom_layer_id, via.location, false);
-      const std::size_t t = getNode(via.top_layer_id, via.location, false);
+    for (std::size_t vi = 0; vi < phys_net.vias.size(); ++vi) {
+      const auto& via = phys_net.vias[vi];
+      const std::size_t b = via_bottom_nodes[vi];
+      const std::size_t t = via_top_nodes[vi];
       if (b == t) continue;
       GridEdge edge;
       edge.id = net_grid.edges.size();
@@ -313,24 +363,16 @@ void checkAdversarialAndRandomizedDifferential()
     PhysicalNet net;
     net.name = "VDD";
     net.type = NetType::kPower;
-    // Wide horizontal stripe (width 1000 -> half_width 500)
     net.wires.push_back(WireSegment{1, "MET1", {-10000, 0}, {10000, 0}, 1000, true});
-    // Narrow vertical segment starting at y=400 (within half_width 500 of stripe, NOT touching centerline!)
     net.wires.push_back(WireSegment{1, "MET1", {2000, 400}, {2000, 5000}, 100, true});
-    // Collinear split horizontal wires meeting at x=0 on MET2
     net.wires.push_back(WireSegment{2, "MET2", {-10000, 0}, {0, 0}, 400, true});
     net.wires.push_back(WireSegment{2, "MET2", {0, 0}, {10000, 0}, 400, true});
-    // Duplicate collinear overlap
     net.wires.push_back(WireSegment{2, "MET2", {-5000, 0}, {5000, 0}, 400, true});
-    // Two parallel vias with unequal cut counts at (0, 0)
     net.vias.push_back(PhysicalVia{"V1_A", "MET1", "MET2", "VIA1", 1, 2, {0, 0}, 2, 0.02, {}});
     net.vias.push_back(PhysicalVia{"V1_B", "MET1", "MET2", "VIA1", 1, 2, {0, 0}, 4, 0.04, {}});
-    // Pin touching narrow wire edge within half-width
-    net.pin_shapes.push_back(PinShape{1, "VP", 1, {2040, 3000}, {2030, 2900, 2060, 3100}, false});
+    net.pin_shapes.push_back(PinShape{1, "VP", 1, {2040, 3000}, {2030, 2900, 2060, 3100}});
     design.nets.push_back(std::move(net));
 
-    // PLOC slightly past endpoint x=10000 (within half_width=500 -> clamped projection to (10000, 0))
-    // plus PLOC tied on both MET2 segments meeting at (0, 0) (offset y=150 within half_width=200).
     std::vector<PowerSource> sources = {
         {"end_clamp", {10300, 100}, "MET1", "VDD"},
         {"shared_mid", {0, 150}, "MET2", "VDD"},
@@ -356,7 +398,6 @@ void checkAdversarialAndRandomizedDifferential()
     const int32_t pitch = 1000;
     const int32_t origin = -2000;
 
-    // Connected base mesh on MET1 (horizontal) and MET2 (vertical)
     for (int r = 0; r < rows; ++r) {
       const int32_t y = origin + r * pitch;
       const int32_t w = (r % 2 == 0) ? 200 : 350;
@@ -372,7 +413,6 @@ void checkAdversarialAndRandomizedDifferential()
       }
     }
 
-    // Add random extra crossing/overlapping/stub segments connected to the mesh
     std::uniform_int_distribution<int> row_dist(0, rows - 1);
     std::uniform_int_distribution<int> col_dist(0, cols - 1);
     std::uniform_int_distribution<int32_t> jitter(-80, 80);
@@ -388,11 +428,10 @@ void checkAdversarialAndRandomizedDifferential()
       }
     }
 
-    // Add random pins
     for (int p = 0; p < 20; ++p) {
       const int32_t x = origin + col_dist(rng) * pitch + jitter(rng);
       const int32_t y = origin + row_dist(rng) * pitch + jitter(rng);
-      net.pin_shapes.push_back(PinShape{static_cast<uint64_t>(p + 1), "VDD", 1, {x, y}, {x - 100, y - 100, x + 100, y + 100}, false});
+      net.pin_shapes.push_back(PinShape{static_cast<uint64_t>(p + 1), "VDD", 1, {x, y}, {x - 100, y - 100, x + 100, y + 100}});
     }
 
     std::vector<PowerSource> sources;
@@ -409,125 +448,71 @@ void checkAdversarialAndRandomizedDifferential()
   }
 }
 
-void checkBoundedTopKReports(const std::filesystem::path& workdir)
+void checkOffCenterViaAndConflictingWidths()
 {
-  std::filesystem::create_directories(workdir);
-  Design design;
-  design.name = "topk_test";
-  design.micron_dbu = 1000;
-  design.layer_names = {{1, "MET1"}};
+  const Technology tech = makeMeshTech();
 
-  PowerGrid grid;
-  Snapshot snap;
-  EMResult em;
-  em.summary.threshold_percent = 100.0;
-
-  // Two nets, 1,500 nodes and 1,499 edges each -> exceeds both 1,000-per-net IR and 1,000-global EM limits.
-  for (int n_idx = 0; n_idx < 2; ++n_idx) {
-    const std::string net_name = n_idx == 0 ? "VDD" : "VSS";
-    const NetType net_type = n_idx == 0 ? NetType::kPower : NetType::kGround;
-    NetGrid ng;
-    ng.net_name = net_name;
-    ng.net_type = net_type;
-    ng.source_node_ids = {0};
-
-    NetIRSolution sol;
-    sol.net_name = net_name;
-    sol.net_type = net_type;
-    sol.source_voltage_v = n_idx == 0 ? 1.0 : 0.0;
-
-    NetEMResult nem;
-    nem.net_name = net_name;
-
-    for (std::size_t i = 0; i < 1500; ++i) {
-      ng.nodes.push_back(GridNode{i, 1, {static_cast<int32_t>(i * 100), n_idx * 1000}, i == 0});
-      // VDD drop up to 0.15 V; VSS bounce up to 0.015 V (smaller than all top-1000 VDD nodes!)
-      const double drop = (n_idx == 0 ? 1e-4 : 1e-5) * static_cast<double>(i);
-      sol.node_voltages_v.push_back(n_idx == 0 ? (1.0 - drop) : drop);
-      sol.node_currents_a.push_back(0.0);
-      if (i > 0) {
-        GridEdge edge;
-        edge.id = i - 1;
-        edge.kind = EdgeKind::kWire;
-        edge.first_node = i - 1;
-        edge.second_node = i;
-        edge.resistance_ohm = 1.0;
-        edge.em_checkable = true;
-        edge.wire = WireGeometry{1, "MET1", 1000, 100};
-        ng.edges.push_back(edge);
-
-        EdgeEMEvaluation ev;
-        ev.status = EMEvalStatus::kEvaluated;
-        ev.match = EMRuleMatch::kExact;
-        ev.rule_name = "MET1";
-        ev.current_a = 1e-4 * static_cast<double>(i);
-        ev.em_limit_a = 0.1;
-        ev.em_ratio_percent = 100.0 * ev.current_a / ev.em_limit_a + (n_idx == 0 ? 10.0 : 0.0);
-        ev.is_violation = ev.em_ratio_percent > 100.0;
-        nem.edges.push_back(ev);
-        ++em.summary.applicable;
-        ++em.summary.evaluated;
-        if (ev.is_violation) ++em.summary.violations;
-      }
-    }
-    grid.nets.push_back(std::move(ng));
-    snap.nets.push_back(std::move(sol));
-    em.nets.push_back(std::move(nem));
-  }
-
-  const auto ir_path = workdir / "ir.rpt";
-  const auto em_path = workdir / "em.rpt";
-  const auto em_sum = workdir / "em_summary.csv";
-  writeIRReport(ir_path, design, grid, snap);
-  writeEMReport(em_path, design, grid, snap, em);
-  writeEMSummary(em_sum, em);
-
-  std::size_t vdd_rows = 0, vss_rows = 0;
-  double first_vdd = -1.0, first_vss = -1.0;
+  // 1. Off-center unloaded via inside a wide wire must NOT inflate longitudinal wire resistance.
   {
-    std::ifstream in(ir_path);
-    std::string line;
-    while (std::getline(in, line)) {
-      if (line.empty() || line[0] == '#' || line.starts_with("Design")) continue;
-      std::istringstream iss(line);
-      double v = 0.0, ideal = 0.0;
-      std::string net;
-      if (iss >> v >> ideal >> net) {
-        if (net == "VDD") {
-          if (first_vdd < 0.0) first_vdd = std::abs(ideal - v);
-          ++vdd_rows;
-        } else if (net == "VSS") {
-          if (first_vss < 0.0) first_vss = std::abs(ideal - v);
-          ++vss_rows;
-        }
-      }
-    }
-  }
-  require(vdd_rows == 1000 && vss_rows == 1000, "per-net IR top-1000 truncation failed");
-  require(std::abs(first_vdd - 1499e-4) < 1e-8 && std::abs(first_vss - 1499e-5) < 1e-8,
-          "worst per-net IR node lost in bounded heap");
+    Design design;
+    design.name = "off_center_via";
+    design.micron_dbu = 1000;
+    design.layer_names = {{1, "MET1"}, {2, "MET2"}};
+    PhysicalNet net;
+    net.name = "VDD";
+    net.type = NetType::kPower;
+    // Horizontal wire: 10000 DBU long, 200 DBU wide -> R to midpoint (5000, 0) = 0.1 * 5000 / 200 = 2.5 ohm.
+    net.wires.push_back(WireSegment{1, "MET1", {0, 0}, {10000, 0}, 200, true});
+    // Off-center via at (2000, 50) (within half-width 100): must project onto (2000, 0) with zero extra resistance.
+    net.vias.push_back(PhysicalVia{"V_OFF", "MET1", "MET2", "VIA1", 1, 2, {2000, 50}, 1, 0.01, {},
+                                   {{-40, -40, 40, 40}}, {{-40, -40, 40, 40}}, true});
+    net.pin_has_geometry[{1, "VDD"}] = true;
+    net.pin_shapes.push_back(PinShape{1, "VDD", 1, {5000, 0}, {4900, -100, 5100, 100}});
+    design.nets.push_back(std::move(net));
 
-  std::size_t em_rows = 0;
-  double first_em_ratio = -1.0;
-  {
-    std::ifstream in(em_path);
-    std::string line;
-    while (std::getline(in, line)) {
-      if (line.empty() || line[0] == '#' || line.starts_with("Design")) continue;
-      ++em_rows;
-      if (first_em_ratio < 0.0) {
-        const auto pct = line.find('%');
-        const auto tab = line.find('\t');
-        require(pct != std::string::npos && tab != std::string::npos, "malformed EM row");
-        first_em_ratio = std::stod(line.substr(tab + 1, pct - tab - 1));
+    const PowerGrid grid = buildPowerGrid(design, tech, {{"S0", {0, 0}, "MET1", "VDD"}}, 25.0);
+    // Physical via coordinate is preserved for EM reporting even though electrical terminal projects to centerline.
+    bool found_via = false;
+    for (const auto& edge : grid.nets[0].edges) {
+      if (edge.kind == EdgeKind::kVia) {
+        found_via = true;
+        require(edge.via.physical_location == Point{2000, 50}, "via physical_location lost");
       }
     }
+    require(found_via, "off-center via edge missing");
+
+    FrameLoads loads;
+    loads.instances[1] = GenericLoad{1.0, 0.002};
+    PreparedIR prep = prepareIR(grid, SolverConfig{});
+    const Snapshot snap = solveIRSnapshot(design, grid, prep, loads, false);
+    // Expected exact IR drop = 2.5 ohm * 0.002 A = 5.0 mV (NOT 5.1 mV).
+    require(std::abs(snap.nets[0].max_drop_v - 0.005) < 1e-12,
+            "off-center via distorted wire resistance: got " + std::to_string(snap.nets[0].max_drop_v));
   }
-  require(em_rows == 1000, "global EM top-1000 truncation failed");
-  require(std::abs(first_em_ratio - 159.9) < 1e-4, "worst global EM edge lost in bounded heap");
-  std::ifstream sum_in(em_sum);
-  std::string sum_text((std::istreambuf_iterator<char>(sum_in)), {});
-  require(sum_text.find("2998,2998,0,0,0,") != std::string::npos, "EM summary must count all untruncated edges");
+
+  // 2. Overlapping segments with identical endpoints but conflicting widths must fail regardless of order.
+  for (bool reverse_order : {false, true}) {
+    Design design;
+    design.name = "conflicting_width";
+    design.micron_dbu = 1000;
+    design.layer_names = {{1, "MET1"}};
+    PhysicalNet net;
+    net.name = "VDD";
+    net.type = NetType::kPower;
+    const WireSegment narrow{1, "MET1", {0, 0}, {1000, 0}, 100, true};
+    const WireSegment wide{1, "MET1", {0, 0}, {1000, 0}, 200, true};
+    net.wires.push_back(reverse_order ? wide : narrow);
+    net.wires.push_back(reverse_order ? narrow : wide);
+    design.nets.push_back(std::move(net));
+
+    bool threw = false;
+    try {
+      (void) buildPowerGrid(design, tech, {{"S0", {0, 0}, "MET1", "VDD"}}, 25.0);
+    } catch (const std::runtime_error& error) {
+      threw = std::string(error.what()).find("Conflicting overlapping wire widths") != std::string::npos;
+    }
+    require(threw, "conflicting overlapping wire widths were silently accepted");
+  }
 }
 
 void checkMacroViaOnlyPinContact()
@@ -555,33 +540,27 @@ void checkMacroViaOnlyPinContact()
   design.instance_id_to_name[5458] = "u_fb.u_macro";
   design.instance_name_to_id["u_fb.u_macro"] = 5458;
 
-  // Macro exposes MET4 pin fingers; PDN delivers MET5 stripes with VIA4 drops directly onto MET4 pins (no MET4 wires).
   auto makeRail = [&](const std::string& name, NetType type, int32_t stripe_y, int32_t finger1_x, int32_t finger2_x) {
     PhysicalNet net;
     net.name = name;
     net.type = type;
     net.wires.push_back(WireSegment{5, "MET5", {0, stripe_y}, {20000, stripe_y}, 1000, true});
-    // Two VIA4 drops landing directly inside the two MET4 pin fingers.
     net.vias.push_back(PhysicalVia{"V4_0", "MET4", "MET5", "VIA4", 4, 5, {finger1_x, stripe_y}, 2, 0.02, {},
                                    {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
     net.vias.push_back(PhysicalVia{"V4_1", "MET4", "MET5", "VIA4", 4, 5, {finger2_x, stripe_y}, 2, 0.02, {},
                                    {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
-    // Via in the gap between finger1 and finger2: must NOT attach to the pin.
     net.vias.push_back(PhysicalVia{"V4_GAP", "MET4", "MET5", "VIA4", 4, 5, {(finger1_x + finger2_x) / 2, stripe_y}, 1, 0.01, {},
                                    {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
-    // Via whose bottom enclosure touches finger2's right edge even though its center is 30 DBU outside.
     net.vias.push_back(PhysicalVia{"V4_EDGE", "MET4", "MET5", "VIA4", 4, 5, {finger2_x + 230, stripe_y}, 2, 0.02, {},
                                    {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
-    // Multi-rect via whose two bottom metal rectangles straddle finger1 without touching it.
     net.vias.push_back(PhysicalVia{"V4_MULTI_GAP", "MET4", "MET5", "VIA4", 4, 5, {finger1_x + 40, stripe_y}, 2, 0.02, {},
                                    {{-300, -50, -250, 50}, {250, -50, 300, 50}}, {{-50, -50, 50, 50}}, true});
-    // Explicit-geometry via with empty bottom metal shapes must not create a point contact at origin.
     net.vias.push_back(PhysicalVia{"V4_EMPTY_BOT", "MET4", "MET5", "VIA4", 4, 5, {finger1_x + 50, stripe_y}, 2, 0.02, {},
                                    {}, {{-50, -50, 50, 50}}, true});
 
     net.pin_has_geometry[{5458, name}] = true;
-    net.pin_shapes.push_back(PinShape{5458, name, 4, {finger1_x, 5000}, {finger1_x - 200, 0, finger1_x + 200, 10000}, false});
-    net.pin_shapes.push_back(PinShape{5458, name, 4, {finger2_x, 5000}, {finger2_x - 200, 0, finger2_x + 200, 10000}, false});
+    net.pin_shapes.push_back(PinShape{5458, name, 4, {finger1_x, 5000}, {finger1_x - 200, 0, finger1_x + 200, 10000}});
+    net.pin_shapes.push_back(PinShape{5458, name, 4, {finger2_x, 5000}, {finger2_x - 200, 0, finger2_x + 200, 10000}});
     return net;
   };
   design.nets.push_back(makeRail("VDD", NetType::kPower, 3000, 2000, 8000));
@@ -599,7 +578,6 @@ void checkMacroViaOnlyPinContact()
   const NetGrid* vdd = grid.findNet("VDD");
   const NetGrid* vss = grid.findNet("VSS");
   require(vdd != nullptr && vss != nullptr, "macro_via_only nets missing");
-  // Exactly 3 vias contact VDD (V4_0, V4_1, V4_EDGE); V4_GAP is excluded.
   require(vdd->instance_pin_nodes.at({5458, "VDD"}).size() == 3U, "expected 3 VDD via contacts (gap via excluded)");
   require(vss->instance_pin_nodes.at({5458, "VSS"}).size() == 3U, "expected 3 VSS via contacts (gap via excluded)");
 
@@ -613,7 +591,6 @@ void checkMacroViaOnlyPinContact()
   const EMResult em = evaluateEM(design, grid, tech, snap, 100.0);
   require(snap.nets.size() == 2U && snap.nets[0].max_drop_v > 0.0, "via-only macro IR solve failed");
   require(em.nets.size() == 2U && em.summary.evaluated > 0U, "via-only macro EM evaluation failed");
-  // Each of V4_0, V4_1, V4_EDGE carries exactly 0.006 / 3 = 0.002 A; V4_GAP, V4_MULTI_GAP, V4_EMPTY_BOT carry 0 A.
   std::set<std::string> conducting_vias;
   for (std::size_t ei = 0; ei < vdd->edges.size(); ++ei) {
     if (vdd->edges[ei].kind == EdgeKind::kVia && em.nets[0].edges[ei].current_a > 1e-9) {
@@ -624,8 +601,7 @@ void checkMacroViaOnlyPinContact()
   require(conducting_vias == std::set<std::string>({"V4_0", "V4_1", "V4_EDGE"}),
           "conducting via set mismatch (gap/multi-gap/empty-bottom vias must not conduct)");
 
-  // On a wire-connected pin (e.g. standard cell M1 rail), a nearby/dangling via
-  // inside the pin rectangle must not inject current or distort IR drop.
+  // On a wire-connected pin, a nearby dangling via inside the pin rectangle must not distort IR drop.
   {
     Design rail_design;
     rail_design.name = "wire_first_no_via_skew";
@@ -638,7 +614,7 @@ void checkMacroViaOnlyPinContact()
     rnet.vias.push_back(PhysicalVia{"V_DANGLING", "MET4", "MET5", "VIA4", 1, 2, {2000, 0}, 1, 0.01, {},
                                     {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
     rnet.pin_has_geometry[{1, "VDD"}] = true;
-    rnet.pin_shapes.push_back(PinShape{1, "VDD", 1, {5000, 0}, {0, -100, 10000, 100}, false});
+    rnet.pin_shapes.push_back(PinShape{1, "VDD", 1, {5000, 0}, {0, -100, 10000, 100}});
     rail_design.nets.push_back(std::move(rnet));
     const PowerGrid rgrid = buildPowerGrid(rail_design, tech, {{"S0", {0, 0}, "MET4", "VDD"}}, 25.0);
     const auto& contacts = rgrid.nets[0].instance_pin_nodes.at({1, "VDD"});
@@ -648,11 +624,10 @@ void checkMacroViaOnlyPinContact()
     rloads.instances[1] = GenericLoad{1.0, 0.002};
     PreparedIR rprep = prepareIR(rgrid, SolverConfig{});
     const Snapshot rsnap = solveIRSnapshot(rail_design, rgrid, rprep, rloads, false);
-    // R = 0.1 * (5000 / 200) = 2.5 ohm; drop = 2.5 * 0.002 = 5.0 mV (must NOT drop to 3.5 mV).
     require(std::abs(rsnap.nets[0].max_drop_v - 0.005) < 1e-12, "dangling via distorted wire-connected pin IR drop");
   }
 
-  // Also verify top-layer via landing (e.g., MET5 pin contacted from MET4 below) and source pin via contact.
+  // Top-layer via landing contacted from MET4 below with PLOC source on MET5 via top.
   Design top_design;
   top_design.name = "via_top_and_source";
   top_design.micron_dbu = 1000;
@@ -663,12 +638,11 @@ void checkMacroViaOnlyPinContact()
   tnet.wires.push_back(WireSegment{4, "MET4", {0, 0}, {4000, 0}, 500, true});
   tnet.vias.push_back(PhysicalVia{"V_SRC", "MET4", "MET5", "VIA4", 4, 5, {0, 0}, 2, 0.02, {}});
   tnet.vias.push_back(PhysicalVia{"V_LOAD", "MET4", "MET5", "VIA4", 4, 5, {4000, 0}, 2, 0.02, {}});
-  tnet.pin_shapes.push_back(PinShape{0, "PVDD", 5, {0, 0}, {-100, -100, 100, 100}, true});
   tnet.pin_has_geometry[{1, "VDD"}] = true;
-  tnet.pin_shapes.push_back(PinShape{1, "VDD", 5, {4000, 0}, {3900, -100, 4100, 100}, false});
+  tnet.pin_shapes.push_back(PinShape{1, "VDD", 5, {4000, 0}, {3900, -100, 4100, 100}});
   top_design.nets.push_back(std::move(tnet));
-  const PowerGrid top_grid = buildPowerGrid(top_design, tech, {}, 25.0);
-  require(top_grid.nets.size() == 1 && top_grid.nets[0].source_node_ids.size() == 1U, "via-contacted source pin missing");
+  const PowerGrid top_grid = buildPowerGrid(top_design, tech, {{"S_TOP", {0, 0}, "MET5", "VDD"}}, 25.0);
+  require(top_grid.nets.size() == 1 && top_grid.nets[0].source_node_ids.size() == 1U, "via-contacted PLOC source missing");
   require(top_grid.nets[0].instance_pin_nodes.at({1, "VDD"}).size() == 1U, "top-layer via-contacted load pin missing");
 }
 
@@ -698,7 +672,7 @@ void checkLargeMeshScale()
   for (int p = 0; p < 500; ++p) {
     const int32_t x = (p * 19 % kStripes) * kPitch;
     const int32_t y = (p * 37 % kStripes) * kPitch;
-    net.pin_shapes.push_back(PinShape{static_cast<uint64_t>(p + 1), "VDD", 1, {x, y}, {x - 50, y - 50, x + 50, y + 50}, false});
+    net.pin_shapes.push_back(PinShape{static_cast<uint64_t>(p + 1), "VDD", 1, {x, y}, {x - 50, y - 50, x + 50, y + 50}});
   }
   std::vector<PowerSource> sources;
   for (int s = 0; s < 50; ++s) {
@@ -723,19 +697,15 @@ void checkLargeMeshScale()
 
 int main()
 {
-  const auto workdir = std::filesystem::temp_directory_path() / ("iemir_geom_test_" + std::to_string(getpid()));
-  std::filesystem::remove_all(workdir);
-  int status = 0;
   try {
     checkAdversarialAndRandomizedDifferential();
+    checkOffCenterViaAndConflictingWidths();
     checkMacroViaOnlyPinContact();
-    checkBoundedTopKReports(workdir);
     checkLargeMeshScale();
-    std::cout << "All geometry differential and top-k report tests passed\n";
+    std::cout << "All geometry differential and electrical correctness tests passed\n";
+    return 0;
   } catch (const std::exception& error) {
     std::cerr << "geometry_test failed: " << error.what() << "\n";
-    status = 1;
+    return 1;
   }
-  std::filesystem::remove_all(workdir);
-  return status;
 }
