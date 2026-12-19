@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <limits>
 #include <string>
 
 #include "geometry/Point.hh"
@@ -61,14 +62,20 @@ class Pin
   auto set_name(const std::string& name) -> void { _name = name; }
   auto set_type(PinType type) -> void { _type = type; }
   auto set_location(const Point<int>& location) -> void { _location = location; }
-  auto set_inst(Inst* inst) -> void { _inst = inst; }
-  auto set_net(Net* net) -> void { _net = net; }
+  auto set_inst(Inst* inst) -> void;
+  auto set_net(Net* net) -> void;
   auto set_io(bool b_io) -> void { _b_io = b_io; }
 
   // Boolean functions
   auto is_io() const -> bool { return _b_io; }
 
  private:
+  friend class Design;
+  friend class Net;
+  static constexpr std::size_t kUnowned = std::numeric_limits<std::size_t>::max();
+  std::size_t _design_slot = kUnowned;
+  // Driver, sink, and ignore-sink references from design-owned nets.
+  std::size_t _net_memberships = 0U;
   std::string _name = "";
   PinType _type = PinType::kOther;
   Point<int> _location = Point<int>(-1, -1);

@@ -83,7 +83,7 @@ def test_power(test_roots):
     for name in ("report", "instance_power"):
         assert_nonempty_file(result.output_path(name))
     instance_power_text = result.output_path("instance_power").read_text(encoding="utf-8")
-    assert "# iEMIR_INSTANCE_POWER_V2" in instance_power_text
+    assert instance_power_text.startswith("# mode=average\nwindow_index\tbegin_time_ns\tend_time_ns\tinstance_name\t")
 
 
 def test_lvs(test_roots):

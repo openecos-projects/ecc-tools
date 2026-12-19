@@ -52,6 +52,7 @@
 
 namespace idb {
 class IdbRegion;
+class IdbInstanceList;
 
 class IdbInstance : public IdbObject
 {
@@ -61,14 +62,18 @@ class IdbInstance : public IdbObject
 
   // getter
   std::string& get_name() { return _name; }
+  const std::string& get_name() const { return _name; }
   // string get_master_name(){return _cell_master->get_name();}
   IdbCellMaster* get_cell_master() { return _cell_master; }
-  IdbPins* get_pin_list() { return _pin_list; }
+  IdbPins* get_pin_list();
+  IdbPins* get_existing_pin_list() { return &_pin_list; }
+  IdbPin* find_existing_pin(std::string_view pin_name);
+  void ensure_pg_pins();
   IdbPin* get_pin(std::string pin_name);
   IdbPin* get_pin_by_term(std::string term_name);
   IdbPin* get_pin_Q()
   {
-    for (IdbPin* pin : _pin_list->get_pin_list()) {
+    for (IdbPin* pin : _pin_list.get_pin_list()) {
       if (pin->is_Q_output()) {
         return pin;
       }
@@ -94,7 +99,7 @@ class IdbInstance : public IdbObject
   bool is_unplaced() { return _status == IdbPlacementStatus::kUnplaced; }
   bool is_cover() { return _status == IdbPlacementStatus::kCover; }
   IdbOrient& get_orient() { return _orient; }
-  IdbCoordinate<int32_t>* get_coordinate() { return _coordinate; }
+  IdbCoordinate<int32_t>* get_coordinate() { return &_coordinate; }
   IdbCoordinate<int32_t> get_origin_coordinate();
   int get_logic_pin_num();
   uint get_connected_pin_num();
@@ -105,10 +110,12 @@ class IdbInstance : public IdbObject
   IdbRouteHalo* get_route_halo() { return _route_halo; }
   bool has_route_halo() { return _route_halo == nullptr ? false : true; }
 
-  vector<IdbLayerShape*>& get_obs_box_list() { return _obs_box_list; }
+  vector<IdbLayerShape*>& get_obs_box_list();
+  const vector<IdbLayerShape*>& cached_obs_boxes() const;
+  void visit_obs_shapes(const std::function<void(const IdbPin::PortShape&)>& visit);
 
   // setter
-  void set_name(string name) { _name = name; }
+  void set_name(string name);
   // void set_cell_master_name(string name){_master_name = name;}
   void set_cell_master(IdbCellMaster* cell_master);
   void set_pin_list();
@@ -147,13 +154,22 @@ class IdbInstance : public IdbObject
   void transformCoordinate(int32_t& coord_x, int32_t& coord_y);
 
  private:
+  friend class IdbInstanceList;
+  IdbInstanceList* _name_owner = nullptr;
   std::string _name;
   // string _master_name;
   IdbCellMaster* _cell_master;
-  IdbPins* _pin_list;
+  IdbPin* add_term_pin(IdbTerm* term);
+  void update_pin_geometry(IdbPin* pin);
+  void invalidate_geometry();
+
+  IdbPins _pin_list;
+  bool _pg_pins_pending = false;
+  bool _pin_geometry_initialized = false;
+  bool _has_obs_geometry = false;
   IdbInstanceType _type;
   IdbPlacementStatus _status;
-  IdbCoordinate<int32_t>* _coordinate;
+  IdbCoordinate<int32_t> _coordinate;
   IdbOrient _orient;
   // IdbSiteProperty* _site_property;
 
@@ -163,7 +179,7 @@ class IdbInstance : public IdbObject
 
   IdbHalo* _halo;
   IdbRouteHalo* _route_halo;
-  vector<IdbLayerShape*> _obs_box_list;
+  std::unique_ptr<vector<IdbLayerShape*>> _obs_box_list;
 
   // region
   // Group
@@ -174,7 +190,7 @@ class IdbInstance : public IdbObject
 class IdbInstanceList
 {
  public:
-  IdbInstanceList();
+  explicit IdbInstanceList(bool indexed = false);
   ~IdbInstanceList();
 
   // getter
@@ -216,7 +232,7 @@ class IdbInstanceList
   uint64_t get_area_physics();
   uint64_t get_area_clock();
 
-  IdbInstance* find_instance(string name);
+  IdbInstance* find_instance(std::string_view name);
   IdbInstance* find_instance(size_t index);
   bool rename_instance(string old_name, string new_name);
   vector<IdbInstance*> find_instance_by_master(string master_name);
@@ -255,13 +271,16 @@ class IdbInstanceList
   void reset(bool delete_memory = true);
 
   // operator
-  void init(int32_t size) { _instance_list.reserve(size); }
+  void init(int32_t size);
   int32_t get_pin_list_by_names(vector<string> pin_name_list, IdbPins* pin_list, IdbInstanceList* instance_list);
 
  private:
   uint64_t _mutex_index = 0;
   std::vector<IdbInstance*> _instance_list;
-  std::unordered_map<string, IdbInstance*> _instance_map;
+  using NameIndex = std::unordered_map<std::string_view, IdbInstance*>;
+  std::unique_ptr<NameIndex> _instance_map;
+  std::unique_ptr<std::unordered_set<IdbInstance*>> _ref_index;
+  void index_reference(IdbInstance* instance);
 };
 
 }  // namespace idb

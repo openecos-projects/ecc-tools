@@ -39,7 +39,7 @@ bool isRegisterOutput(const Database& database, const ExceptionObject& object)
   if (constraint != constraints.end() && !constraint->second.get_input_delay_list().empty())
     return false;
   const auto& instances = database.network().instances();
-  auto instance = instances.find(pin->second.get_instance_name());
+  auto instance = instances.find(pin->second.get_instance_name(database.strings()));
   if (instance == instances.end() || !instance->second.get_is_sequential())
     return false;
   const auto& cells = database.liberty().get_cell_map();
@@ -47,7 +47,7 @@ bool isRegisterOutput(const Database& database, const ExceptionObject& object)
   if (cell == cells.end())
     return false;
   const auto& ports = cell->second.get_port_map();
-  auto port = ports.find(pin->second.get_pin_name());
+  auto port = ports.find(pin->second.get_pin_name(database.strings()));
   return port != ports.end() && port->second.get_is_output() && !port->second.get_is_input();
 }
 

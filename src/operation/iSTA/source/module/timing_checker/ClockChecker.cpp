@@ -9,6 +9,7 @@
 #include <tuple>
 
 #include "ClockReconvergenceCalculator.hpp"
+#include "PhaseProgress.hpp"
 #include "graph/TimingStateQuery.hpp"
 
 namespace ista {
@@ -39,7 +40,9 @@ std::vector<ClockCheck> ClockChecker::check()
   std::map<std::tuple<std::string, std::string, TimingCheckType, TransType>, ClockCheck> worst;
   const auto& factors = _database.sdc().timingDerates();
   ClockReconvergenceCalculator reconvergence(_database);
+  PhaseProgress progress("clock_check", "instances", _database.network().instances().size());
   for (const auto& [instance_name, instance] : _database.network().instances()) {
+    progress.visit();
     auto cell = _database.liberty().get_cell_map().find(instance.get_cell_name());
     if (cell == _database.liberty().get_cell_map().end())
       continue;
@@ -132,6 +135,7 @@ std::vector<ClockCheck> ClockChecker::check()
   std::vector<ClockCheck> results;
   for (auto& [key, check] : worst)
     results.push_back(std::move(check));
+  progress.finish();
   return results;
 }
 }  // namespace ista

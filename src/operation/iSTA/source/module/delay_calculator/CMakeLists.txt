@@ -12,8 +12,9 @@ target_include_directories(ista_dmp_ceff_calculator PUBLIC ${CMAKE_CURRENT_SOURC
 add_library(ista_dmp_delay_calculator dmp/DmpDelayCalculator.cpp)
 target_link_libraries(ista_dmp_delay_calculator PUBLIC ista_delay_data PRIVATE ista_dmp_ceff_calculator)
 target_include_directories(ista_dmp_delay_calculator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/dmp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_library(ista_arnoldi_delay_calculator arnoldi/ArnoldiDelayCalculator.cpp arnoldi/ArnoldiWaveformSolver.cpp)
-target_link_libraries(ista_arnoldi_delay_calculator PUBLIC ista_model PRIVATE Eigen3::Eigen)
+add_library(ista_arnoldi_delay_calculator arnoldi/ArnoldiDelayCalculator.cpp arnoldi/ArnoldiWaveformSolver.cpp arnoldi/ArnoldiBatchCalculator.cpp)
+target_link_libraries(ista_arnoldi_delay_calculator PUBLIC ista_model PRIVATE Eigen3::Eigen OpenMP::OpenMP_CXX)
+target_compile_definitions(ista_arnoldi_delay_calculator PRIVATE EIGEN_DONT_PARALLELIZE)
 target_include_directories(ista_arnoldi_delay_calculator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/arnoldi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # One interconnect component: loads -> rooted RC models -> driver/receiver responses.

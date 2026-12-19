@@ -57,10 +57,11 @@ class FastStaDriverResponseMemo
     std::shared_ptr<Data> _data;
     std::unordered_map<std::string, std::size_t> _models;
   };
-  FastStaDriverResponseMemo();
+  explicit FastStaDriverResponseMemo(std::size_t workers = 1U);
   auto prepare(const std::unordered_map<std::string, FastStaLibertyCell>& models,
                const std::unordered_map<std::string, FastStaLibertyCell>* clock_receivers = nullptr) -> Frame;
   auto counters() const -> Counters;
+  void releaseLoadResponses();
 
  private:
   std::shared_ptr<Data> _data;

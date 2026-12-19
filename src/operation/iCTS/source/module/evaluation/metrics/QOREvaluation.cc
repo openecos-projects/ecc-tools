@@ -23,8 +23,10 @@
 
 #include "evaluation/metrics/QOREvaluation.hh"
 
+#include <omp.h>
 #include <stdint.h>
 
+#include <exception>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -106,18 +108,29 @@ auto QorEvaluation::evaluate(QorEvaluationModel& model) -> void
     }
     summary.clock_member_buffer_count += clock_member_buffer_count;
 
-    for (auto* net : clock_dag.reachableNets(clock)) {
-      if (net == nullptr) {
-        continue;
+    const auto nets = clock_dag.reachableNets(clock);
+    const std::unordered_set<const Pin*> clock_loads(clock->get_loads().begin(), clock->get_loads().end());
+    std::vector<std::optional<qor_evaluation::ClockNetMeasurement>> measurements(nets.size());
+    std::vector<std::exception_ptr> errors(nets.size());
+    const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && nets.size() > static_cast<std::size_t>(workers))
+    for (std::ptrdiff_t index = 0; index < std::ssize(nets); ++index) {
+      auto* net = nets[index];
+      try {
+        if (net != nullptr) {
+          measurements[index] = qor_evaluation::MeasureClockNet(
+              {.config = &config, .wrapper = &wrapper, .net = net, .role = qor_evaluation::ClassifyClockNet(*clock, net, clock_loads)});
+        }
+      } catch (...) {
+        errors[index] = std::current_exception();
       }
-      if (auto measurement = qor_evaluation::MeasureClockNet(qor_evaluation::ClockNetMeasurementInput{
-              .config = &config,
-              .wrapper = &wrapper,
-              .net = net,
-              .role = qor_evaluation::ClassifyClockNet(*clock, net),
-          });
-          measurement.has_value()) {
-        clock_net_measurements.push_back(*measurement);
+    }
+    for (std::size_t index = 0U; index < measurements.size(); ++index) {
+      if (errors[index]) {
+        std::rethrow_exception(errors[index]);
+      }
+      if (measurements[index]) {
+        clock_net_measurements.push_back(*measurements[index]);
       }
     }
   }

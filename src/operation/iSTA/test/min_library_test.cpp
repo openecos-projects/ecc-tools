@@ -62,12 +62,12 @@ void design(Database& db)
     net.set_pin_name_list({member, full});
     for (const auto& name : {member, full}) {
       auto& pin = db.network().pins()[name];
-      pin.set_full_name(name);
-      pin.set_pin_name(member);
+      pin.set_full_name(db.strings(), name);
+      pin.set_pin_name(db.strings(), member);
       pin.set_is_port(name == member);
-      pin.set_instance_name(name == member ? "" : "u");
+      pin.set_instance_name(db.strings(), name == member ? "" : "u");
       pin.set_direction(member == "Y" ? PinDirection::kOutput : PinDirection::kInput);
-      pin.set_net_name(member);
+      pin.set_net_name(db.strings(), member);
     }
     instance.get_pin_name_list().push_back(full);
   }
@@ -162,7 +162,7 @@ void scalarSdf(Database& db)
   for (bool has_variant : {false, true}) {
     if (has_variant)
       arc.get_timing_arc_list().emplace_back();
-    auto values = SdfValueExtractor(db).cellArcDelays(arc);
+    auto values = SdfValueExtractor(db).cellArcDelays(db.network().instances().at("u"), arc);
     auto& delay = values.at({});
     require(delay.get_rise_min_delay() == .9 && delay.get_fall_min_delay() == .9 && !delay.get_rise_max_delay() && !delay.get_fall_max_delay(),
             "scalar SDF fallback invented an inactive analysis lane");

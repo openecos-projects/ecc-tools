@@ -48,6 +48,81 @@
 namespace icts {
 namespace {
 
+TEST(ClockRouteClearance, FixedRoutingMetalPreservesLazyPgPinsAndPortBoxes)
+{
+  idb::IdbLayout layout;
+  idb::IdbCellMaster master;
+  idb::IdbDesign design(&layout);
+  auto* layer = layout.get_layers()->set_layer("metal", "ROUTING");
+  ASSERT_NE(layer, nullptr);
+  master.set_type(idb::CellMasterType::kBlock);
+  master.set_width(40);
+  master.set_height(20);
+  auto* supply = master.add_term("supply");
+  supply->set_type(idb::IdbConnectType::kPower);
+  auto* signal = master.add_term("signal");
+  auto* ground = master.add_term("ground");
+  ground->set_type(idb::IdbConnectType::kGround);
+  for (auto* term : {supply, signal, ground}) {
+    auto* shape = term->add_port()->add_layer_shape();
+    shape->set_layer(layer);
+    shape->add_rect(1, 2, 9, 12);
+  }
+  auto* obstruction = master.add_obs()->add_obs_layer()->get_shape();
+  obstruction->set_layer(layer);
+  obstruction->add_rect(10, 4, 20, 8);
+
+  auto* fixed = design.get_instance_list()->add_instance("fixed");
+  fixed->set_cell_master(&master);
+  fixed->set_status_fixed();
+  fixed->set_orient(idb::IdbOrient::kS_R180, false);
+  fixed->set_coodinate(300, 400);
+  auto* signal_pin = fixed->find_existing_pin("signal");
+  auto* ground_pin = fixed->get_pin_by_term("ground");
+  ASSERT_NE(signal_pin, nullptr);
+  ASSERT_NE(ground_pin, nullptr);
+  signal_pin->set_net_name("signal_net");
+  idb::IdbSpecialNet ground_net;
+  ground_net.set_net_name("ground_net");
+  ground_pin->set_special_net(&ground_net);
+  ASSERT_EQ(fixed->get_existing_pin_list()->get_pin_num(), 2);
+
+  Wrapper wrapper;
+  wrapper.set_idb_layout(&layout);
+  wrapper.set_idb_design(&design);
+  const auto metal = wrapper.queryPlacedPinRoutingMetal();
+  if (!metal.has_value()) {
+    FAIL() << "Placed routing metal unavailable";
+  }
+  const auto& pieces = *metal;
+  ASSERT_EQ(pieces.size(), 4U);
+  EXPECT_EQ(fixed->get_existing_pin_list()->get_pin_num(), 2);
+  EXPECT_TRUE(signal_pin->cached_port_boxes().empty());
+  EXPECT_TRUE(ground_pin->cached_port_boxes().empty());
+  EXPECT_TRUE(fixed->cached_obs_boxes().empty());
+  EXPECT_EQ(pieces[0].pin_name, "fixed/supply");
+  EXPECT_TRUE(pieces[0].net_name.empty());
+  EXPECT_EQ(pieces[1].pin_name, "fixed/signal");
+  EXPECT_EQ(pieces[1].net_name, "signal_net");
+  EXPECT_EQ(pieces[2].pin_name, "fixed/ground");
+  EXPECT_EQ(pieces[2].net_name, "ground_net");
+  EXPECT_TRUE(pieces[3].pin_name.empty());
+  EXPECT_EQ(pieces[3].metal.rect, (ClockWireRect{320, 412, 330, 416}));
+
+  const auto& pins = fixed->get_pin_list()->get_pin_list();
+  ASSERT_EQ(pins.size(), 3U);
+  for (std::size_t i = 0; i < pins.size(); ++i) {
+    const auto& boxes = pins[i]->get_port_box_list();
+    ASSERT_EQ(boxes.size(), 1U);
+    auto* rect = boxes.front()->get_rect(0);
+    const auto& piece = pieces[i];
+    EXPECT_EQ(piece.metal.rect, (ClockWireRect{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()}));
+    EXPECT_EQ(piece.metal.layer_id, static_cast<unsigned char>(layer->get_id()));
+    EXPECT_EQ(piece.inst_name, "fixed");
+    EXPECT_TRUE(piece.hard_obstacle);
+  }
+}
+
 TEST(ClockRouteClearance, SharedLayeredTrunkIsLegalizedOnceAfterBranchMerge)
 {
   ClockWireTechnology technology;
@@ -285,7 +360,7 @@ TEST(ClockRouteClearance, UpperBypassSharesMacroCapacityAndClearsSpecialNetMetal
   FastStaContext context;
   context.wrapper = &wrapper;
   FastStaNet clock;
-  clock.name = "clock";
+  clock.setName("clock");
   for (const auto x : {150, 310}) {
     const int macro_x = x == 150 ? 100 : 300;
     std::vector<ClockWireSite> sites{{"start", {x, 50}, {}, {}, {}}, {"end", {x, 250}, {}, {}, {}}};
@@ -398,25 +473,27 @@ TEST(ClockRouteClearance, FixedClockBufferPinMetalRemainsObstacleForOtherClockNe
   wrapper.set_idb_layout(&layout);
   wrapper.set_idb_design(&design);
   const auto technology = wrapper.queryClockWireTechnology(1, {1U, 2U});
-  ASSERT_TRUE(technology.has_value());
+  if (!technology.has_value()) {
+    FAIL() << "Clock routing technology unavailable";
+  }
 
-  const auto make_node = [](FastStaNodeKind kind, std::string name, std::string inst_name, std::string pin_name, std::string cell_master, FastStaPoint location,
-                            std::optional<CellOrientation> orientation) -> FastStaNode {
+  const auto make_node = [](FastStaNodeKind kind, std::string name, std::string inst_name, const std::string& pin_name, std::string cell_master,
+                            FastStaPoint location, std::optional<CellOrientation> orientation) -> FastStaNode {
     FastStaNode node;
     node.kind = kind;
-    node.name = std::move(name);
-    node.inst_name = std::move(inst_name);
-    node.pin_name = std::move(pin_name);
-    node.cell_master = std::move(cell_master);
+    node.setName(std::move(name));
+    node.setInstName(std::move(inst_name));
+    node.setPinName(pin_name);
+    node.setCellMaster(std::move(cell_master));
     node.location = location;
     node.physical_orientation = orientation;
     return node;
   };
   const auto make_net = [](std::string name, FastStaNodeId driver_id, std::vector<FastStaNodeId> load_ids) -> FastStaNet {
     FastStaNet net;
-    net.name = std::move(name);
-    net.driver_node_id = driver_id;
-    net.load_node_ids = std::move(load_ids);
+    net.setName(std::move(name));
+    net.setDriver(driver_id);
+    net.mutableLoads() = std::move(load_ids);
     net.domain = FastStaNetDomain::kClock;
     return net;
   };
@@ -435,7 +512,7 @@ TEST(ClockRouteClearance, FixedClockBufferPinMetalRemainsObstacleForOtherClockNe
   };
 
   FastStaNet other_clock;
-  other_clock.name = "other_clock";
+  other_clock.setName("other_clock");
   std::vector<ClockWireSite> sites{{"start", {150, 50}, {}, {}, {}}, {"end", {150, 250}, {}, {}, {}}};
   std::vector<ClockWireLeg> wires{{0, 1, technology->vertical_layer, false, {}, {}}};
   const auto failure = FastStaClockWire::assignPhysicalLayers(context, other_clock, *technology, sites, wires);
@@ -455,6 +532,178 @@ TEST(ClockRouteClearance, FixedClockBufferPinMetalRemainsObstacleForOtherClockNe
     }
   }
   EXPECT_FALSE(crossed_pin_metal);
+}
+
+TEST(ClockRouteClearance, NarrowOffTrackMacroPinExpandBuildsLayeredRcAndCapacitance)
+{
+  idb::IdbLayout layout;
+  idb::IdbDesign design(&layout);
+  layout.get_units()->set_microns_dbu(1000);
+  auto* die = layout.get_die();
+  ASSERT_NE(die, nullptr);
+  die->add_point(0, 0);
+  die->add_point(10000, 10000);
+
+  std::array<idb::IdbLayerRouting*, 3> layers{};
+  const std::array names{"MET1", "MET2", "MET3"};
+  for (std::size_t i = 0; i < layers.size(); ++i) {
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(names[i], "ROUTING"));
+    ASSERT_NE(layer, nullptr);
+    layer->set_direction(i == 1U ? idb::IdbLayerDirection::kVertical : idb::IdbLayerDirection::kHorizontal);
+    layer->set_width(i == 0U ? 90 : 100);
+    layer->set_pitch({idb::IdbLayerOrientType::kBothXY, 200, 200});
+    layer->set_offset({idb::IdbLayerOrientType::kBothXY, 100, 100});
+    layer->set_resistance(0.1);
+    layer->set_capacitance(0.0001);
+    layer->set_edge_capacitance(0.00005);
+    layout.get_layers()->add_routing_layer(layer);
+    layers[i] = layer;
+    if (i > 0U) {
+      auto* via = layout.get_via_list()->add_via(std::string("VIA") + std::to_string(i))->get_instance();
+      via->set_default(true);
+      via->set_resistance(2.5);
+      via->get_bottom_layer_shape()->set_layer(layers[i - 1U]);
+      via->get_top_layer_shape()->set_layer(layer);
+      if (i == 1U) {
+        via->get_bottom_layer_shape()->add_rect(-85, -50, 85, 50);
+        via->get_top_layer_shape()->add_rect(-50, -85, 50, 85);
+      } else {
+        via->get_bottom_layer_shape()->add_rect(-50, -85, 50, 85);
+        via->get_top_layer_shape()->add_rect(-85, -50, 85, 50);
+      }
+    }
+  }
+
+  auto* macro_master = layout.get_cell_master_list()->set_cell_master("NARROW_SRAM");
+  ASSERT_NE(macro_master, nullptr);
+  macro_master->set_type(idb::CellMasterType::kBlock);
+  macro_master->set_width(4000);
+  macro_master->set_height(4000);
+  auto* clk_term = macro_master->add_term("CLK");
+  ASSERT_NE(clk_term, nullptr);
+  clk_term->set_direction(idb::IdbConnectDirection::kInput);
+  clk_term->set_average_position(2380, 205);
+  auto* clk_port = clk_term->add_port();
+  for (auto* layer : layers) {
+    auto* shape = clk_port->add_layer_shape();
+    shape->set_layer(layer);
+    // Local width 180 DBU centered at x=2380 (global 3380: off V-track 3300/3500).
+    shape->add_rect(2290, 0, 2470, 410);
+    auto* obs = macro_master->add_obs()->add_obs_layer()->get_shape();
+    obs->set_layer(layer);
+    obs->add_rect(0, 0, 2240, 4000);
+    obs->add_rect(2520, 0, 4000, 4000);
+    obs->add_rect(2240, 460, 2520, 4000);
+  }
+
+  auto* drv_master = layout.get_cell_master_list()->set_cell_master("CLK_DRV");
+  ASSERT_NE(drv_master, nullptr);
+  drv_master->set_type(idb::CellMasterType::kCore);
+  drv_master->set_width(400);
+  drv_master->set_height(400);
+  auto* drv_term = drv_master->add_term("Y");
+  ASSERT_NE(drv_term, nullptr);
+  drv_term->set_direction(idb::IdbConnectDirection::kOutput);
+  drv_term->set_average_position(200, 200);
+  auto* drv_shape = drv_term->add_port()->add_layer_shape();
+  drv_shape->set_layer(layers[1]);
+  drv_shape->add_rect(100, 100, 300, 300);
+
+  auto* macro_inst = design.get_instance_list()->add_instance("u_sram");
+  ASSERT_NE(macro_inst, nullptr);
+  macro_inst->set_cell_master(macro_master);
+  ASSERT_TRUE(design.placeInstance("u_sram", 1000, 3200, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kFixed));
+
+  auto* drv_inst = design.get_instance_list()->add_instance("u_drv");
+  ASSERT_NE(drv_inst, nullptr);
+  drv_inst->set_cell_master(drv_master);
+  ASSERT_TRUE(design.placeInstance("u_drv", 3100, 1900, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kPlaced));
+
+  auto* clk_pin = macro_inst->get_pin_list()->find_pin_by_term("CLK");
+  auto* drv_pin = drv_inst->get_pin_list()->find_pin_by_term("Y");
+  ASSERT_NE(clk_pin, nullptr);
+  ASSERT_NE(drv_pin, nullptr);
+  auto* idb_net = design.get_net_list()->add_net("clk_leaf", idb::IdbConnectType::kClock);
+  idb_net->add_instance_pin(drv_pin);
+  idb_net->add_instance_pin(clk_pin);
+
+  Wrapper wrapper;
+  wrapper.set_idb_layout(&layout);
+  wrapper.set_idb_design(&design);
+
+  FastStaContext context;
+  context.wrapper = &wrapper;
+  context.dbu_per_um = 1000;
+  context.routing_layer = 2;
+  context.clock_layers = {2U, 3U};
+  FastStaNode drv_node;
+  drv_node.kind = FastStaNodeKind::kBufferOutput;
+  drv_node.setName("u_drv/Y");
+  drv_node.setInstName("u_drv");
+  drv_node.setPinName("Y");
+  drv_node.setCellMaster("CLK_DRV");
+  drv_node.location = {3300, 2100};
+
+  FastStaNode sram_node;
+  sram_node.kind = FastStaNodeKind::kSink;
+  sram_node.setName("u_sram/CLK");
+  sram_node.setInstName("u_sram");
+  sram_node.setPinName("CLK");
+  sram_node.setCellMaster("NARROW_SRAM");
+  sram_node.location = {3380, 3405};
+
+  context.nodes = {drv_node, sram_node};
+
+  FastStaNet net;
+  net.setName("clk_leaf");
+  net.domain = FastStaNetDomain::kClock;
+  net.setDriver(0U);
+  net.mutableLoads() = {1U};
+  auto& parasitic = net.editParasitic();
+  FastStaRcNode rc_drv;
+  rc_drv.location = {3300, 2100};
+  rc_drv.terminal_node_id = 0U;
+  rc_drv.editDetails().terminals = {0U};
+  FastStaRcNode rc_sram;
+  rc_sram.location = {3380, 3405};
+  rc_sram.terminal_node_id = 1U;
+  rc_sram.editDetails().terminals = {1U};
+  parasitic.rc_nodes = {rc_drv, rc_sram};
+  parasitic.rc_edges = {{.from = 0U, .to = 1U, .resistance_ohm = 1.0}};
+  parasitic.setRootRcNodeId(0U);
+  context.nets.push_back(std::move(net));
+
+  const auto failure = FastStaClockWire::expand(context, context.nets.front());
+  ASSERT_FALSE(failure) << failure.value_or("");
+
+  const auto& rc = context.nets.front().parasitic();
+  ASSERT_FALSE(rc.rc_nodes.empty());
+  EXPECT_EQ(rc.rc_edges.size(), rc.rc_nodes.size() - 1U);
+  double total_r = 0.0;
+  double total_edge_c = 0.0;
+  bool found_off_track_vertical_stub = false;
+  for (const auto& edge : rc.rc_edges) {
+    total_r += edge.resistance_ohm;
+    total_edge_c += edge.capacitance_pf;
+    const auto& from = rc.rc_nodes.at(edge.from);
+    const auto& to = rc.rc_nodes.at(edge.to);
+    if (from.location.x_dbu == 3380 && to.location.x_dbu == 3380 && from.location.y_dbu != to.location.y_dbu) {
+      found_off_track_vertical_stub = true;
+      EXPECT_EQ(from.details().routing_layer, 1);
+      EXPECT_EQ(to.details().routing_layer, 1);
+      // 400 DBU vertical stub on MET2 (sheet R 0.1 ohm/sq, width 100 DBU) => 0.4 ohm.
+      EXPECT_NEAR(edge.resistance_ohm, 0.4, 1e-12);
+    }
+  }
+  EXPECT_TRUE(found_off_track_vertical_stub);
+  // Total wire length = 400 (off-track stub) + 80 (horiz jog) + 1000 (vertical trunk) = 1480 DBU => 1.48 ohm, plus VIA1 (2.5 ohm).
+  EXPECT_NEAR(total_r, 3.98, 1e-9);
+  EXPECT_GT(total_edge_c, 0.0);
+  double total_node_c = 0.0;
+  for (const auto& node : rc.rc_nodes) {
+    total_node_c += node.wire_cap_pf;
+  }
+  EXPECT_NEAR(total_node_c, total_edge_c, 1e-12);
 }
 
 }  // namespace

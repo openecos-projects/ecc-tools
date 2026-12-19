@@ -540,6 +540,7 @@ void registerIgnoredTimingConstraintCommands(SdcCommand& interpreter)
         "set_all_input_output_delays",
         "set_clock_gating_check",
         "set_max_area",
+        "remove_max_area",
 
         "set_operating_conditions",
 

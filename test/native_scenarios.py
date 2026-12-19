@@ -1016,11 +1016,11 @@ def power(manifest: dict[str, Any]) -> dict[str, Path]:
         "init_pw",
     )
     try:
-        _require(ecc_py.run_pw(), "run_pw")
+        power_dataset = ecc_py.run_pw(mode="average")
     finally:
         ecc_py.destroy_pw()
     report = output_dir / "power_reporter" / "power.rpt"
-    instance_power = output_dir / "power_reporter" / "instance_power.tsv"
+    instance_power = power_dataset.path
     for path in (report, instance_power):
         _require_file(path)
     return {"report": report, "instance_power": instance_power}

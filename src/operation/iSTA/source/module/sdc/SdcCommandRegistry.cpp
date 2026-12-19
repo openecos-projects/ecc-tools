@@ -40,6 +40,7 @@ void registerShellCommands(SdcCommand& interpreter)
   registerCommand<TclGetGeneratedClocks>(interpreter, "get_generated_clocks");
   registerConstraintCommand<TclRemoveClockLatency>(interpreter, "remove_clock_latency");
   registerConstraintCommand<TclRemoveClockUncertainty>(interpreter, "remove_clock_uncertainty");
+  registerConstraintCommand<TclRemoveMaxArea>(interpreter, "remove_max_area");
   registerConstraintCommand<TclRemovePropagatedClock>(interpreter, "remove_propagated_clock");
   registerConstraintCommand<TclResetPath>(interpreter, "reset_path");
   interpreter.createCmd("write_sdc", &writeSdcCommand);
@@ -86,6 +87,7 @@ void registerEnvironmentConstraintCommands(SdcCommand& interpreter)
   registerConstraintCommand<TclSetOutputDelay>(interpreter, "set_output_delay");
   registerConstraintCommand<TclSetInputTransition>(interpreter, "set_input_transition");
   registerConstraintCommand<TclSetLoad>(interpreter, "set_load");
+  registerConstraintCommand<TclSetMaxArea>(interpreter, "set_max_area");
   registerConstraintCommand<TclSetMaxFanout>(interpreter, "set_max_fanout");
   registerConstraintCommand<TclSetElectricalLimit>(interpreter, "set_max_transition");
   registerConstraintCommand<TclSetElectricalLimit>(interpreter, "set_max_capacitance");

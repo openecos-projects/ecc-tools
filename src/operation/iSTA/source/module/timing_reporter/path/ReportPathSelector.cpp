@@ -103,13 +103,32 @@ bool ReportPathSelector::less(const std::pair<std::string, TimingPath*>& left, c
   };
   if (key(left) != key(right))
     return key(left) < key(right);
-  auto point_less = [](auto& a, auto& b) {
-    return std::tuple{std::string_view(a.get_pin_name()), a.get_trans_type(), reportSlackOrder(a.get_arrival())}
-           < std::tuple{std::string_view(b.get_pin_name()), b.get_trans_type(), reportSlackOrder(b.get_arrival())};
+  if (left.second == right.second) return false;
+  // Compare ties directly in the compact predecessor snapshot. Expanding every
+  // tied candidate here would undo the report-side memory bound.
+  struct Points {
+    TimingPath& path;
+    bool compact;
+    std::vector<std::uint32_t> ids;
+    explicit Points(TimingPath& value) : path(value), compact(value.hasDeferredPoints()) {
+      if (compact) ids = path.traceStorage()->order(path.traceTail());
+    }
+    std::size_t size() const { return compact ? ids.size() : path.get_point_list().size(); }
+    auto key(std::size_t i) const {
+      if (compact) {
+        const auto& storage = *path.traceStorage();
+        const auto& node = storage.node(ids[i]);
+        return std::tuple{std::string_view(storage.name(node.names[TimingPathNode::kPin])), node.transition, reportSlackOrder(node.arrival)};
+      }
+      auto& point = path.get_point_list()[i];
+      return std::tuple{std::string_view(point.get_pin_name()), point.get_trans_type(), reportSlackOrder(point.get_arrival())};
+    }
   };
-  auto& a = left.second->get_point_list();
-  auto& b = right.second->get_point_list();
-  return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), point_less);
+  Points a(*left.second), b(*right.second);
+  for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+    if (a.key(i) != b.key(i)) return a.key(i) < b.key(i);
+  }
+  return a.size() < b.size();
 }
 
 std::vector<std::pair<std::string, TimingPath*>> ReportPathSelector::selectCandidates(std::vector<std::pair<std::string, TimingPath*>> timing_path_list,

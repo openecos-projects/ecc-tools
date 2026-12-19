@@ -50,7 +50,7 @@ auto add(Legalizer::RowReflowProblem& input, const std::string& name, int site, 
   input.cells.push_back({.name = name, .bounds = {100 + site * 10, 50, 100 + (site + width) * 10, 70}, .movable = movable});
 }
 
-auto oracle(const Legalizer::RowReflowProblem& input) -> std::optional<int64_t>
+auto oracle(const Legalizer::RowReflowProblem& input, std::optional<int> limit = std::nullopt) -> std::optional<int64_t>
 {
   const auto& row = input.row;
   std::vector<std::size_t> order(input.cells.size());
@@ -69,7 +69,7 @@ auto oracle(const Legalizer::RowReflowProblem& input) -> std::optional<int64_t>
     const auto width = (cell.bounds.get_max_x() - cell.bounds.get_min_x()) / row.pitch_x_dbu;
     for (int site = first_site; site + width <= row.count_x; ++site) {
       const auto x = row.origin.get_x() + site * row.pitch_x_dbu;
-      if (!cell.movable && x != cell.bounds.get_min_x()) {
+      if ((!cell.movable && x != cell.bounds.get_min_x()) || (limit && std::abs(x - cell.bounds.get_min_x()) > *limit)) {
         continue;
       }
       if (x < input.inserted_bounds.get_max_x() && x + width * row.pitch_x_dbu > input.inserted_bounds.get_min_x()) {
@@ -158,6 +158,43 @@ TEST(RowReflowTest, FixedInsertionMatchesExhaustiveOracleForSmallRows)
     }
   }
   EXPECT_GT(checked, 1000U);
+}
+
+TEST(RowReflowTest, NearestBoundedSlotMatchesExhaustiveSiteAndDisplacementSearch)
+{
+  for (int mask = 0; mask < 8; ++mask) {
+    for (int width = 1; width <= 4; ++width) {
+      for (int target = 0; target + width <= 12; ++target) {
+        auto input = problem(12, target, width);
+        add(input, "wide", 4, 4, mask & 1);
+        add(input, "first", 1, 2, mask & 2);
+        add(input, "last", 9, 2, mask & 4);
+        std::optional<std::pair<int, int64_t>> best;
+        for (int start = 0; start + width <= 12; ++start) {
+          auto at = input;
+          at.inserted_bounds = problem(12, start, width).inserted_bounds;
+          if (const auto cost = oracle(at, width * 10)) {
+            const auto key = std::pair{std::abs(start - target) * 10, *cost};
+            if (!best || key < *best)
+              best = key;
+          }
+        }
+        const auto actual = Legalizer::reflowRow(input, Legalizer::RowInsertion::kNearestBounded);
+        ASSERT_EQ(actual.success, best.has_value());
+        if (!best) {
+          EXPECT_TRUE(actual.original_origins.empty());
+          continue;
+        }
+        EXPECT_EQ(std::abs(actual.inserted_origin.get_x() - input.inserted_bounds.get_min_x()), best->first);
+        EXPECT_EQ(actual.total_displacement, best->second);
+        ASSERT_EQ(actual.original_origins.size(), input.cells.size());
+        for (std::size_t i = 0; i < input.cells.size(); ++i) {
+          const auto dx = actual.original_origins[i].get_x() - input.cells[i].bounds.get_min_x();
+          EXPECT_LE(std::abs(dx), input.cells[i].movable ? width * 10 : 0);
+        }
+      }
+    }
+  }
 }
 
 TEST(RowReflowTest, CascadedMovesPreserveFixedAnchorsAndInputOrder)

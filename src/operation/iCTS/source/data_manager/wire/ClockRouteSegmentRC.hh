@@ -48,6 +48,10 @@ struct ClockRouteSegmentRc
   double metal_width_um = 0.0;
   std::optional<double> configured_width_um = std::nullopt;
 
+  // For affine-only routing, a lower bound on the landing metal
+  // below the selected wire layer. Unknown stacks stay unpriced.
+  std::optional<double> access_stack_pf = std::nullopt;
+
   auto operator==(const ClockRouteSegmentRc& rhs) const -> bool = default;
 };
 

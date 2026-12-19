@@ -83,12 +83,12 @@ auto MakeNode(icts::FastStaNodeKind kind, std::string name, std::string inst_nam
 {
   icts::FastStaNode node;
   node.kind = kind;
-  node.name = std::move(name);
-  node.inst_name = std::move(inst_name);
-  node.pin_name = std::move(pin_name);
-  node.cell_master = std::move(cell_master);
+  node.setName(std::move(name));
+  node.setInstName(std::move(inst_name));
+  node.setPinName(pin_name);
+  node.setCellMaster(std::move(cell_master));
   node.location = location;
-  node.input_cap_pf = input_cap_pf;
+  node.setInputCapPf(input_cap_pf);
   node.incoming_net_id = incoming_net_id;
   node.output_net_ids = std::move(output_net_ids);
   return node;
@@ -98,11 +98,11 @@ auto MakeRcNode(std::string name, double wire_cap_pf, double pin_cap_pf, double 
     -> icts::FastStaRcNode
 {
   icts::FastStaRcNode node;
-  node.name = std::move(name);
+  node.editDetails().name = std::move(name);
   node.wire_cap_pf = wire_cap_pf;
   node.pin_cap_pf = pin_cap_pf;
-  node.cap_pf = cap_pf;
-  node.elmore_delay_ns = elmore_delay_ns;
+  node.editDetails().cap_pf = cap_pf;
+  node.editDetails().elmore_delay_ns = elmore_delay_ns;
   node.terminal_node_id = terminal_node_id;
   return node;
 }
@@ -113,7 +113,7 @@ auto MakeParasitic(std::vector<icts::FastStaRcNode> rc_nodes, std::vector<icts::
   icts::FastStaNetParasitic parasitic;
   parasitic.rc_nodes = std::move(rc_nodes);
   parasitic.rc_edges = std::move(rc_edges);
-  parasitic.root_rc_node_id = root_rc_node_id;
+  parasitic.setRootRcNodeId(root_rc_node_id);
   parasitic.pi = pi;
   parasitic.total_cap_pf = total_cap_pf;
   parasitic.pre_reduced_pi_elmore = pre_reduced_pi_elmore;
@@ -124,11 +124,11 @@ auto MakeNet(std::string name, icts::FastStaNodeId driver_node_id, std::vector<i
              icts::FastStaNetParasitic parasitic) -> icts::FastStaNet
 {
   icts::FastStaNet net;
-  net.name = std::move(name);
-  net.driver_node_id = driver_node_id;
-  net.load_node_ids = std::move(load_node_ids);
-  net.max_cap_pf = max_cap_pf;
-  net.parasitic = std::move(parasitic);
+  net.setName(std::move(name));
+  net.setDriver(driver_node_id);
+  net.mutableLoads() = std::move(load_node_ids);
+  net.editClockState().max_cap_pf = max_cap_pf;
+  net.editParasitic() = std::move(parasitic);
   return net;
 }
 
@@ -154,7 +154,6 @@ auto MakeTinyContext() -> icts::FastStaContext
   context.node_id_by_name = {{"clk_src", 0U}, {"buf/A", 1U}, {"buf/Y", 2U}, {"sink/CLK", 3U}};
   context.buffer_input_node_id_by_inst = {{"buf", 1U}};
   context.buffer_output_node_id_by_inst = {{"buf", 2U}};
-  context.node_id_by_location = {{{0, 0}, 0U}, {{1000, 0}, 1U}, {{2000, 0}, 3U}};
   context.nets = {
       MakeNet("clk_net", 0U, {1U}, 3.0,
               MakeParasitic({MakeRcNode("clk_net@0", 0.0, 0.0, 0.0, 0.0, 0U), MakeRcNode("clk_net@1", 0.0, 0.20, 0.20, 0.0, 1U)},
@@ -175,52 +174,52 @@ auto MakeClockAndLogicContext() -> icts::FastStaContext
   const auto logic_source_id = context.nodes.size();
   context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kSource, "data_src", "", "data_src", "", {}, 0.0, icts::kInvalidFastStaNetId, {}));
   context.nodes.back().domain = icts::FastStaNodeDomain::kLogic;
-  context.nodes.back().arrival_seed_early_ns = 0.0;
-  context.nodes.back().arrival_seed_late_ns = 0.0;
-  context.nodes.back().slew_seed_early_ns = 0.2;
-  context.nodes.back().slew_seed_late_ns = 0.2;
+  context.nodes.back().editSide().arrival_seed_early_ns = 0.0;
+  context.nodes.back().editSide().arrival_seed_late_ns = 0.0;
+  context.nodes.back().editSide().slew_seed_early_ns = 0.2;
+  context.nodes.back().editSide().slew_seed_late_ns = 0.2;
   const auto logic_sink_id = context.nodes.size();
   context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kSink, "data_sink", "", "data_sink", "BUF_X1", {}, 0.1, icts::kInvalidFastStaNetId, {}));
   context.nodes.back().domain = icts::FastStaNodeDomain::kLogic;
-  context.nodes.back().max_slew_ns = 1.0;
+  context.nodes.back().setUniformSlewLimit(1.0, false);
   context.node_id_by_name.emplace("data_src", logic_source_id);
   context.node_id_by_name.emplace("data_sink", logic_sink_id);
-  context.timing_arcs.push_back(icts::FastStaTimingArc{.from_node_id = logic_source_id,
-                                                       .to_node_id = logic_sink_id,
-                                                       .cell_master = "BUF_X1",
-                                                       .from_port = "A",
-                                                       .to_port = "Y",
-                                                       .positive_unate = true,
-                                                       .negative_unate = false,
-                                                       .clock_gate_boundary = false});
+  context.editLogicGraph().arcs.push_back(icts::FastStaTimingArc{.from_node_id = icts::FastStaPointIndexOf(logic_source_id),
+                                                                 .to_node_id = icts::FastStaPointIndexOf(logic_sink_id),
+                                                                 .cell_master = context.intern("BUF_X1"),
+                                                                 .from_port = context.intern("A"),
+                                                                 .to_port = context.intern("Y"),
+                                                                 .positive_unate = true,
+                                                                 .negative_unate = false,
+                                                                 .clock_gate_boundary = false});
   auto launch_arc = context.liberty_cell_by_master.at("BUF_X1").timing_arc;
   launch_arc.from_port = "CLK";
   launch_arc.to_port = "Q";
   launch_arc.edge_triggered = true;
   launch_arc.trigger_transition = icts::FastStaTransition::kRise;
   context.liberty_cell_by_master.at("BUF_X1").timing_arcs.push_back(std::move(launch_arc));
-  context.timing_launches.push_back(icts::FastStaTimingLaunch{.output_node_id = logic_source_id,
-                                                              .clock_node_id = 3U,
-                                                              .cell_master = "BUF_X1",
-                                                              .clock_port = "CLK",
-                                                              .output_port = "Q",
-                                                              .clock_transition = icts::FastStaTransition::kRise});
-  context.timing_checks.push_back(icts::FastStaTimingCheck{.data_node_id = logic_sink_id,
-                                                           .clock_node_id = 3U,
-                                                           .cell_master = "BUF_X1",
-                                                           .clock_port = "CLK",
-                                                           .data_port = "D",
-                                                           .kind = icts::FastStaTimingCheckKind::kSetup,
-                                                           .clock_transition = icts::FastStaTransition::kRise,
-                                                           .requirement_override_ns = 0.2});
-  context.timing_checks.push_back(icts::FastStaTimingCheck{.data_node_id = logic_sink_id,
-                                                           .clock_node_id = 3U,
-                                                           .cell_master = "BUF_X1",
-                                                           .clock_port = "CLK",
-                                                           .data_port = "D",
-                                                           .kind = icts::FastStaTimingCheckKind::kHold,
-                                                           .clock_transition = icts::FastStaTransition::kRise,
-                                                           .requirement_override_ns = 0.05});
+  context.editLogicGraph().launches.push_back(icts::FastStaTimingLaunch{.output_node_id = icts::FastStaPointIndexOf(logic_source_id),
+                                                                        .clock_node_id = 3U,
+                                                                        .cell_master = context.intern("BUF_X1"),
+                                                                        .clock_port = context.intern("CLK"),
+                                                                        .output_port = context.intern("Q"),
+                                                                        .clock_transition = icts::FastStaTransition::kRise});
+  context.editLogicGraph().checks.push_back(icts::FastStaTimingCheck{.data_node_id = icts::FastStaPointIndexOf(logic_sink_id),
+                                                                     .clock_node_id = 3U,
+                                                                     .cell_master = context.intern("BUF_X1"),
+                                                                     .clock_port = context.intern("CLK"),
+                                                                     .data_port = context.intern("D"),
+                                                                     .kind = icts::FastStaTimingCheckKind::kSetup,
+                                                                     .clock_transition = icts::FastStaTransition::kRise,
+                                                                     .requirement_override_ns = 0.2});
+  context.editLogicGraph().checks.push_back(icts::FastStaTimingCheck{.data_node_id = icts::FastStaPointIndexOf(logic_sink_id),
+                                                                     .clock_node_id = 3U,
+                                                                     .cell_master = context.intern("BUF_X1"),
+                                                                     .clock_port = context.intern("CLK"),
+                                                                     .data_port = context.intern("D"),
+                                                                     .kind = icts::FastStaTimingCheckKind::kHold,
+                                                                     .clock_transition = icts::FastStaTransition::kRise,
+                                                                     .requirement_override_ns = 0.05});
   return context;
 }
 
@@ -271,13 +270,14 @@ auto TimingStatesMatch(const icts::FastStaContext& lhs, const icts::FastStaConte
   for (std::size_t node_id = 0U; node_id < lhs.nodes.size(); ++node_id) {
     const auto& lhs_node = lhs.nodes.at(node_id);
     const auto& rhs_node = rhs.nodes.at(node_id);
-    if (lhs_node.cell_master != rhs_node.cell_master || lhs_node.timing.valid != rhs_node.timing.valid
-        || std::abs(lhs_node.timing.arrival_ns - rhs_node.timing.arrival_ns) > 1e-12 || std::abs(lhs_node.timing.slew_ns - rhs_node.timing.slew_ns) > 1e-12) {
+    if (lhs_node.cellMaster() != rhs_node.cellMaster() || lhs_node.clockTiming().valid != rhs_node.clockTiming().valid
+        || std::abs(lhs_node.clockTiming().arrival_ns - rhs_node.clockTiming().arrival_ns) > 1e-12
+        || std::abs(lhs_node.clockTiming().slew_ns - rhs_node.clockTiming().slew_ns) > 1e-12) {
       return false;
     }
     for (const auto early : {true, false}) {
-      const auto& lhs_timing = early ? lhs_node.early_timing : lhs_node.late_timing;
-      const auto& rhs_timing = early ? rhs_node.early_timing : rhs_node.late_timing;
+      const auto& lhs_timing = early ? lhs_node.side().early_timing : lhs_node.side().late_timing;
+      const auto& rhs_timing = early ? rhs_node.side().early_timing : rhs_node.side().late_timing;
       for (std::size_t transition = 0U; transition < 2U; ++transition) {
         const auto& lhs_point = lhs_timing.at(transition);
         const auto& rhs_point = rhs_timing.at(transition);

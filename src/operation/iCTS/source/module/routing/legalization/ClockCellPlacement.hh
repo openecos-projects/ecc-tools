@@ -18,6 +18,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,61 @@ class Design;
 class Inst;
 class Pin;
 class Wrapper;
+struct PreexistingInstEdit;
+struct ClockCellPlacementStatus;
+struct ClockCellPlacementPlan;
+struct ClockRowShiftPlan;
+
+class ClockPlacementCache
+{
+ public:
+  auto environment(const Wrapper& wrapper) -> std::shared_ptr<const CellPlacementEnvironment>;
+  auto spatialEnvironment(const Wrapper& wrapper) -> std::shared_ptr<const CellPlacementEnvironment>;
+  auto prepared(const Wrapper& wrapper) -> std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>;
+  auto preparedOccupied(const Wrapper& wrapper) -> std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>;
+  auto unoccupied(const Wrapper& wrapper) -> std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>;
+  auto nearby(const Wrapper& wrapper, const Rect<int>& bounds) -> std::vector<const PlacementInstance*>;
+  auto nearbyGenerated(const Design& design, const Wrapper& wrapper, std::span<const Rect<int>> bounds, std::vector<const PlacementInstance*>& overlaps)
+      -> ClockCellPlacementStatus;
+  auto release() -> void;
+  auto releaseInputInstances() -> void;
+  auto releaseGenerated() -> void;
+
+ private:
+  friend auto ApplyClockCellPlacementPlan(Design&, const ClockCellPlacementPlan&, ClockPlacementCache*) -> ClockCellPlacementStatus;
+  friend class ClockRowRepair;
+  struct PlacementIndex;
+  std::shared_ptr<const PlacementIndex> _index;
+  struct GeneratedPlacement;
+  std::shared_ptr<const GeneratedPlacement> _generated;
+  std::shared_ptr<const CellPlacementEnvironment> _environment;
+  std::shared_ptr<const CellPlacementEnvironment> _spatial_environment;
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> _unoccupied;
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> _prepared;
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> _prepared_occupied;
+};
+
+// Only a stalled electrical repair may borrow a local slot. Trial
+// placements are private until the entire edit passes timing and routing.
+class ClockRowRepair
+{
+ public:
+  ClockRowRepair(const Design& design, const Wrapper& wrapper, std::span<const LocalLegalization::CellPlacement> foreign);
+  ~ClockRowRepair();
+  ClockRowRepair(const ClockRowRepair&) = delete;
+  auto operator=(const ClockRowRepair&) -> ClockRowRepair& = delete;
+  auto plan(const LocalLegalization::OccupiedRows& occupied, LocalLegalization::CellProblem problem, std::span<const std::size_t> moving)
+      -> LocalLegalization::CellOutput;
+  auto stage(Design& design, std::span<const LocalLegalization::CellPlacement> generated) -> bool;
+  auto commit(ClockPlacementCache& cache) -> void;
+
+ private:
+  struct State;
+  std::unique_ptr<State> _state;
+  Design* _staged = nullptr;
+  std::vector<std::string> _names;
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> _after;
+};
 
 struct ClockCellPlacementTarget
 {
@@ -61,6 +117,7 @@ struct ClockCellPlacementPlan
   bool success = false;
   std::string failure_reason;
   std::vector<ClockCellPlacementUpdate> updates;
+  std::shared_ptr<const ClockRowShiftPlan> shifts{};
 };
 
 struct ClockCellPlacementStatus
@@ -69,8 +126,16 @@ struct ClockCellPlacementStatus
   std::string failure_reason;
 };
 
-auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const std::vector<ClockCellPlacementTarget>& targets) -> ClockCellPlacementPlan;
-auto ApplyClockCellPlacementPlan(Design& design, const ClockCellPlacementPlan& plan) -> ClockCellPlacementStatus;
+auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const std::vector<ClockCellPlacementTarget>& targets,
+                             bool reserve_placed_occupancy = false, ClockPlacementCache* cache = nullptr) -> ClockCellPlacementPlan;
+// Returns a local, uncommitted plan. In row-displacement mode the gates stay
+// at their original poses and only standard cells intersecting a gate move.
+auto PlanClockGateResizePlacement(const Design& design, const Wrapper& wrapper, std::span<const PreexistingInstEdit> targets, bool displace_neighbors,
+                                  ClockPlacementCache& cache) -> std::optional<std::vector<PreexistingInstEdit>>;
+auto ValidateClockGateResizePlacements(const Design& design, const Wrapper& wrapper, const std::vector<PreexistingInstEdit>& edits,
+                                       std::vector<std::string>* overlapping_buffers = nullptr, ClockPlacementCache* cache = nullptr)
+    -> ClockCellPlacementStatus;
+auto ApplyClockCellPlacementPlan(Design& design, const ClockCellPlacementPlan& plan, ClockPlacementCache* cache = nullptr) -> ClockCellPlacementStatus;
 // Verify current footprint/pin feasibility of explicitly edited generated cells
 // against input hard obstacles. This does not certify final overlap-free layout;
 // ordinary placed cells and provisional clock overlaps use external legalization.

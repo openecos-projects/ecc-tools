@@ -27,71 +27,19 @@
 #include "common/TransType.hpp"
 #include "graph/ArcType.hpp"
 #include "liberty/TimingCheckType.hpp"
+#include "path/TimingPathStorage.hpp"
 
 namespace ista {
-
-class TimingPathPoint
-{
- public:
-  TimingPathPoint() = default;
-  ~TimingPathPoint() = default;
-  // getter
-  std::string& get_pin_name() { return _pin_name; }
-  std::string& get_instance_name() { return _instance_name; }
-  std::string& get_cell_name() { return _cell_name; }
-  std::string& get_net_name() { return _net_name; }
-  std::string& get_arc_name() { return _arc_name; }
-  std::string& get_source_pin() { return _source_pin; }
-  std::string& get_sink_pin() { return _sink_pin; }
-  ArcType get_arc_type() const { return _arc_type; }
-  double get_arc_delay() const { return _arc_delay; }
-  double get_arrival() const { return _arrival; }
-  double get_required() const { return _required; }
-  double get_slack() const { return _slack; }
-  TransType get_trans_type() const { return _trans_type; }
-  bool rcFailed() const { return _rc_failed; }
-  bool rcNonbounding() const { return _rc_nonbounding; }
-  void setRcFailed(bool value) { _rc_failed = value; }
-  void setRcNonbounding(bool value) { _rc_nonbounding = value; }
-  // setter
-  void set_pin_name(const std::string& pin_name) { _pin_name = pin_name; }
-  void set_instance_name(const std::string& instance_name) { _instance_name = instance_name; }
-  void set_cell_name(const std::string& cell_name) { _cell_name = cell_name; }
-  void set_net_name(const std::string& net_name) { _net_name = net_name; }
-  void set_arc_name(const std::string& arc_name) { _arc_name = arc_name; }
-  void set_source_pin(const std::string& source_pin) { _source_pin = source_pin; }
-  void set_sink_pin(const std::string& sink_pin) { _sink_pin = sink_pin; }
-  void set_arc_type(const ArcType& arc_type) { _arc_type = arc_type; }
-  void set_arc_delay(const double arc_delay) { _arc_delay = arc_delay; }
-  void set_arrival(const double arrival) { _arrival = arrival; }
-  void set_required(const double required) { _required = required; }
-  void set_slack(const double slack) { _slack = slack; }
-  void set_trans_type(const TransType& trans_type) { _trans_type = trans_type; }
-  // function
-
- private:
-  std::string _pin_name;
-  std::string _instance_name;
-  std::string _cell_name;
-  std::string _net_name;
-  std::string _arc_name;
-  std::string _source_pin;
-  std::string _sink_pin;
-  ArcType _arc_type = ArcType::kNone;
-  double _arc_delay = 0.0;
-  double _arrival = 0.0;
-  double _required = 0.0;
-  double _slack = 0.0;
-  TransType _trans_type = TransType::kNone;
-  bool _rc_failed = false;
-  bool _rc_nonbounding = false;
-};
 
 class TimingPath
 {
  public:
   TimingPath() = default;
   ~TimingPath() = default;
+  TimingPath(const TimingPath&) = default;
+  TimingPath& operator=(const TimingPath&) = default;
+  TimingPath(TimingPath&&) noexcept = default;
+  TimingPath& operator=(TimingPath&&) noexcept = default;
   // getter
   double get_clock_uncertainty() const { return _clock_uncertainty; }
   std::optional<double> get_input_delay() const { return _input_delay; }
@@ -129,7 +77,42 @@ class TimingPath
   const std::string& get_launch_clock_pin() const { return _launch_clock_pin; }
   std::string& get_capture_clock_pin() { return _capture_clock_pin; }
   std::string& get_last_common_pin() { return _last_common_pin; }
-  std::vector<TimingPathPoint>& get_point_list() { return _point_list; }
+  std::vector<TimingPathPoint>& get_point_list()
+  {
+    if (hasDeferredPoints()) {
+      _point_list = _trace->expand(_trace_tail);
+      _points_materialized = true;
+    }
+    return _point_list;
+  }
+  // Keep snapshots independent of the mutable propagation graph. Only selected
+  // report paths expand names; callers may still edit a materialized point list.
+  void setTrace(std::shared_ptr<TimingPathStorage> trace, std::uint32_t tail)
+  {
+    _trace = std::move(trace);
+    _trace_tail = tail;
+    std::vector<TimingPathPoint>{}.swap(_point_list);
+    _points_materialized = false;
+  }
+  bool hasDeferredPoints() const { return _trace && _trace_tail && !_points_materialized; }
+  void releasePointList()
+  {
+    if (_trace && _trace_tail) {
+      std::vector<TimingPathPoint>{}.swap(_point_list);
+      _points_materialized = false;
+    }
+  }
+  std::size_t materializedPointCount() const { return _point_list.size(); }
+  const auto& traceStorage() const { return _trace; }
+  std::uint32_t traceTail() const { return _trace_tail; }
+  std::optional<TransType> firstPointTransition() const {
+    if (_points_materialized || !_point_list.empty())
+      return _point_list.empty() ? std::nullopt : std::optional{_point_list.front().get_trans_type()};
+    if (!_trace || !_trace_tail) return std::nullopt;
+    auto id = _trace_tail;
+    while (_trace->node(id).predecessor) id = _trace->node(id).predecessor;
+    return _trace->node(id).transition;
+  }
   // setter
   void set_clock_uncertainty(double value) { _clock_uncertainty = value; }
   void set_input_delay(std::optional<double> value) { _input_delay = value; }
@@ -163,7 +146,13 @@ class TimingPath
   void set_launch_clock_pin(const std::string& pin) { _launch_clock_pin = pin; }
   void set_capture_clock_pin(const std::string& capture_clock_pin) { _capture_clock_pin = capture_clock_pin; }
   void set_last_common_pin(const std::string& last_common_pin) { _last_common_pin = last_common_pin; }
-  void set_point_list(const std::vector<TimingPathPoint>& point_list) { _point_list = point_list; }
+  void set_point_list(const std::vector<TimingPathPoint>& point_list)
+  {
+    _point_list = point_list;
+    _trace.reset();
+    _trace_tail = 0;
+    _points_materialized = true;
+  }
   // function
 
  private:
@@ -202,6 +191,9 @@ class TimingPath
   std::string _capture_clock_pin;
   std::string _last_common_pin;
   std::vector<TimingPathPoint> _point_list;
+  std::shared_ptr<TimingPathStorage> _trace;
+  std::uint32_t _trace_tail = 0;
+  bool _points_materialized = false;
 };
 
 }  // namespace ista

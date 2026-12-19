@@ -25,12 +25,12 @@ static void require(bool value, const char* message)
 static void addPin(Database& database, const std::string& name, PinDirection direction, bool port = true)
 {
   auto& pin = database.network().pins()[name];
-  pin.set_full_name(name);
-  pin.set_pin_name(port ? name : "Z");
+  pin.set_full_name(database.strings(), name);
+  pin.set_pin_name(database.strings(), port ? name : "Z");
   pin.set_direction(direction);
   pin.set_is_port(port);
   if (!port)
-    pin.set_instance_name("tie");
+    pin.set_instance_name(database.strings(), "tie");
 }
 
 static void run(bool one, TimingCaseValue input_case, bool exclude_hold = false)
@@ -64,7 +64,7 @@ static void run(bool one, TimingCaseValue input_case, bool exclude_hold = false)
     net.set_net_name(name);
     net.set_pin_name_list(pins);
     for (const auto& pin : pins)
-      database.network().pins().at(pin).set_net_name(name);
+      database.network().pins().at(pin).set_net_name(database.strings(), name);
   }
   auto& commands = SdcCommand::getInst();
   require(commands.evalString("create_clock -name clock -period 10; "
@@ -128,9 +128,9 @@ static void registerCheck(bool exclude_hold, bool clocked = true)
   for (const auto* name : {"CK", "D", "Q"}) {
     const std::string full = std::string("ff:") + name;
     auto& pin = database.network().pins()[full];
-    pin.set_full_name(full);
-    pin.set_pin_name(name);
-    pin.set_instance_name("ff");
+    pin.set_full_name(database.strings(), full);
+    pin.set_pin_name(database.strings(), name);
+    pin.set_instance_name(database.strings(), "ff");
     pin.set_direction(std::string(name) == "Q" ? PinDirection::kOutput : PinDirection::kInput);
     instance.get_pin_name_list().push_back(full);
     auto& port = cell.get_port_map()[name];
@@ -175,7 +175,7 @@ static void registerCheck(bool exclude_hold, bool clocked = true)
     net.set_net_name(name);
     net.set_pin_name_list(pins);
     for (const auto& pin : pins)
-      database.network().pins().at(pin).set_net_name(name);
+      database.network().pins().at(pin).set_net_name(database.strings(), name);
   }
   auto& commands = SdcCommand::getInst();
   const std::string clock_source = clocked ? " [get_ports clk]" : "";

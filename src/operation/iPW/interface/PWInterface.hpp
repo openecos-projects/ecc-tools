@@ -20,8 +20,11 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include "PowerDataset.hpp"
 
 #if 1  // 前向声明
 
@@ -91,7 +94,10 @@ class PWInterface
 
 #if 1  // iPW
   void initPW(std::map<std::string, std::any> config_map);
-  void runPW(bool is_peak = false, bool is_avg = false);
+  ecc::PowerDataset runPW(
+      ecc::PowerMode mode = ecc::PowerMode::kAverage,
+      std::optional<double> window_ns = std::nullopt
+  );
   void destroyPW();
   void reportCellPower(const std::string& directory_path, const int32_t top_num, const bool is_all);
   void reportNetPower(const std::string& directory_path, const int32_t top_num, const bool is_all);
@@ -186,9 +192,7 @@ class PWInterface
 #endif
 
  private:
-  bool resolvePeakFlow(const bool is_peak, const bool is_avg);
   void runAveragedPower();
-  void runPeakPower();
 
   static PWInterface* _pw_interface_instance;
 

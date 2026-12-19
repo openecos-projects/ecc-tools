@@ -37,16 +37,16 @@ static void registerChecks(bool reverse, bool split_tables, ista::AnalysisType m
   for (const auto* port : {"D", "CK", "CK2"}) {
     auto name = std::string("ff:") + port;
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_instance_name("ff");
+    pin.set_full_name(db.strings(), name);
+    pin.set_instance_name(db.strings(), "ff");
   }
   for (bool second : {false, true}) {
     const auto pin = second ? "ff:CK2" : "ff:CK";
     const auto clock = second ? "b" : "a";
     auto& point = db.graph().points()[pin];
     point.set_is_clock_point(true);
-    point.setDefaultClock(clock);
-    point.setLaunchClock(clock);
+    point.setDefaultClock(db.strings(), clock);
+    point.setLaunchClock(db.strings(), clock);
     for (auto analysis : {AnalysisType::kMax, AnalysisType::kMin})
       for (auto edge : {TransType::kRise, TransType::kFall})
         point.get_clock_state(clock).waveforms[edge].arrival_map[analysis][edge] = second ? 0.7 : 0.4;
@@ -65,8 +65,8 @@ static void registerChecks(bool reverse, bool split_tables, ista::AnalysisType m
   if (reverse)
     std::reverse(instance.get_check_arc_list().begin(), instance.get_check_arc_list().end());
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("launch");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "launch");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kFall);
   path.set_arrival(1);
@@ -104,8 +104,8 @@ static void registerChecks(bool reverse, bool split_tables, ista::AnalysisType m
   for (bool ignore : {false, true}) {
     db.sdc().get_path_exception_list().back().set_ignore_clock_latency(ignore);
     const auto budgeted = checker.checkPath(path, "ff:D", mode);
-    // PT2018: -ignore_clock_latency also excludes clock uncertainty. The
-    // endpoint setup/hold check remains part of the explicit data-path budget.
+    // The explicit data-path budget excludes clock latency and uncertainty
+    // when requested; the endpoint setup/hold check remains in the budget.
     const double expected_budget = ignore ? (mode == AnalysisType::kMax ? 2. : 4.) : (mode == AnalysisType::kMax ? 2.4 : 5.);
     require(budgeted && std::abs(budgeted->required() - expected_budget) < 1e-8, "path-delay budget applied the wrong clock uncertainty or latency");
   }
@@ -127,7 +127,7 @@ static void registerChecks(bool reverse, bool split_tables, ista::AnalysisType m
       for (auto& [edge, values] : table.get_check_table_map())
         values.set_value_list({-.2});
   const auto negative = checker.checkPath(path, "ff:D", mode);
-  require(negative && std::abs(negative->check().check_time + .14) < 1e-9, "negative check derate disagrees with PT absolute-variation semantics");
+  require(negative && std::abs(negative->check().check_time + .14) < 1e-9, "negative check derate disagrees with absolute-variation semantics");
 }
 
 // A recovery/removal table constrains the asynchronous pin; CK is related_pin.
@@ -147,12 +147,12 @@ static void asynchronousChecks()
     instance.set_clock_pin_name("ff:CK");
     for (auto name : {"ff:RN", "ff:CK"}) {
       auto& pin = db.network().pins()[name];
-      pin.set_full_name(name);
-      pin.set_instance_name("ff");
+      pin.set_full_name(db.strings(), name);
+      pin.set_instance_name(db.strings(), "ff");
     }
     auto& ck = db.graph().points()["ff:CK"];
     ck.set_is_clock_point(true);
-    ck.setDefaultClock("clk");
+    ck.setDefaultClock(db.strings(), "clk");
     for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
       ck.get_clock_state("clk").waveforms[TransType::kRise].arrival_map[mode][TransType::kRise] = .5;
       ck.get_clock_state("clk").waveforms[TransType::kRise].slew_map[mode][TransType::kRise] = .1;
@@ -170,8 +170,8 @@ static void asynchronousChecks()
     arc.get_timing_arc_list().push_back(timing);
     instance.get_check_arc_list().push_back(arc);
     TimingPathState path;
-    path.set_start_point("in");
-    path.set_clock_name("clk");
+    path.set_start_point(db.strings(), "in");
+    path.set_clock_name(db.strings(), "clk");
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_trans_type(TransType::kRise);
     path.set_slew(.3);
@@ -202,12 +202,12 @@ static void checkSlewRange()
   instance.set_clock_pin_name("ff:CK");
   for (auto name : {"ff:D", "ff:CK"}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_instance_name("ff");
+    pin.set_full_name(db.strings(), name);
+    pin.set_instance_name(db.strings(), "ff");
   }
   auto& point = db.graph().points()["ff:CK"];
   point.set_is_clock_point(true);
-  point.setDefaultClock("clk");
+  point.setDefaultClock(db.strings(), "clk");
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
     point.get_clock_state("clk").waveforms[TransType::kRise].arrival_map[mode][TransType::kRise] = 0.;
     point.get_clock_state("clk").waveforms[TransType::kRise].slew_map[mode][TransType::kRise] = mode == AnalysisType::kMin ? .1 : .2;
@@ -227,8 +227,8 @@ static void checkSlewRange()
   arc.get_timing_arc_list().push_back(timing);
   instance.get_check_arc_list().push_back(arc);
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("clk");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "clk");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   path.set_slew(.3);
@@ -243,7 +243,7 @@ static void checkSlewRange()
   require(result && std::abs(result->check().check_time - 1.1) < 1e-9, "hold must use the most restrictive check across physical slews");
 
   // Both conditional Liberty variants remain possible. A min data path must
-  // still satisfy the largest hold/removal requirement (PT2022 CEB fixture).
+  // still satisfy the largest hold/removal requirement.
   for (auto type : {TimingCheckType::kSetup, TimingCheckType::kHold, TimingCheckType::kRecovery, TimingCheckType::kRemoval}) {
     const auto mode = type == TimingCheckType::kSetup || type == TimingCheckType::kRecovery ? AnalysisType::kMax : AnalysisType::kMin;
     auto& check_arc = instance.get_check_arc_list().front();
@@ -307,8 +307,8 @@ static void outputPathBudget()
   output.set_trans_type(TransType::kRise);
   db.sdc().get_port_constraint_map()["out"].set_output_delays({output}, false);
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("clk");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "clk");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   path.set_launch_time(.4);
@@ -377,8 +377,8 @@ int main()
   PathChecker check(db, delay);
   PathChecker second(other, other_delay);
   TimingPathState path;
-  path.set_start_point("out");
-  path.set_clock_name("clk");
+  path.set_start_point(db.strings(), "out");
+  path.set_clock_name(db.strings(), "clk");
   path.set_trans_type(TransType::kRise);
   path.set_arrival(3.0);
   const double setup = check.checkPath(path, "out", AnalysisType::kMax)->required();

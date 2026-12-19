@@ -24,11 +24,14 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "Pin.hh"
+
 namespace icts {
-class Pin;
 
 class Net
 {
@@ -45,9 +48,17 @@ class Net
 
   // Setter
   auto set_name(const std::string& net_name) -> void { _name = net_name; }
-  auto set_driver(Pin* driver) -> void { _driver = driver; }
-  auto set_loads(const std::vector<Pin*>& loads) -> void { _loads = loads; }
-  auto set_ignore_loads(const std::vector<Pin*>& ignore_loads) -> void { _ignore_loads = ignore_loads; }
+  auto set_driver(Pin* driver) -> void
+  {
+    if (_driver == driver) {
+      return;
+    }
+    unindexPin(_driver);
+    _driver = driver;
+    indexPin(_driver);
+  }
+  auto set_loads(std::vector<Pin*> loads) -> void { replacePins(_loads, std::move(loads)); }
+  auto set_ignore_loads(std::vector<Pin*> ignore_loads) -> void { replacePins(_ignore_loads, std::move(ignore_loads)); }
   auto set_external_pad_terminal_overlap(bool overlap) -> void { _external_pad_terminal_overlap = overlap; }
 
   // Adder
@@ -57,6 +68,7 @@ class Net
       return;
     }
     _loads.push_back(load);
+    indexPin(load);
   }
   auto add_ignore_load(Pin* ignore_load) -> void
   {
@@ -64,9 +76,42 @@ class Net
       return;
     }
     _ignore_loads.push_back(ignore_load);
+    indexPin(ignore_load);
   }
 
  private:
+  friend class Design;
+  friend class Pin;
+  static constexpr std::size_t kUnowned = std::numeric_limits<std::size_t>::max();
+
+  auto indexPin(Pin* pin) const -> void
+  {
+    if (_design_slot != kUnowned && pin != nullptr) {
+      ++pin->_net_memberships;
+    }
+  }
+  auto unindexPin(Pin* pin) const -> void
+  {
+    if (_design_slot != kUnowned && pin != nullptr) {
+      --pin->_net_memberships;
+    }
+  }
+  auto replacePins(std::vector<Pin*>& current, std::vector<Pin*> replacement) -> void
+  {
+    if (_design_slot != kUnowned) {
+      for (auto* pin : current) {
+        unindexPin(pin);
+      }
+      for (auto* pin : replacement) {
+        indexPin(pin);
+      }
+    }
+    current = std::move(replacement);
+  }
+
+  std::size_t _design_slot = kUnowned;
+  // Design-owned pins naming this net, including pins detached on the net side.
+  std::size_t _pin_back_references = 0U;
   std::string _name = "";
   Pin* _driver = nullptr;
   std::vector<Pin*> _loads;

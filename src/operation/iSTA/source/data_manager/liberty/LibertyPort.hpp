@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "common/TimingValues.hpp"
 
 #include <map>
 #include <optional>
@@ -36,7 +37,7 @@ class LibertyPort
   int32_t get_declaration_index() const { return _declaration_index; }
   double get_capacitance() const { return _capacitance; }
   double get_drive_resistance() const { return _drive_resistance; }
-  std::map<AnalysisType, std::map<TransType, double>>& get_trans_capacitance_map() { return _trans_capacitance_map; }
+  AnalysisEdgeValues& get_trans_capacitance_map() { return _trans_capacitance_map; }
   LogicExpression& get_function_expression() { return _function_expression; }
   const LogicExpression& get_function_expression() const { return _function_expression; }
   LogicExpression& get_three_state_expression() { return _three_state_expression; }
@@ -57,7 +58,7 @@ class LibertyPort
   void set_declaration_index(int32_t index) { _declaration_index = index; }
   void set_capacitance(const double capacitance) { _capacitance = capacitance; }
   void set_drive_resistance(const double drive_resistance) { _drive_resistance = drive_resistance; }
-  void set_trans_capacitance_map(const std::map<AnalysisType, std::map<TransType, double>>& trans_capacitance_map)
+  template <typename Values> void set_trans_capacitance_map(const Values& trans_capacitance_map)
   {
     _trans_capacitance_map = trans_capacitance_map;
   }
@@ -76,7 +77,7 @@ class LibertyPort
   int32_t _declaration_index = 0;
   double _capacitance = 0.0;
   double _drive_resistance = 0.0;
-  std::map<AnalysisType, std::map<TransType, double>> _trans_capacitance_map;
+  AnalysisEdgeValues _trans_capacitance_map;
   LogicExpression _function_expression;
   LogicExpression _three_state_expression;
   bool _is_input = false;

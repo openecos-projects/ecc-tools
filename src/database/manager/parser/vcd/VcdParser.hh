@@ -53,6 +53,7 @@ class VcdWindowSignalActivity
   std::size_t get_window_index() const { return _window_index; }
   double get_window_begin_time() const { return _window_begin_time; }
   double get_window_end_time() const { return _window_end_time; }
+  bool is_complete() const { return _complete; }
   double get_window_duration() const { return _window_end_time - _window_begin_time; }
 
   const std::vector<std::string>& get_signal_name_list() const { return _signal_name_list; }
@@ -63,9 +64,10 @@ class VcdWindowSignalActivity
     return _rise_transition_density_list[signal_index] + _fall_transition_density_list[signal_index];
   }
   double get_static_probability(std::size_t signal_index) const { return _static_probability_list[signal_index]; }
-  void set_window(std::size_t window_index, double window_begin_time, double window_end_time)
+  void set_window(std::size_t window_index, double window_begin_time, double window_end_time, bool complete)
   {
     _window_index = window_index;
+    _complete = complete;
     _window_begin_time = window_begin_time;
     _window_end_time = window_end_time;
   }
@@ -87,6 +89,7 @@ class VcdWindowSignalActivity
 
  private:
   std::size_t _window_index = 0;
+  bool _complete = false;
   double _window_begin_time = 0.0;
   double _window_end_time = 0.0;
   std::vector<std::string> _signal_name_list;
@@ -102,6 +105,8 @@ class VcdReader
   ~VcdReader() = default;
   // getter
   std::map<std::string, VcdSignalActivity>& get_signal_activity_map() { return _signal_activity_map; }
+  double get_begin_time_ns() const { return _begin_time_ns; }
+  double get_end_time_ns() const { return _end_time_ns; }
   // setter
   // function
   // options 默认 kAveraged，保持既有调用点行为不变。
@@ -109,6 +114,8 @@ class VcdReader
 
  private:
   std::map<std::string, VcdSignalActivity> _signal_activity_map;
+  double _begin_time_ns = 0.0;
+  double _end_time_ns = 0.0;
 };
 
 // 按时间窗读 VCD：open() 后反复 advance_window() 直到返回 false，每窗结果从

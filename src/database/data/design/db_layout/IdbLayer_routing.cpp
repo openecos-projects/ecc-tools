@@ -330,10 +330,16 @@ static IdbLayerSpacingTable* convertSpacingList(IdbLayerSpacingList* spacinglist
 {
   auto* tbl = new IdbLayerSpacingTable;
 
-  int nwidth = spacinglist->get_spacing_list().size();
+  // End-of-line spacing depends on the edge, not on the wire width, so it has no row in the table.
+  std::vector<IdbLayerSpacing*> spacings;
+  for (IdbLayerSpacing* spacing : spacinglist->get_spacing_list()) {
+    if (spacing->get_spacing_type() != IdbLayerSpacingType::kSpacingEndOfLine) {
+      spacings.push_back(spacing);
+    }
+  }
+  int nwidth = spacings.size();
   auto parallel = std::make_shared<IdbParallelSpacingTable>(nwidth, 1);
   parallel->set_parallel_length(0, 0);
-  auto spacings = spacinglist->get_spacing_list();
   std::sort(spacings.begin(), spacings.end(), [](IdbLayerSpacing* la, IdbLayerSpacing* lb) {
     if (la->isDefault() != lb->isDefault()) {
       return la->isDefault();

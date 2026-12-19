@@ -42,7 +42,7 @@ void mergeModel(LibertyCell& late, LibertyCell early)
   for (auto& [name, port] : late.get_port_map()) {
     auto& early_port = early.get_port_map().at(name);
     for (auto transition : {TransType::kRise, TransType::kFall}) {
-      auto& caps = early_port.get_trans_capacitance_map()[AnalysisType::kMin];
+      auto caps = early_port.get_trans_capacitance_map()[AnalysisType::kMin];
       port.get_trans_capacitance_map()[AnalysisType::kMin][transition] = caps.contains(transition) ? caps.at(transition) : early_port.get_capacitance();
     }
   }

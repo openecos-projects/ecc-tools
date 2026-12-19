@@ -16,6 +16,9 @@
 // ***************************************************************************************
 #include <tcl_util.h>
 
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -24,7 +27,28 @@
 
 namespace python_interface {
 
-static bool parseOutputSdf(const std::string& value)
+namespace {
+constexpr auto kSmallNetLimitError = "-small_net_limit_ps must be a finite nonnegative number";
+
+double checkedSmallNetLimit(double value)
+{
+  if (!std::isfinite(value) || value < 0.)
+    throw std::invalid_argument(kSmallNetLimitError);
+  return value == 0. ? 0. : value;
+}
+
+double parseSmallNetLimit(const std::string& text)
+{
+  const char* begin = text.c_str();
+  char* end = nullptr;
+  errno = 0;
+  const double value = std::strtod(begin, &end);
+  if (end == begin || end != begin + text.size() || (errno == ERANGE && value == 0.))
+    throw std::invalid_argument(kSmallNetLimitError);
+  return checkedSmallNetLimit(value);
+}
+
+bool parseOutputSdf(const std::string& value)
 {
   if (value == "0" || value == "false")
     return false;
@@ -32,6 +56,7 @@ static bool parseOutputSdf(const std::string& value)
     return true;
   throw std::invalid_argument("-output_sdf must be 0, 1, false or true");
 }
+}  // namespace
 
 bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std::any>& config_map)
 {
@@ -74,8 +99,7 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
   if (!value.empty()) {
     config_map.insert(std::make_pair("-timing_path_limit", std::stoi(value)));
   }
-  for (const std::string key :
-       {"-min_slew_degradation", "-adjust_driver_resistance", "-small_rc_fanout_reduction", "-check_constant_capacitance"}) {
+  for (const std::string key : {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
     value = ecc::getJsonData(json, {"STA", key});
     if (!value.empty()) {
       if (value != "0" && value != "1")
@@ -86,6 +110,17 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
   value = ecc::getJsonData(json, {"STA", "-timing_corner"});
   if (!value.empty()) {
     config_map.insert(std::make_pair("-timing_corner", value));
+  }
+  const auto small_net_limit = ecc::getJsonData(json, {"STA", "-small_net_limit_ps"});
+  if (small_net_limit.is_number()) {
+    config_map["-small_net_limit_ps"] = checkedSmallNetLimit(small_net_limit.get<double>());
+  } else if (small_net_limit.is_string()) {
+    const auto& text = small_net_limit.get_ref<const std::string&>();
+    if (!text.empty()) {
+      config_map["-small_net_limit_ps"] = parseSmallNetLimit(text);
+    }
+  } else {
+    throw std::invalid_argument(kSmallNetLimitError);
   }
   value = ecc::getJsonData(json, {"STA", "-max_paths"});
   if (!value.empty()) {
@@ -135,8 +170,7 @@ void initStaConfigMapByDict(std::map<std::string, std::string>& config_dict, std
   if (config_dict.count("-timing_path_limit") > 0 && !config_dict["-timing_path_limit"].empty()) {
     config_map["-timing_path_limit"] = std::stoi(config_dict["-timing_path_limit"]);
   }
-  for (const std::string key :
-       {"-min_slew_degradation", "-adjust_driver_resistance", "-small_rc_fanout_reduction", "-check_constant_capacitance"}) {
+  for (const std::string key : {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
     const auto found = config_dict.find(key);
     if (found != config_dict.end() && !found->second.empty()) {
       const std::string& value = found->second;
@@ -148,6 +182,8 @@ void initStaConfigMapByDict(std::map<std::string, std::string>& config_dict, std
   if (config_dict.count("-timing_corner") > 0 && !config_dict["-timing_corner"].empty()) {
     config_map["-timing_corner"] = config_dict["-timing_corner"];
   }
+  if (const auto found = config_dict.find("-small_net_limit_ps"); found != config_dict.end() && !found->second.empty())
+    config_map["-small_net_limit_ps"] = parseSmallNetLimit(found->second);
   if (config_dict.count("-max_paths") > 0 && !config_dict["-max_paths"].empty()) {
     config_map["-max_paths"] = std::stoi(config_dict["-max_paths"]);
   }

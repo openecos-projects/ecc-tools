@@ -24,29 +24,29 @@ namespace ista {
 double LoadCalculator::arcLoad(Arc& arc, AnalysisType analysis_type, TransType output_trans_type)
 {
   Database& database = _database;
-  std::string& sink_pin_name = arc.get_sink_pin();
+  const std::string& sink_pin_name = arc.get_sink_pin(database.strings());
   if (database.network().pins().count(sink_pin_name) == 0) {
     return 0.0;
   }
   Pin& sink_pin = database.network().pins()[sink_pin_name];
-  if (sink_pin.get_net_name().empty() || database.network().nets().count(sink_pin.get_net_name()) == 0) {
+  if (sink_pin.get_net_name(database.strings()).empty() || database.network().nets().count(sink_pin.get_net_name(database.strings())) == 0) {
     return 0.0;
   }
-  Net& net = database.network().nets()[sink_pin.get_net_name()];
+  Net& net = database.network().nets()[sink_pin.get_net_name(database.strings())];
   return netLoad(net, sink_pin_name, analysis_type, output_trans_type);
 }
 
-double LoadCalculator::pinLoad(std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type)
+double LoadCalculator::pinLoad(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type)
 {
   Database& database = _database;
   if (database.network().pins().count(output_pin) == 0) {
     return 0.0;
   }
   Pin& pin = database.network().pins()[output_pin];
-  if (pin.get_net_name().empty() || database.network().nets().count(pin.get_net_name()) == 0) {
+  if (pin.get_net_name(database.strings()).empty() || database.network().nets().count(pin.get_net_name(database.strings())) == 0) {
     return 0.0;
   }
-  Net& net = database.network().nets()[pin.get_net_name()];
+  Net& net = database.network().nets()[pin.get_net_name(database.strings())];
   return netLoad(net, output_pin, analysis_type, output_trans_type);
 }
 

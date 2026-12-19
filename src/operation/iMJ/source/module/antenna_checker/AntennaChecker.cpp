@@ -656,7 +656,7 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
     estimated_nodes += net->get_wire_list()->get_wire_list().size() * 4;
   }
 
-  estimated_nodes += net->get_special_wire_list()->get_num() * 4;
+  estimated_nodes += net->special_wires().size() * 4;
   nodes.reserve(estimated_nodes);
   all_edges.reserve(estimated_nodes * 2);
 

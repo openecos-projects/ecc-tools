@@ -1702,7 +1702,7 @@ void RTInterface::wrapObstacleList()
     // special net
     for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
       for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
-        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
+        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->segments()) {
           total_routing_obstacle_num += idb_segment->get_metal_rects().size();
           for (auto* via : idb_segment->get_via_list()) {
             idb::IdbViaMaster* via_master = via->get_instance();
@@ -1941,7 +1941,9 @@ void RTInterface::wrapObstacleList()
       if ((net->has_special_wires() || net->get_wire_list()->get_num()) && should_skip(net)) {
         // Skipped nets receive no replacement. Both sections remain fixed.
         add_fixed(net->get_wire_list(), -1);
-        add_fixed(net->get_special_wire_list(), -1);
+        if (net->has_special_wires()) {
+          add_fixed(net->get_special_wire_list(), -1);
+        }
       }
     }
     // io pin without net

@@ -3,65 +3,92 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
-#include "DeviceLayerPins.hpp"
+#include "Analysis.hpp"
+#include "GridBuilder.hpp"
 #include "InstancePowerReader.hpp"
-#include "Logger.hpp"
-#include "SupplyCurrent.hpp"
+#include "Reports.hpp"
 
 namespace {
 using namespace iemir;
 
-PowerGraph graph(const std::string& name, PowerNetType type, const std::string& pin)
+NetGrid makeNetGrid(const std::string& name, NetType type, const std::string& pin)
 {
-  PowerGraph result;
-  result.set_net_name(name);
-  result.set_net_type(type);
-  result.get_instance_node_id_list_map()[0] = {0, 1};
-  result.get_instance_pin_node_id_list_map()[{0, pin}] = {0, 1};
-  result.get_instance_pin_node_weight_map()[{0, pin}] = {{0, 1.0}, {1, 3.0}};
-  return result;
+  NetGrid g;
+  g.net_name = name;
+  g.net_type = type;
+  g.nodes.push_back(GridNode{0, 1, {0, 0}, false});
+  g.nodes.push_back(GridNode{1, 1, {100, 0}, false});
+  g.nodes.push_back(GridNode{2, 1, {200, 0}, false});
+  g.instance_nodes[0] = {0, 1};
+  g.instance_pin_nodes[{0, pin}] = {0, 1};
+  return g;
 }
 
 TEST(SupplyCurrent, MultiVoltagePadSharesCoreRailWithoutDuplicatingCurrent)
 {
-  std::map<uint64_t, InstancePower> powers;
-  powers[0].get_supply_currents() = {{"VC", {"GC", 1.2, 0.002}}, {"VI", {"GI", 3.3, 0.003}}};
-  powers[0].set_average_current(0.005);
-  powers[1].set_voltage(1.2);  // Ordinary V1 core cell shares VC, not VI.
-  auto core = graph("core", PowerNetType::kPower, "VC");
-  core.get_instance_node_id_list_map()[1] = {2};
-  auto io = graph("io", PowerNetType::kPower, "VI");
-  auto core_ground = graph("core_gnd", PowerNetType::kGround, "GC");
-  auto io_ground = graph("io_gnd", PowerNetType::kGround, "GI");
-  EXPECT_DOUBLE_EQ(graphSourceVoltage(core, powers), 1.2);
-  EXPECT_DOUBLE_EQ(graphSourceVoltage(io, powers), 3.3);
-  EXPECT_DOUBLE_EQ(graphSourceVoltage(core_ground, powers), 0.0);
-  IAModel core_model, io_model, core_return, io_return;
-  buildSupplyCurrent(core, 0, powers[0], core_model);
-  buildSupplyCurrent(io, 0, powers[0], io_model);
-  buildSupplyCurrent(core_ground, 0, powers[0], core_return);
-  buildSupplyCurrent(io_ground, 0, powers[0], io_return);
-  EXPECT_EQ(core_model.get_node_current_map(), (std::map<std::size_t, double>{{0, -0.0005}, {1, -0.0015}}));
-  EXPECT_DOUBLE_EQ(core_model.get_pin_mapped_current() + io_model.get_pin_mapped_current(), 0.005);
-  EXPECT_DOUBLE_EQ(core_return.get_pin_mapped_current() + io_return.get_pin_mapped_current(), 0.005);
-  for (auto node : {0U, 1U}) {
-    EXPECT_DOUBLE_EQ(core_model.get_node_current_map().at(node), -core_return.get_node_current_map().at(node));
-    EXPECT_DOUBLE_EQ(io_model.get_node_current_map().at(node), -io_return.get_node_current_map().at(node));
+  FrameLoads loads;
+  loads.instances[0] = std::vector<SupplyLoad>{{"VC", "GC", 1.2, 0.002}, {"VI", "GI", 3.3, 0.003}};
+  loads.instances[1] = GenericLoad{1.2, 0.001};
+
+  PowerGrid grid;
+  auto core = makeNetGrid("core", NetType::kPower, "VC");
+  core.instance_nodes[1] = {2};
+  auto io = makeNetGrid("io", NetType::kPower, "VI");
+  auto core_ground = makeNetGrid("core_gnd", NetType::kGround, "GC");
+  auto io_ground = makeNetGrid("io_gnd", NetType::kGround, "GI");
+  grid.nets = {core, io, core_ground, io_ground};
+
+  EXPECT_DOUBLE_EQ(resolveNetSourceVoltage(grid.nets[0], loads), 1.2);
+  EXPECT_DOUBLE_EQ(resolveNetSourceVoltage(grid.nets[1], loads), 3.3);
+  EXPECT_DOUBLE_EQ(resolveNetSourceVoltage(grid.nets[2], loads), 0.0);
+
+  std::vector<double> core_i, io_i, core_gnd_i, io_gnd_i;
+  double core_pin = 0, core_gen = 0, io_pin = 0, io_gen = 0, cg_pin = 0, cg_gen = 0, ig_pin = 0, ig_gen = 0;
+  buildNetCurrentVector(grid, grid.nets[0], loads, core_i, core_pin, core_gen);
+  buildNetCurrentVector(grid, grid.nets[1], loads, io_i, io_pin, io_gen);
+  buildNetCurrentVector(grid, grid.nets[2], loads, core_gnd_i, cg_pin, cg_gen);
+  buildNetCurrentVector(grid, grid.nets[3], loads, io_gnd_i, ig_pin, ig_gen);
+
+  EXPECT_DOUBLE_EQ(core_i[0], -0.001);
+  EXPECT_DOUBLE_EQ(core_i[1], -0.001);
+  EXPECT_DOUBLE_EQ(core_i[2], -0.001);
+  EXPECT_DOUBLE_EQ(core_pin + io_pin, 0.005);
+  EXPECT_DOUBLE_EQ(cg_pin + ig_pin, 0.005);
+  EXPECT_DOUBLE_EQ(core_gen, 0.001);
+  for (std::size_t node : {0U, 1U}) {
+    EXPECT_DOUBLE_EQ(core_i[node], -core_gnd_i[node]);
+    EXPECT_DOUBLE_EQ(io_i[node], -io_gnd_i[node]);
   }
-  EXPECT_DOUBLE_EQ(core_model.get_generic_current(), 0.0);
-  powers[1].set_voltage(3.3);
-  EXPECT_THROW(graphSourceVoltage(core, powers), std::runtime_error);  // Real short/mismatched rail still fails.
-  auto absent = graph("unknown", PowerNetType::kPower, "other");
-  EXPECT_THROW(graphSourceVoltage(absent, powers), std::runtime_error);
+
+  loads.instances[1] = GenericLoad{3.3, 0.001};
+  EXPECT_THROW(resolveNetSourceVoltage(grid.nets[0], loads), std::runtime_error);
+  auto absent = makeNetGrid("unknown", NetType::kPower, "other");
+  EXPECT_THROW(resolveNetSourceVoltage(absent, loads), std::runtime_error);
+
+  // Order-independent voltage spread check: three values stepping by 8e-7 V span 1.6e-6 V (> 1e-6 V).
+  NetGrid drift_net;
+  drift_net.net_name = "VDD_DRIFT";
+  drift_net.net_type = NetType::kPower;
+  drift_net.nodes = {GridNode{0, 1, {0, 0}, false}, GridNode{1, 1, {10, 0}, false}, GridNode{2, 1, {20, 0}, false}};
+  drift_net.instance_nodes[10] = {0};
+  drift_net.instance_nodes[20] = {1};
+  drift_net.instance_nodes[30] = {2};
+  FrameLoads drift_loads;
+  drift_loads.instances[10] = GenericLoad{1.0000000, 0.001};
+  drift_loads.instances[20] = GenericLoad{1.0000008, 0.001};
+  drift_loads.instances[30] = GenericLoad{1.0000016, 0.001};
+  EXPECT_THROW(resolveNetSourceVoltage(drift_net, drift_loads), std::runtime_error);
 }
 
 class SupplyFileTest : public testing::Test
 {
  protected:
   std::filesystem::path directory;
-  const std::string header = "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a";
+  const std::string header = "# mode=average\n" + std::string(ecc::kPowerColumns) + "\n";
+
   void SetUp() override
   {
     auto pattern = (std::filesystem::temp_directory_path() / "iemir-supply-XXXXXX").string();
@@ -69,111 +96,163 @@ class SupplyFileTest : public testing::Test
     directory = pattern;
   }
   void TearDown() override { std::filesystem::remove_all(directory); }
-  auto read(const std::string& data, bool v2 = true)
+
+  auto read(const std::string& data, const std::map<std::string, std::string>& returns = {})
   {
-    const auto path = directory / "power.tsv";
-    std::ofstream(path) << header << (v2 ? "\tpower_pin\tground_pin\n" : "\n") << data;
-    return InstancePowerReader::read(path.string());
+    const auto path = (directory / "power.tsv").string();
+    std::ofstream(path) << header << data;
+    const auto windows = InstancePowerReader::readWindowIndex(path);
+    return InstancePowerReader::read(path, windows.at(0), returns);
   }
 };
 
-TEST_F(SupplyFileTest, ReadsPerSupplyAndLegacyRowsAndChecksConservation)
+TEST_F(SupplyFileTest, WindowIndexRejectsGapsInvalidTimesAndMissingRows)
 {
-  const std::string core = "IO\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\tGC\n";
-  const std::string io = "IO\t3.3\t0\t0\t0.0099\t0.0099\t0.003\tVI\tGI\n";
-  auto records = read(core + io + "gate\t1.2\t0\t0\t0.0012\t0.0012\t0.001\t\t\n");
+  const auto path = (directory / "power.tsv").string();
+  auto load = [&](const std::string& rows) {
+    std::ofstream(path) << "# mode=windowed\n" << ecc::kPowerColumns << '\n' << rows;
+    return InstancePowerReader::readWindowIndex(path);
+  };
+  const std::string gate = "\tgate\t\t\t1.2\t0\t0\t0.0012\n";
+  const std::string first = "0\t0\t5" + gate;
+  EXPECT_THROW(load(""), std::runtime_error);
+  EXPECT_THROW(load("0\t0\t0" + gate), std::runtime_error);
+  EXPECT_THROW(load("0\t0\tnan" + gate), std::runtime_error);
+  EXPECT_THROW(load("0\t\t" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "2\t5\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1\t6\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1\t4\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "0\t0\t4" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1\t5\t10" + gate + "1\t5\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1junk\t5\t10" + gate), std::runtime_error);
+  auto windows = load(first + "1\t5\t10" + gate);
+  ASSERT_EQ(windows.size(), 2U);
+  EXPECT_EQ(windows[1].index, 1U);
+  EXPECT_DOUBLE_EQ(windows[1].begin_ns, 5.0);
+  EXPECT_DOUBLE_EQ(InstancePowerReader::read(path, windows[1]).front().averageCurrent(), 0.001);
+  EXPECT_THROW(read("1\t0\t5" + gate), std::runtime_error);
+}
+
+TEST_F(SupplyFileTest, AcceptsRepresentableSubnormalLoadsAndRejectsInvalidValues)
+{
+  auto load = [&](const std::string& value) { return read("0\t\t\tgate\t\t\t1\t0\t" + value + "\t0\n"); };
+  EXPECT_EQ(load("1e-310").front().switching_power, 1e-310);
+  EXPECT_EQ(load("4.9406564584124654e-324").front().averageCurrent(), std::numeric_limits<double>::denorm_min());
+  for (const auto* bad : {"-1e-310", "1e-999", "1e400", "nan", "inf", "2x", ""}) {
+    EXPECT_THROW(load(bad), std::runtime_error) << bad;
+  }
+}
+
+TEST_F(SupplyFileTest, DerivesPowerAndCurrentFromComponentsAndRejectsInvalidLoads)
+{
+  const std::string core = "0\t\t\tIO\tVC\tGC\t1.2\t0\t0\t0.0024\n";
+  const std::string io = "0\t\t\tIO\tVI\tGI\t3.3\t0\t0\t0.0099\n";
+  auto records = read(core + io + "0\t\t\tgate\t\t\t1.2\t0\t0\t0.0012\n");
   ASSERT_EQ(records.size(), 3U);
   EXPECT_EQ(records[0].power_pin, "VC");
   EXPECT_EQ(records[1].ground_pin, "GI");
   EXPECT_TRUE(records[2].power_pin.empty());
-  EXPECT_NEAR(records[0].total_power + records[1].total_power, 0.0123, 1E-15);
+  EXPECT_NEAR(records[0].totalPower() + records[1].totalPower(), 0.0123, 1E-15);
+  EXPECT_NEAR(records[0].averageCurrent(), 0.002, 1E-15);
+  EXPECT_NEAR(records[1].averageCurrent(), 0.003, 1E-15);
   EXPECT_THROW(read(core + core), std::runtime_error);
-  EXPECT_THROW(read(core + "IO\t1.2\t0\t0\t0\t0\t0\t\t\n"), std::runtime_error);
-  EXPECT_THROW(read("IO\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\t\n"), std::runtime_error);
-  EXPECT_THROW(read("IO\t1.2\t0\t0\t0.0024\t0.0024\t0.003\tVC\tGC\n"), std::runtime_error);
-  EXPECT_THROW(read("IO\tnan\t0\t0\t0\t0\t0\tVC\tGC\n"), std::runtime_error);
-  auto legacy = read("gate\t1.2\t0\t0\t0.0012\t0.0012\t0.001\n", false);
-  EXPECT_TRUE(legacy.front().power_pin.empty());
-  EXPECT_DOUBLE_EQ(legacy.front().average_current, 0.001);
+  EXPECT_THROW(read(core + "0\t\t\tIO\t\t\t1.2\t0\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\t\t1.2\t0\t0\t0.0024\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t1.2\t0\t0\t0.0024\t0.003\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\tnan\t0\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t0\t0\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t1\t-1\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t1\t1e308\t1e308\t0\n"), std::runtime_error);
 }
 
 TEST_F(SupplyFileTest, ExplicitReturnsFillOnlyMissingLibertyMetadata)
 {
-  const auto path = directory / "power.tsv";
-  std::ofstream(path) << header << "\tpower_pin\tground_pin\n"
-                      << "pad\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\t\n"
-                      << "io\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\tlocal_ground\n";
-  auto rows = InstancePowerReader::read(path.string(), {{"VC", "GC"}});
+  const std::string data
+      = "0\t\t\tpad\tVC\t\t1.2\t0\t0\t0.0024\n"
+        "0\t\t\tio\tVC\tlocal_ground\t1.2\t0\t0\t0.0024\n";
+  auto rows = read(data, {{"VC", "GC"}});
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0].ground_pin, "GC");
   EXPECT_EQ(rows[1].ground_pin, "local_ground");
-  EXPECT_THROW(InstancePowerReader::read(path.string(), {{"VC", ""}}), std::runtime_error);
+  EXPECT_THROW(read(data, {{"VC", ""}}), std::invalid_argument);
 }
 
 TEST_F(SupplyFileTest, UnselectedRailsAreReportedButMissingDefContactsFail)
 {
-  Database database;
-  database.get_instance_power_map()[0].get_supply_currents() = {{"VC", {"GC", 1.2, 0.002}}, {"VI", {"GI", 3.3, 0.003}}};
-  for (const auto& pin_name : {"VC", "GC", "VI", "GI"}) {
-    const auto type = pin_name[0] == 'V' ? PowerNetType::kPower : PowerNetType::kGround;
-    auto& net = database.get_power_net_map()[pin_name];
-    net.set_type(type);
-    PowerPin pin;
-    pin.set_pin_name(std::string("io:") + pin_name);
-    net.get_pin_list().push_back(pin);
-    net.get_pin_has_geometry()[{0, pin_name}] = true;
+  Design design;
+  design.instance_id_to_name[0] = "io0";
+  PowerGrid grid;
+  for (const auto* pin_name : {"VC", "GC", "VI", "GI"}) {
+    const auto type = pin_name[0] == 'V' ? NetType::kPower : NetType::kGround;
+    PhysicalNet net;
+    net.name = pin_name;
+    net.type = type;
+    net.pin_has_geometry[{0, pin_name}] = true;
+    design.nets.push_back(std::move(net));
     if (pin_name[1] == 'C') {
-      database.get_power_graph_map()[pin_name] = graph(pin_name, type, pin_name);
+      grid.nets.push_back(makeNetGrid(pin_name, type, pin_name));
     }
   }
-  const auto report = directory / "coverage.tsv";
-  unsetenv("ECC_EMIR_FULL_REPORTS");
-  EXPECT_NO_THROW(reportSupplyCoverage(database, report.string()));
-  EXPECT_FALSE(std::filesystem::exists(report));
-  EXPECT_TRUE(std::filesystem::exists(directory / "coverage.rpt"));
-  setenv("ECC_EMIR_FULL_REPORTS", "1", 1);
-  EXPECT_NO_THROW(reportSupplyCoverage(database, report.string()));
-  unsetenv("ECC_EMIR_FULL_REPORTS");
-  std::ifstream input(report);
-  std::string contents((std::istreambuf_iterator<char>(input)), {});
-  EXPECT_NE(contents.find("\tVI\tGI\t0\t0\n"), std::string::npos);
-  database.get_power_net_map().erase("VI");
-  EXPECT_THROW(reportSupplyCoverage(database, report.string()), std::runtime_error);
-  EXPECT_THROW(reportSupplyCoverage(database, report.string(), true), std::runtime_error);
+  FrameLoads loads;
+  loads.instances[0] = std::vector<SupplyLoad>{{"VC", "GC", 1.2, 0.002}, {"VI", "GI", 3.3, 0.003}};
+
+  const auto cov = computeSupplyCoverage(design, grid, loads, false);
+  EXPECT_EQ(cov.supplies_without_both_contacts, 1U);
+  ASSERT_EQ(cov.gaps.size(), 1U);
+  EXPECT_EQ(cov.gaps[0].power_net, "VI");
+  EXPECT_EQ(cov.gaps[0].ground_net, "GI");
+  EXPECT_FALSE(cov.gaps[0].power_analyzed);
+  EXPECT_FALSE(cov.gaps[0].ground_analyzed);
+
+  const auto rpt = directory / "supply_coverage.rpt";
+  const auto gaps = directory / "supply_gaps.tsv";
+  writeSupplyCoverageReport(rpt, cov);
+  writeSupplyGapsDiagnostic(gaps, cov);
+  EXPECT_TRUE(std::filesystem::exists(rpt));
+  EXPECT_TRUE(std::filesystem::exists(gaps));
+
+  design.nets.erase(std::remove_if(design.nets.begin(), design.nets.end(), [](const auto& n) { return n.name == "VI"; }),
+                    design.nets.end());
+  EXPECT_THROW(computeSupplyCoverage(design, grid, loads, false), std::runtime_error);
+  EXPECT_THROW(computeSupplyCoverage(design, grid, loads, true), std::runtime_error);
 }
 
 TEST_F(SupplyFileTest, ExploratoryModeReportsUnmappedPinsWithoutInventingCurrentContacts)
 {
-  for (const auto& missing : {"VC", "GC"}) {
+  for (const auto* missing : {"VC", "GC"}) {
     SCOPED_TRACE(missing);
-    Database database;
-    auto& power = database.get_instance_power_map()[0];
-    power.get_supply_currents() = {{"VC", {"GC", 1.2, 0.002}}};
-    for (const auto& pin : {"VC", "GC"}) {
-      const auto type = pin[0] == 'V' ? PowerNetType::kPower : PowerNetType::kGround;
-      auto& net = database.get_power_net_map()[pin];
-      net.set_type(type);
-      net.get_pin_has_geometry()[{0, pin}] = true;
-      database.get_power_graph_map()[pin] = graph(pin, type, pin);
+    Design design;
+    design.instance_id_to_name[0] = "io0";
+    PowerGrid grid;
+    for (const auto* pin : {"VC", "GC"}) {
+      const auto type = pin[0] == 'V' ? NetType::kPower : NetType::kGround;
+      PhysicalNet net;
+      net.name = pin;
+      net.type = type;
+      net.pin_has_geometry[{0, pin}] = true;
+      design.nets.push_back(std::move(net));
+      grid.nets.push_back(makeNetGrid(pin, type, pin));
     }
-    auto& unmapped_graph = database.get_power_graph_map().at(missing);
-    unmapped_graph.get_instance_pin_node_id_list_map().clear();
-    const auto report = directory / "supply_coverage.tsv";
-    unsetenv("ECC_EMIR_FULL_REPORTS");
-    EXPECT_THROW(reportSupplyCoverage(database, report.string()), std::runtime_error);
-    EXPECT_NO_THROW(reportSupplyCoverage(database, report.string(), true));
-    EXPECT_FALSE(std::filesystem::exists(report));
-    setenv("ECC_EMIR_FULL_REPORTS", "1", 1);
-    EXPECT_NO_THROW(reportSupplyCoverage(database, report.string(), true));
-    unsetenv("ECC_EMIR_FULL_REPORTS");
+    grid.findNet(missing)->instance_pin_nodes.clear();
+    FrameLoads loads;
+    loads.instances[0] = std::vector<SupplyLoad>{{"VC", "GC", 1.2, 0.002}};
 
-    std::ifstream input(directory / "supply_coverage.rpt");
+    EXPECT_THROW(computeSupplyCoverage(design, grid, loads, false), std::runtime_error);
+    const auto cov = computeSupplyCoverage(design, grid, loads, true);
+    const auto rpt = directory / "supply_coverage.rpt";
+    const auto gaps = directory / "supply_gaps.tsv";
+    writeSupplyCoverageReport(rpt, cov);
+    writeSupplyGapsDiagnostic(gaps, cov);
+
+    std::ifstream input(rpt);
     std::map<std::string, double> summary;
     for (std::string line; std::getline(input, line);) {
-      if (line.starts_with('#')) continue;
+      if (line.starts_with('#')) {
+        continue;
+      }
       std::istringstream row(line);
       std::string key;
-      double value;
+      double value = 0.0;
       ASSERT_TRUE(row >> key >> value);
       summary[key] = value;
     }
@@ -186,39 +265,36 @@ TEST_F(SupplyFileTest, ExploratoryModeReportsUnmappedPinsWithoutInventingCurrent
                            {"unmapped_power_current_a", missing_power ? 0.002 : 0.0},
                            {"unmapped_ground_current_a", missing_power ? 0.0 : 0.002},
                            {"supplies_without_both_contacts", 1}}));
-    std::ifstream coverage(report);
-    std::string rows((std::istreambuf_iterator<char>(coverage)), {});
-    EXPECT_NE(rows.find(missing_power ? "\tVC\tGC\t0\t1\n" : "\tVC\tGC\t1\t0\n"), std::string::npos);
-    EXPECT_TRUE(unmapped_graph.get_instance_pin_node_id_list_map().empty());
-    IAModel omitted, retained;
-    buildSupplyCurrent(unmapped_graph, 0, power, omitted);
-    buildSupplyCurrent(database.get_power_graph_map().at(missing_power ? "GC" : "VC"), 0, power, retained);
-    EXPECT_TRUE(omitted.get_node_current_map().empty());
-    EXPECT_DOUBLE_EQ(omitted.get_pin_mapped_current(), 0.0);
-    EXPECT_DOUBLE_EQ(retained.get_pin_mapped_current(), 0.002);
-    EXPECT_DOUBLE_EQ(power.get_supply_currents().at("VC").current, 0.002);
+
+    std::ifstream gap_stream(gaps);
+    std::string gap_text((std::istreambuf_iterator<char>(gap_stream)), {});
+    EXPECT_NE(gap_text.find(missing_power ? "\tVC\tGC\t0\t1\n" : "\tVC\tGC\t1\t0\n"), std::string::npos);
+
+    std::vector<double> omitted_i, retained_i;
+    double om_pin = 0, om_gen = 0, ret_pin = 0, ret_gen = 0;
+    buildNetCurrentVector(grid, *grid.findNet(missing), loads, omitted_i, om_pin, om_gen);
+    buildNetCurrentVector(grid, *grid.findNet(missing_power ? "GC" : "VC"), loads, retained_i, ret_pin, ret_gen);
+    EXPECT_DOUBLE_EQ(om_pin, 0.0);
+    EXPECT_DOUBLE_EQ(ret_pin, 0.002);
   }
 }
 
 TEST(SupplyCurrent, DeviceLayerPinUsesOnlyDefConnectedSameNetContacts)
 {
-  auto core = graph("core", PowerNetType::kPower, "VC");
-  PowerNet net;
-  net.get_pin_has_geometry() = {{{0, "VC"}, true}, {{0, "BIAS"}, false}, {{0, "disconnected_metal"}, true}, {{1, "isolated"}, false}};
-  connectDeviceLayerPins(core, net);
-  EXPECT_EQ(core.get_instance_pin_node_id_list_map().at({0, "BIAS"}), (std::vector<std::size_t>{0, 1}));
-  EXPECT_FALSE(core.get_instance_pin_node_id_list_map().contains({0, "disconnected_metal"}));
-  EXPECT_FALSE(core.get_instance_pin_node_id_list_map().contains({1, "isolated"}));
-  EXPECT_FALSE(core.get_instance_pin_node_id_list_map().contains({0, "other_net"}));
+  auto core = makeNetGrid("core", NetType::kPower, "VC");
+  PhysicalNet net;
+  net.pin_has_geometry = {{{0, "VC"}, true}, {{0, "BIAS"}, false}, {{0, "disconnected_metal"}, true}, {{1, "isolated"}, false}};
+  connectDeviceLayerPins(net, core);
+  EXPECT_EQ(core.instance_pin_nodes.at({0, "BIAS"}), (std::vector<std::size_t>{0, 1}));
+  EXPECT_FALSE(core.instance_pin_nodes.contains({0, "disconnected_metal"}));
+  EXPECT_FALSE(core.instance_pin_nodes.contains({1, "isolated"}));
+  EXPECT_FALSE(core.instance_pin_nodes.contains({0, "other_net"}));
 }
 
 }  // namespace
 
 int main(int argc, char** argv)
 {
-  iemir::Logger::initInst();
   testing::InitGoogleTest(&argc, argv);
-  const int status = RUN_ALL_TESTS();
-  iemir::Logger::destroyInst();
-  return status;
+  return RUN_ALL_TESTS();
 }

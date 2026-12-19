@@ -45,6 +45,7 @@ target_link_libraries(
   PRIVATE
   icts_source_toolkit_logger
   icts_source_toolkit_monitor
+  icts_source_toolkit_utility
   idm
 )
 

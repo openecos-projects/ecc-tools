@@ -15,7 +15,7 @@ namespace irt {
 template <class Wire, class MetalVisitor, class ViaVisitor>
 void visitWireShapes(Wire& wire, MetalVisitor metal, ViaVisitor via)
 {
-  for (auto* segment : wire.get_segment_list()) {
+  for (auto* segment : wire.segments()) {
     if (!segment)
       continue;
     auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());

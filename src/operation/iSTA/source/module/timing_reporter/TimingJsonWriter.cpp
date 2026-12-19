@@ -74,7 +74,7 @@ nlohmann::json clockPathValue(Database& database, const std::vector<ClockPathPoi
   for (const auto& point : clock_path) {
     const auto pin = database.network().pins().find(point.pin_name);
     const bool is_port = pin != database.network().pins().end() && pin->second.get_is_port();
-    const std::string instance_name = pin == database.network().pins().end() ? std::string{} : pin->second.get_instance_name();
+    const std::string instance_name = pin == database.network().pins().end() ? std::string{} : pin->second.get_instance_name(database.strings());
     const auto instance = database.network().instances().find(instance_name);
     result.push_back({{"kind", is_port ? "point" : "clock_arc"},
                       {"pin", point.pin_name},
@@ -137,6 +137,7 @@ void TimingJsonWriter::write()
       if (binary)
         write_display([&] { binary->record(value); });
       json_file << value.dump();
+      timing_path->releasePointList();
       first_path = false;
       output_count++;
     }

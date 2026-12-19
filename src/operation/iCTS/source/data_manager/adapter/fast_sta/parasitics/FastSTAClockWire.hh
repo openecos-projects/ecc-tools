@@ -23,6 +23,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,7 @@ struct ClockWireLeg
   bool fixed_layer = false;
   std::set<std::size_t> blocked_layers;
   std::map<std::size_t, std::vector<FastStaPoint>> layer_paths;
+  bool pin_access_escape = false;
 };
 
 struct ClockWireTerminal
@@ -87,6 +89,9 @@ struct ClockWireMetal
 class FastStaClockWire
 {
  public:
+  static auto prepareTechnology(FastStaContext& context) -> std::optional<std::string>;
+  static auto reusePhysicalEnvironment(FastStaContext& context, const FastStaContext& previous, const std::unordered_set<std::string>& dirty_nets) -> void;
+  static auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnology& technology) -> std::optional<std::string>;
   static auto expand(FastStaContext& context, FastStaNet& net) -> std::optional<std::string>;
   static auto pinMetal(FastStaContext& context, FastStaNodeId id) -> const std::vector<ClockWirePinMetal>*;
   static auto constrainPhysicalMetal(FastStaContext& context, const FastStaNet& net, const ClockWireTechnology& technology, std::vector<ClockWireSite>& sites,
@@ -101,6 +106,7 @@ class FastStaClockWire
                                    const ClockWirePhysicalIndex* active_clock = nullptr) -> std::optional<std::string>;
   static auto realizePhysicalPaths(std::vector<ClockWireSite>& sites, std::vector<ClockWireLeg>& wires) -> std::optional<std::string>;
   // Fresh layered geometry/R only, before assigning metal or terminal C.
+  static auto canonicalizeAffineGeometry(FastStaNetParasitic& parasitic) -> bool;
   static auto canonicalizePhysicalTree(FastStaNetParasitic& parasitic) -> bool;
   static auto wireWidthDbu(const ClockWireTechnology& technology, std::size_t layer, std::optional<double> width_um) -> double;
   static auto stackResistance(const ClockWireTechnology& technology, std::size_t low, std::size_t high) -> double;

@@ -60,13 +60,13 @@ bool isBidirectionalCellPin(Database& database, const std::string& pin_name)
   const auto pin = database.network().pins().find(pin_name);
   if (pin == database.network().pins().end() || pin->second.get_is_port())
     return false;
-  const auto instance = database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = database.network().instances().find(pin->second.get_instance_name(database.strings()));
   if (instance == database.network().instances().end())
     return false;
   const auto cell = database.liberty().get_cell_map().find(instance->second.get_cell_name());
   if (cell == database.liberty().get_cell_map().end())
     return false;
-  const auto port = cell->second.get_port_map().find(pin->second.get_pin_name());
+  const auto port = cell->second.get_port_map().find(pin->second.get_pin_name(database.strings()));
   return port != cell->second.get_port_map().end() && port->second.get_is_input() && port->second.get_is_output();
 }
 
@@ -75,7 +75,7 @@ bool isTopLevelInoutNet(Database& database, const std::unordered_set<std::string
   if (inout_nets.empty())
     return false;
   const auto pin = database.network().pins().find(pin_name);
-  return pin != database.network().pins().end() && inout_nets.contains(pin->second.get_net_name());
+  return pin != database.network().pins().end() && inout_nets.contains(pin->second.get_net_name(database.strings()));
 }
 
 bool sameLaunchTag(const std::vector<std::string>& tags, int32_t lhs, int32_t rhs)
@@ -107,7 +107,7 @@ int32_t selectedCheckLibraryArcId(Database& database, const std::string& data_pi
   const auto pin = database.network().pins().find(data_pin);
   if (pin == database.network().pins().end())
     return -1;
-  const auto instance = database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = database.network().instances().find(pin->second.get_instance_name(database.strings()));
   if (instance == database.network().instances().end())
     return -1;
   const auto cell = database.liberty().get_cell_map().find(instance->second.get_cell_name());
@@ -362,9 +362,9 @@ void compileSparse(TimingData& snapshot, bool force, bool structural_model, Anal
     // inout.  Keep them in the sparse graph so an output path can be driven
     // by the enable transition, while retaining the native disable-arc
     // exclusion for ordinary output ports and internal control arcs.
-    const bool inout_control = arc.get_is_disable_arc() && isTopLevelInoutNet(database, inout_nets, arc.get_sink_pin());
+    const bool inout_control = arc.get_is_disable_arc() && isTopLevelInoutNet(database, inout_nets, arc.get_sink_pin(database.strings()));
     if ((!arc.get_is_disable_arc() || inout_control) && !arc.get_is_loop_disable())
-      active.emplace(arc.get_source_pin(), arc.get_sink_pin());
+      active.emplace(arc.get_source_pin(database.strings()), arc.get_sink_pin(database.strings()));
     // New Arc does not expose PR302's electrical-only disable bit.  Such
     // edges are intentionally omitted until the model exposes that
     // distinction explicitly.
@@ -395,9 +395,9 @@ void compileSparse(TimingData& snapshot, bool force, bool structural_model, Anal
         if (std::get<3>(key) != source_role)
           continue;
         // The output electrical role of an inout PAD must not feed the PAD's
-        // input receiver. OpenSTA keeps these vertices separate; retaining
-        // this edge would create a false internal loop and a large bogus
-        // arrival at GPIO/SD input endpoints.
+        // input receiver. Keep these vertices separate; retaining this edge
+        // would create a false internal loop and a large bogus arrival at
+        // GPIO/SD input endpoints.
         if (cell && isolated_slew_pins.contains(arc.source_pin) && view.states[source].source_type == 2) {
           continue;
         }
@@ -452,16 +452,16 @@ void compileSparse(TimingData& snapshot, bool force, bool structural_model, Anal
   // winner. Promote that cell edge as well so the sparse runtime sees a DAG.
   for (int pass = 0; pass < 2; ++pass) {
     for (auto& arc : database.graph().arcs()) {
-      const bool promote_net = arc.get_type() == ArcType::kNet && isBidirectionalCellPin(database, arc.get_source_pin());
-      const bool promote_inout_cell = arc.get_type() == ArcType::kCell && isTopLevelInoutNet(database, inout_nets, arc.get_sink_pin());
+      const bool promote_net = arc.get_type() == ArcType::kNet && isBidirectionalCellPin(database, arc.get_source_pin(database.strings()));
+      const bool promote_inout_cell = arc.get_type() == ArcType::kCell && isTopLevelInoutNet(database, inout_nets, arc.get_sink_pin(database.strings()));
       if (arc.get_is_loop_disable() || (!promote_net && !promote_inout_cell))
         continue;
-      const auto sources = pin_states.find(arc.get_source_pin());
-      const auto sinks = pin_states.find(arc.get_sink_pin());
+      const auto sources = pin_states.find(arc.get_source_pin(database.strings()));
+      const auto sinks = pin_states.find(arc.get_sink_pin(database.strings()));
       if (sources == pin_states.end() || sinks == pin_states.end())
         continue;
-      const int32_t source_role = has_driver_role(arc.get_source_pin()) ? 1 : 0;
-      const int32_t sink_role = arc.get_type() == ArcType::kCell && has_driver_role(arc.get_sink_pin()) ? 1 : 0;
+      const int32_t source_role = has_driver_role(arc.get_source_pin(database.strings())) ? 1 : 0;
+      const int32_t sink_role = arc.get_type() == ArcType::kCell && has_driver_role(arc.get_sink_pin(database.strings())) ? 1 : 0;
       for (const auto& [key, source] : sources->second) {
         if (std::get<3>(key) != source_role)
           continue;

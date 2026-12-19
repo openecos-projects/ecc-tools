@@ -81,7 +81,7 @@ void checkImported(Database& database)
   auto& pins = database.network().pins();
   require(pins.size() == 4 && !pins.contains("pad/escaped:VDD"), "supply terminal filtering changed");
   auto& input = pins.at("pad/escaped:contact");
-  require(input.get_full_name() == "pad/escaped:contact" && input.get_pin_name() == "contact" && input.get_instance_name() == "pad/escaped"
+  require(input.get_full_name(database.strings()) == "pad/escaped:contact" && input.get_pin_name(database.strings()) == "contact" && input.get_instance_name(database.strings()) == "pad/escaped"
               && !input.get_is_port() && input.get_direction() == PinDirection::kInout && input.get_x() == 17 && input.get_y() == 29,
           "instance pin identity/direction/coordinate changed");
   auto& port = pins.at("external[0]");

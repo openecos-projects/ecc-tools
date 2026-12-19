@@ -157,6 +157,7 @@ TEST_F(LoggerTestInterface, ErrorLogsAndThrowsCtsErrorWithoutExiting)
   Logger::initInst();
   CTSLOG.openLogFileStream(log_path.string());
 
+  EXPECT_NO_THROW(CTSLOG.error(icts::Loc::current(), Logger::NonFatal{}, "residual electrical violation"));
   EXPECT_THROW(
       try { CTSLOG.error(icts::Loc::current(), "terminal invariant"); } catch (const CtsError& ex) {
         EXPECT_EQ(std::string(ex.what()), "terminal invariant");
@@ -168,6 +169,7 @@ TEST_F(LoggerTestInterface, ErrorLogsAndThrowsCtsErrorWithoutExiting)
   const auto content = readFile(log_path);
   EXPECT_NE(content.find(" Error "), std::string::npos);
   EXPECT_NE(content.find("terminal invariant"), std::string::npos);
+  EXPECT_NE(content.find("] residual electrical violation"), std::string::npos);
 }
 
 }  // namespace

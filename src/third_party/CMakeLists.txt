@@ -25,7 +25,6 @@ if(PYBIND11_FINDPYTHON AND NOT Python_FOUND AND NOT Python3_FOUND)
 endif()
 add_subdirectory(pybind11)
 add_subdirectory(lefdef EXCLUDE_FROM_ALL)
-add_subdirectory(salt)
 add_subdirectory(lemon)
 
 function(ecc_add_highs)

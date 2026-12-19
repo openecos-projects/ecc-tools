@@ -1,4 +1,19 @@
 // Licensed under Mulan PSL v2.
+#include <unistd.h>
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <gdstk/gdstk.hpp>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
 #include "def_read.h"
 #include "def_write.h"
 #include "gds_write.h"
@@ -7,25 +22,42 @@
 #include "json_write.h"
 #include "lef_read.h"
 
-#include <gdstk/gdstk.hpp>
-#include <unistd.h>
-
-#include <array>
-#include <cmath>
-#include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <set>
-#include <span>
-#include <stdexcept>
-#include <string>
-#include <vector>
-
 namespace {
 void require(bool condition, const char* message)
 {
   if (!condition)
     throw std::runtime_error(message);
+}
+
+void verify_sparse_attributes()
+{
+  idb::IdbNet net;
+  const idb::IdbNet unset;
+  const idb::IdbNet& view = net;
+  net.set_non_default_rule_name("");
+  net.clear_special_pin_patterns();
+  net.clear_special_wire_list();
+  const auto read_empty = [&]() {
+    return view.get_special_wire_list() == unset.get_special_wire_list() && view.special_wires().empty()
+           && view.get_special_pin_patterns().empty() && view.get_non_default_rule_name().empty() && !view.get_non_default_rule()
+           && !view.has_special_wires() && view.get_segment_num() == 0 && view.get_via_num() == 0;
+  };
+  auto worker = std::async(std::launch::async, read_empty);
+  require(read_empty() && worker.get(), "concurrent reads must leave ordinary nets sparse");
+  net.set_non_default_rule_name("ndr");
+  net.add_special_pin_pattern("P");
+  net.add_special_pin_pattern("P");
+  auto* wires = net.get_special_wire_list();
+  wires->add_wire();
+  require(view.has_special_wires() && view.get_special_pin_patterns().size() == 1 && !unset.has_special_wires(),
+          "independent special data");
+  net.clear_special_wire_list();
+  require(!view.has_special_wires() && view.get_special_pin_patterns().front() == "P" && view.get_non_default_rule_name() == "ndr",
+          "clearing wires preserves rule and patterns");
+  net.clear_special_pin_patterns();
+  net.set_non_default_rule_name("");
+  require(view.get_special_wire_list() == wires && view.get_special_pin_patterns().empty() && view.get_non_default_rule_name().empty(),
+          "reset attributes preserve list identity");
 }
 
 void verify_tiles()
@@ -168,6 +200,7 @@ void verify_exports(idb::IdbDefService& service, const std::filesystem::path& di
 
 int main()
 {
+  verify_sparse_attributes();
   auto dir = std::filesystem::temp_directory_path() / ("idb_special_" + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
   auto lef = dir / "tech.lef";
