@@ -243,7 +243,7 @@ struct IRLinearSolver::Impl
     return permutation.transpose() * result;
   }
 
-  bool acceptable(const Eigen::VectorXd& x, const Eigen::VectorXd& b)
+  bool acceptable(const Eigen::VectorXd& x, const Eigen::VectorXd& b, double rhs_norm)
   {
     if (!x.allFinite()) {
       return false;
@@ -252,10 +252,10 @@ struct IRLinearSolver::Impl
     const double norm = residual.stableNorm();
     stats.l2_residual = norm;
     stats.residual_sum = residual.sum();
-    stats.relative_residual = norm / std::max(b.stableNorm(), 1.e-300);
+    stats.relative_residual = norm / std::max(rhs_norm, 1.e-300);
     stats.max_abs_residual = residual.size() ? residual.cwiseAbs().maxCoeff() : 0.0;
     return residual.allFinite() && std::isfinite(norm)
-           && norm <= options.absolute_tolerance + options.relative_tolerance * b.stableNorm();
+           && norm <= options.absolute_tolerance + options.relative_tolerance * rhs_norm;
   }
 };
 
@@ -399,29 +399,36 @@ Eigen::VectorXd IRLinearSolver::solve(const Eigen::VectorXd& rhs, const Eigen::V
   };
   s.stats.iterations = 0;
   s.stats.method = s.force_direct ? "hierarchical" : std::string(solverMethodName(s.options.method));
+  const double rhs_norm = rhs.stableNorm();
+  bool ok = false;
   Eigen::VectorXd x;
   if (rhs.size() == 0 || rhs.isZero(0)) {
     x = Eigen::VectorXd::Zero(rhs.size());
+    ok = s.acceptable(x, rhs, rhs_norm);
   } else if (s.options.method == SolverMethod::kIccg && !s.force_direct) {
     const Eigen::VectorXd guess = initial_guess != nullptr ? *initial_guess
                                   : (s.last.size() == rhs.size() ? s.last : Eigen::VectorXd::Zero(rhs.size()));
     x = s.cg.solveWithGuess(rhs, guess);
     s.stats.iterations = static_cast<int>(s.cg.iterations());
-    if (s.cg.info() != Eigen::Success || !s.acceptable(x, rhs)) {
+    ok = s.cg.info() == Eigen::Success && s.acceptable(x, rhs, rhs_norm);
+    if (!ok) {
       fallback();
       x = s.directSolve(rhs);
+      ok = s.acceptable(x, rhs, rhs_norm);
     }
   } else {
     x = s.directSolve(rhs);
+    ok = s.acceptable(x, rhs, rhs_norm);
   }
-  for (int refinement = 0; !s.acceptable(x, rhs) && refinement < 3; ++refinement) {
+  for (int refinement = 0; !ok && refinement < 3; ++refinement) {
     if (s.options.method == SolverMethod::kIccg && !s.force_direct) {
       fallback();
     }
     const Eigen::VectorXd residual = rhs - s.matrix * x;
     x += s.directSolve(residual);
+    ok = s.acceptable(x, rhs, rhs_norm);
   }
-  if (!s.acceptable(x, rhs)) {
+  if (!ok) {
     throw std::runtime_error("IR solve failed true-residual validation");
   }
   s.last = x;

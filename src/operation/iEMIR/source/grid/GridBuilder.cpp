@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include "GridBuilder.hpp"
+#include "GridBuilderInternal.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <queue>
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace iemir {
 
@@ -61,16 +63,29 @@ struct WireEdgeKeyHash
   }
 };
 
+int32_t checkedManhattanLength(Point p0, Point p1, const std::string& net_name)
+{
+  const int64_t dx = std::abs(static_cast<int64_t>(p0.x) - static_cast<int64_t>(p1.x));
+  const int64_t dy = std::abs(static_cast<int64_t>(p0.y) - static_cast<int64_t>(p1.y));
+  const int64_t length = dx + dy;
+  if (length > std::numeric_limits<int32_t>::max()) {
+    throw std::runtime_error("Wire segment length exceeds 32-bit DBU range on net " + net_name);
+  }
+  return static_cast<int32_t>(length);
+}
+
 void buildWireEdges(const PhysicalNet& phys_net, const Technology& technology, double temperature_c,
                     NetGrid& net_grid, detail::NetBuildScratch& scratch)
 {
-  std::unordered_set<WireEdgeKey, WireEdgeKeyHash> seen_wire_edges;
+  std::unordered_map<WireEdgeKey, std::size_t, WireEdgeKeyHash> seen_wire_edges;
   seen_wire_edges.reserve(phys_net.wires.size() * 2);
 
   for (std::size_t seg_idx = 0; seg_idx < phys_net.wires.size(); ++seg_idx) {
     const auto& seg = phys_net.wires[seg_idx];
     auto& node_ids = scratch.segment_nodes[seg_idx];
-    const bool sort_by_x = std::abs(seg.start.x - seg.end.x) >= std::abs(seg.start.y - seg.end.y);
+    const int64_t span_x = std::abs(static_cast<int64_t>(seg.start.x) - static_cast<int64_t>(seg.end.x));
+    const int64_t span_y = std::abs(static_cast<int64_t>(seg.start.y) - static_cast<int64_t>(seg.end.y));
+    const bool sort_by_x = span_x >= span_y;
     std::sort(node_ids.begin(), node_ids.end(), [&](std::size_t a, std::size_t b) {
       const auto& na = net_grid.nodes[a];
       const auto& nb = net_grid.nodes[b];
@@ -98,14 +113,17 @@ void buildWireEdges(const PhysicalNet& phys_net, const Technology& technology, d
       if (n0 == n1) {
         continue;
       }
-      const auto& p0 = net_grid.nodes[n0].location;
-      const auto& p1 = net_grid.nodes[n1].location;
-      const int32_t length = std::abs(p0.x - p1.x) + std::abs(p0.y - p1.y);
+      const int32_t length = checkedManhattanLength(net_grid.nodes[n0].location, net_grid.nodes[n1].location, phys_net.name);
       if (length == 0) {
         continue;
       }
       const WireEdgeKey key{std::min(n0, n1), std::max(n0, n1)};
-      if (!seen_wire_edges.insert(key).second) {
+      if (auto [it, inserted] = seen_wire_edges.emplace(key, net_grid.edges.size()); !inserted) {
+        const auto& prev = net_grid.edges[it->second];
+        if (prev.wire.width != seg.width) {
+          throw std::runtime_error("Conflicting overlapping wire widths on net " + phys_net.name + " layer " + seg.layer_name
+                                   + ": " + std::to_string(prev.wire.width) + " vs " + std::to_string(seg.width) + " DBU");
+        }
         continue;
       }
       const double resistance = r_per_sq * static_cast<double>(length) / static_cast<double>(seg.width);
@@ -123,13 +141,52 @@ void buildWireEdges(const PhysicalNet& phys_net, const Technology& technology, d
       net_grid.edges.push_back(std::move(edge));
     }
   }
+
+  for (const auto& bridge : scratch.transverse_bridges) {
+    if (bridge.first_node == bridge.second_node) {
+      continue;
+    }
+    const WireEdgeKey key{std::min(bridge.first_node, bridge.second_node), std::max(bridge.first_node, bridge.second_node)};
+    if (seen_wire_edges.contains(key)) {
+      continue;
+    }
+    const int32_t length = checkedManhattanLength(net_grid.nodes[bridge.first_node].location,
+                                                  net_grid.nodes[bridge.second_node].location, phys_net.name);
+    if (length == 0) {
+      continue;
+    }
+    const MetalRule* rule = technology.findMetal(bridge.layer_name);
+    if (rule == nullptr || rule->resistance_per_square <= 0.0) {
+      throw std::runtime_error("The technology file has no sheet resistance for routing layer " + bridge.layer_name + "!");
+    }
+    const double r_per_sq = rule->resistancePerSquareAt(temperature_c);
+    if (bridge.width <= 0 || !std::isfinite(r_per_sq) || r_per_sq <= 0.0) {
+      throw std::runtime_error("Invalid transverse bridge resistance or width on layer " + bridge.layer_name);
+    }
+    const double resistance = r_per_sq * static_cast<double>(length) / static_cast<double>(bridge.width);
+    if (!std::isfinite(resistance) || resistance <= 0.0) {
+      throw std::runtime_error("Invalid computed transverse bridge resistance on layer " + bridge.layer_name);
+    }
+    seen_wire_edges.emplace(key, net_grid.edges.size());
+    GridEdge edge;
+    edge.id = net_grid.edges.size();
+    edge.kind = EdgeKind::kWire;
+    edge.first_node = bridge.first_node;
+    edge.second_node = bridge.second_node;
+    edge.resistance_ohm = resistance;
+    edge.em_checkable = false;
+    edge.wire = WireGeometry{bridge.layer_id, bridge.layer_name, bridge.width, length};
+    net_grid.edges.push_back(std::move(edge));
+  }
 }
 
-void buildViaEdges(const PhysicalNet& phys_net, const Technology& technology, NetGrid& net_grid, detail::NetBuildScratch& scratch)
+void buildViaEdges(const PhysicalNet& phys_net, const Technology& technology, NetGrid& net_grid,
+                   const detail::NetBuildScratch& scratch)
 {
-  for (const auto& via : phys_net.vias) {
-    const std::size_t bottom_id = detail::getOrCreateNode(net_grid, scratch, via.bottom_layer_id, via.location, false);
-    const std::size_t top_id = detail::getOrCreateNode(net_grid, scratch, via.top_layer_id, via.location, false);
+  for (std::size_t via_idx = 0; via_idx < phys_net.vias.size(); ++via_idx) {
+    const auto& via = phys_net.vias[via_idx];
+    const std::size_t bottom_id = scratch.via_bottom_nodes[via_idx];
+    const std::size_t top_id = scratch.via_top_nodes[via_idx];
     if (bottom_id == top_id) {
       continue;
     }
@@ -166,7 +223,7 @@ void buildViaEdges(const PhysicalNet& phys_net, const Technology& technology, Ne
 void verifyConnectivity(const NetGrid& net_grid)
 {
   if (net_grid.source_node_ids.empty()) {
-    throw std::runtime_error("The power graph does not have a PLOC or IO source: " + net_grid.net_name);
+    throw std::runtime_error("The power graph does not have a PLOC source: " + net_grid.net_name);
   }
   const std::size_t n = net_grid.nodes.size();
   std::vector<std::vector<std::size_t>> adj(n);
@@ -204,6 +261,9 @@ void verifyConnectivity(const NetGrid& net_grid)
 PowerGrid buildPowerGrid(const Design& design, const Technology& technology, const std::vector<PowerSource>& sources,
                          double temperature_c)
 {
+  if (sources.empty()) {
+    throw std::runtime_error("Power grid construction requires at least one PLOC source");
+  }
   validatePowerSources(sources, design);
 
   std::set<std::string> sourced_nets;
@@ -213,7 +273,7 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
 
   PowerGrid grid;
   for (const auto& phys_net : design.nets) {
-    if (!sources.empty() && !sourced_nets.contains(phys_net.name)) {
+    if (!sourced_nets.contains(phys_net.name)) {
       continue;
     }
     NetGrid net_grid;
@@ -222,7 +282,7 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
 
     const detail::WireSpatialIndex wire_index(phys_net.wires);
     const detail::ViaSpatialIndex via_index(phys_net.vias);
-    detail::NetBuildScratch scratch(phys_net.wires.size());
+    detail::NetBuildScratch scratch(phys_net.wires.size(), phys_net.vias.size());
 
     detail::addWireEndpointAndIntersectionNodes(phys_net, wire_index, net_grid, scratch);
     detail::attachViaNodes(phys_net, wire_index, net_grid, scratch);

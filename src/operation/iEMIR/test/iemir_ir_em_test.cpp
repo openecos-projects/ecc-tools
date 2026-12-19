@@ -150,6 +150,45 @@ void checkSubMicroampAndRepeatedLoads()
   }
 }
 
+void checkAllSourceNetworkDiagnostics()
+{
+  Design design = makeSimpleDesign("all_source");
+  PhysicalNet pnet;
+  pnet.name = "VDD";
+  pnet.type = NetType::kPower;
+  pnet.pin_has_geometry[{1, "VDD"}] = true;
+  design.nets.push_back(pnet);
+  PhysicalNet gnet;
+  gnet.name = "VSS";
+  gnet.type = NetType::kGround;
+  gnet.pin_has_geometry[{1, "VSS"}] = true;
+  design.nets.push_back(gnet);
+
+  PowerGrid grid;
+  NetGrid ng;
+  ng.net_name = "VDD";
+  ng.net_type = NetType::kPower;
+  ng.nodes.push_back(GridNode{0, 1, {0, 0}, true});
+  ng.source_node_ids = {0};
+  ng.instance_nodes[1] = {0};
+  ng.instance_pin_nodes[{1, "VDD"}] = {0};
+  grid.nets.push_back(ng);
+
+  FrameLoads loads;
+  loads.instances[1] = std::vector<SupplyLoad>{{"VDD", "VSS", 1.0, 0.002}};
+
+  for (const SolverMethod method : {SolverMethod::kHierarchical, SolverMethod::kIccg}) {
+    SolverConfig cfg;
+    cfg.method = method;
+    auto prepared = prepareIR(grid, cfg);
+    const auto snap = solveIRSnapshot(design, grid, prepared, loads, true);
+    const auto& diag = snap.nets[0].diagnostic;
+    require(diag.solver.method == solverMethodName(method), "all-source net reported wrong solver method");
+    require(std::abs(diag.pin_current_coverage_pct - 100.0) < 1e-12, "all-source net lost pin_current_coverage_pct");
+    require(std::abs(diag.source_node_load_current_a + 0.002) < 1e-12, "all-source net load current wrong");
+  }
+}
+
 void checkViaCutLayerAndParallelVias()
 {
   Design design = makeSimpleDesign("via_rules");
@@ -158,10 +197,8 @@ void checkViaCutLayerAndParallelVias()
   net.type = NetType::kPower;
   net.wires.push_back(WireSegment{1, "MET1", {0, 0}, {1000, 0}, 1000, true});
   net.wires.push_back(WireSegment{2, "MET2", {0, 0}, {1000, 0}, 1000, true});
-  // Misleading via master name must NOT override cut layer VIA2; two parallel vias must both remain.
   net.vias.push_back(PhysicalVia{"VIA1_CUSTOM_A", "MET1", "MET2", "VIA2", 1, 2, {500, 0}, 2, 0.02, {-50, -50, 50, 50}});
   net.vias.push_back(PhysicalVia{"VIA1_CUSTOM_B", "MET1", "MET2", "VIA2", 1, 2, {500, 0}, 4, 0.04, {-80, -80, 80, 80}});
-  net.pin_shapes.push_back(PinShape{0, "PVDD", 1, {0, 0}, {0, 0, 0, 0}, true});
   design.nets.push_back(std::move(net));
 
   Technology tech;
@@ -174,7 +211,7 @@ void checkViaCutLayerAndParallelVias()
   tech.addViaRule(v1);
   tech.addViaRule(v2);
 
-  const auto grid = buildPowerGrid(design, tech, {}, 25.0);
+  const auto grid = buildPowerGrid(design, tech, {{"S0", {0, 0}, "MET1", "VDD"}}, 25.0);
   require(grid.nets.size() == 1, "expected one net");
   std::vector<const GridEdge*> via_edges;
   for (const auto& edge : grid.nets[0].edges) {
@@ -186,13 +223,12 @@ void checkViaCutLayerAndParallelVias()
   require(std::abs(via_edges[0]->resistance_ohm - 6.0) < 1e-12, "2-cut via resistance wrong");
   require(std::abs(via_edges[1]->resistance_ohm - 3.0) < 1e-12, "4-cut via resistance wrong");
 
-  // Verify EM uses cut layer VIA2 (1 mA/cut), NOT via name VIA1_CUSTOM_* (10 mA/cut).
   Snapshot snap;
   NetIRSolution sol;
   sol.net_name = "VDD";
   sol.source_voltage_v = 1.0;
   sol.node_voltages_v.assign(grid.nets[0].nodes.size(), 1.0);
-  sol.node_voltages_v[via_edges[0]->second_node] = 0.988;  // dV = 12 mV -> 2 mA on 6 ohm -> 100% of 2 mA limit
+  sol.node_voltages_v[via_edges[0]->second_node] = 0.988;
   snap.nets.push_back(std::move(sol));
 
   const auto em = evaluateEM(design, grid, tech, snap, 100.0);
@@ -217,9 +253,10 @@ void checkTechnologyTemperatureAndTinyEM()
   m1.em_limit_ma_per_um = 1000.0 * std::ldexp(1.0, -30);
   tech.addMetalRule(m1);
 
-  const double r_at_75 = tech.findMetal("met1")->resistancePerSquareAt(75.0);
+  const double r_at_75 = tech.findMetal("MET1")->resistancePerSquareAt(75.0);
   const double expected = 0.1 * (1.0 + 0.004 * 50.0 + 1e-5 * 2500.0);
   require(std::abs(r_at_75 - expected) < 1e-15, "temperature resistance formula wrong");
+  require(tech.findMetal("met1") == nullptr, "case-folded met1 must not match MET1");
   require(tech.findMetal("M1") == nullptr, "legacy M1 alias must not exist");
   require(tech.findMetal("T4M2") == nullptr, "legacy T4M2 alias must not exist");
 
@@ -258,6 +295,7 @@ void checkTechnologyFileParsing(const std::filesystem::path& workdir)
           "MET1 rule mismatch");
   require(v1 != nullptr && std::abs(v1->resistance_per_cut - 2.0) < 1e-12 && v1->has_em_rule && std::abs(v1->em_limit_ma - 0.135) < 1e-12,
           "VIA1 rule mismatch");
+  require(parsed.findMetal("met1") == nullptr && parsed.findVia("via1") == nullptr, "exact case matching violated");
 }
 
 void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
@@ -274,17 +312,17 @@ void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
     e.wire.width = w;
     vss.edges.push_back(std::move(e));
   };
-  addWire("UNKNOWN", 1.0, 1000);                              // 1: NO_RULE
-  addWire("MET1", 0.0, 1000);                                 // 2: INVALID_RESISTANCE
-  addWire("MET1", -1.0, 1000);                                // 3: INVALID_RESISTANCE
+  addWire("UNKNOWN", 1.0, 1000);                                    // 1: NO_RULE
+  addWire("MET1", 0.0, 1000);                                       // 2: INVALID_RESISTANCE
+  addWire("MET1", -1.0, 1000);                                      // 3: INVALID_RESISTANCE
   addWire("MET1", std::numeric_limits<double>::quiet_NaN(), 1000);  // 4: INVALID_RESISTANCE
   addWire("MET1", std::numeric_limits<double>::infinity(), 1000);   // 5: INVALID_RESISTANCE
-  addWire("MET1", 1.0, 0);                                    // 6: INVALID_GEOMETRY
-  addWire("ZERO", 1.0, 1000);                                 // 7: INVALID_LIMIT
-  addWire("NEG", 1.0, 1000);                                  // 8: INVALID_LIMIT
-  addWire("met1", 2.0, 1000);                                 // 9: EVALUATED (CASE_FOLDED, 50%)
-  addWire("M1", 1.0, 1000);                                   // 10: NO_RULE (hardcoded alias deleted!)
-  addWire("MET1", 0.5, 1000);                                 // 11: EVALUATED (200%, violation)
+  addWire("MET1", 1.0, 0);                                          // 6: INVALID_GEOMETRY
+  addWire("ZERO", 1.0, 1000);                                       // 7: INVALID_LIMIT
+  addWire("NEG", 1.0, 1000);                                        // 8: INVALID_LIMIT
+  addWire("met1", 2.0, 1000);                                       // 9: NO_RULE (case-sensitive exact match)
+  addWire("M1", 1.0, 1000);                                         // 10: NO_RULE (hardcoded alias deleted)
+  addWire("MET1", 0.5, 1000);                                       // 11: EVALUATED (200%, violation)
 
   GridEdge via_ok;
   via_ok.id = vss.edges.size();
@@ -294,23 +332,23 @@ void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
   via_ok.resistance_ohm = 1.0;
   via_ok.em_checkable = true;
   via_ok.via = ViaGeometry{"VIA1_ARRAY", "MET1", "VIA1", {500, 0}, 2, 0.02, {-10, -10, 10, 10}};
-  vss.edges.push_back(via_ok);                                // 12: EVALUATED (50%)
+  vss.edges.push_back(via_ok);                                      // 12: EVALUATED (50%)
 
   GridEdge via_bad = via_ok;
   via_bad.id = vss.edges.size();
   via_bad.via.cut_count = 0;
-  vss.edges.push_back(via_bad);                               // 13: INVALID_GEOMETRY
+  vss.edges.push_back(via_bad);                                     // 13: INVALID_GEOMETRY
 
   GridEdge excluded = vss.edges[0];
   excluded.id = vss.edges.size();
   excluded.em_checkable = false;
   excluded.resistance_ohm = 0.0;
-  vss.edges.push_back(excluded);                              // 14: EXCLUDED
+  vss.edges.push_back(excluded);                                    // 14: EXCLUDED
 
   GridEdge bad_node = vss.edges[0];
   bad_node.id = vss.edges.size();
   bad_node.second_node = 999;
-  vss.edges.push_back(bad_node);                              // 15: INVALID_NODE
+  vss.edges.push_back(bad_node);                                    // 15: INVALID_NODE
 
   grid.nets.push_back(std::move(vss));
 
@@ -341,30 +379,50 @@ void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
   const std::vector<Status> expected = {
       Status::kEvaluated,         Status::kNoRule,           Status::kInvalidResistance, Status::kInvalidResistance,
       Status::kInvalidResistance, Status::kInvalidResistance, Status::kInvalidGeometry,  Status::kInvalidLimit,
-      Status::kInvalidLimit,      Status::kEvaluated,        Status::kNoRule,            Status::kEvaluated,
+      Status::kInvalidLimit,      Status::kNoRule,           Status::kNoRule,            Status::kEvaluated,
       Status::kEvaluated,         Status::kInvalidGeometry,  Status::kExcluded,          Status::kInvalidNode,
   };
   require(em.nets[0].edges.size() == expected.size(), "edge count mismatch");
   for (std::size_t i = 0; i < expected.size(); ++i) {
     require(em.nets[0].edges[i].status == expected[i], "EM status mismatch at index " + std::to_string(i));
   }
-  require(em.nets[0].edges[0].match == EMRuleMatch::kExact, "exact match wrong");
-  require(em.nets[0].edges[9].match == EMRuleMatch::kCaseFolded && em.nets[0].edges[9].em_ratio_percent == 50.0,
-          "case-folded match wrong");
   require(em.nets[0].edges[11].is_violation && em.nets[0].edges[11].em_ratio_percent == 200.0, "violation detection wrong");
   require(em.nets[0].edges[12].em_ratio_percent == 50.0, "via EM ratio wrong");
-  require(em.summary.applicable == 15 && em.summary.evaluated == 4 && em.summary.no_rule == 2
+  require(em.summary.applicable == 15 && em.summary.evaluated == 3 && em.summary.no_rule == 3
               && em.summary.invalid_input == 9 && em.summary.excluded == 1 && em.summary.violations == 1,
           "EM summary counts wrong");
 
-  // Publish canonical reports and verify NO legacy duplicate files exist.
+  // Verify owned cleanup preserves unrelated caller files (including unrelated .tmp files)
+  // while removing stale owned .tmp files, and rejects symlinks at owned destinations.
   RunOutput output(workdir);
   output.prepare();
-  // Create an unrelated file to verify cleanStaleOwnedArtifacts preserves it!
   const auto unrelated = workdir / "user_note.txt";
+  const auto unrelated_diag_tmp = output.diagnosticsDir() / "user_notes.tmp";
+  const auto owned_diag_tmp = output.diagnosticsDir() / "solver_diagnostics.csv.tmp";
   std::ofstream(unrelated) << "keep me";
+  std::ofstream(unrelated_diag_tmp) << "keep tmp";
+  std::ofstream(owned_diag_tmp) << "stale owned tmp";
   output.cleanStaleOwnedArtifacts();
   require(std::filesystem::exists(unrelated), "cleanStaleOwnedArtifacts deleted unrelated caller file");
+  require(std::filesystem::exists(unrelated_diag_tmp), "cleanStaleOwnedArtifacts deleted unrelated .tmp file");
+  require(!std::filesystem::exists(owned_diag_tmp), "cleanStaleOwnedArtifacts missed stale owned .tmp file");
+
+  {
+    const auto symlink_dir = workdir / "symlink_guard";
+    std::filesystem::create_directories(symlink_dir);
+    const auto external_file = workdir / "external_input.txt";
+    std::ofstream(external_file) << "do not truncate";
+    std::filesystem::create_symlink(external_file, symlink_dir / "emir.log");
+    bool rejected = false;
+    try {
+      RunOutput bad_out(symlink_dir);
+      bad_out.prepare();
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    require(rejected, "RunOutput::prepare followed emir.log symlink");
+    require(readText(external_file) == "do not truncate", "external file truncated through symlink");
+  }
 
   WindowAnalysisResult ir_res;
   ir_res.selected_snapshot = snap;
@@ -373,7 +431,7 @@ void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
   const auto rep_dir = output.reporterDir();
   require(readText(rep_dir / "em.rpt").find("200%") != std::string::npos, "em.rpt missing worst violation");
   require(readText(rep_dir / "em.rpt").find("N/A") != std::string::npos, "em.rpt missing N/A");
-  require(readText(rep_dir / "em_summary.csv").find("15,4,2,9,1,1,") != std::string::npos, "em_summary.csv wrong");
+  require(readText(rep_dir / "em_summary.csv").find("15,3,3,9,1,1,") != std::string::npos, "em_summary.csv wrong");
   require(!std::filesystem::exists(rep_dir / "ir_drop.json"), "legacy ir_drop.json should not be emitted");
   require(!std::filesystem::exists(rep_dir / "em_states.ir.worst"), "legacy .ir.worst should not be emitted");
   require(!std::filesystem::exists(rep_dir / "em_states.em.worst"), "legacy .em.worst should not be emitted");
@@ -381,7 +439,6 @@ void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
   require(!std::filesystem::exists(rep_dir / "em_evaluation.csv"), "legacy em_evaluation.csv should not be emitted");
   require(!std::filesystem::exists(rep_dir / "ir_windows.tsv"), "average mode must not emit ir_windows.tsv");
 
-  // Publish 2 nets, then republish 1 net with non-finite voltages and verify stale display cleanup + finite JSON.
   grid.nets.push_back(makeSimpleNetGrid("VDD", NetType::kPower, 1.0));
   NetIRSolution vdd_sol;
   vdd_sol.net_name = "VDD";
@@ -417,6 +474,124 @@ void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
           "stale displays from prior run were not removed");
 }
 
+void checkBoundedTopKReports(const std::filesystem::path& workdir)
+{
+  const auto topk_dir = workdir / "topk";
+  std::filesystem::create_directories(topk_dir);
+  Design design;
+  design.name = "topk_test";
+  design.micron_dbu = 1000;
+  design.layer_names = {{1, "MET1"}};
+
+  PowerGrid grid;
+  Snapshot snap;
+  EMResult em;
+  em.summary.threshold_percent = 100.0;
+
+  for (int n_idx = 0; n_idx < 2; ++n_idx) {
+    const std::string net_name = n_idx == 0 ? "VDD" : "VSS";
+    const NetType net_type = n_idx == 0 ? NetType::kPower : NetType::kGround;
+    NetGrid ng;
+    ng.net_name = net_name;
+    ng.net_type = net_type;
+    ng.source_node_ids = {0};
+
+    NetIRSolution sol;
+    sol.net_name = net_name;
+    sol.net_type = net_type;
+    sol.source_voltage_v = n_idx == 0 ? 1.0 : 0.0;
+
+    NetEMResult nem;
+    nem.net_name = net_name;
+
+    for (std::size_t i = 0; i < 1500; ++i) {
+      ng.nodes.push_back(GridNode{i, 1, {static_cast<int32_t>(i * 100), n_idx * 1000}, i == 0});
+      const double drop = (n_idx == 0 ? 1e-4 : 1e-5) * static_cast<double>(i);
+      sol.node_voltages_v.push_back(n_idx == 0 ? (1.0 - drop) : drop);
+      sol.node_currents_a.push_back(0.0);
+      if (i > 0) {
+        GridEdge edge;
+        edge.id = i - 1;
+        edge.kind = EdgeKind::kWire;
+        edge.first_node = i - 1;
+        edge.second_node = i;
+        edge.resistance_ohm = 1.0;
+        edge.em_checkable = true;
+        edge.wire = WireGeometry{1, "MET1", 1000, 100};
+        ng.edges.push_back(edge);
+
+        EdgeEMEvaluation ev;
+        ev.status = EMEvalStatus::kEvaluated;
+        ev.rule_name = "MET1";
+        ev.current_a = 1e-4 * static_cast<double>(i);
+        ev.em_limit_a = 0.1;
+        ev.em_ratio_percent = 100.0 * ev.current_a / ev.em_limit_a + (n_idx == 0 ? 10.0 : 0.0);
+        ev.is_violation = ev.em_ratio_percent > 100.0;
+        nem.edges.push_back(ev);
+        ++em.summary.applicable;
+        ++em.summary.evaluated;
+        if (ev.is_violation) ++em.summary.violations;
+      }
+    }
+    grid.nets.push_back(std::move(ng));
+    snap.nets.push_back(std::move(sol));
+    em.nets.push_back(std::move(nem));
+  }
+
+  const auto ir_path = topk_dir / "ir.rpt";
+  const auto em_path = topk_dir / "em.rpt";
+  const auto em_sum = topk_dir / "em_summary.csv";
+  writeIRReport(ir_path, design, grid, snap);
+  writeEMReport(em_path, design, grid, snap, em);
+  writeEMSummary(em_sum, em);
+
+  std::size_t vdd_rows = 0, vss_rows = 0;
+  double first_vdd = -1.0, first_vss = -1.0;
+  {
+    std::ifstream in(ir_path);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty() || line[0] == '#' || line.starts_with("Design")) continue;
+      std::istringstream iss(line);
+      double v = 0.0, ideal = 0.0;
+      std::string net;
+      if (iss >> v >> ideal >> net) {
+        if (net == "VDD") {
+          if (first_vdd < 0.0) first_vdd = std::abs(ideal - v);
+          ++vdd_rows;
+        } else if (net == "VSS") {
+          if (first_vss < 0.0) first_vss = std::abs(ideal - v);
+          ++vss_rows;
+        }
+      }
+    }
+  }
+  require(vdd_rows == 1000 && vss_rows == 1000, "per-net IR top-1000 truncation failed");
+  require(std::abs(first_vdd - 1499e-4) < 1e-8 && std::abs(first_vss - 1499e-5) < 1e-8,
+          "worst per-net IR node lost in bounded heap");
+
+  std::size_t em_rows = 0;
+  double first_em_ratio = -1.0;
+  {
+    std::ifstream in(em_path);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty() || line[0] == '#' || line.starts_with("Design")) continue;
+      ++em_rows;
+      if (first_em_ratio < 0.0) {
+        const auto pct = line.find('%');
+        const auto tab = line.find('\t');
+        require(pct != std::string::npos && tab != std::string::npos, "malformed EM row");
+        first_em_ratio = std::stod(line.substr(tab + 1, pct - tab - 1));
+      }
+    }
+  }
+  require(em_rows == 1000, "global EM top-1000 truncation failed");
+  require(std::abs(first_em_ratio - 159.9) < 1e-4, "worst global EM edge lost in bounded heap");
+  require(readText(em_sum).find("2998,2998,0,0,0,") != std::string::npos,
+          "EM summary must count all untruncated edges");
+}
+
 }  // namespace
 
 int main()
@@ -426,10 +601,12 @@ int main()
   int status = 0;
   try {
     checkSubMicroampAndRepeatedLoads();
+    checkAllSourceNetworkDiagnostics();
     checkViaCutLayerAndParallelVias();
     checkTechnologyTemperatureAndTinyEM();
     checkTechnologyFileParsing(workdir);
     checkEMStatesReportsAndDisplays(workdir);
+    checkBoundedTopKReports(workdir);
     std::cout << "All iEMIR unit tests passed\n";
   } catch (const std::exception& error) {
     std::cerr << "iemir_ir_em_test failed: " << error.what() << "\n";

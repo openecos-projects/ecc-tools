@@ -71,7 +71,6 @@ class TclInitEMIR : public TclCmd
     addOption(new TclStringOption("-temp_directory_path", 0, nullptr));
     addOption(new TclStringOption("-power", 0, nullptr));
     addOption(new TclStringListOption("-ploc_files", 0, {}));
-    addOption(new TclStringOption("-add_ploc_from_top_def", 0, nullptr));
     addOption(new TclStringOption("-technology_file_path", 0, nullptr));
     addOption(new TclStringOption("-temperature_c", 0, nullptr));
     addOption(new TclStringOption("-em_violation_threshold_percent", 0, nullptr));
@@ -101,36 +100,11 @@ class TclInitEMIR : public TclCmd
       if (auto* opt = getOptionOrArg("-technology_file_path"); opt && opt->is_set_val()) {
         config.technology_file = opt->getStringVal();
       }
-
-      bool has_ploc_files = false;
-      std::vector<std::filesystem::path> ploc_files;
       if (auto* opt = getOptionOrArg("-ploc_files"); opt && opt->is_set_val()) {
-        has_ploc_files = true;
         for (const auto& entry : opt->getStringList()) {
-          ploc_files.emplace_back(entry);
-        }
-        if (ploc_files.empty()) {
-          throw std::invalid_argument("ploc_files must contain at least one supply input file");
+          config.ploc_files.emplace_back(entry);
         }
       }
-
-      bool add_ploc_from_top_def = false;
-      if (auto* opt = getOptionOrArg("-add_ploc_from_top_def"); opt && opt->is_set_val()) {
-        add_ploc_from_top_def = parseStrictBool01(opt->getStringVal(), "add_ploc_from_top_def");
-      }
-
-      if (add_ploc_from_top_def && has_ploc_files) {
-        throw std::invalid_argument("add_ploc_from_top_def and ploc_files are mutually exclusive");
-      }
-      if (!add_ploc_from_top_def && !has_ploc_files) {
-        throw std::invalid_argument("No supply inputs: provide -ploc_files or explicitly enable -add_ploc_from_top_def 1");
-      }
-      if (add_ploc_from_top_def) {
-        config.sources = iemir::TopDefSources{};
-      } else {
-        config.sources = iemir::PlocFiles{std::move(ploc_files)};
-      }
-
       if (auto* opt = getOptionOrArg("-temperature_c"); opt && opt->is_set_val()) {
         config.temperature_c = parseStrictDouble(opt->getStringVal(), "temperature_c");
       }

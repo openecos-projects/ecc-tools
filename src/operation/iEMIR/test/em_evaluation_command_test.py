@@ -1,11 +1,11 @@
-"""Exercise missing/invalid/case-folded EM rule semantics through real solves and canonical outputs."""
+"""Exercise missing/invalid/exact-case EM rule semantics through real solves and canonical outputs."""
 import csv
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from def_source_command_test import write_inputs
+from emir_command_fixture import write_inputs
 
 
 def main():
@@ -21,14 +21,14 @@ def main():
             ("nan", "METAL M1 { RESISTANCE 0.1 EM nan }", 0, 5, 0),
             ("infinite", "METAL M1 { RESISTANCE 0.1 EM inf }", 0, 5, 0),
             ("valid", "METAL M1 { RESISTANCE 0.1 EM 1 }", 5, 0, 0),
-            ("case_folded", "metal m1 { Resistance 0.1 em 1 }", 5, 0, 0),
+            ("mixed_keywords", "metal M1 { Resistance 0.1 em 1 }", 5, 0, 0),
         )
         for name, tech_text, exp_eval, exp_no_rule, exp_invalid in cases:
             (root / "tech.txt").write_text(tech_text + "\n")
             script = root / "run.tcl"
             script.write_text(f'''tech_lef_init -path pads.lef
 def_init -path io.def
-init_emir -temp_directory_path {name} -power power.tsv -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
+init_emir -temp_directory_path {name} -power power.tsv -technology_file_path tech.txt -ploc_files {{origin.ploc}} -thread_number 1
 run_emir
 destroy_emir
 flow_exit
@@ -48,26 +48,29 @@ flow_exit
                 assert "\tN/A\t" in em_rpt, (name, em_rpt)
             else:
                 assert "%" in em_rpt and "\tN/A\t" not in em_rpt, (name, em_rpt)
-            # Legacy dump files must never be produced.
             assert not (rep / "em_evaluation.csv").exists()
             assert not (rep / "ir_drop.json").exists()
 
-        # Verify hardcoded MET1 alias no longer matches LEF layer M1.
-        (root / "tech.txt").write_text("METAL MET1 { RESISTANCE 0.1 EM 1 }\n")
-        script = root / "run_alias.tcl"
-        script.write_text('''tech_lef_init -path pads.lef
+        # Verify both legacy MET1 alias and mismatched case m1 are rejected for LEF layer M1.
+        for label, tech_text in (
+            ("alias_rejected", "METAL MET1 { RESISTANCE 0.1 EM 1 }\n"),
+            ("case_rejected", "metal m1 { Resistance 0.1 em 1 }\n"),
+        ):
+            (root / "tech.txt").write_text(tech_text)
+            script = root / f"run_{label}.tcl"
+            script.write_text(f'''tech_lef_init -path pads.lef
 def_init -path io.def
-init_emir -temp_directory_path alias_rejected -power power.tsv -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
-if {![catch {run_emir} msg]} { error "accepted legacy MET1 alias for M1" }
-if {![string match {*no sheet resistance for routing layer M1*} $msg]} { error "unexpected: $msg" }
+init_emir -temp_directory_path {label} -power power.tsv -technology_file_path tech.txt -ploc_files {{origin.ploc}} -thread_number 1
+if {{![catch {{run_emir}} msg]}} {{ error "accepted mismatched layer rule for M1: {label}" }}
+if {{![string match {{*no sheet resistance for routing layer M1*}} $msg]}} {{ error "unexpected: $msg" }}
 destroy_emir
-set fh [open alias_rejected_ok w]
+set fh [open {label}_ok w]
 puts $fh OK
 close $fh
 flow_exit
 ''')
-        result = subprocess.run([binary, "-script", str(script)], cwd=root, capture_output=True, text=True)
-        assert result.returncode == 0 and (root / "alias_rejected_ok").exists(), result.stdout + result.stderr
+            result = subprocess.run([binary, "-script", str(script)], cwd=root, capture_output=True, text=True)
+            assert result.returncode == 0 and (root / f"{label}_ok").exists(), result.stdout + result.stderr
 
         # End-to-end LEF/DEF check: macro with asymmetric FS-sensitive multi-rect MET4 PG pins
         # contacted only by VIA4 drops from MET5 stripes (no MET4 specialnet wires over macro),
@@ -108,9 +111,6 @@ MACRO TEST_SRAM
 END TEST_SRAM
 END LIBRARY
 ''')
-        # Under FS at (32000, 32000) with height=30000: y in [0, 10000] maps to [52000, 62000].
-        # VDD fingers occupy x=[34000,35000] and [44000,45000], y=[52000,62000].
-        # A gap via at x=39500 lies between fingers; an edge via at x=45030 overlaps only via bottom enclosure.
         (root / "macro.def").write_text('''VERSION 5.8 ;
 DIVIDERCHAR "/" ;
 BUSBITCHARS "[]" ;
@@ -165,7 +165,6 @@ flow_exit
         assert cov_values["unmapped_power_current_a"] == 0.0, cov_values
         assert cov_values["unmapped_ground_current_a"] == 0.0, cov_values
         assert abs(cov_values["power_side_analyzed_w"] - 0.0036) < 1e-12, cov_values
-        # 3 mA total divided equally across 3 contacted VDD vias (34.5, 44.5, 45.03) => 1.0 mA each; gap via 39.5 carries 0.
         em_lines = [ln for ln in (root / "macro_out" / "emir_reporter" / "em.rpt").read_text().splitlines() if "V4_MACRO" in ln]
         vdd_via_currents = {}
         for ln in em_lines:

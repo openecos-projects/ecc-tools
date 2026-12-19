@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 find_package(Eigen3 REQUIRED)
+find_package(OpenMP REQUIRED)
 
 set(HOME_IEMIR ${HOME_OPERATION}/iEMIR)
 set(IEMIR_INTERFACE ${HOME_IEMIR}/interface)
@@ -27,9 +28,10 @@ add_library(iemir_core STATIC
     ${IEMIR_SOURCE}/input/Technology.cpp
     ${IEMIR_SOURCE}/input/PowerSources.cpp
     ${IEMIR_SOURCE}/input/LoadMapping.cpp
-    ${IEMIR_SOURCE}/grid/GridBuilder.cpp
+    ${IEMIR_SOURCE}/grid/SpatialIndex.cpp
     ${IEMIR_SOURCE}/grid/Geometry.cpp
     ${IEMIR_SOURCE}/grid/Contacts.cpp
+    ${IEMIR_SOURCE}/grid/GridBuilder.cpp
     ${IEMIR_SOURCE}/analysis/IRLinearSolver.cpp
     ${IEMIR_SOURCE}/analysis/SupplyCurrent.cpp
     ${IEMIR_SOURCE}/analysis/IRAnalysis.cpp
@@ -53,7 +55,7 @@ target_link_libraries(iemir_core
 # 3. Session orchestration, IDB extraction, canonical reports, and binary displays.
 add_library(iemir_interface STATIC
     ${IEMIR_INTERFACE}/EMIRSession.cpp
-    ${IEMIR_SOURCE}/input/IdbAdapter.cpp
+    ${IEMIR_SOURCE}/integration/IdbAdapter.cpp
     ${IEMIR_SOURCE}/report/RunOutput.cpp
     ${IEMIR_SOURCE}/report/TextReports.cpp
     ${IEMIR_SOURCE}/report/Diagnostics.cpp
@@ -64,6 +66,7 @@ target_include_directories(iemir_interface
     PUBLIC
         ${IEMIR_INTERFACE}
     PRIVATE
+        ${IEMIR_SOURCE}/integration
         ${IEMIR_SOURCE}/report
 )
 target_link_libraries(iemir_interface
@@ -71,6 +74,7 @@ target_link_libraries(iemir_interface
         iemir_core
         idm
         geometry_data
+        OpenMP::OpenMP_CXX
 )
 
 if(BUILD_TESTING)

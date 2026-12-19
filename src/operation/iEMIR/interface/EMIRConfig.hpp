@@ -6,21 +6,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 namespace iemir {
-
-struct PlocFiles
-{
-  std::vector<std::filesystem::path> paths;
-};
-
-struct TopDefSources
-{
-};
-
-using SourceInput = std::variant<PlocFiles, TopDefSources>;
 
 enum class SolverMethod
 {
@@ -63,7 +51,7 @@ struct Config
   std::filesystem::path technology_file;
   std::filesystem::path output_directory = "./emir_temp_directory";
 
-  SourceInput sources = PlocFiles{};
+  std::vector<std::filesystem::path> ploc_files;
 
   std::map<std::string, std::string> supply_ground_pins;
   bool allow_unmapped_pg_pins = false;

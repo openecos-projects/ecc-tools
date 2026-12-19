@@ -1,33 +1,12 @@
 """Compare synchronized resistive windows (plain and gzip) against independent static solves."""
 import csv
-import gzip
 import math
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from def_source_command_test import POWER_HEADER, write_inputs
-
-
-def write_case(root):
-    write_inputs(root)
-    design = (root / "io.def").read_text().replace("COMPONENTS 1", "COMPONENTS 2")
-    design = design.replace("END COMPONENTS", "- u1 PAD + FIXED ( 110000 200000 ) N ;\nEND COMPONENTS")
-    for pin in ("VP", "VG"):
-        design = design.replace(f"( u0 {pin} )", f"( u0 {pin} ) ( u1 {pin} )")
-    (root / "io.def").write_text(design.replace("( 108000 ", "( 118000 "))
-    trace = "# mode=windowed\n" + POWER_HEADER
-    for i, loads in enumerate(((0, 0), (3, 1), (1, 3), (1, 3), (0, 0), (3, 3))):
-        rows = "".join(f"u{j}\tVP\tVG\t1\t0\t{m/1000}\t0\n" for j, m in enumerate(loads))
-        if i in (2, 5):
-            (root / f"{i}.tsv").write_text("# mode=average\n" + POWER_HEADER +
-                                         "".join("0\t\t\t" + row for row in rows.splitlines(keepends=True)))
-        if i < 5:
-            trace += "".join(f"{i}\t{i*10}\t{i*10+10}\t" + row for row in rows.splitlines(keepends=True))
-    (root / "trace.tsv").write_text(trace)
-    with gzip.open(root / "trace.tsv.gz", "wt", encoding="utf-8") as gz:
-        gz.write(trace)
+from emir_command_fixture import write_window_case
 
 
 def run(binary, root, commands):
@@ -35,7 +14,7 @@ def run(binary, root, commands):
     script.write_text("""tech_lef_init -path pads.lef
 def_init -path io.def
 proc analyze {file out} {
-    init_emir -power $file -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1 -temp_directory_path $out
+    init_emir -power $file -technology_file_path tech.txt -ploc_files {origin.ploc} -thread_number 1 -temp_directory_path $out
     run_emir
     destroy_emir
 }
@@ -48,7 +27,7 @@ def main():
     binary = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="iemir_windows_") as folder:
         root = Path(folder)
-        write_case(root)
+        write_window_case(root)
         run(binary, root, "analyze 2.tsv reference\nanalyze 5.tsv envelope\nanalyze trace.tsv series\nanalyze trace.tsv.gz series_gz")
         for run_name in ("series", "series_gz"):
             report = root / run_name / "emir_reporter"
@@ -71,7 +50,6 @@ def main():
                     return [line for line in path.read_text().splitlines() if not line.startswith("#")]
                 assert values(report / name) == values(root / "reference/emir_reporter" / name)
                 assert values(report / name) != values(root / "envelope/emir_reporter" / name)
-            # Consolidated solver diagnostics: one numeric preparation per net, reused across all later frames.
             with (root / run_name / "diagnostics/solver_diagnostics.csv").open() as stream:
                 diagnostics = list(csv.DictReader(stream))
             assert len(diagnostics) == 10
@@ -82,7 +60,6 @@ def main():
                     assert row["matrix_reused"] == "1" and float(row["prepare_seconds"]) == 0, row
         assert not (root / "reference/emir_reporter/ir_windows.tsv").exists()
 
-        # Bad later frames must not produce a completed history or silently lose a load.
         frame = root / "trace.tsv"
         original = frame.read_text()
         missing = "".join(line for line in original.splitlines(keepends=True) if not line.startswith("2\t20\t30\tu1"))

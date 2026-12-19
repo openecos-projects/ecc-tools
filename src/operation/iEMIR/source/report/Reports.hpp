@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <vector>
 
-#include "Analysis.hpp"
+#include "AnalysisResults.hpp"
 #include "Design.hpp"
 #include "PowerGrid.hpp"
 #include "RunOutput.hpp"

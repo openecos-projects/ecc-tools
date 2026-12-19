@@ -5,6 +5,6 @@
 
 namespace iemir {
 
-Design extractDesignFromIdb(bool include_top_def_sources);
+Design extractDesignFromIdb();
 
 }  // namespace iemir

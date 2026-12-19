@@ -73,22 +73,116 @@ std::vector<std::string> tokenizeTechnologyFile(const std::filesystem::path& fil
   return tokens;
 }
 
-}  // namespace
-
-std::string Technology::normalizeKey(std::string_view name)
+template <typename KeyValueFn>
+std::size_t walkBraceBlock(const std::vector<std::string>& tokens, std::size_t open_brace_idx,
+                           const std::string& error_context, KeyValueFn&& on_entry)
 {
-  return toUpperAscii(name);
+  std::size_t cursor = open_brace_idx + 1;
+  int depth = 1;
+  while (cursor < tokens.size() && depth > 0) {
+    const std::string& tok = tokens[cursor];
+    if (tok == "{") {
+      ++depth;
+    } else if (tok == "}") {
+      --depth;
+    } else if (depth == 1 && cursor + 1 < tokens.size()) {
+      if (on_entry(toUpperAscii(tok), tokens[cursor + 1])) {
+        ++cursor;
+      }
+    }
+    ++cursor;
+  }
+  if (depth != 0) {
+    throw std::runtime_error("Unterminated " + error_context);
+  }
+  return cursor - 1;
 }
+
+MetalRule parseMetalBlock(const std::vector<std::string>& tokens, std::size_t open_brace_idx,
+                          const std::string& rule_name, const std::filesystem::path& file_path, std::size_t& close_idx)
+{
+  MetalRule metal;
+  metal.name = rule_name;
+  close_idx = walkBraceBlock(tokens, open_brace_idx, "METAL block for " + rule_name + " in " + file_path.string(),
+                             [&](const std::string& key, const std::string& raw_val) {
+                               double value = 0.0;
+                               if (!parseFiniteDouble(raw_val, value)) {
+                                 return false;
+                               }
+                               if (key == "EM") {
+                                 metal.has_em_rule = true;
+                                 metal.em_limit_ma_per_um = value;
+                                 return true;
+                               }
+                               if (key == "EM_ADJUST") {
+                                 metal.em_adjust_um = value;
+                                 return true;
+                               }
+                               if (key == "RESISTANCE") {
+                                 metal.resistance_per_square = value;
+                                 return true;
+                               }
+                               if (key == "TNOM") {
+                                 metal.tnom_c = value;
+                                 return true;
+                               }
+                               if (key == "COEFF_RT1") {
+                                 metal.coeff_rt1 = value;
+                                 return true;
+                               }
+                               if (key == "COEFF_RT2") {
+                                 metal.coeff_rt2 = value;
+                                 return true;
+                               }
+                               return false;
+                             });
+  return metal;
+}
+
+ViaRule parseViaBlock(const std::vector<std::string>& tokens, std::size_t open_brace_idx, const std::string& rule_name,
+                      const std::filesystem::path& file_path, std::size_t& close_idx)
+{
+  ViaRule via;
+  via.name = rule_name;
+  close_idx = walkBraceBlock(tokens, open_brace_idx, "VIA block for " + rule_name + " in " + file_path.string(),
+                             [&](const std::string& key, const std::string& raw_val) {
+                               if (key == "LOWERLAYER") {
+                                 via.lower_layer = raw_val;
+                                 return true;
+                               }
+                               if (key == "UPPERLAYER") {
+                                 via.upper_layer = raw_val;
+                                 return true;
+                               }
+                               double value = 0.0;
+                               if (!parseFiniteDouble(raw_val, value)) {
+                                 return false;
+                               }
+                               if (key == "EM") {
+                                 via.has_em_rule = true;
+                                 via.em_limit_ma = value;
+                                 return true;
+                               }
+                               if (key == "RESISTANCE") {
+                                 via.resistance_per_cut = value;
+                                 return true;
+                               }
+                               return false;
+                             });
+  return via;
+}
+
+}  // namespace
 
 void Technology::addMetalRule(MetalRule rule)
 {
   if (rule.name.empty() || (!rule.has_em_rule && rule.resistance_per_square <= 0.0)) {
     return;
   }
-  const std::string key = normalizeKey(rule.name);
+  const std::string key = rule.name;
   auto [it, inserted] = _metal_rules.emplace(key, std::move(rule));
   if (!inserted) {
-    throw std::runtime_error("Duplicate technology metal rule after case normalization: " + it->second.name);
+    throw std::runtime_error("Duplicate technology metal rule: " + it->second.name);
   }
 }
 
@@ -97,22 +191,22 @@ void Technology::addViaRule(ViaRule rule)
   if (rule.name.empty() || (!rule.has_em_rule && rule.resistance_per_cut <= 0.0)) {
     return;
   }
-  const std::string key = normalizeKey(rule.name);
+  const std::string key = rule.name;
   auto [it, inserted] = _via_rules.emplace(key, std::move(rule));
   if (!inserted) {
-    throw std::runtime_error("Duplicate technology via rule after case normalization: " + it->second.name);
+    throw std::runtime_error("Duplicate technology via rule: " + it->second.name);
   }
 }
 
 const MetalRule* Technology::findMetal(std::string_view layer_name) const
 {
-  const auto it = _metal_rules.find(normalizeKey(layer_name));
+  const auto it = _metal_rules.find(layer_name);
   return it == _metal_rules.end() ? nullptr : &it->second;
 }
 
 const ViaRule* Technology::findVia(std::string_view cut_layer_name) const
 {
-  const auto it = _via_rules.find(normalizeKey(cut_layer_name));
+  const auto it = _via_rules.find(cut_layer_name);
   return it == _via_rules.end() ? nullptr : &it->second;
 }
 
@@ -150,88 +244,21 @@ Technology Technology::parseFile(const std::filesystem::path& file_path)
       ++idx;
       continue;
     }
-    if ((head == "METAL" || head == "VIA") && idx + 2 < tokens.size() && tokens[idx + 2] == "{") {
-      const std::string& rule_name = tokens[idx + 1];
-      std::size_t cursor = idx + 3;
-      int depth = 1;
-      MetalRule metal;
-      metal.name = rule_name;
-      ViaRule via;
-      via.name = rule_name;
-
-      while (cursor < tokens.size() && depth > 0) {
-        const std::string& tok = tokens[cursor];
-        if (tok == "{") {
-          ++depth;
-        } else if (tok == "}") {
-          --depth;
-        } else if (depth == 1 && cursor + 1 < tokens.size()) {
-          const std::string key = toUpperAscii(tok);
-          double value = 0.0;
-          if ((key == "EM" || key == "EM_ADJUST" || key == "RESISTANCE" || key == "TNOM" || key == "COEFF_RT1"
-               || key == "COEFF_RT2")
-              && parseFiniteDouble(tokens[cursor + 1], value)) {
-            if (head == "METAL") {
-              if (key == "EM") {
-                metal.has_em_rule = true;
-                metal.em_limit_ma_per_um = value;
-              } else if (key == "EM_ADJUST") {
-                metal.em_adjust_um = value;
-              } else if (key == "RESISTANCE") {
-                metal.resistance_per_square = value;
-              } else if (key == "TNOM") {
-                metal.tnom_c = value;
-              } else if (key == "COEFF_RT1") {
-                metal.coeff_rt1 = value;
-              } else if (key == "COEFF_RT2") {
-                metal.coeff_rt2 = value;
-              }
-            } else {
-              if (key == "EM") {
-                via.has_em_rule = true;
-                via.em_limit_ma = value;
-              } else if (key == "RESISTANCE") {
-                via.resistance_per_cut = value;
-              }
-            }
-            ++cursor;
-          } else if (head == "VIA" && (key == "LOWERLAYER" || key == "UPPERLAYER")) {
-            if (key == "LOWERLAYER") {
-              via.lower_layer = tokens[cursor + 1];
-            } else {
-              via.upper_layer = tokens[cursor + 1];
-            }
-            ++cursor;
-          }
-        }
-        ++cursor;
-      }
-
-      if (depth != 0) {
-        throw std::runtime_error("Unterminated " + head + " block for " + rule_name + " in " + file_path.string());
-      }
-      if (head == "METAL") {
-        tech.addMetalRule(std::move(metal));
-      } else {
-        tech.addViaRule(std::move(via));
-      }
-      idx = cursor - 1;
+    if (head == "METAL" && idx + 2 < tokens.size() && tokens[idx + 2] == "{") {
+      std::size_t close_idx = idx + 2;
+      tech.addMetalRule(parseMetalBlock(tokens, idx + 2, tokens[idx + 1], file_path, close_idx));
+      idx = close_idx;
       continue;
     }
-
-    // Skip top-level blocks such as units { ... } or dielectric foo { ... }.
+    if (head == "VIA" && idx + 2 < tokens.size() && tokens[idx + 2] == "{") {
+      std::size_t close_idx = idx + 2;
+      tech.addViaRule(parseViaBlock(tokens, idx + 2, tokens[idx + 1], file_path, close_idx));
+      idx = close_idx;
+      continue;
+    }
     if (tokens[idx] == "{") {
-      int depth = 1;
-      while (depth > 0 && ++idx < tokens.size()) {
-        if (tokens[idx] == "{") {
-          ++depth;
-        } else if (tokens[idx] == "}") {
-          --depth;
-        }
-      }
-      if (depth != 0) {
-        throw std::runtime_error("Unterminated block in technology file: " + file_path.string());
-      }
+      idx = walkBraceBlock(tokens, idx, "block in technology file: " + file_path.string(),
+                           [](const std::string&, const std::string&) { return false; });
     }
   }
 

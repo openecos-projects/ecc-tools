@@ -85,7 +85,115 @@ bool skipLine(std::string& line)
   return first == std::string::npos || line[first] == '#';
 }
 
-InstancePowerWindow parseWindow(const std::vector<std::string>& fields, ecc::PowerMode mode, std::size_t number, std::streamoff offset)
+// Unified line reader over plain TSV or gzipped TSV with consistent error handling.
+class LineSource
+{
+ public:
+  explicit LineSource(std::string path) : _file_path(std::move(path)), _gzip(isGzipInput(_file_path))
+  {
+    if (_gzip) {
+      _gzip_input = std::make_unique<ecc::BufferedGzipInput>(_file_path);
+      if (!_gzip_input->is_open()) {
+        throw std::runtime_error("Cannot open power dataset " + _file_path);
+      }
+    } else {
+      _plain_input.open(_file_path, std::ios::binary);
+      if (!_plain_input) {
+        throw std::runtime_error("Cannot open power dataset " + _file_path);
+      }
+    }
+  }
+
+  bool isGzip() const { return _gzip; }
+  std::size_t lineNumber() const { return _line_number; }
+
+  void seekPlain(std::streamoff offset, std::size_t prior_line_number)
+  {
+    if (!_plain_input.seekg(offset)) {
+      throw std::runtime_error("Cannot seek in power dataset " + _file_path);
+    }
+    _next_offset = offset;
+    _line_number = prior_line_number;
+  }
+
+  bool readLine(std::string& line, std::streamoff* out_offset = nullptr)
+  {
+    if (_gzip) {
+      bool ok = false;
+      const bool got = _gzip_input->getline(line, ok);
+      if (!ok) {
+        throw std::runtime_error("Failed to read power dataset " + _file_path);
+      }
+      if (got) {
+        ++_line_number;
+        if (out_offset != nullptr) {
+          *out_offset = -1;
+        }
+      }
+      return got;
+    }
+    const std::streamoff offset = _next_offset;
+    if (!std::getline(_plain_input, line)) {
+      if (_plain_input.bad()) {
+        throw std::runtime_error("Failed to read power dataset " + _file_path);
+      }
+      return false;
+    }
+    _next_offset += static_cast<std::streamoff>(line.size()) + 1;
+    ++_line_number;
+    if (out_offset != nullptr) {
+      *out_offset = offset;
+    }
+    return true;
+  }
+
+  void advanceToLine(std::size_t target_line_number)
+  {
+    std::string line;
+    while (_line_number + 1 < target_line_number) {
+      if (!readLine(line)) {
+        throw std::runtime_error("Truncated power dataset " + _file_path);
+      }
+    }
+  }
+
+  void finishExhaustedStream()
+  {
+    if (_finished) {
+      return;
+    }
+    std::string trailing;
+    while (readLine(trailing)) {
+      if (!skipLine(trailing)) {
+        throw std::runtime_error("Unexpected trailing data in power dataset " + _file_path);
+      }
+    }
+    if (_gzip && !_gzip_input->finish()) {
+      throw std::runtime_error("Failed to read power dataset " + _file_path);
+    }
+    _finished = true;
+  }
+
+  void finishReadAll()
+  {
+    if (_gzip && !_gzip_input->finish()) {
+      throw std::runtime_error("Failed to read power dataset " + _file_path);
+    }
+    _finished = true;
+  }
+
+ private:
+  std::string _file_path;
+  bool _gzip = false;
+  std::ifstream _plain_input;
+  std::unique_ptr<ecc::BufferedGzipInput> _gzip_input;
+  std::streamoff _next_offset = 0;
+  std::size_t _line_number = 0;
+  bool _finished = false;
+};
+
+InstancePowerWindow parseWindow(const std::vector<std::string>& fields, ecc::PowerMode mode, std::size_t number,
+                                std::streamoff offset)
 {
   if (fields.size() != 10) {
     throw std::runtime_error("Expected ten power columns at line " + std::to_string(number));
@@ -105,15 +213,6 @@ InstancePowerWindow parseWindow(const std::vector<std::string>& fields, ecc::Pow
     throw std::runtime_error("Invalid window bounds at line " + std::to_string(number));
   }
   return {mode, index, begin, finish, offset, number, 0};
-}
-
-void validateSupplyGroundPins(const std::map<std::string, std::string>& supply_ground_pins)
-{
-  for (const auto& [power, ground] : supply_ground_pins) {
-    if (power.empty() || ground.empty() || power == ground) {
-      throw std::runtime_error("supply_ground_pins requires distinct, nonempty power/ground pin names");
-    }
-  }
 }
 
 InstancePowerRecord parseRow(const std::string& current, std::size_t number, const InstancePowerWindow& window,
@@ -158,7 +257,36 @@ InstancePowerRecord parseRow(const std::string& current, std::size_t number, con
   return record;
 }
 
+std::vector<InstancePowerRecord> readWindowRows(LineSource& source, const std::string& file_path,
+                                                const InstancePowerWindow& window,
+                                                const std::map<std::string, std::string>& supply_ground_pins)
+{
+  std::vector<InstancePowerRecord> records;
+  records.reserve(window.row_count);
+  std::map<std::string, std::set<std::string>> instance_pins;
+  std::string line;
+  while (records.size() < window.row_count && source.readLine(line)) {
+    if (skipLine(line)) {
+      continue;
+    }
+    records.push_back(parseRow(line, source.lineNumber(), window, supply_ground_pins, instance_pins));
+  }
+  if (records.size() != window.row_count) {
+    throw std::runtime_error("Truncated power dataset " + file_path);
+  }
+  return records;
+}
+
 }  // namespace
+
+void validateSupplyGroundPins(const std::map<std::string, std::string>& supply_ground_pins)
+{
+  for (const auto& [power, ground] : supply_ground_pins) {
+    if (power.empty() || ground.empty() || power == ground) {
+      throw std::invalid_argument("supply_ground_pins requires distinct, nonempty power/ground pin names");
+    }
+  }
+}
 
 struct InstancePowerStream::Impl
 {
@@ -166,68 +294,15 @@ struct InstancePowerStream::Impl
   std::vector<InstancePowerWindow> windows;
   std::map<std::string, std::string> supply_ground_pins;
   std::size_t next_index = 0;
-  bool gzip = false;
-  std::ifstream plain_input;
-  std::unique_ptr<ecc::BufferedGzipInput> gzip_input;
-  std::size_t line_number = 0;
-  bool finished = false;
+  LineSource source;
 
   Impl(std::string path, std::vector<InstancePowerWindow> index_windows, std::map<std::string, std::string> returns)
-      : file_path(std::move(path)), windows(std::move(index_windows)), supply_ground_pins(std::move(returns))
+      : file_path(std::move(path)),
+        windows(std::move(index_windows)),
+        supply_ground_pins(std::move(returns)),
+        source(file_path)
   {
     validateSupplyGroundPins(supply_ground_pins);
-    gzip = isGzipInput(file_path);
-    if (gzip) {
-      gzip_input = std::make_unique<ecc::BufferedGzipInput>(file_path);
-      if (!gzip_input->is_open()) {
-        throw std::runtime_error("Cannot open power dataset " + file_path);
-      }
-    } else {
-      plain_input.open(file_path, std::ios::binary);
-      if (!plain_input) {
-        throw std::runtime_error("Cannot open power dataset " + file_path);
-      }
-    }
-  }
-
-  bool readLine(std::string& line)
-  {
-    if (gzip) {
-      bool ok = false;
-      const bool got = gzip_input->getline(line, ok);
-      if (!ok) {
-        throw std::runtime_error("Failed to read power dataset " + file_path);
-      }
-      if (got) {
-        ++line_number;
-      }
-      return got;
-    }
-    if (!std::getline(plain_input, line)) {
-      if (plain_input.bad()) {
-        throw std::runtime_error("Failed to read power dataset " + file_path);
-      }
-      return false;
-    }
-    ++line_number;
-    return true;
-  }
-
-  void finishGzipIfComplete()
-  {
-    if (!gzip || finished || next_index < windows.size()) {
-      return;
-    }
-    std::string trailing;
-    while (readLine(trailing)) {
-      if (!skipLine(trailing)) {
-        throw std::runtime_error("Unexpected trailing data in power dataset " + file_path);
-      }
-    }
-    if (!gzip_input->finish()) {
-      throw std::runtime_error("Failed to read power dataset " + file_path);
-    }
-    finished = true;
   }
 };
 
@@ -266,28 +341,12 @@ std::vector<InstancePowerRecord> InstancePowerStream::readNext(InstancePowerWind
     *out_window = window;
   }
 
-  std::string line;
-  // Advance linearly to this window's starting line without reopening the stream.
-  while (_impl->line_number + 1 < window.line_number) {
-    if (!_impl->readLine(line)) {
-      throw std::runtime_error("Truncated power dataset " + _impl->file_path);
-    }
-  }
-
-  std::vector<InstancePowerRecord> records;
-  records.reserve(window.row_count);
-  std::map<std::string, std::set<std::string>> instance_pins;
-  while (records.size() < window.row_count && _impl->readLine(line)) {
-    if (skipLine(line)) {
-      continue;
-    }
-    records.push_back(parseRow(line, _impl->line_number, window, _impl->supply_ground_pins, instance_pins));
-  }
-  if (records.size() != window.row_count) {
-    throw std::runtime_error("Truncated power dataset " + _impl->file_path);
-  }
+  _impl->source.advanceToLine(window.line_number);
+  auto records = readWindowRows(_impl->source, _impl->file_path, window, _impl->supply_ground_pins);
   ++_impl->next_index;
-  _impl->finishGzipIfComplete();
+  if (_impl->next_index == _impl->windows.size()) {
+    _impl->source.finishExhaustedStream();
+  }
   return records;
 }
 
@@ -295,34 +354,37 @@ std::vector<InstancePowerWindow> InstancePowerReader::readWindowIndex(const std:
 {
   std::vector<InstancePowerWindow> windows;
   std::optional<ecc::PowerMode> mode;
-  std::string line;
-  std::size_t number = 0;
   bool header = false;
   std::string prefix;
-  auto processLine = [&](std::string& current, std::streamoff offset) {
-    if (skipLine(current)) {
-      if (current.starts_with("# mode=")) {
+
+  LineSource source(file_path);
+  std::string line;
+  std::streamoff offset = -1;
+  while (source.readLine(line, &offset)) {
+    const std::size_t number = source.lineNumber();
+    if (skipLine(line)) {
+      if (line.starts_with("# mode=")) {
         if (mode || header) {
           throw std::runtime_error("Duplicate power mode in " + file_path);
         }
         try {
-          mode = ecc::parsePowerMode(current.substr(7));
+          mode = ecc::parsePowerMode(line.substr(7));
         } catch (const std::invalid_argument& error) {
           throw std::runtime_error("Invalid power mode in " + file_path + ": " + error.what());
         }
       }
-      return;
+      continue;
     }
     if (!header) {
-      if (!mode || current != ecc::kPowerColumns) {
+      if (!mode || line != ecc::kPowerColumns) {
         throw std::runtime_error("Expected power mode and ten-column dataset header in " + file_path);
       }
       header = true;
-      return;
+      continue;
     }
     // All rows in a producer window share the exact same time prefix.
-    if (prefix.empty() || !current.starts_with(prefix)) {
-      const auto fields = splitTab(current);
+    if (prefix.empty() || !line.starts_with(prefix)) {
+      const auto fields = splitTab(line);
       auto window = parseWindow(fields, *mode, number, offset);
       if (windows.empty() || window.index != windows.back().index) {
         if (window.index != windows.size() || (!windows.empty() && window.begin_ns != windows.back().end_ns)) {
@@ -335,37 +397,9 @@ std::vector<InstancePowerWindow> InstancePowerReader::readWindowIndex(const std:
       prefix = fields[0] + '\t' + fields[1] + '\t' + fields[2] + '\t';
     }
     ++windows.back().row_count;
-  };
-
-  if (isGzipInput(file_path)) {
-    ecc::BufferedGzipInput input(file_path);
-    if (!input.is_open()) {
-      throw std::runtime_error("Cannot open power dataset " + file_path);
-    }
-    bool ok = false;
-    while (input.getline(line, ok)) {
-      ++number;
-      processLine(line, -1);
-    }
-    if (!input.finish() || !ok) {
-      throw std::runtime_error("Failed to read power dataset " + file_path);
-    }
-  } else {
-    std::ifstream input(file_path, std::ios::binary);
-    if (!input) {
-      throw std::runtime_error("Cannot open power dataset " + file_path);
-    }
-    std::streamoff next_offset = 0;
-    while (std::getline(input, line)) {
-      const auto offset = next_offset;
-      next_offset += static_cast<std::streamoff>(line.size()) + 1;
-      ++number;
-      processLine(line, offset);
-    }
-    if (input.bad()) {
-      throw std::runtime_error("Failed to read power dataset " + file_path);
-    }
   }
+  source.finishReadAll();
+
   if (windows.empty()) {
     throw std::runtime_error("Empty or unreadable power dataset " + file_path);
   }
@@ -381,55 +415,13 @@ std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& fi
                                                            const std::map<std::string, std::string>& supply_ground_pins)
 {
   validateSupplyGroundPins(supply_ground_pins);
-  std::vector<InstancePowerRecord> records;
-  records.reserve(window.row_count);
-  std::map<std::string, std::set<std::string>> instance_pins;
-  std::string line;
-
-  if (window.offset >= 0 && !isGzipInput(file_path)) {
-    std::ifstream input(file_path, std::ios::binary);
-    if (!input.seekg(window.offset)) {
-      throw std::runtime_error("Cannot seek in power dataset " + file_path);
-    }
-    std::size_t number = window.line_number - 1;
-    while (records.size() < window.row_count && std::getline(input, line)) {
-      ++number;
-      if (skipLine(line)) {
-        continue;
-      }
-      records.push_back(parseRow(line, number, window, supply_ground_pins, instance_pins));
-    }
-    if (input.bad()) {
-      throw std::runtime_error("Failed to read power dataset " + file_path);
-    }
+  LineSource source(file_path);
+  if (window.offset >= 0 && !source.isGzip()) {
+    source.seekPlain(window.offset, window.line_number - 1);
   } else {
-    ecc::BufferedGzipInput input(file_path);
-    if (!input.is_open()) {
-      throw std::runtime_error("Cannot open power dataset " + file_path);
-    }
-    bool ok = false;
-    std::size_t number = 0;
-    while (number + 1 < window.line_number && input.getline(line, ok)) {
-      ++number;
-    }
-    if (!ok && number + 1 < window.line_number) {
-      throw std::runtime_error("Failed to read power dataset " + file_path);
-    }
-    while (records.size() < window.row_count && input.getline(line, ok)) {
-      ++number;
-      if (skipLine(line)) {
-        continue;
-      }
-      records.push_back(parseRow(line, number, window, supply_ground_pins, instance_pins));
-    }
-    if (!ok) {
-      throw std::runtime_error("Failed to read power dataset " + file_path);
-    }
+    source.advanceToLine(window.line_number);
   }
-  if (records.size() != window.row_count) {
-    throw std::runtime_error("Truncated power dataset " + file_path);
-  }
-  return records;
+  return readWindowRows(source, file_path, window, supply_ground_pins);
 }
 
 InstancePowerStream InstancePowerReader::openStream(const std::string& file_path, const std::vector<InstancePowerWindow>& windows,

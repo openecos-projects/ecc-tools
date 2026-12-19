@@ -17,16 +17,6 @@ namespace {
 constexpr std::size_t kIrTopNodesPerNet = 1000;
 constexpr std::size_t kEmTopEdges = 1000;
 
-struct TempFileGuard
-{
-  std::filesystem::path path;
-  ~TempFileGuard()
-  {
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-  }
-};
-
 template <typename T, typename Compare>
 void pushBoundedTopK(std::vector<T>& heap, std::size_t limit, T&& item, const Compare& before)
 {
@@ -133,39 +123,21 @@ std::string resolvedViaName(const Design& design, const NetGrid& net_grid, const
   return "VIA_" + design.layerName(std::min(l0, l1)) + "_" + design.layerName(std::max(l0, l1));
 }
 
-template <typename WriterFn>
-void writeAtomicFile(const std::filesystem::path& path, WriterFn&& writer_fn)
+struct IRCandidate
 {
-  const std::filesystem::path tmp = path.string() + ".tmp";
-  TempFileGuard guard{tmp};
-  std::ofstream stream(tmp);
-  if (!stream) {
-    throw std::runtime_error("Cannot open output file: " + path.string());
-  }
-  stream.exceptions(std::ios::failbit | std::ios::badbit);
-  writer_fn(stream);
-  stream.close();
-  std::filesystem::rename(tmp, path);
-}
+  double severity = 0.0;
+  double voltage = 0.0;
+  double ideal_voltage = 0.0;
+  std::size_t net_idx = 0;
+  int32_t x_dbu = 0;
+  int32_t y_dbu = 0;
+  const std::string* layer_name = nullptr;
+  std::size_t node_id = 0;
+};
 
-}  // namespace
-
-void writeIRReport(const std::filesystem::path& path, const Design& design, const PowerGrid& grid, const Snapshot& snapshot)
+std::vector<IRCandidate> selectTopIRNodes(const Design& design, const PowerGrid& grid, const Snapshot& snapshot,
+                                          std::unordered_map<int32_t, std::string>& layer_cache, std::size_t& omitted)
 {
-  struct IRCandidate
-  {
-    double severity = 0.0;
-    double voltage = 0.0;
-    double ideal_voltage = 0.0;
-    std::size_t net_idx = 0;
-    int32_t x_dbu = 0;
-    int32_t y_dbu = 0;
-    const std::string* layer_name = nullptr;
-    std::size_t node_id = 0;
-  };
-
-  // Cache resolved layer names once so heap comparisons do zero allocations.
-  std::unordered_map<int32_t, std::string> layer_cache;
   auto cachedLayerName = [&](int32_t layer_id) -> const std::string* {
     auto [it, inserted] = layer_cache.try_emplace(layer_id);
     if (inserted) {
@@ -203,8 +175,7 @@ void writeIRReport(const std::filesystem::path& path, const Design& design, cons
   };
 
   std::vector<IRCandidate> selected;
-  std::size_t omitted = 0;
-
+  omitted = 0;
   for (std::size_t net_idx = 0; net_idx < grid.nets.size(); ++net_idx) {
     const auto& net_grid = grid.nets[net_idx];
     const auto& ir_sol = snapshot.nets[net_idx];
@@ -216,13 +187,7 @@ void writeIRReport(const std::filesystem::path& path, const Design& design, cons
       const auto& node = net_grid.nodes[node_id];
       const double v = ir_sol.node_voltages_v[node_id];
       IRCandidate cand{
-          std::abs(v - ideal),
-          v,
-          ideal,
-          net_idx,
-          node.location.x,
-          node.location.y,
-          cachedLayerName(node.layer_id),
+          std::abs(v - ideal), v, ideal, net_idx, node.location.x, node.location.y, cachedLayerName(node.layer_id),
           node_id,
       };
       pushBoundedTopK(net_heap, kIrTopNodesPerNet, std::move(cand), irBefore);
@@ -234,43 +199,21 @@ void writeIRReport(const std::filesystem::path& path, const Design& design, cons
   }
 
   std::sort(selected.begin(), selected.end(), irBefore);
-
-  writeAtomicFile(path, [&](std::ofstream& out) {
-    out << "# iEMIR static IR report\n";
-    writeWindowHeaderIfWindowed(out, snapshot.window);
-    if (snapshot.coverage.allow_unmapped_pg_pins) {
-      out << "# EXPLORATORY: unmapped PG pins allowed; see supply_coverage.rpt. Not full-chip signoff.\n";
-    }
-    out << "Design : " << design.name << "\n\n";
-    out << "#Report locations (x, y) with worst voltage_drops/ground_bounces\n";
-    out << "#voltage #ideal_volt   #net      #x_y_location     #layer_name\n";
-
-    for (const auto& row : selected) {
-      out << std::setw(13) << formatFixed(row.voltage, 9) << " " << std::setw(13) << formatFixed(row.ideal_voltage, 9) << " "
-          << std::setw(8) << grid.nets[row.net_idx].net_name << " (" << std::setw(10)
-          << formatFixed(design.dbuToMicron(row.x_dbu), 3) << "," << std::setw(10)
-          << formatFixed(design.dbuToMicron(row.y_dbu), 3) << ")  " << *row.layer_name << "\n";
-    }
-    if (omitted > 0) {
-      out << "# Truncated: omitted " << omitted << " lower-severity nodes (top " << kIrTopNodesPerNet
-          << " worst nodes per net kept)\n";
-    }
-  });
+  return selected;
 }
 
-void writeEMReport(const std::filesystem::path& path, const Design& design, const PowerGrid& grid, const Snapshot& snapshot,
-                   const EMResult& em_result)
+struct EMCandidate
 {
-  struct EMCandidate
-  {
-    std::size_t net_idx = 0;
-    std::size_t edge_idx = 0;
-    std::size_t order = 0;
-    bool has_em_limit = false;
-    double em_ratio_percent = 0.0;
-    double current_a = 0.0;
-  };
+  std::size_t net_idx = 0;
+  std::size_t edge_idx = 0;
+  std::size_t order = 0;
+  bool has_em_limit = false;
+  double em_ratio_percent = 0.0;
+  double current_a = 0.0;
+};
 
+std::vector<EMCandidate> selectTopEMEdges(const PowerGrid& grid, const EMResult& em_result, std::size_t& total_checkable)
+{
   auto emBefore = [](const EMCandidate& lhs, const EMCandidate& rhs) {
     if (lhs.has_em_limit != rhs.has_em_limit) {
       return lhs.has_em_limit;
@@ -291,7 +234,7 @@ void writeEMReport(const std::filesystem::path& path, const Design& design, cons
 
   std::vector<EMCandidate> top_heap;
   top_heap.reserve(kEmTopEdges);
-  std::size_t total_checkable = 0;
+  total_checkable = 0;
 
   for (std::size_t net_idx = 0; net_idx < grid.nets.size(); ++net_idx) {
     const auto& net_grid = grid.nets[net_idx];
@@ -319,6 +262,45 @@ void writeEMReport(const std::filesystem::path& path, const Design& design, cons
   }
 
   std::sort_heap(top_heap.begin(), top_heap.end(), emBefore);
+  return top_heap;
+}
+
+}  // namespace
+
+void writeIRReport(const std::filesystem::path& path, const Design& design, const PowerGrid& grid, const Snapshot& snapshot)
+{
+  std::unordered_map<int32_t, std::string> layer_cache;
+  std::size_t omitted = 0;
+  const auto selected = selectTopIRNodes(design, grid, snapshot, layer_cache, omitted);
+
+  writeAtomicFile(path, [&](std::ofstream& out) {
+    out << "# iEMIR static IR report\n";
+    writeWindowHeaderIfWindowed(out, snapshot.window);
+    if (snapshot.coverage.allow_unmapped_pg_pins) {
+      out << "# EXPLORATORY: unmapped PG pins allowed; see supply_coverage.rpt. Not full-chip signoff.\n";
+    }
+    out << "Design : " << design.name << "\n\n";
+    out << "#Report locations (x, y) with worst voltage_drops/ground_bounces\n";
+    out << "#voltage #ideal_volt   #net      #x_y_location     #layer_name\n";
+
+    for (const auto& row : selected) {
+      out << std::setw(13) << formatFixed(row.voltage, 9) << " " << std::setw(13) << formatFixed(row.ideal_voltage, 9) << " "
+          << std::setw(8) << grid.nets[row.net_idx].net_name << " (" << std::setw(10)
+          << formatFixed(design.dbuToMicron(row.x_dbu), 3) << "," << std::setw(10)
+          << formatFixed(design.dbuToMicron(row.y_dbu), 3) << ")  " << *row.layer_name << "\n";
+    }
+    if (omitted > 0) {
+      out << "# Truncated: omitted " << omitted << " lower-severity nodes (top " << kIrTopNodesPerNet
+          << " worst nodes per net kept)\n";
+    }
+  });
+}
+
+void writeEMReport(const std::filesystem::path& path, const Design& design, const PowerGrid& grid, const Snapshot& snapshot,
+                   const EMResult& em_result)
+{
+  std::size_t total_checkable = 0;
+  const auto selected = selectTopEMEdges(grid, em_result, total_checkable);
 
   writeAtomicFile(path, [&](std::ofstream& out) {
     out << "# iEMIR static EM/current report\n";
@@ -333,7 +315,7 @@ void writeEMReport(const std::filesystem::path& path, const Design& design, cons
     out << "# For wires: #layer #end-to-end_coordinates #EM_Ratio #Current_value #net #width #blech_length\n";
     out << "# For vias:  #via_name #x-y_coordinates #EM_Ratio #Current_value #net #via_cut_bounding_box #Direction #blech_length\n\n";
 
-    for (const auto& cand : top_heap) {
+    for (const auto& cand : selected) {
       const auto& net_grid = grid.nets[cand.net_idx];
       const auto& ir_sol = snapshot.nets[cand.net_idx];
       const auto& edge = net_grid.edges[cand.edge_idx];
@@ -364,8 +346,8 @@ void writeEMReport(const std::filesystem::path& path, const Design& design, cons
             << formatCompactFixed(design.dbuToMicron(edge.wire.width), 6) << "  0.000\n";
       }
     }
-    if (total_checkable > top_heap.size()) {
-      out << "# Truncated: omitted " << (total_checkable - top_heap.size()) << " lower-severity edges (top " << kEmTopEdges
+    if (total_checkable > selected.size()) {
+      out << "# Truncated: omitted " << (total_checkable - selected.size()) << " lower-severity edges (top " << kEmTopEdges
           << " worst edges kept)\n";
     }
   });
@@ -407,6 +389,7 @@ void writeSupplyCoverageReport(const std::filesystem::path& path, const SupplyCo
 void writeWindowHistoryReport(const std::filesystem::path& path, const std::vector<WindowSummaryRow>& history)
 {
   if (history.empty()) {
+    rejectSymlinkPath(path);
     std::error_code ec;
     std::filesystem::remove(path, ec);
     return;
@@ -422,26 +405,6 @@ void writeWindowHistoryReport(const std::filesystem::path& path, const std::vect
           << '\n';
     }
   });
-}
-
-void publishAllOutputs(const RunOutput& output, const Design& design, const PowerGrid& grid,
-                       const WindowAnalysisResult& ir_result, const EMResult& em_result)
-{
-  const auto rep_dir = output.reporterDir();
-  const auto diag_dir = output.diagnosticsDir();
-
-  writeIRReport(rep_dir / "ir.rpt", design, grid, ir_result.selected_snapshot);
-  writeEMReport(rep_dir / "em.rpt", design, grid, ir_result.selected_snapshot, em_result);
-  writeEMSummary(rep_dir / "em_summary.csv", em_result);
-  writeSupplyCoverageReport(rep_dir / "supply_coverage.rpt", ir_result.selected_snapshot.coverage);
-  writeWindowHistoryReport(rep_dir / "ir_windows.tsv", ir_result.window_history);
-
-  writeIRDisplays(rep_dir, design, grid, ir_result.selected_snapshot);
-  writeEMDisplays(rep_dir, design, grid, em_result);
-
-  writeSourceConnectionsDiagnostic(diag_dir / "source_connections.csv", grid.source_contacts);
-  writeSolverDiagnostics(diag_dir / "solver_diagnostics.csv", ir_result.all_diagnostics);
-  writeSupplyGapsDiagnostic(diag_dir / "supply_gaps.tsv", ir_result.selected_snapshot.coverage);
 }
 
 }  // namespace iemir

@@ -6,10 +6,48 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace iemir {
+
+// Rejects symlinks at owned output destinations so EMIR never overwrites or
+// truncates an external file through a pre-existing symlink.
+inline void rejectSymlinkPath(const std::filesystem::path& path)
+{
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (!ec && std::filesystem::is_symlink(status)) {
+    throw std::runtime_error("Refusing to write through symlink output path: " + path.string());
+  }
+}
+
+template <typename WriterFn>
+void writeAtomicFile(const std::filesystem::path& path, WriterFn&& writer_fn)
+{
+  rejectSymlinkPath(path);
+  const std::filesystem::path tmp = path.string() + ".tmp";
+  rejectSymlinkPath(tmp);
+  struct TempFileGuard
+  {
+    std::filesystem::path path;
+    ~TempFileGuard()
+    {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } guard{tmp};
+
+  std::ofstream stream(tmp);
+  if (!stream) {
+    throw std::runtime_error("Cannot open output file: " + path.string());
+  }
+  stream.exceptions(std::ios::failbit | std::ios::badbit);
+  writer_fn(stream);
+  stream.close();
+  std::filesystem::rename(tmp, path);
+}
 
 class RunOutput
 {

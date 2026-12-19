@@ -4,8 +4,9 @@ add_library(py_iemir
 
 target_link_libraries(py_iemir
     PUBLIC
-        iemir_interface
         pybind11::pybind11
+    PRIVATE
+        iemir_interface
 )
 
 target_include_directories(py_iemir

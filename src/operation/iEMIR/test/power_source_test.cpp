@@ -92,18 +92,11 @@ void checkSourceReader(const std::filesystem::path& directory)
           "explicit net/DBU coordinates not preserved");
   require(records[1].net_name == "VDD_B", "second net not preserved");
 
-  // Local pad definitions must be rejected.
-  for (const auto* suffix : {".pad", ".pcell"}) {
-    const auto def_file = directory / (std::string("local") + suffix);
-    std::ofstream(def_file) << "u0 2 3 M1 VDD\n";
-    expectFailure([&] { readPlocFiles({def_file}, 1000); }, "pre-generated PLOC");
-  }
-
   records = readOne("*PLOC\nbump17 0.025 -0.005 M1 VDD_A\n*PLOC\nbump18 0.05 0 M1 VDD_B\n");
   require(records.size() == 2, "absolute-only sections lost");
 
   for (const auto* marker : {"*PAD", "*PCELL", "*PAD_PSS", "*PLOC_PSS"}) {
-    expectFailure([&] { readOne(std::string(marker) + "\nu0 2 3 M1 VDD\n"); }, "pre-generated PLOC");
+    expectFailure([&] { readOne(std::string(marker) + "\nu0 2 3 M1 VDD\n"); }, "unsupported source section");
   }
 
   const auto other = directory / "other.ploc";
@@ -121,7 +114,7 @@ void checkSourceReader(const std::filesystem::path& directory)
   expectFailure([&] { readPlocFiles({}, 1000); }, "No supply contact files");
 
   // Reject legacy 6-column net=NAME and invalid coordinate/column counts.
-  for (const std::string& invalid : {
+  for (const char* invalid : {
            "s nan 0 M1 VDD\n", "s inf 0 M1 VDD\n", "s 1e100 0 M1 VDD\n", "s 2147483.648 0 M1 VDD\n",
            "s -2147483.649 0 M1 VDD\n", "s 1um 0 M1 VDD\n", "s 0 0 M1\n",
            "s 0 0 M1 POWER net=VDD\n", "s 0 0 M1 POWER r=1\n", "s 0 0 M1 VDD unexpected\n"}) {

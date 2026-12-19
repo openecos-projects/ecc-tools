@@ -7,6 +7,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "IRLinearSolver.hpp"
+
 namespace iemir {
 namespace {
 
@@ -29,6 +31,7 @@ PreparedNetIR prepareNet(std::size_t net_index, const NetGrid& net_grid, const I
 {
   PreparedNetIR prepared;
   prepared.net_index = net_index;
+  prepared.configured_method = options.method;
   const std::size_t n = net_grid.nodes.size();
   prepared.is_source.assign(n, 0);
   for (std::size_t src_id : net_grid.source_node_ids) {
@@ -101,7 +104,8 @@ PreparedNetIR prepareNet(std::size_t net_index, const NetGrid& net_grid, const I
   return prepared;
 }
 
-NetIRSolution solveNet(const PowerGrid& grid, const NetGrid& net_grid, PreparedNetIR& prepared, const FrameLoads& loads)
+NetIRSolution solveNet(const PowerGrid& grid, const NetGrid& net_grid, PreparedNetIR& prepared, const FrameLoads& loads,
+                       const SupplyLookup* lookup)
 {
   NetIRSolution sol;
   sol.net_name = net_grid.net_name;
@@ -110,7 +114,7 @@ NetIRSolution solveNet(const PowerGrid& grid, const NetGrid& net_grid, PreparedN
 
   double pin_mapped_current = 0.0;
   double generic_current = 0.0;
-  buildNetCurrentVector(grid, net_grid, loads, sol.node_currents_a, pin_mapped_current, generic_current);
+  buildNetCurrentVector(grid, net_grid, loads, sol.node_currents_a, pin_mapped_current, generic_current, lookup);
 
   const std::size_t n = net_grid.nodes.size();
   sol.node_voltages_v.assign(n, sol.source_voltage_v);
@@ -130,6 +134,22 @@ NetIRSolution solveNet(const PowerGrid& grid, const NetGrid& net_grid, PreparedN
     }
   }
 
+  const double classified = pin_mapped_current + generic_current;
+  const double pin_coverage = classified > 1.0e-30 ? 100.0 * pin_mapped_current / classified : 0.0;
+
+  sol.diagnostic.window_index = loads.window.index;
+  sol.diagnostic.net_name = net_grid.net_name;
+  sol.diagnostic.net_type = net_grid.net_type;
+  sol.diagnostic.node_count = n;
+  sol.diagnostic.edge_count = net_grid.edges.size();
+  sol.diagnostic.source_count = net_grid.source_node_ids.size();
+  sol.diagnostic.pin_mapped_current_a = pin_mapped_current;
+  sol.diagnostic.generic_current_a = generic_current;
+  sol.diagnostic.pin_current_coverage_pct = pin_coverage;
+  sol.diagnostic.load_current_a = load_current;
+  sol.diagnostic.source_node_load_current_a = source_node_load_current;
+  sol.diagnostic.total_load_current_a = load_current + source_node_load_current;
+
   if (matrix_size > 0) {
     Eigen::VectorXd delta_v;
     try {
@@ -139,30 +159,18 @@ NetIRSolution solveNet(const PowerGrid& grid, const NetGrid& net_grid, PreparedN
     }
     const auto& stats = prepared.solver->stats();
     const double relative_l2_residual = stats.l2_residual / std::max(rhs.norm(), 1.0e-30);
+    // Residual is defined as r = G*x - b; KCL at non-source nodes gives sum(G*x) + I_source = 0
+    // => I_source = -sum(b) - sum(r).
     const double current_balance_error = stats.residual_sum;
-    const double source_current = -load_current + current_balance_error;
+    const double source_current = -load_current - current_balance_error;
     const double current_balance_relative = std::abs(current_balance_error) / std::max(std::abs(load_current), 1.0e-30);
-    const double classified = pin_mapped_current + generic_current;
-    const double pin_coverage = classified > 1.0e-30 ? 100.0 * pin_mapped_current / classified : 0.0;
 
-    sol.diagnostic.window_index = loads.window.index;
-    sol.diagnostic.net_name = net_grid.net_name;
-    sol.diagnostic.net_type = net_grid.net_type;
-    sol.diagnostic.node_count = n;
-    sol.diagnostic.edge_count = net_grid.edges.size();
-    sol.diagnostic.source_count = net_grid.source_node_ids.size();
-    sol.diagnostic.pin_mapped_current_a = pin_mapped_current;
-    sol.diagnostic.generic_current_a = generic_current;
-    sol.diagnostic.pin_current_coverage_pct = pin_coverage;
-    sol.diagnostic.load_current_a = load_current;
     sol.diagnostic.source_current_a = source_current;
     sol.diagnostic.current_balance_error_a = current_balance_error;
     sol.diagnostic.current_balance_relative = current_balance_relative;
     sol.diagnostic.max_abs_residual_a = stats.max_abs_residual;
     sol.diagnostic.l2_residual_a = stats.l2_residual;
     sol.diagnostic.relative_l2_residual = relative_l2_residual;
-    sol.diagnostic.source_node_load_current_a = source_node_load_current;
-    sol.diagnostic.total_load_current_a = load_current + source_node_load_current;
     sol.diagnostic.solver = stats;
 
     if (!std::isfinite(relative_l2_residual) || !std::isfinite(current_balance_relative)
@@ -174,17 +182,7 @@ NetIRSolution solveNet(const PowerGrid& grid, const NetGrid& net_grid, PreparedN
       sol.node_voltages_v[prepared.matrix_idx_to_node[mat_idx]] = sol.source_voltage_v + delta_v[static_cast<Eigen::Index>(mat_idx)];
     }
   } else {
-    sol.diagnostic.window_index = loads.window.index;
-    sol.diagnostic.net_name = net_grid.net_name;
-    sol.diagnostic.net_type = net_grid.net_type;
-    sol.diagnostic.node_count = n;
-    sol.diagnostic.edge_count = net_grid.edges.size();
-    sol.diagnostic.source_count = net_grid.source_node_ids.size();
-    sol.diagnostic.pin_mapped_current_a = pin_mapped_current;
-    sol.diagnostic.generic_current_a = generic_current;
-    sol.diagnostic.source_node_load_current_a = source_node_load_current;
-    sol.diagnostic.total_load_current_a = source_node_load_current;
-    sol.diagnostic.solver.method = "hierarchical";
+    sol.diagnostic.solver.method = std::string(solverMethodName(prepared.configured_method));
   }
 
   double max_drop = -1.0;
@@ -206,6 +204,16 @@ NetIRSolution solveNet(const PowerGrid& grid, const NetGrid& net_grid, PreparedN
 
 }  // namespace
 
+PreparedNetIR::PreparedNetIR() = default;
+PreparedNetIR::~PreparedNetIR() = default;
+PreparedNetIR::PreparedNetIR(PreparedNetIR&&) noexcept = default;
+PreparedNetIR& PreparedNetIR::operator=(PreparedNetIR&&) noexcept = default;
+
+void validateIRSolverConfig(const SolverConfig& solver_config)
+{
+  (void) buildSolverOptions(solver_config);
+}
+
 PreparedIR prepareIR(const PowerGrid& grid, const SolverConfig& solver_config)
 {
   const IRSolverOptions options = buildSolverOptions(solver_config);
@@ -218,17 +226,17 @@ PreparedIR prepareIR(const PowerGrid& grid, const SolverConfig& solver_config)
 }
 
 Snapshot solveIRSnapshot(const Design& design, const PowerGrid& grid, PreparedIR& prepared, const FrameLoads& loads,
-                         bool allow_unmapped_pg_pins)
+                         bool allow_unmapped_pg_pins, const SupplyLookup* lookup)
 {
   if (prepared.nets.size() != grid.nets.size()) {
     throw std::logic_error("PreparedIR net count mismatch");
   }
   Snapshot snapshot;
   snapshot.window = loads.window;
-  snapshot.coverage = computeSupplyCoverage(design, grid, loads, allow_unmapped_pg_pins);
+  snapshot.coverage = computeSupplyCoverage(design, grid, loads, allow_unmapped_pg_pins, lookup);
   snapshot.nets.reserve(grid.nets.size());
   for (std::size_t i = 0; i < grid.nets.size(); ++i) {
-    snapshot.nets.push_back(solveNet(grid, grid.nets[i], prepared.nets[i], loads));
+    snapshot.nets.push_back(solveNet(grid, grid.nets[i], prepared.nets[i], loads, lookup));
   }
   return snapshot;
 }

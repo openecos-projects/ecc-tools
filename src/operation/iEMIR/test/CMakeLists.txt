@@ -5,8 +5,7 @@ target_include_directories(iemir_ir_em_test PRIVATE ${IEMIR_SOURCE}/report)
 add_test(NAME iemir_ir_em_test COMMAND iemir_ir_em_test)
 
 add_executable(iemir_geometry_test ${IEMIR_TEST}/geometry_test.cpp)
-target_link_libraries(iemir_geometry_test PRIVATE iemir_core iemir_interface)
-target_include_directories(iemir_geometry_test PRIVATE ${IEMIR_SOURCE}/report)
+target_link_libraries(iemir_geometry_test PRIVATE iemir_core)
 add_test(NAME iemir_geometry_test COMMAND iemir_geometry_test)
 
 add_executable(iemir_power_source_test ${IEMIR_TEST}/power_source_test.cpp)
