@@ -100,6 +100,16 @@ foreach(scenario wire_etch via_area invalid_geometry process_input logger_exit n
   ircx_test_case(ircx_resistance_${scenario} ircx_resistance_geometry_test integration ${scenario})
 endforeach()
 
+ircx_test_target(ircx_open_captab_test
+  SOURCES RCXOpenCapTabTest.cpp)
+target_include_directories(ircx_open_captab_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../source/cap_table")
+ircx_test_case(ircx_open_captab_test ircx_open_captab_test unit)
+
+ircx_test_target(ircx_captab_gen_test
+  SOURCES RCXCaptabGenTest.cpp
+  LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
+ircx_test_case(ircx_captab_gen_test ircx_captab_gen_test integration)
+
 ircx_test_target(ircx_field_solver_test
   SOURCES RCXFieldSolverTest.cpp
   LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)

@@ -20,6 +20,8 @@ struct CaptabOptions
   // drawn wire length) reproduces exact post-shrink silicon capacitance.
   bool apply_half_node_scale = true;
   bool nominal_width_is_drawn = false;
+  // Emit 7-column directional PatternGrid rows (ground_low, ground_high summing to ground).
+  bool directional_ground = false;
 };
 
 struct CaptabRowResult
@@ -29,6 +31,9 @@ struct CaptabRowResult
   double ground = 0.0;
   double left = 0.0;
   double right = 0.0;
+  bool has_directional_ground = false;
+  double ground_low = 0.0;
+  double ground_high = 0.0;
 };
 
 struct CaptabSection

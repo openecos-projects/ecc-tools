@@ -31,6 +31,23 @@ double FDM2DSolver::compute_open_padding_xy(double z_span) const noexcept {
 }
 
 SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
+  return solve_internal(scene, master_id, false, {}, 0.0).solve;
+}
+
+DirectionalGroundResult2D FDM2DSolver::solve_with_directional_ground(
+    const Scene2D& scene,
+    int master_id,
+    const std::vector<int>& lateral_neighbor_ids,
+    double split_x) const {
+  return solve_internal(scene, master_id, true, lateral_neighbor_ids, split_x);
+}
+
+DirectionalGroundResult2D FDM2DSolver::solve_internal(
+    const Scene2D& scene,
+    int master_id,
+    bool compute_directional,
+    const std::vector<int>& lateral_neighbor_ids,
+    double split_x) const {
   using Clock = std::chrono::steady_clock;
   const auto t_start = Clock::now();
 
@@ -42,6 +59,19 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
     throw_status_error(Status::error(
         ErrorCode::IndexOutOfRange,
         "sfs::fdm::FDM2DSolver::solve(): master_id out of range"));
+  }
+  std::vector<bool> aux_driven;
+  if (compute_directional) {
+    aux_driven.assign(static_cast<std::size_t>(n_cond), false);
+    aux_driven[static_cast<std::size_t>(master_id)] = true;
+    for (int nid : lateral_neighbor_ids) {
+      if (nid < 0 || nid >= n_cond) {
+        throw_status_error(Status::error(
+            ErrorCode::IndexOutOfRange,
+            "sfs::fdm::FDM2DSolver::solve_with_directional_ground(): lateral neighbor out of range"));
+      }
+      aux_driven[static_cast<std::size_t>(nid)] = true;
+    }
   }
 
   const DomainBoundary2D& bnd = scene.boundary;
@@ -217,6 +247,10 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
   std::vector<Eigen::Triplet<double>> triplets;
   triplets.reserve(static_cast<std::size_t>(num_unk) * 5);
   Eigen::VectorXd rhs = Eigen::VectorXd::Zero(num_unk);
+  Eigen::VectorXd rhs_aux;
+  if (compute_directional) {
+    rhs_aux = Eigen::VectorXd::Zero(num_unk);
+  }
 
   for (int k = 0; k < Nz; ++k) {
     for (int i = 0; i < Nx; ++i) {
@@ -240,6 +274,9 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
           triplets.emplace_back(row, dof_id[q], -nb.G);
         } else {
           rhs[row] += nb.G * fixed_volt[q];
+          if (compute_directional && node_cond[q] >= 0 && aux_driven[static_cast<std::size_t>(node_cond[q])]) {
+            rhs_aux[row] += nb.G;
+          }
         }
       }
       triplets.emplace_back(row, row, diag);
@@ -251,6 +288,8 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
   const auto t_setup_done = Clock::now();
 
   Eigen::VectorXd u;
+  Eigen::VectorXd u_aux;
+  double rel_residual = 0.0;
   if (num_unk > 0) {
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
     solver.compute(A);
@@ -265,6 +304,22 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
           ErrorCode::NumericalBreakdown,
           "sfs::fdm::FDM2DSolver::solve(): SimplicialLDLT solve failed"));
     }
+    const double rhs_norm = rhs.norm();
+    if (rhs_norm > 0.0) {
+      rel_residual = (A * u - rhs).norm() / rhs_norm;
+    }
+    if (compute_directional) {
+      u_aux = solver.solve(rhs_aux);
+      if (solver.info() != Eigen::Success || !u_aux.allFinite()) {
+        throw_status_error(Status::error(
+            ErrorCode::NumericalBreakdown,
+            "sfs::fdm::FDM2DSolver::solve_with_directional_ground(): auxiliary LDLT solve failed"));
+      }
+      const double aux_norm = rhs_aux.norm();
+      if (aux_norm > 0.0) {
+        rel_residual = std::max(rel_residual, (A * u_aux - rhs_aux).norm() / aux_norm);
+      }
+    }
   }
   const auto t_solve_done = Clock::now();
 
@@ -273,16 +328,18 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
     phi[p] = (dof_id[p] >= 0) ? u[dof_id[p]] : fixed_volt[p];
   }
 
-  SolveResult result;
+  DirectionalGroundResult2D out;
+  SolveResult& result = out.solve;
   result.master_id = master_id;
   result.capacitances.assign(static_cast<std::size_t>(n_cond), 0.0);
   result.std_errors.assign(static_cast<std::size_t>(n_cond), 0.0);
 
+  double q_ground_boundary = 0.0;
   for (int k = 0; k < Nz; ++k) {
     for (int i = 0; i < Nx; ++i) {
       const int p = k * Nx + i;
       const int cid = node_cond[p];
-      if (cid < 0) continue;
+      if (cid == -1) continue;
 
       const Neighbor2D nbrs[4] = {
           {i + 1, k, calc_Gx(i, k)},
@@ -295,10 +352,66 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
         if (nb.G == 0.0) continue;
         const int q = nb.nk * Nx + nb.ni;
         if (node_cond[q] != cid) {
-          result.capacitances[cid] += nb.G * (phi[p] - phi[q]);
+          const double flux = nb.G * (phi[p] - phi[q]);
+          if (cid >= 0) {
+            result.capacitances[static_cast<std::size_t>(cid)] += flux;
+          } else {
+            q_ground_boundary += flux;
+          }
         }
       }
     }
+  }
+
+  double sum_all_electrodes = q_ground_boundary;
+  for (double c : result.capacitances) {
+    sum_all_electrodes += c;
+  }
+  const double c_self = std::abs(result.capacitances[static_cast<std::size_t>(master_id)]);
+  const double charge_closure_err =
+      (c_self > 0.0) ? (std::abs(sum_all_electrodes) / c_self) : std::abs(sum_all_electrodes);
+
+  if (compute_directional) {
+    std::vector<double> phi_aux(total_nodes, 0.0);
+    for (int p = 0; p < total_nodes; ++p) {
+      if (dof_id[p] >= 0) {
+        phi_aux[p] = u_aux[dof_id[p]];
+      } else if (node_cond[p] >= 0 && aux_driven[static_cast<std::size_t>(node_cond[p])]) {
+        phi_aux[p] = 1.0;
+      }
+    }
+    double g_lo = 0.0;
+    double g_hi = 0.0;
+    for (int k = 0; k < Nz; ++k) {
+      for (int i = 0; i < Nx; ++i) {
+        const int p = k * Nx + i;
+        if (node_cond[p] != master_id) continue;
+
+        const Neighbor2D nbrs[4] = {
+            {i + 1, k, calc_Gx(i, k)},
+            {i - 1, k, calc_Gx(i - 1, k)},
+            {i, k + 1, calc_Gz(i, k)},
+            {i, k - 1, calc_Gz(i, k - 1)},
+        };
+        for (const Neighbor2D& nb : nbrs) {
+          if (nb.G == 0.0) continue;
+          const int q = nb.nk * Nx + nb.ni;
+          if (node_cond[q] == master_id) continue;
+          const double flux = nb.G * (phi_aux[p] - phi_aux[q]);
+          const double x_edge = 0.5 * (X[i] + X[nb.ni]);
+          if (x_edge < split_x - tol) {
+            g_lo += flux;
+          } else if (x_edge > split_x + tol) {
+            g_hi += flux;
+          } else {
+            g_lo += 0.5 * flux;
+            g_hi += 0.5 * flux;
+          }
+        }
+      }
+    }
+    out.ground_low = std::max(0.0, g_lo);
+    out.ground_high = std::max(0.0, g_hi);
   }
 
   const auto t_end = Clock::now();
@@ -308,9 +421,10 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
   result.stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
   result.stats.num_unknowns = static_cast<std::size_t>(num_unk);
   result.stats.iterations = 1;
-  result.stats.converged = true;
-  result.stats.achieved_error = 0.0;
-  return result;
+  result.stats.achieved_error = rel_residual;
+  result.stats.charge_closure_error = charge_closure_err;
+  result.stats.converged = (rel_residual <= 1e-8 && charge_closure_err <= 1e-6);
+  return out;
 }
 
 }  // namespace sfs::fdm

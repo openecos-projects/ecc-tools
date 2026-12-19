@@ -23,15 +23,27 @@ namespace tcl {
 TclCaptabGen::TclCaptabGen(const char* cmd_name) : TclCmd(cmd_name)
 {
   static const char* const kOptNames[] = {
+      "mode",
       "itf",
       "map",
       "width_map",
+      "width_map_units",
+      "directional",
       "out",
       "preset",
       "plane",
       "ratios",
       "threads",
       "apply_scale",
+      "process",
+      "etch_mode",
+      "widths_mode",
+      "side_tangent",
+      "via_cap_ff",
+      "domain",
+      "allow_missing_rc",
+      "min_step",
+      "growth",
   };
 
   for (const char* name : kOptNames) {

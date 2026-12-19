@@ -20,8 +20,10 @@ set(IRCX_FIELD_SOLVER_SOURCES
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/FRW2DSolver.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/FRW3DSolver.cpp
     ${IRCX_FIELD_SOLVER_DIR}/process/FieldStackAdapter.cpp
+    ${IRCX_FIELD_SOLVER_DIR}/captab/CaptabCommon.cpp
     ${IRCX_FIELD_SOLVER_DIR}/captab/CaptabSceneFactory.cpp
     ${IRCX_FIELD_SOLVER_DIR}/captab/CaptabGenerator.cpp
+    ${IRCX_FIELD_SOLVER_DIR}/captab/PreRouteCaptabGenerator.cpp
     ${IRCX_FIELD_SOLVER_DIR}/frw/LayoutSceneBuilder.cpp
     ${IRCX_FIELD_SOLVER_DIR}/frw/FRWCapExtractor.cpp
 )

@@ -280,6 +280,10 @@ StandaloneLayerMap FieldStackAdapter::readLayerMapFile(const std::string& map_fi
     if (it_d != out.design_to_process.end() && it_d->second != col2) {
       throw std::runtime_error(map_file_path + ":" + std::to_string(line_no) + ": conflicting mapping for design layer " + col1);
     }
+    auto it_p = out.process_to_design.find(col2);
+    if (it_p != out.process_to_design.end() && it_p->second != col1) {
+      throw std::runtime_error(map_file_path + ":" + std::to_string(line_no) + ": ambiguous reverse mapping for process layer " + col2);
+    }
     out.design_to_process[col1] = col2;
     out.process_to_design[col2] = col1;
   }
@@ -353,6 +357,7 @@ FieldStack FieldStackAdapter::buildFromLayerTable(const ProcessTechnology& tech,
 FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const StandaloneLayerMap* layer_map)
 {
   FieldStack stack;
+  stack.nominal_temperature_c = std::isfinite(tech.nominal_temperature) ? tech.nominal_temperature : 25.0;
   stack.geometry_scale = tech.geometry_scale;
   if (!std::isfinite(stack.geometry_scale) || stack.geometry_scale <= 0.0) {
     throw std::runtime_error("FieldStackAdapter: invalid HALF_NODE_SCALE_FACTOR");
@@ -515,8 +520,12 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
         stack.raw_dielectrics.push_back({item.name, item.z0, item.z1, item.er});
       }
     } else {
-      // Skip non-routing device layers such as GATE (NPOLY/PPOLY) and DIFFUSION (NDIFF/PDIFF)
+      // Skip non-routing device layers such as GATE (NPOLY/PPOLY) and DIFFUSION (NDIFF/PDIFF),
+      // while capturing the first resolved GATE conductor as an optional lower reference plane for M1.
       if (!item.layer_type.empty()) {
+        if (item.layer_type == "GATE" && !stack.gate_plane.has_value()) {
+          stack.gate_plane = FieldReferencePlane{item.name, item.z0, item.z1};
+        }
         continue;
       }
       std::string design_name = item.name;
@@ -537,8 +546,19 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
       fl.z0 = item.z0;
       fl.z1 = item.z1;
       if (auto it_nc = norm_conductors.find(item.name); it_nc != norm_conductors.end()) {
-        fl.side_tangent = it_nc->second->get_side_tangent();
-        fl.capacitive_etch = it_nc->second->get_etch() + it_nc->second->get_capacitive_only_etch();
+        const ProcessConductor* nc = it_nc->second;
+        fl.side_tangent = nc->get_side_tangent();
+        fl.capacitive_etch = nc->get_etch() + nc->get_capacitive_only_etch();
+        if (nc->get_sheet_resistance() > 0.0) {
+          fl.r_sheet_ohm = nc->get_sheet_resistance();
+        } else if (nc->get_resistivity() > 0.0 && fl.thickness() > 0.0) {
+          fl.r_sheet_ohm = nc->get_resistivity() / fl.thickness();
+        } else if (fl.wmin > 0.0) {
+          if (auto r_w = nc->get_sheet_resistance_by_width_table().query(fl.wmin); r_w.has_value() && *r_w > 0.0) {
+            fl.r_sheet_ohm = *r_w;
+          }
+        }
+        nc->query_tmpr_coefficient(fl.wmin, fl.crt1, fl.crt2);
       }
       max_routing_z1 = std::max(max_routing_z1, fl.z1);
       stack.routing_layers.push_back(std::move(fl));
@@ -575,25 +595,45 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
       std::swap(vz0, vz1);
     }
 
-    std::string design_name = via.get_layer_name();
-    if (layer_map != nullptr) {
-      auto it_d = layer_map->process_to_design.find(via.get_layer_name());
-      if (it_d == layer_map->process_to_design.end()) {
-        // Skip contact vias in remove_layers (e.g. CT_NP, CT_PP, NSUBCONT) that are not mapped in via_layers
-        continue;
-      }
-      design_name = it_d->second;
-    }
-
     FieldViaLayer fvl;
-    fvl.design_name = std::move(design_name);
     fvl.process_name = via.get_layer_name();
     fvl.lower_process_name = lo_name;
     fvl.upper_process_name = hi_name;
     fvl.z0 = vz0;
     fvl.z1 = std::max(vz1, vz0 + 1e-4);
-    stack.via_layers.push_back(std::move(fvl));
+    fvl.area_um2 = via.get_area();
+    if (via.get_resistance() > 0.0) {
+      fvl.r_via_ohm = via.get_resistance();
+    } else if (fvl.area_um2 > 0.0) {
+      if (auto r_a = via.get_resistance_by_area_table().query(fvl.area_um2); r_a.has_value() && *r_a > 0.0) {
+        fvl.r_via_ohm = *r_a;
+      }
+    }
+    via.query_tmpr_coefficient(fvl.area_um2, fvl.crt1, fvl.crt2);
+    fvl.is_inter_routing =
+        (stack.findRoutingByProcessName(lo_name) != nullptr && stack.findRoutingByProcessName(hi_name) != nullptr);
+
+    if (layer_map != nullptr) {
+      auto it_d = layer_map->process_to_design.find(via.get_layer_name());
+      if (it_d == layer_map->process_to_design.end()) {
+        fvl.mapped_in_design = false;
+        fvl.design_name = via.get_layer_name();
+      } else {
+        fvl.mapped_in_design = true;
+        fvl.design_name = it_d->second;
+      }
+    } else {
+      fvl.mapped_in_design = true;
+      fvl.design_name = via.get_layer_name();
+    }
+
+    if (fvl.mapped_in_design || fvl.is_inter_routing) {
+      stack.via_layers.push_back(std::move(fvl));
+    }
   }
+
+  std::stable_sort(stack.via_layers.begin(), stack.via_layers.end(),
+                   [](const FieldViaLayer& a, const FieldViaLayer& b) { return a.z0 < b.z0; });
 
   stack.dielectric_layers = buildDisjointPlanarSlabs(stack.raw_dielectrics, max_routing_z1, stack.background_er);
   if (stack.dielectric_layers.empty()) {
