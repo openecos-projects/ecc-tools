@@ -376,6 +376,27 @@ inline DesignBlockTermDirection pinDirection(const char* value)
   throw std::runtime_error("unsupported PIN DIRECTION: " + name);
 }
 
+inline DesignNetSource netSource(const char* value)
+{
+  const auto name = upper(requiredText(value, "NET SOURCE"));
+  if (name == "NETLIST") {
+    return DesignNetSource::kNetlist;
+  }
+  if (name == "DIST") {
+    return DesignNetSource::kDist;
+  }
+  if (name == "USER") {
+    return DesignNetSource::kUser;
+  }
+  if (name == "TIMING") {
+    return DesignNetSource::kTiming;
+  }
+  if (name == "TEST") {
+    return DesignNetSource::kTest;
+  }
+  throw std::runtime_error("unsupported NET SOURCE: " + name);
+}
+
 inline DesignNetPattern netPattern(const char* value)
 {
   const auto name = upper(requiredText(value, "NET PATTERN"));

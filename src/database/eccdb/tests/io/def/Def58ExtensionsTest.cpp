@@ -103,6 +103,51 @@ TEST(Def58ExtensionsTest, PreservesFloorplanGeometryAndProperties)
   EXPECT_EQ(DefDesignExporter(second.context().design()).exportText(), output);
 }
 
+TEST(Def58ExtensionsTest, PreservesNetSourcesAndOmittedValues)
+{
+  constexpr auto input = R"(VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 6000 4000 ) ;
+SPECIALNETS 5 ;
+- shared + USE POWER + SOURCE DIST ;
+- scan_wire + SOURCE NETLIST ;
+- strap + SOURCE USER ;
+- tree + SOURCE TIMING ;
+- unspecified ;
+END SPECIALNETS
+NETS 6 ;
+- shared + SOURCE NETLIST ;
+- distribution + SOURCE DIST ;
+- manual + SOURCE USER ;
+- optimized + SOURCE TIMING ;
+- scan_wire + SOURCE TEST ;
+- unspecified ;
+END NETS
+END DESIGN
+)";
+  test::TemporaryDirectory temporary;
+  const auto lef = temporary.write("tech.lef", test::kRoutedLef);
+  auto first = Database::open({.input = LefDefInput{{lef}, temporary.write("source.def", input)}});
+  const auto check_sources = [](const DesignNetlistStorage& nets) {
+    EXPECT_EQ(nets.net(nets.findRegularNet("shared")).source, DesignNetSource::kNetlist);
+    EXPECT_EQ(nets.net(nets.findRegularNet("distribution")).source, DesignNetSource::kDist);
+    EXPECT_EQ(nets.net(nets.findRegularNet("manual")).source, DesignNetSource::kUser);
+    EXPECT_EQ(nets.net(nets.findRegularNet("optimized")).source, DesignNetSource::kTiming);
+    EXPECT_EQ(nets.net(nets.findRegularNet("scan_wire")).source, DesignNetSource::kTest);
+    EXPECT_EQ(nets.net(nets.findRegularNet("unspecified")).source, DesignNetSource::kNone);
+    EXPECT_EQ(nets.net(nets.findSpecialNet("shared")).source, DesignNetSource::kDist);
+    EXPECT_EQ(nets.net(nets.findSpecialNet("scan_wire")).source, DesignNetSource::kNetlist);
+    EXPECT_EQ(nets.net(nets.findSpecialNet("strap")).source, DesignNetSource::kUser);
+    EXPECT_EQ(nets.net(nets.findSpecialNet("tree")).source, DesignNetSource::kTiming);
+    EXPECT_EQ(nets.net(nets.findSpecialNet("unspecified")).source, DesignNetSource::kNone);
+  };
+  check_sources(first.context().design().netlistStorage());
+  const auto output = DefDesignExporter(first.context().design()).exportText();
+  auto second = Database::open({.input = LefDefInput{{lef}, temporary.write("roundtrip.def", output)}});
+  check_sources(second.context().design().netlistStorage());
+}
+
 TEST(Def58ExtensionsTest, RoutedDefAcceptedByOpenRoad)
 {
   test::TemporaryDirectory temporary;

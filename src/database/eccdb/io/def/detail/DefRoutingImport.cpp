@@ -509,6 +509,7 @@ int directNetCallback(defrCallbackType_e type, defiNet* source, defiUserData use
     }
     target.name = net_name;
     if (source->hasUse()) target.use = signalUse(source->use());
+    if (source->hasSource()) target.source = netSource(source->source());
     if (source->hasWeight()) { target.flags |= DesignNetFlag::kHasWeight; target.weight = source->weight(); }
     if (source->hasFixedbump()) target.flags |= DesignNetFlag::kFixedBump;
     std::string ndr_name;
