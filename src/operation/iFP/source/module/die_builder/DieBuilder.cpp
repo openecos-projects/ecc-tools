@@ -115,7 +115,7 @@ void DieBuilder::buildFloorplan()
     }
     const double area = database.get_cell_area() / utilization;
     if (!std::isfinite(area) || area <= 0) {
-      FPLOG.error(Loc::current(), "Invalid core area for the requested die utilization.");
+      FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Invalid core area for the requested die utilization.");
     }
     const double h = std::sqrt(area / aspect);
     if (!std::isfinite(h) || h <= 0) {
@@ -154,7 +154,7 @@ void DieBuilder::buildCore(int32_t requested_lx, int32_t requested_ly, int32_t r
   const int32_t core_width = FPUTIL.alignDown(std::max(0, requested_ux - core_lx_int), site_width);
   const int32_t core_height = FPUTIL.alignDown(std::max(0, requested_uy - core_ly_int), site_height);
   if (core_width < site_width || core_height < site_height) {
-    FPLOG.error(Loc::current(), "Die size leaves less than one site after alignment!");
+    FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Die size leaves less than one site after alignment!");
   }
   if (core_height > site_height && site_height % grid != 0) {
     FPLOG.error(Loc::current(), "Site height would put row origins off the manufacturing grid.");

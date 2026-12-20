@@ -20,6 +20,7 @@
 #include <pybind11/stl/filesystem.h>
 
 #include "py_ifp.h"
+#include "py_native_operation.h"
 
 namespace python_interface {
 
@@ -27,11 +28,12 @@ namespace py = pybind11;
 
 void register_ifp(py::module& m)
 {
-  m.def("init_fp", init_fp, py::arg("config"));
-  m.def("run_simple_fp", run_simple_fp);
-  m.def("run_macro_placement", run_macro_placement);
-  m.def("run_fp", run_fp);
-  m.def("destroy_fp", destroy_fp);
+  NativeBindings native(m);
+  native.def("init_fp", init_fp, py::arg("config"));
+  native.def("run_simple_fp", run_simple_fp);
+  native.def("run_macro_placement", run_macro_placement);
+  native.def("run_fp", run_fp);
+  native.def("destroy_fp", destroy_fp);
 }
 
 }  // namespace python_interface

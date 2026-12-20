@@ -6,6 +6,7 @@ target_link_libraries(py_iemir
     PUBLIC
         pybind11::pybind11
     PRIVATE
+        ecos_diag
         iemir_interface
 )
 

@@ -14,78 +14,77 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <string>
+
 #include "ScriptEngine.hh"
 #include "ecos_native/CrashSignalHandler.hpp"
-#include "ecos_native/ToolResultWriter.hpp"
-#include "utility/logger/Logger.hpp"
 #include "py_register_config.h"
 #include "py_register_feature.h"
 #include "py_register_flow.h"
 #include "py_register_icts.h"
 #include "py_register_idb.h"
 #include "py_register_idrc.h"
-#include "py_register_ifp.h"
 #include "py_register_iemir.h"
+#include "py_register_ifp.h"
 #include "py_register_ilvs.h"
-#include "py_register_imp.h"
-#include "py_register_irt.h"
-#include "py_register_ircx.h"
-#include "py_register_ista.h"
-#include "py_register_ipw.h"
 #include "py_register_imj.h"
+#include "py_register_imp.h"
+#include "py_register_ipw.h"
+#include "py_register_ircx.h"
+#include "py_register_irt.h"
+#include "py_register_ista.h"
 #include "py_register_report.h"
 #include "python_module.h"
-
-#include <cstdlib>
-#include <stdexcept>
-#include <string>
+#include "utility/ecos_diag/NativeToolError.hpp"
 
 namespace python_interface {
 
-// Structured module-local native exception bridged across pybind11 without ABI coupling (S8).
-class NativeToolError : public std::runtime_error {
- public:
-  NativeToolError(std::string rule_id, std::string substage, std::string message)
-      : std::runtime_error(message),
-        rule_id_(std::move(rule_id)),
-        substage_(std::move(substage)) {}
-
-  const std::string& rule_id() const noexcept { return rule_id_; }
-  const std::string& substage() const noexcept { return substage_; }
-
- private:
-  std::string rule_id_;
-  std::string substage_;
-};
-
-static PyObject* g_native_tool_error_type = nullptr;
+// Replacing invalid POSIX path bytes with U+FFFD can expand a bounded message.
+// Limit the encoded result again, dropping only a partial final character.
+static py::str nativeMessage(const char* message)
+{
+  auto text = py::reinterpret_steal<py::str>(PyUnicode_DecodeUTF8(message, std::strlen(message), "replace"));
+  Py_ssize_t length = 0;
+  const char* utf8 = text ? PyUnicode_AsUTF8AndSize(text.ptr(), &length) : nullptr;
+  constexpr Py_ssize_t limit = ecos::diag::NativeToolError::kMaxMessageBytes;
+  if (!utf8) {
+    throw py::error_already_set();
+  }
+  if (length > limit) {
+    return py::reinterpret_steal<py::str>(PyUnicode_DecodeUTF8(utf8, limit, "ignore"));
+  }
+  return text;
+}
 
 PYBIND11_MODULE(ecc_py, m)
 {
-  // Module-local exception types with structured rule_id / substage attributes (P0-R01 / P1-N10).
-  static py::exception<NativeToolError> native_exc(m, "NativeToolError", PyExc_RuntimeError);
-  g_native_tool_error_type = native_exc.ptr();
+  using ecos::diag::NativeArgumentError;
+  using ecos::diag::NativeToolError;
+  static py::exception<NativeToolError> native_error(m, "NativeToolError", PyExc_RuntimeError);
+  // run_pw callers already catch ValueError for bad modes and windows.
+  static py::exception<NativeArgumentError> argument_error(m, "NativeArgumentError",
+                                                           py::make_tuple(native_error, py::handle(PyExc_ValueError)));
   py::register_local_exception_translator([](std::exception_ptr p) {
     try {
-      if (p) std::rethrow_exception(p);
-    } catch (const ecc::LoggerToolError& e) {
-      if (g_native_tool_error_type != nullptr) {
-        py::object py_err = py::handle(g_native_tool_error_type)(e.what());
-        py_err.attr("rule_id") = py::str(e.rule_id());
-        py_err.attr("substage") = py::str(e.substage());
-        PyErr_SetObject(g_native_tool_error_type, py_err.ptr());
-      } else {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
+      if (p) {
+        std::rethrow_exception(p);
       }
     } catch (const NativeToolError& e) {
-      if (g_native_tool_error_type != nullptr) {
-        py::object py_err = py::handle(g_native_tool_error_type)(e.what());
-        py_err.attr("rule_id") = py::str(e.rule_id());
-        py_err.attr("substage") = py::str(e.substage());
-        PyErr_SetObject(g_native_tool_error_type, py_err.ptr());
-      } else {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
+      py::handle type = dynamic_cast<const NativeArgumentError*>(&e) ? argument_error.ptr() : native_error.ptr();
+      auto message = nativeMessage(e.what());
+      if (!message) {
+        return;
       }
+      py::object error = type(message);
+      error.attr("canonical_code") = py::str(e.canonical_code());
+      error.attr("operation") = py::str(e.operation());
+      error.attr("message") = message;
+      error.attr("rule_id") = py::str(e.rule_id());
+      error.attr("substage") = py::str(e.substage());
+      PyErr_SetObject(type.ptr(), error.ptr());
     }
   });
 

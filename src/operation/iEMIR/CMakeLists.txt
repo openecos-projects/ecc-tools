@@ -75,6 +75,7 @@ target_include_directories(iemir_interface
 )
 target_link_libraries(iemir_interface
     PRIVATE
+        ecos_diag
         iemir_core
         idm
         gdstk::gdstk

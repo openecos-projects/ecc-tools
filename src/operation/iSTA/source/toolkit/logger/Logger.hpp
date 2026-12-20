@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "LogLevel.hpp"
+#include "utility/logger/NativeOperation.hpp"
 
 namespace ista {
 
@@ -54,7 +55,7 @@ class Logger
     _log_file.clear();
     _log_file.open(log_file_path);
     if (!_log_file.is_open()) {
-      throw std::runtime_error("Failed to open log file '" + log_file_path + "'");
+      throw ecos::diag::NativeToolError("artifact.write_failed", ecc::NativeOperation::nameOr("iSTA"), "Failed to open log file '" + log_file_path + "'");
     }
     _log_file_path = log_file_path;
   }
@@ -90,10 +91,8 @@ class Logger
   {
     std::string message = getString(value, args...);
     printLog(LogLevel::kError, location, value, args...);
-    // Hosts embedding ecc-tools (the Python module) set ECC_LOGGER_THROW_ON_ERROR
-    // so that errors surface as exceptions instead of terminating the host process.
-    if (std::getenv("ECC_LOGGER_THROW_ON_ERROR") != nullptr) {
-      throw std::runtime_error(message);
+    if (ecc::NativeOperation::throwOnError()) {
+      throw ecos::diag::NativeToolError("sta.corner_failed", ecc::NativeOperation::nameOr("iSTA"), message);
     }
     closeLogFileStream();
     std::exit(EXIT_FAILURE);

@@ -110,7 +110,7 @@ void FPInterface::runFP()
 
   IOPlacer::initInst();
   if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell && !FPIP.planDieForIO()) {
-    FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping floorplan.");
+    FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "IO cell capacity check failed; stopping floorplan.");
     IOPlacer::destroyInst();
     return;
   }
@@ -159,7 +159,7 @@ void FPInterface::runSimpleFP()
 
   IOPlacer::initInst();
   if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell && !FPIP.planDieForIO()) {
-    FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping simple floorplan.");
+    FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "IO cell capacity check failed; stopping simple floorplan.");
     IOPlacer::destroyInst();
     return;
   }
@@ -327,12 +327,12 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
   const auto config_path = FPUTIL.getConfigValue<std::string>(config_map, "-config", "");
   if (config_path.empty()) {
-    FPLOG.error(Loc::current(), "The iFP config file path is empty.");
+    FPLOG.errorWithCode("artifact.missing", Loc::current(), "The iFP config file path is empty.");
   }
   const auto config_file_path = std::filesystem::absolute(config_path);
   std::ifstream config_file_stream(config_file_path);
   if (!config_file_stream.is_open()) {
-    FPLOG.error(Loc::current(), "Failed to open config file '", config_file_path.string(), "'!");
+    FPLOG.errorWithCode("artifact.missing", Loc::current(), "Failed to open config file '", config_file_path.string(), "'!");
   }
 
   nlohmann::json config_json;
@@ -572,7 +572,7 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     }
 
   } catch (const nlohmann::json::exception& error) {
-    FPLOG.error(Loc::current(), "Invalid iFP config '", config_file_path.string(), "'. ", error.what());
+    FPLOG.errorWithCode("artifact.corrupt_or_stale", Loc::current(), "Invalid iFP config '", config_file_path.string(), "'. ", error.what());
   }
   FPDM.getConfig() = std::move(config);
   omp_set_num_threads(FPDM.getConfig().thread_number);
@@ -584,7 +584,7 @@ std::vector<FPInterface::MacroPlacement> FPInterface::parseMacroPlacements(const
   const auto instance_label = [&](int line) { return FPUTIL.getString(" at line ", line, " in '", path, "'."); };
   std::ifstream input(path);
   if (!input.is_open()) {
-    FPLOG.error(Loc::current(), "Failed to open macro placement file '", path, "'.");
+    FPLOG.errorWithCode("artifact.missing", Loc::current(), "Failed to open macro placement file '", path, "'.");
   }
 
   std::set<std::string> names;

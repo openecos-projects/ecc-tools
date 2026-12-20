@@ -21,22 +21,24 @@
 #include <pybind11/stl/filesystem.h>
 
 #include "py_ista.h"
+#include "py_native_operation.h"
 
 namespace python_interface {
 namespace py = pybind11;
 
 void register_ista(py::module& m)
 {
-  m.def("init_sta", initSTA, py::arg("config") = py::none(), py::arg("config_dict") = std::map<std::string, std::string>{},
-        py::arg("min_lib_paths") = std::vector<std::string>{});
-  m.def("prepare_timing_model", prepareTimingModel);
-  m.def("export_timing_model", exportTimingModel);
-  m.def("run_sta", runSTA);
-  m.def("extract_lib", extractLib);
-  m.def("destroy_sta", destroySTA);
-  m.def("is_model_ready", isModelReady);
-  m.def("is_timing_ready", isTimingReady);
-  m.def("sta_clock_graph", staClockGraph);
+  NativeBindings native(m, "sta.corner_failed");
+  native.def("init_sta", initSTA, py::arg("config") = py::none(), py::arg("config_dict") = std::map<std::string, std::string>{},
+             py::arg("min_lib_paths") = std::vector<std::string>{});
+  native.def("prepare_timing_model", prepareTimingModel);
+  native.def("export_timing_model", exportTimingModel);
+  native.def("run_sta", runSTA);
+  native.def("extract_lib", extractLib);
+  native.def("destroy_sta", destroySTA);
+  native.def("is_model_ready", isModelReady);
+  native.def("is_timing_ready", isTimingReady);
+  native.def("sta_clock_graph", staClockGraph);
 }
 
 }  // namespace python_interface

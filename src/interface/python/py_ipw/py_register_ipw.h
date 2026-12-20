@@ -21,20 +21,22 @@
 #include <pybind11/stl/filesystem.h>
 
 #include "py_ipw.h"
+#include "py_native_operation.h"
 
 namespace python_interface {
 namespace py = pybind11;
 
 void register_ipw(py::module& m)
 {
-  m.def("init_pw", initPW, py::arg("config") = py::none(), py::arg("config_dict") = std::map<std::string, std::string>{});
+  NativeBindings native(m);
+  native.def("init_pw", initPW, py::arg("config") = py::none(), py::arg("config_dict") = std::map<std::string, std::string>{});
   py::class_<ecc::PowerDataset>(m, "PowerDataset")
       .def_readonly("path", &ecc::PowerDataset::path)
       .def_readonly("window_count", &ecc::PowerDataset::window_count)
       .def_property_readonly("mode", [](const ecc::PowerDataset& data) { return std::string(ecc::powerModeName(data.mode)); })
       .def("__fspath__", [](const ecc::PowerDataset& data) { return data.path.string(); });
-  m.def("run_pw", runPW, py::arg("mode") = "average", py::kw_only(), py::arg("window_ns") = py::none());
-  m.def("destroy_pw", destroyPW);
+  native.def("run_pw", runPW, py::arg("mode") = "average", py::kw_only(), py::arg("window_ns") = py::none());
+  native.def("destroy_pw", destroyPW);
 }
 
 }  // namespace python_interface

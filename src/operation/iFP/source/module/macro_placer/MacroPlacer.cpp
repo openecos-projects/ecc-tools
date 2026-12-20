@@ -83,7 +83,7 @@ void MacroPlacer::placeMacros()
       continue;
     }
     if (master.get_width() > core.get_width() || master.get_height() > core.get_height()) {
-      FPLOG.error(Loc::current(), "Macro does not fit the input core: ", cell.get_name());
+      FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Macro does not fit the input core: ", cell.get_name());
     }
     auto& macro = macros.emplace_back();
     macro.instance_idx = idx;
@@ -149,7 +149,12 @@ void MacroPlacer::placeMacros()
   opts.buffer_reach_um = mp::resolveBufferReach(config, plan, &reach_source);
   opts.buffer_access = buffer_access.get();
   const auto place_start = std::chrono::steady_clock::now();
-  const auto result = mp::placeDrcAware(macros, opts);
+  mp::DrcAwareResult result;
+  try {
+    result = mp::placeDrcAware(macros, opts);
+  } catch (const mp::InfeasiblePlacement& e) {
+    throw ecos::diag::NativeToolError(Logger::kInfeasible, ecc::NativeOperation::nameOr("iFP"), e.what());
+  }
   const double place_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - place_start).count();
 
   for (size_t i = 0; i < result.macros.size(); ++i) {
@@ -381,7 +386,7 @@ void MacroPlacer::cutRowList(const mp::AdaptiveHaloPlan* halo_plan)
   }
   reportMissingRowIntervals(usable_row_list);
   if (!database.get_row_list().empty() && usable_row_list.empty()) {
-    FPLOG.error(Loc::current(), "No usable rows remain after reserving the configured PG channel.");
+    FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "No usable rows remain after reserving the configured PG channel.");
   }
   std::shared_ptr<const mp::BufferAccessContext> buffer_access;
   std::optional<double> reach_um;

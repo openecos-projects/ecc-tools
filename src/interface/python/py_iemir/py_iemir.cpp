@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include "py_register_iemir.h"
-
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
@@ -14,6 +12,8 @@
 
 #include "EMIRConfig.hpp"
 #include "EMIRSession.hpp"
+#include "py_native_operation.h"
+#include "py_register_iemir.h"
 
 namespace python_interface {
 namespace {
@@ -77,18 +77,19 @@ void register_iemir(pybind11::module& m)
 {
   namespace py = pybind11;
   const iemir::Config defaults;
-  m.def("init_emir", &init_emir, py::arg("power"), py::kw_only(), py::arg("temp_directory_path") = py::none(),
-        py::arg("thread_number") = defaults.thread_number, py::arg("technology_file_path") = py::none(),
-        py::arg("ploc_files") = defaults.ploc_files, py::arg("gds_files") = defaults.gds_files,
-        py::arg("gds_layer_map") = py::none(), py::arg("supply_ground_nets") = defaults.supply_ground_nets,
-        py::arg("allow_unmapped_pg_pins") = defaults.allow_unmapped_pg_pins,
-        py::arg("temperature_c") = defaults.temperature_c,
-        py::arg("em_violation_threshold_percent") = defaults.em_violation_threshold_percent,
-        py::arg("ir_solver") = std::string(iemir::solverMethodName(defaults.solver.method)),
-        py::arg("ir_solver_tolerance") = defaults.solver.relative_tolerance,
-        py::arg("ir_solver_max_iterations") = defaults.solver.max_iterations);
-  m.def("run_emir", &run_emir);
-  m.def("destroy_emir", &destroy_emir);
+  NativeBindings native(m);
+  native.def("init_emir", &init_emir, py::arg("power"), py::kw_only(), py::arg("temp_directory_path") = py::none(),
+             py::arg("thread_number") = defaults.thread_number, py::arg("technology_file_path") = py::none(),
+             py::arg("ploc_files") = defaults.ploc_files, py::arg("gds_files") = defaults.gds_files,
+             py::arg("gds_layer_map") = py::none(), py::arg("supply_ground_nets") = defaults.supply_ground_nets,
+             py::arg("allow_unmapped_pg_pins") = defaults.allow_unmapped_pg_pins,
+             py::arg("temperature_c") = defaults.temperature_c,
+             py::arg("em_violation_threshold_percent") = defaults.em_violation_threshold_percent,
+             py::arg("ir_solver") = std::string(iemir::solverMethodName(defaults.solver.method)),
+             py::arg("ir_solver_tolerance") = defaults.solver.relative_tolerance,
+             py::arg("ir_solver_max_iterations") = defaults.solver.max_iterations);
+  native.def("run_emir", &run_emir);
+  native.def("destroy_emir", &destroy_emir);
 }
 
 }  // namespace python_interface
