@@ -16,8 +16,9 @@
 // ***************************************************************************************
 #include "py_ipw.h"
 
-#include "py_path_utils.h"
 #include "PWInterface.hpp"
+#include "py_path_utils.h"
+#include "utility/ecos_diag/NativeToolError.hpp"
 
 namespace python_interface {
 
@@ -26,9 +27,8 @@ bool initPW(const std::optional<std::filesystem::path>& config, std::map<std::st
   const std::string config_ = path_or_empty(config);
   std::map<std::string, std::any> config_map;
 
-  bool pass = config_.empty() ? true : initPwConfigMapByJSON(config_, config_map);
-  if (!pass) {
-    return false;
+  if (!config_.empty() && !initPwConfigMapByJSON(config_, config_map)) {
+    throw ecos::diag::NativeToolError("artifact.missing", "init_pw", "Cannot open PW configuration file: " + config_);
   }
   initPwConfigMapByDict(config_dict, config_map);
   PWI.initPW(config_map);

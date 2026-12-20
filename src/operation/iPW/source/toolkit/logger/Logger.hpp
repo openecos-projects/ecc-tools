@@ -16,10 +16,22 @@
 // ***************************************************************************************
 #pragma once
 
-#include "LogLevel.hpp"
-#include "PWHeader.hpp"
-
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <experimental/source_location>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "LogLevel.hpp"
+#include "utility/logger/NativeOperation.hpp"
 
 namespace ipw {
 
@@ -73,10 +85,8 @@ class Logger
   {
     std::string message = getString(value, args...);
     printLog(LogLevel::kError, location, value, args...);
-    // Hosts embedding ecc-tools (the Python module) set ECC_LOGGER_THROW_ON_ERROR
-    // so that errors surface as exceptions instead of terminating the host process.
-    if (std::getenv("ECC_LOGGER_THROW_ON_ERROR") != nullptr) {
-      throw std::runtime_error(message);
+    if (ecc::NativeOperation::throwOnError()) {
+      throw ecos::diag::NativeToolError("ecc_tools.logger_error", ecc::NativeOperation::nameOr("iPW"), message);
     }
     closeLogFileStream();
     std::exit(EXIT_FAILURE);

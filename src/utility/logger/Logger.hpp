@@ -32,26 +32,13 @@
 #include <vector>
 
 #include "LogLevel.hpp"
+#include "NativeOperation.hpp"
 
 namespace ecc {
 
 using Loc = std::experimental::source_location;
 
-// Typed native tool error carrying structured rule identity across C++ -> pybind11 boundary (P1-N10).
-class LoggerToolError : public std::runtime_error {
- public:
-  LoggerToolError(std::string rule_id, std::string substage, std::string message)
-      : std::runtime_error(message),
-        rule_id_(std::move(rule_id)),
-        substage_(std::move(substage)) {}
-
-  const std::string& rule_id() const noexcept { return rule_id_; }
-  const std::string& substage() const noexcept { return substage_; }
-
- private:
-  std::string rule_id_;
-  std::string substage_;
-};
+using LoggerToolError = ecos::diag::NativeToolError;
 
 #define ECCLOG (ecc::Logger::getInst())
 
@@ -109,14 +96,9 @@ class Logger
   {
     std::string message = getString(value, args...);
     printLog(LogLevel::kError, location, value, args...);
-    // Hosts embedding ecc-tools (the Python module) set ECC_LOGGER_THROW_ON_ERROR=1
-    // so that errors surface as exceptions instead of terminating the host process.
-    // Explicitly honor falsy values ("0", "false", "FALSE", "") so disabling works.
-    const char* throw_env = std::getenv("ECC_LOGGER_THROW_ON_ERROR");
-    if (throw_env != nullptr && throw_env[0] != '\0' && std::string(throw_env) != "0"
-        && std::string(throw_env) != "false" && std::string(throw_env) != "FALSE") {
+    if (NativeOperation::throwOnError()) {
       const char* fn = location.function_name();
-      throw LoggerToolError("ecc_tools.logger_error", fn ? std::string(fn) : std::string("unknown"), message);
+      throw LoggerToolError("ecc_tools.logger_error", NativeOperation::nameOr(fn ? fn : "unknown"), message);
     }
     closeLogFileStream();
     std::exit(EXIT_FAILURE);

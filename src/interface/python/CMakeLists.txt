@@ -55,6 +55,7 @@ target_sources(ecc_py PUBLIC ${PYTHON_INTERFACE_SRC})
 
 target_link_libraries(ecc_py
     PRIVATE
+        ecos_diag
         py_idb
         py_config
         py_flow
@@ -84,3 +85,8 @@ install(TARGETS ecc_py
 get_target_property(DEPENDENCIES ecc_py INTERFACE_LINK_LIBRARIES)
 message(STATUS "ecc_py install prefix: ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "ecc_py dependencies: ${DEPENDENCIES}")
+
+if(BUILD_TESTING AND TARGET Python::Interpreter)
+    add_test(NAME native_diagnostics_python
+        COMMAND Python::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/native_diagnostics_test.py $<TARGET_FILE_DIR:ecc_py>)
+endif()

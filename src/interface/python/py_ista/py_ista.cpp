@@ -21,6 +21,7 @@
 #include "STAInterface.hpp"
 #include "StaConfigMap.h"
 #include "py_path_utils.h"
+#include "utility/ecos_diag/NativeToolError.hpp"
 
 namespace python_interface {
 
@@ -30,10 +31,8 @@ bool initSTA(const std::optional<std::filesystem::path>& config, std::map<std::s
   const std::string config_ = path_or_empty(config);
   std::map<std::string, std::any> config_map;
 
-  bool pass = false;
-  pass = config_.empty() ? true : initStaConfigMapByJSON(config_, config_map);
-  if (!pass) {
-    return false;
+  if (!config_.empty() && !initStaConfigMapByJSON(config_, config_map)) {
+    throw ecos::diag::NativeToolError("artifact.missing", "init_sta", "Cannot open STA configuration file: " + config_);
   }
   initStaConfigMapByDict(config_dict, config_map);
   config_map["-min_lib_paths"] = min_lib_paths;
