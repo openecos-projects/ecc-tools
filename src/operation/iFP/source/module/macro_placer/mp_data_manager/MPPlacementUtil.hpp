@@ -17,24 +17,177 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
 #include <optional>
 #include <string_view>
 #include <tuple>
 
-#include "MPModel.hpp"
+#include "Config.hpp"
+#include "Database.hpp"
 
 namespace ifp::mp {
-using Macros = std::vector<MPMacro>;
+
+using Point = std::pair<double, double>;
 using Ids = std::vector<int>;
 using Box = std::array<double, 4>;
-using Coupling = MacroConnectivity::Coupling;
+using Rows = std::vector<Ids>;
+using Sides = std::array<Ids, 2>;
 constexpr double kEps = 1e-6;
+
+struct RoutingLayerInfo
+{
+  std::string name;
+  Direction direction;
+  double pitch_um;
+};
+
+struct RoutingProfile
+{
+  std::vector<RoutingLayerInfo> interval_layers;
+  std::vector<RoutingLayerInfo> capacity_layers;
+  double track_pitch_um = 0.0;
+  bool unknown_h = false, unknown_v = false;
+};
+
+struct AdaptiveHaloPlan
+{
+  double row_height_um = 0.0;
+  double track_pitch_um = 0.0;
+  std::vector<std::string> signal_layers;
+  RoutingProfile routing;
+  double nonpin_halo_um = 0;
+  std::string regime = "spacious";
+  double spacing_um = 0;
+  double pin_halo_ref_um = 0;
+  double nonpin_seam_max_um = 0;
+  double min_halo_um = 0.0;
+  double user_scale = 1.0;      // Requested halo divided by the automatic mean.
+  double nonpin_auto_um = 0.0;  // Unscaled, congestion-adjusted non-pin halo.
+  double edge_inset_um = 0.0;
+};
+
+struct MacroTimingDepth
+{
+  int in_depth = 0;
+  int out_depth = 0;
+};
+
+enum class AnchorKind
+{
+  kPort,
+  kFixedPad,
+  kFixedMacro
+};
+using AnchorKey = std::pair<AnchorKind, std::string>;
+
+struct BoundaryAnchor
+{
+  std::string name;
+  Point xy_um;
+  int depth = 0;
+  double weight = 1;
+  AnchorKind kind = AnchorKind::kPort;
+
+  AnchorKey key() const { return {kind, name}; }
+};
+
+struct MacroConnectivity
+{
+  using Coupling = std::map<std::pair<std::string, std::string>, double>;
+  Coupling shared;
+  Coupling bidirectional_shared;
+  Coupling dataflow_shared;
+  std::map<std::string, MacroTimingDepth> macro_timing_depth;
+  std::map<std::string, std::vector<BoundaryAnchor>> boundary_anchors;
+  std::array<double, 4> boundary_die_um{};
+};
+
+using Coupling = MacroConnectivity::Coupling;
+
+struct MPMacro
+{
+  int instance_idx = -1;
+  std::string name;
+  std::string master_name;
+  double x = 0, y = 0, w = 0, h = 0;
+  PlacementOrientation orient = PlacementOrientation::kN;
+  std::string pin_side;
+  std::string group_hint;
+  int pin_count = 0;
+  double over_h_tracks_per_um = 0.0;
+  double over_v_tracks_per_um = 0.0;
+
+  double cx() const { return x + w / 2; }
+  double cy() const { return y + h / 2; }
+  double area() const { return w * h; }
+  void copySlot(const MPMacro& slot)
+  {
+    x = slot.x;
+    y = slot.y;
+    orient = slot.orient;
+  }
+};
+
+using Macros = std::vector<MPMacro>;
+
+struct FixedObstacle
+{
+  std::string name;
+  Box body_um{};  // [xl, yl, xh, yh]
+  Box halo_um{};  // Absolute bounds including the body.
+  bool has_halo = false;
+};
+
+struct PlacementGrid
+{
+  int32_t dbu_per_um = 0;
+  int32_t manufacturing_grid_dbu = 1;
+};
+
+struct DrcAwareOptions
+{
+  double spacing_um = -1.0;
+  double halo_um = -1.0;
+  double pin_halo_um = -1.0;
+  Box core_um{};
+  Box die_um{};
+  bool has_die = false;
+  double row_height_um = 0.0;
+  double site_width_um = 0.0;
+  double edge_inset_um = 0.0;
+  std::optional<double> h_tracks_per_um, v_tracks_per_um;
+  PlacementGrid grid;
+  bool spacing_explicit = false;
+  const MacroConnectivity* connectivity = nullptr;
+  std::vector<FixedObstacle> fixed_obstacles;
+};
+
+struct DrcAwareResult
+{
+  Macros macros;
+  std::string strategy;
+  int array_count = 0;
+  double used_spacing_um = 0.0;
+  int row_aligned_count = 0;
+  std::vector<std::array<int32_t, 2>> coordinates_dbu;
+};
+
+struct InfeasiblePlacement : std::runtime_error
+{
+  using std::runtime_error::runtime_error;
+};
 
 inline bool isPeripheral(const CellMaster& master)
 {
   return master.get_pad() || master.get_pad_filler() || master.get_spacer() || master.get_corner();
+}
+
+inline bool isMovableStdcell(const Instance& cell, const CellMaster& master)
+{
+  return cell.is_utilization_cell() && !cell.is_delete_instance() && !cell.get_macro() && !cell.get_fixed() && !cell.get_cover() && !master.get_block()
+         && !isPeripheral(master);
 }
 
 inline bool outsideCore(const Instance& cell, const Core& core)
@@ -131,39 +284,25 @@ inline Point largestFreeSpan(const std::vector<Box>& blocked, int axis, double l
   return best;
 }
 
-struct InfeasiblePlacement : std::runtime_error
-{
-  using std::runtime_error::runtime_error;
-};
-
 inline double rounded(double value, double scale = 100)
 {
   return std::nearbyint(value * scale) / scale;
 }
 
-inline double snap(double value)
+inline double sizeKey(double value, const DrcAwareOptions& opts)
 {
-  return rounded(value, 1000);
-}
-
-inline double snapUp(double value)
-{
-  return std::ceil(value * 1000 - 1e-9) / 1000;
-}
-
-inline double snapDn(double value)
-{
-  return std::floor(value * 1000 + 1e-9) / 1000;
+  // All 32-bit integer DBU sizes are exactly representable in double.
+  return std::round(value * opts.grid.dbu_per_um);
 }
 
 inline double snapRowUp(double y, double yl, double row_h)
 {
-  return snap(yl + std::ceil((y - yl - 1e-9) / row_h) * row_h);
+  return yl + std::ceil((y - yl - 1e-9) / row_h) * row_h;
 }
 
 inline double snapRowDown(double y, double yl, double row_h)
 {
-  return snap(yl + std::floor((y - yl + 1e-9) / row_h) * row_h);
+  return yl + std::floor((y - yl + 1e-9) / row_h) * row_h;
 }
 
 inline double snapRowNear(double y, double yl, double lo, double hi, double row_h)
@@ -172,12 +311,7 @@ inline double snapRowNear(double y, double yl, double lo, double hi, double row_
   if (first > last) {
     return std::clamp(y, lo, std::max(lo, hi));
   }
-  return std::clamp(snap(yl + std::round((y - yl) / row_h) * row_h), first, last);
-}
-
-inline double snapSiteNear(double x, double xl, double lo, double hi, double site_w)
-{
-  return snapRowNear(x, xl, lo, hi, site_w);
+  return std::clamp(yl + std::round((y - yl) / row_h) * row_h, first, last);
 }
 
 inline PlacementOrientation orientPinToward(std::string_view local_pin_side, std::string_view desired_dir)
@@ -233,12 +367,20 @@ inline Point shapeScore(const Layout& layout)
   return {span * span / 4, layout.width * layout.height};
 }
 
+struct EscapeMetrics
+{
+  double weighted_obs = 0, worst_obs = 0, height = 0;
+
+  std::array<double, 3> rank() const { return {weighted_obs, worst_obs, height}; }
+};
+
 struct HierarchyGroup
 {
   std::string module;
   std::vector<Ids> memories;
   Ids indices;
   double area = 0;
+  double pins = 0.0;
   Box bounds{};
   Point center{};
   bool clustered = false;
@@ -254,27 +396,31 @@ struct PlacementPriors
   explicit operator bool() const { return !raw.empty(); }
 };
 
+std::string localPinSide(const CellMaster& master);
+AdaptiveHaloPlan deriveAdaptiveHaloAndSpacing(const Database& database, const Config& config);
+std::map<int32_t, PlanarRect> computeDynamicMacroHalos(const Database& database, const Config& config, const AdaptiveHaloPlan& plan);
+std::vector<MacroRoutingBlockage> computeSoleLayerBlockages(const Database& database, const Config& config);
+void populateMacroRoutingCapacities(const Database& database, const Config& config, const AdaptiveHaloPlan& plan, Macros& macros, DrcAwareOptions& opts);
+MacroConnectivity prepareMacroPlacement(const Database& database, Macros& macros, const Box& core, double& solve_seconds);
+
+DrcAwareResult placeDrcAwareCornerGroups(const Macros& macros, const DrcAwareOptions& opts);
+DrcAwareResult placeDrcAware(const Macros& macros, const DrcAwareOptions& opts);
+DrcAwareResult placeShelf(const Macros& macros, const DrcAwareOptions& opts);
+
 Box bounds(const Macros& macros, const Ids& ids);
 Point center(const Macros& macros, const Ids& ids);
-Groups hierarchyGroups(const Macros& macros);
 Groups buildMacroGroups(const Macros& macros, const MacroConnectivity* connectivity);
 Ids independentArray(const HierarchyGroup& group, const Macros& macros);
-std::vector<Layout> shelfLayouts(std::vector<Layout> blocks, double spacing);
-std::array<double, 3> escapeScore(const Layout& layout, const Macros& macros);
+EscapeMetrics escapeScore(const Layout& layout, const Macros& macros);
 std::vector<Layout> groupLayout(const HierarchyGroup& group, const Macros& macros, double width, double height, double spacing);
 bool checkGeometry(const Macros& macros, const Box& core, double spacing, const std::vector<Box>& keepouts = {});
-void orientCrossingGroups(Macros& macros, const Groups& groups, const Box& core);
+void validatePlacementInputs(const Macros& macros, const DrcAwareOptions& opts);
 void finishPlacement(DrcAwareResult& result, const DrcAwareOptions& opts);
-DrcAwareResult placeShelf(const Macros& macros, const DrcAwareOptions& opts);
 Coupling effectiveShared(const MacroConnectivity* connectivity, bool include_dataflow = true);
 double coupling(const Coupling& weights, const std::string& first, const std::string& second);
-Point groupTimingScore(const Ids& ids, const Macros& macros, const MacroConnectivity* connectivity);
 PlacementPriors extractPlacementPriors(const Macros& macros, const Groups& groups, const Box& core, const std::vector<std::pair<int, double>>& anchors = {});
-void optimizeIntraGroupSlots(Macros& macros, const Groups& groups, const MacroConnectivity* connectivity, const PlacementPriors& priors);
+void optimizeIntraGroupSlots(Macros& macros, const Groups& groups, const DrcAwareOptions& opts, const PlacementPriors& priors);
 void optimizeCornerGroupSlots(Macros& macros, const Groups& groups, Ids& assignment, const DrcAwareOptions& opts, const PlacementPriors& priors);
-
-using Rows = std::vector<Ids>;
-using Sides = std::array<Ids, 2>;
 
 struct Wall
 {
@@ -341,7 +487,6 @@ class ArrayPerimeter
   std::array<double, 3> gravity(const Ids& ids) const;
   Ids collect(const Ids& gids) const;
   int prefixDepth(int first, int second) const;
-  Ids cluster(const std::map<int, double>& widths) const;
   Ids chain(Ids ids) const;
   Rows orderArrayIntoRows(int group, int cols, bool split) const;
   double deepArrayRowGap(int count, double bank_height) const;

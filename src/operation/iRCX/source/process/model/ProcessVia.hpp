@@ -29,8 +29,6 @@
 
 namespace ircx {
 
-enum class ViaResistanceModel { kReferenceArea, kReferenceCut, kAreaTable };
-
 class ProcessVia
 {
  public:
@@ -58,8 +56,6 @@ class ProcessVia
   const ProcessTable1D& get_tmpr_coefficient2_by_area_table() const { return _tmpr_coefficient2_by_area_table; }
   std::vector<ProcessViaEtchTable>& get_etch_table_list() { return _etch_table_list; }
   const std::vector<ProcessViaEtchTable>& get_etch_table_list() const { return _etch_table_list; }
-  ViaResistanceModel get_resistance_model() const { return _resistance_model; }
-  void set_resistance_model(ViaResistanceModel model) { _resistance_model = model; }
   const std::string& get_from_layer_name() const { return _from_layer_name; }
   const std::string& get_to_layer_name() const { return _to_layer_name; }
   // setter
@@ -84,20 +80,9 @@ class ProcessVia
     if (!std::isfinite(area) || area <= 0.0) {
       return "invalid resistance cut area for via " + _layer_name;
     }
-    if (_resistance_model == ViaResistanceModel::kAreaTable) {
-      auto resistance = _resistance_by_area_table.query(area);
-      if (!resistance)
-        return "missing or out-of-range via resistance table: " + _layer_name;
-      return *resistance;
-    }
     if (_resistance > 0.0) {
       if (!std::isfinite(_area) || _area <= 0.0) {
         return "RPV requires a positive finite AREA for via " + _layer_name;
-      }
-      if (_resistance_model == ViaResistanceModel::kReferenceCut) {
-        if (std::abs(area - _area) > 1e-9 * std::max(area, _area))
-          return "via resistance is only defined at its reference cut area: " + _layer_name;
-        return _resistance;
       }
       // The scalar resistance describes a cut of the reference AREA.
       // The caller supplies the physical area after scaling and resistance etch.
@@ -159,7 +144,6 @@ class ProcessVia
     return table_effect_type == ProcessEffectType::kBoth || table_effect_type == query_effect_type;
   }
 
-  ViaResistanceModel _resistance_model = ViaResistanceModel::kReferenceArea;
   std::string _layer_name;
   std::vector<ProcessEvaluationIssue> _evaluation_issues;
   std::string _from_layer_name;

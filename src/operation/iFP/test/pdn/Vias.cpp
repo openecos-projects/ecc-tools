@@ -1227,6 +1227,91 @@ bool testConfiguredRailWidth(const std::string& directory)
   return passed;
 }
 
+bool testAdjacentCutSpacing(const std::string& directory)
+{
+  idb::IdbLefService* previous_lef = dmInst->get_idb_lef_service();
+  idb::IdbDefService* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  FPInterface::destroyInst();
+  initFixture(directory);
+  lef.get_layout()->get_units()->set_microns_dbu(1000);
+  def.get_design()->get_units()->set_microns_dbu(1000);
+  lef.get_layout()->get_die()->add_point(0, 0);
+  lef.get_layout()->get_die()->add_point(10000, 10000);
+  def.get_design()->set_design_name("adjacent_cut_spacing");
+  lef.get_layout()->set_manufacture_grid(5);
+  addIDBViaRule(lef, "MET1", "VIA1", "MET2");
+  idb::IdbLayerCut* cut = dynamic_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("VIA1"));
+  // The rule pitch (0.2) equals cut + plain spacing, so only ADJACENTCUTS can widen it.
+  addIDBViaRule(lef, "MET2", "VIA2", "MET3");
+  idb::IdbLayerCut* plain_cut = dynamic_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("VIA2"));
+  auto add_spacing_to = [](idb::IdbLayerCut* layer, int32_t spacing, bool same_net, int32_t adjacent_cuts, int32_t within) {
+    auto* rule = new idb::IdbLayerCutSpacing(spacing);
+    rule->set_has_same_net(same_net);
+    if (adjacent_cuts > 0) {
+      rule->set_adjacent_cuts(idb::IdbLayerCutSpacing::AdjacentCuts(adjacent_cuts, within));
+    }
+    layer->add_spacing(rule);
+  };
+  auto add_spacing
+      = [&](int32_t spacing, bool same_net, int32_t adjacent_cuts, int32_t within) { add_spacing_to(cut, spacing, same_net, adjacent_cuts, within); };
+  auto geometry_on = [&](idb::IdbLayerCut* layer, int32_t width, int32_t height) {
+    PGSegment segment;
+    segment.set_bottom_layer_name(layer->get_via_rule()->get_layer_bottom()->get_name());
+    segment.set_top_layer_name(layer->get_via_rule()->get_layer_top()->get_name());
+    segment.set_via_width(width);
+    segment.set_via_height(height);
+    return FPI.getIDBViaGeometry(layer, segment);
+  };
+  auto geometry_of = [&](int32_t width, int32_t height) { return geometry_on(cut, width, height); };
+  auto is_array = [](const PGViaGeometry& g, int32_t rows, int32_t cols, int32_t pitch) {
+    return g.cut_row_num == rows && g.cut_col_num == cols && g.cut_pitch_x == pitch && g.cut_pitch_y == pitch;
+  };
+
+  bool passed = true;
+  // A different-net spacing listed first must not widen a same-net array.
+  add_spacing(130, false, 0, 0);
+  add_spacing(110, true, 0, 0);
+  passed = check(is_array(geometry_of(1000, 1000), 5, 5, 200), "Same-net arrays use the SAMENET spacing, not the first rule") && passed;
+
+  // SPACING 0.13 ADJACENTCUTS 3 WITHIN 0.14
+  add_spacing(130, false, 3, 140);
+  passed = check(is_array(geometry_of(1000, 1000), 4, 4, 220), "A dense array widens to the ADJACENTCUTS spacing") && passed;
+  passed = check(is_array(geometry_of(1000, 400), 2, 4, 220), "A two-row array has cuts with three close neighbours") && passed;
+  passed = check(is_array(geometry_of(1000, 160), 1, 5, 200), "A single row keeps the plain pitch: two neighbours only") && passed;
+
+  // Plain SPACING listed before ADJACENTCUTS, as most tech LEFs order them.
+  add_spacing_to(plain_cut, 110, false, 0, 0);
+  add_spacing_to(plain_cut, 130, false, 3, 140);
+  passed = check(is_array(geometry_on(plain_cut, 1000, 1000), 4, 4, 220), "ADJACENTCUTS applies whatever the rule order") && passed;
+  passed = check(is_array(geometry_on(plain_cut, 1000, 160), 1, 5, 200), "The plain spacing still sets the single-row pitch") && passed;
+
+  // The generated via and its cached shapes must use the widened pitch.
+  PGSegment segment;
+  segment.set_bottom_layer_name("MET1");
+  segment.set_top_layer_name("MET2");
+  segment.set_via_width(1000);
+  segment.set_via_height(1000);
+  const std::vector<idb::IdbVia*> stack = FPI.getPGViaStack(segment);
+  passed = check(stack.size() == 1, "The dense array must still produce a via") && passed;
+  if (stack.size() == 1) {
+    auto* generate = stack.front()->get_instance()->get_master_generate();
+    passed = check(generate->get_cut_spcing_x() == 130 && generate->get_cut_spcing_y() == 130, "DEF CUTSPACING must be the ADJACENTCUTS spacing") && passed;
+    passed = check(generate->get_cut_rows() == 4 && generate->get_cut_cols() == 4, "DEF ROWCOL must match the widened array") && passed;
+  }
+  for (InstancePinShape& shape : FPI.getPGViaShapes(segment)) {
+    passed = check(shape.get_width() <= 1000 && shape.get_height() <= 1000, "Widened array shapes must stay inside the footprint") && passed;
+  }
+
+  FPInterface::destroyInst();
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
+
 bool testViaMinimumArea(const std::string& directory)
 {
   idb::IdbLefService* previous_lef = dmInst->get_idb_lef_service();
@@ -1623,6 +1708,7 @@ bool testPDNViaExport(const std::string& directory)
   bool passed = true;
   passed = testConfiguredRailWidth(directory) && passed;
   passed = testViaMinimumArea(directory) && passed;
+  passed = testAdjacentCutSpacing(directory) && passed;
   passed = testFollowpinViaObsClearance(directory) && passed;
   passed = testPrePdnDefRoundTripShadowPGNet(directory) && passed;
   return passed;

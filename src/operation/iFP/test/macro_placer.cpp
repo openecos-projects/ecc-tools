@@ -21,14 +21,12 @@
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "IdbHalo.h"
 #include "Logger.hpp"
 #include "MPPlacementUtil.hpp"
 #include "MacroPlacer.hpp"
 #include "Utility.hpp"
-#if __has_include("idm.h")
-#include "IdbHalo.h"
 #include "idm.h"
-#endif
 
 namespace ifp::mp {
 
@@ -92,6 +90,7 @@ struct PlacementFixture
       layer.set_name("MET" + std::to_string(idx));
       layer.set_order(idx);
       layer.set_pitch_x(200);
+      layer.set_pitch_y(200);
       layer.set_prefer_direction(idx % 2 ? Direction::kHorizontal : Direction::kVertical);
       database.get_routing_layer_name_to_idx_map()[layer.get_name()] = database.get_routing_layer_list().size() - 1;
     }
@@ -272,7 +271,6 @@ void testPreFixedPllWithHalo()
   for (int i = 0; i < 12; ++i) {
     addCell(database, "cluster" + std::to_string(i / 3) + ".mem.slice" + std::to_string(i % 3), "RAM");
   }
-#if __has_include("idm.h")
   idb::IdbLefService lef;
   idb::IdbDefService def(lef.get_layout());
   struct RestoreDesign
@@ -304,11 +302,11 @@ void testPreFixedPllWithHalo()
   halo->set_extend_right(20000);
   halo->set_extend_top(20000);
   FPI.wrapInstanceList();
-#endif
   const auto plan = deriveAdaptiveHaloAndSpacing(database, config);
   FPMP.placeMacros();
   FPMP.place();
-  auto to_um = [](const PlanarRect& r) { return Box{r.get_ll_x() / 1000., r.get_ll_y() / 1000., r.get_ur_x() / 1000., r.get_ur_y() / 1000.}; };
+  const double dbu = database.get_micron_dbu();
+  auto to_um = [dbu](const PlanarRect& r) { return Box{r.get_ll_x() / dbu, r.get_ll_y() / dbu, r.get_ur_x() / dbu, r.get_ur_y() / dbu}; };
   const FixedObstacle obstacle{"pll", {10, 1290, 210, 1490}, to_um(imported), true};
   const auto keepout = obstacleKeepout(obstacle, plan.spacing_um, plan.pin_halo_ref_um);
   Macros placed;
@@ -336,7 +334,6 @@ void testPreFixedPllWithHalo()
   for (const auto& row : database.get_row_list()) {
     check(!boxesOverlap(to_um(row), obstacle.halo_um), "Usable row crosses the PLL halo");
   }
-#if __has_include("idm.h")
   FPI.outputMacroPlacement();
   FPI.outputMacroHalo();
   check(fixed->is_fixed() && fixed->get_coordinate()->get_x() == 10000 && fixed->get_coordinate()->get_y() == 1290000
@@ -344,7 +341,6 @@ void testPreFixedPllWithHalo()
             && halo->get_extend_right() == 20000 && halo->get_extend_top() == 20000,
         "IDB roundtrip changed the fixed PLL or its halo");
   FPI.wrapInstanceList();
-#endif
   const auto before = database.get_instance_list();
   FPMP.placeMacros();
   for (size_t i = 0; i < before.size(); ++i) {

@@ -76,6 +76,7 @@ struct PGViaGeometry
   int32_t bottom_enclosure_y = 0;
   int32_t top_enclosure_x = 0;
   int32_t top_enclosure_y = 0;
+  // Centre-to-centre cut pitch the array was sized with.
   int32_t cut_pitch_x = 0;
   int32_t cut_pitch_y = 0;
 };

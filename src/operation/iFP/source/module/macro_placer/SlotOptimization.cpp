@@ -37,7 +37,7 @@ std::vector<Point> normalize(std::vector<Point> points, double vertical_threshol
   return points;
 }
 
-using Anchors = std::map<std::string, BoundaryAnchor>;
+using Anchors = std::map<AnchorKey, BoundaryAnchor>;
 
 void addAnchors(Anchors& anchors, const MacroConnectivity& connectivity, const std::string& name)
 {
@@ -47,9 +47,25 @@ void addAnchors(Anchors& anchors, const MacroConnectivity& connectivity, const s
   }
   for (auto& anchor : found->second) {
     if (!anchor.name.empty()) {
-      anchors.try_emplace(anchor.name, anchor);
+      anchors.try_emplace(anchor.key(), anchor);
     }
   }
+}
+
+double groupTimingDepth(const Ids& ids, const Macros& macros, const MacroConnectivity* connectivity)
+{
+  double depth = 0;
+  int count = 0;
+  if (connectivity) {
+    for (int idx : ids) {
+      auto entry = connectivity->macro_timing_depth.find(macros[idx].name);
+      if (entry != connectivity->macro_timing_depth.end()) {
+        depth += std::max(entry->second.in_depth, entry->second.out_depth);
+        ++count;
+      }
+    }
+  }
+  return depth / std::max(count, 1);
 }
 }  // namespace
 
@@ -87,25 +103,6 @@ double coupling(const Coupling& weights, const std::string& first, const std::st
 {
   auto found = weights.find(std::minmax(first, second));
   return found == weights.end() ? 0 : found->second;
-}
-
-Point groupTimingScore(const Ids& ids, const Macros& macros, const MacroConnectivity* connectivity)
-{
-  double depth = 0, cone = 0;
-  int count = 0;
-  if (connectivity) {
-    for (int idx : ids) {
-      auto entry = connectivity->macro_timing_depth.find(macros[idx].name);
-      if (entry == connectivity->macro_timing_depth.end()) {
-        continue;
-      }
-      auto& record = entry->second;
-      depth += std::max(record.in_depth, record.out_depth);
-      cone += record.comb_cone;
-      ++count;
-    }
-  }
-  return {depth / std::max(count, 1), cone};
 }
 
 PlacementPriors extractPlacementPriors(const Macros& macros, const Groups& groups, const Box& core, const std::vector<std::pair<int, double>>& anchors)
@@ -167,8 +164,9 @@ PlacementPriors extractPlacementPriors(const Macros& macros, const Groups& group
   return priors;
 }
 
-void optimizeIntraGroupSlots(Macros& macros, const Groups& groups, const MacroConnectivity* connectivity, const PlacementPriors& priors)
+void optimizeIntraGroupSlots(Macros& macros, const Groups& groups, const DrcAwareOptions& opts, const PlacementPriors& priors)
 {
+  const auto* connectivity = opts.connectivity;
   if (!connectivity) {
     return;
   }
@@ -193,11 +191,13 @@ void optimizeIntraGroupSlots(Macros& macros, const Groups& groups, const MacroCo
   std::vector<Ids> buckets;
   std::vector<double> relative(macros.size(), 0.5);
   for (auto& group : groups) {
-    std::map<std::tuple<double, double, std::string_view, PlacementOrientation>, size_t> types;
+    std::map<std::tuple<double, double, std::string_view, PlacementOrientation, int, double, double>, size_t> types;
     std::vector<Ids> members;
     for (int idx : group.indices) {
       const auto& item = macros[idx];
-      auto [entry, added] = types.emplace(std::tuple{snap(item.w), snap(item.h), item.pin_side, item.orient}, members.size());
+      auto [entry, added] = types.emplace(std::tuple{sizeKey(item.w, opts), sizeKey(item.h, opts), item.pin_side, item.orient, item.pin_count,
+                                                     rounded(item.over_h_tracks_per_um, 1000), rounded(item.over_v_tracks_per_um, 1000)},
+                                          members.size());
       if (added) {
         members.emplace_back();
       }
@@ -226,7 +226,7 @@ void optimizeIntraGroupSlots(Macros& macros, const Groups& groups, const MacroCo
         }
       } else {
         buckets.push_back(ids);
-        if (high - low > 1) {
+        if (high - low > kEps) {
           for (int idx : ids) {
             relative[idx] = (macros[idx].cy() - low) / (high - low);
           }
@@ -327,7 +327,7 @@ void optimizeCornerGroupSlots(Macros& macros, const Groups& groups, Ids& assignm
   }
   auto indices = sequence(groups.size());
   std::map<std::string, int> owner;
-  using Signature = std::vector<std::tuple<double, double, std::string_view>>;
+  using Signature = std::vector<std::tuple<double, double, std::string_view, int, double, double>>;
   std::map<Signature, Ids> signatures;
   std::vector<Anchors> anchors(groups.size());
   std::vector<Point> centers, normalized;
@@ -341,13 +341,14 @@ void optimizeCornerGroupSlots(Macros& macros, const Groups& groups, Ids& assignm
     for (int mid : ids) {
       const auto& item = macros[mid];
       owner[item.name] = idx;
-      signature.emplace_back(snap(item.w), snap(item.h), item.pin_side);
+      signature.emplace_back(sizeKey(item.w, opts), sizeKey(item.h, opts), item.pin_side, item.pin_count, rounded(item.over_h_tracks_per_um, 1000),
+                             rounded(item.over_v_tracks_per_um, 1000));
     }
     signatures[signature].push_back(idx);
     boxes.push_back(bounds(macros, ids));
     centers.push_back(center(macros, ids));
-    normalized.emplace_back((centers.back().first - xl) / std::max(1., xh - xl), (centers.back().second - yl) / std::max(1., yh - yl));
-    depths.push_back(groupTimingScore(ids, macros, opts.connectivity).first);
+    normalized.emplace_back((centers.back().first - xl) / std::max(kEps, xh - xl), (centers.back().second - yl) / std::max(kEps, yh - yl));
+    depths.push_back(groupTimingDepth(ids, macros, opts.connectivity));
     int corner = assignment[idx];
     exits[corner] = corner < 2 ? std::max(exits[corner], boxes.back()[3]) : std::min(exits[corner], boxes.back()[1]);
   }

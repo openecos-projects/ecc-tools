@@ -23,12 +23,17 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 namespace irt {
+
+// Default Jacobi equilibrium iterations when FastEgrRefreshConfig::num_iters is unset.
+constexpr int32_t kFastEgrDefaultSoftLIters = 3;
+constexpr int32_t kFastEgrDefaultSoftZIters = 5;
 
 constexpr int8_t kFastEgrDirHFirst = 0;
 constexpr int8_t kFastEgrDirVFirst = 1;
@@ -55,53 +60,21 @@ struct FastEgrInitConfig
   bool skip_bottom_layer = false;
   int32_t num_threads = 0;
   bool build_netlist_from_idb = true;
-  bool exact_track_clearance = false;
+  float local_route_span_tracks = 15.0f;
 };
 
 struct FastEgrRefreshConfig
 {
-  int32_t num_iters = 3;
-  float eta = 0.5f;
-  float tau = 0.25f;
-  float w_ovfl = 10.0f;
-  float w_util = 1.0f;
-  float w_macro = 100.0f;
-  float hysteresis_delta = 0.1f;
-  float steiner_match_max_dist_bins = 1.5f;
-  float moved_ratio_reset_threshold = 0.50f;
-  float cell_move_bin_threshold = 3.0f;
+  std::optional<int32_t> num_iters;  // Unset: kFastEgrDefaultSoftZIters if enable_soft_z else kFastEgrDefaultSoftLIters.
+  bool enable_soft_z = false;
   bool reset_history = false;
-  float mov_pin_weight = 1.0f;
-  float mov_bottom_pin_coeff = 1.25f;
-  float mov_orth_pin_coeff = 0.10f;
-  bool include_mov_usage_in_solver = true;
-  float via_weight = 0.25f;
-  bool enable_macro_inbox_z = true;
+  bool update_history = true;
   bool return_topology = false;
   bool return_soft_l_prob = true;
   bool return_hard_l_dir = true;
-  bool return_net_overflow = false;
-  bool net_overflow_interior_only = false;
-  int32_t net_overflow_min_span_bins = 0;
-  int32_t flute_accuracy = 3;
-  bool update_history = true;
-  bool enable_macro_outbox_u = false;
-  int32_t max_outbox_detour_bins = 32;
-  float outbox_detour_len_penalty = 0.05f;
   bool compute_inflation_map = false;
-  int32_t inflation_congestion_mode = 0;  // 0: max H/V, 1: max H/V with effective capacity, 2: union.
-  float eff_cap_floor_ratio = 0.25f;
-  bool mask_macro_blocked_overflow = true;
-  int32_t outbox_u_max_channels = 6;  // Macro-free channels per scan direction.
-  float outbox_u_tau = 2.0f;
-  int32_t outbox_u_trunk_spread = 0;  // Lateral rows/cols for spreading congested Outbox-U leg 1/3.
-  float pin_via_bottom_coeff = 0.0f;
-  float pin_via_orth_coeff = 0.0f;
-  bool solver_use_eff_cap = false;
-  bool exempt_endpoint_macro_block = false;
-  bool enable_congestion_z = false;
-  int32_t congestion_z_max_channels = 6;
-  float congestion_z_tau = 2.0f;
+
+  int32_t resolvedNumIters() const { return num_iters.value_or(enable_soft_z ? kFastEgrDefaultSoftZIters : kFastEgrDefaultSoftLIters); }
 };
 
 struct FastEgrExternalSteinerInput
@@ -116,6 +89,7 @@ struct FastEgrExternalSteinerInput
   int32_t num_real_pins = 0;
   const int32_t* ignored_net_ids = nullptr;
   int32_t num_ignored_nets = 0;
+  const uint8_t* pin_movable = nullptr;  // One flag per real pin, all movable by default.
 };
 
 struct FastEgrExternalPinNetlistInput
@@ -138,6 +112,8 @@ struct FastEgrStaticLayerSpec
   double pitch = 0.0;
   double spacing = 0.0;
   double min_width = 0.0;
+  double track_origin = 0.0;
+  bool has_track_origin = false;
 };
 
 struct FastEgrStaticObsRect
@@ -148,6 +124,18 @@ struct FastEgrStaticObsRect
   double xh = 0.0;
   double yh = 0.0;
   bool is_hard_macro = false;
+  bool is_pg = false;  // Cell rail in master geometry, SPECIALNETS metal in fixed geometry.
+};
+
+// Accessible preferred directions on active layers. Zero means below the active stack.
+constexpr uint8_t kFastEgrAccessH = 1;
+constexpr uint8_t kFastEgrAccessV = 2;
+
+struct FastEgrMaster
+{
+  std::vector<FastEgrStaticObsRect> metal;  // Oriented PIN, OBS and via rectangles relative to the node.
+  std::vector<uint8_t> pin_access;          // Non-PG terminals for the external pin average.
+  int32_t instances = 0;                    // Multiplicity when node_master is omitted.
 };
 
 // Pins are grouped by net. node=-1 denotes an absolute pin, otherwise x/y are offsets.
@@ -160,6 +148,9 @@ struct FastEgrNetlist
   std::vector<int32_t> pin_node;
   std::vector<int32_t> offsets{0};
   std::vector<uint8_t> node_movable;  // Empty for an all-movable synthetic netlist.
+  std::vector<FastEgrMaster> masters;
+  std::vector<int32_t> node_master;  // -1 for nodes without a movable footprint.
+  std::vector<uint8_t> pin_access;   // One access mask per routed pin, independent of metal.
 };
 
 struct FastEgrResult
@@ -176,22 +167,20 @@ struct FastEgrResult
   std::vector<float> via_demand_v;
   std::vector<float> overflow_h;
   std::vector<float> overflow_v;
+  // L probability and hard direction describe the scalar alternative even with soft Z enabled.
   std::vector<float> soft_l_prob;
   std::vector<float> inflation_overflow;
-  std::vector<float> net_overflow_h;
-  std::vector<float> net_overflow_v;
   double est_shorts = 0.0;
   double gr_wirelength = 0.0;
   double gr_num_vias = 0.0;
-  int32_t outbox_detour_edge_count = 0;
-  int32_t congestion_z_edge_count = 0;
+  int32_t soft_z_edge_count = 0;
   float inflation_ovfl_max = 0.0f;
   float inflation_ovfl_mean = 0.0f;
   float inflation_ovfl_bin_ratio = 0.0f;
   std::vector<uint8_t> macro_block_h;
   std::vector<uint8_t> macro_block_v;
   std::vector<int8_t> hard_l_dir;
-  std::vector<int32_t> z_edge_indices;
+  std::vector<int32_t> z_edge_indices;  // Only edges whose highest-weight pattern is a Z.
   std::vector<int32_t> z_seg_edge_idx;
   std::vector<int32_t> edge_from;
   std::vector<int32_t> edge_to;
@@ -218,6 +207,7 @@ struct FastEgrResult
   double topo_ms = 0.0;
   double solver_ms = 0.0;
   double output_ms = 0.0;
+  double expected_bends = 0.0;
 };
 
 using FastEgrOptions = std::map<std::string, std::any>;
@@ -324,55 +314,26 @@ inline FastEgrInitConfig fastEgrInitOptions(const FastEgrOptions& options)
   readOption(options, "nx", config.grid_spec.nx);
   readOption(options, "ny", config.grid_spec.ny);
   readOption(options, "track_gcell_pitch_num", config.grid_spec.track_gcell_pitch_num);
-  readOption(options, "exact_track_clearance", config.exact_track_clearance);
+  readOption(options, "local_route_span_tracks", config.local_route_span_tracks);
   return config;
 }
 
 inline FastEgrRefreshConfig fastEgrRefreshOptions(const FastEgrOptions& options)
 {
   FastEgrRefreshConfig config;
-  readOption(options, "num_iters", config.num_iters);
-  readOption(options, "eta", config.eta);
-  readOption(options, "tau", config.tau);
-  readOption(options, "w_ovfl", config.w_ovfl);
-  readOption(options, "w_util", config.w_util);
-  readOption(options, "w_macro", config.w_macro);
-  readOption(options, "hysteresis_delta", config.hysteresis_delta);
-  readOption(options, "steiner_match_max_dist_bins", config.steiner_match_max_dist_bins);
-  readOption(options, "moved_ratio_reset_threshold", config.moved_ratio_reset_threshold);
-  readOption(options, "cell_move_bin_threshold", config.cell_move_bin_threshold);
+  if (options.find("num_iters") != options.end()) {
+    int32_t iters = 0;
+    readOption(options, "num_iters", iters);
+    config.num_iters = iters;
+  }
+  readOption(options, "enable_congestion_z", config.enable_soft_z);
+  readOption(options, "enable_soft_z", config.enable_soft_z);
   readOption(options, "reset_history", config.reset_history);
-  readOption(options, "mov_pin_weight", config.mov_pin_weight);
-  readOption(options, "mov_bottom_pin_coeff", config.mov_bottom_pin_coeff);
-  readOption(options, "mov_orth_pin_coeff", config.mov_orth_pin_coeff);
-  readOption(options, "include_mov_usage_in_solver", config.include_mov_usage_in_solver);
-  readOption(options, "via_weight", config.via_weight);
-  readOption(options, "enable_macro_inbox_z", config.enable_macro_inbox_z);
+  readOption(options, "update_history", config.update_history);
   readOption(options, "return_topology", config.return_topology);
   readOption(options, "return_soft_l_prob", config.return_soft_l_prob);
   readOption(options, "return_hard_l_dir", config.return_hard_l_dir);
-  readOption(options, "return_net_overflow", config.return_net_overflow);
-  readOption(options, "net_overflow_interior_only", config.net_overflow_interior_only);
-  readOption(options, "net_overflow_min_span_bins", config.net_overflow_min_span_bins);
-  readOption(options, "update_history", config.update_history);
-  readOption(options, "enable_macro_outbox_u", config.enable_macro_outbox_u);
-  readOption(options, "max_outbox_detour_bins", config.max_outbox_detour_bins);
-  readOption(options, "outbox_detour_len_penalty", config.outbox_detour_len_penalty);
-  readOption(options, "outbox_u_max_channels", config.outbox_u_max_channels);
-  readOption(options, "outbox_u_tau", config.outbox_u_tau);
-  readOption(options, "outbox_u_trunk_spread", config.outbox_u_trunk_spread);
-  readOption(options, "pin_via_bottom_coeff", config.pin_via_bottom_coeff);
-  readOption(options, "pin_via_orth_coeff", config.pin_via_orth_coeff);
-  readOption(options, "solver_use_eff_cap", config.solver_use_eff_cap);
-  readOption(options, "exempt_endpoint_macro_block", config.exempt_endpoint_macro_block);
-  readOption(options, "enable_congestion_z", config.enable_congestion_z);
-  readOption(options, "congestion_z_max_channels", config.congestion_z_max_channels);
-  readOption(options, "congestion_z_tau", config.congestion_z_tau);
   readOption(options, "compute_inflation_map", config.compute_inflation_map);
-  readOption(options, "inflation_congestion_mode", config.inflation_congestion_mode);
-  readOption(options, "eff_cap_floor_ratio", config.eff_cap_floor_ratio);
-  readOption(options, "mask_macro_blocked_overflow", config.mask_macro_blocked_overflow);
-  readOption(options, "flute_accuracy", config.flute_accuracy);
   return config;
 }
 
@@ -480,12 +441,18 @@ class FastEgrGrid
   bool _uniform = true;
 };
 
+struct FastEgrLayerSupply
+{
+  FastEgrStaticLayerSpec spec;
+  std::vector<float> raw_cap;
+  std::vector<float> fix_usage;
+};
+
 struct FastEgrSupply : FastEgrResult
 {
   double bottom_layer_pitch = 0.0;
   bool bottom_layer_horizontal = false;
-  std::vector<float> bottom_layer_raw_cap;
-  std::vector<float> bottom_avail_ratio;
+  std::vector<FastEgrLayerSupply> layers;
 };
 
 struct FastEgrSupplyBuilder
@@ -493,7 +460,7 @@ struct FastEgrSupplyBuilder
   static void readIdb(FastEgrInitConfig& config, std::vector<FastEgrStaticLayerSpec>& layers, std::vector<FastEgrStaticObsRect>& rects,
                       FastEgrNetlist& netlist);
   static FastEgrSupply buildFromSynthetic(const FastEgrGrid& grid, const std::vector<FastEgrStaticLayerSpec>& layers,
-                                          const std::vector<FastEgrStaticObsRect>& obstacles, int32_t num_threads = 1, bool exact_track_clearance = false);
+                                          const std::vector<FastEgrStaticObsRect>& obstacles, int32_t num_threads = 1);
 };
 
 struct FastEgrFluteManager
@@ -581,8 +548,10 @@ class FastEgrSession
   FastEgrSession(FastEgrGrid grid, int32_t num_threads);
 
   // refresh pipeline helpers
-  void validateRefreshConfig(const FastEgrRefreshConfig& config) const;
   void reduceScratch(std::vector<float>& horiz, std::vector<float>& vert);
+  void reduceScratchInParallel(std::vector<float>& horiz, std::vector<float>& vert);
+  int32_t partitionStart(int32_t part, int32_t size) const { return static_cast<int32_t>(int64_t(size) * part / _threads); }
+  void computeFootprintUsage(RefreshContext& ctx);
   void computeMovablePinUsage(RefreshContext& ctx);
   void buildNetEdgesAndStraights(RefreshContext& ctx);
   void solveEquilibrium(RefreshContext& ctx);
@@ -605,9 +574,27 @@ class FastEgrSession
   FastEgrNetlist _nets;
   double _bottom_layer_pitch = 0.0;
   bool _bottom_layer_horizontal = false;
-  std::vector<float> _bottom_layer_raw_cap;
-  std::vector<float> _bottom_avail_ratio;
-  FastEgrResult _supply;
+  struct Footprint
+  {
+    double metal_area = 0.0;
+    double interruption_area = 0.0;
+    double xl = 0.0, yl = 0.0, xh = 0.0, yh = 0.0;
+  };
+  struct FootprintLayer
+  {
+    int32_t layer = 0;
+    std::vector<Footprint> masters;
+    Footprint average;
+  };
+  void buildFootprints(const std::vector<FastEgrStaticObsRect>& obstacles);
+  std::vector<FootprintLayer> _footprints;
+  double _span_tracks = 0.0;
+  double _span_h = 0.0;
+  double _span_v = 0.0;
+  float _access_below = 0.0f;
+  float _access_h_only = 0.0f;
+  float _access_v_only = 0.0f;
+  FastEgrSupply _supply;
   std::vector<int32_t> _macro_h;
   std::vector<int32_t> _macro_v;
   std::vector<int32_t> _prev_net_edge_offsets;
