@@ -14,7 +14,7 @@ ProcessPosition position(const syntax::Position& source)
 void collectValues(const syntax::Node& node, Field& field)
 {
   if (node.kind == syntax::NodeKind::kNumber) {
-    field.values.push_back({node.number, {}, position(node.range.begin)});
+    field.values.push_back({node.number, position(node.range.begin)});
   } else if (node.kind == syntax::NodeKind::kList) {
     for (const auto& child : node.children)
       collectValues(child, field);

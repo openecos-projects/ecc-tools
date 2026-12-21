@@ -888,7 +888,10 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       RCXLOG.error(Loc::current(), "report_geometry must be a boolean");
     config.report_geometry = config_json["report_geometry"].get<bool>();
   }
-  config.mapping_file_path = RCXUTIL.getAbsolutePath(config_directory_path, string_field(config_json, "mapping_file"));
+  const auto raw_mapping_path = string_field(config_json, "mapping_file");
+  if (raw_mapping_path.empty())
+    RCXLOG.error(Loc::current(), "mapping_file must not be empty");
+  config.mapping_file_path = RCXUTIL.getAbsolutePath(config_directory_path, raw_mapping_path);
 
   // Build corner configuration before replacing the previous list.
   std::vector<Corner> corners;

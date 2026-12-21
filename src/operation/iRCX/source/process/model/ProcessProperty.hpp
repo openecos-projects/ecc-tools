@@ -16,11 +16,10 @@ struct ProcessPosition
 struct ProcessQuantity
 {
   double value = 0;
-  std::string suffix;
   ProcessPosition position;
 };
 
-// Owning source properties, before unit conversion or model selection.
+// Owning ITF source properties retained before model selection.
 // Children keep declaration order, including repeated coefficient blocks.
 struct ProcessProperty
 {

@@ -4,6 +4,7 @@
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 //
 // iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
 // You may obtain a copy of Mulan PSL v2 at:
 // http://license.coscl.org.cn/MulanPSL2
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND.
@@ -30,8 +31,8 @@ std::vector<Test> processInputTests()
       {"cache distinguishes files and shares canonical paths",
        [] {
          ResistanceFixture fixture;
-         fixture.writeProcess("a", "metal metal1 {Thickness .1 Resistance .12}");
-         fixture.writeProcess("b", "metal metal1 {Thickness .1 Resistance .24}");
+         fixture.writeProcess("a", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
+         fixture.writeProcess("b", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.24}");
          fixture.loadConfiguration(R"([{"name":"A","process_file":"a","captab_file":"zero.captab"},
            {"name":"B","process_file":"b","captab_file":"zero.captab"},
            {"name":"C","process_file":"./a","captab_file":"zero.captab"}])");
@@ -44,7 +45,7 @@ std::vector<Test> processInputTests()
       {"extensionless process_file works and missing or legacy itf_file inputs fail",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}", "process");
+         fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}", "process");
          for (const auto& corner : {R"([{"name":"A","captab_file":"zero.captab"}])",
                                    R"([{"name":"A","itf_file":"process","captab_file":"zero.captab"}])",
                                    R"([{"name":"A","process_file":"missing","captab_file":"zero.captab"}])"}) {
@@ -63,7 +64,7 @@ std::vector<Test> processInputTests()
          for (bool via : {false, true}) {
            ResistanceFixture fixture;
            fixture.defer_geometry = true;
-           fixture.loadInput("metal unused {Thickness .1 Resistance .12}");
+           fixture.loadInput("CONDUCTOR unused {THICKNESS=.1 RPSQ=.12}");
            fixture.addGeometry(via);
            fixture.expectInvalidGeometry();
          }
@@ -74,7 +75,7 @@ std::vector<Test> processInputTests()
            ResistanceFixture fixture;
            bool failed = false;
            try {
-             fixture.loadInput(std::string("metal metal1 {Thickness .1 Resistance .12} via via1 {Area .01 Resistance 4 LOWERLAYER metal1 UPPERLAYER ") + upper
+             fixture.loadInput(std::string("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12} VIA via1 {AREA=.01 RPV=4 FROM=metal1 TO=") + upper
                                + "}");
            } catch (const std::exception&) {
              failed = true;
@@ -99,8 +100,8 @@ std::vector<Test> processInputTests()
       {"via connections may name process conductors",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12} metal metal2 {Thickness .1 Resistance .12} "
-                           "via via1 {Area .01 Resistance 4 LOWERLAYER metal1 UPPERLAYER metal2}");
+         fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12} CONDUCTOR metal2 {THICKNESS=.1 RPSQ=.12} "
+                           "VIA via1 {AREA=.01 RPV=4 FROM=metal1 TO=metal2}");
          fixture.addGeometry(true, 100, 100);
          fixture.extractAndExpect(4);
        }},
@@ -109,14 +110,14 @@ std::vector<Test> processInputTests()
          ResistanceFixture fixture;
          fixture.addRoutingLayer("M1");
          fixture.addRoutingLayer("M2");
-         fixture.loadInput("via via1 {Area .01 Resistance 4 LOWERLAYER metal1 UPPERLAYER metal2}");
+         fixture.loadInput("VIA via1 {AREA=.01 RPV=4 FROM=metal1 TO=metal2}");
          fixture.addGeometry(true, 100, 100);
          fixture.extractAndExpect(4);
        }},
       {"multiple temperatures share immutable technology",
        [] {
          ResistanceFixture fixture;
-         fixture.writeProcess("process.data", "metal metal1 {Thickness .1 Resistance .12}");
+         fixture.writeProcess("process.data", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":[25,125]},
                                        {"name":"B","process_file":"process.data","captab_file":"zero.captab"}])");
          const auto& corners = RCXDM.getDatabase().get_corner_data_list();
@@ -128,19 +129,19 @@ std::vector<Test> processInputTests()
       {"failed load preserves state and corrected input retries",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}");
+         fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          const auto original = RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology();
          const auto original_layers = RCXDM.getDatabase().get_layer_table().get_design_idx_to_name_map();
          bool failed = false;
          try {
-           fixture.loadInput("metal metal1 {Thickness .1 Resistance broken}");
+           fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=broken}");
          } catch (const std::exception&) {
            failed = true;
          }
          if (!failed || RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology() != original
              || RCXDM.getDatabase().get_layer_table().get_design_idx_to_name_map() != original_layers)
            throw std::runtime_error("failed load changed published state");
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .24}");
+         fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.24}");
          expectNear(RCXDM.getDatabase().get_corner_data_list()[0].get_process_conductor_list()[0].get_sheet_resistance(), .24);
          if (RCXDM.getDatabase().get_layout_data().get_regular_net_num() != 2)
            throw std::runtime_error("retry duplicated design data");
@@ -148,7 +149,7 @@ std::vector<Test> processInputTests()
       {"malformed configuration uses the common logger and preserves state",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}");
+         fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          const auto model = RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology();
          for (const auto& corners :
               {std::string("["), std::string("null"), std::string("[7]"),
@@ -170,7 +171,7 @@ std::vector<Test> processInputTests()
       {"temperature requires an array container",
        [] {
          ResistanceFixture fixture;
-         fixture.writeProcess("process.data", "metal metal1 {Thickness .1 Resistance .12}");
+         fixture.writeProcess("process.data", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          bool failed = false;
          try {
            fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":25}])");
@@ -180,7 +181,6 @@ std::vector<Test> processInputTests()
          if (!failed)
            throw std::runtime_error("invalid configuration container accepted");
        }},
-
       {"ITF through neutral path",
        [] {
          ResistanceFixture fixture;
@@ -188,40 +188,92 @@ std::vector<Test> processInputTests()
          fixture.addGeometry();
          fixture.extractAndExpect(0.75);
        }},
-      {"Tech content with ITF extension",
+      {"legacy non-ITF syntax is rejected even with ITF extension",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("# CONDUCTOR and = in this comment are not syntax\nmetal metal1 { Thickness .1 Resistance .12 }", "wrong.itf");
-         fixture.addGeometry();
-         fixture.extractAndExpect(0.6);
+         bool failed = false;
+         try {
+           fixture.loadInput("metal metal1 { Thickness .1 Resistance .12 }", "legacy.itf");
+         } catch (const std::exception&) {
+           failed = true;
+         }
+         if (!failed)
+           throw std::runtime_error("legacy non-ITF process file was accepted");
        }},
-      {"Tech temperature coefficient through process_file",
+      {"ITF temperature coefficient through process_file",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 { Thickness .1 Resistance .12 Tnom 25 Coeff_RT1 .003 }", "process", 125);
+         fixture.loadInput("CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 T0=25 CRT1=.003 }", "process", 125);
          fixture.addGeometry();
          fixture.extractAndExpect(0.78);
        }},
-      {"Tech single-axis resistance etch",
+      {"ITF single-axis resistance etch",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput(R"(metal metal1 { Thickness .1 Resistance .12
-           ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY { WIDTHS {.2} VALUES {{.02}} } })");
+         fixture.loadInput(R"(CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12
+           ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY { WIDTHS {.2} VALUES {.02} } })");
          fixture.addGeometry();
          fixture.extractAndExpect(0.75);
        }},
-      {"Tech resistance scalar fallback retained",
+      {"ITF width-spacing sheet resistance table",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput(R"(metal metal1 { Thickness .1 Resistance 99
-           RPSQ_VS_WIDTH_AND_SPACING { WIDTHS {.1 .3} VALUES {{.08} {.16}} } })");
+         fixture.loadInput(R"(CONDUCTOR metal1 { THICKNESS=.1
+           RPSQ_VS_WIDTH_AND_SPACING { WIDTHS {.1 .3} VALUES {.08 .16} } })");
          fixture.addGeometry();
-         fixture.extractAndExpect(495);
+         fixture.extractAndExpect(0.6);
        }},
-      {"Tech reference cut",
+      {"empty, missing, and non-string mapping_file are rejected cleanly",
        [] {
          ResistanceFixture fixture;
-         fixture.loadInput("via via1 { Area .01 Resistance 4 }");
+         fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
+         TemporaryDirectory temp("ircx-invalid-map");
+         {
+           std::ofstream itf(temp.path() / "process.itf");
+           itf << "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}\n";
+           std::ofstream cap(temp.path() / "zero.captab");
+           cap << "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n";
+         }
+         for (const auto& [name, payload] : std::vector<std::pair<std::string, std::string>>{
+                  {"empty_map.json",
+                   R"({"thread_num":1,"output":"out","mapping_file":"","corners":[{"name":"A","process_file":"process.itf","captab_file":"zero.captab"}]})"},
+                  {"missing_map.json",
+                   R"({"thread_num":1,"output":"out","corners":[{"name":"A","process_file":"process.itf","captab_file":"zero.captab"}]})"},
+                  {"non_string_map.json",
+                   R"({"thread_num":1,"output":"out","mapping_file":123,"corners":[{"name":"A","process_file":"process.itf","captab_file":"zero.captab"}]})"},
+              }) {
+           {
+             std::ofstream cfg(temp.path() / name);
+             cfg << payload;
+           }
+           bool failed = false;
+           try {
+             RCXI.initRCX(std::map<std::string, std::any>{{"-config", (temp.path() / name).string()}});
+           } catch (const std::runtime_error& error) {
+             failed = std::string(error.what()).find("mapping_file") != std::string::npos;
+           }
+           if (!failed)
+             throw std::runtime_error("invalid mapping_file config was accepted: " + name);
+         }
+       }},
+      {"deferred via model fails cleanly during extraction",
+       [] {
+         ResistanceFixture fixture;
+         fixture.loadInput("VIA via1 { RPV_VS_NUM {{1 4} {2 2}} }");
+         fixture.addGeometry(true, 100, 100);
+         bool failed = false;
+         try {
+           fixture.extractAndExpect(0.0);
+         } catch (const std::runtime_error& error) {
+           failed = std::string(error.what()).find("RPV_VS_NUM") != std::string::npos;
+         }
+         if (!failed)
+           throw std::runtime_error("deferred via model did not fail during extraction");
+       }},
+      {"ITF reference cut via",
+       [] {
+         ResistanceFixture fixture;
+         fixture.loadInput("VIA via1 { AREA=.01 RPV=4 }");
          fixture.addGeometry(true, 100, 100);
          fixture.extractAndExpect(4.0);
        }},
