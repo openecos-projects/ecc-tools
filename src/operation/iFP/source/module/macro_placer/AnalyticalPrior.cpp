@@ -17,27 +17,43 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/IterativeLinearSolvers>
 #include <Eigen/SparseCholesky>
+#include <chrono>
 #include <numeric>
 #include <random>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "Logger.hpp"
 #include "MPPlacementUtil.hpp"
 
 namespace ifp::mp {
 namespace {
 
+struct AnalyticalPriorOptions
+{
+  int max_fanout = 100;
+  int target_coarse_nodes = 1200;
+  double spread_alpha = 0.15;
+  int n_orth_bins = 8;
+  bool align_d2_to_io = true;
+};
+
 struct NetlistIndex
 {
+  using NameIndex = std::unordered_map<std::string_view, int>;
   const std::vector<Instance>& cells;
+  const std::vector<IOPin>& ports;
   const double dbu;
   std::vector<const CellMaster*> masters;
-  std::unordered_map<std::string_view, int> indices;
-  std::unordered_map<std::string_view, const IOPin*> ports;
+  std::vector<size_t> offsets;
+  Ids endpoints;
 
-  explicit NetlistIndex(const Database& database) : cells(database.get_instance_list()), dbu(database.get_micron_dbu()), masters(cells.size())
+  NetlistIndex(const Database& database, int max_fanout)
+      : cells(database.get_instance_list()), ports(database.get_io_pin_list()), dbu(database.get_micron_dbu()), masters(cells.size())
   {
+    NameIndex indices, port_indices;
     indices.reserve(cells.size());
     for (size_t idx = 0; idx < cells.size(); ++idx) {
       const auto& cell = cells[idx];
@@ -50,46 +66,59 @@ struct NetlistIndex
         indices.emplace(cell.get_name(), idx);
       }
     }
-    for (const auto& port : database.get_io_pin_list()) {
-      ports.emplace(port.get_name(), &port);
+    for (size_t idx = 0; idx < ports.size(); ++idx) {
+      port_indices.emplace(ports[idx].get_name(), idx);
+    }
+    // Keep one index per signal pin in net order, releasing the name maps before solving.
+    offsets.reserve(database.get_net_list().size() + 1);
+    offsets.push_back(0);
+    for (const auto& net : database.get_net_list()) {
+      if (!resolveSignalNet(net, max_fanout, indices, port_indices)) {
+        endpoints.resize(offsets.back());
+      }
+      offsets.push_back(endpoints.size());
     }
   }
 
-  bool signalNet(const Net& net, int max_fanout) const
+  std::span<const int> signalPins(size_t net_id) const
+  {
+    return std::span<const int>(endpoints).subspan(offsets[net_id], offsets[net_id + 1] - offsets[net_id]);
+  }
+
+  bool resolveSignalNet(const Net& net, int max_fanout, const NameIndex& indices, const NameIndex& port_indices)
   {
     if (net.get_clock() || net.get_pdn() || net.get_ground() || net.get_power() || static_cast<int>(net.get_net_pin_list().size()) > max_fanout) {
       return false;
     }
     for (const auto& pin : net.get_net_pin_list()) {
       const auto& name = pin.get_pin_name();
-      if (pin.get_is_clock() || name == "CK" || name == "CLK" || name == "CP" || name == "VDD" || name == "VSS" || name == "GND") {
+      if (pin.get_is_clock() || pin.get_is_pdn()) {
         return false;
       }
+      int endpoint = -1;
       if (pin.get_io()) {
-        auto port = ports.find(name);
-        if (port != ports.end() && port->second->get_special_net()) {
+        auto port = port_indices.find(name);
+        if (port != port_indices.end()) {
+          const auto& io = ports[port->second];
+          if (io.get_special_net()) {
+            return false;
+          }
+          if (io.get_placed() || io.get_fixed()) {
+            endpoint = port->second;
+          }
+        }
+      } else if (auto cell = indices.find(pin.get_instance_name()); cell != indices.end()) {
+        if (masters[cell->second]->get_pg_pin_types().contains(name)) {
           return false;
         }
-      } else {
-        auto cell = indices.find(pin.get_instance_name());
-        if (cell != indices.end() && masters[cell->second]->get_pg_pin_types().contains(name)) {
-          return false;
-        }
+        endpoint = cell->second;
       }
+      endpoints.push_back(endpoint);
     }
     return true;
   }
 
   bool fixedSignalPad(int idx) const { return masters[idx]->get_pad() && masters[idx]->get_signal_pin_count() > 0 && cells[idx].get_fixed(); }
-
-  const IOPin* placedPort(const NetPin& pin) const
-  {
-    auto port = ports.find(pin.get_pin_name());
-    if (port == ports.end() || !(port->second->get_placed() || port->second->get_fixed()) || port->second->get_special_net()) {
-      return nullptr;
-    }
-    return port->second;
-  }
 };
 
 using Sparse = Eigen::SparseMatrix<double>;
@@ -106,15 +135,14 @@ struct Graph
   Dense anchors;
 };
 
-Graph buildGraph(const Database& database, int max_fanout)
+Graph buildGraph(const Database& database, const NetlistIndex& index)
 {
-  NetlistIndex index(database);
   Graph graph;
   Ids nodes(index.cells.size(), -1);
   for (size_t idx = 0; idx < index.cells.size(); ++idx) {
     const auto& cell = index.cells[idx];
     const auto* master = index.masters[idx];
-    if (!master || isPeripheral(*master) || (!cell.get_macro() && (cell.get_fixed() || cell.get_cover()))
+    if (!master || isPeripheral(*master) || (!cell.get_macro() && !isMovableStdcell(cell, *master))
         || (cell.get_macro() && outsideCore(cell, database.get_core()))) {
       continue;
     }
@@ -124,7 +152,7 @@ Graph buildGraph(const Database& database, int max_fanout)
       graph.names.push_back(cell.get_name());
     }
     double area = (master->get_width() / index.dbu) * (master->get_height() / index.dbu);
-    graph.areas.push_back(std::max(cell.get_macro() ? 1.0 : 0.5, area));
+    graph.areas.push_back(area > 0 ? area : (cell.get_macro() ? 2 * kEps : kEps));
   }
   if (graph.macros.empty()) {
     return graph;
@@ -139,24 +167,24 @@ Graph buildGraph(const Database& database, int max_fanout)
   auto wireWeight = [](int count) { return count <= 5 ? 1.0 / (count * (count - 1)) : 1.0 / (count - 1); };
   Ids members;
   std::vector<Point> anchors;
-  for (const Net& net : database.get_net_list()) {
-    if (net.get_net_pin_list().size() < 2 || !index.signalNet(net, max_fanout)) {
+  for (size_t net_id = 0; net_id < database.get_net_list().size(); ++net_id) {
+    const auto pins = index.signalPins(net_id);
+    if (pins.size() < 2) {
       continue;
     }
     members.clear();
     anchors.clear();
-    for (const NetPin& pin : net.get_net_pin_list()) {
-      if (pin.get_io()) {
-        if (auto* port = index.placedPort(pin)) {
-          anchors.emplace_back(port->get_x() / index.dbu, port->get_y() / index.dbu);
-        }
+    const auto& net = database.get_net_list()[net_id];
+    for (size_t i = 0; i < pins.size(); ++i) {
+      const int idx = pins[i];
+      if (idx < 0) {
         continue;
       }
-      auto it = index.indices.find(pin.get_instance_name());
-      if (it == index.indices.end()) {
+      if (net.get_net_pin_list()[i].get_io()) {
+        const auto& port = index.ports[idx];
+        anchors.emplace_back(port.get_x() / index.dbu, port.get_y() / index.dbu);
         continue;
       }
-      const int idx = it->second;
       if (index.fixedSignalPad(idx)) {
         anchors.emplace_back(index.cells[idx].get_x() / index.dbu, index.cells[idx].get_y() / index.dbu);
       } else if (nodes[idx] >= 0 && std::find(members.begin(), members.end(), nodes[idx]) == members.end()) {
@@ -413,12 +441,10 @@ void alignToIO(const Graph& graph, const Sparse& coarse, const Ids& fine_to_coar
   }
 }
 
-}  // namespace
-
-std::map<std::string, Point> solveAnalyticalMacroPrior(const Database& database, const AnalyticalPriorOptions& options)
+std::map<std::string, Point> solvePrior(const Database& database, const NetlistIndex& index, const AnalyticalPriorOptions& options)
 {
   std::map<std::string, Point> macro_centers_um;
-  Graph graph = buildGraph(database, options.max_fanout);
+  Graph graph = buildGraph(database, index);
   if (graph.macros.empty()) {
     return macro_centers_um;
   }
@@ -432,7 +458,7 @@ std::map<std::string, Point> solveAnalyticalMacroPrior(const Database& database,
   auto fine_to_coarse = sequence(size);
   Sparse coarse = coarsen(graph, std::max(options.target_coarse_nodes, 4 * static_cast<int>(graph.macros.size())), fine_to_coarse);
   Dense modes = embedding(coarse, fine_to_coarse);
-  if (std::max(1.0, high[1] - low[1]) > 1.15 * std::max(1.0, high[0] - low[0])) {
+  if (std::max(kEps, high[1] - low[1]) > 1.15 * std::max(kEps, high[0] - low[0])) {
     modes.col(0).swap(modes.col(1));
   }
   Vector degree = graph.weights * Vector::Ones(size);
@@ -473,8 +499,6 @@ std::map<std::string, Point> solveAnalyticalMacroPrior(const Database& database,
   return macro_centers_um;
 }
 
-namespace {
-
 using Names = std::set<std::string>;
 using Reach = std::unordered_set<int>;
 
@@ -502,7 +526,7 @@ void addClique(Coupling& weights, const Names& names, double weight)
   }
 }
 
-Incidence buildIncidence(const Database& database, const NetlistIndex& index, int max_fanout, Coupling& direct_in)
+Incidence buildIncidence(const Database& database, const NetlistIndex& index, Coupling& direct_in)
 {
   Incidence graph;
   graph.cells.resize(index.cells.size());
@@ -515,22 +539,22 @@ Incidence buildIncidence(const Database& database, const NetlistIndex& index, in
   graph.bus_limit = std::max<size_t>(2, graph.macros.size() * 3 / 4);
   for (size_t net_id = 0; net_id < graph.nets.size(); ++net_id) {
     const auto& net = database.get_net_list()[net_id];
-    if (!index.signalNet(net, max_fanout)) {
+    const auto pins = index.signalPins(net_id);
+    if (pins.empty()) {
       continue;
     }
     Names inputs;
-    for (const auto& pin : net.get_net_pin_list()) {
+    for (size_t i = 0; i < pins.size(); ++i) {
+      const int cell = pins[i];
+      if (cell < 0) {
+        continue;
+      }
+      const auto& pin = net.get_net_pin_list()[i];
       if (pin.get_io()) {
-        if (auto* port = index.placedPort(pin)) {
-          graph.anchors[net_id].push_back({port->get_name(), {port->get_x() / index.dbu, port->get_y() / index.dbu}});
-        }
+        const auto& port = index.ports[cell];
+        graph.anchors[net_id].push_back({port.get_name(), {port.get_x() / index.dbu, port.get_y() / index.dbu}});
         continue;
       }
-      auto entry = index.indices.find(pin.get_instance_name());
-      if (entry == index.indices.end()) {
-        continue;
-      }
-      const int cell = entry->second;
       const auto& master = *index.masters[cell];
       if (index.fixedSignalPad(cell)) {
         const auto& instance = index.cells[cell];
@@ -539,7 +563,8 @@ Incidence buildIncidence(const Database& database, const NetlistIndex& index, in
         const Point local = center != centers.end() ? center->second : Point{pin.get_offset_x(), pin.get_offset_y()};
         const auto [offset_x, offset_y] = orientPoint({local.first / index.dbu, local.second / index.dbu}, master.get_width() / index.dbu,
                                                       master.get_height() / index.dbu, instance.get_orient());
-        graph.anchors[net_id].push_back({pin.get_instance_name(), {instance.get_x() / index.dbu + offset_x, instance.get_y() / index.dbu + offset_y}});
+        graph.anchors[net_id].push_back(
+            {pin.get_instance_name(), {instance.get_x() / index.dbu + offset_x, instance.get_y() / index.dbu + offset_y}, 0, 1, AnchorKind::kFixedPad});
         continue;
       }
       if (isPeripheral(master)) {
@@ -547,8 +572,11 @@ Incidence buildIncidence(const Database& database, const NetlistIndex& index, in
       }
       const auto& name = pin.get_pin_name();
       auto direction = pin.get_direction();
-      if (direction == IOPinDirection::kNone && master.get_pin_directions().contains(name)) {
-        direction = master.get_pin_directions().at(name);
+      if (direction == IOPinDirection::kNone) {
+        const auto& directions = master.get_pin_directions();
+        if (auto found = directions.find(name); found != directions.end()) {
+          direction = found->second;
+        }
       }
       const bool macro = index.cells[cell].get_macro();
       if (direction == IOPinDirection::kOutput || direction == IOPinDirection::kOutputTriState) {
@@ -603,7 +631,6 @@ Reach walkCone(const Incidence& graph, const NetlistIndex& index, int root, bool
           }
           if (!index.masters[other]->get_sequential()) {
             next.push_back(other);
-            timing.comb_cone += level <= depth_limit;
           } else if (level <= depth_limit) {
             auto& cone = registers[index.cells[other].get_name()];
             (forward ? cone.drivers : cone.sinks).insert(index.cells[root].get_name());
@@ -674,27 +701,35 @@ void accumulateDataflow(const Registers& registers, size_t limit, Coupling& weig
   }
 }
 
-}  // namespace
-
-MacroConnectivity extractMacroConnectivity(const Database& database, int max_fanout, int boundary_depth)
+MacroConnectivity extractConnectivity(const Database& database, const NetlistIndex& index, int boundary_depth)
 {
-  if (boundary_depth < 0 || boundary_depth > 32) {
-    throw std::invalid_argument("Macro boundary depth must be between 0 and 32");
-  }
   MacroConnectivity result;
-  NetlistIndex index(database);
   Coupling direct_in;
-  const auto graph = buildIncidence(database, index, max_fanout, direct_in);
+  const auto graph = buildIncidence(database, index, direct_in);
   Registers registers;
   std::map<std::string, Reach> outputs;
   std::map<std::string, Reach> inputs;
-  constexpr int kConeDepthLimit = 16;
+  bool has_registers = false;
+  for (size_t i = 0; i < index.cells.size(); ++i) {
+    const auto* master = index.masters[i];
+    if (master && !index.cells[i].get_macro() && index.cells[i].is_utilization_cell() && !isPeripheral(*master) && master->get_sequential()) {
+      has_registers = true;
+      break;
+    }
+  }
+  if (!has_registers && !graph.macros.empty()) {
+    FPLOG.warn(Loc::current(), "No sequential standard cells with input USE CLOCK pins. Keeping structural connectivity without timing depths.");
+  }
+  const int cone_depth = has_registers ? 16 : 0;
   const auto& die = database.get_die();
   result.boundary_die_um = {die.get_ll_x() / index.dbu, die.get_ll_y() / index.dbu, die.get_ur_x() / index.dbu, die.get_ur_y() / index.dbu};
   for (const auto& [name, root] : graph.macros) {
-    auto& timing = result.macro_timing_depth[name];
-    outputs[name] = walkCone(graph, index, root, true, kConeDepthLimit, timing, registers);
-    inputs[name] = walkCone(graph, index, root, false, kConeDepthLimit, timing, registers);
+    MacroTimingDepth timing;
+    outputs[name] = walkCone(graph, index, root, true, cone_depth, timing, registers);
+    inputs[name] = walkCone(graph, index, root, false, cone_depth, timing, registers);
+    if (has_registers) {
+      result.macro_timing_depth.emplace(name, timing);
+    }
     if (boundary_depth) {
       auto& anchors = result.boundary_anchors[name];
       if (graph.anchors.empty()) {
@@ -709,7 +744,7 @@ MacroConnectivity extractMacroConnectivity(const Database& database, int max_fan
                        [&](const auto& first, const auto& second) { return nets[first.first].get_name() < nets[second.first].get_name(); });
       for (const auto& [net, depth] : ordered) {
         for (const auto& anchor : graph.anchors.at(net)) {
-          anchors.push_back({anchor.name, anchor.xy_um, depth, 1.0 / (1 + depth)});
+          anchors.push_back({anchor.name, anchor.xy_um, depth, 1.0 / (1 + depth), anchor.kind});
         }
       }
     }
@@ -736,6 +771,25 @@ MacroConnectivity extractMacroConnectivity(const Database& database, int max_fan
   }
   accumulateDataflow(registers, graph.bus_limit, result.dataflow_shared);
   return result;
+}
+
+}  // namespace
+
+MacroConnectivity prepareMacroPlacement(const Database& database, Macros& macros, const Box& core, double& solve_seconds)
+{
+  const auto start = std::chrono::steady_clock::now();
+  const AnalyticalPriorOptions options;
+  const NetlistIndex index(database, options.max_fanout);
+  const auto macro_centers_um = solvePrior(database, index, options);
+  solve_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  const auto [xl, yl, xh, yh] = core;
+  for (auto& macro : macros) {
+    auto found = macro_centers_um.find(macro.name);
+    auto [cx, cy] = found == macro_centers_um.end() ? Point{(xl + xh) / 2, (yl + yh) / 2} : found->second;
+    macro.x = std::clamp(cx - macro.w / 2, xl, std::max(xl, xh - macro.w));
+    macro.y = std::clamp(cy - macro.h / 2, yl, std::max(yl, yh - macro.h));
+  }
+  return extractConnectivity(database, index, 16);
 }
 
 }  // namespace ifp::mp

@@ -43,8 +43,7 @@ namespace {
 
 bool isClockTerm(const idb::IdbTerm& term)
 {
-  const auto& name = term.get_name();
-  return term.get_type() == idb::IdbConnectType::kClock || name == "CK" || name == "CLK" || name == "CP";
+  return term.get_type() == idb::IdbConnectType::kClock;
 }
 
 IOPinDirection pinDirection(const idb::IdbTerm& term)
@@ -87,6 +86,28 @@ bool isCornerMaster(idb::IdbCellMaster& master)
   using MasterType = idb::CellMasterType;
   return (site != nullptr && site->get_site_class() == idb::IdbSiteClass::kCorner)
          || (type >= MasterType::kEndcapTopLeft && type <= MasterType::kEndcapBottomRight);
+}
+
+bool isUtilizationCell(const idb::IdbInstance& instance, const std::string& io_corner)
+{
+  // IDB exposes these read-only queries only on non-const instances.
+  auto& inst = const_cast<idb::IdbInstance&>(instance);
+  auto* master = inst.get_cell_master();
+  using Type = idb::CellMasterType;
+  if (inst.is_physical() || !master || master->is_pad() || master->is_cover() || master->is_ring() || master->is_endcap() || master->is_core_filler()
+      || master->get_type() == Type::kCoreWelltap || master->get_type() == Type::kCoreAntenaCell || isCornerMaster(*master)
+      || (!io_corner.empty() && master->get_name() == io_corner)) {
+    return false;
+  }
+  if (master->get_type() != Type::kCore || master->get_term_num() == 0) {
+    return true;
+  }
+  for (auto* term : master->get_term_list()) {
+    if (!term->is_power() && !term->is_ground()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::string configuredIOCorner(const Config& config)
@@ -166,6 +187,7 @@ void FPInterface::wrapDBInfo()
   }
   auto& rows = database.get_row_list();
   rows.clear();
+  database.get_new_row_list().clear();
   for (auto* source : layout->get_rows()->get_row_list()) {
     const auto* box = source->get_bounding_box();
     if (box && source->get_site() && source->get_site()->is_core_site()) {
@@ -206,7 +228,12 @@ void FPInterface::wrapManufactureGrid()
 void FPInterface::wrapCellArea()
 {
   const auto io_corner = configuredIOCorner(FPDM.getConfig());
-  const auto area = idb::utilizationArea(dmInst->get_idb_design()->get_instance_list(), io_corner);
+  uint64_t area = 0;
+  for (auto* instance : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
+    if (isUtilizationCell(*instance, io_corner)) {
+      area += idb::masterArea(instance->get_cell_master());
+    }
+  }
   FPDM.getDatabase().set_cell_area(idb::areaMicrons(area, FPDM.getDatabase().get_micron_dbu()));
 }
 
@@ -257,7 +284,7 @@ void FPInterface::wrapCellMasterMap()
     cell_master.set_corner(isCornerMaster(*idb_cell_master) || idb_cell_master->get_name() == io_corner);
     for (idb::IdbTerm* term : idb_cell_master->get_term_list()) {
       const bool pg = term->is_power() || term->is_ground();
-      cell_master.set_sequential(cell_master.get_sequential() || isClockTerm(*term));
+      cell_master.set_sequential(cell_master.get_sequential() || (isClockTerm(*term) && term->get_direction() == idb::IdbConnectDirection::kInput));
       cell_master.get_pin_directions()[term->get_name()] = pinDirection(*term);
       double center_x = 0.0;
       double center_y = 0.0;
@@ -295,9 +322,7 @@ void FPInterface::wrapCellMasterMap()
         cell_master.get_pin_centers_dbu()[term->get_name()] = {center_x / rectangles, center_y / rectangles};
       }
     }
-    // IDB stores OBS rectangles in the same normalized frame as the pin
-    // shapes (ORIGIN already applied); adding it again would shift the
-    // obstruction by another ORIGIN.
+    // IDB OBS rectangles are already normalized to the pin frame.
     for (auto* obs : idb_cell_master->get_obs_list()) {
       for (auto* obs_layer : obs->get_obs_layer_list()) {
         auto* shape = obs_layer->get_shape();
@@ -396,8 +421,8 @@ void FPInterface::wrapRoutingLayerList()
       track.set_layer_name(routing_layer.get_name());
       const int horizontal = idb_routing_layer->is_horizontal() ? preferred : other;
       const int vertical = idb_routing_layer->is_horizontal() ? other : preferred;
-      track.set_x_pitch(vertical > 0 ? vertical : horizontal);
-      track.set_y_pitch(horizontal > 0 ? horizontal : vertical);
+      track.set_x_pitch(vertical);
+      track.set_y_pitch(horizontal);
     }
     routing_layer_list.push_back(routing_layer);
   }
@@ -407,10 +432,12 @@ void FPInterface::wrapInstanceList()
 {
   std::vector<Instance>& instance_list = FPDM.getDatabase().get_instance_list();
   instance_list.clear();
+  const auto io_corner = configuredIOCorner(FPDM.getConfig());
   for (idb::IdbInstance* idb_instance : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
     Instance instance;
     instance.set_name(idb_instance->get_name());
     instance.set_master_name(idb_instance->get_cell_master()->get_name());
+    instance.set_utilization_cell(isUtilizationCell(*idb_instance, io_corner));
     instance.set_from_netlist(!idb_instance->is_physical());
     instance.set_width(idb_instance->get_cell_master()->get_width());
     instance.set_height(idb_instance->get_cell_master()->get_height());
@@ -533,6 +560,12 @@ void FPInterface::wrapNetList()
   }
 
   auto append_pins = [&](Net& net, idb::IdbPins* instance_pins, idb::IdbPins* io_pins, std::set<idb::IdbPin*>& seen) {
+    const bool supply = net.get_pdn() || isConfiguredSupply(FPDM.getConfig(), net.get_name());
+    auto classify = [supply](NetPin& dest, idb::IdbTerm& term) {
+      dest.set_direction(pinDirection(term));
+      dest.set_is_clock(isClockTerm(term));
+      dest.set_is_pdn(supply || term.is_power() || term.is_ground());
+    };
     for (auto* pin : instance_pins->get_pin_list()) {
       if (!seen.insert(pin).second) {
         continue;
@@ -540,8 +573,7 @@ void FPInterface::wrapNetList()
       const auto& instance = *instance_map.at(pin->get_instance()->get_name());
       NetPin net_pin;
       net_pin.set_instance_name(instance.get_name());
-      net_pin.set_direction(pinDirection(*pin->get_term()));
-      net_pin.set_is_clock(isClockTerm(*pin->get_term()));
+      classify(net_pin, *pin->get_term());
       net_pin.set_pin_name(pin->get_pin_name());
       net_pin.set_offset_x(pin->get_term()->get_average_position().get_x());
       net_pin.set_offset_y(pin->get_term()->get_average_position().get_y());
@@ -568,8 +600,7 @@ void FPInterface::wrapNetList()
       net_pin.set_coord(pin->get_average_coordinate()->get_x(), pin->get_average_coordinate()->get_y());
       net_pin.set_placed(pin->get_term()->is_placed());
       net_pin.set_io(true);
-      net_pin.set_direction(pinDirection(*pin->get_term()));
-      net_pin.set_is_clock(isClockTerm(*pin->get_term()));
+      classify(net_pin, *pin->get_term());
       net.get_net_pin_list().push_back(net_pin);
     }
     net.set_pin_num(static_cast<int32_t>(net.get_net_pin_list().size()));
@@ -618,11 +649,11 @@ void FPInterface::wrapNetList()
 
 bool FPInterface::isPGIOPin(idb::IdbPin& pin, const Config& config)
 {
-  if (auto* special = pin.get_special_net(); special != nullptr) {
-    auto* term = pin.get_term();
-    if (isSupplyNet(*special, config) || (term != nullptr && (term->is_power() || term->is_ground()))) {
-      return true;
-    }
+  if (auto* term = pin.get_term(); term && (term->is_power() || term->is_ground())) {
+    return true;
+  }
+  if (auto* special = pin.get_special_net(); special && isSupplyNet(*special, config)) {
+    return true;
   }
   auto* regular = pin.get_net();
   return regular != nullptr && isConfiguredSupply(config, regular->get_net_name());
@@ -653,8 +684,7 @@ void FPInterface::wrapIOPinList()
       }
     }
 
-    // IOCellPlacer resolves full (instance, terminal) bindings from the net.
-    // The legacy helper can return a PLL/SRAM on a shared supply net.
+    // IOCellPlacer resolves (instance, terminal) bindings from nets directly.
     if (FPDM.getConfig().io_placer_mode != IOPlacerMode::kIOCell && idb_pin->get_net() != nullptr) {
       idb::IdbInstance* idb_instance = dmInst->getIoCellByIoPin(idb_pin);
       if (idb_instance != nullptr) {
