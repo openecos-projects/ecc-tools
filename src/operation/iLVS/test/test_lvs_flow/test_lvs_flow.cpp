@@ -208,23 +208,22 @@ void test_io_supply_ring_waiver(ilvs::Database& database)
 
   physical_graph.get_power_instance_pin_net_map()["U1/VDD"] = "VDD";
   physical_graph.get_power_instance_pin_net_map()["U2/VDD"] = "VDD";
-  physical_graph.get_power_instance_pin_net_map()["IO_POWER_vddio_left_0/VDDIO"] = "VDDIO";
-  physical_graph.get_power_instance_pin_net_map()["g_iocell_x/VDDIO"] = "VDDIO";
+  physical_graph.get_power_instance_pin_net_map()["IO1/VDDIO"] = "VDDIO";
+  physical_graph.get_power_instance_pin_net_map()["IO2/VDDIO"] = "VDDIO";
   physical_graph.get_ground_instance_pin_net_map()["U1/VSS"] = "VSS";
   physical_graph.get_ground_instance_pin_net_map()["U2/VSS"] = "VSS";
-  physical_graph.get_ground_instance_pin_net_map()["IO_POWER_vssio_left_0/VSSIO"] = "VSSIO";
-  physical_graph.get_ground_instance_pin_net_map()["IO_POWER_vssio_right_0/VSSIO"] = "VSSIO";
-  physical_graph.get_io_supply_terminal_set()
-      = {"IO_POWER_vddio_left_0/VDDIO", "g_iocell_x/VDDIO", "IO_POWER_vssio_left_0/VSSIO", "IO_POWER_vssio_right_0/VSSIO"};
+  physical_graph.get_ground_instance_pin_net_map()["IO1/VSSIO"] = "VSSIO";
+  physical_graph.get_ground_instance_pin_net_map()["IO2/VSSIO"] = "VSSIO";
+  physical_graph.get_io_supply_terminal_set() = {"IO1/VDDIO", "IO2/VDDIO", "IO1/VSSIO", "IO2/VSSIO"};
 
   physical_graph.get_terminal_component_map()["U1/VDD"] = 100;
   physical_graph.get_terminal_component_map()["U2/VDD"] = 101;
-  physical_graph.get_terminal_component_map()["IO_POWER_vddio_left_0/VDDIO"] = 400;
-  physical_graph.get_terminal_component_map()["g_iocell_x/VDDIO"] = 400;
+  physical_graph.get_terminal_component_map()["IO1/VDDIO"] = 400;
+  physical_graph.get_terminal_component_map()["IO2/VDDIO"] = 400;
   physical_graph.get_terminal_component_map()["U1/VSS"] = 200;
   physical_graph.get_terminal_component_map()["U2/VSS"] = 201;
-  physical_graph.get_terminal_component_map()["IO_POWER_vssio_left_0/VSSIO"] = 500;
-  physical_graph.get_terminal_component_map()["IO_POWER_vssio_right_0/VSSIO"] = 501;
+  physical_graph.get_terminal_component_map()["IO1/VSSIO"] = 500;
+  physical_graph.get_terminal_component_map()["IO2/VSSIO"] = 501;
 
   buildPGComponentFixture(physical_graph);
   database.set_def_data(std::move(def_data));
