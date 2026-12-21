@@ -1113,9 +1113,8 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
     }
 
     // Pass 2: Unified straight bridge onto parallel core stripes.
-    // OpenROAD PadDirectConnectionStraps-style preferred-direction cross-layer
-    // bridges (zero same-layer collision with opposite-net stripes) run ahead of
-    // same-layer straight bridges.
+    // Preferred-direction cross-layer bridges (zero same-layer collision with
+    // opposite-net stripes) run ahead of same-layer straight bridges.
     if (config.pg_io_core_connect.allow_bridge && !port_satisfied(task)) {
       struct BridgePair
       {

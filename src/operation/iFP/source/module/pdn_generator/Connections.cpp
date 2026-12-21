@@ -716,8 +716,8 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
         continue;
       }
       // Keep the nearest candidates per target layer.  A single layer (for
-      // example a T4M2 stripe crossing the macro) must not crowd out reachable
-      // MET4/MET5 targets with larger via rules.
+      // example an upper-layer stripe crossing the macro) must not crowd out
+      // reachable lower-layer targets with larger via rules.
       constexpr int32_t kCandidatesPerLayer = 64;
       std::map<std::string, std::priority_queue<Candidate>> candidates_by_layer;
       for (const auto* pin : shapes) {

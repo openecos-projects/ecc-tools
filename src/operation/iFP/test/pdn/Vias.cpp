@@ -807,10 +807,10 @@ bool testOffCenterMacroViaPreservesStripeEnd(const std::string& directory)
   dmInst->set_idb_def_service(&def);
   FPInterface::destroyInst();
 
-  // Mirror real T4M2_MET5 dimensions (cut 360x360, pitch 1000, MET5 100/50, T4M2 500/20).
-  addIDBViaRule(lef, "M99", "T4V2", "M10");
+  // Asymmetric upper-layer via rule (cut 360x360, pitch 1000, bottom 100/50, top 500/20).
+  addIDBViaRule(lef, "M99", "VIA_UPPER", "M10");
   lef.get_layout()->set_manufacture_grid(1);
-  auto* cut = static_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("T4V2"));
+  auto* cut = static_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("VIA_UPPER"));
   auto* rule = cut->get_via_rule();
   rule->set_cut_rect(-180, -180, 180, 180);
   rule->set_spacing(1000, 1000);
@@ -826,15 +826,15 @@ bool testOffCenterMacroViaPreservesStripeEnd(const std::string& directory)
   FPDM.getConfig().pg_require_connected_pins = false;
   addConnect("M99", "M10");
 
-  // Off-center edge stripe (685 DBU overlap -> T4V2_460x1360 at x=20037657) and
-  // full-body stripe (6000 DBU overlap -> T4V2_6000x1360 at x=20067000).
+  // Off-center edge stripe (685 DBU overlap -> VIA_UPPER_460x1360 at x=20037657) and
+  // full-body stripe (6000 DBU overlap -> VIA_UPPER_6000x1360 at x=20067000).
   addLine("VDD_A", "M10", PGSegmentType::kStripe, 20035000, 140000, 20035000, 320000, 6000);
   FPDM.getDatabase().get_pg_segment_list().back().set_generated(true);
   addLine("VDD_A", "M10", PGSegmentType::kStripe, 20067000, 140000, 20067000, 320000, 6000);
   FPDM.getDatabase().get_pg_segment_list().back().set_generated(true);
 
   Instance macro;
-  macro.set_name("u_ord_000006");
+  macro.set_name("u_macro_edge");
   macro.set_macro(true);
   macro.set_placed(true);
   macro.set_bounding_rect(20034800, 140000, 20205000, 310600);
@@ -871,9 +871,9 @@ bool testOffCenterMacroViaPreservesStripeEnd(const std::string& directory)
     }
   }
   passed = check(via_count == 4, "Expected four macro crossing vias across both stripes") && passed;
-  passed = check(edge_begin == 142320 && edge_end == 303680, "Trimming must retain the full T4M2 enclosure of off-center macro vias at both stripe ends")
+  passed = check(edge_begin == 142320 && edge_end == 303680, "Trimming must retain the full top-layer enclosure of off-center macro vias at both stripe ends")
            && passed;
-  passed = check(body_begin == 142320 && body_end == 303680, "Trimming must retain the full T4M2 enclosure of centered 6-cut macro vias at both stripe ends")
+  passed = check(body_begin == 142320 && body_end == 303680, "Trimming must retain the full top-layer enclosure of centered 6-cut macro vias at both stripe ends")
            && passed;
 
   // Directly verify adjustPGLineSegmentListByViaEnclosure also rescues an
@@ -899,7 +899,7 @@ bool testOffCenterMacroViaPreservesStripeEnd(const std::string& directory)
   for (auto* via : def.get_design()->get_via_list()->get_via_list()) {
     exported_vias.insert(via->get_name());
   }
-  passed = check(exported_vias == std::set<std::string>{"T4V2_460x1360", "T4V2_6000x1360"},
+  passed = check(exported_vias == std::set<std::string>{"VIA_UPPER_460x1360", "VIA_UPPER_6000x1360"},
                  "Exported VIAS list must contain only the committed macro via masters without rejected probes")
            && passed;
 
@@ -919,10 +919,10 @@ bool testLayerCrossingViaFitsWithinStripes(const std::string& directory)
   dmInst->set_idb_def_service(&def);
   FPInterface::destroyInst();
 
-  // Mirror CX55 T4M2_MET5 via rule: cut 360x360, pitch 1000, bottom 100/50, top 500/20.
-  addIDBViaRule(lef, "M99", "T4V2", "M10");
+  // Asymmetric upper-layer via rule: cut 360x360, pitch 1000, bottom 100/50, top 500/20.
+  addIDBViaRule(lef, "M99", "VIA_UPPER", "M10");
   lef.get_layout()->set_manufacture_grid(5);
-  auto* cut = static_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("T4V2"));
+  auto* cut = static_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("VIA_UPPER"));
   auto* rule = cut->get_via_rule();
   rule->set_cut_rect(-180, -180, 180, 180);
   rule->set_spacing(1000, 1000);
@@ -961,11 +961,11 @@ bool testLayerCrossingViaFitsWithinStripes(const std::string& directory)
   }
 
   bool passed = check(vias.size() == 4, "All four partial stripe crossings must receive legal vias");
-  bool found_croc_via = false;
+  bool found_edge_crossing_via = false;
   for (PGSegment& via : vias) {
     passed = check(via.get_start_x() % 5 == 0 && via.get_start_y() % 5 == 0, "Each crossing via must land on the 5 DBU manufacturing grid") && passed;
     if (via.get_start_x() == 373500 && via.get_start_y() == 1605000) {
-      found_croc_via = true;
+      found_edge_crossing_via = true;
       passed = check(via.get_via_width() == 1000 && via.get_via_height() == 1360,
                      "1000x1000 right-edge crossing must orient the asymmetric top enclosure along the vertical stripe")
                && passed;
@@ -984,7 +984,7 @@ bool testLayerCrossingViaFitsWithinStripes(const std::string& directory)
       passed = check(contained, "Every via enclosure must stay strictly inside its landing stripe without lateral or end overhang") && passed;
     }
   }
-  passed = check(found_croc_via, "Expected centered 1000x1360 via at the 1000x1000 right-edge crossing") && passed;
+  passed = check(found_edge_crossing_via, "Expected centered 1000x1360 via at the 1000x1000 right-edge crossing") && passed;
 
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);
@@ -1367,7 +1367,7 @@ bool testFollowpinViaObsClearance(const std::string& directory)
   met2_spacing->set_min_spacing(100);
   met2->get_spacing_list()->add_spacing(met2_spacing);
 
-  idb::IdbCellMaster* cell_a = lef.get_layout()->get_cell_master_list()->set_cell_master("GOAI22X1_TEST");
+  idb::IdbCellMaster* cell_a = lef.get_layout()->get_cell_master_list()->set_cell_master("STD_OBS_A");
   cell_a->set_type(idb::CellMasterType::kCore);
   cell_a->set_width(1000);
   cell_a->set_height(1800);
@@ -1377,7 +1377,7 @@ bool testFollowpinViaObsClearance(const std::string& directory)
   obs_a_layer->get_shape()->set_type_rect();
   obs_a_layer->get_shape()->add_rect(100, 235, 900, 500);
 
-  idb::IdbCellMaster* cell_b = lef.get_layout()->get_cell_master_list()->set_cell_master("GXOR2X1_TEST");
+  idb::IdbCellMaster* cell_b = lef.get_layout()->get_cell_master_list()->set_cell_master("STD_OBS_B");
   cell_b->set_type(idb::CellMasterType::kCore);
   cell_b->set_width(1000);
   cell_b->set_height(1800);
@@ -1434,7 +1434,7 @@ bool testFollowpinViaObsClearance(const std::string& directory)
                  "Narrow stripe where OBS cap violates AREA must fall back to the legal 160 DBU pad")
            && passed;
 
-  idb::IdbCellMaster* cell_c = lef.get_layout()->get_cell_master_list()->set_cell_master("GEDGE_TEST");
+  idb::IdbCellMaster* cell_c = lef.get_layout()->get_cell_master_list()->set_cell_master("STD_EDGE_OBS");
   cell_c->set_type(idb::CellMasterType::kCore);
   cell_c->set_width(1000);
   cell_c->set_height(1800);
@@ -1459,7 +1459,7 @@ bool testFollowpinViaObsClearance(const std::string& directory)
   spacing_table->set_parallel(prl_table);
   met3->set_spacing_table(spacing_table);
 
-  idb::IdbCellMaster* cell_pin = lef.get_layout()->get_cell_master_list()->set_cell_master("GPIN_PRL_TEST");
+  idb::IdbCellMaster* cell_pin = lef.get_layout()->get_cell_master_list()->set_cell_master("STD_PIN_PRL");
   cell_pin->set_type(idb::CellMasterType::kCore);
   cell_pin->set_width(1000);
   cell_pin->set_height(1800);
@@ -1483,7 +1483,7 @@ bool testFollowpinViaObsClearance(const std::string& directory)
                  "Signal PIN must cap followpin via height while ignoring PDN pins and using min(via_width, via_height) for PRL")
            && passed;
 
-  idb::IdbCellMaster* cell_wide = lef.get_layout()->get_cell_master_list()->set_cell_master("GWIDE_PRL_TEST");
+  idb::IdbCellMaster* cell_wide = lef.get_layout()->get_cell_master_list()->set_cell_master("STD_WIDE_PRL");
   cell_wide->set_type(idb::CellMasterType::kCore);
   cell_wide->set_width(1000);
   cell_wide->set_height(1800);
@@ -1498,7 +1498,7 @@ bool testFollowpinViaObsClearance(const std::string& directory)
 
   // Interior shape at dist_y == 80 <= base_spacing (100) must clamp to 2*grid (10) instead of 0 (uncapped),
   // and resolveEffectiveViaSegment must shrink multi-row 1000x300 followpin vias down to 1-row 1000x100.
-  idb::IdbCellMaster* cell_close = lef.get_layout()->get_cell_master_list()->set_cell_master("GCLOSE_OBS_TEST");
+  idb::IdbCellMaster* cell_close = lef.get_layout()->get_cell_master_list()->set_cell_master("STD_CLOSE_OBS");
   cell_close->set_type(idb::CellMasterType::kCore);
   cell_close->set_width(1000);
   cell_close->set_height(1800);

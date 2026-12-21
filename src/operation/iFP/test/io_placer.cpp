@@ -383,7 +383,7 @@ bool testPinPlacementFile(const std::string& directory, idb::IdbLayout& layout)
 
 bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
 {
-  auto init_cx55_ring = [&](const nlohmann::json& definition, PlacementMode mode = PlacementMode::kAuto) {
+  auto init_power_ring = [&](const nlohmann::json& definition, PlacementMode mode = PlacementMode::kAuto) {
     FPDM.getConfig() = Config();
     FPDM.getDatabase() = Database();
     auto& db = FPDM.getDatabase();
@@ -396,16 +396,16 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
     site.set_name("SITE");
     site.set_width(100);
     site.set_height(1000);
-    addMaster("PCORNER", 20000, 20000);
-    for (const auto* master : {"PVDD1", "PVSS1", "PVDD2", "PVSS2", "PVDDPOC", "SIG_A", "SIG_B"}) {
+    addMaster("IO_CORNER", 20000, 20000);
+    for (const auto* master : {"PAD_VDD", "PAD_VSS", "PAD_VDDIO", "PAD_VSSIO", "PAD_POC", "SIG_A", "SIG_B"}) {
       addMaster(master, 10000, 20000);
     }
-    addMaster("PFILL10", 10000, 20000);
+    addMaster("IO_FILL10", 10000, 20000);
 
     auto& config = FPDM.getConfig();
     config.io_placer_mode = IOPlacerMode::kIOCell;
     config.io_cell_mode = mode;
-    config.io_cell_definition_file = directory + "/cx55_ring.json";
+    config.io_cell_definition_file = directory + "/power_ring.json";
     config.ip_temp_directory_path = directory + "/";
     std::ofstream(config.io_cell_definition_file) << definition.dump();
     config.die_mode = DieMode::kDieSize;
@@ -427,26 +427,26 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
   };
 
   // 1. VDDD/VSSD must be normalized to VDD -> VSS -> VSSD -> VDDD -> POC,
-  // breaking the unsafe PVSS1 -> PVDD2 seam from the input JSON order.
-  const nlohmann::json cx55_def = nlohmann::json::parse(R"({
-    "corner": {"master": "PCORNER"},
+  // breaking the unsafe PAD_VSS -> PAD_VDDIO seam from the input JSON order.
+  const nlohmann::json power_ring_def = nlohmann::json::parse(R"({
+    "corner": {"master": "IO_CORNER"},
     "signal_masters": ["SIG_A", "SIG_B"],
     "power_members": [
-      {"master": "PVDD1", "pin": "VDD", "net_pattern": ["VDD"]},
-      {"master": "PVSS1", "pin": "VSS", "net_pattern": ["VSS"]},
-      {"master": "PVDD2", "pin": "VDDD", "net_pattern": ["VDDIO"]},
-      {"master": "PVSS2", "pin": "VSSD", "net_pattern": ["VSSIO"]},
-      {"master": "PVDDPOC", "pin": "POC", "net_pattern": ["POC"]}
+      {"master": "PAD_VDD", "pin": "VDD", "net_pattern": ["VDD"]},
+      {"master": "PAD_VSS", "pin": "VSS", "net_pattern": ["VSS"]},
+      {"master": "PAD_VDDIO", "pin": "VDDD", "net_pattern": ["VDDIO"]},
+      {"master": "PAD_VSSIO", "pin": "VSSD", "net_pattern": ["VSSIO"]},
+      {"master": "PAD_POC", "pin": "POC", "net_pattern": ["POC"]}
     ],
-    "filler_masters": [{"master": "PFILL10", "width_micron": 10.0}],
-    "forbidden_adjacencies": [{"left": "PVSS1", "right": "PVDD2"}]
+    "filler_masters": [{"master": "IO_FILL10", "width_micron": 10.0}],
+    "forbidden_adjacencies": [{"left": "PAD_VSS", "right": "PAD_VDDIO"}]
   })");
-  init_cx55_ring(cx55_def);
-  bool passed = check(planAndPlace(), "Normalized VDDD/VSSD package order must avoid PVSS1 -> PVDD2");
+  init_power_ring(power_ring_def);
+  bool passed = check(planAndPlace(), "Normalized VDDD/VSSD package order must avoid PAD_VSS -> PAD_VDDIO");
   {
     std::vector<std::pair<int32_t, std::string>> bottom_power;
     for (const auto& cell : FPDM.getDatabase().get_instance_list()) {
-      if (!cell.is_delete_instance() && cell.get_placed() && cell.get_bounding_rect().get_ll_y() == 0 && cell.get_master_name().starts_with("PV")) {
+      if (!cell.is_delete_instance() && cell.get_placed() && cell.get_bounding_rect().get_ll_y() == 0 && cell.get_master_name().starts_with("PAD_")) {
         bottom_power.emplace_back(cell.get_bounding_rect().get_ll_x(), cell.get_master_name());
       }
     }
@@ -455,22 +455,22 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
     for (const auto& [x, master] : bottom_power) {
       masters.push_back(master);
     }
-    const std::vector<std::string> expected{"PVDD1", "PVSS1", "PVSS2", "PVDD2", "PVDDPOC"};
-    passed = check(masters == expected, "Bottom edge power order must be PVDD1, PVSS1, PVSS2, PVDD2, PVDDPOC") && passed;
+    const std::vector<std::string> expected{"PAD_VDD", "PAD_VSS", "PAD_VSSIO", "PAD_VDDIO", "PAD_POC"};
+    passed = check(masters == expected, "Bottom edge power order must be PAD_VDD, PAD_VSS, PAD_VSSIO, PAD_VDDIO, PAD_POC") && passed;
   }
 
   // 2. Auto placement must reject a forbidden adjacency with instance, orient, and seam info.
   {
-    nlohmann::json forbid_vss_vssd = cx55_def;
-    forbid_vss_vssd["forbidden_adjacencies"] = nlohmann::json::array({{{"left", "PVSS1"}, {"right", "PVSS2"}}});
-    init_cx55_ring(forbid_vss_vssd);
+    nlohmann::json forbid_vss_vssd = power_ring_def;
+    forbid_vss_vssd["forbidden_adjacencies"] = nlohmann::json::array({{{"left", "PAD_VSS"}, {"right", "PAD_VSSIO"}}});
+    init_power_ring(forbid_vss_vssd);
     std::string error;
     try {
       planAndPlace();
     } catch (const std::runtime_error& failure) {
       error = failure.what();
     }
-    passed = check(error.find("Forbidden IO cell adjacency 'IO_POWER_vss_bottom_0' (PVSS1, N) -> 'IO_POWER_vssd_bottom_0' (PVSS2, N) at x = 40 um.")
+    passed = check(error.find("Forbidden IO cell adjacency 'IO_POWER_vss_bottom_0' (PAD_VSS, N) -> 'IO_POWER_vssd_bottom_0' (PAD_VSSIO, N) at x = 40 um.")
                        != std::string::npos,
                    "Expected forbidden auto adjacency error with seam details, got: " + error)
              && passed;
@@ -479,13 +479,13 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
   // 3. File placement must check directed adjacencies after rotation (N/E/S/W) and mirroring (FN).
   auto run_file_case = [&](const std::string& extra_side_lines, const std::string& expected_error) {
     nlohmann::json file_def = nlohmann::json::parse(R"({
-      "corner": {"master": "PCORNER"},
+      "corner": {"master": "IO_CORNER"},
       "signal_masters": ["SIG_A", "SIG_B"],
-      "power_members": [{"master": "PVDD1", "pin": "VDD", "net_pattern": ["VDD"]}],
-      "filler_masters": [{"master": "PFILL10", "width_micron": 10.0}],
+      "power_members": [{"master": "PAD_VDD", "pin": "VDD", "net_pattern": ["VDD"]}],
+      "filler_masters": [{"master": "IO_FILL10", "width_micron": 10.0}],
       "forbidden_adjacencies": [{"left": "SIG_A", "right": "SIG_B"}]
     })");
-    init_cx55_ring(file_def, PlacementMode::kFile);
+    init_power_ring(file_def, PlacementMode::kFile);
     add_named_pad("u_a", "SIG_A");
     add_named_pad("u_b", "SIG_B");
     FPDM.getConfig().io_cell_file = directory + "/io_ring.txt";
@@ -514,9 +514,9 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
         out += pair_lines;
         offset = 40;
       }
-      out += std::string("p_") + edge[0] + " " + edge + " " + std::to_string(offset) + " PVDD1 " + orient + "\n";
+      out += std::string("p_") + edge[0] + " " + edge + " " + std::to_string(offset) + " PAD_VDD " + orient + "\n";
       for (int32_t pos = offset + 10; pos < 100; pos += 10) {
-        out += std::string("f_") + edge[0] + "_" + std::to_string(pos) + " " + edge + " " + std::to_string(pos) + " PFILL10 " + orient + "\n";
+        out += std::string("f_") + edge[0] + "_" + std::to_string(pos) + " " + edge + " " + std::to_string(pos) + " IO_FILL10 " + orient + "\n";
       }
     }
     return out;
@@ -547,9 +547,9 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
 
   // 4. Unknown master in forbidden_adjacencies must be rejected at definition validation.
   {
-    nlohmann::json bad_def = cx55_def;
-    bad_def["forbidden_adjacencies"] = nlohmann::json::array({{{"left", "PVSS1"}, {"right", "MISSING_PAD"}}});
-    init_cx55_ring(bad_def);
+    nlohmann::json bad_def = power_ring_def;
+    bad_def["forbidden_adjacencies"] = nlohmann::json::array({{{"left", "PAD_VSS"}, {"right", "MISSING_PAD"}}});
+    init_power_ring(bad_def);
     std::string error;
     try {
       planAndPlace();

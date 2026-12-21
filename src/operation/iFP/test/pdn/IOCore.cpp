@@ -631,7 +631,7 @@ bool testIOCoreCrossLayerBridge(const std::string& directory)
   }
 
   // Case 3: Blanket IO OBS carving + subsumed finger rail deduplication +
-  // PDK-agnostic front-of-pin OBS blocking on non-T4M2 layers.
+  // PDK-agnostic front-of-pin OBS blocking on arbitrary routing layers.
   {
     initFixture(directory);
     auto& database = FPDM.getDatabase();
@@ -759,11 +759,11 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
   FPInterface::destroyInst();
   addIDBViaRule(lef, "M99", "VIA_LOWER", "M10");
   addIDBViaRule(lef, "M10", "VIA_UPPER", "M2");
-  addIDBViaRule(lef, "M2", "VIA_TOP", "T4");
+  addIDBViaRule(lef, "M2", "VIA_TOP", "M_TOP");
   lef.get_layout()->set_manufacture_grid(5);
 
   initFixture(directory);
-  addLayer("T4", 25, Direction::kVertical);
+  addLayer("M_TOP", 25, Direction::kVertical);
   auto& database = FPDM.getDatabase();
   database.set_micron_dbu(1000);
   database.set_manufacture_grid(5);
@@ -785,10 +785,10 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
   };
   add_stripe_cfg("M10", 1.0, 6.0, 0.5);
   add_stripe_cfg("M2", 1.0, 6.0, 0.5);
-  add_stripe_cfg("T4", 1.0, 12.0, 1.5);
+  add_stripe_cfg("M_TOP", 1.0, 12.0, 1.5);
   addConnect("M99", "M10");
   addConnect("M10", "M2");
-  addConnect("M2", "T4");
+  addConnect("M2", "M_TOP");
 
   auto add_macro = [&](const std::string& name, int32_t llx, int32_t lly, int32_t urx, int32_t ury) {
     Instance macro;
@@ -902,7 +902,7 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     }
 
     initFixture(directory);
-    addLayer("T4", 25, Direction::kVertical);
+    addLayer("M_TOP", 25, Direction::kVertical);
     auto& db2 = FPDM.getDatabase();
     db2.set_micron_dbu(1000);
     db2.set_manufacture_grid(5);
@@ -929,10 +929,10 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     // to verify wide-metal PRL keepout cuts it at the macro body.
     add_stripe2("M10", 1.0, 12.0, 16.0);
     add_stripe2("M2", 1.0, 12.0, 16.0);
-    add_stripe2("T4", 1.0, 12.0, 16.0);
+    add_stripe2("M_TOP", 1.0, 12.0, 16.0);
     addConnect("M99", "M10");
     addConnect("M10", "M2");
-    addConnect("M2", "T4");
+    addConnect("M2", "M_TOP");
 
     Instance macro;
     macro.set_name("macro_offset_prl");
@@ -1036,11 +1036,11 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
 
   // Sub-case 3: Flush core-boundary macro (body.ll_y == core.ll_y, zero interior
   // perimeter channel) blocking M10/M2, with wide shallow bottom/top IO bars
-  // (16um wide x 1.5um deep) stepping up M10 -> T4 (6um wide vertical stripe)
+  // (16um wide x 1.5um deep) stepping up M10 -> M_TOP (6um wide vertical stripe)
   // inside the empty IO-to-core margin [10000, 20000] / [100000, 110000].
   {
     initFixture(directory);
-    addLayer("T4", 25, Direction::kVertical);
+    addLayer("M_TOP", 25, Direction::kVertical);
     auto& db3 = FPDM.getDatabase();
     db3.set_micron_dbu(1000);
     db3.set_manufacture_grid(5);
@@ -1048,7 +1048,7 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     db3.get_core().set_rect(20000, 20000, 100000, 100000);
     db3.get_routing_layer_list()[db3.get_routing_layer_name_to_idx_map()["M10"]].set_max_width(10000);
     db3.get_routing_layer_list()[db3.get_routing_layer_name_to_idx_map()["M2"]].set_max_width(10000);
-    db3.get_routing_layer_list()[db3.get_routing_layer_name_to_idx_map()["T4"]].set_max_width(20000);
+    db3.get_routing_layer_list()[db3.get_routing_layer_name_to_idx_map()["M_TOP"]].set_max_width(20000);
 
     auto& cfg3 = FPDM.getConfig();
     cfg3.pg_io_core_connect.enabled = true;
@@ -1064,10 +1064,10 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     };
     add_stripe3("M10", 1.0, 16.0, 0.5);
     add_stripe3("M2", 1.0, 16.0, 0.5);
-    add_stripe3("T4", 6.0, 16.0, 0.5);
+    add_stripe3("M_TOP", 6.0, 16.0, 0.5);
     addConnect("M99", "M10");
     addConnect("M10", "M2");
-    addConnect("M2", "T4");
+    addConnect("M2", "M_TOP");
 
     auto add_flush_macro = [&](const std::string& name, int32_t llx, int32_t lly, int32_t urx, int32_t ury) {
       Instance macro;
@@ -1112,7 +1112,7 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
       bar.set_pin_name(pname);
       bar.set_layer_name("M10");
       bar.set_core_port(true);
-      // Shallow 1.5um normal depth x 20um tangential width (< 6um T4 width along normal, >= 6um along tangent).
+      // Shallow 1.5um normal depth x 20um tangential width (< 6um M_TOP width along normal, >= 6um along tangent).
       bar.set_rect(2000, top_side ? 0 : 8500, 22000, top_side ? 1500 : 10000);
       pad.get_pg_pin_shapes().push_back(bar);
       db3.get_cell_master_map()[pad.get_name()] = pad;
@@ -1142,34 +1142,34 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     std::ifstream rpt3(directory + "/io_core_connect.rpt");
     const std::string text3{std::istreambuf_iterator<char>(rpt3), std::istreambuf_iterator<char>()};
     passed = check(text3.find("Connected ports: 2\nUnresolved ports: 0\n") != std::string::npos,
-                   "Flush core-boundary macros must connect wide shallow IO pads via step-up onto T4")
+                   "Flush core-boundary macros must connect wide shallow IO pads via step-up onto M_TOP")
              && passed;
     passed = check(text3.find("mode=step_up_extension") != std::string::npos && text3.find("segments=1") != std::string::npos,
-                   "Flush core-boundary macro connection must use single-layer T4 step_up_extension mode")
+                   "Flush core-boundary macro connection must use single-layer M_TOP step_up_extension mode")
              && passed;
 
     bool no_m10_iowire = true;
     bool has_bot_pin_via = false;
     bool has_top_pin_via = false;
-    bool has_bot_t4_iowire = false;
-    bool has_top_t4_iowire = false;
+    bool has_bot_top_iowire = false;
+    bool has_top_top_iowire = false;
     for (const auto& seg : db3.get_pg_segment_list()) {
       if (seg.get_type() == PGSegmentType::kIoWire && seg.get_layer_name() == "M10") {
         no_m10_iowire = false;
       }
-      if (seg.get_type() == PGSegmentType::kIoWire && seg.get_layer_name() == "T4") {
+      if (seg.get_type() == PGSegmentType::kIoWire && seg.get_layer_name() == "M_TOP") {
         const int32_t y1 = std::min(seg.get_start_y(), seg.get_end_y());
         const int32_t y2 = std::max(seg.get_start_y(), seg.get_end_y());
-        has_bot_t4_iowire |= seg.get_net_name() == "VDD_A" && y1 == 8500 && y2 == 20000;
-        has_top_t4_iowire |= seg.get_net_name() == "VSS_B" && y1 == 100000 && y2 == 111500;
+        has_bot_top_iowire |= seg.get_net_name() == "VDD_A" && y1 == 8500 && y2 == 20000;
+        has_top_top_iowire |= seg.get_net_name() == "VSS_B" && y1 == 100000 && y2 == 111500;
       }
-      if (seg.get_type() == PGSegmentType::kVia && seg.get_bottom_layer_name() == "M10" && seg.get_top_layer_name() == "T4") {
+      if (seg.get_type() == PGSegmentType::kVia && seg.get_bottom_layer_name() == "M10" && seg.get_top_layer_name() == "M_TOP") {
         has_bot_pin_via |= seg.get_net_name() == "VDD_A" && seg.get_start_y() >= 8500 && seg.get_start_y() <= 10000;
         has_top_pin_via |= seg.get_net_name() == "VSS_B" && seg.get_start_y() >= 110000 && seg.get_start_y() <= 111500;
       }
     }
-    passed = check(no_m10_iowire && has_bot_pin_via && has_top_pin_via && has_bot_t4_iowire && has_top_t4_iowire,
-                   "Step-up must punch M10->T4 stacked vias directly on IO pad pins and emit only single-layer T4 IOWIREs")
+    passed = check(no_m10_iowire && has_bot_pin_via && has_top_pin_via && has_bot_top_iowire && has_top_top_iowire,
+                   "Step-up must punch M10->M_TOP stacked vias directly on IO pad pins and emit only single-layer M_TOP IOWIREs")
              && passed;
   }
 

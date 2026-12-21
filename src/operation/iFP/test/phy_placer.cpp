@@ -230,7 +230,7 @@ bool testPowerChannel(int32_t narrow_width, bool expected_narrow_rows, bool plac
 
 bool testSparseRowGrid()
 {
-  // Regression 014: both 1200 DBU slivers disappear at some y, with usable rows on either side.
+  // Sparse-row regression: both 1200 DBU slivers disappear at some y, with usable rows on either side.
   initSparseRowFixture();
   Database& database = FPDM.getDatabase();
   const std::vector<Instance> original_macro_list = database.get_instance_list();
