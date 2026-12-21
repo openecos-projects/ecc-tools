@@ -19,6 +19,7 @@ INPUTS = {
     "lvs": ("harden_in.def.gz", "harden_in.v.gz"),
     "placement_map": ("cts_in.def.gz",),
     "power": ("route_in.def.gz", "route_in.v.gz"),
+    "placement_writeback": (),
     "pyplacedb_rows": (),
     "pyplacedb_timing": ("route_in.def.gz", "route_in.v.gz"),
     "sizing_mutation": ("route_in.def.gz", "route_in.v.gz"),
