@@ -402,22 +402,22 @@ std::vector<Test> intervalProcessTests()
          expectNear(interval.get_resistance_geometry().thickness, .1);
          fixture.extractAndExpect(.75);
        }},
-      {"scalar sheet resistance remains the interval fallback", [] {
-         const std::string body = R"(metal metal1 {Thickness .1 Resistance 99
-           RPSQ_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} VALUES {{.08} {.16}}})";
+      {"width-spacing sheet resistance works with and without polynomial thickness", [] {
+         const std::string body = R"(CONDUCTOR metal1 {THICKNESS=.1
+           RPSQ_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} VALUES {.08 .16}})";
          const std::string constant = R"( POLYNOMIAL_BASED_THICKNESS_VARIATION {
            DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0} WIDTH_RANGES {.1}
-           POLYNOMIAL_COEFFICIENTS {{0}} POLYNOMIAL_COEFFICIENTS {{0}} })";
+           POLYNOMIAL_COEFFICIENTS {0} POLYNOMIAL_COEFFICIENTS {0} })";
          for (bool has_polynomial : {false, true}) {
            ResistanceFixture fixture;
            fixture.loadInput(body + (has_polynomial ? constant : "") + "}");
            fixture.addGeometry();
-           fixture.extractAndExpect(495);
+           fixture.extractAndExpect(.6);
          }
        }},
       {"native via scalar resistance scales with cut area", [] {
          ResistanceFixture fixture;
-         fixture.loadInput("via via1 {Area .01 Resistance 4}");
+         fixture.loadInput("VIA via1 {AREA=.01 RPV=4}");
          fixture.addGeometry(true, 100, 200);
          fixture.extractAndExpect(2);
        }},

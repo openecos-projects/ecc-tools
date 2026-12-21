@@ -6,9 +6,9 @@
 
 namespace ircx::process_detail {
 
-Result<ProcessThicknessPolynomial> buildThicknessPolynomial(const Field& field, SyntaxKind kind, const ProcessUnits& units)
+Result<ProcessThicknessPolynomial> buildThicknessPolynomial(const Field& field)
 {
-  const auto valid = validateDeferredModel(field, units);
+  const auto valid = validateDeferredModel(field);
   if (!valid) return valid.error;
   ProcessThicknessPolynomial model;
   for (const auto& child : field.children) {
@@ -23,40 +23,34 @@ Result<ProcessThicknessPolynomial> buildThicknessPolynomial(const Field& field, 
       }
       (density ? model.density_basis : model.width_basis) = key.starts_with("SI_") ? GeometryBasis::kFabricated : GeometryBasis::kDrawn;
     } else if (key == "WIDTH_RANGES") {
-      for (const auto& value : child.values) model.width_ranges.push_back(*units.convert(value, Dimension::kLength));
+      for (const auto& value : child.values) model.width_ranges.push_back(value.value);
     } else if (key == "DENSITY_BOUNDS_VS_WIDTH") {
       model.bounds_source = DensityBoundsSource::kExplicit;
       for (std::size_t i = 0; i < child.values.size(); i += 3) {
         const double minimum = child.values[i + 1].value, maximum = child.values[i + 2].value;
         if (minimum < 0 || maximum > 1)
           return fail(child, "invalid_table", "density bounds must be within [0,1]");
-        model.density_bounds.push_back({*units.convert(child.values[i], Dimension::kLength), minimum, maximum});
+        model.density_bounds.push_back({child.values[i].value, minimum, maximum});
       }
     } else if (key == "THICKNESS_BOUNDS") {
-      const double minimum = *units.convert(child.values[0], Dimension::kLength);
-      const double maximum = *units.convert(child.values[1], Dimension::kLength);
+      const double minimum = child.values[0].value;
+      const double maximum = child.values[1].value;
       if (minimum <= 0) return fail(child, "invalid_table", "minimum thickness must be positive");
       model.thickness_bounds = {minimum, maximum};
     }
   }
-  // Convert after collecting all powers; property order must not affect units.
   for (const auto& child : field.children) {
     if (child.key != "POLYNOMIAL_COEFFICIENTS") continue;
     auto& values = model.coefficients.emplace_back();
-    for (std::size_t i = 0; i < child.values.size(); ++i) {
-      const auto density_index = i / model.width_orders.size(), width_index = i % model.width_orders.size();
-      const auto source_index = kind == SyntaxKind::kTech ? width_index * model.density_orders.size() + density_index : i;
-      const double coefficient = child.values[source_index].value;
-      const double normalized = coefficient == 0 ? 0 : coefficient / std::pow(units.length, model.width_orders[i % model.width_orders.size()]);
-      if (!std::isfinite(normalized) || (coefficient != 0 && normalized == 0))
-        return fail(child, "invalid_table", "polynomial coefficient cannot be represented after unit conversion");
-      values.push_back(normalized);
+    values.reserve(child.values.size());
+    for (const auto& quantity : child.values) {
+      values.push_back(quantity.value);
     }
   }
   return model;
 }
 
-Status resolveThicknessPolynomial(ProcessConductor& conductor, const Field& layer, bool use_si_density, const ProcessUnits& units)
+Status resolveThicknessPolynomial(ProcessConductor& conductor, const Field& layer, bool use_si_density)
 {
   if (!conductor.get_thickness_polynomial()) return {};
   auto& model = *conductor.get_thickness_polynomial();
@@ -72,7 +66,7 @@ Status resolveThicknessPolynomial(ProcessConductor& conductor, const Field& laye
   if (const auto* window = find(layer, "DENSITY_BOX_WEIGHTING_FACTOR")) {
     if (window->values.size() != 2 || window->values[1].value != 1)
       return fail(*window, "invalid_table", "polynomial thickness requires one density window with unit weight");
-    const auto size = units.convert(window->values[0], Dimension::kLength);
+    const auto size = finiteValue(window->values[0], *window);
     if (!size) return size.error;
     if (*size <= 0 || *size > 500)
       return fail(*window, "invalid_table", "density window size must be within (0,500] micrometres");

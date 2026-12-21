@@ -42,35 +42,11 @@ namespace {
 constexpr double kMinPinPadResOhm = 1e-3;
 constexpr double kViaLandingSquares = 0.425;
 
-// Native process inputs may provide a nominal scalar alongside a spacing table.
-WireResistanceModel intervalResistanceModel(const ProcessConductor& conductor)
-{
-  if (!conductor.get_resistivity_by_width_thickness_table().get_is_empty()) {
-    return WireResistanceModel::kResistivityByWidthThickness;
-  }
-  if (conductor.get_resistivity() > 0) {
-    return WireResistanceModel::kResistivity;
-  }
-  if (!conductor.get_sheet_resistance_by_width_table().get_is_empty()) {
-    return WireResistanceModel::kSheetByWidth;
-  }
-  if (conductor.get_sheet_resistance() > 0) {
-    return WireResistanceModel::kSheet;
-  }
-  return conductor.get_resistance_model();
-}
-
-double temperatureFactor(double temperature, double nominal, double first, double second)
-{
-  const double delta = temperature - nominal;
-  return 1.0 + first * delta + second * delta * delta;
-}
-
 ProcessResult<double> evaluateWireResistance(Database& database, CornerData& corner_data, const ProcessConductor& conductor,
                                              TopoEdge& edge, std::span<EdgeEtchInterval> edge_intervals,
                                              const WireEndpoints& endpoints, std::span<const GTLRectInt> stdcell_pins)
 {
-  const auto model = intervalResistanceModel(conductor);
+  const auto model = conductor.get_resistance_model();
   if (model == WireResistanceModel::kNone) {
     return 0.0;
   }
@@ -171,44 +147,9 @@ ProcessResult<double> evaluateViaResistanceNative(Database& database, CornerData
   GTLRectInt& via_shape = edge.get_shape();
   const double x_span = (RCXUTIL.maxX(via_shape) - RCXUTIL.minX(via_shape)) * micron_per_dbu;
   const double y_span = (RCXUTIL.maxY(via_shape) - RCXUTIL.minY(via_shape)) * micron_per_dbu;
-  double length = std::max(x_span, y_span) * corner_data.get_half_node_scale_factor();
-  double width = std::min(x_span, y_span) * corner_data.get_half_node_scale_factor();
-
-  double length_etch = 0.0;
-  double width_etch = 0.0;
-  for (const auto& table : via.get_etch_table_list()) {
-    if (table.get_effect_type() == ProcessEffectType::kCapacitance) {
-      continue;
-    }
-    length_etch += table.get_length_table().query(width, length).value_or(0.0);
-    width_etch += table.get_width_table().query(width, length).value_or(0.0);
-  }
-  length = std::max(0.0, length - 2.0 * length_etch);
-  width = std::max(0.0, width - 2.0 * width_etch);
-
-  const double area = length * width;
-  if (!std::isfinite(area) || area <= 0.0) {
-    return "invalid resistance cut area for via " + via.get_layer_name();
-  }
-
-  double base = 0.0;
-  if (via.get_resistance() > 0.0) {
-    if (!std::isfinite(via.get_area()) || via.get_area() <= 0.0) {
-      return "RPV requires a positive finite AREA for via " + via.get_layer_name();
-    }
-    base = via.get_resistance() * (via.get_area() / area);
-    if (!std::isfinite(base) || base <= 0.0) {
-      return "invalid area-scaled resistance for via " + via.get_layer_name();
-    }
-  } else {
-    base = via.get_resistance_by_area_table().query(area).value_or(0.0);
-  }
-
-  double first = 0.0;
-  double second = 0.0;
-  via.query_tmpr_coefficient(area, first, second);
-  const double nominal = via.get_has_nominal_tmpr() ? via.get_nominal_tmpr() : corner_data.get_global_tmpr();
-  return base * temperatureFactor(corner_data.get_tmpr(), nominal, first, second);
+  const double length = std::max(x_span, y_span) * corner_data.get_half_node_scale_factor();
+  const double width = std::min(x_span, y_span) * corner_data.get_half_node_scale_factor();
+  return evaluateViaResistance(via, width, length, corner_data.get_tmpr(), corner_data.get_global_tmpr());
 }
 
 std::string extractNetResistance(Database& database, int32_t corner_idx, int32_t net_idx)
