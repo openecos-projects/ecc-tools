@@ -386,11 +386,11 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
   corner_b->set_height(4000);
   add_power_port(corner_b, "VDD");
 
-  auto* avdd_pad = layout->get_cell_master_list()->set_cell_master("PAD_AVDD");
-  avdd_pad->set_type("PAD");
-  avdd_pad->set_width(2000);
-  avdd_pad->set_height(5000);
-  add_power_port(avdd_pad, "VDD1");
+  auto* aux_pad = layout->get_cell_master_list()->set_cell_master("PAD_AUX");
+  aux_pad->set_type("PAD");
+  aux_pad->set_width(2000);
+  aux_pad->set_height(5000);
+  add_power_port(aux_pad, "VDD1");
 
   // Macro whose pin includes a higher-order CUT layer (VIA4) above MET4.
   auto* macro_master = layout->get_cell_master_list()->set_cell_master("MACRO_WITH_CUT_PIN");
@@ -425,8 +425,8 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
 
   idb::IdbSpecialNet* vdd_snet = design->get_special_net_list()->add_net("VDD");
   vdd_snet->set_connect_type(idb::IdbConnectType::kPower);
-  idb::IdbSpecialNet* avdd_snet = design->get_special_net_list()->add_net("PLL_AVDD");
-  avdd_snet->set_connect_type(idb::IdbConnectType::kPower);
+  idb::IdbSpecialNet* aux_snet = design->get_special_net_list()->add_net("AUX_VDD");
+  aux_snet->set_connect_type(idb::IdbConnectType::kPower);
 
   auto* fill_inst = design->createInstance("IO_FILL_0", "IO_FILL_A", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, 0, 0);
   design->connectPinToSpecialNet(fill_inst->get_pin("VDD"), vdd_snet);
@@ -442,7 +442,7 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
   auto* macro = design->createInstance("u_macro", "MACRO_WITH_CUT_PIN", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0,
                                        1000, 1000);
   const bool pg_pin_was_lazy = macro != nullptr && macro->find_existing_pin("VDD") == nullptr;
-  design->createInstance("pad_pll_avdd", "PAD_AVDD", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, 1000, 0);
+  design->createInstance("u_pad_aux_vdd", "PAD_AUX", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, 1000, 0);
 
   FPDM.getConfig() = Config();
   FPDM.getDatabase() = Database();
@@ -518,15 +518,15 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
                  "outputTrackList must include the outermost in-die track (200..3800 => 10 tracks)")
            && passed;
 
-  PGNet avdd_pg;
-  avdd_pg.set_name("PLL_AVDD");
-  avdd_pg.set_type(PGNetType::kPower);
-  avdd_pg.add_instance_pin("pad_pll_avdd", "VDD1");
-  db.get_pg_net_name_to_idx_map()["PLL_AVDD"] = 0;
-  db.get_pg_net_list().push_back(avdd_pg);
+  PGNet aux_pg;
+  aux_pg.set_name("AUX_VDD");
+  aux_pg.set_type(PGNetType::kPower);
+  aux_pg.add_instance_pin("u_pad_aux_vdd", "VDD1");
+  db.get_pg_net_name_to_idx_map()["AUX_VDD"] = 0;
+  db.get_pg_net_list().push_back(aux_pg);
   FPI.outputPGIOPinList();
-  idb::IdbPin* avdd_io = design->get_io_pin_list()->find_pin("PLL_AVDD");
-  passed = check(avdd_io != nullptr && avdd_io->is_special_net_pin() && avdd_io->get_term() != nullptr && avdd_io->get_term()->is_special_net(),
+  idb::IdbPin* aux_io = design->get_io_pin_list()->find_pin("AUX_VDD");
+  passed = check(aux_io != nullptr && aux_io->is_special_net_pin() && aux_io->get_term() != nullptr && aux_io->get_term()->is_special_net(),
                  "Standalone netlist supply PAD bound via scoped PG rule must export a + SPECIAL top-level pin")
            && passed;
   auto* macro_pin = macro == nullptr ? nullptr : macro->find_existing_pin("VDD");
@@ -570,7 +570,7 @@ bool testIOCellUnplacedSignalPinExport(const std::string& directory)
     return layer;
   };
   auto* met5 = add_routing("MET5", idb::IdbLayerDirection::kHorizontal, 100, 10000, 52000);
-  auto* t4m2 = add_routing("T4M2", idb::IdbLayerDirection::kVertical, 400, 20000, 400000);
+  auto* met6 = add_routing("MET6", idb::IdbLayerDirection::kVertical, 400, 20000, 400000);
 
   auto add_term_rect = [](idb::IdbCellMaster* master, const std::string& term_name, idb::IdbLayer* layer, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                           idb::IdbConnectType type = idb::IdbConnectType::kSignal) {
@@ -601,20 +601,20 @@ bool testIOCellUnplacedSignalPinExport(const std::string& directory)
   vdd_master->set_type("PAD");
   vdd_master->set_width(10000);
   vdd_master->set_height(10000);
-  add_term_rect(vdd_master, "VDD", t4m2, 1000, 1000, 9000, 9000, idb::IdbConnectType::kPower);
+  add_term_rect(vdd_master, "VDD", met6, 1000, 1000, 9000, 9000, idb::IdbConnectType::kPower);
 
   auto* wide_sig = layout->get_cell_master_list()->set_cell_master("IO_SIG_WIDE");
   wide_sig->set_type("PAD");
   wide_sig->set_width(30000);
   wide_sig->set_height(30000);
   add_term_rect(wide_sig, "PAD", met5, 2000, 2000, 8000, 8000);
-  add_term_rect(wide_sig, "PAD", t4m2, 2000, 1000, 28000, 27000);
+  add_term_rect(wide_sig, "PAD", met6, 2000, 1000, 28000, 27000);
 
   auto* narrow_sig = layout->get_cell_master_list()->set_cell_master("IO_SIG_NARROW");
   narrow_sig->set_type("PAD");
   narrow_sig->set_width(10000);
   narrow_sig->set_height(10000);
-  add_term_rect(narrow_sig, "PAD", t4m2, 4800, 2000, 5200, 7000);
+  add_term_rect(narrow_sig, "PAD", met6, 4800, 2000, 5200, 7000);
 
   idb::IdbDesign* design = def.get_design();
   design->set_design_name("IO_CELL_PORTS");
@@ -651,7 +651,7 @@ bool testIOCellUnplacedSignalPinExport(const std::string& directory)
       stale_port->set_coordinate(50000, 50000);
       idb::IdbLayerShape* stale_shape = stale_port->add_layer_shape();
       stale_shape->set_type_rect();
-      stale_shape->set_layer(t4m2);
+      stale_shape->set_layer(met6);
       stale_shape->add_rect(-200, -200, 200, 200);
       pin->set_location(50000, 50000);
       pin->set_orient(idb::IdbOrient::kN_R0);
@@ -760,7 +760,7 @@ bool testIOCellPGPhysicalPinExport(const std::string& directory)
     return layer;
   };
   auto* met4 = add_routing("MET4", idb::IdbLayerDirection::kHorizontal, 1, 200, 10000, 100000);
-  auto* t4m2 = add_routing("T4M2", idb::IdbLayerDirection::kVertical, 2, 400, 20000, 400000);
+  auto* met6 = add_routing("MET6", idb::IdbLayerDirection::kVertical, 2, 400, 20000, 400000);
 
   auto add_term_port = [](idb::IdbCellMaster* master, const std::string& term_name, idb::IdbLayer* layer, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                           idb::IdbConnectType type, idb::IdbPortClass port_class = idb::IdbPortClass::kNone) {
@@ -789,27 +789,27 @@ bool testIOCellPGPhysicalPinExport(const std::string& directory)
   filler->set_width(1000);
   filler->set_height(10000);
 
-  auto* pvdd = layout->get_cell_master_list()->set_cell_master("PVDD1");
-  pvdd->set_type("PAD");
-  pvdd->set_width(10000);
-  pvdd->set_height(20000);
+  auto* io_vdd = layout->get_cell_master_list()->set_cell_master("IO_VDD");
+  io_vdd->set_type("PAD");
+  io_vdd->set_width(10000);
+  io_vdd->set_height(20000);
   // Non-core port is intentionally smaller than the CLASS CORE port on the same
   // layer to verify non-core port preference.
-  add_term_port(pvdd, "VDD", met4, 1000, 2000, 9000, 8000, idb::IdbConnectType::kPower);
-  add_term_port(pvdd, "VDD", met4, 0, 10000, 10000, 20000, idb::IdbConnectType::kPower, idb::IdbPortClass::kCore);
+  add_term_port(io_vdd, "VDD", met4, 1000, 2000, 9000, 8000, idb::IdbConnectType::kPower);
+  add_term_port(io_vdd, "VDD", met4, 0, 10000, 10000, 20000, idb::IdbConnectType::kPower, idb::IdbPortClass::kCore);
 
-  auto* pvss = layout->get_cell_master_list()->set_cell_master("PVSS1");
-  pvss->set_type("PAD");
-  pvss->set_width(10000);
-  pvss->set_height(20000);
-  add_term_port(pvss, "VSS", met4, 0, 0, 10000, 10000, idb::IdbConnectType::kGround);
-  add_term_port(pvss, "VSS", t4m2, 2000, 2000, 8000, 12000, idb::IdbConnectType::kGround);
+  auto* io_vss = layout->get_cell_master_list()->set_cell_master("IO_VSS");
+  io_vss->set_type("PAD");
+  io_vss->set_width(10000);
+  io_vss->set_height(20000);
+  add_term_port(io_vss, "VSS", met4, 0, 0, 10000, 10000, idb::IdbConnectType::kGround);
+  add_term_port(io_vss, "VSS", met6, 2000, 2000, 8000, 12000, idb::IdbConnectType::kGround);
 
   auto* sig_master = layout->get_cell_master_list()->set_cell_master("IO_SIG");
   sig_master->set_type("PAD");
   sig_master->set_width(10000);
   sig_master->set_height(20000);
-  add_term_port(sig_master, "PAD", t4m2, 2000, 2000, 8000, 12000, idb::IdbConnectType::kSignal);
+  add_term_port(sig_master, "PAD", met6, 2000, 2000, 8000, 12000, idb::IdbConnectType::kSignal);
 
   idb::IdbDesign* design = def.get_design();
   design->set_design_name("IO_CELL_PG_PINS");
@@ -834,8 +834,8 @@ bool testIOCellPGPhysicalPinExport(const std::string& directory)
     "corner": {"master": "CORNER"},
     "signal_masters": ["IO_SIG"],
     "power_members": [
-      {"master": "PVDD1", "pin": "VDD", "net_pattern": ["VDD"]},
-      {"master": "PVSS1", "pin": "VSS", "net_pattern": ["VSS"]}
+      {"master": "IO_VDD", "pin": "VDD", "net_pattern": ["VDD"]},
+      {"master": "IO_VSS", "pin": "VSS", "net_pattern": ["VSS"]}
     ],
     "filler_masters": [{"master": "IO_FILL", "width_micron": 1.0}]
   })";
@@ -975,8 +975,8 @@ bool testIOCellPGPhysicalPinExport(const std::string& directory)
     return ok;
   };
 
-  passed = verify_pg_pin("VDD", "PVDD1", "MET4", idb::IdbConnectType::kPower, true) && passed;
-  passed = verify_pg_pin("VSS", "PVSS1", "T4M2", idb::IdbConnectType::kGround, false) && passed;
+  passed = verify_pg_pin("VDD", "IO_VDD", "MET4", idb::IdbConnectType::kPower, true) && passed;
+  passed = verify_pg_pin("VSS", "IO_VSS", "MET6", idb::IdbConnectType::kGround, false) && passed;
 
   const std::string verilog_path = directory + "/io_cell_pg_pins.v";
   idb::VerilogWriter(verilog_path.c_str(), {}, *rd, false).writeModule();
@@ -1041,25 +1041,25 @@ bool testIOCellRingCellsExport(const std::string& directory)
   filler->set_width(1000);
   filler->set_height(10000);
 
-  auto* pvdd = layout->get_cell_master_list()->set_cell_master("PVDD1");
-  pvdd->set_type("PAD");
-  pvdd->set_width(10000);
-  pvdd->set_height(20000);
-  add_term_port(pvdd, "VDD", idb::IdbConnectType::kPower);
+  auto* io_vdd = layout->get_cell_master_list()->set_cell_master("IO_VDD");
+  io_vdd->set_type("PAD");
+  io_vdd->set_width(10000);
+  io_vdd->set_height(20000);
+  add_term_port(io_vdd, "VDD", idb::IdbConnectType::kPower);
 
-  auto* pvss = layout->get_cell_master_list()->set_cell_master("PVSS1");
-  pvss->set_type("PAD");
-  pvss->set_width(10000);
-  pvss->set_height(20000);
-  add_term_port(pvss, "VSS", idb::IdbConnectType::kGround);
+  auto* io_vss = layout->get_cell_master_list()->set_cell_master("IO_VSS");
+  io_vss->set_type("PAD");
+  io_vss->set_width(10000);
+  io_vss->set_height(20000);
+  add_term_port(io_vss, "VSS", idb::IdbConnectType::kGround);
 
-  auto* pvddpoc = layout->get_cell_master_list()->set_cell_master("PVDDPOC");
-  pvddpoc->set_type("PAD");
-  pvddpoc->set_width(10000);
-  pvddpoc->set_height(20000);
-  add_term_port(pvddpoc, "POC", idb::IdbConnectType::kGround);
-  add_term_port(pvddpoc, "VDD", idb::IdbConnectType::kPower);
-  add_term_port(pvddpoc, "VSS", idb::IdbConnectType::kGround);
+  auto* poc_cell = layout->get_cell_master_list()->set_cell_master("POC_CELL");
+  poc_cell->set_type("PAD");
+  poc_cell->set_width(10000);
+  poc_cell->set_height(20000);
+  add_term_port(poc_cell, "POC", idb::IdbConnectType::kGround);
+  add_term_port(poc_cell, "VDD", idb::IdbConnectType::kPower);
+  add_term_port(poc_cell, "VSS", idb::IdbConnectType::kGround);
 
   auto* sig_master = layout->get_cell_master_list()->set_cell_master("IO_SIG");
   sig_master->set_type("PAD");
@@ -1089,10 +1089,10 @@ bool testIOCellRingCellsExport(const std::string& directory)
       "corner": {"master": "CORNER"},
       "signal_masters": ["IO_SIG"],
       "power_members": [
-        {"master": "PVDD1", "pin": "VDD", "net_pattern": ["VDD"]},
-        {"master": "PVSS1", "pin": "VSS", "net_pattern": ["VSS"]}
+        {"master": "IO_VDD", "pin": "VDD", "net_pattern": ["VDD"]},
+        {"master": "IO_VSS", "pin": "VSS", "net_pattern": ["VSS"]}
       ],
-      "ring_cells": [{"master": "PVDDPOC", "count": )"
+      "ring_cells": [{"master": "POC_CELL", "count": )"
                             << poc_count << R"(}],
       "filler_masters": [{"master": "IO_FILL", "width_micron": 1.0}]
     })";
@@ -1149,27 +1149,27 @@ bool testIOCellRingCellsExport(const std::string& directory)
                      && cap2_text.find("left (DBU): line=180000 power=20000 signal=0 free=160000") != std::string::npos,
                  "checkCapacity must account for ring_cells on the freest sides")
            && passed;
-  passed = check(design->get_instance_list()->find_instance("IO_RING_PVDDPOC_0") != nullptr
-                     && design->get_instance_list()->find_instance("IO_RING_PVDDPOC_1") != nullptr,
-                 "count=2 must create IO_RING_PVDDPOC_0 and IO_RING_PVDDPOC_1")
+  passed = check(design->get_instance_list()->find_instance("IO_RING_POC_CELL_0") != nullptr
+                     && design->get_instance_list()->find_instance("IO_RING_POC_CELL_1") != nullptr,
+                 "count=2 must create IO_RING_POC_CELL_0 and IO_RING_POC_CELL_1")
            && passed;
 
-  // Pass 2: lowering count=1 must remove stale IO_RING_PVDDPOC_1 and keep IO_RING_PVDDPOC_0
+  // Pass 2: lowering count=1 must remove stale IO_RING_POC_CELL_1 and keep IO_RING_POC_CELL_0
   // immediately abutting the Right-edge power package at (180000, 30000) W.
   passed = run_pass(1) && passed;
   std::ifstream cap1_stream(capacity_path);
   const std::string cap1_text((std::istreambuf_iterator<char>(cap1_stream)), std::istreambuf_iterator<char>());
   cap1_stream.close();
-  idb::IdbInstance* poc0 = design->get_instance_list()->find_instance("IO_RING_PVDDPOC_0");
+  idb::IdbInstance* poc0 = design->get_instance_list()->find_instance("IO_RING_POC_CELL_0");
   passed = check(cap1_text.find("right (DBU): line=180000 power=20000 signal=0 free=150000") != std::string::npos
                      && cap1_text.find("top (DBU): line=180000 power=20000 signal=0 free=160000") != std::string::npos && poc0 != nullptr
-                     && design->get_instance_list()->find_instance("IO_RING_PVDDPOC_1") == nullptr,
+                     && design->get_instance_list()->find_instance("IO_RING_POC_CELL_1") == nullptr,
                  "Lowering ring_cells count must delete excess IO_RING_* instances")
            && passed;
   if (poc0 != nullptr) {
     passed = check(poc0->get_coordinate()->get_x() == 180000 && poc0->get_coordinate()->get_y() == 30000 && poc0->get_orient() == idb::IdbOrient::kW_R90
                        && poc0->is_fixed(),
-                   "IO_RING_PVDDPOC_0 must be FIXED immediately adjacent to the Right power group")
+                   "IO_RING_POC_CELL_0 must be FIXED immediately adjacent to the Right power group")
              && passed;
   }
   passed = check(design->get_io_pin_list()->find_pin("POC") == nullptr && design->get_io_pin_list()->get_pin_num() == 3,
@@ -1180,9 +1180,9 @@ bool testIOCellRingCellsExport(const std::string& directory)
   passed = check(idb::DefWrite(&def).writeDb(def_path.c_str()), "ring_cells DEF export must succeed") && passed;
   std::ifstream def_stream(def_path);
   const std::string def_text((std::istreambuf_iterator<char>(def_stream)), std::istreambuf_iterator<char>());
-  passed = check(def_text.find("IO_RING_PVDDPOC_0 PVDDPOC") != std::string::npos && def_text.find("IO_RING_PVDDPOC_1") == std::string::npos
+  passed = check(def_text.find("IO_RING_POC_CELL_0 POC_CELL") != std::string::npos && def_text.find("IO_RING_POC_CELL_1") == std::string::npos
                      && def_text.find("- POC ( * POC )") != std::string::npos && def_text.find("( PIN POC )") == std::string::npos,
-                 "DEF must contain IO_RING_PVDDPOC_0 and SPECIALNET POC without top-level PIN POC")
+                 "DEF must contain IO_RING_POC_CELL_0 and SPECIALNET POC without top-level PIN POC")
            && passed;
 
   idb::IdbDefService reloaded(layout);
@@ -1190,9 +1190,9 @@ bool testIOCellRingCellsExport(const std::string& directory)
     dmInst->set_idb_def_service(&reloaded);
     passed = run_pass(2) && passed;
     auto* rerun = reloaded.get_design();
-    passed
-        = check(rerun->get_instance_list()->find_instance("IO_RING_PVDDPOC_1") != nullptr, "Floorplanning the reloaded DEF must restore the second ring cell")
-          && passed;
+    passed = check(rerun->get_instance_list()->find_instance("IO_RING_POC_CELL_1") != nullptr,
+                   "Floorplanning the reloaded DEF must restore the second ring cell")
+             && passed;
     for (const std::string name : {"VDD", "VSS", "POC"}) {
       passed = check(rerun->get_special_net_list()->find_net(name) != nullptr && rerun->get_net_list()->find_net(name) == nullptr,
                      "Reload and rerun must preserve " + name + " in SPECIALNETS")

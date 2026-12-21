@@ -16,6 +16,7 @@
 // ***************************************************************************************
 
 #include <algorithm>
+#include <boost/polygon/polygon.hpp>
 #include <fstream>
 #include <set>
 
@@ -23,15 +24,20 @@
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
 #include "IdbArea.h"
+#include "IdbBlockages.h"
 #include "IdbHalo.h"
 #include "IdbNet.h"
 #include "IdbObs.h"
 #include "IdbOrientTransform.h"
 #include "IdbPins.h"
+#include "IdbRegularWire.h"
 #include "IdbSite.h"
 #include "IdbSpecialNet.h"
+#include "IdbSpecialWire.h"
 #include "IdbTerm.h"
 #include "IdbUnits.h"
+#include "IdbViaMaster.h"
+#include "IdbVias.h"
 #include "Logger.hpp"
 #include "PGNetValidation.hpp"
 #include "idm.h"
@@ -40,6 +46,45 @@
 namespace ifp {
 
 namespace {
+
+void appendCutBlockage(idb::IdbRoutingBlockage& blockage, std::vector<PGDesignCutObstacle>& obstacles)
+{
+  auto* layer = blockage.get_layer();
+  if (layer == nullptr || !layer->is_cut()) {
+    return;
+  }
+  namespace gtl = boost::polygon;
+  using namespace boost::polygon::operators;
+  using Rect = gtl::rectangle_data<int32_t>;
+  using RectSet = gtl::polygon_90_set_data<int32_t>;
+  auto add_rects = [](RectSet& region, const auto& rects) {
+    for (const auto* rect : rects) {
+      if (rect != nullptr) {
+        region += Rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+      }
+    }
+  };
+  RectSet blocked;
+  add_rects(blocked, blockage.get_rect_list());
+  if (auto* instance = blockage.get_instance()) {
+    // iDRC clips component blockages by same-layer port boxes. Its via
+    // enclosure boxes only apply to routing layers.
+    RectSet pins;
+    for (auto* pin : instance->get_pin_list()->get_pin_list()) {
+      for (auto* port : pin->get_port_box_list()) {
+        if (port != nullptr && port->get_layer() == layer) {
+          add_rects(pins, port->get_rect_list());
+        }
+      }
+    }
+    blocked -= pins;
+  }
+  std::vector<Rect> pieces;
+  gtl::get_max_rectangles(pieces, blocked);
+  for (const auto& rect : pieces) {
+    obstacles.push_back({layer->get_name(), {}, {gtl::xl(rect), gtl::yl(rect), gtl::xh(rect), gtl::yh(rect)}, std::max(0, blockage.get_min_spacing())});
+  }
+}
 
 bool isClockTerm(const idb::IdbTerm& term)
 {
@@ -158,6 +203,7 @@ void FPInterface::input(std::map<std::string, std::any>& config_map)
 
 void FPInterface::wrapDatabase()
 {
+  clearPGViaCaches();
   FPDM.getDatabase().get_instance_rename_map().clear();
   FPDM.getDatabase().get_macro_routing_blockage_list().clear();
   wrapMicronDBU();
@@ -296,17 +342,33 @@ void FPInterface::wrapCellMasterMap()
       }
       int32_t port_idx = 0;
       for (idb::IdbPort* port : term->get_port_list()) {
-        for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
-          if (!shape->get_layer()->is_routing()) {
-            continue;
+        if (port == nullptr) {
+          ++port_idx;
+          continue;
+        }
+        auto import_shape = [&](idb::IdbLayerShape* shape, const idb::IdbCoordinate<int32_t>* via_center = nullptr) {
+          auto* layer = shape != nullptr ? shape->get_layer() : nullptr;
+          if (layer == nullptr || (!layer->is_cut() && (via_center != nullptr || !layer->is_routing()))) {
+            return;
           }
           for (idb::IdbRect* rect : shape->get_rect_list()) {
+            if (rect == nullptr) {
+              continue;
+            }
             InstancePinShape pin_shape;
             pin_shape.set_pin_name(term->get_name());
-            pin_shape.set_layer_name(shape->get_layer()->get_name());
+            pin_shape.set_layer_name(layer->get_name());
             pin_shape.set_port_idx(port_idx);
             pin_shape.set_core_port(port->get_port_class() == idb::IdbPortClass::kCore);
             pin_shape.set_rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+            if (via_center != nullptr) {
+              cell_master.get_pin_via_cuts().push_back({via_center->get_x(), via_center->get_y(), pin_shape});
+              continue;
+            }
+            if (layer->is_cut()) {
+              cell_master.get_pin_cut_shapes().push_back(pin_shape);
+              continue;
+            }
             (pg ? cell_master.get_pg_pin_shapes() : cell_master.get_obstruction_shapes()).push_back(pin_shape);
             if (!pg) {
               cell_master.get_signal_pin_shapes().push_back(pin_shape);
@@ -314,6 +376,15 @@ void FPInterface::wrapCellMasterMap()
               center_y += 0.5 * rect->get_low_y() + 0.5 * rect->get_high_y();
               ++rectangles;
             }
+          }
+        };
+        for (auto* shape : port->get_layer_shape()) {
+          import_shape(shape);
+        }
+        for (auto* via : port->get_via_list()) {
+          auto* master = via != nullptr ? via->peek_instance() : nullptr;
+          if (master != nullptr && via->get_coordinate() != nullptr) {
+            import_shape(master->get_cut_layer_shape(), via->get_coordinate());
           }
         }
         ++port_idx;
@@ -323,18 +394,35 @@ void FPInterface::wrapCellMasterMap()
       }
     }
     // IDB OBS rectangles are already normalized to the pin frame.
+    auto* property = idb_cell_master->get_macro_property();
     for (auto* obs : idb_cell_master->get_obs_list()) {
+      if (obs == nullptr) {
+        continue;
+      }
       for (auto* obs_layer : obs->get_obs_layer_list()) {
-        auto* shape = obs_layer->get_shape();
-        if (shape->get_layer() == nullptr || !shape->get_layer()->is_routing()) {
+        auto* shape = obs_layer != nullptr ? obs_layer->get_shape() : nullptr;
+        if (shape == nullptr || shape->get_layer() == nullptr) {
           continue;
         }
+        auto* layer = shape->get_layer();
+        if (!layer->is_routing() && !layer->is_cut()) {
+          continue;
+        }
+        auto* spacing = property != nullptr ? property->find_obs_spacing(layer) : nullptr;
         for (auto* rect : shape->get_rect_list()) {
+          if (rect == nullptr) {
+            continue;
+          }
           InstancePinShape obstruction;
-          obstruction.set_layer_name(shape->get_layer()->get_name());
+          obstruction.set_layer_name(layer->get_name());
+          obstruction.set_obs_spacing(spacing != nullptr ? std::max(0, spacing->get_min_spacing()) : 0);
           obstruction.set_rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-          cell_master.get_obstruction_shapes().push_back(obstruction);
-          cell_master.get_obs_only_shapes().push_back(obstruction);
+          if (layer->is_cut()) {
+            cell_master.get_cut_obstruction_shapes().push_back(obstruction);
+          } else {
+            cell_master.get_obstruction_shapes().push_back(obstruction);
+            cell_master.get_obs_only_shapes().push_back(obstruction);
+          }
         }
       }
     }
@@ -354,6 +442,69 @@ std::vector<InstancePinShape> FPInterface::getPlacedShapes(const Instance& insta
     shape.set_rect(rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y());
   }
   return placed;
+}
+
+std::vector<InstancePinShape> FPInterface::getPlacedPinCutShapes(const Instance& instance, const CellMaster& master)
+{
+  auto placed = getPlacedShapes(instance, master.get_pin_cut_shapes());
+  placed.reserve(placed.size() + master.get_pin_via_cuts().size());
+  idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
+  idb::IdbOrientTransform transform(unwrapPlacementOrientation(instance.get_orient()), &origin, master.get_width(), master.get_height());
+  for (const auto& via : master.get_pin_via_cuts()) {
+    idb::IdbCoordinate<int32_t> center(instance.get_x() + via.center_x, instance.get_y() + via.center_y);
+    transform.transformCoordinate(&center);
+    const auto& cut = via.relative_cut;
+    placed.emplace_back(cut).set_rect(center.get_x() + cut.get_ll_x(), center.get_y() + cut.get_ll_y(), center.get_x() + cut.get_ur_x(),
+                                      center.get_y() + cut.get_ur_y());
+  }
+  return placed;
+}
+
+std::vector<PGDesignCutObstacle> FPInterface::getDesignCutObstacles(const std::set<std::string>& replaced_special_nets)
+{
+  std::vector<PGDesignCutObstacle> obstacles;
+  auto* design = dmInst->get_idb_design();
+  if (design == nullptr) {
+    return obstacles;
+  }
+  for (auto* blockage : design->get_blockage_list()->get_blockage_list()) {
+    if (blockage != nullptr && blockage->is_routing_blockage()) {
+      appendCutBlockage(*static_cast<idb::IdbRoutingBlockage*>(blockage), obstacles);
+    }
+  }
+
+  auto append_vias = [&](auto* segment, const std::string& net_name) {
+    for (auto* via : segment->get_via_list()) {
+      if (via == nullptr || via->peek_instance() == nullptr) {
+        continue;
+      }
+      auto cuts = via->get_cut_layer_shape();
+      auto* layer = cuts.get_layer();
+      if (layer == nullptr || !layer->is_cut()) {
+        continue;
+      }
+      for (const auto* rect : cuts.get_rect_list()) {
+        if (rect != nullptr) {
+          obstacles.push_back({layer->get_name(), net_name, {rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()}});
+        }
+      }
+    }
+  };
+  for (auto* net : design->get_net_list()->get_net_list()) {
+    const auto name = net->get_net_name();
+    net->for_each_segment([&](auto* segment) { append_vias(segment, name); });
+  }
+  for (auto* net : design->get_special_net_list()->get_net_list()) {
+    if (replaced_special_nets.contains(net->get_net_name())) {
+      continue;
+    }
+    for (auto* wire : net->get_wire_list()->get_wire_list()) {
+      for (auto* segment : wire->get_segment_list()) {
+        append_vias(segment, net->get_net_name());
+      }
+    }
+  }
+  return obstacles;
 }
 
 void FPInterface::wrapRoutingLayerList()

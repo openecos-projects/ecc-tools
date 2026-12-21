@@ -48,6 +48,7 @@ bool IOCellPlacer::place()
   }
   verifyPlacement();
   normalizePowerInstanceNames();
+  verifyAdjacencies();
   warnUnusedPowerPads();
   bindIOPins();
   return true;

@@ -44,7 +44,7 @@ void PDNGenerator::pruneDeadEndStripes()
   };
 
   // PG pin shapes of placed macros/pads.  Standard-cell PG pins are on the
-  // lower layers and are irrelevant to a MET4/T4M2/RDL stripe.
+  // lower layers and are irrelevant to an upper-layer PG stripe.
   std::map<std::string, std::vector<InstancePinShape>> pin_shapes_by_layer;
   for (auto& instance : database.get_instance_list()) {
     if (!instance.get_placed() || instance.is_delete_instance()) {

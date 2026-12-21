@@ -22,6 +22,14 @@
 
 namespace ifp {
 
+// IDB transforms the pin via center and leaves the master cut offsets unchanged.
+struct PinViaCut
+{
+  int32_t center_x = 0;
+  int32_t center_y = 0;
+  InstancePinShape relative_cut;
+};
+
 class CellMaster
 {
  public:
@@ -46,8 +54,14 @@ class CellMaster
   const std::map<std::string, PGNetType>& get_pg_pin_types() const { return _pg_pin_types; }
   std::vector<InstancePinShape>& get_pg_pin_shapes() { return _pg_pin_shapes; }
   const std::vector<InstancePinShape>& get_pg_pin_shapes() const { return _pg_pin_shapes; }
+  std::vector<InstancePinShape>& get_pin_cut_shapes() { return _pin_cut_shapes; }
+  const std::vector<InstancePinShape>& get_pin_cut_shapes() const { return _pin_cut_shapes; }
+  std::vector<PinViaCut>& get_pin_via_cuts() { return _pin_via_cuts; }
+  const std::vector<PinViaCut>& get_pin_via_cuts() const { return _pin_via_cuts; }
   std::vector<InstancePinShape>& get_obstruction_shapes() { return _obstruction_shapes; }
   const std::vector<InstancePinShape>& get_obstruction_shapes() const { return _obstruction_shapes; }
+  std::vector<InstancePinShape>& get_cut_obstruction_shapes() { return _cut_obstruction_shapes; }
+  const std::vector<InstancePinShape>& get_cut_obstruction_shapes() const { return _cut_obstruction_shapes; }
   bool get_symmetry_x() const { return _symmetry_x; }
   bool get_symmetry_y() const { return _symmetry_y; }
 
@@ -70,7 +84,10 @@ class CellMaster
   void set_sequential(bool sequential) { _sequential = sequential; }
   void set_signal_pin_count(int32_t count) { _signal_pin_count = count; }
   void set_signal_pin_shapes(const std::vector<InstancePinShape>& shapes) { _signal_pin_shapes = shapes; }
+  void set_pin_cut_shapes(const std::vector<InstancePinShape>& shapes) { _pin_cut_shapes = shapes; }
+  void set_pin_via_cuts(const std::vector<PinViaCut>& cuts) { _pin_via_cuts = cuts; }
   void set_obs_only_shapes(const std::vector<InstancePinShape>& shapes) { _obs_only_shapes = shapes; }
+  void set_cut_obstruction_shapes(const std::vector<InstancePinShape>& shapes) { _cut_obstruction_shapes = shapes; }
   void set_pin_directions(const std::map<std::string, IOPinDirection>& directions) { _pin_directions = directions; }
   void set_pin_centers_dbu(const std::map<std::string, std::pair<double, double>>& centers) { _pin_centers_dbu = centers; }
   void set_symmetry_x(bool value) { _symmetry_x = value; }
@@ -95,7 +112,10 @@ class CellMaster
   std::map<std::string, std::pair<double, double>> _pin_centers_dbu;
   std::map<std::string, PGNetType> _pg_pin_types;
   std::vector<InstancePinShape> _pg_pin_shapes;
+  std::vector<InstancePinShape> _pin_cut_shapes;
+  std::vector<PinViaCut> _pin_via_cuts;
   std::vector<InstancePinShape> _obstruction_shapes;
+  std::vector<InstancePinShape> _cut_obstruction_shapes;
   bool _symmetry_x = false;
   bool _symmetry_y = false;
 };
