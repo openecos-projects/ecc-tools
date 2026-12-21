@@ -16,8 +16,10 @@
 // ***************************************************************************************
 
 #include <algorithm>
+#include <boost/functional/hash.hpp>
 #include <climits>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "DataManager.hpp"
@@ -36,6 +38,9 @@
 namespace ifp {
 
 namespace {
+
+constexpr size_t kMaxViaCacheEntries = 2048;
+constexpr size_t kMaxCachedCuts = 128 * 1024;
 
 int32_t coreViaHeightLimit(idb::IdbLayerRouting* routing_layer, const std::vector<idb::IdbCellMaster*>& masters, int32_t via_width, int32_t grid)
 {
@@ -408,29 +413,37 @@ void extendStripesForVias(std::vector<PGSegment>& pg_segment_list, size_t& adjus
   adjusted_via_count = via_count;
 }
 
-std::vector<idb::IdbLayerCut*> resolvePGViaCutLayers(const PGSegment& pg_segment)
+std::vector<idb::IdbLayerCut*> interveningCuts(const std::string& bottom_name, const std::string& top_name)
 {
-  auto* idb_layout = dmInst->get_idb_layout();
-  if (idb_layout == nullptr || idb_layout->get_layers() == nullptr) {
+  auto* layout = dmInst->get_idb_layout();
+  auto* layers = layout != nullptr ? layout->get_layers() : nullptr;
+  if (layers == nullptr) {
     return {};
   }
-  auto* layers = idb_layout->get_layers();
-  auto* bottom = layers->find_layer(pg_segment.get_bottom_layer_name());
-  auto* top = layers->find_layer(pg_segment.get_top_layer_name());
+  auto* bottom = layers->find_layer(bottom_name);
+  auto* top = layers->find_layer(top_name);
   if (bottom == nullptr || top == nullptr || !bottom->is_routing() || !top->is_routing() || bottom == top) {
     return {};
   }
+  return layers->find_cut_layer_list(bottom_name, top_name);
+}
+
+std::vector<idb::IdbLayerCut*> resolvePGViaCutLayers(const PGSegment& segment)
+{
+  auto cuts = interveningCuts(segment.get_bottom_layer_name(), segment.get_top_layer_name());
+  if (cuts.empty() || (!segment.get_cut_layer_name().empty() && (cuts.size() != 1 || cuts.front()->get_name() != segment.get_cut_layer_name()))) {
+    return {};
+  }
+  auto* layers = dmInst->get_idb_layout()->get_layers();
+  auto* bottom = layers->find_layer(segment.get_bottom_layer_name());
+  auto* top = layers->find_layer(segment.get_top_layer_name());
   if (bottom->get_order() > top->get_order()) {
     std::swap(bottom, top);
   }
-  auto cuts = layers->find_cut_layer_list(bottom->get_name(), top->get_name());
-  if (!pg_segment.get_cut_layer_name().empty() && (cuts.size() != 1 || cuts.front()->get_name() != pg_segment.get_cut_layer_name())) {
-    return {};
-  }
-  idb::IdbLayer* current = bottom;
+  auto* current = bottom;
   for (auto* cut : cuts) {
     auto* rule = cut->get_via_rule();
-    if (rule == nullptr || rule->get_layer_bottom() != current || rule->get_layer_top() == nullptr) {
+    if (rule == nullptr || rule->get_layer_bottom() != current || rule->get_layer_cut() != cut || rule->get_layer_top() == nullptr) {
       return {};
     }
     current = rule->get_layer_top();
@@ -441,91 +454,509 @@ std::vector<idb::IdbLayerCut*> resolvePGViaCutLayers(const PGSegment& pg_segment
   return cuts;
 }
 
-std::pair<int32_t, int32_t> resolveCutPitch(idb::IdbLayerCut* idb_cut_layer, idb::IdbViaRuleGenerate* idb_via_rule)
+PGCutSpacingRule cutSpacings(idb::IdbLayerCut* cut, const std::vector<idb::IdbLayerCutSpacing*>& spacings)
 {
-  if (idb_via_rule == nullptr || idb_via_rule->get_cut_rect() == nullptr) {
-    return {0, 0};
+  int32_t diff_spacing = -1;
+  int32_t same_spacing = -1;
+  for (const auto* entry : spacings) {
+    if (entry == nullptr || entry->get_adjacent_cuts().has_value()) {
+      continue;
+    }
+    auto& spacing = entry->get_has_same_net() ? same_spacing : diff_spacing;
+    spacing = std::max(spacing, entry->get_spacing());
   }
+  PGCutSpacingRule rule;
+  rule.diff_net = std::max(0, diff_spacing);
+  // iDRC falls back to the first cut class of the last same-layer table.
+  if (diff_spacing < 0) {
+    for (const auto& table : cut->get_lef58_spacing_table()) {
+      if (table == nullptr || table->get_second_layer().has_value()) {
+        continue;
+      }
+      const auto& classes = table->get_cutclass();
+      if (classes.get_class_name1_list().empty() || classes.get_class_name2_list().empty()) {
+        continue;
+      }
+      const auto entry = classes.get_cut_spacing(0, 0);
+      const auto prl = table->get_prl();
+      rule.diff_net = std::max(0, entry.get_cut_spacing1().value_or(0));
+      rule.prl = prl ? prl->get_prl() : -1;
+      rule.prl_spacing = prl ? entry.get_cut_spacing2().value_or(-1) : -1;
+    }
+  }
+  rule.has_same_net = same_spacing >= 0;
+  rule.same_net = rule.has_same_net ? same_spacing : rule.diff_net;
+  return rule;
+}
+
+// IDB rules can be edited in place without replacing the layout or design.
+size_t cutRuleSignature(const std::vector<idb::IdbLayerCut*>& cuts)
+{
+  size_t hash = 0;
+  auto add = [&](auto... values) { (boost::hash_combine(hash, values), ...); };
+  for (auto* cut : cuts) {
+    auto* rule = cut->get_via_rule();
+    add(cut, rule);
+    if (rule == nullptr) {
+      continue;
+    }
+    add(rule->get_layer_cut(), rule->get_spacing_x(), rule->get_spacing_y());
+    for (auto* layer : {rule->get_layer_bottom(), rule->get_layer_top()}) {
+      add(layer, layer != nullptr ? layer->get_area() : 0);
+    }
+    if (auto* rect = rule->get_cut_rect()) {
+      add(rect->get_width(), rect->get_height());
+    }
+    for (auto* enclosure : {rule->get_enclosure_bottom(), rule->get_enclosure_top()}) {
+      add(enclosure);
+      if (enclosure != nullptr) {
+        add(enclosure->get_overhang_1(), enclosure->get_overhang_2());
+      }
+    }
+    const auto spacings = cut->get_spacings();
+    const auto limits = cutSpacings(cut, spacings);
+    add(limits.diff_net, limits.same_net, limits.has_same_net, limits.prl, limits.prl_spacing);
+    // resolveCutPitch also honors the single-rule floor for ADJACENTCUTS.
+    add(spacings.size() == 1 && spacings.front() != nullptr ? spacings.front()->get_spacing() : -1);
+    if (auto* array = cut->get_array_spacing()) {
+      add(array->get_cut_spacing(), array->get_array_cut_list().size());
+      for (const auto& entry : array->get_array_cut_list()) {
+        add(entry._array_cut, entry._array_spacing);
+      }
+    }
+  }
+  return hash;
+}
+
+std::pair<int32_t, int32_t> resolveCutPitch(idb::IdbLayerCut* cut, idb::IdbViaRuleGenerate* rule)
+{
+  const auto spacings = cut->get_spacings();
+  const auto limits = cutSpacings(cut, spacings);
+  const int32_t width = rule->get_cut_rect()->get_width();
+  const int32_t height = rule->get_cut_rect()->get_height();
+  auto pitch = [&](int32_t step, int32_t size, int32_t parallel) {
+    int64_t gap = std::max(1, limits.same_net);
+    // Keep the historical single-rule pitch floor, including ADJACENTCUTS.
+    if (spacings.size() == 1 && spacings[0] != nullptr) {
+      gap = std::max<int64_t>(gap, spacings[0]->get_spacing());
+    }
+    if (limits.sameNetUsesPrl()) {
+      gap = std::max(gap, -int64_t(limits.prl));
+      if (parallel > limits.prl) {
+        gap = std::max<int64_t>(gap, limits.prl_spacing);
+      }
+    }
+    return static_cast<int32_t>(std::clamp<int64_t>(size + gap, step, INT32_MAX));
+  };
+  return {pitch(rule->get_spacing_x(), width, height), pitch(rule->get_spacing_y(), height, width)};
+}
+
+// DEF export centers the array without an ORIGIN offset. For a grid-aligned
+// starting edge, the span must have an integral half-span in grid units.
+// Try both pitch parities and keep the largest array that fits.
+std::pair<int32_t, int32_t> fitCutAxis(int64_t available, int32_t size, int32_t min_pitch, int32_t grid)
+{
+  if (size % grid != 0 || available < size) {
+    return {};
+  }
+  int32_t best_count = 0;
+  int32_t best_pitch = 0;
+  const int64_t first = (int64_t(min_pitch) + grid - 1) / grid * grid;
+  for (int64_t pitch : {first, first + grid}) {
+    if (pitch > INT32_MAX) {
+      continue;
+    }
+    int32_t count = 1 + (available - size) / pitch;
+    auto aligned = [&](int32_t n) { return ((size + (n - 1) * pitch) / 2) % grid == 0; };
+    if (!aligned(count)) {
+      --count;
+    }
+    if (count > best_count && aligned(count)) {
+      best_count = count;
+      best_pitch = static_cast<int32_t>(pitch);
+    }
+  }
+  return {best_count, best_pitch};
+}
+
+idb::IdbRect cutBounds(const PGViaTransition& transition)
+{
+  const auto& geometry = transition.geometry;
+  auto* rect = transition.layer->get_via_rule()->get_cut_rect();
+  const int32_t width = rect->get_width() + (geometry.cut_col_num - 1) * geometry.cut_pitch_x;
+  const int32_t height = rect->get_height() + (geometry.cut_row_num - 1) * geometry.cut_pitch_y;
+  return {-width / 2, -height / 2, width - width / 2, height - height / 2};
+}
+
+std::string cutPattern(const PGViaTransition& transition)
+{
+  idb::IdbVias factory;
+  return factory.createViaPatternString(transition.geometry.cut_row_num, transition.geometry.cut_col_num, transition.layer->get_array_spacing());
+}
+
+// Build off-list so a probe or an infeasible upper transition leaves no DEF master.
+std::unique_ptr<idb::IdbVia> makeGeneratedVia(const PGViaTransition& transition)
+{
+  const auto& geometry = transition.geometry;
+  const int32_t cut_row_num = geometry.cut_row_num;
+  const int32_t cut_col_num = geometry.cut_col_num;
+  auto* idb_cut_layer = transition.layer;
+  auto* idb_via_rule = idb_cut_layer->get_via_rule();
   const int32_t cut_size_x = idb_via_rule->get_cut_rect()->get_width();
   const int32_t cut_size_y = idb_via_rule->get_cut_rect()->get_height();
-  int32_t cut_pitch_x = idb_via_rule->get_spacing_x();
-  int32_t cut_pitch_y = idb_via_rule->get_spacing_y();
-  const std::vector<idb::IdbLayerCutSpacing*> idb_cut_spacing_list = idb_cut_layer->get_spacings();
-  if (!idb_cut_spacing_list.empty()) {
-    const int32_t cut_spacing = idb_cut_spacing_list.front()->get_spacing();
-    cut_pitch_x = std::max(cut_pitch_x, cut_size_x + cut_spacing);
-    cut_pitch_y = std::max(cut_pitch_y, cut_size_y + cut_spacing);
+
+  auto idb_via = std::make_unique<idb::IdbVia>();
+  idb::IdbViaMaster* idb_via_master = idb_via->get_instance();
+  idb_via_master->set_type_generate();
+  idb::IdbViaMasterGenerate* idb_via_master_generate = idb_via_master->get_master_generate();
+  idb_via_master_generate->set_rule_name(idb_via_rule->get_name());
+  idb_via_master_generate->set_rule_generate(idb_via_rule);
+  idb_via_master_generate->set_layer_bottom(idb_via_rule->get_layer_bottom());
+  idb_via_master_generate->set_layer_cut(idb_cut_layer);
+  idb_via_master_generate->set_layer_top(idb_via_rule->get_layer_top());
+  idb_via_master_generate->set_cut_size(cut_size_x, cut_size_y);
+  idb_via_master_generate->set_cut_spacing(geometry.cut_pitch_x - cut_size_x, geometry.cut_pitch_y - cut_size_y);
+  idb_via_master_generate->set_cut_row_col(cut_row_num, cut_col_num);
+  idb_via_master->set_cut_row_col(cut_row_num, cut_col_num);
+  const std::string pattern_string = cutPattern(transition);
+  if (!pattern_string.empty()) {
+    idb_via_master_generate->set_patttern(pattern_string);
   }
-  return {cut_pitch_x, cut_pitch_y};
+  idb_via_master_generate->set_enclosure_bottom(geometry.bottom_enclosure_x, geometry.bottom_enclosure_y);
+  idb_via_master_generate->set_enclosure_top(geometry.top_enclosure_x, geometry.top_enclosure_y);
+
+  const auto bounds = cutBounds(transition);
+  for (int32_t row_idx = 0; row_idx < cut_row_num; ++row_idx) {
+    for (int32_t col_idx = 0; col_idx < cut_col_num; ++col_idx) {
+      if (idb_via_master_generate->get_patttern() != nullptr && !idb_via_master_generate->is_pattern_cut_exist(row_idx, col_idx)) {
+        continue;
+      }
+      const int32_t ll_x = bounds.get_low_x() + col_idx * geometry.cut_pitch_x;
+      const int32_t ll_y = bounds.get_low_y() + row_idx * geometry.cut_pitch_y;
+      idb_via_master_generate->add_cut_rect(ll_x, ll_y, ll_x + cut_size_x, ll_y + cut_size_y);
+    }
+  }
+  idb_via_master_generate->set_cut_bouding_rect(bounds.get_low_x(), bounds.get_low_y(), bounds.get_high_x(), bounds.get_high_y());
+  if (idb_via_master_generate->get_cut_rect_list().empty()) {
+    return nullptr;
+  }
+  idb_via_master->set_via_shape();
+  return idb_via;
+}
+
+bool validFixedCuts(std::vector<idb::IdbRect*> cuts, idb::IdbLayerCut* layer)
+{
+  const auto rule = cutSpacings(layer, layer->get_spacings());
+  const int64_t spacing = rule.same_net;
+  const int64_t prl = -int64_t(rule.prl);
+  const int64_t reach = rule.sameNetUsesPrl() ? std::max({spacing, prl, int64_t(rule.prl_spacing)}) : spacing;
+  std::sort(cuts.begin(), cuts.end(), [](const auto* a, const auto* b) { return a->get_low_x() < b->get_low_x(); });
+  for (size_t i = 0; i < cuts.size(); ++i) {
+    const auto* a = cuts[i];
+    for (size_t j = i + 1; j < cuts.size(); ++j) {
+      const auto* b = cuts[j];
+      // Signed gaps preserve parallel overlap for the two iDRC PRL windows.
+      const int64_t dx = int64_t(b->get_low_x()) - a->get_high_x();
+      if (dx > reach) {
+        break;
+      }
+      const int64_t dy = int64_t(std::max(a->get_low_y(), b->get_low_y())) - std::min(a->get_high_y(), b->get_high_y());
+      if ((dx <= 0 && dy <= 0) || (rule.sameNetUsesPrl() && ((dx < prl && dy < rule.prl_spacing) || (dy < prl && dx < rule.prl_spacing)))) {
+        return false;
+      }
+      const int64_t x = std::max<int64_t>(0, dx);
+      const int64_t y = std::max<int64_t>(0, dy);
+      if (x < spacing && y < spacing && x * x + y * y < spacing * spacing) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool compatibleVia(idb::IdbVia& via, const PGViaTransition& expected)
+{
+  auto* master = via.peek_instance();
+  if (master == nullptr || (!master->is_generate() && !master->is_fix())) {
+    return false;
+  }
+  auto* rule = expected.layer->get_via_rule();
+  const auto& geometry = expected.geometry;
+  const int32_t width = rule->get_cut_rect()->get_width();
+  const int32_t height = rule->get_cut_rect()->get_height();
+  if (master->is_generate()) {
+    auto* gen = master->get_master_generate();
+    if (gen == nullptr || gen->get_rule_name() != rule->get_name() || (gen->get_rule_generate() != nullptr && gen->get_rule_generate() != rule)
+        || gen->get_layer_bottom() != rule->get_layer_bottom() || gen->get_layer_cut() != expected.layer || gen->get_layer_top() != rule->get_layer_top()
+        || gen->get_cut_size_x() != width || gen->get_cut_size_y() != height || gen->get_cut_rows() != geometry.cut_row_num
+        || gen->get_cut_cols() != geometry.cut_col_num || gen->get_cut_spcing_x() != geometry.cut_pitch_x - width
+        || gen->get_cut_spcing_y() != geometry.cut_pitch_y - height) {
+      return false;
+    }
+    // A published dense master can outlive an edit that now requires a PATTERN.
+    const auto pattern = cutPattern(expected);
+    if (!pattern.empty() && (gen->get_patttern() == nullptr || gen->get_patttern()->get_pattern_string() != pattern)) {
+      return false;
+    }
+  }
+  const auto bounds = cutBounds(expected);
+  auto matches_pad = [&](idb::IdbLayerShape* shape, idb::IdbLayerRouting* layer, int32_t x, int32_t y) {
+    if (shape == nullptr || shape->get_layer() != layer || shape->get_rect_list_num() != 1) {
+      return false;
+    }
+    const auto* rect = shape->get_rect(0);
+    return rect != nullptr && rect->get_low_x() == bounds.get_low_x() - x && rect->get_high_x() == bounds.get_high_x() + x
+           && rect->get_low_y() == bounds.get_low_y() - y && rect->get_high_y() == bounds.get_high_y() + y;
+  };
+  auto* cuts = master->get_cut_layer_shape();
+  if (!matches_pad(master->get_bottom_layer_shape(), rule->get_layer_bottom(), geometry.bottom_enclosure_x, geometry.bottom_enclosure_y)
+      || !matches_pad(master->get_top_layer_shape(), rule->get_layer_top(), geometry.top_enclosure_x, geometry.top_enclosure_y)
+      || cuts == nullptr || cuts->get_layer() != expected.layer || cuts->get_rect_list().empty()) {
+    return false;
+  }
+  auto* layout = dmInst->get_idb_layout();
+  const int32_t grid = master->is_fix() && layout != nullptr ? std::max(1, layout->get_munufacture_grid()) : 1;
+  for (const auto* rect : cuts->get_rect_list()) {
+    if (rect == nullptr || int64_t(rect->get_high_x()) - rect->get_low_x() != width || int64_t(rect->get_high_y()) - rect->get_low_y() != height
+        || rect->get_low_x() < bounds.get_low_x() || rect->get_low_y() < bounds.get_low_y() || rect->get_high_x() > bounds.get_high_x()
+        || rect->get_high_y() > bounds.get_high_y()
+        || (grid > 1 && (rect->get_low_x() % grid || rect->get_low_y() % grid || rect->get_high_x() % grid || rect->get_high_y() % grid))) {
+      return false;
+    }
+  }
+  return !master->is_fix() || validFixedCuts(cuts->get_rect_list(), expected.layer);
+}
+
+struct PlannedVia
+{
+  idb::IdbVia* existing = nullptr;
+  std::unique_ptr<idb::IdbVia> pending;
+
+  idb::IdbVia* get() const { return existing != nullptr ? existing : pending.get(); }
+  idb::IdbVia* publish(idb::IdbVias& vias) { return existing != nullptr ? existing : vias.add_via(pending.release()); }
+};
+
+std::string viaName(idb::IdbLayerCut* cut, const PGSegment& segment)
+{
+  return cut->get_name() + "_" + std::to_string(segment.get_via_width()) + "x" + std::to_string(segment.get_via_height());
+}
+
+idb::IdbVia* findCompatibleVia(idb::IdbVias* vias, const PGViaTransition& transition, std::string& name)
+{
+  name = transition.name;
+  if (vias == nullptr || vias->get_via_list().empty()) {
+    return nullptr;
+  }
+  for (size_t suffix = 1; auto* existing = vias->find_via(name); ++suffix) {
+    if (compatibleVia(*existing, transition)) {
+      return existing;
+    }
+    name = transition.name + "_IFP_" + std::to_string(suffix);
+  }
+  return nullptr;
+}
+
+PlannedVia planVia(idb::IdbVias* vias, const PGViaTransition& transition)
+{
+  std::string name;
+  if (auto* existing = findCompatibleVia(vias, transition, name)) {
+    return {existing, nullptr};
+  }
+  auto via = makeGeneratedVia(transition);
+  if (via != nullptr) {
+    via->set_name(name);
+  }
+  return {nullptr, std::move(via)};
+}
+
+std::vector<PlannedVia> planViaStack(idb::IdbVias* vias, const std::vector<PGViaTransition>& transitions)
+{
+  std::vector<PlannedVia> stack;
+  stack.reserve(transitions.size());
+  for (const auto& transition : transitions) {
+    auto via = planVia(vias, transition);
+    if (via.get() == nullptr) {
+      return {};
+    }
+    stack.push_back(std::move(via));
+  }
+  return stack;
+}
+
+std::vector<InstancePinShape> placeViaShapes(const PGSegment& segment, const std::vector<PGViaLayerRect>& relative_shapes)
+{
+  std::vector<InstancePinShape> shapes;
+  shapes.reserve(relative_shapes.size());
+  for (const auto& rect : relative_shapes) {
+    auto& shape = shapes.emplace_back();
+    shape.set_layer_name(rect.layer_name);
+    shape.set_rect(segment.get_start_x() + rect.ll_x, segment.get_start_y() + rect.ll_y, segment.get_start_x() + rect.ur_x, segment.get_start_y() + rect.ur_y);
+  }
+  return shapes;
 }
 
 }  // namespace
 
+std::vector<std::string> FPInterface::getPGViaCutLayerNames(const std::string& bottom_layer_name, const std::string& top_layer_name)
+{
+  std::vector<std::string> names;
+  for (auto* cut : interveningCuts(bottom_layer_name, top_layer_name)) {
+    names.push_back(cut->get_name());
+  }
+  return names;
+}
+
+PGCutSpacingRule FPInterface::getCutLayerSpacingRule(const std::string& cut_layer_name)
+{
+  auto* layout = dmInst->get_idb_layout();
+  auto* layers = layout != nullptr ? layout->get_layers() : nullptr;
+  auto* cut = layers != nullptr ? dynamic_cast<idb::IdbLayerCut*>(layers->find_layer(cut_layer_name)) : nullptr;
+  return cut != nullptr ? cutSpacings(cut, cut->get_spacings()) : PGCutSpacingRule{};
+}
+
+int32_t FPInterface::getCutLayerSpacing(const std::string& cut_layer_name, bool same_net)
+{
+  const auto rule = getCutLayerSpacingRule(cut_layer_name);
+  return same_net ? rule.same_net : rule.diff_net;
+}
+
+void FPInterface::clearPGViaCaches()
+{
+  _pg_via_min_size_cache.clear();
+  _pg_via_stack_cache.clear();
+  _pg_via_plan_cache.clear();
+  _pg_via_cached_cuts = 0;
+  _core_obs_max_via_height_cache.clear();
+}
+
+FPInterface::PGViaKey FPInterface::getPGViaKey(const PGSegment& segment)
+{
+  auto* layout = dmInst->get_idb_layout();
+  return {layout, dmInst->get_idb_design(), layout != nullptr ? std::max(layout->get_munufacture_grid(), 1) : 1,
+          segment.get_bottom_layer_name(), segment.get_top_layer_name(), segment.get_cut_layer_name(),
+          segment.get_via_width(), segment.get_via_height(), segment.is_followpin_via(),
+          cutRuleSignature(interveningCuts(segment.get_bottom_layer_name(), segment.get_top_layer_name()))};
+}
+
+const std::vector<PGViaTransition>& FPInterface::getPGViaTransitions(const PGSegment& segment, const PGViaKey& key)
+{
+  if (auto it = _pg_via_stack_cache.find(key); it != _pg_via_stack_cache.end()) {
+    return it->second;
+  }
+  std::vector<PGViaTransition> transitions;
+  for (auto* cut : resolvePGViaCutLayers(segment)) {
+    auto effective = resolveEffectiveViaSegment(cut, segment);
+    const auto geometry = getIDBViaGeometry(cut, effective);
+    if (geometry.cut_row_num == 0 || geometry.cut_col_num == 0) {
+      transitions.clear();
+      break;
+    }
+    transitions.push_back({cut, viaName(cut, effective), geometry});
+  }
+  if (transitions.empty()) {
+    static const std::vector<PGViaTransition> empty;
+    return empty;
+  }
+  if (_pg_via_stack_cache.size() >= kMaxViaCacheEntries) {
+    _pg_via_stack_cache.clear();
+  }
+  return _pg_via_stack_cache.emplace(key, std::move(transitions)).first->second;
+}
+
+size_t FPInterface::getPGViaCutCount(PGSegment& pg_segment)
+{
+  auto* design = dmInst->get_idb_design();
+  auto* vias = design != nullptr ? design->get_via_list() : nullptr;
+  size_t total = 0;
+  for (const auto& transition : getPGViaTransitions(pg_segment, getPGViaKey(pg_segment))) {
+    std::string name;
+    if (auto* existing = findCompatibleVia(vias, transition, name)) {
+      total += existing->peek_instance()->get_cut_layer_shape()->get_rect_list().size();
+      continue;
+    }
+    const size_t rows = transition.geometry.cut_row_num;
+    const size_t cols = transition.geometry.cut_col_num;
+    const auto pattern = cutPattern(transition);
+    if (pattern.empty()) {
+      total += rows * cols;
+      continue;
+    }
+    idb::IdbViaMasterRulePattern occupancy;
+    occupancy.set_pattern(pattern, rows, cols);
+    size_t occupied = 0;
+    for (size_t row = 0; row < rows; ++row) {
+      for (size_t col = 0; col < cols; ++col) {
+        occupied += occupancy.is_cut_exist(row, col);
+      }
+    }
+    if (occupied == 0) {
+      return 0;
+    }
+    total += occupied;
+  }
+  return total;
+}
+
+std::shared_ptr<const PGViaPlan> FPInterface::getPGViaPlan(const PGSegment& segment)
+{
+  const auto key = getPGViaKey(segment);
+  const auto& transitions = getPGViaTransitions(segment, key);
+  if (transitions.empty()) {
+    return nullptr;
+  }
+  auto* design = dmInst->get_idb_design();
+  auto* vias = design != nullptr ? design->get_via_list() : nullptr;
+  // Only cache unshadowed technology geometry. Check names in the live list
+  // even when reset and repopulation leave its address and size unchanged.
+  const bool cacheable = vias == nullptr || vias->get_via_list().empty()
+                         || std::none_of(transitions.begin(), transitions.end(), [&](const auto& t) { return vias->find_via(t.name) != nullptr; });
+  if (cacheable) {
+    if (auto it = _pg_via_plan_cache.find(key); it != _pg_via_plan_cache.end()) {
+      return it->second;
+    }
+  }
+  const auto stack = planViaStack(cacheable ? nullptr : vias, transitions);
+  if (stack.empty()) {
+    return nullptr;
+  }
+  auto plan = std::make_shared<PGViaPlan>();
+  plan->metal_shapes.reserve(stack.size() * 2);
+  for (const auto& transition : stack) {
+    auto* via = transition.get();
+    // IDB's instance accessors include its placement. Store just the offsets.
+    const int32_t x = via->get_coordinate()->get_x();
+    const int32_t y = via->get_coordinate()->get_y();
+    auto append = [x, y](idb::IdbLayerShape shape, std::vector<PGViaLayerRect>& out) {
+      for (const auto* rect : shape.get_rect_list()) {
+        out.push_back({shape.get_layer()->get_name(), rect->get_low_x() - x, rect->get_low_y() - y, rect->get_high_x() - x, rect->get_high_y() - y});
+      }
+    };
+    append(via->get_bottom_layer_shape(), plan->metal_shapes);
+    append(via->get_top_layer_shape(), plan->metal_shapes);
+    append(via->get_cut_layer_shape(), plan->cut_shapes);
+  }
+  // Limit both the number of speculative sizes and the total retained cuts.
+  if (cacheable && plan->cut_shapes.size() <= kMaxCachedCuts) {
+    if (_pg_via_plan_cache.size() >= kMaxViaCacheEntries || _pg_via_cached_cuts + plan->cut_shapes.size() > kMaxCachedCuts) {
+      _pg_via_plan_cache.clear();
+      _pg_via_cached_cuts = 0;
+    }
+    _pg_via_cached_cuts += plan->cut_shapes.size();
+    _pg_via_plan_cache.emplace(key, plan);
+  }
+  return plan;
+}
+
 std::vector<InstancePinShape> FPInterface::getPGViaShapes(PGSegment& pg_segment)
 {
-  auto* idb_layout = dmInst->get_idb_layout();
-  if (idb_layout == nullptr || idb_layout->get_layers() == nullptr) {
-    return {};
-  }
-  const int32_t grid = std::max(idb_layout->get_munufacture_grid(), 1);
-  const std::string cache_key
-      = FPUTIL.getString(pg_segment.get_bottom_layer_name(), "|", pg_segment.get_top_layer_name(), "|", pg_segment.get_cut_layer_name(), "|",
-                         pg_segment.get_via_width(), "|", pg_segment.get_via_height(), "|", grid, "|", pg_segment.is_followpin_via() ? 1 : 0);
-  auto cache_iter = _pg_via_shapes_cache.find(cache_key);
-  if (cache_iter == _pg_via_shapes_cache.end()) {
-    const auto cuts = resolvePGViaCutLayers(pg_segment);
-    if (cuts.empty()) {
-      return {};
-    }
-    auto* idb_design = dmInst->get_idb_design();
-    auto* idb_via_list = idb_design != nullptr ? idb_design->get_via_list() : nullptr;
-    std::vector<PGViaLayerRect> relative_shapes;
-    relative_shapes.reserve(cuts.size() * 2);
-    for (auto* cut : cuts) {
-      PGSegment effective_segment = resolveEffectiveViaSegment(cut, pg_segment);
-      const std::string via_name
-          = cut->get_name() + "_" + std::to_string(effective_segment.get_via_width()) + "x" + std::to_string(effective_segment.get_via_height());
-      idb::IdbVia* existing = idb_via_list != nullptr ? idb_via_list->find_via(via_name) : nullptr;
-      if (existing != nullptr) {
-        for (auto layer_shape : {existing->get_bottom_layer_shape(), existing->get_top_layer_shape()}) {
-          for (auto* rect : layer_shape.get_rect_list()) {
-            relative_shapes.push_back({layer_shape.get_layer()->get_name(), rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-          }
-        }
-        continue;
-      }
-      // Compute enclosure shapes directly from the via rule without registering
-      // speculative candidate masters into the design's VIAS list.
-      auto* rule = cut->get_via_rule();
-      const PGViaGeometry geometry = getIDBViaGeometry(cut, effective_segment);
-      if (geometry.cut_row_num == 0 || geometry.cut_col_num == 0) {
-        return {};
-      }
-      const auto [cut_pitch_x, cut_pitch_y] = resolveCutPitch(cut, rule);
-      const int32_t cut_width = rule->get_cut_rect()->get_width() + (geometry.cut_col_num - 1) * cut_pitch_x;
-      const int32_t cut_height = rule->get_cut_rect()->get_height() + (geometry.cut_row_num - 1) * cut_pitch_y;
-      const int32_t cut_ll_x = -cut_width / 2;
-      const int32_t cut_ll_y = -cut_height / 2;
-      const int32_t cut_ur_x = cut_ll_x + cut_width;
-      const int32_t cut_ur_y = cut_ll_y + cut_height;
-      relative_shapes.push_back({rule->get_layer_bottom()->get_name(), cut_ll_x - geometry.bottom_enclosure_x, cut_ll_y - geometry.bottom_enclosure_y,
-                                 cut_ur_x + geometry.bottom_enclosure_x, cut_ur_y + geometry.bottom_enclosure_y});
-      relative_shapes.push_back({rule->get_layer_top()->get_name(), cut_ll_x - geometry.top_enclosure_x, cut_ll_y - geometry.top_enclosure_y,
-                                 cut_ur_x + geometry.top_enclosure_x, cut_ur_y + geometry.top_enclosure_y});
-    }
-    cache_iter = _pg_via_shapes_cache.emplace(cache_key, std::move(relative_shapes)).first;
-  }
+  const auto plan = getPGViaPlan(pg_segment);
+  return plan != nullptr ? placeViaShapes(pg_segment, plan->metal_shapes) : std::vector<InstancePinShape>{};
+}
 
-  std::vector<InstancePinShape> shapes;
-  shapes.reserve(cache_iter->second.size());
-  for (const auto& rect : cache_iter->second) {
-    InstancePinShape shape;
-    shape.set_layer_name(rect.layer_name);
-    shape.set_rect(pg_segment.get_start_x() + rect.ll_x, pg_segment.get_start_y() + rect.ll_y, pg_segment.get_start_x() + rect.ur_x,
-                   pg_segment.get_start_y() + rect.ur_y);
-    shapes.push_back(std::move(shape));
-  }
-  return shapes;
+std::vector<InstancePinShape> FPInterface::getPGViaCutShapes(PGSegment& pg_segment)
+{
+  const auto plan = getPGViaPlan(pg_segment);
+  return plan != nullptr ? placeViaShapes(pg_segment, plan->cut_shapes) : std::vector<InstancePinShape>{};
 }
 
 int32_t FPInterface::getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer, int32_t via_width)
@@ -540,12 +971,12 @@ int32_t FPInterface::getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer,
   const size_t eol_count = routing_layer->get_lef58_spacing_eol_list().size();
   const size_t has_table = (routing_layer->get_spacing_table() != nullptr && routing_layer->get_spacing_table()->is_parallel()) ? 1 : 0;
   const size_t rule_sig = (spacing_count << 16) ^ (eol_count << 1) ^ has_table;
-  const CoreObsViaCapKey cache_key{idb_layout, routing_layer, via_width, masters.size(), rule_sig};
+  const int32_t grid = std::max(idb_layout->get_munufacture_grid(), 1);
+  const CoreObsViaCapKey cache_key{idb_layout, routing_layer, via_width, grid, masters.size(), rule_sig};
   auto cache_iter = _core_obs_max_via_height_cache.find(cache_key);
   if (cache_iter != _core_obs_max_via_height_cache.end()) {
     return cache_iter->second;
   }
-  const int32_t grid = std::max(idb_layout->get_munufacture_grid(), 1);
   const int32_t resolved = coreViaHeightLimit(routing_layer, masters, via_width, grid);
   _core_obs_max_via_height_cache[cache_key] = resolved;
   return resolved;
@@ -612,65 +1043,58 @@ idb::IdbVia* FPInterface::getIDBVia(idb::IdbLayerCut* idb_cut_layer, PGSegment& 
     return nullptr;
   }
   PGSegment effective_segment = resolveEffectiveViaSegment(idb_cut_layer, pg_segment);
-  std::string via_name
-      = idb_cut_layer->get_name() + "_" + std::to_string(effective_segment.get_via_width()) + "x" + std::to_string(effective_segment.get_via_height());
-  idb::IdbVia* idb_via = dmInst->get_idb_design()->get_via_list()->find_via(via_name);
-  if (idb_via == nullptr) {
-    idb_via = buildIDBVia(via_name, idb_cut_layer, effective_segment);
+  return buildIDBVia(viaName(idb_cut_layer, effective_segment), idb_cut_layer, effective_segment);
+}
+
+idb::IdbVia* FPInterface::buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment)
+{
+  auto* design = dmInst->get_idb_design();
+  auto* vias = design != nullptr ? design->get_via_list() : nullptr;
+  if (vias == nullptr || idb_cut_layer == nullptr) {
+    return nullptr;
   }
-  return idb_via;
+  const auto geometry = getIDBViaGeometry(idb_cut_layer, pg_segment);
+  if (geometry.cut_row_num == 0 || geometry.cut_col_num == 0) {
+    return nullptr;
+  }
+  auto via = planVia(vias, {idb_cut_layer, std::move(via_name), geometry});
+  return via.get() != nullptr ? via.publish(*vias) : nullptr;
 }
 
 std::vector<idb::IdbVia*> FPInterface::getPGViaStack(PGSegment& pg_segment)
 {
-  const std::string cache_key = FPUTIL.getString(pg_segment.get_bottom_layer_name(), "|", pg_segment.get_top_layer_name(), "|", pg_segment.get_cut_layer_name(),
-                                                 "|", pg_segment.get_via_width(), "|", pg_segment.get_via_height(), "|", pg_segment.is_followpin_via() ? 1 : 0);
-  auto cache_iter = _pg_via_stack_cache.find(cache_key);
-  if (cache_iter != _pg_via_stack_cache.end()) {
-    return cache_iter->second;
-  }
-
-  const auto cuts = resolvePGViaCutLayers(pg_segment);
-  if (cuts.empty()) {
+  auto* design = dmInst->get_idb_design();
+  auto* vias = design != nullptr ? design->get_via_list() : nullptr;
+  if (vias == nullptr) {
     return {};
   }
-  std::vector<idb::IdbVia*> stack;
-  stack.reserve(cuts.size());
-  for (auto* cut : cuts) {
-    auto* via = getIDBVia(cut, pg_segment);
-    if (via == nullptr) {
-      return {};
-    }
-    stack.push_back(via);
+  auto planned = planViaStack(vias, getPGViaTransitions(pg_segment, getPGViaKey(pg_segment)));
+  if (planned.empty()) {
+    return {};
   }
-  _pg_via_stack_cache[cache_key] = stack;
+
+  // No publication until every transition has a compatible or fully built master.
+  std::vector<idb::IdbVia*> stack;
+  stack.reserve(planned.size());
+  for (auto& via : planned) {
+    stack.push_back(via.publish(*vias));
+  }
   return stack;
 }
 
 std::pair<int32_t, int32_t> FPInterface::getPGViaMinSize(const std::string& bottom_layer_name, const std::string& top_layer_name)
 {
-  const auto cache_key = std::make_pair(bottom_layer_name, top_layer_name);
-  auto cache_iter = _pg_via_min_size_cache.find(cache_key);
-  if (cache_iter != _pg_via_min_size_cache.end()) {
-    return cache_iter->second;
-  }
-
-  auto* idb_layout = dmInst->get_idb_layout();
-  if (idb_layout == nullptr || idb_layout->get_layers() == nullptr) {
+  const auto cuts = interveningCuts(bottom_layer_name, top_layer_name);
+  if (cuts.empty()) {
     return {0, 0};
   }
-  auto* layers = idb_layout->get_layers();
-  auto* bottom = layers->find_layer(bottom_layer_name);
-  auto* top = layers->find_layer(top_layer_name);
-  if (bottom == nullptr || top == nullptr || !bottom->is_routing() || !top->is_routing() || bottom == top) {
-    return {0, 0};
-  }
-  if (bottom->get_order() > top->get_order()) {
-    std::swap(bottom, top);
+  const auto cache_key = std::make_tuple(bottom_layer_name, top_layer_name, cutRuleSignature(cuts));
+  if (auto it = _pg_via_min_size_cache.find(cache_key); it != _pg_via_min_size_cache.end()) {
+    return it->second;
   }
   int32_t required_width = 0;
   int32_t required_height = 0;
-  for (auto* cut : layers->find_cut_layer_list(bottom->get_name(), top->get_name())) {
+  for (auto* cut : cuts) {
     auto* rule = cut->get_via_rule();
     if (rule == nullptr || rule->get_cut_rect() == nullptr || rule->get_enclosure_bottom() == nullptr || rule->get_enclosure_top() == nullptr) {
       return {0, 0};
@@ -753,72 +1177,12 @@ int32_t FPInterface::getRoutingLayerSpacing(const std::string& layer_name, int32
   return spacing;
 }
 
-idb::IdbVia* FPInterface::buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment)
-{
-  idb::IdbViaRuleGenerate* idb_via_rule = idb_cut_layer != nullptr ? idb_cut_layer->get_via_rule() : nullptr;
-  if (idb_via_rule == nullptr) {
-    return nullptr;
-  }
-
-  PGViaGeometry geometry = getIDBViaGeometry(idb_cut_layer, pg_segment);
-  int32_t cut_row_num = geometry.cut_row_num;
-  int32_t cut_col_num = geometry.cut_col_num;
-  if (cut_row_num == 0 || cut_col_num == 0) {
-    return nullptr;
-  }
-
-  int32_t cut_size_x = idb_via_rule->get_cut_rect()->get_width();
-  int32_t cut_size_y = idb_via_rule->get_cut_rect()->get_height();
-  auto [cut_spacing_x, cut_spacing_y] = resolveCutPitch(idb_cut_layer, idb_via_rule);
-  cut_spacing_x -= cut_size_x;
-  cut_spacing_y -= cut_size_y;
-
-  int32_t cut_width = cut_col_num * cut_size_x + (cut_col_num - 1) * cut_spacing_x;
-  int32_t cut_height = cut_row_num * cut_size_y + (cut_row_num - 1) * cut_spacing_y;
-
-  idb::IdbVias* idb_via_list = dmInst->get_idb_design()->get_via_list();
-  idb::IdbVia* idb_via = idb_via_list->add_via(via_name);
-  idb::IdbViaMaster* idb_via_master = idb_via->get_instance();
-  idb_via_master->set_type_generate();
-  idb::IdbViaMasterGenerate* idb_via_master_generate = idb_via_master->get_master_generate();
-  idb_via_master_generate->set_rule_name(idb_via_rule->get_name());
-  idb_via_master_generate->set_rule_generate(idb_via_rule);
-  idb_via_master_generate->set_layer_bottom(idb_via_rule->get_layer_bottom());
-  idb_via_master_generate->set_layer_cut(idb_cut_layer);
-  idb_via_master_generate->set_layer_top(idb_via_rule->get_layer_top());
-  idb_via_master_generate->set_cut_size(cut_size_x, cut_size_y);
-  idb_via_master_generate->set_cut_spacing(cut_spacing_x, cut_spacing_y);
-  idb_via_master_generate->set_cut_row_col(cut_row_num, cut_col_num);
-  idb_via_master->set_cut_row_col(cut_row_num, cut_col_num);
-  std::string pattern_string = idb_via_list->createViaPatternString(cut_row_num, cut_col_num, idb_cut_layer->get_array_spacing());
-  if (!pattern_string.empty()) {
-    idb_via_master_generate->set_patttern(pattern_string);
-  }
-  idb_via_master_generate->set_enclosure_bottom(geometry.bottom_enclosure_x, geometry.bottom_enclosure_y);
-  idb_via_master_generate->set_enclosure_top(geometry.top_enclosure_x, geometry.top_enclosure_y);
-
-  int32_t cut_ll_x = -cut_width / 2 + idb_via_master_generate->get_original_offset_x();
-  int32_t cut_ll_y = -cut_height / 2 + idb_via_master_generate->get_original_offset_y();
-  for (int32_t row_idx = 0; row_idx < cut_row_num; ++row_idx) {
-    for (int32_t col_idx = 0; col_idx < cut_col_num; ++col_idx) {
-      if (idb_via_master_generate->get_patttern() != nullptr && !idb_via_master_generate->is_pattern_cut_exist(row_idx, col_idx)) {
-        continue;
-      }
-      int32_t ll_x = cut_ll_x + col_idx * (cut_size_x + cut_spacing_x);
-      int32_t ll_y = cut_ll_y + row_idx * (cut_size_y + cut_spacing_y);
-      idb_via_master_generate->add_cut_rect(ll_x, ll_y, ll_x + cut_size_x, ll_y + cut_size_y);
-    }
-  }
-  idb_via_master_generate->set_cut_bouding_rect(cut_ll_x, cut_ll_y, cut_ll_x + cut_width, cut_ll_y + cut_height);
-  idb_via_master->set_via_shape();
-  return idb_via;
-}
-
 PGViaGeometry FPInterface::getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment)
 {
   PGViaGeometry result;
   idb::IdbViaRuleGenerate* idb_via_rule = idb_cut_layer != nullptr ? idb_cut_layer->get_via_rule() : nullptr;
-  if (idb_via_rule == nullptr || idb_via_rule->get_cut_rect() == nullptr || idb_via_rule->get_enclosure_bottom() == nullptr
+  if (idb_via_rule == nullptr || idb_via_rule->get_layer_bottom() == nullptr || idb_via_rule->get_layer_top() == nullptr
+      || idb_via_rule->get_layer_cut() != idb_cut_layer || idb_via_rule->get_cut_rect() == nullptr || idb_via_rule->get_enclosure_bottom() == nullptr
       || idb_via_rule->get_enclosure_top() == nullptr) {
     return result;
   }
@@ -828,7 +1192,9 @@ PGViaGeometry FPInterface::getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PG
   if (cut_size_x <= 0 || cut_size_y <= 0 || idb_via_rule->get_spacing_x() <= 0 || idb_via_rule->get_spacing_y() <= 0) {
     return result;
   }
-  auto [cut_pitch_x, cut_pitch_y] = resolveCutPitch(idb_cut_layer, idb_via_rule);
+  const auto [min_pitch_x, min_pitch_y] = resolveCutPitch(idb_cut_layer, idb_via_rule);
+  auto* layout = dmInst->get_idb_layout();
+  const int32_t grid = layout != nullptr ? std::max(1, layout->get_munufacture_grid()) : 1;
 
   int32_t bottom_overhang_1 = std::max(idb_via_rule->get_enclosure_bottom()->get_overhang_1(), 0);
   int32_t bottom_overhang_2 = std::max(idb_via_rule->get_enclosure_bottom()->get_overhang_2(), 0);
@@ -843,13 +1209,13 @@ PGViaGeometry FPInterface::getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PG
     for (int32_t top_swap = 0; top_swap < 2; ++top_swap) {
       int32_t top_enclosure_x = top_swap == 0 ? top_overhang_1 : top_overhang_2;
       int32_t top_enclosure_y = top_swap == 0 ? top_overhang_2 : top_overhang_1;
-      int32_t min_width = cut_size_x + std::max(bottom_enclosure_x, top_enclosure_x) * 2;
-      int32_t min_height = cut_size_y + std::max(bottom_enclosure_y, top_enclosure_y) * 2;
-      if (pg_segment.get_via_width() < min_width || pg_segment.get_via_height() < min_height) {
+      const int64_t available_x = pg_segment.get_via_width() - 2LL * std::max(bottom_enclosure_x, top_enclosure_x);
+      const int64_t available_y = pg_segment.get_via_height() - 2LL * std::max(bottom_enclosure_y, top_enclosure_y);
+      const auto [candidate_col_num, cut_pitch_x] = fitCutAxis(available_x, cut_size_x, min_pitch_x, grid);
+      const auto [candidate_row_num, cut_pitch_y] = fitCutAxis(available_y, cut_size_y, min_pitch_y, grid);
+      if (candidate_col_num == 0 || candidate_row_num == 0) {
         continue;
       }
-      int32_t candidate_row_num = 1 + (pg_segment.get_via_height() - min_height) / cut_pitch_y;
-      int32_t candidate_col_num = 1 + (pg_segment.get_via_width() - min_width) / cut_pitch_x;
       int32_t cut_width = cut_size_x + (candidate_col_num - 1) * cut_pitch_x;
       int32_t cut_height = cut_size_y + (candidate_row_num - 1) * cut_pitch_y;
       int32_t candidate_bottom_x = bottom_enclosure_x;
@@ -865,6 +1231,8 @@ PGViaGeometry FPInterface::getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PG
         max_cut_num = candidate_cut_num;
         result.cut_row_num = candidate_row_num;
         result.cut_col_num = candidate_col_num;
+        result.cut_pitch_x = cut_pitch_x;
+        result.cut_pitch_y = cut_pitch_y;
         result.bottom_enclosure_x = candidate_bottom_x;
         result.bottom_enclosure_y = candidate_bottom_y;
         result.top_enclosure_x = candidate_top_x;

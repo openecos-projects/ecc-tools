@@ -143,8 +143,13 @@ inline std::vector<PlanarRect> subtractRectFromList(const std::vector<PlanarRect
 }
 
 inline void collectIOCorePortTasks(Database& database, const Config& config, const PGPinBindings& bindings, std::map<int32_t, IOStripeMap>& stripe_targets,
-                                   PGGeometryIndex& geometry, std::vector<IOPortTask>& tasks, std::vector<IOCoreFailure>& failures)
+                                   PGGeometryIndex& geometry, PGCutGeometryIndex& cut_geometry, bool technology_rules, std::vector<IOPortTask>& tasks,
+                                   std::vector<IOCoreFailure>& failures)
 {
+  indexPlacedInstanceCutGeometry(cut_geometry, database);
+  for (auto& segment : database.get_pg_segment_list())
+    addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules);
+
   auto is_io_core_net = [&](const std::string& net_name) {
     return std::find(config.pg_io_core_connect.nets.begin(), config.pg_io_core_connect.nets.end(), net_name) != config.pg_io_core_connect.nets.end();
   };

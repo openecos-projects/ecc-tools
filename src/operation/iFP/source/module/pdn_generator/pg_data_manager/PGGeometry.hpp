@@ -21,10 +21,14 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <optional>
+#include <queue>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -46,9 +50,15 @@ class PGGeometryIndex
  public:
   explicit PGGeometryIndex(int32_t bin_size) : _bin_size(std::max(1, bin_size)) {}
 
-  void add(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t owner = -1)
+  void add(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t owner = -1, int32_t group_id = -1)
   {
-    visit(rect, [&](int32_t x, int32_t y) { _layers[layer][key(x, y)].push_back({rect, net, owner}); });
+    visit(rect, [&](int32_t x, int32_t y) { _layers[layer][key(x, y)].push_back({rect, net, owner, group_id}); });
+  }
+
+  void retireGroup(int32_t group_id)
+  {
+    if (group_id >= 0)
+      _retired.insert(group_id);
   }
 
   std::set<int32_t> touching(const std::string& layer, const PlanarRect& rect) const { return contacts(layer, rect, std::nullopt); }
@@ -73,6 +83,8 @@ class PGGeometryIndex
         return;
       }
       for (const auto& obstacle : bin->second) {
+        if (obstacle.group_id >= 0 && _retired.contains(obstacle.group_id))
+          continue;
         const auto& box = obstacle.rect;
         // Callers may authorize their own OBS on the active pin layer.
         // Signal pins and foreign PG pins carry no exemptible owner.
@@ -128,6 +140,7 @@ class PGGeometryIndex
     PlanarRect rect;
     int32_t net;
     int32_t owner = -1;
+    int32_t group_id = -1;
   };
   std::set<int32_t> contacts(const std::string& layer, const PlanarRect& rect, std::optional<int32_t> net) const
   {
@@ -142,7 +155,7 @@ class PGGeometryIndex
         return;
       }
       for (const auto& obstacle : bin->second) {
-        if (net && obstacle.net != *net) {
+        if ((net && obstacle.net != *net) || (obstacle.group_id >= 0 && _retired.contains(obstacle.group_id))) {
           continue;
         }
         const auto& box = obstacle.rect;
@@ -169,7 +182,184 @@ class PGGeometryIndex
   }
   int32_t _bin_size;
   std::map<std::string, std::unordered_map<uint64_t, std::vector<Obstacle>>> _layers;
+  std::unordered_set<int32_t> _retired;
 };
+
+// Cut OBS have no owner exemption. A group identifies one replaceable via
+// stack, including every cut on every transition in that stack.
+class PGCutGeometryIndex
+{
+ public:
+  explicit PGCutGeometryIndex(int32_t bin_size) : _bin_size(std::max(1, bin_size)) {}
+  explicit PGCutGeometryIndex(const Database& database) : PGCutGeometryIndex(5 * std::max(1, database.get_micron_dbu())) {}
+
+  void add(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t obs_spacing = 0, int32_t group_id = -1)
+  {
+    auto [it, inserted] = _layers.try_emplace(layer);
+    auto& data = it->second;
+    if (inserted)
+      data.rule = FPI.getCutLayerSpacingRule(layer);
+    data.max_obs_spacing = std::max(data.max_obs_spacing, obs_spacing);
+    for (int64_t x = bin(rect.get_ll_x()); x <= bin(rect.get_ur_x()); ++x) {
+      for (int64_t y = bin(rect.get_ll_y()); y <= bin(rect.get_ur_y()); ++y) {
+        data.bins[key(x, y)].push_back({rect, net, obs_spacing, net < 0 ? -1 : group_id});
+      }
+    }
+  }
+
+  void retireGroup(int32_t group_id)
+  {
+    if (group_id >= 0)
+      _retired.insert(group_id);
+  }
+
+  bool clear(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t ignore_group_a = -1, int32_t ignore_group_b = -1) const
+  {
+    const auto it = _layers.find(layer);
+    if (it == _layers.end())
+      return true;
+    const auto& data = it->second;
+    const auto& rule = data.rule;
+    return visit(data, rect, [&](const Entry& entry) {
+      if (entry.group_id >= 0 && (entry.group_id == ignore_group_a || entry.group_id == ignore_group_b))
+        return true;
+      const auto& box = entry.rect;
+      const bool same = entry.net >= 0 && entry.net == net;
+      // Signed separation preserves the parallel overlap for positive PRL.
+      const int64_t sx = std::max(int64_t(rect.get_ll_x()) - box.get_ur_x(), int64_t(box.get_ll_x()) - rect.get_ur_x());
+      const int64_t sy = std::max(int64_t(rect.get_ll_y()) - box.get_ur_y(), int64_t(box.get_ll_y()) - rect.get_ur_y());
+      // CutShort includes edge and corner contact, even at zero spacing.
+      if (sx <= 0 && sy <= 0)
+        return same && rect == box;
+      // Open overlap with either of iDRC's two LEF58 checking regions.
+      const int64_t perpendicular = -int64_t(rule.prl);
+      if ((same ? rule.sameNetUsesPrl() : rule.prl_spacing >= 0)
+          && ((sx < rule.prl_spacing && sy < perpendicular) || (sy < rule.prl_spacing && sx < perpendicular)))
+        return false;
+      const int64_t dx = std::max<int64_t>(0, sx), dy = std::max<int64_t>(0, sy);
+      const int64_t req = entry.net < 0 ? std::max(rule.diff_net, entry.obs_spacing) : (same ? rule.same_net : rule.diff_net);
+      return dx >= req || dy >= req || dx * dx + dy * dy >= req * req;
+    });
+  }
+
+  bool coversLanding(const std::string& layer, const PlanarRect& region, int32_t net) const
+  {
+    const auto it = _layers.find(layer);
+    return it != _layers.end() && !visit(it->second, region, [&](const Entry& entry) {
+      const auto& box = entry.rect;
+      return (entry.net >= 0 && entry.net == net) || box.get_ll_x() > region.get_ll_x() || box.get_ll_y() > region.get_ll_y()
+             || box.get_ur_x() < region.get_ur_x() || box.get_ur_y() < region.get_ur_y();
+    });
+  }
+
+  // These projections suggest landing edges. Only clear() decides legality.
+  std::vector<PlanarRect> queryBlockingRects(const std::string& layer, const PlanarRect& region, int32_t net) const
+  {
+    std::vector<PlanarRect> result;
+    const auto it = _layers.find(layer);
+    if (it == _layers.end())
+      return result;
+    const auto& data = it->second;
+    const auto& rule = data.rule;
+    auto append = [&](const PlanarRect& box) {
+      if (box.get_ll_x() <= region.get_ur_x() && region.get_ll_x() <= box.get_ur_x() && box.get_ll_y() <= region.get_ur_y()
+          && region.get_ll_y() <= box.get_ur_y())
+        result.push_back(box);
+    };
+    visit(data, region, [&](const Entry& entry) {
+      const bool same = entry.net >= 0 && entry.net == net;
+      const int32_t spacing = entry.net < 0 ? std::max(rule.diff_net, entry.obs_spacing) : (same ? rule.same_net : rule.diff_net);
+      append(inflate(entry.rect, spacing, spacing));
+      if (same ? rule.sameNetUsesPrl() : rule.prl_spacing >= 0) {
+        append(inflate(entry.rect, rule.prl_spacing, -int64_t(rule.prl)));
+        append(inflate(entry.rect, -int64_t(rule.prl), rule.prl_spacing));
+      }
+      return true;
+    });
+    return result;
+  }
+
+ private:
+  struct Entry
+  {
+    PlanarRect rect;
+    int32_t net;
+    int32_t obs_spacing;
+    int32_t group_id;
+  };
+  struct Layer
+  {
+    std::unordered_map<uint64_t, std::vector<Entry>> bins;
+    int32_t max_obs_spacing = 0;
+    PGCutSpacingRule rule;
+  };
+
+  static PlanarRect inflate(const PlanarRect& rect, int64_t x, int64_t y)
+  {
+    auto coord = [](int64_t value) { return static_cast<int32_t>(std::clamp<int64_t>(value, INT32_MIN, INT32_MAX)); };
+    return {coord(rect.get_ll_x() - x), coord(rect.get_ll_y() - y), coord(rect.get_ur_x() + x), coord(rect.get_ur_y() + y)};
+  }
+  static uint64_t key(int32_t x, int32_t y) { return (uint64_t(uint32_t(x)) << 32) | uint32_t(y); }
+  int32_t bin(int32_t coord) const { return coord >= 0 ? coord / _bin_size : (coord + 1) / _bin_size - 1; }
+
+  template <typename Fn>
+  bool visit(const Layer& data, const PlanarRect& rect, Fn fn) const
+  {
+    const auto& rule = data.rule;
+    const auto radius = std::max<int64_t>({rule.diff_net, rule.same_net, rule.prl_spacing, -int64_t(rule.prl), data.max_obs_spacing});
+    const auto query = inflate(rect, radius, radius);
+    const int32_t x0 = bin(query.get_ll_x()), y0 = bin(query.get_ll_y());
+    for (int64_t x = x0; x <= bin(query.get_ur_x()); ++x) {
+      for (int64_t y = y0; y <= bin(query.get_ur_y()); ++y) {
+        auto found = data.bins.find(key(x, y));
+        if (found == data.bins.end())
+          continue;
+        for (const auto& entry : found->second) {
+          // Visit a multi-bin rectangle only in its first shared bin.
+          if ((x != x0 && x != bin(entry.rect.get_ll_x())) || (y != y0 && y != bin(entry.rect.get_ll_y()))
+              || (entry.group_id >= 0 && _retired.contains(entry.group_id)))
+            continue;
+          if (!fn(entry))
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+  int32_t _bin_size;
+  std::map<std::string, Layer> _layers;
+  std::unordered_set<int32_t> _retired;
+};
+
+inline void addPGSegmentCutGeometry(PGCutGeometryIndex& cut_geometry, const Database& database, PGSegment& segment, bool /*technology_rules*/,
+                                    int32_t group_id = -1)
+{
+  if (segment.get_type() != PGSegmentType::kVia)
+    return;
+  const auto& nets = database.get_pg_net_name_to_idx_map();
+  const auto net = nets.find(segment.get_net_name());
+  // No synthetic cut footprint for rule-free fixtures.
+  for (const auto& cut : FPI.getPGViaCutShapes(segment))
+    cut_geometry.add(cut.get_layer_name(), cut, net == nets.end() ? -1 : net->second, 0, group_id);
+}
+
+inline bool viaCutsClear(const std::vector<InstancePinShape>& cuts, const PGCutGeometryIndex& cut_geometry, int32_t net, bool technology_rules,
+                         int32_t ignore_group_a = -1, int32_t ignore_group_b = -1)
+{
+  if (cuts.empty())
+    return !technology_rules;
+  for (const auto& cut : cuts) {
+    if (!cut_geometry.clear(cut.get_layer_name(), cut, net, ignore_group_a, ignore_group_b))
+      return false;
+  }
+  return true;
+}
+
+inline bool viaCutsClear(PGSegment& via, const PGCutGeometryIndex& cut_geometry, int32_t net, bool technology_rules, int32_t ignore_group_a = -1,
+                         int32_t ignore_group_b = -1)
+{
+  return viaCutsClear(FPI.getPGViaCutShapes(via), cut_geometry, net, technology_rules, ignore_group_a, ignore_group_b);
+}
 
 inline PlanarRect segmentRect(const PGSegment& segment)
 {
@@ -243,6 +433,35 @@ inline int32_t pinNet(const PGPinBindings& bindings, const Instance& instance, c
   return binding == bindings.end() ? -1 : binding->second;
 }
 
+inline void indexPlacedInstanceCutGeometry(PGCutGeometryIndex& cut_geometry, const Database& database)
+{
+  auto net_ids = database.get_pg_net_name_to_idx_map();
+  std::set<std::string> replaced_special_nets;
+  for (const auto& [name, id] : net_ids)
+    replaced_special_nets.insert(name);
+  for (const auto& obstacle : FPI.getDesignCutObstacles(replaced_special_nets)) {
+    // Retained wire vias have real net IDs. Only blockages use OBS spacing.
+    const int32_t net = obstacle.net_name.empty() ? -1 : net_ids.try_emplace(obstacle.net_name, net_ids.size()).first->second;
+    cut_geometry.add(obstacle.layer_name, obstacle.rect, net, obstacle.obs_spacing);
+  }
+
+  const auto bindings = pgPinBindings(database);
+  for (const auto& instance : database.get_instance_list()) {
+    if (!instance.get_placed() || instance.is_delete_instance())
+      continue;
+    const auto master = database.get_cell_master_map().find(instance.get_master_name());
+    if (master == database.get_cell_master_map().end())
+      continue;
+    const auto& cell = master->second;
+    if (!cell.get_cut_obstruction_shapes().empty())
+      for (const auto& shape : FPI.getPlacedShapes(instance, cell.get_cut_obstruction_shapes()))
+        cut_geometry.add(shape.get_layer_name(), shape, -1, shape.get_obs_spacing());
+    if (!cell.get_pin_cut_shapes().empty() || !cell.get_pin_via_cuts().empty())
+      for (const auto& shape : FPI.getPlacedPinCutShapes(instance, cell))
+        cut_geometry.add(shape.get_layer_name(), shape, pinNet(bindings, instance, shape));
+  }
+}
+
 inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Database& database)
 {
   const auto bindings = pgPinBindings(database);
@@ -270,7 +489,7 @@ inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Databas
 
 // Shared by the macro and IO-core geometry indexes: a line uses the real wire
 // body, a via contributes every layer shape of its stack.
-inline int32_t addPGSegmentGeometry(PGGeometryIndex& geometry, const Database& database, PGSegment& segment, bool technology_rules)
+inline int32_t addPGSegmentGeometry(PGGeometryIndex& geometry, const Database& database, PGSegment& segment, bool technology_rules, int32_t group_id = -1)
 {
   auto net_iter = database.get_pg_net_name_to_idx_map().find(segment.get_net_name());
   if (net_iter == database.get_pg_net_name_to_idx_map().end()) {
@@ -281,7 +500,7 @@ inline int32_t addPGSegmentGeometry(PGGeometryIndex& geometry, const Database& d
     geometry.add(segment.get_layer_name(), wireRect(segment), net);
   } else if (segment.get_type() == PGSegmentType::kVia) {
     for (const auto& shape : viaLayerShapes(segment, technology_rules)) {
-      geometry.add(shape.get_layer_name(), shape, net);
+      geometry.add(shape.get_layer_name(), shape, net, -1, group_id);
     }
   }
   return net;
@@ -422,6 +641,177 @@ inline bool fitVia(PGSegment& via, int32_t width, int32_t height)
   via.set_via_width(grown_width);
   via.set_via_height(grown_height);
   return !FPI.getPGViaShapes(via).empty();
+}
+
+// A retry can change the center and array size, never the crossing wires.
+// Seed both minimum orientations before exploring larger arrays so even a
+// large, mostly blocked crossing has a bounded path to a single-cut landing.
+template <typename Legal>
+bool retryCrossingVia(PGSegment& via, const PlanarRect& bottom, const PlanarRect& top, const PlanarRect& overlap, int32_t min_w, int32_t min_h,
+                      int32_t grid, const PGCutGeometryIndex& cut_geometry, int32_t net, Legal legal)
+{
+  constexpr size_t kMaxSizes = 64;
+  constexpr size_t kMaxCentersPerAxis = 10;
+  std::map<std::string, std::vector<PlanarRect>> blockers;
+  for (const auto& layer : FPI.getPGViaCutLayerNames(via.get_bottom_layer_name(), via.get_top_layer_name())) {
+    if (cut_geometry.coversLanding(layer, overlap, net))
+      return false;
+    auto boxes = cut_geometry.queryBlockingRects(layer, overlap, net);
+    if (!boxes.empty())
+      blockers.emplace(layer, std::move(boxes));
+  }
+  std::priority_queue<std::tuple<size_t, int32_t, int32_t>> sizes;
+  std::set<std::pair<int32_t, int32_t>> seen;
+  auto enqueue = [&](int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0 || seen.size() >= kMaxSizes || !seen.emplace(w, h).second)
+      return;
+    via.set_via_width(w);
+    via.set_via_height(h);
+    if (const size_t count = FPI.getPGViaCutCount(via))
+      sizes.emplace(count, w, h);
+  };
+  const int32_t first_x = via.get_start_x(), first_y = via.get_start_y();
+  const int32_t width = via.get_via_width(), height = via.get_via_height();
+  enqueue(width, height);
+  for (auto [w, h] : {std::pair{min_w, min_h}, std::pair{min_h, min_w}}) {
+    enqueue(w, h);
+    enqueue(w, height);
+    enqueue(width, h);
+  }
+  // Coarse reductions keep both axes available when dropping individual
+  // rows or columns would exhaust the budget before a narrow slot fits.
+  for (int divisor : {2, 4, 8}) {
+    const int32_t w = FPUTIL.alignDown(width / divisor, grid);
+    const int32_t h = FPUTIL.alignDown(height / divisor, grid);
+    enqueue(w, height);
+    enqueue(width, h);
+    enqueue(w, h);
+  }
+
+  while (!sizes.empty()) {
+    const auto [capacity, w, h] = sizes.top();
+    sizes.pop();
+    via.set_via_width(w);
+    via.set_via_height(h);
+    via.set_start_coord(0, 0);
+    const auto shapes = FPI.getPGViaShapes(via);
+    if (shapes.empty())
+      continue;
+    const auto centers = viaFeasibleCenters(via.get_bottom_layer_name(), bottom, via.get_top_layer_name(), top, overlap, shapes);
+    // Use actual cut offsets (including sparse patterns) for each transition.
+    std::map<std::string, PlanarRect> bounds;
+    if (!blockers.empty()) {
+      for (const auto& cut : FPI.getPGViaCutShapes(via)) {
+        auto [it, inserted] = bounds.try_emplace(cut.get_layer_name(), cut);
+        auto& box = it->second;
+        if (!inserted)
+          box.set_rect(std::min(box.get_ll_x(), cut.get_ll_x()), std::min(box.get_ll_y(), cut.get_ll_y()),
+                       std::max(box.get_ur_x(), cut.get_ur_x()), std::max(box.get_ur_y(), cut.get_ur_y()));
+      }
+    }
+    auto positions = [&](bool x_axis) {
+      auto low = [=](const PlanarRect& r) { return x_axis ? r.get_ll_x() : r.get_ll_y(); };
+      auto high = [=](const PlanarRect& r) { return x_axis ? r.get_ur_x() : r.get_ur_y(); };
+      const int32_t lo = FPUTIL.alignUp(low(centers), grid), hi = FPUTIL.alignDown(high(centers), grid);
+      std::vector<int32_t> coords;
+      auto add = [&](int64_t value) {
+        if (lo <= value && value <= hi && coords.size() < kMaxCentersPerAxis && std::find(coords.begin(), coords.end(), value) == coords.end())
+          coords.push_back(static_cast<int32_t>(value));
+      };
+      if (lo > hi)
+        return coords;
+      add(std::clamp(FPUTIL.alignDown(std::midpoint(low(overlap), high(overlap)), grid), lo, hi));
+      add(lo);
+      add(hi);
+      for (const auto& [layer, boxes] : blockers) {
+        auto it = bounds.find(layer);
+        if (it == bounds.end())
+          continue;
+        for (const auto& box : boxes) {
+          // Align the array just outside either forbidden edge. One extra
+          // grid step handles closed contact when the spacing is zero.
+          const int64_t left = int64_t(low(box)) - high(it->second);
+          const int64_t right = int64_t(high(box)) - low(it->second);
+          if (lo <= left && left <= hi) {
+            const int32_t edge = FPUTIL.alignDown(left, grid);
+            add(edge);
+            add(int64_t(edge) - grid);
+          }
+          if (lo <= right && right <= hi) {
+            const int32_t edge = FPUTIL.alignUp(right, grid);
+            add(edge);
+            add(int64_t(edge) + grid);
+          }
+          if (coords.size() == kMaxCentersPerAxis)
+            return coords;
+        }
+      }
+      return coords;
+    };
+    const auto xs = positions(true), ys = positions(false);
+    for (int32_t x : xs) {
+      for (int32_t y : ys) {
+        if (x == first_x && y == first_y && w == width && h == height)
+          continue;
+        via.set_start_coord(x, y);
+        via.set_end_coord(x, y);
+        if (legal())
+          return true;
+      }
+    }
+    int32_t span_x = 0, span_y = 0;
+    for (const auto& shape : shapes) {
+      span_x = std::max(span_x, shape.get_width());
+      span_y = std::max(span_y, shape.get_height());
+    }
+    const int32_t smallest = std::min(min_w, min_h);
+    if (w > smallest)
+      enqueue(std::max(smallest, FPUTIL.alignDown(std::min(span_x, w) - 1, grid)), h);
+    if (h > smallest)
+      enqueue(w, std::max(smallest, FPUTIL.alignDown(std::min(span_y, h) - 1, grid)));
+  }
+  return false;
+}
+
+// Repair must probe the same positioned crossing that buildLayerConnect
+// will emit, including follow-pin growth and any contained retries.
+template <typename Legal>
+std::optional<ContainedViaLanding> legalLayerCrossing(const std::string& bottom, const PlanarRect& bottom_rect, const std::string& top,
+                                                       const PlanarRect& top_rect, const PlanarRect& overlap, int32_t grid, bool followpin,
+                                                       const PGCutGeometryIndex& cuts, int32_t net, Legal legal)
+{
+  if (overlap.get_width() <= 0 || overlap.get_height() <= 0)
+    return std::nullopt;
+  const auto [min_w, min_h] = FPI.getPGViaMinSize(bottom, top);
+  std::optional<ContainedViaLanding> landing;
+  if (min_w > 0 && min_h > 0) {
+    landing = fitLayerCrossingVia(bottom, bottom_rect, top, top_rect, overlap, min_w, min_h, grid, followpin);
+    if (!landing && !followpin)
+      return std::nullopt;
+  }
+  PGSegment via;
+  via.set_type(PGSegmentType::kVia);
+  via.set_bottom_layer_name(bottom);
+  via.set_top_layer_name(top);
+  if (followpin)
+    via.mark_followpin_via();
+  if (landing) {
+    via.set_via_width(landing->width);
+    via.set_via_height(landing->height);
+  } else {
+    const auto x = gridCoordinateInside(std::midpoint(overlap.get_ll_x(), overlap.get_ur_x()), overlap.get_ll_x(), overlap.get_ur_x(), grid);
+    const auto y = gridCoordinateInside(std::midpoint(overlap.get_ll_y(), overlap.get_ur_y()), overlap.get_ll_y(), overlap.get_ur_y(), grid);
+    if (!x || !y || !fitVia(via, overlap.get_width(), overlap.get_height()))
+      return std::nullopt;
+    landing = ContainedViaLanding{*x, *y, overlap.get_width(), overlap.get_height()};
+  }
+  via.set_start_coord(landing->x, landing->y);
+  via.set_end_coord(landing->x, landing->y);
+  if (legal(via))
+    return landing;
+  if (min_w > 0 && min_h > 0 && retryCrossingVia(via, bottom_rect, top_rect, overlap, min_w, min_h, grid, cuts, net, [&] { return legal(via); }))
+    return ContainedViaLanding{via.get_start_x(), via.get_start_y(), via.get_via_width(), via.get_via_height()};
+  return std::nullopt;
 }
 
 inline bool viaFits(const std::string& bottom, const std::string& top, int32_t width, int32_t height)

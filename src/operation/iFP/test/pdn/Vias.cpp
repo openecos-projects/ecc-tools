@@ -16,10 +16,22 @@
 
 #include <algorithm>
 #include <fstream>
+#include <memory>
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
 #include "Fixtures.hpp"
+#include "IdbBlockages.h"
+#include "IdbInstance.h"
+#include "IdbNet.h"
+#include "IdbObs.h"
+#include "IdbPins.h"
+#include "IdbRegularWire.h"
+#include "IdbSpecialNet.h"
+#include "IdbSpecialWire.h"
+#include "IdbTerm.h"
+#include "IdbViaMaster.h"
+#include "IdbVias.h"
 #include "PDNGenerator.hpp"
 #include "idb/PGNetValidation.hpp"
 #include "Utility.hpp"
@@ -30,6 +42,600 @@
 namespace ifp {
 
 namespace {
+
+struct CutViaFixture
+{
+  idb::IdbLefService* previous_lef = dmInst->get_idb_lef_service();
+  idb::IdbDefService* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def{lef.get_layout()};
+
+  explicit CutViaFixture(const std::string& directory)
+  {
+    dmInst->set_idb_lef_service(&lef);
+    dmInst->set_idb_def_service(&def);
+    FPInterface::destroyInst();
+    initFixture(directory);
+    lef.get_layout()->set_manufacture_grid(1);
+    addIDBViaRule(lef, "M3", "V3", "M4");
+    addIDBViaRule(lef, "M4", "V4", "M5");
+  }
+
+  ~CutViaFixture()
+  {
+    FPInterface::destroyInst();
+    dmInst->set_idb_def_service(previous_def);
+    dmInst->set_idb_lef_service(previous_lef);
+  }
+
+  idb::IdbLayerCut* cut(const std::string& name) { return dynamic_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer(name)); }
+  idb::IdbVias* vias() { return def.get_design()->get_via_list(); }
+};
+
+PGSegment cutViaSegment(const std::string& top, int32_t size)
+{
+  PGSegment via;
+  via.set_type(PGSegmentType::kVia);
+  via.set_bottom_layer_name("M3");
+  via.set_top_layer_name(top);
+  via.set_start_coord(1000, 2000);
+  via.set_via_width(size);
+  via.set_via_height(size);
+  return via;
+}
+
+bool testCutObstructions(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto* master = fixture.lef.get_layout()->get_cell_master_list()->set_cell_master("CUT_OBS");
+  master->set_type("BLOCK");
+  master->set_width(800);
+  master->set_height(600);
+  auto* obs = master->add_obs(nullptr);
+  auto* metal = fixture.cut("V3")->get_via_rule()->get_layer_bottom();
+  auto* routing_shape = obs->add_obs_layer()->get_shape();
+  routing_shape->set_layer(metal);
+  routing_shape->add_rect(10, 20, 30, 40);
+  auto* cut_shape = obs->add_obs_layer()->get_shape();
+  cut_shape->set_layer(fixture.cut("V3"));
+  cut_shape->add_rect(30, 100, 100, 160);
+  cut_shape->add_rect(200, 250, 300, 350);
+  auto* other = obs->add_obs_layer()->get_shape();
+  other->set_layer(fixture.cut("V4"));
+  other->add_rect(400, 20, 450, 70);
+  obs->add_obs_layer();  // Missing layer.
+  auto* empty = obs->add_obs_layer();
+  auto* saved_shape = empty->get_shape();
+  empty->set_shape(nullptr);
+  auto property = std::make_shared<idb::macro::MacroProperty>();
+  property->add_obs_spacing({metal, 35});
+  property->add_obs_spacing({fixture.cut("V3"), 85});
+  property->add_obs_spacing({fixture.cut("V4"), -1});
+  master->set_macro_property(property);
+  FPI.wrapCellMasterMap();
+  empty->set_shape(saved_shape);
+
+  const auto& cell = FPDM.getDatabase().get_cell_master_map().at("CUT_OBS");
+  const auto& cuts = cell.get_cut_obstruction_shapes();
+  bool passed = check(cell.get_obstruction_shapes().size() == 1 && cell.get_obstruction_shapes()[0].get_layer_name() == "M3"
+                          && cell.get_obs_only_shapes().size() == 1 && cell.get_obs_only_shapes()[0].get_obs_spacing() == 35,
+                      "Routing blockage lists must contain only the M3 OBS and preserve its spacing");
+  passed = check(cuts.size() == 3 && cuts[0].get_layer_name() == "V3" && cuts[1].get_obs_spacing() == 85 && cuts[2].get_layer_name() == "V4"
+                     && cuts[2].get_obs_spacing() == 0 && InstancePinShape().get_obs_spacing() == 0,
+                 "Cut OBS must retain every rectangle with nonnegative per-layer spacing")
+           && passed;
+  Instance instance;
+  instance.set_coord(1000, 2000);
+  instance.set_width(cell.get_width());
+  instance.set_height(cell.get_height());
+  instance.set_orient(PlacementOrientation::kW);
+  const auto placed = FPI.getPlacedShapes(instance, cuts);
+  return check(placed.size() == 3 && placed[0].get_layer_name() == "V3" && placed[0].get_obs_spacing() == 85 && placed[0].get_ll_x() == 1440
+                   && placed[0].get_ll_y() == 2030 && placed[0].get_ur_x() == 1500 && placed[0].get_ur_y() == 2100 && cuts[0].get_ll_x() == 30,
+               "Rotating and translating cut OBS must preserve spacing and leave the master unchanged")
+         && passed;
+}
+
+bool testPinCutImport(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto* master = fixture.lef.get_layout()->get_cell_master_list()->set_cell_master("PIN_CUTS");
+  master->set_type("BLOCK");
+  master->set_width(1000);
+  master->set_height(1000);
+  auto* signal = master->add_term("DATA");
+  signal->set_type(idb::IdbConnectType::kSignal);
+  auto* metal = signal->add_port()->add_layer_shape();
+  metal->set_layer(fixture.cut("V3")->get_via_rule()->get_layer_bottom());
+  metal->add_rect(10, 20, 30, 60);
+  auto* direct = signal->add_port()->add_layer_shape();
+  direct->set_layer(fixture.cut("V3"));
+  direct->add_rect(200, 250, 290, 340);
+  auto* supply = master->add_term("PWR");
+  supply->set_type(idb::IdbConnectType::kPower);
+  auto* port = supply->add_port();
+  port->set_port_class(idb::IdbPortClass::kCore);
+  auto segment = cutViaSegment("M5", 400);
+  segment.set_via_height(200);
+  auto* embedded = FPI.buildIDBVia("PORT_VIA", fixture.cut("V4"), segment);
+  if (!check(embedded != nullptr, "Expected a two-cut port via")) {
+    return false;
+  }
+  embedded->set_coordinate(500, 700);
+  port->add_via(embedded);
+  FPI.wrapCellMasterMap();
+  const auto& cell = FPDM.getDatabase().get_cell_master_map().at("PIN_CUTS");
+  const auto& cuts = cell.get_pin_cut_shapes();
+  bool passed = check(cuts.size() == 1 && cuts[0].get_pin_name() == "DATA" && cuts[0].get_port_idx() == 1 && cuts[0].get_layer_name() == "V3"
+                          && cuts[0].get_ll_x() == 200 && cuts[0].get_ur_y() == 340,
+                      "Direct pin cuts must preserve the signal name and port index");
+  auto* db_instance = fixture.def.get_design()->get_instance_list()->add_instance("rotated");
+  db_instance->set_cell_master(master);
+  db_instance->set_orient(idb::IdbOrient::kW_R90, false);
+  db_instance->set_coodinate(1000, 2000, false);
+  auto* pin = db_instance->get_pin("PWR");
+  pin->set_port_vias();
+  Instance instance;
+  instance.set_coord(1000, 2000);
+  instance.set_width(cell.get_width());
+  instance.set_height(cell.get_height());
+  instance.set_orient(PlacementOrientation::kW);
+  const auto placed = FPI.getPlacedPinCutShapes(instance, cell);
+  if (!check(cell.get_pin_via_cuts().size() == 2 && pin->get_via_list().size() == 1 && placed.size() == 3
+                 && placed[0] == PlanarRect(1660, 2200, 1750, 2290),
+             "A rotated instance must rotate the direct cut and retain both embedded cuts")) {
+    return false;
+  }
+  auto actual = pin->get_via_list().front()->get_cut_layer_shape();
+  if (!check(actual.get_rect_list_num() == 2 && placed[1].get_ll_y() == placed[2].get_ll_y(), "The IDB pin via must stay horizontal after R90")) {
+    return false;
+  }
+  for (int i = 0; i < 2; ++i) {
+    const auto* rect = actual.get_rect(i);
+    const auto& cut = placed[i + 1];
+    passed = check(cut.get_pin_name() == "PWR" && cut.is_core_port() && cut.get_port_idx() == 0 && cut.get_layer_name() == "V4"
+                       && cut == PlanarRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()),
+                   "Each embedded cut must match IDB at the rotated center and preserve port metadata")
+             && passed;
+  }
+  return check(cell.get_cut_obstruction_shapes().empty() && cell.get_obs_only_shapes().empty() && cell.get_obstruction_shapes().size() == 1
+                   && cell.get_signal_pin_shapes().size() == 1 && cell.get_pg_pin_shapes().empty()
+                   && cell.get_pin_centers_dbu().at("DATA") == std::make_pair(20.0, 40.0),
+               "Pin cuts must stay separate from routing, pin centers and OBS")
+         && passed;
+}
+
+bool testDesignCutObstacles(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto* design = fixture.def.get_design();
+  auto* layer = fixture.cut("V3");
+  auto* master = fixture.lef.get_layout()->get_cell_master_list()->set_cell_master("CUT_PORT");
+  master->set_type("BLOCK");
+  master->set_width(500);
+  master->set_height(500);
+  auto* port = master->add_term("A")->add_port()->add_layer_shape();
+  port->set_layer(layer);
+  port->add_rect(100, 0, 200, 100);
+  auto* instance = design->get_instance_list()->add_instance("U1");
+  instance->set_cell_master(master);
+  instance->set_orient(idb::IdbOrient::kN_R0, false);
+  instance->set_coodinate(1000, 2000, false);
+  instance->get_pin("A")->set_port_layer_shape();
+  auto* blockages = design->get_blockage_list();
+  auto* component = blockages->add_blockage_routing("V3");
+  component->set_instance(instance);
+  component->set_layer(layer);
+  component->set_min_spacing(75);
+  component->add_rect(1000, 2000, 1300, 2100);
+  auto* other = blockages->add_blockage_routing("V4");
+  other->set_layer(fixture.cut("V4"));
+  other->add_rect(1000, 2000, 1300, 2100);
+  auto* metal = blockages->add_blockage_routing("M3");
+  metal->set_layer(layer->get_via_rule()->get_layer_bottom());
+  metal->add_rect(0, 0, 300, 100);
+
+  auto segment = cutViaSegment("M4", 200);
+  auto* via = FPI.buildIDBVia("WIRE_VIA", layer, segment);
+  if (!check(via != nullptr, "Expected one cut per wire via")) {
+    return false;
+  }
+  auto add_via = [&](auto* net, int32_t x) {
+    auto* wire_segment = net->get_wire_list()->add_wire()->add_segment();
+    wire_segment->set_is_via(true);
+    wire_segment->copy_via(via)->set_coordinate(x, 500);
+    return wire_segment;
+  };
+  add_via(design->get_net_list()->add_net("DATA", idb::IdbConnectType::kSignal), 500);
+  add_via(design->get_special_net_list()->add_net("VDD"), 1000)->set_via_array({2, 1, 400, 0});
+  add_via(design->get_special_net_list()->add_net("VSS"), 2000);
+  const auto obstacles = FPI.getDesignCutObstacles({"VSS", "DATA"});
+  auto contains = [&](const std::string& name, const std::string& net, PlanarRect rect, int32_t spacing = 0) {
+    return std::any_of(obstacles.begin(), obstacles.end(), [&](const auto& obstacle) {
+      return obstacle.layer_name == name && obstacle.net_name == net && obstacle.rect == rect && obstacle.obs_spacing == spacing;
+    });
+  };
+  bool passed = check(contains("V3", "", {1000, 2000, 1100, 2100}, 75) && contains("V3", "", {1200, 2000, 1300, 2100}, 75)
+                          && contains("V4", "", {1000, 2000, 1300, 2100}),
+                      "Only the component's matching cut pin must be removed from the blockage, preserving spacing");
+  return check(obstacles.size() == 6 && contains("V3", "DATA", {455, 455, 545, 545}) && contains("V3", "VDD", {955, 455, 1045, 545})
+                   && contains("V3", "VDD", {1355, 455, 1445, 545}) && FPI.getDesignCutObstacles({}).size() == 7,
+               "Design cuts must include regular wires and all retained special via array members, excluding replaced special nets and metal")
+         && passed;
+}
+
+bool testCutLayerRules(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  const std::vector<std::string> names{"V3", "V4"};
+  bool passed = check(FPI.getPGViaCutLayerNames("M3", "M5") == names && FPI.getPGViaCutLayerNames("M5", "M3") == names
+                          && FPI.getPGViaCutLayerNames("M4", "M5") == std::vector<std::string>{"V4"},
+                      "Cut layers must follow technology order for either endpoint order");
+  passed = check(FPI.getPGViaCutLayerNames("V3", "M5").empty() && FPI.getPGViaCutLayerNames("M3", "M3").empty()
+                     && FPI.getPGViaCutLayerNames("missing", "M5").empty() && FPI.getCutLayerSpacing("M3") == 0 && FPI.getCutLayerSpacing("missing") == 0,
+                 "Invalid endpoints and non-cut spacing queries must be harmless")
+           && passed;
+
+  auto add_spacing = [](idb::IdbLayerCut* cut, int32_t value, bool same_net) {
+    auto* rule = new idb::IdbLayerCutSpacing(value);
+    rule->set_has_same_net(same_net);
+    cut->add_spacing(rule);
+    return rule;
+  };
+  auto* v3 = fixture.cut("V3");
+  passed = check(!idb::IdbLayerCutSpacing(100).get_has_same_net(), "An unset SAMENET flag must default to false") && passed;
+  add_spacing(v3, 900, false)->set_adjacent_cuts(idb::IdbLayerCutSpacing::AdjacentCuts(3, 1200));
+  add_spacing(v3, 800, true)->set_adjacent_cuts(idb::IdbLayerCutSpacing::AdjacentCuts(3, 1200));
+  passed = check(FPI.getCutLayerSpacing("V3") == 0 && !FPI.getCutLayerSpacingRule("V3").has_same_net,
+                 "ADJACENTCUTS alone must not set unconditional pair spacing or SAMENET")
+           && passed;
+  add_spacing(v3, 130, false);
+  add_spacing(v3, 150, false);
+  passed = check(FPI.getCutLayerSpacing("V3") == 150 && FPI.getCutLayerSpacing("V3", true) == 150,
+                 "The strongest base spacing must apply to both nets without SAMENET")
+           && passed;
+  auto* same = add_spacing(v3, 150, true);
+  passed = check(FPI.getCutLayerSpacingRule("V3").has_same_net, "SAMENET remains explicit even when it equals the base distance") && passed;
+  same->set_spacing(120);
+  passed = check(FPI.getCutLayerSpacing("V3") == 150 && FPI.getCutLayerSpacing("V3", true) == 120, "SAMENET must override only same-net spacing") && passed;
+  auto segment = cutViaSegment("M4", 590);
+  segment.set_via_height(160);
+  const auto cuts = FPI.getPGViaCutShapes(segment);
+  passed = check(cuts.size() == 3 && cuts[1].get_ll_x() - cuts[0].get_ll_x() == 210, "Via pitch must use the applicable spacing after conditional rules")
+           && passed;
+
+  using Table = idb::cutlayer::Lef58SpacingTable;
+  auto* v4 = fixture.cut("V4");
+  auto table = std::make_shared<Table>();
+  Table::CutClass classes;
+  classes.add_class_name1(Table::ClassName("C"));
+  classes.add_class_name2(Table::ClassName("C"));
+  classes.add_cut_spacing_row({Table::CutSpacing(135, 300)});
+  table->set_cutclass(std::move(classes));
+  Table::Prl prl;
+  prl.set_prl(-40);
+  table->set_prl(prl);
+  auto interlayer = std::make_shared<Table>(*table);
+  interlayer->set_layer(Table::Layer{});
+  v4->add_lef58_spacing_table(interlayer);
+  v4->add_lef58_spacing_table(std::make_shared<Table>());
+  passed = check(FPI.getCutLayerSpacing("V4") == 0, "Empty and inter-layer tables must not supply a base spacing") && passed;
+  v4->add_lef58_spacing_table(table);
+  v4->add_lef58_spacing_table(interlayer);
+  const auto limits = FPI.getCutLayerSpacingRule("V4");
+  passed = check(limits.diff_net == 135 && limits.same_net == 135 && !limits.has_same_net && limits.prl == -40 && limits.prl_spacing == 300,
+                 "The same-layer table must supply signed PRL, conditional spacing and base spacing")
+           && passed;
+  const auto ordinary = FPI.getCutLayerSpacingRule("V3");
+  passed = check(ordinary.diff_net == 150 && ordinary.same_net == 120 && ordinary.has_same_net && ordinary.prl == -1 && ordinary.prl_spacing == -1,
+                 "Ordinary cut spacing must leave PRL disabled")
+           && passed;
+  auto array = cutViaSegment("M5", 400);
+  array.set_bottom_layer_name("M4");
+  passed = check(FPI.getIDBViaGeometry(v4, array).cut_col_num == 1, "Parallel cuts must respect the LEF58 window when SAMENET is absent") && passed;
+  add_spacing(v4, 0, true);
+  passed = check(FPI.getCutLayerSpacingRule("V4").has_same_net && FPI.getIDBViaGeometry(v4, array).cut_col_num == 2,
+                 "An explicit SAMENET rule supersedes the PRL window for internal cuts")
+           && passed;
+  return check(FPI.getCutLayerSpacing("V4") == 135 && FPI.getCutLayerSpacing("V4", true) == 0 && FPI.getCutLayerSpacingRule("V4").prl_spacing == 300,
+               "LEF58 base spacing must coexist with explicit zero SAMENET and exclude the PRL spacing")
+         && passed;
+}
+
+bool matchesStackCuts(const PGSegment& segment, const std::vector<InstancePinShape>& cuts, const std::vector<idb::IdbVia*>& stack)
+{
+  size_t idx = 0;
+  for (auto* via : stack) {
+    auto shape = via->get_cut_layer_shape();
+    const int32_t dx = segment.get_start_x() - via->get_coordinate()->get_x();
+    const int32_t dy = segment.get_start_y() - via->get_coordinate()->get_y();
+    for (const auto* rect : shape.get_rect_list()) {
+      if (idx >= cuts.size() || cuts[idx].get_layer_name() != shape.get_layer()->get_name() || cuts[idx].get_ll_x() != dx + rect->get_low_x()
+          || cuts[idx].get_ll_y() != dy + rect->get_low_y() || cuts[idx].get_ur_x() != dx + rect->get_high_x()
+          || cuts[idx].get_ur_y() != dy + rect->get_high_y()) {
+        return false;
+      }
+      ++idx;
+    }
+  }
+  return idx == cuts.size();
+}
+
+bool testViaCutPlans(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto* array = fixture.cut("V3")->get_array_spacing();
+  array->set_cut_spacing(110);
+  array->set_array_cut_num(1);
+  array->set_array_value(0, 2, 300);
+  auto single = cutViaSegment("M4", 800);
+  auto multi = cutViaSegment("M5", 800);
+  bool passed = check(FPI.getPGViaCutCount(single) == 4 && FPI.getPGViaCutCount(multi) == 20 && fixture.vias()->get_via_list().empty(),
+                      "Counting must exclude patterned-out slots across the stack without publishing masters");
+  const auto single_cuts = FPI.getPGViaCutShapes(single);
+  const auto metals = FPI.getPGViaShapes(multi);
+  const auto cuts = FPI.getPGViaCutShapes(multi);
+  passed = check(fixture.vias()->get_via_list().empty(), "Metal and cut probes must never register via masters") && passed;
+  passed = check(metals.size() == 4 && metals[0].get_layer_name() == "M3" && metals[1].get_layer_name() == "M4" && metals[2].get_layer_name() == "M4"
+                     && metals[3].get_layer_name() == "M5",
+                 "Routing-only consumers must receive both pads of each transition and no cuts")
+           && passed;
+  passed = check(single_cuts.size() == 4 && single_cuts[0].get_ll_x() == 655 && single_cuts[0].get_ll_y() == 1655
+                     && single_cuts[3].get_ll_x() == 1055 && single_cuts[3].get_ll_y() == 2055,
+                 "A 4x4 array with every second row and column omitted must have four occupied slots")
+           && passed;
+  auto* built = FPI.buildIDBVia("V3_800x800", fixture.cut("V3"), single);
+  passed = check(built != nullptr && matchesStackCuts(single, single_cuts, {built}), "Single-layer preview must match the built PATTERN cuts") && passed;
+  const auto stack = FPI.getPGViaStack(multi);
+  passed = check(stack.size() == 2 && stack[0] == built && cuts.size() == 20 && cuts[3].get_layer_name() == "V3" && cuts[4].get_layer_name() == "V4"
+                     && matchesStackCuts(multi, cuts, stack),
+                 "M3-M5 must reuse V3 and match every V3 and V4 cut in the built stack")
+           && passed;
+  multi.set_start_coord(3500, 4400);
+  passed = check(matchesStackCuts(multi, FPI.getPGViaCutShapes(multi), stack) && FPI.getPGViaStack(multi) == stack && fixture.vias()->get_num_via() == 2,
+                 "A cached plan must translate to a new center without duplicating masters")
+           && passed;
+  multi.set_cut_layer_name("V3");
+  return check(FPI.getPGViaCutCount(multi) == 0 && FPI.getPGViaCutShapes(multi).empty() && FPI.getPGViaShapes(multi).empty()
+                   && FPI.getPGViaStack(multi).empty(),
+               "An explicit single cut layer must not select a cached multi-layer stack")
+         && passed;
+}
+
+idb::IdbVia* addFixedV3(CutViaFixture& fixture, int32_t second_x, int32_t second_y)
+{
+  auto* existing = fixture.vias()->add_via("V3_400x400");
+  existing->set_coordinate(120, 240);
+  auto* master = existing->get_instance();
+  master->set_type_fixed();
+  auto fixed = [&](const std::string& name) {
+    auto* layer = master->add_fixed(name);
+    layer->set_layer(fixture.lef.get_layout()->get_layers()->find_layer(name));
+    return layer;
+  };
+  fixed("M3")->add_rect(-185, -180, 185, 180);
+  auto* cut = fixed("V3");
+  cut->add_rect(-145, -145, -55, -55);
+  cut->add_rect(second_x, second_y, second_x + 90, second_y + 90);
+  fixed("M4")->add_rect(-185, -180, 185, 180);
+  master->set_via_shape();
+  return existing;
+}
+
+bool testExistingViaCuts(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto segment = cutViaSegment("M4", 400);
+  auto* existing = addFixedV3(fixture, 55, 55);
+  const auto cuts = FPI.getPGViaCutShapes(segment);
+  const auto stack = FPI.getPGViaStack(segment);
+  bool passed = check(stack.size() == 1 && stack[0] == existing && cuts.size() == 2 && cuts[0].get_ll_x() == 855 && cuts[1].get_ur_y() == 2145
+                          && matchesStackCuts(segment, cuts, stack) && fixture.vias()->get_num_via() == 1,
+                      "A compatible sparse DEF via must supply its actual cuts relative to the requested center");
+  idb::IdbDefService other(fixture.lef.get_layout());
+  dmInst->set_idb_def_service(&other);
+  const auto fresh_cuts = FPI.getPGViaCutShapes(segment);
+  const auto fresh_stack = FPI.getPGViaStack(segment);
+  passed = check(fresh_cuts.size() == 4 && fresh_stack.size() == 1 && fresh_stack[0] != existing && matchesStackCuts(segment, fresh_cuts, fresh_stack),
+                 "Switching DEF designs on one layout must invalidate cached cut geometry and via pointers")
+           && passed;
+  dmInst->set_idb_def_service(&fixture.def);
+  return passed;
+}
+
+bool testFixedViaSpacing(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto segment = cutViaSegment("M4", 400);
+  auto* layer = fixture.cut("V3");
+  layer->add_spacing(new idb::IdbLayerCutSpacing(140));
+  auto* same = new idb::IdbLayerCutSpacing(50);
+  same->set_has_same_net(true);
+  layer->add_spacing(same);
+  bool passed = true;
+  for (const auto& [gap, spacing] : std::vector<std::pair<int32_t, int32_t>>{{-10, 0}, {0, 0}, {1, 0}, {49, 50}, {50, 50}}) {
+    fixture.vias()->reset();
+    same->set_spacing(spacing);
+    auto* fixed = addFixedV3(fixture, -55 + gap, -145);
+    const bool legal = gap > 0 && gap >= spacing;
+    const auto count = FPI.getPGViaCutCount(segment);
+    const auto cuts = FPI.getPGViaCutShapes(segment);
+    passed = check(count == (legal ? 2u : 4u) && cuts.size() == count && fixture.vias()->get_num_via() == 1,
+                   "Count and preview must reject overlapping, touching and underspaced fixed cuts")
+             && passed;
+    const auto stack = FPI.getPGViaStack(segment);
+    passed = check(stack.size() == 1 && matchesStackCuts(segment, cuts, stack) && fixture.vias()->find_via("V3_400x400") == fixed
+                       && (legal ? stack[0] == fixed : stack[0] != fixed && stack[0]->get_name() == "V3_400x400_IFP_1"),
+                   "Only a fixed master meeting same-net spacing may be reused")
+             && passed;
+  }
+  return passed;
+}
+
+bool testViaCacheReset(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto segment = cutViaSegment("M4", 400);
+  auto* vias = fixture.vias();
+  auto large = cutViaSegment("M4", 1000000);
+  bool passed = check(FPI.getPGViaCutCount(large) == 25000000 && vias->get_num_via() == 0, "Large unpatterned arrays must support count-only probes");
+  passed = check(FPI.getPGViaCutShapes(segment).size() == 4 && vias->get_num_via() == 0, "Initial preview must use the regular 2x2 array") && passed;
+  auto* sparse = addFixedV3(fixture, 55, 55);
+  passed = check(FPI.getPGViaCutCount(segment) == 2 && FPI.getPGViaCutShapes(segment).size() == 2 && FPI.getPGViaStack(segment) == std::vector{sparse},
+                 "A sparse master inserted after a preview must supersede cached generated cuts")
+           && passed;
+  vias->reset();
+  const auto cuts = FPI.getPGViaCutShapes(segment);
+  passed = check(cuts.size() == 4 && FPI.getPGViaCutCount(segment) == 4 && vias->get_via_list().empty(), "Reset must discard the old sparse geometry")
+           && passed;
+  const auto rebuilt = FPI.getPGViaStack(segment);
+  passed = check(rebuilt.size() == 1 && vias->get_via_list() == rebuilt && matchesStackCuts(segment, cuts, rebuilt),
+                 "After an in-place reset the stack must contain only newly registered live masters")
+           && passed;
+  vias->reset();
+  auto* replacement = addFixedV3(fixture, 55, -145);
+  const auto replaced = FPI.getPGViaCutShapes(segment);
+  return check(replaced.size() == 2 && replaced.back().get_ll_y() == 1855 && FPI.getPGViaStack(segment) == std::vector{replacement},
+               "A same-size reset and refill must also refresh both the pointer and the cut positions")
+         && passed;
+}
+
+bool testViaRuleCache(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto segment = cutViaSegment("M5", 800);
+  auto* layer = fixture.cut("V4");
+  auto* spacing = new idb::IdbLayerCutSpacing(110);
+  layer->add_spacing(spacing);
+  auto matches = [&](size_t count) {
+    return FPI.getPGViaCutCount(segment) == count && FPI.getPGViaCutShapes(segment).size() == count && fixture.vias()->get_via_list().empty();
+  };
+  bool passed = check(matches(32) && FPI.getPGViaMinSpan("M3", "M5") == 170, "Both unmodified layers must have a full 4x4 array");
+  auto* array = layer->get_array_spacing();
+  array->set_cut_spacing(110);
+  array->set_array_cut_num(1);
+  array->set_array_value(0, 2, 300);
+  passed = check(matches(20), "A new upper-layer PATTERN must replace the cached dense preview") && passed;
+  array->set_array_value(0, 2, 110);
+  passed = check(matches(32), "Editing the same ARRAYSPACING entry must restore the dense preview") && passed;
+  spacing->set_spacing(160);
+  passed = check(matches(25), "Editing the cut spacing in place must recompute the upper transition") && passed;
+  auto* rule = layer->get_via_rule();
+  rule->set_spacing(350, 350);
+  passed = check(matches(20), "Changing the via rule pitch must invalidate cached counts and shapes") && passed;
+  rule->get_enclosure_bottom()->set_overhang_1(200);
+  rule->get_enclosure_bottom()->set_overhang_2(200);
+  passed = check(matches(17) && FPI.getPGViaMinSpan("M3", "M5") == 490, "An enclosure edit must update the fit and the minimum usable span") && passed;
+
+  const auto before = FPI.getPGViaStack(segment);
+  auto* lower = fixture.cut("V3")->get_array_spacing();
+  lower->set_cut_spacing(110);
+  lower->set_array_cut_num(1);
+  lower->set_array_value(0, 2, 300);
+  const auto cuts = FPI.getPGViaCutShapes(segment);
+  const auto after = FPI.getPGViaStack(segment);
+  return check(before.size() == 2 && after.size() == 2 && before[0] != after[0] && before[1] == after[1] && cuts.size() == 5
+                   && FPI.getPGViaCutCount(segment) == 5 && matchesStackCuts(segment, cuts, after),
+               "A published dense master must not hide a newly required cut pattern")
+         && passed;
+}
+
+bool testFixedViaGrid(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  fixture.lef.get_layout()->set_manufacture_grid(5);
+  auto segment = cutViaSegment("M4", 400);
+  bool passed = true;
+  for (const auto& [x, y] : std::vector<std::pair<int32_t, int32_t>>{{54, 55}, {55, 54}, {55, 55}}) {
+    fixture.vias()->reset();
+    auto* fixed = addFixedV3(fixture, x, y);
+    const bool aligned = x == 55 && y == 55;
+    const auto cuts = FPI.getPGViaCutShapes(segment);
+    const auto count = FPI.getPGViaCutCount(segment);
+    const auto stack = FPI.getPGViaStack(segment);
+    passed = check(count == (aligned ? 2u : 4u) && cuts.size() == count && stack.size() == 1 && matchesStackCuts(segment, cuts, stack)
+                       && (aligned ? stack[0] == fixed : stack[0] != fixed && stack[0]->get_name() == "V3_400x400_IFP_1"),
+                   "Only a fixed via with every cut edge on the manufacturing grid may be reused")
+             && passed;
+  }
+  return passed;
+}
+
+bool testCutGrid(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  fixture.lef.get_layout()->set_manufacture_grid(5);
+  auto* rule = fixture.cut("V3")->get_via_rule();
+  rule->set_spacing(205, 203);
+  bool passed = true;
+  for (const auto& [size, expected] : std::vector<std::pair<int32_t, size_t>>{{400, 4}, {365, 1}, {600, 9}, {405, 4}}) {
+    if (size == 405) {
+      // Odd cut size in grid units needs an odd pitch for a two-cut span.
+      rule->set_cut_rect(-45, -45, 50, 50);
+      rule->set_spacing(200, 200);
+    }
+    auto segment = cutViaSegment("M4", size);
+    const auto count = FPI.getPGViaCutCount(segment);
+    const auto cuts = FPI.getPGViaCutShapes(segment);
+    const auto stack = FPI.getPGViaStack(segment);
+    passed = check(count == expected && cuts.size() == count && stack.size() == 1 && matchesStackCuts(segment, cuts, stack),
+                   "Odd pitch parity must retain the largest centered array that fits the footprint")
+             && passed;
+    for (const auto& cut : cuts) {
+      passed = check(cut.get_ll_x() % 5 == 0 && cut.get_ll_y() % 5 == 0 && cut.get_ur_x() % 5 == 0 && cut.get_ur_y() % 5 == 0,
+                     "All four cut edges must lie on the manufacturing grid")
+               && passed;
+    }
+  }
+  return passed;
+}
+
+bool testViaNameCollisions(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto segment = cutViaSegment("M4", 400);
+  auto smaller = cutViaSegment("M4", 200);
+  auto* v3 = fixture.cut("V3");
+  auto* wrong_layer = FPI.buildIDBVia("V3_400x400", fixture.cut("V4"), segment);
+  auto* wrong_size = FPI.buildIDBVia("V3_400x400_IFP_1", v3, smaller);
+  auto* wrong_rule = FPI.buildIDBVia("V3_400x400_IFP_2", v3, segment);
+  if (!check(wrong_layer && wrong_size && wrong_rule, "Collision fixture must contain three existing DEF masters")) {
+    return false;
+  }
+  wrong_rule->get_instance()->get_master_generate()->set_rule_name("UNRELATED");
+  const auto cuts = FPI.getPGViaCutShapes(segment);
+  bool passed = check(fixture.vias()->get_num_via() == 3 && cuts.size() == 4 && cuts[0].get_layer_name() == "V3",
+                      "A probe must ignore incompatible names without modifying DEF");
+  const auto stack = FPI.getPGViaStack(segment);
+  passed = check(stack.size() == 1 && stack[0] != wrong_layer && stack[0] != wrong_size && stack[0] != wrong_rule && matchesStackCuts(segment, cuts, stack)
+                     && FPI.getIDBVia(v3, segment) == stack[0] && FPI.buildIDBVia("V3_400x400", v3, segment) == stack[0] && fixture.vias()->get_num_via() == 4,
+                 "Stack and direct builders must agree on one compatible master after name collisions")
+           && passed;
+  return check(fixture.vias()->find_via("V3_400x400") == wrong_layer && wrong_layer->get_cut_layer_shape().get_layer() == fixture.cut("V4")
+                   && wrong_size->get_cut_layer_shape().get_rect_list_num() == 1
+                   && wrong_rule->get_instance()->get_master_generate()->get_rule_name() == "UNRELATED",
+               "Existing DEF masters must survive name collisions unchanged")
+         && passed;
+}
+
+bool testFailedUpperTransition(const std::string& directory)
+{
+  CutViaFixture fixture(directory);
+  auto segment = cutViaSegment("M5", 400);
+  auto* vias = fixture.vias();
+  vias->add_via("UNRELATED");
+  const auto before = vias->get_via_list();
+  fixture.cut("V4")->get_via_rule()->get_layer_top()->set_area(200000);
+  bool passed = check(FPI.getIDBViaGeometry(fixture.cut("V3"), segment).cut_row_num > 0 && FPI.getIDBViaGeometry(fixture.cut("V4"), segment).cut_row_num == 0,
+                      "Only the upper transition should fail the AREA rule");
+  passed = check(FPI.getPGViaStack(segment).empty() && vias->get_via_list() == before && vias->get_num_via() == before.size(),
+                 "Failing the upper transition must not publish the valid lower master")
+           && passed;
+  return check(FPI.getPGViaCutCount(segment) == 0 && FPI.getPGViaShapes(segment).empty() && FPI.getPGViaCutShapes(segment).empty()
+                   && vias->get_via_list() == before,
+               "Neither geometry query may expose a partial stack")
+         && passed;
+}
 
 bool testActualViaOverlap(const std::string& directory)
 {
@@ -438,6 +1044,19 @@ bool testIoWireSkipsLayerVia(const std::string& directory)
 bool testPDNVias(const std::string& directory)
 {
   bool passed = true;
+  passed = testCutObstructions(directory) && passed;
+  passed = testPinCutImport(directory) && passed;
+  passed = testDesignCutObstacles(directory) && passed;
+  passed = testCutLayerRules(directory) && passed;
+  passed = testViaCutPlans(directory) && passed;
+  passed = testExistingViaCuts(directory) && passed;
+  passed = testFixedViaSpacing(directory) && passed;
+  passed = testViaCacheReset(directory) && passed;
+  passed = testViaRuleCache(directory) && passed;
+  passed = testFixedViaGrid(directory) && passed;
+  passed = testCutGrid(directory) && passed;
+  passed = testViaNameCollisions(directory) && passed;
+  passed = testFailedUpperTransition(directory) && passed;
   passed = testActualViaOverlap(directory) && passed;
   passed = testOverlappingViaStacks(directory) && passed;
   passed = testViaMergeObstacles(directory) && passed;
@@ -652,6 +1271,10 @@ bool testViaMinimumArea(const std::string& directory)
       passed = check(geometry.bottom_enclosure_x % grid == 0 && geometry.bottom_enclosure_y % grid == 0, "Enclosure growth must use the manufacturing grid")
                && passed;
       passed = check((rotate ? width : height) == (grid == 1 ? 142 : 150), "Only the deficient pad dimension should grow") && passed;
+      const auto pads = FPI.getPGViaShapes(segment);
+      passed = check(pads.size() == 6 && pads.front().get_width() == width && pads.front().get_height() == height,
+                     "Cached metal dimensions must reflect changes in manufacturing grid")
+               && passed;
       passed = check(geometry.top_enclosure_x == geometry.bottom_enclosure_x && geometry.top_enclosure_y == geometry.bottom_enclosure_y,
                      "Both via pads must meet the same fixture area rule")
                && passed;
@@ -773,7 +1396,11 @@ bool testFollowpinViaObsClearance(const std::string& directory)
   followpin_via.set_via_height(300);
   followpin_via.mark_followpin_via();
 
+  const auto followpin_cuts = FPI.getPGViaCutShapes(followpin_via);
   const std::vector<idb::IdbVia*> fp_stack = FPI.getPGViaStack(followpin_via);
+  passed = check(followpin_cuts.size() == 20 && matchesStackCuts(followpin_via, followpin_cuts, fp_stack),
+                 "Followpin plans must apply the row cap to both transitions touching MET2")
+           && passed;
   passed = check(fp_stack.size() == 3, "Capped followpin via stack must still emit all three vias") && passed;
   if (fp_stack.size() == 3) {
     passed = check(fp_stack[0]->get_name() == "VIA1_1000x100" && fp_stack[1]->get_name() == "VIA2_1000x100" && fp_stack[2]->get_name() == "VIA3_1000x300",
@@ -789,7 +1416,11 @@ bool testFollowpinViaObsClearance(const std::string& directory)
   stripe_via.set_top_layer_name("MET4");
   stripe_via.set_via_width(1000);
   stripe_via.set_via_height(300);
+  const auto stripe_cuts = FPI.getPGViaCutShapes(stripe_via);
   const std::vector<idb::IdbVia*> stripe_stack = FPI.getPGViaStack(stripe_via);
+  passed = check(stripe_cuts.size() == 30 && matchesStackCuts(stripe_via, stripe_cuts, stripe_stack),
+                 "Identically sized stripe vias must use uncapped cut plans")
+           && passed;
   passed = check(stripe_stack.size() == 3 && stripe_stack[1]->get_name() == "VIA2_1000x300", "Non-followpin vias must remain uncapped at 300 DBU") && passed;
 
   PGSegment narrow_fp_via;

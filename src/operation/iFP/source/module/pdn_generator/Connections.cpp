@@ -15,7 +15,6 @@
 // ***************************************************************************************
 
 #include <array>
-#include <numeric>
 #include <queue>
 
 #include "DataManager.hpp"
@@ -28,8 +27,11 @@
 
 namespace ifp {
 
-bool PDNGenerator::viaClearsGeometry(PGSegment& via, const PGGeometryIndex& geometry, int32_t net, bool technology_rules)
+bool PDNGenerator::viaClearsGeometry(PGSegment& via, const PGGeometryIndex& geometry, int32_t net, bool technology_rules,
+                                     const PGCutGeometryIndex* cut_geometry, int32_t ignore_group_a, int32_t ignore_group_b)
 {
+  if (cut_geometry && !viaCutsClear(via, *cut_geometry, net, technology_rules, ignore_group_a, ignore_group_b))
+    return false;
   const auto shapes = viaLayerShapes(via, technology_rules);
   return !shapes.empty() && std::all_of(shapes.begin(), shapes.end(), [&](const auto& shape) {
     const auto* layer = findRoutingLayer(shape.get_layer_name());
@@ -67,10 +69,18 @@ void PDNGenerator::mergeOverlappingViaStacks()
   const bool technology_rules = hasTechnologyViaRules();
   const int32_t bin_size = 10 * database.get_micron_dbu();
   PGGeometryIndex geometry(bin_size), landings(bin_size);
+  PGCutGeometryIndex cut_geometry(database);
+  indexPlacedInstanceCutGeometry(cut_geometry, database);
+  std::vector<int32_t> active_group(segments.size(), -1);
+  int32_t next_group = 0;
   indexPlacedInstanceGeometry(geometry, database);
   for (size_t i = 0; i < segments.size(); ++i) {
     auto& segment = segments[i];
-    const int32_t net = addPGSegmentGeometry(geometry, database, segment, technology_rules);
+    if (segment.get_type() == PGSegmentType::kVia) {
+      active_group[i] = next_group++;
+      addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules, active_group[i]);
+    }
+    const int32_t net = addPGSegmentGeometry(geometry, database, segment, technology_rules, active_group[i]);
     if (net >= 0 && segment.is_line()) {
       landings.add(segment.get_layer_name(), wireRect(segment), net, static_cast<int32_t>(i));
     }
@@ -101,16 +111,20 @@ void PDNGenerator::mergeOverlappingViaStacks()
           || !std::includes(merged_wires.begin(), merged_wires.end(), second_wires.begin(), second_wires.end())) {
         return false;
       }
-      for (int32_t owner : first_wires) {
-        if (!second_wires.contains(owner)) {
-          continue;
-        }
+      auto contained = [&](int32_t owner, const auto& shapes) {
         const auto wire = wireRect(segments[owner]);
-        const auto contained = [&](const auto& shapes) {
-          return std::all_of(shapes.begin(), shapes.end(),
-                             [&](const auto& shape) { return shape.get_layer_name() != layer || (contains_x(wire, shape) && contains_y(wire, shape)); });
-        };
-        if (contained(first_shapes) && contained(second_shapes) && !contained(merged_shapes)) {
+        return std::all_of(shapes.begin(), shapes.end(),
+                           [&](const auto& shape) { return shape.get_layer_name() != layer || (contains_x(wire, shape) && contains_y(wire, shape)); });
+      };
+      // Shifted arrays may have overlapping requested footprints while their
+      // actual enclosures sit on separate wires. Never bridge that gap.
+      auto covered = [&](const auto& wires, const auto& shapes) {
+        return std::any_of(wires.begin(), wires.end(), [&](int32_t owner) { return contained(owner, shapes); });
+      };
+      if (covered(first_wires, first_shapes) && covered(second_wires, second_shapes) && !covered(merged_wires, merged_shapes))
+        return false;
+      for (int32_t owner : first_wires) {
+        if (second_wires.contains(owner) && contained(owner, first_shapes) && contained(owner, second_shapes) && !contained(owner, merged_shapes)) {
           return false;
         }
       }
@@ -186,11 +200,18 @@ void PDNGenerator::mergeOverlappingViaStacks()
               merged.mark_followpin_via();
             }
             const int32_t net = database.get_pg_net_name_to_idx_map().at(merged.get_net_name());
-            if (!viaClearsGeometry(merged, geometry, net, technology_rules) || !preserves_landings(segments[first], segments[second], merged, net)) {
+            if (!viaClearsGeometry(merged, geometry, net, technology_rules, &cut_geometry, active_group[first], active_group[second])
+                || !preserves_landings(segments[first], segments[second], merged, net)) {
               continue;
             }
+            cut_geometry.retireGroup(active_group[first]);
+            cut_geometry.retireGroup(active_group[second]);
+            geometry.retireGroup(active_group[first]);
+            geometry.retireGroup(active_group[second]);
+            active_group[first] = next_group++;
             segments[first] = merged;
-            addPGSegmentGeometry(geometry, database, segments[first], technology_rules);
+            addPGSegmentCutGeometry(cut_geometry, database, segments[first], technology_rules, active_group[first]);
+            addPGSegmentGeometry(geometry, database, segments[first], technology_rules, active_group[first]);
             removed[second] = true;
             ++merged_count;
             changed = true;
@@ -263,9 +284,12 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
 
   const bool technology_rules = hasTechnologyViaRules();
   PGGeometryIndex geometry(10 * database.get_micron_dbu());
+  PGCutGeometryIndex cut_geometry(database);
   indexPlacedInstanceGeometry(geometry, database);
+  indexPlacedInstanceCutGeometry(cut_geometry, database);
   for (auto& segment : pg_segments) {
     addPGSegmentGeometry(geometry, database, segment, technology_rules);
+    addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules);
   }
 
   const int32_t grid = std::max(1, database.get_manufacture_grid());
@@ -286,7 +310,6 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
     if (!seen_pairs.insert({bottom_name, top_name}).second) {
       continue;
     }
-    const auto [min_width, min_height] = FPI.getPGViaMinSize(bottom_name, top_name);
 
     for (PGNet& pg_net : database.get_pg_net_list()) {
       auto bottom_iter = by_net_layer.find({pg_net.get_name(), bottom_name});
@@ -305,30 +328,18 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
           if (overlap_rect.get_width() <= 0 || overlap_rect.get_height() <= 0) {
             continue;
           }
-          std::optional<ContainedViaLanding> landing;
-          if (min_width > 0 && min_height > 0) {
-            landing = fitLayerCrossingVia(bottom_name, bottom_rect, top_name, top_rect, overlap_rect, min_width, min_height, grid, followpin_crossing);
-            if (!landing && !followpin_crossing) {
-              ++_rejected_via_count;
-              continue;
-            }
-          }
+          const int32_t net = database.get_pg_net_name_to_idx_map().at(pg_net.get_name());
+          const auto landing = legalLayerCrossing(bottom_name, bottom_rect, top_name, top_rect, overlap_rect, grid, followpin_crossing, cut_geometry, net,
+                                                  [&](PGSegment& via) { return viaClearsGeometry(via, geometry, net, technology_rules, &cut_geometry); });
           if (!landing) {
-            const auto x
-                = gridCoordinateInside(std::midpoint(overlap_rect.get_ll_x(), overlap_rect.get_ur_x()), overlap_rect.get_ll_x(), overlap_rect.get_ur_x(), grid);
-            const auto y
-                = gridCoordinateInside(std::midpoint(overlap_rect.get_ll_y(), overlap_rect.get_ur_y()), overlap_rect.get_ll_y(), overlap_rect.get_ur_y(), grid);
-            if (!x || !y) {
-              ++_rejected_via_count;
-              continue;
-            }
-            landing = ContainedViaLanding{*x, *y, overlap_rect.get_width(), overlap_rect.get_height()};
+            ++_rejected_via_count;
+            continue;
           }
           const size_t before = pg_segments.size();
-          addViaSegment(pg_model, pg_net.get_name(), bottom_name, top_name, "", landing->x, landing->y, landing->width, landing->height, followpin_crossing,
-                        &geometry, technology_rules);
+          addViaSegment(pg_model, pg_net.get_name(), bottom_name, top_name, "", landing->x, landing->y, landing->width, landing->height, followpin_crossing);
           if (pg_segments.size() != before) {
             addPGSegmentGeometry(geometry, database, pg_segments.back(), technology_rules);
+            addPGSegmentCutGeometry(cut_geometry, database, pg_segments.back(), technology_rules);
           }
         }
       }
@@ -340,7 +351,7 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
 
 bool PDNGenerator::addViaSegment(PGModel& pg_model, std::string net_name, std::string bottom_layer_name, std::string top_layer_name, std::string cut_layer_name,
                                  int32_t x, int32_t y, int32_t width, int32_t height, bool is_followpin_via, const PGGeometryIndex* geometry,
-                                 bool technology_rules)
+                                 bool technology_rules, const PGCutGeometryIndex* cut_geometry, int32_t ignore_group_a, int32_t ignore_group_b)
 {
   // The overlap of a narrow rail and a stripe is often smaller than the
   // minimum via cut.  Grow only the deficient axis; the via metal itself is
@@ -377,9 +388,14 @@ bool PDNGenerator::addViaSegment(PGModel& pg_model, std::string net_name, std::s
   pg_segment.set_net_name(net_name);
   pg_segment.set_type(PGSegmentType::kVia);
   pg_segment.set_generated(true);
-  if (geometry != nullptr && !viaClearsGeometry(pg_segment, *geometry, FPDM.getDatabase().get_pg_net_name_to_idx_map().at(net_name), technology_rules)) {
-    ++_rejected_via_count;
-    return false;
+  if (geometry || cut_geometry) {
+    const int32_t net = FPDM.getDatabase().get_pg_net_name_to_idx_map().at(net_name);
+    const bool clear = geometry ? viaClearsGeometry(pg_segment, *geometry, net, technology_rules, cut_geometry, ignore_group_a, ignore_group_b)
+                                : viaCutsClear(pg_segment, *cut_geometry, net, technology_rules, ignore_group_a, ignore_group_b);
+    if (!clear) {
+      ++_rejected_via_count;
+      return false;
+    }
   }
   pg_model.get_via_key_set().insert(via_key);
   FPDM.getDatabase().get_pg_segment_list().push_back(pg_segment);
@@ -400,6 +416,8 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
   // Validate against the geometry that will actually be exported.
   FPI.adjustPGLineSegmentListByViaEnclosure();
   PGGeometryIndex geometry(64 * database.get_micron_dbu());
+  PGCutGeometryIndex cut_geometry(database);
+  indexPlacedInstanceCutGeometry(cut_geometry, database);
   const auto bindings = pgPinBindings(database);
   const bool technology_rules = hasTechnologyViaRules();
   std::map<std::string, Instance*> instances;
@@ -479,6 +497,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
   }
   std::set<int32_t> connected_components;
   auto index_segment = [&](PGSegment& segment) {
+    addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules);
     const int32_t net = addPGSegmentGeometry(geometry, database, segment, technology_rules);
     if (net >= 0 && segment.is_line() && segment.get_type() != PGSegmentType::kFollowPin) {
       targets[net].push_back(segment);
@@ -512,7 +531,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
   };
   // Innovus-style block-pin connection: when an upper-layer stripe crosses a
   // macro PG pin, drop a via at the crossing instead of routing around the
-  // macro.  The pin itself is the landing metal, so its own OBS is ignored.
+  // macro. Only the pin layer's own metal OBS can be ignored.
   std::set<std::string> crossing_via_keys;
   int32_t crossing_via_count = 0;
   auto tryCrossingVias = [&](const std::vector<const InstancePinShape*>& shapes, int32_t net_idx, int32_t owner, bool is_macro) {
@@ -605,7 +624,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
           }
           via.set_start_coord(center_x, center_y);
           via.set_end_coord(center_x, center_y);
-          return true;
+          return viaCutsClear(via, cut_geometry, net_idx, technology_rules);
         };
         const int32_t overlap_width = overlap.get_width();
         const int32_t overlap_height = overlap.get_height();
@@ -816,8 +835,16 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
               via.set_via_height(via_span);
               via.set_generated(true);
               const auto via_shapes = viaLayerShapes(via, technology_rules);
-              if (via_shapes.empty()) {
+              if (via_shapes.empty() || !viaCutsClear(via, cut_geometry, net_idx, technology_rules)) {
                 return false;
+              }
+              // A detour may traverse the same cut layer twice. Check the
+              // pending first stack before publishing either end of the path.
+              if (!path.empty() && path.back().get_type() == PGSegmentType::kVia) {
+                PGCutGeometryIndex pending(database);
+                addPGSegmentCutGeometry(pending, database, path.back(), technology_rules);
+                if (!viaCutsClear(via, pending, net_idx, technology_rules))
+                  return false;
               }
               for (const auto& shape : via_shapes) {
                 auto* routing_layer = findRoutingLayer(shape.get_layer_name());

@@ -20,6 +20,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -28,6 +30,7 @@
 #if 1  // 前向声明
 
 namespace idb {
+class IdbDesign;
 class IdbInstance;
 class IdbLayout;
 class IdbLayerCut;
@@ -43,12 +46,26 @@ enum class IdbOrient : uint8_t;
 
 namespace ifp {
 
+class CellMaster;
 class Config;
 class Instance;
 class InstancePinShape;
+struct PGDesignCutObstacle;  // Defined with the geometry types in InstancePinShape.hpp.
 class PGSegment;
 enum class IOPinDirection;
 enum class PlacementOrientation;
+
+struct PGCutSpacingRule
+{
+  int32_t diff_net = 0;
+  int32_t same_net = 0;
+  // Signed LEF58 PRL. iDRC expands the perpendicular axis by -prl.
+  int32_t prl = -1;
+  int32_t prl_spacing = -1;
+  bool has_same_net = false;
+
+  bool sameNetUsesPrl() const { return !has_same_net && prl_spacing >= 0; }
+};
 
 // Per-layer enclosure and cut array selected for one generated via.
 struct PGViaGeometry
@@ -59,9 +76,11 @@ struct PGViaGeometry
   int32_t bottom_enclosure_y = 0;
   int32_t top_enclosure_x = 0;
   int32_t top_enclosure_y = 0;
+  int32_t cut_pitch_x = 0;
+  int32_t cut_pitch_y = 0;
 };
 
-// Cached metal enclosure rectangle relative to a via center (0, 0).
+// Rectangle relative to a via center (0, 0).
 struct PGViaLayerRect
 {
   std::string layer_name;
@@ -69,6 +88,21 @@ struct PGViaLayerRect
   int32_t ll_y = 0;
   int32_t ur_x = 0;
   int32_t ur_y = 0;
+};
+
+struct PGViaPlan
+{
+  std::vector<PGViaLayerRect> metal_shapes;
+  std::vector<PGViaLayerRect> cut_shapes;
+};
+
+// A cached transition describes the technology geometry. The DEF master is
+// resolved from the live design each time, including after IdbVias::reset().
+struct PGViaTransition
+{
+  idb::IdbLayerCut* layer;
+  std::string name;
+  PGViaGeometry geometry;
 };
 
 #define FPI (ifp::FPInterface::getInst())
@@ -107,6 +141,8 @@ class FPInterface
   void wrapSiteMap();
   void wrapCellMasterMap();
   std::vector<InstancePinShape> getPlacedShapes(const Instance& instance, const std::vector<InstancePinShape>& shapes);
+  std::vector<InstancePinShape> getPlacedPinCutShapes(const Instance& instance, const CellMaster& master);
+  std::vector<PGDesignCutObstacle> getDesignCutObstacles(const std::set<std::string>& replaced_special_nets);
   void wrapRoutingLayerList();
   void wrapInstanceList();
   void wrapMacroPinShapeList(idb::IdbInstance* idb_instance, Instance& instance);
@@ -146,7 +182,14 @@ class FPInterface
   // Minimum square span that satisfies every cut rule between two layers.
   int32_t getPGViaMinSpan(const std::string& bottom_layer_name, const std::string& top_layer_name);
   int32_t getRoutingLayerSpacing(const std::string& layer_name, int32_t width, int32_t parallel_length = 0);
+  PGCutSpacingRule getCutLayerSpacingRule(const std::string& cut_layer_name);
+  int32_t getCutLayerSpacing(const std::string& cut_layer_name, bool same_net = false);
+  std::vector<std::string> getPGViaCutLayerNames(const std::string& bottom_layer_name, const std::string& top_layer_name);
+  // Routing enclosures and individual cuts are queried separately.
   std::vector<InstancePinShape> getPGViaShapes(PGSegment& pg_segment);
+  std::vector<InstancePinShape> getPGViaCutShapes(PGSegment& pg_segment);
+  // Count occupied slots without materializing generated cut rectangles.
+  size_t getPGViaCutCount(PGSegment& pg_segment);
   idb::IdbVia* buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
   PGViaGeometry getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
   int32_t getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer, int32_t via_width = 0);
@@ -174,10 +217,16 @@ class FPInterface
   RunCommitState _run_state = RunCommitState::kFailed;
   int _previous_max_threads = 0;
   // Cleared when a new design is loaded; keyed by layer names / via geometry.
-  using CoreObsViaCapKey = std::tuple<const idb::IdbLayout*, const idb::IdbLayerRouting*, int32_t, size_t, size_t>;
-  std::map<std::pair<std::string, std::string>, std::pair<int32_t, int32_t>> _pg_via_min_size_cache;
-  std::map<std::string, std::vector<idb::IdbVia*>> _pg_via_stack_cache;
-  std::map<std::string, std::vector<PGViaLayerRect>> _pg_via_shapes_cache;
+  using PGViaKey = std::tuple<const idb::IdbLayout*, const idb::IdbDesign*, int32_t, std::string, std::string, std::string, int32_t, int32_t, bool, size_t>;
+  void clearPGViaCaches();
+  static PGViaKey getPGViaKey(const PGSegment& pg_segment);
+  const std::vector<PGViaTransition>& getPGViaTransitions(const PGSegment& pg_segment, const PGViaKey& key);
+  std::shared_ptr<const PGViaPlan> getPGViaPlan(const PGSegment& pg_segment);
+  using CoreObsViaCapKey = std::tuple<const idb::IdbLayout*, const idb::IdbLayerRouting*, int32_t, int32_t, size_t, size_t>;
+  std::map<std::tuple<std::string, std::string, size_t>, std::pair<int32_t, int32_t>> _pg_via_min_size_cache;
+  std::map<PGViaKey, std::vector<PGViaTransition>> _pg_via_stack_cache;
+  std::map<PGViaKey, std::shared_ptr<const PGViaPlan>> _pg_via_plan_cache;
+  size_t _pg_via_cached_cuts = 0;
   std::map<CoreObsViaCapKey, int32_t> _core_obs_max_via_height_cache;
   size_t _adjusted_via_count = 0;
 
