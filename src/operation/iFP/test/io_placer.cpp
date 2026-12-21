@@ -167,12 +167,17 @@ bool checkClosedRing(int32_t expected_deep_pads_per_side = 0)
 bool planAndPlace()
 {
   IOPlacer::initInst();
-  const bool fits = FPIP.planDieForIO();
-  if (fits) {
-    FPIP.place();
+  try {
+    const bool fits = FPIP.planDieForIO();
+    if (fits) {
+      FPIP.place();
+    }
+    IOPlacer::destroyInst();
+    return fits;
+  } catch (...) {
+    IOPlacer::destroyInst();
+    throw;
   }
-  IOPlacer::destroyInst();
-  return fits;
 }
 
 bool testDeepPadCorners(const std::string& directory)
@@ -376,6 +381,189 @@ bool testPinPlacementFile(const std::string& directory, idb::IdbLayout& layout)
   return passed;
 }
 
+bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
+{
+  auto init_cx55_ring = [&](const nlohmann::json& definition, PlacementMode mode = PlacementMode::kAuto) {
+    FPDM.getConfig() = Config();
+    FPDM.getDatabase() = Database();
+    auto& db = FPDM.getDatabase();
+    db.set_micron_dbu(1000);
+    db.set_manufacture_grid(5);
+    for (const auto* net_name : {"VDD", "VSS", "VDDIO", "VSSIO", "POC"}) {
+      db.get_net_list().emplace_back().set_name(net_name);
+    }
+    auto& site = db.get_site_map()["SITE"];
+    site.set_name("SITE");
+    site.set_width(100);
+    site.set_height(1000);
+    addMaster("PCORNER", 20000, 20000);
+    for (const auto* master : {"PVDD1", "PVSS1", "PVDD2", "PVSS2", "PVDDPOC", "SIG_A", "SIG_B"}) {
+      addMaster(master, 10000, 20000);
+    }
+    addMaster("PFILL10", 10000, 20000);
+
+    auto& config = FPDM.getConfig();
+    config.io_placer_mode = IOPlacerMode::kIOCell;
+    config.io_cell_mode = mode;
+    config.io_cell_definition_file = directory + "/cx55_ring.json";
+    config.ip_temp_directory_path = directory + "/";
+    std::ofstream(config.io_cell_definition_file) << definition.dump();
+    config.die_mode = DieMode::kDieSize;
+    config.die_site_name = "SITE";
+    config.die_width_micron = 120.0;
+    config.die_height_micron = 120.0;
+    DieBuilder::initInst();
+    FPDB.build();
+    DieBuilder::destroyInst();
+  };
+
+  auto add_named_pad = [](const std::string& name, const std::string& master) {
+    auto& db = FPDM.getDatabase();
+    db.get_instance_name_to_idx_map()[name] = db.get_instance_list().size();
+    auto& cell = db.get_instance_list().emplace_back();
+    cell.set_name(name);
+    cell.set_master_name(master);
+    cell.set_from_netlist(true);
+  };
+
+  // 1. VDDD/VSSD must be normalized to VDD -> VSS -> VSSD -> VDDD -> POC,
+  // breaking the unsafe PVSS1 -> PVDD2 seam from the input JSON order.
+  const nlohmann::json cx55_def = nlohmann::json::parse(R"({
+    "corner": {"master": "PCORNER"},
+    "signal_masters": ["SIG_A", "SIG_B"],
+    "power_members": [
+      {"master": "PVDD1", "pin": "VDD", "net_pattern": ["VDD"]},
+      {"master": "PVSS1", "pin": "VSS", "net_pattern": ["VSS"]},
+      {"master": "PVDD2", "pin": "VDDD", "net_pattern": ["VDDIO"]},
+      {"master": "PVSS2", "pin": "VSSD", "net_pattern": ["VSSIO"]},
+      {"master": "PVDDPOC", "pin": "POC", "net_pattern": ["POC"]}
+    ],
+    "filler_masters": [{"master": "PFILL10", "width_micron": 10.0}],
+    "forbidden_adjacencies": [{"left": "PVSS1", "right": "PVDD2"}]
+  })");
+  init_cx55_ring(cx55_def);
+  bool passed = check(planAndPlace(), "Normalized VDDD/VSSD package order must avoid PVSS1 -> PVDD2");
+  {
+    std::vector<std::pair<int32_t, std::string>> bottom_power;
+    for (const auto& cell : FPDM.getDatabase().get_instance_list()) {
+      if (!cell.is_delete_instance() && cell.get_placed() && cell.get_bounding_rect().get_ll_y() == 0 && cell.get_master_name().starts_with("PV")) {
+        bottom_power.emplace_back(cell.get_bounding_rect().get_ll_x(), cell.get_master_name());
+      }
+    }
+    std::ranges::sort(bottom_power);
+    std::vector<std::string> masters;
+    for (const auto& [x, master] : bottom_power) {
+      masters.push_back(master);
+    }
+    const std::vector<std::string> expected{"PVDD1", "PVSS1", "PVSS2", "PVDD2", "PVDDPOC"};
+    passed = check(masters == expected, "Bottom edge power order must be PVDD1, PVSS1, PVSS2, PVDD2, PVDDPOC") && passed;
+  }
+
+  // 2. Auto placement must reject a forbidden adjacency with instance, orient, and seam info.
+  {
+    nlohmann::json forbid_vss_vssd = cx55_def;
+    forbid_vss_vssd["forbidden_adjacencies"] = nlohmann::json::array({{{"left", "PVSS1"}, {"right", "PVSS2"}}});
+    init_cx55_ring(forbid_vss_vssd);
+    std::string error;
+    try {
+      planAndPlace();
+    } catch (const std::runtime_error& failure) {
+      error = failure.what();
+    }
+    passed = check(error.find("Forbidden IO cell adjacency 'IO_POWER_vss_bottom_0' (PVSS1, N) -> 'IO_POWER_vssd_bottom_0' (PVSS2, N) at x = 40 um.")
+                       != std::string::npos,
+                   "Expected forbidden auto adjacency error with seam details, got: " + error)
+             && passed;
+  }
+
+  // 3. File placement must check directed adjacencies after rotation (N/E/S/W) and mirroring (FN).
+  auto run_file_case = [&](const std::string& extra_side_lines, const std::string& expected_error) {
+    nlohmann::json file_def = nlohmann::json::parse(R"({
+      "corner": {"master": "PCORNER"},
+      "signal_masters": ["SIG_A", "SIG_B"],
+      "power_members": [{"master": "PVDD1", "pin": "VDD", "net_pattern": ["VDD"]}],
+      "filler_masters": [{"master": "PFILL10", "width_micron": 10.0}],
+      "forbidden_adjacencies": [{"left": "SIG_A", "right": "SIG_B"}]
+    })");
+    init_cx55_ring(file_def, PlacementMode::kFile);
+    add_named_pad("u_a", "SIG_A");
+    add_named_pad("u_b", "SIG_B");
+    FPDM.getConfig().io_cell_file = directory + "/io_ring.txt";
+    std::ofstream(FPDM.getConfig().io_cell_file) << extra_side_lines;
+    std::string error;
+    try {
+      IOPlacer::initInst();
+      FPIP.place();
+      IOPlacer::destroyInst();
+    } catch (const std::runtime_error& failure) {
+      IOPlacer::destroyInst();
+      error = failure.what();
+    }
+    if (expected_error.empty()) {
+      return check(error.empty(), "Expected legal directed adjacency to pass, got: " + error);
+    }
+    return check(error.find(expected_error) != std::string::npos, "Expected '" + expected_error + "', got: " + error);
+  };
+
+  auto make_ring_file = [](const std::string& active_edge, const std::string& pair_lines) {
+    const std::array<std::pair<const char*, const char*>, 4> sides{{{"bottom", "N"}, {"right", "W"}, {"top", "S"}, {"left", "E"}}};
+    std::string out;
+    for (const auto& [edge, orient] : sides) {
+      int32_t offset = 20;
+      if (active_edge == edge) {
+        out += pair_lines;
+        offset = 40;
+      }
+      out += std::string("p_") + edge[0] + " " + edge + " " + std::to_string(offset) + " PVDD1 " + orient + "\n";
+      for (int32_t pos = offset + 10; pos < 100; pos += 10) {
+        out += std::string("f_") + edge[0] + "_" + std::to_string(pos) + " " + edge + " " + std::to_string(pos) + " PFILL10 " + orient + "\n";
+      }
+    }
+    return out;
+  };
+
+  // Bottom(N): local +X is +x; u_a -> u_b forbidden, u_b -> u_a legal.
+  passed = run_file_case(make_ring_file("bottom", "u_a bottom 20 SIG_A N\nu_b bottom 30 SIG_B N\n"),
+                         "Forbidden IO cell adjacency 'u_a' (SIG_A, N) -> 'u_b' (SIG_B, N) at x = 30 um.")
+           && passed;
+  passed = run_file_case(make_ring_file("bottom", "u_b bottom 20 SIG_B N\nu_a bottom 30 SIG_A N\n"), "") && passed;
+  // Bottom(FN): mirrors local +X to -x; u_b(20..30) | u_a(30..40) puts u_a -> u_b in local +X.
+  passed = run_file_case(make_ring_file("bottom", "u_b bottom 20 SIG_B FN\nu_a bottom 30 SIG_A FN\n"),
+                         "Forbidden IO cell adjacency 'u_a' (SIG_A, FN) -> 'u_b' (SIG_B, FN) at x = 30 um.")
+           && passed;
+  // Left(E): local +X is -y; offset 20 (y=90..100) -> offset 30 (y=80..90) forbidden at y = 90 um.
+  passed = run_file_case(make_ring_file("left", "u_a left 20 SIG_A E\nu_b left 30 SIG_B E\n"),
+                         "Forbidden IO cell adjacency 'u_a' (SIG_A, E) -> 'u_b' (SIG_B, E) at y = 90 um.")
+           && passed;
+  // Right(W): local +X is +y; offset 20 (y=20..30) -> offset 30 (y=30..40) forbidden at y = 30 um, reversed legal.
+  passed = run_file_case(make_ring_file("right", "u_a right 20 SIG_A W\nu_b right 30 SIG_B W\n"),
+                         "Forbidden IO cell adjacency 'u_a' (SIG_A, W) -> 'u_b' (SIG_B, W) at y = 30 um.")
+           && passed;
+  passed = run_file_case(make_ring_file("right", "u_b right 20 SIG_B W\nu_a right 30 SIG_A W\n"), "") && passed;
+  // Top(S): local +X is -x; offset 20 (x=90..100) -> offset 30 (x=80..90) forbidden at x = 90 um.
+  passed = run_file_case(make_ring_file("top", "u_a top 20 SIG_A S\nu_b top 30 SIG_B S\n"),
+                         "Forbidden IO cell adjacency 'u_a' (SIG_A, S) -> 'u_b' (SIG_B, S) at x = 90 um.")
+           && passed;
+
+  // 4. Unknown master in forbidden_adjacencies must be rejected at definition validation.
+  {
+    nlohmann::json bad_def = cx55_def;
+    bad_def["forbidden_adjacencies"] = nlohmann::json::array({{{"left", "PVSS1"}, {"right", "MISSING_PAD"}}});
+    init_cx55_ring(bad_def);
+    std::string error;
+    try {
+      planAndPlace();
+    } catch (const std::runtime_error& failure) {
+      error = failure.what();
+    }
+    passed = check(error.find("Missing or invalid IO cell master 'MISSING_PAD'") != std::string::npos,
+                   "Expected missing master error for forbidden_adjacencies, got: " + error)
+             && passed;
+  }
+
+  return passed;
+}
+
 bool testSignalPins(const std::string& directory)
 {
   idb::IdbLefService lef;
@@ -412,6 +600,7 @@ int main(int argc, char* argv[])
   bool passed = ifp::testDeepPadCorners(directory);
   passed = ifp::testLargeFillerClosure(directory) && passed;
   passed = ifp::testNetlistInstanceNames(directory) && passed;
+  passed = ifp::testPowerOrderAndForbiddenAdjacencies(directory) && passed;
   passed = ifp::testSignalPins(directory) && passed;
   ifp::FPInterface::destroyInst();
   ifp::DataManager::destroyInst();
