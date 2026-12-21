@@ -1219,7 +1219,7 @@ int main()
     LVSUTIL.removeDir(temp_root.string());
   }
 
-  // Escaped BUSBITCHARS normalization: Innovus-style escaped brackets in Verilog (\P\[0\]_reg_p) align with DEF (P[0]_reg_p),
+  // Escaped BUSBITCHARS normalization: escaped bus delimiters in Verilog (\u_reg\[0\]) align with DEF (u_reg[0]),
   // non-bus literal backslashes (u\0) remain untouched, and colliding names (dup\[0\] + dup[0]) are never silently merged.
   {
     idb::IdbLayout esc_layout;
@@ -1234,16 +1234,16 @@ int main()
 
     idb::IdbDesign nl_design(&esc_layout);
     nl_design.set_design_name("esc_top");
-    auto* nl_io = nl_design.createOrFindIoPin(R"(Count\[0\])");
+    auto* nl_io = nl_design.createOrFindIoPin(R"(io_bus\[0\])");
     nl_io->set_term();
-    nl_io->get_term()->set_name(R"(Count\[0\])");
+    nl_io->get_term()->set_name(R"(io_bus\[0\])");
     nl_io->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
     nl_io->get_term()->set_type(idb::IdbConnectType::kSignal);
     nl_io->set_as_io();
-    auto* nl_inst_bus = nl_design.createInstance(R"(P\[0\]_reg_p)", "BUF_ESC");
+    auto* nl_inst_bus = nl_design.createInstance(R"(u_reg\[0\])", "BUF_ESC");
     auto* nl_inst_lit = nl_design.createInstance(R"(u\0)", "BUF_ESC");
-    auto* nl_net_bus = nl_design.createOrFindNet(R"(P\[0\]_reg_p_D)");
-    auto* nl_net_shared = nl_design.createOrFindNet("net9");
+    auto* nl_net_bus = nl_design.createOrFindNet(R"(n_bus\[0\])");
+    auto* nl_net_shared = nl_design.createOrFindNet("n_shared");
     assert(nl_design.connectPinToNet(nl_inst_bus->get_pin("Y"), nl_net_bus));
     assert(nl_design.connectPinToNet(nl_io, nl_net_bus));
     assert(nl_design.connectPinToNet(nl_inst_bus->get_pin("A"), nl_net_shared));
@@ -1251,16 +1251,16 @@ int main()
 
     idb::IdbDesign def_design(&esc_layout);
     def_design.set_design_name("esc_top");
-    auto* def_io = def_design.createOrFindIoPin("Count[0]");
+    auto* def_io = def_design.createOrFindIoPin("io_bus[0]");
     def_io->set_term();
-    def_io->get_term()->set_name("Count[0]");
+    def_io->get_term()->set_name("io_bus[0]");
     def_io->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
     def_io->get_term()->set_type(idb::IdbConnectType::kSignal);
     def_io->set_as_io();
-    auto* def_inst_bus = def_design.createInstance("P[0]_reg_p", "BUF_ESC");
+    auto* def_inst_bus = def_design.createInstance("u_reg[0]", "BUF_ESC");
     auto* def_inst_lit = def_design.createInstance(R"(u\0)", "BUF_ESC");
-    auto* def_net_bus = def_design.createOrFindNet("P[0]_reg_p_D");
-    auto* def_net_shared = def_design.createOrFindNet("net9");
+    auto* def_net_bus = def_design.createOrFindNet("n_bus[0]");
+    auto* def_net_shared = def_design.createOrFindNet("n_shared");
     assert(def_design.connectPinToNet(def_inst_bus->get_pin("Y"), def_net_bus));
     assert(def_design.connectPinToNet(def_io, def_net_bus));
     assert(def_design.connectPinToNet(def_inst_bus->get_pin("A"), def_net_shared));
@@ -1271,7 +1271,7 @@ int main()
     LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(&def_design, def_design.get_bus_bit_chars());
     LVSDM.getDatabase().get_netlist_data().normalize();
     LVSDM.getDatabase().get_def_data().normalize();
-    assert(LVSDM.getDatabase().get_netlist_data().get_instance_name_set().count("P[0]_reg_p") == 1);
+    assert(LVSDM.getDatabase().get_netlist_data().get_instance_name_set().count("u_reg[0]") == 1);
     assert(LVSDM.getDatabase().get_netlist_data().get_instance_name_set().count(R"(u\0)") == 1);
 
     ilvs::EntityChecker::initInst();

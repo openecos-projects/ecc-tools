@@ -295,14 +295,14 @@ int main()
          check(1);
          expectShortNets({{"first", "second", "third", "victim"}});
        }},
-      {"mdu_three_reported_contacts",
+      {"three_disjoint_wire_to_pin_edge_contacts",
        [] {
-         pin("u_core/n319", "u_core/U819/A0", shape(0, 1212625, 1558655, 1212925, 1558745));
-         wire("u_core/n1247", shape(0, 1212900, 1558744, 1212925, 1558745));
-         pin("u_core/n1248", "u_core/U746/A0", shape(0, 1209425, 1558655, 1209725, 1558745));
-         wire("u_core/n1441", shape(0, 1209700, 1558744, 1209725, 1558745));
-         pin("u_core/n1504", "u_core/U713/Y", shape(0, 1309170, 1607405, 1309545, 1607495));
-         wire("u_core/n3223", shape(0, 1309170, 1607470, 1309175, 1607495));
+         pin("net_a0", "U1/A", shape(0, 100, 100, 400, 190));
+         wire("net_b0", shape(0, 375, 189, 400, 190));
+         pin("net_a1", "U2/A", shape(0, 600, 100, 900, 190));
+         wire("net_b1", shape(0, 875, 189, 900, 190));
+         pin("net_a2", "U3/Y", shape(0, 1100, 300, 1475, 390));
+         wire("net_b2", shape(0, 1100, 365, 1105, 390));
          check(3);
          std::set<std::vector<std::string>> pairs;
          for (auto id : graph().get_short_component_id_list()) {
@@ -310,9 +310,8 @@ int main()
            std::sort(names.begin(), names.end());
            pairs.insert(names);
          }
-         expect(
-             pairs == std::set<std::vector<std::string>>{{"u_core/n1247", "u_core/n319"}, {"u_core/n1248", "u_core/n1441"}, {"u_core/n1504", "u_core/n3223"}},
-             "wrong short net ownership");
+         expect(pairs == std::set<std::vector<std::string>>{{"net_a0", "net_b0"}, {"net_a1", "net_b1"}, {"net_a2", "net_b2"}},
+                "wrong short net ownership");
        }},
       {"same_net_wire_pin_is_connected",
        [] {
