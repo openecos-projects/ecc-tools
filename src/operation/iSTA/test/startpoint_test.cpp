@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,7 +27,7 @@ static void inputSlew()
   for (const auto& name : starts) {
     db.graph().points()[name] = TimingPoint{};
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_is_port(true);
     pin.set_direction(name == "inout" ? PinDirection::kInout : PinDirection::kInput);
     auto& constraint = db.sdc().get_port_constraint_map()[name];
@@ -35,6 +36,11 @@ static void inputSlew()
     constraint.set_input_transition(AnalysisType::kMin, TransType::kRise, 0.1);
     constraint.set_input_transition(AnalysisType::kMin, TransType::kFall, 0.2);
   }
+  starts.push_back("pi");
+  auto& pi = db.network().pins()["pi"];
+  pi.set_is_port(true);
+  pi.set_direction(PinDirection::kInput);
+  db.graph().points()["pi"] = TimingPoint{};
   db.graph().driverPoints()["inout"] = TimingPoint{};
   db.graph().simValues().setValue("blocked", TimingCaseValue::kOne);
   db.graph().simValues().setValue("inout", TimingCaseValue::kZero);
@@ -46,6 +52,13 @@ static void inputSlew()
               && slew.at(AnalysisType::kMin).at(TransType::kRise) == 0.1 && slew.at(AnalysisType::kMin).at(TransType::kFall) == 0.2,
           "source slew lost mode or transition");
   require(db.graph().driverPoint("blocked").get_data_slew_map().empty(), "case-constant source acquired slew");
+  const auto& blocked = db.graph().driverPoint("blocked");
+  require(!std::isfinite(blocked.get_arrival()) && blocked.get_path_state_map().empty(), "constant acquired a launch event");
+  const auto& input = db.graph().driverPoint("pi");
+  require(input.get_arrival() == 0., "PI without constraints lost default arrival");
+  for (auto mode : {AnalysisType::kMax, AnalysisType::kMin})
+    for (auto edge : {TransType::kRise, TransType::kFall})
+      require(input.get_data_slew_map().at(mode).at(edge) == 0., "PI without constraints lost default transition");
   const auto& inout = db.graph().driverPoint("inout").get_data_slew_map();
   require(inout.at(AnalysisType::kMin).at(TransType::kRise) == 0.1 && !inout.at(AnalysisType::kMin).contains(TransType::kFall),
           "inout source did not use its separate driver transition mask");
@@ -67,20 +80,20 @@ static void missingAndZeroClockSlew()
   DelayCalculator delay(db, config);
   const std::string name = "divider:CK";
   auto& pin = db.network().pins()[name];
-  pin.set_full_name(name);
-  pin.set_instance_name("divider");
+  pin.set_full_name(db.strings(), name);
+  pin.set_instance_name(db.strings(), "divider");
   auto& instance = db.network().instances()["divider"];
   instance.set_is_sequential(true);
   instance.set_clock_pin_name(name);
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kNet);
-  arc.set_source_pin("driver");
-  arc.set_sink_pin(name);
+  arc.set_source_pin(db.strings(), "driver");
+  arc.set_sink_pin(db.strings(), name);
   db.graph().incomingArcs()[name] = {0};
   std::vector<std::string> starts{name};
   auto& point = db.graph().points()[name];
-  point.setLaunchClock("clock");
-  point.setDefaultClock("clock");
+  point.setLaunchClock(db.strings(), "clock");
+  point.setDefaultClock(db.strings(), "clock");
   StartpointInitializer(db, delay).seed(starts);
   require(point.get_data_slew_map().empty(), "missing divider waveform was seeded as zero");
   point.get_clock_state("clock").slew_map[AnalysisType::kMin][TransType::kRise] = 0.0;
@@ -117,7 +130,7 @@ static void bidirectionalIoClocks()
     Config config;
     DelayCalculator delay(db, config);
     auto& pin = db.network().pins()["io"];
-    pin.set_full_name("io");
+    pin.set_full_name(db.strings(), "io");
     pin.set_is_port(true);
     pin.set_direction(PinDirection::kInout);
     db.graph().driverPoints()["io"] = TimingPoint{};

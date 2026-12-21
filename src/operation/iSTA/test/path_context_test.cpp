@@ -35,9 +35,9 @@ int main(int argc, char** argv)
   reg.get_clock_to_q_arc().get_timing_arc_list().push_back(trigger);
   for (const auto* port : {"Q", "CK", "D"}) {
     auto& pin = db.network().pins()[std::string("ff:") + port];
-    pin.set_instance_name("ff");
-    pin.set_pin_name(port);
-    pin.set_full_name(std::string("ff:") + port);
+    pin.set_instance_name(db.strings(), "ff");
+    pin.set_pin_name(db.strings(), port);
+    pin.set_full_name(db.strings(), std::string("ff:") + port);
   }
   TimingPath path;
   path.set_start_point("ff:Q");
@@ -50,10 +50,10 @@ int main(int argc, char** argv)
     source.set_instance_name("source");
     source.set_cell_name(master);
     auto& output = db.network().pins()["source:Z"];
-    output.set_instance_name("source");
-    output.set_pin_name("Z");
-    output.set_net_name("data_net");
-    db.network().pins()["ff:D"].set_net_name("data_net");
+    output.set_instance_name(db.strings(), "source");
+    output.set_pin_name(db.strings(), "Z");
+    output.set_net_name(db.strings(), "data_net");
+    db.network().pins()["ff:D"].set_net_name(db.strings(), "data_net");
     db.network().nets()["data_net"].get_driver_pin_list().push_back("source:Z");
     auto& liberty_port = db.liberty().get_cell_map()[master].get_port_map()["Z"];
     liberty_port.set_is_output(true);
@@ -78,7 +78,7 @@ int main(int argc, char** argv)
   for (const auto* name : {"launch", "capture", "in"}) {
     auto& pin = db.network().pins()[name];
     pin.set_is_port(true);
-    pin.set_pin_name(name);
+    pin.set_pin_name(db.strings(), name);
     pin.set_direction(PinDirection::kInput);
   }
   for (const auto* name : {"launch", "capture"}) {
@@ -125,8 +125,8 @@ int main(int argc, char** argv)
   }
   auto& clock_point = db.graph().points()["ff:CK"];
   clock_point.set_is_clock_point(true);
-  clock_point.setDefaultClock("capture");
-  clock_point.setLaunchClock("capture");
+  clock_point.setDefaultClock(db.strings(), "capture");
+  clock_point.setLaunchClock(db.strings(), "capture");
   clock_point.get_clock_state("capture").waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 0.;
   TimingClockUncertainty uncertainty;
   uncertainty.set_from_clocks({"launch"});
@@ -136,9 +136,9 @@ int main(int argc, char** argv)
   uncertainty.set_hold(false);
   db.sdc().get_clock_uncertainty_list().push_back(uncertainty);
   auto& state = db.graph().points()["ff:D"].get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["path"];
-  state.set_path_state_tag("path");
-  state.set_start_point("in");
-  state.set_clock_name("launch");
+  state.set_path_state_tag(db.strings(), "path");
+  state.set_start_point(db.strings(), "in");
+  state.set_clock_name(db.strings(), "launch");
   state.set_trans_type(TransType::kRise);
   state.set_arrival(3);
   DelayCalculator delay(db, config);

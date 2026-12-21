@@ -43,16 +43,22 @@ class ClockRouteObstacles
   ~ClockRouteObstacles();
 
   // The obstructions every later clock-route query of this process runs around; nullptr removes them.
-  static auto install(std::shared_ptr<const ClockRouteObstacles> obstacles) -> void;
+  // An optional macro_access obstacle set omits placement-HALO channel pinching for dedicated
+  // single-macro leaves while preserving all metal, saturated-bypass, via, and ROUTEHALO blocks.
+  static auto install(std::shared_ptr<const ClockRouteObstacles> obstacles, std::shared_ptr<const ClockRouteObstacles> macro_access = nullptr) -> void;
   static auto installed() -> const ClockRouteObstacles*;
+  static auto installedMacroAccess() -> const ClockRouteObstacles*;
 
   // Whether both bend orders clear the wire legs and any bend vias.
+  [[nodiscard]] auto empty() const -> bool { return _xs.empty(); }
   auto direct(const Point<int>& from, const Point<int>& to) const -> bool;
   // A complete connection can use the plain path only if neither pin needs an access leg.
   auto plainConnection(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> bool;
   auto containsWire(const Point<int>& point) const -> bool;
   auto contains(const Point<int>& point) const -> bool;
   auto projectOutside(const Point<int>& point) const -> Point<int>;
+  // Boundary corners of vertical/horizontal obstacles intersecting the straight legs between from and to.
+  auto escapeCorners(const Point<int>& from, const Point<int>& to) const -> std::vector<Point<int>>;
   // The corner points of the shortest route from one point to the other, both included; two points
   // that differ in both coordinates connect in either bend order. A pin inside a region is reached
   // from the nearest edge of that region; a junction is not.
@@ -84,6 +90,6 @@ auto ClockRouteLengthDbu(const Point<int>& from, const Point<int>& to, bool from
 // Join a node of a clock tree to its parent along that route: one node per corner, one edge per leg.
 auto ConnectClockRoute(ClockSteinerTree<>& tree, std::size_t parent_id, std::size_t child_id) -> bool;
 // Project shared Steiner junctions before routing any of their incident edges.
-auto RouteClockTree(const ClockSteinerTree<>& topology) -> ClockSteinerTree<>;
+auto RouteClockTree(const ClockSteinerTree<>& topology, bool dedicated_macro_leaf = false) -> ClockSteinerTree<>;
 
 }  // namespace icts

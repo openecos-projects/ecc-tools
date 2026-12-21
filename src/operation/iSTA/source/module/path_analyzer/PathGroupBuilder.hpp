@@ -15,10 +15,13 @@ class PathGroupBuilder
  public:
   explicit PathGroupBuilder(Database& database);
   void addPathEnd(std::vector<TimingPath>& paths);
+  // Transfer completed search results without duplicating their point lists.
+  void addPathEnd(std::vector<TimingPath>&& paths);
   void publish();
 
  private:
   std::string groupName(TimingPath& path);
+  void appendPaths(std::vector<TimingPath>& paths, bool consume);
   Database& _database;
   std::map<std::string, PathGroup> _groups;
   PathStats _summary;

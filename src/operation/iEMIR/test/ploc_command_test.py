@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from def_source_command_test import source_counts, write_inputs
+from emir_command_fixture import source_counts, write_inputs
 
 
 def check_reports(root, name):
@@ -27,8 +27,6 @@ def main():
         (root / "power supplies.ploc").write_text(power)
         (root / "ground.ploc").write_text(ground)
         (root / "combined.txt").write_text("*PLOC\n" + power + "*PLOC\n" + ground)
-        (root / "local.pad").write_text("u0 2 3 M1 VDD\n")
-        (root / "local.pcell").write_text("PAD 2 3 M1 VDD\n")
         (root / "mixed.txt").write_text("*PLOC\n" + ground + "*PAD\nu0 2 3 M1 VDD\n")
         (root / "legacy_six_col.ploc").write_text("bump0 108 203 M1 POWER net=VDD\n")
         (root / "legacy_type_only.ploc").write_text("VDD_POWER_0 108 203 M1 POWER\n")
@@ -56,10 +54,8 @@ must_fail {init_emir {*}$common -temp_directory_path linked_analysis -ploc_files
 if {![file exists linked_analysis/supply.ploc]} { error "initialization deleted the input symlink" }
 must_fail {init_emir {*}$common -temp_directory_path linked_analysis -ploc_files {{linked_analysis/external/power supplies.ploc}}} {*inside*analysis*}
 if {![file exists linked_analysis/external]} { error "initialization deleted the input's directory symlink" }
-foreach path {local.pad local.pcell mixed.txt} {
-    must_fail {init_emir {*}$common -temp_directory_path invalid -ploc_files [list $path]} {*pre-generated PLOC*}
-    destroy_emir
-}
+must_fail {init_emir {*}$common -temp_directory_path invalid -ploc_files {mixed.txt}} {*unsupported source section*}
+destroy_emir
 must_fail {init_emir {*}$common -temp_directory_path invalid -ploc_files {legacy_six_col.ploc}} {*five columns*}
 must_fail {init_emir {*}$common -temp_directory_path invalid -ploc_files {legacy_type_only.ploc}} {*unknown PG net*}
 must_fail {init_emir {*}$common -temp_directory_path invalid -ploc_files {{power supplies.ploc} duplicate.ploc}} {*duplicate supply source name*}
@@ -87,15 +83,15 @@ flow_exit
             ecc_py.def_init(str(root / "io.def"))
             common = dict(power=str(root / "power.tsv"), thread_number=1,
                           technology_file_path=str(root / "tech.txt"))
-            for path in ("local.pad", "local.pcell", "mixed.txt"):
-                try:
-                    ecc_py.init_emir(temp_directory_path=str(root / "python_invalid"), **common, ploc_files=[str(root / path)])
-                except RuntimeError as error:
-                    assert "pre-generated PLOC" in str(error), error
-                else:
-                    raise AssertionError("Python accepted local definitions")
-                finally:
-                    ecc_py.destroy_emir()
+            try:
+                ecc_py.init_emir(temp_directory_path=str(root / "python_invalid"), **common,
+                                 ploc_files=[str(root / "mixed.txt")])
+            except RuntimeError as error:
+                assert "unsupported source section" in str(error), error
+            else:
+                raise AssertionError("Python accepted unsupported *PAD section")
+            finally:
+                ecc_py.destroy_emir()
             assert ecc_py.init_emir(temp_directory_path=str(root / "python_analysis"), **common,
                                     ploc_files=[str(root / "power supplies.ploc"), str(root / "ground.ploc")])
             assert ecc_py.run_emir()

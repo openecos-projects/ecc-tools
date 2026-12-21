@@ -84,7 +84,7 @@ std::map<std::string, PinDirection> PinDirectionResolver::makeInoutPinDirectionM
     }
     PinDirection pin_direction = inferInoutPinDirection(pin_pair.first, pin, inout_pin_direction_map);
     if (pin_direction == PinDirection::kNone || pin_direction == PinDirection::kInout) {
-      STALOG.error(Loc::current(), "Failed to infer inout pin direction: pin=", pin_pair.first, " net=", pin.get_net_name());
+      STALOG.error(Loc::current(), "Failed to infer inout pin direction: pin=", pin_pair.first, " net=", pin.get_net_name(_database.strings()));
     }
     inout_pin_direction_map[pin_pair.first] = pin_direction;
   }
@@ -93,7 +93,7 @@ std::map<std::string, PinDirection> PinDirectionResolver::makeInoutPinDirectionM
 
 bool PinDirectionResolver::isFloatingInoutPin(Pin& pin)
 {
-  return pin.get_net_name().empty() && inferInoutPinDirectionByTimingCell(pin) == PinDirection::kNone;
+  return pin.get_net_name(_database.strings()).empty() && inferInoutPinDirectionByTimingCell(pin) == PinDirection::kNone;
 }
 
 PinDirection PinDirectionResolver::inferInoutPinDirection(const std::string& pin_name, Pin& pin, std::map<std::string, PinDirection>& inout_pin_direction_map)
@@ -132,19 +132,19 @@ LibertyPort* PinDirectionResolver::libertyPort(Pin& pin)
   if (pin.get_is_port()) {
     return nullptr;
   }
-  if (database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return nullptr;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   std::map<std::string, LibertyCell>& timing_cell_map = database.liberty().get_cell_map();
   if (timing_cell_map.count(instance.get_cell_name()) == 0) {
     return nullptr;
   }
   LibertyCell& timing_cell = timing_cell_map[instance.get_cell_name()];
-  if (timing_cell.get_port_map().count(pin.get_pin_name()) == 0) {
+  if (timing_cell.get_port_map().count(pin.get_pin_name(database.strings())) == 0) {
     return nullptr;
   }
-  return &timing_cell.get_port_map()[pin.get_pin_name()];
+  return &timing_cell.get_port_map()[pin.get_pin_name(database.strings())];
 }
 
 PinDirection PinDirectionResolver::inferInoutPinDirectionByTimingGraph(const std::string& pin_name)
@@ -206,10 +206,10 @@ PinDirection PinDirectionResolver::inferInoutPinDirectionByNet(Pin& pin, std::ma
 Net* PinDirectionResolver::getPinNet(Pin& pin)
 {
   Database& database = _database;
-  if (pin.get_net_name().empty() || database.network().nets().count(pin.get_net_name()) == 0) {
+  if (pin.get_net_name(database.strings()).empty() || database.network().nets().count(pin.get_net_name(database.strings())) == 0) {
     return nullptr;
   }
-  return &database.network().nets()[pin.get_net_name()];
+  return &database.network().nets()[pin.get_net_name(database.strings())];
 }
 
 std::vector<std::string> PinDirectionResolver::getDriverPinList(Net& net, std::map<std::string, PinDirection>& inout_pin_direction_map)

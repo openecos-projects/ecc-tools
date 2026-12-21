@@ -169,14 +169,30 @@ auto Router::buildFluteTree(const ClockTerminal& driver_terminal, const std::vec
   return FLUTERouter::buildTree(driver_terminal, LegalizeFluteLoadTerminals(driver_terminal, load_terminals));
 }
 
-auto Router::installClockRouteObstructions(std::vector<ClockWireRect> vertical_blocked, std::vector<ClockWireRect> horizontal_blocked,
-                                           std::vector<ClockWireRect> via_blocked) -> void
+auto Router::installClockRouteObstructions(ClockRouteObstructions obstructions) -> void
 {
-  if (vertical_blocked.empty() && horizontal_blocked.empty() && via_blocked.empty()) {
+  if (obstructions.vertical_blocked.empty() && obstructions.horizontal_blocked.empty() && obstructions.via_blocked.empty()) {
     ClockRouteObstacles::install(nullptr);
     return;
   }
-  ClockRouteObstacles::install(std::make_shared<const ClockRouteObstacles>(std::move(vertical_blocked), std::move(horizontal_blocked), std::move(via_blocked)));
+  std::shared_ptr<const ClockRouteObstacles> macro_access;
+  if (obstructions.has_placement_halo_pinch) {
+    macro_access = std::make_shared<const ClockRouteObstacles>(std::move(obstructions.physical_vertical_blocked),
+                                                               std::move(obstructions.physical_horizontal_blocked), obstructions.via_blocked);
+  }
+  auto primary = std::make_shared<const ClockRouteObstacles>(std::move(obstructions.vertical_blocked), std::move(obstructions.horizontal_blocked),
+                                                             std::move(obstructions.via_blocked));
+  ClockRouteObstacles::install(std::move(primary), std::move(macro_access));
+}
+
+auto Router::installClockRouteObstructions(std::vector<ClockWireRect> vertical_blocked, std::vector<ClockWireRect> horizontal_blocked,
+                                           std::vector<ClockWireRect> via_blocked) -> void
+{
+  ClockRouteObstructions obstructions;
+  obstructions.vertical_blocked = std::move(vertical_blocked);
+  obstructions.horizontal_blocked = std::move(horizontal_blocked);
+  obstructions.via_blocked = std::move(via_blocked);
+  installClockRouteObstructions(std::move(obstructions));
 }
 
 auto Router::clearClockRouteObstructions() -> void
@@ -227,7 +243,9 @@ auto Router::buildRoutedClockNetTree(const Net& net) -> ClockSteinerTreeType
   // FastSTA attaches co-located terminals to the same route vertex. Moving
   // them apart here would create geometry that was never priced by clustering.
   const auto topology = loads.size() < 2U ? BuildClockStarTree(driver, loads) : FLUTERouter::buildTree(driver, loads);
-  return RouteClockTree(topology);
+  const bool dedicated_macro_leaf = net.get_loads().size() == 1U && net.get_loads().front() != nullptr && net.get_loads().front()->get_inst() != nullptr
+                                    && net.get_loads().front()->get_inst()->is_macro_block();
+  return RouteClockTree(topology, dedicated_macro_leaf);
 }
 
 auto Router::legalizePins(std::vector<Pin*>& movable_pins, const std::vector<Pin*>& fixed_pins, const LegalizationRegion& feasible_region,

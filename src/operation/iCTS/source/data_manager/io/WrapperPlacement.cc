@@ -183,7 +183,7 @@ auto Wrapper::queryInstOrientation(const std::string& name) const -> std::option
   return inst == nullptr ? std::nullopt : ReadOrientation(inst->get_orient());
 }
 
-auto Wrapper::queryClockPlacementEnvironment() const -> std::optional<CellPlacementEnvironment>
+auto Wrapper::queryClockPlacementEnvironment(bool footprints_only) const -> std::optional<CellPlacementEnvironment>
 {
   if (_idb_layout == nullptr || _idb_design == nullptr || _idb_layout->get_rows() == nullptr || _idb_design->get_instance_list() == nullptr) {
     return std::nullopt;
@@ -229,7 +229,14 @@ auto Wrapper::queryClockPlacementEnvironment() const -> std::optional<CellPlacem
   if (result.rows.empty()) {
     return std::nullopt;
   }
-  for (auto* inst : _idb_design->get_instance_list()->get_instance_list()) {
+  const auto& instances = _idb_design->get_instance_list()->get_instance_list();
+  result.input_instance_names.reserve(instances.size());
+  if (footprints_only) {
+    result.footprints.reserve(instances.size());
+  } else {
+    result.placed_instances.reserve(instances.size());
+  }
+  for (auto* inst : instances) {
     if (inst == nullptr || inst->get_name().empty()) {
       return std::nullopt;
     }
@@ -247,12 +254,17 @@ auto Wrapper::queryClockPlacementEnvironment() const -> std::optional<CellPlacem
     if (!orientation.has_value() || origin == nullptr || inst->get_cell_master() == nullptr) {
       return std::nullopt;
     }
+    const bool hard_obstacle = status != idb::IdbPlacementStatus::kPlaced || !inst->get_cell_master()->is_core();
+    if (footprints_only) {
+      result.footprints.push_back({*rect, hard_obstacle});
+      continue;
+    }
     result.placed_instances.push_back({.name = inst->get_name(),
                                        .cell_master = inst->get_cell_master()->get_name(),
                                        .origin = Point<int>(origin->get_x(), origin->get_y()),
                                        .orientation = *orientation,
                                        .bounds = *rect,
-                                       .hard_obstacle = status != idb::IdbPlacementStatus::kPlaced || !inst->get_cell_master()->is_core()});
+                                       .hard_obstacle = hard_obstacle});
   }
   if (auto* blockages = _idb_design->get_blockage_list(); blockages != nullptr) {
     for (auto* blockage : blockages->get_blockage_list()) {

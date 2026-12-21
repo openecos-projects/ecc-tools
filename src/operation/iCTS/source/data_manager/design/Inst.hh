@@ -24,6 +24,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -96,6 +97,9 @@ class Inst
   // Setter
   auto set_name(const std::string& name) -> void { _name = name; }
   auto set_cell_master(const std::string& cell_master) -> void { _cell_master = cell_master; }
+  auto swap_cell_master(std::string& cell_master) noexcept -> void { _cell_master.swap(cell_master); }
+  auto is_boundary_delay() const -> bool { return _boundary_delay; }
+  auto set_boundary_delay(bool value) -> void { _boundary_delay = value; }
   auto set_type(InstType type) -> void { _type = type; }
   auto set_location(const Point<int>& location) -> void { _location = location; }
   auto set_pin_geometry(InstPinGeometry geometry) -> void { _pin_geometry = geometry; }
@@ -134,6 +138,10 @@ class Inst
   auto is_clock_boundary() const -> bool { return is_clock_gate() || is_mux() || is_clock_logic() || is_boundary_load(); }
 
  private:
+  friend class Design;
+  friend class Pin;
+  std::size_t _design_slot = std::numeric_limits<std::size_t>::max();
+  std::size_t _pin_back_references = 0U;
   std::string _name = "";
   std::string _cell_master = "";
   InstType _type = InstType::kUnknown;
@@ -141,6 +149,7 @@ class Inst
   InstPinGeometry _pin_geometry = InstPinGeometry::kStored;
   std::optional<CellOrientation> _orientation;
   std::vector<Pin*> _pins;
+  bool _boundary_delay = false;
   PlacementStatus _placement_status = PlacementStatus::kUnknown;
   // User constraints that forbid editing this instance. Both default to false, and their absence is
   // only safe because InstEditAuthority refuses to edit while the constraint source is unreadable;

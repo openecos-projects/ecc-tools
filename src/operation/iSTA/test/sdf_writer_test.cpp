@@ -17,12 +17,12 @@ static void storedWireDelay()
   db.network().setName("independent");
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kNet);
-  arc.set_source_pin("in");
-  arc.set_sink_pin("out");
+  arc.set_source_pin(db.strings(), "in");
+  arc.set_sink_pin(db.strings(), "out");
   for (const auto* name : {"in", "out"}) {
     auto& pin = db.network().pins()[name];
     pin.set_is_port(true);
-    pin.set_pin_name(name);
+    pin.set_pin_name(db.strings(), name);
   }
   arc.get_graph_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = 0.25;
   arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = 9.0;
@@ -52,6 +52,11 @@ static void storedWireDelay()
   writer.write(second);
   if (second.str().find("(INTERCONNECT in out (9.0000000000::9.0000000000))") == std::string::npos)
     throw std::runtime_error("repeated write retained an old value");
+  arc.set_is_loop_disable(true);
+  std::ostringstream cut;
+  writer.write(cut);
+  if (cut.str().find("(INTERCONNECT in out") != std::string::npos)
+    throw std::runtime_error("loop-cut net arc was exported");
 }
 
 static void require(bool value, const char* message)
@@ -70,8 +75,8 @@ static void cellArcAndCheckValues()
   instance.set_cell_name("gate");
   for (const auto* port : {"A", "Y", "CK", "D"}) {
     auto& pin = db.network().pins()[std::string("u:") + port];
-    pin.set_pin_name(port);
-    pin.set_instance_name("u");
+    pin.set_pin_name(db.strings(), port);
+    pin.set_instance_name(db.strings(), "u");
   }
   auto& cell = db.liberty().get_cell_map()["gate"];
   auto& cell_arc = cell.get_cell_arc_list().emplace_back();
@@ -86,10 +91,10 @@ static void cellArcAndCheckValues()
   }
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kCell);
-  arc.set_owner_name("u");
-  arc.set_source_pin("u:A");
-  arc.set_sink_pin("u:Y");
-  arc.setLibertyArcId(LibertyArcId{"gate", 0});
+  arc.set_owner_name(db.strings(), "u");
+  arc.set_source_pin(db.strings(), "u:A");
+  arc.set_sink_pin(db.strings(), "u:Y");
+  arc.setLibertyArcId(db.strings(), LibertyArcId{"gate", 0});
   for (int index : {0, 1}) {
     auto& values = arc.get_timing_arc_delay_map()[index];
     values[AnalysisType::kMin][TransType::kRise][TransType::kRise] = 3.0 - index;
@@ -131,8 +136,8 @@ static void cellArcAndCheckValues()
   table_arc.get_check_table_map()[TransType::kRise] = table;
   width.get_timing_arc_list().push_back(table_arc);
   auto& clock = db.graph().points()["u:CK"];
-  clock.setLaunchClock("clock");
-  clock.setDefaultClock("clock");
+  clock.setLaunchClock(db.strings(), "clock");
+  clock.setDefaultClock(db.strings(), "clock");
   clock.get_clock_state("clock").slew_map[AnalysisType::kMin][TransType::kRise] = 0.0;
   clock.get_clock_state("clock").slew_map[AnalysisType::kMax][TransType::kRise] = 1.0;
   auto width_values = extractor.checkValues(instance, width, table_arc, TransType::kRise);
@@ -151,6 +156,10 @@ static void cellArcAndCheckValues()
         "(HOLD (posedge D) (posedge CK) (-2.0000000000::-2.0000000000))", "(WIDTH (posedge CK) (2.0000000000::4.0000000000))",
         "(PERIOD CK (4.0000000000::2.0000000000))"})
     require(out.str().find(expected) != std::string::npos, expected);
+  arc.set_is_loop_disable(true);
+  std::ostringstream cut;
+  SdfWriter(db, config).write(cut);
+  require(cut.str().find("(IOPATH") == std::string::npos, "loop-cut cell arc was exported");
 }
 
 // A condition that was not traversed must retain its own delay identity.
@@ -176,9 +185,9 @@ static void conditionalArcValues()
   }
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kCell);
-  arc.set_source_pin("u:A");
-  arc.set_sink_pin("u:Y");
-  arc.setLibertyArcId(LibertyArcId{"gate", 0});
+  arc.set_source_pin(db.strings(), "u:A");
+  arc.set_sink_pin(db.strings(), "u:Y");
+  arc.setLibertyArcId(db.strings(), LibertyArcId{"gate", 0});
   auto& point = db.graph().points()["u:A"];
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
     for (auto edge : {TransType::kRise, TransType::kFall}) {

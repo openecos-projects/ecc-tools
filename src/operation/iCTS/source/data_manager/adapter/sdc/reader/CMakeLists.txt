@@ -14,6 +14,8 @@ target_link_libraries(
   icts_source_data_manager_constraints
   PRIVATE
   idm
+  icts_source_toolkit_logger
+  icts_source_toolkit_monitor
   ista_interface
   ista_data_manager
 )

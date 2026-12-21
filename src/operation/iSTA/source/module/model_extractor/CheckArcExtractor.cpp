@@ -33,9 +33,9 @@ class CheckArcCandidate
   CheckArcCandidate() = default;
   ~CheckArcCandidate() = default;
   // getter
-  std::string& get_source_port() { return _source_port; }
-  std::string& get_sink_port() { return _sink_port; }
-  std::string& get_timing_type() { return _timing_type; }
+  const std::string& get_source_port() { return _source_port; }
+  const std::string& get_sink_port() { return _sink_port; }
+  const std::string& get_timing_type() { return _timing_type; }
   double get_rise_constraint() const { return _rise_constraint; }
   double get_fall_constraint() const { return _fall_constraint; }
   bool get_has_rise_constraint() const { return _has_rise_constraint; }
@@ -94,7 +94,7 @@ void CheckArcExtractor::extract(CharacterizedLibrary& tc_lib, AnalysisType analy
   }
 }
 
-void CheckArcExtractor::buildCheckArc(CharacterizedLibrary& tc_lib, std::string& source_port, std::string& sink_port, std::string& timing_type,
+void CheckArcExtractor::buildCheckArc(CharacterizedLibrary& tc_lib, const std::string& source_port, const std::string& sink_port, const std::string& timing_type,
                                       double rise_constraint, double fall_constraint, bool has_rise_constraint, bool has_fall_constraint)
 {
   if (source_port.empty() || sink_port.empty() || timing_type.empty() || (!has_rise_constraint && !has_fall_constraint)) {

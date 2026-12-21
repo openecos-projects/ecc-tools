@@ -91,7 +91,7 @@ auto makeDirectClockTarget(const std::string& clock_name, const std::string& sou
 }  // namespace
 
 auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign* idb_design, const SdcLibertyCellLookup& liberty_cell_lookup,
-                                 std::size_t max_fanout) -> ClockTraceBuild
+                                 std::size_t max_fanout, std::size_t workers) -> ClockTraceBuild
 {
   // Fanout is a synthesis-legality constraint, not SDC ownership evidence.
   // Keep the public adapter signature stable while deliberately excluding it
@@ -149,7 +149,7 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
     build.status = ClockTraceBuildStatusCode::kAmbiguousOwnership;
     build.message = "clock_trace_ambiguous_ownership";
     build.summary.records = std::move(resolved_records);
-    build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, idb_design, build.summary.records);
+    build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, idb_design, build.summary.records, workers);
     return build;
   }
 
@@ -177,7 +177,7 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
   }
 
   build.summary.records = std::move(resolved_records);
-  build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, idb_design, build.summary.records);
+  build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, idb_design, build.summary.records, workers);
   return build;
 }
 

@@ -29,7 +29,7 @@ namespace ista {
 namespace {
 bool isDisableArc(const Database& database, const Arc& arc)
 {
-  const auto* cell_arc = arc.libertyArcId() ? database.liberty().findCellArc(*arc.libertyArcId()) : nullptr;
+  const auto* cell_arc = arc.libertyArcId(database.strings()) ? database.liberty().findCellArcView(*arc.libertyArcId(database.strings())) : nullptr;
   return arc.get_is_disable_arc() || arc.get_is_loop_disable() || (cell_arc && cell_arc->isThreeStateArc());
 }
 }  // namespace
@@ -93,7 +93,7 @@ void ClockNetworkBuilder::markClock(ClockSource& clock)
     int32_t vertex_idx = pin_queue.front();
     pin_queue.pop();
     GraphVertex& vertex = database.graph().vertices()[vertex_idx];
-    std::string& pin_name = vertex.get_pin_name();
+    const std::string& pin_name = vertex.get_pin_name();
     // Rebuilding the graph after clock propagation must still collect every
     // point.  The timing points already carry clock states at that stage, so
     // traversal is deduplicated locally instead of via has_clock_state().
@@ -123,8 +123,8 @@ void ClockNetworkBuilder::markClock(ClockSource& clock)
     timing_point.set_is_clock_point(true);
     timing_point.get_clock_state(clock.get_clock_name());
     if (timing_point.defaultClock().empty()) {
-      timing_point.setDefaultClock(clock.get_clock_name());
-      timing_point.setLaunchClock(clock.get_clock_name());
+      timing_point.setDefaultClock(database.strings(), clock.get_clock_name());
+      timing_point.setLaunchClock(database.strings(), clock.get_clock_name());
     }
     clock.add_clock_pin(pin_name);
 
@@ -135,7 +135,7 @@ void ClockNetworkBuilder::markClock(ClockSource& clock)
       Arc& arc = database.graph().arcs()[arc_idx];
       if (isDisableArc(database, arc)
           || (arc.get_type() == ArcType::kNet
-              && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(), arc.get_sink_pin()))) {
+              && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))) {
         continue;
       }
       pin_queue.push(arc.get_sink_vertex_idx());
@@ -147,10 +147,10 @@ bool ClockNetworkBuilder::stopsAt(const std::string& pin_name)
 {
   Database& database = _database;
   Pin& pin = database.network().pins()[pin_name];
-  if (pin.get_is_port() || !database.network().instances().contains(pin.get_instance_name())) {
+  if (pin.get_is_port() || !database.network().instances().contains(pin.get_instance_name(database.strings()))) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   return instance.get_is_sequential() && !instance.get_is_clock_gating() && pin_name == instance.get_clock_pin_name();
 }
 

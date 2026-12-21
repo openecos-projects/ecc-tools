@@ -1032,7 +1032,9 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     if (!net) {
       continue;
     }
-    pushFixed(net->get_special_wire_list());
+    if (net->has_special_wires()) {
+      pushFixed(net->get_special_wire_list());
+    }
     if (net->get_wire_list()->get_num() && (net->get_wire_list()->has_fixed_wire() || !routeSignal(net) || countNetPins(net) <= 1)) {
       pushFixed(net->get_wire_list());
     }

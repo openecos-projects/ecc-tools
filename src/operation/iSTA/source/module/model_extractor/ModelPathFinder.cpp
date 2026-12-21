@@ -73,13 +73,13 @@ bool ModelPathFinder::isMatchAnalysisType(TimingPath& timing_path, AnalysisType 
   return timing_path.get_analysis_type() == analysis_type;
 }
 
-bool ModelPathFinder::isPort(std::string& pin_name)
+bool ModelPathFinder::isPort(const std::string& pin_name)
 {
   Database& database = _database;
   return database.network().pins().count(pin_name) > 0 && database.network().pins()[pin_name].get_is_port();
 }
 
-bool ModelPathFinder::isInputPort(std::string& pin_name)
+bool ModelPathFinder::isInputPort(const std::string& pin_name)
 {
   Database& database = _database;
   return isPort(pin_name)
@@ -87,7 +87,7 @@ bool ModelPathFinder::isInputPort(std::string& pin_name)
              || database.network().pins()[pin_name].get_direction() == PinDirection::kInout);
 }
 
-bool ModelPathFinder::isOutputPort(std::string& pin_name)
+bool ModelPathFinder::isOutputPort(const std::string& pin_name)
 {
   Database& database = _database;
   return isPort(pin_name)
@@ -95,14 +95,14 @@ bool ModelPathFinder::isOutputPort(std::string& pin_name)
              || database.network().pins()[pin_name].get_direction() == PinDirection::kInout);
 }
 
-bool ModelPathFinder::isClockPort(std::string& pin_name)
+bool ModelPathFinder::isClockPort(const std::string& pin_name)
 {
   Database& database = _database;
   if (!isPort(pin_name)) {
     return false;
   }
   for (std::pair<const std::string, TimingClock>& clock_pair : database.sdc().get_clock_map()) {
-    for (std::string& clock_source : clock_pair.second.get_source_list()) {
+    for (const std::string& clock_source : clock_pair.second.get_source_list()) {
       if (clock_source == pin_name) {
         return true;
       }
@@ -111,31 +111,31 @@ bool ModelPathFinder::isClockPort(std::string& pin_name)
   return false;
 }
 
-bool ModelPathFinder::isRegisterStartPoint(std::string& pin_name)
+bool ModelPathFinder::isRegisterStartPoint(const std::string& pin_name)
 {
   Database& database = _database;
   if (database.network().pins().count(pin_name) == 0) {
     return false;
   }
   Pin& pin = database.network().pins()[pin_name];
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   return instance.get_is_sequential() && pin_name == instance.get_output_pin_name();
 }
 
-bool ModelPathFinder::isRegisterEndPoint(std::string& pin_name)
+bool ModelPathFinder::isRegisterEndPoint(const std::string& pin_name)
 {
   Database& database = _database;
   if (database.network().pins().count(pin_name) == 0) {
     return false;
   }
   Pin& pin = database.network().pins()[pin_name];
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   return instance.get_is_sequential() && !instance.get_check_arc_list().empty();
 }
 
@@ -146,7 +146,7 @@ std::string ModelPathFinder::getRelatedClockPort(std::string clock_name)
     return "";
   }
   TimingClock& timing_clock = database.sdc().get_clock_map()[clock_name];
-  for (std::string& source_name : timing_clock.get_source_list()) {
+  for (const std::string& source_name : timing_clock.get_source_list()) {
     if (isClockPort(source_name)) {
       return source_name;
     }

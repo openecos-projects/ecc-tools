@@ -36,6 +36,7 @@ class TclPathException : public SdcTclCmd
   bool hasEmptySelector() const { return _empty_selector; }
 
  private:
+  bool acceptsPortView() override;
   bool _empty_selector = false;
 };
 
@@ -77,7 +78,5 @@ class TclSetMulticyclePath : public TclPathException
   unsigned check() override { return 1; }
   unsigned exec() override;
 };
-
-
 
 }  // namespace ista::sdc

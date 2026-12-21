@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -160,7 +161,18 @@ int main()
 
   tcl::registerCmdSTA();
   auto* engine = ecc::ScriptEngine::getOrCreateInstance();
-  for (const auto* option : {"-small_rc_fanout_reduction", "-check_constant_capacitance", "-output_sdf"}) {
+  for (double value : {-1., std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+    std::string diagnostic;
+    require(!sta.tryInitConstraints({{"-small_net_limit_ps", value}}, diagnostic) && !diagnostic.empty(),
+            "constraint-only initialization accepted an invalid small network limit");
+    require(sta.isTimingReady(), "constraint-only validation destroyed the live timing session");
+  }
+  for (const auto* value : {"-1", "Inf", "NaN"}) {
+    const std::string command = std::string("init_sta -small_net_limit_ps ") + value;
+    require(engine->evalString(command.c_str()) == TCL_ERROR, "invalid small network limit was accepted by Tcl");
+    require(sta.isTimingReady(), "invalid small network limit destroyed the live timing session");
+  }
+  for (const auto* option : {"-check_constant_capacitance", "-output_sdf"}) {
     const std::string command = std::string("init_sta ") + option + " 2";
     require(engine->evalString(command.c_str()) == TCL_ERROR, "invalid calculation/check switch was accepted by Tcl");
     require(sta.isTimingReady(), "invalid switch mutated the live timing session");
@@ -225,14 +237,22 @@ int main()
   require(sta.isTimingReady(), "successful model extraction lost completed timing");
   sta.destroySTA();
   require(!sta.isTimingReady(), "destroy retained ready timing");
-  const auto slew = fixture.directory / "slew.csv";
   for (int32_t output_sdf : {0, 1}) {
-    unsetenv("ISTA_DUMP_PIN_SLEW");
-    require(sta.initSTA({{"-temp_directory_path", fixture.directory.string()},
-                         {"-thread_number", int32_t{1}},
-                         {"-output_sdf", output_sdf}}), "STA output fixture failed");
+    require(sta.initSTA({{"-temp_directory_path", fixture.directory.string()}, {"-thread_number", int32_t{1}}, {"-output_sdf", output_sdf}}),
+            "STA output fixture failed");
     sta.runSTA();
-    require(sta.isTimingReady() && !sta.exportTimingData().pins.empty(), "missing timing metrics");
+    require(sta.isTimingReady(), "missing timing metrics");
+    const auto timing = sta.exportTimingData();
+    bool checked_input = false;
+    for (const auto& pin : timing.pins) {
+      if (pin.name != "in")
+        continue;
+      const double expected = 0.1 * timing.time_unit_ps;
+      for (double slew : {pin.min_rise_slew_ps, pin.min_fall_slew_ps, pin.max_rise_slew_ps, pin.max_fall_slew_ps})
+        require(std::abs(slew - expected) < 1e-9, "exported pin slew changed with the SDF output setting");
+      checked_input = true;
+    }
+    require(checked_input, "missing input pin in timing export");
     require(std::filesystem::file_size(fixture.directory / "timing_reporter/qor_summary.rpt") > 0
                 && std::filesystem::file_size(fixture.directory / "timing_reporter/qor_summary.json") > 0,
             "missing timing reports");
@@ -240,13 +260,6 @@ int main()
       check_sdf();
     } else {
       require(!std::filesystem::exists(sdf_path), "disabled SDF was written");
-      setenv("ISTA_DUMP_PIN_SLEW", slew.c_str(), 1);
-      sta.runSTA();
-      unsetenv("ISTA_DUMP_PIN_SLEW");
-      std::ifstream dump(slew);
-      std::string line;
-      require(std::getline(dump, line) && line.starts_with("pin,min_rise") && std::getline(dump, line)
-                  && !std::filesystem::exists(sdf_path), "pin slew dump requires SDF");
     }
     sta.destroySTA();
   }

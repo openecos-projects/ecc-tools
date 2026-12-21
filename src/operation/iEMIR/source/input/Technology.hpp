@@ -40,7 +40,6 @@ class Technology
 {
  public:
   static Technology parseFile(const std::filesystem::path& file_path);
-  static std::string normalizeKey(std::string_view name);
 
   void setSourcePath(std::filesystem::path path) { _source_path = std::move(path); }
   void setHalfNodeScaleFactor(double factor) { _half_node_scale_factor = factor; }
@@ -58,8 +57,8 @@ class Technology
  private:
   std::filesystem::path _source_path;
   double _half_node_scale_factor = 1.0;
-  std::map<std::string, MetalRule> _metal_rules;
-  std::map<std::string, ViaRule> _via_rules;
+  std::map<std::string, MetalRule, std::less<>> _metal_rules;
+  std::map<std::string, ViaRule, std::less<>> _via_rules;
 };
 
 }  // namespace iemir

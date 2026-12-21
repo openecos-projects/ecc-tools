@@ -12,6 +12,8 @@
 
 namespace iemir {
 
+void validateSupplyGroundPins(const std::map<std::string, std::string>& supply_ground_pins);
+
 struct InstancePowerWindow
 {
   ecc::PowerMode mode = ecc::PowerMode::kAverage;

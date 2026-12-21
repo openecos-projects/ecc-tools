@@ -850,7 +850,7 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
   for (size_t i = 0; i < idb_special_net_list.size(); ++i) {
     const auto net_id = static_cast<int32_t>(idb_net_list.size() + i);
     for (auto* wire : idb_special_net_list[i]->get_wire_list()->get_wire_list()) {
-      for (auto* segment : wire->get_segment_list()) {
+      for (auto* segment : wire->segments()) {
         append_special(segment, net_id, Source::kSpecialWire);
       }
     }

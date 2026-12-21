@@ -67,6 +67,20 @@ TEST(SupplyCurrent, MultiVoltagePadSharesCoreRailWithoutDuplicatingCurrent)
   EXPECT_THROW(resolveNetSourceVoltage(grid.nets[0], loads), std::runtime_error);
   auto absent = makeNetGrid("unknown", NetType::kPower, "other");
   EXPECT_THROW(resolveNetSourceVoltage(absent, loads), std::runtime_error);
+
+  // Order-independent voltage spread check: three values stepping by 8e-7 V span 1.6e-6 V (> 1e-6 V).
+  NetGrid drift_net;
+  drift_net.net_name = "VDD_DRIFT";
+  drift_net.net_type = NetType::kPower;
+  drift_net.nodes = {GridNode{0, 1, {0, 0}, false}, GridNode{1, 1, {10, 0}, false}, GridNode{2, 1, {20, 0}, false}};
+  drift_net.instance_nodes[10] = {0};
+  drift_net.instance_nodes[20] = {1};
+  drift_net.instance_nodes[30] = {2};
+  FrameLoads drift_loads;
+  drift_loads.instances[10] = GenericLoad{1.0000000, 0.001};
+  drift_loads.instances[20] = GenericLoad{1.0000008, 0.001};
+  drift_loads.instances[30] = GenericLoad{1.0000016, 0.001};
+  EXPECT_THROW(resolveNetSourceVoltage(drift_net, drift_loads), std::runtime_error);
 }
 
 class SupplyFileTest : public testing::Test
@@ -160,7 +174,7 @@ TEST_F(SupplyFileTest, ExplicitReturnsFillOnlyMissingLibertyMetadata)
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0].ground_pin, "GC");
   EXPECT_EQ(rows[1].ground_pin, "local_ground");
-  EXPECT_THROW(read(data, {{"VC", ""}}), std::runtime_error);
+  EXPECT_THROW(read(data, {{"VC", ""}}), std::invalid_argument);
 }
 
 TEST_F(SupplyFileTest, UnselectedRailsAreReportedButMissingDefContactsFail)

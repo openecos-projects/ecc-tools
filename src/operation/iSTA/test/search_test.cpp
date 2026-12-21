@@ -30,13 +30,13 @@ void testCaptureClocks()
   ff.set_is_sequential(true);
   ff.set_clock_pin_name("ff:CK");
   ff.set_data_pin_name(endpoint);
-  db.network().pins()[endpoint].set_instance_name("ff");
-  db.network().pins()["ff:CK"].set_instance_name("ff");
+  db.network().pins()[endpoint].set_instance_name(db.strings(), "ff");
+  db.network().pins()["ff:CK"].set_instance_name(db.strings(), "ff");
   db.network().pins()["in"].set_is_port(true);
   auto& ck = db.graph().points()["ff:CK"];
   ck.set_is_clock_point(true);
-  ck.setDefaultClock("a");
-  ck.setLaunchClock("a");
+  ck.setDefaultClock(db.strings(), "a");
+  ck.setLaunchClock(db.strings(), "a");
   for (const auto* name : {"launch", "a", "b", "source_only"}) {
     auto& clock = db.sdc().get_clock_map()[name];
     clock.set_clock_name(name);
@@ -59,9 +59,9 @@ void testCaptureClocks()
   for (auto analysis : {AnalysisType::kMax, AnalysisType::kMin}) {
     for (const auto* tag : {"a_path", "b_path"}) {
       auto& path = db.graph().points()[endpoint].get_path_state_map()[analysis][PathSourceType::kInput][TransType::kRise][tag];
-      path.set_start_point("in");
-      path.set_clock_name("launch");
-      path.set_path_state_tag(tag);
+      path.set_start_point(db.strings(), "in");
+      path.set_clock_name(db.strings(), "launch");
+      path.set_path_state_tag(db.strings(), tag);
       path.set_trans_type(TransType::kRise);
       path.set_arrival(analysis == AnalysisType::kMax ? 3.0 : 1.0);
     }
@@ -203,10 +203,10 @@ int main()
   for (auto analysis : {ista::AnalysisType::kMax, ista::AnalysisType::kMin}) {
     for (auto source : {ista::PathSourceType::kInput, ista::PathSourceType::kRegister}) {
       auto& state = first.graph().points()[end].get_path_state_map()[analysis][source][ista::TransType::kRise]["root"];
-      state.set_start_point(end);
-      state.set_clock_name("clk");
+      state.set_start_point(first.strings(), end);
+      state.set_clock_name(first.strings(), "clk");
       state.set_trans_type(ista::TransType::kRise);
-      state.set_path_state_tag("root");
+      state.set_path_state_tag(first.strings(), "root");
       state.set_arrival(analysis == ista::AnalysisType::kMax ? 3.0 : 1.0);
     }
   }

@@ -28,10 +28,13 @@
 #include "IdbInstance.h"
 #include "IdbLayer.h"
 #include "IdbLayout.h"
+#include "IdbNet.h"
 #include "IdbObs.h"
+#include "IdbPins.h"
 #include "IdbRow.h"
 #include "IdbSite.h"
 #include "IdbTerm.h"
+#include "data_manager/constraints/TimingConstraints.hh"
 #include "data_manager/design/Clock.hh"
 #include "data_manager/design/Design.hh"
 #include "data_manager/design/Inst.hh"
@@ -99,6 +102,18 @@ class ClockCellPlacementFixtureInterface : public testing::Test
     inst->set_cell_master(_layout.get_cell_master_list()->find_cell_master(master));
     EXPECT_TRUE(_database.placeInstance(name, x, y, y == 10 ? idb::IdbOrient::kFS_MX : idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kFixed));
     return inst;
+  }
+
+  auto addMovable(const std::string& master = "BUF") -> idb::IdbInstance*
+  {
+    auto* neighbor = addOriginal("ordinary", 40, 0, master);
+    neighbor->set_status(idb::IdbPlacementStatus::kPlaced);
+    for (auto* pin : neighbor->get_pin_list()->get_pin_list()) {
+      auto* net = _database.get_net_list()->add_net("data_" + pin->get_pin_name(), idb::IdbConnectType::kSignal);
+      net->add_instance_pin(pin);
+      pin->set_net(net);
+    }
+    return neighbor;
   }
 
   auto addGenerated(const std::string& name, icts::Point<int> origin) -> icts::Inst*
@@ -261,6 +276,163 @@ TEST_F(ClockCellPlacementFixtureInterface, MacroRoutingObstructionsRetainPlacedO
   EXPECT_EQ(obstructions, 1U);
 }
 
+TEST_F(ClockCellPlacementFixtureInterface, BlockedAnchorMovesOnlyAnAuthorizedNeighbourAndPublishesBothIndexesTogether)
+{
+  addMaster("WALL", 100);
+  addOriginal("wall", 0, 10, "WALL");
+  auto* neighbor = addMovable();
+  makeCanonical(*addGenerated("new", {40, 0}));
+  icts::SdcClockData constraints;
+  constraints.edit_constraints_resolved = true;
+  _design.applyEditConstraints(constraints);
+  icts::ClockPlacementCache cache;
+  const auto initial = cache.preparedOccupied(_wrapper);
+  const auto trial = icts::PlanClockCellPlacements(_design, _wrapper, {{"new"}}, true, &cache);
+  ASSERT_TRUE(trial.success) << trial.failure_reason;
+  ASSERT_TRUE(trial.shifts);
+  EXPECT_EQ(trial.updates.front().placement.origin, icts::Point<int>(40, 0));
+  EXPECT_EQ(cache.preparedOccupied(_wrapper), initial);
+  EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
+  constraints.dont_touch_insts.insert("ordinary");
+  _design.applyEditConstraints(constraints);
+  EXPECT_FALSE(icts::ApplyClockCellPlacementPlan(_design, trial, &cache).valid);
+  EXPECT_EQ(cache.preparedOccupied(_wrapper), initial);
+  EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
+  const auto protected_cell = icts::PlanClockCellPlacements(_design, _wrapper, {{"new"}}, true, &cache);
+  ASSERT_TRUE(protected_cell.success);
+  EXPECT_FALSE(protected_cell.shifts);
+  EXPECT_NE(protected_cell.updates.front().placement.origin, icts::Point<int>(40, 0));
+  constraints.dont_touch_insts.clear();
+  _design.applyEditConstraints(constraints);
+  const auto placed = icts::ApplyClockCellPlacementPlan(_design, trial, &cache);
+  ASSERT_TRUE(placed.valid) << placed.failure_reason;
+  EXPECT_NE(cache.preparedOccupied(_wrapper), initial);
+  const auto& moves = _design.preexisting_clock_edits().inst_edits;
+  ASSERT_EQ(moves.size(), 1U);
+  const auto& move = moves.at("ordinary");
+  EXPECT_TRUE(move.placement_only);
+  EXPECT_EQ(move.new_location.get_y(), 0);
+  EXPECT_EQ(move.new_orientation, move.original_orientation);
+  EXPECT_EQ(std::abs(move.new_location.get_x() - 40), 20);
+  EXPECT_EQ(move.slot_width_dbu, 20);
+  EXPECT_EQ(neighbor->get_coordinate()->get_x(), 40);
+  EXPECT_FALSE(icts::ApplyClockCellPlacementPlan(_design, trial, &cache).valid);
+}
+
+TEST_F(ClockCellPlacementFixtureInterface, RepairCommitsOnlyRetainedSlotsAndRollsBackRejectedBatches)
+{
+  using Legal = icts::LocalLegalization;
+  addMaster("WALL", 100);
+  addOriginal("wall", 0, 10, "WALL");
+  addMovable();
+  icts::SdcClockData constraints;
+  constraints.edit_constraints_resolved = true;
+  _design.applyEditConstraints(constraints);
+  icts::ClockPlacementCache cache;
+  const auto initial = cache.preparedOccupied(_wrapper);
+  const auto geometry = _wrapper.queryClockBufferGeometry("BUF", "A", "Y");
+  ASSERT_TRUE(geometry);
+  Legal::CellProblem request{
+      .cells = {{.name = "driver", .desired_output = {58, 7}, .geometry = *geometry}}, .prepared_environment = initial, .additional_reserved_rects = {}};
+  Legal::OccupiedRows clocks;
+  const auto vacancy = clocks.plan(request);
+  ASSERT_TRUE(vacancy.success);
+  ASSERT_GT(vacancy.total_displacement, 10);
+  {
+    icts::ClockRowRepair trial(_design, _wrapper, {});
+    const auto offer = trial.plan(clocks, request, {});
+    ASSERT_TRUE(offer.success);
+    EXPECT_EQ(offer.total_displacement, 0);
+    EXPECT_TRUE(trial.stage(_design, vacancy.placements));
+    EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
+  }
+  {
+    icts::ClockRowRepair trial(_design, _wrapper, {});
+    const auto offer = trial.plan(clocks, request, {});
+    ASSERT_TRUE(trial.stage(_design, offer.placements));
+    EXPECT_EQ(_design.preexisting_clock_edits().inst_edits.size(), 1U);
+    EXPECT_EQ(cache.preparedOccupied(_wrapper), initial);
+  }
+  EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
+  {
+    icts::ClockRowRepair trial(_design, _wrapper, {});
+    auto offer = trial.plan(clocks, request, {});
+    offer.placements.push_back({{20, 0}, icts::CellOrientation::kN, *geometry});
+    offer.placements.push_back({{60, 0}, icts::CellOrientation::kN, *geometry});
+    EXPECT_FALSE(trial.stage(_design, offer.placements));
+  }
+  EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
+  {
+    icts::ClockRowRepair trial(_design, _wrapper, {});
+    const auto offer = trial.plan(clocks, request, {});
+    ASSERT_TRUE(trial.stage(_design, offer.placements));
+    trial.commit(cache);
+  }
+  ASSERT_EQ(_design.preexisting_clock_edits().inst_edits.size(), 1U);
+  request.prepared_environment = cache.preparedOccupied(_wrapper);
+  EXPECT_NE(request.prepared_environment, initial);
+  EXPECT_EQ(clocks.plan(request).total_displacement, 0);
+  request.cells.front().desired_output = _design.preexisting_clock_edits().inst_edits.at("ordinary").new_location + geometry->output_offset_dbu;
+  EXPECT_GT(clocks.plan(request).total_displacement, 0);
+}
+
+TEST_F(ClockCellPlacementFixtureInterface, RechecksShiftedMirrorsOnTheirOriginalRowWithoutAllowingOverlaps)
+{
+  addMaster("MIRROR", 20)->set_symmetry_y(true);
+  icts::ClockPlacementCache cache;
+  icts::PreexistingInstEdit edit{.inst_name = "left",
+                                 .original_master = "MIRROR",
+                                 .new_master = "MIRROR",
+                                 .original_location = {0, 0},
+                                 .new_location = {20, 0},
+                                 .original_orientation = icts::CellOrientation::kFN,
+                                 .new_orientation = icts::CellOrientation::kFN,
+                                 .placement_only = true,
+                                 .slot_width_dbu = 20};
+  auto second = edit;
+  second.inst_name = "right";
+  second.original_location = {50, 0};
+  second.new_location = {40, 0};
+  EXPECT_TRUE(icts::ValidateClockGateResizePlacements(_design, _wrapper, {edit, second}, nullptr, &cache).valid);
+  second.new_location = {30, 0};
+  EXPECT_FALSE(icts::ValidateClockGateResizePlacements(_design, _wrapper, {edit, second}, nullptr, &cache).valid);
+  second.new_location = {40, 10};
+  EXPECT_FALSE(icts::ValidateClockGateResizePlacements(_design, _wrapper, {edit, second}, nullptr, &cache).valid);
+}
+
+TEST_F(ClockCellPlacementFixtureInterface, NearbyContiguousVacancyTakesPrecedenceOverMovingExistingCells)
+{
+  addMaster("SMALL", 10);
+  addMovable("SMALL");
+  makeCanonical(*addGenerated("new", {40, 0}));
+  icts::SdcClockData constraints;
+  constraints.edit_constraints_resolved = true;
+  _design.applyEditConstraints(constraints);
+  icts::ClockPlacementCache cache;
+  const auto plan = icts::PlanClockCellPlacements(_design, _wrapper, {{"new"}}, true, &cache);
+  ASSERT_TRUE(plan.success) << plan.failure_reason;
+  EXPECT_FALSE(plan.shifts);
+  EXPECT_NE(plan.updates.front().placement.origin, icts::Point<int>(40, 0));
+}
+
+TEST_F(ClockCellPlacementFixtureInterface, FullPlacementFindsSpaceBeyondOccupiedLocalWindow)
+{
+  addMaster("FILL", 80);
+  for (const int y : {0, 10}) {
+    auto* original = addOriginal(y == 0 ? "lower" : "upper", 0, y, "FILL");
+    original->set_status(idb::IdbPlacementStatus::kPlaced);
+  }
+  addGenerated("first", {0, 0});
+  addGenerated("second", {0, 0});
+  icts::ClockPlacementCache cache;
+  const auto plan = icts::PlanClockCellPlacements(_design, _wrapper, {{"first"}, {"second"}}, true, &cache);
+  ASSERT_TRUE(plan.success) << plan.failure_reason;
+  ASSERT_EQ(plan.updates.size(), 2U);
+  EXPECT_EQ(plan.updates[0].placement.origin.get_x(), 80);
+  EXPECT_EQ(plan.updates[1].placement.origin.get_x(), 80);
+  EXPECT_NE(plan.updates[0].placement.origin.get_y(), plan.updates[1].placement.origin.get_y());
+}
+
 TEST_F(ClockCellPlacementFixtureInterface, FreeGeneratedPlanNormalizesPinsAndPreservesEveryOriginalObject)
 {
   addMaster("BLOCKER", 100);
@@ -305,6 +477,12 @@ TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotRemoveAnOriginalOb
   EXPECT_FALSE(plan.success);
   EXPECT_TRUE(plan.updates.empty());
   EXPECT_EQ(plan.failure_reason, "clock_cell_input_object_collision:new");
+  const auto collision = icts::ValidateClockCellPlacements(_design, _wrapper, {"new", "missing"});
+  EXPECT_FALSE(collision.valid);
+  EXPECT_EQ(collision.failure_reason, "clock_cell_input_object_collision:new");
+  const auto missing = icts::ValidateClockCellPlacements(_design, _wrapper, {"missing", "new"});
+  EXPECT_FALSE(missing.valid);
+  EXPECT_EQ(missing.failure_reason, "clock_cell_target_pose_unavailable:missing");
   EXPECT_EQ(original->get_coordinate()->get_x(), 0);
 }
 
@@ -317,6 +495,9 @@ TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotClaimAnUnplacedOri
   EXPECT_FALSE(plan.success);
   EXPECT_TRUE(plan.updates.empty());
   EXPECT_EQ(plan.failure_reason, "clock_cell_input_object_collision:new");
+  const auto validation = icts::ValidateClockCellPlacements(_design, _wrapper, {"new"});
+  EXPECT_FALSE(validation.valid);
+  EXPECT_EQ(validation.failure_reason, "clock_cell_input_object_collision:new");
   EXPECT_EQ(original->get_status(), idb::IdbPlacementStatus::kUnplaced);
 }
 

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ista {
@@ -13,6 +14,16 @@ PathGroupBuilder::PathGroupBuilder(Database& database) : _database(database)
 }
 
 void PathGroupBuilder::addPathEnd(std::vector<TimingPath>& paths)
+{
+  appendPaths(paths, false);
+}
+
+void PathGroupBuilder::addPathEnd(std::vector<TimingPath>&& paths)
+{
+  appendPaths(paths, true);
+}
+
+void PathGroupBuilder::appendPaths(std::vector<TimingPath>& paths, bool consume)
 {
   if (paths.empty()) {
     ++_summary.unconstrained_endpoint_count;
@@ -24,7 +35,6 @@ void PathGroupBuilder::addPathEnd(std::vector<TimingPath>& paths)
     auto& group = _groups[name];
     group.setName(name);
     auto& end = group.endpointPaths()[path.get_end_point()];
-    end.push_back(path);
     // A strict comparison retains the first path on ties. TNS and the legacy
     // violating_path_count count negative paths, not distinct endpoints.
     if (path.get_slack() < _summary.worst_slack) {
@@ -35,6 +45,10 @@ void PathGroupBuilder::addPathEnd(std::vector<TimingPath>& paths)
       ++_summary.violating_path_count;
       _summary.total_negative_slack += path.get_slack();
     }
+    if (consume)
+      end.push_back(std::move(path));
+    else
+      end.push_back(path);
   }
 }
 
@@ -58,15 +72,17 @@ void PathGroupBuilder::publish()
   }
   // Publish in map order. TimingAnalyzer clears the previous analysis results
   // before building the graph; this builder only owns the current path groups.
-  for (auto& [name, group] : _groups) {
-    _database.pathGroups().push_back(group);
-  }
   _summary.path_count = 0;
   for (auto& [name, group] : _groups) {
     for (auto& [end_name, end] : group.endpointPaths()) {
       _summary.path_count += end.size();
     }
   }
+  _database.pathGroups().reserve(_database.pathGroups().size() + _groups.size());
+  for (auto& [name, group] : _groups) {
+    _database.pathGroups().push_back(std::move(group));
+  }
+  _groups.clear();
   _database.pathStats() = _summary;
 }
 }  // namespace ista

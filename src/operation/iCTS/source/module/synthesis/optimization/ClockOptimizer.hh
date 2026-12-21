@@ -18,18 +18,28 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "summary/StageSummary.hh"
 
 namespace icts {
+struct ClockGateResizeBaseline;
 class ClockLayout;
 class DataManager;
 class Design;
+class ScopedFastStaContext;
+class ClockPlacementCache;
 }  // namespace icts
 
 namespace icts::optimization {
 
-auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, bool track_sizing_edits = false)
+auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, bool track_sizing_edits = false,
+                       ScopedFastStaContext* final_routes = nullptr, ClockPlacementCache* placement_cache = nullptr,
+                       std::unordered_set<std::string>* balancing_cells = nullptr, ClockGateResizeBaseline* before_gate_resizes = nullptr,
+                       std::vector<std::pair<std::string, std::string>>* resized_clocks = nullptr, ScopedFastStaContext* final_timing = nullptr)
     -> OptimizationSummary;
 
 }  // namespace icts::optimization

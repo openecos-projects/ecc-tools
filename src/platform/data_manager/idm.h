@@ -31,6 +31,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -145,6 +146,8 @@ class DataManager
   bool readVerilog(string path, string top_module = "");
   bool addVerilog(string path, string top_module = "");
   bool readLib(vector<string> lib_paths);
+  std::shared_ptr<const RawLibertyGeneration> loadLiberty(const vector<string>& lib_paths, const std::set<std::string>& cells = {},
+                                                          bool reuse_worker_team = false);
   bool readSpef(string spef_path);
   bool readVcd(string vcd_path);
 
@@ -280,7 +283,7 @@ class DataManager
   bool isOnDieBoundary(int32_t llx, int32_t lly, int32_t urx, int32_t ury, IdbOrient orient);
   bool isOnIOSite(int32_t llx, int32_t lly, int32_t urx, int32_t ury, IdbOrient orient);
   bool checkInstPlacer(int32_t llx, int32_t lly, int32_t urx, int32_t ury, IdbOrient orient);
-  void write_placement_back(const float* x, const float* y, int len);
+  void write_placement_back(const double* x, const double* y, std::size_t len);
   std::size_t write_selected_placement_back(const std::vector<InstancePlacementUpdate>& updates);
   std::tuple<bool, std::vector<std::string>, std::vector<std::string>, int> isAllNetConnected();
   bool isNetConnected(std::string net_name);
@@ -315,7 +318,8 @@ class DataManager
   bool initLef(vector<string> lef_paths, bool b_techlef = false);
   bool initDef(string def_path);
   bool initVerilog(string verilog_path, string top_module);
-  bool initLib(vector<string> lib_paths);
+  std::shared_ptr<const RawLibertyGeneration> loadLibertyImpl(const vector<string>& lib_paths, const std::set<std::string>& cells,
+                                                              bool publish, bool reuse_worker_team = false);
   bool initSpef(string spef_path);
   bool initVcd(string vcd_path);
 

@@ -48,6 +48,22 @@ class LibertyLibrary
     const auto& arcs = cell->second.get_cell_arc_list();
     return id.index < arcs.size() ? &arcs[id.index] : nullptr;
   }
+  TimingCellArc* findCellArcView(const LibertyArcView& id)
+  {
+    auto cell = _cell_map.find(id.cell);
+    if (cell == _cell_map.end())
+      return nullptr;
+    auto& arcs = cell->second.get_cell_arc_list();
+    return id.index < arcs.size() ? &arcs[id.index] : nullptr;
+  }
+  const TimingCellArc* findCellArcView(const LibertyArcView& id) const
+  {
+    auto cell = _cell_map.find(id.cell);
+    if (cell == _cell_map.end())
+      return nullptr;
+    const auto& arcs = cell->second.get_cell_arc_list();
+    return id.index < arcs.size() ? &arcs[id.index] : nullptr;
+  }
   // getter
   bool get_has_library_info() const { return _has_library_info; }
   std::optional<std::string>& get_comment() { return _comment; }

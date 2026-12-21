@@ -26,6 +26,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -73,7 +74,7 @@ struct FastStaRcSegment
   auto operator==(const FastStaRcSegment&) const -> bool = default;
 };
 
-enum class FastStaTimingCheckKind
+enum class FastStaTimingCheckKind : std::uint8_t
 {
   kSetup,
   kHold
@@ -247,6 +248,51 @@ struct FastStaPowerSummary
   std::size_t unknown_gate_activity_count = 0U;
 };
 
+struct FastStaGateResizeTarget
+{
+  std::string clock_pin;
+  std::string output_pin;
+  std::vector<std::string> control_pins;
+  std::optional<bool> combinational_active_clock_level;
+  std::optional<bool> combinational_active_control_level;
+  std::vector<std::string> changed_instances;
+};
+
+struct FastStaGateResizeMeasurements
+{
+  std::map<std::string, double> arrival_ns;
+  std::map<std::string, double> electrical_excess;
+  std::map<std::string, double> pulse_margin_ns;
+  struct Relation
+  {
+    double slack_ns;
+    double directed_skew_ns;
+    bool hold;
+    auto operator==(const Relation&) const -> bool = default;
+  };
+  std::map<std::string, Relation> relations;
+  // Keep the gate's own hold relations available for final certification.
+  std::map<std::string, double> hold_slack_ns;
+  // A bypass only edits the synthesized overlay. Resident pin indexes keep
+  // their identity across the incumbent and trial in the same transaction.
+  struct SkewWitness
+  {
+    FastStaNodeId launch;
+    FastStaNodeId capture;
+    std::string launch_clock;
+    std::string capture_clock;
+    FastStaTransition launch_edge;
+    FastStaTransition capture_edge;
+    FastStaTransition reference_edge;
+    bool setup;
+    double allowed_ns;
+    auto operator==(const SkewWitness&) const -> bool = default;
+  };
+  std::vector<SkewWitness> bypass_skew_witnesses;
+  double gate_load_cap_excess_pf = 0.0;
+  auto operator==(const FastStaGateResizeMeasurements&) const -> bool = default;
+};
+
 struct FastStaTimingUncertainty
 {
   double model_ns = 0.0;
@@ -277,6 +323,8 @@ struct FastStaTimingRelationFact
   double required_ns = 0.0;
   double requirement_ns = 0.0;
   bool clock_gating = false;
+  FastStaTransition reference_transition = FastStaTransition::kRise;
+  bool asynchronous = false;
   bool output_delay = false;
   double adverse_clock_skew_ns = 0.0;
 };
@@ -290,12 +338,19 @@ struct FastStaClockPathLimit
   FastStaTransition late_edge;
   FastStaTransition early_edge;
   double slack_at_zero_skew_ns;
+  FastStaTimingCheckKind kind = FastStaTimingCheckKind::kSetup;
 };
 
 struct FastStaClockPathLimits
 {
   std::vector<std::string> pins;
   std::vector<FastStaClockPathLimit> checks;
+};
+
+struct FastStaClockPathCapture
+{
+  std::string_view clock_name;
+  FastStaClockPathLimits limits;
 };
 
 enum class FastStaAnalysisKind
@@ -344,6 +399,9 @@ struct FastStaEnvironment
   Wrapper* wrapper = nullptr;
   int32_t dbu_per_um = 0;
   int routing_layer = 0;
+  // The configured clock stack is passed to the physical query so the
+  // layered and affine paths use the same layer authority.
+  std::vector<unsigned> clock_layers;
   std::optional<double> wire_width_um = std::nullopt;
   double root_input_slew_ns = 0.0;
   std::optional<double> max_cap_pf = std::nullopt;
@@ -382,6 +440,18 @@ struct FastStaBuildInput
   // Explicit CTS physical-clock view; graph-only callers default to SDC's
   // ideal/propagated declarations. This does not mutate the owned SDC snapshot.
   bool propagate_all_clocks = false;
+  bool read_live_timing_graph = false;
+  // The synthesis input needs clock timing and power. Its logic timing is
+  // evaluated on the first legalized clock tree.
+  bool defer_logic_timing = false;
+  bool use_design_clock_order = false;
+  bool collect_clock_scopes = false;
+  // A caller that owns the input snapshot can release it after the final import.
+  std::function<void()> release_timing_graph = {};
+  // Gate-resize trials retain rollback state for the whole logic publication.
+  bool compact_trial_timing = false;
+  const FastStaGateResizeMeasurements* gate_trial_baseline = nullptr;
+  bool gate_bypass_trial = false;
 };
 
 struct FastStaBuildResult
@@ -397,6 +467,8 @@ struct FastStaClockProposalBatch
   std::optional<FastStaContextId> shared_context_id = std::nullopt;
   std::vector<FastStaContextId> clock_context_ids;
   std::string failure_reason = "";
+
+  std::vector<bool> updated_scopes = {};
 
   auto ok() const -> bool { return shared_context_id.has_value() || !clock_context_ids.empty(); }
 };

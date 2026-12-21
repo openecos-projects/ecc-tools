@@ -20,7 +20,7 @@ int main(int, char** argv)
   for (const auto* name : {"bus[0]", "DATA", "dout"}) {
     auto& pin = db.network().pins()[name];
     pin.set_is_port(true);
-    pin.set_pin_name(name);
+    pin.set_pin_name(db.strings(), name);
     pin.set_direction(ista::PinDirection::kInput);
   }
   using namespace ista::sdc;
@@ -37,9 +37,9 @@ int main(int, char** argv)
   auto& network = db.network();
   network.nets()["DATA"].set_net_name("DATA");
   network.nets()["port_net"].set_pin_name_list({"DATA"});
-  network.pins().at("DATA").set_net_name("port_net");
+  network.pins().at("DATA").set_net_name(network.strings(), "port_net");
   network.nets()["output_net"].set_pin_name_list({"dout"});
-  network.pins().at("dout").set_net_name("output_net");
+  network.pins().at("dout").set_net_name(network.strings(), "output_net");
   ObjectQueryOptions exact;
   exact.exact = true;
   const std::vector<std::string> expected_nets{"DATA", "output_net"};

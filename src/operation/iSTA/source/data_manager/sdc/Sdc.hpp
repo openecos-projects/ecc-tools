@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "common/TimingValues.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -103,7 +104,7 @@ class TimingLoadConstraint
   void set(AnalysisType analysis_type, TransType trans_type, double value) { _load_map[analysis_type][trans_type] = value; }
 
  private:
-  std::map<AnalysisType, std::map<TransType, double>> _load_map;
+  AnalysisEdgeValues _load_map;
 };
 
 class Sdc
@@ -129,6 +130,8 @@ class Sdc
   const std::vector<TimingException>& get_path_exception_list() const { return _path_exception_list; }
   std::vector<TimingClockGroup>& get_clock_group_list() { return _clock_group_list; }
   const std::vector<TimingClockGroup>& get_clock_group_list() const { return _clock_group_list; }
+  std::optional<double>& get_max_area() { return _max_area; }
+  const std::optional<double>& get_max_area() const { return _max_area; }
   std::optional<double>& get_max_fanout() { return _max_fanout; }
   const std::optional<double>& get_max_fanout() const { return _max_fanout; }
   std::map<std::string, double>& get_port_max_fanout_map() { return _port_max_fanout_map; }
@@ -206,6 +209,7 @@ class Sdc
   std::map<std::string, std::map<std::string, ClockPinConstraint>> _clock_pin_constraints;
   std::map<std::string, TimingPortConstraint> _port_constraint_map;
   std::map<std::string, TimingCaseValue> _case_analysis_map;
+  std::optional<double> _max_area;
   std::optional<double> _max_fanout;
   std::map<std::string, double> _port_max_fanout_map;
   std::map<std::string, TimingLoadConstraint> _net_load_map;

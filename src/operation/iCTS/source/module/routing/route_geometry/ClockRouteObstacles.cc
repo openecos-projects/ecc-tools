@@ -22,6 +22,7 @@
 #include "ClockRouteObstacles.hh"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -57,6 +58,17 @@ auto Slot() -> std::shared_ptr<const ClockRouteObstacles>&
 {
   static std::shared_ptr<const ClockRouteObstacles> installed;
   return installed;
+}
+
+auto MacroAccessSlot() -> std::shared_ptr<const ClockRouteObstacles>&
+{
+  static std::shared_ptr<const ClockRouteObstacles> installed;
+  return installed;
+}
+
+auto ClampIntCoordinate(std::int64_t value) -> int
+{
+  return static_cast<int>(std::clamp<std::int64_t>(value, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
 }
 
 auto LengthDbu(const Point<int>& from, const Point<int>& to) -> std::int64_t
@@ -178,14 +190,20 @@ ClockRouteObstacles::ClockRouteObstacles(std::vector<ClockWireRect> vertical_blo
 
 ClockRouteObstacles::~ClockRouteObstacles() = default;
 
-auto ClockRouteObstacles::install(std::shared_ptr<const ClockRouteObstacles> obstacles) -> void
+auto ClockRouteObstacles::install(std::shared_ptr<const ClockRouteObstacles> obstacles, std::shared_ptr<const ClockRouteObstacles> macro_access) -> void
 {
   Slot() = std::move(obstacles);
+  MacroAccessSlot() = Slot() ? std::move(macro_access) : nullptr;
 }
 
 auto ClockRouteObstacles::installed() -> const ClockRouteObstacles*
 {
   return Slot().get();
+}
+
+auto ClockRouteObstacles::installedMacroAccess() -> const ClockRouteObstacles*
+{
+  return MacroAccessSlot().get();
 }
 
 auto ClockRouteObstacles::verticalClear(std::int64_t x, std::int64_t y_first, std::int64_t y_second) const -> bool
@@ -433,6 +451,64 @@ auto ClockRouteObstacles::search(const Point<int>& from, const Point<int>& to) c
   return corners;
 }
 
+auto ClockRouteObstacles::escapeCorners(const Point<int>& from, const Point<int>& to) const -> std::vector<Point<int>>
+{
+  std::vector<Point<int>> corners;
+  const auto append = [&](std::int64_t x, std::int64_t y) -> void {
+    const Point<int> point(ClampIntCoordinate(x), ClampIntCoordinate(y));
+    if (point != from && point != to && std::ranges::find(corners, point) == corners.end()) {
+      corners.push_back(point);
+    }
+  };
+  const std::int64_t low_y = std::min(from.get_y(), to.get_y());
+  const std::int64_t high_y = std::max(from.get_y(), to.get_y());
+  if (low_y < high_y && !_vertical_blocked->tree.empty()) {
+    const std::array<std::int64_t, 2U> xs{from.get_x(), to.get_x()};
+    const std::size_t count = xs[0] == xs[1] ? 1U : 2U;
+    for (std::size_t i = 0U; i < count; ++i) {
+      const auto x = xs[i];
+      const IndexBox query{IndexPoint{x, low_y}, IndexPoint{x, high_y}};
+      for (auto it = _vertical_blocked->tree.qbegin(bgi::intersects(query)); it != _vertical_blocked->tree.qend(); ++it) {
+        const auto xmin = it->min_corner().get<0>();
+        const auto ymin = it->min_corner().get<1>();
+        const auto xmax = it->max_corner().get<0>();
+        const auto ymax = it->max_corner().get<1>();
+        if (xmin < x && x < xmax && low_y < ymax && high_y > ymin) {
+          append(xmin, from.get_y());
+          append(xmax, from.get_y());
+          append(xmin, to.get_y());
+          append(xmax, to.get_y());
+        }
+      }
+    }
+  }
+  const std::int64_t low_x = std::min(from.get_x(), to.get_x());
+  const std::int64_t high_x = std::max(from.get_x(), to.get_x());
+  if (low_x < high_x && !_horizontal_blocked->tree.empty()) {
+    const std::array<std::int64_t, 2U> ys{from.get_y(), to.get_y()};
+    const std::size_t count = ys[0] == ys[1] ? 1U : 2U;
+    for (std::size_t i = 0U; i < count; ++i) {
+      const auto y = ys[i];
+      const IndexBox query{IndexPoint{low_x, y}, IndexPoint{high_x, y}};
+      for (auto it = _horizontal_blocked->tree.qbegin(bgi::intersects(query)); it != _horizontal_blocked->tree.qend(); ++it) {
+        const auto xmin = it->min_corner().get<0>();
+        const auto ymin = it->min_corner().get<1>();
+        const auto xmax = it->max_corner().get<0>();
+        const auto ymax = it->max_corner().get<1>();
+        if (ymin < y && y < ymax && low_x < xmax && high_x > xmin) {
+          append(from.get_x(), ymin);
+          append(from.get_x(), ymax);
+          append(to.get_x(), ymin);
+          append(to.get_x(), ymax);
+        }
+      }
+    }
+  }
+  std::ranges::sort(corners, {},
+                    [&](const Point<int>& point) -> std::tuple<std::int64_t, int, int> { return {LengthDbu(point, to), point.get_x(), point.get_y()}; });
+  return corners;
+}
+
 auto ClockRouteObstacles::route(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> std::vector<Point<int>>
 {
   if (plainConnection(from, to, from_is_pin, to_is_pin)) {
@@ -526,7 +602,9 @@ auto ClockRouteLengthDbu(const Point<int>& from, const Point<int>& to, bool from
   return length;
 }
 
-auto ConnectClockRoute(ClockSteinerTree<>& tree, std::size_t parent_id, std::size_t child_id) -> bool
+namespace {
+
+auto ConnectClockRouteOn(ClockSteinerTree<>& tree, std::size_t parent_id, std::size_t child_id, const ClockRouteObstacles* obstacles) -> bool
 {
   const auto* parent = tree.get_node(parent_id);
   const auto* child = tree.get_node(child_id);
@@ -534,7 +612,8 @@ auto ConnectClockRoute(ClockSteinerTree<>& tree, std::size_t parent_id, std::siz
     return false;
   }
   const auto child_location = child->location;
-  const auto path = ClockRoutePath(parent->location, child_location, parent->is_terminal, child->is_terminal);
+  const auto path = obstacles == nullptr ? std::vector<Point<int>>{parent->location, child_location}
+                                         : obstacles->route(parent->location, child_location, parent->is_terminal, child->is_terminal);
   auto last_id = parent_id;
   auto last_location = parent->location;
   // The nodes above are not read again: adding a corner may move them.
@@ -551,9 +630,17 @@ auto ConnectClockRoute(ClockSteinerTree<>& tree, std::size_t parent_id, std::siz
   return tree.addEdge(last_id, child_id, distance, distance) != ClockSteinerTree<>::kInvalidId;
 }
 
-auto RouteClockTree(const ClockSteinerTree<>& topology) -> ClockSteinerTree<>
+}  // namespace
+
+auto ConnectClockRoute(ClockSteinerTree<>& tree, std::size_t parent_id, std::size_t child_id) -> bool
 {
-  const auto* obstacles = ClockRouteObstacles::installed();
+  return ConnectClockRouteOn(tree, parent_id, child_id, ClockRouteObstacles::installed());
+}
+
+auto RouteClockTree(const ClockSteinerTree<>& topology, bool dedicated_macro_leaf) -> ClockSteinerTree<>
+{
+  const auto* obstacles = dedicated_macro_leaf && ClockRouteObstacles::installedMacroAccess() != nullptr ? ClockRouteObstacles::installedMacroAccess()
+                                                                                                         : ClockRouteObstacles::installed();
   if (obstacles == nullptr || topology.node_count() == 0U) {
     return topology;
   }
@@ -566,7 +653,7 @@ auto RouteClockTree(const ClockSteinerTree<>& topology) -> ClockSteinerTree<>
   }
   routed.setRoot(topology.get_root());
   for (const auto& edge : topology.get_edges()) {
-    if (!ConnectClockRoute(routed, edge.source_node_id, edge.target_node_id)) {
+    if (!ConnectClockRouteOn(routed, edge.source_node_id, edge.target_node_id, obstacles)) {
       return {};
     }
   }

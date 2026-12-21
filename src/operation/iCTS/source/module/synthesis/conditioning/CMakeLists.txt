@@ -2,18 +2,25 @@ add_library(
   icts_source_module_synthesis_conditioning
   STATIC
   ClockConditioner.cc
+  ClockGateResize.cc
   SinkClassifier.cc
 )
 
 target_link_libraries(
   icts_source_module_synthesis_conditioning
+  PUBLIC
+  icts_source_data_manager_adapter_fast_sta
+  icts_source_data_manager_design
   PRIVATE
   icts_source_data_manager_adapter_fast_sta_liberty
   icts_source_data_manager_config
   icts_source_data_manager_io
   icts_source_module_routing_legalization
   icts_source_module_synthesis_model
+  icts_source_module_synthesis_realization
   icts_source_toolkit_logger
+  icts_source_toolkit_monitor
+  icts_source_toolkit_utility
 )
 
 target_include_directories(icts_source_module_synthesis_conditioning PUBLIC ${ICTS_MODULE})

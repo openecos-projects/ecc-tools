@@ -110,6 +110,9 @@ class DriverRampSolver
  public:
   DriverRampSolver(const FastStaLibertyCell& cell, const FastStaLibertyArc& arc, const FastStaPiModel& pi, FastStaTransition transition, double input_slew_ns);
 
+  DriverRampSolver(const FastStaLibertyCell& cell, const FastStaLibertyArc& arc, const FastStaPiModel& pi, FastStaTransition transition, double input_slew_ns,
+                   const FastStaLibertyTable* delay, const FastStaLibertyTable* slew);
+
   auto solve() -> FastStaDmpDriverResult;
 
  private:

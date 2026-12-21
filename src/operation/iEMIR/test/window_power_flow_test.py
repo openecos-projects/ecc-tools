@@ -6,11 +6,11 @@ import subprocess
 import sys
 import tempfile
 
-from window_ir_command_test import write_case
+from emir_command_fixture import write_window_case
 
 
 def write_waveform_case(root):
-    write_case(root)
+    write_window_case(root)
     lef = root / "pads.lef"
     lef.write_text(lef.read_text().replace("END PAD", """ PIN A
   DIRECTION INPUT ; USE SIGNAL ;
@@ -90,7 +90,7 @@ set power [run_pw -mode windowed -window_ns 10]
 set average [run_pw]
 if {$average eq $power || ![file exists $average]} {error "missing average dataset"}
 destroy_pw
-init_emir -temp_directory_path emir -power $power -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
+init_emir -temp_directory_path emir -power $power -technology_file_path tech.txt -ploc_files {origin.ploc} -thread_number 1
 run_emir
 destroy_emir
 flow_exit
@@ -203,7 +203,8 @@ def main():
         # The first handle must still refer to the original samples after other runs and destroy_pw.
         for case, dataset in (("windows", power), ("average", average)):
             assert ecc_py.init_emir(power=dataset, temp_directory_path=str(root / case),
-                                    technology_file_path=str(root / "tech.txt"), add_ploc_from_top_def=True, thread_number=1)
+                                    technology_file_path=str(root / "tech.txt"),
+                                    ploc_files=[str(root / "origin.ploc")], thread_number=1)
             assert ecc_py.run_emir()
             ecc_py.destroy_emir()
         assert (root / "average/emir_reporter/ir.rpt").exists()
@@ -211,7 +212,9 @@ def main():
         with (root / "windows/emir_reporter/ir_windows.tsv").open() as stream:
             rows = list(csv.DictReader(stream, delimiter="\t"))
         assert len(rows) == 6, rows
-        assert math.isclose(max(float(r["max_drop_v"]) for r in rows), 0.024, abs_tol=1e-12)
+        # VP has two disjoint M1 shapes ([1,4] center 2.5 and [6,8] center 7.0),
+        # so exact per-rect extraction yields 24.5 mV on VDD (19.0 mV on VSS).
+        assert math.isclose(max(float(r["max_drop_v"]) for r in rows), 0.0245, abs_tol=1e-12), rows
         assert "IR window 2 [20, 30)" in (root / "windows/emir_reporter/ir.rpt").read_text()
         for net in ("VDD", "VSS"):
             by_net = [r for r in rows if r["net"] == net]

@@ -29,18 +29,77 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-#include "utility/logger/Logger.hpp"
 #include "IdbNet.h"
 
 #include <algorithm>
 
 #include "IdbInstance.h"
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct IdbNet::SpecialData
+{
+  std::string rule_name;
+  IdbSpecialWireList wires;
+  std::vector<std::string> pin_patterns;
+};
+
+IdbNet::SpecialData& IdbNet::ensure_special()
+{
+  if (!_special) {
+    _special = std::make_unique<SpecialData>();
+  }
+  return *_special;
+}
+
+const std::string& IdbNet::get_non_default_rule_name() const
+{
+  static const std::string empty;
+  return _special ? _special->rule_name : empty;
+}
+
+void IdbNet::set_non_default_rule_name(const std::string& name)
+{
+  if (_special || !name.empty()) {
+    ensure_special().rule_name = name;
+  }
+}
+
+IdbSpecialWireList* IdbNet::get_special_wire_list()
+{
+  return &ensure_special().wires;
+}
+
+const IdbSpecialWireList* IdbNet::get_special_wire_list() const
+{
+  static const IdbSpecialWireList empty;
+  return _special ? &_special->wires : &empty;
+}
+
+void IdbNet::clear_special_wire_list()
+{
+  if (_special) {
+    _special->wires.reset();
+  }
+}
+
+const std::vector<std::string>& IdbNet::get_special_pin_patterns() const
+{
+  static const std::vector<std::string> empty;
+  return _special ? _special->pin_patterns : empty;
+}
+
+void IdbNet::clear_special_pin_patterns()
+{
+  if (_special) {
+    _special->pin_patterns.clear();
+  }
+}
 
 IdbNet::IdbNet()
 {
@@ -52,49 +111,65 @@ IdbNet::IdbNet()
 
   _fix_bump = false;
   _frequency = -1;
-  _average_coordinate = nullptr;
-
-  _io_pin_list = new IdbPins();
   _instance_pin_list = new IdbPins();
   _instance_list = new IdbInstanceList();
-
-  _wire_list = new IdbRegularWireList(this);
-  _special_wire_list = new IdbSpecialWireList();
 }
 
 IdbNet::~IdbNet()
 {
-  delete _special_wire_list;
-  if (_io_pin_list != nullptr) {
-    delete _io_pin_list;
-    _io_pin_list = nullptr;
-  }
-
-  if (_instance_pin_list != nullptr) {
-    delete _instance_pin_list;
-    _instance_pin_list = nullptr;
-  }
-
+  delete _instance_pin_list;
   _instance_list->reset(false);
-  if (_instance_list != nullptr) {
-    delete _instance_list;
-    _instance_list = nullptr;
-  }
+  delete _instance_list;
+}
 
-  if (_wire_list != nullptr) {
-    delete _wire_list;
-    _wire_list = nullptr;
+IdbPins* IdbNet::get_io_pins()
+{
+  if (!_io_pin_list) {
+    _io_pin_list = std::make_unique<IdbPins>();
   }
+  return _io_pin_list.get();
+}
 
-  if (_average_coordinate != nullptr) {
-    delete _average_coordinate;
-    _average_coordinate = nullptr;
+const std::vector<IdbPin*>& IdbNet::io_pins() const
+{
+  static const std::vector<IdbPin*> empty;
+  return _io_pin_list ? _io_pin_list->get_pin_list() : empty;
+}
+
+IdbRegularWireList* IdbNet::get_wire_list()
+{
+  if (!_wire_list) {
+    _wire_list = std::make_unique<IdbRegularWireList>(this);
   }
+  return _wire_list.get();
+}
+
+const std::vector<IdbRegularWire*>& IdbNet::wires() const
+{
+  static const std::vector<IdbRegularWire*> empty;
+  return _wire_list ? _wire_list->get_wire_list() : empty;
 }
 
 void IdbNet::clear_wire_list()
 {
-  _wire_list->clear();
+  if (_wire_list) {
+    _wire_list->clear();
+  }
+}
+
+void IdbNet::set_net_name(string name)
+{
+  assert(!name.empty());
+  if (_owner == nullptr) {
+    _net_name = std::move(name);
+  } else {
+    _owner->rename_net(this, std::move(name));
+  }
+}
+
+void IdbNet::set_original_net_name(string name)
+{
+  _original_net_name = name.empty() ? nullptr : std::make_unique<std::string>(std::move(name));
 }
 
 void IdbNet::set_connect_type(string type)
@@ -109,13 +184,14 @@ void IdbNet::set_source_type(string type)
 
 void IdbNet::set_average_coordinate(IdbCoordinate<int32_t>* average_coordinate)
 {
-  if (_average_coordinate == average_coordinate) {
+  if (average_coordinate == &_average_coordinate) {
     return;
   }
-  if (_average_coordinate != nullptr) {
-    delete _average_coordinate;
+  std::unique_ptr<IdbCoordinate<int32_t>> coordinate(average_coordinate);
+  _has_average_coordinate = coordinate != nullptr;
+  if (coordinate) {
+    _average_coordinate = *coordinate;
   }
-  _average_coordinate = average_coordinate;
 }
 
 // If pin's direction is OUTPUT, the pin is a driven pin
@@ -143,7 +219,7 @@ IdbPin* IdbNet::get_driving_pin()
   }
 
   /// 2nd step : if instance output pin not exist, find io pin with input direction
-  for (IdbPin* io_pin : _io_pin_list->get_pin_list()) {
+  for (IdbPin* io_pin : io_pins()) {
     // case 2
     if (io_pin != nullptr && io_pin->get_term() != nullptr && io_pin->get_term()->get_direction() == IdbConnectDirection::kInput) {
       return io_pin;
@@ -151,7 +227,7 @@ IdbPin* IdbNet::get_driving_pin()
   }
 
   /// 3nd step, if io input pin not exist, find io pin with inout direction
-  for (IdbPin* io_pin : _io_pin_list->get_pin_list()) {
+  for (IdbPin* io_pin : io_pins()) {
     // case 2
     if (io_pin != nullptr && io_pin->get_term() != nullptr && io_pin->get_term()->get_direction() == IdbConnectDirection::kInOut) {
       return io_pin;
@@ -167,8 +243,8 @@ IdbPin* IdbNet::get_driving_pin()
   //   }
 
   // 临时修复，可能会有问题，zzs
-  if (!_io_pin_list->get_pin_list().empty()) {
-    return _io_pin_list->get_pin_list().front();
+  if (!io_pins().empty()) {
+    return io_pins().front();
   }
   if (!_instance_pin_list->get_pin_list().empty()) {
     return _instance_pin_list->get_pin_list().front();
@@ -184,7 +260,7 @@ vector<IdbPin*> IdbNet::get_load_pins()
 
   auto* driver_pin = get_driving_pin();
 
-  std::copy(_io_pin_list->get_pin_list().begin(), _io_pin_list->get_pin_list().end(), std::back_inserter(pin_list));
+  std::copy(io_pins().begin(), io_pins().end(), std::back_inserter(pin_list));
   std::copy(_instance_pin_list->get_pin_list().begin(), _instance_pin_list->get_pin_list().end(), std::back_inserter(pin_list));
 
   pin_list.erase(std::remove(pin_list.begin(), pin_list.end(), driver_pin), pin_list.end());
@@ -200,8 +276,9 @@ IdbRect* IdbNet::get_bounding_box()
 
 void IdbNet::add_special_pin_pattern(const std::string& pattern)
 {
-  if (std::find(_special_pin_patterns.begin(), _special_pin_patterns.end(), pattern) == _special_pin_patterns.end()) {
-    _special_pin_patterns.push_back(pattern);
+  auto& patterns = ensure_special().pin_patterns;
+  if (std::find(patterns.begin(), patterns.end(), pattern) == patterns.end()) {
+    patterns.push_back(pattern);
   }
 }
 
@@ -307,7 +384,10 @@ bool IdbNet::set_bounding_box()
     max_ux = std::max(max_ux, x);
     max_uy = std::max(max_uy, y);
   };
-  for (auto* pins : {_io_pin_list, _instance_pin_list}) {
+  for (auto* pins : {_io_pin_list.get(), _instance_pin_list}) {
+    if (pins == nullptr) {
+      continue;
+    }
     for (auto* pin : pins->get_pin_list()) {
       if (auto* point = pin->get_average_coordinate()) {
         include(point->get_x(), point->get_y());
@@ -344,11 +424,11 @@ bool IdbNet::has_instance(IdbInstance* instance)
 
 IdbPin* IdbNet::add_io_pin_unique(IdbPin* io_pin)
 {
-  if (_io_pin_list == nullptr || io_pin == nullptr) {
+  if (io_pin == nullptr) {
     return nullptr;
   }
 
-  return _io_pin_list->add_pin_ref_unique(io_pin);
+  return get_io_pins()->add_pin_ref_unique(io_pin);
 }
 
 IdbPin* IdbNet::add_instance_pin_unique(IdbPin* inst_pin)
@@ -392,7 +472,7 @@ void IdbNet::remove_pin(IdbPin* pin)
 
 void IdbNet::remove_segment(IdbRegularWireSegment* seg_del)
 {
-  for (auto* wire : _wire_list->get_wire_list()) {
+  for (auto* wire : wires()) {
     if (wire->delete_seg(seg_del)) {
       return;
     }
@@ -406,7 +486,10 @@ bool IdbNet::checkConnection()
     return false;
   }
   std::vector<IdbRoutingGeometry> nodes;
-  for (auto* list : {_instance_pin_list, _io_pin_list}) {
+  for (auto* list : {_instance_pin_list, _io_pin_list.get()}) {
+    if (list == nullptr) {
+      continue;
+    }
     for (auto* pin : list->get_pin_list()) {
       nodes.emplace_back(pin);
     }
@@ -436,10 +519,10 @@ bool IdbNet::checkConnection()
 uint64_t IdbNet::get_segment_num() const
 {
   uint64_t count = 0;
-  for (auto* wire : _wire_list->get_wire_list()) {
+  for (auto* wire : wires()) {
     count += wire->get_num();
   }
-  for (auto* wire : _special_wire_list->get_wire_list()) {
+  for (auto* wire : special_wires()) {
     count += wire->get_num();
   }
   return count;
@@ -462,10 +545,10 @@ uint64_t IdbNet::get_patch_num() const
 uint IdbNet::get_via_num() const
 {
   uint count = 0;
-  for (auto* wire : _wire_list->get_wire_list()) {
+  for (auto* wire : wires()) {
     count += wire->get_via_num();
   }
-  for (auto* wire : _special_wire_list->get_wire_list()) {
+  for (auto* wire : special_wires()) {
     count += wire->get_via_num();
   }
   return count;
@@ -473,9 +556,9 @@ uint IdbNet::get_via_num() const
 
 uint64_t IdbNet::wireLength()
 {
-  uint64_t length = _wire_list->wireLength();
-  for (auto* wire : _special_wire_list->get_wire_list()) {
-    for (auto* segment : wire->get_segment_list()) {
+  uint64_t length = _wire_list ? _wire_list->wireLength() : 0;
+  for (auto* wire : special_wires()) {
+    for (auto* segment : wire->segments()) {
       length += segment->length();
     }
   }
@@ -485,12 +568,12 @@ uint64_t IdbNet::wireLength()
 uint64_t IdbNet::get_via_number()
 {
   uint64_t number = 0;
-  for (auto* wire : _wire_list->get_wire_list()) {
-    for (auto* segment : wire->get_segment_list()) {
+  for (auto wire : wires()) {
+    for (auto segment : wire->get_segment_list()) {
       number += segment->get_via_list().size();
     }
   }
-  for (auto* wire : _special_wire_list->get_wire_list()) {
+  for (auto* wire : special_wires()) {
     number += wire->get_via_num();
   }
   return number;
@@ -612,7 +695,7 @@ void IdbNet::mergeWireSegments()
   };
   std::map<int, LayerData> layer_map;
 
-  for (auto* wire : _wire_list->get_wire_list()) {
+  for (auto* wire : wires()) {
     if (wire == nullptr) {
       continue;
     }
@@ -676,6 +759,7 @@ IdbNetList::IdbNetList()
 
 IdbNetList::~IdbNetList()
 {
+  _net_map.clear();
   for (auto& net : _net_list) {
     if (net != nullptr) {
       delete net;
@@ -686,7 +770,7 @@ IdbNetList::~IdbNetList()
   _net_list.clear();
 }
 
-IdbNet* IdbNetList::find_net(string name)
+IdbNet* IdbNetList::find_net(std::string_view name)
 {
   //   for (IdbNet* net : _net_list) {
   //     if (net->get_net_name() == name) {
@@ -730,23 +814,8 @@ bool IdbNetList::rename_net(IdbNet* net, string new_name)
     }
   }
 
-  net->set_net_name(new_name);
-  _net_map[new_name] = net;
-
-  std::vector<IdbPin*> pin_list;
-  if (net->get_io_pins() != nullptr) {
-    auto& io_pins = net->get_io_pins()->get_pin_list();
-    pin_list.insert(pin_list.end(), io_pins.begin(), io_pins.end());
-  }
-  if (net->get_instance_pin_list() != nullptr) {
-    auto& inst_pins = net->get_instance_pin_list()->get_pin_list();
-    pin_list.insert(pin_list.end(), inst_pins.begin(), inst_pins.end());
-  }
-  for (auto* pin : pin_list) {
-    if (pin != nullptr && pin->get_net() == net) {
-      pin->set_net_name(new_name);
-    }
-  }
+  net->_net_name = std::move(new_name);
+  _net_map[net->get_net_name_ref()] = net;
 
   return true;
 }
@@ -765,11 +834,11 @@ IdbNet* IdbNetList::add_net(IdbNet* net)
     }
   }
 
-  pNet->_owner = this;
   pNet->set_id(_mutex_index++);
+  pNet->_owner = this;
   _net_list.emplace_back(pNet);
   if (!pNet->get_net_name().empty()) {
-    _net_map[pNet->get_net_name()] = pNet;
+    _net_map[pNet->get_net_name_ref()] = pNet;
   }
 
   return pNet;
@@ -783,11 +852,11 @@ IdbNet* IdbNetList::add_net(string name, IdbConnectType type)
   }
 
   IdbNet* pNet = new IdbNet();
-  pNet->_owner = this;
   pNet->set_id(_mutex_index++);
   pNet->set_net_name(name);
   pNet->set_connect_type(type);
-  _net_map[name] = pNet;
+  _net_map[pNet->get_net_name_ref()] = pNet;
+  pNet->_owner = this;
   _net_list.emplace_back(pNet);
 
   return pNet;
@@ -816,10 +885,8 @@ bool IdbNetList::remove_net(string name)
   if (*it != nullptr) {
     std::vector<IdbPin*> pin_list;
     auto* net = *it;
-    if (net->get_io_pins() != nullptr) {
-      auto& io_pins = net->get_io_pins()->get_pin_list();
-      pin_list.insert(pin_list.end(), io_pins.begin(), io_pins.end());
-    }
+    const auto& io_pins = net->io_pins();
+    pin_list.insert(pin_list.end(), io_pins.begin(), io_pins.end());
     if (net->get_instance_pin_list() != nullptr) {
       auto& inst_pins = net->get_instance_pin_list()->get_pin_list();
       pin_list.insert(pin_list.end(), inst_pins.begin(), inst_pins.end());

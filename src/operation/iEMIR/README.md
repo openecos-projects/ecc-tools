@@ -50,10 +50,9 @@ destroy_emir
 | Option | Description |
 | --- | --- |
 | `-power` / `power` | Required `PowerDataset` TSV or `.tsv.gz` from iPW (`# mode=average` or `# mode=windowed`). |
-| `-technology_file_path` / `technology_file_path` | Required `.tech` file providing metal/via resistance and EM rules. Layer matching is exact (ASCII case-insensitive); no implicit PDK aliases. |
-| `-ploc_files` / `ploc_files` | One or more absolute PLOC files using strict 5-column records: `name x_um y_um layer net` (plus `#` comments and optional `*PLOC` header). Mutually exclusive with `add_ploc_from_top_def`. |
-| `-add_ploc_from_top_def` / `add_ploc_from_top_def` | Explicit opt-in (`1` / `True`) to use top-level DEF IO PG pins as ideal sources. Mutually exclusive with `ploc_files`. |
-| `-supply_ground_pins` / `supply_ground_pins` | Optional power-pin to ground-pin return map for cells missing Liberty return-ground metadata. |
+| `-technology_file_path` / `technology_file_path` | Required `.tech` file providing metal/via resistance and EM rules. Layer matching is exact (case-sensitive); no implicit PDK aliases. |
+| `-ploc_files` / `ploc_files` | Required list of one or more absolute PLOC files using strict 5-column records: `name x_um y_um layer net` (plus `#` comments and optional `*PLOC` header). |
+| `supply_ground_pins` (Python only) | Optional power-pin to ground-pin return map for cells missing Liberty return-ground metadata. |
 | `-allow_unmapped_pg_pins` / `allow_unmapped_pg_pins` | Exploratory mode allowing unmapped PG pins (omitted without reassigning current). |
 | `-temperature_c` / `temperature_c` | Analysis temperature in °C (default `25.0`). |
 | `-em_violation_threshold_percent` | EM violation threshold in percent (default `100.0`). |

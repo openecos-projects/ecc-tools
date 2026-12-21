@@ -21,11 +21,11 @@ void require(bool condition, const char* message)
 void pin(Database& db, const std::string& name, const std::string& instance, const std::string& port, bool external = false)
 {
   auto& value = db.network().pins()[name];
-  value.set_full_name(name);
-  value.set_instance_name(instance);
-  value.set_pin_name(port);
+  value.set_full_name(db.strings(), name);
+  value.set_instance_name(db.strings(), instance);
+  value.set_pin_name(db.strings(), port);
   value.set_is_port(external);
-  value.set_net_name("n");
+  value.set_net_name(db.strings(), "n");
 }
 
 void testFanout()

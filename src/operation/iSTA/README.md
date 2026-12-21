@@ -1,25 +1,23 @@
 # iSTA
 
-`iSTA` follows the operation-tool layout used by hand-written `iRT`.
+本目录按数据所有权、计算阶段和输入输出边界组织。先读
+[目录与计算流程](source/module/README.md)，再从
+[STAInterface](interface/STAInterface.cpp) 和
+[TimingAnalyzer](source/module/TimingAnalyzer.cpp) 跟踪一次运行。
 
-Current skeleton:
+| 目录 | 目的 | 内容边界 |
+| --- | --- | --- |
+| interface | 对其他工具的会话入口和独立值结果 | STAInterface、TimingData、数据库到公开值的转换；不执行局部延迟公式 |
+| source/data_manager | 数据所有权与固有查询 | Network、Liberty、SDC、Parasitics、Graph、路径/检查结果及 Config；不调用外部解析器 |
+| source/module | 设计读写、约束命令和实际计算 | reader/writer、建图、局部计算、传播、约束评价、选路、报告、模型抽取；顶层 TimingAnalyzer 组织计算步骤 |
+| source/toolkit | 通用基础设施 | logger/monitor/utility/common；不依赖设计读写或分析模块 |
+| test | 行为、所有权、接口及依赖边界验证 | 含正向和故意违反依赖的负向测试 |
 
-```text
-src/operation/iSTA/
-  interface/
-  source/
-    data_manager/
-    module/
-    toolkit/
-      logger/
-      monitor/
-      utility/
-  test/
-```
-
-Keep command and external API boundaries in `interface/`. Keep shared iSTA
-state in `source/data_manager/`. Add concrete algorithm stages under
-`source/module/<stage>/` only when the stage design is known.
+SDC 命令位于 module/sdc；约束数据及 ExceptionMatcher 位于 data_manager/sdc；
+SDC 序列化位于 module/writer/sdc。`write_sdc file_name [-nosplit]` 通过命令入口调用 writer。
+写出的对象是当前有效约束，文件不会包含设计读取、分析、报告或再次写出文件的流程命令。
+详见 [接口约定](interface/README.md)、[数据所有权](source/data_manager/README.md)、
+[设计读取](source/module/reader/README.md) 和 [格式写出](source/module/writer/README.md)。
 
 ## IO-cell boundary connectivity
 
@@ -33,13 +31,14 @@ their constraints to core-facing pins, or silently ignore missing SDC targets.
 The graph separates receiving and driving vertices for genuine INOUT pins,
 while reports, constraints and activity annotations retain physical names.
 Liberty functions, three-state conditions and conditional arcs determine
-enabled paths. See the [bidirectional IO implementation](../../../docs/sta-pw-bidirectional-io.md)
-for graph roles, driver-specific loads, regression coverage and power-estimation
-limitations.
+enabled paths. Loads and RC responses belong to the active driver; changing
+the driver invalidates results rooted at another pin. The separation of physical
+pins and graph roles follows the representation referenced in OpenSTA's
+`graph/Graph.cc` (`makePinVertices()` and `makeWireEdge()`).
 
 ## Power/ground connectivity
 
-iSTA excludes POWER/GROUND terms and nets in its Interface wrapper. Logic
+iSTA excludes POWER/GROUND terms and nets in its reader adapter. Logic
 control pins tied to an explicitly typed supply retain that constant, so an
 IO enable connected to power or ground still selects the correct mode. Supply
 wiring itself does not become signal timing arcs. This changes only iSTA's
@@ -52,34 +51,80 @@ same LEF POWER or GROUND type, without conflicting PG port types. Mixed nets
 with logic pins, and explicitly typed clock/reset/scan/tie-off nets, are not
 reclassified. Net names such as VDD/VSS alone are not evidence of supply use.
 
-## Minimum slew during RC propagation
+## Driver and receiver waveforms
 
-`init_sta -min_slew_degradation 1` (the default) propagates the calculated
-receiver waveform slew. The same integer option is accepted by the C++ config
-map and the Python dictionary/JSON bindings. Values other than `0` or `1` are
-rejected. As with other Python configuration fields, an empty dictionary/JSON
-string leaves the option unspecified. Configure it before starting a run;
-changing the internal config after calculation requires reinitializing the
-delay calculator and its caches.
+The distributed calculator uses a linear voltage ramp behind a source resistance.
+It obtains the physical transition span from the library slew and derate. For a
+trial effective load C, it matches the local load derivative of the interpolated
+delay table together with that span. The derivative comes from the active table
+segment, including its extrapolation segments and axis/unit conventions. The
+delay at C sets the time origin, so translating a delay table
+does not change resistance, ramp width, effective load, or receiver slew.
 
-`-min_slew_degradation 0` enables an experimental early-mode approximation for
-cell-driven RC trees: when the moment-reduced pi resistance exceeds `0.45` times
-the Arnoldi driver resistance, a receiver with matching slew thresholds and
-slew derate uses the driver slew. Receivers with different slew conventions
-retain their calculated waveform, including the existing library conversion.
-The compatibility check applies to each load and transition; equivalent
-fractional and percentage thresholds are accepted across library names.
-The resistance decision uses the analysis corner and output transition.
-RC wire delay and its threshold correction still use the calculated waveform.
-Maximum analysis, input-port waveforms, resistance loops, and the DMP fallback
-retain their previous behavior.
+Asymmetric thresholds can admit multiple parameter pairs. A 64-interval search
+brackets the first detected solution in increasing resistance, then bisection
+solves it. This finite search does not establish uniqueness or guarantee finding
+an arbitrarily narrow solution interval. The output crossing derivative follows
+directly from the linear-ramp RC response; no finite load perturbation is used.
 
-This approximation was evaluated against controlled minimum-slew runs with a
-fixed slew convention. Restricting it to compatible conventions avoids applying the
-approximation to unvalidated library conversions, which previously worsened
-some SRAM receiver delays. This is a conservative scope limit, not a
-requirement of RC physics. The fitted Arnoldi resistance is a heuristic,
-not an exact physical resistance derived from the delay/load slope.
-Neither the ratio nor this scope limit is a complete delay model. Some paths
-improve and others regress, so the option remains experimental. It does not resolve all driver-model or SDF coverage
-differences.
+For an identifiable driver, effective capacitance equates the distributed source
+threshold time with its lumped RC counterpart. At convergence the source delay
+agrees with the library delay at that load. Every changed resistance rebuilds
+the modal response.
+
+Discontinuous table sensitivities or inconsistent delay/slew observations can
+prevent that model from converging. In that case threshold matching restarts at
+total load with one fixed source resistance and its corresponding modal response.
+The local delay
+slope estimates resistance through the slow-ramp first-moment limit, delay = R*C;
+the measured RC slew bounds it. Nonpositive slope uses the slew boundary as an
+explicit approximation. This does not identify a unique driver from flat delay
+data. The ramp then follows the library transition; an infeasible transition
+uses the minimum RC span. Its finite ramp is the longest one whose upper
+remaining-voltage crossing is at the ramp end. This restart preserves the library
+delay at its converged effective load even when the local delay derivative cannot
+identify a source. If threshold matching has no feasible root, a separate
+charge-equivalence solve restarts: effective capacitance is delivered charge
+divided by source voltage change over the ramp. In particular, a slow remote
+pole can make a late threshold crossing infeasible within the total-load bound;
+that bound is not accepted as a threshold-matching solution.
+
+All residual solves keep capacitance in (0, Ctotal] and require relative error
+below sqrt(double epsilon). No partially converged joint model or jump at a
+table knot is accepted. Analytic inverse bounds are checked after rounding.
+The stopping criteria use floating-point precision and relative load residuals.
+
+Rise and fall calculations use the library's actual voltage thresholds. Each
+receiver retains its own physical waveform in both minimum and maximum
+analysis. Charge integration avoids cancellation for small time constants and
+strong shielding. Synthetic tests cover analytical RC crossings, library-delay
+consistency, first moments, arrival translation, asymmetric thresholds, and unit
+scaling.
+
+The RC reduction uses a capacitance-weighted Lanczos basis with at most five
+vectors. Two reorthogonalization passes suppress repeated modes caused by
+roundoff. Breakdown is relative to the operator response norm and dot-product
+roundoff, so scaling every RC time does not change the reduced dimension. Tests
+compare a complete four-node nodal solution with the reduced response over twelve
+orders of magnitude in resistance.
+
+Receiver thresholds observe the calculated voltage without changing the
+passive circuit. A receiver whose threshold cannot be reached is marked failed;
+reachable siblings retain their delays and transitions. Input-port crossings
+grow their root bracket from the ramp or fastest observable time constant, so
+an almost unobservable slow mode does not set the root's time resolution.
+
+`adjust_driver_resistance` and `min_slew_degradation` remain accepted as legacy
+0/1 configuration fields in Tcl, C++ and Python. They have no effect on the
+physical model. The configurable `small_net_limit_ps` approximation defaults to
+2.0 ps; zero disables it. This is a budget on total R times total C, not a delay
+error bound. Eligible networks use the cell tables at total capacitance and a
+first-moment one-pole response at each receiver. Eligibility requires a complete
+passive single-driver network, a 50% delay threshold, symmetric slew thresholds,
+and compatible source/receiver voltage and threshold conventions. Other networks
+use the distributed solver.
+
+SPEF import preserves finite nonnegative resistances and small positive
+capacitances. Negative or nonfinite resistance is rejected. Zero-resistance
+branches identify the same voltage: the reduced network contracts these nodes,
+sums their capacitances, and retains each terminal and parallel conductive branch.

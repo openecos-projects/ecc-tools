@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "Logger.hpp"
@@ -53,9 +55,9 @@ void readInstancePin(Network& network, idb::IdbInstance* idb_instance, idb::IdbP
 
   std::string full_name = instancePinName(idb_instance, idb_pin);
   Pin pin;
-  pin.set_pin_name(idb_pin->get_pin_name());
-  pin.set_full_name(full_name);
-  pin.set_instance_name(idb_instance->get_name());
+  pin.set_pin_name(network.strings(), idb_pin->get_pin_name());
+  pin.set_full_name(network.strings(), full_name);
+  pin.set_instance_name(network.strings(), idb_instance->get_name());
   pin.set_direction(pinDirection(idb_pin->get_term()->get_direction()));
   pin.set_constant_value(constantValue(idb_pin));
   readPinLocation(pin, idb_pin);
@@ -189,8 +191,8 @@ void readPort(Network& network, idb::IdbPin* idb_pin)
 
   std::string full_name = pinName(idb_pin);
   Pin pin;
-  pin.set_pin_name(idb_pin->get_pin_name());
-  pin.set_full_name(full_name);
+  pin.set_pin_name(network.strings(), idb_pin->get_pin_name());
+  pin.set_full_name(network.strings(), full_name);
   pin.set_direction(pinDirection(idb_pin->get_term()->get_direction()));
   pin.set_is_port(true);
   readPinLocation(pin, idb_pin);
@@ -229,11 +231,30 @@ void readNetPins(Network& network, idb::IdbNet* idb_net, Net& net)
 
 void readNetPins(Network& network, idb::IdbPins* io_pin_list, idb::IdbPins* instance_pin_list, Net& net)
 {
-  for (idb::IdbPin* idb_pin : io_pin_list->get_pin_list()) {
-    readNetPin(network, idb_pin, net);
+  const auto& ports = io_pin_list->get_pin_list();
+  const auto& pins = instance_pin_list->get_pin_list();
+  const auto count = ports.size() + pins.size();
+  if (count < 64U) {
+    for (const auto* list : {&ports, &pins}) {
+      for (auto* pin : *list) {
+        readNetPin(network, pin, net);
+      }
+    }
+    return;
   }
-  for (idb::IdbPin* idb_pin : instance_pin_list->get_pin_list()) {
-    readNetPin(network, idb_pin, net);
+
+  auto& connected = net.get_pin_name_list();
+  connected.reserve(count);
+  std::unordered_set<std::string_view> seen;
+  seen.reserve(count);
+  for (const auto* list : {&ports, &pins}) {
+    for (auto* pin : *list) {
+      const auto name = pin->is_io_pin() ? netPortName(pin) : netInstancePinName(pin);
+      const auto found = network.pins().find(name);
+      if (found != network.pins().end() && seen.insert(found->first).second) {
+        connected.push_back(found->first);
+      }
+    }
   }
 }
 
@@ -272,6 +293,25 @@ void addNet(Network& network, Net& net)
 }
 
 }  // namespace read_network_detail
+
+void readPortNetwork(Network& network)
+{
+  using namespace read_network_detail;
+  readDesignName(network);
+  readPorts(network);
+  for (auto* source : dmInst->get_idb_design()->get_net_list()->get_net_list()) {
+    const auto& ports = source->get_io_pins()->get_pin_list();
+    if (ports.empty() || !isSignalConnectType(source->get_connect_type()) || isPGNet(source)) {
+      continue;
+    }
+    Net net;
+    net.set_net_name(source->get_net_name());
+    for (auto* pin : ports) {
+      readNetPin(network, pin, net);
+    }
+    addNet(network, net);
+  }
+}
 
 void readNetwork(Network& network)
 {

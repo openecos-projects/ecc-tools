@@ -1313,6 +1313,27 @@ int main()
     assert(custom_nl_wrapped.get_instance_name_set().count(R"(u_lit\[0\])") == 1);
   }
 
+  {
+    idb::IdbDesign lazy_design(&layout);
+    lazy_design.set_design_name("lazy_pg");
+    auto* master = layout.get_cell_master_list()->set_cell_master("PG_CELL");
+    master->set_width(100);
+    master->set_height(100);
+    auto* pg = master->add_term("VDD");
+    pg->set_type(idb::IdbConnectType::kPower);
+    auto* shape = pg->add_port()->add_layer_shape();
+    shape->set_layer(metal5);
+    shape->add_rect(5, 5, 20, 20);
+    auto* inst = lazy_design.createInstance("lazy", master, idb::IdbInstanceType::kNetlist, idb::IdbPlacementStatus::kPlaced, idb::IdbOrient::kN_R0, 100, 100);
+    auto* special = lazy_design.createOrFindSpecialNet("VDD", idb::IdbConnectType::kPower);
+    special->add_wildcard_instance_pin("VDD");
+    assert(inst != nullptr && inst->get_existing_pin_list()->get_pin_num() == 0);
+    auto physical = LVSI.wrapDefData(&lazy_design);
+    assert(physical.get_physical_graph().get_power_instance_pin_net_map().at("lazy/VDD") == "VDD");
+    assert(inst->find_existing_pin("VDD") != nullptr);
+    assert(special->get_instance_pin_list()->get_pin_num() == 0);
+  }
+
   // Placed cell master LEF OBS shapes are wrapped with same-cell PIN ports carved out.
   {
     idb::IdbLayout obs_layout;

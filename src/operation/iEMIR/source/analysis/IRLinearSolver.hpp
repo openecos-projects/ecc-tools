@@ -3,11 +3,10 @@
 
 #include <Eigen/SparseCore>
 #include <array>
-#include <cstdint>
 #include <memory>
-#include <string>
 #include <vector>
 
+#include "AnalysisResults.hpp"
 #include "EMIRConfig.hpp"
 
 namespace iemir {
@@ -20,26 +19,6 @@ struct IRSolverOptions
   int max_iterations = 2000;
   int leaf_size = 256;
   bool operator==(const IRSolverOptions&) const = default;
-};
-
-struct IRSolverStats
-{
-  std::string method;
-  bool reused_matrix = false;
-  bool reused_symbolic = false;
-  bool fallback = false;
-  int iterations = 0;
-  int partition_count = 0;
-  int partition_depth = 0;
-  std::uint64_t symbolic_preparations = 0;
-  std::uint64_t numeric_preparations = 0;
-  std::uint64_t solves = 0;
-  double prepare_seconds = 0.0;
-  double solve_seconds = 0.0;
-  double relative_residual = 0.0;
-  double max_abs_residual = 0.0;
-  double l2_residual = 0.0;
-  double residual_sum = 0.0;
 };
 
 // Owns the effective SPD operator and its preparation. Call prepare when the

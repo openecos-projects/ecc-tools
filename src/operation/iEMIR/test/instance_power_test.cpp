@@ -97,6 +97,23 @@ int main()
       }
       require(!stream.hasNext());
     }
+
+    // Both plain and gzip streams must reject unexpected trailing rows appended after indexing.
+    const auto plain_windows = InstancePowerReader::readWindowIndex(plain.string());
+    {
+      std::ofstream append(plain, std::ios::binary | std::ios::app);
+      append << "6\t60\t70\tcell\tVDD\tVSS\t2\t0\t1\t0\r\n";
+    }
+    bool plain_trailing_rejected = false;
+    try {
+      auto stream = InstancePowerReader::openStream(plain.string(), plain_windows);
+      while (stream.hasNext()) {
+        (void) stream.readNext();
+      }
+    } catch (const std::runtime_error& err) {
+      plain_trailing_rejected = std::string(err.what()).find("trailing data") != std::string::npos;
+    }
+    require(plain_trailing_rejected);
   }
 
   {

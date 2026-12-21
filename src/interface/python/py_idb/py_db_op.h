@@ -160,18 +160,14 @@ idm::DataManager* getDMInst()
   return dmInst;
 }
 
-template <typename T>
-bool write_placement_back(       idm::DataManager*   db,                                         
-                                 pybind11::array_t<T, pybind11::array::c_style | pybind11::array::forcecast> const& x,
-                                 pybind11::array_t<T, pybind11::array::c_style | pybind11::array::forcecast> const& y)
-{
-  // assume all the movable nodes are in front of fixed nodes
-  // this is ensured by sortNodeByPlaceStatus()
-  auto len = std::min(x.size(), y.size());
-  db->write_placement_back(x.data(), y.data(), static_cast<int>(len));
+// A double represents every int32 DBU exactly, including coordinates beyond float32 precision.
+using PlacementArray = pybind11::array_t<double, pybind11::array::c_style | pybind11::array::forcecast>;
 
+bool write_placement_back(idm::DataManager* db, const PlacementArray& x, const PlacementArray& y)
+{
+  // sortNodeByPlaceStatus() puts movable nodes first.
+  db->write_placement_back(x.data(), y.data(), std::min(x.size(), y.size()));
   return true;
 }
-
 
 }  // namespace python_interface

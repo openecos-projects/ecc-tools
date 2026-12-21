@@ -26,7 +26,7 @@ namespace ista {
 class DataArrivalPropagator
 {
  public:
-  explicit DataArrivalPropagator(Database& database) : _database(database), _path_query(database) {}
+  explicit DataArrivalPropagator(Database& database, int threads = 1) : _database(database), _path_query(database), _threads(threads) {}
   void propagate();
 
  private:
@@ -38,5 +38,6 @@ class DataArrivalPropagator
   Database& _database;
   TimingStateQuery _path_query;
   ExceptionThroughIndex _through_index;
+  int _threads;
 };
 }  // namespace ista

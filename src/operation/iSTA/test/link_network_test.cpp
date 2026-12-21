@@ -24,11 +24,11 @@ int main()
   instance.set_cell_name("DFF");
   for (const auto* name : {"CK", "D", "Q", "QN"}) {
     auto& pin = network.pins()[std::string("ff:") + name];
-    pin.set_instance_name("ff");
-    pin.set_pin_name(name);
+    pin.set_instance_name(db.strings(), "ff");
+    pin.set_pin_name(db.strings(), name);
   }
   network.pins()["in"].set_is_port(true);
-  network.pins()["in"].set_net_name("stale");
+  network.pins()["in"].set_net_name(network.strings(), "stale");
   auto& net = network.nets()["data"];
   net.get_pin_name_list() = {"in", "ff:D", "ff:D"};
   net.set_driver_pin("stale");
@@ -61,7 +61,7 @@ int main()
   linker.link();
   require(instance.get_pin_name_list().size() == 4, "repeat link duplicated instance pins");
   require(net.get_load_pin_list().size() == 2 && net.get_driver_pin().empty(), "net reconstruction changed");
-  require(network.pins().at("in").get_net_name() == "data", "pin net identity was not rebound");
+  require(network.pins().at("in").get_net_name(network.strings()) == "data", "pin net identity was not rebound");
   require(instance.get_is_sequential() && instance.get_output_pin_name() == "ff:QN", "connected clock-to-output binding lost");
   require(instance.get_check_arc_list().size() == 2 && instance.get_clock_pin_name() == "ff:CK" && instance.get_data_pin_name() == "ff:D",
           "instance check binding lost");

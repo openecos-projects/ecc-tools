@@ -31,16 +31,21 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
 #include "def_read.h"
 
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <regex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+
+#include "utility/logger/Logger.hpp"
+
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include "../../../data/design/IdbDesign.h"
 #include "../def/defzlib/defzlib.hpp"
@@ -197,6 +202,7 @@ int32_t DefRead::recordCallbackResult(std::string_view stage, int32_t status)
 void DefRead::resetError(const char* file)
 {
   _last_error.reset();
+  reset_special_paths();
   _seen_def_nets.clear();
   _file_path = file;
 }
@@ -213,8 +219,8 @@ void DefRead::recordError(std::string_view stage, const char* message, int32_t s
 void DefRead::logError() const
 {
   if (const auto* error = get_last_error()) {
-    ECCLOG.warn(ecc::Loc::current(), "DEF read failed: file=", error->file_path, ", line=", error->line_number,
-                ", stage=", error->stage, ", status=", error->status, ", message=", error->message);
+    ECCLOG.warn(ecc::Loc::current(), "DEF read failed: file=", error->file_path, ", line=", error->line_number, ", stage=", error->stage,
+                ", status=", error->status, ", message=", error->message);
   }
 }
 
@@ -273,6 +279,8 @@ bool DefRead::createDb(const char* file)
     defrSetSlotCbk(slotsCallback);
     defrSetSNetStartCbk(specialNetBeginCallback);
     defrSetSNetCbk(specialNetCallback);
+    defrSetSNetPartialPathCbk(specialNetPathCallback);
+    defrSetSNetWireCbk(specialNetPathCallback);
     defrSetSNetEndCbk(specialNetEndCallback);
     // defrSetStartPinsCbk(pinsStartCallback);
     //   defrSetStylesStartCbk(stylesCallback);
@@ -404,6 +412,10 @@ bool DefRead::createDb(const char* file)
     defrClear();
 
     fclose(f);
+    reset_special_paths();
+#ifdef __GLIBC__
+    ::malloc_trim(0);
+#endif
 
     if (res != 0 || get_last_error() != nullptr) {
       logError();
@@ -468,6 +480,8 @@ bool DefRead::createDbGzip(const char* gzip_file)
   defrSetSlotCbk(slotsCallback);
   defrSetSNetStartCbk(specialNetBeginCallback);
   defrSetSNetCbk(specialNetCallback);
+  defrSetSNetPartialPathCbk(specialNetPathCallback);
+  defrSetSNetWireCbk(specialNetPathCallback);
   defrSetSNetEndCbk(specialNetEndCallback);
   // defrSetStartPinsCbk(pinsStartCallback);
   //   defrSetStylesStartCbk(stylesCallback);
@@ -599,6 +613,10 @@ bool DefRead::createDbGzip(const char* gzip_file)
   defrClear();
 
   defrGZipClose(f);
+  reset_special_paths();
+#ifdef __GLIBC__
+  ::malloc_trim(0);
+#endif
 
   if (res != 0 || get_last_error() != nullptr) {
     logError();
@@ -1068,8 +1086,7 @@ int32_t DefRead::parse_component(defiComponent* def_component)
   std::string new_inst_name = inst_name;
   std::erase(new_inst_name, '\\');
 
-  IdbInstance* instance = design->createInstance(new_inst_name, _cur_cell_master->get_name(), IdbInstanceType::kNone,
-                                                 IdbPlacementStatus::kNone, IdbOrient::kNone);
+  IdbInstance* instance = design->createInstance(new_inst_name, _cur_cell_master);
   if (instance == nullptr) {
     ECCLOG.warn(ecc::Loc::current(), "Create Instance Error...");
     return kDbFail;
@@ -1305,7 +1322,7 @@ int32_t DefRead::parse_net(defiNet* def_net, NetSection section)
   if (def_net->hasOriginal()) {
     net->set_original_net_name(def_net->original());
   }
-  bool has_unmodeled_routing = def_net->numPaths() > 0 || def_net->isRouted() != 0 || def_net->isFixed() != 0 || def_net->isCover() != 0
+  bool has_unmodeled_routing = (special && _special_has_unmodeled_routing) || def_net->numPaths() > 0 || def_net->isRouted() != 0 || def_net->isFixed() != 0 || def_net->isCover() != 0
                                || def_net->numShields() > 0 || def_net->numNoShields() > 0
                                || (!special && (def_net->numPolygons() > 0 || def_net->numRectangles() > 0 || def_net->numViaSpecs() > 0));
   // Standalone POLYGON is a SPECIALNETS production. Never drop the protection
@@ -1377,7 +1394,7 @@ int32_t DefRead::parse_net(defiNet* def_net, NetSection section)
     } else {
       design->connectPinToNet(pin, net);
     }
-    // Logical PG ports may be listed only in NETS (as in native Innovus DEF).
+    // Logical PG ports may be listed only in the NETS section.
     // Retain their association with the physical supply without requiring a
     // duplicate PIN connection or a SPECIAL marker in the exported netlist.
     if (pin->is_io_pin() && pin->get_net() == net && net->is_pdn() && (pin->get_term()->is_power() || pin->get_term()->is_ground())) {
@@ -1422,16 +1439,11 @@ int32_t DefRead::parse_net(defiNet* def_net, NetSection section)
   }
 
   if (special) {
-    auto* special_wires = net->get_special_wire_list();
-    if (parse_pdn_wire(def_net, special_wires) != kDbSuccess) {
-      return kDbFail;
-    }
-    return parse_pdn_rects(def_net, special_wires);
+    return finish_special_paths(def_net, net->get_special_wire_list());
   }
 
-  IdbRegularWireList* wire_list = net->get_wire_list();
   for (auto* def_wire : regular_wires) {
-    IdbRegularWire* wire = wire_list->add_wire(nullptr);
+    IdbRegularWire* wire = net->get_wire_list()->add_wire(nullptr);
     wire->set_wire_state(def_wire->wireType());
     if (wire->get_wire_statement() == IdbWiringStatement::kShield) {
       wire->set_shield_name(def_wire->wireShieldNetName());
@@ -1611,6 +1623,109 @@ int32_t DefRead::specialNetBeginCallback(defrCallbackType_e type, int def_num, d
   return kDbSuccess;
 }
 
+bool DefRead::append_simple_via(defiPath* path, IdbSpecialWire& wire)
+{
+  const char* layer_name = nullptr;
+  const char* via_name = nullptr;
+  auto shape = IdbWireShapeType::kNone;
+  int32_t width = -1;
+  int32_t style = -1;
+  int32_t x = 0;
+  int32_t y = 0;
+  bool saw_point = false;
+
+  path->initTraverse();
+  for (auto token = path->next(); token != DEFIPATH_DONE; token = path->next()) {
+    switch (token) {
+      case DEFIPATH_LAYER:
+        layer_name = path->getLayer();
+        break;
+      case DEFIPATH_WIDTH:
+        width = path->getWidth();
+        break;
+      case DEFIPATH_SHAPE:
+        shape = IdbEnum::GetInstance()->get_connect_property()->get_wire_shape(path->getShape());
+        break;
+      case DEFIPATH_STYLE:
+        style = path->getStyle();
+        break;
+      case DEFIPATH_POINT:
+        if (saw_point || via_name != nullptr) {
+          return false;
+        }
+        path->getPoint(&x, &y);
+        saw_point = true;
+        break;
+      case DEFIPATH_VIA:
+        if (!saw_point || via_name != nullptr) {
+          return false;
+        }
+        via_name = path->getVia();
+        break;
+      default:
+        return false;
+    }
+  }
+  if (layer_name == nullptr || via_name == nullptr) {
+    return false;
+  }
+
+  auto* layout = _def_service->get_layout();
+  auto* layer = layout->get_layers()->find_layer(layer_name);
+  auto* via = _def_service->get_design()->get_via_list()->find_via(via_name);
+  if (via == nullptr) {
+    via = layout->get_via_list()->find_via(via_name);
+  }
+  if (via == nullptr || layer == nullptr) {
+    return false;
+  }
+  wire.add_simple_via(via, layer, width, shape, style, x, y, wire.get_num() != 0);
+  return true;
+}
+
+void DefRead::reset_special_paths()
+{
+  _special_path_wires.reset();
+  _special_rects.reset();
+  _continue_special_wire = false;
+  _special_has_unmodeled_routing = false;
+}
+
+int32_t DefRead::specialNetPathCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data)
+{
+  auto* reader = static_cast<DefRead*>(data);
+  if (reader->parse_pdn_wire(def_net, &reader->_special_path_wires) != kDbSuccess) {
+    return reader->recordCallbackResult("special net path", kDbFail);
+  }
+  // Si2 frees standalone shapes with the wire, except for a pre-5.4 SHIELD.
+  if (type == defrSNetPartialPathCbkType || def_net->numWires() != 0) {
+    auto* layers = reader->_def_service->get_layout()->get_layers();
+    for (int i = 0; i < def_net->numPolygons(); ++i) {
+      reader->_special_has_unmodeled_routing |= !layers->find_layer(def_net->polygonName(i));
+    }
+    if (reader->parse_pdn_rects(def_net, &reader->_special_rects) != kDbSuccess) {
+      return reader->recordCallbackResult("special net shapes", kDbFail);
+    }
+  }
+  reader->_continue_special_wire = type == defrSNetPartialPathCbkType && def_net->numWires() != 0;
+  return kDbSuccess;
+}
+
+// USE can follow the routing. Attach both streamed and remaining shapes only
+// after the final callback determines whether this is a supply or a signal.
+int32_t DefRead::finish_special_paths(defiNet* def_net, IdbSpecialWireList* wire_list)
+{
+  if (parse_pdn_wire(def_net, &_special_path_wires) != kDbSuccess || parse_pdn_rects(def_net, &_special_rects) != kDbSuccess) {
+    return kDbFail;
+  }
+  for (auto* paths : {&_special_path_wires, &_special_rects}) {
+    for (auto*& wire : paths->get_wire_list()) {
+      wire_list->add_wire(std::exchange(wire, nullptr));
+    }
+  }
+  return kDbSuccess;
+}
+
 int32_t DefRead::specialNetCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data)
 {
   if (def_net == nullptr) {
@@ -1627,7 +1742,9 @@ int32_t DefRead::specialNetCallback(defrCallbackType_e type, defiNet* def_net, d
   if (def_reader->checkDefNetName(def_net->name(), NetSection::kSpecialNets) != kDbSuccess) {
     return kDbFail;
   }
-  return def_reader->recordCallbackResult("special net", def_reader->parse_special_net(def_net));
+  const auto status = def_reader->parse_special_net(def_net);
+  def_reader->reset_special_paths();
+  return def_reader->recordCallbackResult("special net", status);
 }
 
 int32_t DefRead::parse_special_net(defiNet* def_net)
@@ -1727,7 +1844,7 @@ int32_t DefRead::parse_pdn(defiNet* def_net)
   }
 
   IdbSpecialWireList* wire_list = net->get_wire_list();
-  if (parse_pdn_wire(def_net, wire_list) != kDbSuccess || parse_pdn_rects(def_net, wire_list) != kDbSuccess) {
+  if (finish_special_paths(def_net, wire_list) != kDbSuccess) {
     return kDbFail;
   }
 
@@ -1748,7 +1865,8 @@ int32_t DefRead::parse_pdn_wire(defiNet* def_net, IdbSpecialWireList* wire_list)
 
   for (int i = 0; i < def_net->numWires(); ++i) {
     defiWire* def_wire = def_net->wire(i);
-    IdbSpecialWire* wire = wire_list->add_wire(nullptr);
+    const bool continuation = _continue_special_wire && i == 0 && wire_list->get_num() > 0;
+    IdbSpecialWire* wire = continuation ? wire_list->get_wire_list().back() : wire_list->add_wire();
     wire->set_wire_state(def_wire->wireType());
     if (wire->get_wire_state() == IdbWiringStatement::kShield) {
       wire->set_shield_name(def_wire->wireShieldNetName());
@@ -1757,8 +1875,11 @@ int32_t DefRead::parse_pdn_wire(defiNet* def_net, IdbSpecialWireList* wire_list)
     int32_t path_num = def_wire->numPaths();
     wire->init(path_num);
     for (int j = 0; j < path_num; ++j) {
-      IdbSpecialWireSegment* segment = wire->add_segment(nullptr);
       defiPath* def_path = def_wire->path(j);
+      if (append_simple_via(def_path, *wire)) {
+        continue;
+      }
+      IdbSpecialWireSegment* segment = wire->add_segment(nullptr);
       def_path->initTraverse();
 
       // A MASK is consumed by the next shape, potentially after a segment split.

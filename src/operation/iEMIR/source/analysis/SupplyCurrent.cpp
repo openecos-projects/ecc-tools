@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "Analysis.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <map>
-#include <set>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -12,20 +12,25 @@ namespace {
 
 constexpr double kVoltageTolerance = 1.e-6;
 
+// NetGrid contact vectors are deduplicated during grid construction.
 void distributeUniform(std::vector<double>& node_currents, const std::vector<std::size_t>& nodes, double current)
 {
-  const std::set<std::size_t> unique_nodes(nodes.begin(), nodes.end());
-  if (unique_nodes.empty()) {
+  if (nodes.empty()) {
     return;
   }
-  const double share = current / static_cast<double>(unique_nodes.size());
-  for (std::size_t node_id : unique_nodes) {
+  const double share = current / static_cast<double>(nodes.size());
+  for (std::size_t node_id : nodes) {
     node_currents[node_id] += share;
   }
 }
 
-int32_t countInstanceGraphs(const PowerGrid& grid, uint64_t instance_id, NetType type)
+int32_t countInstanceGraphs(const PowerGrid& grid, uint64_t instance_id, NetType type, const SupplyLookup* lookup)
 {
+  if (lookup != nullptr) {
+    const auto& table = type == NetType::kPower ? lookup->power_graph_counts : lookup->ground_graph_counts;
+    const auto it = table.find(instance_id);
+    return it == table.end() ? 0 : it->second;
+  }
   int32_t count = 0;
   for (const auto& net : grid.nets) {
     if (net.net_type == type && net.instance_nodes.contains(instance_id)) {
@@ -37,21 +42,49 @@ int32_t countInstanceGraphs(const PowerGrid& grid, uint64_t instance_id, NetType
 
 }  // namespace
 
+SupplyLookup buildSupplyLookup(const Design& design, const PowerGrid& grid)
+{
+  SupplyLookup lookup;
+  for (const auto& net : design.nets) {
+    for (const auto& [key, has_geometry] : net.pin_has_geometry) {
+      auto [entry, inserted] = lookup.pin_connections.emplace(key, std::make_pair(net.name, net.type));
+      if (!inserted && entry->second.first != net.name) {
+        throw std::runtime_error("PG pin connected to more than one net: instance " + std::to_string(key.instance_id) + "/"
+                                 + key.pin_name);
+      }
+    }
+  }
+  for (const auto& net : grid.nets) {
+    auto& counts = net.net_type == NetType::kPower ? lookup.power_graph_counts : lookup.ground_graph_counts;
+    for (const auto& [instance_id, nodes] : net.instance_nodes) {
+      ++counts[instance_id];
+    }
+  }
+  return lookup;
+}
+
 double resolveNetSourceVoltage(const NetGrid& net_grid, const FrameLoads& loads)
 {
   if (net_grid.net_type == NetType::kGround) {
     return 0.0;
   }
-  double voltage = 0.0;
+  bool has_voltage = false;
+  double min_voltage = std::numeric_limits<double>::max();
+  double max_voltage = 0.0;
   auto addVoltage = [&](double value, uint64_t instance_id, const std::string& pin) {
     if (!std::isfinite(value) || value <= 0.0) {
       return;
     }
-    if (voltage > 0.0 && std::abs(value - voltage) > kVoltageTolerance) {
-      throw std::runtime_error("Inconsistent source voltages on net " + net_grid.net_name + ": " + std::to_string(voltage)
-                               + " V versus " + std::to_string(value) + " V at instance " + std::to_string(instance_id) + "/" + pin);
+    const double next_min = has_voltage ? std::min(min_voltage, value) : value;
+    const double next_max = has_voltage ? std::max(max_voltage, value) : value;
+    if (next_max - next_min > kVoltageTolerance) {
+      throw std::runtime_error("Inconsistent source voltages on net " + net_grid.net_name + ": " + std::to_string(next_min)
+                               + " V versus " + std::to_string(next_max) + " V at instance " + std::to_string(instance_id) + "/"
+                               + pin);
     }
-    voltage = value;
+    min_voltage = next_min;
+    max_voltage = next_max;
+    has_voltage = true;
   };
 
   for (const auto& [instance_id, nodes] : net_grid.instance_nodes) {
@@ -71,14 +104,15 @@ double resolveNetSourceVoltage(const NetGrid& net_grid, const FrameLoads& loads)
     }
   }
 
-  if (voltage <= 0.0) {
+  if (!has_voltage) {
     throw std::runtime_error("Power graph source voltage is unavailable on net " + net_grid.net_name);
   }
-  return voltage;
+  return 0.5 * (min_voltage + max_voltage);
 }
 
 void buildNetCurrentVector(const PowerGrid& grid, const NetGrid& net_grid, const FrameLoads& loads,
-                           std::vector<double>& node_currents, double& pin_mapped_current_a, double& generic_current_a)
+                           std::vector<double>& node_currents, double& pin_mapped_current_a, double& generic_current_a,
+                           const SupplyLookup* lookup)
 {
   node_currents.assign(net_grid.nodes.size(), 0.0);
   pin_mapped_current_a = 0.0;
@@ -106,7 +140,7 @@ void buildNetCurrentVector(const PowerGrid& grid, const NetGrid& net_grid, const
       if (generic->current_a == 0.0 || nodes.empty()) {
         continue;
       }
-      const int32_t graph_count = countInstanceGraphs(grid, instance_id, net_grid.net_type);
+      const int32_t graph_count = countInstanceGraphs(grid, instance_id, net_grid.net_type, lookup);
       if (graph_count <= 0) {
         throw std::runtime_error("Invalid instance power graph mapping for instance " + std::to_string(instance_id));
       }
@@ -118,17 +152,11 @@ void buildNetCurrentVector(const PowerGrid& grid, const NetGrid& net_grid, const
 }
 
 SupplyCoverage computeSupplyCoverage(const Design& design, const PowerGrid& grid, const FrameLoads& loads,
-                                     bool allow_unmapped_pg_pins)
+                                     bool allow_unmapped_pg_pins, const SupplyLookup* lookup)
 {
-  std::map<PinKey, std::pair<std::string, NetType>> connections;
-  for (const auto& net : design.nets) {
-    for (const auto& [key, has_geometry] : net.pin_has_geometry) {
-      auto [entry, inserted] = connections.emplace(key, std::make_pair(net.name, net.type));
-      if (!inserted && entry->second.first != net.name) {
-        throw std::runtime_error("PG pin connected to more than one net: instance " + std::to_string(key.instance_id) + "/" + key.pin_name);
-      }
-    }
-  }
+  SupplyLookup local_lookup;
+  const SupplyLookup& resolved = lookup != nullptr ? *lookup : (local_lookup = buildSupplyLookup(design, grid));
+  const auto& connections = resolved.pin_connections;
 
   SupplyCoverage coverage;
   coverage.allow_unmapped_pg_pins = allow_unmapped_pg_pins;

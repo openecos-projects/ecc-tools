@@ -14,15 +14,15 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
-#include "utility/logger/Logger.hpp"
 #include "builder.h"
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
 void IdbBuilder::buildNet()
 {
   auto sort_net_points = [](IdbNet* net) {
-    for (auto* wire : net->get_wire_list()->get_wire_list()) {
+    for (auto* wire : net->wires()) {
       for (auto* segment : wire->get_segment_list()) {
         if (segment->get_point_number() < 2) {
           continue;
@@ -41,8 +41,6 @@ void IdbBuilder::buildNet()
       }
     }
   };
-
-  checkNetPins();
 
   for (IdbNet* net : _def_service->get_design()->get_net_list()->get_net_list()) {
     buildNetFeatureCoord(net);
@@ -64,40 +62,26 @@ void IdbBuilder::checkNetPins()
   }
 }
 
-IdbCoordinate<int32_t>* calcAvgCoord(const std::vector<IdbCoordinate<int32_t>*>& coord_list)
-{
-  if (coord_list.size() == 0) {
-    return new IdbCoordinate<int32_t>(0, 0);
-  }
-  double avg_x = 0;
-  double avg_y = 0;
-  for (IdbCoordinate<int32_t>* coord : coord_list) {
-    avg_x += coord->get_x();
-    avg_y += coord->get_y();
-  }
-  avg_x /= coord_list.size();
-  avg_y /= coord_list.size();
-
-  return new IdbCoordinate<int32_t>((int32_t) (avg_x + 0.5), (int32_t) (avg_y + 0.5));
-};
-
 void IdbBuilder::buildNetFeatureCoord(IdbNet* net)
 {
-  std::vector<IdbCoordinate<int32_t>*> coord_list;
-
-  auto* io_pins = net->get_io_pins();
-  for (auto* io_pin : io_pins->get_pin_list()) {
-    coord_list.push_back(io_pin->get_average_coordinate());
+  double x = 0;
+  double y = 0;
+  size_t count = 0;
+  auto add_pins = [&](const auto& pins) {
+    count += pins.size();
+    for (auto* pin : pins) {
+      auto* coordinate = pin->get_average_coordinate();
+      x += coordinate->get_x();
+      y += coordinate->get_y();
+    }
+  };
+  add_pins(net->io_pins());
+  add_pins(net->get_instance_pin_list()->get_pin_list());
+  if (count != 0) {
+    x /= count;
+    y /= count;
   }
-
-  std::vector<IdbPin*>& pin_list = net->get_instance_pin_list()->get_pin_list();
-  for (size_t i = 0; i < pin_list.size(); i++) {
-    coord_list.push_back(pin_list[i]->get_average_coordinate());
-  }
-
-  IdbCoordinate<int32_t>* average_coordinate = calcAvgCoord(coord_list);
-
-  net->set_average_coordinate(average_coordinate);
+  net->set_average_coordinate(IdbCoordinate<int32_t>(static_cast<int32_t>(x + 0.5), static_cast<int32_t>(y + 0.5)));
 }
 
 vector<IdbCoordinate<int32_t>> getCandidatePointList(IdbPin* idb_pin)
@@ -108,24 +92,11 @@ vector<IdbCoordinate<int32_t>> getCandidatePointList(IdbPin* idb_pin)
     return point_list;
   }
 
-  vector<IdbLayerShape*> layer_shape_list = idb_pin->get_port_box_list();
-
-  /// find first routing layer
-  IdbLayerShape* first_layer_shape = nullptr;
-  for (IdbLayerShape* layer_shape : layer_shape_list) {
-    // A shape without a layer comes from a layer that failed to parse; it is
-    // never a routing shape and must not be dereferenced.
-    IdbLayer* layer = layer_shape == nullptr ? nullptr : layer_shape->get_layer();
-    if (layer != nullptr && layer->is_routing()) {
-      first_layer_shape = layer_shape;
-      break;
-    }
-  }
-  if (first_layer_shape == nullptr) {
+  auto port = idb_pin->routing_port_shape(false);
+  if (port.shape == nullptr) {
     return point_list;
   }
-  /// get track grid
-  IdbLayerRouting* routing_layer = dynamic_cast<IdbLayerRouting*>(first_layer_shape->get_layer());
+  auto* routing_layer = static_cast<IdbLayerRouting*>(port.shape->get_layer());
 
   IdbTrackGrid* track_grid_prefer = routing_layer->get_prefer_track_grid();
   IdbTrackGrid* track_grid_nonprefer = routing_layer->get_nonprefer_track_grid();
@@ -151,7 +122,9 @@ vector<IdbCoordinate<int32_t>> getCandidatePointList(IdbPin* idb_pin)
     pitch_y = track_grid_prefer->get_track()->get_pitch();
   }
 
-  for (IdbRect* rect : first_layer_shape->get_rect_list()) {
+  for (auto* source : port.shape->get_rect_list()) {
+    auto projected = port.transform(source);
+    auto* rect = &projected;
     if (rect->get_low_x() < start_x || rect->get_low_y() < start_y) {
       continue;
     }

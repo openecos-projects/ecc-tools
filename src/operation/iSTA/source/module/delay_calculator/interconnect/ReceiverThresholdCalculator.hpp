@@ -27,13 +27,13 @@ class ReceiverThresholdCalculator
   ReceiverThresholdCalculator(Database& database) : _database(database) {}
   ReceiverThresholdCalculator(const ReceiverThresholdCalculator&) = delete;
   ReceiverThresholdCalculator& operator=(const ReceiverThresholdCalculator&) = delete;
-  bool compatible(TimingArc& timing_arc, std::string& load_pin, TransType trans_type);
-  void adjust(TimingArc& timing_arc, std::string& load_pin, TransType trans_type, double& wire_delay, double& load_slew);
+  bool compatible(TimingArc& timing_arc, const std::string& load_pin, TransType trans_type);
+  void adjust(TimingArc& timing_arc, const std::string& load_pin, TransType trans_type, double& wire_delay, double& load_slew);
   // Scalar reference-point conversion is only for skipped-RC/balanced responses.
-  void adjustSignalLevel(std::string& source, std::string& load, AnalysisType analysis, TransType edge, double& delay, double& slew);
-  double voltageRatio(const TimingArc& source, std::string& load);
-  LibertyCell* getThresholdTimingCell(std::string& pin_name);
-  LibertyCell* sourceCell(std::string& pin_name, AnalysisType analysis, TransType edge);
+  void adjustSignalLevel(const std::string& source, const std::string& load, AnalysisType analysis, TransType edge, double& delay, double& slew);
+  double voltageRatio(const TimingArc& source, const std::string& load);
+  LibertyCell* getThresholdTimingCell(const std::string& pin_name);
+  LibertyCell* sourceCell(const std::string& pin_name, AnalysisType analysis, TransType edge);
   double getTimingCellSlewLowerThreshold(LibertyCell& timing_cell, TransType trans_type);
   double getTimingCellSlewUpperThreshold(LibertyCell& timing_cell, TransType trans_type);
   double getTimingCellInputThreshold(LibertyCell& timing_cell, TransType trans_type);

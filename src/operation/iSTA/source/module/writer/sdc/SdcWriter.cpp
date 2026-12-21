@@ -406,6 +406,8 @@ void writeSdc(Database& database, std::ostream& output)
     }
     out << "set_case_analysis " << literal << " " << sdcObjects(database, {name}) << '\n';
   }
+  if (constraints.get_max_area())
+    out << "set_max_area " << sdcNumber(*constraints.get_max_area()) << '\n';
   if (constraints.get_max_fanout())
     out << "set_max_fanout " << sdcNumber(*constraints.get_max_fanout()) << " [current_design]\n";
   for (const auto& [name, value] : constraints.get_port_max_fanout_map())

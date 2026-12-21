@@ -38,10 +38,16 @@ class MacroCrossings
     Point<int> source_corner;
   };
 
-  MacroCrossings(std::span<const ClockWireRect> boxes, bool across_x);
+  enum class Geometry
+  {
+    kSlabs,
+    kRectangles
+  };
+  MacroCrossings(std::span<const ClockWireRect> boxes, bool across_x, Geometry geometry = Geometry::kSlabs);
   ~MacroCrossings();
 
   [[nodiscard]] auto crossing(const Point<int>& from, const Point<int>& to) const -> Crossing;
+  [[nodiscard]] auto interiorLengthDbu(const Point<int>& from, const Point<int>& to) const -> double;
   [[nodiscard]] auto intersects(const Point<int>& lower, const Point<int>& upper) const -> bool;
 
  private:
