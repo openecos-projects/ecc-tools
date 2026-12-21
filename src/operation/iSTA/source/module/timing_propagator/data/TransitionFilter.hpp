@@ -25,8 +25,12 @@ namespace ista {
 namespace {
 inline bool allowsTransition(const Network& network, const SimValues& values, std::string_view pin_name, TransType trans_type, bool driver)
 {
-  const auto pin = network.pins().find(std::string(pin_name));
-  const bool separate_driver = driver && pin != network.pins().end() && pin->second.get_direction() == PinDirection::kInout;
+  // Receiving roles always use the receiver value, without a connectivity query.
+  // Only inout driving roles have an independent value, which may be unknown.
+  if (!driver)
+    return values.allowsTransition(pin_name, trans_type, false);
+  const auto pin = network.pins().find(pin_name);
+  const bool separate_driver = pin != network.pins().end() && pin->second.get_direction() == PinDirection::kInout;
   return values.allowsTransition(pin_name, trans_type, separate_driver);
 }
 }  // namespace

@@ -13,7 +13,7 @@ namespace ista {
 namespace {
 bool inside(const Network& network, const Pin& pin, const HierarchyPin& boundary)
 {
-  const auto found = network.hierarchyIndices().find(pin.get_instance_name());
+  const auto found = network.hierarchyIndices().find(pin.get_instance_name(network.strings()));
   return !pin.get_is_port() && found != network.hierarchyIndices().end() && boundary.leaf_begin <= found->second && found->second < boundary.leaf_end;
 }
 bool driver(const Pin& pin)
@@ -132,7 +132,7 @@ bool Network::crossesHierarchyPin(const HierarchyPin& boundary, std::string_view
   auto l = pins().find(std::string(to));
   if (d == pins().end() || l == pins().end() || from == to)
     return false;
-  if (d->second.get_net_name() != boundary.net || l->second.get_net_name() != boundary.net || !driver(d->second) || !load(l->second))
+  if (d->second.get_net_name(strings()) != boundary.net || l->second.get_net_name(strings()) != boundary.net || !driver(d->second) || !load(l->second))
     return false;
   const bool d_inside = inside(*this, d->second, boundary), l_inside = inside(*this, l->second, boundary);
   return (boundary.direction != PinDirection::kOutput && !d_inside && l_inside) || (boundary.direction != PinDirection::kInput && d_inside && !l_inside);
@@ -170,14 +170,14 @@ bool Network::isHierarchyPin(const std::string& name) const
 
 const LibertyPort* Network::libertyPort(const LibertyLibrary& liberty, const Pin& pin) const
 {
-  const auto instance = instances().find(pin.get_instance_name());
+  const auto instance = instances().find(pin.get_instance_name(strings()));
   if (instance == instances().end())
     return nullptr;
   const auto& cells = liberty.get_cell_map();
   const auto cell = cells.find(instance->second.get_cell_name());
   if (cell == cells.end())
     return nullptr;
-  const auto port = cell->second.get_port_map().find(pin.get_pin_name());
+  const auto port = cell->second.get_port_map().find(pin.get_pin_name(strings()));
   return port == cell->second.get_port_map().end() ? nullptr : &port->second;
 }
 
@@ -185,7 +185,7 @@ TransType Network::launchClockTransition(std::string_view start) const
 {
   const auto pin = pins().find(std::string(start));
   if (pin != pins().end() && !pin->second.get_is_port()) {
-    const auto instance = instances().find(pin->second.get_instance_name());
+    const auto instance = instances().find(pin->second.get_instance_name(strings()));
     if (instance != instances().end() && instance->second.get_is_sequential()) {
       const std::vector<TimingArc>& arcs = instance->second.get_clock_to_q_arc().get_timing_arc_list();
       if (!arcs.empty() && arcs.front().get_trigger_trans_type() == TransType::kFall) {

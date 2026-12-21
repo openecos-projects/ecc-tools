@@ -22,6 +22,7 @@
 #include "MacroCrossings.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <tuple>
 #include <utility>
@@ -58,7 +59,7 @@ struct MacroCrossings::Index
 {
   bgi::rtree<IndexBox, bgi::quadratic<16>> slabs;
 
-  Index(const std::vector<ClockWireRect>& boxes, bool across_x)
+  Index(std::span<const ClockWireRect> boxes, bool across_x)
   {
     std::vector<IndexBox> indexed;
     indexed.reserve(boxes.size());
@@ -73,10 +74,11 @@ struct MacroCrossings::Index
   }
 };
 
-MacroCrossings::MacroCrossings(std::span<const ClockWireRect> boxes, bool across_x) : _across_x(across_x)
+MacroCrossings::MacroCrossings(std::span<const ClockWireRect> boxes, bool across_x, Geometry geometry) : _across_x(across_x)
 {
   if (!boxes.empty()) {
-    _index = std::make_unique<Index>(BuildClockWireBlockedSlabs(boxes, across_x), across_x);
+    _index = geometry == Geometry::kSlabs ? std::make_unique<Index>(BuildClockWireBlockedSlabs(boxes, across_x), across_x)
+                                          : std::make_unique<Index>(boxes, across_x);
   }
 }
 
@@ -121,6 +123,45 @@ auto MacroCrossings::crossing(const Point<int>& from, const Point<int>& to) cons
     }
   }
   return result;
+}
+
+auto MacroCrossings::interiorLengthDbu(const Point<int>& from, const Point<int>& to) const -> double
+{
+  if (!_index || from == to) {
+    return 0.0;
+  }
+  const auto start = axes(from, _across_x);
+  const auto end = axes(to, _across_x);
+  const auto query = queryBox(start, end);
+  const auto dx = end.first - start.first;
+  const auto dy = end.second - start.second;
+  std::vector<std::pair<double, double>> intersections;
+  for (auto slab = _index->slabs.qbegin(bgi::intersects(query)); slab != _index->slabs.qend(); ++slab) {
+    double enter = 0.0;
+    double exit = 1.0;
+    const auto clip = [&](std::int64_t origin, std::int64_t delta, std::int64_t min, std::int64_t max) {
+      if (delta == 0) {
+        return origin > min && origin < max;
+      }
+      const double a = static_cast<double>(min - origin) / delta;
+      const double b = static_cast<double>(max - origin) / delta;
+      enter = std::max(enter, std::min(a, b));
+      exit = std::min(exit, std::max(a, b));
+      return enter < exit;
+    };
+    if (clip(start.first, dx, slab->min_corner().get<0>(), slab->max_corner().get<0>())
+        && clip(start.second, dy, slab->min_corner().get<1>(), slab->max_corner().get<1>())) {
+      intersections.emplace_back(enter, exit);
+    }
+  }
+  std::ranges::sort(intersections);
+  double fraction = 0.0;
+  double covered = 0.0;
+  for (const auto& [enter, exit] : intersections) {
+    fraction += std::max(0.0, exit - std::max(covered, enter));
+    covered = std::max(covered, exit);
+  }
+  return std::hypot(dx, dy) * fraction;
 }
 
 auto MacroCrossings::intersects(const Point<int>& lower, const Point<int>& upper) const -> bool

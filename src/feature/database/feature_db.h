@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,27 @@ struct SummaryLayout
   double core_usage;
   double core_bounding_width;
   double core_bounding_height;
+  std::optional<uint64_t> unplaced_std_cells;
+  std::optional<uint64_t> unplaced_macros;
+  std::optional<uint64_t> placed_macros;
+  std::optional<uint64_t> filler_count;
+  std::optional<uint64_t> unplaced_io_pins;
+  std::optional<uint64_t> macro_overlap_pairs;
+  std::optional<uint64_t> macro_halo_conflicts;
+  std::optional<double> std_cell_demand_area;
+  std::optional<double> row_area;
+  std::optional<double> usable_row_area;
+  std::optional<double> filler_area;
+  std::optional<double> overlap_excess_area;
+  std::optional<double> outside_die_area;
+  std::optional<double> macro_outside_core_area;
+  std::optional<double> std_cell_outside_core_area;
+  std::optional<double> std_cell_blocked_area;
+  std::optional<double> std_cell_off_row_area;
+  std::optional<double> uncovered_row_area;
+  std::optional<double> std_cell_utilization;
+  std::optional<double> core_physical_occupancy;
+  std::optional<double> die_physical_occupancy;
 };
 
 struct SummaryStatis

@@ -11,6 +11,7 @@ target_link_libraries(
   PUBLIC
   icts_source_data_manager
   PRIVATE
+  icts_source_data_manager_adapter_fast_sta
   icts_source_module_routing
   icts_source_module_synthesis_clustering
   icts_source_module_synthesis_conditioning

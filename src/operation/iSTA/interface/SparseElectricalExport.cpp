@@ -47,11 +47,11 @@ void appendSparseElectricalEdges(const TimingData& snapshot, Database& database,
     if (arc.get_is_disable_arc() || arc.get_is_loop_disable())
       continue;
     const bool cell = arc.get_type() == ArcType::kCell;
-    PhysicalArc physical{!cell && database.graph().driverPoints().contains(arc.get_source_pin()),
-                         cell && database.graph().driverPoints().contains(arc.get_sink_pin()),
+    PhysicalArc physical{!cell && database.graph().driverPoints().contains(arc.get_source_pin(database.strings())),
+                         cell && database.graph().driverPoints().contains(arc.get_sink_pin(database.strings())),
                          database.graph().sinkPoint(arc).get_level()};
     max_level = std::max(max_level, physical.level);
-    active.emplace(Pins{arc.get_source_pin(), arc.get_sink_pin()}, physical);
+    active.emplace(Pins{arc.get_source_pin(database.strings()), arc.get_sink_pin(database.strings())}, physical);
   }
   // Bucket by the electrical graph's existing topological level. No per-pin
   // global scan and no new numerical timing pass is needed.

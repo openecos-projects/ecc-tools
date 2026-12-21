@@ -11,19 +11,9 @@
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-
-#include "CornerData.hpp"
-#include "DataManager.hpp"
-#include "EdgeEtchInterval.hpp"
-#include "Logger.hpp"
-#include "Monitor.hpp"
-#include "ProcessConductor.hpp"
-#include "RCXHeader.hpp"
-#include "VPModel.hpp"
 
 namespace ircx {
 
@@ -35,11 +25,10 @@ class VarProcessor
   static void initInst();
   static VarProcessor& getInst();
   static void destroyInst();
-  // function
+
   void process();
 
  private:
-  // self
   static VarProcessor* _vp_instance;
 
   VarProcessor() = default;
@@ -48,8 +37,6 @@ class VarProcessor
   ~VarProcessor() = default;
   VarProcessor& operator=(const VarProcessor& other) = delete;
   VarProcessor& operator=(VarProcessor&& other) = delete;
-  // function
-  ProcessResult<void, std::string> buildCornerEtchProfiles(int32_t corner_idx, CornerNetPool<NetEtchProfile>& profiles);
 };
 
 }  // namespace ircx

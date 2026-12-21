@@ -25,8 +25,8 @@ namespace ista {
 class DataPropagator
 {
  public:
-  explicit DataPropagator(Database& database, DelayCalculator& delay)
-      : _database(database), _data_arrival_propagator(database), _data_slew_propagator(database, delay), _startpoint_timing(database, delay)
+  explicit DataPropagator(Database& database, DelayCalculator& delay, int threads = 1)
+      : _database(database), _data_arrival_propagator(database, threads), _data_slew_propagator(database, delay, threads), _startpoint_timing(database, delay)
   {
   }
   void propagate();

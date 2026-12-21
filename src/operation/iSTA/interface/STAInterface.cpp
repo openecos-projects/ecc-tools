@@ -54,6 +54,7 @@
 #include "TimingReporter.hpp"
 #include "Utility.hpp"
 #include "idm.h"
+#include "network/LinkNetwork.hpp"
 #include "sdc/TimingClock.hpp"
 #include "sdc/TimingPortConstraint.hpp"
 
@@ -145,9 +146,14 @@ bool STAInterface::initSTA(std::map<std::string, std::any> config_map)
   return initialize(std::move(config_map), InputScope::kTiming);
 }
 
-bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputScope scope)
+bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> liberty)
 {
-  for (const std::string key : {"-min_slew_degradation", "-adjust_driver_resistance", "-small_rc_fanout_reduction", "-check_constant_capacitance"}) {
+  if (config_map.contains("-small_net_limit_ps")) {
+    const double value = std::any_cast<double>(config_map.at("-small_net_limit_ps"));
+    if (!std::isfinite(value) || value < 0.)
+      throw std::invalid_argument("-small_net_limit_ps must be finite and nonnegative");
+  }
+  for (const std::string key : {"-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
     if (config_map.contains(key)) {
       int32_t value = std::any_cast<int32_t>(config_map.at(key));
       if (value != 0 && value != 1)
@@ -176,7 +182,7 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   STALOG.info(Loc::current(), "Starting...");
 
   DataManager::initInst();
-  readDesign(config_map);
+  readDesign(config_map, scope, std::move(liberty));
   DelayCalculator::initInst();
   SdcCommand::initInst();
   sdc::registerSdcCommands(SdcCommand::getInst());
@@ -201,18 +207,19 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   return true;
 }
 
-bool STAInterface::tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic)
+bool STAInterface::tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network,
+                                      std::shared_ptr<const idm::RawLibertyGeneration> liberty)
 {
   diagnostic.clear();
   try {
-    if (initialize(std::move(config_map), InputScope::kConstraints))
+    const auto scope = defer_internal_network && !config_map.contains("-hierarchy_verilog") ? InputScope::kPortConstraints : InputScope::kConstraints;
+    if (initialize(std::move(config_map), scope, std::move(liberty)))
       return true;
     const auto& errors = SdcCommand::getInst().getErrors();
     diagnostic = errors.empty() ? "native_sdc_load_failed" : "line " + std::to_string(errors.front().line_number) + ": " + errors.front().message;
   } catch (const std::exception& error) {
-    _initialized = false;
-    _model_ready = false;
-    _timing_ready = false;
+    // initialize() invalidates readiness at its mutation boundary. A rejected
+    // configuration never crosses that boundary and must preserve a live session.
     diagnostic = error.what();
   }
   return false;
@@ -248,12 +255,14 @@ void STAInterface::runSTA()
   STALOG.info(Loc::current(), "Starting...");
 
   try {
-    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0).analyze(_model_ready);
+    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0, STADM.getConfig().thread_number).analyze(_model_ready);
 
     TimingReporter(STADM.getDatabase(), STADM.getConfig()).report();
 
-    STADC.completeCellArcDelays(STADM.getDatabase().graph());
-    SdfWriter(STADM.getDatabase(), STADM.getConfig()).write();
+    if (STADM.getConfig().output_sdf) {
+      STADC.completeCellArcDelays(STADM.getDatabase().graph());
+      SdfWriter(STADM.getDatabase(), STADM.getConfig()).write();
+    }
 
     STADC.clear();
 
@@ -261,6 +270,7 @@ void STAInterface::runSTA()
     _timing_ready = true;
     _model_ready = true;
   } catch (...) {
+    STADC.clear();
     _timing_ready = false;
     _model_ready = false;
     throw;
@@ -287,7 +297,7 @@ void STAInterface::extractLib()
   STALOG.info(Loc::current(), "Starting...");
 
   try {
-    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0).analyze();
+    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0, STADM.getConfig().thread_number).analyze();
 
     PathChecker check(STADM.getDatabase(), STADC);
     auto timing_model = ModelExtractor(STADM.getDatabase(), check).extract();
@@ -396,15 +406,29 @@ ClockTreeGraphData STAInterface::exportClockTreeGraph()
   return ista::exportClockTreeGraph(STADM.getDatabase());
 }
 
-void STAInterface::readDesign(std::map<std::string, std::any>& config_map)
+void STAInterface::readDesign(std::map<std::string, std::any>& config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> generation)
 {
   Monitor monitor;
   STALOG.info(Loc::current(), "Starting...");
   STADM.readConfig(config_map);
   STADM.getDatabase().sdc().set_sdc_file_path(dmInst->get_config().get_sdc_path());
-  readNetwork(STADM.getDatabase().network());
-  ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).read(STADM.getConfig().min_lib_paths);
-  STADM.buildDesign();
+  auto& database = STADM.getDatabase();
+  ReadLiberty liberty(database.liberty(), database.network());
+  if (scope == InputScope::kPortConstraints && STADM.getConfig().min_lib_paths.empty() && liberty.readMetadataFromIdb(generation)) {
+    readPortNetwork(database.network());
+    STADM.buildDesign(false);
+    STADM.deferSdcNetwork([generation] {
+      auto& database = STADM.getDatabase();
+      readNetwork(database.network());
+      ReadLiberty(database.liberty(), database.network()).read(STADM.getConfig().min_lib_paths, generation);
+      LinkNetwork(database.network(), database.liberty(), false).link();
+    });
+    STALOG.info(Loc::current(), "Prepared iDB port constraint view.", monitor.getStatsInfo());
+    return;
+  }
+  readNetwork(database.network());
+  liberty.read(STADM.getConfig().min_lib_paths, generation);
+  STADM.buildDesign(scope == InputScope::kTiming);
   STALOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 

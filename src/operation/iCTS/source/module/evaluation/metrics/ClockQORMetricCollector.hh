@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "design/ClockDAG.hh"
@@ -84,7 +85,7 @@ struct ClockCellMetricStatus
 auto ClearStatistics(Qor& statistics) -> void;
 auto ClearSummary(QorSummary& summary) -> void;
 auto AppendPathDepthStats(const ClockDAG::PathBufferStats& path_stats, QorSummary& summary) -> void;
-auto ClassifyClockNet(const Clock& clock, const Net* net) -> ClockNetRole;
+auto ClassifyClockNet(const Clock& clock, const Net* net, const std::unordered_set<const Pin*>& clock_loads) -> ClockNetRole;
 auto ClockCellMetricIssueName(ClockCellMetricIssue issue) -> const char*;
 auto AccumulateInstStatistics(Wrapper& wrapper, const Inst& inst, const ClockPropagationArc* propagation_arc, Qor& statistics) -> ClockCellMetricStatus;
 auto MeasureClockNet(const ClockNetMeasurementInput& input) -> std::optional<ClockNetMeasurement>;

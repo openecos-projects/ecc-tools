@@ -1,15 +1,15 @@
 #include "SpefParser.hh"
 
-#include <cstdio>
 #include <memory>
+#include <mutex>
 
+#include "GzipStream.h"
 #include "SpefAnnotationScanner.hh"
 #include "utility/logger/Logger.hpp"
 
 int spef_parse(spef::ParserContext* context);
-void spef_restart(FILE* input_file);
+void spef_bind_input(ecc::BufferedGzipInput* input, spef::ParserContext* context);
 int spef_lex_destroy();
-extern FILE* spef_in;
 
 namespace spef {
 
@@ -19,20 +19,31 @@ Exchange* parseSpefFile(const char* spef_path)
     return nullptr;
   }
 
-  FILE* file = std::fopen(spef_path, "r");
-  if (file == nullptr) {
+  ecc::BufferedGzipInput file(spef_path);
+  if (!file.is_open()) {
     ECCLOG.warn(ecc::Loc::current(), "open spef file failed: ", spef_path);
     return nullptr;
   }
 
   ParserContext context(spef_path);
-  spef_in = file;
-  spef_restart(file);
-  const int parse_status = spef_parse(&context);
-  // Restart alone preserves the previous file's start condition and line number.
-  spef_lex_destroy();
-  std::fclose(file);
-  spef_in = nullptr;
+  int parse_status;
+  {
+    // Flex and Bison use process-global state for this parser.
+    static std::mutex parser_mutex;
+    std::lock_guard lock(parser_mutex);
+    struct LexerCleanup
+    {
+      ~LexerCleanup()
+      {
+        spef_bind_input(nullptr, nullptr);
+        spef_lex_destroy();
+      }
+    } cleanup;
+    spef_bind_input(&file, &context);
+    parse_status = spef_parse(&context);
+  }
+  if (!file.finish() && context.ok())
+    context.setError("Incomplete or corrupt SPEF stream");
 
   if (parse_status != 0 || !context.ok()) {
     ECCLOG.warn(ecc::Loc::current(), "parse spef file failed: ", spef_path, " ", context.errorMessage());
@@ -41,7 +52,8 @@ Exchange* parseSpefFile(const char* spef_path)
 
   context.finishNet();
   auto exchange = std::make_unique<Exchange>(std::move(context.exchange()));
-  augmentAnnotations(*exchange);
+  if (!augmentAnnotations(*exchange))
+    return nullptr;
   return exchange.release();
 }
 

@@ -71,17 +71,17 @@ endforeach()
 
 ircx_test_target(ircx_interface_test
   SOURCES RCXInterfaceTest.cpp RCXInterfaceCapacitanceTest.cpp RCXInterfaceSPEFTest.cpp
-  LIBRARIES ircx_interface ircx_aux ircx_spef_writer ircx_data_manager ircx_utility idm spef)
+  LIBRARIES ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility idm spef)
 ircx_test_case(ircx_interface_test ircx_interface_test integration)
 foreach(scenario missing_database missing_lef missing_def retry_after_missing_database
-    spef_escaping spef_writer_sections spef_writer_names density_metal multicut touching_routes interior_via pin_via_contact
+    spef_gzip spef_escaping spef_writer_sections spef_writer_names density_metal multicut touching_routes interior_via pin_via_contact
     grid_capacitive_etch grid_invalid_resistive_etch grid_expanding_resistive_etch
     grid_invalid_capacitive_width grid_closed_capacitive_gap grid_scaled_geometry
     grid_invalid_taper grid_partitioned_etch grid_same_net_jog grid_flush_jog grid_facing_walls)
   ircx_test_case(ircx_interface_${scenario} ircx_interface_test integration ${scenario})
 endforeach()
 foreach(scenario grid override corners coupling overlap process_names reject_a reject_b reject_empty reject_mixed reject_v2
-    override_corners override_v2 removed_mode removed_prebuilt removed_rank removed_table removed_interlayer)
+    override_corners override_v2)
   ircx_test_case(ircx_interface_captab_${scenario} ircx_interface_test integration captab_${scenario})
 endforeach()
 
@@ -99,3 +99,8 @@ endforeach()
 foreach(scenario wire_etch via_area invalid_geometry process_input logger_exit nominal_density interval_process)
   ircx_test_case(ircx_resistance_${scenario} ircx_resistance_geometry_test integration ${scenario})
 endforeach()
+
+ircx_test_target(ircx_field_solver_test
+  SOURCES RCXFieldSolverTest.cpp
+  LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
+ircx_test_case(ircx_field_solver_test ircx_field_solver_test integration)

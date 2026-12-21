@@ -25,6 +25,7 @@
 namespace python_interface {
 
 void registerFastEgr(pybind11::module_& m);
+void registerExactEgr(pybind11::module_& m);
 bool initRT(const std::optional<std::filesystem::path>& config, std::map<std::string, std::string>& config_dict);
 bool runERT(const std::optional<std::filesystem::path>& config, const pybind11::dict& config_dict);
 bool runRT();

@@ -82,9 +82,9 @@ void ModelExtractor::buildPorts(CharacterizedLibrary& tc_lib)
 void ModelExtractor::buildCharacterizedPort(CharacterizedLibrary& tc_lib, Pin& pin)
 {
   CharacterizedPort tc_port;
-  tc_port.set_port_name(pin.get_pin_name());
+  tc_port.set_port_name(pin.get_pin_name(_database.strings()));
   tc_port.set_direction(pin.get_direction());
-  tc_port.set_is_clock(_model_path_query.isClockPort(pin.get_full_name()));
+  tc_port.set_is_clock(_model_path_query.isClockPort(pin.get_full_name(_database.strings())));
   tc_port.set_capacitance(getPortCapacitance(pin));
   tc_lib.get_port_map()[tc_port.get_port_name()] = tc_port;
 }
@@ -95,37 +95,35 @@ double ModelExtractor::getPortCapacitance(Pin& pin)
     return 0.0;
   }
   Database& database = _database;
-  if (pin.get_net_name().empty() || database.network().nets().count(pin.get_net_name()) == 0) {
+  if (pin.get_net_name(database.strings()).empty() || database.network().nets().count(pin.get_net_name(database.strings())) == 0) {
     return 0.0;
   }
-  Net& net = database.network().nets()[pin.get_net_name()];
+  Net& net = database.network().nets()[pin.get_net_name(database.strings())];
   double port_capacitance = 0.0;
-  for (std::string& load_pin_name : net.get_load_pin_list()) {
+  for (const std::string& load_pin_name : net.get_load_pin_list()) {
     if (database.network().pins().count(load_pin_name) == 0) {
       continue;
     }
     Pin& load_pin = database.network().pins()[load_pin_name];
-    if (load_pin.get_is_port() || database.network().instances().count(load_pin.get_instance_name()) == 0) {
+    if (load_pin.get_is_port() || database.network().instances().count(load_pin.get_instance_name(_database.strings())) == 0) {
       continue;
     }
-    Instance& load_instance = database.network().instances()[load_pin.get_instance_name()];
+    Instance& load_instance = database.network().instances()[load_pin.get_instance_name(_database.strings())];
     if (database.liberty().get_cell_map().count(load_instance.get_cell_name()) == 0) {
       continue;
     }
     LibertyCell& timing_cell = database.liberty().get_cell_map()[load_instance.get_cell_name()];
-    if (timing_cell.get_port_map().count(load_pin.get_pin_name()) == 0) {
+    if (timing_cell.get_port_map().count(load_pin.get_pin_name(_database.strings())) == 0) {
       continue;
     }
-    port_capacitance += timing_cell.get_port_map()[load_pin.get_pin_name()].get_capacitance();
+    port_capacitance += timing_cell.get_port_map()[load_pin.get_pin_name(_database.strings())].get_capacitance();
   }
   if (const auto parasitic_it = database.parasitics().nets().find(net.get_net_name()); parasitic_it != database.parasitics().nets().end()) {
     ParasiticNet& parasitic_net = parasitic_it->second;
     if (parasitic_net.get_lumped_capacitance() > 0.0) {
       port_capacitance += parasitic_net.get_lumped_capacitance();
     } else {
-      for (const auto& [node_name, node] : parasitic_net.get_node_map()) {
-        port_capacitance += node.get_capacitance();
-      }
+      port_capacitance += parasitic_net.totalCapacitance();
     }
   }
   return port_capacitance;
@@ -135,7 +133,7 @@ void ModelExtractor::extractClockArcs(CharacterizedLibrary& tc_lib)
 {
   Database& database = _database;
   for (std::pair<const std::string, TimingClock>& clock_pair : database.sdc().get_clock_map()) {
-    for (std::string& clock_port_name : clock_pair.second.get_source_list()) {
+    for (const std::string& clock_port_name : clock_pair.second.get_source_list()) {
       if (_model_path_query.isClockPort(clock_port_name)) {
         buildClockPathArc(tc_lib, clock_port_name, "min_clock_tree_path");
         buildClockPathArc(tc_lib, clock_port_name, "max_clock_tree_path");
@@ -144,7 +142,7 @@ void ModelExtractor::extractClockArcs(CharacterizedLibrary& tc_lib)
   }
 }
 
-void ModelExtractor::buildClockPathArc(CharacterizedLibrary& tc_lib, std::string& clock_port_name, std::string timing_type)
+void ModelExtractor::buildClockPathArc(CharacterizedLibrary& tc_lib, const std::string& clock_port_name, std::string timing_type)
 {
   CharacterizedTimingArc timing_arc;
   timing_arc.set_sink_port(clock_port_name);

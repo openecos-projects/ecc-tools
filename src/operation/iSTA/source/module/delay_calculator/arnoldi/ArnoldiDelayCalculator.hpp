@@ -17,6 +17,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "ParasiticArnoldiModel.hpp"
@@ -33,27 +34,30 @@ struct ArnoldiDelayResult
   std::vector<double> slews;
   double driver_ramp;
   ParasiticArnoldiPoleResidue waveform;
-  bool resistance_adjusted = false;
 };
 
 class ArnoldiDelayCalculator
 {
  public:
-  std::optional<ArnoldiDelayResult> calculate(TimingArc& timing_arc, TransType output_trans_type, double input_slew, const ParasiticArnoldiModel& arnoldi_model,
-                                              bool adjust_drive_resistance = false) const;
-
-  // Public probe used by ISTA_DRIVE_RES_SERIES: the series source resistance
-  // must be known before the model is built, and it only needs the network
-  // total capacitance. Returns 0 when the arc or capacitance is unusable.
-  double sourceResistance(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double total_capacitance) const;
+  struct Request
+  {
+    const TimingArc* timing_arc;
+    TransType edge;
+    double input_slew;
+    const ParasiticArnoldiModel* model;
+  };
+  // Inputs are frozen for the call. Outputs retain request order; repeated
+  // keys are allowed and occupy independent slots. The caller owns cache
+  // deduplication/publication. Bounded batches never copy the session database.
+  static constexpr std::size_t kMaxBatchSize = 4096;
+  std::vector<std::optional<ArnoldiDelayResult>> calculateBatch(std::span<const Request> requests, int threads) const;
+  std::optional<ArnoldiDelayResult> calculate(TimingArc& timing_arc, TransType output_trans_type, double input_slew,
+                                             const ParasiticArnoldiModel& arnoldi_model, int terminal_threads = 1) const;
 
  private:
-  static double tableResistance(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double total_capacitance, double voltage_log,
-                                double slew_derate, double delay_resistance);
-  static double tableRamp(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double drive_resistance, double capacitance,
-                          double lower_threshold, double upper_threshold, double voltage_log, double slew_derate, double min_slew_factor);
   static double tableDelay(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double output_load);
   static double tableSlew(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double output_load);
+  static double tableSensitivity(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double output_load);
 };
 
 }  // namespace ista

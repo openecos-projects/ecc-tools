@@ -30,16 +30,18 @@ class Config
   /////////////////////////////////////////////
   // **********        STA        ********** //
   std::string temp_directory_path;          // required
-  int32_t thread_number;                    // optional
+  int32_t thread_number = 1;                // optional; also safe for embedded/default sessions
   int32_t path_report_number = 1;           // optional, report_timing -max_paths
   int32_t endpoint_path_report_number = 1;  // optional, report_timing -nworst
   int32_t output_timing_reports = 1;
   int32_t output_timing_features = 1;
+  bool output_sdf = true;
   int32_t timing_path_limit = 20;
+  // Legacy configuration inputs; ordinary RC propagation is used for either value.
   int32_t min_slew_degradation = 0;
   int32_t adjust_driver_resistance = 0;
-  // Keep the existing PT2018-calibrated approximation available explicitly.
-  int32_t small_rc_fanout_reduction = 1;
+  // Total interconnect R*C limit in ps for the capacitive cell model; 0 disables it.
+  double small_net_limit_ps = 2.0;
   int32_t check_constant_capacitance = 0;
   std::string timing_corner;
   std::vector<std::string> min_lib_paths;

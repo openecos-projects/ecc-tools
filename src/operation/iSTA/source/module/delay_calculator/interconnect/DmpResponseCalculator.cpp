@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "DmpResponseCalculator.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
-#include <iomanip>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 
@@ -13,26 +12,38 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
-DriverResponse& DmpResponseCalculator::response(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
+void DmpResponseCalculator::releaseDriver(const std::string& pin)
+{
+  auto driver = _driver_responses.lower_bound(DriverResultKey{pin, {}, {}, {}});
+  while (driver != _driver_responses.end() && std::get<0>(driver->first) == pin)
+    driver = _driver_responses.erase(driver);
+  auto entry = _responses.lower_bound(TimingResultKey{pin, {}, {}, {}, {}});
+  while (entry != _responses.end() && std::get<0>(entry->first) == pin)
+    entry = _responses.erase(entry);
+}
+
+DriverResponse& DmpResponseCalculator::response(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
                                                 double input_slew, double output_load)
 {
-  std::string timing_result_key = timingKey(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
-  if (_responses.count(timing_result_key) == 0) {
-    _responses[timing_result_key] = calculate(output_pin, timing_arc, analysis_type, output_trans_type, input_slew, output_load);
+  const auto timing_result_key = timingKey(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
+  auto found = _responses.find(timing_result_key);
+  if (found == _responses.end()) {
+    ++_solves;
+    found = _responses.emplace(timing_result_key, calculate(output_pin, timing_arc, analysis_type, output_trans_type, input_slew, output_load)).first;
+    auto& result = found->second;
+    if (result.get_is_valid())
+      cacheDriverResponse(output_pin, analysis_type, output_trans_type, result.get_driver_slew(), result);
   }
-  return _responses[timing_result_key];
+  return found->second;
 }
 
-std::string DmpResponseCalculator::timingKey(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
-                                             double input_slew)
+DmpResponseCalculator::TimingResultKey DmpResponseCalculator::timingKey(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type,
+                                                                       TransType output_trans_type, double input_slew)
 {
-  std::stringstream key_stream;
-  key_stream << output_pin << "|" << reinterpret_cast<std::uintptr_t>(&timing_arc) << "|" << static_cast<int32_t>(analysis_type) << "|"
-             << static_cast<int32_t>(output_trans_type) << "|" << std::setprecision(17) << input_slew;
-  return key_stream.str();
+  return {output_pin, reinterpret_cast<std::uintptr_t>(&timing_arc), analysis_type, output_trans_type, std::bit_cast<std::uint64_t>(input_slew)};
 }
 
-DriverResponse DmpResponseCalculator::calculate(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
+DriverResponse DmpResponseCalculator::calculate(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
                                                 double input_slew, double output_load)
 {
   DriverResponse timing_result;
@@ -41,14 +52,14 @@ DriverResponse DmpResponseCalculator::calculate(std::string& output_pin, TimingA
     return timing_result;
   }
   Pin& output_pin_data = database.network().pins()[output_pin];
-  if (output_pin_data.get_net_name().empty() || database.parasitics().nets().count(output_pin_data.get_net_name()) == 0) {
+  if (output_pin_data.get_net_name(database.strings()).empty() || database.parasitics().nets().count(output_pin_data.get_net_name(database.strings())) == 0) {
     return timing_result;
   }
 
-  if (_rc.hasDisabledDriver(output_pin_data.get_net_name(), output_pin))
+  if (_rc.hasDisabledDriver(output_pin_data.get_net_name(database.strings()), output_pin))
     return timing_result;
 
-  ParasiticNet& parasitic_net = database.parasitics().nets()[output_pin_data.get_net_name()];
+  ParasiticNet& parasitic_net = database.parasitics().nets()[output_pin_data.get_net_name(database.strings())];
   if (_rc.hasIncompleteNetwork(parasitic_net, output_pin))
     return timing_result;
   std::string source_node_name = _rc.nodeName(parasitic_net, output_pin);
@@ -106,31 +117,27 @@ DriverResponse DmpResponseCalculator::calculate(std::string& output_pin, TimingA
     timing_result.get_load_slew_map()[load_node_name] = load_slew;
     timing_result.get_load_slew_map()[load_pin_name] = load_slew;
   }
-  cacheDriverResponse(output_pin, analysis_type, output_trans_type, driver_slew, timing_result);
   return timing_result;
 }
 
-void DmpResponseCalculator::cacheDriverResponse(std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew,
+void DmpResponseCalculator::cacheDriverResponse(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew,
                                                 DriverResponse& timing_result)
 {
-  std::string driver_result_key = driverKey(output_pin, analysis_type, output_trans_type, driver_slew);
-  _driver_responses[driver_result_key] = timing_result;
+  const auto driver_result_key = driverKey(output_pin, analysis_type, output_trans_type, driver_slew);
+  _driver_responses[driver_result_key] = &timing_result;
 }
 
-std::string DmpResponseCalculator::driverKey(std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew)
+DmpResponseCalculator::DriverResultKey DmpResponseCalculator::driverKey(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew)
 {
-  std::stringstream key_stream;
-  key_stream << output_pin << "|" << static_cast<int32_t>(analysis_type) << "|" << static_cast<int32_t>(output_trans_type) << "|" << std::setprecision(17)
-             << driver_slew;
-  return key_stream.str();
+  return {output_pin, analysis_type, output_trans_type, std::bit_cast<std::uint64_t>(driver_slew)};
 }
 
 bool DmpResponseCalculator::loadFailed(Arc& arc, AnalysisType analysis, TransType edge, double slew)
 {
   if (!std::isfinite(slew))
     return false;
-  const auto found = _driver_responses.find(driverKey(arc.get_source_pin(), analysis, edge, slew));
-  return found != _driver_responses.end() && found->second.loadFailed(arc.get_sink_pin());
+  const auto found = _driver_responses.find(driverKey(arc.get_source_pin(_database.strings()), analysis, edge, slew));
+  return found != _driver_responses.end() && found->second->loadFailed(arc.get_sink_pin(_database.strings()));
 }
 
 std::optional<double> DmpResponseCalculator::wireDelay(Arc& arc, AnalysisType analysis_type, TransType trans_type, double input_slew)
@@ -138,13 +145,13 @@ std::optional<double> DmpResponseCalculator::wireDelay(Arc& arc, AnalysisType an
   if (!std::isfinite(input_slew)) {
     return std::nullopt;
   }
-  std::string& source_pin = arc.get_source_pin();
-  std::string driver_result_key = driverKey(source_pin, analysis_type, trans_type, input_slew);
+  const std::string& source_pin = arc.get_source_pin(_database.strings());
+  const auto driver_result_key = driverKey(source_pin, analysis_type, trans_type, input_slew);
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
-  DriverResponse& timing_result = _driver_responses[driver_result_key];
-  std::string& sink_pin = arc.get_sink_pin();
+  DriverResponse& timing_result = *_driver_responses[driver_result_key];
+  const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_wire_delay_map().count(sink_pin) == 0) {
     return std::nullopt;
   }
@@ -156,13 +163,13 @@ std::optional<double> DmpResponseCalculator::loadSlew(Arc& arc, AnalysisType ana
   if (!std::isfinite(input_slew)) {
     return std::nullopt;
   }
-  std::string& source_pin = arc.get_source_pin();
-  std::string driver_result_key = driverKey(source_pin, analysis_type, trans_type, input_slew);
+  const std::string& source_pin = arc.get_source_pin(_database.strings());
+  const auto driver_result_key = driverKey(source_pin, analysis_type, trans_type, input_slew);
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
-  DriverResponse& timing_result = _driver_responses[driver_result_key];
-  std::string& sink_pin = arc.get_sink_pin();
+  DriverResponse& timing_result = *_driver_responses[driver_result_key];
+  const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_load_slew_map().count(sink_pin) == 0) {
     return std::nullopt;
   }

@@ -15,16 +15,15 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 
-#include "utility/logger/Logger.hpp"
 #include "gds_write.h"
-
-#include <gdstk/gdstk.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <gdstk/gdstk.hpp>
 
 #include "../../../data/design/IdbDesign.h"
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 namespace {
@@ -393,8 +392,7 @@ void Def2GdsWrite::packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_sh
   // pin/obstruction geometry is emitted for routing layers, while cut-layer
   // rectangles embedded in LEFPIN/LEFOBS are intentionally filtered out.
   // Otherwise standard-cell LEF cuts are mistaken for routed VIA shapes.
-  if (layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_cut()
-      && (purpose == "LEFPIN" || purpose == "LEFOBS")) {
+  if (layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_cut() && (purpose == "LEFPIN" || purpose == "LEFOBS")) {
     return;
   }
 
@@ -420,7 +418,8 @@ void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* laye
 
   IdbLayout* layout = _def_service->get_layout();
   auto layer_list = layout == nullptr ? nullptr : layout->get_layers();
-  int32_t order = layer == nullptr && layer_list != nullptr ? layer_list->get_bottom_routing_layer()->get_order() : (layer == nullptr ? 0 : layer->get_order());
+  int32_t order = layer == nullptr && layer_list != nullptr ? layer_list->get_bottom_routing_layer()->get_order()
+                                                            : (layer == nullptr ? 0 : layer->get_order());
   packRect(gds_cell, rect, order);
 }
 
@@ -433,7 +432,8 @@ void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, i
 {
   IdbLayout* layout = _def_service->get_layout();
   auto layer_list = layout == nullptr ? nullptr : layout->get_layers();
-  int32_t order = layer == nullptr && layer_list != nullptr ? layer_list->get_bottom_routing_layer()->get_order() : (layer == nullptr ? 0 : layer->get_order());
+  int32_t order = layer == nullptr && layer_list != nullptr ? layer_list->get_bottom_routing_layer()->get_order()
+                                                            : (layer == nullptr ? 0 : layer->get_order());
   packRect(gds_cell, ll_x, ll_y, ur_x, ur_y, order, 0);
 }
 
@@ -458,8 +458,7 @@ void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, i
 
   auto* polygon = (gdstk::Polygon*) gdstk::allocate_clear(sizeof(gdstk::Polygon));
   *polygon = gdstk::rectangle(gdstk::Vec2{transDB2Unit(x0), transDB2Unit(y0)}, gdstk::Vec2{transDB2Unit(x1), transDB2Unit(y1)},
-                              gdstk::make_tag(static_cast<uint32_t>(std::max(layer_id, 0)),
-                                               static_cast<uint32_t>(std::max(datatype, 0))));
+                              gdstk::make_tag(static_cast<uint32_t>(std::max(layer_id, 0)), static_cast<uint32_t>(std::max(datatype, 0))));
   gds_cell->polygon_array.append(polygon);
 }
 
@@ -497,8 +496,8 @@ gdstk::Cell* Def2GdsWrite::getGeneratedViaCutCell(IdbViaMasterGenerate* master_g
     return nullptr;
   }
   string name = "VIA_CUT_" + master_generate->get_rule_name() + "_" + std::to_string(master_generate->get_cut_size_x()) + "x"
-                + std::to_string(master_generate->get_cut_size_y()) + "_L"
-                + std::to_string(cut_layer_id) + "_T" + std::to_string(cut_datatype);
+                + std::to_string(master_generate->get_cut_size_y()) + "_L" + std::to_string(cut_layer_id) + "_T"
+                + std::to_string(cut_datatype);
   auto it = _generated_via_cut_cells.find(name);
   if (it != _generated_via_cut_cells.end()) {
     return it->second;
@@ -779,7 +778,7 @@ int32_t Def2GdsWrite::write_specialnet_wire(gdstk::Cell* gds_cell, IdbSpecialWir
     return kDbFail;
   }
 
-  for (IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+  for (IdbSpecialWireSegment* segment : wire->segments()) {
     write_specialnet_wire_segment(gds_cell, segment);
   }
 
@@ -841,7 +840,7 @@ int32_t Def2GdsWrite::write_net()
     auto* cell = createCell(net->get_net_name());
     addReferenceDefault(cell);
 
-    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+    for (auto* wire : net->special_wires()) {
       write_specialnet_wire(cell, wire);
     }
     if (net->get_wire_list() != nullptr && net->get_wire_list()->get_num() > 0) {

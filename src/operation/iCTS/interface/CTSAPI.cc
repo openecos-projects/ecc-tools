@@ -171,22 +171,32 @@ auto CTSAPI::runCTS() -> CTSStatus
           "optimization_complete", "run CTS", nlohmann::json::object(), "patch", "analysis_state",
           {{"accepted_sizing_edits", optimization.accepted_sizing_edit_count.value_or(0U)}, {"accepted_physical_edits", optimization.accepted_edit_count}});
     });
+    Monitor instantiation_monitor;
     const auto instantiation = Instantiation::run();
+    CTSLOG.info(Loc::current(), "CTS instantiation: wall_s=", instantiation_monitor.getElapsedSeconds(), ", cpu_s=", instantiation_monitor.getCPUSeconds());
     if (!instantiation.success) {
       CTSLOG.warn(Loc::current(), "CTS flow failed during instantiation: ", instantiation.failure_reason, monitor.getStatsInfo());
       return api.setLastStatus(
           CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS instantiation failed: " + instantiation.failure_reason, .diagnostics = {}});
     }
+    Monitor evaluation_monitor;
     const auto evaluation = Evaluation::run();
+    CTSLOG.info(Loc::current(), "CTS evaluation: wall_s=", evaluation_monitor.getElapsedSeconds(), ", cpu_s=", evaluation_monitor.getCPUSeconds());
     if (!evaluation.summary.evaluation_ready) {
       CTSLOG.warn(Loc::current(), "CTS flow failed during evaluation", monitor.getStatsInfo());
       return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS evaluation failed.", .diagnostics = {}});
     }
 
     const auto& qor = CTSDM.getEvaluationState().summary;
+    const auto committed_drv = optimization.committed_electrical_violations.value_or(optimization.electrical_violations);
     LogTableRows key_results{{"Final Clock Buffers", ToLogTableCell(qor.final_clock_buffer_count)},
                              {"Final Buffer Area (um^2)", qor.final_buffer_area_um2.has_value() ? ToLogTableCell(*qor.final_buffer_area_um2) : "unavailable"},
                              {"Accepted Physical Edits", ToLogTableCell(optimization.accepted_edit_count)},
+                             {"Committed Clock Electrical Legal", committed_drv.total() == 0U ? "yes" : "no"},
+                             {"Committed Clock Cap DRVs", ToLogTableCell(committed_drv.cap)},
+                             {"Committed Clock Slew DRVs", ToLogTableCell(committed_drv.slew)},
+                             {"Committed Clock Fanout DRVs", ToLogTableCell(committed_drv.fanout)},
+                             {"Materialized Full-track DRVs", ToLogTableCell(optimization.electrical_violations.full_track)},
                              {"Maximum Clock Net Wirelength (um)", ToLogTableCell(qor.max_clock_net_wirelength_um)},
                              {"Total Clock Network Wirelength (um)", ToLogTableCell(qor.total_clock_network_wirelength_um)},
                              {"Path Buffer Minimum", ToLogTableCell(qor.clock_path_min_buffer)},

@@ -24,9 +24,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Point.hh"
@@ -123,14 +126,32 @@ class LocalLegalization
     int64_t total_displacement = 0;
   };
 
-  // Provisional CTS anchors on compatible rows/sites, avoiding hard obstacles.
-  // Ordinary placed core cells are occupancy facts, not fixed reservations;
-  // final overlap removal belongs to the external legalizer. Failed planning
-  // publishes no partial anchors. Declared blockage semantics are retained.
+  // The immutable row preparation represents the input placement. A trial
+  // can read these committed clock sites but publishes nothing until accept.
+  class OccupiedRows
+  {
+   public:
+    void insert(std::size_t id, const CellPlacement& pose);
+    void erase(std::size_t id, const CellPlacement& pose);
+    [[nodiscard]] auto overlaps(const CellPlacement& pose, std::span<const std::size_t> moving = {}) const -> std::size_t;
+    [[nodiscard]] auto plan(CellProblem problem, std::span<const std::size_t> moving = {}) const -> CellOutput;
+
+   private:
+    template <class Visitor>
+    void visit(const CellPlacement& pose, std::int64_t halo, std::span<const std::size_t> moving, const Visitor& visitor) const;
+    using Key = std::pair<int, std::size_t>;
+    std::map<int, std::map<Key, RectType>> _sites;
+    int _width = 0;
+    int _height = 0;
+  };
+
   static auto prepareCellEnvironment(const CellPlacementEnvironment& environment) -> std::shared_ptr<const PreparedCellEnvironment>;
+  // Overlay a successful batch on the immutable row index. Sibling trials
+  // can keep using the original preparation without any rollback.
+  static auto reserveCellPlacements(std::shared_ptr<const PreparedCellEnvironment> prepared, std::span<const CellPlacement> cells)
+      -> std::shared_ptr<const PreparedCellEnvironment>;
   static auto planCellAnchors(const CellProblem& problem) -> CellOutput;
-  // Check provisional footprints as one batch without reserving them against
-  // each other. External legalization owns temporary clock-cell overlaps.
+  // Check individual pin geometry. Use planCellAnchors for simultaneous placement.
   static auto checkCellAnchors(const CellProblem& problem) -> CellOutput;
   struct RowReflowCell
   {
@@ -159,10 +180,15 @@ class LocalLegalization
     int64_t total_displacement = 0;
   };
 
-  // Fixed insertion in one contiguous-site row. Initial cells must be legal;
-  // preserve their order, orientation and row, and minimize original-cell L1
-  // displacement. This is not a multi-row/global placer or an edit authority.
-  static auto reflowRow(const RowReflowProblem& problem) -> RowReflowOutput;
+  // In either mode preserve order, orientation and row. Nearest insertion
+  // first minimizes anchor distance with a per-cell limit of one inserted
+  // width. For any fixed origin minimize the total input-cell displacement.
+  enum class RowInsertion
+  {
+    kFixed,
+    kNearestBounded
+  };
+  static auto reflowRow(const RowReflowProblem& problem, RowInsertion mode = RowInsertion::kFixed) -> RowReflowOutput;
   LocalLegalization() = delete;
   ~LocalLegalization() = default;
 

@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <unistd.h>
 
@@ -72,7 +73,7 @@ void checkViolationReports()
     auto& connected = db.network().instances()["connected" + std::to_string(i)];
     connected.set_cell_name("UNKNOWN");
     connected.get_pin_name_list().push_back("connected" + std::to_string(i) + "/A");
-    db.network().pins()[connected.get_pin_name_list().front()].set_net_name("n");
+    db.network().pins()[connected.get_pin_name_list().front()].set_net_name(db.strings(), "n");
     db.network().instances()["empty" + std::to_string(i)].set_cell_name("UNKNOWN");
   }
   require(QorSummaryBuilder(db).getQorLeafCellK() == 1, "QoR must exclude empty unresolved instances and retain connected black boxes");
@@ -119,9 +120,9 @@ void checkInoutCapacitance()
   db.network().setName("pad_cap");
   auto addPin = [&](const std::string& name, const std::string& instance, const std::string& port, PinDirection direction) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(port);
-    pin.set_instance_name(instance);
+    pin.set_full_name(db.strings(), name);
+    pin.set_pin_name(db.strings(), port);
+    pin.set_instance_name(db.strings(), instance);
     pin.set_is_port(instance.empty());
     pin.set_direction(direction);
     if (!instance.empty())
@@ -132,7 +133,7 @@ void checkInoutCapacitance()
     net.set_net_name(name);
     net.set_pin_name_list(pins);
     for (const auto& pin : pins)
-      db.network().pins().at(pin).set_net_name(name);
+      db.network().pins().at(pin).set_net_name(db.strings(), name);
   };
   for (const auto& instance : {"buf", "pad"}) {
     db.network().instances()[instance].set_instance_name(instance);
@@ -164,20 +165,20 @@ void checkInoutCapacitance()
   // Distributed wire capacitance must be retained in the receiver's report too.
   auto& parasitic = db.parasitics().nets()["pad_net"];
   parasitic.set_net_name("pad_net");
-  parasitic.get_node_map()["buf:Y"].set_capacitance(.03);
-  parasitic.get_node_map()["pad:PAD"].set_capacitance(.04);
+  ista::fixtureNodes(parasitic)["buf:Y"].set_capacitance(.03);
+  ista::fixtureNodes(parasitic)["pad:PAD"].set_capacitance(.04);
   ParasiticResistor resistor;
   resistor.set_source_node("buf:Y");
   resistor.set_sink_node("pad:PAD");
   resistor.set_resistance(10.);
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
   DelayCalculator delay(db, config);
   auto checkMode = [&](int enable) {
     db.sdc().get_case_analysis_map().erase("enable");
     if (enable >= 0)
       db.sdc().get_case_analysis_map()["enable"] = enable ? TimingCaseValue::kOne : TimingCaseValue::kZero;
     delay.clear();
-    db.graph() = Graph{};
+    db.graph() = Graph(db.network().stringStorage());
     GraphBuilder(db).build();
     delay.initialize(db.graph());
     const auto checks = ElectricalChecker(db, delay).check();
@@ -193,7 +194,7 @@ void checkInoutCapacitance()
     checkMode(enable);
   db.sdc().get_case_analysis_map()["src"] = TimingCaseValue::kZero;
   delay.clear();
-  db.graph() = Graph{};
+  db.graph() = Graph(db.network().stringStorage());
   GraphBuilder(db).build();
   delay.initialize(db.graph());
   require(ElectricalChecker(db, delay).check().empty(), "constant driver created inout cap checks");
@@ -206,7 +207,7 @@ void checkInoutCapacitance()
   // Without a three_state expression the output is unconditionally enabled.
   contact.set_three_state_expression(LogicExpression{});
   delay.clear();
-  db.graph() = Graph{};
+  db.graph() = Graph(db.network().stringStorage());
   GraphBuilder(db).build();
   delay.initialize(db.graph());
   const auto always = ElectricalChecker(db, delay).check();
@@ -233,17 +234,17 @@ void checkInoutCapacitance()
   second.set_three_state_expression(reader.readLogicExpression("E"));
   db.liberty().get_cell_map()["strong"].get_port_map()["E"].set_is_input(true);
   addPin("second:E", "second", "E", PinDirection::kInput);
-  db.network().pins().at("second:E").set_net_name("control");
+  db.network().pins().at("second:E").set_net_name(db.strings(), "control");
   db.network().nets().at("control").get_pin_name_list().push_back("second:E");
   addPin("second:Y", "second", "Y", PinDirection::kInout);
-  db.network().pins().at("second:Y").set_net_name("pad_net");
+  db.network().pins().at("second:Y").set_net_name(db.strings(), "pad_net");
   db.network().nets().at("pad_net").get_pin_name_list().push_back("second:Y");
-  parasitic.get_node_map()["second:Y"].set_capacitance(0.);
+  ista::fixtureNodes(parasitic)["second:Y"].set_capacitance(0.);
   resistor.set_source_node("buf:Y");
   resistor.set_sink_node("second:Y");
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
   delay.clear();
-  db.graph() = Graph{};
+  db.graph() = Graph(db.network().stringStorage());
   GraphBuilder(db).build();
   delay.initialize(db.graph());
   const auto multi = ElectricalChecker(db, delay).check();
@@ -287,11 +288,11 @@ int main(int argc, char** argv)
   db.network().setName("test");
   for (const auto* name : {"in", "out"}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(name);
+    pin.set_full_name(db.strings(), name);
+    pin.set_pin_name(db.strings(), name);
     pin.set_is_port(true);
     pin.set_direction(std::string(name) == "in" ? PinDirection::kInput : PinDirection::kOutput);
-    pin.set_net_name("wire");
+    pin.set_net_name(db.strings(), "wire");
   }
   auto& net = db.network().nets()["wire"];
   net.set_net_name("wire");
@@ -329,7 +330,7 @@ int main(int argc, char** argv)
   TimingAnalyzer(db, delay).analyze();
   db.sdc().electricalLimits() = ElectricalLimits{};
   auto& input = db.graph().driverPoint("in");
-  input.get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["core"].set_clock_name("core");
+  input.get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["core"].set_clock_name(db.strings(), "core");
   input.get_clock_state("core").waveforms[TransType::kRise].physical_slew_map[AnalysisType::kMax][TransType::kRise] = .15;
   input.get_clock_state("core").summarize();
   db.sdc().electricalLimits().set({ElectricalRule::kTransition, LimitObject::kClock, "core", true, TransType::kRise, .1});
@@ -349,9 +350,9 @@ int main(int argc, char** argv)
   auto& instance = db.network().instances()["u"];
   instance.set_cell_name("BUF");
   auto& pin = db.network().pins()["u:A"];
-  pin.set_full_name("u:A");
-  pin.set_pin_name("A");
-  pin.set_instance_name("u");
+  pin.set_full_name(db.strings(), "u:A");
+  pin.set_pin_name(db.strings(), "A");
+  pin.set_instance_name(db.strings(), "u");
   auto& cell = db.liberty().get_cell_map()["BUF"];
   cell.set_library_name("lib");
   cell.set_slew_lower_threshold_pct_rise(.1);
@@ -359,7 +360,7 @@ int main(int argc, char** argv)
   auto& point = db.graph().points()["u:A"];
   point.get_data_slew_map()[AnalysisType::kMax][TransType::kRise] = .3;
   auto& vertex = db.graph().vertices().emplace_back();
-  vertex.set_pin_name("u:A");
+  vertex.set_pin_name(db.strings(), "u:A");
   vertex.set_timing_point(&point);
   db.sdc().electricalLimits().set({ElectricalRule::kTransition, LimitObject::kPin, "u:A", false, TransType::kNone, .2});
   checks = ElectricalChecker(db, delay).check();

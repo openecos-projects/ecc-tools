@@ -58,7 +58,7 @@ void PowerReporter::report()
   PWLOG.info(Loc::current(), "Starting...");
 
   outputPowerReport();
-  outputInstancePower();
+  outputPeakStatistics();
   if (!PWDM.getConfig().replay_geometry_directory.empty()) {
     try {
       outputInstancePowerGeometry();
@@ -165,7 +165,7 @@ void PowerReporter::reportPeakPowerWaveform(const std::string& file_path)
 
   const PeakPowerSummary& peak_power_summary = PWDM.getDatabase().get_peak_power_summary();
   if (!peak_power_summary.get_is_enabled() || peak_power_summary.get_window_list().empty()) {
-    PWLOG.error(Loc::current(), "No peak power waveform data found, run_pw -peak first!");
+    PWLOG.error(Loc::current(), "No peak power waveform data found, run_pw -mode windowed first!");
     return;
   }
 

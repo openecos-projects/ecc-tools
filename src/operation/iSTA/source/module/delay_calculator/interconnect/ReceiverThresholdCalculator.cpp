@@ -33,13 +33,13 @@ double railRatio(double source, double load)
 }
 }  // namespace
 
-double ReceiverThresholdCalculator::voltageRatio(const TimingArc& source, std::string& load)
+double ReceiverThresholdCalculator::voltageRatio(const TimingArc& source, const std::string& load)
 {
   const auto* cell = getThresholdTimingCell(load);
   return cell ? railRatio(source.get_nom_voltage(), cell->get_nom_voltage()) : 1.;
 }
 
-LibertyCell* ReceiverThresholdCalculator::sourceCell(std::string& source, AnalysisType analysis, TransType edge)
+LibertyCell* ReceiverThresholdCalculator::sourceCell(const std::string& source, AnalysisType analysis, TransType edge)
 {
   auto* from = getThresholdTimingCell(source);
   if (!from) {
@@ -56,7 +56,7 @@ LibertyCell* ReceiverThresholdCalculator::sourceCell(std::string& source, Analys
   return from;
 }
 
-void ReceiverThresholdCalculator::adjustSignalLevel(std::string& source, std::string& load, AnalysisType analysis, TransType edge, double& delay, double& slew)
+void ReceiverThresholdCalculator::adjustSignalLevel(const std::string& source, const std::string& load, AnalysisType analysis, TransType edge, double& delay, double& slew)
 {
   auto* from = sourceCell(source, analysis, edge);
   auto* to = getThresholdTimingCell(load);
@@ -87,7 +87,7 @@ void ReceiverThresholdCalculator::adjustSignalLevel(std::string& source, std::st
   slew *= ratio * source_derate / load_derate * load_window / source_window;
 }
 
-bool ReceiverThresholdCalculator::compatible(TimingArc& timing_arc, std::string& load_pin, TransType trans_type)
+bool ReceiverThresholdCalculator::compatible(TimingArc& timing_arc, const std::string& load_pin, TransType trans_type)
 {
   // Equal voltage windows describe the same physical transition. Different
   // slew derates only change its reported scale, which adjust() converts.
@@ -108,7 +108,7 @@ bool ReceiverThresholdCalculator::compatible(TimingArc& timing_arc, std::string&
          && std::isfinite(load_timing_cell->get_slew_derate_from_library());
 }
 
-void ReceiverThresholdCalculator::adjust(TimingArc& timing_arc, std::string& load_pin, TransType trans_type, double& wire_delay, double& load_slew)
+void ReceiverThresholdCalculator::adjust(TimingArc& timing_arc, const std::string& load_pin, TransType trans_type, double& wire_delay, double& load_slew)
 {
   LibertyCell* load_timing_cell = getThresholdTimingCell(load_pin);
   if (load_timing_cell == nullptr || load_timing_cell->get_library_name() == timing_arc.get_library_name()) {
@@ -149,17 +149,17 @@ void ReceiverThresholdCalculator::adjust(TimingArc& timing_arc, std::string& loa
   load_slew = load_slew * ((load_slew_delta / load_slew_derate) / (driver_slew_delta / driver_slew_derate));
 }
 
-LibertyCell* ReceiverThresholdCalculator::getThresholdTimingCell(std::string& pin_name)
+LibertyCell* ReceiverThresholdCalculator::getThresholdTimingCell(const std::string& pin_name)
 {
   Database& database = _database;
   if (database.network().pins().count(pin_name) == 0) {
     return nullptr;
   }
   Pin& pin = database.network().pins()[pin_name];
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return nullptr;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   if (database.liberty().get_cell_map().count(instance.get_cell_name()) == 0) {
     return nullptr;
   }

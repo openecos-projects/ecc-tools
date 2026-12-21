@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -105,7 +106,7 @@ void DataManager::reset()
 void DataManager::resetData()
 {
   std::lock_guard<std::mutex> liberty_load_lock(_liberty_load_mutex);
-  if(_idb_verilog_service != nullptr){
+  if (_idb_verilog_service != nullptr) {
     delete _idb_verilog_service;
     _idb_verilog_service = nullptr;
   }
@@ -166,15 +167,22 @@ bool DataManager::readLef(vector<string> lef_paths, bool b_techlef)
   return true;
 }
 
-void DataManager::write_placement_back(const float* x, const float* y, int len)
+void DataManager::write_placement_back(const double* x, const double* y, std::size_t len)
 {
-  // std::vector<ContestParser::Instance*> inst_list;
-  int i = 0;
+  std::size_t i = 0;
   ECCLOG.info(ecc::Loc::current(), "write_placement_back start. Db address is ", this);
   ECCLOG.info(ecc::Loc::current(), "write_placement_back start. idb_design address is ", this->get_idb_design());
-  if (x == nullptr || y == nullptr || len <= 0) {
+  if (x == nullptr || y == nullptr || len == 0) {
     ECCLOG.info(ecc::Loc::current(), "WriteBack placement finished!!");
     return;
+  }
+  // Validate both axes before changing any instances. The comparisons also reject NaN.
+  const auto in_range
+      = [](double value) { return value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max(); };
+  for (std::size_t j = 0; j < len; ++j) {
+    if (!in_range(x[j]) || !in_range(y[j])) {
+      throw std::invalid_argument("Placement coordinates must be finite and within the int32 DBU range");
+    }
   }
   auto const& row_list = this->get_idb_layout()->get_rows()->get_row_list();
   std::vector<std::pair<int32_t, IdbRow*>> sorted_rows;
@@ -189,8 +197,7 @@ void DataManager::write_placement_back(const float* x, const float* y, int len)
     }
     sorted_rows.emplace_back(row_y, row);
   }
-  std::stable_sort(sorted_rows.begin(), sorted_rows.end(),
-                   [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
+  std::stable_sort(sorted_rows.begin(), sorted_rows.end(), [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
   for (auto name : this->get_idb_design()->m_instID2Name) {
     // std::string name;
     if (i >= len) {
@@ -202,9 +209,8 @@ void DataManager::write_placement_back(const float* x, const float* y, int len)
       i++;
       continue;
     }
-    // int node_id = m_mNodeName2Index.find(name)->second;
-    float xx = x[i];
-    float yy = y[i];
+    const auto xx = static_cast<int32_t>(x[i]);
+    const auto yy = static_cast<int32_t>(y[i]);
     auto orient = IdbOrient::kN_R0;
     auto* cell_master = inst->get_cell_master();
     if (cell_master == nullptr) {
@@ -216,8 +222,7 @@ void DataManager::write_placement_back(const float* x, const float* y, int len)
         i++;
         continue;
       }
-      auto target_y = static_cast<int32_t>(yy);
-      auto it = std::lower_bound(sorted_rows.begin(), sorted_rows.end(), target_y,
+      auto it = std::lower_bound(sorted_rows.begin(), sorted_rows.end(), yy,
                                  [](auto const& entry, int32_t y_val) { return entry.first < y_val; });
       IdbRow* matched_row = (it != sorted_rows.end()) ? it->second : last_row;
       if (matched_row == nullptr) {
@@ -228,7 +233,7 @@ void DataManager::write_placement_back(const float* x, const float* y, int len)
     } else {
       orient = inst->get_orient();
     }
-    commitPlacement(inst, static_cast<int32_t>(xx), static_cast<int32_t>(yy), orient);
+    commitPlacement(inst, xx, yy, orient);
     i++;
     // flag = true;
   }
@@ -320,11 +325,7 @@ bool DataManager::addVerilog(string path, string top_module)
 
 bool DataManager::readLib(vector<string> lib_paths)
 {
-  if (!initLib(lib_paths)) {
-    return false;
-  }
-
-  return true;
+  return loadLibertyImpl(lib_paths, {}, true) != nullptr;
 }
 
 bool DataManager::readSpef(string spef_path)

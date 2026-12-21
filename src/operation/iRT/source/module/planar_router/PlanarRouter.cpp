@@ -977,6 +977,7 @@ void PlanarRouter::updateSummary()
   int32_t micron_dbu = RTDM.getDatabase().get_micron_dbu();
   const PRGridGraph& grid_graph = _grid_graph;
   Summary& summary = RTDM.getDatabase().get_summary();
+  summary.pr_measured = true;
 
   double& total_demand = summary.pr_summary.total_demand;
   double& total_overflow = summary.pr_summary.total_overflow;

@@ -17,6 +17,7 @@ target_link_libraries(
   icts_source_data_manager_adapter_fast_sta_state
   icts_source_module_routing_route_geometry
   PRIVATE
+  icts_source_data_manager_adapter_fast_sta_parasitics
   icts_source_data_manager_adapter_fast_sta_timing
   icts_source_module_routing_flute
 )

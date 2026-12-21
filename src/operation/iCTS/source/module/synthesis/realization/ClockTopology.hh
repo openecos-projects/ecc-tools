@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "synthesis/model/ClockBuildResult.hh"
@@ -64,9 +65,11 @@ struct ClockTopologyInput
   SynthesisTraceSummary* summary = nullptr;
   SynthesisStatus* synthesis_status = nullptr;
   std::size_t valid_sinks = 0U;
-  std::vector<std::vector<Pin*>> net_sink_groups;
+  std::span<const std::vector<Pin*>> net_sink_groups;
   const Clock* timing_owner = nullptr;
   std::function<ClockBuildResult(const ClockBuildRequest&)> build_shared_net;
+  std::vector<ClockBuildRequest>* deferred_requests = nullptr;
+  std::vector<ClockBuildResult>* deferred_builds = nullptr;
 };
 
 }  // namespace icts

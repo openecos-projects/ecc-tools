@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "check/ClockCheck.hpp"
@@ -16,11 +18,16 @@
 #include "sdc/Sdc.hpp"
 
 namespace ista {
-// Session-owned domain composition. Domains own their containers and do not
-// borrow the containing Database. Graph repairs its vertex references on copy.
+// Session-owned domain composition. Network and Graph retain shared ownership
+// of append-only name storage; copies never borrow the containing Database.
+// Graph repairs its vertex references on copy.
 class Database
 {
  public:
+  Database() : Database(std::make_shared<StringTable>()) {}
+  explicit Database(std::shared_ptr<StringTable> strings) : _network(std::move(strings)), _graph(_network.stringStorage()) {}
+  StringTable& strings() { return _network.strings(); }
+  const StringTable& strings() const { return _network.strings(); }
   Network& network() { return _network; }
   const Network& network() const { return _network; }
   Graph& graph() { return _graph; }

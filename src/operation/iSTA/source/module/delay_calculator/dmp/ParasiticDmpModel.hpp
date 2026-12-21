@@ -26,6 +26,10 @@ class ParasiticDmpLoadModel
 {
  public:
   ParasiticDmpLoadModel() = default;
+  ParasiticDmpLoadModel(const ParasiticDmpLoadModel&) = default;
+  ParasiticDmpLoadModel& operator=(const ParasiticDmpLoadModel&) = default;
+  ParasiticDmpLoadModel(ParasiticDmpLoadModel&&) noexcept = default;
+  ParasiticDmpLoadModel& operator=(ParasiticDmpLoadModel&&) noexcept = default;
   ~ParasiticDmpLoadModel() = default;
   // getter
   bool get_is_valid() const { return _is_valid; }
@@ -49,6 +53,10 @@ class ParasiticDmpModel
 {
  public:
   ParasiticDmpModel() = default;
+  ParasiticDmpModel(const ParasiticDmpModel&) = default;
+  ParasiticDmpModel& operator=(const ParasiticDmpModel&) = default;
+  ParasiticDmpModel(ParasiticDmpModel&&) noexcept = default;
+  ParasiticDmpModel& operator=(ParasiticDmpModel&&) noexcept = default;
   ~ParasiticDmpModel() = default;
   // getter
   bool get_is_valid() const { return _is_valid; }

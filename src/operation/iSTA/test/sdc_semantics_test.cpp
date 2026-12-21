@@ -185,6 +185,10 @@ int main(int argc, char** argv)
         R"TCL(set_input_transition .05 [get_ports in])TCL",
         R"TCL(set_driving_cell -lib_cell COMB -pin Y [get_ports in])TCL",
         R"TCL(set_load .2 [get_ports out])TCL",
+        R"TCL(set_max_area -0.0)TCL",
+        R"TCL(set_max_area 0)TCL",
+        R"TCL(remove_max_area)TCL",
+        R"TCL(set_max_area 250.5)TCL",
         R"TCL(set_max_fanout 10 [current_design])TCL",
         R"TCL(set_max_transition .5 [current_design])TCL",
         R"TCL(set_max_capacitance .1 [current_design])TCL",
@@ -208,6 +212,13 @@ int main(int argc, char** argv)
     eval("get_ports -quiet no_such_port");
     require(std::string(Tcl_GetStringResult(interp.getInterp())).empty(), "empty query collection changed to status one");
     const auto period = sdc.get_clock_map().at("M").get_period();
+    require(sdc.get_max_area() == 250.5, "set_max_area value was not recorded");
+    require(interp.evalString("set_max_area -1") == TCL_ERROR, "negative max_area silently succeeded");
+    require(interp.evalString("set_max_area") == TCL_ERROR, "missing max_area argument silently succeeded");
+    require(interp.evalString("set_max_area 10 extra") == TCL_ERROR, "extra max_area argument silently succeeded");
+    require(sdc.get_max_area() == 250.5, "failed set_max_area changed the old max_area");
+    eval("remove_max_area");
+    require(!sdc.get_max_area().has_value(), "remove_max_area did not clear max_area");
     require(interp.evalString("create_clock -name M -period -1 [get_ports in]") == TCL_ERROR, "invalid period silently succeeded");
     require(sdc.get_clock_map().at("M").get_period() == period, "failed command changed the old clock");
   } else if (mode == "empty_collection") {

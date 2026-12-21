@@ -1,73 +1,87 @@
-// ***************************************************************************************
-// Copyright (c) 2023-2025 Peng Cheng Laboratory
-// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
-//
-// iEDA is licensed under Mulan PSL v2.
-// You can use this software according to the terms and conditions of the Mulan PSL v2.
-// You may obtain a copy of Mulan PSL v2 at:
-// http://license.coscl.org.cn/MulanPSL2
-//
-// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-// MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
-// See the Mulan PSL v2 for more details.
-// ***************************************************************************************
-#include "py_iemir.h"
+// SPDX-License-Identifier: MulanPSL-2.0
+#include "py_register_iemir.h"
 
-#include <any>
+#include <pybind11/stl.h>
+#include <pybind11/stl/filesystem.h>
+
+#include <filesystem>
 #include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
-#include "py_path_utils.h"
-#include "EMIRInterface.hpp"
+#include "EMIRConfig.hpp"
+#include "EMIRSession.hpp"
 
 namespace python_interface {
+namespace {
 
-bool init_emir(const std::optional<std::filesystem::path>& temp_directory_path,
-               const std::optional<std::filesystem::path>& instance_power_file_path, const int& thread_number,
-               const std::optional<std::filesystem::path>& technology_file_path, const std::optional<std::filesystem::path>& ploc_file_path,
-               const std::vector<std::filesystem::path>& pad_files, bool add_ploc_from_top_def,
-               const std::map<std::string, std::string>& supply_ground_pins, bool allow_unmapped_pg_pins)
+std::unique_ptr<iemir::Session> g_session;
+
+bool init_emir(const std::filesystem::path& power, const std::optional<std::filesystem::path>& temp_directory_path,
+               int thread_number, const std::optional<std::filesystem::path>& technology_file_path,
+               const std::vector<std::filesystem::path>& ploc_files,
+               const std::map<std::string, std::string>& supply_ground_pins, bool allow_unmapped_pg_pins,
+               double temperature_c, double em_violation_threshold_percent, const std::string& ir_solver,
+               double ir_solver_tolerance, int ir_solver_max_iterations)
 {
-  const std::string temp_directory_path_ = path_or_empty(temp_directory_path);
-  const std::string instance_power_file_path_ = path_or_empty(instance_power_file_path);
-  const std::string technology_file_path_ = path_or_empty(technology_file_path);
-  const std::string ploc_file_path_ = path_or_empty(ploc_file_path);
-  std::vector<std::string> pad_files_;
-  pad_files_.reserve(pad_files.size());
-  for (const auto& pad_file : pad_files) {
-    pad_files_.push_back(pad_file.string());
+  iemir::Config config;
+  config.power = power;
+  if (temp_directory_path && !temp_directory_path->empty()) {
+    config.output_directory = *temp_directory_path;
   }
+  if (technology_file_path) {
+    config.technology_file = *technology_file_path;
+  }
+  config.ploc_files = ploc_files;
+  config.supply_ground_pins = supply_ground_pins;
+  config.allow_unmapped_pg_pins = allow_unmapped_pg_pins;
+  config.temperature_c = temperature_c;
+  config.em_violation_threshold_percent = em_violation_threshold_percent;
+  config.thread_number = thread_number;
+  config.solver.method = iemir::parseSolverMethod(ir_solver);
+  config.solver.relative_tolerance = ir_solver_tolerance;
+  config.solver.max_iterations = ir_solver_max_iterations;
 
-  std::map<std::string, std::any> config_map;
-  if (!temp_directory_path_.empty()) {
-    config_map.insert(std::make_pair("-temp_directory_path", temp_directory_path_));
-  }
-  if (!instance_power_file_path_.empty()) {
-    config_map.insert(std::make_pair("-instance_power_file_path", instance_power_file_path_));
-  }
-  config_map.insert(std::make_pair("-thread_number", thread_number));
-  if (!technology_file_path_.empty()) config_map["-technology_file_path"] = technology_file_path_;
-  if (!ploc_file_path_.empty()) config_map["-ploc_file_path"] = ploc_file_path_;
-  if (!pad_files_.empty()) config_map["-pad_files"] = pad_files_;
-  config_map["-add_ploc_from_top_def"] = static_cast<int32_t>(add_ploc_from_top_def);
-  config_map["-supply_ground_pins"] = supply_ground_pins;
-  config_map["-allow_unmapped_pg_pins"] = allow_unmapped_pg_pins;
-
-  EMIRI.initEMIR(config_map);
+  auto next = std::make_unique<iemir::Session>(std::move(config));
+  g_session = std::move(next);
   return true;
 }
 
 bool run_emir()
 {
-  EMIRI.runEMIR();
+  if (!g_session) {
+    throw std::logic_error("EMIR is not initialized; call init_emir first");
+  }
+  g_session->run();
   return true;
 }
 
 bool destroy_emir()
 {
-  EMIRI.destroyEMIR();
+  g_session.reset();
   return true;
+}
+
+}  // namespace
+
+void register_iemir(pybind11::module& m)
+{
+  namespace py = pybind11;
+  const iemir::Config defaults;
+  m.def("init_emir", &init_emir, py::arg("power"), py::kw_only(), py::arg("temp_directory_path") = py::none(),
+        py::arg("thread_number") = defaults.thread_number, py::arg("technology_file_path") = py::none(),
+        py::arg("ploc_files") = defaults.ploc_files, py::arg("supply_ground_pins") = defaults.supply_ground_pins,
+        py::arg("allow_unmapped_pg_pins") = defaults.allow_unmapped_pg_pins,
+        py::arg("temperature_c") = defaults.temperature_c,
+        py::arg("em_violation_threshold_percent") = defaults.em_violation_threshold_percent,
+        py::arg("ir_solver") = std::string(iemir::solverMethodName(defaults.solver.method)),
+        py::arg("ir_solver_tolerance") = defaults.solver.relative_tolerance,
+        py::arg("ir_solver_max_iterations") = defaults.solver.max_iterations);
+  m.def("run_emir", &run_emir);
+  m.def("destroy_emir", &destroy_emir);
 }
 
 }  // namespace python_interface

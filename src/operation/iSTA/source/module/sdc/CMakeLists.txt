@@ -16,6 +16,7 @@ add_library(ista_sdc_frontend
     shell/RemovePropagatedClock.cpp
     shell/RemoveClockUncertainty.cpp
     shell/RemoveClockLatency.cpp
+    shell/RemoveMaxArea.cpp
     shell/GetGeneratedClocks.cpp
     compat/AllDelayCorners.cpp
     query/GetCells.cpp
@@ -38,6 +39,7 @@ add_library(ista_sdc_frontend
     environment/SetInputTransition.cpp
     environment/SetLoad.cpp
     environment/SetOutputDelay.cpp
+    environment/SetMaxArea.cpp
     environment/SetMaxFanout.cpp
     environment/SetElectricalLimit.cpp
     environment/SetTimingDerate.cpp

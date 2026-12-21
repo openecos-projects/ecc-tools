@@ -67,6 +67,34 @@ void PhyPlacer::placePhyCell(PPModel& pp_model)
 {
   seedOccupancy(pp_model);
   Config& config = FPDM.getConfig();
+  Database& database = FPDM.getDatabase();
+  const bool has_boundary_cells = !config.corner_cell_names.empty() || !config.left_endcap_name.empty() || !config.right_endcap_name.empty()
+                                  || !config.top_endcap_name_list.empty() || !config.bottom_endcap_name_list.empty()
+                                  || !config.top_boundary_tap_name_list.empty() || !config.bottom_boundary_tap_name_list.empty();
+  if (!has_boundary_cells) {
+    if (config.tapcell_name.empty()) {
+      return;
+    }
+    if (!database.get_cell_master_map().contains(config.tapcell_name)) {
+      FPLOG.error(Loc::current(), "Unknown physical-cell master '", config.tapcell_name, "'.");
+    }
+    if (!(config.tap_distance_micron > 0.0)) {
+      FPLOG.error(Loc::current(), "Well-tap pitch must be positive.");
+    }
+    int32_t tap_distance = FPUTIL.transMicronToDBU(config.tap_distance_micron, database.get_micron_dbu());
+    adjustTapDistance(tap_distance);
+    if (tap_distance <= 0) {
+      FPLOG.error(Loc::current(), "Well-tap pitch is smaller than one placement site.");
+    }
+    int32_t tapcell_idx = 1;
+    if (buildPPRegionList(pp_model) > 0) {
+      insertWellTap(pp_model, tap_distance, tapcell_idx);
+    }
+    captureReplay("well_taps", "tap cell");
+    FPLOG.info(Loc::current(), "Placed ", tapcell_idx - 1, " well taps.");
+    return;
+  }
+
   if (!config.corner_cell_names.empty()) {
     if (config.corner_cell_names.size() != 8) {
       FPLOG.error(Loc::current(), "Physical corners require all eight top/bottom, left/right, inner/outer roles.");
@@ -85,14 +113,10 @@ void PhyPlacer::placePhyCell(PPModel& pp_model)
   if (config.tap_distance_micron <= 0.0 || config.boundary_tap_rule_micron <= 0.0 || config.tapcell_name.empty() || config.left_endcap_name.empty()
       || config.right_endcap_name.empty() || config.top_endcap_name_list.empty() || config.bottom_endcap_name_list.empty()
       || config.top_boundary_tap_name_list.empty() || config.bottom_boundary_tap_name_list.empty()) {
-    if (!config.tapcell_name.empty() || !config.left_endcap_name.empty() || !config.right_endcap_name.empty() || !config.top_endcap_name_list.empty()
-        || !config.bottom_endcap_name_list.empty()) {
-      FPLOG.error(Loc::current(), "Incomplete physical-cell configuration: provide tap, side, edge and boundary-tap rules together.");
-    }
+    FPLOG.error(Loc::current(), "Incomplete physical-cell configuration: provide tap, side, edge and boundary-tap rules together.");
     return;
   }
 
-  Database& database = FPDM.getDatabase();
   std::vector<std::string> masters{config.tapcell_name, config.left_endcap_name, config.right_endcap_name};
   for (const auto* list :
        {&config.top_endcap_name_list, &config.bottom_endcap_name_list, &config.top_boundary_tap_name_list, &config.bottom_boundary_tap_name_list}) {
@@ -334,8 +358,11 @@ void PhyPlacer::insertWellTapInRegion(PPModel& pp_model, PPRegion& pp_region, in
   if (tapcell_width <= 0) {
     return;
   }
-  const int32_t boundary_guard = std::max(database.get_cell_master_map().at(config.left_endcap_name).get_width(),
-                                          database.get_cell_master_map().at(config.right_endcap_name).get_width());
+  const int32_t left_guard
+      = database.get_cell_master_map().contains(config.left_endcap_name) ? database.get_cell_master_map().at(config.left_endcap_name).get_width() : 0;
+  const int32_t right_guard
+      = database.get_cell_master_map().contains(config.right_endcap_name) ? database.get_cell_master_map().at(config.right_endcap_name).get_width() : 0;
+  const int32_t boundary_guard = std::max(left_guard, right_guard);
   const int32_t row_ll_y = pp_region.get_y_coord();
   const int32_t row_ur_y = row_ll_y + pp_region.get_site_height();
   auto near_macro_edge = [&](int32_t x_coord, int32_t cell_width) {

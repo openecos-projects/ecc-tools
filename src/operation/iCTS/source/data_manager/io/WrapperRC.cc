@@ -20,6 +20,7 @@
  * @date 2026-05-29
  * @brief Wrapper-backed wire RC queries for iCTS.
  */
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <mutex>
@@ -28,8 +29,11 @@
 #include <vector>
 
 #include "IdbLayer.h"
+#include "IdbLayerShape.h"
 #include "IdbLayout.h"
 #include "IdbUnits.h"
+#include "IdbViaMaster.h"
+#include "IdbVias.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
 #include "WrapperLayerCap.hh"
@@ -62,6 +66,55 @@ auto requireWireRcQuery(const char* metric, int routing_layer, double length_um)
   if (!std::isfinite(length_um) || length_um < 0.0) {
     CTSLOG.error(Loc::current(), "Wrapper: required wire ", metric, " query needs a finite non-negative length, got ", length_um, " um.");
   }
+}
+
+// An unrelated uncharacterized routing plane can prevent construction
+// of the full spatial technology. Use the declared default vias up to
+// the selected layer for the pin-access sizing scenario only. On each
+// lower plane charge a single enclosed metal rectangle, never both
+// overlapping landings. The destination wire already owns its metal.
+auto accessStack(idb::IdbLayout* layout, int layer, int dbu) -> std::optional<double>
+{
+  if (layer <= 1 || dbu <= 0 || !layout->get_via_list())
+    return std::nullopt;
+  const auto& layers = layout->get_layers()->get_routing_layers();
+  if (static_cast<std::size_t>(layer) > layers.size())
+    return std::nullopt;
+  double sum = 0.0;
+  for (int i = 1; i < layer; ++i) {
+    auto* low = dynamic_cast<idb::IdbLayerRouting*>(layers[i - 1]);
+    if (!low)
+      return std::nullopt;
+    const auto area = wrapper_io::LefLayerCapacitanceOrZero(low->get_capacitance());
+    const auto edge = wrapper_io::LefLayerCapacitanceOrZero(low->get_edge_capacitance());
+    if (!area || !edge)
+      return std::nullopt;
+    std::optional<double> best;
+    for (auto* via : layout->get_via_list()->get_via_list()) {
+      auto* master = via ? via->get_instance() : nullptr;
+      if (!master || !master->is_default())
+        continue;
+      auto* bottom = master->get_bottom_layer_shape();
+      auto* top = master->get_top_layer_shape();
+      if (!bottom || !top || bottom->get_layer() != low || top->get_layer() != layers[i])
+        continue;
+      double landing = 0.0;
+      for (const auto* rect : bottom->get_rect_list()) {
+        if (!rect)
+          continue;
+        const double w = (static_cast<double>(rect->get_high_x()) - rect->get_low_x()) / dbu;
+        const double h = (static_cast<double>(rect->get_high_y()) - rect->get_low_y()) / dbu;
+        if (w > 0.0 && h > 0.0)
+          landing = std::max(landing, w * h * *area + 2.0 * (w + h) * *edge);
+      }
+      if (landing > 0.0 && (!best || landing < *best))
+        best = landing;
+    }
+    if (!best)
+      return std::nullopt;
+    sum += *best;
+  }
+  return sum;
 }
 
 auto requireRoutingLayer(const Config& config) -> int
@@ -270,6 +323,8 @@ auto Wrapper::queryConfiguredClockRouteSegmentRcAffine(const Config& config, con
   rc.timing_capacitance_end_pf = 2.0 * rc.capacitance_end_pf;
   rc.timing_capacitance_per_um_pf = rc.capacitance_per_um_pf + 2.0 * edge_capacitance;
   const auto index = static_cast<std::size_t>(routing_layer - 1);
+  if (!technology)
+    rc.access_stack_pf = accessStack(_idb_layout, routing_layer, rc.dbu_per_um);
   if (technology != nullptr && index < technology->layers.size()) {
     rc.configured_width_um = resolveWireWidth(config);
     rc.coupling_layer = DescribeClockWireCoupling(*technology, index);

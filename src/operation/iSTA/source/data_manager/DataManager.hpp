@@ -17,8 +17,11 @@
 #pragma once
 
 #include <any>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
+#include <string_view>
 
 #include "Config.hpp"
 #include "Database.hpp"
@@ -37,17 +40,28 @@ class DataManager
   // Read run options into the owned Config; buildDesign prepares directories.
   void readConfig(std::map<std::string, std::any>& config_map);
   // Build derived database data after readers have populated the model.
-  void buildDesign();
+  void buildDesign(bool copy_instance_timing_tables = true);
+
+  void deferSdcNetwork(std::function<void()> load) { _load_sdc_network = std::move(load); }
+  [[nodiscard]] bool hasDeferredSdcNetwork() const { return static_cast<bool>(_load_sdc_network); }
+  void ensureSdcNetwork(std::string_view command);
+  [[nodiscard]] std::size_t sdcNetworkRequests() const { return _sdc_network_requests; }
+  [[nodiscard]] const std::string& firstSdcNetworkPromotionCommand() const { return _first_sdc_network_promotion_command; }
 
   Config& getConfig() { return _config; }
   Database& getDatabase() { return _database; }
+  // Follow the live database even when a design reload replaces its network.
+  StringTable& getStringTable() { return _database.strings(); }
 
  private:
   static DataManager* _dm_instance;
 
   // config & database
   Config _config;
-  Database _database;
+  Database _database{std::make_shared<StringTable>()};
+  std::function<void()> _load_sdc_network;
+  std::size_t _sdc_network_requests = 0;
+  std::string _first_sdc_network_promotion_command;
 
   DataManager() = default;
   DataManager(const DataManager& other) = delete;

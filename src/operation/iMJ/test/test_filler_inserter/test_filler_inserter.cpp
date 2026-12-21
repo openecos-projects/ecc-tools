@@ -49,7 +49,8 @@ void testFillerSelection()
   auto* layout = dmInst->get_idb_layout();
   auto* corner = layout->get_cell_master_list()->find_cell_master("IO_CORNER");
   require(corner->is_endcap() && corner->get_site()->is_pad_site(), "fixture must model an IO endcap");
-  MJI.insertFiller({});
+  const auto stats = MJI.insertFiller({});
+  require(stats.inserted == 4 && stats.unfilled_sites == 0 && stats.short_gaps == 0 && stats.inserted_area_dbu2 > 0, "published filler actions");
   auto* instances = dmInst->get_idb_design()->get_instance_list();
   std::map<std::string, int> counts;
   for (auto* instance : instances->get_instance_list()) {

@@ -19,6 +19,7 @@
  */
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,82 +30,145 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "FastSTAClockState.hh"
 #include "FastSTAClockWire.hh"
+#include "Logger.hh"
 #include "boost/geometry.hpp"
 #include "boost/geometry/index/rtree.hpp"
 #include "io/Wrapper.hh"
 #include "wire/ClockWireGeometry.hh"
 
 namespace icts {
+namespace {
 namespace bg = boost::geometry;
 namespace bgi = boost::geometry::index;
 using PhysicalPoint = bg::model::point<int64_t, 2, bg::cs::cartesian>;
 using PhysicalBox = bg::model::box<PhysicalPoint>;
-using PhysicalEntry = std::pair<PhysicalBox, std::size_t>;
-using PhysicalTree = bgi::rtree<PhysicalEntry, bgi::quadratic<16>>;
+template <typename Coordinate>
+using PhysicalEntry = std::pair<std::array<Coordinate, 4>, std::uint32_t>;
+
+template <typename Coordinate>
+struct DoubledBox
+{
+  using result_type = PhysicalBox;
+
+  auto operator()(const PhysicalEntry<Coordinate>& entry) const -> PhysicalBox
+  {
+    const auto& [xmin, ymin, xmax, ymax] = entry.first;
+    return {PhysicalPoint{2LL * xmin, 2LL * ymin}, PhysicalPoint{2LL * xmax, 2LL * ymax}};
+  }
+};
+
+template <typename Coordinate>
+using PhysicalTree = bgi::rtree<PhysicalEntry<Coordinate>, bgi::quadratic<16>, DoubledBox<Coordinate>>;
+}  // namespace
 
 struct ClockWirePhysicalIndex::Data
 {
-  std::vector<std::string> net_names;
-  std::map<int32_t, PhysicalTree> by_layer;
+  std::vector<std::string> unique_nets{{}};
+  std::map<int32_t, std::variant<PhysicalTree<int32_t>, PhysicalTree<int64_t>>> by_layer;
 };
 
 auto ClockWirePhysicalIndex::create(const std::vector<ClockWireFixedMetal>& metal) -> std::optional<ClockWirePhysicalIndex>
 {
   auto data = std::make_shared<Data>();
-  std::map<int32_t, std::vector<PhysicalEntry>> entries;
+  std::map<int32_t, std::vector<std::pair<const ClockWireRect*, std::uint32_t>>> layers;
+  std::unordered_map<std::string_view, std::uint32_t> net_ids;
   for (const auto& piece : metal) {
-    const auto& r = piece.metal.rect;
-    if (piece.metal.layer_id < 0 || r.xmin >= r.xmax || r.ymin >= r.ymax)
+    const auto& rect = piece.metal.rect;
+    if (piece.metal.layer_id < 0 || rect.xmin >= rect.xmax || rect.ymin >= rect.ymax) {
       return std::nullopt;
-    entries[piece.metal.layer_id].emplace_back(PhysicalBox{PhysicalPoint{2 * r.xmin, 2 * r.ymin}, PhysicalPoint{2 * r.xmax, 2 * r.ymax}},
-                                               data->net_names.size());
-    data->net_names.push_back(piece.net_name);
+    }
+    std::uint32_t net_id = 0;
+    if (!piece.net_name.empty()) {
+      const auto [entry, inserted] = net_ids.try_emplace(piece.net_name, static_cast<std::uint32_t>(data->unique_nets.size()));
+      if (inserted) {
+        if (data->unique_nets.size() > std::numeric_limits<std::uint32_t>::max()) {
+          return std::nullopt;
+        }
+        data->unique_nets.push_back(piece.net_name);
+      }
+      net_id = entry->second;
+    }
+    layers[piece.metal.layer_id].emplace_back(&rect, net_id);
   }
-  for (const auto& [layer, rectangles] : entries)
-    data->by_layer.emplace(layer, PhysicalTree{rectangles.begin(), rectangles.end()});
+  decltype(net_ids){}.swap(net_ids);
+  // Pack original DBUs in leaves. The index still compares doubled 64-bit
+  // boxes, including half-DBU queries at the extreme ends of the DBU range.
+  for (auto& [layer, shapes] : layers) {
+    const auto pack = [&]<typename Coordinate>() -> void {
+      std::vector<PhysicalEntry<Coordinate>> entries;
+      entries.reserve(shapes.size());
+      for (const auto& [rect, net_id] : shapes) {
+        entries.emplace_back(std::array{static_cast<Coordinate>(rect->xmin), static_cast<Coordinate>(rect->ymin), static_cast<Coordinate>(rect->xmax),
+                                        static_cast<Coordinate>(rect->ymax)},
+                             net_id);
+      }
+      data->by_layer.try_emplace(layer, std::in_place_type<PhysicalTree<Coordinate>>, entries.begin(), entries.end());
+    };
+    const bool compact = std::ranges::all_of(shapes, [](const auto& shape) -> bool {
+      const auto& rect = *shape.first;
+      return std::in_range<int32_t>(rect.xmin) && std::in_range<int32_t>(rect.xmax) && std::in_range<int32_t>(rect.ymin) && std::in_range<int32_t>(rect.ymax);
+    });
+    if (compact) {
+      pack.template operator()<int32_t>();
+    } else {
+      pack.template operator()<int64_t>();
+    }
+    std::remove_reference_t<decltype(shapes)>{}.swap(shapes);
+  }
   return ClockWirePhysicalIndex{std::move(data)};
 }
 
 auto ClockWirePhysicalIndex::overlaps(int32_t layer_id, const ClockWireRect& r, const std::string& net_name) const -> bool
 {
   const auto found = _data->by_layer.find(layer_id);
-  if (found == _data->by_layer.end())
+  if (found == _data->by_layer.end()) {
     return false;
+  }
   const PhysicalBox box{PhysicalPoint{r.xmin, r.ymin}, PhysicalPoint{r.xmax, r.ymax}};
   // Closed intersection also rejects touching conductors on different nets.
-  const auto query = bgi::intersects(box) && bgi::satisfies([&](const auto& entry) -> bool { return _data->net_names[entry.second] != net_name; });
-  return found->second.qbegin(query) != found->second.qend();
+  const auto query = bgi::intersects(box) && bgi::satisfies([&](const auto& entry) -> bool { return _data->unique_nets[entry.second] != net_name; });
+  return std::visit([&](const auto& tree) -> bool { return tree.qbegin(query) != tree.qend(); }, found->second);
 }
 
 auto ClockWirePhysicalIndex::parallelBlockages(int32_t layer_id, bool vertical, int64_t low, int64_t high, const ClockWireRect& enclosure,
                                                const std::string& net_name) const -> std::vector<std::pair<int64_t, int64_t>>
 {
   const auto found = _data->by_layer.find(layer_id);
-  if (found == _data->by_layer.end())
+  if (found == _data->by_layer.end()) {
     return {};
-  auto slab = found->second.bounds();
-  if (vertical) {
-    bg::set<bg::min_corner, 1>(slab, low + enclosure.ymin);
-    bg::set<bg::max_corner, 1>(slab, high + enclosure.ymax);
-  } else {
-    bg::set<bg::min_corner, 0>(slab, low + enclosure.xmin);
-    bg::set<bg::max_corner, 0>(slab, high + enclosure.xmax);
   }
-  std::vector<std::pair<int64_t, int64_t>> result;
-  const auto query = bgi::intersects(slab) && bgi::satisfies([&](const auto& entry) -> bool { return _data->net_names[entry.second] != net_name; });
-  for (auto it = found->second.qbegin(query); it != found->second.qend(); ++it) {
-    const auto& box = it->first;
-    result.emplace_back((vertical ? bg::get<bg::min_corner, 0>(box) : bg::get<bg::min_corner, 1>(box)) - (vertical ? enclosure.xmax : enclosure.ymax),
-                        (vertical ? bg::get<bg::max_corner, 0>(box) : bg::get<bg::max_corner, 1>(box)) - (vertical ? enclosure.xmin : enclosure.ymin));
-  }
-  return result;
+  return std::visit(
+      [&](const auto& tree) -> std::vector<std::pair<int64_t, int64_t>> {
+        auto slab = tree.bounds();
+        if (vertical) {
+          bg::set<bg::min_corner, 1>(slab, low + enclosure.ymin);
+          bg::set<bg::max_corner, 1>(slab, high + enclosure.ymax);
+        } else {
+          bg::set<bg::min_corner, 0>(slab, low + enclosure.xmin);
+          bg::set<bg::max_corner, 0>(slab, high + enclosure.xmax);
+        }
+        std::vector<std::pair<int64_t, int64_t>> result;
+        const auto query = bgi::intersects(slab) && bgi::satisfies([&](const auto& entry) -> bool { return _data->unique_nets[entry.second] != net_name; });
+        const auto box_of = tree.indexable_get();
+        for (auto it = tree.qbegin(query); it != tree.qend(); ++it) {
+          const auto box = box_of(*it);
+          result.emplace_back((vertical ? bg::get<bg::min_corner, 0>(box) : bg::get<bg::min_corner, 1>(box)) - (vertical ? enclosure.xmax : enclosure.ymax),
+                              (vertical ? bg::get<bg::max_corner, 0>(box) : bg::get<bg::max_corner, 1>(box)) - (vertical ? enclosure.xmin : enclosure.ymin));
+        }
+        return result;
+      },
+      found->second);
 }
 
 auto ClockWirePhysicalIndex::parallelBlockages(int32_t layer_id, bool vertical, int64_t low, int64_t high, int64_t longitudinal_margin,
@@ -160,6 +224,32 @@ auto freeTracks(const ClockWireLayer& metal, bool vertical, int64_t coordinate, 
   std::ranges::sort(candidates,
                     [coordinate](auto x, auto y) -> bool { return std::pair{std::abs(x - coordinate), x} < std::pair{std::abs(y - coordinate), y}; });
   return candidates;
+}
+
+auto hasFreeTrackInRange(const ClockWireLayer& metal, bool vertical, int64_t low_coord, int64_t high_coord, std::vector<std::pair<int64_t, int64_t>> intervals)
+    -> bool
+{
+  if (low_coord > high_coord)
+    return false;
+  std::ranges::sort(intervals);
+  const auto check_gap = [&](int64_t first, int64_t last) -> bool {
+    first = std::max<int64_t>(first, 2LL * low_coord);
+    last = std::min<int64_t>(last, 2LL * high_coord);
+    if (first > last)
+      return false;
+    const auto ceil_half = first / 2 + static_cast<int64_t>(first % 2 > 0);
+    const auto floor_half = last / 2 - static_cast<int64_t>(last % 2 < 0);
+    return ceil_half <= floor_half && FastStaClockWire::nearestTrack(metal, vertical, ceil_half, ceil_half, floor_half).has_value();
+  };
+  int64_t cursor = 2LL * low_coord;
+  for (const auto& [first, last] : intervals) {
+    if (cursor < first && check_gap(cursor, first - 1))
+      return true;
+    cursor = std::max(cursor, last + 1);
+    if (cursor > 2LL * high_coord)
+      return false;
+  }
+  return check_gap(cursor, 2LL * high_coord);
 }
 
 template <typename Blocked>
@@ -429,6 +519,16 @@ auto legalizeVirtualSites(const ClockWireTechnology& technology, const ClockWire
     if (wire.fixed_layer && wire.layer != technology.horizontal_layer && wire.layer != technology.vertical_layer)
       upper_end[wire.from] = upper_end[wire.to] = true;
   }
+  const auto leg_off_track = [&](FastStaPoint p, FastStaPoint q, bool p_terminal, bool q_terminal) -> std::pair<std::size_t, std::size_t> {
+    if (p.x_dbu == q.x_dbu && p.y_dbu == q.y_dbu)
+      return {0U, 0U};
+    const bool vertical = p.x_dbu == q.x_dbu;
+    const auto& layer = technology.layers[vertical ? technology.vertical_layer : technology.horizontal_layer];
+    const auto coordinate = vertical ? p.x_dbu : p.y_dbu;
+    if (FastStaClockWire::nearestTrack(layer, vertical, coordinate, coordinate, coordinate).has_value())
+      return {0U, 0U};
+    return {p_terminal || q_terminal ? 0U : 1U, 1U};
+  };
   for (std::size_t i = 0; i < sites.size(); ++i) {
     if (!sites[i].terminals.empty() || upper_end[i])
       continue;  // Physical terminals cannot be moved outside their pin metal.
@@ -442,7 +542,7 @@ auto legalizeVirtualSites(const ClockWireTechnology& technology, const ClockWire
     }
     if (!blocked)
       continue;
-    using Rank = std::tuple<std::size_t, int64_t, int64_t, int, int>;
+    using Rank = std::tuple<std::size_t, std::size_t, int64_t, int64_t, int, int>;
     std::optional<Rank> best;
     for (const bool shift_x : {true, false}) {
       std::vector<std::pair<int64_t, int64_t>> intervals;
@@ -465,8 +565,10 @@ auto legalizeVirtualSites(const ClockWireTechnology& technology, const ClockWire
           continue;  // Retain the coarse tree's vertex identities/topology.
         int64_t length = 0;
         std::size_t blocked_legs = 0;
+        std::size_t off_track_legs = 0;
         for (const auto neighbor : adjacent[i]) {
           const auto p = sites[neighbor].point;
+          const bool neighbor_terminal = !sites[neighbor].terminals.empty();
           length += std::abs(static_cast<int64_t>(p.x_dbu) - candidate.x_dbu) + std::abs(static_cast<int64_t>(p.y_dbu) - candidate.y_dbu);
           const bool horizontal = point.y_dbu == p.y_dbu;
           const auto bend = horizontal ? FastStaPoint{p.x_dbu, candidate.y_dbu} : FastStaPoint{candidate.x_dbu, p.y_dbu};
@@ -481,11 +583,15 @@ auto legalizeVirtualSites(const ClockWireTechnology& technology, const ClockWire
             }
           }
           blocked_legs += conflict ? 1 : 0;
+          const bool bend_is_p = bend.x_dbu == p.x_dbu && bend.y_dbu == p.y_dbu;
+          off_track_legs
+              += leg_off_track(candidate, bend, false, bend_is_p && neighbor_terminal).second + leg_off_track(bend, p, false, neighbor_terminal).second;
         }
         // Prefer a clear reconnection of the coarse branches before comparing
-        // added Manhattan length. Moving only the junction while retaining a
-        // blocked straight branch would merely move the artificial via cost.
-        const Rank rank{blocked_legs, length, std::abs(coordinate - (shift_x ? point.x_dbu : point.y_dbu)), candidate.x_dbu, candidate.y_dbu};
+        // off-track pin stubs and added Manhattan length. Moving only the
+        // junction while retaining a blocked straight branch would merely move
+        // the artificial via cost.
+        const Rank rank{blocked_legs, off_track_legs, length, std::abs(coordinate - (shift_x ? point.x_dbu : point.y_dbu)), candidate.x_dbu, candidate.y_dbu};
         if (!best || rank < *best) {
           best = rank;
           points[i] = candidate;
@@ -500,25 +606,31 @@ auto legalizeVirtualSites(const ClockWireTechnology& technology, const ClockWire
   std::vector<ClockWireLeg> expanded;
   for (const auto& wire : wires) {
     const auto a = points[wire.from], b = points[wire.to];
-    const auto append = [&](std::size_t from, std::size_t to, FastStaPoint p, FastStaPoint q) -> void {
+    if (a.x_dbu == b.x_dbu || a.y_dbu == b.y_dbu) {
       auto layer = wire.layer;
       if (!wire.fixed_layer)
-        layer = p.y_dbu == q.y_dbu ? technology.horizontal_layer : technology.vertical_layer;
-      expanded.push_back({from, to, layer, wire.fixed_layer && layer == wire.layer, {}, {}});
-    };
-    if (a.x_dbu == b.x_dbu || a.y_dbu == b.y_dbu) {
-      append(wire.from, wire.to, a, b);
+        layer = a.y_dbu == b.y_dbu ? technology.horizontal_layer : technology.vertical_layer;
+      expanded.push_back({wire.from, wire.to, layer, wire.fixed_layer && layer == wire.layer, {}, {}});
       continue;
     }
+    const auto append_bent = [&](std::size_t from, std::size_t to, FastStaPoint p, FastStaPoint q) -> void {
+      const auto preferred = p.y_dbu == q.y_dbu ? technology.horizontal_layer : technology.vertical_layer;
+      const bool keep_fixed
+          = wire.fixed_layer && ((wire.layer != technology.horizontal_layer && wire.layer != technology.vertical_layer) || wire.layer == preferred);
+      expanded.push_back({from, to, keep_fixed ? wire.layer : preferred, keep_fixed, {}, {}});
+    };
     const auto old_a = sites[wire.from].point, old_b = sites[wire.to].point;
     const bool from_moved = a.x_dbu != old_a.x_dbu || a.y_dbu != old_a.y_dbu;
     const bool to_moved = b.x_dbu != old_b.x_dbu || b.y_dbu != old_b.y_dbu;
     const bool original_horizontal = old_a.y_dbu == old_b.y_dbu;
     const bool first_horizontal = to_moved && !from_moved ? !original_horizontal : original_horizontal;
-    // Moving a virtual junction creates a new elbow. Its via landing must be
-    // checked too: checking only the moved endpoint can reconstruct an elbow
-    // on the very pin metal that the junction move was meant to avoid.
-    const auto conflict = [&](FastStaPoint bend) -> std::pair<std::size_t, std::size_t> {
+    const bool from_terminal = !sites[wire.from].terminals.empty();
+    const bool to_terminal = !sites[wire.to].terminals.empty();
+    // Moving a virtual junction creates a new elbow. Its via landing and track
+    // alignment must be checked too: prefer elbows with both legs clear and on
+    // track, falling back to an off-track pin-access escape stub only when the
+    // on-track elbow is obstructed.
+    const auto conflict = [&](FastStaPoint bend) -> std::tuple<std::size_t, std::size_t, std::size_t, std::size_t> {
       std::size_t blocked_landings = 0, blocked_legs = 0;
       for (const auto& [layer, margin] : margins) {
         const ClockWireRect box{2LL * bend.x_dbu - margin.first, 2LL * bend.y_dbu - margin.second, 2LL * bend.x_dbu + margin.first,
@@ -536,7 +648,9 @@ auto legalizeVirtualSites(const ClockWireTechnology& technology, const ClockWire
                             ? 1U
                             : 0U;
       }
-      return std::pair{blocked_landings, blocked_legs};
+      const auto first_track = leg_off_track(a, bend, from_terminal, false);
+      const auto second_track = leg_off_track(bend, b, false, to_terminal);
+      return {first_track.first + second_track.first, blocked_landings, blocked_legs, first_track.second + second_track.second};
     };
     auto bend = first_horizontal ? FastStaPoint{b.x_dbu, a.y_dbu} : FastStaPoint{a.x_dbu, b.y_dbu};
     const auto alternate = first_horizontal ? FastStaPoint{a.x_dbu, b.y_dbu} : FastStaPoint{b.x_dbu, a.y_dbu};
@@ -544,8 +658,8 @@ auto legalizeVirtualSites(const ClockWireTechnology& technology, const ClockWire
       bend = alternate;
     const auto id = sites.size();
     sites.push_back({sites[wire.from].name + "@junction" + std::to_string(id), bend, {}, {}, {}});
-    append(wire.from, id, a, bend);
-    append(id, wire.to, bend, b);
+    append_bent(wire.from, id, a, bend);
+    append_bent(id, wire.to, bend, b);
   }
   for (std::size_t i = 0; i < points.size(); ++i)
     sites[i].point = points[i];
@@ -567,6 +681,17 @@ struct FastStaClockWirePhysicalEnvironment
 {
   std::shared_ptr<const ClockWirePhysicalIndex> fixed;
   std::shared_ptr<const ClockWirePhysicalIndex> active_clock;
+  std::unordered_set<std::string> movable_instances;
+  std::unordered_set<std::string> hard_instances;
+  struct Terminal
+  {
+    std::string name;
+    std::string master;
+    FastStaPoint location;
+    std::optional<CellOrientation> orientation;
+    auto operator==(const Terminal&) const -> bool = default;
+  };
+  std::unordered_map<std::string, std::vector<Terminal>> terminals_by_net;
 };
 
 namespace {
@@ -719,7 +844,8 @@ auto addPreferredDetours(const ClockWireTechnology& technology, const ClockWireP
     auto candidates = freeTracks(metal, vertical, vertical ? a.x_dbu : a.y_dbu, std::move(intervals));
     if (reverse_choices)
       std::ranges::reverse(candidates);
-    const auto access_tracks = [&](FastStaPoint endpoint) -> std::vector<int64_t> {
+    const auto access_tracks = [&](const ClockWireSite& site) -> std::vector<int64_t> {
+      const auto endpoint = site.point;
       const auto& side = technology.layers[side_layer];
       const int64_t coordinate = vertical ? endpoint.y_dbu : endpoint.x_dbu;
       const auto along = 2LL * (vertical ? endpoint.x_dbu : endpoint.y_dbu);
@@ -742,12 +868,15 @@ auto addPreferredDetours(const ClockWireTechnology& technology, const ClockWireP
       }
       if (!blocked && FastStaClockWire::nearestTrack(side, !vertical, coordinate, coordinate, coordinate))
         return std::vector<int64_t>{coordinate};
-      return freeTracks(side, !vertical, coordinate, std::move(blocked_intervals));
+      auto tracks = freeTracks(side, !vertical, coordinate, std::move(blocked_intervals));
+      if (!site.terminals.empty() && !FastStaClockWire::nearestTrack(side, !vertical, coordinate, coordinate, coordinate).has_value())
+        tracks.push_back(coordinate);
+      return tracks;
     };
     std::vector<std::array<int64_t, 3>> alternatives;
     for (const auto coordinate : candidates)
-      for (const auto first : access_tracks(a))
-        for (const auto second : access_tracks(b))
+      for (const auto first : access_tracks(sites[wire.from]))
+        for (const auto second : access_tracks(sites[wire.to]))
           alternatives.push_back({coordinate, first, second});
     bool found = false;
     for (const auto& [coordinate, start_track, end_track] : alternatives) {
@@ -889,42 +1018,61 @@ auto addViaEscapes(const ClockWireTechnology& technology, const ClockWirePhysica
   return changed;
 }
 
-auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnology& technology) -> std::optional<std::string>
+auto buildPhysicalEnvironment(FastStaContext& context, const ClockWireTechnology& technology) -> std::optional<std::string>
 {
   if (context.clock_wire_physical_environment)
     return std::nullopt;
   if (context.wrapper == nullptr)
     return "layered_fixed_pin_environment_unavailable";
-  std::map<FastStaNodeId, std::string> net_by_terminal;
-  for (const auto& net : context.nets) {
-    if (net.domain != FastStaNetDomain::kClock)
+  std::vector<FastStaNetId> net_by_terminal(context.nodes.size(), kInvalidFastStaNetId);
+  for (FastStaNetId net_id = 0U; net_id < context.nets.size(); ++net_id) {
+    const auto& net = context.nets[net_id];
+    if (net.domain != FastStaNetDomain::kClock) {
       continue;
+    }
     const auto add = [&](FastStaNodeId id) -> bool {
-      if (id >= context.nodes.size())
+      if (id >= context.nodes.size()) {
         return false;
-      const auto [found, inserted] = net_by_terminal.emplace(id, net.name);
-      return inserted || found->second == net.name;
+      }
+      auto& prior = net_by_terminal[id];
+      if (prior == kInvalidFastStaNetId) {
+        prior = net_id;
+      }
+      return prior == net_id || context.nets[prior].name() == net.name();
     };
     if (!add(net.driver_node_id))
       return "layered_fixed_pin_driver_identity_invalid";
-    for (const auto load : net.load_node_ids) {
+    for (const auto load : context.netLoads(net)) {
       if (!add(load))
         return "layered_fixed_pin_load_identity_invalid";
     }
   }
   std::vector<PhysicalPinKey> keys;
-  keys.reserve(net_by_terminal.size());
-  for (const auto& [id, net] : net_by_terminal) {
+  keys.reserve(context.clock_overlay_node_ids.size());
+  for (FastStaNodeId id = 0U; id < net_by_terminal.size(); ++id) {
+    const auto net = net_by_terminal[id];
+    if (net == kInvalidFastStaNetId) {
+      continue;
+    }
     const auto& node = context.nodes[id];
     const bool editable = node.kind == FastStaNodeKind::kBufferInput || node.kind == FastStaNodeKind::kBufferOutput;
-    keys.push_back({id, node.name, net, node.inst_name, editable});
+    keys.push_back({id, node.name(), context.nets[net].name(), node.instName(), editable});
   }
   auto prepared = std::make_shared<FastStaClockWirePhysicalEnvironment>();
-  std::unordered_set<std::string> movable_core_instances;
-  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances, &technology);
+  auto& movable_core_instances = prepared->movable_instances;
+  std::unordered_set<std::string_view> clock_instances;
+  clock_instances.reserve(keys.size());
+  for (const auto& key : keys) {
+    if (!key.inst_name.empty()) {
+      clock_instances.insert(key.inst_name);
+    }
+  }
+  const auto placed_started = std::chrono::steady_clock::now();
+  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances, &clock_instances, &technology);
   if (!fixed)
     return "layered_placed_pin_metal_unavailable";
-  std::unordered_set<std::string> hard_obstacle_instances;
+  const auto placed_finished = std::chrono::steady_clock::now();
+  auto& hard_obstacle_instances = prepared->hard_instances;
   for (const auto& piece : *fixed) {
     if (piece.hard_obstacle && !piece.inst_name.empty()) {
       hard_obstacle_instances.insert(piece.inst_name);
@@ -944,12 +1092,15 @@ auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnolo
   std::erase_if(*fixed, [&](const auto& piece) -> bool {
     return !piece.hard_obstacle || clock_pins.contains(piece.pin_name) || editable_instances.contains(piece.inst_name);
   });
+  const auto bypass_started = std::chrono::steady_clock::now();
   for (const auto& piece : context.wrapper->queryClockBypassFixedMetal(technology, context.wire_width_um)) {
     fixed->push_back({{}, {}, piece, {}});
   }
+  const auto fixed_started = std::chrono::steady_clock::now();
   auto fixed_index = ClockWirePhysicalIndex::create(*fixed);
   if (!fixed_index)
     return "layered_placed_pin_metal_invalid";
+  const auto fixed_finished = std::chrono::steady_clock::now();
   prepared->fixed = std::make_shared<const ClockWirePhysicalIndex>(std::move(*fixed_index));
   std::vector<ClockWireFixedMetal> active;
   for (const auto& key : keys) {
@@ -960,6 +1111,8 @@ auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnolo
     const bool hard_obstacle_inst = !key.inst_name.empty() && hard_obstacle_instances.contains(key.inst_name);
     if ((!hard_obstacle_inst && key.editable_clock_cell) || movable_core_instances.contains(key.inst_name))
       continue;
+    const auto& node = context.nodes[key.node];
+    prepared->terminals_by_net[key.net_name].push_back({key.name, node.cellMaster(), node.location, node.physical_orientation});
     const auto* metal = FastStaClockWire::pinMetal(context, key.node);
     if (metal == nullptr && key.inst_name.empty() && context.nodes[key.node].kind == FastStaNodeKind::kSource)
       continue;  // A logical port without DEF pin shapes contributes no obstacle.
@@ -968,9 +1121,15 @@ auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnolo
     for (const auto& piece : *metal)
       active.push_back({key.name, key.net_name, piece, key.inst_name});
   }
+  const auto active_started = std::chrono::steady_clock::now();
   auto index = ClockWirePhysicalIndex::create(active);
   if (!index)
     return "layered_active_pin_metal_invalid";
+  CTSLOG.info(Loc::current(), "Clock physical index: fixed_pieces=", fixed->size(), ", active_pieces=", active.size(),
+              ", placed_pin_metal_s=", std::chrono::duration<double>(placed_finished - placed_started).count(),
+              ", bypass_metal_s=", std::chrono::duration<double>(fixed_started - bypass_started).count(),
+              ", fixed_create_s=", std::chrono::duration<double>(fixed_finished - fixed_started).count(),
+              ", active_create_s=", std::chrono::duration<double>(std::chrono::steady_clock::now() - active_started).count());
   prepared->active_clock = std::make_shared<const ClockWirePhysicalIndex>(std::move(*index));
   // Publish complete immutable indices. Buffer sizing cannot change this fixed
   // geometry; clock/input topology replacement explicitly invalidates the cache.
@@ -1091,7 +1250,11 @@ class UpperLayerRouting
           appendViaBlocks(blocked, start_layer, main, vertical, start);
           appendViaBlocks(blocked, end_layer, main, vertical, end);
           auto tracks = freeTracks(metal, vertical, coordinate, blocked);
-          if (FastStaClockWire::nearestTrack(metal, vertical, coordinate, coordinate, coordinate)
+          const auto& base_main = _technology->layers[vertical ? _technology->vertical_layer : _technology->horizontal_layer];
+          const bool allow_off_track_pin_main = main <= std::max(_technology->horizontal_layer, _technology->vertical_layer)
+                                                && (!first.terminals.empty() || !last.terminals.empty())
+                                                && !FastStaClockWire::nearestTrack(base_main, vertical, coordinate, coordinate, coordinate).has_value();
+          if ((FastStaClockWire::nearestTrack(metal, vertical, coordinate, coordinate, coordinate).has_value() || allow_off_track_pin_main)
               && std::ranges::none_of(
                   blocked, [&](const auto& interval) -> bool { return interval.first <= 2LL * coordinate && 2LL * coordinate <= interval.second; })) {
             tracks.insert(tracks.begin(), coordinate);
@@ -1172,10 +1335,15 @@ class UpperLayerRouting
     // The crossing layer itself is a candidate for an unshifted landing.
     std::vector<std::size_t> layers{main};
     const auto coordinate = vertical ? site.point.y_dbu : site.point.x_dbu;
+    const auto& base_side = _technology->layers[vertical ? _technology->horizontal_layer : _technology->vertical_layer];
+    const auto max_base_layer = std::max(_technology->horizontal_layer, _technology->vertical_layer);
     for (std::size_t layer = 0U; layer < _technology->layers.size(); ++layer) {
       const auto& side = _technology->layers[layer];
-      if (canUseEscapeLayer(layer) && side.horizontal == vertical && FastStaClockWire::nearestTrack(side, !vertical, coordinate, coordinate, coordinate)
-          && std::isfinite(landingResistance(site, layer)) && std::isfinite(FastStaClockWire::stackResistance(*_technology, layer, main))) {
+      const bool on_track = FastStaClockWire::nearestTrack(side, !vertical, coordinate, coordinate, coordinate).has_value();
+      const bool allow_off_track_pin_side = !on_track && layer <= max_base_layer && !site.terminals.empty()
+                                            && !FastStaClockWire::nearestTrack(base_side, !vertical, coordinate, coordinate, coordinate).has_value();
+      if (canUseEscapeLayer(layer) && side.horizontal == vertical && (on_track || allow_off_track_pin_side) && std::isfinite(landingResistance(site, layer))
+          && std::isfinite(FastStaClockWire::stackResistance(*_technology, layer, main))) {
         layers.push_back(layer);
       }
     }
@@ -1190,7 +1358,9 @@ class UpperLayerRouting
     if (side == main) {
       return std::numeric_limits<double>::infinity();
     }
-    return landingResistance(site, side) + FastStaClockWire::stackResistance(*_technology, side, main) + accessResistance(side, vertical, site.point, landing);
+    const bool allow_off_track_pin_escape = !site.terminals.empty() && side <= std::max(_technology->horizontal_layer, _technology->vertical_layer);
+    return landingResistance(site, side) + FastStaClockWire::stackResistance(*_technology, side, main)
+           + accessResistance(side, vertical, site.point, landing, false, allow_off_track_pin_escape);
   }
 
   auto blockedSpan(std::size_t main, std::size_t side, bool vertical, FastStaPoint a, FastStaPoint b) const
@@ -1391,7 +1561,8 @@ class UpperLayerRouting
     return metal.sheet_resistance_ohm * static_cast<double>(length) / FastStaClockWire::wireWidthDbu(*_technology, wire.layer, _width_um);
   }
 
-  auto accessResistance(std::size_t layer, bool vertical, FastStaPoint a, FastStaPoint b, bool base_pin_access = false) const -> double
+  auto accessResistance(std::size_t layer, bool vertical, FastStaPoint a, FastStaPoint b, bool base_pin_access = false,
+                        bool allow_off_track_pin_escape = false) const -> double
   {
     const auto& side = _technology->layers[layer];
     const auto width = FastStaClockWire::wireWidthDbu(*_technology, layer, _width_um);
@@ -1400,8 +1571,11 @@ class UpperLayerRouting
     }
     const auto coordinate = vertical ? a.x_dbu : a.y_dbu;
     const auto rectangle = wireRectangle(a, b, base_pin_access ? std::llround(width) : ClockWireSpacingMargin(side, width));
-    if (!FastStaClockWire::nearestTrack(side, vertical, coordinate, coordinate, coordinate) || _fixed->overlaps(side.id, rectangle, *_net_name)
-        || (_active_clock != nullptr && _active_clock->overlaps(side.id, rectangle, *_net_name)))
+    const auto& base_layer = _technology->layers[vertical ? _technology->vertical_layer : _technology->horizontal_layer];
+    const bool track_ok
+        = FastStaClockWire::nearestTrack(side, vertical, coordinate, coordinate, coordinate).has_value()
+          || (allow_off_track_pin_escape && !FastStaClockWire::nearestTrack(base_layer, vertical, coordinate, coordinate, coordinate).has_value());
+    if (!track_ok || _fixed->overlaps(side.id, rectangle, *_net_name) || (_active_clock != nullptr && _active_clock->overlaps(side.id, rectangle, *_net_name)))
       return std::numeric_limits<double>::infinity();
     return side.sheet_resistance_ohm * static_cast<double>(distance(a, b)) / width;
   }
@@ -1487,6 +1661,130 @@ auto escapeBlockedLegs(const UpperLayerRouting& routing, std::vector<ClockWireSi
     changed = true;
   }
   return changed;
+}
+
+auto isCertifiedPinAccessEscape(const ClockWireTechnology& technology, const ClockWirePhysicalIndex& fixed, const ClockWirePhysicalIndex* active_clock,
+                                const std::string& net_name, std::optional<double> wire_width_um, const WireClearance& clearance,
+                                const std::vector<int64_t>& widths, const std::vector<ClockWireSite>& sites,
+                                const std::vector<std::set<std::size_t>>& via_constraints, const std::vector<std::vector<std::size_t>>& adjacent,
+                                const ClockWireLeg& wire) -> bool
+{
+  const auto a = sites[wire.from].point;
+  const auto b = sites[wire.to].point;
+  const auto dx = std::abs(static_cast<int64_t>(a.x_dbu) - b.x_dbu);
+  const auto dy = std::abs(static_cast<int64_t>(a.y_dbu) - b.y_dbu);
+  if ((dx == 0) == (dy == 0))
+    return false;
+  const bool vertical = dx == 0;
+  const auto base_layer = vertical ? technology.vertical_layer : technology.horizontal_layer;
+  const auto ortho_layer = vertical ? technology.horizontal_layer : technology.vertical_layer;
+  const auto& base_metal = technology.layers[base_layer];
+  const auto& ortho_metal = technology.layers[ortho_layer];
+  const int64_t coord = vertical ? a.x_dbu : a.y_dbu;
+  if (FastStaClockWire::nearestTrack(base_metal, vertical, coord, coord, coord).has_value())
+    return false;
+  const bool from_terminal = !sites[wire.from].terminals.empty();
+  const bool to_terminal = !sites[wire.to].terminals.empty();
+  if (!from_terminal && !to_terminal)
+    return false;
+  for (const auto endpoint : {wire.from, wire.to}) {
+    if (!sites[endpoint].terminals.empty())
+      continue;
+    const int64_t end_ortho = vertical ? sites[endpoint].point.y_dbu : sites[endpoint].point.x_dbu;
+    if (!FastStaClockWire::nearestTrack(ortho_metal, !vertical, end_ortho, end_ortho, end_ortho).has_value())
+      return false;
+  }
+  const auto blocked = [&](std::size_t layer, const ClockWireRect& rectangle) -> bool {
+    const auto id = technology.layers[layer].id;
+    return fixed.overlaps(id, rectangle, net_name) || (active_clock != nullptr && active_clock->overlaps(id, rectangle, net_name));
+  };
+  const auto landing_blocked = [&](FastStaPoint point) -> bool {
+    for (const auto& [layer, margin] : clearance.margins) {
+      const ClockWireRect box{2LL * point.x_dbu - margin.first, 2LL * point.y_dbu - margin.second, 2LL * point.x_dbu + margin.first,
+                              2LL * point.y_dbu + margin.second};
+      if (blocked(layer, box))
+        return true;
+    }
+    return false;
+  };
+  const auto track_before = FastStaClockWire::nearestTrack(base_metal, vertical, coord, std::numeric_limits<int>::min(), coord - 1);
+  const auto track_after = FastStaClockWire::nearestTrack(base_metal, vertical, coord, coord + 1, std::numeric_limits<int>::max());
+  if (!track_before && !track_after)
+    return false;
+  const auto base_width_dbu = FastStaClockWire::wireWidthDbu(technology, base_layer, wire_width_um);
+  const auto escaped_from = [&](std::size_t pin_end, std::size_t escape_end) -> bool {
+    const int64_t pin_ortho = vertical ? sites[pin_end].point.y_dbu : sites[pin_end].point.x_dbu;
+    const int64_t escape_ortho = vertical ? sites[escape_end].point.y_dbu : sites[escape_end].point.x_dbu;
+    const auto pin_via_blocked = [&]() -> bool {
+      for (const auto& terminal : sites[pin_end].terminals) {
+        const auto [low_v, high_v] = std::minmax(terminal.layer, ortho_layer);
+        for (auto via = low_v; via < high_v; ++via) {
+          if (via_constraints[pin_end].contains(via))
+            return true;
+        }
+      }
+      return false;
+    };
+    const auto can_exit_at_pin = [&](int64_t exit_track) -> bool {
+      if (!FastStaClockWire::nearestTrack(ortho_metal, !vertical, pin_ortho, pin_ortho, pin_ortho).has_value() || pin_via_blocked())
+        return false;
+      const FastStaPoint q_pin = vertical ? FastStaPoint{static_cast<int>(exit_track), sites[pin_end].point.y_dbu}
+                                          : FastStaPoint{sites[pin_end].point.x_dbu, static_cast<int>(exit_track)};
+      if (landing_blocked(q_pin))
+        return false;
+      return !blocked(ortho_layer, wireRectangle(sites[pin_end].point, q_pin, widths[ortho_layer]));
+    };
+    const auto exit_blocked_before_escape = [&](int64_t exit_track) -> bool {
+      if (!std::in_range<int>(exit_track))
+        return true;
+      if (can_exit_at_pin(exit_track))
+        return false;
+      const auto step_low = std::min(pin_ortho, escape_ortho) + 1;
+      const auto step_high = std::max(pin_ortho, escape_ortho) - 1;
+      if (step_low > step_high)
+        return true;
+      std::vector<std::pair<int64_t, int64_t>> intervals;
+      const auto append_blocks = [&](std::size_t layer, int64_t low_span, int64_t high_span, int64_t long_margin, int64_t trans_margin) -> void {
+        const auto layer_id = technology.layers[layer].id;
+        auto fixed_blocks = fixed.parallelBlockages(layer_id, !vertical, low_span, high_span, long_margin, trans_margin, net_name);
+        intervals.insert(intervals.end(), fixed_blocks.begin(), fixed_blocks.end());
+        if (active_clock != nullptr) {
+          auto active_blocks = active_clock->parallelBlockages(layer_id, !vertical, low_span, high_span, long_margin, trans_margin, net_name);
+          intervals.insert(intervals.end(), active_blocks.begin(), active_blocks.end());
+        }
+      };
+      for (const auto& [layer, margin] : clearance.margins) {
+        const auto long_margin = vertical ? margin.first : margin.second;
+        const auto trans_margin = vertical ? margin.second : margin.first;
+        append_blocks(layer, 2LL * exit_track, 2LL * exit_track, long_margin, trans_margin);
+        append_blocks(layer, 2LL * coord, 2LL * coord, long_margin, trans_margin);
+      }
+      const auto jog_low = 2LL * std::min(coord, exit_track);
+      const auto jog_high = 2LL * std::max(coord, exit_track);
+      append_blocks(ortho_layer, jog_low, jog_high, widths[ortho_layer], widths[ortho_layer]);
+      return !hasFreeTrackInRange(ortho_metal, !vertical, step_low, step_high, std::move(intervals));
+    };
+    const bool both_sides_blocked = (!track_before || exit_blocked_before_escape(*track_before)) && (!track_after || exit_blocked_before_escape(*track_after));
+    if (both_sides_blocked)
+      return true;
+    bool connects_before = false;
+    bool connects_after = false;
+    for (const auto neighbor : adjacent[escape_end]) {
+      if (neighbor == pin_end)
+        continue;
+      const int64_t neighbor_coord = vertical ? sites[neighbor].point.x_dbu : sites[neighbor].point.y_dbu;
+      if (neighbor_coord < coord)
+        connects_before = true;
+      else if (neighbor_coord > coord)
+        connects_after = true;
+    }
+    if (connects_before == connects_after || !std::isfinite(base_width_dbu) || base_width_dbu <= 0.0)
+      return false;
+    const auto target_track = connects_before ? track_before : track_after;
+    const auto stub_r = base_metal.sheet_resistance_ohm * static_cast<double>(dx + dy) / base_width_dbu;
+    return target_track.has_value() && exit_blocked_before_escape(*target_track) && std::isfinite(stub_r) && stub_r <= clearance.via_resistance;
+  };
+  return (from_terminal && escaped_from(wire.from, wire.to)) || (to_terminal && escaped_from(wire.to, wire.from));
 }
 
 auto constrainPhysicalGeometry(const ClockWireTechnology& technology, const ClockWirePhysicalIndex& fixed, const std::string& net_name,
@@ -1578,9 +1876,41 @@ auto constrainPhysicalGeometry(const ClockWireTechnology& technology, const Cloc
       }
     }
   }
+  std::vector<bool> pin_escapes(wires.size(), false);
+  std::optional<WireClearance> escape_clearance;
+  std::vector<std::vector<std::size_t>> escape_adjacent;
+  for (std::size_t i = 0; i < wires.size(); ++i) {
+    const auto& wire = wires[i];
+    if (sites[wire.from].terminals.empty() && sites[wire.to].terminals.empty())
+      continue;
+    const auto a = sites[wire.from].point;
+    const auto b = sites[wire.to].point;
+    const auto dx = std::abs(static_cast<int64_t>(a.x_dbu) - b.x_dbu);
+    const auto dy = std::abs(static_cast<int64_t>(a.y_dbu) - b.y_dbu);
+    if ((dx == 0) == (dy == 0))
+      continue;
+    const bool vertical = dx == 0;
+    const auto& base_metal = technology.layers[vertical ? technology.vertical_layer : technology.horizontal_layer];
+    const int64_t coord = vertical ? a.x_dbu : a.y_dbu;
+    if (FastStaClockWire::nearestTrack(base_metal, vertical, coord, coord, coord).has_value())
+      continue;
+    if (!escape_clearance) {
+      escape_clearance = wireClearance(technology, wire_width_um);
+      if (!escape_clearance)
+        break;
+      escape_adjacent.resize(sites.size());
+      for (const auto& edge : wires) {
+        escape_adjacent[edge.from].push_back(edge.to);
+        escape_adjacent[edge.to].push_back(edge.from);
+      }
+    }
+    pin_escapes[i] = isCertifiedPinAccessEscape(technology, fixed, active_clock, net_name, wire_width_um, *escape_clearance, widths, sites, via_constraints,
+                                                escape_adjacent, wire);
+  }
   for (std::size_t i = 0; i < wires.size(); ++i) {
     wires[i].blocked_layers = std::move(wire_constraints[i]);
     wires[i].layer_paths = std::move(paths[i]);
+    wires[i].pin_access_escape = pin_escapes[i];
   }
   for (std::size_t i = 0; i < sites.size(); ++i)
     sites[i].blocked_vias = std::move(via_constraints[i]);
@@ -1665,13 +1995,51 @@ auto assignedResistance(const ClockWireTechnology& technology, const std::vector
 
 }  // namespace
 
+auto FastStaClockWire::reusePhysicalEnvironment(FastStaContext& context, const FastStaContext& previous, const std::unordered_set<std::string>& dirty_nets)
+    -> void
+{
+  const auto& cached = previous.clock_wire_physical_environment;
+  if (!cached || context.wrapper != previous.wrapper || context.clock_wire_technology != previous.clock_wire_technology
+      || context.clock_wire_occupancy != previous.clock_wire_occupancy || context.wire_width_um != previous.wire_width_um) {
+    return;
+  }
+  for (const auto& name : dirty_nets) {
+    std::vector<FastStaClockWirePhysicalEnvironment::Terminal> terminals;
+    if (const auto found = context.net_id_by_name.find(name); found != context.net_id_by_name.end()) {
+      const auto& net = context.nets[found->second];
+      const auto record = [&](FastStaNodeId id) -> void {
+        const auto& node = context.nodes[id];
+        const bool buffer = node.kind == FastStaNodeKind::kBufferInput || node.kind == FastStaNodeKind::kBufferOutput;
+        if (cached->movable_instances.contains(node.instName()) || (buffer && !cached->hard_instances.contains(node.instName()))) {
+          return;
+        }
+        terminals.push_back({node.name(), node.cellMaster(), node.location, node.physical_orientation});
+      };
+      record(net.driver_node_id);
+      for (const auto load : context.netLoads(net)) {
+        record(load);
+      }
+    }
+    const auto prior = cached->terminals_by_net.find(name);
+    if (prior == cached->terminals_by_net.end() ? !terminals.empty() : !std::ranges::is_permutation(terminals, prior->second)) {
+      return;
+    }
+  }
+  context.clock_wire_physical_environment = cached;
+}
+
+auto FastStaClockWire::preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnology& technology) -> std::optional<std::string>
+{
+  return buildPhysicalEnvironment(context, technology);
+}
+
 auto FastStaClockWire::assignPhysicalLayers(FastStaContext& context, const FastStaNet& net, const ClockWireTechnology& technology,
                                             std::vector<ClockWireSite>& sites, std::vector<ClockWireLeg>& wires) -> std::optional<std::string>
 {
   if (const auto failure = preparePhysicalEnvironment(context, technology); failure)
     return failure;
   const auto& environment = *context.clock_wire_physical_environment;
-  return assignPhysicalLayers(technology, *environment.fixed, net.name, sites, wires, context.wire_width_um, environment.active_clock.get());
+  return assignPhysicalLayers(technology, *environment.fixed, net.name(), sites, wires, context.wire_width_um, environment.active_clock.get());
 }
 
 auto FastStaClockWire::assignPhysicalLayers(const ClockWireTechnology& technology, const ClockWirePhysicalIndex& fixed, const std::string& net_name,
@@ -1730,7 +2098,7 @@ auto FastStaClockWire::constrainPhysicalMetal(FastStaContext& context, const Fas
   if (const auto failure = preparePhysicalEnvironment(context, technology); failure)
     return failure;
   const auto& environment = *context.clock_wire_physical_environment;
-  return constrainPhysicalMetal(technology, *environment.fixed, net.name, sites, wires, context.wire_width_um, environment.active_clock.get());
+  return constrainPhysicalMetal(technology, *environment.fixed, net.name(), sites, wires, context.wire_width_um, environment.active_clock.get());
 }
 
 auto FastStaClockWire::constrainPhysicalMetal(const ClockWireTechnology& technology, const ClockWirePhysicalIndex& fixed, const std::string& net_name,

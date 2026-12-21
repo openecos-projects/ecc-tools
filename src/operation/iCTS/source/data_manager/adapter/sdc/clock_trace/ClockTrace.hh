@@ -121,8 +121,8 @@ struct SdcClockTraceInput
 class ClockTraceResolver
 {
  public:
-  static auto resolve(const SdcClockData& clock_data, idb::IdbDesign* idb_design, const SdcLibertyCellLookup& liberty_cell_lookup, std::size_t max_fanout)
-      -> ClockTraceBuild;
+  static auto resolve(const SdcClockData& clock_data, idb::IdbDesign* idb_design, const SdcLibertyCellLookup& liberty_cell_lookup, std::size_t max_fanout,
+                      std::size_t workers = 1U) -> ClockTraceBuild;
 };
 
 }  // namespace icts

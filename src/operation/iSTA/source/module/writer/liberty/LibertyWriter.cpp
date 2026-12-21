@@ -99,9 +99,6 @@ void buildLibHeader(idb::LibLibrary& lib_library, LibertyLibrary& timing_library
     lib_library.set_cap_unit(idb::CapacitiveUnit::kPF);
     lib_library.set_resistance_unit(idb::ResistanceUnit::kkOHM);
   }
-  if (lib_library.get_library_features().empty()) {
-    lib_library.add_library_feature("report_delay_calculation");
-  }
 }
 
 std::unique_ptr<idb::LibCell> buildLibCell(idb::LibLibrary& lib_library, CharacterizedLibrary& tc_lib)
@@ -201,7 +198,7 @@ std::unique_ptr<idb::LibArc> makeLibArc(std::string& source_port, std::string& s
 std::unique_ptr<idb::LibTable> makeLibScalarTable(int32_t table_type, ScalarTable& tc_scalar_table)
 {
   std::unique_ptr<idb::LibTable> lib_table = std::make_unique<idb::LibTable>(static_cast<idb::LibTable::TableType>(table_type), nullptr);
-  lib_table->addTableValue(std::make_unique<idb::LibFloatValue>(tc_scalar_table.get_value()));
+  lib_table->addTableValue(tc_scalar_table.get_value());
   return lib_table;
 }
 

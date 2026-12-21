@@ -2,6 +2,7 @@
 
 #include "GeometryTypes.h"
 
+#include <cstddef>
 #include <string_view>
 
 namespace ecc::geometry {
@@ -34,6 +35,7 @@ struct OwnerRef
   OwnerType type = OwnerType::kNone;
   uint8_t reserved0 = 0;
   uint16_t flags = 0;
+  uint32_t reserved_padding0 = 0;
   OwnerId owner_id = 0;
   uint32_t path0 = 0;
   uint32_t path1 = 0;
@@ -42,6 +44,12 @@ struct OwnerRef
   NameId name_id = 0;
   int32_t mask = 0;  // DEF mask of this metal or via layer, zero if uncolored.
 };
+
+static_assert(sizeof(OwnerRef) == 40);
+static_assert(offsetof(OwnerRef, reserved_padding0) == 4);
+static_assert(offsetof(OwnerRef, owner_id) == 8);
+static_assert(offsetof(OwnerRef, name_id) == 32);
+static_assert(offsetof(OwnerRef, mask) == 36);
 
 inline std::string_view owner_type_label(OwnerType type)
 {

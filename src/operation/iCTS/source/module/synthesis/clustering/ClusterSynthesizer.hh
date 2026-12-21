@@ -22,8 +22,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -34,6 +36,7 @@
 
 #include "Point.hh"
 #include "design/CellPlacement.hh"
+#include "routing/legalization/ClockCellPlacement.hh"
 #include "synthesis/model/ClockBuildResult.hh"
 #include "synthesis/model/ClockLoad.hh"
 #include "synthesis/model/StageTimingModel.hh"
@@ -41,6 +44,7 @@
 
 namespace icts {
 class Config;
+class RouteEstimator;
 class Wrapper;
 
 namespace clustering {
@@ -57,7 +61,34 @@ struct SourceTiming
   std::optional<std::vector<int32_t>> pin_layers = std::nullopt;
   ClockPinElectricalLimits electrical{};
   bool default_port_cap_budget = false;
+  std::optional<double> full_track_cap_limit_pf = std::nullopt;
+  bool preserved_cell = false;
+  bool feeds_parent_region = false;
+  std::size_t enclosing_generated_depth = 0U;
 };
+
+struct ClusterPhysicalFacts
+{
+  ClockRouteSegmentRc route_rc;
+  std::shared_ptr<const ClockWireOccupancyMap> occupancy;
+  std::shared_ptr<const ClockWireTechnology> technology;
+  ClockRouteObstructions obstructions;
+  ClockRouteObstructions pin_access_obstructions;
+  double minimum_route_pitch_dbu;
+  std::shared_ptr<const RouteEstimator> routing;
+  std::string statistics_dir{};
+};
+
+struct ClusterPreparation
+{
+  ClockPlacementCache& placement;
+  std::shared_ptr<const ClusterPhysicalFacts>& physical;
+  std::array<std::optional<std::vector<DriverMaster>>, 2U> masters;
+  std::array<std::shared_ptr<const StageTimingModel>, 2U> timing;
+  std::array<std::shared_ptr<const std::vector<Rect<int>>>, 2U> macro_escape_obstacles;
+};
+
+auto CollectMacroEscapeObstacles(const CellPlacementEnvironment& placement, const StageTimingModel& timing) -> std::vector<Rect<int>>;
 
 struct ClusterSynthInput
 {
@@ -73,10 +104,29 @@ struct ClusterSynthInput
   ClockRouteObstructions obstructions;
   ClockRouteObstructions pin_access_obstructions{};
   CellPlacementEnvironment placement;
+  std::shared_ptr<const CellPlacementEnvironment> shared_placement;
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> prepared_placement;
+  // Topology search uses trial anchors. Commit real sites only after both
+  // adjacent nets are known, with the same fixed rows as the edit engine.
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> occupied_placement;
+  std::shared_ptr<const std::vector<Rect<int>>> macro_escape_obstacles;
+  std::shared_ptr<const StageTimingModel> timing;
+  bool concise = false;
+  bool defer_connections = false;
+  bool report_failure = true;
+  bool align_boundary_latency = true;
+  // Given the late reference load, identify its timed early counterparts.
+  // The original clock graph belongs to the builder's timing snapshot.
+  std::function<std::vector<bool>(std::span<const ClockLoad>, std::size_t)> timed_early_loads;
+  std::shared_ptr<const ClusterPhysicalFacts> physical;
+  [[nodiscard]] auto routeObstructions() const -> const ClockRouteObstructions& { return physical ? physical->obstructions : obstructions; }
+  [[nodiscard]] auto placementEnvironment() const -> const CellPlacementEnvironment& { return shared_placement ? *shared_placement : placement; }
   unsigned max_fanout = 0U;
   std::size_t root_ignore_fanout = 0U;
   double max_cap_pf = 0.0;
   double max_slew_ns = 0.0;
+  // Unclipped design ceiling used to distinguish a clock target from an electrical limit.
+  std::optional<double> design_slew_ns = std::nullopt;
   double target_skew_ns = 0.0;
   std::string object_name_prefix;
   double minimum_route_pitch_dbu = 1.0;
@@ -91,21 +141,35 @@ struct ClusterSynthMetrics
 {
   double arrival_min_ns = 0.0;
   double arrival_max_ns = 0.0;
+  double weighted_arrival_sum_ns = 0.0;
+  double switching_energy_pj = 0.0;
   EdgeValues edge_arrival_min_ns{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
   EdgeValues edge_arrival_max_ns{-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
   double intrinsic_source_delay_ns = 0.0;
   double source_cell_delay_min_ns = 0.0;
   double source_cell_delay_max_ns = 0.0;
+  EdgeValues source_cell_late_delay_ns{};
+  bool source_inverts = false;
   double routed_wirelength_um = 0.0;
+  double source_wirelength_um = 0.0;
+  double source_full_track_load_pf = 0.0;
+  double pin_access_crossing_um = 0.0;
+  std::size_t pin_access_crossed_nets = 0U;
   double buffer_area_um2 = 0.0;
   std::vector<std::size_t> leaf_fanouts;
   std::vector<std::size_t> internal_fanouts;
   // Inserted cell depth at each original input, in input order.
   std::vector<std::size_t> depths;
+  std::size_t max_path_depth = 0U;
+  std::size_t max_generated_depth = 0U;
   std::size_t terminal_count = 0U;
+  std::size_t boundary_delay_stages = 0U;
   std::size_t checked_net_count = 0U;
   std::size_t nearest_queries = 0U;
   std::size_t candidates_scored = 0U;
+  std::size_t ascent_rounds = 0U;
+  std::size_t first_zeno_round = 0U;  // One-based, or zero if the guard never fired.
+  std::size_t max_zeno_hops = 0U;
   bool used_final_buffer_level = false;
 
   [[nodiscard]] auto skewNs() const -> double
@@ -170,8 +234,8 @@ class ClusterSynthesizer
   // Resolve design facts before invoking build. Downstream arrival and phase
   // for existing branches are supplied by the caller's clock analysis.
   static auto prepare(Wrapper& wrapper, const Config& config, Net& root_net, std::span<const ClockLoad> loads, const EdgeValues& source_slew_ns,
-                      const std::string& object_name_prefix, const ScopedElectricalLimits& limits, std::string_view clock_name, bool use_slew_target)
-      -> std::optional<ClusterSynthInput>;
+                      const std::string& object_name_prefix, const ScopedElectricalLimits& limits, std::string_view clock_name, bool use_slew_target,
+                      ClusterPreparation* cache = nullptr, std::string* diagnostic = nullptr) -> std::optional<ClusterSynthInput>;
 
   // On success the inserted nets own their terminal connections.
   // The caller connects root_input_pins to the root net.

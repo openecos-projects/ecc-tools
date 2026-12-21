@@ -17,11 +17,16 @@
 /** @file WrapperClockPinAccess.cc
  *  @brief Owned pin metal at the active representative pin position and orientation.
  */
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <boost/container/small_vector.hpp>
 #include <boost/polygon/polygon.hpp>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -30,6 +35,7 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,6 +46,7 @@
 #include "IdbLayerShape.h"
 #include "IdbLayout.h"
 #include "IdbNet.h"
+#include "IdbOrientTransform.h"
 #include "IdbPins.h"
 #include "IdbSpecialNet.h"
 #include "IdbSpecialWire.h"
@@ -90,23 +97,121 @@ auto layerId(idb::IdbLayerShape* shape) -> std::optional<int32_t>
   return layerId(shape == nullptr ? nullptr : shape->get_layer());
 }
 
-auto appendRoutingShape(idb::IdbLayerShape* shape, const auto& append) -> void
+auto visitRoutingShape(const idb::IdbPin::PortShape& port, const auto& visit) -> bool
 {
-  if (const auto layer = layerId(shape)) {
-    for (const auto* rect : shape->get_rect_list()) {
-      if (const auto bounds = routingRect(rect)) {
-        append(ClockWirePinMetal{*layer, *bounds});
+  if (const auto layer = layerId(port.shape)) {
+    for (auto* rect : port.shape->get_rect_list()) {
+      if (rect != nullptr) {
+        const auto placed = port.transform(rect);
+        if (const auto bounds = routingRect(&placed); bounds && visit(ClockWirePinMetal{*layer, *bounds})) {
+          return true;
+        }
       }
+    }
+  }
+  return false;
+}
+
+auto appendRoutingShape(const idb::IdbPin::PortShape& port, const auto& append) -> void
+{
+  visitRoutingShape(port, [&](const ClockWirePinMetal& metal) {
+    append(metal);
+    return false;
+  });
+}
+
+auto isPowerOrGround(idb::IdbTerm* term) -> bool
+{
+  return term->is_power() || term->is_ground() || term->is_pdn();
+}
+
+using MasterPinOrder = std::unordered_map<idb::IdbCellMaster*, std::vector<idb::IdbTerm*>>;
+
+auto visitInstancePins(idb::IdbInstance& inst, MasterPinOrder& pin_orders, const auto& visit) -> void
+{
+  const auto& existing = inst.get_existing_pin_list()->get_pin_list();
+  const auto visit_existing = [&] {
+    for (auto* pin : existing) {
+      if (pin != nullptr && visit(pin, nullptr)) {
+        return;
+      }
+    }
+  };
+  auto* master = inst.get_cell_master();
+  if (master == nullptr) {
+    visit_existing();
+    return;
+  }
+  const auto [order, inserted] = pin_orders.try_emplace(master);
+  if (inserted) {
+    auto terms = master->get_term_list();
+    if (std::ranges::any_of(terms, isPowerOrGround)) {
+      order->second = std::move(terms);
+    }
+  }
+  const auto& terms = order->second;
+  const auto term_of = [](auto* pin) { return pin == nullptr ? nullptr : pin->get_term(); };
+  if (terms.empty() || (existing.size() >= terms.size() && std::ranges::equal(terms, std::span(existing).first(terms.size()), {}, std::identity{}, term_of))) {
+    visit_existing();
+    return;
+  }
+  // iDB restores master term order when it materializes the pending pins.
+  // Consume the first matching existing pin for each term and leave extra pins in their original order.
+  boost::container::small_vector<idb::IdbPin*, 16U> remaining(existing.begin(), existing.end());
+  for (auto* term : terms) {
+    const auto pin = std::ranges::find_if(remaining, [&](auto* candidate) { return candidate != nullptr && candidate->get_term() == term; });
+    if (pin != remaining.end()) {
+      if (visit(*pin, nullptr)) {
+        return;
+      }
+      remaining.erase(pin);
+    } else if (isPowerOrGround(term) && visit(nullptr, term)) {
+      return;
+    }
+  }
+  for (auto* pin : remaining) {
+    if (pin != nullptr && visit(pin, nullptr)) {
+      return;
     }
   }
 }
 
-auto appendFixedMetal(auto& wires, const auto& append) -> void
+auto visitTermShapes(idb::IdbInstance& inst, idb::IdbTerm& term, const auto& visit) -> bool
 {
-  for (auto* wire : wires.get_wire_list()) {
+  const auto* master = inst.get_cell_master();
+  idb::IdbPin::PortShape placed{nullptr, inst.get_coordinate(), inst.get_orient(), static_cast<int32_t>(master->get_width()),
+                                static_cast<int32_t>(master->get_height())};
+  for (auto* port : term.get_port_list()) {
+    for (auto* shape : port->get_layer_shape()) {
+      placed.shape = shape;
+      if (visit(placed)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+auto visitPinShapes(idb::IdbInstance& inst, idb::IdbPin* pin, idb::IdbTerm* term, const auto& visit) -> bool
+{
+  if (pin == nullptr) {
+    return visitTermShapes(inst, *term, visit);
+  }
+  bool done = false;
+  pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) {
+    if (!done) {
+      done = visit(port);
+    }
+  });
+  return done;
+}
+
+auto appendFixedMetal(const auto& wires, const auto& append) -> void
+{
+  for (auto* wire : wires) {
     if (!wire)
       continue;
-    for (auto* segment : wire->get_segment_list()) {
+    for (auto* segment : wire->segments()) {
       if (!segment)
         continue;
       const idb::IdbRoutingGeometry geometry(segment);
@@ -125,10 +230,7 @@ auto appendMacroObstructions(idb::IdbInstance& inst, const auto& append) -> void
   if (inst.get_cell_master() == nullptr || !inst.get_cell_master()->is_block()) {
     return;
   }
-  // IDB places and orients the LEF obstruction boxes with the instance.
-  for (auto* shape : inst.get_obs_box_list()) {
-    appendRoutingShape(shape, append);
-  }
+  inst.visit_obs_shapes([&](const idb::IdbPin::PortShape& obs) { appendRoutingShape(obs, append); });
 }
 
 auto isPlacedMacro(idb::IdbInstance* inst) -> bool
@@ -137,24 +239,37 @@ auto isPlacedMacro(idb::IdbInstance* inst) -> bool
          && (inst->is_placed() || inst->is_fixed() || inst->is_cover());
 }
 
-auto macroRoutingMetal(idb::IdbInstance& inst) -> MetalByLayer
+auto macroRoutingMetal(idb::IdbInstance& inst, MasterPinOrder& pin_orders) -> MetalByLayer
 {
   MetalByLayer result;
   const auto append = [&](const ClockWirePinMetal& metal) -> void { result[metal.layer_id].push_back(metal.rect); };
-  for (auto* shape : inst.get_obs_box_list()) {
-    appendRoutingShape(shape, append);
-  }
+  inst.visit_obs_shapes([&](const idb::IdbPin::PortShape& obs) { appendRoutingShape(obs, append); });
   // A pin occupies tracks even where the macro OBS leaves an access opening.
-  if (auto* pins = inst.get_pin_list()) {
-    for (auto* pin : pins->get_pin_list()) {
-      if (pin != nullptr) {
-        for (auto* shape : pin->get_port_box_list()) {
-          appendRoutingShape(shape, append);
-        }
-      }
-    }
-  }
+  visitInstancePins(inst, pin_orders, [&](idb::IdbPin* pin, idb::IdbTerm* term) {
+    return visitPinShapes(inst, pin, term, [&](const auto& port) {
+      appendRoutingShape(port, append);
+      return false;
+    });
+  });
   return result;
+}
+
+auto copyPlacedMetal(const Point<int>& canonical, idb::IdbCoordinate<int32_t> average, const auto& visit_shapes)
+    -> std::optional<std::vector<ClockWirePinMetal>>
+{
+  const auto dx = static_cast<int64_t>(canonical.get_x()) - average.get_x();
+  const auto dy = static_cast<int64_t>(canonical.get_y()) - average.get_y();
+  std::vector<ClockWirePinMetal> result;
+  visit_shapes([&](const idb::IdbPin::PortShape& port) {
+    appendRoutingShape(port, [&](ClockWirePinMetal metal) {
+      metal.rect.xmin += dx;
+      metal.rect.xmax += dx;
+      metal.rect.ymin += dy;
+      metal.rect.ymax += dy;
+      result.push_back(metal);
+    });
+  });
+  return result.empty() ? std::nullopt : std::optional{std::move(result)};
 }
 
 auto appendConnectedTrunk(idb::IdbNet& net, std::vector<ClockWirePinMetal>& access) -> void
@@ -168,8 +283,8 @@ auto appendConnectedTrunk(idb::IdbNet& net, std::vector<ClockWirePinMetal>& acce
     layers[metal.layer_id].insert({indexBox(metal.rect), groups.size() - 1});
     groups.back().push_back(metal);
   };
-  for (auto* wire : net.get_special_wire_list()->get_wire_list()) {
-    for (auto* segment : wire->get_segment_list()) {
+  for (auto* wire : net.special_wires()) {
+    for (auto* segment : wire->segments()) {
       if (auto id = layerId(segment->get_layer())) {
         for (const auto& rect : segment->get_metal_rects()) {
           if (auto box = routingRect(&rect)) {
@@ -182,8 +297,8 @@ auto appendConnectedTrunk(idb::IdbNet& net, std::vector<ClockWirePinMetal>& acce
         auto bottom = via->get_bottom_layer_shape();
         auto top = via->get_top_layer_shape();
         groups.emplace_back();
-        appendRoutingShape(&bottom, append);
-        appendRoutingShape(&top, append);
+        appendRoutingShape({&bottom}, append);
+        appendRoutingShape({&top}, append);
       }
     }
   }
@@ -203,23 +318,16 @@ auto appendConnectedTrunk(idb::IdbNet& net, std::vector<ClockWirePinMetal>& acce
 
 auto copyPlacedPin(idb::IdbPin* pin, const Point<int>& canonical) -> std::optional<std::vector<ClockWirePinMetal>>
 {
-  if (pin == nullptr || pin->get_average_coordinate() == nullptr)
+  if (pin == nullptr || pin->get_average_coordinate() == nullptr) {
     return std::nullopt;
-  const auto dx = static_cast<int64_t>(canonical.get_x()) - pin->get_average_coordinate()->get_x();
-  const auto dy = static_cast<int64_t>(canonical.get_y()) - pin->get_average_coordinate()->get_y();
-  std::vector<ClockWirePinMetal> result;
-  const idb::IdbRoutingGeometry geometry(pin);
-  for (const auto& [layer, rect] : geometry.rectangles()) {
-    auto id = layerId(layer);
-    if (id && routingRect(&rect)) {
-      result.push_back({*id, {rect.get_low_x() + dx, rect.get_low_y() + dy, rect.get_high_x() + dx, rect.get_high_y() + dy}});
-    }
   }
-  // Fixed metal stays in design coordinates if a candidate cell moves.
-  if (auto* net = pin->get_net(); net && net->has_special_wires() && !dx && !dy) {
-    appendConnectedTrunk(*net, result);
+  auto result = copyPlacedMetal(canonical, *pin->get_average_coordinate(), [&](const auto& visit) { pin->visit_port_shapes(visit); });
+  // Only the placed pin can touch the fixed trunk at its original coordinates.
+  if (auto* net = pin->get_net(); result && net && net->has_special_wires() && canonical.get_x() == pin->get_average_coordinate()->get_x()
+                                  && canonical.get_y() == pin->get_average_coordinate()->get_y()) {
+    appendConnectedTrunk(*net, *result);
   }
-  return result.empty() ? std::nullopt : std::optional{std::move(result)};
+  return result;
 }
 
 auto mergeCollinearObstructions(std::vector<ClockWireRect>& rects, bool horizontal, bool merge_touching = true) -> void
@@ -285,6 +393,8 @@ struct MacroRouteObstructions
   LayerBoxes layers;
   int64_t lower_halo;
   int64_t upper_halo;
+  int64_t route_halo = 0;
+  std::vector<ClockWireRect> saturated_faces;
 
   auto channelBoxes() -> const std::vector<ClockWireRect>&
   {
@@ -322,7 +432,7 @@ auto routeHaloDistance(idb::IdbRouteHalo* halo, const std::vector<int32_t>& ids,
   return covers_direction ? std::max(0, halo->get_route_distance()) : 0;
 }
 
-auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool vertical, std::vector<ClockWireRect>& blocked) -> void
+auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool vertical, std::vector<ClockWireRect>& blocked, bool placement_halo_only) -> void
 {
   const auto across_channel = [vertical](ClockWireRect box) -> ClockWireRect {
     if (!vertical) {
@@ -334,8 +444,10 @@ auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool ver
   for (auto& lower : macros) {
     const auto lower_bounds = across_channel(lower.bounds);
     for (auto& upper : macros) {
-      const auto reach = lower.upper_halo + upper.lower_halo;
-      if (&lower == &upper || reach <= 0) {
+      const auto route_reach = lower.route_halo + upper.route_halo;
+      const auto full_reach = std::max(lower.route_halo, lower.upper_halo) + std::max(upper.route_halo, upper.lower_halo);
+      const auto reach = placement_halo_only ? full_reach : route_reach;
+      if (&lower == &upper || reach <= 0 || (placement_halo_only && full_reach <= route_reach)) {
         continue;
       }
       const auto upper_bounds = across_channel(upper.bounds);
@@ -350,7 +462,8 @@ auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool ver
           const auto b = across_channel(second);
           const auto overlap_low = std::max(a.ymin, b.ymin);
           const auto overlap_high = std::min(a.ymax, b.ymax);
-          if (a.xmax >= b.xmin || b.xmin - a.xmax > reach || overlap_low >= overlap_high)
+          const auto gap = b.xmin - a.xmax;
+          if (gap <= 0 || gap > reach || (placement_halo_only && gap <= route_reach) || overlap_low >= overlap_high)
             continue;
           // Include the already blocked faces in the shared strip. The route index uses
           // open bounds, so a gap-only rectangle would leave a seam at either face.
@@ -361,11 +474,69 @@ auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool ver
   }
 }
 
+auto appendSaturatedSlits(std::span<const MacroRouteObstructions> macros, bool vertical, const ClockWireTechnology& technology, const std::vector<int32_t>& ids,
+                          std::vector<ClockWireRect>& blocked) -> void
+{
+  std::vector<const ClockWireLayer*> layers;
+  int64_t pitch = std::numeric_limits<int64_t>::max();
+  for (const auto& layer : technology.layers) {
+    if (layer.preferred_pitch_dbu > 0 && std::ranges::find(ids, layer.id) != ids.end()) {
+      pitch = std::min<int64_t>(pitch, layer.preferred_pitch_dbu);
+      layers.push_back(&layer);
+    }
+  }
+  if (layers.empty()) {
+    return;
+  }
+  const auto across = [vertical](const ClockWireRect& box) { return vertical ? box : ClockWireRect{box.ymin, box.xmin, box.ymax, box.xmax}; };
+  using Face = std::pair<IndexBox, std::size_t>;
+  std::vector<Face> faces;
+  for (std::size_t macro = 0; macro < macros.size(); ++macro) {
+    for (const auto& face : macros[macro].saturated_faces) {
+      faces.emplace_back(indexBox(across(face)), macro);
+    }
+  }
+  // Index the facing edges so only nearby, overlapping faces compete for a track.
+  const auto near_edge = [](const Face& face) {
+    auto edge = face.first;
+    edge.max_corner().set<0>(edge.min_corner().get<0>());
+    return edge;
+  };
+  std::vector<Face> edges;
+  edges.reserve(faces.size());
+  for (const auto& face : faces) {
+    edges.emplace_back(near_edge(face), face.second);
+  }
+  const bgi::rtree<Face, bgi::quadratic<16>> index(edges.begin(), edges.end());
+  for (const auto& [face, owner] : faces) {
+    const auto low = face.max_corner().get<0>();
+    const auto ymin = face.min_corner().get<1>();
+    const auto ymax = face.max_corner().get<1>();
+    const auto window = indexBox({low + 1, ymin, low + pitch, ymax});
+    for (auto it = index.qbegin(bgi::intersects(window)); it != index.qend(); ++it) {
+      const auto high = it->first.min_corner().get<0>();
+      const auto bottom = std::max(ymin, it->first.min_corner().get<1>());
+      const auto top = std::min(ymax, it->first.max_corner().get<1>());
+      if (it->second == owner || bottom >= top || high - low >= pitch
+          || std::ranges::any_of(layers, [&](const ClockWireLayer* layer) { return NearestClockTrack(*layer, vertical, low, low, high).has_value(); })) {
+        continue;
+      }
+      // Absorb the shared faces into the open obstruction without widening its span.
+      blocked.push_back(across({low - 1, bottom, high + 1, top}));
+    }
+  }
+}
+
 // ClockRouteObstacles treats its stored bounds as open. At an integer
 // center just outside a closed physical keepout there is one DBU of room.
+auto physicalCenterlineKeepout(const ClockWireRect& metal, const ClockWireRect& footprint) -> ClockWireRect
+{
+  return {metal.xmin - footprint.xmax - 1, metal.ymin - footprint.ymax - 1, metal.xmax - footprint.xmin + 1, metal.ymax - footprint.ymin + 1};
+}
+
 auto centerlineKeepout(const ClockWireRect& metal, const ClockWireRect& footprint, const ClockWireTechnology& technology) -> ClockWireRect
 {
-  ClockWireRect result{metal.xmin - footprint.xmax - 1, metal.ymin - footprint.ymax - 1, metal.xmax - footprint.xmin + 1, metal.ymax - footprint.ymin + 1};
+  const auto result = physicalCenterlineKeepout(metal, footprint);
   const auto snap_outward = [&](int64_t coordinate, bool vertical, bool below) -> int64_t {
     const auto& layer = technology.layers[vertical ? technology.vertical_layer : technology.horizontal_layer];
     const auto low = below ? std::numeric_limits<int>::min() : coordinate;
@@ -484,21 +655,15 @@ auto Wrapper::queryClockPinAccessObstructions(const ClockWireTechnology& technol
         || (!inst->is_placed() && !inst->is_fixed() && !inst->is_cover())) {
       continue;
     }
-    for (auto* shape : inst->get_obs_box_list()) {
-      const auto id = layerId(shape);
-      if (!id || (*id != technology.layers[h].id && *id != technology.layers[v].id)) {
-        continue;
+    appendMacroObstructions(*inst, [&](const ClockWirePinMetal& metal) {
+      if (metal.layer_id != technology.layers[h].id && metal.layer_id != technology.layers[v].id) {
+        return;
       }
-      const bool horizontal = *id == technology.layers[h].id;
+      const bool horizontal = metal.layer_id == technology.layers[h].id;
       const auto margin = conductorRadius(technology, horizontal ? h : v, width_um);
       auto& blocked = horizontal ? result.horizontal_blocked : result.vertical_blocked;
-      for (const auto* rect : shape->get_rect_list()) {
-        if (rect != nullptr && rect->get_width() > 0 && rect->get_height() > 0) {
-          const ClockWireRect bounds{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()};
-          blocked.push_back(centerlineKeepout(bounds, {-margin, -margin, margin, margin}, technology));
-        }
-      }
-    }
+      blocked.push_back(centerlineKeepout(metal.rect, {-margin, -margin, margin, margin}, technology));
+    });
   }
   for (auto* blocked : {&result.horizontal_blocked, &result.vertical_blocked}) {
     mergeCollinearObstructions(*blocked, true, false);
@@ -535,7 +700,7 @@ auto Wrapper::collectSpecialNetRoutingMetal() const -> const std::vector<ClockWi
     if (net == nullptr || net->get_wire_list() == nullptr) {
       continue;
     }
-    appendFixedMetal(*net->get_wire_list(), append);
+    appendFixedMetal(net->get_wire_list()->get_wire_list(), append);
   }
   return result;
 }
@@ -574,11 +739,12 @@ auto Wrapper::collectSaturatedMacroBypassKeepouts(const ClockWireTechnology& tec
     }
     const auto authority = queryConfiguredSignalRoutingAuthority();
     const auto dbu_per_um = technology.dbu_per_um;
+    MasterPinOrder pin_orders;
     for (auto* inst : instances->get_instance_list()) {
       if (!isPlacedMacro(inst)) {
         continue;
       }
-      const auto macro = macroRoutingMetal(*inst);
+      const auto macro = macroRoutingMetal(*inst, pin_orders);
       for (const bool horizontal : {false, true}) {
         const auto direction = static_cast<std::size_t>(horizontal);
         if (upper[direction].empty() || configured[direction].empty()) {
@@ -647,56 +813,63 @@ auto Wrapper::queryClockBypassFixedMetal(const ClockWireTechnology& technology, 
 }
 
 auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances,
-                                         const ClockWireTechnology* technology) const -> std::optional<std::vector<ClockWireFixedMetal>>
+                                         const std::unordered_set<std::string_view>* relevant_instances, const ClockWireTechnology* technology) const
+    -> std::optional<std::vector<ClockWireFixedMetal>>
 {
   if (_idb_design == nullptr || _idb_design->get_instance_list() == nullptr || _idb_design->get_io_pin_list() == nullptr)
     return std::nullopt;
   if (movable_core_instances != nullptr)
     movable_core_instances->clear();
   std::vector<ClockWireFixedMetal> result;
-  const auto append = [&](idb::IdbPin* pin, const std::string& name, const std::string& inst_name, bool hard_obstacle = true) -> void {
-    if (pin == nullptr)
-      return;
-    const auto net = pin->get_net() == nullptr ? pin->get_net_name() : pin->get_net()->get_net_name();
-    for (auto* shape : pin->get_port_box_list()) {
-      const auto layer = layerId(shape);
-      if (!layer)
-        continue;
-      for (const auto* rect : shape->get_rect_list()) {
-        if (rect != nullptr && rect->get_width() > 0 && rect->get_height() > 0) {
-          if (!hard_obstacle && movable_core_instances != nullptr) {
-            movable_core_instances->insert(inst_name);
-            return;
-          }
-          result.push_back({name, net, {*layer, {rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()}}, inst_name, hard_obstacle});
-        }
-      }
-    }
-  };
+  MasterPinOrder pin_orders;
   for (auto* inst : _idb_design->get_instance_list()->get_instance_list()) {
-    if (inst == nullptr || inst->get_pin_list() == nullptr)
+    if (inst == nullptr)
       continue;
     const auto status = inst->get_status();
     if (status != idb::IdbPlacementStatus::kPlaced && status != idb::IdbPlacementStatus::kFixed && status != idb::IdbPlacementStatus::kCover)
       continue;
     const bool hard = status != idb::IdbPlacementStatus::kPlaced || inst->get_cell_master() == nullptr || !inst->get_cell_master()->is_core();
-    for (auto* pin : inst->get_pin_list()->get_pin_list()) {
-      if (pin != nullptr)
-        append(pin, inst->get_name() + '/' + pin->get_pin_name(), inst->get_name(), hard);
-      if (!hard && movable_core_instances != nullptr && movable_core_instances->contains(inst->get_name()))
-        break;
+    const auto& inst_name = inst->get_name();
+    if (!hard && movable_core_instances != nullptr) {
+      if (relevant_instances != nullptr && !relevant_instances->contains(inst_name)) {
+        continue;
+      }
+      visitInstancePins(*inst, pin_orders, [&](idb::IdbPin* pin, idb::IdbTerm* term) {
+        if (!visitPinShapes(*inst, pin, term, [](const auto& port) { return visitRoutingShape(port, [](const auto&) { return true; }); })) {
+          return false;
+        }
+        movable_core_instances->insert(inst_name);
+        return true;
+      });
+      continue;
     }
-    appendMacroObstructions(*inst, [&](const ClockWirePinMetal& metal) -> void { result.push_back({{}, {}, metal, inst->get_name(), true}); });
+    visitInstancePins(*inst, pin_orders, [&](idb::IdbPin* pin, idb::IdbTerm* term) {
+      std::string name;
+      return visitPinShapes(*inst, pin, term, [&](const auto& port) {
+        appendRoutingShape(port, [&](const ClockWirePinMetal& metal) {
+          if (name.empty()) {
+            name = inst_name + '/' + (pin == nullptr ? term->get_name() : pin->get_pin_name());
+          }
+          // An unmaterialized PG pin has no attached net or explicit net name.
+          result.push_back({name, pin == nullptr ? std::string{} : pin->get_net_name(), metal, inst_name, hard});
+        });
+        return false;
+      });
+    });
+    appendMacroObstructions(*inst, [&](const ClockWirePinMetal& metal) -> void { result.push_back({{}, {}, metal, inst_name, true}); });
   }
   for (auto* pin : _idb_design->get_io_pin_list()->get_pin_list()) {
-    if (pin != nullptr)
-      append(pin, pin->get_pin_name(), "");
+    if (pin != nullptr) {
+      pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) {
+        appendRoutingShape(port, [&](const ClockWirePinMetal& metal) { result.push_back({pin->get_pin_name(), pin->get_net_name(), metal, {}}); });
+      });
+    }
   }
   // The global macro/bypass slabs have no net identity. Only the physical
   // index can exempt a clock from its own fixed trunk on every routing layer.
   if (auto* nets = _idb_design->get_net_list()) {
     for (auto* net : nets->get_net_list()) {
-      if (net && (net->has_special_wires() || net->get_wire_list()->get_num())) {
+      if (net && (net->has_special_wires() || !net->wires().empty())) {
         const auto add_metal = [&](ClockWirePinMetal metal) {
           // Base-layer detours test the actual wire footprint. Upper bypasses
           // already include spacing in their search envelope. The index uses
@@ -715,10 +888,10 @@ auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movabl
           }
           result.push_back({{}, net->get_net_name(), metal, {}, true});
         };
-        appendFixedMetal(*net->get_special_wire_list(), add_metal);
+        appendFixedMetal(net->special_wires(), add_metal);
         // Existing foreign routed nets block a candidate; the index exempts
         // the owner when its own ordinary routing is replaced.
-        appendFixedMetal(*net->get_wire_list(), add_metal);
+        appendFixedMetal(net->wires(), add_metal);
       }
     }
   }
@@ -728,9 +901,71 @@ auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movabl
 auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_layers, std::optional<double> wire_width_um,
                                           ClockMacroBypassPolicy bypass_policy) const -> ClockRouteObstructions
 {
+  const std::scoped_lock cache_guard(_clock_route_obstruction_mutex);
+  const RouteObstructionKey key{clock_layers, wire_width_um ? std::optional{std::bit_cast<std::uint64_t>(*wire_width_um)} : std::nullopt, bypass_policy};
   ClockRouteObstructions result;
   if (_idb_layout == nullptr || _idb_layout->get_layers() == nullptr || _idb_design == nullptr || _idb_design->get_instance_list() == nullptr)
     return result;
+  const auto& instances = _idb_design->get_instance_list()->get_instance_list();
+  std::vector<idb::IdbInstance*> macros;
+  for (auto* inst : instances) {
+    if (isPlacedMacro(inst)) {
+      macros.push_back(inst);
+    }
+  }
+  std::vector<MetalByLayer> raw_metal(macros.size());
+  std::vector<std::exception_ptr> geometry_errors(macros.size());
+  const auto workers = static_cast<int>(queryParallelWorkerCount());
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers) if (!omp_in_parallel() && workers > 1 && macros.size() > 1)
+  for (std::ptrdiff_t index = 0; index < std::ssize(macros); ++index) {
+    try {
+      MasterPinOrder pin_orders;
+      raw_metal[index] = macroRoutingMetal(*macros[index], pin_orders);
+    } catch (...) {
+      geometry_errors[index] = std::current_exception();
+    }
+  }
+  // iDB callers can update macro shapes and halos between queries without
+  // rebinding the wrapper. Compare the exact live inputs before reuse.
+  std::vector<int64_t> geometry;
+  geometry.push_back(static_cast<int64_t>(macros.size()));
+  for (std::size_t index = 0; index < macros.size(); ++index) {
+    if (geometry_errors[index]) {
+      std::rethrow_exception(geometry_errors[index]);
+    }
+    auto* inst = macros[index];
+    auto* origin = inst->get_coordinate();
+    auto* halo = inst->get_halo();
+    auto* route_halo = inst->get_route_halo();
+    const bool hard = halo != nullptr && !halo->is_soft();
+    const bool routed = route_halo != nullptr && route_halo->get_layer_bottom() != nullptr && route_halo->get_layer_top() != nullptr;
+    geometry.insert(geometry.end(), {static_cast<int64_t>(reinterpret_cast<std::uintptr_t>(inst)),
+                                     static_cast<int64_t>(reinterpret_cast<std::uintptr_t>(inst->get_cell_master())), static_cast<int64_t>(inst->get_orient()),
+                                     origin != nullptr ? origin->get_x() : 0, origin != nullptr ? origin->get_y() : 0, hard ? halo->get_extend_lef() : 0,
+                                     hard ? halo->get_extend_bottom() : 0, hard ? halo->get_extend_right() : 0, hard ? halo->get_extend_top() : 0,
+                                     routed ? route_halo->get_route_distance() : 0, routed ? route_halo->get_layer_bottom()->get_order() : 0,
+                                     routed ? route_halo->get_layer_top()->get_order() : 0, static_cast<int64_t>(raw_metal[index].size())});
+    for (const auto& [layer, boxes] : raw_metal[index]) {
+      geometry.insert(geometry.end(), {layer, static_cast<int64_t>(boxes.size())});
+      for (const auto& box : boxes) {
+        geometry.insert(geometry.end(), {box.xmin, box.ymin, box.xmax, box.ymax});
+      }
+    }
+  }
+  if (geometry == _clock_route_macro_geometry) {
+    if (const auto cached = _clock_route_obstructions.find(key); cached != _clock_route_obstructions.end()) {
+      return cached->second;
+    }
+  } else {
+    _clock_route_obstructions.clear();
+    if (!_clock_route_macro_geometry.empty()) {
+      _clock_bypass_cache.reset();
+    }
+    _clock_route_macro_geometry = std::move(geometry);
+  }
+  if (macros.empty()) {
+    return result;
+  }
   std::vector<idb::IdbLayerRouting*> layers;
   for (auto* raw : _idb_layout->get_layers()->get_routing_layers()) {
     if (auto* layer = dynamic_cast<idb::IdbLayerRouting*>(raw); layer != nullptr)
@@ -785,23 +1020,83 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
   std::vector<MacroRouteObstructions> vertical_macros;
   std::vector<MacroRouteObstructions> horizontal_macros;
   const auto* saturated = technology && capacity_aware ? &collectSaturatedMacroBypassKeepouts(*technology, wire_width_um) : nullptr;
-  for (auto* inst : _idb_design->get_instance_list()->get_instance_list()) {
-    if (!isPlacedMacro(inst))
-      continue;
-    auto boxes_by_layer = macroRoutingMetal(*inst);
+  struct MacroMetal
+  {
+    MetalByLayer original;
+    MetalByLayer merged;
+  };
+  using MacroKey = std::pair<const idb::IdbCellMaster*, idb::IdbOrient>;
+  std::map<MacroKey, std::shared_ptr<const MacroMetal>> master_metal;
+  std::mutex master_mutex;
+  struct MacroResult
+  {
+    ClockRouteObstructions obstructions;
+    std::vector<MacroRouteObstructions> vertical;
+    std::vector<MacroRouteObstructions> horizontal;
+    std::exception_ptr error;
+  };
+  const auto collect_macro = [&](std::size_t index, MacroResult& output) {
+    auto* inst = macros[index];
+    auto boxes_by_layer = std::move(raw_metal[index]);
+    auto* origin = inst->get_coordinate();
+    const auto translate = [](MetalByLayer& metal, int64_t x, int64_t y) {
+      for (auto& [layer, boxes] : metal) {
+        for (auto& box : boxes) {
+          box.xmin += x;
+          box.xmax += x;
+          box.ymin += y;
+          box.ymax += y;
+        }
+      }
+    };
+    const auto merge = [](MetalByLayer& metal) {
+      for (auto& [layer, boxes] : metal) {
+        mergeCollinearObstructions(boxes, true);
+        mergeCollinearObstructions(boxes, false);
+      }
+    };
+    const std::vector<ClockWirePinMetal>* added_metal = nullptr;
     if (saturated != nullptr) {
       if (const auto found = saturated->find(inst->get_name()); found != saturated->end()) {
-        for (const auto& piece : found->second) {
+        added_metal = &found->second;
+      }
+    }
+    if (origin != nullptr && added_metal == nullptr) {
+      const int64_t x = origin->get_x();
+      const int64_t y = origin->get_y();
+      translate(boxes_by_layer, -x, -y);
+      const MacroKey master{inst->get_cell_master(), inst->get_orient()};
+      std::shared_ptr<const MacroMetal> prepared;
+      {
+        const std::scoped_lock lock(master_mutex);
+        if (const auto found = master_metal.find(master); found != master_metal.end()) {
+          prepared = found->second;
+        }
+      }
+      if (prepared && prepared->original == boxes_by_layer) {
+        boxes_by_layer = prepared->merged;
+      } else if (!prepared) {
+        auto prototype = std::make_shared<MacroMetal>();
+        prototype->original = boxes_by_layer;
+        merge(boxes_by_layer);
+        prototype->merged = boxes_by_layer;
+        const std::scoped_lock lock(master_mutex);
+        master_metal.try_emplace(master, std::move(prototype));
+      } else {
+        // Per-instance shapes can override a master's metal.
+        merge(boxes_by_layer);
+      }
+      translate(boxes_by_layer, x, y);
+    } else {
+      if (added_metal != nullptr) {
+        for (const auto& piece : *added_metal) {
           boxes_by_layer[piece.layer_id].push_back(piece.rect);
         }
       }
-    }
-    for (auto& [layer, boxes] : boxes_by_layer) {
-      mergeCollinearObstructions(boxes, true);
-      mergeCollinearObstructions(boxes, false);
+      merge(boxes_by_layer);
     }
     if (technology)
-      appendViaKeepouts(*technology, boxes_by_layer, wire_width_um, result.via_blocked);
+      appendViaKeepouts(*technology, boxes_by_layer, wire_width_um, output.obstructions.via_blocked);
     auto* halo = inst->get_halo();
     const bool hard_halo = halo != nullptr && !halo->is_soft();
     // Intersect the metal unions across layers with the same routing direction.
@@ -838,31 +1133,100 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
       }
       blocked.insert(blocked.end(), common.begin(), common.end());
       const auto bounds = obstructionBounds(common);
+      std::vector<ClockWireRect> saturated_faces;
+      if (added_metal != nullptr) {
+        const auto first
+            = std::ranges::find_if(*added_metal, [&](const ClockWirePinMetal& metal) { return std::ranges::find(ids, metal.layer_id) != ids.end(); });
+        if (first != added_metal->end()) {
+          // All saturated upper layers of this direction carry copies of the
+          // same footprint. Use the smallest eligible clearance to test the
+          // physical slit before rounding the obstruction to the base grid.
+          const auto radius = [&] {
+            int64_t minimum = std::numeric_limits<int64_t>::max();
+            for (const auto id : ids) {
+              const auto margin = margins.find(id);
+              minimum = std::min(minimum, margin == margins.end() ? 0 : margin->second);
+            }
+            return minimum;
+          }();
+          for (const auto& metal : *added_metal) {
+            if (metal.layer_id == first->layer_id) {
+              saturated_faces.push_back(physicalCenterlineKeepout(metal.rect, {-radius, -radius, radius, radius}));
+            }
+          }
+        }
+      }
       if (layer_boxes.size() == 1 || !technology) {
         layer_boxes.clear();
         layer_boxes.push_back(std::move(common));
       }
       const auto route_halo = routeHaloDistance(inst->get_route_halo(), ids, layers);
-      macros.push_back({bounds, std::move(layer_boxes), std::max<int64_t>(route_halo, lower_halo), std::max<int64_t>(route_halo, upper_halo)});
+      macros.push_back({bounds, std::move(layer_boxes), lower_halo, upper_halo, route_halo, std::move(saturated_faces)});
     };
-    append_blocked(vertical_ids, result.vertical_blocked, vertical_macros, hard_halo ? halo->get_extend_lef() : 0, hard_halo ? halo->get_extend_right() : 0,
-                   false);
-    append_blocked(horizontal_ids, result.horizontal_blocked, horizontal_macros, hard_halo ? halo->get_extend_bottom() : 0,
+    append_blocked(vertical_ids, output.obstructions.vertical_blocked, output.vertical, hard_halo ? halo->get_extend_lef() : 0,
+                   hard_halo ? halo->get_extend_right() : 0, false);
+    append_blocked(horizontal_ids, output.obstructions.horizontal_blocked, output.horizontal, hard_halo ? halo->get_extend_bottom() : 0,
                    hard_halo ? halo->get_extend_top() : 0, true);
-  }
-  appendPinchedChannels(vertical_macros, true, result.vertical_blocked);
-  appendPinchedChannels(horizontal_macros, false, result.horizontal_blocked);
-  if (technology) {
-    result.vertical_blocked = BuildClockWireBlockedSlabs(result.vertical_blocked, false);
-    result.horizontal_blocked = BuildClockWireBlockedSlabs(result.horizontal_blocked, true);
-    result.via_blocked = BuildClockViaBlockedSlabs(result.via_blocked);
-  } else {
-    for (auto* blocked : {&result.vertical_blocked, &result.horizontal_blocked, &result.via_blocked}) {
-      mergeCollinearObstructions(*blocked, true, true);
-      mergeCollinearObstructions(*blocked, false, true);
+  };
+  const auto append = [](auto& dst, auto& src) { dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end())); };
+  constexpr std::size_t macro_batch_size = 128U;
+  for (std::size_t first_macro = 0; first_macro < macros.size(); first_macro += macro_batch_size) {
+    std::vector<MacroResult> batch(std::min(macro_batch_size, macros.size() - first_macro));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers) if (!omp_in_parallel() && workers > 1 && batch.size() > 1)
+    for (std::ptrdiff_t i = 0; i < std::ssize(batch); ++i) {
+      try {
+        collect_macro(first_macro + i, batch[i]);
+      } catch (...) {
+        batch[i].error = std::current_exception();
+      }
+    }
+    for (auto& macro : batch) {
+      if (macro.error) {
+        std::rethrow_exception(macro.error);
+      }
+      append(result.vertical_blocked, macro.obstructions.vertical_blocked);
+      append(result.horizontal_blocked, macro.obstructions.horizontal_blocked);
+      append(result.via_blocked, macro.obstructions.via_blocked);
+      append(vertical_macros, macro.vertical);
+      append(horizontal_macros, macro.horizontal);
     }
   }
-  return result;
+  appendPinchedChannels(vertical_macros, true, result.vertical_blocked, false);
+  appendPinchedChannels(horizontal_macros, false, result.horizontal_blocked, false);
+  if (capacity_aware && technology) {
+    appendSaturatedSlits(vertical_macros, true, *technology, vertical_ids, result.vertical_blocked);
+    appendSaturatedSlits(horizontal_macros, false, *technology, horizontal_ids, result.horizontal_blocked);
+  }
+  const auto physical_vertical_count = result.vertical_blocked.size();
+  const auto physical_horizontal_count = result.horizontal_blocked.size();
+  appendPinchedChannels(vertical_macros, true, result.vertical_blocked, true);
+  appendPinchedChannels(horizontal_macros, false, result.horizontal_blocked, true);
+  result.has_placement_halo_pinch = result.vertical_blocked.size() > physical_vertical_count || result.horizontal_blocked.size() > physical_horizontal_count;
+  const auto finalize_blocked = [&](std::vector<ClockWireRect>& rects, bool across_x) -> void {
+    if (technology) {
+      rects = BuildClockWireBlockedSlabs(rects, across_x);
+    } else {
+      mergeCollinearObstructions(rects, true, true);
+      mergeCollinearObstructions(rects, false, true);
+    }
+  };
+  if (result.has_placement_halo_pinch) {
+    result.physical_vertical_blocked.assign(result.vertical_blocked.begin(),
+                                            result.vertical_blocked.begin() + static_cast<std::ptrdiff_t>(physical_vertical_count));
+    result.physical_horizontal_blocked.assign(result.horizontal_blocked.begin(),
+                                              result.horizontal_blocked.begin() + static_cast<std::ptrdiff_t>(physical_horizontal_count));
+    finalize_blocked(result.physical_vertical_blocked, false);
+    finalize_blocked(result.physical_horizontal_blocked, true);
+  }
+  finalize_blocked(result.vertical_blocked, false);
+  finalize_blocked(result.horizontal_blocked, true);
+  if (technology) {
+    result.via_blocked = BuildClockViaBlockedSlabs(result.via_blocked);
+  } else {
+    mergeCollinearObstructions(result.via_blocked, true, true);
+    mergeCollinearObstructions(result.via_blocked, false, true);
+  }
+  return _clock_route_obstructions.try_emplace(key, std::move(result)).first->second;
 }
 
 auto Wrapper::queryClockPinAccess(const std::string& inst_name, const std::string& master_name, const std::string& pin_name, const Point<int>& canonical,
@@ -877,7 +1241,24 @@ auto Wrapper::queryClockPinAccess(const std::string& inst_name, const std::strin
     auto* inst = _idb_design->get_instance_list()->find_instance(inst_name);
     if (inst == nullptr || inst->get_cell_master() == nullptr || inst->get_cell_master()->get_name() != master_name)
       return std::nullopt;
-    return copyPlacedPin(inst->get_pin_by_term(pin_name), canonical);
+    if (auto* pin = inst->get_existing_pin_list()->find_pin_by_term(pin_name)) {
+      return copyPlacedPin(pin, canonical);
+    }
+    auto* master = inst->get_cell_master();
+    auto* term = master->findTerm(pin_name);
+    if (term == nullptr || !isPowerOrGround(term) || (!inst->is_placed() && !inst->is_fixed() && !inst->is_cover())) {
+      return std::nullopt;
+    }
+    auto average = term->get_average_position();
+    average.set_xy(average.get_x() + inst->get_coordinate()->get_x(), average.get_y() + inst->get_coordinate()->get_y());
+    idb::IdbOrientTransform transform(inst->get_orient(), inst->get_coordinate(), master->get_width(), master->get_height());
+    transform.transformCoordinate(&average);
+    return copyPlacedMetal(canonical, average, [&](const auto& visit) {
+      visitTermShapes(*inst, *term, [&](const auto& port) {
+        visit(port);
+        return false;
+      });
+    });
   }
   if (_idb_layout == nullptr || _idb_layout->get_cell_master_list() == nullptr)
     return std::nullopt;

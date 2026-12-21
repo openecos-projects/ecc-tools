@@ -78,7 +78,7 @@ std::string objectFullName(Database& database, Tcl_Obj* object)
     case SdcObjectType::kPin: {
       const auto pin = network.pins().find(name);
       if (pin != network.pins().end() && pin->second.get_is_port() == (type == SdcObjectType::kPort))
-        return type == SdcObjectType::kPort ? name : pin->second.get_instance_name() + "/" + pin->second.get_pin_name();
+        return type == SdcObjectType::kPort ? name : pin->second.get_instance_name(database.strings()) + "/" + pin->second.get_pin_name(database.strings());
       if (type == SdcObjectType::kPin) {
         const auto boundary = network.hierarchyPins().find(name);
         if (boundary != network.hierarchyPins().end())

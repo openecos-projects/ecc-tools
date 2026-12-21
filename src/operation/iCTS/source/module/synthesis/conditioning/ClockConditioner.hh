@@ -24,10 +24,11 @@
 namespace icts {
 
 class Clock;
+class ClockPlacementCache;
 class Config;
 class Design;
 class Wrapper;
 
-auto ConditionClockNetwork(Design& design, Clock& clock, Wrapper& wrapper, const Config& config) -> std::string;
+auto ConditionClockNetwork(Design& design, Clock& clock, Wrapper& wrapper, const Config& config, ClockPlacementCache* placement_cache = nullptr) -> std::string;
 
 }  // namespace icts

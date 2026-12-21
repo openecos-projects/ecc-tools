@@ -51,6 +51,9 @@ void register_idb(py::module& m)
   m.def("gds_save", saveGDSII, py::arg("gds_name"), py::arg("layer_map_path"));
   m.def("json_save", saveJson, py::arg("path"));
   m.def("replay_geometry", replayGeometry);
+  m.def("supports_gzip_spef", [] { return true; });
+  m.def("supports_gzip_instance_power", [] { return true; });
+  m.def("export_geometry_drc_display", exportGeometryDrcDisplay, py::arg("output_path"));
   m.def("geometry_snapshot_save", saveGeometrySnapshot, py::arg("output_dir"), py::arg("include_drc") = false,
         py::arg("thumbnail_path") = py::none(), py::arg("clock_tree_stage") = py::none(), py::arg("clock_tree_graph") = py::none());
   m.def("place_instance", placeInstance, py::arg("inst_name"), py::arg("llx"), py::arg("lly"), py::arg("orient"), py::arg("cellmaster"),
@@ -87,15 +90,7 @@ void register_idb_op(pybind11::module& m)
   pybind11::class_<idm::DataManager>(m, "DataManager").def(pybind11::init<>());
 
   m.def("get_dmInst", &getDMInst, "A function which returns a DataManager instance", pybind11::return_value_policy::reference);
-  m.def(
-      "write_placement_back",
-      [](idm::DataManager* db, pybind11::array_t<float, pybind11::array::c_style | pybind11::array::forcecast> const& x,
-         pybind11::array_t<float, pybind11::array::c_style | pybind11::array::forcecast> const& y) {
-        return write_placement_back(db, x, y);
-      },
-      "Write Placement Solution (float)");
-
-  // m.def("write_placement_back", &write_placement_back, "A function which returns a DataManager instance");
+  m.def("write_placement_back", &write_placement_back, "Write placement in DBU. Fractional coordinates are truncated toward zero.");
 }
 
 }  // namespace python_interface

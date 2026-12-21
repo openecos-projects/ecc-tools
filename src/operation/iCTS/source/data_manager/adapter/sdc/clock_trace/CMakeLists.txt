@@ -22,4 +22,5 @@ target_link_libraries(
   icts_source_toolkit_logger
   idb
   liberty
+  OpenMP::OpenMP_CXX
 )

@@ -74,11 +74,12 @@ void MJInterface::initMJ(std::map<std::string, std::any> config_map)
   MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void MJInterface::insertFiller(std::map<std::string, std::any> config_map)
+MJInterface::FillResult MJInterface::insertFiller(std::map<std::string, std::any> config_map)
 {
   FillerInserter::initInst();
-  MJFI.insert(config_map);
+  const auto stats = MJFI.insert(config_map);
   FillerInserter::destroyInst();
+  return {stats.inserted, stats.unfilled_sites, stats.short_gaps, stats.inserted_area_dbu2};
 }
 
 void MJInterface::insertMetal(std::map<std::string, std::any> config_map)
@@ -564,9 +565,8 @@ void MJInterface::wrapCutRouteList(DCNet& net)
     constexpr bool special = std::is_same_v<decltype(list), idb::IdbSpecialWireList*>;
     const auto& wires = list->get_wire_list();
     for (size_t i = 0; i < wires.size(); ++i) {
-      const auto& segments = wires[i]->get_segment_list();
-      for (size_t j = 0; j < segments.size(); ++j) {
-        auto* segment = segments[j];
+      int32_t j = 0;
+      for (auto* segment : wires[i]->segments()) {
         auto* layer = segment->get_layer();
         if ((!layer || !layer->is_routing()) && !(special && !layer && segment->is_via() && segment->get_point_list().size() <= 1)) {
           MJLOG.error(Loc::current(), "Missing routing layer on net ", net.get_name());
@@ -575,7 +575,7 @@ void MJInterface::wrapCutRouteList(DCNet& net)
         route.set_special_wire(special);
         route.set_mask(segment->get_mask());
         route.set_wire_idx(static_cast<int32_t>(i));
-        route.set_segment_idx(static_cast<int32_t>(j));
+        route.set_segment_idx(j++);
         if (layer)
           route.set_layer_name(layer->get_name());
         if constexpr (special) {
@@ -619,7 +619,9 @@ void MJInterface::wrapCutRouteList(DCNet& net)
   } else {
     auto* owner = design->get_net_list()->get_net_list()[net.get_source_idx()];
     append(owner->get_wire_list());
-    append(owner->get_special_wire_list());
+    if (owner->has_special_wires()) {
+      append(owner->get_special_wire_list());
+    }
   }
 }
 

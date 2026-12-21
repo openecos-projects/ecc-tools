@@ -27,7 +27,9 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include "IdbArea.h"
 #include "idm.h"
+#include "idm_placement.h"
 
 namespace idm {
 
@@ -60,47 +62,29 @@ uint64_t DataManager::dieArea()
 
 double DataManager::dieAreaUm()
 {
-  int dbu = _design->get_units()->get_micron_dbu() < 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
-  auto* idb_die = _layout->get_die();
-  auto die_width = ((double) idb_die->get_width()) / dbu;
-  auto die_height = ((double) idb_die->get_height()) / dbu;
-
-  return die_width * die_height;
+  int dbu = _design->get_units()->get_micron_dbu() <= 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
+  return areaMicrons(dieArea(), dbu);
 }
 
-float DataManager::dieUtilization()
+double DataManager::dieUtilization()
 {
-  uint64_t inst_area = netlistInstArea() + timingInstArea();
-
-  float utilization = ((double) inst_area) / dieAreaUm();
-
-  return utilization;
+  return areaRatio(utilizationArea(_design->get_instance_list()), dieArea());
 }
 
 uint64_t DataManager::coreArea()
 {
-  IdbCore* core = _layout->get_core();
-
-  return core->get_bounding_box()->get_area();
+  return clippedCoreArea(*_layout);
 }
 
 double DataManager::coreAreaUm()
 {
-  int dbu = _design->get_units()->get_micron_dbu() < 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
-  auto idb_core_box = _layout->get_core()->get_bounding_box();
-  auto core_width = ((double) idb_core_box->get_width()) / dbu;
-  auto core_height = ((double) idb_core_box->get_height()) / dbu;
-
-  return core_width * core_height;
+  int dbu = _design->get_units()->get_micron_dbu() <= 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
+  return areaMicrons(coreArea(), dbu);
 }
 
-float DataManager::coreUtilization()
+double DataManager::coreUtilization()
 {
-  uint64_t inst_area = netlistInstArea() + timingInstArea();
-
-  float utilization = ((double) inst_area) / coreAreaUm();
-
-  return utilization;
+  return areaRatio(utilizationArea(_design->get_instance_list()), coreArea());
 }
 
 IdbRow* DataManager::createRow(string row_name, string site_name, int32_t orig_x, int32_t orig_y, IdbOrient site_orient, int32_t num_x,

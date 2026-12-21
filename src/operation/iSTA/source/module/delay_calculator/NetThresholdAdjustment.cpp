@@ -31,7 +31,7 @@ Thresholds pinThresholds(Database& database, const std::string& name)
 {
   auto& pin = database.network().pins().at(name);
   if (!pin.get_is_port()) {
-    auto& instance = database.network().instances().at(pin.get_instance_name());
+    auto& instance = database.network().instances().at(pin.get_instance_name(database.strings()));
     const auto cell = database.liberty().get_cell_map().find(instance.get_cell_name());
     if (cell != database.liberty().get_cell_map().end())
       return thresholds(cell->second, cell->second.get_library_name());

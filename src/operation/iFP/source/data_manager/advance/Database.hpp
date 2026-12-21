@@ -32,6 +32,13 @@
 
 namespace ifp {
 
+struct MacroRoutingBlockage
+{
+  std::string layer_name;
+  PlanarRect rect;
+  bool except_pg_net = true;
+};
+
 class Database
 {
  public:
@@ -45,9 +52,11 @@ class Database
   Die& get_die() { return _die; }
   Core& get_core() { return _core; }
   std::map<std::string, Site>& get_site_map() { return _site_map; }
+  std::vector<Track>& get_track_list() { return _track_list; }
   std::vector<Track>& get_new_track_list() { return _new_track_list; }
   std::vector<Row>& get_new_row_list() { return _new_row_list; }
   std::vector<Instance>& get_instance_list() { return _instance_list; }
+  std::vector<MacroRoutingBlockage>& get_macro_routing_blockage_list() { return _macro_routing_blockage_list; }
   std::map<std::string, int32_t>& get_instance_name_to_idx_map() { return _instance_name_to_idx_map; }
   std::map<std::string, std::string>& get_instance_rename_map() { return _instance_rename_map; }
   std::map<std::string, CellMaster>& get_cell_master_map() { return _cell_master_map; }
@@ -69,9 +78,11 @@ class Database
   const Die& get_die() const { return _die; }
   const Core& get_core() const { return _core; }
   const std::map<std::string, Site>& get_site_map() const { return _site_map; }
+  const std::vector<Track>& get_track_list() const { return _track_list; }
   const std::vector<Track>& get_new_track_list() const { return _new_track_list; }
   const std::vector<Row>& get_new_row_list() const { return _new_row_list; }
   const std::vector<Instance>& get_instance_list() const { return _instance_list; }
+  const std::vector<MacroRoutingBlockage>& get_macro_routing_blockage_list() const { return _macro_routing_blockage_list; }
   const std::map<std::string, int32_t>& get_instance_name_to_idx_map() const { return _instance_name_to_idx_map; }
   const std::map<std::string, std::string>& get_instance_rename_map() const { return _instance_rename_map; }
   const std::map<std::string, CellMaster>& get_cell_master_map() const { return _cell_master_map; }
@@ -95,6 +106,7 @@ class Database
   void set_new_track_list(const std::vector<Track>& new_track_list) { _new_track_list = new_track_list; }
   void set_new_row_list(const std::vector<Row>& new_row_list) { _new_row_list = new_row_list; }
   void set_instance_list(const std::vector<Instance>& instance_list) { _instance_list = instance_list; }
+  void set_macro_routing_blockage_list(const std::vector<MacroRoutingBlockage>& list) { _macro_routing_blockage_list = list; }
   void set_instance_name_to_idx_map(const std::map<std::string, int32_t>& instance_name_to_idx_map) { _instance_name_to_idx_map = instance_name_to_idx_map; }
   void set_instance_rename_map(const std::map<std::string, std::string>& instance_rename_map) { _instance_rename_map = instance_rename_map; }
   void set_cell_master_map(const std::map<std::string, CellMaster>& cell_master_map) { _cell_master_map = cell_master_map; }
@@ -124,9 +136,11 @@ class Database
   Die _die;
   Core _core;
   std::map<std::string, Site> _site_map;
+  std::vector<Track> _track_list;
   std::vector<Track> _new_track_list;
   std::vector<Row> _new_row_list;
   std::vector<Instance> _instance_list;
+  std::vector<MacroRoutingBlockage> _macro_routing_blockage_list;
   std::map<std::string, int32_t> _instance_name_to_idx_map;
   // Names changed by IOCellPlacer are applied to the IDB only when output is
   // emitted.  Keeping the original-to-final map avoids changing the IDB while

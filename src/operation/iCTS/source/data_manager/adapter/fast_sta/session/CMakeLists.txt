@@ -11,8 +11,7 @@ target_link_libraries(
   icts_source_data_manager_adapter_fast_sta_session
   PUBLIC
   icts_source_data_manager_adapter_fast_sta_state
+  icts_source_data_manager_adapter_fast_sta_timing
   PRIVATE
   icts_source_data_manager_adapter_fast_sta_liberty
-  icts_source_data_manager_adapter_fast_sta_liberty_model
-  icts_source_data_manager_adapter_fast_sta_timing
 )

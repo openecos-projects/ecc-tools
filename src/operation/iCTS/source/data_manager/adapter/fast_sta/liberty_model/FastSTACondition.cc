@@ -23,11 +23,14 @@
 
 #include "FastSTACondition.hh"
 
+#include <boost/container/small_vector.hpp>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -55,7 +58,7 @@ struct BooleanNode
   std::size_t left = 0U;
   std::size_t right = 0U;
   bool constant = false;
-  std::string variable = "";
+  std::size_t variable = 0U;
 };
 
 class BooleanExpression
@@ -68,21 +71,24 @@ class BooleanExpression
     if (!_root.has_value()) {
       return FastStaLogicValue::kInvalid;
     }
-    std::map<std::string, bool> assignments;
-    std::vector<std::string> unknown;
-    for (const auto& [name, unused] : _variables) {
-      (void) unused;
+    Values assignments(_variables.size(), false);
+    boost::container::small_vector<std::size_t, 8U> unknown;
+    std::optional<std::size_t> switching;
+    for (const auto& [name, index] : _variables) {
       if (name == switching_pin) {
-        assignments[name] = false;
+        switching = index;
         continue;
       }
       const auto value = lookup(name);
-      assignments[name] = value.value_or(false);
+      assignments[index] = value.value_or(false);
       if (!value.has_value()) {
-        unknown.push_back(name);
+        unknown.push_back(index);
       }
     }
-    const auto possibilities = enumerate(*_root, assignments, unknown, switching_pin);
+    if (!switching_pin.empty() && !switching) {
+      return FastStaLogicValue::kZero;
+    }
+    const auto possibilities = enumerate(*_root, assignments, unknown, switching);
     if (possibilities == 1U) {
       return FastStaLogicValue::kZero;
     }
@@ -90,6 +96,8 @@ class BooleanExpression
   }
 
  private:
+  using Values = boost::container::small_vector<std::uint8_t, 16U>;
+
   auto skipSpace() -> void
   {
     while (_position < _expression.size() && std::isspace(static_cast<unsigned char>(_expression[_position])) != 0) {
@@ -215,8 +223,8 @@ class BooleanExpression
       if (name == "0" || name == "1") {
         _nodes.push_back(BooleanNode{.constant = name == "1"});
       } else {
-        _variables.emplace(name, false);
-        _nodes.push_back(BooleanNode{.operation = BooleanOperation::kVariable, .variable = name});
+        const auto entry = _variables.try_emplace(name, _variables.size());
+        _nodes.push_back(BooleanNode{.operation = BooleanOperation::kVariable, .variable = entry.first->second});
       }
       operands.push_back(_nodes.size() - 1U);
       expect_operand = false;
@@ -233,10 +241,9 @@ class BooleanExpression
     return operands.size() == 1U ? std::optional<std::size_t>{operands.back()} : std::nullopt;
   }
 
-  auto value(std::size_t node_id, const std::map<std::string, bool>& assignments) const -> bool
+  auto value(std::size_t node_id, const Values& assignments, Values& values) const -> bool
   {
     // Parsing appends each operator after its operands, so one forward pass evaluates the tree.
-    std::vector<bool> values(_nodes.size());
     for (std::size_t index = 0U; index < _nodes.size(); ++index) {
       const auto& node = _nodes.at(index);
       switch (node.operation) {
@@ -263,25 +270,25 @@ class BooleanExpression
     return values.at(node_id);
   }
 
-  auto enumerate(std::size_t root, std::map<std::string, bool>& assignments, const std::vector<std::string>& unknown, const std::string& switching_pin) const
-      -> unsigned
+  auto enumerate(std::size_t root, Values& assignments, std::span<const std::size_t> unknown, std::optional<std::size_t> switching) const -> unsigned
   {
+    Values values(_nodes.size());
     unsigned possibilities = 0U;
     while (true) {
-      if (!switching_pin.empty()) {
-        assignments[switching_pin] = false;
-        const auto zero = value(root, assignments);
-        assignments[switching_pin] = true;
-        possibilities |= zero != value(root, assignments) ? 2U : 1U;
+      if (switching) {
+        assignments[*switching] = false;
+        const auto zero = value(root, assignments, values);
+        assignments[*switching] = true;
+        possibilities |= zero != value(root, assignments, values) ? 2U : 1U;
       } else {
-        possibilities |= value(root, assignments) ? 2U : 1U;
+        possibilities |= value(root, assignments, values) ? 2U : 1U;
       }
       if (possibilities == 3U) {
         return possibilities;
       }
       bool next_assignment = false;
       for (auto index = unknown.size(); index > 0U; --index) {
-        auto& assigned = assignments.at(unknown.at(index - 1U));
+        auto& assigned = assignments[unknown[index - 1U]];
         assigned = !assigned;
         if (assigned) {
           next_assignment = true;
@@ -297,7 +304,7 @@ class BooleanExpression
   std::string _expression;
   std::size_t _position = 0U;
   std::vector<BooleanNode> _nodes;
-  std::map<std::string, bool> _variables;
+  std::map<std::string, std::size_t> _variables;
   std::optional<std::size_t> _root;
 };
 

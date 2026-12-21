@@ -65,7 +65,10 @@ test/**
 !test/refresh_ics55_fixture.py
 !test/data/
 !test/data/buffer_port_mutation.py
+!test/data/placement_writeback.py
+!test/data/test_placement_writeback.py
 !test/data/test_python_io.py
+!test/data/test_utilization.py
 !test/data/timing_defaults.py
 !test/data/timing_qualification.py
 !test/data/test_pyplacedb_rows.py

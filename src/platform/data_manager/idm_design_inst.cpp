@@ -27,8 +27,9 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
+#include "IdbArea.h"
 #include "idm.h"
+#include "utility/logger/Logger.hpp"
 
 namespace idm {
 
@@ -45,21 +46,14 @@ double DataManager::instanceArea(IdbInstanceType type)
   }
 
   for (auto inst : inst_list->get_instance_list()) {
-    if (type == IdbInstanceType::kMax || inst->get_type() == type) {
-      uint64_t area = inst->get_cell_master()->get_width() * inst->get_cell_master()->get_height();
-      inst_area += area;
-      continue;
-    }
-
-    if (type == IdbInstanceType::kNetlist && IdbInstanceType::kNone == inst->get_type()) {
-      uint64_t area = inst->get_cell_master()->get_width() * inst->get_cell_master()->get_height();
-      inst_area += area;
-      continue;
+    if (type == IdbInstanceType::kMax || inst->get_type() == type
+        || (type == IdbInstanceType::kNetlist && inst->get_type() == IdbInstanceType::kNone)) {
+      inst_area += masterArea(inst->get_cell_master());
     }
   }
 
   int dbu = _design->get_units()->get_micron_dbu() < 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
-  return ((double) inst_area) / (dbu * dbu);
+  return areaMicrons(inst_area, dbu);
 }
 
 double DataManager::distInstArea()

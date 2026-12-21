@@ -17,6 +17,9 @@ class TclCurrentDesign : public SdcTclCmd
   TclCurrentDesign(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclGetPins : public SdcTclCmd
@@ -49,6 +52,9 @@ class TclAllInputs : public SdcTclCmd
   TclAllInputs(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclAllOutputs : public SdcTclCmd
@@ -57,6 +63,9 @@ class TclAllOutputs : public SdcTclCmd
   TclAllOutputs(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclAllClocks : public SdcTclCmd
@@ -65,6 +74,9 @@ class TclAllClocks : public SdcTclCmd
   TclAllClocks(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclGetPorts : public SdcTclCmd
@@ -73,6 +85,9 @@ class TclGetPorts : public SdcTclCmd
   TclGetPorts(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return getOptionObject("-of_objects") == nullptr && getOptionObject("-filter") == nullptr; }
 };
 
 class TclGetClocks : public SdcTclCmd
@@ -81,6 +96,9 @@ class TclGetClocks : public SdcTclCmd
   TclGetClocks(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return getOptionObject("-of_objects") == nullptr; }
 };
 
 class TclGetLibs : public SdcTclCmd

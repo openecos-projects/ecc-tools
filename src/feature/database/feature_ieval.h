@@ -128,9 +128,6 @@ struct HpwlTimingEvalSummary : TimingEvalSummaryBase
 struct FluteTimingEvalSummary : TimingEvalSummaryBase
 {
 };
-struct SaltTimingEvalSummary : TimingEvalSummaryBase
-{
-};
 struct EgrTimingEvalSummary : TimingEvalSummaryBase
 {
 };
@@ -142,7 +139,6 @@ struct TimingEvalSummary
   WlmTimingEvalSummary wlm_timing_eval_summary;
   HpwlTimingEvalSummary hpwl_timing_eval_summary;
   FluteTimingEvalSummary flute_timing_eval_summary;
-  SaltTimingEvalSummary salt_timing_eval_summary;
   EgrTimingEvalSummary egr_timing_eval_summary;
   DrTimingEvalSummary dr_timing_eval_summary;
 };

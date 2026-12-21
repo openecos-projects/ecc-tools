@@ -30,7 +30,7 @@ class CheckArcExtractor
   void extract(CharacterizedLibrary& tc_lib, AnalysisType analysis_type);
 
  private:
-  void buildCheckArc(CharacterizedLibrary& tc_lib, std::string& source_port, std::string& sink_port, std::string& timing_type, double rise_constraint,
+  void buildCheckArc(CharacterizedLibrary& tc_lib, const std::string& source_port, const std::string& sink_port, const std::string& timing_type, double rise_constraint,
                      double fall_constraint, bool has_rise_constraint, bool has_fall_constraint);
   std::string getTimingCheckType(TimingPath& timing_path, AnalysisType analysis_type);
   std::string getTimingCheckTypeSuffix(TransType clock_trans_type);

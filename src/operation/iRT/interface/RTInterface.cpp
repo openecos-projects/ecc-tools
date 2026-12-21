@@ -1003,6 +1003,7 @@ bool RTInterface::runRT()
   if (completed && start <= kTrackAssign && stop >= kTrackAssign) {
     TARouter::initInst();
     RTTR.route();
+    RTDM.getDatabase().get_summary().ta_measured = true;
     TARouter::destroyInst();
     RTUTIL.releaseMemory("TARouter");
     save(CheckpointStage::kTA);
@@ -1036,6 +1037,7 @@ bool RTInterface::runRT()
     RTUTIL.releaseMemory("SpacingOptimizer");
     ViolationReporter::initInst();
     RTVR.report();
+    RTDM.getDatabase().get_summary().vr_measured = true;
     ViolationReporter::destroyInst();
   }
 
@@ -1700,7 +1702,7 @@ void RTInterface::wrapObstacleList()
     // special net
     for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
       for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
-        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
+        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->segments()) {
           total_routing_obstacle_num += idb_segment->get_metal_rects().size();
           for (auto* via : idb_segment->get_via_list()) {
             idb::IdbViaMaster* via_master = via->get_instance();
@@ -1939,7 +1941,9 @@ void RTInterface::wrapObstacleList()
       if ((net->has_special_wires() || net->get_wire_list()->get_num()) && should_skip(net)) {
         // Skipped nets receive no replacement. Both sections remain fixed.
         add_fixed(net->get_wire_list(), -1);
-        add_fixed(net->get_special_wire_list(), -1);
+        if (net->has_special_wires()) {
+          add_fixed(net->get_special_wire_list(), -1);
+        }
       }
     }
     // io pin without net
@@ -2597,6 +2601,14 @@ void RTInterface::outputSummary()
 
   Summary& rt_summary = RTDM.getDatabase().get_summary();
 
+  top_rt_summary = {};
+  top_rt_summary.dr_connectivity_checked = rt_summary.dr_connectivity_checked;
+  top_rt_summary.committed_dr_iter = rt_summary.committed_dr_iter;
+  top_rt_summary.sa_measured = rt_summary.sa_measured;
+  top_rt_summary.la_measured = rt_summary.la_measured;
+  top_rt_summary.pr_measured = rt_summary.pr_measured;
+  top_rt_summary.ta_measured = rt_summary.ta_measured;
+  top_rt_summary.vr_measured = rt_summary.vr_measured;
   // pa_summary
   {
     for (auto& [iter, pa_summary] : rt_summary.iter_pa_summary_map) {

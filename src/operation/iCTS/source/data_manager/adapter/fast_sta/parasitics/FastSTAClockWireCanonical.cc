@@ -24,6 +24,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <string>
 #include <tuple>
@@ -47,7 +48,7 @@ using Key = std::tuple<int, int, int>;
 
 auto key(const FastStaRcNode& node) -> Key
 {
-  return {node.routing_layer, node.location.x_dbu, node.location.y_dbu};
+  return {node.details().routing_layer, node.location.x_dbu, node.location.y_dbu};
 }
 
 auto lineBox(const FastStaRcNode& a, const FastStaRcNode& b) -> Box
@@ -60,36 +61,90 @@ auto length(const FastStaRcNode& a, const FastStaRcNode& b) -> int64_t
 {
   return std::abs(static_cast<int64_t>(a.location.x_dbu) - b.location.x_dbu) + std::abs(static_cast<int64_t>(a.location.y_dbu) - b.location.y_dbu);
 }
-}  // namespace
 
-auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) -> bool
+auto shortestPathTree(const std::vector<FastStaRcNode>& nodes, const std::vector<FastStaRcEdge>& edges, FastStaRcNodeId root) -> std::vector<FastStaRcEdge>
 {
-  if (parasitic.root_rc_node_id >= parasitic.rc_nodes.size())
+  std::vector<std::vector<FastStaRcNodeId>> adjacent(nodes.size());
+  for (const auto& edge : edges) {
+    adjacent[edge.from].push_back(edge.to);
+    adjacent[edge.to].push_back(edge.from);
+  }
+  using Visit = std::pair<int64_t, FastStaRcNodeId>;
+  std::priority_queue<Visit, std::vector<Visit>, std::greater<>> pending;
+  std::vector<int64_t> distance(nodes.size(), std::numeric_limits<int64_t>::max());
+  std::vector<FastStaRcNodeId> parent(nodes.size(), kInvalidFastStaRcNodeId);
+  distance[root] = 0;
+  pending.emplace(0, root);
+  while (!pending.empty()) {
+    const auto [cost, node] = pending.top();
+    pending.pop();
+    if (cost != distance[node])
+      continue;
+    for (const auto next : adjacent[node]) {
+      const auto leg = length(nodes[node], nodes[next]);
+      if (cost >= std::numeric_limits<int64_t>::max() - leg)
+        continue;
+      const auto candidate = cost + leg;
+      if (candidate < distance[next]) {
+        distance[next] = candidate;
+        parent[next] = node;
+        pending.emplace(candidate, next);
+      } else if (candidate == distance[next] && node < parent[next]) {
+        parent[next] = node;
+      }
+    }
+  }
+  std::vector<FastStaRcEdge> tree;
+  tree.reserve(nodes.size() - 1);
+  for (FastStaRcNodeId i = 0; i < nodes.size(); ++i) {
+    if (parent[i] != kInvalidFastStaRcNodeId)
+      tree.push_back({.from = parent[i], .to = i});
+  }
+  return tree;
+}
+
+auto canonicalizeTree(FastStaNetParasitic& parasitic, bool affine) -> bool
+{
+  if (parasitic.rootRcNodeId() >= parasitic.rc_nodes.size())
     return false;
+  const auto coordinate = [affine](const FastStaRcNode& node) -> Key { return affine ? Key{0, node.location.x_dbu, node.location.y_dbu} : key(node); };
   std::vector<FastStaRcNode> nodes;
+  nodes.reserve(parasitic.rc_nodes.size());
   std::map<Key, std::size_t> ids;
   std::vector<std::size_t> remap;
   for (const auto& node : parasitic.rc_nodes) {
-    if (node.routing_layer < 0 || node.cap_pf != 0 || node.wire_cap_pf != 0 || node.pin_cap_pf != 0 || node.ground_cap_pf != 0 || node.coupling_cap_pf != 0
-        || node.driver_wire_cap_pf != 0 || node.driver_cap_pf != 0)
+    if ((!affine && node.details().routing_layer < 0) || node.details().cap_pf != 0 || node.wire_cap_pf != 0 || node.pin_cap_pf != 0
+        || node.details().ground_cap_pf != 0 || node.details().coupling_cap_pf != 0 || node.driver_wire_cap_pf != 0)
       return false;
-    const auto [it, inserted] = ids.emplace(key(node), nodes.size());
+    const auto [it, inserted] = ids.emplace(coordinate(node), nodes.size());
     if (inserted)
       nodes.push_back(node);
     auto& target = nodes[it->second];
-    target.terminal_node_ids.insert(target.terminal_node_ids.end(), node.terminal_node_ids.begin(), node.terminal_node_ids.end());
+    if (!inserted && !node.details().terminals.empty()) {
+      auto& terminals = target.editDetails().terminals;
+      terminals.insert(terminals.end(), node.details().terminals.begin(), node.details().terminals.end());
+    }
     if (node.terminal_node_id != kInvalidFastStaNodeId)
-      target.terminal_node_ids.push_back(node.terminal_node_id);
+      target.editDetails().terminals.push_back(node.terminal_node_id);
     remap.push_back(it->second);
   }
   for (auto& node : nodes) {
-    std::ranges::sort(node.terminal_node_ids);
-    node.terminal_node_ids.erase(std::ranges::unique(node.terminal_node_ids).begin(), node.terminal_node_ids.end());
-    node.terminal_node_id = node.terminal_node_ids.empty() ? kInvalidFastStaNodeId : node.terminal_node_ids.front();
+    if (!node.details().terminals.empty()) {
+      auto& terminals = node.editDetails().terminals;
+      std::ranges::sort(terminals);
+      terminals.erase(std::ranges::unique(terminals).begin(), terminals.end());
+      node.terminal_node_id = terminals.front();
+    }
   }
-  const auto root = remap[parasitic.root_rc_node_id];
+  const auto root = remap[parasitic.rootRcNodeId()];
   std::vector<FastStaRcEdge> raw;
-  std::map<int, std::vector<Entry>> wire_entries;
+  struct OrthogonalWires
+  {
+    std::vector<Entry> horizontal;
+    std::vector<Entry> vertical;
+  };
+  std::map<int, OrthogonalWires> wire_entries;
+  std::set<std::pair<std::size_t, std::size_t>> affine_segments;
   for (auto edge : parasitic.rc_edges) {
     if (edge.from >= remap.size() || edge.to >= remap.size() || !std::isfinite(edge.resistance_ohm) || edge.resistance_ohm < 0 || edge.capacitance_pf != 0
         || edge.ground_capacitance_pf != 0 || edge.coupling_capacitance_pf != 0 || edge.driver_capacitance_pf != 0)
@@ -103,36 +158,37 @@ auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) 
     }
     const auto& a = nodes[edge.from];
     const auto& b = nodes[edge.to];
-    if (a.routing_layer == b.routing_layer) {
-      if (a.location.x_dbu != b.location.x_dbu && a.location.y_dbu != b.location.y_dbu)
+    if (affine && !affine_segments.insert(std::minmax(edge.from, edge.to)).second)
+      continue;
+    if (affine || a.details().routing_layer == b.details().routing_layer) {
+      const bool horizontal = a.location.y_dbu == b.location.y_dbu;
+      const bool vertical = a.location.x_dbu == b.location.x_dbu;
+      if (horizontal || vertical) {
+        auto& wires = wire_entries[std::get<0>(coordinate(a))];
+        (horizontal ? wires.horizontal : wires.vertical).emplace_back(lineBox(a, b), raw.size());
+      } else if (!affine) {
         return false;
-      wire_entries[a.routing_layer].emplace_back(lineBox(a, b), raw.size());
-    } else if (length(a, b) != 0 || std::abs(a.routing_layer - b.routing_layer) != 1) {
+      }
+    } else if (length(a, b) != 0 || std::abs(a.details().routing_layer - b.details().routing_layer) != 1) {
       return false;
     }
     raw.push_back(edge);
   }
   // Create same-layer crossing vertices. Collinear overlaps need only their
   // existing endpoints, picked up by the point index in the following pass.
-  for (const auto& [layer, entries] : wire_entries) {
-    const Index index(entries.begin(), entries.end());
-    for (const auto& [box, i] : entries) {
-      const auto a = nodes[raw[i].from], b = nodes[raw[i].to];
-      const bool horizontal = a.location.y_dbu == b.location.y_dbu;
-      for (auto it = index.qbegin(bgi::intersects(box)); it != index.qend(); ++it) {
-        const auto j = it->second;
-        if (j <= i)
-          continue;
-        const auto c = nodes[raw[j].from], d = nodes[raw[j].to];
-        if (horizontal == (c.location.y_dbu == d.location.y_dbu))
-          continue;
-        const FastStaPoint point = horizontal ? FastStaPoint{c.location.x_dbu, a.location.y_dbu} : FastStaPoint{a.location.x_dbu, c.location.y_dbu};
-        const auto [found, inserted] = ids.emplace(Key{layer, point.x_dbu, point.y_dbu}, nodes.size());
-        if (inserted) {
+  for (const auto& [layer, wires] : wire_entries) {
+    const Index vertical(wires.vertical.begin(), wires.vertical.end());
+    for (const auto& [box, i] : wires.horizontal) {
+      const auto y = nodes[raw[i].from].location.y_dbu;
+      for (auto it = vertical.qbegin(bgi::intersects(box)); it != vertical.qend(); ++it) {
+        const FastStaPoint point{nodes[raw[it->second].from].location.x_dbu, y};
+        if (ids.try_emplace(Key{layer, point.x_dbu, point.y_dbu}, nodes.size()).second) {
           FastStaRcNode node;
-          node.name = nodes[root].name + "@cross" + std::to_string(nodes.size());
           node.location = point;
-          node.routing_layer = layer;
+          if (!affine) {
+            node.editDetails().name = nodes[root].details().name + "@cross" + std::to_string(nodes.size());
+            node.editDetails().routing_layer = layer;
+          }
           nodes.push_back(std::move(node));
         }
       }
@@ -140,7 +196,7 @@ auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) 
   }
   std::map<int, std::vector<Entry>> point_entries;
   for (std::size_t i = 0; i < nodes.size(); ++i)
-    point_entries[nodes[i].routing_layer].emplace_back(lineBox(nodes[i], nodes[i]), i);
+    point_entries[std::get<0>(coordinate(nodes[i]))].emplace_back(lineBox(nodes[i], nodes[i]), i);
   std::map<int, Index> points;
   for (const auto& [layer, entries] : point_entries)
     points.emplace(layer, Index{entries.begin(), entries.end()});
@@ -154,16 +210,17 @@ auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) 
   for (const auto& edge : raw) {
     const auto& a = nodes[edge.from];
     const auto& b = nodes[edge.to];
-    if (a.routing_layer != b.routing_layer) {
+    const bool diagonal = a.location.x_dbu != b.location.x_dbu && a.location.y_dbu != b.location.y_dbu;
+    if (diagonal || (!affine && a.details().routing_layer != b.details().routing_layer)) {
       if (!insert(edge.from, edge.to, edge.resistance_ohm))
         return false;
       continue;
     }
     std::vector<std::size_t> cuts;
-    const auto& index = points.at(a.routing_layer);
+    const auto& index = points.at(std::get<0>(coordinate(a)));
     for (auto it = index.qbegin(bgi::intersects(lineBox(a, b))); it != index.qend(); ++it)
       cuts.push_back(it->second);
-    std::ranges::sort(cuts, [&](auto x, auto y) -> bool { return key(nodes[x]) < key(nodes[y]); });
+    std::ranges::sort(cuts, [&](auto x, auto y) -> bool { return coordinate(nodes[x]) < coordinate(nodes[y]); });
     const auto total_length = length(a, b);
     if (total_length <= 0)
       return false;
@@ -177,28 +234,32 @@ auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) 
   edges.reserve(unique.size());
   for (const auto& [ends, resistance] : unique)
     edges.push_back({.from = ends.first, .to = ends.second, .resistance_ohm = resistance});
-  std::ranges::sort(edges, [&](const auto& a, const auto& b) -> bool {
-    const auto ordered = [&](const auto& edge) -> std::tuple<double, Key, Key> {
-      auto x = key(nodes[edge.from]), y = key(nodes[edge.to]);
-      return std::tuple{edge.resistance_ohm, std::min(x, y), std::max(x, y)};
-    };
-    return ordered(a) < ordered(b);
-  });
-  std::vector<std::size_t> parents(nodes.size());
-  std::iota(parents.begin(), parents.end(), 0);
-  const auto representative = [&](std::size_t i) -> std::size_t {
-    while (parents[i] != i) {
-      parents[i] = parents[parents[i]];
-      i = parents[i];
-    }
-    return i;
-  };
   std::vector<FastStaRcEdge> tree;
-  for (const auto& edge : edges) {
-    const auto a = representative(edge.from), b = representative(edge.to);
-    if (a != b) {
-      tree.push_back(edge);
-      parents[b] = a;
+  if (affine) {
+    tree = shortestPathTree(nodes, edges, root);
+  } else {
+    std::ranges::sort(edges, [&](const auto& a, const auto& b) -> bool {
+      const auto ordered = [&](const auto& edge) -> std::tuple<double, Key, Key> {
+        auto x = key(nodes[edge.from]), y = key(nodes[edge.to]);
+        return std::tuple{edge.resistance_ohm, std::min(x, y), std::max(x, y)};
+      };
+      return ordered(a) < ordered(b);
+    });
+    std::vector<std::size_t> parents(nodes.size());
+    std::iota(parents.begin(), parents.end(), 0);
+    const auto representative = [&](std::size_t i) -> std::size_t {
+      while (parents[i] != i) {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
+      }
+      return i;
+    };
+    for (const auto& edge : edges) {
+      const auto a = representative(edge.from), b = representative(edge.to);
+      if (a != b) {
+        tree.push_back(edge);
+        parents[b] = a;
+      }
     }
   }
   if (tree.size() + 1 != nodes.size())
@@ -209,7 +270,7 @@ auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) 
     adjacent[tree[i].from].push_back(i);
     adjacent[tree[i].to].push_back(i);
   }
-  const auto removable = [&](std::size_t i) -> bool { return i != root && nodes[i].terminal_node_ids.empty(); };
+  const auto removable = [&](std::size_t i) -> bool { return i != root && nodes[i].details().terminals.empty(); };
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     degree[i] = adjacent[i].size();
     if (degree[i] <= 1 && removable(i))
@@ -237,12 +298,11 @@ auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) 
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     if (removed_node[i])
       continue;
-    for (const auto terminal : nodes[i].terminal_node_ids) {
+    for (const auto terminal : nodes[i].details().terminals) {
       if (!terminals.insert(terminal).second)
         return false;
     }
     compact[i] = result.rc_nodes.size();
-    result.rc_node_id_by_name.emplace(nodes[i].name, compact[i]);
     result.rc_nodes.push_back(std::move(nodes[i]));
   }
   for (std::size_t i = 0; i < tree.size(); ++i) {
@@ -253,8 +313,19 @@ auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) 
       result.rc_edges.push_back(edge);
     }
   }
-  result.root_rc_node_id = compact[root];
+  result.setRootRcNodeId(compact[root]);
   parasitic = std::move(result);
   return true;
+}
+}  // namespace
+
+auto FastStaClockWire::canonicalizePhysicalTree(FastStaNetParasitic& parasitic) -> bool
+{
+  return canonicalizeTree(parasitic, false);
+}
+
+auto FastStaClockWire::canonicalizeAffineGeometry(FastStaNetParasitic& parasitic) -> bool
+{
+  return canonicalizeTree(parasitic, true);
 }
 }  // namespace icts
