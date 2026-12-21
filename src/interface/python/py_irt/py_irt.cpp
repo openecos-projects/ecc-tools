@@ -169,10 +169,11 @@ py::dict refreshFastEgr(FastEgrSession& session, py::object x, py::object y, py:
   InputArray<int32_t> pin_offsets(starts);
 
   const bool pin_mode = !px.is_none();
+  const int real_pins = real == -1 ? steiner_x.size : real;
   std::vector<uint8_t> mobility;
   if (!movable.is_none()) {
     auto mask = Array<bool>::ensure(movable);
-    if (!mask || mask.ndim() != 1 || mask.size() != pin_x.size) {
+    if (!mask || mask.ndim() != 1 || mask.size() != (pin_mode ? pin_x.size : real_pins)) {
       throw py::value_error("Expected one mobility flag per pin");
     }
     mobility.assign(mask.data(), mask.data() + mask.size());
@@ -182,13 +183,21 @@ py::dict refreshFastEgr(FastEgrSession& session, py::object x, py::object y, py:
       || external == from.is_none() || external == to.is_none() || external == net.is_none() || edge_from.size != edge_to.size
       || edge_from.size != edge_net.size || (pin_mode && external) || px.is_none() != py_pos.is_none() || px.is_none() != pins.is_none()
       || px.is_none() != starts.is_none() || pin_x.size != pin_y.size || (pin_mode && pin_offsets.size < 1)
-      || (!pin_mode && !movable.is_none())) {
+      || (!pin_mode && !external && !movable.is_none())) {
     throw py::value_error("Inconsistent FastEGR input arrays");
   }
 
-  FastEgrExternalSteinerInput topology{steiner_x.data, steiner_y.data, steiner_x.size, edge_from.data,
-                                       edge_to.data,   edge_net.data,  edge_from.size, real == -1 ? steiner_x.size : real,
-                                       skip.data,      skip.size};
+  FastEgrExternalSteinerInput topology{steiner_x.data,
+                                       steiner_y.data,
+                                       steiner_x.size,
+                                       edge_from.data,
+                                       edge_to.data,
+                                       edge_net.data,
+                                       edge_from.size,
+                                       real_pins,
+                                       skip.data,
+                                       skip.size,
+                                       movable.is_none() ? nullptr : mobility.data()};
   FastEgrExternalPinNetlistInput pin_netlist{
       pin_x.data,       pin_y.data,           pin_x.size, pin_ids.data, pin_ids.size,
       pin_offsets.data, pin_offsets.size - 1, skip.data,  skip.size,    movable.is_none() ? nullptr : mobility.data()};
@@ -227,10 +236,6 @@ py::dict refreshFastEgr(FastEgrSession& session, py::object x, py::object y, py:
   if (cfg.return_hard_l_dir) {
     out["hard_l_dir"] = toNumpyArray(result.hard_l_dir);
   }
-  if (cfg.return_net_overflow) {
-    out["net_overflow_h"] = toNumpyArray(result.net_overflow_h);
-    out["net_overflow_v"] = toNumpyArray(result.net_overflow_v);
-  }
   if (cfg.return_topology) {
     out["z_edge_indices"] = toNumpyArray(result.z_edge_indices);
     out["z_seg_edge_idx"] = toNumpyArray(result.z_seg_edge_idx);
@@ -246,9 +251,11 @@ py::dict refreshFastEgr(FastEgrSession& session, py::object x, py::object y, py:
   }
   metrics["est_shorts"] = result.est_shorts;
   metrics["gr_wirelength"] = result.gr_wirelength;
+  metrics["expected_bends"] = result.expected_bends;
   metrics["gr_num_vias"] = result.gr_num_vias;
-  metrics["outbox_detour_edge_count"] = result.outbox_detour_edge_count;
-  metrics["congestion_z_edge_count"] = result.congestion_z_edge_count;
+  metrics["outbox_detour_edge_count"] = 0;
+  metrics["soft_z_edge_count"] = result.soft_z_edge_count;
+  metrics["congestion_z_edge_count"] = result.soft_z_edge_count;
   metrics["inflation_ovfl_max"] = result.inflation_ovfl_max;
   metrics["inflation_ovfl_mean"] = result.inflation_ovfl_mean;
   metrics["inflation_ovfl_bin_ratio"] = result.inflation_ovfl_bin_ratio;

@@ -17,7 +17,6 @@
 #include "MacroPlacer.hpp"
 
 #include <algorithm>
-#include <chrono>
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
@@ -92,6 +91,7 @@ void MacroPlacer::placeMacros()
     macro.w = master.get_width() / dbu;
     macro.h = master.get_height() / dbu;
     macro.pin_side = mp::localPinSide(master);
+    macro.pin_count = master.get_signal_pin_count();
   }
   if (macros.empty()) {
     if (!_placed_macro_list.empty()) {
@@ -103,17 +103,7 @@ void MacroPlacer::placeMacros()
     return;
   }
 
-  const auto start = std::chrono::steady_clock::now();
-  const auto macro_centers_um = mp::solveAnalyticalMacroPrior(database);
-  const double solve_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   opts.core_um = to_um(core);
-  const auto [xl, yl, xh, yh] = opts.core_um;
-  for (auto& macro : macros) {
-    auto found = macro_centers_um.find(macro.name);
-    auto [cx, cy] = found == macro_centers_um.end() ? mp::Point{(xl + xh) / 2, (yl + yh) / 2} : found->second;
-    macro.x = std::clamp(cx - macro.w / 2, xl, std::max(xl, xh - macro.w));
-    macro.y = std::clamp(cy - macro.h / 2, yl, std::max(yl, yh - macro.h));
-  }
   const auto plan = mp::deriveAdaptiveHaloAndSpacing(database, config);
   if (config.macro_adaptive_halo_spacing) {
     opts.halo_um = plan.nonpin_halo_um;
@@ -125,12 +115,11 @@ void MacroPlacer::placeMacros()
     opts.spacing_um = config.macro_spacing_micron >= 0 ? config.macro_spacing_micron : std::max(plan.row_height_um, 2 * opts.halo_um);
   }
   opts.row_height_um = plan.row_height_um;
-  const auto site = database.get_site_map().find(core.get_core_site_name());
-  opts.site_width_um = site != database.get_site_map().end() && site->second.get_width() > 0 ? site->second.get_width() / dbu : plan.track_pitch_um;
+  opts.grid = mp::PlacementGrid{database.get_micron_dbu(), std::max(1, database.get_manufacture_grid())};
   opts.spacing_explicit = config.macro_spacing_micron >= 0;
-  const auto groups = mp::buildMacroGroups(macros, nullptr);
-  const bool has_array = std::any_of(groups.begin(), groups.end(), [&](const auto& group) { return !mp::independentArray(group, macros).empty(); });
-  auto conn = mp::extractMacroConnectivity(database, 100, has_array ? 16 : 8);
+  mp::populateMacroRoutingCapacities(database, config, plan, macros, opts);
+  double solve_seconds = 0;
+  auto conn = mp::prepareMacroPlacement(database, macros, opts.core_um, solve_seconds);
   if (!opts.fixed_obstacles.empty()) {
     std::map<std::string, mp::Point> fixed_centers;
     for (const auto& obs : opts.fixed_obstacles) {
@@ -143,7 +132,7 @@ void MacroPlacer::placeMacros()
     }
     auto add_anchor = [&](const std::string& fixed, const std::string& other, double weight) {
       if (auto it = fixed_centers.find(fixed); it != fixed_centers.end() && movable.contains(other)) {
-        conn.boundary_anchors[other].push_back({fixed, it->second, 1, weight});
+        conn.boundary_anchors[other].push_back({fixed, it->second, 1, weight, mp::AnchorKind::kFixedMacro});
       }
     };
     for (const auto& [names, weight] : mp::effectiveShared(&conn)) {
@@ -156,21 +145,11 @@ void MacroPlacer::placeMacros()
   opts.has_die = database.get_die().get_width() > 0 && database.get_die().get_height() > 0;
   const auto result = mp::placeDrcAware(macros, opts);
 
-  const int32_t grid = std::max(1, database.get_manufacture_grid());
-  auto align = [&](double coord, int32_t low, int32_t high) {
-    const int32_t value = static_cast<int32_t>(std::llround(coord * dbu));
-    const auto first = static_cast<int64_t>(std::ceil(static_cast<double>(low) / grid));
-    const auto last = static_cast<int64_t>(std::floor(static_cast<double>(high) / grid));
-    if (first > last) {
-      FPLOG.error(Loc::current(), "No legal manufacturing grid point inside core.");
-    }
-    return static_cast<int32_t>(grid * std::clamp<int64_t>(std::llround(static_cast<double>(value) / grid), first, last));
-  };
-  for (const auto& macro : result.macros) {
+  for (size_t i = 0; i < result.macros.size(); ++i) {
+    const auto& macro = result.macros[i];
     auto& cell = instances[macro.instance_idx];
     const int32_t width = cell.get_width(), height = cell.get_height();
-    const int32_t x_dbu = align(macro.x, core.get_ll_x(), core.get_ur_x() - width);
-    const int32_t y_dbu = align(macro.y, core.get_ll_y(), core.get_ur_y() - height);
+    const auto [x_dbu, y_dbu] = result.coordinates_dbu.at(i);
     // Clear any imported absolute halo before moving the macro.
     cell.set_has_imported_placement_halo(false);
     cell.set_coord(x_dbu, y_dbu);

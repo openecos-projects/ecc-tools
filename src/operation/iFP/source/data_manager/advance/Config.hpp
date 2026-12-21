@@ -62,10 +62,10 @@ class Config
   ~Config() = default;
   /////////////////////////////////////////////
   // **********        FP         ********** //
-  std::string temp_directory_path;                         // required
-  int32_t thread_number;                                   // optional
-  double macro_placement_halo;                             // optional; used for row cutting and PDN stripe keepout
-  double macro_routing_halo;                               // optional; used for outputting route halo
+  std::string temp_directory_path;    // required
+  int32_t thread_number;              // optional
+  double macro_placement_halo = 0.0;  // required in JSON, used for row cutting and PDN stripe keepout
+  double macro_routing_halo = 0.0;    // required in JSON, used for outputting route halo
   bool macro_adaptive_halo_spacing = false;
   bool macro_dynamic_halo = false;
   bool macro_sole_layer_blockage = false;
@@ -73,27 +73,27 @@ class Config
   double macro_spacing_micron = -1.0;
   std::string macro_route_bottom_layer;
   std::string macro_route_top_layer;
-  std::string input_macro_path;                            // optional; non-empty loads macro placement file
-  DieMode die_mode;                                        // optional
-  std::string die_site_name;                               // optional
-  double die_aspect_ratio;                                 // optional
-  double die_utilization;                                  // optional
-  double die_width_micron;                                 // optional
-  double die_height_micron;                                // optional
-  double die_margin_left_micron;                           // optional
-  double die_margin_right_micron;                          // optional
-  double die_margin_top_micron;                            // optional
-  double die_margin_bottom_micron;                         // optional
-  IOPlacerMode io_placer_mode;                             // required
-  PlacementMode io_pin_placement_mode;                     // required
-  std::vector<std::string> io_pin_layer_name_list;         // optional
-  std::string input_io_pin_path;                           // optional
-  PlacementMode io_cell_mode = PlacementMode::kAuto;       // io_cell.mode
-  std::string io_cell_file;                                // io_cell.file_path
-  std::string io_cell_definition_file;                     // io_cell.definition_file_path
-  double io_cell_power_spacing_micron = 1000.0;            // io_cell.power.target_group_spacing
-  bool io_cell_auto_resize = true;                         // io_cell.auto_resize.enable
-  std::vector<PGGlobalConnect> pg_connect_list;            // optional
+  std::string input_macro_path;                       // optional; non-empty loads macro placement file
+  DieMode die_mode;                                   // optional
+  std::string die_site_name;                          // optional
+  double die_aspect_ratio;                            // optional
+  double die_utilization;                             // optional
+  double die_width_micron;                            // optional
+  double die_height_micron;                           // optional
+  double die_margin_left_micron;                      // optional
+  double die_margin_right_micron;                     // optional
+  double die_margin_top_micron;                       // optional
+  double die_margin_bottom_micron;                    // optional
+  IOPlacerMode io_placer_mode;                        // required
+  PlacementMode io_pin_placement_mode;                // required
+  std::vector<std::string> io_pin_layer_name_list;    // optional
+  std::string input_io_pin_path;                      // optional
+  PlacementMode io_cell_mode = PlacementMode::kAuto;  // io_cell.mode
+  std::string io_cell_file;                           // io_cell.file_path
+  std::string io_cell_definition_file;                // io_cell.definition_file_path
+  double io_cell_power_spacing_micron = 1000.0;       // io_cell.power.target_group_spacing
+  bool io_cell_auto_resize = true;                    // io_cell.auto_resize.enable
+  std::vector<PGGlobalConnect> pg_connect_list;       // optional
   std::string core_power_net;
   std::string core_ground_net;
   PGIOCoreConnectConfig pg_io_core_connect;

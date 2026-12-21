@@ -117,7 +117,7 @@ Ids ArrayPerimeter::chain(Ids ids) const
       } else {
         score = coupling(shared, original[ordered.back()].name, original[idx].name);
       }
-      return std::pair{-snap(score), idx};
+      return std::pair{-rounded(score, 1000), idx};
     });
     ordered.push_back(next);
     std::erase(ids, next);
@@ -167,7 +167,7 @@ double ArrayPerimeter::deepArrayRowGap(int count, double bank_height) const
   if (span(count, bank_height, gap) > 0.24 * height + kEps) {
     gap = std::floor((bank_height + maximum + 1e-9) / pitch) * pitch - bank_height;
   }
-  return snap(gap >= spacing - kEps ? gap : target);
+  return gap >= spacing - kEps ? gap : target;
 }
 
 std::vector<double> ArrayPerimeter::pickEdgeArrayYs(int count, double bank_height, bool top, double gap) const
@@ -178,7 +178,7 @@ std::vector<double> ArrayPerimeter::pickEdgeArrayYs(int count, double bank_heigh
   for (bool aligned : {true, false}) {
     const double outer = top ? (aligned ? snapRowDown(yh - bank_height, yl, row) : yh - bank_height) : yl;
     for (int r = 0; r < count; ++r) {
-      coords[r] = snap(outer + (top ? -r : r) * (aligned ? pitch : step));
+      coords[r] = outer + (top ? -r : r) * (aligned ? pitch : step);
     }
     if (std::min(coords.front(), coords.back()) >= yl - kEps && std::max(coords.front(), coords.back()) + bank_height <= yh + kEps) {
       return coords;
@@ -212,10 +212,10 @@ void ArrayPerimeter::placeHorizontalBay(const Rows& rows, const std::vector<doub
   std::vector<double> positions(cols);
   int left_cols = split ? cols / 2 : (align_right ? 0 : cols);
   for (int col = 0; col < left_cols; ++col) {
-    positions[col] = col ? snapUp(positions[col - 1] + bank_width + gap) : snapUp(exl);
+    positions[col] = col ? positions[col - 1] + bank_width + gap : exl;
   }
   for (int col = cols - 1; col >= left_cols; --col) {
-    positions[col] = snapDn((col == cols - 1 ? exh : positions[col + 1] - gap) - bank_width);
+    positions[col] = (col == cols - 1 ? exh : positions[col + 1] - gap) - bank_width;
   }
   for (int row : sequence(rows.size())) {
     int count = rows[row].size();
@@ -446,14 +446,14 @@ bool ArrayPerimeter::promoteWide(const Ids& targets, bool top, const Ids& opposi
       Ids rhs = orders[1];
       do {
         std::vector<double> xs(size);
-        double cursor = snapUp(exl);
+        double cursor = exl;
         for (int pos : lhs) {
           xs[pos] = cursor;
-          cursor = snapUp(cursor + columns[pos].width + gap);
+          cursor += columns[pos].width + gap;
         }
         cursor = exh;
         for (auto iter = rhs.rbegin(); iter != rhs.rend(); ++iter) {
-          xs[*iter] = snapDn(cursor - columns[*iter].width);
+          xs[*iter] = cursor - columns[*iter].width;
           cursor = xs[*iter] - gap;
         }
         if (both && xs[rhs.front()] - xs[lhs.back()] - columns[lhs.back()].width < spacing - kEps) {
@@ -681,7 +681,7 @@ bool ArrayPerimeter::tryBays(const ArrayPlan& plan)
     }
     auto sub = opts;
     sub.core_um[1] = edges[0].empty() ? yl : snapRowUp(bottom + spacing, yl, opts.row_height_um);
-    sub.core_um[3] = edges[1].empty() ? yh : snapDn(top - spacing);
+    sub.core_um[3] = edges[1].empty() ? yh : top - spacing;
     if (remaining.empty() || sub.core_um[3] - sub.core_um[1] <= 2 * spacing) {
       return false;
     }
@@ -701,7 +701,7 @@ bool ArrayPerimeter::tryBays(const ArrayPlan& plan)
   } else if (!ok) {
     return false;
   }
-  optimizeIntraGroupSlots(items, groups, opts.connectivity, priors);
+  optimizeIntraGroupSlots(items, groups, opts, priors);
   return checkGeometry(items, opts.core_um, spacing, keepouts);
 }
 
@@ -717,17 +717,17 @@ DrcAwareResult ArrayPerimeter::place()
       }
     }
     finishPlacement(result, opts);
-    return result;
+    return true;
   };
-  auto feasible = [](auto&& attempt) {
+  auto feasible = [&](auto&& attempt) {
     try {
-      return attempt();
+      return attempt() && finish();
     } catch (const InfeasiblePlacement&) {
       return false;
     }
   };
   if (arrays.size() == 2 && opts.connectivity && feasible([&] { return selectDrcAwareDualArray(); })) {
-    return finish();
+    return result;
   }
   std::vector<ArrayPlan> plans;
   auto add = [&](Ids bottom, Ids top, const std::string& strategy, Ids overflow = Ids{}) { plans.push_back({{bottom, top}, overflow, strategy}); };
@@ -779,7 +779,7 @@ DrcAwareResult ArrayPerimeter::place()
   }
   for (auto& plan : plans) {
     if (feasible([&] { return tryBays(plan); })) {
-      return finish();
+      return result;
     }
   }
   auto fallback = placeDrcAwareCornerGroups(original, opts);
@@ -789,12 +789,10 @@ DrcAwareResult ArrayPerimeter::place()
 
 DrcAwareResult placeDrcAware(const Macros& macros, const DrcAwareOptions& opts)
 {
-  if (macros.empty() || opts.row_height_um <= 0 || opts.site_width_um <= 0 || opts.spacing_um < 0 || opts.halo_um < 0) {
-    throw std::invalid_argument("Invalid macro placement inputs");
-  }
+  validatePlacementInputs(macros, opts);
   std::vector<double> spacings{opts.spacing_um};
   if (!opts.spacing_explicit) {
-    for (double next : {snap(0.75 * opts.spacing_um), snap(2 * opts.halo_um), snap(opts.halo_um), 0.0}) {
+    for (double next : {0.75 * opts.spacing_um, 2 * opts.halo_um, opts.halo_um, 0.0}) {
       if (next >= 0 && next < spacings.back()) {
         spacings.push_back(next);
       }
@@ -807,7 +805,12 @@ DrcAwareResult placeDrcAware(const Macros& macros, const DrcAwareOptions& opts)
     auto inset = [&](double pitch) { return std::floor((opts.edge_inset_um + 1e-9) / pitch) * pitch; };
     const double inset_x = inset(opts.site_width_um), inset_y = inset(opts.row_height_um);
     const auto [xl, yl, xh, yh] = opts.core_um;
-    const Box inset_core{xl + inset_x, yl + inset_y, xh - inset_x, yh - inset_y};
+    auto shift = [&](double edge, double inset_um) {
+      const double dbu = opts.grid.dbu_per_um;
+      // Compute whole-row/site insets in integer DBU.
+      return (edge * dbu + std::round(inset_um * dbu)) / dbu;
+    };
+    const Box inset_core{shift(xl, inset_x), shift(yl, inset_y), shift(xh, -inset_x), shift(yh, -inset_y)};
     const auto [left, bottom, right, top] = inset_core;
     auto fits = [&](const MPMacro& macro) { return macro.w <= right - left && macro.h <= top - bottom; };
     if ((inset_x > kEps || inset_y > kEps) && std::all_of(macros.begin(), macros.end(), fits)) {
@@ -830,7 +833,6 @@ DrcAwareResult placeDrcAware(const Macros& macros, const DrcAwareOptions& opts)
         try {
           return ArrayPerimeter(clamped_macros, *inset_trial).place();
         } catch (const InfeasiblePlacement&) {
-          // Retry the same spacing without the inset.
         }
       }
       trial.spacing_um = spacing;
