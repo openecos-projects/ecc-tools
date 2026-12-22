@@ -633,7 +633,8 @@ const RVLayerData& buildLayerComponentData(RVLayerData& merged_layer_data, const
   bool has_touching_polygons = false;
   if (source_layer_data.polygon_pool.size() > 1) {
     for (const MaxRectData& max_rect : source_layer_data.max_rect_pool) {
-      for (auto it = source_layer_data.rect_rtrees.qbegin(bgi::intersects(max_rect.rect)); it != source_layer_data.rect_rtrees.qend(); ++it) {
+      for (auto it = source_layer_data.rect_rtrees->qbegin(bgi::intersects(max_rect.rect));
+           it != source_layer_data.rect_rtrees->qend(); ++it) {
         if (source_layer_data.getMaxRect(it->second).polygon_id > max_rect.polygon_id
             && DRCUTIL.isClosedOverlap(DRCUTIL.convertToPlanarRect(max_rect.rect), DRCUTIL.convertToPlanarRect(it->first))) {
           has_touching_polygons = true;
@@ -768,7 +769,7 @@ bool isEolBoundary(const RVLayerData& rv_layer_data, int32_t boundary_id)
   PlanarRect probe_box = DRCUTIL.getBoundingBox({start_probe, end_probe});
   GTLRectInt query_box = DRCUTIL.convertToGTLRectInt(probe_box);
   bool end_probe_hit = false;
-  for (auto iter = rv_layer_data.rect_rtrees.qbegin(bgi::intersects(query_box)); iter != rv_layer_data.rect_rtrees.qend(); ++iter) {
+  for (auto iter = rv_layer_data.rect_rtrees->qbegin(bgi::intersects(query_box)); iter != rv_layer_data.rect_rtrees->qend(); ++iter) {
     const auto& [gtl_rect, max_rect_id] = *iter;
     (void) max_rect_id;
     PlanarRect rect = DRCUTIL.convertToPlanarRect(gtl_rect);
@@ -806,8 +807,8 @@ void collectEolBoundaries(const RVLayerData& merged_layer_data, int32_t max_eol_
 int32_t queryNetIdxByRect(const RVLayerData& rv_layer_data, const PlanarRect& query_rect)
 {
   GTLRectInt gtl_query_rect = DRCUTIL.convertToGTLRectInt(query_rect);
-  auto iter = rv_layer_data.rect_rtrees.qbegin(bgi::intersects(gtl_query_rect));
-  if (iter == rv_layer_data.rect_rtrees.qend()) {
+  auto iter = rv_layer_data.rect_rtrees->qbegin(bgi::intersects(gtl_query_rect));
+  if (iter == rv_layer_data.rect_rtrees->qend()) {
     return -1;
   }
   return rv_layer_data.getNetIdxByMaxRectId(iter->second);
@@ -816,7 +817,8 @@ int32_t queryNetIdxByRect(const RVLayerData& rv_layer_data, const PlanarRect& qu
 void collectNetIdxByBoundary(const RVLayerData& rv_layer_data, const BoundaryData& merged_boundary, std::set<int32_t>& net_idx_set)
 {
   PlanarRect merged_edge_rect = DRCUTIL.convertToPlanarRect(merged_boundary.edge);
-  for (auto iter = rv_layer_data.boundary_rtrees.qbegin(bgi::intersects(merged_boundary.edge)); iter != rv_layer_data.boundary_rtrees.qend(); ++iter) {
+  for (auto iter = rv_layer_data.boundary_rtrees->qbegin(bgi::intersects(merged_boundary.edge));
+       iter != rv_layer_data.boundary_rtrees->qend(); ++iter) {
     const BoundaryData& source_boundary = rv_layer_data.getBoundary(iter->second);
     if (source_boundary.orient != merged_boundary.orient) {
       continue;
@@ -834,7 +836,7 @@ bool hasRectInside(const RVLayerData& rv_layer_data, const PlanarRect& target_re
   GTLRectInt query_box = DRCUTIL.convertToGTLRectInt(target_rect);
   std::vector<GTLRectInt> env_rect_list;
   // Keep the query lazy so a direct hit returns without allocating a result list.
-  for (auto iter = rv_layer_data.env_rect_rtree.qbegin(bgi::intersects(query_box)); iter != rv_layer_data.env_rect_rtree.qend(); ++iter) {
+  for (auto iter = rv_layer_data.env_rect_rtree->qbegin(bgi::intersects(query_box)); iter != rv_layer_data.env_rect_rtree->qend(); ++iter) {
     const auto& [gtl_rect, net_idx] = *iter;
     (void) net_idx;
     if (DRCUTIL.isInside(DRCUTIL.convertToPlanarRect(gtl_rect), target_rect)) {

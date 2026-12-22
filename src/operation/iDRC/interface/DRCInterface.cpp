@@ -595,14 +595,10 @@ std::vector<DRCShape> DRCInterface::buildEnvShapeList()
         continue;
       }
       // instance obs
-      for (idb::IdbLayerShape* obs_box : idb_instance->get_obs_box_list()) {
-        total_env_shape_num += obs_box->get_rect_list().size();
-      }
+      idb_instance->visit_obs_shapes([&](const auto& obs) { total_env_shape_num += obs.shape->get_rect_list().size(); });
       // instance pin without net
       for (idb::IdbPin* idb_pin : idb_instance->get_pin_list()->get_pin_list()) {
-        for (idb::IdbLayerShape* port_box : idb_pin->get_port_box_list()) {
-          total_env_shape_num += port_box->get_rect_list().size();
-        }
+        idb_pin->visit_port_shapes([&](const auto& port) { total_env_shape_num += port.shape->get_rect_list().size(); });
         for (idb::IdbVia* idb_via : idb_pin->get_via_list()) {
           total_env_shape_num += 2;
           total_env_shape_num += idb_via->get_instance()->get_cut_layer_shape()->get_rect_list_num();
@@ -635,34 +631,32 @@ std::vector<DRCShape> DRCInterface::buildEnvShapeList()
       if (should_skip_instance_shape(idb_instance)) {
         continue;
       }
+      // Cell shapes are placed one by one, so the design does not keep a copy for every instance.
       // instance obs
-      for (idb::IdbLayerShape* obs_box : idb_instance->get_obs_box_list()) {
-        for (idb::IdbRect* rect : obs_box->get_rect_list()) {
-          if (obs_box->get_layer() == nullptr) {
-            // DRCLOG.warn(Loc::current(), "The obs box layer is empty for instance ", idb_instance->get_name());
-            continue;
-          }
-          DRCShape drc_shape(-1,
-                             LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(),
-                                       obs_box->get_layer()->get_id()),
-                             obs_box->get_layer()->is_routing());
-          drc_shape.set_source_type(ids::Shape::SourceType::kInstanceObs);
-          env_shape_list.push_back(std::move(drc_shape));
+      idb_instance->visit_obs_shapes([&](const auto& obs) {
+        idb::IdbLayer* layer = obs.shape->get_layer();
+        if (layer == nullptr) {
+          return;
         }
-      }
+        for (idb::IdbRect* source : obs.shape->get_rect_list()) {
+          idb::IdbRect rect = obs.transform(source);
+          const LayerRect layer_rect(rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y(), layer->get_id());
+          DRCShape& drc_shape = env_shape_list.emplace_back(-1, layer_rect, layer->is_routing());
+          drc_shape.set_source_type(ids::Shape::SourceType::kInstanceObs);
+        }
+      });
       // instance pin without net
       for (idb::IdbPin* idb_pin : idb_instance->get_pin_list()->get_pin_list()) {
         int32_t net_idx = get_pin_net_idx(idb_pin);
-        for (idb::IdbLayerShape* port_box : idb_pin->get_port_box_list()) {
-          for (idb::IdbRect* rect : port_box->get_rect_list()) {
-            DRCShape drc_shape(net_idx,
-                               LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(),
-                                         port_box->get_layer()->get_id()),
-                               port_box->get_layer()->is_routing());
+        idb_pin->visit_port_shapes([&](const auto& port) {
+          idb::IdbLayer* layer = port.shape->get_layer();
+          for (idb::IdbRect* source : port.shape->get_rect_list()) {
+            idb::IdbRect rect = port.transform(source);
+            const LayerRect layer_rect(rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y(), layer->get_id());
+            DRCShape& drc_shape = env_shape_list.emplace_back(net_idx, layer_rect, layer->is_routing());
             drc_shape.set_source_type(ids::Shape::SourceType::kInstancePin);
-            env_shape_list.push_back(std::move(drc_shape));
           }
-        }
+        });
         for (idb::IdbVia* idb_via : idb_pin->get_via_list()) {
           appendPinViaShapeList(env_shape_list, idb_via, net_idx);
         }
