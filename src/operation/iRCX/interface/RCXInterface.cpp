@@ -919,7 +919,116 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       RCXLOG.error(Loc::current(), "process_file must not be empty");
     const auto process_path = std::filesystem::path(RCXUTIL.getAbsolutePath(config_directory_path, raw_process_path)).lexically_normal().string();
     corner.set_process_file_path(process_path);
-    corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file")));
+
+    auto optional_path_field = [&](const nlohmann::json& obj, const char* key) -> std::string {
+      if (!obj.contains(key)) {
+        return {};
+      }
+      if (!obj.at(key).is_string()) {
+        RCXLOG.error(Loc::current(), std::string(key) + " must be a string");
+      }
+      const auto raw = obj.at(key).get<std::string>();
+      if (raw.empty()) {
+        return {};
+      }
+      return std::filesystem::path(RCXUTIL.getAbsolutePath(config_directory_path, raw)).lexically_normal().string();
+    };
+
+    PatternCapConfig pattern_cap;
+    pattern_cap.pattern_library_dir = optional_path_field(corner_json, "pattern_library_dir");
+    pattern_cap.pattern_table_path = optional_path_field(corner_json, "pattern_table_file");
+    pattern_cap.finite_table_path = optional_path_field(corner_json, "finite_table_file");
+    pattern_cap.fallback_grid_path = optional_path_field(corner_json, "fallback_grid_file");
+    pattern_cap.xlayer_table_path = optional_path_field(corner_json, "xlayer_table_file");
+    pattern_cap.retention_file_path = optional_path_field(corner_json, "retention_file");
+
+    if (corner_json.contains("pattern_cap")) {
+      const auto& pc = corner_json.at("pattern_cap");
+      if (!pc.is_object()) {
+        RCXLOG.error(Loc::current(), "pattern_cap must be an object");
+      }
+      auto opt_bool = [&](const char* key, bool& dst) {
+        if (!pc.contains(key)) return;
+        if (!pc.at(key).is_boolean()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be a boolean");
+        dst = pc.at(key).get<bool>();
+      };
+      auto opt_int = [&](const char* key, int32_t& dst) {
+        if (!pc.contains(key)) return;
+        if (!pc.at(key).is_number_integer()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be an integer");
+        dst = pc.at(key).get<int32_t>();
+      };
+      auto opt_double = [&](const char* key, double& dst) {
+        if (!pc.contains(key)) return;
+        if (!pc.at(key).is_number()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be numeric");
+        const double v = pc.at(key).get<double>();
+        if (!std::isfinite(v)) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be finite");
+        dst = v;
+      };
+      auto opt_str = [&](const char* key, std::string& dst) {
+        if (!pc.contains(key)) return;
+        if (!pc.at(key).is_string()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be a string");
+        dst = pc.at(key).get<std::string>();
+      };
+      if (const auto d = optional_path_field(pc, "pattern_library_dir"); !d.empty()) pattern_cap.pattern_library_dir = d;
+      if (const auto p = optional_path_field(pc, "pattern_table_file"); !p.empty()) pattern_cap.pattern_table_path = p;
+      if (const auto p = optional_path_field(pc, "finite_table_file"); !p.empty()) pattern_cap.finite_table_path = p;
+      if (const auto p = optional_path_field(pc, "fallback_grid_file"); !p.empty()) pattern_cap.fallback_grid_path = p;
+      if (const auto p = optional_path_field(pc, "xlayer_table_file"); !p.empty()) pattern_cap.xlayer_table_path = p;
+      if (const auto p = optional_path_field(pc, "retention_file"); !p.empty()) pattern_cap.retention_file_path = p;
+      opt_int("multi_rank", pattern_cap.multi_rank);
+      opt_bool("green_coords", pattern_cap.green_coords);
+      opt_str("finite_interpolation", pattern_cap.finite_interpolation);
+      opt_bool("half_node_scale", pattern_cap.half_node_scale);
+      opt_bool("patch_coverage", pattern_cap.patch_coverage);
+      opt_bool("via_pad_union", pattern_cap.via_pad_union);
+      opt_bool("via_pad_skip_pin", pattern_cap.via_pad_skip_pin);
+      opt_bool("pin_metal_union", pattern_cap.pin_metal_union);
+      opt_str("stdcell_obs_context", pattern_cap.stdcell_obs_context);
+      opt_bool("power_via_context", pattern_cap.power_via_context);
+      opt_bool("stdcell_pg_pin_context", pattern_cap.stdcell_pg_pin_context);
+      opt_str("cross_extension", pattern_cap.cross_extension);
+      opt_double("cross_fringe_factor", pattern_cap.cross_fringe_factor);
+      opt_str("cross_same_orient", pattern_cap.cross_same_orient);
+      opt_bool("etched_cross", pattern_cap.etched_cross);
+      opt_str("pin_cross_context", pattern_cap.pin_cross_context);
+      opt_bool("xlayer_shielded", pattern_cap.xlayer_shielded);
+      opt_str("xlayer_shield_mode", pattern_cap.xlayer_shield_mode);
+      opt_bool("xlayer_special_full", pattern_cap.xlayer_special_full);
+      opt_bool("corridor_signed", pattern_cap.corridor_signed);
+      opt_int("xlayer_min_span", pattern_cap.xlayer_min_span);
+      opt_int("xlayer_max_span", pattern_cap.xlayer_max_span);
+      opt_double("xlayer_max_gap", pattern_cap.xlayer_max_gap);
+      opt_double("xlayer_max_gap_smin_ratio", pattern_cap.xlayer_max_gap_smin_ratio);
+      opt_double("xlayer_gnd_sub", pattern_cap.xlayer_gnd_sub);
+      opt_bool("via_3d_cap", pattern_cap.via_3d_cap);
+      opt_bool("via_3d_skip_pin_via", pattern_cap.via_3d_skip_pin_via);
+      opt_double("via_3d_scale", pattern_cap.via_3d_scale);
+      opt_double("eol_3d_scale", pattern_cap.eol_3d_scale);
+      opt_bool("crossing_transmission", pattern_cap.crossing_transmission);
+      opt_bool("retention_upper", pattern_cap.retention_upper);
+      opt_bool("retention_exact_layer", pattern_cap.retention_exact_layer);
+      opt_int("search_tracks", pattern_cap.search_tracks);
+    }
+
+    pattern_cap.resolveLibraryPaths();
+    if (!pattern_cap.enabled() && corner_json.contains("captab_file")) {
+      const auto captab_path = RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file"));
+      corner.set_captab_file_path(captab_path);
+      if (PatternCapConfig::isUnifiedCaptabFile(captab_path)) {
+        pattern_cap.pattern_table_path = captab_path;
+      }
+    }
+    if (pattern_cap.enabled()) {
+      if (corner_json.contains("captab_file") && corner.get_captab_file_path().empty()) {
+        corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file")));
+      }
+      if (pattern_cap.multi_rank < 1 || pattern_cap.multi_rank > 3) {
+        RCXLOG.error(Loc::current(), "pattern_cap.multi_rank must be in [1, 3]");
+      }
+      corner.set_pattern_cap_config(pattern_cap);
+    } else if (corner.get_captab_file_path().empty()) {
+      corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file")));
+    }
     if (corner.get_tmpr_list().empty())
       RCXLOG.error(Loc::current(), "corner temperature list must not be empty");
     for (double temperature : corner.get_tmpr_list())

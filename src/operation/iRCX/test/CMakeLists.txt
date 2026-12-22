@@ -104,3 +104,11 @@ ircx_test_target(ircx_field_solver_test
   SOURCES RCXFieldSolverTest.cpp
   LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
 ircx_test_case(ircx_field_solver_test ircx_field_solver_test integration)
+
+ircx_test_target(ircx_pattern_cap_engine_test
+  SOURCES RCXPatternCapEngineTest.cpp
+  LIBRARIES ircx_cap_extractor ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility idm spef)
+foreach(scenario exact_cross_coverage pattern_table_green_etch process_edge_unclamped
+    retention_exact_layer config_pattern_library_dir unified_v2_bundle)
+  ircx_test_case(ircx_pattern_cap_engine_${scenario} ircx_pattern_cap_engine_test unit ${scenario})
+endforeach()

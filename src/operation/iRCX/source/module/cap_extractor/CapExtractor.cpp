@@ -31,6 +31,7 @@
 #include "GridSides.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
+#include "PatternCapExtractor.hpp"
 #include "PatternCrossLayers.hpp"
 #include "ProcessBinding.hpp"
 #include "ProcessEvaluator.hpp"
@@ -279,7 +280,23 @@ void CapExtractor::extract()
   RCXLOG.info(Loc::current(), "Starting...");
 
   auto& database = RCXDM.getDatabase();
-  const int32_t corner_num = static_cast<int32_t>(database.get_corner_data_list().size());
+  const auto& corner_list = database.get_corner_data_list();
+  int32_t pattern_cap_corners = 0;
+  for (const auto& corner : corner_list) {
+    if (corner.get_pattern_cap_config().enabled()) {
+      ++pattern_cap_corners;
+    }
+  }
+  if (pattern_cap_corners > 0) {
+    if (pattern_cap_corners != static_cast<int32_t>(corner_list.size())) {
+      RCXLOG.error(Loc::current(), "Cannot mix pattern_library_dir and legacy captab_file corners in one run");
+    }
+    pattern_cap::extractPatternCapacitance();
+    RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+    return;
+  }
+
+  const int32_t corner_num = static_cast<int32_t>(corner_list.size());
   const int32_t net_num = database.get_layout_data().get_regular_net_num();
   database.get_rc_data().initCapacitance(corner_num, net_num, database.get_topo_pool());
 

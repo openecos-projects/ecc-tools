@@ -22,6 +22,8 @@ target_link_libraries(ircx_interface
     PUBLIC
     Eigen3::Eigen
     OpenMP::OpenMP_CXX
+    ircx_field_stack
+    ircx_sfs_fdm2d
     PRIVATE
     ircx_aux
     ircx_source
