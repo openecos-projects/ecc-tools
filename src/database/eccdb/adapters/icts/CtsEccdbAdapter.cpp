@@ -48,7 +48,7 @@ auto wireWidthUm(const PhysicalDesignService& physical, const ::icts::ClockWireL
 }  // namespace
 
 CtsEccdbAdapter::CtsEccdbAdapter(DatabaseContext& context, CtsLibertyCellLookup liberty_cell_lookup, std::string sdc_path,
-                                 std::vector<idb::LibLibrary*> liberty_libraries, std::optional<std::string> routing_anchor_name, int thread_number)
+                                 std::vector<eccdb::LibLibrary*> liberty_libraries, std::optional<std::string> routing_anchor_name, int thread_number)
     : _context(&context),
       _liberty_cell_lookup(std::move(liberty_cell_lookup)),
       _sdc_path(std::move(sdc_path)),
@@ -107,7 +107,7 @@ CtsEccdbAdapter::CtsEccdbAdapter(DatabaseContext& context, CtsLibertyCellLookup 
   return ::icts::IstaConstraintReader::snapshot(ista::DataManager::getInst().getDatabase());
 }
 
-idb::LibCell* CtsEccdbAdapter::findLibertyCell(const std::string& cell_master) const
+eccdb::LibCell* CtsEccdbAdapter::findLibertyCell(const std::string& cell_master) const
 {
   return _liberty_cell_lookup ? _liberty_cell_lookup(cell_master) : nullptr;
 }

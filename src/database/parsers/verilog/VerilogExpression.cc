@@ -3,7 +3,7 @@
 
 #include <algorithm>
 
-namespace idb::verilog::detail {
+namespace eccdb::verilog::detail {
 int64_t integer(const BitVector& value, SourceLocation location)
 {
   const auto result = value.integer();
@@ -230,4 +230,4 @@ std::vector<int64_t> ExpressionEvaluator::selectIndices(const Expression& e, con
     indices.push_back(left + (left <= right ? int64_t(i) : -int64_t(i)));
   return indices;
 }
-}  // namespace idb::verilog::detail
+}  // namespace eccdb::verilog::detail

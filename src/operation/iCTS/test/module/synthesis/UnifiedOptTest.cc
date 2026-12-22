@@ -130,8 +130,8 @@ TEST(UnifiedOpt, MaterializedClockSlewUsesTheTighterClockAndPinLimits)
   auto* tight = cell->get_cell_port_or_port_bus("D");
   ASSERT_NE(loose, nullptr);
   ASSERT_NE(tight, nullptr);
-  loose->set_port_slew_limit(idb::AnalysisMode::kMax, 0.8);
-  tight->set_port_slew_limit(idb::AnalysisMode::kMax, 0.1);
+  loose->set_port_slew_limit(eccdb::AnalysisMode::kMax, 0.8);
+  tight->set_port_slew_limit(eccdb::AnalysisMode::kMax, 0.1);
 
   Pin source("clk", PinType::kIn, {0, 0}, nullptr, nullptr, true);
   Inst receiver("receiver", "SEQ", InstType::kFlipFlop, {1000, 0});
@@ -743,7 +743,7 @@ END DESIGN
       if (scenario == Scenario::kCascadedSlewRepair) {
         auto* receiver = CTSDM.getWrapper().findLibertyCell("SEQ")->get_cell_port_or_port_bus("CLK");
         ASSERT_NE(receiver, nullptr);
-        receiver->set_port_slew_limit(idb::AnalysisMode::kMax, 0.075);
+        receiver->set_port_slew_limit(eccdb::AnalysisMode::kMax, 0.075);
       }
     }
   }

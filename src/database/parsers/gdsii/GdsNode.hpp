@@ -18,7 +18,7 @@
 
 #include "GdsElement.hpp"
 
-namespace idb {
+namespace eccdb {
 
 class GdsNode : public GdsElemBase
 {
@@ -46,4 +46,4 @@ class GdsNode : public GdsElemBase
   GdsNodeType node_type;
 };
 
-}  // namespace idb
+}  // namespace eccdb

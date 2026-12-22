@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 namespace {
 using detail::Constant;
 using detail::Constants;
@@ -673,4 +673,4 @@ HierarchyResult bindHierarchy(const SyntaxTree& design, std::string_view top, co
   }
   return result;
 }
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

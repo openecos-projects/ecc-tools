@@ -25,7 +25,7 @@
 #include "GdsSref.hpp"
 #include "GdsText.hpp"
 
-namespace idb {
+namespace eccdb {
 
 // GDS-TXT writer
 // GDS-TXT is a human-readable version of the GDSII file format.
@@ -91,4 +91,4 @@ class GdsiiTextWriter
   void write_layer(GdsLayer) const;
 };
 
-}  // namespace idb
+}  // namespace eccdb

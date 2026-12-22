@@ -30,15 +30,15 @@
 
 #include "constraints/TimingConstraints.hh"
 
-namespace idb {
+namespace eccdb {
 class LibCell;
-}  // namespace idb
+}  // namespace eccdb
 
 namespace icts {
 
 class ClockTraceNetlist;
 
-using SdcLibertyCellLookup = std::function<idb::LibCell*(const std::string&)>;
+using SdcLibertyCellLookup = std::function<eccdb::LibCell*(const std::string&)>;
 
 enum class ClockTracePropagationKind
 {

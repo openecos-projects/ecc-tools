@@ -60,7 +60,7 @@ auto CollectOutputPins(const TraceInstance* inst) -> std::vector<const TracePin*
   return outputs;
 }
 
-auto CollectClockGateOutputPins(const TraceInstance* inst, idb::LibCell* lib_cell) -> std::vector<const TracePin*>
+auto CollectClockGateOutputPins(const TraceInstance* inst, eccdb::LibCell* lib_cell) -> std::vector<const TracePin*>
 {
   std::vector<const TracePin*> outputs;
   if (inst == nullptr || lib_cell == nullptr) {
@@ -117,7 +117,7 @@ auto caseValue(const TracePin* pin, const CaseConstraintSet& facts) -> std::opti
   return pin ? pin->supply : std::nullopt;
 }
 
-auto isThreeStateDisabled(idb::LibPort* port, const std::vector<const TracePin*>& inputs, const CaseConstraintSet& facts) -> bool
+auto isThreeStateDisabled(eccdb::LibPort* port, const std::vector<const TracePin*>& inputs, const CaseConstraintSet& facts) -> bool
 {
   if (port == nullptr || port->get_three_state_expr_str().empty()) {
     return false;
@@ -222,7 +222,7 @@ auto LibertyExpressionUsesPort(LibertyExpr* expression, const std::string& port_
   return false;
 }
 
-auto OutputFunctionUsesInput(idb::LibCell* lib_cell, const TracePin* output_pin, const TracePin* input_pin) -> bool
+auto OutputFunctionUsesInput(eccdb::LibCell* lib_cell, const TracePin* output_pin, const TracePin* input_pin) -> bool
 {
   if (lib_cell == nullptr) {
     return true;
@@ -283,8 +283,8 @@ auto NetLeadsToClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, const
       if (lib_cell == nullptr || !(lib_cell->isBuffer() || lib_cell->isInverter())) {
         continue;
       }
-      idb::LibPort* input_port = nullptr;
-      idb::LibPort* output_port = nullptr;
+      eccdb::LibPort* input_port = nullptr;
+      eccdb::LibPort* output_port = nullptr;
       lib_cell->bufferPorts(input_port, output_port);
       if (input_port == nullptr || output_port == nullptr) {
         continue;
@@ -325,7 +325,7 @@ auto CountClockTargetOutputs(const SdcLibertyCellLookup& liberty_cell_lookup, co
   return clock_target_output_count;
 }
 
-auto LibertyMarksClockInput(const TracePin* input_pin, idb::LibCell* lib_cell) -> bool
+auto LibertyMarksClockInput(const TracePin* input_pin, eccdb::LibCell* lib_cell) -> bool
 {
   if (input_pin == nullptr || lib_cell == nullptr) {
     return false;
@@ -334,7 +334,7 @@ auto LibertyMarksClockInput(const TracePin* input_pin, idb::LibCell* lib_cell) -
   return lib_port != nullptr && (lib_port->isClock() || lib_port->get_clock_gate_clock_pin());
 }
 
-auto HasUniqueClockGateArc(idb::LibCell* lib_cell, const TracePin* input_pin, const TracePin* output_pin, const CaseConstraintSet& facts) -> bool
+auto HasUniqueClockGateArc(eccdb::LibCell* lib_cell, const TracePin* input_pin, const TracePin* output_pin, const CaseConstraintSet& facts) -> bool
 {
   auto* output_port = FindLibPort(lib_cell, output_pin);
   if (!lib_cell || (!input_pin->clock && !LibertyMarksClockInput(input_pin, lib_cell)) || (output_port && !output_port->isOutput())
@@ -357,8 +357,8 @@ auto HasUniqueClockGateArc(idb::LibCell* lib_cell, const TracePin* input_pin, co
         continue;
       }
       const auto timing_type = arc->get_timing_type();
-      if (timing_type != idb::LibArc::TimingType::kComb && timing_type != idb::LibArc::TimingType::kCombRise
-          && timing_type != idb::LibArc::TimingType::kCombFall) {
+      if (timing_type != eccdb::LibArc::TimingType::kComb && timing_type != eccdb::LibArc::TimingType::kCombRise
+          && timing_type != eccdb::LibArc::TimingType::kCombFall) {
         continue;
       }
       const auto& pins = input_pin->instance->pins;
@@ -391,7 +391,7 @@ auto HasUniqueClockGateArc(idb::LibCell* lib_cell, const TracePin* input_pin, co
   return has_usable_arc && !has_unsupported_arc && clock_sources.size() == 1U;
 }
 
-auto OtherInputsAreControlCandidates(const TraceInstance* inst, const TracePin* clock_input_pin, idb::LibCell* lib_cell,
+auto OtherInputsAreControlCandidates(const TraceInstance* inst, const TracePin* clock_input_pin, eccdb::LibCell* lib_cell,
                                      const CaseConstraintSet& case_constraints, const SdcLibertyCellLookup& liberty_cell_lookup) -> bool
 {
   bool has_other_input = false;
@@ -528,8 +528,8 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, con
     }
 
     if (lib_cell != nullptr && (lib_cell->isBuffer() || lib_cell->isInverter())) {
-      idb::LibPort* input_port = nullptr;
-      idb::LibPort* output_port = nullptr;
+      eccdb::LibPort* input_port = nullptr;
+      eccdb::LibPort* output_port = nullptr;
       lib_cell->bufferPorts(input_port, output_port);
       if (input_port != nullptr && output_port != nullptr) {
         auto* input_pin = ResolveInstPinByLibPort(inst, input_port);

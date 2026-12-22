@@ -23,11 +23,11 @@ class ClockCellReader
 
  private:
   auto hasClockSink(DesignNetId net) const -> bool;
-  auto feedsClockSinks(DesignInstanceId id, idb::LibCell& cell, const std::string& input) const -> bool;
+  auto feedsClockSinks(DesignInstanceId id, eccdb::LibCell& cell, const std::string& input) const -> bool;
   const PhysicalDesignService& _physical;
   const CtsLibertyCellLookup& _lookup;
   std::unordered_set<std::string_view> _clock_nets;
-  std::map<std::pair<idb::LibCell*, uint64_t>, ::icts::InstType> _sequential_types;
+  std::map<std::pair<eccdb::LibCell*, uint64_t>, ::icts::InstType> _sequential_types;
 };
 
 }  // namespace eccdb::adapter::icts::detail

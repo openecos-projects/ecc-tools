@@ -10,7 +10,7 @@
 
 namespace ipw {
 
-void wrapLibertySupplies(TimingCell& cell, idb::LibCell& raw_cell)
+void wrapLibertySupplies(TimingCell& cell, eccdb::LibCell& raw_cell)
 {
   auto& library = *raw_cell.get_owner_lib();
   const std::string context = "Liberty supplies for " + std::string(raw_cell.get_cell_name()) + ": ";
@@ -45,7 +45,7 @@ void wrapLibertySupplies(TimingCell& cell, idb::LibCell& raw_cell)
     return;  // Legacy single-supply libraries and extracted macro models.
   }
   std::map<std::string, std::set<std::string>> returns;
-  auto add_port = [&](idb::LibPort& port) {
+  auto add_port = [&](eccdb::LibPort& port) {
     const auto& power = port.get_related_power_pin();
     const auto& ground = port.get_related_ground_pin();
     if (!power.empty() && !power_pins.contains(power)) {

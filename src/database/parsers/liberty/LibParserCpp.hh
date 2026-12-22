@@ -366,7 +366,7 @@ class LibSimpleAttribute;
 class LibVarDecl;
 }  // namespace liberty
 
-namespace idb {
+namespace eccdb {
 
 class LibBuilder;
 class LibLibrary;
@@ -490,4 +490,4 @@ class LibertyReader
   std::unique_ptr<LibBuilder> _library_builder;  //!< The liberty library builder.
 };
 
-}  // namespace idb
+}  // namespace eccdb

@@ -7,16 +7,16 @@
 
 #include "VerilogTypes.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 struct SourceOptions
 {
   std::vector<std::string> include_paths;
   std::unordered_map<std::string, std::string> defines;
   LanguageMode language = LanguageMode::verilog2005;
 };
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog
 
-namespace idb::verilog::detail {
+namespace eccdb::verilog::detail {
 struct SourceText
 {
   std::string text;
@@ -27,4 +27,4 @@ struct SourceText
 SourceText preprocess(std::string_view text, const std::string& source, const SourceOptions& options);
 SourceText preprocessFiles(const std::vector<std::string>& paths, const SourceOptions& options);
 std::string readSource(const std::string& path);
-}  // namespace idb::verilog::detail
+}  // namespace eccdb::verilog::detail

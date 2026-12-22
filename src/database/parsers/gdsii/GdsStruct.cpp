@@ -16,7 +16,7 @@
 // ***************************************************************************************
 #include "GdsStruct.hpp"
 
-namespace idb {
+namespace eccdb {
 
 GdsStruct::GdsStruct() : _ts(), _name(), _element_list()
 {
@@ -155,4 +155,4 @@ GdsStruct& GdsStruct::operator=(const GdsStruct& rhs)
   return *this;
 }
 
-}  // namespace idb
+}  // namespace eccdb

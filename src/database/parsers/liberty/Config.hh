@@ -44,7 +44,7 @@
 #include "utility/logger/Logger.hpp"
 #include "ScriptEngine.hh"
 
-namespace idb {
+namespace eccdb {
 
 // slew, delay, arrive time together.
 #define INTEGRATION_FWD 1
@@ -62,4 +62,4 @@ constexpr bool c_print_net_yaml = false;
 constexpr bool c_print_wire_yaml = false;
 constexpr bool c_print_wire_json = true;
 
-}  // namespace idb
+}  // namespace eccdb

@@ -18,7 +18,7 @@
 
 #include <time.h>
 
-namespace idb {
+namespace eccdb {
 
 // creation time and the last modification are now by default
 class GdsTimestamp
@@ -49,4 +49,4 @@ inline void GdsTimestamp::reset()
   last = time(nullptr);
 }
 
-}  // namespace idb
+}  // namespace eccdb

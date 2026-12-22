@@ -39,7 +39,7 @@
 #include "Interpolation.hh"
 #include "json/json.hpp"
 
-namespace idb {
+namespace eccdb {
 
 std::atomic_bool Lib::_silent_output = false;
 
@@ -2298,4 +2298,4 @@ LibertyReader Lib::loadLibertyWithCppParser(const char* file_name)
   return liberty_reader;
 }
 
-}  // namespace idb
+}  // namespace eccdb

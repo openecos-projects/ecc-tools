@@ -32,9 +32,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "Type.hh"
+#include "../liberty/Type.hh"
 
-namespace idb {
+namespace eccdb {
 
 class AocvLibrary;
 
@@ -183,4 +183,4 @@ class AocvReader
   std::ifstream _stream;
 };
 
-}  // namespace idb
+}  // namespace eccdb

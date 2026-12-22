@@ -12,14 +12,11 @@ namespace eccdb {
 class ChipSession;
 class DatabaseContext;
 class DesignStore;
+class LibCell;
+class LibLibrary;
 class LibraryStore;
 class TechStore;
 }  // namespace eccdb
-
-namespace idb {
-class LibCell;
-class LibLibrary;
-}  // namespace idb
 
 namespace icts {
 class CtsDesignSource;
@@ -36,8 +33,8 @@ class EccdbFixture
   void addUnitCells(std::initializer_list<std::string> names);
   auto load(std::vector<std::filesystem::path> lefs, std::filesystem::path def) -> bool;
   auto loadLiberty(const std::vector<std::string>& files) -> bool;
-  auto libraries() const -> const std::vector<idb::LibLibrary*>&;
-  auto findCell(const std::string& name) const -> idb::LibCell*;
+  auto libraries() const -> const std::vector<eccdb::LibLibrary*>&;
+  auto findCell(const std::string& name) const -> eccdb::LibCell*;
   // Like the adapter, use an empty anchor for tests without platform settings.
   // An explicit std::nullopt requests automatic technology-layer selection.
   auto source(std::string sdc_path = {}, std::optional<std::string> routing_anchor_name = std::string{}, int thread_number = 4) const

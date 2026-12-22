@@ -181,9 +181,9 @@ auto findEdge(const Model& model, const EdgeRef& ref) -> const Resistor*
   return &net.resistors[ref.resistor_index];
 }
 
-auto addBoxBoundary(idb::GdsStruct& gds_net, int layer, int data_type, int llx, int lly, int urx, int ury) -> void
+auto addBoxBoundary(eccdb::GdsStruct& gds_net, int layer, int data_type, int llx, int lly, int urx, int ury) -> void
 {
-  idb::GdsBoundary boundary;
+  eccdb::GdsBoundary boundary;
   boundary.layer = layer;
   boundary.data_type = data_type;
   boundary.add_coord(llx, lly);
@@ -194,17 +194,17 @@ auto addBoxBoundary(idb::GdsStruct& gds_net, int layer, int data_type, int llx, 
   gds_net.add_element(boundary);
 }
 
-auto addRect(idb::GdsStruct& gds_net, const Node& node) -> void
+auto addRect(eccdb::GdsStruct& gds_net, const Node& node) -> void
 {
   if (node.has_box) {
     addBoxBoundary(gds_net, node.layer, kNode, node.llx, node.lly, node.urx, node.ury);
   }
 }
 
-auto addText(idb::GdsStruct& gds_net, int layer, int data_type, int x, int y, const std::string& text,
-             idb::GdsPresentation presentation = idb::GdsPresentation::kBottomLeft) -> void
+auto addText(eccdb::GdsStruct& gds_net, int layer, int data_type, int x, int y, const std::string& text,
+             eccdb::GdsPresentation presentation = eccdb::GdsPresentation::kBottomLeft) -> void
 {
-  idb::GdsText gds_text;
+  eccdb::GdsText gds_text;
   gds_text.layer = layer;
   gds_text.text_type = data_type;
   gds_text.add_coord(x, y);
@@ -213,13 +213,13 @@ auto addText(idb::GdsStruct& gds_net, int layer, int data_type, int x, int y, co
   gds_net.add_element(gds_text);
 }
 
-auto addPath(idb::GdsStruct& gds_net, int layer, int data_type, int width, const Node& node1, const Node& node2) -> void
+auto addPath(eccdb::GdsStruct& gds_net, int layer, int data_type, int width, const Node& node1, const Node& node2) -> void
 {
   if (!node1.has_point || !node2.has_point) {
     return;
   }
 
-  idb::GdsPath path;
+  eccdb::GdsPath path;
   path.layer = layer;
   path.data_type = data_type;
   path.width = width;
@@ -228,13 +228,13 @@ auto addPath(idb::GdsStruct& gds_net, int layer, int data_type, int width, const
   gds_net.add_element(path);
 }
 
-auto addPath(idb::GdsStruct& gds_net, int layer, int data_type, int width, const PlotPoint& point1, const PlotPoint& point2) -> void
+auto addPath(eccdb::GdsStruct& gds_net, int layer, int data_type, int width, const PlotPoint& point1, const PlotPoint& point2) -> void
 {
   if (!point1.valid || !point2.valid) {
     return;
   }
 
-  idb::GdsPath path;
+  eccdb::GdsPath path;
   path.layer = layer;
   path.data_type = data_type;
   path.width = width;
@@ -243,7 +243,7 @@ auto addPath(idb::GdsStruct& gds_net, int layer, int data_type, int width, const
   gds_net.add_element(path);
 }
 
-auto addRect(idb::GdsStruct& gds_net, const Resistor& resistor, int layer, int data_type = kEdge) -> void
+auto addRect(eccdb::GdsStruct& gds_net, const Resistor& resistor, int layer, int data_type = kEdge) -> void
 {
   if (resistor.has_box) {
     addBoxBoundary(gds_net, layer, data_type, resistor.llx, resistor.lly, resistor.urx, resistor.ury);
@@ -444,9 +444,9 @@ auto collectCouplingCapPlots(const Model& model, const VisibilityReader& visibil
   return plots;
 }
 
-auto addTopReference(idb::GdsData& gds_data, const std::string& name) -> void
+auto addTopReference(eccdb::GdsData& gds_data, const std::string& name) -> void
 {
-  idb::GdsSref sref;
+  eccdb::GdsSref sref;
   sref.sname = name;
   sref.add_coord(0, 0);
   gds_data.get_top_struct()->add_element(sref);
@@ -521,7 +521,7 @@ class NetGdsWriter
   {
   }
 
-  auto write(idb::GdsStruct& gds_net, Size net_index, const Net& net) const -> void
+  auto write(eccdb::GdsStruct& gds_net, Size net_index, const Net& net) const -> void
   {
     writeNodes(gds_net, net_index, net);
     writeResistors(gds_net, net_index, net);
@@ -530,7 +530,7 @@ class NetGdsWriter
   }
 
  private:
-  auto writeNodes(idb::GdsStruct& gds_net, Size net_index, const Net& net) const -> void
+  auto writeNodes(eccdb::GdsStruct& gds_net, Size net_index, const Net& net) const -> void
   {
     for (Size node_index = 0; node_index < net.nodes.size(); ++node_index) {
       const auto& node = net.nodes[node_index];
@@ -544,7 +544,7 @@ class NetGdsWriter
     }
   }
 
-  auto writeResistors(idb::GdsStruct& gds_net, Size net_index, const Net& net) const -> void
+  auto writeResistors(eccdb::GdsStruct& gds_net, Size net_index, const Net& net) const -> void
   {
     for (Size resistor_index = 0; resistor_index < net.resistors.size(); ++resistor_index) {
       const auto& resistor = net.resistors[resistor_index];
@@ -571,12 +571,12 @@ class NetGdsWriter
         }
       }
       if (config_.plotResistance()) {
-        addText(gds_net, layer, kTextRes, (node1->x + node2->x) / 2, (node1->y + node2->y) / 2, formatResistance(resistor), idb::GdsPresentation::kTopRight);
+        addText(gds_net, layer, kTextRes, (node1->x + node2->x) / 2, (node1->y + node2->y) / 2, formatResistance(resistor), eccdb::GdsPresentation::kTopRight);
       }
     }
   }
 
-  auto writeCouplingCaps(idb::GdsStruct& gds_net, Size net_index) const -> void
+  auto writeCouplingCaps(eccdb::GdsStruct& gds_net, Size net_index) const -> void
   {
     if ((visibility_.netContextOnly(net_index) && !config_.hasEdgeFilter()) || !config_.plotCouplingCap()) {
       return;
@@ -592,11 +592,11 @@ class NetGdsWriter
       const int layer = point1.layer;
       addPath(gds_net, layer, kCc, kCcWidth, point1, point2);
       addText(gds_net, layer, kTextCc, (point1.x + point2.x) / 2, (point1.y + point2.y) / 2, formatCouplingCap(model_, visibility_, cap),
-              idb::GdsPresentation::kTopRight);
+              eccdb::GdsPresentation::kTopRight);
     }
   }
 
-  auto writeGroundCaps(idb::GdsStruct& gds_net, Size net_index) const -> void
+  auto writeGroundCaps(eccdb::GdsStruct& gds_net, Size net_index) const -> void
   {
     if ((visibility_.netContextOnly(net_index) && !config_.hasEdgeFilter()) || !config_.plotGroundCap()) {
       return;
@@ -607,7 +607,7 @@ class NetGdsWriter
       if (!point.valid) {
         continue;
       }
-      addText(gds_net, point.layer, kTextCg, point.x, point.y, formatGroundCap(model_, visibility_, cap), idb::GdsPresentation::kTopRight);
+      addText(gds_net, point.layer, kTextCg, point.x, point.y, formatGroundCap(model_, visibility_, cap), eccdb::GdsPresentation::kTopRight);
     }
   }
 
@@ -618,17 +618,17 @@ class NetGdsWriter
 };
 
 auto buildNetGdsStructs(const Model& model, const VisibilityReader& visibility, const CouplingCapOwners& coupling_cap_owners, const Config& config,
-                        const std::vector<NetGdsJob>& jobs) -> std::vector<std::unique_ptr<idb::GdsStruct>>
+                        const std::vector<NetGdsJob>& jobs) -> std::vector<std::unique_ptr<eccdb::GdsStruct>>
 {
   // Threads build private structs only. GdsData and the file writer are updated
   // later on the main thread because their ownership model is not thread-safe.
-  std::vector<std::unique_ptr<idb::GdsStruct>> structs(jobs.size());
+  std::vector<std::unique_ptr<eccdb::GdsStruct>> structs(jobs.size());
   const NetGdsWriter net_writer(model, visibility, coupling_cap_owners, config);
   const int threads = parallel::threadCount(jobs.size(), config.cores);
 #pragma omp parallel for schedule(dynamic, 16) num_threads(threads)
   for (I64 index = 0; index < static_cast<I64>(jobs.size()); ++index) {
     const auto& job = jobs[index];
-    auto gds_net = std::make_unique<idb::GdsStruct>(job.struct_name);
+    auto gds_net = std::make_unique<eccdb::GdsStruct>(job.struct_name);
     net_writer.write(*gds_net, job.net_index, *job.net);
     structs[index] = std::move(gds_net);
   }
@@ -650,17 +650,17 @@ auto GdsWriter::write(const Model& model, const Visibility& visibility, const Co
     return false;
   }
 
-  idb::GdsData gds_data;
+  eccdb::GdsData gds_data;
   gds_data.set_lib_name(model.design_name);
   gds_data.set_unit(1.0 / model.dbu, 1e-6 / model.dbu);
-  gds_data.set_top_struct(new idb::GdsStruct(gds_name));
+  gds_data.set_top_struct(new eccdb::GdsStruct(gds_name));
 
   const VisibilityReader visibility_reader(visibility);
   const CouplingCapOwners coupling_cap_owners = collectCouplingCapOwners(model, visibility_reader);
   const auto jobs = collectNetGdsJobs(model, visibility_reader);
   auto net_structs = buildNetGdsStructs(model, visibility_reader, coupling_cap_owners, config, jobs);
 
-  idb::GdsiiTextWriter writer;
+  eccdb::GdsiiTextWriter writer;
   if (!writer.init(gds_file.string(), &gds_data)) {
     RCXLOG.warn(Loc::current(), "plot_spef failed: cannot open GDS output file ", gds_file.string());
     return false;

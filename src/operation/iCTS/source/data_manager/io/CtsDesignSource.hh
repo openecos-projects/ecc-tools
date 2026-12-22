@@ -42,7 +42,7 @@ class CtsDesignSource : public CtsGeometrySource, public CtsTimingSource, public
   virtual auto isDesignReady() const noexcept -> bool = 0;
   virtual auto isLayoutReady() const noexcept -> bool = 0;
   virtual auto readClockData(const std::string& work_dir) const -> SdcClockData = 0;
-  virtual auto findLibertyCell(const std::string& master) const -> idb::LibCell* = 0;
+  virtual auto findLibertyCell(const std::string& master) const -> eccdb::LibCell* = 0;
   virtual auto hasSignalTrunk(const std::string& name) const -> bool = 0;
   virtual auto isPreexistingRoutedNet(const std::string& name) const -> bool = 0;
   virtual auto queryDbUnit() const -> std::optional<int32_t> = 0;

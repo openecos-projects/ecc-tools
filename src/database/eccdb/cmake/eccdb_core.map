@@ -9,5 +9,10 @@
     _ZTV*N5eccdb*;
     _ZTh*N5eccdb*;
     _ZTv*N5eccdb*;
-  local: *;
+  local:
+    extern "C++" {
+      eccdb::verilog::*;
+    };
+    _ZT*N5eccdb7verilog*;
+    *;
 };

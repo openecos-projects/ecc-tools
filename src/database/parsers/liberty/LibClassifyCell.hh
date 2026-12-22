@@ -17,7 +17,7 @@
 
 #include "Lib.hh"
 
-namespace idb {
+namespace eccdb {
 
 /**
  * @brief class for classify the lib cell.
@@ -54,4 +54,4 @@ class LibClassifyCell
 
   std::map<LibCell*, std::vector<LibCell*>> _func_same_cells;  //!< The one cell map to the func same cell with different size.
 };
-}  // namespace idb
+}  // namespace eccdb

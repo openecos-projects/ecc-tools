@@ -323,7 +323,7 @@ TEST_F(NativeCtsEccdbAdapterTest, CommitsBoundedRowMoveOnlyAgainstOriginalPlacem
 
 TEST_F(NativeCtsEccdbAdapterTest, PreservesUntracedMuxBypassOnlyWhileOriginalPhysicalEndpointsRemain)
 {
-  idb::LibCell cell("ICG", nullptr);
+  eccdb::LibCell cell("ICG", nullptr);
   addClockGate(cell, "ALT");
   auto& store = design.netlistStorage();
   const auto gate = store.findInstance("u_top/u_clk/u_gate");
@@ -378,9 +378,9 @@ TEST_F(NativeCtsEccdbAdapterTest, ContractsTracedBufferOnlyWithOriginalPinsAndEv
   store.disconnect(sink_two_clock);
   store.connect(sink_two_clock, child);
   store.connect(observer, child);
-  idb::LibCell cell("BUF_X1", nullptr);
+  eccdb::LibCell cell("BUF_X1", nullptr);
   auto port = [&](const char* name, const char* direction) {
-    auto pin = std::make_unique<idb::LibPort>(name);
+    auto pin = std::make_unique<eccdb::LibPort>(name);
     pin->set_port_type(direction);
     pin->set_ower_cell(&cell);
     if (pin->isOutput())

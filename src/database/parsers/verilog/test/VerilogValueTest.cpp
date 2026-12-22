@@ -5,7 +5,7 @@
 
 #include "VerilogValue.hh"
 
-using idb::verilog::BitVector;
+using eccdb::verilog::BitVector;
 
 namespace {
 void require(bool condition, const std::string& message)

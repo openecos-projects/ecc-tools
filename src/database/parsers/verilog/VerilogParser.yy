@@ -1,24 +1,24 @@
 // iEDA is licensed under Mulan PSL v2. See LICENSE for details.
 %require "3.2"
 %skeleton "lalr1.cc"
-%define api.namespace {idb::verilog::grammar}
+%define api.namespace {eccdb::verilog::grammar}
 %define api.parser.class {Parser}
 %define api.value.type variant
 %define api.token.constructor
 %define parse.error verbose
-%define api.location.type {idb::verilog::SourceLocation}
+%define api.location.type {eccdb::verilog::SourceLocation}
 %locations
 %expect 0
-%parse-param {idb::verilog::detail::ParseContext& driver}
-%lex-param {idb::verilog::detail::ParseContext& driver}
+%parse-param {eccdb::verilog::detail::ParseContext& driver}
+%lex-param {eccdb::verilog::detail::ParseContext& driver}
 %code requires {
 #include "VerilogParseContext.hh"
 #define YYLLOC_DEFAULT(Current, Rhs, N) do { (Current) = YYRHSLOC(Rhs, (N) ? 1 : 0); } while (false)
 }
 %code {
-namespace idb::verilog::detail { grammar::Parser::symbol_type scanToken(void* scanner); }
-static idb::verilog::grammar::Parser::symbol_type yylex(idb::verilog::detail::ParseContext& driver)
-{ return idb::verilog::detail::scanToken(driver.scanner()); }
+namespace eccdb::verilog::detail { grammar::Parser::symbol_type scanToken(void* scanner); }
+static eccdb::verilog::grammar::Parser::symbol_type yylex(eccdb::verilog::detail::ParseContext& driver)
+{ return eccdb::verilog::detail::scanToken(driver.scanner()); }
 }
 %token END 0 "end of input"
 %token <std::string> IDENTIFIER "identifier" NUMBER "number" FILL "fill literal" STRING "string" SYSTEM_FUNCTION "system function" RESERVED "reserved keyword"
@@ -51,27 +51,27 @@ static idb::verilog::grammar::Parser::symbol_type yylex(idb::verilog::detail::Pa
 %left POWER
 %precedence UNARY
 
-%type <std::vector<idb::verilog::Attribute>> attributes nonempty_attributes attribute_group attribute_list
-%type <idb::verilog::Attribute> attribute
-%type <idb::verilog::Declaration> declaration_spec port_spec data_spec typed_data_spec declaration_type
-%type <idb::verilog::Direction> direction
-%type <idb::verilog::NetType> net_type
+%type <std::vector<eccdb::verilog::Attribute>> attributes nonempty_attributes attribute_group attribute_list
+%type <eccdb::verilog::Attribute> attribute
+%type <eccdb::verilog::Declaration> declaration_spec port_spec data_spec typed_data_spec declaration_type
+%type <eccdb::verilog::Direction> direction
+%type <eccdb::verilog::NetType> net_type
 %type <std::optional<bool>> signing optional_signing
 %type <bool> optional_logic parameter_kind nonblock_item
-%type <idb::verilog::DeclaredDataType> parameter_type
-%type <idb::verilog::Parameter> parameter_spec
-%type <idb::verilog::Range> range optional_range
-%type <idb::verilog::ExprId> expression primary reference optional_expression initializer group_open
-%type <std::vector<idb::verilog::ExprId>> expression_list
+%type <eccdb::verilog::DeclaredDataType> parameter_type
+%type <eccdb::verilog::Parameter> parameter_spec
+%type <eccdb::verilog::Range> range optional_range
+%type <eccdb::verilog::ExprId> expression primary reference optional_expression initializer group_open
+%type <std::vector<eccdb::verilog::ExprId>> expression_list
 %type <std::string> unary_operator unary_prefix optional_label
-%type <std::vector<idb::verilog::Connection>> connections named_connections positional_connections parameter_actuals
-%type <idb::verilog::Connection> named_connection
-%type <std::vector<idb::verilog::PathComponent>> parameter_path
-%type <idb::verilog::PathComponent> path_component
-%type <std::unique_ptr<idb::verilog::Generate>> if_start for_start case_start block_start if_generate for_generate case_generate block_generate
-%type <std::unique_ptr<idb::verilog::GenerateBlock>> named_block generate_body
-%type <std::vector<idb::verilog::GenerateBranch>> case_branches
-%type <idb::verilog::GenerateBranch> case_branch
+%type <std::vector<eccdb::verilog::Connection>> connections named_connections positional_connections parameter_actuals
+%type <eccdb::verilog::Connection> named_connection
+%type <std::vector<eccdb::verilog::PathComponent>> parameter_path
+%type <eccdb::verilog::PathComponent> path_component
+%type <std::unique_ptr<eccdb::verilog::Generate>> if_start for_start case_start block_start if_generate for_generate case_generate block_generate
+%type <std::unique_ptr<eccdb::verilog::GenerateBlock>> named_block generate_body
+%type <std::vector<eccdb::verilog::GenerateBranch>> case_branches
+%type <eccdb::verilog::GenerateBranch> case_branch
 
 %%
 compilation_unit:
@@ -135,36 +135,36 @@ nonblock_item:
 directive:
     DEFAULT_NETTYPE WIRE { driver.setImplicit(true); }
   | DEFAULT_NETTYPE IDENTIFIER {
-      if ($2 != "none") throw idb::verilog::detail::Error(@2, "only default_nettype wire/none are supported");
+      if ($2 != "none") throw eccdb::verilog::detail::Error(@2, "only default_nettype wire/none are supported");
       driver.setImplicit(false);
     }
   | RESETALL { driver.setImplicit(true); }
   ;
 
-direction: INPUT { $$ = idb::verilog::Direction::input; }
-  | OUTPUT { $$ = idb::verilog::Direction::output; }
-  | INOUT { $$ = idb::verilog::Direction::inout; }
+direction: INPUT { $$ = eccdb::verilog::Direction::input; }
+  | OUTPUT { $$ = eccdb::verilog::Direction::output; }
+  | INOUT { $$ = eccdb::verilog::Direction::inout; }
   ;
-net_type: WIRE { $$ = idb::verilog::NetType::wire; }
-  | TRI { $$ = idb::verilog::NetType::tri; }
-  | WAND { $$ = idb::verilog::NetType::wand; }
-  | WOR { $$ = idb::verilog::NetType::wor; }
-  | SUPPLY0 { $$ = idb::verilog::NetType::supply0; }
-  | SUPPLY1 { $$ = idb::verilog::NetType::supply1; }
+net_type: WIRE { $$ = eccdb::verilog::NetType::wire; }
+  | TRI { $$ = eccdb::verilog::NetType::tri; }
+  | WAND { $$ = eccdb::verilog::NetType::wand; }
+  | WOR { $$ = eccdb::verilog::NetType::wor; }
+  | SUPPLY0 { $$ = eccdb::verilog::NetType::supply0; }
+  | SUPPLY1 { $$ = eccdb::verilog::NetType::supply1; }
   ;
 signing: SIGNED { $$ = true; } | UNSIGNED { $$ = false; };
 optional_signing: %empty { $$ = {}; } | signing { $$ = $1; };
 optional_logic: %empty { $$ = false; } | LOGIC { $$ = true; };
 declaration_type:
     net_type optional_logic {
-      $$ = {}; $$.type = $1; $$.object_kind = idb::verilog::DeclaredObjectKind::net;
-      if ($2) $$.data_type = idb::verilog::DeclaredDataType::logic;
+      $$ = {}; $$.type = $1; $$.object_kind = eccdb::verilog::DeclaredObjectKind::net;
+      if ($2) $$.data_type = eccdb::verilog::DeclaredDataType::logic;
     }
   | VAR optional_logic {
-      $$ = {}; $$.object_kind = idb::verilog::DeclaredObjectKind::variable;
-      if ($2) $$.data_type = idb::verilog::DeclaredDataType::logic;
+      $$ = {}; $$.object_kind = eccdb::verilog::DeclaredObjectKind::variable;
+      if ($2) $$.data_type = eccdb::verilog::DeclaredDataType::logic;
     }
-  | LOGIC { $$ = {}; $$.data_type = idb::verilog::DeclaredDataType::logic; }
+  | LOGIC { $$ = {}; $$.data_type = eccdb::verilog::DeclaredDataType::logic; }
   ;
 typed_data_spec:
     declaration_type optional_signing optional_range { $$ = std::move($1); $$.is_signed = $2.value_or(false); $$.range = $3; }
@@ -180,21 +180,21 @@ declaration_names:
     IDENTIFIER initializer { driver.declaration(std::move($1), $2, @1); }
   | declaration_names ',' IDENTIFIER initializer { driver.declaration(std::move($3), $4, @3); }
   ;
-initializer: %empty { $$ = idb::verilog::noExpr; } | '=' expression { $$ = $2; };
+initializer: %empty { $$ = eccdb::verilog::noExpr; } | '=' expression { $$ = $2; };
 range: '[' expression ':' expression ']' { $$ = {$2, $4}; };
 optional_range: %empty { $$ = {}; } | range { $$ = $1; };
 
 parameter_kind: PARAMETER { $$ = false; } | LOCALPARAM { $$ = true; };
 parameter_type:
-    %empty { $$ = idb::verilog::DeclaredDataType::implicit; }
-  | INTEGER { $$ = idb::verilog::DeclaredDataType::integer; }
-  | INT { $$ = idb::verilog::DeclaredDataType::intType; }
-  | LOGIC { $$ = idb::verilog::DeclaredDataType::logic; }
+    %empty { $$ = eccdb::verilog::DeclaredDataType::implicit; }
+  | INTEGER { $$ = eccdb::verilog::DeclaredDataType::integer; }
+  | INT { $$ = eccdb::verilog::DeclaredDataType::intType; }
+  | LOGIC { $$ = eccdb::verilog::DeclaredDataType::logic; }
   ;
 parameter_spec:
     parameter_kind parameter_type optional_signing optional_range {
-      if ($4.present() && ($2 == idb::verilog::DeclaredDataType::integer || $2 == idb::verilog::DeclaredDataType::intType))
-        throw idb::verilog::detail::Error(@4, "expected identifier after integer parameter type");
+      if ($4.present() && ($2 == eccdb::verilog::DeclaredDataType::integer || $2 == eccdb::verilog::DeclaredDataType::intType))
+        throw eccdb::verilog::detail::Error(@4, "expected identifier after integer parameter type");
       $$ = {}; $$.location = @1; $$.local = $1; $$.data_type = $2; $$.signing = $3; $$.range = $4;
     }
   ;
@@ -205,8 +205,8 @@ parameter_declaration:
   ;
 parameter_assignment: IDENTIFIER '=' expression { driver.parameter(std::move($1), $3, @1); };
 assignments:
-    expression '=' expression { driver.scope().statements.emplace_back(idb::verilog::Assignment{@1, $1, $3}); }
-  | assignments ',' expression '=' expression { driver.scope().statements.emplace_back(idb::verilog::Assignment{@3, $3, $5}); }
+    expression '=' expression { driver.scope().statements.emplace_back(eccdb::verilog::Assignment{@1, $1, $3}); }
+  | assignments ',' expression '=' expression { driver.scope().statements.emplace_back(eccdb::verilog::Assignment{@3, $3, $5}); }
   ;
 instance_header:
     IDENTIFIER parameter_actuals { driver.instanceType(std::move($1), std::move($2)); }
@@ -227,15 +227,15 @@ named_connections:
   ;
 named_connection:
     '.' IDENTIFIER '(' optional_expression ')' { $$ = {@1, std::move($2), $4}; }
-  | '.' IDENTIFIER { $$ = {@1, std::move($2), idb::verilog::noExpr, idb::verilog::ConnectionKind::implicit}; }
-  | WILDCARD { $$ = {@1, {}, idb::verilog::noExpr, idb::verilog::ConnectionKind::wildcard}; }
+  | '.' IDENTIFIER { $$ = {@1, std::move($2), eccdb::verilog::noExpr, eccdb::verilog::ConnectionKind::implicit}; }
+  | WILDCARD { $$ = {@1, {}, eccdb::verilog::noExpr, eccdb::verilog::ConnectionKind::wildcard}; }
   ;
 positional_connections:
     expression { $$.push_back({@1, {}, $1}); }
-  | ',' optional_expression { $$.push_back({@1, {}, idb::verilog::noExpr}); $$.push_back({@2, {}, $2}); }
+  | ',' optional_expression { $$.push_back({@1, {}, eccdb::verilog::noExpr}); $$.push_back({@2, {}, $2}); }
   | positional_connections ',' optional_expression { $$ = std::move($1); $$.push_back({@3, {}, $3}); }
   ;
-optional_expression: %empty { $$ = idb::verilog::noExpr; } | expression { $$ = $1; };
+optional_expression: %empty { $$ = eccdb::verilog::noExpr; } | expression { $$ = $1; };
 genvar_names:
     IDENTIFIER { driver.scope().genvars.push_back(std::move($1)); }
   | genvar_names ',' IDENTIFIER { driver.scope().genvars.push_back(std::move($3)); }
@@ -253,7 +253,7 @@ path_component:
   | IDENTIFIER '[' expression ']' { $$ = {std::move($1), $3}; }
   ;
 
-if_start: IF { $$ = driver.beginGenerate(idb::verilog::GenerateKind::conditional, @1); };
+if_start: IF { $$ = driver.beginGenerate(eccdb::verilog::GenerateKind::conditional, @1); };
 if_generate:
     if_start '(' expression ')' generate_body %prec IF_WITHOUT_ELSE {
       $$ = std::move($1); $$.get()->condition = $3; $$.get()->branches.push_back({{}, std::move($5)});
@@ -263,20 +263,20 @@ if_generate:
       $$.get()->branches.push_back({{}, std::move($5)}); $$.get()->branches.push_back({{}, std::move($7)});
     }
   ;
-for_start: FOR { $$ = driver.beginGenerate(idb::verilog::GenerateKind::loop, @1); };
+for_start: FOR { $$ = driver.beginGenerate(eccdb::verilog::GenerateKind::loop, @1); };
 for_generate:
     for_start '(' IDENTIFIER '=' expression ';' expression ';' IDENTIFIER '=' expression ')' generate_body {
-      if ($3 != $9) throw idb::verilog::detail::Error(@9, "generate step must assign the same genvar");
+      if ($3 != $9) throw eccdb::verilog::detail::Error(@9, "generate step must assign the same genvar");
       $$ = std::move($1); $$.get()->variable = std::move($3); $$.get()->initial = $5; $$.get()->condition = $7; $$.get()->step = $11;
       $13->direct_conditional = false; $$.get()->branches.push_back({{}, std::move($13)});
     }
   ;
-case_start: CASE { $$ = driver.beginGenerate(idb::verilog::GenerateKind::selection, @1); };
+case_start: CASE { $$ = driver.beginGenerate(eccdb::verilog::GenerateKind::selection, @1); };
 case_generate:
     case_start '(' expression ')' case_branches ENDCASE {
       bool default_seen = false;
       for (const auto& branch : $5) if (branch.matches.empty()) {
-        if (default_seen) throw idb::verilog::detail::Error(@1, "duplicate generate case default");
+        if (default_seen) throw eccdb::verilog::detail::Error(@1, "duplicate generate case default");
         default_seen = true;
       }
       $$ = std::move($1); $$.get()->condition = $3; $$.get()->branches = std::move($5);
@@ -291,7 +291,7 @@ case_branch:
   | DEFAULT ':' generate_body { $$ = {{}, std::move($3)}; }
   | DEFAULT generate_body { $$ = {{}, std::move($2)}; }
   ;
-block_start: %empty { $$ = driver.beginGenerate(idb::verilog::GenerateKind::block, driver.lastTokenLocation()); };
+block_start: %empty { $$ = driver.beginGenerate(eccdb::verilog::GenerateKind::block, driver.lastTokenLocation()); };
 block_generate:
     block_start named_block { $$ = std::move($1); $$.get()->branches.push_back({{}, std::move($2)}); }
   ;
@@ -319,36 +319,36 @@ attribute_list:
 attribute:
     IDENTIFIER { $$ = {@1, std::move($1)}; }
   | IDENTIFIER '=' expression { $$ = {@1, std::move($1), $3}; }
-  | IDENTIFIER '=' STRING { $$ = {@1, std::move($1), idb::verilog::noExpr, std::move($3)}; }
+  | IDENTIFIER '=' STRING { $$ = {@1, std::move($1), eccdb::verilog::noExpr, std::move($3)}; }
   ;
 
-reference: IDENTIFIER { $$ = driver.add(idb::verilog::ExpressionKind::reference, @1, std::move($1)); };
+reference: IDENTIFIER { $$ = driver.add(eccdb::verilog::ExpressionKind::reference, @1, std::move($1)); };
 // Bound deferred shifts as well as completed AST depth. An iterative parser
 // otherwise stacks an entire unary/conditional/concatenation chain before reducing it.
-group_open: '(' { driver.openExpression(@1); $$ = idb::verilog::noExpr; };
+group_open: '(' { driver.openExpression(@1); $$ = eccdb::verilog::noExpr; };
 concat_open: '{' { driver.openExpression(@1); };
 select_open: '[' { driver.openExpression(@1); };
 conditional_open: '?' { driver.openExpression(@1); };
 primary:
     reference { $$ = $1; }
-  | NUMBER { $$ = driver.add(idb::verilog::ExpressionKind::number, @1, std::move($1)); }
-  | FILL { $$ = driver.add(idb::verilog::ExpressionKind::fill, @1, std::move($1)); }
-  | reference select_open expression ']' { driver.closeExpression(); $$ = driver.add(idb::verilog::ExpressionKind::select, @1, {}, {$1, $3}); }
-  | reference select_open expression ':' expression ']' { driver.closeExpression(); $$ = driver.add(idb::verilog::ExpressionKind::slice, @1, {}, {$1, $3, $5}); }
-  | reference select_open expression PLUS_COLON expression ']' { driver.closeExpression(); $$ = driver.add(idb::verilog::ExpressionKind::indexedUp, @1, {}, {$1, $3, $5}); }
-  | reference select_open expression MINUS_COLON expression ']' { driver.closeExpression(); $$ = driver.add(idb::verilog::ExpressionKind::indexedDown, @1, {}, {$1, $3, $5}); }
+  | NUMBER { $$ = driver.add(eccdb::verilog::ExpressionKind::number, @1, std::move($1)); }
+  | FILL { $$ = driver.add(eccdb::verilog::ExpressionKind::fill, @1, std::move($1)); }
+  | reference select_open expression ']' { driver.closeExpression(); $$ = driver.add(eccdb::verilog::ExpressionKind::select, @1, {}, {$1, $3}); }
+  | reference select_open expression ':' expression ']' { driver.closeExpression(); $$ = driver.add(eccdb::verilog::ExpressionKind::slice, @1, {}, {$1, $3, $5}); }
+  | reference select_open expression PLUS_COLON expression ']' { driver.closeExpression(); $$ = driver.add(eccdb::verilog::ExpressionKind::indexedUp, @1, {}, {$1, $3, $5}); }
+  | reference select_open expression MINUS_COLON expression ']' { driver.closeExpression(); $$ = driver.add(eccdb::verilog::ExpressionKind::indexedDown, @1, {}, {$1, $3, $5}); }
   | SYSTEM_FUNCTION group_open expression ')' {
       driver.closeExpression();
       if ($1 != "$clog2" && $1 != "$signed" && $1 != "$unsigned")
-        throw idb::verilog::detail::Error(@1, "unsupported constant system function: " + $1);
-      $$ = driver.add(idb::verilog::ExpressionKind::call, @1, std::move($1), {$3});
+        throw eccdb::verilog::detail::Error(@1, "unsupported constant system function: " + $1);
+      $$ = driver.add(eccdb::verilog::ExpressionKind::call, @1, std::move($1), {$3});
     }
   | group_open expression ')' { driver.closeExpression(); $$ = $2; }
-  | concat_open expression_list '}' { driver.closeExpression(); $$ = driver.add(idb::verilog::ExpressionKind::concatenate, @1, {}, std::move($2)); }
+  | concat_open expression_list '}' { driver.closeExpression(); $$ = driver.add(eccdb::verilog::ExpressionKind::concatenate, @1, {}, std::move($2)); }
   | concat_open expression '{' expression_list '}' '}' {
       driver.closeExpression();
-      const auto concatenation = driver.add(idb::verilog::ExpressionKind::concatenate, @1, {}, std::move($4));
-      $$ = driver.add(idb::verilog::ExpressionKind::repeat, @1, {}, {$2, concatenation});
+      const auto concatenation = driver.add(eccdb::verilog::ExpressionKind::concatenate, @1, {}, std::move($4));
+      $$ = driver.add(eccdb::verilog::ExpressionKind::repeat, @1, {}, {$2, concatenation});
     }
   ;
 expression_list:
@@ -363,35 +363,35 @@ unary_operator:
 unary_prefix: unary_operator { driver.openExpression(@1); $$ = std::move($1); };
 expression:
     primary { $$ = $1; }
-  | unary_prefix expression %prec UNARY { driver.closeExpression(); $$ = driver.add(idb::verilog::ExpressionKind::unary, @1, std::move($1), {$2}); }
-  | expression LOR expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "||", {$1, $3}); }
-  | expression LAND expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "&&", {$1, $3}); }
-  | expression '|' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "|", {$1, $3}); }
-  | expression '^' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "^", {$1, $3}); }
-  | expression XNOR expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "~^", {$1, $3}); }
-  | expression '&' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "&", {$1, $3}); }
-  | expression EQ expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "==", {$1, $3}); }
-  | expression NE expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "!=", {$1, $3}); }
-  | expression CASE_EQ expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "===", {$1, $3}); }
-  | expression CASE_NE expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "!==", {$1, $3}); }
-  | expression '<' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "<", {$1, $3}); }
-  | expression LE expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "<=", {$1, $3}); }
-  | expression '>' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, ">", {$1, $3}); }
-  | expression GE expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, ">=", {$1, $3}); }
-  | expression LSHIFT expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "<<", {$1, $3}); }
-  | expression RSHIFT expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, ">>", {$1, $3}); }
-  | expression ALSHIFT expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "<<<", {$1, $3}); }
-  | expression ARSHIFT expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, ">>>", {$1, $3}); }
-  | expression '+' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "+", {$1, $3}); }
-  | expression '-' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "-", {$1, $3}); }
-  | expression '*' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "*", {$1, $3}); }
-  | expression '/' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "/", {$1, $3}); }
-  | expression '%' expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "%", {$1, $3}); }
-  | expression POWER expression { $$ = driver.add(idb::verilog::ExpressionKind::binary, @1, "**", {$1, $3}); }
+  | unary_prefix expression %prec UNARY { driver.closeExpression(); $$ = driver.add(eccdb::verilog::ExpressionKind::unary, @1, std::move($1), {$2}); }
+  | expression LOR expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "||", {$1, $3}); }
+  | expression LAND expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "&&", {$1, $3}); }
+  | expression '|' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "|", {$1, $3}); }
+  | expression '^' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "^", {$1, $3}); }
+  | expression XNOR expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "~^", {$1, $3}); }
+  | expression '&' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "&", {$1, $3}); }
+  | expression EQ expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "==", {$1, $3}); }
+  | expression NE expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "!=", {$1, $3}); }
+  | expression CASE_EQ expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "===", {$1, $3}); }
+  | expression CASE_NE expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "!==", {$1, $3}); }
+  | expression '<' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "<", {$1, $3}); }
+  | expression LE expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "<=", {$1, $3}); }
+  | expression '>' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, ">", {$1, $3}); }
+  | expression GE expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, ">=", {$1, $3}); }
+  | expression LSHIFT expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "<<", {$1, $3}); }
+  | expression RSHIFT expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, ">>", {$1, $3}); }
+  | expression ALSHIFT expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "<<<", {$1, $3}); }
+  | expression ARSHIFT expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, ">>>", {$1, $3}); }
+  | expression '+' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "+", {$1, $3}); }
+  | expression '-' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "-", {$1, $3}); }
+  | expression '*' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "*", {$1, $3}); }
+  | expression '/' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "/", {$1, $3}); }
+  | expression '%' expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "%", {$1, $3}); }
+  | expression POWER expression { $$ = driver.add(eccdb::verilog::ExpressionKind::binary, @1, "**", {$1, $3}); }
   | expression conditional_open expression ':' expression %prec '?' {
-      driver.closeExpression(); $$ = driver.add(idb::verilog::ExpressionKind::conditional, @1, {}, {$1, $3, $5});
+      driver.closeExpression(); $$ = driver.add(eccdb::verilog::ExpressionKind::conditional, @1, {}, {$1, $3, $5});
     }
   ;
 %%
-void idb::verilog::grammar::Parser::error(const location_type& location, const std::string& message)
-{ throw idb::verilog::detail::Error(location, "unsupported structural Verilog construct or " + message); }
+void eccdb::verilog::grammar::Parser::error(const location_type& location, const std::string& message)
+{ throw eccdb::verilog::detail::Error(location, "unsupported structural Verilog construct or " + message); }

@@ -16,7 +16,7 @@
 #include <string_view>
 #include <tuple>
 
-namespace idb {
+namespace eccdb {
 
 template <typename T>
 concept HashType = std::is_integral_v<T> || std::is_same_v<T, std::string>;
@@ -317,4 +317,4 @@ void LibClassifyCell::classifyLibCell(std::vector<LibLibrary*>& the_libs)
   }
 }
 
-}  // namespace idb
+}  // namespace eccdb

@@ -423,7 +423,7 @@ class LibertyInputs
     }
   }
 
-  [[nodiscard]] const std::vector<idb::LibLibrary*>& raw() const noexcept { return _raw; }
+  [[nodiscard]] const std::vector<eccdb::LibLibrary*>& raw() const noexcept { return _raw; }
 
   void clear() noexcept
   {
@@ -431,7 +431,7 @@ class LibertyInputs
     _libraries.clear();
   }
 
-  [[nodiscard]] idb::LibCell* findCell(const std::string& master_name) const noexcept
+  [[nodiscard]] eccdb::LibCell* findCell(const std::string& master_name) const noexcept
   {
     // The CTS Liberty index is populated in configured order. Later libraries
     // supersede earlier definitions of the same master.
@@ -444,8 +444,8 @@ class LibertyInputs
   }
 
  private:
-  std::vector<std::unique_ptr<idb::LibLibrary>> _libraries;
-  std::vector<idb::LibLibrary*> _raw;
+  std::vector<std::unique_ptr<eccdb::LibLibrary>> _libraries;
+  std::vector<eccdb::LibLibrary*> _raw;
 };
 
 [[nodiscard]] std::unique_ptr<spef::SpefReader> loadSpef(const Json& options)

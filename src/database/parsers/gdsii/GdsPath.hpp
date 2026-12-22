@@ -18,7 +18,7 @@
 
 #include "GdsElement.hpp"
 
-namespace idb {
+namespace eccdb {
 
 class GdsPath : public GdsElemBase
 {
@@ -52,4 +52,4 @@ class GdsPath : public GdsElemBase
   GdsWidth width;
 };
 
-}  // namespace idb
+}  // namespace eccdb

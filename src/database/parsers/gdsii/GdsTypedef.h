@@ -18,7 +18,7 @@
 
 #include <stdint.h>
 
-namespace idb {
+namespace eccdb {
 
 using GdsHeader = int16_t;
 using GdsGenerations = int16_t;
@@ -39,4 +39,4 @@ enum class GdsPathType
   kDefault = kSquareEnd
 };
 
-}  // namespace idb
+}  // namespace eccdb

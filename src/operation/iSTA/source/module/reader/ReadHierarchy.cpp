@@ -29,19 +29,19 @@ void linkHierarchyPlan(Network& network, const Plan& plan)
   for (const auto& instance : plan.instances) {
     for (const auto& pin : instance.pins) {
       const auto type = plan.nets.at(pin.net).type;
-      if (type == idb::verilog::NetType::supply0 || type == idb::verilog::NetType::supply1)
+      if (type == eccdb::verilog::NetType::supply0 || type == eccdb::verilog::NetType::supply1)
         continue;
       expected.at(pin.net).insert(instance.name + ":" + pin.name);
     }
   }
-  std::map<idb::verilog::NetId, std::pair<std::string, std::string>> resolved;
-  std::map<std::pair<std::string, idb::verilog::NetId>, size_t> aliases;
+  std::map<eccdb::verilog::NetId, std::pair<std::string, std::string>> resolved;
+  std::map<std::pair<std::string, eccdb::verilog::NetId>, size_t> aliases;
   for (const auto& port : plan.hierarchical_ports)
     ++aliases[{port.instance, port.net}];
   std::unordered_map<std::string, size_t> instance_index;
   for (size_t i = 0; i < plan.instances.size(); ++i)
     instance_index.emplace(plan.instances[i].name, i);
-  auto resolveNet = [&](idb::verilog::NetId net_id) -> const std::pair<std::string, std::string>& {
+  auto resolveNet = [&](eccdb::verilog::NetId net_id) -> const std::pair<std::string, std::string>& {
     auto [it, inserted] = resolved.try_emplace(net_id);
     auto& [net_name, error] = it->second;
     if (inserted) {
@@ -79,9 +79,9 @@ void linkHierarchyPlan(Network& network, const Plan& plan)
   std::map<std::string, HierarchyPin> pins;
   for (const auto& port : plan.hierarchical_ports) {
     const auto& [net_name, error] = resolveNet(port.net);
-    const auto direction = port.direction == idb::verilog::Direction::input    ? PinDirection::kInput
-                           : port.direction == idb::verilog::Direction::output ? PinDirection::kOutput
-                           : port.direction == idb::verilog::Direction::inout  ? PinDirection::kInout
+    const auto direction = port.direction == eccdb::verilog::Direction::input    ? PinDirection::kInput
+                           : port.direction == eccdb::verilog::Direction::output ? PinDirection::kOutput
+                           : port.direction == eccdb::verilog::Direction::inout  ? PinDirection::kInout
                                                                                : PinDirection::kNone;
     const auto key = port.instance + ":" + port.name;
     const std::string boundary_error = aliases.at({port.instance, port.net}) > 1
@@ -94,7 +94,7 @@ void linkHierarchyPlan(Network& network, const Plan& plan)
   std::map<std::string, NetSegment> segments;
   for (const auto& segment : plan.net_segments) {
     // Supplies are excluded from the timing graph and from signal-net queries.
-    if (plan.nets.at(segment.net).type == idb::verilog::NetType::supply0 || plan.nets.at(segment.net).type == idb::verilog::NetType::supply1)
+    if (plan.nets.at(segment.net).type == eccdb::verilog::NetType::supply0 || plan.nets.at(segment.net).type == eccdb::verilog::NetType::supply1)
       continue;
     const auto& [net_name, error] = resolveNet(segment.net);
     if (!segments.emplace(segment.name, NetSegment{segment.name, segment.scope, net_name, segment.pins, error}).second)
@@ -106,7 +106,7 @@ void linkHierarchyPlan(Network& network, const Plan& plan)
 }
 
 
-void linkHierarchy(Network& network, const idb::verilog::VerilogImportPlan& plan)
+void linkHierarchy(Network& network, const eccdb::verilog::VerilogImportPlan& plan)
 {
   linkHierarchyPlan(network, plan);
 }

@@ -16,7 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
-namespace idb {
+namespace eccdb {
 
 // external library flag
 class GdsELFlags
@@ -86,4 +86,4 @@ inline auto GdsELFlags::get_value() const
   return flag.value;
 }
 
-}  // namespace idb
+}  // namespace eccdb

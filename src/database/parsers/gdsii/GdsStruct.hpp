@@ -31,7 +31,7 @@
 #include "GdsText.hpp"
 #include "GdsTimestamp.hpp"
 
-namespace idb {
+namespace eccdb {
 
 class GdsStruct
 {
@@ -74,4 +74,4 @@ class GdsStruct
   std::vector<GdsElemBase*> _element_list;
 };
 
-}  // namespace idb
+}  // namespace eccdb

@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 
 // Four-state, most-significant-bit-first value. Width and signedness are
 // independent: IEEE 1364-2005 3.5.1 and 5.4/5.5.
@@ -37,4 +37,4 @@ class BitVector
   bool _unsized = false;
 };
 
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

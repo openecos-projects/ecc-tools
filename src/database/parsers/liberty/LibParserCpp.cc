@@ -46,7 +46,7 @@
 #include "Lib.hh"
 #include "utility/logger/Logger.hpp"
 
-namespace idb {
+namespace eccdb {
 
 LibertyReader::LibertyReader(const char* file_name) : _file_name(file_name == nullptr ? "" : file_name)
 {
@@ -2479,4 +2479,4 @@ unsigned LibertyReader::linkLib()
   return 0;
 }
 
-}  // namespace idb
+}  // namespace eccdb

@@ -22,14 +22,14 @@
 #include <string>
 #include <vector>
 
-namespace idb {
+namespace eccdb {
 class LibArc;
 class LibArcSet;
 class LibCell;
 class LibLibrary;
 class LibPort;
 class LibTable;
-}  // namespace idb
+}  // namespace eccdb
 
 struct LibertyExpr;
 
@@ -57,43 +57,43 @@ class ReadLiberty
   ReadLiberty(LibertyLibrary& liberty, const Network& network) : _liberty(liberty), _network(network) {}
   // Native database users supply the already parsed libraries explicitly.
   // This overload deliberately has no DataManager dependency.
-  void read(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths = {});
+  void read(const std::vector<eccdb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths = {});
   using MasterCounts = std::map<std::string, int32_t>;
-  bool readMetadata(const std::vector<idb::LibLibrary*>& libraries, const MasterCounts& counts, const std::set<std::string>& signal_masters);
+  bool readMetadata(const std::vector<eccdb::LibLibrary*>& libraries, const MasterCounts& counts, const std::set<std::string>& signal_masters);
   void checkCellReferences() const;
-  void readPort(LibertyCell& timing_cell, idb::LibPort* lib_port);
+  void readPort(LibertyCell& timing_cell, eccdb::LibPort* lib_port);
   LogicExpression readLogicExpression(const std::string& expression_string);
 
  private:
   LibertyLibrary& _liberty;
   const Network& _network;
-  void readCells(const std::vector<idb::LibLibrary*>& lib_list, const std::vector<std::string>& min_lib_paths);
-  void readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
-  idb::LibLibrary* findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
-  TimingCapacitiveUnit capacitanceUnit(idb::LibLibrary* lib_library);
-  TimingResistanceUnit resistanceUnit(idb::LibLibrary* lib_library);
-  TimingTimeUnit timeUnit(idb::LibLibrary* lib_library);
-  LibertyCell readCell(idb::LibCell* lib_cell);
-  void readClockChecks(LibertyCell& cell, idb::LibPort* port);
+  void readCells(const std::vector<eccdb::LibLibrary*>& lib_list, const std::vector<std::string>& min_lib_paths);
+  void readLibraryInfo(const std::vector<eccdb::LibLibrary*>& lib_list, const MasterCounts& counts);
+  eccdb::LibLibrary* findReferenceLibrary(const std::vector<eccdb::LibLibrary*>& lib_list, const MasterCounts& counts);
+  TimingCapacitiveUnit capacitanceUnit(eccdb::LibLibrary* lib_library);
+  TimingResistanceUnit resistanceUnit(eccdb::LibLibrary* lib_library);
+  TimingTimeUnit timeUnit(eccdb::LibLibrary* lib_library);
+  LibertyCell readCell(eccdb::LibCell* lib_cell);
+  void readClockChecks(LibertyCell& cell, eccdb::LibPort* port);
   void readLogicTerms(LogicExpression& logic_expression, LibertyExpr* liberty_expr);
   LogicOperationType logicOperation(const int32_t liberty_expr_op);
-  void readCellArcs(LibertyCell& timing_cell, idb::LibArcSet* lib_arc_set);
-  bool isSdfDelayArc(idb::LibArc* lib_arc);
-  bool isSdfCheckArc(idb::LibArc* lib_arc);
-  TimingCellArc readDelayArc(idb::LibArcSet* lib_arc_set);
-  void readClearPresetArc(LibertyCell& timing_cell, idb::LibArc* lib_arc);
-  TimingCheckArc readCheckArc(idb::LibArcSet* lib_arc_set);
-  std::vector<TimingArc> readArcs(idb::LibArcSet* lib_arc_set);
-  TimingArc readArc(idb::LibArc* lib_arc);
-  void readArcTables(TimingArc& timing_arc, idb::LibArc* lib_arc);
-  TimingTable readTable(idb::LibTable* lib_table);
-  TimingTableVariableType tableVariableType(idb::LibTable* lib_table, bool is_first_variable);
-  double timeUnitScale(idb::LibLibrary* lib_library);
-  double capacitanceUnitScale(idb::LibLibrary* lib_library);
-  TimingArcSense arcSense(idb::LibArc* lib_arc);
-  TransType triggerTransition(idb::LibArc* lib_arc);
-  TransType checkTransition(idb::LibArc* lib_arc);
-  TimingCheckType checkType(idb::LibArc* lib_arc);
+  void readCellArcs(LibertyCell& timing_cell, eccdb::LibArcSet* lib_arc_set);
+  bool isSdfDelayArc(eccdb::LibArc* lib_arc);
+  bool isSdfCheckArc(eccdb::LibArc* lib_arc);
+  TimingCellArc readDelayArc(eccdb::LibArcSet* lib_arc_set);
+  void readClearPresetArc(LibertyCell& timing_cell, eccdb::LibArc* lib_arc);
+  TimingCheckArc readCheckArc(eccdb::LibArcSet* lib_arc_set);
+  std::vector<TimingArc> readArcs(eccdb::LibArcSet* lib_arc_set);
+  TimingArc readArc(eccdb::LibArc* lib_arc);
+  void readArcTables(TimingArc& timing_arc, eccdb::LibArc* lib_arc);
+  TimingTable readTable(eccdb::LibTable* lib_table);
+  TimingTableVariableType tableVariableType(eccdb::LibTable* lib_table, bool is_first_variable);
+  double timeUnitScale(eccdb::LibLibrary* lib_library);
+  double capacitanceUnitScale(eccdb::LibLibrary* lib_library);
+  TimingArcSense arcSense(eccdb::LibArc* lib_arc);
+  TransType triggerTransition(eccdb::LibArc* lib_arc);
+  TransType checkTransition(eccdb::LibArc* lib_arc);
+  TimingCheckType checkType(eccdb::LibArc* lib_arc);
   void readCellInfo(LibertyCell& timing_cell);
 };
 }  // namespace ista

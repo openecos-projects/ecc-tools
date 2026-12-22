@@ -10,7 +10,7 @@
 #include "VerilogTypes.hh"
 #include "VerilogValue.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 using NetId = uint32_t;
 inline constexpr NetId zeroBit = UINT32_MAX;
 inline constexpr NetId oneBit = UINT32_MAX - 1;
@@ -117,4 +117,4 @@ inline Signal resized(Signal signal, std::size_t width)
   return signal;
 }
 
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

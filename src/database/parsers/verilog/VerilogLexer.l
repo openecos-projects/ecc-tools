@@ -9,21 +9,21 @@
 #define YY_READ_BUF_SIZE 65536
 }
 %option reentrant noyywrap nounput noinput nodefault never-interactive
-%option prefix="IdbVerilog"
-%option extra-type="idb::verilog::detail::ParseContext*"
+%option prefix="EccdbVerilog"
+%option extra-type="eccdb::verilog::detail::ParseContext*"
 %x COMMENT LINE_COMMENT NUMBER_BASE NUMBER_DIGITS STRING_BODY
 %{
-namespace idb::verilog::detail { grammar::Parser::symbol_type scanToken(void* scanner); }
-#define YY_DECL idb::verilog::grammar::Parser::symbol_type idb::verilog::detail::scanToken(void* yyscanner)
+namespace eccdb::verilog::detail { grammar::Parser::symbol_type scanToken(void* scanner); }
+#define YY_DECL eccdb::verilog::grammar::Parser::symbol_type eccdb::verilog::detail::scanToken(void* yyscanner)
 #define YY_INPUT(buffer, result, capacity) result = static_cast<int>(yyextra->read(buffer, capacity));
 #define YY_USER_ACTION yyextra->match(std::string_view(yytext, yyleng));
-using GeneratedParser = idb::verilog::grammar::Parser;
-using idb::verilog::detail::Error;
+using GeneratedParser = eccdb::verilog::grammar::Parser;
+using eccdb::verilog::detail::Error;
 namespace {
-GeneratedParser::symbol_type word(std::string text, idb::verilog::detail::ParseContext& context)
+GeneratedParser::symbol_type word(std::string text, eccdb::verilog::detail::ParseContext& context)
 {
   const auto location = context.token(context.location());
-  if (idb::verilog::isKeyword(text, context.language()))
+  if (eccdb::verilog::isKeyword(text, context.language()))
     return GeneratedParser::make_RESERVED(std::move(text), location);
   return GeneratedParser::make_IDENTIFIER(std::move(text), location);
 }
@@ -164,12 +164,12 @@ BASE    \'[sS]?[bBoOdDhH]
 <INITIAL>. { throw Error(yyextra->location(), "invalid Verilog character: " + std::string(yytext, yyleng)); }
 <INITIAL><<EOF>> { return GeneratedParser::make_END(yyextra->token(yyextra->endLocation())); }
 %%
-namespace idb::verilog::detail {
+namespace eccdb::verilog::detail {
 void* createScanner(ParseContext& context)
 {
   yyscan_t scanner = nullptr;
-  if (IdbVeriloglex_init_extra(&context, &scanner) != 0) throw std::bad_alloc();
+  if (EccdbVeriloglex_init_extra(&context, &scanner) != 0) throw std::bad_alloc();
   return scanner;
 }
-void destroyScanner(void* scanner) { IdbVeriloglex_destroy(scanner); }
-}  // namespace idb::verilog::detail
+void destroyScanner(void* scanner) { EccdbVeriloglex_destroy(scanner); }
+}  // namespace eccdb::verilog::detail

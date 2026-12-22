@@ -20,7 +20,7 @@
 
 #include <vector>
 
-namespace idb {
+namespace eccdb {
 
 struct XYCoordinate
 {
@@ -50,4 +50,4 @@ class GdsXY
   std::vector<XYCoordinate> _coords;
 };
 
-}  // namespace idb
+}  // namespace eccdb

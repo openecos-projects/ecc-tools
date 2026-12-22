@@ -26,7 +26,7 @@
 #include "GdsTypedef.h"
 #include "GdsXY.hpp"
 
-namespace idb {
+namespace eccdb {
 
 enum class GdsElemType
 {
@@ -201,4 +201,4 @@ inline void GdsElement::reset()
   reset_base();
 }
 
-}  // namespace idb
+}  // namespace eccdb

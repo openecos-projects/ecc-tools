@@ -22,9 +22,18 @@
 #include "library/LibraryStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
+
+// GNU ld gives the global eccdb::* wildcard precedence over local wildcards.
+// Hide parser inlines and RTTI emitted by this object as well as the archive.
+#if defined(__ELF__) && defined(__GNUC__)
+#pragma GCC visibility push(hidden)
+#endif
 #include "verilog/VerilogFrontend.hh"
 #include "verilog/VerilogImportPlan.hh"
 #include "verilog/VerilogTypes.hh"
+#if defined(__ELF__) && defined(__GNUC__)
+#pragma GCC visibility pop
+#endif
 
 namespace eccdb {
 namespace {
@@ -39,77 +48,77 @@ std::optional<IndexedName> indexed(std::string_view name)
   return IndexedName{std::string(name.substr(0, open)), value};
 }
 
-idb::verilog::Direction toDir(LibraryMasterTermDirection value)
+eccdb::verilog::Direction toDir(LibraryMasterTermDirection value)
 {
   switch (value) {
-    case LibraryMasterTermDirection::kInput: return idb::verilog::Direction::input;
-    case LibraryMasterTermDirection::kOutput: return idb::verilog::Direction::output;
-    case LibraryMasterTermDirection::kInOut: return idb::verilog::Direction::inout;
-    default: return idb::verilog::Direction::none;
+    case LibraryMasterTermDirection::kInput: return eccdb::verilog::Direction::input;
+    case LibraryMasterTermDirection::kOutput: return eccdb::verilog::Direction::output;
+    case LibraryMasterTermDirection::kInOut: return eccdb::verilog::Direction::inout;
+    default: return eccdb::verilog::Direction::none;
   }
 }
-DesignBlockTermDirection toIoDir(idb::verilog::Direction value)
+DesignBlockTermDirection toIoDir(eccdb::verilog::Direction value)
 {
   switch (value) {
-    case idb::verilog::Direction::input: return DesignBlockTermDirection::kInput;
-    case idb::verilog::Direction::output: return DesignBlockTermDirection::kOutput;
-    case idb::verilog::Direction::inout: return DesignBlockTermDirection::kInOut;
+    case eccdb::verilog::Direction::input: return DesignBlockTermDirection::kInput;
+    case eccdb::verilog::Direction::output: return DesignBlockTermDirection::kOutput;
+    case eccdb::verilog::Direction::inout: return DesignBlockTermDirection::kInOut;
     default: return DesignBlockTermDirection::kNone;
   }
 }
-DesignSignalUse toUse(idb::verilog::NetType value)
+DesignSignalUse toUse(eccdb::verilog::NetType value)
 {
-  return value == idb::verilog::NetType::supply0 ? DesignSignalUse::kGround
-       : value == idb::verilog::NetType::supply1 ? DesignSignalUse::kPower : DesignSignalUse::kSignal;
+  return value == eccdb::verilog::NetType::supply0 ? DesignSignalUse::kGround
+       : value == eccdb::verilog::NetType::supply1 ? DesignSignalUse::kPower : DesignSignalUse::kSignal;
 }
 
 class LibraryLookup
 {
  public:
   explicit LibraryLookup(const LibraryStore& value) : _library(value) {}
-  const idb::verilog::ImportCellInterface* find(std::string_view name)
+  const eccdb::verilog::ImportCellInterface* find(std::string_view name)
   {
     if (const auto cached = _cells.find(std::string(name)); cached != _cells.end()) return &cached->second;
     const auto master = _library.cellMasterStorage().findCellMaster(name);
     if (!master) return nullptr;
-    idb::verilog::ImportCellInterface result;
+    eccdb::verilog::ImportCellInterface result;
     const auto& cell = _library.cellMasterStorage().cellMaster(master);
     std::map<std::string, std::map<int32_t, LibraryMasterTermId, std::greater<int32_t>>> buses;
     for (const auto term_id : cell.terms) {
       const auto& term = _library.masterTermStorage().masterTerm(term_id);
-      result.ports.emplace(term.name, idb::verilog::ImportCellPort{{term.name}, toDir(term.direction), {}});
+      result.ports.emplace(term.name, eccdb::verilog::ImportCellPort{{term.name}, toDir(term.direction), {}});
       if (const auto item = indexed(term.name); item && item->index >= 0) buses[item->base].emplace(item->index, term_id);
     }
     for (const auto& [base, members] : buses) {
       if (result.ports.contains(base)) continue;
       const auto high = members.begin()->first;
       const auto low = members.rbegin()->first;
-      if (high > static_cast<int32_t>(idb::verilog::BitVector::kMaxWidth)
+      if (high > static_cast<int32_t>(eccdb::verilog::BitVector::kMaxWidth)
           || static_cast<int64_t>(high) - low + 1 != static_cast<int64_t>(members.size())) continue;
       const auto direction = toDir(_library.masterTermStorage().masterTerm(members.begin()->second).direction);
-      idb::verilog::ImportCellPort port{{}, direction, std::pair<int, int>{high, low}};
+      eccdb::verilog::ImportCellPort port{{}, direction, std::pair<int, int>{high, low}};
       for (const auto& [index, term_id] : members) {
         const auto& term = _library.masterTermStorage().masterTerm(term_id);
         if (toDir(term.direction) != direction)
-          throw idb::verilog::detail::Error({}, "inconsistent LEF bus directions: master=" + cell.name + ", port=" + base);
+          throw eccdb::verilog::detail::Error({}, "inconsistent LEF bus directions: master=" + cell.name + ", port=" + base);
         port.pins.push_back(term.name);
       }
       result.has_buses = true;
       result.ports.emplace(base, std::move(port));
     }
     for (const auto& [name, port] : result.ports)
-      result.semantic.ports.emplace(name, idb::verilog::PortShape{port.direction, static_cast<uint32_t>(port.pins.size()),
-                                                                false, false, idb::verilog::NetType::wire, false, port.range});
+      result.semantic.ports.emplace(name, eccdb::verilog::PortShape{port.direction, static_cast<uint32_t>(port.pins.size()),
+                                                                false, false, eccdb::verilog::NetType::wire, false, port.range});
     return &_cells.emplace(std::string(name), std::move(result)).first->second;
   }
-  const idb::verilog::LibraryCell* lookup(std::string_view name)
+  const eccdb::verilog::LibraryCell* lookup(std::string_view name)
   {
     const auto* interface = find(name);
     return interface ? &interface->semantic : nullptr;
   }
  private:
   const LibraryStore& _library;
-  std::map<std::string, idb::verilog::ImportCellInterface> _cells;
+  std::map<std::string, eccdb::verilog::ImportCellInterface> _cells;
 };
 
 // The parser resolves electrical aliases before projection. Keep local
@@ -117,7 +126,7 @@ class LibraryLookup
 class HierarchyProjection
 {
  public:
-  HierarchyProjection(const idb::verilog::VerilogImportPlan& plan, const LibraryStore& library,
+  HierarchyProjection(const eccdb::verilog::VerilogImportPlan& plan, const LibraryStore& library,
                       const DesignNetlistStorage& target, bool flatten)
   {
     for (const auto& net : plan.nets) {
@@ -298,13 +307,13 @@ VerilogNetlistImportResult VerilogNetlistImportService::import(const VerilogNetl
   if (options.file.empty()) throw VerilogNetlistImportError(0, "Verilog input path is empty");
   auto* library = _context.library(); if (library == nullptr) throw VerilogNetlistImportError(0, "Verilog import requires a loaded EccDB library");
   LibraryLookup lookup(*library);
-  auto result = idb::verilog::compileFiles({options.file.string()}, options.top_module, {},
+  auto result = eccdb::verilog::compileFiles({options.file.string()}, options.top_module, {},
                                          [&](std::string_view name) { return lookup.lookup(name); });
   if (!result) {
     if (!result.diagnostics.empty()) throw VerilogNetlistImportError(result.diagnostics.front().location.line, result.diagnostics.front().text());
     throw VerilogNetlistImportError(0, "failed to compile Verilog input");
   }
-  auto planned = idb::verilog::makeImportPlan(*result.design, [&](std::string_view name) { return lookup.find(name); });
+  auto planned = eccdb::verilog::makeImportPlan(*result.design, [&](std::string_view name) { return lookup.find(name); });
   if (!planned) {
     if (!planned.diagnostics.empty())
       throw VerilogNetlistImportError(planned.diagnostics.front().location.line, planned.diagnostics.front().text());

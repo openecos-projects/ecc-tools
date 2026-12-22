@@ -387,19 +387,19 @@ void checkLiberty(const char* path)
 {
   Database database;
   ReadLiberty conversion(database.liberty(), database.network());
-  idb::LibertyReader reader(path);
+  eccdb::LibertyReader reader(path);
   require(reader.readLib() && reader.linkLib(), "Liberty parsing failed");
-  std::unique_ptr<idb::LibLibrary> library = reader.takeLib();
-  idb::LibCell* cell = library->findCell("boundary");
+  std::unique_ptr<eccdb::LibLibrary> library = reader.takeLib();
+  eccdb::LibCell* cell = library->findCell("boundary");
   require(cell != nullptr, "Liberty cell missing");
   for (const char* name : {"contact", "contacts[0]", "contacts[1]"}) {
-    idb::LibPort* port = cell->get_cell_port_or_port_bus(name);
+    eccdb::LibPort* port = cell->get_cell_port_or_port_bus(name);
     require(port != nullptr && port->get_three_state_expr_str() == "!send", "three_state parse/bus inheritance lost");
     LibertyCell wrapped;
     conversion.readPort(wrapped, port);
     require(wrapped.get_port_map().at(name).get_three_state_expression().evaluate_constant({{"send", false}}) == true, "three_state wrap/polarity failed");
   }
-  idb::LibPort moved(std::move(*cell->get_cell_port_or_port_bus("contact")));
+  eccdb::LibPort moved(std::move(*cell->get_cell_port_or_port_bus("contact")));
   require(moved.get_three_state_expr_str() == "!send" && moved.get_func_expr_str() == "data", "LibPort move lost expressions");
   library.reset();
   require(moved.get_func_expr() != nullptr && std::string(moved.get_func_expr()->port_name) == "data",

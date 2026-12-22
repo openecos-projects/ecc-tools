@@ -24,11 +24,12 @@
 
 #include "AocvParser.hh"
 
+#include <cassert>
 #include <sstream>
 
-#include "Config.hh"
+#include "utility/logger/Logger.hpp"
 
-namespace idb {
+namespace eccdb {
 
 AocvObjectSpec::AocvObjectSpec(const char* object_spec_name, AocvLibrary* own_aocv)
     : _object_spec_name(object_spec_name), _own_aocv(own_aocv)
@@ -302,4 +303,4 @@ std::vector<out_type> AocvReader::strConvertNumList(std::string& str)
   return num_list;
 }
 
-}  // namespace idb
+}  // namespace eccdb

@@ -5,7 +5,7 @@
 
 #include "VerilogSyntax.hh"
 
-namespace idb::verilog::detail {
+namespace eccdb::verilog::detail {
 // Private construction state shared by the generated scanner and grammar.
 // It owns the scanner, never resolves symbols or allocates connectivity.
 class ParseContext
@@ -88,4 +88,4 @@ class ParseContext
 };
 void* createScanner(ParseContext& context);
 void destroyScanner(void* scanner);
-}  // namespace idb::verilog::detail
+}  // namespace eccdb::verilog::detail

@@ -51,9 +51,9 @@ auto lefSignalDirections(const ClockMaster& master) -> std::map<std::string, int
   return directions;
 }
 
-using PortType = idb::LibPort::LibertyPortType;
+using PortType = eccdb::LibPort::LibertyPortType;
 
-auto signalPorts(idb::LibCell& cell) -> std::map<std::string, PortType>
+auto signalPorts(eccdb::LibCell& cell) -> std::map<std::string, PortType>
 {
   std::map<std::string, PortType> ports;
   for (const auto& port : cell.get_cell_ports()) {
@@ -64,7 +64,7 @@ auto signalPorts(idb::LibCell& cell) -> std::map<std::string, PortType>
   return ports;
 }
 
-auto truthTables(idb::LibCell& cell, const std::map<std::string, PortType>& ports) -> std::optional<std::map<std::string, std::vector<bool>>>
+auto truthTables(eccdb::LibCell& cell, const std::map<std::string, PortType>& ports) -> std::optional<std::map<std::string, std::vector<bool>>>
 {
   std::vector<std::string> inputs;
   for (const auto& [port, direction] : ports) {
@@ -103,9 +103,9 @@ auto truthTables(idb::LibCell& cell, const std::map<std::string, PortType>& port
   return tables;
 }
 
-auto arcSenses(idb::LibCell& cell, const std::string& from, const std::string& to)
+auto arcSenses(eccdb::LibCell& cell, const std::string& from, const std::string& to)
 {
-  std::set<idb::LibArc::TimingSense> senses;
+  std::set<eccdb::LibArc::TimingSense> senses;
   if (const auto group = cell.findLibertyArcSet(from.c_str(), to.c_str()); group) {
     for (const auto& arc : (*group)->get_arcs()) {
       if (arc && arc->isDisableArc() == 0U && arc->isDelayArc() != 0U) {
@@ -116,7 +116,7 @@ auto arcSenses(idb::LibCell& cell, const std::string& from, const std::string& t
   return senses;
 }
 
-auto portRoles(idb::LibCell& cell)
+auto portRoles(eccdb::LibCell& cell)
 {
   using Role = std::tuple<bool, bool, bool, bool, bool, std::string, std::string, std::string>;
   std::map<std::string, Role> roles;
@@ -130,9 +130,9 @@ auto portRoles(idb::LibCell& cell)
   return roles;
 }
 
-auto timingSignature(idb::LibCell& cell)
+auto timingSignature(eccdb::LibCell& cell)
 {
-  using Arc = std::tuple<std::string, std::string, idb::LibArc::TimingType, idb::LibArc::TimingSense, std::string, std::string>;
+  using Arc = std::tuple<std::string, std::string, eccdb::LibArc::TimingType, eccdb::LibArc::TimingSense, std::string, std::string>;
   std::multiset<Arc> signature;
   for (const auto& set : cell.get_cell_arcs()) {
     for (const auto& arc : set->get_arcs()) {
@@ -144,7 +144,7 @@ auto timingSignature(idb::LibCell& cell)
   return signature;
 }
 
-auto sameIntegratedGateBehavior(idb::LibCell& current, idb::LibCell& candidate) -> bool
+auto sameIntegratedGateBehavior(eccdb::LibCell& current, eccdb::LibCell& candidate) -> bool
 {
   const auto& state = current.get_sequentials();
   const auto& replacement = candidate.get_sequentials();
@@ -263,7 +263,7 @@ auto WrapperCellMasterGeometry::oriented(CellOrientation orientation) const -> s
   return result;
 }
 
-auto Wrapper::hasClockDelayArc(idb::LibCell& cell, const std::string& from, const std::string& to) -> bool
+auto Wrapper::hasClockDelayArc(eccdb::LibCell& cell, const std::string& from, const std::string& to) -> bool
 {
   return !arcSenses(cell, from, to).empty();
 }
@@ -418,12 +418,12 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
   }
   const auto directions = lefSignalDirections(*original_lef);
   auto* original_library = current->get_owner_lib();
-  const auto same_library = [&](idb::LibLibrary* library) {
+  const auto same_library = [&](eccdb::LibLibrary* library) {
     return library == original_library
            || (library != nullptr && original_library != nullptr && std::string_view(library->get_file_name()) == original_library->get_file_name()
                && std::string_view(library->get_lib_name()) == original_library->get_lib_name());
   };
-  const auto same_operating_corner = [&](idb::LibLibrary* library) {
+  const auto same_operating_corner = [&](eccdb::LibLibrary* library) {
     return same_library(library)
            || (library != nullptr && original_library != nullptr && original_library->get_nom_process() && original_library->get_nom_temperature()
                && original_library->get_nom_voltage() > 0.0 && library->get_nom_process() == original_library->get_nom_process()

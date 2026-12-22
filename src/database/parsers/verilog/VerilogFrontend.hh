@@ -4,7 +4,7 @@
 #include "VerilogNetlist.hh"
 #include "VerilogSource.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 struct SyntaxTree;
 // Every successful result owns its names, source map and connectivity. Neither
 // source text, syntax objects nor library metadata are borrowed by the result.
@@ -13,4 +13,4 @@ NetlistResult compile(std::string_view text, std::string source = "<memory>", st
                       const LibraryLookup& library = {});
 NetlistResult compileFiles(const std::vector<std::string>& paths, std::string_view top = {}, const SourceOptions& options = {},
                            const LibraryLookup& library = {});
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

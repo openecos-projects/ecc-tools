@@ -14,4 +14,11 @@ TARGET_INCLUDE_DIRECTORIES(aocv-parser
         ${HOME_UTILITY}
 )
 
-TARGET_LINK_LIBRARIES(aocv-parser PUBLIC ecc_logger tcl)
+TARGET_LINK_LIBRARIES(aocv-parser PUBLIC ecc_logger)
+
+if(BUILD_TESTING)
+    find_package(GTest REQUIRED)
+    add_executable(aocv_liberty_test test/AocvLibertyTest.cc)
+    target_link_libraries(aocv_liberty_test PRIVATE aocv-parser liberty GTest::gtest_main)
+    add_test(NAME aocv_liberty_test COMMAND aocv_liberty_test)
+endif()

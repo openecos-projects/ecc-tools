@@ -59,14 +59,14 @@ void mergeModel(LibertyCell& late, LibertyCell early)
 }
 }  // namespace
 
-void ReadLiberty::readCells(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_paths)
+void ReadLiberty::readCells(const std::vector<eccdb::LibLibrary*>& libraries, const std::vector<std::string>& min_paths)
 {
   std::set<std::filesystem::path> requested;
   for (const auto& path : min_paths)
     if (!requested.insert(std::filesystem::weakly_canonical(path)).second)
       throw std::invalid_argument("Duplicate min Liberty path: " + path);
-  std::vector<idb::LibLibrary*> early_libraries;
-  std::map<std::string, std::vector<idb::LibCell*>> late_cells;
+  std::vector<eccdb::LibLibrary*> early_libraries;
+  std::map<std::string, std::vector<eccdb::LibCell*>> late_cells;
   _liberty.get_cell_map().clear();
   for (auto* library : libraries) {
     if (requested.erase(std::filesystem::weakly_canonical(library->get_file_name()))) {

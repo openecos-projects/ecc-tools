@@ -51,7 +51,7 @@ class LibertyImplicitBusTest : public testing::Test
          << "cell (test_cell) { pin (A) { direction : input; } "
          << "bus (Q) { bus_type : bits; direction : output; " << contents << " } } }";
     file.close();
-    idb::LibertyReader reader(_path.c_str());
+    eccdb::LibertyReader reader(_path.c_str());
     const auto status = reader.readAndLinkLib();
     _library = reader.takeLib();
     return status;
@@ -74,7 +74,7 @@ class LibertyImplicitBusTest : public testing::Test
   }
 
   std::filesystem::path _path;
-  std::unique_ptr<idb::LibLibrary> _library;
+  std::unique_ptr<eccdb::LibLibrary> _library;
 };
 
 TEST_F(LibertyImplicitBusTest, KeepsExplicitPins)
@@ -129,7 +129,7 @@ library (condition_owners) {
 }
 )lib";
   file.close();
-  idb::LibertyReader reader(_path.c_str());
+  eccdb::LibertyReader reader(_path.c_str());
   ASSERT_TRUE(reader.readAndLinkLib());
   _library = reader.takeLib();
   ASSERT_NE(_library, nullptr);

@@ -7,7 +7,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 namespace {
 using boost::multiprecision::cpp_int;
 
@@ -357,4 +357,4 @@ BitVector BitVector::binary(std::string_view op, const BitVector& rhs) const
     throw std::invalid_argument("unsupported binary operator");
   return fromValue(std::move(result), size, sign);
 }
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

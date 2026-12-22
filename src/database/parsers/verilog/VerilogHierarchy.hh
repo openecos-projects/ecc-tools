@@ -8,7 +8,7 @@
 
 #include "VerilogExpression.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 // Resolved packed object type: expressions and default port-kind rules have
 // already been evaluated. This model deliberately has no net IDs or signals.
 struct ObjectType
@@ -70,4 +70,4 @@ struct HierarchyResult
 // The syntax and library interfaces must outlive the hierarchy. Normal clients
 // use compile()/compileFiles(), whose owned netlist has no borrowed references.
 HierarchyResult bindHierarchy(const SyntaxTree& syntax, std::string_view top = {}, const LibraryLookup& library = {});
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

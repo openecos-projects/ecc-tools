@@ -31,7 +31,7 @@ class SupplyPowerTest : public testing::Test
 {
  protected:
   std::filesystem::path directory;
-  std::unique_ptr<idb::LibLibrary> library;
+  std::unique_ptr<eccdb::LibLibrary> library;
 
   void SetUp() override
   {
@@ -59,7 +59,7 @@ class SupplyPowerTest : public testing::Test
     directory = mkdtemp(pattern);
     const auto path = directory / "supply.lib";
     std::ofstream(path) << contents;
-    idb::LibertyReader reader(path.c_str());
+    eccdb::LibertyReader reader(path.c_str());
     ASSERT_TRUE(reader.readLib());
     ASSERT_TRUE(reader.linkLib());
     library = reader.takeLib();
@@ -570,16 +570,16 @@ TEST_F(SupplyPowerTest, VoltageUnitsAndPortMetadataSurviveMovesAndBusInheritance
   ipw::TimingCell cell;
   ipw::wrapLibertySupplies(cell, *library->findCell("PAD"));
   EXPECT_DOUBLE_EQ(cell.get_power_supplies().at("VC").voltage, 1.2);
-  idb::LibPort bus("B"), bit("B[0]");
+  eccdb::LibPort bus("B"), bit("B[0]");
   bus.set_related_power_pin("VC");
   bus.set_related_ground_pin("GC");
   bit.inheritBusAttributes(bus);
-  idb::LibPort moved(std::move(bit));
+  eccdb::LibPort moved(std::move(bit));
   EXPECT_EQ(moved.get_related_power_pin(), "VC");
   EXPECT_EQ(moved.get_related_ground_pin(), "GC");
-  idb::LibLibrary legacy("legacy");
+  eccdb::LibLibrary legacy("legacy");
   legacy.set_nom_voltage(1.0);
-  idb::LibCell legacy_cell("gate", &legacy);
+  eccdb::LibCell legacy_cell("gate", &legacy);
   ipw::TimingCell single;
   ipw::wrapLibertySupplies(single, legacy_cell);
   EXPECT_TRUE(single.get_power_supplies().empty());
@@ -659,14 +659,14 @@ class GroundPowerTest : public SupplyPowerTest
     }
     output << "} }\n";
     output.close();
-    idb::LibertyReader reader(path.c_str());
+    eccdb::LibertyReader reader(path.c_str());
     ASSERT_TRUE(reader.readLib());
     ASSERT_TRUE(reader.linkLib());
     library = reader.takeLib();
     ASSERT_NE(rawCell(), nullptr);
   }
 
-  idb::LibCell* rawCell() { return library->findCell("REG"); }
+  eccdb::LibCell* rawCell() { return library->findCell("REG"); }
   auto& clockTables() { return rawCell()->get_cell_port_or_port_bus("CK")->get_internal_powers(); }
 
   void zeroClockTables(const std::string& rail)
@@ -868,7 +868,7 @@ TEST_F(GroundPowerTest, ZeroPwellBiasTablesAreIgnoredWithoutBreakingSingleGround
       pin(Y) { direction : output; function : "!A"; related_power_pin : VDD; related_ground_pin : VSS; }
     }
   })";
-  idb::LibertyReader reader(path.c_str());
+  eccdb::LibertyReader reader(path.c_str());
   ASSERT_TRUE(reader.readLib());
   ASSERT_TRUE(reader.linkLib());
   library = reader.takeLib();
@@ -912,7 +912,7 @@ TEST_F(GroundPowerTest, RejectNonzeroUnmatchedPwellLeakage)
       pin(Y) { direction : output; function : "!A"; related_power_pin : VDD; related_ground_pin : VSS; }
     }
   })";
-  idb::LibertyReader reader(path.c_str());
+  eccdb::LibertyReader reader(path.c_str());
   ASSERT_TRUE(reader.readLib());
   ASSERT_TRUE(reader.linkLib());
   library = reader.takeLib();

@@ -21,7 +21,7 @@
 #include "GdsElement.hpp"
 #include "GdsStrans.hpp"
 
-namespace idb {
+namespace eccdb {
 
 enum class GdsPresentation
 {
@@ -95,4 +95,4 @@ class GdsText : public GdsElemBase
   std::string str;
 };
 
-}  // namespace idb
+}  // namespace eccdb

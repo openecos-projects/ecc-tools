@@ -9,7 +9,7 @@
 #include "VerilogFrontend.hh"
 #include "VerilogImportPlan.hh"
 
-using namespace idb::verilog;
+using namespace eccdb::verilog;
 
 namespace {
 

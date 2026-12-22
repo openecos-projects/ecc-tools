@@ -14,7 +14,7 @@
 
 #include "VerilogNetlist.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 
 // Private import/export convention: physical databases have power/ground nets,
 // but no four-state value field.
@@ -109,4 +109,4 @@ struct ImportPlanResult
 
 ImportPlanResult makeImportPlan(const Netlist& flat, const ImportLibraryLookup& lookup);
 
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

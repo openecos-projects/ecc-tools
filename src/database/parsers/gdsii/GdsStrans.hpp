@@ -18,7 +18,7 @@
 
 #include <iostream>
 
-namespace idb {
+namespace eccdb {
 
 class GdsStrans
 {
@@ -69,4 +69,4 @@ inline void GdsStrans::reset()
   angle = 0;
 }
 
-}  // namespace idb
+}  // namespace eccdb

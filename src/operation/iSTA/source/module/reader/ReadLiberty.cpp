@@ -26,9 +26,9 @@
 
 namespace ista {
 namespace {
-ThreeStateEvent threeStateEvent(idb::LibArc* arc)
+ThreeStateEvent threeStateEvent(eccdb::LibArc* arc)
 {
-  using Type = idb::LibArc::TimingType;
+  using Type = eccdb::LibArc::TimingType;
   switch (arc->get_timing_type()) {
     case Type::kThreeStateEnable:
     case Type::kThreeStateEnableRise:
@@ -43,7 +43,7 @@ ThreeStateEvent threeStateEvent(idb::LibArc* arc)
   }
 }
 
-double nominalVoltage(idb::LibLibrary& library)
+double nominalVoltage(eccdb::LibLibrary& library)
 {
   double scale = 1.;
   if (const auto& unit = library.get_voltage_unit_name()) {
@@ -62,9 +62,9 @@ double nominalVoltage(idb::LibLibrary& library)
 }
 }  // namespace
 
-void ReadLiberty::read(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths)
+void ReadLiberty::read(const std::vector<eccdb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths)
 {
-  std::vector<idb::LibLibrary*> lib_list;
+  std::vector<eccdb::LibLibrary*> lib_list;
   lib_list.reserve(libraries.size());
   for (auto* library : libraries) {
     if (library != nullptr) {
@@ -112,7 +112,7 @@ void ReadLiberty::checkCellReferences() const
   throw std::runtime_error(message.str());
 }
 
-bool ReadLiberty::readMetadata(const std::vector<idb::LibLibrary*>& libraries, const MasterCounts& counts, const std::set<std::string>& signal_masters)
+bool ReadLiberty::readMetadata(const std::vector<eccdb::LibLibrary*>& libraries, const MasterCounts& counts, const std::set<std::string>& signal_masters)
 {
   if (libraries.empty() || std::ranges::find(libraries, nullptr) != libraries.end())
     return false;
@@ -124,16 +124,16 @@ bool ReadLiberty::readMetadata(const std::vector<idb::LibLibrary*>& libraries, c
   return true;
 }
 
-void ReadLiberty::readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts)
+void ReadLiberty::readLibraryInfo(const std::vector<eccdb::LibLibrary*>& lib_list, const MasterCounts& counts)
 {
   std::vector<std::string> library_name_list;
-  for (idb::LibLibrary* lib : lib_list) {
+  for (eccdb::LibLibrary* lib : lib_list) {
     if (!STAUTIL.exist(library_name_list, lib->get_lib_name())) {
       library_name_list.push_back(lib->get_lib_name());
     }
   }
   _liberty.set_library_name_list(library_name_list);
-  idb::LibLibrary* reference_lib = findReferenceLibrary(lib_list, counts);
+  eccdb::LibLibrary* reference_lib = findReferenceLibrary(lib_list, counts);
   if (reference_lib == nullptr) {
     return;
   }
@@ -168,12 +168,12 @@ void ReadLiberty::readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list,
   timing_library.set_slew_derate_from_library(reference_lib->get_slew_derate_from_library());
 }
 
-idb::LibLibrary* ReadLiberty::findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts)
+eccdb::LibLibrary* ReadLiberty::findReferenceLibrary(const std::vector<eccdb::LibLibrary*>& lib_list, const MasterCounts& counts)
 {
-  std::map<idb::LibLibrary*, std::pair<int32_t, int32_t>> lib_usage_map;
+  std::map<eccdb::LibLibrary*, std::pair<int32_t, int32_t>> lib_usage_map;
   for (const auto& [master, count] : counts) {
-    for (idb::LibLibrary* lib : lib_list) {
-      idb::LibCell* lib_cell = lib->findCell(master.c_str());
+    for (eccdb::LibLibrary* lib : lib_list) {
+      eccdb::LibCell* lib_cell = lib->findCell(master.c_str());
       if (lib_cell == nullptr) {
         continue;
       }
@@ -184,10 +184,10 @@ idb::LibLibrary* ReadLiberty::findReferenceLibrary(const std::vector<idb::LibLib
     }
   }
 
-  idb::LibLibrary* reference_lib = nullptr;
+  eccdb::LibLibrary* reference_lib = nullptr;
   std::tuple<int32_t, int32_t, std::string> reference_key;
-  for (std::pair<idb::LibLibrary* const, std::pair<int32_t, int32_t>>& usage_pair : lib_usage_map) {
-    idb::LibLibrary* lib = usage_pair.first;
+  for (std::pair<eccdb::LibLibrary* const, std::pair<int32_t, int32_t>>& usage_pair : lib_usage_map) {
+    eccdb::LibLibrary* lib = usage_pair.first;
     std::pair<int32_t, int32_t>& usage = usage_pair.second;
     std::tuple<int32_t, int32_t, std::string> lib_key = std::make_tuple(usage.second, usage.first, lib->get_lib_name());
     if (reference_lib == nullptr || lib_key > reference_key) {
@@ -204,39 +204,39 @@ idb::LibLibrary* ReadLiberty::findReferenceLibrary(const std::vector<idb::LibLib
   return nullptr;
 }
 
-TimingCapacitiveUnit ReadLiberty::capacitanceUnit(idb::LibLibrary* lib_library)
+TimingCapacitiveUnit ReadLiberty::capacitanceUnit(eccdb::LibLibrary* lib_library)
 {
-  if (lib_library->get_cap_unit() == idb::CapacitiveUnit::kFF) {
+  if (lib_library->get_cap_unit() == eccdb::CapacitiveUnit::kFF) {
     return TimingCapacitiveUnit::kFF;
   }
-  if (lib_library->get_cap_unit() == idb::CapacitiveUnit::kF) {
+  if (lib_library->get_cap_unit() == eccdb::CapacitiveUnit::kF) {
     return TimingCapacitiveUnit::kF;
   }
   return TimingCapacitiveUnit::kPF;
 }
 
-TimingResistanceUnit ReadLiberty::resistanceUnit(idb::LibLibrary* lib_library)
+TimingResistanceUnit ReadLiberty::resistanceUnit(eccdb::LibLibrary* lib_library)
 {
-  if (lib_library->get_resistance_unit() == idb::ResistanceUnit::kOHM) {
+  if (lib_library->get_resistance_unit() == eccdb::ResistanceUnit::kOHM) {
     return TimingResistanceUnit::kOHM;
   }
   return TimingResistanceUnit::kkOHM;
 }
 
-TimingTimeUnit ReadLiberty::timeUnit(idb::LibLibrary* lib_library)
+TimingTimeUnit ReadLiberty::timeUnit(eccdb::LibLibrary* lib_library)
 {
-  if (lib_library->get_time_unit() == idb::TimeUnit::kPS) {
+  if (lib_library->get_time_unit() == eccdb::TimeUnit::kPS) {
     return TimingTimeUnit::kPS;
   }
-  if (lib_library->get_time_unit() == idb::TimeUnit::kFS) {
+  if (lib_library->get_time_unit() == eccdb::TimeUnit::kFS) {
     return TimingTimeUnit::kFS;
   }
   return TimingTimeUnit::kNS;
 }
 
-LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
+LibertyCell ReadLiberty::readCell(eccdb::LibCell* lib_cell)
 {
-  idb::LibLibrary* lib_library = lib_cell->get_owner_lib();
+  eccdb::LibLibrary* lib_library = lib_cell->get_owner_lib();
   LibertyCell timing_cell;
   timing_cell.set_cell_name(lib_cell->get_cell_name());
   timing_cell.set_library_name(lib_library->get_lib_name());
@@ -248,7 +248,7 @@ LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
     if (leakage_mw <= 0.0) {
       double positive_sum = 0.0;
       int positive_count = 0;
-      for (idb::LibLeakagePower* power : lib_cell->getLeakagePowerList()) {
+      for (eccdb::LibLeakagePower* power : lib_cell->getLeakagePowerList()) {
         if (power != nullptr && std::isfinite(power->get_value()) && power->get_value() > 0.0) {
           positive_sum += power->get_value();
           ++positive_count;
@@ -272,16 +272,16 @@ LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
   timing_cell.set_output_threshold_pct_fall(lib_library->get_output_threshold_pct_fall());
   timing_cell.set_slew_derate_from_library(lib_library->get_slew_derate_from_library());
 
-  for (std::unique_ptr<idb::LibPort>& lib_port : lib_cell->get_cell_ports()) {
+  for (std::unique_ptr<eccdb::LibPort>& lib_port : lib_cell->get_cell_ports()) {
     readPort(timing_cell, lib_port.get());
   }
-  for (std::unique_ptr<idb::LibPortBus>& lib_bus : lib_cell->get_cell_buses()) {
-    for (std::unique_ptr<idb::LibPort>& lib_port : lib_bus->get_ports()) {
+  for (std::unique_ptr<eccdb::LibPortBus>& lib_bus : lib_cell->get_cell_buses()) {
+    for (std::unique_ptr<eccdb::LibPort>& lib_port : lib_bus->get_ports()) {
       readPort(timing_cell, lib_port.get());
     }
   }
 
-  for (std::unique_ptr<idb::LibArcSet>& lib_arc_set : lib_cell->get_cell_arcs()) {
+  for (std::unique_ptr<eccdb::LibArcSet>& lib_arc_set : lib_cell->get_cell_arcs()) {
     readCellArcs(timing_cell, lib_arc_set.get());
   }
 
@@ -321,25 +321,25 @@ LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
   return timing_cell;
 }
 
-void ReadLiberty::readPort(LibertyCell& timing_cell, idb::LibPort* lib_port)
+void ReadLiberty::readPort(LibertyCell& timing_cell, eccdb::LibPort* lib_port)
 {
   LibertyPort timing_cell_port;
   timing_cell_port.set_port_name(lib_port->get_port_name());
   timing_cell_port.set_declaration_index(static_cast<int32_t>(timing_cell.get_port_map().size()));
   timing_cell_port.set_capacitance(lib_port->get_port_cap());
   timing_cell_port.set_drive_resistance(lib_port->driveResistance());
-  idb::LibLibrary* library = lib_port->get_ower_cell()->get_owner_lib();
+  eccdb::LibLibrary* library = lib_port->get_ower_cell()->get_owner_lib();
   timing_cell_port.set_fanout_load(lib_port->get_fanout_load().value_or(library->get_default_fanout_load().value_or(1.0)));
   timing_cell_port.set_max_fanout(lib_port->get_max_fanout() ? lib_port->get_max_fanout() : library->get_default_max_fanout());
-  timing_cell_port.set_max_capacitance(lib_port->get_port_cap_limit(idb::AnalysisMode::kMax));
-  const auto max_transition = lib_port->get_port_slew_limit(idb::AnalysisMode::kMax);
+  timing_cell_port.set_max_capacitance(lib_port->get_port_cap_limit(eccdb::AnalysisMode::kMax));
+  const auto max_transition = lib_port->get_port_slew_limit(eccdb::AnalysisMode::kMax);
   timing_cell_port.set_max_transition(max_transition ? max_transition : library->get_default_max_transition());
-  for (idb::AnalysisMode analysis_mode : {idb::AnalysisMode::kMax, idb::AnalysisMode::kMin}) {
-    for (idb::TransType trans_type : {idb::TransType::kRise, idb::TransType::kFall}) {
+  for (eccdb::AnalysisMode analysis_mode : {eccdb::AnalysisMode::kMax, eccdb::AnalysisMode::kMin}) {
+    for (eccdb::TransType trans_type : {eccdb::TransType::kRise, eccdb::TransType::kFall}) {
       std::optional<double> port_cap = lib_port->get_port_cap(analysis_mode, trans_type);
       if (port_cap) {
-        AnalysisType sta_analysis_type = analysis_mode == idb::AnalysisMode::kMin ? AnalysisType::kMin : AnalysisType::kMax;
-        TransType sta_trans_type = trans_type == idb::TransType::kFall ? TransType::kFall : TransType::kRise;
+        AnalysisType sta_analysis_type = analysis_mode == eccdb::AnalysisMode::kMin ? AnalysisType::kMin : AnalysisType::kMax;
+        TransType sta_trans_type = trans_type == eccdb::TransType::kFall ? TransType::kFall : TransType::kRise;
         timing_cell_port.get_trans_capacitance_map()[sta_analysis_type][sta_trans_type] = *port_cap;
       }
     }
@@ -354,7 +354,7 @@ void ReadLiberty::readPort(LibertyCell& timing_cell, idb::LibPort* lib_port)
   readClockChecks(timing_cell, lib_port);
 }
 
-void ReadLiberty::readClockChecks(LibertyCell& cell, idb::LibPort* port)
+void ReadLiberty::readClockChecks(LibertyCell& cell, eccdb::LibPort* port)
 {
   // Scalar pin attributes and table groups feed the same clock check evaluator.
   // Parser scalars are already in ns; their synthetic tables therefore use scale 1.
@@ -362,7 +362,7 @@ void ReadLiberty::readClockChecks(LibertyCell& cell, idb::LibPort* port)
     TimingArc table_arc;
     for (auto edge : {TransType::kRise, TransType::kFall}) {
       const auto value = type == TimingCheckType::kPeriod ? port->get_min_period()
-                                                          : port->get_min_pulse_width(edge == TransType::kRise ? idb::TransType::kRise : idb::TransType::kFall);
+                                                          : port->get_min_pulse_width(edge == TransType::kRise ? eccdb::TransType::kRise : eccdb::TransType::kFall);
       if (value)
         table_arc.get_check_table_map()[edge].set_value_list({*value});
     }
@@ -383,7 +383,7 @@ LogicExpression ReadLiberty::readLogicExpression(const std::string& expression_s
   if (expression_string.empty()) {
     return logic_expression;
   }
-  idb::LibertyExprBuilder expression_builder(expression_string.c_str());
+  eccdb::LibertyExprBuilder expression_builder(expression_string.c_str());
   expression_builder.execute();
   LibertyExpr* liberty_expr = expression_builder.get_result_expr();
   if (liberty_expr == nullptr) {
@@ -443,9 +443,9 @@ LogicOperationType ReadLiberty::logicOperation(const int32_t liberty_expr_op)
   return LogicOperationType::kNone;
 }
 
-void ReadLiberty::readCellArcs(LibertyCell& timing_cell, idb::LibArcSet* lib_arc_set)
+void ReadLiberty::readCellArcs(LibertyCell& timing_cell, eccdb::LibArcSet* lib_arc_set)
 {
-  idb::LibArc* lib_arc = lib_arc_set->front();
+  eccdb::LibArc* lib_arc = lib_arc_set->front();
   if (isSdfDelayArc(lib_arc)) {
     TimingCellArc timing_cell_arc = readDelayArc(lib_arc_set);
     timing_cell_arc.set_is_timing_graph_arc(lib_arc->isDelayArc() || timing_cell_arc.isThreeStateArc());
@@ -466,29 +466,29 @@ void ReadLiberty::readCellArcs(LibertyCell& timing_cell, idb::LibArcSet* lib_arc
   }
 }
 
-bool ReadLiberty::isSdfDelayArc(idb::LibArc* lib_arc)
+bool ReadLiberty::isSdfDelayArc(eccdb::LibArc* lib_arc)
 {
   if (lib_arc->isDelayArc() || lib_arc->isClearPresetArc()) {
     return true;
   }
-  idb::LibArc::TimingType timing_type = lib_arc->get_timing_type();
-  return timing_type == idb::LibArc::TimingType::kThreeStateEnable || timing_type == idb::LibArc::TimingType::kThreeStateEnableRise
-         || timing_type == idb::LibArc::TimingType::kThreeStateEnableFall || timing_type == idb::LibArc::TimingType::kThreeStateDisable
-         || timing_type == idb::LibArc::TimingType::kThreeStateDisableRise || timing_type == idb::LibArc::TimingType::kThreeStateDisableFall;
+  eccdb::LibArc::TimingType timing_type = lib_arc->get_timing_type();
+  return timing_type == eccdb::LibArc::TimingType::kThreeStateEnable || timing_type == eccdb::LibArc::TimingType::kThreeStateEnableRise
+         || timing_type == eccdb::LibArc::TimingType::kThreeStateEnableFall || timing_type == eccdb::LibArc::TimingType::kThreeStateDisable
+         || timing_type == eccdb::LibArc::TimingType::kThreeStateDisableRise || timing_type == eccdb::LibArc::TimingType::kThreeStateDisableFall;
 }
 
-bool ReadLiberty::isSdfCheckArc(idb::LibArc* lib_arc)
+bool ReadLiberty::isSdfCheckArc(eccdb::LibArc* lib_arc)
 {
   return lib_arc->isCheckTableArc();
 }
 
-TimingCellArc ReadLiberty::readDelayArc(idb::LibArcSet* lib_arc_set)
+TimingCellArc ReadLiberty::readDelayArc(eccdb::LibArcSet* lib_arc_set)
 {
-  idb::LibArc* lib_arc = lib_arc_set->front();
+  eccdb::LibArc* lib_arc = lib_arc_set->front();
   TimingCellArc timing_cell_arc;
   timing_cell_arc.set_source_port(lib_arc->get_src_port());
   timing_cell_arc.set_sink_port(lib_arc->get_snk_port());
-  double delay = lib_arc->isDelayArc() ? lib_arc->getDelayOrConstrainCheckNs(idb::TransType::kRise, 0.0, 0.0) : 0.0;
+  double delay = lib_arc->isDelayArc() ? lib_arc->getDelayOrConstrainCheckNs(eccdb::TransType::kRise, 0.0, 0.0) : 0.0;
   timing_cell_arc.set_delay(delay);
   timing_cell_arc.set_delay_max(delay);
   timing_cell_arc.set_delay_min(delay);
@@ -503,49 +503,49 @@ TimingCellArc ReadLiberty::readDelayArc(idb::LibArcSet* lib_arc_set)
   return timing_cell_arc;
 }
 
-void ReadLiberty::readClearPresetArc(LibertyCell& timing_cell, idb::LibArc* lib_arc)
+void ReadLiberty::readClearPresetArc(LibertyCell& timing_cell, eccdb::LibArc* lib_arc)
 {
-  if (lib_arc->get_timing_type() == idb::LibArc::TimingType::kClear) {
+  if (lib_arc->get_timing_type() == eccdb::LibArc::TimingType::kClear) {
     timing_cell.set_has_clear_arc(true);
-  } else if (lib_arc->get_timing_type() == idb::LibArc::TimingType::kPreset) {
+  } else if (lib_arc->get_timing_type() == eccdb::LibArc::TimingType::kPreset) {
     timing_cell.set_has_preset_arc(true);
   }
 }
 
-TimingCheckArc ReadLiberty::readCheckArc(idb::LibArcSet* lib_arc_set)
+TimingCheckArc ReadLiberty::readCheckArc(eccdb::LibArcSet* lib_arc_set)
 {
-  idb::LibArc* lib_arc = lib_arc_set->front();
+  eccdb::LibArc* lib_arc = lib_arc_set->front();
   TimingCheckArc timing_check_arc;
   timing_check_arc.set_clock_port(lib_arc->get_src_port());
   timing_check_arc.set_data_port(lib_arc->get_snk_port());
   timing_check_arc.set_check_type(checkType(lib_arc));
   if (lib_arc->isCheckArc()) {
-    timing_check_arc.set_check_time(lib_arc->getDelayOrConstrainCheckNs(idb::TransType::kRise, 0.0, 0.0));
+    timing_check_arc.set_check_time(lib_arc->getDelayOrConstrainCheckNs(eccdb::TransType::kRise, 0.0, 0.0));
   }
   timing_check_arc.set_timing_arc_list(readArcs(lib_arc_set));
   timing_check_arc.set_clock_trans_type(checkTransition(lib_arc));
   return timing_check_arc;
 }
 
-std::vector<TimingArc> ReadLiberty::readArcs(idb::LibArcSet* lib_arc_set)
+std::vector<TimingArc> ReadLiberty::readArcs(eccdb::LibArcSet* lib_arc_set)
 {
   std::vector<TimingArc> timing_arc_list;
   int32_t arc_idx = 0;
-  for (std::unique_ptr<idb::LibArc>& lib_arc : lib_arc_set->get_arcs()) {
+  for (std::unique_ptr<eccdb::LibArc>& lib_arc : lib_arc_set->get_arcs()) {
     if (lib_arc->isDisableArc()) {
       continue;
     }
     TimingArc timing_arc = readArc(lib_arc.get());
     timing_arc.set_arc_idx(arc_idx++);
     timing_arc_list.push_back(timing_arc);
-    auto* model = dynamic_cast<idb::LibDelayTableModel*>(lib_arc->get_table_model());
+    auto* model = dynamic_cast<eccdb::LibDelayTableModel*>(lib_arc->get_table_model());
     if (!model)
       continue;
     TimingArc retaining = timing_arc;
     retaining.setRetaining(true);
     retaining.get_delay_table_map().clear();
     retaining.get_slew_table_map().clear();
-    using Type = idb::LibTable::TableType;
+    using Type = eccdb::LibTable::TableType;
     for (const auto edge : {TransType::kRise, TransType::kFall}) {
       if (auto* table = model->retainingTable(edge == TransType::kRise ? Type::kRetainingRise : Type::kRetainingFall))
         retaining.get_delay_table_map()[edge] = readTable(table);
@@ -560,10 +560,10 @@ std::vector<TimingArc> ReadLiberty::readArcs(idb::LibArcSet* lib_arc_set)
   return timing_arc_list;
 }
 
-TimingArc ReadLiberty::readArc(idb::LibArc* lib_arc)
+TimingArc ReadLiberty::readArc(eccdb::LibArc* lib_arc)
 {
   TimingArc timing_arc;
-  idb::LibLibrary* lib_library = lib_arc->get_owner_cell()->get_owner_lib();
+  eccdb::LibLibrary* lib_library = lib_arc->get_owner_cell()->get_owner_lib();
   timing_arc.set_sense(arcSense(lib_arc));
   timing_arc.setThreeStateEvent(threeStateEvent(lib_arc));
   timing_arc.set_when_expression(readLogicExpression(lib_arc->get_when()));
@@ -586,7 +586,7 @@ TimingArc ReadLiberty::readArc(idb::LibArc* lib_arc)
   readArcTables(timing_arc, lib_arc);
   // Liberty *_rise/*_fall restrict output lanes even if a producer provides
   // an extra table. The control edge is independent of that output lane.
-  using Type = idb::LibArc::TimingType;
+  using Type = eccdb::LibArc::TimingType;
   const auto type = lib_arc->get_timing_type();
   if (type == Type::kThreeStateEnableRise || type == Type::kThreeStateDisableRise) {
     timing_arc.get_delay_table_map().erase(TransType::kFall);
@@ -598,17 +598,17 @@ TimingArc ReadLiberty::readArc(idb::LibArc* lib_arc)
   return timing_arc;
 }
 
-void ReadLiberty::readArcTables(TimingArc& timing_arc, idb::LibArc* lib_arc)
+void ReadLiberty::readArcTables(TimingArc& timing_arc, eccdb::LibArc* lib_arc)
 {
-  idb::LibTableModel* table_model = lib_arc->get_table_model();
+  eccdb::LibTableModel* table_model = lib_arc->get_table_model();
   if (table_model == nullptr) {
     return;
   }
   if (table_model->isDelayModel()) {
-    idb::LibTable* rise_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kCellRise));
-    idb::LibTable* fall_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kCellFall));
-    idb::LibTable* rise_slew_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kRiseTransition));
-    idb::LibTable* fall_slew_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kFallTransition));
+    eccdb::LibTable* rise_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kCellRise));
+    eccdb::LibTable* fall_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kCellFall));
+    eccdb::LibTable* rise_slew_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kRiseTransition));
+    eccdb::LibTable* fall_slew_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kFallTransition));
     if (rise_delay_table != nullptr) {
       timing_arc.get_delay_table_map()[TransType::kRise] = readTable(rise_delay_table);
     }
@@ -626,8 +626,8 @@ void ReadLiberty::readArcTables(TimingArc& timing_arc, idb::LibArc* lib_arc)
   if (!table_model->isCheckModel()) {
     return;
   }
-  idb::LibTable* rise_check_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kRiseConstrain));
-  idb::LibTable* fall_check_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kFallConstrain));
+  eccdb::LibTable* rise_check_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kRiseConstrain));
+  eccdb::LibTable* fall_check_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kFallConstrain));
   if (rise_check_table != nullptr) {
     timing_arc.get_check_table_map()[TransType::kRise] = readTable(rise_check_table);
   }
@@ -636,13 +636,13 @@ void ReadLiberty::readArcTables(TimingArc& timing_arc, idb::LibArc* lib_arc)
   }
 }
 
-TimingTable ReadLiberty::readTable(idb::LibTable* lib_table)
+TimingTable ReadLiberty::readTable(eccdb::LibTable* lib_table)
 {
   TimingTable timing_table;
   timing_table.set_variable_type1(tableVariableType(lib_table, true));
   timing_table.set_variable_type2(tableVariableType(lib_table, false));
   std::vector<std::vector<double>> axis_list;
-  for (std::unique_ptr<idb::LibAxis>& lib_axis : lib_table->get_axes()) {
+  for (std::unique_ptr<eccdb::LibAxis>& lib_axis : lib_table->get_axes()) {
     axis_list.push_back(lib_axis->get_axis_values());
   }
   timing_table.set_axis_list(axis_list);
@@ -650,50 +650,50 @@ TimingTable ReadLiberty::readTable(idb::LibTable* lib_table)
   return timing_table;
 }
 
-TimingTableVariableType ReadLiberty::tableVariableType(idb::LibTable* lib_table, bool is_first_variable)
+TimingTableVariableType ReadLiberty::tableVariableType(eccdb::LibTable* lib_table, bool is_first_variable)
 {
-  idb::LibLutTableTemplate* table_template = lib_table->get_table_template();
+  eccdb::LibLutTableTemplate* table_template = lib_table->get_table_template();
   if (table_template == nullptr) {
     return TimingTableVariableType::kNone;
   }
-  std::optional<idb::LibLutTableTemplate::Variable> variable
+  std::optional<eccdb::LibLutTableTemplate::Variable> variable
       = is_first_variable ? table_template->get_template_variable1() : table_template->get_template_variable2();
   if (!variable) {
     return TimingTableVariableType::kNone;
   }
-  if (*variable == idb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE) {
+  if (*variable == eccdb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE) {
     return TimingTableVariableType::kOutputCapacitance;
   }
-  if (*variable == idb::LibLutTableTemplate::Variable::CONSTRAINED_PIN_TRANSITION) {
+  if (*variable == eccdb::LibLutTableTemplate::Variable::CONSTRAINED_PIN_TRANSITION) {
     return TimingTableVariableType::kConstrainedTransition;
   }
-  if (*variable == idb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION || *variable == idb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION
-      || *variable == idb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME) {
+  if (*variable == eccdb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION || *variable == eccdb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION
+      || *variable == eccdb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME) {
     return TimingTableVariableType::kInputTransition;
   }
   return TimingTableVariableType::kNone;
 }
 
-double ReadLiberty::timeUnitScale(idb::LibLibrary* lib_library)
+double ReadLiberty::timeUnitScale(eccdb::LibLibrary* lib_library)
 {
-  if (lib_library->get_time_unit() == idb::TimeUnit::kPS) {
+  if (lib_library->get_time_unit() == eccdb::TimeUnit::kPS) {
     return 1e3;
   }
-  if (lib_library->get_time_unit() == idb::TimeUnit::kFS) {
+  if (lib_library->get_time_unit() == eccdb::TimeUnit::kFS) {
     return 1e6;
   }
   return 1.0;
 }
 
-double ReadLiberty::capacitanceUnitScale(idb::LibLibrary* lib_library)
+double ReadLiberty::capacitanceUnitScale(eccdb::LibLibrary* lib_library)
 {
-  if (lib_library->get_cap_unit() == idb::CapacitiveUnit::kFF) {
-    return static_cast<double>(idb::g_pf2ff);
+  if (lib_library->get_cap_unit() == eccdb::CapacitiveUnit::kFF) {
+    return static_cast<double>(eccdb::g_pf2ff);
   }
   return 1.0;
 }
 
-TimingArcSense ReadLiberty::arcSense(idb::LibArc* lib_arc)
+TimingArcSense ReadLiberty::arcSense(eccdb::LibArc* lib_arc)
 {
   if (lib_arc->isNegativeArc()) {
     return TimingArcSense::kNegative;
@@ -704,11 +704,11 @@ TimingArcSense ReadLiberty::arcSense(idb::LibArc* lib_arc)
   return TimingArcSense::kPositive;
 }
 
-TransType ReadLiberty::triggerTransition(idb::LibArc* lib_arc)
+TransType ReadLiberty::triggerTransition(eccdb::LibArc* lib_arc)
 {
   const auto event = threeStateEvent(lib_arc);
   if (event != ThreeStateEvent::kNone) {
-    using Sense = idb::LibArc::TimingSense;
+    using Sense = eccdb::LibArc::TimingSense;
     switch (lib_arc->get_timing_sense()) {
       case Sense::kPositiveUnate:
         return TransType::kRise;
@@ -739,7 +739,7 @@ TransType ReadLiberty::triggerTransition(idb::LibArc* lib_arc)
   return TransType::kNone;
 }
 
-TransType ReadLiberty::checkTransition(idb::LibArc* lib_arc)
+TransType ReadLiberty::checkTransition(eccdb::LibArc* lib_arc)
 {
   if (lib_arc->isFallingEdgeCheck()) {
     return TransType::kFall;
@@ -747,7 +747,7 @@ TransType ReadLiberty::checkTransition(idb::LibArc* lib_arc)
   return TransType::kRise;
 }
 
-TimingCheckType ReadLiberty::checkType(idb::LibArc* lib_arc)
+TimingCheckType ReadLiberty::checkType(eccdb::LibArc* lib_arc)
 {
   if (lib_arc->isSetupArc()) {
     return TimingCheckType::kSetup;
@@ -764,7 +764,7 @@ TimingCheckType ReadLiberty::checkType(idb::LibArc* lib_arc)
   if (lib_arc->isMpwArc()) {
     return TimingCheckType::kWidth;
   }
-  if (lib_arc->get_timing_type() == idb::LibArc::TimingType::kMinimunPeriod) {
+  if (lib_arc->get_timing_type() == eccdb::LibArc::TimingType::kMinimunPeriod) {
     return TimingCheckType::kPeriod;
   }
   return TimingCheckType::kNone;

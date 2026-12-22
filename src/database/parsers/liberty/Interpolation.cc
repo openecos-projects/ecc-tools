@@ -29,7 +29,7 @@
 
 #include "Type.hh"
 
-namespace idb {
+namespace eccdb {
 
 /**
  * @brief The one dimension interpolation.
@@ -97,4 +97,4 @@ double BilinearInterpolation(double q11, double q12, double q21, double q22,
           q22 * xx1 * yy1);
 }
 
-}  // namespace idb
+}  // namespace eccdb

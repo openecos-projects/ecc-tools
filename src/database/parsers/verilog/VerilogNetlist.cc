@@ -6,7 +6,7 @@
 
 #include "VerilogHierarchy.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 namespace {
 using detail::Constant;
 using detail::Constants;
@@ -540,4 +540,4 @@ NetlistResult lower(const Hierarchy& hierarchy)
   }
   return result;
 }
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

@@ -8,7 +8,7 @@
 
 #include "VerilogSource.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 using ExprId = uint32_t;
 inline constexpr ExprId noExpr = UINT32_MAX;
 
@@ -201,4 +201,4 @@ ParseResult readFile(const std::string& path, const SourceOptions& options = {})
 // Ordered files form one compilation unit: macros and compiler directives carry across files.
 ParseResult readFiles(const std::vector<std::string>& paths, const SourceOptions& options = {});
 
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

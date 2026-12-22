@@ -29,7 +29,7 @@
 
 #if 1  // 前向声明
 
-namespace idb {
+namespace eccdb {
 class LibArc;
 class LibArcSet;
 class LibAxis;
@@ -44,7 +44,7 @@ class LibPowerArc;
 class LibPowerArcSet;
 class LibTable;
 class LibTableModel;
-}  // namespace idb
+}  // namespace eccdb
 
 namespace spef {
 struct ConnEntry;
@@ -88,7 +88,7 @@ namespace ipw {
 // The caller owns every pointer and keeps it valid until releaseTransientInputs() or session teardown.
 struct NativePowerInputs
 {
-  std::vector<idb::LibLibrary*> liberty_libraries;
+  std::vector<eccdb::LibLibrary*> liberty_libraries;
   spef::SpefReader* spef_reader = nullptr;
   vcd::VcdReader* vcd_reader = nullptr;
   std::string sdc_path;
@@ -140,42 +140,42 @@ class PWInterface
   void wrapVcdActivity();
   void wrapPowerIndex();
   void wrapTimingLibrary();
-  void wrapTimingCellMap(const std::vector<idb::LibLibrary*>& lib_list);
+  void wrapTimingCellMap(const std::vector<eccdb::LibLibrary*>& lib_list);
   // 按需 wrap 一个库 cell（惰性 wrap 的兜底路径，供 SDC 命令使用）。
   bool wrapTimingCellByName(const std::string& cell_name);
   // 最近一次 wrapTimingLibrary 用到的库列表，供按需 wrap 反查。
-  std::vector<idb::LibLibrary*> _lib_list;
-  void wrapTimingLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list);
-  idb::LibLibrary* wrapReferenceLib(const std::vector<idb::LibLibrary*>& lib_list);
-  void wrapTimingCell(idb::LibCell* lib_cell);
-  void wrapTimingCellPort(TimingCell& timing_cell, idb::LibPort* lib_port);
-  void wrapTimingCellSequential(TimingCell& timing_cell, const idb::LibCell* lib_cell);
-  void wrapTimingCellPower(TimingCell& timing_cell, idb::LibCell* lib_cell);
-  void wrapTimingCellLeakagePower(TimingCell& timing_cell, idb::LibCell* lib_cell);
+  std::vector<eccdb::LibLibrary*> _lib_list;
+  void wrapTimingLibraryInfo(const std::vector<eccdb::LibLibrary*>& lib_list);
+  eccdb::LibLibrary* wrapReferenceLib(const std::vector<eccdb::LibLibrary*>& lib_list);
+  void wrapTimingCell(eccdb::LibCell* lib_cell);
+  void wrapTimingCellPort(TimingCell& timing_cell, eccdb::LibPort* lib_port);
+  void wrapTimingCellSequential(TimingCell& timing_cell, const eccdb::LibCell* lib_cell);
+  void wrapTimingCellPower(TimingCell& timing_cell, eccdb::LibCell* lib_cell);
+  void wrapTimingCellLeakagePower(TimingCell& timing_cell, eccdb::LibCell* lib_cell);
   void wrapTimingCellPowerConditions(TimingCell& timing_cell);
-  TimingPowerArc wrapTimingPowerArc(idb::LibPowerArc* lib_power_arc);
+  TimingPowerArc wrapTimingPowerArc(eccdb::LibPowerArc* lib_power_arc);
   TimingPowerArc wrapTimingPortPowerArc(
-      idb::LibInternalPowerInfo* internal_power_info,
+      eccdb::LibInternalPowerInfo* internal_power_info,
       std::string& port_name,
-      idb::LibLibrary* lib_library
+      eccdb::LibLibrary* lib_library
   );
-  void wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, idb::LibTableModel* power_table_model);
-  TimingLeakagePower wrapTimingLeakagePower(idb::LibLeakagePower* lib_leakage_power);
+  void wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, eccdb::LibTableModel* power_table_model);
+  TimingLeakagePower wrapTimingLeakagePower(eccdb::LibLeakagePower* lib_leakage_power);
   LogicExpression wrapLogicExpression(const std::string& expression_string);
   void wrapLogicExpressionTermList(LogicExpression& logic_expression, LibertyExpr* liberty_expr);
   LogicOperationType wrapLogicOperationType(int32_t liberty_expr_op);
-  void wrapTimingCellArc(TimingCell& timing_cell, idb::LibArcSet* lib_arc_set);
-  bool isTimingDelayArc(idb::LibArc* lib_arc);
-  TimingCellArc wrapDelayArc(idb::LibArcSet* lib_arc_set);
-  std::vector<TimingArc> wrapTimingArcList(idb::LibArcSet* lib_arc_set);
-  TimingArc wrapTimingArc(idb::LibArc* lib_arc);
-  void wrapTimingArcTable(TimingArc& timing_arc, idb::LibArc* lib_arc);
-  TimingTable wrapTimingTable(idb::LibTable* lib_table);
-  TimingTableVariableType wrapTimingTableVariableType(idb::LibTable* lib_table);
-  double wrapLibTimeUnitScale(idb::LibLibrary* lib_library);
-  double wrapLibCapUnitScale(idb::LibLibrary* lib_library);
-  TimingArcSense wrapTimingArcSense(idb::LibArc* lib_arc);
-  TransType wrapTriggerTransType(idb::LibArc* lib_arc);
+  void wrapTimingCellArc(TimingCell& timing_cell, eccdb::LibArcSet* lib_arc_set);
+  bool isTimingDelayArc(eccdb::LibArc* lib_arc);
+  TimingCellArc wrapDelayArc(eccdb::LibArcSet* lib_arc_set);
+  std::vector<TimingArc> wrapTimingArcList(eccdb::LibArcSet* lib_arc_set);
+  TimingArc wrapTimingArc(eccdb::LibArc* lib_arc);
+  void wrapTimingArcTable(TimingArc& timing_arc, eccdb::LibArc* lib_arc);
+  TimingTable wrapTimingTable(eccdb::LibTable* lib_table);
+  TimingTableVariableType wrapTimingTableVariableType(eccdb::LibTable* lib_table);
+  double wrapLibTimeUnitScale(eccdb::LibLibrary* lib_library);
+  double wrapLibCapUnitScale(eccdb::LibLibrary* lib_library);
+  TimingArcSense wrapTimingArcSense(eccdb::LibArc* lib_arc);
+  TransType wrapTriggerTransType(eccdb::LibArc* lib_arc);
   void wrapParasiticLibrary();
   double wrapSpefUnitScale(std::string& spef_unit, std::string& target_unit);
   void wrapParasiticNet(spef::Net& spef_net, double capacitance_scale, double resistance_scale);
