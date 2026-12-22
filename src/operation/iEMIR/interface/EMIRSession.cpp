@@ -18,6 +18,7 @@
 #include "PowerSources.hpp"
 #include "Reports.hpp"
 #include "RunOutput.hpp"
+#include "SupplyBinding.hpp"
 #include "Technology.hpp"
 
 namespace iemir {
@@ -88,7 +89,7 @@ void validateConfig(Config& config)
   if (config.thread_number < 1) {
     throw std::invalid_argument("thread_number must be >= 1");
   }
-  validateSupplyGroundPins(config.supply_ground_pins);
+  validateSupplyGroundNets(config.supply_ground_nets);
   validateIRSolverConfig(config.solver);
 
   const auto output_dir = normalizeOutputDirectory(config.output_directory);
@@ -149,6 +150,7 @@ Session::Session(Config config)
   Technology technology = Technology::parseFile(config.technology_file);
   std::vector<PowerSource> sources = readPlocFiles(config.ploc_files, design.micron_dbu);
   validatePowerSources(sources, design);
+  validateSupplyGroundNetsAgainstDesign(config.supply_ground_nets, buildPGConnectivityIndex(design));
 
   _impl = std::make_unique<Impl>(std::move(config), std::move(windows), std::move(design), std::move(technology),
                                  std::move(sources));
@@ -177,19 +179,14 @@ void Session::run()
                   ", elapsed=", grid_timer.elapsedSeconds(), " s");
   }
 
-  if (!s.prepared_ir) {
-    ScopedTimer prep_timer;
-    s.prepared_ir = prepareIR(*s.grid, s.config.solver);
-    s.output.info("Prepared IR solver (", solverMethodName(s.config.solver.method), "), elapsed=",
-                  prep_timer.elapsedSeconds(), " s");
-  }
-
   ScopedTimer ir_timer;
-  auto stream = InstancePowerReader::openStream(s.config.power.string(), s.windows, s.config.supply_ground_pins);
-  const WindowAnalysisResult ir_result = analyzeIRFrames(s.design, *s.grid, *s.prepared_ir, stream, s.config.power,
-                                                         s.config.allow_unmapped_pg_pins);
+  auto stream = InstancePowerReader::openStream(s.config.power.string(), s.windows);
+  const WindowAnalysisResult ir_result
+      = analyzeIRFrames(s.design, *s.grid, s.prepared_ir, s.config.solver, stream, s.config.power,
+                        s.config.supply_ground_nets, s.config.allow_unmapped_pg_pins);
   s.output.info("Solved IR frames=", s.windows.size(), ", selected_window=", ir_result.selected_snapshot.window.index,
-                ", max_drop=", ir_result.selected_snapshot.maxDrop(), " V, elapsed=", ir_timer.elapsedSeconds(), " s");
+                ", max_drop=", ir_result.selected_snapshot.maxDrop(), " V, solver=",
+                solverMethodName(s.config.solver.method), ", elapsed=", ir_timer.elapsedSeconds(), " s");
 
   if (ir_result.selected_snapshot.coverage.supplies_without_both_contacts > 0) {
     const auto& cov = ir_result.selected_snapshot.coverage;

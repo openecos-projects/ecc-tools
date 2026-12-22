@@ -9,6 +9,12 @@ from emir_command_fixture import source_counts, write_inputs
 
 
 def check_tcl(binary, root):
+    (root / "blank_ground_power.tsv").write_text(
+        "# mode=average\n"
+        "window_index\tbegin_time_ns\tend_time_ns\tinstance_name\tpower_pin\tground_pin\t"
+        "voltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\n"
+        "0\t\t\tu0\tVP\t\t1\t0.001\t0\t0\n"
+    )
     script = root / "def_sources.tcl"
     script.write_text(r'''
 proc must_fail {command pattern} {
@@ -25,6 +31,10 @@ must_fail {init_emir {*}$common -temp_directory_path protected -thread_number 1g
 if {![catch {init_emir {*}$common -temp_directory_path protected -add_ploc_from_top_def 1} _]} {
     error "removed legacy -add_ploc_from_top_def option was accepted"
 }
+if {![catch {init_emir {*}$common -temp_directory_path protected -ploc_files {supply.ploc} -supply_ground_pins {VP=VG}} _]} {
+    error "removed legacy -supply_ground_pins option was accepted"
+}
+must_fail {init_emir {*}$common -temp_directory_path protected -ploc_files {supply.ploc} -supply_ground_nets {VDD}} {*POWER_NET=GROUND_NET*}
 if {![file exists protected/keep]} { error "invalid source selection deleted prior results" }
 init_emir {*}$common -temp_directory_path tcl_file -ploc_files {supply.ploc}
 run_emir
@@ -38,6 +48,12 @@ def_init -path wildcard.def
 init_emir -power pin_power.tsv -technology_file_path tech.txt -thread_number 1 -temp_directory_path tcl_wildcard -ploc_files {supply.ploc}
 run_emir
 destroy_emir
+init_emir -power blank_ground_power.tsv -technology_file_path tech.txt -thread_number 1 -temp_directory_path tcl_missing_pair -ploc_files {supply.ploc}
+must_fail {run_emir} {*SUPPLY_PAIR_MISSING*}
+destroy_emir
+init_emir -power blank_ground_power.tsv -technology_file_path tech.txt -thread_number 1 -temp_directory_path tcl_net_pair -ploc_files {supply.ploc} -supply_ground_nets {VDD=VSS}
+run_emir
+destroy_emir
 set fh [open passed w]
 puts $fh PASS
 close $fh
@@ -46,7 +62,7 @@ flow_exit
     result = subprocess.run([binary, "-script", str(script)], cwd=root, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0 and (root / "passed").exists(), result.stdout + result.stderr
     assert (root / "protected" / "keep").read_text() == "prior result"
-    for name in ("tcl_file", "protected", "tcl_wildcard"):
+    for name in ("tcl_file", "protected", "tcl_wildcard", "tcl_net_pair"):
         assert source_counts(root / name) == {"VDD": 1, "VSS": 1}, name
 
     coverage = root / "tcl_wildcard" / "emir_reporter" / "supply_coverage.rpt"
@@ -99,12 +115,30 @@ def check_python(module_dir, root):
         pass
     else:
         raise AssertionError("Python still accepted removed add_ploc_from_top_def argument")
+    try:
+        ecc_py.init_emir(temp_directory_path=str(root / "protected"), **common,
+                         ploc_files=[str(root / "supply.ploc")], supply_ground_pins={"VP": "VG"})
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("Python still accepted removed supply_ground_pins argument")
     assert (root / "protected" / "keep").exists()
     assert ecc_py.init_emir(temp_directory_path=str(root / "python_file"), **common,
                             ploc_files=[str(root / "supply.ploc")])
     assert ecc_py.run_emir()
     ecc_py.destroy_emir()
     assert source_counts(root / "python_file") == {"VDD": 1, "VSS": 1}
+    assert ecc_py.init_emir(
+        temp_directory_path=str(root / "python_net_pair"),
+        power=str(root / "blank_ground_power.tsv"),
+        technology_file_path=str(root / "tech.txt"),
+        thread_number=1,
+        ploc_files=[str(root / "supply.ploc")],
+        supply_ground_nets={"VDD": "VSS"},
+    )
+    assert ecc_py.run_emir()
+    ecc_py.destroy_emir()
+    assert source_counts(root / "python_net_pair") == {"VDD": 1, "VSS": 1}
 
 
 def main():
