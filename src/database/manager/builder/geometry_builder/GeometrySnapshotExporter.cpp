@@ -6,7 +6,12 @@
 #include "GeometryThumbnail.h"
 #include "IdbDesign.h"
 #include "IdbLayout.h"
+#include "IdbNet.h"
+#include "IdbSpecialNet.h"
 #include "IdbUnits.h"
+
+#include <string>
+#include <vector>
 
 namespace ecc::geometry {
 
@@ -34,6 +39,34 @@ SnapshotWriteOptions collect_snapshot_options(idb::IdbDesign& design, idb::IdbLa
   return options;
 }
 
+namespace {
+
+std::vector<std::string> collect_power_net_names(idb::IdbDesign& design, std::span<const GeometryNetMetadata> nets)
+{
+  std::vector<std::string> names;
+  if (auto* net_list = design.get_net_list(); net_list != nullptr) {
+    for (auto* net : net_list->get_net_list()) {
+      if (net != nullptr && (net->is_power() || net->is_ground()) && !net->get_net_name().empty()) {
+        names.push_back(net->get_net_name());
+      }
+    }
+  }
+  if (auto* special_nets = design.get_special_net_list(); special_nets != nullptr) {
+    for (auto* net : special_nets->get_net_list()) {
+      if (net != nullptr && !net->get_net_name().empty()) {
+        names.push_back(net->get_net_name());
+      }
+    }
+  }
+  for (const GeometryNetMetadata& net : nets) {
+    if ((net.kind == "power" || net.kind == "ground") && !net.name.empty()) {
+      names.push_back(net.name);
+    }
+  }
+  return names;
+}
+
+}  // namespace
 SnapshotWriteResult export_geometry_snapshot(idb::IdbDesign& design, idb::IdbLayout& layout, const std::filesystem::path& output_dir,
                                              std::optional<GeometryDrcDistribution> drc, const std::filesystem::path& thumbnail_path,
                                              std::optional<ClockTreeCollectOptions> clock_tree_options,
@@ -58,7 +91,8 @@ SnapshotWriteResult export_geometry_snapshot(idb::IdbDesign& design, idb::IdbLay
   GeometrySnapshotWriter writer;
   SnapshotWriteResult result = writer.write(store, options);
   if (result.ok && !thumbnail_path.empty()) {
-    render_thumbnail_png(store, options.layers, thumbnail_path, 1024, 1024);
+    const std::vector<std::string> excluded_power_nets = collect_power_net_names(design, options.nets);
+    render_thumbnail_png(store, options.layers, thumbnail_path, 1024, 1024, excluded_power_nets);
   }
   return result;
 }
