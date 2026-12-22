@@ -25,6 +25,7 @@ class DCGrid
  public:
   DCGrid() = default;
   ~DCGrid() = default;
+  std::vector<std::string> layers;
   // getter
   int32_t get_source_idx() { return _source_idx; }
   int32_t get_axis() { return _axis; }

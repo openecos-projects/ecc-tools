@@ -102,15 +102,23 @@ std::vector<ElectricalCheck> ElectricalChecker::check()
     const auto& pin = db.network().pins().at(vertex.get_pin_name());
     if (isIdealClockPin(db, pin.get_full_name(_database.strings())))
       continue;
+    // Slew can still be present on a receiver after case propagation has
+    // suppressed switching. Use the physical vertex side for bidirectional pins.
+    const bool driver = vertex.get_is_driver() && pin.get_direction() == PinDirection::kInout;
+    const auto switching = [&](TransType edge) { return db.graph().simValues().allowsTransition(pin.get_full_name(_database.strings()), edge, driver); };
     auto& point = vertex.get_timing_point();
     for (const auto& [analysis, edges] : point.get_data_slew_map())
-      for (const auto& [edge, slew] : edges)
+      for (const auto& [edge, slew] : edges) {
+        if (!switching(edge))
+          continue;
         for (const auto& clock : dataClocks(point, analysis, edge))
           record(ElectricalRule::kTransition, pin, clock, false, analysis, edge, slew, limit(ElectricalRule::kTransition, pin, clock, false, edge));
+      }
     for (const auto& [clock, state] : point.get_clock_state_map())
       for (const auto& [analysis, edges] : state.physical_slew_map)
         for (const auto& [edge, slew] : edges)
-          record(ElectricalRule::kTransition, pin, clock, true, analysis, edge, slew, limit(ElectricalRule::kTransition, pin, clock, true, edge));
+          if (switching(edge))
+            record(ElectricalRule::kTransition, pin, clock, true, analysis, edge, slew, limit(ElectricalRule::kTransition, pin, clock, true, edge));
   }
   transitions.finish();
   PhaseProgress capacitances("electrical_capacitance", "nets", db.network().nets().size());

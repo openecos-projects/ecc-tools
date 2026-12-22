@@ -21,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -29,57 +30,22 @@
 #include <tuple>
 #include <vector>
 
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbInstance.h"
-#include "IdbLayout.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
-#include "IdbSite.h"
-#include "IdbSpecialNet.h"
-#include "IdbTerm.h"
 #include "Logger.hh"
-#include "Wrapper.hh"
+#include "CtsDesignSource.hh"
 #include "adapter/fast_sta/liberty_model/FastSTACondition.hh"
 #include "config/Config.hh"
 #include "design/Design.hh"
-#include "idm.h"
 #include "liberty/Lib.hh"
 
 namespace icts {
 namespace {
 
-auto signalTerm(idb::IdbTerm* term) -> bool
+auto lefSignalDirections(const ClockMaster& master) -> std::map<std::string, int>
 {
-  return term != nullptr && term->get_type() != idb::IdbConnectType::kPower && term->get_type() != idb::IdbConnectType::kGround;
-}
-
-auto hasRouting(idb::IdbNet* net) -> bool
-{
-  return net != nullptr && (net->has_special_wires() || net->has_unmodeled_def_routing() || !net->wires().empty());
-}
-
-auto pinName(idb::IdbPin& pin) -> std::string
-{
-  auto* inst = pin.get_instance();
-  return inst == nullptr ? pin.get_pin_name() : inst->get_name() + "/" + pin.get_pin_name();
-}
-
-auto netPins(idb::IdbNet& net) -> std::vector<idb::IdbPin*>
-{
-  const auto& cells = net.get_instance_pin_list()->get_pin_list();
-  const auto& ports = net.get_io_pins()->get_pin_list();
-  std::vector<idb::IdbPin*> pins(cells.begin(), cells.end());
-  pins.insert(pins.end(), ports.begin(), ports.end());
-  return pins;
-}
-
-auto lefSignalDirections(idb::IdbCellMaster& master) -> std::map<std::string, idb::IdbConnectDirection>
-{
-  std::map<std::string, idb::IdbConnectDirection> directions;
-  for (auto* pin : master.get_term_list()) {
-    if (signalTerm(pin)) {
-      directions.emplace(pin->get_name(), pin->get_direction());
+  std::map<std::string, int> directions;
+  for (const auto& [name, pin] : master.pins) {
+    if (pin.signal) {
+      directions.emplace(name, pin.direction);
     }
   }
   return directions;
@@ -196,28 +162,6 @@ auto sameIntegratedGateBehavior(idb::LibCell& current, idb::LibCell& candidate) 
 
 using PinShape = std::tuple<std::string, int, int, int, int>;
 
-auto pinShapes(idb::IdbTerm& term) -> std::optional<std::multiset<PinShape>>
-{
-  std::multiset<PinShape> shapes;
-  for (auto* port : term.get_port_list()) {
-    if (port == nullptr || !port->get_via_list().empty()) {
-      return std::nullopt;
-    }
-    for (auto* shape : port->get_layer_shape()) {
-      if (shape == nullptr || !shape->is_rect() || shape->get_layer() == nullptr) {
-        return std::nullopt;
-      }
-      for (auto* rect : shape->get_rect_list()) {
-        if (rect == nullptr || rect->get_width() <= 0 || rect->get_height() <= 0) {
-          return std::nullopt;
-        }
-        shapes.emplace(shape->get_layer()->get_name(), rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-      }
-    }
-  }
-  return shapes.empty() ? std::nullopt : std::optional{std::move(shapes)};
-}
-
 auto boundaryRailSignature(const std::multiset<PinShape>& shapes, int width) -> std::multiset<PinShape>
 {
   std::multiset<PinShape> rails;
@@ -260,35 +204,35 @@ auto pgPinCompatible(const std::multiset<PinShape>& original, const std::multise
   return covered(original, original_width) && covered(replacement, replacement_width);
 }
 
-auto compatibleLefPins(idb::IdbCellMaster& current, idb::IdbCellMaster& candidate) -> bool
+auto compatibleLefPins(const ClockMaster& current, const ClockMaster& candidate) -> bool
 {
-  if (!current.is_core() || !candidate.is_core() || current.get_term_list().size() != candidate.get_term_list().size()) {
+  if (!current.core || !candidate.core || current.pins.size() != candidate.pins.size()) {
     return false;
   }
-  for (auto* pin : current.get_term_list()) {
-    auto* other = candidate.findTerm(pin->get_name());
-    if (other == nullptr || pin->get_direction() != other->get_direction() || pin->get_type() != other->get_type()) {
+  for (const auto& [name, pin] : current.pins) {
+    const auto other = candidate.pins.find(name);
+    if (other == candidate.pins.end() || pin.direction != other->second.direction || pin.use != other->second.use) {
       return false;
     }
-    const auto original = pinShapes(*pin);
-    const auto replacement = pinShapes(*other);
+    const auto& original = pin.shapes;
+    const auto& replacement = other->second.shapes;
     if (!original || !replacement) {
       return false;
     }
-    if (!signalTerm(pin)) {
+    if (!pin.signal) {
       if (original != replacement
-          && !pgPinCompatible(*original, *replacement, static_cast<int>(current.get_width()), static_cast<int>(candidate.get_width()),
-                              static_cast<int>(current.get_height()))) {
+          && !pgPinCompatible(*original, *replacement, current.width, candidate.width,
+                              current.height)) {
         return false;
       }
       continue;
     }
     // A LEF pin's arithmetic centroid can fall between valid rectangles.
     // The physical route is evaluated with the individual pin shapes.
-    const auto inside = [](const auto& shapes, const idb::IdbCellMaster& master) -> bool {
+    const auto inside = [](const auto& shapes, const ClockMaster& master) -> bool {
       return std::ranges::all_of(shapes, [&](const auto& shape) {
         const auto& [layer, xmin, ymin, xmax, ymax] = shape;
-        return xmin >= 0 && ymin >= 0 && xmax <= static_cast<int>(master.get_width()) && ymax <= static_cast<int>(master.get_height());
+        return xmin >= 0 && ymin >= 0 && xmax <= master.width && ymax <= master.height;
       });
     };
     if (!inside(*original, current) || !inside(*replacement, candidate)) {
@@ -319,126 +263,9 @@ auto WrapperCellMasterGeometry::oriented(CellOrientation orientation) const -> s
   return result;
 }
 
-auto Wrapper::queryCellMasterGeometry(const std::string& master_name) const -> std::optional<WrapperCellMasterGeometry>
+auto Wrapper::hasClockDelayArc(idb::LibCell& cell, const std::string& from, const std::string& to) -> bool
 {
-  if (_idb_layout == nullptr || _idb_layout->get_cell_master_list() == nullptr) {
-    return std::nullopt;
-  }
-  auto* master = _idb_layout->get_cell_master_list()->find_cell_master(master_name);
-  if (master == nullptr || master->get_site() == nullptr || master->get_width() == 0U || master->get_height() == 0U
-      || master->get_width() > static_cast<unsigned>(std::numeric_limits<int>::max())
-      || master->get_height() > static_cast<unsigned>(std::numeric_limits<int>::max())) {
-    return std::nullopt;
-  }
-  const auto width = static_cast<int>(master->get_width());
-  const auto height = static_cast<int>(master->get_height());
-  WrapperCellMasterGeometry result{.footprint = {.width_dbu = width,
-                                                 .height_dbu = height,
-                                                 .input_offset_dbu = {0, 0},
-                                                 .output_offset_dbu = {0, 0},
-                                                 .site_name = master->get_site()->get_name(),
-                                                 .symmetry_x = master->is_symmetry_x(),
-                                                 .symmetry_y = master->is_symmetry_y(),
-                                                 .symmetry_r90 = master->is_symmetry_R90()},
-                                   .signal_pin_offsets = {}};
-  for (auto* term : master->get_term_list()) {
-    if (!signalTerm(term)) {
-      continue;
-    }
-    const auto* box = term->get_bounding_box();
-    auto point = term->get_average_position();
-    if (box == nullptr || box->get_width() <= 0 || box->get_height() <= 0 || point.get_x() < box->get_low_x() || point.get_x() > box->get_high_x()
-        || point.get_y() < box->get_low_y() || point.get_y() > box->get_high_y() || point.get_x() < 0 || point.get_x() > width || point.get_y() < 0
-        || point.get_y() > height || !result.signal_pin_offsets.emplace(term->get_name(), Point<int>{point.get_x(), point.get_y()}).second) {
-      return std::nullopt;
-    }
-  }
-  return result;
-}
-
-auto Wrapper::clockLibertyMasters(const Config& config) const -> std::set<std::string>
-{
-  const auto& buffers = config.get_buffer_types();
-  std::set<std::string> masters(buffers.begin(), buffers.end());
-  if (_idb_design == nullptr || _idb_layout == nullptr) {
-    return {};
-  }
-  std::set<idb::IdbCellMaster*> instantiated;
-  for (auto* instance : _idb_design->get_instance_list()->get_instance_list()) {
-    if (instance != nullptr && instance->get_cell_master() != nullptr) {
-      instantiated.insert(instance->get_cell_master());
-    }
-  }
-  for (auto* master : instantiated) {
-    masters.insert(master->get_name());
-  }
-  return masters;
-}
-
-void Wrapper::loadClockReplacementMasters(const std::set<std::string>& reference_masters) const
-{
-  // The live graph and SDC need only instantiated and explicitly configured
-  // masters. A real clock edit can request its entire compatible LEF family.
-  if (_clock_liberty_generation == nullptr || _clock_liberty_generation != _liberty_generation) {
-    return;
-  }
-  auto* masters = _idb_layout->get_cell_master_list();
-  decltype(_loaded_replacement_signatures) signatures;
-  for (const auto& name : reference_masters) {
-    if (auto* master = masters->find_cell_master(name); master != nullptr) {
-      auto signature = lefSignalDirections(*master);
-      if (!_loaded_replacement_signatures.contains(signature)) {
-        signatures.insert(std::move(signature));
-      }
-    }
-  }
-  if (signatures.empty()) {
-    return;
-  }
-  std::set<std::string> missing;
-  for (auto* candidate : _idb_layout->get_cell_master_list()->get_cell_master()) {
-    if (candidate != nullptr && !_lib_cell_by_master.contains(candidate->get_name()) && !_requested_clock_replacement_masters.contains(candidate->get_name())
-        && signatures.contains(lefSignalDirections(*candidate))) {
-      missing.insert(candidate->get_name());
-    }
-  }
-  loadMissingClockMasters(missing);
-  _loaded_replacement_signatures.merge(signatures);
-}
-
-void Wrapper::loadMissingClockMasters(const std::set<std::string>& missing) const
-{
-  if (missing.empty() || _clock_liberty_generation == nullptr || _clock_liberty_generation != _liberty_generation) {
-    return;
-  }
-  const auto& paths = _clock_liberty_generation->get_paths();
-  const auto& libraries = _clock_liberty_generation->get_libraries();
-  std::vector<std::string> selected_paths;
-  for (std::size_t i = 0; i < paths.size(); ++i) {
-    if (libraries[i] != nullptr && std::ranges::any_of(missing, [&](const auto& name) { return libraries[i]->declaresCell(name); })) {
-      selected_paths.push_back(paths[i]);
-    }
-  }
-  if (selected_paths.empty()) {
-    _requested_clock_replacement_masters.insert(missing.begin(), missing.end());
-    return;
-  }
-  auto generation = dmInst->loadLiberty(selected_paths, missing, true);
-  if (generation == nullptr) {
-    throw std::runtime_error("clock replacement Liberty loading failed");
-  }
-  _clock_replacement_liberty.push_back(generation);
-  for (const auto& library : generation->get_libraries()) {
-    if (library != nullptr) {
-      for (const auto& cell : library->get_cells()) {
-        if (cell != nullptr) {
-          _lib_cell_by_master[cell->get_cell_name()] = cell.get();
-        }
-      }
-    }
-  }
-  _requested_clock_replacement_masters.insert(missing.begin(), missing.end());
-  CTSLOG.info(Loc::current(), "Clock replacement Liberty: requested_masters=", missing.size(), ", indexed_cells=", _lib_cell_by_master.size());
+  return !arcSenses(cell, from, to).empty();
 }
 
 auto Wrapper::queryCompatibleMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const
@@ -449,22 +276,26 @@ auto Wrapper::queryCompatibleMasters(const std::string& master, const std::strin
   if (current == nullptr || !current_geometry) {
     return {};
   }
-  auto* lef_masters = _idb_layout->get_cell_master_list();
-  const auto lef_ports = lefSignalDirections(*lef_masters->find_cell_master(master));
+  const auto lef_master = _source->clockMaster(master);
+  if (!lef_master) {
+    return {};
+  }
+  const auto lef_ports = lefSignalDirections(*lef_master);
   const auto ports = signalPorts(*current);
   const auto tables = truthTables(*current, ports);
   const auto senses = arcSenses(*current, active_input, active_output);
   if (!tables || tables->empty() || senses.empty() || !ports.contains(active_input) || !ports.contains(active_output)) {
     return {};
   }
-  loadClockReplacementMasters({master});
   std::vector<std::string> compatible;
-  for (const auto& [name, cell] : _lib_cell_by_master) {
+  for (const auto& name : _source->clockMasterNames()) {
+    auto* cell = findLibertyCell(name);
     if (cell == nullptr || cell->isDontUse() != 0U || signalPorts(*cell) != ports || arcSenses(*cell, active_input, active_output) != senses) {
       continue;
     }
     const auto geometry = queryCellMasterGeometry(name);
-    if (!geometry || lefSignalDirections(*lef_masters->find_cell_master(name)) != lef_ports
+    const auto candidate = _source->clockMaster(name);
+    if (!geometry || !candidate || lefSignalDirections(*candidate) != lef_ports
         || geometry->footprint.height_dbu != current_geometry->footprint.height_dbu || geometry->footprint.site_name != current_geometry->footprint.site_name
         || geometry->signal_pin_offsets.size() != ports.size()
         || !std::ranges::all_of(ports, [&](const auto& port) -> bool { return geometry->signal_pin_offsets.contains(port.first); })
@@ -536,20 +367,36 @@ auto Wrapper::queryIntegratedClockGateControls(const std::string& master, const 
 auto Wrapper::queryClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const
     -> std::vector<std::string>
 {
-  return resolveClockResizeMasters(master, active_input, active_output, nullptr);
+  {
+    const std::scoped_lock guard(_liberty_cache_mutex);
+    const auto cached = _resize_candidates.find({master, active_input, active_output});
+    if (cached != _resize_candidates.end()) {
+      return cached->second;
+    }
+  }
+  return resolveClockResizeMasters(master, active_input, active_output);
 }
 
 void Wrapper::preloadClockResizeMasters(std::span<const PreexistingInstEdit> edits) const
 {
-  std::set<std::string> missing;
+  // Liberty is loaded by the caller before binding this session. Prepare each
+  // candidate set once, before parallel reads of the immutable technology.
   for (const auto& edit : edits) {
-    resolveClockResizeMasters(edit.original_master, edit.resize_input, edit.resize_output, &missing);
+    const ResizeKey key{edit.original_master, edit.resize_input, edit.resize_output};
+    {
+      const std::scoped_lock guard(_liberty_cache_mutex);
+      if (_resize_candidates.contains(key)) {
+        continue;
+      }
+    }
+    auto candidates = resolveClockResizeMasters(edit.original_master, edit.resize_input, edit.resize_output);
+    const std::scoped_lock guard(_liberty_cache_mutex);
+    _resize_candidates.emplace(key, std::move(candidates));
   }
-  loadMissingClockMasters(missing);
 }
 
-auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output,
-                                        std::set<std::string>* prefetch) const -> std::vector<std::string>
+auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const
+    -> std::vector<std::string>
 {
   auto* current = findLibertyCell(master);
   const auto footprint = queryCellMasterGeometry(master);
@@ -565,8 +412,10 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
     return {};
   }
 
-  auto* masters = _idb_layout->get_cell_master_list();
-  auto* original_lef = masters->find_cell_master(master);
+  const auto original_lef = _source->clockMaster(master);
+  if (!original_lef) {
+    return {};
+  }
   const auto directions = lefSignalDirections(*original_lef);
   auto* original_library = current->get_owner_lib();
   const auto same_library = [&](idb::LibLibrary* library) {
@@ -581,29 +430,13 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
                && library->get_nom_temperature() == original_library->get_nom_temperature()
                && library->get_nom_voltage() == original_library->get_nom_voltage());
   };
-  const auto can_load = [&](const std::string& name) {
-    if (_clock_liberty_generation == nullptr || _clock_liberty_generation != _liberty_generation) {
-      return false;
-    }
-    const auto& libraries = _clock_liberty_generation->get_libraries();
-    const auto found
-        = std::ranges::find_if(libraries | std::views::reverse, [&](const auto& library) { return library != nullptr && library->declaresCell(name); });
-    if (found == std::ranges::rend(libraries) || !same_operating_corner(found->get())) {
-      return false;
-    }
-    const auto* header = (*found)->findCellHeader(name);
-    return header == nullptr
-           || (!header->dont_use && header->footprint == current->get_cell_footprint()
-               && header->threshold_voltage_group == current->get_threshold_voltage_group());
-  };
   std::vector<std::string> physical_candidates;
-  std::set<std::string> missing;
   std::map<std::string, std::size_t> liberty_rejections;
-  for (auto* lef : masters->get_cell_master()) {
-    if (lef == nullptr || lef == original_lef || lefSignalDirections(*lef) != directions) {
+  for (const auto& name : _source->clockMasterNames()) {
+    const auto lef = _source->clockMaster(name);
+    if (!lef || name == master || lefSignalDirections(*lef) != directions) {
       continue;
     }
-    const auto& name = lef->get_name();
     const auto geometry = queryCellMasterGeometry(name);
     if (!geometry || geometry->footprint.site_name != footprint->footprint.site_name || geometry->footprint.height_dbu != footprint->footprint.height_dbu
         || geometry->footprint.symmetry_x != footprint->footprint.symmetry_x || geometry->footprint.symmetry_y != footprint->footprint.symmetry_y
@@ -612,19 +445,7 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
       continue;
     }
     physical_candidates.push_back(name);
-    if (!_lib_cell_by_master.contains(name) && !_requested_clock_replacement_masters.contains(name)) {
-      if (can_load(name)) {
-        missing.insert(name);
-      } else {
-        ++liberty_rejections["no_compatible_library_header"];
-      }
-    }
   }
-  if (prefetch != nullptr) {
-    prefetch->merge(missing);
-    return {};
-  }
-  loadMissingClockMasters(missing);
   std::vector<std::string> compatible;
   for (const auto& name : physical_candidates) {
     auto* cell = findLibertyCell(name);
@@ -690,221 +511,6 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
   std::ranges::sort(compatible,
                     [&](const auto& lhs, const auto& rhs) -> bool { return std::pair{queryCellAreaUm2(lhs), lhs} < std::pair{queryCellAreaUm2(rhs), rhs}; });
   return compatible;
-}
-
-auto Wrapper::captureClockResizePinBindings(PreexistingInstEdit& edit) const -> bool
-{
-  auto* inst = _idb_design == nullptr ? nullptr : _idb_design->get_instance_list()->find_instance(edit.inst_name);
-  if (inst == nullptr || inst->get_cell_master() == nullptr || inst->get_cell_master()->get_name() != edit.original_master
-      || inst->get_status() != idb::IdbPlacementStatus::kPlaced || inst->get_pin_list() == nullptr
-      || queryInstOrientation(edit.inst_name) != edit.original_orientation || hasNonPgSpecialNetConnection(edit.inst_name)) {
-    return false;
-  }
-  auto* origin = inst->get_coordinate();
-  if (origin == nullptr || Point<int>(origin->get_x(), origin->get_y()) != edit.original_location) {
-    return false;
-  }
-  auto* replacement = _idb_layout == nullptr ? nullptr : _idb_layout->get_cell_master_list()->find_cell_master(edit.new_master);
-  if (replacement == nullptr) {
-    return false;
-  }
-  std::map<std::string, PreexistingPinBinding> bindings;
-  for (auto* pin : inst->get_pin_list()->get_pin_list()) {
-    if (pin == nullptr || pin->get_term() == nullptr || hasRouting(pin->get_net()) || (signalTerm(pin->get_term()) && pin->get_net() == nullptr)) {
-      return false;
-    }
-    auto* net = pin->get_net();
-    auto* special = pin->get_special_net();
-    if ((net != nullptr && !net->get_instance_pin_list()->contains(pin))
-        || (special != nullptr && (!special->has_instance_pin(pin) || !special->has_instance(inst)))) {
-      return false;
-    }
-    if (special != nullptr && special->get_wire_list() != nullptr && !special->get_wire_list()->get_wire_list().empty()) {
-      auto* replacement_term = replacement->findTerm(pin->get_term()->get_name());
-      const auto replacement_shapes = replacement_term == nullptr ? std::nullopt : pinShapes(*replacement_term);
-      if (replacement->get_width() != inst->get_cell_master()->get_width() || !replacement_shapes || pinShapes(*pin->get_term()) != replacement_shapes) {
-        return false;
-      }
-    }
-    if (!bindings
-             .emplace(pin->get_pin_name(),
-                      PreexistingPinBinding{.net = net == nullptr ? "" : net->get_net_name(), .special_net = special == nullptr ? "" : special->get_net_name()})
-             .second) {
-      return false;
-    }
-  }
-  edit.resize_pin_bindings = std::move(bindings);
-  return !edit.resize_pin_bindings.empty();
-}
-
-auto Wrapper::countClockNetDrivers(const std::string& name) const -> std::size_t
-{
-  auto* net = _idb_design == nullptr ? nullptr : _idb_design->get_net_list()->find_net(name);
-  if (net == nullptr) {
-    return 0;
-  }
-  const auto count = std::ranges::count_if(netPins(*net), [](auto* pin) -> bool {
-    return pin != nullptr
-           && (pin->is_io_pin() ? pin->is_primary_input()
-                                : pin->get_term() != nullptr && pin->get_term()->get_direction() == idb::IdbConnectDirection::kOutput);
-  });
-  return static_cast<std::size_t>(count);
-}
-
-auto Wrapper::hasOnlyClockDesignNetPins(const Design& design, const std::string& name) const -> bool
-{
-  auto* net = _idb_design == nullptr ? nullptr : _idb_design->get_net_list()->find_net(name);
-  const auto* model_net = design.findNet(name);
-  return net != nullptr && model_net != nullptr && std::ranges::all_of(netPins(*net), [&](auto* pin) -> bool {
-           if (pin == nullptr) {
-             return false;
-           }
-           const auto full_name = pinName(*pin);
-           const auto* model_pin = design.findPin(full_name);
-           return design.preexisting_clock_edits().absorbsPin(full_name) || (model_pin != nullptr && model_pin->get_net() == model_net);
-         });
-}
-
-auto Wrapper::hasPreexistingNetRouting(const std::string& name) const -> bool
-{
-  if (_idb_design == nullptr || _idb_design->get_net_list() == nullptr) {
-    return true;
-  }
-  auto* net = _idb_design->get_net_list()->find_net(name);
-  return net == nullptr || hasRouting(net);
-}
-
-auto Wrapper::hasSignalTrunk(const std::string& name) const -> bool
-{
-  auto* nets = _idb_design ? _idb_design->get_net_list() : nullptr;
-  auto* net = nets ? nets->find_net(name) : nullptr;
-  return net && !net->is_pdn() && net->has_special_wires();
-}
-
-auto Wrapper::isPreexistingRoutedNet(const std::string& name) const -> bool
-{
-  if (_idb_design == nullptr || _idb_design->get_net_list() == nullptr) {
-    return false;
-  }
-  auto* net = _idb_design->get_net_list()->find_net(name);
-  // An immutable trunk may receive new branches. Preserve the existing veto
-  // for unmodeled routing, fixed ordinary wires and ordinary-only routed nets.
-  if (net && !net->is_pdn() && net->has_special_wires() && !net->has_unmodeled_def_routing()) {
-    return std::ranges::any_of(net->wires(), [](auto* wire) { return !wire || wire->get_wire_statement() != idb::IdbWiringStatement::kRouted; });
-  }
-  return hasRouting(net);
-}
-
-auto Wrapper::hasPreexistingClockEditName(const std::string& instance, const std::string& net) const -> bool
-{
-  if (_idb_design == nullptr) {
-    return false;
-  }
-  auto* insts = _idb_design->get_instance_list();
-  auto* nets = _idb_design->get_net_list();
-  auto* special_nets = _idb_design->get_special_net_list();
-  return (insts != nullptr && insts->find_instance(instance) != nullptr) || (nets != nullptr && nets->find_net(net) != nullptr)
-         || (special_nets != nullptr && special_nets->find_net(net) != nullptr);
-}
-
-auto Wrapper::hasPreexistingRoutedInstConnection(const std::string& inst_name) const -> bool
-{
-  auto* inst = _idb_design == nullptr ? nullptr : _idb_design->get_instance_list()->find_instance(inst_name);
-  return inst != nullptr && inst->get_pin_list() != nullptr
-         && std::ranges::any_of(inst->get_pin_list()->get_pin_list(), [](auto* pin) -> bool { return pin != nullptr && hasRouting(pin->get_net()); });
-}
-
-auto Wrapper::hasNonPgSpecialNetConnection(const std::string& inst_name) const -> bool
-{
-  if (_idb_design == nullptr || _idb_design->get_instance_list() == nullptr) {
-    return true;
-  }
-  auto* inst = _idb_design->get_instance_list()->find_instance(inst_name);
-  if (inst == nullptr || inst->get_pin_list() == nullptr) {
-    return true;
-  }
-  return std::ranges::any_of(inst->get_pin_list()->get_pin_list(), [](auto* pin) -> bool {
-    if (pin == nullptr) {
-      return false;
-    }
-    if (pin->get_net() && pin->get_net()->has_special_wires())
-      return true;
-    auto* special = pin->get_special_net();
-    if (special == nullptr) {
-      return false;
-    }
-    const auto type = special->get_connect_type();
-    return type != idb::IdbConnectType::kPower && type != idb::IdbConnectType::kGround;
-  });
-}
-
-auto Wrapper::queryInstInputDriverNet(const std::string& instance, const std::string& port) const -> std::optional<WrapperInputDriverNet>
-{
-  auto* inst = _idb_design == nullptr ? nullptr : _idb_design->get_instance_list()->find_instance(instance);
-  auto* input = inst == nullptr ? nullptr : inst->get_pin_list()->find_pin(port);
-  auto* net = input == nullptr ? nullptr : input->get_net();
-  auto* driver = net == nullptr ? nullptr : net->get_driving_pin();
-  if (driver == nullptr || countClockNetDrivers(net->get_net_name()) != 1U) {
-    return std::nullopt;
-  }
-  auto* upstream = driver->get_instance();
-  auto* coordinate = driver->get_average_coordinate();
-  auto* input_location = input->get_average_coordinate();
-  if (coordinate == nullptr || input_location == nullptr) {
-    return std::nullopt;
-  }
-  WrapperInputDriverNet result{.net_name = net->get_net_name(),
-                               .driver_master = upstream == nullptr ? "" : upstream->get_cell_master()->get_name(),
-                               .driver_port = driver->get_pin_name(),
-                               .driver_input_ports = {},
-                               .original_input_location = {input_location->get_x(), input_location->get_y()},
-                               .driver_location = {coordinate->get_x(), coordinate->get_y()},
-                               .driver_cap_limit_pf = std::nullopt,
-                               .driver_slew_limit_ns = std::nullopt,
-                               .top_level = driver->is_io_pin()};
-  if (auto* cell = findLibertyCell(result.driver_master); cell != nullptr) {
-    auto* output = cell->get_cell_port_or_port_bus(result.driver_port.c_str());
-    if (output == nullptr) {
-      return std::nullopt;
-    }
-    for (const auto& candidate : cell->get_cell_ports()) {
-      if (candidate && (candidate->isInput() != 0U || candidate->isInout() != 0U)
-          && !arcSenses(*cell, candidate->get_port_name(), result.driver_port).empty()) {
-        result.driver_input_ports.emplace_back(candidate->get_port_name());
-      }
-    }
-    if (const auto cap = output->get_port_cap_limit(idb::AnalysisMode::kMax); cap && *cap > 0.0) {
-      result.driver_cap_limit_pf = cap;
-    }
-    if (const auto slew = output->get_port_slew_limit(idb::AnalysisMode::kMax); slew && *slew > 0.0) {
-      result.driver_slew_limit_ns = slew;
-    } else if (cell->get_owner_lib() != nullptr) {
-      result.driver_slew_limit_ns = cell->get_owner_lib()->get_default_max_transition();
-    }
-  }
-  const auto dbu = queryDbUnit();
-  const auto routing = queryConfiguredSignalRoutingAuthority();
-  if (!dbu || *dbu <= 0 || !routing.horizontal || !routing.vertical) {
-    return std::nullopt;
-  }
-  for (auto* load : net->get_load_pins()) {
-    if (load == input || load == nullptr || load == driver) {
-      continue;
-    }
-    auto* load_inst = load->get_instance();
-    if (load_inst != nullptr) {
-      const auto cap = queryMasterPinCapacitance(load_inst->get_cell_master()->get_name(), load->get_pin_name());
-      if (!cap) {
-        return std::nullopt;
-      }
-      result.other_load_cap_pf += *cap;
-    }
-    auto* loc = load->get_average_coordinate();
-    result.other_wire_cap_pf += (std::abs(static_cast<double>(loc->get_x()) - coordinate->get_x()) * routing.horizontal->capacitance_pf_per_um
-                                 + std::abs(static_cast<double>(loc->get_y()) - coordinate->get_y()) * routing.vertical->capacitance_pf_per_um)
-                                / *dbu;
-  }
-  return result;
 }
 
 }  // namespace icts

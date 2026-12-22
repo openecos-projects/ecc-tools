@@ -1326,9 +1326,43 @@ void RuleValidator::processRVCluster(RVCluster& rv_cluster)
 void RuleValidator::buildViolationList(RVModel& rv_model)
 {
   std::vector<Violation>& violation_list = rv_model.get_violation_list();
-  for (RVCluster& rv_cluster : rv_model.get_rv_cluster_list()) {
-    for (Violation& violation : rv_cluster.get_violation_list()) {
-      violation_list.push_back(violation);
+  // A small polygon extending outside its cluster can be a fragment of a larger
+  // connected polygon. Recheck just those layer/net pairs against the full model,
+  // keeping the per-cluster cache local even when a remote segment changes.
+  using LayerNet = std::pair<int32_t, int32_t>;
+  std::map<LayerNet, std::vector<PlanarRect>> fragments;
+  for (const RVCluster& cluster : rv_model.get_rv_cluster_list()) {
+    for (const Violation& violation : cluster.get_violation_list()) {
+      if (violation.get_violation_type() == ViolationType::kMinimumArea
+          && !std::ranges::any_of(cluster.get_cluster_rect_list(),
+                                 [&](const PlanarRect& rect) { return Utility::isInside(rect, violation.get_rect()); })) {
+        fragments[{violation.get_layer_idx(), *violation.get_violation_net_set().begin()}].push_back(violation.get_rect());
+      } else {
+        violation_list.push_back(violation);
+      }
+    }
+  }
+  if (!fragments.empty()) {
+    RVCluster complete;
+    std::set<ViolationType> checks{ViolationType::kMinimumArea};
+    complete.set_drc_check_type_set(&checks);
+    const auto collect = [&](auto& shapes, auto& selected) {
+      for (auto& shape : shapes) {
+        if (shape.get_is_routing() && fragments.contains({shape.get_layer_idx(), shape.get_net_idx()})) {
+          selected.push_back(&shape);
+        }
+      }
+    };
+    collect(rv_model.get_drc_env_shape_list(), complete.get_mutable_env_shape_list());
+    collect(rv_model.get_drc_result_shape_list(), complete.get_drc_result_shape_list());
+    prepareRVCluster(complete, nullptr, nullptr);
+    verifyMinimumArea(complete);
+    for (const Violation& violation : complete.get_violation_list()) {
+      // A net can also contain disconnected polygons outside the checked region.
+      const auto& boxes = fragments.at({violation.get_layer_idx(), *violation.get_violation_net_set().begin()});
+      if (std::ranges::any_of(boxes, [&](const PlanarRect& box) { return Utility::isInside(violation.get_rect(), box); })) {
+        violation_list.push_back(violation);
+      }
     }
   }
   std::sort(violation_list.begin(), violation_list.end(), CmpViolation());

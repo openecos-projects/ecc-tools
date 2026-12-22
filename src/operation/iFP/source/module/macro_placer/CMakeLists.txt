@@ -27,8 +27,6 @@ target_link_libraries(ifp_macro_placer
 )
 
 target_include_directories(ifp_macro_placer
-    PRIVATE
-    ${IFP_MODULE}
     PUBLIC
     ${IFP_MODULE}/macro_placer/mp_data_manager
     ${IFP_MODULE}/macro_placer

@@ -22,6 +22,7 @@
 #include "LVSHeader.hpp"
 #include "Monitor.hpp"
 #include "NetRoutingGraph.hpp"
+#include "PCModel.hpp"
 #include "Shape.hpp"
 
 namespace ilvs {
@@ -38,9 +39,6 @@ class PDNChecker
   void check();
 
  private:
-  struct SupplyPoint;
-  struct PCModel;
-
   // self
   static PDNChecker* _pc_instance;
 
@@ -54,7 +52,8 @@ class PDNChecker
   PCModel initPCModel();
   void buildSupplyPoint(PCModel& pc_model);
   std::vector<SupplyPoint> getSupplyPointList();
-  int32_t getCenterSupplyComponent(const NetRoutingGraph& routing_graph, const std::vector<int32_t>& component_ids, int32_t center_x, int32_t center_y);
+  int32_t getCenterSupplyComponent(const NetRoutingGraph& routing_graph, const std::vector<int32_t>& component_ids, int32_t center_x,
+                                   int32_t center_y);
   int32_t getTopRoutingShapeIdx(const NetRoutingGraph& routing_graph, const std::pair<int32_t, int32_t>& via_shape_idx_pair, int32_t top_layer_order,
                                 int32_t second_top_layer_order);
   bool isValidRoutingShapeIdx(int32_t routing_shape_idx, const std::vector<RoutingShape>& routing_shape_list);

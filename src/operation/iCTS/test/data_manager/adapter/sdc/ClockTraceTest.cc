@@ -31,33 +31,26 @@
 #include <vector>
 
 #include "ClockTrace.hh"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbLayout.h"
-#include "IdbTerm.h"
+#include "ClockTraceNetlist.hh"
+#include "Lib.hh"
 #include "LibParserCpp.hh"
 #include "TimingConstraints.hh"
 #include "gtest/gtest.h"
-#include "liberty/Lib.hh"
-
-namespace idb {
-class IdbPin;
-}
-
-namespace idb {
-class IdbNet;
-}
 
 namespace icts_test {
 namespace {
 
+enum class Use
+{
+  kSignal,
+  kClock
+};
+
 struct PortSpec
 {
   std::string name;
-  idb::IdbConnectDirection direction = idb::IdbConnectDirection::kInput;
-  idb::IdbConnectType type = idb::IdbConnectType::kSignal;
+  icts::TraceDirection direction = icts::TraceDirection::kInput;
+  Use type = Use::kSignal;
   bool liberty_clock = false;
 };
 
@@ -72,37 +65,29 @@ enum class LogicKind
 class ClockTraceFixtureInterface : public testing::Test
 {
  protected:
-  ClockTraceFixtureInterface() : _design(&_layout) {}
-
-  auto addMaster(const std::string& name, const std::vector<PortSpec>& ports, LogicKind kind = LogicKind::kPlain, bool block = false) -> idb::IdbCellMaster*
+  struct Master
   {
-    auto* master = _layout.get_cell_master_list()->set_cell_master(name);
-    EXPECT_NE(master, nullptr);
-    if (master == nullptr) {
-      return nullptr;
-    }
-    master->set_type(block ? idb::CellMasterType::kBlock : idb::CellMasterType::kCore);
+    std::string name;
+    bool block;
+    std::vector<PortSpec> ports;
+  };
+  std::map<std::string, Master> _masters;
 
+  auto addMaster(const std::string& name, const std::vector<PortSpec>& ports, LogicKind kind = LogicKind::kPlain, bool block = false) -> Master*
+  {
+    auto* master = &_masters.try_emplace(name, name, block, ports).first->second;
     auto lib_cell = std::make_unique<idb::LibCell>(name.c_str(), nullptr);
     for (const auto& port : ports) {
-      auto* term = master->add_term(port.name);
-      EXPECT_NE(term, nullptr);
-      if (term != nullptr) {
-        term->set_direction(port.direction);
-        term->set_type(port.type);
-      }
-
       auto lib_port = std::make_unique<idb::LibPort>(port.name.c_str());
-      lib_port->set_port_type(port.direction == idb::IdbConnectDirection::kOutput ? idb::LibPort::LibertyPortType::kOutput
-                                                                                  : idb::LibPort::LibertyPortType::kInput);
+      lib_port->set_port_type(port.direction == icts::TraceDirection::kOutput ? idb::LibPort::LibertyPortType::kOutput : idb::LibPort::LibertyPortType::kInput);
       lib_port->set_is_clock(port.liberty_clock);
       lib_port->set_is_clock_pin(port.liberty_clock);
       if (kind == LogicKind::kClockGate && port.liberty_clock) {
         lib_port->set_clock_gate_clock_pin(true);
       }
-      if (port.direction == idb::IdbConnectDirection::kOutput && (kind == LogicKind::kBuffer || kind == LogicKind::kPlain)) {
+      if (port.direction == icts::TraceDirection::kOutput && (kind == LogicKind::kBuffer || kind == LogicKind::kPlain)) {
         lib_port->set_func_expr(liberty_convert_expr(liberty_parse_expr("A")));
-      } else if (port.direction == idb::IdbConnectDirection::kOutput && kind == LogicKind::kInverter) {
+      } else if (port.direction == icts::TraceDirection::kOutput && kind == LogicKind::kInverter) {
         lib_port->set_func_expr(liberty_convert_expr(liberty_parse_expr("!A")));
       }
       lib_cell->addLibertyPort(std::move(lib_port));
@@ -115,28 +100,36 @@ class ClockTraceFixtureInterface : public testing::Test
     return master;
   }
 
-  auto addInst(const std::string& name, idb::IdbCellMaster* master, bool sequential = false) -> idb::IdbInstance*
+  auto addInst(const std::string& name, Master* master, bool sequential = false) -> icts::TraceInstance*
   {
-    auto* inst = _design.get_instance_list()->add_instance(name);
-    EXPECT_NE(inst, nullptr);
-    if (inst != nullptr) {
-      inst->set_cell_master(master);
-      inst->set_coodinate(static_cast<int32_t>(_design.get_instance_list()->get_instance_list().size() * 100), 0, false);
-      if (sequential) {
-        inst->set_as_flip_flop_flag();
-      }
+    auto* inst = _design.addInstance(name, master->name);
+    inst->macro = master->block;
+    inst->sequential = sequential;
+    for (const auto& port : master->ports) {
+      _design.addPin(port.name, port.direction, port.type == Use::kClock, inst, nullptr);
     }
     return inst;
   }
 
-  static auto pin(idb::IdbInstance* inst, const std::string& name) -> idb::IdbPin* { return inst == nullptr ? nullptr : inst->get_pin_by_term(name); }
-
-  auto connect(const std::string& name, const std::vector<idb::IdbPin*>& pins) -> idb::IdbNet*
+  static auto pin(icts::TraceInstance* inst, const std::string& name) -> icts::TracePin*
   {
-    auto* net = _design.createOrFindNet(name, idb::IdbConnectType::kClock);
-    EXPECT_NE(net, nullptr);
-    for (auto* connected_pin : pins) {
-      EXPECT_TRUE(_design.connectPinToNet(connected_pin, net));
+    for (auto* p : inst->pins)
+      if (p->name == name)
+        return p;
+    ADD_FAILURE() << "Unrecognized pin " << name;
+    return nullptr;
+  }
+
+  auto connect(const std::string& name, const std::vector<icts::TracePin*>& pins) -> icts::TraceNet*
+  {
+    auto* net = _design.addNet(name, true);
+    for (auto* p : pins) {
+      EXPECT_NE(p, nullptr);
+      if (!p)
+        continue;
+      EXPECT_EQ(p->net, nullptr);
+      p->net = net;
+      net->pins.push_back(p);
     }
     return net;
   }
@@ -194,7 +187,7 @@ class ClockTraceFixtureInterface : public testing::Test
       const auto iter = _lib_cells.find(master_name);
       return iter == _lib_cells.end() ? nullptr : iter->second;
     };
-    return icts::ClockTraceResolver::resolve(data, &_design, lookup, max_fanout);
+    return icts::ClockTraceResolver::resolve(data, _design, lookup, max_fanout);
   }
 
   static auto findRecord(const icts::ClockTraceBuild& build, const std::string& clock_name, const std::string& net_name, const std::string& status)
@@ -208,18 +201,17 @@ class ClockTraceFixtureInterface : public testing::Test
     return nullptr;
   }
 
-  idb::IdbLayout _layout;
-  idb::IdbDesign _design;
+  icts::ClockTraceNetlist _design;
   std::vector<std::unique_ptr<idb::LibCell>> _owned_lib_cells;
   std::map<std::string, idb::LibCell*> _lib_cells;
 };
 
 TEST_F(ClockTraceFixtureInterface, InputOnlyPhysicalBuffersRemainTerminalWithoutPropagationEvidence)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kBuffer);
-  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kInverter);
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kBuffer);
+  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kInverter);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* buffer = addInst("boundary_buf", buffer_master);
   auto* inverter = addInst("boundary_inv", inverter_master);
@@ -238,10 +230,10 @@ TEST_F(ClockTraceFixtureInterface, InputOnlyPhysicalBuffersRemainTerminalWithout
 
 TEST_F(ClockTraceFixtureInterface, CompleteLibertyBufferAndInverterTransitionsProduceTypedSteps)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kBuffer);
-  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kInverter);
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kBuffer);
+  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kInverter);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* buffer = addInst("buf", buffer_master);
   auto* inverter = addInst("inv", inverter_master);
@@ -273,10 +265,10 @@ TEST_F(ClockTraceFixtureInterface, CompleteLibertyBufferAndInverterTransitionsPr
 
 TEST_F(ClockTraceFixtureInterface, TruePropagationPreservesInputOnlySameClockBoundaryNet)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kBuffer);
-  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kInverter);
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kBuffer);
+  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kInverter);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* buffer = addInst("propagating_buf", buffer_master);
   auto* boundary = addInst("input_only_inv", inverter_master);
@@ -298,15 +290,15 @@ TEST_F(ClockTraceFixtureInterface, TruePropagationPreservesInputOnlySameClockBou
 
 TEST_F(ClockTraceFixtureInterface, DirectSourceSinksRemainOwnedIndependentOfSynthesisFanout)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kBuffer);
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kBuffer);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* buffer = addInst("buf", buffer_master);
   auto* direct_sink = addInst("direct_sink", sink_master, true);
   connect("root", {pin(source, "Y"), pin(buffer, "A"), pin(direct_sink, "CLK")});
 
-  std::vector<idb::IdbPin*> leaf_pins{pin(buffer, "Y")};
+  std::vector<icts::TracePin*> leaf_pins{pin(buffer, "Y")};
   for (std::size_t index = 0U; index < 5U; ++index) {
     auto* sink = addInst("leaf_sink_" + std::to_string(index), sink_master, true);
     leaf_pins.push_back(pin(sink, "CLK"));
@@ -329,8 +321,8 @@ TEST_F(ClockTraceFixtureInterface, DirectSourceSinksRemainOwnedIndependentOfSynt
 
 TEST_F(ClockTraceFixtureInterface, AmbiguousOwnershipRejectsTheWholeTraceInputDeterministically)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* sink = addInst("sink", sink_master, true);
   connect("shared", {pin(source, "Y"), pin(sink, "CLK")});
@@ -361,14 +353,13 @@ TEST_F(ClockTraceFixtureInterface, AmbiguousOwnershipRejectsTheWholeTraceInputDe
 
 TEST_F(ClockTraceFixtureInterface, ClockGateLatchAndMacroAreTerminalWhileAnUnpinnedStagePassesThePrimaryClock)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
   auto* icg_master
-      = addMaster("ICG_X1", {{"CK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, true}, {"EN"}, {"Q", idb::IdbConnectDirection::kOutput}},
-                  LogicKind::kClockGate);
-  auto* mux_master = addMaster("MUX_X1", {{"A"}, {"B"}, {"Y", idb::IdbConnectDirection::kOutput}});
-  auto* latch_master = addMaster("LATCH_X1", {{"G", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
-  auto* macro_master = addMaster("MACRO", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, true}}, LogicKind::kPlain, true);
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+      = addMaster("ICG_X1", {{"CK", icts::TraceDirection::kInput, Use::kSignal, true}, {"EN"}, {"Q", icts::TraceDirection::kOutput}}, LogicKind::kClockGate);
+  auto* mux_master = addMaster("MUX_X1", {{"A"}, {"B"}, {"Y", icts::TraceDirection::kOutput}});
+  auto* latch_master = addMaster("LATCH_X1", {{"G", icts::TraceDirection::kInput, Use::kClock, true}});
+  auto* macro_master = addMaster("MACRO", {{"CLK", icts::TraceDirection::kInput, Use::kSignal, true}}, LogicKind::kPlain, true);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* icg = addInst("icg", icg_master);
   auto* mux = addInst("mux", mux_master);
@@ -404,9 +395,9 @@ TEST_F(ClockTraceFixtureInterface, ClockGateLatchAndMacroAreTerminalWhileAnUnpin
 
 TEST_F(ClockTraceFixtureInterface, CaseSelectedMuxTracesTheInvertedInputAndDoesNotClaimOrdinaryGates)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kInverter);
-  auto* sink_master = addMaster("DFF_X1", {{"CK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kInverter);
+  auto* sink_master = addMaster("DFF_X1", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* mode_source = addInst("mode_source", source_master);
   auto* inverter = addInst("inv", inverter_master);
@@ -419,22 +410,22 @@ TEST_F(ClockTraceFixtureInterface, CaseSelectedMuxTracesTheInvertedInputAndDoesN
     port->set_func_expr(liberty_convert_expr(liberty_parse_expr(function)));
     port->set_func_expr_str(function);
   };
-  auto* mux_master = addMaster("MUX", {{"A"}, {"B"}, {"S"}, {"Y", idb::IdbConnectDirection::kOutput}});
+  auto* mux_master = addMaster("MUX", {{"A"}, {"B"}, {"S"}, {"Y", icts::TraceDirection::kOutput}});
   set_function("MUX", "(A & !S) | (B & S)");
   auto* mux = addInst("mux", mux_master);
   auto* inverted_sink = addInst("inverted_sink", sink_master, true);
-  EXPECT_TRUE(_design.connectPinToNet(pin(mux, "B"), root));
-  EXPECT_TRUE(_design.connectPinToNet(pin(mux, "S"), mode));
+  connect(root->name, {pin(mux, "B")});
+  connect(mode->name, {pin(mux, "S")});
   connect("inverted", {pin(inverter, "Y"), pin(mux, "A")});
   connect("mux_leaf", {pin(mux, "Y"), pin(inverted_sink, "CK")});
 
   for (const auto& [name, function] : {std::pair{"and", "A & S"}, std::pair{"nand", "!(A & S)"}, std::pair{"xor", "A ^ S"}}) {
-    auto* master = addMaster(name, {{"A"}, {"S"}, {"Y", idb::IdbConnectDirection::kOutput}});
+    auto* master = addMaster(name, {{"A"}, {"S"}, {"Y", icts::TraceDirection::kOutput}});
     set_function(name, function);
     auto* gate = addInst(name, master);
     auto* sink = addInst(std::string(name) + "_sink", sink_master, true);
-    EXPECT_TRUE(_design.connectPinToNet(pin(gate, "A"), root));
-    EXPECT_TRUE(_design.connectPinToNet(pin(gate, "S"), mode));
+    connect(root->name, {pin(gate, "A")});
+    connect(mode->name, {pin(gate, "S")});
     connect(std::string(name) + "_leaf", {pin(gate, "Y"), pin(sink, "CK")});
   }
 
@@ -462,11 +453,9 @@ TEST_F(ClockTraceFixtureInterface, CaseSelectedMuxTracesTheInvertedInputAndDoesN
 
 TEST_F(ClockTraceFixtureInterface, LibertyClockGateArcCrossesMisdeclaredLefOutput)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* gate_master = addMaster("ICG_X1", {{"CK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true},
-                                           {"E"},
-                                           {"ECK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock}});
-  auto* sink_master = addMaster("DFF_X1", {{"CK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* gate_master = addMaster("ICG_X1", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}, {"E"}, {"ECK", icts::TraceDirection::kInput, Use::kClock}});
+  auto* sink_master = addMaster("DFF_X1", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* lib_cell = _lib_cells.at("ICG_X1");
   lib_cell->get_cell_port_or_port_bus("ECK")->set_port_type(idb::LibPort::LibertyPortType::kOutput);
   const auto add_arc = [lib_cell](const char* source, const char* sink, const char* timing_type) -> void {
@@ -507,13 +496,62 @@ TEST_F(ClockTraceFixtureInterface, LibertyClockGateArcCrossesMisdeclaredLefOutpu
   EXPECT_EQ(generated_master_root->target_kind, "clock_gate_ck");
   EXPECT_EQ(findRecord(generated, "clk", "gated", "accepted"), nullptr);
   ASSERT_NE(findRecord(generated, "gclk", "gated", "accepted"), nullptr);
+
+  auto stopped = clockData({primaryClock("clk", "root")});
+  stopped.case_analyses.push_back({.value = icts::SdcCaseValue::kZero, .objects = {{.kind = icts::SdcObjectKind::kPin, .name = "gate:CK"}}});
+  EXPECT_EQ(findRecord(trace(stopped), "clk", "gated", "accepted"), nullptr);
+}
+
+TEST_F(ClockTraceFixtureInterface, RejectsConflictingGeneratedClockOwnersRegardlessOfDeclarationOrder)
+{
+  auto* master = addMaster("FF", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}});
+  auto* sink = addInst("sink", master, true);
+  connect("leaf", {pin(sink, "CK")});
+  auto one = generatedClock("slow", "leaf", "master");
+  auto two = generatedClock("fast", "leaf", "master");
+  for (const auto& data : {clockData({one, two}), clockData({two, one})}) {
+    const auto build = trace(data);
+    EXPECT_EQ(build.status, icts::ClockTraceBuildStatusCode::kAmbiguousOwnership);
+    EXPECT_TRUE(build.output.clock_targets.empty());
+    EXPECT_NE(findRecord(build, "slow", "leaf", "ambiguous"), nullptr);
+    EXPECT_NE(findRecord(build, "fast", "leaf", "ambiguous"), nullptr);
+  }
+}
+
+TEST_F(ClockTraceFixtureInterface, DoesNotClaimPhysicalClockGateWithTwoClockInputs)
+{
+  auto* master = addMaster(
+      "ICG",
+      {{"CK", icts::TraceDirection::kInput, Use::kClock, true}, {"CK2", icts::TraceDirection::kInput, Use::kClock}, {"Q", icts::TraceDirection::kOutput}},
+      LogicKind::kClockGate);
+  auto* gate = addInst("grp/gate", master);
+  auto* lib = _lib_cells.at("ICG");
+  for (auto* source : {"CK", "CK2"}) {
+    auto arc = std::make_unique<idb::LibArc>();
+    arc->set_src_port(source);
+    arc->set_snk_port("Q");
+    arc->set_timing_type("combinational");
+    arc->set_timing_sense("positive_unate");
+    arc->set_owner_cell(lib);
+    lib->addLibertyArc(std::move(arc));
+  }
+  auto* ff = addMaster("FF", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}});
+  auto* sink = addInst("sink", ff, true);
+  connect("root", {pin(gate, "CK")});
+  connect("alt", {pin(gate, "CK2")});
+  connect("leaf", {pin(gate, "Q"), pin(sink, "CK")});
+  const auto build = trace(clockData({primaryClock("clk", "root")}));
+  ASSERT_TRUE(build.ok());
+  ASSERT_EQ(build.output.clock_targets.size(), 1U);
+  EXPECT_TRUE(build.output.clock_targets.front().propagation_steps.empty());
+  EXPECT_EQ(findRecord(build, "clk", "leaf", "accepted"), nullptr);
 }
 
 TEST_F(ClockTraceFixtureInterface, GeneratedClockTargetStopsMasterClockOwnershipBeforeItsBoundary)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kBuffer);
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kBuffer);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* buffer = addInst("gen_driver", buffer_master);
   auto* sink = addInst("sink", sink_master, true);
@@ -536,10 +574,10 @@ TEST_F(ClockTraceFixtureInterface, GeneratedClockTargetStopsMasterClockOwnership
 
 TEST_F(ClockTraceFixtureInterface, AnUnpinnedStageStopsAGeneratedClock)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kBuffer);
-  auto* mux_master = addMaster("MUX_X1", {{"A"}, {"B"}, {"Y", idb::IdbConnectDirection::kOutput}});
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kBuffer);
+  auto* mux_master = addMaster("MUX_X1", {{"A"}, {"B"}, {"Y", icts::TraceDirection::kOutput}});
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* buffer = addInst("gen_driver", buffer_master);
   auto* mux = addInst("mux", mux_master);
@@ -560,9 +598,9 @@ TEST_F(ClockTraceFixtureInterface, AnUnpinnedStageStopsAGeneratedClock)
 
 TEST_F(ClockTraceFixtureInterface, LeafBufferDriversStayPropagationStepsAndTerminalNets)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kBuffer);
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* buffer_master = addMaster("BUF_X1", {{"A"}, {"Y", icts::TraceDirection::kOutput}}, LogicKind::kBuffer);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* source = addInst("source", source_master);
   auto* left = addInst("left_buffer", buffer_master);
   auto* right = addInst("right_buffer", buffer_master);
@@ -594,8 +632,8 @@ TEST_F(ClockTraceFixtureInterface, LeafBufferDriversStayPropagationStepsAndTermi
 
 TEST_F(ClockTraceFixtureInterface, MultipleResolvedSeedsDoNotCreateCompatibilityClockTargets)
 {
-  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
-  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", icts::TraceDirection::kOutput}});
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* left_source = addInst("left_source", source_master);
   auto* right_source = addInst("right_source", source_master);
   auto* left_sink = addInst("left_sink", sink_master, true);
@@ -610,6 +648,28 @@ TEST_F(ClockTraceFixtureInterface, MultipleResolvedSeedsDoNotCreateCompatibility
   EXPECT_NE(findRecord(build, "clk", "left", "accepted"), nullptr);
   EXPECT_NE(findRecord(build, "clk", "right", "accepted"), nullptr);
   EXPECT_TRUE(build.output.clock_targets.empty());
+}
+
+TEST_F(ClockTraceFixtureInterface, ParallelScanPreservesUnownedSinkOrderAcrossGrowth)
+{
+  auto* sink = addMaster("FF", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}});
+  for (std::size_t i = 0; i < 1025; ++i) {
+    auto* ff = addInst("ff_" + std::to_string(i), sink, true);
+    connect("clock_" + std::to_string(i), {pin(ff, "CK")});
+  }
+  const auto data = clockData({primaryClock("clk", "clock_0")});
+  const auto serial = icts::ClockTraceResolver::resolve(data, _design, {}, 0, 1);
+  const auto parallel = icts::ClockTraceResolver::resolve(data, _design, {}, 0, 4);
+  ASSERT_TRUE(serial.ok());
+  ASSERT_TRUE(parallel.ok());
+  const auto& expected = serial.summary.unowned_clock_like_records;
+  const auto& observed = parallel.summary.unowned_clock_like_records;
+  ASSERT_EQ(expected.size(), 1024U);
+  ASSERT_EQ(observed.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(observed[i].net_name, expected[i].net_name);
+    EXPECT_EQ(observed[i].sequential_clock_sinks, 1U);
+  }
 }
 
 }  // namespace

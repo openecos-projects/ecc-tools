@@ -3,7 +3,7 @@ icts_add_test_executable(
   SOURCES
     ${ICTS_TEST}/data_manager/io/ClockIgnoreLoadTest.cc
     ${ICTS_TEST}/data_manager/io/ClockTreeWritebackInstAttributesTest.cc
-    ${ICTS_TEST}/data_manager/io/IdbBulkDisconnectTest.cc
+    ${ICTS_TEST}/data_manager/io/EccdbBulkDisconnectTest.cc
     ${ICTS_TEST}/data_manager/io/WrapperPinSlewLimitTest.cc
     ${ICTS_TEST}/data_manager/io/WrapperClockBufferGeometryTest.cc
     ${ICTS_TEST}/data_manager/io/WrapperPlacementTest.cc

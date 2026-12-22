@@ -16,6 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
+#include <string>
+#include <unordered_set>
+
 #include "DesignData.hpp"
 #include "Die.hpp"
 #include "PhysicalGraph.hpp"
@@ -29,20 +32,25 @@ class DefData : public DesignData
   // getter
   Die& get_die() { return _die; }
   PhysicalGraph& get_physical_graph() { return _physical_graph; }
+  std::unordered_set<std::string>& get_pg_net_name_set() { return _pg_net_name_set; }
   // const getter
   const Die& get_die() const { return _die; }
   const PhysicalGraph& get_physical_graph() const { return _physical_graph; }
+  const std::unordered_set<std::string>& get_pg_net_name_set() const { return _pg_net_name_set; }
   // function
   void reset()
   {
     DesignData::reset();
     _die = Die();
     _physical_graph.reset();
+    _pg_net_name_set.clear();
   }
 
  private:
   Die _die;
   PhysicalGraph _physical_graph;
+  // Decoded supply names for entity comparison, including rails without pins.
+  std::unordered_set<std::string> _pg_net_name_set;
 };
 
 }  // namespace ilvs

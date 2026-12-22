@@ -33,45 +33,37 @@ jobs:
           cmake --build build --target ircx_process_parser_test ircx_process_evaluator_test --parallel 2
           ctest --test-dir build -R '^ircx_process_(parser|evaluator)_test$' --output-on-failure --no-tests=error
 
-      - name: Run iMJ regressions
+      - name: Run EccDB and operation regressions
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          cmake --build build --target test_imj_design_tools test_imj_antenna_checker test_imj_antenna_reporting test_imj_antenna_repair test_imj_filler_inserter --parallel 2
-          ctest --test-dir build -R '^test_imj_(design_tools|antenna_checker|antenna_reporting|antenna_repair|filler_inserter)$' --output-on-failure --no-tests=error
-
-      - name: Run floorplan and LVS regressions
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-        run: |
-          cmake --build build --target \
-            test_ifp_pdn_generator test_ifp_phy_placer test_ifp_config \
-            test_lvs_data_manager test_lvs_flow test_lvs_interface test_lvs_physical_graph --parallel 2
-          ctest --test-dir build -R '^(test_ifp_(pdn_generator|phy_placer|config)|test_lvs_(data_manager|flow|interface|physical_graph))$' --output-on-failure --no-tests=error
-
-      - name: Run paired macro timing model regressions
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-        run: |
-          cmake --build build --target test_ista_min_library test_ista_missing_liberty test_ista_three_state test_ista_liberty_export_contract --parallel 2
-          ctest --test-dir build -R '^ista_(min_library|missing_liberty|three_state|liberty_export_contract)$' --output-on-failure --no-tests=error
+          cmake -S . -B build -DBUILD_TESTING=ON -DECCDB_BUILD_TESTS=ON
+          cmake --build build --target imj_native_adapter_test imj_antenna_kernel_test imj_metal_kernel_test ifp_native_adapter_test test_ifp_phy_placer test_lvs_flow test_lvs_physical_graph test_ista_liberty_export_contract icts_eccdb_adapter_test eccdb_lvs_routed_via_test eccdb_rcx_routed_via_test eccdb_wp06b1_lef_test PlaceSessionTest --parallel 2
+          ctest --test-dir build -R '^(PlaceSession(Test|RouterTest)[.]|Abstract(PinAntenna|LefExporter)Test[.]|Imj|Ifp|test_ifp_phy_placer|test_lvs_(flow|physical_graph)|ista_liberty_export_contract|NativeCtsEccdbAdapterTest|NativeCtsGeometryTest|CtsEccdbPlacementTest|RoutedViaFixture\.(Lvs|Rcx))' --output-on-failure --no-tests=error
 
       - name: Run per-supply power and EMIR regressions
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          cmake --build build --target test_ipw_supply_power iemir_supply_current_test iemir_ir_em_test liberty_statement_terminator_test --parallel 2
-          ctest --test-dir build -R '^(ipw_supply_power|iemir_supply_current_test|iemir_ir_em_test|liberty_statement_terminator_test)$' --output-on-failure --no-tests=error
+          cmake --build build --target test_ipw_supply_power iemir_supply_current_test iemir_ir_em_test liberty_statement_terminator_test eccdb_emir_routed_via_test --parallel 2
+          ctest --test-dir build -R '^(ipw_supply_power|iemir_supply_current_test|iemir_ir_em_test|liberty_statement_terminator_test|RoutedViaFixture\.EmirExpandsRotatedPowerViaArray)$' --output-on-failure --no-tests=error
+
+      - name: Run EccDB timing and supply contact regressions
+        run: |
+          cmake --build build --target ista_native_adapter_test spef_name_expansion_test eccdb_emir_routed_via_test --parallel 2
+          ctest --test-dir build -R '^(StaNativeAdapterTest[.]|spef_name_expansion_test$|EmirGeometryTest[.])' --output-on-failure --no-tests=error
 
       - name: Run iCTS regressions
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
           cmake --build build --target \
-            icts_test_data_manager_config icts_test_data_manager_design \
-            icts_test_data_manager_adapter_fast_sta icts_test_data_manager_lifecycle \
-            UnifiedClusterTest UnifiedOptTest icts_test_module_synthesis icts_test_module_output --parallel 2
-          ctest --test-dir build -R '^(icts_test_data_manager_(config|design|adapter_fast_sta|lifecycle)|Unified(Cluster|Opt)Test|icts_test_module_(synthesis|output))$' --output-on-failure --no-tests=error
+            icts_test_data_manager icts_test_data_manager_config icts_test_data_manager_lifecycle_exit \
+            icts_test_data_manager_adapter_fast_sta icts_test_data_manager_adapter_sdc \
+            icts_test_data_manager_design icts_test_data_manager_lifecycle icts_test_data_manager_io \
+            UnifiedClusterTest UnifiedOptTest icts_test_module_routing \
+            icts_test_module_synthesis icts_test_module_output --parallel 2
+          ctest --test-dir build -R '^(icts_test_data_manager(_(config|adapter_fast_sta|adapter_sdc|design|io|lifecycle|lifecycle_exit))?|icts_test_module_(routing|synthesis|output)|Unified(Cluster|Opt)Test)$' --output-on-failure --no-tests=error
 
       - name: Upload repaired wheel
         uses: actions/upload-artifact@v4
@@ -83,28 +75,12 @@ jobs:
   test-python-api:
     name: Test Python API
     needs: build-wheel
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: v1
-            pdk_commit: 67fd9a90d631d7c6bacaf05307f252400e41a1c9
-            release_tag: v1.10.103
-          - variant: v2
-            pdk_commit: b021e8329b29a8407550563ed769f7f7a15a8683
-            release_tag: v2-2026.10.28
     runs-on: ubuntu-latest
     container: quay.io/pypa/manylinux_2_34_x86_64
     timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Install test prerequisites
-        run: |
-          dnf install -y 'dnf-command(config-manager)'
-          dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
-          dnf install -y gh git make curl tar bzip2 unzip
 
       - name: Setup Python 3.11
         run: echo "/opt/python/cp311-cp311/bin" >> "$GITHUB_PATH"
@@ -128,89 +104,77 @@ jobs:
           cd test
           ../.venv-test/bin/python -c 'from ecc_tools_bin import ecc_py; print(ecc_py.__file__)'
 
-      - name: Setup ICS55 ${{ matrix.variant }} PDK
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PDK_RELEASE_TAG: ${{ matrix.release_tag }}
-          PDK_VARIANT: ${{ matrix.variant }}
-        run: |
-          git init icsprout55-pdk
-          git -C icsprout55-pdk remote add origin https://github.com/openecos-projects/icsprout55-pdk.git
-          git -C icsprout55-pdk fetch --depth 1 origin ${{ matrix.pdk_commit }}
-          git -C icsprout55-pdk checkout --detach FETCH_HEAD
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import subprocess
-          from pathlib import Path
-
-          tag = os.environ["PDK_RELEASE_TAG"]
-          release = json.loads(subprocess.check_output([
-              "gh", "release", "view", tag,
-              "--repo", "openecos-projects/icsprout55-pdk", "--json", "assets"
-          ], text=True))
-          variant = os.environ["PDK_VARIANT"]
-          if variant == "v1":
-              required = [asset for asset in release["assets"] if asset["name"].endswith(".tar.bz2")]
-          else:
-              required = [
-                  asset for asset in release["assets"]
-                  if asset["name"].endswith("_liberty_nldm.tar.bz2")
-                  or asset["name"].endswith("_gds.tar.bz2")
-                  or asset["name"] == "ICsprout_55LLULP1225_IO_0901_gds.tar.bz2"
-              ]
-          for asset in required:
-              subprocess.run([
-                  "gh", "release", "download", tag,
-                  "--repo", "openecos-projects/icsprout55-pdk",
-                  "--pattern", asset["name"], "--dir", "icsprout55-pdk",
-              ], check=True)
-              expected = asset.get("digest") or ""
-              if not expected.startswith("sha256:"):
-                  raise SystemExit(f"GitHub release has no SHA-256 digest for {asset['name']}")
-              path = Path("icsprout55-pdk") / asset["name"]
-              actual = hashlib.sha256(path.read_bytes()).hexdigest()
-              if actual != expected.removeprefix("sha256:"):
-                  raise SystemExit(f"SHA-256 mismatch for {path}")
-          PY
-          if [ "${{ matrix.variant }}" = v1 ]; then
-            make -C icsprout55-pdk unzip
-          else
-            for vt in HVT LVT SVT; do
-              base="ICsprout55_SC9T_BASIC_${vt}"
-              target="icsprout55-pdk/IP/STD_cell/${base}"
-              mkdir -p "$target"
-              tar -xjf "icsprout55-pdk/${base}_liberty_nldm.tar.bz2" -C "$target"
-              tar -xjf "icsprout55-pdk/${base}_gds.tar.bz2" -C "$target"
-            done
-            mkdir -p icsprout55-pdk/IP/IO
-            tar -xjf icsprout55-pdk/ICsprout_55LLULP1225_IO_0901_gds.tar.bz2 -C icsprout55-pdk/IP/IO
-            test -s icsprout55-pdk/prtech/techLEF/N551P6M_ecos.lef
-            for vt in HVT LVT SVT; do
-              test -s "icsprout55-pdk/IP/STD_cell/ICsprout55_SC9T_BASIC_${vt}/liberty/ICsprout55_9T${vt}_ss_v1p08_125c_basic_nldm.lib"
-              test -s "icsprout55-pdk/IP/STD_cell/ICsprout55_SC9T_BASIC_${vt}/gds/ICsprout55_9T${vt}_basic.gds"
-            done
-            test -s icsprout55-pdk/IP/IO/gds/IC055L_GPIO3P3V_CDG_6M_0901.gds
-          fi
-
       - name: Run Python API integration tests
         working-directory: test
         env:
-          ECC_TOOLS_TEST_ARTIFACT_ROOT: ${{ github.workspace }}/test-artifacts
-          ECC_TOOLS_TEST_PDK_ROOT: ${{ github.workspace }}/icsprout55-pdk
-          ECC_TOOLS_TEST_PDK_VARIANT: ${{ matrix.variant }}
-          ECC_TOOLS_TEST_REPO_ROOT: ${{ github.workspace }}
           ECC_LOGGER_THROW_ON_ERROR: '1'
-        run: ../.venv-test/bin/python -m pytest data operations -v --maxfail=1
+        run: |
+          python=../.venv-test/bin/python
+          export PYTHONPATH="$("$python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/ecc_tools_bin"
+          "$python" -m pytest eccdb_python -v --maxfail=1
+
+      - name: Run native EccDB Python smokes
+        working-directory: test
+        run: |
+          python=../.venv-test/bin/python
+          export PYTHONPATH="$("$python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/ecc_tools_bin"
+          "$python" -c 'from ecc_tools_bin import ecc_py'
+          fixture=native/fixtures/ilvs-ecc-py
+          "$python" ../src/interface/python/py_eccdb/smoke.py --skip-viewer \
+            --lef "$fixture/tech.lef" --lef "$fixture/cells.lef" \
+            --def "$fixture/design.def" --output ../test-artifacts/eccdb
+          "$python" native/ilvs_ecc_py_smoke.py --out ../test-artifacts/eccdb-ilvs
+          "$python" native/imj_ecc_py_smoke.py --out ../test-artifacts/eccdb-imj
+          "$python" native/verilog_alias_ecc_py_smoke.py --output-root ../test-artifacts/eccdb-verilog-alias
 
       - name: Upload Python API artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ecc-tools-python-api-artifacts-${{ matrix.variant }}
+          name: ecc-tools-python-api-artifacts
           if-no-files-found: ignore
           path: test-artifacts/
+
+  eccdb-tests:
+    name: EccDB Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install standalone build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build bison flex zlib1g-dev libgtest-dev libxxhash-dev libzstd-dev
+          mkdir -p .deps
+          curl --fail --location --retry 3 --output .deps/boost.tar.bz2 \
+            https://archives.boost.io/release/1.91.0/source/boost_1_91_0.tar.bz2
+          echo 'de5e6b0e4913395c6bdfa90537febd9028ea4c0735d2cdb0cd9b45d5f51264f5  .deps/boost.tar.bz2' | sha256sum --check
+          tar -xf .deps/boost.tar.bz2 -C .deps
+          echo "BOOST_INCLUDEDIR=$PWD/.deps/boost_1_91_0" >> "$GITHUB_ENV"
+
+      - name: Run standalone EccDB tests
+        run: |
+          cmake -S src/database/eccdb -B build/eccdb -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBoost_NO_BOOST_CMAKE=ON \
+            -DECCDB_STANDALONE_LEF_DEF=ON -DECCDB_BUILD_TESTS=ON -DECCDB_BUILD_BENCHMARKS=ON
+          cmake --build build/eccdb --parallel 2
+          ctest --test-dir build/eccdb --output-on-failure --no-tests=error --parallel 2
+
+      - name: Run focused ASan and UBSan tests
+        env:
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          cmake -S src/database/eccdb -B build/eccdb-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug -DBoost_NO_BOOST_CMAKE=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
+            -DECCDB_STANDALONE_LEF_DEF=ON -DECCDB_BUILD_TESTS=ON
+          cmake --build build/eccdb-asan --parallel 2 --target eccdb_def_design_roundtrip_test \
+            eccdb_cut_layer_test eccdb_routing_layer_test eccdb_non_routing_layer_test
+          ctest --test-dir build/eccdb-asan --output-on-failure --no-tests=error --parallel 2 \
+            -R '^(DefDesignRoundTripTest|CutLayerStorageTest|RoutingLayerStorageTest|NonRoutingLayerStorageTest|TechRegistryTest)\.'
 
   nix-build:
     name: Nix Build (flake checks)

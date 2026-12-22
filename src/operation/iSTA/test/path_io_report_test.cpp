@@ -16,6 +16,7 @@
 #include "PathReportWriter.hpp"
 #include "TimingAnalyzer.hpp"
 #include "TimingJsonWriter.hpp"
+#include "json.hpp"
 using namespace ista;
 static void require(bool ok, const char* message)
 {
@@ -117,6 +118,7 @@ static void failedReceiverPath()
   TimingJsonWriter(db, config).write();
   std::ifstream input(directory / "timing_paths.json");
   std::string json((std::istreambuf_iterator<char>(input)), {});
+  input.close();
   require(json.find("\"rc_nonbounding\":true") != std::string::npos && json.find("\"rc_failed\":true") != std::string::npos,
           "reported fallback path lost failure provenance");
   std::filesystem::remove_all(directory);
@@ -208,6 +210,7 @@ static void clockPathJson()
   require(!std::filesystem::exists(directory / "timing_paths.gdisplay.tmp"), "failed timing display left a temporary file");
   std::ifstream input(directory / "timing_paths.json");
   std::string json((std::istreambuf_iterator<char>(input)), {});
+  input.close();
   require(json.find("\"launch_clock_source_pin\":\"clk\"") != std::string::npos && json.find("\"launch_clock_endpoint_pin\":\"ff:CK\"") != std::string::npos
               && json.find("\"capture_clock_source_pin\":\"clk\"") != std::string::npos
               && json.find("\"capture_clock_endpoint_pin\":\"ff:CK\"") != std::string::npos,
@@ -317,6 +320,7 @@ int main()
       PathReportWriter(db, config).write(DelayType::kMax, StartEndType::kNone);
       std::ifstream report(directory / "timing_max.rpt");
       std::string text{std::istreambuf_iterator<char>(report), {}};
+      report.close();
       std::filesystem::remove_all(directory);
       checkLine(text, "input external delay", in, launch + in);
       checkLine(text, "output external delay", -out, capture - out);

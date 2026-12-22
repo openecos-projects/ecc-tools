@@ -2,19 +2,41 @@
 #pragma once
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <map>
-#include <memory>
 #include <string>
+#include <vector>
 
 #include "ClockTreeData.hpp"
 #include "TimingData.hpp"
 
-namespace idm {
-class RawLibertyGeneration;
-}
+namespace idb {
+class LibLibrary;
+}  // namespace idb
+
+namespace spef {
+class SpefReader;
+}  // namespace spef
+
+namespace vcd {
+class VcdReader;
+}  // namespace vcd
 
 namespace ista {
 #define STAI (ista::STAInterface::getInst())
+
+// External design sources borrow timing inputs from the surrounding command
+// layer. The caller owns every pointed-to reader and library.
+struct NativeTimingInputs
+{
+  std::vector<idb::LibLibrary*> liberty_libraries;
+  spef::SpefReader* spef_reader = nullptr;
+  vcd::VcdReader* vcd_reader = nullptr;
+  std::string sdc_path;
+  std::string spef_path;
+  std::string hierarchy_verilog;
+  bool defer_internal_network = false;
+};
 
 // Cross-tool entry to the shared STA session. Calls must be serialized with
 // design/database mutation; this interface does not provide independent sessions.
@@ -24,12 +46,13 @@ class STAInterface
   static STAInterface& getInst();
   static void destroyInst();
 
-  // Uses the design already loaded in iDB. runSTA() makes timing export ready.
+  // Loads the bound design source. runSTA() makes timing export ready.
   bool initSTA(std::map<std::string, std::any> config_map);
+  // After initialization, the caller may release the borrowed parsers and libraries.
+  void releaseTransientInputs() noexcept;
   // Load only the native Network, shared Liberty and SDC; do not import SPEF or
   // run timing. Exceptions become owned diagnostics. Caller owns session cleanup.
-  bool tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network = false,
-                          std::shared_ptr<const idm::RawLibertyGeneration> liberty = {});
+  bool tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network = false);
   // Build structural timing state without numeric clock/data propagation.
   void prepareTimingModel();
   void runSTA();
@@ -37,6 +60,17 @@ class STAInterface
   // Export the effective constraints after initSTA(); timing need not be run.
   void writeSdc(const std::string& file_path);
   void destroySTA();
+  // Release a failed or partly initialized session without emitting output.
+  void abortSTA() noexcept;
+
+  // The current
+  // inputs are supplied at invocation so callers may update them between runs.
+  void setDatabaseWrapper(std::function<void(const NativeTimingInputs&)> database_wrapper);
+  void setTimingInputs(NativeTimingInputs inputs);
+  // Populate iSTA's owned domains from the selected source. This is public for
+  // focused source-adapter tests; normal callers should use initSTA().
+  void wrapDatabase();
+
   bool isInitialized() const { return _initialized; }
   bool isModelReady() const { return _model_ready; }
   bool isTimingReady() const;
@@ -60,8 +94,12 @@ class STAInterface
     kConstraints,
     kPortConstraints
   };
-  bool initialize(std::map<std::string, std::any> config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> liberty = {});
-  void readDesign(std::map<std::string, std::any>& config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> liberty = {});
+  bool initialize(std::map<std::string, std::any> config_map, InputScope scope);
+  void readDesign(std::map<std::string, std::any>& config_map, InputScope scope);
+  void wrapDatabase(InputScope scope, std::string hierarchy_verilog = {});
+
+  std::function<void(const NativeTimingInputs&)> _database_wrapper;
+  NativeTimingInputs _native_timing_inputs;
 
   bool _initialized = false;
   bool _model_ready = false;

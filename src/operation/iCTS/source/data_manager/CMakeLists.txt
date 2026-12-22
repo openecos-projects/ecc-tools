@@ -46,7 +46,6 @@ target_link_libraries(
   icts_source_toolkit_logger
   icts_source_toolkit_monitor
   icts_source_toolkit_utility
-  idm
 )
 
 if(DEBUG_ICTS_SOURCE_DATA_MANAGER)

@@ -87,6 +87,7 @@ class DataManager final
   };
 
  public:
+  auto setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void;
   explicit DataManager(ConstructionKey);
 
   static void initInst();
@@ -146,6 +147,7 @@ class DataManager final
   auto operator=(DataManager&& other) -> DataManager& = delete;
 
  private:
+  std::shared_ptr<CtsDesignSource> _design_source;
   friend struct std::default_delete<DataManager>;
   friend struct DataManagerTestAccess;
 

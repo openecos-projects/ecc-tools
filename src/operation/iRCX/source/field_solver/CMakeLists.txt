@@ -2,8 +2,7 @@ find_package(Eigen3 REQUIRED NO_MODULE)
 
 set(IRCX_FIELD_SOLVER_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
-# Lightweight process-to-field-stack adapter (no idm dependency), shared by
-# cap_extractor, interface, and pattern_lib_builder.
+# Process-to-field-stack adapter shared by cap_extractor, interface, and pattern_lib_builder.
 add_library(ircx_field_stack
     ${IRCX_FIELD_SOLVER_DIR}/process/FieldStackAdapter.cpp
 )

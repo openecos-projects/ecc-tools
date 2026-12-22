@@ -12,6 +12,7 @@ add_library(irt_utility
 
 target_link_libraries(irt_utility
     PUBLIC
+    fort
     irt_data_manager
 )
 

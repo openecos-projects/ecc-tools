@@ -52,29 +52,19 @@
 #include "FastSTAParasitics.hh"
 #include "FastSTAPower.hh"
 #include "FastSTATiming.hh"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayerShape.h"
-#include "IdbLayout.h"
-#include "IdbObs.h"
-#include "IdbPins.h"
 #include "Point.hh"
 #include "builder/FastSTABuilder.hh"
 #include "clock_tree/FastSTAClockTree.hh"
 #include "data_manager/DataManager.hh"
+#include "data_manager/PhysicalFixture.hh"
 #include "data_manager/config/Config.hh"
 #include "design/Clock.hh"
 #include "design/ClockLayout.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
 #include "fixture/FastSTATestModel.hh"
 #include "gtest/gtest.h"
-#include "idm.h"
 #include "io/Wrapper.hh"
 #include "liberty_model/FastSTACondition.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
@@ -179,25 +169,14 @@ auto UpperLayerTechnology() -> icts::ClockWireTechnology
 
 TEST(FastSTATest, ExpandedMacroCrossingUsesUpperTracksViaStacksAndLayerRc)
 {
-  idb::IdbLayout layout;
-  idb::IdbCellMaster master;
-  idb::IdbDesign design(&layout);
-  auto* lower = layout.get_layers()->set_layer("lower", "ROUTING");
-  ASSERT_NE(lower, nullptr);
-  master.set_type(idb::CellMasterType::kBlock);
-  master.set_width(200);
-  master.set_height(600);
-  auto* obstruction = master.add_obs()->add_obs_layer()->get_shape();
-  obstruction->set_layer(lower);
-  obstruction->add_rect(0, 0, 200, 600);
-  auto* macro = design.get_instance_list()->add_instance("macro");
-  macro->set_cell_master(&master);
-  macro->set_orient(idb::IdbOrient::kN_R0, false);
-  macro->set_status_placed();
-  macro->set_coodinate(-100, 200);
+  icts::test::PhysicalFixture database(100);
+  const auto lower = database.layer("lower");
+  ASSERT_TRUE(lower);
+  const auto master = database.master("macro", 200, 600, eccdb::LibraryCellMasterType::kBlock);
+  database.obs(master, lower, {{0, 0, 200, 600}});
+  ASSERT_TRUE(database.place("macro", master, -100, 200));
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(database.source());
   icts::FastStaContext context;
   context.wrapper = &wrapper;
   context.dbu_per_um = 100;
@@ -205,19 +184,11 @@ TEST(FastSTATest, ExpandedMacroCrossingUsesUpperTracksViaStacksAndLayerRc)
   context.clock_wire_technology = std::make_shared<icts::ClockWireTechnology>(UpperLayerTechnology());
   icts::FastStaNet net;
   net.setName("clock");
+  const auto clock = database.nets().createNet({.name = std::string(net.name()), .use = eccdb::DesignSignalUse::kClock});
   net.driver_node_id = 0;
   for (int y : {0, 1000}) {
     const auto* name = y == 0 ? "source" : "sink";
-    auto* pin = design.get_io_pin_list()->add_pin_list(name);
-    pin->set_as_io();
-    pin->set_net_name(net.name());
-    pin->set_location(0, y);
-    pin->set_orient();
-    pin->set_average_coordinate(0, y);
-    auto shape = std::make_unique<idb::IdbLayerShape>(idb::IdbLayerShapeType::kRect);
-    shape->set_layer(lower);
-    shape->add_rect(-5, y - 5, 5, y + 5);
-    pin->get_port_box_list().push_back(shape.release());
+    ASSERT_TRUE(database.io(name, clock, {0, y}, lower, 5, y == 0 ? eccdb::DesignBlockTermDirection::kInput : eccdb::DesignBlockTermDirection::kOutput));
     const auto id = context.nodes.size();
     icts::FastStaNode node;
     node.setName(name);
@@ -371,41 +342,23 @@ TEST(FastSTATest, MacroCrossingAndEscapeRespectUpperLayerEligibility)
 
 TEST(FastSTATest, MacroPinEscapesOnLowerMetalBeforeCrossingObstructions)
 {
-  idb::IdbLayout layout;
-  idb::IdbDesign design(&layout);
+  icts::test::PhysicalFixture database(100);
   auto technology = UpperLayerTechnology();
   technology.vertical_layer = 2U;
   technology.layers[0].tracks = {{true, 0, 10, 1}};
   technology.layers[2].tracks = {{true, 0, 10, {}}};
-  auto* lower = layout.get_layers()->set_layer(technology.layers[0].name, "ROUTING");
-  auto* horizontal = layout.get_layers()->set_layer(technology.layers[1].name, "ROUTING");
-  auto* vertical = layout.get_layers()->set_layer(technology.layers[2].name, "ROUTING");
-  ASSERT_NE(lower, nullptr);
-  ASSERT_NE(horizontal, nullptr);
-  ASSERT_NE(vertical, nullptr);
-
-  auto* master = layout.get_cell_master_list()->set_cell_master("memory");
-  ASSERT_NE(master, nullptr);
-  master->set_type(idb::CellMasterType::kBlock);
-  master->set_width(200);
-  master->set_height(200);
-  auto* term = master->add_term("CK");
-  ASSERT_NE(term, nullptr);
-  term->set_average_position(100, 100);
-  auto* pin_shape = term->add_port()->add_layer_shape();
-  pin_shape->set_layer(lower);
-  pin_shape->add_rect(95, 95, 105, 105);
-  for (auto* layer : {horizontal, vertical}) {
-    auto* shape = master->add_obs()->add_obs_layer()->get_shape();
-    shape->set_layer(layer);
-    shape->add_rect(0, 0, 200, 200);
+  const auto lower = database.layer(technology.layers[0].name);
+  const auto horizontal = database.layer(technology.layers[1].name);
+  const auto vertical = database.layer(technology.layers[2].name);
+  ASSERT_TRUE(lower && horizontal && vertical);
+  const auto master = database.master("memory", 200, 200, eccdb::LibraryCellMasterType::kBlock);
+  ASSERT_TRUE(master);
+  ASSERT_TRUE(database.pin(master, "CK", eccdb::LibraryMasterTermDirection::kInput, lower, {95, 95, 105, 105}));
+  for (auto layer : {horizontal, vertical}) {
+    database.obs(master, layer, {{0, 0, 200, 200}});
   }
-  auto* macro = design.get_instance_list()->add_instance("receiver");
-  ASSERT_NE(macro, nullptr);
-  macro->set_cell_master(master);
-  macro->set_orient(idb::IdbOrient::kN_R0, false);
-  macro->set_status_placed();
-  macro->set_coodinate(-100, -100);
+  const auto receiver = database.place("receiver", master, -100, -100);
+  ASSERT_TRUE(receiver);
 
   const auto fixed
       = icts::ClockWirePhysicalIndex::create({{"", "", {1, {-100, -100, 100, 100}}, "receiver"}, {"", "", {2, {-100, -100, 100, 100}}, "receiver"}});
@@ -419,21 +372,10 @@ TEST(FastSTATest, MacroPinEscapesOnLowerMetalBeforeCrossingObstructions)
   ASSERT_FALSE(assigned) << assigned.value_or("");
   EXPECT_TRUE(std::ranges::any_of(wires, [](const auto& wire) -> bool { return wire.fixed_layer && wire.layer == 0U; }));
 
-  auto* source = design.get_io_pin_list()->add_pin_list("source");
-  ASSERT_NE(source, nullptr);
-  source->set_as_io();
-  source->set_net_name("clock");
-  source->set_location(250, 100);
-  source->set_orient();
-  source->set_average_coordinate(250, 100);
-  auto source_shape = std::make_unique<idb::IdbLayerShape>(idb::IdbLayerShapeType::kRect);
-  source_shape->set_layer(vertical);
-  source_shape->add_rect(240, 90, 260, 110);
-  source->get_port_box_list().push_back(source_shape.release());
-
+  const auto clock = database.nets().createNet({.name = "clock", .use = eccdb::DesignSignalUse::kClock});
+  ASSERT_TRUE(database.io("source", clock, {250, 100}, vertical, 10));
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(database.source());
   icts::FastStaContext context;
   context.wrapper = &wrapper;
   context.dbu_per_um = technology.dbu_per_um;
@@ -1693,18 +1635,12 @@ TEST(FastSTATest, OwnedReconvergentCombinationalInputIsNotReportedAsClockSink)
   const auto test_dir = std::filesystem::path(__FILE__).parent_path();
   const auto lib_path = (test_dir.parent_path().parent_path() / "io/ClockSourceNormalization.lib").string();
   const std::vector<std::string> libraries{lib_path};
-  dmInst->get_config().set_lib_paths(libraries);
-  ASSERT_TRUE(dmInst->readLib(libraries));
-
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(1000);
-  for (const auto* name : {"CTS_REPEATER", "MUX2_X1", "DFF_X1"}) {
-    auto* master = layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(1000U);
-    master->set_height(1000U);
-  }
+  icts::test::EccdbFixture database;
+  ASSERT_TRUE(database.loadLiberty(libraries));
+  database.setDbUnit(1000);
+  database.addUnitCells({"CTS_REPEATER", "MUX2_X1", "DFF_X1"});
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(database.source());
 
   icts::Inst buf("u_buf", "CTS_REPEATER", icts::InstType::kBuffer, {1000, 0});
   icts::Inst mux("u_mux", "MUX2_X1", icts::InstType::kMux, {2000, 0});
@@ -1883,18 +1819,12 @@ TEST(FastSTATest, ClockProposalContextProjectsResidentReconvergentBridgeAndExclu
   const auto test_dir = std::filesystem::path(__FILE__).parent_path();
   const auto lib_path = (test_dir.parent_path().parent_path() / "io/ClockSourceNormalization.lib").string();
   const std::vector<std::string> libraries{lib_path};
-  dmInst->get_config().set_lib_paths(libraries);
-  ASSERT_TRUE(dmInst->readLib(libraries));
-
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(1000);
-  for (const auto* name : {"CTS_REPEATER", "MUX2_X1", "DFF_X1"}) {
-    auto* master = layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(1000U);
-    master->set_height(1000U);
-  }
+  icts::test::EccdbFixture database;
+  ASSERT_TRUE(database.loadLiberty(libraries));
+  database.setDbUnit(1000);
+  database.addUnitCells({"CTS_REPEATER", "MUX2_X1", "DFF_X1"});
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(database.source());
 
   icts::Design design;
   auto* buf = design.makeInst("u_buf");
@@ -2221,9 +2151,10 @@ TEST(FastSTATest, ClockProposalContextProjectsResidentReconvergentBridgeAndExclu
 TEST(FastSTATest, CompleteAndSharedClockGraphsUseCaseResolvedCellPolarity)
 {
   const auto liberty = (std::filesystem::path(__FILE__).parent_path() / "FastSTAReceiver.lib").string();
-  dmInst->get_config().set_lib_paths({liberty});
-  ASSERT_TRUE(dmInst->readLib({liberty}));
+  icts::test::EccdbFixture database;
+  ASSERT_TRUE(database.loadLiberty({liberty}));
   icts::Wrapper wrapper;
+  wrapper.init(database.source());
   icts::Design design;
   auto* cell = design.makeInst("u_pol");
   cell->set_cell_master("CLOCK_POLARITY");
@@ -2680,90 +2611,41 @@ TEST(FastSTATest, ClockProposalBatchMatchesIndividualProposalContextsAcrossMulti
                         / ("icts_fast_sta_batch_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".lib");
   std::ofstream(lib_path) << lib;
   const std::vector<std::string> libraries{lib_path.string()};
-  dmInst->get_config().set_lib_paths(libraries);
-  const bool loaded = dmInst->readLib(libraries);
+  icts::test::PhysicalFixture database(1000);
+  const bool loaded = database.loadLiberty(libraries);
   std::filesystem::remove(lib_path);
   ASSERT_TRUE(loaded);
-
-  idb::IdbLayout idb_layout;
-  idb::IdbDesign idb_design(&idb_layout);
-  idb_layout.get_units()->set_microns_dbu(1000);
-  std::array<idb::IdbLayerRouting*, 2U> layers{};
-  for (std::size_t i = 0U; i < layers.size(); ++i) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(idb_layout.get_layers()->set_layer(i == 0U ? "M1" : "M2", "ROUTING"));
-    ASSERT_NE(layer, nullptr);
-    layer->set_direction(i == 0U ? idb::IdbLayerDirection::kHorizontal : idb::IdbLayerDirection::kVertical);
-    layer->set_width(200);
-    layer->set_pitch({idb::IdbLayerOrientType::kBothXY, 500, 500});
-    layer->set_offset({idb::IdbLayerOrientType::kBothXY, 0, 0});
-    layer->set_resistance(0.1);
-    layer->set_capacitance(0.0001);
-    layer->set_edge_capacitance(0.00004);
-    auto spacing = std::make_unique<idb::IdbLayerSpacing>();
-    spacing->set_spacing_type(idb::IdbLayerSpacingType::kSpacingDefault);
-    spacing->set_min_spacing(200);
-    layer->get_spacing_list()->add_spacing(spacing.release());
-    idb_layout.get_layers()->add_routing_layer(layer);
-    layers.at(i) = layer;
+  const auto layer = [&](const char* name, eccdb::TechRoutingDirection direction) {
+    return database.layer(
+        name, {.direction = direction, .width = 200, .pitch_x = 500, .pitch_y = 500, .resistance = 0.1, .capacitance = 0.0001, .edge_capacitance = 0.00004},
+        200);
+  };
+  const auto lower = layer("M1", eccdb::TechRoutingDirection::kHorizontal);
+  const auto cut = database.technology().createCutLayer({.name = "V1"});
+  const auto upper = layer("M2", eccdb::TechRoutingDirection::kVertical);
+  ASSERT_TRUE(lower && upper);
+  database.via("M1_M2_via", lower, cut, upper, {-100, -100, 100, 100}, {-100, -100, 100, 100}, 1.0, false);
+  const auto repeater_master = database.master("CTS_REPEATER", 1000, 1000);
+  const auto inverter_master = database.master("CTS_INVERTER", 1000, 1000);
+  using Direction = eccdb::LibraryMasterTermDirection;
+  for (const auto master : {repeater_master, inverter_master}) {
+    ASSERT_TRUE(master);
+    ASSERT_TRUE(database.pin(master, "A", Direction::kInput, lower, {0, 0, 1000, 1000}));
+    ASSERT_TRUE(database.pin(master, "Y", Direction::kOutput, lower, {0, 0, 1000, 1000}));
   }
-  auto* via = idb_layout.get_via_list()->add_via("M1_M2_via")->get_instance();
-  via->set_resistance(1.0);
-  via->get_bottom_layer_shape()->set_layer(layers.at(0U));
-  via->get_top_layer_shape()->set_layer(layers.at(1U));
-  via->get_bottom_layer_shape()->add_rect(-100, -100, 100, 100);
-  via->get_top_layer_shape()->add_rect(-100, -100, 100, 100);
-  auto* repeater_master = idb_layout.get_cell_master_list()->set_cell_master("CTS_REPEATER");
-  auto* inverter_master = idb_layout.get_cell_master_list()->set_cell_master("CTS_INVERTER");
-  for (auto* master : {repeater_master, inverter_master}) {
-    ASSERT_NE(master, nullptr);
-    master->set_type(idb::CellMasterType::kCore);
-    master->set_width(1000U);
-    master->set_height(1000U);
-    for (const auto& [term_name, dir] : {std::pair{"A", idb::IdbConnectDirection::kInput}, std::pair{"Y", idb::IdbConnectDirection::kOutput}}) {
-      auto* term = master->add_term(term_name);
-      ASSERT_NE(term, nullptr);
-      term->set_direction(dir);
-      auto* shape = term->add_port()->add_layer_shape();
-      shape->set_layer(layers.at(0U));
-      shape->add_rect(0, 0, 1000, 1000);
-    }
-  }
-  auto* ff_master = idb_layout.get_cell_master_list()->set_cell_master("DFF_X1");
-  ASSERT_NE(ff_master, nullptr);
-  ff_master->set_type(idb::CellMasterType::kCore);
-  ff_master->set_width(1000U);
-  ff_master->set_height(1000U);
-  {
-    auto* term = ff_master->add_term("CLK");
-    ASSERT_NE(term, nullptr);
-    term->set_direction(idb::IdbConnectDirection::kInput);
-    auto* shape = term->add_port()->add_layer_shape();
-    shape->set_layer(layers.at(0U));
-    shape->add_rect(0, 0, 1000, 1000);
-  }
-  for (const auto& [inst_name, master_ptr, x, y] : {std::tuple{"u_buf0", repeater_master, 1000, 0}, std::tuple{"u_reg0", ff_master, 3000, 0},
-                                                    std::tuple{"u_buf1", inverter_master, 1000, 5000}, std::tuple{"u_reg1", ff_master, 4000, 5000}}) {
-    auto* idb_inst = idb_design.get_instance_list()->add_instance(inst_name);
-    ASSERT_NE(idb_inst, nullptr);
-    idb_inst->set_cell_master(master_ptr);
-    ASSERT_TRUE(idb_design.placeInstance(inst_name, x, y, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kPlaced));
-  }
+  const auto ff_master = database.master("DFF_X1", 1000, 1000);
+  ASSERT_TRUE(ff_master);
+  ASSERT_TRUE(database.pin(ff_master, "CLK", Direction::kInput, lower, {0, 0, 1000, 1000}));
+  ASSERT_TRUE(database.place("u_buf0", repeater_master, 1000, 0));
+  ASSERT_TRUE(database.place("u_reg0", ff_master, 3000, 0));
+  ASSERT_TRUE(database.place("u_buf1", inverter_master, 1000, 5000));
+  ASSERT_TRUE(database.place("u_reg1", ff_master, 4000, 5000));
   for (const auto& [io_name, x, y] : {std::tuple{"clk0", 0, 0}, std::tuple{"clk1", 0, 5000}}) {
-    auto* io_pin = idb_design.get_io_pin_list()->add_pin_list(io_name);
-    ASSERT_NE(io_pin, nullptr);
-    io_pin->set_as_io();
-    io_pin->set_net_name(io_name);
-    io_pin->set_location(x, y);
-    io_pin->set_orient();
-    io_pin->set_average_coordinate(x, y);
-    auto shape = std::make_unique<idb::IdbLayerShape>(idb::IdbLayerShapeType::kRect);
-    shape->set_layer(layers.at(0U));
-    shape->add_rect(x - 200, y - 200, x + 200, y + 200);
-    io_pin->get_port_box_list().push_back(shape.release());
+    const auto net = database.nets().createNet({.name = io_name, .use = eccdb::DesignSignalUse::kClock});
+    ASSERT_TRUE(database.io(io_name, net, {x, y}, lower, 200));
   }
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&idb_layout);
-  wrapper.set_idb_design(&idb_design);
+  wrapper.init(database.source());
 
   icts::Design design;
   auto* buf0 = design.makeInst("u_buf0");
@@ -3487,18 +3369,12 @@ void verifyPreboundMuxCaseSelection(bool select_a2)
   const auto test_dir = std::filesystem::path(__FILE__).parent_path();
   const auto lib_path = (test_dir.parent_path().parent_path() / "io/ClockSourceNormalization.lib").string();
   const std::vector<std::string> libraries{lib_path};
-  dmInst->get_config().set_lib_paths(libraries);
-  ASSERT_TRUE(dmInst->readLib(libraries));
-
-  idb::IdbLayout idb_layout;
-  idb_layout.get_units()->set_microns_dbu(1000);
-  for (const auto* name : {"MUX2_X1", "DFF_X1"}) {
-    auto* master = idb_layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(1000U);
-    master->set_height(1000U);
-  }
+  icts::test::EccdbFixture database;
+  ASSERT_TRUE(database.loadLiberty(libraries));
+  database.setDbUnit(1000);
+  database.addUnitCells({"MUX2_X1", "DFF_X1"});
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&idb_layout);
+  wrapper.init(database.source());
 
   icts::Design design;
   auto* mux = design.makeInst("u_mux");

@@ -47,13 +47,11 @@
 #include "QOR.hh"
 #include "Wrapper.hh"
 #include "adapter/sdc/clock_trace/ClockTrace.hh"
-#include "adapter/sdc/reader/IstaConstraintReader.hh"
 #include "design/Clock.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
-#include "idm.h"
+#include "io/CtsDesignSource.hh"
 #include "toolkit/utility/Utility.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 
@@ -385,13 +383,11 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error()));
   }
 
-  auto* idb_builder = dmInst->get_idb_builder();
-  if (idb_builder == nullptr) {
+  if (!_design_source || !_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
     _state = CTSRunState::kFailed;
-    CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-    return with_config_warnings(failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable."));
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready"));
   }
-  _wrapper.init(idb_builder);
+  _wrapper.init(_design_source);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
 
   auto status = readClockData();
@@ -413,15 +409,18 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
   return with_config_warnings(std::move(status));
 }
 
+auto DataManager::setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void
+{
+  _design_source = std::move(source);
+}
+
 auto DataManager::readClockData() -> DataManagerStatus
 {
   SdcClockData sdc_clock_data;
-  const auto sdc_path = dmInst->get_config().get_sdc_path();
-  if (!sdc_path.empty()) {
-    const auto liberty = _wrapper.prepareClockLiberty(_config);
+  {
     (void) Utility::releaseMemory();
     Monitor sdc_monitor;
-    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir(), liberty);
+    sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
     (void) Utility::releaseMemory();
     CTSLOG.info(Loc::current(), "CTS SDC read: wall_s=", sdc_monitor.getElapsedSeconds(), ", cpu_s=", sdc_monitor.getCPUSeconds());
     if (!sdc_clock_data.ok()) {
@@ -548,7 +547,7 @@ auto DataManager::readClockData() -> DataManagerStatus
     return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_materialization_failed");
   }
   _design->applyEditConstraints(sdc_clock_data);
-  if (!sdc_path.empty()) {
+  {
     CTSLOG.info(Loc::current(), "CTS SDC edit constraints: resolved=", sdc_clock_data.edit_constraints_resolved,
                 ", dont_touch_insts=", sdc_clock_data.dont_touch_insts.size(), ", size_only_insts=", sdc_clock_data.size_only_insts.size(),
                 ", dont_touch_nets=", sdc_clock_data.dont_touch_nets.size(), ", constrained_nets=", sdc_clock_data.constrained_nets.size());

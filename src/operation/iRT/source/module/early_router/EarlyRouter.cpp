@@ -95,7 +95,7 @@ void EarlyRouter::destroyInst()
 
 // function
 
-void EarlyRouter::route(std::map<std::string, std::any> config_map)
+EarlyRouteCongestionGrid EarlyRouter::route(std::map<std::string, std::any> config_map)
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
@@ -172,6 +172,66 @@ void EarlyRouter::route(std::map<std::string, std::any> config_map)
   }
   uploadERModel(er_model);
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  EarlyRouteCongestionGrid grid;
+  if (er_model.get_er_com_param().get_stage() < ERStage::kEgr2D) {
+    return grid;
+  }
+  const auto& gcells = RTDM.getDatabase().get_gcell_map();
+  const auto& horizontal = er_model.get_planar_h_edge_map();
+  const auto& vertical = er_model.get_planar_v_edge_map();
+  grid.gcell_x = gcells.get_x_size();
+  grid.gcell_y = gcells.get_y_size();
+  for (int32_t x = 0; x < grid.gcell_x; ++x) {
+    grid.x_boundaries.push_back(gcells[x][0].get_ll_x());
+  }
+  grid.x_boundaries.push_back(gcells[grid.gcell_x - 1][0].get_ur_x());
+  for (int32_t y = 0; y < grid.gcell_y; ++y) {
+    grid.y_boundaries.push_back(gcells[0][y].get_ll_y());
+  }
+  grid.y_boundaries.push_back(gcells[0][grid.gcell_y - 1].get_ur_y());
+  const auto& die = RTDM.getDatabase().get_die();
+  grid.die_bounds = {die.get_real_ll_x(), die.get_real_ll_y(), die.get_real_ur_x(), die.get_real_ur_y()};
+  const EREdge boundary;
+  const auto cells = static_cast<size_t>(grid.gcell_x) * grid.gcell_y;
+  grid.supply.reserve(cells);
+  grid.demand.reserve(cells);
+  grid.overflow.reserve(cells);
+  for (int32_t y = 0; y < grid.gcell_y; ++y) {
+    for (int32_t x = 0; x < grid.gcell_x; ++x) {
+      const EREdge& h = horizontal.isInside(x, y) ? horizontal[x][y] : boundary;
+      const EREdge& v = vertical.isInside(x, y) ? vertical[x][y] : boundary;
+      grid.supply.push_back(h.get_supply() + v.get_supply());
+      grid.demand.push_back(h.get_demand() + v.get_demand());
+      grid.overflow.push_back(h.get_overflow() + v.get_overflow());
+    }
+  }
+  if (const auto option = config_map.find("-collect_egr_metrics");
+      er_model.get_er_com_param().get_stage() >= ERStage::kEgr3D && option != config_map.end()
+      && std::any_cast<bool>(option->second)) {
+    grid.reported_horizontal_overflow.resize(cells);
+    grid.reported_vertical_overflow.resize(cells);
+    for (auto& layer : RTDM.getDatabase().get_routing_layer_list()) {
+      const auto index = layer.get_layer_idx();
+      const auto& edges = layer.isPreferH() ? er_model.get_layer_h_edge_map()[index] : er_model.get_layer_v_edge_map()[index];
+      auto& overflow = layer.isPreferH() ? grid.reported_horizontal_overflow : grid.reported_vertical_overflow;
+      for (int32_t y = 0; y < edges.get_y_size(); ++y) {
+        for (int32_t x = 0; x < edges.get_x_size(); ++x) {
+          overflow[static_cast<std::size_t>(y) * grid.gcell_x + x] += getReportedOverflow(edges, x, y);
+        }
+      }
+    }
+    for (auto& entry : RTDM.getDatabase().get_net_global_result_map()) {
+      for (auto& segment : entry.second) {
+        const auto& first = segment.get_first();
+        const auto& second = segment.get_second();
+        if (first.get_layer_idx() == second.get_layer_idx()) {
+          grid.wire_length_dbu += RTUTIL.getManhattanDistance(gcells[first.get_x()][first.get_y()].getMidPoint(),
+                                                            gcells[second.get_x()][second.get_y()].getMidPoint());
+        }
+      }
+    }
+  }
+  return grid;
 }
 
 // private
@@ -1762,11 +1822,11 @@ void EarlyRouter::updateERCandidate(ERModel& er_model, ERCandidate& er_candidate
       if (!edge_map.isInside(edge_x, edge_y)) {
         RTLOG.error(Loc::current(), "The planar routing edge is outside the map!");
       }
-      EREdge* edge = &edge_map[edge_x][edge_y];
-      if (candidate_edge_set.insert(edge).second) {
-        total_overflow_cost += getEdgeCost(*edge, curr_net_idx, overflow_unit, is_path_blocked);
-      }
+      candidate_edge_set.insert(&edge_map[edge_x][edge_y]);
     }
+  }
+  for (EREdge* edge : candidate_edge_set) {
+    total_overflow_cost += getEdgeCost(*edge, curr_net_idx, overflow_unit, is_path_blocked);
   }
   er_candidate.set_total_wire_length(total_wire_length);
   er_candidate.set_is_path_blocked(is_path_blocked);

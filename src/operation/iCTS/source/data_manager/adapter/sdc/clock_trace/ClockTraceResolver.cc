@@ -35,23 +35,20 @@
 #include <vector>
 
 #include "ClockTrace.hh"
-#include "IdbDesign.h"
-#include "IdbNet.h"
-#include "Logger.hh"
 #include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
 
 namespace icts {
 namespace {
 
-auto resolveSingleSeedNet(idb::IdbDesign* idb_design, const SdcClockDecl& clock) -> idb::IdbNet*
+auto resolveSingleSeedNet(const ClockTraceNetlist& design, const SdcClockDecl& clock) -> const TraceNet*
 {
-  std::vector<idb::IdbNet*> seed_nets;
+  std::vector<const TraceNet*> seed_nets;
   for (const auto& target : clock.targets) {
-    auto resolved_nets = clock_trace::ResolveRefNets(idb_design, target);
+    auto resolved_nets = clock_trace::ResolveRefNets(design, target);
     seed_nets.insert(seed_nets.end(), resolved_nets.begin(), resolved_nets.end());
   }
-  std::ranges::sort(seed_nets);
+  std::ranges::sort(seed_nets, {}, &TraceNet::name);
   const auto unique_seed_nets = std::ranges::unique(seed_nets);
   seed_nets.erase(unique_seed_nets.begin(), unique_seed_nets.end());
   return seed_nets.size() == 1U ? seed_nets.front() : nullptr;
@@ -90,7 +87,7 @@ auto makeDirectClockTarget(const std::string& clock_name, const std::string& sou
 
 }  // namespace
 
-auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign* idb_design, const SdcLibertyCellLookup& liberty_cell_lookup,
+auto ClockTraceResolver::resolve(const SdcClockData& clock_data, const ClockTraceNetlist& design, const SdcLibertyCellLookup& liberty_cell_lookup,
                                  std::size_t max_fanout, std::size_t workers) -> ClockTraceBuild
 {
   // Fanout is a synthesis-legality constraint, not SDC ownership evidence.
@@ -98,14 +95,9 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
   // from trace classification.
   static_cast<void>(max_fanout);
   ClockTraceBuild build;
-  if (idb_design == nullptr || idb_design->get_net_list() == nullptr) {
-    CTSLOG.warn(Loc::current(), "ClockTraceResolver: iDB design or net list is null.");
-    return build;
-  }
-
-  const auto case_constraints = clock_trace::BuildCaseConstraintSet(idb_design, clock_data);
-  const auto generated_boundary_owner_by_net = clock_trace::BuildGeneratedBoundaryOwners(idb_design, clock_data);
-  const auto clock_view_by_name = clock_trace::BuildClockDeclViews(idb_design, clock_data);
+  const auto case_constraints = clock_trace::BuildCaseConstraintSet(design, clock_data);
+  const auto generated_boundary_owner_by_net = clock_trace::BuildGeneratedBoundaryOwners(design, clock_data);
+  const auto clock_view_by_name = clock_trace::BuildClockDeclViews(design, clock_data);
   std::unordered_map<std::string, const SdcClockDecl*> clock_decl_by_name;
   clock_decl_by_name.reserve(clock_data.clocks.size());
   for (const auto& clock : clock_data.clocks) {
@@ -116,7 +108,7 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
 
   std::vector<ClockTraceRecord> candidate_records;
   for (const auto& clock : clock_data.clocks) {
-    auto records = clock_trace::TraceClock(liberty_cell_lookup, idb_design, clock, case_constraints, generated_boundary_owner_by_net);
+    auto records = clock_trace::TraceClock(liberty_cell_lookup, design, clock, case_constraints, generated_boundary_owner_by_net);
     candidate_records.insert(candidate_records.end(), records.begin(), records.end());
   }
 
@@ -137,9 +129,9 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
     clock_trace::AnnotateRecordOwnership(record, clock_view_by_name);
     resolved_records.push_back(std::move(record));
   }
-  std::ranges::sort(resolved_records, {}, [](const ClockTraceRecord& record) -> auto {
-    return std::tie(record.clock_name, record.net_name, record.status, record.reason, record.trace_path);
-  });
+  std::ranges::sort(
+      resolved_records, {},
+      [](const ClockTraceRecord& record) -> auto{ return std::tie(record.clock_name, record.net_name, record.status, record.reason, record.trace_path); });
 
   const bool has_ambiguous_ownership
       = std::ranges::any_of(resolved_records, [](const ClockTraceRecord& record) -> bool { return record.status == "ambiguous"; });
@@ -149,7 +141,7 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
     build.status = ClockTraceBuildStatusCode::kAmbiguousOwnership;
     build.message = "clock_trace_ambiguous_ownership";
     build.summary.records = std::move(resolved_records);
-    build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, idb_design, build.summary.records, workers);
+    build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, design, build.summary.records, workers);
     return build;
   }
 
@@ -163,9 +155,9 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
   for (const auto& [clock_name, accepted_records] : accepted_records_by_clock) {
     const auto decl_iter = clock_decl_by_name.find(clock_name);
     if (decl_iter != clock_decl_by_name.end()) {
-      auto* source_net = resolveSingleSeedNet(idb_design, *decl_iter->second);
+      auto* source_net = resolveSingleSeedNet(design, *decl_iter->second);
       if (source_net != nullptr) {
-        build.output.clock_targets.push_back(makeDirectClockTarget(clock_name, source_net->get_net_name(), accepted_records));
+        build.output.clock_targets.push_back(makeDirectClockTarget(clock_name, source_net->name, accepted_records));
         continue;
       }
     }
@@ -177,7 +169,7 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
   }
 
   build.summary.records = std::move(resolved_records);
-  build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, idb_design, build.summary.records, workers);
+  build.summary.unowned_clock_like_records = clock_trace::CollectUnownedClockLikeRecords(liberty_cell_lookup, design, build.summary.records, workers);
   return build;
 }
 

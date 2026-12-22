@@ -51,12 +51,9 @@
 #include "liberty_model/FastSTALibertyModel.hh"
 #include "wire/ClockWireTechnology.hh"
 
-namespace idb {
-class IdbNet;
-class IdbPin;
-}  // namespace idb
-
 namespace icts {
+struct CtsTimingNet;
+struct CtsTimingPin;
 
 enum class FastStaNodeKind : std::uint8_t
 {
@@ -463,7 +460,7 @@ class FastStaOptionalBool
 struct FastStaNode
 {
   FastStaOutputNets output_net_ids;
-  const idb::IdbPin* source_pin = nullptr;
+  const CtsTimingPin* source_pin = nullptr;
   const FastStaPinModel* source_model = nullptr;
 
  private:
@@ -691,7 +688,7 @@ struct FastStaNet
   bool reduction_captured = false;
   double wire_cap_pf = 0.0;
   double load_cap_pf = 0.0;
-  const idb::IdbNet* source_net = nullptr;
+  const CtsTimingNet* source_net = nullptr;
   // RC storage is owned by the context in contiguous import/reduction batches.
   const FastStaSignalRc* signal_rc = nullptr;
 

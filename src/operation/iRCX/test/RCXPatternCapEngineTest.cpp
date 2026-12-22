@@ -20,7 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -30,17 +30,39 @@
 #include "DataManager.hpp"
 #include "ExactCrossCoverage.hpp"
 #include "MultiNeighborCache.hpp"
+#include "PatchCoverage.hpp"
 #include "PatternCapBundle.hpp"
 #include "PatternCapConfig.hpp"
 #include "PatternCapacitanceTable.hpp"
 #include "RCXInterface.hpp"
 #include "RetentionAndXLayer.hpp"
-#include "support/InterfaceFixture.hpp"
+#include "Utility.hpp"
+#include "support/TestSupport.hpp"
 
 namespace {
 
 using namespace ircx;
 using namespace ircx::pattern_cap;
+
+class EmptyDesignSource final : public RCXDesignSource
+{
+ public:
+  void wrapDatabase(Database&) override {}
+};
+
+struct ConfigFixture
+{
+  test::TemporaryDirectory directory{"ircx-pattern-cap"};
+
+  ConfigFixture() { RCXI.setDesignSource(std::make_shared<EmptyDesignSource>()); }
+  ~ConfigFixture()
+  {
+    RCXI.abortRCX();
+    RCXI.setDesignSource(nullptr);
+    RCXInterface::destroyInst();
+    Utility::destroyInst();
+  }
+};
 
 struct RawRect
 {
@@ -305,9 +327,9 @@ void testRetentionExactLayer()
 
 void testConfigPatternLibraryDir()
 {
-  const auto tmp_root = std::filesystem::temp_directory_path() / "ircx_pattern_cap_config_test";
-  std::filesystem::remove_all(tmp_root);
-  const auto lib_dir = tmp_root / "test_lib";
+  ConfigFixture fixture;
+  const auto& fdir = fixture.directory.path();
+  const auto lib_dir = fdir / "test_lib";
   std::filesystem::create_directories(lib_dir / "base");
   std::filesystem::create_directories(lib_dir / "finite");
   std::filesystem::create_directories(lib_dir / "grid");
@@ -361,12 +383,8 @@ void testConfigPatternLibraryDir()
   assert(pc.power_via_context == true);
   assert(pc.search_tracks == 80);
 
-  // 2. End-to-end JSON parsing via RCXDM.input() using InterfaceFixture
-  ircx::test::InterfaceFixture fixture;
-  fixture.prepare();
-  const auto fdir = fixture.directory();
+  // 2. End-to-end JSON parsing with an empty layout.
   const auto cfg_pattern = fdir / "pattern.json";
-  const auto cfg_legacy = fdir / "legacy.json";
   {
     std::ofstream(cfg_pattern)
         << "{\n"
@@ -379,18 +397,6 @@ void testConfigPatternLibraryDir()
            "    \"process_file\": \"typical.itf\",\n"
            "    \"pattern_library_dir\": \"" << lib_dir.string() << "\",\n"
            "    \"pattern_cap\": {\"xlayer_gnd_sub\": 0.35}\n"
-           "  }]\n"
-           "}\n";
-    std::ofstream(cfg_legacy)
-        << "{\n"
-           "  \"thread_num\": 1,\n"
-           "  \"output\": \"out_legacy\",\n"
-           "  \"mapping_file\": \"mapping.map\",\n"
-           "  \"corners\": [{\n"
-           "    \"name\": \"TYP\",\n"
-           "    \"temperature\": [25.0],\n"
-           "    \"process_file\": \"typical.itf\",\n"
-           "    \"captab_file\": \"typical.captab\"\n"
            "  }]\n"
            "}\n";
   }
@@ -407,21 +413,12 @@ void testConfigPatternLibraryDir()
     // Confirm captab_file was not silently copied into fallback_grid_path
     assert(parsed_pc.fallback_grid_path == (lib_dir / "grid" / "fallback.captab").lexically_normal().string());
   }
-  {
-    RCXI.initRCX({{"-config", cfg_legacy.string()}});
-    const auto& corners = RCXDM.getConfig().corner_list;
-    assert(corners.size() == 1);
-    assert(!corners[0].get_pattern_cap_config().enabled());
-    assert(corners[0].get_captab_file_path() == (fdir / "typical.captab").string());
-  }
-  std::filesystem::remove_all(tmp_root);
 }
 
 void testUnifiedV2Bundle()
 {
-  const auto tmp_root = std::filesystem::temp_directory_path() / "ircx_unified_v2_bundle_test";
-  std::filesystem::remove_all(tmp_root);
-  std::filesystem::create_directories(tmp_root);
+  ConfigFixture fixture;
+  const auto& tmp_root = fixture.directory.path();
 
   const std::string base_text = buildSyntheticV2Table(0.0);
   const std::string grid_text =
@@ -505,10 +502,7 @@ void testUnifiedV2Bundle()
   }
 
   // 4. Legacy "captab_file" JSON config auto-enables PatternCap engine for single-file V2 bundle
-  ircx::test::InterfaceFixture fixture;
-  fixture.prepare();
-  const auto fdir = fixture.directory();
-  const auto cfg_v2 = fdir / "unified_v2.json";
+  const auto cfg_v2 = tmp_root / "unified_v2.json";
   std::ofstream(cfg_v2)
       << "{\n"
          "  \"thread_num\": 1,\n"
@@ -526,8 +520,125 @@ void testUnifiedV2Bundle()
   assert(corners.size() == 1);
   assert(corners[0].get_pattern_cap_config().enabled());
   assert(corners[0].get_pattern_cap_config().pattern_table_path == bundle_path.string());
+}
 
-  std::filesystem::remove_all(tmp_root);
+void testDirect25DEngine()
+{
+  // A 1 um wire has an obstruction beside one half and a grounded pin beside the other.
+  LayoutData layout;
+  layout.get_routing_layer_map().try_emplace(1);
+  layout.get_net_list().emplace_back();
+  layout.get_obs_context_shapes().emplace_back(1, GTLRectInt(0, 200, 500, 300));
+  layout.get_grounded_pin_context_shapes().emplace_back(1, GTLRectInt(500, 300, 1000, 400));
+  TopoEdge wire(0);
+  wire.set_layer_idx(1);
+  wire.set_shape(GTLRectInt(0, 0, 1000, 100));
+  TopoPool original;
+  original.add_net({}, {wire});
+
+  PatternCapConfig cfg;
+  cfg.stdcell_pg_pin_context = true;
+  auto projection = buildCapTopology(layout, original, cfg);
+  assert(projection.topology.get_special_edge_pool().size() == 2);
+  std::istringstream table(buildSyntheticV2Table(0.0));
+  MultiNeighborCache cache(projection.topology, nullptr);
+  cache.bindCorner(cfg, std::make_shared<PatternCapLibrary>(table), nullptr);
+  const auto pieces = cache.pieces(projection.topology.get_edge(0), 0, 1000, 0.001, "M1", "SUBSTRATE", "M2");
+  assert(pieces.size() == 2 && pieces[0].hi == 500 && pieces[1].lo == 500);
+  const auto first = cache.caps(pieces[0]);
+  const auto second = cache.caps(pieces[1]);
+  assert(first.size() == 4 && second.size() == 4);
+  test::requireNear(first[1], 0.040);
+  test::requireNear(second[1], 0.020);
+  test::requireNear(first[3], 0.030);
+  test::requireNear(second[3], 0.035);
+}
+
+void testGridLookupMatchesEngine()
+{
+  std::istringstream table(buildSyntheticV2Table(0.0));
+  PatternCapLibrary engine(table);
+  std::istringstream grid_text(
+      "IRCX_PATTERN_GRID_V2\nP M1 SUBSTRATE M2 0.1\n"
+      "-1 -1 0.08 0 0 0 0.03\n-1 0.1 0.05 0 0.04 0 0.03\n"
+      "0.1 -1 0.05 0.04 0 0 0.03\n0.1 0.1 0.04 0.04 0.04 0 0.03\n");
+  FallbackPatternGrid grid;
+  grid.read(grid_text);
+  const auto hit = grid.query("M1", "SUBSTRATE", "M2", 0.1, -1, 0.1);
+  const auto direct = engine.query("M1 SUBSTRATE M2 1000 100 0 1 150 250");
+  assert(direct.status == TableStatus::ok && direct.caps.size() == 4);
+  test::requireNear(hit.ground, direct.caps[0]);
+  test::requireNear(hit.right, direct.caps[1]);
+  test::requireNear(hit.lower, direct.caps[2]);
+  test::requireNear(hit.upper, direct.caps[3]);
+}
+
+void testBinaryIORoundtrip()
+{
+  test::TemporaryDirectory directory("ircx-captab");
+  const auto path = directory.path() / "roundtrip.captab";
+  const auto base = buildSyntheticV2Table(0.0);
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << base;
+    writePatternCapSection(out, "XLAYER", "M1 M3 0.10 0.025\r\nM1 M3 0.30 0.010");
+  }
+  const auto bundle = loadPatternCapBundleFile(path.string(), true, "kernel_coordinate");
+  assert(bundle.base_lib && bundle.xlayer_table);
+  std::istringstream original(base);
+  const std::string key = "M1 SUBSTRATE M2 1000 100 0 1 150 250";
+  const auto result = bundle.base_lib->query(key);
+  assert(result.status == TableStatus::ok && result.caps == PatternCapLibrary(original).query(key).caps);
+  test::requireNear(bundle.xlayer_table->query("M1-M3", 0.20), 0.0175);
+}
+
+void testV1FallbackCompatibility()
+{
+  ConfigFixture fixture;
+  const auto& dir = fixture.directory.path();
+  const auto v1 = dir / "patterns.captab";
+  std::ofstream(v1) << "IRCX_CAP_TABLE_V1\n8.0\n1\nM1 0.1 0.1 0.1 0.5 0.7 0\n1\n"
+                       "M1 SUBSTRATE - 1000 100 0 1 150 250\t0.06 0.04\nEND\n";
+  assert(PatternCapConfig::isUnifiedCaptabFile(v1.string()));
+  PatternCapLibrary library(v1.string());
+  assert(!library.separatedCrossing());
+  const auto direct = library.query("M1 SUBSTRATE - 1000 100 0 1 150 250");
+  assert(direct.status == TableStatus::ok && direct.caps.size() == 2);
+
+  const auto legacy = dir / "typical.captab";
+  std::ofstream(legacy) << "P M1 SUBSTRATE - 0.1\n-1 -1 0.08 0 0\n-1 0.1 0.06 0 0.04\n"
+                           "0.1 -1 0.06 0.04 0\n0.1 0.1 0.05 0.04 0.04\n";
+  const auto cfg = dir / "legacy.json";
+  std::ofstream(cfg) << R"({
+    "thread_num": 1, "output": "out", "mapping_file": "mapping.map",
+    "corners": [{"name": "TYP", "process_file": "typical.itf", "captab_file": "typical.captab"}]
+  })";
+  RCXI.initRCX({{"-config", cfg.string()}});
+  const auto& corners = RCXDM.getConfig().corner_list;
+  assert(corners.size() == 1 && !corners[0].get_pattern_cap_config().enabled());
+  assert(corners[0].get_captab_file_path() == legacy.string());
+  FallbackPatternGrid grid(legacy.string());
+  assert(!grid.separatedCrossing());
+  const auto hit = grid.query("M1", "SUBSTRATE", "-", 0.1, -1, 0.1);
+  test::requireNear(hit.ground_low + hit.ground_high, direct.caps[0]);
+  test::requireNear(hit.right, direct.caps[1]);
+}
+
+void testEmptyMappingFile()
+{
+  ConfigFixture fixture;
+  const auto cfg = fixture.directory.path() / "empty_mapping.json";
+  std::ofstream(cfg) << R"({
+    "thread_num": 1, "output": "out", "mapping_file": "",
+    "corners": [{"name": "TYP", "process_file": "typical.itf", "captab_file": "typical.captab"}]
+  })";
+  try {
+    RCXI.initRCX({{"-config", cfg.string()}});
+  } catch (const std::runtime_error& error) {
+    test::require(std::string(error.what()) == "mapping_file must not be empty", error.what());
+    return;
+  }
+  throw std::runtime_error("accepted an empty mapping_file");
 }
 
 }  // namespace
@@ -535,24 +646,24 @@ void testUnifiedV2Bundle()
 int main(int argc, char** argv)
 {
   setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
-  const std::string scenario = (argc > 1) ? std::string(argv[1]) : std::string("all");
-  if (scenario == "all" || scenario == "exact_cross_coverage") {
-    testExactCrossCoverage();
+  const std::vector<ircx::test::TestCase> tests{
+      {"exact_cross_coverage", testExactCrossCoverage},
+      {"pattern_table_green_etch", testPatternTableGreenAndEtch},
+      {"process_edge_unclamped", testProcessEdgeUnclampedMonotonicity},
+      {"retention_exact_layer", testRetentionExactLayer},
+      {"config_pattern_library_dir", testConfigPatternLibraryDir},
+      {"unified_v2_bundle", testUnifiedV2Bundle},
+      {"direct_25d_engine", testDirect25DEngine},
+      {"grid_lookup_matches_engine", testGridLookupMatchesEngine},
+      {"binary_io_roundtrip", testBinaryIORoundtrip},
+      {"v1_fallback_compatibility", testV1FallbackCompatibility},
+      {"empty_mapping_file", testEmptyMappingFile},
+  };
+  const std::string scenario = argc > 1 ? argv[1] : "all";
+  if (scenario == "all") return ircx::test::runTests(tests);
+  for (const auto& test : tests) {
+    if (test.first == scenario) return ircx::test::runTests({test});
   }
-  if (scenario == "all" || scenario == "pattern_table_green_etch") {
-    testPatternTableGreenAndEtch();
-  }
-  if (scenario == "all" || scenario == "process_edge_unclamped") {
-    testProcessEdgeUnclampedMonotonicity();
-  }
-  if (scenario == "all" || scenario == "retention_exact_layer") {
-    testRetentionExactLayer();
-  }
-  if (scenario == "all" || scenario == "config_pattern_library_dir") {
-    testConfigPatternLibraryDir();
-  }
-  if (scenario == "all" || scenario == "unified_v2_bundle") {
-    testUnifiedV2Bundle();
-  }
-  return EXIT_SUCCESS;
+  std::cerr << "Unknown scenario " << scenario << '\n';
+  return EXIT_FAILURE;
 }

@@ -17,22 +17,20 @@
 #pragma once
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "../../../database/interaction/RT_DRC/ids.hpp"
+#include "DRCDesignSource.hpp"
 
 #if 1  // 前向声明
 
-namespace idb {
-class IdbNet;
-class IdbLayerRouting;
-class IdbLayerCut;
-enum class IdbLayerDirection : uint8_t;
-}  // namespace idb
+
 
 namespace idrc {
 class RoutingLayer;
@@ -62,6 +60,8 @@ class DRCInterface
   void initDRC(std::map<std::string, std::any> config_map, bool enable_quiet = true);
   void runDRC();
   void destroyDRC();
+  // Releases a partially initialized run without publishing DRC output.
+  void abortDRC();
   int32_t getClusterPitch();
   std::vector<int32_t> getEnvOnlyRoutingLayers();
   std::vector<ids::Violation> getViolationList(const std::vector<ids::Shape>& ids_env_shape_list, const std::vector<ids::Shape>& ids_result_shape_list,
@@ -76,20 +76,11 @@ class DRCInterface
 #if 1  // TopData
 
 #if 1  // input
+  // Bind the design source before starting a DRC session.
+  void setDesignSource(std::shared_ptr<DRCDesignSource> source);
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
-  void wrapDatabase();
-  void wrapDBInfo();
-  void wrapMicronDBU();
-  void wrapManufactureGrid();
-  void wrapDie();
-  void wrapDesignRule();
-  void wrapLayerList();
-  void wrapTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapRoutingDesignRule(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_layer);
   void wrapLayerInfo();
-  Direction getDRCDirectionByDB(idb::IdbLayerDirection idb_direction);
 #endif
 
 #if 1  // output
@@ -99,13 +90,10 @@ class DRCInterface
 #endif
 
 #if 1  // check
-  std::vector<DRCShape> buildEnvShapeList();
-  bool isSkipping(idb::IdbNet* idb_net);
-  std::vector<DRCShape> buildResultShapeList();
+  std::string getNetName(int32_t net_idx);
   void printSummary(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
   void outputViolationJson(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
   void outputViolationFile(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
-  void outputTofeature(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
   DRCShape convertToDRCShape(const ids::Shape& ids_shape);
   std::vector<ids::Violation> convertToIDSViolationList(const std::vector<Violation>& violation_list);
 #endif
@@ -114,7 +102,8 @@ class DRCInterface
 
  private:
   static DRCInterface* _drc_interface_instance;
-
+  std::shared_ptr<DRCDesignSource> _design_source;
+  bool _drc_initialized = false;
   DRCInterface() = default;
   DRCInterface(const DRCInterface& other) = delete;
   DRCInterface(DRCInterface&& other) = delete;

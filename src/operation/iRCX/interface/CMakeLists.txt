@@ -12,7 +12,6 @@ include(${IRCX_SOURCE}/field_solver/field_solver.cmake)
 
 add_library(ircx_interface
     ${IRCX_INTERFACE}/RCXInterface.cpp
-    ${IRCX_INTERFACE}/RCXMetalShapes.cpp
     ${IRCX_FIELD_SOLVER_SOURCES}
 )
 
@@ -27,8 +26,7 @@ target_link_libraries(ircx_interface
     PRIVATE
     ircx_aux
     ircx_source
-    geometry_builder
-    idm
+    ecc_replay_capture
 )
 
 target_include_directories(ircx_interface

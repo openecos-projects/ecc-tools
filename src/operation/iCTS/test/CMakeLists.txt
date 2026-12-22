@@ -1,38 +1,26 @@
 include(CMakeParseArguments)
 
+add_library(icts_test_eccdb STATIC ${ICTS_TEST}/EccdbFixture.cc)
+target_link_libraries(icts_test_eccdb PUBLIC eccdb_icts_adapter eccdb_core liberty PRIVATE ecc_logger)
+target_include_directories(icts_test_eccdb PUBLIC ${HOME_DATABASE}/parsers PRIVATE ${HOME_DATABASE}/parsers/liberty ${PROJECT_SOURCE_DIR}/src/utility/logger)
+
 add_library(icts_test_base INTERFACE)
 
 target_include_directories(
   icts_test_base
   INTERFACE
   ${ICTS_TEST}
-  $<TARGET_PROPERTY:idm,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 target_link_libraries(
   icts_test_base
   INTERFACE
+  icts_test_eccdb
   icts_source_toolkit_logger
   icts_source
   icts_interface
   gtest
   pthread
-  geometry_db
-  idb
-  IdbBuilder
-  def_builder
-  lef_builder
-  def_service
-  lef_service
-)
-
-target_include_directories(
-  icts_test_base
-  INTERFACE
-  ${HOME_DATABASE}/db
-  ${HOME_DATABASE}/builder/builder
-  ${HOME_DATABASE}/builder/def_builder/def_service
-  ${HOME_DATABASE}/builder/lef_builder/lef_service
 )
 
 add_library(icts_test_realtech_base INTERFACE)

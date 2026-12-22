@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
+#include "FPInterface.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "Utility.hpp"
@@ -47,15 +48,26 @@ void DataManager::destroyInst()
   }
 }
 
-void DataManager::finalizeInput()
+void DataManager::input(std::map<std::string, std::any>& config_map)
 {
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
+  FPI.input(config_map);
   buildConfig();
   buildDatabase();
   printConfig();
   printDatabase();
+
+  FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+}
+
+void DataManager::output()
+{
+  Monitor monitor;
+  FPLOG.info(Loc::current(), "Starting...");
+
+  FPI.output();
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -78,18 +90,15 @@ void DataManager::buildConfig()
   _config.pg_temp_directory_path = _config.temp_directory_path + "pdn_generator/";
   _config.pp_temp_directory_path = _config.temp_directory_path + "phy_placer/";
 
+  FPUTIL.removeDir(_config.temp_directory_path);
   FPUTIL.createDir(_config.temp_directory_path);
-  for (const auto* managed : {&_config.dm_temp_directory_path, &_config.db_temp_directory_path, &_config.ip_temp_directory_path,
-                              &_config.mp_temp_directory_path, &_config.pg_temp_directory_path, &_config.pp_temp_directory_path}) {
-    // Drop the trailing slash so a symlink is removed as an entry and never traversed.
-    const auto path = std::filesystem::path(*managed).parent_path();
-    std::filesystem::remove_all(path);
-    FPUTIL.createDir(path.string());
-  }
-  const auto log_status = std::filesystem::symlink_status(_config.log_file_path);
-  if (std::filesystem::exists(log_status) && (!std::filesystem::is_regular_file(log_status) || std::filesystem::hard_link_count(_config.log_file_path) != 1)) {
-    FPLOG.error(Loc::current(), "Cannot truncate '", _config.log_file_path, "' safely.");
-  }
+  FPUTIL.createDirByFile(_config.log_file_path);
+  FPUTIL.createDir(_config.dm_temp_directory_path);
+  FPUTIL.createDir(_config.db_temp_directory_path);
+  FPUTIL.createDir(_config.ip_temp_directory_path);
+  FPUTIL.createDir(_config.mp_temp_directory_path);
+  FPUTIL.createDir(_config.pg_temp_directory_path);
+  FPUTIL.createDir(_config.pp_temp_directory_path);
   FPLOG.openLogFileStream(_config.log_file_path);
 }
 
@@ -159,7 +168,8 @@ void DataManager::printConfig()
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "thread_number");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), _config.thread_number);
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "macro_placer");
-  FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "placement_halo: ", _config.macro_placement_halo, ", routing_halo: ", _config.macro_routing_halo);
+  FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "placement_halo: ", _config.macro_placement_halo,
+             ", routing_halo: ", _config.macro_routing_halo);
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "input_path: ", _config.input_macro_path);
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "die");
@@ -187,7 +197,8 @@ void DataManager::printConfig()
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "mode: ", GetIOPlacerModeName()(_config.io_placer_mode));
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "io_cell_mode: ", GetPlacementModeName()(_config.io_cell_mode),
              ", placement_file: ", _config.io_cell_file, ", definition_file: ", _config.io_cell_definition_file,
-             ", power_spacing: ", _config.io_cell_power_spacing_micron, ", auto_resize: ", _config.io_cell_auto_resize ? "true" : "false");
+             ", power_spacing: ", _config.io_cell_power_spacing_micron,
+             ", auto_resize: ", _config.io_cell_auto_resize ? "true" : "false");
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "pg_connect_list");
   std::vector<std::string> pg_net_name_list;
@@ -221,22 +232,21 @@ void DataManager::printConfig()
       }
       std::string result = "{";
       for (size_t i = 0; i < names.size(); ++i) {
-        if (i != 0)
-          result += " ";
+        if (i != 0) result += " ";
         result += names[i];
       }
       return result + "}";
     };
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "io_core_connect: nets=", join_names(_config.pg_io_core_connect.nets),
-               ", pin_layers=", join_names(_config.pg_io_core_connect.pin_layers), ", min_contacts=", _config.pg_io_core_connect.min_contacts_per_port,
+               ", pin_layers=", join_names(_config.pg_io_core_connect.pin_layers),
+               ", min_contacts=", _config.pg_io_core_connect.min_contacts_per_port,
                ", bridge_min_spacing_micron=", _config.pg_io_core_connect.bridge_min_spacing_micron,
                ", fail_on_unresolved=", _config.pg_io_core_connect.fail_on_unresolved);
   }
   if (!_config.pg_required_net_list.empty()) {
     std::string required_names = "{";
     for (size_t i = 0; i < _config.pg_required_net_list.size(); ++i) {
-      if (i != 0)
-        required_names += " ";
+      if (i != 0) required_names += " ";
       required_names += _config.pg_required_net_list[i];
     }
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "required_nets: ", required_names, "}");

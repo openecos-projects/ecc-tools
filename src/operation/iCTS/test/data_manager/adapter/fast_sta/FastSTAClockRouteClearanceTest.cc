@@ -23,23 +23,8 @@
 #include <vector>
 
 #include "FastSTAClockWire.hh"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayerShape.h"
-#include "IdbLayout.h"
-#include "IdbNet.h"
-#include "IdbObs.h"
-#include "IdbPins.h"
-#include "IdbSpecialNet.h"
-#include "IdbSpecialWire.h"
-#include "IdbTerm.h"
-#include "IdbUnits.h"
-#include "IdbViaMaster.h"
-#include "IdbVias.h"
 #include "Point.hh"
+#include "data_manager/PhysicalFixture.hh"
 #include "gtest/gtest.h"
 #include "io/Wrapper.hh"
 #include "routing/route_geometry/ClockRouteObstacles.hh"
@@ -48,58 +33,83 @@
 namespace icts {
 namespace {
 
+using Direction = eccdb::LibraryMasterTermDirection;
+using LayerDirection = eccdb::TechRoutingDirection;
+
+auto makeBypassStack(test::PhysicalFixture& database, bool low_resistance_bypass) -> std::array<eccdb::TechRoutingLayerId, 3>
+{
+  std::array<eccdb::TechRoutingLayerId, 3> layers;
+  const std::array names{"base", "cross", "bypass"};
+  for (std::size_t i = 0; i < layers.size(); ++i) {
+    eccdb::TechCutLayerId cut;
+    if (i > 0) {
+      cut = database.technology().createCutLayer({.name = "cut" + std::to_string(i)});
+    }
+    layers[i] = database.layer(names[i], {.direction = i == 1 ? LayerDirection::kHorizontal : LayerDirection::kVertical,
+                                          .width = 4,
+                                          .pitch_x = 10,
+                                          .pitch_y = 10,
+                                          .resistance = low_resistance_bypass ? (i == 2 ? 0.1 : 1.0) : 0.5,
+                                          .capacitance = 0.01,
+                                          .edge_capacitance = 0.01});
+    EXPECT_TRUE(layers[i]);
+    if (i > 0) {
+      database.via(names[i], layers[i - 1], cut, layers[i], {-2, -2, 2, 2}, {-2, -2, 2, 2});
+    }
+  }
+  return layers;
+}
+
 TEST(ClockRouteClearance, FixedRoutingMetalPreservesLazyPgPinsAndPortBoxes)
 {
-  idb::IdbLayout layout;
-  idb::IdbCellMaster master;
-  idb::IdbDesign design(&layout);
-  auto* layer = layout.get_layers()->set_layer("metal", "ROUTING");
-  ASSERT_NE(layer, nullptr);
-  master.set_type(idb::CellMasterType::kBlock);
-  master.set_width(40);
-  master.set_height(20);
-  auto* supply = master.add_term("supply");
-  supply->set_type(idb::IdbConnectType::kPower);
-  auto* signal = master.add_term("signal");
-  auto* ground = master.add_term("ground");
-  ground->set_type(idb::IdbConnectType::kGround);
-  for (auto* term : {supply, signal, ground}) {
-    auto* shape = term->add_port()->add_layer_shape();
-    shape->set_layer(layer);
-    shape->add_rect(1, 2, 9, 12);
+  test::PhysicalFixture db(100);
+  const auto layer = db.layer("metal");
+  ASSERT_TRUE(layer);
+  const auto master = db.master("block", 40, 20, eccdb::LibraryCellMasterType::kBlock);
+  using Use = eccdb::LibraryMasterTermUse;
+  for (const auto& [name, use] : {std::pair{"supply", Use::kPower}, {"signal", Use::kSignal}, {"ground", Use::kGround}}) {
+    ASSERT_TRUE(db.pin(master, name, Direction::kInput, layer, {1, 2, 9, 12}, use));
   }
-  auto* obstruction = master.add_obs()->add_obs_layer()->get_shape();
-  obstruction->set_layer(layer);
-  obstruction->add_rect(10, 4, 20, 8);
-
-  auto* fixed = design.get_instance_list()->add_instance("fixed");
-  fixed->set_cell_master(&master);
-  fixed->set_status_fixed();
-  fixed->set_orient(idb::IdbOrient::kS_R180, false);
-  fixed->set_coodinate(300, 400);
-  auto* signal_pin = fixed->find_existing_pin("signal");
-  auto* ground_pin = fixed->get_pin_by_term("ground");
-  ASSERT_NE(signal_pin, nullptr);
-  ASSERT_NE(ground_pin, nullptr);
-  signal_pin->set_net_name("signal_net");
-  idb::IdbSpecialNet ground_net;
-  ground_net.set_net_name("ground_net");
-  ground_pin->set_special_net(&ground_net);
-  ASSERT_EQ(fixed->get_existing_pin_list()->get_pin_num(), 2);
-
+  db.obs(master, layer, {{10, 4, 20, 8}});
+  const auto fixed = db.place("fixed", master, 300, 400, eccdb::DesignPlacementStatus::kFixed, eccdb::DesignOrientation::kS);
+  const auto signal_pin = db.nets().findInstanceTerm(fixed, "signal");
+  const auto ground_pin = db.nets().findInstanceTerm(fixed, "ground");
+  ASSERT_TRUE(signal_pin);
+  ASSERT_TRUE(ground_pin);
+  const auto signal_net = db.nets().createNet({.name = "signal_net", .use = eccdb::DesignSignalUse::kSignal});
+  const auto ground_net = db.nets().createSpecialNet({.name = "ground_net", .use = eccdb::DesignSignalUse::kGround});
+  db.nets().connect(signal_pin, signal_net);
+  db.nets().connect(ground_pin, ground_net);
+  // EccDB eagerly owns every terminal. A geometry query must neither
+  // materialize a PG connection nor mutate the local port/OBS rectangles.
+  const auto check_inputs = [&] {
+    ASSERT_EQ(db.nets().instanceTerms(fixed).size(), 3U);
+    const auto supply = db.nets().findInstanceTerm(fixed, "supply");
+    ASSERT_TRUE(supply);
+    EXPECT_FALSE(db.nets().instanceTerm(supply).net);
+    EXPECT_FALSE(db.nets().specialNetForInstanceTerm(supply));
+    EXPECT_EQ(db.nets().instanceTerm(signal_pin).net, signal_net);
+    EXPECT_EQ(db.nets().specialNetForInstanceTerm(ground_pin), ground_net);
+    for (const auto term : db.library().cellMasterStorage().cellMaster(master).terms) {
+      const auto ports = db.library().masterPortStorage().masterPorts(term);
+      ASSERT_EQ(ports.size(), 1U);
+      EXPECT_EQ(db.library().masterPortStorage().boundingBox(ports.front()), (eccdb::Rect{1, 2, 9, 12}));
+    }
+    const auto& obs = db.library().cellMasterStorage().obs(master);
+    ASSERT_EQ(obs.layer_clauses.size(), 1U);
+    ASSERT_EQ(obs.layer_clauses.front().geometry.rects.size(), 1U);
+    EXPECT_EQ(obs.layer_clauses.front().geometry.rects.front(), (eccdb::Rect{10, 4, 20, 8}));
+  };
+  ASSERT_NO_FATAL_FAILURE(check_inputs());
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(db.source());
   const auto metal = wrapper.queryPlacedPinRoutingMetal();
   if (!metal.has_value()) {
     FAIL() << "Placed routing metal unavailable";
   }
   const auto& pieces = *metal;
   ASSERT_EQ(pieces.size(), 4U);
-  EXPECT_EQ(fixed->get_existing_pin_list()->get_pin_num(), 2);
-  EXPECT_TRUE(signal_pin->cached_port_boxes().empty());
-  EXPECT_TRUE(ground_pin->cached_port_boxes().empty());
-  EXPECT_TRUE(fixed->cached_obs_boxes().empty());
+  ASSERT_NO_FATAL_FAILURE(check_inputs());
   EXPECT_EQ(pieces[0].pin_name, "fixed/supply");
   EXPECT_TRUE(pieces[0].net_name.empty());
   EXPECT_EQ(pieces[1].pin_name, "fixed/signal");
@@ -109,15 +119,11 @@ TEST(ClockRouteClearance, FixedRoutingMetalPreservesLazyPgPinsAndPortBoxes)
   EXPECT_TRUE(pieces[3].pin_name.empty());
   EXPECT_EQ(pieces[3].metal.rect, (ClockWireRect{320, 412, 330, 416}));
 
-  const auto& pins = fixed->get_pin_list()->get_pin_list();
-  ASSERT_EQ(pins.size(), 3U);
-  for (std::size_t i = 0; i < pins.size(); ++i) {
-    const auto& boxes = pins[i]->get_port_box_list();
-    ASSERT_EQ(boxes.size(), 1U);
-    auto* rect = boxes.front()->get_rect(0);
+  for (std::size_t i = 0; i < 3; ++i) {
     const auto& piece = pieces[i];
-    EXPECT_EQ(piece.metal.rect, (ClockWireRect{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()}));
-    EXPECT_EQ(piece.metal.layer_id, static_cast<unsigned char>(layer->get_id()));
+    // S = R180 about the 40 x 20 master followed by the (300, 400) placement.
+    EXPECT_EQ(piece.metal.rect, (ClockWireRect{331, 408, 339, 418}));
+    EXPECT_EQ(piece.metal.layer_id, 0);
     EXPECT_EQ(piece.inst_name, "fixed");
     EXPECT_TRUE(piece.hard_obstacle);
   }
@@ -162,52 +168,22 @@ TEST(ClockRouteClearance, SharedLayeredTrunkIsLegalizedOnceAfterBranchMerge)
 
 TEST(ClockRouteClearance, CoarseMacroDetourKeepsPhysicalTracksAndViaClearance)
 {
-  idb::IdbLayout layout;
-  idb::IdbCellMaster macro;
-  idb::IdbDesign design(&layout);
-  layout.get_units()->set_microns_dbu(100);
-  std::array<idb::IdbLayerRouting*, 2> layers{};
-  for (std::size_t i = 0; i < layers.size(); ++i) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(i == 0U ? "vertical" : "horizontal", "ROUTING"));
-    ASSERT_NE(layer, nullptr);
-    layer->set_direction(i == 0U ? idb::IdbLayerDirection::kVertical : idb::IdbLayerDirection::kHorizontal);
-    layer->set_width(4);
-    layer->set_pitch({idb::IdbLayerOrientType::kBothXY, 10, 10});
-    layer->set_offset({idb::IdbLayerOrientType::kBothXY, 0, 0});
-    layer->set_resistance(1.0);
-    layer->set_capacitance(0.01);
-    layer->set_edge_capacitance(0.01);
-    auto spacing = std::make_unique<idb::IdbLayerSpacing>();
-    spacing->set_spacing_type(idb::IdbLayerSpacingType::kSpacingDefault);
-    spacing->set_min_spacing(4);
-    layer->get_spacing_list()->add_spacing(spacing.release());
-    layout.get_layers()->add_routing_layer(layer);
-    layers[i] = layer;
-  }
-  auto* via = layout.get_via_list()->add_via("joint")->get_instance();
-  via->set_resistance(1.0);
-  via->get_bottom_layer_shape()->set_layer(layers[0]);
-  via->get_top_layer_shape()->set_layer(layers[1]);
-  via->get_bottom_layer_shape()->add_rect(-12, -4, 12, 4);
-  via->get_top_layer_shape()->add_rect(-2, -2, 2, 2);
-
-  macro.set_type(idb::CellMasterType::kBlock);
-  macro.set_width(40);
-  macro.set_height(100);
-  auto* obs = macro.add_obs()->add_obs_layer()->get_shape();
-  obs->set_layer(layers[0]);
-  obs->add_rect(0, 0, 40, 100);
-  for (const auto& [name, x] : {std::pair{"left", 100}, std::pair{"right", 150}}) {
-    auto* inst = design.get_instance_list()->add_instance(name);
-    inst->set_cell_master(&macro);
-    inst->set_orient(idb::IdbOrient::kN_R0, false);
-    inst->set_status_placed();
-    inst->set_coodinate(x, 100);
-  }
-
+  test::PhysicalFixture db(100);
+  const auto make_layer = [&](const std::string& name, LayerDirection direction) {
+    return db.layer(name, {.direction = direction, .width = 4, .pitch_x = 10, .pitch_y = 10, .resistance = 1.0, .capacitance = 0.01, .edge_capacitance = 0.01},
+                    4);
+  };
+  const auto lower = make_layer("vertical", LayerDirection::kVertical);
+  const auto cut = db.technology().createCutLayer({.name = "cut"});
+  const auto upper = make_layer("horizontal", LayerDirection::kHorizontal);
+  ASSERT_TRUE(lower && upper);
+  db.via("joint", lower, cut, upper, {-12, -4, 12, 4}, {-2, -2, 2, 2}, 1.0, false);
+  const auto macro = db.master("macro", 40, 100, eccdb::LibraryCellMasterType::kBlock);
+  db.obs(macro, lower, {{0, 0, 40, 100}});
+  const auto left = db.place("left", macro, 100, 100);
+  const auto right = db.place("right", macro, 150, 100);
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(db.source());
   const auto technology = wrapper.queryClockWireTechnology(1, {1U, 2U});
   if (!technology) {
     FAIL() << "Clock routing technology unavailable";
@@ -260,16 +236,24 @@ TEST(ClockRouteClearance, CoarseMacroDetourKeepsPhysicalTracksAndViaClearance)
 
   // The soft placement margin leaves a routing channel between the two
   // hard macro outlines. Test the clearance on a track that clears the spacing and via footprint.
-  auto* left = design.get_instance_list()->find_instance("left");
-  auto* right = design.get_instance_list()->find_instance("right");
-  auto* left_halo = left->set_halo();
-  auto* right_halo = right->set_halo();
-  left_halo->set_extend_right(20);
-  right_halo->set_extend_lef(20);
-  right->set_coodinate(180, 100);
+  auto update_halo = [&](eccdb::DesignInstanceId id, bool soft) {
+    auto instance = db.nets().instance(id);
+    instance.flags |= eccdb::DesignInstanceFlag::kHasHalo;
+    instance.flags &= ~eccdb::DesignInstanceFlag::kHaloSoft;
+    if (soft) {
+      instance.flags |= eccdb::DesignInstanceFlag::kHaloSoft;
+    }
+    if (id == left) {
+      instance.halo.right = 20;
+    } else {
+      instance.origin.x = 180;
+      instance.halo.left = 20;
+    }
+    db.nets().updateInstance(id, instance);
+  };
   for (const bool soft : {false, true}) {
-    left_halo->set_soft(soft);
-    right_halo->set_soft(soft);
+    update_halo(left, soft);
+    update_halo(right, soft);
     auto channel = wrapper.queryClockRouteObstructions({1U, 2U});
     const ClockRouteObstacles obstructed(std::move(channel.vertical_blocked), std::move(channel.horizontal_blocked), std::move(channel.via_blocked));
     const auto channel_route = obstructed.route({160, 60}, {160, 240}, true, true);
@@ -284,70 +268,31 @@ TEST(ClockRouteClearance, CoarseMacroDetourKeepsPhysicalTracksAndViaClearance)
 
 TEST(ClockRouteClearance, UpperBypassSharesMacroCapacityAndClearsSpecialNetMetal)
 {
-  idb::IdbLayout layout;
-  idb::IdbCellMaster master;
-  idb::IdbDesign design(&layout);
-  layout.get_units()->set_microns_dbu(100);
-  std::array<idb::IdbLayerRouting*, 3> layers{};
-  const std::array names{"base", "cross", "bypass"};
-  for (std::size_t i = 0; i < layers.size(); ++i) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(names[i], "ROUTING"));
-    ASSERT_NE(layer, nullptr);
-    layer->set_direction(i == 1U ? idb::IdbLayerDirection::kHorizontal : idb::IdbLayerDirection::kVertical);
-    layer->set_width(4);
-    layer->set_pitch({idb::IdbLayerOrientType::kBothXY, 10, 10});
-    layer->set_offset({idb::IdbLayerOrientType::kBothXY, 0, 0});
-    layer->set_resistance(i == 2U ? 0.1 : 1.0);
-    layer->set_capacitance(0.01);
-    layer->set_edge_capacitance(0.01);
-    layout.get_layers()->add_routing_layer(layer);
-    layers[i] = layer;
-    if (i > 0U) {
-      auto* via = layout.get_via_list()->add_via(names[i])->get_instance();
-      via->set_default(true);
-      via->set_resistance(1.0);
-      via->get_bottom_layer_shape()->set_layer(layers[i - 1U]);
-      via->get_top_layer_shape()->set_layer(layer);
-      via->get_bottom_layer_shape()->add_rect(-2, -2, 2, 2);
-      via->get_top_layer_shape()->add_rect(-2, -2, 2, 2);
-    }
-  }
-  master.set_type(idb::CellMasterType::kBlock);
-  master.set_width(100);
-  master.set_height(100);
-  auto* obs = master.add_obs()->add_obs_layer()->get_shape();
-  obs->set_layer(layers[0]);
-  obs->add_rect(0, 0, 100, 100);
-  for (const auto& [name, x] : {std::pair{"open", 100}, std::pair{"saturated", 300}}) {
-    auto* inst = design.get_instance_list()->add_instance(name);
-    inst->set_cell_master(&master);
-    inst->set_orient(idb::IdbOrient::kN_R0, false);
-    inst->set_status_placed();
-    inst->set_coodinate(x, 100);
-  }
-  auto* power = design.get_special_net_list()->add_net("power")->get_wire_list()->add_wire();
+  test::PhysicalFixture db(100);
+  const auto layers = makeBypassStack(db, true);
+  const auto master = db.master("macro", 100, 100, eccdb::LibraryCellMasterType::kBlock);
+  db.obs(master, layers[0], {{0, 0, 100, 100}});
+  ASSERT_TRUE(db.place("open", master, 100, 100));
+  ASSERT_TRUE(db.place("saturated", master, 300, 100));
+  const auto power = db.nets().createSpecialNet({.name = "power", .use = eccdb::DesignSignalUse::kPower});
   for (const auto& [low, high] : {std::pair{146, 154}, std::pair{320, 390}}) {
-    auto* stripe = power->add_segment();
-    stripe->set_layer(layers[2]);
-    stripe->set_is_rect(true);
-    stripe->set_delta_rect(low, 80, high, 220);
-  }
-  for (const int x : {300, 400}) {
-    auto* terminal = design.get_instance_list()->add_instance(std::to_string(x));
-    terminal->set_status_placed();
-    terminal->set_coodinate(x, x == 300 ? 100 : 200, false);
+    static_cast<void>(db.design().routingStorage().appendNetShape(power, eccdb::DesignNetRectangle{.layer = layers[2], .rectangle = {low, 80, high, 220}}));
   }
   // Three signal footprints demand 3 um, above the 2.6 um left by the wide stripe.
+  const auto pad = db.master("terminal", 1, 1);
   for (const auto* name : {"first", "second", "third"}) {
-    auto* net = design.get_net_list()->add_net(name, idb::IdbConnectType::kSignal);
-    for (const auto* terminal : {"300", "400"}) {
-      net->add_instance_pin(design.get_instance_list()->find_instance(terminal)->addPin(name));
+    ASSERT_TRUE(db.library().masterTermStorage().createMasterTerm(pad, {.name = name, .direction = Direction::kInput}));
+  }
+  const auto from = db.place("300", pad, 300, 100);
+  const auto to = db.place("400", pad, 400, 200);
+  for (const auto* name : {"first", "second", "third"}) {
+    const auto net = db.nets().createNet({.name = name, .use = eccdb::DesignSignalUse::kSignal});
+    for (auto instance : {from, to}) {
+      db.nets().connect(db.nets().findInstanceTerm(instance, name), net);
     }
   }
-
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(db.source());
   const auto technology = wrapper.queryClockWireTechnology(1, {1U, 2U});
   if (!technology) {
     FAIL() << "Clock routing technology unavailable";
@@ -391,87 +336,29 @@ TEST(ClockRouteClearance, UpperBypassSharesMacroCapacityAndClearsSpecialNetMetal
 
 TEST(ClockRouteClearance, FixedClockBufferPinMetalRemainsObstacleForOtherClockNets)
 {
-  idb::IdbLayout layout;
-  idb::IdbDesign design(&layout);
-  layout.get_units()->set_microns_dbu(100);
-  std::array<idb::IdbLayerRouting*, 3> layers{};
-  const std::array names{"base", "cross", "bypass"};
-  for (std::size_t i = 0; i < layers.size(); ++i) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(names[i], "ROUTING"));
-    ASSERT_NE(layer, nullptr);
-    layer->set_direction(i == 1U ? idb::IdbLayerDirection::kHorizontal : idb::IdbLayerDirection::kVertical);
-    layer->set_width(4);
-    layer->set_pitch({idb::IdbLayerOrientType::kBothXY, 10, 10});
-    layer->set_offset({idb::IdbLayerOrientType::kBothXY, 0, 0});
-    layer->set_resistance(0.5);
-    layer->set_capacitance(0.01);
-    layer->set_edge_capacitance(0.01);
-    layout.get_layers()->add_routing_layer(layer);
-    layers[i] = layer;
-    if (i > 0U) {
-      auto* via = layout.get_via_list()->add_via(names[i])->get_instance();
-      via->set_default(true);
-      via->set_resistance(1.0);
-      via->get_bottom_layer_shape()->set_layer(layers[i - 1U]);
-      via->get_top_layer_shape()->set_layer(layer);
-      via->get_bottom_layer_shape()->add_rect(-2, -2, 2, 2);
-      via->get_top_layer_shape()->add_rect(-2, -2, 2, 2);
-    }
-  }
-
-  auto* buf_master = layout.get_cell_master_list()->set_cell_master("FIXED_CLK_BUF");
-  ASSERT_NE(buf_master, nullptr);
-  buf_master->set_type(idb::CellMasterType::kCore);
-  buf_master->set_width(40);
-  buf_master->set_height(40);
-  auto* term_a = buf_master->add_term("A");
-  ASSERT_NE(term_a, nullptr);
-  term_a->set_direction(idb::IdbConnectDirection::kInput);
-  auto* shape_a = term_a->add_port()->add_layer_shape();
-  shape_a->set_layer(layers[2]);
-  shape_a->add_rect(14, 10, 26, 30);
-  auto* term_y = buf_master->add_term("Y");
-  ASSERT_NE(term_y, nullptr);
-  term_y->set_direction(idb::IdbConnectDirection::kOutput);
-  auto* shape_y = term_y->add_port()->add_layer_shape();
-  shape_y->set_layer(layers[2]);
-  shape_y->add_rect(28, 10, 34, 30);
-
-  auto* sink_master = layout.get_cell_master_list()->set_cell_master("FIXED_SINK");
-  ASSERT_NE(sink_master, nullptr);
-  sink_master->set_type(idb::CellMasterType::kCore);
-  sink_master->set_width(20);
-  sink_master->set_height(20);
-  auto* term_clk = sink_master->add_term("CLK");
-  ASSERT_NE(term_clk, nullptr);
-  term_clk->set_direction(idb::IdbConnectDirection::kInput);
-  auto* shape_clk = term_clk->add_port()->add_layer_shape();
-  shape_clk->set_layer(layers[2]);
-  shape_clk->add_rect(8, 8, 12, 12);
-
-  auto* fixed_buf = design.get_instance_list()->add_instance("fixed_buf");
-  ASSERT_NE(fixed_buf, nullptr);
-  fixed_buf->set_cell_master(buf_master);
-  ASSERT_TRUE(design.placeInstance("fixed_buf", 130, 130, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kFixed));
-  auto* sink_inst = design.get_instance_list()->add_instance("sink_inst");
-  ASSERT_NE(sink_inst, nullptr);
-  sink_inst->set_cell_master(sink_master);
-  ASSERT_TRUE(design.placeInstance("sink_inst", 190, 140, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kPlaced));
-  auto* pin_a = fixed_buf->get_pin_list()->find_pin_by_term("A");
-  auto* pin_y = fixed_buf->get_pin_list()->find_pin_by_term("Y");
-  auto* pin_clk = sink_inst->get_pin_list()->find_pin_by_term("CLK");
-  ASSERT_NE(pin_a, nullptr);
-  ASSERT_NE(pin_y, nullptr);
-  ASSERT_NE(pin_clk, nullptr);
-  auto* buf_in_net = design.get_net_list()->add_net("buf_in_net", idb::IdbConnectType::kClock);
-  auto* buf_out_net = design.get_net_list()->add_net("buf_out_net", idb::IdbConnectType::kClock);
-  buf_in_net->add_instance_pin(pin_a);
-  buf_out_net->add_instance_pin(pin_y);
-  buf_out_net->add_instance_pin(pin_clk);
-
+  test::PhysicalFixture db(100);
+  const auto layers = makeBypassStack(db, false);
+  const auto buf = db.master("FIXED_CLK_BUF", 40, 40);
+  ASSERT_TRUE(buf);
+  ASSERT_TRUE(db.pin(buf, "A", Direction::kInput, layers[2], {14, 10, 26, 30}));
+  ASSERT_TRUE(db.pin(buf, "Y", Direction::kOutput, layers[2], {28, 10, 34, 30}));
+  const auto sink = db.master("FIXED_SINK", 20, 20);
+  ASSERT_TRUE(sink);
+  ASSERT_TRUE(db.pin(sink, "CLK", Direction::kInput, layers[2], {8, 8, 12, 12}));
+  const auto fixed_buf = db.place("fixed_buf", buf, 130, 130, eccdb::DesignPlacementStatus::kFixed);
+  const auto sink_inst = db.place("sink_inst", sink, 190, 140);
+  ASSERT_TRUE(fixed_buf && sink_inst);
+  const auto pin_a = db.nets().findInstanceTerm(fixed_buf, "A");
+  const auto pin_y = db.nets().findInstanceTerm(fixed_buf, "Y");
+  const auto pin_clk = db.nets().findInstanceTerm(sink_inst, "CLK");
+  ASSERT_TRUE(pin_a && pin_y && pin_clk);
+  const auto buf_in_net = db.nets().createNet({.name = "buf_in_net", .use = eccdb::DesignSignalUse::kClock});
+  const auto buf_out_net = db.nets().createNet({.name = "buf_out_net", .use = eccdb::DesignSignalUse::kClock});
+  db.nets().connect(pin_a, buf_in_net);
+  db.nets().connect(pin_y, buf_out_net);
+  db.nets().connect(pin_clk, buf_out_net);
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(db.source());
   const auto technology = wrapper.queryClockWireTechnology(1, {1U, 2U});
   if (!technology.has_value()) {
     FAIL() << "Clock routing technology unavailable";
@@ -536,100 +423,58 @@ TEST(ClockRouteClearance, FixedClockBufferPinMetalRemainsObstacleForOtherClockNe
 
 TEST(ClockRouteClearance, NarrowOffTrackMacroPinExpandBuildsLayeredRcAndCapacitance)
 {
-  idb::IdbLayout layout;
-  idb::IdbDesign design(&layout);
-  layout.get_units()->set_microns_dbu(1000);
-  auto* die = layout.get_die();
-  ASSERT_NE(die, nullptr);
-  die->add_point(0, 0);
-  die->add_point(10000, 10000);
-
-  std::array<idb::IdbLayerRouting*, 3> layers{};
+  test::PhysicalFixture db(1000);
+  db.design().globalStorage().setDieArea({.boundary = {{0, 0}, {10000, 10000}}});
+  ASSERT_FALSE(db.design().globalStorage().dieArea().boundary.empty());
+  std::array<eccdb::TechRoutingLayerId, 3> layers;
   const std::array names{"MET1", "MET2", "MET3"};
   for (std::size_t i = 0; i < layers.size(); ++i) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(names[i], "ROUTING"));
-    ASSERT_NE(layer, nullptr);
-    layer->set_direction(i == 1U ? idb::IdbLayerDirection::kVertical : idb::IdbLayerDirection::kHorizontal);
-    layer->set_width(i == 0U ? 90 : 100);
-    layer->set_pitch({idb::IdbLayerOrientType::kBothXY, 200, 200});
-    layer->set_offset({idb::IdbLayerOrientType::kBothXY, 100, 100});
-    layer->set_resistance(0.1);
-    layer->set_capacitance(0.0001);
-    layer->set_edge_capacitance(0.00005);
-    layout.get_layers()->add_routing_layer(layer);
-    layers[i] = layer;
-    if (i > 0U) {
-      auto* via = layout.get_via_list()->add_via(std::string("VIA") + std::to_string(i))->get_instance();
-      via->set_default(true);
-      via->set_resistance(2.5);
-      via->get_bottom_layer_shape()->set_layer(layers[i - 1U]);
-      via->get_top_layer_shape()->set_layer(layer);
-      if (i == 1U) {
-        via->get_bottom_layer_shape()->add_rect(-85, -50, 85, 50);
-        via->get_top_layer_shape()->add_rect(-50, -85, 50, 85);
-      } else {
-        via->get_bottom_layer_shape()->add_rect(-50, -85, 50, 85);
-        via->get_top_layer_shape()->add_rect(-85, -50, 85, 50);
-      }
+    eccdb::TechCutLayerId cut;
+    if (i > 0) {
+      cut = db.technology().createCutLayer({.name = "cut" + std::to_string(i)});
+    }
+    layers[i] = db.layer(names[i], {.direction = i == 1 ? LayerDirection::kVertical : LayerDirection::kHorizontal,
+                                    .width = i == 0 ? 90 : 100,
+                                    .pitch_x = 200,
+                                    .pitch_y = 200,
+                                    .offset_x = 100,
+                                    .offset_y = 100,
+                                    .resistance = 0.1,
+                                    .capacitance = 0.0001,
+                                    .edge_capacitance = 0.00005});
+    ASSERT_TRUE(layers[i]);
+    if (i > 0) {
+      const eccdb::Rect h{-85, -50, 85, 50};
+      const eccdb::Rect v{-50, -85, 50, 85};
+      db.via("VIA" + std::to_string(i), layers[i - 1], cut, layers[i], i == 1 ? h : v, i == 1 ? v : h, 2.5);
     }
   }
 
-  auto* macro_master = layout.get_cell_master_list()->set_cell_master("NARROW_SRAM");
-  ASSERT_NE(macro_master, nullptr);
-  macro_master->set_type(idb::CellMasterType::kBlock);
-  macro_master->set_width(4000);
-  macro_master->set_height(4000);
-  auto* clk_term = macro_master->add_term("CLK");
-  ASSERT_NE(clk_term, nullptr);
-  clk_term->set_direction(idb::IdbConnectDirection::kInput);
-  clk_term->set_average_position(2380, 205);
-  auto* clk_port = clk_term->add_port();
-  for (auto* layer : layers) {
-    auto* shape = clk_port->add_layer_shape();
-    shape->set_layer(layer);
+  const auto macro = db.master("NARROW_SRAM", 4000, 4000, eccdb::LibraryCellMasterType::kBlock);
+  ASSERT_TRUE(macro);
+  const auto clk_term = db.library().masterTermStorage().createMasterTerm(macro, {.name = "CLK", .direction = Direction::kInput});
+  ASSERT_TRUE(clk_term);
+  eccdb::LibraryMasterPort port;
+  for (auto layer : layers) {
     // Local width 180 DBU centered at x=2380 (global 3380: off V-track 3300/3500).
-    shape->add_rect(2290, 0, 2470, 410);
-    auto* obs = macro_master->add_obs()->add_obs_layer()->get_shape();
-    obs->set_layer(layer);
-    obs->add_rect(0, 0, 2240, 4000);
-    obs->add_rect(2520, 0, 4000, 4000);
-    obs->add_rect(2240, 460, 2520, 4000);
+    port.layer_clauses.push_back({.layer = eccdb::TechLayerId{layer.entity()}, .geometry = {.rects = {{2290, 0, 2470, 410}}}});
+    db.obs(macro, layer, {{0, 0, 2240, 4000}, {2520, 0, 4000, 4000}, {2240, 460, 2520, 4000}});
   }
-
-  auto* drv_master = layout.get_cell_master_list()->set_cell_master("CLK_DRV");
-  ASSERT_NE(drv_master, nullptr);
-  drv_master->set_type(idb::CellMasterType::kCore);
-  drv_master->set_width(400);
-  drv_master->set_height(400);
-  auto* drv_term = drv_master->add_term("Y");
-  ASSERT_NE(drv_term, nullptr);
-  drv_term->set_direction(idb::IdbConnectDirection::kOutput);
-  drv_term->set_average_position(200, 200);
-  auto* drv_shape = drv_term->add_port()->add_layer_shape();
-  drv_shape->set_layer(layers[1]);
-  drv_shape->add_rect(100, 100, 300, 300);
-
-  auto* macro_inst = design.get_instance_list()->add_instance("u_sram");
-  ASSERT_NE(macro_inst, nullptr);
-  macro_inst->set_cell_master(macro_master);
-  ASSERT_TRUE(design.placeInstance("u_sram", 1000, 3200, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kFixed));
-
-  auto* drv_inst = design.get_instance_list()->add_instance("u_drv");
-  ASSERT_NE(drv_inst, nullptr);
-  drv_inst->set_cell_master(drv_master);
-  ASSERT_TRUE(design.placeInstance("u_drv", 3100, 1900, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kPlaced));
-
-  auto* clk_pin = macro_inst->get_pin_list()->find_pin_by_term("CLK");
-  auto* drv_pin = drv_inst->get_pin_list()->find_pin_by_term("Y");
-  ASSERT_NE(clk_pin, nullptr);
-  ASSERT_NE(drv_pin, nullptr);
-  auto* idb_net = design.get_net_list()->add_net("clk_leaf", idb::IdbConnectType::kClock);
-  idb_net->add_instance_pin(drv_pin);
-  idb_net->add_instance_pin(clk_pin);
-
+  ASSERT_TRUE(db.library().masterPortStorage().createMasterPort(clk_term, port));
+  const auto driver = db.master("CLK_DRV", 400, 400);
+  ASSERT_TRUE(driver);
+  ASSERT_TRUE(db.pin(driver, "Y", Direction::kOutput, layers[1], {100, 100, 300, 300}));
+  const auto macro_inst = db.place("u_sram", macro, 1000, 3200, eccdb::DesignPlacementStatus::kFixed);
+  const auto drv_inst = db.place("u_drv", driver, 3100, 1900);
+  ASSERT_TRUE(macro_inst && drv_inst);
+  const auto clk_pin = db.nets().findInstanceTerm(macro_inst, "CLK");
+  const auto drv_pin = db.nets().findInstanceTerm(drv_inst, "Y");
+  ASSERT_TRUE(clk_pin && drv_pin);
+  const auto clk_net = db.nets().createNet({.name = "clk_leaf", .use = eccdb::DesignSignalUse::kClock});
+  db.nets().connect(drv_pin, clk_net);
+  db.nets().connect(clk_pin, clk_net);
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(db.source());
 
   FastStaContext context;
   context.wrapper = &wrapper;

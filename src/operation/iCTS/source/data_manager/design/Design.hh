@@ -24,6 +24,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -90,6 +91,8 @@ struct AbsorbedPreexistingInst
 {
   std::string inst_name;
   std::set<std::string> pin_names;
+  std::string original_master;
+  Point<int> original_location;
 };
 
 struct ClockGateBufferMove
@@ -172,6 +175,33 @@ class Design
   // members, but remain alive in this Design until reset/destruction so enclosing
   // timing undo journals cannot retain dangling instance/pin/net references.
   auto retireDisconnectedClockBuffer(Clock& clock, Inst& inst, Net& output_net, const InstEditContext& constraints) -> DesignTopologyRetirementStatus;
+  // Only the reader may register endpoints outside the clock model. Opaque
+  // generation-bearing handles keep later name reuse from authorizing a pin.
+  struct InputBypassPin
+  {
+    std::uint64_t net;
+    std::uint64_t term;
+    bool is_instance;
+    auto operator==(const InputBypassPin&) const -> bool = default;
+  };
+  using InputNetBypass = std::map<std::string, std::vector<InputBypassPin>>;
+  auto inputNetBypass() const -> const InputNetBypass& { return _input_net_bypass; }
+  // Only traced input stages can disappear during normalization. A chain
+  // can be contracted in several steps, so keep the original physical IDs
+  // separately from the mutable clock graph.
+  using InputStagePins = std::map<std::string, InputBypassPin>;
+  auto inputStagePins() const -> const InputStagePins& { return _input_stage_pins; }
+  void rememberInputObjects(InputNetBypass bypass = {}, InputStagePins stages = {});
+  // Only call after physical commit. Transfer preallocated nodes without
+  // changing the reader's bypass table or accepting unrelated name collisions.
+  void rememberPublishedObjects(std::set<std::string>&& instances, std::set<std::string>&& nets) noexcept
+  {
+    _input_insts.merge(instances);
+    _input_nets.merge(nets);
+  }
+  auto isInputInst(const std::string& name) const -> bool { return _input_insts.contains(name); }
+  auto isInputNet(const std::string& name) const -> bool { return _input_nets.contains(name); }
+  auto protectsConnections(const Net& net) const -> bool;
   auto applyEditConstraints(const SdcClockData& constraints) -> void;
   auto edit_constraints_resolved() const -> bool { return _edit_constraints_resolved; }
   auto dont_touch_insts() const -> const std::set<std::string>& { return _dont_touch_insts; }
@@ -215,6 +245,10 @@ class Design
   std::unordered_map<std::string_view, Net*> _net_by_name;
   ClockDAG _clock_dag;
   bool _edit_constraints_resolved = false;
+  InputNetBypass _input_net_bypass;
+  InputStagePins _input_stage_pins;
+  std::set<std::string> _input_insts;
+  std::set<std::string> _input_nets;
   std::set<std::string> _dont_touch_insts;
   std::set<std::string> _size_only_insts;
   std::set<std::string> _dont_touch_nets;

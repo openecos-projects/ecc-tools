@@ -16,8 +16,6 @@ add_executable(idrc_case_runner ${IDRC_TEST}/drc_case_runner.cpp)
 target_link_libraries(idrc_case_runner PRIVATE idrc_case idrc_rule_validator)
 add_test(NAME idrc_incremental COMMAND idrc_case_runner --incremental)
 
-# Four cases currently fail on known RuleValidator cluster-partition defects; see
-# "Known failing cases" in README.md.
 set(IDRC_CASE_LIST
     cut_same_layer_spacing
     cut_same_layer_spacing_control
@@ -30,6 +28,7 @@ set(IDRC_CASE_LIST
     minimum_area_cluster_split
     minimum_area_split_polygon
     minimum_area_split_polygon_control
+    minimum_area_split_violation
     minimum_width
     out_of_die
     prl_spacing_at_minimum
@@ -45,5 +44,5 @@ add_test(NAME idrc_case_bad_no_expectation COMMAND idrc_case_runner ${IDRC_TEST}
 set_tests_properties(idrc_case_bad_no_expectation PROPERTIES PASS_REGULAR_EXPRESSION "no expectation; write 'expect none'")
 
 add_executable(idrc_summary_test drc_summary_test.cpp)
-target_link_libraries(idrc_summary_test PRIVATE idrc_interface idrc_data_manager idm)
+target_link_libraries(idrc_summary_test PRIVATE idrc_interface idrc_data_manager)
 add_test(NAME idrc_summary_test COMMAND idrc_summary_test)

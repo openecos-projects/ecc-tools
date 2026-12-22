@@ -36,29 +36,21 @@
 
 #include "Config.hh"
 #include "ConstraintBudgets.hh"
+#include "CtsDesignSource.hh"
 #include "DataManager.hpp"
 #include "Database.hpp"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbLayout.h"
-#include "IdbPins.h"
-#include "IdbTerm.h"
-#include "IdbUnits.h"
+#include "EccdbFixture.hh"
 #include "IstaConstraintReader.hh"
 #include "STAInterface.hpp"
 #include "TimingConstraints.hh"
-#include "def_service.h"
-#include "dm_config.h"
+#include "adapters/ista/STAInterfaceEccdb.h"
 #include "graph/Graph.hpp"
 #include "gtest/gtest.h"
-#include "idm.h"
-#include "lef_service.h"
 #include "liberty/LibertyCell.hpp"
 #include "liberty/LibertyLibrary.hpp"
 #include "network/Network.hpp"
 #include "sdc/Sdc.hpp"
+#include "session/ChipSession.h"
 
 namespace icts_test {
 namespace {
@@ -87,58 +79,32 @@ class NativeStaConstraintsTestInterface : public testing::Test
     auto directory = (std::filesystem::temp_directory_path() / "icts-native-constraints-XXXXXX").string();
     ASSERT_NE(mkdtemp(directory.data()), nullptr);
     _directory = directory;
-    dmInst->set_idb_lef_service(&_lef);
-    dmInst->set_idb_def_service(&_def);
-    dmInst->get_config().set_thread_number(1);
-    auto* layout = _lef.get_layout();
-    layout->get_units()->set_microns_dbu(1000);
-    auto* design = _def.get_design();
-    design->set_design_name("top");
-    auto* master = layout->get_cell_master_list()->set_cell_master("BUF");
-    master->set_width(1000U);
-    master->set_height(1000U);
-    for (const auto* name : {"A", "Y"}) {
-      auto* term = master->add_term(name);
-      term->set_direction(std::string(name) == "A" ? idb::IdbConnectDirection::kInput : idb::IdbConnectDirection::kOutput);
-      term->set_type(idb::IdbConnectType::kSignal);
-    }
-    auto* inst = design->get_instance_list()->add_instance("u0");
-    inst->set_cell_master(master);
-    auto* mid_driver = design->get_instance_list()->add_instance("u_mid_drv");
-    mid_driver->set_cell_master(master);
-    auto* mid_load = design->get_instance_list()->add_instance("u_mid_load");
-    mid_load->set_cell_master(master);
-    auto* mid_net = design->createOrFindNet("mid", idb::IdbConnectType::kSignal);
-    ASSERT_TRUE(design->connectPinToNet(mid_driver->get_pin_by_term("Y"), mid_net));
-    ASSERT_TRUE(design->connectPinToNet(mid_load->get_pin_by_term("A"), mid_net));
-    for (const auto* name : {"clk", "out", "mode", "extra"}) {
-      auto* port = design->get_io_pin_list()->add_pin_list(name);
-      port->set_as_io();
-      auto* term = port->set_term();
-      term->set_direction(std::string(name) == "out" ? idb::IdbConnectDirection::kOutput : idb::IdbConnectDirection::kInput);
-      term->set_type(idb::IdbConnectType::kSignal);
-      auto* net = design->createOrFindNet(name, idb::IdbConnectType::kSignal);
-      ASSERT_TRUE(design->connectPinToNet(port, net));
-      if (std::string(name) == "clk") {
-        ASSERT_TRUE(design->connectPinToNet(inst->get_pin_by_term("A"), net));
-      } else if (std::string(name) == "out") {
-        ASSERT_TRUE(design->connectPinToNet(inst->get_pin_by_term("Y"), net));
-      } else if (std::string(name) == "extra") {
-        ASSERT_TRUE(design->connectPinToNet(mid_driver->get_pin_by_term("A"), net));
-      }
+    _db.design().globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+    const auto buf = addCell("BUF", {"A"}, {"Y"});
+    const auto inst = instance("u0", buf);
+    const auto mid_driver = instance("u_mid_drv", buf);
+    const auto mid_load = instance("u_mid_load", buf);
+    const auto mid = net("mid");
+    connect(mid_driver, "Y", mid);
+    connect(mid_load, "A", mid);
+    for (const std::string name : {"clk", "out", "mode", "extra"}) {
+      const auto signal = net(name);
+      port(name, signal, name == "out");
+      if (name == "clk")
+        connect(inst, "A", signal);
+      if (name == "out")
+        connect(inst, "Y", signal);
+      if (name == "extra")
+        connect(mid_driver, "A", signal);
     }
     ASSERT_TRUE(loadLibrary(kLibrary));
   }
 
   void TearDown() override
   {
-    if (ista::DataManager::isInitialized()) {
-      ista::STAInterface::getInst().destroySTA();
-    }
-    dmInst->set_idb_lef_service(_saved_lef);
-    dmInst->set_idb_def_service(_saved_def);
-    dmInst->get_config() = _saved_config;
-    static_cast<void>(dmInst->readLib({}));
+    auto& sta = ista::STAInterface::getInst();
+    sta.abortSTA();
+    eccdb::adapters::bindStaSource(sta, nullptr);
     std::error_code error;
     std::filesystem::remove_all(_directory, error);
   }
@@ -147,32 +113,103 @@ class NativeStaConstraintsTestInterface : public testing::Test
   {
     const auto path = (_directory / "test.lib").string();
     std::ofstream(path) << contents;
-    dmInst->get_config().set_lib_paths({path});
-    return dmInst->readLib({path});
+    return _db.loadLiberty({path});
+  }
+
+  auto addCell(const std::string& name, std::initializer_list<std::string> inputs, std::initializer_list<std::string> outputs) -> eccdb::LibraryCellMasterId
+  {
+    auto& library = _db.library();
+    const auto master
+        = library.cellMasterStorage().createCellMaster({.name = name, .type = eccdb::LibraryCellMasterType::kCore, .width = 1000, .height = 1000});
+    for (const auto& pin : inputs) {
+      EXPECT_TRUE(library.masterTermStorage().createMasterTerm(
+          master, {.name = pin,
+                   .direction = eccdb::LibraryMasterTermDirection::kInput,
+                   .use = pin == "CK" ? eccdb::LibraryMasterTermUse::kClock : eccdb::LibraryMasterTermUse::kSignal}));
+    }
+    for (const auto& pin : outputs) {
+      EXPECT_TRUE(library.masterTermStorage().createMasterTerm(master, {.name = pin, .direction = eccdb::LibraryMasterTermDirection::kOutput}));
+    }
+    return master;
+  }
+
+  auto instance(const std::string& name, eccdb::LibraryCellMasterId master) -> eccdb::DesignInstanceId
+  {
+    return _db.design().netlistStorage().createInstance({.name = name, .master = master});
+  }
+
+  auto net(const std::string& name, eccdb::DesignSignalUse use = eccdb::DesignSignalUse::kSignal) -> eccdb::DesignNetId
+  {
+    return _db.design().netlistStorage().createNet({.name = name, .use = use});
+  }
+
+  void port(const std::string& name, eccdb::DesignNetId id, bool output = false)
+  {
+    auto& nets = _db.design().netlistStorage();
+    const auto pin = nets.createBlockTerm(
+        {.name = name, .direction = output ? eccdb::DesignBlockTermDirection::kOutput : eccdb::DesignBlockTermDirection::kInput, .use = nets.net(id).use});
+    nets.connect(pin, id);
+  }
+
+  void connect(eccdb::DesignInstanceId inst, const std::string& pin, eccdb::DesignNetId id)
+  {
+    auto& nets = _db.design().netlistStorage();
+    nets.connect(nets.findInstanceTerm(inst, pin), id);
+  }
+
+  void bind(const std::string& path)
+  {
+    eccdb::adapters::bindStaSource(ista::STAInterface::getInst(), &_db.context(), {.liberty_libraries = _db.libraries(), .sdc_path = path});
   }
 
   auto read(const std::string& commands) -> icts::SdcClockData
   {
     const auto path = (_directory / "test.sdc").string();
     std::ofstream(path) << commands;
-    dmInst->get_config().get_sdc_path() = path;
-    const auto generation = dmInst->get_liberty_generation();
-    auto result = icts::IstaConstraintReader::read(_directory.string());
+    const auto libraries = _db.libraries();
+    const auto result = _db.source(path)->readClockData(_directory.string());
     EXPECT_FALSE(ista::DataManager::isInitialized());
     EXPECT_FALSE(ista::STAInterface::getInst().isInitialized());
     EXPECT_FALSE(ista::STAInterface::getInst().isModelReady());
     EXPECT_FALSE(ista::STAInterface::getInst().isTimingReady());
-    EXPECT_EQ(dmInst->get_liberty_generation(), generation);
+    EXPECT_EQ(_db.libraries(), libraries);
     return result;
   }
 
-  idb::IdbLefService* _saved_lef = dmInst->get_idb_lef_service();
-  idb::IdbDefService* _saved_def = dmInst->get_idb_def_service();
-  idm::DataConfig _saved_config = dmInst->get_config();
-  idb::IdbLefService _lef;
-  idb::IdbDefService _def{_lef.get_layout()};
+  icts::test::EccdbFixture _db;
   std::filesystem::path _directory;
 };
+
+TEST_F(NativeStaConstraintsTestInterface, PinTargetsPreserveTopLevelNamesAndExcludeNonSignalPorts)
+{
+  auto& nets = _db.design().netlistStorage();
+  const auto leaf = net("leaf", eccdb::DesignSignalUse::kClock);
+  const auto ff = instance("hier/u_reg", addCell("FF", {"CK"}, {"Q"}));
+  connect(ff, "CK", leaf);
+  port("clk/io", leaf);
+  port("clk:port", leaf);
+  // A mixed-use connection does not turn a non-signal terminal into an SDC source.
+  for (const auto& [name, use] : {std::pair{"power", eccdb::DesignSignalUse::kPower}, std::pair{"ground", eccdb::DesignSignalUse::kGround},
+                                  std::pair{"analog", eccdb::DesignSignalUse::kAnalog}}) {
+    const auto term = nets.createBlockTerm({.name = name, .direction = eccdb::DesignBlockTermDirection::kInput, .use = use});
+    nets.connect(term, leaf);
+  }
+  auto source = _db.source();
+  const auto trace = [&](const std::string& name) {
+    icts::SdcClockData data;
+    data.clocks.push_back({.kind = icts::SdcClockDecl::Kind::kPrimary, .clock_name = "CLK", .targets = {{.kind = icts::SdcObjectKind::kPin, .name = name}}});
+    return source->traceSdcClocks({.clock_data = &data});
+  };
+  for (const auto* name : {"hier/u_reg/CK", "hier/u_reg:CK", "clk/io", "clk:port"}) {
+    const auto result = trace(name);
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(result.output.clock_targets.size(), 1U) << name;
+  }
+  for (const auto* name : {"power", "ground", "analog"}) {
+    const auto result = trace(name);
+    EXPECT_TRUE(result.output.clock_targets.empty()) << name;
+  }
+}
 
 TEST_F(NativeStaConstraintsTestInterface, SinglePassReadResolvesEditProtectionIncludesAndGlobs)
 {
@@ -400,7 +437,7 @@ TEST_F(NativeStaConstraintsTestInterface, NeverDestroysAnotherOwnersSession)
   ista::DataManager::initInst();
   auto& network = ista::DataManager::getInst().getDatabase().network();
   network.setName("external_owner");
-  const auto data = icts::IstaConstraintReader::read(_directory.string());
+  const auto data = _db.source((_directory / "missing.sdc").string())->readClockData(_directory.string());
   EXPECT_FALSE(data.ok());
   EXPECT_TRUE(ista::DataManager::isInitialized());
   EXPECT_EQ(network.name(), "external_owner");
@@ -412,10 +449,9 @@ TEST_F(NativeStaConstraintsTestInterface, FailedNativeInitializationCanBeCleaned
 {
   const auto sdc = (_directory / "valid.sdc").string();
   std::ofstream(sdc) << "set_max_fanout 8 top\n";
-  dmInst->get_config().get_sdc_path() = sdc;
   const auto obstruction = (_directory / "obstruction").string();
   std::ofstream(obstruction) << "not a directory";
-  const auto failed = icts::IstaConstraintReader::read(obstruction);
+  const auto failed = _db.source(sdc)->readClockData(obstruction);
   EXPECT_FALSE(failed.ok());
   EXPECT_FALSE(ista::DataManager::isInitialized());
   EXPECT_FALSE(ista::STAInterface::getInst().isInitialized());
@@ -424,12 +460,16 @@ TEST_F(NativeStaConstraintsTestInterface, FailedNativeInitializationCanBeCleaned
 
 TEST_F(NativeStaConstraintsTestInterface, NativeNetworkErrorsReturnStatusWithoutExiting)
 {
-  auto* term = _def.get_design()->get_io_pin_list()->find_pin("clk")->get_term();
-  term->set_direction(idb::IdbConnectDirection::kNone);
+  auto& nets = _db.design().netlistStorage();
+  const auto id = nets.findBlockTerm("clk");
+  auto term = nets.blockTerm(id);
+  term.direction = eccdb::DesignBlockTermDirection::kNone;
+  nets.updateBlockTerm(id, term);
   const auto failed = read("set_max_fanout 8 top\n");
   EXPECT_FALSE(failed.ok());
   EXPECT_TRUE(failed.clocks.empty());
-  term->set_direction(idb::IdbConnectDirection::kInput);
+  term.direction = eccdb::DesignBlockTermDirection::kInput;
+  nets.updateBlockTerm(id, term);
   EXPECT_TRUE(read("set_max_fanout 8 top\n").ok());
 }
 
@@ -437,7 +477,7 @@ TEST_F(NativeStaConstraintsTestInterface, ConstraintInitializationLinksButDoesNo
 {
   const auto path = (_directory / "model.sdc").string();
   std::ofstream(path) << "create_clock -name C -period 10 [get_ports clk]\n";
-  dmInst->get_config().get_sdc_path() = path;
+  bind(path);
   auto& sta = ista::STAInterface::getInst();
   std::string diagnostic;
   ASSERT_TRUE(sta.tryInitConstraints({{"-temp_directory_path", _directory.string()}, {"-thread_number", int32_t{1}}}, diagnostic)) << diagnostic;
@@ -481,7 +521,7 @@ set_timing_derate -late 1.0
 set_timing_derate -early 0.95
 set_max_fanout 8 [current_design]
 )sdc";
-  dmInst->get_config().get_sdc_path() = path;
+  bind(path);
   const std::map<std::string, std::any> config{{"-temp_directory_path", _directory.string()}, {"-thread_number", int32_t{1}}};
   auto& sta = ista::STAInterface::getInst();
   std::string diagnostic;
@@ -534,31 +574,40 @@ set_max_fanout 8 [current_design]
 TEST_F(NativeStaConstraintsTestInterface, RecordsFirstFullNetworkPromotion)
 {
   const auto path = (_directory / "promotion.sdc").string();
-  std::ofstream(path) << "get_ports clk\nget_nets *\nget_cells *\n";
-  dmInst->get_config().get_sdc_path() = path;
+  std::ofstream(path) << "set inputs [get_ports clk]\ncreate_clock -name C -period 10 $inputs\n"
+                         "get_nets *\nget_cells *\nset_case_analysis 0 $inputs\n";
+  bind(path);
   auto& sta = ista::STAInterface::getInst();
   std::string diagnostic;
   ASSERT_TRUE(sta.tryInitConstraints({{"-temp_directory_path", _directory.string()}, {"-thread_number", int32_t{1}}}, diagnostic, true)) << diagnostic;
   EXPECT_FALSE(STADM.hasDeferredSdcNetwork());
   EXPECT_EQ(STADM.sdcNetworkRequests(), 1U);
   EXPECT_EQ(STADM.firstSdcNetworkPromotionCommand(), "get_nets");
+  EXPECT_TRUE(STADM.getDatabase().network().instances().contains("u0"));
+  const auto snapshot = icts::IstaConstraintReader::snapshot(STADM.getDatabase());
+  ASSERT_EQ(snapshot.clocks.size(), 1U);
+  EXPECT_EQ(snapshot.clocks.front().clock_name, "C");
+  ASSERT_EQ(snapshot.case_analyses.size(), 1U);
+  ASSERT_EQ(snapshot.case_analyses.front().objects.size(), 1U);
+  EXPECT_EQ(snapshot.case_analyses.front().objects.front().name, "clk");
   sta.destroySTA();
 }
 
-TEST_F(NativeStaConstraintsTestInterface, RejectsAStaleSharedLibertyGenerationWithoutCreatingSession)
+TEST_F(NativeStaConstraintsTestInterface, KeepsBoundLibraryAndRejectsMissingSignalModel)
 {
   const auto path = (_directory / "stale.sdc").string();
   std::ofstream(path) << "set_max_fanout 8 top\n";
-  dmInst->get_config().get_sdc_path() = path;
-  const auto generation = dmInst->get_liberty_generation();
-  dmInst->get_config().set_lib_paths({(_directory / "missing.lib").string()});
-  const auto data = icts::IstaConstraintReader::read(_directory.string());
+  const auto original = _db.source(path);
+  std::string other = kLibrary;
+  other.replace(other.find("BUF"), 3, "INV");
+  ASSERT_TRUE(loadLibrary(other));
+  const auto data = _db.source(path)->readClockData(_directory.string());
   EXPECT_FALSE(data.ok());
   EXPECT_FALSE(ista::DataManager::isInitialized());
   EXPECT_TRUE(data.electrical_limits.empty());
-  EXPECT_EQ(dmInst->get_liberty_generation(), generation);
   ASSERT_FALSE(data.diagnostics.empty());
-  EXPECT_EQ(data.diagnostics.front(), "native_sta_import:stale_liberty_generation");
+  EXPECT_NE(data.diagnostics.front().find("BUF"), std::string::npos);
+  EXPECT_TRUE(original->readClockData(_directory.string()).ok());
 }
 
 TEST_F(NativeStaConstraintsTestInterface, RepeatedDesignConstraintsKeepTheNativeLastValue)
@@ -577,8 +626,7 @@ TEST_F(NativeStaConstraintsTestInterface, RepeatedDesignConstraintsKeepTheNative
 
 TEST_F(NativeStaConstraintsTestInterface, MissingFileDoesNotCreateSession)
 {
-  dmInst->get_config().get_sdc_path() = (_directory / "missing.sdc").string();
-  const auto data = icts::IstaConstraintReader::read(_directory.string());
+  const auto data = _db.source((_directory / "missing.sdc").string())->readClockData(_directory.string());
   EXPECT_FALSE(data.ok());
   EXPECT_FALSE(ista::DataManager::isInitialized());
   EXPECT_TRUE(data.clocks.empty());
@@ -586,22 +634,9 @@ TEST_F(NativeStaConstraintsTestInterface, MissingFileDoesNotCreateSession)
 
 TEST_F(NativeStaConstraintsTestInterface, DontTouchNetworkPropagatesAcrossCombinationalBuffersAndStopsAtSequentialPins)
 {
-  auto* design = _def.get_design();
-  auto* master = _lef.get_layout()->get_cell_master_list()->find_cell_master("BUF");
-  ASSERT_NE(master, nullptr);
-  auto* ff_master = _lef.get_layout()->get_cell_master_list()->set_cell_master("DFF");
-  ff_master->set_width(1000U);
-  ff_master->set_height(1000U);
-  auto* ck_term = ff_master->add_term("CK");
-  ck_term->set_direction(idb::IdbConnectDirection::kInput);
-  ck_term->set_type(idb::IdbConnectType::kClock);
-  auto* d_term = ff_master->add_term("D");
-  d_term->set_direction(idb::IdbConnectDirection::kInput);
-  d_term->set_type(idb::IdbConnectType::kSignal);
-  auto* q_term = ff_master->add_term("Q");
-  q_term->set_direction(idb::IdbConnectDirection::kOutput);
-  q_term->set_type(idb::IdbConnectType::kSignal);
-
+  const auto master = _db.library().cellMasterStorage().findCellMaster("BUF");
+  ASSERT_TRUE(master);
+  const auto ff_master = addCell("DFF", {"CK", "D"}, {"Q"});
   const std::string chain_lib = std::string(kLibrary).substr(0, std::string(kLibrary).rfind('}'))
                                 + "  cell(DFF) {\n"
                                   "    area : 2;\n"
@@ -621,30 +656,19 @@ TEST_F(NativeStaConstraintsTestInterface, DontTouchNetworkPropagatesAcrossCombin
                                   "  }\n}\n";
   ASSERT_TRUE(loadLibrary(chain_lib));
 
-  auto* src_port = design->get_io_pin_list()->add_pin_list("chain_clk");
-  src_port->set_as_io();
-  auto* src_term = src_port->set_term();
-  src_term->set_direction(idb::IdbConnectDirection::kInput);
-  src_term->set_type(idb::IdbConnectType::kClock);
-
-  auto* b1 = design->get_instance_list()->add_instance("u_chain_b1");
-  b1->set_cell_master(master);
-  auto* b2 = design->get_instance_list()->add_instance("u_chain_b2");
-  b2->set_cell_master(master);
-  auto* ff = design->get_instance_list()->add_instance("u_chain_ff");
-  ff->set_cell_master(ff_master);
-
-  auto* net0 = design->createOrFindNet("chain_src", idb::IdbConnectType::kClock);
-  auto* net1 = design->createOrFindNet("chain_n1", idb::IdbConnectType::kClock);
-  auto* net2 = design->createOrFindNet("chain_n2", idb::IdbConnectType::kClock);
-  auto* net_q = design->createOrFindNet("chain_q", idb::IdbConnectType::kSignal);
-  ASSERT_TRUE(design->connectPinToNet(src_port, net0));
-  ASSERT_TRUE(design->connectPinToNet(b1->get_pin_by_term("A"), net0));
-  ASSERT_TRUE(design->connectPinToNet(b1->get_pin_by_term("Y"), net1));
-  ASSERT_TRUE(design->connectPinToNet(b2->get_pin_by_term("A"), net1));
-  ASSERT_TRUE(design->connectPinToNet(b2->get_pin_by_term("Y"), net2));
-  ASSERT_TRUE(design->connectPinToNet(ff->get_pin_by_term("CK"), net2));
-  ASSERT_TRUE(design->connectPinToNet(ff->get_pin_by_term("Q"), net_q));
+  const auto b1 = instance("u_chain_b1", master);
+  const auto b2 = instance("u_chain_b2", master);
+  const auto ff = instance("u_chain_ff", ff_master);
+  const auto net0 = net("chain_src", eccdb::DesignSignalUse::kClock);
+  const auto net1 = net("chain_n1", eccdb::DesignSignalUse::kClock);
+  const auto net2 = net("chain_n2", eccdb::DesignSignalUse::kClock);
+  port("chain_clk", net0);
+  connect(b1, "A", net0);
+  connect(b1, "Y", net1);
+  connect(b2, "A", net1);
+  connect(b2, "Y", net2);
+  connect(ff, "CK", net2);
+  connect(ff, "Q", net("chain_q"));
   const auto data = read("create_clock -name CHAIN -period 4 [get_ports chain_clk]\nset_dont_touch_network [get_clocks CHAIN]\n");
   ASSERT_TRUE(data.ok()) << (data.diagnostics.empty() ? "" : data.diagnostics.front());
   EXPECT_TRUE(data.dont_touch_nets.contains("chain_src"));
@@ -658,30 +682,8 @@ TEST_F(NativeStaConstraintsTestInterface, DontTouchNetworkPropagatesAcrossCombin
 
 TEST_F(NativeStaConstraintsTestInterface, DontTouchNetworkIsolatesMultiOutputArcsAndAvoidsPortNetNameCollisions)
 {
-  auto* design = _def.get_design();
-  auto* layout = _lef.get_layout();
-  auto* dual_master = layout->get_cell_master_list()->set_cell_master("DUAL_BUF");
-  dual_master->set_width(1000U);
-  dual_master->set_height(1000U);
-  for (const auto* name : {"A", "B"}) {
-    auto* term = dual_master->add_term(name);
-    term->set_direction(idb::IdbConnectDirection::kInput);
-  }
-  for (const auto* name : {"Y", "Z"}) {
-    auto* term = dual_master->add_term(name);
-    term->set_direction(idb::IdbConnectDirection::kOutput);
-  }
-  auto* ff_master = layout->get_cell_master_list()->set_cell_master("DFF");
-  ff_master->set_width(1000U);
-  ff_master->set_height(1000U);
-  auto* ck_term = ff_master->add_term("CK");
-  ck_term->set_direction(idb::IdbConnectDirection::kInput);
-  ck_term->set_type(idb::IdbConnectType::kClock);
-  auto* d_term = ff_master->add_term("D");
-  d_term->set_direction(idb::IdbConnectDirection::kInput);
-  auto* q_term = ff_master->add_term("Q");
-  q_term->set_direction(idb::IdbConnectDirection::kOutput);
-
+  const auto dual_master = addCell("DUAL_BUF", {"A", "B"}, {"Y", "Z"});
+  const auto ff_master = addCell("DFF", {"CK", "D"}, {"Q"});
   const std::string ext_lib
       = std::string(kLibrary).substr(0, std::string(kLibrary).rfind('}'))
         + "  cell(DUAL_BUF) {\n"
@@ -709,36 +711,17 @@ TEST_F(NativeStaConstraintsTestInterface, DontTouchNetworkIsolatesMultiOutputArc
           "  }\n}\n";
   ASSERT_TRUE(loadLibrary(ext_lib));
 
-  auto* col_port = design->get_io_pin_list()->add_pin_list("COL_CLK");
-  col_port->set_as_io();
-  auto* col_term = col_port->set_term();
-  col_term->set_direction(idb::IdbConnectDirection::kInput);
-  col_term->set_type(idb::IdbConnectType::kClock);
-
-  auto* other_port = design->get_io_pin_list()->add_pin_list("B_CLK");
-  other_port->set_as_io();
-  auto* other_term = other_port->set_term();
-  other_term->set_direction(idb::IdbConnectDirection::kInput);
-  other_term->set_type(idb::IdbConnectType::kClock);
-
-  auto* u_dual = design->get_instance_list()->add_instance("u_dual");
-  u_dual->set_cell_master(dual_master);
-  auto* u_col_ff = design->get_instance_list()->add_instance("u_col_ff");
-  u_col_ff->set_cell_master(ff_master);
-
-  auto* n_port = design->createOrFindNet("col_port_net", idb::IdbConnectType::kClock);
-  auto* n_b = design->createOrFindNet("b_in_net", idb::IdbConnectType::kClock);
-  auto* n_y = design->createOrFindNet("y_out_net", idb::IdbConnectType::kClock);
-  auto* n_z = design->createOrFindNet("z_out_net", idb::IdbConnectType::kClock);
-  auto* n_unrelated = design->createOrFindNet("COL_CLK", idb::IdbConnectType::kClock);
-  ASSERT_TRUE(design->connectPinToNet(col_port, n_port));
-  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("A"), n_port));
-  ASSERT_TRUE(design->connectPinToNet(other_port, n_b));
-  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("B"), n_b));
-  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("Y"), n_y));
-  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("Z"), n_z));
-  ASSERT_TRUE(design->connectPinToNet(u_col_ff->get_pin_by_term("CK"), n_unrelated));
-
+  const auto dual = instance("u_dual", dual_master);
+  const auto ff = instance("u_col_ff", ff_master);
+  const auto n_port = net("col_port_net", eccdb::DesignSignalUse::kClock);
+  const auto n_b = net("b_in_net", eccdb::DesignSignalUse::kClock);
+  port("COL_CLK", n_port);
+  port("B_CLK", n_b);
+  connect(dual, "A", n_port);
+  connect(dual, "B", n_b);
+  connect(dual, "Y", net("y_out_net", eccdb::DesignSignalUse::kClock));
+  connect(dual, "Z", net("z_out_net", eccdb::DesignSignalUse::kClock));
+  connect(ff, "CK", net("COL_CLK", eccdb::DesignSignalUse::kClock));
   const auto clock_only = read("create_clock -name C_COL -period 4 [get_ports COL_CLK]\n");
   ASSERT_TRUE(clock_only.ok());
   EXPECT_EQ(clock_only.constrained_nets, (std::set<std::string>{"col_port_net"}));

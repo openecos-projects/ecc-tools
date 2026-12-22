@@ -36,13 +36,6 @@
 #include <vector>
 
 #include "ClockTrace.hh"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
-#include "IdbTerm.h"
 #include "Lib.hh"
 #include "LibParserCpp.hh"
 #include "SDCClockTraceAlgorithm.hh"
@@ -53,13 +46,13 @@ namespace icts::clock_trace {
 
 namespace {
 
-auto CollectOutputPins(idb::IdbInstance* inst) -> std::vector<idb::IdbPin*>
+auto CollectOutputPins(const TraceInstance* inst) -> std::vector<const TracePin*>
 {
-  std::vector<idb::IdbPin*> outputs;
-  if (inst == nullptr || inst->get_pin_list() == nullptr) {
+  std::vector<const TracePin*> outputs;
+  if (inst == nullptr) {
     return outputs;
   }
-  for (auto* pin : inst->get_pin_list()->get_pin_list()) {
+  for (auto* pin : inst->pins) {
     if (IsOutputLike(pin)) {
       outputs.push_back(pin);
     }
@@ -67,28 +60,28 @@ auto CollectOutputPins(idb::IdbInstance* inst) -> std::vector<idb::IdbPin*>
   return outputs;
 }
 
-auto CollectClockGateOutputPins(idb::IdbInstance* inst, idb::LibCell* lib_cell) -> std::vector<idb::IdbPin*>
+auto CollectClockGateOutputPins(const TraceInstance* inst, idb::LibCell* lib_cell) -> std::vector<const TracePin*>
 {
-  std::vector<idb::IdbPin*> outputs;
-  if (inst == nullptr || inst->get_pin_list() == nullptr || lib_cell == nullptr) {
+  std::vector<const TracePin*> outputs;
+  if (inst == nullptr || lib_cell == nullptr) {
     return outputs;
   }
-  for (auto* pin : inst->get_pin_list()->get_pin_list()) {
+  for (auto* pin : inst->pins) {
     auto* port = FindLibPort(lib_cell, pin);
-    if (port != nullptr && port->isOutput() != 0U) {
+    if (pin->net && (port ? port->isOutput() != 0U : IsOutputLike(pin))) {
       outputs.push_back(pin);
     }
   }
   return outputs;
 }
 
-auto CollectInputPins(idb::IdbInstance* inst) -> std::vector<idb::IdbPin*>
+auto CollectInputPins(const TraceInstance* inst) -> std::vector<const TracePin*>
 {
-  std::vector<idb::IdbPin*> inputs;
-  if (inst == nullptr || inst->get_pin_list() == nullptr) {
+  std::vector<const TracePin*> inputs;
+  if (inst == nullptr) {
     return inputs;
   }
-  for (auto* pin : inst->get_pin_list()->get_pin_list()) {
+  for (auto* pin : inst->pins) {
     if (IsInputLike(pin)) {
       inputs.push_back(pin);
     }
@@ -96,7 +89,7 @@ auto CollectInputPins(idb::IdbInstance* inst) -> std::vector<idb::IdbPin*>
   return inputs;
 }
 
-auto IsCaseConstrained(idb::IdbPin* pin, const CaseConstraintSet& case_constraints) -> bool
+auto IsCaseConstrained(const TracePin* pin, const CaseConstraintSet& case_constraints) -> bool
 {
   if (pin == nullptr) {
     return false;
@@ -105,24 +98,26 @@ auto IsCaseConstrained(idb::IdbPin* pin, const CaseConstraintSet& case_constrain
   if (case_constraints.pin_names.contains(full_name) || case_constraints.pin_names.contains(TermName(pin))) {
     return true;
   }
-  auto* net = pin->get_net();
-  return net != nullptr && case_constraints.net_names.contains(net->get_net_name());
+  auto* net = pin->net;
+  return net != nullptr && case_constraints.net_names.contains(net->name);
 }
 
-auto caseValue(idb::IdbPin* pin, const CaseConstraintSet& facts) -> std::optional<bool>
+auto caseValue(const TracePin* pin, const CaseConstraintSet& facts) -> std::optional<bool>
 {
   const auto pin_value = facts.pin_values.find(PinFullName(pin));
-  auto* net = pin == nullptr ? nullptr : pin->get_net();
-  const auto net_value = net == nullptr ? facts.net_values.end() : facts.net_values.find(net->get_net_name());
+  auto* net = pin == nullptr ? nullptr : pin->net;
+  const auto net_value = net == nullptr ? facts.net_values.end() : facts.net_values.find(net->name);
   if (pin_value != facts.pin_values.end()) {
     if (net_value != facts.net_values.end() && pin_value->second != net_value->second)
       return std::nullopt;
     return pin_value->second;
   }
-  return net_value == facts.net_values.end() ? std::nullopt : net_value->second;
+  if (net_value != facts.net_values.end())
+    return net_value->second;
+  return pin ? pin->supply : std::nullopt;
 }
 
-auto isThreeStateDisabled(idb::LibPort* port, const std::vector<idb::IdbPin*>& inputs, const CaseConstraintSet& facts) -> bool
+auto isThreeStateDisabled(idb::LibPort* port, const std::vector<const TracePin*>& inputs, const CaseConstraintSet& facts) -> bool
 {
   if (port == nullptr || port->get_three_state_expr_str().empty()) {
     return false;
@@ -134,8 +129,8 @@ auto isThreeStateDisabled(idb::LibPort* port, const std::vector<idb::IdbPin*>& i
   return FastStaCondition::evaluate(port->get_three_state_expr_str(), lookup) == FastStaLogicValue::kOne;
 }
 
-auto selectModeInput(const std::string& function, const std::vector<idb::IdbPin*>& inputs, const CaseConstraintSet& facts,
-                     const idb::IdbPin* toggled_control = nullptr) -> std::optional<idb::IdbPin*>
+auto selectModeInput(const std::string& function, const std::vector<const TracePin*>& inputs, const CaseConstraintSet& facts,
+                     const TracePin* toggled_control = nullptr) -> std::optional<const TracePin*>
 {
   const auto lookup = [&](const std::string& name) -> std::optional<bool> {
     const auto pin = std::ranges::find_if(inputs, [&](auto* item) -> bool { return TermName(item) == name; });
@@ -146,7 +141,7 @@ auto selectModeInput(const std::string& function, const std::vector<idb::IdbPin*
       return !*value;
     return value;
   };
-  idb::IdbPin* selected = nullptr;
+  const TracePin* selected = nullptr;
   for (auto* input : inputs) {
     if (caseValue(input, facts).has_value())
       continue;
@@ -162,8 +157,8 @@ auto selectModeInput(const std::string& function, const std::vector<idb::IdbPin*
   return selected;
 }
 
-auto selectsDifferentClockInput(const std::string& function, const std::vector<idb::IdbPin*>& inputs, const CaseConstraintSet& facts,
-                                const idb::IdbPin* active_input) -> bool
+auto selectsDifferentClockInput(const std::string& function, const std::vector<const TracePin*>& inputs, const CaseConstraintSet& facts,
+                                const TracePin* active_input) -> bool
 {
   // Changing a selector must make the output depend on a different input.
   return std::ranges::any_of(inputs, [&](auto* control) -> bool {
@@ -174,7 +169,7 @@ auto selectsDifferentClockInput(const std::string& function, const std::vector<i
   });
 }
 
-auto OtherInputsCaseConstrained(idb::IdbInstance* inst, idb::IdbPin* clock_input_pin, const CaseConstraintSet& case_constraints) -> bool
+auto OtherInputsCaseConstrained(const TraceInstance* inst, const TracePin* clock_input_pin, const CaseConstraintSet& case_constraints) -> bool
 {
   bool has_other_input = false;
   for (auto* input_pin : CollectInputPins(inst)) {
@@ -227,7 +222,7 @@ auto LibertyExpressionUsesPort(LibertyExpr* expression, const std::string& port_
   return false;
 }
 
-auto OutputFunctionUsesInput(idb::LibCell* lib_cell, idb::IdbPin* output_pin, idb::IdbPin* input_pin) -> bool
+auto OutputFunctionUsesInput(idb::LibCell* lib_cell, const TracePin* output_pin, const TracePin* input_pin) -> bool
 {
   if (lib_cell == nullptr) {
     return true;
@@ -239,37 +234,37 @@ auto OutputFunctionUsesInput(idb::LibCell* lib_cell, idb::IdbPin* output_pin, id
   return LibertyExpressionUsesPort(output_port->get_func_expr(), TermName(input_pin));
 }
 
-auto HasDirectClockGateSink(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> bool
+auto HasDirectClockGateSink(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> bool
 {
   for (auto* pin : CollectNetPins(net).loads) {
-    if (pin == nullptr || pin->is_io_pin() || !IsInputLike(pin)) {
+    if (pin == nullptr || pin->isPort() || !IsInputLike(pin)) {
       continue;
     }
-    auto* lib_cell = FindLibCell(liberty_cell_lookup, pin->get_instance());
+    auto* lib_cell = FindLibCell(liberty_cell_lookup, pin->instance);
     if (lib_cell == nullptr) {
       continue;
     }
     auto* lib_port = FindLibPort(lib_cell, pin);
-    if (lib_port != nullptr && (lib_port->get_clock_gate_clock_pin() || lib_port->isClock()) && lib_cell->isICG()) {
+    if (lib_cell->isICG() && (pin->clock || (lib_port && (lib_port->get_clock_gate_clock_pin() || lib_port->isClock())))) {
       return true;
     }
   }
   return false;
 }
 
-auto NetHasDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> bool
+auto NetHasDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> bool
 {
   return net != nullptr && (IsClockTarget(CountDirectClockSinks(liberty_cell_lookup, net)) || HasDirectClockGateSink(liberty_cell_lookup, net));
 }
 
-auto NetLeadsToClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> bool
+auto NetLeadsToClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> bool
 {
   // A stage's output net may still be buffered before the sink fanout (an existing
   // buffer tree between a mux and the flops). The trace walk crosses BUF/INV stages
   // unconditionally, so mirror that here: follow buffer/inverter fanout and report
   // whether any reachable net carries clock targets.
-  std::vector<idb::IdbNet*> frontier;
-  std::unordered_set<idb::IdbNet*> visited;
+  std::vector<const TraceNet*> frontier;
+  std::unordered_set<const TraceNet*> visited;
   if (net != nullptr) {
     frontier.push_back(net);
   }
@@ -283,7 +278,7 @@ auto NetLeadsToClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::
       return true;
     }
     for (auto* load_pin : CollectNetPins(current).loads) {
-      auto* inst = load_pin == nullptr ? nullptr : load_pin->get_instance();
+      auto* inst = load_pin == nullptr ? nullptr : load_pin->instance;
       auto* lib_cell = FindLibCell(liberty_cell_lookup, inst);
       if (lib_cell == nullptr || !(lib_cell->isBuffer() || lib_cell->isInverter())) {
         continue;
@@ -296,33 +291,33 @@ auto NetLeadsToClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::
       }
       auto* input_pin = ResolveInstPinByLibPort(inst, input_port);
       auto* output_pin = ResolveInstPinByLibPort(inst, output_port);
-      if (input_pin == load_pin && output_pin != nullptr && output_pin->get_net() != nullptr) {
-        frontier.push_back(output_pin->get_net());
+      if (input_pin == load_pin && output_pin != nullptr && output_pin->net != nullptr) {
+        frontier.push_back(output_pin->net);
       }
     }
   }
   return false;
 }
 
-auto CountInputPinsOnNet(idb::IdbInstance* inst, idb::IdbNet* net) -> std::size_t
+auto CountInputPinsOnNet(const TraceInstance* inst, const TraceNet* net) -> std::size_t
 {
   if (inst == nullptr || net == nullptr) {
     return 0U;
   }
   std::size_t input_pin_count = 0U;
   for (auto* input_pin : CollectInputPins(inst)) {
-    if (input_pin != nullptr && input_pin->get_net() == net) {
+    if (input_pin != nullptr && input_pin->net == net) {
       ++input_pin_count;
     }
   }
   return input_pin_count;
 }
 
-auto CountClockTargetOutputs(const SdcLibertyCellLookup& liberty_cell_lookup, const std::vector<idb::IdbPin*>& output_pins) -> std::size_t
+auto CountClockTargetOutputs(const SdcLibertyCellLookup& liberty_cell_lookup, const std::vector<const TracePin*>& output_pins) -> std::size_t
 {
   std::size_t clock_target_output_count = 0U;
   for (auto* output_pin : output_pins) {
-    auto* output_net = output_pin == nullptr ? nullptr : output_pin->get_net();
+    auto* output_net = output_pin == nullptr ? nullptr : output_pin->net;
     if (NetHasDirectClockSinks(liberty_cell_lookup, output_net) || NetLeadsToClockSinks(liberty_cell_lookup, output_net)) {
       ++clock_target_output_count;
     }
@@ -330,7 +325,7 @@ auto CountClockTargetOutputs(const SdcLibertyCellLookup& liberty_cell_lookup, co
   return clock_target_output_count;
 }
 
-auto LibertyMarksClockInput(idb::IdbPin* input_pin, idb::LibCell* lib_cell) -> bool
+auto LibertyMarksClockInput(const TracePin* input_pin, idb::LibCell* lib_cell) -> bool
 {
   if (input_pin == nullptr || lib_cell == nullptr) {
     return false;
@@ -339,11 +334,11 @@ auto LibertyMarksClockInput(idb::IdbPin* input_pin, idb::LibCell* lib_cell) -> b
   return lib_port != nullptr && (lib_port->isClock() || lib_port->get_clock_gate_clock_pin());
 }
 
-auto HasUniqueClockGateArc(idb::LibCell* lib_cell, idb::IdbPin* input_pin, idb::IdbPin* output_pin) -> bool
+auto HasUniqueClockGateArc(idb::LibCell* lib_cell, const TracePin* input_pin, const TracePin* output_pin, const CaseConstraintSet& facts) -> bool
 {
-  auto* input_port = FindLibPort(lib_cell, input_pin);
   auto* output_port = FindLibPort(lib_cell, output_pin);
-  if (lib_cell == nullptr || input_port == nullptr || output_port == nullptr || !LibertyMarksClockInput(input_pin, lib_cell) || output_port->isOutput() == 0U) {
+  if (!lib_cell || (!input_pin->clock && !LibertyMarksClockInput(input_pin, lib_cell)) || (output_port && !output_port->isOutput())
+      || caseValue(output_pin, facts).has_value()) {
     return false;
   }
 
@@ -366,9 +361,23 @@ auto HasUniqueClockGateArc(idb::LibCell* lib_cell, idb::IdbPin* input_pin, idb::
           && timing_type != idb::LibArc::TimingType::kCombFall) {
         continue;
       }
+      const auto& pins = input_pin->instance->pins;
+      const auto source_pin = std::ranges::find(pins, arc->get_src_port(), &TracePin::name);
       auto* source_port = lib_cell->get_cell_port_or_port_bus(arc->get_src_port());
-      if (source_port == nullptr || (!source_port->isClock() && !source_port->get_clock_gate_clock_pin())) {
+      const bool physical_clock = source_pin != pins.end() && (*source_pin)->clock && IsInputLike(*source_pin);
+      if (!physical_clock && (!source_port || (!source_port->isClock() && !source_port->get_clock_gate_clock_pin()))) {
         continue;
+      }
+      if (!arc->get_when().empty()) {
+        const auto lookup = [&](const std::string& name) -> std::optional<bool> {
+          for (auto* pin : input_pin->instance->pins) {
+            if (pin->name == name)
+              return caseValue(pin, facts);
+          }
+          return std::nullopt;
+        };
+        if (FastStaCondition::evaluate(arc->get_when(), lookup) == FastStaLogicValue::kZero)
+          continue;
       }
       clock_sources.insert(arc->get_src_port());
       if (arc->isUnateArc() == 0U) {
@@ -382,8 +391,8 @@ auto HasUniqueClockGateArc(idb::LibCell* lib_cell, idb::IdbPin* input_pin, idb::
   return has_usable_arc && !has_unsupported_arc && clock_sources.size() == 1U;
 }
 
-auto OtherInputsAreControlCandidates(idb::IdbInstance* inst, idb::IdbPin* clock_input_pin, idb::LibCell* lib_cell, const CaseConstraintSet& case_constraints,
-                                     const SdcLibertyCellLookup& liberty_cell_lookup) -> bool
+auto OtherInputsAreControlCandidates(const TraceInstance* inst, const TracePin* clock_input_pin, idb::LibCell* lib_cell,
+                                     const CaseConstraintSet& case_constraints, const SdcLibertyCellLookup& liberty_cell_lookup) -> bool
 {
   bool has_other_input = false;
   for (auto* input_pin : CollectInputPins(inst)) {
@@ -394,7 +403,7 @@ auto OtherInputsAreControlCandidates(idb::IdbInstance* inst, idb::IdbPin* clock_
     if (IsCaseConstrained(input_pin, case_constraints)) {
       continue;
     }
-    if (LibertyMarksClockInput(input_pin, lib_cell) || NetHasDirectClockSinks(liberty_cell_lookup, input_pin->get_net())) {
+    if (LibertyMarksClockInput(input_pin, lib_cell) || NetHasDirectClockSinks(liberty_cell_lookup, input_pin->net)) {
       return false;
     }
   }
@@ -419,27 +428,27 @@ auto PropagationOwnershipReason(ClockTracePropagationKind kind) -> const char*
   return "liberty_buffer_transition";
 }
 
-auto AddOutputTransition(std::vector<TraceTransition>& transitions, idb::IdbPin* input_pin, idb::IdbPin* output_pin, const std::string& reason,
+auto AddOutputTransition(std::vector<TraceTransition>& transitions, const TracePin* input_pin, const TracePin* output_pin, const std::string& reason,
                          std::optional<ClockTracePropagationKind> propagation_kind = std::nullopt) -> void
 {
-  if (output_pin == nullptr || output_pin->get_net() == nullptr) {
+  if (output_pin == nullptr || output_pin->net == nullptr) {
     return;
   }
   TraceTransition transition{
-      .net = output_pin->get_net(),
-      .path_step = PinDisplayName(output_pin) + "->" + output_pin->get_net()->get_net_name(),
+      .net = output_pin->net,
+      .path_step = PinDisplayName(output_pin) + "->" + output_pin->net->name,
       .reason = reason,
       .propagation_step = std::nullopt,
   };
-  auto* inst = input_pin == nullptr ? nullptr : input_pin->get_instance();
-  if (propagation_kind.has_value() && inst != nullptr && output_pin->get_instance() == inst && input_pin->get_net() != nullptr) {
+  auto* inst = input_pin == nullptr ? nullptr : input_pin->instance;
+  if (propagation_kind.has_value() && inst != nullptr && output_pin->instance == inst && input_pin->net != nullptr) {
     transition.propagation_step = ClockTracePropagationStep{
         .clock_name = {},
-        .inst_name = inst->get_name(),
+        .inst_name = inst->name,
         .input_pin_name = TermName(input_pin),
         .output_pin_name = TermName(output_pin),
-        .input_net_name = input_pin->get_net()->get_net_name(),
-        .output_net_name = output_pin->get_net()->get_net_name(),
+        .input_net_name = input_pin->net->name,
+        .output_net_name = output_pin->net->name,
         .kind = *propagation_kind,
         .ownership_reason = PropagationOwnershipReason(*propagation_kind),
     };
@@ -467,7 +476,7 @@ auto MakeTraceRecord(const std::string& clock_name, const std::string& net_name,
   };
 }
 
-auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net, const CaseConstraintSet& case_constraints,
+auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net, const CaseConstraintSet& case_constraints,
                             SdcClockDecl::Kind clock_kind) -> std::vector<TraceTransition>
 {
   std::vector<TraceTransition> transitions;
@@ -477,7 +486,7 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
     if (load_pin == nullptr || !IsInputLike(load_pin)) {
       continue;
     }
-    if (load_pin->is_io_pin()) {
+    if (load_pin->isPort()) {
       // A clock reaching an IO pin is a boundary this reader does not cross. Report it
       // as a stop rather than dropping it: a boundary the reader cannot classify must
       // stay visible, never disappear into a zero-record trace.
@@ -492,14 +501,13 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
       }
       continue;
     }
-    auto* inst = load_pin->get_instance();
+    auto* inst = load_pin->instance;
     auto* lib_cell = FindLibCell(liberty_cell_lookup, inst);
     if (inst == nullptr || IsSequentialCell(inst, lib_cell)) {
       continue;
     }
 
-    auto* cell_master = inst->get_cell_master();
-    if (cell_master != nullptr && cell_master->is_pad()) {
+    if (inst->pad) {
       // Keep the physical PAD identity even when its receiver function is a
       // simple buffer/inverter, matching Wrapper's instance classification.
       if (CountInputPinsOnNet(inst, net) != 1U) {
@@ -507,7 +515,7 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
       }
       const auto pad_inputs = CollectInputPins(inst);
       for (auto* output_pin : CollectOutputPins(inst)) {
-        if (output_pin == nullptr || output_pin == load_pin || output_pin->get_net() == nullptr
+        if (output_pin == nullptr || output_pin == load_pin || output_pin->net == nullptr
             || isThreeStateDisabled(FindLibPort(lib_cell, output_pin), pad_inputs, case_constraints)) {
           continue;
         }
@@ -537,13 +545,12 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
     if (lib_cell != nullptr && lib_cell->isICG()) {
       auto* input_port = FindLibPort(lib_cell, load_pin);
       const bool is_clock_gate_clock_pin = input_port != nullptr && (input_port->get_clock_gate_clock_pin() || input_port->isClock());
-      auto* term = load_pin->get_term();
-      if (is_clock_gate_clock_pin || (term != nullptr && term->get_type() == idb::IdbConnectType::kClock)) {
+      if ((is_clock_gate_clock_pin || load_pin->clock) && !caseValue(load_pin, case_constraints).has_value()) {
         const auto outputs = CollectClockGateOutputPins(inst, lib_cell);
         const auto usable_outputs
-            = std::ranges::count_if(outputs, [&](auto* output_pin) -> bool { return HasUniqueClockGateArc(lib_cell, load_pin, output_pin); });
+            = std::ranges::count_if(outputs, [&](auto* output_pin) -> bool { return HasUniqueClockGateArc(lib_cell, load_pin, output_pin, case_constraints); });
         for (auto* output_pin : outputs) {
-          const bool usable = usable_outputs == 1 && HasUniqueClockGateArc(lib_cell, load_pin, output_pin);
+          const bool usable = usable_outputs == 1 && HasUniqueClockGateArc(lib_cell, load_pin, output_pin, case_constraints);
           AddOutputTransition(transitions, load_pin, output_pin, "clock_gate", usable ? std::optional{ClockTracePropagationKind::kClockGate} : std::nullopt);
         }
       }
@@ -554,7 +561,7 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
     const auto output_pins = CollectOutputPins(inst);
     const bool single_input_output_trace = input_pins.size() == 1U && input_pins.front() == load_pin && output_pins.size() == 1U;
     const bool constrained_gate = OtherInputsCaseConstrained(inst, load_pin, case_constraints);
-    const bool single_clock_provenance_input = CountInputPinsOnNet(inst, net) == 1U && load_pin->get_net() == net;
+    const bool single_clock_provenance_input = CountInputPinsOnNet(inst, net) == 1U && load_pin->net == net;
     const auto clock_target_output_count = CountClockTargetOutputs(liberty_cell_lookup, output_pins);
     const bool constrained_output_count = output_pins.size() == 1U || clock_target_output_count == 1U;
     const bool control_candidate_gate = constrained_output_count && single_clock_provenance_input
@@ -566,7 +573,7 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
     }
 
     for (auto* output_pin : output_pins) {
-      auto* output_net = output_pin == nullptr ? nullptr : output_pin->get_net();
+      auto* output_net = output_pin == nullptr ? nullptr : output_pin->net;
       if (output_net == nullptr || output_pin == load_pin) {
         continue;
       }
@@ -625,7 +632,7 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
           AddOutputTransition(transitions, load_pin, output_pin, "clock_mux_select_undecidable_generated_clock");
         }
         continue;
-      } else if (output_net->is_clock() && constrained_gate) {
+      } else if (output_net->clock && constrained_gate) {
         AddOutputTransition(transitions, load_pin, output_pin, "case_constrained_clock_net");
       }
     }
@@ -654,64 +661,22 @@ auto ObjectKindName(SdcObjectKind kind) -> std::string
   return "unknown";
 }
 
-auto ResolvePortNet(idb::IdbDesign* idb_design, const std::string& port_name) -> idb::IdbNet*
+auto ResolvePortNet(const ClockTraceNetlist& design, const std::string& port_name) -> const TraceNet*
 {
-  auto* io_pin_list = idb_design == nullptr ? nullptr : idb_design->get_io_pin_list();
-  if (io_pin_list != nullptr) {
-    for (auto* pin : io_pin_list->get_pin_list()) {
-      if (pin == nullptr) {
-        continue;
-      }
-      if (pin->get_pin_name() == port_name || TermName(pin) == port_name) {
-        return pin->get_net();
-      }
-    }
-  }
-  auto* net_list = idb_design == nullptr ? nullptr : idb_design->get_net_list();
-  return net_list == nullptr ? nullptr : net_list->find_net(port_name);
+  const auto* pin = design.port(port_name);
+  return pin ? pin->net : design.net(port_name);
 }
 
-auto ResolvePinNet(idb::IdbDesign* idb_design, const std::string& pin_name) -> idb::IdbNet*
+auto ResolvePinNet(const ClockTraceNetlist& design, const std::string& pin_name) -> const TraceNet*
 {
-  auto separator_pos = pin_name.rfind('/');
-  if (separator_pos == std::string::npos) {
-    separator_pos = pin_name.rfind(':');
-  }
-  if (separator_pos == std::string::npos || separator_pos == 0U || separator_pos + 1U >= pin_name.size()) {
-    auto* io_pin_list = idb_design == nullptr ? nullptr : idb_design->get_io_pin_list();
-    if (io_pin_list == nullptr) {
-      return nullptr;
-    }
-    for (auto* pin : io_pin_list->get_pin_list()) {
-      if (pin != nullptr && (pin->get_pin_name() == pin_name || TermName(pin) == pin_name)) {
-        return pin->get_net();
-      }
-    }
-    return nullptr;
-  }
-  auto* inst_list = idb_design == nullptr ? nullptr : idb_design->get_instance_list();
-  if (inst_list == nullptr) {
-    return nullptr;
-  }
-  const auto inst_name = pin_name.substr(0U, separator_pos);
-  const auto port_name = pin_name.substr(separator_pos + 1U);
-  auto* inst = inst_list->find_instance(inst_name);
-  if (inst == nullptr || inst->get_pin_list() == nullptr) {
-    return nullptr;
-  }
-  for (auto* pin : inst->get_pin_list()->get_pin_list()) {
-    if (pin != nullptr && (pin->get_pin_name() == port_name || TermName(pin) == port_name)) {
-      return pin->get_net();
-    }
-  }
-  return nullptr;
+  const auto* pin = design.pin(pin_name);
+  return pin ? pin->net : nullptr;
 }
 
-auto ResolveRefNets(idb::IdbDesign* idb_design, const SdcObjectRef& ref) -> std::vector<idb::IdbNet*>
+auto ResolveRefNets(const ClockTraceNetlist& design, const SdcObjectRef& ref) -> std::vector<const TraceNet*>
 {
-  std::vector<idb::IdbNet*> nets;
-  auto* net_list = idb_design == nullptr ? nullptr : idb_design->get_net_list();
-  auto append_net = [&nets](idb::IdbNet* net) -> void {
+  std::vector<const TraceNet*> nets;
+  auto append_net = [&nets](const TraceNet* net) -> void {
     if (net != nullptr && std::ranges::find(nets, net) == nets.end()) {
       nets.push_back(net);
     }
@@ -719,28 +684,28 @@ auto ResolveRefNets(idb::IdbDesign* idb_design, const SdcObjectRef& ref) -> std:
 
   switch (ref.kind) {
     case SdcObjectKind::kPort:
-      append_net(ResolvePortNet(idb_design, ref.name));
+      append_net(ResolvePortNet(design, ref.name));
       break;
     case SdcObjectKind::kPin:
-      append_net(ResolvePinNet(idb_design, ref.name));
+      append_net(ResolvePinNet(design, ref.name));
       break;
     case SdcObjectKind::kNet:
-      append_net(net_list == nullptr ? nullptr : net_list->find_net(ref.name));
+      append_net(design.net(ref.name));
       break;
     case SdcObjectKind::kClock:
       break;
     case SdcObjectKind::kCell:
       break;
     case SdcObjectKind::kUnknown:
-      append_net(net_list == nullptr ? nullptr : net_list->find_net(ref.name));
-      append_net(ResolvePortNet(idb_design, ref.name));
-      append_net(ResolvePinNet(idb_design, ref.name));
+      append_net(design.net(ref.name));
+      append_net(ResolvePortNet(design, ref.name));
+      append_net(ResolvePinNet(design, ref.name));
       break;
   }
   return nets;
 }
 
-auto BuildCaseConstraintSet(idb::IdbDesign* design, const SdcClockData& clock_data) -> CaseConstraintSet
+auto BuildCaseConstraintSet(const ClockTraceNetlist& design, const SdcClockData& clock_data) -> CaseConstraintSet
 {
   CaseConstraintSet constraints;
   const auto record = [](auto& values, const std::string& name, bool value) -> void {
@@ -752,24 +717,27 @@ auto BuildCaseConstraintSet(idb::IdbDesign* design, const SdcClockData& clock_da
     const bool boolean_value = analysis.value == SdcCaseValue::kZero || analysis.value == SdcCaseValue::kOne;
     const bool value = analysis.value == SdcCaseValue::kOne;
     for (const auto& object : analysis.objects) {
+      // Native STA uses instance:port, the CTS snapshot uses instance/port.
+      const auto* pin = object.kind == SdcObjectKind::kPin ? design.pin(object.name) : nullptr;
+      const auto canonical = pin ? PinFullName(pin) : object.name;
       if (boolean_value) {
         if (object.kind == SdcObjectKind::kPin)
-          record(constraints.pin_values, object.name, value);
+          record(constraints.pin_values, canonical, value);
         for (auto* net : ResolveRefNets(design, object)) {
           auto* driver = CollectNetPins(net).driver;
           // A case on a receiving pin constrains that input alone. Only a
           // declared net or its actual driver supplies a value to other loads.
-          const bool driven = driver != nullptr && (PinFullName(driver) == object.name || (driver->is_io_pin() && TermName(driver) == object.name));
+          const bool driven = driver != nullptr && (PinFullName(driver) == canonical || (driver->isPort() && TermName(driver) == object.name));
           if (object.kind == SdcObjectKind::kNet || driven)
-            record(constraints.net_values, net->get_net_name(), value);
+            record(constraints.net_values, net->name, value);
         }
       }
       if (object.kind == SdcObjectKind::kPin) {
-        constraints.pin_names.insert(object.name);
+        constraints.pin_names.insert(canonical);
       } else if (object.kind == SdcObjectKind::kNet) {
         constraints.net_names.insert(object.name);
       } else if (object.kind == SdcObjectKind::kUnknown) {
-        constraints.pin_names.insert(object.name);
+        constraints.pin_names.insert(canonical);
         constraints.net_names.insert(object.name);
       }
     }
@@ -777,25 +745,26 @@ auto BuildCaseConstraintSet(idb::IdbDesign* design, const SdcClockData& clock_da
   return constraints;
 }
 
-auto BuildGeneratedBoundaryOwners(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::unordered_map<idb::IdbNet*, std::string>
+auto BuildGeneratedBoundaryOwners(const ClockTraceNetlist& design, const SdcClockData& clock_data) -> GeneratedBoundaryOwners
 {
-  std::unordered_map<idb::IdbNet*, std::string> boundary_owner_by_net;
+  GeneratedBoundaryOwners boundary_owner_by_net;
   for (const auto& clock : clock_data.clocks) {
-    if (clock.kind != SdcClockDecl::Kind::kGenerated) {
+    if (clock.is_virtual || clock.kind != SdcClockDecl::Kind::kGenerated) {
       continue;
     }
     for (const auto& target : clock.targets) {
-      for (auto* net : ResolveRefNets(idb_design, target)) {
-        boundary_owner_by_net[net] = clock.clock_name;
+      for (auto* net : ResolveRefNets(design, target)) {
+        // Keep every claimant so same-target generated clocks reach the
+        // ordinary ambiguity check instead of the last declaration winning.
+        boundary_owner_by_net[net].insert(clock.clock_name);
       }
     }
   }
   return boundary_owner_by_net;
 }
 
-auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const SdcClockDecl& clock,
-                const CaseConstraintSet& case_constraints, const std::unordered_map<idb::IdbNet*, std::string>& generated_boundary_owner_by_net)
-    -> std::vector<ClockTraceRecord>
+auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, const ClockTraceNetlist& design, const SdcClockDecl& clock,
+                const CaseConstraintSet& case_constraints, const GeneratedBoundaryOwners& generated_boundary_owner_by_net) -> std::vector<ClockTraceRecord>
 {
   std::vector<ClockTraceRecord> records;
   if (clock.is_virtual || clock.targets.empty()) {
@@ -803,15 +772,15 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
     return records;
   }
 
-  std::vector<idb::IdbNet*> seed_nets;
+  std::vector<const TraceNet*> seed_nets;
   for (const auto& target : clock.targets) {
-    auto resolved_nets = ResolveRefNets(idb_design, target);
+    auto resolved_nets = ResolveRefNets(design, target);
     seed_nets.insert(seed_nets.end(), resolved_nets.begin(), resolved_nets.end());
     if (resolved_nets.empty()) {
       records.push_back(MakeTraceRecord(clock.clock_name, target.name, "rejected", ObjectKindName(target.kind), 0U, 0U, target.name, "unresolved_sdc_object"));
     }
   }
-  std::ranges::sort(seed_nets);
+  std::ranges::sort(seed_nets, {}, &TraceNet::name);
   const auto unique_seed_nets = std::ranges::unique(seed_nets);
   seed_nets.erase(unique_seed_nets.begin(), unique_seed_nets.end());
   if (seed_nets.empty()) {
@@ -820,11 +789,11 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
   }
 
   std::deque<TraceNode> queue;
-  std::unordered_set<idb::IdbNet*> visited;
+  std::unordered_set<const TraceNet*> visited;
   visited.reserve(1024U);
   for (auto* seed_net : seed_nets) {
     if (seed_net != nullptr) {
-      queue.push_back({seed_net, seed_net->get_net_name(), 0U, {}});
+      queue.push_back({seed_net, seed_net->name, 0U, {}});
     }
   }
 
@@ -840,9 +809,9 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
     }
 
     if (const auto boundary_iter = generated_boundary_owner_by_net.find(node.net);
-        boundary_iter != generated_boundary_owner_by_net.end() && boundary_iter->second != clock.clock_name) {
+        boundary_iter != generated_boundary_owner_by_net.end() && !boundary_iter->second.contains(clock.clock_name)) {
       records.push_back(
-          MakeTraceRecord(clock.clock_name, NetName(node.net), "trace_stop", "generated_clock_boundary", 0U, 0U, node.path, boundary_iter->second));
+          MakeTraceRecord(clock.clock_name, NetName(node.net), "trace_stop", "generated_clock_boundary", 0U, 0U, node.path, *boundary_iter->second.begin()));
       continue;
     }
 
@@ -851,8 +820,8 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
     const bool clock_gate_target = !regular_target && HasDirectClockGateSink(liberty_cell_lookup, node.net);
     if (regular_target || clock_gate_target) {
       const auto target_kind = clock_gate_target ? std::string{"clock_gate_ck"} : TargetKind(stats);
-      auto accepted = MakeTraceRecord(clock.clock_name, node.net->get_net_name(), "accepted", target_kind, stats.sequential_clock_sinks,
-                                      stats.macro_clock_sinks, node.path, "sdc_reachable_clock_sink_net");
+      auto accepted = MakeTraceRecord(clock.clock_name, node.net->name, "accepted", target_kind, stats.sequential_clock_sinks, stats.macro_clock_sinks,
+                                      node.path, "sdc_reachable_clock_sink_net");
       accepted.propagation_steps = node.propagation_steps;
       for (auto& step : accepted.propagation_steps) {
         step.clock_name = clock.clock_name;
@@ -873,8 +842,8 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
         continue;
       }
       if (!transition.propagation_step.has_value()) {
-        records.push_back(MakeTraceRecord(clock.clock_name, transition.net->get_net_name(), "trace_stop", transition.reason, 0U, 0U, node.path,
-                                          "non_propagation_clock_boundary"));
+        records.push_back(
+            MakeTraceRecord(clock.clock_name, transition.net->name, "trace_stop", transition.reason, 0U, 0U, node.path, "non_propagation_clock_boundary"));
         continue;
       }
       auto next_path = node.path;
@@ -887,8 +856,7 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
         next_steps.push_back(*transition.propagation_step);
       }
       queue.push_back({transition.net, std::move(next_path), node.depth + 1U, std::move(next_steps)});
-      records.push_back(
-          MakeTraceRecord(clock.clock_name, transition.net->get_net_name(), "trace_through", transition.reason, 0U, 0U, node.path, transition.reason));
+      records.push_back(MakeTraceRecord(clock.clock_name, transition.net->name, "trace_through", transition.reason, 0U, 0U, node.path, transition.reason));
     }
   }
   return records;

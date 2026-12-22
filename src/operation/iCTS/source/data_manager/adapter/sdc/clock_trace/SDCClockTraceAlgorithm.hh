@@ -32,14 +32,11 @@
 #include <vector>
 
 #include "ClockTrace.hh"
+#include "ClockTraceNetlist.hh"
 
 struct LibertyExpr;
 
 namespace idb {
-class IdbDesign;
-class IdbInstance;
-class IdbNet;
-class IdbPin;
 class LibCell;
 class LibPort;
 }  // namespace idb
@@ -49,11 +46,11 @@ namespace icts::clock_trace {
 inline constexpr std::size_t kTraceNetVisitLimit = 200000U;
 inline constexpr std::size_t kTraceDepthLimit = 512U;
 
-struct IdbNetPins
+struct NetPins
 {
-  idb::IdbPin* driver = nullptr;
-  std::vector<idb::IdbPin*> loads;
-  std::vector<idb::IdbPin*> all_pins;
+  const TracePin* driver = nullptr;
+  std::vector<const TracePin*> loads;
+  std::vector<const TracePin*> all_pins;
 };
 
 struct ClockSinkStats
@@ -64,7 +61,7 @@ struct ClockSinkStats
 
 struct TraceNode
 {
-  idb::IdbNet* net = nullptr;
+  const TraceNet* net = nullptr;
   std::string path;
   std::size_t depth = 0U;
   std::vector<ClockTracePropagationStep> propagation_steps;
@@ -72,7 +69,7 @@ struct TraceNode
 
 struct TraceTransition
 {
-  idb::IdbNet* net = nullptr;
+  const TraceNet* net = nullptr;
   std::string path_step;
   std::string reason;
   std::optional<ClockTracePropagationStep> propagation_step;
@@ -93,41 +90,41 @@ struct ClockDeclView
   std::set<std::string> sdc_target_net_names;
 };
 
-auto NetName(idb::IdbNet* net) -> std::string;
-auto TermName(idb::IdbPin* pin) -> std::string;
-auto PinFullName(idb::IdbPin* pin) -> std::string;
-auto PinDisplayName(idb::IdbPin* pin) -> std::string;
-auto CollectNetPins(idb::IdbNet* net) -> IdbNetPins;
-auto IsInputLike(idb::IdbPin* pin) -> bool;
-auto IsOutputLike(idb::IdbPin* pin) -> bool;
-auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbInstance* inst) -> idb::LibCell*;
-auto FindLibPort(idb::LibCell* lib_cell, idb::IdbPin* pin) -> idb::LibPort*;
-auto IsSequentialCell(idb::IdbInstance* inst, idb::LibCell* lib_cell) -> bool;
-auto IsClockSinkPin(idb::IdbPin* pin, idb::LibCell* lib_cell) -> bool;
-auto IsMacroClockSinkPin(idb::IdbPin* pin, idb::LibCell* lib_cell) -> bool;
-auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> ClockSinkStats;
-auto CountDirectClockSinksForOwnership(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> ClockSinkStats;
+auto NetName(const TraceNet* net) -> std::string;
+auto TermName(const TracePin* pin) -> std::string;
+auto PinFullName(const TracePin* pin) -> std::string;
+auto PinDisplayName(const TracePin* pin) -> std::string;
+auto CollectNetPins(const TraceNet* net) -> NetPins;
+auto IsInputLike(const TracePin* pin) -> bool;
+auto IsOutputLike(const TracePin* pin) -> bool;
+auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceInstance* inst) -> idb::LibCell*;
+auto FindLibPort(idb::LibCell* lib_cell, const TracePin* pin) -> idb::LibPort*;
+auto IsSequentialCell(const TraceInstance* inst, idb::LibCell* lib_cell) -> bool;
+auto IsClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool;
+auto IsMacroClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool;
+auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> ClockSinkStats;
+auto CountDirectClockSinksForOwnership(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> ClockSinkStats;
 auto IsClockTarget(const ClockSinkStats& stats) -> bool;
 auto TargetKind(const ClockSinkStats& stats) -> std::string;
 auto ClockKindName(const SdcClockDecl& clock) -> std::string;
 auto MasterClockName(const SdcClockDecl& clock) -> std::string;
 auto DominanceForRecord(const ClockTraceRecord& record, const std::string& clock_kind) -> std::string;
-auto ResolveInstPinByLibPort(idb::IdbInstance* inst, idb::LibPort* lib_port) -> idb::IdbPin*;
+auto ResolveInstPinByLibPort(const TraceInstance* inst, idb::LibPort* lib_port) -> const TracePin*;
 
 auto ObjectKindName(SdcObjectKind kind) -> std::string;
-auto ResolvePortNet(idb::IdbDesign* idb_design, const std::string& port_name) -> idb::IdbNet*;
-auto ResolvePinNet(idb::IdbDesign* idb_design, const std::string& pin_name) -> idb::IdbNet*;
-auto ResolveRefNets(idb::IdbDesign* idb_design, const SdcObjectRef& ref) -> std::vector<idb::IdbNet*>;
-auto BuildCaseConstraintSet(idb::IdbDesign* design, const SdcClockData& clock_data) -> CaseConstraintSet;
-auto BuildGeneratedBoundaryOwners(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::unordered_map<idb::IdbNet*, std::string>;
-auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const SdcClockDecl& clock,
-                const CaseConstraintSet& case_constraints, const std::unordered_map<idb::IdbNet*, std::string>& generated_boundary_owner_by_net)
-    -> std::vector<ClockTraceRecord>;
+auto ResolvePortNet(const ClockTraceNetlist& design, const std::string& port_name) -> const TraceNet*;
+auto ResolvePinNet(const ClockTraceNetlist& design, const std::string& pin_name) -> const TraceNet*;
+auto ResolveRefNets(const ClockTraceNetlist& design, const SdcObjectRef& ref) -> std::vector<const TraceNet*>;
+auto BuildCaseConstraintSet(const ClockTraceNetlist& design, const SdcClockData& clock_data) -> CaseConstraintSet;
+using GeneratedBoundaryOwners = std::unordered_map<const TraceNet*, std::set<std::string>>;
+auto BuildGeneratedBoundaryOwners(const ClockTraceNetlist& design, const SdcClockData& clock_data) -> GeneratedBoundaryOwners;
+auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, const ClockTraceNetlist& design, const SdcClockDecl& clock,
+                const CaseConstraintSet& case_constraints, const GeneratedBoundaryOwners& generated_boundary_owner_by_net) -> std::vector<ClockTraceRecord>;
 
-auto BuildClockDeclViews(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::map<std::string, ClockDeclView>;
+auto BuildClockDeclViews(const ClockTraceNetlist& design, const SdcClockData& clock_data) -> std::map<std::string, ClockDeclView>;
 auto AnnotateRecordOwnership(ClockTraceRecord& record, const std::map<std::string, ClockDeclView>& clock_view_by_name) -> void;
 auto CollectTracedNetNames(const std::vector<ClockTraceRecord>& records) -> std::set<std::string>;
-auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const std::vector<ClockTraceRecord>& records,
-                                    std::size_t workers) -> std::vector<ClockTraceRecord>;
+auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_lookup, const ClockTraceNetlist& design,
+                                    const std::vector<ClockTraceRecord>& records, std::size_t workers) -> std::vector<ClockTraceRecord>;
 
 }  // namespace icts::clock_trace

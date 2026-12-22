@@ -24,7 +24,6 @@
 #include "PWInterface.hpp"
 #include "SupplyPower.hpp"
 #include "Utility.hpp"
-#include "idm.h"
 
 namespace {
 
@@ -126,7 +125,6 @@ TEST_F(SupplyPowerTest, LibertyRailsDriveVoltageAndPerRailLeakageExport)
 class PeakSupplyTest : public SupplyPowerTest
 {
  protected:
-  std::string previous_vcd_path;
 
   void SetUp() override
   {
@@ -172,8 +170,7 @@ class PeakSupplyTest : public SupplyPowerTest
     })");
     ipw::DelayCalculator::initInst();
     ipw::LogicExpression::invalidateThreadBddCache();
-    previous_vcd_path = dmInst->get_config().get_vcd_path();
-    dmInst->get_config().set_vcd_path((directory / "activity.vcd").string());
+    PWI.setPowerInputs({.vcd_path = (directory / "activity.vcd").string()});
     PWDM.getConfig().pr_temp_directory_path = directory.string() + "/";
     PWDM.getConfig().include_initial_x_transitions = false;
     auto& database = PWDM.getDatabase();
@@ -183,7 +180,7 @@ class PeakSupplyTest : public SupplyPowerTest
 
   void TearDown() override
   {
-    dmInst->get_config().set_vcd_path(previous_vcd_path);
+    PWI.setPowerInputs({});
     ipw::DelayCalculator::destroyInst();
     SupplyPowerTest::TearDown();
   }
@@ -535,6 +532,22 @@ TEST_F(SupplyPowerTest, InvalidGeometryDestinationPreservesDisplays)
   PWPR.report();
   EXPECT_TRUE(std::filesystem::exists(destination / "metadata.json"));
   EXPECT_TRUE(std::filesystem::exists(directory / "total-power.gdisplay"));
+}
+
+TEST_F(SupplyPowerTest, AttributeGroundReferencedPowerToItsSupply)
+{
+  ipw::TimingCell cell;
+  ipw::wrapLibertySupplies(cell, *library->findCell("PAD"));
+  cell.get_port_map()["C"].set_related_power_pin("VC");
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GC", "C"), "VC");
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GI"), "VI");
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "unknown", "C"), std::runtime_error);
+
+  cell.get_power_supplies().at("VI").ground_pin = "GC";
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GC", "C"), "VC");
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "GC"), std::runtime_error);
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "GI", "C"), std::runtime_error);
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "VI", "C"), "VI");
 }
 
 TEST_F(SupplyPowerTest, RejectMissingVoltageAndPreserveUnknownGround)

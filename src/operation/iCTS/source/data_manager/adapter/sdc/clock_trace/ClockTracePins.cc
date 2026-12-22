@@ -23,108 +23,67 @@
 
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "ClockTrace.hh"
-#include "IdbCellMaster.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
-#include "IdbTerm.h"
 #include "Lib.hh"
 #include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
 
 namespace icts::clock_trace {
 
-auto NetName(idb::IdbNet* net) -> std::string
+auto NetName(const TraceNet* net) -> std::string
 {
-  return net == nullptr ? std::string{} : net->get_net_name();
+  return net == nullptr ? std::string{} : net->name;
 }
 
-auto TermName(idb::IdbPin* pin) -> std::string
+auto TermName(const TracePin* pin) -> std::string
 {
   if (pin == nullptr) {
     return {};
   }
-  auto* term = pin->get_term();
-  return term == nullptr ? pin->get_pin_name() : term->get_name();
+  return pin->name;
 }
 
-auto PinFullName(idb::IdbPin* pin) -> std::string
+auto PinFullName(const TracePin* pin) -> std::string
 {
   if (pin == nullptr) {
     return {};
   }
-  auto* inst = pin->get_instance();
+  auto* inst = pin->instance;
   if (inst == nullptr) {
     return TermName(pin);
   }
-  return inst->get_name() + "/" + TermName(pin);
+  return inst->name + "/" + TermName(pin);
 }
 
-auto PinDisplayName(idb::IdbPin* pin) -> std::string
+auto PinDisplayName(const TracePin* pin) -> std::string
 {
   if (pin == nullptr) {
     return {};
   }
   const auto full_name = PinFullName(pin);
-  return full_name.empty() ? pin->get_pin_name() : full_name;
+  return full_name.empty() ? pin->name : full_name;
 }
 
-namespace {
-
-auto AppendUniquePin(std::vector<idb::IdbPin*>& pins, std::unordered_set<idb::IdbPin*>& seen_pins, idb::IdbPin* pin) -> void
+auto CollectNetPins(const TraceNet* net) -> NetPins
 {
-  if (pin == nullptr || !seen_pins.insert(pin).second) {
-    return;
-  }
-  pins.push_back(pin);
-}
-
-}  // namespace
-
-auto CollectNetPins(idb::IdbNet* net) -> IdbNetPins
-{
-  IdbNetPins net_pins;
+  NetPins net_pins;
   if (net == nullptr) {
     return net_pins;
   }
 
-  const auto io_pin_count = net->get_io_pins() == nullptr ? 0U : net->get_io_pins()->get_pin_list().size();
-  const auto inst_pin_count = net->get_instance_pin_list() == nullptr ? 0U : net->get_instance_pin_list()->get_pin_list().size();
-  net_pins.all_pins.reserve(io_pin_count + inst_pin_count);
-  std::unordered_set<idb::IdbPin*> seen_pins;
-  seen_pins.reserve(io_pin_count + inst_pin_count);
-  if (net->get_io_pins() != nullptr) {
-    for (auto* pin : net->get_io_pins()->get_pin_list()) {
-      AppendUniquePin(net_pins.all_pins, seen_pins, pin);
-    }
-  }
-  if (net->get_instance_pin_list() != nullptr) {
-    for (auto* pin : net->get_instance_pin_list()->get_pin_list()) {
-      AppendUniquePin(net_pins.all_pins, seen_pins, pin);
-    }
-  }
-
-  std::vector<idb::IdbPin*> driver_candidates;
+  net_pins.all_pins.assign(net->pins.begin(), net->pins.end());
+  std::vector<const TracePin*> driver_candidates;
   for (auto* pin : net_pins.all_pins) {
-    auto* term = pin == nullptr ? nullptr : pin->get_term();
-    if (term == nullptr) {
-      continue;
-    }
-    if (!pin->is_io_pin()
-        && (term->get_direction() == idb::IdbConnectDirection::kOutput || term->get_direction() == idb::IdbConnectDirection::kOutputTriState)) {
+    if (!pin->isPort() && pin->direction == TraceDirection::kOutput) {
       driver_candidates.push_back(pin);
     }
   }
   if (driver_candidates.empty()) {
     for (auto* pin : net_pins.all_pins) {
-      auto* term = pin == nullptr ? nullptr : pin->get_term();
-      if (term != nullptr && pin->is_io_pin() && term->get_direction() == idb::IdbConnectDirection::kInput) {
+      if (pin->isPort() && pin->direction == TraceDirection::kInput) {
         driver_candidates.push_back(pin);
       }
     }
@@ -139,35 +98,22 @@ auto CollectNetPins(idb::IdbNet* net) -> IdbNetPins
   return net_pins;
 }
 
-auto IsInputLike(idb::IdbPin* pin) -> bool
+auto IsInputLike(const TracePin* pin) -> bool
 {
-  auto* term = pin == nullptr ? nullptr : pin->get_term();
-  if (term == nullptr) {
-    return false;
-  }
-  return term->get_direction() == idb::IdbConnectDirection::kInput || term->get_direction() == idb::IdbConnectDirection::kInOut;
+  return pin && (pin->direction == TraceDirection::kInput || pin->direction == TraceDirection::kInOut);
 }
 
-auto IsOutputLike(idb::IdbPin* pin) -> bool
+auto IsOutputLike(const TracePin* pin) -> bool
 {
-  auto* term = pin == nullptr ? nullptr : pin->get_term();
-  if (term == nullptr) {
-    return false;
-  }
-  return term->get_direction() == idb::IdbConnectDirection::kOutput || term->get_direction() == idb::IdbConnectDirection::kOutputTriState
-         || term->get_direction() == idb::IdbConnectDirection::kInOut;
+  return pin && (pin->direction == TraceDirection::kOutput || pin->direction == TraceDirection::kInOut);
 }
 
-auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbInstance* inst) -> idb::LibCell*
+auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceInstance* inst) -> idb::LibCell*
 {
-  auto* cell_master = inst == nullptr ? nullptr : inst->get_cell_master();
-  if (cell_master == nullptr) {
-    return nullptr;
-  }
-  return liberty_cell_lookup ? liberty_cell_lookup(cell_master->get_name()) : nullptr;
+  return inst && liberty_cell_lookup ? liberty_cell_lookup(inst->master) : nullptr;
 }
 
-auto FindLibPort(idb::LibCell* lib_cell, idb::IdbPin* pin) -> idb::LibPort*
+auto FindLibPort(idb::LibCell* lib_cell, const TracePin* pin) -> idb::LibPort*
 {
   if (lib_cell == nullptr || pin == nullptr) {
     return nullptr;
@@ -179,56 +125,41 @@ auto FindLibPort(idb::LibCell* lib_cell, idb::IdbPin* pin) -> idb::LibPort*
   return lib_cell->get_cell_port_or_port_bus(port_name.c_str());
 }
 
-auto IsSequentialCell(idb::IdbInstance* inst, idb::LibCell* lib_cell) -> bool
+auto IsSequentialCell(const TraceInstance* inst, idb::LibCell* lib_cell) -> bool
 {
   if (lib_cell != nullptr && lib_cell->isSequentialCell()) {
     return !lib_cell->isICG();
   }
-  return inst != nullptr && inst->is_flip_flop() && (lib_cell == nullptr || !lib_cell->isICG());
+  return inst != nullptr && inst->sequential && (lib_cell == nullptr || !lib_cell->isICG());
 }
 
-auto IsClockSinkPin(idb::IdbPin* pin, idb::LibCell* lib_cell) -> bool
+auto IsClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool
 {
-  if (pin == nullptr || pin->is_io_pin() || !IsInputLike(pin)) {
+  if (pin == nullptr || pin->isPort() || !IsInputLike(pin)) {
     return false;
   }
-  auto* term = pin->get_term();
-  auto* lib_port = FindLibPort(lib_cell, pin);
-  if (lib_cell != nullptr
-      && (pin->is_flip_flop_clk() || (lib_port != nullptr && lib_port->isClock()) || (term != nullptr && term->get_type() == idb::IdbConnectType::kClock))
-      && lib_cell->isICG()) {
+  if (lib_cell && lib_cell->isICG())
     return false;
-  }
-  if (lib_port != nullptr && lib_port->isClock() && lib_cell != nullptr && lib_cell->isSequentialCell()) {
-    return true;
-  }
-  if (pin->is_flip_flop_clk()) {
-    return true;
-  }
-  return term != nullptr && term->get_type() == idb::IdbConnectType::kClock && pin->get_instance() != nullptr && pin->get_instance()->is_flip_flop();
+  auto* port = FindLibPort(lib_cell, pin);
+  return IsSequentialCell(pin->instance, lib_cell) && (pin->clock || (port && port->isClock()));
 }
 
-auto IsMacroClockSinkPin(idb::IdbPin* pin, idb::LibCell* lib_cell) -> bool
+auto IsMacroClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool
 {
-  if (pin == nullptr || pin->is_io_pin() || !IsInputLike(pin)) {
+  if (pin == nullptr || pin->isPort() || !IsInputLike(pin)) {
     return false;
   }
-  auto* inst = pin->get_instance();
-  auto* cell_master = inst == nullptr ? nullptr : inst->get_cell_master();
-  if (cell_master == nullptr || !cell_master->is_block()) {
-    return false;
-  }
-  auto* term = pin->get_term();
-  auto* lib_port = FindLibPort(lib_cell, pin);
-  return (term != nullptr && term->get_type() == idb::IdbConnectType::kClock) || (lib_port != nullptr && lib_port->isClock());
+  auto* inst = pin->instance;
+  auto* port = FindLibPort(lib_cell, pin);
+  return inst && inst->macro && (pin->clock || (port && port->isClock()));
 }
 
-auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> ClockSinkStats
+auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> ClockSinkStats
 {
   ClockSinkStats stats;
   const auto net_pins = CollectNetPins(net);
   for (auto* load_pin : net_pins.loads) {
-    auto* inst = load_pin == nullptr ? nullptr : load_pin->get_instance();
+    auto* inst = load_pin == nullptr ? nullptr : load_pin->instance;
     auto* lib_cell = FindLibCell(liberty_cell_lookup, inst);
     if (IsClockSinkPin(load_pin, lib_cell)) {
       ++stats.sequential_clock_sinks;
@@ -239,15 +170,15 @@ auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb:
   return stats;
 }
 
-auto CountDirectClockSinksForOwnership(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> ClockSinkStats
+auto CountDirectClockSinksForOwnership(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> ClockSinkStats
 {
   ClockSinkStats stats;
-  auto* pin_list = net == nullptr ? nullptr : net->get_instance_pin_list();
-  if (pin_list == nullptr) {
+  if (!net)
     return stats;
-  }
-  for (auto* pin : pin_list->get_pin_list()) {
-    auto* inst = pin == nullptr ? nullptr : pin->get_instance();
+  for (auto* pin : net->pins) {
+    if (pin->isPort())
+      continue;
+    auto* inst = pin == nullptr ? nullptr : pin->instance;
     auto* lib_cell = FindLibCell(liberty_cell_lookup, inst);
     if (IsClockSinkPin(pin, lib_cell)) {
       ++stats.sequential_clock_sinks;
@@ -313,17 +244,17 @@ auto DominanceForRecord(const ClockTraceRecord& record, const std::string& clock
   return "undetermined";
 }
 
-auto ResolveInstPinByLibPort(idb::IdbInstance* inst, idb::LibPort* lib_port) -> idb::IdbPin*
+auto ResolveInstPinByLibPort(const TraceInstance* inst, idb::LibPort* lib_port) -> const TracePin*
 {
-  if (inst == nullptr || lib_port == nullptr || inst->get_pin_list() == nullptr) {
+  if (inst == nullptr || lib_port == nullptr) {
     return nullptr;
   }
   const std::string port_name = lib_port->get_port_name();
-  for (auto* pin : inst->get_pin_list()->get_pin_list()) {
+  for (auto* pin : inst->pins) {
     if (pin == nullptr) {
       continue;
     }
-    if (TermName(pin) == port_name || pin->get_pin_name() == port_name) {
+    if (TermName(pin) == port_name) {
       return pin;
     }
   }

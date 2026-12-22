@@ -27,6 +27,7 @@
 #include "RTHeader.hpp"
 
 namespace irt {
+struct EarlyRouteCongestionGrid;
 
 #define RTER (irt::EarlyRouter::getInst())
 
@@ -37,7 +38,7 @@ class EarlyRouter
   static EarlyRouter& getInst();
   static void destroyInst();
   // function
-  void route(std::map<std::string, std::any> config_map);
+  EarlyRouteCongestionGrid route(std::map<std::string, std::any> config_map);
 
  private:
   // self

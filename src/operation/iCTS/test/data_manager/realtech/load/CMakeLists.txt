@@ -9,5 +9,6 @@ target_link_libraries(
   PUBLIC
   icts_test_data_manager_design_fixture_data
   PRIVATE
+  icts_test_data_manager_realtech_asset_loader
   icts_test_realtech_base
 )

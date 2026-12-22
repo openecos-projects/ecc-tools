@@ -6,43 +6,25 @@ Static and synchronized windowed IR-drop and electromigration (EM) analysis for 
 
 - **`iemir_data_manager`** (`source/power/`): standalone `PowerDataset` (`power.tsv` / `power.tsv.gz`) indexer and sequential window stream reader (also reused by iPW tests).
 - **`iemir_core`** (`source/input/`, `source/grid/`, `source/analysis/`): IDB-free domain types (`Design`, `Technology`, `PowerGrid`), grid construction, unified supply/generic current loading, reusable hierarchical LDLT / ICCG solver (`IRLinearSolver`), synchronized window evaluation, and EM evaluation.
-- **`iemir_interface`** (`interface/`, `source/input/IdbAdapter.*`, `source/report/`): owning `iemir::Session` lifecycle, IDB extraction, canonical text/tabular reports, native `.gdisplay` binary publication, and diagnostics.
+- **`iemir_interface`** (`interface/`, `source/report/`) owns the `iemir::Session` lifecycle, canonical text/tabular reports, native `.gdisplay` binary publication, and diagnostics.
 
 ## Inputs and Commands
 
-### Python (`ecc_py`)
+### ECCDB Python
+
+Run the analysis on the open routed ECCDB database with an existing iPW dataset.
+The session owns a read-only projection of the power network for the duration of the call.
 
 ```python
-power = ecc_py.run_pw(mode="windowed", window_ns=10.0)
-ecc_py.destroy_pw()
-
-ecc_py.init_emir(
-    power=power,
-    temp_directory_path="./emir",
-    technology_file_path="./ICsprout55_Cbest.tech",
-    ploc_files=["./power.ploc"],
-    supply_ground_pins={"VDD": "VSS"},
-    allow_unmapped_pg_pins=False,
-    thread_number=8,
-)
-ecc_py.run_emir()
-ecc_py.destroy_emir()
-```
-
-### Tcl (`ecc_bin`)
-
-```tcl
-set power [run_pw -mode windowed -window_ns 10]
-destroy_pw
-
-init_emir \
-    -power $power \
-    -temp_directory_path ./emir \
-    -technology_file_path ./ICsprout55_Cbest.tech \
-    -ploc_files [list ./power.ploc] \
-    -thread_number 8
-run_emir
-destroy_emir
+database.run_emir(options={
+    "power": "./pw/power_reporter/power.tsv",
+    "temp_directory_path": "./emir",
+    "technology_file_path": "./ICsprout55_Cbest.tech",
+    "ploc_files": ["./power.ploc"],
+    "supply_ground_pins": {"VDD": "VSS"},
+    "allow_unmapped_pg_pins": False,
+    "thread_number": 8,
+})
 ```
 
 ### Key Options

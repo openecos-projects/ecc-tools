@@ -8,8 +8,6 @@ target_link_libraries(
   PUBLIC
   icts_source_data_manager
   PRIVATE
-  geometry_builder
-  idm
   icts_source_toolkit_logger
   icts_source_toolkit_monitor
 )

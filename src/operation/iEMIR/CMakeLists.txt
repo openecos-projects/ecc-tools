@@ -52,10 +52,9 @@ target_link_libraries(iemir_core
         Eigen3::Eigen
 )
 
-# 3. Session orchestration, IDB extraction, canonical reports, and binary displays.
+# 3. Session orchestration, canonical reports, and binary displays.
 add_library(iemir_interface STATIC
     ${IEMIR_INTERFACE}/EMIRSession.cpp
-    ${IEMIR_SOURCE}/integration/IdbAdapter.cpp
     ${IEMIR_SOURCE}/report/RunOutput.cpp
     ${IEMIR_SOURCE}/report/TextReports.cpp
     ${IEMIR_SOURCE}/report/Diagnostics.cpp
@@ -72,9 +71,8 @@ target_include_directories(iemir_interface
 target_link_libraries(iemir_interface
     PRIVATE
         iemir_core
-        idm
-        geometry_data
         OpenMP::OpenMP_CXX
+        ecc_replay_capture
 )
 
 if(BUILD_TESTING)

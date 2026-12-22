@@ -32,12 +32,10 @@
 #include <utility>
 #include <vector>
 
+#include "EccdbFixture.hh"
 #include "FastSTA.hh"
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTATiming.hh"
-#include "IdbCellMaster.h"
-#include "IdbLayout.h"
-#include "IdbUnits.h"
 #include "Point.hh"
 #include "TimingConstraints.hh"
 #include "builder/FastSTABuilder.hh"
@@ -46,9 +44,7 @@
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
 #include "gtest/gtest.h"
-#include "idm.h"
 #include "io/Wrapper.hh"
 #include "liberty/FastSTALiberty.hh"
 #include "liberty/Lib.hh"
@@ -61,17 +57,12 @@ namespace {
 TEST(FastSTATest, ClockTopologySpliceRetainsLogicIdentityAndRollsBackWithoutRebuild)
 {
   const auto path = (std::filesystem::path(__FILE__).parent_path() / "FastSTAContracts.lib").string();
-  dmInst->get_config().set_lib_paths({path});
-  ASSERT_TRUE(dmInst->readLib({path}));
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(1000);
-  for (const auto* name : {"GOODBUF", "SLOWBUF", "BADBUF", "SEQ"}) {
-    auto* master = layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(1000U);
-    master->set_height(1000U);
-  }
+  icts::test::EccdbFixture database;
+  ASSERT_TRUE(database.loadLiberty({path}));
+  database.setDbUnit(1000);
+  database.addUnitCells({"GOODBUF", "SLOWBUF", "BADBUF", "SEQ"});
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(database.source());
   icts::Pin source("clk", icts::PinType::kIn, {0, 0}, nullptr, nullptr, true);
   icts::Inst sink_inst("end", "SEQ", icts::InstType::kFlipFlop, {2000, 0});
   icts::Pin sink("CLK", icts::PinType::kIn, {2000, 0}, &sink_inst);

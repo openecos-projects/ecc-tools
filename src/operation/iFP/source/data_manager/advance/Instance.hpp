@@ -121,7 +121,7 @@ class Instance
   std::string _io_cell_net_name;
   std::string _io_cell_pin_name;
   bool _delete_instance = false;
-  // True for original netlist instances.
+  // True for instances wrapped from iDB; false for cells created by iFP.
   bool _from_netlist = false;
 };
 

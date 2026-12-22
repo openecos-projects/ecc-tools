@@ -23,7 +23,7 @@
 #include "Logger.hpp"
 #include "MPPlacementUtil.hpp"
 #include "Monitor.hpp"
-#include "RowBlockage.hpp"
+#include "../RowBlockage.hpp"
 #include "Utility.hpp"
 
 namespace ifp {

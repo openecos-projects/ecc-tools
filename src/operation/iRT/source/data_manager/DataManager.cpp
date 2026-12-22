@@ -73,7 +73,7 @@ void DataManager::output()
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
   releaseAfterVR();
-  RTI.output(true);
+  RTI.output();
   destroyDatabaseResult();
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }

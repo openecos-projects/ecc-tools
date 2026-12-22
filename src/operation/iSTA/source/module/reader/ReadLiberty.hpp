@@ -18,7 +18,7 @@
 
 #include <cstdint>
 #include <map>
-#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -32,10 +32,6 @@ class LibTable;
 }  // namespace idb
 
 struct LibertyExpr;
-
-namespace idm {
-class RawLibertyGeneration;
-}
 
 namespace ista {
 class LogicExpression;
@@ -59,8 +55,12 @@ class ReadLiberty
 {
  public:
   ReadLiberty(LibertyLibrary& liberty, const Network& network) : _liberty(liberty), _network(network) {}
-  void read(const std::vector<std::string>& min_lib_paths = {}, std::shared_ptr<const idm::RawLibertyGeneration> generation = {});
-  bool readMetadataFromIdb(std::shared_ptr<const idm::RawLibertyGeneration> generation = {});
+  // Native database users supply the already parsed libraries explicitly.
+  // This overload deliberately has no DataManager dependency.
+  void read(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths = {});
+  using MasterCounts = std::map<std::string, int32_t>;
+  bool readMetadata(const std::vector<idb::LibLibrary*>& libraries, const MasterCounts& counts, const std::set<std::string>& signal_masters);
+  void checkCellReferences() const;
   void readPort(LibertyCell& timing_cell, idb::LibPort* lib_port);
   LogicExpression readLogicExpression(const std::string& expression_string);
 
@@ -68,8 +68,6 @@ class ReadLiberty
   LibertyLibrary& _liberty;
   const Network& _network;
   void readCells(const std::vector<idb::LibLibrary*>& lib_list, const std::vector<std::string>& min_lib_paths);
-  void checkCellReferences() const;
-  using MasterCounts = std::map<std::string, int32_t>;
   void readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
   idb::LibLibrary* findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
   TimingCapacitiveUnit capacitanceUnit(idb::LibLibrary* lib_library);

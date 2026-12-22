@@ -31,11 +31,12 @@
 #include "constraints/TimingConstraints.hh"
 
 namespace idb {
-class IdbDesign;
 class LibCell;
 }  // namespace idb
 
 namespace icts {
+
+class ClockTraceNetlist;
 
 using SdcLibertyCellLookup = std::function<idb::LibCell*(const std::string&)>;
 
@@ -116,12 +117,13 @@ struct SdcClockTraceInput
 {
   const SdcClockData* clock_data = nullptr;
   std::size_t max_fanout = 0U;
+  std::size_t workers = 1U;
 };
 
 class ClockTraceResolver
 {
  public:
-  static auto resolve(const SdcClockData& clock_data, idb::IdbDesign* idb_design, const SdcLibertyCellLookup& liberty_cell_lookup, std::size_t max_fanout,
+  static auto resolve(const SdcClockData& clock_data, const ClockTraceNetlist& design, const SdcLibertyCellLookup& liberty_cell_lookup, std::size_t max_fanout,
                       std::size_t workers = 1U) -> ClockTraceBuild;
 };
 

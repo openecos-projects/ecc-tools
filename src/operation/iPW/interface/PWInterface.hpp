@@ -18,6 +18,7 @@
 
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -29,10 +30,6 @@
 #if 1  // 前向声明
 
 namespace idb {
-class IdbInstance;
-class IdbNet;
-class IdbPin;
-class IdbPins;
 class LibArc;
 class LibArcSet;
 class LibAxis;
@@ -47,15 +44,18 @@ class LibPowerArc;
 class LibPowerArcSet;
 class LibTable;
 class LibTableModel;
-enum class IdbConnectType : uint8_t;
-enum class IdbConnectDirection : uint8_t;
 }  // namespace idb
 
 namespace spef {
 struct ConnEntry;
 struct Net;
 struct ResCap;
+class SpefReader;
 }  // namespace spef
+
+namespace vcd {
+class VcdReader;
+}  // namespace vcd
 
 struct LibertyExpr;
 
@@ -84,6 +84,18 @@ namespace ipw {
 
 #define PWI (ipw::PWInterface::getInst())
 
+// An external design source borrows analysis inputs from the surrounding flow.
+// The caller owns every pointer and keeps it valid until releaseTransientInputs() or session teardown.
+struct NativePowerInputs
+{
+  std::vector<idb::LibLibrary*> liberty_libraries;
+  spef::SpefReader* spef_reader = nullptr;
+  vcd::VcdReader* vcd_reader = nullptr;
+  std::string sdc_path;
+  std::string spef_path;
+  std::string vcd_path;
+};
+
 class PWInterface
 {
  public:
@@ -94,11 +106,16 @@ class PWInterface
 
 #if 1  // iPW
   void initPW(std::map<std::string, std::any> config_map);
+  // After initialization (including SDC), the caller may release the borrowed inputs.
+  void releaseTransientInputs() noexcept;
+  [[nodiscard]] std::optional<double> shortestClockPeriodNs() const;
   ecc::PowerDataset runPW(
       ecc::PowerMode mode = ecc::PowerMode::kAverage,
       std::optional<double> window_ns = std::nullopt
   );
   void destroyPW();
+  // Releases an incomplete PW session without producing reports.
+  void abortPW() noexcept;
   void reportCellPower(const std::string& directory_path, const int32_t top_num, const bool is_all);
   void reportNetPower(const std::string& directory_path, const int32_t top_num, const bool is_all);
   void reportPeakPowerWaveform(const std::string& file_path);
@@ -114,29 +131,14 @@ class PWInterface
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
+  // The active analysis
+  // inputs are supplied at execution time so callers may update them between
+  // sessions without rebinding the source.
+  void setDatabaseWrapper(std::function<void(const NativePowerInputs&)> database_wrapper);
+  [[nodiscard]] bool hasDatabaseWrapper() const noexcept { return static_cast<bool>(_database_wrapper); }
+  void setPowerInputs(NativePowerInputs inputs);
   void wrapVcdActivity();
-  void wrapDBInfo();
-  void wrapInstanceList();
-  void wrapInstance(idb::IdbInstance* idb_instance);
-  void wrapInstancePinList(idb::IdbInstance* idb_instance);
-  void wrapInstancePin(idb::IdbInstance* idb_instance, idb::IdbPin* idb_pin);
-  bool wrapSignalConnectType(idb::IdbConnectType connect_type);
-  std::string wrapInstancePinName(idb::IdbInstance* idb_instance, idb::IdbPin* idb_pin);
-  PinDirection wrapPinDirection(idb::IdbConnectDirection idb_direction);
-  TimingCaseValue wrapConstantValue(idb::IdbPin* idb_pin);
-  void wrapPortList();
-  void wrapPortPin(idb::IdbPin* idb_pin);
-  std::string wrapPinName(idb::IdbPin* idb_pin);
-  void wrapNetList();
   void wrapPowerIndex();
-  void wrapNet(idb::IdbNet* idb_net);
-  void wrapNetPinList(idb::IdbNet* idb_net, Net& net);
-  void wrapNetPinList(idb::IdbPins* io_pin_list, idb::IdbPins* instance_pin_list, Net& net);
-  void wrapNetPin(idb::IdbPin* idb_pin, Net& net);
-  std::string wrapNetIOPinName(idb::IdbPin* idb_pin);
-  std::string wrapNetInstancePinName(idb::IdbPin* idb_pin);
-  void wrapNetPinNameList(Net& net, std::string& pin_name);
-  void wrapNetToDatabase(const std::string& net_name, Net& net);
   void wrapTimingLibrary();
   void wrapTimingCellMap(const std::vector<idb::LibLibrary*>& lib_list);
   // 按需 wrap 一个库 cell（惰性 wrap 的兜底路径，供 SDC 命令使用）。
@@ -195,6 +197,10 @@ class PWInterface
   void runAveragedPower();
 
   static PWInterface* _pw_interface_instance;
+  std::function<void(const NativePowerInputs&)> _database_wrapper;
+  NativePowerInputs _native_power_inputs;
+  double _trace_begin_ns = 0.0;
+  double _trace_end_ns = 0.0;
 
   PWInterface() = default;
   PWInterface(const PWInterface& other) = delete;

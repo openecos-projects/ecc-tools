@@ -452,8 +452,6 @@ class ExactEgrSession
   ExactEgrSession(ExactEgrSession&&) noexcept;
   ExactEgrSession& operator=(ExactEgrSession&&) noexcept;
 
-  // Construct a session from the active iDB design or an explicit design specification.
-  static std::unique_ptr<ExactEgrSession> fromIdb(const ExactEgrConfig& cfg = {});
   static std::unique_ptr<ExactEgrSession> fromSpec(const ExactEgrDesignSpec& spec, const ExactEgrConfig& cfg = {});
 
   // Run initial 3D global routing.

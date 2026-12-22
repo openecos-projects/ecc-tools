@@ -16,6 +16,12 @@
 # ***************************************************************************************
 
 cmake_minimum_required(VERSION 3.11)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    message(FATAL_ERROR
+        "In-source builds are not supported. Use cmake -S . -B build/tools instead.")
+endif()
+
 project(ecc)
 
 include(CTest)
@@ -32,7 +38,7 @@ string(TOLOWER "${LINKER}" LINKER_CHOICE)
 
 
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -Wall -Werror=return-type")
+set(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -DNDEBUG -Wall -Werror=return-type")
 set(CMAKE_CXX_FLAGS_DEBUG "$ENV{CXXFLAGS} -O0 -g -Wall -Werror=return-type")
 # set(CMAKE_BUILD_TYPE "Release")
 set(BUILD_ECOS ON)
@@ -107,9 +113,9 @@ endif()
 if(BUILD_PYTHON)
     set(BUILD_STATIC_LIB OFF)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
-    set(ECC_INSTALL_LIB_DIR ${CMAKE_INSTALL_PREFIX}/ecc_tools_bin/lib)
+    set(ECC_INSTALL_LIB_DIR ecc_tools_bin/lib)
 else()
-    set(ECC_INSTALL_LIB_DIR ${CMAKE_INSTALL_PREFIX})
+    set(ECC_INSTALL_LIB_DIR .)
 endif()
 
 if (BUILD_STATIC_LIB)
@@ -152,8 +158,6 @@ set(HOME_UTILITY ${PROJECT_SOURCE_DIR}/src/utility)
 set(HOME_DATABASE ${PROJECT_SOURCE_DIR}/src/database)
 set(HOME_INTERFACE ${PROJECT_SOURCE_DIR}/src/interface)
 set(HOME_OPERATION ${PROJECT_SOURCE_DIR}/src/operation)
-set(HOME_PLATFORM ${PROJECT_SOURCE_DIR}/src/platform)
-set(HOME_EVALUATION ${PROJECT_SOURCE_DIR}/src/feature/evaluation)
 set(HOME_THIRDPARTY ${PROJECT_SOURCE_DIR}/src/third_party)
 
 SET(THIRD_PARTY_HOME ${HOME_THIRDPARTY})
@@ -187,11 +191,15 @@ endif()
 # Disable building tests and examples in libfort project
 set(FORT_ENABLE_TESTING OFF CACHE INTERNAL "")
 
+if(BUILD_PYTHON)
+    # Extension modules need headers and module support, not libpython embedding.
+    find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+endif()
+
 add_subdirectory(src/third_party)
 add_subdirectory(src/utility)
-add_subdirectory(src/apps)
+add_subdirectory(src/utility/sdc_tcl)
 add_subdirectory(src/database)
+add_subdirectory(src/replay)
 add_subdirectory(src/interface)
 add_subdirectory(src/operation)
-add_subdirectory(src/platform)
-add_subdirectory(src/feature)

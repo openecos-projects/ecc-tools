@@ -53,15 +53,14 @@
 #include "Config.hh"
 #include "ConstraintBudgets.hh"
 #include "FastSTA.hh"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbGeometry.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayout.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
-#include "IdbRow.h"
+#include "EccdbFixture.hh"
+#include "adapters/common/TimingPinLocation.h"
+#include "data_manager/io/CtsDesignSource.hh"
+#include "data_manager/io/CtsTimingSource.hh"
+#include "io/def/DefDesignExporter.h"
+#include "io/verilog/VerilogNetlistExporter.h"
+#include "service/geometry/PhysicalDesignService.h"
+#include "session/ChipSession.h"
 #include "Logger.hh"
 #include "QOR.hh"
 #include "ReplayCapture.h"
@@ -75,11 +74,11 @@
 #include "design/InstEditAuthority.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
+
 #include "evaluation/Evaluation.hh"
 #include "evaluation/metrics/ClockQORMetricCollector.hh"
 #include "gtest/gtest.h"
-#include "idm.h"
+
 #include "instantiation/Instantiation.hh"
 #include "module/synthesis/Synthesis.hh"
 #include "module/synthesis/realization/ClockNetlistOps.hh"
@@ -295,10 +294,10 @@ void ExpectReplayPhases(const std::filesystem::path& directory, std::initializer
   }
 }
 
-class ScopedMinimalExternalIdb
+class ScopedMinimalEccdb
 {
  public:
-  explicit ScopedMinimalExternalIdb(const std::string& label) : _output_dir(MakeUniqueOutputDir(label))
+  explicit ScopedMinimalEccdb(const std::string& label) : _output_dir(MakeUniqueOutputDir(label))
   {
     std::filesystem::create_directories(_output_dir);
     _config_path = _output_dir / "cts_config.json";
@@ -338,42 +337,45 @@ END NETS
 END DESIGN
 )def";
 
-    dmInst->reset();
+    CTS_API_INST.setDesignSource(nullptr);
     _ready = WriteTextFile(_config_path, "{}") && WriteTextFile(tech_lef_path, tech_lef) && WriteTextFile(def_path, design_def)
-             && dmInst->readLef(std::vector<std::string>{tech_lef_path.string()}, true) && dmInst->readDef(def_path.string());
+             && _db.load({tech_lef_path}, def_path);
     if (_ready) {
-      dmInst->get_config().set_sdc_path("");
+      bind();
     }
   }
 
-  ~ScopedMinimalExternalIdb()
+  ~ScopedMinimalEccdb()
   {
     (void) icts::CTSAPI::destroyCTS();
-    dmInst->reset();
+    CTS_API_INST.setDesignSource(nullptr);
     RemoveOutputDir(_output_dir);
   }
 
-  ScopedMinimalExternalIdb(const ScopedMinimalExternalIdb& rhs) = delete;
-  ScopedMinimalExternalIdb(ScopedMinimalExternalIdb&& rhs) = delete;
-  auto operator=(const ScopedMinimalExternalIdb& rhs) -> ScopedMinimalExternalIdb& = delete;
-  auto operator=(ScopedMinimalExternalIdb&& rhs) -> ScopedMinimalExternalIdb& = delete;
+  ScopedMinimalEccdb(const ScopedMinimalEccdb& rhs) = delete;
+  ScopedMinimalEccdb(ScopedMinimalEccdb&& rhs) = delete;
+  auto operator=(const ScopedMinimalEccdb& rhs) -> ScopedMinimalEccdb& = delete;
+  auto operator=(ScopedMinimalEccdb&& rhs) -> ScopedMinimalEccdb& = delete;
 
   auto ready() const -> bool { return _ready; }
   auto configPath() const -> const std::filesystem::path& { return _config_path; }
   auto workDir() const -> const std::filesystem::path& { return _work_dir; }
 
+  void bind() const { CTS_API_INST.setDesignSource(_db.source()); }
+
  private:
+  icts::test::EccdbFixture _db;
   std::filesystem::path _output_dir;
   std::filesystem::path _config_path;
   std::filesystem::path _work_dir;
   bool _ready = false;
 };
 
-class ScopedNativeClockExternalIdb
+class ScopedNativeClockEccdb
 {
  public:
-  explicit ScopedNativeClockExternalIdb(const std::string& label, bool sizing_alternative = false, const std::vector<icts::Point<int>>& sink_positions = {},
-                                        std::size_t cascaded_gate_count = 0U)
+  explicit ScopedNativeClockEccdb(const std::string& label, bool sizing_alternative = false, const std::vector<icts::Point<int>>& sink_positions = {},
+                                  std::size_t cascaded_gate_count = 0U)
       : _output_dir(MakeUniqueOutputDir(label))
   {
     std::filesystem::create_directories(_output_dir);
@@ -418,6 +420,7 @@ LAYER M1
   WIDTH 0.05 ;
   RESISTANCE RPERSQ 0.10 ;
   CAPACITANCE CPERSQDIST 0.001 ;
+  EDGECAPACITANCE 0.00004 ;
 END M1
 LAYER V1
   TYPE CUT ;
@@ -430,6 +433,7 @@ LAYER M2
   WIDTH 0.05 ;
   RESISTANCE RPERSQ 0.10 ;
   CAPACITANCE CPERSQDIST 0.001 ;
+  EDGECAPACITANCE 0.00004 ;
 END M2
 VIA M1_M2 DEFAULT
   RESISTANCE 1.0 ;
@@ -912,8 +916,23 @@ END DESIGN
       rows << "ROW lifecycle_row_" << y << " LIFECYCLE_SITE 0 " << y << " N DO " << extent / 100 << " BY 1 STEP 100 0 ;\n";
     physical_def.replace(die_begin, die_end - die_begin + 1U, rows.str());
 
-    dmInst->reset();
+    CTS_API_INST.setDesignSource(nullptr);
     std::string cells = cell_lef, models = liberty;
+    // The legacy fixture tagged these instances as flip-flops directly.
+    // Give the native Liberty reader a sequential arc even for clock-only tests.
+    if (!logic_paths_fixture) {
+      models.insert(models.find("    area", models.find("  cell (DFF_X1)")), R"lib(
+    ff(IQ, IQN) { clocked_on : "CLK"; next_state : "D"; }
+    pin(D) {
+      direction : input;
+      timing() {
+        related_pin : "CLK";
+        timing_type : setup_rising;
+        rise_constraint(scalar) { values("0.02"); }
+      }
+    }
+)lib");
+    }
     if (logic_paths_fixture) {
       const auto replace = [&](const std::string& from, const std::string& to) { physical_def.replace(physical_def.find(from), from.size(), to); };
       replace("COMPONENTS 4 ;",
@@ -1263,22 +1282,12 @@ END BUF_X2
     }
     _ready = WriteTextFile(_config_path, config) && WriteTextFile(tech_lef_path, tech_lef) && WriteTextFile(cell_lef_path, cells)
              && WriteTextFile(liberty_path, models) && WriteTextFile(def_path, physical_def) && WriteTextFile(sdc_path, selected_sdc)
-             && dmInst->readLef(std::vector<std::string>{tech_lef_path.string()}, true)
-             && dmInst->readLef(std::vector<std::string>{cell_lef_path.string()}, false) && dmInst->readDef(def_path.string());
+             && _db.load({tech_lef_path, cell_lef_path}, def_path) && _db.loadLiberty({liberty_path.string()});
     if (!_ready) {
       return;
     }
-    auto* idb_layout = dmInst->get_idb_layout();
-    for (const auto* layer_name : {"M1", "M2"}) {
-      auto* routing_layer = idb_layout == nullptr ? nullptr : dynamic_cast<idb::IdbLayerRouting*>(idb_layout->get_layers()->find_layer(layer_name));
-      if (routing_layer == nullptr) {
-        _ready = false;
-        return;
-      }
-      routing_layer->set_edge_capacitance(0.00004);
-    }
+    // Native CTS derives sequential roles from clock terms and Liberty.
 
-    auto* idb_design = dmInst->get_idb_design();
     std::vector<std::string> flip_flop_names;
     if (label == "split_net_preserved_buffers" || label == "split_net_symmetric_buffers") {
       flip_flop_names = {"sink_b0", "sink_b1", "sink_b2", "sink_a0", "sink_a1", "sink_a2"};
@@ -1305,39 +1314,71 @@ END BUF_X2
       flip_flop_names.push_back("sink" + std::to_string(load));
     }
     for (const auto& flip_flop_name : flip_flop_names) {
-      auto* sink = idb_design == nullptr ? nullptr : idb_design->get_instance_list()->find_instance(flip_flop_name);
-      if (sink == nullptr) {
+      if (!_db.design().netlistStorage().findInstance(flip_flop_name)) {
         _ready = false;
         return;
       }
-      sink->set_as_flip_flop_flag();
     }
-    dmInst->get_config().set_routing_layer_1st("M1");
-    dmInst->get_config().set_lib_paths({liberty_path.string()});
-    dmInst->get_config().set_sdc_path(sdc_path.string());
+    bind();
   }
 
-  ~ScopedNativeClockExternalIdb()
+  ~ScopedNativeClockEccdb()
   {
     (void) icts::CTSAPI::destroyCTS();
-    dmInst->reset();
+    CTS_API_INST.setDesignSource(nullptr);
     if (::testing::Test::HasFailure())
       CTSLOG.warn(icts::Loc::current(), "Failed lifecycle fixture retained at ", _output_dir.string(), ".");
     else
       RemoveOutputDir(_output_dir);
   }
 
-  ScopedNativeClockExternalIdb(const ScopedNativeClockExternalIdb& rhs) = delete;
-  ScopedNativeClockExternalIdb(ScopedNativeClockExternalIdb&& rhs) = delete;
-  auto operator=(const ScopedNativeClockExternalIdb& rhs) -> ScopedNativeClockExternalIdb& = delete;
-  auto operator=(ScopedNativeClockExternalIdb&& rhs) -> ScopedNativeClockExternalIdb& = delete;
+  ScopedNativeClockEccdb(const ScopedNativeClockEccdb& rhs) = delete;
+  ScopedNativeClockEccdb(ScopedNativeClockEccdb&& rhs) = delete;
+  auto operator=(const ScopedNativeClockEccdb& rhs) -> ScopedNativeClockEccdb& = delete;
+  auto operator=(ScopedNativeClockEccdb&& rhs) -> ScopedNativeClockEccdb& = delete;
 
   auto ready() const -> bool { return _ready; }
   auto configPath() const -> const std::filesystem::path& { return _config_path; }
   auto workDir() const -> const std::filesystem::path& { return _work_dir; }
   auto reportDir() const -> std::filesystem::path { return _output_dir / "report"; }
 
+  void bind(int workers = 4) const { CTS_API_INST.setDesignSource(_db.source((_output_dir / "native.sdc").string(), "M1", workers)); }
+
+  bool reloadDef(const std::filesystem::path& def) const
+  {
+    if (!_db.load({_output_dir / "native_tech.lef", _output_dir / "native_cells.lef"}, def))
+      return false;
+    bind();
+    return true;
+  }
+
+  bool reloadLiberty() const
+  {
+    if (!_db.loadLiberty({(_output_dir / "native.lib").string()}))
+      return false;
+    bind();
+    return true;
+  }
+
+  void clearRows() const
+  {
+    auto& floorplan = _db.design().floorplanStorage();
+    for (const auto row : floorplan.rows())
+      ASSERT_TRUE(floorplan.destroyRow(row));
+    ASSERT_TRUE(floorplan.rows().empty());
+  }
+
+  void save(const std::filesystem::path& def, const std::filesystem::path& verilog) const
+  {
+    eccdb::DefDesignExporter(_db.design()).write(def);
+    ASSERT_TRUE(std::filesystem::is_regular_file(def));
+    eccdb::VerilogNetlistExporter::write(verilog, _db.design(), _db.library());
+  }
+
+  const auto& db() const { return _db; }
+
  private:
+  mutable icts::test::EccdbFixture _db;
   std::filesystem::path _output_dir;
   std::filesystem::path _config_path;
   std::filesystem::path _work_dir;
@@ -1355,20 +1396,29 @@ class ScopedDeliveredClockFixture
     _output = _fixture.parent_path() / "executions" / MakeUniqueOutputDir("delivered_joint_region").filename();
     std::filesystem::create_directories(_output);
     (void) icts::CTSAPI::destroyCTS();
-    dmInst->reset();
-    auto& config = dmInst->get_config();
-    if (!config.initConfig((_fixture / "db_config.json").string()))
+    CTS_API_INST.setDesignSource(nullptr);
+    std::ifstream file(_fixture / "db_config.json");
+    if (!file)
       return;
-    config.set_output_path((_output / "idb").string());
-    auto lefs = config.get_lef_paths();
-    const auto tech = config.get_tech_lef_path();
-    std::erase(lefs, tech);
-    _ready = dmInst->readLef({tech}, true) && dmInst->readLef(lefs, false) && dmInst->readDef(config.get_def_path());
+    const auto config = nlohmann::json::parse(file);
+    const auto& input = config.at("INPUT");
+    const auto tech = input.at("tech_lef_path").get<std::string>();
+    std::vector<std::filesystem::path> lefs{tech};
+    for (const auto& path : input.at("lef_paths").get<std::vector<std::string>>()) {
+      if (path != tech)
+        lefs.emplace_back(path);
+    }
+    _ready = _db.load(lefs, input.at("def_path").get<std::string>()) && _db.loadLiberty(input.at("lib_path").get<std::vector<std::string>>());
+    if (_ready) {
+      CTS_API_INST.setDesignSource(_db.source(input.at("sdc_path").get<std::string>(),
+                                              config.value("LayerSettings", nlohmann::json::object()).value("routing_layer_1st", ""),
+                                              input.value("thread_number", 4)));
+    }
   }
   ~ScopedDeliveredClockFixture()
   {
     (void) icts::CTSAPI::destroyCTS();
-    dmInst->reset();
+    CTS_API_INST.setDesignSource(nullptr);
     CTSLOG.info(icts::Loc::current(), "Controlled delivered fixture retained at ", _output.string(), ".");
   }
   auto ready() const -> bool { return _ready; }
@@ -1378,6 +1428,7 @@ class ScopedDeliveredClockFixture
   auto fixtureDir() const -> const std::filesystem::path& { return _fixture; }
 
  private:
+  icts::test::EccdbFixture _db;
   std::filesystem::path _fixture, _output;
   bool _ready = false;
 };
@@ -1391,38 +1442,30 @@ struct ExternalDesignFingerprint
   auto operator==(const ExternalDesignFingerprint& rhs) const -> bool = default;
 };
 
-auto Fingerprint(idb::IdbDesign& design) -> ExternalDesignFingerprint
+auto Fingerprint(const icts::test::EccdbFixture& db) -> ExternalDesignFingerprint
 {
   ExternalDesignFingerprint fingerprint;
-  for (auto* inst : design.get_instance_list()->get_instance_list()) {
-    if (inst == nullptr) {
-      continue;
-    }
-    auto* coordinate = inst->get_coordinate();
-    fingerprint.insts.push_back(inst->get_name() + "@" + std::to_string(coordinate == nullptr ? 0 : coordinate->get_x()) + ","
-                                + std::to_string(coordinate == nullptr ? 0 : coordinate->get_y()));
-    for (auto* pin : inst->get_pin_list()->get_pin_list()) {
-      if (pin == nullptr) {
-        continue;
-      }
-      auto* location = pin->get_location();
-      fingerprint.pins.push_back(inst->get_name() + "/" + pin->get_pin_name() + "->" + pin->get_net_name() + "@"
-                                 + std::to_string(location == nullptr ? 0 : location->get_x()) + ","
-                                 + std::to_string(location == nullptr ? 0 : location->get_y()));
+  const eccdb::PhysicalDesignService physical(db.context());
+  const auto& nets = db.design().netlistStorage();
+  for (auto id : nets.instances()) {
+    const auto& inst = nets.instance(id);
+    fingerprint.insts.push_back(inst.name + "@" + std::to_string(inst.origin.x) + "," + std::to_string(inst.origin.y));
+    for (auto pin_id : nets.instanceTerms(id)) {
+      const auto& pin = nets.instanceTerm(pin_id);
+      const auto point = eccdb::adapters::timingMasterPinLocation(physical, pin.master_term);
+      const auto location = point ? physical.placeInstanceMasterPoint(id, *point) : inst.origin;
+      fingerprint.pins.push_back(inst.name + "/" + physical.masterTerm(pin.master_term).name + "->" + (pin.net ? nets.net(pin.net).name : "") + "@"
+                                 + std::to_string(location.x) + "," + std::to_string(location.y));
     }
   }
-  for (auto* net : design.get_net_list()->get_net_list()) {
-    if (net == nullptr) {
-      continue;
-    }
+  for (auto id : nets.nets()) {
     std::vector<std::string> connections;
-    for (auto* pin : net->get_instance_pin_list()->get_pin_list()) {
-      if (pin != nullptr && pin->get_instance() != nullptr) {
-        connections.push_back(pin->get_instance()->get_name() + "/" + pin->get_pin_name());
-      }
+    for (auto pin_id : nets.instanceTerms(id)) {
+      const auto& pin = nets.instanceTerm(pin_id);
+      connections.push_back(nets.instance(pin.instance).name + "/" + physical.masterTerm(pin.master_term).name);
     }
     std::ranges::sort(connections);
-    std::string record = net->get_net_name();
+    std::string record = nets.net(id).name;
     for (const auto& connection : connections) {
       record.append("|").append(connection);
     }
@@ -1502,12 +1545,12 @@ TEST(CTSAPILifecycleTest, FailedInitializationRetainsMigrationDiagnosticsUntilRe
   const std::string retired_config = R"({"max_length": 12})";
   const std::vector<std::string> warnings{"retired config key \"max_length\" in " + config_path
                                           + " has no effect in this iCTS version; remove the override to acknowledge migration."};
-  dmInst->reset();
+  CTS_API_INST.setDesignSource(nullptr);
 
   ASSERT_TRUE(WriteTextFile(config_path, retired_config));
   const auto status = icts::CTSAPI::init(config_path, work_dir);
   EXPECT_EQ(status.code, icts::CTSStatusCode::kConfigError);
-  EXPECT_EQ(status.message, "iDB builder is unavailable.");
+  EXPECT_EQ(status.message, "cts_design_source_not_ready");
   EXPECT_EQ(status.diagnostics, warnings);
   EXPECT_EQ(icts::CTSAPI::initDiagnostics(), warnings);
 
@@ -1520,7 +1563,7 @@ TEST(CTSAPILifecycleTest, FailedInitializationRetainsMigrationDiagnosticsUntilRe
 
   ASSERT_TRUE(WriteTextFile(config_path, "{}"));
   const auto next_init = icts::CTSAPI::init(config_path, work_dir);
-  EXPECT_EQ(next_init.message, "iDB builder is unavailable.");
+  EXPECT_EQ(next_init.message, "cts_design_source_not_ready");
   EXPECT_TRUE(next_init.diagnostics.empty());
   EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
 
@@ -1553,17 +1596,17 @@ TEST(CTSAPILifecycleTest, DestroyReleasesRepresentativeSessionAndFreshOwnerStart
 
 TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
 {
-  const ScopedMinimalExternalIdb external_idb("public_reinit");
-  ASSERT_TRUE(external_idb.ready());
+  const ScopedMinimalEccdb external_db("public_reinit");
+  ASSERT_TRUE(external_db.ready());
 
-  const auto first_init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto first_init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(first_init.code, icts::CTSStatusCode::kOk) << first_init.message;
   EXPECT_TRUE(first_init.diagnostics.empty());
   EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
   ExpectEmptyCTSTimingExport();
   ExpectEmptyCTSSummaryExport();
   {
-    const auto capture_dir = external_idb.workDir() / "replay";
+    const auto capture_dir = external_db.workDir() / "replay";
     const ScopedReplayCapture capture(capture_dir.c_str());
     ASSERT_TRUE(CTSDM.getDesign().get_clocks().empty());
     EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNoOp);
@@ -1574,9 +1617,10 @@ TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
 
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNotInitialized);
-  EXPECT_EQ(icts::CTSAPI::report(external_idb.workDir().string()).code, icts::CTSStatusCode::kNotInitialized);
+  EXPECT_EQ(icts::CTSAPI::report(external_db.workDir().string()).code, icts::CTSStatusCode::kNotInitialized);
 
-  const auto second_init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  external_db.bind();
+  const auto second_init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(second_init.code, icts::CTSStatusCode::kOk) << second_init.message;
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNoOp);
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
@@ -1585,10 +1629,10 @@ TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
 
 TEST(CTSAPILifecycleTest, MigrationDiagnosticsSurviveRunAndReportUntilDestroy)
 {
-  const ScopedNativeClockExternalIdb external_idb("migration_diagnostics");
-  ASSERT_TRUE(external_idb.ready());
-  const auto config_path = external_idb.configPath().string();
-  const auto work_dir = external_idb.workDir().string();
+  const ScopedNativeClockEccdb external_db("migration_diagnostics");
+  ASSERT_TRUE(external_db.ready());
+  const auto config_path = external_db.configPath().string();
+  const auto work_dir = external_db.workDir().string();
   auto config = nlohmann::json::parse(std::ifstream(config_path));
   config["enable_analytical_htree"] = false;
   ASSERT_TRUE(WriteTextFile(config_path, config.dump()));
@@ -1600,7 +1644,7 @@ TEST(CTSAPILifecycleTest, MigrationDiagnosticsSurviveRunAndReportUntilDestroy)
   EXPECT_TRUE(run_status.diagnostics.empty());
   EXPECT_EQ(icts::CTSAPI::initDiagnostics(), warnings);
 
-  const auto report_status = icts::CTSAPI::report(external_idb.reportDir().string());
+  const auto report_status = icts::CTSAPI::report(external_db.reportDir().string());
   ASSERT_EQ(report_status.code, icts::CTSStatusCode::kOk) << report_status.message;
   EXPECT_EQ(icts::CTSAPI::lastStatus().message, report_status.message);
   EXPECT_TRUE(icts::CTSAPI::lastStatus().diagnostics.empty());
@@ -1612,9 +1656,9 @@ TEST(CTSAPILifecycleTest, MigrationDiagnosticsSurviveRunAndReportUntilDestroy)
 
 TEST(CTSAPILifecycleTest, InvalidGraphCommitPreservesCanonicalStateAndStoredSummary)
 {
-  const ScopedMinimalExternalIdb external_idb("invalid_graph_commit");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedMinimalEccdb external_db("invalid_graph_commit");
+  ASSERT_TRUE(external_db.ready());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
   ASSERT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
 
@@ -1649,8 +1693,8 @@ TEST(CTSAPILifecycleTest, InvalidGraphCommitPreservesCanonicalStateAndStoredSumm
 
 TEST(CTSAPILifecycleTest, PropagatedCellSourceClosesDistantResidualPartitionOnce)
 {
-  const ScopedNativeClockExternalIdb external_idb("residual_partition_closure");
-  ASSERT_TRUE(external_idb.ready());
+  const ScopedNativeClockEccdb external_db("residual_partition_closure");
+  ASSERT_TRUE(external_db.ready());
   // Three distant leaves cannot share a bounded net. Exercise the real merge
   // residual closure behind an existing cell output, including its first-hop
   // budget, rather than assuming every synthesis boundary is a top-level port.
@@ -1668,15 +1712,13 @@ TEST(CTSAPILifecycleTest, PropagatedCellSourceClosesDistantResidualPartitionOnce
          "+ LAYER M1 ( -45 -45 ) ( 55 55 ) + PLACED ( 100100 99500 ) N ;\nEND PINS\n"
          "NETS 2 ;\n- input_net ( PIN clk_in ) ( boundary_buf A ) + USE CLOCK ;\n"
          "- clk_net ( boundary_buf Y ) ( sink CLK ) ( far_sink CLK ) ( last_sink CLK ) + USE CLOCK ;\nEND NETS\nEND DESIGN\n";
-  const auto def_path = external_idb.workDir().parent_path() / "residual.def";
+  const auto def_path = external_db.workDir().parent_path() / "residual.def";
   ASSERT_TRUE(WriteTextFile(def_path, def.str()));
-  ASSERT_TRUE(dmInst->readDef(def_path.string()));
+  ASSERT_TRUE(external_db.reloadDef(def_path));
   for (const auto* name : {"sink", "far_sink", "last_sink"}) {
-    auto* inst = dmInst->get_idb_design()->get_instance_list()->find_instance(name);
-    ASSERT_NE(inst, nullptr);
-    inst->set_as_flip_flop_flag();
+    ASSERT_TRUE(external_db.db().design().netlistStorage().findInstance(name));
   }
-  ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+  ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
   CTSDM.getConfig().set_max_cap(0.04);
   const auto synthesis = icts::Synthesis::run();
   ASSERT_TRUE(synthesis.success) << synthesis.failure_reason;
@@ -1699,9 +1741,9 @@ TEST(CTSAPILifecycleTest, PropagatedCellSourceClosesDistantResidualPartitionOnce
 
 TEST(CTSAPILifecycleTest, NativeNonNoOpFlowConvergesPlannedCommittedWrittenAndEvaluatedCounts)
 {
-  const ScopedNativeClockExternalIdb external_idb("native_non_no_op");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("native_non_no_op");
+  ASSERT_TRUE(external_db.ready());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
   ASSERT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
   ASSERT_EQ(CTSDM.getDesign().get_clocks().size(), 1U);
@@ -1762,18 +1804,22 @@ TEST(CTSAPILifecycleTest, NativeNonNoOpFlowConvergesPlannedCommittedWrittenAndEv
   EXPECT_TRUE(synthesized_graph->timing_available);
   EXPECT_FALSE(synthesized_graph->nodes.empty());
 
-  // The CTS wrapper retains the builder-owned layout. Detach the data
-  // manager's layout service for replay at the commit boundary.
-  const auto capture_dir = external_idb.workDir() / "replay";
+  // Replay failures at the commit boundary must leave the native writeback intact.
+  // Reserve the next frame's destination as a directory to force a real rename failure.
+  const auto capture_dir = external_db.workDir() / "replay";
   std::filesystem::create_directories(capture_dir);
-  const auto instantiation = [&] {
+  icts::InstantiationSummary instantiation;
+  {
     const ScopedReplayCapture capture(capture_dir.c_str());
-    auto* lef_service = dmInst->get_idb_lef_service();
-    dmInst->set_idb_lef_service(nullptr);
-    const auto result = icts::Instantiation::run();
-    dmInst->set_idb_lef_service(lef_service);
-    return result;
-  }();
+    ecc::replay::analysisPhase("before_commit", "run CTS");
+    const auto first = std::filesystem::directory_iterator(capture_dir);
+    ASSERT_NE(first, std::filesystem::directory_iterator{});
+    const auto frame = nlohmann::json::parse(std::ifstream(first->path()));
+    const auto producer = frame.at("producer").get<std::string>();
+    const auto next = frame.at("sequence").get<std::size_t>() + 1U;
+    ASSERT_TRUE(std::filesystem::create_directory(capture_dir / (producer + "-" + std::to_string(next) + ".json")));
+    instantiation = icts::Instantiation::run();
+  }
   EXPECT_TRUE(std::filesystem::exists(capture_dir / "error.json"));
   ASSERT_TRUE(instantiation.success) << instantiation.failure_reason;
   EXPECT_EQ(instantiation.inserted_inst_count, synthesis.inserted_inst_count);
@@ -1786,23 +1832,23 @@ TEST(CTSAPILifecycleTest, NativeNonNoOpFlowConvergesPlannedCommittedWrittenAndEv
   EXPECT_EQ(static_cast<std::size_t>(evaluation.output.state.summary.final_clock_buffer_count), synthesis.inserted_inst_count);
   EXPECT_EQ(static_cast<std::size_t>(evaluation.output.state.summary.clock_member_buffer_count), synthesis.inserted_inst_count);
 
-  const auto report_status = icts::CTSAPI::report(external_idb.reportDir().string());
+  const auto report_status = icts::CTSAPI::report(external_db.reportDir().string());
   EXPECT_EQ(report_status.code, icts::CTSStatusCode::kOk) << report_status.message;
-  EXPECT_TRUE(std::filesystem::exists(external_idb.reportDir() / "statistics" / "wirelength.rpt"));
+  EXPECT_TRUE(std::filesystem::exists(external_db.reportDir() / "statistics" / "wirelength.rpt"));
 }
 
 TEST(CTSAPILifecycleTest, MissingPhysicalRowsRejectSynthesisDraftWithoutPublishingOrReplacingInputTiming)
 {
-  const ScopedNativeClockExternalIdb external_idb("missing_physical_rows");
-  ASSERT_TRUE(external_idb.ready());
-  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("missing_physical_rows");
+  ASSERT_TRUE(external_db.ready());
+  const auto initialized = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(initialized.code, icts::CTSStatusCode::kOk) << initialized.message;
   const auto* original_design = &CTSDM.getDesign();
   const auto original_context = CTSDM.getClockTimingContext("native_clk", "clk_net");
-  const auto original_objects = dmInst->get_idb_design()->get_instance_list()->get_instance_list();
+  const auto original_objects = external_db.db().design().netlistStorage().instances();
   ASSERT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
-  dmInst->get_idb_layout()->get_rows()->reset();
-  const auto capture_dir = external_idb.workDir() / "replay";
+  external_db.clearRows();
+  const auto capture_dir = external_db.workDir() / "replay";
   const ScopedReplayCapture capture(capture_dir.c_str());
   const auto status = icts::CTSAPI::runCTS();
   EXPECT_EQ(status.code, icts::CTSStatusCode::kFlowError);
@@ -1813,7 +1859,7 @@ TEST(CTSAPILifecycleTest, MissingPhysicalRowsRejectSynthesisDraftWithoutPublishi
   EXPECT_EQ(&CTSDM.getDesign(), original_design);
   EXPECT_EQ(CTSDM.getClockTimingContext("native_clk", "clk_net"), original_context);
   EXPECT_FALSE(CTSDM.getClockLayout().isSynthesisComplete());
-  EXPECT_EQ(dmInst->get_idb_design()->get_instance_list()->get_instance_list(), original_objects);
+  EXPECT_EQ(external_db.db().design().netlistStorage().instances(), original_objects);
 }
 
 TEST(CTSAPILifecycleTest, TimingDrivenConstructionRetainsNecessaryRepeatersWithinElectricalLimits)
@@ -1823,9 +1869,9 @@ TEST(CTSAPILifecycleTest, TimingDrivenConstructionRetainsNecessaryRepeatersWithi
   // Stage counts of different branches are not compared: buffer depth is not
   // a timing quantity, and neither equal nor unequal depth is a requirement.
   const std::vector<icts::Point<int>> positions{{1000, 1000}, {500000, 300000}, {1700000, 1600000}};
-  const ScopedNativeClockExternalIdb external_idb("unequal_physical_clock", false, positions);
-  ASSERT_TRUE(external_idb.ready());
-  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("unequal_physical_clock", false, positions);
+  ASSERT_TRUE(external_db.ready());
+  const auto initialized = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(initialized.code, icts::CTSStatusCode::kOk) << initialized.message;
   auto& config = CTSDM.getConfig();
   config.set_max_fanout(3U);
@@ -1915,9 +1961,9 @@ auto queryClockNetCapStatus(std::string_view clock_name, std::string_view net_na
 TEST(CTSAPILifecycleTest, PrimaryClockPortAllowsLightMultiEntryWithinCalibratedCapBudget)
 {
   const std::vector<icts::Point<int>> positions{{2000, 2000}, {2500, 2000}, {3000, 2000}, {8000, 2000}, {8500, 2000}, {9000, 2000}};
-  const ScopedNativeClockExternalIdb external_idb("primary_clock_entry", false, positions);
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("primary_clock_entry", false, positions);
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   CTSDM.getConfig().set_max_fanout(3U);
 
@@ -1947,9 +1993,10 @@ TEST(CTSAPILifecycleTest, PrimaryClockPortAllowsLightMultiEntryWithinCalibratedC
   }
   EXPECT_LE(root_cap->load_cap_pf, 1.0 / 3.0 + 1e-6);
 
-  auto* committed_root = dmInst->get_idb_design()->get_net_list()->find_net("clk_net");
-  ASSERT_NE(committed_root, nullptr);
-  EXPECT_EQ(committed_root->get_instance_pin_list()->get_pin_list().size(), root->get_loads().size());
+  const auto& nets = external_db.db().design().netlistStorage();
+  const auto committed_root = nets.findNet("clk_net");
+  ASSERT_TRUE(committed_root);
+  EXPECT_EQ(nets.instanceTerms(committed_root).size(), root->get_loads().size());
 }
 
 TEST(CTSAPILifecycleTest, PrimaryClockPortEnforcesCalibratedCapBudgetThroughOptimization)
@@ -1959,9 +2006,9 @@ TEST(CTSAPILifecycleTest, PrimaryClockPortEnforcesCalibratedCapBudgetThroughOpti
       {10000, 2000}, {10500, 2000}, {11000, 2000}, {14000, 2000}, {14500, 2000}, {15000, 2000},
   };
   {
-    const ScopedNativeClockExternalIdb external_idb("primary_clock_budget", false, positions);
-    ASSERT_TRUE(external_idb.ready());
-    const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+    const ScopedNativeClockEccdb external_db("primary_clock_budget", false, positions);
+    ASSERT_TRUE(external_db.ready());
+    const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
     ASSERT_TRUE(init.ok()) << init.message;
     CTSDM.getConfig().set_max_fanout(4U);
     CTSDM.getConfig().set_max_cap(0.06);
@@ -1983,14 +2030,14 @@ TEST(CTSAPILifecycleTest, PrimaryClockPortEnforcesCalibratedCapBudgetThroughOpti
     EXPECT_LE(root_cap->load_cap_pf, 0.02 + 1e-6);
   }
   {
-    const ScopedNativeClockExternalIdb external_idb("primary_clock_explicit_sdc_cap", false, positions);
-    ASSERT_TRUE(external_idb.ready());
+    const ScopedNativeClockEccdb external_db("primary_clock_explicit_sdc_cap", false, positions);
+    ASSERT_TRUE(external_db.ready());
     {
-      std::ofstream sdc_append(external_idb.configPath().parent_path() / "native.sdc", std::ios::app);
+      std::ofstream sdc_append(external_db.configPath().parent_path() / "native.sdc", std::ios::app);
       ASSERT_TRUE(sdc_append.is_open());
       sdc_append << "set_max_capacitance 0.05 [get_ports clk_in]\n";
     }
-    const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+    const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
     ASSERT_TRUE(init.ok()) << init.message;
     CTSDM.getConfig().set_max_fanout(4U);
     CTSDM.getConfig().set_max_cap(0.06);
@@ -2014,9 +2061,9 @@ TEST(CTSAPILifecycleTest, PrimaryClockPortEnforcesCalibratedCapBudgetThroughOpti
 
 TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitFrontierAndRepeatsSafely)
 {
-  const ScopedNativeClockExternalIdb external_idb("partial_traced_frontier");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("partial_traced_frontier");
+  ASSERT_TRUE(external_db.ready());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
 
   auto& input_design = CTSDM.getDesign();
@@ -2208,9 +2255,9 @@ TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitF
 
 TEST(CTSAPILifecycleTest, PreservedTracedGeometrySupportsOptimizationAndCannotHideMissingGeneratedNets)
 {
-  const ScopedNativeClockExternalIdb external_idb("partial_traced_frontier");
-  ASSERT_TRUE(external_idb.ready());
-  ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+  const ScopedNativeClockEccdb external_db("partial_traced_frontier");
+  ASSERT_TRUE(external_db.ready());
+  ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
   const auto input = CTSDM.cloneDesign();
   const auto synthesis = icts::Synthesis::run();
   ASSERT_TRUE(synthesis.success) << synthesis.failure_reason;
@@ -2240,9 +2287,9 @@ TEST(CTSAPILifecycleTest, PreservedTracedGeometrySupportsOptimizationAndCannotHi
 
 TEST(CTSAPILifecycleTest, UnshapedExternalPadBoundaryPreservesPhysicalDownstreamGeometryThroughOptimization)
 {
-  const ScopedNativeClockExternalIdb external_idb("unshaped_external_pad");
-  ASSERT_TRUE(external_idb.ready());
-  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("unshaped_external_pad");
+  ASSERT_TRUE(external_db.ready());
+  const auto initialized = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(initialized.ok()) << initialized.message;
   const auto* source = CTSDM.getDesign().findPin("clk_in");
   const auto* pad = CTSDM.getDesign().findInst("boundary_buf");
@@ -2288,9 +2335,9 @@ TEST(CTSAPILifecycleTest, UnshapedExternalPadBoundaryPreservesPhysicalDownstream
 
 TEST(CTSAPILifecycleTest, OverlappingFixedExternalPadBoundaryPreservesPhysicalDownstreamGeometryThroughOptimization)
 {
-  const ScopedNativeClockExternalIdb external_idb("overlapping_fixed_external_pad");
-  ASSERT_TRUE(external_idb.ready());
-  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("overlapping_fixed_external_pad");
+  ASSERT_TRUE(external_db.ready());
+  const auto initialized = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(initialized.ok()) << initialized.message;
   const auto* source = CTSDM.getDesign().findPin("clk_in");
   const auto* pad = CTSDM.getDesign().findInst("boundary_buf");
@@ -2333,9 +2380,9 @@ TEST(CTSAPILifecycleTest, OverlappingFixedExternalPadBoundaryPreservesPhysicalDo
 
 TEST(CTSAPILifecycleTest, LocatedSourcePadConnectionRemainsSubjectToStrictElectricalLimits)
 {
-  const ScopedNativeClockExternalIdb external_idb("located_external_pad");
-  ASSERT_TRUE(external_idb.ready());
-  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("located_external_pad");
+  ASSERT_TRUE(external_db.ready());
+  const auto initialized = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(initialized.ok()) << initialized.message;
   const auto context = CTSDM.getClockTimingContext("native_clk", "clk_net");
   if (!context.has_value()) {
@@ -2357,9 +2404,9 @@ TEST(CTSAPILifecycleTest, LocatedSourcePadConnectionRemainsSubjectToStrictElectr
 
 TEST(CTSAPILifecycleTest, DeclarationOnlyClockRetainsElectricalFactsWithoutTakingOwnershipOfTheMaterializedTree)
 {
-  const ScopedNativeClockExternalIdb external_idb("two_clock_declaration_only");
-  ASSERT_TRUE(external_idb.ready());
-  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("two_clock_declaration_only");
+  ASSERT_TRUE(external_db.ready());
+  const auto initialized = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(initialized.ok()) << initialized.message;
   ASSERT_EQ(CTSDM.getDesign().get_clocks().size(), 1U);
   const auto declaration = CTSDM.getClockTimingContext("aux_clk", "");
@@ -2394,9 +2441,9 @@ TEST(CTSAPILifecycleTest, DeclarationOnlyClockRetainsElectricalFactsWithoutTakin
 
 TEST(CTSAPILifecycleTest, FullyCoveredTracedTopologyRemainsZeroInsertionAcrossRepeatedSynthesis)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
 
   auto& input_design = CTSDM.getDesign();
@@ -2422,7 +2469,7 @@ TEST(CTSAPILifecycleTest, FullyCoveredTracedTopologyRemainsZeroInsertionAcrossRe
   const auto input_inst_count = input_design.get_insts().size();
   const auto input_net_count = input_design.get_nets().size();
 
-  const auto capture_dir = external_idb.workDir() / "replay";
+  const auto capture_dir = external_db.workDir() / "replay";
   const ScopedReplayCapture capture(capture_dir.c_str());
   const auto first = icts::Synthesis::run();
   ASSERT_TRUE(first.success) << first.failure_reason;
@@ -2447,11 +2494,11 @@ TEST(CTSAPILifecycleTest, FullyCoveredTracedTopologyRemainsZeroInsertionAcrossRe
 
 TEST(CTSAPILifecycleTest, SynthesisCallbackRunsAfterLegalizationBeforeOptimizationAndPublication)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
-  const auto log_path = external_idb.workDir() / "synthesis_boundary.log";
+  const auto log_path = external_db.workDir() / "synthesis_boundary.log";
   CTSLOG.openLogFileStream(log_path.string());
   const auto optimizer_report = std::filesystem::path(CTSDM.getConfig().get_statistics_dir()) / "clock_initial_capacitance.tsv";
   unsigned int callbacks = 0;
@@ -2472,11 +2519,11 @@ TEST(CTSAPILifecycleTest, SynthesisCallbackRunsAfterLegalizationBeforeOptimizati
 
 TEST(CTSAPILifecycleTest, ReplayCapturesPublishedZeroEditOptimization)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
-  const auto capture_dir = external_idb.workDir() / "replay";
+  const auto capture_dir = external_db.workDir() / "replay";
   const ScopedReplayCapture capture(capture_dir.c_str());
   const auto status = icts::CTSAPI::runCTS();
   ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
@@ -2488,12 +2535,12 @@ TEST(CTSAPILifecycleTest, ReplayCapturesPublishedZeroEditOptimization)
 
 TEST(CTSAPILifecycleTest, ReplayDistinguishesPhysicalEditsFromSizingEdits)
 {
-  const ScopedNativeClockExternalIdb external_idb("split_net_preserved_buffers");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("split_net_preserved_buffers");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   CTSDM.getConfig().set_max_fanout(2U);
-  const auto capture_dir = external_idb.workDir() / "replay";
+  const auto capture_dir = external_db.workDir() / "replay";
   const ScopedReplayCapture capture(capture_dir.c_str());
 
   const auto status = icts::CTSAPI::runCTS();
@@ -2507,12 +2554,12 @@ TEST(CTSAPILifecycleTest, ReplayDistinguishesPhysicalEditsFromSizingEdits)
 
 TEST(CTSAPILifecycleTest, ReplayStopsAtSynthesisWhenCommitIsRejected)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  ASSERT_TRUE(WriteTextFile(external_idb.configPath().parent_path() / "native.sdc",
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  ASSERT_TRUE(WriteTextFile(external_db.configPath().parent_path() / "native.sdc",
                             "create_clock -name native_clk -period 10 [get_nets clk_net]\n"
                             "create_clock -name virtual_clk -period 20\n"));
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   ASSERT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
   const auto* input_design = &CTSDM.getDesign();
@@ -2525,7 +2572,7 @@ TEST(CTSAPILifecycleTest, ReplayStopsAtSynthesisWhenCommitIsRejected)
   const auto pending = fast_sta.beginContextTransaction(*virtual_context);
   ASSERT_TRUE(pending.context_id.has_value()) << pending.failure_reason;
 
-  const auto capture_dir = external_idb.workDir() / "replay";
+  const auto capture_dir = external_db.workDir() / "replay";
   const ScopedReplayCapture capture(capture_dir.c_str());
   const auto status = icts::CTSAPI::runCTS();
   EXPECT_TRUE(fast_sta.discardContextTransaction(*pending.context_id));
@@ -2541,14 +2588,14 @@ TEST(CTSAPILifecycleTest, ReplayStopsAtSynthesisWhenCommitIsRejected)
 
 TEST(CTSAPILifecycleTest, DisabledReplayCreatesNoCaptureFiles)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  const auto capture_dir = external_idb.workDir() / "replay";
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  const auto capture_dir = external_db.workDir() / "replay";
   const ScopedReplayCapture enabled(capture_dir.c_str());
   ecc::replay::analysisPhase("capture_before_disable", "run CTS");
   {
     const ScopedReplayCapture disabled(nullptr);
-    const auto status = icts::CTSAPI::runCTS(external_idb.configPath().string(), external_idb.workDir().string());
+    const auto status = icts::CTSAPI::runCTS(external_db.configPath().string(), external_db.workDir().string());
     ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
     EXPECT_EQ(CTSDM.getOptimizationSummary().accepted_sizing_edit_count, std::nullopt);
   }
@@ -2558,30 +2605,35 @@ TEST(CTSAPILifecycleTest, DisabledReplayCreatesNoCaptureFiles)
 TEST(CTSAPILifecycleTest, DestroyPreservesBorrowedExternalIdbObjectsAndConnectivity)
 {
   icts::DataManager::initInst();
-  idb::IdbDesign external_design;
-  auto* driver_inst = external_design.get_instance_list()->add_instance("cts_driver");
-  auto* load_inst = external_design.get_instance_list()->add_instance("cts_load");
-  ASSERT_NE(driver_inst, nullptr);
-  ASSERT_NE(load_inst, nullptr);
-  driver_inst->set_coodinate(100, 200, false);
-  load_inst->set_coodinate(300, 400, false);
-  auto* driver_pin = driver_inst->addPin("Y");
-  auto* load_pin = load_inst->addPin("A");
-  ASSERT_NE(driver_pin, nullptr);
-  ASSERT_NE(load_pin, nullptr);
-  driver_pin->set_location(110, 210);
-  load_pin->set_location(310, 410);
-
-  auto* clock_net = external_design.get_net_list()->add_net("cts_clock_net", idb::IdbConnectType::kClock);
-  ASSERT_NE(clock_net, nullptr);
-  clock_net->add_instance_pin(driver_pin);
-  clock_net->add_instance_pin(load_pin);
-  driver_pin->set_net(clock_net);
-  driver_pin->set_net_name(clock_net->get_net_name());
-  load_pin->set_net(clock_net);
-  load_pin->set_net_name(clock_net->get_net_name());
-
-  CTSDM.getWrapper().set_idb_design(&external_design);
+  icts::test::EccdbFixture external_design;
+  external_design.setDbUnit(1000);
+  auto& nets = external_design.design().netlistStorage();
+  auto& lib = external_design.library();
+  const auto metal = external_design.technology().createRoutingLayer({.name = "M1"}, {.width = 2});
+  const auto make_inst = [&](std::string name, std::string port, eccdb::Point origin, eccdb::LibraryMasterTermDirection direction) {
+    const auto cell = lib.cellMasterStorage().createCellMaster({.name = name, .type = eccdb::LibraryCellMasterType::kCore, .width = 20, .height = 20});
+    const auto pin = lib.masterTermStorage().createMasterTerm(cell, {.name = port, .direction = direction});
+    static_cast<void>(lib.masterPortStorage().createMasterPort(
+        pin, {.layer_clauses = {{.layer = eccdb::TechLayerId{metal.entity()}, .geometry = {.rects = {{9, 9, 11, 11}}}}}}));
+    return nets.createInstance({.name = name,
+                                .master = cell,
+                                .origin = origin,
+                                .orientation = eccdb::DesignOrientation::kN,
+                                .placement_status = eccdb::DesignPlacementStatus::kPlaced});
+  };
+  const auto driver_inst = make_inst("cts_driver", "Y", {100, 200}, eccdb::LibraryMasterTermDirection::kOutput);
+  const auto load_inst = make_inst("cts_load", "A", {300, 400}, eccdb::LibraryMasterTermDirection::kInput);
+  ASSERT_TRUE(driver_inst);
+  ASSERT_TRUE(load_inst);
+  const auto driver_pin = nets.findInstanceTerm(driver_inst, "Y");
+  const auto load_pin = nets.findInstanceTerm(load_inst, "A");
+  ASSERT_TRUE(driver_pin);
+  ASSERT_TRUE(load_pin);
+  const auto clock_net = nets.createNet({.name = "cts_clock_net", .use = eccdb::DesignSignalUse::kClock});
+  ASSERT_TRUE(clock_net);
+  nets.connect(driver_pin, clock_net);
+  nets.connect(load_pin, clock_net);
+  CTSDM.getWrapper().init(external_design.source());
   const auto before = Fingerprint(external_design);
 
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
@@ -2618,9 +2670,9 @@ TEST(CTSAPILifecycleTest, CompletionIsLoggedBeforeLoggerDestruction)
 
 TEST(CTSAPILifecycleTest, SplitFrontierSinksBuildMultipleUnifiedDomainsWithDeterministicNetPrefixes)
 {
-  const ScopedNativeClockExternalIdb external_idb("split_net_preserved_buffers");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("split_net_preserved_buffers");
+  ASSERT_TRUE(external_db.ready());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
 
   CTSDM.getConfig().set_max_fanout(2U);
@@ -2670,9 +2722,9 @@ TEST(CTSAPILifecycleTest, SplitFrontierSinksBuildMultipleUnifiedDomainsWithDeter
 
 TEST(CTSAPILifecycleTest, SplitFrontierSymmetricFixedBuffersBuildTwoUnifiedDomains)
 {
-  const ScopedNativeClockExternalIdb external_idb("split_net_symmetric_buffers");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("split_net_symmetric_buffers");
+  ASSERT_TRUE(external_db.ready());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
 
   CTSDM.getConfig().set_max_fanout(2U);
@@ -2712,12 +2764,12 @@ TEST(CTSAPILifecycleTest, SplitFrontierSymmetricFixedBuffersBuildTwoUnifiedDomai
 TEST(CTSAPILifecycleTest, OutputClockTimingReflectsRunCTSAndRemainsEmptyOnFailure)
 {
   {
-    const ScopedNativeClockExternalIdb failing_idb("clock_timing_failure");
-    ASSERT_TRUE(failing_idb.ready());
-    const auto init_status = icts::CTSAPI::init(failing_idb.configPath().string(), failing_idb.workDir().string());
+    const ScopedNativeClockEccdb failing_db("clock_timing_failure");
+    ASSERT_TRUE(failing_db.ready());
+    const auto init_status = icts::CTSAPI::init(failing_db.configPath().string(), failing_db.workDir().string());
     ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
     ExpectEmptyCTSTimingExport();
-    dmInst->get_idb_layout()->get_rows()->reset();
+    failing_db.clearRows();
     const auto run_status = icts::CTSAPI::runCTS();
     EXPECT_EQ(run_status.code, icts::CTSStatusCode::kFlowError);
     ExpectEmptyCTSTimingExport();
@@ -2727,9 +2779,9 @@ TEST(CTSAPILifecycleTest, OutputClockTimingReflectsRunCTSAndRemainsEmptyOnFailur
   }
 
   {
-    const ScopedNativeClockExternalIdb passing_idb("clock_timing_success");
-    ASSERT_TRUE(passing_idb.ready());
-    const auto init_status = icts::CTSAPI::init(passing_idb.configPath().string(), passing_idb.workDir().string());
+    const ScopedNativeClockEccdb passing_db("clock_timing_success");
+    ASSERT_TRUE(passing_db.ready());
+    const auto init_status = icts::CTSAPI::init(passing_db.configPath().string(), passing_db.workDir().string());
     ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
     ExpectEmptyCTSTimingExport();
     ExpectEmptyCTSSummaryExport();
@@ -2802,9 +2854,9 @@ TEST(CTSAPILifecycleTest, OutputClockGraphRequiresInitialization)
 
 TEST(CTSAPILifecycleTest, OutputClockGraphSucceedsForAnInitializedDesignWithoutClocks)
 {
-  const ScopedMinimalExternalIdb external_idb("clock_graph_no_clocks");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedMinimalEccdb external_db("clock_graph_no_clocks");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   ASSERT_TRUE(CTSDM.getDesign().get_clocks().empty());
 
@@ -2816,9 +2868,9 @@ TEST(CTSAPILifecycleTest, OutputClockGraphSucceedsForAnInitializedDesignWithoutC
 
 TEST(CTSAPILifecycleTest, OutputClockGraphRejectsNullClockAfterValidClock)
 {
-  const ScopedNativeClockExternalIdb external_idb("clock_graph_null_clock");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("clock_graph_null_clock");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   const auto before = icts::CTSAPI::outputClockGraph();
   ASSERT_TRUE(before.ok()) << before.status.message;
@@ -2836,9 +2888,9 @@ TEST(CTSAPILifecycleTest, OutputClockGraphRejectsNullClockAfterValidClock)
 
 TEST(CTSAPILifecycleTest, OutputClockGraphDiscardsEarlierClocksWhenTimingContextIsMissing)
 {
-  const ScopedNativeClockExternalIdb external_idb("clock_graph_missing_context");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("clock_graph_missing_context");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   const auto before = icts::CTSAPI::outputClockGraph();
   ASSERT_TRUE(before.ok()) << before.status.message;
@@ -2856,9 +2908,9 @@ TEST(CTSAPILifecycleTest, OutputClockGraphDiscardsEarlierClocksWhenTimingContext
 
 TEST(CTSAPILifecycleTest, OutputClockGraphDiscardsEarlierClocksWhenCollectionFails)
 {
-  const ScopedNativeClockExternalIdb external_idb("two_clock_structural");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("two_clock_structural");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   const auto before = icts::CTSAPI::outputClockGraph();
   ASSERT_TRUE(before.ok()) << before.status.message;
@@ -2885,9 +2937,9 @@ TEST(CTSAPILifecycleTest, OutputClockGraphDiscardsEarlierClocksWhenCollectionFai
 
 TEST(CTSAPILifecycleTest, OutputClockGraphRetainsTopologyWhenTimingIsUnavailable)
 {
-  const ScopedNativeClockExternalIdb external_idb("clock_graph_without_timing");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("clock_graph_without_timing");
+  ASSERT_TRUE(external_db.ready());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   const auto context = CTSDM.getClockTimingContext("native_clk", "clk_net");
   ASSERT_TRUE(context.has_value());
@@ -2919,9 +2971,9 @@ TEST(CTSAPILifecycleTest, CtsErrorAtInitAndRunCTSReturnsStatusWithoutProcessExit
   EXPECT_EQ(icts::CTSAPI::lastStatus().code, icts::CTSStatusCode::kConfigError);
   RemoveOutputDir(missing_dir);
 
-  const ScopedNativeClockExternalIdb external_idb("cts_error_run");
-  ASSERT_TRUE(external_idb.ready());
-  const auto ok_init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("cts_error_run");
+  ASSERT_TRUE(external_db.ready());
+  const auto ok_init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(ok_init.code, icts::CTSStatusCode::kOk) << ok_init.message;
 
   // Trigger a CtsError from uninitialized DataManager singleton while CTSAPI stays initialized.
@@ -2934,7 +2986,7 @@ TEST(CTSAPILifecycleTest, CtsErrorAtInitAndRunCTSReturnsStatusWithoutProcessExit
   EXPECT_TRUE(timing_result.clocks.empty());
   EXPECT_EQ(icts::CTSAPI::lastStatus().code, icts::CTSStatusCode::kFlowError);
   EXPECT_EQ(icts::CTSAPI::lastStatus().message, timing_result.status.message);
-  EXPECT_EQ(icts::CTSAPI::report(external_idb.reportDir().string()).code, icts::CTSStatusCode::kReportError);
+  EXPECT_EQ(icts::CTSAPI::report(external_db.reportDir().string()).code, icts::CTSStatusCode::kReportError);
   const auto summary_result = icts::CTSAPI::outputSummaryResult();
   EXPECT_FALSE(summary_result.ok());
   EXPECT_EQ(summary_result.status.code, icts::CTSStatusCode::kFlowError);
@@ -2964,9 +3016,9 @@ TEST(CTSAPILifecycleTest, DestroyClearsSessionClockRouteObstructions)
 
 TEST(CTSAPILifecycleTest, FailedElectricalCommitVerificationPreservesPreviousFastSTAContext)
 {
-  const ScopedNativeClockExternalIdb external_idb("electrical_reject_preserves_sta");
-  ASSERT_TRUE(external_idb.ready());
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const ScopedNativeClockEccdb external_db("electrical_reject_preserves_sta");
+  ASSERT_TRUE(external_db.ready());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
 
   const auto original_context = CTSDM.getClockTimingContext("native_clk", "clk_net");
@@ -3034,11 +3086,11 @@ TEST(CTSAPILifecycleTest, FailedElectricalCommitVerificationPreservesPreviousFas
 
 TEST(CTSAPILifecycleTest, SetClockTransitionDoesNotTriggerFalseInternalPinSlewViolations)
 {
-  const ScopedNativeClockExternalIdb external_idb("clock_transition_slew_budget");
-  ASSERT_TRUE(external_idb.ready());
-  const auto output_dir = external_idb.configPath().parent_path();
+  const ScopedNativeClockEccdb external_db("clock_transition_slew_budget");
+  ASSERT_TRUE(external_db.ready());
+  const auto output_dir = external_db.configPath().parent_path();
   {
-    std::ofstream config_out(external_idb.configPath());
+    std::ofstream config_out(external_db.configPath());
     config_out << R"json({
   "root_input_slew": 0.02,
   "max_cap": 1.0,
@@ -3055,7 +3107,7 @@ TEST(CTSAPILifecycleTest, SetClockTransitionDoesNotTriggerFalseInternalPinSlewVi
             << "set_clock_transition 0.015 [get_clocks native_clk]\n";
   }
 
-  const auto init_status = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto init_status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
 
   const auto synthesis = icts::Synthesis::run();
@@ -3102,11 +3154,11 @@ TEST(CTSAPILifecycleTest, SetClockTransitionDoesNotTriggerFalseInternalPinSlewVi
 TEST(CTSAPILifecycleTest, DontTouchClockNetPreservesTopologyAndReportsResidualDrvThroughExport)
 {
   {
-    const ScopedNativeClockExternalIdb external_idb("dont_touch_clock_net_violating");
-    ASSERT_TRUE(external_idb.ready());
-    const auto output_dir = external_idb.configPath().parent_path();
+    const ScopedNativeClockEccdb external_db("dont_touch_clock_net_violating");
+    ASSERT_TRUE(external_db.ready());
+    const auto output_dir = external_db.configPath().parent_path();
     {
-      std::ofstream config_out(external_idb.configPath());
+      std::ofstream config_out(external_db.configPath());
       config_out << R"json({
   "root_input_slew": 0.02,
   "max_cap": 1.0,
@@ -3121,12 +3173,12 @@ TEST(CTSAPILifecycleTest, DontTouchClockNetPreservesTopologyAndReportsResidualDr
       sdc_out << "create_clock -name native_clk -period 2.0 [get_ports clk_in]\n"
               << "set_dont_touch [get_nets clk_net]\n";
     }
-    ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+    ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
     ASSERT_TRUE(CTSDM.getDesign().dont_touch_nets().contains("clk_net"));
     const auto original_loads = CTSDM.getDesign().findNet("clk_net")->get_loads().size();
     ASSERT_GT(original_loads, 2U);
 
-    const auto capture_dir = external_idb.workDir() / "replay";
+    const auto capture_dir = external_db.workDir() / "replay";
     const ScopedReplayCapture capture(capture_dir.c_str());
     const auto status = icts::CTSAPI::runCTS();
     ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
@@ -3152,8 +3204,7 @@ TEST(CTSAPILifecycleTest, DontTouchClockNetPreservesTopologyAndReportsResidualDr
     EXPECT_NE(log.find("ERROR: Committed clock DRVs"), std::string::npos);
     const auto def_path = output_dir / "cts.def";
     const auto verilog_path = output_dir / "cts.v";
-    ASSERT_TRUE(dmInst->saveDef(def_path.string()));
-    dmInst->saveVerilog(verilog_path.string());
+    ASSERT_NO_FATAL_FAILURE(external_db.save(def_path, verilog_path));
     std::ifstream def_stream(def_path);
     const std::string def((std::istreambuf_iterator<char>(def_stream)), {});
     EXPECT_NE(def.find("DESIGN "), std::string::npos);
@@ -3165,15 +3216,15 @@ TEST(CTSAPILifecycleTest, DontTouchClockNetPreservesTopologyAndReportsResidualDr
   }
 
   {
-    const ScopedNativeClockExternalIdb external_idb("dont_touch_clock_net_legal");
-    ASSERT_TRUE(external_idb.ready());
-    const auto output_dir = external_idb.configPath().parent_path();
+    const ScopedNativeClockEccdb external_db("dont_touch_clock_net_legal");
+    ASSERT_TRUE(external_db.ready());
+    const auto output_dir = external_db.configPath().parent_path();
     {
       std::ofstream sdc_out(output_dir / "native.sdc");
       sdc_out << "create_clock -name native_clk -period 2.0 [get_ports clk_in]\n"
               << "set_dont_touch [get_nets clk_net]\n";
     }
-    ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+    ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
     const auto* clk_net_before = CTSDM.getDesign().findNet("clk_net");
     ASSERT_NE(clk_net_before, nullptr);
     const auto original_loads = clk_net_before->get_loads().size();
@@ -3200,9 +3251,9 @@ TEST(CTSAPILifecycleTest, DontTouchClockNetPreservesTopologyAndReportsResidualDr
 
 TEST(CTSAPILifecycleTest, DontTouchNetworkProtectsDownstreamTracedBuffersThroughFullFlow)
 {
-  const ScopedNativeClockExternalIdb external_idb("dont_touch_network_chain");
-  ASSERT_TRUE(external_idb.ready());
-  const auto output_dir = external_idb.configPath().parent_path();
+  const ScopedNativeClockEccdb external_db("dont_touch_network_chain");
+  ASSERT_TRUE(external_db.ready());
+  const auto output_dir = external_db.configPath().parent_path();
   {
     std::ofstream def_out(output_dir / "native.def");
     def_out << R"def(VERSION 5.8 ;
@@ -3240,9 +3291,9 @@ END DESIGN
     sdc_out << "create_clock -name native_clk -period 2.0 [get_ports clk_in]\n"
             << "set_dont_touch_network [get_clocks native_clk]\n";
   }
-  ASSERT_TRUE(dmInst->readDef((output_dir / "native.def").string()));
+  ASSERT_TRUE(external_db.reloadDef((output_dir / "native.def").string()));
 
-  ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+  ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
   EXPECT_TRUE(CTSDM.getDesign().dont_touch_nets().contains("clk_net"));
   EXPECT_TRUE(CTSDM.getDesign().dont_touch_nets().contains("chain_n1"));
   EXPECT_TRUE(CTSDM.getDesign().dont_touch_nets().contains("chain_n2"));
@@ -3260,7 +3311,7 @@ END DESIGN
 
 TEST(CTSAPILifecycleTest, CascadedClockGatesBuildFromTheLeaves)
 {
-  const ScopedNativeClockExternalIdb fixture("cascaded_gate_slew", false, {}, 2U);
+  const ScopedNativeClockEccdb fixture("cascaded_gate_slew", false, {}, 2U);
   ASSERT_TRUE(fixture.ready());
   ASSERT_TRUE(icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string()).ok());
   const auto source = CTSDM.getClockTimingContext("native_clk", "clk_net");
@@ -3327,7 +3378,7 @@ TEST(CTSAPILifecycleTest, CascadedClockGatesBuildFromTheLeaves)
 
 TEST(CTSAPILifecycleTest, CaseSelectedSharedMuxRetainsItsFixedBoundaryAndBothClockInputs)
 {
-  const ScopedNativeClockExternalIdb fixture("two_clock_fixed_mux");
+  const ScopedNativeClockEccdb fixture("two_clock_fixed_mux");
   ASSERT_TRUE(fixture.ready());
   ASSERT_TRUE(icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string()).ok());
   const auto* original = CTSDM.getDesign().findInst("mux");
@@ -3353,13 +3404,15 @@ TEST(CTSAPILifecycleTest, CaseSelectedSharedMuxRetainsItsFixedBoundaryAndBothClo
   EXPECT_EQ(arc->input_pin, design.findPin("mux/A"));
   EXPECT_EQ(arc->output_pin, design.findPin("mux/Y"));
   EXPECT_EQ(auxiliary->findPropagationArc(mux), nullptr);
-  auto* physical_mux = dmInst->get_idb_design()->get_instance_list()->find_instance("mux");
-  ASSERT_NE(physical_mux, nullptr);
+  const auto& nets = fixture.db().design().netlistStorage();
+  const auto physical_mux = nets.findInstance("mux");
+  ASSERT_TRUE(physical_mux);
   for (const auto& [pin, net] : {std::pair{"B", "aux_net"}, {"SEL", "select_net"}, {"Y", "mux_out"}}) {
-    auto* idb_pin = physical_mux->get_pin(pin);
-    ASSERT_NE(idb_pin, nullptr);
-    ASSERT_NE(idb_pin->get_net(), nullptr);
-    EXPECT_EQ(idb_pin->get_net()->get_net_name(), net);
+    const auto pin_id = nets.findInstanceTerm(physical_mux, pin);
+    ASSERT_TRUE(pin_id);
+    const auto net_id = nets.instanceTerm(pin_id).net;
+    ASSERT_TRUE(net_id);
+    EXPECT_EQ(nets.net(net_id).name, net);
   }
   const auto* sink = design.findPin("sink/CLK");
   const auto* auxiliary_sink = design.findPin("auxiliary_sink/CLK");
@@ -3372,7 +3425,7 @@ TEST(CTSAPILifecycleTest, CaseSelectedSharedMuxRetainsItsFixedBoundaryAndBothClo
 
 TEST(CTSAPILifecycleTest, CascadedClockGateRegionsScale)
 {
-  const ScopedNativeClockExternalIdb fixture("cascaded_gate_scale", false, {}, 1024U);
+  const ScopedNativeClockEccdb fixture("cascaded_gate_scale", false, {}, 1024U);
   ASSERT_TRUE(fixture.ready());
   ASSERT_TRUE(icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string()).ok());
   const auto start = std::chrono::steady_clock::now();
@@ -3391,15 +3444,14 @@ TEST(CTSAPILifecycleTest, BoundaryWavefrontIsIdenticalWithOneAndFourWorkers)
 {
   std::vector<std::pair<std::string, std::string>> outputs;
   for (const int workers : {1, 4}) {
-    const ScopedNativeClockExternalIdb fixture("parallel_wavefront", false, {}, 32U);
+    const ScopedNativeClockEccdb fixture("parallel_wavefront", false, {}, 32U);
     ASSERT_TRUE(fixture.ready());
-    dmInst->get_config().set_thread_number(workers);
+    fixture.bind(workers);
     const auto result = icts::CTSAPI::runCTS(fixture.configPath().string(), fixture.workDir().string());
     ASSERT_TRUE(result.ok()) << result.message;
     const auto def_path = fixture.workDir() / "wavefront.def";
     const auto verilog_path = fixture.workDir() / "wavefront.v";
-    ASSERT_TRUE(dmInst->saveDef(def_path.string()));
-    dmInst->saveVerilog(verilog_path.string());
+    ASSERT_NO_FATAL_FAILURE(fixture.save(def_path, verilog_path));
     std::ifstream def(def_path), verilog(verilog_path);
     ASSERT_TRUE(def && verilog);
     outputs.emplace_back(std::string(std::istreambuf_iterator<char>(def), {}), std::string(std::istreambuf_iterator<char>(verilog), {}));
@@ -3412,7 +3464,7 @@ TEST(CTSAPILifecycleTest, BoundaryWavefrontIsIdenticalWithOneAndFourWorkers)
 
 TEST(CTSAPILifecycleTest, LiveGraphResolvesSignalPinAndNetByIdbIdentity)
 {
-  const ScopedNativeClockExternalIdb fixture("two_clock_logic_paths");
+  const ScopedNativeClockEccdb fixture("two_clock_logic_paths");
   ASSERT_TRUE(fixture.ready());
   const auto init = icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
@@ -3429,8 +3481,16 @@ TEST(CTSAPILifecycleTest, LiveGraphResolvesSignalPinAndNetByIdbIdentity)
   ASSERT_LT(load, context->nodes.size());
   ASSERT_LT(driver, context->nodes.size());
   ASSERT_LT(net, context->nets.size());
-  EXPECT_EQ(context->nodes[load].source_pin, context->wrapper->findTimingPin("capture/D"));
-  EXPECT_EQ(context->nets[net].source_net, context->wrapper->findTimingNet("data"));
+  const auto* source_pin = context->nodes[load].source_pin;
+  const auto* source_net = context->nets[net].source_net;
+  ASSERT_NE(source_pin, nullptr);
+  ASSERT_NE(source_net, nullptr);
+  EXPECT_EQ(source_pin->name, "capture/D");
+  EXPECT_EQ(source_net->name, "data");
+  EXPECT_EQ(context->findNodeId(std::string(source_pin->name)), load);
+  EXPECT_EQ(context->findNetId(source_net->name), net);
+  EXPECT_EQ(source_net->driver, context->nodes[driver].source_pin);
+  EXPECT_NE(std::ranges::find(source_net->pins, source_pin), source_net->pins.end());
   EXPECT_EQ(context->nodes[load].incoming_net_id, net);
   EXPECT_EQ(context->nets[net].driver_node_id, driver);
   EXPECT_EQ(context->findNodeId("missing/D"), icts::kInvalidFastStaNodeId);
@@ -3439,7 +3499,7 @@ TEST(CTSAPILifecycleTest, LiveGraphResolvesSignalPinAndNetByIdbIdentity)
 
 TEST(CTSAPILifecycleTest, MulticlockPathCaptureAndCommitMatchIndividualTransactions)
 {
-  const ScopedNativeClockExternalIdb fixture("two_clock_logic_paths");
+  const ScopedNativeClockEccdb fixture("two_clock_logic_paths");
   ASSERT_TRUE(fixture.ready());
   const auto init = icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
@@ -3555,11 +3615,11 @@ TEST(CTSAPILifecycleTest, SingleEdgeMaxTransitionDoesNotConstrainOppositeEdge)
   }
 
   {
-    const ScopedNativeClockExternalIdb external_idb("single_edge_max_transition");
-    ASSERT_TRUE(external_idb.ready());
-    const auto output_dir = external_idb.configPath().parent_path();
+    const ScopedNativeClockEccdb external_db("single_edge_max_transition");
+    ASSERT_TRUE(external_db.ready());
+    const auto output_dir = external_db.configPath().parent_path();
     {
-      std::ofstream config_out(external_idb.configPath());
+      std::ofstream config_out(external_db.configPath());
       config_out << R"json({
   "root_input_slew": 0.02,
   "max_cap": 1.0,
@@ -3578,7 +3638,7 @@ TEST(CTSAPILifecycleTest, SingleEdgeMaxTransitionDoesNotConstrainOppositeEdge)
               << "set_max_transition -rise -clock_path 0.03 [get_clocks native_clk]\n";
     }
 
-    ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+    ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
     // Single-edge design transition must not collapse the scalar fallback to the opposite edge.
     EXPECT_FALSE(CTSDM.getConfig().has_sdc_max_transition());
     EXPECT_DOUBLE_EQ(CTSDM.getConfig().get_max_buf_tran(), 0.10);
@@ -3630,11 +3690,11 @@ TEST(CTSAPILifecycleTest, SingleEdgeMaxTransitionDoesNotConstrainOppositeEdge)
 
   // Tightening only -rise below the realized rise slew must trigger a slew violation and reject synthesis.
   {
-    const ScopedNativeClockExternalIdb external_idb("single_edge_max_transition_violated");
-    ASSERT_TRUE(external_idb.ready());
-    const auto output_dir = external_idb.configPath().parent_path();
+    const ScopedNativeClockEccdb external_db("single_edge_max_transition_violated");
+    ASSERT_TRUE(external_db.ready());
+    const auto output_dir = external_db.configPath().parent_path();
     {
-      std::ofstream config_out(external_idb.configPath());
+      std::ofstream config_out(external_db.configPath());
       config_out << R"json({
   "root_input_slew": 0.02,
   "max_cap": 1.0,
@@ -3653,7 +3713,7 @@ TEST(CTSAPILifecycleTest, SingleEdgeMaxTransitionDoesNotConstrainOppositeEdge)
               << "set_max_transition -rise -clock_path 0.005 [get_clocks native_clk]\n";
     }
 
-    ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+    ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
     const auto synthesis = icts::Synthesis::run();
     EXPECT_FALSE(synthesis.success);
     EXPECT_EQ(synthesis.failure_reason, "no_clock_tree_built");
@@ -3662,11 +3722,11 @@ TEST(CTSAPILifecycleTest, SingleEdgeMaxTransitionDoesNotConstrainOppositeEdge)
 
 TEST(CTSAPILifecycleTest, TopLevelPortUsesResolvedClockTransitionOverLargerConfigDefault)
 {
-  const ScopedNativeClockExternalIdb external_idb("top_port_resolved_clock_transition");
-  ASSERT_TRUE(external_idb.ready());
-  const auto output_dir = external_idb.configPath().parent_path();
+  const ScopedNativeClockEccdb external_db("top_port_resolved_clock_transition");
+  ASSERT_TRUE(external_db.ready());
+  const auto output_dir = external_db.configPath().parent_path();
   {
-    std::ofstream config_out(external_idb.configPath());
+    std::ofstream config_out(external_db.configPath());
     config_out << R"json({
   "root_input_slew": 0.12,
   "max_cap": 1.0,
@@ -3683,7 +3743,7 @@ TEST(CTSAPILifecycleTest, TopLevelPortUsesResolvedClockTransitionOverLargerConfi
             << "set_clock_transition 0.02 [get_clocks native_clk]\n";
   }
 
-  ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+  ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
   const auto synthesis = icts::Synthesis::run();
   ASSERT_TRUE(synthesis.success) << synthesis.failure_reason;
   EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kSynthesisCommitted);
@@ -3691,9 +3751,9 @@ TEST(CTSAPILifecycleTest, TopLevelPortUsesResolvedClockTransitionOverLargerConfi
 
 TEST(CTSAPILifecycleTest, FailedBatchContextCommitReleasesPendingTransactionsWithoutThrowing)
 {
-  const ScopedNativeClockExternalIdb external_idb("two_clock_structural");
-  ASSERT_TRUE(external_idb.ready());
-  ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+  const ScopedNativeClockEccdb external_db("two_clock_structural");
+  ASSERT_TRUE(external_db.ready());
+  ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
   const auto aux_context = CTSDM.getClockTimingContext("aux_clk", "aux_net");
   const auto native_context = CTSDM.getClockTimingContext("native_clk", "clk_net");
   ASSERT_TRUE(aux_context.has_value());
@@ -3718,15 +3778,15 @@ TEST(CTSAPILifecycleTest, FailedBatchContextCommitReleasesPendingTransactionsWit
 
 TEST(CTSAPILifecycleTest, VirtualClocksShareTimingThroughRollbackOptimizationAndReset)
 {
-  const ScopedNativeClockExternalIdb external_idb("two_clock_structural");
-  ASSERT_TRUE(external_idb.ready());
-  ASSERT_TRUE(WriteTextFile(external_idb.configPath().parent_path() / "native.sdc",
+  const ScopedNativeClockEccdb external_db("two_clock_structural");
+  ASSERT_TRUE(external_db.ready());
+  ASSERT_TRUE(WriteTextFile(external_db.configPath().parent_path() / "native.sdc",
                             "create_clock -name native_clk -period 10 [get_nets clk_net]\n"
                             "create_clock -name aux_clk -period 20 [get_nets aux_net]\n"
                             "create_clock -name reference_a -period 10\n"
                             "create_clock -name reference_b -period 20\n"
                             "create_clock -name reference_c -period 30\n"));
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   ASSERT_EQ(CTSDM.getDesign().get_clocks().size(), 2U);
   auto& sta = CTSDM.getFastSTA();
@@ -3767,11 +3827,11 @@ TEST(CTSAPILifecycleTest, VirtualClocksShareTimingThroughRollbackOptimizationAnd
 
 TEST(CTSAPILifecycleTest, RepeatSynthesisWithDontTouchRootPreservesDownstreamEndpoints)
 {
-  const ScopedNativeClockExternalIdb external_idb("split_net_symmetric_buffers");
-  ASSERT_TRUE(external_idb.ready());
-  const auto output_dir = external_idb.configPath().parent_path();
+  const ScopedNativeClockEccdb external_db("split_net_symmetric_buffers");
+  ASSERT_TRUE(external_db.ready());
+  const auto output_dir = external_db.configPath().parent_path();
   {
-    std::ofstream config_out(external_idb.configPath());
+    std::ofstream config_out(external_db.configPath());
     config_out << R"json({
   "root_input_slew": 0.02,
   "max_cap": 1.0,
@@ -3787,7 +3847,7 @@ TEST(CTSAPILifecycleTest, RepeatSynthesisWithDontTouchRootPreservesDownstreamEnd
     sdc_out << "create_clock -name native_clk -period 10 [get_ports clk_in]\n"
             << "set_dont_touch [get_nets clk_net]\n";
   }
-  ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+  ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
   CTSDM.getConfig().set_max_fanout(2U);
 
   const auto first = icts::Synthesis::run();
@@ -3838,10 +3898,10 @@ TEST(CTSAPILifecycleTest, RejectsPreexistingRoutedClockNetsAndAllowsUnrelatedRou
 {
   // Case 1: Parent-net + ROUTED clock net fails closed at init.
   {
-    const ScopedNativeClockExternalIdb external_idb("routed_clock_parent");
-    ASSERT_TRUE(external_idb.ready());
-    const auto output_dir = external_idb.configPath().parent_path();
-    ASSERT_TRUE(WriteTextFile(external_idb.configPath(), R"json({
+    const ScopedNativeClockEccdb external_db("routed_clock_parent");
+    ASSERT_TRUE(external_db.ready());
+    const auto output_dir = external_db.configPath().parent_path();
+    ASSERT_TRUE(WriteTextFile(external_db.configPath(), R"json({
   "root_input_slew": 0.02,
   "max_cap": 1.0,
   "max_buf_tran": 0.30,
@@ -3874,18 +3934,18 @@ NETS 1 ;
 END NETS
 END DESIGN
 )def"));
-    ASSERT_TRUE(dmInst->readDef((output_dir / "native.def").string()));
-    const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+    ASSERT_TRUE(external_db.reloadDef((output_dir / "native.def").string()));
+    const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
     EXPECT_FALSE(init.ok());
     EXPECT_NE(init.message.find("preexisting_routed_clock_net_unsupported:clk_net"), std::string::npos) << init.message;
   }
 
   // Case 2: Clock net routed only in a DEF SUBNET must also fail closed instead of bypassing detection.
   {
-    const ScopedNativeClockExternalIdb external_idb("routed_clock_subnet");
-    ASSERT_TRUE(external_idb.ready());
-    const auto output_dir = external_idb.configPath().parent_path();
-    ASSERT_TRUE(WriteTextFile(external_idb.configPath(), R"json({
+    const ScopedNativeClockEccdb external_db("routed_clock_subnet");
+    ASSERT_TRUE(external_db.ready());
+    const auto output_dir = external_db.configPath().parent_path();
+    ASSERT_TRUE(WriteTextFile(external_db.configPath(), R"json({
   "root_input_slew": 0.02,
   "max_cap": 1.0,
   "max_buf_tran": 0.30,
@@ -3918,21 +3978,23 @@ NETS 1 ;
 END NETS
 END DESIGN
 )def"));
-    ASSERT_TRUE(dmInst->readDef((output_dir / "native.def").string()));
-    auto* subnet_idb_net = dmInst->get_idb_def_service()->get_design()->get_net_list()->find_net("clk_net");
-    ASSERT_NE(subnet_idb_net, nullptr);
-    ASSERT_TRUE(subnet_idb_net->get_wire_list()->get_wire_list().empty());
-    ASSERT_TRUE(subnet_idb_net->has_unmodeled_def_routing());
-    const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+    ASSERT_TRUE(external_db.reloadDef((output_dir / "native.def").string()));
+    const auto& db = external_db.db();
+    const auto subnet = db.design().netlistStorage().findNet("clk_net");
+    ASSERT_TRUE(subnet);
+    ASSERT_TRUE(db.design().routingStorage().wireIds(subnet).empty());
+    ASSERT_NE(db.design().netlistStorage().net(subnet).flags & eccdb::DesignNetFlag::kUnmodeledRouting, 0U);
+    ASSERT_TRUE(db.source()->isPreexistingRoutedNet("clk_net"));
+    const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
     EXPECT_FALSE(init.ok());
     EXPECT_NE(init.message.find("preexisting_routed_clock_net_unsupported:clk_net"), std::string::npos) << init.message;
   }
 
   // Case 3: Unrouted clock net + SPECIALNETS PG + unrelated preexisting routed signal net succeeds cleanly.
   {
-    const ScopedNativeClockExternalIdb external_idb("unrouted_clock_with_routed_signal");
-    ASSERT_TRUE(external_idb.ready());
-    const auto output_dir = external_idb.configPath().parent_path();
+    const ScopedNativeClockEccdb external_db("unrouted_clock_with_routed_signal");
+    ASSERT_TRUE(external_db.ready());
+    const auto output_dir = external_db.configPath().parent_path();
     const auto def_path = output_dir / "native.def";
     std::ifstream def_stream(def_path);
     std::string def((std::istreambuf_iterator<char>(def_stream)), std::istreambuf_iterator<char>());
@@ -3941,30 +4003,34 @@ END DESIGN
     def.replace(def.find("PINS 1 ;"), 8U, "PINS 2 ;");
     def.insert(def.find("END PINS"), "- sig_in + NET sig_net + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -25 -25 ) ( 25 25 ) + PLACED ( 100 1500 ) N ;\n");
     const auto nets_pos = def.find("NETS 1 ;");
+    def.replace(nets_pos, 8U, "NETS 2 ;");
     def.insert(nets_pos,
                "SPECIALNETS 1 ;\n"
                "- VDD ( * VDD ) + USE POWER + ROUTED M1 100 ( 0 500 ) ( 20000 500 ) ;\n"
                "END SPECIALNETS\n");
-    def.replace(def.find("NETS 1 ;"), 8U, "NETS 2 ;");
     def.insert(def.find("END NETS"), "- sig_net ( PIN sig_in ) + USE SIGNAL + ROUTED M1 ( 100 1500 ) ( 1000 1500 ) ;\n");
     ASSERT_TRUE(WriteTextFile(def_path, def));
-    ASSERT_TRUE(dmInst->readDef(def_path.string()));
-    ASSERT_EQ(icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string()).code, icts::CTSStatusCode::kOk);
+    ASSERT_TRUE(external_db.reloadDef(def_path.string()));
+    ASSERT_EQ(icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string()).code, icts::CTSStatusCode::kOk);
     const auto synthesis = icts::Synthesis::run();
     ASSERT_TRUE(synthesis.success) << synthesis.failure_reason;
     const auto instantiation = icts::Instantiation::run();
     ASSERT_TRUE(instantiation.success) << instantiation.failure_reason;
-    auto* sig_net = dmInst->get_idb_def_service()->get_design()->get_net_list()->find_net("sig_net");
-    ASSERT_NE(sig_net, nullptr);
-    EXPECT_FALSE(sig_net->get_wire_list()->get_wire_list().empty());
+    const auto& db = external_db.db();
+    const auto power = db.design().netlistStorage().findSpecialNet("VDD");
+    ASSERT_TRUE(power);
+    EXPECT_FALSE(db.design().routingStorage().wireIds(power).empty());
+    const auto sig_net = db.design().netlistStorage().findNet("sig_net");
+    ASSERT_TRUE(sig_net);
+    EXPECT_FALSE(db.design().routingStorage().wireIds(sig_net).empty());
   }
 }
 
 TEST(CTSAPILifecycleTest, PreexistingClockStageInputUsesBufferSlewLimitInClustering)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  const auto dir = external_idb.configPath().parent_path();
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  const auto dir = external_db.configPath().parent_path();
   const auto liberty_path = dir / "native.lib";
   std::ifstream lib_in(liberty_path);
   std::string liberty((std::istreambuf_iterator<char>(lib_in)), std::istreambuf_iterator<char>());
@@ -3975,9 +4041,10 @@ TEST(CTSAPILifecycleTest, PreexistingClockStageInputUsesBufferSlewLimitInCluster
   };
   replace_all("max_transition : 0.08;", "max_transition : 0.25;");
   ASSERT_TRUE(WriteTextFile(liberty_path, liberty));
+  ASSERT_TRUE(external_db.reloadLiberty());
   // With max_sink_tran=0.03 and max_buf_tran=0.12, the root input slew of 0.06 exceeds
   // max_sink_tran but is legal under max_buf_tran for preexisting stage input boundary_buf/A.
-  ASSERT_TRUE(WriteTextFile(external_idb.configPath(), R"json({
+  ASSERT_TRUE(WriteTextFile(external_db.configPath(), R"json({
   "root_input_slew": 0.06,
   "max_cap": 1.0,
   "max_buf_tran": 0.12,
@@ -3987,7 +4054,7 @@ TEST(CTSAPILifecycleTest, PreexistingClockStageInputUsesBufferSlewLimitInCluster
   "buffer_type": ["BUF_X1"]
 })json"));
   ASSERT_TRUE(WriteTextFile(dir / "native.sdc", "create_clock -name native_clk -period 10 [get_ports clk_in]\n"));
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
 
   const auto synthesis = icts::Synthesis::run();
@@ -3996,9 +4063,9 @@ TEST(CTSAPILifecycleTest, PreexistingClockStageInputUsesBufferSlewLimitInCluster
 
 TEST(CTSAPILifecycleTest, MultiArcIntermediateSlewViolationIsCaughtAtCommit)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  const auto dir = external_idb.configPath().parent_path();
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  const auto dir = external_db.configPath().parent_path();
   const auto liberty_path = dir / "native.lib";
   std::ifstream lib_in(liberty_path);
   std::string liberty((std::istreambuf_iterator<char>(lib_in)), std::istreambuf_iterator<char>());
@@ -4033,10 +4100,11 @@ TEST(CTSAPILifecycleTest, MultiArcIntermediateSlewViolationIsCaughtAtCommit)
       })lib";
   liberty.replace(timing_pos, timing_end - timing_pos + std::string("      }").size(), multi_timing);
   ASSERT_TRUE(WriteTextFile(liberty_path, liberty));
+  ASSERT_TRUE(external_db.reloadLiberty());
   ASSERT_TRUE(WriteTextFile(dir / "native.sdc",
                             "create_clock -name native_clk -period 10 [get_ports clk_in]\n"
                             "set_max_transition 0.06 [current_design]\n"));
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
 
   const auto id = CTSDM.getClockTimingContext("native_clk", "clk_net");
@@ -4068,9 +4136,9 @@ TEST(CTSAPILifecycleTest, MultiArcIntermediateSlewViolationIsCaughtAtCommit)
 
 TEST(CTSAPILifecycleTest, NativeScopedElectricalLimitsBindDriverAndLoadPinsAtCommit)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
-  ASSERT_TRUE(external_idb.ready());
-  const auto dir = external_idb.configPath().parent_path();
+  const ScopedNativeClockEccdb external_db("fully_covered_traced");
+  ASSERT_TRUE(external_db.ready());
+  const auto dir = external_db.configPath().parent_path();
   const auto liberty_path = dir / "native.lib";
   std::ifstream source(liberty_path);
   std::string liberty((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
@@ -4079,13 +4147,14 @@ TEST(CTSAPILifecycleTest, NativeScopedElectricalLimitsBindDriverAndLoadPinsAtCom
     liberty.replace(at, slew.size(), R"(values ("0.06, 0.06", "0.06, 0.06"))");
   }
   ASSERT_TRUE(WriteTextFile(liberty_path, liberty));
+  ASSERT_TRUE(external_db.reloadLiberty());
   ASSERT_TRUE(WriteTextFile(dir / "native.sdc",
                             "create_clock -name native_clk -period 10 [get_ports clk_in]\n"
                             "set_max_transition 0.10 [current_design]\n"
                             "set_max_transition 0.03 [get_lib_pins */BUF_X1/Y]\n"
                             "set_max_capacitance 0.009 [get_lib_pins */BUF_X1/Y]\n"
                             "set_max_capacitance 0.008 [get_pins boundary_buf/A]\n"));
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   const auto id = CTSDM.getClockTimingContext("native_clk", "clk_net");
   ASSERT_TRUE(id);
@@ -4121,21 +4190,20 @@ TEST(CTSAPILifecycleTest, NativeScopedElectricalLimitsBindDriverAndLoadPinsAtCom
 
 TEST(CTSAPILifecycleTest, NativeTristateEnableNetworkProtectsClockOutputThroughSynthesis)
 {
-  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced", true);
-  ASSERT_TRUE(external_idb.ready());
-  const auto dir = external_idb.configPath().parent_path();
-  ASSERT_TRUE(WriteTextFile(external_idb.configPath(), R"json({
+  const ScopedNativeClockEccdb external_db("fully_covered_traced", true);
+  ASSERT_TRUE(external_db.ready());
+  const auto dir = external_db.configPath().parent_path();
+  ASSERT_TRUE(WriteTextFile(external_db.configPath(), R"json({
   "root_input_slew": 0.02, "max_cap": 1.0, "max_sink_tran": 1.0,
   "max_fanout": 8, "routing_layer": [1], "buffer_type": ["BUF_X2"]
 })json"));
-  auto* layout = dmInst->get_idb_layout();
-  auto* master = layout->get_cell_master_list()->find_cell_master("BUF_X1");
-  ASSERT_NE(master, nullptr);
-  auto* enable = master->add_term("OE");
-  enable->set_direction(idb::IdbConnectDirection::kInput);
-  auto* shape = enable->add_port()->add_layer_shape();
-  shape->set_layer(layout->get_layers()->find_layer("M1"));
-  shape->add_rect(450, 450, 550, 550);
+  const auto lef_path = dir / "native_cells.lef";
+  std::ifstream lef_stream(lef_path);
+  std::string lef((std::istreambuf_iterator<char>(lef_stream)), std::istreambuf_iterator<char>());
+  const auto master = lef.find("END BUF_X1");
+  ASSERT_NE(master, std::string::npos);
+  lef.insert(master, "  PIN OE\n    DIRECTION INPUT ;\n    PORT\n      LAYER M1 ;\n      RECT 0.45 0.45 0.55 0.55 ;\n    END\n  END OE\n");
+  ASSERT_TRUE(WriteTextFile(lef_path, lef));
   const auto liberty_path = dir / "native.lib";
   std::ifstream liberty_stream(liberty_path);
   std::string liberty((std::istreambuf_iterator<char>(liberty_stream)), std::istreambuf_iterator<char>());
@@ -4156,13 +4224,14 @@ TEST(CTSAPILifecycleTest, NativeTristateEnableNetworkProtectsClockOutputThroughS
   def.replace(def.find("NETS 2 ;"), 8U, "NETS 3 ;");
   def.insert(def.find("END NETS"), "- enable_net ( PIN gate_enable ) ( boundary_buf OE ) + USE SIGNAL ;\n");
   ASSERT_TRUE(WriteTextFile(def_path, def));
-  ASSERT_TRUE(dmInst->readDef(def_path.string()));
-  dmInst->get_idb_design()->get_instance_list()->find_instance("sink")->set_as_flip_flop_flag();
+  ASSERT_TRUE(external_db.reloadDef(def_path.string()));
+  ASSERT_TRUE(external_db.reloadLiberty());
+  ASSERT_TRUE(external_db.db().design().netlistStorage().findInstance("sink"));
   ASSERT_TRUE(WriteTextFile(dir / "native.sdc",
                             "create_clock -name native_clk -period 10 [get_pins boundary_buf/Y]\n"
                             "set_case_analysis 1 [get_ports gate_enable]\n"
                             "set_dont_touch_network [get_ports gate_enable]\n"));
-  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  const auto init = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
   ASSERT_TRUE(init.ok()) << init.message;
   EXPECT_TRUE(CTSDM.getDesign().dont_touch_nets().contains("fully_covered_leaf"));
   EXPECT_TRUE(CTSDM.getDesign().dont_touch_insts().contains("boundary_buf"));

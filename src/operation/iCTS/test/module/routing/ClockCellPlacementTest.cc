@@ -22,18 +22,9 @@
 #include <unordered_set>
 #include <vector>
 
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayout.h"
-#include "IdbNet.h"
-#include "IdbObs.h"
-#include "IdbPins.h"
-#include "IdbRow.h"
-#include "IdbSite.h"
-#include "IdbTerm.h"
+#include "EccdbFixture.hh"
+#include "service/geometry/PhysicalDesignService.h"
+#include "session/ChipSession.h"
 #include "data_manager/constraints/TimingConstraints.hh"
 #include "data_manager/design/Clock.hh"
 #include "data_manager/design/Design.hh"
@@ -48,19 +39,25 @@ namespace {
 class ClockCellPlacementFixtureInterface : public testing::Test
 {
  protected:
-  ClockCellPlacementFixtureInterface() : _database(&_layout) {}
   auto SetUp() -> void override
   {
-    _wrapper.set_idb_layout(&_layout);
-    _wrapper.set_idb_design(&_database);
-    _site = _layout.get_sites()->add_site_list("S");
-    _site->set_type_core();
-    _site->set_width(10);
-    _site->set_height(10);
-    ASSERT_NE(_layout.get_rows()->createRow("N", _site, 0, 0, idb::IdbOrient::kN_R0, 10, 1, 10, 0), nullptr);
-    ASSERT_NE(_layout.get_rows()->createRow("FS", _site, 0, 10, idb::IdbOrient::kFS_MX, 10, 1, 10, 0), nullptr);
-    _layer = _layout.get_layers()->set_layer("M1", "ROUTING");
-    ASSERT_NE(_layer, nullptr);
+    _db.setDbUnit(1000);
+    _site = _db.library().siteStorage().createSite({.name = "S", .width = 10, .height = 10, .site_class = eccdb::LibrarySiteClass::kCore});
+    for (const int y : {0, 10}) {
+      const auto row = _db.design().floorplanStorage().createRow({.name = y ? "FS" : "N",
+                                                                  .site = _site,
+                                                                  .origin = {0, y},
+                                                                  .orientation = y ? eccdb::DesignOrientation::kFS : eccdb::DesignOrientation::kN,
+                                                                  .repeat_count_x = 10,
+                                                                  .repeat_count_y = 1,
+                                                                  .step_x = 10,
+                                                                  .flags = eccdb::DesignRowFlag::kHasDo | eccdb::DesignRowFlag::kHasStep});
+      ASSERT_TRUE(row);
+    }
+    _layer
+        = eccdb::TechLayerId{_db.technology().createRoutingLayer({.name = "M1"}, {.direction = eccdb::TechRoutingDirection::kHorizontal, .width = 2}).entity()};
+    ASSERT_TRUE(_layer);
+    _wrapper.init(_db.source());
     addMaster("BUF", 20);
     _clock = _design.makeClock("clk", "root");
     auto* source = _design.commitPin(std::make_unique<icts::Pin>("clk", icts::PinType::kIn, icts::Point<int>(0, 0), nullptr));
@@ -74,44 +71,70 @@ class ClockCellPlacementFixtureInterface : public testing::Test
     _clock->add_net(_root);
   }
 
-  auto addMaster(const std::string& name, int width) -> idb::IdbCellMaster*
+  auto addMaster(const std::string& name, int width, bool symmetry_y = false) -> eccdb::LibraryCellMasterId
   {
-    auto* master = _layout.get_cell_master_list()->set_cell_master(name);
-    master->set_type(idb::CellMasterType::kCore);
-    master->set_width(static_cast<std::uint32_t>(width));
-    master->set_height(10);
-    master->set_site(_site);
-    master->set_symmetry_x(true);
+    auto& lib = _db.library();
+    const auto master = lib.cellMasterStorage().createCellMaster({.name = name,
+                                                                  .type = eccdb::LibraryCellMasterType::kCore,
+                                                                  .symmetry_x = true,
+                                                                  .symmetry_y = symmetry_y,
+                                                                  .site = _site,
+                                                                  .width = static_cast<std::uint32_t>(width),
+                                                                  .height = 10});
     for (bool input : {true, false}) {
       const int x = input ? 2 : width - 2;
       const int y = input ? 3 : 7;
-      auto* term = master->add_term(input ? "A" : "Y");
-      term->set_direction(input ? idb::IdbConnectDirection::kInput : idb::IdbConnectDirection::kOutput);
-      term->set_average_position(x, y);
-      term->set_bounding_box(x - 1, y - 1, x + 1, y + 1);
-      auto* shape = term->add_port()->add_layer_shape();
-      shape->set_layer(_layer);
-      shape->add_rect(x - 1, y - 1, x + 1, y + 1);
+      using Direction = eccdb::LibraryMasterTermDirection;
+      const auto pin = lib.masterTermStorage().createMasterTerm(
+          master, {.name = input ? "A" : "Y", .direction = input ? Direction::kInput : Direction::kOutput, .use = eccdb::LibraryMasterTermUse::kSignal});
+      static_cast<void>(
+          lib.masterPortStorage().createMasterPort(pin, {.layer_clauses = {{.layer = _layer, .geometry = {.rects = {{x - 1, y - 1, x + 1, y + 1}}}}}}));
     }
     return master;
   }
 
-  auto addOriginal(const std::string& name, int x, int y, const std::string& master = "BUF") -> idb::IdbInstance*
+  auto addOriginal(const std::string& name, int x, int y, const std::string& master = "BUF") -> eccdb::DesignInstanceId
   {
-    auto* inst = _database.get_instance_list()->add_instance(name);
-    inst->set_cell_master(_layout.get_cell_master_list()->find_cell_master(master));
-    EXPECT_TRUE(_database.placeInstance(name, x, y, y == 10 ? idb::IdbOrient::kFS_MX : idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kFixed));
-    return inst;
+    const auto instance = _nets.createInstance({.name = name,
+                                                .master = _db.library().cellMasterStorage().findCellMaster(master),
+                                                .origin = {x, y},
+                                                .orientation = y == 10 ? eccdb::DesignOrientation::kFS : eccdb::DesignOrientation::kN,
+                                                .placement_status = eccdb::DesignPlacementStatus::kFixed});
+    EXPECT_TRUE(instance);
+    return instance;
   }
 
-  auto addMovable(const std::string& master = "BUF") -> idb::IdbInstance*
+  void setStatus(eccdb::DesignInstanceId id, eccdb::DesignPlacementStatus status)
   {
-    auto* neighbor = addOriginal("ordinary", 40, 0, master);
-    neighbor->set_status(idb::IdbPlacementStatus::kPlaced);
-    for (auto* pin : neighbor->get_pin_list()->get_pin_list()) {
-      auto* net = _database.get_net_list()->add_net("data_" + pin->get_pin_name(), idb::IdbConnectType::kSignal);
-      net->add_instance_pin(pin);
-      pin->set_net(net);
+    auto value = _nets.instance(id);
+    value.placement_status = status;
+    _nets.updateInstance(id, value);
+  }
+
+  void makeBlock(eccdb::LibraryCellMasterId id)
+  {
+    auto& masters = _db.library().cellMasterStorage();
+    auto value = masters.cellMaster(id);
+    value.type = eccdb::LibraryCellMasterType::kBlock;
+    masters.updateCellMaster(id, value);
+  }
+
+  auto bounds(eccdb::DesignInstanceId id) const -> eccdb::Rect
+  {
+    const eccdb::PhysicalDesignService physical(_db.context());
+    const auto& master = physical.master(_nets.instance(id).master);
+    const auto a = physical.placeInstanceMasterPoint(id, {0, 0});
+    const auto b = physical.placeInstanceMasterPoint(id, {static_cast<int>(master.width), static_cast<int>(master.height)});
+    return eccdb::Rect{a.x, a.y, b.x, b.y}.normalized();
+  }
+
+  auto addMovable(const std::string& master = "BUF") -> eccdb::DesignInstanceId
+  {
+    const auto neighbor = addOriginal("ordinary", 40, 0, master);
+    setStatus(neighbor, eccdb::DesignPlacementStatus::kPlaced);
+    for (auto pin : _nets.instanceTerms(neighbor)) {
+      const auto& term = _db.library().masterTermStorage().masterTerm(_nets.instanceTerm(pin).master_term);
+      _nets.connect(pin, _nets.createNet({.name = "data_" + term.name, .use = eccdb::DesignSignalUse::kSignal}));
     }
     return neighbor;
   }
@@ -148,10 +171,10 @@ class ClockCellPlacementFixtureInterface : public testing::Test
     _design.findPin(inst.get_name() + "/Y")->set_location({origin.get_x() + 18, origin.get_y() + 7});
   }
 
-  idb::IdbLayout _layout;
-  idb::IdbDesign _database;
-  idb::IdbSite* _site = nullptr;
-  idb::IdbLayer* _layer = nullptr;
+  icts::test::EccdbFixture _db;
+  eccdb::DesignNetlistStorage& _nets = _db.design().netlistStorage();
+  eccdb::LibrarySiteId _site;
+  eccdb::TechLayerId _layer;
   icts::Wrapper _wrapper;
   icts::Design _design;
   icts::Clock* _clock = nullptr;
@@ -173,19 +196,18 @@ TEST_F(ClockCellPlacementFixtureInterface, DesiredAnchorAndDeclaredFacingArePlan
 
 TEST_F(ClockCellPlacementFixtureInterface, FeasibilityDefersMovableOverlapButKeepsTheFullMacroFootprint)
 {
-  auto* original = addOriginal("movable", 0, 0);
-  original->set_status(idb::IdbPlacementStatus::kPlaced);
+  const auto original = addOriginal("movable", 0, 0);
+  setStatus(original, eccdb::DesignPlacementStatus::kPlaced);
   auto* inst = addGenerated("new", {0, 0});
   makeCanonical(*inst);
   EXPECT_TRUE(icts::ValidateClockCellPlacements(_design, _wrapper, {"new"}).valid);
   const auto planned = icts::PlanClockCellPlacements(_design, _wrapper, {{"new"}});
   ASSERT_TRUE(planned.success) << planned.failure_reason;
   EXPECT_NE(planned.updates.front().placement.origin, (icts::Point<int>(0, 0)));
-  auto* macro = original->get_cell_master();
-  macro->set_type(idb::CellMasterType::kBlock);
+  makeBlock(_nets.instance(original).master);
   EXPECT_FALSE(icts::ValidateClockCellPlacements(_design, _wrapper, {"new"}).valid);
-  EXPECT_EQ(original->get_coordinate()->get_x(), 0);
-  EXPECT_EQ(original->get_status(), idb::IdbPlacementStatus::kPlaced);
+  EXPECT_EQ(_nets.instance(original).origin.x, 0);
+  EXPECT_EQ(_nets.instance(original).placement_status, eccdb::DesignPlacementStatus::kPlaced);
   EXPECT_EQ(inst->get_location(), (icts::Point<int>(0, 0)));
 }
 
@@ -206,8 +228,8 @@ TEST_F(ClockCellPlacementFixtureInterface, ProvisionalClockOverlapIsNotAFinalPla
 
 TEST_F(ClockCellPlacementFixtureInterface, MovablePinMetalIsNotAnImmutablePreLegalizationObstacle)
 {
-  auto* original = addOriginal("movable", 0, 0);
-  original->set_status(idb::IdbPlacementStatus::kPlaced);
+  const auto original = addOriginal("movable", 0, 0);
+  setStatus(original, eccdb::DesignPlacementStatus::kPlaced);
   const auto movable = _wrapper.queryPlacedPinRoutingMetal();
   if (!movable.has_value()) {
     FAIL() << "Expected owned pin metal for movable placement.";
@@ -227,7 +249,7 @@ TEST_F(ClockCellPlacementFixtureInterface, MovablePinMetalIsNotAnImmutablePreLeg
   EXPECT_TRUE(movable_names.contains("movable"));
   EXPECT_TRUE(std::ranges::none_of(*obstacles, [](const auto& piece) -> bool { return !piece.hard_obstacle; }));
   EXPECT_EQ(std::ranges::count_if(*movable, [](const auto& piece) -> bool { return piece.hard_obstacle; }), obstacles->size());
-  original->set_status(idb::IdbPlacementStatus::kFixed);
+  setStatus(original, eccdb::DesignPlacementStatus::kFixed);
   const auto fixed = _wrapper.queryPlacedPinRoutingMetal(&movable_names);
   EXPECT_TRUE(movable_names.empty());
   if (!fixed.has_value()) {
@@ -236,8 +258,8 @@ TEST_F(ClockCellPlacementFixtureInterface, MovablePinMetalIsNotAnImmutablePreLeg
   }
   for (const auto& piece : *fixed)
     EXPECT_TRUE(piece.hard_obstacle);
-  original->set_status(idb::IdbPlacementStatus::kPlaced);
-  original->get_cell_master()->set_type(idb::CellMasterType::kBlock);
+  setStatus(original, eccdb::DesignPlacementStatus::kPlaced);
+  makeBlock(_nets.instance(original).master);
   const auto macro = _wrapper.queryPlacedPinRoutingMetal();
   if (!macro.has_value()) {
     FAIL() << "Expected owned pin metal for macro placement.";
@@ -249,13 +271,11 @@ TEST_F(ClockCellPlacementFixtureInterface, MovablePinMetalIsNotAnImmutablePreLeg
 
 TEST_F(ClockCellPlacementFixtureInterface, MacroRoutingObstructionsRetainPlacedOrientationAndHaveNoElectricalNet)
 {
-  auto* master = addMaster("MACRO", 20);
-  master->set_type(idb::CellMasterType::kBlock);
-  auto* shape = master->add_obs()->add_obs_layer()->get_shape();
-  shape->set_layer(_layer);
-  shape->add_rect(4, 2, 16, 6);
-  auto* inst = addOriginal("macro", 40, 10, "MACRO");
-  ASSERT_EQ(inst->get_orient(), idb::IdbOrient::kFS_MX);
+  const auto master = addMaster("MACRO", 20);
+  makeBlock(master);
+  _db.library().cellMasterStorage().setObs(master, {.layer_clauses = {{.layer = _layer, .geometry = {.rects = {{4, 2, 16, 6}}}}}});
+  const auto inst = addOriginal("macro", 40, 10, "MACRO");
+  ASSERT_EQ(_nets.instance(inst).orientation, eccdb::DesignOrientation::kFS);
   const auto metal = _wrapper.queryPlacedPinRoutingMetal();
   if (!metal.has_value()) {
     FAIL() << "Expected placed pin routing metal.";
@@ -267,7 +287,8 @@ TEST_F(ClockCellPlacementFixtureInterface, MacroRoutingObstructionsRetainPlacedO
     ++obstructions;
     EXPECT_TRUE(piece.net_name.empty());
     EXPECT_TRUE(piece.hard_obstacle);
-    EXPECT_EQ(piece.metal.layer_id, static_cast<int32_t>(_layer->get_id()));
+    EXPECT_EQ(piece.metal.layer_id,
+              static_cast<int32_t>(eccdb::PhysicalDesignService(_db.context()).routingLevel(eccdb::TechRoutingLayerId{_layer.entity()}).value() - 1U));
     EXPECT_EQ(piece.metal.rect.xmin, 44);
     EXPECT_EQ(piece.metal.rect.ymin, 14);
     EXPECT_EQ(piece.metal.rect.xmax, 56);
@@ -280,7 +301,7 @@ TEST_F(ClockCellPlacementFixtureInterface, BlockedAnchorMovesOnlyAnAuthorizedNei
 {
   addMaster("WALL", 100);
   addOriginal("wall", 0, 10, "WALL");
-  auto* neighbor = addMovable();
+  const auto neighbor = addMovable();
   makeCanonical(*addGenerated("new", {40, 0}));
   icts::SdcClockData constraints;
   constraints.edit_constraints_resolved = true;
@@ -315,7 +336,7 @@ TEST_F(ClockCellPlacementFixtureInterface, BlockedAnchorMovesOnlyAnAuthorizedNei
   EXPECT_EQ(move.new_orientation, move.original_orientation);
   EXPECT_EQ(std::abs(move.new_location.get_x() - 40), 20);
   EXPECT_EQ(move.slot_width_dbu, 20);
-  EXPECT_EQ(neighbor->get_coordinate()->get_x(), 40);
+  EXPECT_EQ(_nets.instance(neighbor).origin.x, 40);
   EXPECT_FALSE(icts::ApplyClockCellPlacementPlan(_design, trial, &cache).valid);
 }
 
@@ -378,7 +399,7 @@ TEST_F(ClockCellPlacementFixtureInterface, RepairCommitsOnlyRetainedSlotsAndRoll
 
 TEST_F(ClockCellPlacementFixtureInterface, RechecksShiftedMirrorsOnTheirOriginalRowWithoutAllowingOverlaps)
 {
-  addMaster("MIRROR", 20)->set_symmetry_y(true);
+  addMaster("MIRROR", 20, true);
   icts::ClockPlacementCache cache;
   icts::PreexistingInstEdit edit{.inst_name = "left",
                                  .original_master = "MIRROR",
@@ -419,8 +440,8 @@ TEST_F(ClockCellPlacementFixtureInterface, FullPlacementFindsSpaceBeyondOccupied
 {
   addMaster("FILL", 80);
   for (const int y : {0, 10}) {
-    auto* original = addOriginal(y == 0 ? "lower" : "upper", 0, y, "FILL");
-    original->set_status(idb::IdbPlacementStatus::kPlaced);
+    const auto original = addOriginal(y == 0 ? "lower" : "upper", 0, y, "FILL");
+    setStatus(original, eccdb::DesignPlacementStatus::kPlaced);
   }
   addGenerated("first", {0, 0});
   addGenerated("second", {0, 0});
@@ -436,11 +457,11 @@ TEST_F(ClockCellPlacementFixtureInterface, FullPlacementFindsSpaceBeyondOccupied
 TEST_F(ClockCellPlacementFixtureInterface, FreeGeneratedPlanNormalizesPinsAndPreservesEveryOriginalObject)
 {
   addMaster("BLOCKER", 100);
-  auto* bottom = addOriginal("bottom", 0, 0, "BLOCKER");
-  auto* original = addOriginal("original", 0, 10);
-  ASSERT_EQ(original->get_bounding_box()->get_low_y(), 10);
-  ASSERT_EQ(original->get_bounding_box()->get_high_y(), 20);
-  ASSERT_EQ(bottom->get_bounding_box()->get_high_x(), 100);
+  const auto bottom = addOriginal("bottom", 0, 0, "BLOCKER");
+  const auto original = addOriginal("original", 0, 10);
+  ASSERT_EQ(bounds(original).ll_y, 10);
+  ASSERT_EQ(bounds(original).ur_y, 20);
+  ASSERT_EQ(bounds(bottom).ur_x, 100);
   auto* inst = addGenerated("new", {18, 13});
   const auto plan = icts::PlanClockCellPlacements(_design, _wrapper, {{"new"}});
   ASSERT_TRUE(plan.success) << plan.failure_reason;
@@ -452,10 +473,10 @@ TEST_F(ClockCellPlacementFixtureInterface, FreeGeneratedPlanNormalizesPinsAndPre
   EXPECT_EQ(inst->get_pin_geometry(), icts::InstPinGeometry::kMaster);
   EXPECT_EQ(_design.findPin("new/A")->get_location(), (icts::Point<int>(22, 17)));
   EXPECT_EQ(_design.findPin("new/Y")->get_location(), (icts::Point<int>(38, 13)));
-  EXPECT_EQ(original->get_coordinate()->get_x(), 0);
-  EXPECT_EQ(original->get_coordinate()->get_y(), 10);
-  EXPECT_EQ(original->get_status(), idb::IdbPlacementStatus::kFixed);
-  EXPECT_EQ(bottom->get_coordinate()->get_x(), 0);
+  EXPECT_EQ(_nets.instance(original).origin.x, 0);
+  EXPECT_EQ(_nets.instance(original).origin.y, 10);
+  EXPECT_EQ(_nets.instance(original).placement_status, eccdb::DesignPlacementStatus::kFixed);
+  EXPECT_EQ(_nets.instance(bottom).origin.x, 0);
   EXPECT_TRUE(icts::ValidateClockCellPlacements(_design, _wrapper, {"new"}).valid);
 }
 
@@ -471,7 +492,7 @@ TEST_F(ClockCellPlacementFixtureInterface, FreePlanCannotInferMovementAuthorityF
 
 TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotRemoveAnOriginalObstacle)
 {
-  auto* original = addOriginal("new", 0, 0);
+  const auto original = addOriginal("new", 0, 0);
   addGenerated("new", {0, 0});
   const auto plan = icts::PlanClockCellPlacements(_design, _wrapper, {{"new"}});
   EXPECT_FALSE(plan.success);
@@ -483,13 +504,13 @@ TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotRemoveAnOriginalOb
   const auto missing = icts::ValidateClockCellPlacements(_design, _wrapper, {"missing", "new"});
   EXPECT_FALSE(missing.valid);
   EXPECT_EQ(missing.failure_reason, "clock_cell_target_pose_unavailable:missing");
-  EXPECT_EQ(original->get_coordinate()->get_x(), 0);
+  EXPECT_EQ(_nets.instance(original).origin.x, 0);
 }
 
 TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotClaimAnUnplacedOriginalIdentity)
 {
-  auto* original = addOriginal("new", 0, 0);
-  original->set_status(idb::IdbPlacementStatus::kUnplaced);
+  const auto original = addOriginal("new", 0, 0);
+  setStatus(original, eccdb::DesignPlacementStatus::kUnplaced);
   addGenerated("new", {18, 7});
   const auto plan = icts::PlanClockCellPlacements(_design, _wrapper, {{"new"}});
   EXPECT_FALSE(plan.success);
@@ -498,7 +519,7 @@ TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotClaimAnUnplacedOri
   const auto validation = icts::ValidateClockCellPlacements(_design, _wrapper, {"new"});
   EXPECT_FALSE(validation.valid);
   EXPECT_EQ(validation.failure_reason, "clock_cell_input_object_collision:new");
-  EXPECT_EQ(original->get_status(), idb::IdbPlacementStatus::kUnplaced);
+  EXPECT_EQ(_nets.instance(original).placement_status, eccdb::DesignPlacementStatus::kUnplaced);
 }
 
 TEST_F(ClockCellPlacementFixtureInterface, ExactValidationDoesNotLegalizeAnOffSitePoseAsASideEffect)

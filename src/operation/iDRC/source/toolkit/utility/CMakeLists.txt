@@ -12,6 +12,7 @@ add_library(idrc_utility
 
 target_link_libraries(idrc_utility
     PUBLIC
+    fort
     idrc_data_manager
 )
 

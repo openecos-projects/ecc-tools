@@ -27,13 +27,11 @@
 #include <string>
 #include <vector>
 
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbLayout.h"
-#include "IdbNet.h"
+#include "EccdbFixture.hh"
+#include "data_manager/io/CtsDesignSource.hh"
 #include "data_manager/io/Wrapper.hh"
 #include "gtest/gtest.h"
-#include "idm.h"
+#include "session/ChipSession.h"
 
 namespace icts_test {
 namespace {
@@ -58,7 +56,6 @@ struct ScopedTempDir
   }
   ~ScopedTempDir()
   {
-    dmInst->reset();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
   }
@@ -66,16 +63,15 @@ struct ScopedTempDir
 
 TEST(WrapperTimingGraphTest, EmptySignalNetDoesNotInvalidateGraph)
 {
-  idb::IdbLayout layout;
-  idb::IdbDesign design(&layout);
-  ASSERT_NE(design.get_net_list(), nullptr);
-  auto* net = design.get_net_list()->add_net("disconnected_alias", idb::IdbConnectType::kSignal);
-  ASSERT_NE(net, nullptr);
-  ASSERT_EQ(net->get_pin_number(), 0);
+  icts::test::EccdbFixture db;
+  auto& nets = db.design().netlistStorage();
+  const auto net = nets.createNet(eccdb::DesignNet{.name = "disconnected_alias", .use = eccdb::DesignSignalUse::kSignal});
+  ASSERT_TRUE(net);
+  EXPECT_TRUE(nets.instanceTerms(net).empty());
+  EXPECT_TRUE(nets.blockTerms(net).empty());
 
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(db.source());
   const auto graph = wrapper.collectTimingGraph();
   EXPECT_TRUE(graph.complete()) << graph.diagnostic;
   EXPECT_TRUE(graph.nets.empty());
@@ -234,22 +230,12 @@ END NETS
 END DESIGN
 )def"));
 
-  dmInst->reset();
-  auto& db_config = dmInst->get_config();
-  const auto old_lib_paths = db_config.get_lib_paths();
-  const auto old_routing_layer = db_config.get_routing_layer_1st();
-  db_config.set_lib_paths({lib_path.string()});
-  db_config.set_routing_layer_1st("M1");
-  ASSERT_TRUE(dmInst->readLef({tech_lef.string()}, true));
-  ASSERT_TRUE(dmInst->readLef({cell_lef.string()}, false));
-  ASSERT_TRUE(dmInst->readDef(def_path.string()));
-  ASSERT_TRUE(dmInst->readLib({lib_path.string()}));
-
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.load({tech_lef, cell_lef}, def_path));
+  ASSERT_TRUE(db.loadLiberty({lib_path.string()}));
   icts::Wrapper wrapper;
-  wrapper.init(dmInst->get_idb_builder());
+  wrapper.init(db.source({}, "M1"));
   const auto graph = wrapper.collectTimingGraph();
-  db_config.set_lib_paths(old_lib_paths);
-  db_config.set_routing_layer_1st(old_routing_layer);
   EXPECT_TRUE(graph.complete()) << graph.diagnostic;
   EXPECT_EQ(graph.unsupported_arc_count, 0U);
   EXPECT_EQ(graph.arcs.size(), 1U);

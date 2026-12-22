@@ -1,0 +1,5 @@
+find_package(ZLIB REQUIRED)
+eccdb_core_module(eccdb_verilog_export VerilogNetlistExporter.cpp)
+eccdb_storage_target(eccdb_verilog_export_objects)
+set_target_properties(eccdb_verilog_export_objects PROPERTIES EXPORT_NAME verilog_export)
+target_link_libraries(eccdb_verilog_export_objects PUBLIC eccdb_design_objects eccdb_library_objects PRIVATE ZLIB::ZLIB)

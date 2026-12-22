@@ -34,8 +34,10 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "../RoutingTestSupport.hpp"
 #include "DataManager.hpp"
 #include "GRCost.hpp"
 #include "GRTreeBuilder.hpp"
@@ -44,9 +46,13 @@
 #include "Net.hpp"
 #include "RTInterface.hpp"
 #include "ScaleGrid.hpp"
+#include "database/Database.h"
+#include "design/DesignStore.h"
 #include "flute3/flute.h"
-#include "idm.h"
 #include "refinement/GRRefinement.hpp"
+#include "service/context/DatabaseContext.h"
+#include "service/routing/RoutingService.h"
+#include "tech/TechStore.h"
 
 namespace irt {
 
@@ -65,7 +71,8 @@ struct GlobalRouterTestAccess
     GlobalRouter probe;
     GlobalRouter routed;
     GlobalRouter restored;
-    for (auto* router : {&without_maze, &probe, &routed, &restored}) {
+    GlobalRouter refined;
+    for (auto* router : {&without_maze, &probe, &routed, &restored, &refined}) {
       router->params_.enable_supply_trial = false;
       router->params_.max_detour_offset = 0;
     }
@@ -90,6 +97,10 @@ struct GlobalRouterTestAccess
     const double saved_overflow = restored.grid_graph_.getTotalOverflow();
     if (saved_overflow >= skipped_overflow - GRParams::kEpsilon || saved_overflow != routed.grid_graph_.getTotalOverflow()) {
       throw std::runtime_error("Base GR checkpoint did not preserve the maze overflow reduction");
+    }
+    // Stopping at Base GR does not publish the layer demand summary.
+    if (!refined.route(directory, true, false)) {
+      throw std::runtime_error("GR refinement did not complete from the Base GR checkpoint");
     }
   }
 
@@ -425,25 +436,35 @@ ROW ROW0 CORE 0 0 N DO 500 BY 1 STEP 1000 0 ;
 TRACKS X 2000 DO 249 STEP 2000 LAYER M1 M2 ;
 TRACKS Y 2000 DO 249 STEP 2000 LAYER M1 M2 ;
 COMPONENTS 0 ; END COMPONENTS
-PINS 3 ;
+PINS 5 ;
+- D + NET mixed + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 76000 380000 ) N ;
+- E + NET mixed + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 406000 380000 ) N ;
 - A + NET dirty + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 76000 256000 ) N ;
 - B + NET clean + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 76000 128000 ) N ;
 - C + NET clean + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 406000 128000 ) N ;
 END PINS
-NETS 2 ;
+NETS 3 ;
+- mixed ( PIN D ) ( PIN E ) + USE SIGNAL
+  + FIXED M1 ( 76000 380000 ) ( 200000 * ) + ROUTED M1 ( 200000 380000 ) ( 406000 * ) ;
 - dirty ( PIN A ) + USE SIGNAL + ROUTED M1 ( 76000 256000 ) ( 406000 * ) ;
 - clean ( PIN B ) ( PIN C ) + USE SIGNAL + ROUTED M1 ( 76000 128000 ) ( 406000 * ) ;
 END NETS
 END DESIGN
 )";
-  if (!dmInst->readLef({lef.string()}, true) || !dmInst->readDef(def.string())) {
-    throw std::runtime_error("Cannot load dirty-net ECO fixture");
-  }
-  auto* nets = dmInst->get_idb_def_service()->get_design()->get_net_list();
-  const auto& dirty_wires = nets->find_net("dirty")->get_wire_list()->get_wire_list();
-  const auto& clean_wires = nets->find_net("clean")->get_wire_list()->get_wire_list();
-  assert(dirty_wires.size() == 1 && dirty_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
-  assert(clean_wires.size() == 1 && clean_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+  auto database = eccdb::Database::open({.input = eccdb::LefDefInput{{lef}, def}});
+  const irt::test::ScopedRoutingSource source(database.context());
+  eccdb::RoutingService service(database.context());
+  const auto& nets = service.design().netlistStorage();
+  const auto dirty = nets.findRegularNet("dirty");
+  const auto clean = nets.findRegularNet("clean");
+  const auto routedWire = [&](eccdb::DesignNetId net) {
+    const auto& routing = service.design().routingStorage();
+    const auto wires = routing.wireIds(net);
+    assert(wires.size() == 1 && routing.wire(wires.front()).status == eccdb::DesignWireStatus::kRouted);
+    return wires.front();
+  };
+  const auto original_dirty = routedWire(dirty);
+  const auto original_clean = routedWire(clean);
 
   const auto probe = [] { RTI.checkGlobalRouteRegions({{190000, 170000, 310000, 320000}}); };
   try {
@@ -461,36 +482,37 @@ END DESIGN
     throw std::runtime_error("Cannot set ECC_RT_DIRTY_NETS_FILE");
   }
   try {
-    const auto init = [&] { RTI.initRT({{"-temp_directory_path", work.string()}, {"-thread_number", 1}}); };
-    const auto original_dirty = dirty_wires;
-    const auto original_clean = clean_wires;
+    const auto init = [&] { RTI.initRT({{"-temp_directory_path", (work / "rt").string()}, {"-thread_number", 1}}); };
     init();
     try {
       probe();
       throw std::runtime_error("Regional check accepted dirty-net ECO mode");
     } catch (const std::invalid_argument&) {
     }
-    assert(dirty_wires == original_dirty && dirty_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+    assert(routedWire(dirty) == original_dirty);
     try {
       RTI.runRT();
       throw std::runtime_error("Routing accepted a session closed by a rejected regional check");
     } catch (const std::logic_error&) {
     }
 
-    const auto& grids = dmInst->get_idb_lef_service()->get_layout()->get_gcell_grid_list()->get_gcell_grid_list();
-    const auto original_grids = grids;
+    const auto& floorplan = service.design().floorplanStorage();
+    const auto original_grids = floorplan.gcellGrids();
     std::ofstream(dirty_nets_file, std::ios::trunc).close();
     init();
     assert(RTDM.getDatabase().get_net_list().empty());
     const bool empty_routed = RTI.runRT();
     RTI.destroyRT();
-    assert(empty_routed && dirty_wires == original_dirty && clean_wires == original_clean);
-    assert(grids == original_grids);
+    assert(empty_routed && routedWire(dirty) == original_dirty && routedWire(clean) == original_clean);
+    assert(floorplan.gcellGrids() == original_grids);
 
-    // Include a two-pin net so routing reaches checkpoint validation instead of returning early.
-    std::ofstream(dirty_nets_file) << "dirty\nclean\n";
+    // Only the stale ROUTED leg reaches E. The fixed trunk alone must not
+    // exclude this dirty two-pin net from routing.
+    std::ofstream(dirty_nets_file) << "dirty\nmixed\n";
     setenv("ECC_RT_STOP_AFTER", "basegr", 1);
     init();
+    auto& active = RTDM.getDatabase().get_net_list();
+    assert(active.size() == 1 && active.front().get_net_name() == "mixed");
     try {
       RTI.runRT();
       throw std::runtime_error("Dirty-net ECO accepted basegr without a checkpoint directory");
@@ -498,13 +520,13 @@ END DESIGN
       RTI.destroyRT();
     }
     unsetenv("ECC_RT_STOP_AFTER");
-    assert(dirty_wires == original_dirty && dirty_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
-    assert(clean_wires == original_clean && clean_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+    assert(routedWire(dirty) == original_dirty);
+    assert(routedWire(clean) == original_clean);
 
     std::ofstream(dirty_nets_file) << "dirty\n";
     init();
     const bool routed = RTI.runRT();
-    assert(dirty_wires == original_dirty);
+    assert(routedWire(dirty) == original_dirty);
     RTI.destroyRT();
     if (!routed) {
       throw std::runtime_error("Dirty-net ECO routing failed");
@@ -516,16 +538,17 @@ END DESIGN
   }
   unsetenv("ECC_RT_DIRTY_NETS_FILE");
 
-  if (!dirty_wires.empty()) {
+  if (!service.design().routingStorage().wireIds(dirty).empty()) {
     throw std::runtime_error("One-pin dirty net retained stale ROUTED wire");
   }
-  assert(clean_wires.size() == 1 && clean_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
-  const auto& segments = clean_wires.front()->get_segment_list();
-  assert(segments.size() == 1 && segments.front()->get_layer()->get_name() == "M1");
-  const auto& points = segments.front()->get_point_list();
-  assert(points.size() == 2);
-  assert(points[0]->get_x() == 76000 && points[0]->get_y() == 128000);
-  assert(points[1]->get_x() == 406000 && points[1]->get_y() == 128000);
+  assert(routedWire(clean) == original_clean);
+  const auto route = service.snapshot(clean);
+  const auto& shapes = route.wires.front().shapes;
+  assert(shapes.size() == 1);
+  const auto& segment = std::get<eccdb::RouteSegment>(shapes.front());
+  assert(segment.layer.entity() == database.context().technology()->findLayer("M1").entity());
+  assert(segment.begin.x == 76000 && segment.begin.y == 128000);
+  assert(segment.end.x == 406000 && segment.end.y == 128000);
   std::cout << "PASS: Dirty-net ECO removes stale ROUTED wire and preserves the clean route\n";
 }
 
@@ -560,10 +583,9 @@ END DESIGN
   unsetenv("ECC_RT_RESUME_FROM");
   unsetenv("ECC_RT_DIRTY_NETS_FILE");
   setenv("ECC_RT_STOP_AFTER", "basegr", 1);
-  if (!dmInst->readLef({lef.string()}, true) || !dmInst->readDef(def.string())) {
-    throw std::runtime_error("Cannot load fast GR probe fixture");
-  }
-  RTI.initRT({{"-temp_directory_path", work.string()}, {"-thread_number", 1}});
+  auto database = eccdb::Database::open({.input = eccdb::LefDefInput{{lef}, def}});
+  const irt::test::ScopedRoutingSource source(database.context());
+  RTI.initRT({{"-temp_directory_path", (work / "rt").string()}, {"-thread_number", 1}});
   try {
     RTI.runRT();
     throw std::runtime_error("Normal base GR accepted a missing checkpoint directory");
@@ -572,7 +594,7 @@ END DESIGN
   const auto reports = nlohmann::json::parse(RTI.checkGlobalRouteRegions({{190000, 170000, 310000, 320000}}));
   assert(reports.at(0).at("global_route_gate_passed") == true);
   assert(reports.at(0).at("region_overflow_edges") == 0);
-  std::ifstream log(work / "rt.log");
+  std::ifstream log(work / "rt" / "rt.log");
   const std::string stages{std::istreambuf_iterator<char>(log), std::istreambuf_iterator<char>()};
   assert(stages.find("Maze routing pattern-failed nets: 1") != std::string::npos);
   assert(stages.find("GR maze failed signal detour: valid_net=1") != std::string::npos);
@@ -656,6 +678,7 @@ void testBaseGR()
     db.get_net_steiner_length_map().emplace(idx, 7);
   }
   GlobalRouterTestAccess::checkOverflowRerouteCheckpoint(directory.path);
+  assert(db.get_summary().la_summary.total_demand > 0.0);
   omp_set_num_threads(previous_threads);
   DataManager::destroyInst();
   Logger::destroyInst();
@@ -879,7 +902,15 @@ void testUploadGRResult()
   DataManager::initInst();
   RTDM.getConfig().thread_number = 4;
   const auto grid = openGrid(4);
-  auto& results = RTDM.getDatabase().get_net_global_result_map();
+  auto& db = RTDM.getDatabase();
+  db.set_micron_dbu(1000);
+  db.get_gcell_map().init(4, 2);
+  for (int32_t x = 0; x < 4; ++x) {
+    db.get_gcell_map()[x][0] = PlanarRect(x * 1000, 0, (x + 1) * 1000, 1000);
+  }
+  db.get_layer_via_master_list().resize(1);
+  db.get_layer_via_master_list().front().emplace_back().set_cut_layer_idx(5);
+  auto& results = db.get_net_global_result_map();
   std::array<Net, 4> origins;
   std::vector<GRNet> nets(origins.size());
   const std::array ids{40, -2, 40, 7};
@@ -892,6 +923,9 @@ void testUploadGRResult()
   results[40].emplace_back(LayerCoord(0, 1, 0), LayerCoord(1, 1, 0));
   results[10];
   GlobalRouterTestAccess::upload(std::move(nets));
+  const auto& summary = db.get_summary().la_summary;
+  assert(summary.total_wire_length == 2.0 && summary.routing_wire_length_map.at(0) == 2.0);
+  assert(summary.total_via_num == 1 && summary.cut_via_num_map.at(5) == 1);
   std::vector<int32_t> keys;
   for (const auto& [idx, segments] : results) {
     keys.push_back(idx);

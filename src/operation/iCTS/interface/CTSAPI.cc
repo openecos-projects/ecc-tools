@@ -40,6 +40,7 @@
 #include "config/Config.hh"
 #include "data_manager/DataManager.hh"
 #include "design/Clock.hh"
+#include "ClockLeafTiming.hh"
 #include "design/Inst.hh"
 #include "evaluation/Evaluation.hh"
 #include "instantiation/Instantiation.hh"
@@ -47,6 +48,7 @@
 #include "routing/Router.hh"
 #include "summary/StageSummary.hh"
 #include "synthesis/Synthesis.hh"
+#include "synthesis/optimization/ClockTreeModel.hh"
 
 namespace icts {
 namespace {
@@ -108,6 +110,11 @@ auto describeSynthesisFailure(const SynthesisTraceSummary& synthesis) -> std::st
 CTSAPI::CTSAPI() = default;
 
 CTSAPI::~CTSAPI() = default;
+
+auto CTSAPI::setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void
+{
+  _design_source = std::move(source);
+}
 
 auto CTSAPI::setLastStatus(CTSStatus status) -> CTSStatus
 {
@@ -250,6 +257,7 @@ auto CTSAPI::destroyCTS() -> CTSStatus
   CTSLOG.info(Loc::current(), "Starting CTS destruction...");
   DataManager::destroyInst();
   Router::clearClockRouteObstructions();
+  api._design_source.reset();
   api._initialized = false;
   const auto memory_stats = Utility::releaseMemory();
   const auto status = api.setLifecycleStatus(buildOkStatus("CTS destruction completed."));
@@ -263,10 +271,19 @@ auto CTSAPI::destroyCTS() -> CTSStatus
   return status;
 }
 
-auto CTSAPI::init(const std::string& config_file, const std::string& work_dir) -> CTSStatus
+auto CTSAPI::abortCTS() -> CTSStatus
 {
   (void) destroyCTS();
   auto& api = getInst();
+  return api.setLastStatus(buildOkStatus("CTS aborted and input source released."));
+}
+
+auto CTSAPI::init(const std::string& config_file, const std::string& work_dir) -> CTSStatus
+{
+  auto& api = getInst();
+  auto design_source = std::move(api._design_source);
+  (void) destroyCTS();
+  api._design_source = std::move(design_source);
   Logger::initInst();
   Monitor monitor;
   const auto handle_exception = [&](const char* message) {
@@ -280,6 +297,7 @@ auto CTSAPI::init(const std::string& config_file, const std::string& work_dir) -
   try {
     CTSLOG.info(Loc::current(), "Starting CTS initialization...");
     DataManager::initInst();
+    CTSDM.setDesignSource(api._design_source);
     const auto input_status = CTSDM.input(DataManagerInput{
         .config_file = config_file,
         .work_dir = work_dir,
@@ -346,6 +364,20 @@ auto CTSAPI::outputSummaryResult() -> CTSSummaryResult
   }
 }
 
+auto CTSAPI::outputSummary() -> QorSummary
+{
+  return getInst()._initialized ? CTSDM.getEvaluationState().summary : QorSummary{};
+}
+
+auto CTSAPI::outputClockTiming() -> std::vector<CTSTimingClock>
+{
+  auto result = outputClockTimingResult();
+  if (!result.status.ok()) {
+    throw std::runtime_error(result.status.message);
+  }
+  return std::move(result.clocks);
+}
+
 auto CTSAPI::outputClockTimingResult() -> CTSClockTimingResult
 {
   auto& api = getInst();
@@ -361,7 +393,24 @@ auto CTSAPI::outputClockTimingResult() -> CTSClockTimingResult
   };
   try {
     CTSClockTimingResult result;
+    const auto clocks = CTSDM.getDesign().get_clocks();
     for (const auto& timing : CTSDM.getOptimizationSummary().clock_timing) {
+      // ClockOptimizer builds the summary in design owner order. A name
+      // alone is ambiguous for clocks sharing a group name.
+      const auto index = result.clocks.size();
+      if (index >= clocks.size() || !clocks[index] || timing.clock != clocks[index]->get_clock_name()) {
+        return fail("Missing CTS timing owner for clock " + timing.clock);
+      }
+      const auto& clock = *clocks[index];
+      const auto context = CTSDM.getClockTimingContext(timing.clock, clock.get_clock_net_name());
+      const auto view = context ? CTSDM.getFastSTA().clockTimingView(*context) : std::nullopt;
+      if (!view) {
+        return fail("Missing CTS timing context for clock " + timing.clock);
+      }
+      const auto leaves = measureLeafTiming(*view, clock);
+      if (leaves.sink_count != timing.sink_count) {
+        return fail("Inconsistent CTS sink timing for clock " + timing.clock);
+      }
       result.clocks.push_back(CTSTimingClock{
           .clock = timing.clock,
           .sink_count = timing.sink_count,
@@ -372,6 +421,10 @@ auto CTSAPI::outputClockTimingResult() -> CTSClockTimingResult
           .max_insertion_latency_ns = timing.max_insertion_latency_ns,
           .mean_insertion_latency_ns = timing.mean_insertion_latency_ns,
           .target_met = timing.target_met,
+          .leaf_sink_count = leaves.count,
+          .gate_input_count = leaves.gate_count,
+          .leaf_skew_ns = leaves.skew(),
+          .leaf_target_met = leaves.count > 0 && leaves.skew() <= timing.target_skew_ns + optimization::kTimingEpsilonNs,
       });
     }
     return result;

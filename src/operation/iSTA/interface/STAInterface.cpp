@@ -23,13 +23,11 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "ClockTreeGraphExporter.hpp"
 #include "MinTimingDataExporter.hpp"
-#include "ReadHierarchy.hpp"
 #include "ReadLiberty.hpp"
-#include "ReadNetwork.hpp"
-#include "ReadParasitics.hpp"
 #include "SdcWriter.hpp"
 #include "SparseTimingSnapshot.hpp"
 #include "TimingDataExporter.hpp"
@@ -53,8 +51,6 @@
 #include "TimingAnalyzer.hpp"
 #include "TimingReporter.hpp"
 #include "Utility.hpp"
-#include "idm.h"
-#include "network/LinkNetwork.hpp"
 #include "sdc/TimingClock.hpp"
 #include "sdc/TimingPortConstraint.hpp"
 
@@ -133,6 +129,23 @@ STAInterface& STAInterface::getInst()
   return *_sta_interface_instance;
 }
 
+void STAInterface::setDatabaseWrapper(std::function<void(const NativeTimingInputs&)> database_wrapper)
+{
+  _database_wrapper = std::move(database_wrapper);
+}
+
+void STAInterface::setTimingInputs(NativeTimingInputs inputs)
+{
+  _native_timing_inputs = std::move(inputs);
+}
+
+void STAInterface::releaseTransientInputs() noexcept
+{
+  _native_timing_inputs.liberty_libraries.clear();
+  _native_timing_inputs.spef_reader = nullptr;
+  _native_timing_inputs.vcd_reader = nullptr;
+}
+
 void STAInterface::destroyInst()
 {
   if (_sta_interface_instance != nullptr) {
@@ -146,7 +159,7 @@ bool STAInterface::initSTA(std::map<std::string, std::any> config_map)
   return initialize(std::move(config_map), InputScope::kTiming);
 }
 
-bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> liberty)
+bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputScope scope)
 {
   if (config_map.contains("-small_net_limit_ps")) {
     const double value = std::any_cast<double>(config_map.at("-small_net_limit_ps"));
@@ -182,18 +195,10 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   STALOG.info(Loc::current(), "Starting...");
 
   DataManager::initInst();
-  readDesign(config_map, scope, std::move(liberty));
+  readDesign(config_map, scope);
   DelayCalculator::initInst();
   SdcCommand::initInst();
   sdc::registerSdcCommands(SdcCommand::getInst());
-  if (config_map.contains("-hierarchy_verilog")) {
-    const auto file = std::any_cast<std::string>(config_map.at("-hierarchy_verilog"));
-    if (!file.empty())
-      readHierarchy(STADM.getDatabase().network(), *dmInst->get_idb_layout(), file);
-  }
-  if (scope == InputScope::kTiming)
-    ReadParasitics(STADM.getDatabase().parasitics(), STADM.getDatabase().network()).read();
-  // Simulation values are derived from constraints and are rebuilt by analysis.
   STADM.getDatabase().graph().simValues().clear();
   if (!readSdc(STADM.getDatabase().sdc())) {
     return false;
@@ -207,13 +212,12 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   return true;
 }
 
-bool STAInterface::tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network,
-                                      std::shared_ptr<const idm::RawLibertyGeneration> liberty)
+bool STAInterface::tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network)
 {
   diagnostic.clear();
   try {
     const auto scope = defer_internal_network && !config_map.contains("-hierarchy_verilog") ? InputScope::kPortConstraints : InputScope::kConstraints;
-    if (initialize(std::move(config_map), scope, std::move(liberty)))
+    if (initialize(std::move(config_map), scope))
       return true;
     const auto& errors = SdcCommand::getInst().getErrors();
     diagnostic = errors.empty() ? "native_sdc_load_failed" : "line " + std::to_string(errors.front().line_number) + ": " + errors.front().message;
@@ -361,6 +365,24 @@ void STAInterface::destroySTA()
 #endif
 }
 
+void STAInterface::abortSTA() noexcept
+{
+  try {
+    // The current iSTA lifecycle only owns these session singletons.  Their
+    // destroy functions are idempotent, so this also covers failures between
+    // DataManager and SdcCommand initialization.
+    DelayCalculator::destroyInst();
+    SdcCommand::destroyInst();
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  } catch (...) {
+  }
+  _initialized = false;
+  _model_ready = false;
+  _timing_ready = false;
+  _analyzed_sdc_revision = 0;
+}
+
 bool STAInterface::isTimingReady() const
 {
   return _initialized && _timing_ready && DataManager::isInitialized() && _analyzed_sdc_revision == STADM.getDatabase().sdc().revision();
@@ -406,28 +428,39 @@ ClockTreeGraphData STAInterface::exportClockTreeGraph()
   return ista::exportClockTreeGraph(STADM.getDatabase());
 }
 
-void STAInterface::readDesign(std::map<std::string, std::any>& config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> generation)
+void STAInterface::wrapDatabase()
+{
+  wrapDatabase(InputScope::kTiming);
+}
+
+void STAInterface::wrapDatabase(InputScope scope, std::string hierarchy_verilog)
+{
+  if (!_database_wrapper) {
+    throw std::logic_error("iSTA requires an EccDB design source");
+  }
+  auto inputs = _native_timing_inputs;
+  STADM.getDatabase().sdc().set_sdc_file_path(inputs.sdc_path);
+  if (!hierarchy_verilog.empty()) {
+    inputs.hierarchy_verilog = std::move(hierarchy_verilog);
+  }
+  inputs.defer_internal_network = scope == InputScope::kPortConstraints && inputs.hierarchy_verilog.empty() && inputs.spef_reader == nullptr
+                                  && inputs.spef_path.empty() && STADM.getConfig().min_lib_paths.empty();
+  if (scope != InputScope::kTiming) {
+    inputs.spef_reader = nullptr;
+    inputs.vcd_reader = nullptr;
+    inputs.spef_path.clear();
+  }
+  _database_wrapper(inputs);
+}
+
+void STAInterface::readDesign(std::map<std::string, std::any>& config_map, InputScope scope)
 {
   Monitor monitor;
   STALOG.info(Loc::current(), "Starting...");
   STADM.readConfig(config_map);
-  STADM.getDatabase().sdc().set_sdc_file_path(dmInst->get_config().get_sdc_path());
-  auto& database = STADM.getDatabase();
-  ReadLiberty liberty(database.liberty(), database.network());
-  if (scope == InputScope::kPortConstraints && STADM.getConfig().min_lib_paths.empty() && liberty.readMetadataFromIdb(generation)) {
-    readPortNetwork(database.network());
-    STADM.buildDesign(false);
-    STADM.deferSdcNetwork([generation] {
-      auto& database = STADM.getDatabase();
-      readNetwork(database.network());
-      ReadLiberty(database.liberty(), database.network()).read(STADM.getConfig().min_lib_paths, generation);
-      LinkNetwork(database.network(), database.liberty(), false).link();
-    });
-    STALOG.info(Loc::current(), "Prepared iDB port constraint view.", monitor.getStatsInfo());
-    return;
-  }
-  readNetwork(database.network());
-  liberty.read(STADM.getConfig().min_lib_paths, generation);
+  const auto hierarchy = config_map.find("-hierarchy_verilog");
+  wrapDatabase(scope, hierarchy != config_map.end() ? std::any_cast<std::string>(hierarchy->second) : "");
+  ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).checkCellReferences();
   STADM.buildDesign(scope == InputScope::kTiming);
   STALOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }

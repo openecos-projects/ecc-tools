@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 add_executable(iemir_ir_em_test ${IEMIR_TEST}/iemir_ir_em_test.cpp)
-target_link_libraries(iemir_ir_em_test PRIVATE iemir_core iemir_interface geometry_data)
+target_link_libraries(iemir_ir_em_test PRIVATE iemir_core iemir_interface ecc_replay_capture)
 target_include_directories(iemir_ir_em_test PRIVATE ${IEMIR_SOURCE}/report)
 add_test(NAME iemir_ir_em_test COMMAND iemir_ir_em_test)
 
@@ -33,26 +33,10 @@ add_executable(iemir_instance_power_test ${IEMIR_TEST}/instance_power_test.cpp)
 target_link_libraries(iemir_instance_power_test PRIVATE iemir_data_manager ecc_gzip)
 add_test(NAME iemir_instance_power_test COMMAND iemir_instance_power_test)
 
-find_program(IEMIR_TEST_PYTHON NAMES python3)
-if(IEMIR_TEST_PYTHON)
-    add_test(NAME iemir_window_power_tcl_test
-        COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/window_power_flow_test.py --tcl $<TARGET_FILE:ecc_bin>)
+if(BUILD_PYTHON)
     add_test(NAME iemir_window_ir_command_test
-        COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/window_ir_command_test.py $<TARGET_FILE:ecc_bin>)
-    add_test(NAME iemir_ploc_command_test
-        COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/ploc_command_test.py $<TARGET_FILE:ecc_bin>)
-    add_test(NAME iemir_def_source_command_test
-        COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/def_source_command_test.py $<TARGET_FILE:ecc_bin>)
-    add_test(NAME iemir_em_evaluation_command_test
-        COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/em_evaluation_command_test.py $<TARGET_FILE:ecc_bin>)
-    if(BUILD_PYTHON)
-        add_test(NAME iemir_window_power_flow_test
-            COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/window_power_flow_test.py $<TARGET_FILE_DIR:ecc_py>)
-        add_test(NAME iemir_ploc_python_test
-            COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/ploc_command_test.py
-                    $<TARGET_FILE:ecc_bin> $<TARGET_FILE_DIR:ecc_py>)
-        add_test(NAME iemir_def_source_python_test
-            COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/def_source_command_test.py
-                    $<TARGET_FILE:ecc_bin> $<TARGET_FILE_DIR:ecc_py>)
-    endif()
+        COMMAND Python::Interpreter -B ${IEMIR_TEST}/window_ir_command_test.py $<TARGET_FILE_DIR:ecc_py>)
+    add_test(NAME iemir_window_power_flow_test
+        COMMAND Python::Interpreter -B ${IEMIR_TEST}/window_power_flow_test.py $<TARGET_FILE_DIR:ecc_py>)
+    set_tests_properties(iemir_window_ir_command_test iemir_window_power_flow_test PROPERTIES TIMEOUT 60)
 endif()

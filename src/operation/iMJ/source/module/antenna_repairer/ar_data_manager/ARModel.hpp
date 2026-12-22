@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -37,6 +38,10 @@ struct ARPlacedDiode
 struct ARSummary
 {
   bool ok = true;
+  bool checked = false;
+  bool coverage_complete = false;
+  std::size_t signal_net_count = 0;
+  std::size_t rule_layer_count = 0;
   int violations_before = 0;
   int violations_after = 0;
   int diodes_inserted = 0;

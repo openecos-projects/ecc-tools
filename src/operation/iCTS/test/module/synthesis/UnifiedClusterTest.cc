@@ -44,20 +44,13 @@
 #include <vector>
 
 #include "FastSTAClockNetParasitic.hh"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbLayer.h"
-#include "IdbLayout.h"
-#include "IdbRow.h"
-#include "IdbSite.h"
-#include "IdbUnits.h"
 #include "Rect.hh"
 #include "SteinerTree.hh"
 #include "config/Config.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
-#include "idm.h"
+#include "EccdbFixture.hh"
+#include "session/ChipSession.h"
 #include "io/Wrapper.hh"
 #include "routing/Router.hh"
 #include "synthesis/clustering/ClusterLevel.hh"
@@ -69,6 +62,21 @@
 #include "timing/FastSTADmpCeff.hh"
 
 namespace {
+
+struct WorkerCountRestore
+{
+  icts::test::EccdbFixture fixture;
+  icts::Wrapper wrapper;
+  std::shared_ptr<icts::CtsDesignSource> original
+      = fixture.source({}, std::string{}, static_cast<int>(icts::Wrapper::queryParallelWorkerCount()));
+
+  void set(int workers)
+  {
+    wrapper.init(fixture.source({}, std::string{}, workers));
+    EXPECT_EQ(icts::Wrapper::queryParallelWorkerCount(), static_cast<std::size_t>(workers));
+  }
+  ~WorkerCountRestore() { wrapper.init(std::move(original)); }
+};
 
 using icts::ClockLoad;
 using icts::ClockRouteObstructions;
@@ -4563,18 +4571,13 @@ TEST(UnifiedCluster, RepairAndRebalanceAreDeterministicAcrossWorkerCounts)
       fixture.addLoad({200 + (index % 32) * 20, 40 + (index / 32) * 20}, trunk);
     }
     const auto& input = fixture.input;
-    const auto original_worker_count = dmInst->get_config().get_thread_number();
-    struct WorkerCountRestore
-    {
-      int value;
-      ~WorkerCountRestore() { dmInst->get_config().set_thread_number(value); }
-    } restore{original_worker_count};
+    WorkerCountRestore restore;
 
     const RouteEstimator routing(input.route_rc, input.obstructions);
     const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
     ASSERT_TRUE(timing);
     const auto build_level = [&](int workers) {
-      dmInst->get_config().set_thread_number(workers);
+      restore.set(workers);
       const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
       AssignmentWork work;
       return BuildClusterLevel(input.loads, *timing, routing, placement, {.max_fanout = fanout, .upstream_polarity = input.source.polarity}, work);
@@ -5096,15 +5099,10 @@ TEST(UnifiedCluster, ZenoGuardAdvancesAllIsolatedSingletonsInLockstepAcrossWorke
     }
   }
 
-  const auto original_worker_count = dmInst->get_config().get_thread_number();
-  struct WorkerCountRestore
-  {
-    int value;
-    ~WorkerCountRestore() { dmInst->get_config().set_thread_number(value); }
-  } restore{original_worker_count};
+  WorkerCountRestore restore;
 
   const auto build = [&](int workers, ClusterSynthMetrics& metrics) {
-    dmInst->get_config().set_thread_number(workers);
+    restore.set(workers);
     return ClusterSynthesizer::build(input, &metrics);
   };
   ClusterSynthMetrics serial_metrics;
@@ -6758,50 +6756,33 @@ TEST(UnifiedCluster, PrepareAppliesPerClockSdcTransitionBudgetWhenTighterThanMax
 {
   const auto library
       = (std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "data_manager/adapter/fast_sta/FastSTAContracts.lib").string();
-  dmInst->get_config().set_lib_paths({library});
-  ASSERT_TRUE(dmInst->readLib({library}));
-
-  idb::IdbLayout layout;
-  auto layout_units = std::make_unique<idb::IdbUnits>();
-  layout_units->set_microns_dbu(1000);
-  layout.set_units(layout_units.release());
-
-  auto* site = layout.get_sites()->add_site_list("CORE_200");
-  site->set_type_core();
-  site->set_width(200);
-  site->set_height(1000);
-  ASSERT_NE(layout.get_rows()->createRow("ROW_0", site, 0, 0, idb::IdbOrient::kN_R0, 50, 1, 200, 0), nullptr);
-
-  auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer("MET1", "ROUTING"));
-  ASSERT_NE(layer, nullptr);
-  layer->set_width(100);
-  layer->set_resistance(0.1);
-  layer->set_capacitance(0.001);
-  layer->set_edge_capacitance(0.0001);
-  layout.get_layers()->add_routing_layer(layer);
-
-  auto* master = layout.get_cell_master_list()->set_cell_master("GOODBUF");
-  ASSERT_NE(master, nullptr);
-  master->set_width(1000);
-  master->set_height(1000);
-  const auto add_term = [&](const std::string& name, idb::IdbConnectDirection direction, int32_t x, int32_t y) -> void {
-    auto* term = master->add_term(name);
-    term->set_direction(direction);
-    term->set_average_position(x, y);
-    term->set_bounding_box(x - 20, y - 20, x + 20, y + 20);
-    term->add_port()->add_layer_shape()->add_rect(x - 20, y - 20, x + 20, y + 20);
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.loadLiberty({library}));
+  db.setDbUnit(1000);
+  const auto site = db.library().siteStorage().createSite({.name = "CORE_200", .width = 200, .height = 1000,
+                                                          .site_class = eccdb::LibrarySiteClass::kCore});
+  ASSERT_TRUE(db.design().floorplanStorage().createRow(
+      {.name = "ROW_0", .site = site, .origin = {0, 0}, .orientation = eccdb::DesignOrientation::kN,
+       .repeat_count_x = 50, .repeat_count_y = 1, .step_x = 200,
+       .flags = eccdb::DesignRowFlag::kHasDo | eccdb::DesignRowFlag::kHasStep}));
+  const auto layer = db.technology().createRoutingLayer(
+      {.name = "MET1"}, {.direction = eccdb::TechRoutingDirection::kHorizontal, .width = 100,
+                         .resistance = 0.1, .capacitance = 0.001, .edge_capacitance = 0.0001});
+  ASSERT_TRUE(layer);
+  const auto master = db.library().cellMasterStorage().createCellMaster(
+      {.name = "GOODBUF", .type = eccdb::LibraryCellMasterType::kCore, .site = site, .width = 1000, .height = 1000});
+  ASSERT_TRUE(master);
+  using Direction = eccdb::LibraryMasterTermDirection;
+  const auto add_term = [&](const std::string& name, Direction direction, int32_t x, int32_t y) {
+    const auto term = db.library().masterTermStorage().createMasterTerm(
+        master, {.name = name, .direction = direction, .use = eccdb::LibraryMasterTermUse::kSignal});
+    static_cast<void>(db.library().masterPortStorage().createMasterPort(
+        term, {.layer_clauses = {{.layer = eccdb::TechLayerId{layer.entity()}, .geometry = {.rects = {{x - 20, y - 20, x + 20, y + 20}}}}}}));
   };
-  add_term("A", idb::IdbConnectDirection::kInput, 200, 500);
-  add_term("Y", idb::IdbConnectDirection::kOutput, 800, 500);
-
-  idb::IdbDesign design(&layout);
-  auto design_units = std::make_unique<idb::IdbUnits>();
-  design_units->set_microns_dbu(1000);
-  design.set_units(design_units.release());
-
+  add_term("A", Direction::kInput, 200, 500);
+  add_term("Y", Direction::kOutput, 800, 500);
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-  wrapper.set_idb_design(&design);
+  wrapper.init(db.source());
 
   icts::Config config;
   config.set_max_buf_tran(0.5);

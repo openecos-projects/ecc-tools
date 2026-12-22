@@ -29,12 +29,10 @@
 #include "LogTable.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
-#include "ReplayCapture.h"
 #include "data_manager/DataManager.hh"
 #include "design/Design.hh"
 #include "design/Clock.hh"
 #include "design/Net.hh"
-#include "idm.h"
 #include "io/Wrapper.hh"
 
 namespace icts {
@@ -99,15 +97,7 @@ auto Instantiation::run() -> InstantiationSummary
       summary.failure_reason = commit_status.message;
     }
   }
-  if (summary.success && ecc::replay::enabled()) {
-    auto* idb_design = dmInst->get_idb_design();
-    auto* idb_layout = dmInst->get_idb_layout();
-    if (idb_design && idb_layout) {
-      ecc::replay::database(*idb_design, *idb_layout, "clock_instantiation_committed", "run CTS");
-    } else {
-      ecc::replay::failure("CTS replay requires an iDB design and layout");
-    }
-  }
+  // The native adapter captures the committed design while it owns the transaction.
   EmitLogTable(Loc::current(), "CTS Instantiation Overview", {"Property", "Value"},
                {{"Design Ready", ToLogTableCell(summary.design_ready)},
                 {"Clocks", ToLogTableCell(summary.clock_count)},

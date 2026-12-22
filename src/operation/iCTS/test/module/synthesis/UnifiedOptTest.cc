@@ -35,12 +35,6 @@
 #include <vector>
 
 #include "FastSTA.hh"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayout.h"
-#include "IdbUnits.h"
 #include "config/Config.hh"
 #include "constraints/TimingConstraints.hh"
 #include "data_manager/DataManager.hh"
@@ -50,8 +44,8 @@
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
-#include "idm.h"
+#include "EccdbFixture.hh"
+#include "session/ChipSession.h"
 #include "io/Wrapper.hh"
 #include "json.hpp"
 #include "liberty/Lib.hh"
@@ -126,9 +120,10 @@ TEST(UnifiedOpt, MaterializedClockSlewUsesTheTighterClockAndPinLimits)
 {
   const auto library
       = (std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "data_manager/adapter/fast_sta/FastSTAContracts.lib").string();
-  dmInst->get_config().set_lib_paths({library});
-  ASSERT_TRUE(dmInst->readLib({library}));
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.loadLiberty({library}));
   Wrapper wrapper;
+  wrapper.init(db.source());
   auto* cell = wrapper.findLibertyCell("SEQ");
   ASSERT_NE(cell, nullptr);
   auto* loose = cell->get_cell_port_or_port_bus("CLK");
@@ -607,13 +602,7 @@ END NETS
 END DESIGN
 )def"));
     ASSERT_TRUE(WriteTextArtifact(_dir / "clock.sdc", "create_clock -name clock -period 1 [get_ports clk]\n"));
-    dmInst->reset();
-    ASSERT_TRUE(dmInst->readLef({(_dir / "tech.lef").string()}, true));
-    ASSERT_TRUE(dmInst->readLef({(_dir / "cells.lef").string()}, false));
-    ASSERT_TRUE(dmInst->readDef((_dir / "design.def").string()));
-    for (const auto* sink : {"sink", "heavy"}) {
-      dmInst->get_idb_design()->get_instance_list()->find_instance(sink)->set_as_flip_flop_flag();
-    }
+    ASSERT_TRUE(_db.load({_dir / "tech.lef", _dir / "cells.lef"}, _dir / "design.def"));
   }
 
   enum class Scenario
@@ -704,9 +693,9 @@ END DESIGN
     if (refine) {
       // Keep the two paths equally critical before final area recovery.
       for (const auto* name : {"M1", "M2"}) {
-        auto* layer = dynamic_cast<idb::IdbLayerRouting*>(dmInst->get_idb_layout()->get_layers()->find_layer(name));
-        ASSERT_NE(layer, nullptr);
-        layer->set_resistance(0.00001);
+        const auto layer = _db.technology().findLayer(name);
+        ASSERT_TRUE(layer);
+        _db.technology().routingLayerStorage().routingLayer(eccdb::TechRoutingLayerId{layer.entity()}).resistance = 0.00001;
       }
       // Both downsizes have the same delay and input capacitance as their
       // incumbents. The cheaper master's slew exceeds the materialized
@@ -725,9 +714,6 @@ END DESIGN
     }
     ASSERT_TRUE(WriteTextArtifact(_dir / "caps.lib", cap_lib));
     ASSERT_TRUE(WriteTextArtifact(_dir / "contracts.lib", contracts_lib));
-    dmInst->get_config().set_lib_paths({(_dir / "caps.lib").string(), (_dir / "contracts.lib").string()});
-    dmInst->get_config().set_sdc_path((_dir / "clock.sdc").string());
-    dmInst->get_config().set_routing_layer_1st("M1");
     if (independent_clocks) {
       std::ifstream def_file(_dir / "design.def");
       std::string def((std::istreambuf_iterator<char>(def_file)), {});
@@ -738,21 +724,16 @@ END DESIGN
       def.erase(def.find(" ( heavy CLK )"), std::string_view(" ( heavy CLK )").size());
       def.insert(def.find("END NETS"), "- other ( PIN clk_other ) ( heavy CLK ) + USE CLOCK ;\n");
       ASSERT_TRUE(WriteTextArtifact(_dir / "independent.def", def));
-      dmInst->reset();
-      ASSERT_TRUE(dmInst->readLef({(_dir / "tech.lef").string()}, true));
-      ASSERT_TRUE(dmInst->readLef({(_dir / "cells.lef").string()}, false));
-      ASSERT_TRUE(dmInst->readDef((_dir / "independent.def").string()));
-      dmInst->get_config().set_lib_paths({(_dir / "caps.lib").string(), (_dir / "contracts.lib").string()});
-      dmInst->get_config().set_sdc_path((_dir / "clock.sdc").string());
-      dmInst->get_config().set_routing_layer_1st("M1");
-      for (const auto* sink : {"sink", "heavy"}) {
-        dmInst->get_idb_design()->get_instance_list()->find_instance(sink)->set_as_flip_flop_flag();
-      }
+      ASSERT_TRUE(_db.load({_dir / "tech.lef", _dir / "cells.lef"}, _dir / "independent.def"));
       ASSERT_TRUE(WriteTextArtifact(_dir / "clock.sdc",
                                     "create_clock -name clock -period 1 [get_ports clk]\n"
                                     "create_clock -name other_clock -period 1 [get_ports clk_other]\n"));
     }
+    // Both SEQ and SEQ_HEAVY declare ff groups in the Liberty fixture.
+    // The native clock reader derives the sequential role from these cells.
+    ASSERT_TRUE(_db.loadLiberty({(_dir / "caps.lib").string(), (_dir / "contracts.lib").string()}));
     DataManager::initInst();
+    CTSDM.setDesignSource(_db.source((_dir / "clock.sdc").string(), "M1"));
     const auto status = CTSDM.input({.config_file = (_dir / "cts.json").string(), .work_dir = _dir.string()});
     ASSERT_TRUE(status.ok()) << status.message;
     if (tighten_materialized_slew) {
@@ -770,7 +751,6 @@ END DESIGN
   void TearDown() override
   {
     DataManager::destroyInst();
-    dmInst->reset();
   }
 
   auto prepare(std::unique_ptr<Design>& design, ClockLayout& layout, bool split_sinks = false, const char* initial_master = "GOODBUF") -> void
@@ -842,6 +822,7 @@ END DESIGN
   }
 
  private:
+  icts::test::EccdbFixture _db;
   std::filesystem::path _dir;
 };
 
@@ -1161,20 +1142,19 @@ TEST(UnifiedOpt, MaterializedMiddleArcSlewTriggersElectricalRepair)
       (test_dir / "UnifiedOptRepair.lib").string(),
       (test_dir.parent_path().parent_path() / "data_manager/adapter/fast_sta/FastSTAContracts.lib").string(),
   };
-  dmInst->get_config().set_lib_paths(libraries);
-  ASSERT_TRUE(dmInst->readLib(libraries));
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.loadLiberty(libraries));
   constexpr int dbu_per_um = 100;
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(dbu_per_um);
+  db.setDbUnit(dbu_per_um);
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(db.source());
   ClockOptContext facts{};
   facts.masters = {makeMaster("REPAIR_MULTI_ARC_BUF", 1.0, 0.03), makeMaster("REPAIR_STRONG_BUF", 2.0, 0.04)};
   facts.masters[1].geometry.width_dbu = 8;
   for (auto& master : facts.masters) {
-    auto* physical = layout.get_cell_master_list()->set_cell_master(master.liberty.cell_master);
-    physical->set_width(static_cast<uint32_t>(master.geometry.width_dbu));
-    physical->set_height(static_cast<uint32_t>(master.geometry.height_dbu));
+    ASSERT_TRUE(db.library().cellMasterStorage().createCellMaster(
+        {.name = master.liberty.cell_master, .type = eccdb::LibraryCellMasterType::kCore,
+         .width = static_cast<uint32_t>(master.geometry.width_dbu), .height = static_cast<uint32_t>(master.geometry.height_dbu)}));
     auto liberty = FastStaLiberty::extractCellArc(wrapper, master.liberty.cell_master, "A", "Y");
     if (!liberty) {
       FAIL() << "Missing Liberty arc for " << master.liberty.cell_master;
@@ -1300,21 +1280,19 @@ TEST(UnifiedOpt, MaterializedMixedPolarityMuxSlewTriggersElectricalRepair)
       (test_dir / "UnifiedOptRepair.lib").string(),
       (test_dir.parent_path().parent_path() / "data_manager/adapter/fast_sta/FastSTAContracts.lib").string(),
   };
-  dmInst->get_config().set_lib_paths(libraries);
-  ASSERT_TRUE(dmInst->readLib(libraries));
-
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.loadLiberty(libraries));
   constexpr int dbu_per_um = 100;
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(dbu_per_um);
+  db.setDbUnit(dbu_per_um);
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(db.source());
   ClockOptContext facts{};
   facts.masters = {makeMaster("GOODBUF", 1.0, 0.10), makeMaster("REPAIR_STRONG_BUF", 2.0, 0.04)};
   facts.masters[1].geometry.width_dbu = 8;
   for (const auto* name : {"GOODBUF", "REPAIR_STRONG_BUF", "REPAIR_MIXED_INV", "REPAIR_MIXED_MUX", "SEQ"}) {
-    auto* master = layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(std::string_view{name} == "REPAIR_STRONG_BUF" ? 8 : 4);
-    master->set_height(4);
+    ASSERT_TRUE(db.library().cellMasterStorage().createCellMaster(
+        {.name = name, .type = eccdb::LibraryCellMasterType::kCore,
+         .width = std::string_view{name} == "REPAIR_STRONG_BUF" ? 8U : 4U, .height = 4}));
   }
   for (auto& master : facts.masters) {
     const auto liberty = FastStaLiberty::extractCellArc(wrapper, master.liberty.cell_master, "A", "Y");
@@ -6793,17 +6771,12 @@ TEST(UnifiedOpt, DontTouchClockNetDisablesBranchEditNet)
 {
   const auto library
       = (std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "data_manager/adapter/fast_sta/FastSTAContracts.lib").string();
-  dmInst->get_config().set_lib_paths({library});
-  ASSERT_TRUE(dmInst->readLib({library}));
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(1000);
-  for (const auto* name : {"GOODBUF", "SLOWBUF", "BADBUF", "SEQ"}) {
-    auto* master = layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(1000U);
-    master->set_height(1000U);
-  }
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.loadLiberty({library}));
+  db.setDbUnit(1000);
+  db.addUnitCells({"GOODBUF", "SLOWBUF", "BADBUF", "SEQ"});
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(db.source());
 
   Pin source("clk", PinType::kIn, {0, 0}, nullptr, nullptr, true);
   Inst buf("b0", "SLOWBUF", InstType::kBuffer, {500, 0});

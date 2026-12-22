@@ -3,6 +3,7 @@ icts_add_test_executable(
   SOURCES
     ${ICTS_TEST}/data_manager/lifecycle/CTSAPILifecycleTest.cc
   LIBS
+    ecc_replay_capture
     icts_source_module_routing_route_geometry
     icts_source_module_synthesis_realization
 )

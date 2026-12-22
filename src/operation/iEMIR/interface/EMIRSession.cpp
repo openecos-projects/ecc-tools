@@ -13,7 +13,7 @@
 #include "Analysis.hpp"
 #include "Design.hpp"
 #include "GridBuilder.hpp"
-#include "IdbAdapter.hpp"
+#include "IRLinearSolver.hpp"
 #include "InstancePowerReader.hpp"
 #include "PowerSources.hpp"
 #include "Reports.hpp"
@@ -141,11 +141,11 @@ struct Session::Impl
   }
 };
 
-Session::Session(Config config)
+Session::Session(Config config, Design design)
 {
   validateConfig(config);
   auto windows = InstancePowerReader::readWindowIndex(config.power.string());
-  Design design = extractDesignFromIdb();
+  if (design.micron_dbu <= 0) throw std::invalid_argument("Invalid design DBU units");
   Technology technology = Technology::parseFile(config.technology_file);
   std::vector<PowerSource> sources = readPlocFiles(config.ploc_files, design.micron_dbu);
   validatePowerSources(sources, design);

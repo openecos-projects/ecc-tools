@@ -36,12 +36,15 @@
 #include <utility>
 #include <vector>
 
+#include "EccdbFixture.hh"
 #include "Logger.hh"
+#include "adapters/icts/CtsEccdbEndpointDetail.h"
+#include "database/Database.h"
+#include "service/geometry/PhysicalDesignService.h"
+#include "session/ChipSession.h"
 #include "data_manager/DataManager.hh"
 #include "data_manager/config/Config.hh"
 #include "data_manager/realtech/setup/RealTechDesignSetup.hh"
-#include "dm_config.h"
-#include "idm.h"
 #include "toolkit/io/TestArtifactIO.hh"
 
 namespace icts_test::data_manager::realtech::asset {
@@ -367,68 +370,83 @@ auto ValidateAssets(const RealTechAssets& assets, std::string& error) -> bool
   return false;
 }
 
-auto LoadRealTechAssets(const RealTechAssets& assets, std::string& error) -> bool
+struct RealInputs
 {
+  std::shared_ptr<icts::CtsDesignSource> source;
+  std::vector<LoadNet> nets;
+};
+
+RealInputs loaded;
+
+auto ReadLoadNets(const icts::test::EccdbFixture& db) -> std::vector<LoadNet>
+{
+  using namespace eccdb::adapter::icts::detail;
+  const eccdb::PhysicalDesignService physical(db.context());
+  const auto& store = db.design().netlistStorage();
+  std::vector<LoadNet> nets;
+  store.forEachRegularNet([&](auto net_id, const auto& net) {
+    LoadNet item{net.name, net.use == eccdb::DesignSignalUse::kClock, {}};
+    // Preserve the original driver precedence and IO-before-instance order.
+    std::size_t driver = 0;
+    int priority = 4;
+    const auto append = [&](int rank, LoadPin load) {
+      if (rank < priority) {
+        priority = rank;
+        driver = item.pins.size();
+      }
+      item.pins.emplace_back(std::move(load));
+    };
+    for (const auto port : store.blockTerms(net_id)) {
+      const auto& term = store.blockTerm(port);
+      const auto pt = averageBlockPinLocation(physical, port, {});
+      using Direction = eccdb::DesignBlockTermDirection;
+      append(term.direction == Direction::kInput ? 1 : term.direction == Direction::kInOut ? 2 : 3, {term.name, {}, {}, pt.x, pt.y, false});
+    }
+    for (const auto pin : store.resolvedInstanceTerms(net_id)) {
+      const auto& terminal = store.instanceTerm(pin);
+      const auto& instance = store.instance(terminal.instance);
+      const auto& term = physical.masterTerm(terminal.master_term);
+      const auto pt = averageInstancePinLocationLikeIdb(physical, pin, instance.origin);
+      using Direction = eccdb::LibraryMasterTermDirection;
+      append(term.direction == Direction::kOutput || term.direction == Direction::kOutputTriState ? 0 : 3,
+             {term.name, instance.name, physical.master(instance.master).name, pt.x, pt.y,
+              term.direction == Direction::kInput || term.direction == Direction::kInOut});
+    }
+    if (!item.pins.empty())
+      item.pins.erase(item.pins.begin() + driver);
+    nets.push_back(std::move(item));
+  });
+  return nets;
+}
+
+auto LoadRealTechAssets(const RealTechAssets& assets, std::string& error) -> bool
+try {
   if (assets.cts_config_path.empty() || !std::filesystem::exists(assets.cts_config_path)) {
     error = "cts config is missing: " + assets.cts_config_path.string();
     return false;
   }
-  CTSDM.getConfig().init(assets.cts_config_path.string());
-
-  const std::vector<std::string> tech_lef_paths = {assets.tech_lef_path.string()};
-  if (!dmInst->readLef(tech_lef_paths, true)) {
-    error = "readLef(tech) failed";
-    return false;
+  std::vector<std::filesystem::path> lefs{assets.tech_lef_path};
+  for (const auto& path : assets.lef_paths) {
+    if (path != assets.tech_lef_path)
+      lefs.push_back(path);
   }
-
-  std::vector<std::string> lef_paths;
-  lef_paths.reserve(assets.lef_paths.size());
-  for (const auto& lef_path : assets.lef_paths) {
-    lef_paths.push_back(lef_path.string());
-  }
-  if (!dmInst->readLef(lef_paths, false)) {
-    error = "readLef(cells) failed";
-    return false;
-  }
-
   if (!assets.verilog_path.empty() && std::filesystem::exists(assets.verilog_path)) {
     if (assets.top_module.empty()) {
       error = "cannot resolve top module from verilog: " + assets.verilog_path.string();
       return false;
     }
-    if (!dmInst->readVerilog(assets.verilog_path.string(), assets.top_module)) {
-      error = "readVerilog failed";
-      return false;
-    }
+    // Validate the optional netlist before opening the placed DEF. Each
+    // import owns its own design, so it cannot duplicate DEF connections.
+    static_cast<void>(eccdb::Database::open({.input = eccdb::LefVerilogInput{lefs, assets.verilog_path, assets.top_module}}));
   }
-
-  if (!dmInst->readDef(assets.def_path.string())) {
-    error = "readDef failed";
-    return false;
-  }
-
-  auto& dm_config = dmInst->get_config();
-  dm_config.set_tech_lef_path(assets.tech_lef_path.string());
-
-  std::vector<std::string> all_lef_paths;
-  all_lef_paths.reserve(assets.lef_paths.size() + 1);
-  all_lef_paths.push_back(assets.tech_lef_path.string());
-  for (const auto& lef_path : assets.lef_paths) {
-    if (lef_path != assets.tech_lef_path) {
-      all_lef_paths.push_back(lef_path.string());
-    }
-  }
-  dm_config.set_lef_paths(all_lef_paths);
-  dm_config.set_def_path(assets.def_path.string());
-
-  std::vector<std::string> lib_paths;
-  lib_paths.reserve(assets.lib_paths.size());
-  for (const auto& lib_path : assets.lib_paths) {
-    lib_paths.push_back(lib_path.string());
-  }
-  dm_config.set_lib_paths(lib_paths);
-  dm_config.set_sdc_path(assets.sdc_path.string());
-
+  icts::test::EccdbFixture db;
+  db.load(std::move(lefs), assets.def_path);
+  std::vector<std::string> libraries;
+  for (const auto& lib : assets.lib_paths)
+    libraries.push_back(lib.string());
+  db.loadLiberty(libraries);
+  auto source = db.source(assets.sdc_path.string(), std::nullopt);
+  auto nets = ReadLoadNets(db);
   const auto work_dir = icts_test::toolkit::io::ResolveClusteringOutputDir() / "real_tech_workspace";
   std::error_code error_code;
   std::filesystem::create_directories(work_dir, error_code);
@@ -436,27 +454,28 @@ auto LoadRealTechAssets(const RealTechAssets& assets, std::string& error) -> boo
     error = "cannot create work dir: " + work_dir.string();
     return false;
   }
-  CTSDM.getConfig().set_work_dir(work_dir.string());
-  dm_config.set_output_path((icts_test::toolkit::io::ResolveClusteringOutputDir() / "real_tech_output").string());
-
-  auto* idb_builder = dmInst->get_idb_builder();
-  if (idb_builder == nullptr) {
-    error = "idb builder is null after LEF/DEF load";
-    return false;
-  }
-
+  CTSDM.setDesignSource(source);
   const auto input_status = CTSDM.input(icts::DataManagerInput{
       .config_file = assets.cts_config_path.string(),
       .work_dir = work_dir.string(),
   });
   if (!input_status.ok()) {
+    CTSDM.setDesignSource(nullptr);
     error = "CTS data input failed: " + input_status.message;
     return false;
   }
+  loaded = {std::move(source), std::move(nets)};
   return true;
+} catch (const std::exception& exception) {
+  CTSDM.setDesignSource(nullptr);
+  error = exception.what();
+  return false;
 }
 
 }  // namespace
+
+auto LoadedNets() -> const std::vector<LoadNet>& { return loaded.nets; }
+auto LoadedSource() -> std::shared_ptr<icts::CtsDesignSource> { return loaded.source; }
 
 auto BuildRealTechSetupState() -> RealTechSetupState
 {

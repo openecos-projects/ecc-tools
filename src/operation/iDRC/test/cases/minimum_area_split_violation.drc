@@ -1,0 +1,10 @@
+# At pitch 20, only the last segment reaches the second cluster.
+# The full polygon covers 4200*20 = 84000 < 100000. Report its full extent once.
+case minimum_area_split_violation
+die 0 0 10000 10000
+routing M1 dir=H pitch=200 min_area=100000
+cut V1
+result n1 M1 0 0 1800 20
+result n1 M1 1800 0 4200 20
+expect minimum_area M1 0 0 4200 20 nets=n1 required=100000
+vary pitch=20

@@ -16,7 +16,6 @@
 
 #include "Logger.hpp"
 #include "SpefBinding.hpp"
-#include "idm.h"
 #include "network/Network.hpp"
 #include "parasitics/Parasitics.hpp"
 #include "spef/SpefParser.hh"
@@ -56,7 +55,7 @@ class SpefImport
  public:
   SpefImport(Parasitics& output, const Network& network) : _output(output), _network(network) {}
 
-  void read(const spef::Exchange& file)
+  void read(const spef::Exchange& file, const ReadParasitics::IgnoreConductor& ignore_conductor)
   {
     if (!_syntax.read(file))
       return;
@@ -68,7 +67,6 @@ class SpefImport
     // Matches borrow the expanded input only for the duration of this import.
     std::vector<SpefNetMatch> sections;
     sections.reserve(file.nets.size());
-    auto* design = dmInst->get_idb_design();
     std::size_t absent = 0;
     for (const auto& source : file.nets) {
       for (const auto& cap : source.caps) {
@@ -78,11 +76,8 @@ class SpefImport
         _coupling.try_emplace(_syntax.couplingName(cap.node1, cap.node1_origin));
         _coupling.try_emplace(_syntax.couplingName(cap.node2, cap.node2_origin));
       }
-      if (source.conns.empty() && design) {
-        auto* net = design->get_net_list()->find_net(source.name);
-        if (net && net->is_pinless_special_net())
-          continue;
-      }
+      if (source.conns.empty() && ignore_conductor && ignore_conductor(source.name))
+        continue;
       auto match = _syntax.findNet(_network, source);
       if (match.target)
         sections.push_back(match);
@@ -259,16 +254,15 @@ class SpefImport
 };
 }  // namespace
 
-void ReadParasitics::read()
+void ReadParasitics::read(const spef::SpefReader* reader, const std::string& path, const IgnoreConductor& ignore_conductor)
 {
   Parasitics candidate;
-  const auto* reader = dmInst->get_spef_reader();
   if (reader) {
     const auto* file = reader->getSpefFile();
     if (!file)
       throw std::runtime_error("Cannot import SPEF after a failed platform read");
-    candidate.set_spef_file_path(file->file_name);
-    SpefImport(candidate, _network).read(*file);
+    candidate.set_spef_file_path(path.empty() ? file->file_name : path);
+    SpefImport(candidate, _network).read(*file, ignore_conductor);
   }
   _parasitics = std::move(candidate);
 }

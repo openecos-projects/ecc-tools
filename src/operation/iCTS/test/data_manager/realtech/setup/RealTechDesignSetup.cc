@@ -33,9 +33,6 @@
 #include <utility>
 #include <vector>
 
-#include "IdbDesign.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
 #include "Logger.hh"
 #include "data_manager/DataManager.hh"
 #include "data_manager/design/Clock.hh"
@@ -43,7 +40,6 @@
 #include "data_manager/io/Wrapper.hh"
 #include "data_manager/realtech/asset/RealTechAssetLoader.hh"
 #include "data_manager/realtech/load/RealTechLoadFactory.hh"
-#include "idm.h"
 
 namespace icts_test::data_manager::realtech {
 namespace {
@@ -74,16 +70,6 @@ auto IsClockLikePinName(std::string_view name) -> bool
   return lowered_name == "ck" || lowered_name == "clk" || lowered_name == "clock" || lowered_name == "cp";
 }
 
-auto CountClockLikeLoadPins(idb::IdbNet* net) -> std::size_t
-{
-  if (net == nullptr) {
-    return 0U;
-  }
-
-  return static_cast<std::size_t>(
-      std::ranges::count_if(net->get_load_pins(), [](idb::IdbPin* pin) -> bool { return pin != nullptr && IsClockLikePinName(pin->get_pin_name()); }));
-}
-
 auto CalcCandidatePriority(const DefClockCandidate& candidate) -> unsigned
 {
   if (candidate.is_def_clock_net) {
@@ -101,26 +87,19 @@ auto CalcCandidatePriority(const DefClockCandidate& candidate) -> unsigned
 auto CollectDefClockCandidates(std::size_t min_required_load_count) -> std::vector<DefClockCandidate>
 {
   std::vector<DefClockCandidate> candidates;
-  auto* idb_design = dmInst->get_idb_design();
-  auto* net_list = idb_design != nullptr ? idb_design->get_net_list() : nullptr;
-  if (net_list == nullptr) {
-    return candidates;
-  }
-
-  for (auto* net : net_list->get_net_list()) {
-    if (net == nullptr) {
-      continue;
-    }
-    const auto load_count = net->get_load_pins().size();
+  for (const auto& net : asset::LoadedNets()) {
+    const auto load_count = net.pins.size();
     if (load_count < min_required_load_count) {
       continue;
     }
 
     candidates.push_back(DefClockCandidate{
-        .net_name = net->get_net_name(),
+        .net_name = net.name,
         .load_count = load_count,
-        .is_def_clock_net = net->is_clock(),
-        .clock_like_load_pin_count = CountClockLikeLoadPins(net),
+        .is_def_clock_net = net.clock,
+        .clock_like_load_pin_count = static_cast<std::size_t>(std::ranges::count_if(net.pins, [](const auto& pin) {
+          return IsClockLikePinName(pin.name);
+        })),
     });
   }
 
@@ -197,6 +176,7 @@ auto EnsureRealTechSetup() -> const RealTechSetupState&
 {
   static const RealTechSetupState setup_state = asset::BuildRealTechSetupState();
   if (setup_state.mode == RealTechMode::kRealTech && setup_state.setup_succeeded && !CTSDM.isInputReady()) {
+    CTSDM.setDesignSource(asset::LoadedSource());
     const auto input_status = CTSDM.input(icts::DataManagerInput{
         .config_file = setup_state.cts_config_path.string(),
         .work_dir = (setup_state.output_dir / "real_tech_workspace").string(),

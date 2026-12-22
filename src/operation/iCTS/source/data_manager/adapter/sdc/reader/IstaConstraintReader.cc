@@ -20,31 +20,21 @@
  */
 #include "IstaConstraintReader.hh"
 
-#include <any>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <map>
-#include <memory>
 #include <optional>
 #include <set>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "Database.hpp"
 #include "ElectricalLimits.hh"
-#include "Logger.hh"
-#include "Monitor.hh"
-#include "STAInterface.hpp"
 #include "TimingConstraints.hh"
 #include "common/AnalysisType.hpp"
 #include "common/TimingCaseValue.hpp"
 #include "common/TransType.hpp"
-#include "data_manager/DataManager.hpp"
-#include "dm_config.h"
-#include "idm.h"
 #include "network/Network.hpp"
 #include "network/Pin.hpp"
 #include "sdc/ElectricalLimits.hpp"
@@ -251,66 +241,7 @@ auto clockDeclaration(const ista::Database& database, const std::string& name, c
   return decl;
 }
 
-auto rejected(SdcConstraintStatusCode status, const std::string& detail) -> SdcClockData
-{
-  SdcClockData data;
-  data.status = status;
-  data.issues.push_back({status, "native_sta_import", detail});
-  data.diagnostics.push_back("native_sta_import:" + detail);
-  return data;
-}
-
-struct OwnedStaSession
-{
-  ista::STAInterface* sta = nullptr;
-  ~OwnedStaSession() { sta->destroySTA(); }
-};
-
 }  // namespace
-
-auto IstaConstraintReader::read(const std::string& work_dir, std::shared_ptr<const idm::RawLibertyGeneration> liberty) -> SdcClockData
-{
-  // Check ownership before even initializing the shared STA logger/database.
-  auto& sta = ista::STAInterface::getInst();
-  if (ista::DataManager::isInitialized() || sta.isInitialized()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "ista_session_in_use");
-  }
-  const auto& path = dmInst->get_config().get_sdc_path();
-  std::error_code error;
-  if (path.empty() || !std::filesystem::is_regular_file(path, error)) {
-    return rejected(SdcConstraintStatusCode::kFileError, "missing_sdc_file:" + path);
-  }
-  if (dmInst->get_idb_design() == nullptr || dmInst->get_idb_layout() == nullptr) {
-    return rejected(SdcConstraintStatusCode::kFileError, "loaded_idb_design_required");
-  }
-  const auto generation = liberty ? std::move(liberty) : dmInst->get_liberty_generation();
-  if (generation == nullptr || generation->get_libraries().empty()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "loaded_liberty_generation_required");
-  }
-  if (generation->get_paths() != dmInst->get_config().get_lib_paths()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "stale_liberty_generation");
-  }
-  const OwnedStaSession owned{&sta};
-  std::string diagnostic;
-  const std::map<std::string, std::any> config = {
-      {"-temp_directory_path", (std::filesystem::path(work_dir) / "native_sta_constraints").string()},
-      {"-thread_number", dmInst->get_config().get_thread_number()},
-      {"-output_timing_reports", int32_t{0}},
-      {"-output_timing_features", int32_t{0}},
-  };
-  Monitor monitor;
-  const bool loaded = sta.tryInitConstraints(config, diagnostic, true, generation);
-  if (ista::DataManager::isInitialized()) {
-    const auto& native = ista::DataManager::getInst();
-    const auto& command = native.firstSdcNetworkPromotionCommand();
-    CTSLOG.info(Loc::current(), "SDC port-view promoted to full network: ", command.empty() ? 0 : 1, ", first_command=", command.empty() ? "<none>" : command,
-                ", ensure_calls=", native.sdcNetworkRequests(), ", wall_s=", monitor.getElapsedSeconds());
-  }
-  if (!loaded) {
-    return rejected(SdcConstraintStatusCode::kUnsupported, diagnostic);
-  }
-  return snapshot(ista::DataManager::getInst().getDatabase());
-}
 
 auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
 {

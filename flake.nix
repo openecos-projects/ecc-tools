@@ -8,6 +8,8 @@
       python3Packages,
       stdenv,
       zlib,
+      zstd,
+      xxHash,
       tcl,
       boost191,
       eigen,
@@ -33,6 +35,7 @@
         root = ./.;
         fileset = unions [
           ./src
+          ./ecc_tools_bin
           ./CMakeLists.txt
           ./pyproject.toml
           ./uv.lock
@@ -41,15 +44,19 @@
 
       build-system = [
         python3Packages.scikit-build-core
+        python3Packages.numpy
       ];
 
       dependencies = with python3Packages; [
         matplotlib
+        numpy
       ];
 
       buildInputs = [
         stdenv.cc.cc.lib
         zlib
+        zstd
+        xxHash
         tcl
         boost191
         eigen

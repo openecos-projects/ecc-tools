@@ -34,15 +34,11 @@
 #include <utility>
 #include <vector>
 
-#include "IdbDesign.h"
-#include "IdbGeometry.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
+#include "data_manager/realtech/asset/RealTechAssetLoader.hh"
 #include "data_manager/design/Inst.hh"
 #include "data_manager/design/Pin.hh"
 #include "data_manager/design/fixture/data/TestDataGenerator.hh"
 #include "geometry/Point.hh"
-#include "idm.h"
 
 namespace icts_test::data_manager::realtech::load {
 namespace {
@@ -52,32 +48,24 @@ constexpr int kSyntheticLoadCanvasHeight = 140000;
 
 auto PickBestNetName(std::string& net_name, bool& is_clock_net) -> bool
 {
-  auto* idb_design = dmInst->get_idb_design();
-  if (idb_design == nullptr || idb_design->get_net_list() == nullptr) {
-    return false;
-  }
-
-  const auto& nets = idb_design->get_net_list()->get_net_list();
+  const auto& nets = asset::LoadedNets();
   std::size_t best_clock_loads = 0;
   std::size_t best_any_loads = 0;
   std::string best_clock_name;
   std::string best_any_name;
 
-  for (auto* net : nets) {
-    if (net == nullptr) {
-      continue;
-    }
-    const auto load_count = net->get_load_pins().size();
+  for (const auto& net : nets) {
+    const auto load_count = net.pins.size();
     if (load_count < 2) {
       continue;
     }
-    if (net->is_clock() && load_count > best_clock_loads) {
+    if (net.clock && load_count > best_clock_loads) {
       best_clock_loads = load_count;
-      best_clock_name = net->get_net_name();
+      best_clock_name = net.name;
     }
     if (load_count > best_any_loads) {
       best_any_loads = load_count;
-      best_any_name = net->get_net_name();
+      best_any_name = net.name;
     }
   }
 
@@ -103,30 +91,17 @@ auto MakeRealDesignLoads(std::size_t target_count, std::string& source_label, un
     return result;
   }
 
-  auto* idb_design = dmInst->get_idb_design();
-  auto* net_list = idb_design != nullptr ? idb_design->get_net_list() : nullptr;
-  if (idb_design == nullptr || net_list == nullptr) {
-    return result;
-  }
-
   std::string selected_net_name;
   bool is_clock_net = false;
   if (!PickBestNetName(selected_net_name, is_clock_net)) {
     return result;
   }
 
-  auto* selected_net = net_list->find_net(selected_net_name);
-  if (selected_net == nullptr) {
+  const auto& nets = asset::LoadedNets();
+  const auto selected_net = std::ranges::find(nets, selected_net_name, &asset::LoadNet::name);
+  if (selected_net == nets.end())
     return result;
-  }
-
-  std::vector<idb::IdbPin*> valid_candidate_pins;
-  for (auto* idb_pin : selected_net->get_load_pins()) {
-    if (idb_pin == nullptr || idb_pin->get_average_coordinate() == nullptr) {
-      continue;
-    }
-    valid_candidate_pins.push_back(idb_pin);
-  }
+  const auto& valid_candidate_pins = selected_net->pins;
   if (valid_candidate_pins.size() < 2) {
     return result;
   }
@@ -150,21 +125,16 @@ auto MakeRealDesignLoads(std::size_t target_count, std::string& source_label, un
   int max_y = std::numeric_limits<int>::min();
 
   for (std::size_t index = 0; index < sample_index.size(); ++index) {
-    auto* idb_pin = valid_candidate_pins.at(sample_index.at(index));
-    auto* coord = idb_pin->get_average_coordinate();
-    if (coord == nullptr) {
-      return {};
-    }
-
-    const int x_coord = coord->get_x();
-    const int y_coord = coord->get_y();
+    const auto& load = valid_candidate_pins.at(sample_index.at(index));
+    const int x_coord = load.x;
+    const int y_coord = load.y;
     min_x = std::min(min_x, x_coord);
     min_y = std::min(min_y, y_coord);
     max_x = std::max(max_x, x_coord);
     max_y = std::max(max_y, y_coord);
 
     std::ostringstream pin_name;
-    pin_name << selected_net_name << "_" << idb_pin->get_pin_name() << "_" << index;
+    pin_name << selected_net_name << "_" << load.name << "_" << index;
     auto pin = std::make_unique<icts::Pin>(pin_name.str(), icts::PinType::kClock, icts::Point<int>(x_coord, y_coord));
     result.loads.push_back(pin.get());
     result.storage.push_back(std::move(pin));

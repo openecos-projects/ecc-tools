@@ -1411,11 +1411,16 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
   ScratchArray<int, 64> s2_scratch(degree);
   s2 = s2_scratch.data();
 
+  // A diagonal split can remove just one pin per recursive call on ordered
+  // coordinates. Prefer the bounded, scored split below for large skewed nets.
+  const auto balanced = [d](int left, int right) {
+    return d <= 128 || std::max(left, right) <= d - d / 8;
+  };
   if (s[0] < s[d - 1]) {
     ms = std::max(s[0], s[1]);
     for (i = 2; i <= ms; i++)
       ms = std::max(ms, s[i]);
-    if (ms <= d - 3) {
+    if (ms <= d - 3 && balanced(ms + 2, d - ms)) {
       for (i = 0; i <= ms; i++) {
         x1[i] = xs[i];
         y1[i] = ys[i];
@@ -1441,7 +1446,7 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
     ms = std::min(s[0], s[1]);
     for (i = 2; i <= d - 1 - ms; i++)
       ms = std::min(ms, s[i]);
-    if (ms >= 2) {
+    if (ms >= 2 && balanced(d + 1 - ms, ms + 1)) {
       x1[0] = xs[ms];
       y1[0] = ys[0];
       s1[0] = s[0] - ms + 1;

@@ -73,7 +73,7 @@ PowerDatasetWriter::PowerDatasetWriter(const std::filesystem::path& directory)
     const auto name = i == 0 ? std::string("power") : "power_" + std::to_string(i);
     _destination = root / (name + ".tsv");
     _staging = root / ("." + name + ".tmp");
-    if (!std::filesystem::exists(_destination) && std::filesystem::create_directory(_staging))
+    if (!std::filesystem::exists(std::filesystem::symlink_status(_destination)) && std::filesystem::create_directory(_staging))
       break;
   }
 }

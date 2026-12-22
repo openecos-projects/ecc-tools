@@ -949,6 +949,7 @@ void DetailedRouter::updateRouteViolation(DRModel& dr_model, const std::vector<D
 
 void DetailedRouter::freeDRBoxMap(DRModel& dr_model)
 {
+  rememberReplayRegions(dr_model);
   dr_model.get_dr_box_map().free();
   std::vector<std::vector<DRBoxId>>().swap(dr_model.get_dr_box_id_list_list());
 }

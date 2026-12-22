@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "json.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -125,6 +126,8 @@ class DetailedRouter
   // function
   DRModel initDRModel(bool resume);
   bool routeDRModel(DRModel& dr_model, const DRCheckpointOptions& checkpoints);
+  nlohmann::json _replay_regions;
+  void rememberReplayRegions(DRModel& model);
   void captureReplay(DRModel& model, std::string_view phase);
   bool touchesMiddleRepairScope(DRModel& model, const PlanarRect& rect, const std::set<DRBoxId, CmpDRBoxId>* scope);
   void setDRIterParam(DRModel& dr_model, int32_t iter, DRIterParam& dr_iter_param);

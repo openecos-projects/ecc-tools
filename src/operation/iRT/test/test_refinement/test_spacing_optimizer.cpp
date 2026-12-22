@@ -33,7 +33,8 @@
 
 #include "DataManager.hpp"
 #include "RTInterface.hpp"
-#include "idm.h"
+#include "../RoutingTestSupport.hpp"
+#include "database/Database.h"
 #include "../../../../database/interaction/RT_DRC/RuleRegionFilter.hpp"
 
 namespace {
@@ -414,24 +415,7 @@ void testDeterminism()
   }
 }
 
-class FixtureDirectory
-{
- public:
-  FixtureDirectory()
-  {
-    auto pattern = (fs::temp_directory_path() / "irt-wave-d-XXXXXX").string();
-    require(mkdtemp(pattern.data()) != nullptr, "Cannot create a fixture directory");
-    path = pattern;
-  }
-
-  ~FixtureDirectory()
-  {
-    std::error_code error;
-    fs::remove_all(path, error);
-  }
-
-  fs::path path;
-};
+using irt::test::FixtureDirectory;
 
 void testStageCheckpoints()
 {
@@ -738,24 +722,19 @@ void testStageResume()
     env.set("ECC_RT_CHECKPOINT_DIR", (work / "checkpoints").string());
     env.set("ECC_RT_RESUME_FROM", resume);
     env.set("ECC_RT_STOP_AFTER", stop);
-    require(dmInst->readLef({lef.string()}, true) && dmInst->readDef(def.string()), "Cannot load the routing fixture");
+    auto database = eccdb::Database::open({.input = eccdb::LefDefInput{{lef}, def}});
+    const irt::test::ScopedRoutingSource source(database.context());
     RTI.initRT({{"-temp_directory_path", work.string()}, {"-thread_number", 2}});
-    try {
-      require(RTI.runRT(), "The routing fixture stopped early");
-    } catch (...) {
-      RTI.destroyRT();
-      throw;
-    }
+    require(RTI.runRT(), "The routing fixture stopped early");
     auto& db = RTDM.getDatabase();
     require(db.get_access_point_rtree().size() == 4, "Resume did not restore the access point index");
     auto routes = db.get_net_detailed_result_map();
     auto patches = db.get_net_detailed_patch_map();
     auto violations = RTDM.getViolationList(db.get_die());
     if (stop.empty()) {
-      RTI.output();
-      require(dmInst->saveDef((work / "final.def").string()), "Cannot write the final routing result");
+      RTI.destroyRT();
+      database.writeDef(work / "final.def");
     }
-    RTI.destroyRT();
     return std::tuple{std::move(routes), std::move(patches), std::move(violations)};
   };
 

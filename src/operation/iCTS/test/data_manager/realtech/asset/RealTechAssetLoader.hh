@@ -23,12 +23,38 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "data_manager/realtech/setup/RealTechDesignSetup.hh"
 
+namespace icts {
+class CtsDesignSource;
+}
+
 namespace icts_test::data_manager::realtech::asset {
 
+struct LoadPin
+{
+  std::string name;
+  std::string instance;
+  std::string master;
+  int x;
+  int y;
+  bool input;
+};
+
+struct LoadNet
+{
+  std::string name;
+  bool clock;
+  std::vector<LoadPin> pins;
+};
+
+auto LoadedNets() -> const std::vector<LoadNet>&;
+auto LoadedSource() -> std::shared_ptr<icts::CtsDesignSource>;
 auto BuildRealTechSetupState() -> RealTechSetupState;
 auto TryFindRepresentativeRealPinCapProbe() -> std::optional<RealPinCapProbe>;
 

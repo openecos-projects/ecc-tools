@@ -15,14 +15,6 @@ namespace ista {
 bool SpefNameSyntax::read(const spef::Exchange& file)
 {
   literal_prefixes = file.literal_prefixes;
-  // A producer can declare both a scalar and a bus bit. Only index the
-  // declarations if a direct name might otherwise collapse such a pair.
-  declared_nets.clear();
-  if (std::any_of(file.nets.begin(), file.nets.end(),
-                  [](const auto& net) { return !net.origin.mapped_prefix_length && net.name.find(R"(\[)") != std::string::npos; })) {
-    for (const auto& net : file.nets)
-      declared_nets.insert(net.name);
-  }
   for (const auto& entry : file.header) {
     if (entry.key != "*DIVIDER" && entry.key != "*DELIMITER" && entry.key != "*BUS_DELIMITER")
       continue;
@@ -74,7 +66,7 @@ struct Name
   std::vector<size_t> hierarchy_boundaries;
   bool has_pin = false;
   bool numbered = false;
-  bool direct_bracket = false;
+  bool quoted_bracket = false;
 
   bool isWireOf(std::string_view net) const { return numbered && std::string_view(exact).substr(0, exact.rfind(':')) == net; }
 };
@@ -113,11 +105,11 @@ Name translate(const SpefNameSyntax& syntax, std::string_view source, spef::Name
     char ch = source[i];
     if (ch == '\\' && i + 1 < source.size()) {
       ch = source[++i];
+      if (ch == '[')
+        result.quoted_bracket = true;
       if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') {
         result.exact += '\\';
         result.decoded += '\\';
-      } else if (prefix.empty() && ch == '[') {
-        result.direct_bracket = true;
       } else if (i < prefix.size() && prefix.size() - i <= quoted && (ch == '[' || ch == ']')) {
         result.exact += '\\';
         // Restoring the literal form is a single alternative for the whole
@@ -202,9 +194,26 @@ SpefNetMatch SpefNameSyntax::findNet(const Network& network, const spef::Net& so
   const auto name = translate(*this, source.name, source.origin, true);
   if (name.exact.empty())
     return {nullptr, &source, Rank::kFallback};
-  if (name.direct_bracket && declared_nets.contains(name.exact) && network.nets().contains(name.exact) && network.nets().contains(source.name))
-    return lookup(source.name, Rank::kExact);
-  auto result = match(name, name.direct_bracket ? Rank::kFallback : Rank::kExact);
+  // A quoted index can belong to a literal scalar anywhere in a path.
+  // Check the physical spelling before decoding brackets or resolving aliases.
+  // NAME_MAP expansion has already retained all structural escapes.
+  const bool mapped = source.origin.mapped_prefix_length != 0;
+  if (name.quoted_bracket) {
+    if ((mapped || divider == '/') && network.nets().contains(source.name))
+      return lookup(source.name, Rank::kExact);
+    if (divider != '/') {
+      auto physical = source.name;
+      for (size_t i = 0; i < physical.size(); ++i) {
+        if (physical[i] == '\\')
+          ++i;
+        else if (physical[i] == divider)
+          physical[i] = '/';
+      }
+      if (network.nets().contains(physical))
+        return lookup(physical, Rank::kExact);
+    }
+  }
+  auto result = match(name, name.quoted_bracket && !mapped ? Rank::kFallback : Rank::kExact);
   if (!result.target && source.origin.literal_prefix_id)
     return match(literalName(*this, source.name, source.origin, true), Rank::kFallback);
   return result;
