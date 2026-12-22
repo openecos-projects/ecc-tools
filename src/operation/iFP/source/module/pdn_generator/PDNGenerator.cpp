@@ -126,6 +126,7 @@ void PDNGenerator::buildPGNet(PGModel& pg_model)
     std::map<std::string, int32_t>::iterator pg_net_iter = database.get_pg_net_name_to_idx_map().find(pg_connect.get_net_name());
     if (pg_net_iter == database.get_pg_net_name_to_idx_map().end()) {
       PGNet pg_net;
+      pg_net.set_generated(true);
       pg_net.set_name(pg_connect.get_net_name());
       pg_net.set_type(pg_connect.get_net_type());
       int32_t pg_net_idx = static_cast<int32_t>(database.get_pg_net_list().size());

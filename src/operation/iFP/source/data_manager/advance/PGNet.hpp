@@ -32,14 +32,17 @@ class PGNet
   PGNetType get_type() const { return _type; }
   std::map<std::string, IOPinDirection>& get_io_pin_name_to_direction_map() { return _io_pin_name_to_direction_map; }
   std::vector<std::string>& get_instance_pin_name_list() { return _instance_pin_name_list; }
-  const std::vector<std::pair<std::string, std::string>>& get_instance_pins() const { return _instance_pins; }
+  std::vector<std::pair<std::string, std::string>>& get_instance_pins() { return _instance_pins; }
 
   // const getter
+  bool get_generated() const { return _generated; }
+  const std::vector<std::pair<std::string, std::string>>& get_instance_pins() const { return _instance_pins; }
   const std::string& get_name() const { return _name; }
   const std::map<std::string, IOPinDirection>& get_io_pin_name_to_direction_map() const { return _io_pin_name_to_direction_map; }
   const std::vector<std::string>& get_instance_pin_name_list() const { return _instance_pin_name_list; }
 
   // setter
+  void set_generated(bool generated) { _generated = generated; }
   void set_name(std::string name) { _name = name; }
   void set_type(PGNetType type) { _type = type; }
   void set_io_pin_name_to_direction_map(const std::map<std::string, IOPinDirection>& io_pin_name_to_direction_map)
@@ -61,6 +64,7 @@ class PGNet
  private:
   std::string _name;
   PGNetType _type = PGNetType::kNone;
+  bool _generated = false;
   std::map<std::string, IOPinDirection> _io_pin_name_to_direction_map;
   std::vector<std::string> _instance_pin_name_list;
   std::vector<std::pair<std::string, std::string>> _instance_pins;
