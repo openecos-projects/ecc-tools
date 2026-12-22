@@ -20,16 +20,16 @@
 namespace eccdb::adapters {
 
 inline auto loadLibertyLibrariesParallel(const std::vector<std::string>& paths, std::size_t max_workers = 4)
-    -> std::vector<std::unique_ptr<idb::LibLibrary>>
+    -> std::vector<std::unique_ptr<eccdb::LibLibrary>>
 {
-  std::vector<std::unique_ptr<idb::LibLibrary>> libraries(paths.size());
+  std::vector<std::unique_ptr<eccdb::LibLibrary>> libraries(paths.size());
   const auto load = [&](std::size_t index) {
     const auto& path = paths[index];
     if (path.empty()) {
       throw std::invalid_argument("liberty_files contains an empty path");
     }
     // Each worker owns its reader and linked library, as in the legacy loader.
-    idb::LibertyReader reader(path.c_str());
+    eccdb::LibertyReader reader(path.c_str());
     if (!reader.readLib() || !reader.linkLib()) {
       throw std::runtime_error("failed to parse or link Liberty file: " + path);
     }
@@ -50,9 +50,9 @@ inline auto loadLibertyLibrariesParallel(const std::vector<std::string>& paths, 
   const auto started = std::chrono::steady_clock::now();
   struct SilentOutputScope
   {
-    bool previous = idb::Lib::isSilentOutput();
-    SilentOutputScope() { idb::Lib::setSilentOutput(true); }
-    ~SilentOutputScope() { idb::Lib::setSilentOutput(previous); }
+    bool previous = eccdb::Lib::isSilentOutput();
+    SilentOutputScope() { eccdb::Lib::setSilentOutput(true); }
+    ~SilentOutputScope() { eccdb::Lib::setSilentOutput(previous); }
   };
   // The legacy loader also suppresses worker logging because the shared
   // Liberty logger buffers messages when no log file is open.

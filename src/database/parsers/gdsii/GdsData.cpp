@@ -16,7 +16,7 @@
 // ***************************************************************************************
 #include "GdsData.hpp"
 
-namespace idb {
+namespace eccdb {
 
 GdsData::GdsData() : _header(), _ts(), _name(), _ref_libs(), _fonts(), _attrtable(), _generations(3), _format(), _unit()
 {
@@ -38,4 +38,4 @@ void GdsData::clear_struct_list()
   _struct_list.clear();
 }
 
-}  // namespace idb
+}  // namespace eccdb

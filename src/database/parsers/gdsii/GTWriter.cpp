@@ -19,7 +19,7 @@
 
 #include <fstream>
 
-namespace idb {
+namespace eccdb {
 
 GdsiiTextWriter::GdsiiTextWriter()
 {
@@ -563,4 +563,4 @@ void GdsiiTextWriter::write_layer(GdsLayer layer) const
   (*_stream) << "LAYER " << layer << std::endl;
 }
 
-}  // namespace idb
+}  // namespace eccdb

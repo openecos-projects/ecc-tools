@@ -64,7 +64,7 @@ auto traceNativeClocks(const PhysicalDesignService& physical, const ::icts::SdcC
 
   // Resolve library cells before parallel ownership scans. A backend lookup
   // may lazily fill a cache and need not support concurrent calls.
-  std::unordered_map<std::string, idb::LibCell*> cells;
+  std::unordered_map<std::string, eccdb::LibCell*> cells;
   nets.forEachInstance([&](DesignInstanceId, const DesignInstance& instance, auto terms) {
     const auto& master = physical.master(instance.master);
     auto [it, inserted] = cells.try_emplace(master.name, nullptr);

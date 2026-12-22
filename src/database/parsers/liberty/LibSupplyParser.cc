@@ -5,7 +5,7 @@
 #include "Lib.hh"
 #include "LibParserCpp.hh"
 
-namespace idb {
+namespace eccdb {
 namespace {
 
 void setSupplyAttribute(LibSupplyPin& pin, const std::string& name, const std::string& value)
@@ -63,4 +63,4 @@ unsigned LibertyReader::visitSupplyPin(liberty_ast::LibGroup* group)
   return 1;
 }
 
-}  // namespace idb
+}  // namespace eccdb

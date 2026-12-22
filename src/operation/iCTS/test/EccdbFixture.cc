@@ -12,8 +12,8 @@ namespace icts::test {
 
 struct EccdbFixture::LibertyInputs
 {
-  std::vector<std::unique_ptr<idb::LibLibrary>> owned;
-  std::vector<idb::LibLibrary*> raw;
+  std::vector<std::unique_ptr<eccdb::LibLibrary>> owned;
+  std::vector<eccdb::LibLibrary*> raw;
 };
 
 EccdbFixture::EccdbFixture() : _session(std::make_shared<eccdb::ChipSession>()), _liberty(std::make_shared<LibertyInputs>())
@@ -60,12 +60,12 @@ auto EccdbFixture::loadLiberty(const std::vector<std::string>& files) -> bool
   return true;
 }
 
-auto EccdbFixture::libraries() const -> const std::vector<idb::LibLibrary*>&
+auto EccdbFixture::libraries() const -> const std::vector<eccdb::LibLibrary*>&
 {
   return _liberty->raw;
 }
 
-auto EccdbFixture::findCell(const std::string& name) const -> idb::LibCell*
+auto EccdbFixture::findCell(const std::string& name) const -> eccdb::LibCell*
 {
   for (auto* library : libraries()) {
     if (auto* cell = library->findCell(name.c_str())) {

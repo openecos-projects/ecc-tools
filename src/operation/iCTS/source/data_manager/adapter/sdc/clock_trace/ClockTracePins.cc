@@ -108,12 +108,12 @@ auto IsOutputLike(const TracePin* pin) -> bool
   return pin && (pin->direction == TraceDirection::kOutput || pin->direction == TraceDirection::kInOut);
 }
 
-auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceInstance* inst) -> idb::LibCell*
+auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceInstance* inst) -> eccdb::LibCell*
 {
   return inst && liberty_cell_lookup ? liberty_cell_lookup(inst->master) : nullptr;
 }
 
-auto FindLibPort(idb::LibCell* lib_cell, const TracePin* pin) -> idb::LibPort*
+auto FindLibPort(eccdb::LibCell* lib_cell, const TracePin* pin) -> eccdb::LibPort*
 {
   if (lib_cell == nullptr || pin == nullptr) {
     return nullptr;
@@ -125,7 +125,7 @@ auto FindLibPort(idb::LibCell* lib_cell, const TracePin* pin) -> idb::LibPort*
   return lib_cell->get_cell_port_or_port_bus(port_name.c_str());
 }
 
-auto IsSequentialCell(const TraceInstance* inst, idb::LibCell* lib_cell) -> bool
+auto IsSequentialCell(const TraceInstance* inst, eccdb::LibCell* lib_cell) -> bool
 {
   if (lib_cell != nullptr && lib_cell->isSequentialCell()) {
     return !lib_cell->isICG();
@@ -133,7 +133,7 @@ auto IsSequentialCell(const TraceInstance* inst, idb::LibCell* lib_cell) -> bool
   return inst != nullptr && inst->sequential && (lib_cell == nullptr || !lib_cell->isICG());
 }
 
-auto IsClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool
+auto IsClockSinkPin(const TracePin* pin, eccdb::LibCell* lib_cell) -> bool
 {
   if (pin == nullptr || pin->isPort() || !IsInputLike(pin)) {
     return false;
@@ -144,7 +144,7 @@ auto IsClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool
   return IsSequentialCell(pin->instance, lib_cell) && (pin->clock || (port && port->isClock()));
 }
 
-auto IsMacroClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool
+auto IsMacroClockSinkPin(const TracePin* pin, eccdb::LibCell* lib_cell) -> bool
 {
   if (pin == nullptr || pin->isPort() || !IsInputLike(pin)) {
     return false;
@@ -244,7 +244,7 @@ auto DominanceForRecord(const ClockTraceRecord& record, const std::string& clock
   return "undetermined";
 }
 
-auto ResolveInstPinByLibPort(const TraceInstance* inst, idb::LibPort* lib_port) -> const TracePin*
+auto ResolveInstPinByLibPort(const TraceInstance* inst, eccdb::LibPort* lib_port) -> const TracePin*
 {
   if (inst == nullptr || lib_port == nullptr) {
     return nullptr;

@@ -441,7 +441,7 @@ library(test) {
 
   auto& interface = ista::STAInterface::getInst();
   {
-    idb::LibertyReader liberty(lib_path.c_str());
+    eccdb::LibertyReader liberty(lib_path.c_str());
     ASSERT_TRUE(liberty.readLib());
     ASSERT_TRUE(liberty.linkLib());
     const auto owned_lib = liberty.takeLib();

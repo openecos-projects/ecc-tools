@@ -41,7 +41,7 @@
 #include "Type.hh"
 #include "utility/logger/Logger.hpp"
 
-namespace idb {
+namespace eccdb {
 
 class LibType;
 class LibCell;
@@ -1288,7 +1288,7 @@ class LibCell : public LibObject
  *
  */
 #define FOREACH_CELL_PORT(cell, port)                                                              \
-  for (std::vector<std::unique_ptr<idb::LibPort>>::iterator iter = cell->get_cell_ports().begin(); \
+  for (std::vector<std::unique_ptr<eccdb::LibPort>>::iterator iter = cell->get_cell_ports().begin(); \
        (iter != cell->get_cell_ports().end()) ? port = (iter++->get()), true : false;)
 
 /**
@@ -1328,7 +1328,7 @@ class LibCell : public LibObject
  * }
  */
 #define FOREACH_POWER_ARC_SET(cell, power_arc_set)                                                             \
-  for (std::vector<std::unique_ptr<idb::LibPowerArcSet>>::iterator iter = cell->get_cell_power_arcs().begin(); \
+  for (std::vector<std::unique_ptr<eccdb::LibPowerArcSet>>::iterator iter = cell->get_cell_power_arcs().begin(); \
        iter != cell->get_cell_power_arcs().end() ? power_arc_set = iter++->get(), true : false;)
 
 /**
@@ -1999,4 +1999,4 @@ class Lib
   FORBIDDEN_COPY(Lib);
 };
 
-}  // namespace idb
+}  // namespace eccdb

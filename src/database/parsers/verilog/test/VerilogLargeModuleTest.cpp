@@ -5,7 +5,7 @@
 
 #include "VerilogFrontend.hh"
 #include "VerilogSyntax.hh"
-using namespace idb::verilog;
+using namespace eccdb::verilog;
 namespace {
 void require(bool value, const std::string& message)
 {

@@ -103,22 +103,22 @@ auto canonicalPinName(const CtsTimingPin* pin) -> std::string
   return pin ? std::string(pin->name) : std::string{};
 }
 
-auto isCombinationalArc(idb::LibArc* arc) -> bool
+auto isCombinationalArc(eccdb::LibArc* arc) -> bool
 {
   if (arc == nullptr || arc->isDisableArc() != 0U || arc->isDelayArc() == 0U) {
     return false;
   }
   const auto timing_type = arc->get_timing_type();
-  return timing_type == idb::LibArc::TimingType::kDefault || timing_type == idb::LibArc::TimingType::kComb || timing_type == idb::LibArc::TimingType::kCombRise
-         || timing_type == idb::LibArc::TimingType::kCombFall;
+  return timing_type == eccdb::LibArc::TimingType::kDefault || timing_type == eccdb::LibArc::TimingType::kComb || timing_type == eccdb::LibArc::TimingType::kCombRise
+         || timing_type == eccdb::LibArc::TimingType::kCombFall;
 }
 
-auto firstEnabledArc(idb::LibArcSet* arc_set) -> idb::LibArc*
+auto firstEnabledArc(eccdb::LibArcSet* arc_set) -> eccdb::LibArc*
 {
   if (arc_set == nullptr) {
     return nullptr;
   }
-  idb::LibArc* first = nullptr;
+  eccdb::LibArc* first = nullptr;
   for (const auto& arc_holder : arc_set->get_arcs()) {
     auto* arc = arc_holder.get();
     if (arc == nullptr || arc->isDisableArc() != 0U) {
@@ -134,7 +134,7 @@ auto firstEnabledArc(idb::LibArcSet* arc_set) -> idb::LibArc*
   return first;
 }
 
-auto toWrapperTransition(idb::LibArc* arc) -> WrapperTimingTransition
+auto toWrapperTransition(eccdb::LibArc* arc) -> WrapperTimingTransition
 {
   return arc != nullptr && (arc->isFallingTriggerArc() != 0U || arc->isFallingEdgeCheck() != 0U) ? WrapperTimingTransition::kFall
                                                                                                  : WrapperTimingTransition::kRise;
@@ -153,7 +153,7 @@ auto noteUnsupportedArc(WrapperTimingGraph& graph, const std::string& inst_name,
                                           + (source_live ? " live" : " dead") + ", snk=" + sink_name + (sink_live ? " live" : " dead") + "]");
 }
 
-auto readTimingNode(const CtsTimingPin* pin, idb::LibCell* lib_cell, std::string_view pin_name, WrapperTimingNode& node, WrapperTimingGraphStatus& status,
+auto readTimingNode(const CtsTimingPin* pin, eccdb::LibCell* lib_cell, std::string_view pin_name, WrapperTimingNode& node, WrapperTimingGraphStatus& status,
                     std::string& diagnostic, bool borrow_pin) -> bool
 {
   node.pin_name = pin_name;
@@ -196,8 +196,8 @@ auto readTimingNode(const CtsTimingPin* pin, idb::LibCell* lib_cell, std::string
     node.inout = lib_port->isInout() != 0U;
     if (node.input) {
       auto* owner_lib = lib_cell->get_owner_lib();
-      for (const auto& [analysis_index, analysis] : {std::pair{0U, idb::AnalysisMode::kMin}, std::pair{1U, idb::AnalysisMode::kMax}}) {
-        for (const auto& [transition_index, transition] : {std::pair{0U, idb::TransType::kRise}, std::pair{1U, idb::TransType::kFall}}) {
+      for (const auto& [analysis_index, analysis] : {std::pair{0U, eccdb::AnalysisMode::kMin}, std::pair{1U, eccdb::AnalysisMode::kMax}}) {
+        for (const auto& [transition_index, transition] : {std::pair{0U, eccdb::TransType::kRise}, std::pair{1U, eccdb::TransType::kFall}}) {
           auto cap = lib_port->get_port_cap(analysis, transition);
           if (!cap.has_value() && lib_port->has_port_cap()) {
             cap = lib_port->get_port_cap();
@@ -213,7 +213,7 @@ auto readTimingNode(const CtsTimingPin* pin, idb::LibCell* lib_cell, std::string
       node.input_cap_pf = node.input_cap_pf_by_timing.at(1U).at(0U);
       node.input_cap_profile_available = true;
     }
-    auto slew = lib_port->get_port_slew_limit(idb::AnalysisMode::kMax);
+    auto slew = lib_port->get_port_slew_limit(eccdb::AnalysisMode::kMax);
     if ((!slew.has_value() || !std::isfinite(*slew) || *slew <= 0.0) && lib_cell->get_owner_lib() != nullptr) {
       slew = lib_cell->get_owner_lib()->get_default_max_transition();
     }
@@ -358,7 +358,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
   const auto& input_nets = input->nets;
   std::vector<const CtsTimingInstance*> instances;
   instances.reserve(input->instances.size());
-  std::unordered_map<std::string, idb::LibCell*> cells;
+  std::unordered_map<std::string, eccdb::LibCell*> cells;
   for (const auto& instance : input->instances) {
     instances.push_back(&instance);
     auto [it, inserted] = cells.try_emplace(instance.master);
@@ -367,7 +367,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     }
   }
   const auto& library = std::as_const(cells);
-  const auto liberty_cell = [&](const std::string& name) -> idb::LibCell* {
+  const auto liberty_cell = [&](const std::string& name) -> eccdb::LibCell* {
     const auto found = library.find(name);
     return found == library.end() ? nullptr : found->second;
   };
@@ -712,16 +712,16 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
 
   struct TimingArcSet
   {
-    idb::LibArc* first;
+    eccdb::LibArc* first;
     std::string source_port;
     std::string sink_port;
     bool combinational;
     bool positive;
     bool negative;
     bool gate_clock_port;
-    std::vector<idb::LibArc*> checks;
+    std::vector<eccdb::LibArc*> checks;
   };
-  std::unordered_map<const idb::LibCell*, std::vector<TimingArcSet>> indexed_arcs;
+  std::unordered_map<const eccdb::LibCell*, std::vector<TimingArcSet>> indexed_arcs;
   for (const auto& [master, cell] : library) {
     if (cell == nullptr || indexed_arcs.contains(cell)) {
       continue;
@@ -820,7 +820,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
         continue;
       }
 
-      if ((timing_type == idb::LibArc::TimingType::kRisingEdge || timing_type == idb::LibArc::TimingType::kFallingEdge) && sink_live) {
+      if ((timing_type == eccdb::LibArc::TimingType::kRisingEdge || timing_type == eccdb::LibArc::TimingType::kFallingEdge) && sink_live) {
         if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {
           note_unsupported();
           continue;

@@ -122,10 +122,10 @@ auto Wrapper::queryInstInputDriverNet(const std::string& instance, const std::st
         result.driver_input_ports.emplace_back(candidate->get_port_name());
       }
     }
-    if (const auto cap = output->get_port_cap_limit(idb::AnalysisMode::kMax); cap && *cap > 0.0) {
+    if (const auto cap = output->get_port_cap_limit(eccdb::AnalysisMode::kMax); cap && *cap > 0.0) {
       result.driver_cap_limit_pf = cap;
     }
-    if (const auto slew = output->get_port_slew_limit(idb::AnalysisMode::kMax); slew && *slew > 0.0) {
+    if (const auto slew = output->get_port_slew_limit(eccdb::AnalysisMode::kMax); slew && *slew > 0.0) {
       result.driver_slew_limit_ns = slew;
     } else if (cell->get_owner_lib() != nullptr) {
       result.driver_slew_limit_ns = cell->get_owner_lib()->get_default_max_transition();

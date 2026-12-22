@@ -4,7 +4,7 @@
 
 #include "VerilogExpression.hh"
 #include "VerilogSyntax.hh"
-using namespace idb::verilog;
+using namespace eccdb::verilog;
 namespace {
 void require(bool condition, const char* message)
 {

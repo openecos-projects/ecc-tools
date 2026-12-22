@@ -20,7 +20,7 @@
 
 #include <string>
 
-namespace idb {
+namespace eccdb {
 
 enum class GdsFormatType
 {
@@ -54,4 +54,4 @@ inline bool GdsFormat::is_filtered() const
   return !is_archive();
 }
 
-}  // namespace idb
+}  // namespace eccdb

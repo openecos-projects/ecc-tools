@@ -10,9 +10,9 @@
 #include "ClockTreeData.hpp"
 #include "TimingData.hpp"
 
-namespace idb {
+namespace eccdb {
 class LibLibrary;
-}  // namespace idb
+}  // namespace eccdb
 
 namespace spef {
 class SpefReader;
@@ -29,7 +29,7 @@ namespace ista {
 // layer. The caller owns every pointed-to reader and library.
 struct NativeTimingInputs
 {
-  std::vector<idb::LibLibrary*> liberty_libraries;
+  std::vector<eccdb::LibLibrary*> liberty_libraries;
   spef::SpefReader* spef_reader = nullptr;
   vcd::VcdReader* vcd_reader = nullptr;
   std::string sdc_path;

@@ -51,7 +51,7 @@ enum class InstType
 
 // The placement status the input DEF declared for an instance, mirrored here so the clock-tree
 // passes can decide what they are allowed to touch without reaching back into iDB. The spelling
-// matches idb::IdbPlacementStatus deliberately: a status that has no counterpart here (kNone,
+// matches legacy iDB placement status deliberately: a status that has no counterpart here (kNone,
 // kMax) maps to kUnknown, and kUnknown is treated as "not editable" by every caller.
 enum class PlacementStatus
 {

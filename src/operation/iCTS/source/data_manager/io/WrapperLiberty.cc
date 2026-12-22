@@ -53,11 +53,11 @@
 namespace icts {
 namespace {
 
-constexpr std::array<idb::LibTable::TableType, 4> kCharArcTableTypes = {
-    idb::LibTable::TableType::kCellRise,
-    idb::LibTable::TableType::kCellFall,
-    idb::LibTable::TableType::kRiseTransition,
-    idb::LibTable::TableType::kFallTransition,
+constexpr std::array<eccdb::LibTable::TableType, 4> kCharArcTableTypes = {
+    eccdb::LibTable::TableType::kCellRise,
+    eccdb::LibTable::TableType::kCellFall,
+    eccdb::LibTable::TableType::kRiseTransition,
+    eccdb::LibTable::TableType::kFallTransition,
 };
 
 auto normalizePortName(const std::string& pin_name) -> std::string
@@ -78,20 +78,20 @@ auto resolvePositiveMax(const std::vector<std::optional<double>>& values) -> std
   return max_value;
 }
 
-auto convertLibCapToPf(idb::LibCell* lib_cell, double cap_value) -> double
+auto convertLibCapToPf(eccdb::LibCell* lib_cell, double cap_value) -> double
 {
   (void) lib_cell;
   // Pin attributes are normalized by LibParserCpp; only table axes stay raw.
   return cap_value;
 }
 
-auto convertLibTimeToNs(idb::LibCell* lib_cell, double time_value) -> double
+auto convertLibTimeToNs(eccdb::LibCell* lib_cell, double time_value) -> double
 {
   (void) lib_cell;
   return time_value;
 }
 
-auto queryLibPortCapacitancePf(idb::LibCell* lib_cell, idb::LibPort* lib_port) -> std::optional<double>
+auto queryLibPortCapacitancePf(eccdb::LibCell* lib_cell, eccdb::LibPort* lib_port) -> std::optional<double>
 {
   if (lib_cell == nullptr || lib_port == nullptr || lib_port->isInput() == 0U) {
     return std::nullopt;
@@ -107,10 +107,10 @@ auto queryLibPortCapacitancePf(idb::LibCell* lib_cell, idb::LibPort* lib_port) -
   if (lib_port->has_port_cap()) {
     consider_cap(lib_port->get_port_cap());
   }
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMax, idb::TransType::kRise));
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMax, idb::TransType::kFall));
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMin, idb::TransType::kRise));
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMin, idb::TransType::kFall));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMax, eccdb::TransType::kRise));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMax, eccdb::TransType::kFall));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMin, eccdb::TransType::kRise));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMin, eccdb::TransType::kFall));
   if (!cap_value.has_value()) {
     return std::nullopt;
   }
@@ -118,47 +118,47 @@ auto queryLibPortCapacitancePf(idb::LibCell* lib_cell, idb::LibPort* lib_port) -
   return std::isfinite(cap_pf) && cap_pf >= 0.0 ? std::optional<double>{cap_pf} : std::nullopt;
 }
 
-auto findBufferArcSet(idb::LibCell* lib_cell) -> std::optional<idb::LibArcSet*>
+auto findBufferArcSet(eccdb::LibCell* lib_cell) -> std::optional<eccdb::LibArcSet*>
 {
   if (lib_cell == nullptr) {
     return std::nullopt;
   }
 
-  idb::LibPort* input = nullptr;
-  idb::LibPort* output = nullptr;
+  eccdb::LibPort* input = nullptr;
+  eccdb::LibPort* output = nullptr;
   lib_cell->bufferPorts(input, output);
   if (input == nullptr || output == nullptr) {
     return std::nullopt;
   }
 
-  auto timing_arc_set = lib_cell->findLibertyArcSet(input->get_port_name(), output->get_port_name(), idb::LibArc::TimingType::kComb);
+  auto timing_arc_set = lib_cell->findLibertyArcSet(input->get_port_name(), output->get_port_name(), eccdb::LibArc::TimingType::kComb);
   if (!timing_arc_set.has_value()) {
     timing_arc_set = lib_cell->findLibertyArcSet(input->get_port_name(), output->get_port_name());
   }
   return timing_arc_set;
 }
 
-auto convertAxisValue(idb::LibLibrary* owner_lib, idb::LibLutTableTemplate::Variable variable, double axis_value) -> std::optional<double>
+auto convertAxisValue(eccdb::LibLibrary* owner_lib, eccdb::LibLutTableTemplate::Variable variable, double axis_value) -> std::optional<double>
 {
   if (owner_lib == nullptr) {
     return std::nullopt;
   }
 
   switch (variable) {
-    case idb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE:
-    case idb::LibLutTableTemplate::Variable::EQUAL_OR_OPPOSITE_OUTPUT_NET_CAPACITANCE:
-      return idb::ConvertCapUnit(owner_lib->get_cap_unit(), idb::CapacitiveUnit::kPF, axis_value);
-    case idb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION:
-    case idb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION:
-    case idb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME:
-    case idb::LibLutTableTemplate::Variable::CONSTRAINED_PIN_TRANSITION:
+    case eccdb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE:
+    case eccdb::LibLutTableTemplate::Variable::EQUAL_OR_OPPOSITE_OUTPUT_NET_CAPACITANCE:
+      return eccdb::ConvertCapUnit(owner_lib->get_cap_unit(), eccdb::CapacitiveUnit::kPF, axis_value);
+    case eccdb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION:
+    case eccdb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION:
+    case eccdb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME:
+    case eccdb::LibLutTableTemplate::Variable::CONSTRAINED_PIN_TRANSITION:
       return owner_lib->convert_time_unit_to_ns(axis_value);
     default:
       return std::nullopt;
   }
 }
 
-auto queryBufferTableAxisMax(idb::LibCell* lib_cell, std::initializer_list<idb::LibLutTableTemplate::Variable> target_variables) -> std::optional<double>
+auto queryBufferTableAxisMax(eccdb::LibCell* lib_cell, std::initializer_list<eccdb::LibLutTableTemplate::Variable> target_variables) -> std::optional<double>
 {
   if (lib_cell == nullptr) {
     return std::nullopt;
@@ -174,7 +174,7 @@ auto queryBufferTableAxisMax(idb::LibCell* lib_cell, std::initializer_list<idb::
     return std::nullopt;
   }
 
-  auto is_target_variable = [&target_variables](idb::LibLutTableTemplate::Variable variable) -> bool {
+  auto is_target_variable = [&target_variables](eccdb::LibLutTableTemplate::Variable variable) -> bool {
     return std::ranges::find(target_variables, variable) != target_variables.end();
   };
 
@@ -183,7 +183,7 @@ auto queryBufferTableAxisMax(idb::LibCell* lib_cell, std::initializer_list<idb::
 
   for (const auto& timing_arc_holder : timing_arc_set.value()->get_arcs()) {
     auto* timing_arc = timing_arc_holder.get();
-    auto* delay_model = timing_arc != nullptr ? dynamic_cast<idb::LibDelayTableModel*>(timing_arc->get_table_model()) : nullptr;
+    auto* delay_model = timing_arc != nullptr ? dynamic_cast<eccdb::LibDelayTableModel*>(timing_arc->get_table_model()) : nullptr;
     if (delay_model == nullptr) {
       continue;
     }
@@ -199,7 +199,7 @@ auto queryBufferTableAxisMax(idb::LibCell* lib_cell, std::initializer_list<idb::
         continue;
       }
 
-      auto inspect_axis = [&](std::optional<idb::LibLutTableTemplate::Variable> variable, unsigned axis_index) -> void {
+      auto inspect_axis = [&](std::optional<eccdb::LibLutTableTemplate::Variable> variable, unsigned axis_index) -> void {
         if (!variable.has_value() || !is_target_variable(*variable) || axis_index >= table->get_axes().size()) {
           return;
         }
@@ -228,7 +228,7 @@ auto queryBufferTableAxisMax(idb::LibCell* lib_cell, std::initializer_list<idb::
   return min_axis_max;
 }
 
-auto queryLibOutputPinCapLimitPf(idb::LibCell* lib_cell, const Pin* pin) -> std::optional<double>
+auto queryLibOutputPinCapLimitPf(eccdb::LibCell* lib_cell, const Pin* pin) -> std::optional<double>
 {
   if (pin == nullptr || pin->get_inst() == nullptr) {
     return std::nullopt;
@@ -246,7 +246,7 @@ auto queryLibOutputPinCapLimitPf(idb::LibCell* lib_cell, const Pin* pin) -> std:
     return std::nullopt;
   }
 
-  const auto cap_limit = lib_port->get_port_cap_limit(idb::AnalysisMode::kMax);
+  const auto cap_limit = lib_port->get_port_cap_limit(eccdb::AnalysisMode::kMax);
   if (!cap_limit.has_value() || !std::isfinite(*cap_limit) || *cap_limit <= 0.0) {
     return std::nullopt;
   }
@@ -287,7 +287,7 @@ auto Wrapper::queryCellSupplyVoltage(const std::string& cell_master) const -> st
   return library->get_nom_voltage();
 }
 
-auto Wrapper::findLibertyCell(const std::string& cell_master) const -> idb::LibCell*
+auto Wrapper::findLibertyCell(const std::string& cell_master) const -> eccdb::LibCell*
 {
   if (cell_master.empty()) {
     return nullptr;
@@ -297,8 +297,8 @@ auto Wrapper::findLibertyCell(const std::string& cell_master) const -> idb::LibC
 
 auto Wrapper::queryCellOutPinCapTableAxisMax(const std::string& cell_master) const -> std::optional<double>
 {
-  return queryBufferTableAxisMax(findLibertyCell(cell_master), {idb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE,
-                                                                idb::LibLutTableTemplate::Variable::EQUAL_OR_OPPOSITE_OUTPUT_NET_CAPACITANCE});
+  return queryBufferTableAxisMax(findLibertyCell(cell_master), {eccdb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE,
+                                                                eccdb::LibLutTableTemplate::Variable::EQUAL_OR_OPPOSITE_OUTPUT_NET_CAPACITANCE});
 }
 
 auto Wrapper::queryLibertyClockSourceDriveCapLimit(const Pin* clock_source) const -> std::optional<double>
@@ -398,7 +398,7 @@ auto Wrapper::queryLibertyPinSlewLimit(const Pin* pin) const -> std::optional<do
   const auto port_name = normalizePortName(pin->get_name());
   auto* lib_port = lib_cell->get_cell_port_or_port_bus(port_name.c_str());
   if (lib_port != nullptr && lib_port->isInput() != 0U) {
-    if (auto slew_limit = lib_port->get_port_slew_limit(idb::AnalysisMode::kMax); slew_limit.has_value() && std::isfinite(*slew_limit) && *slew_limit > 0.0) {
+    if (auto slew_limit = lib_port->get_port_slew_limit(eccdb::AnalysisMode::kMax); slew_limit.has_value() && std::isfinite(*slew_limit) && *slew_limit > 0.0) {
       const double slew_limit_ns = convertLibTimeToNs(lib_cell, *slew_limit);
       if (std::isfinite(slew_limit_ns) && slew_limit_ns > 0.0) {
         return slew_limit_ns;
@@ -446,11 +446,11 @@ auto Wrapper::readLibertyElectricalPin(std::string_view master, std::string_view
         LibertySlewRange(library->get_slew_lower_threshold_pct_rise(), library->get_slew_upper_threshold_pct_rise(), library->get_slew_derate_from_library()),
         LibertySlewRange(library->get_slew_lower_threshold_pct_fall(), library->get_slew_upper_threshold_pct_fall(), library->get_slew_derate_from_library())};
     if (auto* lib_port = cell->get_cell_port_or_port_bus(normalizePortName(std::string(port)).c_str()); lib_port != nullptr) {
-      facts.max_slew_ns = lib_port->get_port_slew_limit(idb::AnalysisMode::kMax);
+      facts.max_slew_ns = lib_port->get_port_slew_limit(eccdb::AnalysisMode::kMax);
       if (!facts.max_slew_ns) {
         facts.max_slew_ns = library->get_default_max_transition();
       }
-      facts.max_cap_pf = lib_port->get_port_cap_limit(idb::AnalysisMode::kMax);
+      facts.max_cap_pf = lib_port->get_port_cap_limit(eccdb::AnalysisMode::kMax);
     }
   }
   return facts;
@@ -513,22 +513,22 @@ auto Wrapper::queryClockResizePulseMargin(const std::string& master, const std::
   if (pin == nullptr || cell->get_owner_lib() == nullptr) {
     return std::nullopt;
   }
-  const auto transition = high ? idb::TransType::kRise : idb::TransType::kFall;
+  const auto transition = high ? eccdb::TransType::kRise : eccdb::TransType::kFall;
   auto width_limit = pin->get_min_pulse_width(transition).value_or(0.0);
   auto period_limit = pin->get_min_period().value_or(0.0);
   for (const auto& set : cell->get_cell_arcs()) {
     for (const auto& arc : set->get_arcs()) {
       if (arc == nullptr || arc->isDisableArc() || port != arc->get_snk_port()
-          || (!arc->isMpwArc() && arc->get_timing_type() != idb::LibArc::TimingType::kMinimunPeriod)) {
+          || (!arc->isMpwArc() && arc->get_timing_type() != eccdb::LibArc::TimingType::kMinimunPeriod)) {
         continue;
       }
-      const auto type = high ? idb::LibTable::TableType::kRiseConstrain : idb::LibTable::TableType::kFallConstrain;
+      const auto type = high ? eccdb::LibTable::TableType::kRiseConstrain : eccdb::LibTable::TableType::kFallConstrain;
       auto* model = arc->get_table_model();
       if (model == nullptr || !model->isCheckModel()) {
         return std::nullopt;
       }
       if (model->getTable(CAST_TYPE_TO_INDEX(type)) == nullptr) {
-        const auto opposite = high ? idb::LibTable::TableType::kFallConstrain : idb::LibTable::TableType::kRiseConstrain;
+        const auto opposite = high ? eccdb::LibTable::TableType::kFallConstrain : eccdb::LibTable::TableType::kRiseConstrain;
         if (model->getTable(CAST_TYPE_TO_INDEX(opposite)) == nullptr) {
           return std::nullopt;
         }
@@ -596,8 +596,8 @@ auto Wrapper::queryPinCapacitance(const Pin* pin, bool early, WrapperTimingTrans
   if (lib_port == nullptr || lib_port->isInput() == 0U) {
     return std::nullopt;
   }
-  const auto analysis = early ? idb::AnalysisMode::kMin : idb::AnalysisMode::kMax;
-  const auto trans_type = transition == WrapperTimingTransition::kRise ? idb::TransType::kRise : idb::TransType::kFall;
+  const auto analysis = early ? eccdb::AnalysisMode::kMin : eccdb::AnalysisMode::kMax;
+  const auto trans_type = transition == WrapperTimingTransition::kRise ? eccdb::TransType::kRise : eccdb::TransType::kFall;
   const auto cap = lib_port->get_port_cap(analysis, trans_type);
   if (cap.has_value()) {
     return std::isfinite(*cap) && *cap >= 0.0 ? cap : std::nullopt;
@@ -612,8 +612,8 @@ auto Wrapper::queryBufferPorts(const std::string& cell_master) const -> std::opt
   if (lib_cell == nullptr) {
     return std::nullopt;
   }
-  idb::LibPort* input = nullptr;
-  idb::LibPort* output = nullptr;
+  eccdb::LibPort* input = nullptr;
+  eccdb::LibPort* output = nullptr;
   lib_cell->bufferPorts(input, output);
   if (input == nullptr || output == nullptr) {
     return std::nullopt;

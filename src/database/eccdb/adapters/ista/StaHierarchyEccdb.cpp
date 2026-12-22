@@ -16,7 +16,7 @@
 namespace ista {
 namespace {
 
-namespace verilog = idb::verilog;
+namespace verilog = eccdb::verilog;
 
 verilog::Direction direction(eccdb::LibraryMasterTermDirection value)
 {

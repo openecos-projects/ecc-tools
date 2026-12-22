@@ -47,9 +47,9 @@
 #include "geometry/Point.hh"
 #include "wire/ClockWireTechnology.hh"
 
-namespace idb {
+namespace eccdb {
 class LibCell;
-}  // namespace idb
+}  // namespace eccdb
 
 namespace icts {
 
@@ -498,7 +498,7 @@ class Wrapper
   auto hasPreexistingClockEditName(const std::string& instance, const std::string& net) const -> bool;
   auto hasPreexistingRoutedInstConnection(const std::string& inst_name) const -> bool;
   auto hasNonPgSpecialNetConnection(const std::string& inst_name) const -> bool;
-  auto findLibertyCell(const std::string& cell_master) const -> idb::LibCell*;
+  auto findLibertyCell(const std::string& cell_master) const -> eccdb::LibCell*;
 
   // Interface
   auto read(Design& design) -> void;
@@ -562,7 +562,7 @@ class Wrapper
   inline static std::atomic<int> _worker_count{4};
   mutable std::mutex _liberty_cache_mutex;
   mutable std::uint64_t _liberty_revision = 0U;
-  static auto hasClockDelayArc(idb::LibCell& cell, const std::string& from, const std::string& to) -> bool;
+  static auto hasClockDelayArc(eccdb::LibCell& cell, const std::string& from, const std::string& to) -> bool;
   using ResizeKey = std::tuple<std::string, std::string, std::string>;
   mutable std::map<ResizeKey, std::vector<std::string>> _resize_candidates;
   auto resolveClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const -> std::vector<std::string>;

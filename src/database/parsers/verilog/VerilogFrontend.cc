@@ -4,7 +4,7 @@
 #include "VerilogHierarchy.hh"
 #include "VerilogSyntax.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 NetlistResult compile(const SyntaxTree& syntax, std::string_view top, const LibraryLookup& library)
 {
   auto hierarchy = bindHierarchy(syntax, top, library);
@@ -28,4 +28,4 @@ NetlistResult compileFiles(const std::vector<std::string>& paths, std::string_vi
     return {nullptr, std::move(parsed.diagnostics)};
   return compile(*parsed.design, top, library);
 }
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

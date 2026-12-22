@@ -296,17 +296,17 @@ TEST_F(FastSTAInputFactsTestInterface, ParsedLeakageDistinguishesMissingZeroPosi
 
 TEST(FastSTAParsedInputTest, LeakagePresenceSurvivesMove)
 {
-  idb::LibCell original("original", nullptr);
+  eccdb::LibCell original("original", nullptr);
   EXPECT_FALSE(original.has_cell_leakage_power());
   original.set_cell_leakage_power(0.0);
-  idb::LibCell moved(std::move(original));
+  eccdb::LibCell moved(std::move(original));
   EXPECT_TRUE(moved.has_cell_leakage_power());
   EXPECT_DOUBLE_EQ(moved.get_cell_leakage_power(), 0.0);
-  idb::LibCell assigned("assigned", nullptr);
+  eccdb::LibCell assigned("assigned", nullptr);
   assigned = std::move(moved);
   EXPECT_TRUE(assigned.has_cell_leakage_power());
   EXPECT_DOUBLE_EQ(assigned.get_cell_leakage_power(), 0.0);
-  idb::LibCell absent("absent", nullptr);
+  eccdb::LibCell absent("absent", nullptr);
   assigned = std::move(absent);
   EXPECT_FALSE(assigned.has_cell_leakage_power());
 }

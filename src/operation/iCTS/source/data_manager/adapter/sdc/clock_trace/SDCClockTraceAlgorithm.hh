@@ -36,10 +36,10 @@
 
 struct LibertyExpr;
 
-namespace idb {
+namespace eccdb {
 class LibCell;
 class LibPort;
-}  // namespace idb
+}  // namespace eccdb
 
 namespace icts::clock_trace {
 
@@ -97,11 +97,11 @@ auto PinDisplayName(const TracePin* pin) -> std::string;
 auto CollectNetPins(const TraceNet* net) -> NetPins;
 auto IsInputLike(const TracePin* pin) -> bool;
 auto IsOutputLike(const TracePin* pin) -> bool;
-auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceInstance* inst) -> idb::LibCell*;
-auto FindLibPort(idb::LibCell* lib_cell, const TracePin* pin) -> idb::LibPort*;
-auto IsSequentialCell(const TraceInstance* inst, idb::LibCell* lib_cell) -> bool;
-auto IsClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool;
-auto IsMacroClockSinkPin(const TracePin* pin, idb::LibCell* lib_cell) -> bool;
+auto FindLibCell(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceInstance* inst) -> eccdb::LibCell*;
+auto FindLibPort(eccdb::LibCell* lib_cell, const TracePin* pin) -> eccdb::LibPort*;
+auto IsSequentialCell(const TraceInstance* inst, eccdb::LibCell* lib_cell) -> bool;
+auto IsClockSinkPin(const TracePin* pin, eccdb::LibCell* lib_cell) -> bool;
+auto IsMacroClockSinkPin(const TracePin* pin, eccdb::LibCell* lib_cell) -> bool;
 auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> ClockSinkStats;
 auto CountDirectClockSinksForOwnership(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> ClockSinkStats;
 auto IsClockTarget(const ClockSinkStats& stats) -> bool;
@@ -109,7 +109,7 @@ auto TargetKind(const ClockSinkStats& stats) -> std::string;
 auto ClockKindName(const SdcClockDecl& clock) -> std::string;
 auto MasterClockName(const SdcClockDecl& clock) -> std::string;
 auto DominanceForRecord(const ClockTraceRecord& record, const std::string& clock_kind) -> std::string;
-auto ResolveInstPinByLibPort(const TraceInstance* inst, idb::LibPort* lib_port) -> const TracePin*;
+auto ResolveInstPinByLibPort(const TraceInstance* inst, eccdb::LibPort* lib_port) -> const TracePin*;
 
 auto ObjectKindName(SdcObjectKind kind) -> std::string;
 auto ResolvePortNet(const ClockTraceNetlist& design, const std::string& port_name) -> const TraceNet*;

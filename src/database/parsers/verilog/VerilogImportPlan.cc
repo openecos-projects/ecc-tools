@@ -9,7 +9,7 @@
 
 #include "VerilogValue.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 namespace {
 
 using detail::Error;
@@ -352,4 +352,4 @@ ImportPlanResult makeImportPlan(const Netlist& flat, const ImportLibraryLookup& 
   return result;
 }
 
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

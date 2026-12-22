@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 namespace {
 // Keywords cannot be used as simple identifiers (IEEE 1364-2005 Annex B).
 const std::unordered_set<std::string_view> keywords = {"always",
@@ -280,4 +280,4 @@ std::string encodeIdentifier(std::string_view name)
     throw std::invalid_argument("name is not a printable Verilog identifier: " + std::string(name));
   return "\\" + std::string(name) + " ";
 }
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 enum class LanguageMode
 {
   verilog2005,
@@ -73,4 +73,4 @@ struct Error : std::runtime_error
 };
 }  // namespace detail
 
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

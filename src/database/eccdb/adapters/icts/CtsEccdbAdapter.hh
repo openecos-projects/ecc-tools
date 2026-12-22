@@ -18,9 +18,6 @@
 
 namespace eccdb {
 class DatabaseContext;
-}
-
-namespace idb {
 class LibCell;
 class LibLibrary;
 }
@@ -33,13 +30,13 @@ class Pin;
 
 namespace eccdb::adapter::icts {
 
-using CtsLibertyCellLookup = std::function<idb::LibCell*(const std::string&)>;
+using CtsLibertyCellLookup = std::function<eccdb::LibCell*(const std::string&)>;
 
 class CtsEccdbAdapter final : public ::icts::CtsDesignSource
 {
  public:
   explicit CtsEccdbAdapter(DatabaseContext& context, CtsLibertyCellLookup liberty_cell_lookup = {}, std::string sdc_path = {},
-                           std::vector<idb::LibLibrary*> liberty_libraries = {}, std::optional<std::string> routing_anchor_name = std::string{}, int thread_number = 4);
+                           std::vector<eccdb::LibLibrary*> liberty_libraries = {}, std::optional<std::string> routing_anchor_name = std::string{}, int thread_number = 4);
 
   CtsEccdbAdapter(const CtsEccdbAdapter&) = delete;
   CtsEccdbAdapter(CtsEccdbAdapter&&) = delete;
@@ -53,7 +50,7 @@ class CtsEccdbAdapter final : public ::icts::CtsDesignSource
   [[nodiscard]] auto isDesignReady() const noexcept -> bool override;
   [[nodiscard]] auto isLayoutReady() const noexcept -> bool override;
   [[nodiscard]] auto readClockData(const std::string& work_dir) const -> ::icts::SdcClockData override;
-  [[nodiscard]] auto findLibertyCell(const std::string& cell_master) const -> idb::LibCell* override;
+  [[nodiscard]] auto findLibertyCell(const std::string& cell_master) const -> eccdb::LibCell* override;
   [[nodiscard]] auto clockInstanceConnections(const std::string& instance) const -> std::optional<::icts::ClockInstanceConnections> override;
   [[nodiscard]] auto clockInputConnections(const std::string& instance, const std::string& port) const
       -> std::optional<::icts::ClockInputConnections> override;
@@ -108,7 +105,7 @@ class CtsEccdbAdapter final : public ::icts::CtsDesignSource
   std::string _sdc_path;
   std::string _routing_anchor_name;
   int _thread_number;
-  std::vector<idb::LibLibrary*> _liberty_libraries;
+  std::vector<eccdb::LibLibrary*> _liberty_libraries;
 };
 
 }  // namespace eccdb::adapter::icts

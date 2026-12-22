@@ -242,10 +242,10 @@ class NativeCtsEccdbAdapterTest : public testing::Test
     context = std::make_unique<DatabaseContext>(technology, library, design);
   }
 
-  void addClockGate(idb::LibCell& gate, const char* enable = nullptr)
+  void addClockGate(eccdb::LibCell& gate, const char* enable = nullptr)
   {
     gate.set_is_clock_gating_integrated_cell(true);
-    auto arc = std::make_unique<idb::LibArc>();
+    auto arc = std::make_unique<eccdb::LibArc>();
     arc->set_src_port("CK");
     arc->set_snk_port("Q");
     arc->set_timing_type("combinational");
@@ -297,7 +297,7 @@ class NativeCtsEccdbAdapterTest : public testing::Test
 
 TEST_F(NativeCtsEccdbAdapterTest, SelectedMuxKeepsUnselectedPhysicalLoadAndRejectsStaleTrace)
 {
-  idb::LibCell cell("ICG", nullptr);
+  eccdb::LibCell cell("ICG", nullptr);
   addClockGate(cell, "ALT");
   auto& netlist = design.netlistStorage();
   const auto inst = netlist.findInstance("u_top/u_clk/u_gate");
@@ -469,7 +469,7 @@ TEST_F(NativeCtsEccdbAdapterTest, MaterializesClockPortAndPolygonLeafAtIdbTiming
 
 TEST_F(NativeCtsEccdbAdapterTest, HonorsWildcardGateEnableAndExplicitCaseOverride)
 {
-  idb::LibCell gate("ICG", nullptr);
+  eccdb::LibCell gate("ICG", nullptr);
   addClockGate(gate, "EN");
   auto& netlist = design.netlistStorage();
   const auto ground = netlist.createSpecialNet({.name = "VSS", .use = DesignSignalUse::kGround});
@@ -492,7 +492,7 @@ TEST_F(NativeCtsEccdbAdapterTest, HonorsWildcardGateEnableAndExplicitCaseOverrid
 
 TEST_F(NativeCtsEccdbAdapterTest, TracesIcgAndMaterializesGatedSinks)
 {
-  idb::LibCell gate("ICG", nullptr);
+  eccdb::LibCell gate("ICG", nullptr);
   addClockGate(gate);
   auto source = makeSource({}, [&](const std::string& name) { return name == "ICG" ? &gate : nullptr; });
   const auto data = makeClockData();
@@ -537,12 +537,12 @@ TEST_F(NativeCtsEccdbAdapterTest, TracesIcgAndMaterializesGatedSinks)
 
 TEST_F(NativeCtsEccdbAdapterTest, TimingGraphKeepsHierarchicalNameAndSkipsDisconnectedAndSupplyArcs)
 {
-  idb::LibLibrary liberty("test");
-  liberty.set_time_unit(idb::TimeUnit::kNS);
-  liberty.set_cap_unit(idb::CapacitiveUnit::kPF);
-  idb::LibCell buffer("BUF_X1", &liberty);
+  eccdb::LibLibrary liberty("test");
+  liberty.set_time_unit(eccdb::TimeUnit::kNS);
+  liberty.set_cap_unit(eccdb::CapacitiveUnit::kPF);
+  eccdb::LibCell buffer("BUF_X1", &liberty);
   for (const auto* input : {"A", "P_SUPPLY", "G_RETURN"}) {
-    auto arc = std::make_unique<idb::LibArc>();
+    auto arc = std::make_unique<eccdb::LibArc>();
     arc->set_src_port(input);
     arc->set_snk_port("Y");
     arc->set_timing_type("combinational");
@@ -550,7 +550,7 @@ TEST_F(NativeCtsEccdbAdapterTest, TimingGraphKeepsHierarchicalNameAndSkipsDiscon
     buffer.addLibertyArc(std::move(arc));
   }
   auto add_port = [&](const char* name, const char* direction) {
-    auto port = std::make_unique<idb::LibPort>(name);
+    auto port = std::make_unique<eccdb::LibPort>(name);
     port->set_port_type(direction);
     port->set_port_cap(0.001);
     port->set_ower_cell(&buffer);
@@ -570,7 +570,7 @@ TEST_F(NativeCtsEccdbAdapterTest, TimingGraphKeepsHierarchicalNameAndSkipsDiscon
   netlist.connect(netlist.findInstanceTerm(inst, "P_SUPPLY"), power_net);
   netlist.connect(netlist.findInstanceTerm(inst, "G_RETURN"), ground_net);
   auto source = std::make_shared<adapter::icts::CtsEccdbAdapter>(
-      *context, [&](const std::string& name) { return name == "BUF_X1" ? &buffer : nullptr; }, "", std::vector<idb::LibLibrary*>{}, "M1");
+      *context, [&](const std::string& name) { return name == "BUF_X1" ? &buffer : nullptr; }, "", std::vector<eccdb::LibLibrary*>{}, "M1");
   // Other singleton nets still contribute a timing node on the live path.
   netlist.disconnect(unrelated_data);
   netlist.connect(netlist.findInstanceTerm(inst, "Y"), unrelated_net);

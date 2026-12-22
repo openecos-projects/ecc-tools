@@ -18,7 +18,7 @@
 
 #include <assert.h>
 
-namespace idb {
+namespace eccdb {
 
 // All operation is under database unit(dbu).
 //
@@ -112,4 +112,4 @@ inline GdsUnit& GdsUnit::operator=(const GdsUnit& rhs)
   return *this;
 }
 
-}  // namespace idb
+}  // namespace eccdb

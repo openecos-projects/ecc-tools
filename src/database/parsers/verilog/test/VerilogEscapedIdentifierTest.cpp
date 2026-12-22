@@ -4,7 +4,7 @@
 
 #include "VerilogFrontend.hh"
 #include "VerilogSyntax.hh"
-using namespace idb::verilog;
+using namespace eccdb::verilog;
 int main()
 {
   try {

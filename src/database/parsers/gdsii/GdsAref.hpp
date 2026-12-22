@@ -19,7 +19,7 @@
 #include "GdsElement.hpp"
 #include "GdsStrans.hpp"
 
-namespace idb {
+namespace eccdb {
 
 class GdsAref : public GdsElemBase
 {
@@ -53,4 +53,4 @@ class GdsAref : public GdsElemBase
   int16_t row;
 };
 
-}  // namespace idb
+}  // namespace eccdb

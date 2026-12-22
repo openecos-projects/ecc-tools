@@ -8,7 +8,7 @@
 #include "VerilogSyntax.hh"
 #include "VerilogValue.hh"
 
-namespace idb::verilog::detail {
+namespace eccdb::verilog::detail {
 struct Constant
 {
   BitVector value;
@@ -39,4 +39,4 @@ class ExpressionEvaluator
   const SyntaxTree& _ast;
 };
 
-}  // namespace idb::verilog::detail
+}  // namespace eccdb::verilog::detail

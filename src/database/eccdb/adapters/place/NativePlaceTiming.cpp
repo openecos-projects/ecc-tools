@@ -62,8 +62,8 @@ struct PlaceSession::LibertyInputs
     }
   }
 
-  std::vector<std::unique_ptr<idb::LibLibrary>> owners;
-  std::vector<idb::LibLibrary*> libraries;
+  std::vector<std::unique_ptr<eccdb::LibLibrary>> owners;
+  std::vector<eccdb::LibLibrary*> libraries;
   std::optional<ista::Network> network;
   std::optional<ista::LibertyLibrary> linked_liberty;
   std::optional<ista::Parasitics> parasitics;

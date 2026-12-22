@@ -76,10 +76,10 @@ class ClockTraceFixtureInterface : public testing::Test
   auto addMaster(const std::string& name, const std::vector<PortSpec>& ports, LogicKind kind = LogicKind::kPlain, bool block = false) -> Master*
   {
     auto* master = &_masters.try_emplace(name, name, block, ports).first->second;
-    auto lib_cell = std::make_unique<idb::LibCell>(name.c_str(), nullptr);
+    auto lib_cell = std::make_unique<eccdb::LibCell>(name.c_str(), nullptr);
     for (const auto& port : ports) {
-      auto lib_port = std::make_unique<idb::LibPort>(port.name.c_str());
-      lib_port->set_port_type(port.direction == icts::TraceDirection::kOutput ? idb::LibPort::LibertyPortType::kOutput : idb::LibPort::LibertyPortType::kInput);
+      auto lib_port = std::make_unique<eccdb::LibPort>(port.name.c_str());
+      lib_port->set_port_type(port.direction == icts::TraceDirection::kOutput ? eccdb::LibPort::LibertyPortType::kOutput : eccdb::LibPort::LibertyPortType::kInput);
       lib_port->set_is_clock(port.liberty_clock);
       lib_port->set_is_clock_pin(port.liberty_clock);
       if (kind == LogicKind::kClockGate && port.liberty_clock) {
@@ -183,7 +183,7 @@ class ClockTraceFixtureInterface : public testing::Test
 
   auto trace(const icts::SdcClockData& data, std::size_t max_fanout = 32U) -> icts::ClockTraceBuild
   {
-    const icts::SdcLibertyCellLookup lookup = [this](const std::string& master_name) -> idb::LibCell* {
+    const icts::SdcLibertyCellLookup lookup = [this](const std::string& master_name) -> eccdb::LibCell* {
       const auto iter = _lib_cells.find(master_name);
       return iter == _lib_cells.end() ? nullptr : iter->second;
     };
@@ -202,8 +202,8 @@ class ClockTraceFixtureInterface : public testing::Test
   }
 
   icts::ClockTraceNetlist _design;
-  std::vector<std::unique_ptr<idb::LibCell>> _owned_lib_cells;
-  std::map<std::string, idb::LibCell*> _lib_cells;
+  std::vector<std::unique_ptr<eccdb::LibCell>> _owned_lib_cells;
+  std::map<std::string, eccdb::LibCell*> _lib_cells;
 };
 
 TEST_F(ClockTraceFixtureInterface, InputOnlyPhysicalBuffersRemainTerminalWithoutPropagationEvidence)
@@ -457,9 +457,9 @@ TEST_F(ClockTraceFixtureInterface, LibertyClockGateArcCrossesMisdeclaredLefOutpu
   auto* gate_master = addMaster("ICG_X1", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}, {"E"}, {"ECK", icts::TraceDirection::kInput, Use::kClock}});
   auto* sink_master = addMaster("DFF_X1", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}});
   auto* lib_cell = _lib_cells.at("ICG_X1");
-  lib_cell->get_cell_port_or_port_bus("ECK")->set_port_type(idb::LibPort::LibertyPortType::kOutput);
+  lib_cell->get_cell_port_or_port_bus("ECK")->set_port_type(eccdb::LibPort::LibertyPortType::kOutput);
   const auto add_arc = [lib_cell](const char* source, const char* sink, const char* timing_type) -> void {
-    auto arc = std::make_unique<idb::LibArc>();
+    auto arc = std::make_unique<eccdb::LibArc>();
     arc->set_src_port(source);
     arc->set_snk_port(sink);
     arc->set_timing_type(timing_type);
@@ -527,7 +527,7 @@ TEST_F(ClockTraceFixtureInterface, DoesNotClaimPhysicalClockGateWithTwoClockInpu
   auto* gate = addInst("grp/gate", master);
   auto* lib = _lib_cells.at("ICG");
   for (auto* source : {"CK", "CK2"}) {
-    auto arc = std::make_unique<idb::LibArc>();
+    auto arc = std::make_unique<eccdb::LibArc>();
     arc->set_src_port(source);
     arc->set_snk_port("Q");
     arc->set_timing_type("combinational");

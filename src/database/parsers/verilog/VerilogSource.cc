@@ -11,7 +11,7 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace idb::verilog::detail {
+namespace eccdb::verilog::detail {
 namespace {
 const std::unordered_set<std::string>& compilerDirectives()
 {
@@ -527,4 +527,4 @@ SourceText preprocess(std::string_view text, const std::string& source, const So
   }
   return result;
 }
-}  // namespace idb::verilog::detail
+}  // namespace eccdb::verilog::detail

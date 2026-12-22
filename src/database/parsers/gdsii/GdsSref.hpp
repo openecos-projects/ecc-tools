@@ -21,7 +21,7 @@
 #include "GdsElement.hpp"
 #include "GdsStrans.hpp"
 
-namespace idb {
+namespace eccdb {
 
 class GdsSref : public GdsElemBase
 {
@@ -49,4 +49,4 @@ class GdsSref : public GdsElemBase
   GdsStrans strans;
 };
 
-}  // namespace idb
+}  // namespace eccdb

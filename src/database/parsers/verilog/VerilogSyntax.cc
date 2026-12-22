@@ -8,7 +8,7 @@
 #include "VerilogParser.hh"
 #include "VerilogValue.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 namespace {
 ParseResult parseInput(detail::SourceText input, const std::string& source, const SourceOptions& options)
 {
@@ -52,9 +52,9 @@ ParseResult readFile(const std::string& path, const SourceOptions& options)
     return {nullptr, {{path, {}, error.what()}}};
   }
 }
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog
 
-namespace idb::verilog::detail {
+namespace eccdb::verilog::detail {
 ParseContext::ParseContext(SyntaxTree& tree, std::string_view text, const std::vector<SourceLocation>& lines, LanguageMode language)
     : _tree(tree), _text(text), _lines(lines), _language(language)
 {
@@ -289,4 +289,4 @@ void ParseContext::openExpression(SourceLocation location)
   if (++_expression_nesting > 256)
     throw Error(location, "expression nesting depth exceeds frontend limit (256)");
 }
-}  // namespace idb::verilog::detail
+}  // namespace eccdb::verilog::detail

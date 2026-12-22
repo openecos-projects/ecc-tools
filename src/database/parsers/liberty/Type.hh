@@ -27,7 +27,7 @@
 #include <cmath>
 #include <utility>
 
-namespace idb {
+namespace eccdb {
 
 enum class AnalysisMode : int { kMax = 1, kMin = 2, kMaxMin = 3 };
 enum class TransType : int { kRise = 1, kFall = 2, kRiseFall = 3 };
@@ -134,4 +134,4 @@ overloaded(Ts...) -> overloaded<Ts...>;
   class_name(const class_name&) = delete; \
   void operator=(const class_name&) = delete
 
-}  // namespace idb
+}  // namespace eccdb

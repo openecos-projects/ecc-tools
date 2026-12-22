@@ -6,10 +6,10 @@
 
 #include "VerilogTypes.hh"
 
-namespace idb::verilog {
+namespace eccdb::verilog {
 bool isKeyword(std::string_view name, LanguageMode language = LanguageMode::verilog2005);
 bool isSimpleIdentifier(std::string_view name);
 // Accepts a canonical name (no lexical delimiter). Escaped output includes its
 // mandatory trailing whitespace, and preserves all internal backslashes.
 std::string encodeIdentifier(std::string_view name);
-}  // namespace idb::verilog
+}  // namespace eccdb::verilog

@@ -54,7 +54,7 @@ auto expressionUses(LibertyExpr* expression, const std::string& input) -> bool
   return false;
 }
 
-auto anyArc(idb::LibCell& cell, const auto& matches) -> bool
+auto anyArc(eccdb::LibCell& cell, const auto& matches) -> bool
 {
   for (const auto& group : cell.get_cell_arcs()) {
     if (!group) continue;
@@ -65,12 +65,12 @@ auto anyArc(idb::LibCell& cell, const auto& matches) -> bool
   return false;
 }
 
-auto clockEvidence(idb::LibCell& cell, const std::string& pin) -> bool
+auto clockEvidence(eccdb::LibCell& cell, const std::string& pin) -> bool
 {
-  return anyArc(cell, [&](idb::LibArc& arc) {
+  return anyArc(cell, [&](eccdb::LibArc& arc) {
     if (pin != arc.get_src_port()) return false;
     if (arc.isCheckArc()) return true;
-    using Timing = idb::LibArc::TimingType;
+    using Timing = eccdb::LibArc::TimingType;
     auto type = arc.get_timing_type();
     if (type != Timing::kRisingEdge && type != Timing::kFallingEdge) return false;
     auto* output = cell.get_cell_port_or_port_bus(arc.get_snk_port());
@@ -78,10 +78,10 @@ auto clockEvidence(idb::LibCell& cell, const std::string& pin) -> bool
   });
 }
 
-auto transparentDataArc(idb::LibCell& cell, const std::string& clock) -> bool
+auto transparentDataArc(eccdb::LibCell& cell, const std::string& clock) -> bool
 {
-  return anyArc(cell, [&](idb::LibArc& arc) {
-    using Timing = idb::LibArc::TimingType;
+  return anyArc(cell, [&](eccdb::LibArc& arc) {
+    using Timing = eccdb::LibArc::TimingType;
     const auto type = arc.get_timing_type();
     if (type != Timing::kComb && type != Timing::kCombRise && type != Timing::kCombFall && type != Timing::kDefault) return false;
     if (clock == arc.get_src_port()) return false;
@@ -136,7 +136,7 @@ auto ClockCellReader::hasClockSink(DesignNetId net) const -> bool
   return false;
 }
 
-auto ClockCellReader::feedsClockSinks(DesignInstanceId id, idb::LibCell& cell, const std::string& input) const -> bool
+auto ClockCellReader::feedsClockSinks(DesignInstanceId id, eccdb::LibCell& cell, const std::string& input) const -> bool
 {
   for (auto pin_id : _physical.instanceTerms(id)) {
     const auto& pin = _physical.instanceTerm(pin_id);
@@ -178,8 +178,8 @@ auto ClockCellReader::classify(DesignInstanceId id) -> InstType
     return it->second;
   }
   if (cell && (cell->isBuffer() || cell->isInverter())) {
-    idb::LibPort* input = nullptr;
-    idb::LibPort* output = nullptr;
+    eccdb::LibPort* input = nullptr;
+    eccdb::LibPort* output = nullptr;
     cell->bufferPorts(input, output);
     if (input && output && store.findInstanceTerm(id, input->get_port_name()) && store.findInstanceTerm(id, output->get_port_name())) {
       return cell->isBuffer() ? InstType::kBuffer : InstType::kInverter;

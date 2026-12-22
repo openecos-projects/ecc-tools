@@ -27,7 +27,7 @@
 #include "GdsTimestamp.hpp"
 #include "GdsUnit.hpp"
 
-namespace idb {
+namespace eccdb {
 
 // This module is referred to
 // https://www.boolean.klaasholwerda.nl/interface/bnf/gdsformat.html
@@ -219,4 +219,4 @@ inline void GdsData::set_format(GdsFormatType t, const std::string& mask)
   _format.mask = mask;
 }
 
-}  // namespace idb
+}  // namespace eccdb

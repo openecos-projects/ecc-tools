@@ -63,7 +63,7 @@ TEST(VerilogNetlistExporterTest, RoundTripsPlainAndGzipWithEscapedNamesAndFilter
   const auto gzip = std::filesystem::path(testing::TempDir()) / "eccdb-wp06b1-netlist.v.gz";
   for (const auto& path : {plain, gzip}) {
     VerilogNetlistExporter::write(path, design, library, options);
-    const auto parsed = idb::verilog::compileFiles({path.string()});
+    const auto parsed = eccdb::verilog::compileFiles({path.string()});
     std::filesystem::remove(path);
     ASSERT_TRUE(parsed) << (parsed.diagnostics.empty() ? "" : parsed.diagnostics.front().message);
     EXPECT_EQ(parsed.design->top, "top/core");
@@ -72,13 +72,13 @@ TEST(VerilogNetlistExporterTest, RoundTripsPlainAndGzipWithEscapedNamesAndFilter
     EXPECT_EQ(parsed.design->instances.front().type, "gate/type");
     ASSERT_EQ(parsed.design->ports.size(), 2u);
     EXPECT_EQ(parsed.design->ports.front().range, (std::pair{1, 0}));
-    EXPECT_TRUE(std::ranges::any_of(parsed.design->assignments, [](const auto& a) { return a.source == idb::verilog::oneBit; }));
-    EXPECT_TRUE(std::ranges::any_of(parsed.design->assignments, [](const auto& a) { return a.source == idb::verilog::zeroBit; }));
+    EXPECT_TRUE(std::ranges::any_of(parsed.design->assignments, [](const auto& a) { return a.source == eccdb::verilog::oneBit; }));
+    EXPECT_TRUE(std::ranges::any_of(parsed.design->assignments, [](const auto& a) { return a.source == eccdb::verilog::zeroBit; }));
   }
 
   std::ostringstream pg;
   VerilogNetlistExporter::write(pg, design, library, {.exclude_cell_names = {"FILL"}, .include_pg_nets = true});
-  const auto parsed_pg = idb::verilog::compile(pg.view());
+  const auto parsed_pg = eccdb::verilog::compile(pg.view());
   ASSERT_TRUE(parsed_pg) << (parsed_pg.diagnostics.empty() ? "" : parsed_pg.diagnostics.front().message);
   EXPECT_EQ(parsed_pg.design->instances.size(), 3u);
   EXPECT_TRUE(std::ranges::any_of(parsed_pg.design->ports, [](const auto& port) { return port.name == "VDD"; }));
@@ -121,7 +121,7 @@ TEST(VerilogNetlistExporterTest, KeepsBufferedOutputSeparateFromItsFormerNet)
   EXPECT_NE(text.view().find("u1 (.A(src), .Y(data_internal_1))"), std::string_view::npos);
   EXPECT_NE(text.view().find("u2 (.A(data_internal_1), .Y(copy))"), std::string_view::npos);
   EXPECT_EQ(netlist.net(internal).name, "data");
-  EXPECT_TRUE(idb::verilog::compile(text.view()));
+  EXPECT_TRUE(eccdb::verilog::compile(text.view()));
 }
 
 }  // namespace eccdb

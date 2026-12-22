@@ -3,7 +3,7 @@
 
 #include <string>
 
-namespace idb {
+namespace eccdb {
 
 // PG pins are not signal ports: retain their Liberty identity separately.
 struct LibSupplyPin
@@ -13,4 +13,4 @@ struct LibSupplyPin
   auto operator==(const LibSupplyPin&) const -> bool = default;
 };
 
-}  // namespace idb
+}  // namespace eccdb

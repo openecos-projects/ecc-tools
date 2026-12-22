@@ -19,8 +19,7 @@ endif()
 
 target_include_directories(liberty PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${HOME_UTILITY}
-    ${HOME_THIRDPARTY}/parser/liberty/)
+    ${HOME_UTILITY})
 
 # The parser is shared by iCTS, iSTA and the Tcl/eval drivers, so its regression
 # test lives here rather than in any one operation's test tree.

@@ -35,7 +35,7 @@
 #include "Lib.hh"
 #include "json/json.hpp"
 
-namespace idb {
+namespace eccdb {
 
 namespace {
 
@@ -864,4 +864,4 @@ void LibLibrary::printLibertyLibraryJson(const char* json_file_name)
   }
 }
 
-}  // namespace idb
+}  // namespace eccdb

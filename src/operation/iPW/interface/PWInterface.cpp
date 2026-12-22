@@ -381,7 +381,7 @@ void PWInterface::wrapTimingLibrary()
   Monitor monitor;
   PWLOG.info(Loc::current(), "Starting...");
   LogicExpression::invalidateThreadBddCache();
-  std::vector<idb::LibLibrary*> lib_list;
+  std::vector<eccdb::LibLibrary*> lib_list;
   for (auto* library : _native_power_inputs.liberty_libraries) {
     if (library != nullptr) {
       lib_list.push_back(library);
@@ -392,7 +392,7 @@ void PWInterface::wrapTimingLibrary()
   // 记忆库列表 + 注册按需 wrap 回调（SDC 可能引用未实例化的库 cell）。
   _lib_list = lib_list;
   std::vector<std::string> library_name_list;
-  for (idb::LibLibrary* lib : lib_list) {
+  for (eccdb::LibLibrary* lib : lib_list) {
     if (lib != nullptr && !lib->get_cells().empty()) {
       library_name_list.push_back(lib->get_lib_name());
     }
@@ -415,7 +415,7 @@ void PWInterface::wrapTimingLibrary()
   PWLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void PWInterface::wrapTimingCellMap(const std::vector<idb::LibLibrary*>& lib_list)
+void PWInterface::wrapTimingCellMap(const std::vector<eccdb::LibLibrary*>& lib_list)
 {
   Database& database = PWDM.getDatabase();
   database.get_timing_library().get_cell_map().clear();
@@ -426,8 +426,8 @@ void PWInterface::wrapTimingCellMap(const std::vector<idb::LibLibrary*>& lib_lis
   for (std::pair<const std::string, Instance>& instance_pair : database.get_instance_map()) {
     used_cell_name_set.insert(instance_pair.second.get_cell_name());
   }
-  for (idb::LibLibrary* lib : lib_list) {
-    for (std::unique_ptr<idb::LibCell>& lib_cell : lib->get_cells()) {
+  for (eccdb::LibLibrary* lib : lib_list) {
+    for (std::unique_ptr<eccdb::LibCell>& lib_cell : lib->get_cells()) {
       if (used_cell_name_set.find(lib_cell->get_cell_name()) == used_cell_name_set.end()) {
         continue;
       }
@@ -444,8 +444,8 @@ bool PWInterface::wrapTimingCellByName(const std::string& cell_name)
     return true;
   }
   // 只在 SDC 解析等单线程阶段被调用（峰值窗口并行时不会新增 wrap）。
-  for (idb::LibLibrary* lib : _lib_list) {
-    idb::LibCell* lib_cell = lib->findCell(cell_name.c_str());
+  for (eccdb::LibLibrary* lib : _lib_list) {
+    eccdb::LibCell* lib_cell = lib->findCell(cell_name.c_str());
     if (lib_cell != nullptr) {
       wrapTimingCell(lib_cell);
       return true;
@@ -454,10 +454,10 @@ bool PWInterface::wrapTimingCellByName(const std::string& cell_name)
   return false;
 }
 
-void PWInterface::wrapTimingLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list)
+void PWInterface::wrapTimingLibraryInfo(const std::vector<eccdb::LibLibrary*>& lib_list)
 {
   Database& database = PWDM.getDatabase();
-  idb::LibLibrary* reference_lib = wrapReferenceLib(lib_list);
+  eccdb::LibLibrary* reference_lib = wrapReferenceLib(lib_list);
   if (reference_lib == nullptr) {
     return;
   }
@@ -475,14 +475,14 @@ void PWInterface::wrapTimingLibraryInfo(const std::vector<idb::LibLibrary*>& lib
   timing_library.set_slew_derate_from_library(reference_lib->get_slew_derate_from_library());
 }
 
-idb::LibLibrary* PWInterface::wrapReferenceLib(const std::vector<idb::LibLibrary*>& lib_list)
+eccdb::LibLibrary* PWInterface::wrapReferenceLib(const std::vector<eccdb::LibLibrary*>& lib_list)
 {
   Database& database = PWDM.getDatabase();
-  std::map<idb::LibLibrary*, std::pair<int32_t, int32_t>> lib_usage_map;
+  std::map<eccdb::LibLibrary*, std::pair<int32_t, int32_t>> lib_usage_map;
   for (std::pair<const std::string, Instance>& instance_pair : database.get_instance_map()) {
     Instance& instance = instance_pair.second;
-    for (idb::LibLibrary* lib : lib_list) {
-      idb::LibCell* lib_cell = lib->findCell(instance.get_cell_name().c_str());
+    for (eccdb::LibLibrary* lib : lib_list) {
+      eccdb::LibCell* lib_cell = lib->findCell(instance.get_cell_name().c_str());
       if (lib_cell == nullptr) {
         continue;
       }
@@ -493,10 +493,10 @@ idb::LibLibrary* PWInterface::wrapReferenceLib(const std::vector<idb::LibLibrary
     }
   }
 
-  idb::LibLibrary* reference_lib = nullptr;
+  eccdb::LibLibrary* reference_lib = nullptr;
   std::tuple<int32_t, int32_t, std::string> reference_key;
-  for (std::pair<idb::LibLibrary* const, std::pair<int32_t, int32_t>>& usage_pair : lib_usage_map) {
-    idb::LibLibrary* lib = usage_pair.first;
+  for (std::pair<eccdb::LibLibrary* const, std::pair<int32_t, int32_t>>& usage_pair : lib_usage_map) {
+    eccdb::LibLibrary* lib = usage_pair.first;
     std::pair<int32_t, int32_t>& usage = usage_pair.second;
     std::tuple<int32_t, int32_t, std::string> lib_key = std::make_tuple(usage.second, usage.first, lib->get_lib_name());
     if (reference_lib == nullptr || lib_key > reference_key) {
@@ -513,10 +513,10 @@ idb::LibLibrary* PWInterface::wrapReferenceLib(const std::vector<idb::LibLibrary
   return nullptr;
 }
 
-void PWInterface::wrapTimingCell(idb::LibCell* lib_cell)
+void PWInterface::wrapTimingCell(eccdb::LibCell* lib_cell)
 {
   Database& database = PWDM.getDatabase();
-  idb::LibLibrary* lib_library = lib_cell->get_owner_lib();
+  eccdb::LibLibrary* lib_library = lib_cell->get_owner_lib();
   TimingCell timing_cell;
   timing_cell.set_library_name(lib_library->get_lib_name());
   timing_cell.set_area(lib_cell->get_cell_area());
@@ -538,11 +538,11 @@ void PWInterface::wrapTimingCell(idb::LibCell* lib_cell)
   timing_cell.set_output_threshold_pct_fall(lib_library->get_output_threshold_pct_fall());
   timing_cell.set_slew_derate_from_library(lib_library->get_slew_derate_from_library());
 
-  for (std::unique_ptr<idb::LibPort>& lib_port : lib_cell->get_cell_ports()) {
+  for (std::unique_ptr<eccdb::LibPort>& lib_port : lib_cell->get_cell_ports()) {
     wrapTimingCellPort(timing_cell, lib_port.get());
   }
-  for (std::unique_ptr<idb::LibPortBus>& lib_bus : lib_cell->get_cell_buses()) {
-    for (std::unique_ptr<idb::LibPort>& lib_port : lib_bus->get_ports()) {
+  for (std::unique_ptr<eccdb::LibPortBus>& lib_bus : lib_cell->get_cell_buses()) {
+    for (std::unique_ptr<eccdb::LibPort>& lib_port : lib_bus->get_ports()) {
       wrapTimingCellPort(timing_cell, lib_port.get());
     }
   }
@@ -553,26 +553,26 @@ void PWInterface::wrapTimingCell(idb::LibCell* lib_cell)
   normalizeLibertyPowerTables(timing_cell);
   wrapTimingCellPowerConditions(timing_cell);
 
-  for (std::unique_ptr<idb::LibArcSet>& lib_arc_set : lib_cell->get_cell_arcs()) {
+  for (std::unique_ptr<eccdb::LibArcSet>& lib_arc_set : lib_cell->get_cell_arcs()) {
     wrapTimingCellArc(timing_cell, lib_arc_set.get());
   }
 
   database.get_timing_library().get_cell_map()[lib_cell->get_cell_name()] = timing_cell;
 }
 
-void PWInterface::wrapTimingCellPort(TimingCell& timing_cell, idb::LibPort* lib_port)
+void PWInterface::wrapTimingCellPort(TimingCell& timing_cell, eccdb::LibPort* lib_port)
 {
   std::string port_name = lib_port->get_port_name();
   TimingCellPort timing_cell_port;
   timing_cell_port.set_related_power_pin(lib_port->get_related_power_pin());
   timing_cell_port.set_capacitance(lib_port->get_port_cap());
-  for (idb::AnalysisMode analysis_mode : {idb::AnalysisMode::kMax, idb::AnalysisMode::kMin}) {
-    for (idb::TransType trans_type : {idb::TransType::kRise, idb::TransType::kFall}) {
+  for (eccdb::AnalysisMode analysis_mode : {eccdb::AnalysisMode::kMax, eccdb::AnalysisMode::kMin}) {
+    for (eccdb::TransType trans_type : {eccdb::TransType::kRise, eccdb::TransType::kFall}) {
       std::optional<double> port_cap = lib_port->get_port_cap(analysis_mode, trans_type);
       if (port_cap) {
         AnalysisType sta_analysis_type
-            = analysis_mode == idb::AnalysisMode::kMin ? AnalysisType::kMin : AnalysisType::kMax;
-        TransType sta_trans_type = trans_type == idb::TransType::kFall ? TransType::kFall : TransType::kRise;
+            = analysis_mode == eccdb::AnalysisMode::kMin ? AnalysisType::kMin : AnalysisType::kMax;
+        TransType sta_trans_type = trans_type == eccdb::TransType::kFall ? TransType::kFall : TransType::kRise;
         timing_cell_port.get_trans_capacitance_map()[sta_analysis_type][sta_trans_type] = *port_cap;
       }
     }
@@ -586,9 +586,9 @@ void PWInterface::wrapTimingCellPort(TimingCell& timing_cell, idb::LibPort* lib_
   timing_cell.get_port_map()[port_name] = timing_cell_port;
 }
 
-void PWInterface::wrapTimingCellSequential(TimingCell& timing_cell, const idb::LibCell* lib_cell)
+void PWInterface::wrapTimingCellSequential(TimingCell& timing_cell, const eccdb::LibCell* lib_cell)
 {
-  for (const idb::LibSequential& lib_sequential : lib_cell->get_sequentials()) {
+  for (const eccdb::LibSequential& lib_sequential : lib_cell->get_sequentials()) {
     const std::vector<std::string>& state_variables = lib_sequential.state_variables;
     if (state_variables.empty()) {
       continue;
@@ -611,26 +611,26 @@ void PWInterface::wrapTimingCellSequential(TimingCell& timing_cell, const idb::L
   }
 }
 
-void PWInterface::wrapTimingCellPower(TimingCell& timing_cell, idb::LibCell* lib_cell)
+void PWInterface::wrapTimingCellPower(TimingCell& timing_cell, eccdb::LibCell* lib_cell)
 {
-  idb::LibLibrary* lib_library = lib_cell->get_owner_lib();
-  for (std::unique_ptr<idb::LibPowerArcSet>& lib_power_arc_set : lib_cell->get_cell_power_arcs()) {
-    for (std::unique_ptr<idb::LibPowerArc>& lib_power_arc : lib_power_arc_set->get_power_arcs()) {
+  eccdb::LibLibrary* lib_library = lib_cell->get_owner_lib();
+  for (std::unique_ptr<eccdb::LibPowerArcSet>& lib_power_arc_set : lib_cell->get_cell_power_arcs()) {
+    for (std::unique_ptr<eccdb::LibPowerArc>& lib_power_arc : lib_power_arc_set->get_power_arcs()) {
       timing_cell.get_power_arc_list().push_back(wrapTimingPowerArc(lib_power_arc.get()));
     }
   }
-  for (std::unique_ptr<idb::LibPort>& lib_port : lib_cell->get_cell_ports()) {
+  for (std::unique_ptr<eccdb::LibPort>& lib_port : lib_cell->get_cell_ports()) {
     std::string port_name = lib_port->get_port_name();
-    for (std::unique_ptr<idb::LibInternalPowerInfo>& internal_power_info : lib_port->get_internal_powers()) {
+    for (std::unique_ptr<eccdb::LibInternalPowerInfo>& internal_power_info : lib_port->get_internal_powers()) {
       timing_cell.get_power_arc_list().push_back(
           wrapTimingPortPowerArc(internal_power_info.get(), port_name, lib_library)
       );
     }
   }
-  for (std::unique_ptr<idb::LibPortBus>& lib_bus : lib_cell->get_cell_buses()) {
-    for (std::unique_ptr<idb::LibPort>& lib_port : lib_bus->get_ports()) {
+  for (std::unique_ptr<eccdb::LibPortBus>& lib_bus : lib_cell->get_cell_buses()) {
+    for (std::unique_ptr<eccdb::LibPort>& lib_port : lib_bus->get_ports()) {
       std::string port_name = lib_port->get_port_name();
-      for (std::unique_ptr<idb::LibInternalPowerInfo>& internal_power_info : lib_port->get_internal_powers()) {
+      for (std::unique_ptr<eccdb::LibInternalPowerInfo>& internal_power_info : lib_port->get_internal_powers()) {
         timing_cell.get_power_arc_list().push_back(
             wrapTimingPortPowerArc(internal_power_info.get(), port_name, lib_library)
         );
@@ -639,9 +639,9 @@ void PWInterface::wrapTimingCellPower(TimingCell& timing_cell, idb::LibCell* lib
   }
 }
 
-void PWInterface::wrapTimingCellLeakagePower(TimingCell& timing_cell, idb::LibCell* lib_cell)
+void PWInterface::wrapTimingCellLeakagePower(TimingCell& timing_cell, eccdb::LibCell* lib_cell)
 {
-  for (std::unique_ptr<idb::LibLeakagePower>& lib_leakage_power : lib_cell->get_leakage_power_list()) {
+  for (std::unique_ptr<eccdb::LibLeakagePower>& lib_leakage_power : lib_cell->get_leakage_power_list()) {
     timing_cell.get_leakage_power_list().push_back(wrapTimingLeakagePower(lib_leakage_power.get()));
   }
 }
@@ -670,10 +670,10 @@ void PWInterface::wrapTimingCellPowerConditions(TimingCell& timing_cell)
   }
 }
 
-TimingPowerArc PWInterface::wrapTimingPowerArc(idb::LibPowerArc* lib_power_arc)
+TimingPowerArc PWInterface::wrapTimingPowerArc(eccdb::LibPowerArc* lib_power_arc)
 {
-  idb::LibInternalPowerInfo* internal_power_info = lib_power_arc->get_internal_power_info().get();
-  idb::LibLibrary* lib_library = lib_power_arc->get_owner_cell()->get_owner_lib();
+  eccdb::LibInternalPowerInfo* internal_power_info = lib_power_arc->get_internal_power_info().get();
+  eccdb::LibLibrary* lib_library = lib_power_arc->get_owner_cell()->get_owner_lib();
   TimingPowerArc timing_power_arc;
   timing_power_arc.set_source_port(lib_power_arc->get_src_port());
   timing_power_arc.set_sink_port(lib_power_arc->get_snk_port());
@@ -682,9 +682,9 @@ TimingPowerArc PWInterface::wrapTimingPowerArc(idb::LibPowerArc* lib_power_arc)
   timing_power_arc.set_when_expression(wrapLogicExpression(when_string));
   // Match the conditional timing arc, since XOR/mux paths can change sense
   // with their side inputs. Clock-to-Q tables always use the active clock edge.
-  idb::LibArc* matched_arc = nullptr;
-  for (std::unique_ptr<idb::LibArcSet>& lib_arc_set : lib_power_arc->get_owner_cell()->get_cell_arcs()) {
-    for (std::unique_ptr<idb::LibArc>& lib_arc : lib_arc_set->get_arcs()) {
+  eccdb::LibArc* matched_arc = nullptr;
+  for (std::unique_ptr<eccdb::LibArcSet>& lib_arc_set : lib_power_arc->get_owner_cell()->get_cell_arcs()) {
+    for (std::unique_ptr<eccdb::LibArc>& lib_arc : lib_arc_set->get_arcs()) {
       if (timing_power_arc.get_source_port() != lib_arc->get_src_port()
           || timing_power_arc.get_sink_port() != lib_arc->get_snk_port()) {
         continue;
@@ -703,9 +703,9 @@ TimingPowerArc PWInterface::wrapTimingPowerArc(idb::LibPowerArc* lib_power_arc)
   if (matched_arc != nullptr) {
     timing_power_arc.set_source_sense(wrapTimingArcSense(matched_arc));
     timing_power_arc.set_source_transition(wrapTriggerTransType(matched_arc));
-    if (matched_arc->get_timing_type() == idb::LibArc::TimingType::kClear) {
+    if (matched_arc->get_timing_type() == eccdb::LibArc::TimingType::kClear) {
       timing_power_arc.set_sink_transition(TransType::kFall);
-    } else if (matched_arc->get_timing_type() == idb::LibArc::TimingType::kPreset) {
+    } else if (matched_arc->get_timing_type() == eccdb::LibArc::TimingType::kPreset) {
       timing_power_arc.set_sink_transition(TransType::kRise);
     }
   }
@@ -716,9 +716,9 @@ TimingPowerArc PWInterface::wrapTimingPowerArc(idb::LibPowerArc* lib_power_arc)
 }
 
 TimingPowerArc PWInterface::wrapTimingPortPowerArc(
-    idb::LibInternalPowerInfo* internal_power_info,
+    eccdb::LibInternalPowerInfo* internal_power_info,
     std::string& port_name,
-    idb::LibLibrary* lib_library
+    eccdb::LibLibrary* lib_library
 )
 {
   TimingPowerArc timing_power_arc;
@@ -732,15 +732,15 @@ TimingPowerArc PWInterface::wrapTimingPortPowerArc(
   return timing_power_arc;
 }
 
-void PWInterface::wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, idb::LibTableModel* power_table_model)
+void PWInterface::wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, eccdb::LibTableModel* power_table_model)
 {
   if (power_table_model == nullptr || !power_table_model->isPowerModel()) {
     return;
   }
-  idb::LibTable* rise_power_table
-      = power_table_model->getTable(CAST_POWER_TYPE_TO_INDEX(idb::LibTable::TableType::kRisePower));
-  idb::LibTable* fall_power_table
-      = power_table_model->getTable(CAST_POWER_TYPE_TO_INDEX(idb::LibTable::TableType::kFallPower));
+  eccdb::LibTable* rise_power_table
+      = power_table_model->getTable(CAST_POWER_TYPE_TO_INDEX(eccdb::LibTable::TableType::kRisePower));
+  eccdb::LibTable* fall_power_table
+      = power_table_model->getTable(CAST_POWER_TYPE_TO_INDEX(eccdb::LibTable::TableType::kFallPower));
   if (rise_power_table != nullptr) {
     timing_power_arc.get_energy_table_map()[TransType::kRise] = wrapTimingTable(rise_power_table);
   }
@@ -749,7 +749,7 @@ void PWInterface::wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, idb:
   }
 }
 
-TimingLeakagePower PWInterface::wrapTimingLeakagePower(idb::LibLeakagePower* lib_leakage_power)
+TimingLeakagePower PWInterface::wrapTimingLeakagePower(eccdb::LibLeakagePower* lib_leakage_power)
 {
   TimingLeakagePower timing_leakage_power;
   timing_leakage_power.set_related_pg_port(lib_leakage_power->get_related_pg_port());
@@ -765,7 +765,7 @@ LogicExpression PWInterface::wrapLogicExpression(const std::string& expression_s
   if (expression_string.empty()) {
     return logic_expression;
   }
-  idb::LibertyExprBuilder expression_builder(expression_string.c_str());
+  eccdb::LibertyExprBuilder expression_builder(expression_string.c_str());
   expression_builder.execute();
   LibertyExpr* liberty_expr = expression_builder.get_result_expr();
   if (liberty_expr == nullptr) {
@@ -826,9 +826,9 @@ LogicOperationType PWInterface::wrapLogicOperationType(const int32_t liberty_exp
   return LogicOperationType::kNone;
 }
 
-void PWInterface::wrapTimingCellArc(TimingCell& timing_cell, idb::LibArcSet* lib_arc_set)
+void PWInterface::wrapTimingCellArc(TimingCell& timing_cell, eccdb::LibArcSet* lib_arc_set)
 {
-  idb::LibArc* lib_arc = lib_arc_set->front();
+  eccdb::LibArc* lib_arc = lib_arc_set->front();
   if (isTimingDelayArc(lib_arc)) {
     TimingCellArc timing_cell_arc = wrapDelayArc(lib_arc_set);
     timing_cell_arc.set_is_timing_graph_arc(lib_arc->isDelayArc());
@@ -841,23 +841,23 @@ void PWInterface::wrapTimingCellArc(TimingCell& timing_cell, idb::LibArcSet* lib
   }
 }
 
-bool PWInterface::isTimingDelayArc(idb::LibArc* lib_arc)
+bool PWInterface::isTimingDelayArc(eccdb::LibArc* lib_arc)
 {
   if (lib_arc->isDelayArc() || lib_arc->isClearPresetArc()) {
     return true;
   }
-  idb::LibArc::TimingType timing_type = lib_arc->get_timing_type();
-  return timing_type == idb::LibArc::TimingType::kThreeStateEnable
-         || timing_type == idb::LibArc::TimingType::kThreeStateEnableRise
-         || timing_type == idb::LibArc::TimingType::kThreeStateEnableFall
-         || timing_type == idb::LibArc::TimingType::kThreeStateDisable
-         || timing_type == idb::LibArc::TimingType::kThreeStateDisableRise
-         || timing_type == idb::LibArc::TimingType::kThreeStateDisableFall;
+  eccdb::LibArc::TimingType timing_type = lib_arc->get_timing_type();
+  return timing_type == eccdb::LibArc::TimingType::kThreeStateEnable
+         || timing_type == eccdb::LibArc::TimingType::kThreeStateEnableRise
+         || timing_type == eccdb::LibArc::TimingType::kThreeStateEnableFall
+         || timing_type == eccdb::LibArc::TimingType::kThreeStateDisable
+         || timing_type == eccdb::LibArc::TimingType::kThreeStateDisableRise
+         || timing_type == eccdb::LibArc::TimingType::kThreeStateDisableFall;
 }
 
-TimingCellArc PWInterface::wrapDelayArc(idb::LibArcSet* lib_arc_set)
+TimingCellArc PWInterface::wrapDelayArc(eccdb::LibArcSet* lib_arc_set)
 {
-  idb::LibArc* lib_arc = lib_arc_set->front();
+  eccdb::LibArc* lib_arc = lib_arc_set->front();
   TimingCellArc timing_cell_arc;
   timing_cell_arc.set_source_port(lib_arc->get_src_port());
   timing_cell_arc.set_sink_port(lib_arc->get_snk_port());
@@ -867,10 +867,10 @@ TimingCellArc PWInterface::wrapDelayArc(idb::LibArcSet* lib_arc_set)
   return timing_cell_arc;
 }
 
-std::vector<TimingArc> PWInterface::wrapTimingArcList(idb::LibArcSet* lib_arc_set)
+std::vector<TimingArc> PWInterface::wrapTimingArcList(eccdb::LibArcSet* lib_arc_set)
 {
   std::vector<TimingArc> timing_arc_list;
-  for (std::unique_ptr<idb::LibArc>& lib_arc : lib_arc_set->get_arcs()) {
+  for (std::unique_ptr<eccdb::LibArc>& lib_arc : lib_arc_set->get_arcs()) {
     if (lib_arc->isDisableArc()) {
       continue;
     }
@@ -880,10 +880,10 @@ std::vector<TimingArc> PWInterface::wrapTimingArcList(idb::LibArcSet* lib_arc_se
   return timing_arc_list;
 }
 
-TimingArc PWInterface::wrapTimingArc(idb::LibArc* lib_arc)
+TimingArc PWInterface::wrapTimingArc(eccdb::LibArc* lib_arc)
 {
   TimingArc timing_arc;
-  idb::LibLibrary* lib_library = lib_arc->get_owner_cell()->get_owner_lib();
+  eccdb::LibLibrary* lib_library = lib_arc->get_owner_cell()->get_owner_lib();
   timing_arc.set_sense(wrapTimingArcSense(lib_arc));
   timing_arc.set_when_expression(wrapLogicExpression(lib_arc->get_when()));
   timing_arc.set_trigger_trans_type(wrapTriggerTransType(lib_arc));
@@ -903,19 +903,19 @@ TimingArc PWInterface::wrapTimingArc(idb::LibArc* lib_arc)
   return timing_arc;
 }
 
-void PWInterface::wrapTimingArcTable(TimingArc& timing_arc, idb::LibArc* lib_arc)
+void PWInterface::wrapTimingArcTable(TimingArc& timing_arc, eccdb::LibArc* lib_arc)
 {
-  idb::LibTableModel* table_model = lib_arc->get_table_model();
+  eccdb::LibTableModel* table_model = lib_arc->get_table_model();
   if (table_model == nullptr) {
     return;
   }
   if (table_model->isDelayModel()) {
-    idb::LibTable* rise_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kCellRise));
-    idb::LibTable* fall_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kCellFall));
-    idb::LibTable* rise_slew_table
-        = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kRiseTransition));
-    idb::LibTable* fall_slew_table
-        = table_model->getTable(CAST_TYPE_TO_INDEX(idb::LibTable::TableType::kFallTransition));
+    eccdb::LibTable* rise_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kCellRise));
+    eccdb::LibTable* fall_delay_table = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kCellFall));
+    eccdb::LibTable* rise_slew_table
+        = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kRiseTransition));
+    eccdb::LibTable* fall_slew_table
+        = table_model->getTable(CAST_TYPE_TO_INDEX(eccdb::LibTable::TableType::kFallTransition));
     if (rise_delay_table != nullptr) {
       timing_arc.get_delay_table_map()[TransType::kRise] = wrapTimingTable(rise_delay_table);
     }
@@ -932,12 +932,12 @@ void PWInterface::wrapTimingArcTable(TimingArc& timing_arc, idb::LibArc* lib_arc
   }
 }
 
-TimingTable PWInterface::wrapTimingTable(idb::LibTable* lib_table)
+TimingTable PWInterface::wrapTimingTable(eccdb::LibTable* lib_table)
 {
   TimingTable timing_table;
   timing_table.set_variable_type1(wrapTimingTableVariableType(lib_table));
   std::vector<std::vector<double>> axis_list;
-  for (std::unique_ptr<idb::LibAxis>& lib_axis : lib_table->get_axes()) {
+  for (std::unique_ptr<eccdb::LibAxis>& lib_axis : lib_table->get_axes()) {
     axis_list.push_back(lib_axis->get_axis_values());
   }
   timing_table.set_axis_list(axis_list);
@@ -945,50 +945,50 @@ TimingTable PWInterface::wrapTimingTable(idb::LibTable* lib_table)
   return timing_table;
 }
 
-TimingTableVariableType PWInterface::wrapTimingTableVariableType(idb::LibTable* lib_table)
+TimingTableVariableType PWInterface::wrapTimingTableVariableType(eccdb::LibTable* lib_table)
 {
-  idb::LibLutTableTemplate* table_template = lib_table->get_table_template();
+  eccdb::LibLutTableTemplate* table_template = lib_table->get_table_template();
   if (table_template == nullptr) {
     return TimingTableVariableType::kNone;
   }
-  std::optional<idb::LibLutTableTemplate::Variable> variable = table_template->get_template_variable1();
+  std::optional<eccdb::LibLutTableTemplate::Variable> variable = table_template->get_template_variable1();
   if (!variable) {
     return TimingTableVariableType::kNone;
   }
-  if (*variable == idb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE) {
+  if (*variable == eccdb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE) {
     return TimingTableVariableType::kOutputCapacitance;
   }
-  if (*variable == idb::LibLutTableTemplate::Variable::CONSTRAINED_PIN_TRANSITION) {
+  if (*variable == eccdb::LibLutTableTemplate::Variable::CONSTRAINED_PIN_TRANSITION) {
     return TimingTableVariableType::kConstrainedTransition;
   }
-  if (*variable == idb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION
-      || *variable == idb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION
-      || *variable == idb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME) {
+  if (*variable == eccdb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION
+      || *variable == eccdb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION
+      || *variable == eccdb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME) {
     return TimingTableVariableType::kInputTransition;
   }
   return TimingTableVariableType::kNone;
 }
 
-double PWInterface::wrapLibTimeUnitScale(idb::LibLibrary* lib_library)
+double PWInterface::wrapLibTimeUnitScale(eccdb::LibLibrary* lib_library)
 {
-  if (lib_library->get_time_unit() == idb::TimeUnit::kPS) {
+  if (lib_library->get_time_unit() == eccdb::TimeUnit::kPS) {
     return 1e3;
   }
-  if (lib_library->get_time_unit() == idb::TimeUnit::kFS) {
+  if (lib_library->get_time_unit() == eccdb::TimeUnit::kFS) {
     return 1e6;
   }
   return 1.0;
 }
 
-double PWInterface::wrapLibCapUnitScale(idb::LibLibrary* lib_library)
+double PWInterface::wrapLibCapUnitScale(eccdb::LibLibrary* lib_library)
 {
-  if (lib_library->get_cap_unit() == idb::CapacitiveUnit::kFF) {
-    return static_cast<double>(idb::g_pf2ff);
+  if (lib_library->get_cap_unit() == eccdb::CapacitiveUnit::kFF) {
+    return static_cast<double>(eccdb::g_pf2ff);
   }
   return 1.0;
 }
 
-TimingArcSense PWInterface::wrapTimingArcSense(idb::LibArc* lib_arc)
+TimingArcSense PWInterface::wrapTimingArcSense(eccdb::LibArc* lib_arc)
 {
   if (lib_arc->isNegativeArc()) {
     return TimingArcSense::kNegative;
@@ -999,7 +999,7 @@ TimingArcSense PWInterface::wrapTimingArcSense(idb::LibArc* lib_arc)
   return TimingArcSense::kPositive;
 }
 
-TransType PWInterface::wrapTriggerTransType(idb::LibArc* lib_arc)
+TransType PWInterface::wrapTriggerTransType(eccdb::LibArc* lib_arc)
 {
   if (lib_arc->isFallingTriggerArc()) {
     return TransType::kFall;

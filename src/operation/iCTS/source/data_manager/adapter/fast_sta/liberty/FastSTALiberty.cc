@@ -42,16 +42,16 @@ namespace {
 
 constexpr double kMilliwattToWatt = 1.0 / 1000.0;
 
-auto convertLibCapToPf(idb::LibCell* lib_cell, double cap_value) -> double
+auto convertLibCapToPf(eccdb::LibCell* lib_cell, double cap_value) -> double
 {
   auto* owner_lib = lib_cell != nullptr ? lib_cell->get_owner_lib() : nullptr;
   if (owner_lib == nullptr) {
     return cap_value;
   }
-  return idb::ConvertCapUnit(owner_lib->get_cap_unit(), idb::CapacitiveUnit::kPF, cap_value);
+  return eccdb::ConvertCapUnit(owner_lib->get_cap_unit(), eccdb::CapacitiveUnit::kPF, cap_value);
 }
 
-auto convertLibTimeToNs(idb::LibCell* lib_cell, double time_value) -> double
+auto convertLibTimeToNs(eccdb::LibCell* lib_cell, double time_value) -> double
 {
   auto* owner_lib = lib_cell != nullptr ? lib_cell->get_owner_lib() : nullptr;
   if (owner_lib == nullptr) {
@@ -60,7 +60,7 @@ auto convertLibTimeToNs(idb::LibCell* lib_cell, double time_value) -> double
   return owner_lib->convert_time_unit_to_ns(time_value);
 }
 
-auto queryLibPortCapacitancePf(idb::LibCell* lib_cell, idb::LibPort* lib_port) -> std::optional<double>
+auto queryLibPortCapacitancePf(eccdb::LibCell* lib_cell, eccdb::LibPort* lib_port) -> std::optional<double>
 {
   if (lib_cell == nullptr || lib_port == nullptr || (lib_port->isInput() == 0U && lib_port->isInout() == 0U)) {
     return std::nullopt;
@@ -76,10 +76,10 @@ auto queryLibPortCapacitancePf(idb::LibCell* lib_cell, idb::LibPort* lib_port) -
   if (lib_port->has_port_cap()) {
     consider_cap(lib_port->get_port_cap());
   }
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMax, idb::TransType::kRise));
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMax, idb::TransType::kFall));
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMin, idb::TransType::kRise));
-  consider_cap(lib_port->get_port_cap(idb::AnalysisMode::kMin, idb::TransType::kFall));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMax, eccdb::TransType::kRise));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMax, eccdb::TransType::kFall));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMin, eccdb::TransType::kRise));
+  consider_cap(lib_port->get_port_cap(eccdb::AnalysisMode::kMin, eccdb::TransType::kFall));
   if (!cap_value.has_value()) {
     return std::nullopt;
   }
@@ -87,14 +87,14 @@ auto queryLibPortCapacitancePf(idb::LibCell* lib_cell, idb::LibPort* lib_port) -
   return std::isfinite(cap_pf) && cap_pf >= 0.0 ? std::optional<double>{cap_pf} : std::nullopt;
 }
 
-auto queryLibPortCapacitanceProfilePf(idb::LibPort* lib_port) -> std::optional<std::array<std::array<double, 2U>, 2U>>
+auto queryLibPortCapacitanceProfilePf(eccdb::LibPort* lib_port) -> std::optional<std::array<std::array<double, 2U>, 2U>>
 {
   if (lib_port == nullptr) {
     return std::nullopt;
   }
   std::array<std::array<double, 2U>, 2U> profile{};
-  for (const auto& [analysis_index, analysis] : {std::pair{0U, idb::AnalysisMode::kMin}, std::pair{1U, idb::AnalysisMode::kMax}}) {
-    for (const auto& [transition_index, transition] : {std::pair{0U, idb::TransType::kRise}, std::pair{1U, idb::TransType::kFall}}) {
+  for (const auto& [analysis_index, analysis] : {std::pair{0U, eccdb::AnalysisMode::kMin}, std::pair{1U, eccdb::AnalysisMode::kMax}}) {
+    for (const auto& [transition_index, transition] : {std::pair{0U, eccdb::TransType::kRise}, std::pair{1U, eccdb::TransType::kFall}}) {
       auto value = lib_port->get_port_cap(analysis, transition);
       if (!value.has_value() && lib_port->has_port_cap()) {
         value = lib_port->get_port_cap();
@@ -108,10 +108,10 @@ auto queryLibPortCapacitanceProfilePf(idb::LibPort* lib_port) -> std::optional<s
   return profile;
 }
 
-auto matchingArcSets(idb::LibCell* lib_cell, const std::string& input_port_name, const std::string& output_port_name,
-                     std::optional<idb::LibArc::TimingType> timing_type) -> std::vector<idb::LibArcSet*>
+auto matchingArcSets(eccdb::LibCell* lib_cell, const std::string& input_port_name, const std::string& output_port_name,
+                     std::optional<eccdb::LibArc::TimingType> timing_type) -> std::vector<eccdb::LibArcSet*>
 {
-  std::vector<idb::LibArcSet*> result;
+  std::vector<eccdb::LibArcSet*> result;
   if (lib_cell == nullptr || input_port_name.empty() || output_port_name.empty()) {
     return result;
   }
@@ -126,8 +126,8 @@ auto matchingArcSets(idb::LibCell* lib_cell, const std::string& input_port_name,
     }
     const auto type = representative->get_timing_type();
     const bool type_matches = timing_type.has_value() ? type == *timing_type
-                                                      : type == idb::LibArc::TimingType::kDefault || type == idb::LibArc::TimingType::kComb
-                                                            || type == idb::LibArc::TimingType::kCombRise || type == idb::LibArc::TimingType::kCombFall;
+                                                      : type == eccdb::LibArc::TimingType::kDefault || type == eccdb::LibArc::TimingType::kComb
+                                                            || type == eccdb::LibArc::TimingType::kCombRise || type == eccdb::LibArc::TimingType::kCombFall;
     if (type_matches) {
       result.push_back(arc_set);
     }
@@ -135,22 +135,22 @@ auto matchingArcSets(idb::LibCell* lib_cell, const std::string& input_port_name,
   return result;
 }
 
-auto toFastStaAxisKind(idb::LibLutTableTemplate::Variable variable) -> FastStaLibertyAxisKind
+auto toFastStaAxisKind(eccdb::LibLutTableTemplate::Variable variable) -> FastStaLibertyAxisKind
 {
   switch (variable) {
-    case idb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION:
-    case idb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION:
-    case idb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME:
+    case eccdb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION:
+    case eccdb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION:
+    case eccdb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME:
       return FastStaLibertyAxisKind::kInputSlew;
-    case idb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE:
-    case idb::LibLutTableTemplate::Variable::EQUAL_OR_OPPOSITE_OUTPUT_NET_CAPACITANCE:
+    case eccdb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE:
+    case eccdb::LibLutTableTemplate::Variable::EQUAL_OR_OPPOSITE_OUTPUT_NET_CAPACITANCE:
       return FastStaLibertyAxisKind::kOutputLoad;
     default:
       return FastStaLibertyAxisKind::kUnknown;
   }
 }
 
-auto convertTableAxisValue(idb::LibCell* lib_cell, idb::LibLutTableTemplate::Variable variable, double value) -> double
+auto convertTableAxisValue(eccdb::LibCell* lib_cell, eccdb::LibLutTableTemplate::Variable variable, double value) -> double
 {
   auto* owner_lib = lib_cell != nullptr ? lib_cell->get_owner_lib() : nullptr;
   if (owner_lib == nullptr) {
@@ -168,7 +168,7 @@ auto convertTableAxisValue(idb::LibCell* lib_cell, idb::LibLutTableTemplate::Var
   return value;
 }
 
-auto convertTableValue(idb::LibCell* lib_cell, FastStaLibertyTableKind kind, double value) -> double
+auto convertTableValue(eccdb::LibCell* lib_cell, FastStaLibertyTableKind kind, double value) -> double
 {
   switch (kind) {
     case FastStaLibertyTableKind::kCellDelay:
@@ -180,7 +180,7 @@ auto convertTableValue(idb::LibCell* lib_cell, FastStaLibertyTableKind kind, dou
   return value;
 }
 
-auto appendAxis(idb::LibCell* lib_cell, idb::LibTable* table, std::optional<idb::LibLutTableTemplate::Variable> variable, unsigned axis_index,
+auto appendAxis(eccdb::LibCell* lib_cell, eccdb::LibTable* table, std::optional<eccdb::LibLutTableTemplate::Variable> variable, unsigned axis_index,
                 FastStaLibertyTable& table_record) -> void
 {
   if (!variable.has_value() || axis_index >= table->get_axes().size()) {
@@ -197,7 +197,7 @@ auto appendAxis(idb::LibCell* lib_cell, idb::LibTable* table, std::optional<idb:
   table_record.axes.push_back(std::move(axis));
 }
 
-auto extractTable(idb::LibCell* lib_cell, idb::LibTable* table, FastStaLibertyTableKind kind, FastStaTransition transition) -> FastStaLibertyTable
+auto extractTable(eccdb::LibCell* lib_cell, eccdb::LibTable* table, FastStaLibertyTableKind kind, FastStaTransition transition) -> FastStaLibertyTable
 {
   FastStaLibertyTable table_record;
   table_record.kind = kind;
@@ -220,7 +220,7 @@ auto extractTable(idb::LibCell* lib_cell, idb::LibTable* table, FastStaLibertyTa
   return table_record;
 }
 
-auto appendDelayTable(idb::LibCell* lib_cell, idb::LibDelayTableModel* delay_model, idb::LibTable::TableType table_type, FastStaLibertyTableKind kind,
+auto appendDelayTable(eccdb::LibCell* lib_cell, eccdb::LibDelayTableModel* delay_model, eccdb::LibTable::TableType table_type, FastStaLibertyTableKind kind,
                       FastStaTransition transition, std::vector<FastStaLibertyTable>& tables) -> void
 {
   auto* table = delay_model != nullptr ? delay_model->getTable(static_cast<int>(table_type)) : nullptr;
@@ -233,7 +233,7 @@ auto appendDelayTable(idb::LibCell* lib_cell, idb::LibDelayTableModel* delay_mod
   }
 }
 
-auto appendPowerTable(idb::LibCell* lib_cell, idb::LibPowerTableModel* power_model, idb::LibTable::TableType table_type, FastStaTransition transition,
+auto appendPowerTable(eccdb::LibCell* lib_cell, eccdb::LibPowerTableModel* power_model, eccdb::LibTable::TableType table_type, FastStaTransition transition,
                       std::vector<FastStaLibertyTable>& tables) -> void
 {
   auto* table = power_model != nullptr ? power_model->getTable(CAST_POWER_TYPE_TO_INDEX(table_type)) : nullptr;
@@ -246,7 +246,7 @@ auto appendPowerTable(idb::LibCell* lib_cell, idb::LibPowerTableModel* power_mod
   }
 }
 
-auto calcLeakagePowerW(idb::LibCell* lib_cell) -> std::optional<double>
+auto calcLeakagePowerW(eccdb::LibCell* lib_cell) -> std::optional<double>
 {
   if (lib_cell == nullptr) {
     return std::nullopt;
@@ -274,12 +274,12 @@ auto percentOrDefault(double value, double default_value) -> double
   return value > 0.0 && value < 1.0 ? value : default_value;
 }
 
-auto findBestTimingArc(idb::LibArcSet* arc_set) -> idb::LibArc*
+auto findBestTimingArc(eccdb::LibArcSet* arc_set) -> eccdb::LibArc*
 {
   if (arc_set == nullptr) {
     return nullptr;
   }
-  idb::LibArc* first_enabled = nullptr;
+  eccdb::LibArc* first_enabled = nullptr;
   for (const auto& arc_holder : arc_set->get_arcs()) {
     auto* arc = arc_holder.get();
     if (arc == nullptr || arc->isDisableArc() != 0U) {
@@ -295,7 +295,7 @@ auto findBestTimingArc(idb::LibArcSet* arc_set) -> idb::LibArc*
   return first_enabled;
 }
 
-auto appendPowerArcTables(idb::LibCell* lib_cell, idb::LibPowerArcSet* power_arc_set, FastStaLibertyArc& arc_record) -> void
+auto appendPowerArcTables(eccdb::LibCell* lib_cell, eccdb::LibPowerArcSet* power_arc_set, FastStaLibertyArc& arc_record) -> void
 {
   if (power_arc_set == nullptr) {
     return;
@@ -303,16 +303,16 @@ auto appendPowerArcTables(idb::LibCell* lib_cell, idb::LibPowerArcSet* power_arc
   for (const auto& power_arc_holder : power_arc_set->get_power_arcs()) {
     auto* power_arc = power_arc_holder.get();
     auto* internal_power = power_arc != nullptr && power_arc->get_internal_power_info() != nullptr ? power_arc->get_internal_power_info().get() : nullptr;
-    auto* power_model = internal_power != nullptr ? dynamic_cast<idb::LibPowerTableModel*>(internal_power->get_power_table_model()) : nullptr;
+    auto* power_model = internal_power != nullptr ? dynamic_cast<eccdb::LibPowerTableModel*>(internal_power->get_power_table_model()) : nullptr;
     if (power_model == nullptr) {
       continue;
     }
-    appendPowerTable(lib_cell, power_model, idb::LibTable::TableType::kRisePower, FastStaTransition::kRise, arc_record.internal_power_tables);
-    appendPowerTable(lib_cell, power_model, idb::LibTable::TableType::kFallPower, FastStaTransition::kFall, arc_record.internal_power_tables);
+    appendPowerTable(lib_cell, power_model, eccdb::LibTable::TableType::kRisePower, FastStaTransition::kRise, arc_record.internal_power_tables);
+    appendPowerTable(lib_cell, power_model, eccdb::LibTable::TableType::kFallPower, FastStaTransition::kFall, arc_record.internal_power_tables);
   }
 }
 
-auto applyWaveformConvention(FastStaLibertyCell& cell, idb::LibLibrary& library) -> void
+auto applyWaveformConvention(FastStaLibertyCell& cell, eccdb::LibLibrary& library) -> void
 {
   cell.input_threshold_rise = percentOrDefault(library.get_input_threshold_pct_rise(), 0.5);
   cell.input_threshold_fall = percentOrDefault(library.get_input_threshold_pct_fall(), 0.5);
@@ -326,15 +326,15 @@ auto applyWaveformConvention(FastStaLibertyCell& cell, idb::LibLibrary& library)
     cell.slew_derate_from_library = derate;
 }
 
-auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::LibPort* input_override = nullptr, idb::LibPort* output_override = nullptr,
-                               std::optional<idb::LibArc::TimingType> timing_type = std::nullopt) -> std::optional<FastStaLibertyCell>
+auto extractCellArcFromLibCell(Wrapper& wrapper, eccdb::LibCell* lib_cell, eccdb::LibPort* input_override = nullptr, eccdb::LibPort* output_override = nullptr,
+                               std::optional<eccdb::LibArc::TimingType> timing_type = std::nullopt) -> std::optional<FastStaLibertyCell>
 {
   if (lib_cell == nullptr) {
     return std::nullopt;
   }
 
-  idb::LibPort* input_port = nullptr;
-  idb::LibPort* output_port = nullptr;
+  eccdb::LibPort* input_port = nullptr;
+  eccdb::LibPort* output_port = nullptr;
   if (input_override != nullptr && output_override != nullptr) {
     input_port = input_override;
     output_port = output_override;
@@ -354,7 +354,7 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
   }
 
   std::optional<double> output_cap_limit_pf = std::nullopt;
-  if (auto cap_limit = output_port->get_port_cap_limit(idb::AnalysisMode::kMax); cap_limit.has_value() && std::isfinite(*cap_limit) && *cap_limit > 0.0) {
+  if (auto cap_limit = output_port->get_port_cap_limit(eccdb::AnalysisMode::kMax); cap_limit.has_value() && std::isfinite(*cap_limit) && *cap_limit > 0.0) {
     const double cap_limit_pf = *cap_limit;
     if (std::isfinite(cap_limit_pf) && cap_limit_pf > 0.0) {
       output_cap_limit_pf = cap_limit_pf;
@@ -362,7 +362,7 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
   }
 
   std::optional<double> input_slew_limit_ns = std::nullopt;
-  if (auto slew_limit = input_port->get_port_slew_limit(idb::AnalysisMode::kMax); slew_limit.has_value() && std::isfinite(*slew_limit) && *slew_limit > 0.0) {
+  if (auto slew_limit = input_port->get_port_slew_limit(eccdb::AnalysisMode::kMax); slew_limit.has_value() && std::isfinite(*slew_limit) && *slew_limit > 0.0) {
     const double slew_limit_ns = *slew_limit;
     if (std::isfinite(slew_limit_ns) && slew_limit_ns > 0.0) {
       input_slew_limit_ns = slew_limit_ns;
@@ -371,7 +371,7 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
   if (!input_slew_limit_ns.has_value()) {
     input_slew_limit_ns = owner_lib->get_default_max_transition();
   }
-  auto output_slew_limit_ns = output_port->get_port_slew_limit(idb::AnalysisMode::kMax);
+  auto output_slew_limit_ns = output_port->get_port_slew_limit(eccdb::AnalysisMode::kMax);
   if (!output_slew_limit_ns.has_value() || !std::isfinite(*output_slew_limit_ns) || *output_slew_limit_ns <= 0.0) {
     output_slew_limit_ns = owner_lib->get_default_max_transition();
   }
@@ -402,8 +402,8 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
           .library_name = owner_lib->get_lib_name(),
           .from_port = input_port_name,
           .to_port = output_port_name,
-          .edge_triggered = timing_type == idb::LibArc::TimingType::kRisingEdge || timing_type == idb::LibArc::TimingType::kFallingEdge,
-          .trigger_transition = timing_type == idb::LibArc::TimingType::kFallingEdge ? FastStaTransition::kFall : FastStaTransition::kRise,
+          .edge_triggered = timing_type == eccdb::LibArc::TimingType::kRisingEdge || timing_type == eccdb::LibArc::TimingType::kFallingEdge,
+          .trigger_transition = timing_type == eccdb::LibArc::TimingType::kFallingEdge ? FastStaTransition::kFall : FastStaTransition::kRise,
           .delay_tables = {},
           .slew_tables = {},
           .internal_power_tables = {},
@@ -416,7 +416,7 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
     applyWaveformConvention(cell, *owner_lib);
   }
   const auto timing_arc_sets = matchingArcSets(lib_cell, input_port_name, output_port_name, timing_type);
-  idb::LibArc* preferred_arc = nullptr;
+  eccdb::LibArc* preferred_arc = nullptr;
   std::size_t variant_index = 0U;
   for (auto* timing_arc_set : timing_arc_sets) {
     if (preferred_arc == nullptr) {
@@ -428,7 +428,7 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
       if (timing_arc == nullptr || timing_arc->isDisableArc() != 0U) {
         continue;
       }
-      auto* delay_model = dynamic_cast<idb::LibDelayTableModel*>(timing_arc->get_table_model());
+      auto* delay_model = dynamic_cast<eccdb::LibDelayTableModel*>(timing_arc->get_table_model());
       if (delay_model == nullptr) {
         return std::nullopt;
       }
@@ -441,15 +441,15 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
       arc_record.negative_unate = timing_arc->isNegativeArc() != 0U;
       arc_record.conditional = !timing_arc->get_when().empty();
       arc_record.when = timing_arc->get_when();
-      arc_record.rise_only = timing_arc->get_timing_type() == idb::LibArc::TimingType::kCombRise;
-      arc_record.fall_only = timing_arc->get_timing_type() == idb::LibArc::TimingType::kCombFall;
-      appendDelayTable(lib_cell, delay_model, idb::LibTable::TableType::kCellRise, FastStaLibertyTableKind::kCellDelay, FastStaTransition::kRise,
+      arc_record.rise_only = timing_arc->get_timing_type() == eccdb::LibArc::TimingType::kCombRise;
+      arc_record.fall_only = timing_arc->get_timing_type() == eccdb::LibArc::TimingType::kCombFall;
+      appendDelayTable(lib_cell, delay_model, eccdb::LibTable::TableType::kCellRise, FastStaLibertyTableKind::kCellDelay, FastStaTransition::kRise,
                        arc_record.delay_tables);
-      appendDelayTable(lib_cell, delay_model, idb::LibTable::TableType::kCellFall, FastStaLibertyTableKind::kCellDelay, FastStaTransition::kFall,
+      appendDelayTable(lib_cell, delay_model, eccdb::LibTable::TableType::kCellFall, FastStaLibertyTableKind::kCellDelay, FastStaTransition::kFall,
                        arc_record.delay_tables);
-      appendDelayTable(lib_cell, delay_model, idb::LibTable::TableType::kRiseTransition, FastStaLibertyTableKind::kOutputSlew, FastStaTransition::kRise,
+      appendDelayTable(lib_cell, delay_model, eccdb::LibTable::TableType::kRiseTransition, FastStaLibertyTableKind::kOutputSlew, FastStaTransition::kRise,
                        arc_record.slew_tables);
-      appendDelayTable(lib_cell, delay_model, idb::LibTable::TableType::kFallTransition, FastStaLibertyTableKind::kOutputSlew, FastStaTransition::kFall,
+      appendDelayTable(lib_cell, delay_model, eccdb::LibTable::TableType::kFallTransition, FastStaLibertyTableKind::kOutputSlew, FastStaTransition::kFall,
                        arc_record.slew_tables);
       if (!arc_record.delay_tables.empty() && !arc_record.slew_tables.empty()) {
         cell.timing_arcs.push_back(std::move(arc_record));
@@ -575,7 +575,7 @@ auto FastStaLiberty::extractLaunchArc(Wrapper& wrapper, const std::string& cell_
   if (input == nullptr || output == nullptr || input->isInput() == 0U || output->isOutput() == 0U) {
     return std::nullopt;
   }
-  const auto timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kRisingEdge : idb::LibArc::TimingType::kFallingEdge;
+  const auto timing_type = clock_transition == FastStaTransition::kRise ? eccdb::LibArc::TimingType::kRisingEdge : eccdb::LibArc::TimingType::kFallingEdge;
   return extractCellArcFromLibCell(wrapper, lib_cell, input, output, timing_type);
 }
 
@@ -588,17 +588,17 @@ auto FastStaLiberty::queryTimingCheck(Wrapper& wrapper, const std::string& cell_
   if (lib_cell == nullptr || !std::isfinite(clock_slew_ns) || clock_slew_ns < 0.0 || !std::isfinite(data_slew_ns) || data_slew_ns < 0.0) {
     return {};
   }
-  idb::LibArc::TimingType timing_type = idb::LibArc::TimingType::kSetupRising;
+  eccdb::LibArc::TimingType timing_type = eccdb::LibArc::TimingType::kSetupRising;
   if (kind == FastStaTimingCheckKind::kSetup) {
-    timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kSetupRising : idb::LibArc::TimingType::kSetupFalling;
+    timing_type = clock_transition == FastStaTransition::kRise ? eccdb::LibArc::TimingType::kSetupRising : eccdb::LibArc::TimingType::kSetupFalling;
   } else {
-    timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kHoldRising : idb::LibArc::TimingType::kHoldFalling;
+    timing_type = clock_transition == FastStaTransition::kRise ? eccdb::LibArc::TimingType::kHoldRising : eccdb::LibArc::TimingType::kHoldFalling;
   }
   if (asynchronous) {
     if (kind == FastStaTimingCheckKind::kSetup) {
-      timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kRecoveryRising : idb::LibArc::TimingType::kRecoveryFalling;
+      timing_type = clock_transition == FastStaTransition::kRise ? eccdb::LibArc::TimingType::kRecoveryRising : eccdb::LibArc::TimingType::kRecoveryFalling;
     } else {
-      timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kRemovalRising : idb::LibArc::TimingType::kRemovalFalling;
+      timing_type = clock_transition == FastStaTransition::kRise ? eccdb::LibArc::TimingType::kRemovalRising : eccdb::LibArc::TimingType::kRemovalFalling;
     }
   }
   const auto arc_set = lib_cell->findLibertyArcSet(clock_port.c_str(), data_port.c_str(), timing_type);
@@ -607,17 +607,17 @@ auto FastStaLiberty::queryTimingCheck(Wrapper& wrapper, const std::string& cell_
   }
   double data_slew_in_lib_units = data_slew_ns;
   switch (lib_cell->get_owner_lib()->get_time_unit()) {
-    case idb::TimeUnit::kPS:
+    case eccdb::TimeUnit::kPS:
       data_slew_in_lib_units *= 1.0e3;
       break;
-    case idb::TimeUnit::kFS:
+    case eccdb::TimeUnit::kFS:
       data_slew_in_lib_units *= 1.0e6;
       break;
     default:
       break;
   }
-  const auto trans_type = data_transition == FastStaTransition::kRise ? idb::TransType::kRise : idb::TransType::kFall;
-  std::vector<idb::LibArc*> candidate_arcs;
+  const auto trans_type = data_transition == FastStaTransition::kRise ? eccdb::TransType::kRise : eccdb::TransType::kFall;
+  std::vector<eccdb::LibArc*> candidate_arcs;
   for (const auto& arc_holder : (*arc_set)->get_arcs()) {
     auto* arc = arc_holder.get();
     if (arc == nullptr || arc->isDisableArc() != 0U) {
@@ -644,7 +644,7 @@ auto FastStaLiberty::queryTimingCheck(Wrapper& wrapper, const std::string& cell_
   for (auto* arc : candidate_arcs) {
     if (require_characterized) {
       auto* model = arc->get_table_model();
-      const auto type = trans_type == idb::TransType::kRise ? idb::LibTable::TableType::kRiseConstrain : idb::LibTable::TableType::kFallConstrain;
+      const auto type = trans_type == eccdb::TransType::kRise ? eccdb::LibTable::TableType::kRiseConstrain : eccdb::LibTable::TableType::kFallConstrain;
       auto* table = model->isCheckModel() ? model->getTable(CAST_TYPE_TO_INDEX(type)) : nullptr;
       if (table == nullptr || table->get_table_values().empty()) {
         return {.status = FastStaCheckStatus::kUnavailable};
@@ -657,7 +657,7 @@ auto FastStaLiberty::queryTimingCheck(Wrapper& wrapper, const std::string& cell_
         if (lut == nullptr || axes.size() > 2U || scale <= 0.0) {
           return {.status = FastStaCheckStatus::kUnavailable};
         }
-        using Variable = idb::LibLutTableTemplate::Variable;
+        using Variable = eccdb::LibLutTableTemplate::Variable;
         const auto variables = std::array{lut->get_template_variable1(), lut->get_template_variable2()};
         std::size_t samples = 1U;
         for (std::size_t index = 0U; index < axes.size(); ++index) {
