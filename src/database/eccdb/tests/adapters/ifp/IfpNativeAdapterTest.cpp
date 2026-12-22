@@ -6,24 +6,25 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <cstdint>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "DataManager.hpp"
-#include "FPInterface.hpp"
-#include "PDNGenerator.hpp"
 #include "DieBuilder.hpp"
-#include "adapters/ifp/FPInterfaceEccdb.h"
-#include "IOPlacer.hpp"
+#include "FPInterface.hpp"
 #include "IOCellPlacer.hpp"
+#include "IOPlacer.hpp"
+#include "PDNGenerator.hpp"
+#include "adapters/ifp/FPInterfaceEccdb.h"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "design/floorplan/model/FloorplanComponents.h"
@@ -2816,6 +2817,341 @@ TEST_F(IfpNativeAdapterTest, ReusedIoFillerChangesWidthAndRetainsItsSupplyPin)
   EXPECT_EQ(netlist.instance(id).origin.x, 60);
   EXPECT_EQ(netlist.findInstanceTerm(id, "P"), term);
   EXPECT_EQ(netlist.specialNetForInstanceTerm(term), supply);
+}
+
+class IfpIoRingTest : public IfpNativeAdapterTest
+{
+ protected:
+  eccdb::DesignInstanceId addCell(const std::string& name, eccdb::DesignInstanceSource source = eccdb::DesignInstanceSource::kDist)
+  {
+    return design.netlistStorage().createInstance({.name = name, .master = master, .origin = {10, 10},
+                                                    .placement_status = eccdb::DesignPlacementStatus::kFixed, .source = source});
+  }
+
+  ifp::Instance& cell(const std::string& name)
+  {
+    auto& db = FPDM.getDatabase();
+    return db.get_instance_list().at(db.get_instance_name_to_idx_map().at(name));
+  }
+
+  void applyPowerRenames()
+  {
+    auto& db = FPDM.getDatabase();
+    auto& indices = db.get_instance_name_to_idx_map();
+    const auto& renames = db.get_instance_rename_map();
+    indices.clear();
+    int32_t index = 0;
+    for (auto& instance : db.get_instance_list()) {
+      if (const auto it = renames.find(instance.get_name()); it != renames.end()) {
+        instance.set_name(it->second);
+      }
+      indices.emplace(instance.get_name(), index++);
+    }
+  }
+
+  void expectPowerBindingFailure(const std::string& pin, const std::string& net)
+  {
+    auto& pad = cell("IO_POWER_0");
+    pad.set_io_cell_pin_name(pin);
+    pad.set_io_cell_net_name(net);
+    try {
+      FPI.output();
+      FAIL() << "Expected conflicting or missing IO power terminal to be rejected";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_EQ(std::string{error.what()}, "iFP native adapter cannot bind IO power terminal IO_POWER_0/" + pin + " to " + net);
+    }
+  }
+};
+
+TEST_F(IfpIoRingTest, ReusesGeneratedRingCellsAndReplacesDifferentTerminalSetsInPlace)
+{
+  const auto wide = library.cellMasterStorage().createCellMaster(
+      {.name = "WIDE", .type = eccdb::LibraryCellMasterType::kPadSpacer, .width = 40, .height = 10});
+  for (const auto* pin : {"VDD", "AUX"}) {
+    static_cast<void>(library.masterTermStorage().createMasterTerm(
+        wide, {.name = pin, .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kPower}));
+  }
+  auto& netlist = design.netlistStorage();
+  const auto filler = addCell("IO_FILL_left_12");
+  const auto corner = addCell("IO_CORNER_BL");
+  const auto power = addCell("IO_POWER_vdd_left_0");
+  const auto placed = addCell("IO_FILL_left_13");
+  const auto supply = netlist.createNet({.name = "SUPPLY", .use = eccdb::DesignSignalUse::kPower});
+  netlist.connect(netlist.findInstanceTerm(filler, "VDD"), supply);
+  FPI.wrapDatabase();
+  for (const auto* name : {"IO_FILL_left_12", "IO_CORNER_BL", "IO_POWER_vdd_left_0", "IO_FILL_left_13"}) {
+    auto& reused = cell(name);
+    ASSERT_FALSE(reused.is_from_netlist());
+    reused.set_new_instance(true);
+    reused.set_coord(60, 20);
+    reused.set_orient(ifp::PlacementOrientation::kE);
+  }
+  cell("IO_FILL_left_12").set_master_name("WIDE");
+  cell("IO_FILL_left_13").set_master_name("WIDE");
+  cell("IO_FILL_left_13").set_new_instance(false);
+  cell("IO_FILL_left_13").set_placement_updated(true);
+  cell("IO_POWER_vdd_left_0").set_io_cell_net_name("VDD");
+  cell("IO_POWER_vdd_left_0").set_io_cell_pin_name("VDD");
+
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_EQ(netlist.instances().size(), 5u);
+  const auto check = [&](auto id, const char* name, auto expected_master) {
+    EXPECT_EQ(netlist.findInstance(name), id);
+    const auto& stored = netlist.instance(id);
+    EXPECT_EQ(stored.name, name);
+    EXPECT_EQ(stored.master, expected_master);
+    EXPECT_EQ(stored.origin.x, 60);
+    EXPECT_EQ(stored.origin.y, 20);
+    EXPECT_EQ(stored.orientation, eccdb::DesignOrientation::kE);
+    EXPECT_EQ(stored.placement_status, eccdb::DesignPlacementStatus::kFixed);
+    EXPECT_FALSE(cell(name).is_new_instance());
+    EXPECT_FALSE(cell(name).is_placement_updated());
+  };
+  check(filler, "IO_FILL_left_12", wide);
+  check(corner, "IO_CORNER_BL", master);
+  check(power, "IO_POWER_vdd_left_0", master);
+  check(placed, "IO_FILL_left_13", wide);
+  EXPECT_TRUE(netlist.findInstanceTerm(filler, "AUX"));
+  EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(filler, "VDD")).net, supply);
+  EXPECT_EQ(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(power, "VDD")), vdd);
+}
+
+TEST_F(IfpIoRingTest, BindsPowerAfterPgCreationAndFallsBackToRegularNets)
+{
+  auto& netlist = design.netlistStorage();
+  const auto pad = addCell("IO_POWER_0");
+  const auto other = addCell("IO_POWER_1");
+  const auto pending = addCell("IO_POWER_2");
+  const auto regular = netlist.createNet({.name = "REGULAR"});
+  ASSERT_TRUE(netlist.createNet({.name = "SPECIAL"}));
+  FPI.wrapDatabase();
+  auto& pg = FPDM.getDatabase().get_pg_net_list().emplace_back();
+  pg.set_name("SPECIAL");
+  pg.set_type(ifp::PGNetType::kPower);
+  for (const auto* name : {"IO_POWER_0", "IO_POWER_1", "IO_POWER_2"}) {
+    cell(name).set_new_instance(true);
+    cell(name).set_io_cell_pin_name("VDD");
+  }
+  cell("IO_POWER_0").set_io_cell_net_name("SPECIAL");
+  cell("IO_POWER_1").set_io_cell_net_name("REGULAR");
+  cell("IO_POWER_2").set_io_cell_net_name("PENDING");
+  ASSERT_NO_THROW(FPI.output());
+  const auto special = netlist.findSpecialNet("SPECIAL");
+  ASSERT_TRUE(special);
+  const auto pin = netlist.findInstanceTerm(pad, "VDD");
+  EXPECT_EQ(netlist.specialNetForInstanceTerm(pin), special);
+  EXPECT_FALSE(netlist.instanceTerm(pin).net);
+  EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(other, "VDD")).net, regular);
+  const auto unbound = netlist.findInstanceTerm(pending, "VDD");
+  EXPECT_FALSE(netlist.instanceTerm(unbound).net);
+  EXPECT_FALSE(netlist.specialNetForInstanceTerm(unbound));
+}
+
+TEST_F(IfpIoRingTest, RejectsRegularAndSpecialTargetsConflictingWithExplicitSpecial)
+{
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.findInstanceTerm(addCell("IO_POWER_0"), "VDD");
+  const auto other = netlist.createSpecialNet({.name = "VDDD", .use = eccdb::DesignSignalUse::kPower});
+  netlist.connect(term, other);
+  ASSERT_TRUE(netlist.createNet({.name = "REGULAR"}));
+  FPI.wrapDatabase();
+
+  expectPowerBindingFailure("VDD", "REGULAR");
+  EXPECT_FALSE(netlist.instanceTerm(term).net);
+  expectPowerBindingFailure("VDD", "VDD");
+  EXPECT_EQ(netlist.instanceTerm(term).special_net, other);
+}
+
+TEST_F(IfpIoRingTest, RejectsRegularTargetConflictingWithWildcardSupply)
+{
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.findInstanceTerm(addCell("IO_POWER_0"), "VDD");
+  ASSERT_TRUE(netlist.createNet({.name = "REGULAR"}));
+  eccdb::ConnectivityService{context}.setSpecialNetWildcards(vdd, std::array{std::string_view{"VDD"}});
+  FPI.wrapDatabase();
+
+  expectPowerBindingFailure("VDD", "REGULAR");
+  EXPECT_FALSE(netlist.instanceTerm(term).net);
+  EXPECT_FALSE(netlist.instanceTerm(term).special_net);
+  EXPECT_EQ(netlist.specialNetForInstanceTerm(term), vdd);
+}
+
+TEST_F(IfpIoRingTest, RejectsMissingPowerPinAndConflictingRegularBinding)
+{
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.findInstanceTerm(addCell("IO_POWER_0"), "VDD");
+  const auto regular = netlist.createNet({.name = "REGULAR"});
+  netlist.connect(term, regular);
+  FPI.wrapDatabase();
+
+  expectPowerBindingFailure("MISSING", "VDD");
+  expectPowerBindingFailure("VDD", "VDD");
+  EXPECT_EQ(netlist.instanceTerm(term).net, regular);
+  EXPECT_FALSE(netlist.specialNetForInstanceTerm(term));
+}
+
+TEST_F(IfpIoRingTest, DropsObsoleteImportedPgPinOnlyOnReplacedFillerMaster)
+{
+  auto& netlist = design.netlistStorage();
+  const auto filler = addCell("IO_FILL_left_12");
+  netlist.connect(netlist.findInstanceTerm(filler, "VDD"), vdd);
+  const auto wide = library.cellMasterStorage().createCellMaster(
+      {.name = "WIDE", .type = eccdb::LibraryCellMasterType::kPadSpacer, .width = 40, .height = 10});
+  FPI.wrapDatabase();
+  auto& reused = cell("IO_FILL_left_12");
+  reused.set_master_name("WIDE");
+  reused.set_placement_updated(true);
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_EQ(netlist.instance(filler).master, wide);
+  EXPECT_FALSE(netlist.findInstanceTerm(filler, "VDD"));
+  ASSERT_NO_THROW(FPI.output());
+
+  auto& pg = FPDM.getDatabase().get_pg_net_list().front();
+  pg.add_instance_pin("u0", "MISSING");
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+}
+
+TEST_F(IfpIoRingTest, RejectsReplacementMissingRequestedPowerPin)
+{
+  auto& netlist = design.netlistStorage();
+  const auto pad = addCell("IO_POWER_0");
+  netlist.connect(netlist.findInstanceTerm(pad, "VDD"), vdd);
+  ASSERT_TRUE(library.cellMasterStorage().createCellMaster(
+      {.name = "NO_SUPPLY", .type = eccdb::LibraryCellMasterType::kPad, .width = 40, .height = 10}));
+  FPI.wrapDatabase();
+  auto& reused = cell("IO_POWER_0");
+  reused.set_master_name("NO_SUPPLY");
+  reused.set_io_cell_pin_name("VDD");
+  reused.set_placement_updated(true);
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+}
+
+TEST_F(IfpIoRingTest, RejectsGeneratedCollisionsWithEitherNetlistSource)
+{
+  const auto logical = addCell("IO_FILL_1", eccdb::DesignInstanceSource::kNetlist);
+  const auto physical = addCell("IO_FILL_2");
+  FPI.wrapDatabase();
+  auto& first = cell("IO_FILL_1");
+  first.set_new_instance(true);
+  first.set_from_netlist(false);
+  first.set_coord(50, 10);
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+  first.set_new_instance(false);
+  auto& second = cell("IO_FILL_2");
+  second.set_new_instance(true);
+  second.set_from_netlist(true);
+  second.set_coord(60, 10);
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+  EXPECT_EQ(design.netlistStorage().instance(logical).origin.x, 10);
+  EXPECT_EQ(design.netlistStorage().instance(physical).origin.x, 10);
+}
+
+TEST_F(IfpIoRingTest, DeletesOnlySurplusPhysicalCellsEvenWhenMarkedNew)
+{
+  auto& netlist = design.netlistStorage();
+  const auto surplus = addCell("IO_FILL_1");
+  netlist.connect(netlist.findInstanceTerm(surplus, "VDD"), vdd);
+  const auto logical = addCell("IO_FILL_2", eccdb::DesignInstanceSource::kNetlist);
+  FPI.wrapDatabase();
+  for (const auto* name : {"IO_FILL_1", "IO_FILL_2"}) {
+    auto& removed = cell(name);
+    removed.set_delete_instance(true);
+    removed.set_new_instance(true);
+    removed.set_placement_updated(true);
+    removed.set_coord(50, 20);
+  }
+  auto& absent = FPDM.getDatabase().get_instance_list().emplace_back();
+  absent.set_name("IO_FILL_3");
+  absent.set_new_instance(true);
+  absent.set_delete_instance(true);
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_FALSE(netlist.findInstance("IO_FILL_1"));
+  EXPECT_EQ(netlist.findInstance("IO_FILL_2"), logical);
+  EXPECT_EQ(netlist.instance(logical).origin.x, 10);
+  EXPECT_FALSE(netlist.findInstance("IO_FILL_3"));
+}
+
+TEST_F(IfpIoRingTest, PreservesImportedPgOwnershipAcrossCyclesChainsAndSurplusDeletion)
+{
+  auto& netlist = design.netlistStorage();
+  const auto vddd = netlist.createSpecialNet({.name = "VDDD", .use = eccdb::DesignSignalUse::kPower});
+  const auto add_power = [&](const char* name, eccdb::DesignNetId net) {
+    const auto id = addCell(name);
+    netlist.connect(netlist.findInstanceTerm(id, "VDD"), net);
+    return id;
+  };
+  const auto a = add_power("IO_POWER_A", vdd);
+  const auto b = add_power("IO_POWER_B", vddd);
+  const auto c = add_power("IO_POWER_C", vdd);
+  const auto d = add_power("IO_POWER_D", vddd);
+  add_power("IO_POWER_vdd_left_1", vdd);
+  const auto existing = addCell("__IFP_IO_POWER_RENAME_TMP_0");
+  FPI.wrapDatabase();
+  auto& db = FPDM.getDatabase();
+  cell("IO_POWER_vdd_left_1").set_delete_instance(true);
+  auto& renames = db.get_instance_rename_map();
+  renames = {{"IO_POWER_A", "IO_POWER_B"},
+             {"IO_POWER_B", "IO_POWER_A"},
+             {"IO_POWER_C", "IO_POWER_D"},
+             {"IO_POWER_D", "IO_POWER_E"},
+             {"IO_POWER_vdd_left_1", "__IFP_UNUSED_POWER_0"}};
+  auto& pg = db.get_pg_net_list().at(db.get_pg_net_name_to_idx_map().at("VDDD"));
+  pg.add_instance_pin("IO_POWER_B", "VDD");
+  applyPowerRenames();
+
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_TRUE(renames.empty());
+  const std::vector<std::pair<std::string, std::string>> expected{{"IO_POWER_A", "VDD"}, {"IO_POWER_E", "VDD"}};
+  EXPECT_EQ(pg.get_instance_pins(), expected);
+  const auto check = [&](const char* name, eccdb::DesignInstanceId id, eccdb::DesignNetId net) {
+    EXPECT_EQ(netlist.findInstance(name), id);
+    EXPECT_EQ(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(id, "VDD")), net);
+  };
+  check("IO_POWER_B", a, vdd);
+  check("IO_POWER_A", b, vddd);
+  check("IO_POWER_D", c, vdd);
+  check("IO_POWER_E", d, vddd);
+  EXPECT_FALSE(netlist.findInstance("IO_POWER_C"));
+  EXPECT_FALSE(netlist.findInstance("IO_POWER_vdd_left_1"));
+  EXPECT_FALSE(netlist.findInstance("__IFP_UNUSED_POWER_0"));
+  EXPECT_EQ(netlist.findInstance("__IFP_IO_POWER_RENAME_TMP_0"), existing);
+  EXPECT_EQ(netlist.instanceTerms(vdd).size(), 3u);
+  EXPECT_EQ(netlist.instanceTerms(vddd).size(), 2u);
+}
+
+TEST_F(IfpIoRingTest, LeavesGeneratedPgBindingsInFinalNameOrder)
+{
+  auto& netlist = design.netlistStorage();
+  const auto a = addCell("IO_POWER_A");
+  const auto b = addCell("IO_POWER_B");
+  FPI.wrapDatabase();
+  auto& db = FPDM.getDatabase();
+  db.get_instance_rename_map() = {{"IO_POWER_A", "IO_POWER_B"}, {"IO_POWER_B", "IO_POWER_A"}};
+  applyPowerRenames();
+  auto& generated = db.get_pg_net_list().emplace_back();
+  generated.set_name("VDDD");
+  generated.set_type(ifp::PGNetType::kPower);
+  generated.set_generated(true);
+  generated.add_instance_pin("IO_POWER_B", "VDD");
+
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_EQ(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(a, "VDD")), netlist.findSpecialNet("VDDD"));
+  EXPECT_FALSE(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(b, "VDD")));
+}
+
+TEST_F(IfpIoRingTest, RejectsOccupiedRenameTargetBeforeChangingAnyNames)
+{
+  const auto a = addCell("IO_POWER_A");
+  const auto b = addCell("IO_POWER_B");
+  FPI.wrapDatabase();
+  auto& renames = FPDM.getDatabase().get_instance_rename_map();
+  renames = {{"IO_POWER_A", "IO_POWER_B"}, {"IO_POWER_B", "u0"}};
+  EXPECT_THROW(FPI.output(), std::invalid_argument);
+  EXPECT_EQ(renames.size(), 2u);
+  const auto& netlist = design.netlistStorage();
+  EXPECT_EQ(netlist.findInstance("IO_POWER_A"), a);
+  EXPECT_EQ(netlist.findInstance("IO_POWER_B"), b);
+  EXPECT_EQ(netlist.findInstance("u0"), instance);
 }
 
 TEST_F(IfpNativeAdapterTest, FloorplanRouteHaloServicePreservesInstanceMasterAndTermConnectivity)

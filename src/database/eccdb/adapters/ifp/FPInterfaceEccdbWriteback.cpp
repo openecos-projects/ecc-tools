@@ -200,9 +200,14 @@ eccdb::DesignInstanceId requireInstance(const eccdb::PhysicalDesignService& phys
   return id;
 }
 
-bool isIpfPhysicalInstanceName(std::string_view name) noexcept
+bool isIoRingCell(std::string_view name) noexcept
 {
-  return name.starts_with("BNDRY_CAP_") || name.starts_with("BNDRY_CAP_TAP_") || name.starts_with("WELLTAP_");
+  return name.starts_with("IO_FILL_") || name.starts_with("IO_CORNER_") || name.starts_with("IO_POWER_");
+}
+
+bool isEndcapOrTap(std::string_view name) noexcept
+{
+  return name.starts_with("BNDRY_CAP_") || name.starts_with("WELLTAP_");
 }
 
 std::string allocateIpfRerunName(const eccdb::PhysicalDesignService& physical,
@@ -277,18 +282,74 @@ void writeIoPins(eccdb::DatabaseContext& context, Database& database)
   }
 }
 
+void writeInstanceNameChanges(eccdb::DatabaseContext& context, Database& database)
+{
+  auto& renames = database.get_instance_rename_map();
+  if (renames.empty()) {
+    return;
+  }
+
+  // Validate the whole batch before moving any names. A destination may
+  // already exist only if this batch also vacates it.
+  const eccdb::PhysicalDesignService physical{context};
+  const auto& netlist = physical.design().netlistStorage();
+  std::unordered_set<std::string_view> targets;
+  std::vector<std::pair<eccdb::DesignInstanceId, std::string>> pending;
+  pending.reserve(renames.size());
+  for (const auto& [source, target] : renames) {
+    if (target.empty() || !targets.insert(target).second || (!renames.contains(target) && netlist.findInstance(target))) {
+      throw std::invalid_argument("iFP native output invalid instance rename target: " + target);
+    }
+    pending.emplace_back(requireInstance(physical, source), target);
+  }
+
+  eccdb::InstanceService instances{context};
+  for (std::size_t i = 0; i < pending.size(); ++i) {
+    auto temporary = "__IFP_IO_POWER_RENAME_TMP_" + std::to_string(i);
+    while (netlist.findInstance(temporary) || targets.contains(temporary)) {
+      temporary += "_";
+    }
+    instances.rename(pending[i].first, std::move(temporary));
+  }
+  for (auto& [id, target] : pending) {
+    instances.rename(id, std::move(target));
+  }
+
+  // PDNGenerator rebuilds bindings from the final instance names. Imported
+  // bindings still use the original names, so apply the batch exactly once.
+  for (auto& pg_net : database.get_pg_net_list()) {
+    if (pg_net.get_generated()) {
+      continue;
+    }
+    auto& pins = pg_net.get_instance_pins();
+    for (auto& pin : pins) {
+      if (const auto it = renames.find(pin.first); it != renames.end()) {
+        pin.first = it->second;
+      }
+    }
+    // Only destinations can acquire duplicates. Keep the first occurrence.
+    std::set<std::pair<std::string, std::string>> seen;
+    std::erase_if(pins, [&](const auto& pin) { return targets.contains(pin.first) && !seen.insert(pin).second; });
+  }
+  renames.clear();
+}
+
 void writeInstances(eccdb::DatabaseContext& context, Database& database)
 {
   const eccdb::PhysicalDesignService physical{context};
   eccdb::InstanceService instances{context};
   eccdb::FloorplanService floorplan{context};
   auto& database_instances = database.get_instance_list();
+  std::set<std::pair<std::string, std::string>> removed_pins;
   std::unordered_map<std::string, std::size_t> generated_indices;
   generated_indices.reserve(database_instances.size());
   std::unordered_set<std::string> reserved_names;
   reserved_names.reserve(database_instances.size());
   for (std::size_t index = 0; index < database_instances.size(); ++index) {
     const auto& instance = database_instances[index];
+    if (instance.is_delete_instance()) {
+      continue;
+    }
     if (instance.get_name().empty()) {
       throw std::invalid_argument("iFP native output generated an instance with an empty name");
     }
@@ -301,88 +362,86 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
     }
   }
 
-  for (std::size_t index = 0; index < database_instances.size(); ++index) {
-    auto& instance = database_instances[index];
-    // A native wrap contains the previous DIST physical cell followed by the
-    // newly generated replacement with the same algorithm-owned name.  The
-    // new record is authoritative; the old projection is only retained for
-    // the later halo pass.
-    if (!instance.is_new_instance() && generated_indices.contains(instance.get_name())) {
+  for (auto& instance : database_instances) {
+    const auto& name = instance.get_name();
+    auto id = physical.design().netlistStorage().findInstance(name);
+    if (instance.is_delete_instance()) {
+      if (!instance.is_from_netlist() && id && physical.instance(id).source == eccdb::DesignInstanceSource::kDist) {
+        static_cast<void>(instances.destroy(id));
+      }
       continue;
     }
-    auto id = physical.design().netlistStorage().findInstance(instance.get_name());
     const bool generated = instance.is_new_instance();
-    bool place_generated_instance = false;
-    if (generated) {
-      const auto master = physical.library().cellMasterStorage().findCellMaster(instance.get_master_name());
-      if (!master) {
-        throw std::invalid_argument("iFP native adapter cannot find master: " + instance.get_master_name());
+    // A generated replacement takes precedence over the original projection.
+    if (!generated && generated_indices.contains(name)) {
+      continue;
+    }
+    if (!generated && !id) {
+      throw std::invalid_argument("iFP native adapter cannot find instance: " + name);
+    }
+    if (!generated && !instance.is_placement_updated()) {
+      continue;
+    }
+
+    const bool io_ring = isIoRingCell(name);
+    const auto master = (generated || io_ring) ? physical.library().cellMasterStorage().findCellMaster(instance.get_master_name())
+                                               : physical.instance(id).master;
+    if (!master) {
+      throw std::invalid_argument("iFP native adapter cannot find master: " + instance.get_master_name());
+    }
+    if (id && (generated || physical.instance(id).master != master)) {
+      const auto& stored = physical.instance(id);
+      if (instance.is_from_netlist() || stored.source != eccdb::DesignInstanceSource::kDist || (!io_ring && !isEndcapOrTap(name))) {
+        throw std::invalid_argument("iFP native output refuses to overwrite an existing non-distribution instance: " + name);
       }
-      const auto& master_value = physical.master(master);
-      if (id) {
-        const auto& stored = physical.instance(id);
-        const bool previous_ifp_instance = isIpfPhysicalInstanceName(instance.get_name())
-                                            && stored.source == eccdb::DesignInstanceSource::kDist;
-        if (!previous_ifp_instance) {
-          throw std::invalid_argument("iFP native output refuses to overwrite an existing non-distribution instance: " + instance.get_name());
-        }
-        if (stored.master != master) {
-          try {
-            instances.swapMasterCompatible(id, master);
-          } catch (const std::invalid_argument&) {
-            // A prior physical cell may carry a terminal set that is not
-            // compatible with this run's chosen filler/endcap master. Keep it
-            // intact and allocate a fresh algorithm-owned name instead.
-            const auto old_name = instance.get_name();
-            instance.set_name(allocateIpfRerunName(physical, reserved_names, old_name));
-            id = {};
+      if (io_ring && stored.master != master) {
+        // Resizing a gap can remove imported pins. An explicitly requested
+        // IO power terminal must still be present on the replacement.
+        for (const auto term : physical.instanceTerms(id)) {
+          const auto& pin = physical.masterTerm(physical.instanceTerm(term).master_term).name;
+          if (pin != instance.get_io_cell_pin_name() && !physical.library().masterTermStorage().findMasterTerm(master, pin)) {
+            removed_pins.emplace(name, pin);
           }
         }
-        if (id) {
-          // Physical-cell placement is idempotent across reruns: reuse a
-          // prior DIST object, preserving its connectivity and Term IDs.
-          place_generated_instance = true;
+        instances.replaceMaster(id, master, /*preserve_pins=*/true);
+      } else if (stored.master != master) {
+        try {
+          instances.swapMasterCompatible(id, master);
+        } catch (const std::invalid_argument&) {
+          // Retain an incompatible endcap or tap under its original name.
+          instance.set_name(allocateIpfRerunName(physical, reserved_names, name));
+          id = {};
         }
-      } else {
-        id = instances.create(eccdb::DesignInstance{.name = instance.get_name(),
-                                                     .master = master,
-                                                     .origin = {instance.get_x(), instance.get_y()},
-                                                     .orientation = toDesignOrientation(instance.get_orient()),
-                                                     .placement_status = placementStatus(instance, isMacro(master_value.type)),
-                                                     .source = eccdb::DesignInstanceSource::kDist});
       }
-      if (!id) {
-        id = instances.create(eccdb::DesignInstance{.name = instance.get_name(),
-                                                     .master = master,
-                                                     .origin = {instance.get_x(), instance.get_y()},
-                                                     .orientation = toDesignOrientation(instance.get_orient()),
-                                                     .placement_status = placementStatus(instance, isMacro(master_value.type)),
-                                                     .source = eccdb::DesignInstanceSource::kDist});
-      }
-      instance.set_new_instance(false);
     }
-    if (!id) {
-      throw std::invalid_argument("iFP native adapter cannot find instance: " + instance.get_name());
+
+    const auto origin = eccdb::Point{instance.get_x(), instance.get_y()};
+    const auto orientation = toDesignOrientation(instance.get_orient());
+    const auto status = placementStatus(instance, isMacro(physical.master(master).type));
+    if (id) {
+      instances.place(id, origin, orientation, status);
+    } else {
+      static_cast<void>(instances.create({.name = instance.get_name(),
+                                          .master = master,
+                                          .origin = origin,
+                                          .orientation = orientation,
+                                          .placement_status = status,
+                                          .source = eccdb::DesignInstanceSource::kDist}));
     }
-    if (instance.is_placement_updated() || place_generated_instance) {
-      const auto& stored = physical.instance(id);
-      // The second floorplan pass reuses the IO ring records in place. A
-      // resized gap can change the filler width without creating a new instance.
-      const auto& name = instance.get_name();
-      if (!generated && stored.source == eccdb::DesignInstanceSource::kDist
-          && (name.starts_with("IO_FILL_") || name.starts_with("IO_CORNER_") || name.starts_with("IO_POWER_"))
-          && physical.master(stored.master).name != instance.get_master_name()) {
-        const auto replacement = physical.library().cellMasterStorage().findCellMaster(instance.get_master_name());
-        instances.swapMasterCompatible(id, replacement);
+    instance.set_new_instance(false);
+    instance.set_placement_updated(false);
+  }
+
+  if (!removed_pins.empty()) {
+    for (auto& pg_net : database.get_pg_net_list()) {
+      if (!pg_net.get_generated()) {
+        std::erase_if(pg_net.get_instance_pins(), [&](const auto& pin) { return removed_pins.contains(pin); });
       }
-      const auto& master = physical.master(stored.master);
-      instances.place(id, {instance.get_x(), instance.get_y()}, toDesignOrientation(instance.get_orient()), placementStatus(instance, isMacro(master.type)));
-      instance.set_placement_updated(false);
     }
   }
 
   for (const auto& instance : database.get_instance_list()) {
-    if (!instance.get_macro() || !instance.get_placed()) {
+    if (instance.is_delete_instance() || !instance.get_macro() || !instance.get_placed()) {
       continue;
     }
     const auto id = requireInstance(physical, instance.get_name());
@@ -405,7 +464,7 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
     return;
   }
   for (const auto& instance : database.get_instance_list()) {
-    if (!instance.get_macro() || !instance.get_placed()) {
+    if (instance.is_delete_instance() || !instance.get_macro() || !instance.get_placed()) {
       continue;
     }
     const auto id = requireInstance(physical, instance.get_name());
@@ -617,8 +676,17 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database, const Supp
     }
 
     for (const auto& [instance_name, pin_name] : pg_net.get_instance_pins()) {
-      const auto instance = requireInstance(physical, instance_name);
-      const auto term = physical.design().netlistStorage().findInstanceTerm(instance, pin_name);
+      const auto instance = netlist.findInstance(instance_name);
+      if (!instance) {
+        // Imported PG lists can still reference a surplus cell removed by writeInstances.
+        const auto& indices = database.get_instance_name_to_idx_map();
+        const auto it = indices.find(instance_name);
+        if (it != indices.end() && database.get_instance_list().at(it->second).is_delete_instance()) {
+          continue;
+        }
+        throw std::invalid_argument("iFP native adapter cannot find instance: " + instance_name);
+      }
+      const auto term = netlist.findInstanceTerm(instance, pin_name);
       if (!term) {
         throw std::invalid_argument("iFP native adapter cannot find PG terminal: " + instance_name + "/" + pin_name);
       }
@@ -635,6 +703,35 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database, const Supp
   }
 }
 
+void bindIoPowerTerminals(eccdb::DatabaseContext& context, const Database& database)
+{
+  const auto& netlist = context.design().netlistStorage();
+  eccdb::ConnectivityService connectivity{context};
+  for (const auto& instance : database.get_instance_list()) {
+    const auto& name = instance.get_io_cell_net_name();
+    const auto& pin = instance.get_io_cell_pin_name();
+    if (instance.is_from_netlist() || instance.is_delete_instance() || name.empty() || pin.empty()) {
+      continue;
+    }
+    const auto special = netlist.findSpecialNet(name);
+    const auto net = special ? special : netlist.findRegularNet(name);
+    if (!net) {
+      continue;
+    }
+    const auto id = netlist.findInstance(instance.get_name());
+    const auto term = id ? netlist.findInstanceTerm(id, pin) : eccdb::DesignInstanceTermId{};
+    const auto regular = term ? netlist.instanceTerm(term).net : eccdb::DesignNetId{};
+    const auto explicit_special = term ? netlist.instanceTerm(term).special_net : eccdb::DesignNetId{};
+    const auto effective_special = term ? netlist.specialNetForInstanceTerm(term) : eccdb::DesignNetId{};
+    if (!term || (regular && netlist.net(regular).name != name) || (explicit_special && netlist.net(explicit_special).name != name)
+        || (!special && effective_special && netlist.net(effective_special).name != name)) {
+      throw std::invalid_argument("iFP native adapter cannot bind IO power terminal " + instance.get_name() + "/" + pin + " to " + name);
+    }
+    if (special ? effective_special != special : regular != net) {
+      connectivity.connect(term, net);
+    }
+  }
+}
 
 }  // namespace
 
@@ -647,11 +744,12 @@ void EccdbFpSource::output(Database& database)
   const eccdb::PhysicalDesignService physical{context};
   eccdb::FloorplanService floorplan{context};
 
+  const auto supply_ports = _macro_only ? SupplyPorts{} : planSupplyPorts(physical, database);
+  writeInstanceNameChanges(context, database);
   if (_macro_only) {
     writeInstances(context, database);
     return;
   }
-  const auto supply_ports = planSupplyPorts(physical, database);
   if (database.is_die_updated()) {
     floorplan.setDieArea({.boundary = rectangleBoundary(database.get_die())});
     database.set_die_updated(false);
@@ -721,6 +819,7 @@ void EccdbFpSource::output(Database& database)
   writeMacroBlockages(context, database);
   writeIoPins(context, database);
   writePgNets(context, database, supply_ports);
+  bindIoPowerTerminals(context, database);
   eccdb_detail::writePgSegments(context, database, *_interface);
 }
 
