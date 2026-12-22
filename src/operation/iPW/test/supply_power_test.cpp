@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -121,6 +122,108 @@ TEST_F(SupplyPowerTest, LibertyRailsDriveVoltageAndPerRailLeakageExport)
   }
   EXPECT_EQ(rails, (std::set<std::string>{"VC/GC", "VI/GI"}));
   EXPECT_DOUBLE_EQ(sum, result.get_power_value().get_total_power());
+}
+
+TEST_F(SupplyPowerTest, PeakExportWritesPerRailPeaksWithExplicitReturns)
+{
+  auto* raw = library->findCell("PAD");
+  ASSERT_NE(raw, nullptr);
+  ipw::TimingCell cell;
+  ipw::wrapLibertySupplies(cell, *raw);
+  PWI.wrapTimingCell(raw);
+  auto& database = PWDM.getDatabase();
+  auto& instance = database.get_instance_map()["io"];
+  instance.set_instance_name("io");
+  instance.set_cell_name("PAD");
+  database.resizePowerWorkspace(database.get_workspace());
+  PWPA.analyze();
+  ASSERT_EQ(database.get_instance_power_list().at(0).get_supply_power().size(), 2U);
+  PWDM.getConfig().pr_temp_directory_path = directory.string() + "/";
+
+  // 每轨峰值与实例总峰值取自不同窗口；导出必须用每轨值而不是总值摊分。
+  auto& peak_summary = database.get_peak_power_summary();
+  peak_summary.set_is_enabled(true);
+  auto& instance_peak = peak_summary.getOrCreateInstancePeakValue(0);
+  ipw::PowerValue aggregate;
+  aggregate.add_leakage_power(0.02);
+  instance_peak.update(aggregate, 0.0, 1.0, 0);
+  ipw::PowerValue core_peak;
+  core_peak.add_leakage_power(0.001);
+  instance_peak.getOrCreateRailPeakValue("VC").update(core_peak, 0.0, 1.0, 0);
+  ipw::PowerValue io_peak;
+  io_peak.add_leakage_power(0.009);
+  instance_peak.getOrCreateRailPeakValue("VI").update(io_peak, 1.0, 2.0, 1);
+
+  PWPR.report();
+  std::ifstream input(directory / "instance_power.tsv");
+  std::string line;
+  std::getline(input, line);
+  EXPECT_EQ(line, "# iEMIR_INSTANCE_POWER_V3");
+  std::getline(input, line);
+  EXPECT_TRUE(line.ends_with("\tpower_pin\tground_pin"));
+  std::map<std::string, std::array<double, 2>> rows;  // pin -> {voltage, total}
+  std::map<std::string, std::string> grounds;
+  double sum = 0.0;
+  while (std::getline(input, line)) {
+    std::istringstream row(line);
+    std::string name, pin, ground;
+    double voltage, internal, switching, leakage, total, current;
+    ASSERT_TRUE(
+        static_cast<bool>(
+            row >> name >> voltage >> internal >> switching >> leakage >> total >> current >> pin >> ground
+        )
+    );
+    EXPECT_EQ(name, "io");
+    EXPECT_NEAR(voltage * current, total, 1E-15);
+    rows[pin] = {voltage, total};
+    grounds[pin] = ground;
+    sum += total;
+  }
+  EXPECT_EQ(grounds, (std::map<std::string, std::string>{{"VC", "GC"}, {"VI", "GI"}}));
+  EXPECT_DOUBLE_EQ(rows["VC"][0], 1.2);
+  EXPECT_DOUBLE_EQ(rows["VC"][1], 0.001);
+  EXPECT_DOUBLE_EQ(rows["VI"][0], 3.3);
+  EXPECT_DOUBLE_EQ(rows["VI"][1], 0.009);
+  EXPECT_DOUBLE_EQ(sum, 0.01);  // 每轨峰值之和，不是实例总峰值 0.02。
+}
+
+TEST_F(SupplyPowerTest, PeakExportKeepsLegacyShapeWithoutSupplyPins)
+{
+  auto* raw = library->findCell("PAD");
+  ASSERT_NE(raw, nullptr);
+  ipw::TimingCell cell;
+  ipw::wrapLibertySupplies(cell, *raw);
+  PWI.wrapTimingCell(raw);
+  auto& database = PWDM.getDatabase();
+  auto& instance = database.get_instance_map()["io"];
+  instance.set_instance_name("io");
+  instance.set_cell_name("PAD");
+  database.resizePowerWorkspace(database.get_workspace());
+  PWPA.analyze();
+  database.get_instance_power_list().at(0).get_supply_power().clear();
+  PWDM.getConfig().pr_temp_directory_path = directory.string() + "/";
+
+  auto& peak_summary = database.get_peak_power_summary();
+  peak_summary.set_is_enabled(true);
+  ipw::PowerValue aggregate;
+  aggregate.add_leakage_power(0.02);
+  peak_summary.getOrCreateInstancePeakValue(0).update(aggregate, 0.0, 1.0, 0);
+
+  PWPR.report();
+  std::ifstream input(directory / "instance_power.tsv");
+  std::string line;
+  std::getline(input, line);
+  EXPECT_EQ(line, "# iEMIR_INSTANCE_POWER_V1");
+  std::getline(input, line);
+  EXPECT_FALSE(line.ends_with("\tpower_pin\tground_pin"));
+  std::getline(input, line);
+  std::istringstream row(line);
+  std::string name;
+  double voltage, internal, switching, leakage, total, current;
+  ASSERT_TRUE(static_cast<bool>(row >> name >> voltage >> internal >> switching >> leakage >> total >> current));
+  EXPECT_EQ(name, "io");
+  EXPECT_DOUBLE_EQ(total, 0.02);
+  EXPECT_NEAR(voltage * current, total, 1E-15);
 }
 
 class PeakSupplyTest : public SupplyPowerTest
@@ -316,7 +419,7 @@ TEST_F(PeakSupplyTest, RejectsInvalidVcdTimestampsWithoutPublishingPartialData)
     SCOPED_TRACE(timestamps);
     std::ofstream(directory / "activity.vcd") << "$timescale 1ns $end\n$scope module top $end\n$var wire 1 ! A $end\n"
                                                  "$upscope $end\n$enddefinitions $end\n"
-                                              << timestamps;
+                                               << timestamps;
     try {
       PWI.runPW(ecc::PowerMode::kWindowed, 10);
       FAIL() << "Accepted an invalid VCD timestamp";

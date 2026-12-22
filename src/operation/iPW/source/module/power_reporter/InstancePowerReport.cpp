@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "PowerReporter.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -162,6 +163,37 @@ void PowerReporter::outputPeakStatistics()
     }
   }
   output.close();
+}
+
+void PowerReporter::outputPeakInstancePower(std::ofstream* output, const bool per_supply)
+{
+  Database& database = PWDM.getDatabase();
+  auto& powers = database.get_instance_power_list();
+  for (auto& [name, instance] : database.get_instance_map()) {
+    const uint32_t id = static_cast<uint32_t>(instance.get_instance_id());
+    auto* peak = database.get_peak_power_summary().findInstancePeakValue(id);
+    if (peak == nullptr) {
+      continue;
+    }
+    if (id < powers.size() && !powers[id].get_supply_power().empty()) {
+      // 每轨峰值：一行一轨，取该轨自己的峰值窗口（可与实例总峰值窗口不同）。
+      for (const auto& [pin, rail] : powers[id].get_supply_power()) {
+        const PeakPowerValue* rail_peak = peak->findRailPeakValue(pin);
+        if (rail_peak == nullptr) {
+          continue;
+        }
+        writePower(*output, name, rail.supply.voltage, rail_peak->get_power_value());
+        (*output) << '\t' << pin << '\t' << rail.supply.ground_pin << '\n';
+      }
+      continue;
+    }
+    double voltage = id < powers.size() ? powers[id].get_voltage() : 0.0;
+    writePower(*output, name, voltage, peak->get_power_value());
+    if (per_supply) {
+      (*output) << "\t\t";
+    }
+    (*output) << '\n';
+  }
 }
 
 }  // namespace ipw

@@ -54,6 +54,7 @@ class PowerReporter
   void outputPowerAttribute(std::ofstream* power_report_file);
   void outputPeakStatistics();
   void outputInstancePowerGeometry();
+  void outputPeakInstancePower(std::ofstream* instance_power_file, const bool per_supply);
   void outputCellPowerReport(
       const std::string& directory_path,
       std::vector<std::pair<std::string, InstancePower*>>& cell_power_list,

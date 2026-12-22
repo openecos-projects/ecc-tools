@@ -298,6 +298,27 @@ void checkTechnologyFileParsing(const std::filesystem::path& workdir)
   require(parsed.findMetal("met1") == nullptr && parsed.findVia("via1") == nullptr, "exact case matching violated");
 }
 
+bool checkInstancePowerReader(const std::filesystem::path& directory)
+{
+  std::filesystem::path file_path = directory / "instance_power.tsv";
+  for (const std::string& comments : {std::string(), std::string("# iEMIR_INSTANCE_POWER_V1\n"),
+                                      std::string("# iEMIR_INSTANCE_POWER_V3\n"),
+                                      std::string("\n  # instance power exported by another producer\n")}) {
+    std::ofstream output(file_path);
+    output << comments;
+    output << "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a\n";
+    output << "  # comment between header and data\n";
+    output << "U1\t1.2\t1e-6\t2e-6\t3e-6\t6e-6\t5e-6\n";
+    output.close();
+    std::vector<iemir::InstancePowerRecord> records = iemir::InstancePowerReader::read(file_path.string());
+    if (records.size() != 1 || records.front().instance_name != "U1" || std::abs(records.front().total_power - 6.0e-6) > 1.0e-18
+        || std::abs(records.front().average_current - 5.0e-6) > 1.0e-18) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void checkEMStatesReportsAndDisplays(const std::filesystem::path& workdir)
 {
   using Status = EMEvalStatus;
@@ -605,6 +626,7 @@ int main()
     checkViaCutLayerAndParallelVias();
     checkTechnologyTemperatureAndTinyEM();
     checkTechnologyFileParsing(workdir);
+    checkInstancePowerReader(workdir);
     checkEMStatesReportsAndDisplays(workdir);
     checkBoundedTopKReports(workdir);
     std::cout << "All iEMIR unit tests passed\n";
