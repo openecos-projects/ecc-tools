@@ -991,6 +991,70 @@ void test_render_thumbnail_png_writes_valid_png()
   assert(!render_thumbnail_png(empty_store, {}, png_path, 64, 64));
 }
 
+void test_render_thumbnail_png_excludes_power_shapes()
+{
+  GeometryStore store;
+  store.add_rect(0, Rect32{0, 0, 1000, 1000}, OwnerRef{OwnerType::kDie});
+  // Signal wire only in the left half [100..300] x [100..900] on METAL1 (blue).
+  store.add_rect(1, Rect32{100, 100, 300, 900}, OwnerRef{OwnerType::kNetWireSegment, 0, 0, 0, 10});
+  store.add_owner_name(OwnerType::kNetWireSegment, 10, "sig_a");
+
+  // Full-die top-metal PDN special net stripe on METAL7 (must be excluded).
+  store.add_rect(7, Rect32{0, 0, 1000, 1000}, OwnerRef{OwnerType::kSpecialWireSegment, 0, 0, 0, 1});
+  // Derived PDN via on METAL7 in the right half (must be excluded).
+  const OwnerId special_via_owner = (static_cast<OwnerId>(static_cast<uint8_t>(OwnerType::kSpecialWireSegment)) << 56U) | 1ULL;
+  store.add_rect(7, Rect32{600, 200, 900, 800}, OwnerRef{OwnerType::kVia, 0, 0, 0, special_via_owner});
+  // Regular net marked as power (named VDD) in the right half (must be excluded via excluded_power_nets).
+  store.add_rect(7, Rect32{600, 200, 900, 800}, OwnerRef{OwnerType::kNetWireSegment, 0, 0, 0, 20});
+  store.add_owner_name(OwnerType::kNetWireSegment, 20, "VDD");
+  // Special-flagged stripe on METAL7 in the right half (must be excluded via flags).
+  store.add_rect(7, Rect32{600, 200, 900, 800}, OwnerRef{OwnerType::kNetWireSegment, 0, 0, 0, 30},
+                 route_shape_flags(RouteStatus::kRouted, SpecialShapeKind::kStripe, false));
+
+  std::vector<GeometryLayerMetadata> layers(2);
+  layers[0].layer_id = 1;
+  layers[0].name = "METAL1";
+  layers[0].type = "routing";
+  layers[1].layer_id = 7;
+  layers[1].name = "METAL7";
+  layers[1].type = "routing";
+
+  const std::filesystem::path png_path = std::filesystem::temp_directory_path() / "geometry_thumbnail_no_power_test.png";
+  const std::vector<std::string> excluded_power = {"VDD"};
+  assert(render_thumbnail_png(store, layers, png_path, 128, 128, excluded_power));
+
+  std::ifstream in(png_path, std::ios::binary);
+  const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  in.close();
+  std::filesystem::remove(png_path);
+
+  std::vector<uint8_t> compressed;
+  size_t offset = 8;
+  while (offset + 12 <= bytes.size()) {
+    const uint32_t length = read_be32(bytes, offset);
+    const bool is_idat = bytes[offset + 4] == 'I' && bytes[offset + 5] == 'D' && bytes[offset + 6] == 'A'
+                         && bytes[offset + 7] == 'T';
+    if (is_idat) {
+      compressed.insert(compressed.end(), bytes.begin() + offset + 8, bytes.begin() + offset + 8 + length);
+    }
+    offset += 12 + length;
+  }
+  std::vector<uint8_t> raw(128 * (1 + 128 * 3));
+  uLongf raw_size = raw.size();
+  assert(uncompress(raw.data(), &raw_size, compressed.data(), compressed.size()) == Z_OK);
+
+  auto rgb_at = [&](size_t x, size_t y) {
+    const size_t pos = y * (1 + 128 * 3) + 1 + x * 3;
+    return std::array<uint8_t, 3>{raw[pos], raw[pos + 1], raw[pos + 2]};
+  };
+  // Right half (x=96, y=64): only Die background (neutral grey R==G==B), NO METAL7 reddish power stripe!
+  const auto right_px = rgb_at(96, 64);
+  assert(right_px[0] == right_px[1] && right_px[1] == right_px[2]);
+  // Left half (x=28, y=64): METAL1 blue signal wire MUST be present (B > R).
+  const auto left_px = rgb_at(28, 64);
+  assert(left_px[2] > left_px[0]);
+}
+
 }  // namespace
 
 int main()
@@ -1026,5 +1090,6 @@ int main()
   test_snapshot_rejects_wrapped_payload_range();
   test_geometry_indices_handle_extreme_tile_coordinates();
   test_render_thumbnail_png_writes_valid_png();
+  test_render_thumbnail_png_excludes_power_shapes();
   return 0;
 }

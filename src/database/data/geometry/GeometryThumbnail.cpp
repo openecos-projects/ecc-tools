@@ -14,7 +14,9 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ecc::geometry {
@@ -319,23 +321,88 @@ bool write_png(const std::filesystem::path& png_path, uint32_t width, uint32_t h
   return static_cast<bool>(out);
 }
 
+std::unordered_set<OwnerIndexKey, OwnerIndexKeyHash> collect_excluded_power_owners(
+    const GeometryStore& store, std::span<const std::string> excluded_power_nets)
+{
+  std::unordered_set<OwnerIndexKey, OwnerIndexKeyHash> excluded_owners;
+  if (excluded_power_nets.empty()) {
+    return excluded_owners;
+  }
+  std::unordered_set<std::string_view> excluded_names;
+  excluded_names.reserve(excluded_power_nets.size());
+  for (const std::string& name : excluded_power_nets) {
+    if (!name.empty()) {
+      excluded_names.insert(name);
+    }
+  }
+  if (excluded_names.empty()) {
+    return excluded_owners;
+  }
+  const std::span<const std::byte> payloads = store.name_payloads();
+  for (const GeometryNameRecord& name_record : store.name_records()) {
+    if (name_record.owner_type != OwnerType::kNetWireSegment && name_record.owner_type != OwnerType::kVia
+        && name_record.owner_type != OwnerType::kSpecialWireSegment) {
+      continue;
+    }
+    if (name_record.name_size == 0 || name_record.name_offset + name_record.name_size > payloads.size_bytes()) {
+      continue;
+    }
+    const std::string_view name(reinterpret_cast<const char*>(payloads.data() + name_record.name_offset), name_record.name_size);
+    if (excluded_names.contains(name)) {
+      excluded_owners.insert(OwnerIndexKey{name_record.owner_type, name_record.owner_id});
+    }
+  }
+  return excluded_owners;
+}
+
+bool is_power_or_ground_shape(const ShapeRecord& record, std::span<const OwnerRef> owners,
+                              const std::unordered_set<OwnerIndexKey, OwnerIndexKeyHash>& excluded_owners)
+{
+  // SpecialShapeKind occupies bits [6:3] of route_shape_flags (ring/stripe/followpin/etc.).
+  constexpr uint16_t kSpecialKindMask = 0x0fU;
+  if (((record.flags >> 3U) & kSpecialKindMask) != 0) {
+    return true;
+  }
+  if (record.owner_index >= owners.size()) {
+    return false;
+  }
+  const OwnerRef& owner = owners[record.owner_index];
+  if (owner.type == OwnerType::kSpecialWireSegment) {
+    return true;
+  }
+  if (owner.type == OwnerType::kVia && static_cast<OwnerType>(owner.owner_id >> 56U) == OwnerType::kSpecialWireSegment) {
+    return true;
+  }
+  if ((owner.type == OwnerType::kNetWireSegment || owner.type == OwnerType::kVia)
+      && excluded_owners.contains(OwnerIndexKey{owner.type, owner.owner_id})) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLayerMetadata> layers,
-                          const std::filesystem::path& png_path, uint32_t width, uint32_t height)
+                          const std::filesystem::path& png_path, uint32_t width, uint32_t height,
+                          std::span<const std::string> excluded_power_nets)
 {
   if (width == 0 || height == 0 || png_path.empty()) {
     return false;
   }
 
   const std::span<const ShapeRecord> records = store.records();
+  const std::span<const OwnerRef> owners = store.owners();
   const std::span<const std::byte> payloads = store.payloads();
+  const std::unordered_set<OwnerIndexKey, OwnerIndexKeyHash> excluded_owners =
+      collect_excluded_power_owners(store, excluded_power_nets);
 
   bool has_alive = false;
   Rect32 bounds{std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max(),
                 std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::min()};
+  std::vector<const ShapeRecord*> alive_records;
+  alive_records.reserve(records.size());
   for (const ShapeRecord& record : records) {
-    if (record.state != ShapeState::kAlive) {
+    if (record.state != ShapeState::kAlive || is_power_or_ground_shape(record, owners, excluded_owners)) {
       continue;
     }
     const Rect32 bbox = normalize(record.bbox);
@@ -343,6 +410,7 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
     bounds.ly = std::min(bounds.ly, bbox.ly);
     bounds.hx = std::max(bounds.hx, bbox.hx);
     bounds.hy = std::max(bounds.hy, bbox.hy);
+    alive_records.push_back(&record);
     has_alive = true;
   }
   if (!has_alive) {
@@ -360,13 +428,6 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
       }
     }
 
-    std::vector<const ShapeRecord*> alive_records;
-    alive_records.reserve(records.size());
-    for (const ShapeRecord& record : records) {
-      if (record.state == ShapeState::kAlive) {
-        alive_records.push_back(&record);
-      }
-    }
     std::stable_sort(alive_records.begin(), alive_records.end(), [&layer_order](const ShapeRecord* lhs, const ShapeRecord* rhs) {
       const bool lhs_known = layer_order.contains(lhs->layer_id);
       const bool rhs_known = layer_order.contains(rhs->layer_id);
