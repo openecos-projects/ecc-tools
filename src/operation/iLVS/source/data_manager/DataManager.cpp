@@ -146,11 +146,6 @@ std::vector<ShortMarker> clusterShortMarkers(std::vector<std::vector<RawShortOve
   return markers;
 }
 
-BGRectInt convertToBGRectInt(const Shape& shape)
-{
-  return BGRectInt(BGPointInt(shape.get_ll_x(), shape.get_ll_y()), BGPointInt(shape.get_ur_x(), shape.get_ur_y()));
-}
-
 void buildPhysicalGraphNode(PhysicalGraph& physical_graph, PhysicalGraphBuildData& physical_graph_build_data, int32_t net_id,
                             const NetRoutingGraph& routing_graph, std::vector<const std::pair<const std::string, std::vector<int32_t>>*>& multi_shape_terminals)
 {
@@ -193,6 +188,158 @@ void buildPhysicalGraphNode(PhysicalGraph& physical_graph, PhysicalGraphBuildDat
   };
   for (const auto* terminal : multi_shape_terminals) {
     append_terminal_pairs(terminal->second);
+  }
+}
+
+// Shapes of one layer, binned into horizontal strips that can be searched independently.
+struct LayerContactShapes
+{
+  std::vector<int32_t> node_idx_list;
+  std::vector<const ObstacleShape*> obstacle_list;
+  int32_t strip_num = 1;
+  int64_t strip_height = 1;
+  int32_t ll_y = 0;
+  std::vector<int32_t> strip_begin_list;
+  std::vector<int32_t> strip_entry_list;  // index in node_idx_list, or in obstacle_list after the nodes
+
+  int32_t getStripIdx(int32_t y) const
+  {
+    return static_cast<int32_t>(std::clamp<int64_t>((static_cast<int64_t>(y) - ll_y) / strip_height, 0, strip_num - 1));
+  }
+};
+
+struct StripContacts
+{
+  std::vector<std::pair<int32_t, int32_t>> node_pair_list;
+  std::vector<std::pair<int32_t, int32_t>> pg_node_pair_list;  // contacts within one PG net
+  std::vector<RawShortOverlap> raw_overlap_list;
+};
+
+void splitIntoStrips(const std::vector<PhysicalGraphBuildNode>& graph_node_list, LayerContactShapes& layer_shapes)
+{
+  constexpr int64_t kStripShapeNum = 512;
+  const int32_t node_num = static_cast<int32_t>(layer_shapes.node_idx_list.size());
+  auto get_shape = [&](int32_t entry) -> const Shape& {
+    return entry < node_num ? graph_node_list[layer_shapes.node_idx_list[entry]].shape
+                            : layer_shapes.obstacle_list[entry - node_num]->shape;
+  };
+  int32_t ll_x = INT32_MAX, ll_y = INT32_MAX, ur_x = INT32_MIN, ur_y = INT32_MIN;
+  for (int32_t entry = 0; entry < node_num; entry++) {
+    const Shape& shape = get_shape(entry);
+    ll_x = std::min(ll_x, shape.get_ll_x());
+    ll_y = std::min(ll_y, shape.get_ll_y());
+    ur_x = std::max(ur_x, shape.get_ur_x());
+    ur_y = std::max(ur_y, shape.get_ur_y());
+  }
+  std::erase_if(layer_shapes.obstacle_list, [&](const ObstacleShape* obstacle) {
+    const Shape& shape = obstacle->shape;
+    return shape.get_ll_x() > ur_x || shape.get_ur_x() < ll_x || shape.get_ll_y() > ur_y || shape.get_ur_y() < ll_y;
+  });
+  const int32_t entry_num = node_num + static_cast<int32_t>(layer_shapes.obstacle_list.size());
+  int64_t height_sum = 0;
+  for (int32_t entry = 0; entry < entry_num; entry++) {
+    const Shape& shape = get_shape(entry);
+    height_sum += static_cast<int64_t>(shape.get_ur_y()) - shape.get_ll_y();
+  }
+  // Strips are at least as high as the average shape, which bounds the number of repeated entries.
+  const int64_t layer_height = static_cast<int64_t>(ur_y) - ll_y + 1;
+  const int64_t average_height = std::max<int64_t>(1, height_sum / entry_num);
+  layer_shapes.ll_y = ll_y;
+  layer_shapes.strip_num = static_cast<int32_t>(std::max<int64_t>(1, std::min(entry_num / kStripShapeNum, layer_height / average_height)));
+  layer_shapes.strip_height = (layer_height + layer_shapes.strip_num - 1) / layer_shapes.strip_num;
+
+  std::vector<int32_t>& strip_begin_list = layer_shapes.strip_begin_list;
+  strip_begin_list.assign(layer_shapes.strip_num + 1, 0);
+  auto for_each_strip = [&](int32_t entry, auto visit) {
+    const Shape& shape = get_shape(entry);
+    const int32_t last = layer_shapes.getStripIdx(shape.get_ur_y());
+    for (int32_t strip_idx = layer_shapes.getStripIdx(shape.get_ll_y()); strip_idx <= last; strip_idx++) {
+      visit(strip_idx);
+    }
+  };
+  for (int32_t entry = 0; entry < entry_num; entry++) {
+    for_each_strip(entry, [&](int32_t strip_idx) { strip_begin_list[strip_idx + 1]++; });
+  }
+  std::partial_sum(strip_begin_list.begin(), strip_begin_list.end(), strip_begin_list.begin());
+  layer_shapes.strip_entry_list.resize(strip_begin_list.back());
+  std::vector<int32_t> cursor_list(strip_begin_list.begin(), strip_begin_list.end() - 1);
+  for (int32_t entry = 0; entry < entry_num; entry++) {
+    for_each_strip(entry, [&](int32_t strip_idx) { layer_shapes.strip_entry_list[cursor_list[strip_idx]++] = entry; });
+  }
+}
+
+void findStripContacts(int32_t layer_idx, const LayerContactShapes& layer_shapes, int32_t strip_idx,
+                       const std::vector<PhysicalGraphBuildNode>& graph_node_list, const std::vector<int32_t>& pg_net_node_offset_list,
+                       StripContacts& contacts)
+{
+  struct Entry
+  {
+    int32_t ll_x;
+    int32_t ur_x;
+    int32_t ll_y;
+    int32_t ur_y;
+    int32_t node_idx;  // -1 for an obstacle
+    const ObstacleShape* obstacle;
+  };
+  const int32_t node_num = static_cast<int32_t>(layer_shapes.node_idx_list.size());
+  const int32_t begin = layer_shapes.strip_begin_list[strip_idx];
+  const int32_t end = layer_shapes.strip_begin_list[strip_idx + 1];
+  std::vector<Entry> entry_list;
+  entry_list.reserve(end - begin);
+  for (int32_t i = begin; i < end; i++) {
+    const int32_t entry = layer_shapes.strip_entry_list[i];
+    const bool is_node = entry < node_num;
+    const int32_t node_idx = is_node ? layer_shapes.node_idx_list[entry] : -1;
+    const ObstacleShape* obstacle = is_node ? nullptr : layer_shapes.obstacle_list[entry - node_num];
+    const Shape& shape = is_node ? graph_node_list[node_idx].shape : obstacle->shape;
+    entry_list.push_back({shape.get_ll_x(), shape.get_ur_x(), shape.get_ll_y(), shape.get_ur_y(), node_idx, obstacle});
+  }
+  std::sort(entry_list.begin(), entry_list.end(), [](const Entry& a, const Entry& b) { return a.ll_x < b.ll_x; });
+
+  // Only contacts that join two sets are kept, so a strip returns fewer pairs than it has shapes.
+  const int32_t entry_num = static_cast<int32_t>(entry_list.size());
+  DisjointSet strip_graph(entry_num);
+  DisjointSet strip_pg_graph(entry_num);
+  for (int32_t first_idx = 0; first_idx < entry_num; first_idx++) {
+    const Entry& first = entry_list[first_idx];
+    for (int32_t second_idx = first_idx + 1; second_idx < entry_num && entry_list[second_idx].ll_x <= first.ur_x; second_idx++) {
+      const Entry& second = entry_list[second_idx];
+      if (first.ll_y > second.ur_y || second.ll_y > first.ur_y) {
+        continue;
+      }
+      // Shapes can share several strips. The one where their overlap starts owns the pair.
+      if (layer_shapes.getStripIdx(std::max(first.ll_y, second.ll_y)) != strip_idx) {
+        continue;
+      }
+      if (first.obstacle || second.obstacle) {
+        if (first.obstacle && second.obstacle) {
+          continue;
+        }
+        const ObstacleShape* obstacle = first.obstacle ? first.obstacle : second.obstacle;
+        const PhysicalGraphBuildNode& node = graph_node_list[first.obstacle ? second.node_idx : first.node_idx];
+        if (node.is_terminal || node.net_id < 0) {
+          continue;
+        }
+        const int32_t ll_x = std::max(first.ll_x, second.ll_x), ll_y = std::max(first.ll_y, second.ll_y);
+        const int32_t ur_x = std::min(first.ur_x, second.ur_x), ur_y = std::min(first.ur_y, second.ur_y);
+        if (ll_x < ur_x && ll_y < ur_y) {
+          contacts.raw_overlap_list.push_back(
+              {node.net_id, -1, obstacle->obs_instance_id, makeOverlapShape(layer_idx, ll_x, ll_y, ur_x, ur_y)});
+        }
+        continue;
+      }
+      // Cross-net contacts must join the component so short detection can see both nets.
+      const PhysicalGraphBuildNode& first_node = graph_node_list[first.node_idx];
+      const PhysicalGraphBuildNode& second_node = graph_node_list[second.node_idx];
+      recordCrossNetOverlap(layer_idx, first_node, second_node, contacts.raw_overlap_list);
+      if (strip_graph.unite(first_idx, second_idx)) {
+        contacts.node_pair_list.emplace_back(first.node_idx, second.node_idx);
+      }
+      const bool same_pg_net = first_node.net_id == second_node.net_id && pg_net_node_offset_list[first_node.net_id] >= 0;
+      if (same_pg_net && strip_pg_graph.unite(first_idx, second_idx)) {
+        contacts.pg_node_pair_list.emplace_back(first.node_idx, second.node_idx);
+      }
+    }
   }
 }
 
@@ -245,101 +392,53 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
       pg_graph.unite(offset + first_node.routing_shape_idx, offset + second_node.routing_shape_idx);
     }
   };
-  std::map<int32_t, std::vector<int32_t>> layer_node_idx_map;
-  for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(graph_node_list.size()); node_idx++) {
-    layer_node_idx_map[graph_node_list[node_idx].shape.get_layer_idx()].push_back(node_idx);
-  }
-
   LVSLOG.info(Loc::current(), "Building same-layer routing connectivity...");
-  std::vector<std::pair<int32_t, std::vector<int32_t>*>> layer_work_list;
-  layer_work_list.reserve(layer_node_idx_map.size());
-  for (auto& [layer_idx, node_idx_list] : layer_node_idx_map) {
-    LVSLOG.info(Loc::current(), "Building layer ", layer_idx, " routing connectivity: shape_num=", node_idx_list.size(), ".");
-    layer_work_list.emplace_back(layer_idx, &node_idx_list);
+  std::map<int32_t, LayerContactShapes> layer_shapes_map;
+  for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(graph_node_list.size()); node_idx++) {
+    layer_shapes_map[graph_node_list[node_idx].shape.get_layer_idx()].node_idx_list.push_back(node_idx);
   }
-  constexpr int32_t kMaxLayerThreadNum = 3;
-  int32_t layer_thread_num
-      = std::max<int32_t>(1, std::min<int32_t>({kMaxLayerThreadNum, std::max(thread_number, 1), static_cast<int32_t>(layer_work_list.size())}));
-  std::vector<std::vector<std::pair<int32_t, int32_t>>> layer_terminal_abutment_list(layer_work_list.size());
-  std::vector<std::vector<RawShortOverlap>> layer_raw_overlap_list(layer_work_list.size());
-  std::unordered_map<int32_t, std::vector<const ObstacleShape*>> layer_obstacle_map;
   for (const ObstacleShape& obstacle : physical_graph.get_obstacle_shape_list()) {
-    layer_obstacle_map[obstacle.shape.get_layer_idx()].push_back(&obstacle);
+    if (auto iter = layer_shapes_map.find(obstacle.shape.get_layer_idx()); iter != layer_shapes_map.end()) {
+      iter->second.obstacle_list.push_back(&obstacle);
+    }
   }
-
-  // Same-layer sets are disjoint until via connectivity is added, so their DSU writes do not overlap.
-#pragma omp parallel for schedule(dynamic) num_threads(layer_thread_num)
-  for (int32_t layer_work_idx = 0; layer_work_idx < static_cast<int32_t>(layer_work_list.size()); layer_work_idx++) {
-    int32_t layer_idx = layer_work_list[layer_work_idx].first;
-    std::vector<int32_t>& node_idx_list = *layer_work_list[layer_work_idx].second;
-    std::vector<std::pair<BGRectInt, int32_t>> bg_rect_node_pair_list;
-    bg_rect_node_pair_list.reserve(node_idx_list.size());
-    for (int32_t node_idx : node_idx_list) {
-      const PhysicalGraphBuildNode& graph_node = graph_node_list[node_idx];
-      // Index every pin RECT so direct pin contacts participate in physical connectivity.
-      bg_rect_node_pair_list.emplace_back(convertToBGRectInt(graph_node.shape), node_idx);
-    }
-    bgi::rtree<std::pair<BGRectInt, int32_t>, bgi::quadratic<16>> bg_rtree(bg_rect_node_pair_list);
-    // Keep terminal contacts deferred until all same-layer scans have finished.
-    std::vector<std::pair<int32_t, int32_t>>& terminal_abutment_list = layer_terminal_abutment_list[layer_work_idx];
-    std::vector<RawShortOverlap>& raw_overlap_list = layer_raw_overlap_list[layer_work_idx];
-
-#pragma omp critical(ilvs_physical_graph_log)
-    LVSLOG.info(Loc::current(), "Querying layer ", layer_idx, " routing connectivity.");
-    for (int32_t node_idx : node_idx_list) {
-      const Shape& node_shape = graph_node_list[node_idx].shape;
-      for (bgi::rtree<std::pair<BGRectInt, int32_t>, bgi::quadratic<16>>::const_query_iterator query_iter
-           = bg_rtree.qbegin(bgi::intersects(convertToBGRectInt(node_shape)));
-           query_iter != bg_rtree.qend(); ++query_iter) {
-        const std::pair<BGRectInt, int32_t>& candidate_rect_node_pair = *query_iter;
-        int32_t active_node_idx = candidate_rect_node_pair.second;
-        if (active_node_idx >= node_idx) {
-          continue;
-        }
-        // Cross-net contacts must join the component so short detection can see both nets.
-        bool terminal_abutment = graph_node_list[node_idx].is_terminal && graph_node_list[active_node_idx].is_terminal;
-        const Shape& active_shape = graph_node_list[active_node_idx].shape;
-        if (active_shape.get_ll_x() <= node_shape.get_ur_x() && node_shape.get_ll_x() <= active_shape.get_ur_x()
-            && active_shape.get_ll_y() <= node_shape.get_ur_y() && node_shape.get_ll_y() <= active_shape.get_ur_y()) {
-          recordCrossNetOverlap(layer_idx, graph_node_list[active_node_idx], graph_node_list[node_idx], raw_overlap_list);
-          if (terminal_abutment) {
-            terminal_abutment_list.emplace_back(active_node_idx, node_idx);
-          } else {
-            graph.unite(active_node_idx, node_idx);
-            unite_pg(active_node_idx, node_idx);
-          }
-        }
-      }
-    }
-    if (auto obs_iter = layer_obstacle_map.find(layer_idx); obs_iter != layer_obstacle_map.end()) {
-      for (const ObstacleShape* obstacle : obs_iter->second) {
-        const Shape& obs_shape = obstacle->shape;
-        for (auto query_iter = bg_rtree.qbegin(bgi::intersects(convertToBGRectInt(obs_shape))); query_iter != bg_rtree.qend(); ++query_iter) {
-          const PhysicalGraphBuildNode& node = graph_node_list[query_iter->second];
-          if (node.is_terminal || node.net_id < 0) {
-            continue;
-          }
-          const Shape& s = node.shape;
-          int32_t ll_x = std::max(obs_shape.get_ll_x(), s.get_ll_x()), ll_y = std::max(obs_shape.get_ll_y(), s.get_ll_y());
-          int32_t ur_x = std::min(obs_shape.get_ur_x(), s.get_ur_x()), ur_y = std::min(obs_shape.get_ur_y(), s.get_ur_y());
-          if (ll_x < ur_x && ll_y < ur_y) {
-            raw_overlap_list.push_back({node.net_id, -1, obstacle->obs_instance_id, makeOverlapShape(layer_idx, ll_x, ll_y, ur_x, ur_y)});
-          }
-        }
-      }
-    }
-#pragma omp critical(ilvs_physical_graph_log)
-    LVSLOG.info(Loc::current(), "Completed layer ", layer_idx, " routing connectivity.");
+  std::vector<std::pair<int32_t, LayerContactShapes*>> layer_work_list;
+  layer_work_list.reserve(layer_shapes_map.size());
+  for (auto& [layer_idx, layer_shapes] : layer_shapes_map) {
+    LVSLOG.info(Loc::current(), "Building layer ", layer_idx, " routing connectivity: shape_num=", layer_shapes.node_idx_list.size(), ".");
+    layer_work_list.emplace_back(layer_idx, &layer_shapes);
   }
-  physical_graph.get_short_marker_list() = clusterShortMarkers(layer_raw_overlap_list);
-
-  LVSLOG.info(Loc::current(), "Building terminal abutment...");
-  for (std::vector<std::pair<int32_t, int32_t>>& terminal_abutment_list : layer_terminal_abutment_list) {
-    for (auto& [first_node_idx, second_node_idx] : terminal_abutment_list) {
+  const int32_t thread_num = std::max(thread_number, 1);
+#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
+  for (size_t layer_work_idx = 0; layer_work_idx < layer_work_list.size(); layer_work_idx++) {
+    splitIntoStrips(graph_node_list, *layer_work_list[layer_work_idx].second);
+  }
+  std::vector<std::pair<int32_t, int32_t>> strip_work_list;  // layer work index, strip index
+  for (size_t layer_work_idx = 0; layer_work_idx < layer_work_list.size(); layer_work_idx++) {
+    for (int32_t strip_idx = 0; strip_idx < layer_work_list[layer_work_idx].second->strip_num; strip_idx++) {
+      strip_work_list.emplace_back(static_cast<int32_t>(layer_work_idx), strip_idx);
+    }
+  }
+  std::vector<StripContacts> strip_contacts_list(strip_work_list.size());
+#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
+  for (size_t work_idx = 0; work_idx < strip_work_list.size(); work_idx++) {
+    const auto& [layer_work_idx, strip_idx] = strip_work_list[work_idx];
+    const auto& [layer_idx, layer_shapes] = layer_work_list[layer_work_idx];
+    findStripContacts(layer_idx, *layer_shapes, strip_idx, graph_node_list, pg_net_node_offset_list, strip_contacts_list[work_idx]);
+  }
+  std::vector<std::vector<RawShortOverlap>> layer_raw_overlap_list(layer_work_list.size());
+  for (size_t work_idx = 0; work_idx < strip_work_list.size(); work_idx++) {
+    StripContacts& contacts = strip_contacts_list[work_idx];
+    for (const auto& [first_node_idx, second_node_idx] : contacts.node_pair_list) {
       graph.unite(first_node_idx, second_node_idx);
+    }
+    for (const auto& [first_node_idx, second_node_idx] : contacts.pg_node_pair_list) {
       unite_pg(first_node_idx, second_node_idx);
     }
+    std::vector<RawShortOverlap>& raw_overlap_list = layer_raw_overlap_list[strip_work_list[work_idx].first];
+    raw_overlap_list.insert(raw_overlap_list.end(), contacts.raw_overlap_list.begin(), contacts.raw_overlap_list.end());
   }
+  physical_graph.get_short_marker_list() = clusterShortMarkers(layer_raw_overlap_list);
 
   LVSLOG.info(Loc::current(), "Building via connectivity...");
   for (auto& [bottom_node_idx, top_node_idx] : via_node_pair_list) {
@@ -356,9 +455,11 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
   LVSLOG.info(Loc::current(), "Collecting physical graph components...");
   std::vector<int32_t> root_component_id_list(graph_node_list.size(), -1);
   int32_t component_id = 0;
+  // Number components by their first node, which does not depend on the order of the unions.
   for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(graph_node_list.size()); node_idx++) {
-    if (graph.find(node_idx) == node_idx) {
-      root_component_id_list[node_idx] = component_id++;
+    int32_t& root_component_id = root_component_id_list[graph.find(node_idx)];
+    if (root_component_id < 0) {
+      root_component_id = component_id++;
     }
   }
   std::unordered_map<int32_t, std::vector<int32_t>>& component_net_id_map = physical_graph.get_component_net_id_map();
@@ -416,11 +517,16 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
   }
   physical_graph.deferTerminalComponentMapBuild();
   physical_graph.reservePGTerminalComponentMap(pg_terminal_num);
+  std::vector<int32_t> pg_root_component_id_list(pg_node_num, -1);
   for (int32_t net_id : pg_net_id_list) {
     int32_t offset = pg_net_node_offset_list[net_id];
     std::vector<int32_t>& component_ids = physical_graph.getOrCreatePGNetRoutingShapeComponentIdList(net_id);
     for (int32_t shape_idx = 0; shape_idx < static_cast<int32_t>(component_ids.size()); shape_idx++) {
-      component_ids[shape_idx] = pg_graph.find(offset + shape_idx);
+      int32_t& root_component_id = pg_root_component_id_list[pg_graph.find(offset + shape_idx)];
+      if (root_component_id < 0) {
+        root_component_id = offset + shape_idx;
+      }
+      component_ids[shape_idx] = root_component_id;
     }
     for (const auto& [terminal_name, shape_idx_list] : physical_graph.getNetRoutingGraph(net_id)->get_terminal_shape_idx_map()) {
       int32_t shape_idx = NetRoutingGraph::getFirstValidShapeIdx(shape_idx_list, component_ids.size());

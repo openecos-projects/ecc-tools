@@ -67,6 +67,23 @@ void forEachRoutingRect(idb::IdbLayerShape* shape, const Visitor& visit)
   }
 }
 
+// Places the cell shapes one by one, so the design does not keep a copy for every instance pin.
+template <typename Visitor>
+void forEachRoutingRect(idb::IdbPin* pin, const Visitor& visit)
+{
+  pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) {
+    auto* layer = port.shape->get_layer();
+    if (layer == nullptr || !layer->is_routing()) {
+      return;
+    }
+    for (auto* rect : port.shape->get_rect_list()) {
+      if (rect != nullptr) {
+        visit(layer, port.transform(rect));
+      }
+    }
+  });
+}
+
 template <typename Visitor>
 void forEachViaEnclosure(idb::IdbVia* via, const Visitor& visit)
 {
@@ -390,15 +407,17 @@ void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t
   // Keep their logical supply assignment, and report the missing extraction
   // coverage separately. Empty, unknown, cut-only, and mixed metal pins still
   // participate in PDN checks so malformed or disconnected power pins fail.
-  bool substrate_only = !pin->get_port_box_list().empty() && pin->get_via_list().empty();
-  for (idb::IdbLayerShape* shape : pin->get_port_box_list()) {
-    auto* layer = shape == nullptr ? nullptr : shape->get_layer();
-    if (layer == nullptr || shape->get_rect_list().empty()
+  bool has_port_shape = false;
+  bool has_other_shape = false;
+  pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) {
+    has_port_shape = true;
+    auto* layer = port.shape->get_layer();
+    if (layer == nullptr || port.shape->get_rect_list().empty()
         || (layer->get_type() != idb::IdbLayerType::kLayerMasterslice && layer->get_type() != idb::IdbLayerType::kLayerImplant)) {
-      substrate_only = false;
-      break;
+      has_other_shape = true;
     }
-  }
+  });
+  const bool substrate_only = has_port_shape && !has_other_shape && pin->get_via_list().empty();
   if ((is_power_net || is_ground_net) && substrate_only) {
     physical_graph.get_non_routing_supply_pin_net_map()[terminal_name] = net_name;
     return;
@@ -421,11 +440,9 @@ void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t
     return;
   }
   std::vector<int32_t> terminal_shape_idx_list;
-  for (idb::IdbLayerShape* layer_shape : pin->get_port_box_list()) {
-    forEachRoutingRect(layer_shape, [&](idb::IdbLayer* layer, const idb::IdbRect& rect) {
-      terminal_shape_idx_list.push_back(appendRoutingShape(*routing_graph, wrapRoutingDataShape(layer, rect)));
-    });
-  }
+  forEachRoutingRect(pin, [&](idb::IdbLayer* layer, const idb::IdbRect& rect) {
+    terminal_shape_idx_list.push_back(appendRoutingShape(*routing_graph, wrapRoutingDataShape(layer, rect)));
+  });
   for (idb::IdbVia* via : pin->get_via_list()) {
     wrapRoutingDataVia(via, *routing_graph, &terminal_shape_idx_list);
   }
@@ -792,9 +809,7 @@ void LVSInterface::wrapObstacleData(idb::IdbDesign* design, DefData& def_data, b
       }
       // IDB pin boxes and vias already use design coordinates.
       auto add_pin_obstacle = [&](idb::IdbLayer* layer, const idb::IdbRect& rect) { add_obstacle(layer->get_id(), rect); };
-      for (idb::IdbLayerShape* shape : pin->get_port_box_list()) {
-        forEachRoutingRect(shape, add_pin_obstacle);
-      }
+      forEachRoutingRect(pin, add_pin_obstacle);
       for (idb::IdbVia* via : pin->get_via_list()) {
         forEachViaEnclosure(via, add_pin_obstacle);
       }
