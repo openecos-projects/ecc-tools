@@ -745,6 +745,7 @@ END DESIGN
           "create_clock -name aux_clk -period 20 [get_nets aux_net]\n";
     const bool shared_mux_fixture = label == "two_clock_fixed_mux";
     const bool logic_paths_fixture = label == "two_clock_logic_paths";
+    const bool divided_clock_fixture = label.starts_with("divided_clock");
     const bool multi_clock_fixture = label == "two_clock_structural" || label == "two_clock_declaration_only" || shared_mux_fixture || logic_paths_fixture;
     const bool load_counterexample_fixture = label == "physical_stage_counterexamples";
     const bool configured_fanout_fixture = label == "configured_fanout";
@@ -825,6 +826,10 @@ END DESIGN
           "create_clock -name declared_only -period 20\n";
     if (label == "topology_mixed_repair_declaration_only")
       selected_sdc = declaration_sdc;
+    if (divided_clock_fixture)
+      selected_sdc
+          = "create_clock -name native_clk -period 10 [get_ports clk_in]\n"
+            "create_generated_clock -name divided_clk -source [get_ports clk_in] -divide_by 2 [get_pins sink/Q]\n";
     if (multi_clock_fixture)
       selected_def = multi_clock_design_def;
     if (load_counterexample_fixture)
@@ -883,9 +888,12 @@ END DESIGN
         generated << "- " << name << " DFF_X1 + PLACED ( " << sink_positions[index].get_x() << ' ' << sink_positions[index].get_y() << " ) N ;\n";
       }
       generated << "END COMPONENTS\nPINS 1 ;\n- clk_in + NET clk_net + DIRECTION INPUT + USE CLOCK\n"
-                   " + LAYER M1 ( 0 0 ) ( 10 10 ) + PLACED ( 595 995 ) N ;\nEND PINS\nNETS 1 ;\n- clk_net ( PIN clk_in )";
-      for (std::size_t index = 0U; index < sink_positions.size(); ++index)
+                   " + LAYER M1 ( 0 0 ) ( 10 10 ) + PLACED ( 595 995 ) N ;\nEND PINS\nNETS "
+                << (divided_clock_fixture ? "2 ;\n- divided_net ( sink Q ) ( sink D )" : "1 ;\n- clk_net ( PIN clk_in )");
+      for (std::size_t index = divided_clock_fixture ? 1U : 0U; index < sink_positions.size(); ++index)
         generated << " ( " << (index == 0U ? std::string{"sink"} : "timing_sink_" + std::to_string(index)) << " CLK )";
+      if (divided_clock_fixture)
+        generated << " ;\n- clk_net ( PIN clk_in ) ( sink CLK )";
       generated << " + USE CLOCK ;\nEND NETS\nEND DESIGN\n";
       physical_def = generated.str();
     }
@@ -924,6 +932,8 @@ END DESIGN
               "- auxiliary_data ( auxiliary_sink Q ) ( auxiliary_capture D ) ;");
       replace("( sink CLK )", "( sink CLK ) ( capture CLK )");
       replace("( auxiliary_sink CLK )", "( auxiliary_sink CLK ) ( auxiliary_capture CLK )");
+    }
+    if (logic_paths_fixture || divided_clock_fixture) {
       cells.insert(cells.find("END DFF_X1"), R"lef(
   PIN D
     DIRECTION INPUT ; USE SIGNAL ;
@@ -968,6 +978,21 @@ END DESIGN
       }
     }
 )lib");
+    }
+    if (divided_clock_fixture) {
+      // The flop drives a few buffers within the slew limit, but not every sink.
+      const auto replace = [&](const std::string& from, const std::string& to) { models.replace(models.find(from), from.size(), to); };
+      replace(R"(values("0.03, 0.05", "0.06, 0.08"))", R"(values("0.03, 2.00", "0.06, 2.03"))");
+      replace(R"(values("0.05, 0.07", "0.08, 0.10"))", R"(values("0.05, 2.02", "0.08, 2.05"))");
+      replace("ff(IQ, IQN)", "cell_leakage_power : 0.001;\n    ff(IQ, IQN)");
+      replace(R"(function : "IQ"; max_capacitance : 1;)", R"(function : "IQ"; max_capacitance : 1;
+      internal_power() {
+        related_pin : "CLK";
+        rise_power(power_template) { values("0.001, 0.002", "0.002, 0.003"); }
+        fall_power(power_template) { values("0.001, 0.002", "0.002, 0.003"); }
+      })");
+      if (label == "divided_clock_falling")
+        replace("timing_type : rising_edge;", "timing_type : falling_edge;");
     }
     if (shared_mux_fixture) {
       std::ostringstream lef;
@@ -3323,6 +3348,56 @@ TEST(CTSAPILifecycleTest, CascadedClockGatesBuildFromTheLeaves)
   const auto slews = sta.collectSlewStatuses(*committed, electrical->node_ids);
   ASSERT_TRUE(slews);
   EXPECT_TRUE(std::ranges::none_of(*slews, &icts::FastStaSlewStatus::violated));
+}
+
+TEST(CTSAPILifecycleTest, DividedClockTreeIsPricedFromItsFlop)
+{
+  std::vector<icts::Point<int>> positions{{2000, 2000}};
+  for (int index = 0; index < 160; ++index) {
+    positions.push_back({4000 + (index % 16) * 1000, 4000 + (index / 16) * 1000});
+  }
+  for (const auto* label : {"divided_clock_rising", "divided_clock_falling"}) {
+    SCOPED_TRACE(label);
+    const ScopedNativeClockExternalIdb fixture(label, false, positions);
+    ASSERT_TRUE(fixture.ready());
+    const auto init = icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string());
+    ASSERT_TRUE(init.ok()) << init.message;
+    const auto& sta = CTSDM.getFastSTA();
+    const auto worst_slew = [&](const std::string& pin_name) -> double {
+      const auto context = CTSDM.getClockTimingContext("divided_clk", "divided_net");
+      const auto graph = context ? sta.collectClockGraph(*context) : std::nullopt;
+      if (!graph) {
+        return -1.0;
+      }
+      const auto node = std::ranges::find(graph->nodes, pin_name, &icts::FastStaClockGraphNode::name);
+      double worst = -1.0;
+      if (node != graph->nodes.end()) {
+        for (const auto& timing : node->timing_states) {
+          worst = std::max(worst, timing.slew_ns);
+        }
+      }
+      return worst;
+    };
+    // The propagated slew before CTS belongs to the unbuffered net.
+    EXPECT_GT(worst_slew("sink/Q"), 1.0);
+
+    const auto result = icts::Synthesis::run();
+    ASSERT_TRUE(result.success) << result.failure_reason;
+    const auto* clock = CTSDM.getDesign().findClock("divided_clk", "divided_net");
+    ASSERT_NE(clock, nullptr);
+    // The divider also loads its own output through its D pin.
+    EXPECT_EQ(clock->get_loads().size(), positions.size());
+    const auto context = CTSDM.getClockTimingContext("divided_clk", "divided_net");
+    ASSERT_TRUE(context);
+    const auto root = worst_slew("sink/Q");
+    EXPECT_GT(root, 0.0);
+    EXPECT_LT(root, 1.0);
+    const auto scope = sta.queryClockElectricalScope(*context);
+    ASSERT_TRUE(scope);
+    const auto slews = sta.collectSlewStatuses(*context, scope->node_ids);
+    ASSERT_TRUE(slews);
+    EXPECT_TRUE(std::ranges::none_of(*slews, &icts::FastStaSlewStatus::violated));
+  }
 }
 
 TEST(CTSAPILifecycleTest, CaseSelectedSharedMuxRetainsItsFixedBoundaryAndBothClockInputs)
