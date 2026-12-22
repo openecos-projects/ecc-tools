@@ -27,6 +27,7 @@ target_link_libraries(iemir_data_manager
 add_library(iemir_core STATIC
     ${IEMIR_SOURCE}/input/Technology.cpp
     ${IEMIR_SOURCE}/input/PowerSources.cpp
+    ${IEMIR_SOURCE}/input/SupplyBinding.cpp
     ${IEMIR_SOURCE}/input/LoadMapping.cpp
     ${IEMIR_SOURCE}/grid/SpatialIndex.cpp
     ${IEMIR_SOURCE}/grid/Geometry.cpp

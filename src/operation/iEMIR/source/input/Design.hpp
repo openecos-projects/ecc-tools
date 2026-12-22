@@ -77,6 +77,13 @@ struct PinShape
   Rect box;
 };
 
+struct PGPinConnection
+{
+  bool has_non_device_geometry = false;  // Routing, cut, via, or unresolved shapes (blocks well-contact inheritance).
+  bool has_routing_metal = false;        // Explicit routing-metal pin rectangles exist in LEF.
+  bool is_pg_use = true;                 // LEF pin USE matches POWER/GROUND (false for tied-off SIGNAL pins).
+};
+
 struct PhysicalNet
 {
   std::string name;
@@ -85,7 +92,7 @@ struct PhysicalNet
   std::vector<PhysicalVia> vias;
   std::vector<PinShape> pin_shapes;
   // DEF membership is retained even for LEF device-layer pins without metal.
-  std::map<PinKey, bool> pin_has_geometry;
+  std::map<PinKey, PGPinConnection> pin_connections;
 };
 
 struct Design
@@ -94,8 +101,27 @@ struct Design
   int32_t micron_dbu = 0;
   std::unordered_map<std::string, uint64_t> instance_name_to_id;
   std::unordered_map<uint64_t, std::string> instance_id_to_name;
+  std::unordered_map<uint64_t, std::string> instance_id_to_master;
   std::map<int32_t, std::string> layer_names;
   std::vector<PhysicalNet> nets;
+
+  std::string formatInstance(uint64_t instance_id) const
+  {
+    const auto name_it = instance_id_to_name.find(instance_id);
+    const auto master_it = instance_id_to_master.find(instance_id);
+    const bool has_name = name_it != instance_id_to_name.end() && !name_it->second.empty();
+    const bool has_master = master_it != instance_id_to_master.end() && !master_it->second.empty();
+    if (has_name && has_master) {
+      return name_it->second + " (id=" + std::to_string(instance_id) + ", master=" + master_it->second + ")";
+    }
+    if (has_name) {
+      return name_it->second + " (id=" + std::to_string(instance_id) + ")";
+    }
+    if (has_master) {
+      return "instance " + std::to_string(instance_id) + " (master=" + master_it->second + ")";
+    }
+    return "instance " + std::to_string(instance_id);
+  }
 
   double dbuToMicron(int32_t value) const
   {

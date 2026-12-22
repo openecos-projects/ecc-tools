@@ -156,12 +156,12 @@ void checkAllSourceNetworkDiagnostics()
   PhysicalNet pnet;
   pnet.name = "VDD";
   pnet.type = NetType::kPower;
-  pnet.pin_has_geometry[{1, "VDD"}] = true;
+  pnet.pin_connections[{1, "VDD"}] = {true, true, true};
   design.nets.push_back(pnet);
   PhysicalNet gnet;
   gnet.name = "VSS";
   gnet.type = NetType::kGround;
-  gnet.pin_has_geometry[{1, "VSS"}] = true;
+  gnet.pin_connections[{1, "VSS"}] = {true, true, true};
   design.nets.push_back(gnet);
 
   PowerGrid grid;

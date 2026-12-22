@@ -14,8 +14,8 @@ namespace iemir {
 
 void connectDeviceLayerPins(const PhysicalNet& phys_net, NetGrid& net_grid)
 {
-  for (const auto& [key, has_geometry] : phys_net.pin_has_geometry) {
-    if (has_geometry) {
+  for (const auto& [key, conn] : phys_net.pin_connections) {
+    if (conn.has_non_device_geometry) {
       continue;  // Never repair a disconnected metal pin by aliasing it.
     }
     const auto contacts = net_grid.instance_nodes.find(key.instance_id);

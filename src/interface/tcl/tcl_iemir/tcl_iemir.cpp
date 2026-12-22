@@ -71,6 +71,7 @@ class TclInitEMIR : public TclCmd
     addOption(new TclStringOption("-temp_directory_path", 0, nullptr));
     addOption(new TclStringOption("-power", 0, nullptr));
     addOption(new TclStringListOption("-ploc_files", 0, {}));
+    addOption(new TclStringListOption("-supply_ground_nets", 0, {}));
     addOption(new TclStringOption("-technology_file_path", 0, nullptr));
     addOption(new TclStringOption("-temperature_c", 0, nullptr));
     addOption(new TclStringOption("-em_violation_threshold_percent", 0, nullptr));
@@ -103,6 +104,20 @@ class TclInitEMIR : public TclCmd
       if (auto* opt = getOptionOrArg("-ploc_files"); opt && opt->is_set_val()) {
         for (const auto& entry : opt->getStringList()) {
           config.ploc_files.emplace_back(entry);
+        }
+      }
+      if (auto* opt = getOptionOrArg("-supply_ground_nets"); opt && opt->is_set_val()) {
+        for (const auto& entry : opt->getStringList()) {
+          const auto eq = entry.find('=');
+          if (eq == std::string::npos || eq == 0 || eq + 1 >= entry.size() || entry.find('=', eq + 1) != std::string::npos) {
+            throw std::invalid_argument("supply_ground_nets entries must use POWER_NET=GROUND_NET format: " + entry);
+          }
+          const std::string power_net = entry.substr(0, eq);
+          const std::string ground_net = entry.substr(eq + 1);
+          auto [it, inserted] = config.supply_ground_nets.emplace(power_net, ground_net);
+          if (!inserted && it->second != ground_net) {
+            throw std::invalid_argument("Conflicting supply_ground_nets mapping for POWER net '" + power_net + "'");
+          }
         }
       }
       if (auto* opt = getOptionOrArg("-temperature_c"); opt && opt->is_set_val()) {

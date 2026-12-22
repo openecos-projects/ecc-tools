@@ -63,11 +63,15 @@ def main():
         frame = root / "trace.tsv"
         original = frame.read_text()
         missing = "".join(line for line in original.splitlines(keepends=True) if not line.startswith("2\t20\t30\tu1"))
-        changed = original.replace("2\t20\t30\tu1\tVP\tVG", "2\t20\t30\tu1\tVP\tother")
+        changed_voltage = original.replace("2\t20\t30\tu0\tVP\tVG\t1\t", "2\t20\t30\tu0\tVP\tVG\t1.1\t").replace(
+            "2\t20\t30\tu1\tVP\tVG\t1\t", "2\t20\t30\tu1\tVP\tVG\t1.1\t"
+        )
+        invalid_ground = original.replace("2\t20\t30\tu1\tVP\tVG", "2\t20\t30\tu1\tVP\tother")
         partial = original.replace("\tu1\t", "\tunknown\t")
         overflow = original.replace("\t0.003\t", "\t1e308\t").replace("\t0.001\t", "\t1e308\t")
-        for bad, index, detail in ((missing, 2, "row count"), (changed, 2, "supply changed"),
-                                   (partial, 1, "coverage is below 95%"), (overflow, 1, "Non-finite total power")):
+        for bad, index, detail in ((missing, 2, "row count"), (changed_voltage, 2, "supply changed"),
+                                   (invalid_ground, 2, "PG_CONNECTION_INVALID"),
+                                   (partial, 1, "UNMATCHED_INSTANCE"), (overflow, 1, "Non-finite total power")):
             frame.write_text(bad)
             run(binary, root, f"""
 if {{![catch {{analyze trace.tsv invalid}} message]}} {{error "accepted bad window"}}

@@ -23,7 +23,7 @@ std::unique_ptr<iemir::Session> g_session;
 bool init_emir(const std::filesystem::path& power, const std::optional<std::filesystem::path>& temp_directory_path,
                int thread_number, const std::optional<std::filesystem::path>& technology_file_path,
                const std::vector<std::filesystem::path>& ploc_files,
-               const std::map<std::string, std::string>& supply_ground_pins, bool allow_unmapped_pg_pins,
+               const std::map<std::string, std::string>& supply_ground_nets, bool allow_unmapped_pg_pins,
                double temperature_c, double em_violation_threshold_percent, const std::string& ir_solver,
                double ir_solver_tolerance, int ir_solver_max_iterations)
 {
@@ -36,7 +36,7 @@ bool init_emir(const std::filesystem::path& power, const std::optional<std::file
     config.technology_file = *technology_file_path;
   }
   config.ploc_files = ploc_files;
-  config.supply_ground_pins = supply_ground_pins;
+  config.supply_ground_nets = supply_ground_nets;
   config.allow_unmapped_pg_pins = allow_unmapped_pg_pins;
   config.temperature_c = temperature_c;
   config.em_violation_threshold_percent = em_violation_threshold_percent;
@@ -73,7 +73,7 @@ void register_iemir(pybind11::module& m)
   const iemir::Config defaults;
   m.def("init_emir", &init_emir, py::arg("power"), py::kw_only(), py::arg("temp_directory_path") = py::none(),
         py::arg("thread_number") = defaults.thread_number, py::arg("technology_file_path") = py::none(),
-        py::arg("ploc_files") = defaults.ploc_files, py::arg("supply_ground_pins") = defaults.supply_ground_pins,
+        py::arg("ploc_files") = defaults.ploc_files, py::arg("supply_ground_nets") = defaults.supply_ground_nets,
         py::arg("allow_unmapped_pg_pins") = defaults.allow_unmapped_pg_pins,
         py::arg("temperature_c") = defaults.temperature_c,
         py::arg("em_violation_threshold_percent") = defaults.em_violation_threshold_percent,

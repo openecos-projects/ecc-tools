@@ -54,8 +54,9 @@ void wrapLibertySupplies(TimingCell& cell, idb::LibCell& raw_cell)
     if (!ground.empty() && !ground_pins.contains(ground)) {
       throw std::runtime_error(context + "unknown related_ground_pin " + ground);
     }
-    if (!power.empty() && !ground.empty()) {
-      returns[power].insert(ground);
+    const std::string resolved_power = !power.empty() ? power : (power_pins.size() == 1 ? *power_pins.begin() : std::string{});
+    if (!resolved_power.empty() && !ground.empty()) {
+      returns[resolved_power].insert(ground);
     }
   };
   for (auto& port : raw_cell.get_cell_ports()) {
@@ -78,11 +79,21 @@ void wrapLibertySupplies(TimingCell& cell, idb::LibCell& raw_cell)
       throw std::runtime_error(context + "invalid supply voltage for " + name);
     }
     auto& candidates = returns[name];
+    if (candidates.size() > 1) {
+      std::string joined;
+      for (const auto& candidate : candidates) {
+        if (!joined.empty()) {
+          joined += ", ";
+        }
+        joined += candidate;
+      }
+      throw std::runtime_error(context + "conflicting related_ground_pin values for " + name + " (" + joined + ")");
+    }
     if (candidates.empty() && return_ground_pins.size() == 1) {
       candidates = return_ground_pins;
     }
     // Power-only pads may have no signal pins declaring a return rail. Preserve
-    // that absence; the EMIR consumer requires an explicit return before use.
+    // that absence; the EMIR consumer resolves it through actual DEF net pairing.
     cell.get_power_supplies()[name] = {volts, candidates.size() == 1 ? *candidates.begin() : ""};
   }
 }
