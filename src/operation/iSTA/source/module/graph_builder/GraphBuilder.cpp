@@ -32,7 +32,7 @@ void GraphBuilder::build()
   GraphConnectivityBuilder(database).build();
   LogicSimulator(database.network(), database.liberty(), database.sdc(), database.graph()).propagate();
   GraphEndpointClassifier(database).classify();
-  GraphOrderBuilder(database.graph()).build();
+  GraphOrderBuilder(database).build();
   STALOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 }  // namespace ista
