@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "PowerSources.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -114,6 +116,137 @@ void validatePowerSources(const std::vector<PowerSource>& sources, const Design&
     if (design.findNet(source.net_name) == nullptr) {
       throw std::runtime_error("Supply source " + source.name + " refers to unknown PG net " + source.net_name);
     }
+  }
+}
+
+namespace {
+
+struct Rail
+{
+  PhysicalNet* net;
+  Rect box;
+  WireSegment wire;
+};
+
+bool overlaps(const Rect& a, const Rect& b)
+{
+  return a.low_x <= b.high_x && b.low_x <= a.high_x && a.low_y <= b.high_y && b.low_y <= a.high_y;
+}
+
+bool containsContact(const Design& design, const PinShape& pin, uint64_t pad_id, const PowerSource& contact)
+{
+  const auto [x, y] = contact.location;
+  return pin.instance_id == pad_id && design.layerName(pin.layer_id) == contact.layer_name && pin.box.low_x <= x && x <= pin.box.high_x && pin.box.low_y <= y
+         && y <= pin.box.high_y;
+}
+
+int32_t padLayer(const Design& design, const PhysicalNet& net, const PowerSource& source, const std::vector<PowerSource>& contacts)
+{
+  const auto pad_name = source.name.substr(0, source.name.size() - 5);
+  const auto pad = design.instance_name_to_id.find(pad_name);
+  if (pad == design.instance_name_to_id.end()) {
+    throw std::runtime_error("IO rail requires a matching pad instance: " + pad_name);
+  }
+  const auto pin
+      = std::find_if(net.pin_shapes.begin(), net.pin_shapes.end(), [&](const PinShape& p) { return containsContact(design, p, pad->second, source); });
+  if (pin == net.pin_shapes.end()) {
+    throw std::runtime_error("IO rail source is not on its own PG pin: " + source.name);
+  }
+  if (!net.wires.empty() || !net.vias.empty()) {
+    const auto core = std::find_if(contacts.begin(), contacts.end(), [&](const auto& s) { return s.name == pad_name && s.net_name == net.name; });
+    if (core == contacts.end() || std::none_of(net.pin_shapes.begin(), net.pin_shapes.end(), [&](const PinShape& p) {
+          return p.pin_name == pin->pin_name && containsContact(design, p, pad->second, *core);
+        })) {
+      throw std::runtime_error("IO rail requires its original core contact on the same PG terminal: " + source.name);
+    }
+  }
+  return pin->layer_id;
+}
+
+Rail makeRail(const Design& design, PhysicalNet& net, const PowerSource& source, int32_t layer, const std::array<double, 4>& coords)
+{
+  auto dbu = [&](double um) {
+    const double value = um * design.micron_dbu;
+    if (!std::isfinite(value) || value < INT32_MIN || value > INT32_MAX || std::abs(value - std::round(value)) > 1.e-6) {
+      throw std::runtime_error("Off-grid IO rail coordinate for " + source.name);
+    }
+    return static_cast<int32_t>(std::round(value));
+  };
+  Rect box{dbu(coords[0]), dbu(coords[1]), dbu(coords[2]), dbu(coords[3])};
+  const int64_t dx = static_cast<int64_t>(box.high_x) - box.low_x;
+  const int64_t dy = static_cast<int64_t>(box.high_y) - box.low_y;
+  const bool horizontal = dx > dy;
+  const auto [x, y] = source.location;
+  if (dx <= 0 || dy <= 0 || dx == dy || std::max(dx, dy) > INT32_MAX || x <= box.low_x || x >= box.high_x || y <= box.low_y || y >= box.high_y
+      || (horizontal ? std::midpoint(box.low_y, box.high_y) != y : std::midpoint(box.low_x, box.high_x) != x)) {
+    throw std::runtime_error("IO rail must be centred on its PLOC source: " + source.name);
+  }
+  const Point start = horizontal ? Point{box.low_x, y} : Point{x, box.low_y};
+  const Point end = horizontal ? Point{box.high_x, y} : Point{x, box.high_y};
+  return {&net, box, {layer, source.layer_name, start, end, static_cast<int32_t>(std::min(dx, dy)), true}};
+}
+
+void checkRailClearance(const Design& design, const Rail& rail, const std::string& name)
+{
+  const Rect& box = rail.box;
+  for (const auto& other : design.nets) {
+    for (const auto& wire : other.wires) {
+      if (wire.layer_id != rail.wire.layer_id)
+        continue;
+      const int64_t half = (wire.width + 1LL) / 2;
+      if (std::min(wire.start.x, wire.end.x) - half <= box.high_x && std::max(wire.start.x, wire.end.x) + half >= box.low_x
+          && std::min(wire.start.y, wire.end.y) - half <= box.high_y && std::max(wire.start.y, wire.end.y) + half >= box.low_y) {
+        throw std::runtime_error("IO rail " + name + " intersects existing routed metal on " + other.name);
+      }
+    }
+    if (other.name == rail.net->name)
+      continue;
+    for (const auto& shape : other.pin_shapes) {
+      if (shape.layer_id == rail.wire.layer_id && overlaps(box, shape.box)) {
+        throw std::runtime_error("IO rail " + name + " touches a PG pin on " + other.name);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// Only the analysis copy receives these conductors. A PLOC point alone
+// never creates a route or makes an unmapped load eligible for analysis.
+void addIORailConductors(Design& design, const std::vector<PowerSource>& sources, const std::map<std::string, std::array<double, 4>>& boxes_um)
+{
+  std::vector<Rail> rails;
+  for (const auto& [name, coords] : boxes_um) {
+    const auto src = std::find_if(sources.begin(), sources.end(), [&](const auto& s) { return s.name == name; });
+    if (src == sources.end() || !name.ends_with(":rail")) {
+      throw std::runtime_error("IO rail requires a matching PLOC source named <pad>:rail: " + name);
+    }
+    auto net = std::find_if(design.nets.begin(), design.nets.end(), [&](const auto& n) { return n.name == src->net_name; });
+    if (net == design.nets.end()) {
+      throw std::runtime_error("Unknown IO rail net: " + src->net_name);
+    }
+    const Rail candidate = makeRail(design, *net, *src, padLayer(design, *net, *src, sources), coords);
+    checkRailClearance(design, candidate, name);
+    // Share one conductor between multiple pads on a run. Let GridBuilder
+    // resolve same-net right-angle intersections, but reject parallel overlaps.
+    bool duplicate = false;
+    for (const auto& rail : rails) {
+      if (rail.wire.layer_id != candidate.wire.layer_id || !overlaps(rail.box, candidate.box))
+        continue;
+      const bool horizontal = candidate.wire.start.y == candidate.wire.end.y;
+      const bool other_horizontal = rail.wire.start.y == rail.wire.end.y;
+      if (rail.net == candidate.net && horizontal != other_horizontal)
+        continue;
+      if (rail.net != candidate.net || rail.box != candidate.box) {
+        throw std::runtime_error("Overlapping IO rail conductors for " + name);
+      }
+      duplicate = true;
+    }
+    if (!duplicate)
+      rails.push_back(candidate);
+  }
+  for (const auto& rail : rails) {
+    rail.net->wires.push_back(rail.wire);
   }
 }
 

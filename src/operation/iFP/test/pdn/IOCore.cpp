@@ -265,6 +265,59 @@ bool testIOCoreCutAvoidance(const std::string& directory)
   return passed;
 }
 
+// A dedicated IO supply shares its rail with loads. A closer pin island
+// belongs to the same terminal but does not run across the pad.
+void addIndependentRailFixture()
+{
+  auto& config = FPDM.getConfig();
+  config.core_power_net = "VDD_A";
+  config.pg_io_core_connect.io_rail_nets = {"VDD_A", "IOVDD"};
+  auto& connect = config.pg_connect_list.emplace_back();
+  connect.set_net_name("IOVDD");
+  connect.set_pin_name("IOPWR");
+  connect.set_net_type(PGNetType::kPower);
+  auto& db = FPDM.getDatabase();
+  auto& core_rail = db.get_cell_master_map().at("power_pad").get_pg_pin_shapes().emplace_back();
+  core_rail.set_pin_name("PWR");
+  core_rail.set_layer_name("M2");
+  core_rail.set_core_port(false);
+  core_rail.set_rect(1000, 0, 3000, 10000);
+  auto& master = db.get_cell_master_map()["io_pad"];
+  master.set_name("io_pad");
+  master.set_pad(true);
+  master.set_width(10000);
+  master.set_height(10000);
+  master.get_pg_pin_types()["IOPWR"] = PGNetType::kPower;
+  InstancePinShape rail;
+  rail.set_pin_name("IOPWR");
+  rail.set_layer_name("M10");
+  rail.set_rect(0, 4000, 10000, 6000);
+  master.get_pg_pin_shapes().push_back(rail);
+  rail.set_layer_name("M2");
+  rail.set_rect(0, 1000, 10000, 3000);
+  master.get_pg_pin_shapes().push_back(rail);
+  rail.set_rect(3000, 4000, 7000, 6000);
+  master.get_pg_pin_shapes().push_back(rail);
+  for (const bool supply : {true, false}) {
+    Instance cell;
+    cell.set_name(supply ? "supply" : "load");
+    cell.set_master_name(master.get_name());
+    cell.set_width(10000);
+    cell.set_height(10000);
+    const int32_t x = supply ? 30000 : 40000;
+    cell.set_coord(x, 90000);
+    cell.set_bounding_rect(x, 90000, x + 10000, 100000);
+    cell.set_orient(PlacementOrientation::kS);
+    cell.set_placed(true);
+    if (supply) {
+      cell.set_io_cell_net_name("IOVDD");
+      cell.set_io_cell_pin_name("IOPWR");
+    }
+    db.get_instance_name_to_idx_map()[cell.get_name()] = static_cast<int32_t>(db.get_instance_list().size());
+    db.get_instance_list().push_back(cell);
+  }
+}
+
 bool testIOCoreStraightOnly(const std::string& directory)
 {
   auto* previous_lef = dmInst->get_idb_lef_service();
@@ -374,6 +427,9 @@ bool testIOCoreStraightOnly(const std::string& directory)
     database.get_instance_name_to_idx_map()[instance.get_name()] = 0;
     database.get_instance_list().push_back(instance);
 
+    if (scenario == Scenario::kBridge) {
+      addIndependentRailFixture();
+    }
     addConnect("M10", "M2");
     if (extension) {
       if (deferred) {
@@ -416,6 +472,19 @@ bool testIOCoreStraightOnly(const std::string& directory)
     passed = check(failed == (expected_connected == 0), "Strict connectivity fails first; without it, zero connected supply pads still prevents PLOC output")
              && passed;
 
+    if (scenario == Scenario::kBridge) {
+      std::ifstream ploc(directory + "/power.ploc");
+      const std::string rows{std::istreambuf_iterator<char>(ploc), std::istreambuf_iterator<char>()};
+      passed = check(rows.find("pad:rail 2 44.505 M2 VDD_A") != std::string::npos && rows.find("pad 9.5 44.505 M10 VDD_A") != std::string::npos,
+                     "A shared supply pad must retain its core contact and have a separate rail contact, got " + rows)
+               && passed;
+      passed = check(rows.find("supply:rail 35 98 M2 IOVDD\n") != std::string::npos && rows.find("load ") == std::string::npos,
+                     "Only a dedicated IO source on the highest placed full-width rail may be exported")
+               && passed;
+      for (const auto& segment : database.get_pg_segment_list()) {
+        passed = check(segment.get_net_name() != "IOVDD", "Exporting a source must not generate IO supply routing") && passed;
+      }
+    }
     std::ifstream report(directory + "/io_core_connect.rpt");
     const std::string text{std::istreambuf_iterator<char>(report), std::istreambuf_iterator<char>()};
     const std::string expected = "Connected ports: " + std::to_string(expected_connected) + "\nUnresolved ports: " + std::to_string(expected_unresolved) + "\n";

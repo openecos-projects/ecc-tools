@@ -116,6 +116,32 @@ bool testLegacyMacroConfig(const std::string& directory)
          && passed;
 }
 
+bool testIndependentSupplyConfig(const std::string& directory)
+{
+  auto config = makeTestConfig();
+  const std::string path = directory + "/independent_rails.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+  auto& io = config["pdn_generator"]["io_core_connect"];
+  io = {{"enable", true}, {"nets", {"VDD", "VSS"}}, {"io_rail_nets", {"IOVDD", "IOVSS"}}};
+  std::ofstream(path) << config.dump();
+  FPI.wrapConfig(config_map);
+  bool passed = check(FPDM.getConfig().pg_io_core_connect.io_rail_nets == std::vector<std::string>{"IOVDD", "IOVSS"},
+                      "IO source-only nets must be independent of core routing");
+  for (const bool enabled : {true, false}) {
+    io["enable"] = enabled;
+    io["io_rail_nets"] = enabled ? nlohmann::json::array({"IOVDD", "IOVDD"}) : nlohmann::json::array({"IOVDD"});
+    std::ofstream(path) << config.dump();
+    bool rejected = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("io_core_connect.io_rail_nets") != std::string::npos;
+    }
+    passed = check(rejected, "Duplicate or disabled independent IO supply requests must fail") && passed;
+  }
+  return passed;
+}
+
 bool testRemovedRingConfig(const std::string& directory)
 {
   auto config = makeTestConfig();
@@ -1221,6 +1247,7 @@ int main(int argc, char* argv[])
   ifp::DataManager::initInst();
   FPUTIL.createDir(directory);
   bool passed = ifp::testLegacyMacroConfig(directory);
+  passed = ifp::testIndependentSupplyConfig(directory) && passed;
   passed = ifp::testRemovedRingConfig(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;

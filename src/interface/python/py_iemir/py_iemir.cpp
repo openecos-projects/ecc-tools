@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include "py_register_iemir.h"
-
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
+#include <array>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -14,18 +13,18 @@
 
 #include "EMIRConfig.hpp"
 #include "EMIRSession.hpp"
+#include "py_register_iemir.h"
 
 namespace python_interface {
 namespace {
 
 std::unique_ptr<iemir::Session> g_session;
 
-bool init_emir(const std::filesystem::path& power, const std::optional<std::filesystem::path>& temp_directory_path,
-               int thread_number, const std::optional<std::filesystem::path>& technology_file_path,
-               const std::vector<std::filesystem::path>& ploc_files,
-               const std::map<std::string, std::string>& supply_ground_nets, bool allow_unmapped_pg_pins,
-               double temperature_c, double em_violation_threshold_percent, const std::string& ir_solver,
-               double ir_solver_tolerance, int ir_solver_max_iterations)
+bool init_emir(const std::filesystem::path& power, const std::optional<std::filesystem::path>& temp_directory_path, int thread_number,
+               const std::optional<std::filesystem::path>& technology_file_path, const std::vector<std::filesystem::path>& ploc_files,
+               const std::map<std::string, std::string>& supply_ground_nets, bool allow_unmapped_pg_pins, double temperature_c,
+               double em_violation_threshold_percent, const std::string& ir_solver, double ir_solver_tolerance,
+               int ir_solver_max_iterations, const std::map<std::string, std::array<double, 4>>& io_rail_boxes_um)
 {
   iemir::Config config;
   config.power = power;
@@ -36,6 +35,7 @@ bool init_emir(const std::filesystem::path& power, const std::optional<std::file
     config.technology_file = *technology_file_path;
   }
   config.ploc_files = ploc_files;
+  config.io_rail_boxes_um = io_rail_boxes_um;
   config.supply_ground_nets = supply_ground_nets;
   config.allow_unmapped_pg_pins = allow_unmapped_pg_pins;
   config.temperature_c = temperature_c;
@@ -74,12 +74,11 @@ void register_iemir(pybind11::module& m)
   m.def("init_emir", &init_emir, py::arg("power"), py::kw_only(), py::arg("temp_directory_path") = py::none(),
         py::arg("thread_number") = defaults.thread_number, py::arg("technology_file_path") = py::none(),
         py::arg("ploc_files") = defaults.ploc_files, py::arg("supply_ground_nets") = defaults.supply_ground_nets,
-        py::arg("allow_unmapped_pg_pins") = defaults.allow_unmapped_pg_pins,
-        py::arg("temperature_c") = defaults.temperature_c,
+        py::arg("allow_unmapped_pg_pins") = defaults.allow_unmapped_pg_pins, py::arg("temperature_c") = defaults.temperature_c,
         py::arg("em_violation_threshold_percent") = defaults.em_violation_threshold_percent,
         py::arg("ir_solver") = std::string(iemir::solverMethodName(defaults.solver.method)),
         py::arg("ir_solver_tolerance") = defaults.solver.relative_tolerance,
-        py::arg("ir_solver_max_iterations") = defaults.solver.max_iterations);
+        py::arg("ir_solver_max_iterations") = defaults.solver.max_iterations, py::arg("io_rail_boxes_um") = defaults.io_rail_boxes_um);
   m.def("run_emir", &run_emir);
   m.def("destroy_emir", &destroy_emir);
 }

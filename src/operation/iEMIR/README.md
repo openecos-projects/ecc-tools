@@ -52,6 +52,7 @@ destroy_emir
 | `-power` / `power` | Required `PowerDataset` TSV or `.tsv.gz` from iPW (`# mode=average` or `# mode=windowed`). |
 | `-technology_file_path` / `technology_file_path` | Required `.tech` file providing metal/via resistance and EM rules. Layer matching is exact (case-sensitive); no implicit PDK aliases. |
 | `-ploc_files` / `ploc_files` | Required list of one or more absolute PLOC files using strict 5-column records: `name x_um y_um layer net` (plus `#` comments and optional `*PLOC` header). |
+| `io_rail_boxes_um` (Python) | Optional map from PLOC rail contacts to verified straight conductor rectangles in microns. See below. |
 | `supply_ground_nets` | Optional DEF power-net to ground-net return map (`{"VDD": "VSS", "VDDIO": "VSSIO"}` in Python; `POWER=GROUND` pairs in Tcl) for cells whose Liberty omits return-ground metadata. |
 | `-allow_unmapped_pg_pins` / `allow_unmapped_pg_pins` | Exploratory mode allowing unmapped PG pins (omitted without reassigning current). |
 | `-temperature_c` / `temperature_c` | Analysis temperature in °C (default `25.0`). |
@@ -60,6 +61,22 @@ destroy_emir
 | `-ir_solver_tolerance` | Relative residual tolerance (`<= 1e-8`, default `1e-10`). |
 | `-ir_solver_max_iterations` | ICCG iteration cap (default `2000`). |
 | `-thread_number` / `thread_number` | OpenMP thread count (restored on exit). |
+
+### IO rails inside pad cells
+
+The default grid uses only DEF metal. An integrating flow can supply a reduced IO
+rail model in `io_rail_boxes_um`. Each key is a PLOC contact named `<pad>:rail`.
+Each value is a full-width GDS rectangle `[x_min, y_min, x_max, y_max]` in microns.
+The caller must verify the layout provenance, continuous metal and physical
+connectivity of any two contacts on the same pad before passing these boxes.
+The native session checks the pad, layer, PG terminal, source location and
+overlaps before adding resistive wire segments to its local design copy.
+Identical runs under multiple sources are counted once.
+
+On a routed net the original PLOC contact named `<pad>` must remain on the same
+terminal. The two contacts model one ideal supply pad. The checker still requires
+every active load to have a graph contact. This model omits corners, parallel
+metal and internal pad resistance. Use it for flow validation only.
 
 ## Outputs
 

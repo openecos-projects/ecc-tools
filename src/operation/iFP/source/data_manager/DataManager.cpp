@@ -228,7 +228,8 @@ void DataManager::printConfig()
       return result + "}";
     };
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "io_core_connect: nets=", join_names(_config.pg_io_core_connect.nets),
-               ", pin_layers=", join_names(_config.pg_io_core_connect.pin_layers), ", min_contacts=", _config.pg_io_core_connect.min_contacts_per_port,
+               ", io_rail_nets=", join_names(_config.pg_io_core_connect.io_rail_nets), ", pin_layers=", join_names(_config.pg_io_core_connect.pin_layers),
+               ", min_contacts=", _config.pg_io_core_connect.min_contacts_per_port,
                ", bridge_min_spacing_micron=", _config.pg_io_core_connect.bridge_min_spacing_micron,
                ", fail_on_unresolved=", _config.pg_io_core_connect.fail_on_unresolved);
   }

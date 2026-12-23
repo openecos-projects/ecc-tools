@@ -21,6 +21,7 @@
 #include "DataManager.hpp"
 #include "FPHeader.hpp"
 #include "FPInterface.hpp"
+#include "IOCoreTasks.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PDNGenerator.hpp"
@@ -861,6 +862,71 @@ PGConnectivity PDNGenerator::buildPGConnectivity()
   return connectivity;
 }
 
+void PDNGenerator::collectIORailLocations(PGModel& pg_model)
+{
+  const auto& nets = FPDM.getConfig().pg_io_core_connect.io_rail_nets;
+  if (nets.empty()) {
+    return;
+  }
+
+  auto& database = FPDM.getDatabase();
+  auto& pads = pg_model.get_io_power_locations();
+  std::set<std::string> found;
+  // Only the placer-designated supply terminal is a source. Shared PG pins on
+  // signal pads, corner cells and fillers are loads or pass-through metal.
+  for (const auto& instance : database.get_instance_list()) {
+    const auto& net = instance.get_io_cell_net_name();
+    if (instance.is_delete_instance() || std::find(nets.begin(), nets.end(), net) == nets.end()) {
+      continue;
+    }
+    const auto master = database.get_cell_master_map().find(instance.get_master_name());
+    if (!instance.get_placed() || master == database.get_cell_master_map().end() || !master->second.get_pad()) {
+      FPLOG.error(Loc::current(), "Cannot write power.ploc: invalid supply pad '", instance.get_name(), "' for '", net, "'.");
+    }
+    const auto& box = instance.get_bounding_rect();
+    const auto core = pads.find(instance.get_name());
+    if (core == pads.end() && (net == pg_model.get_default_power_net_name() || net == pg_model.get_default_ground_net_name())) {
+      FPLOG.error(Loc::current(), "Cannot write power.ploc: missing core contact on IO rail pad '", instance.get_name(), "'.");
+    }
+    const std::string rail_name = instance.get_name() + ":rail";
+    const DieSide side = getInstanceDieSide(database, instance);
+    const bool vertical = side == DieSide::kLeft || side == DieSide::kRight;
+    for (const auto& shape : FPI.getPlacedShapes(instance, master->second.get_pg_pin_shapes())) {
+      if (shape.get_pin_name() != instance.get_io_cell_pin_name() || shape.get_width() <= 0 || shape.get_height() <= 0) {
+        continue;
+      }
+      // A package-facing island near the pad centre can be on the same
+      // terminal. Only a rail reaching both tangential edges is a candidate.
+      const bool spans = vertical ? shape.get_ll_y() <= box.get_ll_y() && shape.get_ur_y() >= box.get_ur_y()
+                                  : shape.get_ll_x() <= box.get_ll_x() && shape.get_ur_x() >= box.get_ur_x();
+      const auto* layer = findRoutingLayer(shape.get_layer_name());
+      if (!spans || layer == nullptr) {
+        continue;
+      }
+      // For a routed supply keep its original core contact and choose the
+      // closest parallel band of that same pad terminal for the IO loads.
+      const int32_t x = core != pads.end() && !vertical ? core->second.x : std::midpoint(shape.get_ll_x(), shape.get_ur_x());
+      const int32_t y = core != pads.end() && vertical ? core->second.y : std::midpoint(shape.get_ll_y(), shape.get_ur_y());
+      const int64_t distance = core == pads.end() ? std::abs(2LL * x - box.get_ll_x() - box.get_ur_x()) + std::abs(2LL * y - box.get_ll_y() - box.get_ur_y())
+                                                  : std::abs(1LL * x - core->second.x) + std::abs(1LL * y - core->second.y);
+      const IOPowerLocation candidate{net, shape.get_layer_name(), layer->get_order(), x, y, distance};
+      auto [best, inserted] = pads.try_emplace(rail_name, candidate);
+      if (!inserted && candidate.preferredTo(best->second)) {
+        best->second = candidate;
+      }
+    }
+    if (!pads.contains(rail_name)) {
+      FPLOG.error(Loc::current(), "Cannot write power.ploc: no full-width routing rail on '", instance.get_name(), "/", instance.get_io_cell_pin_name(), "'.");
+    }
+    found.insert(net);
+  }
+  for (const auto& net : nets) {
+    if (!found.contains(net)) {
+      FPLOG.error(Loc::current(), "Cannot write power.ploc: no dedicated IO supply pad for net '", net, "'.");
+    }
+  }
+}
+
 void PDNGenerator::outputPowerLocation(PGModel& pg_model)
 {
   Monitor monitor;
@@ -870,6 +936,7 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
   const auto& io_connect = FPDM.getConfig().pg_io_core_connect;
   const auto& pads = pg_model.get_io_power_locations();
   if (io_connect.enabled) {
+    collectIORailLocations(pg_model);
     for (const auto& net : io_connect.nets) {
       if (std::none_of(pads.begin(), pads.end(), [&](const auto& entry) { return entry.second.net_name == net; })) {
         FPLOG.error(Loc::current(), "Cannot write power.ploc: no connected IO power cell for net '", net, "'.");

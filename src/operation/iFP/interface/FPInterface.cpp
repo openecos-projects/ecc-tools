@@ -505,10 +505,18 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     config.pg_access_layer_list = optionalArray(pdn_generator_json, "access_layers", "pdn_generator").get<std::vector<std::string>>();
     if (pdn_generator_json.contains("io_core_connect")) {
       const auto& io_core = pdn_generator_json["io_core_connect"];
-      checkKeys(io_core, {"enable", "nets", "pin_layers", "min_contacts_per_port", "bridge_min_spacing_micron", "fail_on_unresolved"},
+      checkKeys(io_core, {"enable", "nets", "io_rail_nets", "pin_layers", "min_contacts_per_port", "bridge_min_spacing_micron", "fail_on_unresolved"},
                 "pdn_generator.io_core_connect");
       config.pg_io_core_connect.enabled = io_core.value("enable", true);
       config.pg_io_core_connect.nets = optionalArray(io_core, "nets", "pdn_generator.io_core_connect").get<std::vector<std::string>>();
+      config.pg_io_core_connect.io_rail_nets = optionalArray(io_core, "io_rail_nets", "pdn_generator.io_core_connect").get<std::vector<std::string>>();
+      const auto& ploc_nets = config.pg_io_core_connect.io_rail_nets;
+      if (!ploc_nets.empty() && !config.pg_io_core_connect.enabled) {
+        FPLOG.error(Loc::current(), "io_core_connect.io_rail_nets requires io_core_connect.enable.");
+      }
+      if (std::set<std::string>(ploc_nets.begin(), ploc_nets.end()).size() != ploc_nets.size()) {
+        FPLOG.error(Loc::current(), "io_core_connect.io_rail_nets contains duplicate networks.");
+      }
       config.pg_io_core_connect.pin_layers = optionalArray(io_core, "pin_layers", "pdn_generator.io_core_connect").get<std::vector<std::string>>();
       config.pg_io_core_connect.fail_on_unresolved = io_core.value("fail_on_unresolved", false);
       config.pg_io_core_connect.min_contacts_per_port

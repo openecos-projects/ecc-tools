@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
+#include <array>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
@@ -55,6 +56,9 @@ struct Config
 
   std::map<std::string, std::string> supply_ground_nets;
   bool allow_unmapped_pg_pins = false;
+
+  // PLOC pad name -> GDS-derived [xl, yl, xh, yh] in microns. Analysis only.
+  std::map<std::string, std::array<double, 4>> io_rail_boxes_um;
 
   double temperature_c = 25.0;
   double em_violation_threshold_percent = 100.0;

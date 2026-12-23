@@ -150,6 +150,7 @@ Session::Session(Config config)
   Technology technology = Technology::parseFile(config.technology_file);
   std::vector<PowerSource> sources = readPlocFiles(config.ploc_files, design.micron_dbu);
   validatePowerSources(sources, design);
+  addIORailConductors(design, sources, config.io_rail_boxes_um);
   validateSupplyGroundNetsAgainstDesign(config.supply_ground_nets, buildPGConnectivityIndex(design));
 
   _impl = std::make_unique<Impl>(std::move(config), std::move(windows), std::move(design), std::move(technology),

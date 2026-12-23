@@ -75,6 +75,60 @@ PowerSource makeSource(const std::string& name, const std::string& net)
   return PowerSource{name, {50, 2}, "M1", net};
 }
 
+void checkIORails()
+{
+  Design design;
+  design.micron_dbu = 1000;
+  design.layer_names[1] = "M1";
+  design.instance_name_to_id = {{"pad_a", 1}, {"pad_b", 2}};
+  PhysicalNet net;
+  net.name = "IOVDD";
+  net.pin_shapes = {{1, "PWR", 1, {1000, 2000}, {500, 1500, 1500, 2500}}, {2, "PWR", 1, {4000, 2000}, {3500, 1500, 4500, 2500}}};
+  design.nets.push_back(net);
+  const std::vector<PowerSource> pads = {{"pad_a:rail", {1000, 2000}, "M1", net.name}, {"pad_b:rail", {4000, 2000}, "M1", net.name}};
+  const std::array<double, 4> rail{0, 1.5, 5, 2.5};
+  addIORailConductors(design, pads, {});
+  require(design.nets.front().wires.empty(), "Missing IO rails must not create conductors");
+  expectFailure([&] { addIORailConductors(design, pads, {{"missing", rail}}); }, "matching PLOC");
+  expectFailure([&] { addIORailConductors(design, pads, {{"pad_a:rail", {0, 1.4, 5, 2.5}}}); }, "centred");
+  expectFailure([&] { addIORailConductors(design, pads, {{"pad_a:rail", {0, 1.5001, 5, 2.5}}}); }, "Off-grid");
+  expectFailure([&] { addIORailConductors(design, pads, {{"pad_a:rail", rail}, {"pad_b:rail", {2, 1.5, 6, 2.5}}}); }, "Overlapping");
+  auto wrong = pads;
+  wrong[0].location = pads[1].location;
+  expectFailure([&] { addIORailConductors(design, wrong, {{"pad_a:rail", rail}}); }, "own PG pin");
+  design.nets.push_back(net);
+  design.nets.back().name = "IOVSS";
+  expectFailure([&] { addIORailConductors(design, pads, {{"pad_a:rail", rail}}); }, "touches a PG pin");
+  design.nets.pop_back();
+  addIORailConductors(design, pads, {{"pad_a:rail", rail}, {"pad_b:rail", rail}});
+  const auto& wires = design.nets.front().wires;
+  require(wires.size() == 1 && wires.front().start == Point{0, 2000} && wires.front().end == Point{5000, 2000} && wires.front().width == 1000,
+          "Two supply pads on one run should produce one conductor");
+  expectFailure([&] { addIORailConductors(design, pads, {{"pad_a:rail", rail}}); }, "original core contact");
+
+  Design corner = design;
+  corner.nets.front().wires.clear();
+  const std::array<double, 4> upright{3.5, 0, 4.5, 7};
+  addIORailConductors(corner, pads, {{"pad_a:rail", rail}, {"pad_b:rail", upright}});
+  require(corner.nets.front().wires.size() == 2, "Perpendicular runs of the same PG net may meet at a corner");
+
+  Design shared;
+  shared.micron_dbu = 1000;
+  shared.layer_names = {{1, "M1"}, {2, "M2"}};
+  shared.instance_name_to_id = {{"pad_a", 1}};
+  net.wires.push_back({2, "M2", {1000, 3000}, {1000, 5000}, 200});
+  net.pin_shapes.push_back({1, "PWR", 2, {1000, 3000}, {900, 2900, 1100, 3100}});
+  shared.nets.push_back(net);
+  const PowerSource tap{"pad_a:rail", {1000, 2000}, "M1", net.name};
+  const PowerSource core{"pad_a", {1000, 3000}, "M2", net.name};
+  expectFailure([&] { addIORailConductors(shared, {tap}, {{tap.name, rail}}); }, "original core contact");
+  shared.nets.front().pin_shapes.back().pin_name = "OTHER";
+  expectFailure([&] { addIORailConductors(shared, {tap, core}, {{tap.name, rail}}); }, "same PG terminal");
+  shared.nets.front().pin_shapes.back().pin_name = "PWR";
+  addIORailConductors(shared, {tap, core}, {{tap.name, rail}});
+  require(shared.nets.front().wires.size() == 2, "Shared pad must retain original core conductor");
+}
+
 void checkSourceReader(const std::filesystem::path& directory)
 {
   const auto file = directory / "sources.ploc";
@@ -209,6 +263,7 @@ int main()
                   "ABSENT");
     expectFailure([&] { buildPowerGrid(design, tech, {makeSource("empty_net", "")}, 25.0); }, "explicit PG net");
 
+    checkIORails();
     checkSourceReader(directory);
     checkContactDiagnostics(directory);
     std::cout << "Supply source tests passed\n";

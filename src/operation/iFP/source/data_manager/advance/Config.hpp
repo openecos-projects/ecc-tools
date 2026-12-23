@@ -36,6 +36,8 @@ struct PGIOCoreConnectConfig
   bool enabled = false;
   // Empty means the resolved core POWER/GROUND nets.
   std::vector<std::string> nets;
+  // Additional pad contacts for IO rail analysis. Does not control routing.
+  std::vector<std::string> io_rail_nets;
   // Empty allows all core-facing routing layers on the IO power pin.
   std::vector<std::string> pin_layers;
   bool fail_on_unresolved = false;

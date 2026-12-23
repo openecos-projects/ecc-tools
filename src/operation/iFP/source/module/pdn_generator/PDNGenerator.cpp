@@ -269,6 +269,16 @@ void PDNGenerator::buildPGNet(PGModel& pg_model)
         FPLOG.error(Loc::current(), "io_core_connect net '", net_name, "' is not the resolved core POWER/GROUND net.");
       }
     }
+    for (const auto& net_name : config.pg_io_core_connect.io_rail_nets) {
+      if (!database.get_pg_net_name_to_idx_map().contains(net_name)) {
+        FPLOG.error(Loc::current(), "io_core_connect.io_rail_nets refers to undeclared PG net '", net_name, "'.");
+      }
+      const auto& routed = config.pg_io_core_connect.nets;
+      if ((net_name == pg_model.get_default_power_net_name() || net_name == pg_model.get_default_ground_net_name())
+          && std::find(routed.begin(), routed.end(), net_name) == routed.end()) {
+        FPLOG.error(Loc::current(), "io_core_connect.io_rail_nets cannot bypass core connectivity for '", net_name, "'.");
+      }
+    }
     for (const auto& layer_name : config.pg_io_core_connect.pin_layers) {
       if (findRoutingLayer(layer_name) == nullptr) {
         FPLOG.error(Loc::current(), "io_core_connect refers to unknown pin layer '", layer_name, "'.");

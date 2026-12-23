@@ -130,6 +130,7 @@ class PDNGenerator
   std::vector<bool> getSupplyReachability(const PGModel& pg_model);
   PGConnectivity buildPGConnectivity();
 
+  void collectIORailLocations(PGModel& pg_model);
   void outputPowerLocation(PGModel& pg_model);
 
   std::vector<Instance*> _placed_macro_list;
