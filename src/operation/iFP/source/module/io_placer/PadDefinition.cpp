@@ -348,6 +348,9 @@ void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
     if (member.master_name.empty()) {
       FPLOG.error(Loc::current(), "IO Cell power member is missing 'master'.");
     }
+    if (member_json.contains("source") && !member_json["source"].is_null()) {
+      member.source = parseIOPadSourceSpec(member_json["source"], "IO Cell power member '" + member.master_name + "'");
+    }
     member.prefix = getPowerPrefix(member.pin_name);
     definition.power_members.push_back(member);
   };
@@ -450,11 +453,14 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
   }
   std::set<std::string> prefixes;
   for (auto& member : definition.power_members) {
-    assign(member.master_name);
+    const auto& master = assign(member.master_name);
     if (member.prefix.empty() || !prefixes.insert(member.prefix).second || member.net_patterns.empty()) {
       FPLOG.error(Loc::current(), "Missing power pattern or missing/duplicate power role for '", member.master_name, "'.");
     }
     member.net_name = resolvePowerNet(db, member.net_patterns);
+    if (member.source.has_value()) {
+      (void) validateIOPadSourceSpec(db, master, member.pin_name, *member.source);
+    }
   }
   for (const auto& filler : definition.filler_masters) {
     const auto& master = assign(filler.master_name);

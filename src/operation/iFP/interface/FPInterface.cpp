@@ -494,11 +494,26 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
     nlohmann::json& pdn_generator_json = config_json["pdn_generator"];
     checkKeys(pdn_generator_json,
-              {"global_connect", "rail", "stripe", "connect_layers", "core_power_net", "core_ground_net", "io_core_connect", "required_nets", "connect_pads",
-               "require_connected_pins", "access_layers"},
+              {"global_connect", "rail", "stripe", "connect_layers", "core_power_net", "core_ground_net", "io_core_connect", "source_mode", "required_nets",
+               "connect_pads", "require_connected_pins", "access_layers"},
               "pdn_generator");
     config.core_power_net = pdn_generator_json.value("core_power_net", "");
     config.core_ground_net = pdn_generator_json.value("core_ground_net", "");
+    if (pdn_generator_json.contains("source_mode")) {
+      if (!pdn_generator_json["source_mode"].is_string()) {
+        FPLOG.error(Loc::current(), "pdn_generator.source_mode must be a string ('mesh', 'io_pads', or 'external').");
+      }
+      const std::string mode = pdn_generator_json["source_mode"].get<std::string>();
+      if (mode == "mesh") {
+        config.pg_source_mode = PGSourceMode::kMesh;
+      } else if (mode == "io_pads") {
+        config.pg_source_mode = PGSourceMode::kIOPads;
+      } else if (mode == "external") {
+        config.pg_source_mode = PGSourceMode::kExternal;
+      } else {
+        FPLOG.error(Loc::current(), "Invalid pdn_generator.source_mode '", mode, "'; expected 'mesh', 'io_pads', or 'external'.");
+      }
+    }
     config.pg_required_net_list = optionalArray(pdn_generator_json, "required_nets", "pdn_generator").get<std::vector<std::string>>();
     config.pg_connect_pads = pdn_generator_json.value("connect_pads", false);
     config.pg_require_connected_pins = pdn_generator_json.value("require_connected_pins", true);

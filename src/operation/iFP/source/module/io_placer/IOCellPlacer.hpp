@@ -24,6 +24,7 @@
 
 #include "FPHeader.hpp"
 #include "IOEdgeType.hpp"
+#include "IOPadSource.hpp"
 #include "IOPort.hpp"
 #include "Instance.hpp"
 #include "PlacementOrientation.hpp"
@@ -75,6 +76,7 @@ class IOCellPlacer
     std::vector<std::string> net_patterns;
     std::string net_name;
     std::string prefix;
+    std::optional<IOPadSourceSpec> source;
   };
 
   struct IOCellRingMember
