@@ -269,19 +269,17 @@ auto BuildAssetsFromWorkspace(const std::filesystem::path& workspace_path) -> st
   assets.flow_script_path = ResolveExistingPath(workspace_path, kFlowScriptRelPaths);
   assets.cts_config_path = workspace_path / kCtsConfigRelPath;
   assets.tech_lef_path = assets.pdk_root_path / "prtech/techLEF/N551P6M_ecos.lef";
-  assets.lef_paths = {
-      assets.pdk_root_path / "IP/STD_cell/ics55_LLSC_H7C_V1p10C100/ics55_LLSC_H7CR/lef/ics55_LLSC_H7CR_ecos.lef",
-      assets.pdk_root_path / "IP/STD_cell/ics55_LLSC_H7C_V1p10C100/ics55_LLSC_H7CL/lef/ics55_LLSC_H7CL_ecos.lef",
-  };
+  for (const std::string vt : {"SVT", "LVT", "HVT"}) {
+    const auto cell_dir = assets.pdk_root_path / "IP/STD_cell" / ("ICsprout55_SC9T_BASIC_" + vt);
+    const auto prefix = "ICsprout55_9T" + vt;
+    assets.lef_paths.push_back(cell_dir / "lef" / (prefix + "_basic.lef"));
+    assets.lib_paths.push_back(cell_dir / "liberty" / (prefix + "_ss_v1p08_125c_basic_nldm.lib"));
+  }
   assets.def_path = ResolveExistingPath(workspace_path, kRealTechDefRelPaths);
   assets.verilog_path = ResolveExistingPath(workspace_path, kRealTechVerilogRelPaths);
   if (!assets.verilog_path.empty() && std::filesystem::exists(assets.verilog_path)) {
     assets.top_module = TryParseVerilogTopModule(assets.verilog_path);
   }
-  assets.lib_paths = {
-      assets.pdk_root_path / "IP/STD_cell/ics55_LLSC_H7C_V1p10C100/ics55_LLSC_H7CL/liberty/ics55_LLSC_H7CL_ss_rcworst_1p08_125_nldm.lib",
-      assets.pdk_root_path / "IP/STD_cell/ics55_LLSC_H7C_V1p10C100/ics55_LLSC_H7CR/liberty/ics55_LLSC_H7CR_ss_rcworst_1p08_125_nldm.lib",
-  };
   assets.sdc_path = workspace_path / "default.sdc";
   assets.output_dir = workspace_path / "result";
   return assets;
@@ -409,6 +407,7 @@ auto LoadRealTechAssets(const RealTechAssets& assets, std::string& error) -> boo
 
   auto& dm_config = dmInst->get_config();
   dm_config.set_tech_lef_path(assets.tech_lef_path.string());
+  dm_config.set_routing_layer_1st("MET2");
 
   std::vector<std::string> all_lef_paths;
   all_lef_paths.reserve(assets.lef_paths.size() + 1);
