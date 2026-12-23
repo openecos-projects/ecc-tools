@@ -107,6 +107,32 @@ bool buffer_signal_pin_names(idb::IdbCellMaster* master, bool require_single, st
   return input_count >= 1 && output_count >= 1;
 }
 
+// A caller-declared buffer pin must be a signal term of the master carrying the
+// direction that pin is about to be wired as. An empty declaration keeps older
+// callers working: they inherit the master's own input/output selection.
+bool declared_buffer_pin_matches(idb::IdbCellMaster* master, const std::string& declared, idb::IdbConnectDirection direction)
+{
+  if (declared.empty()) {
+    return true;
+  }
+  if (master == nullptr) {
+    return false;
+  }
+  for (auto* term : master->get_term_list()) {
+    if (term == nullptr || term->get_type() == idb::IdbConnectType::kPower || term->get_type() == idb::IdbConnectType::kGround) {
+      continue;
+    }
+    if (term->get_name() != declared) {
+      continue;
+    }
+    if (direction == idb::IdbConnectDirection::kInput) {
+      return term->get_direction() == idb::IdbConnectDirection::kInput;
+    }
+    return term->get_direction() == idb::IdbConnectDirection::kOutput || term->get_direction() == idb::IdbConnectDirection::kOutputTriState;
+  }
+  return false;
+}
+
 std::string action_string(const py::dict& action, const char* key)
 {
   if (!action.contains(key) || action[key].is_none()) {
@@ -1246,6 +1272,24 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     }
     if (input_pin_name.empty() || output_pin_name.empty()) {
       add_buffer_rejection(summary, static_cast<int>(index), "buffer master must have one signal input and output");
+      continue;
+    }
+    // The caller names the two pins the edit will wire, so refuse the batch
+    // when they are not the master's own signal input and output. Rejected
+    // here the database is still untouched, which is what makes this a
+    // pre-mutation check rather than a repair after the fact.
+    const std::string declared_input = action_string(action, "buffer_input_pin_name");
+    const std::string declared_output = action_string(action, "buffer_output_pin_name");
+    if (!declared_input.empty() && declared_input == declared_output) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer input and output pins must differ");
+      continue;
+    }
+    if (!declared_buffer_pin_matches(master, declared_input, idb::IdbConnectDirection::kInput)) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer input pin is not a signal input of the master");
+      continue;
+    }
+    if (!declared_buffer_pin_matches(master, declared_output, idb::IdbConnectDirection::kOutput)) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer output pin is not a signal output of the master");
       continue;
     }
 
