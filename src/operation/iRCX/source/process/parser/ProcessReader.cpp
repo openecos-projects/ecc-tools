@@ -5,30 +5,20 @@
 
 namespace ircx {
 namespace {
-process_detail::Result<ProcessTechnology> readModel(std::string_view text, const ProcessParseOptions& options, std::vector<ProcessDiagnostic>& diagnostics)
+process_detail::Result<ProcessTechnology> readModel(std::string_view text, const ProcessParseOptions& options,
+                                                    std::vector<ProcessDiagnostic>& diagnostics)
 {
   using namespace process_detail;
-  auto detected = detectSyntax(text);
-  if (!detected)
-    return detected.error;
-  auto kind = *detected;
-  if (kind == SyntaxKind::kMixed)
-    return Failure{"mixed_process_syntax", {}, {}, "file mixes incompatible process syntax"};
-  if (kind == SyntaxKind::kItf || kind == SyntaxKind::kTech) {
-    auto parsed = kind == SyntaxKind::kItf ? parseItf(text, options) : parseTech(text, options);
-    if (!parsed)
-      return parsed.error;
-    return buildTechnology(*parsed, kind, diagnostics);
+  auto parsed = parseItf(text, options);
+  if (!parsed) {
+    auto error = std::move(parsed.error);
+    error.message = "invalid ITF process input (only ITF process files are supported): " + error.message;
+    return error;
   }
-  auto itf = parseItf(text, options);
-  auto tech = parseTech(text, options);
-  if (text.empty() || (itf && tech && itf->fields.empty() && tech->fields.empty()))
+  if (text.empty() || parsed->fields.empty()) {
     return Failure{"empty_process", {}, {}, "file contains no process definitions"};
-  if (itf && tech)
-    return Failure{"ambiguous_process_syntax", {}, {}, "file content does not uniquely identify a process syntax"};
-  if (!itf && !tech)
-    return Failure{"unknown_process_syntax", {}, {}, "cannot identify process syntax; ITF: " + itf.error.message + "; Tech: " + tech.error.message};
-  return buildTechnology(itf ? *itf : *tech, itf ? SyntaxKind::kItf : SyntaxKind::kTech, diagnostics);
+  }
+  return buildTechnology(*parsed, diagnostics);
 }
 }  // namespace
 ProcessParseResult parseProcess(std::string_view text, std::string_view source_name, const ProcessParseOptions& options)

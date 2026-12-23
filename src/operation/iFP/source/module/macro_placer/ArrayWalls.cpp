@@ -24,19 +24,54 @@ std::vector<BoundaryAnchor> uniqueAnchors(const Ids& ids, const Macros& macros, 
   if (!connectivity) {
     return result;
   }
-  std::set<std::string> seen;
+  std::set<AnchorKey> seen;
   for (int idx : ids) {
     auto found = connectivity->boundary_anchors.find(macros[idx].name);
     if (found == connectivity->boundary_anchors.end()) {
       continue;
     }
     for (auto& anchor : found->second) {
-      if (!anchor.name.empty() && seen.insert(anchor.name).second) {
+      if (!anchor.name.empty() && seen.insert(anchor.key()).second) {
         result.push_back(anchor);
       }
     }
   }
   return result;
+}
+
+Ids clusterByAncestor(const Groups& groups, const std::map<int, double>& widths)
+{
+  std::map<std::pair<std::string, double>, Ids> clusters;
+  std::vector<std::pair<std::string, double>> order;
+  for (auto [idx, extent] : widths) {
+    auto ancestor = groups[idx].module;
+    for (int level = 0; level < 2; ++level) {
+      auto pos = ancestor.rfind('.');
+      ancestor = pos == std::string::npos ? "" : ancestor.substr(0, pos);
+    }
+    if (ancestor.empty()) {
+      continue;
+    }
+    auto key = std::pair{ancestor, extent};
+    if (!clusters.contains(key)) {
+      order.push_back(key);
+    }
+    clusters[key].push_back(idx);
+  }
+  Ids chosen;
+  std::pair<size_t, double> best{};
+  for (auto& key : order) {
+    double area = 0;
+    for (int idx : clusters[key]) {
+      area += groups[idx].area;
+    }
+    auto score = std::pair{clusters[key].size(), area};
+    if (score > best) {
+      best = score;
+      chosen = clusters[key];
+    }
+  }
+  return chosen;
 }
 }  // namespace
 
@@ -93,7 +128,7 @@ Blocks ArrayPerimeter::buildBlocks(int group, const Ids& ids, int parent, bool i
   std::map<Point, Ids> buckets;
   std::vector<Point> sizes;
   for (int idx : ids) {
-    Point key{snap(items[idx].w), snap(items[idx].h)};
+    Point key{sizeKey(items[idx].w, opts), sizeKey(items[idx].h, opts)};
     if (!buckets.contains(key)) {
       sizes.push_back(key);
     }
@@ -128,7 +163,7 @@ Blocks ArrayPerimeter::buildBlocks(int group, const Ids& ids, int parent, bool i
         for (auto [first, second] : current) {
           tie.push_back(-first - second);
         }
-        auto score = std::tuple{current.size(), snap(total), tie};
+        auto score = std::tuple{current.size(), rounded(total, 1000), tie};
         if (!best || score > *best) {
           best = score;
           chosen = current;
@@ -236,7 +271,7 @@ bool ArrayPerimeter::placeBlocks(const Blocks& blocks, int side)
   const double row = opts.row_height_um;
   auto place = [&](int idx, double coord, std::optional<bool> face_down = {}) {
     auto& item = items[idx];
-    item.x = side ? snapDn(xh - item.w) : snap(xl);
+    item.x = side ? xh - item.w : xl;
     item.y = coord;
     item.orient = orientMacroInward(item, opts.core_um, face_down, side == 1);
   };
@@ -261,12 +296,12 @@ bool ArrayPerimeter::placeBlocks(const Blocks& blocks, int side)
       const double aligned = snapRowUp(next, yl, row);
       const double limit = high - (remaining - extent) - (count - 1 - pos) * spacing;
       place(bottom, coord, true);
-      place(top, aligned + items[top].h <= limit + kEps ? aligned : snapUp(next), false);
+      place(top, aligned + items[top].h <= limit + kEps ? aligned : next, false);
       const auto& anchor = items[block.attach_top ? top : bottom];
       double offset = side ? anchor.x : anchor.x + anchor.w;
       for (int idx : block.attached) {
         auto& item = items[idx];
-        item.x = side ? snapDn(offset - spacing - item.w) : snapUp(offset + spacing);
+        item.x = side ? offset - spacing - item.w : offset + spacing;
         item.y = anchor.y;
         item.orient = orientMacroInward(item, opts.core_um, !block.attach_top, side == 1);
         offset = side ? item.x : item.x + item.w;
@@ -312,9 +347,9 @@ bool ArrayPerimeter::placeWallArray(int group, int side)
   const double total_h = bank.h + (rows - 1) * pitch;
   const double start = (low + high - total_h) / 2;
   const double y0 = snapRowNear(start, yl, low, high - total_h, row_h);
-  std::vector<double> xs{side ? snapDn(xh - bank.w) : snap(xl)};
+  std::vector<double> xs{side ? xh - bank.w : xl};
   while (int(xs.size()) < columns) {
-    xs.push_back(side ? snapDn(xs.back() - spacing - bank.w) : snapUp(xs.back() + bank.w + spacing));
+    xs.push_back(side ? xs.back() - spacing - bank.w : xs.back() + bank.w + spacing);
   }
   if (side) {
     std::reverse(xs.begin(), xs.end());
@@ -324,7 +359,7 @@ bool ArrayPerimeter::placeWallArray(int group, int side)
     for (int idx : ordered[row]) {
       auto& item = items[idx];
       item.x = xs[col++];
-      item.y = snap(y0 + row * pitch);
+      item.y = y0 + row * pitch;
       item.orient = orientMacroInward(item, opts.core_um, {}, side == 1);
     }
   }
@@ -362,7 +397,7 @@ bool ArrayPerimeter::distribute(const Sides& edges)
       int side = 0;
       for (int idx : neutral) {
         double lhs = weight(groups[idx].indices, collect(assigned[0])), rhs = weight(groups[idx].indices, collect(assigned[1]));
-        auto score = std::tuple{-snap(std::max(lhs, rhs)), -groups[idx].area, idx};
+        auto score = std::tuple{-rounded(std::max(lhs, rhs), 1000), -groups[idx].area, idx};
         if (score < best) {
           best = score;
           side = std::abs(lhs - rhs) > kEps ? rhs > lhs : assigned[0].size() > assigned[1].size();
@@ -378,10 +413,10 @@ bool ArrayPerimeter::distribute(const Sides& edges)
       std::map<int, double> widths;
       for (int idx : others) {
         for (int mid : groups[idx].indices) {
-          widths[idx] = std::max(widths[idx], snap(items[mid].w));
+          widths[idx] = std::max(widths[idx], items[mid].w);
         }
       }
-      auto related = cluster(widths);
+      auto related = clusterByAncestor(groups, widths);
       if (related.size() < others.size() || !subs.empty()) {
         assigned[0] = related;
         for (int idx : related) {
@@ -508,7 +543,7 @@ bool ArrayPerimeter::distribute(const Sides& edges)
         for (int idx : perm) {
           groups_order.push_back(list[idx].group);
         }
-        auto score = std::pair{snap(cost(perm)), groups_order};
+        auto score = std::pair{rounded(cost(perm), 1000), groups_order};
         if (score < best) {
           best = score;
           order = perm;
@@ -529,7 +564,8 @@ bool ArrayPerimeter::distribute(const Sides& edges)
       std::erase(remaining, start);
       while (!remaining.empty()) {
         int last = path.back();
-        int next = minimumBy(remaining, [&](int idx) { return std::tuple{-snap(peer[last][idx]), std::abs(list[idx].target - list[last].target), idx}; });
+        int next
+            = minimumBy(remaining, [&](int idx) { return std::tuple{-rounded(peer[last][idx], 1000), std::abs(list[idx].target - list[last].target), idx}; });
         path.push_back(next);
         std::erase(remaining, next);
       }
@@ -631,38 +667,6 @@ int ArrayPerimeter::prefixDepth(int first, int second) const
   return count;
 }
 
-Ids ArrayPerimeter::cluster(const std::map<int, double>& widths) const
-{
-  std::map<std::pair<std::string, double>, Ids> clusters;
-  std::vector<std::pair<std::string, double>> order;
-  for (auto [idx, extent] : widths) {
-    auto ancestor = groups[idx].module;
-    for (int level = 0; level < 2; ++level) {
-      auto pos = ancestor.rfind('.');
-      ancestor = pos == std::string::npos ? "" : ancestor.substr(0, pos);
-    }
-    auto key = std::pair{ancestor, extent};
-    if (!clusters.contains(key)) {
-      order.push_back(key);
-    }
-    clusters[key].push_back(idx);
-  }
-  Ids chosen;
-  std::pair<size_t, double> best{};
-  for (auto& key : order) {
-    double area = 0;
-    for (int idx : clusters[key]) {
-      area += groups[idx].area;
-    }
-    auto score = std::pair{clusters[key].size(), area};
-    if (score > best) {
-      best = score;
-      chosen = clusters[key];
-    }
-  }
-  return chosen;
-}
-
 std::vector<ChannelCandidate> ArrayPerimeter::channelCandidates() const
 {
   if (others.size() < 3 || spacing <= 0) {
@@ -677,12 +681,12 @@ std::vector<ChannelCandidate> ArrayPerimeter::channelCandidates() const
     }
     if (banks[idx].empty()) {
       layouts.push_back(minimumBy(variants, shapeScore));
-      widths[idx] = snap(layouts.back().width);
+      widths[idx] = layouts.back().width;
     } else {
-      layouts.push_back(minimumBy(variants, [&](auto& layout) { return std::pair{escapeScore(layout, original), shapeScore(layout)}; }));
+      layouts.push_back(minimumBy(variants, [&](auto& layout) { return std::pair{escapeScore(layout, original).rank(), shapeScore(layout)}; }));
     }
   }
-  Ids stack = cluster(widths), companions = others;
+  Ids stack = clusterByAncestor(groups, widths), companions = others;
   for (int idx : stack) {
     std::erase(companions, idx);
   }
@@ -708,7 +712,7 @@ std::vector<ChannelCandidate> ArrayPerimeter::channelCandidates() const
           double start = on_right ? xh - layout.width : xl;
           for (auto [mid, xy] : layout.positions) {
             auto& item = trial[mid];
-            item.x = start + xy.first;
+            item.x = start + (on_right ? layout.width - xy.first - item.w : xy.first);
             item.y = bottom + (up ? layout.height - xy.second - item.h : xy.second);
             item.orient = orientMacroInward(item, opts.core_um, up, on_right);
           }
@@ -747,8 +751,8 @@ std::optional<ChannelCandidate> ArrayPerimeter::selectChannelCandidate() const
   auto& connectivity = *opts.connectivity;
   auto source = connectivity.boundary_die_um;
   auto target = opts.has_die ? opts.die_um : Box{0, 0, xh + xl, yh + yl};
-  std::vector<std::map<std::string, BoundaryAnchor>> anchors(groups.size());
-  std::map<std::string, size_t> frequency;
+  std::vector<std::map<AnchorKey, BoundaryAnchor>> anchors(groups.size());
+  std::map<AnchorKey, size_t> frequency;
   auto order = sequence(groups.size());
   for (int idx : order) {
     for (int mid : groups[idx].indices) {
@@ -757,8 +761,11 @@ std::optional<ChannelCandidate> ArrayPerimeter::selectChannelCandidate() const
         continue;
       }
       for (auto& anchor : entry->second) {
-        if (anchor.weight > 0 && (!anchors[idx].contains(anchor.name) || anchors[idx].at(anchor.name).weight < anchor.weight)) {
-          anchors[idx][anchor.name] = anchor;
+        if (anchor.weight > 0) {
+          auto [it, added] = anchors[idx].try_emplace(anchor.key(), anchor);
+          if (!added && it->second.weight < anchor.weight) {
+            it->second = anchor;
+          }
         }
       }
     }
@@ -871,7 +878,11 @@ std::optional<ChannelCandidate> ArrayPerimeter::selectChannelCandidate() const
       std::tie(item.x, item.y) = slots[best[pos]];
     }
   }
-  orientCrossingGroups(chosen.items, groups, opts.core_um);
+  for (const auto& group : groups) {
+    for (int idx : group.indices) {
+      chosen.items[idx].orient = orientMacroInward(chosen.items[idx], opts.core_um);
+    }
+  }
   return chosen;
 }
 
@@ -922,10 +933,10 @@ bool ArrayPerimeter::selectDrcAwareDualArray()
   std::map<int, double> widths;
   for (int idx : others) {
     for (int mid : groups[idx].indices) {
-      widths[idx] = std::max(widths[idx], snap(items[mid].w));
+      widths[idx] = std::max(widths[idx], items[mid].w);
     }
   }
-  auto stack = cluster(widths);
+  auto stack = clusterByAncestor(groups, widths);
   Sides companions;
   std::map<int, double> targets;
   for (int idx : others) {
@@ -969,7 +980,7 @@ bool ArrayPerimeter::selectDrcAwareDualArray()
   if (!placeBlocks(primary, candidate->reversed) || !placeBlocks(secondary, !candidate->reversed)) {
     return false;
   }
-  optimizeIntraGroupSlots(items, groups, opts.connectivity, aligned);
+  optimizeIntraGroupSlots(items, groups, opts, aligned);
   result.strategy = "k_array_dual_edge";
   result.array_count = 2;
   return checkGeometry(items, opts.core_um, spacing, keepouts);

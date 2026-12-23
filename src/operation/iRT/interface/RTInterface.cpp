@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "DRCEngine.hpp"
 #include "DRCInterface.hpp"
@@ -105,8 +106,9 @@ std::string readRoutingStageStop()
   if (std::ranges::find(kRoutingStages, stage, &RoutingStage::stop_after) != kRoutingStages.end()) {
     return stage;
   }
-  throw std::invalid_argument("ECC_RT_STOP_AFTER must be pa, basegr, gr, ta, dr_iter1, dr_middleclean_before, dr_middleclean_after, "
-                              "dr_iter, dr_prerepair, dr_finalclean, dr_residual, or dr");
+  throw std::invalid_argument(
+      "ECC_RT_STOP_AFTER must be pa, basegr, gr, ta, dr_iter1, dr_middleclean_before, dr_middleclean_after, "
+      "dr_iter, dr_prerepair, dr_finalclean, dr_residual, or dr");
 }
 
 bool readDRCheckpointEnabled()
@@ -133,10 +135,14 @@ constexpr auto kBaseGRCheckpointName = "basegr.ckpt";
 const char* checkpointName(CheckpointStage stage)
 {
   switch (stage) {
-    case CheckpointStage::kPA: return "pa.ckpt";
-    case CheckpointStage::kGR: return "gr.ckpt";
-    case CheckpointStage::kTA: return "ta.ckpt";
-    case CheckpointStage::kDR: return "dr.ckpt";
+    case CheckpointStage::kPA:
+      return "pa.ckpt";
+    case CheckpointStage::kGR:
+      return "gr.ckpt";
+    case CheckpointStage::kTA:
+      return "ta.ckpt";
+    case CheckpointStage::kDR:
+      return "dr.ckpt";
   }
   throw std::invalid_argument("Invalid routing checkpoint stage");
 }
@@ -157,8 +163,7 @@ class CheckpointIO
   using Stream = std::conditional_t<Reading, std::ifstream, std::ofstream>;
   static constexpr bool reading = Reading;
 
-  explicit CheckpointIO(const std::filesystem::path& path)
-      : _path(path), _stream(path, std::ios::binary), _buffer(1 << 20)
+  explicit CheckpointIO(const std::filesystem::path& path) : _path(path), _stream(path, std::ios::binary), _buffer(1 << 20)
   {
     if (!_stream) {
       fail("cannot open file");
@@ -218,10 +223,7 @@ class CheckpointIO
     }
   }
 
-  [[noreturn]] void fail(const char* reason) const
-  {
-    throw std::runtime_error("Routing checkpoint " + _path.string() + ": " + reason);
-  }
+  [[noreturn]] void fail(const char* reason) const { throw std::runtime_error("Routing checkpoint " + _path.string() + ": " + reason); }
 
  private:
   std::filesystem::path _path;
@@ -263,11 +265,9 @@ void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config
   const auto& die = db.get_die().get_real_rect();
   if (io.value(magic) != magic || io.value(version) != version || io.value(stage) != stage
       || io.value(static_cast<uint64_t>(db.get_net_list().size())) != db.get_net_list().size() || io.value(pin_count) != pin_count
-      || io.value(die.get_ll_x()) != die.get_ll_x() || io.value(die.get_ll_y()) != die.get_ll_y()
-      || io.value(die.get_ur_x()) != die.get_ur_x() || io.value(die.get_ur_y()) != die.get_ur_y()
-      || io.value(config.bottom_routing_layer_idx) != config.bottom_routing_layer_idx
-      || io.value(config.top_routing_layer_idx) != config.top_routing_layer_idx
-      || io.value(kCheckpointMultiAPMode) != kCheckpointMultiAPMode) {
+      || io.value(die.get_ll_x()) != die.get_ll_x() || io.value(die.get_ll_y()) != die.get_ll_y() || io.value(die.get_ur_x()) != die.get_ur_x()
+      || io.value(die.get_ur_y()) != die.get_ur_y() || io.value(config.bottom_routing_layer_idx) != config.bottom_routing_layer_idx
+      || io.value(config.top_routing_layer_idx) != config.top_routing_layer_idx || io.value(kCheckpointMultiAPMode) != kCheckpointMultiAPMode) {
     io.fail("stage, version, or design fingerprint mismatch");
   }
 }
@@ -549,8 +549,7 @@ void checkpointMiddleClean(IO& io, DRCheckpointStage stage, DRMiddleCheckpoint& 
 }
 
 template <typename IO>
-void checkpointDRPayload(IO& io, DRCheckpointStage stage, DRModelResult& result, Summary& summary, DRCheckpointMetadata& metadata,
-                         DRMiddleCheckpoint* middle)
+void checkpointDRPayload(IO& io, DRCheckpointStage stage, DRModelResult& result, Summary& summary, DRCheckpointMetadata& metadata, DRMiddleCheckpoint* middle)
 {
   checkpointScalar(io, metadata.iter);
   const auto flag = [&](bool& field) {
@@ -635,8 +634,8 @@ void checkpointBaseGRPayload(IO& io, auto& grid, auto& nets, const GRParams& par
   const auto net_count = static_cast<uint64_t>(nets.size());
   constexpr uint8_t tiered_reserve = 1;
   const auto layer_balance = static_cast<uint8_t>(params.enable_layer_balance);
-  if (io.value(x_size) != x_size || io.value(y_size) != y_size || io.value(net_count) != net_count
-      || io.value(tiered_reserve) != tiered_reserve || io.value(layer_balance) != layer_balance) {
+  if (io.value(x_size) != x_size || io.value(y_size) != y_size || io.value(net_count) != net_count || io.value(tiered_reserve) != tiered_reserve
+      || io.value(layer_balance) != layer_balance) {
     io.fail("base GR grid, net count, or routing flags mismatch");
   }
 
@@ -670,9 +669,8 @@ void checkpointBaseGRPayload(IO& io, auto& grid, auto& nets, const GRParams& par
       previous = id;
     }
   } else {
-    const auto has_state = [](const GRWireEdge& edge) {
-      return std::bit_cast<uint64_t>(edge.reserved_supply) != 0 || std::bit_cast<uint64_t>(edge.routing_demand) != 0;
-    };
+    const auto has_state
+        = [](const GRWireEdge& edge) { return std::bit_cast<uint64_t>(edge.reserved_supply) != 0 || std::bit_cast<uint64_t>(edge.routing_demand) != 0; };
     size_t edge_count = 0;
     visit_edges([&](const auto&, const auto& edge) { edge_count += has_state(edge); });
     io.count(edge_count, edge_bytes);
@@ -687,9 +685,7 @@ void checkpointBaseGRPayload(IO& io, auto& grid, auto& nets, const GRParams& par
     });
   }
 
-  const auto has_coord = [&](const PlanarCoord& coord) {
-    return coord.get_x() >= 0 && coord.get_x() < x_size && coord.get_y() >= 0 && coord.get_y() < y_size;
-  };
+  const auto has_coord = [&](const PlanarCoord& coord) { return coord.get_x() >= 0 && coord.get_x() < x_size && coord.get_y() >= 0 && coord.get_y() < y_size; };
   const auto has_layer = [&](int32_t layer) { return bottom <= layer && layer <= top; };
   const auto checkpoint_tree = [&](auto& tree) {
     checkpointVector(io, tree.wire_list, 6 * sizeof(int32_t), [&](IO& stream, auto& wire) {
@@ -746,7 +742,7 @@ void saveCheckpoint(const std::filesystem::path& path, auto payload)
   }
 }
 
-}
+}  // namespace
 
 // public
 
@@ -772,6 +768,32 @@ void RTInterface::destroyInst()
 
 void RTInterface::initRT(std::map<std::string, std::any> config_map)
 {
+  _eco_dirty_nets_enabled = false;
+  _eco_routing_succeeded = false;
+  _eco_dirty_nets.clear();
+  if (const char* path = std::getenv("ECC_RT_DIRTY_NETS_FILE"); path && *path) {
+    _eco_dirty_nets_enabled = true;
+    std::ifstream input(path);
+    std::string name;
+    while (std::getline(input, name)) {
+      if (!name.empty() && name.back() == '\r') {
+        name.pop_back();
+      }
+      if (!name.empty()) {
+        _eco_dirty_nets.insert(name);
+      }
+    }
+    if (!input.eof()) {
+      throw std::runtime_error(std::string("Cannot read ECC_RT_DIRTY_NETS_FILE: ") + path);
+    }
+  }
+  const char* directory = std::getenv("ECC_RT_CHECKPOINT_DIR");
+  const char* resume_env = std::getenv("ECC_RT_RESUME_FROM");
+  if (_eco_dirty_nets_enabled && ((directory && *directory) || (resume_env && *resume_env))) {
+    _eco_dirty_nets.clear();
+    throw std::invalid_argument("ECC_RT_DIRTY_NETS_FILE cannot be combined with routing checkpoints or ECC_RT_RESUME_FROM");
+  }
+
   Logger::initInst();
   // clang-format off
   RTLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
@@ -796,6 +818,7 @@ void RTInterface::initRT(std::map<std::string, std::any> config_map)
   GDSPlotter::initInst();
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  _rt_initialized = true;
 }
 
 void RTInterface::runERT(std::map<std::string, std::any> config_map)
@@ -867,8 +890,8 @@ void RTInterface::loadBaseGRCheckpoint(const std::filesystem::path& directory, G
   io.finish();
 }
 
-void RTInterface::saveDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result,
-                                   DRCheckpointMetadata metadata, DRMiddleCheckpoint* middle)
+void RTInterface::saveDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result, DRCheckpointMetadata metadata,
+                                   DRMiddleCheckpoint* middle)
 {
   auto& db = RTDM.getDatabase();
   saveCheckpoint(directory / checkpointName(stage), [&](auto& io) {
@@ -878,7 +901,7 @@ void RTInterface::saveDRCheckpoint(const std::filesystem::path& directory, DRChe
 }
 
 DRCheckpointMetadata RTInterface::loadDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result,
-                                                     DRMiddleCheckpoint* middle)
+                                                   DRMiddleCheckpoint* middle)
 {
   auto& db = RTDM.getDatabase();
   CheckpointIO<true> io(directory / checkpointName(stage));
@@ -897,22 +920,72 @@ DRCheckpointMetadata RTInterface::loadDRCheckpoint(const std::filesystem::path& 
 
 bool RTInterface::runRT()
 {
+  std::string unused;
+  return runRouting(nullptr, unused);
+}
+
+std::string RTInterface::checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox)
+{
+  return nlohmann::json::parse(checkGlobalRouteRegions({bbox}, false)).at(0).dump();
+}
+
+std::string RTInterface::checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps)
+{
+  if (!_rt_initialized) {
+    throw std::logic_error("init_rt must be called before routing or regional global-route checks");
+  }
+  if (_eco_dirty_nets_enabled) {
+    destroyRT(false);
+    throw std::invalid_argument("ECC_RT_DIRTY_NETS_FILE cannot be combined with regional global-route checks");
+  }
+  const auto& die = RTDM.getDatabase().get_die().get_real_rect();
+  const auto invalid = [&](const auto& bbox) {
+    return bbox[0] >= bbox[2] || bbox[1] >= bbox[3] || bbox[0] < die.get_ll_x() || bbox[1] < die.get_ll_y() || bbox[2] > die.get_ur_x()
+           || bbox[3] > die.get_ur_y();
+  };
+  if (bboxes.empty() || std::ranges::any_of(bboxes, invalid)) {
+    destroyRT(false);
+    throw std::invalid_argument("Expected one or more global routing regions with positive area inside the die (DBU)");
+  }
+  std::string evidence;
+  try {
+    runRouting(&bboxes, evidence, export_overflow_maps);
+  } catch (...) {
+    destroyRT(false);
+    throw;
+  }
+  return evidence;
+}
+
+bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, std::string& evidence, bool export_overflow_maps)
+{
+  if (!_rt_initialized) {
+    throw std::logic_error("init_rt must be called before routing or regional global-route checks");
+  }
+  const char* directory = std::getenv("ECC_RT_CHECKPOINT_DIR");
+  const std::filesystem::path checkpoint_dir(directory ? directory : "");
+  const char* resume_env = std::getenv("ECC_RT_RESUME_FROM");
+  std::string resume = resume_env ? resume_env : "";
+  if (_eco_dirty_nets_enabled && (!resume.empty() || !checkpoint_dir.empty())) {
+    throw std::invalid_argument("ECC_RT_DIRTY_NETS_FILE cannot be combined with routing checkpoints or ECC_RT_RESUME_FROM");
+  }
+  if (!bboxes && _eco_dirty_nets_enabled && RTDM.getDatabase().get_net_list().empty()) {
+    RTLOG.info(Loc::current(), "No routable dirty nets; skipping incremental routing.");
+    _eco_routing_succeeded = true;
+    return true;
+  }
   if (ecc::replay::enabled()) {
     ecc::replay::sample("routing_start", "run routing", nlohmann::json::object(), "patch", "analysis_state");
   }
   Config& config = RTDM.getConfig();
   config.stop_after_stage = readRoutingStageStop();
-  const char* directory = std::getenv("ECC_RT_CHECKPOINT_DIR");
-  const std::filesystem::path checkpoint_dir(directory ? directory : "");
-  const char* resume_env = std::getenv("ECC_RT_RESUME_FROM");
-  std::string resume = resume_env ? resume_env : "";
   std::ranges::transform(resume, resume.begin(), [](unsigned char c) { return std::tolower(c); });
   const auto start = std::ranges::find(kRoutingStages, resume, &RoutingStage::resume_from) - kRoutingStages.begin();
-  const auto stop = config.stop_after_stage.empty()
-                        ? kEnd
-                        : std::ranges::find(kRoutingStages, config.stop_after_stage, &RoutingStage::stop_after) - kRoutingStages.begin();
+  const auto stop
+      = config.stop_after_stage.empty() ? kEnd : std::ranges::find(kRoutingStages, config.stop_after_stage, &RoutingStage::stop_after) - kRoutingStages.begin();
   const bool resume_refinement = start == kGlobalRoute;
   const bool stop_after_basegr = stop == kBaseGR;
+  const bool fast_probe = bboxes != nullptr && !export_overflow_maps && stop_after_basegr && checkpoint_dir.empty();
   const bool stop_mid_dr = kDRIter1 <= stop && stop < kDRDone;
   const bool resume_mid_dr = kDRIter1 < start && start <= kDRDone;
   const bool save_mid_dr = readDRCheckpointEnabled();
@@ -921,11 +994,14 @@ bool RTInterface::runRT()
         "ECC_RT_RESUME_FROM requires ECC_RT_CHECKPOINT_DIR and a stage of gr, gr_refine, ta, dr, dr_iter2, dr_middleclean, "
         "dr_middleclean_after, dr_prerepair, dr_finalclean, dr_residual, dr_postclean, or so");
   }
-  if ((stop_after_basegr || stop_mid_dr) && checkpoint_dir.empty()) {
+  if (((stop_after_basegr && !fast_probe) || stop_mid_dr) && checkpoint_dir.empty()) {
     throw std::invalid_argument("ECC_RT_STOP_AFTER=" + config.stop_after_stage + " requires ECC_RT_CHECKPOINT_DIR");
   }
   if (stop < start) {
     throw std::invalid_argument("ECC_RT_STOP_AFTER precedes ECC_RT_RESUME_FROM");
+  }
+  if (bboxes && (start > kGlobalRoute || stop < kBaseGR)) {
+    throw std::invalid_argument("Regional overflow checks require a routing stage range that includes global routing");
   }
   if (!checkpoint_dir.empty()) {
     std::filesystem::create_directories(checkpoint_dir);
@@ -945,32 +1021,33 @@ bool RTInterface::runRT()
   }
   RTGP.init();
   RTDE.init();
-  const auto destroy_stage_services = [&] {
-    if (needs_topology) {
-      RTTB.destroy();
+  struct StageServices
+  {
+    bool needs_topology;
+    ~StageServices()
+    {
+      if (needs_topology) {
+        RTTB.destroy();
+      }
+      RTGP.destroy();
+      RTDE.destroy();
     }
-    RTGP.destroy();
-    RTDE.destroy();
   };
+  std::optional<StageServices> stage_services(std::in_place, needs_topology);
 
   // Restore checkpoint violations after DRC initialization clears the violation tree.
-  try {
-    if (start != kPinAccess) {
-      load(CheckpointStage::kPA);
-      if (kTrackAssign <= start && start <= kDRDone) {
-        load(CheckpointStage::kGR);
-        RTDM.rebuildGlobalResultRTree();
-      }
-      if (start == kDRIter1) {
-        load(CheckpointStage::kTA);
-      } else if (start == kSpacingOpt) {
-        load(CheckpointStage::kDR);
-      }
-      RTDM.rebuildAccessPointRTree();
+  if (start != kPinAccess) {
+    load(CheckpointStage::kPA);
+    if (kTrackAssign <= start && start <= kDRDone) {
+      load(CheckpointStage::kGR);
+      RTDM.rebuildGlobalResultRTree();
     }
-  } catch (...) {
-    destroy_stage_services();
-    throw;
+    if (start == kDRIter1) {
+      load(CheckpointStage::kTA);
+    } else if (start == kSpacingOpt) {
+      load(CheckpointStage::kDR);
+    }
+    RTDM.rebuildAccessPointRTree();
   }
 
   bool completed = true;
@@ -988,10 +1065,21 @@ bool RTInterface::runRT()
   if (start <= kGlobalRoute && stop >= kBaseGR) {
     GlobalRouter::initInst();
     try {
-      completed = RTGR.route(checkpoint_dir, resume_refinement, stop_after_basegr);
+      completed = RTGR.route(checkpoint_dir, resume_refinement, stop_after_basegr, fast_probe);
+      if (export_overflow_maps) {
+        RTGR.exportOverflowMaps(std::filesystem::path(config.temp_directory_path) / "global_router");
+      }
+      if (bboxes != nullptr) {
+        auto reports = nlohmann::json::array();
+        for (const auto& bbox : *bboxes) {
+          auto report = RTGR.regionOverflow(bbox);
+          report["global_route_gate_passed"] = completed;
+          reports.push_back(std::move(report));
+        }
+        evidence = reports.dump();
+      }
     } catch (...) {
       GlobalRouter::destroyInst();
-      destroy_stage_services();
       throw;
     }
     GlobalRouter::destroyInst();
@@ -1000,7 +1088,7 @@ bool RTInterface::runRT()
       save(CheckpointStage::kGR);
     }
   }
-  if (completed && start <= kTrackAssign && stop >= kTrackAssign) {
+  if (!bboxes && completed && start <= kTrackAssign && stop >= kTrackAssign) {
     TARouter::initInst();
     RTTR.route();
     RTDM.getDatabase().get_summary().ta_measured = true;
@@ -1008,14 +1096,13 @@ bool RTInterface::runRT()
     RTUTIL.releaseMemory("TARouter");
     save(CheckpointStage::kTA);
   }
-  if (completed && start <= kDRDone && stop >= kDRIter1) {
+  if (!bboxes && completed && start <= kDRDone && stop >= kDRIter1) {
     DetailedRouter::initInst();
     try {
       completed = RTDR.route({checkpoint_dir, resume_mid_dr ? kRoutingStages[start - 1].dr_checkpoint : DRCheckpointStage::kNone,
                               stop_mid_dr ? kRoutingStages[stop].dr_checkpoint : DRCheckpointStage::kNone, save_mid_dr});
     } catch (...) {
       DetailedRouter::destroyInst();
-      destroy_stage_services();
       throw;
     }
     DetailedRouter::destroyInst();
@@ -1024,13 +1111,13 @@ bool RTInterface::runRT()
       save(CheckpointStage::kDR);
     }
   }
-  if (completed && stop >= kDRDone) {
+  if (!bboxes && completed && stop >= kDRDone) {
     RTDM.releaseAfterDR();
   }
-  if (completed && stop != kEnd) {
+  if (!bboxes && completed && stop != kEnd) {
     RTLOG.info(Loc::current(), "Diagnostic stop after ", kRoutingStages[stop].diagnostic_name, " (ECC_RT_STOP_AFTER=", config.stop_after_stage, ")");
   }
-  if (completed && stop == kEnd) {
+  if (!bboxes && completed && stop == kEnd) {
     SpacingOptimizer::initInst();
     RTSO.optimize();
     SpacingOptimizer::destroyInst();
@@ -1041,10 +1128,13 @@ bool RTInterface::runRT()
     ViolationReporter::destroyInst();
   }
 
-  destroy_stage_services();
+  stage_services.reset();
 
   RTLOG.info(Loc::current(), completed ? "Completed" : "Stopped early", monitor.getStatsInfo());
-  if (!completed) {
+  if (!bboxes && completed) {
+    _eco_routing_succeeded = true;
+  }
+  if (bboxes || !completed) {
     destroyRT(false);
   }
   return completed;
@@ -1149,6 +1239,7 @@ void RTInterface::destroyRT()
 
 void RTInterface::destroyRT(bool write_result)
 {
+  _rt_initialized = false;
   if (!DataManager::hasInst()) {
     return;
   }
@@ -1158,9 +1249,12 @@ void RTInterface::destroyRT(bool write_result)
   GDSPlotter::destroyInst();
   DRCEngine::destroyInst();
   TOPOBuilder::destroyInst();
-  if (write_result) {
+  if (write_result && (!_eco_dirty_nets_enabled || (_eco_routing_succeeded && !_eco_dirty_nets.empty()))) {
     RTDM.output();
   }
+  _eco_dirty_nets_enabled = false;
+  _eco_routing_succeeded = false;
+  _eco_dirty_nets.clear();
   DataManager::destroyInst();
   RTUTIL.releaseMemory("DataManager");
 
@@ -1896,7 +1990,7 @@ void RTInterface::wrapObstacleList()
       }
     }
     auto& nets = RTDM.getDatabase().get_net_list();
-    const auto add_fixed = [&](auto* wires, int32_t owner) {
+    const auto add_fixed = [&](auto* wires, int32_t owner, bool fixed_only = false) {
       const auto first = routing_obstacle_list.size();
       std::vector<std::pair<size_t, size_t>> via_landings;
       const auto append = [&](idb::IdbLayer* layer, const idb::IdbRect& rect) {
@@ -1910,8 +2004,14 @@ void RTInterface::wrapObstacleList()
         obstacle.set_real_ur(rect.get_high_x(), rect.get_high_y());
       };
       for (auto* wire : wires->get_wire_list()) {
-        if (!wire)
+        if (!wire) {
           continue;
+        }
+        if constexpr (std::is_same_v<decltype(wires), idb::IdbRegularWireList*>) {
+          if (fixed_only && !wire->is_fixed()) {
+            continue;
+          }
+        }
         visitWireShapes(*wire, append, [&](idb::IdbVia& via) {
           const auto start = routing_obstacle_list.size();
           visitViaShapes(via, append);
@@ -1931,7 +2031,7 @@ void RTInterface::wrapObstacleList()
     for (size_t idx = 0; idx < nets.size(); ++idx) {
       auto* net = nets[idx].get_idb_net();
       if (net->get_wire_list()->has_fixed_wire()) {
-        add_fixed(net->get_wire_list(), static_cast<int32_t>(idx));
+        add_fixed(net->get_wire_list(), static_cast<int32_t>(idx), _eco_dirty_nets_enabled);
       }
       if (net->has_special_wires()) {
         add_fixed(net->get_special_wire_list(), static_cast<int32_t>(idx));
@@ -1939,8 +2039,7 @@ void RTInterface::wrapObstacleList()
     }
     for (auto* net : idb_design->get_net_list()->get_net_list()) {
       if ((net->has_special_wires() || net->get_wire_list()->get_num()) && should_skip(net)) {
-        // Skipped nets receive no replacement. Both sections remain fixed.
-        add_fixed(net->get_wire_list(), -1);
+        add_fixed(net->get_wire_list(), -1, _eco_dirty_nets_enabled && _eco_dirty_nets.contains(net->get_net_name()));
         if (net->has_special_wires()) {
           add_fixed(net->get_special_wire_list(), -1);
         }
@@ -2040,8 +2139,8 @@ void RTInterface::wrapMacroList()
     idb::IdbCellMaster* idb_cell_master = idb_instance->get_cell_master();
     if (idb_cell_master->has_macro_property()) {
       for (idb::macro::ObsSpacing& obs_spacing : idb_cell_master->get_macro_property()->get_obs_spacing_list()) {
-        RTLOG.info(Loc::current(), "macro ", idb_cell_master->get_name(), " obs spacing ", obs_spacing.get_layer()->get_name(),
-                   " = ", obs_spacing.get_min_spacing());
+        RTLOG.info(Loc::current(), "macro ", idb_cell_master->get_name(), " obs spacing ", obs_spacing.get_layer()->get_name(), " = ",
+                   obs_spacing.get_min_spacing());
       }
     } else {
       RTLOG.info(Loc::current(), "macro ", idb_cell_master->get_name(), " obs spacing is empty!");
@@ -2100,8 +2199,7 @@ void RTInterface::wrapMacroObsList()
       macro_obs_layer.is_routing = obs_box->get_layer()->is_routing();
       macro_obs_layer.min_spacing = obs_spacing->get_min_spacing();
       idb::IdbRect bounding_box = obs_box->get_bounding_box();
-      macro_obs_layer.bounding_box
-          = PlanarRect(bounding_box.get_low_x(), bounding_box.get_low_y(), bounding_box.get_high_x(), bounding_box.get_high_y());
+      macro_obs_layer.bounding_box = PlanarRect(bounding_box.get_low_x(), bounding_box.get_low_y(), bounding_box.get_high_x(), bounding_box.get_high_y());
       for (idb::IdbRect* rect : obs_box->get_rect_list()) {
         macro_obs_layer.obs_rect_list.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
       }
@@ -2150,7 +2248,7 @@ void RTInterface::wrapNetList()
 
 bool RTInterface::isSkipping(idb::IdbNet* idb_net, bool with_log)
 {
-  if (idb_net == nullptr) {
+  if (idb_net == nullptr || (_eco_dirty_nets_enabled && !_eco_dirty_nets.contains(idb_net->get_net_name()))) {
     return true;
   }
   bool has_io_pin = false;
@@ -2189,6 +2287,9 @@ bool RTInterface::isSkipping(idb::IdbNet* idb_net, bool with_log)
     if (with_log) {
       RTLOG.warn(Loc::current(), "The ultra large net: ", idb_net->get_net_name(), " has ", pin_num, " pins!");
     }
+  }
+  if (_eco_dirty_nets_enabled) {
+    return idb_net->get_wire_list()->has_fixed_wire() && (idb_net->has_special_wires() || fixedGeometryConnectsPins(*idb_net));
   }
   return preserveFixedRouting(*idb_net);
 }
@@ -2424,8 +2525,7 @@ void RTInterface::outputTrackGrid()
         const auto layers = grid->get_layer_list();
         return std::ranges::find(layers, idb_layer) != layers.end();
       };
-      if (std::ranges::any_of(idb_routing_layer->get_track_grid_list(), matches)
-          || std::ranges::any_of(idb_track_grid_list->get_track_grid_list(), matches)) {
+      if (std::ranges::any_of(idb_routing_layer->get_track_grid_list(), matches) || std::ranges::any_of(idb_track_grid_list->get_track_grid_list(), matches)) {
         return;
       }
       for (const ScaleGrid& scale_grid : scale_grid_list) {
@@ -2515,6 +2615,16 @@ void RTInterface::outputNetList(bool release_routes)
     std::vector<EXTLayerRect>* rectangles;
     idb::IdbNet* idb_net;
   };
+  if (_eco_dirty_nets_enabled) {
+    for (auto* idb_net : idb_net_list->get_net_list()) {
+      if (idb_net && _eco_dirty_nets.contains(idb_net->get_net_name())) {
+        if (auto* wires = idb_net->get_wire_list()) {
+          clearRoutedWires(*wires);
+        }
+      }
+    }
+  }
+
   std::vector<NetOutput> work;
   work.reserve(std::max(routes.size(), patches.size()));
   auto route = routes.begin();
@@ -2543,7 +2653,9 @@ void RTInterface::outputNetList(bool release_routes)
     if (!idb_wire_list) {
       RTLOG.error(Loc::current(), "The idb wire list is empty!");
     }
-    clearRoutedWires(*idb_wire_list);
+    if (!_eco_dirty_nets_enabled) {
+      clearRoutedWires(*idb_wire_list);
+    }
     auto* idb_wire = idb_wire_list->add_wire();
     idb_wire->set_wire_state(idb::IdbWiringStatement::kRouted);
     bool first = true;

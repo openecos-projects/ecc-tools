@@ -143,8 +143,20 @@ void RCXInterface::wrapEnvGroundShapes()
   auto& database = RCXDM.getDatabase();
   auto& output = database.get_layout_data().get_env_ground_shapes();
   output.clear();
+  auto& obs_out = database.get_layout_data().get_obs_context_shapes();
+  obs_out.clear();
+  auto& pg_pin_out = database.get_layout_data().get_grounded_pin_context_shapes();
+  pg_pin_out.clear();
   if (!design) {
     return;
+  }
+
+  bool collect_pattern_context = false;
+  for (const auto& corner : RCXDM.getConfig().corner_list) {
+    if (corner.get_pattern_cap_config().enabled()) {
+      collect_pattern_context = true;
+      break;
+    }
   }
 
   const auto& design_name_to_idx = database.get_layer_table().get_design_name_to_idx_map();
@@ -242,11 +254,45 @@ void RCXInterface::wrapEnvGroundShapes()
         for (auto* pin : instance->get_pin_list()->get_pin_list()) {
           if (is_grounded_or_floating_pin(pin)) {
             append_pin(pin);
+            if (collect_pattern_context) {
+              for (auto* pshape : pin->get_port_box_list()) {
+                if (pshape && pshape->get_layer() && pshape->get_layer()->is_routing()) {
+                  if (auto it_l = design_name_to_idx.find(pshape->get_layer()->get_name());
+                      it_l != design_name_to_idx.end() && it_l->second > 0) {
+                    for (auto* rect : pshape->get_rect_list()) {
+                      if (!rect) continue;
+                      const int x0 = rect->get_low_x();
+                      const int y0 = rect->get_low_y();
+                      const int x1 = rect->get_high_x();
+                      const int y1 = rect->get_high_y();
+                      if (x1 > x0 && y1 > y0) {
+                        pg_pin_out.emplace_back(it_l->second, GTLRectInt(x0, y0, x1, y1));
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
       for (auto* obs_shape : instance->get_obs_box_list()) {
         append_layer_shape(obs_shape);
+        if (collect_pattern_context && obs_shape && obs_shape->get_layer() && obs_shape->get_layer()->is_routing()) {
+          if (auto it_l = design_name_to_idx.find(obs_shape->get_layer()->get_name());
+              it_l != design_name_to_idx.end() && it_l->second > 0) {
+            for (auto* rect : obs_shape->get_rect_list()) {
+              if (!rect) continue;
+              const int x0 = rect->get_low_x();
+              const int y0 = rect->get_low_y();
+              const int x1 = rect->get_high_x();
+              const int y1 = rect->get_high_y();
+              if (x1 > x0 && y1 > y0) {
+                obs_out.emplace_back(it_l->second, GTLRectInt(x0, y0, x1, y1));
+              }
+            }
+          }
+        }
       }
     }
   }

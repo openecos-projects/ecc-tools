@@ -21,6 +21,8 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <numeric>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -130,6 +132,164 @@ auto routingViolations()
   return result;
 }
 
+// Checks the graph against every pair of shapes on dense random layers.
+void checkRandomContacts(uint32_t seed, int max_width, int max_height)
+{
+  struct Node
+  {
+    int net = 0;
+    bool is_terminal = false;
+    ilvs::Shape rect;
+  };
+  struct Overlap
+  {
+    std::array<int, 4> key;  // layer, first net, second net, obstacle
+    std::array<int, 4> rect;
+  };
+  constexpr int kNetNum = 60;
+  std::mt19937 engine(seed);
+  auto random = [&](int max) { return static_cast<int>(engine() % static_cast<uint32_t>(max + 1)); };
+  auto random_shape = [&] {
+    const int x = random(3000) - 1500, y = random(3000) - 1500;
+    const int height = random(99) == 0 ? 3000 : random(max_height);
+    return shape(random(1), x, y, x + random(max_width), y + height);
+  };
+
+  graph().get_power_net_name_set().insert("n0");
+  graph().get_ground_net_name_set().insert("n1");
+  std::vector<Node> nodes;
+  std::vector<std::pair<int, int>> links;
+  std::vector<int> offsets;
+  for (int net = 0; net < kNetNum; ++net) {
+    const std::string name = "n" + std::to_string(net);
+    offsets.push_back(static_cast<int>(nodes.size()));
+    const int terminal_num = random(20);
+    for (int i = 0; i < terminal_num; ++i) {
+      pin(name, "U" + std::to_string(net) + "_" + std::to_string(i) + "/A", random_shape());
+    }
+    for (int i = random(80); i >= 0; --i) {
+      wire(name, random_shape());
+    }
+    auto& routing = graph().getOrCreateNetRoutingGraph(name);
+    const auto& shapes = routing.get_routing_shape_list();
+    for (int i = 0; i < static_cast<int>(shapes.size()); ++i) {
+      nodes.push_back({net, i < terminal_num, shapes[i].get_shape()});
+    }
+    for (int i = random(3); i > 0; --i) {
+      const int last = static_cast<int>(shapes.size()) - 1;
+      const std::pair<int, int> via(random(last), random(last));
+      routing.get_via_shape_idx_pair_list().push_back(via);
+      links.emplace_back(offsets.back() + via.first, offsets.back() + via.second);
+    }
+  }
+  offsets.push_back(static_cast<int>(nodes.size()));
+  for (int i = 0; i < 300; ++i) {
+    graph().addObstacleShape(random_shape().get_shape(), i % 7);
+  }
+
+  auto find = [](std::vector<int>& parents, int idx) {
+    while (parents[idx] != idx) {
+      idx = parents[idx] = parents[parents[idx]];
+    }
+    return idx;
+  };
+  // The root is always the first member, which is also how components are numbered.
+  auto unite = [&](std::vector<int>& parents, int first, int second) {
+    first = find(parents, first);
+    second = find(parents, second);
+    parents[std::max(first, second)] = std::min(first, second);
+  };
+  auto overlap = [](const ilvs::Shape& a, const ilvs::Shape& b) {
+    return std::array{std::max(a.get_ll_x(), b.get_ll_x()), std::max(a.get_ll_y(), b.get_ll_y()), std::min(a.get_ur_x(), b.get_ur_x()),
+                      std::min(a.get_ur_y(), b.get_ur_y())};
+  };
+  std::vector<int> all_parents(nodes.size());
+  std::iota(all_parents.begin(), all_parents.end(), 0);
+  std::vector<int> net_parents = all_parents;
+  std::vector<Overlap> overlaps;
+  auto connect = [&](int first, int second) {
+    unite(all_parents, first, second);
+    if (nodes[first].net == nodes[second].net) {
+      unite(net_parents, first, second);
+    }
+  };
+  for (int second = 0; second < static_cast<int>(nodes.size()); ++second) {
+    const Node& b = nodes[second];
+    for (int first = 0; first < second; ++first) {
+      const Node& a = nodes[first];
+      const auto rect = overlap(a.rect, b.rect);
+      if (a.rect.get_layer_idx() != b.rect.get_layer_idx() || rect[0] > rect[2] || rect[1] > rect[3]) {
+        continue;
+      }
+      connect(first, second);
+      if (a.net != b.net) {
+        overlaps.push_back({{b.rect.get_layer_idx(), a.net, b.net, -1}, rect});
+      }
+    }
+    for (const auto& obstacle : graph().get_obstacle_shape_list()) {
+      const auto rect = overlap(obstacle.shape, b.rect);
+      if (!b.is_terminal && obstacle.shape.get_layer_idx() == b.rect.get_layer_idx() && rect[0] < rect[2] && rect[1] < rect[3]) {
+        overlaps.push_back({{b.rect.get_layer_idx(), b.net, -1, obstacle.obs_instance_id}, rect});
+      }
+    }
+  }
+  for (const auto& [first, second] : links) {
+    connect(first, second);
+  }
+
+  // Overlaps of the same nets that touch each other share one marker.
+  std::stable_sort(overlaps.begin(), overlaps.end(), [](const Overlap& a, const Overlap& b) { return a.key < b.key; });
+  std::vector<int> marker_parents(overlaps.size());
+  std::iota(marker_parents.begin(), marker_parents.end(), 0);
+  for (size_t first = 0; first < overlaps.size(); ++first) {
+    const auto& a = overlaps[first].rect;
+    for (size_t second = first + 1; second < overlaps.size() && overlaps[second].key == overlaps[first].key; ++second) {
+      const auto& b = overlaps[second].rect;
+      if (a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]) {
+        unite(marker_parents, static_cast<int>(first), static_cast<int>(second));
+      }
+    }
+  }
+  std::map<int, std::array<int, 4>> marker_bounds;
+  for (int idx = 0; idx < static_cast<int>(overlaps.size()); ++idx) {
+    const auto& rect = overlaps[idx].rect;
+    auto& bounds = marker_bounds.try_emplace(find(marker_parents, idx), rect).first->second;
+    bounds = {std::min(bounds[0], rect[0]), std::min(bounds[1], rect[1]), std::max(bounds[2], rect[2]), std::max(bounds[3], rect[3])};
+  }
+  std::multiset<std::pair<std::array<int, 4>, std::array<int, 4>>> expected_markers;
+  for (const auto& [root, bounds] : marker_bounds) {
+    expected_markers.emplace(overlaps[root].key, bounds);
+  }
+
+  ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+  std::multiset<std::pair<std::array<int, 4>, std::array<int, 4>>> markers;
+  for (const auto& marker : graph().get_short_marker_list()) {
+    const auto& rect = marker.bounds;
+    markers.emplace(std::array{rect.get_layer_idx(), marker.first_net_id, marker.second_net_id, marker.obs_instance_id},
+                    std::array{rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()});
+  }
+  expect(!markers.empty() && markers == expected_markers, "short markers differ from the pairwise check");
+
+  std::map<int, int> component_nodes;  // component id to its first node
+  std::set<int> components;
+  for (int net = 0; net < kNetNum; ++net) {
+    const auto& ids = *graph().getNetRoutingShapeComponentIdList(net);
+    const auto* pg_ids = graph().getPGNetRoutingShapeComponentIdList(net);
+    expect((pg_ids != nullptr) == (net < 2), "wrong PG nets");
+    std::map<int, int> pg_component_nodes;
+    for (int idx = 0; idx < static_cast<int>(ids.size()); ++idx) {
+      const int node = offsets[net] + idx;
+      components.insert(find(all_parents, node));
+      expect(component_nodes.try_emplace(ids[idx], node).first->second == find(all_parents, node), "components differ from the pairwise check");
+      if (pg_ids != nullptr) {
+        expect(pg_component_nodes.try_emplace((*pg_ids)[idx], node).first->second == find(net_parents, node),
+               "PG components differ from the pairwise check");
+      }
+    }
+  }
+  expect(components.size() == component_nodes.size() && components.size() > 1, "wrong number of components");
+}
+
 using ShortNetSets = std::multiset<std::vector<std::string>>;
 
 ShortNetSets shortNetSets()
@@ -157,6 +317,15 @@ int main()
   ilvs::Logger::initInst();
   ilvs::DataManager::initInst();
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+      {"random_contacts_match_the_pairwise_check",
+       [] {
+         for (uint32_t seed = 0; seed < 4; ++seed) {
+           for (const auto& [max_width, max_height] : {std::pair{20, 20}, std::pair{150, 4}, std::pair{4, 150}}) {
+             LVSDM.getDatabase().reset();
+             checkRandomContacts(seed, max_width, max_height);
+           }
+         }
+       }},
       {"wire_to_foreign_terminal_only_net",
        [] {
          pin("victim", "U/A", shape(0, 0, 0, 10, 10));

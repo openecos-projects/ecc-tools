@@ -19,6 +19,8 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <set>
+#include <utility>
 
 #include "FPHeader.hpp"
 #include "IOEdgeType.hpp"
@@ -94,6 +96,7 @@ class IOCellPlacer
     std::vector<IOCellPowerMember> power_members;
     std::vector<IOCellRingMember> ring_members;
     std::vector<IOCellFillerMaster> filler_masters;
+    std::set<std::pair<std::string, std::string>> forbidden_adjacencies;
   };
 
   struct Edge
@@ -166,6 +169,7 @@ class IOCellPlacer
   void bindIOPins();
   void resetExistingPlacement();
   void verifyPlacement() const;
+  void verifyAdjacencies() const;
 
   // Indices stay valid when createPhysicalInstance grows the instance vector;
   // raw pointers would dangle after the next reallocation.

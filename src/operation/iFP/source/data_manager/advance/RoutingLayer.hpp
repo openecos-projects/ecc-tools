@@ -33,7 +33,11 @@ class RoutingLayer
   int32_t get_pitch_x() const { return _pitch_x; }
   int32_t get_pitch_y() const { return _pitch_y; }
   int32_t get_min_width() const { return _min_width; }
+  int32_t get_wire_width() const { return _wire_width; }
   int32_t get_max_width() const { return _max_width; }
+  double get_resistance_per_sq() const { return _resistance_per_sq; }
+  double get_capacitance_per_sq_um() const { return _capacitance_per_sq_um; }
+  double get_edge_capacitance_per_um() const { return _edge_capacitance_per_um; }
   int32_t get_min_area() const { return _min_area; }
   int32_t get_prefer_track_pitch() const { return _prefer_track_pitch; }
   int32_t get_nonprefer_track_pitch() const { return _nonprefer_track_pitch; }
@@ -55,7 +59,11 @@ class RoutingLayer
   void set_pitch_x(int32_t pitch_x) { _pitch_x = pitch_x; }
   void set_pitch_y(int32_t pitch_y) { _pitch_y = pitch_y; }
   void set_min_width(int32_t min_width) { _min_width = min_width; }
+  void set_wire_width(int32_t wire_width) { _wire_width = wire_width; }
   void set_max_width(int32_t max_width) { _max_width = max_width; }
+  void set_resistance_per_sq(double resistance) { _resistance_per_sq = resistance; }
+  void set_capacitance_per_sq_um(double capacitance) { _capacitance_per_sq_um = capacitance; }
+  void set_edge_capacitance_per_um(double edge_capacitance) { _edge_capacitance_per_um = edge_capacitance; }
   void set_min_area(int32_t min_area) { _min_area = min_area; }
   void set_prefer_track_pitch(int32_t prefer_track_pitch) { _prefer_track_pitch = prefer_track_pitch; }
   void set_nonprefer_track_pitch(int32_t nonprefer_track_pitch) { _nonprefer_track_pitch = nonprefer_track_pitch; }
@@ -76,7 +84,11 @@ class RoutingLayer
   int32_t _pitch_x = -1;
   int32_t _pitch_y = -1;
   int32_t _min_width = -1;
+  int32_t _wire_width = -1;
   int32_t _max_width = 0;
+  double _resistance_per_sq = 0.0;
+  double _capacitance_per_sq_um = 0.0;
+  double _edge_capacitance_per_um = 0.0;
   int32_t _min_area = 0;
   int32_t _prefer_track_pitch = -1;
   int32_t _nonprefer_track_pitch = -1;

@@ -52,11 +52,10 @@ int main()
     for (const auto& path : {plain, gzip}) {
       const auto windows = InstancePowerReader::readWindowIndex(path.string());
       require(windows.size() == 1);
-      const auto records = InstancePowerReader::read(path.string(), windows.front(), {{"VDD2", "VSS2"}});
+      const auto records = InstancePowerReader::read(path.string(), windows.front());
       require(records.size() == (per_supply ? 2 : 1) && records[0].instance_name == "cell" && records[0].averageCurrent() == 3);
       if (per_supply) {
-        require(records[1].power_pin == "VDD2" && records[1].ground_pin == "VSS2");
-        reject(path, "Missing return ground");
+        require(records[1].power_pin == "VDD2" && records[1].ground_pin.empty());
       }
     }
     std::ifstream input(gzip, std::ios::binary);

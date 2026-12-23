@@ -35,7 +35,7 @@ The GCD native smoke runs the module helper with actual extraction.
 
 | Files | Essential regressions | CTest labels |
 | --- | --- | --- |
-| `RCXProcessParserTest.cpp` | Both process syntaxes, units, diagnostics and concurrent readers | `process`, `unit` |
+| `RCXProcessParserTest.cpp` | ITF process syntax, diagnostics and concurrent readers | `process`, `unit` |
 | `RCXProcessEvaluatorTest.cpp`, `RCXSpatialProcessTest.cpp` | Etch, thickness, density, resistance and spatial interpolation | `process`, `unit` |
 | `RCXDataManagerTest.cpp`, `RCXUtilityTest.cpp` | Data indexing, RC accumulation and numeric utilities | `unit` |
 | `RCXMetalDensityTest.cpp`, `RCXPatternTest.cpp` | Density union, grid interpolation and neighbor selection | `unit` |

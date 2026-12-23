@@ -14,6 +14,9 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <mutex>
+
+#include "Logger.hpp"
 #include "MPPlacementUtil.hpp"
 
 namespace ifp::mp {
@@ -107,7 +110,6 @@ std::vector<Path> memoryPaths(const Macros& macros)
   }
   return paths;
 }
-}  // namespace
 
 Groups hierarchyGroups(const Macros& macros)
 {
@@ -122,12 +124,14 @@ Groups hierarchyGroups(const Macros& macros)
     memories[path].push_back(idx);
   }
   Groups groups;
+  bool ambiguous = false;
   auto visit = [&](auto&& self, const Ids& keys, size_t depth) -> void {
     std::map<std::string, Ids> children;
     if (keys.size() > 1) {
       for (int key : keys) {
         if (paths[key].size() <= depth) {
-          throw std::invalid_argument("Ambiguous macro hierarchy");
+          ambiguous = true;
+          return;
         }
         children[paths[key][depth]].push_back(key);
       }
@@ -155,6 +159,7 @@ Groups hierarchyGroups(const Macros& macros)
       for (int idx : ids) {
         group.indices.push_back(idx);
         group.area += macros[idx].area();
+        group.pins += std::max(0, macros[idx].pin_count);
       }
     }
     group.bounds = bounds(macros, group.indices);
@@ -162,11 +167,13 @@ Groups hierarchyGroups(const Macros& macros)
   };
   if (!paths.empty()) {
     visit(visit, sequence(paths.size()), 0);
+    if (ambiguous) {
+      return {};  // Discard all partial hierarchy hints.
+    }
   }
   return groups;
 }
 
-namespace {
 std::vector<Ids> separatedQuadrants(const Macros& macros, const Ids& ids)
 {
   // Separate arrays require bank centers outside the middle half of both axes.
@@ -191,7 +198,7 @@ Groups buildMacroGroups(const Macros& macros, const MacroConnectivity* connectiv
 {
   auto groups = hierarchyGroups(macros);
   const bool singletons = groups.size() == macros.size();
-  if (groups.size() != 1 && (!singletons || macros.size() < 6)) {
+  if (!groups.empty() && groups.size() != 1 && (!singletons || macros.size() < 6)) {
     return groups;
   }
   std::map<std::string, Ids> buckets;
@@ -245,6 +252,7 @@ Groups buildMacroGroups(const Macros& macros, const MacroConnectivity* connectiv
       group.memories = {group.indices};
       for (int idx : group.indices) {
         group.area += macros[idx].area();
+        group.pins += std::max(0, macros[idx].pin_count);
       }
       group.bounds = bounds(macros, group.indices);
       group.center = center(macros, group.indices);
@@ -287,6 +295,7 @@ Ids independentArray(const HierarchyGroup& group, const Macros& macros)
   return {};
 }
 
+namespace {
 std::vector<Layout> shelfLayouts(std::vector<Layout> blocks, double spacing)
 {
   std::vector<Layout> result;
@@ -324,6 +333,7 @@ std::vector<Layout> shelfLayouts(std::vector<Layout> blocks, double spacing)
   }
   return result;
 }
+}  // namespace
 
 bool checkGeometry(const Macros& macros, const Box& core, double spacing, const std::vector<Box>& keepouts)
 {
@@ -350,257 +360,863 @@ bool checkGeometry(const Macros& macros, const Box& core, double spacing, const 
   return true;
 }
 
-void orientCrossingGroups(Macros& macros, const Groups& groups, const Box& core)
+namespace {
+using DbuBox = std::array<int64_t, 4>;
+
+struct Lattice
 {
-  for (const auto& group : groups) {
-    for (int idx : group.indices) {
-      macros[idx].orient = orientMacroInward(macros[idx], core);
+  int64_t origin, step;
+
+  int64_t down(int64_t value) const { return value - ((value - origin) % step + step) % step; }
+  int64_t up(int64_t value) const { return down(value - 1) + step; }
+
+  int64_t nearest(double target, int64_t lo, int64_t hi) const
+  {
+    const auto first = up(lo), last = down(hi);
+    if (first > last) {
+      throw InfeasiblePlacement("Empty manufacturing grid interval");
+    }
+    return first + step * std::llround((std::clamp(target, double(first), double(last)) - first) / step);
+  }
+};
+
+// Solve grid * n = origin (mod pitch) using the extended Euclidean algorithm.
+Lattice alignedGrid(int64_t grid, int64_t origin, int64_t pitch)
+{
+  int64_t a = grid, b = pitch, x = 1, y = 0;
+  while (b) {
+    const auto q = a / b;
+    std::tie(a, b) = std::pair{b, a % b};
+    std::tie(x, y) = std::pair{y, x - q * y};
+  }
+  if (origin % a) {
+    return {0, grid};
+  }
+  const int64_t mod = pitch / a;
+  return {grid * ((((origin / a) % mod) * (x % mod)) % mod), grid * mod};
+}
+
+struct AxisWindow
+{
+  int64_t lo, hi, size;
+  double target;
+  Ids successors;
+  Ids predecessors;
+};
+
+// Legalize inward from both core edges while reserving pairwise separation intervals.
+void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice hard, int64_t spacing, double mid, std::vector<DbuBox>& bodies, int axis)
+{
+  auto order = sequence(windows.size());
+  sortBy(order, [&](int i) { return windows[i].target; });
+  const size_t split = std::find_if(order.begin(), order.end(), [&](int i) { return windows[i].target >= mid; }) - order.begin();
+  std::vector<int64_t> upper(windows.size()), lower(windows.size());
+  for (auto lattice : {aligned, hard}) {
+    bool feasible = true;
+    for (int i : order) {
+      const auto& w = windows[i];
+      int64_t lo = w.lo;
+      for (int p : w.predecessors) {
+        lo = std::max(lo, lower[p] + windows[p].size + spacing);
+      }
+      lower[i] = lattice.up(lo);
+    }
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+      const auto i = *it;
+      const auto& w = windows[i];
+      int64_t hi = w.hi;
+      for (int j : w.successors) {
+        hi = std::min(hi, upper[j] - spacing - w.size);
+      }
+      upper[i] = lattice.down(hi);
+      if (upper[i] < lower[i]) {
+        feasible = false;
+        break;
+      }
+    }
+    if (!feasible) {
+      continue;
+    }
+    for (size_t k = order.size(); k-- > split;) {
+      const int i = order[k];
+      const auto& w = windows[i];
+      const auto preferred = aligned.up(lower[i]) <= upper[i] ? aligned : hard;
+      const auto coord = preferred.nearest(w.target, lower[i], upper[i]);
+      bodies[i][axis] = coord;
+      bodies[i][axis + 2] = coord + w.size;
+      upper[i] = coord;
+      for (int p : w.predecessors) {
+        upper[p] = std::min(upper[p], lattice.down(coord - spacing - windows[p].size));
+      }
+    }
+    // Propagate tightened upper bounds transitively across the lower/left half.
+    for (size_t k = split; k-- > 0;) {
+      const int i = order[k];
+      const auto& w = windows[i];
+      int64_t hi = upper[i];
+      for (int j : w.successors) {
+        hi = std::min(hi, upper[j] - spacing - w.size);
+      }
+      upper[i] = lattice.down(hi);
+    }
+    for (size_t k = 0; k < split; ++k) {
+      const int i = order[k];
+      const auto& w = windows[i];
+      const auto preferred = aligned.up(lower[i]) <= upper[i] ? aligned : hard;
+      const auto coord = preferred.nearest(w.target, lower[i], upper[i]);
+      bodies[i][axis] = coord;
+      bodies[i][axis + 2] = coord + w.size;
+      for (int j : w.successors) {
+        lower[j] = std::max(lower[j], lattice.up(coord + w.size + spacing));
+      }
+    }
+    return;
+  }
+  throw InfeasiblePlacement("No manufacturing grid solution for macro order");
+}
+
+void legalizeDbu(DrcAwareResult& result, const DrcAwareOptions& opts)
+{
+  const auto [dbu, grid] = opts.grid;
+  auto scaled = [dbu](double um) {
+    const double value = um * dbu;
+    if (!std::isfinite(value) || std::abs(value) > UINT32_MAX) {
+      throw InfeasiblePlacement("Macro geometry outside DBU range");
+    }
+    // Recover integer DBU values that have made a round trip through microns.
+    const double integer = std::round(value);
+    return integer / dbu == um ? integer : value;
+  };
+  auto up = [&](double um) { return static_cast<int64_t>(std::ceil(scaled(um))); };
+  auto down = [&](double um) { return static_cast<int64_t>(std::floor(scaled(um))); };
+  const auto spacing = up(opts.spacing_um);
+  const auto margin = up(std::min(opts.spacing_um, std::max(opts.halo_um, opts.pin_halo_um)));
+  const auto& c = opts.core_um;
+  DbuBox core{up(c[0]), up(c[1]), down(c[2]), down(c[3])};
+  std::vector<DbuBox> obstacles;
+  for (const auto& obs : opts.fixed_obstacles) {
+    const auto& b = obs.body_um;
+    DbuBox box{down(b[0]) - spacing, down(b[1]) - spacing, up(b[2]) + spacing, up(b[3]) + spacing};
+    if (obs.has_halo) {
+      for (int axis : {0, 1}) {
+        box[axis] = std::min(box[axis], down(obs.halo_um[axis]) - margin);
+        box[axis + 2] = std::max(box[axis + 2], up(obs.halo_um[axis + 2]) + margin);
+      }
+    }
+    obstacles.push_back(box);
+  }
+
+  auto& macros = result.macros;
+  const auto ids = sequence(macros.size());
+  std::array<std::vector<AxisWindow>, 2> axes;
+  std::vector<Box> targets;
+  for (const auto& m : macros) {
+    const double x = m.x * dbu, y = m.y * dbu;
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      throw InfeasiblePlacement("Non-finite macro placement candidate");
+    }
+    targets.push_back({x, y, x + scaled(m.w), y + scaled(m.h)});
+    for (int axis : {0, 1}) {
+      const double size = scaled(axis ? m.h : m.w);
+      if (size <= 0 || size != std::round(size)) {
+        throw std::invalid_argument("Macro dimensions must be positive integer DBU");
+      }
+      auto length = static_cast<int64_t>(size);
+      axes[axis].push_back({core[axis], core[axis + 2] - length, length, targets.back()[axis], {}, {}});
+    }
+  }
+  // Preserve one separating axis for every pair, including diagonal neighbors.
+  auto separation = [](const auto& a, const auto& b) {
+    const Box gaps{b[0] - a[2], b[1] - a[3], a[0] - b[2], a[1] - b[3]};
+    return std::max_element(gaps.begin(), gaps.end()) - gaps.begin();
+  };
+  for (int i : ids) {
+    for (const auto& box : obstacles) {
+      const int side = separation(targets[i], box);
+      auto& w = axes[side % 2][i];
+      if (side < 2) {
+        w.hi = std::min(w.hi, box[side] - w.size);
+      } else {
+        w.lo = std::max(w.lo, box[side]);
+      }
+    }
+    for (int j = 0; j < i; ++j) {
+      const int side = separation(targets[i], targets[j]);
+      const int axis = side % 2;
+      const int u = side < 2 ? i : j, v = side < 2 ? j : i;
+      if (targets[u][axis] >= targets[v][axis]) {
+        throw InfeasiblePlacement("Overlapping macro targets");
+      }
+      axes[axis][u].successors.push_back(v);
+      axes[axis][v].predecessors.push_back(u);
+    }
+  }
+  std::vector<DbuBox> bodies(macros.size());
+  auto pitchDbu = [&](double um) {
+    const double pitch = scaled(um);
+    if (pitch != std::round(pitch) || pitch <= 0 || pitch > INT32_MAX) {
+      throw std::invalid_argument("Site and row pitches must be positive integer DBU");
+    }
+    return static_cast<int64_t>(pitch);
+  };
+  const int64_t row = pitchDbu(opts.row_height_um);
+  for (int axis : {0, 1}) {
+    const int64_t pitch = axis ? row : pitchDbu(opts.site_width_um);
+    const auto aligned = alignedGrid(grid, core[axis], pitch);
+    const double mid = 0.5 * (core[axis] + core[axis + 2]);
+    placeAxis(axes[axis], aligned, {0, grid}, spacing, mid, bodies, axis);
+  }
+
+  auto clear
+      = [](const DbuBox& a, const DbuBox& b, int64_t gap) { return a[2] + gap <= b[0] || b[2] + gap <= a[0] || a[3] + gap <= b[1] || b[3] + gap <= a[1]; };
+  result.coordinates_dbu.clear();
+  result.row_aligned_count = 0;
+  for (int i : ids) {
+    const auto& b = bodies[i];
+    if (b[0] % grid || b[1] % grid || b[0] < core[0] || b[1] < core[1] || b[2] > core[2] || b[3] > core[3] || b[0] < INT32_MIN || b[1] < INT32_MIN
+        || b[2] > INT32_MAX || b[3] > INT32_MAX || std::any_of(obstacles.begin(), obstacles.end(), [&](const auto& k) { return !clear(b, k, 0); })
+        || std::any_of(bodies.begin(), bodies.begin() + i, [&](const auto& other) { return !clear(b, other, spacing); })) {
+      throw InfeasiblePlacement("Illegal integer DBU macro geometry");
+    }
+    result.coordinates_dbu.push_back({static_cast<int32_t>(b[0]), static_cast<int32_t>(b[1])});
+    result.row_aligned_count += (b[1] - core[1]) % row == 0;
+    macros[i].x = static_cast<double>(b[0]) / dbu;
+    macros[i].y = static_cast<double>(b[1]) / dbu;
+  }
+}
+}  // namespace
+
+void validatePlacementInputs(const Macros& macros, const DrcAwareOptions& opts)
+{
+  auto valid = [](double x) { return std::isfinite(x) && x >= 0; };
+  auto validBox = [](const Box& b) { return std::all_of(b.begin(), b.end(), [](double x) { return std::isfinite(x); }) && b[2] > b[0] && b[3] > b[1]; };
+  if (macros.empty() || !validBox(opts.core_um) || (opts.has_die && !validBox(opts.die_um)) || !valid(opts.row_height_um) || !opts.row_height_um
+      || !valid(opts.site_width_um) || !opts.site_width_um || !valid(opts.spacing_um) || !valid(opts.halo_um) || !valid(opts.pin_halo_um)
+      || !valid(opts.edge_inset_um) || !valid(opts.h_tracks_per_um.value_or(0)) || !valid(opts.v_tracks_per_um.value_or(0))
+      || !valid(opts.buffer_reach_um.value_or(0)) || opts.grid.dbu_per_um <= 0 || opts.grid.manufacturing_grid_dbu <= 0) {
+    throw std::invalid_argument("Invalid macro placement inputs");
+  }
+  for (const auto& m : macros) {
+    if (!std::isfinite(m.x) || !std::isfinite(m.y) || !valid(m.w) || !m.w || !valid(m.h) || !m.h || !valid(m.over_h_tracks_per_um)
+        || !valid(m.over_v_tracks_per_um)) {
+      throw std::invalid_argument("Invalid macro dimensions, coordinates or capacity");
+    }
+  }
+  for (const auto& obs : opts.fixed_obstacles) {
+    if (!validBox(obs.body_um) || (obs.has_halo && !validBox(obs.halo_um))) {
+      throw std::invalid_argument("Invalid fixed macro bounds");
     }
   }
 }
 
-namespace {
-void snapMacrosToGrid(Macros& placed, const DrcAwareOptions& opts, const std::vector<Box>& keepouts)
+void finishPlacement(DrcAwareResult& result, const DrcAwareOptions& opts)
 {
-  const auto [xl, yl, xh, yh] = opts.core_um;
-  const double spacing = opts.spacing_um;
-  auto constrain = [&](const MPMacro& item, int axis, double& lo, double& hi) {
-    const Box b{item.x, item.y, item.x + item.w, item.y + item.h};
-    const int cross = 1 - axis;
-    for (const auto& k : keepouts) {
-      if (b[cross] >= k[cross + 2] - kEps || k[cross] >= b[cross + 2] - kEps) {
-        continue;
-      }
-      if (k[axis + 2] <= b[axis] + kEps) {
-        lo = std::max(lo, k[axis + 2]);
-      } else {
-        hi = std::min(hi, k[axis] - (axis ? item.h : item.w));
-      }
-    }
-  };
-  auto candidate = placed;
-  for (auto& item : candidate) {
-    double lo = xl, hi = xh - item.w;
-    constrain(item, 0, lo, hi);
-    item.x = snapSiteNear(item.x, xl, lo, hi, opts.site_width_um);
-  }
-  if (checkGeometry(candidate, opts.core_um, spacing, keepouts)) {
-    placed.swap(candidate);
-  } else {
-    // Propagate spacing from either end when independent site snapping narrows a gap.
-    auto columns = sequence(placed.size());
-    sortBy(columns, [&](int idx) { return placed[idx].x; });
-    for (bool right : {false, true}) {
-      if (right) {
-        std::reverse(columns.begin(), columns.end());
-      }
-      candidate = placed;
-      for (int idx : columns) {
-        auto& item = candidate[idx];
-        double lo = xl, hi = xh - item.w;
-        for (int prev : columns) {
-          if (prev == idx) {
-            break;
-          }
-          const auto& neighbor = candidate[prev];
-          if (std::max(item.y - neighbor.y - neighbor.h, neighbor.y - item.y - item.h) >= spacing - kEps) {
-            continue;
-          }
-          if (right) {
-            hi = std::min(hi, neighbor.x - spacing - item.w);
-          } else {
-            lo = std::max(lo, neighbor.x + neighbor.w + spacing);
-          }
-        }
-        constrain(item, 0, lo, hi);
-        item.x = snapSiteNear(item.x, xl, lo, hi, opts.site_width_um);
-      }
-      if (checkGeometry(candidate, opts.core_um, spacing, keepouts)) {
-        placed.swap(candidate);
-        break;
-      }
-    }
-  }
+  result.used_spacing_um = opts.spacing_um;
+  legalizeDbu(result, opts);
+}
 
-  // Only banks without horizontal clearance constrain vertical spacing.
-  candidate = placed;
-  const double mid_y = (yl + yh) / 2;
-  Ids bot_idx, top_idx;
-  for (int idx : sequence(placed.size())) {
-    (placed[idx].cy() < mid_y ? bot_idx : top_idx).push_back(idx);
-  }
-  sortBy(bot_idx, [&](int idx) { return placed[idx].y; });
-  sortBy(top_idx, [&](int idx) { return -(placed[idx].y + placed[idx].h); });
-  auto x_conflict = [spacing](const MPMacro& item, const MPMacro& neighbor) {
-    return std::max(item.x - neighbor.x - neighbor.w, neighbor.x - item.x - item.w) < spacing - kEps;
-  };
-  Ids done_bot, done_top;
-  auto lower_bound = [&](const MPMacro& item) {
-    double lo = yl;
-    for (int other : done_bot) {
-      const auto& neighbor = candidate[other];
-      if (x_conflict(item, neighbor)) {
-        lo = std::max(lo, neighbor.y + neighbor.h + spacing);
-      }
-    }
-    return lo;
-  };
-  for (int idx : bot_idx) {
-    auto& item = candidate[idx];
-    double lo = lower_bound(item), hi = yh - item.h;
-    constrain(item, 1, lo, hi);
-    const double y_new = snapRowUp(std::max(item.y, lo), yl, opts.row_height_um);
-    if (y_new <= hi + kEps) {
-      item.y = y_new;
-    } else if (!keepouts.empty()) {
-      item.y = snapRowNear(item.y, yl, lo, hi, opts.row_height_um);
-    }
-    done_bot.push_back(idx);
-  }
-  for (int idx : top_idx) {
-    auto& item = candidate[idx];
-    double lo = lower_bound(item), hi = yh - item.h;
-    constrain(item, 1, lo, hi);
-    for (int other : done_top) {
-      const auto& neighbor = candidate[other];
-      if (x_conflict(item, neighbor)) {
-        hi = std::min(hi, neighbor.y - spacing - item.h);
-      }
-    }
-    double y_new = snapRowDown(std::min(item.y, hi), yl, opts.row_height_um);
-    if (y_new < lo - kEps) {
-      const double first = snapRowUp(lo, yl, opts.row_height_um);
-      y_new = first <= hi + kEps ? first : std::clamp(item.y, lo, std::max(lo, hi));
-    }
-    item.y = y_new;
-    done_top.push_back(idx);
-  }
-  if (checkGeometry(candidate, opts.core_um, spacing, keepouts)) {
-    placed.swap(candidate);
+using Layouts = std::vector<Layout>;
+
+namespace {
+template <typename Fn>
+void forEachBlockingOverlap(const Layout& layout, const Macros& macros, int idx, Point pos, bool along_x, Fn&& fn)
+{
+  const auto& item = macros[idx];
+  const double face = along_x ? pos.first + item.w : pos.second + item.h;
+  const double start = along_x ? pos.second : pos.first;
+  const double length = along_x ? item.h : item.w;
+  const double end = start + length;
+  if (length <= kEps) {
     return;
   }
-
-  for (auto& item : placed) {
-    double lo = yl, hi = yh - item.h;
-    constrain(item, 1, lo, hi);
-    for (const auto& neighbor : placed) {
-      if (&neighbor == &item || !x_conflict(item, neighbor)) {
-        continue;
-      }
-      if (neighbor.y < item.y) {
-        lo = std::max(lo, neighbor.y + neighbor.h + spacing);
-      } else {
-        hi = std::min(hi, neighbor.y - spacing - item.h);
-      }
+  for (const auto& [other, xy] : layout.positions) {
+    if (idx == other || (along_x ? xy.first : xy.second) < face - kEps) {
+      continue;
     }
-    const double y_new = snapRowNear(item.y, yl, lo, hi, opts.row_height_um);
-    if (y_new >= lo && y_new <= hi) {
-      item.y = y_new;
+    const double other_start = along_x ? xy.second : xy.first;
+    const double other_end = other_start + (along_x ? macros[other].h : macros[other].w);
+    const double overlap = std::min(end, other_end) - std::max(start, other_start);
+    if (overlap > 0.0) {
+      fn(other, overlap / length);
     }
   }
 }
 }  // namespace
 
-void finishPlacement(DrcAwareResult& result, const DrcAwareOptions& opts)
+EscapeMetrics escapeScore(const Layout& layout, const Macros& macros)
 {
-  const auto keepouts = obstacleKeepouts(opts);
-  snapMacrosToGrid(result.macros, opts, keepouts);
-  if (!checkGeometry(result.macros, opts.core_um, opts.spacing_um, keepouts)) {
-    throw InfeasiblePlacement("Illegal macro placement geometry");
+  const bool has_pins = std::any_of(layout.positions.begin(), layout.positions.end(), [&](const auto& entry) { return macros[entry.first].pin_count > 0; });
+  EscapeMetrics score;
+  score.height = layout.height;
+  double weighted = 0, weight_sum = 0;
+  for (const auto& [idx, pos] : layout.positions) {
+    const auto& item = macros[idx];
+    const bool along_x = item.pin_side == "left" || item.pin_side == "right";
+    double obstruction = 0;
+    forEachBlockingOverlap(layout, macros, idx, pos, along_x, [&](int, double frac) { obstruction += frac; });
+    const double weight = has_pins ? static_cast<double>(std::max(0, item.pin_count)) : item.area();
+    score.worst_obs = std::max(score.worst_obs, obstruction);
+    weighted += weight * obstruction;
+    weight_sum += weight;
   }
-  result.used_spacing_um = opts.spacing_um;
-  result.row_aligned_count = std::count_if(result.macros.begin(), result.macros.end(), [&](const auto& item) {
-    const double row = (item.y - opts.core_um[1]) / opts.row_height_um;
-    return std::abs(row - std::round(row)) < 1e-3;
-  });
+  score.weighted_obs = weight_sum > 0 ? weighted / weight_sum : 0;
+  return score;
 }
 
-using Layouts = std::vector<Layout>;
-
-std::array<double, 3> escapeScore(const Layout& layout, const Macros& macros)
+namespace {
+struct EscapeCut
 {
-  double worst = 0, blocked = 0, area = 0;
-  for (auto [idx, pos] : layout.positions) {
+  double x = 0.0;
+  double y = 0.0;
+  double demand = 0.0;
+  double supply_h = 0.0;
+  double supply_v = 0.0;
+  bool valid = false;
+
+  double supply() const { return supply_h + supply_v; }
+
+  double ratio() const
+  {
+    if (!valid || demand <= kEps) {
+      return 0.0;
+    }
+    return supply() > kEps ? demand / supply() : INFINITY;
+  }
+
+  double unmetFraction() const
+  {
+    if (!valid || demand <= kEps) {
+      return 0.0;
+    }
+    return std::max(0.0, demand - supply()) / demand;
+  }
+};
+
+EscapeCut evaluateCornerEscape(const Layout& layout, const Macros& macros, std::optional<double> h_tracks, std::optional<double> v_tracks)
+{
+  if (!h_tracks && !v_tracks) {
+    static std::once_flag warning;
+    std::call_once(warning, [] { FPLOG.warn(Loc::current(), "Unknown routing capacities. Skipping corner escape evaluation."); });
+    return {};
+  }
+  if (!h_tracks || !v_tracks) {
+    static std::once_flag partial_warning;
+    std::call_once(partial_warning, [] { FPLOG.warn(Loc::current(), "Partial routing capacities. Evaluating only cuts independent of unknown axis."); });
+  }
+  if (layout.positions.size() < 2 || layout.width <= kEps || layout.height <= kEps) {
+    return EscapeCut{0.0, 0.0, 0.0, 0.0, 0.0, true};
+  }
+  const double h_cap = h_tracks.value_or(0.0);
+  const double v_cap = v_tracks.value_or(0.0);
+  struct EscapeMacro
+  {
+    double x0, y0, x1, y1;
+    double w, h;
+    double pins;
+    double over_h, over_v;
+    bool unknown_over_h, unknown_over_v;
+    int pin_mode;  // 0: inward y1 face, 1: inward x1 face, 2: split across both inward faces
+  };
+  struct CutEvent
+  {
+    double coord;
+    bool after;  // false: coord - eps (leaving macro), true: coord + eps (entering macro)
+  };
+  auto slices = [](double lo, double hi, const CutEvent& event) {
+    return event.after ? (lo <= event.coord + kEps && hi > event.coord + kEps) : (lo < event.coord - kEps && hi >= event.coord - kEps);
+  };
+  auto inside = [](double pin_coord, const CutEvent& event) { return event.after ? (pin_coord <= event.coord + kEps) : (pin_coord < event.coord - kEps); };
+
+  std::vector<EscapeMacro> items;
+  items.reserve(layout.positions.size());
+  std::vector<CutEvent> xs, ys;
+  xs.reserve(layout.positions.size() * 2 + 1);
+  ys.reserve(layout.positions.size() * 2 + 1);
+  for (const auto& [idx, pos] : layout.positions) {
     const auto& item = macros[idx];
-    double obstruction = 0;
-    for (auto [other, xy] : layout.positions) {
-      if (idx != other && xy.second >= pos.second + item.h - kEps) {
-        obstruction += std::max(0., std::min(pos.first + item.w, xy.first + macros[other].w) - std::max(pos.first, xy.first)) / item.w;
+    const int mode = (item.pin_side == "bottom" || item.pin_side == "top") ? 0 : (item.pin_side == "left" || item.pin_side == "right") ? 1 : 2;
+    const double x0 = pos.first, y0 = pos.second;
+    const double x1 = x0 + item.w, y1 = y0 + item.h;
+    const double effective_over_h = h_tracks ? std::min(h_cap, item.over_h_tracks_per_um) : item.over_h_tracks_per_um;
+    const double effective_over_v = v_tracks ? std::min(v_cap, item.over_v_tracks_per_um) : item.over_v_tracks_per_um;
+    items.push_back({x0, y0, x1, y1, item.w, item.h, static_cast<double>(std::max(0, item.pin_count)), effective_over_h, effective_over_v, item.unknown_over_h,
+                     item.unknown_over_v, mode});
+    if (x0 > kEps) {
+      xs.push_back({x0, true});
+    }
+    if (x1 > kEps) {
+      xs.push_back({x1, false});
+    }
+    if (y0 > kEps) {
+      ys.push_back({y0, true});
+    }
+    if (y1 > kEps) {
+      ys.push_back({y1, false});
+    }
+  }
+  xs.push_back({layout.width, false});
+  ys.push_back({layout.height, false});
+  auto dedup = [](std::vector<CutEvent>& events) {
+    std::sort(events.begin(), events.end(), [](const CutEvent& a, const CutEvent& b) { return std::tie(a.coord, a.after) < std::tie(b.coord, b.after); });
+    std::vector<CutEvent> clustered;
+    clustered.reserve(events.size());
+    for (size_t i = 0; i < events.size();) {
+      if (events[i].coord <= kEps) {
+        ++i;
+        continue;
+      }
+      const double anchor = events[i].coord;
+      bool has_before = false;
+      bool has_after = false;
+      size_t j = i;
+      while (j < events.size() && events[j].coord - anchor <= kEps) {
+        has_before |= !events[j].after;
+        has_after |= events[j].after;
+        ++j;
+      }
+      if (has_before) {
+        clustered.push_back({anchor, false});
+      }
+      if (has_after) {
+        clustered.push_back({anchor, true});
+      }
+      i = j;
+    }
+    events.swap(clustered);
+  };
+  dedup(xs);
+  dedup(ys);
+  const size_t nx = xs.size(), ny = ys.size();
+  if (nx == 0 || ny == 0) {
+    return EscapeCut{0.0, 0.0, 0.0, 0.0, 0.0, true};
+  }
+
+  // Evaluate corner-anchored 2D L-cuts [0, X] x [0, Y] for buried macro escape capacity.
+  std::vector<double> blocked_x(nx * ny, 0.0), over_v(nx * ny, 0.0);
+  std::vector<double> blocked_y(nx * ny, 0.0), over_h(nx * ny, 0.0);
+  std::vector<uint8_t> unknown_over_v(nx * ny, 0), unknown_over_h(nx * ny, 0);
+  std::vector<double> demand_y(nx * ny, 0.0), demand_x(nx * ny, 0.0);
+  auto at = [ny](size_t ix, size_t iy) { return ix * ny + iy; };
+
+  for (const auto& item : items) {
+    for (size_t iy = 0; iy < ny; ++iy) {
+      if (slices(item.y0, item.y1, ys[iy])) {
+        for (size_t ix = 0; ix < nx; ++ix) {
+          if (xs[ix].coord > item.x0 + kEps) {
+            const double overlap_x = std::min(item.x1, xs[ix].coord) - item.x0;
+            const size_t cell = at(ix, iy);
+            blocked_x[cell] += overlap_x;
+            over_v[cell] += overlap_x * item.over_v;
+            if (item.unknown_over_v) {
+              unknown_over_v[cell] = 1;
+            }
+          }
+        }
       }
     }
-    worst = std::max(worst, obstruction);
-    blocked += item.area() * obstruction;
-    area += item.area();
-  }
-  return {worst, area ? blocked / area : 0, layout.height};
-}
-
-Layouts shapeCandidates(const Layouts& layouts, const Macros& macros)
-{
-  std::set<Point> seen;
-  Ids unique, frontier, chosen;
-  for (int idx : sequence(layouts.size())) {
-    if (seen.emplace(rounded(layouts[idx].width, 1e6), rounded(layouts[idx].height, 1e6)).second) {
-      unique.push_back(idx);
+    for (size_t ix = 0; ix < nx; ++ix) {
+      if (slices(item.x0, item.x1, xs[ix])) {
+        for (size_t iy = 0; iy < ny; ++iy) {
+          if (ys[iy].coord > item.y0 + kEps) {
+            const double overlap_y = std::min(item.y1, ys[iy].coord) - item.y0;
+            const size_t cell = at(ix, iy);
+            blocked_y[cell] += overlap_y;
+            over_h[cell] += overlap_y * item.over_h;
+            if (item.unknown_over_h) {
+              unknown_over_h[cell] = 1;
+            }
+          }
+        }
+      }
+    }
+    if (item.pins <= 0.0) {
+      continue;
+    }
+    if ((item.pin_mode == 0 || item.pin_mode == 2) && item.w > kEps) {
+      const double face_pins = item.pin_mode == 0 ? item.pins : 0.5 * item.pins;
+      size_t iy0 = ny;
+      for (size_t iy = 0; iy < ny; ++iy) {
+        if (inside(item.y1, ys[iy])) {
+          iy0 = iy;
+          break;
+        }
+      }
+      if (iy0 < ny) {
+        for (size_t ix = 0; ix < nx; ++ix) {
+          if (xs[ix].coord > item.x0 + kEps) {
+            const double frac = std::min(1.0, (xs[ix].coord - item.x0) / item.w);
+            demand_y[at(ix, iy0)] += face_pins * frac;
+          }
+        }
+      }
+    }
+    if ((item.pin_mode == 1 || item.pin_mode == 2) && item.h > kEps) {
+      const double face_pins = item.pin_mode == 1 ? item.pins : 0.5 * item.pins;
+      size_t ix0 = nx;
+      for (size_t ix = 0; ix < nx; ++ix) {
+        if (inside(item.x1, xs[ix])) {
+          ix0 = ix;
+          break;
+        }
+      }
+      if (ix0 < nx) {
+        for (size_t iy = 0; iy < ny; ++iy) {
+          if (ys[iy].coord > item.y0 + kEps) {
+            const double frac = std::min(1.0, (ys[iy].coord - item.y0) / item.h);
+            demand_x[at(ix0, iy)] += face_pins * frac;
+          }
+        }
+      }
     }
   }
-  for (int idx : unique) {
-    const auto& item = layouts[idx];
-    if (std::none_of(unique.begin(), unique.end(), [&](int other) {
-          const auto& alt = layouts[other];
-          return alt.width <= item.width + kEps && alt.height <= item.height + kEps && (alt.width < item.width - kEps || alt.height < item.height - kEps);
-        })) {
+  for (size_t ix = 0; ix < nx; ++ix) {
+    for (size_t iy = 1; iy < ny; ++iy) {
+      demand_y[at(ix, iy)] += demand_y[at(ix, iy - 1)];
+    }
+  }
+  for (size_t ix = 1; ix < nx; ++ix) {
+    for (size_t iy = 0; iy < ny; ++iy) {
+      demand_x[at(ix, iy)] += demand_x[at(ix - 1, iy)];
+    }
+  }
+
+  // Reserve half of gross directional tracks for PG, standard cells, and through-routing.
+  constexpr double kUsableTrackFraction = 0.50;
+  EscapeCut worst;
+  bool any_positive_valid = false;
+  bool saw_unbounded_demand = false;
+  auto consider = [&](double x, double y, double demand, double supply_h, double supply_v) {
+    EscapeCut candidate{x, y, demand, supply_h, supply_v, true};
+    if (!any_positive_valid) {
+      worst = candidate;
+      any_positive_valid = true;
+      return;
+    }
+    const double candidate_ratio = candidate.ratio();
+    const double worst_ratio = worst.ratio();
+    if (candidate_ratio > worst_ratio + kEps || (std::abs(candidate_ratio - worst_ratio) <= kEps && candidate.demand > worst.demand + kEps)
+        || (std::isinf(candidate_ratio) && std::isinf(worst_ratio) && candidate.demand > worst.demand + kEps)) {
+      worst = candidate;
+    }
+  };
+
+  for (size_t ix = 0; ix < nx; ++ix) {
+    for (size_t iy = 0; iy < ny; ++iy) {
+      const size_t cell = at(ix, iy);
+      const double demand = demand_y[cell] + demand_x[cell];
+      if (demand <= kEps) {
+        continue;
+      }
+      const double free_x = std::max(0.0, xs[ix].coord - blocked_x[cell]);
+      const double free_y = std::max(0.0, ys[iy].coord - blocked_y[cell]);
+      const bool v_ok = v_tracks.has_value() || (free_x <= kEps && over_v[cell] <= kEps && !unknown_over_v[cell]);
+      const bool h_ok = h_tracks.has_value() || (free_y <= kEps && over_h[cell] <= kEps && !unknown_over_h[cell]);
+      if (!v_ok || !h_ok) {
+        saw_unbounded_demand = true;
+        continue;
+      }
+      const double supply_v = kUsableTrackFraction * (free_x * v_cap + over_v[cell]);
+      const double supply_h = kUsableTrackFraction * (free_y * h_cap + over_h[cell]);
+      consider(xs[ix].coord, ys[iy].coord, demand, supply_h, supply_v);
+    }
+  }
+
+  // Check single-channel box cuts around individual inward pin faces.
+  for (size_t i = 0; i < items.size(); ++i) {
+    const auto& item = items[i];
+    if (item.pins <= 0.0 || (item.pin_mode != 0 && item.pin_mode != 1)) {
+      continue;
+    }
+    if (item.pin_mode == 0 && item.w > kEps) {
+      double y_next = INFINITY;
+      for (size_t j = 0; j < items.size(); ++j) {
+        if (i == j) {
+          continue;
+        }
+        const auto& other = items[j];
+        if (other.y0 >= item.y1 - kEps && std::min(other.x1, item.x1) > std::max(other.x0, item.x0) + kEps) {
+          y_next = std::min(y_next, other.y0);
+        }
+      }
+      if (!std::isfinite(y_next)) {
+        continue;
+      }
+      const double gap = std::max(0.0, y_next - item.y1);
+      double top_blocked_x = 0.0, top_over_v = 0.0;
+      double left_blocked_y = 0.0, left_over_h = 0.0;
+      double right_blocked_y = 0.0, right_over_h = 0.0;
+      bool unknown_v = item.unknown_over_v;
+      bool unknown_h = false;
+      const CutEvent top_event{y_next, true};
+      const CutEvent left_event{item.x0, false};
+      const CutEvent right_event{item.x1, true};
+      for (size_t j = 0; j < items.size(); ++j) {
+        if (i == j) {
+          continue;
+        }
+        const auto& other = items[j];
+        if (slices(other.y0, other.y1, top_event)) {
+          const double overlap_x = std::min(other.x1, item.x1) - std::max(other.x0, item.x0);
+          if (overlap_x > kEps) {
+            top_blocked_x += overlap_x;
+            top_over_v += overlap_x * other.over_v;
+            unknown_v |= other.unknown_over_v;
+          }
+        }
+        if (gap > kEps) {
+          const double overlap_y = std::min(other.y1, y_next) - std::max(other.y0, item.y1);
+          if (overlap_y > kEps) {
+            if (item.x0 > kEps && slices(other.x0, other.x1, left_event)) {
+              left_blocked_y += overlap_y;
+              left_over_h += overlap_y * other.over_h;
+              unknown_h |= other.unknown_over_h;
+            }
+            if (slices(other.x0, other.x1, right_event)) {
+              right_blocked_y += overlap_y;
+              right_over_h += overlap_y * other.over_h;
+              unknown_h |= other.unknown_over_h;
+            }
+          }
+        }
+      }
+      const double free_x = std::max(0.0, item.w - top_blocked_x);
+      const double total_over_v = top_over_v + item.w * item.over_v;
+      const double left_free_y = item.x0 <= kEps ? 0.0 : std::max(0.0, gap - left_blocked_y);
+      const double right_free_y = std::max(0.0, gap - right_blocked_y);
+      const double free_y = left_free_y + right_free_y;
+      const double total_over_h = (item.x0 <= kEps ? 0.0 : left_over_h) + right_over_h;
+      const bool v_ok = v_tracks.has_value() || (free_x <= kEps && total_over_v <= kEps && !unknown_v);
+      const bool h_ok = h_tracks.has_value() || (free_y <= kEps && total_over_h <= kEps && !unknown_h);
+      if (!v_ok || !h_ok) {
+        saw_unbounded_demand = true;
+        continue;
+      }
+      const double supply_v = kUsableTrackFraction * (free_x * v_cap + total_over_v);
+      const double supply_h = kUsableTrackFraction * (free_y * h_cap + total_over_h);
+      consider(item.x1, y_next, item.pins, supply_h, supply_v);
+    } else if (item.pin_mode == 1 && item.h > kEps) {
+      double x_next = INFINITY;
+      for (size_t j = 0; j < items.size(); ++j) {
+        if (i == j) {
+          continue;
+        }
+        const auto& other = items[j];
+        if (other.x0 >= item.x1 - kEps && std::min(other.y1, item.y1) > std::max(other.y0, item.y0) + kEps) {
+          x_next = std::min(x_next, other.x0);
+        }
+      }
+      if (!std::isfinite(x_next)) {
+        continue;
+      }
+      const double gap = std::max(0.0, x_next - item.x1);
+      double right_blocked_y = 0.0, right_over_h = 0.0;
+      double bottom_blocked_x = 0.0, bottom_over_v = 0.0;
+      double top_blocked_x = 0.0, top_over_v = 0.0;
+      bool unknown_h = item.unknown_over_h;
+      bool unknown_v = false;
+      const CutEvent right_event{x_next, true};
+      const CutEvent bottom_event{item.y0, false};
+      const CutEvent top_event{item.y1, true};
+      for (size_t j = 0; j < items.size(); ++j) {
+        if (i == j) {
+          continue;
+        }
+        const auto& other = items[j];
+        if (slices(other.x0, other.x1, right_event)) {
+          const double overlap_y = std::min(other.y1, item.y1) - std::max(other.y0, item.y0);
+          if (overlap_y > kEps) {
+            right_blocked_y += overlap_y;
+            right_over_h += overlap_y * other.over_h;
+            unknown_h |= other.unknown_over_h;
+          }
+        }
+        if (gap > kEps) {
+          const double overlap_x = std::min(other.x1, x_next) - std::max(other.x0, item.x1);
+          if (overlap_x > kEps) {
+            if (item.y0 > kEps && slices(other.y0, other.y1, bottom_event)) {
+              bottom_blocked_x += overlap_x;
+              bottom_over_v += overlap_x * other.over_v;
+              unknown_v |= other.unknown_over_v;
+            }
+            if (slices(other.y0, other.y1, top_event)) {
+              top_blocked_x += overlap_x;
+              top_over_v += overlap_x * other.over_v;
+              unknown_v |= other.unknown_over_v;
+            }
+          }
+        }
+      }
+      const double free_y = std::max(0.0, item.h - right_blocked_y);
+      const double total_over_h = right_over_h + item.h * item.over_h;
+      const double bottom_free_x = item.y0 <= kEps ? 0.0 : std::max(0.0, gap - bottom_blocked_x);
+      const double top_free_x = std::max(0.0, gap - top_blocked_x);
+      const double free_x = bottom_free_x + top_free_x;
+      const double total_over_v = (item.y0 <= kEps ? 0.0 : bottom_over_v) + top_over_v;
+      const bool v_ok = v_tracks.has_value() || (free_x <= kEps && total_over_v <= kEps && !unknown_v);
+      const bool h_ok = h_tracks.has_value() || (free_y <= kEps && total_over_h <= kEps && !unknown_h);
+      if (!v_ok || !h_ok) {
+        saw_unbounded_demand = true;
+        continue;
+      }
+      const double supply_v = kUsableTrackFraction * (free_x * v_cap + total_over_v);
+      const double supply_h = kUsableTrackFraction * (free_y * h_cap + total_over_h);
+      consider(x_next, item.y1, item.pins, supply_h, supply_v);
+    }
+  }
+
+  if (any_positive_valid) {
+    return worst;
+  }
+  return EscapeCut{0.0, 0.0, 0.0, 0.0, 0.0, !saw_unbounded_demand};
+}
+
+struct BufferAccessSpec
+{
+  const BufferAccessContext* context = nullptr;
+  Point anchor_origin_um{};
+  double reach_um = 0.0;
+
+  explicit operator bool() const { return context != nullptr && reach_um > kEps; }
+};
+
+double cornerEscapeExcess(const Layout& layout, const Macros& macros, std::optional<double> h_tracks, std::optional<double> v_tracks)
+{
+  return evaluateCornerEscape(layout, macros, h_tracks, v_tracks).unmetFraction();
+}
+
+double cornerBufferAccessExcess(const Layout& layout, const Macros& macros, const BufferAccessSpec& access_spec)
+{
+  if (!access_spec || layout.positions.empty()) {
+    return 0.0;
+  }
+  const auto access = evaluateCornerBufferAccess(layout, macros, *access_spec.context, access_spec.anchor_origin_um, access_spec.reach_um);
+  return access.has_capacity ? access.excess : 1.0;
+}
+
+Layouts shapeCandidates(Layouts& layouts, const Macros& macros, std::optional<double> h_tracks = std::nullopt, std::optional<double> v_tracks = std::nullopt,
+                        const BufferAccessSpec& access_spec = {})
+{
+  const bool use_2d = h_tracks.has_value() || v_tracks.has_value();
+  std::map<Point, int> shapes;
+  using Score = std::tuple<double, double, std::array<double, 3>>;
+  std::vector<Score> scores;
+  std::vector<double> escape_risks, access_risks;
+  scores.reserve(layouts.size());
+  escape_risks.reserve(layouts.size());
+  access_risks.reserve(layouts.size());
+  double max_access_risk = 0.0;
+  for (int idx : sequence(layouts.size())) {
+    const auto& layout = layouts[idx];
+    const double escape_risk = use_2d ? rounded(cornerEscapeExcess(layout, macros, h_tracks, v_tracks), 1e6) : 0.0;
+    const double access_risk = access_spec ? rounded(cornerBufferAccessExcess(layout, macros, access_spec), 1e6) : 0.0;
+    escape_risks.push_back(escape_risk);
+    access_risks.push_back(access_risk);
+    max_access_risk = std::max(max_access_risk, access_risk);
+    scores.emplace_back(rounded(escape_risk + access_risk, 1e6), access_risk, escapeScore(layout, macros).rank());
+    const Point size{rounded(layout.width, 1e6), rounded(layout.height, 1e6)};
+    auto [entry, added] = shapes.try_emplace(size, idx);
+    if (!added && scores[idx] < scores[entry->second]) {
+      entry->second = idx;
+    }
+  }
+  Ids unique, frontier, chosen;
+  double min_height = INFINITY;
+  for (const auto& [size, idx] : shapes) {
+    unique.push_back(idx);
+    if (size.second < min_height - kEps) {
       frontier.push_back(idx);
+      min_height = size.second;
     }
   }
   if (frontier.empty()) {
     return {};
   }
   auto add = [&](int idx) {
-    if (std::find(chosen.begin(), chosen.end(), idx) == chosen.end()) {
+    if (chosen.size() < 16 && std::find(chosen.begin(), chosen.end(), idx) == chosen.end()) {
       chosen.push_back(idx);
     }
   };
   add(minimumBy(frontier, [&](int idx) { return shapeScore(layouts[idx]); }));
-  add(minimumBy(frontier, [&](int idx) {
-    auto score = shapeScore(layouts[idx]);
-    return Point{score.second, score.first};
-  }));
-  add(minimumBy(frontier, [&](int idx) { return Point{layouts[idx].width, layouts[idx].height}; }));
-  add(minimumBy(frontier, [&](int idx) { return Point{layouts[idx].height, layouts[idx].width}; }));
-  sortBy(frontier, [&](int idx) { return std::pair{escapeScore(layouts[idx], macros), shapeScore(layouts[idx])}; });
+  add(frontier.front());
+  add(frontier.back());
+  if (access_spec && max_access_risk > kEps) {
+    add(minimumBy(unique, [&](int idx) { return std::tuple{access_risks[idx], escape_risks[idx], shapeScore(layouts[idx])}; }));
+  }
+  auto rank = [&](int idx) { return std::pair{scores[idx], shapeScore(layouts[idx])}; };
+  sortBy(unique, rank);
+  for (size_t i = 0; i < std::min<size_t>(2, unique.size()); ++i) {
+    add(unique[i]);
+  }
+  sortBy(frontier, rank);
   for (int idx : frontier) {
     add(idx);
   }
   Layouts result;
   for (int idx : chosen) {
-    result.push_back(layouts[idx]);
+    result.push_back(std::move(layouts[idx]));
   }
   return result;
 }
+}  // namespace
 
-Layouts groupLayout(const HierarchyGroup& group, const Macros& macros, double width, double height, double spacing)
+Layouts groupLayout(const HierarchyGroup& group, const Macros& macros, double width, double height, double spacing, std::optional<double> h_tracks,
+                    std::optional<double> v_tracks, const BufferAccessContext* buffer_access, Point anchor_origin_um, std::optional<double> buffer_reach_um)
 {
+  const BufferAccessSpec access_spec{buffer_access, anchor_origin_um, buffer_reach_um.value_or(0.0)};
   std::array<Layouts, 3> choices;
+  Layouts access_choices;
+  bool any_access_alt = false;
   for (const auto& memory : group.memories) {
     Layouts blocks;
     for (int idx : memory) {
       blocks.push_back({macros[idx].w, macros[idx].h, {{idx, {0, 0}}}});
     }
     auto options = shelfLayouts(blocks, spacing);
-    choices[0].push_back(minimumBy(options, shapeScore));
+    const auto& compact = minimumBy(options, shapeScore);
+    choices[0].push_back(compact);
     choices[1].push_back(minimumBy(options, [](auto& layout) { return layout.height; }));
     choices[2].push_back(minimumBy(options, [](auto& layout) { return layout.width; }));
-  }
-  Layouts variants;
-  for (auto& blocks : choices) {
-    for (auto& layout : shelfLayouts(blocks, spacing)) {
-      if (layout.width <= width && layout.height <= height) {
-        variants.push_back(std::move(layout));
+    if (access_spec) {
+      const bool compact_fits = compact.width <= width + kEps && compact.height <= height + kEps;
+      if (!compact_fits || cornerBufferAccessExcess(compact, macros, access_spec) > kEps) {
+        const Layout* best_feasible = nullptr;
+        std::tuple<double, Point> best_rank{};
+        for (const auto& option : options) {
+          if (option.width > width + kEps || option.height > height + kEps) {
+            continue;
+          }
+          const auto rank = std::tuple{rounded(cornerBufferAccessExcess(option, macros, access_spec), 1e6), shapeScore(option)};
+          if (!best_feasible || rank < best_rank) {
+            best_feasible = &option;
+            best_rank = rank;
+          }
+        }
+        if (best_feasible) {
+          access_choices.push_back(*best_feasible);
+          any_access_alt = true;
+        } else {
+          access_choices.push_back(compact);
+        }
+      } else {
+        access_choices.push_back(compact);
       }
     }
   }
-  return shapeCandidates(variants, macros);
+  Layouts variants;
+  auto collect = [&](Layouts& blocks) {
+    for (auto& layout : shelfLayouts(blocks, spacing)) {
+      if (layout.width <= width + kEps && layout.height <= height + kEps) {
+        variants.push_back(std::move(layout));
+      }
+    }
+  };
+  for (auto& blocks : choices) {
+    collect(blocks);
+  }
+  if (any_access_alt) {
+    collect(access_choices);
+  }
+  return shapeCandidates(variants, macros, h_tracks, v_tracks, access_spec);
 }
 
 namespace {
@@ -625,11 +1241,12 @@ std::vector<Ids> assignments(const Groups& groups, const Macros& macros, const s
 {
   const int count = groups.size();
   Ids order = sequence(count);
-  double smallest = INFINITY, largest = 0, total = 0;
+  double smallest = INFINITY, largest = 0, total = 0, total_pins = 0;
   for (auto& group : groups) {
     smallest = std::min(smallest, group.area);
     largest = std::max(largest, group.area);
     total += group.area;
+    total_pins += group.pins;
   }
   auto spread = [&](const Ids& corners) {
     Box loads{};
@@ -640,32 +1257,6 @@ std::vector<Ids> assignments(const Groups& groups, const Macros& macros, const s
     return *high - *low;
   };
   std::vector<Ids> seeds;
-  if (count <= 10) {
-    double best = INFINITY;
-    Ids corners(count);
-    auto visit = [&](auto&& self, int pos, int mask) -> void {
-      if (pos == count) {
-        double imbalance = spread(corners);
-        if (imbalance < best) {
-          best = imbalance;
-          std::erase_if(seeds, [&](auto& seed) { return spread(seed) > best + smallest + kEps; });
-        }
-        if (count <= 4 || imbalance <= best + smallest + kEps) {
-          seeds.push_back(corners);
-        }
-        return;
-      }
-      for (int corner = 0; corner < 4; ++corner) {
-        if (!allow_empty_corners && count <= 4 && (mask & (1 << corner))) {
-          continue;
-        }
-        corners[pos] = corner;
-        self(self, pos + 1, mask | (1 << corner));
-      }
-    };
-    visit(visit, 0, 0);
-    return seeds;
-  }
   auto add = [&](const Ids& seed) {
     if (std::find(seeds.begin(), seeds.end(), seed) == seeds.end()) {
       seeds.push_back(seed);
@@ -675,15 +1266,93 @@ std::vector<Ids> assignments(const Groups& groups, const Macros& macros, const s
     auto [horizontal, vertical] = biases[idx];
     return rounded((corner % 2 ? horizontal : -horizontal) + (corner >= 2 ? vertical : -vertical), 1e4);
   };
+  const Ids corners{0, 1, 2, 3};
   Ids seed(count);
   Box loads{};
-  const Ids corners{0, 1, 2, 3};
-  sortBy(order, [&](int idx) { return std::pair{-groups[idx].area, groups[idx].module}; });
-  for (int idx : order) {
-    seed[idx] = minimumBy(corners, [&](int corner) { return Point{rounded(loads[corner] + groups[idx].area), -preference(idx, corner)}; });
-    loads[seed[idx]] += groups[idx].area;
+  auto addGreedy = [&](auto weight_of) {
+    loads.fill(0);
+    sortBy(order, [&](int idx) { return std::tuple{-weight_of(idx), -groups[idx].area, groups[idx].module}; });
+    for (int idx : order) {
+      seed[idx] = minimumBy(corners, [&](int corner) { return Point{rounded(loads[corner] + weight_of(idx)), -preference(idx, corner)}; });
+      loads[seed[idx]] += weight_of(idx);
+    }
+    add(seed);
+  };
+  auto addPinOffloads = [&](const std::vector<Ids>& bases, size_t max_seeds) {
+    if (count <= 4 || total_pins <= 0) {
+      return;
+    }
+    sortBy(order, [&](int idx) { return std::tuple{-groups[idx].pins, -groups[idx].area, idx}; });
+    for (const auto& base : bases) {
+      if (seeds.size() >= max_seeds) {
+        return;
+      }
+      Box pin_loads{};
+      for (int idx : order) {
+        pin_loads[base[idx]] += groups[idx].pins;
+      }
+      const int busiest = std::max_element(pin_loads.begin(), pin_loads.end()) - pin_loads.begin();
+      const double peak = pin_loads[busiest];
+      size_t added = 0;
+      for (int idx : order) {
+        if (base[idx] != busiest || groups[idx].pins <= 0) {
+          continue;
+        }
+        for (int corner : corners) {
+          if (corner != busiest && pin_loads[corner] + groups[idx].pins < peak - kEps) {
+            seed = base;
+            seed[idx] = corner;
+            const size_t before = seeds.size();
+            add(seed);
+            added += seeds.size() - before;
+            if (added >= 6 || seeds.size() >= max_seeds) {
+              break;
+            }
+          }
+        }
+        if (added >= 6 || seeds.size() >= max_seeds) {
+          break;
+        }
+      }
+    }
+  };
+  if (count <= 10) {
+    double best = INFINITY;
+    Ids assignment(count);
+    auto visit = [&](auto&& self, int pos, int mask) -> void {
+      if (pos == count) {
+        double imbalance = spread(assignment);
+        if (imbalance < best) {
+          best = imbalance;
+          std::erase_if(seeds, [&](auto& item) { return spread(item) > best + smallest + kEps; });
+        }
+        if (count <= 4 || imbalance <= best + smallest + kEps) {
+          seeds.push_back(assignment);
+        }
+        return;
+      }
+      for (int corner = 0; corner < 4; ++corner) {
+        if (!allow_empty_corners && count <= 4 && (mask & (1 << corner))) {
+          continue;
+        }
+        assignment[pos] = corner;
+        self(self, pos + 1, mask | (1 << corner));
+      }
+    };
+    visit(visit, 0, 0);
+    if (seeds.size() < 64) {
+      const auto bases = seeds;
+      if (count > 4 && total_pins > 0) {
+        addGreedy([&](int idx) { return groups[idx].pins; });
+      }
+      addPinOffloads(bases, 64);
+    }
+    return seeds;
   }
-  add(seed);
+  addGreedy([&](int idx) { return groups[idx].area; });
+  if (total_pins > 0) {
+    addGreedy([&](int idx) { return groups[idx].pins; });
+  }
   sortBy(order, [&](int idx) { return std::pair{groups[idx].center.first, idx}; });
   for (int side : {0, 1}) {
     Ids half(order.begin() + (side ? count / 2 : 0), order.begin() + (side ? count : count / 2));
@@ -729,9 +1398,9 @@ std::vector<Ids> assignments(const Groups& groups, const Macros& macros, const s
     add(seed);
   }
   const auto bases = seeds;
-  for (auto& base : bases) {
-    double limit = spread(base) + smallest + kEps;
-    for (int idx = 0; idx < count; ++idx) {
+  for (const auto& base : bases) {
+    const double limit = spread(base) + smallest + kEps;
+    for (int idx = 0; idx < count && seeds.size() < 48; ++idx) {
       for (int corner : corners) {
         seed = base;
         seed[idx] = corner;
@@ -739,26 +1408,150 @@ std::vector<Ids> assignments(const Groups& groups, const Macros& macros, const s
           add(seed);
         }
         if (seeds.size() >= 48) {
-          return seeds;
+          break;
         }
       }
     }
   }
+  addPinOffloads(bases, 64);
   return seeds;
 }
 
-Layouts cornerOptions(Ids ids, const Groups& groups, const Macros& macros, const std::vector<Layouts>& options, double width, double height, double spacing)
+double span(const Layout& layout, bool vertical)
+{
+  return vertical ? layout.height : layout.width;
+}
+
+void appendBlock(Layout& layout, const Layout& block, bool vertical, double gap)
+{
+  const double offset = layout.positions.empty() ? 0 : span(layout, vertical) + gap;
+  const double x = vertical ? 0 : offset, y = vertical ? offset : 0;
+  for (const auto& [idx, xy] : block.positions) {
+    layout.positions.emplace(idx, Point{x + xy.first, y + xy.second});
+  }
+  layout.width = std::max(layout.width, x + block.width);
+  layout.height = std::max(layout.height, y + block.height);
+}
+
+using GroupShapes = std::vector<const Layout*>;
+
+enum class PackPreference
+{
+  kGeometry,
+  kAlignedEscape,
+  kBufferAccess
+};
+
+GroupShapes fitBlocks(const Ids& ids, const std::vector<Layouts>& options, const std::vector<std::vector<double>>& option_risks,
+                      const std::vector<std::vector<double>>& option_access_risks, const Macros& macros, bool vertical, double limit, PackPreference preference,
+                      bool use_2d_escape)
+{
+  GroupShapes blocks;
+  blocks.reserve(ids.size());
+  for (int idx : ids) {
+    const Layout* best = nullptr;
+    std::array<double, 5> best_score{};
+    for (size_t pos = 0; pos < options[idx].size(); ++pos) {
+      const auto& block = options[idx][pos];
+      if (span(block, vertical) > limit + kEps) {
+        continue;
+      }
+      // Penalize blocks whose cross-axis span exceeds their primary strip axis.
+      const double cross_axis_penalty = span(block, !vertical) > span(block, vertical) + kEps ? 1.0 : 0.0;
+      std::array<double, 5> score{};
+      switch (preference) {
+        case PackPreference::kGeometry:
+          score = {0.0, 0.0, span(block, !vertical), span(block, vertical), 0.0};
+          break;
+        case PackPreference::kAlignedEscape:
+          if (use_2d_escape) {
+            score = {cross_axis_penalty, rounded(option_risks[idx][pos], 1e6), span(block, !vertical), span(block, vertical), 0.0};
+          } else {
+            const auto s = escapeScore(block, macros).rank();
+            score = {0.0, s[0], s[1], s[2], 0.0};
+          }
+          break;
+        case PackPreference::kBufferAccess:
+          score = {rounded(option_access_risks[idx][pos], 1e6), cross_axis_penalty, rounded(option_risks[idx][pos], 1e6), span(block, !vertical),
+                   span(block, vertical)};
+          break;
+      }
+      if (!best || score < best_score) {
+        best = &block;
+        best_score = score;
+      }
+    }
+    if (!best) {
+      return {};
+    }
+    blocks.push_back(best);
+  }
+  return blocks;
+}
+
+Layouts packStrips(const GroupShapes& blocks, bool vertical, double limit, double gap, const Macros& macros)
+{
+  Layouts strips;
+  for (const auto* block : blocks) {
+    if (span(*block, vertical) > limit + kEps) {
+      return {};
+    }
+    auto strip
+        = std::find_if(strips.begin(), strips.end(), [&](const Layout& item) { return span(item, vertical) + gap + span(*block, vertical) <= limit + kEps; });
+    auto& target = strip == strips.end() ? strips.emplace_back() : *strip;
+    appendBlock(target, *block, vertical, gap);
+  }
+  Layouts variants;
+  auto stack = [&](const Ids& order) {
+    auto& layout = variants.emplace_back();
+    for (int idx : order) {
+      appendBlock(layout, strips[idx], !vertical, gap);
+    }
+  };
+  auto order = sequence(strips.size());
+  if (vertical || strips.size() < 2) {
+    stack(order);
+    return variants;
+  }
+  std::vector<double> density(strips.size());
+  for (int idx : order) {
+    double pins = 0, area = 0;
+    for (const auto& [mid, xy] : strips[idx].positions) {
+      pins += std::max(0, macros[mid].pin_count);
+      area += macros[mid].area();
+    }
+    density[idx] = pins / std::max(kEps, area);
+  }
+  sortBy(order, [&](int idx) { return Point{density[idx], -strips[idx].width}; });
+  auto pyramid = order;
+  sortBy(pyramid, [&](int idx) { return -strips[idx].width; });
+  stack(order);
+  if (pyramid != order) {
+    stack(pyramid);
+  }
+  return variants;
+}
+
+Layouts cornerOptions(Ids ids, const Groups& groups, const Macros& macros, const std::vector<Layouts>& options,
+                      const std::vector<std::vector<double>>& option_risks, const std::vector<std::vector<double>>& option_access_risks, double width,
+                      double height, double spacing, std::optional<double> h_tracks, std::optional<double> v_tracks, const BufferAccessSpec& access_spec)
 {
   if (ids.empty()) {
     return {Layout{}};
   }
   sortBy(ids, [&](int idx) { return -groups[idx].area; });
+  const bool use_2d = h_tracks.has_value() || v_tracks.has_value();
   Layouts variants;
+  auto accept = [&](Layout&& layout) {
+    if (!layout.positions.empty() && layout.width <= width + kEps && layout.height <= height + kEps) {
+      variants.push_back(std::move(layout));
+    }
+  };
   if (ids.size() <= 4) {
     Layouts blocks;
     auto visit = [&](auto&& self) -> void {
       if (blocks.size() < ids.size()) {
-        for (auto& block : options[ids[blocks.size()]]) {
+        for (const auto& block : options[ids[blocks.size()]]) {
           blocks.push_back(block);
           self(self);
           blocks.pop_back();
@@ -766,80 +1559,95 @@ Layouts cornerOptions(Ids ids, const Groups& groups, const Macros& macros, const
         return;
       }
       for (auto& layout : shelfLayouts(blocks, spacing)) {
-        if (layout.width <= width && layout.height <= height) {
-          bool left = false, bottom = false;
-          for (int mid : groups[ids.front()].indices) {
-            auto xy = layout.positions.at(mid);
-            left |= xy.first < kEps;
-            bottom |= xy.second < kEps;
-          }
-          if (left && bottom) {
-            variants.push_back(std::move(layout));
-          }
+        bool left = false, bottom = false;
+        for (int mid : groups[ids.front()].indices) {
+          auto xy = layout.positions.at(mid);
+          left |= xy.first < kEps;
+          bottom |= xy.second < kEps;
+        }
+        if (left && bottom) {
+          accept(std::move(layout));
         }
       }
     };
     visit(visit);
   } else {
-    for (double ratio : {0.45, 0.65, 1.}) {
-      Layouts columns;
-      for (int idx : ids) {
-        auto& block = minimumBy(options[idx], [](auto& layout) { return Point{rounded(layout.height), rounded(layout.width)}; });
-        auto col = std::find_if(columns.begin(), columns.end(), [&](auto& column) { return column.height + spacing + block.height <= height * ratio + kEps; });
-        if (col == columns.end()) {
-          columns.push_back(block);
-          continue;
+    for (bool vertical : {false, true}) {
+      const double axis_limit = vertical ? height : width;
+      for (double ratio : {0.35, 0.50, 0.70, 1.0}) {
+        const double limit = axis_limit * ratio;
+        const auto geom = fitBlocks(ids, options, option_risks, option_access_risks, macros, vertical, limit, PackPreference::kGeometry, use_2d);
+        const auto open = fitBlocks(ids, options, option_risks, option_access_risks, macros, vertical, limit, PackPreference::kAlignedEscape, use_2d);
+        auto pack = [&](const GroupShapes& blocks) {
+          for (auto& layout : packStrips(blocks, vertical, limit, spacing, macros)) {
+            accept(std::move(layout));
+          }
+        };
+        pack(geom);
+        if (open != geom) {
+          pack(open);
         }
-        for (auto [mid, xy] : block.positions) {
-          col->positions[mid] = {xy.first, xy.second + col->height + spacing};
+        if (access_spec) {
+          const auto accessible = fitBlocks(ids, options, option_risks, option_access_risks, macros, vertical, limit, PackPreference::kBufferAccess, use_2d);
+          if (accessible != geom && accessible != open) {
+            pack(accessible);
+          }
         }
-        col->height += spacing + block.height;
-        col->width = std::max(col->width, block.width);
-      }
-      Layout layout;
-      for (auto& col : columns) {
-        for (auto [mid, xy] : col.positions) {
-          layout.positions[mid] = {layout.width + xy.first, xy.second};
-        }
-        layout.width += col.width + spacing;
-        layout.height = std::max(layout.height, col.height);
-      }
-      layout.width -= spacing;
-      if (layout.width <= width + kEps && layout.height <= height + kEps) {
-        variants.push_back(std::move(layout));
       }
     }
   }
-  return shapeCandidates(variants, macros);
+  return shapeCandidates(variants, macros, h_tracks, v_tracks, access_spec);
 }
+
+struct CornerOption
+{
+  Layout layout;
+  double escape_excess;
+};
 
 struct Solution
 {
-  double distance, shape;
+  bool has_capacity = true;
+  double objective, relation, region, shape;
   Ids assignment;
   std::array<const Layout*, 4> layouts;
   std::array<Box, 4> boxes;
 };
 
 bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Ids>& seeds, const std::vector<Point>& biases, const DrcAwareOptions& opts,
-                double center_gap, Macros& result, Ids& assignment)
+                double center_gap, bool check_buffer_access, Macros& result, Ids& assignment)
 {
   auto [xl, yl, xh, yh] = opts.core_um;
   const double spacing = opts.spacing_um, width = xh - xl, height = yh - yl;
   const auto keepouts = obstacleKeepouts(opts);
+  const bool use_2d = opts.h_tracks_per_um.has_value() || opts.v_tracks_per_um.has_value();
+  const BufferAccessSpec access_spec = check_buffer_access && opts.buffer_access && opts.buffer_reach_um && *opts.buffer_reach_um > kEps
+                                           ? BufferAccessSpec{opts.buffer_access, {xl, yl}, *opts.buffer_reach_um}
+                                           : BufferAccessSpec{};
   std::vector<Layouts> options;
+  std::vector<std::vector<double>> option_risks, option_access_risks;
   std::vector<double> weights;
-  for (auto& group : groups) {
-    options.push_back(groupLayout(group, macros, width, height, spacing));
+  for (const auto& group : groups) {
+    options.push_back(groupLayout(group, macros, width, height, spacing, opts.h_tracks_per_um, opts.v_tracks_per_um, access_spec.context,
+                                  access_spec.anchor_origin_um, access_spec ? std::optional{access_spec.reach_um} : std::nullopt));
     if (options.back().empty()) {
       return false;
     }
+    auto& risks = option_risks.emplace_back();
+    auto& access_risks = option_access_risks.emplace_back();
+    risks.reserve(options.back().size());
+    access_risks.reserve(options.back().size());
+    for (const auto& block : options.back()) {
+      risks.push_back(use_2d ? cornerEscapeExcess(block, macros, opts.h_tracks_per_um, opts.v_tracks_per_um) : 0.0);
+      access_risks.push_back(access_spec ? cornerBufferAccessExcess(block, macros, access_spec) : 0.0);
+    }
     weights.push_back(std::sqrt(group.area));
   }
-  double total = std::accumulate(weights.begin(), weights.end(), 0.), tol = *std::min_element(weights.begin(), weights.end()) / total + 1e-9;
-  std::map<Ids, Layouts> cache;
-  std::map<Point, Solution> solutions;
-  double best_region = INFINITY;
+  const double total = std::accumulate(weights.begin(), weights.end(), 0.);
+  const double diag = std::max(kEps, std::hypot(width, height));
+  std::map<Ids, std::vector<CornerOption>> cache;
+  bool has_best = false;
+  Solution best{};
   const auto indices = sequence(groups.size());
   std::vector<std::array<int, 3>> relations;
   for (int first : indices) {
@@ -856,8 +1664,8 @@ bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Id
     }
   }
   std::vector<std::array<double, 2>> centers(groups.size());
-  // Per-depth anchor scratch space.
   std::array<std::vector<Box>, 4> anchors;
+  Macros trial = macros;
   for (const auto& seed : seeds) {
     std::array<Ids, 4> subsets;
     double region = 0;
@@ -868,20 +1676,25 @@ bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Id
       region += weights[idx] * (std::max(0., corner % 2 ? -horizontal : horizontal) + std::max(0., corner >= 2 ? -vertical : vertical));
     }
     region /= total;
-    if (region > best_region + tol) {
+    const double seed_cost = 0.35 * region;
+    if (has_best && best.has_capacity && seed_cost >= best.objective + kEps) {
       continue;
     }
-    std::array<const Layouts*, 4> choices{};
+    std::array<const std::vector<CornerOption>*, 4> choices{};
     std::array<const Layout*, 4> layouts{};
     std::array<Box, 4> boxes;
     for (int corner = 0; corner < 4; ++corner) {
       auto [entry, added] = cache.try_emplace(subsets[corner]);
       if (added) {
-        entry->second = cornerOptions(subsets[corner], groups, macros, options, width, height, spacing);
+        for (auto& layout : cornerOptions(subsets[corner], groups, macros, options, option_risks, option_access_risks, width, height, spacing,
+                                          opts.h_tracks_per_um, opts.v_tracks_per_um, access_spec)) {
+          const double excess = cornerEscapeExcess(layout, macros, opts.h_tracks_per_um, opts.v_tracks_per_um);
+          entry->second.push_back({std::move(layout), excess});
+        }
       }
       choices[corner] = &entry->second;
     }
-    auto visit = [&](auto&& self, int corner, double shape) -> void {
+    auto visit = [&](auto&& self, int corner, double shape, double escape_excess) -> void {
       if (corner == 4) {
         double relation = 0, distance = 0;
         for (auto [first, second, axis] : relations) {
@@ -892,16 +1705,32 @@ bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Id
         for (int idx : indices) {
           distance += weights[idx] * std::hypot(centers[idx][0] - groups[idx].center.first, centers[idx][1] - groups[idx].center.second);
         }
-        best_region = std::min(best_region, region);
-        const Point penalties{region, relation / total};
-        distance /= total;
-        const auto found = solutions.find(penalties);
-        if (found == solutions.end() || std::tie(distance, shape) < std::tie(found->second.distance, found->second.shape)) {
-          solutions.insert_or_assign(penalties, Solution{distance, shape, seed, layouts, boxes});
+        const double norm_dist = (distance / total) / diag;
+        const double norm_rel = relation / total;
+        const double base_objective = norm_dist + seed_cost + 0.15 * norm_rel + escape_excess;
+        if (has_best && best.has_capacity && base_objective > best.objective + kEps) {
+          return;
+        }
+        bool has_capacity = true;
+        double access_excess = 0.0;
+        if (access_spec) {
+          const auto access = evaluateBufferAccess(trial, *access_spec.context, access_spec.reach_um, true);
+          has_capacity = access.has_capacity;
+          access_excess = access.excess;
+        }
+        const double objective = base_objective + access_excess;
+        const auto rank = std::tuple{!has_capacity, objective, norm_rel, region, shape};
+        const auto best_rank = std::tuple{!best.has_capacity, best.objective, best.relation, best.region, best.shape};
+        if (!has_best || rank < best_rank) {
+          has_best = true;
+          best = Solution{has_capacity, objective, norm_rel, region, shape, seed, layouts, boxes};
         }
         return;
       }
-      for (const auto& layout : *choices[corner]) {
+      for (const auto& [layout, excess] : *choices[corner]) {
+        if (has_best && best.has_capacity && seed_cost + escape_excess + excess >= best.objective + kEps) {
+          continue;
+        }
         double left = corner % 2 ? xh - layout.width : xl, bottom = corner >= 2 ? yh - layout.height : yl;
         const Box base{left, bottom, left + layout.width, bottom + layout.height};
         auto& candidates = anchors[corner];
@@ -917,8 +1746,8 @@ bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Id
         if (!subsets[corner].empty()) {
           for (const auto& k : keepouts) {
             if (boxesOverlap(base, k)) {
-              add(corner % 2 ? snapDn(k[0] - layout.width) : snapUp(k[2]), bottom);
-              add(left, corner >= 2 ? snapDn(k[1] - layout.height) : snapUp(k[3]));
+              add(corner % 2 ? k[0] - layout.width : k[2], bottom);
+              add(left, corner >= 2 ? k[1] - layout.height : k[3]);
             }
           }
         }
@@ -946,29 +1775,29 @@ bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Id
             for (int mid : groups[idx].indices) {
               auto [offset_x, offset_y] = layout.positions.at(mid);
               const auto& item = macros[mid];
-              sum_x += ((corner % 2 ? box[2] - offset_x - item.w : box[0] + offset_x) + item.w / 2) * item.area();
-              sum_y += ((corner >= 2 ? box[3] - offset_y - item.h : box[1] + offset_y) + item.h / 2) * item.area();
+              const double mx = corner % 2 ? box[2] - offset_x - item.w : box[0] + offset_x;
+              const double my = corner >= 2 ? box[3] - offset_y - item.h : box[1] + offset_y;
+              sum_x += (mx + item.w / 2) * item.area();
+              sum_y += (my + item.h / 2) * item.area();
+              if (access_spec) {
+                trial[mid].x = mx;
+                trial[mid].y = my;
+                trial[mid].orient = orientMacroInward(trial[mid], opts.core_um, corner >= 2, corner % 2 == 1);
+              }
             }
             centers[idx] = {sum_x / groups[idx].area, sum_y / groups[idx].area};
           }
           boxes[corner] = box;
           layouts[corner] = &layout;
-          self(self, corner + 1, shape + shapeScore(layout).first);
+          self(self, corner + 1, shape + shapeScore(layout).first, escape_excess + excess);
         }
       }
     };
-    visit(visit, 0, 0);
+    visit(visit, 0, 0, 0);
   }
-  if (solutions.empty()) {
+  if (!has_best) {
     return false;
   }
-  std::erase_if(solutions, [&](auto& entry) { return entry.first.first > best_region + tol; });
-  double best_relation = minimumBy(solutions, [](auto& entry) { return entry.first.second; }).first.second;
-  std::erase_if(solutions, [&](auto& entry) { return entry.first.second > best_relation + tol; });
-  const auto& best = minimumBy(solutions, [](const auto& entry) {
-                       const auto& [penalty, solution] = entry;
-                       return std::tie(solution.distance, penalty.second, penalty.first, solution.shape);
-                     }).second;
   assignment = best.assignment;
   result = macros;
   for (int idx : indices) {
@@ -977,8 +1806,8 @@ bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Id
       auto& item = result[mid];
       auto xy = best.layouts[corner]->positions.at(mid);
       const auto& box = best.boxes[corner];
-      item.x = corner % 2 ? snapDn(box[2] - xy.first - item.w) : snap(box[0] + xy.first);
-      item.y = corner >= 2 ? snapDn(box[3] - xy.second - item.h) : snap(box[1] + xy.second);
+      item.x = corner % 2 ? box[2] - xy.first - item.w : box[0] + xy.first;
+      item.y = corner >= 2 ? box[3] - xy.second - item.h : box[1] + xy.second;
       item.orient = orientMacroInward(item, opts.core_um, corner >= 2, corner % 2 == 1);
       item.group_hint = groups[idx].module;
     }
@@ -990,9 +1819,7 @@ bool solveFrame(const Macros& macros, const Groups& groups, const std::vector<Id
 
 DrcAwareResult placeDrcAwareCornerGroups(const Macros& macros, const DrcAwareOptions& opts)
 {
-  if (macros.empty()) {
-    throw std::invalid_argument("No macros");
-  }
+  validatePlacementInputs(macros, opts);
   auto groups = buildMacroGroups(macros, opts.connectivity);
   const auto [xl, yl, xh, yh] = opts.core_um;
   sortBy(groups, [&](const auto& group) {
@@ -1012,21 +1839,37 @@ DrcAwareResult placeDrcAwareCornerGroups(const Macros& macros, const DrcAwareOpt
   const double core_gap = std::max(pin_gap, 0.10 * std::min(xh - xl, yh - yl));
   std::array center_gaps{core_gap, pin_gap, opts.spacing_um};
   const auto end = std::unique(center_gaps.begin(), center_gaps.end());
-  bool solved = false;
+  const auto priors = extractPlacementPriors(macros, groups, opts.core_um);
   for (auto gap = center_gaps.begin(); gap != end; ++gap) {
-    if (solveFrame(macros, groups, seeds, biases, opts, *gap, placed, assignment)) {
-      solved = true;
-      break;
+    try {
+      if (!solveFrame(macros, groups, seeds, biases, opts, *gap, false, placed, assignment)) {
+        continue;
+      }
+      if (opts.buffer_access && opts.buffer_reach_um && *opts.buffer_reach_um > kEps) {
+        const auto access = evaluateBufferAccess(placed, *opts.buffer_access, *opts.buffer_reach_um, true);
+        if (!access.has_capacity || access.excess > kEps) {
+          Macros access_placed;
+          Ids access_assignment;
+          if (solveFrame(macros, groups, seeds, biases, opts, *gap, true, access_placed, access_assignment)) {
+            const auto candidate_access = evaluateBufferAccess(access_placed, *opts.buffer_access, *opts.buffer_reach_um, true);
+            const auto pass1_rank = std::tuple{!access.has_capacity, access.excess};
+            const auto pass2_rank = std::tuple{!candidate_access.has_capacity, candidate_access.excess};
+            if (pass2_rank < pass1_rank) {
+              placed = std::move(access_placed);
+              assignment = std::move(access_assignment);
+            }
+          }
+        }
+      }
+      optimizeCornerGroupSlots(placed, groups, assignment, opts, priors);
+      optimizeIntraGroupSlots(placed, groups, opts, priors);
+      finishPlacement(result, opts);
+      return result;
+    } catch (const InfeasiblePlacement&) {
+      continue;
     }
   }
-  if (!solved) {
-    throw InfeasiblePlacement("No feasible corner placement");
-  }
-  auto priors = extractPlacementPriors(macros, groups, opts.core_um);
-  optimizeCornerGroupSlots(placed, groups, assignment, opts, priors);
-  optimizeIntraGroupSlots(placed, groups, opts.connectivity, priors);
-  finishPlacement(result, opts);
-  return result;
+  throw InfeasiblePlacement("No feasible corner placement");
 }
 
 DrcAwareResult placeShelf(const Macros& macros, const DrcAwareOptions& opts)
@@ -1052,7 +1895,7 @@ DrcAwareResult placeShelf(const Macros& macros, const DrcAwareOptions& opts)
           std::set<double> levels{yl};
           for (const auto& r : blocked) {
             if (r[3] > yl) {
-              levels.insert(aligned ? snapRowUp(r[3], yl, opts.row_height_um) : snapUp(r[3]));
+              levels.insert(aligned ? snapRowUp(r[3], yl, opts.row_height_um) : r[3]);
             }
           }
           for (double y : levels) {
@@ -1061,7 +1904,7 @@ DrcAwareResult placeShelf(const Macros& macros, const DrcAwareOptions& opts)
             }
             for (auto [ax, bx] : freeSpans(blocked, 0, xl, xh, y, y + item.h)) {
               if (bx - ax >= item.w - kEps) {
-                item.x = snapSiteNear(ax, xl, ax, bx - item.w, opts.site_width_um);
+                item.x = snapRowNear(ax, xl, ax, bx - item.w, opts.site_width_um);
                 item.y = y;
                 item.orient = orientMacroInward(item, opts.core_um);
                 const double gap = opts.spacing_um;
@@ -1116,8 +1959,8 @@ DrcAwareResult placeShelf(const Macros& macros, const DrcAwareOptions& opts)
     for (int idx : group.indices) {
       auto& item = placed[idx];
       auto [horizontal, vertical] = shelf.positions.at(idx);
-      item.x = snap(xl + horizontal);
-      item.y = snap(yl + vertical);
+      item.x = xl + horizontal;
+      item.y = yl + vertical;
       item.group_hint = group.module;
       item.orient = orientMacroInward(item, opts.core_um);
     }

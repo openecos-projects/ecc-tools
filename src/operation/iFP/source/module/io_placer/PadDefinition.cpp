@@ -80,8 +80,8 @@ std::string getPowerPrefix(const std::string& pin_name)
   return prefix;
 }
 
-// Canonical package order: VDD, VSS, VSSIO, VDDIO.  Unknown roles keep their
-// relative definition order after the known ones.
+// Canonical package order: VDD, VSS, VSSIO/VSSD, VDDIO/VDDD.  Unknown roles
+// keep their relative definition order after the known ones.
 int32_t powerRoleOrder(const std::string& role)
 {
   if (role == "vdd") {
@@ -90,13 +90,51 @@ int32_t powerRoleOrder(const std::string& role)
   if (role == "vss") {
     return 1;
   }
-  if (role == "vssio") {
+  if (role == "vssio" || role == "vssd") {
     return 2;
   }
-  if (role == "vddio") {
+  if (role == "vddio" || role == "vddd") {
     return 3;
   }
   return 4;
+}
+
+struct Axis2D
+{
+  int32_t dx = 0;
+  int32_t dy = 0;
+  bool operator==(const Axis2D&) const = default;
+};
+
+struct LocalAxes
+{
+  Axis2D x;
+  Axis2D y;
+};
+
+// Local +X and +Y unit vectors in die coordinates (matching IdbOrientTransform).
+LocalAxes orientAxes(PlacementOrientation orient)
+{
+  switch (orient) {
+    case PlacementOrientation::kN:
+      return {{1, 0}, {0, 1}};
+    case PlacementOrientation::kS:
+      return {{-1, 0}, {0, -1}};
+    case PlacementOrientation::kW:
+      return {{0, 1}, {-1, 0}};
+    case PlacementOrientation::kE:
+      return {{0, -1}, {1, 0}};
+    case PlacementOrientation::kFN:
+      return {{-1, 0}, {0, 1}};
+    case PlacementOrientation::kFS:
+      return {{1, 0}, {0, -1}};
+    case PlacementOrientation::kFW:
+      return {{0, 1}, {1, 0}};
+    case PlacementOrientation::kFE:
+      return {{0, -1}, {-1, 0}};
+    default:
+      return {{0, 0}, {0, 0}};
+  }
 }
 
 struct EmbeddedPort
@@ -348,6 +386,24 @@ void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
     definition.filler_masters.push_back(filler);
   }
 
+  if (root.contains("forbidden_adjacencies")) {
+    const auto& rules = root["forbidden_adjacencies"];
+    if (!rules.is_array()) {
+      FPLOG.error(Loc::current(), "IO Cell definition 'forbidden_adjacencies' must be an array.");
+    }
+    for (const nlohmann::json& rule_json : rules) {
+      if (!rule_json.is_object()) {
+        FPLOG.error(Loc::current(), "Invalid forbidden adjacency entry in IO Cell definition file.");
+      }
+      const std::string left = rule_json.value("left", "");
+      const std::string right = rule_json.value("right", "");
+      if (left.empty() || right.empty()) {
+        FPLOG.error(Loc::current(), "IO Cell forbidden adjacency must specify non-empty 'left' and 'right' masters.");
+      }
+      definition.forbidden_adjacencies.emplace(left, right);
+    }
+  }
+
   std::sort(definition.signal_master_names.begin(), definition.signal_master_names.end());
   definition.signal_master_names.erase(std::unique(definition.signal_master_names.begin(), definition.signal_master_names.end()),
                                        definition.signal_master_names.end());
@@ -411,6 +467,79 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
   }
   for (const auto& ring : definition.ring_members) {
     assign(ring.master_name);
+  }
+  for (const auto& [left, right] : definition.forbidden_adjacencies) {
+    lookup(left);
+    lookup(right);
+  }
+}
+
+void IOCellPlacer::verifyAdjacencies() const
+{
+  if (_definition.forbidden_adjacencies.empty()) {
+    return;
+  }
+  const auto& db = FPDM.getDatabase();
+  const int32_t micron_dbu = db.get_micron_dbu();
+  std::vector<const Instance*> placed;
+  for (const auto& instance : db.get_instance_list()) {
+    if (!instance.is_delete_instance() && instance.get_placed() && isIOMaster(instance.get_master_name())
+        && instance.get_master_name() != _definition.corner_master_name) {
+      placed.push_back(&instance);
+    }
+  }
+
+  auto check_seam = [&](const Instance* first, const Instance* second, Axis2D dir, const char* axis_name, int32_t seam_dbu) {
+    const LocalAxes a = orientAxes(first->get_orient());
+    const LocalAxes b = orientAxes(second->get_orient());
+    if (a.y != b.y || a.x != b.x) {
+      return;
+    }
+    const Instance* left = nullptr;
+    const Instance* right = nullptr;
+    if (a.x == dir) {
+      left = first;
+      right = second;
+    } else if (a.x == Axis2D{-dir.dx, -dir.dy}) {
+      left = second;
+      right = first;
+    } else {
+      return;
+    }
+    if (_definition.forbidden_adjacencies.contains({left->get_master_name(), right->get_master_name()})) {
+      const double seam_um = micron_dbu > 0 ? static_cast<double>(seam_dbu) / micron_dbu : static_cast<double>(seam_dbu);
+      FPLOG.error(Loc::current(), "Forbidden IO cell adjacency '", left->get_name(), "' (", left->get_master_name(), ", ",
+                  GetPlacementOrientationName()(left->get_orient()), ") -> '", right->get_name(), "' (", right->get_master_name(), ", ",
+                  GetPlacementOrientationName()(right->get_orient()), ") at ", axis_name, " = ", seam_um, " um.");
+    }
+  };
+
+  std::ranges::sort(placed, {}, [](const Instance* cell) { return cell->get_bounding_rect().get_ll_x(); });
+  for (size_t i = 0; i < placed.size(); ++i) {
+    const auto& a = placed[i]->get_bounding_rect();
+    for (size_t j = i + 1; j < placed.size(); ++j) {
+      const auto& b = placed[j]->get_bounding_rect();
+      if (b.get_ll_x() > a.get_ur_x()) {
+        break;
+      }
+      if (b.get_ll_x() == a.get_ur_x() && std::min(a.get_ur_y(), b.get_ur_y()) > std::max(a.get_ll_y(), b.get_ll_y())) {
+        check_seam(placed[i], placed[j], {1, 0}, "x", a.get_ur_x());
+      }
+    }
+  }
+
+  std::ranges::sort(placed, {}, [](const Instance* cell) { return cell->get_bounding_rect().get_ll_y(); });
+  for (size_t i = 0; i < placed.size(); ++i) {
+    const auto& a = placed[i]->get_bounding_rect();
+    for (size_t j = i + 1; j < placed.size(); ++j) {
+      const auto& b = placed[j]->get_bounding_rect();
+      if (b.get_ll_y() > a.get_ur_y()) {
+        break;
+      }
+      if (b.get_ll_y() == a.get_ur_y() && std::min(a.get_ur_x(), b.get_ur_x()) > std::max(a.get_ll_x(), b.get_ll_x())) {
+        check_seam(placed[i], placed[j], {0, 1}, "y", a.get_ur_y());
+      }
+    }
   }
 }
 

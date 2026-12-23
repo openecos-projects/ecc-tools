@@ -16,20 +16,21 @@
 // ***************************************************************************************
 #pragma once
 
-#include <algorithm>
-
 #include <idm.h>
-#include <report_manager.h>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
-#include <pybind11/numpy.h>
+#include <report_manager.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
+#include <string>
+#include <vector>
 
-#include "py_path_utils.h"
 #include "IdbEnum.h"
 #include "IdbInstance.h"
+#include "py_path_utils.h"
 
 namespace python_interface {
 bool setNet(const std::string& net_name, const std::string& type)
@@ -84,6 +85,12 @@ bool idbCreateInstance(const std::string& inst_name, const std::string& cell_mas
 
   IdbInstance* inst = dmInst->createInstance(inst_name, cell_master, coord_x, coord_y, orient_enum, type_enum, status_enum);
   return inst;
+}
+
+bool idbReplaceInstanceMaster(const std::string& inst_name, const std::string& new_master, bool preserve_pins = true)
+{
+  auto* design = dmInst->get_idb_design();
+  return design != nullptr && design->replaceInstanceMaster(inst_name, new_master, preserve_pins);
 }
 
 bool idbCreateNet(const std::string& net_name, const std::string& conn_type)
@@ -160,18 +167,14 @@ idm::DataManager* getDMInst()
   return dmInst;
 }
 
-template <typename T>
-bool write_placement_back(       idm::DataManager*   db,                                         
-                                 pybind11::array_t<T, pybind11::array::c_style | pybind11::array::forcecast> const& x,
-                                 pybind11::array_t<T, pybind11::array::c_style | pybind11::array::forcecast> const& y)
-{
-  // assume all the movable nodes are in front of fixed nodes
-  // this is ensured by sortNodeByPlaceStatus()
-  auto len = std::min(x.size(), y.size());
-  db->write_placement_back(x.data(), y.data(), static_cast<int>(len));
+// A double represents every int32 DBU exactly, including coordinates beyond float32 precision.
+using PlacementArray = pybind11::array_t<double, pybind11::array::c_style | pybind11::array::forcecast>;
 
+bool write_placement_back(idm::DataManager* db, const PlacementArray& x, const PlacementArray& y)
+{
+  // sortNodeByPlaceStatus() puts movable nodes first.
+  db->write_placement_back(x.data(), y.data(), std::min(x.size(), y.size()));
   return true;
 }
-
 
 }  // namespace python_interface

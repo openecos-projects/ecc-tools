@@ -65,6 +65,32 @@ struct CutData
   bool operator==(const CutData& other) const = default;
 };
 
+// R-tree packed on first use, because one check rarely needs every index. Not thread-safe: a cluster runs on one thread.
+template <typename Tree>
+class LazyRTree
+{
+ public:
+  using value_type = typename Tree::value_type;
+
+  LazyRTree() = default;
+  explicit LazyRTree(std::vector<value_type> values) : _values(std::move(values)) {}
+
+  bool empty() const { return _values.empty(); }
+  auto begin() const { return _values.begin(); }
+  auto end() const { return _values.end(); }
+  const Tree* operator->() const
+  {
+    if (!_tree) {
+      _tree.emplace(_values);
+    }
+    return &*_tree;
+  }
+
+ private:
+  std::vector<value_type> _values;
+  mutable std::optional<Tree> _tree;
+};
+
 struct CutDataIndexable
 {
   using result_type = GTLRectInt const&;
@@ -103,6 +129,7 @@ struct PolygonData
   GTLHolePolyInt hole_poly;
   bool isEnv = false;
   int32_t max_rect_width = 0;
+  int32_t min_span = 0;  // shortest horizontal or vertical run, 0 when not measured
 
   void updateMaxRectWidth(const GTLRectInt& rect)
   {
@@ -127,13 +154,11 @@ struct RVRoutingNet
   int32_t boundary_begin = 0;
   int32_t boundary_count = 0;
 
-  void deferPolyset(const GTLRectInt& rect) { _polyset_rect = rect; }
   void deferPolyset(std::vector<GTLRectInt> rects) { _deferred_rects = std::move(rects); }
 
   void setPolyset(const GTLPolySetInt& polyset)
   {
     _polyset = polyset;
-    _polyset_rect.reset();
     _deferred_rects.clear();
   }
 
@@ -147,10 +172,6 @@ struct RVRoutingNet
   const GTLPolySetInt& getPolyset() const
   {
     // Layer data belongs to one cluster, which evaluates its rules sequentially.
-    if (_polyset_rect) {
-      _polyset.insert(*_polyset_rect);
-      _polyset_rect.reset();
-    }
     if (!_deferred_rects.empty()) {
       _polyset.insert(_deferred_rects.begin(), _deferred_rects.end());
       _deferred_rects.clear();
@@ -160,7 +181,6 @@ struct RVRoutingNet
 
  private:
   mutable GTLPolySetInt _polyset;
-  mutable std::optional<GTLRectInt> _polyset_rect;
   mutable std::vector<GTLRectInt> _deferred_rects;
 };
 
@@ -178,10 +198,10 @@ struct RVLayerData
   std::vector<PolygonData> polygon_pool;
   std::vector<MaxRectData> max_rect_pool;
   std::vector<BoundaryData> boundary_pool;
-  bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>> rect_rtrees;
-  bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>> env_rect_rtree;
-  bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>> boundary_rtrees;
-  bgi::rtree<CutData, bgi::quadratic<16>, CutDataIndexable> cut_rtrees;
+  LazyRTree<bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>>> rect_rtrees;
+  LazyRTree<bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>>> env_rect_rtree;
+  LazyRTree<bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>>> boundary_rtrees;
+  LazyRTree<bgi::rtree<CutData, bgi::quadratic<16>, CutDataIndexable>> cut_rtrees;
   MetalShortMetalRTree metal_short_metal_rtree;
   bgi::rtree<GTLRectInt, bgi::quadratic<16>> metal_short_obs_rtree;
 
@@ -241,13 +261,13 @@ struct RVLayerData
   template <typename OutputIt>
   void queryMaxRects(const GTLRectInt& query_rect, OutputIt out) const
   {
-    rect_rtrees.query(bgi::intersects(query_rect), out);
+    rect_rtrees->query(bgi::intersects(query_rect), out);
   }
 
   template <typename OutputIt>
   void queryEnvRects(const GTLRectInt& query_rect, OutputIt out) const
   {
-    env_rect_rtree.query(bgi::intersects(query_rect), out);
+    env_rect_rtree->query(bgi::intersects(query_rect), out);
   }
 
   template <typename OutputIt>
@@ -257,7 +277,7 @@ struct RVLayerData
       metal_short_metal_rtree.query(bgi::intersects(query_rect), out);
       return;
     }
-    for (auto it = rect_rtrees.qbegin(bgi::intersects(query_rect)); it != rect_rtrees.qend(); ++it) {
+    for (auto it = rect_rtrees->qbegin(bgi::intersects(query_rect)); it != rect_rtrees->qend(); ++it) {
       *out++ = std::pair{it->first, getNetIdxByMaxRectId(it->second)};
     }
   }
@@ -271,13 +291,13 @@ struct RVLayerData
   template <typename OutputIt>
   void queryBoundaries(const GTLRectInt& query_rect, OutputIt out) const
   {
-    boundary_rtrees.query(bgi::intersects(query_rect), out);
+    boundary_rtrees->query(bgi::intersects(query_rect), out);
   }
 
   template <typename OutputIt>
   void queryCuts(const GTLRectInt& query_rect, OutputIt out) const
   {
-    cut_rtrees.query(bgi::intersects(query_rect), out);
+    cut_rtrees->query(bgi::intersects(query_rect), out);
   }
 
  private:

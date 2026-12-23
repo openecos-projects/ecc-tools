@@ -20,6 +20,14 @@
 
 namespace ifp {
 
+struct PGDesignCutObstacle
+{
+  std::string layer_name;
+  std::string net_name;  // Empty for a blockage with no owning net.
+  PlanarRect rect;
+  int32_t obs_spacing = 0;
+};
+
 class InstancePinShape : public PlanarRect
 {
  public:
@@ -33,12 +41,14 @@ class InstancePinShape : public PlanarRect
   const std::string& get_pin_name() const { return _pin_name; }
   const std::string& get_layer_name() const { return _layer_name; }
   int32_t get_port_idx() const { return _port_idx; }
+  int32_t get_obs_spacing() const { return _obs_spacing; }
   bool is_core_port() const { return _core_port; }
 
   // setter
   void set_pin_name(std::string pin_name) { _pin_name = pin_name; }
   void set_layer_name(std::string layer_name) { _layer_name = layer_name; }
   void set_port_idx(int32_t port_idx) { _port_idx = port_idx; }
+  void set_obs_spacing(int32_t obs_spacing) { _obs_spacing = obs_spacing; }
   void set_core_port(bool core_port) { _core_port = core_port; }
 
   // function
@@ -47,6 +57,7 @@ class InstancePinShape : public PlanarRect
   std::string _pin_name;
   std::string _layer_name;
   int32_t _port_idx = 0;
+  int32_t _obs_spacing = 0;
   bool _core_port = false;
 };
 

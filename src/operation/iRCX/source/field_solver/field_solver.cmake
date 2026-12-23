@@ -1,15 +1,10 @@
-# Build the 2D/3D FDM and FRW solvers directly into iRCX.
+# Build the 3D FDM and FRW solvers directly into iRCX (2D FDM and FieldStackAdapter
+# are provided by ircx_sfs_fdm2d and ircx_field_stack to avoid duplicate symbols).
 set(IRCX_FIELD_SOLVER_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
 set(IRCX_FIELD_SOLVER_SOURCES
-    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/core/Status.cpp
-    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/core/Config.cpp
-    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/core/Scene.cpp
-    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/core/SceneBuilder.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/internal/FlatBvh3D.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/internal/OctreeCand3D.cpp
-    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/TensorGrid.cpp
-    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/FDM2DSolver.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/FDM3DSolver.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/LinearSolver3D.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/SpatialIndex.cpp
@@ -19,7 +14,6 @@ set(IRCX_FIELD_SOLVER_SOURCES
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/CompiledScene3D.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/FRW2DSolver.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/FRW3DSolver.cpp
-    ${IRCX_FIELD_SOLVER_DIR}/process/FieldStackAdapter.cpp
     ${IRCX_FIELD_SOLVER_DIR}/captab/CaptabCommon.cpp
     ${IRCX_FIELD_SOLVER_DIR}/captab/CaptabSceneFactory.cpp
     ${IRCX_FIELD_SOLVER_DIR}/captab/CaptabGenerator.cpp

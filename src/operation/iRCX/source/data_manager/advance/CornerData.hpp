@@ -19,6 +19,7 @@
 #include <stdexcept>
 
 #include "Logger.hpp"
+#include "PatternCapConfig.hpp"
 #include "ProcessTechnology.hpp"
 
 namespace ircx {
@@ -40,10 +41,13 @@ class CornerData
   const std::vector<ProcessConductor>& get_process_conductor_list() const { return _process_technology->conductors; }
   const std::vector<ProcessVia>& get_process_via_list() const { return _process_technology->vias; }
   const std::shared_ptr<const pattern::PatternGrid>& get_pattern_grid() const { return _pattern_grid; }
+  const PatternCapConfig& get_pattern_cap_config() const { return _pattern_cap_config; }
+  PatternCapConfig& get_pattern_cap_config() { return _pattern_cap_config; }
   // setter
   void set_corner_name(const std::string& corner_name) { _corner_name = corner_name; }
   void set_tmpr(double tmpr) { _tmpr = tmpr; }
   void set_pattern_grid(std::shared_ptr<const pattern::PatternGrid> grid) { _pattern_grid = std::move(grid); }
+  void set_pattern_cap_config(const PatternCapConfig& cfg) { _pattern_cap_config = cfg; }
   void set_process_technology(std::shared_ptr<const ProcessTechnology> model)
   {
     if (!model)
@@ -57,6 +61,7 @@ class CornerData
   std::string _corner_name;
   double _tmpr = -1.0;
   std::shared_ptr<const pattern::PatternGrid> _pattern_grid;
+  PatternCapConfig _pattern_cap_config;
 };
 
 }  // namespace ircx

@@ -73,10 +73,7 @@ void FPInterface::initFP(std::map<std::string, std::any> config_map)
   }
   ReplayCaptureGuard replay_capture;
   beginReplayCapture();
-  _pg_via_min_size_cache.clear();
-  _pg_via_stack_cache.clear();
-  _pg_via_shapes_cache.clear();
-  _core_obs_max_via_height_cache.clear();
+  clearPGViaCaches();
   _adjusted_via_count = 0;
   Logger::initInst();
   // clang-format off

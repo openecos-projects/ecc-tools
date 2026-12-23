@@ -11,6 +11,7 @@
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
@@ -41,6 +42,7 @@ class Instance
   PlanarRect& get_placement_halo_rect() { return _placement_halo_rect; }
   PlanarRect& get_routing_halo_rect() { return _routing_halo_rect; }
   std::vector<InstancePinShape>& get_pin_shape_list() { return _pin_shape_list; }
+  bool is_utilization_cell() const { return _utilization_cell; }
   bool get_macro() const { return _macro; }
   bool get_fixed() const { return _fixed; }
   bool get_cover() const { return _cover; }
@@ -81,6 +83,7 @@ class Instance
   void set_placement_halo_rect(const PlanarRect& placement_halo_rect) { _placement_halo_rect = placement_halo_rect; }
   void set_routing_halo_rect(const PlanarRect& routing_halo_rect) { _routing_halo_rect = routing_halo_rect; }
   void set_pin_shape_list(const std::vector<InstancePinShape>& pin_shape_list) { _pin_shape_list = pin_shape_list; }
+  void set_utilization_cell(bool utilization_cell) { _utilization_cell = utilization_cell; }
   void set_macro(bool macro) { _macro = macro; }
   void set_fixed(bool fixed) { _fixed = fixed; }
   void set_cover(bool cover) { _cover = cover; }
@@ -108,6 +111,7 @@ class Instance
   PlanarRect _routing_halo_rect;
   std::vector<InstancePinShape> _pin_shape_list;
   bool _has_imported_placement_halo = false;
+  bool _utilization_cell = true;
   bool _macro = false;
   bool _fixed = false;
   bool _cover = false;

@@ -155,22 +155,28 @@ void wrapInstancePin(Design& design, PhysicalNet& net, idb::IdbPin* idb_pin)
   // Only genuinely device-layer / geometry-free pins may inherit another same-net
   // pin's contacts via connectDeviceLayerPins(). Any routing, cut, pin-via, or
   // unresolved physical geometry sets has_non_device_geometry = true so strict
-  // supply validation cannot be bypassed.
-  bool has_non_device_geometry = !idb_pin->get_via_list().empty();
+  // supply validation cannot be bypassed. has_routing_metal is strictly true only
+  // when at least one routing-layer rectangle is extracted.
+  PGPinConnection conn;
+  conn.has_non_device_geometry = !idb_pin->get_via_list().empty();
+  conn.has_routing_metal = false;
+  if (idb::IdbTerm* term = idb_pin->get_term(); term != nullptr && term->get_type() != idb::IdbConnectType::kNone) {
+    conn.is_pg_use = net.type == NetType::kPower ? term->is_power() : term->is_ground();
+  }
   for (idb::IdbLayerShape* shape : idb_pin->get_port_box_list()) {
     if (shape == nullptr) {
-      has_non_device_geometry = true;
+      conn.has_non_device_geometry = true;
       continue;
     }
     idb::IdbLayer* layer = shape->get_layer();
     if (layer == nullptr) {
-      has_non_device_geometry = true;
+      conn.has_non_device_geometry = true;
       continue;
     }
     if (isDeviceLayer(layer)) {
       continue;
     }
-    has_non_device_geometry = true;
+    conn.has_non_device_geometry = true;
     if (!layer->is_routing()) {
       continue;
     }
@@ -184,6 +190,7 @@ void wrapInstancePin(Design& design, PhysicalNet& net, idb::IdbPin* idb_pin)
       if (rect == nullptr) {
         continue;
       }
+      conn.has_routing_metal = true;
       PinShape pin;
       pin.instance_id = instance_id;
       pin.pin_name = idb_pin->get_pin_name();
@@ -193,7 +200,7 @@ void wrapInstancePin(Design& design, PhysicalNet& net, idb::IdbPin* idb_pin)
       net.pin_shapes.push_back(std::move(pin));
     }
   }
-  net.pin_has_geometry[{instance_id, idb_pin->get_pin_name()}] = has_non_device_geometry;
+  net.pin_connections[{instance_id, idb_pin->get_pin_name()}] = conn;
 }
 
 }  // namespace
@@ -227,6 +234,9 @@ Design extractDesignFromIdb()
     }
     design.instance_name_to_id[instance->get_name()] = instance->get_id();
     design.instance_id_to_name[instance->get_id()] = instance->get_name();
+    if (auto* master = instance->get_cell_master(); master != nullptr && !master->get_name().empty()) {
+      design.instance_id_to_master[instance->get_id()] = master->get_name();
+    }
   }
 
   for (idb::IdbSpecialNet* special_net : idb_design->get_special_net_list()->get_net_list()) {
@@ -274,7 +284,7 @@ Design extractDesignFromIdb()
       }
     }
 
-    if (net.wires.empty() && net.vias.empty() && net.pin_shapes.empty() && net.pin_has_geometry.empty()) {
+    if (net.wires.empty() && net.vias.empty() && net.pin_shapes.empty() && net.pin_connections.empty()) {
       continue;
     }
     design.nets.push_back(std::move(net));

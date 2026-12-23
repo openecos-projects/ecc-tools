@@ -42,55 +42,12 @@ std::string stripMapComments(const std::string& raw)
   return (cut == std::string::npos) ? raw : raw.substr(0, cut);
 }
 
-double convertLengthQuantityToUm(const ProcessQuantity& q, double default_length_scale_um)
+double requireFiniteLengthUm(const ProcessQuantity& q)
 {
-  double factor = default_length_scale_um;
-  if (!q.suffix.empty()) {
-    static const std::map<std::string, double> kPrefixes{
-        {"", 1.0},     {"t", 1e12},   {"g", 1e9},    {"M", 1e6},    {"me", 1e6},  {"k", 1e3},
-        {"m", 1e-3},   {"u", 1e-6},   {"n", 1e-9},   {"p", 1e-12},  {"f", 1e-15}};
-    std::string suffix = q.suffix;
-    if (suffix == "micron") {
-      factor = 1.0;
-    } else if (suffix == "mil") {
-      factor = 25.4;
-    } else if (suffix == "inch") {
-      factor = 25400.0;
-    } else {
-      if (!suffix.empty() && suffix.back() == 'm') {
-        suffix.pop_back();
-      }
-      auto it = kPrefixes.find(suffix);
-      if (it == kPrefixes.end()) {
-        throw std::runtime_error("FieldStackAdapter: unsupported length unit suffix '" + q.suffix + "'");
-      }
-      factor = it->second * 1e6;
-    }
-  }
-  const double out = q.value * factor;
-  if (!std::isfinite(out)) {
+  if (!std::isfinite(q.value)) {
     throw std::runtime_error("FieldStackAdapter: non-finite length quantity");
   }
-  return out;
-}
-
-double resolveDefaultLengthScaleUm(const ProcessTechnology& tech)
-{
-  for (const auto& field : tech.properties) {
-    if (toUpperAscii(field.key) != "UNITS") {
-      continue;
-    }
-    for (const auto& child : field.children) {
-      if (toUpperAscii(child.key) == "LENGTH" && !child.values.empty()) {
-        const ProcessQuantity& q = child.values.front();
-        if (q.suffix.empty()) {
-          return q.value * 1e6;  // Unsuffixed UNITS LENGTH denotes meters
-        }
-        return convertLengthQuantityToUm(q, 1.0);
-      }
-    }
-  }
-  return 1.0;  // Default ITF unit is 1 micron
+  return q.value;
 }
 
 enum class RawItemKind
@@ -103,7 +60,6 @@ struct RawStackItem
 {
   RawItemKind kind = RawItemKind::kDielectric;
   std::size_t decl_order = 0;
-  std::string key_upper;
   std::string name;
   double thickness = 0.0;
   double er = 1.0;
@@ -120,15 +76,11 @@ struct RawStackItem
 bool detectTopToBottomOrder(const ProcessTechnology& tech, const std::vector<RawStackItem>& items)
 {
   std::unordered_map<std::string, std::size_t> cond_order;
-  bool uses_itf_keywords = false;
   bool has_explicit_height = false;
 
   for (const auto& item : items) {
     if (item.explicit_height.has_value()) {
       has_explicit_height = true;
-    }
-    if (item.key_upper == "CONDUCTOR") {
-      uses_itf_keywords = true;
     }
     if (item.kind == RawItemKind::kConductor) {
       cond_order[item.name] = item.decl_order;
@@ -157,7 +109,7 @@ bool detectTopToBottomOrder(const ProcessTechnology& tech, const std::vector<Raw
     return top_to_bottom_votes >= bottom_to_top_votes;
   }
 
-  if (uses_itf_keywords && items.size() >= 2) {
+  if (items.size() >= 2) {
     // ITF declares cross-section layers from top passivation down to bottom oxide on substrate.
     return items.back().kind == RawItemKind::kDielectric;
   }
@@ -363,8 +315,6 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
     throw std::runtime_error("FieldStackAdapter: invalid HALF_NODE_SCALE_FACTOR");
   }
 
-  const double len_scale_um = resolveDefaultLengthScaleUm(tech);
-
   std::unordered_map<std::string, const ProcessConductor*> norm_conductors;
   for (const auto& c : tech.conductors) {
     norm_conductors[c.get_layer_name()] = &c;
@@ -388,7 +338,6 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
       RawStackItem item;
       item.kind = RawItemKind::kDielectric;
       item.decl_order = order_counter++;
-      item.key_upper = key_u;
       item.name = prop.name;
       bool has_thickness = false;
       bool has_er = false;
@@ -396,15 +345,15 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
       for (const auto& child : prop.children) {
         const std::string ck = toUpperAscii(child.key);
         if (ck == "THICKNESS" && !child.values.empty()) {
-          item.thickness = convertLengthQuantityToUm(child.values.front(), len_scale_um);
+          item.thickness = requireFiniteLengthUm(child.values.front());
           has_thickness = true;
-        } else if ((ck == "ER" || ck == "CONSTANT" || ck == "EPSILON") && !child.values.empty()) {
+        } else if (ck == "ER" && !child.values.empty()) {
           item.er = child.values.front().value;
           has_er = true;
-        } else if ((ck == "MEASURED_FROM" || ck == "ABOVE") && !child.references.empty()) {
+        } else if (ck == "MEASURED_FROM" && !child.references.empty()) {
           item.measured_from = child.references.front();
         } else if (ck == "HEIGHT" && !child.values.empty()) {
-          item.explicit_height = convertLengthQuantityToUm(child.values.front(), len_scale_um);
+          item.explicit_height = requireFiniteLengthUm(child.values.front());
         }
       }
 
@@ -415,11 +364,10 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
         throw std::runtime_error("FieldStackAdapter: DIELECTRIC '" + item.name + "' missing valid ER > 0");
       }
       items.push_back(std::move(item));
-    } else if (key_u == "CONDUCTOR" || key_u == "METAL") {
+    } else if (key_u == "CONDUCTOR") {
       RawStackItem item;
       item.kind = RawItemKind::kConductor;
       item.decl_order = order_counter++;
-      item.key_upper = key_u;
       item.name = prop.name;
 
       auto it_nc = norm_conductors.find(prop.name);
@@ -430,15 +378,15 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
       for (const auto& child : prop.children) {
         const std::string ck = toUpperAscii(child.key);
         if (ck == "THICKNESS" && !child.values.empty() && item.thickness <= 0.0) {
-          item.thickness = convertLengthQuantityToUm(child.values.front(), len_scale_um);
-        } else if ((ck == "WMIN" || ck == "MINWIDTH") && !child.values.empty()) {
-          item.wmin = convertLengthQuantityToUm(child.values.front(), len_scale_um);
-        } else if ((ck == "SMIN" || ck == "MINSPACE") && !child.values.empty()) {
-          item.smin = convertLengthQuantityToUm(child.values.front(), len_scale_um);
-        } else if ((ck == "MEASURED_FROM" || ck == "ABOVE") && !child.references.empty()) {
+          item.thickness = requireFiniteLengthUm(child.values.front());
+        } else if (ck == "WMIN" && !child.values.empty()) {
+          item.wmin = requireFiniteLengthUm(child.values.front());
+        } else if (ck == "SMIN" && !child.values.empty()) {
+          item.smin = requireFiniteLengthUm(child.values.front());
+        } else if (ck == "MEASURED_FROM" && !child.references.empty()) {
           item.measured_from = child.references.front();
         } else if (ck == "HEIGHT" && !child.values.empty()) {
-          item.explicit_height = convertLengthQuantityToUm(child.values.front(), len_scale_um);
+          item.explicit_height = requireFiniteLengthUm(child.values.front());
         } else if (ck == "LAYER_TYPE" && !child.references.empty()) {
           item.layer_type = toUpperAscii(child.references.front());
         }

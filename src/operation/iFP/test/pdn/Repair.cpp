@@ -22,13 +22,337 @@
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
 #include "Fixtures.hpp"
+#include "IdbBlockages.h"
+#include "IdbNet.h"
+#include "IdbRegularWire.h"
+#include "IdbSpecialNet.h"
+#include "IdbSpecialWire.h"
+#include "IdbVias.h"
 #include "PDNGenerator.hpp"
+#include "PGGeometry.hpp"
 #include "Utility.hpp"
 #include "idm.h"
 
 namespace ifp {
 
 namespace {
+
+bool testCutGeometryIndex(idb::IdbLefService& lef)
+{
+  auto* layers = lef.get_layout()->get_layers();
+  auto* v3 = dynamic_cast<idb::IdbLayerCut*>(layers->set_layer("V3", "CUT"));
+  auto* diff = new idb::IdbLayerCutSpacing(20);
+  diff->set_has_same_net(false);
+  v3->add_spacing(diff);
+  auto* same = new idb::IdbLayerCutSpacing(10);
+  same->set_has_same_net(true);
+  v3->add_spacing(same);
+  PGCutGeometryIndex cuts(10);
+  const PlanarRect box(-10, -10, 10, 10);
+  cuts.add("V3", box, 0, 0, 7);
+  bool passed = check(cuts.clear("V3", box, 0) && !cuts.clear("V3", box, 1) && !cuts.clear("V3", {-9, -10, 11, 10}, 0)
+                          && !cuts.clear("V3", {10, 10, 20, 20}, 0),
+                      "Only identical same-net cuts may share a closed intersection");
+  passed = check(cuts.clear("V3", {16, 18, 20, 20}, 0) && !cuts.clear("V3", {16, 17, 20, 20}, 0)
+                     && !cuts.clear("V3", {16, 18, 20, 20}, 1) && cuts.clear("V3", {22, 26, 30, 30}, 1),
+                 "Diagonal cut spacing must use Euclidean distance and accept equality")
+           && passed;
+  passed = check(cuts.clear("V3", box, 1, -1, 7) && !cuts.clear("V3", box, 1, 1, 2), "Only active merge inputs may be ignored") && passed;
+  cuts.retireGroup(7);
+  passed = check(cuts.clear("V3", box, 1) && cuts.queryBlockingRects("V3", box, 0).empty(), "Retired groups must disappear from both queries") && passed;
+  cuts.add("V3", box, -1, 35);
+  const auto blockers = cuts.queryBlockingRects("V3", {40, -5, 50, 5}, 0);
+  passed = check(!cuts.clear("V3", box, -1) && !cuts.clear("V3", {44, 0, 50, 5}, 0) && cuts.clear("V3", {45, 0, 50, 5}, 0)
+                     && cuts.clear("V4", box, 0) && blockers.size() == 1 && blockers.front() == PlanarRect(-45, -45, 45, 45),
+                 "Layer-local OBS spacing must reach across bins without duplicating blockers")
+           && passed;
+
+  using Table = idb::cutlayer::Lef58SpacingTable;
+  auto* v4 = dynamic_cast<idb::IdbLayerCut*>(layers->set_layer("V4", "CUT"));
+  auto table = std::make_shared<Table>();
+  Table::CutClass classes;
+  classes.add_class_name1(Table::ClassName("C"));
+  classes.add_class_name2(Table::ClassName("C"));
+  classes.add_cut_spacing_row({Table::CutSpacing(100, 250)});
+  table->set_cutclass(std::move(classes));
+  Table::Prl prl;
+  prl.set_prl(-40);
+  table->set_prl(prl);
+  v4->add_lef58_spacing_table(table);
+  cuts.add("V4", {1000, 1000, 1090, 1090}, 0);
+  const PlanarRect aligned(1300, 1000, 1390, 1090);
+  passed = check(!cuts.clear("V4", aligned, 1) && !cuts.clear("V4", aligned, 0) && !cuts.clear("V4", {1000, 1300, 1090, 1390}, 1)
+                     && !cuts.clear("V4", {1300, 1129, 1390, 1219}, 1) && cuts.clear("V4", {1300, 1130, 1390, 1220}, 1)
+                     && cuts.clear("V4", {1340, 1000, 1430, 1090}, 1) && cuts.clear("V4", {1170, 1150, 1260, 1240}, 1)
+                     && !cuts.clear("V4", {1169, 1150, 1259, 1240}, 1) && !cuts.queryBlockingRects("V4", aligned, 1).empty(),
+                 "LEF58 PRL must use open horizontal and vertical windows alongside the Euclidean base rule")
+           && passed;
+  auto* override_rule = new idb::IdbLayerCutSpacing(100);
+  override_rule->set_has_same_net(true);
+  v4->add_spacing(override_rule);
+  PGCutGeometryIndex explicit_same(50);
+  explicit_same.add("V4", {1000, 1000, 1090, 1090}, 0);
+  return check(explicit_same.clear("V4", aligned, 0) && !explicit_same.clear("V4", aligned, 1),
+               "An explicit SAMENET rule equal to the base spacing still overrides PRL")
+         && passed;
+}
+
+bool testCutClosure(const std::string& directory)
+{
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  FPInterface::destroyInst();
+  lef.get_layout()->set_manufacture_grid(5);
+  addIDBViaRule(lef, "MET3", "VIA3", "MET4");
+  addIDBViaRule(lef, "MET4", "VIA4", "MET5");
+  auto init = [&]() {
+    initFixture(directory);
+    FPI.resetPGViaAdjustment();
+    FPDM.getDatabase().set_manufacture_grid(5);
+    addLayer("MET3", 32, Direction::kHorizontal);
+    addLayer("MET4", 34, Direction::kVertical);
+    addLayer("MET5", 36, Direction::kHorizontal);
+    addConnect("MET3", "MET4");
+  };
+  auto place = [](bool macro) -> CellMaster& {
+    auto& db = FPDM.getDatabase();
+    auto& master = db.get_cell_master_map()["CELL"];
+    master.set_name("CELL");
+    master.set_width(4000);
+    master.set_height(4000);
+    master.set_pad_filler(!macro);
+    db.get_instance_name_to_idx_map()["cell"] = 0;
+    auto& inst = db.get_instance_list().emplace_back();
+    inst.set_name("cell");
+    inst.set_master_name("CELL");
+    inst.set_macro(macro);
+    inst.set_placed(true);
+    inst.set_orient(PlacementOrientation::kN);
+    inst.set_coord(8000, 8000);
+    inst.set_width(4000);
+    inst.set_height(4000);
+    inst.set_bounding_rect(8000, 8000, 12000, 12000);
+    return master;
+  };
+  bool passed = testCutGeometryIndex(lef);
+  // Two one-cut stacks have overlapping nominal footprints. Their union
+  // would insert a third cut between them at x=10150.
+  enum class Obstacle
+  {
+    kNone,
+    kFiller,
+    kNeighbor
+  };
+  for (auto obstacle : {Obstacle::kNone, Obstacle::kFiller, Obstacle::kNeighbor}) {
+    init();
+    addVia("VDD_A", "MET3", "MET4", 10000, 10000, 350, 200);
+    addVia("VDD_A", "MET3", "MET4", 10300, 10000, 350, 200);
+    if (obstacle == Obstacle::kFiller) {
+      auto& obs = place(false).get_cut_obstruction_shapes().emplace_back();
+      obs.set_layer_name("VIA3");
+      obs.set_rect(2145, 1995, 2155, 2005);
+    } else if (obstacle == Obstacle::kNeighbor) {
+      addVia("VDD_A", "MET3", "MET5", 10140, 10000, 200, 200);
+    } else {
+      addVia("VDD_A", "MET3", "MET4", 10600, 10000, 350, 200);
+    }
+    FPPG.generate();
+    if (obstacle == Obstacle::kNone) {
+      const auto& segments = FPDM.getDatabase().get_pg_segment_list();
+      passed = check(segments.size() == 1 && segments.front().get_via_width() == 950, "Successive merges must retire the previous cut groups") && passed;
+    } else {
+      passed = check(hasVia("VDD_A", "MET3", "MET4", 10000, 10000) && hasVia("VDD_A", "MET3", "MET4", 10300, 10000),
+                     "A merged cut hitting filler OBS or partially overlapping a neighboring stack must preserve both originals")
+               && passed;
+    }
+  }
+
+  // The VDD merge pulls its left enclosure away from the VSS pair.
+  // The wider VSS array fits only after that old metal has retired.
+  init();
+  addVia("VDD_A", "MET3", "MET4", 10000, 10000, 200, 200);
+  addVia("VDD_A", "MET3", "MET4", 10120, 10000, 200, 200);
+  addVia("VSS_B", "MET3", "MET4", 9680, 10000, 300, 200);
+  addVia("VSS_B", "MET3", "MET4", 9820, 10000, 300, 200);
+  FPPG.generate();
+  passed = check(FPDM.getDatabase().get_pg_segment_list().size() == 2 && hasVia("VDD_A", "MET3", "MET4", 10060, 10000)
+                     && hasVia("VSS_B", "MET3", "MET4", 9750, 10000),
+                 "A retired VDD enclosure must not block a later legal VSS merge")
+           && passed;
+
+  for (bool blocked : {false, true}) {
+    init();
+    FPDM.getConfig().pg_require_connected_pins = false;
+    auto& macro = place(true);
+    macro.get_pg_pin_types()["PWR"] = PGNetType::kPower;
+    auto& pin = macro.get_pg_pin_shapes().emplace_back();
+    pin.set_layer_name("MET3");
+    pin.set_pin_name("PWR");
+    pin.set_rect(1000, 1000, 3000, 3000);
+    if (blocked) {
+      auto& obs = macro.get_cut_obstruction_shapes().emplace_back();
+      obs.set_layer_name("VIA3");
+      obs.set_rect(0, 0, 4000, 4000);
+    }
+    addLine("VDD_A", "MET4", PGSegmentType::kStripe, 10000, 0, 10000, 30000, 1000);
+    FPPG.generate();
+    const auto& segments = FPDM.getDatabase().get_pg_segment_list();
+    const bool crossed = std::any_of(segments.begin(), segments.end(), [](const auto& s) { return s.is_macro_pin_via(); });
+    passed = check(blocked ? segments.size() == 1 : crossed, "Macro crossing and fallback vias must honor their own master's cut OBS") && passed;
+  }
+
+  init();
+  auto& obs = place(false).get_cut_obstruction_shapes().emplace_back();
+  obs.set_layer_name("VIA3");
+  obs.set_rect(1500, 1500, 2500, 2500);
+  addLine("VDD_A", "MET3", PGSegmentType::kStripe, 0, 10000, 30000, 10000, 1000);
+  addLine("VDD_A", "MET4", PGSegmentType::kStripe, 10000, 0, 10000, 30000, 1000);
+  addLine("VDD_A", "MET4", PGSegmentType::kStripe, 18000, 0, 18000, 30000, 1000);
+  FPPG.generate();
+  passed = check(!hasVia("VDD_A", "MET3", "MET4", 10000, 10000) && hasVia("VDD_A", "MET3", "MET4", 18000, 10000),
+                 "Layer connection must skip the crossing under cut OBS and retain the clear crossing")
+           && passed;
+  // Pre-existing stacks cannot bypass the final check.
+  addVia("VDD_A", "MET3", "MET4", 10000, 10000, 200, 200);
+  bool rejected = false;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    rejected = std::string(error.what()).find("Invalid PDN via cuts") != std::string::npos;
+  }
+  passed = check(rejected, "Final validation must reject existing PG cuts inside placed OBS") && passed;
+
+  // A centered array hits the left half of the crossing. Check the
+  // individual cuts as well as the survival of a useful reduced array.
+  for (const bool metal : {false, true}) {
+    init();
+    auto& cell = place(false);
+    auto& partial = (metal ? cell.get_obstruction_shapes() : cell.get_cut_obstruction_shapes()).emplace_back();
+    partial.set_layer_name(metal ? "MET3" : "VIA3");
+    partial.set_rect(1500, 1500, 2000, 2500);
+    addLine("VDD_A", "MET3", PGSegmentType::kStripe, 0, 10000, 30000, 10000, 1000);
+    addLine("VDD_A", "MET4", PGSegmentType::kStripe, 10000, 0, 10000, 30000, 1000);
+    FPPG.generate();
+    int count = 0;
+    bool clear = true;
+    for (auto& segment : FPDM.getDatabase().get_pg_segment_list()) {
+      if (segment.get_type() != PGSegmentType::kVia)
+        continue;
+      for (const auto& cut : FPI.getPGViaCutShapes(segment)) {
+        ++count;
+        clear &= cut.get_ll_x() > 10000 && cut.get_ur_x() <= 10500;
+      }
+      for (const auto& shape : FPI.getPGViaShapes(segment))
+        if (metal && shape.get_layer_name() == "MET3")
+          clear &= shape.get_ll_x() >= 10000;
+    }
+    passed = check(clear && count == 10, "A partially blocked layer crossing must shift and keep the two legal columns of cuts") && passed;
+  }
+
+  for (int32_t shift : {0, 5}) {
+    init();
+    FPDM.getConfig().pg_layer_pair_list.clear();
+    FPDM.getConfig().pg_connect_pads = false;
+    auto& cell = place(false);
+    cell.get_pg_pin_types()["GND"] = PGNetType::kGround;
+    auto& pin_cut = cell.get_pin_cut_shapes().emplace_back();
+    pin_cut.set_layer_name("VIA3");
+    pin_cut.set_pin_name("GND");
+    pin_cut.set_rect(1955, 1955, 2045, 2045);
+    // VSS_B is the second configured PG net but the first emitted net.
+    addVia("VSS_B", "MET3", "MET4", 10000 + shift, 10000, 200, 200);
+    bool failed = false;
+    try {
+      FPPG.generate();
+    } catch (const std::runtime_error& error) {
+      failed = true;
+      passed = check(std::string(error.what()).find("Invalid PDN via cuts") != std::string::npos, "Expected a pin-cut validation error") && passed;
+    }
+    passed = check(failed == (shift != 0), "With no layer pairs, final validation must allow only exact same-net pin cut reuse") && passed;
+  }
+
+  // A signal pin blocks the straight MET3 route. The MET4 alternative
+  // traverses VIA3 twice, so its two provisional stacks must clear each other.
+  FPInterface::destroyInst();
+  auto* via3 = dynamic_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("VIA3"));
+  auto* spacing = new idb::IdbLayerCutSpacing(200);
+  spacing->set_has_same_net(false);
+  via3->add_spacing(spacing);
+  for (int32_t distance : {250, 400}) {
+    init();
+    FPDM.getConfig().pg_require_connected_pins = false;
+    FPDM.getConfig().pg_access_layer_list = {"MET4"};
+    auto& macro = place(true);
+    macro.get_pg_pin_types()["PWR"] = PGNetType::kPower;
+    auto& pin = macro.get_pg_pin_shapes().emplace_back();
+    pin.set_layer_name("MET3");
+    pin.set_pin_name("PWR");
+    pin.set_rect(1900, 1900, 2100, 2100);
+    auto& signal = macro.get_obstruction_shapes().emplace_back();
+    signal.set_layer_name("MET3");
+    signal.set_pin_name("DATA");
+    signal.set_rect(2115, 1800, 2135, 2200);
+    addLine("VDD_A", "MET3", PGSegmentType::kStripe, 10000 + distance, 0, 10000 + distance, 30000, 200);
+    FPPG.generate();
+    const auto& segments = FPDM.getDatabase().get_pg_segment_list();
+    const bool complete = segments.size() == 4 && hasVia("VDD_A", "MET3", "MET4", 10000, 10000) && hasVia("VDD_A", "MET4", "MET3", 10400, 10000);
+    passed = check(distance == 250 ? segments.size() == 1 : complete,
+                   "A two-via macro path must commit both stacks and the wire together only at legal cut spacing")
+             && passed;
+  }
+
+  init();
+  PGSegment single;
+  single.set_type(PGSegmentType::kVia);
+  single.set_bottom_layer_name("MET3");
+  single.set_top_layer_name("MET4");
+  single.set_via_width(200);
+  single.set_via_height(200);
+  auto* via = FPI.buildIDBVia("DEF_VIA3", via3, single);
+  if (check(via != nullptr, "Expected a single-cut DEF via")) {
+    auto add_wire_via = [&](auto* net, int32_t x) {
+      auto* segment = net->get_wire_list()->add_wire()->add_segment();
+      segment->set_is_via(true);
+      segment->copy_via(via)->set_coordinate(x, 10000);
+    };
+    auto* design = def.get_design();
+    add_wire_via(design->get_net_list()->add_net("DATA", idb::IdbConnectType::kSignal), 10000);
+    add_wire_via(design->get_special_net_list()->add_net("VDD_IO"), 14000);
+    // The offset cut on the replaced special net would otherwise block the last crossing.
+    add_wire_via(design->get_special_net_list()->add_net("VDD_A"), 18005);
+    addLine("VDD_A", "MET3", PGSegmentType::kStripe, 0, 10000, 30000, 10000, 200);
+    for (int32_t x : {10000, 14000, 18000})
+      addLine("VDD_A", "MET4", PGSegmentType::kStripe, x, 0, x, 30000, 200);
+    FPPG.generate();
+    const auto& segments = FPDM.getDatabase().get_pg_segment_list();
+    passed = check(std::count_if(segments.begin(), segments.end(), [](const auto& s) { return s.get_type() == PGSegmentType::kVia; }) == 1
+                       && hasVia("VDD_A", "MET3", "MET4", 18000, 10000),
+                   "Only the crossing on the replaced special net may ignore the old DEF cut")
+             && passed;
+
+    for (int32_t x : {10000, 14000}) {
+      init();
+      addVia("VDD_A", "MET3", "MET4", x, 10000, 200, 200);
+      bool collision = false;
+      try {
+        FPPG.generate();
+      } catch (const std::runtime_error& error) {
+        collision = std::string(error.what()).find("Invalid PDN via cuts") != std::string::npos;
+      }
+      passed = check(collision, "Final validation must reject colliding regular and untouched special wire cuts") && passed;
+    }
+  } else {
+    passed = false;
+  }
+  FPInterface::destroyInst();
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
 
 bool testGapRailRepair(const std::string& directory)
 {
@@ -524,6 +848,35 @@ bool testTechnologyEdgeStripe(const std::string& directory)
   }
   passed = checkNarrowGapRailRepair(directory, 2200, false) && passed;
 
+  // The center X of this rail is 44000. A DEF blockage covers the entire
+  // centered crossing on either the rail stack or the supply transition.
+  for (const std::string layer : {"", "VIA3", "VIA4"}) {
+    initFloatingRailFixture(directory, 160);
+    FPI.resetPGViaAdjustment();
+    auto* blockages = def.get_design()->get_blockage_list();
+    if (!layer.empty()) {
+      const int32_t y = layer == "VIA4" ? 60000 : 40000;
+      auto* blockage = blockages->add_blockage_routing(layer);
+      blockage->set_layer(lef.get_layout()->get_layers()->find_layer(layer));
+      blockage->add_rect(43450, y - 600, 44550, y + 600);
+    }
+    FPPG.generate();
+    int32_t repair_x = -1;
+    bool rail_via = false, supply_via = false;
+    for (const auto& segment : FPDM.getDatabase().get_pg_segment_list()) {
+      if (segment.is_rail_repair())
+        repair_x = segment.get_start_x();
+      if (segment.get_type() == PGSegmentType::kVia && segment.get_start_x() >= 40000 && segment.get_start_x() <= 48000) {
+        rail_via |= segment.get_bottom_layer_name() == "MET1" && segment.get_start_y() == 40000;
+        supply_via |= segment.get_top_layer_name() == "MET5" && segment.get_start_y() == 60000;
+      }
+    }
+    passed = check(repair_x >= 40500 && repair_x <= 47500 && (repair_x == 44000) == layer.empty() && rail_via && supply_via,
+                   "Rail repair must avoid a cut-blocked preferred X and land on both the rail and the supply")
+             && passed;
+    blockages->clearRoutingBlockage();
+  }
+
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);
@@ -535,6 +888,7 @@ bool testTechnologyEdgeStripe(const std::string& directory)
 bool testPDNRepair(const std::string& directory)
 {
   bool passed = true;
+  passed = testCutClosure(directory) && passed;
   passed = testGapRailRepair(directory) && passed;
   passed = testNarrowGapRailRepair(directory) && passed;
   passed = testExactFitGapRailRepair(directory) && passed;

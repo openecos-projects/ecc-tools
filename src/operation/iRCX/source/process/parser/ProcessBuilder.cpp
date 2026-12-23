@@ -5,6 +5,14 @@
 #include <set>
 
 namespace ircx::process_detail {
+std::string upper(std::string_view text)
+{
+  std::string result(text);
+  for (char& c : result) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return result;
+}
 bool isOneOf(std::string_view key, std::initializer_list<std::string_view> keys)
 {
   return std::find(keys.begin(), keys.end(), key) != keys.end();
@@ -27,11 +35,17 @@ Status uniqueFields(const Field& field, std::initializer_list<std::string_view> 
   }
   return {};
 }
-Result<double> scalar(const Field& field, const ProcessUnits& units, Dimension dimension)
+Result<double> finiteValue(const Quantity& quantity, const Field& field)
+{
+  if (!std::isfinite(quantity.value))
+    return Failure{"invalid_number", quantity.position, field.key, "value is not finite"};
+  return quantity.value;
+}
+Result<double> scalar(const Field& field)
 {
   if (field.values.size() != 1 || !field.references.empty() || !field.children.empty() || !field.modifiers.empty())
     return fail(field, "invalid_value", "expected one numeric value for " + field.key);
-  return units.convert(field.values.front(), dimension);
+  return finiteValue(field.values.front(), field);
 }
 Status positive(double value, const Field& field)
 {
@@ -58,7 +72,7 @@ Result<ProcessEffectType> effect(const Field& field)
   return result;
 }
 namespace {
-Result<std::vector<double>> axis(const Field* field, const ProcessUnits& units)
+Result<std::vector<double>> axis(const Field* field)
 {
   if (!field)
     return std::vector<double>{0};  // Independent of the missing dimension.
@@ -66,21 +80,20 @@ Result<std::vector<double>> axis(const Field* field, const ProcessUnits& units)
     return fail(*field, "invalid_table", "axis must be a nonempty numeric list");
   std::vector<double> values;
   for (const auto& q : field->values) {
-    auto value = units.convert(q, Dimension::kLength);
+    auto value = finiteValue(q, *field);
     if (!value)
       return value.error;
     auto valid = positive(*value, *field);
     if (!valid)
       return valid.error;
     if (!values.empty() && *value <= values.back())
-      return fail(*field, "invalid_table", "axis must be strictly increasing after unit conversion");
+      return fail(*field, "invalid_table", "axis must be strictly increasing");
     values.push_back(*value);
   }
   return values;
 }
-}
-Result<ProcessTable2D> table2D(const Field& field, const ProcessUnits& units, std::string_view row, std::string_view column, Dimension dimension,
-                               bool positive_values)
+}  // namespace
+Result<ProcessTable2D> table2D(const Field& field, std::string_view row, std::string_view column, bool positive_values)
 {
   auto unique = uniqueFields(field);
   if (!unique)
@@ -93,17 +106,17 @@ Result<ProcessTable2D> table2D(const Field& field, const ProcessUnits& units, st
   const auto* data = find(field, "VALUES");
   if ((!rows && !columns) || !data || !field.values.empty() || !field.references.empty())
     return fail(field, "invalid_table", "table requires an axis and VALUES");
-  auto row_values = axis(rows, units);
+  auto row_values = axis(rows);
   if (!row_values)
     return row_values.error;
-  auto column_values = axis(columns, units);
+  auto column_values = axis(columns);
   if (!column_values)
     return column_values.error;
   if (!data->children.empty() || !data->references.empty() || data->values.size() != row_values->size() * column_values->size())
     return fail(*data, "invalid_table", "matrix dimensions do not match axes");
   std::vector<double> values;
   for (const auto& q : data->values) {
-    auto value = units.convert(q, dimension);
+    auto value = finiteValue(q, *data);
     if (!value)
       return value.error;
     if (positive_values) {
@@ -119,24 +132,23 @@ Result<ProcessTable2D> table2D(const Field& field, const ProcessUnits& units, st
   result.set_value_list(values);
   return result;
 }
-Status table1D(const Field& field, const ProcessUnits& units, Dimension key_dimension, Dimension value_dimension, ProcessTable1D& first, ProcessTable1D* second,
-               bool positive_values)
+Status table1D(const Field& field, ProcessTable1D& first, ProcessTable1D* second, bool positive_values)
 {
   const std::size_t stride = second ? 3 : 2;
   if (field.values.empty() || field.values.size() % stride || !field.children.empty() || !field.references.empty() || !field.modifiers.empty())
     return fail(field, "invalid_table", "expected complete numeric rows");
   double previous = 0;
   for (std::size_t i = 0; i < field.values.size(); i += stride) {
-    auto key = units.convert(field.values[i], key_dimension);
+    auto key = finiteValue(field.values[i], field);
     if (!key)
       return key.error;
     auto valid = positive(*key, field);
     if (!valid)
       return valid;
     if (i && *key <= previous)
-      return fail(field, "invalid_table", "axis must be strictly increasing after unit conversion");
+      return fail(field, "invalid_table", "axis must be strictly increasing");
     previous = *key;
-    auto value = units.convert(field.values[i + 1], value_dimension);
+    auto value = finiteValue(field.values[i + 1], field);
     if (!value)
       return value.error;
     if (positive_values) {
@@ -146,7 +158,7 @@ Status table1D(const Field& field, const ProcessUnits& units, Dimension key_dime
     }
     first.add_entry(*key, *value);
     if (second) {
-      auto other = units.convert(field.values[i + 2], value_dimension);
+      auto other = finiteValue(field.values[i + 2], field);
       if (!other)
         return other.error;
       second->add_entry(*key, *other);
@@ -171,15 +183,12 @@ void deferEvaluation(const Field& field, ProcessEffectType effect, std::string m
   diagnostics.push_back(
       {ProcessSeverity::kWarning, "unevaluated_model", {}, field.position, field.position, field.key, field.key + " is retained; " + issues.back().message});
 }
-Result<ProcessTechnology> buildTechnology(const Document& document, SyntaxKind kind, std::vector<ProcessDiagnostic>& diagnostics)
+Result<ProcessTechnology> buildTechnology(const Document& document, std::vector<ProcessDiagnostic>& diagnostics)
 {
   ProcessTechnology model;
-  auto units = kind == SyntaxKind::kTech ? readUnits(document) : Result<ProcessUnits>(ProcessUnits{});
-  if (!units)
-    return units.error;
   std::set<std::string> layers, globals;
   for (const auto& field : document.fields) {
-    if (isOneOf(field.key, {"CONDUCTOR", "METAL", "VIA"})) {
+    if (isOneOf(field.key, {"CONDUCTOR", "VIA"})) {
       if (field.name.empty())
         return fail(field, "invalid_layer", "layer name must not be empty");
       if (!layers.insert(field.name).second)
@@ -189,12 +198,12 @@ Result<ProcessTechnology> buildTechnology(const Document& document, SyntaxKind k
         return error;
       };
       if (field.key == "VIA") {
-        auto via = buildVia(field, kind, *units, diagnostics);
+        auto via = buildVia(field, diagnostics);
         if (!via)
           return qualify(via.error);
         model.vias.push_back(std::move(*via));
       } else {
-        auto conductor = buildConductor(field, kind, *units, diagnostics);
+        auto conductor = buildConductor(field, diagnostics);
         if (!conductor)
           return qualify(conductor.error);
         model.conductors.push_back(std::move(*conductor));
@@ -209,7 +218,7 @@ Result<ProcessTechnology> buildTechnology(const Document& document, SyntaxKind k
     } else if (isOneOf(field.key, {"GLOBAL_TEMPERATURE", "HALF_NODE_SCALE_FACTOR"})) {
       if (!globals.insert(field.key).second)
         return fail(field, "duplicate_field", "duplicate " + field.key);
-      auto value = scalar(field, *units);
+      auto value = scalar(field);
       if (!value)
         return value.error;
       if (field.key == "GLOBAL_TEMPERATURE")
@@ -220,10 +229,15 @@ Result<ProcessTechnology> buildTechnology(const Document& document, SyntaxKind k
           return valid.error;
         model.geometry_scale = *value;
       }
-    } else if (field.key == "UNITS" || field.key == "TECHNOLOGY") {
-      // Syntax and units were validated before layer normalization.
-    } else if (isOneOf(field.key, {"DIELECTRIC", "SUBSTRATE", "VIAMODEL", "VDD_PAD_RC", "GND_PAD_RC", "VDD_WIRE_BOND_OR_BUMP_RLC", "GND_WIRE_BOND_OR_BUMP_RLC",
-                                   "VDD_PACKAGE_RLC", "VSS_PACKAGE_RLC"})) {
+    } else if (field.key == "TECHNOLOGY") {
+      // Retained in source properties for downstream technology naming.
+    } else if (field.key == "DIELECTRIC") {
+      for (const auto& child : field.children) {
+        if (isOneOf(child.key, {"ABOVE", "CONSTANT", "EPSILON"}))
+          return fail(child, "unknown_field", "unsupported dielectric field " + child.key);
+      }
+      ignored(field, diagnostics);
+    } else if (field.key == "SUBSTRATE") {
       ignored(field, diagnostics);
     } else
       return fail(field, "unknown_field", "unsupported process field " + field.key);
@@ -232,16 +246,10 @@ Result<ProcessTechnology> buildTechnology(const Document& document, SyntaxKind k
     return Failure{"empty_process", {}, {}, "document contains no conductor or via resistance model"};
   std::size_t conductor_index = 0;
   for (const auto& field : document.fields) {
-    if (!isOneOf(field.key, {"CONDUCTOR", "METAL"})) continue;
+    if (field.key != "CONDUCTOR") continue;
     auto& conductor = model.conductors[conductor_index++];
-    const auto resolved = resolveThicknessPolynomial(conductor, field, model.use_si_density.value_or(false), *units);
+    const auto resolved = resolveThicknessPolynomial(conductor, field, model.use_si_density.value_or(false));
     if (!resolved) return resolved.error;
-    // Defaults refer to source etch declarations. Resolve them before splitting
-    // a native table into the independent R/C runtime operations.
-    if (kind == SyntaxKind::kTech) {
-      const auto normalized = normalizeConductorEtch(conductor, field, *units);
-      if (!normalized) return normalized.error;
-    }
   }
   model.properties = document.fields;
   return model;

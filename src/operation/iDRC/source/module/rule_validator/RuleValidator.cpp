@@ -32,6 +32,7 @@
 #include "Monitor.hpp"
 #include "PlanarRect.hpp"
 #include "RVCluster.hpp"
+#include "RectUnion.hpp"
 #include "Utility.hpp"
 
 namespace idrc {
@@ -184,6 +185,33 @@ void collectBoundaryEdges(GTLHolePolyInt& check_hole_poly, bool is_hole, int32_t
   }
 }
 
+// Counterclockwise outline without holes, first edge horizontal.
+void collectOutlineEdges(std::span<const UnionPoint> points, int32_t polygon_id, std::vector<BoundaryData>& boundary_pool)
+{
+  const int32_t boundary_begin = static_cast<int32_t>(boundary_pool.size());
+  const int32_t count = static_cast<int32_t>(points.size());
+  for (int32_t i = 0; i < count; ++i) {
+    const UnionPoint& prev = points[i == 0 ? count - 1 : i - 1];
+    const UnionPoint& curr = points[i];
+    const UnionPoint& next = points[i + 1 == count ? 0 : i + 1];
+    BoundaryData& boundary = boundary_pool.emplace_back();
+    boundary.edge = GTLRectInt(std::min(prev.x, curr.x), std::min(prev.y, curr.y), std::max(prev.x, curr.x), std::max(prev.y, curr.y));
+    boundary.begin_coord = PlanarCoord(prev.x, prev.y);
+    boundary.end_coord = PlanarCoord(curr.x, curr.y);
+    if (prev.y == curr.y) {
+      boundary.orient = prev.x < curr.x ? Orientation::kSouth : Orientation::kNorth;
+      boundary.isConvex = (prev.x < curr.x) == (curr.y < next.y);
+    } else {
+      boundary.orient = prev.y < curr.y ? Orientation::kEast : Orientation::kWest;
+      boundary.isConvex = (prev.y < curr.y) == (next.x < curr.x);
+    }
+    boundary.polygon_id = polygon_id;
+    boundary.edge_length = std::abs(curr.x - prev.x) + std::abs(curr.y - prev.y);
+    boundary.prev_boundary_id = boundary_begin + (i == 0 ? count - 1 : i - 1);
+    boundary.next_boundary_id = boundary_begin + (i + 1 == count ? 0 : i + 1);
+  }
+}
+
 void addShapeToLayerData(std::map<int32_t, RVLayerData>& layer_data, DRCShape* drc_shape, bool is_env_shape)
 {
   GTLRectInt gtl_rect = DRCUTIL.convertToGTLRectInt(drc_shape->get_rect());
@@ -241,7 +269,7 @@ auto polygonSweepKey(const GTLHolePolyInt& polygon)
 }
 
 void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& rv_layer_data, std::vector<IndexedRect>& env_rect_rtree_inputs,
-                       bool need_polygon_only, bool need_metal_short)
+                       bool need_polygon_only, bool need_metal_short, RectUnion& rect_union, std::vector<UnionRect>& union_rects)
 {
   std::vector<GTLRectInt> env_rect_list = std::move(routing_net.env_rect_list);
   std::vector<GTLRectInt> result_rect_list = std::move(routing_net.result_rect_list);
@@ -262,61 +290,59 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
       routing_net.result_rect_list = std::move(result_rect_list);
     }
   };
-  const auto append_rect = [&](const GTLRectInt& rect, bool is_env) {
-    const int32_t polygon_id = static_cast<int32_t>(rv_layer_data.polygon_pool.size());
-    auto& polygon = rv_layer_data.polygon_pool.emplace_back();
-    polygon.net_id = net_idx;
-    polygon.isEnv = is_env;
-    polygon.max_rect_begin = static_cast<int32_t>(rv_layer_data.max_rect_pool.size());
-    polygon.boundary_begin = static_cast<int32_t>(rv_layer_data.boundary_pool.size());
-    // Start at the lower left and traverse the rectangle counterclockwise.
-    const std::array<GTLPointInt, 4> vertices = {GTLPointInt(gtl::xl(rect), gtl::yl(rect)), GTLPointInt(gtl::xh(rect), gtl::yl(rect)),
-                                                 GTLPointInt(gtl::xh(rect), gtl::yh(rect)), GTLPointInt(gtl::xl(rect), gtl::yh(rect))};
-    polygon.hole_poly.set(vertices.begin(), vertices.end());
-    if (!need_polygon_only) {
-      rv_layer_data.max_rect_pool.push_back({rect, polygon_id, is_env});
-      polygon.updateMaxRectWidth(rect);
-      if (is_env) {
-        env_rect_rtree_inputs.emplace_back(rect, net_idx);
+  // Most nets have a few rectangles and a simple outline. The rest go through Boost.Polygon below.
+  union_rects.clear();
+  for (const auto* rects : {&env_rect_list, &result_rect_list}) {
+    for (const auto& rect : *rects) {
+      if (hasOpenArea(rect)) {
+        union_rects.push_back({gtl::xl(rect), gtl::yl(rect), gtl::xh(rect), gtl::yh(rect), rects == &env_rect_list});
       }
-      collectBoundaryEdges(polygon.hole_poly, false, polygon_id, rv_layer_data.boundary_pool);
-      polygon.max_rect_count = 1;
-      polygon.boundary_count = static_cast<int32_t>(rv_layer_data.boundary_pool.size()) - polygon.boundary_begin;
-    }
-  };
-  const size_t rect_count = env_rect_list.size() + result_rect_list.size();
-  if (rect_count == 1) {
-    const auto& rect = has_env ? env_rect_list.front() : result_rect_list.front();
-    if (hasOpenArea(rect)) {
-      routing_net.deferPolyset(rect);
-      append_rect(rect, has_env);
-      finish();
-      return;
     }
   }
-  if (rect_count >= 2 && rect_count <= 16) {
-    std::array<std::pair<GTLRectInt, bool>, 16> entries;
-    size_t count = 0;
-    for (const auto* rects : {&env_rect_list, &result_rect_list}) {
-      for (const auto& rect : *rects) {
-        if (hasOpenArea(rect)) {
-          entries[count++] = {rect, rects == &env_rect_list};
+  const bool need_env_max_rects = has_env && has_result && !need_polygon_only;
+  if (rect_union.build(union_rects, !need_polygon_only, need_env_max_rects)) {
+    // Environment rectangles follow the polygons unless result shapes touch them.
+    const bool index_env_max_rects
+        = need_env_max_rects && (rect_union.has_mixed_group() || env_rect_list.size() > 256 / result_rect_list.size());
+    if (index_env_max_rects) {
+      for (const UnionRect& rect : rect_union.get_env_max_rects()) {
+        env_rect_rtree_inputs.emplace_back(GTLRectInt(rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y), net_idx);
+      }
+    }
+    std::vector<GTLPointInt> vertices;
+    for (const RectUnion::Polygon& source : rect_union.get_polygons()) {
+      const int32_t polygon_id = static_cast<int32_t>(rv_layer_data.polygon_pool.size());
+      PolygonData& polygon = rv_layer_data.polygon_pool.emplace_back();
+      polygon.net_id = net_idx;
+      polygon.isEnv = source.is_env;
+      polygon.min_span = source.min_span;
+      polygon.max_rect_begin = static_cast<int32_t>(rv_layer_data.max_rect_pool.size());
+      polygon.boundary_begin = static_cast<int32_t>(rv_layer_data.boundary_pool.size());
+      const auto points = rect_union.get_points(source);
+      vertices.clear();
+      for (const UnionPoint& point : points) {
+        vertices.emplace_back(point.x, point.y);
+      }
+      polygon.hole_poly.set(vertices.begin(), vertices.end());
+      if (need_polygon_only) {
+        continue;
+      }
+      for (const UnionRect& rect : rect_union.get_max_rects(source)) {
+        const GTLRectInt gtl_rect(rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y);
+        rv_layer_data.max_rect_pool.push_back({gtl_rect, polygon_id, rect.is_env});
+        polygon.updateMaxRectWidth(gtl_rect);
+        if (source.is_env && !index_env_max_rects) {
+          env_rect_rtree_inputs.emplace_back(gtl_rect, net_idx);
         }
       }
+      collectOutlineEdges(points, polygon_id, rv_layer_data.boundary_pool);
+      polygon.max_rect_count = static_cast<int32_t>(rv_layer_data.max_rect_pool.size()) - polygon.max_rect_begin;
+      polygon.boundary_count = static_cast<int32_t>(rv_layer_data.boundary_pool.size()) - polygon.boundary_begin;
     }
-    std::span disjoint(entries.data(), count);
-    if (arePairwiseDisjoint(disjoint, [](const auto& entry) -> const auto& { return entry.first; })) {
-      std::ranges::sort(disjoint, {}, [](const auto& entry) { return std::pair{gtl::yh(entry.first), gtl::xh(entry.first)}; });
-      std::vector<GTLRectInt> deferred_rects;
-      deferred_rects.reserve(count);
-      for (const auto& [rect, is_env] : disjoint) {
-        append_rect(rect, is_env);
-        deferred_rects.push_back(rect);
-      }
-      routing_net.deferPolyset(std::move(deferred_rects));
-      finish();
-      return;
-    }
+    env_rect_list.insert(env_rect_list.end(), result_rect_list.begin(), result_rect_list.end());
+    routing_net.deferPolyset(std::move(env_rect_list));
+    finish();
+    return;
   }
 
   NetPrepareContext prepare_context;
@@ -443,7 +469,7 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
   finish();
 }
 
-void buildLayerSpatialIndexes(RVLayerData& rv_layer_data, const std::vector<std::pair<GTLRectInt, int32_t>>& env_rect_rtree_inputs)
+void buildLayerSpatialIndexes(RVLayerData& rv_layer_data, std::vector<IndexedRect> env_rect_rtree_inputs)
 {
   // Pool IDs are final here, so index inputs can be allocated exactly once.
   std::vector<IndexedRect> rect_inputs;
@@ -458,31 +484,53 @@ void buildLayerSpatialIndexes(RVLayerData& rv_layer_data, const std::vector<std:
     boundary_inputs.emplace_back(rv_layer_data.boundary_pool[i].edge, static_cast<int32_t>(i));
   }
 
-  rv_layer_data.rect_rtrees = decltype(rv_layer_data.rect_rtrees)(rect_inputs);
-  rv_layer_data.env_rect_rtree = decltype(rv_layer_data.env_rect_rtree)(env_rect_rtree_inputs);
-  rv_layer_data.boundary_rtrees = decltype(rv_layer_data.boundary_rtrees)(boundary_inputs);
+  rv_layer_data.rect_rtrees = decltype(rv_layer_data.rect_rtrees)(std::move(rect_inputs));
+  rv_layer_data.env_rect_rtree = decltype(rv_layer_data.env_rect_rtree)(std::move(env_rect_rtree_inputs));
+  rv_layer_data.boundary_rtrees = decltype(rv_layer_data.boundary_rtrees)(std::move(boundary_inputs));
   rv_layer_data.cut_rtrees = decltype(rv_layer_data.cut_rtrees)(rv_layer_data.cut_pool);
 }
 
 struct MetalShortInputs
 {
-  std::map<int32_t, GTLPolySetInt> mixed_metal;
+  std::map<int32_t, std::vector<GTLRectInt>> mixed_metal;
   std::vector<GTLRectInt> obs_rects;
 };
 
-void buildMetalShortSpatialIndexes(RVLayerData& rv_layer_data, MetalShortInputs& inputs)
+// Replaces overlapping rectangles by the maximum rectangles of their union.
+void mergeToMaxRects(std::vector<GTLRectInt>& rects, RectUnion& rect_union, std::vector<UnionRect>& union_rects)
+{
+  union_rects.clear();
+  for (const GTLRectInt& rect : rects) {
+    if (hasOpenArea(rect)) {
+      union_rects.push_back({gtl::xl(rect), gtl::yl(rect), gtl::xh(rect), gtl::yh(rect), true});
+    }
+  }
+  if (rect_union.build(union_rects, false, true)) {
+    rects.clear();
+    for (const UnionRect& rect : rect_union.get_env_max_rects()) {
+      rects.emplace_back(rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y);
+    }
+    return;
+  }
+  GTLPolySetInt polyset;
+  polyset.insert(rects.begin(), rects.end());
+  rects.clear();
+  gtl::get_max_rectangles(rects, polyset);
+}
+
+void buildMetalShortSpatialIndexes(RVLayerData& rv_layer_data, MetalShortInputs& inputs, RectUnion& rect_union,
+                                   std::vector<UnionRect>& union_rects)
 {
   std::vector<IndexedRect> metal_rtree_inputs;
-  std::vector<GTLRectInt> max_rect_list;
   for (const auto& [net_idx, net] : rv_layer_data.nets) {
     if (!net.has_obs) {
       for (const auto& max_rect : rv_layer_data.getMaxRects(net)) {
         metal_rtree_inputs.emplace_back(max_rect.rect, net_idx);
       }
     } else if (net.has_non_obs) {
-      max_rect_list.clear();
-      gtl::get_max_rectangles(max_rect_list, inputs.mixed_metal.at(net_idx));
-      for (const auto& max_rect : max_rect_list) {
+      auto& metal_rects = inputs.mixed_metal.at(net_idx);
+      mergeToMaxRects(metal_rects, rect_union, union_rects);
+      for (const auto& max_rect : metal_rects) {
         metal_rtree_inputs.emplace_back(max_rect, net_idx);
       }
     }
@@ -492,10 +540,7 @@ void buildMetalShortSpatialIndexes(RVLayerData& rv_layer_data, MetalShortInputs&
   auto& obs_rects = inputs.obs_rects;
   std::erase_if(obs_rects, [](const auto& rect) { return !hasOpenArea(rect); });
   if (obs_rects.size() > 16 || !arePairwiseDisjoint(obs_rects, std::identity{})) {
-    GTLPolySetInt obs_polyset;
-    obs_polyset.insert(obs_rects.begin(), obs_rects.end());
-    obs_rects.clear();
-    gtl::get_max_rectangles(obs_rects, obs_polyset);
+    mergeToMaxRects(obs_rects, rect_union, union_rects);
   }
   rv_layer_data.metal_short_obs_rtree = RectRTree(obs_rects);
 }
@@ -1182,13 +1227,16 @@ void RuleValidator::prepareRVCluster(RVCluster& rv_cluster, const ids::Verificat
         if (shape->get_is_obs()) {
           metal_short_inputs[shape->get_layer_idx()].obs_rects.push_back(DRCUTIL.convertToGTLRectInt(shape->get_rect()));
         } else if (layer.nets.at(shape->get_net_idx()).has_obs) {
-          metal_short_inputs[shape->get_layer_idx()].mixed_metal[shape->get_net_idx()] += DRCUTIL.convertToGTLRectInt(shape->get_rect());
+          auto& mixed_metal = metal_short_inputs[shape->get_layer_idx()].mixed_metal[shape->get_net_idx()];
+          mixed_metal.push_back(DRCUTIL.convertToGTLRectInt(shape->get_rect()));
         }
       }
     }
   }
 
   // Each layer owns flat geometry pools and the indexes that refer to them.
+  RectUnion rect_union;
+  std::vector<UnionRect> union_rects;
   for (auto& layer_entry : layer_data) {
     RVLayerData& rv_layer_data = layer_entry.second;
     size_t env_rect_count = 0;
@@ -1199,13 +1247,14 @@ void RuleValidator::prepareRVCluster(RVCluster& rv_cluster, const ids::Verificat
     std::vector<std::pair<GTLRectInt, int32_t>> env_rect_rtree_inputs;
     env_rect_rtree_inputs.reserve(env_rect_count);
     for (auto& [net_idx, routing_net] : rv_layer_data.nets) {
-      prepareRoutingNet(net_idx, routing_net, rv_layer_data, env_rect_rtree_inputs, need_polygon_only, need_metal_short);
+      prepareRoutingNet(net_idx, routing_net, rv_layer_data, env_rect_rtree_inputs, need_polygon_only, need_metal_short, rect_union,
+                        union_rects);
     }
     if (!need_polygon_only) {
-      buildLayerSpatialIndexes(rv_layer_data, env_rect_rtree_inputs);
+      buildLayerSpatialIndexes(rv_layer_data, std::move(env_rect_rtree_inputs));
     }
     if (auto inputs = metal_short_inputs.find(layer_entry.first); inputs != metal_short_inputs.end()) {
-      buildMetalShortSpatialIndexes(rv_layer_data, inputs->second);
+      buildMetalShortSpatialIndexes(rv_layer_data, inputs->second, rect_union, union_rects);
     }
   }
 }

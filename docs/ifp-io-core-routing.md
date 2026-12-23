@@ -1,8 +1,8 @@
 # IO-core power routing policy
 
 The dedicated `PDNGenerator::buildIOCoreConnect()` connector permits only
-straight `IOWIRE` paths: collinear same-layer `direct_extension`, OpenROAD
-`PadDirectConnectionStraps`-style preferred-direction `cross_layer_bridge`
+straight `IOWIRE` paths: collinear same-layer `direct_extension`,
+preferred-direction `cross_layer_bridge`
 landing a legal via stack onto an orthogonal core stripe, and fallback
 same-layer `straight_bridge`. Manhattan bends, same-layer detours and
 layer-change detours remain disabled; there is no configuration switch to
