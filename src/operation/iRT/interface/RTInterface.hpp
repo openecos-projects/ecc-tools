@@ -16,8 +16,6 @@
 // ***************************************************************************************
 #pragma once
 
-#include "EarlyRouteCongestionGrid.hpp"
-
 #include <any>
 #include <array>
 #include <cstdint>
@@ -30,9 +28,9 @@
 #include <vector>
 
 #include "../../../database/interaction/RT_DRC/ids.hpp"
+#include "EarlyRouteCongestionGrid.hpp"
 
 #if 1  // 前向声明
-
 
 namespace irt {
 class Database;
@@ -61,11 +59,6 @@ class TAPanel;
 class PlanarCoord;
 enum class MacroPinEdge;
 }  // namespace irt
-
-namespace ecc_feature {
-class RTSummary;
-class FeatureManager;
-}  // namespace ecc_feature
 
 #endif
 
@@ -169,7 +162,10 @@ class RTInterface
   static void loadBaseGRCheckpoint(const std::filesystem::path& directory, GlobalRouter& router);
 
   static RTInterface* _rt_interface_instance;
-  const std::unordered_set<std::string>* ecoDirtyNets() const { return _eco_dirty_nets_enabled ? &_eco_dirty_nets : nullptr; }
+  const std::unordered_set<std::string>* ecoDirtyNets() const
+  {
+    return _eco_dirty_nets_enabled ? &_eco_dirty_nets : nullptr;
+  }
   bool _eco_dirty_nets_enabled = false;
   bool _eco_routing_succeeded = false;
   std::unordered_set<std::string> _eco_dirty_nets;

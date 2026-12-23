@@ -52,20 +52,16 @@
 #include "ClockLayout.hh"
 #include "Config.hh"
 #include "ConstraintBudgets.hh"
-#include "FastSTA.hh"
 #include "EccdbFixture.hh"
-#include "adapters/common/TimingPinLocation.h"
-#include "data_manager/io/CtsDesignSource.hh"
-#include "data_manager/io/CtsTimingSource.hh"
-#include "io/def/DefDesignExporter.h"
-#include "io/verilog/VerilogNetlistExporter.h"
-#include "service/geometry/PhysicalDesignService.h"
-#include "session/ChipSession.h"
+#include "FastSTA.hh"
 #include "Logger.hh"
 #include "QOR.hh"
 #include "ReplayCapture.h"
+#include "adapters/common/TimingPinLocation.h"
 #include "data_manager/DataManager.hh"
 #include "data_manager/adapter/fast_sta/state/FastSTAClockState.hh"
+#include "data_manager/io/CtsDesignSource.hh"
+#include "data_manager/io/CtsTimingSource.hh"
 #include "data_manager/io/Wrapper.hh"
 #include "design/CellPlacement.hh"
 #include "design/Clock.hh"
@@ -74,18 +70,20 @@
 #include "design/InstEditAuthority.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-
 #include "evaluation/Evaluation.hh"
 #include "evaluation/metrics/ClockQORMetricCollector.hh"
 #include "gtest/gtest.h"
-
 #include "instantiation/Instantiation.hh"
+#include "io/def/DefDesignExporter.h"
+#include "io/verilog/VerilogNetlistExporter.h"
 #include "module/synthesis/Synthesis.hh"
 #include "module/synthesis/realization/ClockNetlistOps.hh"
 #include "output/Output.hh"
 #include "routing/Router.hh"
 #include "routing/legalization/ClockCellPlacement.hh"
 #include "routing/route_geometry/ClockRouteObstacles.hh"
+#include "service/geometry/PhysicalDesignService.h"
+#include "session/ChipSession.h"
 #include "summary/StageSummary.hh"
 #include "synthesis/realization/ClockLayoutProjection.hh"
 
@@ -1484,7 +1482,7 @@ void PopulateRepresentativeSession(std::size_t inst_count)
   }
 }
 
-void ExpectCTSSummary(const ecc_feature::CTSSummary& actual, const ecc_feature::CTSSummary& expected)
+void ExpectCTSSummary(const icts::CTSSummary& actual, const icts::CTSSummary& expected)
 {
   EXPECT_EQ(actual.buffer_num, expected.buffer_num);
   EXPECT_EQ(actual.buffer_area, expected.buffer_area);

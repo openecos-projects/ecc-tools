@@ -26,10 +26,10 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
-#include "../../../feature/database/feature_icts.h"
 #include "CTSStatus.hh"
 
 namespace icts {
@@ -40,10 +40,21 @@ class CtsDesignSource;
 
 #define CTS_API_INST (icts::CTSAPI::getInst())
 
+struct CTSSummary
+{
+  std::int32_t buffer_num = 0;
+  std::optional<double> buffer_area = std::nullopt;
+  std::int32_t clock_path_min_buffer = 0;
+  std::int32_t clock_path_max_buffer = 0;
+  std::int32_t max_level_of_clock_tree = 0;
+  std::int32_t max_clock_wirelength = 0;
+  double total_clock_wirelength = 0.0;
+};
+
 struct CTSSummaryResult
 {
   CTSStatus status;
-  ecc_feature::CTSSummary summary;
+  CTSSummary summary;
 
   auto ok() const -> bool { return status.ok(); }
 };
@@ -174,7 +185,7 @@ class CTSAPI
   static auto lastStatusSnapshot() -> CTSStatusSnapshot;
   static auto initDiagnostics() -> std::vector<std::string>;
 
-  // Feature API
+  // Summary and clock exports
   static auto outputSummary() -> QorSummary;
   static auto outputClockTiming() -> std::vector<CTSTimingClock>;
   static auto outputSummaryResult() -> CTSSummaryResult;

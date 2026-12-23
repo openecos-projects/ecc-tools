@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "ClockLeafTiming.hh"
 #include "Design.hh"
 #include "FastSTA.hh"
 #include "LogTable.hh"
@@ -40,7 +41,6 @@
 #include "config/Config.hh"
 #include "data_manager/DataManager.hh"
 #include "design/Clock.hh"
-#include "ClockLeafTiming.hh"
 #include "design/Inst.hh"
 #include "evaluation/Evaluation.hh"
 #include "instantiation/Instantiation.hh"
@@ -60,9 +60,9 @@ void logFlowRuntime(const Monitor& monitor)
   CTSLOG.info(Loc::current(), "CTS flow runtime: elapsed_s=", monitor.getElapsedSeconds(), ", cpu_s=", monitor.getCPUSeconds());
 }
 
-auto buildFeatureSummary(const QorSummary& qor_summary) -> ecc_feature::CTSSummary
+auto buildCTSSummary(const QorSummary& qor_summary) -> CTSSummary
 {
-  ecc_feature::CTSSummary summary{};
+  CTSSummary summary{};
   summary.buffer_num = qor_summary.final_clock_buffer_count;
   summary.buffer_area = qor_summary.final_buffer_area_um2;
   summary.clock_path_min_buffer = qor_summary.clock_path_min_buffer;
@@ -356,7 +356,7 @@ auto CTSAPI::outputSummaryResult() -> CTSSummaryResult
     };
   };
   try {
-    return {.status = {}, .summary = buildFeatureSummary(CTSDM.getEvaluationState().summary)};
+    return {.status = {}, .summary = buildCTSSummary(CTSDM.getEvaluationState().summary)};
   } catch (const std::exception& ex) {
     return fail(ex.what());
   } catch (...) {
