@@ -17,6 +17,7 @@
 #include "MacroPlacer.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
@@ -143,7 +144,13 @@ void MacroPlacer::placeMacros()
   opts.connectivity = &conn;
   opts.die_um = conn.boundary_die_um;
   opts.has_die = database.get_die().get_width() > 0 && database.get_die().get_height() > 0;
+  const auto buffer_access = mp::buildBufferAccessContext(database, config, plan, getMinPGChannelWidth(true));
+  std::string reach_source;
+  opts.buffer_reach_um = mp::resolveBufferReach(config, plan, &reach_source);
+  opts.buffer_access = buffer_access.get();
+  const auto place_start = std::chrono::steady_clock::now();
   const auto result = mp::placeDrcAware(macros, opts);
+  const double place_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - place_start).count();
 
   for (size_t i = 0; i < result.macros.size(); ++i) {
     const auto& macro = result.macros[i];
@@ -161,10 +168,20 @@ void MacroPlacer::placeMacros()
     _placed_macro_list.push_back(&cell);
   }
   checkMacroInCore();
+  const auto eval_start = std::chrono::steady_clock::now();
+  const auto access = mp::evaluateBufferAccess(result.macros, *buffer_access, opts.buffer_reach_um.value_or(0.0), true);
+  const double eval_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - eval_start).count();
+  const std::string worst_name = access.worst_macro_index >= 0 && access.worst_macro_index < static_cast<int>(result.macros.size())
+                                     ? result.macros[access.worst_macro_index].name
+                                     : "none";
   FPLOG.info(Loc::current(), "Macro placement strategy: ", result.strategy, ", macros: ", macros.size(), ", arrays: ", result.array_count,
              ", regime: ", config.macro_adaptive_halo_spacing ? plan.regime : "static", ", spacing (um): ", result.used_spacing_um,
              ", halo (um): ", opts.halo_um, ", pin halo (um): ", opts.pin_halo_um, ", edge inset (um): ", opts.edge_inset_um,
-             ", row aligned: ", result.row_aligned_count, ", solve time (s): ", solve_seconds);
+             ", row aligned: ", result.row_aligned_count, ", solve time (s): ", solve_seconds, ", place time (s): ", place_seconds);
+  FPLOG.info(Loc::current(), "Macro buffer access (estimated): reach (um): ", opts.buffer_reach_um.value_or(0.0), " (", reach_source,
+             "), max distance (um): ", access.max_distance_um, ", p95 distance (um): ", access.p95_distance_um, ", excess: ", access.excess,
+             ", violating: ", access.violating_count, ", worst macro: ", worst_name, ", bands: ", access.band_count,
+             ", has capacity: ", access.has_capacity ? "true" : "false", ", eval time (ms): ", eval_ms);
 }
 
 // Build halos and routing blockages for placed macros and cut placement rows.
@@ -207,7 +224,7 @@ void MacroPlacer::place()
   if (config.macro_sole_layer_blockage) {
     database.get_macro_routing_blockage_list() = mp::computeSoleLayerBlockages(database, config);
   }
-  cutRowList();
+  cutRowList(&plan);
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -327,7 +344,7 @@ void MacroPlacer::checkPlacedCells(const std::vector<Row>& usable_rows)
   }
 }
 
-void MacroPlacer::cutRowList()
+void MacroPlacer::cutRowList(const mp::AdaptiveHaloPlan* halo_plan)
 {
   Database& database = FPDM.getDatabase();
   std::vector<PlanarRect> halos;
@@ -366,13 +383,74 @@ void MacroPlacer::cutRowList()
   if (!database.get_row_list().empty() && usable_row_list.empty()) {
     FPLOG.error(Loc::current(), "No usable rows remain after reserving the configured PG channel.");
   }
+  std::shared_ptr<const mp::BufferAccessContext> buffer_access;
+  std::optional<double> reach_um;
+  std::string reach_source;
+  if (!_placed_macro_list.empty() && !usable_row_list.empty() && database.get_micron_dbu() > 0) {
+    const auto& config = FPDM.getConfig();
+    const double dbu = static_cast<double>(database.get_micron_dbu());
+    mp::AdaptiveHaloPlan plan = halo_plan ? *halo_plan : mp::AdaptiveHaloPlan{};
+    if (plan.row_height_um <= 0.0) {
+      plan.row_height_um = usable_row_list.front().get_height() / dbu;
+    }
+    // Build buffer-access context from uncut rows before updating database row_list.
+    buffer_access = mp::buildBufferAccessContext(database, config, plan, min_channel_width);
+    reach_um = mp::resolveBufferReach(config, plan, &reach_source);
+  }
   database.set_row_list(usable_row_list);
   database.set_new_row_list(usable_row_list);
+
+  if (buffer_access) {
+    const double dbu = static_cast<double>(database.get_micron_dbu());
+    mp::Macros placed_macros;
+    placed_macros.reserve(_placed_macro_list.size());
+    const auto& instances = database.get_instance_list();
+    for (const auto* cell : _placed_macro_list) {
+      if (mp::outsideCore(*cell, database.get_core())) {
+        continue;
+      }
+      auto master = database.get_cell_master_map().find(cell->get_master_name());
+      if (master != database.get_cell_master_map().end() && mp::isPeripheral(master->second)) {
+        continue;
+      }
+      const auto& rect = cell->get_bounding_rect();
+      mp::MPMacro macro;
+      if (!instances.empty() && cell >= instances.data() && cell < instances.data() + instances.size()) {
+        macro.instance_idx = static_cast<int>(cell - instances.data());
+      }
+      macro.name = cell->get_name();
+      macro.master_name = cell->get_master_name();
+      macro.x = rect.get_ll_x() / dbu;
+      macro.y = rect.get_ll_y() / dbu;
+      macro.w = rect.get_width() / dbu;
+      macro.h = rect.get_height() / dbu;
+      macro.orient = cell->get_orient();
+      if (master != database.get_cell_master_map().end()) {
+        macro.pin_side = mp::localPinSide(master->second);
+        macro.pin_count = master->second.get_signal_pin_count();
+      }
+      placed_macros.push_back(std::move(macro));
+    }
+    if (!placed_macros.empty()) {
+      const auto actual = mp::evaluateBufferAccessOnRows(placed_macros, usable_row_list, database, *buffer_access, reach_um.value_or(0.0), true);
+      const std::string worst_name = actual.worst_macro_index >= 0 && actual.worst_macro_index < static_cast<int>(placed_macros.size())
+                                         ? placed_macros[actual.worst_macro_index].name
+                                         : "none";
+      FPLOG.info(Loc::current(), "Macro buffer access (actual rows): reach (um): ", reach_um.value_or(0.0), " (", reach_source,
+                 "), max distance (um): ", actual.max_distance_um, ", p95 distance (um): ", actual.p95_distance_um, ", excess: ", actual.excess,
+                 ", violating: ", actual.violating_count, ", worst macro: ", worst_name, ", bands: ", actual.band_count,
+                 ", has capacity: ", actual.has_capacity ? "true" : "false");
+      if (!actual.has_capacity || actual.violating_count > 0) {
+        FPLOG.warn(Loc::current(), actual.violating_count, " macro(s) exceed buffer reach ", reach_um.value_or(0.0),
+                   " um on usable rows (max=", actual.max_distance_um, " um, worst=", worst_name, ").");
+      }
+    }
+  }
 }
 
-int32_t MacroPlacer::getMinPGChannelWidth()
+int32_t MacroPlacer::getMinPGChannelWidth(bool assume_macros)
 {
-  if (_placed_macro_list.empty()) {
+  if (!assume_macros && _placed_macro_list.empty()) {
     return 0;
   }
   Database& database = FPDM.getDatabase();
