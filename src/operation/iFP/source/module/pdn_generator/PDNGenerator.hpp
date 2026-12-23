@@ -47,6 +47,7 @@ class PDNGenerator
   static void destroyInst();
   // function
   void generate();
+  void outputPowerLocation(PGModel& pg_model);
 
  private:
   // self
@@ -129,8 +130,6 @@ class PDNGenerator
   void validatePGConnectivity(PGModel& pg_model);
   std::vector<bool> getSupplyReachability(const PGModel& pg_model);
   PGConnectivity buildPGConnectivity();
-
-  void outputPowerLocation(PGModel& pg_model);
 
   std::vector<Instance*> _placed_macro_list;
   std::unordered_map<const Instance*, int32_t> _macro_top_layer_order;
