@@ -61,10 +61,9 @@ class PDNGenerator
   // function
 
   void generatePDN(PGModel& pg_model);
-  void pruneDeadEndStripes();
   void trimStripeEnds(bool preserve_io_core_ends = true, const std::string& report_name = "stripe_trim.rpt");
   void trimDanglingFollowPins();
-  void pruneUnneededMacroGapStripes();
+  void pruneRedundantStripes(const PGModel& pg_model);
 
   void buildPGNet(PGModel& pg_model);
   void classifyDedicatedPGNets(PGModel& pg_model);
@@ -77,9 +76,9 @@ class PDNGenerator
   void mergeOverlappingViaStacks();
   RoutingLayer* findRoutingLayer(std::string layer_name);
   void addLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
-                      int32_t end_y, bool mark_macro_gap_candidates = false);
+                      int32_t end_y, bool mark_macro_cut_candidates = false);
   void addUnblockedLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y,
-                               int32_t end_x, int32_t end_y, bool macro_gap_candidate = false);
+                               int32_t end_x, int32_t end_y, bool macro_cut_candidate = false);
   std::vector<std::pair<int32_t, int32_t>> getMacroBlockageIntervalList(std::string layer_name, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
                                                                         int32_t end_y, bool allow_perimeter_channel = true);
   PlanarRect getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing = 0, bool allow_perimeter_channel = true);

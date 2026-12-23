@@ -91,7 +91,6 @@ void PDNGenerator::generatePDN(PGModel& pg_model)
   alignStripeSegmentList();
   captureReplay("stripes", "PDN");
   initPowerLayerPair(pg_model);
-  pruneDeadEndStripes();
   buildLayerConnect(pg_model);
   buildMacroConnect(pg_model);
   // Repair needs the full mesh span; IO routing needs the trimmed endpoints.
@@ -105,10 +104,11 @@ void PDNGenerator::generatePDN(PGModel& pg_model)
   trimStripeEnds(false, "stripe_trim_after_io.rpt");
   mergeOverlappingViaStacks();
   trimDanglingFollowPins();
-  pruneUnneededMacroGapStripes();
+  FPI.resetPGViaAdjustment();
+  FPI.adjustPGLineSegmentListByViaEnclosure();
+  pruneRedundantStripes(pg_model);
   if (!pg_model.get_dedicated_pg_connections().empty()) {
     // Stabilize base PDN geometry before dedicated routing measures free space.
-    FPI.resetPGViaAdjustment();
     FPI.adjustPGLineSegmentListByViaEnclosure();
     buildDedicatedPGConnect(pg_model);
   }

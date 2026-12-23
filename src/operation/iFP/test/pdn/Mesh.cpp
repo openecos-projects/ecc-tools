@@ -617,6 +617,14 @@ bool testMacroGapStripePruning(const std::string& directory)
            && passed;
   passed = check(!hasVia("VDD", "MET4", "MET5", 150000, 215000), "The exclusive via of a removed macro-gap stripe must be removed") && passed;
   passed = check(hasHorizontalSegmentSpanning("MET5", 215000, 0, 400000), "Removing a macro-gap stripe must not trim the upper stripe") && passed;
+  bool upper_endpoints_intact = false;
+  for (const PGSegment& seg : FPDM.getDatabase().get_pg_segment_list()) {
+    if (seg.get_type() == PGSegmentType::kStripe && seg.get_layer_name() == "MET5" && seg.get_start_y() == 215000 && seg.get_ll_x() == 0
+        && seg.get_ur_x() == 400000) {
+      upper_endpoints_intact = true;
+    }
+  }
+  passed = check(upper_endpoints_intact, "Removing a macro-gap stripe must preserve exact upper stripe endpoints") && passed;
   passed = checkPowerFile(directory, {}, "MET4", "MET5") && passed;
 
   init_macro_gap_mesh(107.25);
@@ -857,6 +865,215 @@ bool testStripeEndKeepsCollinearIoWire(const std::string& directory)
   return passed;
 }
 
+bool testRedundantStripePruning(const std::string& directory)
+{
+  auto init_stack_fixture = [&]() {
+    FPDM.getConfig() = Config();
+    FPDM.getDatabase() = Database();
+    FPDM.getConfig().pg_temp_directory_path = directory + "/";
+    FPDM.getDatabase().set_micron_dbu(1000);
+    FPDM.getDatabase().get_core().set_rect(0, 0, 300000, 300000);
+
+    PGGlobalConnect power;
+    power.set_net_name("VDD");
+    power.set_pin_name("VDD");
+    power.set_net_type(PGNetType::kPower);
+    FPDM.getConfig().pg_connect_list.push_back(power);
+    PGGlobalConnect ground;
+    ground.set_net_name("VSS");
+    ground.set_pin_name("VSS");
+    ground.set_net_type(PGNetType::kGround);
+    FPDM.getConfig().pg_connect_list.push_back(ground);
+
+    addLayer("MET1", 1, Direction::kHorizontal);
+    addLayer("MET4", 4, Direction::kVertical);
+    addLayer("MET5", 5, Direction::kHorizontal);
+    addLayer("MET6", 6, Direction::kVertical);
+    addLayer("RDL", 7, Direction::kHorizontal);
+  };
+  auto add_stripe_cfg = [](const std::string& layer, double width, double pitch, double offset) {
+    PGStripe stripe;
+    stripe.set_layer_name(layer);
+    stripe.set_width_micron(width);
+    stripe.set_pitch_micron(pitch);
+    stripe.set_offset_micron(offset);
+    FPDM.getConfig().pg_stripe_list.push_back(stripe);
+  };
+  auto add_generated_stripe = [](const std::string& net, const std::string& layer, int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t width,
+                                 bool macro_cut = false) {
+    addLine(net, layer, PGSegmentType::kStripe, x1, y1, x2, y2, width);
+    PGSegment& seg = FPDM.getDatabase().get_pg_segment_list().back();
+    seg.set_generated(true);
+    if (macro_cut) {
+      seg.mark_macro_cut_stripe();
+    }
+  };
+
+  bool passed = true;
+
+  // 1. End-to-end macro clipping on topmost layer (RDL):
+  //    - VSS east fragment has 1 top via -> removed by Tier A.
+  //    - VDD east fragment (20um < 35um width) has 2 redundant top vias -> removed by Tier B.
+  //    - Full-width RDL stripes above the macro survive and power.ploc drops the 3 island vias.
+  init_stack_fixture();
+  {
+    Instance macro;
+    macro.set_name("M_BLOCK");
+    macro.set_macro(true);
+    macro.set_placed(true);
+    macro.set_bounding_rect(100000, 20000, 270000, 120000);
+    macro.get_placement_halo_rect().set_rect(97000, 17000, 273000, 123000);
+    macro.get_routing_halo_rect().set_rect(97000, 17000, 273000, 123000);
+    InstancePinShape obs;
+    obs.set_pin_name("DUMMY");
+    obs.set_layer_name("RDL");
+    obs.set_rect(100000, 20000, 270000, 120000);
+    macro.get_pin_shape_list().push_back(obs);
+    FPDM.getDatabase().get_instance_list().push_back(macro);
+  }
+  add_stripe_cfg("MET6", 4.0, 16.0, 20.0);
+  add_stripe_cfg("RDL", 35.0, 90.0, 30.0);
+  addConnect("MET6", "RDL");
+  FPPG.generate();
+  passed = check(!hasHorizontalSegmentSpanning("RDL", 47500, 273000, 300000), "Aspect-inverted 2-via RDL island east of macro must be removed") && passed;
+  passed = check(!hasHorizontalSegmentSpanning("RDL", 137500, 273000, 300000),
+                 "Transversely clipped aspect-inverted 2-via RDL island east of macro must be removed")
+           && passed;
+  passed = check(!hasHorizontalSegmentSpanning("RDL", 92500, 273000, 300000), "Single-via RDL dead-end cap east of macro must be removed") && passed;
+  passed = check(!hasVia("VDD", "MET6", "RDL", 278000, 47500) && !hasVia("VDD", "MET6", "RDL", 294000, 47500)
+                     && !hasVia("VDD", "MET6", "RDL", 278000, 137500) && !hasVia("VDD", "MET6", "RDL", 294000, 137500),
+                 "Exclusive top vias of removed Tier B RDL islands must be removed")
+           && passed;
+  passed = check(!hasVia("VSS", "MET6", "RDL", 286000, 92500), "Exclusive top via of removed Tier A RDL cap must be removed") && passed;
+  passed = check(hasHorizontalSegmentSpanning("RDL", 227500, 0, 300000) && hasHorizontalSegmentSpanning("RDL", 182500, 0, 300000),
+                 "Uncut full-width RDL stripes must remain intact")
+           && passed;
+  passed = check(hasVia("VDD", "MET6", "RDL", 278000, 227500) && hasVia("VDD", "MET6", "RDL", 294000, 227500) && hasVia("VSS", "MET6", "RDL", 286000, 182500),
+                 "Surviving RDL-to-MET6 connections above the macro must remain intact")
+           && passed;
+  {
+    std::ifstream ploc(directory + "/power.ploc");
+    const std::string ploc_text{std::istreambuf_iterator<char>(ploc), std::istreambuf_iterator<char>()};
+    passed = check(ploc_text.find(" 278 47.5 RDL VDD") == std::string::npos && ploc_text.find(" 294 47.5 RDL VDD") == std::string::npos
+                       && ploc_text.find(" 278 137.5 RDL VDD") == std::string::npos && ploc_text.find(" 294 137.5 RDL VDD") == std::string::npos
+                       && ploc_text.find(" 286 92.5 RDL VSS") == std::string::npos,
+                   "Removed RDL islands must not emit power.ploc sources")
+             && passed;
+    passed = check(ploc_text.find(" 278 227.5 RDL VDD") != std::string::npos && ploc_text.find(" 294 227.5 RDL VDD") != std::string::npos
+                       && ploc_text.find(" 286 182.5 RDL VSS") != std::string::npos,
+                   "Surviving RDL-to-MET6 vias must remain in power.ploc")
+             && passed;
+  }
+
+  // 2. Bottom-layer Tier A 1-via dot whose opposite-side via enclosure overlaps
+  //    an adjacent VIA5 via independently supported by the surviving MET5 trunk.
+  init_stack_fixture();
+  addConnect("MET4", "MET5");
+  addConnect("MET5", "MET6");
+  add_generated_stripe("VSS", "MET5", 0, 50000, 300000, 50000, 1000, false);
+  add_generated_stripe("VSS", "MET6", 101000, 0, 101000, 300000, 4000, false);
+  add_generated_stripe("VSS", "MET4", 100000, 49500, 100000, 50500, 1000, true);
+  FPPG.generate();
+  passed = check(!hasVerticalSegmentSpanning("VSS", "MET4", 100000, 49500, 50500),
+                 "Single-via MET4 dot with overlapping opposite-side VIA5 enclosure must be removed")
+           && passed;
+  passed = check(!hasVia("VSS", "MET4", "MET5", 100000, 50000), "Exclusive VIA4 of removed MET4 dot must be removed") && passed;
+  passed = check(hasVia("VSS", "MET5", "MET6", 101000, 50000), "Independently supported overlapping VIA5 via must remain") && passed;
+
+  // 3. Opposite-side via overlapping an unsupported off-stripe via must preserve the candidate.
+  init_stack_fixture();
+  addConnect("MET4", "MET5");
+  add_generated_stripe("VSS", "MET5", 0, 50000, 300000, 50000, 1000, false);
+  add_generated_stripe("VSS", "MET4", 100000, 49500, 100000, 50500, 1000, true);
+  addVia("VSS", "MET4", "MET5", 100000, 50000, 1000, 1400);
+  addVia("VSS", "MET5", "MET6", 100000, 51000, 800, 800);
+  FPPG.generate();
+  passed = check(hasVerticalSegmentSpanning("VSS", "MET4", 100000, 49500, 50500),
+                 "A stripe whose via supports an off-stripe overlapping via must remain")
+           && passed;
+
+  // 4. Tier B negative: aspect-inverted top-layer bridge with NO alternate path must remain.
+  init_stack_fixture();
+  addConnect("MET6", "RDL");
+  add_generated_stripe("VDD", "MET6", 278000, 0, 278000, 300000, 4000, false);
+  add_generated_stripe("VDD", "MET6", 294000, 0, 294000, 300000, 4000, false);
+  add_generated_stripe("VDD", "RDL", 276000, 47500, 296000, 47500, 35000, true);
+  FPPG.generate();
+  passed = check(hasHorizontalSegmentSpanning("RDL", 47500, 276000, 296000),
+                 "An aspect-inverted top-layer bridge with no alternate path must remain")
+           && passed;
+
+  // 5. Two parallel redundant Tier B bridges: sequential G - D check must preserve one bridge.
+  init_stack_fixture();
+  addConnect("MET6", "RDL");
+  add_generated_stripe("VDD", "MET6", 278000, 0, 278000, 300000, 4000, false);
+  add_generated_stripe("VDD", "MET6", 294000, 0, 294000, 300000, 4000, false);
+  add_generated_stripe("VDD", "RDL", 276000, 47500, 296000, 47500, 35000, true);
+  add_generated_stripe("VDD", "RDL", 276000, 137500, 296000, 137500, 35000, true);
+  FPPG.generate();
+  int32_t surviving_parallel_bridges = 0;
+  for (const PGSegment& seg : FPDM.getDatabase().get_pg_segment_list()) {
+    if (seg.get_type() == PGSegmentType::kStripe && seg.get_layer_name() == "RDL" && seg.get_net_name() == "VDD") {
+      ++surviving_parallel_bridges;
+    }
+  }
+  passed = check(surviving_parallel_bridges == 1, "Sequential deletion of two parallel redundant bridges must preserve exactly one bridge") && passed;
+
+  // 6. Interlayer coupler (connects both lower MET4 and upper MET6) must remain.
+  init_stack_fixture();
+  addConnect("MET4", "MET5");
+  addConnect("MET5", "MET6");
+  add_generated_stripe("VSS", "MET4", 278000, 0, 278000, 300000, 1000, false);
+  add_generated_stripe("VSS", "MET6", 286000, 0, 286000, 300000, 4000, false);
+  add_generated_stripe("VSS", "MET5", 0, 200000, 300000, 200000, 1000, false);
+  add_generated_stripe("VSS", "MET5", 276000, 50000, 288000, 50000, 1000, true);
+  FPPG.generate();
+  passed = check(hasHorizontalSegmentSpanning("MET5", 50000, 276000, 288000), "A short macro-cut interlayer coupler must remain") && passed;
+
+  // 7. Single-via macro-cut top-layer fragment touching an IO PG port must remain.
+  init_stack_fixture();
+  addConnect("MET6", "RDL");
+  add_generated_stripe("VSS", "MET6", 286000, 0, 286000, 300000, 4000, false);
+  add_generated_stripe("VSS", "RDL", 0, 182500, 300000, 182500, 35000, false);
+  add_generated_stripe("VSS", "RDL", 284000, 92500, 288000, 92500, 35000, true);
+  {
+    Net io_net;
+    io_net.set_name("VSS");
+    NetPin io_net_pin;
+    io_net_pin.set_pin_name("VSS_BUMP");
+    io_net_pin.set_io(true);
+    io_net.get_net_pin_list().push_back(io_net_pin);
+    FPDM.getDatabase().get_net_list().push_back(io_net);
+    IOPin io_pin;
+    io_pin.set_name("VSS_BUMP");
+    io_pin.set_placed(true);
+    IOPort io_port;
+    io_port.set_layer_name("RDL");
+    io_port.set_rect(285000, 91500, 287000, 93500);
+    io_pin.get_port_list().push_back(io_port);
+    FPDM.getDatabase().get_io_pin_name_to_idx_map()["VSS_BUMP"] = 0;
+    FPDM.getDatabase().get_io_pin_list().push_back(io_pin);
+  }
+  FPPG.generate();
+  passed = check(hasHorizontalSegmentSpanning("RDL", 92500, 284000, 288000),
+                 "A single-via macro-cut top-layer fragment carrying an IO PG port must remain")
+           && passed;
+
+  // 8. Last required supply reference on a net with a follow-pin rail must remain.
+  init_stack_fixture();
+  addConnect("MET1", "MET6");
+  addConnect("MET6", "RDL");
+  addLine("VDD", "MET1", PGSegmentType::kFollowPin, 0, 10000, 300000, 10000, 400);
+  add_generated_stripe("VDD", "MET6", 278000, 0, 278000, 300000, 4000, false);
+  add_generated_stripe("VDD", "RDL", 276000, 47500, 280000, 47500, 35000, true);
+  FPPG.generate();
+  passed = check(hasHorizontalSegmentSpanning("RDL", 47500, 276000, 280000) && hasVia("VDD", "MET6", "RDL", 278000, 47500),
+                 "The last top-layer supply reference feeding a rail must remain")
+           && passed;
+
+  return passed;
+}
+
 }  // namespace
 
 bool testPDNMesh(const std::string& directory)
@@ -872,6 +1089,7 @@ bool testPDNMesh(const std::string& directory)
   passed = testMissingConnections(directory) && passed;
   passed = testStripePlacementHalo(directory) && passed;
   passed = testMacroGapStripePruning(directory) && passed;
+  passed = testRedundantStripePruning(directory) && passed;
   passed = testRailExtensionHalo(directory) && passed;
   passed = testDanglingFollowPinTrim(directory) && passed;
   passed = testCrossNetShort(directory) && passed;
