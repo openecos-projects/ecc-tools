@@ -1274,7 +1274,7 @@ bool testCutObstructionAndResistanceImport()
                  "Placed cut OBS must transform accurately under R180")
            && passed;
   passed = check(FPDM.getDatabase().get_routing_layer_list().size() == 1
-                     && std::abs(FPDM.getDatabase().get_routing_layer_list().front().get_resistance() - 0.0914) < 1e-6,
+                     && std::abs(FPDM.getDatabase().get_routing_layer_list().front().get_resistance_per_sq() - 0.0914) < 1e-6,
                  "wrapRoutingLayerList must import LEF sheet resistance RPERSQ")
            && passed;
 

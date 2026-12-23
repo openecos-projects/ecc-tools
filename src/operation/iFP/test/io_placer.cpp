@@ -813,6 +813,103 @@ bool testMacroAffiliatedPadClustering(const std::string& directory)
   return passed;
 }
 
+bool testIOPadSourceValidation(const std::string& directory)
+{
+  bool passed = true;
+
+  auto setup_source_ring = [&](const nlohmann::json& definition, bool load_routing_layers) {
+    initRing(directory, 100000, 100000, 10000, 10000, {1000, 5000});
+    auto& db = FPDM.getDatabase();
+    auto& pwr = db.get_cell_master_map().at("POWER");
+    InstancePinShape pwr_shape;
+    pwr_shape.set_pin_name("VDD");
+    pwr_shape.set_layer_name("MET4");
+    pwr_shape.set_rect(2000, 4000, 8000, 8000);
+    pwr.get_pg_pin_shapes().push_back(pwr_shape);
+
+    addMaster("ANA_PAD", 10000, 10000);
+    auto& ana = db.get_cell_master_map().at("ANA_PAD");
+    InstancePinShape ana_shape;
+    ana_shape.set_pin_name("AVDDI");
+    ana_shape.set_layer_name("MET4");
+    ana_shape.set_rect(2000, 4000, 8000, 8000);
+    ana.get_pg_pin_shapes().push_back(ana_shape);
+
+    if (load_routing_layers) {
+      RoutingLayer met4;
+      met4.set_name("MET4");
+      met4.set_order(4);
+      db.get_routing_layer_name_to_idx_map()["MET4"] = 0;
+      db.get_routing_layer_list().push_back(met4);
+      RoutingLayer met5;
+      met5.set_name("MET5");
+      met5.set_order(5);
+      db.get_routing_layer_name_to_idx_map()["MET5"] = 1;
+      db.get_routing_layer_list().push_back(met5);
+    }
+
+    auto& cfg = FPDM.getConfig();
+    std::ofstream(cfg.io_cell_definition_file) << definition.dump();
+  };
+
+  auto base_def = nlohmann::json::parse(R"({
+    "corner": {"master": "CORNER"},
+    "power_members": [{"master": "POWER", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [5.0, 6.0]}}],
+    "pad_sources": [
+      {"master": "ANA_PAD", "pin": "AVDDI", "source": {"layer": "MET4", "anchor_um": [5.0, 6.0]}},
+      {"master": "ABSENT_OPT_PAD", "pin": "AUX", "source": {"layer": "MET4", "anchor_um": [5.0, 6.0]}}
+    ],
+    "signal_masters": ["SIGNAL"],
+    "filler_masters": [{"master": "FILL_1000", "width_micron": 1.0}, {"master": "FILL_5000", "width_micron": 5.0}]
+  })");
+
+  // 1. Valid power_members[].source and pad_sources[] must pass pre-floorplan validation even without routing layers loaded.
+  setup_source_ring(base_def, false);
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    const auto report = placer.checkCapacity();
+    passed = check(report.fits, "Valid IO pad source declarations must pass pre-floorplan validation without routing layers") && passed;
+  }
+
+  auto expect_validation_error = [&](const nlohmann::json& bad_def, bool load_layers, const std::string& label) {
+    setup_source_ring(bad_def, load_layers);
+    bool threw = false;
+    try {
+      IOCellPlacer placer(FPDM.getConfig());
+      (void) placer.checkCapacity();
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Expected IO definition validation failure for: " + label) && passed;
+  };
+
+  // 2. Anchor outside LEF pin geometry must fail early during IO definition validation.
+  {
+    auto def = base_def;
+    def["power_members"][0]["source"]["anchor_um"] = {5.0, 1.0};
+    expect_validation_error(def, false, "power_members anchor outside pin shape");
+  }
+  // 3. Pin with no geometry on declared source.layer must fail early.
+  {
+    auto def = base_def;
+    def["pad_sources"][0]["source"]["layer"] = "MET5";
+    expect_validation_error(def, true, "pad_sources pin missing on source.layer");
+  }
+  // 4. Unknown routing layer must fail when routing layers are loaded.
+  {
+    auto def = base_def;
+    def["power_members"][0]["source"]["layer"] = "MET99";
+    expect_validation_error(def, true, "unknown routing layer when tech layers loaded");
+  }
+  // 5. Duplicate (master, pin) across power_members and pad_sources must fail early.
+  {
+    auto def = base_def;
+    def["pad_sources"].push_back({{"master", "POWER"}, {"pin", "VDD"}, {"source", {{"layer", "MET4"}, {"anchor_um", {5.0, 6.0}}}}});
+    expect_validation_error(def, false, "duplicate (master, pin) across power_members and pad_sources");
+  }
+  return passed;
+}
+
 }  // namespace
 }  // namespace ifp
 
@@ -839,6 +936,7 @@ int main(int argc, char* argv[])
   passed = ifp::testPowerOrderAndForbiddenAdjacencies(directory) && passed;
   passed = ifp::testSignalPins(directory) && passed;
   passed = ifp::testMacroAffiliatedPadClustering(directory) && passed;
+  passed = ifp::testIOPadSourceValidation(directory) && passed;
   ifp::FPInterface::destroyInst();
   ifp::DataManager::destroyInst();
   ifp::Utility::destroyInst();

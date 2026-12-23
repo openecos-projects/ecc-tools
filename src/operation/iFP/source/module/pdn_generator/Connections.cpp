@@ -1773,7 +1773,7 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
             break;
           }
           const double len_um = static_cast<double>(seg_hi - seg_lo) / dbu;
-          const double cost = rl->get_resistance() > 0.0 ? rl->get_resistance() * static_cast<double>(seg_hi - seg_lo) / w : len_um;
+          const double cost = rl->get_resistance_per_sq() > 0.0 ? rl->get_resistance_per_sq() * static_cast<double>(seg_hi - seg_lo) / w : len_um;
           exits.push_back({pin.get_layer_name(), ex, cy, pin, task.macro_owner, cost, false, {stub}});
         }
       };
@@ -1810,7 +1810,7 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
             break;
           }
           const double len_um = static_cast<double>(seg_hi - seg_lo) / dbu;
-          const double cost = rl->get_resistance() > 0.0 ? rl->get_resistance() * static_cast<double>(seg_hi - seg_lo) / w : len_um;
+          const double cost = rl->get_resistance_per_sq() > 0.0 ? rl->get_resistance_per_sq() * static_cast<double>(seg_hi - seg_lo) / w : len_um;
           exits.push_back({pin.get_layer_name(), cx, ey, pin, task.macro_owner, cost, false, {stub}});
         }
       };
@@ -1952,8 +1952,9 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
               if (!drc.isMetalClear(upper_layer->get_name(), wireRect(stub), task.conn.net_idx)) {
                 continue;
               }
-              const double cost = upper_layer->get_resistance() > 0.0 ? upper_layer->get_resistance() * static_cast<double>(s_hi - s_lo) / w
-                                                                      : static_cast<double>(s_hi - s_lo) / dbu;
+              const double cost = upper_layer->get_resistance_per_sq() > 0.0
+                                      ? upper_layer->get_resistance_per_sq() * static_cast<double>(s_hi - s_lo) / w
+                                      : static_cast<double>(s_hi - s_lo) / dbu;
               exits.push_back(
                   {upper_layer->get_name(), normal_x ? exit_n : t, normal_x ? t : exit_n, bar, task.pad_owner, cost, true, {via, stub}});
               found_for_lane = true;
@@ -1996,8 +1997,8 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
             break;
           }
           // Slight penalty vs Priority-1 on-pin escape so clean on-pin VIA4 wins whenever available.
-          const double base_cost = (pad_rl != nullptr && pad_rl->get_resistance() > 0.0)
-                                       ? pad_rl->get_resistance() * static_cast<double>(s_hi - s_lo) / w + 1.0
+          const double base_cost = (pad_rl != nullptr && pad_rl->get_resistance_per_sq() > 0.0)
+                                       ? pad_rl->get_resistance_per_sq() * static_cast<double>(s_hi - s_lo) / w + 1.0
                                        : static_cast<double>(s_hi - s_lo) / dbu + 20.0;
           exits.push_back({pad_layer, normal_x ? exit_n : t, normal_x ? t : exit_n, bar, task.pad_owner, base_cost, false, {stub}});
         }
@@ -2328,7 +2329,7 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     double min_r_per_unit = std::numeric_limits<double>::max();
     for (size_t li = 0; li < num_layers; ++li) {
       layer_to_idx[task.allowed_layers[li]->get_name()] = li;
-      const double rsq = task.allowed_layers[li]->get_resistance();
+      const double rsq = task.allowed_layers[li]->get_resistance_per_sq();
       if (rsq <= 0.0) {
         use_resistance = false;
       } else {
@@ -2664,7 +2665,7 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
       }
 
       const RoutingLayer* rl = task.allowed_layers[li];
-      const double unit_cost = use_resistance ? (rl->get_resistance() / static_cast<double>(w)) : (1.0 / static_cast<double>(dbu));
+      const double unit_cost = use_resistance ? (rl->get_resistance_per_sq() / static_cast<double>(w)) : (1.0 / static_cast<double>(dbu));
       const bool perim = in_perimeter(xs[ix], ys[iy]);
       const double nonpref_mult = perim ? 1.05 : 1.25;
 
@@ -2776,8 +2777,8 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
       if (seg.is_line()) {
         const int64_t len = seg.is_horizontal() ? std::abs(seg.get_end_x() - seg.get_start_x()) : std::abs(seg.get_end_y() - seg.get_start_y());
         sol.length_by_layer[seg.get_layer_name()] += len;
-        if (const auto* rl = findRoutingLayer(seg.get_layer_name()); rl != nullptr && rl->get_resistance() > 0.0 && seg.get_width() > 0) {
-          sol.est_resistance_ohm += rl->get_resistance() * static_cast<double>(len) / static_cast<double>(seg.get_width());
+        if (const auto* rl = findRoutingLayer(seg.get_layer_name()); rl != nullptr && rl->get_resistance_per_sq() > 0.0 && seg.get_width() > 0) {
+          sol.est_resistance_ohm += rl->get_resistance_per_sq() * static_cast<double>(len) / static_cast<double>(seg.get_width());
         }
       } else if (seg.get_type() == PGSegmentType::kVia) {
         ++sol.total_vias;

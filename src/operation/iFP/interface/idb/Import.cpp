@@ -493,6 +493,19 @@ std::vector<InstancePinShape> FPInterface::getPlacedPinCutShapes(const Instance&
   return placed;
 }
 
+PlanarCoord FPInterface::transformMasterPoint(const Instance& instance, const CellMaster& master, int32_t local_x, int32_t local_y)
+{
+  const idb::IdbOrient idb_orient = unwrapPlacementOrientation(instance.get_orient());
+  if (idb_orient == idb::IdbOrient::kNone) {
+    FPLOG.error(Loc::current(), "Unsupported placement orientation for instance '", instance.get_name(), "'.");
+  }
+  idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
+  idb::IdbOrientTransform transform(idb_orient, &origin, master.get_width(), master.get_height());
+  idb::IdbCoordinate<int32_t> point(instance.get_x() + local_x, instance.get_y() + local_y);
+  transform.transformCoordinate(&point);
+  return PlanarCoord(point.get_x(), point.get_y());
+}
+
 std::vector<PGDesignCutObstacle> FPInterface::getDesignCutObstacles(const std::set<std::string>& replaced_special_nets)
 {
   std::vector<PGDesignCutObstacle> obstacles;
@@ -593,7 +606,6 @@ void FPInterface::wrapRoutingLayerList()
       enclosed_area = std::max(enclosed_area, rule._area);
     }
     routing_layer.set_min_enclosed_area(enclosed_area);
-    routing_layer.set_resistance(idb_routing_layer->get_resistance());
     routing_layer.set_prefer_direction(idb_routing_layer->is_horizontal() ? Direction::kHorizontal : Direction::kVertical);
 
     idb::IdbTrackGrid* prefer_track_grid = idb_routing_layer->get_prefer_track_grid();

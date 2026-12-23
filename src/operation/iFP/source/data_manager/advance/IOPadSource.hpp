@@ -1,16 +1,31 @@
-// SPDX-License-Identifier: MulanPSL-2.0
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 #pragma once
 
 #include <cmath>
 #include <fstream>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "Database.hpp"
 #include "FPHeader.hpp"
 #include "Logger.hpp"
-#include "PlacementOrientation.hpp"
 #include "PlanarCoord.hpp"
 
 namespace ifp {
@@ -22,12 +37,13 @@ struct IOPadSourceSpec
   double anchor_y_um = 0.0;
 };
 
-struct IOPadPowerMemberSpec
+struct IOPadSourceDeclaration
 {
   std::string master_name;
   std::string pin_name;
   std::vector<std::string> net_patterns;
-  std::optional<IOPadSourceSpec> source;
+  IOPadSourceSpec source;
+  bool required = false;
 };
 
 inline bool matchIOPadNetPattern(const std::string& value, const std::string& pattern)
@@ -54,6 +70,42 @@ inline bool matchIOPadNetPattern(const std::string& value, const std::string& pa
     ++pattern_idx;
   }
   return pattern_idx == pattern.size();
+}
+
+inline bool matchesAnyIOPadNetPattern(const std::string& value, const std::vector<std::string>& patterns)
+{
+  for (const std::string& pattern : patterns) {
+    if (matchIOPadNetPattern(value, pattern)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline std::vector<std::string> parseIOPadNetPatterns(const nlohmann::json& pattern_json, const std::string& context)
+{
+  std::vector<std::string> patterns;
+  if (pattern_json.is_string()) {
+    const std::string pattern = pattern_json.get<std::string>();
+    if (pattern.empty()) {
+      FPLOG.error(Loc::current(), context, ": 'net_pattern' must not contain empty strings.");
+    }
+    patterns.push_back(pattern);
+  } else if (pattern_json.is_array()) {
+    for (const nlohmann::json& entry : pattern_json) {
+      if (!entry.is_string()) {
+        FPLOG.error(Loc::current(), context, ": 'net_pattern' array elements must be strings.");
+      }
+      const std::string pattern = entry.get<std::string>();
+      if (pattern.empty()) {
+        FPLOG.error(Loc::current(), context, ": 'net_pattern' must not contain empty strings.");
+      }
+      patterns.push_back(pattern);
+    }
+  } else {
+    FPLOG.error(Loc::current(), context, ": 'net_pattern' must be a string or an array of strings.");
+  }
+  return patterns;
 }
 
 inline IOPadSourceSpec parseIOPadSourceSpec(const nlohmann::json& source_json, const std::string& context)
@@ -89,7 +141,71 @@ inline IOPadSourceSpec parseIOPadSourceSpec(const nlohmann::json& source_json, c
   return IOPadSourceSpec{layer, x_um, y_um};
 }
 
-inline std::vector<IOPadPowerMemberSpec> loadIOPadPowerMembers(const std::string& definition_file_path)
+inline std::vector<IOPadSourceDeclaration> parseIOPadSourceList(const nlohmann::json& root, const std::string& definition_file_path)
+{
+  std::vector<IOPadSourceDeclaration> sources;
+  if (!root.contains("pad_sources") || root["pad_sources"].is_null()) {
+    return sources;
+  }
+  if (!root["pad_sources"].is_array()) {
+    FPLOG.error(Loc::current(), "IO Cell definition 'pad_sources' in '", definition_file_path, "' must be an array.");
+  }
+  for (const nlohmann::json& entry : root["pad_sources"]) {
+    if (!entry.is_object()) {
+      FPLOG.error(Loc::current(), "IO Cell 'pad_sources' entry in '", definition_file_path, "' must be an object.");
+    }
+    for (const auto& [key, unused] : entry.items()) {
+      if (key != "master" && key != "pin" && key != "source" && key != "net_pattern" && key != "required") {
+        FPLOG.error(Loc::current(), "IO Cell 'pad_sources' entry in '", definition_file_path, "' has unknown key '", key, "'.");
+      }
+    }
+    if (!entry.contains("master") || !entry["master"].is_string() || entry["master"].get<std::string>().empty()) {
+      FPLOG.error(Loc::current(), "IO Cell 'pad_sources' entry in '", definition_file_path, "' must specify non-empty string 'master'.");
+    }
+    IOPadSourceDeclaration decl;
+    decl.master_name = entry["master"].get<std::string>();
+    const std::string context = "IO Cell pad_sources entry '" + decl.master_name + "'";
+    if (entry.contains("pin") && !entry["pin"].is_null()) {
+      if (!entry["pin"].is_string()) {
+        FPLOG.error(Loc::current(), context, ": 'pin' must be a string.");
+      }
+      decl.pin_name = entry["pin"].get<std::string>();
+    }
+    if (!entry.contains("source") || entry["source"].is_null()) {
+      FPLOG.error(Loc::current(), context, ": missing required 'source' object.");
+    }
+    decl.source = parseIOPadSourceSpec(entry["source"], context);
+    if (entry.contains("net_pattern") && !entry["net_pattern"].is_null()) {
+      decl.net_patterns = parseIOPadNetPatterns(entry["net_pattern"], context);
+    }
+    if (entry.contains("required") && !entry["required"].is_null()) {
+      if (!entry["required"].is_boolean()) {
+        FPLOG.error(Loc::current(), context, ": 'required' must be a boolean.");
+      }
+      decl.required = entry["required"].get<bool>();
+    }
+    sources.push_back(std::move(decl));
+  }
+  return sources;
+}
+
+inline void validateIOPadSourceDuplicates(const std::vector<IOPadSourceDeclaration>& declarations, const std::string& definition_file_path)
+{
+  std::map<std::string, std::set<std::string>> seen_pins_by_master;
+  for (const IOPadSourceDeclaration& decl : declarations) {
+    auto& seen_pins = seen_pins_by_master[decl.master_name];
+    if (!seen_pins.empty() && (decl.pin_name.empty() || seen_pins.contains(""))) {
+      FPLOG.error(Loc::current(), "Conflicting pin-less and pin-specific IO pad source declarations for master '", decl.master_name, "' in '",
+                  definition_file_path, "'.");
+    }
+    if (!seen_pins.insert(decl.pin_name).second) {
+      FPLOG.error(Loc::current(), "Duplicate IO pad source declaration for master '", decl.master_name, "' pin '", decl.pin_name, "' in '",
+                  definition_file_path, "'.");
+    }
+  }
+}
+
+inline std::vector<IOPadSourceDeclaration> loadIOPadSourceDeclarations(const std::string& definition_file_path)
 {
   if (definition_file_path.empty()) {
     FPLOG.error(Loc::current(), "io_cell.definition_file_path must not be empty for source_mode 'io_pads'.");
@@ -104,70 +220,111 @@ inline std::vector<IOPadPowerMemberSpec> loadIOPadPowerMembers(const std::string
   } catch (const nlohmann::json::exception& error) {
     FPLOG.error(Loc::current(), "Invalid IO cell definition '", definition_file_path, "': ", error.what());
   }
+  if (!root.is_object()) {
+    FPLOG.error(Loc::current(), "IO Cell definition '", definition_file_path, "' root must be a JSON object.");
+  }
 
-  std::vector<IOPadPowerMemberSpec> members;
+  std::vector<IOPadSourceDeclaration> declarations;
+  std::set<std::string> seen_power_masters;
   auto parse_member = [&](const nlohmann::json& member_json) {
     if (!member_json.is_object()) {
       FPLOG.error(Loc::current(), "IO Cell power member in '", definition_file_path, "' must be an object.");
     }
-    IOPadPowerMemberSpec member;
-    member.master_name = member_json.value("master", "");
-    member.pin_name = member_json.value("pin", "");
-    if (member.master_name.empty()) {
-      FPLOG.error(Loc::current(), "IO Cell power member in '", definition_file_path, "' is missing 'master'.");
+    if (!member_json.contains("master") || !member_json["master"].is_string() || member_json["master"].get<std::string>().empty()) {
+      FPLOG.error(Loc::current(), "IO Cell power member in '", definition_file_path, "' must specify non-empty string 'master'.");
     }
-    if (member_json.contains("net_pattern")) {
-      if (member_json["net_pattern"].is_array()) {
-        for (const nlohmann::json& pattern : member_json["net_pattern"]) {
-          member.net_patterns.push_back(pattern.get<std::string>());
-        }
-      } else {
-        member.net_patterns.push_back(member_json["net_pattern"].get<std::string>());
+    const std::string master_name = member_json["master"].get<std::string>();
+    const std::string context = "IO Cell power member '" + master_name + "'";
+    if (!seen_power_masters.insert(master_name).second) {
+      FPLOG.error(Loc::current(), "Duplicate IO power member master '", master_name, "' in '", definition_file_path, "'.");
+    }
+    std::string pin_name;
+    if (member_json.contains("pin") && !member_json["pin"].is_null()) {
+      if (!member_json["pin"].is_string()) {
+        FPLOG.error(Loc::current(), context, ": 'pin' must be a string.");
       }
+      pin_name = member_json["pin"].get<std::string>();
+    }
+    std::vector<std::string> net_patterns;
+    if (member_json.contains("net_pattern") && !member_json["net_pattern"].is_null()) {
+      net_patterns = parseIOPadNetPatterns(member_json["net_pattern"], context);
     }
     if (member_json.contains("source") && !member_json["source"].is_null()) {
-      member.source = parseIOPadSourceSpec(member_json["source"], "IO Cell power member '" + member.master_name + "'");
+      IOPadSourceDeclaration decl;
+      decl.master_name = master_name;
+      decl.pin_name = pin_name;
+      decl.net_patterns = std::move(net_patterns);
+      decl.source = parseIOPadSourceSpec(member_json["source"], context);
+      decl.required = true;
+      declarations.push_back(std::move(decl));
     }
-    members.push_back(std::move(member));
   };
 
   if (root.contains("power_members")) {
+    if (!root["power_members"].is_array()) {
+      FPLOG.error(Loc::current(), "IO Cell definition 'power_members' in '", definition_file_path, "' must be an array.");
+    }
     for (const nlohmann::json& member_json : root["power_members"]) {
       parse_member(member_json);
     }
-  } else {
-    for (const nlohmann::json& group_json : root.value("power_groups", nlohmann::json::array())) {
-      for (const nlohmann::json& member_json : group_json.value("members", nlohmann::json::array())) {
+  } else if (root.contains("power_groups")) {
+    if (!root["power_groups"].is_array()) {
+      FPLOG.error(Loc::current(), "IO Cell definition 'power_groups' in '", definition_file_path, "' must be an array.");
+    }
+    for (const nlohmann::json& group_json : root["power_groups"]) {
+      if (!group_json.is_object()) {
+        FPLOG.error(Loc::current(), "IO Cell 'power_groups' entry in '", definition_file_path, "' must be an object.");
+      }
+      if (!group_json.contains("members")) {
+        continue;
+      }
+      if (!group_json["members"].is_array()) {
+        FPLOG.error(Loc::current(), "IO Cell 'power_groups.members' in '", definition_file_path, "' must be an array.");
+      }
+      for (const nlohmann::json& member_json : group_json["members"]) {
         parse_member(member_json);
       }
     }
   }
-  return members;
+
+  for (IOPadSourceDeclaration& extra : parseIOPadSourceList(root, definition_file_path)) {
+    declarations.push_back(std::move(extra));
+  }
+  validateIOPadSourceDuplicates(declarations, definition_file_path);
+  return declarations;
 }
 
 // Validates source layer existence, cell-local DBU bounds, and (when LEF pin shapes
-// exist for pin_name on source.layer) containment within a pin shape.
+// are present on master) pin-layer existence and containment within a pin rectangle.
 // Returns the validated cell-local anchor in DBU.
 inline PlanarCoord validateIOPadSourceSpec(const Database& database, const CellMaster& master, const std::string& pin_name,
-                                           const IOPadSourceSpec& source)
+                                           const IOPadSourceSpec& source, bool require_routing_layer = true)
 {
-  const std::string context = "IO Cell power member '" + master.get_name() + "'";
+  const std::string context = "IO Cell supply pad '" + master.get_name() + "'";
   const int32_t dbu = database.get_micron_dbu();
   if (dbu <= 0) {
     FPLOG.error(Loc::current(), context, ": invalid micron DBU.");
   }
+  if (master.get_width() <= 0 || master.get_height() <= 0) {
+    FPLOG.error(Loc::current(), context, ": master has invalid dimensions.");
+  }
+
   const auto& layer_map = database.get_routing_layer_name_to_idx_map();
-  bool has_layer = layer_map.contains(source.layer);
-  if (!has_layer) {
-    for (const RoutingLayer& layer : database.get_routing_layer_list()) {
-      if (layer.get_name() == source.layer) {
-        has_layer = true;
-        break;
+  const auto& layer_list = database.get_routing_layer_list();
+  const bool has_routing_layers = !layer_map.empty() || !layer_list.empty();
+  if (has_routing_layers || require_routing_layer) {
+    bool has_layer = layer_map.contains(source.layer);
+    if (!has_layer) {
+      for (const RoutingLayer& layer : layer_list) {
+        if (layer.get_name() == source.layer) {
+          has_layer = true;
+          break;
+        }
       }
     }
-  }
-  if (!has_layer) {
-    FPLOG.error(Loc::current(), context, ": source.layer '", source.layer, "' is not a known routing layer.");
+    if (!has_layer) {
+      FPLOG.error(Loc::current(), context, ": source.layer '", source.layer, "' is not a known routing layer.");
+    }
   }
 
   const double raw_x = std::round(source.anchor_x_um * dbu);
@@ -181,54 +338,42 @@ inline PlanarCoord validateIOPadSourceSpec(const Database& database, const CellM
   const int32_t lx = static_cast<int32_t>(raw_x);
   const int32_t ly = static_cast<int32_t>(raw_y);
 
-  // When LEF PG pin shapes are present for (pin_name, source.layer), confirm the
-  // configured anchor actually lands inside or on one of those pin rectangles.
-  if (!pin_name.empty()) {
-    bool found_layer_shape = false;
+  // When LEF pin shapes are present on the master, verify that pin_name exists on
+  // source.layer and the anchor lands inside or on one of its rectangles.
+  const bool has_pin_geometry = !master.get_pg_pin_shapes().empty() || !master.get_signal_pin_shapes().empty();
+  if (!pin_name.empty() && has_pin_geometry) {
+    bool found_pin_any_layer = false;
+    bool found_pin_on_layer = false;
     bool contained = false;
-    for (const InstancePinShape& shape : master.get_pg_pin_shapes()) {
-      if (shape.get_pin_name() != pin_name || shape.get_layer_name() != source.layer) {
-        continue;
+    auto inspect_shapes = [&](const std::vector<InstancePinShape>& shapes) {
+      for (const InstancePinShape& shape : shapes) {
+        if (shape.get_pin_name() != pin_name) {
+          continue;
+        }
+        found_pin_any_layer = true;
+        if (shape.get_layer_name() != source.layer) {
+          continue;
+        }
+        found_pin_on_layer = true;
+        if (lx >= shape.get_ll_x() && lx <= shape.get_ur_x() && ly >= shape.get_ll_y() && ly <= shape.get_ur_y()) {
+          contained = true;
+        }
       }
-      found_layer_shape = true;
-      if (lx >= shape.get_ll_x() && lx <= shape.get_ur_x() && ly >= shape.get_ll_y() && ly <= shape.get_ur_y()) {
-        contained = true;
-        break;
-      }
+    };
+    inspect_shapes(master.get_pg_pin_shapes());
+    inspect_shapes(master.get_signal_pin_shapes());
+    if (!found_pin_any_layer) {
+      FPLOG.error(Loc::current(), context, ": pin '", pin_name, "' has no LEF geometry on master '", master.get_name(), "'.");
     }
-    if (found_layer_shape && !contained) {
+    if (!found_pin_on_layer) {
+      FPLOG.error(Loc::current(), context, ": pin '", pin_name, "' has no LEF geometry on source.layer '", source.layer, "'.");
+    }
+    if (!contained) {
       FPLOG.error(Loc::current(), context, ": source.anchor_um [", source.anchor_x_um, ", ", source.anchor_y_um,
                   "] does not land on pin '", pin_name, "' geometry on layer '", source.layer, "'.");
     }
   }
   return PlanarCoord(lx, ly);
-}
-
-// Transforms a cell-local coordinate (lx, ly) inside a master of (width, height) placed
-// at (ox, oy) with orientation into die coordinates, matching IdbOrientTransform.
-inline PlanarCoord transformLocalPoint(PlacementOrientation orient, int32_t ox, int32_t oy, int32_t width, int32_t height, int32_t lx, int32_t ly)
-{
-  switch (orient) {
-    case PlacementOrientation::kN:
-      return PlanarCoord(ox + lx, oy + ly);
-    case PlacementOrientation::kS:
-      return PlanarCoord(ox + width - lx, oy + height - ly);
-    case PlacementOrientation::kW:
-      return PlanarCoord(ox + height - ly, oy + lx);
-    case PlacementOrientation::kE:
-      return PlanarCoord(ox + ly, oy + width - lx);
-    case PlacementOrientation::kFN:
-      return PlanarCoord(ox + width - lx, oy + ly);
-    case PlacementOrientation::kFS:
-      return PlanarCoord(ox + lx, oy + height - ly);
-    case PlacementOrientation::kFW:
-      return PlanarCoord(ox + ly, oy + lx);
-    case PlacementOrientation::kFE:
-      return PlanarCoord(ox + height - ly, oy + width - lx);
-    default:
-      FPLOG.error(Loc::current(), "Unsupported IO pad placement orientation when exporting power.ploc.");
-      return PlanarCoord(ox, oy);
-  }
 }
 
 }  // namespace ifp

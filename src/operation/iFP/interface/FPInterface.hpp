@@ -52,6 +52,7 @@ class Instance;
 class InstancePinShape;
 struct PGDesignCutObstacle;  // Defined with the geometry types in InstancePinShape.hpp.
 class PGSegment;
+class PlanarCoord;
 enum class IOPinDirection;
 enum class PlacementOrientation;
 
@@ -155,6 +156,7 @@ class FPInterface
   void wrapCellMasterMap();
   std::vector<InstancePinShape> getPlacedShapes(const Instance& instance, const std::vector<InstancePinShape>& shapes);
   std::vector<InstancePinShape> getPlacedPinCutShapes(const Instance& instance, const CellMaster& master);
+  PlanarCoord transformMasterPoint(const Instance& instance, const CellMaster& master, int32_t local_x, int32_t local_y);
   std::vector<PGDesignCutObstacle> getDesignCutObstacles(const std::set<std::string>& replaced_special_nets);
   void wrapRoutingLayerList();
   void wrapInstanceList();

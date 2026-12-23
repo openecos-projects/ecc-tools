@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -28,7 +30,6 @@
 #include "Fixtures.hpp"
 #include "IdbViaRule.h"
 #include "Logger.hpp"
-#include "IOPadSource.hpp"
 #include "PDNGenerator.hpp"
 #include "Utility.hpp"
 #include "idm.h"
@@ -1081,7 +1082,7 @@ bool testPDNSourceModes(const std::string& directory)
   const std::string sub = directory + "/source_modes";
   FPUTIL.createDir(sub);
 
-  // 1. Verify transformLocalPoint across all 8 orientations against IdbOrientTransform conventions.
+  // 1. Verify FPInterface::transformMasterPoint across all 8 orientations against IdbOrientTransform conventions.
   // Master 30x120 um (30000x120000 DBU), local anchor (10000, 70000), origin (1000, 2000).
   const std::vector<std::tuple<PlacementOrientation, int32_t, int32_t>> expected_orient = {
       {PlacementOrientation::kN, 11000, 72000},   {PlacementOrientation::kS, 21000, 52000},
@@ -1089,13 +1090,33 @@ bool testPDNSourceModes(const std::string& directory)
       {PlacementOrientation::kFN, 21000, 72000},  {PlacementOrientation::kFS, 11000, 52000},
       {PlacementOrientation::kFW, 71000, 12000},  {PlacementOrientation::kFE, 51000, 22000},
   };
-  for (const auto& [orient, ex, ey] : expected_orient) {
-    const PlanarCoord pt = transformLocalPoint(orient, 1000, 2000, 30000, 120000, 10000, 70000);
-    passed = check(pt.get_x() == ex && pt.get_y() == ey, "transformLocalPoint mismatch for orientation") && passed;
+  {
+    CellMaster orient_master;
+    orient_master.set_name("ORIENT_PAD");
+    orient_master.set_width(30000);
+    orient_master.set_height(120000);
+    for (const auto& [orient, ex, ey] : expected_orient) {
+      Instance orient_inst;
+      orient_inst.set_name("u_orient");
+      orient_inst.set_coord(1000, 2000);
+      orient_inst.set_orient(orient);
+      const PlanarCoord pt = FPI.transformMasterPoint(orient_inst, orient_master, 10000, 70000);
+      passed = check(pt.get_x() == ex && pt.get_y() == ey, "transformMasterPoint mismatch for orientation") && passed;
+    }
+    Instance bad_orient_inst;
+    bad_orient_inst.set_name("u_bad_orient");
+    bad_orient_inst.set_orient(PlacementOrientation::kNone);
+    bool threw_orient = false;
+    try {
+      (void) FPI.transformMasterPoint(bad_orient_inst, orient_master, 10000, 70000);
+    } catch (const std::runtime_error&) {
+      threw_orient = true;
+    }
+    passed = check(threw_orient, "transformMasterPoint must reject PlacementOrientation::kNone") && passed;
   }
 
-  // 2. Full 4-net IO pad ring (VDD, VSS, VDDIO, VSSIO) + PVDDPOC ring cell without source + interior mesh stripes.
-  auto setupDesign = [&](const std::string& def_json_text, PGSourceMode mode, bool include_pvdd2 = true) {
+  // 2. Full 4-net IO pad ring (VDD, VSS, VDDIO, VSSIO) + PAD_RING cell without source + interior mesh stripes.
+  auto setupDesign = [&](const std::string& def_json_text, PGSourceMode mode, bool include_vddio_pad = true) {
     FPDM.getConfig() = Config();
     FPDM.getDatabase() = Database();
     FPDM.getConfig().pg_temp_directory_path = sub + "/";
@@ -1113,7 +1134,7 @@ bool testPDNSourceModes(const std::string& directory)
     addLayer("RDL", 6, Direction::kHorizontal);
 
     for (const auto& [net_name, pin_name, is_power] : std::vector<std::tuple<std::string, std::string, bool>>{
-             {"VDD", "VDD", true}, {"VSS", "VSS", false}, {"VDDIO", "VDDD", true}, {"VSSIO", "VSSD", false}, {"POC", "POC", false}}) {
+             {"VDD", "VDD", true}, {"VSS", "VSS", false}, {"VDDIO", "VDDD", true}, {"VSSIO", "VSSD", false}, {"RING_NET", "RING", false}}) {
       PGNet pg_net;
       pg_net.set_name(net_name);
       pg_net.set_type(is_power ? PGNetType::kPower : PGNetType::kGround);
@@ -1135,11 +1156,11 @@ bool testPDNSourceModes(const std::string& directory)
         m.get_pg_pin_shapes().push_back(shape);
       }
     };
-    addMaster("PVDD1", "VDD", true);
-    addMaster("PVSS1", "VSS", true);
-    addMaster("PVDD2", "VDDD", true);
-    addMaster("PVSS2", "VSSD", true);
-    addMaster("PVDDPOC", "VDDD", false);
+    addMaster("PAD_VDD", "VDD", true);
+    addMaster("PAD_VSS", "VSS", true);
+    addMaster("PAD_VDDIO", "VDDD", true);
+    addMaster("PAD_VSSIO", "VSSD", true);
+    addMaster("PAD_RING", "VDDD", false);
 
     auto addInst = [&](const std::string& name, const std::string& master, int32_t x, int32_t y, PlacementOrientation orient) {
       Instance inst;
@@ -1151,15 +1172,15 @@ bool testPDNSourceModes(const std::string& directory)
       db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
       db.get_instance_list().push_back(inst);
     };
-    // Place pads on all 4 edges (N, W, S, E) plus a PVDDPOC ring cell.
-    addInst("vdd_bot", "PVDD1", 300000, 0, PlacementOrientation::kN);
-    addInst("vdd_right", "PVDD1", 880500, 300000, PlacementOrientation::kW);
-    addInst("vss_top", "PVSS1", 400000, 880500, PlacementOrientation::kS);
-    if (include_pvdd2) {
-      addInst("vddio_left", "PVDD2", 0, 400000, PlacementOrientation::kE);
+    // Place pads on all 4 edges (N, W, S, E) plus a PAD_RING cell.
+    addInst("vdd_bot", "PAD_VDD", 300000, 0, PlacementOrientation::kN);
+    addInst("vdd_right", "PAD_VDD", 880500, 300000, PlacementOrientation::kW);
+    addInst("vss_top", "PAD_VSS", 400000, 880500, PlacementOrientation::kS);
+    if (include_vddio_pad) {
+      addInst("vddio_left", "PAD_VDDIO", 0, 400000, PlacementOrientation::kE);
     }
-    addInst("vssio_bot", "PVSS2", 500000, 0, PlacementOrientation::kN);
-    addInst("poc_bot", "PVDDPOC", 600000, 0, PlacementOrientation::kN);
+    addInst("vssio_bot", "PAD_VSSIO", 500000, 0, PlacementOrientation::kN);
+    addInst("ring_bot", "PAD_RING", 600000, 0, PlacementOrientation::kN);
 
     // Add interior mesh stripes + via so kMesh emits mesh_coords while kIOPads must NOT emit them.
     addLine("VDD", "MET5", PGSegmentType::kStripe, 400000, 200000, 400000, 800000, 1000);
@@ -1170,16 +1191,16 @@ bool testPDNSourceModes(const std::string& directory)
   const std::string valid_def = R"({
     "power_groups": [{
       "members": [
-        {"master": "PVDD1", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}},
-        {"master": "PVSS1", "pin": "VSS", "net_pattern": ["VSS"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}},
-        {"master": "PVDD2", "pin": "VDDD", "net_pattern": ["VDDIO"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}},
-        {"master": "PVSS2", "pin": "VSSD", "net_pattern": ["VSSIO"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}}
+        {"master": "PAD_VDD", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}},
+        {"master": "PAD_VSS", "pin": "VSS", "net_pattern": ["VSS"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}},
+        {"master": "PAD_VDDIO", "pin": "VDDD", "net_pattern": ["VDDIO"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}},
+        {"master": "PAD_VSSIO", "pin": "VSSD", "net_pattern": ["VSSIO"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.508]}}
       ]
     }],
-    "ring_cells": [{"master": "PVDDPOC", "count": 1}]
+    "ring_cells": [{"master": "PAD_RING", "count": 1}]
   })";
 
-  // 2a. source_mode = io_pads -> exact 5 pad sources on MET4, 0 RDL mesh points, 0 PVDDPOC points.
+  // 2a. source_mode = io_pads -> exact 5 pad sources on MET4, 0 RDL mesh points, 0 PAD_RING points.
   {
     setupDesign(valid_def, PGSourceMode::kIOPads);
     PGModel model;
@@ -1213,14 +1234,22 @@ bool testPDNSourceModes(const std::string& directory)
     }
   }
 
-  // 2b. source_mode = external -> removes stale power.ploc and writes no file.
+  // 2b. source_mode = external -> preserves pre-existing user power.ploc and does not create one when absent.
   {
+    const std::string sentinel = "# user-supplied external power.ploc\nEXT_0 12.5 34.5 RDL VDD\n";
+    std::ofstream(sub + "/power.ploc") << sentinel;
     setupDesign(valid_def, PGSourceMode::kExternal);
     PGModel model;
     model.get_power_layer_pair().set_first_layer_name("MET5");
     model.get_power_layer_pair().set_second_layer_name("RDL");
     FPPG.outputPowerLocation(model);
-    passed = check(!std::filesystem::exists(sub + "/power.ploc"), "external mode must remove stale power.ploc and skip automatic export") && passed;
+    std::ifstream in(sub + "/power.ploc");
+    const std::string preserved{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    passed = check(preserved == sentinel, "external mode must preserve pre-existing user-supplied power.ploc") && passed;
+
+    std::filesystem::remove(sub + "/power.ploc");
+    FPPG.outputPowerLocation(model);
+    passed = check(!std::filesystem::exists(sub + "/power.ploc"), "external mode must not create power.ploc when absent") && passed;
   }
 
   // 2c. source_mode = mesh -> emits ONLY interior RDL mesh point, never IO pad points.
@@ -1240,9 +1269,13 @@ bool testPDNSourceModes(const std::string& directory)
              && passed;
   }
 
-  // 2d. Strict validation failures in io_pads mode: missing source, anchor outside pin shape, unknown layer, unplaced master.
-  auto expectIOPadsError = [&](const std::string& def_json_text, bool include_pvdd2, const std::string& label) {
-    setupDesign(def_json_text, PGSourceMode::kIOPads, include_pvdd2);
+  // 2d. Strict validation failures in io_pads mode.
+  auto expectIOPadsError = [&](const std::string& def_json_text, bool include_vddio_pad, const std::string& label,
+                               const std::function<void()>& mutate = {}) {
+    setupDesign(def_json_text, PGSourceMode::kIOPads, include_vddio_pad);
+    if (mutate) {
+      mutate();
+    }
     PGModel model;
     bool threw = false;
     try {
@@ -1252,12 +1285,174 @@ bool testPDNSourceModes(const std::string& directory)
     }
     passed = check(threw, "Expected io_pads error for: " + label) && passed;
   };
-  expectIOPadsError(R"({"power_members":[{"master":"PVDD1","pin":"VDD","net_pattern":["VDD"]}]})", true, "no source declared");
-  expectIOPadsError(R"({"power_members":[{"master":"PVDD1","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET4","anchor_um":[15.0,10.0]}}]})", true,
-                    "anchor outside LEF pin shape");
-  expectIOPadsError(R"({"power_members":[{"master":"PVDD1","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET99","anchor_um":[15.0,70.508]}}]})", true,
-                    "unknown routing layer");
-  expectIOPadsError(valid_def, false, "declared external supply pad master has 0 placed instances");
+  expectIOPadsError(R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":["VDD"]}]})", true, "no source declared");
+  expectIOPadsError(R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET4","anchor_um":[15.0,10.0]}}]})",
+                    true, "anchor outside LEF pin shape");
+  expectIOPadsError(R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET5","anchor_um":[15.0,70.508]}}]})",
+                    true, "valid routing layer with no LEF geometry for pin");
+  expectIOPadsError(
+      R"({"power_members":[{"master":"PAD_VDD","pin":"BAD_PIN","net_pattern":["VDD"],"source":{"layer":"MET4","anchor_um":[15.0,70.508]}}]})", true,
+      "unknown pin name on master with LEF pin geometry");
+  expectIOPadsError(R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET99","anchor_um":[15.0,70.508]}}]})",
+                    true, "unknown routing layer");
+  expectIOPadsError(valid_def, false, "declared required external supply pad master has 0 placed instances");
+  expectIOPadsError(
+      R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET4","anchor_um":[15.0,70.508]}}],
+          "pad_sources":[{"master":"PAD_VDD","pin":"VDD","source":{"layer":"MET4","anchor_um":[15.0,70.508]}}]})",
+      true, "duplicate (master, pin) across power_members and pad_sources");
+  expectIOPadsError(R"({"power_members":"not_an_array"})", true, "malformed non-array power_members");
+  expectIOPadsError(R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":[123],"source":{"layer":"MET4","anchor_um":[15.0,70.508]}}]})",
+                    true, "malformed non-string net_pattern element");
+  expectIOPadsError(
+      R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET4","anchor_um":[15.0,70.508]}}]})", true,
+      "transformed anchor outside die bounds", [&]() {
+        auto& inst = FPDM.getDatabase().get_instance_list()[FPDM.getDatabase().get_instance_name_to_idx_map().at("vdd_bot")];
+        inst.set_coord(1200000, 0);
+      });
+  expectIOPadsError(
+      R"({"power_members":[{"master":"PAD_VDD","pin":"VDD","net_pattern":["VDD"],"source":{"layer":"MET4","anchor_um":[15.0,70.508]}}]})", true,
+      "unconnected required supply pad when terminal bindings exist", [&]() {
+        // Bind vdd_bot only, leaving vdd_right unconnected.
+        FPDM.getDatabase().get_pg_net_list()[0].add_instance_pin("vdd_bot", "VDD");
+      });
+
+  // 2e. End-to-end FPPG.generate() in io_pads mode:
+  //     - Core pads via power_members[]
+  //     - Same-master multi-domain analog pads via optional pad_sources[] (PLL_AVDD + DVDD_DRV)
+  //     - Floating optional analog pad skipped cleanly
+  //     - Dual-pin pad emitting disambiguated <inst>_<pin> source names
+  {
+    FPDM.getConfig() = Config();
+    FPDM.getDatabase() = Database();
+    auto& cfg = FPDM.getConfig();
+    auto& db = FPDM.getDatabase();
+    cfg.pg_temp_directory_path = sub + "/";
+    cfg.pg_source_mode = PGSourceMode::kIOPads;
+    cfg.core_power_net = "VDD";
+    cfg.core_ground_net = "VSS";
+    const std::string e2e_def_path = sub + "/e2e_io_cell_definition.json";
+    std::ofstream(e2e_def_path) << R"({
+      "power_members": [
+        {"master": "PAD_VDD", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.5]}},
+        {"master": "PAD_VSS", "pin": "VSS", "net_pattern": ["VSS"], "source": {"layer": "MET4", "anchor_um": [15.0, 70.5]}}
+      ],
+      "pad_sources": [
+        {"master": "PAD_ANA_VDD", "pin": "AVDDI", "source": {"layer": "MET4", "anchor_um": [15.0, 70.5]}},
+        {"master": "PAD_DUAL", "pin": "VDD", "source": {"layer": "MET4", "anchor_um": [10.0, 70.5]}},
+        {"master": "PAD_DUAL", "pin": "VDDIO", "source": {"layer": "MET4", "anchor_um": [20.0, 70.5]}},
+        {"master": "PAD_ABSENT_OPT", "pin": "AUX", "source": {"layer": "MET4", "anchor_um": [15.0, 70.5]}}
+      ]
+    })";
+    cfg.io_cell_definition_file = e2e_def_path;
+
+    db.set_micron_dbu(1000);
+    db.get_die().set_rect(0, 0, 1000000, 1000000);
+    db.get_core().set_rect(200000, 200000, 800000, 800000);
+    addLayer("MET1", 1, Direction::kHorizontal);
+    addLayer("MET4", 4, Direction::kHorizontal);
+    addLayer("MET5", 5, Direction::kVertical);
+    addLayer("RDL", 6, Direction::kHorizontal);
+
+    auto add_gc = [&](const std::string& net, const std::string& pin, bool pwr) {
+      PGGlobalConnect gc;
+      gc.set_net_name(net);
+      gc.set_pin_name(pin);
+      gc.set_net_type(pwr ? PGNetType::kPower : PGNetType::kGround);
+      cfg.pg_connect_list.push_back(gc);
+    };
+    add_gc("VDD", "VDD", true);
+    add_gc("VSS", "VSS", false);
+    add_gc("VDDIO", "VDDIO", true);
+    add_gc("PLL_AVDD", "AVDD", true);
+    add_gc("DVDD_DRV", "DVDD_DRV", true);
+
+    PGStripe s5;
+    s5.set_layer_name("MET5");
+    s5.set_width_micron(4.0);
+    s5.set_pitch_micron(200.0);
+    s5.set_offset_micron(50.0);
+    cfg.pg_stripe_list.push_back(s5);
+    PGStripe srdl;
+    srdl.set_layer_name("RDL");
+    srdl.set_width_micron(10.0);
+    srdl.set_pitch_micron(200.0);
+    srdl.set_offset_micron(50.0);
+    cfg.pg_stripe_list.push_back(srdl);
+    addConnect("MET5", "RDL");
+
+    auto add_pad_master = [&](const std::string& mname, const std::vector<std::tuple<std::string, PGNetType, int32_t, int32_t>>& pins) {
+      CellMaster& m = db.get_cell_master_map()[mname];
+      m.set_name(mname);
+      m.set_pad(true);
+      m.set_width(30000);
+      m.set_height(119500);
+      for (const auto& [pname, ptype, x0, x1] : pins) {
+        m.get_pg_pin_types()[pname] = ptype;
+        InstancePinShape shape;
+        shape.set_pin_name(pname);
+        shape.set_layer_name("MET4");
+        shape.set_rect(x0, 68000, x1, 73000);
+        m.get_pg_pin_shapes().push_back(shape);
+      }
+    };
+    add_pad_master("PAD_VDD", {{"VDD", PGNetType::kPower, 4000, 26000}});
+    add_pad_master("PAD_VSS", {{"VSS", PGNetType::kGround, 4000, 26000}});
+    add_pad_master("PAD_ANA_VDD", {{"AVDDI", PGNetType::kPower, 4000, 26000}});
+    add_pad_master("PAD_DUAL", {{"VDD", PGNetType::kPower, 5000, 15000}, {"VDDIO", PGNetType::kPower, 16000, 25000}});
+
+    auto add_pad_inst = [&](const std::string& name, const std::string& master, int32_t x, int32_t y, PlacementOrientation orient,
+                            const std::string& io_net = "", const std::string& io_pin = "") {
+      Instance inst;
+      inst.set_name(name);
+      inst.set_master_name(master);
+      inst.set_coord(x, y);
+      inst.set_orient(orient);
+      inst.set_placed(true);
+      inst.set_io_cell_net_name(io_net);
+      inst.set_io_cell_pin_name(io_pin);
+      db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+      db.get_instance_list().push_back(inst);
+    };
+    add_pad_inst("u_vdd_0", "PAD_VDD", 250000, 0, PlacementOrientation::kN, "VDD", "VDD");
+    add_pad_inst("u_vss_0", "PAD_VSS", 350000, 0, PlacementOrientation::kN, "VSS", "VSS");
+    add_pad_inst("u_ana_pll", "PAD_ANA_VDD", 450000, 0, PlacementOrientation::kN);
+    add_pad_inst("u_ana_drv", "PAD_ANA_VDD", 550000, 0, PlacementOrientation::kN);
+    add_pad_inst("u_ana_spare", "PAD_ANA_VDD", 650000, 0, PlacementOrientation::kN);  // Unconnected -> skipped with warning.
+    add_pad_inst("u_dual_0", "PAD_DUAL", 750000, 0, PlacementOrientation::kN);
+
+    auto add_explicit_net = [&](const std::string& net_name, const std::string& inst_name, const std::string& pin_name) {
+      Net n;
+      n.set_name(net_name);
+      n.set_pdn(true);
+      n.set_power(true);
+      NetPin np;
+      np.set_instance_name(inst_name);
+      np.set_pin_name(pin_name);
+      np.set_placed(true);
+      n.get_net_pin_list().push_back(np);
+      n.set_pin_num(1);
+      db.get_net_list().push_back(n);
+    };
+    add_explicit_net("PLL_AVDD", "u_ana_pll", "AVDDI");
+    add_explicit_net("DVDD_DRV", "u_ana_drv", "AVDDI");
+
+    FPPG.generate();
+    std::ifstream in(sub + "/power.ploc");
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(in, line);) {
+      lines.push_back(line);
+    }
+    const std::vector<std::string> expected_e2e = {
+        "# name x_um y_um layer net",
+        "u_ana_drv 565 70.5 MET4 DVDD_DRV",
+        "u_ana_pll 465 70.5 MET4 PLL_AVDD",
+        "u_dual_0_VDD 760 70.5 MET4 VDD",
+        "u_vdd_0 265 70.5 MET4 VDD",
+        "u_dual_0_VDDIO 770 70.5 MET4 VDDIO",
+        "u_vss_0 365 70.5 MET4 VSS",
+    };
+    passed = check(lines == expected_e2e, "End-to-end FPPG.generate() io_pads PLOC output mismatch") && passed;
+  }
 
   return passed;
 }

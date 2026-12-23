@@ -96,6 +96,7 @@ class IOCellPlacer
     std::string corner_master_name;
     std::vector<std::string> signal_master_names;
     std::vector<IOCellPowerMember> power_members;
+    std::vector<IOPadSourceDeclaration> pad_sources;
     std::vector<IOCellRingMember> ring_members;
     std::vector<IOCellFillerMaster> filler_masters;
     std::set<std::pair<std::string, std::string>> forbidden_adjacencies;

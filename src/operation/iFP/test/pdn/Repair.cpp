@@ -1025,6 +1025,8 @@ bool testPruneUnmatchedScopedPGNets(const std::string& directory)
 {
   initRepairReviewFixture(directory);
   auto& cfg = FPDM.getConfig();
+  cfg.core_power_net = "VDD";
+  cfg.core_ground_net = "VSS";
   PGGlobalConnect vddio;
   vddio.set_net_name("VDDIO");
   vddio.set_pin_name("VDDIO");
