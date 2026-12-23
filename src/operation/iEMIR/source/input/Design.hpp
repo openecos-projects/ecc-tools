@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <utility>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -30,6 +33,220 @@ struct Rect
   int32_t high_y = 0;
   bool operator==(const Rect&) const = default;
 };
+
+enum class Orient : uint8_t
+{
+  kN = 0,   // R0
+  kW,       // R90
+  kS,       // R180
+  kE,       // R270
+  kFN,      // MY
+  kFE,      // MY90
+  kFS,      // MX
+  kFW,      // MX90
+};
+
+struct LocalPinRect
+{
+  std::string pin_name;
+  std::string layer_name;
+  int32_t layer_id = -1;
+  Rect box;
+};
+
+struct PlacedIOInstance
+{
+  uint64_t instance_id = 0;
+  std::string instance_name;
+  std::string master_name;
+  Point origin;
+  Orient orient = Orient::kN;
+  int32_t master_width = 0;
+  int32_t master_height = 0;
+  int32_t master_origin_x = 0;
+  int32_t master_origin_y = 0;
+};
+
+struct CutLayerPair
+{
+  std::string lower_layer;
+  std::string upper_layer;
+};
+
+struct PointD
+{
+  double x = 0.0;
+  double y = 0.0;
+};
+
+inline PointD transformLocalPointD(PointD local, const PlacedIOInstance& inst)
+{
+  const double w = static_cast<double>(inst.master_width);
+  const double h = static_cast<double>(inst.master_height);
+  double tx = local.x;
+  double ty = local.y;
+  switch (inst.orient) {
+    case Orient::kN:
+      tx = local.x;
+      ty = local.y;
+      break;
+    case Orient::kW:
+      tx = h - local.y;
+      ty = local.x;
+      break;
+    case Orient::kS:
+      tx = w - local.x;
+      ty = h - local.y;
+      break;
+    case Orient::kE:
+      tx = local.y;
+      ty = w - local.x;
+      break;
+    case Orient::kFN:
+      tx = w - local.x;
+      ty = local.y;
+      break;
+    case Orient::kFS:
+      tx = local.x;
+      ty = h - local.y;
+      break;
+    case Orient::kFW:
+      tx = local.y;
+      ty = local.x;
+      break;
+    case Orient::kFE:
+      tx = h - local.y;
+      ty = w - local.x;
+      break;
+  }
+  return PointD{static_cast<double>(inst.origin.x) + tx, static_cast<double>(inst.origin.y) + ty};
+}
+
+inline PointD inverseTransformPointD(PointD chip, const PlacedIOInstance& inst)
+{
+  const double dx = chip.x - static_cast<double>(inst.origin.x);
+  const double dy = chip.y - static_cast<double>(inst.origin.y);
+  const double w = static_cast<double>(inst.master_width);
+  const double h = static_cast<double>(inst.master_height);
+  switch (inst.orient) {
+    case Orient::kN:
+      return PointD{dx, dy};
+    case Orient::kW:
+      return PointD{dy, h - dx};
+    case Orient::kS:
+      return PointD{w - dx, h - dy};
+    case Orient::kE:
+      return PointD{w - dy, dx};
+    case Orient::kFN:
+      return PointD{w - dx, dy};
+    case Orient::kFS:
+      return PointD{dx, h - dy};
+    case Orient::kFW:
+      return PointD{dy, dx};
+    case Orient::kFE:
+      return PointD{w - dy, h - dx};
+  }
+  return PointD{dx, dy};
+}
+
+inline Rect inverseTransformRect(const Rect& chip_rect, const PlacedIOInstance& inst)
+{
+  const PointD p0 = inverseTransformPointD(PointD{static_cast<double>(chip_rect.low_x),
+                                                  static_cast<double>(chip_rect.low_y)},
+                                           inst);
+  const PointD p1 = inverseTransformPointD(PointD{static_cast<double>(chip_rect.high_x),
+                                                  static_cast<double>(chip_rect.high_y)},
+                                           inst);
+  return Rect{
+      static_cast<int32_t>(std::floor(std::min(p0.x, p1.x))),
+      static_cast<int32_t>(std::floor(std::min(p0.y, p1.y))),
+      static_cast<int32_t>(std::ceil(std::max(p0.x, p1.x))),
+      static_cast<int32_t>(std::ceil(std::max(p0.y, p1.y))),
+  };
+}
+
+inline std::pair<int, int> transformLocalNormal(int nx, int ny, Orient orient)
+{
+  switch (orient) {
+    case Orient::kN:
+      return {nx, ny};
+    case Orient::kW:
+      return {-ny, nx};
+    case Orient::kS:
+      return {-nx, -ny};
+    case Orient::kE:
+      return {ny, -nx};
+    case Orient::kFN:
+      return {-nx, ny};
+    case Orient::kFS:
+      return {nx, -ny};
+    case Orient::kFW:
+      return {ny, nx};
+    case Orient::kFE:
+      return {-ny, -nx};
+  }
+  return {nx, ny};
+}
+
+inline Point transformLocalPoint(Point local, const PlacedIOInstance& inst)
+{
+  const int64_t x = local.x;
+  const int64_t y = local.y;
+  const int64_t w = inst.master_width;
+  const int64_t h = inst.master_height;
+  int64_t tx = x;
+  int64_t ty = y;
+  switch (inst.orient) {
+    case Orient::kN:
+      tx = x;
+      ty = y;
+      break;
+    case Orient::kW:
+      tx = h - y;
+      ty = x;
+      break;
+    case Orient::kS:
+      tx = w - x;
+      ty = h - y;
+      break;
+    case Orient::kE:
+      tx = y;
+      ty = w - x;
+      break;
+    case Orient::kFN:
+      tx = w - x;
+      ty = y;
+      break;
+    case Orient::kFS:
+      tx = x;
+      ty = h - y;
+      break;
+    case Orient::kFW:
+      tx = y;
+      ty = x;
+      break;
+    case Orient::kFE:
+      tx = h - y;
+      ty = w - x;
+      break;
+  }
+  return Point{
+      static_cast<int32_t>(static_cast<int64_t>(inst.origin.x) + tx),
+      static_cast<int32_t>(static_cast<int64_t>(inst.origin.y) + ty),
+  };
+}
+
+inline Rect transformLocalRect(const Rect& local, const PlacedIOInstance& inst)
+{
+  const Point p0 = transformLocalPoint(Point{local.low_x, local.low_y}, inst);
+  const Point p1 = transformLocalPoint(Point{local.high_x, local.high_y}, inst);
+  return Rect{
+      std::min(p0.x, p1.x),
+      std::min(p0.y, p1.y),
+      std::max(p0.x, p1.x),
+      std::max(p0.y, p1.y),
+  };
+}
 
 struct WireSegment
 {
@@ -103,7 +320,20 @@ struct Design
   std::unordered_map<uint64_t, std::string> instance_id_to_name;
   std::unordered_map<uint64_t, std::string> instance_id_to_master;
   std::map<int32_t, std::string> layer_names;
+  std::map<std::string, CutLayerPair> cut_layer_stack;
+  std::vector<PlacedIOInstance> io_instances;
+  std::map<std::string, std::vector<LocalPinRect>> io_master_pins;
   std::vector<PhysicalNet> nets;
+
+  int32_t findLayerId(const std::string& layer_name) const
+  {
+    for (const auto& [id, name] : layer_names) {
+      if (name == layer_name) {
+        return id;
+      }
+    }
+    return -1;
+  }
 
   std::string formatInstance(uint64_t instance_id) const
   {
