@@ -171,6 +171,136 @@ Database makeIncrementalDatabase()
   return database;
 }
 
+void checkBoundaries(const RVLayerData& layer, const PolygonData& polygon)
+{
+  size_t checked = 0;
+  const auto check_loop = [&](GTLHolePolyInt loop, bool is_hole) {
+    std::vector<PlanarCoord> coords;
+    for (const auto& point : loop) {
+      coords.push_back(DRCUTIL.convertToPlanarCoord(point));
+    }
+    const Rotation rotation = DRCUTIL.getRotation(loop);
+    const auto boundaries = layer.getBoundaries(polygon).subspan(checked, coords.size());
+    const int32_t first_id = layer.getBoundaryId(boundaries.front());
+    for (size_t i = 0; i < coords.size(); ++i) {
+      const size_t prev = (i + coords.size() - 1) % coords.size();
+      const size_t next = (i + 1) % coords.size();
+      const BoundaryData& boundary = boundaries[i];
+      const PlanarRect edge = DRCUTIL.getRect(coords[prev], coords[i]);
+      const bool is_convex = is_hole ? DRCUTIL.isConcaveCorner(rotation, coords[prev], coords[i], coords[next])
+                                     : DRCUTIL.isConvexCorner(rotation, coords[prev], coords[i], coords[next]);
+      // Metal is on one side of the edge, so a point just outside must not be covered.
+      const auto faces = [&](Orientation orient) { return boundary.orient == orient ? 1 : 0; };
+      const int32_t x = (edge.get_ll_x() + edge.get_ur_x()) / 2 + faces(Orientation::kEast) - faces(Orientation::kWest);
+      const int32_t y = (edge.get_ll_y() + edge.get_ur_y()) / 2 + faces(Orientation::kNorth) - faces(Orientation::kSouth);
+      require(DRCUTIL.convertToPlanarRect(boundary.edge) == edge && boundary.begin_coord == coords[prev] && boundary.end_coord == coords[i]
+                  && boundary.edge_length == DRCUTIL.getManhattanDistance(coords[prev], coords[i]) && boundary.isHole == is_hole
+                  && boundary.isConvex == is_convex && boundary.prev_boundary_id == first_id + static_cast<int32_t>(prev)
+                  && boundary.next_boundary_id == first_id + static_cast<int32_t>(next)
+                  && boundary.polygon_id == layer.getPolygonId(polygon) && boundary.orient != Orientation::kNone && !gtl::contains(polygon.hole_poly, GTLPointInt(x, y)),
+              "boundary differs from the polygon outline");
+    }
+    checked += coords.size();
+  };
+  check_loop(polygon.hole_poly, false);
+  for (auto hole = polygon.hole_poly.begin_holes(); hole != polygon.hole_poly.end_holes(); ++hole) {
+    GTLHolePolyInt loop;
+    loop.set(hole->begin(), hole->end());
+    check_loop(loop, true);
+  }
+  require(checked == layer.getBoundaries(polygon).size(), "unexpected boundary count");
+}
+
+void checkGeometryPreparation(std::vector<DRCShape>& env, std::vector<DRCShape>& result)
+{
+  const auto to_rect = [](const auto& shape) { return DRCUTIL.convertToGTLRectInt(shape.get_rect()); };
+  const auto sorted_rects = [](const auto& rects) {
+    std::vector<std::array<int32_t, 4>> keys;
+    for (const auto& rect : rects) {
+      keys.push_back({gtl::xl(rect), gtl::yl(rect), gtl::xh(rect), gtl::yh(rect)});
+    }
+    std::ranges::sort(keys);
+    return keys;
+  };
+  RVCluster cluster;
+  std::set check_types{ViolationType::kMetalShort};
+  cluster.set_drc_check_type_set(&check_types);
+  std::map<int32_t, GTLPolySetInt> combined, fixed, non_obs;
+  GTLPolySetInt obs;
+  for (auto* shapes : {&env, &result}) {
+    for (auto& shape : *shapes) {
+      const auto rect = to_rect(shape);
+      const auto net = shape.get_net_idx();
+      combined[net].insert(rect);
+      if (shapes == &env) {
+        cluster.get_mutable_env_shape_list().push_back(&shape);
+        fixed[net].insert(rect);
+      } else {
+        cluster.get_drc_result_shape_list().push_back(&shape);
+      }
+      (shape.get_is_obs() ? obs : non_obs[net]).insert(rect);
+    }
+  }
+  RuleValidatorTestAccess::prepare(cluster);
+  const auto& layer = cluster.get_layer_data().at(0);
+  std::map<int32_t, std::vector<GTLRectInt>> indexed_metal, indexed_env;
+  if (layer.has_obs_shapes) {
+    for (const auto& [rect, net] : layer.metal_short_metal_rtree) {
+      indexed_metal[net].push_back(rect);
+    }
+  } else {
+    for (const auto& max_rect : layer.max_rect_pool) {
+      indexed_metal[layer.getNetIdxByPolygonId(max_rect.polygon_id)].push_back(max_rect.rect);
+    }
+  }
+  for (const auto& [rect, net] : layer.env_rect_rtree) {
+    indexed_env[net].push_back(rect);
+  }
+  for (const auto& [net_idx, net] : layer.nets) {
+    std::vector<GTLHolePolyInt> expected;
+    combined.at(net_idx).get(expected);
+    const auto actual = layer.getPolygons(net);
+    require(actual.size() == expected.size(), "polygon count differs from Boost");
+    require(net.getPolyset() == combined.at(net_idx), "lazy union differs from Boost");
+    GTLPolySetInt delta = combined.at(net_idx) - fixed[net_idx];
+    for (size_t idx = 0; idx < expected.size(); ++idx) {
+      require(std::ranges::equal(actual[idx].hole_poly, expected[idx]), "polygon sweep order or vertices differ from Boost");
+      std::vector<GTLRectInt> expected_max;
+      gtl::get_max_rectangles(expected_max, expected[idx]);
+      std::vector<GTLRectInt> actual_max;
+      bool all_env = true;
+      for (const auto& max_rect : layer.getMaxRects(actual[idx])) {
+        actual_max.push_back(max_rect.rect);
+        GTLPolySetInt overlap = delta & max_rect.rect;
+        require(max_rect.isEnv == gtl::empty(overlap), "rectangle provenance differs from Boost");
+        all_env &= max_rect.isEnv;
+      }
+      checkBoundaries(layer, actual[idx]);
+      GTLPolySetInt polygon_set;
+      polygon_set += expected[idx];
+      int32_t min_span = INT32_MAX;
+      for (gtl::orientation_2d_enum orient : {gtl::HORIZONTAL, gtl::VERTICAL}) {
+        std::vector<GTLRectInt> slices;
+        gtl::get_rectangles(slices, polygon_set, orient);
+        for (const auto& slice : slices) {
+          min_span = std::min(min_span, orient == gtl::HORIZONTAL ? gtl::xh(slice) - gtl::xl(slice) : gtl::yh(slice) - gtl::yl(slice));
+        }
+      }
+      require(actual[idx].min_span == 0 || actual[idx].min_span == min_span, "shortest run differs from Boost");
+      require(actual[idx].isEnv == all_env, "polygon provenance differs from Boost");
+      require(sorted_rects(actual_max) == sorted_rects(expected_max), "maximum rectangles differ from Boost");
+    }
+    std::vector<GTLRectInt> expected_metal, expected_env;
+    gtl::get_max_rectangles(expected_metal, non_obs[net_idx]);
+    gtl::get_max_rectangles(expected_env, fixed[net_idx]);
+    require(sorted_rects(indexed_metal[net_idx]) == sorted_rects(expected_metal), "MetalShort metal index differs from Boost");
+    require(sorted_rects(indexed_env[net_idx]) == sorted_rects(expected_env), "environment index differs from Boost");
+  }
+  std::vector<GTLRectInt> expected_obs;
+  gtl::get_max_rectangles(expected_obs, obs);
+  require(sorted_rects(layer.metal_short_obs_rtree) == sorted_rects(expected_obs), "OBS index differs from Boost");
+}
+
 void testGeometryPreparation()
 {
   std::vector<DRCShape> env{
@@ -187,80 +317,31 @@ void testGeometryPreparation()
       makeShape(2, true, 0, 61, 10, 71, 17), makeShape(2, true, 0, 66, 11, 71, 21),
       makeShape(3, true, 0, 100, 20, 120, 40), makeShape(4, true, 0, 150, 10, 155, 20),
       makeShape(5, true, 0, 128, 12, 132, 18), makeShape(6, true, 0, 161, 11, 165, 19)};
-  const auto to_rect = [](const auto& shape) { return DRCUTIL.convertToGTLRectInt(shape.get_rect()); };
-  const auto sorted_rects = [](const auto& rects) {
-    std::vector<std::array<int32_t, 4>> keys;
-    for (const auto& rect : rects) {
-      keys.push_back({gtl::xl(rect), gtl::yl(rect), gtl::xh(rect), gtl::yh(rect)});
-    }
-    std::ranges::sort(keys);
-    return keys;
-  };
   for (bool touching_obs : {false, true}) {
     if (touching_obs) {
       env.push_back(makeShape(-1, true, 0, 170, 13, 175, 25));
       env.back().set_is_obs(true);
     }
-    RVCluster cluster;
-    std::set check_types{ViolationType::kMetalShort};
-    cluster.set_drc_check_type_set(&check_types);
-    std::map<int32_t, GTLPolySetInt> combined, fixed, non_obs;
-    GTLPolySetInt obs;
-    for (auto* shapes : {&env, &result}) {
-      for (auto& shape : *shapes) {
-        const auto rect = to_rect(shape);
-        const auto net = shape.get_net_idx();
-        combined[net].insert(rect);
-        if (shapes == &env) {
-          cluster.get_mutable_env_shape_list().push_back(&shape);
-          fixed[net].insert(rect);
-        } else {
-          cluster.get_drc_result_shape_list().push_back(&shape);
-        }
-        (shape.get_is_obs() ? obs : non_obs[net]).insert(rect);
-      }
+    checkGeometryPreparation(env, result);
+  }
+
+  // Dense random nets cover steps, holes, corner contacts, abutting shapes and rows wider than one mask word.
+  std::mt19937 random(1);
+  for (int32_t trial = 0; trial < 600; ++trial) {
+    const bool is_wide = trial % 10 == 0;
+    std::vector<DRCShape> random_env, random_result;
+    for (int32_t i = 0; i < (is_wide ? 150 : 4 + trial % 40); ++i) {
+      const int32_t x = static_cast<int32_t>(random() % (is_wide ? 900 : 90));
+      const int32_t y = static_cast<int32_t>(random() % 60);
+      const int32_t width = 1 + static_cast<int32_t>(random() % 30);
+      const int32_t height = 1 + static_cast<int32_t>(random() % 20);
+      const bool is_env = random() % 2 == 0;
+      const int32_t net = static_cast<int32_t>(random() % 4);
+      auto& shapes = is_env ? random_env : random_result;
+      auto& shape = shapes.emplace_back(makeShape(net, true, 0, 2 * x, 2 * y, 2 * (x + width), 2 * (y + height)));
+      shape.set_is_obs(is_env && trial % 3 == 0 && random() % 4 == 0);
     }
-    RuleValidatorTestAccess::prepare(cluster);
-    const auto& layer = cluster.get_layer_data().at(0);
-    require(layer.has_obs_shapes, "missing OBS index");
-    std::map<int32_t, std::vector<GTLRectInt>> indexed_metal, indexed_env;
-    for (const auto& [rect, net] : layer.metal_short_metal_rtree) {
-      indexed_metal[net].push_back(rect);
-    }
-    for (const auto& [rect, net] : layer.env_rect_rtree) {
-      indexed_env[net].push_back(rect);
-    }
-    for (const auto& [net_idx, net] : layer.nets) {
-      std::vector<GTLHolePolyInt> expected;
-      combined.at(net_idx).get(expected);
-      const auto actual = layer.getPolygons(net);
-      require(actual.size() == expected.size(), "polygon count differs from Boost");
-      require(net.getPolyset() == combined.at(net_idx), "lazy union differs from Boost");
-      GTLPolySetInt delta = combined.at(net_idx) - fixed[net_idx];
-      for (size_t idx = 0; idx < expected.size(); ++idx) {
-        require(std::ranges::equal(actual[idx].hole_poly, expected[idx]), "polygon sweep order or vertices differ from Boost");
-        std::vector<GTLRectInt> expected_max;
-        gtl::get_max_rectangles(expected_max, expected[idx]);
-        std::vector<GTLRectInt> actual_max;
-        bool all_env = true;
-        for (const auto& max_rect : layer.getMaxRects(actual[idx])) {
-          actual_max.push_back(max_rect.rect);
-          GTLPolySetInt overlap = delta & max_rect.rect;
-          require(max_rect.isEnv == gtl::empty(overlap), "rectangle provenance differs from Boost");
-          all_env &= max_rect.isEnv;
-        }
-        require(actual[idx].isEnv == all_env, "polygon provenance differs from Boost");
-        require(sorted_rects(actual_max) == sorted_rects(expected_max), "maximum rectangles differ from Boost");
-      }
-      std::vector<GTLRectInt> expected_metal, expected_env;
-      gtl::get_max_rectangles(expected_metal, non_obs[net_idx]);
-      gtl::get_max_rectangles(expected_env, fixed[net_idx]);
-      require(sorted_rects(indexed_metal[net_idx]) == sorted_rects(expected_metal), "MetalShort metal index differs from Boost");
-      require(sorted_rects(indexed_env[net_idx]) == sorted_rects(expected_env), "environment index differs from Boost");
-    }
-    std::vector<GTLRectInt> expected_obs;
-    gtl::get_max_rectangles(expected_obs, obs);
-    require(sorted_rects(layer.metal_short_obs_rtree) == sorted_rects(expected_obs), "OBS index differs from Boost");
+    checkGeometryPreparation(random_env, random_result);
   }
 
   std::vector coincident_env{makeShape(-1, true, 0, 20, 20, 30, 30)};
