@@ -1,4 +1,4 @@
-"""Regenerate native API inputs from an ECC GCD workspace for one ICS55 variant."""
+"""Regenerate native API inputs from an ICS55 v2 ECC GCD workspace."""
 
 import argparse
 import gzip
@@ -12,19 +12,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path)
     parser.add_argument("--pdk-root", type=Path, required=True)
-    parser.add_argument("--variant", choices=("v1", "v2"), required=True)
     args = parser.parse_args()
     workspace = args.workspace.resolve()
     pdk_root = args.pdk_root.resolve()
-    fixture = Path(__file__).parent / "fixtures/gcd" / args.variant
+    fixture = Path(__file__).parent / "fixtures/gcd/v2"
     flow = json.loads((workspace / "home/flow.json").read_text())
     if not all(step["state"] == "Success" for step in flow["steps"]):
         raise ValueError("Regeneration requires a successfully completed workspace")
     db = json.loads((workspace / "config/db_ecc.json").read_text())
-    workspace_pdk_root = Path(db["INPUT"]["tech_lef_path"]).resolve().parents[2]
-    variant_marker = "ICsprout55_9TSVT_basic.lef" if args.variant == "v2" else "ics55_LLSC_H7CR_ecos.lef"
-    if not any(variant_marker in path for path in db["INPUT"]["lef_paths"]):
-        raise ValueError(f"Workspace does not use ICS55 {args.variant}")
+    workspace_pdk_root = Path(db["INPUT"]["tech_lef_path"]).parents[2]
+    version = (pdk_root / "VERSION").read_text().strip()
+    if version != "ics55-v2":
+        raise ValueError("Expected an ICS55 v2 PDK")
+    for vt in ("SVT", "LVT", "HVT"):
+        lef = f"IP/STD_cell/ICsprout55_SC9T_BASIC_{vt}/lef/ICsprout55_9T{vt}_basic.lef"
+        if not (pdk_root / lef).is_file() or str(workspace_pdk_root / lef) not in db["INPUT"]["lef_paths"]:
+            raise ValueError(f"Missing ICS55 9T {vt} LEF in the PDK or workspace")
     stages = {step["name"].lower(): step for step in flow["steps"]}
 
     def output(stage, suffix):
@@ -42,38 +45,17 @@ def main():
     }
     for name, relative in inputs.items():
         data = gzip.decompress((workspace / relative).read_bytes())
-        if args.variant == "v2" and any(token in data for token in (b"H7L", b"H7R", b"H7H")):
-            raise ValueError(f"Legacy cells in {relative}")
+        if b"_9T" not in data:
+            raise ValueError(f"No ICS55 9T cells in {relative}")
         (fixture / "input" / name).write_bytes(gzip.compress(data, mtime=0))
-    shutil.copyfile(
-        workspace / stages["rcx"]["directory"] / "output/gcd_TYPICAL_25C.spef",
-        fixture / "spef/gcd_TYPICAL_25C.spef"
-    )
-    shutil.copyfile(pdk_root / "techfile/icsprout55.layermap", fixture / "config/gcd.gds.map")
-
-    if args.variant == "v1":
-        profile = {
-            "variant": "v1",
-            "site": "core7",
-            "sample_cell": "ADDFX1H7R",
-            "buffer_low": "BUFX7H7L",
-            "buffer_regular": "BUFX7H7R",
-            "buffer_large": "BUFX8H7L",
-            "buffer_larger": "BUFX12H7L",
-            "mux": "MUX2X0P5H7R",
-        }
+    spef = workspace / stages["rcx"]["directory"] / "output/gcd_TYPICAL_25C.spef"
+    compressed = spef.with_suffix(".spef.gz")
+    target = fixture / "spef" / spef.name
+    if compressed.is_file():
+        target.write_bytes(gzip.decompress(compressed.read_bytes()))
     else:
-        profile = {
-            "variant": "v2",
-            "site": "SC9T_site",
-            "sample_cell": "ADDFX1_9TSVT",
-            "buffer_low": "BUFX6_9TLVT",
-            "buffer_regular": "BUFX6_9TSVT",
-            "buffer_large": "BUFX8_9TLVT",
-            "buffer_larger": "BUFX12_9TLVT",
-            "mux": "MX2X0P5_9TSVT",
-        }
-    (fixture / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
+        shutil.copyfile(spef, target)
+    shutil.copyfile(pdk_root / "techfile/icsprout55.layermap", fixture / "config/gcd.gds.map")
 
     def portable(value):
         if isinstance(value, dict):
@@ -101,11 +83,6 @@ def main():
         if name == "floorplan":
             payload["macro_placer"]["file_path"] = "macro_locations.txt"
         (fixture / f"config/{name}_ecc.json").write_text(json.dumps(payload, indent=4) + "\n")
-    if args.variant == "v1":
-        shutil.copyfile(
-            Path(__file__).parent / "fixtures/gcd/v2/config/gcd.sdc",
-            fixture / "config/gcd.sdc",
-        )
     hashes = {
         str(path.relative_to(fixture)): hashlib.sha256(path.read_bytes()).hexdigest()
         for directory in ("input", "spef", "config")
@@ -115,7 +92,7 @@ def main():
     (fixture / "provenance.json").write_text(
         json.dumps(
             {
-                "pdk_release": "v1.10.103-r2" if args.variant == "v1" else "v2-2026.10.28-r1",
+                "pdk_version": version,
                 "technology_lef_sha256": hashlib.sha256(
                     (pdk_root / "prtech/techLEF/N551P6M_ecos.lef").read_bytes()
                 ).hexdigest(),
@@ -123,7 +100,7 @@ def main():
                 "source_outputs": inputs,
                 "sha256": hashes,
                 "note": (
-                    f"Generated from completed ECC {args.variant} flow; GCD SDC retains the native API test's "
+                    "Generated from completed ECC v2 flow; GCD SDC retains the native API test's "
                     "50 MHz unconstrained-I/O contract. RCX uses the repository's synthetic process fixture."
                 ),
             },

@@ -21,8 +21,7 @@ target_link_libraries(eval_map_layout_reference_replay
         ecc_logger
 )
 
-set(EVAL_MAP_LAYOUT_REFERENCE_WORKSPACE
-    ${CMAKE_BINARY_DIR}/ecc-runs/ecos-ecc-cli-gcd-ics55-20260708-133807/workspace/place_dreamplace)
-if(EXISTS ${EVAL_MAP_LAYOUT_REFERENCE_WORKSPACE}/output/gcd_place.def.gz)
-    add_test(NAME eval_map_layout_reference_replay COMMAND eval_map_layout_reference_replay ${EVAL_MAP_LAYOUT_REFERENCE_WORKSPACE})
+set(EVAL_MAP_LAYOUT_REFERENCE_WORKSPACE "" CACHE PATH "ICS55 v2 GCD placement step directory")
+if(EVAL_MAP_LAYOUT_REFERENCE_WORKSPACE)
+    add_test(NAME eval_map_layout_reference_replay COMMAND eval_map_layout_reference_replay "${EVAL_MAP_LAYOUT_REFERENCE_WORKSPACE}")
 endif()

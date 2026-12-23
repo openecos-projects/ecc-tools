@@ -41,7 +41,7 @@ class EditAuthorityTestInterface : public ::testing::Test
  protected:
   void SetUp() override
   {
-    _inst = std::make_unique<Inst>("u_buf", "BUFX8H7L", InstType::kBuffer, Point<int>(0, 0));
+    _inst = std::make_unique<Inst>("u_buf", "BUFX8_9TLVT", InstType::kBuffer, Point<int>(0, 0));
     _in = std::make_unique<Pin>("A", PinType::kIn);
     _out = std::make_unique<Pin>("Y", PinType::kOut);
     _inst->add_pin(_in.get());

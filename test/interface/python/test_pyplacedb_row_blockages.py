@@ -25,17 +25,17 @@ def test_pyplacedb_converts_missing_row_area_to_fixed_blockage(tmp_path: Path):
               PITCH 0.2 ;
               WIDTH 0.1 ;
             END METAL2
-            SITE core7
+            SITE SC9T_site
               CLASS CORE ;
-              SIZE 0.2 BY 1.4 ;
-            END core7
-            MACRO ADDFX1H7R
+              SIZE 0.2 BY 1.8 ;
+            END SC9T_site
+            MACRO ADDFX1_9TSVT
               CLASS CORE ;
               ORIGIN 0 0 ;
-              SIZE 1.0 BY 1.4 ;
+              SIZE 5.4 BY 1.8 ;
               SYMMETRY X Y ;
-              SITE core7 ;
-            END ADDFX1H7R
+              SITE SC9T_site ;
+            END ADDFX1_9TSVT
             END LIBRARY
             """
         ),
@@ -48,12 +48,12 @@ def test_pyplacedb_converts_missing_row_area_to_fixed_blockage(tmp_path: Path):
             VERSION 5.8 ;
             DESIGN cut_rows ;
             UNITS DISTANCE MICRONS 1000 ;
-            DIEAREA ( 0 0 ) ( 10000 2800 ) ;
-            ROW BOTTOM_LEFT core7 0 0 N DO 20 BY 1 STEP 200 0 ;
-            ROW BOTTOM_RIGHT core7 6000 0 N DO 20 BY 1 STEP 200 0 ;
-            ROW TOP core7 0 1400 FS DO 50 BY 1 STEP 200 0 ;
+            DIEAREA ( 0 0 ) ( 10000 3600 ) ;
+            ROW BOTTOM_LEFT SC9T_site 0 0 N DO 20 BY 1 STEP 200 0 ;
+            ROW BOTTOM_RIGHT SC9T_site 6000 0 N DO 20 BY 1 STEP 200 0 ;
+            ROW TOP SC9T_site 0 1800 FS DO 50 BY 1 STEP 200 0 ;
             COMPONENTS 1 ;
-            - movable ADDFX1H7R + UNPLACED ;
+            - movable ADDFX1_9TSVT + UNPLACED ;
             END COMPONENTS
             PINS 0 ;
             END PINS
@@ -78,12 +78,12 @@ def test_pyplacedb_converts_missing_row_area_to_fixed_blockage(tmp_path: Path):
         for node_id, name in enumerate(place_db.node_names)
         if name.startswith("blockage")
     ]
-    assert blockages == [[4000, 0, 2000, 1400]]
+    assert blockages == [[4000, 0, 2000, 1800]]
     assert place_db.num_terminals == 1
     assert list(place_db.rows) == [
-        (0, 0, 4000, 1400),
-        (6000, 0, 10000, 1400),
-        (0, 1400, 10000, 2800),
+        (0, 0, 4000, 1800),
+        (6000, 0, 10000, 1800),
+        (0, 1800, 10000, 3600),
     ]
 
 

@@ -664,7 +664,7 @@ TEST(FastSTATest, ClockContextBuildDoesNotRequireBufferModelForNonPropagationSin
 {
   icts::Clock clock("clk", "clk_net");
   clock.set_clock_period_ns(10.0);
-  icts::Inst sink_inst("u_sink", "DFFQX1H7L", icts::InstType::kFlipFlop, icts::Point<int>(100, 200));
+  icts::Inst sink_inst("u_sink", "DFFQX1_9TLVT", icts::InstType::kFlipFlop, icts::Point<int>(100, 200));
   icts::Pin sink_pin("CK", icts::PinType::kClock, icts::Point<int>(100, 200), &sink_inst);
   sink_inst.add_pin(&sink_pin);
   clock.add_load(&sink_pin);
@@ -672,7 +672,7 @@ TEST(FastSTATest, ClockContextBuildDoesNotRequireBufferModelForNonPropagationSin
   const auto context = icts::FastStaClockTree::buildFromClock(clock);
   ASSERT_EQ(context.nodes.size(), 1U);
   EXPECT_EQ(context.nodes.front().kind, icts::FastStaNodeKind::kSink);
-  EXPECT_EQ(context.nodes.front().cellMaster(), "DFFQX1H7L");
+  EXPECT_EQ(context.nodes.front().cellMaster(), "DFFQX1_9TLVT");
   EXPECT_TRUE(context.liberty_cell_by_master.empty());
 }
 

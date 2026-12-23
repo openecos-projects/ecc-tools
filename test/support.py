@@ -45,11 +45,8 @@ class TestRoots:
         repo_root = _required_directory("ECC_TOOLS_TEST_REPO_ROOT")
         pdk_root = _required_directory("ECC_TOOLS_TEST_PDK_ROOT")
         artifact_root = Path(_required_value("ECC_TOOLS_TEST_ARTIFACT_ROOT"))
-        variant = os.environ.get("ECC_TOOLS_TEST_PDK_VARIANT", "v2")
-        if variant not in {"v1", "v2"}:
-            raise ValueError(f"unsupported ICS55 PDK variant: {variant}")
         artifact_root.mkdir(parents=True, exist_ok=True)
-        fixture_root = repo_root / "test" / "fixtures" / "gcd" / variant
+        fixture_root = repo_root / "test" / "fixtures" / "gcd" / "v2"
         if not fixture_root.is_dir():
             raise ValueError(f"GCD fixture directory does not exist: {fixture_root}")
         return cls(
@@ -231,8 +228,6 @@ def _rewrite_value(
         return str(roots.pdk_root / value.removeprefix("./icsprout55-pdk/"))
     if value.startswith("./fixtures/gcd/"):
         return str(roots.fixture_root / value.removeprefix("./fixtures/gcd/"))
-    if value == "./fixtures/gcd/config/gcd.sdc":
-        return str(roots.fixture_root / "config" / "gcd.sdc")
     if value == "./output":
         return str(output_dir)
     if value == "macro_locations.txt":

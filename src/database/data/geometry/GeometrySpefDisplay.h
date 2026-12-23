@@ -12,9 +12,8 @@
 
 namespace ecc::geometry {
 
-// Compatibility bridge for the prebuilt ICS55 extractor, which exposes SPEF
-// rather than an in-memory RC graph. This runs once in the producer; viewers
-// consume indexed geometry. Native iRCX writes from its graph directly.
+// Convert SPEF into indexed geometry for viewers. Native iRCX writes from
+// its in-memory RC graph directly.
 inline void writeSpefDisplay(const std::filesystem::path& source)
 {
   std::ifstream input(source);

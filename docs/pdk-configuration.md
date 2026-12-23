@@ -20,6 +20,6 @@ Timing path constant sources are recognized through constant Liberty output func
 not TIEHI/TIELO name prefixes. EM limits refer to metal or via rules already declared in
 the technology model; their names do not determine type.
 
-RC extraction still has distinct native and ICS55-specific adapters. Selecting an
-adapter does not qualify it for arbitrary technology; callers must provide the matching
-model. The ICS55-specific binary is not a generic process model.
+Native RC extraction reads process and layer mappings from the configuration
+passed to `ecc_py.init_rcx(config)`. The ICS55 v2 flow supplies the ITF, layer map
+and capacitance tables from the PDK for the selected corners.

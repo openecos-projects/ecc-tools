@@ -1101,7 +1101,7 @@ VIA V2 { FROM = M2 TO = M3 AREA = 0.0081 RPV = 2.0 }
   net.set_net_idx(0);
   net.set_net_name("net_pin_via");
   {
-    // H7L-style 0.090um wide MET2 stdcell PIN [255, 345] x [25, 560]
+    // 0.090um wide MET2 stdcell PIN [255, 345] x [25, 560]
     ircx::Pin pin;
     pin.set_pin_name("u0:B0");
     pin.get_layer_shape_list().emplace_back(2, GTLRectInt(255, 25, 345, 560));

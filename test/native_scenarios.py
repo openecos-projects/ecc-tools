@@ -166,7 +166,6 @@ def pyplacedb_rows(manifest: dict[str, Any]) -> dict[str, Path]:
     summary.write_text(
         json.dumps(
             {
-                "variant": profile["variant"],
                 "blockages": blockages,
                 "num_terminals": place_db.num_terminals,
                 "rows": list(place_db.rows),
@@ -308,26 +307,13 @@ def pyplacedb_timing(manifest: dict[str, Any]) -> dict[str, Path]:
             raise AssertionError("Liberty max-capacitance limits are missing")
         if not any(float(value) > 0.0 for value in place_db.flat_libcell_leakage):
             raise AssertionError("Liberty cell leakage is missing")
-        mux_name = profile["mux"]
-        if profile["variant"] == "v1":
-            for candidate in names:
-                if not candidate.startswith("MUX2"):
-                    continue
-                candidate_id = names.index(candidate)
-                candidate_arcs = place_db.flat_libarc_info[
-                    int(place_db.cell_id_2_arc_id_start[candidate_id]):
-                    int(place_db.cell_id_2_arc_id_start[candidate_id + 1])
-                ]
-                if {int(arc[4]) for arc in candidate_arcs if str(arc[0]) == "S" and str(arc[1]) == "Y"} == {1, -1}:
-                    mux_name = candidate
-                    break
-        mux_id = list(place_db.flat_libcell_names).index(mux_name)
+        mux_id = names.index(profile["mux"])
         mux_arcs = place_db.flat_libarc_info[
             int(place_db.cell_id_2_arc_id_start[mux_id]):
             int(place_db.cell_id_2_arc_id_start[mux_id + 1])
         ]
         mux_senses = {int(arc[4]) for arc in mux_arcs if str(arc[0]) == "S" and str(arc[1]) == "Y"}
-        if (mux_senses != {1, -1}) and profile["variant"] == "v2":
+        if mux_senses != {1, -1}:
             raise AssertionError("conditional MUX select arcs must preserve both transition senses")
         for index, pin_id in enumerate(place_db.end_points):
             if ":" not in str(place_db.pin_names[int(pin_id)]) and float(place_db.endpoints_rRAT[index]) < 8e7:

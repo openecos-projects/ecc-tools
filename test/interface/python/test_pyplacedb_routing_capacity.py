@@ -4,7 +4,7 @@ import pytest
 from ecc_tools_bin import ecc_py
 
 
-@pytest.mark.parametrize("routing_bins", [(2, 2), (5, 7)])
+@pytest.mark.parametrize("routing_bins", [(2, 2), (5, 9)])
 def test_pyplacedb_exports_layer_aligned_directional_capacity(tmp_path, routing_bins):
     tech_lef = tmp_path / "tech.lef"
     tech_lef.write_text(
@@ -26,13 +26,13 @@ def test_pyplacedb_exports_layer_aligned_directional_capacity(tmp_path, routing_
               TYPE ROUTING ; DIRECTION HORIZONTAL ;
               PITCH 0.4 ; WIDTH 0.1 ; SPACING 0.1 ;
             END M3
-            SITE core
-              CLASS CORE ; SIZE 0.2 BY 1.4 ; SYMMETRY X Y ;
-            END core
-            MACRO CELL
-              CLASS CORE ; ORIGIN 0 0 ; SIZE 1 BY 1.4 ;
-              SITE core ; SYMMETRY X Y ;
-            END CELL
+            SITE SC9T_site
+              CLASS CORE ; SIZE 0.2 BY 1.8 ; SYMMETRY X Y ;
+            END SC9T_site
+            MACRO BUFX1_9TSVT
+              CLASS CORE ; ORIGIN 0 0 ; SIZE 0.8 BY 1.8 ;
+              SITE SC9T_site ; SYMMETRY X Y ;
+            END BUFX1_9TSVT
             END LIBRARY
             """
         ),
@@ -45,13 +45,13 @@ def test_pyplacedb_exports_layer_aligned_directional_capacity(tmp_path, routing_
             VERSION 5.8 ;
             DESIGN rectangular ;
             UNITS DISTANCE MICRONS 1000 ;
-            DIEAREA ( 0 0 ) ( 10000 2800 ) ;
-            ROW R0 core 0 0 N DO 50 BY 1 STEP 200 0 ;
-            ROW R1 core 0 1400 FS DO 50 BY 1 STEP 200 0 ;
-            TRACKS Y 200 DO 7 STEP 400 LAYER M1 ;
+            DIEAREA ( 0 0 ) ( 10000 3600 ) ;
+            ROW R0 SC9T_site 0 0 N DO 50 BY 1 STEP 200 0 ;
+            ROW R1 SC9T_site 0 1800 FS DO 50 BY 1 STEP 200 0 ;
+            TRACKS Y 200 DO 9 STEP 400 LAYER M1 ;
             TRACKS X 200 DO 25 STEP 400 LAYER M2 ;
             COMPONENTS 1 ;
-            - movable CELL + UNPLACED ;
+            - movable BUFX1_9TSVT + UNPLACED ;
             END COMPONENTS
             PINS 0 ; END PINS
             NETS 0 ; END NETS
@@ -78,7 +78,7 @@ def test_pyplacedb_exports_layer_aligned_directional_capacity(tmp_path, routing_
             list(place_db.unit_horizontal_capacities),
             list(place_db.unit_vertical_capacities),
         ) == (
-            pytest.approx([7 / 2800, 0, 0]),
+            pytest.approx([9 / 3600, 0, 0]),
             pytest.approx([0, 25 / 10000, 0]),
         )
     finally:
