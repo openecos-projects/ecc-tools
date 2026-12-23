@@ -556,7 +556,12 @@ void FPInterface::wrapRoutingLayerList()
     routing_layer.set_pitch_x(idb_routing_layer->get_pitch_x());
     routing_layer.set_pitch_y(idb_routing_layer->get_pitch_y());
     routing_layer.set_min_width(idb_routing_layer->get_min_width());
+    routing_layer.set_wire_width(idb_routing_layer->get_width() > 0 ? idb_routing_layer->get_width() : idb_routing_layer->get_min_width());
     routing_layer.set_max_width(idb_routing_layer->get_max_width());
+    auto positive_finite = [](double value) { return std::isfinite(value) && value > 0.0 ? value : 0.0; };
+    routing_layer.set_resistance_per_sq(positive_finite(idb_routing_layer->get_resistance()));
+    routing_layer.set_capacitance_per_sq_um(positive_finite(idb_routing_layer->get_capacitance()));
+    routing_layer.set_edge_capacitance_per_um(positive_finite(idb_routing_layer->get_edge_capacitance()));
     routing_layer.set_min_area(std::max(idb_routing_layer->get_area(), 0));
     routing_layer.set_prefer_track_offset(idb_routing_layer->get_offset_prefer());
     routing_layer.set_offset_x(idb_routing_layer->get_offset_x());

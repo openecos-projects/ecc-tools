@@ -410,11 +410,12 @@ bool testIOCoreStraightOnly(const std::string& directory)
       FPPG.generate();
     } catch (const std::runtime_error& error) {
       failed = true;
-      const std::string expected_error = options.fail_on_unresolved ? "IO core PG incomplete" : "Cannot write power.ploc: no connected IO power cell";
-      passed = check(std::string(error.what()).find(expected_error) != std::string::npos, "Unconnected IO power must preserve the connectivity and PLOC gates")
+      passed = check(options.fail_on_unresolved && std::string(error.what()).find("IO core PG incomplete") != std::string::npos,
+                     "Only strict io_core_connect.fail_on_unresolved may fail unresolved IO-core bridges")
                && passed;
     }
-    passed = check(failed == (expected_connected == 0), "Strict connectivity fails first; without it, zero connected supply pads still prevents PLOC output")
+    passed = check(failed == (expected_connected == 0 && options.fail_on_unresolved),
+                   "Strict connectivity fails when fail_on_unresolved is set; otherwise unresolved ports are reported without blocking PLOC")
              && passed;
 
     std::ifstream report(directory + "/io_core_connect.rpt");

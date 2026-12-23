@@ -1284,6 +1284,44 @@ bool testCutObstructionAndResistanceImport()
   return passed;
 }
 
+bool testPDNSourceModeConfig(const std::string& directory)
+{
+  const std::string path = directory + "/source_mode_config.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+  bool passed = true;
+
+  // Default omits source_mode -> kMesh.
+  {
+    auto config = makeTestConfig();
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    passed = check(FPDM.getConfig().pg_source_mode == PGSourceMode::kMesh, "Default pdn_generator.source_mode must be kMesh") && passed;
+  }
+
+  for (const auto& [name, expected] :
+       std::vector<std::pair<std::string, PGSourceMode>>{{"mesh", PGSourceMode::kMesh}, {"io_pads", PGSourceMode::kIOPads}, {"external", PGSourceMode::kExternal}}) {
+    auto config = makeTestConfig();
+    config["pdn_generator"]["source_mode"] = name;
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    passed = check(FPDM.getConfig().pg_source_mode == expected, "pdn_generator.source_mode failed to parse: " + name) && passed;
+  }
+
+  for (const nlohmann::json& bad : {nlohmann::json("bogus"), nlohmann::json(123), nlohmann::json(true)}) {
+    auto config = makeTestConfig();
+    config["pdn_generator"]["source_mode"] = bad;
+    std::ofstream(path) << config.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Invalid pdn_generator.source_mode must be rejected") && passed;
+  }
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1297,6 +1335,7 @@ int main(int argc, char* argv[])
   FPUTIL.createDir(directory);
   bool passed = ifp::testLegacyMacroConfig(directory);
   passed = ifp::testRemovedRingConfig(directory) && passed;
+  passed = ifp::testPDNSourceModeConfig(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;

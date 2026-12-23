@@ -14,6 +14,8 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -22,9 +24,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <numeric>
-#include <omp.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -39,8 +42,10 @@
 #include "GlobalRouter.hpp"
 #include "Logger.hpp"
 #include "Net.hpp"
+#include "RTInterface.hpp"
 #include "ScaleGrid.hpp"
 #include "flute3/flute.h"
+#include "idm.h"
 #include "refinement/GRRefinement.hpp"
 
 namespace irt {
@@ -57,9 +62,10 @@ struct GlobalRouterTestAccess
   static void checkOverflowRerouteCheckpoint(const std::filesystem::path& directory)
   {
     GlobalRouter without_maze;
+    GlobalRouter probe;
     GlobalRouter routed;
     GlobalRouter restored;
-    for (auto* router : {&without_maze, &routed, &restored}) {
+    for (auto* router : {&without_maze, &probe, &routed, &restored}) {
       router->params_.enable_supply_trial = false;
       router->params_.max_detour_offset = 0;
     }
@@ -75,6 +81,8 @@ struct GlobalRouterTestAccess
     without_maze.cleanupDetourNets();
     const double skipped_overflow = without_maze.grid_graph_.getTotalOverflow();
     assert(skipped_overflow > GRParams::kEpsilon);
+    assert(probe.route({}, false, true, true));
+    assert(probe.grid_graph_.getTotalOverflow() == skipped_overflow);
 
     if (!routed.route(directory, false, true) || !restored.route(directory, true, true)) {
       throw std::runtime_error("Base GR checkpoint round trip failed");
@@ -187,7 +195,7 @@ struct GlobalRouterTestAccess
   }
 };
 
-}
+}  // namespace irt
 
 namespace {
 
@@ -380,7 +388,200 @@ void testBaseGlobalRouterThreadParity()
   std::cout << "PASS: Base global routing is bit-identical with 1 and 8 threads\n";
 }
 
-void testBaseGROverflowRerouteCheckpoint()
+void writeRoutingFixtureLef(const std::filesystem::path& lef)
+{
+  std::ofstream(lef) << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+UNITS DATABASE MICRONS 1000 ; END UNITS
+MANUFACTURINGGRID 0.001 ;
+LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 2 ; OFFSET 0 ; WIDTH 1 ; SPACING 1 ; END M1
+LAYER V1 TYPE CUT ; SPACING 0.1 ; END V1
+LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 2 ; OFFSET 0 ; WIDTH 1 ; SPACING 1 ; END M2
+VIA V12 DEFAULT
+  LAYER M1 ; RECT -0.5 -0.5 0.5 0.5 ;
+  LAYER V1 ; RECT -0.1 -0.1 0.1 0.1 ;
+  LAYER M2 ; RECT -0.5 -0.5 0.5 0.5 ;
+END V12
+SITE CORE CLASS CORE ; SIZE 1 BY 1 ; SYMMETRY X Y ; END CORE
+END LIBRARY
+)";
+}
+
+void testDirtyNetStaleRouting(const std::filesystem::path& work)
+{
+  const auto lef = work / "eco.lef";
+  const auto def = work / "eco.def";
+  const auto dirty_nets_file = work / "dirty_nets.txt";
+  writeRoutingFixtureLef(lef);
+  std::ofstream(dirty_nets_file) << "dirty\n";
+  std::ofstream(def) << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN dirty_net_eco ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 500000 500000 ) ;
+ROW ROW0 CORE 0 0 N DO 500 BY 1 STEP 1000 0 ;
+TRACKS X 2000 DO 249 STEP 2000 LAYER M1 M2 ;
+TRACKS Y 2000 DO 249 STEP 2000 LAYER M1 M2 ;
+COMPONENTS 0 ; END COMPONENTS
+PINS 3 ;
+- A + NET dirty + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 76000 256000 ) N ;
+- B + NET clean + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 76000 128000 ) N ;
+- C + NET clean + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 406000 128000 ) N ;
+END PINS
+NETS 2 ;
+- dirty ( PIN A ) + USE SIGNAL + ROUTED M1 ( 76000 256000 ) ( 406000 * ) ;
+- clean ( PIN B ) ( PIN C ) + USE SIGNAL + ROUTED M1 ( 76000 128000 ) ( 406000 * ) ;
+END NETS
+END DESIGN
+)";
+  if (!dmInst->readLef({lef.string()}, true) || !dmInst->readDef(def.string())) {
+    throw std::runtime_error("Cannot load dirty-net ECO fixture");
+  }
+  auto* nets = dmInst->get_idb_def_service()->get_design()->get_net_list();
+  const auto& dirty_wires = nets->find_net("dirty")->get_wire_list()->get_wire_list();
+  const auto& clean_wires = nets->find_net("clean")->get_wire_list()->get_wire_list();
+  assert(dirty_wires.size() == 1 && dirty_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+  assert(clean_wires.size() == 1 && clean_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+
+  const auto probe = [] { RTI.checkGlobalRouteRegions({{190000, 170000, 310000, 320000}}); };
+  try {
+    probe();
+    throw std::runtime_error("Regional check accepted an uninitialized RT session");
+  } catch (const std::invalid_argument&) {
+    throw;
+  } catch (const std::logic_error&) {
+  }
+
+  unsetenv("ECC_RT_CHECKPOINT_DIR");
+  unsetenv("ECC_RT_RESUME_FROM");
+  unsetenv("ECC_RT_STOP_AFTER");
+  if (setenv("ECC_RT_DIRTY_NETS_FILE", dirty_nets_file.c_str(), 1) != 0) {
+    throw std::runtime_error("Cannot set ECC_RT_DIRTY_NETS_FILE");
+  }
+  try {
+    const auto init = [&] { RTI.initRT({{"-temp_directory_path", work.string()}, {"-thread_number", 1}}); };
+    const auto original_dirty = dirty_wires;
+    const auto original_clean = clean_wires;
+    init();
+    try {
+      probe();
+      throw std::runtime_error("Regional check accepted dirty-net ECO mode");
+    } catch (const std::invalid_argument&) {
+    }
+    assert(dirty_wires == original_dirty && dirty_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+    try {
+      RTI.runRT();
+      throw std::runtime_error("Routing accepted a session closed by a rejected regional check");
+    } catch (const std::logic_error&) {
+    }
+
+    const auto& grids = dmInst->get_idb_lef_service()->get_layout()->get_gcell_grid_list()->get_gcell_grid_list();
+    const auto original_grids = grids;
+    std::ofstream(dirty_nets_file, std::ios::trunc).close();
+    init();
+    assert(RTDM.getDatabase().get_net_list().empty());
+    const bool empty_routed = RTI.runRT();
+    RTI.destroyRT();
+    assert(empty_routed && dirty_wires == original_dirty && clean_wires == original_clean);
+    assert(grids == original_grids);
+
+    // Include a two-pin net so routing reaches checkpoint validation instead of returning early.
+    std::ofstream(dirty_nets_file) << "dirty\nclean\n";
+    setenv("ECC_RT_STOP_AFTER", "basegr", 1);
+    init();
+    try {
+      RTI.runRT();
+      throw std::runtime_error("Dirty-net ECO accepted basegr without a checkpoint directory");
+    } catch (const std::invalid_argument&) {
+      RTI.destroyRT();
+    }
+    unsetenv("ECC_RT_STOP_AFTER");
+    assert(dirty_wires == original_dirty && dirty_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+    assert(clean_wires == original_clean && clean_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+
+    std::ofstream(dirty_nets_file) << "dirty\n";
+    init();
+    const bool routed = RTI.runRT();
+    assert(dirty_wires == original_dirty);
+    RTI.destroyRT();
+    if (!routed) {
+      throw std::runtime_error("Dirty-net ECO routing failed");
+    }
+  } catch (...) {
+    unsetenv("ECC_RT_STOP_AFTER");
+    unsetenv("ECC_RT_DIRTY_NETS_FILE");
+    throw;
+  }
+  unsetenv("ECC_RT_DIRTY_NETS_FILE");
+
+  if (!dirty_wires.empty()) {
+    throw std::runtime_error("One-pin dirty net retained stale ROUTED wire");
+  }
+  assert(clean_wires.size() == 1 && clean_wires.front()->get_wire_statement() == idb::IdbWiringStatement::kRouted);
+  const auto& segments = clean_wires.front()->get_segment_list();
+  assert(segments.size() == 1 && segments.front()->get_layer()->get_name() == "M1");
+  const auto& points = segments.front()->get_point_list();
+  assert(points.size() == 2);
+  assert(points[0]->get_x() == 76000 && points[0]->get_y() == 128000);
+  assert(points[1]->get_x() == 406000 && points[1]->get_y() == 128000);
+  std::cout << "PASS: Dirty-net ECO removes stale ROUTED wire and preserves the clean route\n";
+}
+
+void testFastGRProbe(const std::filesystem::path& work)
+{
+  const auto lef = work / "probe.lef";
+  const auto def = work / "probe.def";
+  writeRoutingFixtureLef(lef);
+  std::ofstream(def) << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN fast_probe ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 500000 500000 ) ;
+ROW ROW0 CORE 0 0 N DO 500 BY 1 STEP 1000 0 ;
+TRACKS X 2000 DO 249 STEP 2000 LAYER M1 M2 ;
+TRACKS Y 2000 DO 249 STEP 2000 LAYER M1 M2 ;
+COMPONENTS 0 ; END COMPONENTS
+PINS 2 ;
+- A + NET n0 + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 76000 256000 ) N ;
+- B + NET n0 + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( -500 -500 ) ( 500 500 ) + PLACED ( 406000 256000 ) N ;
+END PINS
+BLOCKAGES 1 ;
+- LAYER M1 RECT ( 190000 170000 ) ( 310000 320000 ) ;
+END BLOCKAGES
+NETS 1 ;
+- n0 ( PIN A ) ( PIN B ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)";
+  unsetenv("ECC_RT_CHECKPOINT_DIR");
+  unsetenv("ECC_RT_RESUME_FROM");
+  unsetenv("ECC_RT_DIRTY_NETS_FILE");
+  setenv("ECC_RT_STOP_AFTER", "basegr", 1);
+  if (!dmInst->readLef({lef.string()}, true) || !dmInst->readDef(def.string())) {
+    throw std::runtime_error("Cannot load fast GR probe fixture");
+  }
+  RTI.initRT({{"-temp_directory_path", work.string()}, {"-thread_number", 1}});
+  try {
+    RTI.runRT();
+    throw std::runtime_error("Normal base GR accepted a missing checkpoint directory");
+  } catch (const std::invalid_argument&) {
+  }
+  const auto reports = nlohmann::json::parse(RTI.checkGlobalRouteRegions({{190000, 170000, 310000, 320000}}));
+  assert(reports.at(0).at("global_route_gate_passed") == true);
+  assert(reports.at(0).at("region_overflow_edges") == 0);
+  std::ifstream log(work / "rt.log");
+  const std::string stages{std::istreambuf_iterator<char>(log), std::istreambuf_iterator<char>()};
+  assert(stages.find("Maze routing pattern-failed nets: 1") != std::string::npos);
+  assert(stages.find("GR maze failed signal detour: valid_net=1") != std::string::npos);
+  assert(stages.find("GR maze overflow") == std::string::npos);
+  assert(stages.find("GR cleanup") == std::string::npos);
+  std::cout << "PASS: Fast regional GR routes around blockages without a checkpoint\n";
+}
+
+void testBaseGR()
 {
   struct CheckpointDirectory
   {
@@ -459,6 +660,8 @@ void testBaseGROverflowRerouteCheckpoint()
   DataManager::destroyInst();
   Logger::destroyInst();
   std::cout << "PASS: Base GR checkpoint preserves maze overflow reduction\n";
+  testDirtyNetStaleRouting(directory.path);
+  testFastGRProbe(directory.path);
 }
 
 void testMazeSpeculationThreadParity()
@@ -944,15 +1147,15 @@ void testParallelDependencies()
   assert(layers.unchanged(native_reads) && !layers.unchanged(balanced_reads));
 }
 
-}
+}  // namespace
 
 int main()
 {
   testBaseGlobalRouterThreadParity();
-  testBaseGROverflowRerouteCheckpoint();
   testMazeSpeculationThreadParity();
   testPagedMaze();
   testUploadGRResult();
   testRefinementThreadParity();
   testParallelDependencies();
+  testBaseGR();
 }

@@ -18,6 +18,10 @@ ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const Wir
 // Grid profiles retain signed gaps for the two facing wall lookups. Check
 // the span's neighbor indices to distinguish a closed gap from an absent wire.
 ProcessResult<WireGeometryProfiles> evaluateCapacitanceGridProfiles(std::span<const WireGeometryInput> wires);
+// Resistance profiles clamp etch-closed sub-SMIN spacing gaps to contact (0.0)
+// so designs with minor drawn spacing waivers remain extractable while preserving
+// strict width validity checks.
+ProcessResult<WireGeometryProfiles> evaluateResistanceEtchProfiles(std::span<const WireGeometryInput> wires);
 ProcessResult<void, std::string> validateWireGeometryProfiles(std::span<const WireGeometryInput> wires, const WireGeometryProfiles& profiles, ProcessEffectType effect);
 // A standalone query represents fixed neighboring sidewalls. Use the profile
 // evaluator when multiple wires undergo the same sequence of process steps.

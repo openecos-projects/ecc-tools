@@ -19,8 +19,13 @@
 #include <pybind11/pybind11.h>
 #include <tcl_util.h>
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace python_interface {
 
@@ -29,6 +34,8 @@ void registerExactEgr(pybind11::module_& m);
 bool initRT(const std::optional<std::filesystem::path>& config, std::map<std::string, std::string>& config_dict);
 bool runERT(const std::optional<std::filesystem::path>& config, const pybind11::dict& config_dict);
 bool runRT();
+std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox);
+std::string checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps = false);
 bool destroyRT();
 
 }  // namespace python_interface

@@ -84,6 +84,8 @@ class DisplayRecorder
     }
   }
 
+  bool active() const { return _display != nullptr; }
+
  private:
   std::unique_ptr<Display> _display;
 };
@@ -387,8 +389,37 @@ void writeCornerSPEF(Database& database, const Config& config, const SPEFNameMap
     writeLayerMap(stream, model, config.report_geometry);
     display.open(directory / (stem + ".gdisplay"), stem, corner_data.get_corner_name());
     const int32_t net_num = database.get_layout_data().get_regular_net_num();
-    for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-      writeDNet(stream, display, database, model, name_map, corner_idx, net_idx, config.report_geometry);
+    const int32_t thread_num = RCXUTIL.getThreadNum(net_num, config.thread_number);
+    if (display.active() || thread_num <= 1 || net_num < 1024) {
+      for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
+        writeDNet(stream, display, database, model, name_map, corner_idx, net_idx, config.report_geometry);
+      }
+    } else {
+      constexpr int32_t kChunkNets = 512;
+      const int32_t num_chunks = (net_num + kChunkNets - 1) / kChunkNets;
+      const int32_t wave_chunks = std::max<int32_t>(thread_num * 4, 64);
+      DisplayRecorder dummy_display;
+      for (int32_t wave_start = 0; wave_start < num_chunks; wave_start += wave_chunks) {
+        const int32_t wave_end = std::min(num_chunks, wave_start + wave_chunks);
+        const int32_t count = wave_end - wave_start;
+        std::vector<std::string> bufs(static_cast<std::size_t>(count));
+#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
+        for (int32_t idx = 0; idx < count; ++idx) {
+          const int32_t c = wave_start + idx;
+          const int32_t n0 = c * kChunkNets;
+          const int32_t n1 = std::min(net_num, n0 + kChunkNets);
+          std::ostringstream oss;
+          for (int32_t net_idx = n0; net_idx < n1; ++net_idx) {
+            writeDNet(oss, dummy_display, database, model, name_map, corner_idx, net_idx, config.report_geometry);
+          }
+          bufs[static_cast<std::size_t>(idx)] = std::move(oss).str();
+        }
+        for (const auto& s : bufs) {
+          if (!s.empty()) {
+            stream.write(s.data(), static_cast<std::streamsize>(s.size()));
+          }
+        }
+      }
     }
   };
 
@@ -399,7 +430,10 @@ void writeCornerSPEF(Database& database, const Config& config, const SPEFNameMap
     published = stream.finish();
   } else {
     ecc::AtomicOutputPath output(spef_file_path);
-    std::ofstream stream(output.temporary());
+    std::vector<char> io_buf(4 * 1024 * 1024);
+    std::ofstream stream;
+    stream.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+    stream.open(output.temporary(), std::ios::binary | std::ios::out | std::ios::trunc);
     write_stream(stream);
     stream.close();
     published = stream.good() && output.publish();

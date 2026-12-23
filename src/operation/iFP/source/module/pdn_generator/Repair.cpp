@@ -22,6 +22,7 @@
 #include "FPHeader.hpp"
 #include "FPInterface.hpp"
 #include "IOCoreTasks.hpp"
+#include "IOPadSource.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PDNGenerator.hpp"
@@ -1171,20 +1172,135 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
-  int32_t micron_dbu = FPDM.getDatabase().get_micron_dbu();
-  const auto& io_connect = FPDM.getConfig().pg_io_core_connect;
-  const auto& pads = pg_model.get_io_power_locations();
-  if (io_connect.enabled) {
-    for (const auto& net : io_connect.nets) {
-      if (std::none_of(pads.begin(), pads.end(), [&](const auto& entry) { return entry.second.net_name == net; })) {
-        FPLOG.error(Loc::current(), "Cannot write power.ploc: no connected IO power cell for net '", net, "'.");
-      }
-    }
-  }
+  const auto& config = FPDM.getConfig();
   auto& database = FPDM.getDatabase();
-  const auto& pair = pg_model.get_power_layer_pair();
+  const int32_t micron_dbu = database.get_micron_dbu();
+  const std::string ploc_path = FPUTIL.getString(config.pg_temp_directory_path, "power.ploc");
+
   auto& mesh_coords = pg_model.get_power_net_coord_map();
   mesh_coords.clear();
+
+  if (config.pg_source_mode == PGSourceMode::kExternal) {
+    std::error_code ec;
+    std::filesystem::remove(ploc_path, ec);
+    FPLOG.info(Loc::current(), "Skipping automatic power.ploc generation (source_mode=external).");
+    FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+    return;
+  }
+
+  if (config.pg_source_mode == PGSourceMode::kIOPads) {
+    if (micron_dbu <= 0) {
+      FPLOG.error(Loc::current(), "Cannot write power.ploc: invalid micron DBU.");
+    }
+    const auto members = loadIOPadPowerMembers(config.io_cell_definition_file);
+    struct ResolvedSourcePad
+    {
+      const CellMaster* master = nullptr;
+      std::string net_name;
+      std::string layer_name;
+      PlanarCoord local_anchor;
+      int32_t instance_count = 0;
+    };
+    std::map<std::string, ResolvedSourcePad> source_pads;
+    std::set<std::string> seen_masters;
+    for (const IOPadPowerMemberSpec& member : members) {
+      if (!seen_masters.insert(member.master_name).second) {
+        FPLOG.error(Loc::current(), "Duplicate IO power member master '", member.master_name, "' in '", config.io_cell_definition_file, "'.");
+      }
+      if (!member.source.has_value()) {
+        continue;
+      }
+      const auto master_it = database.get_cell_master_map().find(member.master_name);
+      if (master_it == database.get_cell_master_map().end() || master_it->second.get_width() <= 0 || master_it->second.get_height() <= 0) {
+        FPLOG.error(Loc::current(), "Cannot write power.ploc: unknown or invalid IO supply pad master '", member.master_name, "'.");
+      }
+      const PlanarCoord local_anchor = validateIOPadSourceSpec(database, master_it->second, member.pin_name, *member.source);
+      if (member.net_patterns.empty()) {
+        FPLOG.error(Loc::current(), "Cannot write power.ploc: IO supply pad master '", member.master_name, "' is missing 'net_pattern'.");
+      }
+      std::set<std::string> matched_nets;
+      auto match_candidate = [&](const std::string& net_name) {
+        for (const std::string& pattern : member.net_patterns) {
+          if (matchIOPadNetPattern(net_name, pattern)) {
+            matched_nets.insert(net_name);
+          }
+        }
+      };
+      if (!database.get_pg_net_list().empty()) {
+        for (const PGNet& net : database.get_pg_net_list()) {
+          match_candidate(net.get_name());
+        }
+      } else {
+        for (const Net& net : database.get_net_list()) {
+          match_candidate(net.get_name());
+        }
+      }
+      if (matched_nets.size() != 1) {
+        FPLOG.error(Loc::current(), "Cannot write power.ploc: IO supply pad master '", member.master_name, "' must match exactly one PG net; matched ",
+                    matched_nets.size(), ".");
+      }
+      source_pads.emplace(member.master_name,
+                          ResolvedSourcePad{&master_it->second, *matched_nets.begin(), member.source->layer, local_anchor, 0});
+    }
+    if (source_pads.empty()) {
+      FPLOG.error(Loc::current(), "Cannot write power.ploc in source_mode 'io_pads': no power member declares a 'source' anchor in '",
+                  config.io_cell_definition_file, "'.");
+    }
+
+    struct PlocRow
+    {
+      std::string net_name;
+      std::string instance_name;
+      std::string layer_name;
+      int32_t x = 0;
+      int32_t y = 0;
+    };
+    std::vector<PlocRow> rows;
+    for (const Instance& instance : database.get_instance_list()) {
+      if (!instance.get_placed() || instance.is_delete_instance()) {
+        continue;
+      }
+      auto pad_it = source_pads.find(instance.get_master_name());
+      if (pad_it == source_pads.end()) {
+        continue;
+      }
+      ResolvedSourcePad& pad = pad_it->second;
+      const PlanarCoord die_coord = transformLocalPoint(instance.get_orient(), instance.get_x(), instance.get_y(), pad.master->get_width(),
+                                                        pad.master->get_height(), pad.local_anchor.get_x(), pad.local_anchor.get_y());
+      rows.push_back(PlocRow{pad.net_name, instance.get_name(), pad.layer_name, die_coord.get_x(), die_coord.get_y()});
+      ++pad.instance_count;
+    }
+
+    for (const auto& [master_name, pad] : source_pads) {
+      if (pad.instance_count == 0) {
+        FPLOG.error(Loc::current(), "Cannot write power.ploc in source_mode 'io_pads': no placed instance for external supply pad master '",
+                    master_name, "' (net '", pad.net_name, "').");
+      }
+    }
+
+    std::sort(rows.begin(), rows.end(), [](const PlocRow& lhs, const PlocRow& rhs) {
+      return std::tie(lhs.net_name, lhs.instance_name) < std::tie(rhs.net_name, rhs.instance_name);
+    });
+
+    std::ofstream* power_file = FPUTIL.getOutputFileStream(ploc_path);
+    power_file->precision(std::numeric_limits<double>::max_digits10);
+    FPUTIL.pushStream(power_file, "# name x_um y_um layer net\n");
+    for (const PlocRow& row : rows) {
+      FPUTIL.pushStream(power_file, row.instance_name, " ", static_cast<double>(row.x) / micron_dbu, " ",
+                        static_cast<double>(row.y) / micron_dbu, " ", row.layer_name, " ", row.net_name, "\n");
+    }
+    power_file->flush();
+    if (!power_file->good()) {
+      FPLOG.error(Loc::current(), "Failed to write power.ploc.");
+    }
+    FPUTIL.closeFileStream(power_file);
+    FPLOG.info(Loc::current(), "Wrote ", rows.size(), " IO pad supply locations (source_mode=io_pads).");
+    FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+    return;
+  }
+
+  // PGSourceMode::kMesh: emit top-layer stripe intersection points only.
+  const auto& pair = pg_model.get_power_layer_pair();
   if (!pair.get_first_layer_name().empty() && !pair.get_second_layer_name().empty()) {
     const bool technology_rules = hasTechnologyViaRules();
     PGGeometryIndex stripes(10 * micron_dbu);
@@ -1217,7 +1333,7 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
       }
     }
   }
-  std::ofstream* power_file = FPUTIL.getOutputFileStream(FPUTIL.getString(FPDM.getConfig().pg_temp_directory_path, "power.ploc"));
+  std::ofstream* power_file = FPUTIL.getOutputFileStream(ploc_path);
   power_file->precision(std::numeric_limits<double>::max_digits10);
   FPUTIL.pushStream(power_file, "# name x_um y_um layer net\n");
   for (auto& [net_name, coord_set] : pg_model.get_power_net_coord_map()) {
@@ -1225,13 +1341,6 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
     for (const auto& [x, y] : coord_set) {
       FPUTIL.pushStream(power_file, net_name, "_", source_idx++, " ", x / 1.0 / micron_dbu, " ", y / 1.0 / micron_dbu, " ",
                         pg_model.get_power_layer_pair().get_second_layer_name(), " ", net_name, "\n");
-    }
-  }
-  if (io_connect.enabled) {
-    power_file->precision(std::numeric_limits<double>::digits10);
-    for (const auto& [name, pad] : pads) {
-      FPUTIL.pushStream(power_file, name, " ", static_cast<double>(pad.x) / micron_dbu, " ", static_cast<double>(pad.y) / micron_dbu, " ", pad.layer_name, " ",
-                        pad.net_name, "\n");
     }
   }
   power_file->flush();

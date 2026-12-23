@@ -35,11 +35,17 @@ set(HOME_IRCX ${HOME_OPERATION}/iRCX)
 set(IRCX_INTERFACE ${HOME_IRCX}/interface)
 set(IRCX_SOURCE ${HOME_IRCX}/source)
 set(IRCX_TEST ${HOME_IRCX}/test)
+set(IRCX_TOOLS ${HOME_IRCX}/tools)
+
+option(BUILD_IRCX_PATTERN_LIB_BUILDER "Build FDM2D pure-process pattern capacitance library builder tools" ON)
 
 ############################ cmake subdirectory ############################
 
 add_subdirectory(${IRCX_INTERFACE})
 add_subdirectory(${IRCX_SOURCE})
+if(BUILD_IRCX_PATTERN_LIB_BUILDER)
+  add_subdirectory(${IRCX_TOOLS}/pattern_lib_builder)
+endif()
 add_subdirectory(${IRCX_TEST})
 
 ########################################################

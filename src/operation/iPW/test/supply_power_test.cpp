@@ -216,16 +216,12 @@ class PeakSupplyTest : public SupplyPowerTest
                                                  "$upscope $end\n$enddefinitions $end\n#0\n0!\n#1\n1!\n#9\n0!\n#10\n";
   }
 
-  std::vector<iemir::InstancePowerRecord> readExport(
-      const ecc::PowerDataset& data,
-      std::size_t index = 0,
-      const std::map<std::string, std::string>& returns = {}
-  )
+  std::vector<iemir::InstancePowerRecord> readExport(const ecc::PowerDataset& data, std::size_t index = 0)
   {
     const auto windows = iemir::InstancePowerReader::readWindowIndex(data.path.string());
     EXPECT_EQ(windows.size(), data.window_count);
     EXPECT_EQ(windows.at(index).mode, data.mode);
-    return iemir::InstancePowerReader::read(data.path.string(), windows.at(index), returns);
+    return iemir::InstancePowerReader::read(data.path.string(), windows.at(index));
   }
 };
 
@@ -390,7 +386,7 @@ TEST_F(PeakSupplyTest, WindowExportPreservesSimultaneousLoadsAndSkipsPartialTail
   }
 }
 
-TEST_F(PeakSupplyTest, SingleSupplyWithTwoGroundsRequiresAnExplicitReturn)
+TEST_F(PeakSupplyTest, SingleSupplyWithTwoGroundsLeavesReturnBlankForNetBinding)
 {
   addInstance("io", "SINGLE");
   addInstance("macro", "MACRO");
@@ -401,11 +397,10 @@ TEST_F(PeakSupplyTest, SingleSupplyWithTwoGroundsRequiresAnExplicitReturn)
   // The second worker gets no complete window.
   PWDM.getConfig().thread_number = 2;
   const auto power = PWI.runPW(ecc::PowerMode::kWindowed, 10);
-  EXPECT_THROW(readExport(power), std::runtime_error);
-  const auto rows = readExport(power, 0, {{"VC", "GC"}});
+  const auto rows = readExport(power);
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0].power_pin, "VC");
-  EXPECT_EQ(rows[0].ground_pin, "GC");
+  EXPECT_TRUE(rows[0].ground_pin.empty());
   EXPECT_DOUBLE_EQ(rows[0].voltage, 1.2);
   EXPECT_NEAR(rows[0].leakage_power, 0.001, 1E-15);
   EXPECT_NEAR(rows[0].averageCurrent(), 0.001 / 1.2, 1E-15);
@@ -547,6 +542,26 @@ TEST_F(SupplyPowerTest, RejectMissingVoltageAndPreserveUnknownGround)
   raw->get_cell_ports().front()->set_related_ground_pin("");
   ipw::wrapLibertySupplies(cell, *raw);
   EXPECT_TRUE(cell.get_power_supplies().at("VC").ground_pin.empty());
+
+  // Conflicting explicit related_ground_pin values for the same power pin must throw
+  // instead of silently collapsing to an unspecified return.
+  raw->get_cell_ports().front()->set_related_ground_pin("GC");
+  raw->get_cell_ports().back()->set_related_power_pin("VC");
+  raw->get_cell_ports().back()->set_related_ground_pin("GI");
+  ipw::TimingCell conflict_cell;
+  EXPECT_THROW(ipw::wrapLibertySupplies(conflict_cell, *raw), std::runtime_error);
+
+  // Even when a port omits related_power_pin on a single-power cell, its related_ground_pin
+  // still applies to that sole supply and conflicts with any other port's ground pin.
+  raw->get_supply_pins().erase("VI");
+  raw->get_cell_ports().back()->set_related_power_pin("");
+  ipw::TimingCell implicit_conflict_cell;
+  EXPECT_THROW(ipw::wrapLibertySupplies(implicit_conflict_cell, *raw), std::runtime_error);
+
+  raw->get_cell_ports().front()->set_related_ground_pin("");
+  ipw::TimingCell implicit_single_ground;
+  ipw::wrapLibertySupplies(implicit_single_ground, *raw);
+  EXPECT_EQ(implicit_single_ground.get_power_supplies().at("VC").ground_pin, "GI");
 }
 
 TEST_F(SupplyPowerTest, VoltageUnitsAndPortMetadataSurviveMovesAndBusInheritance)

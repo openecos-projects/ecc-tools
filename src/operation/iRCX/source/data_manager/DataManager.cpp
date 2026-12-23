@@ -198,7 +198,10 @@ std::vector<CornerData> DataManager::buildCornerDataList()
     }
     CornerData prototype;
     prototype.set_process_technology(model);
-    prototype.set_pattern_grid(std::make_shared<const pattern::PatternGrid>(corner.get_captab_file_path()));
+    prototype.set_pattern_cap_config(corner.get_pattern_cap_config());
+    if (!corner.get_pattern_cap_config().enabled()) {
+      prototype.set_pattern_grid(std::make_shared<const pattern::PatternGrid>(corner.get_captab_file_path()));
+    }
     for (double temperature : corner.get_tmpr_list()) {
       auto data = prototype;
       data.set_corner_name(getTmprCornerName(corner.get_corner_name(), temperature));
@@ -284,6 +287,12 @@ void DataManager::printConfig()
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_process_file_path());
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "captab_file_path");
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_captab_file_path());
+    if (corner.get_pattern_cap_config().enabled()) {
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "pattern_library_dir");
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_pattern_cap_config().pattern_library_dir);
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "pattern_table_path");
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_pattern_cap_config().pattern_table_path);
+    }
   }
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(0), "RCX_CONFIG_BUILD");
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "temp_directory_path");

@@ -27,8 +27,8 @@
 
 #include "common/AnalysisType.hpp"
 #include "common/StringTable.hpp"
-#include "common/TransType.hpp"
 #include "common/TimingValues.hpp"
+#include "common/TransType.hpp"
 #include "graph/ArcType.hpp"
 #include "liberty/LibertyArcId.hpp"
 
@@ -49,6 +49,17 @@ class Arc
   bool rcNonbounding() const { return !_rc_failures.empty(); }
   void setRcFailed(AnalysisType mode, TransType edge) { _rc_failures.insert({mode, edge}); }
   void clearRcFailures() { _rc_failures.clear(); }
+  void clearRcObservations()
+  {
+    clearRcFailures();
+    _rc_applied = _rc_fallback = 0;
+  }
+  void recordRcUse(AnalysisType mode, TransType edge, bool applied) { (applied ? _rc_applied : _rc_fallback) |= rcLane(mode, edge); }
+  bool rcApplied(AnalysisType mode, TransType edge) const
+  {
+    const auto lane = rcLane(mode, edge);
+    return (_rc_applied & lane) && !(_rc_fallback & lane) && !rcNonbounding();
+  }
   int32_t get_source_vertex_idx() const { return _source_vertex_idx; }
   int32_t get_sink_vertex_idx() const { return _sink_vertex_idx; }
   std::string get_arc_name(const StringTable& strings) const
@@ -117,7 +128,7 @@ class Arc
   }
   void resetDelays()
   {
-    clearRcFailures();
+    clearRcObservations();
     _supported = 0;
     _input_output_delay_map.clear();
     _graph_delay_map.clear();
@@ -134,7 +145,11 @@ class Arc
     _arc_name = strings.intern(arc_name);
     _derive_arc_name = false;
   }
-  void deriveArcName() { _derive_arc_name = true; _arc_name = {}; }
+  void deriveArcName()
+  {
+    _derive_arc_name = true;
+    _arc_name = {};
+  }
   void set_source_pin(StringTable& strings, std::string_view source_pin) { _source_pin = strings.intern(source_pin); }
   void set_sink_pin(StringTable& strings, std::string_view sink_pin) { _sink_pin = strings.intern(sink_pin); }
   void set_owner_name(StringTable& strings, std::string_view owner_name) { _owner_name = strings.intern(owner_name); }
@@ -205,7 +220,10 @@ class Arc
   }
 
  private:
+  static uint8_t rcLane(AnalysisType mode, TransType edge) { return 1u << ((mode == AnalysisType::kMin ? 2 : 0) + (edge == TransType::kFall ? 1 : 0)); }
   std::set<std::pair<AnalysisType, TransType>> _rc_failures;
+  uint8_t _rc_applied = 0;
+  uint8_t _rc_fallback = 0;
   int32_t _source_vertex_idx = -1;
   int32_t _sink_vertex_idx = -1;
   StringId _arc_name;

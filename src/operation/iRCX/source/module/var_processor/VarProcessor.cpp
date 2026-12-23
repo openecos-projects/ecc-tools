@@ -156,7 +156,7 @@ ProcessResult<void, std::string> buildCornerEtchProfiles(Database& database, int
   }
 
   constexpr auto effect = ProcessEffectType::kResistance;
-  auto etched = evaluateWireEtchProfiles(wires.inputs, effect);
+  auto etched = evaluateResistanceEtchProfiles(wires.inputs);
   if (!etched) {
     return etched.error;
   }
