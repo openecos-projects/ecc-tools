@@ -883,6 +883,144 @@ bool testTechnologyEdgeStripe(const std::string& directory)
   return passed;
 }
 
+bool testDedicatedConnectivityValidation(const std::string& directory)
+{
+  // Verify same-layer PAD + macro dedicated net still inserts a cross-layer via
+  // so both dedicated validation and iLVS PDNChecker supply-reference pass.
+  idb::IdbLefService* previous_lef = dmInst->get_idb_lef_service();
+  idb::IdbDefService* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  FPInterface::destroyInst();
+  lef.get_layout()->set_manufacture_grid(5);
+  addIDBViaRule(lef, "MET1", "VIA1", "MET4");
+  addIDBViaRule(lef, "MET4", "VIA4", "MET5");
+
+  initFixture(directory);
+  auto& db = FPDM.getDatabase();
+  auto& cfg = FPDM.getConfig();
+  db.set_micron_dbu(1000);
+  db.set_manufacture_grid(5);
+  db.get_routing_layer_list().clear();
+  db.get_routing_layer_name_to_idx_map().clear();
+  addLayer("MET1", 1, Direction::kHorizontal);
+  addLayer("MET4", 7, Direction::kVertical);
+  addLayer("MET5", 9, Direction::kHorizontal);
+  for (auto& l : db.get_routing_layer_list()) {
+    l.set_min_width(100);
+    l.set_spacing(100);
+    l.set_max_width(10000);
+  }
+  db.get_die().set_rect(0, 0, 120000, 120000);
+  db.get_core().set_rect(25000, 25000, 95000, 95000);
+  cfg.core_power_net = "VDD";
+  cfg.core_ground_net = "VSS";
+  cfg.macro_routing_halo = 2.0;
+  cfg.pg_connect_list.clear();
+  for (const auto& [net, pin, pwr] :
+       {std::tuple{"VDD", "VDD", true}, std::tuple{"VSS", "VSS", false}, std::tuple{"ANA_VDD", "ANA_VDD", true}}) {
+    PGGlobalConnect gc;
+    gc.set_net_name(net);
+    gc.set_pin_name(pin);
+    gc.set_net_type(pwr ? PGNetType::kPower : PGNetType::kGround);
+    cfg.pg_connect_list.push_back(gc);
+  }
+  addLine("VDD", "MET1", PGSegmentType::kFollowPin, 25000, 80000, 95000, 80000, 400);
+  addLine("VSS", "MET1", PGSegmentType::kFollowPin, 25000, 86000, 95000, 86000, 400);
+  addLine("VDD", "MET4", PGSegmentType::kStripe, 30000, 25000, 30000, 95000, 1000);
+  addLine("VSS", "MET4", PGSegmentType::kStripe, 38000, 25000, 38000, 95000, 1000);
+  addLine("VDD", "MET5", PGSegmentType::kStripe, 25000, 80000, 95000, 80000, 1000);
+  addLine("VSS", "MET5", PGSegmentType::kStripe, 25000, 86000, 95000, 86000, 1000);
+  addConnect("MET1", "MET4");
+  addConnect("MET4", "MET5");
+
+  CellMaster pad_m;
+  pad_m.set_name("ANA_PAD");
+  pad_m.set_width(12000);
+  pad_m.set_height(10000);
+  pad_m.set_pad(true);
+  pad_m.get_pg_pin_types()["AVDDI"] = PGNetType::kPower;
+  InstancePinShape pbar;
+  pbar.set_pin_name("AVDDI");
+  pbar.set_layer_name("MET4");
+  pbar.set_rect(1000, 8000, 11000, 10000);
+  pad_m.get_pg_pin_shapes().push_back(pbar);
+  db.get_cell_master_map()["ANA_PAD"] = pad_m;
+
+  CellMaster mac_m;
+  mac_m.set_name("ANA_MAC");
+  mac_m.set_width(20000);
+  mac_m.set_height(20000);
+  mac_m.set_block(true);
+  mac_m.get_pg_pin_types()["ANA_VDD"] = PGNetType::kPower;
+  InstancePinShape mpin;
+  mpin.set_pin_name("ANA_VDD");
+  mpin.set_layer_name("MET4");
+  mpin.set_rect(8000, 0, 12000, 6000);
+  mac_m.get_pg_pin_shapes().push_back(mpin);
+  db.get_cell_master_map()["ANA_MAC"] = mac_m;
+
+  Instance pad;
+  pad.set_name("u_ana_pad");
+  pad.set_master_name("ANA_PAD");
+  pad.set_coord(50000, 0);
+  pad.set_width(12000);
+  pad.set_height(10000);
+  pad.set_bounding_rect(50000, 0, 62000, 10000);
+  pad.set_orient(PlacementOrientation::kN);
+  pad.set_placed(true);
+  db.get_instance_name_to_idx_map()["u_ana_pad"] = static_cast<int32_t>(db.get_instance_list().size());
+  db.get_instance_list().push_back(pad);
+
+  Instance mac;
+  mac.set_name("u_ana_mac");
+  mac.set_master_name("ANA_MAC");
+  mac.set_macro(true);
+  mac.set_coord(50000, 35000);
+  mac.set_width(20000);
+  mac.set_height(20000);
+  mac.set_bounding_rect(50000, 35000, 70000, 55000);
+  mac.get_routing_halo_rect().set_rect(48000, 33000, 72000, 57000);
+  mac.set_orient(PlacementOrientation::kN);
+  mac.set_placed(true);
+  db.get_instance_name_to_idx_map()["u_ana_mac"] = static_cast<int32_t>(db.get_instance_list().size());
+  db.get_instance_list().push_back(mac);
+
+  Net ana_net;
+  ana_net.set_name("ANA_VDD");
+  ana_net.set_pdn(true);
+  ana_net.set_power(true);
+  NetPin np;
+  np.set_instance_name("u_ana_pad");
+  np.set_pin_name("AVDDI");
+  np.set_placed(true);
+  ana_net.get_net_pin_list().push_back(np);
+  ana_net.set_pin_num(1);
+  db.get_net_list().push_back(ana_net);
+
+  FPI.resetPGViaAdjustment();
+  bool passed = true;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& err) {
+    passed = check(false, std::string("Same-layer dedicated PAD-to-macro routing must succeed with supply-ref via: ") + err.what());
+  }
+  int32_t ana_vias = 0;
+  for (const auto& seg : db.get_pg_segment_list()) {
+    if (seg.get_net_name() == "ANA_VDD" && seg.get_type() == PGSegmentType::kVia) {
+      ++ana_vias;
+    }
+  }
+  passed = check(ana_vias >= 2, "Same-layer dedicated route must transition across layers via VIA4 to satisfy iLVS supply-reference") && passed;
+
+  FPInterface::destroyInst();
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
+
 }  // namespace
 
 bool testPDNRepair(const std::string& directory)
@@ -901,6 +1039,7 @@ bool testPDNRepair(const std::string& directory)
   passed = testUncoveredEdgeStripe(directory) && passed;
   passed = testTechnologyEdgeStripe(directory) && passed;
   passed = testUncoveredEdgeStripe(directory, 8800, true) && passed;
+  passed = testDedicatedConnectivityValidation(directory) && passed;
   return passed;
 }
 

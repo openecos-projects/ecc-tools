@@ -43,6 +43,7 @@ class RoutingLayer
   int32_t get_spacing() const { return _spacing; }
   int32_t get_io_spacing() const { return std::max(_spacing, _io_spacing); }
   int32_t get_min_enclosed_area() const { return _min_enclosed_area; }
+  double get_resistance() const { return _resistance; }
   Direction get_prefer_direction() const { return _prefer_direction; }
 
   // const getter
@@ -65,6 +66,7 @@ class RoutingLayer
   void set_spacing(int32_t spacing) { _spacing = spacing; }
   void set_io_spacing(int32_t spacing) { _io_spacing = spacing; }
   void set_min_enclosed_area(int32_t area) { _min_enclosed_area = area; }
+  void set_resistance(double resistance) { _resistance = resistance; }
   void set_prefer_direction(Direction prefer_direction) { _prefer_direction = prefer_direction; }
 
   // function
@@ -88,6 +90,7 @@ class RoutingLayer
   // parallel-run and end-of-line spacing rules imported from LEF.
   int32_t _io_spacing = 0;
   int32_t _min_enclosed_area = 0;
+  double _resistance = -1.0;
   Direction _prefer_direction = Direction::kNone;
 };
 

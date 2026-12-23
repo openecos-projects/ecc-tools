@@ -67,6 +67,7 @@ class PDNGenerator
   void pruneUnneededMacroGapStripes();
 
   void buildPGNet(PGModel& pg_model);
+  void classifyDedicatedPGNets(PGModel& pg_model);
   void resolveIOCoreConnectDefaults(PGModel& pg_model);
   PGNet& getPGNet(std::string net_name);
 
@@ -104,6 +105,7 @@ class PDNGenerator
 
   void buildIOCoreConnect(PGModel& pg_model);
   void buildMacroConnect(PGModel& pg_model);
+  void buildDedicatedPGConnect(PGModel& pg_model);
 
   void repairPGConnectivity(PGModel& pg_model);
   std::string getRepairStripeLayerName();
@@ -127,6 +129,7 @@ class PDNGenerator
                             const std::string& top_layer_name, int32_t repair_width, const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry,
                             const PGCutGeometryIndex& cut_geometry, const RepairObstacles& obstacles);
   void validatePGConnectivity(PGModel& pg_model);
+  void validateDedicatedPGConnectivity(PGModel& pg_model);
   std::vector<bool> getSupplyReachability(const PGModel& pg_model);
   PGConnectivity buildPGConnectivity();
 

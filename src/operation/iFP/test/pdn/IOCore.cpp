@@ -22,6 +22,7 @@
 #include "FPInterface.hpp"
 #include "Fixtures.hpp"
 #include "PDNGenerator.hpp"
+#include "PGGeometry.hpp"
 #include "idm.h"
 
 namespace ifp {
@@ -1170,6 +1171,449 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     }
     passed = check(no_m10_iowire && has_bot_pin_via && has_top_pin_via && has_bot_top_iowire && has_top_top_iowire,
                    "Step-up must punch M10->M_TOP stacked vias directly on IO pad pins and emit only single-layer M_TOP IOWIREs")
+             && passed;
+  }
+
+  // Sub-case 4: Dedicated analog PAD <-> Macro PG routing (5-metal + RDL stack, 4 scattered
+  // pairs, R180 PLL with full cut OBS, 1.7um PAD inner bar + buried outer rect, blocked
+  // on-pin VIA4 fallback to M4 stub, >2-terminal warning, atomic rollback, pre-routed net).
+  {
+    idb::IdbLefService dedicated_lef;
+    idb::IdbDefService dedicated_def(dedicated_lef.get_layout());
+    dmInst->set_idb_lef_service(&dedicated_lef);
+    dmInst->set_idb_def_service(&dedicated_def);
+    FPInterface::destroyInst();
+
+    auto* layout = dedicated_lef.get_layout();
+    layout->set_manufacture_grid(5);
+    layout->get_units()->set_microns_dbu(1000);
+    auto* layers = layout->get_layers();
+
+    auto add_idb_routing = [&](const std::string& name, int32_t order, idb::IdbLayerDirection dir, int32_t width, int32_t spacing, int32_t area,
+                               int32_t max_w, double rpersq) {
+      auto* rl = dynamic_cast<idb::IdbLayerRouting*>(layers->set_layer(name, "ROUTING"));
+      layers->add_routing_layer(rl);
+      rl->set_order(order);
+      rl->set_direction(dir);
+      rl->set_min_width(width);
+      rl->set_max_width(max_w);
+      rl->set_area(area);
+      rl->set_resistance(rpersq);
+      auto* sp = new idb::IdbLayerSpacing();
+      sp->set_min_spacing(spacing);
+      rl->get_spacing_list()->add_spacing(sp);
+      return rl;
+    };
+    auto add_idb_via_rule = [&](idb::IdbLayerRouting* bot, const std::string& cut_name, idb::IdbLayerRouting* top, int32_t cut_sz, int32_t cut_sp,
+                                int32_t pitch, int32_t bot_e1, int32_t bot_e2, int32_t top_e1, int32_t top_e2) {
+      auto* cut = dynamic_cast<idb::IdbLayerCut*>(layers->set_layer(cut_name, "CUT"));
+      layers->add_cut_layer(cut);
+      cut->set_order((bot->get_order() + top->get_order()) / 2);
+      cut->set_width(cut_sz);
+      cut->add_spacing(new idb::IdbLayerCutSpacing(cut_sp));
+      auto* rule = layout->get_via_rule_list()->add_via_rule_generate(top->get_name() + "_" + bot->get_name());
+      rule->set_layer_bottom(bot);
+      rule->set_layer_cut(cut);
+      rule->set_layer_top(top);
+      rule->set_cut_rect(-cut_sz / 2, -cut_sz / 2, cut_sz / 2, cut_sz / 2);
+      rule->set_spacing(pitch, pitch);
+      rule->get_enclosure_bottom()->set_overhang_1(bot_e1);
+      rule->get_enclosure_bottom()->set_overhang_2(bot_e2);
+      rule->get_enclosure_top()->set_overhang_1(top_e1);
+      rule->get_enclosure_top()->set_overhang_2(top_e2);
+      cut->set_via_rule_default(rule);
+      cut->set_via_rule(rule);
+    };
+
+    auto* idb_m1 = add_idb_routing("MET1", 1, idb::IdbLayerDirection::kHorizontal, 100, 100, 52000, 10000, 0.2);
+    auto* idb_m4 = add_idb_routing("MET4", 3, idb::IdbLayerDirection::kVertical, 100, 100, 52000, 10000, 0.0914);
+    auto* idb_m5 = add_idb_routing("MET5", 5, idb::IdbLayerDirection::kHorizontal, 100, 100, 52000, 10000, 0.0914);
+    auto* idb_m6 = add_idb_routing("MET6", 7, idb::IdbLayerDirection::kVertical, 400, 400, 400000, 20000, 0.0239);
+    auto* idb_rdl = add_idb_routing("RDL", 9, idb::IdbLayerDirection::kHorizontal, 3000, 2000, 0, 100000, 0.0151);
+    add_idb_via_rule(idb_m1, "VIA1", idb_m4, 90, 110, 200, 40, 5, 40, 5);
+    add_idb_via_rule(idb_m4, "VIA4", idb_m5, 90, 110, 130, 40, 5, 40, 5);
+    add_idb_via_rule(idb_m5, "VIA5", idb_m6, 360, 340, 1000, 100, 50, 500, 20);
+    add_idb_via_rule(idb_m6, "VIA6", idb_rdl, 3000, 3000, 6000, 1500, 1500, 1500, 1500);
+
+    std::unique_ptr<idb::IdbDefService> dedicated_def_holder;
+    auto setup_dedicated_case = [&](bool block_pad_via4, bool add_third_terminal, bool impossible_net, bool preroute_avss) {
+      FPInterface::destroyInst();
+      dedicated_def_holder = std::make_unique<idb::IdbDefService>(dedicated_lef.get_layout());
+      dmInst->set_idb_def_service(dedicated_def_holder.get());
+      initFixture(directory);
+      auto& db = FPDM.getDatabase();
+      auto& cfg = FPDM.getConfig();
+      db.set_micron_dbu(1000);
+      db.set_manufacture_grid(5);
+      db.get_routing_layer_list().clear();
+      db.get_routing_layer_name_to_idx_map().clear();
+      FPI.wrapRoutingLayerList();
+      db.get_routing_layer_name_to_idx_map().clear();
+      for (size_t i = 0; i < db.get_routing_layer_list().size(); ++i) {
+        db.get_routing_layer_name_to_idx_map()[db.get_routing_layer_list()[i].get_name()] = static_cast<int32_t>(i);
+      }
+
+      // Die 420x420um, IO inner edge 119.5um -> [119.5, 300.5], core [150, 270] -> 30.5um perimeter channel.
+      db.get_die().set_rect(0, 0, 420000, 420000);
+      db.get_core().set_rect(150000, 150000, 270000, 270000);
+      cfg.core_power_net = "VDD";
+      cfg.core_ground_net = "VSS";
+      cfg.macro_routing_halo = 3.0;
+      cfg.pg_connect_list.clear();
+      auto add_gc = [&](const std::string& net, const std::string& pin, bool pwr) {
+        PGGlobalConnect gc;
+        gc.set_net_name(net);
+        gc.set_pin_name(pin);
+        gc.set_net_type(pwr ? PGNetType::kPower : PGNetType::kGround);
+        cfg.pg_connect_list.push_back(gc);
+      };
+      add_gc("VDD", "VDD", true);
+      add_gc("VSS", "VSS", false);
+      add_gc("VDDIO", "VDDD", true);
+      add_gc("VSSIO", "VSSD", false);
+      add_gc("DVDD_DRV", "DVDD_DRV", true);
+      add_gc("DVSS_DRV", "DVSS_DRV", false);
+      add_gc("PLL_AVDD", "AVDD", true);
+      add_gc("PLL_AVSS", "AVSS", false);
+
+      cfg.pg_io_core_connect.enabled = true;
+      cfg.pg_io_core_connect.nets = {"VDD", "VSS"};
+      cfg.pg_io_core_connect.fail_on_unresolved = false;
+      auto add_scfg = [&](const std::string& layer, double w, double p, double off) {
+        PGStripe s;
+        s.set_layer_name(layer);
+        s.set_width_micron(w);
+        s.set_pitch_micron(p);
+        s.set_offset_micron(off);
+        cfg.pg_stripe_list.push_back(s);
+      };
+      add_scfg("MET4", 1.0, 16.0, 0.5);
+      add_scfg("MET5", 1.0, 16.0, 0.5);
+      add_scfg("MET6", 6.0, 16.0, 0.5);
+      cfg.pg_layer_pair_list.clear();
+      addConnect("MET1", "MET4");
+      addConnect("MET4", "MET5");
+      addConnect("MET5", "MET6");
+
+      addLine("VDD", "MET1", PGSegmentType::kFollowPin, 150000, 240000, 270000, 240000, 400);
+      addLine("VSS", "MET1", PGSegmentType::kFollowPin, 150000, 246000, 270000, 246000, 400);
+
+      // PLL macro master (60x40um, placed R180 at (190, 180) -> [190..250, 180..220]).
+      CellMaster pll;
+      pll.set_name("PLL_TOP");
+      pll.set_width(60000);
+      pll.set_height(40000);
+      pll.set_block(true);
+      pll.get_pg_pin_types()["DVDD_DRV"] = PGNetType::kPower;
+      pll.get_pg_pin_types()["DVSS_DRV"] = PGNetType::kGround;
+      pll.get_pg_pin_types()["AVDD"] = PGNetType::kPower;
+      pll.get_pg_pin_types()["AVSS"] = PGNetType::kGround;
+      auto add_pll_pin = [&](const std::string& pin, int32_t llx, int32_t lly, int32_t urx, int32_t ury) {
+        InstancePinShape s;
+        s.set_pin_name(pin);
+        s.set_layer_name("MET5");
+        s.set_port_idx(0);
+        s.set_rect(llx, lly, urx, ury);
+        pll.get_pg_pin_shapes().push_back(s);
+      };
+      // In R180, local x=60000 maps to West edge x=190000; local x=0 maps to East edge x=250000.
+      // Local y=[16000..20000] maps to y=[200000..204000] (cleanly inside the 7um slot between MET5 stripes 198.5 and 206.5).
+      add_pll_pin("DVDD_DRV", 40000, 10000, 60000, 14000);  // West edge, 4um wide
+      add_pll_pin("DVSS_DRV", 40000, 16000, 60000, 20000);  // West edge, 4um wide
+      add_pll_pin("AVDD", 0, 26000, 60000, 30000);          // Both West & East, 4um wide
+      add_pll_pin("AVSS", 0, 16000, 20000, 20000);          // East edge, 4um wide (clear slot)
+      add_pll_pin("AVSS", 0, 10000, 20000, 14000);          // East edge, 4um wide (stripe-blocked stripe to verify selection)
+      for (const char* rl : {"MET1", "MET4", "MET5", "MET6", "RDL"}) {
+        InstancePinShape obs;
+        obs.set_layer_name(rl);
+        obs.set_rect(0, 0, 60000, 40000);
+        pll.get_obstruction_shapes().push_back(obs);
+        pll.get_obs_only_shapes().push_back(obs);
+      }
+      for (const char* cl : {"VIA1", "VIA4", "VIA5", "VIA6"}) {
+        InstancePinShape cobs;
+        cobs.set_layer_name(cl);
+        cobs.set_rect(0, 0, 60000, 40000);
+        pll.get_cut_obstruction_shapes().push_back(cobs);
+      }
+      db.get_cell_master_map()["PLL_TOP"] = pll;
+
+      // Analog PAD masters PAD_ANA_VDD / PAD_ANA_VSS (30x119.5um, 1.7um inner bar + buried rect + VDD bar 1um behind).
+      for (const auto& [mname, pname, pwr] :
+           {std::tuple{"PAD_ANA_VDD", "AVDDI", true}, std::tuple{"PAD_ANA_VSS", "AVSSI", false}}) {
+        CellMaster pad;
+        pad.set_name(mname);
+        pad.set_width(30000);
+        pad.set_height(119500);
+        pad.set_pad(true);
+        pad.get_pg_pin_types()[pname] = pwr ? PGNetType::kPower : PGNetType::kGround;
+        pad.get_pg_pin_types()["VDD"] = PGNetType::kPower;
+        pad.get_pg_pin_types()["VDDD"] = PGNetType::kPower;
+        pad.get_pg_pin_types()["VSSD"] = PGNetType::kGround;
+        InstancePinShape inner_bar;
+        inner_bar.set_pin_name(pname);
+        inner_bar.set_layer_name("MET4");
+        inner_bar.set_port_idx(0);
+        inner_bar.set_rect(3790, 117800, 26210, 119500);
+        pad.get_pg_pin_shapes().push_back(inner_bar);
+        InstancePinShape buried_bar;
+        buried_bar.set_pin_name(pname);
+        buried_bar.set_layer_name("MET4");
+        buried_bar.set_port_idx(0);
+        buried_bar.set_rect(4500, 68600, 25500, 72415);
+        pad.get_pg_pin_shapes().push_back(buried_bar);
+        InstancePinShape vdd_bar;
+        vdd_bar.set_pin_name("VDD");
+        vdd_bar.set_layer_name("MET4");
+        vdd_bar.set_port_idx(0);
+        vdd_bar.set_rect(0, 113300, 30000, 116800);
+        pad.get_pg_pin_shapes().push_back(vdd_bar);
+        InstancePinShape obs_m4;
+        obs_m4.set_layer_name("MET4");
+        obs_m4.set_rect(0, 0, 30000, 119500);
+        pad.get_obstruction_shapes().push_back(obs_m4);
+        pad.get_obs_only_shapes().push_back(obs_m4);
+        if (block_pad_via4) {
+          InstancePinShape cobs;
+          cobs.set_layer_name("VIA4");
+          cobs.set_rect(0, 0, 30000, 119500);
+          pad.get_cut_obstruction_shapes().push_back(cobs);
+        }
+        if (impossible_net && std::string(mname) == "PAD_ANA_VDD") {
+          // Completely surround the PAD exit on MET4/MET5/MET6 with routing OBS.
+          for (const char* bl : {"MET4", "MET5", "MET6"}) {
+            InstancePinShape wall;
+            wall.set_layer_name(bl);
+            wall.set_rect(-5000, 119500, 35000, 155000);
+            pad.get_obstruction_shapes().push_back(wall);
+            pad.get_obs_only_shapes().push_back(wall);
+          }
+        }
+        db.get_cell_master_map()[mname] = pad;
+      }
+
+      Instance pll_inst;
+      pll_inst.set_name("i_pll");
+      pll_inst.set_master_name("PLL_TOP");
+      pll_inst.set_macro(true);
+      pll_inst.set_placed(true);
+      pll_inst.set_coord(190000, 180000);
+      pll_inst.set_width(60000);
+      pll_inst.set_height(40000);
+      pll_inst.set_orient(PlacementOrientation::kS);
+      pll_inst.set_bounding_rect(190000, 180000, 250000, 220000);
+      pll_inst.get_placement_halo_rect().set_rect(160000, 150000, 270000, 235000);
+      pll_inst.get_routing_halo_rect().set_rect(187000, 177000, 253000, 223000);
+      db.get_instance_name_to_idx_map()["i_pll"] = static_cast<int32_t>(db.get_instance_list().size());
+      db.get_instance_list().push_back(pll_inst);
+
+      auto add_ana_pad = [&](const std::string& name, const std::string& master, int32_t x, int32_t y, PlacementOrientation orient, int32_t bw, int32_t bh) {
+        Instance inst;
+        inst.set_name(name);
+        inst.set_master_name(master);
+        inst.set_coord(x, y);
+        inst.set_width(30000);
+        inst.set_height(119500);
+        inst.set_orient(orient);
+        inst.set_bounding_rect(x, y, x + bw, y + bh);
+        inst.set_placed(true);
+        // Explicitly leave io_cell_net_name empty (as for signal-master analog pads).
+        db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+        db.get_instance_list().push_back(inst);
+      };
+      add_ana_pad("pad_pll_avss", "PAD_ANA_VSS", 125000, 0, PlacementOrientation::kN, 30000, 119500);
+      add_ana_pad("pad_pll_dvdd_drv", "PAD_ANA_VDD", 160000, 0, PlacementOrientation::kN, 30000, 119500);
+      add_ana_pad("pad_pll_dvss_drv", "PAD_ANA_VSS", 300500, 220000, PlacementOrientation::kW, 119500, 30000);
+      add_ana_pad("pad_pll_avdd", "PAD_ANA_VDD", 0, 260000, PlacementOrientation::kE, 119500, 30000);
+
+      // Core VDD/VSS IO power pads on the Top edge so io_core_connect and power.ploc run alongside dedicated nets.
+      for (const auto& [mname, pname, nname, pwr, px] :
+           {std::tuple{"PAD_CORE_VDD", "VDD", "VDD", true, 160000}, std::tuple{"PAD_CORE_VSS", "VSS", "VSS", false, 200000}}) {
+        CellMaster cpad;
+        cpad.set_name(mname);
+        cpad.set_width(30000);
+        cpad.set_height(119500);
+        cpad.set_pad(true);
+        cpad.get_pg_pin_types()[pname] = pwr ? PGNetType::kPower : PGNetType::kGround;
+        InstancePinShape bar;
+        bar.set_pin_name(pname);
+        bar.set_layer_name("MET4");
+        bar.set_core_port(true);
+        bar.set_rect(2000, 117800, 28000, 119500);
+        cpad.get_pg_pin_shapes().push_back(bar);
+        db.get_cell_master_map()[mname] = cpad;
+        Instance inst;
+        inst.set_name(std::string("pad_core_") + nname);
+        inst.set_master_name(mname);
+        inst.set_coord(px, 300500);
+        inst.set_width(30000);
+        inst.set_height(119500);
+        inst.set_orient(PlacementOrientation::kS);
+        inst.set_bounding_rect(px, 300500, px + 30000, 420000);
+        inst.set_placed(true);
+        inst.set_io_cell_net_name(nname);
+        inst.set_io_cell_pin_name(pname);
+        db.get_instance_name_to_idx_map()[inst.get_name()] = static_cast<int32_t>(db.get_instance_list().size());
+        db.get_instance_list().push_back(inst);
+      }
+
+      // Explicit Verilog NETS bindings connecting each PAD terminal to its dedicated PG net.
+      auto add_explicit_net = [&](const std::string& net_name, const std::string& pad_inst, const std::string& pad_pin, bool pwr) {
+        Net n;
+        n.set_name(net_name);
+        n.set_pdn(true);
+        n.set_power(pwr);
+        n.set_ground(!pwr);
+        NetPin np;
+        np.set_instance_name(pad_inst);
+        np.set_pin_name(pad_pin);
+        np.set_placed(true);
+        n.get_net_pin_list().push_back(np);
+        n.set_pin_num(1);
+        db.get_net_list().push_back(n);
+      };
+      add_explicit_net("DVDD_DRV", "pad_pll_dvdd_drv", "AVDDI", true);
+      add_explicit_net("DVSS_DRV", "pad_pll_dvss_drv", "AVSSI", false);
+      add_explicit_net("PLL_AVDD", "pad_pll_avdd", "AVDDI", true);
+      add_explicit_net("PLL_AVSS", "pad_pll_avss", "AVSSI", false);
+
+      if (add_third_terminal) {
+        add_ana_pad("pad_pll_avss_extra", "PAD_ANA_VSS", 200000, 0, PlacementOrientation::kN, 30000, 119500);
+        NetPin extra;
+        extra.set_instance_name("pad_pll_avss_extra");
+        extra.set_pin_name("AVSSI");
+        extra.set_placed(true);
+        db.get_net_list().back().get_net_pin_list().push_back(extra);
+        db.get_net_list().back().set_pin_num(2);
+      }
+
+      if (preroute_avss) {
+        auto* sp_net = dedicated_def_holder->get_design()->createOrFindSpecialNet("PLL_AVSS", idb::IdbConnectType::kGround);
+        auto* sp_wire = sp_net->get_wire_list()->add_wire();
+        auto* sp_seg = sp_wire->add_segment();
+        sp_seg->set_layer(idb_m5);
+        sp_seg->set_route_width(4000);
+        sp_seg->add_point(140000, 130000);
+        sp_seg->add_point(255000, 130000);
+        sp_seg->set_bounding_box();
+      }
+    };
+
+    // 4a. Normal 4 scattered dedicated PAD <-> R180 PLL pairs.
+    setup_dedicated_case(false, false, false, false);
+    FPI.resetPGViaAdjustment();
+    FPPG.generate();
+
+    const PlanarRect pll_body(190000, 180000, 250000, 220000);
+    std::map<std::string, int32_t> seg_count;
+    std::map<std::string, int32_t> via_count;
+    bool no_rdl = true;
+    bool no_stripe_on_dedicated = true;
+    bool no_cut_in_pll = true;
+    bool used_met6 = false;
+    for (auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
+      const std::string& n = seg.get_net_name();
+      if (n != "DVDD_DRV" && n != "DVSS_DRV" && n != "PLL_AVDD" && n != "PLL_AVSS") {
+        continue;
+      }
+      ++seg_count[n];
+      if (seg.get_type() == PGSegmentType::kStripe) {
+        no_stripe_on_dedicated = false;
+      }
+      if (seg.is_line() && seg.get_layer_name() == "RDL") {
+        no_rdl = false;
+      }
+      if (seg.is_line() && seg.get_layer_name() == "MET6") {
+        used_met6 = true;
+      }
+      if (seg.get_type() == PGSegmentType::kVia) {
+        ++via_count[n];
+        for (const auto& cut : FPI.getPGViaCutShapes(seg)) {
+          if (rectsPositiveOverlap(cut, pll_body)) {
+            no_cut_in_pll = false;
+          }
+        }
+      }
+    }
+    passed = check(seg_count["DVDD_DRV"] > 0 && seg_count["DVSS_DRV"] > 0 && seg_count["PLL_AVDD"] > 0 && seg_count["PLL_AVSS"] > 0,
+                   "All 4 scattered dedicated analog PAD-to-PLL nets must be routed")
+             && passed;
+    passed = check(via_count["DVDD_DRV"] > 0 && via_count["DVSS_DRV"] > 0 && via_count["PLL_AVDD"] > 0 && via_count["PLL_AVSS"] > 0,
+                   "Every dedicated net must include cross-layer via transitions")
+             && passed;
+    passed = check(no_rdl && no_stripe_on_dedicated && no_cut_in_pll,
+                   "Dedicated routes must avoid RDL, emit non-stripe segments, and place zero cuts inside PLL cut OBS")
+             && passed;
+    passed = check(used_met6, "Resistance-aware dedicated routing should leverage low-resistance MET6 in empty perimeter channel") && passed;
+
+    std::ifstream ploc_stream(directory + "/power.ploc");
+    const std::string ploc_text{std::istreambuf_iterator<char>(ploc_stream), std::istreambuf_iterator<char>()};
+    passed = check(ploc_text.find("PLL_AVDD") == std::string::npos && ploc_text.find("DVDD_DRV") == std::string::npos,
+                   "power.ploc must remain unchanged and exclude dedicated analog nets")
+             && passed;
+
+    // 4b. Blocked on-pin VIA4 over PAD must fall back cleanly to inward MET4 stub.
+    setup_dedicated_case(true, false, false, false);
+    FPI.resetPGViaAdjustment();
+    FPPG.generate();
+    bool stub_via4_outside_pad = true;
+    int32_t fallback_via4_count = 0;
+    for (auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
+      if (seg.get_net_name() == "DVDD_DRV" && seg.get_type() == PGSegmentType::kVia && seg.get_bottom_layer_name() == "MET4") {
+        ++fallback_via4_count;
+        for (const auto& cut : FPI.getPGViaCutShapes(seg)) {
+          if (cut.get_ll_y() < 119500) {
+            stub_via4_outside_pad = false;
+          }
+        }
+      }
+    }
+    passed = check(fallback_via4_count > 0 && stub_via4_outside_pad,
+                   "Blocked on-pin VIA4 must fall back to an inward MET4 stub with VIA4 placed outside pad cut OBS")
+             && passed;
+
+    // 4c. Unsupported >2-terminal mixed PAD+Macro net must warn and skip without partial routing.
+    setup_dedicated_case(false, true, false, false);
+    FPI.resetPGViaAdjustment();
+    FPPG.generate();
+    int32_t avss_segs = 0;
+    int32_t dvdd_segs = 0;
+    for (const auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
+      if (seg.get_net_name() == "PLL_AVSS") ++avss_segs;
+      if (seg.get_net_name() == "DVDD_DRV") ++dvdd_segs;
+    }
+    passed = check(avss_segs == 0 && dvdd_segs > 0, "3-terminal mixed PAD+macro net must not be partially routed while valid pairs still succeed") && passed;
+
+    // 4d. Pre-existing routed SPECIALNET must be preserved (unclaimed by dedicated router).
+    setup_dedicated_case(false, false, false, true);
+    FPI.resetPGViaAdjustment();
+    FPPG.generate();
+    int32_t prerouted_avss_segs = 0;
+    for (const auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
+      if (seg.get_net_name() == "PLL_AVSS") ++prerouted_avss_segs;
+    }
+    passed = check(prerouted_avss_segs == 0 && FPI.hasExistingPGRouting("PLL_AVSS"),
+                   "Pre-routed dedicated SPECIALNET must be preserved without generating replacement segments")
+             && passed;
+
+    // 4e. Routing failure midway must fail fatally and commit zero dedicated segments (atomic rollback).
+    setup_dedicated_case(false, false, true, false);
+    FPI.resetPGViaAdjustment();
+    bool threw_on_impossible = false;
+    try {
+      FPPG.generate();
+    } catch (const std::runtime_error&) {
+      threw_on_impossible = true;
+    }
+    int32_t partial_dedicated = 0;
+    for (const auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
+      const std::string& n = seg.get_net_name();
+      if (n == "DVDD_DRV" || n == "DVSS_DRV" || n == "PLL_AVDD" || n == "PLL_AVSS") {
+        ++partial_dedicated;
+      }
+    }
+    passed = check(threw_on_impossible && partial_dedicated == 0,
+                   "Dedicated routing failure must be fatal and commit zero partial dedicated segments")
              && passed;
   }
 

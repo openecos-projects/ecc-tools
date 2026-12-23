@@ -21,6 +21,7 @@
 #include "DataManager.hpp"
 #include "FPHeader.hpp"
 #include "FPInterface.hpp"
+#include "IOCoreTasks.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PDNGenerator.hpp"
@@ -796,6 +797,8 @@ void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
                 first_missing_instance_name, ". Floorplan output is stopped.");
   }
 
+  validateDedicatedPGConnectivity(pg_model);
+
   const auto& config = FPDM.getConfig();
   if (!config.pg_require_connected_pins || _placed_macro_list.empty()) {
     return;
@@ -812,6 +815,9 @@ void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
       continue;
     }
     const int32_t net_id = database.get_pg_net_name_to_idx_map().at(net.get_name());
+    if (pg_model.isDedicatedPGNet(net_id)) {
+      continue;
+    }
     for (const auto& [instance_name, pin_name] : net.get_instance_pins()) {
       const auto inst = database.get_instance_name_to_idx_map().find(instance_name);
       if (inst == database.get_instance_name_to_idx_map().end()) {
@@ -830,6 +836,305 @@ void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
       if (!connected) {
         FPLOG.error(Loc::current(), "Unconnected macro PG terminal ", instance_name, "/", pin_name, " on net ", net.get_name(), " after mesh cleanup.");
       }
+    }
+  }
+}
+
+void PDNGenerator::validateDedicatedPGConnectivity(PGModel& pg_model)
+{
+  const auto& connections = pg_model.get_dedicated_pg_connections();
+  if (connections.empty()) {
+    return;
+  }
+
+  Database& database = FPDM.getDatabase();
+  const bool technology_rules = hasTechnologyViaRules();
+  const int32_t bin_size = 16 * database.get_micron_dbu();
+  const auto bindings = pgPinBindings(database);
+
+  // Build exact foreign-net metal, routing OBS (OBS - own_pins), and cut OBS indexes.
+  PGGeometryIndex foreign_metal(bin_size);
+  PGGeometryIndex routing_obs(bin_size);
+  PGGeometryIndex cut_obs(bin_size);
+
+  for (auto& segment : database.get_pg_segment_list()) {
+    const auto net_it = database.get_pg_net_name_to_idx_map().find(segment.get_net_name());
+    if (net_it == database.get_pg_net_name_to_idx_map().end()) {
+      continue;
+    }
+    const int32_t net_id = net_it->second;
+    if (segment.is_line()) {
+      foreign_metal.add(segment.get_layer_name(), wireRect(segment), net_id);
+    } else if (segment.get_type() == PGSegmentType::kVia) {
+      for (const auto& shape : viaLayerShapes(segment, technology_rules)) {
+        foreign_metal.add(shape.get_layer_name(), shape, net_id);
+      }
+    }
+  }
+  for (const auto& instance : database.get_instance_list()) {
+    if (!instance.get_placed() || instance.is_delete_instance()) {
+      continue;
+    }
+    const auto master_it = database.get_cell_master_map().find(instance.get_master_name());
+    if (master_it == database.get_cell_master_map().end()) {
+      continue;
+    }
+    const CellMaster& master = master_it->second;
+    const bool track_obs = instance.get_macro() || master.get_pad() || master.get_pad_filler() || master.get_corner();
+    if (!track_obs) {
+      continue;
+    }
+    std::map<std::string, std::vector<PlanarRect>> own_pins_by_layer;
+    for (const auto& shape : FPI.getPlacedShapes(instance, master.get_pg_pin_shapes())) {
+      const int32_t net_id = pinNet(bindings, instance, shape);
+      foreign_metal.add(shape.get_layer_name(), shape, net_id);
+      own_pins_by_layer[shape.get_layer_name()].push_back(shape);
+    }
+    for (const auto& shape : FPI.getPlacedShapes(instance, master.get_signal_pin_shapes())) {
+      foreign_metal.add(shape.get_layer_name(), shape, -1);
+      own_pins_by_layer[shape.get_layer_name()].push_back(shape);
+    }
+    for (const auto& shape : FPI.getPlacedShapes(instance, master.get_obs_only_shapes())) {
+      const auto it = own_pins_by_layer.find(shape.get_layer_name());
+      if (it == own_pins_by_layer.end()) {
+        routing_obs.add(shape.get_layer_name(), shape, -1);
+      } else {
+        for (const auto& piece : subtractPinsFromObstruction(shape, it->second)) {
+          routing_obs.add(shape.get_layer_name(), piece, -1);
+        }
+      }
+    }
+    for (const auto& shape : FPI.getPlacedShapes(instance, master.get_cut_obstruction_shapes())) {
+      cut_obs.add(shape.get_layer_name(), shape, shape.get_pin_name().empty() ? -1 : pinNet(bindings, instance, shape));
+    }
+    if (!master.get_pin_cut_shapes().empty() || !master.get_pin_via_cuts().empty()) {
+      for (const auto& shape : FPI.getPlacedPinCutShapes(instance, master)) {
+        cut_obs.add(shape.get_layer_name(), shape, shape.get_pin_name().empty() ? -1 : pinNet(bindings, instance, shape));
+      }
+    }
+  }
+
+  auto get_terminal_shapes = [&](const std::string& instance_name, const std::string& pin_name) -> std::vector<InstancePinShape> {
+    std::vector<InstancePinShape> result;
+    const auto inst_it = database.get_instance_name_to_idx_map().find(instance_name);
+    if (inst_it == database.get_instance_name_to_idx_map().end()) {
+      return result;
+    }
+    const Instance& instance = database.get_instance_list()[inst_it->second];
+    if (!instance.get_placed() || instance.is_delete_instance()) {
+      return result;
+    }
+    const auto master_it = database.get_cell_master_map().find(instance.get_master_name());
+    if (master_it == database.get_cell_master_map().end()) {
+      for (const auto& shape : instance.get_pin_shape_list()) {
+        if (shape.get_pin_name() == pin_name && findRoutingLayer(shape.get_layer_name()) != nullptr) {
+          result.push_back(shape);
+        }
+      }
+      return result;
+    }
+    std::vector<InstancePinShape> local;
+    for (const auto& shape : master_it->second.get_pg_pin_shapes()) {
+      if (shape.get_pin_name() == pin_name && findRoutingLayer(shape.get_layer_name()) != nullptr) {
+        local.push_back(shape);
+      }
+    }
+    return FPI.getPlacedShapes(instance, local);
+  };
+
+  for (const auto& conn : connections) {
+    const auto pad_shapes = get_terminal_shapes(conn.pad_instance, conn.pad_pin);
+    const auto macro_shapes = get_terminal_shapes(conn.macro_instance, conn.macro_pin);
+    if (pad_shapes.empty() || macro_shapes.empty()) {
+      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' has missing placed geometry for '", conn.pad_instance, "/", conn.pad_pin, "' or '",
+                  conn.macro_instance, "/", conn.macro_pin, "'.");
+      continue;
+    }
+
+    struct ConductorShape
+    {
+      std::string layer;
+      PlanarRect rect;
+      int32_t conductor_id = -1;
+      bool is_pin = false;
+    };
+    std::vector<ConductorShape> shapes;
+    int32_t next_conductor = 0;
+
+    // Group each terminal's shapes by LEF PORT index as internally connected conductors.
+    std::map<int32_t, int32_t> pad_port_conductor;
+    for (const auto& s : pad_shapes) {
+      auto [it, inserted] = pad_port_conductor.try_emplace(s.get_port_idx(), next_conductor);
+      if (inserted) {
+        ++next_conductor;
+      }
+      shapes.push_back({s.get_layer_name(), s, it->second, true});
+    }
+    std::map<int32_t, int32_t> macro_port_conductor;
+    for (const auto& s : macro_shapes) {
+      auto [it, inserted] = macro_port_conductor.try_emplace(s.get_port_idx(), next_conductor);
+      if (inserted) {
+        ++next_conductor;
+      }
+      shapes.push_back({s.get_layer_name(), s, it->second, true});
+    }
+
+    const int32_t first_generated_conductor = next_conductor;
+    std::vector<std::pair<int32_t, std::set<int32_t>>> via_layer_orders;
+    for (auto& segment : database.get_pg_segment_list()) {
+      if (segment.get_net_name() != conn.net_name) {
+        continue;
+      }
+      const int32_t cid = next_conductor++;
+      if (segment.is_line()) {
+        const PlanarRect rect = wireRect(segment);
+        shapes.push_back({segment.get_layer_name(), rect, cid, false});
+        // Check foreign-net boundary touch (matching iLVS) and routing OBS positive overlap.
+        bool short_found = false;
+        foreign_metal.visitNearby(segment.get_layer_name(), rect, 0, [&](const PGGeometryIndex::Obstacle& obs) {
+          if (obs.net != conn.net_idx && rectsTouchOrOverlap(rect, obs.rect)) {
+            short_found = true;
+            return false;
+          }
+          return true;
+        });
+        if (short_found) {
+          FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' wire on ", segment.get_layer_name(), " touches foreign geometry at (",
+                      rect.get_ll_x(), ",", rect.get_ll_y(), ")-(", rect.get_ur_x(), ",", rect.get_ur_y(), ").");
+        }
+        bool obs_hit = false;
+        routing_obs.visitNearby(segment.get_layer_name(), rect, 0, [&](const PGGeometryIndex::Obstacle& obs) {
+          if (rectsPositiveOverlap(rect, obs.rect)) {
+            obs_hit = true;
+            return false;
+          }
+          return true;
+        });
+        if (obs_hit) {
+          FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' wire on ", segment.get_layer_name(), " overlaps routing OBS at (",
+                      rect.get_ll_x(), ",", rect.get_ll_y(), ")-(", rect.get_ur_x(), ",", rect.get_ur_y(), ").");
+        }
+      } else if (segment.get_type() == PGSegmentType::kVia) {
+        const auto vshapes = viaLayerShapes(segment, technology_rules);
+        if (vshapes.empty()) {
+          FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' has illegal via stack at (", segment.get_start_x(), ",", segment.get_start_y(),
+                      ").");
+          continue;
+        }
+        std::set<int32_t> orders;
+        for (const auto& vs : vshapes) {
+          if (const auto* rl = findRoutingLayer(vs.get_layer_name()); rl != nullptr) {
+            orders.insert(rl->get_order());
+          }
+          shapes.push_back({vs.get_layer_name(), vs, cid, false});
+          bool short_found = false;
+          foreign_metal.visitNearby(vs.get_layer_name(), vs, 0, [&](const PGGeometryIndex::Obstacle& obs) {
+            if (obs.net != conn.net_idx && rectsTouchOrOverlap(vs, obs.rect)) {
+              short_found = true;
+              return false;
+            }
+            return true;
+          });
+          if (short_found) {
+            FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' via metal on ", vs.get_layer_name(), " touches foreign geometry at (",
+                        vs.get_ll_x(), ",", vs.get_ll_y(), ")-(", vs.get_ur_x(), ",", vs.get_ur_y(), ").");
+          }
+          bool obs_hit = false;
+          routing_obs.visitNearby(vs.get_layer_name(), vs, 0, [&](const PGGeometryIndex::Obstacle& obs) {
+            if (rectsPositiveOverlap(vs, obs.rect)) {
+              obs_hit = true;
+              return false;
+            }
+            return true;
+          });
+          if (obs_hit) {
+            FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' via metal on ", vs.get_layer_name(), " overlaps routing OBS at (",
+                        vs.get_ll_x(), ",", vs.get_ll_y(), ")-(", vs.get_ur_x(), ",", vs.get_ur_y(), ").");
+          }
+        }
+        if (technology_rules) {
+          const auto cuts = FPI.getPGViaCutShapes(segment);
+          if (cuts.empty()) {
+            FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' via at (", segment.get_start_x(), ",", segment.get_start_y(),
+                        ") generates zero physical cuts.");
+          }
+          for (const auto& cut : cuts) {
+            const int32_t cut_sp = FPI.getCutLayerSpacing(cut.get_layer_name(), false);
+            bool cut_hit = false;
+            cut_obs.visitNearby(cut.get_layer_name(), cut, cut_sp, [&](const PGGeometryIndex::Obstacle& obs) {
+              if (obs.net != conn.net_idx && rectsConflictWithSpacing(cut, obs.rect, cut_sp)) {
+                cut_hit = true;
+                return false;
+              }
+              return true;
+            });
+            if (cut_hit) {
+              FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' via cut on ", cut.get_layer_name(), " violates cut OBS at (",
+                          cut.get_ll_x(), ",", cut.get_ll_y(), ")-(", cut.get_ur_x(), ",", cut.get_ur_y(), ").");
+              break;
+            }
+          }
+        }
+        via_layer_orders.emplace_back(cid, std::move(orders));
+      }
+    }
+
+    if (next_conductor == first_generated_conductor) {
+      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' has no generated routing geometry.");
+      continue;
+    }
+
+    PGConnectivity dsu(next_conductor);
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      for (size_t j = i + 1; j < shapes.size(); ++j) {
+        if (shapes[i].conductor_id == shapes[j].conductor_id || shapes[i].layer != shapes[j].layer) {
+          continue;
+        }
+        if (shapes[i].is_pin && shapes[j].is_pin) {
+          if (rectsTouchOrOverlap(shapes[i].rect, shapes[j].rect)) {
+            dsu.connect(shapes[i].conductor_id, shapes[j].conductor_id);
+          }
+        } else if (rectsPositiveOverlap(shapes[i].rect, shapes[j].rect)) {
+          dsu.connect(shapes[i].conductor_id, shapes[j].conductor_id);
+        }
+      }
+    }
+
+    int32_t connected_root = -1;
+    for (const auto& [pad_port, pad_cid] : pad_port_conductor) {
+      for (const auto& [macro_port, macro_cid] : macro_port_conductor) {
+        if (dsu.getRoot(pad_cid) == dsu.getRoot(macro_cid)) {
+          connected_root = dsu.getRoot(pad_cid);
+          break;
+        }
+      }
+      if (connected_root >= 0) {
+        break;
+      }
+    }
+    if (connected_root < 0) {
+      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' failed physical connectivity between '", conn.pad_instance, "/", conn.pad_pin,
+                  "' and '", conn.macro_instance, "/", conn.macro_pin, "'.");
+      continue;
+    }
+    for (int32_t cid = first_generated_conductor; cid < next_conductor; ++cid) {
+      if (dsu.getRoot(cid) != connected_root) {
+        FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' contains disconnected conductor island(s).");
+        break;
+      }
+    }
+    // iLVS PDNChecker requires a connected cross-layer via pair on non-IO-ring PG nets
+    // to establish its supply reference component.
+    bool has_supply_ref_via = false;
+    for (const auto& [cid, orders] : via_layer_orders) {
+      if (dsu.getRoot(cid) == connected_root && orders.size() >= 2) {
+        has_supply_ref_via = true;
+        break;
+      }
+    }
+    if (!has_supply_ref_via) {
+      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name,
+                  "' has no connected cross-layer via transition required for iLVS supply-reference validation.");
     }
   }
 }

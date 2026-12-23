@@ -39,6 +39,16 @@ struct IOPowerLocation
   }
 };
 
+struct DedicatedPGConnection
+{
+  int32_t net_idx = -1;
+  std::string net_name;
+  std::string pad_instance;
+  std::string pad_pin;
+  std::string macro_instance;
+  std::string macro_pin;
+};
+
 class PGModel
 {
  public:
@@ -51,6 +61,7 @@ class PGModel
   PGLayerPair& get_power_layer_pair() { return _power_layer_pair; }
   std::map<std::string, IOPowerLocation>& get_io_power_locations() { return _io_power_locations; }
   std::map<std::string, std::set<std::pair<int32_t, int32_t>>>& get_power_net_coord_map() { return _power_net_coord_map; }
+  std::vector<DedicatedPGConnection>& get_dedicated_pg_connections() { return _dedicated_pg_connections; }
 
   // const getter
   const std::string& get_default_power_net_name() const { return _default_power_net_name; }
@@ -58,6 +69,18 @@ class PGModel
   const std::set<std::string>& get_via_key_set() const { return _via_key_set; }
   const PGLayerPair& get_power_layer_pair() const { return _power_layer_pair; }
   const std::map<std::string, std::set<std::pair<int32_t, int32_t>>>& get_power_net_coord_map() const { return _power_net_coord_map; }
+  const std::vector<DedicatedPGConnection>& get_dedicated_pg_connections() const { return _dedicated_pg_connections; }
+  bool isDedicatedPGNet(int32_t net_idx) const { return _dedicated_pg_net_indices.contains(net_idx); }
+  void addDedicatedPGConnection(DedicatedPGConnection connection)
+  {
+    _dedicated_pg_net_indices.insert(connection.net_idx);
+    _dedicated_pg_connections.push_back(std::move(connection));
+  }
+  void clearDedicatedPGConnections()
+  {
+    _dedicated_pg_connections.clear();
+    _dedicated_pg_net_indices.clear();
+  }
 
   // setter
   void set_default_power_net_name(std::string default_power_net_name) { _default_power_net_name = default_power_net_name; }
@@ -72,6 +95,8 @@ class PGModel
   PGLayerPair _power_layer_pair;
   std::map<std::string, IOPowerLocation> _io_power_locations;
   std::map<std::string, std::set<std::pair<int32_t, int32_t>>> _power_net_coord_map;
+  std::vector<DedicatedPGConnection> _dedicated_pg_connections;
+  std::set<int32_t> _dedicated_pg_net_indices;
 };
 
 }  // namespace ifp

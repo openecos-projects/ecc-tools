@@ -83,6 +83,7 @@ void PDNGenerator::generate()
 void PDNGenerator::generatePDN(PGModel& pg_model)
 {
   buildPGNet(pg_model);
+  classifyDedicatedPGNets(pg_model);
   buildRail(pg_model);
   captureReplay("rails", "PDN");
   buildStripe(pg_model);
@@ -105,6 +106,12 @@ void PDNGenerator::generatePDN(PGModel& pg_model)
   mergeOverlappingViaStacks();
   trimDanglingFollowPins();
   pruneUnneededMacroGapStripes();
+  if (!pg_model.get_dedicated_pg_connections().empty()) {
+    // Stabilize base PDN geometry before dedicated routing measures free space.
+    FPI.resetPGViaAdjustment();
+    FPI.adjustPGLineSegmentListByViaEnclosure();
+    buildDedicatedPGConnect(pg_model);
+  }
   // Validate the same wire endpoints that the DEF exporter will use.
   FPI.adjustPGLineSegmentListByViaEnclosure();
   validatePGConnectivity(pg_model);
@@ -283,6 +290,100 @@ void PDNGenerator::buildPGNet(PGModel& pg_model)
   FPLOG.info(Loc::current(), "Resolved ", bindings.size(), " instance PG terminals on ", database.get_pg_net_list().size(), " nets.");
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+}
+
+void PDNGenerator::classifyDedicatedPGNets(PGModel& pg_model)
+{
+  pg_model.clearDedicatedPGConnections();
+  const Database& database = FPDM.getDatabase();
+  const std::string& core_power = pg_model.get_default_power_net_name();
+  const std::string& core_ground = pg_model.get_default_ground_net_name();
+  const auto& instance_idx_map = database.get_instance_name_to_idx_map();
+  const auto& instances = database.get_instance_list();
+  const auto& masters = database.get_cell_master_map();
+  const auto& routing_layers = database.get_routing_layer_name_to_idx_map();
+
+  for (size_t net_idx = 0; net_idx < database.get_pg_net_list().size(); ++net_idx) {
+    const PGNet& net = database.get_pg_net_list()[net_idx];
+    const std::string& net_name = net.get_name();
+    if (net.get_type() == PGNetType::kNone || net_name == core_power || net_name == core_ground) {
+      continue;
+    }
+
+    // Count all logical terminals before filtering unplaced instances so a
+    // 3-terminal net with one unplaced instance never looks point-to-point.
+    const auto& terminals = net.get_instance_pins();
+    if (terminals.empty()) {
+      continue;
+    }
+    int32_t pad_count = 0;
+    int32_t macro_count = 0;
+    int32_t other_count = 0;
+    std::pair<std::string, std::string> pad_terminal;
+    std::pair<std::string, std::string> macro_terminal;
+    for (const auto& [instance_name, pin_name] : terminals) {
+      const auto inst_it = instance_idx_map.find(instance_name);
+      if (inst_it == instance_idx_map.end()) {
+        ++other_count;
+        continue;
+      }
+      const Instance& instance = instances[inst_it->second];
+      const auto master_it = masters.find(instance.get_master_name());
+      const CellMaster* master = master_it == masters.end() ? nullptr : &master_it->second;
+      const bool is_macro = instance.get_macro() || (master != nullptr && master->get_block());
+      const bool is_ordinary_pad
+          = !is_macro && master != nullptr && master->get_pad() && !master->get_pad_filler() && !master->get_spacer() && !master->get_corner();
+      if (is_ordinary_pad) {
+        if (pad_count++ == 0) {
+          pad_terminal = {instance_name, pin_name};
+        }
+      } else if (is_macro) {
+        if (macro_count++ == 0) {
+          macro_terminal = {instance_name, pin_name};
+        }
+      } else {
+        ++other_count;
+      }
+    }
+
+    if (pad_count == 0 || macro_count == 0) {
+      continue;
+    }
+    if (FPI.hasExistingPGRouting(net_name)) {
+      FPLOG.info(Loc::current(), "Preserving existing routing on dedicated PG net '", net_name, "'.");
+      continue;
+    }
+    if (terminals.size() != 2 || pad_count != 1 || macro_count != 1 || other_count != 0) {
+      FPLOG.warn(Loc::current(), "Skipping automatic dedicated routing for PG net '", net_name, "' with unsupported mixed PAD/macro topology (",
+                 terminals.size(), " terminals: ", pad_count, " PAD, ", macro_count, " macro, ", other_count, " other).");
+      continue;
+    }
+
+    // Reject multi-PORT macros where LEF weakly-connected PORTs require
+    // independent physical accesses rather than one point-to-point connection.
+    const Instance& macro_inst = instances[instance_idx_map.at(macro_terminal.first)];
+    const auto macro_master_it = masters.find(macro_inst.get_master_name());
+    if (macro_master_it != masters.end()) {
+      std::set<int32_t> macro_ports;
+      for (const auto& shape : macro_master_it->second.get_pg_pin_shapes()) {
+        if (shape.get_pin_name() == macro_terminal.second && routing_layers.contains(shape.get_layer_name())) {
+          macro_ports.insert(shape.get_port_idx());
+        }
+      }
+      if (macro_ports.size() > 1) {
+        FPLOG.warn(Loc::current(), "Skipping automatic dedicated routing for PG net '", net_name, "': macro terminal '", macro_terminal.first, "/",
+                   macro_terminal.second, "' has ", macro_ports.size(), " distinct LEF PORTs.");
+        continue;
+      }
+    }
+
+    pg_model.addDedicatedPGConnection(
+        {static_cast<int32_t>(net_idx), net_name, pad_terminal.first, pad_terminal.second, macro_terminal.first, macro_terminal.second});
+  }
+
+  if (!pg_model.get_dedicated_pg_connections().empty()) {
+    FPLOG.info(Loc::current(), "Classified ", pg_model.get_dedicated_pg_connections().size(), " dedicated PAD-to-macro PG net(s).");
+  }
 }
 
 void PDNGenerator::resolveIOCoreConnectDefaults(PGModel& pg_model)

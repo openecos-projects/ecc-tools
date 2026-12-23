@@ -1209,6 +1209,81 @@ bool testIOCellRingCellsExport(const std::string& directory)
   return passed;
 }
 
+bool testCutObstructionAndResistanceImport()
+{
+  DataManager::initInst();
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  FPInterface::destroyInst();
+
+  idb::IdbLayout* layout = lef.get_layout();
+  layout->get_units()->set_microns_dbu(1000);
+  auto* met5 = dynamic_cast<idb::IdbLayerRouting*>(layout->get_layers()->set_layer("MET5", "ROUTING"));
+  layout->get_layers()->add_routing_layer(met5);
+  met5->set_order(9);
+  met5->set_direction(idb::IdbLayerDirection::kHorizontal);
+  met5->set_min_width(100);
+  met5->set_resistance(0.0914);
+  auto* via4 = dynamic_cast<idb::IdbLayerCut*>(layout->get_layers()->set_layer("VIA4", "CUT"));
+  layout->get_layers()->add_cut_layer(via4);
+  via4->set_order(8);
+
+  auto* blk = layout->get_cell_master_list()->set_cell_master("PLL_BLK");
+  blk->set_type("BLOCK");
+  blk->set_width(20000);
+  blk->set_height(10000);
+  auto* obs = blk->add_obs();
+  auto* obs_r = obs->add_obs_layer();
+  auto* rs = new idb::IdbLayerShape();
+  rs->set_type_rect();
+  rs->set_layer(met5);
+  rs->add_rect(0, 0, 20000, 10000);
+  obs_r->set_shape(rs);
+  auto* obs_c = obs->add_obs_layer();
+  auto* cs = new idb::IdbLayerShape();
+  cs->set_type_rect();
+  cs->set_layer(via4);
+  cs->add_rect(1000, 2000, 5000, 6000);
+  obs_c->set_shape(cs);
+
+  FPDM.getConfig().io_placer_mode = IOPlacerMode::kIOPin;
+  FPI.wrapCellMasterMap();
+  FPI.wrapRoutingLayerList();
+
+  const auto& master = FPDM.getDatabase().get_cell_master_map().at("PLL_BLK");
+  bool passed = check(master.get_obstruction_shapes().size() == 1 && master.get_obstruction_shapes().front().get_layer_name() == "MET5",
+                      "Routing OBS list must keep routing-only contract");
+  passed = check(master.get_cut_obstruction_shapes().size() == 1 && master.get_cut_obstruction_shapes().front().get_layer_name() == "VIA4",
+                 "Cut OBS must be imported into CellMaster::get_cut_obstruction_shapes()")
+           && passed;
+
+  Instance inst;
+  inst.set_name("u_pll");
+  inst.set_master_name("PLL_BLK");
+  inst.set_coord(100000, 50000);
+  inst.set_width(20000);
+  inst.set_height(10000);
+  inst.set_orient(PlacementOrientation::kS);  // R180
+  const auto placed_cuts = FPI.getPlacedShapes(inst, master.get_cut_obstruction_shapes());
+  passed = check(placed_cuts.size() == 1 && placed_cuts.front().get_ll_x() == 115000 && placed_cuts.front().get_ur_x() == 119000
+                     && placed_cuts.front().get_ll_y() == 54000 && placed_cuts.front().get_ur_y() == 58000,
+                 "Placed cut OBS must transform accurately under R180")
+           && passed;
+  passed = check(FPDM.getDatabase().get_routing_layer_list().size() == 1
+                     && std::abs(FPDM.getDatabase().get_routing_layer_list().front().get_resistance() - 0.0914) < 1e-6,
+                 "wrapRoutingLayerList must import LEF sheet resistance RPERSQ")
+           && passed;
+
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  FPInterface::destroyInst();
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1229,6 +1304,7 @@ int main(int argc, char* argv[])
   passed = ifp::testInstanceSyncAndRouteHaloAndTracks(directory) && passed;
   passed = ifp::testMacroPlacementRoundTrip(directory) && passed;
   passed = ifp::testFailedRunCleanup() && passed;
+  passed = ifp::testCutObstructionAndResistanceImport() && passed;
   ifp::Utility::destroyInst();
   ifp::Logger::destroyInst();
   return passed ? EXIT_SUCCESS : EXIT_FAILURE;
