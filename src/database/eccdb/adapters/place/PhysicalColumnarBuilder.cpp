@@ -64,16 +64,6 @@ void buildNodePinMap(PlaceTable& table, std::size_t node_count, const std::vecto
   }
 }
 
-bool macro(LibraryCellMasterType type)
-{
-  return type >= LibraryCellMasterType::kBlock && type <= LibraryCellMasterType::kBlockSoft;
-}
-
-bool pad(LibraryCellMasterType type)
-{
-  return type >= LibraryCellMasterType::kPad && type <= LibraryCellMasterType::kPadAreaIo;
-}
-
 const char* orientation(DesignOrientation value)
 {
   constexpr const char* names[] = {"N_R0", "S_R180", "E_R270", "W_R90", "FN_MY", "FS_MX", "FE_MY90", "FW_MX90"};
@@ -81,6 +71,16 @@ const char* orientation(DesignOrientation value)
 }
 
 }  // namespace
+
+bool PlaceSession::macro(LibraryCellMasterType type)
+{
+  return type >= LibraryCellMasterType::kBlock && type <= LibraryCellMasterType::kBlockSoft;
+}
+
+bool PlaceSession::pad(LibraryCellMasterType type)
+{
+  return type >= LibraryCellMasterType::kPad && type <= LibraryCellMasterType::kPadAreaIo;
+}
 
 std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
 {
@@ -92,6 +92,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   auto& t = *result;
   const Rect core = physical.coreBounds();
   auto& names = t.strings["node_names"];
+  auto& masters = t.strings["node_master_names"];
   auto& orients = t.strings["node_orient"];
   auto& xs = t.column<float>("node_x");
   auto& ys = t.column<float>("node_y");
@@ -101,8 +102,10 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   auto& macro_candidate = t.column<uint8_t>("macro_writeback_candidate");
   auto& original = t.column<int32_t>("node2orig_node_map");
   std::vector<DesignInstanceId> node_to_instance;
-  auto addNode = [&](std::string name, std::string orient, Rect bounds, DesignInstanceId id, int32_t ordinal, bool hard, bool candidate) {
+  auto addNode = [&](std::string name, std::string master, std::string orient, Rect bounds, DesignInstanceId id, int32_t ordinal, bool hard,
+                     bool candidate) {
     names.push_back(std::move(name));
+    masters.push_back(std::move(master));
     orients.push_back(std::move(orient));
     xs.push_back(bounds.ll_x);
     ys.push_back(bounds.ll_y);
@@ -159,7 +162,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
         halos.insert(box(expanded));
     }
     instance_nodes.emplace(entry.id.packed(), names.size());
-    addNode(inst.name, orientation(orient), entry.fixed ? body : expanded, entry.id, entry.ordinal, macro(master.type),
+    addNode(inst.name, master.name, orientation(orient), entry.fixed ? body : expanded, entry.id, entry.ordinal, macro(master.type),
             macro(master.type) && !entry.fixed);
   }
 
@@ -231,7 +234,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   rectangles.clear();
   obstacles.get_rectangles(rectangles);
   for (const auto& b : rectangles)
-    addNode("blockage" + std::to_string(names.size()), "R0", rect(b), {}, -1, false, false);
+    addNode("blockage" + std::to_string(names.size()), "", "R0", rect(b), {}, -1, false, false);
   const auto blockage_count = static_cast<int32_t>(rectangles.size());
   const auto terminals = static_cast<int32_t>(names.size()) - movable;
   obstacles += bodies;
@@ -267,7 +270,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
                              }});
     }
     io_nodes.emplace(id.packed(), names.size());
-    addNode(term.name, "R0", {point.x, point.y, point.x + 1, point.y + 1}, {}, -1, false, false);
+    addNode(term.name, "", "R0", {point.x, point.y, point.x + 1, point.y + 1}, {}, -1, false, false);
   }
 
   auto& pin_names = t.strings["pin_names"];

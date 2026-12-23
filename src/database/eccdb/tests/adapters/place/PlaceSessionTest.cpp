@@ -34,7 +34,13 @@ const auto& column(const std::shared_ptr<PlaceTable>& table, const char* name)
 struct ChangeObserver final : DatabaseObserver
 {
   void beforeChange(const DatabaseChange&) noexcept override { ++before; }
-  void afterChange(const DatabaseChange&) noexcept override { ++after; }
+  void afterChange(const DatabaseChange& change) noexcept override
+  {
+    ++after;
+    domains = change.domains;
+  }
+
+  DatabaseChangeDomain domains = DatabaseChangeDomain::kNone;
 
   unsigned before = 0;
   unsigned after = 0;
@@ -321,6 +327,8 @@ TEST_F(PlaceSessionTest, TimingCarrierKeepsConnectionOrderWhenSplittingHighFanou
   sibling.instance_name = "sibling";
   sibling.net_name = "other";
   sibling.sink_pins = {"leaf35:A"};
+  const auto original = carrier.physicalTable();
+  const auto native = session->physicalTable();
   const std::array actions{child, parent, sibling};
   ASSERT_EQ(carrier.applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), 3);
 
@@ -332,6 +340,32 @@ TEST_F(PlaceSessionTest, TimingCarrierKeepsConnectionOrderWhenSplittingHighFanou
     expected.push_back("leaf" + std::to_string(i) + ":A");
   expected.insert(expected.end(), {"child:A", "child:Y", "leaf0:A", "sibling:Y", "leaf35:A"});
   EXPECT_EQ(carrier.physicalTable()->strings.at("pin_names"), expected);
+
+  const std::array<std::string, 3> names{"parent", "sibling", "child"};
+  ASSERT_EQ(carrier.removeBufferActions(names), names.size());
+  EXPECT_EQ(carrier.physicalTable()->strings, original->strings);
+  EXPECT_EQ(session->physicalTable()->strings, native->strings);
+}
+
+TEST_F(PlaceSessionTest, BufferRemovalKeepsPostSplitSizingPrivateUntilGlobalWriteback)
+{
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .publish_pin_order = true});
+  const std::array actions{PlaceBufferAction{.action_id = "b0",
+                                              .source_net = "signal",
+                                              .instance_name = "b0",
+                                              .net_name = "branch",
+                                              .master = "BUF1",
+                                              .input_pin = "A",
+                                              .output_pin = "Y",
+                                              .sink_pins = {"sink:A"}}};
+  ASSERT_EQ(carrier.applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), 1u);
+  ASSERT_EQ(carrier.applySizing(std::array{0}, std::array<std::string, 1>{"BUF2"}), 1u);
+  ASSERT_EQ(carrier.removeBufferActions(std::array<std::string, 1>{"b0"}), 1u);
+  const std::vector<std::string> sized{"sink:A", "driver:Y"};
+  EXPECT_EQ(carrier.physicalTable()->strings.at("pin_names"), sized);
+  EXPECT_EQ(session->physicalTable()->strings.at("pin_names"), (std::vector<std::string>{"driver:Y", "sink:A"}));
+  ASSERT_EQ(carrier.applyPlacement(std::array{0.0, 400.0}, std::array{0.0, 0.0}, "global"), 2u);
+  EXPECT_EQ(session->physicalTable()->strings.at("pin_names"), sized);
 }
 
 TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
@@ -718,6 +752,8 @@ TEST_F(PlaceSessionTest, SizingAndBufferCommitsPublishBeforeConcurrentReads)
                                              .position = {200, 0}}};
   check_commit([&] { return session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)); }, {200, 100, 100}, 2,
                "branch");
+  const std::array<std::string, 1> names{"inserted"};
+  check_commit([&] { return session->removeBufferActions(names); }, {200, 100}, 1, "signal");
   context.removeObserver(observer);
 }
 
@@ -746,6 +782,87 @@ TEST_F(PlaceSessionTest, SizingRollsBackAnAppliedSwapWithoutPublishing)
   EXPECT_EQ(netlist.findInstanceTerm(driver, "Y"), pin);
   EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
   context.removeObserver(observer);
+}
+
+TEST_F(PlaceSessionTest, PartialBufferRemovalFailureInvalidatesCachedTables)
+{
+  auto& context = db->context();
+  const auto& netlist = db->design().netlistStorage();
+  ConnectivityService connectivity(context);
+  connectivity.connect(netlist.findInstanceTerm(driver, "A"), connectivity.createNet({.name = "in"}));
+  connectivity.connect(netlist.findInstanceTerm(sink, "Y"), connectivity.createNet({.name = "out"}));
+  // A stale constraint reference makes storage reject the driver destruction
+  // after its child has already been removed and its own pins disconnected.
+  auto& registry = db->design().designRegistry().registry();
+  registry.get_or_emplace<DesignInstanceConstraintReferences>(driver.entity()).values.push_back(signal.entity());
+  const auto before = session->physicalTable();
+  const auto revision = context.revision();
+  ChangeObserver observer;
+  context.addObserver(observer);
+  const std::array<std::string, 2> names{"driver", "sink"};
+  EXPECT_THROW(session->removeBufferActions(names), std::logic_error);
+  context.removeObserver(observer);
+  EXPECT_FALSE(netlist.contains(sink));
+  EXPECT_TRUE(netlist.contains(driver));
+  EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_EQ(observer.after, 1u);
+  using D = DatabaseChangeDomain;
+  EXPECT_EQ(observer.domains, D::kInstances | D::kConnectivity | D::kGeometry | D::kPinAccess | D::kRouting | D::kConstraints);
+  const auto after = session->physicalTable();
+  EXPECT_NE(after, before);
+  EXPECT_EQ(after->strings.at("node_names"), (std::vector<std::string>{"driver"}));
+}
+
+TEST_F(PlaceSessionTest, BufferRemovalPreflightsProtectedNetsIncludingSupplyEndpoints)
+{
+  const auto cell = makeMaster("BUF_PG", 100);
+  const auto pg = db->library().masterTermStorage().createMasterTerm(
+      cell, {.name = "VDD", .direction = LibraryMasterTermDirection::kInOut, .use = LibraryMasterTermUse::kPower});
+  InstanceService instances(db->context());
+  ConnectivityService connectivity(db->context());
+  const auto& netlist = db->design().netlistStorage();
+  const auto first = instances.create({.name = "first", .master = cell});
+  const auto second = instances.create({.name = "second", .master = cell});
+  const auto branch = connectivity.createNet({.name = "branch"});
+  const auto protected_net = connectivity.createNet({.name = "protected", .flags = DesignNetFlag::kUnmodeledRouting});
+  const auto must_join = connectivity.createNet({.name = "join", .flags = DesignNetFlag::kMustJoin});
+  const auto supply = connectivity.createNet({.name = "VDD", .use = DesignSignalUse::kPower}, true);
+  connectivity.connect(netlist.findInstanceTerm(first, "A"), signal);
+  connectivity.connect(netlist.findInstanceTerm(first, "Y"), branch);
+  connectivity.connect(netlist.findInstanceTerm(first, pg), supply);
+  connectivity.connect(netlist.findInstanceTerm(second, "A"), signal);
+  const auto output = netlist.findInstanceTerm(second, "Y");
+  connectivity.connect(output, protected_net);
+  const std::array<std::string, 2> names{"first", "second"};
+  const auto reject = [&] {
+    const auto revision = db->context().revision();
+    const auto before = session->physicalTable();
+    EXPECT_THROW(session->removeBufferActions(names), std::invalid_argument);
+    EXPECT_EQ(db->context().revision(), revision);
+    EXPECT_EQ(before, session->physicalTable());
+    EXPECT_EQ(netlist.findInstance("first"), first);
+    EXPECT_EQ(netlist.findRegularNet("branch"), branch);
+    EXPECT_EQ(netlist.instanceTerms(supply).size(), 1u);
+  };
+  reject();
+  const auto other = connectivity.createNet({.name = "other"});
+  connectivity.reconnect(output, other);
+  auto& routing = db->design().routingStorage();
+  const auto wire = routing.createWire({.net = other, .status = DesignWireStatus::kRouted});
+  reject();
+  ASSERT_TRUE(routing.destroyWire(wire));
+  connectivity.connect(netlist.findInstanceTerm(second, pg), must_join);
+  reject();
+  ASSERT_TRUE(connectivity.deleteNet(must_join));
+  ChangeObserver observer;
+  db->context().addObserver(observer);
+  EXPECT_EQ(session->removeBufferActions(names), 2u);
+  db->context().removeObserver(observer);
+  using D = DatabaseChangeDomain;
+  EXPECT_EQ(observer.after, 1u);
+  EXPECT_EQ(observer.domains, D::kInstances | D::kConnectivity | D::kGeometry | D::kPinAccess | D::kRouting | D::kConstraints);
+  EXPECT_TRUE(netlist.instanceTerms(supply).empty());
+  EXPECT_TRUE(netlist.contains(protected_net));
 }
 
 TEST_F(PlaceSessionTest, OverlappingBufferBranchesAreRejectedBeforeMutation)
@@ -977,7 +1094,9 @@ TEST_F(PlaceSessionTest, GlobalWritebackPublishesCarrierOrderAcrossEdbAndDef)
   auto expected = initial;
   for (const auto* name : {"driver:Y", "leaf0:A", "leaf17:A"})
     ASSERT_EQ(std::erase(expected, name), 1u);
-  expected.insert(expected.end(), {"driver:Y", "added:A", "added:Y", "leaf0:A", "leaf17:A"});
+  expected.push_back("driver:Y");
+  const auto survivors = expected;
+  expected.insert(expected.end(), {"added:A", "added:Y", "leaf0:A", "leaf17:A"});
   ASSERT_EQ(carrier.physicalTable()->strings.at("pin_names"), expected);
   const auto private_order = session->physicalTable()->strings.at("pin_names");
   ASSERT_NE(private_order, expected);
@@ -1004,6 +1123,13 @@ TEST_F(PlaceSessionTest, GlobalWritebackPublishesCarrierOrderAcrossEdbAndDef)
   EXPECT_EQ(DefDesignExporter(reopened->design()).exportText(), def);
   ASSERT_NE(def.find("( driver Y )"), std::string::npos);
   EXPECT_LT(def.find("( leaf39 A )"), def.find("( driver Y )"));
+
+  // Removing the split must preserve the published order of all surviving pins.
+  ASSERT_EQ(carrier.removeBufferActions(std::array<std::string, 1>{"added"}), 1u);
+  auto restored = session->physicalTable()->strings.at("pin_names");
+  ASSERT_EQ(std::erase(restored, "leaf0:A"), 1u);
+  ASSERT_EQ(std::erase(restored, "leaf17:A"), 1u);
+  EXPECT_EQ(restored, survivors);
 
   // The high-fanout position index must describe the new order.
   const auto pin = netlist.findInstanceTerm(driver, "Y");

@@ -214,7 +214,15 @@ void bindPlaceSession(py::module_& module)
             py::gil_scoped_release unlock;
             return session.applyBufferActions(parsed, digest);
           },
-          "actions"_a, "action_digest"_a);
+          "actions"_a, "action_digest"_a)
+      .def(
+          "remove_buffer_actions",
+          [](BoundSession& binding, const std::vector<std::string>& names) {
+            auto& session = binding.checked();
+            py::gil_scoped_release unlock;
+            return session.removeBufferActions(names);
+          },
+          "instance_names"_a);
 }
 
 }  // namespace python_interface::sdk
