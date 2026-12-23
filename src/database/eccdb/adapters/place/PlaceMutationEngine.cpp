@@ -106,37 +106,52 @@ std::size_t PlaceSession::applyPlacement(std::span<const double> x, std::span<co
     permutation.pins.rebuildPositions();
   }
   instances.placeOrderedBatch(placements, permutations);
+  // Published order supersedes the pre-split snapshot, even for already sorted nets.
+  for (const auto& [key, order] : _carrier_pin_order)
+    _split_orders.erase(key);
   _carrier_pin_order.clear();
   return placements.size();
 }
 
-PlaceSession::NetPinOrder& PlaceSession::stagePinOrder(PinOrders& staged, DesignNetId net) const
+PlaceSession::NetPinOrder::NetPinOrder(std::span<const DesignInstanceTermId> pins, const NetPinOrder* previous)
 {
-  auto [entry, inserted] = staged.try_emplace(net.entity());
-  auto& order = entry->second;
-  if (!inserted)
-    return order;
-
-  const auto pins = _db->design().netlistStorage().instanceTerms(net);
-  order.rank.reserve(pins.size());
-  const auto previous = _carrier_pin_order.find(net.entity());
-  if (previous != _carrier_pin_order.end())
-    order.next = previous->second.next;
+  rank.reserve(pins.size());
+  if (previous)
+    next = previous->next;
   for (const auto pin : pins) {
-    if (previous != _carrier_pin_order.end()) {
-      const auto& ranks = previous->second.rank;
-      if (const auto it = ranks.find(pin.packed()); it != ranks.end()) {
-        order.rank.emplace(pin.packed(), it->second);
+    if (previous) {
+      if (const auto it = previous->rank.find(pin.packed()); it != previous->rank.end()) {
+        rank.emplace(pin.packed(), it->second);
         continue;
       }
     }
-    order.rank.emplace(pin.packed(), order.next++);
+    rank.emplace(pin.packed(), next++);
   }
-  return order;
 }
 
-void PlaceSession::publishPinOrders(PinOrders& staged)
+PlaceSession::NetPinOrder& PlaceSession::stagePinOrder(PinOrders& staged, DesignNetId net) const
 {
+  const auto pins = _db->design().netlistStorage().instanceTerms(net);
+  const auto previous = _carrier_pin_order.find(net.entity());
+  const auto* carrier = previous == _carrier_pin_order.end() ? nullptr : &previous->second;
+  return staged.try_emplace(net.entity(), pins, carrier).first->second;
+}
+
+void PlaceSession::publishPinOrders(PinOrders& staged, std::span<const DesignEntity> retired) noexcept
+{
+  // Deleted nets have no staged order. Restored sources can now take
+  // ownership of the saved carrier without copying its rank map.
+  for (const auto key : retired) {
+    _carrier_pin_order.erase(key);
+    auto split = _split_orders.extract(key);
+    if (auto it = staged.find(key); it != staged.end() && !split.empty()) {
+      auto& carrier = split.mapped().carrier;
+      if (carrier.rank.empty())
+        staged.erase(it);
+      else
+        it->second = std::move(carrier);
+    }
+  }
   // Transfer the staged map nodes without allocating after commit.
   for (const auto& [net, order] : staged)
     _carrier_pin_order.erase(net);
@@ -205,13 +220,19 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
 
   // Stage the view change before touching the database. Preserve the old
   // master order even if the replacement declares its terminals differently.
-  PinOrders next_order;
+  PinOrders next_order, split_carriers;
   if (_options.rebuild_timing_carrier || _options.publish_pin_order) {
     const auto& netlist = _db->design().netlistStorage();
     for (const auto net : changed_nets) {
       if (netlist.isSpecialNet(net))
         continue;
       stagePinOrder(next_order, net);
+      // Index the original inventory once per net. Only surviving pins can
+      // change the order restored when the split is undone.
+      if (const auto saved = _split_orders.find(net.entity()); saved != _split_orders.end()) {
+        const auto& split = saved->second;
+        split_carriers.try_emplace(net.entity(), split.pins, &split.carrier);
+      }
     }
     for (const auto instance : changed_instances) {
       for (const auto pin : netlist.instanceTerms(instance)) {
@@ -220,6 +241,12 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
           continue;
         auto& order = next_order.at(net.entity());
         order.rank.at(pin.packed()) = order.next++;
+
+        if (const auto saved = split_carriers.find(net.entity()); saved != split_carriers.end()) {
+          auto& restored = saved->second;
+          if (auto rank = restored.rank.find(pin.packed()); rank != restored.rank.end())
+            rank->second = restored.next++;
+        }
       }
     }
   }
@@ -246,6 +273,11 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
       }
       throw;
     }
+  }
+  for (auto& [key, carrier] : split_carriers) {
+    auto& split = _split_orders.find(key)->second;
+    if (!split.carrier.rank.empty() || carrier.next > split.pins.size())
+      split.carrier = std::move(carrier);
   }
   publishPinOrders(next_order);
   using D = DatabaseChangeDomain;
@@ -362,6 +394,24 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
     }
   }
 
+  // Snapshot once per original source, even for sibling branches. A later
+  // removal may restore order only if all original endpoints are back.
+  std::map<DesignEntity, SplitOrder> splits;
+  for (const auto& plan : plans) {
+    const auto source = plan.source;
+    if (plan.parent || _split_orders.contains(source.entity()))
+      continue;
+    auto [it, inserted] = splits.try_emplace(source.entity());
+    if (!inserted)
+      continue;
+    const auto pins = netlist.instanceTerms(source);
+    const auto ports = netlist.blockTerms(source);
+    it->second.pins.assign(pins.begin(), pins.end());
+    it->second.ports.assign(ports.begin(), ports.end());
+    if (const auto previous = _carrier_pin_order.find(source.entity()); previous != _carrier_pin_order.end())
+      it->second.carrier = previous->second;
+  }
+
   std::vector<DesignInstanceId> created_instances;
   std::vector<DesignNetId> created_nets, changed_nets;
   std::vector<DesignNetId> downstream(plans.size());
@@ -423,12 +473,191 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
     }
   }
   if (!actions.empty()) {
+    _split_orders.merge(splits);
     publishPinOrders(next_order);
     using D = DatabaseChangeDomain;
     context.notifyAfter(
         {.domains = D::kInstances | D::kConnectivity | D::kGeometry | D::kPinAccess, .instances = created_instances, .nets = changed_nets});
   }
   return actions.size();
+}
+
+std::size_t PlaceSession::removeBufferActions(std::span<const std::string> instance_names)
+{
+  if (instance_names.empty())
+    return 0;
+  std::lock_guard lock(_mutex);
+  auto& context = _db->context();
+  const auto write = context.writeGuard();
+  const PhysicalDesignService physical(context);
+  const auto& netlist = _db->design().netlistStorage();
+  const auto& routing = _db->design().routingStorage();
+  using Direction = LibraryMasterTermDirection;
+  using Use = LibraryMasterTermUse;
+  struct Plan
+  {
+    DesignInstanceId instance;
+    DesignInstanceTermId input, output;
+    DesignNetId upstream, downstream;
+    std::optional<std::size_t> parent;
+    std::size_t children = 0;
+  };
+  std::vector<Plan> plans;
+  std::vector<DesignInstanceId> touched_instances;
+  std::vector<DesignNetId> touched_nets;
+  std::unordered_set<uint64_t> seen;
+  std::unordered_map<uint64_t, std::size_t> drivers;
+  plans.reserve(instance_names.size());
+  for (const auto& name : instance_names) {
+    const auto id = netlist.findInstance(name);
+    if (name.empty() || !id || !seen.insert(id.packed()).second)
+      throw std::invalid_argument("missing or duplicate buffer instance " + name);
+    const auto& inst = netlist.instance(id);
+    const auto type = physical.master(inst.master).type;
+    if (inst.placement_status == DesignPlacementStatus::kFixed || inst.placement_status == DesignPlacementStatus::kCover || macro(type)
+        || pad(type))
+      throw std::invalid_argument("cannot remove fixed, cover, macro or pad instance " + name);
+
+    Plan plan{.instance = id};
+    for (const auto pin : netlist.instanceTerms(id)) {
+      const auto& term = netlist.instanceTerm(pin);
+      const auto& master = physical.masterTerm(term.master_term);
+      // destroy() detaches every terminal, including supplies.
+      for (const auto net : {term.net, netlist.specialNetForInstanceTerm(pin)}) {
+        if (!net)
+          continue;
+        if (netlist.net(net).flags & DesignNetFlag::kMustJoin)
+          throw std::invalid_argument("cannot remove MUSTJOIN endpoint on " + name);
+        touched_nets.push_back(net);
+      }
+      if (master.use == Use::kPower || master.use == Use::kGround)
+        continue;
+      if (!term.net || netlist.isSpecialNet(term.net) || netlist.net(term.net).use == DesignSignalUse::kPower
+          || netlist.net(term.net).use == DesignSignalUse::kGround)
+        throw std::invalid_argument("buffer signal terminal requires a regular signal net on " + name);
+      if (master.direction == Direction::kInput && !plan.input) {
+        plan.input = pin;
+        plan.upstream = term.net;
+      } else if (master.direction == Direction::kOutput && !plan.output) {
+        plan.output = pin;
+        plan.downstream = term.net;
+      } else {
+        throw std::invalid_argument("expected one signal input and one signal output on " + name);
+      }
+    }
+    if (!plan.input || !plan.output || plan.upstream == plan.downstream)
+      throw std::invalid_argument("buffer requires distinct input and output nets on " + name);
+    if (netlist.net(plan.downstream).flags & DesignNetFlag::kUnmodeledRouting)
+      throw std::invalid_argument("cannot delete buffer net with unmodeled DEF routing on " + name);
+    if (!routing.wireIds(plan.downstream).empty() || routing.netGeometry(plan.downstream))
+      throw std::invalid_argument("cannot delete routed buffer net on " + name);
+    for (const auto pin : netlist.instanceTerms(plan.downstream)) {
+      if (pin == plan.output)
+        continue;
+      const auto& term = netlist.instanceTerm(pin);
+      touched_instances.push_back(term.instance);
+      const auto dir = physical.masterTerm(term.master_term).direction;
+      if (dir == Direction::kOutput || dir == Direction::kOutputTriState || dir == Direction::kInOut)
+        throw std::invalid_argument("another instance drives buffer output net on " + name);
+    }
+    for (const auto port : netlist.blockTerms(plan.downstream)) {
+      const auto dir = netlist.blockTerm(port).direction;
+      if (dir != DesignBlockTermDirection::kOutput)
+        throw std::invalid_argument("buffer output net requires output ports on " + name);
+    }
+    drivers.emplace(plan.downstream.packed(), plans.size());
+    plans.push_back(plan);
+    touched_instances.push_back(id);
+  }
+
+  // Peel leaves first. Each buffer has at most one parent, and any cycle
+  // leaves at least one child count nonzero before we touch connectivity.
+  for (auto& plan : plans) {
+    if (const auto parent = drivers.find(plan.upstream.packed()); parent != drivers.end()) {
+      plan.parent = parent->second;
+      ++plans[*plan.parent].children;
+    }
+  }
+  std::vector<std::size_t> order;
+  for (std::size_t i = 0; i < plans.size(); ++i)
+    if (!plans[i].children)
+      order.push_back(i);
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    const auto parent = plans[order[i]].parent;
+    if (parent && --plans[*parent].children == 0)
+      order.push_back(*parent);
+  }
+  if (order.size() != plans.size())
+    throw std::invalid_argument("buffer removal contains a cycle");
+  std::ranges::sort(touched_instances, {}, [](auto id) { return id.packed(); });
+  touched_instances.erase(std::unique(touched_instances.begin(), touched_instances.end()), touched_instances.end());
+  std::ranges::sort(touched_nets, {}, [](auto id) { return id.packed(); });
+  touched_nets.erase(std::unique(touched_nets.begin(), touched_nets.end()), touched_nets.end());
+
+  using D = DatabaseChangeDomain;
+  const DatabaseChange change{.domains = D::kInstances | D::kConnectivity | D::kGeometry | D::kPinAccess | D::kRouting | D::kConstraints,
+                              .instances = touched_instances,
+                              .nets = touched_nets};
+  PinOrders next_order;
+  std::vector<DesignEntity> retired;
+  retired.reserve(touched_nets.size());
+  bool mutated = false;
+  try {
+    const auto deferred = context.deferNotifications();
+    InstanceService instances(context);
+    ConnectivityService connectivity(context);
+    for (const auto i : order) {
+      const auto& plan = plans[i];
+      const auto upstream = plan.upstream;
+      const auto downstream = plan.downstream;
+      // Child removals have already moved their sinks here. Copy both
+      // reverse lists before reconnect invalidates the borrowed spans.
+      const auto pins = netlist.instanceTerms(downstream);
+      const auto ports = netlist.blockTerms(downstream);
+      std::vector<DesignInstanceTermId> sinks(pins.begin(), pins.end());
+      std::erase(sinks, plan.output);
+      const std::vector<DesignBlockTermId> outputs(ports.begin(), ports.end());
+      if (_options.rebuild_timing_carrier || _options.publish_pin_order) {
+        auto& ranks = stagePinOrder(next_order, upstream);
+        ranks.rank.erase(plan.input.packed());
+        for (const auto pin : sinks)
+          ranks.rank.emplace(pin.packed(), ranks.next++);
+        next_order.erase(downstream.entity());
+      }
+      // A service can throw after changing storage, including inside destroy().
+      mutated = true;
+      for (const auto pin : sinks)
+        connectivity.reconnect(pin, upstream);
+      for (const auto port : outputs)
+        connectivity.reconnect(port, upstream);
+      static_cast<void>(instances.destroy(plan.instance));
+      static_cast<void>(connectivity.deleteNet(downstream));
+      retired.push_back(downstream.entity());
+    }
+
+    // Only restore a permutation, never reconnect a stale or moved endpoint.
+    for (const auto net : touched_nets) {
+      const auto previous = _split_orders.find(net.entity());
+      if (previous == _split_orders.end() || !netlist.contains(net))
+        continue;
+      const auto& split = previous->second;
+      if (split.pins.size() != netlist.instanceTerms(net).size() || split.ports.size() != netlist.blockTerms(net).size()
+          || !std::ranges::all_of(split.pins, [&](auto pin) { return netlist.contains(pin) && netlist.instanceTerm(pin).net == net; })
+          || !std::ranges::all_of(split.ports, [&](auto port) { return netlist.contains(port) && netlist.blockTerm(port).net == net; }))
+        continue;
+      connectivity.replaceNetConnections(net, split.pins, split.ports);
+      retired.push_back(net.entity());
+    }
+  } catch (...) {
+    // Deferral has ended. Invalidate readers even if only part of the batch survived.
+    if (mutated)
+      context.notifyAfter(change);
+    throw;
+  }
+
+  publishPinOrders(next_order, retired);
+  context.notifyAfter(change);
+  return instance_names.size();
 }
 
 }  // namespace eccdb

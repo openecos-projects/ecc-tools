@@ -2863,6 +2863,66 @@ class IfpIoRingTest : public IfpNativeAdapterTest
   }
 };
 
+TEST_F(IfpIoRingTest, FixedMpwPadsKeepTheirAssignedSlotsAndSupplyDomains)
+{
+  const auto pad = library.cellMasterStorage().createCellMaster(
+      {.name = "MPW_PAD", .type = eccdb::LibraryCellMasterType::kPadInOut, .width = 10, .height = 20});
+  auto& terms = library.masterTermStorage();
+  const auto power = terms.createMasterTerm(
+      pad, {.name = "VDD", .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kPower});
+  const auto ground = terms.createMasterTerm(
+      pad, {.name = "VSS", .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kGround});
+  eccdb::ConnectivityService connectivity{context};
+  const auto vdd_io = connectivity.createNet({.name = "VDDIO", .use = eccdb::DesignSignalUse::kPower}, true);
+  const auto vss = connectivity.createNet({.name = "VSS", .use = eccdb::DesignSignalUse::kGround}, true);
+  const auto vss_io = connectivity.createNet({.name = "VSSIO", .use = eccdb::DesignSignalUse::kGround}, true);
+  struct Slot
+  {
+    const char* name;
+    eccdb::Point origin;
+    eccdb::DesignOrientation orientation;
+    eccdb::DesignNetId supply, reference;
+    eccdb::DesignInstanceId id;
+  };
+  // Neither insertion order nor lexical order follows the MPW pinout.
+  std::array slots{Slot{"PAD_TX", {73, 80}, eccdb::DesignOrientation::kS, vdd_io, vss_io, {}},
+                   Slot{"PAD_CLK", {0, 47}, eccdb::DesignOrientation::kE, vdd, vss, {}},
+                   Slot{"PAD_RX", {23, 80}, eccdb::DesignOrientation::kFS, vdd_io, vss_io, {}}};
+  const auto& netlist = design.netlistStorage();
+  eccdb::InstanceService instances{context};
+  for (auto& slot : slots) {
+    slot.id = instances.create({.name = slot.name,
+                                .master = pad,
+                                .origin = slot.origin,
+                                .orientation = slot.orientation,
+                                .placement_status = eccdb::DesignPlacementStatus::kFixed,
+                                .source = eccdb::DesignInstanceSource::kNetlist});
+    connectivity.connect(netlist.findInstanceTerm(slot.id, power), slot.supply);
+    connectivity.connect(netlist.findInstanceTerm(slot.id, ground), slot.reference);
+  }
+
+  FPDM.getConfig().io_placer_mode = ifp::IOPlacerMode::kIOCell;
+  FPI.wrapDatabase();
+  for (const auto& slot : slots) {
+    auto& wrapped = cell(slot.name);
+    ASSERT_TRUE(wrapped.get_fixed());
+    wrapped.set_placement_updated(true);  // Exercise the writeback path even at unchanged coordinates.
+  }
+  ASSERT_NO_THROW(FPI.output());
+  for (const auto& slot : slots) {
+    SCOPED_TRACE(slot.name);
+    ASSERT_EQ(netlist.findInstance(slot.name), slot.id);
+    const auto& stored = netlist.instance(slot.id);
+    EXPECT_EQ(stored.name, slot.name);
+    EXPECT_EQ(stored.master, pad);
+    EXPECT_EQ(stored.origin, slot.origin);
+    EXPECT_EQ(stored.orientation, slot.orientation);
+    EXPECT_EQ(stored.placement_status, eccdb::DesignPlacementStatus::kFixed);
+    EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(slot.id, power)).special_net, slot.supply);
+    EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(slot.id, ground)).special_net, slot.reference);
+  }
+}
+
 TEST_F(IfpIoRingTest, ReusesGeneratedRingCellsAndReplacesDifferentTerminalSetsInPlace)
 {
   const auto wide = library.cellMasterStorage().createCellMaster(

@@ -19,6 +19,7 @@
 namespace eccdb {
 
 class ChipSession;
+enum class LibraryCellMasterType : uint8_t;
 
 struct PlaceOptions
 {
@@ -98,9 +99,12 @@ class PlaceSession final : private DatabaseObserver
                              std::span<const uint8_t> target_mask = {});
   std::size_t applySizing(std::span<const int32_t> nodes, std::span<const std::string> masters);
   std::size_t applyBufferActions(std::span<const PlaceBufferAction> actions, const std::string& digest);
+  std::size_t removeBufferActions(std::span<const std::string> instance_names);
   static std::string bufferActionDigest(std::span<const PlaceBufferAction> actions);
 
  private:
+  static bool macro(LibraryCellMasterType type);
+  static bool pad(LibraryCellMasterType type);
   struct LibertyInputs;
   void afterChange(const DatabaseChange& change) noexcept override;
   std::shared_ptr<PlaceTable> physicalTableLocked();
@@ -130,6 +134,9 @@ class PlaceSession final : private DatabaseObserver
   // netlist's reverse index can swap the last pin into a vacated slot.
   struct NetPinOrder
   {
+    NetPinOrder() = default;
+    NetPinOrder(std::span<const DesignInstanceTermId> pins, const NetPinOrder* previous);
+
     std::unordered_map<uint64_t, std::size_t> rank;
     std::size_t next = 0;
 
@@ -141,8 +148,18 @@ class PlaceSession final : private DatabaseObserver
   };
   using PinOrders = std::map<DesignEntity, NetPinOrder>;
   NetPinOrder& stagePinOrder(PinOrders& staged, DesignNetId net) const;
-  void publishPinOrders(PinOrders& staged);
+  void publishPinOrders(PinOrders& staged, std::span<const DesignEntity> retired = {}) noexcept;
   PinOrders _carrier_pin_order;
+
+  // Reconnecting a detached sink appends it, losing its original pin ID in
+  // the placement table. Keep the source order until its inventory returns.
+  struct SplitOrder
+  {
+    std::vector<DesignInstanceTermId> pins;
+    std::vector<DesignBlockTermId> ports;
+    NetPinOrder carrier;
+  };
+  std::map<DesignEntity, SplitOrder> _split_orders;
 };
 
 }  // namespace eccdb
