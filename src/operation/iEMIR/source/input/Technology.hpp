@@ -50,6 +50,8 @@ class Technology
   double halfNodeScaleFactor() const { return _half_node_scale_factor; }
   const MetalRule* findMetal(std::string_view layer_name) const;
   const ViaRule* findVia(std::string_view cut_layer_name) const;
+  const std::map<std::string, MetalRule, std::less<>>& metalRules() const { return _metal_rules; }
+  const std::map<std::string, ViaRule, std::less<>>& viaRules() const { return _via_rules; }
   std::size_t metalRuleCount() const { return _metal_rules.size(); }
   std::size_t viaRuleCount() const { return _via_rules.size(); }
   bool hasAnyEmRule() const;

@@ -12,9 +12,11 @@
 
 #include "Analysis.hpp"
 #include "Design.hpp"
+#include "GdsMasterReader.hpp"
 #include "GridBuilder.hpp"
 #include "IdbAdapter.hpp"
 #include "InstancePowerReader.hpp"
+#include "MasterNetwork.hpp"
 #include "PowerSources.hpp"
 #include "Reports.hpp"
 #include "RunOutput.hpp"
@@ -101,12 +103,30 @@ void validateConfig(Config& config)
     }
     validateInputPathOutsideOutput(path, output_dir);
   }
+  if (!config.gds_files.empty() && config.gds_layer_map.empty()) {
+    throw std::invalid_argument("gds_layer_map is required when gds_files is provided");
+  }
+  if (!config.gds_layer_map.empty()) {
+    validateInputPathOutsideOutput(config.gds_layer_map, output_dir);
+  }
+  for (const auto& path : config.gds_files) {
+    if (path.empty()) {
+      throw std::invalid_argument("empty GDS input path");
+    }
+    validateInputPathOutsideOutput(path, output_dir);
+  }
 
   config.output_directory = output_dir;
   config.power = std::filesystem::absolute(config.power);
   config.technology_file = std::filesystem::absolute(config.technology_file);
   for (auto& path : config.ploc_files) {
     path = std::filesystem::absolute(path);
+  }
+  for (auto& path : config.gds_files) {
+    path = std::filesystem::absolute(path);
+  }
+  if (!config.gds_layer_map.empty()) {
+    config.gds_layer_map = std::filesystem::absolute(config.gds_layer_map);
   }
 }
 
@@ -119,23 +139,31 @@ struct Session::Impl
   Design design;
   Technology technology;
   std::vector<PowerSource> sources;
+  std::map<std::string, RawMasterGeometry> master_geometries;
   std::optional<PowerGrid> grid;
   std::optional<PreparedIR> prepared_ir;
   RunOutput output;
 
   explicit Impl(Config validated_config, std::vector<InstancePowerWindow> power_windows, Design extracted_design,
-                Technology parsed_tech, std::vector<PowerSource> parsed_sources)
+                Technology parsed_tech, std::vector<PowerSource> parsed_sources,
+                std::map<std::string, RawMasterGeometry> extracted_masters)
       : config(std::move(validated_config)),
         windows(std::move(power_windows)),
         design(std::move(extracted_design)),
         technology(std::move(parsed_tech)),
         sources(std::move(parsed_sources)),
+        master_geometries(std::move(extracted_masters)),
         output(config.output_directory)
   {
     output.prepare();
     output.info("Initialized EMIR session for design '", design.name, "', power_nets=", design.nets.size(),
                 ", power_windows=", windows.size(), ", ploc_sources=", sources.size(),
+                ", io_instances=", design.io_instances.size(), ", io_gds_masters=", master_geometries.size(),
                 ", tech_metals=", technology.metalRuleCount(), ", tech_vias=", technology.viaRuleCount());
+    if (!master_geometries.empty()) {
+      output.info("IO-ring internal loads use a terminal-level load model on validated non-source GDS pin contacts "
+                  "(source electrodes excluded).");
+    }
     if (!technology.hasAnyEmRule()) {
       output.warn("No EM rule was parsed from ", technology.sourcePath().string(), "; EM_Ratio will be reported as N/A.");
     }
@@ -151,9 +179,10 @@ Session::Session(Config config)
   std::vector<PowerSource> sources = readPlocFiles(config.ploc_files, design.micron_dbu);
   validatePowerSources(sources, design);
   validateSupplyGroundNetsAgainstDesign(config.supply_ground_nets, buildPGConnectivityIndex(design));
+  auto master_geometries = extractMasterGeometries(design, technology, config.gds_files, config.gds_layer_map);
 
   _impl = std::make_unique<Impl>(std::move(config), std::move(windows), std::move(design), std::move(technology),
-                                 std::move(sources));
+                                 std::move(sources), std::move(master_geometries));
 }
 
 Session::~Session() = default;
@@ -174,7 +203,7 @@ void Session::run()
 
   if (!s.grid) {
     ScopedTimer grid_timer;
-    s.grid = buildPowerGrid(s.design, s.technology, s.sources, s.config.temperature_c);
+    s.grid = buildPowerGrid(s.design, s.technology, s.sources, s.config.temperature_c, s.master_geometries);
     s.output.info("Built power grid: nets=", s.grid->nets.size(), ", source_contacts=", s.grid->source_contacts.size(),
                   ", elapsed=", grid_timer.elapsedSeconds(), " s");
   }

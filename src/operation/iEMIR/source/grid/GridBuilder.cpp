@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "GridBuilderInternal.hpp"
+#include "IOAssembly.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -107,11 +108,28 @@ void buildWireEdges(const PhysicalNet& phys_net, const Technology& technology, d
       throw std::runtime_error("Invalid wire resistance or width on layer " + seg.layer_name);
     }
 
+    const auto& covered_intervals = scratch.gds_covered_intervals[seg_idx];
     for (std::size_t k = 1; k < node_ids.size(); ++k) {
       const std::size_t n0 = node_ids[k - 1];
       const std::size_t n1 = node_ids[k];
       if (n0 == n1) {
         continue;
+      }
+      if (!covered_intervals.empty()) {
+        const int32_t c0 = sort_by_x ? net_grid.nodes[n0].location.x : net_grid.nodes[n0].location.y;
+        const int32_t c1 = sort_by_x ? net_grid.nodes[n1].location.x : net_grid.nodes[n1].location.y;
+        const int32_t lo = std::min(c0, c1);
+        const int32_t hi = std::max(c0, c1);
+        bool covered_by_gds = false;
+        for (const auto& [g_lo, g_hi] : covered_intervals) {
+          if (lo >= g_lo && hi <= g_hi) {
+            covered_by_gds = true;
+            break;
+          }
+        }
+        if (covered_by_gds) {
+          continue;  // GDS sheet already carries exact resistance across this overlap span.
+        }
       }
       const int32_t length = checkedManhattanLength(net_grid.nodes[n0].location, net_grid.nodes[n1].location, phys_net.name);
       if (length == 0) {
@@ -259,7 +277,7 @@ void verifyConnectivity(const NetGrid& net_grid)
 }  // namespace
 
 PowerGrid buildPowerGrid(const Design& design, const Technology& technology, const std::vector<PowerSource>& sources,
-                         double temperature_c)
+                         double temperature_c, const std::map<std::string, RawMasterGeometry>& master_geometries)
 {
   if (sources.empty()) {
     throw std::runtime_error("Power grid construction requires at least one PLOC source");
@@ -270,6 +288,8 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
   for (const auto& source : sources) {
     sourced_nets.insert(source.net_name);
   }
+
+  const IOAssembly io_assembly = IOAssembly::build(design, technology, temperature_c, master_geometries, sourced_nets);
 
   PowerGrid grid;
   for (const auto& phys_net : design.nets) {
@@ -286,8 +306,28 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
 
     detail::addWireEndpointAndIntersectionNodes(phys_net, wire_index, net_grid, scratch);
     detail::attachViaNodes(phys_net, wire_index, net_grid, scratch);
-    detail::attachConfiguredSources(phys_net, wire_index, sources, net_grid, scratch, grid.source_contacts);
+
+    std::vector<bool> handled_sources(sources.size(), false);
+    IOAssemblyNetContext io_ctx;
+    if (!io_assembly.empty()) {
+      io_assembly.assembleNet(phys_net, design, technology, temperature_c, wire_index, via_index, sources, net_grid,
+                              scratch, grid.source_contacts, handled_sources, io_ctx);
+    }
+
+    std::vector<PowerSource> remaining_sources;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+      if (!handled_sources[i] && sources[i].net_name == phys_net.name) {
+        remaining_sources.push_back(sources[i]);
+      }
+    }
+    if (!remaining_sources.empty()) {
+      detail::attachConfiguredSources(phys_net, wire_index, remaining_sources, net_grid, scratch, grid.source_contacts);
+    }
+
     detail::attachPinNodes(phys_net, wire_index, via_index, net_grid, scratch);
+    if (!io_assembly.empty()) {
+      io_assembly.finalizeNetContacts(phys_net, design, technology, temperature_c, io_ctx, net_grid, scratch);
+    }
     buildWireEdges(phys_net, technology, temperature_c, net_grid, scratch);
     buildViaEdges(phys_net, technology, net_grid, scratch);
     verifyConnectivity(net_grid);
