@@ -638,7 +638,11 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
         reasons = [str(item.get("reason", "")) for item in rejected.get("rejected_actions", [])]
         if (
             rejected.get("ok")
-            or rejected.get("failed_count") != 1
+            # A preflight refusal counts as rejected, never as failed: nothing
+            # was attempted, so failed_count stays at zero.
+            or rejected.get("rejected_count") != 1
+            or rejected.get("failed_count") != 0
+            or rejected.get("topology_mutated")
             or place_db.native_state_dirty
             or place_db.native_mutation_epoch != 0
             or not any(expected_reason in reason for reason in reasons)
