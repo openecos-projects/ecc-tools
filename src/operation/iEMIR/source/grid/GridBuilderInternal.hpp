@@ -67,13 +67,19 @@ struct NetBuildScratch
 {
   std::unordered_map<NodeCoordKey, std::size_t, NodeCoordHash> coord_to_node;
   std::vector<std::vector<std::size_t>> segment_nodes;
+  // Longitudinal intervals [lo, hi] along each wire's major axis covered by same-net GDS metal
+  // (suppresses duplicate parallel DEF sheet resistance over already-extracted GDS regions).
+  std::vector<std::vector<std::pair<int32_t, int32_t>>> gds_covered_intervals;
   std::vector<std::size_t> via_bottom_nodes;
   std::vector<std::size_t> via_top_nodes;
   std::vector<TransverseBridge> transverse_bridges;
   std::unordered_set<std::size_t> source_node_set;
 
   NetBuildScratch(std::size_t wire_count, std::size_t via_count)
-      : segment_nodes(wire_count), via_bottom_nodes(via_count, 0), via_top_nodes(via_count, 0)
+      : segment_nodes(wire_count),
+        gds_covered_intervals(wire_count),
+        via_bottom_nodes(via_count, 0),
+        via_top_nodes(via_count, 0)
   {
   }
 };

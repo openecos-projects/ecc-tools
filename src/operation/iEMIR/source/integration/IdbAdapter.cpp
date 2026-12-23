@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "IdbAdapter.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
@@ -9,6 +10,98 @@
 
 namespace iemir {
 namespace {
+
+Orient mapOrient(idb::IdbOrient orient)
+{
+  switch (orient) {
+    case idb::IdbOrient::kN_R0:
+    case idb::IdbOrient::kNone:
+    case idb::IdbOrient::kMax:
+      return Orient::kN;
+    case idb::IdbOrient::kW_R90:
+      return Orient::kW;
+    case idb::IdbOrient::kS_R180:
+      return Orient::kS;
+    case idb::IdbOrient::kE_R270:
+      return Orient::kE;
+    case idb::IdbOrient::kFN_MY:
+      return Orient::kFN;
+    case idb::IdbOrient::kFE_MY90:
+      return Orient::kFE;
+    case idb::IdbOrient::kFS_MX:
+      return Orient::kFS;
+    case idb::IdbOrient::kFW_MX90:
+      return Orient::kFW;
+  }
+  return Orient::kN;
+}
+
+bool isCornerEndcap(idb::CellMasterType type)
+{
+  return type == idb::CellMasterType::kEndcapTopLeft || type == idb::CellMasterType::kEndcapTopRight
+         || type == idb::CellMasterType::kEndcapBottomLeft || type == idb::CellMasterType::kEndcapBottomRight;
+}
+
+Rect placedInstanceBBox(const PlacedIOInstance& inst)
+{
+  return transformLocalRect(Rect{0, 0, inst.master_width, inst.master_height}, inst);
+}
+
+bool rectsAbutWithPositiveEdge(const Rect& a, const Rect& b)
+{
+  const int64_t x_ov = std::min<int64_t>(a.high_x, b.high_x) - std::max<int64_t>(a.low_x, b.low_x);
+  const int64_t y_ov = std::min<int64_t>(a.high_y, b.high_y) - std::max<int64_t>(a.low_y, b.low_y);
+  const bool x_touch = (a.high_x == b.low_x) || (b.high_x == a.low_x);
+  const bool y_touch = (a.high_y == b.low_y) || (b.high_y == a.low_y);
+  return (x_touch && y_ov > 0) || (y_touch && x_ov > 0) || (x_ov > 0 && y_ov > 0);
+}
+
+void rememberLayer(Design& design, int32_t id, const std::string& name)
+{
+  if (!name.empty()) {
+    design.layer_names.try_emplace(id, name);
+  }
+}
+
+void recordMasterLocalPGPins(Design& design, idb::IdbCellMaster* master)
+{
+  if (master == nullptr || master->get_name().empty()) {
+    return;
+  }
+  auto [it, inserted] = design.io_master_pins.try_emplace(master->get_name());
+  if (!inserted) {
+    return;
+  }
+  auto& pin_rects = it->second;
+  for (idb::IdbTerm* term : master->get_term_list()) {
+    if (term == nullptr || (!term->is_power() && !term->is_ground())) {
+      continue;
+    }
+    for (idb::IdbPort* port : term->get_port_list()) {
+      if (port == nullptr) {
+        continue;
+      }
+      for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
+        if (shape == nullptr || shape->get_layer() == nullptr || !shape->get_layer()->is_routing()) {
+          continue;
+        }
+        idb::IdbLayer* layer = shape->get_layer();
+        rememberLayer(design, layer->get_id(), layer->get_name());
+        for (idb::IdbRect* rect : shape->get_rect_list()) {
+          if (rect == nullptr) {
+            continue;
+          }
+          pin_rects.push_back(LocalPinRect{
+              term->get_name(),
+              layer->get_name(),
+              layer->get_id(),
+              Rect{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()},
+          });
+        }
+      }
+    }
+  }
+}
 
 bool mapConnectType(idb::IdbConnectType connect_type, NetType& out_type)
 {
@@ -21,13 +114,6 @@ bool mapConnectType(idb::IdbConnectType connect_type, NetType& out_type)
     return true;
   }
   return false;
-}
-
-void rememberLayer(Design& design, int32_t id, const std::string& name)
-{
-  if (!name.empty()) {
-    design.layer_names.try_emplace(id, name);
-  }
 }
 
 bool isDeviceLayer(const idb::IdbLayer* layer)
@@ -221,12 +307,49 @@ Design extractDesignFromIdb()
   }
 
   if (auto* layers = idb_layout->get_layers()) {
+    std::vector<idb::IdbLayer*> ordered;
     for (auto* layer : layers->get_layers()) {
-      if (layer != nullptr && layer->is_routing()) {
-        rememberLayer(design, layer->get_id(), layer->get_name());
+      if (layer != nullptr) {
+        ordered.push_back(layer);
+        if (layer->is_routing()) {
+          rememberLayer(design, layer->get_id(), layer->get_name());
+        }
+      }
+    }
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](idb::IdbLayer* a, idb::IdbLayer* b) { return a->get_order() < b->get_order(); });
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      if (!ordered[i]->is_cut() || ordered[i]->get_name().empty()) {
+        continue;
+      }
+      std::string lower;
+      for (std::size_t j = i; j > 0; --j) {
+        if (ordered[j - 1]->is_routing() && !ordered[j - 1]->get_name().empty()) {
+          lower = ordered[j - 1]->get_name();
+          break;
+        }
+      }
+      std::string upper;
+      for (std::size_t j = i + 1; j < ordered.size(); ++j) {
+        if (ordered[j]->is_routing() && !ordered[j]->get_name().empty()) {
+          upper = ordered[j]->get_name();
+          break;
+        }
+      }
+      if (!lower.empty() && !upper.empty()) {
+        design.cut_layer_stack[ordered[i]->get_name()] = CutLayerPair{std::move(lower), std::move(upper)};
       }
     }
   }
+
+  struct CandidateIO
+  {
+    PlacedIOInstance placed;
+    Rect bbox;
+    idb::IdbCellMaster* master = nullptr;
+  };
+  std::vector<CandidateIO> primary_io;
+  std::vector<CandidateIO> corner_candidates;
 
   for (idb::IdbInstance* instance : idb_design->get_instance_list()->get_instance_list()) {
     if (instance == nullptr) {
@@ -234,10 +357,63 @@ Design extractDesignFromIdb()
     }
     design.instance_name_to_id[instance->get_name()] = instance->get_id();
     design.instance_id_to_name[instance->get_id()] = instance->get_name();
-    if (auto* master = instance->get_cell_master(); master != nullptr && !master->get_name().empty()) {
+    auto* master = instance->get_cell_master();
+    if (master != nullptr && !master->get_name().empty()) {
       design.instance_id_to_master[instance->get_id()] = master->get_name();
     }
+    const bool is_placed_physically = instance->is_fixed() || instance->is_placed() || instance->is_cover();
+    if (master == nullptr || !is_placed_physically || instance->get_coordinate() == nullptr || master->get_width() == 0
+        || master->get_height() == 0) {
+      continue;
+    }
+    const bool is_primary = master->is_pad() || master->is_pad_filler() || master->is_ring();
+    const bool is_corner = !is_primary && isCornerEndcap(master->get_type());
+    if (!is_primary && !is_corner) {
+      continue;
+    }
+    PlacedIOInstance placed;
+    placed.instance_id = instance->get_id();
+    placed.instance_name = instance->get_name();
+    placed.master_name = master->get_name();
+    placed.origin = {instance->get_coordinate()->get_x(), instance->get_coordinate()->get_y()};
+    placed.orient = mapOrient(instance->get_orient());
+    placed.master_width = static_cast<int32_t>(master->get_width());
+    placed.master_height = static_cast<int32_t>(master->get_height());
+    placed.master_origin_x = static_cast<int32_t>(master->get_origin_x());
+    placed.master_origin_y = static_cast<int32_t>(master->get_origin_y());
+    const Rect bbox = placedInstanceBBox(placed);
+    CandidateIO cand{std::move(placed), bbox, master};
+    if (is_primary) {
+      primary_io.push_back(std::move(cand));
+    } else {
+      corner_candidates.push_back(std::move(cand));
+    }
   }
+
+  for (auto& cand : primary_io) {
+    recordMasterLocalPGPins(design, cand.master);
+    design.io_instances.push_back(std::move(cand.placed));
+  }
+  for (auto& corner : corner_candidates) {
+    bool abuts_io = false;
+    for (const auto& pad : primary_io) {
+      if (rectsAbutWithPositiveEdge(corner.bbox, pad.bbox)) {
+        abuts_io = true;
+        break;
+      }
+    }
+    if (abuts_io) {
+      recordMasterLocalPGPins(design, corner.master);
+      design.io_instances.push_back(std::move(corner.placed));
+    }
+  }
+  std::sort(design.io_instances.begin(), design.io_instances.end(),
+            [](const PlacedIOInstance& a, const PlacedIOInstance& b) {
+              if (a.instance_name != b.instance_name) {
+                return a.instance_name < b.instance_name;
+              }
+              return a.instance_id < b.instance_id;
+            });
 
   for (idb::IdbSpecialNet* special_net : idb_design->get_special_net_list()->get_net_list()) {
     if (special_net == nullptr) {

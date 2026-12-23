@@ -32,6 +32,8 @@ add_library(iemir_core STATIC
     ${IEMIR_SOURCE}/grid/SpatialIndex.cpp
     ${IEMIR_SOURCE}/grid/Geometry.cpp
     ${IEMIR_SOURCE}/grid/Contacts.cpp
+    ${IEMIR_SOURCE}/grid/MasterNetwork.cpp
+    ${IEMIR_SOURCE}/grid/IOAssembly.cpp
     ${IEMIR_SOURCE}/grid/GridBuilder.cpp
     ${IEMIR_SOURCE}/analysis/IRLinearSolver.cpp
     ${IEMIR_SOURCE}/analysis/SupplyCurrent.cpp
@@ -53,10 +55,11 @@ target_link_libraries(iemir_core
         Eigen3::Eigen
 )
 
-# 3. Session orchestration, IDB extraction, canonical reports, and binary displays.
+# 3. Session orchestration, IDB/GDS extraction, canonical reports, and binary displays.
 add_library(iemir_interface STATIC
     ${IEMIR_INTERFACE}/EMIRSession.cpp
     ${IEMIR_SOURCE}/integration/IdbAdapter.cpp
+    ${IEMIR_SOURCE}/integration/GdsMasterReader.cpp
     ${IEMIR_SOURCE}/report/RunOutput.cpp
     ${IEMIR_SOURCE}/report/TextReports.cpp
     ${IEMIR_SOURCE}/report/Diagnostics.cpp
@@ -74,6 +77,7 @@ target_link_libraries(iemir_interface
     PRIVATE
         iemir_core
         idm
+        gdstk::gdstk
         geometry_data
         OpenMP::OpenMP_CXX
 )
