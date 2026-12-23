@@ -17,6 +17,8 @@
 
 #include "IOCellPlacer.hpp"
 
+#include <fnmatch.h>
+
 #include <algorithm>
 #include <deque>
 #include <limits>
@@ -769,7 +771,10 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
       }
     }
 
-    // Index non-global global_connect entries that bind a small set of macros (e.g. PLL_AVDD -> AVDD).
+    // Index non-global global_connect entries that bind a small set of macros (e.g. dedicated analog macro supply).
+    auto pattern_matches = [](const std::string& pattern, const std::string& value) {
+      return pattern == "*" || fnmatch(pattern.c_str(), value.c_str(), 0) == 0;
+    };
     struct GlobalMacroBinding
     {
       int32_t macro_idx = -1;
@@ -783,6 +788,10 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
       }
       std::vector<GlobalMacroBinding> matched;
       for (int32_t macro_idx : macros) {
+        if (!pattern_matches(gc.get_instance_pattern(), instances[macro_idx].get_name())
+            || !pattern_matches(gc.get_master_pattern(), instances[macro_idx].get_master_name())) {
+          continue;
+        }
         const auto m_it = masters.find(instances[macro_idx].get_master_name());
         if (m_it == masters.end()) {
           continue;
@@ -998,10 +1007,23 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
     for (const auto& member : _definition.power_members) {
       single_pkg_span += masters.at(member.master_name).get_width();
     }
+    auto max_signal_cap = [&](int64_t line_len) -> int64_t {
+      if (line_len <= single_pkg_span) {
+        return 0;
+      }
+      if (single_pkg_span <= 0 || spacing <= 0) {
+        return line_len - single_pkg_span;
+      }
+      int64_t best = 0;
+      for (int64_t pkgs = 1; pkgs * single_pkg_span < line_len; ++pkgs) {
+        best = std::max(best, std::min(pkgs * spacing, line_len - pkgs * single_pkg_span));
+      }
+      return best;
+    };
     std::array<int64_t, 4> avail_signal_cap{};
     std::array<int64_t, 4> used_signal_width{};
     for (size_t s = 0; s < kEdges.size(); ++s) {
-      avail_signal_cap[s] = std::max<int64_t>(0, kEdges[s].length() - 2 * corner - single_pkg_span);
+      avail_signal_cap[s] = max_signal_cap(kEdges[s].length() - 2 * corner);
     }
     const int64_t balanced_budget = (total_signal_width + 3) / 4;
 
@@ -1112,15 +1134,26 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
       };
 
       const int64_t remaining_primary = std::max<int64_t>(0, avail_signal_cap[primary_side] - used_signal_width[primary_side]);
-      if (cluster.total_width <= remaining_primary || avail_signal_cap[primary_side] == 0) {
+      const int64_t remaining_adj = std::max<int64_t>(0, avail_signal_cap[corner_adj_side] - used_signal_width[corner_adj_side]);
+      const bool avoid_mid_cluster_pkg_split = spacing > 0 && cluster.total_width > spacing
+                                               && cluster.total_width <= std::min(remaining_primary, spacing) + std::min(remaining_adj, spacing);
+      if (cluster.total_width <= remaining_primary && !avoid_mid_cluster_pkg_split) {
         for (const auto& [p_idx, link] : cluster.members) {
           plans[primary_side].slots.push_back({p_idx, cluster.id});
           used_signal_width[primary_side] += masters.at(instances[p_idx].get_master_name()).get_width();
         }
         record_center(primary_side, cluster.members);
       } else {
-        // Wrap contiguously around the shared corner so the cluster stays physically adjacent without forcing die growth.
-        const int64_t primary_budget = std::max(remaining_primary, std::max<int64_t>(0, balanced_budget - used_signal_width[primary_side]));
+        // Wrap contiguously around the shared corner so the cluster stays physically adjacent without forcing die growth or mid-cluster power splits.
+        int64_t max_primary = remaining_primary;
+        if (spacing > 0 && cluster.total_width > spacing && cluster.total_width - std::min(remaining_primary, spacing) <= remaining_adj) {
+          max_primary = std::min(remaining_primary, spacing);
+        }
+        const int64_t min_primary = std::max<int64_t>(0, cluster.total_width - remaining_adj);
+        const int64_t target_primary = std::max<int64_t>(0, balanced_budget - used_signal_width[primary_side]);
+        const int64_t primary_budget = min_primary <= max_primary
+                                           ? std::clamp(target_primary, min_primary, max_primary)
+                                           : std::max(remaining_primary, std::max<int64_t>((cluster.total_width + 1) / 2, target_primary));
         const bool wrap_at_head = (corner_adj_side == (primary_side + 3) % 4);
         std::vector<std::pair<int32_t, PadMacroLink>> primary_slice;
         std::vector<std::pair<int32_t, PadMacroLink>> adj_slice;

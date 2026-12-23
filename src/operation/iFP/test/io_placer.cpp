@@ -722,6 +722,72 @@ bool testMacroAffiliatedPadClustering(const std::string& directory)
   FPDM.getDatabase().get_instance_list()[FPDM.getDatabase().get_instance_name_to_idx_map().at("u_pll")].set_bounding_rect(35000, 15000, 55000, 35000);
   passed = check(planAndPlace(), "Corner-wrapped macro cluster must close ring cleanly") && passed;
 
+  // 3b. Power-package-aware cluster capacity: when a cluster exceeds target_group_spacing
+  //     and would need 2 power packages on one side (overflowing line_length), it must wrap
+  //     around the shared corner without expanding the die or splitting a power package inside.
+  {
+    initRing(directory, 220000, 220000, 20000, 10000, {1000, 5000, 10000});
+    auto& db = FPDM.getDatabase();
+    auto& config = FPDM.getConfig();
+    // line_length = 220 - 40 = 180 um, single power package = 20 um (VDD + VSS), spacing = 100 um.
+    // 15-pad cluster = 150 um <= 180 - 20 (160), so naive single-package cap would keep all 15
+    // pads on one side, then insert 2 power packages (150 + 40 = 190 > 180) and overflow the die.
+    config.io_cell_power_spacing_micron = 100.0;
+    config.core_power_net = "VDD";
+    config.core_ground_net = "VSS";
+    addMaster("BIG_ANA", 40000, 40000);
+    db.get_instance_name_to_idx_map()["u_big_ana"] = db.get_instance_list().size();
+    auto& macro = db.get_instance_list().emplace_back();
+    macro.set_name("u_big_ana");
+    macro.set_master_name("BIG_ANA");
+    macro.set_macro(true);
+    macro.set_from_netlist(true);
+    macro.set_placed(true);
+    macro.set_fixed(true);
+    macro.set_coord(25000, 155000);
+    macro.set_bounding_rect(25000, 155000, 65000, 195000);
+    for (int32_t i = 0; i < 15; ++i) {
+      const std::string pad_name = "ana_sig_" + std::to_string(i);
+      const std::string pin_name = "P" + std::to_string(i);
+      addPad(pad_name);
+      InstancePinShape shape;
+      shape.set_pin_name(pin_name);
+      shape.set_layer_name("MET5");
+      shape.set_rect(25000 + i * 2500, 194000, 26000 + i * 2500, 195000);
+      macro.get_pin_shape_list().push_back(shape);
+      auto& net = db.get_net_list().emplace_back();
+      net.set_name("n_ana_" + std::to_string(i));
+      auto& p0 = net.get_net_pin_list().emplace_back();
+      p0.set_instance_name(pad_name);
+      p0.set_pin_name("C");
+      auto& p1 = net.get_net_pin_list().emplace_back();
+      p1.set_instance_name("u_big_ana");
+      p1.set_pin_name(pin_name);
+      net.set_pin_num(2);
+    }
+    for (int32_t i = 0; i < 15; ++i) {
+      addPad("dig_pad_" + std::to_string(i));
+    }
+    IOCellPlacer placer(config);
+    const auto report = placer.checkCapacity();
+    passed = check(report.fits, "Power-package-aware corner wrapping must fit without expanding die") && passed;
+    passed = check(planAndPlace(), "Power-package-aware corner-wrapped cluster must place cleanly") && passed;
+    int32_t top_cnt = 0;
+    int32_t left_cnt = 0;
+    for (int32_t i = 0; i < 15; ++i) {
+      const auto& inst = db.get_instance_list()[db.get_instance_name_to_idx_map().at("ana_sig_" + std::to_string(i))];
+      const int32_t s = pad_side(inst, db.get_die());
+      top_cnt += (s == 2);
+      left_cnt += (s == 3);
+    }
+    passed = check(top_cnt > 0 && left_cnt > 0 && top_cnt + left_cnt == 15,
+                   "Oversized macro cluster must split across TOP and LEFT corner sides")
+             && passed;
+    passed = check(report.sides[2].group_count == 1 && report.sides[3].group_count == 1,
+                   "Wrapped cluster slices must stay within spacing without inserting mid-cluster power packages")
+             && passed;
+  }
+
   // 4. Non-abutting PG filler (e.g. width=2000 whose VDD pin stops at x=1000) is skipped
   //    in favor of continuous fillers (width=1000) that preserve the same GCD.
   initRing(directory, 52000, 52000, 10000, 10000, {1000, 2000, 5000});

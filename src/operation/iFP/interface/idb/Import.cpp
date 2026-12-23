@@ -15,6 +15,8 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 
+#include <fnmatch.h>
+
 #include <algorithm>
 #include <boost/polygon/polygon.hpp>
 #include <fstream>
@@ -193,8 +195,39 @@ void FPInterface::input(std::map<std::string, std::any>& config_map)
       net.set_pin_num(0);
       FPLOG.info(Loc::current(), "Created missing IO supply net '", name, "'.");
     };
+    auto pattern_matches = [](const std::string& pattern, const std::string& value) {
+      return pattern == "*" || fnmatch(pattern.c_str(), value.c_str(), 0) == 0;
+    };
+    const auto& db = FPDM.getDatabase();
+    const auto& masters = db.get_cell_master_map();
+    const std::set<std::string> required_nets(config.pg_required_net_list.begin(), config.pg_required_net_list.end());
+    auto rule_has_target = [&](const PGGlobalConnect& rule) {
+      if ((rule.get_instance_pattern() == "*" && rule.get_master_pattern() == "*") || required_nets.contains(rule.get_net_name())) {
+        return true;
+      }
+      for (const Instance& instance : db.get_instance_list()) {
+        if (instance.is_delete_instance() || !pattern_matches(rule.get_instance_pattern(), instance.get_name())
+            || !pattern_matches(rule.get_master_pattern(), instance.get_master_name())) {
+          continue;
+        }
+        if (const auto it = masters.find(instance.get_master_name()); it != masters.end()) {
+          if (it->second.get_pg_pin_types().contains(rule.get_pin_name())) {
+            return true;
+          }
+        } else {
+          for (const auto& shape : instance.get_pin_shape_list()) {
+            if (shape.get_pin_name() == rule.get_pin_name()) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
     for (const PGGlobalConnect& rule : config.pg_connect_list) {
-      ensure_supply(rule.get_net_name(), rule.get_net_type() == PGNetType::kPower ? idb::IdbConnectType::kPower : idb::IdbConnectType::kGround);
+      if (rule_has_target(rule)) {
+        ensure_supply(rule.get_net_name(), rule.get_net_type() == PGNetType::kPower ? idb::IdbConnectType::kPower : idb::IdbConnectType::kGround);
+      }
     }
     ensure_supply(config.core_power_net, idb::IdbConnectType::kPower);
     ensure_supply(config.core_ground_net, idb::IdbConnectType::kGround);

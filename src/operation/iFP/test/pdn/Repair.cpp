@@ -1021,6 +1021,45 @@ bool testDedicatedConnectivityValidation(const std::string& directory)
   return passed;
 }
 
+bool testPruneUnmatchedScopedPGNets(const std::string& directory)
+{
+  initRepairReviewFixture(directory);
+  auto& cfg = FPDM.getConfig();
+  PGGlobalConnect vddio;
+  vddio.set_net_name("VDDIO");
+  vddio.set_pin_name("VDDIO");
+  vddio.set_net_type(PGNetType::kPower);
+  cfg.pg_connect_list.push_back(vddio);
+
+  PGGlobalConnect ghost_pwr;
+  ghost_pwr.set_net_name("GHOST_AVDD");
+  ghost_pwr.set_pin_name("AVDD");
+  ghost_pwr.set_net_type(PGNetType::kPower);
+  ghost_pwr.set_master_pattern("NON_EXISTENT_MACRO");
+  cfg.pg_connect_list.push_back(ghost_pwr);
+
+  PGGlobalConnect ghost_gnd;
+  ghost_gnd.set_net_name("GHOST_AVSS");
+  ghost_gnd.set_pin_name("AVSS");
+  ghost_gnd.set_net_type(PGNetType::kGround);
+  ghost_gnd.set_instance_pattern("u_missing_*");
+  cfg.pg_connect_list.push_back(ghost_gnd);
+
+  addLine("VDD", "MET4", PGSegmentType::kStripe, 6000, 0, 6000, 40000, 1000);
+  addLine("VSS", "MET4", PGSegmentType::kStripe, 14000, 0, 14000, 40000, 1000);
+  addLine("VDD", "MET5", PGSegmentType::kStripe, 0, 20000, 400000, 20000, 1000);
+  addLine("VSS", "MET5", PGSegmentType::kStripe, 0, 28000, 400000, 28000, 1000);
+  FPPG.generate();
+
+  const auto& net_map = FPDM.getDatabase().get_pg_net_name_to_idx_map();
+  bool passed = check(!net_map.contains("GHOST_AVDD") && !net_map.contains("GHOST_AVSS"),
+                      "Unmatched scoped global_connect rules must be pruned from pg_net_list");
+  passed = check(net_map.contains("VDD") && net_map.contains("VSS") && net_map.contains("VDDIO"),
+                 "Core and global-wildcard PG nets must remain present after pruning unmatched scoped nets")
+           && passed;
+  return passed;
+}
+
 }  // namespace
 
 bool testPDNRepair(const std::string& directory)
@@ -1040,6 +1079,7 @@ bool testPDNRepair(const std::string& directory)
   passed = testTechnologyEdgeStripe(directory) && passed;
   passed = testUncoveredEdgeStripe(directory, 8800, true) && passed;
   passed = testDedicatedConnectivityValidation(directory) && passed;
+  passed = testPruneUnmatchedScopedPGNets(directory) && passed;
   return passed;
 }
 

@@ -287,6 +287,34 @@ void PDNGenerator::buildPGNet(PGModel& pg_model)
       FPLOG.error(Loc::current(), "required_nets refers to undeclared PG net '", net_name, "'.");
     }
   }
+
+  // Drop unmatched scoped-only PG nets so shared configs do not emit empty ghost SPECIALNETS.
+  std::set<std::string> keep_nets;
+  if (!pg_model.get_default_power_net_name().empty()) {
+    keep_nets.insert(pg_model.get_default_power_net_name());
+  }
+  if (!pg_model.get_default_ground_net_name().empty()) {
+    keep_nets.insert(pg_model.get_default_ground_net_name());
+  }
+  keep_nets.insert(config.pg_required_net_list.begin(), config.pg_required_net_list.end());
+  if (config.pg_io_core_connect.enabled) {
+    keep_nets.insert(config.pg_io_core_connect.nets.begin(), config.pg_io_core_connect.nets.end());
+  }
+  for (const Net& net : database.get_net_list()) {
+    keep_nets.insert(net.get_name());
+  }
+  auto& pg_net_list = database.get_pg_net_list();
+  const size_t before_count = pg_net_list.size();
+  std::erase_if(pg_net_list, [&](const PGNet& pg_net) {
+    return !keep_nets.contains(pg_net.get_name()) && pg_net.get_instance_pins().empty() && pg_net.get_io_pin_name_to_direction_map().empty()
+           && pg_net.get_instance_pin_name_list().empty() && !FPI.hasExistingPGRouting(pg_net.get_name());
+  });
+  if (pg_net_list.size() != before_count) {
+    database.get_pg_net_name_to_idx_map().clear();
+    for (size_t idx = 0; idx < pg_net_list.size(); ++idx) {
+      database.get_pg_net_name_to_idx_map()[pg_net_list[idx].get_name()] = static_cast<int32_t>(idx);
+    }
+  }
   FPLOG.info(Loc::current(), "Resolved ", bindings.size(), " instance PG terminals on ", database.get_pg_net_list().size(), " nets.");
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
