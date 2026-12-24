@@ -508,6 +508,51 @@ TEST_F(LibraryOwnerGeometryTest, FailedTermIndexPublicationPreservesExistingInde
   EXPECT_EQ(terms.findMasterTerm(other, "Y"), output);
 }
 
+void captureLibraryEntityAndFail(std::optional<LibraryEntity>& pending, LibraryRegistry::registry_type&, LibraryEntity entity)
+{
+  pending = entity;
+  failLibraryWrite();
+}
+
+TEST_F(LibraryOwnerGeometryTest, FailedEntityCreationPreservesIndexedMasterTermsAndLiveCountBeforeRetry)
+{
+  auto& registry = library.libraryRegistry().registry();
+  auto& terms = library.masterTermStorage();
+  const auto port = library.masterPortStorage().createMasterPort(term);
+  const auto live = registry.storage<LibraryEntity>().free_list();
+  ASSERT_TRUE(registry.all_of<LibraryMasterTermNameIndex>(master.entity()));
+  std::optional<LibraryEntity> pending;
+  {
+    entt::scoped_connection failure{registry.on_construct<LibraryEntity>().connect<&captureLibraryEntityAndFail>(pending)};
+    EXPECT_THROW((void) terms.createMasterTerm(master, {.name = "Y"}), std::runtime_error);
+  }
+
+  ASSERT_TRUE(pending);
+  EXPECT_EQ(registry.storage<LibraryEntity>().free_list(), live);
+  EXPECT_EQ(terms.masterTermCount(), 1u);
+  EXPECT_EQ(terms.masterTerms(master), (std::vector<LibraryMasterTermId>{term}));
+  EXPECT_EQ(terms.owner(term), master);
+  EXPECT_EQ(terms.masterTerm(term).ports, (std::vector<LibraryMasterPortId>{port}));
+  const auto original = findLibraryMasterTermName(registry, master, "A");
+  ASSERT_TRUE(original);
+  EXPECT_EQ(original->term, term);
+  EXPECT_EQ(original->ordinal, 0u);
+  EXPECT_FALSE(findLibraryMasterTermName(registry, master, "Y"));
+
+  if (registry.valid(*pending)) {
+    ASSERT_TRUE(registry.orphan(*pending));
+    registry.destroy(*pending);
+  }
+  const auto retry = terms.createMasterTerm(master, {.name = "Y"});
+  EXPECT_EQ(registry.storage<LibraryEntity>().free_list(), live + 1);
+  EXPECT_EQ(terms.masterTermCount(), 2u);
+  EXPECT_EQ(terms.masterTerms(master), (std::vector<LibraryMasterTermId>{term, retry}));
+  EXPECT_EQ(terms.findMasterTerm(master, "A"), term);
+  EXPECT_EQ(terms.findMasterTerm(master, "Y"), retry);
+  EXPECT_EQ(terms.owner(retry), master);
+  EXPECT_NO_THROW(library.validateRestoredGeometry());
+}
+
 void publishPendingTermAndFail(SymbolTable& symbols, LibraryRegistry::registry_type& registry, LibraryEntity entity)
 {
   const auto& pending = registry.get<LibraryMasterTerm>(entity);
@@ -649,6 +694,45 @@ TEST_F(LibraryOwnerGeometryTest, FailedRebuildRollsBackPublishedIndexesAndLeaves
     ASSERT_EQ(pins.size(), 1u);
     EXPECT_EQ(terms.findMasterTerm(owner, "A"), pins.front());
     EXPECT_EQ(terms.masterTerm(pins.front()).master, owner);
+  }
+}
+
+TEST_F(LibraryOwnerGeometryTest, FailedTermUpdatesRestoreValuesAndOriginalIndexPresenceBeforeRetry)
+{
+  auto& registry = library.libraryRegistry().registry();
+  auto& masters = library.cellMasterStorage();
+  auto& terms = library.masterTermStorage();
+  for (const bool indexed : {true, false}) {
+    SCOPED_TRACE(indexed);
+    for (const auto* name : {"A", "RENAMED_OUTPUT_PIN"}) {
+      SCOPED_TRACE(name);
+      const auto owner = masters.createCellMaster({.name = "TARGET"});
+      const auto pin = terms.createMasterTerm(owner, {.name = "A"});
+      const auto port = library.masterPortStorage().createMasterPort(pin);
+      if (!indexed) {
+        registry.remove<LibraryMasterTermNameIndex>(owner.entity());
+      }
+      {
+        entt::scoped_connection failure{registry.on_update<LibraryMasterTerm>().connect<&failLibraryWrite>()};
+        EXPECT_THROW(terms.updateMasterTerm(pin, {.name = name, .direction = LibraryMasterTermDirection::kOutput,
+                                                  .use = LibraryMasterTermUse::kClock}), std::runtime_error);
+      }
+      const auto& stored = terms.masterTerm(pin);
+      EXPECT_EQ(stored.name, "A");
+      EXPECT_EQ(stored.direction, LibraryMasterTermDirection::kNone);
+      EXPECT_EQ(stored.use, LibraryMasterTermUse::kNone);
+      EXPECT_EQ(stored.master, owner);
+      EXPECT_EQ(stored.ports, (std::vector<LibraryMasterPortId>{port}));
+      EXPECT_EQ(registry.all_of<LibraryMasterTermNameIndex>(owner.entity()), indexed);
+      EXPECT_EQ(terms.findMasterTerm(owner, "A"), indexed ? pin : LibraryMasterTermId{});
+      EXPECT_FALSE(terms.findMasterTerm(owner, "RENAMED_OUTPUT_PIN"));
+      terms.updateMasterTerm(pin, {.name = "RENAMED_OUTPUT_PIN", .direction = LibraryMasterTermDirection::kOutput});
+      EXPECT_EQ(terms.findMasterTerm(owner, "RENAMED_OUTPUT_PIN"), pin);
+      EXPECT_FALSE(terms.findMasterTerm(owner, "A"));
+      EXPECT_EQ(terms.masterTerm(pin).direction, LibraryMasterTermDirection::kOutput);
+      EXPECT_EQ(terms.masterTerm(pin).ports, (std::vector<LibraryMasterPortId>{port}));
+      ASSERT_TRUE(masters.destroyCellMaster(owner));
+    }
   }
 }
 
