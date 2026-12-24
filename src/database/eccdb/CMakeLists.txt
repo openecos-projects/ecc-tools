@@ -95,7 +95,6 @@ if("${SKBUILD}" STREQUAL "2")
   set(_eccdb_default_install_sdk OFF)
 endif()
 option(ECCDB_BUILD_TESTS "Build ECCDB tests" ${_eccdb_default_build_tests})
-option(ECCDB_BUILD_BENCHMARKS "Build ECCDB performance benchmarks" OFF)
 option(ECCDB_INSTALL_SDK "Install the native EccDB SDK and CMake package" ${_eccdb_default_install_sdk})
 unset(_eccdb_default_build_tests)
 unset(_eccdb_default_install_sdk)
@@ -214,10 +213,6 @@ if(ECCDB_BUILD_TESTS)
     add_subdirectory(tests/io/gds)
   endif()
   add_subdirectory(tests/differential)
-endif()
-
-if(ECCDB_BUILD_BENCHMARKS)
-  add_subdirectory(benchmarks)
 endif()
 
 set(_eccdb_database_targets
