@@ -276,6 +276,22 @@ TEST_F(ConstraintServiceTest, FailedConstraintConstructionReleasesEntitiesWithou
   EXPECT_EQ(constraints.blockageCount(), 0u);
 }
 
+TEST_F(ConstraintServiceTest, PartialPlacementRequiresFinitePercentageWithinClosedInterval)
+{
+  auto& constraints = design.constraintStorage();
+  DesignBlockage value{.flags = DesignBlockageFlag::kHasPartial, .geometry = {.rects = {{0, 0, 4, 4}}}};
+  const auto blockage = service->createBlockage(value);
+  EXPECT_EQ(constraints.blockage(blockage).partial, 0.0);
+  value.partial = 100.0;
+  service->updateBlockage(blockage, value);
+  for (const double partial : {-0.1, 100.1, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+    SCOPED_TRACE(partial);
+    value.partial = partial;
+    EXPECT_THROW(service->updateBlockage(blockage, value), std::invalid_argument);
+    EXPECT_EQ(constraints.blockage(blockage).partial, 100.0);
+  }
+}
+
 TEST_F(ConstraintServiceTest, RoutingBlockageOptionsRequireMatchingFlagsAndCompatibleLayers)
 {
   using namespace DesignBlockageFlag;
