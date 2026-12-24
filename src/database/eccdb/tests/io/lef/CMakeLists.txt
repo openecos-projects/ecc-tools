@@ -1,5 +1,13 @@
 find_package(GTest REQUIRED)
 include(GoogleTest)
-add_executable(eccdb_wp06b1_lef_test AbstractLefExporterTest.cpp LefCombinedImporterTest.cpp)
-target_link_libraries(eccdb_wp06b1_lef_test PRIVATE eccdb_binary_export eccdb_lef_import eccdb_lef_export eccdb_session GTest::gtest_main)
+add_executable(eccdb_wp06b1_lef_test AbstractLefExporterTest.cpp LefCombinedImporterTest.cpp LefTechnologyTest.cpp)
+target_include_directories(eccdb_wp06b1_lef_test PRIVATE ../../differential)
+target_link_libraries(eccdb_wp06b1_lef_test PRIVATE eccdb_test_fixtures eccdb_binary_export eccdb_lef_import eccdb_lef_export eccdb_session GTest::gtest_main)
 gtest_discover_tests(eccdb_wp06b1_lef_test)
+
+add_executable(eccdb_lef_import_callback_test
+  LefImportCallbackTest.cpp
+  $<TARGET_OBJECTS:eccdb_lef_import_objects>
+)
+target_link_libraries(eccdb_lef_import_callback_test PRIVATE eccdb_lef_import lef GTest::gtest_main)
+gtest_discover_tests(eccdb_lef_import_callback_test)

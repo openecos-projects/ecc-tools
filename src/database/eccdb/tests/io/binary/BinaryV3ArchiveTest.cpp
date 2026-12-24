@@ -7,16 +7,21 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "And2Fixture.h"
+#include "GcdFixture.h"
 #include "RoutedDefFixture.h"
 #include "binary/BinaryDatabaseExporter.h"
 #include "binary/BinaryDatabaseImporter.h"
 #include "binary/v3/BinaryV3Archive.h"
+#include "binary/v3/ContainerDetail.h"
 #include "binary/v3/Projection.h"
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
@@ -28,6 +33,7 @@
 #include "session/ClockTreePack.h"
 #include "session/OpaqueDomainPack.h"
 #include "session/SignoffDrcPack.h"
+#include "tech/TechRuleRelations.h"
 
 namespace eccdb::binary_v3 {
 namespace {
@@ -39,6 +45,14 @@ void importLefDef(ChipSession& session, std::span<const std::filesystem::path> l
   LefTechImporter(session.technology()).import(lefs);
   LefLibraryImporter(session.technology(), session.library()).import(lefs);
   DefDesignImporter(session.design()).import(def);
+}
+
+std::string exportLef(const ChipSession& session)
+{
+  std::ostringstream output;
+  LefTechExporter::write(output, session.technology());
+  LefLibraryExporter::write(output, session.technology(), session.library());
+  return std::move(output).str();
 }
 
 struct Fixture
@@ -323,14 +337,8 @@ TEST(BinaryV3ArchiveTest, LosslessBundleWithEveryCodec)
     auto restored = BinaryV3Archive::load(path);
     EXPECT_EQ(restored->design().globalStorage().defVersion(), "5.8");
     EXPECT_EQ(DefDesignExporter(restored->design()).exportText(), expected_def);
-    const auto lef = [](const ChipSession& session) {
-      std::ostringstream output;
-      LefTechExporter::write(output, session.technology());
-      LefLibraryExporter::write(output, session.technology(), session.library());
-      return std::move(output).str();
-    };
-    EXPECT_NE(lef(source).find("CORNERSPACING CONVEXCORNER"), std::string::npos);
-    EXPECT_EQ(lef(*restored), lef(source));
+    EXPECT_NE(exportLef(source).find("CORNERSPACING CONVEXCORNER"), std::string::npos);
+    EXPECT_EQ(exportLef(*restored), exportLef(source));
     const auto instance = restored->design().netlistStorage().findInstance("x");
     const auto input = restored->design().netlistStorage().findInstanceTerm(instance, "A");
     EXPECT_EQ(restored->design().designRegistry().registry().get<DesignInstanceTerm>(input.entity()).flags, 3);
@@ -355,6 +363,243 @@ TEST(BinaryV3ArchiveTest, LosslessBundleWithEveryCodec)
     EXPECT_EQ(restored->findPack<TimingPack>()->payload, source.findPack<TimingPack>()->payload);
     EXPECT_EQ(restored->findPack<PowerPack>()->payload, source.findPack<PowerPack>()->payload);
   }
+}
+
+TEST(BinaryV3ArchiveTest, ValidatesWireOrderIdentitySlicesAndColdRangesDuringFullRestore)
+{
+  Fixture fixture;
+  const auto path = fixture.save();
+  const auto original = test::read(path);
+  BinaryV3Reader reader(path);
+  const auto routing = reader.read(kDesignCompactRouting);
+  const detail::ChunkView view{routing.bytes};
+  const auto header = view.at<CompactRoutingHeader>();
+  const auto wires = view.table<WirePod>(header.wires);
+  ASSERT_GE(wires.size(), 2u);
+  ASSERT_EQ(routing.entry.codec, static_cast<uint8_t>(BinaryCodec::kNone));
+  const auto reject = [&](const CompactRoutingHeader& changed, const WirePod& wire, std::string_view message) {
+    auto bytes = original;
+    const auto offset = routing.entry.file_offset;
+    ASSERT_LE(offset + sizeof(changed), bytes.size());
+    ASSERT_LE(offset + header.wires.offset + sizeof(wire), bytes.size());
+    std::memcpy(bytes.data() + offset, &changed, sizeof(changed));
+    std::memcpy(bytes.data() + offset + header.wires.offset, &wire, sizeof(wire));
+    BinaryV3Reader damaged(fixture.files.write("damaged-routing.edb", bytes));
+    EXPECT_EQ(kinds(damaged.load(BinaryLoadMask::kNetlistOnly)), (std::vector<uint32_t>{1, 6, 8, 9}));
+    try {
+      static_cast<void>(BinaryV3Archive::load(damaged));
+      FAIL() << "Accepted damaged routing";
+    } catch (const std::runtime_error& error) {
+      EXPECT_EQ(error.what(), message);
+    }
+  };
+  constexpr auto order_error = "invalid Binary v3 wire restore index";
+  constexpr auto identity_error = "invalid Binary v3 wire identity, status or relation";
+  constexpr auto range_error = "invalid Binary v3 wire cold data range";
+  constexpr auto slice_error = "invalid Binary v3 wire table slice";
+  auto row = wires.front();
+  row.restore_index = header.wires.count;
+  reject(header, row, order_error);
+  row.restore_index = wires[1].restore_index;
+  reject(header, row, order_error);
+  row = wires.front();
+  row.id = entt::entt_traits<DesignEntity>::entity_mask;
+  reject(header, row, identity_error);
+  row.id = UINT64_MAX;
+  reject(header, row, identity_error);
+  row.id = wires[1].id;
+  reject(header, row, identity_error);
+  row = wires.front();
+  row.net_index = kNoIndex;
+  reject(header, row, identity_error);
+  row = wires.front();
+  row.status = static_cast<uint32_t>(DesignWireStatus::kNoShield) + 1u;
+  reject(header, row, identity_error);
+  row = wires.front();
+  row.cold = {header.archive.size + 1, 1};
+  reject(header, row, range_error);
+  row.cold = {header.archive.size, 1};
+  reject(header, row, range_error);
+
+  struct WireSlice
+  {
+    PodTable CompactRoutingHeader::*table;
+    uint32_t WirePod::*first;
+    uint32_t WirePod::*count;
+  };
+  constexpr WireSlice slices[]{
+      {&CompactRoutingHeader::order, &WirePod::order_first, &WirePod::order_count},
+      {&CompactRoutingHeader::segments, &WirePod::segment_first, &WirePod::segment_count},
+      {&CompactRoutingHeader::vias, &WirePod::via_first, &WirePod::via_count},
+      {&CompactRoutingHeader::patches, &WirePod::patch_first, &WirePod::patch_count},
+      {&CompactRoutingHeader::points, &WirePod::point_first, &WirePod::point_count},
+  };
+  for (const auto& slice : slices) {
+    const auto& table = header.*slice.table;
+    SCOPED_TRACE(table.offset);
+    row = wires.front();
+    row.*slice.first = table.count + 1;
+    reject(header, row, slice_error);
+    row.*slice.first = table.count;
+    row.*slice.count = 1;
+    reject(header, row, slice_error);
+    auto changed = header;
+    auto& invalid = changed.*slice.table;
+    ++invalid.offset;
+    reject(changed, wires.front(), slice_error);
+    invalid.offset = UINT64_MAX - 7;
+    invalid.count = std::max(3u, table.count);
+    reject(changed, wires.front(), slice_error);
+  }
+  const auto restored = BinaryV3Archive::load(reader);
+  EXPECT_EQ(DefDesignExporter(restored->design()).exportText(), DefDesignExporter(fixture.session.design()).exportText());
+}
+
+TEST(BinaryV3ArchiveTest, ReadsCompatibleRecordPrefixesAndRejectsInvalidTableBounds)
+{
+  const std::array<uint32_t, 4> data{10, 0, 20, 0};
+  const detail::ChunkView view{detail::bytes(data)};
+  EXPECT_EQ(view.table<uint32_t>({0, 2, 8}), (std::vector<uint32_t>{10, 20}));
+  EXPECT_TRUE(view.table<uint32_t>({sizeof(data), 0, 4}).empty());
+  EXPECT_THROW(static_cast<void>(view.table<uint32_t>({0, 1, 2})), std::runtime_error);
+  EXPECT_THROW(static_cast<void>(view.table<uint32_t>({0, 1, 5})), std::runtime_error);
+  EXPECT_THROW(static_cast<void>(view.slice({1, 4})), std::runtime_error);
+  EXPECT_THROW(static_cast<void>(view.slice({sizeof(data) + 8, 0})), std::runtime_error);
+  EXPECT_THROW(static_cast<void>(view.slice({sizeof(data), 1})), std::runtime_error);
+  if constexpr (sizeof(std::size_t) > sizeof(uint32_t)) {
+    EXPECT_THROW(detail::count32(std::size_t{UINT32_MAX} + 1), std::length_error);
+  }
+}
+
+TEST(BinaryV3ArchiveTest, RejectsInvalidDesignSymbolCountsAndArenaRanges)
+{
+  Fixture fixture;
+  const auto symbols = BinaryV3Reader(fixture.save()).read(kSymbolTable);
+  const detail::ChunkView view{symbols.bytes};
+  const auto header = view.at<SymbolTableHeader>();
+  const auto ranges = view.table<SymbolRange>(header.ranges);
+  ASSERT_GT(header.design_symbol_count, 0u);
+  ASSERT_LE(header.design_symbol_count, ranges.size());
+  SymbolTable destination;
+  for (const auto count : {0u, header.ranges.count + 1}) {
+    auto invalid = symbols;
+    auto changed = header;
+    changed.design_symbol_count = count;
+    std::memcpy(invalid.bytes.data(), &changed, sizeof(changed));
+    EXPECT_THROW(detail::decodeDesignSymbols(invalid, destination), std::runtime_error);
+  }
+  const auto last = header.ranges.offset + uint64_t{header.design_symbol_count - 1} * header.ranges.stride;
+  for (const auto offset : {header.arena.size + 1, header.arena.size}) {
+    auto invalid = symbols;
+    const SymbolRange range{.offset = offset, .length = 1};
+    std::memcpy(invalid.bytes.data() + last, &range, sizeof(range));
+    EXPECT_THROW(detail::decodeDesignSymbols(invalid, destination), std::runtime_error);
+  }
+  detail::decodeDesignSymbols(symbols, destination);
+  EXPECT_EQ(destination.exportBulk().ranges.size(), header.design_symbol_count);
+}
+
+void expectArchiveFailure(const std::filesystem::path& path, std::string_view message, const BinaryDependencies& dependencies = {})
+{
+  try {
+    static_cast<void>(BinaryV3Archive::load(path, dependencies));
+    FAIL() << "Accepted invalid archive: " << message;
+  } catch (const std::runtime_error& error) {
+    EXPECT_EQ(error.what(), message);
+  }
+}
+
+TEST(BinaryV3ArchiveTest, RejectsInvalidProjectedDefVersionSymbolsOutsideTheNativePrefix)
+{
+  test::TemporaryDirectory files;
+  ChipSession session;
+  session.design().globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  session.design().globalStorage().setDefVersion("5.8");
+  const auto path = files.path("version.edb");
+  BinaryV3Archive::save(path, session, BinaryDomainKind::kBundle, {BinaryCodec::kNone});
+  BinaryV3Reader reader(path);
+  const auto global = reader.read(kDesignGlobalPod);
+  const auto symbols = reader.read(kSymbolTable);
+  const auto version = detail::ChunkView(global.bytes).at<DesignGlobalPod>().version_sym;
+  const auto header = detail::ChunkView(symbols.bytes).at<SymbolTableHeader>();
+  ASSERT_GE(version, header.design_symbol_count);
+  ASSERT_LT(version, header.ranges.count);
+  const auto original = test::read(path);
+  const auto reject = [&](uint64_t offset, const auto& record, std::string_view message) {
+    auto bytes = original;
+    ASSERT_LE(offset + sizeof(record), bytes.size());
+    std::memcpy(bytes.data() + offset, &record, sizeof(record));
+    expectArchiveFailure(files.write("bad-version.edb", bytes), message);
+  };
+  reject(global.entry.file_offset + offsetof(DesignGlobalPod, version_sym), header.ranges.count, "invalid DEF version symbol");
+  const auto location = symbols.entry.file_offset + header.ranges.offset + uint64_t{version} * header.ranges.stride;
+  for (const auto offset : {header.arena.size + 1, header.arena.size}) {
+    reject(location, SymbolRange{.offset = offset, .length = 1}, "invalid DEF version symbol range");
+  }
+  const auto restored = BinaryV3Archive::load(reader);
+  EXPECT_EQ(restored->design().globalStorage().defVersion(), "5.8");
+}
+
+TEST(BinaryV3ArchiveTest, RejectsIncompatibleEntityWidthsAndSnapshotRevisions)
+{
+  test::TemporaryDirectory files;
+  const ChipSession session;
+  const auto path = files.path("empty.edb");
+  auto header = BinaryV3Archive::save(path, session, BinaryDomainKind::kBundle, {BinaryCodec::kNone});
+  BinaryV3Reader reader(path);
+  const auto original = test::read(path);
+  auto bytes = original;
+  header.flags ^= kEntity64;
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  expectArchiveFailure(files.write("wrong-width.edb", bytes), "Binary v3 design entity mode does not match this build");
+  const auto reject = [&](BinaryV3ChunkType type, std::string_view message) {
+    const auto* entry = reader.find(type);
+    ASSERT_NE(entry, nullptr);
+    const auto index = entry - reader.entries().data();
+    const auto offset = header.toc_offset + index * sizeof(*entry);
+    auto changed = *entry;
+    ++changed.schema_minor;
+    bytes = original;
+    ASSERT_LE(offset + sizeof(changed), bytes.size());
+    std::memcpy(bytes.data() + offset, &changed, sizeof(changed));
+    expectArchiveFailure(files.write("wrong-revision.edb", bytes), message);
+  };
+  reject(kTechRulesOpaque, "unsupported Binary v3 Tech rules chunk revision");
+  reject(kLibMastersPod, "unsupported Binary v3 Library masters chunk revision");
+  reject(kDesignGeometryPod, "unsupported Binary v3 geometry chunk revision");
+  reject(kDesignInstancesPod, "unsupported Binary v3 instances chunk revision");
+  reject(kDesignNetlistCsrPod, "unsupported Binary v3 netlist chunk revision");
+  reject(kDesignFloorplanPod, "unsupported Binary v3 floorplan chunk revision");
+  const auto restored = BinaryV3Archive::load(reader);
+  EXPECT_FALSE(restored->design().globalStorage().hasInfo());
+}
+
+TEST(BinaryV3ArchiveTest, TimingRequiresNetlistChunksButSkipsTheHierarchyRoot)
+{
+  test::TemporaryDirectory files;
+  ChipSession session;
+  const auto top = session.hierarchy().addModule({.name = "top"});
+  session.hierarchy().setTop(top);
+  const auto path = files.path("hierarchy.edb");
+  BinaryV3Archive::save(path, session, BinaryDomainKind::kBundle, {BinaryCodec::kNone});
+  BinaryV3Reader reader(path);
+  const auto global = reader.load(BinaryLoadMask::kGlobalOnly);
+  EXPECT_THROW(BinaryV3Archive::withTimingContext(reader, global, [](DatabaseContext&) { ADD_FAILURE(); }), std::runtime_error);
+
+  const auto hierarchy = reader.read(kDesignHierOpaque);
+  const uint64_t invalid_top = std::numeric_limits<uint64_t>::max();
+  ASSERT_GE(hierarchy.bytes.size(), sizeof(invalid_top));
+  auto bytes = test::read(path);
+  const auto end = hierarchy.entry.file_offset + hierarchy.bytes.size();
+  ASSERT_LE(end, bytes.size());
+  std::memcpy(bytes.data() + end - sizeof(invalid_top), &invalid_top, sizeof(invalid_top));
+  const auto damaged = files.write("invalid-top.edb", bytes);
+  expectArchiveFailure(damaged, "invalid Binary v3 hierarchy root");
+  BinaryV3Reader timing(damaged);
+  const auto netlist = timing.load(BinaryLoadMask::kNetlistOnly);
+  bool ran = false;
+  BinaryV3Archive::withTimingContext(timing, netlist, [&](DatabaseContext&) { ran = true; });
+  EXPECT_TRUE(ran);
 }
 
 TEST(BinaryV3ArchiveTest, PreservesNetWireOrderAfterDeletingAndReinserting)
@@ -456,6 +701,180 @@ TEST(BinaryV3ArchiveTest, TimingRestoresEntityAndTerminalOrderWithoutRouting)
   EXPECT_EQ(kinds(view), (std::vector<uint32_t>{1, 6, 8, 9}));
 }
 
+TEST(BinaryV3ArchiveTest, RebuildsExplicitAndWildcardSupplyBindingsAfterReusingNames)
+{
+  test::TemporaryDirectory files;
+  ChipSession session;
+  auto& library = session.library();
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "CELL"});
+  ASSERT_TRUE(library.masterTermStorage().createMasterTerm(master, {.name = "A"}));
+  const auto supply = library.masterTermStorage().createMasterTerm(master, {.name = "VPWR", .use = LibraryMasterTermUse::kPower});
+  auto& source = session.design().netlistStorage();
+  const auto retired = source.createInstance({.name = "cell", .master = master});
+  const auto retired_pin = source.findInstanceTerm(retired, supply);
+  const auto retained = source.createInstance({.name = "neighbor", .master = master});
+  const auto previous = source.createNet({.name = "VDD"});
+  ASSERT_TRUE(source.destroyInstance(retired));
+  ASSERT_TRUE(source.destroyNet(previous));
+  const auto regular = source.createNet({.name = "VDD"});
+  const auto cell = source.createInstance({.name = "cell", .master = master});
+  const auto explicit_pin = source.findInstanceTerm(cell, supply);
+  const auto implicit_pin = source.findInstanceTerm(retained, supply);
+  ASSERT_TRUE(explicit_pin);
+  ASSERT_TRUE(implicit_pin);
+  const auto rail = source.createSpecialNet({.name = "VDD"});
+  const auto switched = source.createSpecialNet({.name = "VDD_SW"});
+  source.addSpecialNetWildcard(rail, "VPWR");
+  source.addSpecialNetWildcard(switched, "VPWR");
+  source.connect(explicit_pin, regular);
+  source.connect(explicit_pin, rail);
+  ASSERT_EQ(source.resolvedInstanceTerms(rail), std::vector{explicit_pin});
+  ASSERT_EQ(source.resolvedInstanceTerms(switched), std::vector{implicit_pin});
+
+  const auto check = [&](const DesignStore& design) {
+    const auto& restored = design.netlistStorage();
+    EXPECT_FALSE(restored.contains(retired));
+    EXPECT_FALSE(restored.contains(retired_pin));
+    EXPECT_FALSE(restored.contains(previous));
+    ASSERT_EQ(restored.findInstance("cell"), cell);
+    ASSERT_EQ(restored.findInstanceTerm(cell, "VPWR"), explicit_pin);
+    EXPECT_EQ(restored.instanceTerm(explicit_pin).term_ordinal, 1u);
+    EXPECT_EQ(restored.instanceTerm(explicit_pin).net, regular);
+    EXPECT_EQ(restored.findRegularNet("VDD"), regular);
+    EXPECT_EQ(restored.findSpecialNet("VDD"), rail);
+    for (const auto net : {regular, rail, switched}) {
+      EXPECT_TRUE(std::ranges::equal(restored.instanceTerms(net), source.instanceTerms(net)));
+      EXPECT_EQ(restored.resolvedInstanceTerms(net), source.resolvedInstanceTerms(net));
+    }
+    EXPECT_NO_THROW(design.validate());
+  };
+  const auto bundle = files.path("bundle.edb");
+  BinaryV3Archive::save(bundle, session);
+  BinaryV3Reader reader(bundle);
+  const auto netlist = reader.load(BinaryLoadMask::kNetlistOnly);
+  bool ran = false;
+  BinaryV3Archive::withTimingContext(reader, netlist, [&](DatabaseContext& context) {
+    ran = true;
+    check(context.design());
+  });
+  EXPECT_TRUE(ran);
+  check(BinaryV3Archive::load(reader)->design());
+
+  const BinaryDependencies dependencies{files.path("tech.edb"), files.path("library.edb")};
+  const auto design = files.path("design.edb");
+  BinaryV3Archive::save(dependencies.tech, session, BinaryDomainKind::kTech, {BinaryCodec::kNone});
+  BinaryV3Archive::save(dependencies.library, session, BinaryDomainKind::kLib, {BinaryCodec::kZlib});
+  BinaryV3Archive::save(design, session, BinaryDomainKind::kDesign);
+  check(BinaryV3Archive::load(design, dependencies)->design());
+}
+
+TEST(BinaryV3ArchiveTest, ProjectsZeroOrMinimumSpacingForRoutingAndCutLayers)
+{
+  test::TemporaryDirectory files;
+  ChipSession session;
+  auto& tech = session.technology();
+  const auto routing = tech.createRoutingLayer({.name = "M1"});
+  const auto cut = tech.createCutLayer({.name = "V1"});
+  const auto path = files.path("spacing.edb");
+  const auto check = [&](int32_t routing_spacing, int32_t cut_spacing) {
+    BinaryV3Archive::save(path, session, BinaryDomainKind::kTech);
+    const auto chunk = BinaryV3Reader(path).read(kTechLayersPod);
+    const auto stride = chunk.entry.record_stride;
+    ASSERT_EQ(chunk.bytes.size(), 2u * stride);
+    const auto layers = detail::ChunkView{chunk.bytes}.table<TechLayerPod>({0, 2, stride});
+    ASSERT_EQ(layers[0].id, routing.packed());
+    ASSERT_EQ(layers[1].id, cut.packed());
+    EXPECT_EQ(layers[0].min_spacing, routing_spacing);
+    EXPECT_EQ(layers[1].min_spacing, cut_spacing);
+  };
+  check(0, 0);
+
+  auto& registry = tech.techRegistry().registry();
+  registry.emplace<TechRuleRefs<TechRoutingSpacingRuleId>>(routing.entity());
+  registry.emplace<TechRuleRefs<TechCutSpacingRuleId>>(cut.entity());
+  check(0, 0);
+
+  ASSERT_TRUE(tech.routingLayerStorage().addSpacingRule(routing, {.min_spacing = 24}));
+  ASSERT_TRUE(tech.routingLayerStorage().addSpacingRule(routing, {.min_spacing = 12}));
+  ASSERT_TRUE(tech.cutLayerStorage().addSpacingRule(cut, {.spacing = 9}));
+  ASSERT_TRUE(tech.cutLayerStorage().addSpacingRule(cut, {.spacing = 18}));
+  check(12, 9);
+}
+
+TEST(BinaryV3ArchiveTest, ProjectsDualConnectedBlockTermsIntoBothNetRows)
+{
+  test::TemporaryDirectory files;
+  ChipSession session;
+  auto& source = session.design().netlistStorage();
+  const auto regular = source.createNet({.name = "VDD"});
+  ASSERT_TRUE(source.createNet({.name = "unused"}));
+  const auto special = source.createSpecialNet({.name = "VDD"});
+  const auto shared = source.createBlockTerm({.name = "shared"});
+  source.connect(shared, regular);
+  source.connect(shared, special);
+  source.connect(source.createBlockTerm({.name = "regular"}), regular);
+  source.connect(source.createBlockTerm({.name = "special"}), special);
+
+  const auto path = files.path("ports.edb");
+  BinaryV3Archive::save(path, session);
+  const auto chunk = BinaryV3Reader(path).read(kDesignNetlistCsrPod);
+  const detail::ChunkView view{chunk.bytes};
+  const auto header = view.at<NetlistCsrHeader>();
+  const auto nets = view.table<NetPod>(header.nets);
+  const auto terms = view.table<BlockTermPod>(header.block_terms);
+  const auto pins = view.table<NetPinPod>(header.pins);
+  const auto offsets = view.table<uint32_t>(header.net_pin_offsets);
+  const auto indices = view.table<uint32_t>(header.net_pin_indices);
+  ASSERT_EQ(nets.size(), source.netCount());
+  ASSERT_EQ(pins.size(), source.blockTermCount());
+  ASSERT_EQ(offsets.size(), nets.size() + 1);
+  EXPECT_EQ(offsets.front(), 0u);
+  EXPECT_EQ(offsets.back(), indices.size());
+  for (const auto net : source.nets()) {
+    const auto row = std::ranges::find(nets, net.packed(), &NetPod::id);
+    ASSERT_NE(row, nets.end());
+    const auto index = row - nets.begin();
+    const bool is_special = source.isSpecialNet(net);
+    EXPECT_EQ(row->special, is_special);
+    std::vector<uint64_t> projected;
+    for (auto pos = offsets[index]; pos < offsets[index + 1]; ++pos) {
+      const auto& pin = pins.at(indices.at(pos));
+      EXPECT_EQ(pin.instance_index, kNoIndex);
+      EXPECT_EQ(terms.at(pin.terminal_index).id, pin.id);
+      EXPECT_EQ(is_special ? pin.special_net_index : pin.net_index, index);
+      projected.push_back(pin.id);
+    }
+    std::vector<uint64_t> expected;
+    for (const auto term : source.blockTerms(net)) expected.push_back(term.packed());
+    EXPECT_TRUE(std::ranges::is_permutation(projected, expected));
+  }
+}
+
+TEST(BinaryV3ArchiveTest, ProjectsOneCsrEntryForIdenticalRegularAndSpecialNetIds)
+{
+  ChipSession session;
+  auto& netlist = session.design().netlistStorage();
+  const auto net = netlist.createNet({.name = "shared"});
+  ASSERT_TRUE(net);
+  const auto term = netlist.createBlockTerm({.name = "port"});
+  auto& stored_term = session.design().designRegistry().registry().get<DesignBlockTerm>(term.entity());
+  stored_term.net = net;
+  stored_term.special_net = net;
+
+  detail::DesignIndices indices;
+  SymbolTable symbols;
+  const auto chunk = detail::encodeNetlist(session.design(), session.hierarchy(), {}, indices, symbols, {});
+  const detail::ChunkView view{chunk.bytes};
+  const auto header = view.at<NetlistCsrHeader>();
+  const auto offsets = view.table<uint32_t>(header.net_pin_offsets);
+  const auto pin_indices = view.table<uint32_t>(header.net_pin_indices);
+  ASSERT_EQ(offsets.size(), 2u);
+  ASSERT_EQ(pin_indices.size(), 1u);
+  EXPECT_EQ(offsets[0], 0u);
+  EXPECT_EQ(offsets[1], 1u);
+  EXPECT_EQ(pin_indices.front(), 0u);
+}
+
 TEST(BinaryV3ArchiveTest, TimingRejectsMismatchedDependenciesBeforeCallingSTA)
 {
   Fixture fixture;
@@ -541,6 +960,237 @@ TEST(BinaryV3ArchiveTest, IgnoresLegacyChecksumFieldsAndRejectsTruncation)
   EXPECT_THROW(BinaryV3Reader(fixture.files.write("truncated.edb", bytes)).load(), std::runtime_error);
 }
 
+TEST(BinaryV3ArchiveTest, ValidatesHeaderAndDirectoryBeforeReadingAnyPayload)
+{
+  Fixture fixture;
+  const auto path = fixture.save();
+  const BinaryV3Reader reader(path);
+  const auto original = test::read(path);
+  const auto& header = reader.header();
+  const auto entries = reader.entries();
+  ASSERT_GE(entries.size(), 2u);
+  const auto reject = [&](const auto& record, std::size_t offset, std::string_view message) {
+    auto bytes = original;
+    ASSERT_LE(offset + sizeof(record), bytes.size());
+    std::memcpy(bytes.data() + offset, &record, sizeof(record));
+    const auto damaged = fixture.files.write("directory.edb", bytes);
+    try {
+      static_cast<void>(BinaryV3Reader(damaged));
+      FAIL() << "Accepted malformed directory";
+    } catch (const std::runtime_error& error) {
+      EXPECT_EQ(error.what(), message);
+    }
+  };
+  constexpr auto format_error = "invalid Binary v3 magic or format major";
+  constexpr auto toc_error = "invalid Binary v3 TOC alignment or length";
+  constexpr auto chunk_error = "invalid Binary v3 chunk alignment, overlap or length";
+  constexpr auto codec_error = "invalid Binary v3 chunk codec or raw length";
+  auto invalid = header;
+  invalid.magic[0] ^= 1;
+  reject(invalid, 0, format_error);
+  invalid = header;
+  invalid.format_major = 4;
+  reject(invalid, 0, format_error);
+  for (const uint16_t domain : {0, 5}) {
+    invalid = header;
+    invalid.domain_kind = domain;
+    reject(invalid, 0, "invalid Binary v3 domain kind");
+  }
+  for (const uint64_t offset : {uint64_t{0}, header.toc_offset - 1, detail::align8(original.size()) + 8, header.toc_offset - 8}) {
+    SCOPED_TRACE(offset);
+    invalid = header;
+    invalid.toc_offset = offset;
+    reject(invalid, 0, toc_error);
+  }
+  auto entry = entries[1];
+  const auto second = header.toc_offset + sizeof(BinaryV3ChunkEntry);
+  entry.chunk_type = entries[0].chunk_type;
+  reject(entry, second, "duplicate Binary v3 chunk type");
+  ASSERT_GT(entries[0].stored_bytes, 0u);
+  for (const auto offset : {entries[1].file_offset + 1, entries[0].file_offset, header.toc_offset + 8}) {
+    SCOPED_TRACE(offset);
+    entry = entries[1];
+    entry.file_offset = offset;
+    reject(entry, second, chunk_error);
+  }
+  entry = entries[1];
+  entry.stored_bytes = header.toc_offset - entry.file_offset + 1;
+  reject(entry, second, chunk_error);
+  entry = entries[1];
+  entry.codec = 255;
+  reject(entry, second, codec_error);
+  entry = entries[1];
+  ++entry.raw_bytes;
+  reject(entry, second, codec_error);
+  entry.codec = static_cast<uint8_t>(BinaryCodec::kZlib);
+  entry.raw_bytes = std::numeric_limits<uint64_t>::max();
+  reject(entry, second, codec_error);
+  const auto short_file = fixture.files.write("header.edb", original.substr(0, sizeof(header) - 1));
+  EXPECT_THROW(static_cast<void>(BinaryV3Reader(short_file)), std::runtime_error);
+}
+
+TEST(BinaryV3ArchiveTest, HandlesFutureOptionalSchemasAndViewerOnlyPayloads)
+{
+  Fixture fixture;
+  const auto path = fixture.save();
+  auto chunks = BinaryV3Reader(path).load();
+  chunks.push_back({{.chunk_type = static_cast<uint32_t>(kOverviewTilesPod), .schema_major = 1, .flags = kOptional}, {'V'}});
+  chunks.push_back({{.chunk_type = static_cast<uint32_t>(kRenderLayerShapesPod), .schema_major = 2, .flags = kOptional}, {'R'}});
+  BinaryV3Writer::write(path, BinaryDomainKind::kBundle, chunks, {BinaryCodec::kNone});
+  BinaryV3Reader reader(path);
+  EXPECT_EQ(kinds(reader.load(BinaryLoadMask::kViewerFirstFrame)), (std::vector<uint32_t>{1, 2, 6, 13, 14, 15}));
+  EXPECT_EQ(reader.read(kOverviewTilesPod).bytes, (std::vector<char>{'V'}));
+  EXPECT_EQ(reader.find(kRenderLayerShapesPod), nullptr);
+  EXPECT_THROW(static_cast<void>(reader.read(kRenderLayerShapesPod)), std::runtime_error);
+  EXPECT_EQ(reader.load().size(), chunks.size() - 1u);
+  EXPECT_EQ(reader.load(BinaryLoadMask::kNativeDesign).size(), chunks.size() - 2u);
+  chunks.back().entry.flags = 0;
+  const auto required = fixture.files.path("required.edb");
+  BinaryV3Writer::write(required, BinaryDomainKind::kBundle, chunks, {BinaryCodec::kNone});
+  EXPECT_THROW(static_cast<void>(BinaryV3Reader(required)), std::runtime_error);
+}
+
+TEST(BinaryV3ArchiveTest, RejectsMappedCompressionAndPostOpenTruncation)
+{
+  Fixture fixture;
+  const auto path = fixture.save(BinaryCodec::kZlib);
+  BinaryV3Reader reader(path);
+  auto header = reader.header();
+  header.flags |= kViewerMmap;
+  auto bytes = test::read(path);
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  const auto mapped = fixture.files.write("mapped.edb", bytes);
+  EXPECT_THROW(static_cast<void>(BinaryV3Reader(mapped)), std::runtime_error);
+  std::filesystem::resize_file(path, sizeof(header));
+  EXPECT_THROW(static_cast<void>(reader.read(kSymbolTable)), std::runtime_error);
+}
+
+TEST(BinaryV3ArchiveTest, FailedWritesPreserveDestinationAndCleanTemporaryFiles)
+{
+  test::TemporaryDirectory files;
+  const ChipSession session;
+  const auto path = files.write("existing.edb", "previous archive");
+  const BinaryV3Chunk symbols{{.chunk_type = static_cast<uint32_t>(kSymbolTable), .schema_major = 1}, {'a'}};
+  const std::array duplicate{symbols, symbols};
+  for (const auto domain : {static_cast<BinaryDomainKind>(0), static_cast<BinaryDomainKind>(5)}) {
+    EXPECT_THROW(BinaryV3Archive::save(path, session, domain), std::invalid_argument);
+    EXPECT_THROW(BinaryV3Writer::write(path, domain, {}), std::invalid_argument);
+  }
+  EXPECT_THROW(BinaryV3Writer::write(path, BinaryDomainKind::kLib, {}, {static_cast<BinaryCodec>(255)}), std::invalid_argument);
+  EXPECT_THROW(BinaryV3Writer::write(path, BinaryDomainKind::kTech, duplicate), std::invalid_argument);
+  EXPECT_EQ(test::read(path), "previous archive");
+  const auto destination = files.path("existing-directory");
+  ASSERT_TRUE(std::filesystem::create_directory(destination));
+  const std::array single{symbols};
+  EXPECT_THROW(BinaryV3Writer::write(destination, BinaryDomainKind::kTech, single, {BinaryCodec::kZlib}), std::filesystem::filesystem_error);
+  EXPECT_TRUE(std::filesystem::is_directory(destination));
+  for (const auto& entry : std::filesystem::directory_iterator(files.path("."))) {
+    EXPECT_EQ(entry.path().filename().string().find(".partial-"), std::string::npos);
+  }
+}
+
+TEST(BinaryV3ArchiveTest, ReplacingBundleKeepsOpenReaderConsistentAndDropsRemovedPacksOnReopen)
+{
+  test::TemporaryDirectory files;
+  const auto path = files.path("snapshot.edb");
+  ChipSession source;
+  const auto net = source.design().netlistStorage().createNet({.name = "before"});
+  auto timing = std::make_unique<TimingPack>();
+  timing->payload.assign(65537, 't');
+  source.attachPack(std::move(timing));
+  auto drc = std::make_unique<SignoffDrcPack>();
+  drc->violations.push_back({{1, 2, 3, 4}, source.symbols().intern("width"), source.symbols().intern("M1")});
+  source.attachPack(std::move(drc));
+  BinaryV3Archive::save(path, source, BinaryDomainKind::kBundle, {BinaryCodec::kZlib, 2});
+  BinaryV3Reader original(path);
+
+  const auto edited = BinaryV3Archive::load(path);
+  edited->design().netlistStorage().updateNet(net, {.name = "after"});
+  ASSERT_NE(edited->removePack(SignoffDrcPack::kKind), nullptr);
+  ASSERT_NE(edited->findPack<TimingPack>(), nullptr);
+  edited->findPack<TimingPack>()->payload = {'n', '\0', 'w'};
+  BinaryV3Archive::save(path, *edited, BinaryDomainKind::kBundle, {BinaryCodec::kZstd, 1});
+
+  BinaryV3Reader current(path);
+  EXPECT_EQ(kinds(current.load(BinaryLoadMask::kViewerFirstFrame)), (std::vector<uint32_t>{1, 2, 6}));
+  EXPECT_EQ(current.find(kPackDrcPod), nullptr);
+  const auto reopened = BinaryV3Archive::load(current);
+  EXPECT_EQ(reopened->design().netlistStorage().findRegularNet("after"), net);
+  EXPECT_FALSE(reopened->design().netlistStorage().findRegularNet("before"));
+  EXPECT_FALSE(reopened->hasPack(SignoffDrcPack::kKind));
+  ASSERT_NE(reopened->findPack<TimingPack>(), nullptr);
+  EXPECT_EQ(reopened->findPack<TimingPack>()->payload, edited->findPack<TimingPack>()->payload);
+
+  EXPECT_EQ(kinds(original.load(BinaryLoadMask::kViewerFirstFrame)), (std::vector<uint32_t>{1, 2, 6, 14}));
+  const auto snapshot = BinaryV3Archive::load(original);
+  EXPECT_EQ(snapshot->design().netlistStorage().findRegularNet("before"), net);
+  ASSERT_NE(snapshot->findPack<SignoffDrcPack>(), nullptr);
+  EXPECT_EQ(snapshot->findPack<SignoffDrcPack>()->violations.size(), 1u);
+  ASSERT_NE(snapshot->findPack<TimingPack>(), nullptr);
+  EXPECT_EQ(snapshot->findPack<TimingPack>()->payload, source.findPack<TimingPack>()->payload);
+}
+
+TEST(BinaryV3ArchiveTest, SerialAndParallelCompressionKeepTheSameChunksAndPadding)
+{
+  test::TemporaryDirectory files;
+  const std::array<BinaryV3Chunk, 4> chunks{{
+      {{.chunk_type = static_cast<uint32_t>(kSymbolTable), .schema_major = 1}, std::vector<char>(131073, 'a')},
+      {{.chunk_type = static_cast<uint32_t>(kTechLayersPod), .schema_major = 1}, {}},
+      {{.chunk_type = static_cast<uint32_t>(kTechViasPod), .schema_major = 1}, {'a', '\0', 'b'}},
+      {{.chunk_type = static_cast<uint32_t>(kTechRulesOpaque), .schema_major = 1}, std::vector<char>(65536, 'z')},
+  }};
+  for (const auto codec : {BinaryCodec::kZlib, BinaryCodec::kZstd}) {
+    if (BinaryV3Writer::availableCodec(codec) != codec) continue;
+    const auto serial = files.path("serial.edb");
+    const auto parallel = files.path("parallel.edb");
+    BinaryV3Writer::write(serial, BinaryDomainKind::kTech, chunks, {codec, 1});
+    BinaryV3Writer::write(parallel, BinaryDomainKind::kTech, chunks, {codec, 2});
+    EXPECT_EQ(test::read(serial), test::read(parallel));
+    BinaryV3Reader reader(parallel);
+    const auto decoded = reader.load();
+    ASSERT_EQ(decoded.size(), chunks.size());
+    uint64_t offset = sizeof(BinaryV3FileHeader);
+    for (std::size_t index = 0; index < chunks.size(); ++index) {
+      const auto& entry = decoded[index].entry;
+      EXPECT_EQ(entry.file_offset, offset);
+      EXPECT_EQ(entry.chunk_type, chunks[index].entry.chunk_type);
+      EXPECT_EQ(entry.raw_bytes, chunks[index].bytes.size());
+      EXPECT_EQ(decoded[index].bytes, chunks[index].bytes);
+      offset = detail::align8(offset + entry.stored_bytes);
+    }
+    EXPECT_EQ(offset, reader.header().toc_offset);
+  }
+}
+
+TEST(BinaryV3ArchiveTest, RejectsInvalidCodecsAndDamagedCompressedFrames)
+{
+  for (const auto kind : {1u, 15u, 0x1001u, 0x1006u}) EXPECT_TRUE(detail::known(kind));
+  for (const auto kind : {0u, 16u, 0x1000u, 0x1007u}) EXPECT_FALSE(detail::known(kind));
+  const std::vector<char> raw(65537, 'x');
+  EXPECT_THROW(static_cast<void>(detail::compress(static_cast<BinaryCodec>(255), raw)), std::runtime_error);
+  BinaryV3ChunkEntry entry{.codec = 255, .raw_bytes = raw.size()};
+  EXPECT_THROW(static_cast<void>(detail::decompress(entry, raw)), std::runtime_error);
+  for (const auto codec : {BinaryCodec::kZlib, BinaryCodec::kZstd}) {
+    if (BinaryV3Writer::availableCodec(codec) != codec) continue;
+    SCOPED_TRACE(static_cast<int>(codec));
+    entry.codec = static_cast<uint8_t>(codec);
+    const auto compressed = detail::compress(codec, raw);
+    entry.raw_bytes = raw.size() - 1;
+    EXPECT_THROW(static_cast<void>(detail::decompress(entry, compressed)), std::runtime_error);
+    entry.raw_bytes = raw.size() + 1;
+    EXPECT_THROW(static_cast<void>(detail::decompress(entry, compressed)), std::runtime_error);
+    entry.raw_bytes = raw.size();
+    EXPECT_THROW(static_cast<void>(detail::decompress(entry, {})), std::runtime_error);
+    auto truncated = compressed;
+    truncated.pop_back();
+    EXPECT_THROW(static_cast<void>(detail::decompress(entry, truncated)), std::runtime_error);
+    auto trailing = compressed;
+    trailing.push_back('X');
+    EXPECT_THROW(static_cast<void>(detail::decompress(entry, trailing)), std::runtime_error);
+    EXPECT_EQ(detail::decompress(entry, compressed), raw);
+  }
+}
+
 TEST(BinaryV3ArchiveTest, RejectsBundleMislabeledAsSingleDomain)
 {
   Fixture fixture;
@@ -569,6 +1219,26 @@ TEST(BinaryV3ArchiveTest, ValidatesDomainDirectoryBeforePartialReads)
   EXPECT_NO_THROW(static_cast<void>(BinaryV3Archive::load(path)));
   BinaryV3Writer::write(path, BinaryDomainKind::kBundle, chunks, {BinaryCodec::kNone}, 0, 0);
   EXPECT_THROW(BinaryV3Reader(path).load(BinaryLoadMask::kGlobalOnly), std::runtime_error);
+}
+
+TEST(BinaryV3ArchiveTest, RejectsALibraryBoundToAnotherTechnologyBeforeRestoringDesign)
+{
+  test::TemporaryDirectory files;
+  const ChipSession session;
+  const auto tech = files.path("tech.edb");
+  const auto library = files.path("library.edb");
+  const auto design = files.path("design.edb");
+  BinaryV3Archive::save(tech, session, BinaryDomainKind::kTech);
+  const auto library_header = BinaryV3Archive::save(library, session, BinaryDomainKind::kLib);
+  const auto design_header = BinaryV3Archive::save(design, session, BinaryDomainKind::kDesign);
+  ASSERT_EQ(library_header.dep_tech_hash, design_header.dep_tech_hash);
+  auto bytes = test::read(library);
+  bytes.at(offsetof(BinaryV3FileHeader, dep_tech_hash)) ^= 1;
+  const auto mismatched = files.write("mismatched-library.edb", bytes);
+  expectArchiveFailure(design, "wrong Binary v3 dependency domain kind", {library, tech});
+  expectArchiveFailure(design, "wrong Binary v3 dependency domain kind", {tech, tech});
+  expectArchiveFailure(design, "Binary v3 Library dependency fingerprint mismatch", {tech, mismatched});
+  EXPECT_NO_THROW(static_cast<void>(BinaryV3Archive::load(design, {tech, library})));
 }
 
 TEST(BinaryV3ArchiveTest, DomainFilesCheckDependencies)
@@ -610,11 +1280,50 @@ TEST(BinaryV3ArchiveTest, SkipsUnknownOptionalChunk)
   EXPECT_THROW(static_cast<void>(BinaryV3Reader(file)), std::runtime_error);
 }
 
+class And2V3ArchiveTest : public testing::TestWithParam<test::And2Fixture>
+{
+};
+
+TEST_P(And2V3ArchiveTest, BundleRoundTripWithAvailableCodecs)
+{
+  const auto& sample = GetParam();
+  test::TemporaryDirectory files;
+  ChipSession source;
+  importLefDef(source, sample.lefs(), sample.root / "input/and2.def");
+  ASSERT_EQ(source.design().routingStorage().wireCount(), 1u);
+  const auto geometry = test::read(sample.root / "golden/and2.geometry.txt");
+  ASSERT_FALSE(geometry.empty()) << sample.root;
+  const auto expected_lef = exportLef(source);
+  const auto expected_design = test::makeDesignSemanticSnapshot(source.design());
+
+  for (const auto codec : {BinaryCodec::kNone, BinaryCodec::kZlib, BinaryCodec::kZstd}) {
+    if (BinaryV3Writer::availableCodec(codec) != codec) continue;
+    SCOPED_TRACE(static_cast<int>(codec));
+    const auto file = files.path("and2.edb");
+    BinaryV3Archive::save(file, source, BinaryDomainKind::kBundle, {codec});
+    const BinaryV3Reader reader(file);
+    ASSERT_FALSE(reader.entries().empty());
+    for (const auto& entry : reader.entries()) {
+      EXPECT_EQ(entry.codec, static_cast<uint8_t>(codec));
+    }
+
+    const auto restored = BinaryV3Archive::load(file);
+    EXPECT_EQ(exportLef(*restored), expected_lef);
+    test::expectAnd2Library(restored->technology(), restored->library(), sample, geometry);
+    test::expectAnd2Design(restored->design(), sample);
+    EXPECT_EQ(test::makeDesignSemanticSnapshot(restored->design()), expected_design);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledArchive, And2V3ArchiveTest, testing::Values(test::kSky130And2, test::kIhpAnd2),
+                         [](const testing::TestParamInfo<test::And2Fixture>& info) { return info.param.name; });
+
 TEST(BinaryV3ArchiveTest, Ics55V2GcdRoundTrip)
 {
-  if (!std::filesystem::exists(test::kGcdDef) || !std::filesystem::is_directory(test::kIcsRoot)) {
-    GTEST_SKIP() << "ICS55 v2 gcd DEF and PDK are unavailable";
+  if (test::kIcsRoot.empty()) {
+    GTEST_SKIP() << "set ECCDB_ICS55_V2_ROOT to the ICS55 v2 PDK";
   }
+  ASSERT_TRUE(std::filesystem::is_regular_file(test::kGcdDef)) << test::kGcdDef;
   test::TemporaryDirectory files;
   ChipSession source;
   importLefDef(source, test::gcdLefs(), test::kGcdDef);

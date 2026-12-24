@@ -151,17 +151,4 @@ inline std::string read(const std::filesystem::path& path)
   return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
-inline const std::filesystem::path kIcsRoot = "/tmp/ics55_v2_pdk_root";
-inline const std::filesystem::path kGcdDef = "/tmp/wp01_gcd_ics55v2/gcd_proj/default/12_filler_ecc/output/gcd_filler.def.gz";
-
-inline std::vector<std::filesystem::path> gcdLefs()
-{
-  return {
-      kIcsRoot / "prtech/techLEF/N551P6M_ecos.lef",
-      kIcsRoot / "IP/STD_cell/ICsprout55_SC9T_BASIC_HVT/lef/ICsprout55_9THVT_basic.lef",
-      kIcsRoot / "IP/STD_cell/ICsprout55_SC9T_BASIC_LVT/lef/ICsprout55_9TLVT_basic.lef",
-      kIcsRoot / "IP/STD_cell/ICsprout55_SC9T_BASIC_SVT/lef/ICsprout55_9TSVT_basic.lef",
-  };
-}
-
 }  // namespace eccdb::test

@@ -5,8 +5,12 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <filesystem>
 #include <sstream>
+#include <string>
+#include <string_view>
 
+#include "../def/RoutedDefFixture.h"
 #include "session/ChipSession.h"
 #include "tcl/MacroTclExporter.h"
 
@@ -53,6 +57,78 @@ TEST(MacroTclExporterTest, MatchesIfpMacroLocationReader)
   std::ostringstream partial;
   EXPECT_THROW(MacroTclExporter::write(partial, design, session.library()), std::invalid_argument);
   EXPECT_TRUE(partial.view().empty());
+}
+
+TEST(MacroTclExporterTest, WritesBlackboxOrientationsAndRetriesAfterOutputFailures)
+{
+  ChipSession session;
+  auto& design = session.design();
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  const auto master = session.library().cellMasterStorage().createCellMaster(
+      {.name = "ram", .type = LibraryCellMasterType::kBlockBlackbox, .width = 3000, .height = 5000});
+  const auto add = [&](const char* name, DesignOrientation orientation) {
+    static_cast<void>(design.netlistStorage().createInstance({.name = name,
+                                                             .master = master,
+                                                             .origin = {1250, -500},
+                                                             .orientation = orientation,
+                                                             .placement_status = DesignPlacementStatus::kPlaced}));
+  };
+  add("west", DesignOrientation::kW);
+  add("south", DesignOrientation::kS);
+  add("north", DesignOrientation::kN);
+  add("flip_west", DesignOrientation::kFW);
+  add("flip_north", DesignOrientation::kFN);
+  add("east", DesignOrientation::kE);
+  constexpr std::string_view expected = "placeInstance east 1.25 -0.5 R270\n"
+                                        "placeInstance flip_north 1.25 -0.5 MY\n"
+                                        "placeInstance flip_west 1.25 -0.5 MX90\n"
+                                        "placeInstance north 1.25 -0.5 R0\n"
+                                        "placeInstance south 1.25 -0.5 R180\n"
+                                        "placeInstance west 1.25 -0.5 R90\n";
+  std::ostringstream stream;
+  stream.setstate(std::ios::badbit);
+  EXPECT_THROW(MacroTclExporter::write(stream, design, session.library()), std::runtime_error);
+  EXPECT_TRUE(stream.view().empty());
+  stream.clear();
+  MacroTclExporter::write(stream, design, session.library());
+  EXPECT_EQ(stream.view(), expected);
+
+  test::TemporaryDirectory files;
+  const auto path = files.path("reports/macro_location.tcl");
+  EXPECT_THROW(MacroTclExporter::write(path, design, session.library()), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(path));
+  if (std::filesystem::is_character_file("/dev/full")) {
+    EXPECT_THROW(MacroTclExporter::write("/dev/full", design, session.library()), std::runtime_error);
+  }
+  ASSERT_TRUE(std::filesystem::create_directory(path.parent_path()));
+  MacroTclExporter::write(path, design, session.library());
+  EXPECT_EQ(test::read(path), expected);
+}
+
+TEST(MacroTclExporterTest, RejectsWhitespaceBeforeAppendingEvenTheFirstMacro)
+{
+  ChipSession session;
+  auto& design = session.design();
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  const auto master = session.library().cellMasterStorage().createCellMaster(
+      {.name = "block", .type = LibraryCellMasterType::kBlock, .width = 500, .height = 500});
+  auto& netlist = design.netlistStorage();
+  static_cast<void>(netlist.createInstance({.name = "first", .master = master, .placement_status = DesignPlacementStatus::kFixed}));
+  const auto last = netlist.createInstance({.name = "last", .master = master, .placement_status = DesignPlacementStatus::kFixed});
+  auto record = netlist.instance(last);
+  std::ostringstream output;
+  output << "existing\n";
+  for (const auto separator : std::string_view{" \t\r\n\f\v"}) {
+    SCOPED_TRACE(static_cast<int>(separator));
+    record.name = std::string{"last"} + separator + "ram";
+    netlist.updateInstance(last, record);
+    EXPECT_THROW(MacroTclExporter::write(output, design, session.library()), std::invalid_argument);
+    EXPECT_EQ(output.view(), "existing\n");
+  }
+  record.name = "last/ram";
+  netlist.updateInstance(last, record);
+  MacroTclExporter::write(output, design, session.library());
+  EXPECT_EQ(output.view(), "existing\nplaceInstance first 0 0 R0\nplaceInstance last/ram 0 0 R0\n");
 }
 
 }  // namespace eccdb

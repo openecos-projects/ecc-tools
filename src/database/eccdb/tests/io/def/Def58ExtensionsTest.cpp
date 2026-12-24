@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
+#include <sstream>
 #include <string>
 
 #include "RoutedDefFixture.h"
+#include "antenna/AntennaService.h"
 #include "database/Database.h"
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
+#include "def/detail/DefExportWriter.h"
 
 namespace eccdb {
 namespace {
@@ -146,6 +150,116 @@ END DESIGN
   const auto output = DefDesignExporter(first.context().design()).exportText();
   auto second = Database::open({.input = LefDefInput{{lef}, temporary.write("roundtrip.def", output)}});
   check_sources(second.context().design().netlistStorage());
+}
+
+TEST(Def58ExtensionsTest, PreservesPinAntennaLayersOxidesAndNameMapDefaults)
+{
+  constexpr auto input = R"DEF(VERSION 5.8 ;
+DESIGN antenna ;
+UNITS DISTANCE MICRONS 1000 ;
+PROPERTYDEFINITIONS
+ DESIGN reference NAMEMAPSTRING design_map ;
+END PROPERTYDEFINITIONS
+DIEAREA ( 0 0 ) ( 6000 4000 ) ;
+PINS 1 ;
+- pad + NET sig + DIRECTION INPUT
+  + ANTENNAPINPARTIALMETALAREA 11 LAYER M1
+  + ANTENNAPINPARTIALMETALSIDEAREA 12
+  + ANTENNAPINDIFFAREA 13 LAYER M2
+  + ANTENNAPINPARTIALCUTAREA 14
+  + ANTENNAMODEL OXIDE1
+  + ANTENNAPINGATEAREA 21
+  + ANTENNAPINMAXAREACAR 22 LAYER M1
+  + ANTENNAPINMAXSIDEAREACAR 23 LAYER M2
+  + ANTENNAPINMAXCUTCAR 24 LAYER V1
+  + ANTENNAMODEL OXIDE2
+  + ANTENNAPINGATEAREA 31 LAYER M2 ;
+END PINS
+NETS 1 ; - sig ( PIN pad ) ; END NETS
+END DESIGN
+)DEF";
+  const auto check = [](const DesignStore& design) {
+    const auto* extensions = design.floorplanStorage().defExtensions();
+    ASSERT_NE(extensions, nullptr);
+    ASSERT_EQ(extensions->property_definitions.size(), 1u);
+    const auto& definition = extensions->property_definitions.front();
+    EXPECT_TRUE(definition.name_map_string);
+    EXPECT_EQ(definition.text, "design_map");
+    const auto term = design.netlistStorage().findBlockTerm("pad");
+    const AntennaService service{design};
+    const auto* antenna = service.blockTermAntenna(term);
+    ASSERT_NE(antenna, nullptr);
+    EXPECT_NE(antenna->flags & DesignBlockTermAntennaFlag::kHasLayerValues, 0u);
+    EXPECT_NE(antenna->flags & DesignBlockTermAntennaFlag::kHasModels, 0u);
+    const auto check_value = [](const AntennaLayerValue& actual, AntennaMetric metric, double value, std::string_view layer) {
+      EXPECT_EQ(actual.metric, metric);
+      EXPECT_EQ(actual.value, value);
+      EXPECT_EQ(actual.layer, layer);
+    };
+    ASSERT_EQ(antenna->layer_values.size(), 4u);
+    check_value(antenna->layer_values[0], AntennaMetric::kPartialMetalArea, 11, "M1");
+    check_value(antenna->layer_values[1], AntennaMetric::kPartialMetalSideArea, 12, "");
+    check_value(antenna->layer_values[2], AntennaMetric::kDiffArea, 13, "M2");
+    check_value(antenna->layer_values[3], AntennaMetric::kPartialCutArea, 14, "");
+    ASSERT_EQ(antenna->models.size(), 2u);
+    const auto* first = service.blockTermAntennaModel(term, "OXIDE1");
+    const auto* second = service.blockTermAntennaModel(term, "OXIDE2");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(first->layer_values.size(), 4u);
+    check_value(first->layer_values[0], AntennaMetric::kGateArea, 21, "");
+    check_value(first->layer_values[1], AntennaMetric::kMaxAreaCar, 22, "M1");
+    check_value(first->layer_values[2], AntennaMetric::kMaxSideAreaCar, 23, "M2");
+    check_value(first->layer_values[3], AntennaMetric::kMaxCutCar, 24, "V1");
+    ASSERT_EQ(second->layer_values.size(), 1u);
+    check_value(second->layer_values.front(), AntennaMetric::kGateArea, 31, "M2");
+  };
+  test::TemporaryDirectory temporary;
+  const auto lef = temporary.write("tech.lef", test::kRoutedLef);
+  auto first = Database::open({.input = LefDefInput{{lef}, temporary.write("source.def", input)}});
+  check(first.context().design());
+  const auto output = DefDesignExporter(first.context().design()).exportText();
+  EXPECT_NE(output.find("DESIGN reference NAMEMAPSTRING design_map ;"), std::string::npos);
+  auto second = Database::open({.input = LefDefInput{{lef}, temporary.write("roundtrip.def", output)}});
+  check(second.context().design());
+  EXPECT_EQ(DefDesignExporter(second.context().design()).exportText(), output);
+}
+
+TEST(Def58ExtensionsTest, WritesScalarAntennaValuesAndRejectsMissingRequiredLayers)
+{
+  std::ostringstream stream;
+  def_detail::DefTextOutput output{stream};
+  DesignBlockTermAntenna antenna;
+  antenna.values = {{.metric = AntennaMetric::kPartialMetalArea, .value = 10},
+                    {.metric = AntennaMetric::kPartialMetalSideArea, .value = 11},
+                    {.metric = AntennaMetric::kPartialCutArea, .value = 12},
+                    {.metric = AntennaMetric::kDiffArea, .value = 13}};
+  antenna.models.push_back({.values = {{.metric = AntennaMetric::kGateArea, .value = 14}}});
+  def_detail::writeBlockTermAntenna(output, antenna);
+  output.flush();
+  EXPECT_EQ(stream.str(), "\n  + ANTENNAPINPARTIALMETALAREA 10\n  + ANTENNAPINPARTIALMETALSIDEAREA 11"
+                          "\n  + ANTENNAPINPARTIALCUTAREA 12\n  + ANTENNAPINDIFFAREA 13"
+                          "\n  + ANTENNAMODEL OXIDE1\n  + ANTENNAPINGATEAREA 14");
+  for (const auto metric : {AntennaMetric::kMaxAreaCar, AntennaMetric::kMaxSideAreaCar, AntennaMetric::kMaxCutCar}) {
+    EXPECT_THROW(def_detail::writeDefAntennaModelValue(output, AntennaValue{.metric = metric, .value = 1}), std::logic_error);
+  }
+  constexpr auto minimum = std::numeric_limits<int32_t>::min();
+  constexpr auto maximum = std::numeric_limits<int32_t>::max();
+  EXPECT_EQ(def_detail::defAntennaInteger(minimum, AntennaMetric::kGateArea), minimum);
+  EXPECT_EQ(def_detail::defAntennaInteger(maximum, AntennaMetric::kGateArea), maximum);
+  for (const double value : {std::numeric_limits<double>::infinity(), 1.5, minimum - 1.0, maximum + 1.0}) {
+    EXPECT_THROW(def_detail::defAntennaInteger(value, AntennaMetric::kGateArea), std::logic_error);
+  }
+}
+
+TEST(Def58ExtensionsTest, QuotesPropertyStringsAcrossOutputBufferBoundaries)
+{
+  std::ostringstream stream;
+  def_detail::DefTextOutput output{stream};
+  const std::string prefix(65534, 'a');
+  def_detail::writeDefString(output, prefix + "\"quoted\"\\path");
+  output.flush();
+  EXPECT_EQ(stream.str(), "\"" + prefix + "\\\"quoted\\\"\\\\path\"");
 }
 
 TEST(Def58ExtensionsTest, RoutedDefAcceptedByOpenRoad)

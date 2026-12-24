@@ -5,7 +5,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <set>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 
 #include "VerilogFrontend.hh"
 #include "session/ChipSession.h"
@@ -110,8 +113,9 @@ TEST(VerilogNetlistExporterTest, KeepsBufferedOutputSeparateFromItsFormerNet)
     const auto inst = netlist.createInstance({.name = name, .master = master});
     netlist.connect(netlist.findInstanceTerm(inst, "A"), input);
     netlist.connect(netlist.findInstanceTerm(inst, "Y"), output);
+    return inst;
   };
-  add_buffer("u1", source, internal);
+  const auto first = add_buffer("u1", source, internal);
   add_buffer("u2", internal, buffered);
 
   std::ostringstream text;
@@ -122,6 +126,193 @@ TEST(VerilogNetlistExporterTest, KeepsBufferedOutputSeparateFromItsFormerNet)
   EXPECT_NE(text.view().find("u2 (.A(data_internal_1), .Y(copy))"), std::string_view::npos);
   EXPECT_EQ(netlist.net(internal).name, "data");
   EXPECT_TRUE(eccdb::verilog::compile(text.view()));
+
+  netlist.connect(netlist.createBlockTerm({.name = "data_internal_1", .direction = DesignBlockTermDirection::kOutput}), buffered);
+  auto renamed = netlist.instance(first);
+  renamed.name = "data_internal_2";
+  netlist.updateInstance(first, renamed);
+  std::ostringstream occupied;
+  VerilogNetlistExporter::write(occupied, design, library);
+  EXPECT_NE(occupied.view().find("assign data_internal_1 = copy;"), std::string_view::npos);
+  EXPECT_NE(occupied.view().find("wire data_internal_3;"), std::string_view::npos);
+  EXPECT_NE(occupied.view().find("data_internal_2 (.A(src), .Y(data_internal_3))"), std::string_view::npos);
+  EXPECT_NE(occupied.view().find("u2 (.A(data_internal_3), .Y(copy))"), std::string_view::npos);
+  EXPECT_TRUE(eccdb::verilog::compile(occupied.view()));
+}
+
+TEST(VerilogNetlistExporterTest, GroupsOnlyCanonicalContiguousBitsWithMatchingDirections)
+{
+  ChipSession session;
+  auto& design = session.design();
+  auto& netlist = design.netlistStorage();
+  design.globalStorage().setInfo({.name = "top$9", .database_units_per_micron = 1000});
+  const auto scalars = {"[1]", "empty[]", "tail[2]x", "bad[x]", "partial[3x]", "padded[00]", "same[0]", "gap[0]", "gap[2]", "end~"};
+  for (const auto* name : scalars) {
+    static_cast<void>(netlist.createNet({.name = name}));
+  }
+  static_cast<void>(netlist.createNet({.name = "same"}));
+  static_cast<void>(netlist.createBlockTerm({.name = "mixed[1]", .direction = DesignBlockTermDirection::kInput}));
+  static_cast<void>(netlist.createBlockTerm({.name = "mixed[0]", .direction = DesignBlockTermDirection::kOutput}));
+  static_cast<void>(netlist.createBlockTerm({.name = "io[3]"}));
+  static_cast<void>(netlist.createBlockTerm({.name = "io[2]", .direction = DesignBlockTermDirection::kInOut}));
+
+  std::ostringstream output;
+  VerilogNetlistExporter::write(output, design, session.library());
+  for (const auto* name : scalars) {
+    EXPECT_NE(output.view().find(std::string("wire \\") + name + " ;"), std::string_view::npos) << name;
+  }
+  EXPECT_NE(output.view().find("wire same;"), std::string_view::npos);
+  EXPECT_NE(output.view().find("input \\mixed[1] ;"), std::string_view::npos);
+  EXPECT_NE(output.view().find("output \\mixed[0] ;"), std::string_view::npos);
+  EXPECT_NE(output.view().find("inout [3:2] io;"), std::string_view::npos);
+  const auto parsed = eccdb::verilog::compile(output.view());
+  ASSERT_TRUE(parsed) << output.str();
+  EXPECT_EQ(parsed.design->top, "top$9");
+  EXPECT_EQ(parsed.design->ports.size(), 3u);
+}
+
+TEST(VerilogNetlistExporterTest, RejectsUnrepresentableNamesAndFailedStreams)
+{
+  ChipSession session;
+  auto& design = session.design();
+  std::ostringstream output;
+  for (const auto* name : {"bad name", "bad\x7f"}) {
+    design.globalStorage().setInfo({.name = name, .database_units_per_micron = 1000});
+    EXPECT_THROW(VerilogNetlistExporter::write(output, design, session.library()), std::invalid_argument);
+  }
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  output.setstate(std::ios::badbit);
+  EXPECT_THROW(VerilogNetlistExporter::write(output, design, session.library()), std::runtime_error);
+  for (const auto* filename : {"netlist.v", "netlist.v.gz"}) {
+    const auto path = std::filesystem::path(__FILE__) / filename;
+    EXPECT_THROW(VerilogNetlistExporter::write(path, design, session.library()), std::runtime_error);
+  }
+}
+
+TEST(VerilogNetlistExporterTest, RejectsRestoredEmptyModuleNameAndRetriesAfterRepair)
+{
+  ChipSession session;
+  auto& design = session.design();
+  const DesignInfo info{.name = "top", .database_units_per_micron = 1000};
+  design.globalStorage().setInfo(info);
+  design.designRegistry().registry().get<DesignInfo>(design.rootId().entity()).name.clear();
+  std::ostringstream failed;
+  try {
+    VerilogNetlistExporter::write(failed, design, session.library());
+    FAIL() << "accepted an empty module name";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(std::string_view(error.what()).find("Verilog identifier"), std::string_view::npos) << error.what();
+  }
+
+  design.globalStorage().setInfo(info);
+  std::ostringstream output;
+  VerilogNetlistExporter::write(output, design, session.library());
+  const auto parsed = eccdb::verilog::compile(output.view());
+  ASSERT_TRUE(parsed) << output.str();
+  EXPECT_EQ(parsed.design->top, info.name);
+}
+
+TEST(VerilogNetlistExporterTest, DecodesOnlyCompleteDefNumericSubscripts)
+{
+  ChipSession session;
+  auto& design = session.design();
+  auto& netlist = design.netlistStorage();
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  const auto master = session.library().cellMasterStorage().createCellMaster({.name = "BUF"});
+  const auto literals = {R"(trail\)", R"(other\!)", R"(empty\[\])", R"(text\[a\])", R"(negative\[-1\])", R"(end\[12)",
+                         R"(raw\[3]_x)", R"(wrong\[4\})"};
+  for (const auto* name : literals) {
+    static_cast<void>(netlist.createInstance({.name = name, .master = master, .flags = DesignInstanceFlag::kDefNameEscapes}));
+  }
+  static_cast<void>(netlist.createInstance({.name = R"(rf\[12\]_reg)", .master = master, .flags = DesignInstanceFlag::kDefNameEscapes}));
+  static_cast<void>(netlist.createInstance({.name = R"(native\[12\]_reg)", .master = master}));
+
+  std::ostringstream output;
+  VerilogNetlistExporter::write(output, design, session.library());
+  const auto parsed = eccdb::verilog::compile(output.view());
+  ASSERT_TRUE(parsed) << output.str();
+  std::set<std::string> names;
+  for (const auto& instance : parsed.design->instances) names.insert(instance.name);
+  std::set<std::string> expected(literals.begin(), literals.end());
+  expected.insert("rf[12]_reg");
+  expected.insert(R"(native\[12\]_reg)");
+  EXPECT_EQ(names, expected);
+}
+
+TEST(VerilogNetlistExporterTest, RejectsAmbiguousDecodedInstanceNames)
+{
+  ChipSession session;
+  auto& design = session.design();
+  auto& netlist = design.netlistStorage();
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  const auto master = session.library().cellMasterStorage().createCellMaster({.name = "BUF"});
+  const auto add = [&](const char* name) {
+    return netlist.createInstance({.name = name, .master = master, .flags = DesignInstanceFlag::kDefNameEscapes});
+  };
+  add(R"(rf\[0\][1]_reg)");
+  std::ostringstream output;
+  for (const auto* name : {"rf[0][1]_reg", R"(rf[0]\[1\]_reg)"}) {
+    const auto collision = add(name);
+    EXPECT_THROW(VerilogNetlistExporter::write(output, design, session.library()), std::invalid_argument);
+    ASSERT_TRUE(netlist.destroyInstance(collision));
+  }
+  static_cast<void>(netlist.createNet({.name = "rf[0][1]_reg"}));
+  EXPECT_THROW(VerilogNetlistExporter::write(output, design, session.library()), std::invalid_argument);
+  EXPECT_TRUE(output.view().empty());
+}
+
+TEST(VerilogNetlistExporterTest, AliasesBidirectionalWiresAndRejectsCompetingPortNames)
+{
+  ChipSession session;
+  auto& design = session.design();
+  auto& netlist = design.netlistStorage();
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  const auto internal = netlist.createNet({.name = "internal"});
+  netlist.connect(netlist.createBlockTerm({.name = "pad", .direction = DesignBlockTermDirection::kInOut}), internal);
+  netlist.connect(netlist.createBlockTerm({.name = "sense", .direction = DesignBlockTermDirection::kOutput}), internal);
+  const auto wire = netlist.createNet({.name = "wire_in"});
+  netlist.connect(netlist.createBlockTerm({.name = "src", .direction = DesignBlockTermDirection::kInput}), wire);
+  std::ostringstream output;
+  VerilogNetlistExporter::write(output, design, session.library());
+  EXPECT_NE(output.view().find("assign wire_in = src;"), std::string_view::npos);
+  EXPECT_NE(output.view().find("assign sense = pad;"), std::string_view::npos);
+  EXPECT_EQ(output.view().find("internal"), std::string_view::npos);
+  EXPECT_TRUE(eccdb::verilog::compile(output.view()));
+
+  const auto second = netlist.createBlockTerm({.name = "second", .direction = DesignBlockTermDirection::kInOut});
+  netlist.connect(second, internal);
+  EXPECT_THROW(VerilogNetlistExporter::write(output, design, session.library()), std::invalid_argument);
+  netlist.disconnect(second);
+  static_cast<void>(netlist.createBlockTerm({.name = "internal", .direction = DesignBlockTermDirection::kInput}));
+  EXPECT_THROW(VerilogNetlistExporter::write(output, design, session.library()), std::invalid_argument);
+}
+
+TEST(VerilogNetlistExporterTest, HidesRegularGroundNetsAndFoldsOnlyTieOutputs)
+{
+  ChipSession session;
+  auto& design = session.design();
+  auto& netlist = design.netlistStorage();
+  auto& library = session.library();
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "TIELO", .type = LibraryCellMasterType::kCoreTieLow});
+  auto& terms = library.masterTermStorage();
+  static_cast<void>(terms.createMasterTerm(master, {.name = "VSS", .direction = LibraryMasterTermDirection::kInOut,
+                                                    .use = LibraryMasterTermUse::kGround}));
+  static_cast<void>(terms.createMasterTerm(master, {.name = "EN", .direction = LibraryMasterTermDirection::kInput}));
+  static_cast<void>(terms.createMasterTerm(master, {.name = "Y", .direction = LibraryMasterTermDirection::kOutput}));
+  const auto tie = netlist.createInstance({.name = "tie", .master = master});
+  const auto ground = netlist.createNet({.name = "VSS", .use = DesignSignalUse::kGround});
+  netlist.connect(netlist.createBlockTerm({.name = "VSS", .use = DesignSignalUse::kGround}), ground);
+  netlist.connect(netlist.findInstanceTerm(tie, "VSS"), ground);
+  netlist.connect(netlist.findInstanceTerm(tie, "EN"), netlist.createNet({.name = "enable"}));
+  netlist.connect(netlist.findInstanceTerm(tie, "Y"), netlist.createNet({.name = "low"}));
+  std::ostringstream folded;
+  VerilogNetlistExporter::write(folded, design, library);
+  EXPECT_EQ(folded.str(), "module top();\n  wire enable;\n  wire low;\n  assign low = 1'b0;\nendmodule\n");
+  std::ostringstream physical;
+  VerilogNetlistExporter::write(physical, design, library, {.include_pg_nets = true});
+  EXPECT_NE(physical.view().find("TIELO tie (.EN(enable), .VSS(VSS), .Y(low))"), std::string_view::npos);
+  EXPECT_TRUE(eccdb::verilog::compile(physical.view()));
 }
 
 }  // namespace eccdb

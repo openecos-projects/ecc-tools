@@ -20,6 +20,7 @@
 #include <iterator>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -27,6 +28,7 @@
 #include "RoutedDefFixture.h"
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
+#include "detail/GzipStreamBuf.h"
 
 namespace eccdb {
 namespace {
@@ -104,6 +106,136 @@ TEST_F(DefGzipRoundTripTest, ReopensGzipExportsWithEitherExtensionCase)
   DesignStore incomplete{tech, library.libraryRegistry()};
   EXPECT_THROW(DefDesignImporter(incomplete).import(truncated), std::runtime_error);
   EXPECT_FALSE(incomplete.globalStorage().hasDieArea());
+}
+
+TEST_F(DefGzipRoundTripTest, SelectsCompressionOnlyByTheCompleteFinalExtension)
+{
+  const auto expected = exporter.exportText();
+  for (const auto* filename : {"mixed.def.Gz", "mixed.def.gZ", "plain.def.gx", "plain.def.Gx", "plain.def.xZ", "plain.gz.def"}) {
+    SCOPED_TRACE(filename);
+    const auto path = temporary.path(filename);
+    exporter.write(path);
+    const auto bytes = test::read(path);
+    if (std::string_view{filename}.starts_with("mixed")) {
+      EXPECT_TRUE(bytes.starts_with("\x1f\x8b"));
+    } else {
+      EXPECT_EQ(bytes, expected);
+    }
+    DesignStore restored{tech, library.libraryRegistry()};
+    DefDesignImporter(restored).import(path);
+    EXPECT_EQ(DefDesignExporter(restored).exportText(), expected);
+  }
+}
+
+TEST_F(DefGzipRoundTripTest, RejectsMissingInputsDirectoriesAndCyclicLinks)
+{
+  DesignStore restored{tech, library.libraryRegistry()};
+  for (const auto* filename : {"missing.def", "missing.def.gz"}) {
+    const auto missing = temporary.path(filename);
+    EXPECT_THROW(DefDesignImporter(restored).import(missing), std::runtime_error);
+    EXPECT_FALSE(restored.globalStorage().hasInfo());
+    EXPECT_FALSE(fs::exists(missing));
+  }
+  const auto directory = temporary.path("directory.def.gz");
+  ASSERT_TRUE(fs::create_directory(directory));
+  EXPECT_THROW(exporter.write(directory), std::runtime_error);
+  EXPECT_TRUE(fs::is_empty(directory));
+  const auto first = temporary.path("first.def.gz");
+  const auto second = temporary.path("second.def.gz");
+  fs::create_symlink(second.filename(), first);
+  fs::create_symlink(first.filename(), second);
+  EXPECT_THROW(exporter.write(first), fs::filesystem_error);
+  EXPECT_EQ(fs::read_symlink(first), second.filename());
+  EXPECT_EQ(fs::read_symlink(second), first.filename());
+  EXPECT_EQ(std::distance(fs::directory_iterator(temporary.path(".")), fs::directory_iterator()), 4);
+}
+
+TEST_F(DefGzipRoundTripTest, RollsBackParsedDesignOnDamagedTrailingGzipMemberAndResetsPlainReader)
+{
+  const auto path = temporary.path("members.def.gz");
+  exporter.write(path);
+  const std::string padding(128 * 1024, ' ');
+  std::unique_ptr<gzFile_s, decltype(&gzclose)> member(gzopen(path.c_str(), "ab"), gzclose);
+  ASSERT_TRUE(member);
+  ASSERT_EQ(gzwrite(member.get(), padding.data(), padding.size()), padding.size());
+  ASSERT_EQ(gzclose(member.release()), Z_OK);
+  DesignStore intact{tech, library.libraryRegistry()};
+  DefDesignImporter(intact).import(path);
+  EXPECT_EQ(DefDesignExporter(intact).exportText(), exporter.exportText());
+  auto corrupted = test::read(path);
+  ASSERT_GE(corrupted.size(), 8u);
+  corrupted[corrupted.size() - 8] ^= 1;
+  const auto damaged = temporary.write("damaged.def.gz", corrupted);
+  DesignStore recovered{tech, library.libraryRegistry()};
+  try {
+    DefDesignImporter(recovered).import(damaged);
+    FAIL() << "Accepted a damaged gzip member after END DESIGN";
+  } catch (const std::runtime_error& error) {
+    EXPECT_TRUE(std::string_view{error.what()}.starts_with("cannot decompress DEF file")) << error.what();
+  }
+  EXPECT_FALSE(recovered.globalStorage().hasInfo());
+  EXPECT_FALSE(recovered.globalStorage().hasDieArea());
+  EXPECT_EQ(recovered.floorplanStorage().defExtensions(), nullptr);
+  EXPECT_EQ(recovered.floorplanStorage().rowCount(), 0u);
+  EXPECT_EQ(recovered.floorplanStorage().trackGridCount(), 0u);
+  EXPECT_EQ(recovered.floorplanStorage().gcellGridCount(), 0u);
+  EXPECT_EQ(recovered.netlistStorage().instanceCount(), 0u);
+  EXPECT_EQ(recovered.netlistStorage().netCount(), 0u);
+  EXPECT_EQ(recovered.routingStorage().viaCount(), 0u);
+  EXPECT_EQ(recovered.routingStorage().wireCount(), 0u);
+  EXPECT_EQ(recovered.constraintStorage().blockageCount(), 0u);
+  DefDesignImporter(recovered).import(temporary.path("complex.def"));
+  test::expectComplexRouting(recovered);
+  EXPECT_EQ(DefDesignExporter(recovered).exportText(), exporter.exportText());
+}
+
+TEST(GzipOutputBufferTest, PreservesByteOrderAcrossOverflowDirectWritesAndFinish)
+{
+  test::TemporaryDirectory files;
+  const auto path = files.path("bytes.gz");
+  auto* file = io_detail::openGzip(path, "wb");
+  ASSERT_NE(file, nullptr);
+  io_detail::GzipOutputBuffer buffer(file);
+  const std::string prefix(32767, 'a');
+  const std::string block(32768, 'b');
+  EXPECT_EQ(buffer.sputn(prefix.data(), 0), 0);
+  EXPECT_EQ(buffer.sputn(prefix.data(), prefix.size()), prefix.size());
+  EXPECT_EQ(buffer.sputc('x'), 'x');
+  EXPECT_EQ(buffer.sputc('y'), 'y');
+  EXPECT_EQ(buffer.sputn(prefix.data(), prefix.size()), prefix.size());
+  EXPECT_EQ(buffer.sputn("ab", 2), 2);
+  EXPECT_EQ(buffer.sputn(block.data(), block.size()), block.size());
+  EXPECT_EQ(buffer.pubsync(), 0);
+  EXPECT_EQ(buffer.sputc('z'), 'z');
+  EXPECT_TRUE(buffer.finish());
+  EXPECT_FALSE(buffer.finish());
+  EXPECT_EQ(buffer.sputn("end", 3), 0);
+  EXPECT_EQ(buffer.sputc('!'), std::char_traits<char>::eof());
+  EXPECT_EQ(buffer.pubsync(), -1);
+  const auto expected = prefix + "xy" + prefix + "ab" + block + 'z';
+  std::unique_ptr<gzFile_s, decltype(&gzclose)> input(io_detail::openGzip(path, "rb"), gzclose);
+  ASSERT_TRUE(input);
+  std::string restored(expected.size() + 1, '\0');
+  ASSERT_EQ(gzread(input.get(), restored.data(), restored.size()), expected.size());
+  restored.resize(expected.size());
+  EXPECT_EQ(restored, expected);
+}
+
+TEST(GzipOutputBufferTest, RetainsFlushFailureOnAReadOnlyHandle)
+{
+  test::TemporaryDirectory files;
+  const auto path = files.write("read-only.gz", "original contents");
+  const std::string block(32768, 'x');
+  for (const auto size : {2u, 32768u}) {
+    auto* file = io_detail::openGzip(path, "rb");
+    ASSERT_NE(file, nullptr);
+    io_detail::GzipOutputBuffer buffer(file);
+    EXPECT_EQ(buffer.sputn(block.data(), block.size() - 1), block.size() - 1);
+    EXPECT_EQ(buffer.sputn(block.data(), size), 0);
+    EXPECT_EQ(buffer.pubsync(), -1);
+    EXPECT_FALSE(buffer.finish());
+  }
+  EXPECT_EQ(test::read(path), "original contents");
 }
 
 TEST_F(DefGzipRoundTripTest, GzipExportFailurePreservesExistingOutput)
@@ -231,6 +363,22 @@ TEST_F(DefGzipRoundTripTest, RejectsReplacingReadOnlyGzipDef)
 }
 
 #ifdef __linux__
+TEST_F(DefGzipRoundTripTest, UserAttributeContainingAclDoesNotBlockReplacement)
+{
+  const auto compressed = temporary.write("user-attribute.def.gz", "old");
+  const int result = ::setxattr(compressed.c_str(), "user.acl_note", "metadata", 8, 0);
+  if (result == -1 && (errno == ENOTSUP || errno == EOPNOTSUPP)) {
+    GTEST_SKIP() << "Filesystem does not support user extended attributes";
+  }
+  ASSERT_EQ(result, 0) << std::strerror(errno);
+  const auto permissions = fs::status(compressed).permissions();
+  exporter.write(compressed);
+  EXPECT_EQ(fs::status(compressed).permissions(), permissions);
+  DesignStore restored{tech, library.libraryRegistry()};
+  DefDesignImporter(restored).import(compressed);
+  EXPECT_EQ(DefDesignExporter(restored).exportText(), exporter.exportText());
+}
+
 TEST_F(DefGzipRoundTripTest, ReplacingGzipDefPreservesAccessAclAndMode)
 {
   const auto compressed = temporary.path("out.def.gz");

@@ -24,12 +24,25 @@ target_link_libraries(eccdb_binary_database_archive_test
     eccdb_binary_import
     eccdb_lef_export
     eccdb_lef_import
+    eccdb_test_fixtures
     GTest::gtest_main
 )
 
 include(GoogleTest)
 gtest_discover_tests(eccdb_library_value_archive_test)
 gtest_discover_tests(eccdb_binary_database_archive_test)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(eccdb_binary_writer_failure_test BinaryWriterFailureTest.cpp)
+  eccdb_storage_target(eccdb_binary_writer_failure_test)
+  target_include_directories(eccdb_binary_writer_failure_test PRIVATE ../def)
+  target_link_libraries(eccdb_binary_writer_failure_test PRIVATE
+    eccdb_binary_v3_objects eccdb_binary_v3 ZLIB::ZLIB GTest::gtest_main)
+  foreach(call IN ITEMS compress2 XXH3_createState XXH3_128bits_reset XXH3_128bits_update)
+    target_link_options(eccdb_binary_writer_failure_test PRIVATE "LINKER:--wrap=${call}")
+  endforeach()
+  gtest_discover_tests(eccdb_binary_writer_failure_test PROPERTIES TIMEOUT 30)
+endif()
 
 add_executable(eccdb_antenna_binary_archive_test
   AntennaBinaryArchiveTest.cpp
@@ -71,6 +84,7 @@ if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
       eccdb_def_export
       eccdb_def_import
       eccdb_lef_import
+      eccdb_test_fixtures
       GTest::gtest_main
   )
   gtest_discover_tests(eccdb_design_binary_database_archive_test)
@@ -79,8 +93,8 @@ endif()
 if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
   add_executable(eccdb_binary_v3_archive_test BinaryV3ArchiveTest.cpp)
   eccdb_storage_target(eccdb_binary_v3_archive_test)
-  target_include_directories(eccdb_binary_v3_archive_test PRIVATE ../def)
-  target_link_libraries(eccdb_binary_v3_archive_test PRIVATE eccdb_binary_v3 eccdb_hierarchy
+  target_include_directories(eccdb_binary_v3_archive_test PRIVATE ../def ../../differential)
+  target_link_libraries(eccdb_binary_v3_archive_test PRIVATE eccdb_test_fixtures eccdb_binary_v3 eccdb_hierarchy
     eccdb_lef_import eccdb_lef_export eccdb_def_import eccdb_def_export GTest::gtest_main)
   gtest_discover_tests(eccdb_binary_v3_archive_test DISCOVERY_MODE PRE_TEST)
 endif()
