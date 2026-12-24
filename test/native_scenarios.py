@@ -630,6 +630,40 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
     invalid = place_db.apply_buffer_actions(actions, "0" * 64)
     if invalid["ok"] or invalid["failed_count"] != 1 or place_db.native_state_dirty:
         raise AssertionError(f"invalid buffer digest was not rejected atomically: {invalid}")
+
+    # Declared buffer pins are resolved against the master before the batch is
+    # allowed to write anything, so a pin the master does not carry and two
+    # declarations naming the same pin both leave the native snapshot untouched.
+    def require_pin_rejection(rejected: dict[str, Any], expected_reason: str, label: str) -> None:
+        reasons = [str(item.get("reason", "")) for item in rejected.get("rejected_actions", [])]
+        if (
+            rejected.get("ok")
+            # A preflight refusal counts as rejected, never as failed: nothing
+            # was attempted, so failed_count stays at zero.
+            or rejected.get("rejected_count") != 1
+            or rejected.get("failed_count") != 0
+            or rejected.get("topology_mutated")
+            or place_db.native_state_dirty
+            or place_db.native_mutation_epoch != 0
+            or not any(expected_reason in reason for reason in reasons)
+        ):
+            raise AssertionError(f"{label} was not refused before mutation: {rejected}")
+
+    unknown_pin_actions = [dict(action, buffer_input_pin_name="__not_a_signal_pin__")]
+    require_pin_rejection(
+        place_db.apply_buffer_actions(unknown_pin_actions, _buffer_action_digest(unknown_pin_actions)),
+        "signal input of the master",
+        "a buffer input pin absent from the master",
+    )
+    shared_pin_actions = [
+        dict(action, buffer_input_pin_name="A", buffer_output_pin_name="A"),
+    ]
+    require_pin_rejection(
+        place_db.apply_buffer_actions(shared_pin_actions, _buffer_action_digest(shared_pin_actions)),
+        "must differ",
+        "identical buffer input and output pins",
+    )
+
     rollback_actions = [action, dict(action, action_id=1)]
     rollback = place_db.apply_buffer_actions(
         rollback_actions, _buffer_action_digest(rollback_actions)
