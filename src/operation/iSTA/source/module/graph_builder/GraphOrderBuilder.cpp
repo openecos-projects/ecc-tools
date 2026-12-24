@@ -136,7 +136,7 @@ void GraphOrderBuilder::cutLoops()
   };
   std::vector<GraphVertex>& vertices = _graph.vertices();
   std::vector<GraphColor> colors(vertices.size(), GraphColor::kNone);
-  const std::vector<char> clock_tree = findClockTree();
+  std::vector<char> clock_tree;
   int32_t enable_num = 0;
   int32_t latch_num = 0;
   int32_t combinational_num = 0;
@@ -167,6 +167,10 @@ void GraphOrderBuilder::cutLoops()
       }
       if (colors[sink_idx] != GraphColor::kGray) {
         continue;
+      }
+      // Classify clocks only for cyclic graphs, before the first cut changes reachability.
+      if (clock_tree.empty()) {
+        clock_tree = findClockTree();
       }
       // Loop arcs: the closing arc, then the entry arc of each step back to the sink.
       const std::size_t closing = stack.size();
