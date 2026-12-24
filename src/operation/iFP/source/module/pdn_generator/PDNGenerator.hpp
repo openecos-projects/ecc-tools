@@ -62,12 +62,12 @@ class PDNGenerator
   // function
 
   void generatePDN(PGModel& pg_model);
-  void pruneDeadEndStripes();
   void trimStripeEnds(bool preserve_io_core_ends = true, const std::string& report_name = "stripe_trim.rpt");
   void trimDanglingFollowPins();
-  void pruneUnneededMacroGapStripes();
+  void pruneRedundantStripes(const PGModel& pg_model);
 
   void buildPGNet(PGModel& pg_model);
+  void classifyDedicatedPGNets(PGModel& pg_model);
   void resolveIOCoreConnectDefaults(PGModel& pg_model);
   PGNet& getPGNet(std::string net_name);
 
@@ -77,9 +77,9 @@ class PDNGenerator
   void mergeOverlappingViaStacks();
   RoutingLayer* findRoutingLayer(std::string layer_name);
   void addLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
-                      int32_t end_y, bool mark_macro_gap_candidates = false);
+                      int32_t end_y, bool mark_macro_cut_candidates = false);
   void addUnblockedLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y,
-                               int32_t end_x, int32_t end_y, bool macro_gap_candidate = false);
+                               int32_t end_x, int32_t end_y, bool macro_cut_candidate = false);
   std::vector<std::pair<int32_t, int32_t>> getMacroBlockageIntervalList(std::string layer_name, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
                                                                         int32_t end_y, bool allow_perimeter_channel = true);
   PlanarRect getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing = 0, bool allow_perimeter_channel = true);
@@ -105,6 +105,7 @@ class PDNGenerator
 
   void buildIOCoreConnect(PGModel& pg_model);
   void buildMacroConnect(PGModel& pg_model);
+  void buildDedicatedPGConnect(PGModel& pg_model);
 
   void repairPGConnectivity(PGModel& pg_model);
   std::string getRepairStripeLayerName();
@@ -128,6 +129,7 @@ class PDNGenerator
                             const std::string& top_layer_name, int32_t repair_width, const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry,
                             const PGCutGeometryIndex& cut_geometry, const RepairObstacles& obstacles);
   void validatePGConnectivity(PGModel& pg_model);
+  void validateDedicatedPGConnectivity(PGModel& pg_model);
   std::vector<bool> getSupplyReachability(const PGModel& pg_model);
   PGConnectivity buildPGConnectivity();
 

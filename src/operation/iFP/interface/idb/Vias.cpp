@@ -892,6 +892,19 @@ std::vector<std::string> FPInterface::getPGViaCutLayerNames(const std::string& b
   return names;
 }
 
+std::pair<int32_t, int32_t> FPInterface::getPGViaCutPitch(const std::string& cut_layer_name)
+{
+  auto* idb_layout = dmInst->get_idb_layout();
+  if (idb_layout == nullptr || idb_layout->get_layers() == nullptr) {
+    return {0, 0};
+  }
+  auto* cut = dynamic_cast<idb::IdbLayerCut*>(idb_layout->get_layers()->find_layer(cut_layer_name));
+  if (cut == nullptr) {
+    return {0, 0};
+  }
+  return resolveCutPitch(cut, cut->get_via_rule());
+}
+
 PGCutSpacingRule FPInterface::getCutLayerSpacingRule(const std::string& cut_layer_name)
 {
   auto* layout = dmInst->get_idb_layout();
@@ -1398,6 +1411,16 @@ void FPInterface::adjustPGLineSegmentListByViaEnclosure()
     return;
   }
   extendStripesForVias(FPDM.getDatabase().get_pg_segment_list(), _adjusted_via_count, [this](PGSegment& segment) { return getPGViaShapes(segment); });
+}
+
+void FPInterface::applyViaEnclosureAdjustment(std::vector<PGSegment>& segments)
+{
+  auto* layout = dmInst->get_idb_layout();
+  if (layout == nullptr || layout->get_layers() == nullptr) {
+    return;
+  }
+  size_t adjusted = 0;
+  extendStripesForVias(segments, adjusted, [this](PGSegment& segment) { return getPGViaShapes(segment); });
 }
 
 bool FPInterface::adjustLineSegmentByViaEnclosure(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y,

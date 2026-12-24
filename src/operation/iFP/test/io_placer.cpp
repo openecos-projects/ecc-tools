@@ -577,6 +577,339 @@ bool testSignalPins(const std::string& directory)
   return passed;
 }
 
+bool testMacroAffiliatedPadClustering(const std::string& directory)
+{
+  auto setup_case = [&](int32_t die_w, int32_t die_h, bool place_macro, int32_t mx, int32_t my) {
+    initRing(directory, die_w, die_h, 10000, 10000, {1000, 5000, 10000});
+    auto& db = FPDM.getDatabase();
+    auto& config = FPDM.getConfig();
+    config.io_cell_power_spacing_micron = 150.0;
+    config.core_power_net = "VDD";
+    config.core_ground_net = "VSS";
+
+    addMaster("ANA_MACRO", 80000, 60000);
+    addMaster("MUX_CELL", 2000, 2000);
+
+    auto add_net = [&](const std::string& name, std::initializer_list<std::pair<std::string, std::string>> pins, bool is_pg = false, bool is_pwr = false,
+                       bool is_gnd = false) {
+      auto& net = db.get_net_list().emplace_back();
+      net.set_name(name);
+      net.set_pdn(is_pg);
+      net.set_power(is_pwr);
+      net.set_ground(is_gnd);
+      for (const auto& [inst_name, pin_name] : pins) {
+        auto& np = net.get_net_pin_list().emplace_back();
+        np.set_instance_name(inst_name);
+        np.set_pin_name(pin_name);
+      }
+      net.set_pin_num(static_cast<int32_t>(net.get_net_pin_list().size()));
+    };
+
+    // Add an analog macro with East-facing PG pins and North-facing signal pins.
+    db.get_instance_name_to_idx_map()["u_pll"] = db.get_instance_list().size();
+    auto& pll = db.get_instance_list().emplace_back();
+    pll.set_name("u_pll");
+    pll.set_master_name("ANA_MACRO");
+    pll.set_macro(true);
+    pll.set_from_netlist(true);
+    if (place_macro) {
+      pll.set_placed(true);
+      pll.set_fixed(true);
+      pll.set_coord(mx, my);
+      pll.set_bounding_rect(mx, my, mx + 80000, my + 60000);
+      auto add_pin = [&](const std::string& pname, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        InstancePinShape s;
+        s.set_pin_name(pname);
+        s.set_layer_name("MET5");
+        s.set_rect(mx + x0, my + y0, mx + x1, my + y1);
+        pll.get_pin_shape_list().push_back(s);
+      };
+      add_pin("AVDD", 0, 5000, 80000, 25000);
+      add_pin("AVSS", 40000, 30000, 80000, 50000);
+      add_pin("REFCLK", 50000, 59000, 52000, 60000);
+      add_pin("EN", 30000, 59000, 32000, 60000);
+      add_pin("CKOUT", 0, 28000, 2000, 30000);
+    }
+
+    // Add clock-mux glue cell between u_pll/CKOUT and two clock pads (2-hop affinity).
+    db.get_instance_name_to_idx_map()["u_clkmux"] = db.get_instance_list().size();
+    auto& mux = db.get_instance_list().emplace_back();
+    mux.set_name("u_clkmux");
+    mux.set_master_name("MUX_CELL");
+    mux.set_from_netlist(true);
+
+    // Interleave PLL pads and digital pads in instance_list to verify clustering is order-independent.
+    for (int32_t i = 0; i < 12; ++i) {
+      addPad("dig_" + std::to_string(i));
+      if (i == 1) addPad("ana_avdd");
+      if (i == 3) addPad("ana_avss");
+      if (i == 5) addPad("ana_refclk");
+      if (i == 7) addPad("ana_en");
+      if (i == 9) addPad("clk_ext");
+      if (i == 11) addPad("clk_sel");
+    }
+
+    add_net("ANA_AVDD", {{"ana_avdd", "AVDDI"}, {"u_pll", "AVDD"}}, true, true, false);
+    add_net("ANA_AVSS", {{"ana_avss", "AVSSI"}, {"u_pll", "AVSS"}}, true, false, true);
+    add_net("n_refclk", {{"ana_refclk", "C"}, {"u_pll", "REFCLK"}});
+    add_net("n_en", {{"ana_en", "C"}, {"u_pll", "EN"}});
+    add_net("n_ckout", {{"u_pll", "CKOUT"}, {"u_clkmux", "B"}});
+    add_net("n_clk_ext", {{"clk_ext", "C"}, {"u_clkmux", "A"}});
+    add_net("n_clk_sel", {{"clk_sel", "C"}, {"u_clkmux", "S"}});
+  };
+
+  auto pad_side = [](const Instance& inst, const PlanarRect& die) -> int32_t {
+    const auto& r = inst.get_bounding_rect();
+    if (r.get_ll_y() == die.get_ll_y()) return 0;  // bottom
+    if (r.get_ur_x() == die.get_ur_x()) return 1;  // right
+    if (r.get_ur_y() == die.get_ur_y()) return 2;  // top
+    if (r.get_ll_x() == die.get_ll_x()) return 3;  // left
+    return -1;
+  };
+
+  bool passed = true;
+  const std::vector<std::string> cluster_names{"ana_avdd", "ana_avss", "ana_refclk", "ana_en", "clk_ext", "clk_sel"};
+
+  // 1. Placed macro near far end of right edge: all 6 affiliated pads cluster on right edge
+  //    and shift upward via leading fillers to face the macro directly.
+  setup_case(500000, 500000, true, 380000, 340000);
+  passed = check(planAndPlace(), "Placed macro clustering must fit and close IO ring") && passed;
+  {
+    const auto& db = FPDM.getDatabase();
+    const auto& die = db.get_die();
+    const auto& idx_map = db.get_instance_name_to_idx_map();
+    int32_t min_y = INT32_MAX, max_y = INT32_MIN;
+    for (const auto& name : cluster_names) {
+      const auto& inst = db.get_instance_list()[idx_map.at(name)];
+      passed = check(pad_side(inst, die) == 1, "Affiliated pad " + name + " must be placed on macro's nearest right edge") && passed;
+      min_y = std::min(min_y, inst.get_bounding_rect().get_ll_y());
+      max_y = std::max(max_y, inst.get_bounding_rect().get_ur_y());
+    }
+    const int32_t cluster_span = max_y - min_y;
+    const int32_t cluster_mid = (min_y + max_y) / 2;
+    passed = check(cluster_span == 60000, "All 6 affiliated pads must be strictly contiguous without power-package splitting") && passed;
+    passed = check(std::abs(cluster_mid - 370000) <= 40000, "Leading fillers must align placed macro cluster directly opposite the macro") && passed;
+
+    std::array<int32_t, 4> dig_counts{};
+    for (int32_t i = 0; i < 12; ++i) {
+      const auto& inst = db.get_instance_list()[idx_map.at("dig_" + std::to_string(i))];
+      const int32_t s = pad_side(inst, die);
+      if (s >= 0) ++dig_counts[s];
+    }
+    passed = check(dig_counts[1] == 0 && dig_counts[0] == 4 && dig_counts[2] == 4 && dig_counts[3] == 4,
+                   "Unclustered digital pads must balance across the remaining 3 edges")
+             && passed;
+  }
+
+  // 2. Unplaced macro (pre-floorplan): all 6 affiliated pads still cluster contiguously on one edge.
+  setup_case(500000, 500000, false, 0, 0);
+  passed = check(planAndPlace(), "Unplaced macro clustering must fit and close IO ring") && passed;
+  {
+    const auto& db = FPDM.getDatabase();
+    const auto& die = db.get_die();
+    const auto& idx_map = db.get_instance_name_to_idx_map();
+    const int32_t first_side = pad_side(db.get_instance_list()[idx_map.at(cluster_names.front())], die);
+    passed = check(first_side >= 0, "Unplaced cluster must be assigned to a valid ring edge") && passed;
+    for (const auto& name : cluster_names) {
+      const auto& inst = db.get_instance_list()[idx_map.at(name)];
+      passed = check(pad_side(inst, die) == first_side, "Unplaced macro pad " + name + " must share one edge with its cluster") && passed;
+    }
+  }
+
+  // 3. Tight die where 6-pad cluster (60 um) exceeds single-side signal budget (40 um):
+  //    wraps contiguously across the macro's shared corner without failing ring closure.
+  setup_case(70000, 70000, true, 15000, 15000);
+  FPDM.getDatabase().get_instance_list()[FPDM.getDatabase().get_instance_name_to_idx_map().at("u_pll")].set_bounding_rect(35000, 15000, 55000, 35000);
+  passed = check(planAndPlace(), "Corner-wrapped macro cluster must close ring cleanly") && passed;
+
+  // 3b. Power-package-aware cluster capacity: when a cluster exceeds target_group_spacing
+  //     and would need 2 power packages on one side (overflowing line_length), it must wrap
+  //     around the shared corner without expanding the die or splitting a power package inside.
+  {
+    initRing(directory, 220000, 220000, 20000, 10000, {1000, 5000, 10000});
+    auto& db = FPDM.getDatabase();
+    auto& config = FPDM.getConfig();
+    // line_length = 220 - 40 = 180 um, single power package = 20 um (VDD + VSS), spacing = 100 um.
+    // 15-pad cluster = 150 um <= 180 - 20 (160), so naive single-package cap would keep all 15
+    // pads on one side, then insert 2 power packages (150 + 40 = 190 > 180) and overflow the die.
+    config.io_cell_power_spacing_micron = 100.0;
+    config.core_power_net = "VDD";
+    config.core_ground_net = "VSS";
+    addMaster("BIG_ANA", 40000, 40000);
+    db.get_instance_name_to_idx_map()["u_big_ana"] = db.get_instance_list().size();
+    auto& macro = db.get_instance_list().emplace_back();
+    macro.set_name("u_big_ana");
+    macro.set_master_name("BIG_ANA");
+    macro.set_macro(true);
+    macro.set_from_netlist(true);
+    macro.set_placed(true);
+    macro.set_fixed(true);
+    macro.set_coord(25000, 155000);
+    macro.set_bounding_rect(25000, 155000, 65000, 195000);
+    for (int32_t i = 0; i < 15; ++i) {
+      const std::string pad_name = "ana_sig_" + std::to_string(i);
+      const std::string pin_name = "P" + std::to_string(i);
+      addPad(pad_name);
+      InstancePinShape shape;
+      shape.set_pin_name(pin_name);
+      shape.set_layer_name("MET5");
+      shape.set_rect(25000 + i * 2500, 194000, 26000 + i * 2500, 195000);
+      macro.get_pin_shape_list().push_back(shape);
+      auto& net = db.get_net_list().emplace_back();
+      net.set_name("n_ana_" + std::to_string(i));
+      auto& p0 = net.get_net_pin_list().emplace_back();
+      p0.set_instance_name(pad_name);
+      p0.set_pin_name("C");
+      auto& p1 = net.get_net_pin_list().emplace_back();
+      p1.set_instance_name("u_big_ana");
+      p1.set_pin_name(pin_name);
+      net.set_pin_num(2);
+    }
+    for (int32_t i = 0; i < 15; ++i) {
+      addPad("dig_pad_" + std::to_string(i));
+    }
+    IOCellPlacer placer(config);
+    const auto report = placer.checkCapacity();
+    passed = check(report.fits, "Power-package-aware corner wrapping must fit without expanding die") && passed;
+    passed = check(planAndPlace(), "Power-package-aware corner-wrapped cluster must place cleanly") && passed;
+    int32_t top_cnt = 0;
+    int32_t left_cnt = 0;
+    for (int32_t i = 0; i < 15; ++i) {
+      const auto& inst = db.get_instance_list()[db.get_instance_name_to_idx_map().at("ana_sig_" + std::to_string(i))];
+      const int32_t s = pad_side(inst, db.get_die());
+      top_cnt += (s == 2);
+      left_cnt += (s == 3);
+    }
+    passed = check(top_cnt > 0 && left_cnt > 0 && top_cnt + left_cnt == 15,
+                   "Oversized macro cluster must split across TOP and LEFT corner sides")
+             && passed;
+    passed = check(report.sides[2].group_count == 1 && report.sides[3].group_count == 1,
+                   "Wrapped cluster slices must stay within spacing without inserting mid-cluster power packages")
+             && passed;
+  }
+
+  // 4. Non-abutting PG filler (e.g. width=2000 whose VDD pin stops at x=1000) is skipped
+  //    in favor of continuous fillers (width=1000) that preserve the same GCD.
+  initRing(directory, 52000, 52000, 10000, 10000, {1000, 2000, 5000});
+  {
+    auto& masters = FPDM.getDatabase().get_cell_master_map();
+    auto add_pg = [&](const std::string& mname, int32_t x0, int32_t x1) {
+      InstancePinShape s;
+      s.set_pin_name("VDD");
+      s.set_layer_name("MET4");
+      s.set_rect(x0, 0, x1, 1000);
+      masters.at(mname).get_pg_pin_shapes().push_back(s);
+    };
+    add_pg("FILL_5000", 0, 5000);
+    add_pg("FILL_2000", 0, 1000);  // broken right abutment!
+    add_pg("FILL_1000", 0, 1000);
+  }
+  passed = check(planAndPlace() && checkClosedRing(), "Ring must close cleanly using continuous fillers") && passed;
+  for (const auto& inst : FPDM.getDatabase().get_instance_list()) {
+    if (!inst.is_delete_instance() && inst.get_placed()) {
+      passed = check(inst.get_master_name() != "FILL_2000", "Broken-abutment filler FILL_2000 must be skipped") && passed;
+    }
+  }
+  return passed;
+}
+
+bool testIOPadSourceValidation(const std::string& directory)
+{
+  bool passed = true;
+
+  auto setup_source_ring = [&](const nlohmann::json& definition, bool load_routing_layers) {
+    initRing(directory, 100000, 100000, 10000, 10000, {1000, 5000});
+    auto& db = FPDM.getDatabase();
+    auto& pwr = db.get_cell_master_map().at("POWER");
+    InstancePinShape pwr_shape;
+    pwr_shape.set_pin_name("VDD");
+    pwr_shape.set_layer_name("MET4");
+    pwr_shape.set_rect(2000, 4000, 8000, 8000);
+    pwr.get_pg_pin_shapes().push_back(pwr_shape);
+
+    addMaster("ANA_PAD", 10000, 10000);
+    auto& ana = db.get_cell_master_map().at("ANA_PAD");
+    InstancePinShape ana_shape;
+    ana_shape.set_pin_name("AVDDI");
+    ana_shape.set_layer_name("MET4");
+    ana_shape.set_rect(2000, 4000, 8000, 8000);
+    ana.get_pg_pin_shapes().push_back(ana_shape);
+
+    if (load_routing_layers) {
+      RoutingLayer met4;
+      met4.set_name("MET4");
+      met4.set_order(4);
+      db.get_routing_layer_name_to_idx_map()["MET4"] = 0;
+      db.get_routing_layer_list().push_back(met4);
+      RoutingLayer met5;
+      met5.set_name("MET5");
+      met5.set_order(5);
+      db.get_routing_layer_name_to_idx_map()["MET5"] = 1;
+      db.get_routing_layer_list().push_back(met5);
+    }
+
+    auto& cfg = FPDM.getConfig();
+    std::ofstream(cfg.io_cell_definition_file) << definition.dump();
+  };
+
+  auto base_def = nlohmann::json::parse(R"({
+    "corner": {"master": "CORNER"},
+    "power_members": [{"master": "POWER", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [5.0, 6.0]}}],
+    "pad_sources": [
+      {"master": "ANA_PAD", "pin": "AVDDI", "source": {"layer": "MET4", "anchor_um": [5.0, 6.0]}},
+      {"master": "ABSENT_OPT_PAD", "pin": "AUX", "source": {"layer": "MET4", "anchor_um": [5.0, 6.0]}}
+    ],
+    "signal_masters": ["SIGNAL"],
+    "filler_masters": [{"master": "FILL_1000", "width_micron": 1.0}, {"master": "FILL_5000", "width_micron": 5.0}]
+  })");
+
+  // 1. Valid power_members[].source and pad_sources[] must pass pre-floorplan validation even without routing layers loaded.
+  setup_source_ring(base_def, false);
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    const auto report = placer.checkCapacity();
+    passed = check(report.fits, "Valid IO pad source declarations must pass pre-floorplan validation without routing layers") && passed;
+  }
+
+  auto expect_validation_error = [&](const nlohmann::json& bad_def, bool load_layers, const std::string& label) {
+    setup_source_ring(bad_def, load_layers);
+    bool threw = false;
+    try {
+      IOCellPlacer placer(FPDM.getConfig());
+      (void) placer.checkCapacity();
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Expected IO definition validation failure for: " + label) && passed;
+  };
+
+  // 2. Anchor outside LEF pin geometry must fail early during IO definition validation.
+  {
+    auto def = base_def;
+    def["power_members"][0]["source"]["anchor_um"] = {5.0, 1.0};
+    expect_validation_error(def, false, "power_members anchor outside pin shape");
+  }
+  // 3. Pin with no geometry on declared source.layer must fail early.
+  {
+    auto def = base_def;
+    def["pad_sources"][0]["source"]["layer"] = "MET5";
+    expect_validation_error(def, true, "pad_sources pin missing on source.layer");
+  }
+  // 4. Unknown routing layer must fail when routing layers are loaded.
+  {
+    auto def = base_def;
+    def["power_members"][0]["source"]["layer"] = "MET99";
+    expect_validation_error(def, true, "unknown routing layer when tech layers loaded");
+  }
+  // 5. Duplicate (master, pin) across power_members and pad_sources must fail early.
+  {
+    auto def = base_def;
+    def["pad_sources"].push_back({{"master", "POWER"}, {"pin", "VDD"}, {"source", {{"layer", "MET4"}, {"anchor_um", {5.0, 6.0}}}}});
+    expect_validation_error(def, false, "duplicate (master, pin) across power_members and pad_sources");
+  }
+  return passed;
+}
+
 }  // namespace
 }  // namespace ifp
 
@@ -602,6 +935,8 @@ int main(int argc, char* argv[])
   passed = ifp::testNetlistInstanceNames(directory) && passed;
   passed = ifp::testPowerOrderAndForbiddenAdjacencies(directory) && passed;
   passed = ifp::testSignalPins(directory) && passed;
+  passed = ifp::testMacroAffiliatedPadClustering(directory) && passed;
+  passed = ifp::testIOPadSourceValidation(directory) && passed;
   ifp::FPInterface::destroyInst();
   ifp::DataManager::destroyInst();
   ifp::Utility::destroyInst();

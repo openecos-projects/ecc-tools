@@ -15,6 +15,8 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 
+#include <fnmatch.h>
+
 #include <algorithm>
 #include <boost/polygon/polygon.hpp>
 #include <fstream>
@@ -193,8 +195,39 @@ void FPInterface::input(std::map<std::string, std::any>& config_map)
       net.set_pin_num(0);
       FPLOG.info(Loc::current(), "Created missing IO supply net '", name, "'.");
     };
+    auto pattern_matches = [](const std::string& pattern, const std::string& value) {
+      return pattern == "*" || fnmatch(pattern.c_str(), value.c_str(), 0) == 0;
+    };
+    const auto& db = FPDM.getDatabase();
+    const auto& masters = db.get_cell_master_map();
+    const std::set<std::string> required_nets(config.pg_required_net_list.begin(), config.pg_required_net_list.end());
+    auto rule_has_target = [&](const PGGlobalConnect& rule) {
+      if ((rule.get_instance_pattern() == "*" && rule.get_master_pattern() == "*") || required_nets.contains(rule.get_net_name())) {
+        return true;
+      }
+      for (const Instance& instance : db.get_instance_list()) {
+        if (instance.is_delete_instance() || !pattern_matches(rule.get_instance_pattern(), instance.get_name())
+            || !pattern_matches(rule.get_master_pattern(), instance.get_master_name())) {
+          continue;
+        }
+        if (const auto it = masters.find(instance.get_master_name()); it != masters.end()) {
+          if (it->second.get_pg_pin_types().contains(rule.get_pin_name())) {
+            return true;
+          }
+        } else {
+          for (const auto& shape : instance.get_pin_shape_list()) {
+            if (shape.get_pin_name() == rule.get_pin_name()) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
     for (const PGGlobalConnect& rule : config.pg_connect_list) {
-      ensure_supply(rule.get_net_name(), rule.get_net_type() == PGNetType::kPower ? idb::IdbConnectType::kPower : idb::IdbConnectType::kGround);
+      if (rule_has_target(rule)) {
+        ensure_supply(rule.get_net_name(), rule.get_net_type() == PGNetType::kPower ? idb::IdbConnectType::kPower : idb::IdbConnectType::kGround);
+      }
     }
     ensure_supply(config.core_power_net, idb::IdbConnectType::kPower);
     ensure_supply(config.core_ground_net, idb::IdbConnectType::kGround);
@@ -458,6 +491,19 @@ std::vector<InstancePinShape> FPInterface::getPlacedPinCutShapes(const Instance&
                                       center.get_y() + cut.get_ur_y());
   }
   return placed;
+}
+
+PlanarCoord FPInterface::transformMasterPoint(const Instance& instance, const CellMaster& master, int32_t local_x, int32_t local_y)
+{
+  const idb::IdbOrient idb_orient = unwrapPlacementOrientation(instance.get_orient());
+  if (idb_orient == idb::IdbOrient::kNone) {
+    FPLOG.error(Loc::current(), "Unsupported placement orientation for instance '", instance.get_name(), "'.");
+  }
+  idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
+  idb::IdbOrientTransform transform(idb_orient, &origin, master.get_width(), master.get_height());
+  idb::IdbCoordinate<int32_t> point(instance.get_x() + local_x, instance.get_y() + local_y);
+  transform.transformCoordinate(&point);
+  return PlanarCoord(point.get_x(), point.get_y());
 }
 
 std::vector<PGDesignCutObstacle> FPInterface::getDesignCutObstacles(const std::set<std::string>& replaced_special_nets)
@@ -849,6 +895,153 @@ void FPInterface::wrapIOPinList()
     }
     io_pin_list.push_back(io_pin);
   }
+}
+
+bool FPInterface::hasExistingPGRouting(const std::string& net_name)
+{
+  auto* design = dmInst->get_idb_design();
+  if (design == nullptr || net_name.empty()) {
+    return false;
+  }
+  if (auto* special_nets = design->get_special_net_list(); special_nets != nullptr) {
+    if (auto* special = special_nets->find_net(net_name); special != nullptr && special->get_segment_num() > 0) {
+      return true;
+    }
+  }
+  if (auto* regular_nets = design->get_net_list(); regular_nets != nullptr) {
+    if (auto* regular = regular_nets->find_net(net_name); regular != nullptr && regular->get_segment_num() > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<RetainedObstacle> FPInterface::getRetainedRoutingObstacles()
+{
+  std::vector<RetainedObstacle> obstacles;
+  auto* design = dmInst->get_idb_design();
+  if (design == nullptr) {
+    return obstacles;
+  }
+  auto append_rect = [&](idb::IdbLayer* layer, const std::string& net_name, const idb::IdbRect& rect, int32_t min_spacing = 0) {
+    if (layer == nullptr || (!layer->is_routing() && !layer->is_cut())) {
+      return;
+    }
+    if (rect.get_low_x() >= rect.get_high_x() || rect.get_low_y() >= rect.get_high_y()) {
+      return;
+    }
+    obstacles.push_back(
+        {layer->get_name(), net_name, rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y(), std::max(0, min_spacing), layer->is_cut()});
+  };
+  auto append_via = [&](idb::IdbVia& via, const std::string& net_name) {
+    auto visit_shape = [&](idb::IdbLayerShape shape) {
+      auto* layer = shape.get_layer();
+      if (layer == nullptr) {
+        return;
+      }
+      for (auto* rect : shape.get_rect_list()) {
+        if (rect != nullptr) {
+          append_rect(layer, net_name, *rect);
+        }
+      }
+    };
+    visit_shape(via.get_bottom_layer_shape());
+    visit_shape(via.get_cut_layer_shape());
+    visit_shape(via.get_top_layer_shape());
+  };
+  auto append_special_wires = [&](idb::IdbSpecialWireList* wire_list, const std::string& net_name) {
+    if (wire_list == nullptr) {
+      return;
+    }
+    for (auto* wire : wire_list->get_wire_list()) {
+      if (wire == nullptr) {
+        continue;
+      }
+      for (auto* segment : wire->segments()) {
+        if (segment == nullptr) {
+          continue;
+        }
+        if (auto* layer = segment->get_layer(); layer != nullptr && layer->is_routing()) {
+          for (const auto& rect : segment->get_metal_rects()) {
+            append_rect(layer, net_name, rect);
+          }
+        }
+        for (auto* placement : segment->get_via_list()) {
+          if (placement != nullptr && placement->peek_instance() != nullptr) {
+            append_via(*placement, net_name);
+          }
+        }
+      }
+    }
+  };
+  auto append_regular_wires = [&](idb::IdbRegularWireList* wire_list, const std::string& net_name) {
+    if (wire_list == nullptr) {
+      return;
+    }
+    for (auto* wire : wire_list->get_wire_list()) {
+      if (wire == nullptr || (!wire->is_fixed() && wire->get_wire_statement() != idb::IdbWiringStatement::kCover)) {
+        continue;
+      }
+      for (auto* segment : wire->segments()) {
+        if (segment == nullptr) {
+          continue;
+        }
+        if (auto* layer = segment->get_layer(); layer != nullptr && layer->is_routing()) {
+          if (segment->is_rect() && segment->get_delta_rect() != nullptr) {
+            append_rect(layer, net_name, segment->get_segment_rect());
+          }
+          segment->for_each_wire_rect([&](size_t, const idb::IdbRect& rect) { append_rect(layer, net_name, rect); });
+        }
+        for (auto* placement : segment->get_via_list()) {
+          if (placement != nullptr && placement->peek_instance() != nullptr) {
+            append_via(*placement, net_name);
+          }
+        }
+      }
+    }
+  };
+
+  if (auto* blockages = design->get_blockage_list(); blockages != nullptr) {
+    for (auto* blockage : blockages->get_blockage_list()) {
+      auto* route = dynamic_cast<idb::IdbRoutingBlockage*>(blockage);
+      if (route == nullptr || route->is_except_pgnet()) {
+        continue;
+      }
+      auto* layer = route->get_layer();
+      if (layer == nullptr) {
+        continue;
+      }
+      int32_t spacing = std::max(0, route->get_min_spacing());
+      if (route->get_effective_width() > 0 && layer->is_routing()) {
+        spacing = std::max(spacing, getRoutingLayerSpacing(layer->get_name(), route->get_effective_width()));
+      }
+      for (auto* rect : route->get_rect_list()) {
+        if (rect != nullptr) {
+          append_rect(layer, "", *rect, spacing);
+        }
+      }
+    }
+  }
+  if (auto* special_nets = design->get_special_net_list(); special_nets != nullptr) {
+    for (auto* net : special_nets->get_net_list()) {
+      if (net != nullptr && net->get_segment_num() > 0) {
+        append_special_wires(net->get_wire_list(), net->get_net_name());
+      }
+    }
+  }
+  if (auto* regular_nets = design->get_net_list(); regular_nets != nullptr) {
+    for (auto* net : regular_nets->get_net_list()) {
+      if (net == nullptr) {
+        continue;
+      }
+      const std::string net_name = net->is_pdn() ? net->get_net_name() : "";
+      append_regular_wires(net->get_wire_list(), net_name);
+      if (net->has_special_wires()) {
+        append_special_wires(net->get_special_wire_list(), net_name);
+      }
+    }
+  }
+  return obstacles;
 }
 
 }  // namespace ifp
