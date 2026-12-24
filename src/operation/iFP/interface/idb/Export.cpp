@@ -77,6 +77,12 @@ inline std::set<std::string> nonPowerPadMasters(const Config& config)
   if (definition.contains("corner")) {
     excluded.insert(definition.at("corner").at("master").get<std::string>());
   }
+  if (definition.contains("bond_pads") && definition["bond_pads"].is_object() && definition["bond_pads"].contains("masters")
+      && definition["bond_pads"]["masters"].is_object()) {
+    for (const auto& [master_name, _] : definition["bond_pads"]["masters"].items()) {
+      excluded.insert(master_name);
+    }
+  }
   return excluded;
 }
 
