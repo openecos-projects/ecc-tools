@@ -8,19 +8,21 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
 
 #include "adapters/place/PlaceSession.h"
 #include "binary/v3/BinaryV3Archive.h"
-#include "def/DefDesignExporter.h"
 #include "connectivity/ConnectivityService.h"
+#include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
 #include "instance/InstanceService.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
 #include "session/ChipSession.h"
+#include "verilog/VerilogNetlistExporter.h"
 
 namespace {
 using namespace eccdb;
@@ -784,33 +786,256 @@ TEST_F(PlaceSessionTest, SizingRollsBackAnAppliedSwapWithoutPublishing)
   context.removeObserver(observer);
 }
 
-TEST_F(PlaceSessionTest, PartialBufferRemovalFailureInvalidatesCachedTables)
+TEST_F(PlaceSessionTest, BufferRemovalRejectsStaleConstraintsBeforeRemovingChildren)
 {
   auto& context = db->context();
   const auto& netlist = db->design().netlistStorage();
   ConnectivityService connectivity(context);
-  connectivity.connect(netlist.findInstanceTerm(driver, "A"), connectivity.createNet({.name = "in"}));
-  connectivity.connect(netlist.findInstanceTerm(sink, "Y"), connectivity.createNet({.name = "out"}));
-  // A stale constraint reference makes storage reject the driver destruction
-  // after its child has already been removed and its own pins disconnected.
+  const auto input = connectivity.createNet({.name = "in"});
+  const auto output = connectivity.createNet({.name = "out"});
+  connectivity.connect(netlist.findInstanceTerm(driver, "A"), input);
+  connectivity.connect(netlist.findInstanceTerm(sink, "Y"), output);
+  auto& constraints = db->design().constraintStorage();
+  const auto group = constraints.createGroup({.name = "other", .instances = {sink}});
+  const auto blockage = constraints.createBlockage(
+      {.flags = DesignBlockageFlag::kHasComponent, .component = sink, .geometry = {.rects = {{10, 20, 30, 40}}}});
   auto& registry = db->design().designRegistry().registry();
-  registry.get_or_emplace<DesignInstanceConstraintReferences>(driver.entity()).values.push_back(signal.entity());
+  auto& refs = registry.get_or_emplace<DesignInstanceConstraintReferences>(driver.entity()).values;
+  const auto before = session->physicalTable();
+  const auto revision = context.revision();
+  const auto epoch = db->design().designRegistry().instancesEpoch();
+  ChangeObserver observer;
+  context.addObserver(observer);
+  const std::array<std::string, 2> names{"driver", "sink"};
+  for (const auto stale : {signal.entity(), group.entity(), blockage.entity()}) {
+    refs = {stale};
+    EXPECT_THROW(session->removeBufferActions(names), std::logic_error);
+    EXPECT_EQ(db->design().designRegistry().instancesEpoch(), epoch);
+    EXPECT_EQ(netlist.findInstance("sink"), sink);
+    EXPECT_EQ(netlist.findInstance("driver"), driver);
+    EXPECT_EQ(netlist.findRegularNet("out"), output);
+    EXPECT_EQ(netlist.findRegularNet("signal"), signal);
+    EXPECT_EQ(session->physicalTable(), before);
+  }
+  refs.clear();
+  registry.emplace<DesignSpecialNetWildcard>(signal.entity());
+  EXPECT_THROW(session->removeBufferActions(names), std::logic_error);
+  registry.remove<DesignSpecialNetWildcard>(signal.entity());
+  auto& pins = registry.get<DesignInstanceTerms>(driver.entity()).values;
+  pins.push_back({});
+  EXPECT_THROW(session->removeBufferActions(names), std::logic_error);
+  pins.pop_back();
+  EXPECT_EQ(db->design().designRegistry().instancesEpoch(), epoch);
+  EXPECT_EQ(session->physicalTable(), before);
+  context.removeObserver(observer);
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(observer.before, 0u);
+  EXPECT_EQ(observer.after, 0u);
+}
+
+TEST_F(PlaceSessionTest, BufferRemovalRollsBackDeletedChildAndPartiallyRemovedParent)
+{
+  auto& context = db->context();
+  auto& design = db->design();
+  design.globalStorage().setDieArea({.boundary = {{0, 0}, {12000, 12000}}});
+  const auto& netlist = design.netlistStorage();
+  ConnectivityService connectivity(context);
+  session = std::make_unique<PlaceSession>(db, PlaceOptions{.publish_pin_order = true});
+  const auto cell = makeMaster("BUF_PG", 150);
+  const auto pg = db->library().masterTermStorage().createMasterTerm(
+      cell, {.name = "VDD", .direction = LibraryMasterTermDirection::kInOut, .use = LibraryMasterTermUse::kPower});
+  const auto out1 = connectivity.createBlockTerm({.name = "OUT1", .direction = DesignBlockTermDirection::kOutput});
+  const auto out2 = connectivity.createBlockTerm({.name = "OUT2", .direction = DesignBlockTermDirection::kOutput});
+  connectivity.connect(out1, signal);
+  connectivity.connect(out2, signal);
+  const PlaceBufferAction first{.action_id = "first",
+                                .source_net = "signal",
+                                .instance_name = "parent",
+                                .net_name = "branch",
+                                .master = "BUF_PG",
+                                .input_pin = "A",
+                                .output_pin = "Y",
+                                .sink_pins = {"OUT2", "sink:A", "OUT1"},
+                                .position = {100, 0}};
+  auto second = first;
+  second.action_id = "second";
+  second.parent_action_id = "first";
+  second.instance_name = "child";
+  second.net_name = "leaf";
+  second.position = {250, 200};
+  const std::array actions{first, second};
+  ASSERT_EQ(session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), 2u);
+  const auto parent = netlist.findInstance("parent");
+  const auto child = netlist.findInstance("child");
+  const auto branch = netlist.findRegularNet("branch");
+  const auto leaf = netlist.findRegularNet("leaf");
+  auto value = netlist.instance(child);
+  value.orientation = DesignOrientation::kFS;
+  value.flags |= DesignInstanceFlag::kHasRegionBounds | DesignInstanceFlag::kHasWeight;
+  value.region_bounds = {{100, 0, 600, 600}};
+  value.weight = 7;
+  InstanceService(context).update(child, value);
+  connectivity.setNetOptions(leaf, {.flags = DesignNetOptionsFlag::kHasOriginal, .original = "original"});
+  connectivity.setNetAliases(leaf, {.names = {"alt", "alt2"}});
+  const auto power = connectivity.createNet({.name = "power", .use = DesignSignalUse::kPower});
+  const auto special = connectivity.createNet({.name = "VDD", .use = DesignSignalUse::kPower}, true);
+  for (const auto id : {child, parent}) {
+    const auto pin = netlist.findInstanceTerm(id, pg);
+    connectivity.connect(pin, power);
+    connectivity.connect(pin, special);
+  }
+  design.netlistStorage().addSpecialNetWildcard(special, "VDD");
+  const auto child_input = netlist.findInstanceTerm(child, "A");
+  const auto child_output = netlist.findInstanceTerm(child, "Y");
+  const auto sink_input = netlist.findInstanceTerm(sink, "A");
+  connectivity.replaceNetConnections(leaf, std::array{sink_input, child_output}, std::array{out2, out1});
+
+  const auto layer = db->technology().createRoutingLayer(TechLayerInfo{.name = "M1"}, TechRoutingLayer{.width = 1});
+  const auto port = db->library().masterPortStorage().createMasterPort(netlist.instanceTerm(child_input).master_term);
+  auto& access = design.pinAccessStorage();
+  access.setMasterPortCandidateGroup(port, 3, {{.point = {10, 20}, .layer = layer}});
+  access.setInstancePinAccessGroup(child, 3);
+  access.setPreferredInstancePinAccess(child_input, {{.master_port = port, .group_index = 3}});
+  const std::vector<DesignRouteGuide> guides{{.box = {0, 0, 100, 100}, .layer = layer}};
+  const std::vector<DesignTrackAssignmentShape> tracks{{.layer = layer, .box = {0, 50, 100, 50}}};
+  design.guideStorage().replaceGuideStage(leaf, guides, tracks);
+
+  auto& constraints = design.constraintStorage();
+  const std::vector members{parent, child};
+  const auto group = constraints.createGroup({.name = "buffers", .instances = members});
+  const auto blockage = constraints.createBlockage(
+      {.flags = DesignBlockageFlag::kHasComponent, .component = child, .geometry = {.rects = {{10, 20, 30, 40}}}});
+  const auto other = constraints.createBlockage(
+      {.flags = DesignBlockageFlag::kHasComponent, .component = parent, .geometry = {.rects = {{50, 60, 70, 80}}}});
+  const auto verilog = [&] {
+    std::ostringstream text;
+    VerilogNetlistExporter::write(text, design, db->library(), {.include_pg_nets = true});
+    return text.str();
+  };
+  const auto expected_def = DefDesignExporter(design).exportText();
+  const auto expected_verilog = verilog();
   const auto before = session->physicalTable();
   const auto revision = context.revision();
   ChangeObserver observer;
   context.addObserver(observer);
-  const std::array<std::string, 2> names{"driver", "sink"};
-  EXPECT_THROW(session->removeBufferActions(names), std::logic_error);
+
+  // EnTT fires this after replacing the group but before rebuilding its
+  // reverse links. Fail once during the second destroy, then allow undo.
+  struct Fault
+  {
+    DesignInstanceId child;
+    DesignNetId leaf;
+    unsigned updates = 0;
+    void inject(DesignRegistry::registry_type& registry, DesignEntity entity)
+    {
+      if (++updates == 2) {
+        EXPECT_FALSE(registry.valid(child.entity()));
+        EXPECT_FALSE(registry.valid(leaf.entity()));
+        EXPECT_TRUE(registry.get<DesignGroup>(entity).instances.empty());
+        throw std::runtime_error("injected parent failure");
+      }
+    }
+  } fault{child, leaf};
+  const std::array<std::string, 2> names{"parent", "child"};
+  {
+    entt::scoped_connection hook = design.designRegistry().registry().on_update<DesignGroup>().connect<&Fault::inject>(fault);
+    EXPECT_THROW(session->removeBufferActions(names), std::runtime_error);
+  }
   context.removeObserver(observer);
-  EXPECT_FALSE(netlist.contains(sink));
-  EXPECT_TRUE(netlist.contains(driver));
+  ASSERT_GE(fault.updates, 2u);
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(observer.before, 0u);
+  EXPECT_EQ(observer.after, 0u);
+  EXPECT_EQ(session->physicalTable(), before);
+  ASSERT_EQ(netlist.findInstance("parent"), parent);
+  ASSERT_EQ(netlist.findInstance("child"), child);
+  ASSERT_EQ(netlist.findRegularNet("branch"), branch);
+  ASSERT_EQ(netlist.findRegularNet("leaf"), leaf);
+  for (const auto id : members) {
+    const auto& restored = netlist.instance(id);
+    EXPECT_EQ(restored.master, cell);
+    EXPECT_EQ(restored.origin, id == parent ? first.position : second.position);
+    EXPECT_EQ(restored.orientation, id == parent ? DesignOrientation::kN : DesignOrientation::kFS);
+    EXPECT_EQ(restored.placement_status, DesignPlacementStatus::kPlaced);
+    const auto& supply = netlist.instanceTerm(netlist.findInstanceTerm(id, pg));
+    EXPECT_EQ(supply.net, power);
+    EXPECT_EQ(supply.special_net, special);
+  }
+  EXPECT_EQ(netlist.instance(child).region_bounds, value.region_bounds);
+  EXPECT_EQ(netlist.instanceTerm(child_input).net, branch);
+  EXPECT_EQ(netlist.instanceTerm(child_output).net, leaf);
+  EXPECT_EQ(netlist.instanceTerm(sink_input).net, leaf);
+  EXPECT_TRUE(std::ranges::equal(netlist.instanceTerms(signal),
+                                 std::array{netlist.findInstanceTerm(driver, "Y"), netlist.findInstanceTerm(parent, "A")}));
+  EXPECT_TRUE(std::ranges::equal(netlist.instanceTerms(branch), std::array{netlist.findInstanceTerm(parent, "Y"), child_input}));
+  EXPECT_TRUE(std::ranges::equal(netlist.instanceTerms(leaf), std::array{sink_input, child_output}));
+  EXPECT_TRUE(std::ranges::equal(netlist.blockTerms(leaf), std::array{out2, out1}));
+  for (const auto net : {power, special})
+    EXPECT_TRUE(std::ranges::equal(netlist.instanceTerms(net),
+                                   std::array{netlist.findInstanceTerm(child, pg), netlist.findInstanceTerm(parent, pg)}));
+  EXPECT_NE(netlist.specialNetWildcard(special), nullptr);
+  ASSERT_NE(netlist.netOptions(leaf), nullptr);
+  EXPECT_EQ(netlist.netOptions(leaf)->original, "original");
+  ASSERT_NE(netlist.netAliases(leaf), nullptr);
+  EXPECT_EQ(netlist.netAliases(leaf)->names, (std::vector<std::string>{"alt", "alt2"}));
+  EXPECT_EQ(access.instancePinAccessGroup(child), 3u);
+  ASSERT_EQ(access.preferredInstancePinAccess(child_input).size(), 1u);
+  EXPECT_EQ(access.preferredInstancePinAccess(child_input).front().master_port, port);
+  EXPECT_TRUE(std::ranges::equal(design.guideStorage().guides(leaf), guides));
+  EXPECT_TRUE(std::ranges::equal(design.guideStorage().trackAssignments(leaf), tracks));
+  EXPECT_EQ(constraints.group(group).instances, members);
+  EXPECT_EQ(constraints.blockage(blockage).component, child);
+  EXPECT_EQ(constraints.blockage(other).component, parent);
+  EXPECT_TRUE(std::ranges::equal(constraints.instanceConstraints(parent), std::array{group.entity(), other.entity()}));
+  EXPECT_TRUE(std::ranges::equal(constraints.instanceConstraints(child), std::array{group.entity(), blockage.entity()}));
+  EXPECT_EQ(DefDesignExporter(design).exportText(), expected_def);
+  EXPECT_EQ(verilog(), expected_verilog);
+
+  // A successful retry must still see the saved pre-split port order.
+  EXPECT_EQ(session->removeBufferActions(names), 2u);
+  EXPECT_TRUE(std::ranges::equal(netlist.blockTerms(signal), std::array{out1, out2}));
+}
+
+TEST_F(PlaceSessionTest, BufferRemovalPublishesOnlyIfRollbackAlsoFails)
+{
+  auto& context = db->context();
+  auto& design = db->design();
+  const auto& netlist = design.netlistStorage();
+  ConnectivityService connectivity(context);
+  connectivity.connect(netlist.findInstanceTerm(driver, "A"), connectivity.createNet({.name = "in"}));
+  connectivity.connect(netlist.findInstanceTerm(sink, "Y"), connectivity.createNet({.name = "out"}));
+  ASSERT_TRUE(design.constraintStorage().createGroup({.name = "buffers", .instances = {driver, sink}}));
+  const auto before = session->physicalTable();
+  const auto revision = context.revision();
+  ChangeObserver observer;
+  context.addObserver(observer);
+  struct Fault
+  {
+    unsigned updates = 0;
+    void inject()
+    {
+      if (++updates == 2)
+        throw std::runtime_error("original failure");
+      if (updates == 3)
+        throw std::logic_error("rollback failure");
+    }
+  } fault;
+  entt::scoped_connection hook = design.designRegistry().registry().on_update<DesignGroup>().connect<&Fault::inject>(fault);
+  const std::array<std::string, 2> names{"driver", "sink"};
+  try {
+    session->removeBufferActions(names);
+    ADD_FAILURE() << "expected removal to throw";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "original failure");
+  }
+  context.removeObserver(observer);
+  EXPECT_EQ(fault.updates, 3u);
   EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_EQ(observer.before, 0u);
   EXPECT_EQ(observer.after, 1u);
   using D = DatabaseChangeDomain;
   EXPECT_EQ(observer.domains, D::kInstances | D::kConnectivity | D::kGeometry | D::kPinAccess | D::kRouting | D::kConstraints);
-  const auto after = session->physicalTable();
-  EXPECT_NE(after, before);
-  EXPECT_EQ(after->strings.at("node_names"), (std::vector<std::string>{"driver"}));
+  EXPECT_NE(session->physicalTable(), before);
 }
 
 TEST_F(PlaceSessionTest, BufferRemovalPreflightsProtectedNetsIncludingSupplyEndpoints)
