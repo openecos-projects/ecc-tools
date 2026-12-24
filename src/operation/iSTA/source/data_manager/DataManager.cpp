@@ -82,17 +82,19 @@ void DataManager::readConfig(std::map<std::string, std::any>& config_map)
   // reflect an explicit thread count from the previous STA session.
   const int available_threads = std::max(1, std::min(omp_get_num_procs(), omp_get_thread_limit()));
   config.thread_number = STAUTIL.getConfigValue<int32_t>(config_map, "-thread_number", available_threads);
-  config.output_sdf = true;
-  if (auto it = config_map.find("-output_sdf"); it != config_map.end()) {
-    if (const auto* flag = std::any_cast<bool>(&it->second)) {
-      config.output_sdf = *flag;
-    } else {
-      const auto value = std::any_cast<int32_t>(it->second);
-      if (value != 0 && value != 1)
-        throw std::invalid_argument("-output_sdf must be 0 or 1");
-      config.output_sdf = value != 0;
-    }
-  }
+  const auto read_switch = [&](const std::string& key, bool fallback) {
+    const auto it = config_map.find(key);
+    if (it == config_map.end())
+      return fallback;
+    if (const auto* flag = std::any_cast<bool>(&it->second))
+      return *flag;
+    const auto* value = std::any_cast<int32_t>(&it->second);
+    if (!value || (*value != 0 && *value != 1))
+      throw std::invalid_argument(key + " must be 0 or 1");
+    return *value != 0;
+  };
+  config.output_sdf = read_switch("-output_sdf", true);
+  config.input_pins = read_switch("-input_pins", false);
   config.output_timing_reports = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_reports", 1);
   config.output_timing_features = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_features", 1);
   config.output_parasitic_usage
