@@ -9141,4 +9141,97 @@ TEST(UnifiedCluster, IrreducibleSourceEntranceGapBoundsFullTrackGuardWhileEnforc
   EXPECT_FALSE(infeasible.summary.success);
 }
 
+TEST(UnifiedCluster, MeasuresLibraryUnitBufferDelayAtNominalSlew)
+{
+  ClusterFixture fixture({0, 40}, 8U);
+  auto& cell = fixture.input.masters.front().liberty;
+  for (auto& table : cell.timing_arc.delay_tables) {
+    table.values.clear();
+    for (const double slew : table.axes[0].values) {
+      for (const double cap : table.axes[1].values) {
+        table.values.push_back(0.05 + 0.30 * slew + 0.50 * cap);
+      }
+    }
+  }
+  const auto stage = icts::MeasureLibraryStageTiming(fixture.input.masters, fixture.input.max_cap_pf, fixture.input.max_slew_ns, &fixture.input.route_rc);
+  ASSERT_TRUE(stage.has_value());
+  if (!stage) {
+    return;
+  }
+  EXPECT_GT(stage->median_slew_ns, 0.0);
+  EXPECT_GT(stage->unit_buffer_delay_ns, stage->fastest_delay_ns);
+  const double expected = 0.05 + 0.30 * stage->median_slew_ns + 0.50 * std::min(cell.input_cap_pf, fixture.input.max_cap_pf);
+  EXPECT_NEAR(stage->unit_buffer_delay_ns, expected, 1e-4);
+}
+
+TEST(UnifiedCluster, ContractTreeDepthPreservesIrreducibleWideTreeCleanly)
+{
+  ClusterFixture fixture({0, 400}, 4U, 2400, 10);
+  auto& input = fixture.input;
+  input.max_cap_pf = 0.12;
+  input.source.cap_limit_pf = 0.12;
+  input.route_rc = {.dbu_per_um = 10, .resistance_per_um_ohm = 0.3, .capacitance_per_um_pf = 0.001, .timing_capacitance_per_um_pf = 0.001};
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 8; ++col) {
+      fixture.addLoad({200 + col * 140, 100 + row * 120});
+    }
+  }
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  if (!timing) {
+    return;
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads) {
+    nodes.emplace_back().load = load;
+  }
+  LoadGroup frontier(input.loads.size());
+  std::iota(frontier.begin(), frontier.end(), 0U);
+  AssignmentWork work;
+  const auto append_level = [&](const LoadGroup& level_nodes, std::size_t group_size) -> LoadGroup {
+    LoadGroup next;
+    for (std::size_t i = 0U; i < level_nodes.size(); i += group_size) {
+      const auto end = std::min(level_nodes.size(), i + group_size);
+      LoadGroup group(level_nodes.begin() + static_cast<std::ptrdiff_t>(i), level_nodes.begin() + static_cast<std::ptrdiff_t>(end));
+      std::vector<ClockLoad> loads;
+      std::size_t height = 0U;
+      for (const auto id : group) {
+        loads.push_back(nodes[id].load);
+        height = std::max(height, nodes[id].height);
+      }
+      auto driver = placement.selectMerge(loads, input.source.polarity);
+      EXPECT_TRUE(driver.has_value());
+      if (!driver) {
+        return {};
+      }
+      next.push_back(nodes.size());
+      nodes.push_back({driver->load, std::move(group), std::move(driver), height + 1U});
+    }
+    return next;
+  };
+  frontier = append_level(frontier, 4U);
+  ASSERT_EQ(frontier.size(), 8U);
+  frontier = append_level(frontier, 2U);
+  ASSERT_EQ(frontier.size(), 4U);
+  auto closed = CloseTree(input, routing, placement, *timing, nodes, frontier, work);
+  ASSERT_TRUE(closed.has_value());
+  if (!closed) {
+    return;
+  }
+  const auto depth_before = std::ranges::max(closed->metrics.depths);
+  const auto nodes_before = nodes.size();
+
+  icts::clustering::ContractTreeDepth(input, routing, placement, *timing, nodes, *closed);
+
+  EXPECT_LE(std::ranges::max(closed->metrics.depths), depth_before);
+  EXPECT_EQ(closed->metrics.terminal_count, input.loads.size());
+  if (std::ranges::max(closed->metrics.depths) == depth_before) {
+    EXPECT_EQ(nodes.size(), nodes_before);
+  }
+  const auto result = MaterializeTree(input, nodes, closed->roots);
+  ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, result, closed->metrics));
+}
+
 }  // namespace

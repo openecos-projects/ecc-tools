@@ -912,7 +912,7 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
   // rechecked on the materialized routes.
   const bool trunk = has_built || std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kExistingClockBranch; });
   const bool provisional = usesPromotedReach() || _trunk_access == TrunkAccess::kDepthReach;
-  const bool checks_projected = _routing->hasPinAccessObstructions() && _routing->hasSpatialCoupling() && !provisional;
+  const bool checks_projected = (_routing->hasPinAccessObstructions() || _routing->hasTrackPromotion()) && _routing->hasSpatialCoupling() && !provisional;
   const auto projected = checks_projected ? RouteEstimator::projectedDriverLoadPf(*route, full_track_limit, trunk, !trunk, _independent_route)
                                           : (trunk ? route->fullTrackLoadPf() : std::max(route->physical_load_pf, route->timing_load_pf));
   if (projected > full_track_limit) {
@@ -1043,7 +1043,7 @@ auto DriverPlacement::minSingleEntrySourceCap(const std::shared_ptr<const LocalL
       continue;
     }
     double full_track = route->fullTrackLoadPf();
-    if (_routing->hasPinAccessObstructions() && _routing->hasSpatialCoupling() && cap_limit_pf > 0.0) {
+    if ((_routing->hasPinAccessObstructions() || _routing->hasTrackPromotion()) && _routing->hasSpatialCoupling() && cap_limit_pf > 0.0) {
       full_track = std::max(full_track, RouteEstimator::projectedDriverLoadPf(*route, cap_limit_pf, true, false, independent_routes));
     }
     if (!minimum || full_track < minimum->full_track_pf || (full_track == minimum->full_track_pf && actual < minimum->actual_pf)) {

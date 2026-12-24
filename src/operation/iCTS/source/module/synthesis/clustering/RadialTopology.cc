@@ -825,6 +825,73 @@ class RadialPlanner
             continue;
           }
           auto groups = partition(mixed ? split : ids, count, order);
+          if (_reach.wire_pf_per_dbu > 0.0 && std::isfinite(_reach.stage_dbu)) {
+            double max_min_x = -std::numeric_limits<double>::infinity();
+            double min_max_x = std::numeric_limits<double>::infinity();
+            double max_min_y = -std::numeric_limits<double>::infinity();
+            double min_max_y = std::numeric_limits<double>::infinity();
+            double max_min_r = 0.0;
+            double pin_cap_lb = 0.0;
+            bool feasible = true;
+            if (mixed) {
+              for (const auto id : direct) {
+                const auto& pin = point(id);
+                max_min_x = std::max(max_min_x, static_cast<double>(pin.get_x()));
+                min_max_x = std::min(min_max_x, static_cast<double>(pin.get_x()));
+                max_min_y = std::max(max_min_y, static_cast<double>(pin.get_y()));
+                min_max_y = std::min(min_max_y, static_cast<double>(pin.get_y()));
+                max_min_r = std::max(max_min_r, radius(id));
+                pin_cap_lb += _nodes[id].load.pin_cap_pf;
+              }
+            }
+            for (const auto& group : groups) {
+              double lo_x = -std::numeric_limits<double>::infinity();
+              double hi_x = std::numeric_limits<double>::infinity();
+              double lo_y = -std::numeric_limits<double>::infinity();
+              double hi_y = std::numeric_limits<double>::infinity();
+              double lo_r = 0.0;
+              double group_min_pin = std::numeric_limits<double>::infinity();
+              for (const auto id : group) {
+                const auto id_height = generatedHeight(_nodes[id]);
+                if (id_height + 1U > depth) {
+                  feasible = false;
+                  break;
+                }
+                const double reach_id = static_cast<double>(depth - 1U - id_height) * _reach.stage_dbu + _reach.pin_span_dbu;
+                const auto& pin = point(id);
+                lo_x = std::max(lo_x, static_cast<double>(pin.get_x()) - reach_id);
+                hi_x = std::min(hi_x, static_cast<double>(pin.get_x()) + reach_id);
+                lo_y = std::max(lo_y, static_cast<double>(pin.get_y()) - reach_id);
+                hi_y = std::min(hi_y, static_cast<double>(pin.get_y()) + reach_id);
+                lo_r = std::max(lo_r, radius(id) - reach_id);
+                group_min_pin = std::min(group_min_pin, _nodes[id].load.pin_cap_pf);
+              }
+              if (!feasible || lo_x > hi_x || lo_y > hi_y) {
+                feasible = false;
+                break;
+              }
+              max_min_x = std::max(max_min_x, lo_x);
+              min_max_x = std::min(min_max_x, hi_x);
+              max_min_y = std::max(max_min_y, lo_y);
+              min_max_y = std::min(min_max_y, hi_y);
+              max_min_r = std::max(max_min_r, lo_r);
+              pin_cap_lb += group.size() == 1U ? std::min(_reach.min_input_cap_pf, group_min_pin) : _reach.min_input_cap_pf;
+            }
+            if (!feasible) {
+              ++work.unreachable;
+              continue;
+            }
+            const double span_lb = std::max(0.0, max_min_x - min_max_x) + std::max(0.0, max_min_y - min_max_y);
+            const double min_wire = std::max(span_lb, max_min_r - (max_radius + _reach.pin_span_dbu));
+            const double cap_floor = pin_cap_lb + min_wire * _reach.wire_pf_per_dbu;
+            if (cap_floor > _reach.stage_cap_pf) {
+              ++work.cap_pruned;
+              if (upstream_hops == 1U) {
+                work.closest_over_cap_l1_bound = std::min(work.closest_over_cap_l1_bound, cap_floor);
+              }
+              continue;
+            }
+          }
           if (_profile.mixed_depth) {
             const auto farthest = [&](const LoadGroup& group) { return radius(std::ranges::max(group, {}, [&](auto id) { return radius(id); })); };
             std::ranges::stable_sort(groups, std::greater{}, farthest);
@@ -1055,7 +1122,7 @@ auto PlanRadialTree(const ClusterSynthInput& input, const StageTimingModel& timi
       // move. Divide the budget between branch counts for mixed levels.
       const auto levels = std::bit_width(reach.fanout);
       work.remaining = loads.size() * (stages + 1U);
-      work.pose_remaining = loads.size() * levels;
+      work.pose_remaining = std::min(loads.size() * levels, std::max<std::size_t>(2048U, loads.size() * 2U));
       const auto branch_limit = std::min(branches_max, branches_min + std::bit_width(loads.size()));
       const auto preferred = capacity(profile.desired_fanout, stages, loads.size());
       const auto initial_branches = mixed ? std::clamp(1U + (loads.size() - 1U) / preferred, branches_min, branch_limit) : branches_min;
@@ -1065,6 +1132,9 @@ auto PlanRadialTree(const ClusterSynthInput& input, const StageTimingModel& timi
         auto candidate = planner.plan(loads, branches, depth, profile, work);
         work.pose_remaining += reserved;
         if (!candidate) {
+          if (loads.size() > 256U && work.exhausted > 0U && work.formed == 0U) {
+            break;
+          }
           continue;
         }
         ++certified;
@@ -1090,6 +1160,9 @@ auto PlanRadialTree(const ClusterSynthInput& input, const StageTimingModel& timi
             && (!best || BetterClosure(candidate->tree, best->tree, input.target_skew_ns, true, timing.stageDelay()))) {
           best = std::move(candidate);
         }
+      }
+      if (loads.size() > 256U && work.formed == 0U && work.pose_queries >= std::max<std::size_t>(16384U, loads.size() * 4U)) {
+        break;
       }
     }
     const double dbu = routing.rc().dbu_per_um;

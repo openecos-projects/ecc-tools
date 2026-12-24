@@ -605,11 +605,28 @@ static auto measureLibraryStageTiming(std::span<const DriverMaster> masters, dou
   if (nominal_slews.empty() || !std::isfinite(fastest_delay)) {
     return std::nullopt;
   }
+  const double median_slew = median(nominal_slews);
+  std::vector<double> unit_delays;
+  for (const auto& master : masters) {
+    const auto& cell = master.liberty;
+    if (!isStageBuffer(cell)) {
+      continue;
+    }
+    const double unit_load = std::min(cell.input_cap_pf, capLimit(master, cap_limit_pf));
+    const auto unit = StageTimingModel::evaluateDriver(cell, {median_slew, median_slew}, unit_load, FastStaAnalysisKind::kLate);
+    if (unit) {
+      const double avg_delay = std::midpoint(unit->delay_ns[0], unit->delay_ns[1]);
+      if (avg_delay > 0.0 && std::isfinite(avg_delay)) {
+        unit_delays.push_back(avg_delay);
+      }
+    }
+  }
   return LibraryStageTiming{.median_load_pf = median(nominal_loads),
-                            .median_slew_ns = median(nominal_slews),
+                            .median_slew_ns = median_slew,
                             .median_delay_ns = median(nominal_delays),
                             .fastest_delay_ns = fastest_delay,
-                            .robust_slew_limit_ns = robust};
+                            .robust_slew_limit_ns = robust,
+                            .unit_buffer_delay_ns = unit_delays.empty() ? fastest_delay : median(unit_delays)};
 }
 
 auto MeasureLibraryStageTiming(std::span<const DriverMaster> masters, double cap_limit_pf, double slew_limit_ns, [[maybe_unused]] const ClockRouteSegmentRc* rc)
