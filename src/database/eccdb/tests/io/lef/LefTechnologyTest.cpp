@@ -358,6 +358,37 @@ TEST_F(LefTechnologyTest, RejectsAntennaMetricsWithIncompatibleValueForms)
   EXPECT_THROW(exportTech(_source), std::logic_error);
 }
 
+TEST_F(LefTechnologyTest, RoundTripsRoutingProtrusionWidthLengthAndSecondWidth)
+{
+  LefTechImporter(_source).import(writeInput(R"lef(
+LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.2 ; WIDTH 0.1 ;
+  PROTRUSIONWIDTH 0.12 LENGTH 0.34 WIDTH 0.56 ;
+END M1
+)lef"));
+  const auto text = exportTech(_source);
+  EXPECT_NE(text.find("PROTRUSIONWIDTH 0.12 LENGTH 0.34 WIDTH 0.56 ;"), std::string::npos) << text;
+  roundTrip();
+  const auto& layer = _restored.routingLayerStorage().routingLayer(TechRoutingLayerId{_restored.findLayer("M1").entity()});
+  EXPECT_EQ(layer.protrusion_width1, 120);
+  EXPECT_EQ(layer.protrusion_length, 340);
+  EXPECT_EQ(layer.protrusion_width2, 560);
+}
+
+TEST_F(LefTechnologyTest, RoundTripsHorizontalAndVerticalCutClassOrientation)
+{
+  checkSynthesizedProperties(R"lef(
+LAYER V1 TYPE CUT ;
+  PROPERTY LEF58_CUTCLASS "CUTCLASS CH WIDTH 0.05 LENGTH 0.08 CUTS 2 ORIENT HORIZONTAL ;" ;
+  PROPERTY LEF58_CUTCLASS "CUTCLASS CV WIDTH 0.06 LENGTH 0.1 CUTS 3 ORIENT VERTICAL ;" ;
+END V1
+)lef");
+  const auto& cuts = _restored.cutLayerStorage();
+  const auto classes = cuts.lef58CutClassRules(TechCutLayerId{_restored.findLayer("V1").entity()});
+  ASSERT_EQ(classes.size(), 2u);
+  EXPECT_EQ(cuts.lef58CutClassRule(classes[0]).orient, CutDirection::kHorizontal);
+  EXPECT_EQ(cuts.lef58CutClassRule(classes[1]).orient, CutDirection::kVertical);
+}
+
 TEST_F(LefTechnologyTest, RoundTripsDiagonalRoutingScalarsAndNativeSpacingRules)
 {
   LefTechImporter(_source).import(writeInput(R"lef(
@@ -832,6 +863,25 @@ END R1
   EXPECT_EQ(second->values.front().value, 1.5);
 }
 
+TEST_F(LefTechnologyTest, RejectsMalformedCutPropertiesAndBindsNoLayersBeforeRetry)
+{
+  for (const auto* orientation : {"VERTICAL", "ORIENT", "ORIENT DIAGONAL", "ORIENT HORIZONTAL VERTICAL"}) {
+    expectRejected(std::string("LAYER V1 TYPE CUT ; PROPERTY LEF58_CUTCLASS \"CUTCLASS C1 WIDTH 0.05 ") + orientation + " ;\" ; END V1",
+                   "failed to parse LEF58_CUTCLASS");
+  }
+  expectRejected(R"(LAYER V1 TYPE CUT ; PROPERTY LEF58_CUTCLASS "CUTCLASS C1 WIDTH 0.05 CUTS 0 ;" ; END V1)", "CUTS must be positive");
+  expectRejected(R"(LAYER V1 TYPE CUT ; PROPERTY LEF58_ENCLOSURE "ENCLOSURE 0.05 PRL ;" ; END V1)", "requires EXCEPTEXTRACUT");
+  expectRejected(R"(LAYER V1 TYPE CUT ; PROPERTY LEF58_EOLENCLOSURE "EOLENCLOSURE 0.1 0.2 EXTENSION 0.3 ;" ; END V1)",
+                 "EXTENSION requires two values");
+  expectRejected(R"(LAYER V1 TYPE CUT ; PROPERTY LEF58_SPACINGTABLE "SPACINGTABLE ORTHOGONAL WITHIN 0.1 SPACING 0.2" ; END V1)",
+                 "unterminated LEF58_SPACINGTABLE");
+  expectRejected(R"(LAYER V1 TYPE CUT ; PROPERTY LEF58_SPACINGTABLE "SPACINGTABLE PRL 3000000 CUTCLASS C1
+C2 0.1 0.2 ;" ; END V1)",
+                 "outside int32 DBU range");
+  LefTechImporter(_source).import(writeInput(kStack));
+  EXPECT_EQ(_source.layerSequence().size(), 3u);
+}
+
 TEST_F(LefTechnologyTest, RejectsInconsistentCutEnclosureFlags)
 {
   LefTechImporter(_source).import(writeInput(kStack));
@@ -1245,6 +1295,32 @@ END LEGACY
   ASSERT_EQ(via.properties.size(), 1u);
   EXPECT_EQ(via.properties.front().name, "COST");
   EXPECT_EQ(via.properties.front().value, "2.5");
+}
+
+TEST_F(LefTechnologyTest, ImportsLegacyViaRuleGenerateDirectionsAndOverhangs)
+{
+  const auto body = std::string(kStack) + R"lef(
+VIARULE LEGACY_GEN GENERATE
+  LAYER M1 ; DIRECTION HORIZONTAL ; OVERHANG 0.02 ; METALOVERHANG 0.03 ;
+  LAYER M2 ; DIRECTION VERTICAL ; OVERHANG 0.04 ; METALOVERHANG 0.05 ;
+  LAYER V1 ; RECT -0.02 -0.02 0.02 0.02 ; SPACING 0.08 BY 0.08 ;
+END LEGACY_GEN
+)lef";
+  LefTechImporter(_source).import(writeInput(body, kLegacyUnits, "legacy-generate.lef", "5.5"));
+  const auto& rules = _source.viaRuleGenerateStorage();
+  const auto id = rules.findViaRuleGenerate("LEGACY_GEN");
+  ASSERT_TRUE(id);
+  const auto& bottom = rules.bottomLayer(id);
+  const auto& top = rules.topLayer(id);
+  EXPECT_EQ(bottom.direction, TechRoutingDirection::kHorizontal);
+  EXPECT_EQ(top.direction, TechRoutingDirection::kVertical);
+  EXPECT_NE(bottom.flags & TechViaRuleGenerateRoutingLayerFlag::kHasDirection, 0u);
+  EXPECT_NE(top.flags & TechViaRuleGenerateRoutingLayerFlag::kHasDirection, 0u);
+  EXPECT_EQ(bottom.overhang, 20);
+  EXPECT_EQ(top.metal_overhang, 50);
+  const auto text = exportTech(_source);
+  EXPECT_NE(text.find("DIRECTION HORIZONTAL ;\n  OVERHANG 0.02 ;\n  METALOVERHANG 0.03 ;"), std::string::npos) << text;
+  EXPECT_NE(text.find("DIRECTION VERTICAL ;\n  OVERHANG 0.04 ;\n  METALOVERHANG 0.05 ;"), std::string::npos);
 }
 
 TEST_F(LefTechnologyTest, RetainsLegacySpacingAndElectricalRulesButRejectsLossyExport)
