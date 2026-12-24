@@ -1,0 +1,201 @@
+{
+  "openroad/gscl45": {
+    "purpose": "Five canonical DEF round trips; frozen and live OpenDB comparisons for ndr and virtual_route",
+    "source": "https://github.com/The-OpenROAD-Project/OpenROAD/tree/48e8467bceaf6ee77e657dd22ac925bd490ea91c/src/odb/test/data",
+    "paths": [
+      "gscl45nm.lef",
+      "design.def",
+      "design58.def",
+      "ndr.def",
+      "virtual_route.def",
+      "parser_test.def"
+    ],
+    "license": "BSD-3-Clause (openroad/LICENSE)",
+    "golden": "OpenDbNormalizeDef.py <name>.def golden/<name>.opendb.def input/gscl45nm.lef; virtual_route unchanged, ndr uses a temporary copy with DIEAREA ( 0 0 ) ( 1 1 ) ;",
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/ndr.opendb.def": "c6fbf42afe0f6be30b1ed785a1b5020a9f8c416870e5a629cb72bd9a4aa97404",
+      "golden/virtual_route.opendb.def": "21ce551c0968ce2d1d4b6e53d78cca19c64d87099339001e63620119044e3db0",
+      "input/design.def": "c9fa2ba7f61eb08b52a553397848a51943d8bc96865f56cc97ab270f3b6bcc5e",
+      "input/design58.def": "67f7c21d144c2062ad11f7c9162c3d2d83bd2e39bd23dfdec14a82056b1991ae",
+      "input/gscl45nm.lef": "8448fcd19edbabee4fad5ab905c34e0636f8cf477d88695618c3bbd2b5b7b675",
+      "input/ndr.def": "4e96a1ae4033bc115a4265d83b5e473288b1e43223a84740f8174e8205466dcd",
+      "input/parser_test.def": "292fdc6853a077407f58760b2c3bf1fa982952f2fda22f2a707ecebc4c1212de",
+      "input/virtual_route.def": "00dfef51ca36e495739f97d89928992af211d5bcdc170715eaf026e6cc2763a2"
+    }
+  },
+  "openroad/sky130hd-multi-patterned": {
+    "purpose": "Sky130 HD met1 MASK: frozen and live OpenDB plus native EccDB mask preservation",
+    "source": "https://github.com/The-OpenROAD-Project/OpenROAD/tree/48e8467bceaf6ee77e657dd22ac925bd490ea91c/src/odb/test/data",
+    "paths": [
+      "sky130hd_multi_patterned.def",
+      "sky130hd/sky130hd_multi_patterned.tlef"
+    ],
+    "license": "DEF: BSD-3-Clause (openroad/LICENSE); TLEF: Apache-2.0 (src/third_party/lefdef/LICENSE)",
+    "golden": "OpenDbNormalizeDef.py input/sky130hd_multi_patterned.def golden/sky130hd_multi_patterned.opendb.def input/sky130hd_multi_patterned.tlef",
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/sky130hd_multi_patterned.opendb.def": "2115bba5dc3751dc9da6607541fc0fe77c2cd1b1a699771f3bda84dc2b5592f0",
+      "input/sky130hd_multi_patterned.def": "244c5ac845365afb6688ec5ad7b43b978471ef2b4e401472cc4c5524648b4cc1",
+      "input/sky130hd_multi_patterned.tlef": "a1d376651b21e02dcdf0958ce301d80eb8b81119c5d44c8498a26b87a546a662"
+    }
+  },
+  "openroad/si2-5.8": {
+    "purpose": "OpenRoadCompleteSyntaxDifferentialTest: independent SI2 parser inputs and byte-exact .au results, not a chip pair",
+    "source": "https://github.com/The-OpenROAD-Project/OpenROAD/tree/48e8467bceaf6ee77e657dd22ac925bd490ea91c/src/odb/src",
+    "paths": [
+      "lef/TEST/complete.5.8.lef{,.au}",
+      "def/TEST/complete.5.8.def{,.au}"
+    ],
+    "license": "Apache-2.0; see src/third_party/lefdef/{LICENSE,lef/LICENSE.TXT,def/LICENSE.TXT}",
+    "sha256": {
+      "golden/complete.5.8.def.au": "5cefd4a5eb518e610715499ec32dd34dc8a3a316b5b0291b49c3ce53d876ab0a",
+      "golden/complete.5.8.lef.au": "363326772b0ca14a220283986784495a282ba655b37e84b519e04cf695981d4b",
+      "input/complete.5.8.def": "33aa481fd1f32c1e9181821f3a05872d4b417608b03d16e3770266082d50cdb7",
+      "input/complete.5.8.lef": "3a4695200a8e7d00ea9d2b96fa7e6f285eb850eebf0d4846c50abbe66d3e76aa"
+    }
+  },
+  "pdk-derived/ics55-v2": {
+    "purpose": "MiniTechTest: MET1 / MET2 / MET2_MET1_VIA1_0 routing, frozen DEF and live OpenDB",
+    "source": "https://github.com/openecos-projects/icsprout55-pdk/tree/b021e8329b29a8407550563ed769f7f7a15a8683",
+    "release": "v2-2026.10.28-r1",
+    "upstream_sha256": {
+      "prtech/techLEF/N551P6M_ecos.lef": "8fae4f13f733e77460cf79573df7ffbbd48ee73841d701792e4b7416c118b3ed"
+    },
+    "license": "LEF excerpts: Apache-2.0 (src/third_party/lefdef/LICENSE)",
+    "changes": "Retain units, grid, two routing layers, one cut layer, one fixed via and one site. Synthetic two-port DEF.",
+    "golden": "OpenDbNormalizeDef.py input/design.def golden/opendb.def input/tech.lef",
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/opendb.def": "83d9cdf7521f0fe1cacd0471335630e8c40b2e85ca572ca507cf6eb6b33fe32c",
+      "input/design.def": "d7aaae45528f64463a05746d5cb4e82b2392db37264f894e80a38ea0e8805bfd",
+      "input/tech.lef": "e051d042c7555f6947fb168ca194b09f548c1a3e0cc6882b40b94a0b15a85f75"
+    }
+  },
+  "pdk-derived/sky130hd": {
+    "purpose": "MiniTechTest: met1 / met2 / M1M2_PR routing, frozen DEF and live OpenDB; MiniCellTest: sky130_fd_sc_hd__and2_1 ports, obstructions, supply nets and DEF non-default routing",
+    "source": "https://github.com/The-OpenROAD-Project/OpenROAD/tree/48e8467bceaf6ee77e657dd22ac925bd490ea91c",
+    "upstream_sha256": {
+      "test/sky130hd/sky130hd.tlef": "c8351e320a3d89640a1aae4cc0991d41646553362007fb45f40d3882d3b1688f",
+      "test/sky130hd/sky130_fd_sc_hd_merged.lef": "41edf421b336e163cdfab97aca8d11e96f4563ceae857f0618d402aef063e980"
+    },
+    "license": "LEF excerpts: Apache-2.0 (src/third_party/lefdef/LICENSE)",
+    "changes": "Keep units, grid, li1 through met2, one fixed via, one site and one complete AND2 macro. Synthetic two-port and two-instance DEFs.",
+    "golden": [
+      "OpenDbNormalizeDef.py input/design.def golden/opendb.def input/tech.lef",
+      "OpenDbNormalizeDef.py input/and2.def golden/and2.opendb.def input/tech.lef input/and2.lef --single-master-geometry golden/and2.geometry.txt"
+    ],
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/and2.geometry.txt": "701751990e58a84ba38240a8253ab20c6f50fb2a539208834b53240e504c3ec3",
+      "golden/and2.opendb.def": "d4b60af7dbc30fa1e1e953ded9b01c343b0932c4bba21f829ea4fce00eda75e4",
+      "golden/opendb.def": "48700eeea4b36fe8cae9df2ca0cff1b960e25a343134818083fa7139a4ef3894",
+      "input/and2.def": "09954894334781fd875a01711d0e00a682700a1ac934f5b03d589ad8cf86f08c",
+      "input/and2.lef": "1ba3e72be9c9d33b1c66529b1b43422ce06c0154bb9ce4abc95735850e5a31ec",
+      "input/design.def": "dba3ed044f05f2c982fb313df46893ba0f18181375ad0fdb51e485d66c9bdd4a",
+      "input/tech.lef": "60e028c70783d025401b6b9909d27d8fef57a8ebbffe0c73e714b1c06e0d07fb"
+    }
+  },
+  "pdk-derived/ihp-sg13g2": {
+    "purpose": "MiniTechTest: Metal1 / Metal2 / Via1_XXE_so routing, frozen DEF and live OpenDB; MiniCellTest: sg13g2_and2_1 ports, obstructions, supply nets and DEF non-default routing; IhpStageTest: unplaced floorplan, placed PDN, routed pair with power pins and via-only branches",
+    "source": "https://github.com/IHP-GmbH/IHP-Open-PDK/tree/68eebafcd9b2f5e92c69d37a8d3d90eb266550f5",
+    "upstream_sha256": {
+      "ihp-sg13g2/libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef": "3b05b1b0c9752e14d5153a5aa1594e34a883df6b1acaa84af377cef521f76bb9",
+      "ihp-sg13g2/libs.ref/sg13g2_stdcell/lef/sg13g2_stdcell.lef": "4b4a4a201a7908aa01c29e9e7d7bba889035d44a053311fb5fa5395d3e5ac112"
+    },
+    "license": "LEF excerpts: Apache-2.0 (src/third_party/lefdef/LICENSE)",
+    "changes": "Keep units, grid, Metal1 through Metal2, one fixed via, one site and one complete AND2 macro. Synthetic two-port and two-instance DEFs.",
+    "golden": [
+      "OpenDbNormalizeDef.py input/design.def golden/opendb.def input/tech.lef",
+      "OpenDbNormalizeDef.py input/and2.def golden/and2.opendb.def input/tech.lef input/and2.lef --single-master-geometry golden/and2.geometry.txt",
+      "OpenDbNormalizeDef.py input/stage_<stage>.def golden/stage_<stage>.opendb.def input/tech.lef input/and2.lef (floorplan, pdn, routed)"
+    ],
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/and2.geometry.txt": "3574398bbacc1adc131539f08726c972d3d5541acb9011463a7b637af9c9448a",
+      "golden/and2.opendb.def": "283e4df999368f918bbf6662667b5c15b0d1998b8967172e8b41c96104807bf3",
+      "golden/opendb.def": "a5f3b12219f8882aee17194641d5c3f77995aa0f470e65c7e95d44402bcaba43",
+      "golden/stage_floorplan.opendb.def": "d23b393f4f333addcb4f950e47fd259c1e43aeb2d26228b44cc43dd1ef3f4e4c",
+      "golden/stage_pdn.opendb.def": "79770adf59ce37bfa9f2dfe77d2ca8634ed25884ab7f37f9b8ff46ecc3d8c4b0",
+      "golden/stage_routed.opendb.def": "639b259deb72bb103df45242f8955e04102c0bcdb29063760ec7ae07ed19c97f",
+      "input/and2.def": "3eeb37bbe20b30f8f7ec3894a8490ff2932846b82f856070353852bda0439750",
+      "input/and2.lef": "172a58fe705a89dddf6ba55166c1ac11a0def408f554402c0e5b56c06ea8045b",
+      "input/design.def": "1834ea2c103d497217fdb62597cebb992ce96c503de0116e5e9354aebbfad81d",
+      "input/stage_floorplan.def": "85ce57afcf3c8a3607305e4ff9c4977edcae7842389b821b0ea9c00e1b3d45c7",
+      "input/stage_pdn.def": "4150e3c51a44c0a8875facf7a45c46331619d4aa9491d4b1c9c32fdf4d1aed36",
+      "input/stage_routed.def": "d8fab0e7644853175f6fec9e7a5df70d44c1dd956185bfcc91b8e6606bf98dcc",
+      "input/tech.lef": "1fad5b685af9b0daa2828e3231c36ea75fe3cafa505df7f0aea239c7f92a1b66"
+    }
+  },
+  "synthetic/dual-metal-2k": {
+    "purpose": "MiniTechTest: metal1 / metal2 / via1_0 routing, frozen DEF and live OpenDB",
+    "source": "Independent 2000 DBU/um LEF and DEF. Names allow replay with an external Nangate45 LEF; no Nangate45 geometry or rules.",
+    "golden": "OpenDbNormalizeDef.py input/design.def golden/opendb.def input/tech.lef",
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/opendb.def": "e3cfc9da8a2c506b54c6e14d1d7ec3ef1c4d4009f6ac8a6ed18ef749794aa5c9",
+      "input/design.def": "d4e2de581d264067215f9c88ab008470b69c15a1c9464e06e3e046e44b96ec5d",
+      "input/tech.lef": "8c8dfc812ffc37522387440077f46deeb5661d71cbdfbbc62ed64140bafec08c"
+    }
+  },
+  "synthetic/route-motifs": {
+    "purpose": "ISPD-style features: pre-route rows and tracks, pinless and multi-sink nets, via-only branches and anchored RECT patches. Frozen OpenDB comparisons and routed Design binary round trips.",
+    "source": "Original synthetic EccDB fixtures, not contest data. Feature references: ISPD 2018 test1/test5 inputs and ISPD 2019 test10 team 12 routed output.",
+    "golden": "OpenDbNormalizeDef.py input/<name>.def golden/<name>.opendb.def input/tech.lef (pinless, fanout, branches, patches)",
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/branches.opendb.def": "151609a46299ddb12cefedf981eef3c544627baf0de976d6e775fd98d38e5bd8",
+      "golden/fanout.opendb.def": "34c7c9f11baebbbc0ad6b105b5a851d468c905674ead9c3eae2ab80c2eed1fc6",
+      "golden/patches.opendb.def": "cfce6a207b1bc77565a8a851aa45b6b672c5d421c4039e24d491ded0739dc43d",
+      "golden/pinless.opendb.def": "d705851d4bf4b14342f0d0912530e20e49923992b734ba467c74738ec2bd8b62",
+      "input/branches.def": "ea84a73eaee153f50a266ff5b5c7f60180d284752ad20096c998864c4b6040d3",
+      "input/fanout.def": "0f135f8bbce3a9e55b188c2cfa1b2d77301408a1259aa7fb75980c9230942a63",
+      "input/patches.def": "c8819f78b8d40cb9d54b27926009bfe214bd548ad60730fca2fe63b4f30f8d63",
+      "input/pinless.def": "224ac09b9840a878959e57aca1b417114e060992c92246b8d4076c8239927714",
+      "input/tech.lef": "4f0ebe31a97fdb50503997a3c1e597d331649740b2e85fb6deb0b6737c3bdf1b"
+    }
+  },
+  "synthetic/routed-pair": {
+    "purpose": "StructuredDesignSemanticDifferTest, OpenDbGoldenTest and OpenDbDesignDifferentialTest: placement, routing and PG connectivity",
+    "source": "OpenDbDesignDifferentialTest.cpp testLef() and testDef()",
+    "golden": "OpenDbNormalizeDef.py input/design.def golden/opendb.def input/design.lef",
+    "generator": {
+      "build": "OpenDB Python (local Bazel build, exact revision unverified)",
+      "odb_py_sha256": "4a0a65777687435806706e4519f21c594a44b8213df9a8d97308867b627e63e7",
+      "odb_so_sha256": "ebe49601e8bb16273adedf50cecc1df7ce1e18803bcabd98ea5bce2e5fe37c41"
+    },
+    "sha256": {
+      "golden/opendb.def": "84743db8260525fc650dc0d612abb468eb822ae6d31e661e18ca20749d4304ba",
+      "input/design.def": "3e113c649a33fe0d6fbd494bc770688f881ac1da29ee247e584e31875991eb00",
+      "input/design.lef": "290e6a1dbbfdb1827481d49abefcfe6b926f01273c7cf10477ace2ab0073ce4a"
+    }
+  }
+}

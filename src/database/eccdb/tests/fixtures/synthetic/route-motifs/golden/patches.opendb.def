@@ -1,0 +1,38 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN patches ;
+UNITS DISTANCE MICRONS 2000 ;
+DIEAREA ( 0 0 ) ( 12000 4800 ) ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 4 ;
+    - dst + NET trunk + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER M2 ( -100 -100 ) ( 100 100 )
+        + FIXED ( 5520 4200 ) N ;
+    - left + NET spur + DIRECTION INPUT + USE SIGNAL
+      + PORT
+        + LAYER M3 ( -160 -160 ) ( 160 160 )
+        + FIXED ( 800 2880 ) N ;
+    - right + NET spur + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER M3 ( -160 -160 ) ( 160 160 )
+        + FIXED ( 10600 2880 ) N ;
+    - src + NET trunk + DIRECTION INPUT + USE SIGNAL
+      + PORT
+        + LAYER M1 ( -80 -80 ) ( 80 80 )
+        + FIXED ( 600 1400 ) N ;
+END PINS
+NETS 2 ;
+    - spur ( PIN right ) ( PIN left ) + USE SIGNAL
+      + ROUTED M3 ( 800 2880 ) ( 10600 * )
+      NEW M3 ( 10600 2880 ) RECT ( -240 -160 400 160 )  ;
+    - trunk ( PIN dst ) ( PIN src ) + USE SIGNAL
+      + ROUTED M1 ( 600 1400 ) ( 5520 * )
+      NEW M2 ( 5520 1400 ) ( * 4200 )
+      NEW M1 ( 5520 1400 ) LOWER
+      NEW M1 ( 5520 1400 ) RECT ( -320 -80 160 80 ) 
+      NEW M2 ( 5520 1400 ) RECT ( -100 -160 100 260 )  ;
+END NETS
+END DESIGN

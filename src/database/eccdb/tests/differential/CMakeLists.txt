@@ -43,6 +43,7 @@ if(TARGET eccdb_lef_import AND TARGET eccdb_def_import AND TARGET eccdb_def_expo
   endif()
   target_link_libraries(eccdb_def_full_corpus_semantic_test
     PRIVATE
+      eccdb_test_fixtures
       eccdb_lef_import
       eccdb_def_import
       eccdb_def_export
@@ -112,6 +113,7 @@ if(TARGET eccdb_lef_import AND TARGET eccdb_def_import AND TARGET eccdb_def_expo
   endif()
   target_link_libraries(eccdb_opendb_design_differential_test
     PRIVATE
+      eccdb_test_fixtures
       eccdb_lef_import
       eccdb_def_import
       eccdb_def_export

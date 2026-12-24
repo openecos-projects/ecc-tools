@@ -186,6 +186,13 @@ target_include_directories(eccdb_sdk INTERFACE
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 if(ECCDB_BUILD_TESTS)
+  add_library(eccdb_test_fixtures INTERFACE)
+  target_include_directories(eccdb_test_fixtures INTERFACE "${ECCDB_SOURCE_DIR}/tests/common")
+  target_compile_definitions(eccdb_test_fixtures INTERFACE
+    ECCDB_FIXTURE_ROOT="${ECCDB_SOURCE_DIR}/tests/fixtures"
+    ECCDB_GCD_INPUT_ROOT="${ECCDB_ECC_TOOLS_ROOT}/test/fixtures/gcd/v2/input"
+  )
+
   if(ECCDB_STANDALONE)
     add_subdirectory(tests/package)
   endif()
@@ -213,6 +220,27 @@ if(ECCDB_BUILD_TESTS)
     add_subdirectory(tests/io/gds)
   endif()
   add_subdirectory(tests/differential)
+
+  get_property(eccdb_subdirs DIRECTORY PROPERTY SUBDIRECTORIES)
+  foreach(directory IN LISTS eccdb_subdirs)
+    file(RELATIVE_PATH relative_dir "${ECCDB_SOURCE_DIR}" "${directory}")
+    if(NOT relative_dir MATCHES "^tests/")
+      continue()
+    endif()
+    get_property(targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+    if(NOT targets)
+      continue()
+    endif()
+    list(TRANSFORM targets APPEND "_TESTS")
+    list(JOIN targets " " eccdb_discovery_lists)
+    set(eccdb_extra_labels "")
+    if(directory STREQUAL "${ECCDB_SOURCE_DIR}/tests/differential")
+      set(eccdb_extra_labels ";eccdb_differential")
+    endif()
+    get_property(binary_dir DIRECTORY "${directory}" PROPERTY BINARY_DIR)
+    configure_file(tests/CTestTiers.cmake.in "${binary_dir}/CTestTiers.cmake" @ONLY)
+    set_property(DIRECTORY "${directory}" APPEND PROPERTY TEST_INCLUDE_FILES "${binary_dir}/CTestTiers.cmake")
+  endforeach()
 endif()
 
 set(_eccdb_database_targets

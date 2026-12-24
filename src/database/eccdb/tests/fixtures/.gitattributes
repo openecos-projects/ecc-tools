@@ -1,0 +1,4 @@
+openroad/** -text -whitespace
+pdk-derived/** -text
+synthetic/** -text
+synthetic/route-motifs/golden/*.def -whitespace

@@ -1,0 +1,31 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN branches ;
+UNITS DISTANCE MICRONS 2000 ;
+DIEAREA ( 0 0 ) ( 12000 4800 ) ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 3 ;
+    - finish + NET bus + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER M3 ( -160 -160 ) ( 160 160 )
+        + FIXED ( 11000 3520 ) N ;
+    - start + NET bus + DIRECTION INPUT + USE SIGNAL
+      + PORT
+        + LAYER M1 ( -80 -80 ) ( 80 80 )
+        + FIXED ( 400 1000 ) N ;
+    - tap + NET bus + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER M1 ( -80 -80 ) ( 80 80 )
+        + FIXED ( 9400 1000 ) N ;
+END PINS
+NETS 1 ;
+    - bus ( PIN finish ) ( PIN tap ) ( PIN start ) + USE SIGNAL
+      + ROUTED M1 ( 400 1000 ) ( 9400 * )
+      NEW M2 ( 4080 1000 ) ( * 3520 )
+      NEW M3 ( 4080 3520 ) ( 11000 * )
+      NEW M1 ( 4080 1000 ) LOWER
+      NEW M2 ( 4080 3520 ) UPPER ;
+END NETS
+END DESIGN

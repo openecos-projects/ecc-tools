@@ -1,0 +1,85 @@
+# Copyright 2025 ICsprout Integrated Circuit Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Modified for EccDB: two metals, one cut layer, one fixed via and one site.
+VERSION 5.7 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+
+PROPERTYDEFINITIONS
+  LAYER LEF58_TYPE STRING ;
+  LAYER LEF58_ENCLOSURE STRING ;
+  LAYER LEF58_WIDTH STRING ;
+  LAYER LEF58_SPACING STRING ;
+END PROPERTYDEFINITIONS
+
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.001 ;
+LAYER MET1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 0.2 ;
+  WIDTH 0.09 ;
+  OFFSET 0.1 0.1 ;
+  AREA 0.042 ;
+  SPACING 0.09 ;
+  MAXWIDTH 10 ;
+  MINENCLOSEDAREA 0.18 ;
+  CAPACITANCE CPERSQDIST 0.0007630 ;
+  EDGECAPACITANCE 0.0000339 ;
+  RESISTANCE RPERSQ 0.1122 ;
+  DCCURRENTDENSITY AVERAGE 1.5 ;
+END MET1
+
+LAYER VIA1
+  TYPE CUT ;
+  SPACING 0.11 ;
+  WIDTH 0.09 ;
+  DCCURRENTDENSITY AVERAGE 0.135 ;
+END VIA1
+
+LAYER MET2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 0.2 ;
+  WIDTH 0.1 ;
+  OFFSET 0.1 0.1 ;
+  AREA 0.052 ;
+  SPACING 0.1 ;
+  MAXWIDTH 10 ;
+  MINENCLOSEDAREA 0.18 ;
+  CAPACITANCE CPERSQDIST 0.0011069 ;
+  EDGECAPACITANCE 0.0000391 ;
+  RESISTANCE RPERSQ 0.0914 ;
+  DCCURRENTDENSITY AVERAGE 1.7 ;
+END MET2
+VIA MET2_MET1_VIA1_0 DEFAULT
+	RESISTANCE 2.5000000000 ;
+	LAYER MET1 ;
+		RECT -0.050 -0.085 0.050 0.085 ;
+	LAYER VIA1 ;
+		RECT -0.045 -0.045 0.045 0.045 ;
+	LAYER MET2 ;
+		RECT -0.050 -0.085 0.050 0.085 ;
+END MET2_MET1_VIA1_0
+
+SITE CoreSite
+    SIZE 0.2 BY 1.4 ;
+    SYMMETRY Y ;
+    CLASS CORE ;
+END CoreSite
+
+END LIBRARY

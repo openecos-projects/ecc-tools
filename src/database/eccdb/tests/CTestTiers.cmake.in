@@ -1,0 +1,32 @@
+foreach(case_name IN LISTS @eccdb_discovery_lists@)
+  if(case_name MATCHES "^(StructuredDesignSemanticDifferTest|OpenDbGoldenTest|OpenRoadCompleteSyntaxDifferentialTest)[.]"
+      OR case_name MATCHES "^Bundled(Archive|Gds|Lef|Corpus)"
+      OR case_name MATCHES "^OpenRoadOdbData/DefFullCorpusSemanticTest[.].*/(design|design58|ndr_named_fixture|virtual_route|parser_test)($| )"
+      OR case_name MATCHES "^BundledTech/(MiniTechTest|MiniCellTest)[.]MatchesFrozenOpenDb/")
+    set(tier eccdb_bundled)
+  elseif(case_name MATCHES "^(Ispd18/|Ispd19LargestTest10/|DefLargeCorpusTest[.])"
+      OR case_name MATCHES "^DesignBinaryDatabaseArchiveTest[.]LargeIspd19"
+      OR case_name MATCHES "^BinaryDatabaseArchiveTest[.]FullSky130"
+      OR case_name MATCHES "^LefCombinedImporterTest[.]Ics55V2"
+      OR case_name MATCHES "^OpenRoadOdbData/OpenDbCorpusDifferentialTest[.].*/(large01|aes_nangate45_preroute)")
+    set(tier eccdb_large)
+  elseif(case_name MATCHES "^OpenDbDesignDifferentialTest[.]OpenDbNormalizationPreservesRepresentedDesignSemantics$"
+      OR case_name MATCHES "^BundledTech/(MiniTechTest|MiniCellTest)[.]MatchesLiveOpenDb/"
+      OR case_name MATCHES "^OpenRoadOdbData/OpenDbCorpusDifferentialTest[.].*/(virtual_route|ndr|sky130hd_multi_patterned)($| )")
+    set(tier "eccdb_live;eccdb_live_bundled")
+  elseif(case_name MATCHES "^(OpenDbDesignDifferentialTest|OpenDbRoutedDefDifferentialTest)[.]"
+      OR case_name MATCHES "^OpenRoadOdbData/OpenDbCorpusDifferentialTest[.]")
+    set(tier eccdb_live)
+  elseif(case_name MATCHES "^(IfpSemanticSavedPairs|OpenRoadOdbData/DefFullCorpusSemanticTest)[.]"
+      OR case_name MATCHES "^(BinaryV3ArchiveTest|GdsDesignExporterTest)[.]Ics55V2"
+      OR case_name MATCHES "^Def58ExtensionsTest[.]RoutedDefAcceptedByOpenRoad")
+    set(tier eccdb_external)
+  elseif(case_name MATCHES "^DefGzipRoundTripTest[.](RejectsReplacingReadOnlyGzipDef|UserAttributeContainingAcl|ReplacingGzipDefPreservesAccessAcl|InheritsDefaultAcl)")
+    set(tier eccdb_host)
+  elseif(case_name MATCHES "^(DesignStorageTest|CompactWireBufferTest|SpatialQueryTest)[.]Million")
+    set(tier eccdb_stress)
+  else()
+    set(tier eccdb_core)
+  endif()
+  set_tests_properties("${case_name}" PROPERTIES LABELS "${tier}@eccdb_extra_labels@")
+endforeach()
