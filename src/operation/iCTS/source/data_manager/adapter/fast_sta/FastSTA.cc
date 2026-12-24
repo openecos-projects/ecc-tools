@@ -1344,6 +1344,12 @@ auto FastSTA::resolveClockArcCell(FastStaContextId context_id, const std::string
   return context != nullptr && fast_sta::ResolveClockArcCell(*context, inst_name, cell_master, input_port, output_port, out);
 }
 
+auto FastSTA::resolveClockRootCell(FastStaContextId context_id, const std::string& output_pin) const -> std::optional<FastStaClockRootCell>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::ResolveClockRootCell(*context, output_pin) : std::nullopt;
+}
+
 auto FastSTA::queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>
 {
   const auto* context = queryContext(context_id);

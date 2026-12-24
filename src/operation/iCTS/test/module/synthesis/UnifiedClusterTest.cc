@@ -361,6 +361,24 @@ TEST(UnifiedCluster, EvaluateDriverCombinesFullAndOneEdgeConditionalArcs)
   EXPECT_FALSE(StageTimingModel::evaluateDriver(missing_rise, {0.1, 0.1}, 0.05, icts::FastStaAnalysisKind::kLate).has_value());
 }
 
+TEST(UnifiedCluster, EvaluateDriverStartsBothLaunchEdgesFromTheTriggerEdge)
+{
+  auto cell = makeMaster().liberty;
+  const auto at_slew = [&](double slew) { return StageTimingModel::evaluateDriver(cell, {slew, slew}, 0.05, icts::FastStaAnalysisKind::kLate); };
+  const auto rise = at_slew(0.1);
+  const auto fall = at_slew(0.3);
+  ASSERT_TRUE(rise && fall);
+  cell.timing_arc.edge_triggered = true;
+  cell.timing_arcs.clear();
+  for (const auto& [trigger, expected] : {std::pair{FastStaTransition::kRise, *rise}, {FastStaTransition::kFall, *fall}}) {
+    cell.timing_arc.trigger_transition = trigger;
+    const auto driver = StageTimingModel::evaluateDriver(cell, {0.1, 0.3}, 0.05, icts::FastStaAnalysisKind::kLate);
+    ASSERT_TRUE(driver.has_value());
+    EXPECT_EQ(driver->delay_ns, expected.delay_ns);
+    EXPECT_EQ(driver->slew_ns, expected.slew_ns);
+  }
+}
+
 TEST(UnifiedCluster, MultipleArcsProduceAnEarlyWindowWithAnIdenticalSourceSlew)
 {
   auto master = makeMaster();

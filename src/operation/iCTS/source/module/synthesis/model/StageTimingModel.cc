@@ -73,6 +73,15 @@ auto modeledArcs(const FastStaLibertyCell& cell) -> std::span<const FastStaLiber
   return std::span(&cell.timing_arc, 1U);
 }
 
+// A launch arc starts both output edges from its trigger edge.
+auto inputEdge(const FastStaLibertyArc& arc, std::size_t output_edge) -> std::size_t
+{
+  if (arc.edge_triggered) {
+    return arc.trigger_transition == FastStaTransition::kFall ? 1U : 0U;
+  }
+  return arc.negative_unate ? 1U - output_edge : output_edge;
+}
+
 auto tableUpperBound(const FastStaLibertyCell& cell, FastStaLibertyAxisKind kind) -> double
 {
   double upper = std::numeric_limits<double>::infinity();
@@ -249,7 +258,7 @@ auto makeSlewEnvelope(const FastStaLibertyCell& cell, const EdgeValues& input_li
       if (table == nullptr || !table->valid()) {
         return {};
       }
-      const auto input_knots = slewKnots(std::span(&table, 1U), FastStaLibertyAxisKind::kInputSlew, input_limits[arc.negative_unate ? 1U - edge : edge]);
+      const auto input_knots = slewKnots(std::span(&table, 1U), FastStaLibertyAxisKind::kInputSlew, input_limits[inputEdge(arc, edge)]);
       for (auto& point : envelope) {
         for (const double slew : input_knots) {
           const auto value = table->lookup(slew, point.load_pf);
@@ -506,7 +515,7 @@ auto MasterTiming::constrainInputSlew(double load_pf, const EdgeValues& output_l
       if (table == nullptr) {
         return std::nullopt;
       }
-      auto& limit = limits[arc.negative_unate ? 1U - edge : edge];
+      auto& limit = limits[inputEdge(arc, edge)];
       const auto knots = slewKnots(std::span(&table, 1U), FastStaLibertyAxisKind::kInputSlew, limit);
       const auto at = [&](double input) { return table->lookup(input, load_pf); };
       double lo = 0.0;
@@ -716,13 +725,13 @@ auto StageTimingModel::evaluateDriver(const FastStaLibertyCell& cell, const Edge
     -> std::optional<DriverTiming>
 {
   const auto evaluate_arc = [&](const FastStaLibertyArc& arc) -> std::optional<DriverTiming> {
-    if (arc.conditional || arc.edge_triggered || arc.rise_only || arc.fall_only || arc.positive_unate == arc.negative_unate || !std::isfinite(output_load_pf)
+    if (arc.conditional || arc.rise_only || arc.fall_only || arc.positive_unate == arc.negative_unate || !std::isfinite(output_load_pf)
         || output_load_pf < 0.0) {
       return std::nullopt;
     }
     DriverTiming result;
     for (std::size_t edge = 0; edge < kTransitions.size(); ++edge) {
-      const double slew_in = input_slew_ns[arc.negative_unate ? 1U - edge : edge];
+      const double slew_in = input_slew_ns[inputEdge(arc, edge)];
       const auto* delay_table = findTable(arc.delay_tables, kTransitions[edge]);
       const auto* slew_table = findTable(arc.slew_tables, kTransitions[edge]);
       if (delay_table == nullptr || slew_table == nullptr) {
@@ -749,15 +758,15 @@ auto StageTimingModel::evaluateDriver(const FastStaLibertyCell& cell, const Edge
   DriverTiming selected;
   std::array<bool, 2U> edge_seen{false, false};
   for (const auto& arc : arcs) {
-    if (arc.conditional || arc.edge_triggered || (arc.rise_only && arc.fall_only) || arc.positive_unate == arc.negative_unate
-        || arc.positive_unate != cell.timing_arc.positive_unate || arc.negative_unate != cell.timing_arc.negative_unate) {
+    if (arc.conditional || (arc.rise_only && arc.fall_only) || arc.positive_unate == arc.negative_unate || arc.positive_unate != cell.timing_arc.positive_unate
+        || arc.negative_unate != cell.timing_arc.negative_unate) {
       return std::nullopt;
     }
     for (std::size_t edge = 0U; edge < kTransitions.size(); ++edge) {
       if ((edge == 0U && arc.fall_only) || (edge == 1U && arc.rise_only)) {
         continue;
       }
-      const double slew_in = input_slew_ns[arc.negative_unate ? 1U - edge : edge];
+      const double slew_in = input_slew_ns[inputEdge(arc, edge)];
       const auto* delay_table = findTable(arc.delay_tables, kTransitions[edge]);
       const auto* slew_table = findTable(arc.slew_tables, kTransitions[edge]);
       if (delay_table == nullptr || slew_table == nullptr) {
@@ -810,7 +819,7 @@ auto StageTimingModel::projectedDriverSlew(const FastStaLibertyCell& cell, const
       if ((edge == 0U && arc.fall_only) || (edge == 1U && arc.rise_only)) {
         continue;
       }
-      const auto slew = input_slew_ns[arc.negative_unate ? 1U - edge : edge];
+      const auto slew = input_slew_ns[inputEdge(arc, edge)];
       const auto driver = FastStaDmpCeff::calcDriverTiming(cell, arc, pi, kTransitions[edge], slew);
       if (!driver.valid) {
         return std::nullopt;
