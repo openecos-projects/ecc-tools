@@ -3,13 +3,11 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include <vector>
 
 #include "DesignTestFixture.h"
 #include "context/DatabaseContext.h"
 #include "fill/FillService.h"
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-#include "DesignGeometrySpatialIndex.h"
-#endif
 #include "connectivity/ConnectivityService.h"
 #include "instance/InstanceService.h"
 #include "constraint/ConstraintService.h"
@@ -102,8 +100,7 @@ TEST_F(DesignStorageTest, SpecialNetSerialSurvivesClearAndRejectsStaleOwnerLifet
   EXPECT_EQ(routing.netShapes(replacement).front().id, replacement_id);
 }
 
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-TEST_F(DesignStorageTest, TypedRouteEditsRefreshIndependentIndex)
+TEST_F(DesignStorageTest, TypedRouteEditPreservesShapeAndPublishesUpdatedBounds)
 {
   const auto net = design.netlistStorage().createSpecialNet(DesignNet{.name = "VDD"});
   const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
@@ -115,19 +112,19 @@ TEST_F(DesignStorageTest, TypedRouteEditsRefreshIndependentIndex)
       DesignRouteShapeAttributes{.width = 10});
   DatabaseContext context(design);
   RoutingService routing(context);
-  const DesignGeometrySpatialIndex index{design};
-  index.prepare();
+  const auto& storage = design.routingStorage();
+  const auto before = storage.geometryEpoch();
+  EXPECT_EQ(storage.shapeBoundingBox(shape), (Rect{0, -5, 100, 5}));
 
   routing.updateShape(shape,
                       DesignRouteShape{.layer = routing_layer, .flags = DesignWirePathFlag::kHasWidth,
                                        .geometry = DesignRouteSegment{.begin = {.position = {9'000, 0}},
                                                                       .end = {.position = {9'100, 0}}}},
                       DesignRouteShapeAttributes{.width = 10});
-  EXPECT_TRUE(index.query({0, -64, 256, 64}).empty());
-  ASSERT_EQ(index.query({8'900, -64, 9'200, 64}).size(), 1u);
-  EXPECT_EQ(index.query({8'900, -64, 9'200, 64}).front().packed(), shape.packed());
+  EXPECT_GT(storage.geometryEpoch(), before);
+  EXPECT_EQ(storage.shapeIds(wire), std::vector<DesignRouteShapeId>{shape});
+  EXPECT_EQ(storage.shapeBoundingBox(shape), (Rect{9'000, -5, 9'100, 5}));
 }
-#endif
 
 TEST_F(DesignStorageTest, FillOwnerCrudPublishesGeometryReplacementAndEpoch)
 {
