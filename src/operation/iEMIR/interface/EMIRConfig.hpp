@@ -52,8 +52,6 @@ struct Config
   std::filesystem::path output_directory = "./emir_temp_directory";
 
   std::vector<std::filesystem::path> ploc_files;
-  std::vector<std::filesystem::path> gds_files;
-  std::filesystem::path gds_layer_map;
 
   std::map<std::string, std::string> supply_ground_nets;
   bool allow_unmapped_pg_pins = false;

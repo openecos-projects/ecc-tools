@@ -71,8 +71,6 @@ class TclInitEMIR : public TclCmd
     addOption(new TclStringOption("-temp_directory_path", 0, nullptr));
     addOption(new TclStringOption("-power", 0, nullptr));
     addOption(new TclStringListOption("-ploc_files", 0, {}));
-    addOption(new TclStringListOption("-gds_files", 0, {}));
-    addOption(new TclStringOption("-gds_layer_map", 0, nullptr));
     addOption(new TclStringListOption("-supply_ground_nets", 0, {}));
     addOption(new TclStringOption("-technology_file_path", 0, nullptr));
     addOption(new TclStringOption("-temperature_c", 0, nullptr));
@@ -107,14 +105,6 @@ class TclInitEMIR : public TclCmd
         for (const auto& entry : opt->getStringList()) {
           config.ploc_files.emplace_back(entry);
         }
-      }
-      if (auto* opt = getOptionOrArg("-gds_files"); opt && opt->is_set_val()) {
-        for (const auto& entry : opt->getStringList()) {
-          config.gds_files.emplace_back(entry);
-        }
-      }
-      if (auto* opt = getOptionOrArg("-gds_layer_map"); opt && opt->is_set_val()) {
-        config.gds_layer_map = opt->getStringVal();
       }
       if (auto* opt = getOptionOrArg("-supply_ground_nets"); opt && opt->is_set_val()) {
         for (const auto& entry : opt->getStringList()) {
