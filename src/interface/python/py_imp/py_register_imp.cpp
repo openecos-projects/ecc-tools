@@ -182,6 +182,8 @@ void register_imp(pybind11::module& m)
       .def_readwrite("buffer_main_type_index", &PyPlaceDB::buffer_main_type_index)
       .def_readwrite("buffer_main_type_status", &PyPlaceDB::buffer_main_type_status)
       .def_readwrite("buffer_main_type_candidate_indices", &PyPlaceDB::buffer_main_type_candidate_indices)
+      .def_readwrite("buffer_master_pins", &PyPlaceDB::buffer_master_pins)
+      .def_readonly("buffer_action_schema_version", &PyPlaceDB::buffer_action_schema_version)
       .def_readwrite("flat_libcell_names", &PyPlaceDB::flat_libcell_names)
       .def_readwrite("flat_libcell_width", &PyPlaceDB::flat_libcell_width)
       .def_readwrite("flat_libcell_height", &PyPlaceDB::flat_libcell_height)
@@ -269,8 +271,7 @@ void register_imp(pybind11::module& m)
       },
       py::arg("db"), py::arg("numRoutingGridsX"), py::arg("numRoutingGridsY"), py::arg("with_routability"), py::arg("with_sta"),
       py::arg("include_m2_pg_rail_blockage") = false, py::arg("include_m2_pg_rail_density") = true, py::arg("timing_model_only") = false,
-      py::arg("include_clock_nets") = false, py::arg("timing_metadata_only") = false,
-      "Convert PlaceDB to PyPlaceDB");
+      py::arg("include_clock_nets") = false, py::arg("timing_metadata_only") = false, "Convert PlaceDB to PyPlaceDB");
 }
 
 }  // namespace python_interface

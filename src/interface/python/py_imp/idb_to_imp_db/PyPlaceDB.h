@@ -204,6 +204,8 @@ struct PyPlaceDB
   int32_t buffer_main_type_index = -1;
   std::string buffer_main_type_status = "unsupported";
   pybind11::list buffer_main_type_candidate_indices;
+  pybind11::list buffer_master_pins;
+  int32_t buffer_action_schema_version = 2;
   pybind11::list flat_libcell_names;
   pybind11::list flat_libcell_width;
   pybind11::list flat_libcell_height;
@@ -313,7 +315,6 @@ struct PyPlaceDB
                                       const pybind11::array_t<float, pybind11::array::c_style | pybind11::array::forcecast>& movable_y);
   void syncPlacementFromIdb();
   pybind11::dict applySizing(const std::vector<int>& cell_ids, const std::vector<std::string>& target_master_names);
-  pybind11::dict applyBufferRemovals(const pybind11::list& actions);
   pybind11::dict applyBufferActions(const pybind11::list& actions, const std::string& action_digest);
 
   void set(idm::DataManager* db, int numRoutingGridsX, int numRoutingGridsY, bool with_routability, bool with_sta,
@@ -326,6 +327,8 @@ struct PyPlaceDB
   std::vector<std::vector<float>> getCongestionMap(string method = "max", string stage = "egr3D", string resolve_congestion = "low");
 
  private:
+  pybind11::dict applyBufferRemovals(const pybind11::list& actions, pybind11::dict& summary);
+
   struct MacroWritebackCandidate
   {
     index_type node_id;
