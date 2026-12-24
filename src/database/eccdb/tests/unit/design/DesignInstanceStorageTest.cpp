@@ -192,6 +192,43 @@ TEST_F(DesignStorageTest, ObserverRestoredInstanceReleasesOnlyItsProvisionalName
   EXPECT_EQ(netlist.findInstance("second"), retry);
 }
 
+TEST_F(DesignStorageTest, FailedInstanceUpdateRestoresMetadataBoundsAndBothNameLookups)
+{
+  auto& netlist = design.netlistStorage();
+  auto& registry = design.designRegistry().registry();
+  auto original = createInstance("original", {10, 20});
+  original.flags = DesignInstanceFlag::kHasRegionBounds | DesignInstanceFlag::kDefNameEscapes;
+  original.region_bounds = {{10, 20, 30, 40}};
+  const auto id = netlist.createInstance(original);
+  const auto pin = netlist.findInstanceTerm(id, input_term);
+  const auto epoch = design.designRegistry().geometryEpoch();
+  const auto revision = design.designRegistry().instancesEpoch();
+  auto edited = original;
+  edited.origin = {40, 50};
+  edited.region_bounds = {{40, 50, 60, 70}};
+  {
+    entt::scoped_connection failure{registry.on_update<DesignInstance>().connect<&rejectInstanceChange>()};
+    for (const auto* name : {"original", "pending"}) {
+      edited.name = name;
+      EXPECT_THROW(netlist.updateInstance(id, edited), std::runtime_error);
+      EXPECT_EQ(netlist.instance(id).name, original.name);
+      EXPECT_EQ(netlist.instance(id).origin, original.origin);
+      EXPECT_EQ(netlist.instance(id).flags, original.flags);
+      EXPECT_EQ(netlist.instance(id).region_bounds, original.region_bounds);
+      EXPECT_EQ(netlist.findInstance("original"), id);
+      EXPECT_FALSE(netlist.findInstance("pending"));
+      EXPECT_EQ(netlist.findInstanceTerm(id, input_term), pin);
+      EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
+      EXPECT_EQ(design.designRegistry().instancesEpoch(), revision);
+    }
+  }
+  netlist.updateInstance(id, edited);
+  EXPECT_EQ(netlist.findInstance("pending"), id);
+  EXPECT_FALSE(netlist.findInstance("original"));
+  EXPECT_EQ(netlist.instance(id).region_bounds, edited.region_bounds);
+  EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch + 1);
+}
+
 TEST_F(DesignStorageTest, InstanceIndexRebuildsAfterOverflowAndResumesIncrementalUpdates)
 {
   auto& netlist = design.netlistStorage();

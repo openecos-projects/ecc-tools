@@ -480,6 +480,23 @@ TEST_F(DesignStorageTest, PreservesRebuiltNameIndexAfterAnObserverRollsBackABloc
   }
 }
 
+TEST_F(DesignStorageTest, FailedBlockTermRenameRestoresMetadataAndNameLookups)
+{
+  auto& registry = design.designRegistry().registry();
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.createBlockTerm({.name = "A", .direction = DesignBlockTermDirection::kInput});
+  const auto pin = netlist.createBlockPin(term, {});
+  {
+    entt::scoped_connection failure{registry.on_update<DesignBlockTerm>().connect<&rejectBlockChange>()};
+    EXPECT_THROW(netlist.updateBlockTerm(term, {.name = "B", .direction = DesignBlockTermDirection::kOutput}), std::runtime_error);
+  }
+  EXPECT_EQ(netlist.findBlockTerm("A"), term);
+  EXPECT_FALSE(netlist.findBlockTerm("B"));
+  EXPECT_EQ(netlist.blockTerm(term).name, "A");
+  EXPECT_EQ(netlist.blockTerm(term).direction, DesignBlockTermDirection::kInput);
+  EXPECT_EQ(netlist.blockTerm(term).pins, std::vector<DesignBlockPinId>{pin});
+}
+
 TEST_F(DesignStorageTest, MaterializesInstancePinsAndConnectsBothPinKinds)
 {
   auto& netlist = design.netlistStorage();
@@ -1177,6 +1194,24 @@ TEST_F(DesignStorageTest, NetRenameCleanupPreservesTheNameClaimedDuringObserverR
     EXPECT_EQ(netlist.contains(pending), reuse);
     EXPECT_NE(pending, net);
   }
+}
+
+TEST_F(DesignStorageTest, FailedNetRenameRestoresMetadataAndNameLookups)
+{
+  auto& registry = design.designRegistry().registry();
+  auto& netlist = design.netlistStorage();
+  const auto net = netlist.createNet({.name = "original", .flags = DesignNetFlag::kHasWeight, .weight = 4});
+  const auto special = netlist.createSpecialNet({.name = "replacement"});
+  {
+    entt::scoped_connection failure{registry.on_update<DesignNet>().connect<&rejectNetChange>()};
+    EXPECT_THROW(netlist.updateNet(net, {.name = "replacement", .flags = DesignNetFlag::kHasWeight, .weight = 8}),
+                 std::runtime_error);
+  }
+  EXPECT_EQ(netlist.findRegularNet("original"), net);
+  EXPECT_FALSE(netlist.findRegularNet("replacement"));
+  EXPECT_EQ(netlist.findSpecialNet("replacement"), special);
+  EXPECT_EQ(netlist.net(net).name, "original");
+  EXPECT_EQ(netlist.net(net).weight, 4);
 }
 
 TEST_F(DesignStorageTest, RejectedDuplicateRestoredNamesPreserveAllPublishedIndexes)
