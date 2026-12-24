@@ -288,8 +288,6 @@ void DataManager::printConfig()
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "captab_file_path");
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_captab_file_path());
     if (corner.get_pattern_cap_config().enabled()) {
-      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "pattern_library_dir");
-      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_pattern_cap_config().pattern_library_dir);
       RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "pattern_table_path");
       RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_pattern_cap_config().pattern_table_path);
     }

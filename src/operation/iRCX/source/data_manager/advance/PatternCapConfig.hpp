@@ -5,7 +5,7 @@
 //
 // iEDA is licensed under Mulan PSL v2.
 // You can use this software according to the terms and conditions of the Mulan PSL v2.
-// You may obtain a copy of Mulan PSL v2 at:
+// You may obtain a copy of the License at:
 // http://license.coscl.org.cn/MulanPSL2
 //
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
@@ -16,29 +16,21 @@
 #pragma once
 
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <string>
+
+#include "v2/CapLibraryIO.hpp"
 
 namespace ircx {
 
-// Configuration for the 2.5D pure-physics pattern capacitance engine.
-// When neither pattern_library_dir nor pattern_table_path is set, iRCX uses
-// the legacy PatternGrid path with 100% backward compatibility.
+// Configuration for the 2.5D pure-physics pattern capacitance engine (IRCX_CAPTAB_V2).
+// When pattern_table_path is empty, iRCX uses the legacy PatternGrid path.
 struct PatternCapConfig
 {
-  // Library paths (resolved relative to config.json directory)
-  std::string pattern_library_dir;
+  // Path to the single-file IRCX_CAPTAB_V2 binary library (raw or gzipped).
   std::string pattern_table_path;
-  std::string finite_table_path;
-  std::string fallback_grid_path;
-  std::string xlayer_table_path;
-  std::string retention_file_path;
 
-  // Multi-neighbor pattern & interpolation settings (pure-physics defaults)
+  // Multi-neighbor rank & scaling settings
   int32_t multi_rank = 1;
-  bool green_coords = true;
-  std::string finite_interpolation = "kernel_coordinate";
   bool half_node_scale = true;
 
   // Capacitance topology & context shapes
@@ -86,58 +78,12 @@ struct PatternCapConfig
   // Search horizon metadata
   int32_t search_tracks = 80;
 
-  bool enabled() const { return !pattern_library_dir.empty() || !pattern_table_path.empty(); }
+  bool enabled() const { return !pattern_table_path.empty(); }
 
-  // Auto-detect single-file IRCX_CAP_TABLE_V2 (or V1) files passed via legacy "captab_file".
+  // Auto-detect single-file IRCX_CAPTAB_V2 binary libraries (raw or gzipped) passed via "captab_file".
   static bool isUnifiedCaptabFile(const std::string& path)
   {
-    if (path.empty()) {
-      return false;
-    }
-    std::ifstream in(path);
-    if (!in) {
-      return false;
-    }
-    std::string header;
-    if (!(in >> header)) {
-      return false;
-    }
-    return header == "IRCX_CAP_TABLE_V2" || header == "IRCX_CAP_TABLE_V1";
-  }
-
-  void resolveLibraryPaths()
-  {
-    if (pattern_library_dir.empty()) {
-      return;
-    }
-    const std::filesystem::path dir(pattern_library_dir);
-    if (pattern_table_path.empty()) {
-      pattern_table_path = (dir / "base" / "patterns.captab").lexically_normal().string();
-    }
-    if (finite_table_path.empty()) {
-      const auto p = (dir / "finite" / "finite.captab").lexically_normal();
-      if (std::filesystem::is_regular_file(p)) {
-        finite_table_path = p.string();
-      }
-    }
-    if (fallback_grid_path.empty()) {
-      const auto p = (dir / "grid" / "fallback.captab").lexically_normal();
-      if (std::filesystem::is_regular_file(p)) {
-        fallback_grid_path = p.string();
-      }
-    }
-    if (xlayer_table_path.empty()) {
-      const auto p = (dir / "xlayer.captab").lexically_normal();
-      if (std::filesystem::is_regular_file(p)) {
-        xlayer_table_path = p.string();
-      }
-    }
-    if (retention_file_path.empty()) {
-      const auto p = (dir / "retention.json").lexically_normal();
-      if (std::filesystem::is_regular_file(p)) {
-        retention_file_path = p.string();
-      }
-    }
+    return !path.empty() && cap_v2::isCapLibraryV2File(path);
   }
 };
 

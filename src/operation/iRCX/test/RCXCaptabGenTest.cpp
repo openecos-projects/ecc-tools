@@ -16,6 +16,7 @@
 #include "RCXInterface.hpp"
 #include "grid/PatternGrid.hpp"
 #include "preroute/OpenCapTab.hpp"
+#include "v2/CapLibraryIO.hpp"
 
 namespace {
 
@@ -331,6 +332,67 @@ via_layers
   require(ng_comp.c_total > 0.0 && std::abs(ng_comp.c_below) < 1e-12, "no-gate M1 query must succeed");
 }
 
+void testDefaultUnifiedV2CaptabGen()
+{
+  TempDir tmp;
+  const std::string itf_path = tmp.write("v2_mock.itf", R"(
+TECHNOLOGY = V2_GEN_MOCK
+GLOBAL_TEMPERATURE = 25.0
+HALF_NODE_SCALE_FACTOR = 0.9
+
+DIELECTRIC PASS { THICKNESS = 0.60 ER = 4.0 }
+CONDUCTOR  M1   { THICKNESS = 0.18 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.11 }
+DIELECTRIC ILD0 { THICKNESS = 0.40 ER = 4.0 }
+)");
+
+  const std::string out_2t = (tmp.path() / "v2_2t.captab.gz").string();
+  const std::string out_8t = (tmp.path() / "v2_8t.captab.gz").string();
+
+  // Default mode (no -mode needed) generates pure-ITF unified IRCX_CAPTAB_V2 binary library.
+  RCXI.captabGen({
+      {"-itf", itf_path},
+      {"-out", out_2t},
+      {"-preset", std::string("fast")},
+      {"-domain", std::string("4.0")},
+      {"-threads", std::string("2")},
+  });
+  RCXI.captabGen({
+      {"-itf", itf_path},
+      {"-out", out_8t},
+      {"-preset", std::string("fast")},
+      {"-domain", std::string("4.0")},
+      {"-threads", std::string("8")},
+  });
+
+  require(ircx::cap_v2::isCapLibraryV2File(out_2t), "default captab_gen output must be IRCX_CAPTAB_V2");
+  require(ircx::cap_v2::isCapLibraryV2File(out_8t), "8-thread captab_gen output must be IRCX_CAPTAB_V2");
+
+  // 2-thread vs 8-thread determinism: byte-identical gzip output.
+  std::ifstream f1(out_2t, std::ios::binary), f4(out_8t, std::ios::binary);
+  const std::string s1((std::istreambuf_iterator<char>(f1)), std::istreambuf_iterator<char>());
+  const std::string s4((std::istreambuf_iterator<char>(f4)), std::istreambuf_iterator<char>());
+  require(s1 == s4, "2-thread and 8-thread default V2 captab_gen outputs must be byte-identical");
+
+  const auto lib = ircx::cap_v2::readCapLibraryFile(out_2t);
+  require(lib.header.major_version == 2 && lib.layers.size() == 1, "unexpected V2 library header/layers");
+  require(nearVal(lib.header.half_node_scale, 0.9, 1e-9), "V2 library must preserve HALF_NODE_SCALE_FACTOR");
+  require(lib.header.process_fingerprint.find("V2_GEN_MOCK#fnv64:") == 0, "expected FNV-64 stack fingerprint");
+
+  // Pure ITF-only: -width_map must be rejected in V2 mode.
+  const std::string wmap = tmp.write("w.txt", "M1 0.10\n");
+  setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+  requireThrows([&]() {
+    RCXI.captabGen({
+        {"-itf", itf_path},
+        {"-width_map", wmap},
+        {"-out", (tmp.path() / "bad.captab").string()},
+        {"-preset", std::string("fast")},
+    });
+  },
+                "width_map in default V2 mode");
+  unsetenv("ECC_LOGGER_THROW_ON_ERROR");
+}
+
 }  // namespace
 
 int main()
@@ -338,6 +400,7 @@ int main()
   testCommonValidationAndHMaxPreservation();
   testDirectionalSignoffCaptabAndEquivalence();
   testPreRouteOpenCapTabGeneratorAndEdgeCases();
+  testDefaultUnifiedV2CaptabGen();
   std::cout << "All RCXCaptabGenTest checks passed.\n";
   return EXIT_SUCCESS;
 }

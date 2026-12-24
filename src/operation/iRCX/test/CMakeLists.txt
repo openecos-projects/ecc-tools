@@ -105,6 +105,16 @@ ircx_test_target(ircx_open_captab_test
 target_include_directories(ircx_open_captab_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../source/cap_table")
 ircx_test_case(ircx_open_captab_test ircx_open_captab_test unit)
 
+ircx_test_target(ircx_cap_library_v2_test
+  SOURCES RCXCapLibraryV2Test.cpp
+  LIBRARIES ircx_cap_table_v2)
+ircx_test_case(ircx_cap_library_v2_test ircx_cap_library_v2_test unit)
+
+ircx_test_target(ircx_cap_v2_accuracy_test
+  SOURCES RCXCapV2AccuracyTest.cpp
+  LIBRARIES ircx_interface ircx_cap_table_v2 ircx_process_parser ircx_field_stack ircx_sfs_fdm2d)
+ircx_test_case(ircx_cap_v2_accuracy_test ircx_cap_v2_accuracy_test integration)
+
 ircx_test_target(ircx_captab_gen_test
   SOURCES RCXCaptabGenTest.cpp
   LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
@@ -118,7 +128,6 @@ ircx_test_case(ircx_field_solver_test ircx_field_solver_test integration)
 ircx_test_target(ircx_pattern_cap_engine_test
   SOURCES RCXPatternCapEngineTest.cpp
   LIBRARIES ircx_cap_extractor ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility idm spef)
-foreach(scenario exact_cross_coverage pattern_table_green_etch process_edge_unclamped
-    retention_exact_layer config_pattern_library_dir unified_v2_bundle)
+foreach(scenario exact_cross_coverage process_edge_unclamped unified_v2_bundle)
   ircx_test_case(ircx_pattern_cap_engine_${scenario} ircx_pattern_cap_engine_test unit ${scenario})
 endforeach()

@@ -640,12 +640,7 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     };
 
     PatternCapConfig pattern_cap;
-    pattern_cap.pattern_library_dir = optional_path_field(corner_json, "pattern_library_dir");
     pattern_cap.pattern_table_path = optional_path_field(corner_json, "pattern_table_file");
-    pattern_cap.finite_table_path = optional_path_field(corner_json, "finite_table_file");
-    pattern_cap.fallback_grid_path = optional_path_field(corner_json, "fallback_grid_file");
-    pattern_cap.xlayer_table_path = optional_path_field(corner_json, "xlayer_table_file");
-    pattern_cap.retention_file_path = optional_path_field(corner_json, "retention_file");
 
     if (corner_json.contains("pattern_cap")) {
       const auto& pc = corner_json.at("pattern_cap");
@@ -674,15 +669,8 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
         if (!pc.at(key).is_string()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be a string");
         dst = pc.at(key).get<std::string>();
       };
-      if (const auto d = optional_path_field(pc, "pattern_library_dir"); !d.empty()) pattern_cap.pattern_library_dir = d;
       if (const auto p = optional_path_field(pc, "pattern_table_file"); !p.empty()) pattern_cap.pattern_table_path = p;
-      if (const auto p = optional_path_field(pc, "finite_table_file"); !p.empty()) pattern_cap.finite_table_path = p;
-      if (const auto p = optional_path_field(pc, "fallback_grid_file"); !p.empty()) pattern_cap.fallback_grid_path = p;
-      if (const auto p = optional_path_field(pc, "xlayer_table_file"); !p.empty()) pattern_cap.xlayer_table_path = p;
-      if (const auto p = optional_path_field(pc, "retention_file"); !p.empty()) pattern_cap.retention_file_path = p;
       opt_int("multi_rank", pattern_cap.multi_rank);
-      opt_bool("green_coords", pattern_cap.green_coords);
-      opt_str("finite_interpolation", pattern_cap.finite_interpolation);
       opt_bool("half_node_scale", pattern_cap.half_node_scale);
       opt_bool("patch_coverage", pattern_cap.patch_coverage);
       opt_bool("via_pad_union", pattern_cap.via_pad_union);
@@ -715,7 +703,6 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       opt_int("search_tracks", pattern_cap.search_tracks);
     }
 
-    pattern_cap.resolveLibraryPaths();
     if (!pattern_cap.enabled() && corner_json.contains("captab_file")) {
       const auto captab_path = RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file"));
       corner.set_captab_file_path(captab_path);
@@ -727,8 +714,8 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       if (corner_json.contains("captab_file") && corner.get_captab_file_path().empty()) {
         corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file")));
       }
-      if (pattern_cap.multi_rank < 1 || pattern_cap.multi_rank > 3) {
-        RCXLOG.error(Loc::current(), "pattern_cap.multi_rank must be in [1, 3]");
+      if (pattern_cap.multi_rank != 1) {
+        RCXLOG.error(Loc::current(), "pattern_cap.multi_rank must be 1");
       }
       corner.set_pattern_cap_config(pattern_cap);
     } else if (corner.get_captab_file_path().empty()) {

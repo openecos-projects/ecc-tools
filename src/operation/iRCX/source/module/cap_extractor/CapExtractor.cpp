@@ -289,7 +289,7 @@ void CapExtractor::extract()
   }
   if (pattern_cap_corners > 0) {
     if (pattern_cap_corners != static_cast<int32_t>(corner_list.size())) {
-      RCXLOG.error(Loc::current(), "Cannot mix pattern_library_dir and legacy captab_file corners in one run");
+      RCXLOG.error(Loc::current(), "Cannot mix unified V2 captab and legacy PatternGrid captab corners in one run");
     }
     pattern_cap::extractPatternCapacitance();
     RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());

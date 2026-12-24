@@ -35,16 +35,13 @@
 #include "DataManager.hpp"
 #include "ExactCrossCoverage.hpp"
 #include "FieldStackAdapter.hpp"
-#include "GeometricCouplingScale.hpp"
 #include "Logger.hpp"
 #include "MultiNeighborCache.hpp"
 #include "PatchCoverage.hpp"
-#include "PatternCapBundle.hpp"
 #include "ProcessBinding.hpp"
 #include "ReciprocalCap.hpp"
-#include "RetentionAndXLayer.hpp"
-#include "StudyPatternGrid.hpp"
 #include "Utility.hpp"
+#include "v2/CapLibraryIO.hpp"
 
 namespace ircx::pattern_cap {
 namespace {
@@ -135,15 +132,6 @@ struct DirectedCrossObs
   double cap;
 };
 
-struct CornerTableBundle
-{
-  std::shared_ptr<const PatternCapLibrary> base_lib;
-  std::shared_ptr<const FinitePatternLibrary> finite_lib;
-  std::shared_ptr<const FallbackPatternGrid> fallback_grid;
-  std::shared_ptr<const CrossLayerTable> xlayer_table;
-  std::shared_ptr<const RetentionCurve> retention_curve;
-};
-
 }  // namespace
 
 void extractPatternCapacitance()
@@ -195,20 +183,14 @@ void extractPatternCapacitance()
               ", pvia=", patch_topo.added_pvia_edges, "), patches=", patch_topo.patches,
               ", changed_layers=", patch_topo.changed_layers, ", topo_s=", elapsed_s(t_start, t_topo));
 
-  // 2. Build 2D spatial index in parallel with loading corner 0's tables
-  using BundleCacheKey = std::tuple<std::string, bool, std::string>;
-  std::map<BundleCacheKey, PatternCapBundle> bundle_cache;
-  std::map<std::pair<std::string, std::string>, std::shared_ptr<const FinitePatternLibrary>> finite_cache;
-  std::map<std::string, std::shared_ptr<const FallbackPatternGrid>> grid_cache;
-  std::map<std::string, std::shared_ptr<const CrossLayerTable>> xlayer_cache;
-  std::map<std::string, std::shared_ptr<const RetentionCurve>> retention_cache;
+  // 2. Build 2D spatial index in parallel with loading corner 0's V2 binary library
+  std::map<std::string, std::shared_ptr<const cap_v2::CapLibrary>> lib_cache;
 
   std::unique_ptr<MultiNeighborCache> multi_ptr;
-  PatternCapBundle c0_bundle;
-  std::shared_ptr<const FinitePatternLibrary> c0_finite;
-  std::string err_idx, err_base, err_finite;
+  std::shared_ptr<const cap_v2::CapLibrary> c0_lib;
+  std::string err_idx, err_lib;
 
-  const int32_t setup_threads = std::min<int32_t>(3, std::max<int32_t>(1, RCXDM.getConfig().thread_number));
+  const int32_t setup_threads = std::min<int32_t>(2, std::max<int32_t>(1, RCXDM.getConfig().thread_number));
 #pragma omp parallel sections num_threads(setup_threads)
   {
 #pragma omp section
@@ -222,85 +204,25 @@ void extractPatternCapacitance()
 #pragma omp section
     {
       try {
-        c0_bundle = loadPatternCapBundleFile(primary_cfg.pattern_table_path, primary_cfg.green_coords,
-                                             primary_cfg.finite_interpolation);
+        c0_lib = std::make_shared<cap_v2::CapLibrary>(cap_v2::readCapLibraryFile(primary_cfg.pattern_table_path));
       } catch (const std::exception& ex) {
-        err_base = ex.what();
-      }
-    }
-#pragma omp section
-    {
-      if (!primary_cfg.finite_table_path.empty()) {
-        try {
-          c0_finite = std::make_shared<const FinitePatternLibrary>(primary_cfg.finite_table_path,
-                                                                   primary_cfg.finite_interpolation);
-        } catch (const std::exception& ex) {
-          err_finite = ex.what();
-        }
+        err_lib = ex.what();
       }
     }
   }
   if (!err_idx.empty()) RCXLOG.error(Loc::current(), "PatternCapExtractor spatial index failed: ", err_idx);
-  if (!err_base.empty()) RCXLOG.error(Loc::current(), "PatternCapExtractor base table load failed: ", err_base);
-  if (!err_finite.empty()) RCXLOG.error(Loc::current(), "PatternCapExtractor finite table load failed: ", err_finite);
+  if (!err_lib.empty()) RCXLOG.error(Loc::current(), "PatternCapExtractor V2 library load failed: ", err_lib);
 
-  bundle_cache[{primary_cfg.pattern_table_path, primary_cfg.green_coords, primary_cfg.finite_interpolation}] = c0_bundle;
-  if (c0_finite) {
-    finite_cache[{primary_cfg.finite_table_path, primary_cfg.finite_interpolation}] = c0_finite;
-  }
+  lib_cache[primary_cfg.pattern_table_path] = c0_lib;
   MultiNeighborCache& multi = *multi_ptr;
 
-  auto loadCornerTables = [&](const PatternCapConfig& cfg) -> CornerTableBundle {
-    CornerTableBundle b;
-    const BundleCacheKey bkey{cfg.pattern_table_path, cfg.green_coords, cfg.finite_interpolation};
-    auto bit = bundle_cache.find(bkey);
-    if (bit == bundle_cache.end()) {
-      bit = bundle_cache
-                .emplace(bkey, loadPatternCapBundleFile(cfg.pattern_table_path, cfg.green_coords,
-                                                        cfg.finite_interpolation))
-                .first;
+  auto loadCornerLibrary = [&](const PatternCapConfig& cfg) -> std::shared_ptr<const cap_v2::CapLibrary> {
+    auto it = lib_cache.find(cfg.pattern_table_path);
+    if (it == lib_cache.end()) {
+      auto lib = std::make_shared<cap_v2::CapLibrary>(cap_v2::readCapLibraryFile(cfg.pattern_table_path));
+      it = lib_cache.emplace(cfg.pattern_table_path, std::move(lib)).first;
     }
-    const PatternCapBundle& loaded = bit->second;
-    b.base_lib = loaded.base_lib;
-    b.finite_lib = loaded.finite_lib;
-    b.fallback_grid = loaded.fallback_grid;
-    b.xlayer_table = loaded.xlayer_table;
-    b.retention_curve = loaded.retention_curve;
-
-    if (!cfg.finite_table_path.empty()) {
-      const auto k = std::make_pair(cfg.finite_table_path, cfg.finite_interpolation);
-      auto& entry = finite_cache[k];
-      if (!entry) {
-        entry = std::make_shared<const FinitePatternLibrary>(cfg.finite_table_path, cfg.finite_interpolation);
-      }
-      b.finite_lib = entry;
-    }
-    if (!cfg.fallback_grid_path.empty()) {
-      auto& entry = grid_cache[cfg.fallback_grid_path];
-      if (!entry) {
-        entry = std::make_shared<const FallbackPatternGrid>(cfg.fallback_grid_path);
-      }
-      b.fallback_grid = entry;
-    }
-    if (!cfg.xlayer_table_path.empty()) {
-      auto& entry = xlayer_cache[cfg.xlayer_table_path];
-      if (!entry) {
-        entry = std::make_shared<const CrossLayerTable>(cfg.xlayer_table_path);
-      }
-      b.xlayer_table = entry;
-    } else if (!b.xlayer_table) {
-      b.xlayer_table = std::make_shared<const CrossLayerTable>();
-    }
-    if (!cfg.retention_file_path.empty()) {
-      auto& entry = retention_cache[cfg.retention_file_path];
-      if (!entry) {
-        entry = std::make_shared<const RetentionCurve>(cfg.retention_file_path);
-      }
-      b.retention_curve = entry;
-    } else if (!b.retention_curve) {
-      b.retention_curve = std::make_shared<const RetentionCurve>();
-    }
-    return b;
+    return it->second;
   };
 
   const auto t_multi = Clock::now();
@@ -329,8 +251,10 @@ void extractPatternCapacitance()
     CornerData& corner = database.get_corner_data_list()[static_cast<std::size_t>(corner_idx)];
     const PatternCapConfig& cfg = corner.get_pattern_cap_config();
 
-    const CornerTableBundle tables = loadCornerTables(cfg);
-    multi.bindCorner(cfg, tables.base_lib, tables.finite_lib);
+    const auto v2_lib = loadCornerLibrary(cfg);
+    const auto v2_eval =
+        std::make_shared<CapResponseEvaluatorV2>(v2_lib, corner.get_process_technology().get(), layer_table);
+    multi.bindCorner(cfg, v2_eval);
 
     const std::string_view cross_ext_sv = cfg.cross_extension;
     const bool half_width = (cross_ext_sv == "half_width");
@@ -348,7 +272,6 @@ void extractPatternCapacitance()
     const bool skip_pin_via_cap = cfg.via_3d_skip_pin_via;
     const double via_cap_scale = cfg.via_3d_scale;
     const double cross_fringe_factor = cfg.cross_fringe_factor;
-    const bool corridor_signed = cfg.corridor_signed;
     const bool retention_exact_layer = cfg.retention_exact_layer;
     const bool xlayer_special_full = cfg.xlayer_special_full;
     const double xlayer_gnd_sub = cfg.xlayer_gnd_sub;
@@ -545,10 +468,6 @@ void extractPatternCapacitance()
       }
     }
 
-    const auto& xlayer_table = *tables.xlayer_table;
-    const auto& retention_curve = *tables.retention_curve;
-    const auto& fallback_grid = tables.fallback_grid;
-
     std::vector<std::string> errors(static_cast<std::size_t>(net_num));
     const auto t_loop_begin = Clock::now();
     std::atomic<std::int64_t> ns_cross{0}, ns_pieces{0}, ns_caps{0}, ns_ret{0}, ns_xlayer{0}, ns_via{0};
@@ -650,9 +569,7 @@ void extractPatternCapacitance()
         for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(net_edges.size()); ++edge_idx) {
           const TopoEdge& edge = net_edges[static_cast<std::size_t>(edge_idx)];
           if (!edge.get_is_wire()) continue;
-          const auto* proc_layer_ptr = findProcessLayerName(layer_table, edge.get_layer_idx());
-          if (!proc_layer_ptr) continue;
-          const std::string& proc_layer = *proc_layer_ptr;
+          if (!v2_eval->toV2Layer(edge.get_layer_idx()).has_value()) continue;
           const int32_t edge_global_idx = edge_offset + edge_idx;
 
           const auto& seg = edge.get_line_segment();
@@ -676,29 +593,18 @@ void extractPatternCapacitance()
 
           for (const auto& cs : cross_spans) {
             if (cs.hi <= cs.lo) continue;
-            std::string below_proc = "SUBSTRATE";
-            std::string above_proc;
-            if (cs.below_lid > 0) {
-              if (const auto* bp = findProcessLayerName(layer_table, cs.below_lid)) below_proc = *bp;
-            }
-            if (cs.above_lid > 0) {
-              if (const auto* ap = findProcessLayerName(layer_table, cs.above_lid)) above_proc = *ap;
-            }
 
             const auto tp0 = Clock::now();
-            const auto parts = multi.pieces(edge, cs.lo, cs.hi, micron_per_dbu, proc_layer, below_proc, above_proc);
+            const auto parts = multi.pieces(edge, cs.lo, cs.hi, micron_per_dbu, cs.below_lid, cs.above_lid);
             l_pieces += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tp0).count();
             for (const auto& part : parts) {
-              if (part.key == "__ZERO") continue;
+              if (part.kind == MultiNeighborCache::PieceKind::kZero) continue;
               const auto tq0 = Clock::now();
               const auto c = multi.caps(part);
               l_caps += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tq0).count();
               const double length = micron_per_dbu * static_cast<double>(part.hi - part.lo);
               if (c.empty()) {
                 multi.recordFieldFallback(part.hi - part.lo);
-                if (!fallback_grid) {
-                  throw std::runtime_error("missing fallback grid (grid/fallback.captab) for out-of-domain piece");
-                }
                 const TopoEdge* lo_nb = part.nleft ? part.neighbors[0] : nullptr;
                 const TopoEdge* hi_nb = part.neighbors.size() > part.nleft ? part.neighbors[part.nleft] : nullptr;
                 auto side_gap = [&](const TopoEdge* nb, bool low) -> double {
@@ -709,24 +615,23 @@ void extractPatternCapacitance()
                   const std::int64_t x1 = nh ? gtl::yh(nr) : gtl::xh(nr);
                   return std::max(0.0, micron_per_dbu * static_cast<double>(low ? (mx0 - x1) : (x0 - mx1)));
                 };
-                const auto gcaps_fb = fallback_grid->query(proc_layer, below_proc, above_proc,
-                                                           edge.get_width() * micron_per_dbu,
-                                                           side_gap(lo_nb, true), side_gap(hi_nb, false));
-                const int cnt = int(lo_nb != nullptr) + int(hi_nb != nullptr);
-                const int same = int(lo_nb && !lo_nb->get_is_special_net() && lo_nb->get_net_idx() == net_idx) +
-                                 int(hi_nb && !hi_nb->get_is_special_net() && hi_nb->get_net_idx() == net_idx);
-                gcaps[static_cast<std::size_t>(edge_idx)] +=
-                    length * (gcaps_fb.ground + gcaps_fb.lower + gcaps_fb.upper) * groundWeight(true, cnt, same);
-                fold_lateral(edge_idx, edge_global_idx, lo_nb, length * gcaps_fb.left,
+                const auto fb = v2_eval->evaluateFallback(edge.get_layer_idx(), cs.below_lid, cs.above_lid,
+                                                          edge.get_width() * micron_per_dbu, side_gap(lo_nb, true),
+                                                          side_gap(hi_nb, false));
+                if (fb.status != cap_v2::QueryStatus::kOk) {
+                  throw std::runtime_error("V2 fallback evaluation failed for unmapped/invalid piece on layer " +
+                                           std::to_string(edge.get_layer_idx()));
+                }
+                gcaps[static_cast<std::size_t>(edge_idx)] += length * (fb.c_ref + fb.c_below + fb.c_above);
+                fold_lateral(edge_idx, edge_global_idx, lo_nb, length * fb.c_left,
                              static_cast<int32_t>(part.lo), static_cast<int32_t>(part.hi));
-                fold_lateral(edge_idx, edge_global_idx, hi_nb, length * gcaps_fb.right,
+                fold_lateral(edge_idx, edge_global_idx, hi_nb, length * fb.c_right,
                              static_cast<int32_t>(part.lo), static_cast<int32_t>(part.hi));
                 continue;
               }
 
               const std::size_t crossing_offset = 1 + part.neighbors.size();
-              if (c.size() != crossing_offset + std::size_t(part.finite != nullptr) +
-                                  (multi.separatedCrossing() ? 2 : 0)) {
+              if (c.size() != crossing_offset + std::size_t(part.finite != nullptr) + 2) {
                 throw std::runtime_error("multi coefficient count mismatch");
               }
 
@@ -739,24 +644,25 @@ void extractPatternCapacitance()
                   if (cs.below_lid > 0) {
                     const double cov_lo = multi.layerCoverageForDesignId(edge, part.lo, part.hi, micron_per_dbu,
                                                                          cs.below_lid, etch_ptr);
-                    ret_lo = evaluateExactLayerRetention(cs.below_lid, cov_lo, retention_curve);
+                    ret_lo = v2_eval->evaluateExactRetention(edge.get_layer_idx(), cs.below_lid, cov_lo);
                   }
                   if (retention_upper && cs.above_lid > 0) {
                     const double cov_hi = multi.layerCoverageForDesignId(edge, part.lo, part.hi, micron_per_dbu,
                                                                          cs.above_lid, etch_ptr);
-                    ret_hi = evaluateExactLayerRetention(cs.above_lid, cov_hi, retention_curve);
+                    ret_hi = v2_eval->evaluateExactRetention(edge.get_layer_idx(), cs.above_lid, cov_hi);
                   }
                 } else {
-                  ret_lo = retention_curve.eval(multi.layerCoverage(edge, part.lo, part.hi, micron_per_dbu, -1, etch_ptr));
+                  const double cov_lo = multi.layerCoverage(edge, part.lo, part.hi, micron_per_dbu, -1, etch_ptr);
+                  ret_lo = v2_eval->evaluateExactRetention(edge.get_layer_idx(), cs.below_lid, cov_lo);
                   if (retention_upper) {
-                    ret_hi =
-                        retention_curve.eval(multi.layerCoverage(edge, part.lo, part.hi, micron_per_dbu, +1, etch_ptr));
+                    const double cov_hi = multi.layerCoverage(edge, part.lo, part.hi, micron_per_dbu, +1, etch_ptr);
+                    ret_hi = v2_eval->evaluateExactRetention(edge.get_layer_idx(), cs.above_lid, cov_hi);
                   }
                 }
                 l_ret += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tr0).count();
               }
-              const double c_lower = multi.separatedCrossing() ? c[crossing_offset] * ret_lo : 0.0;
-              const double c_upper = multi.separatedCrossing() ? c[crossing_offset + 1] * ret_hi : 0.0;
+              const double c_lower = c[crossing_offset] * ret_lo;
+              const double c_upper = c[crossing_offset + 1] * ret_hi;
               gcaps[static_cast<std::size_t>(edge_idx)] += length * (c[0] + c_lower + c_upper);
 
               for (std::size_t ni = 0; ni < part.neighbors.size(); ++ni) {
@@ -769,8 +675,11 @@ void extractPatternCapacitance()
               }
             }
 
-            // Cross-layer lateral coupling (FDM2D xlayer table)
-            if (xlayer_table.loaded && xlayer_max_span >= xlayer_min_span) {
+            // Cross-layer lateral coupling (spans >= 2; span-1 finite pairs are handled above).
+            const bool has_xlayer =
+                (v2_eval->library().header.capability_flags & cap_v2::kCapabilityLayerPair) != 0;
+            const int effective_xlayer_min_span = std::max(2, xlayer_min_span);
+            if (has_xlayer && xlayer_max_span >= effective_xlayer_min_span) {
               const auto tx0 = Clock::now();
               double eff_xlayer_max_gap = xlayer_max_gap;
               if (eff_xlayer_max_gap <= 0.0) {
@@ -780,34 +689,33 @@ void extractPatternCapacitance()
                                              : (static_cast<double>(edge.get_width()) * micron_per_dbu);
                 eff_xlayer_max_gap = xlayer_max_gap_smin_ratio * ref_pitch;
               }
-              const auto partners = multi.crossLayerPartners(edge, cs.lo, cs.hi, micron_per_dbu, xlayer_min_span,
-                                                             xlayer_max_span, eff_xlayer_max_gap);
+              const auto partners = multi.crossLayerPartners(edge, cs.lo, cs.hi, micron_per_dbu,
+                                                             effective_xlayer_min_span, xlayer_max_span,
+                                                             eff_xlayer_max_gap);
               for (const auto& cp : partners) {
                 const double length = static_cast<double>(cp.hi - cp.lo) * micron_per_dbu;
                 if (length <= 0.0) continue;
                 double trans = 1.0;
-                if (cp.span > 1) {
-                  double bridged = 0.0;
+                if (cp.span > 1 && cp.signed_span != 0) {
                   const auto* etch_ptr = etched_cross ? &etch_delta_dbu : nullptr;
-                  if (corridor_signed && cp.signed_span != 0) {
-                    const int dir = (cp.signed_span < 0) ? -1 : 1;
-                    for (int s = 1; s < cp.span; ++s) {
-                      const double c1 =
-                          multi.corridorCoverage(edge, *cp.edge, cp.lo, cp.hi, micron_per_dbu, dir * s, etch_ptr);
-                      bridged = std::max(bridged, c1);
-                    }
-                  } else {
-                    for (int s = 1; s < cp.span; ++s) {
-                      const double c1 =
-                          multi.corridorCoverage(edge, *cp.edge, cp.lo, cp.hi, micron_per_dbu, s, etch_ptr);
-                      const double c2 =
-                          multi.corridorCoverage(edge, *cp.edge, cp.lo, cp.hi, micron_per_dbu, -s, etch_ptr);
-                      bridged = std::max(bridged, std::max(c1, c2));
+                  const int dir = (cp.signed_span < 0) ? -1 : 1;
+                  std::vector<std::pair<int32_t, double>> screens;
+                  screens.reserve(static_cast<std::size_t>(cp.span - 1));
+                  for (int s = 1; s < cp.span; ++s) {
+                    const double cs_cov =
+                        multi.corridorCoverage(edge, *cp.edge, cp.lo, cp.hi, micron_per_dbu, dir * s, etch_ptr);
+                    const int32_t screen_lid = multi.layerAtSpan(edge.get_layer_idx(), dir * s);
+                    if (screen_lid > 0) {
+                      screens.emplace_back(screen_lid, cs_cov);
                     }
                   }
-                  trans = retention_curve.evalCorridorTransmission(bridged);
+                  trans =
+                      v2_eval->evaluateCorridorTransmission(edge.get_layer_idx(), cp.edge->get_layer_idx(), screens);
                 }
-                const double xcap_full = length * xlayer_table.query(cp.pair, cp.gap_um) * trans * cp.unshielded;
+                const double c_per_um = v2_eval->evaluateCrossLayerCoupling(
+                    edge.get_layer_idx(), cp.edge->get_layer_idx(), static_cast<double>(mx1 - mx0) * micron_per_dbu,
+                    static_cast<double>(cp.edge->get_width()) * micron_per_dbu, cp.gap_um);
+                const double xcap_full = length * c_per_um * trans * cp.unshielded;
                 const bool is_sp = cp.edge && cp.edge->get_is_special_net();
                 const double xcap = (xlayer_special_full && is_sp) ? xcap_full : (0.5 * xcap_full);
                 if (xcap > 0.0) {

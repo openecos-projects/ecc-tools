@@ -341,9 +341,10 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
   const std::string map_path = tmp.write("frw.map", "conducting_layers\nMET1 M1\nMET2 M2\nvia_layers\nVIA1 V1\n");
   const std::string captab_path = (tmp.path() / "frw.captab").string();
 
-  // 1. Standalone captab_gen before init_rcx
+  // 1. Standalone captab_gen (grid mode) before init_rcx
   RCXI.useFS({{"-preset", std::string("fast")}});
   RCXI.captabGen({
+      {"-mode", std::string("grid")},
       {"-itf", itf_path},
       {"-map", map_path},
       {"-out", captab_path},

@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -26,17 +25,14 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "CapResponseEvaluatorV2.hpp"
 #include "FiniteNeighbors.hpp"
-#include "FinitePatternTable.hpp"
 #include "LayerTable.hpp"
 #include "PatternCapConfig.hpp"
-#include "PatternCapacitanceTable.hpp"
 #include "ProcessBinding.hpp"
 #include "RankedNeighbors.hpp"
 #include "TopoPool.hpp"
@@ -100,13 +96,10 @@ class MultiNeighborCache
   int rank_ = 1;
   bool shielded_xlayer_ = true;
   bool full_shield_xlayer_ = true;
-  std::shared_ptr<const PatternCapLibrary> library_;
-  std::shared_ptr<const FinitePatternLibrary> finite_library_;
+  std::shared_ptr<const CapResponseEvaluatorV2> evaluator_;
   LayerTable* layers_ = nullptr;
   std::atomic<std::int64_t> finite_dbu_{0}, multiple_finite_dbu_{0};
-  mutable std::array<std::atomic<std::int64_t>, 3> finite_queries_{}, finite_query_dbu_{};
-  mutable std::array<std::atomic<std::int64_t>, 3> library_queries_{};
-  mutable std::array<std::atomic<std::int64_t>, 3> library_dbu_{};
+  mutable std::array<std::atomic<std::int64_t>, 2> query_counts_{}, query_dbu_{};
 
   static std::size_t ownerId(const TopoEdge& e)
   {
@@ -170,14 +163,21 @@ class MultiNeighborCache
   }
 
  public:
+  enum class PieceKind : std::uint8_t
+  {
+    kNormal = 0,
+    kZero = 1,
+    kFallback = 2,
+  };
+
   struct Piece
   {
     std::int64_t lo, hi;
     std::vector<const TopoEdge*> neighbors;
-    std::string key;
+    PieceKind kind = PieceKind::kNormal;
     std::size_t nleft = 0;
     const TopoEdge* finite = nullptr;
-    std::string finite_key;
+    CapResponseEvaluatorV2::PieceGeometry geom{};
   };
 
   struct CrossPartner
@@ -291,23 +291,18 @@ class MultiNeighborCache
     }
   }
 
-  void bindCorner(const PatternCapConfig& cfg, std::shared_ptr<const PatternCapLibrary> base_lib,
-                  std::shared_ptr<const FinitePatternLibrary> finite_lib)
+  void bindCorner(const PatternCapConfig& cfg, std::shared_ptr<const CapResponseEvaluatorV2> evaluator)
   {
-    if (!base_lib) {
-      throw std::runtime_error("missing base PatternCapLibrary");
+    if (!evaluator) {
+      throw std::runtime_error("missing CapResponseEvaluatorV2");
     }
-    if (cfg.multi_rank < 1 || cfg.multi_rank > 3) {
-      throw std::runtime_error("invalid multi_rank: must be in [1, 3]");
+    if (cfg.multi_rank != 1) {
+      throw std::runtime_error("V2 pattern capacitance library supports only multi_rank = 1");
     }
-    if (finite_lib && base_lib->separatedCrossing() != finite_lib->separatedCrossing()) {
-      throw std::runtime_error("base and finite tables use different crossing-component formats");
-    }
-    rank_ = cfg.multi_rank;
+    rank_ = 1;
     shielded_xlayer_ = cfg.xlayer_shielded;
     full_shield_xlayer_ = (cfg.xlayer_shield_mode == "full");
-    library_ = std::move(base_lib);
-    finite_library_ = std::move(finite_lib);
+    evaluator_ = std::move(evaluator);
   }
 
   void recordFieldFallback(std::int64_t length)
@@ -316,7 +311,15 @@ class MultiNeighborCache
     field_fallback_dbu_ += length;
   }
 
-  bool separatedCrossing() const { return library_ && library_->separatedCrossing(); }
+  bool separatedCrossing() const { return true; }
+
+  int32_t layerAtSpan(int32_t base_lid, int signed_span) const
+  {
+    const int mo = designOrdinal(base_lid);
+    if (mo == 0) return -1;
+    const auto it = ordinal_to_design_.find(mo + signed_span);
+    return it == ordinal_to_design_.end() ? -1 : it->second;
+  }
 
   std::vector<CrossPartner> crossLayerPartners(const TopoEdge& master, std::int64_t lo, std::int64_t hi,
                                                double micron_per_dbu, int min_span, int max_span,
@@ -558,43 +561,23 @@ class MultiNeighborCache
     return std::min(1.0, static_cast<double>(cov) / static_cast<double>(hi - lo));
   }
 
-  std::vector<double> caps(const std::string& key, std::int64_t length = 0) const
-  {
-    static const std::vector<double> zero{0.0}, fallback{};
-    if (key == "__ZERO") return zero;
-    if (key == "__FALLBACK") return fallback;
-    if (library_) {
-      auto result = library_->query(key);
-      const auto status = static_cast<std::size_t>(result.status);
-      library_queries_[status].fetch_add(1, std::memory_order_relaxed);
-      library_dbu_[status].fetch_add(length, std::memory_order_relaxed);
-      return std::move(result.caps);
-    }
-    throw std::runtime_error("capacitance table not initialized");
-  }
-
   std::vector<double> caps(const Piece& part) const
   {
-    auto result = caps(part.key, part.hi - part.lo);
-    if (result.empty() || !part.finite) return result;
-    auto correction = finite_library_->query(part.finite_key);
-    const auto status = static_cast<std::size_t>(correction.status);
-    finite_queries_[status].fetch_add(1, std::memory_order_relaxed);
-    finite_query_dbu_[status].fetch_add(part.hi - part.lo, std::memory_order_relaxed);
-    if (correction.status != TableStatus::ok) {
-      result.push_back(0.0);
-      return result;
+    if (!evaluator_) {
+      throw std::runtime_error("V2 capacitance evaluator not initialized");
     }
-    if (correction.caps.size() != result.size() + 1) {
-      throw std::runtime_error("finite correction count mismatch");
-    }
-    for (std::size_t i = 0; i < result.size(); ++i) result[i] *= correction.caps[i];
-    result.push_back(correction.caps.back());
-    return result;
+    static const std::vector<double> zero{0.0}, fallback{};
+    if (part.kind == PieceKind::kZero) return zero;
+    if (part.kind == PieceKind::kFallback) return fallback;
+    auto res = evaluator_->evaluatePiece(part.geom);
+    const std::size_t st = res.empty() ? 1u : 0u;
+    query_counts_[st].fetch_add(1, std::memory_order_relaxed);
+    query_dbu_[st].fetch_add(part.hi - part.lo, std::memory_order_relaxed);
+    return res;
   }
 
   std::vector<Piece> pieces(const TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu,
-                            const std::string& layer, const std::string& below, const std::string& above)
+                            int32_t below_lid = 0, int32_t above_lid = 0)
   {
     namespace gtl = boost::polygon;
     spans_.fetch_add(1, std::memory_order_relaxed);
@@ -604,7 +587,8 @@ class MultiNeighborCache
     const std::int64_t mx0 = m_horz ? gtl::yl(r) : gtl::xl(r);
     const std::int64_t mx1 = m_horz ? gtl::yh(r) : gtl::xh(r);
     const auto& idx = index_.at({master.get_layer_idx(), m_horz});
-    const double range = 8.0 / micron_per_dbu;
+    const double win_um = evaluator_ ? evaluator_->lateralWindowUm() : 8.0;
+    const double range = win_um / micron_per_dbu;
     const double center = static_cast<double>(master.get_line_segment().get_coord());
     const double c_hspan = range + static_cast<double>(mx1 - mx0) * 0.5;
 
@@ -657,54 +641,27 @@ class MultiNeighborCache
       return rankedRuns(lo, hi, sides[s], static_cast<std::size_t>(rank_));
     };
 
-    std::vector<RankedRun> left, right;
-    if (rank_ == 1) {
-      const double fast_range = std::min(range, 1.0 / micron_per_dbu);
-      collect_within(fast_range, 3, true);
-      left = build_side(0);
-      right = build_side(1);
-      auto fully_covered = [](const std::vector<RankedRun>& runs) {
-        for (const auto& rr : runs) {
-          if (rr.ids.empty()) return false;
-        }
-        return !runs.empty();
-      };
-      const int missing = (!fully_covered(left) ? 1 : 0) | (!fully_covered(right) ? 2 : 0);
-      if (missing != 0) {
-        collect_within(range, missing, false);
-        if (missing & 1) left = build_side(0);
-        if (missing & 2) right = build_side(1);
+    const double fast_range = std::min(range, 1.0 / micron_per_dbu);
+    collect_within(fast_range, 3, true);
+    std::vector<RankedRun> left = build_side(0);
+    std::vector<RankedRun> right = build_side(1);
+    auto fully_covered = [](const std::vector<RankedRun>& runs) {
+      for (const auto& rr : runs) {
+        if (rr.ids.empty()) return false;
       }
-    } else {
-      collect_within(range, 3, true);
-      left = build_side(0);
-      right = build_side(1);
+      return !runs.empty();
+    };
+    const int missing = (!fully_covered(left) ? 1 : 0) | (!fully_covered(right) ? 2 : 0);
+    if (missing != 0) {
+      collect_within(range, missing, false);
+      if (missing & 1) left = build_side(0);
+      if (missing & 2) right = build_side(1);
     }
 
     if (overlap) {
       overlap_spans_.fetch_add(1, std::memory_order_relaxed);
       overlap_dbu_.fetch_add(hi - lo, std::memory_order_relaxed);
     }
-
-    auto append_int = [](std::string& dst, std::int64_t v) {
-      char buf[32];
-      auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-      (void) ec;
-      dst.push_back(' ');
-      dst.append(buf, ptr);
-    };
-
-    const std::int64_t inv_scale_2x = 2 * std::llround(1.0 / micron_per_dbu);
-    const std::string_view abv_sv = above.empty() ? std::string_view("-") : std::string_view(above);
-    std::string prefix;
-    prefix.reserve(layer.size() + below.size() + abv_sv.size() + 48);
-    prefix.append(layer);
-    prefix.push_back(' ');
-    prefix.append(below);
-    prefix.push_back(' ');
-    prefix.append(abv_sv);
-    append_int(prefix, inv_scale_2x);
-    append_int(prefix, 2 * (mx1 - mx0));
 
     std::vector<Piece> out;
     out.reserve(left.size() + right.size());
@@ -713,32 +670,35 @@ class MultiNeighborCache
       const auto a = std::max(left[i].lo, right[j].lo);
       const auto b = std::min(left[i].hi, right[j].hi);
       if (a < b) {
-        Piece piece{a, b, {}, {}, 0, nullptr, {}};
-        piece.nleft = left[i].ids.size();
+        Piece piece{a, b, {}, PieceKind::kNormal, left[i].ids.size(), nullptr, {}};
         piece.neighbors.reserve(left[i].ids.size() + right[j].ids.size());
         if (overlap) {
           for (auto id : left[i].ids) piece.neighbors.push_back(entries_[id].edge);
           for (auto id : right[j].ids) piece.neighbors.push_back(entries_[id].edge);
-          piece.key = "__FALLBACK";
+          piece.kind = PieceKind::kFallback;
         } else {
-          std::string key;
-          key.reserve(prefix.size() + 64);
-          key.append(prefix);
-          append_int(key, static_cast<std::int64_t>(left[i].ids.size()));
-          append_int(key, static_cast<std::int64_t>(right[j].ids.size()));
+          piece.geom.master_lid = master.get_layer_idx();
+          piece.geom.below_lid = below_lid;
+          piece.geom.above_lid = above_lid;
+          piece.geom.master_width_um = static_cast<double>(mx1 - mx0) * micron_per_dbu;
           for (auto id : left[i].ids) {
             const auto& e = entries_[id];
-            append_int(key, 2 * e.x0 - (mx0 + mx1));
-            append_int(key, 2 * e.x1 - (mx0 + mx1));
+            if (!piece.geom.left.has_value()) {
+              piece.geom.left = cap_v2::LateralNeighbor{
+                  static_cast<double>(e.x1 - e.x0) * micron_per_dbu,
+                  static_cast<double>(mx0 - e.x1) * micron_per_dbu};
+            }
             piece.neighbors.push_back(e.edge);
           }
           for (auto id : right[j].ids) {
             const auto& e = entries_[id];
-            append_int(key, 2 * e.x0 - (mx0 + mx1));
-            append_int(key, 2 * e.x1 - (mx0 + mx1));
+            if (!piece.geom.right.has_value()) {
+              piece.geom.right = cap_v2::LateralNeighbor{
+                  static_cast<double>(e.x1 - e.x0) * micron_per_dbu,
+                  static_cast<double>(e.x0 - mx1) * micron_per_dbu};
+            }
             piece.neighbors.push_back(e.edge);
           }
-          piece.key = std::move(key);
         }
         out.push_back(std::move(piece));
       }
@@ -771,23 +731,23 @@ class MultiNeighborCache
             copy.hi = a;
             owned.push_back(std::move(copy));
           }
-          owned.push_back({a, b, {}, "__ZERO", 0, nullptr, {}});
+          owned.push_back({a, b, {}, PieceKind::kZero, 0, nullptr, {}});
           cursor = b;
         }
         if (cursor < part.hi) {
           auto copy = part;
           copy.lo = cursor;
+          copy.hi = part.hi;
           owned.push_back(std::move(copy));
         }
       }
       out = std::move(owned);
     }
 
-    if (finite_library_) {
+    if (evaluator_) {
       std::vector<FiniteItem> candidates;
-      for (const auto& [name, height] : finite_library_->adjacent(layer, below, above)) {
-        const int32_t layer_id = processNameToDesignId(name);
-        if (layer_id <= 0) continue;
+      const auto adj_layers = evaluator_->adjacentFiniteLayers(master.get_layer_idx(), below_lid, above_lid);
+      for (const auto& [layer_id, height] : adj_layers) {
         const auto found = index_.find({layer_id, m_horz});
         if (found == index_.end()) continue;
         forEachInWindow(found->second, center, c_hspan, lo, hi, [&](const BucketItem& item) {
@@ -809,19 +769,13 @@ class MultiNeighborCache
           auto part = out[pi];
           part.lo = a;
           part.hi = b;
-          if (rn.id != kNoFiniteNeighbor && part.key != "__ZERO" && part.key != "__FALLBACK") {
+          if (rn.id != kNoFiniteNeighbor && part.kind == PieceKind::kNormal) {
             const auto& e = entries_[rn.id];
             part.finite = e.edge;
-            const std::string fname = processNameForDesign(e.edge->get_layer_idx());
-            std::string fkey;
-            fkey.reserve(part.key.size() + fname.size() + 48);
-            fkey.append(part.key);
-            fkey.append(" | ");
-            fkey.append(fname);
-            append_int(fkey, inv_scale_2x);
-            append_int(fkey, 2 * e.x0 - (mx0 + mx1));
-            append_int(fkey, 2 * e.x1 - (mx0 + mx1));
-            part.finite_key = std::move(fkey);
+            part.geom.finite_lid = e.edge->get_layer_idx();
+            part.geom.finite_width_um = static_cast<double>(e.x1 - e.x0) * micron_per_dbu;
+            part.geom.finite_offset_um =
+                0.5 * static_cast<double>((e.x0 + e.x1) - (mx0 + mx1)) * micron_per_dbu;
             finite_dbu_.fetch_add(b - a, std::memory_order_relaxed);
             if (rn.count > 1) multiple_finite_dbu_.fetch_add(b - a, std::memory_order_relaxed);
           }
