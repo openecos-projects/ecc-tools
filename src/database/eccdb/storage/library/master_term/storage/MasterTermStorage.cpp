@@ -108,7 +108,7 @@ LibraryMasterTermId LibraryMasterTermStorage::createMasterTermTrusted(LibraryCel
   auto* index = _registry.try_get<LibraryMasterTermNameIndex>(owner.entity());
   const bool index_was_missing = index == nullptr;
 
-  std::optional<LibraryEntity> entity;
+  LibraryEntity entity = entt::null;
   LibraryMasterTermId id;
   bool appended_to_master = false;
   try {
@@ -119,12 +119,12 @@ LibraryMasterTermId LibraryMasterTermStorage::createMasterTermTrusted(LibraryCel
     // Reserve before mutating the registry so dense_map insertion cannot need
     // a rehash after the term has been made visible.
     detail::reserveDenseMapInsert(*index);
-    entity = _registry.create();
-    id = LibraryMasterTermId{*entity};
-    _registry.emplace<LibraryMasterTerm>(*entity, std::move(term));
+    _registry.create(&entity, &entity + 1);
+    id = LibraryMasterTermId{entity};
+    _registry.emplace<LibraryMasterTerm>(entity, std::move(term));
     auto& terms = _registry.get<LibraryCellMaster>(owner.entity()).terms;
     const auto ordinal = terms.size();
-    terms.emplace_back(*entity);
+    terms.emplace_back(entity);
     appended_to_master = true;
 
     const auto found = index->find(name);
@@ -147,8 +147,8 @@ LibraryMasterTermId LibraryMasterTermStorage::createMasterTermTrusted(LibraryCel
         index->erase(name);
       }
     }
-    if (entity.has_value() && _registry.valid(*entity)) {
-      _registry.destroy(*entity);
+    if (_registry.valid(entity)) {
+      _registry.destroy(entity);
     }
     if (index_was_missing && _registry.all_of<LibraryMasterTermNameIndex>(owner.entity())) {
       _registry.remove<LibraryMasterTermNameIndex>(owner.entity());
@@ -230,7 +230,7 @@ void LibraryMasterTermStorage::updateMasterTerm(LibraryMasterTermId id, LibraryM
   term.master = master;
   term.ports = stored.ports;
   if (term.name == stored.name) {
-    _registry.replace<LibraryMasterTerm>(id.entity(), std::move(term));
+    detail::replaceWithRollback(_registry, id.entity(), term);
     return;
   }
 
@@ -249,7 +249,7 @@ void LibraryMasterTermStorage::updateMasterTerm(LibraryMasterTermId id, LibraryM
     auto& index = _registry.get<LibraryMasterTermNameIndex>(master.entity());
     index.swap(next_index);
     try {
-      _registry.replace<LibraryMasterTerm>(id.entity(), std::move(term));
+      detail::replaceWithRollback(_registry, id.entity(), term);
     } catch (...) {
       index.swap(next_index);
       throw;
@@ -259,7 +259,7 @@ void LibraryMasterTermStorage::updateMasterTerm(LibraryMasterTermId id, LibraryM
 
   try {
     _registry.emplace<LibraryMasterTermNameIndex>(master.entity(), std::move(next_index));
-    _registry.replace<LibraryMasterTerm>(id.entity(), std::move(term));
+    detail::replaceWithRollback(_registry, id.entity(), term);
   } catch (...) {
     if (_registry.all_of<LibraryMasterTermNameIndex>(master.entity())) {
       _registry.remove<LibraryMasterTermNameIndex>(master.entity());
