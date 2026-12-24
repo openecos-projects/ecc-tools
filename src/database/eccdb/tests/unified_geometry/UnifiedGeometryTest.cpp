@@ -17,9 +17,6 @@
 #include "DesignTestFixture.h"
 #include "design/constraint/model/ConstraintComponents.h"
 #include "design/fill/model/FillComponents.h"
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-#include "DesignGeometrySpatialIndex.h"
-#endif
 #include "design/global/model/DesignGlobalComponents.h"
 #include "service/floorplan/FloorplanService.h"
 #include "service/geometry/PhysicalDesignService.h"
@@ -107,8 +104,7 @@ TEST_F(DesignStorageTest, StandaloneNetEditMaintainsOwnerRelationAndRevision)
   EXPECT_EQ(relation, nullptr);
 }
 
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-TEST_F(DesignStorageTest, SpatialIndexRebuildsAfterCanonicalEdit)
+TEST_F(DesignStorageTest, RouteEditPublishesMovedBoundsAndDeletion)
 {
   const auto net = design.netlistStorage().createNet(DesignNet{.name = "N1"});
   const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
@@ -117,27 +113,24 @@ TEST_F(DesignStorageTest, SpatialIndexRebuildsAfterCanonicalEdit)
                              .geometry = DesignRouteSegment{.begin = {.position = {10, 10}},
                                                             .end = {.position = {20, 10}}}});
 
-  DesignGeometrySpatialIndex spatial_index{design};
-  auto& index = spatial_index;
-  const auto first = index.query(net, Rect{0, 0, 32, 32});
-  ASSERT_EQ(first.size(), 1u);
-  EXPECT_EQ(first.front(), shape);
-  EXPECT_EQ(index.indexedShapeCount(), 1u);
-
-  auto updated = design.routingStorage().shape(shape);
+  auto& routing = design.routingStorage();
+  const auto created = routing.geometryEpoch();
+  EXPECT_EQ(routing.shapeBoundingBox(shape), (Rect{10, 10, 20, 10}));
+  auto updated = routing.shape(shape);
   auto& segment = std::get<DesignRouteSegment>(updated.geometry);
   segment.begin.position.x += 100;
   segment.end.position.x += 100;
-  design.routingStorage().updateShape(shape, std::move(updated));
-  EXPECT_TRUE(index.query(net, Rect{0, 0, 32, 32}).empty());
-  const auto moved = index.query(net, Rect{100, 0, 132, 32});
-  ASSERT_EQ(moved.size(), 1u);
-  EXPECT_EQ(moved.front(), shape);
+  routing.updateShape(shape, std::move(updated));
+  EXPECT_GT(routing.geometryEpoch(), created);
+  EXPECT_EQ(routing.shapeIds(wire), std::vector<DesignRouteShapeId>{shape});
+  EXPECT_EQ(routing.shapeBoundingBox(shape), (Rect{110, 10, 120, 10}));
 
-  EXPECT_TRUE(design.routingStorage().destroyShape(shape));
-  EXPECT_TRUE(index.query(net, Rect{100, 0, 132, 32}).empty());
+  const auto moved = routing.geometryEpoch();
+  ASSERT_TRUE(routing.destroyShape(shape));
+  EXPECT_GT(routing.geometryEpoch(), moved);
+  EXPECT_FALSE(routing.contains(shape));
+  EXPECT_TRUE(routing.shapeIds(wire).empty());
 }
-#endif
 
 TEST_F(DesignStorageTest, SpecialNetViaBoundsCoverAllStoredOrigins)
 {
@@ -309,70 +302,34 @@ TEST(UnifiedGeometryVia, ExpandsDesignViaArraysSpecialViasAndPlacedPinVias)
 
 }
 
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-TEST_F(DesignStorageTest, SpatialTreePrunesBranchesAndFiltersNetAndWire)
+TEST_F(DesignStorageTest, WireShapesKeepOwnerLayerAndKindAcrossInterleavedWrites)
 {
-  const auto net = design.netlistStorage().createNet(DesignNet{.name = "N1"});
-  const auto other_net = design.netlistStorage().createNet(DesignNet{.name = "N2"});
-  const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
-  const auto other_wire = design.routingStorage().createWire(DesignWire{.net = other_net});
-  std::vector<ShapeHandle> expected;
-  std::vector<ShapeHandle> expected_net;
-  const Rect window{-25, -5, 25, 5};
-  for (int index = 0; index < 40; ++index) {
-    const int x = (index - 20) * 10;
-    const Rect box{x, -1, x + 2, 1};
-    const auto owner = index % 2 == 0 ? wire : other_wire;
-    const auto id = design.routingStorage().createShape(
-        owner, DesignRouteShape{.layer = routing_layer,
-                               .geometry = DesignRoutePatch{.anchor = {.position = {x, 0}}, .rectangle = box}});
-    if (box.intersects(window)) {
-      expected.push_back(id);
-      if (owner == wire) expected_net.push_back(id);
-    }
-  }
-  const auto sorted = [](std::vector<ShapeHandle> values) {
-    std::sort(values.begin(), values.end(), [](auto lhs, auto rhs) { return lhs.packed() < rhs.packed(); });
-    return values;
-  };
-  DesignGeometrySpatialIndex spatial_index{design};
-  auto& tree = spatial_index;
-  EXPECT_EQ(sorted(tree.query(window)), sorted(expected));
-  EXPECT_EQ(sorted(tree.query(net, window)), sorted(expected_net));
-  EXPECT_EQ(sorted(tree.query(wire, window)), sorted(expected_net));
-  EXPECT_EQ(tree.indexedShapeCount(), 40u);
+  auto& routing = design.routingStorage();
+  auto& netlist = design.netlistStorage();
+  const auto signal = netlist.createNet(DesignNet{.name = "signal"});
+  const auto other = netlist.createNet(DesignNet{.name = "other"});
+  const auto wire = routing.createWire(DesignWire{.net = signal});
+  const auto neighbor = routing.createWire(DesignWire{.net = other});
+  const DesignRouteShape segment{.layer = routing_layer,
+                                 .geometry = DesignRouteSegment{.begin = {.position = {0, 0}}, .end = {.position = {20, 0}}}};
+  const auto first = routing.createShape(wire, segment);
+  const auto separate = routing.createShape(neighbor, segment);
+  const auto patch = routing.createShape(wire, DesignRouteShape{.layer = routing_layer,
+      .geometry = DesignRoutePatch{.anchor = {.position = {5, 5}}, .rectangle = {4, 4, 8, 8}}});
+
+  EXPECT_EQ(routing.wires(signal), std::vector<DesignWireId>{wire});
+  EXPECT_EQ(routing.wires(other), std::vector<DesignWireId>{neighbor});
+  EXPECT_EQ(routing.shapeIds(wire), (std::vector<DesignRouteShapeId>{first, patch}));
+  EXPECT_EQ(routing.shapeIds(neighbor), std::vector<DesignRouteShapeId>{separate});
+  EXPECT_EQ(routing.shape(separate).wire, neighbor);
+  EXPECT_EQ(routing.shape(patch).wire, wire);
+  EXPECT_EQ(routing.shape(first).layer, routing_layer);
+  EXPECT_EQ(routing.shape(patch).layer, routing_layer);
+  EXPECT_EQ(routeShapeKind(routing.shape(first)), GeometryShapeKind::kSegment);
+  EXPECT_EQ(routeShapeKind(routing.shape(patch)), GeometryShapeKind::kPatch);
 }
-#endif
 
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-TEST_F(DesignStorageTest, SpatialTreeFiltersLayerAndGeometryKindWithoutSecondIndex)
-{
-  const auto net = design.netlistStorage().createNet(DesignNet{.name = "N1"});
-  const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
-  const auto segment = design.routingStorage().createShape(
-      wire, DesignRouteShape{.layer = routing_layer,
-                             .geometry = DesignRouteSegment{.begin = {.position = {0, 0}},
-                                                            .end = {.position = {20, 0}}}});
-  const auto patch = design.routingStorage().createShape(
-      wire, DesignRouteShape{.layer = routing_layer,
-                             .geometry = DesignRoutePatch{.anchor = {.position = {5, 5}},
-                                                          .rectangle = {4, 4, 8, 8}}});
-
-  GeometryQueryFilter filter;
-  filter.layer = routing_layer.packed();
-  filter.kind_mask = uint32_t{1} << static_cast<uint8_t>(GeometryShapeKind::kSegment);
-  DesignGeometrySpatialIndex spatial_index{design};
-  const auto segments = spatial_index.query(Rect{-10, -10, 30, 30}, filter);
-  EXPECT_EQ(segments, std::vector<ShapeHandle>{segment});
-
-  filter.kind_mask = uint32_t{1} << static_cast<uint8_t>(GeometryShapeKind::kPatch);
-  const auto patches = spatial_index.query(Rect{-10, -10, 30, 30}, filter);
-  EXPECT_EQ(patches, std::vector<ShapeHandle>{patch});
-}
-#endif
-
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-TEST_F(DesignStorageTest, SpatialIndexTracksNetAndRuleWidthChanges)
+TEST_F(DesignStorageTest, RouteBoundsAndEpochTrackNetAndRuleWidthChanges)
 {
   const auto rule = design.routingStorage().createNonDefaultRule(
       DesignNonDefaultRule{.name = "RULE", .layer_rules = {{.layer = layer, .width = 40}}});
@@ -382,20 +339,22 @@ TEST_F(DesignStorageTest, SpatialIndexTracksNetAndRuleWidthChanges)
       wire, DesignRouteShape{.layer = routing_layer,
                              .geometry = DesignRouteSegment{.begin = {.position = {0, 0}},
                                                             .end = {.position = {100, 0}}}});
-  const Rect near_line{40, 10, 60, 12};
-  DesignGeometrySpatialIndex spatial_index{design};
-  EXPECT_TRUE(spatial_index.query(near_line).empty());
+  const auto& routing = design.routingStorage();
+  const auto initial = routing.geometryEpoch();
+  EXPECT_EQ(routing.shapeBoundingBox(id), (Rect{0, 0, 100, 0}));
   auto value = design.netlistStorage().net(net);
   value.design_non_default_rule = rule;
   value.flags |= DesignNetFlag::kHasNonDefaultRule;
   design.netlistStorage().updateNet(net, std::move(value));
-  EXPECT_EQ(spatial_index.query(near_line), std::vector<ShapeHandle>{id});
+  EXPECT_GT(routing.geometryEpoch(), initial);
+  EXPECT_EQ(routing.shapeBoundingBox(id), (Rect{-20, -20, 120, 20}));
+  const auto wide = routing.geometryEpoch();
 
   design.routingStorage().updateNonDefaultRule(
       rule, DesignNonDefaultRule{.name = "RULE", .layer_rules = {{.layer = layer, .width = 4}}});
-  EXPECT_TRUE(spatial_index.query(near_line).empty());
+  EXPECT_GT(routing.geometryEpoch(), wide);
+  EXPECT_EQ(routing.shapeBoundingBox(id), (Rect{-2, -2, 102, 2}));
 }
-#endif
 
 TEST_F(DesignStorageTest, StandaloneEditsKeepSerializablePayloadInvariant)
 {
@@ -475,78 +434,118 @@ TEST(UnifiedGeometryOwnerValues, BlockPinBoundsNarrowAfterApplyingOrigin)
   EXPECT_EQ(placed_bounds, (std::vector<Rect>{{-2, 12, 0, 16}}));
 }
 
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-TEST_F(DesignStorageTest, CompactWireIndexLeavesSourceValuesOnTheirOwners)
+TEST_F(DesignStorageTest, OnlyPlacedViasPublishPhysicalLayerBounds)
 {
-  auto& netlist = design.netlistStorage();
+  const auto upper = tech.registry().create();
+  tech.registry().emplace<TechLayerInfo>(upper, TechLayerInfo{.name = "M2"});
+  tech.registry().emplace<TechRoutingLayer>(upper);
+  const TechLayerId metal2{upper};
   auto& routing = design.routingStorage();
-  const auto net = netlist.createNet(DesignNet{.name = "signal"});
-  const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
-  const auto net_shape = design.routingStorage().createShape(
-      wire, DesignRouteShape{.layer = routing_layer,
-                             .geometry = DesignRoutePatch{.anchor = {.position = {0, 0}}, .rectangle = {0, 0, 10, 10}}});
-
-  const auto term = netlist.createBlockTerm(
-      DesignBlockTerm{.name = "IN"},
-      {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
-                           .placement_status = DesignPlacementStatus::kFixed,
-                           .origin = {12, 0},
-                           .rectangles = {{.layer = layer, .rectangle = {0, 0, 10, 10}}}}});
-  netlist.connect(term, net);
-  const auto via = design.routingStorage().createVia(
-      DesignVia{.name = "LOCAL", .rectangles = {{.layer = layer, .rectangle = {84, 0, 94, 10}}}});
-
-  auto instance = createInstance("bounded");
-  instance.flags = DesignInstanceFlag::kHasRegionBounds;
-  const std::array<Rect, 1> instance_bounds{{{72, 0, 82, 10}}};
-  const auto bounded_instance = netlist.createInstance(instance, instance_bounds);
-  EXPECT_EQ(netlist.instance(bounded_instance).region_bounds, (std::vector<Rect>{{72, 0, 82, 10}}));
-
-  design.globalStorage().setDieArea(DesignDieArea{.boundary = {{-20, -20}, {120, 120}}});
-  EXPECT_EQ(design.globalStorage().dieArea().boundary, (std::vector<Point>{{-20, -20}, {120, 120}}));
-  design.floorplanStorage().setCoreArea(DesignCoreArea{.boundary = {{-10, -10}, {110, 110}}});
-  EXPECT_EQ(design.floorplanStorage().coreArea().boundary, (std::vector<Point>{{-10, -10}, {110, 110}}));
-
-  design.guideStorage().replaceGuides(net, {{.box = {24, 0, 34, 10}, .layer = routing_layer}});
-  design.guideStorage().replaceTrackAssignments(net, {{.layer = routing_layer, .box = {24, 12, 34, 12}}});
-  ASSERT_EQ(design.guideStorage().guides(net).size(), 1u);
-  EXPECT_EQ(design.guideStorage().guides(net).front().box, (Rect{24, 0, 34, 10}));
-  ASSERT_EQ(design.guideStorage().trackAssignments(net).size(), 1u);
-  EXPECT_EQ(design.guideStorage().trackAssignments(net).front().box, (Rect{24, 12, 34, 12}));
-
-  const auto expect_owner = [&](DesignRouteShapeId id, GeometryOwner owner) {
-    const auto actual = designWireOwner(routing.shape(id).wire);
-    EXPECT_EQ(actual.domain, owner.domain);
-    EXPECT_EQ(actual.value, owner.value);
-  };
-  expect_owner(net_shape, designWireOwner(wire));
-
-  const auto contains = [](const std::vector<ShapeHandle>& values, ShapeHandle id) {
-    return std::find(values.begin(), values.end(), id) != values.end();
-  };
-  const Rect window{-30, -30, 130, 130};
-  DesignGeometrySpatialIndex spatial_index{design};
-  const auto all = spatial_index.query(window);
-  EXPECT_TRUE(contains(all, net_shape));
-
-  const auto net_shapes = spatial_index.query(net, window);
-  EXPECT_TRUE(contains(net_shapes, net_shape));
-  EXPECT_EQ(spatial_index.query(wire, window), std::vector<ShapeHandle>{net_shape});
-  EXPECT_TRUE(spatial_index.query(designViaOwner(via), window).empty());
-
-  design.guideStorage().clearGuides(net);
-  design.guideStorage().clearTrackAssignments(net);
-  EXPECT_TRUE(design.guideStorage().guides(net).empty());
-  EXPECT_TRUE(design.guideStorage().trackAssignments(net).empty());
-  netlist.disconnect(term, net);
-  EXPECT_TRUE(netlist.destroyBlockTerm(term));
-  EXPECT_TRUE(netlist.destroyInstance(bounded_instance));
-  EXPECT_TRUE(design.routingStorage().destroyVia(via));
-  design.globalStorage().setDieArea(DesignDieArea{.boundary = {{-30, -30}, {130, 130}}});
-  design.floorplanStorage().setCoreArea(DesignCoreArea{.boundary = {{-20, -20}, {120, 120}}});
-
+  const auto net = design.netlistStorage().createNet(DesignNet{.name = "signal"});
+  const auto wire = routing.createWire(DesignWire{.net = net});
+  const auto definition = routing.createVia(DesignVia{
+      .name = "VIA12",
+      .rectangles = {{.layer = layer, .rectangle = {-4, -4, 4, 4}}, {.layer = metal2, .rectangle = {-60, -6, 6, 6}}}});
+  EXPECT_TRUE(routing.shapeIds(wire).empty());
+  const auto placed = routing.createShape(wire, DesignRouteShape{.layer = routing_layer,
+      .geometry = DesignRouteVia{.origin = {.position = {100, 100}}, .via = {.design_via = definition},
+                                 .exit_layer = TechRoutingLayerId{upper}}});
+  std::map<uint64_t, Rect> bounds;
+  ASSERT_TRUE(routing.forEachViaLayerBounds(placed, [&](TechLayerId physical, Rect box) {
+    EXPECT_TRUE(bounds.emplace(physical.packed(), box).second);
+  }));
+  ASSERT_EQ(bounds.size(), 2u);
+  EXPECT_EQ(bounds.at(layer.packed()), (Rect{96, 96, 104, 104}));
+  EXPECT_EQ(bounds.at(metal2.packed()), (Rect{40, 94, 106, 106}));
+  EXPECT_EQ(routing.shapeBoundingBox(placed), (Rect{40, 94, 106, 106}));
+  ASSERT_TRUE(routing.destroyShape(placed));
+  EXPECT_TRUE(routing.shapeIds(wire).empty());
+  ASSERT_TRUE(routing.contains(definition));
+  EXPECT_EQ(routing.via(definition).rectangles.front().rectangle, (Rect{-4, -4, 4, 4}));
 }
-#endif
+
+class PlacedViaGeometryTest : public DesignStorageTest
+{
+ protected:
+  void SetUp() override
+  {
+    DesignStorageTest::SetUp();
+    auto& routing = design.routingStorage();
+    definition = routing.createVia({.name = "CONTACT", .rectangles = {{.layer = layer, .rectangle = {-2, -4, 2, 4}}}});
+    const auto net = design.netlistStorage().createNet({.name = "signal"});
+    wire = routing.createWire({.net = net});
+    upright = routing.createShape(wire, {.layer = routing_layer,
+        .geometry = DesignRouteVia{.origin = {.position = {100, 200}}, .via = {.design_via = definition}}});
+    rotated = routing.createShape(wire, {.layer = routing_layer,
+        .geometry = DesignRouteVia{.origin = {.position = {-50, 25}},
+                                   .via = {.design_via = definition, .orientation = DesignOrientation::kW}}});
+  }
+
+  void expectBounds(DesignRouteShapeId shape, Rect expected)
+  {
+    const auto& routing = design.routingStorage();
+    EXPECT_EQ(routing.shapeBoundingBox(shape), expected);
+    std::vector<Rect> rectangles;
+    ASSERT_TRUE(routing.forEachViaLayerBounds(shape, [&](TechLayerId physical, Rect bounds) {
+      EXPECT_EQ(physical, layer);
+      rectangles.push_back(bounds);
+    }));
+    EXPECT_EQ(rectangles, std::vector<Rect>{expected});
+  }
+
+  DesignViaId definition;
+  DesignWireId wire;
+  DesignRouteShapeId upright;
+  DesignRouteShapeId rotated;
+};
+
+TEST_F(PlacedViaGeometryTest, SharedDefinitionEditUpdatesBothOrientationsInPlace)
+{
+  auto& routing = design.routingStorage();
+  expectBounds(upright, {98, 196, 102, 204});
+  expectBounds(rotated, {-54, 23, -46, 27});
+  const auto epoch = routing.geometryEpoch();
+  auto updated = routing.via(definition);
+  updated.rectangles.front().rectangle = {-6, -1, 6, 1};
+  routing.updateVia(definition, std::move(updated));
+
+  EXPECT_GT(routing.geometryEpoch(), epoch);
+  EXPECT_EQ(routing.shapeIds(wire), (std::vector<DesignRouteShapeId>{upright, rotated}));
+  expectBounds(upright, {94, 199, 106, 201});
+  expectBounds(rotated, {-51, 19, -49, 31});
+}
+
+TEST_F(PlacedViaGeometryTest, RejectedDefinitionEditPreservesEveryPlacement)
+{
+  auto& routing = design.routingStorage();
+  const auto epoch = routing.geometryEpoch();
+  auto candidate = routing.via(definition);
+  candidate.rectangles.front().rectangle = {-8, -8, 8, 8};
+  candidate.rectangles.push_back({.layer = layer, .rectangle = {10, 0, 10, 8}});
+  EXPECT_THROW(routing.updateVia(definition, std::move(candidate)), std::invalid_argument);
+
+  EXPECT_EQ(routing.geometryEpoch(), epoch);
+  ASSERT_EQ(routing.via(definition).rectangles.size(), 1u);
+  expectBounds(upright, {98, 196, 102, 204});
+  expectBounds(rotated, {-54, 23, -46, 27});
+}
+
+TEST_F(PlacedViaGeometryTest, ReplacingLastViaWithPatchReleasesOnlyTheDefinition)
+{
+  auto& routing = design.routingStorage();
+  ASSERT_TRUE(routing.destroyShape(upright));
+  EXPECT_FALSE(routing.destroyVia(definition));
+  expectBounds(rotated, {-54, 23, -46, 27});
+  routing.updateShape(rotated, {.layer = routing_layer,
+      .geometry = DesignRoutePatch{.anchor = {.position = {-50, 25}}, .rectangle = {-52, 23, -48, 27}}});
+
+  ASSERT_TRUE(routing.destroyVia(definition));
+  EXPECT_EQ(routing.shapeIds(wire), std::vector<DesignRouteShapeId>{rotated});
+  EXPECT_EQ(routing.shapeBoundingBox(rotated), (Rect{-52, 23, -48, 27}));
+  for (const auto shape : {upright, rotated}) {
+    EXPECT_FALSE(routing.forEachViaLayerBounds(shape, [](TechLayerId, Rect) { ADD_FAILURE() << "Unexpected via geometry"; }));
+  }
+}
 
 TEST_F(DesignStorageTest, GeometryOwnerUpdatesRejectEmptyPayload)
 {
@@ -673,8 +672,7 @@ TEST_F(DesignStorageTest, RestoredGeometryValidationRejectsDuplicateLocalSerials
   EXPECT_THROW(design.routingStorage().validateRestoredRoutingState(), std::runtime_error);
 }
 
-#ifdef ECCDB_TEST_VIEWER_SHAPE_INDEX
-TEST(UnifiedGeometryService, BulkRouteWriteMaintainsGeometryIndexAndRollsBackFailedReplacement)
+TEST(UnifiedGeometryService, BulkRouteReplacementPublishesOnlyValidatedGeometry)
 {
   TechStore technology;
   const auto routing_layer = technology.createRoutingLayer(TechLayerInfo{.name = "M1"});
@@ -686,30 +684,34 @@ TEST(UnifiedGeometryService, BulkRouteWriteMaintainsGeometryIndexAndRollsBackFai
   const std::array<RouteShape, 1> first{
       RoutePatch{.layer = routing_layer, .rectangle = {10, 10, 20, 20}}};
   const auto wire = service.replaceRouted(net, first);
-  const auto id = design.routingStorage().shapeIds(wire).front();
-  DesignGeometrySpatialIndex spatial_index{design};
-  const auto initial = spatial_index.query(net, Rect{0, 0, 30, 30});
-  ASSERT_EQ(initial.size(), 1u);
-  EXPECT_EQ(initial.front(), id);
+  const auto& routing = design.routingStorage();
+  const auto original = routing.shapeIds(wire);
+  ASSERT_EQ(original.size(), 1u);
+  const auto epoch = routing.geometryEpoch();
+  EXPECT_EQ(routing.shapeBoundingBox(original.front()), (Rect{10, 10, 20, 20}));
 
   const std::array<RouteShape, 2> invalid{
       RoutePatch{.layer = routing_layer, .rectangle = {100, 100, 110, 110}},
       RoutePatch{.layer = routing_layer, .rectangle = {20, 20, 10, 10}}};
   EXPECT_THROW(static_cast<void>(service.replaceRouted(net, invalid)), std::invalid_argument);
-  EXPECT_TRUE(design.routingStorage().contains(wire));
-  EXPECT_TRUE(design.routingStorage().contains(id));
-  EXPECT_EQ(spatial_index.query(Rect{0, 0, 200, 200}), initial);
+  EXPECT_EQ(routing.geometryEpoch(), epoch);
+  EXPECT_EQ(routing.wires(net), std::vector<DesignWireId>{wire});
+  ASSERT_TRUE(routing.contains(wire));
+  EXPECT_EQ(routing.shapeIds(wire), original);
+  ASSERT_TRUE(routing.contains(original.front()));
+  EXPECT_EQ(routing.shapeBoundingBox(original.front()), (Rect{10, 10, 20, 20}));
 
   const std::array<RouteShape, 1> moved{
       RoutePatch{.layer = routing_layer, .rectangle = {100, 100, 110, 110}}};
   const auto replacement = service.replaceRouted(net, moved);
-  EXPECT_FALSE(design.routingStorage().contains(id));
-  EXPECT_TRUE(spatial_index.query(net, Rect{0, 0, 30, 30}).empty());
-  const auto updated = spatial_index.query(replacement, Rect{90, 90, 120, 120});
+  EXPECT_GT(routing.geometryEpoch(), epoch);
+  EXPECT_FALSE(routing.contains(wire));
+  EXPECT_FALSE(routing.contains(original.front()));
+  EXPECT_EQ(routing.wires(net), std::vector<DesignWireId>{replacement});
+  const auto updated = routing.shapeIds(replacement);
   ASSERT_EQ(updated.size(), 1u);
-  EXPECT_EQ(updated.front(), design.routingStorage().shapeIds(replacement).front());
+  EXPECT_EQ(routing.shapeBoundingBox(updated.front()), (Rect{100, 100, 110, 110}));
 }
-#endif
 
 }  // namespace
 }  // namespace eccdb

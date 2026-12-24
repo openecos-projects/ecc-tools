@@ -54,6 +54,71 @@ TEST(PublicGeometryTest, BoostBoxBoundaryOperationsMatchEccdbRules)
   EXPECT_EQ(bg::area(rectangle), 120);
 }
 
+TEST(PublicGeometryTest, EachRectangleEdgeIndependentlyControlsContainmentAndOverlap)
+{
+  const Rect box{0, 0, 10, 10};
+  for (const bool boundary : {true, false}) {
+    SCOPED_TRACE(boundary);
+    EXPECT_TRUE(box.contains(Point{5, 5}, boundary));
+    EXPECT_TRUE(box.contains(Rect{1, 1, 9, 9}, boundary));
+    EXPECT_TRUE(box.intersects({1, 1, 9, 9}, boundary));
+    for (const Point point : std::array<Point, 4>{{{0, 5}, {10, 5}, {5, 0}, {5, 10}}}) {
+      EXPECT_EQ(box.contains(point, boundary), boundary);
+    }
+    for (const Point point : std::array<Point, 4>{{{-1, 5}, {11, 5}, {5, -1}, {5, 11}}}) {
+      EXPECT_FALSE(box.contains(point, boundary));
+    }
+    for (const Rect touching : std::array<Rect, 4>{{{0, 1, 9, 9}, {1, 1, 10, 9}, {1, 0, 9, 9}, {1, 1, 9, 10}}}) {
+      EXPECT_EQ(box.contains(touching, boundary), boundary);
+    }
+    for (const Rect crossing : std::array<Rect, 4>{{{-1, 1, 9, 9}, {1, 1, 11, 9}, {1, -1, 9, 9}, {1, 1, 9, 11}}}) {
+      EXPECT_FALSE(box.contains(crossing, boundary));
+      EXPECT_TRUE(box.intersects(crossing, boundary));
+    }
+    for (const Rect neighbor : std::array<Rect, 4>{{{-5, 1, 0, 9}, {10, 1, 15, 9}, {1, -5, 9, 0}, {1, 10, 9, 15}}}) {
+      EXPECT_EQ(box.intersects(neighbor, boundary), boundary);
+      EXPECT_FALSE(box.intersects(neighbor.enlarged(-1), boundary));
+    }
+  }
+}
+
+TEST(PublicGeometryTest, InvalidRectanglesAreExcludedUntilNormalized)
+{
+  const Rect valid{0, 0, 10, 10};
+  for (const Rect invalid : {Rect{9, 1, 1, 9}, Rect{1, 9, 9, 1}}) {
+    EXPECT_FALSE(invalid.isValid());
+    EXPECT_EQ(invalid.area(), 0);
+    EXPECT_FALSE(invalid.contains(Point{5, 5}));
+    EXPECT_FALSE(invalid.contains(valid));
+    EXPECT_FALSE(valid.contains(invalid));
+    EXPECT_FALSE(invalid.intersects(valid));
+    EXPECT_FALSE(valid.intersects(invalid));
+    EXPECT_EQ(valid.united(invalid), valid);
+    EXPECT_EQ(invalid.united(valid), valid);
+    EXPECT_EQ(invalid.normalized(), (Rect{1, 1, 9, 9}));
+  }
+  EXPECT_EQ(valid.united({-2, 1, 4, 12}), (Rect{-2, 0, 10, 12}));
+  for (const Rect line : {Rect{5, 1, 5, 9}, Rect{1, 5, 9, 5}}) {
+    EXPECT_TRUE(line.isValid());
+    EXPECT_FALSE(line.hasArea());
+    EXPECT_EQ(line.area(), 0);
+  }
+}
+
+TEST(PublicGeometryTest, RectangleEqualityDistinguishesChangesToEachBoundary)
+{
+  const Rect original{-3, -7, 11, 19};
+  for (const auto edited : {original.enlarged(1, 0, 0, 0), original.enlarged(0, 1, 0, 0),
+                            original.enlarged(0, 0, 1, 0), original.enlarged(0, 0, 0, 1)}) {
+    EXPECT_NE(edited, original);
+    EXPECT_TRUE(edited.contains(original));
+    EXPECT_EQ(edited.united(original), edited);
+  }
+  const Point corner{original.ur_x, original.ur_y};
+  EXPECT_NE(corner, (Point{original.ll_x, original.ur_y}));
+  EXPECT_NE(corner, (Point{original.ur_x, original.ll_y}));
+}
+
 TEST(PublicGeometryTest, PolygonViewsMatchEitherWindingWithoutChangingSource)
 {
   namespace bg = boost::geometry;
@@ -81,6 +146,17 @@ TEST(PublicGeometryTest, PolygonViewsMatchEitherWindingWithoutChangingSource)
                    PolygonValidationError);
     }
   }
+}
+
+TEST(PublicGeometryTest, PolygonEdgesTouchOnlyWithinTheSegmentBounds)
+{
+  const Point start{0, 0};
+  const Point end{10, 0};
+  const Point tip{5, 2};
+  EXPECT_TRUE(detail::polygonEdgesIntersect(start, end, {5, 0}, tip));
+  EXPECT_FALSE(detail::polygonEdgesIntersect(start, end, {5, 1}, tip));
+  EXPECT_FALSE(detail::polygonEdgesIntersect(start, end, {11, 0}, tip));
+  EXPECT_TRUE(detail::polygonEdgesIntersect(start, end, end, tip));
 }
 
 TEST(PublicGeometryTest, PolygonValidationRejectsTouchingOverlappingAndMissingEdges)
@@ -112,6 +188,65 @@ TEST(PublicGeometryTest, PolygonIntegerValidationHandlesFullDbuRange)
   EXPECT_EQ(polygon.bounds(), (Rect{minimum, minimum, maximum, maximum}));
   EXPECT_EQ(decomposePolygonToRectangles(polygon.points), (std::vector<Rect>{{minimum, minimum, maximum, maximum}}));
   EXPECT_NO_THROW(validatePolygon(std::vector<Point>{{minimum, minimum}, {maximum, maximum}, {minimum, maximum}}));
+}
+
+TEST(PublicGeometryTest, PolygonIteratorsPreserveExplicitClosureDuringTranslation)
+{
+  const Polygon empty;
+  EXPECT_EQ(empty.begin(), empty.end());
+  EXPECT_EQ(empty.bounds(), Rect{});
+  EXPECT_TRUE(polygonTwiceSignedArea(empty.points) == 0);
+  Polygon contour{{{0, 0}, {8, 0}, {8, 5}, {0, 5}, {0, 0}}};
+  for (auto& vertex : contour) {
+    vertex = checkedDbuPoint(vertex.x - 3, vertex.y + 7);
+  }
+  const Polygon& translated = contour;
+  const std::vector<Point> expected{{-3, 7}, {5, 7}, {5, 12}, {-3, 12}, {-3, 7}};
+  EXPECT_EQ(std::vector<Point>(translated.begin(), translated.end()), expected);
+  EXPECT_EQ(openPolygonPoints(translated.points).size(), 4u);
+  EXPECT_EQ(translated.bounds(), (Rect{-3, 7, 5, 12}));
+  EXPECT_TRUE(polygonTwiceSignedArea(translated.points) == 80);
+  EXPECT_NO_THROW(translated.validate(PolygonWinding::kCounterclockwise));
+}
+
+TEST(PublicGeometryTest, ClassifiesContourFailuresWithoutChangingSourceOrder)
+{
+  const auto reject = [](const Polygon& polygon, PolygonValidationCode expected, PolygonWinding winding = PolygonWinding::kEither) {
+    const auto before = polygon.points;
+    try {
+      polygon.validate(winding);
+      FAIL() << "Expected invalid contour";
+    } catch (const PolygonValidationError& error) {
+      EXPECT_EQ(error.code(), expected);
+    }
+    EXPECT_EQ(polygon.points, before);
+  };
+  reject({{{0, 0}, {1, 1}, {0, 0}}}, PolygonValidationCode::kTooFewPoints);
+  reject({{{0, 0}, {1, 0}, {1, 0}, {0, 1}}}, PolygonValidationCode::kRepeatedPoint);
+  reject({{{0, 0}, {4, 4}, {0, 4}, {4, 0}}}, PolygonValidationCode::kDegenerateArea);
+  reject({{{0, 0}, {2, 0}, {0, 2}}}, PolygonValidationCode::kWrongWinding, PolygonWinding::kClockwise);
+  Polygon touching{{{5, 0}, {0, 10}, {0, 0}, {10, 0}, {10, 10}}};
+  for (std::size_t start = 0; start < touching.size(); ++start) {
+    SCOPED_TRACE(start);
+    reject(touching, PolygonValidationCode::kSelfIntersection);
+    std::rotate(touching.begin(), touching.begin() + 1, touching.end());
+  }
+}
+
+TEST(PublicGeometryTest, CollinearSeparatedEdgesKeepValidNotchesInEitherWinding)
+{
+  Polygon notch{{{0, 0}, {3, 0}, {3, 5}, {6, 5}, {6, 0}, {9, 0}, {9, 8}, {0, 8}}};
+  for (const auto winding : {PolygonWinding::kCounterclockwise, PolygonWinding::kClockwise}) {
+    EXPECT_NO_THROW(notch.validate(winding));
+    int64_t area = 0;
+    for (const auto& rectangle : decomposePolygonToRectangles(notch.points)) {
+      EXPECT_FALSE(rectangle.contains(Point{4, 2}));
+      EXPECT_FALSE(rectangle.intersects({4, 1, 5, 4}));
+      area += rectangle.area();
+    }
+    EXPECT_EQ(area, 57);
+    std::reverse(notch.begin(), notch.end());
+  }
 }
 
 TEST(PublicGeometryTest, RectangleDecompositionRejectsInvalidContourWithoutRewritingSource)
