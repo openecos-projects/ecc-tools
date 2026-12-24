@@ -70,6 +70,10 @@ TEST_F(DesignStorageTest, ReplacesEmptyGuideAndTrackAssignmentSetsByRemovingComp
 
   EXPECT_FALSE(guide_storage.hasGuides(net));
   EXPECT_FALSE(guide_storage.hasTrackAssignments(net));
+  const auto epoch = design.designRegistry().geometryEpoch();
+  guide_storage.clearGuides(net);
+  guide_storage.clearTrackAssignments(net);
+  EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
 }
 
 TEST_F(DesignStorageTest, AppendsTrackAssignmentsInWriterCallOrderWithoutDeduplication)
@@ -122,6 +126,114 @@ TEST_F(DesignStorageTest, ValidatesNetGuideAndTrackAssignmentReferences)
                std::invalid_argument);
 }
 
+TEST_F(DesignStorageTest, StaleGuideAndAssignmentLayersCannotReplaceAnInstalledStage)
+{
+  auto& storage = design.guideStorage();
+  const auto net = design.netlistStorage().createNet({.name = "signal"});
+  const DesignRouteGuide guide{.box = {0, 0, 20, 10}, .layer = routing_layer};
+  const DesignTrackAssignmentShape track{.layer = routing_layer, .box = {0, 5, 20, 5}};
+  storage.replaceGuideStage(net, std::vector{guide}, {track});
+  const auto epoch = design.designRegistry().geometryEpoch();
+  const TechRoutingLayerId stale{tech.registry().create()};
+  tech.registry().emplace<TechLayerInfo>(stale.entity(), TechLayerInfo{.name = "M2"});
+  tech.registry().emplace<TechRoutingLayer>(stale.entity());
+  tech.registry().destroy(stale.entity());
+  ASSERT_TRUE(stale);
+  ASSERT_FALSE(tech.registry().valid(stale.entity()));
+  EXPECT_THROW(storage.replaceGuides(net, {guide, {.box = {20, 0, 30, 10}, .layer = stale}}), std::invalid_argument);
+  EXPECT_THROW(storage.replaceGuides(net, {{.box = {20, 0, 30, 10}, .layer = routing_layer, .via_layer = stale}}),
+               std::invalid_argument);
+  const DesignRouteGuide replacement{.box = {20, 0, 30, 10}, .layer = routing_layer};
+  EXPECT_THROW(storage.replaceGuideStage(net, std::vector{replacement}, {track, {.layer = stale, .box = {20, 5, 30, 5}}}),
+               std::invalid_argument);
+  EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
+  ASSERT_EQ(storage.guides(net).size(), 1u);
+  EXPECT_EQ(storage.guides(net).front(), guide);
+  ASSERT_EQ(storage.trackAssignments(net).size(), 1u);
+  EXPECT_EQ(storage.trackAssignments(net).front(), track);
+  EXPECT_NO_THROW(storage.validateRestoredState());
+}
+
+TEST_F(DesignStorageTest, GuideAccessRejectsRetiredNetAndLiveNonNetWithoutChangingReplacement)
+{
+  auto& netlist = design.netlistStorage();
+  auto& storage = design.guideStorage();
+  const auto retired = netlist.createNet({.name = "signal"});
+  storage.replaceGuides(retired, {{.box = {0, 0, 20, 10}, .layer = routing_layer}});
+  ASSERT_TRUE(netlist.destroyNet(retired));
+  const auto net = netlist.createNet({.name = "signal"});
+  const auto terminal = netlist.createBlockTerm({.name = "PIN"});
+  const auto& registry = design.designRegistry().registry();
+  ASSERT_TRUE(retired);
+  ASSERT_FALSE(registry.valid(retired.entity()));
+  ASSERT_TRUE(registry.valid(terminal.entity()));
+  ASSERT_FALSE(registry.all_of<DesignNet>(terminal.entity()));
+  EXPECT_FALSE(storage.hasGuides(net));
+  const DesignRouteGuide guide{.box = {30, 0, 40, 10}, .layer = routing_layer};
+  const DesignTrackAssignmentShape track{.layer = routing_layer, .box = {30, 5, 40, 5}};
+  storage.replaceGuideStage(net, std::vector{guide}, {track});
+  const auto epoch = design.designRegistry().geometryEpoch();
+  for (const auto invalid : {retired, DesignNetId{terminal.entity()}}) {
+    SCOPED_TRACE(invalid.packed());
+    EXPECT_THROW((void) storage.guides(invalid), std::out_of_range);
+    EXPECT_THROW((void) storage.trackAssignments(invalid), std::out_of_range);
+    EXPECT_THROW(storage.replaceGuideStage(invalid, std::vector{guide}, {track}), std::out_of_range);
+    EXPECT_THROW(storage.clearGuides(invalid), std::out_of_range);
+  }
+  EXPECT_FALSE((registry.any_of<DesignNetRouteGuides, DesignNetTrackAssignments>(terminal.entity())));
+  EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
+  ASSERT_EQ(storage.guides(net).size(), 1u);
+  EXPECT_EQ(storage.guides(net).front(), guide);
+  ASSERT_EQ(storage.trackAssignments(net).size(), 1u);
+  EXPECT_EQ(storage.trackAssignments(net).front(), track);
+}
+
+void rejectGuideStageConstruction()
+{
+  throw std::runtime_error("guide stage publication failed");
+}
+
+TEST_F(DesignStorageTest, FailedGuideStageConstructionPreservesPreviouslyInstalledComponents)
+{
+  auto& storage = design.guideStorage();
+  auto& registry = design.designRegistry().registry();
+  const auto net = design.netlistStorage().createNet({.name = "signal"});
+  const DesignRouteGuide original{.box = {0, 0, 20, 10}, .layer = routing_layer};
+  const DesignTrackAssignmentShape track{.layer = routing_layer, .box = {0, 5, 20, 5}};
+  const DesignRouteGuide replacement{.box = {20, 0, 30, 10}, .layer = routing_layer};
+  const DesignTrackAssignmentShape next{.layer = routing_layer, .box = {20, 5, 30, 5}};
+  const auto attempt = [&] {
+    const auto epoch = design.designRegistry().geometryEpoch();
+    EXPECT_THROW(storage.replaceGuideStage(net, std::vector{replacement}, {next}), std::runtime_error);
+    EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
+  };
+  {
+    entt::scoped_connection failure{registry.on_construct<DesignNetTrackAssignments>().connect<&rejectGuideStageConstruction>()};
+    attempt();
+    EXPECT_FALSE(storage.hasGuides(net));
+    EXPECT_FALSE(storage.hasTrackAssignments(net));
+    storage.replaceGuides(net, {original});
+    attempt();
+    EXPECT_FALSE(storage.hasTrackAssignments(net));
+    ASSERT_EQ(storage.guides(net).size(), 1u);
+    EXPECT_EQ(storage.guides(net).front(), original);
+  }
+  storage.clearGuides(net);
+  storage.replaceTrackAssignments(net, {track});
+  {
+    entt::scoped_connection failure{registry.on_construct<DesignNetRouteGuides>().connect<&rejectGuideStageConstruction>()};
+    attempt();
+    EXPECT_FALSE(storage.hasGuides(net));
+    ASSERT_EQ(storage.trackAssignments(net).size(), 1u);
+    EXPECT_EQ(storage.trackAssignments(net).front(), track);
+  }
+  storage.replaceGuideStage(net, std::vector{replacement}, {next});
+  ASSERT_EQ(storage.guides(net).size(), 1u);
+  EXPECT_EQ(storage.guides(net).front(), replacement);
+  ASSERT_EQ(storage.trackAssignments(net).size(), 1u);
+  EXPECT_EQ(storage.trackAssignments(net).front(), next);
+}
+
 TEST_F(DesignStorageTest, ValidatesGuideComponentsAfterDirectRegistryRestore)
 {
   DesignGuideStorage guide_storage(design.designRegistry(), tech);
@@ -130,6 +242,11 @@ TEST_F(DesignStorageTest, ValidatesGuideComponentsAfterDirectRegistryRestore)
   registry.emplace<DesignNetRouteGuides>(net.entity(), DesignNetRouteGuides{});
 
   EXPECT_THROW(guide_storage.validateRestoredState(), std::runtime_error);
+  guide_storage.clearGuides(net);
+  registry.emplace<DesignNetTrackAssignments>(net.entity(), DesignNetTrackAssignments{});
+  EXPECT_THROW(guide_storage.validateRestoredState(), std::runtime_error);
+  guide_storage.clearTrackAssignments(net);
+  EXPECT_NO_THROW(guide_storage.validateRestoredState());
 }
 
 }  // namespace

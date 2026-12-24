@@ -97,6 +97,106 @@ TEST(VerilogHierarchyImportTest, ErrorsPreserveAnExistingDesignAndObserverRevisi
   }
 }
 
+TEST(VerilogHierarchyImportTest, DetachedProjectionAllowsNamesAlreadyInTheDestination)
+{
+  test::TemporaryDirectory temporary;
+  const auto lef = temporary.write("tech.lef", test::kRoutedLef);
+  const auto base = temporary.write("base.v", "module top(input KEEP); INVX1 saved(.A(KEEP)); endmodule");
+  auto database = Database::open({.input = LefVerilogInput{{lef}, base}});
+  auto& context = database.context();
+  auto& netlist = context.design().netlistStorage();
+  const auto extra = netlist.createBlockTerm({.name = "extra"});
+  const auto revision = context.revision();
+  VerilogNetlistImportService importer(context);
+  const auto projected = importer.import({.file = base, .flatten_hierarchy = false});
+  ASSERT_NE(projected.hierarchy, nullptr);
+  EXPECT_EQ(projected.instances, 1u);
+  EXPECT_EQ(projected.nets, 1u);
+  EXPECT_EQ(projected.block_terms, 1u);
+  const auto port_collision = temporary.write("collision.v", "module other(input extra); endmodule");
+  for (const auto& [path, message] : {std::pair{base, "duplicate design net: KEEP"},
+                                      std::pair{port_collision, "duplicate design port: extra"}}) {
+    try {
+      static_cast<void>(importer.import(path));
+      FAIL() << "Expected a duplicate name diagnostic";
+    } catch (const VerilogNetlistImportError& error) {
+      EXPECT_STREQ(error.what(), message);
+    }
+    EXPECT_EQ(context.revision(), revision);
+    EXPECT_EQ(netlist.nets().size(), 1u);
+    EXPECT_EQ(netlist.instances().size(), 1u);
+    EXPECT_EQ(netlist.blockTerms().size(), 2u);
+    EXPECT_FALSE(netlist.blockTerm(extra).net);
+  }
+}
+
+TEST(VerilogHierarchyImportTest, RestoresEscapedPortAndLeafNamesWithoutOverwritingExistingInstances)
+{
+  test::TemporaryDirectory temporary;
+  const auto lef = temporary.write("tech.lef", test::kRoutedLef);
+  const auto base = temporary.write("base.v", "module top; INVX1 __ecc_verilog_import_0(); endmodule");
+  auto database = Database::open({.input = LefVerilogInput{{lef}, base}});
+  auto& context = database.context();
+  const auto& netlist = context.design().netlistStorage();
+  const auto original = netlist.findInstance("__ecc_verilog_import_0");
+  ASSERT_TRUE(original);
+  const auto input = temporary.write("escaped.v", R"(module top(input \io/data );
+    INVX1 \/leading (.A(\io/data ));
+    INVX1 \trailing/ (.A(\io/data ));
+    INVX1 \double//slash (.A(\io/data ));
+    INVX1 leaf(.A(\io/data ));
+    INVX1 \leaf/nested (.A(\io/data ));
+    INVX1 __ecc_verilog_import_1(.A(\io/data ));
+  endmodule)");
+  VerilogNetlistImportService importer(context);
+  const auto imported = importer.import(input);
+  EXPECT_EQ(imported.instances, 6u);
+  EXPECT_EQ(netlist.findInstance("__ecc_verilog_import_0"), original);
+  EXPECT_EQ(netlist.instances().size(), 7u);
+  const auto shared = netlist.findRegularNet("io/data");
+  ASSERT_TRUE(shared);
+  const auto port = netlist.findBlockTerm("io/data");
+  ASSERT_TRUE(port);
+  EXPECT_EQ(netlist.blockTerm(port).net, shared);
+  for (const auto* name : {"/leading", "trailing/", "double//slash", "leaf", "leaf/nested", "__ecc_verilog_import_1"}) {
+    const auto instance = netlist.findInstance(name);
+    ASSERT_TRUE(instance) << name;
+    EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(instance, "A")).net, shared) << name;
+  }
+}
+
+TEST(VerilogHierarchyImportTest, RoutesEscapedWiresAcrossScopesAndThroughDescendants)
+{
+  test::TemporaryDirectory temporary;
+  const auto lef = temporary.write("tech.lef", test::kRoutedLef);
+  const auto input = temporary.write("scopes.v", R"(module top(input src);
+    wire \branch/ , \branch/shared , \branch/local ;
+    child branch(.src(src));
+    child \/escaped (.src(src));
+    child \leaf/child (.src(src));
+    INVX1 leaf(.A(\branch/shared ));
+    INVX1 \branch/inner/desc (.A(\branch/local ));
+    INVX1 \branch/sink (.A(\branch/shared ));
+    INVX1 outside(.A(\branch/ ));
+  endmodule
+  module child(input src);
+    INVX1 gate(.A(src));
+  endmodule)");
+  auto database = Database::open({.input = LefVerilogInput{{lef}, input}});
+  const auto& netlist = database.context().design().netlistStorage();
+  const auto source = netlist.blockTerm(netlist.findBlockTerm("src")).net;
+  const auto shared = netlist.findRegularNet("branch/shared");
+  for (const auto& [name, expected] : {std::pair{"leaf", shared}, std::pair{"branch/sink", shared},
+                                       std::pair{"branch/inner/desc", netlist.findRegularNet("branch/local")},
+                                       std::pair{"outside", netlist.findRegularNet("branch/")}, std::pair{"branch/gate", source},
+                                       std::pair{"/escaped/gate", source}, std::pair{"leaf/child/gate", source}}) {
+    const auto instance = netlist.findInstance(name);
+    ASSERT_TRUE(instance) << name;
+    ASSERT_TRUE(expected) << name;
+    EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(instance, "A")).net, expected) << name;
+  }
+}
+
 #ifdef __linux__
 TEST(VerilogHierarchyImportTest, DatabaseOpenReadsEachLefOnceForBothInputTypes)
 {

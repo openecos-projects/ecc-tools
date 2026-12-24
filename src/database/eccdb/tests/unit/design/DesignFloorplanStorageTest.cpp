@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "DesignTestFixture.h"
@@ -186,6 +187,335 @@ TEST_F(DesignStorageTest, ValidatesRowsAndProvidesLayerTrackQueries)
   EXPECT_THROW((void) floorplan.createTrackGrid(DesignTrackGrid{
                    .track_count = 1, .step = 10, .flags = DesignTrackGridFlag::kHasMask, .mask = 4, .layers = {second_layer}}),
                std::invalid_argument);
+}
+
+TEST_F(DesignStorageTest, ReplacingRowsPreservesMatchingIdsAndRetiresOmittedRowsOnlyAfterValidation)
+{
+  auto& floorplan = design.floorplanStorage();
+  const auto retained = floorplan.createRow({.name = "retain", .site = site});
+  const auto retired = floorplan.createRow({.name = "retire", .site = site});
+  const DesignRow updated{.name = "retain", .site = site, .origin = {15, 20}, .orientation = DesignOrientation::kFW,
+                          .repeat_count_y = 3};
+  const DesignRow added{.name = "new", .site = site, .orientation = DesignOrientation::kFE, .repeat_count_x = 3};
+  EXPECT_THROW((void) floorplan.replaceRows({updated, updated}), std::invalid_argument);
+  EXPECT_THROW((void) floorplan.replaceRows({updated, {.name = "bad"}}), std::invalid_argument);
+  EXPECT_EQ(floorplan.row(retained).origin, Point{});
+  EXPECT_EQ(floorplan.rows(), (std::vector<DesignRowId>{retained, retired}));
+
+  const auto replacement = floorplan.replaceRows({added, updated});
+  ASSERT_EQ(replacement.size(), 2u);
+  EXPECT_EQ(replacement.front(), floorplan.findRow("new"));
+  EXPECT_EQ(replacement.back(), retained);
+  EXPECT_FALSE(floorplan.findRow("retire"));
+  EXPECT_FALSE(floorplan.contains(retired));
+  EXPECT_THROW((void) floorplan.row(retired), std::out_of_range);
+  EXPECT_EQ(floorplan.rowBounds(retained), (Rect{15, 20, 55, 80}));
+  EXPECT_EQ(floorplan.rowBounds(replacement.front()), (Rect{0, 0, 120, 20}));
+  EXPECT_EQ(floorplan.row(retained).flags, DesignRowFlag::kHasDo);
+  EXPECT_EQ(floorplan.row(retained).step_y, 20);
+  EXPECT_EQ(floorplan.row(replacement.front()).step_x, 40);
+  EXPECT_THROW(floorplan.updateRow(retained, added), std::invalid_argument);
+  floorplan.updateRow(retained, {.name = "retain", .site = site, .step_y = 5});
+  EXPECT_EQ(floorplan.row(retained).flags, DesignRowFlag::kHasDo | DesignRowFlag::kHasStep);
+  floorplan.updateRow(retained, {.name = "retain", .site = site, .step_x = 5});
+  EXPECT_EQ(floorplan.row(retained).step_x, 5);
+  EXPECT_TRUE(floorplan.replaceRows({}).empty());
+  EXPECT_FALSE(floorplan.referencesSite(site));
+}
+
+TEST_F(DesignStorageTest, ValidatesRowSyntaxAndPropertyTypesBeforeInstallingValues)
+{
+  auto& floorplan = design.floorplanStorage();
+  const DesignRow row{.name = "ROW", .site = site,
+                      .properties = {{"zone", "A", DesignPropertyType::kString}, {"count", "1", DesignPropertyType::kInteger},
+                                     {"factor", "0.5", DesignPropertyType::kReal}}};
+  const auto installed = floorplan.createRow(row);
+  const auto reject = [&](auto edit) {
+    auto invalid = row;
+    edit(invalid);
+    EXPECT_THROW(floorplan.updateRow(installed, invalid), std::invalid_argument);
+  };
+  reject([](DesignRow& value) { value.name.clear(); });
+  reject([](DesignRow& value) { value.orientation = static_cast<DesignOrientation>(255); });
+  reject([](DesignRow& value) { value.flags = 1u << 31; });
+  reject([](DesignRow& value) { value.repeat_count_x = 0; });
+  reject([](DesignRow& value) { value.repeat_count_y = 0; });
+  reject([](DesignRow& value) { value.step_x = -1; });
+  reject([](DesignRow& value) { value.step_y = -1; });
+  reject([](DesignRow& value) { value.flags = DesignRowFlag::kHasStep; });
+  reject([](DesignRow& value) { value.properties.back().name.clear(); });
+  reject([](DesignRow& value) { value.properties.back().type = static_cast<DesignPropertyType>(255); });
+  constexpr auto explicit_step = DesignRowFlag::kHasDo | DesignRowFlag::kHasStep;
+  EXPECT_THROW(floorplan.updateRow(installed, {.name = "ROW", .site = site, .repeat_count_x = 2, .flags = explicit_step}),
+               std::invalid_argument);
+  EXPECT_THROW(floorplan.updateRow(installed, {.name = "ROW", .site = site, .repeat_count_y = 2, .flags = explicit_step}),
+               std::invalid_argument);
+  EXPECT_EQ(floorplan.rowBounds(installed), (Rect{0, 0, 20, 40}));
+  ASSERT_EQ(floorplan.row(installed).properties.size(), 3u);
+  EXPECT_EQ(floorplan.row(installed).properties.back().type, DesignPropertyType::kReal);
+  EXPECT_EQ(floorplan.row(installed).properties.back().value, "0.5");
+}
+
+TEST_F(DesignStorageTest, InfersDoAndStepFromEachRowAxisButRejectsExplicitStepWithoutDo)
+{
+  auto& floorplan = design.floorplanStorage();
+  const DesignRow single{.name = "ROW", .site = site};
+  const auto id = floorplan.createRow(single);
+  EXPECT_EQ(floorplan.row(id).flags, 0u);
+  const auto check = [&](DesignRow input, uint32_t flags, Point step, Rect bounds) {
+    floorplan.updateRow(id, input);
+    EXPECT_EQ(floorplan.row(id).flags, flags);
+    EXPECT_EQ(floorplan.row(id).step_x, step.x);
+    EXPECT_EQ(floorplan.row(id).step_y, step.y);
+    EXPECT_EQ(floorplan.rowBounds(id), bounds);
+    input.flags = DesignRowFlag::kHasStep;
+    EXPECT_THROW(floorplan.updateRow(id, input), std::invalid_argument);
+    EXPECT_EQ(floorplan.row(id).flags, flags);
+    EXPECT_EQ(floorplan.rowBounds(id), bounds);
+    input.flags = flags;
+    floorplan.updateRow(id, input);
+    EXPECT_EQ(floorplan.rowBounds(id), bounds);
+  };
+  constexpr auto repeat = DesignRowFlag::kHasDo;
+  constexpr auto explicit_step = repeat | DesignRowFlag::kHasStep;
+  check({.name = "ROW", .site = site, .repeat_count_x = 2}, repeat, {20, 0}, {0, 0, 40, 40});
+  check({.name = "ROW", .site = site, .repeat_count_y = 2}, repeat, {0, 40}, {0, 0, 20, 80});
+  check({.name = "ROW", .site = site, .step_x = 7}, explicit_step, {7, 0}, {0, 0, 20, 40});
+  check({.name = "ROW", .site = site, .step_y = 8}, explicit_step, {0, 8}, {0, 0, 20, 40});
+  floorplan.updateRow(id, single);
+  EXPECT_EQ(floorplan.row(id).flags, 0u);
+  EXPECT_EQ(floorplan.row(id).step_y, 0);
+}
+
+TEST_F(DesignStorageTest, DerivesOnlyMissingRowStepsAndChecksSitesAndBounds)
+{
+  auto& floorplan = design.floorplanStorage();
+  constexpr auto repeat = DesignRowFlag::kHasDo;
+  const auto horizontal = floorplan.createRow({.name = "H", .site = site, .repeat_count_x = 2, .step_x = 7, .flags = repeat});
+  const auto vertical = floorplan.createRow({.name = "V", .site = site, .repeat_count_y = 2, .step_y = 8, .flags = repeat});
+  EXPECT_EQ(floorplan.rowBounds(horizontal), (Rect{0, 0, 27, 40}));
+  EXPECT_EQ(floorplan.rowBounds(vertical), (Rect{0, 0, 20, 48}));
+  EXPECT_THROW((void) floorplan.createRow({.name = "XY", .site = site, .repeat_count_x = 2, .repeat_count_y = 2,
+                                           .step_y = 7, .flags = repeat}), std::invalid_argument);
+  EXPECT_THROW((void) floorplan.createRow({.name = "YX", .site = site, .repeat_count_x = 2, .repeat_count_y = 2,
+                                           .step_x = 7, .flags = repeat}), std::invalid_argument);
+  auto& registry = library.libraryRegistry().registry();
+  const LibrarySiteId stale{registry.create()};
+  registry.destroy(stale.entity());
+  for (const auto invalid : {LibrarySiteId{}, stale, LibrarySiteId{master.entity()}}) {
+    EXPECT_FALSE(floorplan.referencesSite(invalid));
+    EXPECT_THROW((void) floorplan.createRow({.name = "one", .site = invalid}), std::invalid_argument);
+    EXPECT_THROW((void) floorplan.createRow({.name = "two", .site = invalid, .repeat_count_y = 2}), std::invalid_argument);
+  }
+  constexpr auto limit = std::numeric_limits<int32_t>::max();
+  floorplan.updateRow(horizontal, {.name = "H", .site = site, .origin = {limit - 20, 0}});
+  EXPECT_EQ(floorplan.rowBounds(horizontal).ur_x, limit);
+  EXPECT_THROW(floorplan.updateRow(horizontal, {.name = "H", .site = site, .origin = {limit - 19, 0}}), std::overflow_error);
+  auto& dimensions = registry.get<LibrarySite>(site.entity());
+  dimensions.width = 0;
+  EXPECT_THROW((void) floorplan.rowBounds(horizontal), std::invalid_argument);
+  dimensions.width = 20;
+  dimensions.height = -1;
+  EXPECT_THROW((void) floorplan.rowBounds(vertical), std::invalid_argument);
+}
+
+TEST_F(DesignStorageTest, TrackGridUpdatesValidateMaskLayerAndCoordinateBoundaries)
+{
+  auto& floorplan = design.floorplanStorage();
+  const auto limit = std::numeric_limits<int32_t>::max();
+  const auto tracks = floorplan.createTrackGrid({.start = limit - 1, .track_count = 2, .step = 1, .layers = {routing_layer}});
+  EXPECT_EQ(floorplan.trackCoordinates(tracks), (std::vector<int32_t>{limit - 1, limit}));
+  const auto unrelated = floorplan.createTrackGrid({.track_count = 1, .step = 1});
+  const TechRoutingLayerId stale{tech.registry().create()};
+  tech.registry().destroy(stale.entity());
+  for (const auto invalid : {TechRoutingLayerId{}, stale, TechRoutingLayerId{tech_via.entity()}}) {
+    EXPECT_THROW((void) floorplan.trackGridsForLayer(invalid), std::invalid_argument);
+    EXPECT_THROW(floorplan.updateTrackGrid(tracks, {.track_count = 2, .step = 1, .layers = {invalid}}), std::invalid_argument);
+  }
+  EXPECT_THROW((void) floorplan.trackCoordinates(routing_layer, static_cast<DesignAxis>(255)), std::invalid_argument);
+  EXPECT_THROW(floorplan.updateTrackGrid(tracks, {.track_count = 1, .step = 0}), std::invalid_argument);
+  EXPECT_THROW(floorplan.updateTrackGrid(tracks, {.track_count = 1, .step = 1, .flags = 1u << 31}), std::invalid_argument);
+  constexpr auto has_mask = DesignTrackGridFlag::kHasMask;
+  constexpr auto same_mask = DesignTrackGridFlag::kSameMask;
+  EXPECT_THROW(floorplan.updateTrackGrid(tracks, {.track_count = 1, .step = 1, .flags = has_mask}), std::invalid_argument);
+  EXPECT_THROW(floorplan.updateTrackGrid(tracks, {.track_count = 1, .step = 1, .flags = same_mask}), std::invalid_argument);
+  EXPECT_THROW(floorplan.updateTrackGrid(tracks, {.track_count = 1, .step = 1, .mask = 1}), std::invalid_argument);
+  EXPECT_EQ(floorplan.trackGridsForLayer(routing_layer), (std::vector<DesignTrackGridId>{tracks}));
+  EXPECT_EQ(floorplan.trackGrid(tracks).start, limit - 1);
+  floorplan.updateTrackGrid(tracks, {.axis = DesignAxis::kY, .start = -5, .track_count = 2, .step = 2,
+                                     .flags = has_mask | same_mask, .mask = 3, .layers = {routing_layer}});
+  EXPECT_EQ(floorplan.trackCoordinates(routing_layer, DesignAxis::kY), (std::vector<int32_t>{-5, -3}));
+  auto& restored = floorplan.registry().get<DesignTrackGrid>(tracks.entity());
+  restored.start = std::numeric_limits<int32_t>::min();
+  restored.step = -1;
+  EXPECT_THROW((void) floorplan.trackCoordinates(tracks), std::overflow_error);
+  EXPECT_TRUE(floorplan.destroyTrackGrid(tracks));
+  EXPECT_FALSE(floorplan.destroyTrackGrid(tracks));
+  EXPECT_THROW((void) floorplan.trackGrid(tracks), std::out_of_range);
+  EXPECT_EQ(floorplan.trackGrids(), (std::vector<DesignTrackGridId>{unrelated}));
+}
+
+TEST_F(DesignStorageTest, GridVisitorsAcceptEmptyCallbacksAndReturnTheStoredComponents)
+{
+  auto& floorplan = design.floorplanStorage();
+  const auto track = floorplan.createTrackGrid({.track_count = 5, .step = 50, .layers = {routing_layer}});
+  const auto gcell = floorplan.createGCellGrid({.line_count = 2, .step = 100});
+  EXPECT_THROW(floorplan.updateGCellGrid(gcell, {.axis = static_cast<DesignAxis>(255), .line_count = 2, .step = 1}),
+               std::invalid_argument);
+  EXPECT_THROW(floorplan.updateGCellGrid(gcell, {.line_count = 0, .step = 1}), std::invalid_argument);
+  EXPECT_EQ(floorplan.gcellGrid(gcell).step, 100);
+  floorplan.updateGCellGrid(gcell, {.axis = DesignAxis::kY, .line_count = 3, .step = 20});
+  EXPECT_FALSE(floorplan.contains(DesignTrackGridId{gcell.entity()}));
+  EXPECT_FALSE(floorplan.contains(DesignGCellGridId{track.entity()}));
+  EXPECT_FALSE(floorplan.contains(DesignRowId{track.entity()}));
+  floorplan.forEachTrackGrid({});
+  floorplan.forEachTrackGrid(routing_layer, {});
+  floorplan.forEachGCellGrid({});
+  std::vector<DesignTrackGridId> tracks;
+  floorplan.forEachTrackGrid([&](auto id, const auto& grid) {
+    tracks.push_back(id);
+    EXPECT_EQ(&grid, &floorplan.trackGrid(track));
+  });
+  EXPECT_EQ(tracks, floorplan.trackGrids());
+  std::vector<DesignGCellGridId> gcells;
+  floorplan.forEachGCellGrid([&](auto id, const auto& grid) {
+    gcells.push_back(id);
+    EXPECT_EQ(&grid, &floorplan.gcellGrid(gcell));
+    EXPECT_EQ(grid.line_count, 3u);
+  });
+  EXPECT_EQ(gcells, floorplan.gcellGrids());
+  EXPECT_TRUE(floorplan.destroyGCellGrid(gcell));
+  EXPECT_FALSE(floorplan.destroyGCellGrid(gcell));
+  EXPECT_THROW((void) floorplan.gcellGrid(gcell), std::out_of_range);
+}
+
+TEST_F(DesignStorageTest, GlobalMetadataRejectsMalformedHeadersAndClearsOptionalDefVersion)
+{
+  auto& global = design.globalStorage();
+  EXPECT_FALSE(global.hasInfo());
+  EXPECT_THROW((void) global.info(), std::out_of_range);
+  global.setInfo({.name = "chip", .database_units_per_micron = 1000, .divider_character = "|", .bus_bit_characters = "<>"});
+  for (const auto& invalid : {DesignInfo{.name = "bad", .database_units_per_micron = 0},
+                              DesignInfo{.name = "bad", .database_units_per_micron = -1},
+                              DesignInfo{.name = "bad", .database_units_per_micron = 1, .divider_character = "//"},
+                              DesignInfo{.name = "bad", .database_units_per_micron = 1, .bus_bit_characters = "["}}) {
+    EXPECT_THROW(global.setInfo(invalid), std::invalid_argument);
+    EXPECT_EQ(global.info().name, "chip");
+    EXPECT_EQ(global.info().database_units_per_micron, 1000);
+    EXPECT_EQ(global.info().divider_character, "|");
+    EXPECT_EQ(global.info().bus_bit_characters, "<>");
+  }
+  EXPECT_TRUE(global.defVersion().empty());
+  global.setDefVersion("5.7");
+  global.setDefVersion("5.8");
+  EXPECT_EQ(global.defVersion(), "5.8");
+  global.setDefVersion("");
+  EXPECT_TRUE(global.defVersion().empty());
+  EXPECT_FALSE(design.designRegistry().registry().all_of<DesignDefVersion>(global.rootId().entity()));
+}
+
+TEST_F(DesignStorageTest, RestoredDieAreaRequiresTheBoundLiveRootEvenWhenGeometryIsValid)
+{
+  auto& global = design.globalStorage();
+  auto& registry = design.designRegistry().registry();
+  const auto root = global.rootId();
+  const auto other = registry.create();
+  const DesignDieArea area{.boundary = {{-10, -20}, {30, 40}}};
+  registry.emplace<DesignDieArea>(other, area);
+  EXPECT_THROW(global.validateRestoredDieArea(), std::runtime_error);
+  global.rebindRoot(DesignRootId{other});
+  EXPECT_FALSE(global.containsRoot());
+  EXPECT_FALSE(global.hasDieArea());
+  EXPECT_THROW(global.validateRestoredDieArea(), std::runtime_error);
+  EXPECT_THROW(global.setDieArea(area), std::logic_error);
+  registry.destroy(other);
+  EXPECT_FALSE(global.containsRoot());
+  EXPECT_FALSE(global.hasInfo());
+  EXPECT_TRUE(global.defVersion().empty());
+  EXPECT_THROW((void) global.dieArea(), std::out_of_range);
+  EXPECT_THROW(global.setDefVersion("5.8"), std::logic_error);
+  global.rebindRoot(root);
+  global.setDieArea(area);
+  EXPECT_NO_THROW(global.validateRestoredDieArea());
+  EXPECT_EQ(global.dieBounds(), (Rect{-10, -20, 30, 40}));
+}
+
+TEST_F(DesignStorageTest, DieBoundaryRejectsInvertedHeightClosingVertexRepeatedEdgeAndCollinearRun)
+{
+  auto& global = design.globalStorage();
+  const DesignDieArea area{.boundary = {{0, 0}, {20, 20}}};
+  global.setDieArea(area);
+  const auto epoch = design.designRegistry().geometryEpoch();
+  const DesignDieArea invalid[] = {
+      {.boundary = {{0, 20}, {20, 0}}},
+      {.boundary = {{0, 0}, {20, 0}, {20, 20}, {0, 20}, {0, 0}}},
+      {.boundary = {{0, 0}, {0, 0}, {20, 0}, {20, 20}, {0, 20}}},
+      {.boundary = {{0, 0}, {10, 0}, {20, 0}, {20, 20}, {0, 20}}}};
+  for (const auto& candidate : invalid) {
+    EXPECT_THROW(global.setDieArea(candidate), std::invalid_argument);
+    EXPECT_EQ(global.dieArea().boundary, area.boundary);
+    EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
+  }
+}
+
+TEST_F(DesignStorageTest, RequiresCoreAreaToBelongToTheLiveDesignRoot)
+{
+  auto& floorplan = design.floorplanStorage();
+  EXPECT_EQ(&std::as_const(floorplan).registry(), &design.designRegistry().registry());
+  EXPECT_EQ(floorplan.defExtensions(), nullptr);
+  const auto& extensions = floorplan.editDefExtensions();
+  EXPECT_EQ(&extensions, std::as_const(floorplan).defExtensions());
+  EXPECT_THROW((void) floorplan.coreArea(), std::out_of_range);
+  EXPECT_THROW((void) floorplan.coreBounds(), std::logic_error);
+  const DesignCoreArea area{.boundary = {{0, 0}, {20, 20}}};
+  floorplan.rebindRoot({});
+  EXPECT_FALSE(floorplan.hasCoreArea());
+  EXPECT_THROW(floorplan.setCoreArea(area), std::logic_error);
+  EXPECT_THROW((void) floorplan.coreBounds(), std::logic_error);
+
+  auto& registry = floorplan.registry();
+  const auto other = registry.create();
+  floorplan.rebindRoot(DesignRootId{other});
+  EXPECT_THROW(floorplan.setCoreArea(area), std::logic_error);
+  registry.emplace<DesignCoreArea>(other, area);
+  EXPECT_THROW(floorplan.validateRestoredCoreArea(), std::runtime_error);
+  floorplan.rebindRoot(design.rootId());
+  EXPECT_THROW(floorplan.validateRestoredCoreArea(), std::runtime_error);
+  registry.destroy(other);
+  floorplan.setCoreArea(area);
+  auto& entities = registry.storage<DesignEntity>();
+  const auto live = entities.free_list();
+  entities.free_list(0);
+  EXPECT_FALSE(registry.valid(design.rootId().entity()));
+  EXPECT_THROW(floorplan.validateRestoredCoreArea(), std::runtime_error);
+  entities.free_list(live);
+  EXPECT_NO_THROW(floorplan.validateRestoredCoreArea());
+  EXPECT_EQ(floorplan.coreBounds(), (Rect{0, 0, 20, 20}));
+}
+
+void failFloorplanConstruction()
+{
+  throw std::runtime_error("injected floorplan construction failure");
+}
+
+TEST_F(DesignStorageTest, RollsBackEntityCreationWhenFloorplanConstructionThrows)
+{
+  auto& floorplan = design.floorplanStorage();
+  auto& registry = floorplan.registry();
+  const auto installed = floorplan.createRow({.name = "installed", .site = site});
+  const auto live = registry.storage<DesignEntity>().free_list();
+  entt::scoped_connection rows{registry.on_construct<DesignRow>().connect<&failFloorplanConstruction>()};
+  entt::scoped_connection tracks{registry.on_construct<DesignTrackGrid>().connect<&failFloorplanConstruction>()};
+  entt::scoped_connection gcells{registry.on_construct<DesignGCellGrid>().connect<&failFloorplanConstruction>()};
+  const DesignRow added{.name = "added", .site = site};
+  EXPECT_THROW((void) floorplan.createRow(added), std::runtime_error);
+  EXPECT_THROW((void) floorplan.replaceRows({added}), std::runtime_error);
+  EXPECT_THROW((void) floorplan.createTrackGrid({.track_count = 2, .step = 1}), std::runtime_error);
+  EXPECT_THROW((void) floorplan.createGCellGrid({.line_count = 2, .step = 1}), std::runtime_error);
+  EXPECT_EQ(registry.storage<DesignEntity>().free_list(), live);
+  EXPECT_EQ(floorplan.rows(), (std::vector<DesignRowId>{installed}));
+  EXPECT_EQ(floorplan.trackGridCount(), 0u);
+  EXPECT_EQ(floorplan.gcellGridCount(), 0u);
 }
 
 }  // namespace

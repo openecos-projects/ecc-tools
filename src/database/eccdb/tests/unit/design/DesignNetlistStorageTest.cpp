@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -127,6 +128,356 @@ TEST_F(DesignStorageTest, RollsBackBlockTermWhenALaterBlockPinIsInvalid)
   const auto replacement = netlist.createBlockTerm(DesignBlockTerm{.name = "IN"});
   EXPECT_EQ(netlist.findBlockTerm("IN"), replacement);
   EXPECT_TRUE(netlist.blockPins(replacement).empty());
+}
+
+TEST_F(DesignStorageTest, ValidatesBlockTermMetadataAndKeepsConnectionsManaged)
+{
+  auto& netlist = design.netlistStorage();
+  const auto signal = netlist.createNet({.name = "signal"});
+  const auto power = netlist.createSpecialNet({.name = "VDD"});
+  const auto existing = netlist.createBlockTerm({.name = "A"});
+  EXPECT_THROW((void) netlist.createBlockTerm({}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.createBlockTerm({.name = "A"}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.createBlockTerm({.name = "B", .use = static_cast<DesignSignalUse>(255)}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.createBlockTerm({.name = "B", .flags = 1u << 31}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.createBlockTerm({.name = "B", .net = signal}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.createBlockTerm({.name = "B", .special_net = power}), std::invalid_argument);
+  EXPECT_FALSE(netlist.findBlockTerm("B"));
+  EXPECT_EQ(netlist.blockTermCount(), 1u);
+
+  const auto term = netlist.createBlockTerm({.name = "B", .direction = DesignBlockTermDirection::kFeedThru});
+  EXPECT_THROW(netlist.updateBlockTerm(term, {.name = "A"}), std::invalid_argument);
+  EXPECT_THROW(netlist.updateBlockTerm(term, {.name = "C", .net = signal}), std::invalid_argument);
+  EXPECT_THROW(netlist.updateBlockTerm(term, {.name = "C", .special_net = power}), std::invalid_argument);
+  EXPECT_EQ(netlist.findBlockTerm("A"), existing);
+  EXPECT_EQ(netlist.findBlockTerm("B"), term);
+  EXPECT_FALSE(netlist.findBlockTerm("C"));
+  EXPECT_TRUE(netlist.blockTerms(signal).empty());
+  EXPECT_TRUE(netlist.blockTerms(power).empty());
+  EXPECT_EQ(netlist.blockTerm(term).direction, DesignBlockTermDirection::kFeedThru);
+
+  netlist.connect(term, power);
+  auto edit = netlist.blockTerm(term);
+  edit.name = "C";
+  netlist.updateBlockTerm(term, edit);
+  EXPECT_FALSE(netlist.findBlockTerm("B"));
+  EXPECT_EQ(netlist.findBlockTerm("C"), term);
+  EXPECT_FALSE(netlist.destroyBlockTerm(term));
+  netlist.disconnect(term);
+  netlist.connect(term, signal);
+  netlist.updateBlockTerm(term, netlist.blockTerm(term));
+  EXPECT_FALSE(netlist.destroyBlockTerm(term));
+  netlist.disconnect(term);
+  EXPECT_TRUE(netlist.destroyBlockTerm(term));
+  EXPECT_FALSE(netlist.destroyBlockTerm(term));
+  EXPECT_THROW((void) netlist.blockTerm(term), std::out_of_range);
+  EXPECT_FALSE(netlist.contains(DesignBlockTermId{signal.entity()}));
+}
+
+TEST_F(DesignStorageTest, RejectsEditsToBlockTermsWithStaleOrWrongKindRestoredNets)
+{
+  auto& netlist = design.netlistStorage();
+  const auto signal = netlist.createNet({.name = "signal"});
+  const auto power = netlist.createSpecialNet({.name = "VDD"});
+  const auto stale = netlist.createNet({.name = "retired"});
+  ASSERT_TRUE(netlist.destroyNet(stale));
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  auto& stored = design.designRegistry().registry().get<DesignBlockTerm>(term.entity());
+  for (const auto& damaged : {DesignBlockTerm{.name = "A", .net = stale}, DesignBlockTerm{.name = "A", .net = power},
+                              DesignBlockTerm{.name = "A", .special_net = stale}, DesignBlockTerm{.name = "A", .special_net = signal}}) {
+    stored = damaged;
+    auto edit = stored;
+    edit.name = "B";
+    EXPECT_THROW(netlist.updateBlockTerm(term, edit), std::invalid_argument);
+    EXPECT_EQ(stored.name, "A");
+    EXPECT_EQ(netlist.findBlockTerm("A"), term);
+    EXPECT_FALSE(netlist.findBlockTerm("B"));
+  }
+}
+
+TEST_F(DesignStorageTest, RejectsUnflaggedBlockPinPlacementAndInvalidEnumsBeforeUpdatingGeometry)
+{
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  const auto pin = netlist.createBlockPin(term, {.flags = DesignBlockPinFlag::kHasPlacement,
+                                                .placement_status = DesignPlacementStatus::kFixed,
+                                                .origin = {1, 2},
+                                                .orientation = DesignOrientation::kE});
+  const auto epoch = design.designRegistry().geometryEpoch();
+  const DesignBlockPin invalid[] = {{.flags = 1u << 31},
+                                    {.flags = DesignBlockPinFlag::kHasPlacement, .placement_status = static_cast<DesignPlacementStatus>(255)},
+                                    {.flags = DesignBlockPinFlag::kHasPlacement, .orientation = static_cast<DesignOrientation>(255)},
+                                    {.placement_status = DesignPlacementStatus::kFixed},
+                                    {.origin = {0, 1}},
+                                    {.orientation = DesignOrientation::kE}};
+  for (const auto& edit : invalid) {
+    EXPECT_THROW(netlist.updateBlockPin(pin, edit), std::invalid_argument);
+    EXPECT_EQ(netlist.blockPin(pin).placement_status, DesignPlacementStatus::kFixed);
+    EXPECT_EQ(netlist.blockPin(pin).origin, (Point{1, 2}));
+    EXPECT_EQ(netlist.blockPin(pin).orientation, DesignOrientation::kE);
+    EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
+  }
+}
+
+TEST_F(DesignStorageTest, ValidatesBlockPinLayerShapeMeasuresAndPolygonCardinality)
+{
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  const auto retired = tech.registry().create();
+  tech.registry().destroy(retired);
+  constexpr Rect unit{0, 0, 1, 1};
+  using namespace DesignPinShapeFlag;
+  const DesignPinRectangle invalid[] = {
+      {.layer = TechLayerId{retired}, .rectangle = unit},
+      {.layer = TechLayerId{tech_via.entity()}, .rectangle = unit},
+      {.layer = layer, .rectangle = {0, 0, 0, 1}},
+      {.layer = layer, .rectangle = unit, .mask = 1},
+      {.layer = layer, .rectangle = unit, .flags = kHasMask},
+      {.layer = layer, .rectangle = unit, .spacing = 1},
+      {.layer = layer, .rectangle = unit, .flags = kHasSpacing},
+      {.layer = layer, .rectangle = unit, .flags = kHasSpacing, .spacing = -1},
+      {.layer = layer, .rectangle = unit, .design_rule_width = 1},
+      {.layer = layer, .rectangle = unit, .flags = kHasDesignRuleWidth},
+      {.layer = layer, .rectangle = unit, .flags = kHasDesignRuleWidth, .design_rule_width = -1},
+      {.layer = layer, .rectangle = unit, .flags = kHasSpacing | kHasDesignRuleWidth, .spacing = 1, .design_rule_width = 1}};
+  for (const auto& rectangle : invalid) {
+    EXPECT_THROW((void) netlist.createBlockPin(term, {.rectangles = {rectangle}}), std::invalid_argument);
+  }
+  DesignPinPolygon triangle{.layer = layer, .points = {{0, 0}, {1, 0}}, .flags = kHasDesignRuleWidth, .design_rule_width = 1};
+  EXPECT_THROW((void) netlist.createBlockPin(term, {.polygons = {triangle}}), std::invalid_argument);
+  EXPECT_TRUE(netlist.blockPins(term).empty());
+  EXPECT_EQ(netlist.blockPinCount(), 0u);
+  triangle.points.push_back({0, 1});
+  const DesignPinRectangle rectangle{.layer = layer, .rectangle = unit, .flags = kHasMask | kHasSpacing, .mask = 1, .spacing = 1};
+  const auto pin = netlist.createBlockPin(term, {.rectangles = {rectangle}, .polygons = {triangle}});
+  EXPECT_EQ(netlist.blockPin(pin).rectangles, std::vector<DesignPinRectangle>{rectangle});
+  EXPECT_EQ(netlist.blockPin(pin).polygons, std::vector<DesignPinPolygon>{triangle});
+}
+
+TEST_F(DesignStorageTest, ValidatesEachBlockPinViaMaskAndRequiresAReference)
+{
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  const std::vector<DesignPinVia> vias{{.tech_via = tech_via},
+                                       {.tech_via = tech_via, .flags = DesignPinViaFlag::kHasMask, .top_mask = 1},
+                                       {.tech_via = tech_via, .flags = DesignPinViaFlag::kHasMask, .cut_mask = 2},
+                                       {.tech_via = tech_via, .flags = DesignPinViaFlag::kHasMask, .bottom_mask = 3}};
+  const auto pin = netlist.createBlockPin(term, {.vias = vias});
+  const DesignPinVia invalid[] = {{.tech_via = tech_via, .flags = 1u << 31},
+                                  {.tech_via = tech_via, .flags = DesignPinViaFlag::kHasMask},
+                                  {.tech_via = tech_via, .bottom_mask = 1},
+                                  {}};
+  for (const auto& via : invalid) {
+    EXPECT_THROW(netlist.updateBlockPin(pin, {.vias = {via}}), std::invalid_argument);
+    EXPECT_EQ(netlist.blockPin(pin).vias, vias);
+  }
+}
+
+TEST_F(DesignStorageTest, ReplacesExplicitAndImplicitBlockPinsAsOneOrderedRelation)
+{
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  const auto other = netlist.createBlockTerm({.name = "B"});
+  const auto implicit = netlist.createBlockPin(term, {});
+  const DesignBlockPin port{.flags = DesignBlockPinFlag::kExplicit};
+  EXPECT_THROW((void) netlist.createBlockPin(term, {}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.createBlockPin(term, port), std::invalid_argument);
+  EXPECT_THROW((void) netlist.replaceBlockPins(other, std::array{implicit}, {port}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.replaceBlockPins(term, std::array{implicit, implicit}, {}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.replaceBlockPins(term, {}, {{}}), std::invalid_argument);
+  EXPECT_THROW((void) netlist.replaceBlockPins(term, {}, {port}), std::invalid_argument);
+  EXPECT_EQ(netlist.blockTerm(term).pins, std::vector<DesignBlockPinId>{implicit});
+  EXPECT_TRUE(netlist.blockPins(other).empty());
+  const auto explicit_ids = netlist.replaceBlockPins(term, std::array{implicit}, {port, port, port});
+  ASSERT_EQ(explicit_ids.size(), 3u);
+  EXPECT_FALSE(netlist.contains(implicit));
+  EXPECT_FALSE(netlist.destroyBlockPin(implicit));
+  EXPECT_THROW((void) netlist.blockPin(implicit), std::out_of_range);
+  EXPECT_FALSE(netlist.contains(DesignBlockPinId{}));
+  EXPECT_FALSE(netlist.contains(DesignBlockPinId{term.entity()}));
+  EXPECT_THROW(netlist.updateBlockPin(explicit_ids[1], {}), std::invalid_argument);
+  EXPECT_EQ(netlist.blockPin(explicit_ids[1]).flags, DesignBlockPinFlag::kExplicit);
+
+  const auto replaced = netlist.replaceBlockPins(term, std::array{explicit_ids[2], explicit_ids[0]}, {port});
+  ASSERT_EQ(replaced.size(), 1u);
+  EXPECT_EQ(netlist.blockTerm(term).pins, (std::vector{replaced.front(), explicit_ids[1]}));
+  const auto appended = netlist.replaceBlockPins(term, {}, {port});
+  ASSERT_EQ(appended.size(), 1u);
+  EXPECT_EQ(netlist.blockTerm(term).pins, (std::vector{replaced.front(), explicit_ids[1], appended.front()}));
+  const auto remaining = netlist.blockTerm(term).pins;
+  const auto single = netlist.replaceBlockPins(term, remaining, {{}});
+  ASSERT_EQ(single.size(), 1u);
+  EXPECT_EQ(netlist.blockPin(single.front()).flags, 0u);
+  EXPECT_TRUE(netlist.replaceBlockPins(term, single, {}).empty());
+  EXPECT_TRUE(netlist.blockPins(term).empty());
+  EXPECT_EQ(netlist.blockPinCount(), 0u);
+  EXPECT_NO_THROW(netlist.validateRestoredBlockPins());
+}
+
+TEST_F(DesignStorageTest, RejectsOrphanDuplicateStaleAndMismatchedRestoredBlockPins)
+{
+  auto& netlist = design.netlistStorage();
+  auto& registry = design.designRegistry().registry();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  const auto other = netlist.createBlockTerm({.name = "B"});
+  const DesignBlockPin port{.flags = DesignBlockPinFlag::kExplicit};
+  const auto first = netlist.createBlockPin(term, port);
+  const auto second = netlist.createBlockPin(term, port);
+  auto& pins = registry.get<DesignBlockTerm>(term.entity()).pins;
+  auto& owner = registry.get<DesignBlockPin>(second.entity()).term;
+  EXPECT_NO_THROW(netlist.validateRestoredBlockPins());
+  pins.pop_back();
+  EXPECT_THROW(netlist.validateRestoredBlockPins(), std::runtime_error);
+  EXPECT_THROW((void) netlist.destroyBlockPin(second), std::logic_error);
+  pins.push_back(first);
+  EXPECT_THROW(netlist.validateRestoredBlockPins(), std::runtime_error);
+  pins.back() = second;
+  owner = other;
+  EXPECT_THROW(netlist.validateRestoredBlockPins(), std::runtime_error);
+  EXPECT_THROW((void) netlist.createBlockPin(term, port), std::logic_error);
+  EXPECT_THROW((void) netlist.destroyBlockTerm(term), std::logic_error);
+  EXPECT_TRUE(netlist.contains(first));
+  owner = term;
+  ASSERT_TRUE(netlist.destroyBlockPin(second));
+  pins.push_back(second);
+  EXPECT_THROW(netlist.validateRestoredBlockPins(), std::runtime_error);
+  EXPECT_THROW((void) netlist.createBlockPin(term, port), std::logic_error);
+  EXPECT_THROW((void) netlist.destroyBlockTerm(term), std::logic_error);
+  EXPECT_TRUE(netlist.contains(first));
+  pins.pop_back();
+  EXPECT_NO_THROW(netlist.validateRestoredBlockPins());
+  EXPECT_TRUE(netlist.destroyBlockTerm(term));
+}
+
+TEST_F(DesignStorageTest, RejectsMixedAndMultipleImplicitPortsDuringRestore)
+{
+  auto& netlist = design.netlistStorage();
+  auto& registry = design.designRegistry().registry();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  const DesignBlockPin port{.flags = DesignBlockPinFlag::kExplicit};
+  const auto first = netlist.createBlockPin(term, port);
+  const auto second = netlist.createBlockPin(term, port);
+  registry.get<DesignBlockPin>(first.entity()).flags = 0;
+  EXPECT_THROW(netlist.validateRestoredBlockPins(), std::runtime_error);
+  registry.get<DesignBlockPin>(second.entity()).flags = 0;
+  EXPECT_THROW(netlist.validateRestoredBlockPins(), std::runtime_error);
+  ASSERT_TRUE(netlist.destroyBlockPin(second));
+  EXPECT_NO_THROW(netlist.validateRestoredBlockPins());
+}
+
+void rejectBlockChange()
+{
+  throw std::runtime_error("injected block observer failure");
+}
+
+TEST_F(DesignStorageTest, DiscardsStagedBlockPinEntitiesIfConstructionFails)
+{
+  auto& registry = design.designRegistry().registry();
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  const DesignBlockPin port{.flags = DesignBlockPinFlag::kExplicit};
+  const auto original = netlist.createBlockPin(term, port);
+  const auto epoch = design.designRegistry().geometryEpoch();
+  const auto live = registry.storage<DesignEntity>().free_list();
+  {
+    entt::scoped_connection failure{registry.on_construct<DesignBlockPin>().connect<&rejectBlockChange>()};
+    EXPECT_THROW((void) netlist.createBlockPin(term, port), std::runtime_error);
+    EXPECT_THROW((void) netlist.replaceBlockPins(term, std::array{original}, {port, port}), std::runtime_error);
+  }
+  EXPECT_EQ(registry.storage<DesignEntity>().free_list(), live);
+  EXPECT_EQ(netlist.blockTerm(term).pins, std::vector<DesignBlockPinId>{original});
+  EXPECT_EQ(netlist.blockPinCount(), 1u);
+  EXPECT_EQ(design.designRegistry().geometryEpoch(), epoch);
+  EXPECT_NO_THROW(netlist.validateRestoredBlockPins());
+  EXPECT_EQ(netlist.replaceBlockPins(term, std::array{original}, {port, port}).size(), 2u);
+}
+
+void claimPendingBlockTermName(DesignNetlistStorage& netlist)
+{
+  (void) netlist.createBlockTerm({.name = "pending", .direction = DesignBlockTermDirection::kOutput});
+}
+
+TEST_F(DesignStorageTest, RollsBackOnlyThePendingBlockTermWhenObserversIndexItsName)
+{
+  auto& registry = design.designRegistry().registry();
+  auto& netlist = design.netlistStorage();
+  {
+    entt::scoped_connection rebuild{registry.on_construct<DesignBlockTerm>().connect<&DesignNetlistStorage::rebuildNameIndexes>(netlist)};
+    EXPECT_THROW((void) netlist.createBlockTerm({.name = "pending"}, {{}}), std::logic_error);
+  }
+  EXPECT_FALSE(netlist.findBlockTerm("pending"));
+  EXPECT_EQ(netlist.blockTermCount(), 0u);
+  EXPECT_EQ(netlist.blockPinCount(), 0u);
+  {
+    entt::scoped_connection claim{registry.on_construct<DesignBlockPin>().connect<&claimPendingBlockTermName>(netlist)};
+    EXPECT_THROW((void) netlist.createBlockTerm({.name = "pending"}, {{}}), std::logic_error);
+  }
+  const auto survivor = netlist.findBlockTerm("pending");
+  ASSERT_TRUE(netlist.contains(survivor));
+  EXPECT_EQ(netlist.blockTerm(survivor).direction, DesignBlockTermDirection::kOutput);
+  EXPECT_EQ(netlist.blockTermCount(), 1u);
+  EXPECT_EQ(netlist.blockPinCount(), 0u);
+  EXPECT_NO_THROW(netlist.validateRestoredBlockPins());
+}
+
+void abortOwnerDuringPinConstruction(bool& destroy_owner, DesignRegistry::registry_type& registry, DesignEntity entity)
+{
+  const auto owner = registry.get<DesignBlockPin>(entity).term.entity();
+  if (destroy_owner) {
+    registry.destroy(owner);
+  } else {
+    registry.remove<DesignBlockTerm>(owner);
+  }
+  rejectBlockChange();
+}
+
+TEST_F(DesignStorageTest, CleansUpFailedPinConstructionWhenItsOwnerHasAlreadyBeenRemoved)
+{
+  auto& registry = design.designRegistry().registry();
+  auto& netlist = design.netlistStorage();
+  const auto live = registry.storage<DesignEntity>().free_list();
+  for (bool destroy_owner : {false, true}) {
+    entt::scoped_connection abort{registry.on_construct<DesignBlockPin>().connect<&abortOwnerDuringPinConstruction>(destroy_owner)};
+    EXPECT_THROW((void) netlist.createBlockTerm({.name = "pending"}, {{}}), std::runtime_error);
+    EXPECT_EQ(registry.storage<DesignEntity>().free_list(), live);
+    EXPECT_FALSE(netlist.findBlockTerm("pending"));
+    EXPECT_EQ(netlist.blockTermCount(), 0u);
+    EXPECT_EQ(netlist.blockPinCount(), 0u);
+  }
+}
+
+struct BlockTermRenameRollback
+{
+  DesignNetlistStorage& netlist;
+  DesignBlockTerm original;
+  bool reuse_name;
+
+  void restore(DesignRegistry::registry_type& registry, DesignEntity entity)
+  {
+    registry.get<DesignBlockTerm>(entity) = original;
+    netlist.rebuildNameIndexes();
+    if (reuse_name) {
+      claimPendingBlockTermName(netlist);
+    }
+    rejectBlockChange();
+  }
+};
+
+TEST_F(DesignStorageTest, PreservesRebuiltNameIndexAfterAnObserverRollsBackABlockTermRename)
+{
+  auto& registry = design.designRegistry().registry();
+  auto& netlist = design.netlistStorage();
+  const auto term = netlist.createBlockTerm({.name = "A"});
+  for (const bool reuse_name : {false, true}) {
+    BlockTermRenameRollback rollback{netlist, netlist.blockTerm(term), reuse_name};
+    entt::scoped_connection abort{registry.on_update<DesignBlockTerm>().connect<&BlockTermRenameRollback::restore>(rollback)};
+    EXPECT_THROW(netlist.updateBlockTerm(term, {.name = "pending"}), std::runtime_error);
+    EXPECT_EQ(netlist.findBlockTerm("A"), term);
+    EXPECT_EQ(netlist.blockTerm(term).name, "A");
+    const auto pending = netlist.findBlockTerm("pending");
+    EXPECT_EQ(netlist.contains(pending), reuse_name);
+    EXPECT_NE(pending, term);
+  }
 }
 
 TEST_F(DesignStorageTest, MaterializesInstancePinsAndConnectsBothPinKinds)
@@ -754,6 +1105,362 @@ TEST_F(DesignStorageTest, StoresAndValidatesOptionalNetOptions)
 
   EXPECT_TRUE(netlist.destroyNet(regular));
   EXPECT_TRUE(netlist.destroyNet(special));
+}
+
+void rejectNetChange()
+{
+  throw std::runtime_error("injected net observer failure");
+}
+
+void renameExistingSpecialNet(DesignNetlistStorage& netlist)
+{
+  netlist.updateNet(netlist.findSpecialNet("existing"), {.name = "pending"});
+}
+
+TEST_F(DesignStorageTest, FailedNetConstructionReleasesOnlyItsOwnNameAndEntity)
+{
+  auto& netlist = design.netlistStorage();
+  auto& registry = design.designRegistry().registry();
+  const auto existing = netlist.createSpecialNet({.name = "existing"});
+  const auto live = registry.storage<DesignEntity>().free_list();
+  {
+    entt::scoped_connection failure{registry.on_construct<DesignNet>().connect<&rejectNetChange>()};
+    EXPECT_THROW((void) netlist.createNet({.name = "pending"}), std::runtime_error);
+  }
+  EXPECT_FALSE(netlist.findRegularNet("pending"));
+  {
+    entt::scoped_connection rebuild{registry.on_construct<DesignNet>().connect<&DesignNetlistStorage::rebuildNameIndexes>(netlist)};
+    EXPECT_THROW((void) netlist.createNet({.name = "pending"}), std::logic_error);
+  }
+  EXPECT_FALSE(netlist.findRegularNet("pending"));
+  {
+    entt::scoped_connection claim{registry.on_construct<DesignSpecialNet>().connect<&renameExistingSpecialNet>(netlist)};
+    EXPECT_THROW((void) netlist.createSpecialNet({.name = "pending"}), std::logic_error);
+  }
+  EXPECT_EQ(registry.storage<DesignEntity>().free_list(), live);
+  EXPECT_EQ(netlist.netCount(), 1u);
+  EXPECT_EQ(netlist.findSpecialNet("pending"), existing);
+  EXPECT_FALSE(netlist.findSpecialNet("existing"));
+  const auto retry = netlist.createNet({.name = "pending"});
+  EXPECT_EQ(netlist.findRegularNet("pending"), retry);
+  EXPECT_NE(retry, existing);
+}
+
+struct NetRenameRollback
+{
+  DesignNetlistStorage& netlist;
+  DesignNet original;
+  bool rebuild;
+  bool reuse_name;
+
+  void restore(DesignRegistry::registry_type& registry, DesignEntity entity)
+  {
+    registry.get<DesignNet>(entity) = original;
+    if (rebuild) netlist.rebuildNameIndexes();
+    if (reuse_name) (void) netlist.createNet({.name = "pending"});
+    rejectNetChange();
+  }
+};
+
+TEST_F(DesignStorageTest, NetRenameCleanupPreservesTheNameClaimedDuringObserverRollback)
+{
+  auto& netlist = design.netlistStorage();
+  auto& registry = design.designRegistry().registry();
+  const auto net = netlist.createNet({.name = "original"});
+  for (const auto [rebuild, reuse] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+    NetRenameRollback rollback{netlist, netlist.net(net), rebuild, reuse};
+    entt::scoped_connection failure{registry.on_update<DesignNet>().connect<&NetRenameRollback::restore>(rollback)};
+    EXPECT_THROW(netlist.updateNet(net, {.name = "pending"}), std::runtime_error);
+    EXPECT_EQ(netlist.findRegularNet("original"), net);
+    EXPECT_EQ(netlist.net(net).name, "original");
+    const auto pending = netlist.findRegularNet("pending");
+    EXPECT_EQ(netlist.contains(pending), reuse);
+    EXPECT_NE(pending, net);
+  }
+}
+
+TEST_F(DesignStorageTest, RejectedDuplicateRestoredNamesPreserveAllPublishedIndexes)
+{
+  auto& registry = design.designRegistry().registry();
+  auto& netlist = design.netlistStorage();
+  const auto first_instance = netlist.createInstance(createInstance("first"));
+  const auto second_instance = netlist.createInstance(createInstance("second"));
+  const auto first_port = netlist.createBlockTerm({.name = "first"});
+  const auto second_port = netlist.createBlockTerm({.name = "second"});
+  const auto first_net = netlist.createNet({.name = "first"});
+  const auto second_net = netlist.createNet({.name = "second"});
+  const auto special = netlist.createSpecialNet({.name = "first"});
+  const auto reject_duplicate = [&](std::string& name) {
+    name = "first";
+    EXPECT_THROW(netlist.rebuildNameIndexes(), std::logic_error);
+    EXPECT_EQ(netlist.findInstance("first"), first_instance);
+    EXPECT_EQ(netlist.findInstance("second"), second_instance);
+    EXPECT_EQ(netlist.findBlockTerm("first"), first_port);
+    EXPECT_EQ(netlist.findBlockTerm("second"), second_port);
+    EXPECT_EQ(netlist.findRegularNet("first"), first_net);
+    EXPECT_EQ(netlist.findRegularNet("second"), second_net);
+    EXPECT_EQ(netlist.findSpecialNet("first"), special);
+    name = "second";
+  };
+  reject_duplicate(registry.get<DesignInstance>(second_instance.entity()).name);
+  reject_duplicate(registry.get<DesignBlockTerm>(second_port.entity()).name);
+  reject_duplicate(registry.get<DesignNet>(second_net.entity()).name);
+  registry.get<DesignNet>(second_net.entity()).name = "restored";
+  EXPECT_NO_THROW(netlist.rebuildNameIndexes());
+  EXPECT_EQ(netlist.findRegularNet("restored"), second_net);
+  EXPECT_FALSE(netlist.findRegularNet("second"));
+}
+
+TEST_F(DesignStorageTest, OnlyAnUnreferencedNetCanBeRetiredAndReused)
+{
+  auto& netlist = design.netlistStorage();
+  auto& routing = design.routingStorage();
+  const auto net = netlist.createSpecialNet({.name = "VDD"});
+  netlist.addSpecialNetWildcard(net, "A");
+  EXPECT_FALSE(netlist.destroyNet(net));
+  netlist.clearSpecialNetWildcards(net);
+  const auto wire = routing.createWire({.net = net});
+  EXPECT_FALSE(netlist.contains(DesignNetId{wire.entity()}));
+  EXPECT_FALSE(netlist.destroyNet(net));
+  ASSERT_TRUE(routing.destroyWire(wire));
+  ASSERT_TRUE(netlist.destroyNet(net));
+  const auto replacement = netlist.createSpecialNet({.name = "VDD"});
+  EXPECT_NE(net, replacement);
+  EXPECT_FALSE(netlist.destroyNet(net));
+  netlist.updateNet(replacement, {.name = "POWER", .flags = DesignNetFlag::kUnmodeledRouting});
+  EXPECT_EQ(netlist.findSpecialNet("POWER"), replacement);
+  EXPECT_EQ(netlist.findUnmodeledRouting(), replacement);
+  EXPECT_FALSE(netlist.destroyNet(replacement));
+}
+
+TEST_F(DesignStorageTest, ReplacingConnectionsMovesOnlyTheSelectedNetKindAndAcceptsBorrowedInputs)
+{
+  auto& netlist = design.netlistStorage();
+  const auto regular = netlist.createNet({.name = "signal"});
+  const auto source = netlist.createSpecialNet({.name = "source"});
+  const auto target = netlist.createSpecialNet({.name = "target"});
+  const auto instance = netlist.createInstance(createInstance("buffer"));
+  const auto input = netlist.findInstanceTerm(instance, input_term);
+  const auto output = netlist.findInstanceTerm(instance, output_term);
+  const auto first = netlist.createBlockTerm({.name = "first"});
+  const auto second = netlist.createBlockTerm({.name = "second"});
+  const auto third = netlist.createBlockTerm({.name = "third"});
+  netlist.connect(input, regular);
+  netlist.connect(first, regular);
+  netlist.connect(input, source);
+  netlist.connect(first, source);
+  netlist.connect(second, source);
+  netlist.connect(output, target);
+  netlist.connect(third, target);
+  netlist.connect(output, target);
+  netlist.connect(third, target);
+  EXPECT_EQ(netlist.instanceTerms(target).size(), 1u);
+  EXPECT_EQ(netlist.blockTerms(target).size(), 1u);
+  EXPECT_THROW(netlist.disconnect(output, source), std::logic_error);
+  EXPECT_THROW(netlist.disconnect(third, source), std::logic_error);
+
+  netlist.replaceConnections(target, netlist.instanceTerms(source), netlist.blockTerms(source).first(1));
+  EXPECT_TRUE(netlist.instanceTerms(source).empty());
+  ASSERT_EQ(netlist.blockTerms(source).size(), 1u);
+  EXPECT_EQ(netlist.blockTerms(source).front(), second);
+  EXPECT_EQ(netlist.instanceTerm(input).special_net, target);
+  EXPECT_EQ(netlist.blockTerm(first).special_net, target);
+  EXPECT_FALSE(netlist.instanceTerm(output).special_net);
+  EXPECT_FALSE(netlist.blockTerm(third).special_net);
+  EXPECT_EQ(netlist.instanceTerm(input).net, regular);
+  EXPECT_EQ(netlist.blockTerm(first).net, regular);
+
+  netlist.replaceConnections(target, netlist.instanceTerms(target), netlist.blockTerms(source));
+  EXPECT_TRUE(netlist.blockTerms(source).empty());
+  EXPECT_EQ(netlist.blockTerm(second).special_net, target);
+  EXPECT_FALSE(netlist.blockTerm(first).special_net);
+  const auto before = design.designRegistry().geometryEpoch();
+  netlist.replaceConnections(target, netlist.instanceTerms(target), {});
+  EXPECT_GT(design.designRegistry().geometryEpoch(), before);
+  EXPECT_FALSE(netlist.blockTerm(second).special_net);
+  netlist.connect(second, target);
+  netlist.disconnectAll(target);
+  EXPECT_FALSE(netlist.blockTerm(second).special_net);
+  EXPECT_FALSE(netlist.instanceTerm(input).special_net);
+  netlist.replaceConnections(regular, {}, {});
+  EXPECT_FALSE(netlist.instanceTerm(input).net);
+  EXPECT_FALSE(netlist.blockTerm(first).net);
+  EXPECT_TRUE(netlist.destroyNet(regular));
+}
+
+TEST_F(DesignStorageTest, MissingRestoredReverseLinksAreRejectedBeforeClearingForwardLinks)
+{
+  auto& netlist = design.netlistStorage();
+  auto& registry = design.designRegistry().registry();
+  const auto net = netlist.createNet({.name = "signal"});
+  const auto instance = netlist.createInstance(createInstance("buffer"));
+  const auto input = netlist.findInstanceTerm(instance, input_term);
+  const auto port = netlist.createBlockTerm({.name = "IN"});
+  netlist.connect(input, net);
+  netlist.connect(port, net);
+  registry.remove<DesignNetInstanceTerms>(net.entity());
+  registry.remove<DesignNetBlockTerms>(net.entity());
+  EXPECT_THROW(netlist.disconnect(input, net), std::logic_error);
+  EXPECT_THROW(netlist.disconnect(port, net), std::logic_error);
+  EXPECT_EQ(netlist.instanceTerm(input).net, net);
+  EXPECT_EQ(netlist.blockTerm(port).net, net);
+  netlist.replaceConnections(net, std::array{input}, std::array{port});
+  ASSERT_EQ(netlist.instanceTerms(net).size(), 1u);
+  ASSERT_EQ(netlist.blockTerms(net).size(), 1u);
+  EXPECT_EQ(netlist.instanceTerms(net).front(), input);
+  EXPECT_EQ(netlist.blockTerms(net).front(), port);
+}
+
+TEST_F(DesignStorageTest, NetIdentityWeightAndMustJoinAreValidatedBeforePublishing)
+{
+  auto& netlist = design.netlistStorage();
+  const auto reject = [&](DesignNet value) {
+    EXPECT_THROW((void) netlist.createNet(value), std::invalid_argument);
+    EXPECT_EQ(netlist.netCount(), 0u);
+  };
+  reject({});
+  reject({.name = "signal", .use = static_cast<DesignSignalUse>(255)});
+  reject({.name = "signal", .flags = 1u << 31});
+  reject({.name = "signal", .flags = DesignNetFlag::kHasWeight, .weight = -1});
+  reject({.name = "signal", .weight = 1});
+  const auto net = netlist.createNet({.name = "signal", .flags = DesignNetFlag::kHasWeight, .weight = 1});
+  const auto term = netlist.createBlockTerm({.name = "OUT"});
+  netlist.connect(term, net);
+  EXPECT_FALSE(netlist.destroyNet(net));
+  const DesignNet must_join{.name = "joined", .flags = DesignNetFlag::kMustJoin};
+  EXPECT_THROW(netlist.updateNet(net, must_join), std::invalid_argument);
+  EXPECT_EQ(netlist.findRegularNet("signal"), net);
+  EXPECT_EQ(netlist.net(net).weight, 1);
+  EXPECT_FALSE(netlist.findRegularNet("joined"));
+  netlist.disconnect(term, net);
+  netlist.updateNet(net, must_join);
+  EXPECT_EQ(netlist.findRegularNet("joined"), net);
+  EXPECT_FALSE(netlist.findRegularNet("signal"));
+  EXPECT_TRUE(netlist.destroyNet(net));
+  EXPECT_FALSE(netlist.destroyNet(net));
+  EXPECT_THROW((void) netlist.net(net), std::out_of_range);
+}
+
+TEST_F(DesignStorageTest, NetNdrReferencesRequireOneLiveRuleAndInvalidateGeometryWhenChanged)
+{
+  auto& netlist = design.netlistStorage();
+  auto& routing = design.routingStorage();
+  const auto net = netlist.createNet({.name = "normal"});
+  const auto local = routing.createNonDefaultRule({.name = "local"});
+  const auto retired = routing.createNonDefaultRule({.name = "old"});
+  ASSERT_TRUE(routing.destroyNonDefaultRule(retired));
+  const auto stale = tech.registry().create();
+  tech.registry().destroy(stale);
+  const auto before = routing.geometryEpoch();
+  const auto reject = [&](TechNonDefaultRuleId tech_rule, DesignNonDefaultRuleId local_rule) {
+    EXPECT_THROW(netlist.updateNet(net, {.name = "wide", .flags = DesignNetFlag::kHasNonDefaultRule,
+                                        .non_default_rule = tech_rule, .design_non_default_rule = local_rule}),
+                 std::invalid_argument);
+    EXPECT_EQ(netlist.findNet("normal"), net);
+    EXPECT_FALSE(netlist.findNet("wide"));
+    EXPECT_EQ(routing.geometryEpoch(), before);
+  };
+  reject(TechNonDefaultRuleId{stale}, {});
+  reject(TechNonDefaultRuleId{tech_via.entity()}, {});
+  reject({}, retired);
+  reject({}, DesignNonDefaultRuleId{net.entity()});
+  reject(non_default_rule, local);
+  EXPECT_THROW(netlist.updateNet(net, {.name = "wide", .design_non_default_rule = local}), std::invalid_argument);
+
+  const DesignNet wide{.name = "wide", .flags = DesignNetFlag::kHasNonDefaultRule, .non_default_rule = non_default_rule};
+  netlist.updateNet(net, wide);
+  EXPECT_GT(routing.geometryEpoch(), before);
+  const auto wide_epoch = routing.geometryEpoch();
+  netlist.updateNet(net, wide);
+  EXPECT_EQ(routing.geometryEpoch(), wide_epoch);
+  netlist.updateNet(net, {.name = "wide", .flags = DesignNetFlag::kHasNonDefaultRule, .design_non_default_rule = local});
+  EXPECT_GT(routing.geometryEpoch(), wide_epoch);
+  EXPECT_FALSE(netlist.net(net).non_default_rule);
+  EXPECT_EQ(netlist.net(net).design_non_default_rule, local);
+}
+
+TEST_F(DesignStorageTest, NetOptionsAcceptEachPatternAndRequireMatchingPresenceFlags)
+{
+  auto& netlist = design.netlistStorage();
+  const auto net = netlist.createNet({.name = "clock"});
+  for (const auto pattern : {DesignNetPattern::kBalanced, DesignNetPattern::kSteiner, DesignNetPattern::kTrunk,
+                             DesignNetPattern::kWiredLogic}) {
+    SCOPED_TRACE(static_cast<int>(pattern));
+    netlist.setNetOptions(net, {.flags = DesignNetOptionsFlag::kHasPattern, .pattern = pattern});
+    ASSERT_NE(netlist.netOptions(net), nullptr);
+    EXPECT_EQ(netlist.netOptions(net)->pattern, pattern);
+  }
+  const auto reject = [&](DesignNetOptions value) {
+    EXPECT_THROW(netlist.setNetOptions(net, value), std::invalid_argument);
+    ASSERT_NE(netlist.netOptions(net), nullptr);
+    EXPECT_EQ(netlist.netOptions(net)->pattern, DesignNetPattern::kWiredLogic);
+  };
+  reject({});
+  reject({.flags = 1u << 31});
+  reject({.flags = DesignNetOptionsFlag::kHasPattern});
+  reject({.flags = DesignNetOptionsFlag::kHasPattern, .pattern = static_cast<DesignNetPattern>(255)});
+  reject({.flags = DesignNetOptionsFlag::kHasStyle, .pattern = DesignNetPattern::kSteiner});
+  reject({.flags = DesignNetOptionsFlag::kHasOriginal});
+  reject({.flags = DesignNetOptionsFlag::kHasStyle, .original = "CLK"});
+  reject({.spacing_rules = {{.layer = routing_layer, .spacing = 2}}});
+  netlist.setNetOptions(net, {.flags = DesignNetOptionsFlag::kHasOriginal, .original = "CLK"});
+  EXPECT_EQ(netlist.netOptions(net)->pattern, DesignNetPattern::kNone);
+}
+
+TEST_F(DesignStorageTest, NetOptionMeasuresRequireFiniteNonnegativeAndFlaggedValues)
+{
+  auto& netlist = design.netlistStorage();
+  const auto net = netlist.createNet({.name = "signal"});
+  const auto special = netlist.createSpecialNet({.name = "power"});
+  for (const double invalid : {-1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+    SCOPED_TRACE(invalid);
+    EXPECT_THROW(netlist.setNetOptions(net, {.flags = DesignNetOptionsFlag::kHasEstimatedCapacitance,
+                                             .estimated_capacitance = invalid}), std::invalid_argument);
+    EXPECT_THROW(netlist.setNetOptions(net, {.flags = DesignNetOptionsFlag::kHasFrequency, .frequency = invalid}),
+                 std::invalid_argument);
+  }
+  const auto style = DesignNetOptionsFlag::kHasStyle;
+  EXPECT_THROW(netlist.setNetOptions(net, {.flags = style, .estimated_capacitance = 1.0}), std::invalid_argument);
+  EXPECT_THROW(netlist.setNetOptions(net, {.flags = style, .frequency = 1.0}), std::invalid_argument);
+  EXPECT_THROW(netlist.setNetOptions(net, {.flags = style, .xtalk = 1}), std::invalid_argument);
+  EXPECT_THROW(netlist.setNetOptions(net, {.flags = DesignNetOptionsFlag::kHasXTalk, .xtalk = -1}), std::invalid_argument);
+  EXPECT_THROW(netlist.setNetOptions(net, {.flags = style, .style = -1}), std::invalid_argument);
+  EXPECT_THROW(netlist.setNetOptions(net, {.flags = DesignNetOptionsFlag::kHasXTalk, .style = 1}), std::invalid_argument);
+  EXPECT_THROW(netlist.setNetOptions(special, {.flags = style, .voltage = 1}), std::invalid_argument);
+  EXPECT_THROW(netlist.setNetOptions(special, {.flags = DesignNetOptionsFlag::kHasVoltage, .voltage = -1}), std::invalid_argument);
+  EXPECT_EQ(netlist.netOptions(net), nullptr);
+  EXPECT_EQ(netlist.netOptions(special), nullptr);
+  netlist.setNetOptions(net, {.flags = style | DesignNetOptionsFlag::kHasFrequency | DesignNetOptionsFlag::kHasXTalk
+                                      | DesignNetOptionsFlag::kHasEstimatedCapacitance});
+  netlist.setNetOptions(special, {.flags = DesignNetOptionsFlag::kHasVoltage});
+  EXPECT_EQ(netlist.netOptions(net)->estimated_capacitance, 0.0);
+  EXPECT_EQ(netlist.netOptions(special)->voltage, 0);
+}
+
+TEST_F(DesignStorageTest, SpecialNetSpacingOnlyOptionsRequireRoutingLayersAndOrderedRanges)
+{
+  auto& netlist = design.netlistStorage();
+  const auto special = netlist.createSpecialNet({.name = "power"});
+  const auto stale = tech.registry().create();
+  tech.registry().destroy(stale);
+  const auto range = DesignNetSpacingRuleFlag::kHasRange;
+  const DesignNetSpacingRule valid{.layer = routing_layer, .spacing = 0, .flags = range, .range_left = 3, .range_right = 3};
+  netlist.setNetOptions(special, {.spacing_rules = {valid}});
+  const auto reject = [&](DesignNetSpacingRule invalid) {
+    EXPECT_THROW(netlist.setNetOptions(special, {.spacing_rules = {valid, invalid}}), std::invalid_argument);
+    ASSERT_NE(netlist.netOptions(special), nullptr);
+    ASSERT_EQ(netlist.netOptions(special)->spacing_rules.size(), 1u);
+    EXPECT_EQ(netlist.netOptions(special)->spacing_rules.front().range_right, 3);
+  };
+  reject({});
+  reject({.layer = TechRoutingLayerId{stale}});
+  reject({.layer = TechRoutingLayerId{tech_via.entity()}});
+  reject({.layer = routing_layer, .spacing = -1});
+  reject({.layer = routing_layer, .flags = 2});
+  reject({.layer = routing_layer, .flags = range, .range_left = -1});
+  reject({.layer = routing_layer, .flags = range, .range_left = 2, .range_right = 1});
+  reject({.layer = routing_layer, .range_left = 2});
+  reject({.layer = routing_layer, .range_right = 2});
 }
 
 TEST_F(DesignStorageTest, StoresNetAliasesAsOptionalRawProvenance)

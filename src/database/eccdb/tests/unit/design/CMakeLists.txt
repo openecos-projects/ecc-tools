@@ -16,6 +16,7 @@ set(_eccdb_design_test_sources
   DesignFloorplanStorageTest.cpp
   DesignGuideStorageTest.cpp
   DesignNetlistStorageTest.cpp
+  DesignInstanceStorageTest.cpp
   NetlistScaleTest.cpp
   SymbolTableTest.cpp
   DesignPinAccessStorageTest.cpp
@@ -23,6 +24,7 @@ set(_eccdb_design_test_sources
   RouteViaArrayTest.cpp
   CompactWireBufferTest.cpp
   RoutingViaServiceTest.cpp
+  RouteEditServiceTest.cpp
   RoutingRouteServiceTest.cpp
   RoutingServiceTest.cpp
   PhysicalDesignServiceTest.cpp
@@ -45,8 +47,4 @@ target_link_libraries(eccdb_design_test
     eccdb_core
     GTest::gtest_main
 )
-target_compile_definitions(eccdb_design_test PRIVATE
-  ECCDB_TEST_DATA_ROOT="${ECCDB_TEST_DATA_ROOT}"
-)
-
 gtest_discover_tests(eccdb_design_test)

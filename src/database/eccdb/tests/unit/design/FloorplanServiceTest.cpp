@@ -96,6 +96,72 @@ TEST_F(DesignStorageTest, FloorplanServiceStagesTrackAndGCellReplacementBeforeRe
   EXPECT_TRUE(design.floorplanStorage().contains(gcells.front()));
 }
 
+TEST_F(DesignStorageTest, SingleRowAndGridEditsPublishOnlySuccessfulMutations)
+{
+  DatabaseContext context{design};
+  ChangeRecorder changes;
+  context.addObserver(changes);
+  FloorplanService service{context};
+  auto& floorplan = design.floorplanStorage();
+  const auto row = service.createRow({.name = "ROW", .site = site});
+  const auto gcell = service.createGCellGrid({.axis = DesignAxis::kX, .line_count = 2, .step = 10});
+  const auto track = service.createTrackGrid({.axis = DesignAxis::kY, .track_count = 3, .step = 20, .layers = {routing_layer}});
+  const auto revision = context.revision();
+  service.updateRow(row, {.name = "RENAMED", .site = site, .origin = {30, 40}});
+  service.updateGCellGrid(gcell, {.axis = DesignAxis::kX, .start = 1, .line_count = 3, .step = 10});
+  EXPECT_EQ(floorplan.row(row).origin, (Point{30, 40}));
+  EXPECT_EQ(floorplan.gcellGrid(gcell).line_count, 3u);
+  EXPECT_TRUE(includes(changes.domains.back(), DatabaseChangeDomain::kFloorplan));
+  EXPECT_FALSE(includes(changes.domains.back(), DatabaseChangeDomain::kRouting));
+
+  const auto net = design.netlistStorage().createNet({.name = "N"});
+  auto& guides = design.guideStorage();
+  guides.replaceTrackAssignments(net, {{.layer = routing_layer, .box = {0, 20, 100, 20}}});
+  EXPECT_THROW(service.updateTrackGrid(track, {.track_count = 0}), std::invalid_argument);
+  EXPECT_TRUE(guides.hasTrackAssignments(net));
+  service.updateTrackGrid(track, {.axis = DesignAxis::kY, .start = 5, .track_count = 3, .step = 20, .layers = {routing_layer}});
+  EXPECT_EQ(floorplan.trackGrid(track).start, 5);
+  EXPECT_FALSE(guides.hasTrackAssignments(net));
+  EXPECT_TRUE(includes(changes.domains.back(), DatabaseChangeDomain::kRouting));
+  EXPECT_EQ(changes.geometry_replacements.back(), std::vector<GeometryOwner>{designTrackAssignmentOwner(net)});
+  EXPECT_EQ(context.revision(), revision + 3);
+
+  EXPECT_TRUE(service.destroyRow(row));
+  EXPECT_TRUE(service.destroyGCellGrid(gcell));
+  EXPECT_TRUE(service.destroyTrackGrid(track));
+  EXPECT_FALSE(service.destroyRow(row));
+  EXPECT_FALSE(service.destroyGCellGrid(gcell));
+  EXPECT_FALSE(service.destroyTrackGrid(track));
+  EXPECT_EQ(context.revision(), revision + 6);
+  EXPECT_TRUE(floorplan.rows().empty());
+  EXPECT_TRUE(floorplan.gcellGrids().empty());
+  EXPECT_TRUE(floorplan.trackGridsForLayer(routing_layer).empty());
+}
+
+TEST_F(DesignStorageTest, RouteHaloRejectsInvalidDistanceAndClearsIndependentlyOfPlacementHalo)
+{
+  DatabaseContext context{design};
+  ChangeRecorder changes;
+  context.addObserver(changes);
+  FloorplanService service{context};
+  auto& netlist = design.netlistStorage();
+  const auto instance = netlist.createInstance(createInstance("u1"));
+  service.setInstanceHalo(instance, {.left = 8}, false);
+  service.setInstanceRouteHalo(instance, {12, routing_layer, routing_layer});
+  EXPECT_TRUE(includes(changes.domains.back(), DatabaseChangeDomain::kRouting));
+  EXPECT_NE(netlist.instance(instance).flags & DesignInstanceFlag::kHasRouteHalo, 0u);
+  EXPECT_THROW(service.setInstanceRouteHalo(instance, {-1, routing_layer, routing_layer}), std::invalid_argument);
+  EXPECT_EQ(netlist.instance(instance).route_halo.distance, 12);
+  service.clearInstanceRouteHalo(instance);
+  const auto& cleared = netlist.instance(instance);
+  EXPECT_EQ(cleared.flags & DesignInstanceFlag::kHasRouteHalo, 0u);
+  EXPECT_FALSE(cleared.route_halo.min_layer);
+  EXPECT_FALSE(cleared.route_halo.max_layer);
+  EXPECT_EQ(cleared.halo.left, 8);
+  EXPECT_NE(cleared.flags & DesignInstanceFlag::kHasHalo, 0u);
+  EXPECT_EQ(changes.domains.size(), 3u);
+}
+
 TEST_F(DesignStorageTest, FloorplanServicePlacementPreservesBlockPinPayloadAndInvalidatesPinAccess)
 {
   DatabaseContext context{design};

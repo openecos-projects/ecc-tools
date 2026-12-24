@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "DesignTestFixture.h"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "library/LibraryStore.h"
@@ -101,6 +102,134 @@ TEST_F(RoutingServiceTest, CoordinateBatchValidatesBeforePublicationAndNotifiesO
   EXPECT_FALSE(observer.events.back().before);
   EXPECT_EQ(observer.events.back().nets, (std::vector<DesignNetId>{net}));
   EXPECT_EQ(observer.events.back().shapes, (std::vector<DesignRouteShapeId>{a, b}));
+}
+
+TEST_F(RoutingServiceTest, InvalidCoordinateAndProtectedTargetsNeverPublishPartialMoves)
+{
+  RoutingService service{context};
+  const auto routed = service.createWire({.net = net});
+  const auto cover = service.createWire({.net = net, .status = DesignWireStatus::kCover});
+  const DesignRouteShape segment{.layer = m1, .geometry = DesignRouteSegment{{{10, 20}}, {{30, 20}}}};
+  const auto editable = service.createShape(routed, segment);
+  const auto protected_id = service.createShape(cover, segment);
+  const auto patch = service.createShape(routed, {.layer = m1, .geometry = DesignRoutePatch{.rectangle = {5, 10, 25, 30}}});
+  const auto point = service.createShape(routed, {.layer = m1, .geometry = DesignRoutePoint{{{10, 20}}}});
+  RecordingObserver observer;
+  context.addObserver(observer);
+  const auto revision = context.revision();
+  constexpr int64_t too_far = int64_t{UINT32_MAX} + 1;
+  for (const auto delta : {-too_far, too_far}) {
+    EXPECT_THROW((void) service.previewTranslation({editable, delta, 0}), std::overflow_error);
+    EXPECT_THROW((void) service.previewTranslation({editable, 0, delta}), std::overflow_error);
+  }
+  for (const auto id : {protected_id, patch, point}) {
+    EXPECT_THROW(service.translateRoutes(std::array{RouteTranslation{editable, 4, 0}, RouteTranslation{id, 1, 0}}),
+                 std::invalid_argument);
+  }
+  ASSERT_TRUE(design.netlistStorage().createNet({.name = "incomplete", .flags = DesignNetFlag::kUnmodeledRouting}));
+  EXPECT_THROW((void) service.previewTranslation({editable, 1, 0}), std::invalid_argument);
+  EXPECT_EQ(service.shapeBoundingBox(editable), (Rect{5, 15, 35, 25}));
+  EXPECT_TRUE(observer.events.empty());
+  EXPECT_EQ(context.revision(), revision);
+}
+
+TEST_F(RoutingServiceTest, EmptyReplacementAndStaleDeletesDoNotNotifyOrRetireProtectedWires)
+{
+  TechStore other;
+  DatabaseContext mismatched{design, &other};
+  EXPECT_THROW((void) RoutingService{mismatched}, std::invalid_argument);
+  RoutingService service{context};
+  const auto fixed = service.createWire({.net = net, .status = DesignWireStatus::kFixed});
+  RecordingObserver observer;
+  context.addObserver(observer);
+  NetRouteWriteProfile profile;
+  EXPECT_FALSE(service.replaceRouted(net, {}, &profile));
+  EXPECT_FALSE(service.replaceRouted(net, {}));
+  EXPECT_EQ(profile.calls, 1u);
+  EXPECT_EQ(profile.replaced_wires, 0u);
+  EXPECT_TRUE(observer.events.empty());
+  const std::array<RouteShape, 1> shapes{RouteSegment{.layer = m1, .begin = {0, 0}, .end = {30, 0}}};
+  const auto wire = service.replaceRouted(net, shapes, &profile);
+  const auto shape = design.routingStorage().shapeIds(wire).front();
+  EXPECT_FALSE(service.replaceRouted(net, {}, &profile));
+  EXPECT_EQ(profile.calls, 3u);
+  EXPECT_EQ(profile.input_shapes, 1u);
+  EXPECT_EQ(profile.replaced_wires, 1u);
+  EXPECT_EQ(profile.replaced_shapes, 1u);
+  EXPECT_TRUE(service.contains(fixed));
+  observer.events.clear();
+  EXPECT_FALSE(service.destroyShape(shape));
+  EXPECT_FALSE(service.destroyWire(wire));
+  EXPECT_THROW(service.updateShape(shape, {}), std::out_of_range);
+  EXPECT_TRUE(observer.events.empty());
+}
+
+TEST_F(RoutingServiceTest, ClearGuidesAlsoClearsStandaloneAssignmentsAndSkipsEmptyEdits)
+{
+  RoutingService service{context};
+  RecordingObserver observer;
+  context.addObserver(observer);
+  service.clearGuides(net);
+  service.clearTrackAssignments(net);
+  service.appendTrackAssignments(net, {});
+  EXPECT_TRUE(observer.events.empty());
+  service.appendTrackAssignments(net, {{.layer = m1, .box = {0, 10, 20, 10}}});
+  EXPECT_FALSE(service.hasGuides(net));
+  EXPECT_TRUE(service.hasTrackAssignments(net));
+  service.clearGuides(net);
+  EXPECT_FALSE(service.hasTrackAssignments(net));
+  ASSERT_EQ(observer.events.size(), 4u);
+  EXPECT_EQ(observer.events.back().geometry_replacements,
+            (std::vector<GeometryOwner>{designTrackAssignmentOwner(net), designGuideOwner(net)}));
+}
+
+TEST_F(DesignStorageTest, RoutingPinAccessReplacementsAndPortAliasesShareOnePublishedGroup)
+{
+  DatabaseContext context{design};
+  RoutingService service{context};
+  const auto port = library.masterPortStorage().createMasterPort(input_term);
+  auto& nets = design.netlistStorage();
+  const auto instance = nets.createInstance(createInstance("INV"));
+  const auto input = nets.findInstanceTerm(instance, input_term);
+  const auto terminal = nets.createBlockTerm({.name = "IO"}, {{.flags = DesignBlockPinFlag::kExplicit}});
+  const auto pin = nets.blockPins(terminal).front();
+  const DesignPinAccessPoint first{.point = {10, 20}, .layer = routing_layer};
+  const DesignPinAccessPoint second{.point = {30, 20}, .layer = routing_layer};
+  const DesignPinAccessCandidateGroup group{.group_index = 3, .points = {first}};
+  RecordingObserver observer;
+  context.addObserver(observer);
+  service.replacePinAccess({});
+  service.appendBlockPinCandidatePoints(pin, 3, {});
+  service.appendIoPinPortCandidatePoints(terminal, 0, 3, {});
+  EXPECT_FALSE(service.clearInstancePinAccessGroup(instance));
+  EXPECT_FALSE(service.clearPreferredInstancePinAccess(input));
+  EXPECT_TRUE(observer.events.empty());
+  service.replacePinAccess({.master_ports = {{.master_port = port, .groups = {group}}}});
+  service.replacePinAccess({.block_pins = {{.pin = pin, .candidates = {.groups = {group}}}}});
+  service.replacePinAccess({.instances = {{.instance = instance, .group_index = 3}}});
+  ASSERT_EQ(observer.events.size(), 3u);
+  for (const auto& event : observer.events) {
+    EXPECT_FALSE(event.before);
+    EXPECT_EQ(event.domains, DatabaseChangeDomain::kPinAccess);
+  }
+  EXPECT_EQ(service.instancePinAccessGroup(instance), 3u);
+  EXPECT_TRUE(service.hasMasterPortCandidateGroup(port, 3));
+  ASSERT_EQ(service.blockPinCandidateGroups(pin).size(), 1u);
+  service.appendBlockPinCandidatePoints(pin, 3, {second});
+  ASSERT_EQ(service.blockPinCandidateGroup(pin, 3).points.size(), 2u);
+  EXPECT_EQ(service.ioPinPortCandidateGroup(terminal, 0, 3).points.back().point, second.point);
+  EXPECT_TRUE(service.clearIoPinPortCandidateGroup(terminal, 0, 3));
+  EXPECT_FALSE(service.clearIoPinPortCandidateGroup(terminal, 0, 3));
+  EXPECT_FALSE(service.clearBlockPinCandidateGroup(pin, 3));
+  service.setIoPinPortCandidateGroup(terminal, 0, 4, {first});
+  EXPECT_TRUE(service.clearBlockPinCandidateGroup(pin, 4));
+  service.setBlockPinCandidateGroup(pin, 5, {second});
+  EXPECT_TRUE(service.clearBlockPinCandidateGroups(pin));
+  EXPECT_FALSE(service.clearBlockPinCandidateGroups(pin));
+  EXPECT_FALSE(service.clearIoPinPortCandidateGroups(terminal, 0));
+  EXPECT_TRUE(service.clearInstancePinAccessGroup(instance));
+  EXPECT_TRUE(service.clearMasterPortCandidateGroups(port));
+  EXPECT_FALSE(service.clearMasterPortCandidateGroups(port));
 }
 
 TEST_F(RoutingServiceTest, RawShapeEditsKeepMetadataInSyncAndNotifyOnce)
@@ -397,6 +526,76 @@ TEST_F(RoutingServiceTest, MultiNetStageFailureLeavesEveryOldRouteAndNoCommitted
   EXPECT_THROW((void)service.commitRoutedResults(std::vector<RoutedNetResult>{
       {.net = net, .outcome = RoutedResultOutcome::kReplace}}), std::invalid_argument);
   EXPECT_TRUE(service.contains(old_first));
+}
+
+TEST_F(RoutingServiceTest, RoutedResultValidationPrecedesPublishingAndPreservesResultOrder)
+{
+  RoutingService service{context};
+  const auto other = design.netlistStorage().createNet({.name = "other"});
+  const auto special = design.netlistStorage().createSpecialNet({.name = "VDD"});
+  const auto fixed = service.createWire({.net = net, .status = DesignWireStatus::kFixed});
+  const std::array shapes{DesignRouteShape{.layer = m1, .geometry = DesignRouteSegment{{{0, 0}}, {{20, 0}}}}};
+  const std::array<std::optional<DesignRouteShapeAttributes>, 2> attributes{};
+  const RoutedNetResult replace{.net = net, .outcome = RoutedResultOutcome::kReplace, .shapes = shapes};
+  RecordingObserver observer;
+  context.addObserver(observer);
+  const auto reject = [&](RoutedNetResult invalid) {
+    EXPECT_THROW((void) service.commitRoutedResults(std::array{replace, invalid}), std::invalid_argument);
+    EXPECT_TRUE(observer.events.empty());
+    EXPECT_TRUE(service.contains(fixed));
+    EXPECT_EQ(design.routingStorage().wireCount(), 1u);
+  };
+  reject(replace);
+  reject({.net = special, .outcome = RoutedResultOutcome::kClear});
+  reject({.net = other, .outcome = RoutedResultOutcome::kClear, .shapes = shapes});
+  reject({.net = other, .outcome = RoutedResultOutcome::kReplace, .shapes = shapes, .attributes = attributes});
+  reject({.net = other, .outcome = static_cast<RoutedResultOutcome>(255)});
+  auto owned = shapes;
+  owned.front().wire = fixed;
+  reject({.net = other, .outcome = RoutedResultOutcome::kReplace, .shapes = owned});
+  EXPECT_THROW((void) service.snapshot({}), std::out_of_range);
+  EXPECT_THROW((void) service.snapshot(special), std::invalid_argument);
+  const RoutedNetResult preserve{.net = net, .outcome = RoutedResultOutcome::kPreserve};
+  const RoutedNetResult clear{.net = other, .outcome = RoutedResultOutcome::kClear};
+  EXPECT_EQ(service.commitRoutedResults(std::array{preserve, clear}), std::vector<DesignWireId>(2));
+  EXPECT_TRUE(observer.events.empty());
+  const auto result = service.commitRoutedResults(std::array{clear, replace});
+  ASSERT_EQ(result.size(), 2u);
+  EXPECT_FALSE(result.front());
+  EXPECT_TRUE(service.contains(result.back()));
+  ASSERT_EQ(observer.events.size(), 2u);
+  EXPECT_EQ(observer.events.back().nets, std::vector<DesignNetId>{net});
+}
+
+void rejectSecondWire(unsigned& count)
+{
+  if (++count == 2) throw std::runtime_error("failed second staged wire");
+}
+
+TEST_F(RoutingServiceTest, SecondWireConstructionFailureReleasesStagedWireAndKeepsBothOldRoutes)
+{
+  RoutingService service{context};
+  const auto other = design.netlistStorage().createNet({.name = "other"});
+  const auto first = service.createWire({.net = net});
+  const auto second = service.createWire({.net = other});
+  const std::array shapes{DesignRouteShape{.layer = m1, .geometry = DesignRouteSegment{{{0, 0}}, {{20, 0}}}}};
+  const std::array results{RoutedNetResult{.net = net, .outcome = RoutedResultOutcome::kReplace, .shapes = shapes},
+                           RoutedNetResult{.net = other, .outcome = RoutedResultOutcome::kReplace, .shapes = shapes}};
+  unsigned count = 0;
+  auto& registry = design.designRegistry().registry();
+  const auto revision = context.revision();
+  {
+    entt::scoped_connection failure{registry.on_construct<DesignWire>().connect<&rejectSecondWire>(count)};
+    EXPECT_THROW((void) service.commitRoutedResults(results), std::runtime_error);
+  }
+  EXPECT_EQ(count, 2u);
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(design.routingStorage().wireCount(), 2u);
+  EXPECT_EQ(design.routingStorage().wires(net), std::vector<DesignWireId>{first});
+  EXPECT_EQ(design.routingStorage().wires(other), std::vector<DesignWireId>{second});
+  EXPECT_EQ(service.commitRoutedResults(results).size(), 2u);
+  EXPECT_FALSE(service.contains(first));
+  EXPECT_FALSE(service.contains(second));
 }
 
 TEST_F(RoutingServiceTest, StreamStagesBorrowedShapesAndRollsBackOnProducerFailure)

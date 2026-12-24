@@ -14,14 +14,10 @@
 #include "database/Database.h"
 #include "design/DesignStore.h"
 #include "import/verilog/VerilogNetlistImportService.h"
+#include "session/ChipSession.h"
 
 namespace eccdb {
 namespace {
-
-[[nodiscard]] std::filesystem::path testLef()
-{
-  return std::filesystem::path(ECCDB_TEST_DATA_ROOT) / "reference/ispd2019/ispd19_test1/ispd19_test1.input.lef";
-}
 
 class TemporaryFixture
 {
@@ -50,14 +46,6 @@ class TemporaryFixture
 
 [[nodiscard]] Database openLefVerilog(const std::filesystem::path& verilog, std::string_view top_module = {})
 {
-  const auto open = [&](const std::filesystem::path& lef) {
-    return Database::open(Config{.input = LefVerilogInput{.lef_files = {lef},
-                                                          .verilog_file = verilog,
-                                                          .top_module = std::string(top_module)}});
-  };
-  const auto lef = testLef();
-  if (std::filesystem::exists(lef)) return open(lef);
-
   TemporaryFixture synthetic{verilog.filename().string() + ".lef", R"(VERSION 5.8 ;
 UNITS
   DATABASE MICRONS 1000 ;
@@ -83,7 +71,8 @@ MACRO XOR2X1
 END XOR2X1
 END LIBRARY
 )"};
-  return open(synthetic.path());
+  return Database::open(Config{.input = LefVerilogInput{
+                                   .lef_files = {synthetic.path()}, .verilog_file = verilog, .top_module = std::string(top_module)}});
 }
 
 TEST(VerilogImportTest, ImportsInstancesTermsAndConnectivity)
@@ -207,6 +196,103 @@ endmodule
   EXPECT_TRUE(netlist.nets().empty());
   EXPECT_TRUE(netlist.instances().empty());
   EXPECT_TRUE(netlist.blockTerms().empty());
+}
+
+TEST(VerilogImportTest, MapsContiguousMasterBusInDescendingOrderAndPreservesLiteralPins)
+{
+  ChipSession session;
+  auto& library = session.library();
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "PACK"});
+  auto& terms = library.masterTermStorage();
+  for (const auto* name : {"D[2]", "D[3]", "D[-1]", "[0]", "empty[]", "suffix[0]x", "text[x]", "partial[1x]", "single",
+                           "single[0]", "sparse[0]", "sparse[2]", "oversize[1048577]"}) {
+    static_cast<void>(terms.createMasterTerm(master, {.name = name, .direction = LibraryMasterTermDirection::kInput}));
+  }
+  static_cast<void>(terms.createMasterTerm(master, {.name = "PAD", .direction = LibraryMasterTermDirection::kInOut}));
+  static_cast<void>(terms.createMasterTerm(master, {.name = "UNUSED"}));
+  TemporaryFixture verilog{"eccdb-verilog-master-bus.v", R"(module top(input [1:0] data, inout pad);
+    PACK inst(.D(data), .PAD(pad), .single(data[0]), .\single[0] (data[1]),
+              .\D[-1] (data[0]), .\[0] (data[0]), .\empty[] (data[0]), .\suffix[0]x (data[0]),
+              .\text[x] (data[0]), .\partial[1x] (data[0]), .\sparse[0] (data[0]),
+              .\sparse[2] (data[0]), .\oversize[1048577] (data[0]));
+  endmodule)"};
+  VerilogNetlistImportService importer(session.context());
+  const auto imported = importer.import(verilog.path());
+  EXPECT_EQ(imported.instance_terms, 14u);
+  const auto& netlist = session.design().netlistStorage();
+  const auto instance = netlist.findInstance("inst");
+  ASSERT_TRUE(instance);
+  const auto connection = [&](const char* pin) { return netlist.instanceTerm(netlist.findInstanceTerm(instance, pin)).net; };
+  const auto low = netlist.findRegularNet("data[0]");
+  const auto high = netlist.findRegularNet("data[1]");
+  ASSERT_TRUE(low);
+  ASSERT_TRUE(high);
+  EXPECT_EQ(connection("D[3]"), high);
+  EXPECT_EQ(connection("single[0]"), high);
+  for (const auto* pin : {"D[2]", "single", "D[-1]", "[0]", "empty[]", "suffix[0]x", "text[x]", "partial[1x]", "sparse[0]",
+                          "sparse[2]", "oversize[1048577]"}) {
+    EXPECT_EQ(connection(pin), low) << pin;
+  }
+  EXPECT_FALSE(connection("UNUSED"));
+  EXPECT_EQ(connection("PAD"), netlist.findRegularNet("pad"));
+  EXPECT_EQ(netlist.blockTerm(netlist.findBlockTerm("pad")).direction, DesignBlockTermDirection::kInOut);
+}
+
+TEST(VerilogImportTest, RejectsMixedMasterBusDirectionsBeforeCreatingDesignInfo)
+{
+  ChipSession session;
+  auto& library = session.library();
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "MIXED"});
+  auto& terms = library.masterTermStorage();
+  static_cast<void>(terms.createMasterTerm(master, {.name = "D[1]", .direction = LibraryMasterTermDirection::kInput}));
+  static_cast<void>(terms.createMasterTerm(master, {.name = "D[0]", .direction = LibraryMasterTermDirection::kOutput}));
+  TemporaryFixture verilog{"eccdb-verilog-mixed-bus.v", "module top(input [1:0] data); MIXED inst(.D(data)); endmodule"};
+  VerilogNetlistImportService importer(session.context());
+  try {
+    static_cast<void>(importer.import(verilog.path()));
+    FAIL() << "Expected incompatible LEF bus directions to be rejected";
+  } catch (const VerilogNetlistImportError& error) {
+    EXPECT_NE(std::string_view(error.what()).find("inconsistent LEF bus directions: master=MIXED, port=D"), std::string_view::npos);
+  }
+  EXPECT_FALSE(session.design().globalStorage().hasInfo());
+  EXPECT_TRUE(session.design().netlistStorage().nets().empty());
+}
+
+TEST(VerilogImportTest, KeepsConstantDrivenOutputPortsAsSignals)
+{
+  ChipSession session;
+  TemporaryFixture verilog{"eccdb-verilog-constant-ports.v", R"(module top(output high, output low);
+    assign high = 1'b1;
+    assign low = 1'b0;
+  endmodule)"};
+  VerilogNetlistImportService importer(session.context());
+  const auto imported = importer.import(verilog.path());
+  EXPECT_EQ(imported.nets, 2u);
+  EXPECT_EQ(imported.aliases, 2u);
+  const auto& netlist = session.design().netlistStorage();
+  for (const auto& [name, use] : {std::pair{"high", DesignSignalUse::kPower}, std::pair{"low", DesignSignalUse::kGround}}) {
+    const auto& port = netlist.blockTerm(netlist.findBlockTerm(name));
+    EXPECT_EQ(port.use, DesignSignalUse::kSignal);
+    EXPECT_EQ(netlist.net(port.net).use, use);
+  }
+}
+
+TEST(VerilogImportTest, RequiresInputAndLibraryBeforeParsing)
+{
+  ChipSession session;
+  DatabaseContext context{session.design()};
+  VerilogNetlistImportService importer(context);
+  for (const auto& [path, diagnostic] : {std::pair{"", "Verilog input path is empty"},
+                                         std::pair{"top.v", "Verilog import requires a loaded EccDB library"}}) {
+    try {
+      static_cast<void>(importer.import(std::filesystem::path(path)));
+      FAIL() << "Expected a missing input diagnostic";
+    } catch (const VerilogNetlistImportError& error) {
+      EXPECT_EQ(error.line(), 0u);
+      EXPECT_STREQ(error.what(), diagnostic);
+    }
+  }
+  EXPECT_FALSE(session.design().globalStorage().hasInfo());
 }
 
 }  // namespace

@@ -3,6 +3,7 @@
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <latch>
@@ -11,10 +12,13 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "DesignTestFixture.h"
 #include "connectivity/ConnectivityService.h"
 #include "context/DatabaseContext.h"
+#include "design/GeometryOwner.h"
+#include "index/SpatialQuery.h"
 #include "instance/InstanceService.h"
 
 namespace eccdb {
@@ -133,6 +137,61 @@ TEST_F(DesignStorageTest, FailedServiceMutationDoesNotNotifyOrAdvanceContextRevi
   EXPECT_EQ(observer.after_count, notifications_after_create + 1u);
   EXPECT_EQ(design.netlistStorage().findNet("signal_eco"), signal);
   context.removeObserver(observer);
+}
+
+TEST_F(DesignStorageTest, BeforeOnlyObserverKeepsTheGeometryIdentityOfARetiredInstance)
+{
+  struct BeforeOnly final : DatabaseObserver
+  {
+    void beforeChange(const DatabaseChange& change) noexcept override
+    {
+      ASSERT_EQ(change.instances.size(), 1u);
+      EXPECT_TRUE(includes(change.domains, DatabaseChangeDomain::kGeometry));
+      removed = GeometryOwner::from(GeometryOwnerDomain::kDesignInstance, change.instances.front());
+    }
+    GeometryOwner removed;
+  } observer;
+  DatabaseContext context{design};
+  InstanceService instances(context);
+  context.addObserver(observer);
+  const auto original = instances.create(createInstance("original"));
+  EXPECT_FALSE(observer.removed.valid());
+  const auto revision = context.revision();
+  EXPECT_TRUE(instances.destroy(original));
+  context.removeObserver(observer);
+  EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_FALSE(design.netlistStorage().contains(original));
+  EXPECT_TRUE(observer.removed.valid());
+  EXPECT_EQ(observer.removed.value, original.packed());
+  EXPECT_EQ(observer.removed.domain, GeometryOwnerDomain::kDesignInstance);
+  const auto replacement = instances.create(createInstance("original"));
+  EXPECT_NE(observer.removed, GeometryOwner::from(GeometryOwnerDomain::kDesignInstance, replacement));
+}
+
+TEST_F(DesignStorageTest, SpatialCancellationReadsTheCurrentBorrowedFlag)
+{
+  DatabaseContext context{design};
+  const auto instance = InstanceService(context).create(createInstance("visible", {25, 50}));
+  const auto& index = design.instanceIndex();
+  const Rect region{0, 0, 100, 100};
+  volatile int32_t external = 0;
+  const SpatialCancel cancel(&external);
+  EXPECT_FALSE(cancel.requested());
+  std::atomic<bool> stop{false};
+  const SpatialCancel native(&stop);
+  for (const int32_t value : {1, -1, 0}) {
+    external = value;
+    stop.store(cancel.requested());
+    EXPECT_EQ(native.requested(), value != 0);
+    const auto result = index.queryInstancesPrefix(region, 1, &stop);
+    EXPECT_EQ(result.cancelled, value != 0);
+    EXPECT_FALSE(result.truncated);
+    if (value == 0) {
+      EXPECT_EQ(result.handles, std::vector{instance});
+    } else {
+      EXPECT_TRUE(result.handles.empty());
+    }
+  }
 }
 
 TEST_F(DesignStorageTest, ObserverRejectsServiceMutationOnNotifyingContext)

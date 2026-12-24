@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <span>
 #include <optional>
 #include <stdexcept>
@@ -177,6 +178,91 @@ class RoutingRouteServiceTest : public testing::Test
   TechViaMasterId via23;
   DesignNetId net;
 };
+
+TEST_F(RoutingRouteServiceTest, LocalViaReplacementOrdersUniqueConductorLayersAndRetainsDefinitions)
+{
+  DatabaseContext context{design, &technology};
+  RoutingService service{context};
+  const auto local = service.createVia({.name = "LOCAL",
+                                        .rectangles = {{TechLayerId{m2.entity()}, {-4, -4, 4, 4}},
+                                                       {TechLayerId{v1.entity()}, {-1, -1, 1, 1}},
+                                                       {TechLayerId{m2.entity()}, {-2, -2, 2, 2}}},
+                                        .polygons = {{TechLayerId{m1.entity()}, {{-3, -3}, {3, -3}, {3, 3}, {-3, 3}}}}});
+  const auto rule = technology.viaRuleGenerateStorage().createViaRuleGenerate(
+      {.name = "GEN12"}, {.layer = m1},
+      {.layer = v1, .flags = TechViaRuleGenerateCutLayerFlag::kHasRect | TechViaRuleGenerateCutLayerFlag::kHasSpacing,
+       .cut_rect = {-2, -2, 2, 2}, .spacing_x = 6, .spacing_y = 6}, {.layer = m2});
+  const auto generated = service.createVia({.name = "ARRAY", .flags = DesignViaFlag::kGenerated,
+      .generated = {.via_rule = rule, .bottom_layer = m1, .cut_layer = v1, .top_layer = m2,
+                    .cut_size_x = 4, .cut_size_y = 4}});
+  const std::array<RouteShape, 2> vias{RouteVia{.definition = local, .origin = {5, 10}, .orientation = DesignOrientation::kFE},
+                                       RouteVia{.definition = generated, .origin = {15, 10}, .tapered = true}};
+  const auto wire = service.replaceRouted(net, vias);
+  const auto ids = design.routingStorage().shapeIds(wire);
+  ASSERT_EQ(ids.size(), 2u);
+  for (const auto id : ids) {
+    const auto shape = service.shape(id);
+    EXPECT_EQ(shape.layer, m1);
+    EXPECT_EQ(std::get<DesignRouteVia>(shape.geometry).exit_layer, m2);
+  }
+  const auto snapshot = service.snapshot(net);
+  ASSERT_EQ(snapshot.wires.size(), 1u);
+  const auto& shapes = snapshot.wires.front().shapes;
+  ASSERT_EQ(shapes.size(), 2u);
+  EXPECT_EQ(std::get<RouteVia>(shapes.front()).definition, RouteViaDefinition{local});
+  EXPECT_EQ(std::get<RouteVia>(shapes.front()).orientation, DesignOrientation::kFE);
+  EXPECT_EQ(std::get<RouteVia>(shapes.back()).definition, RouteViaDefinition{generated});
+  EXPECT_TRUE(std::get<RouteVia>(shapes.back()).tapered);
+}
+
+TEST_F(RoutingRouteServiceTest, ReplacementRejectsNonRoutingConductorsAndIncompleteViaDefinitions)
+{
+  DatabaseContext context{design, &technology};
+  RoutingService service{context};
+  const auto poly = technology.createMastersliceLayer({.name = "POLY"});
+  const auto make_contact = [&](std::string name, TechConductorLayerRef bottom, TechConductorLayerRef top) {
+    return technology.viaMasterStorage().createFixedViaMaster(
+        {.name = std::move(name)}, {.bottom_layer = bottom, .bottom_geometry = {.rects = {{-2, -2, 2, 2}}},
+                                   .cut_layer = v1, .cut_geometry = {.rects = {{-1, -1, 1, 1}}},
+                                   .top_layer = top, .top_geometry = {.rects = {{-2, -2, 2, 2}}}});
+  };
+  const auto incomplete = service.createVia({.name = "ONE_LAYER", .rectangles = {{TechLayerId{m1.entity()}, {-2, -2, 2, 2}}}});
+  const auto old = service.createWire({.net = net});
+  const auto reject = [&](RouteShape shape) {
+    EXPECT_THROW((void) service.replaceRouted(net, std::array{shape}), std::invalid_argument);
+    EXPECT_EQ(design.routingStorage().wires(net), std::vector<DesignWireId>{old});
+  };
+  reject(RouteVia{.definition = make_contact("BOTTOM_POLY", poly, m2)});
+  reject(RouteVia{.definition = make_contact("TOP_POLY", m1, poly)});
+  reject(RouteVia{.definition = make_contact("SAME_LAYER", m1, m1)});
+  reject(RouteVia{.definition = incomplete});
+  reject(RouteVia{.definition = DesignViaId{}});
+  reject(RouteVia{.definition = TechViaMasterId{}});
+  reject(RouteVia{.definition = via12, .orientation = static_cast<DesignOrientation>(255)});
+  reject(RouteSegment{.layer = m1, .begin = {0, 0}, .end = {10, 0}, .width = 10});
+  reject(RoutePatch{.layer = TechRoutingLayerId{v1.entity()}, .rectangle = {0, 0, 1, 1}});
+}
+
+TEST_F(RoutingRouteServiceTest, LargePatchesUseRepresentableDeltasAndSnapshotInAbsoluteCoordinates)
+{
+  DatabaseContext context{design, &technology};
+  RoutingService service{context};
+  const std::array boxes{Rect{INT32_MIN, -2, 0, 2}, Rect{-2, -1, 2, INT32_MAX}, Rect{-7, -9, 0, 0}};
+  std::vector<RouteShape> patches;
+  for (const auto box : boxes) patches.emplace_back(RoutePatch{.layer = m1, .rectangle = box});
+  const auto wire = service.replaceRouted(net, patches);
+  const auto ids = design.routingStorage().shapeIds(wire);
+  ASSERT_EQ(ids.size(), boxes.size());
+  const auto snapshot = service.snapshot(net);
+  ASSERT_EQ(snapshot.wires.size(), 1u);
+  ASSERT_EQ(snapshot.wires.front().shapes.size(), boxes.size());
+  for (std::size_t index = 0; index < boxes.size(); ++index) {
+    const auto patch = std::get<DesignRoutePatch>(service.shape(ids[index]).geometry);
+    EXPECT_EQ(patch.anchor.position, (index == 2 ? Point{-7, -9} : Point{}));
+    EXPECT_EQ(std::get<RoutePatch>(snapshot.wires.front().shapes[index]).rectangle, boxes[index]);
+  }
+  EXPECT_NO_THROW(design.routingStorage().validateRestoredRoutingState());
+}
 
 TEST_F(RoutingRouteServiceTest, ReadsSegmentViaPatchWithLayerTransitions)
 {
