@@ -169,19 +169,20 @@ void DesignNetlistStorage::updateInstance(DesignInstanceId id, DesignInstance in
 
   bool inserted_name = false;
   try {
-    if (unchanged_name) {
-      _registry.replace<DesignInstance>(id.entity(), std::move(instance));
-    } else {
+    if (!unchanged_name) {
       const auto [unused, inserted] = _instance_names.emplace(new_name, id);
       if (!inserted) {
         throw std::logic_error("design instance name index is inconsistent");
       }
       inserted_name = true;
-      _registry.replace<DesignInstance>(id.entity(), std::move(instance));
     }
+    detail::replaceWithRollback(_registry, id.entity(), instance);
   } catch (...) {
     if (inserted_name) {
-      _instance_names.erase(new_name);
+      const auto indexed = _instance_names.find(new_name);
+      if (indexed != _instance_names.end() && indexed->second == id) {
+        _instance_names.erase(new_name);
+      }
     }
     throw;
   }

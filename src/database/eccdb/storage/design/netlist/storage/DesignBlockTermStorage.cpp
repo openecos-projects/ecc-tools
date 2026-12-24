@@ -144,7 +144,7 @@ void DesignNetlistStorage::updateBlockTerm(DesignBlockTermId id, DesignBlockTerm
   pin.pins = stored.pins;
   validateBlockTerm(pin, id);
   if (pin.name == stored.name) {
-    _registry.replace<DesignBlockTerm>(id.entity(), std::move(pin));
+    detail::replaceWithRollback(_registry, id.entity(), pin);
     return;
   }
 
@@ -156,7 +156,7 @@ void DesignNetlistStorage::updateBlockTerm(DesignBlockTermId id, DesignBlockTerm
     if (!inserted) {
       throw std::logic_error("design IO pin name index is inconsistent");
     }
-    _registry.replace<DesignBlockTerm>(id.entity(), std::move(pin));
+    detail::replaceWithRollback(_registry, id.entity(), pin);
   } catch (...) {
     const auto indexed = _io_pin_names.find(new_name);
     if (indexed != _io_pin_names.end() && indexed->second == id) {

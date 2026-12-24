@@ -5,9 +5,25 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace eccdb::detail {
+
+template <typename Registry, typename Component>
+void replaceWithRollback(Registry& registry, typename Registry::entity_type entity, Component& replacement)
+{
+  static_assert(std::is_nothrow_swappable_v<Component>);
+  try {
+    registry.template patch<Component>(entity, [&](Component& current) noexcept { std::swap(current, replacement); });
+  } catch (...) {
+    if (auto* current = registry.template try_get<Component>(entity)) {
+      std::swap(*current, replacement);
+    }
+    throw;
+  }
+}
 
 template <typename Map>
 void reserveDenseMapInsert(Map& map)

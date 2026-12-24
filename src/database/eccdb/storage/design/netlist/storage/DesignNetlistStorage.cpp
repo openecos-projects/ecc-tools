@@ -88,7 +88,7 @@ void DesignNetlistStorage::updateNet(DesignNetId id, DesignNet net)
   const bool geometry_changed = net.non_default_rule != stored.non_default_rule
                                  || net.design_non_default_rule != stored.design_non_default_rule;
   if (net.name == stored.name) {
-    _registry.replace<DesignNet>(id.entity(), std::move(net));
+    detail::replaceWithRollback(_registry, id.entity(), net);
     if (unmodeled) _unmodeled_routing = id;
     if (geometry_changed) _design_registry.markGeometryChanged();
     return;
@@ -103,7 +103,7 @@ void DesignNetlistStorage::updateNet(DesignNetId id, DesignNet net)
     if (!inserted) {
       throw std::logic_error("design net name index is inconsistent");
     }
-    _registry.replace<DesignNet>(id.entity(), std::move(net));
+    detail::replaceWithRollback(_registry, id.entity(), net);
     if (unmodeled) _unmodeled_routing = id;
   } catch (...) {
     const auto indexed = names.find(new_name);
