@@ -1,0 +1,24 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN sg13g2_turn ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 8000 8000 ) ;
+ROW ROW0 CoreSite 0 0 N DO 12 BY 1 STEP 480 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 2 ;
+    - IN + NET link + DIRECTION INPUT + USE SIGNAL
+      + PORT
+        + LAYER Metal1 ( -80 -80 ) ( 80 80 )
+        + FIXED ( 960 840 ) N ;
+    - OUT + NET link + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER Metal2 ( -100 -100 ) ( 100 100 )
+        + FIXED ( 5760 4200 ) N ;
+END PINS
+NETS 1 ;
+    - link ( PIN OUT ) ( PIN IN ) + USE SIGNAL
+      + ROUTED Metal1 ( 960 840 ) ( * 4200 ) Via1_XXE_so ( 5760 * ) ;
+END NETS
+END DESIGN

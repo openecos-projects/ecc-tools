@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +21,7 @@
 #include "design/DesignStore.h"
 #include "design/constraint/model/ConstraintComponents.h"
 #include "design/fill/model/FillComponents.h"
+#include "design/floorplan/model/DefFloorplanComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "design/routing/component/RoutingComponents.h"
@@ -36,12 +38,14 @@ namespace {
 struct DefCorpusCase
 {
   std::string name;
+  std::filesystem::path fixture;
   std::filesystem::path tech_lef;
   std::vector<std::filesystem::path> library_lefs;
   std::filesystem::path def;
   std::vector<std::string> expected_diagnostics;
   std::size_t minimum_wire_count = 0;
   std::size_t minimum_path_count = 0;
+  void (*check_properties)(const DesignStore&) = nullptr;
 };
 
 struct ProcessMemory
@@ -219,6 +223,38 @@ void expectRoutingCoverage(const DefCorpusCase& test_case, const DesignStore& de
   std::cout << "[DEF routing] " << test_case.name << ": wires=" << wire_count << ", paths=" << path_count << '\n';
 }
 
+void expectParserProperties(const DesignStore& design)
+{
+  const auto instance = design.netlistStorage().findInstance("_d0_");
+  const auto region = design.constraintStorage().findRegion("region1");
+  const auto group = design.constraintStorage().findGroup("group1");
+  ASSERT_TRUE(instance);
+  ASSERT_TRUE(region);
+  ASSERT_TRUE(group);
+
+  const auto& registry = design.designRegistry().registry();
+  const auto check = [&](DesignEntity owner, const std::vector<DesignProperty>& expected) {
+    const auto* properties = registry.try_get<DesignObjectProperties>(owner);
+    ASSERT_NE(properties, nullptr);
+    ASSERT_EQ(properties->values.size(), expected.size());
+    for (const auto& property : expected) {
+      SCOPED_TRACE(property.name);
+      const auto found = std::ranges::find(properties->values, property.name, &DesignProperty::name);
+      ASSERT_NE(found, properties->values.end());
+      EXPECT_EQ(found->type, property.type);
+      EXPECT_EQ(found->value, property.value);
+    }
+  };
+  check(instance.entity(), {{"RE", "1.1", DesignPropertyType::kReal}, {"IN", "2", DesignPropertyType::kInteger}});
+  const std::vector<DesignProperty> constraints{{"strprop", "aString", DesignPropertyType::kString},
+                                                {"intprop", "1", DesignPropertyType::kInteger},
+                                                {"realprop", "1.1", DesignPropertyType::kReal},
+                                                {"intrangeprop", "25", DesignPropertyType::kInteger},
+                                                {"realrangeprop", "25.25", DesignPropertyType::kReal}};
+  check(region.entity(), constraints);
+  check(group.entity(), constraints);
+}
+
 void expectCanonicalSemanticFixedPoint(const std::filesystem::path& root, const DefCorpusCase& test_case)
 {
   TechStore technology;
@@ -232,6 +268,7 @@ void expectCanonicalSemanticFixedPoint(const std::filesystem::path& root, const 
   DefDesignImporter importer(imported);
   ASSERT_NO_THROW(importer.import(source_def)) << source_def;
   EXPECT_EQ(diagnosticStatements(importer), test_case.expected_diagnostics) << source_def;
+  if (test_case.check_properties) test_case.check_properties(imported);
   expectRoutingCoverage(test_case, imported);
   const auto first = test::makeDesignSemanticSnapshot(imported);
 
@@ -240,6 +277,7 @@ void expectCanonicalSemanticFixedPoint(const std::filesystem::path& root, const 
   DefDesignImporter reimporter(reimported);
   ASSERT_NO_THROW(reimporter.import(canonical_file)) << canonical_file;
   EXPECT_TRUE(reimporter.diagnostics().empty()) << canonical_file;
+  if (test_case.check_properties) test_case.check_properties(reimported);
   expectRoutingCoverage(test_case, reimported);
   expectSemanticSnapshot(first, test::makeDesignSemanticSnapshot(reimported));
   expectAllNetRoutingSemantics(imported, reimported);
@@ -251,6 +289,10 @@ class DefFullCorpusSemanticTest : public testing::TestWithParam<DefCorpusCase>
 
 TEST_P(DefFullCorpusSemanticTest, ReachesCanonicalSemanticFixedPoint)
 {
+  if (!GetParam().fixture.empty()) {
+    expectCanonicalSemanticFixedPoint(std::filesystem::path(ECCDB_FIXTURE_ROOT) / GetParam().fixture / "input", GetParam());
+    return;
+  }
   const auto root = requireOpenRoadSource();
   if (root.empty()) {
     GTEST_SKIP() << "set OPENROAD_SOURCE_DIR to an OpenROAD source checkout";
@@ -260,33 +302,38 @@ TEST_P(DefFullCorpusSemanticTest, ReachesCanonicalSemanticFixedPoint)
 
 INSTANTIATE_TEST_SUITE_P(OpenRoadOdbData, DefFullCorpusSemanticTest,
                          testing::Values(DefCorpusCase{.name = "design",
-                                                       .tech_lef = "src/odb/test/data/gscl45nm.lef",
-                                                       .library_lefs = {"src/odb/test/data/gscl45nm.lef"},
-                                                       .def = "src/odb/test/data/design.def",
+                                                       .fixture = "openroad/gscl45",
+                                                       .tech_lef = "gscl45nm.lef",
+                                                       .library_lefs = {"gscl45nm.lef"},
+                                                       .def = "design.def",
                                                        .expected_diagnostics = {"DUPLICATE NET CONNECTION"}},
                                          DefCorpusCase{.name = "design58",
-                                                       .tech_lef = "src/odb/test/data/gscl45nm.lef",
-                                                       .library_lefs = {"src/odb/test/data/gscl45nm.lef"},
-                                                       .def = "src/odb/test/data/design58.def",
+                                                       .fixture = "openroad/gscl45",
+                                                       .tech_lef = "gscl45nm.lef",
+                                                       .library_lefs = {"gscl45nm.lef"},
+                                                       .def = "design58.def",
                                                        .expected_diagnostics = {"DUPLICATE NET CONNECTION"}},
                                          DefCorpusCase{.name = "ndr_named_fixture",
-                                                       .tech_lef = "src/odb/test/data/gscl45nm.lef",
-                                                       .library_lefs = {"src/odb/test/data/gscl45nm.lef"},
-                                                       .def = "src/odb/test/data/ndr.def",
+                                                       .fixture = "openroad/gscl45",
+                                                       .tech_lef = "gscl45nm.lef",
+                                                       .library_lefs = {"gscl45nm.lef"},
+                                                       .def = "ndr.def",
                                                        .expected_diagnostics = {"DUPLICATE NET CONNECTION"}},
                                          DefCorpusCase{.name = "virtual_route",
-                                                       .tech_lef = "src/odb/test/data/gscl45nm.lef",
-                                                       .library_lefs = {"src/odb/test/data/gscl45nm.lef"},
-                                                       .def = "src/odb/test/data/virtual_route.def"},
+                                                       .fixture = "openroad/gscl45",
+                                                       .tech_lef = "gscl45nm.lef",
+                                                       .library_lefs = {"gscl45nm.lef"},
+                                                       .def = "virtual_route.def"},
                                          DefCorpusCase{
                                              .name = "parser_test",
-                                             .tech_lef = "src/odb/test/data/gscl45nm.lef",
-                                             .library_lefs = {"src/odb/test/data/gscl45nm.lef"},
-                                             .def = "src/odb/test/data/parser_test.def",
-                                             .expected_diagnostics = {"COMPONENT PROPERTY", "DUPLICATE NET CONNECTION",
-                                                                      "GROUP SOFT/property", "PIN NETEXPR/SENSITIVITY", "REGION PROPERTY"},
+                                             .fixture = "openroad/gscl45",
+                                             .tech_lef = "gscl45nm.lef",
+                                             .library_lefs = {"gscl45nm.lef"},
+                                             .def = "parser_test.def",
+                                             .expected_diagnostics = {"DUPLICATE NET CONNECTION", "PIN NETEXPR/SENSITIVITY"},
                                              .minimum_wire_count = 3,
-                                             .minimum_path_count = 6},
+                                             .minimum_path_count = 6,
+                                             .check_properties = expectParserProperties},
                                          DefCorpusCase{.name = "gcd_nangate45_route",
                                                        .tech_lef = "src/gpl/test/nangate45.lef",
                                                        .library_lefs = {"src/gpl/test/nangate45.lef"},

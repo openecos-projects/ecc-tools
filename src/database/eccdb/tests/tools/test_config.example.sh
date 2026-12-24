@@ -3,7 +3,7 @@
 
 # Copy outside the repository and use: run_tests.sh --config /path/to/config.sh ...
 # This is a Bash file: only source configuration that you trust.
-# Download/source URLs: Data_Sources.zh-CN.md (run_tests.sh sources).
+# Download/source URLs: ../../docs/zh-CN/testing.md (run_tests.sh sources).
 # Example layout: workspace/{ecc-tools,reference,scripts,OpenROAD}.
 ECCDB_WORKSPACE=/path/to/workspace # replace with your data/source parent directory
 ECCDB_SRC="$ECCDB_WORKSPACE/ecc-tools"
@@ -15,6 +15,7 @@ OPENDB_PYTHON=python3 # resolved to an absolute executable path by the runner
 OPENDB_PYTHON_MODULE_DIR="$OPENROAD_SOURCE_DIR/bazel-bin/src/odb"
 OPENDB_PYTHONPATH="$OPENDB_PYTHON_MODULE_DIR"
 
+ECCDB_LOCAL_BUILD="$ECCDB_SRC/build/eccdb-local"
 ECCDB_DIFF_BUILD="$ECCDB_SRC/build/eccdb-differential"
 ECCDB_TOOLS_BUILD="$ECCDB_SRC/build/adapter-differential"
 ECCDB_TOOLS_BIN="$ECCDB_SRC/bin" # root CMake currently forces bin/ by default

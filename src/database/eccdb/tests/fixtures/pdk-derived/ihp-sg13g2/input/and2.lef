@@ -1,0 +1,99 @@
+########################################################################
+#
+# Copyright 2024 IHP PDK Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+########################################################################
+
+# Modified for EccDB: single AND2 macro; site supplied in tech.lef.
+VERSION 5.7 ;
+BUSBITCHARS "<>" ;
+DIVIDERCHAR "/" ;
+
+PROPERTYDEFINITIONS
+  MACRO CatenaDesignType STRING ;
+END PROPERTYDEFINITIONS
+MACRO sg13g2_and2_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  FOREIGN sg13g2_and2_1 0 0 ;
+  SIZE 2.4 BY 3.78 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNAMODEL OXIDE1 ;
+      ANTENNAGATEAREA 0.1924 LAYER Metal1 ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0.105 0.405 0.78 0.96 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNAMODEL OXIDE1 ;
+      ANTENNAGATEAREA 0.1924 LAYER Metal1 ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0.78 1.435 1.17 1.87 ;
+    END
+  END B
+  PIN X
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    ANTENNADIFFAREA 0.6324 LAYER Metal1 ;
+    PORT
+      LAYER Metal1 ;
+        RECT 1.775 2.14 2.275 3.11 ;
+        RECT 2.04 0.78 2.275 3.11 ;
+        RECT 1.775 0.78 2.275 1.36 ;
+    END
+  END X
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    SHAPE ABUTMENT ;
+    NETEXPR "VDD VDD!" ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 3.56 2.4 4 ;
+        RECT 1.265 2.485 1.525 4 ;
+        RECT 0.245 2.425 0.505 4 ;
+    END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    SHAPE ABUTMENT ;
+    NETEXPR "VSS VSS!" ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 -0.22 2.4 0.22 ;
+        RECT 1.265 -0.22 1.525 1.155 ;
+    END
+  END VSS
+  OBS
+    LAYER Metal1 ;
+      RECT 0.755 2.05 1.015 3.11 ;
+      RECT 0.245 2.05 1.56 2.24 ;
+      RECT 1.4 1.57 1.56 2.24 ;
+      RECT 0.245 1.14 0.505 2.24 ;
+      RECT 1.4 1.57 1.74 1.9 ;
+  END
+  PROPERTY CatenaDesignType "deviceLevel" ;
+END sg13g2_and2_1
+
+END LIBRARY

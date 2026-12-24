@@ -1,0 +1,119 @@
+########################################################################
+#
+# Copyright 2023 IHP PDK Authors
+# SITE CoreSite: Copyright 2024 IHP PDK Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+########################################################################
+
+# Modified for EccDB: two metals, one cut layer, one fixed via and one site.
+VERSION 5.7 ;
+#NAMESCASESENSITIVE ON ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+MANUFACTURINGGRID 0.005 ;
+LAYER Metal1
+  TYPE		ROUTING ;
+  DIRECTION	VERTICAL ;
+  PITCH		0.48 ;
+  OFFSET	0.0 ;
+  WIDTH		0.16 ;
+  MAXWIDTH	30 ;
+  AREA		0.09 ;
+  MINIMUMDENSITY        35.0 ;
+  MAXIMUMDENSITY        60.0 ;
+  DENSITYCHECKSTEP 100 ;
+  DENSITYCHECKWINDOW 200 200 ;
+  SPACINGTABLE
+  PARALLELRUNLENGTH 0.00    1.00    10.00
+  WIDTH 0.00        0.18    0.18    0.18
+  WIDTH 0.30        0.18    0.22    0.22
+  WIDTH 10.0        0.18    0.22    0.60 ;
+  MINIMUMCUT 2 WIDTH 1.4 ;
+  HEIGHT 0.930 ;
+  #CURRENTDEN 0 ;
+  THICKNESS 0.40 ;
+  ANTENNACUMAREARATIO 200 ;
+  ANTENNACUMDIFFAREARATIO PWL ( ( 0 200 ) ( 0.159 200 ) ( 0.16  3200 ) ( 100 2000000 ) ) ;
+  RESISTANCE RPERSQ 0.135 ;
+  CAPACITANCE  CPERSQDIST 3.49E-05 ;
+  EDGECAPACITANCE  3.16E-05 ;
+  DCCURRENTDENSITY AVERAGE 1 ;
+
+END Metal1
+
+LAYER Via1
+  TYPE	CUT ;
+  RESISTANCE 20 ;
+  DCCURRENTDENSITY AVERAGE 0.4 ;
+  SPACING	0.22 ;
+  SPACING 0.29 ADJACENTCUTS 3 WITHIN 0.311 ;
+  ENCLOSURE BELOW 0.010 0.05 ;
+  ENCLOSURE ABOVE 0.005 0.05 ;
+  PREFERENCLOSURE 0.05 0.05 ;
+  ANTENNAAREARATIO 20 ;
+  ANTENNADIFFAREARATIO PWL ( ( 0 20 ) ( 0.159 20 ) ( 0.16 80 ) ( 100 50000 ) ) ;
+END Via1
+
+LAYER Metal2
+  TYPE		ROUTING ;
+  DIRECTION	HORIZONTAL ;
+  PITCH		0.42 ;
+  OFFSET	0.0 ;
+  WIDTH		0.20 ;
+  MAXWIDTH	30 ;
+  MINIMUMDENSITY        35.0 ;
+  MAXIMUMDENSITY        60.0 ;
+  DENSITYCHECKSTEP 100 ;
+  DENSITYCHECKWINDOW 200 200 ;
+  SPACINGTABLE
+  PARALLELRUNLENGTH 0.00    1.00    10.00
+  WIDTH 0.00        0.21    0.21    0.21
+  WIDTH 0.39        0.21    0.24    0.24
+  WIDTH 10.0        0.21    0.24    0.60 ;
+  MINIMUMCUT 2 WIDTH 1.4 ;
+  AREA      0.144 ;
+  HEIGHT 1.880 ;
+  #CURRENTDEN 0 ;
+  THICKNESS 0.450 ;
+  ANTENNACUMAREARATIO 200 ;
+  ANTENNACUMDIFFAREARATIO PWL ( ( 0 200 ) ( 0.159 200 ) ( 0.16  3200 ) ( 100 2000000 ) ) ;
+  WIREEXTENSION 0.10 ;
+  RESISTANCE RPERSQ 0.103 ;
+  CAPACITANCE  CPERSQDIST 1.81E-05 ;
+  EDGECAPACITANCE  4.47E-05 ;
+  DCCURRENTDENSITY AVERAGE 2 ;
+END Metal2
+Via Via1_XXE_so DEFAULT
+    RESISTANCE 20.0 ;
+    LAYER Metal1 ;
+        RECT -0.100 -0.105 0.190 0.105 ;
+    LAYER Via1 ;
+        RECT -0.050 -0.095 0.140 0.095 ;
+    LAYER Metal2 ;
+        RECT -0.100 -0.100 0.190 0.100 ;
+END Via1_XXE_so
+
+SITE  CoreSite
+    CLASS       CORE ;
+    SYMMETRY    Y ;
+    SIZE        0.48 BY 3.78 ;
+END  CoreSite
+
+END LIBRARY

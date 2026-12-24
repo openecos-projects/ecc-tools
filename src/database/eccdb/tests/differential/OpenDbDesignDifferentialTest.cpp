@@ -10,13 +10,17 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "And2Fixture.h"
 #include "DesignSemanticSnapshot.h"
+#include "IspdFixture.h"
 #include "StructuredDesignSemanticDiffer.h"
 #include "design/DesignStore.h"
 #include "def/DefDesignExporter.h"
@@ -98,9 +102,11 @@ class TemporaryWorkspace
  public:
   TemporaryWorkspace()
   {
-    _directory = std::filesystem::path(testing::TempDir()) / ("idb-refactor-opendb-diff-" + std::to_string(getpid()));
-    std::filesystem::remove_all(_directory);
-    std::filesystem::create_directories(_directory);
+    auto pattern = (std::filesystem::path(testing::TempDir()) / "eccdb-opendb-diff-XXXXXX").string();
+    if (!mkdtemp(pattern.data())) {
+      throw std::runtime_error("cannot create OpenDB differential workspace: " + pattern);
+    }
+    _directory = pattern;
   }
 
   ~TemporaryWorkspace()
@@ -137,9 +143,32 @@ std::string readText(const std::filesystem::path& path)
   return contents.str();
 }
 
-int runOpenDb(const std::filesystem::path& executable, const std::filesystem::path& lef, const std::filesystem::path& input_def,
-              const std::filesystem::path& output_def, const std::filesystem::path& log)
+int runOpenDb(const std::filesystem::path& executable, const std::filesystem::path& script,
+              const std::vector<std::filesystem::path>& lefs, const std::filesystem::path& input_def,
+              const std::filesystem::path& output_def, const std::filesystem::path& log,
+              const std::filesystem::path& module_directory = {})
 {
+  if (lefs.empty()) {
+    return 127;
+  }
+  std::vector<std::string> arguments{executable.string(), script.string()};
+  auto next_lef = lefs.begin();
+  if (module_directory.empty()) {
+    arguments.push_back(next_lef->string());
+    ++next_lef;
+  }
+  arguments.push_back(input_def.string());
+  arguments.push_back(output_def.string());
+  for (; next_lef != lefs.end(); ++next_lef) {
+    arguments.push_back(next_lef->string());
+  }
+  std::vector<char*> argument_pointers;
+  argument_pointers.reserve(arguments.size() + 1u);
+  for (auto& argument : arguments) {
+    argument_pointers.push_back(argument.data());
+  }
+  argument_pointers.push_back(nullptr);
+
   const pid_t child = fork();
   if (child < 0) {
     throw std::runtime_error("fork failed while starting OpenDB");
@@ -150,54 +179,16 @@ int runOpenDb(const std::filesystem::path& executable, const std::filesystem::pa
       dup2(fileno(log_file), STDOUT_FILENO);
       dup2(fileno(log_file), STDERR_FILENO);
     }
-    execl(executable.c_str(), executable.c_str(), OPENDB_NORMALIZE_DEF_SCRIPT, lef.c_str(), input_def.c_str(), output_def.c_str(),
-          static_cast<char*>(nullptr));
-    _exit(127);
-  }
-
-  int status = 0;
-  if (waitpid(child, &status, 0) != child) {
-    throw std::runtime_error("waitpid failed while running OpenDB");
-  }
-  if (!WIFEXITED(status)) {
-    return 128;
-  }
-  return WEXITSTATUS(status);
-}
-
-int runOpenDbPython(const std::filesystem::path& executable, const std::filesystem::path& module_directory,
-                    const std::vector<std::filesystem::path>& lefs, const std::filesystem::path& input_def,
-                    const std::filesystem::path& output_def, const std::filesystem::path& log)
-{
-  const pid_t child = fork();
-  if (child < 0) {
-    throw std::runtime_error("fork failed while starting OpenDB Python");
-  }
-  if (child == 0) {
-    const auto log_file = std::fopen(log.c_str(), "w");
-    if (log_file != nullptr) {
-      dup2(fileno(log_file), STDOUT_FILENO);
-      dup2(fileno(log_file), STDERR_FILENO);
+    if (!module_directory.empty()) {
+      setenv("PYTHONPATH", module_directory.c_str(), 1);
     }
-    setenv("PYTHONPATH", module_directory.c_str(), 1);
-
-    std::vector<std::string> arguments{executable.string(), OPENDB_NORMALIZE_DEF_PYTHON_SCRIPT, input_def.string(), output_def.string()};
-    for (const auto& lef : lefs) {
-      arguments.push_back(lef.string());
-    }
-    std::vector<char*> argument_pointers;
-    argument_pointers.reserve(arguments.size() + 1u);
-    for (auto& argument : arguments) {
-      argument_pointers.push_back(argument.data());
-    }
-    argument_pointers.push_back(nullptr);
     execv(executable.c_str(), argument_pointers.data());
     _exit(127);
   }
 
   int status = 0;
   if (waitpid(child, &status, 0) != child) {
-    throw std::runtime_error("waitpid failed while running OpenDB Python");
+    throw std::runtime_error("waitpid failed while running OpenDB");
   }
   if (!WIFEXITED(status)) {
     return 128;
@@ -224,12 +215,12 @@ int normalizeWithOpenDb(const std::vector<std::filesystem::path>& lefs, const st
   const auto module_directory = openDbPythonPath();
   if (!python.empty() && std::filesystem::is_regular_file(python) && std::filesystem::is_regular_file(module_directory / "odb.py")
       && std::filesystem::is_regular_file(module_directory / "_odb.so")) {
-    return runOpenDbPython(python, module_directory, lefs, input_def, output_def, log);
+    return runOpenDb(python, OPENDB_NORMALIZE_DEF_PYTHON_SCRIPT, lefs, input_def, output_def, log, module_directory);
   }
 
   const auto odbtcl = openDbTclExecutable();
-  if (!odbtcl.empty() && std::filesystem::is_regular_file(odbtcl) && lefs.size() == 1u) {
-    return runOpenDb(odbtcl, lefs.front(), input_def, output_def, log);
+  if (!odbtcl.empty() && std::filesystem::is_regular_file(odbtcl) && !lefs.empty()) {
+    return runOpenDb(odbtcl, OPENDB_NORMALIZE_DEF_SCRIPT, lefs, input_def, output_def, log);
   }
   return 127;
 }
@@ -309,13 +300,9 @@ struct CompleteSyntaxCorpus
 
 CompleteSyntaxCorpus completeSyntaxCorpus(std::string_view domain)
 {
-  const auto root = openRoadSource();
-  if (root.empty() || !std::filesystem::is_directory(root)) {
-    return {};
-  }
-  const auto directory = root / "src/odb/src" / domain / "TEST";
-  return {.input = directory / ("complete.5.8." + std::string{domain}),
-          .golden = directory / ("complete.5.8." + std::string{domain} + ".au")};
+  const auto directory = std::filesystem::path(ECCDB_FIXTURE_ROOT) / "openroad/si2-5.8";
+  const auto name = "complete.5.8." + std::string{domain};
+  return {.input = directory / "input" / name, .golden = directory / "golden" / (name + ".au")};
 }
 
 void expectKeySection(std::string_view section, const std::vector<std::string>& expected, const std::vector<std::string>& actual)
@@ -698,157 +685,30 @@ void expectEquivalent(const DesignStore& expected, const DesignStore& actual)
   EXPECT_EQ(expected_blockage.geometry.polygons, actual_blockage.geometry.polygons);
 }
 
-std::string_view testLef()
+const auto kRoutedPair = std::filesystem::path(ECCDB_FIXTURE_ROOT) / "synthetic/routed-pair";
+const auto kPairLef = kRoutedPair / "input/design.lef";
+const auto kPairDef = kRoutedPair / "input/design.def";
+
+TEST(OpenDbGoldenTest, RoutedPairMatchesFrozenSemantics)
 {
-  return R"LEF(VERSION 5.8 ;
-BUSBITCHARS "[]" ;
-DIVIDERCHAR "/" ;
-UNITS
-  DATABASE MICRONS 1000 ;
-END UNITS
-MANUFACTURINGGRID 0.001 ;
-
-LAYER M1
-  TYPE ROUTING ;
-  DIRECTION HORIZONTAL ;
-  PITCH 0.20 ;
-  WIDTH 0.10 ;
-  SPACING 0.10 ;
-END M1
-LAYER V1
-  TYPE CUT ;
-  SPACING 0.10 ;
-END V1
-LAYER M2
-  TYPE ROUTING ;
-  DIRECTION VERTICAL ;
-  PITCH 0.20 ;
-  WIDTH 0.10 ;
-  SPACING 0.10 ;
-END M2
-
-VIA VIA12 DEFAULT
-  LAYER M1 ;
-    RECT -0.08 -0.08 0.08 0.08 ;
-  LAYER V1 ;
-    RECT -0.04 -0.04 0.04 0.04 ;
-  LAYER M2 ;
-    RECT -0.08 -0.08 0.08 0.08 ;
-END VIA12
-
-SITE CORE
-  CLASS CORE ;
-  SYMMETRY X Y ;
-  SIZE 0.20 BY 0.40 ;
-END CORE
-
-MACRO INVX1
-  CLASS CORE ;
-  ORIGIN 0 0 ;
-  SIZE 0.20 BY 0.40 ;
-  SYMMETRY X Y ;
-  SITE CORE ;
-  PIN A
-    DIRECTION INPUT ;
-    USE SIGNAL ;
-    PORT
-      LAYER M1 ;
-        RECT 0.00 0.10 0.05 0.20 ;
-    END
-  END A
-  PIN Y
-    DIRECTION OUTPUT ;
-    USE SIGNAL ;
-    PORT
-      LAYER M1 ;
-        RECT 0.15 0.10 0.20 0.20 ;
-    END
-  END Y
-END INVX1
-END LIBRARY
-)LEF";
-}
-
-std::string_view testDef()
-{
-  return R"DEF(VERSION 5.8 ;
-DIVIDERCHAR "/" ;
-BUSBITCHARS "[]" ;
-DESIGN diff_top ;
-UNITS DISTANCE MICRONS 1000 ;
-
-DIEAREA ( 0 0 ) ( 2000 2000 ) ;
-ROW ROW0 CORE 0 0 N DO 10 BY 1 STEP 200 0 ;
-TRACKS X 0 DO 10 STEP 200 LAYER M1 ;
-GCELLGRID X 0 DO 4 STEP 500 ;
-
-VIAS 1 ;
-- LOCAL12
-  + RECT M1 ( -80 -80 ) ( 80 80 )
-  + RECT V1 ( -40 -40 ) ( 40 40 )
-  + RECT M2 ( -80 -80 ) ( 80 80 )
-  ;
-END VIAS
-
-COMPONENTS 2 ;
-- u1 INVX1 + SOURCE NETLIST + WEIGHT 2 + PLACED ( 200 200 ) N ;
-- u2 INVX1 + FIXED ( 800 200 ) FN ;
-END COMPONENTS
-
-PINS 1 ;
-- IN
-  + NET n1
-  + DIRECTION INPUT
-  + USE SIGNAL
-  + LAYER M1 ( -25 -25 ) ( 25 25 )
-  + FIXED ( 0 200 ) N
-  ;
-END PINS
-
-BLOCKAGES 1 ;
-- LAYER M1 RECT ( 900 900 ) ( 1100 1100 ) ;
-END BLOCKAGES
-
-REGIONS 1 ;
-- FENCE ( 0 0 ) ( 1000 1000 ) + TYPE FENCE ;
-END REGIONS
-
-GROUPS 1 ;
-- logic u1 + REGION FENCE ;
-END GROUPS
-
-SPECIALNETS 1 ;
-- VDD
-  ( u1 Y )
-  ( u2 Y )
-  + USE POWER
-  + ROUTED M2 40 + SHAPE STRIPE ( 200 200 ) ( 200 1200 ) VIA12
-  ;
-END SPECIALNETS
-
-NETS 1 ;
-- n1
-  ( PIN IN )
-  ( u1 A )
-  ( u2 A )
-  + USE SIGNAL
-  + SOURCE NETLIST
-  + WEIGHT 3
-  + ROUTED M1 ( 0 200 ) ( 200 200 ) LOCAL12 N ( 800 200 )
-  ;
-END NETS
-
-END DESIGN
-)DEF";
+  TechStore technology;
+  ASSERT_NO_THROW(LefTechImporter(technology).import(kPairLef));
+  LibraryStore library(technology.techRegistry());
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(kPairLef));
+  DesignStore source(technology.techRegistry(), library.libraryRegistry());
+  DesignStore golden(technology.techRegistry(), library.libraryRegistry());
+  ASSERT_NO_THROW(DefDesignImporter(source).import(kPairDef));
+  ASSERT_NO_THROW(DefDesignImporter(golden).import(kRoutedPair / "golden/opendb.def"));
+  expectEquivalent(golden, source);
+  expectSemanticSnapshot(test::makeDesignSemanticSnapshot(golden), test::makeDesignSemanticSnapshot(source));
+  test::expectStructuredNetSemantics(golden, source);
 }
 
 TEST(StructuredDesignSemanticDifferTest, DetectsRoutedWireCoordinateChange)
 {
   TemporaryWorkspace workspace;
-  const auto lef = workspace.write("input.lef", testLef());
-  const auto expected_def = workspace.write("expected.def", testDef());
 
-  std::string actual_text{testDef()};
+  std::string actual_text{readText(kPairDef)};
   const std::string original_endpoint = "LOCAL12 N ( 800 200 )";
   const std::string changed_endpoint = "LOCAL12 N ( 801 200 )";
   const auto endpoint = actual_text.find(original_endpoint);
@@ -857,13 +717,13 @@ TEST(StructuredDesignSemanticDifferTest, DetectsRoutedWireCoordinateChange)
   const auto actual_def = workspace.write("actual.def", actual_text);
 
   TechStore technology;
-  ASSERT_NO_THROW(LefTechImporter(technology).import(lef));
+  ASSERT_NO_THROW(LefTechImporter(technology).import(kPairLef));
   LibraryStore library(technology.techRegistry());
-  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(lef));
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(kPairLef));
 
   DesignStore expected(technology.techRegistry(), library.libraryRegistry());
   DesignStore actual(technology.techRegistry(), library.libraryRegistry());
-  ASSERT_NO_THROW(DefDesignImporter(expected).import(expected_def));
+  ASSERT_NO_THROW(DefDesignImporter(expected).import(kPairDef));
   ASSERT_NO_THROW(DefDesignImporter(actual).import(actual_def));
 
   const auto expected_id = expected.netlistStorage().findRegularNet("n1");
@@ -880,9 +740,7 @@ TEST(StructuredDesignSemanticDifferTest, DetectsRoutedWireCoordinateChange)
 TEST(StructuredDesignSemanticDifferTest, ExplicitAndWildcardPgConnectionsCompareEqual)
 {
   TemporaryWorkspace workspace;
-  const auto lef = workspace.write("input.lef", testLef());
-  const auto explicit_def = workspace.write("explicit.def", testDef());
-  std::string wildcard_text{testDef()};
+  std::string wildcard_text{readText(kPairDef)};
   constexpr std::string_view explicit_pins = "( u1 Y )\n  ( u2 Y )";
   const auto endpoint = wildcard_text.find(explicit_pins);
   ASSERT_NE(endpoint, std::string::npos);
@@ -890,12 +748,12 @@ TEST(StructuredDesignSemanticDifferTest, ExplicitAndWildcardPgConnectionsCompare
   const auto wildcard_def = workspace.write("wildcard.def", wildcard_text);
 
   TechStore technology;
-  ASSERT_NO_THROW(LefTechImporter(technology).import(lef));
+  ASSERT_NO_THROW(LefTechImporter(technology).import(kPairLef));
   LibraryStore library(technology.techRegistry());
-  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(lef));
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(kPairLef));
   DesignStore expected(technology.techRegistry(), library.libraryRegistry());
   DesignStore actual(technology.techRegistry(), library.libraryRegistry());
-  ASSERT_NO_THROW(DefDesignImporter(expected).import(explicit_def));
+  ASSERT_NO_THROW(DefDesignImporter(expected).import(kPairDef));
   ASSERT_NO_THROW(DefDesignImporter(actual).import(wildcard_def));
   EXPECT_EQ(test::makeDesignSemanticSnapshot(expected), test::makeDesignSemanticSnapshot(actual));
   test::expectStructuredNetSemantics(expected, actual);
@@ -908,9 +766,6 @@ TEST(StructuredDesignSemanticDifferTest, ExplicitAndWildcardPgConnectionsCompare
 TEST(OpenRoadCompleteSyntaxDifferentialTest, Lef58MatchesOpenRoadGolden)
 {
   const auto corpus = completeSyntaxCorpus("lef");
-  if (corpus.input.empty()) {
-    GTEST_SKIP() << "set OPENROAD_SOURCE_DIR to an OpenROAD source checkout";
-  }
   ASSERT_TRUE(std::filesystem::is_regular_file(corpus.input)) << corpus.input;
   ASSERT_TRUE(std::filesystem::is_regular_file(corpus.golden)) << corpus.golden;
 
@@ -937,9 +792,6 @@ TEST(OpenRoadCompleteSyntaxDifferentialTest, Lef58MatchesOpenRoadGolden)
 TEST(OpenRoadCompleteSyntaxDifferentialTest, Def58MatchesOpenRoadGolden)
 {
   const auto corpus = completeSyntaxCorpus("def");
-  if (corpus.input.empty()) {
-    GTEST_SKIP() << "set OPENROAD_SOURCE_DIR to an OpenROAD source checkout";
-  }
   ASSERT_TRUE(std::filesystem::is_regular_file(corpus.input)) << corpus.input;
   ASSERT_TRUE(std::filesystem::is_regular_file(corpus.golden)) << corpus.golden;
 
@@ -966,22 +818,20 @@ TEST(OpenDbDesignDifferentialTest, OpenDbNormalizationPreservesRepresentedDesign
   }
 
   TemporaryWorkspace workspace;
-  const auto lef = workspace.write("input.lef", testLef());
-  const auto input_def = workspace.write("input.def", testDef());
   const auto open_db_def = workspace.path("opendb.def");
   const auto open_db_log = workspace.path("opendb.log");
 
   TechStore technology;
-  ASSERT_NO_THROW(LefTechImporter(technology).import(lef));
+  ASSERT_NO_THROW(LefTechImporter(technology).import(kPairLef));
   LibraryStore library(technology.techRegistry());
-  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(lef));
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(kPairLef));
 
   DesignStore reference(technology.techRegistry(), library.libraryRegistry());
   DefDesignImporter reference_importer(reference);
-  ASSERT_NO_THROW(reference_importer.import(input_def));
+  ASSERT_NO_THROW(reference_importer.import(kPairDef));
   EXPECT_TRUE(reference_importer.diagnostics().empty());
 
-  const auto exit_code = normalizeWithOpenDb({lef}, input_def, open_db_def, open_db_log);
+  const auto exit_code = normalizeWithOpenDb({kPairLef}, kPairDef, open_db_def, open_db_log);
   ASSERT_EQ(exit_code, 0) << readText(open_db_log);
   ASSERT_TRUE(std::filesystem::is_regular_file(open_db_def)) << readText(open_db_log);
 
@@ -1000,7 +850,7 @@ TEST(OpenDbDesignDifferentialTest, OpenDbNormalizationPreservesRepresentedDesign
 
   const auto canonical_open_db_def = workspace.path("canonical-opendb.def");
   const auto canonical_open_db_log = workspace.path("canonical-opendb.log");
-  const auto canonical_exit_code = normalizeWithOpenDb({lef}, canonical, canonical_open_db_def, canonical_open_db_log);
+  const auto canonical_exit_code = normalizeWithOpenDb({kPairLef}, canonical, canonical_open_db_def, canonical_open_db_log);
   ASSERT_EQ(canonical_exit_code, 0) << readText(canonical_open_db_log);
   ASSERT_TRUE(std::filesystem::is_regular_file(canonical_open_db_def)) << readText(canonical_open_db_log);
 
@@ -1016,6 +866,7 @@ TEST(OpenDbDesignDifferentialTest, OpenDbNormalizationPreservesRepresentedDesign
 
 enum class OpenDbCorpusRoot
 {
+  kBundled,
   kOpenRoad,
   kIspd18,
   kIspd19
@@ -1023,6 +874,13 @@ enum class OpenDbCorpusRoot
 
 struct OpenDbCorpusCase
 {
+  struct Counts
+  {
+    std::size_t instances;
+    std::size_t terminals;
+    std::size_t blockages;
+  };
+
   std::string name;
   std::filesystem::path lef;
   std::filesystem::path def;
@@ -1036,6 +894,7 @@ struct OpenDbCorpusCase
   bool ignore_unrepresented_wire_mask = false;
   bool repair_zero_diearea = false;
   bool default_unspecified_pin_use_to_signal = false;
+  std::optional<Counts> expected_counts;
 };
 
 struct RoutingCoverage
@@ -1406,53 +1265,12 @@ std::filesystem::path repairZeroDieArea(const OpenDbCorpusCase& test_case, const
   return workspace.write(test_case.name + "-repaired.def", contents);
 }
 
-class OpenDbCorpusDifferentialTest : public testing::TestWithParam<OpenDbCorpusCase>
+using CheckSource = std::function<void(const DesignStore&, const DefDesignImporter&)>;
+
+void compareWithOpenDb(const OpenDbCorpusCase& test_case, const std::vector<std::filesystem::path>& lefs,
+                       const std::filesystem::path& effective_input_def, const TemporaryWorkspace& workspace,
+                       const CheckSource& check_source = {})
 {
-};
-
-TEST_P(OpenDbCorpusDifferentialTest, MatchesOpenDbNormalizedImportAndExportSemantics)
-{
-  if (!hasOpenDbRuntime()) {
-    GTEST_SKIP() << "configure the OpenDB Python module or set OPENDB_TCL";
-  }
-  const auto& test_case = GetParam();
-  if (test_case.large && test_case.root == OpenDbCorpusRoot::kOpenRoad && std::getenv("ECCDB_RUN_LARGE_DEF_TESTS") == nullptr) {
-    GTEST_SKIP() << "set ECCDB_RUN_LARGE_DEF_TESTS=1 to run the large OpenDB differential test";
-  }
-  const auto root = [&test_case] {
-    switch (test_case.root) {
-      case OpenDbCorpusRoot::kOpenRoad:
-        return openRoadSource();
-      case OpenDbCorpusRoot::kIspd18:
-        return ispd18Source();
-      case OpenDbCorpusRoot::kIspd19:
-        return ispd19Source();
-    }
-    return std::filesystem::path{};
-  }();
-  if (root.empty() || !std::filesystem::is_directory(root)) {
-    if (test_case.root == OpenDbCorpusRoot::kIspd18) {
-      GTEST_SKIP() << "set ECCDB_ISPD18_ROOT to the extracted ISPD 2018 benchmark root";
-    }
-    if (test_case.root == OpenDbCorpusRoot::kIspd19) {
-      GTEST_SKIP() << "set ECCDB_ISPD19_ROOT to the extracted ISPD 2019 benchmark root";
-    }
-    GTEST_SKIP() << "set OPENROAD_SOURCE_DIR to an OpenROAD source checkout";
-  }
-
-  const auto lef = root / test_case.lef;
-  const auto input_def = root / test_case.def;
-  ASSERT_TRUE(std::filesystem::is_regular_file(lef)) << lef;
-  ASSERT_TRUE(std::filesystem::is_regular_file(input_def)) << input_def;
-
-  TemporaryWorkspace workspace;
-  const auto effective_input_def = test_case.repair_zero_diearea ? repairZeroDieArea(test_case, input_def, workspace) : input_def;
-  std::vector<std::filesystem::path> lefs{lef};
-  if (!test_case.additional_lef.empty()) {
-    const auto additional_lef = root / test_case.additional_lef;
-    ASSERT_TRUE(std::filesystem::is_regular_file(additional_lef)) << additional_lef;
-    lefs.push_back(additional_lef);
-  }
   const auto open_db_def = workspace.path(test_case.name + "-opendb.def");
   const auto open_db_log = workspace.path(test_case.name + "-opendb.log");
 
@@ -1464,6 +1282,15 @@ TEST_P(OpenDbCorpusDifferentialTest, MatchesOpenDbNormalizedImportAndExportSeman
   DesignStore source(technology.techRegistry(), library.libraryRegistry());
   DefDesignImporter source_importer(source);
   ASSERT_NO_THROW(source_importer.import(effective_input_def)) << effective_input_def;
+  if (check_source) {
+    check_source(source, source_importer);
+  }
+  if (test_case.expected_counts) {
+    const auto& counts = *test_case.expected_counts;
+    EXPECT_EQ(source.netlistStorage().instanceCount(), counts.instances);
+    EXPECT_EQ(source.netlistStorage().blockTermCount(), counts.terminals);
+    EXPECT_EQ(source.constraintStorage().blockageCount(), counts.blockages);
+  }
 
   const auto exit_code = normalizeWithOpenDb(lefs, effective_input_def, open_db_def, open_db_log);
   ASSERT_EQ(exit_code, 0) << readText(open_db_log);
@@ -1498,26 +1325,554 @@ TEST_P(OpenDbCorpusDifferentialTest, MatchesOpenDbNormalizedImportAndExportSeman
   }
 }
 
+struct MiniTechCase
+{
+  struct Metal
+  {
+    std::string name;
+    TechRoutingDirection direction;
+    int width;
+    int pitch;
+  };
+
+  std::string name;
+  std::filesystem::path directory;
+  int dbu;
+  Metal lower;
+  Metal upper;
+  std::string cut;
+  int spacing;
+  std::string via;
+  Rect cut_rect;
+  Point turn;
+
+  OpenDbCorpusCase corpus() const
+  {
+    return {.name = name, .minimum_wire_count = 1, .minimum_path_count = 3, .minimum_path_via_count = 1,
+            .expected_counts = OpenDbCorpusCase::Counts{0, 2, 0}};
+  }
+};
+
+void PrintTo(const MiniTechCase& sample, std::ostream* output)
+{
+  *output << sample.name;
+}
+
+const MiniTechCase kDualMetal{"DualMetal2k", "synthetic/dual-metal-2k", 2000,
+                              {"metal1", TechRoutingDirection::kHorizontal, 160, 400},
+                              {"metal2", TechRoutingDirection::kVertical, 240, 500},
+                              "cut12", 180, "via1_0", {-60, -60, 60, 60}, {5800, 1400}};
+
+class MiniTechTest : public testing::TestWithParam<MiniTechCase>
+{
+};
+
+void expectMiniTechnology(const TechStore& technology, const MiniTechCase& sample)
+{
+  EXPECT_EQ(technology.globalStorage().getUnits().database_units_per_micron, sample.dbu);
+  for (const auto* metal : {&sample.lower, &sample.upper}) {
+    SCOPED_TRACE(metal->name);
+    const auto id = technology.findLayer(metal->name);
+    ASSERT_TRUE(id);
+    const auto& layer = technology.routingLayerStorage().routingLayer(TechRoutingLayerId{id.entity()});
+    EXPECT_EQ(layer.direction, metal->direction);
+    EXPECT_EQ(layer.width, metal->width);
+    EXPECT_EQ(layer.pitch_x, metal->pitch);
+    EXPECT_EQ(layer.pitch_y, metal->pitch);
+  }
+  const auto& vias = technology.viaMasterStorage();
+  const auto via = vias.findViaMaster(sample.via);
+  ASSERT_TRUE(via);
+  const auto& geometry = vias.geometry(via);
+  EXPECT_EQ(geometry.bottom_layer.layer(), technology.findLayer(sample.lower.name));
+  EXPECT_EQ(geometry.top_layer.layer(), technology.findLayer(sample.upper.name));
+  ASSERT_EQ(geometry.cut_layer.entity(), technology.findLayer(sample.cut).entity());
+  EXPECT_EQ(geometry.cut_geometry.rects, (std::vector<Rect>{sample.cut_rect}));
+  const auto& cuts = technology.cutLayerStorage();
+  const auto rules = cuts.spacingRules(geometry.cut_layer);
+  ASSERT_FALSE(rules.empty());
+  EXPECT_EQ(cuts.spacingRule(rules.front()).spacing, sample.spacing);
+}
+
+void expectMiniRoute(const DesignStore& design, const MiniTechCase& sample)
+{
+  EXPECT_EQ(design.floorplanStorage().rowCount(), 1u);
+  const auto& netlist = design.netlistStorage();
+  ASSERT_EQ(netlist.regularNets().size(), 1u);
+  const auto link = netlist.findRegularNet("link");
+  ASSERT_TRUE(link);
+  for (const auto* name : {"IN", "OUT"}) {
+    const auto port = netlist.findBlockTerm(name);
+    ASSERT_TRUE(port) << name;
+    EXPECT_EQ(netlist.blockTerm(port).net, link);
+  }
+  const auto& routing = design.routingStorage();
+  const auto wires = routing.wires(link);
+  ASSERT_EQ(wires.size(), 1u);
+  std::vector<std::string> segments;
+  int via_count = 0;
+  routing.forEachShape(wires.front(), [&](DesignRouteShapeId, const DesignRouteShape& shape, const DesignRouteShapeAttributes*) {
+    if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry)) {
+      ++via_count;
+      EXPECT_EQ(via->origin.position, sample.turn);
+      EXPECT_EQ(viaName(design, via->via), sample.via);
+    } else if (std::holds_alternative<DesignRouteSegment>(shape.geometry)) {
+      segments.push_back(layerName(design, shape.layer));
+    }
+  });
+  EXPECT_EQ(via_count, 1);
+  EXPECT_EQ(segments, (std::vector<std::string>{sample.lower.name, sample.upper.name}));
+}
+
+void compareFrozenRoundTrip(const OpenDbCorpusCase& corpus, const DesignStore& source, const std::filesystem::path& reference)
+{
+  DesignStore golden(source.techRegistry(), source.libraryRegistry());
+  ASSERT_NO_THROW(DefDesignImporter(golden).import(reference));
+  expectRepresentedSemantics(corpus, golden, source);
+  TemporaryWorkspace workspace;
+  const auto exported = workspace.path("export.def");
+  ASSERT_NO_THROW(DefDesignExporter(source).write(exported));
+  DesignStore restored(source.techRegistry(), source.libraryRegistry());
+  ASSERT_NO_THROW(DefDesignImporter(restored).import(exported));
+  expectRepresentedSemantics(corpus, golden, restored);
+  if (corpus.ignore_unrepresented_wire_mask) {
+    expectAllNetRoutingSemantics(source, restored);
+  }
+}
+
+TEST_P(MiniTechTest, MatchesFrozenOpenDb)
+{
+  const auto& sample = GetParam();
+  const auto root = std::filesystem::path(ECCDB_FIXTURE_ROOT) / sample.directory;
+  const auto lef = root / "input/tech.lef";
+  TechStore technology;
+  ASSERT_NO_THROW(LefTechImporter(technology).import(lef));
+  expectMiniTechnology(technology, sample);
+  LibraryStore library(technology.techRegistry());
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(lef));
+  DesignStore source(technology.techRegistry(), library.libraryRegistry());
+  ASSERT_NO_THROW(DefDesignImporter(source).import(root / "input/design.def"));
+  expectMiniRoute(source, sample);
+  compareFrozenRoundTrip(sample.corpus(), source, root / "golden/opendb.def");
+}
+
+void compareMiniWithOpenDb(const MiniTechCase& sample, const std::filesystem::path& lef)
+{
+  if (!hasOpenDbRuntime()) {
+    GTEST_SKIP() << "configure the OpenDB Python module or set OPENDB_TCL";
+  }
+  ASSERT_TRUE(std::filesystem::is_regular_file(lef)) << lef;
+  const auto input = std::filesystem::path(ECCDB_FIXTURE_ROOT) / sample.directory / "input/design.def";
+  TemporaryWorkspace workspace;
+  compareWithOpenDb(sample.corpus(), {lef}, input, workspace, [&sample](const DesignStore& source, const DefDesignImporter& importer) {
+    EXPECT_TRUE(importer.diagnostics().empty());
+    expectMiniRoute(source, sample);
+  });
+}
+
+TEST_P(MiniTechTest, MatchesLiveOpenDb)
+{
+  compareMiniWithOpenDb(GetParam(), std::filesystem::path(ECCDB_FIXTURE_ROOT) / GetParam().directory / "input/tech.lef");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BundledTech, MiniTechTest,
+    testing::Values(MiniTechCase{"Ics55V2", "pdk-derived/ics55-v2", 1000,
+                                 {"MET1", TechRoutingDirection::kHorizontal, 90, 200}, {"MET2", TechRoutingDirection::kVertical, 100, 200},
+                                 "VIA1", 110, "MET2_MET1_VIA1_0", {-45, -45, 45, 45}, {4100, 1100}},
+                    MiniTechCase{"Sky130HD", "pdk-derived/sky130hd", 1000,
+                                 {"met1", TechRoutingDirection::kHorizontal, 140, 340}, {"met2", TechRoutingDirection::kVertical, 140, 460},
+                                 "via", 170, "M1M2_PR", {-75, -75, 75, 75}, {4370, 1190}},
+                    MiniTechCase{"IhpSg13g2", "pdk-derived/ihp-sg13g2", 1000,
+                                 {"Metal1", TechRoutingDirection::kVertical, 160, 480}, {"Metal2", TechRoutingDirection::kHorizontal, 200, 420},
+                                 "Via1", 220, "Via1_XXE_so", {-50, -95, 140, 95}, {960, 4200}},
+                    kDualMetal),
+    [](const testing::TestParamInfo<MiniTechCase>& info) { return info.param.name; });
+
+TEST(OpenDbDesignDifferentialTest, DualMetalInputWithExternalNangate45)
+{
+  if (openRoadSource().empty()) {
+    GTEST_SKIP() << "set OPENROAD_SOURCE_DIR to an OpenROAD checkout";
+  }
+  compareMiniWithOpenDb(kDualMetal, openRoadSource() / "src/odb/test/Nangate45/Nangate45.lef");
+}
+
+class MiniCellTest : public testing::TestWithParam<test::And2Fixture>
+{
+ protected:
+  OpenDbCorpusCase corpus() const
+  {
+    return {.name = GetParam().name, .minimum_wire_count = 1, .minimum_path_count = 1,
+            .expected_counts = OpenDbCorpusCase::Counts{2, 3, 0}};
+  }
+};
+
+TEST_P(MiniCellTest, MatchesFrozenOpenDb)
+{
+  const auto& sample = GetParam();
+  const auto lefs = sample.lefs();
+  TechStore technology;
+  ASSERT_NO_THROW(LefTechImporter(technology).import(lefs));
+  LibraryStore library(technology.techRegistry());
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(lefs));
+  const auto geometry = readText(sample.root / "golden/and2.geometry.txt");
+  ASSERT_FALSE(geometry.empty()) << sample.root;
+  test::expectAnd2Library(technology, library, sample, geometry);
+  DesignStore source(technology.techRegistry(), library.libraryRegistry());
+  DefDesignImporter importer(source);
+  ASSERT_NO_THROW(importer.import(sample.root / "input/and2.def"));
+  EXPECT_TRUE(importer.diagnostics().empty());
+  test::expectAnd2Design(source, sample);
+  compareFrozenRoundTrip(corpus(), source, sample.root / "golden/and2.opendb.def");
+}
+
+TEST_P(MiniCellTest, MatchesLiveOpenDb)
+{
+  if (!hasOpenDbRuntime()) {
+    GTEST_SKIP() << "configure the OpenDB Python module or set OPENDB_TCL";
+  }
+  const auto& sample = GetParam();
+  TemporaryWorkspace workspace;
+  compareWithOpenDb(corpus(), sample.lefs(), sample.root / "input/and2.def", workspace,
+                    [&sample](const DesignStore& source, const DefDesignImporter& importer) {
+                      EXPECT_TRUE(importer.diagnostics().empty());
+                      test::expectAnd2Design(source, sample);
+                    });
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledTech, MiniCellTest, testing::Values(test::kSky130And2, test::kIhpAnd2),
+                         [](const testing::TestParamInfo<test::And2Fixture>& info) { return info.param.name; });
+
+const OpenDbCorpusCase kVirtualRoute{.name = "virtual_route",
+                                     .lef = "openroad/gscl45/input/gscl45nm.lef",
+                                     .def = "openroad/gscl45/input/virtual_route.def",
+                                     .minimum_wire_count = 1,
+                                     .minimum_path_count = 1,
+                                     .minimum_virtual_point_count = 1,
+                                     .root = OpenDbCorpusRoot::kBundled};
+const OpenDbCorpusCase kNdr{.name = "ndr",
+                            .lef = "openroad/gscl45/input/gscl45nm.lef",
+                            .def = "openroad/gscl45/input/ndr.def",
+                            .root = OpenDbCorpusRoot::kBundled,
+                            .repair_zero_diearea = true,
+                            .default_unspecified_pin_use_to_signal = true};
+const OpenDbCorpusCase kMultiPatterned{.name = "sky130hd_multi_patterned",
+                                       .lef = "openroad/sky130hd-multi-patterned/input/sky130hd_multi_patterned.tlef",
+                                       .def = "openroad/sky130hd-multi-patterned/input/sky130hd_multi_patterned.def",
+                                       .minimum_wire_count = 1,
+                                       .minimum_path_count = 1,
+                                       .root = OpenDbCorpusRoot::kBundled,
+                                       .ignore_unrepresented_wire_mask = true};
+
+class FrozenCorpusTest : public testing::TestWithParam<OpenDbCorpusCase>
+{
+};
+
+TEST_P(FrozenCorpusTest, MatchesFrozenOpenDb)
+{
+  const auto& sample = GetParam();
+  const std::filesystem::path root(ECCDB_FIXTURE_ROOT);
+  const auto input = root / sample.def;
+  TemporaryWorkspace workspace;
+  const auto effective_input = sample.repair_zero_diearea ? repairZeroDieArea(sample, input, workspace) : input;
+  TechStore technology;
+  ASSERT_NO_THROW(LefTechImporter(technology).import(root / sample.lef));
+  LibraryStore library(technology.techRegistry());
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(root / sample.lef));
+  DesignStore source(technology.techRegistry(), library.libraryRegistry());
+  ASSERT_NO_THROW(DefDesignImporter(source).import(effective_input));
+  if (sample.ignore_unrepresented_wire_mask) {
+    std::vector<uint32_t> masks;
+    const auto& routing = source.routingStorage();
+    for (const auto net : source.netlistStorage().regularNets()) {
+      for (const auto wire : routing.wires(net)) {
+        routing.forEachShape(wire, [&](DesignRouteShapeId, const DesignRouteShape&, const DesignRouteShapeAttributes* attributes) {
+          masks.push_back(attributes ? attributes->mask : 0u);
+        });
+      }
+    }
+    EXPECT_EQ(masks, (std::vector<uint32_t>{1u}));
+  }
+  compareFrozenRoundTrip(sample, source, input.parent_path().parent_path() / "golden" / (sample.name + ".opendb.def"));
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledCorpus, FrozenCorpusTest, testing::Values(kVirtualRoute, kNdr, kMultiPatterned),
+                         [](const testing::TestParamInfo<OpenDbCorpusCase>& info) { return info.param.name; });
+
+class IhpStageTest : public testing::TestWithParam<std::string>
+{
+};
+
+TEST_P(IhpStageTest, MatchesFrozenOpenDb)
+{
+  const auto& sample = test::kIhpAnd2;
+  const auto name = "stage_" + GetParam();
+  const bool placed = GetParam() != "floorplan";
+  const bool routed = GetParam() == "routed";
+  TechStore technology;
+  ASSERT_NO_THROW(LefTechImporter(technology).import(sample.lefs()));
+  LibraryStore library(technology.techRegistry());
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(sample.lefs()));
+  DesignStore source(technology.techRegistry(), library.libraryRegistry());
+  DefDesignImporter importer(source);
+  ASSERT_NO_THROW(importer.import(sample.root / "input" / (name + ".def")));
+  EXPECT_TRUE(importer.diagnostics().empty());
+  EXPECT_EQ(source.floorplanStorage().rowCount(), 2u);
+  EXPECT_EQ(source.floorplanStorage().trackGridCount(), 2u);
+  const auto& nets = source.netlistStorage();
+  ASSERT_EQ(nets.instanceCount(), 2u);
+  const auto driver = nets.findInstance("u0");
+  const auto sink = nets.findInstance("u1");
+  ASSERT_TRUE(driver);
+  ASSERT_TRUE(sink);
+  EXPECT_EQ(nets.instance(driver).placement_status, placed ? DesignPlacementStatus::kFixed : DesignPlacementStatus::kUnplaced);
+  EXPECT_EQ(nets.instance(sink).placement_status, placed ? DesignPlacementStatus::kPlaced : DesignPlacementStatus::kUnplaced);
+  EXPECT_EQ(nets.regularNets().size(), 1u);
+  EXPECT_EQ(nets.specialNets().size(), placed ? 2u : 0u);
+  EXPECT_EQ(nets.blockTermCount(), routed ? 2u : 0u);
+  const auto link = nets.findRegularNet("link");
+  ASSERT_TRUE(link);
+  EXPECT_EQ(source.routingStorage().wires(link).empty(), !routed);
+  if (placed) {
+    EXPECT_EQ(nets.instance(sink).orientation, DesignOrientation::kFN);
+    for (const auto& supply : {sample.power, sample.ground}) {
+      const auto net = nets.findSpecialNet(supply);
+      ASSERT_TRUE(net) << supply;
+      EXPECT_FALSE(source.routingStorage().wires(net).empty());
+      for (const auto instance : {driver, sink}) {
+        const auto terminal = nets.findInstanceTerm(instance, supply);
+        ASSERT_TRUE(terminal);
+        EXPECT_EQ(nets.specialNetForInstanceTerm(terminal), net);
+      }
+      if (routed) {
+        const auto pin = nets.findBlockTerm(supply == sample.power ? "VP" : "VG");
+        ASSERT_TRUE(pin);
+        EXPECT_EQ(nets.blockTerm(pin).special_net, net);
+      }
+    }
+  }
+  const auto coverage = routingCoverage(source);
+  EXPECT_EQ(coverage.path_count, routed ? 7u : placed ? 4u : 0u);
+  EXPECT_EQ(coverage.path_via_count, routed ? 3u : placed ? 1u : 0u);
+  compareFrozenRoundTrip(OpenDbCorpusCase{.name = name}, source, sample.root / "golden" / (name + ".opendb.def"));
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledCorpus, IhpStageTest, testing::Values("floorplan", "pdn", "routed"),
+                         [](const testing::TestParamInfo<std::string>& info) { return info.param; });
+
+void expectPreRouteMotif(const DesignStore& design, bool pinless)
+{
+  const auto& floorplan = design.floorplanStorage();
+  EXPECT_EQ(floorplan.rowCount(), 2u);
+  EXPECT_EQ(floorplan.trackGridCount(), 3u);
+  const auto south = floorplan.findRow("south");
+  ASSERT_TRUE(south);
+  EXPECT_EQ(floorplan.row(south).orientation, DesignOrientation::kFS);
+  EXPECT_EQ(floorplan.row(south).repeat_count_x, 30u);
+  std::vector<std::string> layers;
+  for (const auto id : floorplan.trackGrids()) {
+    const auto& track = floorplan.trackGrid(id);
+    ASSERT_EQ(track.layers.size(), 1u);
+    const auto layer = layerName(design, track.layers.front());
+    layers.push_back(layer);
+    EXPECT_EQ(track.axis, layer == "M2" ? DesignAxis::kX : DesignAxis::kY);
+    EXPECT_EQ(track.step, layer == "M1" ? 400 : (layer == "M2" ? 480 : 640));
+    if (layer == "M3") {
+      EXPECT_EQ(floorplan.trackCoordinates(id), (std::vector<int32_t>{320, 960, 1600, 2240, 2880, 3520, 4160}));
+    }
+  }
+  std::sort(layers.begin(), layers.end());
+  EXPECT_EQ(layers, (std::vector<std::string>{"M1", "M2", "M3"}));
+  const auto& nets = design.netlistStorage();
+  EXPECT_EQ(nets.instanceCount(), 3u);
+  EXPECT_EQ(nets.blockTermCount(), pinless ? 0u : 3u);
+  EXPECT_EQ(nets.regularNets().size(), 2u);
+  EXPECT_TRUE(nets.specialNets().empty());
+  EXPECT_EQ(design.routingStorage().wireCount(), 0u);
+  const auto tree = nets.findRegularNet("tree");
+  const auto input = nets.findRegularNet(pinless ? "floating" : "drive");
+  ASSERT_TRUE(tree);
+  ASSERT_TRUE(input);
+  EXPECT_EQ(nets.instanceTerms(tree).size(), 3u);
+  EXPECT_EQ(nets.instanceTerms(input).size(), 1u);
+  EXPECT_EQ(nets.blockTerms(tree).size(), pinless ? 0u : 2u);
+  if (!pinless) {
+    for (const auto* name : {"pad", "pi0"}) {
+      const auto instance = nets.findInstance(name);
+      ASSERT_TRUE(instance) << name;
+      const auto receiver = nets.findInstanceTerm(instance, "IN");
+      ASSERT_TRUE(receiver) << name;
+      EXPECT_EQ(nets.instanceTerm(receiver).net, tree);
+    }
+    for (const auto* name : {"west", "east_a", "east_b"}) {
+      const auto id = nets.findBlockTerm(name);
+      ASSERT_TRUE(id) << name;
+      const auto& port = nets.blockTerm(id);
+      const bool west = port.name == "west";
+      EXPECT_EQ(port.net, west ? input : tree);
+      ASSERT_EQ(port.pins.size(), 1u);
+      EXPECT_EQ(nets.blockPin(port.pins.front()).orientation, west ? DesignOrientation::kE : DesignOrientation::kW);
+    }
+  }
+}
+
+void expectRoutedMotif(const DesignStore& design, bool branches)
+{
+  const auto& routing = design.routingStorage();
+  const auto& nets = design.netlistStorage();
+  EXPECT_EQ(routing.wireCount(), branches ? 1u : 2u);
+  EXPECT_EQ(nets.blockTermCount(), branches ? 3u : 4u);
+  const auto check_net = [&](const char* name, std::size_t segments, const std::vector<std::string>& expected_vias,
+                             const std::vector<Rect>& rectangles) {
+    SCOPED_TRACE(name);
+    const auto net = nets.findRegularNet(name);
+    ASSERT_TRUE(net);
+    const auto wires = routing.wires(net);
+    ASSERT_EQ(wires.size(), 1u);
+    std::size_t segment_count = 0;
+    std::vector<std::string> vias;
+    std::vector<Rect> patches;
+    routing.forEachShape(wires.front(), [&](DesignRouteShapeId, const DesignRouteShape& shape, const DesignRouteShapeAttributes*) {
+      if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry)) {
+        const auto type = viaName(design, via->via);
+        vias.push_back(type);
+        EXPECT_EQ(layerName(design, shape.layer), type == "LOWER" ? "M1" : "M2");
+        EXPECT_EQ(layerName(design, via->exit_layer), type == "LOWER" ? "M2" : "M3");
+        const Point expected = branches ? (type == "LOWER" ? Point{4080, 1000} : Point{4080, 3520}) : Point{5520, 1400};
+        EXPECT_EQ(via->origin.position, expected);
+      } else if (const auto* patch = std::get_if<DesignRoutePatch>(&shape.geometry)) {
+        patches.push_back(patch->rectangle);
+      } else {
+        EXPECT_TRUE(std::holds_alternative<DesignRouteSegment>(shape.geometry));
+        ++segment_count;
+      }
+    });
+    EXPECT_EQ(segment_count, segments);
+    EXPECT_EQ(patches, rectangles);
+    EXPECT_EQ(vias, expected_vias);
+  };
+  if (branches) {
+    check_net("bus", 3u, {"LOWER", "UPPER"}, {});
+  } else {
+    check_net("trunk", 2u, {"LOWER"}, {{5200, 1320, 5680, 1480}, {5420, 1240, 5620, 1660}});
+    check_net("spur", 1u, {}, {{10360, 2720, 11000, 3040}});
+  }
+}
+
+class RouteMotifTest : public testing::TestWithParam<std::string>
+{
+};
+
+TEST_P(RouteMotifTest, MatchesFrozenOpenDb)
+{
+  const auto root = std::filesystem::path(ECCDB_FIXTURE_ROOT) / "synthetic/route-motifs";
+  const auto lef = root / "input/tech.lef";
+  TechStore technology;
+  ASSERT_NO_THROW(LefTechImporter(technology).import(lef));
+  LibraryStore library(technology.techRegistry());
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(lef));
+  DesignStore source(technology.techRegistry(), library.libraryRegistry());
+  DefDesignImporter importer(source);
+  const auto& name = GetParam();
+  ASSERT_NO_THROW(importer.import(root / "input" / (name + ".def")));
+  EXPECT_TRUE(importer.diagnostics().empty());
+  if (name == "pinless" || name == "fanout") {
+    expectPreRouteMotif(source, name == "pinless");
+  } else {
+    expectRoutedMotif(source, name == "branches");
+  }
+  compareFrozenRoundTrip(OpenDbCorpusCase{.name = name}, source, root / "golden" / (name + ".opendb.def"));
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledCorpus, RouteMotifTest, testing::Values("pinless", "fanout", "branches", "patches"),
+                         [](const testing::TestParamInfo<std::string>& info) { return info.param; });
+
+TEST(IspdFixtureTest, PrefersFlatFilesAndAcceptsSplitArchives)
+{
+  TemporaryWorkspace workspace;
+  const auto root = workspace.path("corpus");
+  const auto lef = root / "ispd19_test10/ispd19_test10.input.lef";
+  const auto def = root / "test10/def/12.t10.def";
+  const auto input = root / "input/ispd19_test10/ispd19_test10.input.lef";
+  const auto solution = root / "solutions/extracted/test10/def/12.t10.def";
+  const auto create = [](const std::filesystem::path& path) {
+    std::filesystem::create_directories(path.parent_path());
+    ASSERT_TRUE(std::ofstream(path)) << path;
+  };
+  create(input);
+  create(solution);
+  EXPECT_EQ(test::ispd19Inputs(root).lef, input);
+  EXPECT_EQ(test::ispd19Inputs(root).def, solution);
+  create(lef);
+  EXPECT_EQ(test::ispd19Inputs(root).lef, lef);
+  EXPECT_EQ(test::ispd19Inputs(root).def, solution);
+  create(def);
+  EXPECT_EQ(test::ispd19Inputs(root).lef, lef);
+  EXPECT_EQ(test::ispd19Inputs(root).def, def);
+}
+
+class OpenDbCorpusDifferentialTest : public testing::TestWithParam<OpenDbCorpusCase>
+{
+};
+
+TEST_P(OpenDbCorpusDifferentialTest, MatchesOpenDbNormalizedImportAndExportSemantics)
+{
+  if (!hasOpenDbRuntime()) {
+    GTEST_SKIP() << "configure the OpenDB Python module or set OPENDB_TCL";
+  }
+  const auto& test_case = GetParam();
+  if (test_case.large && test_case.root == OpenDbCorpusRoot::kOpenRoad && std::getenv("ECCDB_RUN_LARGE_DEF_TESTS") == nullptr) {
+    GTEST_SKIP() << "set ECCDB_RUN_LARGE_DEF_TESTS=1 to run the large OpenDB differential test";
+  }
+  const auto root = [&test_case] {
+    switch (test_case.root) {
+      case OpenDbCorpusRoot::kBundled:
+        return std::filesystem::path(ECCDB_FIXTURE_ROOT);
+      case OpenDbCorpusRoot::kOpenRoad:
+        return openRoadSource();
+      case OpenDbCorpusRoot::kIspd18:
+        return ispd18Source();
+      case OpenDbCorpusRoot::kIspd19:
+        return ispd19Source();
+    }
+    return std::filesystem::path{};
+  }();
+  if (root.empty() || !std::filesystem::is_directory(root)) {
+    ASSERT_NE(test_case.root, OpenDbCorpusRoot::kBundled) << root;
+    if (test_case.root == OpenDbCorpusRoot::kIspd18) {
+      GTEST_SKIP() << "set ECCDB_ISPD18_ROOT to the extracted ISPD 2018 benchmark root";
+    }
+    if (test_case.root == OpenDbCorpusRoot::kIspd19) {
+      GTEST_SKIP() << "set ECCDB_ISPD19_ROOT to the extracted ISPD 2019 benchmark root";
+    }
+    GTEST_SKIP() << "set OPENROAD_SOURCE_DIR to an OpenROAD source checkout";
+  }
+
+  auto lef = root / test_case.lef;
+  auto input_def = root / test_case.def;
+  if (test_case.root == OpenDbCorpusRoot::kIspd19) {
+    const auto inputs = test::ispd19Inputs(root);
+    lef = inputs.lef;
+    input_def = inputs.def;
+  }
+  ASSERT_TRUE(std::filesystem::is_regular_file(lef)) << lef;
+  ASSERT_TRUE(std::filesystem::is_regular_file(input_def)) << input_def;
+
+  TemporaryWorkspace workspace;
+  const auto effective_input_def = test_case.repair_zero_diearea ? repairZeroDieArea(test_case, input_def, workspace) : input_def;
+  std::vector<std::filesystem::path> lefs{lef};
+  if (!test_case.additional_lef.empty()) {
+    const auto additional_lef = root / test_case.additional_lef;
+    ASSERT_TRUE(std::filesystem::is_regular_file(additional_lef)) << additional_lef;
+    lefs.push_back(additional_lef);
+  }
+  compareWithOpenDb(test_case, lefs, effective_input_def, workspace);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     OpenRoadOdbData, OpenDbCorpusDifferentialTest,
     testing::Values(
-        OpenDbCorpusCase{.name = "virtual_route",
-                         .lef = "src/odb/test/data/gscl45nm.lef",
-                         .def = "src/odb/test/data/virtual_route.def",
-                         .minimum_wire_count = 1,
-                         .minimum_path_count = 1,
-                         .minimum_virtual_point_count = 1},
-        OpenDbCorpusCase{.name = "ndr",
-                         .lef = "src/odb/test/data/gscl45nm.lef",
-                         .def = "src/odb/test/data/ndr.def",
-                         .repair_zero_diearea = true,
-                         .default_unspecified_pin_use_to_signal = true},
-        OpenDbCorpusCase{.name = "sky130hd_multi_patterned",
-                         .lef = "src/odb/test/data/sky130hd/sky130hd_multi_patterned.tlef",
-                         .def = "src/odb/test/data/sky130hd_multi_patterned.def",
-                         .minimum_wire_count = 1,
-                         .minimum_path_count = 1,
-                         .ignore_unrepresented_wire_mask = true},
+        kVirtualRoute, kNdr, kMultiPatterned,
         OpenDbCorpusCase{.name = "gcd_floorplan", .lef = "src/gpl/test/nangate45.lef", .def = "src/odb/test/data/gcd/floorplan.def"},
         OpenDbCorpusCase{.name = "gcd_placed",
                          .lef = "src/gpl/test/nangate45.lef",
@@ -1606,8 +1961,6 @@ INSTANTIATE_TEST_SUITE_P(Ispd18, OpenDbCorpusDifferentialTest,
 INSTANTIATE_TEST_SUITE_P(
     Ispd19LargestTest10, OpenDbCorpusDifferentialTest,
     testing::Values(OpenDbCorpusCase{.name = "test10_team12",
-                                     .lef = "ispd19_test10/ispd19_test10.input.lef",
-                                     .def = "test10/def/12.t10.def",
                                      .minimum_wire_count = 800000,
                                      .minimum_path_count = 800000,
                                      .minimum_path_via_count = 1000000,

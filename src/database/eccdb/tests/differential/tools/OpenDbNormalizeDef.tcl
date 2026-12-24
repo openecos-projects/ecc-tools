@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 # Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
-if {$argc != 3} {
-  puts stderr "usage: OpenDbNormalizeDef.tcl input.lef input.def output.def"
+if {$argc < 3} {
+  puts stderr "usage: OpenDbNormalizeDef.tcl input.lef input.def output.def ?additional.lef ...?"
   exit 2
 }
 
@@ -13,6 +13,9 @@ set output_file [lindex $argv 2]
 if {[catch {
   set db [odb::dbDatabase_create]
   odb::read_lef $db $lef_file
+  foreach additional_lef [lrange $argv 3 end] {
+    odb::read_lef $db $additional_lef
+  }
   odb::read_def $db $def_file
   set chip [$db getChip]
   if {$chip == "NULL"} {

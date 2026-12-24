@@ -1,0 +1,24 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN sky130hd_turn ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 8000 8000 ) ;
+ROW ROW0 unithd 0 0 N DO 12 BY 1 STEP 460 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 2 ;
+    - IN + NET link + DIRECTION INPUT + USE SIGNAL
+      + PORT
+        + LAYER met1 ( -70 -70 ) ( 70 70 )
+        + FIXED ( 1150 1190 ) N ;
+    - OUT + NET link + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER met2 ( -70 -70 ) ( 70 70 )
+        + FIXED ( 4370 5950 ) N ;
+END PINS
+NETS 1 ;
+    - link ( PIN OUT ) ( PIN IN ) + USE SIGNAL
+      + ROUTED met1 ( 1150 1190 ) ( 4370 * ) M1M2_PR ( * 5950 ) ;
+END NETS
+END DESIGN

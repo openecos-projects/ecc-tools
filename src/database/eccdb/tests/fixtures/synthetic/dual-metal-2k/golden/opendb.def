@@ -1,0 +1,24 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN dual_metal_turn ;
+UNITS DISTANCE MICRONS 2000 ;
+DIEAREA ( 0 0 ) ( 8000 8000 ) ;
+ROW ROW0 FreePDK45_38x28_10R_NP_162NW_34O 0 0 N DO 12 BY 1 STEP 400 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 2 ;
+    - IN + NET link + DIRECTION INPUT + USE SIGNAL
+      + PORT
+        + LAYER metal1 ( -80 -80 ) ( 80 80 )
+        + FIXED ( 1000 1400 ) N ;
+    - OUT + NET link + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER metal2 ( -120 -120 ) ( 120 120 )
+        + FIXED ( 5800 6600 ) N ;
+END PINS
+NETS 1 ;
+    - link ( PIN OUT ) ( PIN IN ) + USE SIGNAL
+      + ROUTED metal1 ( 1000 1400 ) ( 5800 * ) via1_0 ( * 6600 ) ;
+END NETS
+END DESIGN

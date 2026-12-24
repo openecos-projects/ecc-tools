@@ -11,3 +11,6 @@ if(TARGET eccdb_lef_import AND TARGET eccdb_def_import AND TARGET eccdb_verilog_
   target_link_libraries(eccdb_sdk_consumer_test PRIVATE EccDB::sdk)
   add_test(NAME eccdb_sdk_consumer_test COMMAND eccdb_sdk_consumer_test)
 endif()
+
+get_property(sdk_tests DIRECTORY PROPERTY TESTS)
+set_tests_properties(${sdk_tests} PROPERTIES LABELS eccdb_core)

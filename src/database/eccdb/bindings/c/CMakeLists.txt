@@ -55,4 +55,8 @@ if(ECCDB_BUILD_TESTS)
       "${CMAKE_C_COMPILER}" "${ECCDB_PKG_CONFIG}" "${CMAKE_INSTALL_LIBDIR}" "${CMAKE_INSTALL_INCLUDEDIR}"
       "${_c_flags}")
   endif()
+  get_property(consumer_tests DIRECTORY PROPERTY TESTS)
+  if(consumer_tests)
+    set_tests_properties(${consumer_tests} PROPERTIES LABELS eccdb_core)
+  endif()
 endif()
