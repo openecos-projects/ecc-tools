@@ -204,6 +204,15 @@ TEST_F(RoutingLayerStorageTest, RejectsNonIncreasingCurrentDensityAxes)
   EXPECT_EQ(storage.ruleCount(layer), 0u);
 }
 
+TEST_F(RoutingLayerStorageTest, RejectsUnorderedFrequencyBeforePublishingCurrentDensity)
+{
+  const auto unordered = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW((void) storage.addCurrentDensityRule(layer, {.frequencies = {10, unordered, 30}, .table_entries = {1, 2, 3}}),
+               std::invalid_argument);
+  EXPECT_TRUE(storage.currentDensityRules(layer).empty());
+  EXPECT_EQ(storage.ruleCount(layer), 0u);
+}
+
 TEST_F(RoutingLayerStorageTest, ChecksLayerAndRuleTypesAndDetectsBrokenOwnership)
 {
   EXPECT_THROW((void) storage.createLayer({}, {}), std::invalid_argument);

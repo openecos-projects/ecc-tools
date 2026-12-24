@@ -161,6 +161,14 @@ TEST_F(CutLayerStorageTest, RollsBackPartiallyConstructedEntities)
   EXPECT_TRUE(storage.addSpacingRule(layer, {.spacing = 8}));
 }
 
+TEST_F(CutLayerStorageTest, FailedSingletonReferencePublicationLeavesLayerReusable)
+{
+  using Storage = TechCutLayerStorage;
+  checkSingletonPublicationRollback("ARRAY", &Storage::setArraySpacingRule, &Storage::arraySpacingRule);
+  checkSingletonPublicationRollback("EOL_ENCLOSURE", &Storage::setLef58EolEnclosureRule, &Storage::lef58EolEnclosureRule);
+  checkSingletonPublicationRollback("EOL_SPACING", &Storage::setLef58EolSpacingRule, &Storage::lef58EolSpacingRule);
+}
+
 TEST_F(CutLayerStorageTest, ValidatesSpacingQualifiersBeforeAttachingRules)
 {
   using namespace TechCutSpacingRuleFlag;
@@ -461,6 +469,16 @@ TEST_F(CutLayerStorageTest, ReturnsScalarCurrentDensity)
   EXPECT_DOUBLE_EQ(storage.currentDensityAt(id, 0.0, 0), 0.36);
 }
 
+TEST_F(CutLayerStorageTest, InterpolatesAdjacentIntegerCutAreasBeyondExactDoublePrecision)
+{
+  constexpr int64_t lower = int64_t{1} << 53;
+  const auto rule = storage.addCurrentDensityRule(
+      layer, {.signal = TechCutCurrentDensitySignal::kDc, .cut_areas = {lower, lower + 2}, .table_entries = {4, 8}});
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(rule, 0, lower), 4.0);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(rule, 0, lower + 1), 6.0);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(rule, 0, lower + 2), 8.0);
+}
+
 TEST_F(CutLayerStorageTest, RejectsInvalidCurrentDensityAxes)
 {
   TechCutCurrentDensityRule density;
@@ -469,6 +487,15 @@ TEST_F(CutLayerStorageTest, RejectsInvalidCurrentDensityAxes)
   density.table_entries = {1.0, 2.0};
 
   EXPECT_THROW((void) storage.addCurrentDensityRule(layer, std::move(density)), std::invalid_argument);
+  EXPECT_EQ(storage.ruleCount(layer), 0u);
+}
+
+TEST_F(CutLayerStorageTest, RejectsUnorderedFrequencyBeforePublishingCurrentDensity)
+{
+  const auto unordered = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW((void) storage.addCurrentDensityRule(layer, {.frequencies = {10, unordered, 30}, .table_entries = {1, 2, 3}}),
+               std::invalid_argument);
+  EXPECT_TRUE(storage.currentDensityRules(layer).empty());
   EXPECT_EQ(storage.ruleCount(layer), 0u);
 }
 
