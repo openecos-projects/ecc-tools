@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "antenna/AntennaService.h"
@@ -194,6 +195,102 @@ TEST(AbstractLefExporterTest, PreservesExistingSupplyPortAndSeparatesDomainsWith
   EXPECT_LT(text.find("RECT 0 0.3 1 0.4 ;", second_pin), text.find("  OBS\n"));
 }
 
+TEST(AbstractLefExporterTest, AssignsStripesToTheFirstMatchingUnplacedSupplyPinByName)
+{
+  ChipSession session;
+  const auto metal = initTechnology(session.technology());
+  auto& design = session.design();
+  design.globalStorage().setInfo({.name = "island", .database_units_per_micron = 1000});
+  design.globalStorage().setDieArea({.boundary = {{0, 0}, {1000, 1000}}});
+  auto& nets = design.netlistStorage();
+  const auto supply = nets.createSpecialNet({.name = "VDD", .use = DesignSignalUse::kPower});
+  const auto regular = nets.createBlockTerm({.name = "A_SENSE", .use = DesignSignalUse::kSignal});
+  nets.connect(regular, supply);
+  for (const auto* name : {"Z_PAD", "B_PAD", "M_PAD"}) {
+    const auto term = nets.createBlockTerm({.name = name, .use = DesignSignalUse::kPower},
+                                            {{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
+                                              .placement_status = DesignPlacementStatus::kUnplaced,
+                                              .rectangles = {{.layer = TechLayerId{metal.entity()}, .rectangle = {0, 0, 10, 10}}}},
+                                             {.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
+                                              .placement_status = DesignPlacementStatus::kFixed}});
+    nets.connect(term, supply);
+  }
+  static_cast<void>(design.routingStorage().appendNetShape(supply, DesignNetRectangle{.layer = metal, .rectangle = {0, 200, 1000, 300}}));
+  std::ostringstream output;
+  AbstractLefExporter::write(output, session.technology(), session.library(), design);
+  const auto text = output.str();
+  EXPECT_NE(text.find("PIN B_PAD\n    DIRECTION INOUT ;\n    USE POWER ;\n    PORT\n      LAYER M1 ;\n      RECT 0 0.2 1 0.3 ;"),
+            std::string::npos);
+  EXPECT_NE(text.find("PIN M_PAD\n    USE POWER ;\n  END M_PAD"), std::string::npos);
+  EXPECT_NE(text.find("PIN Z_PAD\n    USE POWER ;\n  END Z_PAD"), std::string::npos);
+  EXPECT_EQ(text.find("vdd_stripe_generate"), std::string::npos);
+}
+
+TEST(AbstractLefExporterTest, NormalizesDomainNamesAndLimitsObstructionsToTheSupplyLayerInterval)
+{
+  ChipSession session;
+  auto& tech = session.technology();
+  initTechnology(tech);
+  const auto cut = tech.createCutLayer({.name = "V1"});
+  const auto middle = tech.createRoutingLayer({.name = "M2"}, {.direction = TechRoutingDirection::kVertical});
+  static_cast<void>(tech.createRoutingLayer({.name = "M3"}, {.direction = TechRoutingDirection::kHorizontal}));
+  auto& design = session.design();
+  design.globalStorage().setInfo({.name = "domains", .database_units_per_micron = 1000});
+  design.globalStorage().setDieArea({.boundary = {{0, 0}, {1000, 1000}}});
+  auto& nets = design.netlistStorage();
+  auto& routes = design.routingStorage();
+  const auto left = nets.createSpecialNet({.name = "A0:z{9", .use = DesignSignalUse::kGround});
+  const auto right = nets.createSpecialNet({.name = "Z9/a_0", .use = DesignSignalUse::kGround});
+  static_cast<void>(routes.appendNetShape(left, DesignNetRectangle{.layer = middle, .rectangle = {0, 0, 200, 1000}}));
+  static_cast<void>(routes.appendNetShape(right, DesignNetRectangle{.layer = middle, .rectangle = {800, 0, 1000, 1000}}));
+  const TechLayerId cut_layer{cut.entity()};
+  static_cast<void>(nets.createBlockTerm({.name = "SENSE"}, {{.flags = DesignBlockPinFlag::kHasPlacement,
+                                                             .placement_status = DesignPlacementStatus::kFixed,
+                                                             .rectangles = {{.layer = cut_layer, .rectangle = {300, 20, 350, 90}}},
+                                                             .polygons = {{.layer = cut_layer, .points = {{400, 20}, {420, 20}, {420, 50}}}}}}));
+  std::ostringstream output;
+  AbstractLefExporter::write(output, tech, session.library(), design);
+  const auto text = output.str();
+  EXPECT_NE(text.find("PIN vss_stripe_generate_A0_z_9\n"), std::string::npos);
+  EXPECT_NE(text.find("PIN vss_stripe_generate_Z9_a_0\n"), std::string::npos);
+  EXPECT_NE(text.find("  OBS\n      LAYER M2 ;\n      RECT 0.2 0 0.8 1 ;\n  END\n"), std::string::npos);
+}
+
+TEST(AbstractLefExporterTest, RejectsDiagonalSupplyEdgesAndRecoversWithManhattanSegments)
+{
+  ChipSession session;
+  const auto metal = initTechnology(session.technology());
+  auto& design = session.design();
+  design.globalStorage().setInfo({.name = "block", .database_units_per_micron = 1000});
+  design.globalStorage().setDieArea({.boundary = {{0, 0}, {1000, 1000}}});
+  auto& routes = design.routingStorage();
+  const auto supply = design.netlistStorage().createSpecialNet({.name = "VDD", .use = DesignSignalUse::kPower});
+  const auto emit = [&] {
+    std::ostringstream output;
+    AbstractLefExporter::write(output, session.technology(), session.library(), design);
+    return output.str();
+  };
+  const auto triangle = routes.appendNetShape(supply, DesignNetPolygon{.layer = metal, .points = {{100, 100}, {300, 100}, {300, 300}}});
+  EXPECT_THROW(emit(), std::invalid_argument);
+  ASSERT_TRUE(routes.destroyNetShape(supply, triangle));
+  const auto wire = routes.createWire({.net = supply});
+  const auto segment = [&](Point end) {
+    return routes.createShape(wire, {.layer = metal,
+                                     .flags = DesignWirePathFlag::kHasWidth,
+                                     .geometry = DesignRouteSegment{.begin = {.position = {100, 100}}, .end = {.position = end}}},
+                              DesignRouteShapeAttributes{.width = 100});
+  };
+  const auto diagonal = segment({300, 300});
+  EXPECT_THROW(emit(), std::invalid_argument);
+  ASSERT_TRUE(routes.destroyShape(diagonal));
+  static_cast<void>(segment({900, 100}));
+  static_cast<void>(routes.createShape(wire, {.layer = metal,
+                                             .flags = DesignWirePathFlag::kHasWidth,
+                                             .geometry = DesignRoutePoint{.point = {.position = {600, 600}}}},
+                                      DesignRouteShapeAttributes{.width = 100}));
+  EXPECT_NE(emit().find("RECT 0.1 0.05 0.9 0.15 ;"), std::string::npos);
+}
+
 TEST(AbstractLefExporterTest, ClipsStripesToNonRectangularDieWithoutObstructingAccess)
 {
   ChipSession session;
@@ -345,6 +442,59 @@ class AbstractPinAntennaTest : public testing::Test
   }
 };
 
+TEST_F(AbstractPinAntennaTest, EmitsOnlyUnloadedNetlistInputsAndExcludesSupplyPins)
+{
+  auto& netlist = session.design().netlistStorage();
+  auto pin = netlist.blockTerm(port);
+  pin.direction = DesignBlockTermDirection::kFeedThru;
+  netlist.updateBlockTerm(port, pin);
+  EXPECT_NE(emit().find("DIRECTION FEEDTHRU ;"), std::string::npos);
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  pin.direction = DesignBlockTermDirection::kInput;
+  for (const auto use : {DesignSignalUse::kGround, DesignSignalUse::kPower}) {
+    pin.use = use;
+    netlist.updateBlockTerm(port, pin);
+    EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  }
+  pin.use = DesignSignalUse::kAnalog;
+  netlist.updateBlockTerm(port, pin);
+  EXPECT_NE(emit().find("ANTENNADIFFAREA 0 ;"), std::string::npos);
+  auto properties = netlist.net(net);
+  properties.source = DesignNetSource::kNone;
+  netlist.updateNet(net, properties);
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  properties.source = DesignNetSource::kNetlist;
+  properties.use = DesignSignalUse::kGround;
+  netlist.updateNet(net, properties);
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+}
+
+TEST_F(AbstractPinAntennaTest, IgnoresPlacementBlockagesAndReportsFailedWrites)
+{
+  auto& design = session.design();
+  static_cast<void>(design.constraintStorage().createBlockage(
+      {.kind = DesignBlockageKind::kPlacement, .geometry = {.rects = {{20, 30, 200, 300}}}}));
+  EXPECT_EQ(emit().find("  OBS\n"), std::string::npos);
+  std::ostringstream output;
+  output.setstate(std::ios::badbit);
+  EXPECT_THROW(AbstractLefExporter::write(output, session.technology(), session.library(), design), std::runtime_error);
+  EXPECT_THROW(AbstractLefExporter::write(std::filesystem::temp_directory_path(), session.technology(), session.library(), design),
+               std::runtime_error);
+}
+
+TEST_F(AbstractPinAntennaTest, ExcludesPartialMetalAndRejectsUnknownOxideLayers)
+{
+  const auto term = addLoad("mixed");
+  antennas.setMasterTermAntenna(term, {.values = {{.metric = AntennaMetric::kPartialMetalArea, .value = 0.5}}});
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  antennas.setMasterTermAntenna(term, {.values = {{.metric = AntennaMetric::kPartialMetalArea, .value = 0.5},
+                                                  {.metric = AntennaMetric::kDiffArea, .value = 0.25}}});
+  EXPECT_NE(emit().find("ANTENNADIFFAREA 0.25 ;"), std::string::npos);
+  antennas.setMasterTermAntennaModel(term, {.oxide = "OXIDE2",
+                                            .layer_values = {{.metric = AntennaMetric::kGateArea, .layer = "absent", .value = 0.5}}});
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+}
+
 TEST_F(AbstractPinAntennaTest, ReimportsTerminalLoadsByMetricAndLayer)
 {
   for (const auto* name : {"a", "b"}) {
@@ -428,6 +578,53 @@ TEST_F(AbstractPinAntennaTest, KeepsExplicitZeroAndRejectsUnknownLayers)
   EXPECT_NE(emit().find("ANTENNADIFFAREA 0 ;"), std::string::npos);
   antennas.setMasterTermAntenna(term, {.layer_values = {{.metric = AntennaMetric::kDiffArea, .layer = "missing", .value = 0.5}}});
   EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+}
+
+TEST_F(AbstractPinAntennaTest, RejectsNegativeOrNonFiniteLoadsWithoutWritingPartialAreas)
+{
+  antennas.setMasterTermAntenna(addLoad("known"), {.values = {{.metric = AntennaMetric::kDiffArea, .value = 0.5}}});
+  const auto second = addLoad("second");
+  for (const auto invalid : {-0.25, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    SCOPED_TRACE(invalid);
+    antennas.setMasterTermAntenna(second, {.values = {{.metric = AntennaMetric::kDiffArea, .value = invalid}}});
+    EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+    antennas.setMasterTermAntenna(second, {.values = {{.metric = AntennaMetric::kDiffArea, .value = 0.125}},
+                                           .models = {{.oxide = "OXIDE2",
+                                                       .layer_values = {{.metric = AntennaMetric::kGateArea, .layer = "M1", .value = invalid}}}}});
+    EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  }
+  antennas.setMasterTermAntenna(second, {.values = {{.metric = AntennaMetric::kDiffArea, .value = 0.125}}});
+  EXPECT_NE(emit().find("ANTENNADIFFAREA 0.625 ;"), std::string::npos);
+}
+
+TEST_F(AbstractPinAntennaTest, PreservesQualifiedZeroBeforeFirstPositiveLayer)
+{
+  ASSERT_TRUE(session.technology().createRoutingLayer({.name = "M2"}, {.direction = TechRoutingDirection::kVertical}));
+  antennas.setMasterTermAntenna(addLoad("child"), {.layer_values = {{.metric = AntennaMetric::kGateArea, .layer = "M2", .value = 0.25},
+                                                                    {.metric = AntennaMetric::kGateArea, .layer = "M1", .value = 0}}});
+  EXPECT_NE(emit().find("    ANTENNAMODEL OXIDE1 ;\n    ANTENNAGATEAREA 0 LAYER M1 ;\n    ANTENNAGATEAREA 0.25 LAYER M2 ;\n"),
+            std::string::npos);
+}
+
+TEST_F(AbstractPinAntennaTest, ReportsKnownLoadOnlyWhilePortHasAnExclusiveRegularNet)
+{
+  antennas.setMasterTermAntenna(addLoad("known"), {.values = {{.metric = AntennaMetric::kDiffArea, .value = 0.5}}});
+  const auto special = connectivity.createNet({.name = "clock", .use = DesignSignalUse::kClock}, true);
+  const auto& nets = session.design().netlistStorage();
+  EXPECT_NE(emit().find("ANTENNADIFFAREA 0.5 ;"), std::string::npos);
+  connectivity.connect(port, special);
+  ASSERT_EQ(nets.blockTerm(port).net, net);
+  ASSERT_EQ(nets.blockTerm(port).special_net, special);
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  connectivity.disconnect(port, net);
+  ASSERT_FALSE(nets.blockTerm(port).net);
+  ASSERT_EQ(nets.blockTerm(port).special_net, special);
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  connectivity.disconnect(port, special);
+  EXPECT_FALSE(nets.blockTerm(port).special_net);
+  EXPECT_EQ(emit().find("ANTENNA"), std::string::npos);
+  connectivity.connect(port, net);
+  EXPECT_NE(emit().find("ANTENNADIFFAREA 0.5 ;"), std::string::npos);
 }
 
 TEST_F(AbstractPinAntennaTest, DoesNotDuplicateLoadsOnSharedPorts)

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,7 +17,10 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "And2Fixture.h"
+#include "IspdFixture.h"
 #include "design/DesignStore.h"
 #include "design/GeometryTransform.h"
 #include "binary/BinaryDatabaseExporter.h"
@@ -33,6 +37,8 @@
 #include "binary/v3/BinaryV3Archive.h"
 #include "binary/v3/ArchiveSection.h"
 #include "binary/v3/Projection.h"
+#include "session/ClockTreePack.h"
+#include "session/SignoffDrcPack.h"
 #include "tech/TechStore.h"
 
 namespace eccdb {
@@ -288,6 +294,163 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsCutBlockageInV3Floorplan)
   const auto& blockage = restored->design().constraintStorage().blockage(id);
   EXPECT_EQ(blockage.layer, restored->technology().findLayer("V1"));
   EXPECT_EQ(blockage.spacing, 17);
+}
+
+struct PackArchive
+{
+  TemporaryFile file{"pack", ".edb"};
+  binary_v3::BinaryV3FileHeader header;
+  std::vector<binary_v3::BinaryV3Chunk> chunks;
+
+  explicit PackArchive(const ChipSession& session)
+      : header(binary_v3::BinaryV3Archive::save(file.path(), session, binary_v3::BinaryDomainKind::kBundle,
+                                               {binary_v3::BinaryCodec::kNone})),
+        chunks(binary_v3::BinaryV3Reader(file.path()).load())
+  {
+  }
+
+  std::vector<char>& bytes(binary_v3::BinaryV3ChunkType type)
+  {
+    for (auto& chunk : chunks) {
+      if (chunk.entry.chunk_type == static_cast<uint32_t>(type)) return chunk.bytes;
+    }
+    throw std::runtime_error("missing pack in test archive");
+  }
+
+  std::unique_ptr<ChipSession> rewriteAndLoad() const
+  {
+    binary_v3::BinaryV3Writer::write(file.path(), binary_v3::BinaryDomainKind::kBundle, chunks,
+                                     {binary_v3::BinaryCodec::kNone}, header.dep_tech_hash, header.dep_lib_hash);
+    return binary_v3::BinaryV3Archive::load(file.path());
+  }
+
+  void expectRejected(std::string_view diagnostic) const
+  {
+    try {
+      rewriteAndLoad();
+      ADD_FAILURE() << "accepted invalid pack: " << diagnostic;
+    } catch (const std::runtime_error& error) {
+      EXPECT_EQ(std::string_view{error.what()}, diagnostic);
+    }
+  }
+};
+
+TEST(DesignBinaryDatabaseArchiveTest, RejectsInvalidDrcSlicesAndSymbolsThenReloadsTheRepairedPack)
+{
+  using namespace binary_v3;
+  ChipSession session;
+  auto drc = std::make_unique<SignoffDrcPack>();
+  const auto type = session.symbols().intern("spacing");
+  const auto layer = session.symbols().intern("M1");
+  drc->violations.push_back({.type = type, .net_indices = {-1}});
+  drc->violations.push_back({.layer = layer, .net_indices = {0}});
+  drc->violations.push_back({.type = type, .layer = layer, .required_size = 20, .is_routing = false});
+  session.attachPack(std::move(drc));
+  PackArchive archive(session);
+  auto& bytes = archive.bytes(BinaryV3ChunkType::kPackDrcPod);
+  const binary_v3::detail::ChunkView view(bytes);
+  const auto header = view.at<DrcHeader>();
+  const auto rows = view.table<DrcViolationPod>(header.violations);
+  ASSERT_EQ(rows.size(), 3u);
+  ASSERT_EQ(rows.back().net_first, 2u);
+  ASSERT_EQ(rows.back().net_count, 0u);
+  const auto offset = header.violations.offset + (rows.size() - 1) * header.violations.stride;
+  const auto reject = [&](uint32_t DrcViolationPod::*field, uint32_t value) {
+    auto invalid = rows.back();
+    invalid.*field = value;
+    std::memcpy(bytes.data() + offset, &invalid, sizeof(invalid));
+    archive.expectRejected("invalid Binary v3 DRC index or symbol");
+  };
+  reject(&DrcViolationPod::net_first, 3);
+  reject(&DrcViolationPod::net_count, 1);
+  reject(&DrcViolationPod::type_sym, UINT32_MAX);
+  reject(&DrcViolationPod::layer_sym, UINT32_MAX);
+
+  std::memcpy(bytes.data() + offset, &rows.back(), sizeof(DrcViolationPod));
+  const auto restored = archive.rewriteAndLoad();
+  const auto* pack = restored->findPack<SignoffDrcPack>();
+  ASSERT_NE(pack, nullptr);
+  ASSERT_EQ(pack->violations.size(), 3u);
+  EXPECT_EQ(pack->violations[0].layer, SymbolId::kInvalid);
+  EXPECT_EQ(pack->violations[0].net_indices, std::vector<int32_t>{-1});
+  EXPECT_EQ(pack->violations[1].type, SymbolId::kInvalid);
+  EXPECT_EQ(pack->violations[1].net_indices, std::vector<int32_t>{0});
+  const auto& last = pack->violations.back();
+  EXPECT_TRUE(last.net_indices.empty());
+  EXPECT_EQ(restored->symbols().view(last.type), "spacing");
+  EXPECT_EQ(restored->symbols().view(last.layer), "M1");
+  EXPECT_EQ(last.required_size, 20);
+  EXPECT_FALSE(last.is_routing);
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, RejectsUnknownClockSchemaAndOversizedTablesBeforeRetry)
+{
+  ChipSession session;
+  auto clock = std::make_unique<ClockTreePack>();
+  clock->nodes.push_back({.node_id = 0, .flags = kClockNodeRoot});
+  clock->nodes.push_back({.node_id = 1, .flags = kClockNodeSink});
+  clock->timing.push_back({.node_id = 1, .flags = kClockTimingPredecessorValid, .predecessor_node = 0});
+  session.attachPack(std::move(clock));
+  PackArchive archive(session);
+  auto& bytes = archive.bytes(binary_v3::BinaryV3ChunkType::kPackClockTreePod);
+  const auto valid = binary_v3::detail::ChunkView(bytes).at<binary_v3::ClockTreeMetaRecord>();
+  auto changed = valid;
+  ++changed.schema_version;
+  std::memcpy(bytes.data(), &changed, sizeof(changed));
+  archive.expectRejected("unsupported Binary v3 clock tree schema");
+  using Meta = binary_v3::ClockTreeMetaRecord;
+  for (const auto field : {&Meta::node_count, &Meta::edge_count, &Meta::timing_count}) {
+    changed = valid;
+    changed.*field = uint64_t{UINT32_MAX} + 1;
+    std::memcpy(bytes.data(), &changed, sizeof(changed));
+    archive.expectRejected("invalid Binary v3 clock tree count");
+  }
+  std::memcpy(bytes.data(), &valid, sizeof(valid));
+  const auto restored = archive.rewriteAndLoad();
+  const auto* pack = restored->findPack<ClockTreePack>();
+  ASSERT_NE(pack, nullptr);
+  EXPECT_TRUE(pack->strings.empty());
+  EXPECT_EQ(pack->nodes.size(), 2u);
+  ASSERT_EQ(pack->timing.size(), 1u);
+  EXPECT_EQ(pack->timing.front().predecessor_node, 0u);
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, RejectsUnserializablePacksWithoutReplacingAnExistingBundle)
+{
+  class ExtensionPack final : public DomainPack
+  {
+   public:
+    explicit ExtensionPack(DomainPackKind kind) : _kind(kind) {}
+    DomainPackKind kind() const noexcept override { return _kind; }
+
+   private:
+    void clearRecords() noexcept override {}
+    DomainPackKind _kind;
+  };
+
+  using binary_v3::BinaryV3Archive;
+  ChipSession session;
+  const TemporaryFile file{"unsupported-pack", ".edb"};
+  session.attachPack(std::make_unique<ClockTreePack>());
+  BinaryV3Archive::save(file.path(), session);
+  session.findPack<ClockTreePack>()->meta.schema_version = kClockTreeSchemaVersion + 1;
+  EXPECT_THROW(BinaryV3Archive::save(file.path(), session), std::runtime_error);
+  session.removePack(DomainPackKind::kClockTree);
+  for (const auto kind : {DomainPackKind::kTiming, DomainPackKind::kPower, DomainPackKind::kParasitic,
+                          DomainPackKind::kSignoff, DomainPackKind::kClockTree}) {
+    SCOPED_TRACE(static_cast<uint16_t>(kind));
+    session.attachPack(std::make_unique<ExtensionPack>(kind));
+    EXPECT_THROW(BinaryV3Archive::save(file.path(), session), std::runtime_error);
+    EXPECT_NE(session.removePack(kind), nullptr);
+  }
+  const auto original = BinaryV3Archive::load(file.path());
+  ASSERT_NE(original->findPack<ClockTreePack>(), nullptr);
+  EXPECT_EQ(original->findPack<ClockTreePack>()->meta.schema_version, kClockTreeSchemaVersion);
+  session.attachPack(std::make_unique<SignoffDrcPack>());
+  BinaryV3Archive::save(file.path(), session);
+  const auto retried = BinaryV3Archive::load(file.path());
+  EXPECT_NE(retried->findPack<SignoffDrcPack>(), nullptr);
+  EXPECT_EQ(retried->findPack<ClockTreePack>(), nullptr);
 }
 
 TEST(DesignBinaryDatabaseArchiveTest, OwnerSpecialNetSnapshotsPreserveIdsAndCountersWithoutPrimitivePools)
@@ -781,6 +944,161 @@ TEST(DesignBinaryDatabaseArchiveTest, RejectsLegacyDesignSchemas)
   }
 }
 
+class And2DesignArchiveTest : public testing::TestWithParam<test::And2Fixture>
+{
+};
+
+TEST_P(And2DesignArchiveTest, BinaryFixedPoint)
+{
+  const auto& sample = GetParam();
+  const auto lefs = sample.lefs();
+  ChipSession source;
+  LefTechImporter(source.technology()).import(lefs);
+  LefLibraryImporter(source.technology(), source.library()).import(lefs);
+  DefDesignImporter importer(source.design());
+  importer.import(sample.root / "input/and2.def");
+  ASSERT_TRUE(importer.diagnostics().empty());
+  ASSERT_EQ(source.design().routingStorage().wireCount(), 1u);
+  const auto expected = test::makeDesignSemanticSnapshot(source.design());
+  const auto expected_def = DefDesignExporter(source.design()).exportText();
+
+  const TemporaryFile binary{sample.name + "-design", ".edb"};
+  const TemporaryFile fixed{sample.name + "-design-fixed", ".edb"};
+  BinaryDatabaseExporter::saveDesign(binary.path(), source.design());
+  const auto restored = BinaryDatabaseImporter::loadDesign(binary.path(), source.technology(), source.library());
+  EXPECT_NO_THROW(restored->validate());
+  test::expectAnd2Design(*restored, sample);
+  EXPECT_EQ(test::makeDesignSemanticSnapshot(*restored), expected);
+  EXPECT_EQ(DefDesignExporter(*restored).exportText(), expected_def);
+
+  BinaryDatabaseExporter::saveDesign(fixed.path(), *restored);
+  expectSameFile(binary.path(), fixed.path());
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledArchive, And2DesignArchiveTest, testing::Values(test::kSky130And2, test::kIhpAnd2),
+                         [](const testing::TestParamInfo<test::And2Fixture>& info) { return info.param.name; });
+
+std::vector<std::string> orderedRouteShapeKeys(const DesignStore& design, DesignWireId wire_id)
+{
+  std::vector<std::string> keys;
+  const auto& routing = design.routingStorage();
+  const auto& wire = routing.wire(wire_id);
+  routing.forEachShape(wire_id, [&](DesignRouteShapeId, const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) {
+    test::detail::SemanticKey key;
+    test::detail::appendWireShapeSemantics(key, design, wire, shape, attributes);
+    key.unsignedValue(attributes != nullptr);
+    key.unsignedValue(shape.source_path);
+    key.unsignedValue(shape.geometry.index());
+    const auto append_point = [&](const DesignWirePoint& point) {
+      key.point(point.position);
+      key.unsignedValue(point.flags);
+      key.signedValue(point.extension);
+    };
+    if (const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry)) {
+      append_point(segment->begin);
+      append_point(segment->end);
+    } else if (const auto* placed_via = std::get_if<DesignRouteVia>(&shape.geometry)) {
+      const auto& via = placed_via->via;
+      append_point(placed_via->origin);
+      key.text(test::detail::layerName(design, placed_via->exit_layer));
+      key.unsignedValue(static_cast<bool>(via.tech_via));
+      key.text(test::detail::viaName(design, via.tech_via, via.design_via));
+      key.unsignedValue(static_cast<uint8_t>(via.orientation));
+      key.unsignedValue(via.flags);
+      key.unsignedValue(via.top_mask);
+      key.unsignedValue(via.cut_mask);
+      key.unsignedValue(via.bottom_mask);
+      key.unsignedValue(via.rows);
+      key.unsignedValue(via.columns);
+      key.signedValue(via.step_x);
+      key.signedValue(via.step_y);
+    } else if (const auto* patch = std::get_if<DesignRoutePatch>(&shape.geometry)) {
+      append_point(patch->anchor);
+      key.rectangle(patch->rectangle);
+    } else {
+      append_point(std::get<DesignRoutePoint>(shape.geometry).point);
+    }
+    keys.push_back(key.str());
+  });
+  return keys;
+}
+
+struct RouteMotif
+{
+  const char* name;
+  const char* def_file;
+  std::size_t wires;
+  std::size_t shapes;
+  std::size_t vias;
+  std::size_t rectangles;
+};
+
+void PrintTo(const RouteMotif& sample, std::ostream* output)
+{
+  *output << sample.name;
+}
+
+class RouteMotifDesignArchiveTest : public testing::TestWithParam<RouteMotif>
+{
+};
+
+TEST_P(RouteMotifDesignArchiveTest, BinaryFixedPoint)
+{
+  const auto& sample = GetParam();
+  const auto inputs = std::filesystem::path(ECCDB_FIXTURE_ROOT) / "synthetic/route-motifs/input";
+  const auto lef = inputs / "tech.lef";
+  ChipSession source;
+  LefTechImporter(source.technology()).import(lef);
+  LefLibraryImporter(source.technology(), source.library()).import(lef);
+  DefDesignImporter importer(source.design());
+  importer.import(inputs / sample.def_file);
+  ASSERT_TRUE(importer.diagnostics().empty());
+
+  const auto& source_routing = source.design().routingStorage();
+  const auto expected_statistics = source_routing.routingStatistics();
+  EXPECT_EQ(source_routing.wireCount(), sample.wires);
+  EXPECT_EQ(expected_statistics.shapes.count, sample.shapes);
+  EXPECT_EQ(expected_statistics.wire_shape_ids.count, sample.shapes);
+  EXPECT_EQ(expected_statistics.vias.count, sample.vias);
+  EXPECT_EQ(expected_statistics.rectangles.count, sample.rectangles);
+
+  const TemporaryFile binary{sample.name, ".edb"};
+  const TemporaryFile fixed{std::string(sample.name) + "-fixed", ".edb"};
+  BinaryDatabaseExporter::saveDesign(binary.path(), source.design());
+  const auto restored = BinaryDatabaseImporter::loadDesign(binary.path(), source.technology(), source.library());
+  EXPECT_NO_THROW(restored->validate());
+  EXPECT_EQ(test::makeDesignSemanticSnapshot(*restored), test::makeDesignSemanticSnapshot(source.design()));
+  EXPECT_EQ(DefDesignExporter(*restored).exportText(), DefDesignExporter(source.design()).exportText());
+
+  const auto& restored_routing = restored->routingStorage();
+  const auto actual_statistics = restored_routing.routingStatistics();
+  EXPECT_EQ(restored_routing.wireCount(), source_routing.wireCount());
+  EXPECT_EQ(actual_statistics.shapes.count, expected_statistics.shapes.count);
+  EXPECT_EQ(actual_statistics.wire_shape_ids.count, expected_statistics.wire_shape_ids.count);
+  EXPECT_EQ(actual_statistics.paths.count, expected_statistics.paths.count);
+  EXPECT_EQ(actual_statistics.path_extras.count, expected_statistics.path_extras.count);
+  EXPECT_EQ(actual_statistics.points.count, expected_statistics.points.count);
+  EXPECT_EQ(actual_statistics.vias.count, expected_statistics.vias.count);
+  EXPECT_EQ(actual_statistics.rectangles.count, expected_statistics.rectangles.count);
+
+  const auto wires = source_routing.wiresInNetOrder();
+  ASSERT_EQ(restored_routing.wiresInNetOrder(), wires);
+  for (const auto wire_id : wires) {
+    const auto& source_wire = source_routing.wire(wire_id);
+    SCOPED_TRACE(test::detail::netName(source.design(), source_wire.net));
+    EXPECT_EQ(restored_routing.wire(wire_id).net, source_wire.net);
+    EXPECT_EQ(orderedRouteShapeKeys(*restored, wire_id), orderedRouteShapeKeys(source.design(), wire_id));
+  }
+
+  BinaryDatabaseExporter::saveDesign(fixed.path(), *restored);
+  expectSameFile(binary.path(), fixed.path());
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledArchive, RouteMotifDesignArchiveTest,
+                         testing::Values(RouteMotif{"Branches", "branches.def", 1, 5, 2, 0},
+                                         RouteMotif{"Patches", "patches.def", 2, 7, 1, 3}),
+                         [](const testing::TestParamInfo<RouteMotif>& info) { return info.param.name; });
+
 TEST(DesignBinaryDatabaseArchiveTest, LargeIspd19ShapeRoutingReachesByteExactFixedPoint)
 {
   using Clock = std::chrono::steady_clock;
@@ -795,8 +1113,7 @@ TEST(DesignBinaryDatabaseArchiveTest, LargeIspd19ShapeRoutingReachesByteExactFix
     GTEST_SKIP() << "set ECCDB_ISPD19_ROOT to the extracted ISPD 2019 benchmark root";
   }
   const std::filesystem::path root(root_value);
-  const auto lef = root / "input/ispd19_test10/ispd19_test10.input.lef";
-  const auto def = root / "solutions/extracted/test10/def/12.t10.def";
+  const auto [lef, def] = test::ispd19Inputs(root);
   ASSERT_TRUE(std::filesystem::is_regular_file(lef)) << lef;
   ASSERT_TRUE(std::filesystem::is_regular_file(def)) << def;
 

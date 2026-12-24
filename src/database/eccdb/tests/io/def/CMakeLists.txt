@@ -12,10 +12,19 @@ target_link_libraries(eccdb_def_design_roundtrip_test
   PRIVATE
     eccdb_def_import
     eccdb_def_export
+    def
     GTest::gtest_main
 )
 
 gtest_discover_tests(eccdb_def_design_roundtrip_test)
+
+add_executable(eccdb_def_import_callback_test
+  DefImportCallbackTest.cpp
+  $<TARGET_OBJECTS:eccdb_def_import_objects>
+)
+eccdb_storage_target(eccdb_def_import_callback_test)
+target_link_libraries(eccdb_def_import_callback_test PRIVATE eccdb_def_import def ZLIB::ZLIB GTest::gtest_main)
+gtest_discover_tests(eccdb_def_import_callback_test)
 
 add_executable(eccdb_def_gzip_roundtrip_test DefGzipRoundTripTest.cpp)
 eccdb_storage_target(eccdb_def_gzip_roundtrip_test)
@@ -27,6 +36,19 @@ target_link_libraries(eccdb_def_gzip_roundtrip_test
     ZLIB::ZLIB
 )
 gtest_discover_tests(eccdb_def_gzip_roundtrip_test)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(eccdb_def_gzip_output_failure_test
+    DefGzipOutputFailureTest.cpp
+    $<TARGET_OBJECTS:eccdb_def_export_objects>
+  )
+  eccdb_storage_target(eccdb_def_gzip_output_failure_test)
+  target_link_libraries(eccdb_def_gzip_output_failure_test PRIVATE eccdb_def_export GTest::gtest_main ZLIB::ZLIB)
+  foreach(call IN ITEMS fcntl fstat fchown fchmod fgetxattr fsetxattr flistxattr fremovexattr gzdopen)
+    target_link_options(eccdb_def_gzip_output_failure_test PRIVATE "LINKER:--wrap=${call}")
+  endforeach()
+  gtest_discover_tests(eccdb_def_gzip_output_failure_test)
+endif()
 
 if(TARGET eccdb_lef_import)
   add_executable(eccdb_def58_extensions_test Def58ExtensionsTest.cpp)

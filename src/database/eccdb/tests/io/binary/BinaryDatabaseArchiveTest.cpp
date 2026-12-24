@@ -2,6 +2,8 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include <gtest/gtest.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,12 +14,15 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "And2Fixture.h"
 #include "binary/BinaryDatabaseExporter.h"
 #include "lef/LefLibraryExporter.h"
 #include "lef/LefTechExporter.h"
@@ -26,6 +31,8 @@
 #include "lef/LefTechImporter.h"
 #include "LefPdkCorpus.h"
 #include "binary/BinaryArchive.h"
+#include "binary/BinaryFormat.h"
+#include "design/routing/component/CompactWireBuffer.h"
 #include "library/LibraryGeometry.h"
 #include "tech/TechStore.h"
 #include "tech/via_master/storage/ViaMasterInput.h"
@@ -100,7 +107,7 @@ std::string exportLibrary(const TechStore& technology, const LibraryStore& libra
   return output.str();
 }
 
-void expectPdkRoundTrip(const lef_test::LefPdkDomain& domain)
+auto expectPdkRoundTrip(const lef_test::LefPdkDomain& domain)
 {
   TechStore source_technology;
   LefTechImporter(source_technology).import(domain.technology);
@@ -126,6 +133,7 @@ void expectPdkRoundTrip(const lef_test::LefPdkDomain& domain)
   BinaryDatabaseExporter::saveLibrary(library_binary_fixed.path(), *library);
   expectSameFile(tech_binary.path(), tech_binary_fixed.path());
   expectSameFile(library_binary.path(), library_binary_fixed.path());
+  return std::pair{std::move(technology), std::move(library)};
 }
 
 void expectPdkRoundTripInChild(const lef_test::LefPdkDomain& domain)
@@ -151,6 +159,27 @@ void expectPdkRoundTripInChild(const lef_test::LefPdkDomain& domain)
   ASSERT_TRUE(WIFEXITED(status)) << domain.name;
   EXPECT_EQ(WEXITSTATUS(status), 0) << domain.name;
 }
+
+class And2TechLibraryArchiveTest : public testing::TestWithParam<test::And2Fixture>
+{
+};
+
+TEST_P(And2TechLibraryArchiveTest, BinaryFixedPoint)
+{
+  const auto& sample = GetParam();
+  const auto lefs = sample.lefs();
+  const auto golden_path = sample.root / "golden/and2.geometry.txt";
+  std::ifstream golden(golden_path, std::ios::binary);
+  ASSERT_TRUE(golden) << golden_path;
+  const std::string geometry{std::istreambuf_iterator<char>(golden), std::istreambuf_iterator<char>()};
+  ASSERT_FALSE(geometry.empty()) << golden_path;
+
+  const auto [technology, library] = expectPdkRoundTrip({sample.name, lefs.front(), {lefs.back()}, sample.master});
+  test::expectAnd2Library(*technology, *library, sample, geometry);
+}
+
+INSTANTIATE_TEST_SUITE_P(BundledArchive, And2TechLibraryArchiveTest, testing::Values(test::kSky130And2, test::kIhpAnd2),
+                         [](const testing::TestParamInfo<test::And2Fixture>& info) { return info.param.name; });
 
 TEST(BinaryDatabaseArchiveTest, RoundTripsTechLibraryIdsGeometryAndGenerations)
 {
@@ -436,6 +465,139 @@ TEST(BinaryDatabaseArchiveTest, RejectsTruncatedAndTrailingPayloads)
     trailing.put('x');
   }
   EXPECT_THROW(BinaryDatabaseImporter::loadLibrary(library_binary.path(), technology), std::runtime_error);
+}
+
+TEST(BinaryDatabaseArchiveTest, ChecksFileHeaderBeforeInvokingThePayloadReader)
+{
+  using namespace binary_detail;
+  const TemporaryFile file("header", ".edb");
+  constexpr BinaryFileHeader header{.kind = BinaryDatabaseKind::kTech, .schema_version = 7};
+  const auto write = [&] { writeBinaryFile(file.path(), header, [](std::ostream& stream) { stream << "data"; }); };
+  const auto unexpected = [](std::istream&, const BinaryFileHeader&) { ADD_FAILURE() << "Read an invalid file"; };
+  EXPECT_THROW(readBinaryFile(file.path(), header.kind, 7, unexpected), std::runtime_error);
+  write();
+  EXPECT_THROW(readBinaryFile(file.path(), BinaryDatabaseKind::kDesign, 7, unexpected), std::runtime_error);
+  EXPECT_THROW(readBinaryFile(file.path(), header.kind, 8, unexpected), std::runtime_error);
+  for (const auto offset : {0, 8, 12, 24}) {
+    SCOPED_TRACE(offset);
+    write();
+    std::fstream patch(file.path(), std::ios::in | std::ios::out | std::ios::binary);
+    patch.seekp(offset);
+    patch.write("\xff\xff\xff\xff\xff\xff\xff\xff", offset == 24 ? 8 : 1);
+    patch.close();
+    ASSERT_TRUE(patch);
+    EXPECT_THROW(readBinaryFile(file.path(), header.kind, 7, unexpected), std::runtime_error);
+  }
+  write();
+  for (const auto count : {3, 5}) {
+    const auto read = [&](std::istream& stream, const BinaryFileHeader&) {
+      std::array<char, 5> data{};
+      stream.read(data.data(), count);
+    };
+    EXPECT_THROW(readBinaryFile(file.path(), header.kind, 7, read), std::runtime_error);
+  }
+  readBinaryFile(file.path(), header.kind, 7, [](std::istream& stream, const BinaryFileHeader& stored) {
+    EXPECT_EQ(stored.payload_size, 4u);
+    std::string bytes(4, '\0');
+    stream.read(bytes.data(), bytes.size());
+    EXPECT_EQ(bytes, "data");
+  });
+}
+
+TEST(BinaryDatabaseArchiveTest, RemovesPartialFilesOnFailedOrRewoundWrites)
+{
+  using namespace binary_detail;
+  const TemporaryFile file("writer", ".edb");
+  EXPECT_THROW(writeBinaryFile(file.path() / "missing.edb", {}, [](std::ostream&) { ADD_FAILURE(); }), std::runtime_error);
+  EXPECT_THROW(writeBinaryFile(file.path(), {}, [](std::ostream& output) { output.setstate(std::ios::badbit); }), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(file.path()));
+  EXPECT_THROW(writeBinaryFile(file.path(), {}, [](std::ostream& output) { output.seekp(0); }), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(file.path()));
+}
+
+TEST(BinaryDatabaseArchiveTest, RejectsPayloadWritesWhenStreamPositionIsUnavailable)
+{
+  using namespace binary_detail;
+  const TemporaryFile file("fifo_writer", ".edb");
+  ASSERT_EQ(mkfifo(file.path().c_str(), 0600), 0);
+  const int reader = open(file.path().c_str(), O_RDONLY | O_NONBLOCK);
+  ASSERT_GE(reader, 0);
+
+  try {
+    writeBinaryFile(file.path(), {}, [](std::ostream&) {});
+    ADD_FAILURE() << "Expected an error writing to a non-seekable stream";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "failed to write binary database payload");
+  }
+  EXPECT_EQ(close(reader), 0);
+  EXPECT_FALSE(std::filesystem::exists(file.path()));
+}
+
+TEST(BinaryDatabaseArchiveTest, EnforcesLengthPrefixesBeforeResizingContainers)
+{
+  using namespace binary_detail;
+  for (const uint64_t length : {uint64_t{2}, uint64_t{UINT64_MAX}}) {
+    std::ostringstream stream;
+    BinaryOutputArchive output(stream);
+    output(length);
+    output.flush();
+    const auto reject = [&](auto& value) {
+      std::istringstream bytes(stream.str());
+      BinaryInputArchive input(bytes, sizeof(length) + 1);
+      EXPECT_THROW(input(value), std::length_error);
+      EXPECT_TRUE(value.empty());
+    };
+    std::string text;
+    std::vector<uint32_t> numbers;
+    entt::dense_map<uint32_t, CompactRouteExtra> records;
+    reject(text);
+    reject(numbers);
+    reject(records);
+    std::istringstream bytes(stream.str());
+    BinaryInputArchive input(bytes, sizeof(length) + sizeof(uint32_t));
+    EXPECT_THROW(input.readByteCompatibleSequence(numbers), std::length_error);
+    EXPECT_TRUE(numbers.empty());
+  }
+  std::ostringstream stream;
+  BinaryOutputArchive output(stream);
+  output(uint64_t{2}, 7u, CompactRouteExtra{}, 7u, CompactRouteExtra{});
+  output.flush();
+  std::istringstream duplicate(stream.str());
+  BinaryInputArchive input(duplicate);
+  entt::dense_map<uint32_t, CompactRouteExtra> records;
+  EXPECT_THROW(input(records), std::runtime_error);
+}
+
+TEST(BinaryDatabaseArchiveTest, HonorsSectionLimitAcrossBufferedAndDirectReads)
+{
+  using namespace binary_detail;
+  const std::string payload(3 * 65536, 'x');
+  std::ostringstream stream;
+  BinaryOutputArchive output(stream);
+  output(payload, uint32_t{17}, uint32_t{21});
+  output.flush();
+  ASSERT_EQ(output.byteCount(), stream.str().size());
+  std::istringstream bytes(stream.str());
+  BinaryInputArchive input(bytes, output.byteCount() - 1);
+  std::string restored;
+  uint32_t value = 0;
+  input(restored, value);
+  EXPECT_EQ(restored, payload);
+  EXPECT_EQ(value, 17u);
+  EXPECT_THROW(input(value), std::runtime_error);
+  EXPECT_EQ(value, 17u);
+  std::istringstream truncated(stream.str().substr(0, 65536));
+  BinaryInputArchive partial(truncated);
+  EXPECT_THROW(partial(restored), std::runtime_error);
+  std::istringstream invalid("\x02");
+  BinaryInputArchive boolean(invalid);
+  bool flag = false;
+  EXPECT_THROW(boolean(flag), std::runtime_error);
+  std::ostringstream failed;
+  failed.setstate(std::ios::badbit);
+  BinaryOutputArchive blocked(failed);
+  blocked(value);
+  EXPECT_THROW(blocked.flush(), std::runtime_error);
 }
 
 TEST(BinaryDatabaseArchiveTest, LibraryMasterTermDeletionReachesBinaryFixedPoint)
