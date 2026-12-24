@@ -205,22 +205,7 @@ TechCutArraySpacingRuleId TechCutLayerStorage::setArraySpacingRule(TechCutLayerI
     return ref->rule;
   }
 
-  const auto entity = createOwnedRule(owner);
-  try {
-    _registry.emplace<TechCutArraySpacingRule>(entity, std::move(rule));
-    if (ref == nullptr) {
-      _registry.emplace<TechRuleRef<TechCutArraySpacingRuleId>>(
-          owner.entity(), TechRuleRef<TechCutArraySpacingRuleId>{.rule = TechCutArraySpacingRuleId{entity}});
-    } else {
-      _registry.get<TechRuleRef<TechCutArraySpacingRuleId>>(owner.entity()).rule = TechCutArraySpacingRuleId{entity};
-    }
-  } catch (...) {
-    if (_registry.valid(entity)) {
-      _registry.destroy(entity);
-    }
-    throw;
-  }
-  return TechCutArraySpacingRuleId{entity};
+  return addSingletonRule(owner, std::move(rule));
 }
 
 TechCutArraySpacingRuleId TechCutLayerStorage::arraySpacingRule(TechCutLayerId owner) const

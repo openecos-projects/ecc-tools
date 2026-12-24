@@ -3,9 +3,11 @@
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include "tech/cut_layer/storage/CutLayerStorage.h"
@@ -17,11 +19,11 @@ namespace {
 template <typename Value>
 void requireStrictlyIncreasing(const std::vector<Value>& values, const char* message)
 {
-  if (values.empty()) {
+  if (values.empty() || !std::isfinite(values.front())) {
     throw std::invalid_argument(message);
   }
   for (size_t index = 1; index < values.size(); ++index) {
-    if (values[index - 1] >= values[index]) {
+    if (!std::isfinite(values[index]) || values[index - 1] >= values[index]) {
       throw std::invalid_argument(message);
     }
   }
@@ -165,8 +167,7 @@ InterpolationBracket interpolationBracket(const std::vector<Axis>& axis, Value v
     return {};
   }
 
-  const auto coordinate = static_cast<double>(value);
-  if (coordinate < static_cast<double>(axis.front()) || coordinate > static_cast<double>(axis.back())) {
+  if (!(value >= axis.front() && value <= axis.back())) {
     throw std::out_of_range(range_message);
   }
 
@@ -178,9 +179,10 @@ InterpolationBracket interpolationBracket(const std::vector<Axis>& axis, Value v
 
   const auto high = static_cast<size_t>(upper - axis.begin());
   const auto low = high - 1;
-  const auto low_value = static_cast<double>(axis[low]);
-  const auto high_value = static_cast<double>(axis[high]);
-  return {.low = low, .high = high, .fraction = (coordinate - low_value) / (high_value - low_value)};
+  using Difference = std::conditional_t<std::is_integral_v<Axis>, uint64_t, double>;
+  const auto offset = static_cast<Difference>(value) - static_cast<Difference>(axis[low]);
+  const auto span = static_cast<Difference>(axis[high]) - static_cast<Difference>(axis[low]);
+  return {.low = low, .high = high, .fraction = static_cast<double>(offset) / static_cast<double>(span)};
 }
 
 double interpolate(double low, double high, double fraction)
@@ -232,22 +234,7 @@ TechCutLef58EolEnclosureRuleId TechCutLayerStorage::setLef58EolEnclosureRule(Tec
     return ref->rule;
   }
 
-  const auto entity = createOwnedRule(owner);
-  try {
-    _registry.emplace<TechCutLef58EolEnclosureRule>(entity, std::move(rule));
-    if (ref == nullptr) {
-      _registry.emplace<TechRuleRef<TechCutLef58EolEnclosureRuleId>>(
-          owner.entity(), TechRuleRef<TechCutLef58EolEnclosureRuleId>{.rule = TechCutLef58EolEnclosureRuleId{entity}});
-    } else {
-      _registry.get<TechRuleRef<TechCutLef58EolEnclosureRuleId>>(owner.entity()).rule = TechCutLef58EolEnclosureRuleId{entity};
-    }
-  } catch (...) {
-    if (_registry.valid(entity)) {
-      _registry.destroy(entity);
-    }
-    throw;
-  }
-  return TechCutLef58EolEnclosureRuleId{entity};
+  return addSingletonRule(owner, std::move(rule));
 }
 
 TechCutLef58EolEnclosureRuleId TechCutLayerStorage::lef58EolEnclosureRule(TechCutLayerId owner) const
@@ -277,22 +264,7 @@ TechCutLef58EolSpacingRuleId TechCutLayerStorage::setLef58EolSpacingRule(TechCut
     return ref->rule;
   }
 
-  const auto entity = createOwnedRule(owner);
-  try {
-    _registry.emplace<TechCutLef58EolSpacingRule>(entity, std::move(rule));
-    if (ref == nullptr) {
-      _registry.emplace<TechRuleRef<TechCutLef58EolSpacingRuleId>>(
-          owner.entity(), TechRuleRef<TechCutLef58EolSpacingRuleId>{.rule = TechCutLef58EolSpacingRuleId{entity}});
-    } else {
-      _registry.get<TechRuleRef<TechCutLef58EolSpacingRuleId>>(owner.entity()).rule = TechCutLef58EolSpacingRuleId{entity};
-    }
-  } catch (...) {
-    if (_registry.valid(entity)) {
-      _registry.destroy(entity);
-    }
-    throw;
-  }
-  return TechCutLef58EolSpacingRuleId{entity};
+  return addSingletonRule(owner, std::move(rule));
 }
 
 TechCutLef58EolSpacingRuleId TechCutLayerStorage::lef58EolSpacingRule(TechCutLayerId owner) const
