@@ -107,13 +107,13 @@ void validateConfig(Config& config)
     throw std::invalid_argument("gds_layer_map is required when gds_files is provided");
   }
   if (!config.gds_layer_map.empty()) {
-    validateInputPathOutsideOutput(config.gds_layer_map, output_dir);
+    validateInputPathOutsideOutput(config.gds_layer_map, output_dir, "GDS layer map", "pdk.tech_file_missing");
   }
   for (const auto& path : config.gds_files) {
     if (path.empty()) {
-      throw std::invalid_argument("empty GDS input path");
+      throw ecos::diag::NativeArgumentError("artifact.missing", "init_emir", "empty GDS input path");
     }
-    validateInputPathOutsideOutput(path, output_dir);
+    validateInputPathOutsideOutput(path, output_dir, "GDS", "artifact.missing");
   }
 
   config.output_directory = output_dir;
