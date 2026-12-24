@@ -150,8 +150,8 @@ void TechLefWriter::writeRoutingScalars(const TechRoutingLayer& layer)
     _output << "  DENSITYCHECKSTEP " << distance(layer.density_check_step) << " ;\n";
   }
   if (hasFlag(layer.flags, TechRoutingLayerFlag::kHasProtrusion)) {
-    _output << "  PROTRUSION " << distance(layer.protrusion_width1) << ' ' << distance(layer.protrusion_length) << ' '
-            << distance(layer.protrusion_width2) << " ;\n";
+    _output << "  PROTRUSIONWIDTH " << distance(layer.protrusion_width1) << " LENGTH " << distance(layer.protrusion_length)
+            << " WIDTH " << distance(layer.protrusion_width2) << " ;\n";
   }
 
   constexpr uint64_t unsupported

@@ -339,8 +339,8 @@ void commitViaGenerateRules(TechStore& database, const std::vector<PreparedViaRu
       TechViaRuleGenerateBottomLayer result{
           .layer = id,
           .flags = layer.flags
-                   & (TechViaRuleGenerateRoutingLayerFlag::kHasDirection | TechViaRuleGenerateRoutingLayerFlag::kHasEnclosure
-                      | TechViaRuleGenerateRoutingLayerFlag::kHasWidth | TechViaRuleGenerateRoutingLayerFlag::kHasOverhang
+                   & (TechViaRuleGenerateRoutingLayerFlag::kHasEnclosure | TechViaRuleGenerateRoutingLayerFlag::kHasWidth
+                      | TechViaRuleGenerateRoutingLayerFlag::kHasOverhang
                       | TechViaRuleGenerateRoutingLayerFlag::kHasMetalOverhang),
           .enclosure_overhang1 = layer.enclosure_overhang1,
           .enclosure_overhang2 = layer.enclosure_overhang2,
@@ -349,8 +349,10 @@ void commitViaGenerateRules(TechStore& database, const std::vector<PreparedViaRu
           .overhang = layer.overhang,
           .metal_overhang = layer.metal_overhang};
       if (layer.direction == RoutingDirection::kHorizontal) {
+        result.flags |= TechViaRuleGenerateRoutingLayerFlag::kHasDirection;
         result.direction = TechRoutingDirection::kHorizontal;
       } else if (layer.direction == RoutingDirection::kVertical) {
+        result.flags |= TechViaRuleGenerateRoutingLayerFlag::kHasDirection;
         result.direction = TechRoutingDirection::kVertical;
       }
       return result;

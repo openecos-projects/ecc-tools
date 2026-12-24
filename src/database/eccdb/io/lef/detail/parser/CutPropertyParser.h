@@ -48,7 +48,7 @@ bool parse_lef58_cutclass(Iterator beg, Iterator end, std::vector<lef58_cutclass
   const static qi::rule<Iterator, std::string(), space_type> class_name_rule = lit("CUTCLASS") >> value_string;
   const static qi::rule<Iterator, cut::lef58_cutclass(), space_type> cutclass_rule
       = lit("CUTCLASS") >> value_string >> lit("WIDTH") >> double_ >> -(lit("LENGTH") >> double_) >> -(lit("CUTS") >> int_)
-        >> -(lit("ORIENT") >> qi::string("HORIZONTAL") | qi::string("VERTICAL")) >> -(lit(";"));
+        >> -(lit("ORIENT") >> (qi::string("HORIZONTAL") | qi::string("VERTICAL"))) >> -(lit(";"));
   const static qi::rule<Iterator, std::vector<cut::lef58_cutclass>(), space_type> rule = cutclass_rule % qi::eps;
   bool ok = qi::phrase_parse(beg, end, rule, space, vec);
   if (!ok || beg != end) {
