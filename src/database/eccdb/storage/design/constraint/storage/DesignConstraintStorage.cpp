@@ -405,7 +405,7 @@ void DesignConstraintStorage::validateBlockage(const DesignBlockage& value) cons
   }
 
   const bool has_partial = (value.flags & DesignBlockageFlag::kHasPartial) != 0u;
-  if ((has_partial && (value.partial < 0.0 || value.partial > 100.0)) || (!has_partial && value.partial != 0.0)) {
+  if (has_partial ? !(value.partial >= 0.0 && value.partial <= 100.0) : value.partial != 0.0) {
     throw std::invalid_argument("design blockage partial value and flags are inconsistent");
   }
   if (value.kind == DesignBlockageKind::kRouting && (value.flags & (DesignBlockageFlag::kSoft | DesignBlockageFlag::kHasPartial)) != 0u) {

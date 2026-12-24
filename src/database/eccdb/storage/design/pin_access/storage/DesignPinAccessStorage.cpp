@@ -131,18 +131,18 @@ void DesignPinAccessStorage::replacePinAccess(DesignPinAccessUpdate update)
     }
     for (const auto& pin : update.block_pins) {
       if (!pin.candidates.groups.empty() && !_registry.all_of<DesignBlockPinAccessGroups>(pin.pin.entity())) {
-        _registry.emplace<DesignBlockPinAccessGroups>(pin.pin.entity());
         new_pins.push_back(pin.pin.entity());
+        _registry.emplace<DesignBlockPinAccessGroups>(pin.pin.entity());
       }
     }
     for (const auto& instance : update.instances) {
       if (instance.group_index && !_registry.all_of<DesignInstancePinAccessGroupIndex>(instance.instance.entity())) {
-        _registry.emplace<DesignInstancePinAccessGroupIndex>(instance.instance.entity());
         new_selections.push_back(instance.instance.entity());
+        _registry.emplace<DesignInstancePinAccessGroupIndex>(instance.instance.entity());
       }
       if (!instance.preferences.entries.empty() && !_registry.all_of<DesignInstancePreferredPinAccess>(instance.instance.entity())) {
-        _registry.emplace<DesignInstancePreferredPinAccess>(instance.instance.entity());
         new_preferences.push_back(instance.instance.entity());
+        _registry.emplace<DesignInstancePreferredPinAccess>(instance.instance.entity());
       }
     }
   } catch (...) {
