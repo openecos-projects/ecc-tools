@@ -2,7 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
 #include <string>
+#include <vector>
 
 #include "common/SymbolTable.h"
 
@@ -28,6 +31,32 @@ TEST(SymbolTableTest, InternsExactBytesAndReservesZeroForInvalid)
   EXPECT_NE(with_null, id);
   EXPECT_EQ(table.view(with_null), (std::string_view{"VD\0D", 4}));
   EXPECT_TRUE(table.valid(id));
+}
+
+TEST(SymbolTableTest, RejectsMalformedBulkDataWithoutPublishingPartialSymbols)
+{
+  SymbolTable table;
+  const std::string bytes = "ABAB";
+  const auto reject = [&](const std::vector<SymbolTable::Range>& ranges) {
+    EXPECT_THROW(table.importBulk(bytes, ranges), std::invalid_argument);
+    EXPECT_EQ(table.count(), 0u);
+    EXPECT_EQ(table.find("AB"), SymbolId::kInvalid);
+  };
+  reject({});
+  reject({{1, 0}, {0, 4}});
+  reject({{0, 1}, {0, 4}});
+  reject({{0, 0}, {0, 2}, {2, 0}});
+  reject({{0, 0}, {0, 2}, {2, 3}});
+  reject({{0, 0}, {0, 2}, {2, 2}});
+  reject({{0, 0}, {0, 2}});
+
+  const std::vector<SymbolTable::Range> valid{{0, 0}, {0, 2}, {2, 1}, {3, 1}};
+  table.importBulk(bytes, valid);
+  const auto first = table.find("AB");
+  ASSERT_TRUE(table.valid(first));
+  EXPECT_THROW(table.importBulk(bytes, valid), std::invalid_argument);
+  EXPECT_EQ(table.count(), 3u);
+  EXPECT_EQ(table.view(first), "AB");
 }
 
 TEST(SymbolTableTest, MaintainsAddressesAcrossNormalAndOversizeBlockGrowth)
@@ -84,6 +113,36 @@ TEST(SymbolTableTest, ExportsAndImportsAContiguousArenaInIdOrder)
   const auto* address = restored.view(ground).data();
   EXPECT_EQ(restored.view(restored.intern("new")), "new");
   EXPECT_EQ(restored.view(ground).data(), address);
+}
+
+TEST(SymbolTableTest, EmptyAndEmbeddedNullArenasSurviveRejectedRangesAndCallerReuse)
+{
+  SymbolTable table;
+  const auto empty = table.exportBulk();
+  ASSERT_EQ(empty.ranges.size(), 1u);
+  ASSERT_TRUE(empty.bytes.empty());
+  table.importBulk(empty.bytes, empty.ranges);
+  EXPECT_EQ(table.count(), 0u);
+  std::vector<char> bytes{'A', '\0', 'B', 'A', 'B'};
+  std::vector<SymbolTable::Range> ranges{{0, 0}, {0, 3}, {3, 2}};
+  for (const auto invalid : {SymbolTable::Range{std::numeric_limits<uint64_t>::max(), 2},
+                             SymbolTable::Range{3, std::numeric_limits<uint32_t>::max()}, SymbolTable::Range{2, 2}}) {
+    auto damaged = ranges;
+    damaged.back() = invalid;
+    EXPECT_THROW(table.importBulk(bytes, damaged), std::invalid_argument);
+    EXPECT_EQ(table.count(), 0u);
+    EXPECT_EQ(table.find(std::string_view{"A\0B", 3}), SymbolId::kInvalid);
+  }
+  table.importBulk(bytes, ranges);
+  bytes.assign(bytes.size(), 'X');
+  ranges.clear();
+  const auto embedded = static_cast<SymbolId>(1);
+  const auto plain = static_cast<SymbolId>(2);
+  EXPECT_EQ(table.view(embedded), (std::string_view{"A\0B", 3}));
+  EXPECT_EQ(table.intern("AB"), plain);
+  EXPECT_EQ(table.intern(table.view(embedded)), embedded);
+  EXPECT_EQ(table.intern(table.view(embedded).substr(2)), static_cast<SymbolId>(3));
+  EXPECT_EQ(table.exportBulk().bytes, (std::vector<char>{'A', '\0', 'B', 'A', 'B', 'B'}));
 }
 
 }  // namespace
