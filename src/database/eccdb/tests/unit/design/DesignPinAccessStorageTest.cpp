@@ -60,6 +60,52 @@ class PinAccessStorageTest : public DesignStorageTest
   DesignPreferredPinAccessRef preferred;
 };
 
+struct RejectPinAccessConstruction
+{
+  DesignEntity target;
+
+  void reject(DesignRegistry::registry_type&, DesignEntity entity) const
+  {
+    if (entity == target) {
+      throw std::runtime_error("injected pin-access construction failure");
+    }
+  }
+};
+
+TEST_F(PinAccessStorageTest, RollsBackEveryStagedOwnerWhenComponentConstructionThrows)
+{
+  auto& registry = design.designRegistry().registry();
+  const auto second = design.netlistStorage().createInstance(createInstance("u2"));
+  auto proposed = update();
+  proposed.instances.push_back(selection(second));
+  const auto check_failure = [&]<typename Component>(DesignEntity target) {
+    RejectPinAccessConstruction failure{target};
+    entt::scoped_connection listener{registry.on_construct<Component>().template connect<&RejectPinAccessConstruction::reject>(failure)};
+    EXPECT_THROW(access.replacePinAccess(proposed), std::runtime_error);
+    EXPECT_FALSE(registry.all_of<DesignBlockPinAccessGroups>(block_pin.entity()));
+    for (const auto owner : {instance, second}) {
+      EXPECT_FALSE(registry.all_of<DesignInstancePinAccessGroupIndex>(owner.entity()));
+      EXPECT_FALSE(registry.all_of<DesignInstancePreferredPinAccess>(owner.entity()));
+    }
+    EXPECT_NO_THROW(access.validateRestoredState());
+  };
+  check_failure.operator()<DesignPinAccessCatalog>(design.rootId().entity());
+  EXPECT_EQ(access.catalog(), nullptr);
+  check_failure.operator()<DesignBlockPinAccessGroups>(block_pin.entity());
+  EXPECT_EQ(access.catalog(), nullptr);
+  check_failure.operator()<DesignInstancePinAccessGroupIndex>(second.entity());
+  EXPECT_EQ(access.catalog(), nullptr);
+  access.setMasterPortCandidateGroup(output_port, 3u, {point});
+  check_failure.operator()<DesignInstancePreferredPinAccess>(second.entity());
+  ASSERT_NE(access.catalog(), nullptr);
+  ASSERT_EQ(access.catalog()->master_port_groups.size(), 1u);
+  EXPECT_TRUE(access.hasMasterPortCandidateGroup(output_port, 3u));
+  access.replacePinAccess(proposed);
+  EXPECT_TRUE(access.hasBlockPinCandidateGroup(block_pin, 7u));
+  EXPECT_EQ(access.instancePinAccessGroup(second), 7u);
+  EXPECT_NO_THROW(access.validateRestoredState());
+}
+
 TEST_F(PinAccessStorageTest, RejectsNullStaleAndWrongKindHandlesAtEachOwnerBoundary)
 {
   auto& registry = design.designRegistry().registry();
