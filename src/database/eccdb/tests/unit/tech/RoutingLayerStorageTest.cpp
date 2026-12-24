@@ -3,12 +3,14 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "TechConstructionFailure.h"
 #include "tech/cut_layer/storage/CutLayerStorage.h"
 #include "tech/routing_layer/storage/RoutingLayerStorage.h"
 
@@ -200,6 +202,275 @@ TEST_F(RoutingLayerStorageTest, RejectsNonIncreasingCurrentDensityAxes)
 
   EXPECT_THROW((void) storage.addCurrentDensityRule(layer, std::move(density)), std::invalid_argument);
   EXPECT_EQ(storage.ruleCount(layer), 0u);
+}
+
+TEST_F(RoutingLayerStorageTest, ChecksLayerAndRuleTypesAndDetectsBrokenOwnership)
+{
+  EXPECT_THROW((void) storage.createLayer({}, {}), std::invalid_argument);
+  EXPECT_THROW((void) storage.createLayer({.name = "M2", .mask_count = 0}, {}), std::invalid_argument);
+  const auto& view = std::as_const(storage);
+  EXPECT_EQ(&view.registry(), &registry.registry());
+  EXPECT_EQ(view.findLayerById(layer.packed()), layer);
+  EXPECT_EQ(view.layerInfo(layer).mask_count, 2u);
+  EXPECT_TRUE(view.spacingRules(layer).empty());
+  const auto id = storage.addSpacingRule(layer, {.min_spacing = 20});
+  EXPECT_EQ(view.findRuleById<TechRoutingSpacingRule>(id.packed()), id);
+  EXPECT_EQ(view.spacingRules(layer), std::vector{id});
+  EXPECT_EQ(view.rule(id).min_spacing, 20);
+  for (auto invalid : {TechRoutingLayerId{}, TechRoutingLayerId{id.entity()}}) {
+    EXPECT_FALSE(view.contains(invalid));
+    EXPECT_FALSE(view.findLayerById(invalid.packed()));
+    EXPECT_THROW((void) storage.addSpacingRule(invalid, {}), std::out_of_range);
+  }
+  for (auto invalid : {TechRoutingSpacingRuleId{}, TechRoutingSpacingRuleId{layer.entity()}}) {
+    EXPECT_FALSE(view.hasRule(invalid));
+    EXPECT_FALSE(view.findRuleById<TechRoutingSpacingRule>(invalid.packed()));
+    EXPECT_THROW((void) view.rule(invalid), std::out_of_range);
+  }
+  storage.registry().get<TechRuleOwner>(id.entity()).owner = entt::null;
+  EXPECT_THROW((void) view.ruleOwner(id), std::out_of_range);
+  EXPECT_THROW((void) view.spacingRules(layer), std::logic_error);
+  storage.registry().destroy(id.entity());
+  EXPECT_THROW((void) view.spacingRules(layer), std::logic_error);
+}
+
+TEST_F(RoutingLayerStorageTest, RollsBackIncompleteLayerAndRuleCreation)
+{
+  auto& entities = storage.registry();
+  test::expectTechRollback<TechRoutingLayer>(entities, [&] { return storage.createLayer({.name = "M2"}, {}); });
+  test::expectTechRollback<TechRuleOwner>(entities, [&] { return storage.addSpacingRule(layer, {}); });
+  test::expectTechRollback<TechRoutingSpacingRule>(entities, [&] { return storage.addSpacingRule(layer, {}); });
+  EXPECT_EQ(storage.ruleCount(layer), 0u);
+  EXPECT_TRUE(storage.spacingRules(layer).empty());
+  EXPECT_TRUE(storage.addSpacingRule(layer, {.min_spacing = 10}));
+}
+
+TEST_F(RoutingLayerStorageTest, FailedDensityReferencePublicationPreservesOtherRulesAndSupportsRetry)
+{
+  auto& entities = storage.registry();
+  const auto spacing = storage.addSpacingRule(layer, {.min_spacing = 25});
+  const auto live = entities.storage<TechEntity>().free_list();
+  const TechRoutingCurrentDensityRule rule{.frequencies = {10, 30}, .table_entries = {1, 5}};
+  {
+    test::FailingTechObserver observer;
+    entt::scoped_connection failure{
+        entities.on_construct<TechRuleRefs<TechRoutingCurrentDensityRuleId>>().connect<&test::FailingTechObserver::fail>(observer)};
+    EXPECT_THROW((void) storage.addCurrentDensityRule(layer, rule), test::TechConstructionFailure);
+    EXPECT_EQ(observer.observed, layer.entity());
+  }
+  EXPECT_EQ(entities.storage<TechEntity>().free_list(), live);
+  EXPECT_EQ(storage.spacingRules(layer), std::vector{spacing});
+  EXPECT_TRUE(storage.currentDensityRules(layer).empty());
+  EXPECT_EQ(storage.ruleCount(layer), 1u);
+  const auto density = storage.addCurrentDensityRule(layer, rule);
+  EXPECT_EQ(storage.currentDensityRules(layer), std::vector{density});
+  EXPECT_EQ(storage.ruleOwner(density), layer);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(density, 15, 0), 2.0);
+  EXPECT_EQ(storage.ruleCount(layer), 2u);
+}
+
+TEST_F(RoutingLayerStorageTest, RejectsForeignMistypedAndStaleReferencesWithoutReturningPartialDensityLists)
+{
+  const auto other = storage.createLayer({.name = "M2"}, {});
+  const auto first = storage.addCurrentDensityRule(layer, {.table_entries = {1}});
+  const auto second = storage.addCurrentDensityRule(layer, {.table_entries = {2}});
+  const auto foreign = storage.addCurrentDensityRule(other, {.table_entries = {3}});
+  const auto spacing = storage.addSpacingRule(layer, {.min_spacing = 14});
+  auto& entities = storage.registry();
+  const auto stale = storage.addCurrentDensityRule(other, {.table_entries = {4}});
+  entities.destroy(stale.entity());
+  auto& refs = entities.get<TechRuleRefs<TechRoutingCurrentDensityRuleId>>(layer.entity()).values;
+  ASSERT_EQ(refs.size(), 2u);
+  for (const auto invalid : {foreign, TechRoutingCurrentDensityRuleId{spacing.entity()}, stale}) {
+    SCOPED_TRACE(invalid.packed());
+    refs.back() = invalid;
+    EXPECT_EQ(storage.hasRule(invalid), invalid == foreign);
+    EXPECT_THROW((void) storage.currentDensityRules(layer), std::logic_error);
+    EXPECT_EQ(storage.ruleOwner(first), layer);
+    EXPECT_EQ(storage.ruleOwner(foreign), other);
+  }
+  refs.back() = second;
+  EXPECT_EQ(storage.currentDensityRules(layer), (std::vector{first, second}));
+  EXPECT_EQ(storage.spacingRules(layer), std::vector{spacing});
+}
+
+TEST_F(RoutingLayerStorageTest, SeparatesNativeAndLef58RulesAndExposesNestedRows)
+{
+  const auto eol = storage.addEndOfLineSpacingRule(layer, {.min_spacing = 11});
+  const auto area = storage.addMinEncloseAreaRule(layer, {.width = 12});
+  const auto step = storage.addMinStepRule(layer, {.min_step_length = 13});
+  const auto cut = storage.addMinimumCutRule(layer, {.width = 14});
+  const auto notch = storage.addSpacingNotchLengthRule(layer, {.notch_length = 15});
+  const auto area58 = storage.addLef58AreaRule(layer, {.min_area = 100});
+  const auto step58 = storage.addLef58MinStepRule(layer, {.min_step_length = 16});
+  const auto cut58 = storage.addLef58MinimumCutRule(layer, {.flags = TechRoutingLef58MinimumCutRuleFlag::kHasCutClasses});
+  const auto notch58 = storage.addLef58SpacingNotchLengthRule(layer, {.min_notch_length = 17});
+  const auto eol58 = storage.addLef58SpacingEolRule(layer, {});
+  const auto fill = storage.addLef58CornerFillSpacingRule(layer, {.spacing = 18});
+  const auto corner = storage.addLef58CornerSpacingRule(layer, {.width_spacings = {{10, 20}, {20, 30}}});
+  const auto jog = storage.addLef58SpacingTableJogToJogRule(layer, {.widths = {{.width = 10, .long_jog_spacing = 22}}});
+  EXPECT_EQ(storage.ruleCount(layer), 13u);
+  EXPECT_EQ(storage.endOfLineSpacingRules(layer), std::vector{eol});
+  EXPECT_EQ(storage.minEncloseAreaRules(layer), std::vector{area});
+  EXPECT_EQ(storage.minStepRules(layer), std::vector{step});
+  EXPECT_EQ(storage.minimumCutRules(layer), std::vector{cut});
+  EXPECT_EQ(storage.spacingNotchLengthRules(layer), std::vector{notch});
+  EXPECT_EQ(storage.lef58AreaRules(layer), std::vector{area58});
+  EXPECT_EQ(storage.lef58MinStepRules(layer), std::vector{step58});
+  EXPECT_EQ(storage.lef58MinimumCutRules(layer), std::vector{cut58});
+  EXPECT_EQ(storage.lef58SpacingNotchLengthRules(layer), std::vector{notch58});
+  EXPECT_EQ(storage.lef58SpacingEolRules(layer), std::vector{eol58});
+  EXPECT_EQ(storage.lef58CornerFillSpacingRules(layer), std::vector{fill});
+  EXPECT_EQ(storage.lef58CornerSpacingRules(layer), std::vector{corner});
+  EXPECT_EQ(storage.lef58SpacingTableJogToJogRules(layer), std::vector{jog});
+  EXPECT_EQ(storage.rule(cut58).flags & TechRoutingLef58MinimumCutRuleFlag::kHasCutClasses, 0u);
+  ASSERT_EQ(storage.lef58CornerSpacingWidths(corner).size(), 2u);
+  EXPECT_EQ(storage.lef58CornerSpacingWidths(corner).back().spacing, 30);
+  ASSERT_EQ(storage.lef58JogToJogWidths(jog).size(), 1u);
+  EXPECT_EQ(storage.rule(jog).widthCount(), 1u);
+  EXPECT_EQ(storage.lef58JogToJogWidths(jog).front().long_jog_spacing, 22);
+}
+
+TEST_F(RoutingLayerStorageTest, AcceptsOnlyStrictlyIncreasingLef58WidthTables)
+{
+  EXPECT_THROW((void) storage.addLef58WidthTableRule(layer, {}), std::invalid_argument);
+  EXPECT_THROW((void) storage.addLef58WidthTableRule(layer, {.widths = {2, 2}}), std::invalid_argument);
+  EXPECT_THROW((void) storage.addLef58WidthTableRule(layer, {.widths = {2, 1}}), std::invalid_argument);
+  const auto id = storage.addLef58WidthTableRule(layer, {.widths = {1, 2}});
+  EXPECT_EQ(storage.lef58WidthTableRules(layer), std::vector{id});
+  EXPECT_EQ(storage.rule(id).widthCount(), 2u);
+  const auto widths = storage.lef58WidthTableWidths(id);
+  EXPECT_EQ(std::vector(widths.begin(), widths.end()), (std::vector{1, 2}));
+}
+
+TEST_F(RoutingLayerStorageTest, ValidatesPrlAxesExceptionsAndInfluenceRowsBeforeInsertion)
+{
+  const auto reject = [&](TechRoutingPrlSpacingTableRule rule) {
+    EXPECT_THROW((void) storage.addPrlSpacingTableRule(layer, std::move(rule)), std::invalid_argument);
+    EXPECT_EQ(storage.ruleCount(layer), 0u);
+  };
+  reject({});
+  reject({.widths = {10}});
+  reject({.widths = {10}, .parallel_run_lengths = {2, 2}, .cells = {1, 2}});
+  reject({.widths = {10}, .parallel_run_lengths = {0}, .cells = {1}, .except_withins = {{1, 2, 3}}});
+  reject({.widths = {10}, .parallel_run_lengths = {0}, .cells = {1}, .except_withins = {{0, 3, 2}}});
+  reject({.widths = {10}, .parallel_run_lengths = {0}, .cells = {1}, .influences = {{4, 1, 2}, {4, 2, 3}}});
+  EXPECT_THROW((void) storage.addInfluenceSpacingTableRule(layer, {}), std::invalid_argument);
+  EXPECT_THROW((void) storage.addInfluenceSpacingTableRule(layer, {.entries = {{2, 1, 3}, {1, 2, 4}}}), std::invalid_argument);
+  EXPECT_TRUE(storage.influenceSpacingTableRules(layer).empty());
+}
+
+TEST_F(RoutingLayerStorageTest, ComparesStrictInfluenceThresholdsAndTakesMaximumApplicableSpacing)
+{
+  const auto prl = storage.addPrlSpacingTableRule(layer, {.widths = {10}, .parallel_run_lengths = {0}, .cells = {1},
+      .except_withins = {{0, 2, 2}}, .influences = {{10, 50, 5}, {20, 50, 9}, {30, 50, 6}}});
+  const auto standalone = storage.addInfluenceSpacingTableRule(layer, {.entries = {{10, 50, 5}, {20, 50, 9}, {30, 50, 6}}});
+  EXPECT_EQ(storage.prlSpacingTableRules(layer), std::vector{prl});
+  EXPECT_EQ(storage.influenceSpacingTableRules(layer), std::vector{standalone});
+  ASSERT_EQ(storage.prlSpacingTableExceptWithins(prl).size(), 1u);
+  EXPECT_EQ(storage.prlSpacingTableExceptWithins(prl).front().high, 2);
+  EXPECT_EQ(storage.rule(standalone).entryCount(), 3u);
+  const auto check = [&](int32_t width, int32_t distance, std::optional<int32_t> expected) {
+    EXPECT_EQ(storage.prlInfluenceSpacingFor(prl, width, distance), expected);
+    EXPECT_EQ(storage.influenceSpacingFor(standalone, width, distance), expected);
+  };
+  check(10, 49, std::nullopt);
+  check(31, 50, std::nullopt);
+  check(20, 49, 5);
+  check(21, 49, 9);
+  check(31, 49, 9);
+}
+
+TEST_F(RoutingLayerStorageTest, BoundsChecksPrlMatrixAndDetectsMissingAxes)
+{
+  const auto id = storage.addPrlSpacingTableRule(layer, {.widths = {10, 20}, .parallel_run_lengths = {0, 5}, .cells = {1, 2, 3, 4}});
+  EXPECT_EQ(storage.prlSpacingFor(id, 10, 10, 0), 1);
+  EXPECT_EQ(storage.prlSpacingFor(id, 10, 20, 5), 1);
+  EXPECT_EQ(storage.prlSpacingFor(id, 10, 21, 6), 4);
+  EXPECT_THROW((void) storage.prlSpacingTableCell(id, 2, 0), std::out_of_range);
+  EXPECT_THROW((void) storage.prlSpacingTableCell(id, 0, 2), std::out_of_range);
+  auto& table = storage.rule(id);
+  table.cells.pop_back();
+  EXPECT_THROW((void) storage.prlSpacingTableCell(id, 1, 1), std::out_of_range);
+  table.parallel_run_lengths.clear();
+  EXPECT_THROW((void) storage.prlSpacingFor(id, 1, 1, 1), std::logic_error);
+  table.widths.clear();
+  EXPECT_THROW((void) storage.prlSpacingFor(id, 1, 1, 1), std::logic_error);
+}
+
+TEST_F(RoutingLayerStorageTest, RejectsDecreasingTwoWidthAxesRowsColumnsAndInvalidShape)
+{
+  const auto reject = [&](TechRoutingTwoWidthsSpacingTableRule rule) {
+    EXPECT_THROW((void) storage.addTwoWidthsSpacingTableRule(layer, std::move(rule)), std::invalid_argument);
+    EXPECT_TRUE(storage.twoWidthsSpacingTableRules(layer).empty());
+  };
+  reject({});
+  reject({.widths = {{2}, {1}}, .cells = {1, 2, 3, 4}});
+  reject({.widths = {{1, true, 3}, {2, true, 2}}, .cells = {1, 2, 3, 4}});
+  reject({.widths = {{1}, {2}}, .cells = {1, 2, 3}});
+  reject({.widths = {{1}, {2}}, .cells = {2, 1, 3, 4}});
+  reject({.widths = {{1}, {2}}, .cells = {2, 3, 1, 4}});
+  const auto id = storage.addTwoWidthsSpacingTableRule(layer, {.widths = {{1, true, 3}, {2}}, .cells = {1, 2, 3, 4}});
+  EXPECT_EQ(storage.twoWidthsSpacingTableRules(layer), std::vector{id});
+  EXPECT_EQ(storage.twoWidthsSpacingFor(id, 2, 3, -5), 2);
+  EXPECT_EQ(storage.twoWidthsSpacingFor(id, 3, 2, 5), 3);
+  EXPECT_THROW((void) storage.twoWidthsSpacingTableCell(id, 2, 0), std::out_of_range);
+  EXPECT_THROW((void) storage.twoWidthsSpacingTableCell(id, 0, 2), std::out_of_range);
+  storage.rule(id).cells.pop_back();
+  EXPECT_THROW((void) storage.twoWidthsSpacingTableCell(id, 1, 1), std::out_of_range);
+  storage.rule(id).widths.clear();
+  EXPECT_THROW((void) storage.twoWidthsSpacingFor(id, 1, 2, 3), std::logic_error);
+}
+
+TEST_F(RoutingLayerStorageTest, SeparatesScalarDensityFromTableInputs)
+{
+  using namespace TechRoutingCurrentDensityRuleFlag;
+  const auto reject = [&](TechRoutingCurrentDensityRule rule) {
+    EXPECT_THROW((void) storage.addCurrentDensityRule(layer, std::move(rule)), std::invalid_argument);
+    EXPECT_EQ(storage.ruleCount(layer), 0u);
+  };
+  reject({});
+  reject({.flags = kHasScalar, .frequencies = {1}});
+  reject({.flags = kHasScalar, .widths = {1}});
+  reject({.flags = kHasScalar, .table_entries = {1}});
+  reject({.widths = {5, 4}, .table_entries = {1, 2}});
+  reject({.frequencies = {1, 2}, .widths = {2, 4}, .table_entries = {1, 2, 3}});
+  const auto id = storage.addCurrentDensityRule(layer, {.flags = kHasScalar | kHasFrequencies | kHasWidths | kHasTableEntries,
+                                                       .scalar = 0.75});
+  EXPECT_EQ(storage.rule(id).flags, kHasScalar);
+  EXPECT_EQ(storage.currentDensityRules(layer), std::vector{id});
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(id, 200, 500), 0.75);
+  EXPECT_THROW((void) storage.currentDensityTableEntry(id, 0, 0), std::out_of_range);
+}
+
+TEST_F(RoutingLayerStorageTest, InterpolatesImplicitDensityAxesAndRejectsTruncatedTables)
+{
+  using namespace TechRoutingCurrentDensityRuleFlag;
+  const auto ac = storage.addCurrentDensityRule(layer, {.flags = kHasWidths, .frequencies = {10, 20}, .table_entries = {1, 5}});
+  EXPECT_EQ(storage.rule(ac).flags, kHasFrequencies | kHasTableEntries);
+  EXPECT_EQ(storage.rule(ac).tableEntryCount(), 2u);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(ac, 10, 15), 1.0);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(ac, 15, 15), 3.0);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(ac, 20, 15), 5.0);
+  EXPECT_THROW((void) storage.currentDensityAt(ac, 9, 15), std::out_of_range);
+  EXPECT_THROW((void) storage.currentDensityAt(ac, 21, 15), std::out_of_range);
+  EXPECT_THROW((void) storage.currentDensityTableEntry(ac, 2, 0), std::out_of_range);
+  EXPECT_THROW((void) storage.currentDensityTableEntry(ac, 0, 1), std::out_of_range);
+  storage.rule(ac).table_entries.pop_back();
+  EXPECT_THROW((void) storage.currentDensityAt(ac, 10, 15), std::logic_error);
+  const auto dc = storage.addCurrentDensityRule(layer, {.signal = TechRoutingCurrentDensitySignal::kDc, .flags = kHasFrequencies,
+                                                       .widths = {10, 20}, .table_entries = {1, 5}});
+  EXPECT_EQ(storage.rule(dc).flags, kHasWidths | kHasTableEntries);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(dc, 0, 15), 3.0);
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(dc, 0, 20), 5.0);
+  EXPECT_THROW((void) storage.currentDensityAt(dc, 0, 9), std::out_of_range);
+  EXPECT_THROW((void) storage.currentDensityAt(dc, 0, 21), std::out_of_range);
+  storage.rule(dc).table_entries.pop_back();
+  EXPECT_THROW((void) storage.currentDensityAt(dc, 0, 10), std::logic_error);
+  const auto single = storage.addCurrentDensityRule(layer, {.frequencies = {1}, .widths = {2}, .table_entries = {4}});
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(single, 1, 2), 4.0);
+  const auto flat = storage.addCurrentDensityRule(layer, {.table_entries = {3.5}});
+  EXPECT_DOUBLE_EQ(storage.currentDensityAt(flat, 0, 0), 3.5);
 }
 
 }  // namespace
