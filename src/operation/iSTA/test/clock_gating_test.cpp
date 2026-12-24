@@ -405,6 +405,8 @@ int main()
       double late_latency = 0.0;
       std::vector<double> waveform;
       bool inverted_clock = false;
+      // Feed latch D from input port en_in, delayed against virtual clock vclk.
+      std::optional<double> virtual_input_delay;
     };
     auto analyze_latch_gating = [&](bool ff_rise, bool latch_open_rise, double comb_delay, bool gate_high = true, LatchTiming timing = {}) {
       Database latch_db;
@@ -507,7 +509,31 @@ int main()
       }
       add_net("in_net", {"data", "ff_launch:D", "ff_end:D"});
       add_net("ff_q_net", {"ff_launch:Q", "comb:A"});
-      add_net("latch_d_net", {"comb:Y", "latch:D"});
+      if (timing.virtual_input_delay) {
+        add_pin("en_in", "", "en_in", PinDirection::kInput, true);
+        add_net("comb_y_net", {"comb:Y"});
+        add_net("latch_d_net", {"en_in", "latch:D"});
+        auto& virtual_clock = latch_db.sdc().get_clock_map()["vclk"];
+        virtual_clock.set_clock_name("vclk");
+        virtual_clock.set_period(clock.get_period());
+        virtual_clock.set_rise_edge(clock.get_rise_edge());
+        virtual_clock.set_fall_edge(clock.get_fall_edge());
+        std::vector<TimingIoDelay> delays;
+        for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
+          for (auto edge : {TransType::kRise, TransType::kFall}) {
+            TimingIoDelay delay;
+            delay.set_clock_name("vclk");
+            delay.set_analysis_type(mode);
+            delay.set_trans_type(edge);
+            delay.set_delay(*timing.virtual_input_delay);
+            delays.push_back(delay);
+          }
+        }
+        latch_db.sdc().get_port_constraint_map()["en_in"].set_input_delays(delays, false);
+        latch_db.sdc().get_port_constraint_map()["en_in"].set_input_transition(0.05);
+      } else {
+        add_net("latch_d_net", {"comb:Y", "latch:D"});
+      }
       add_net("enable_net", {"latch:Q", "gate:E"});
       add_net("gated_clk_net", {"gate:Y", "ff_end:CK"});
       add_net("end_q_net", {"ff_end:Q"});
@@ -673,6 +699,36 @@ int main()
       const auto setup_slack = worst_gate_slack(latch_db, AnalysisType::kMax, TimingCheckType::kClockGatingSetup);
       require(hold_slack && *hold_slack >= 0.0, "closed LATN leaked early rising-FF launch to clock_gating_hold");
       require(setup_slack && *setup_slack >= 0.0, "LATN clock_gating_setup did not publish passing path");
+    }
+
+    // 1b. Input port on a virtual clock -> LATN -> AND clock gate. The input
+    // changes at 3.0 while the clock is high and the LATN is closed, so Q
+    // cannot change before the latch opens on the fall @ 5.0.
+    {
+      LatchTiming timing;
+      timing.virtual_input_delay = 3.0;
+      const auto latch_db = analyze_latch_gating(true, false, 0.1, true, timing);
+      const auto hold_slack = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold_slack && *hold_slack >= 0.0, "closed LATN leaked a virtual-clock input to clock_gating_hold");
+    }
+
+    // 1c. The same input at 6.0 arrives while the LATN is open and passes through.
+    {
+      LatchTiming timing;
+      timing.virtual_input_delay = 6.0;
+      const auto latch_db = analyze_latch_gating(true, false, 0.1, true, timing);
+      std::optional<double> arrival;
+      const auto& sources = latch_db.graph().points().at("gate:E").get_path_state_map().at(AnalysisType::kMax);
+      if (const auto input = sources.find(PathSourceType::kInput); input != sources.end()) {
+        for (const auto& [edge, states] : input->second) {
+          (void) edge;
+          for (const auto& [tag, state] : states) {
+            (void) tag;
+            arrival = std::max(arrival.value_or(state.get_arrival()), state.get_arrival());
+          }
+        }
+      }
+      require(arrival && *arrival > 6.1, "open LATN did not pass a virtual-clock input through");
     }
 
     // 2. Mis-phased rising-FF -> LATP (opens on rise @ 0.0) -> AND clock gate.
