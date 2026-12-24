@@ -334,6 +334,49 @@ bool checkCombinationalLoop()
   report.require(registerArrival(db, "next:D").has_value(), "next:D has no arrival");
   return report.finish(db);
 }
+
+// A new clock starts at the block boundary. The feedback clock can reach
+// gate:Y but cannot cross that boundary to clock the flop.
+bool checkClockBoundaryLoop(bool hierarchical)
+{
+  Database db;
+  db.network().setName("clock_boundary_loop");
+  addCells(db);
+  addInstance(db, "block/ff", "DFF");
+  addInstance(db, "gate", "AND2");
+  addNet(db, "clk", {"clk", "gate:C"});
+  addNet(db, "data", {"data", "block/ff:D"});
+  addNet(db, "feedback", {"block/ff:Q", "gate:E"});
+  addNet(db, "gated", {"gate:Y", "block/ff:CK"});
+  if (hierarchical) {
+    db.network().hierarchyIndices()["block/ff"] = 0;
+    db.network().hierarchyPins()["block:CK"] = {"block", "CK", PinDirection::kInput, "gated", "", 0, 1, 1};
+  }
+
+  auto& clocks = db.sdc().get_clock_map();
+  clocks.at("clk").set_source_objects({"clk"});
+  const auto add_clock = [&](const std::string& name, const std::string& source, const std::string& object) {
+    auto& clock = clocks[name];
+    clock = clocks.at("clk");
+    clock.set_clock_name(name);
+    clock.set_source_list({source});
+    clock.set_source_objects({object});
+  };
+  add_clock("feedback", "block/ff:Q", "block/ff:Q");
+  add_clock("boundary", "gate:Y", hierarchical ? "block:CK" : "gate:Y");
+  add_clock("shared", "gate:Y", hierarchical ? "block:CK" : "gate:Y");
+  run(db);
+  Report report(hierarchical ? "hierarchical clock boundary" : "leaf clock boundary");
+  auto& ck = db.graph().points().at("block/ff:CK");
+  report.require(ck.has_clock_state("boundary"), "flop lost its boundary clock");
+  report.require(ck.has_clock_state("shared"), "flop lost the clock sharing the boundary");
+  report.require(!ck.has_clock_state("clk"), "upstream clock crossed the boundary");
+  report.near(registerArrival(db, "block/ff:Q"), kClockToQ, "boundary clock-to-Q arrival");
+  report.require(!ck.has_clock_state("feedback"), "feedback clock crossed the boundary");
+  report.require(cuts(db) == std::vector<std::string>{"gate:E -> gate:Y"}, "expected a cut at the gate enable");
+  return report.finish(db);
+}
+
 }  // namespace
 
 int main()
@@ -352,5 +395,7 @@ int main()
   ok &= checkLatchLoop("0latch", "1latch");
   ok &= checkLatchLoop("1latch", "0latch");
   ok &= checkCombinationalLoop();
+  ok &= checkClockBoundaryLoop(true);
+  ok &= checkClockBoundaryLoop(false);
   return ok ? 0 : 1;
 }

@@ -57,57 +57,65 @@ bool GraphOrderBuilder::isRegisterClockPin(const std::string& pin_name, bool inc
 std::vector<char> GraphOrderBuilder::findClockTree()
 {
   std::vector<GraphVertex>& vertices = _graph.vertices();
+  std::vector<char> clock_tree(vertices.size(), 0);
   std::vector<char> reached(vertices.size(), 0);
-  std::vector<int32_t> pending;
+  std::vector<int32_t> forward;
+  std::vector<int32_t> backward;
   for (const auto& [clock_name, clock] : _database.sdc().get_clock_map()) {
-    std::vector<char> visited(vertices.size(), 0);
+    const auto allows = [&](const Arc& arc) {
+      return !isDisabled(arc)
+             && (arc.get_type() != ArcType::kNet
+                 || _database.sdc().clockAllowsNetArc(_database.network(), clock_name, arc.get_source_pin(_database.strings()),
+                                                      arc.get_sink_pin(_database.strings())));
+    };
+    const auto enqueue = [&](int32_t idx) {
+      if (!reached[idx] && _database.sdc().clockAllowsPin(clock_name, clock.get_source_list(), vertices[idx].get_pin_name())) {
+        reached[idx] = 1;
+        forward.push_back(idx);
+      }
+    };
     for (const std::string& source : clock.get_source_list()) {
       if (const auto pin = _database.network().pins().find(source); pin != _database.network().pins().end()) {
-        pending.push_back(pin->second.get_driver_vertex_idx());
+        enqueue(pin->second.get_driver_vertex_idx());
       }
     }
-    while (!pending.empty()) {
-      const int32_t vertex_idx = pending.back();
-      pending.pop_back();
-      if (visited[vertex_idx]) {
-        continue;
+    for (std::size_t i = 0; i < forward.size(); ++i) {
+      auto& vertex = vertices[forward[i]];
+      if (isRegisterClockPin(vertex.get_pin_name(), true)) {
+        backward.push_back(forward[i]);
+        if (isRegisterClockPin(vertex.get_pin_name(), false)) {
+          continue;
+        }
       }
-      visited[vertex_idx] = 1;
-      reached[vertex_idx] = 1;
-      if (isRegisterClockPin(vertices[vertex_idx].get_pin_name(), false)) {
-        continue;
-      }
-      for (const std::size_t arc_idx : vertices[vertex_idx].get_outgoing_arc_list()) {
+      for (const auto arc_idx : vertex.get_outgoing_arc_list()) {
         const Arc& arc = _graph.arcs()[arc_idx];
-        if (!isDisabled(arc)
-            && (arc.get_type() != ArcType::kNet
-                || _database.sdc().clockAllowsNetArc(_database.network(), clock_name, arc.get_source_pin(_database.strings()),
-                                                     arc.get_sink_pin(_database.strings())))) {
-          pending.push_back(arc.get_sink_vertex_idx());
+        if (allows(arc)) {
+          enqueue(arc.get_sink_vertex_idx());
         }
       }
     }
-  }
-  // A clock can also feed data logic. Keep only the part that clocks a cell.
-  std::vector<char> clock_tree(vertices.size(), 0);
-  for (int32_t idx = 0; idx < static_cast<int32_t>(vertices.size()); ++idx) {
-    if (reached[idx] && isRegisterClockPin(vertices[idx].get_pin_name(), true)) {
-      pending.push_back(idx);
-    }
-  }
-  while (!pending.empty()) {
-    const int32_t vertex_idx = pending.back();
-    pending.pop_back();
-    if (clock_tree[vertex_idx]) {
-      continue;
-    }
-    clock_tree[vertex_idx] = 1;
-    for (const std::size_t arc_idx : vertices[vertex_idx].get_incoming_arc_list()) {
-      const Arc& arc = _graph.arcs()[arc_idx];
-      if (!isDisabled(arc) && reached[arc.get_source_vertex_idx()]) {
-        pending.push_back(arc.get_source_vertex_idx());
+    // Trace only paths this clock could traverse. Another clock may reach a
+    // data branch on the far side of a restricted net or a register.
+    while (!backward.empty()) {
+      const int32_t idx = backward.back();
+      backward.pop_back();
+      if (!reached[idx]) {
+        continue;
+      }
+      reached[idx] = 0;
+      clock_tree[idx] = 1;
+      for (const auto arc_idx : vertices[idx].get_incoming_arc_list()) {
+        const Arc& arc = _graph.arcs()[arc_idx];
+        const auto source = arc.get_source_vertex_idx();
+        if (reached[source] && allows(arc) && !isRegisterClockPin(vertices[source].get_pin_name(), false)) {
+          backward.push_back(source);
+        }
       }
     }
+    for (const auto idx : forward) {
+      reached[idx] = 0;
+    }
+    forward.clear();
   }
   return clock_tree;
 }
@@ -136,7 +144,7 @@ void GraphOrderBuilder::cutLoops()
   };
   std::vector<GraphVertex>& vertices = _graph.vertices();
   std::vector<GraphColor> colors(vertices.size(), GraphColor::kNone);
-  const std::vector<char> clock_tree = findClockTree();
+  std::vector<char> clock_tree;
   int32_t enable_num = 0;
   int32_t latch_num = 0;
   int32_t combinational_num = 0;
@@ -167,6 +175,10 @@ void GraphOrderBuilder::cutLoops()
       }
       if (colors[sink_idx] != GraphColor::kGray) {
         continue;
+      }
+      // Classify clocks only for cyclic graphs, before the first cut changes reachability.
+      if (clock_tree.empty()) {
+        clock_tree = findClockTree();
       }
       // Loop arcs: the closing arc, then the entry arc of each step back to the sink.
       const std::size_t closing = stack.size();
