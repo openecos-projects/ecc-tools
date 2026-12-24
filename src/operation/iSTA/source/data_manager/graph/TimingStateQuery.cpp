@@ -93,10 +93,26 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
   if (point_it == _database.graph().points().end()) {
     return source_arrival;
   }
-  const auto state_it = point_it->second.get_clock_state_map().find(source_clock);
-  if (state_it == point_it->second.get_clock_state_map().end() || state_it->second.is_source_path_only) {
-    return source_arrival;
+  // The window comes from the clock at the enable. Data launched by another
+  // clock, such as the virtual clock of an input delay, still waits for it.
+  const auto& enable_clocks = point_it->second.get_clock_state_map();
+  auto state_it = enable_clocks.find(source_clock);
+  if (state_it == enable_clocks.end() || state_it->second.is_source_path_only) {
+    state_it = enable_clocks.end();
+    for (auto it = enable_clocks.begin(); it != enable_clocks.end(); ++it) {
+      if (it->second.is_source_path_only || !_database.sdc().get_clock_map().contains(it->first)) {
+        continue;
+      }
+      if (state_it != enable_clocks.end()) {
+        return source_arrival;  // Several clocks open this latch: no single window.
+      }
+      state_it = it;
+    }
+    if (state_it == enable_clocks.end()) {
+      return source_arrival;
+    }
   }
+  const std::string& latch_clock = state_it->first;
 
   TransType open_local_trans = TransType::kRise;
   const auto& clock_arcs = instance.get_clock_to_q_arc().get_timing_arc_list();
@@ -104,13 +120,14 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
     open_local_trans = clock_arcs.front().get_trigger_trans_type();
   }
 
-  const TimingClock& clk = clk_it->second;
+  const TimingClock& source_clk = clk_it->second;
+  const TimingClock& clk = _database.sdc().get_clock_map().at(latch_clock);
   const double period = clk.get_period();
   double launch_edge = 0.0;
-  if (const auto edge_idx = source_path_state.get_launch_clock_edge_index(); edge_idx && *edge_idx < clk.edgeCount()) {
-    launch_edge = clk.edge(*edge_idx).time;
+  if (const auto edge_idx = source_path_state.get_launch_clock_edge_index(); edge_idx && *edge_idx < source_clk.edgeCount()) {
+    launch_edge = source_clk.edge(*edge_idx).time;
   } else {
-    launch_edge = source_path_state.get_launch_clock_trans_type() == TransType::kFall ? clk.get_fall_edge() : clk.get_rise_edge();
+    launch_edge = source_path_state.get_launch_clock_trans_type() == TransType::kFall ? source_clk.get_fall_edge() : source_clk.get_rise_edge();
   }
   if (!std::isfinite(period) || period <= 0.0 || !std::isfinite(launch_edge) || !std::isfinite(source_arrival)) {
     return source_arrival;
@@ -167,9 +184,9 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
     const auto* close_wave = clock_state.waveform(close_source);
     std::optional<double> closing_offset;
     if (close_wave && close_wave->arrival(AnalysisType::kMax, close_local_trans)) {
-      closing_offset = getClockArrival(enable, source_clock, AnalysisType::kMax, close_local_trans, close_source);
+      closing_offset = getClockArrival(enable, latch_clock, AnalysisType::kMax, close_local_trans, close_source);
     }
-    consider_edge(src_trans, getClockArrival(enable, source_clock, analysis_type, open_local_trans, src_trans), closing_offset);
+    consider_edge(src_trans, getClockArrival(enable, latch_clock, analysis_type, open_local_trans, src_trans), closing_offset);
   }
   if (!earliest_open) {
     if (const auto direct_arrival = clock_state.arrival(analysis_type, open_local_trans)) {
@@ -187,7 +204,7 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
     const auto& states = getPathStateMap(point_it->second, analysis_type, PathSourceType::kRegister, open_local_trans);
     for (const auto& [tag, state] : states) {
       const auto index = state.get_launch_clock_edge_index().value_or(state.get_launch_clock_trans_type() == TransType::kFall ? 1 : 0);
-      if (state.get_clock_name() == source_clock && index == opening_index && state.get_predecessor().empty() && std::isfinite(state.get_arrival())) {
+      if (state.get_clock_name() == latch_clock && index == opening_index && state.get_predecessor().empty() && std::isfinite(state.get_arrival())) {
         seeded = true;
         break;
       }

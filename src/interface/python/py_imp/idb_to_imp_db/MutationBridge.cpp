@@ -1,17 +1,21 @@
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "BufferMaster.h"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbInstance.h"
@@ -75,67 +79,110 @@ bool is_sizable_master(idb::IdbCellMaster* master)
   return master != nullptr && master->is_core() && !master->is_core_filler() && !master->is_endcap();
 }
 
-bool buffer_signal_pin_names(idb::IdbCellMaster* master, bool require_single, std::string* input_pin_name, std::string* output_pin_name)
+using OptionalStringResult = std::variant<std::optional<std::string>, BufferValidationError>;
+using RequiredStringResult = std::variant<std::string, BufferValidationError>;
+using DeclaredPinsResult = std::variant<std::optional<BufferPins>, BufferValidationError>;
+
+bool is_blank_string(const std::string& value)
 {
-  if (master == nullptr || input_pin_name == nullptr || output_pin_name == nullptr) {
-    return false;
-  }
-  input_pin_name->clear();
-  output_pin_name->clear();
-  int input_count = 0;
-  int output_count = 0;
-  for (auto* term : master->get_term_list()) {
-    if (term == nullptr || term->get_type() == idb::IdbConnectType::kPower || term->get_type() == idb::IdbConnectType::kGround) {
-      continue;
-    }
-    if (term->get_direction() == idb::IdbConnectDirection::kInput) {
-      ++input_count;
-      if (input_pin_name->empty()) {
-        *input_pin_name = term->get_name();
-      }
-    } else if (term->get_direction() == idb::IdbConnectDirection::kOutput
-               || term->get_direction() == idb::IdbConnectDirection::kOutputTriState) {
-      ++output_count;
-      if (output_pin_name->empty()) {
-        *output_pin_name = term->get_name();
-      }
-    }
-  }
-  if (require_single) {
-    return input_count == 1 && output_count == 1;
-  }
-  return input_count >= 1 && output_count >= 1;
+  return value.empty() || std::all_of(value.begin(), value.end(), [](unsigned char ch) { return std::isspace(ch) != 0; });
 }
 
-std::string action_string(const py::dict& action, const char* key)
+OptionalStringResult optional_action_string(const py::dict& action, const char* key)
 {
   if (!action.contains(key) || action[key].is_none()) {
-    return {};
+    return std::optional<std::string>{std::nullopt};
   }
-  try {
-    return py::cast<std::string>(action[key]);
-  } catch (const py::cast_error&) {
-    return {};
+  if (!py::isinstance<py::str>(action[key])) {
+    return BufferValidationError{"INVALID_STRING_FIELD", std::string(key) + " must be a non-empty string"};
   }
+  std::string value = py::cast<std::string>(action[key]);
+  if (is_blank_string(value)) {
+    return BufferValidationError{"EMPTY_STRING_FIELD", std::string(key) + " must be a non-empty string"};
+  }
+  return std::optional<std::string>{std::move(value)};
 }
 
-std::string buffer_action_digest(const py::list& actions)
+RequiredStringResult required_action_string(const py::dict& action, const char* key)
 {
-  py::module_ json = py::module_::import("json");
-  py::module_ hashlib = py::module_::import("hashlib");
-  py::kwargs kwargs;
-  kwargs["allow_nan"] = false;
-  kwargs["separators"] = py::make_tuple(",", ":");
-  kwargs["sort_keys"] = true;
-  py::tuple positional = py::make_tuple(actions);
-  py::object serialized = json.attr("dumps")(*positional, **kwargs);
-  py::object encoded = serialized.attr("encode")("utf-8");
-  return py::cast<std::string>(hashlib.attr("sha256")(encoded).attr("hexdigest")());
+  const OptionalStringResult parsed = optional_action_string(action, key);
+  if (const auto* err = std::get_if<BufferValidationError>(&parsed); err != nullptr) {
+    return *err;
+  }
+  const auto& value = std::get<std::optional<std::string>>(parsed);
+  if (!value.has_value()) {
+    return BufferValidationError{"MISSING_REQUIRED_FIELD", std::string(key) + " is required"};
+  }
+  return *value;
+}
+
+DeclaredPinsResult parse_declared_buffer_pins(const py::dict& action)
+{
+  const OptionalStringResult input = optional_action_string(action, "buffer_input_pin_name");
+  if (const auto* err = std::get_if<BufferValidationError>(&input); err != nullptr) {
+    return *err;
+  }
+  const OptionalStringResult output = optional_action_string(action, "buffer_output_pin_name");
+  if (const auto* err = std::get_if<BufferValidationError>(&output); err != nullptr) {
+    return *err;
+  }
+  const auto& input_opt = std::get<std::optional<std::string>>(input);
+  const auto& output_opt = std::get<std::optional<std::string>>(output);
+  if (!input_opt.has_value() && !output_opt.has_value()) {
+    return std::optional<BufferPins>{std::nullopt};
+  }
+  if (!input_opt.has_value() || !output_opt.has_value()) {
+    return BufferValidationError{"INCOMPLETE_BUFFER_PIN_DECLARATION",
+                                 "buffer_input_pin_name and buffer_output_pin_name must be declared together"};
+  }
+  return std::optional<BufferPins>{BufferPins{*input_opt, *output_opt}};
+}
+
+std::optional<BufferValidationError> validate_declared_buffer_pins(const std::optional<BufferPins>& declared, const BufferPins& resolved)
+{
+  if (!declared.has_value()) {
+    return std::nullopt;
+  }
+  if (declared->input == declared->output) {
+    return BufferValidationError{"DUPLICATE_BUFFER_PINS", "buffer input and output pins must differ"};
+  }
+  if (declared->input == resolved.output && declared->output == resolved.input) {
+    return BufferValidationError{"REVERSED_BUFFER_PINS", "buffer input and output pins are reversed"};
+  }
+  if (declared->input != resolved.input) {
+    return BufferValidationError{"BUFFER_INPUT_PIN_MISMATCH", "buffer input pin is not a signal input of the master"};
+  }
+  if (declared->output != resolved.output) {
+    return BufferValidationError{"BUFFER_OUTPUT_PIN_MISMATCH", "buffer output pin is not a signal output of the master"};
+  }
+  return std::nullopt;
+}
+
+bool try_buffer_action_digest(const py::list& actions, std::string* digest_out)
+{
+  if (digest_out == nullptr) {
+    return false;
+  }
+  try {
+    py::module_ json = py::module_::import("json");
+    py::module_ hashlib = py::module_::import("hashlib");
+    py::kwargs kwargs;
+    kwargs["allow_nan"] = false;
+    kwargs["separators"] = py::make_tuple(",", ":");
+    kwargs["sort_keys"] = true;
+    py::tuple positional = py::make_tuple(actions);
+    py::object serialized = json.attr("dumps")(*positional, **kwargs);
+    py::object encoded = serialized.attr("encode")("utf-8");
+    *digest_out = py::cast<std::string>(hashlib.attr("sha256")(encoded).attr("hexdigest")());
+    return true;
+  } catch (const py::error_already_set&) {
+    return false;
+  }
 }
 
 bool action_coordinate(const py::dict& action, const char* key, int32_t* result)
 {
-  if (!action.contains(key) || action[key].is_none()) {
+  if (!action.contains(key) || action[key].is_none() || py::isinstance<py::bool_>(action[key])) {
     return false;
   }
   double value = 0.0;
@@ -150,6 +197,84 @@ bool action_coordinate(const py::dict& action, const char* key, int32_t* result)
   }
   *result = static_cast<int32_t>(value);
   return true;
+}
+
+bool optional_action_int32(const py::dict& action, const char* key, int32_t default_value, int32_t* result)
+{
+  if (!action.contains(key) || action[key].is_none()) {
+    *result = default_value;
+    return true;
+  }
+  return action_coordinate(action, key, result);
+}
+
+bool optional_action_double(const py::dict& action, const char* key, double default_value, double* result)
+{
+  if (!action.contains(key) || action[key].is_none()) {
+    *result = default_value;
+    return true;
+  }
+  if (py::isinstance<py::bool_>(action[key])) {
+    return false;
+  }
+  double value = 0.0;
+  try {
+    value = py::cast<double>(action[key]);
+  } catch (const py::cast_error&) {
+    return false;
+  }
+  if (!std::isfinite(value)) {
+    return false;
+  }
+  *result = value;
+  return true;
+}
+
+bool validate_unique_net_driver(idb::IdbNet* net, idb::IdbPin* expected_driver)
+{
+  if (net == nullptr || expected_driver == nullptr) {
+    return false;
+  }
+  int driver_count = 0;
+  idb::IdbPin* unique_driver = nullptr;
+  if (auto* inst_pins = net->get_instance_pin_list(); inst_pins != nullptr) {
+    for (auto* pin : inst_pins->get_pin_list()) {
+      if (pin == nullptr || pin->get_term() == nullptr) {
+        return false;
+      }
+      const auto dir = pin->get_term()->get_direction();
+      if (dir == idb::IdbConnectDirection::kOutput) {
+        ++driver_count;
+        unique_driver = pin;
+      } else if (dir != idb::IdbConnectDirection::kInput) {
+        return false;
+      }
+    }
+  }
+  if (auto* io_pins = net->get_io_pins(); io_pins != nullptr) {
+    for (auto* pin : io_pins->get_pin_list()) {
+      if (pin == nullptr || pin->get_term() == nullptr) {
+        return false;
+      }
+      const auto dir = pin->get_term()->get_direction();
+      if (dir == idb::IdbConnectDirection::kInput) {
+        ++driver_count;
+        unique_driver = pin;
+      } else if (dir != idb::IdbConnectDirection::kOutput) {
+        return false;
+      }
+    }
+  }
+  return driver_count == 1 && unique_driver == expected_driver;
+}
+
+bool is_valid_buffer_load_pin(idb::IdbPin* pin)
+{
+  if (pin == nullptr || pin->get_term() == nullptr) {
+    return false;
+  }
+  const auto dir = pin->get_term()->get_direction();
+  return pin->is_io_pin() ? dir == idb::IdbConnectDirection::kOutput : dir == idb::IdbConnectDirection::kInput;
 }
 
 bool pin_name_matches(idb::IdbPin* pin, const std::string& requested)
@@ -294,12 +419,15 @@ py::dict make_buffer_summary()
   return summary;
 }
 
-void add_buffer_rejection(py::dict& summary, int index, const std::string& reason)
+void add_buffer_rejection(py::dict& summary, int index, const std::string& reason, const std::string& code = "")
 {
   auto actions = summary["rejected_actions"].cast<py::list>();
   py::dict action;
   action["index"] = index;
   action["reason"] = reason;
+  if (!code.empty()) {
+    action["code"] = code;
+  }
   actions.append(std::move(action));
   summary["rejected_count"] = actions.size();
 }
@@ -562,10 +690,8 @@ py::dict PyPlaceDB::applySizing(const std::vector<int>& cell_ids, const std::vec
   return summary;
 }
 
-py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
+py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions, py::dict& summary)
 {
-  py::dict summary = make_buffer_summary();
-  summary["action_count"] = actions.size();
   summary["inserted_count"] = 0;
   summary["removed_count"] = 0;
   summary["removed_buffer_instance_names"] = py::list();
@@ -573,23 +699,11 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
   summary["survivor_net_names"] = py::list();
   summary["removed_downstream_net_names"] = py::list();
   summary["merged_load_pin_names"] = py::list();
-  if (_db == nullptr || _db->get_idb_design() == nullptr) {
-    summary["failed_count"] = actions.size();
-    summary["message"] = "native IDB is not initialized";
-    return summary;
-  }
-  if (actions.empty()) {
-    summary["status"] = "skipped";
-    summary["ok"] = true;
-    summary["message"] = "no buffer removals";
-    return summary;
-  }
 
-  _design = _db->get_idb_design();
-  if (_design->get_instance_list() == nullptr || _design->get_net_list() == nullptr || _design->get_layout() == nullptr
-      || _design->get_layout()->get_cell_master_list() == nullptr) {
+  BufferMasterResolver resolver(_db->get_liberty_generation());
+  if (!resolver.has_liberty()) {
     summary["failed_count"] = actions.size();
-    summary["message"] = "native IDB connectivity or cell-master database is not initialized";
+    summary["message"] = "buffer qualification requires initialized Liberty libraries";
     return summary;
   }
 
@@ -610,123 +724,132 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
   std::vector<Candidate> candidates;
   candidates.reserve(actions.size());
   std::unordered_set<std::string> seen_instances;
-  const auto liberty_generation = _db->get_liberty_generation();
 
   for (std::size_t index = 0; index < actions.size(); ++index) {
     if (!py::isinstance<py::dict>(actions[index])) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer action must be a mapping");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer action must be a mapping", "INVALID_ACTION");
       continue;
     }
     py::dict action = py::reinterpret_borrow<py::dict>(actions[index]);
-    if (action_string(action, "action_kind") != "buffer_remove") {
-      add_buffer_rejection(summary, static_cast<int>(index), "action_kind must be buffer_remove");
+    const RequiredStringResult kind_result = required_action_string(action, "action_kind");
+    if (const auto* err = std::get_if<BufferValidationError>(&kind_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
       continue;
     }
-    const std::string instance_name = action_string(action, "instance_name");
-    if (instance_name.empty()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer_remove requires instance_name");
+    if (std::get<std::string>(kind_result) != "buffer_remove") {
+      add_buffer_rejection(summary, static_cast<int>(index), "action_kind must be buffer_remove", "INVALID_ACTION_KIND");
       continue;
     }
+    const RequiredStringResult instance_result = required_action_string(action, "instance_name");
+    if (const auto* err = std::get_if<BufferValidationError>(&instance_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer_remove requires instance_name", err->code);
+      continue;
+    }
+    const std::string& instance_name = std::get<std::string>(instance_result);
     if (!seen_instances.insert(instance_name).second) {
-      add_buffer_rejection(summary, static_cast<int>(index), "duplicate buffer instance in removal batch");
+      add_buffer_rejection(summary, static_cast<int>(index), "duplicate buffer instance in removal batch", "DUPLICATE_REMOVAL_INSTANCE");
       continue;
     }
     auto* instance = _design->get_instance_list()->find_instance(instance_name);
     if (instance == nullptr) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance does not exist");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance does not exist", "MISSING_INSTANCE");
       continue;
     }
     if (instance->is_fixed()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "fixed instances cannot be removed");
+      add_buffer_rejection(summary, static_cast<int>(index), "fixed instances cannot be removed", "FIXED_INSTANCE");
       continue;
     }
     if (instance->is_physical()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "physical instances cannot be removed");
+      add_buffer_rejection(summary, static_cast<int>(index), "physical instances cannot be removed", "PHYSICAL_INSTANCE");
       continue;
     }
     if (instance->get_region() != nullptr) {
-      add_buffer_rejection(summary, static_cast<int>(index), "region-assigned instances cannot be removed");
+      add_buffer_rejection(summary, static_cast<int>(index), "region-assigned instances cannot be removed", "REGION_INSTANCE");
       continue;
     }
     auto* master = instance->get_cell_master();
     if (master == nullptr) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance has no cell master");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance has no cell master", "BUFFER_MASTER_MISSING");
       continue;
     }
-    const std::string expected_master = action_string(action, "buffer_master_name");
-    if (!expected_master.empty() && expected_master != master->get_name()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer master does not match instance");
+    const OptionalStringResult expected_master_result = optional_action_string(action, "buffer_master_name");
+    if (const auto* err = std::get_if<BufferValidationError>(&expected_master_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
       continue;
     }
-    std::string input_pin_name;
-    std::string output_pin_name;
-    if (!buffer_signal_pin_names(master, true, &input_pin_name, &output_pin_name)) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer master must have exactly one signal input and output");
+    if (const auto& expected_master = std::get<std::optional<std::string>>(expected_master_result);
+        expected_master.has_value() && *expected_master != master->get_name()) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer master does not match instance", "BUFFER_MASTER_MISMATCH");
       continue;
     }
-    idb::LibCell* liberty_cell = nullptr;
-    if (liberty_generation != nullptr) {
-      for (const auto& library : liberty_generation->get_libraries()) {
-        auto* cell = library == nullptr ? nullptr : library->findCell(master->get_name().c_str());
-        if (cell != nullptr) {
-          liberty_cell = cell;
-        }
-      }
-    }
-    if (liberty_cell == nullptr || !liberty_cell->isBuffer() || liberty_cell->isSequentialCell() || liberty_cell->isMacroCell()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer removal requires a noninverting Liberty buffer");
+
+    const BufferMasterResult resolved_master = resolver.resolve(master);
+    if (const auto* err = std::get_if<BufferValidationError>(&resolved_master); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
       continue;
     }
-    auto* input_pin = instance->get_pin_by_term(input_pin_name);
-    auto* output_pin = instance->get_pin_by_term(output_pin_name);
+    const BufferPins& resolved_pins = std::get<ResolvedBufferMaster>(resolved_master).pins;
+
+    const DeclaredPinsResult declared_pins = parse_declared_buffer_pins(action);
+    if (const auto* err = std::get_if<BufferValidationError>(&declared_pins); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
+      continue;
+    }
+    if (const auto pin_err = validate_declared_buffer_pins(std::get<std::optional<BufferPins>>(declared_pins), resolved_pins);
+        pin_err.has_value()) {
+      add_buffer_rejection(summary, static_cast<int>(index), pin_err->reason, pin_err->code);
+      continue;
+    }
+
+    auto* input_pin = instance->get_pin_by_term(resolved_pins.input);
+    auto* output_pin = instance->get_pin_by_term(resolved_pins.output);
     if (input_pin == nullptr || output_pin == nullptr) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance pins do not match its master");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance pins do not match its master", "INSTANCE_PIN_MISMATCH");
       continue;
     }
     auto* input_net = input_pin->get_net();
     auto* output_net = output_pin->get_net();
     if (input_net == nullptr || output_net == nullptr || input_net == output_net) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer input and output must be on distinct connected nets");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer input and output must be on distinct connected nets",
+                           "INVALID_REMOVAL_NETS");
       continue;
     }
     if (input_net->is_clock() || input_net->is_pdn() || output_net->is_clock() || output_net->is_pdn()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "clock, power and ground nets cannot be un-buffered");
+      add_buffer_rejection(summary, static_cast<int>(index), "clock, power and ground nets cannot be un-buffered", "PROTECTED_NET");
       continue;
     }
-    const std::string expected_net = action_string(action, "net_name");
-    if (!expected_net.empty() && expected_net != input_net->get_net_name()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer input net does not match action net_name");
+    const OptionalStringResult expected_net_result = optional_action_string(action, "net_name");
+    if (const auto* err = std::get_if<BufferValidationError>(&expected_net_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
       continue;
     }
-    const std::string expected_downstream = action_string(action, "downstream_net_name");
-    if (!expected_downstream.empty() && expected_downstream != output_net->get_net_name()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer output net does not match action downstream_net_name");
+    if (const auto& expected_net = std::get<std::optional<std::string>>(expected_net_result);
+        expected_net.has_value() && *expected_net != input_net->get_net_name()) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer input net does not match action net_name", "INPUT_NET_MISMATCH");
       continue;
     }
-    if (output_net->get_driving_pin() != output_pin) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer output pin is not the downstream net driver");
+    const OptionalStringResult expected_downstream_result = optional_action_string(action, "downstream_net_name");
+    if (const auto* err = std::get_if<BufferValidationError>(&expected_downstream_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
       continue;
     }
-    int output_pin_count = 0;
-    for (auto* pin : output_net->get_instance_pin_list()->get_pin_list()) {
-      if (pin == nullptr || pin->get_term() == nullptr) {
-        continue;
-      }
-      const auto direction = pin->get_term()->get_direction();
-      if (direction == idb::IdbConnectDirection::kOutput || direction == idb::IdbConnectDirection::kOutputTriState) {
-        ++output_pin_count;
-      }
+    if (const auto& expected_downstream = std::get<std::optional<std::string>>(expected_downstream_result);
+        expected_downstream.has_value() && *expected_downstream != output_net->get_net_name()) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer output net does not match action downstream_net_name",
+                           "OUTPUT_NET_MISMATCH");
+      continue;
     }
-    if (output_pin_count != 1) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer output net must have exactly one driver pin");
+    if (!validate_unique_net_driver(output_net, output_pin)) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer output net must have exactly one eligible driver pin",
+                           "INVALID_DOWNSTREAM_DRIVER");
       continue;
     }
     auto* coordinate = instance->get_coordinate();
     if (coordinate == nullptr) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance has no coordinate");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer instance has no coordinate", "MISSING_COORDINATE");
       continue;
     }
-    candidates.push_back({instance_name, master->get_name(), input_pin_name, output_pin_name, input_net->get_net_name(),
+    candidates.push_back({instance_name, master->get_name(), resolved_pins.input, resolved_pins.output, input_net->get_net_name(),
                           output_net->get_net_name(), instance->get_type(), instance->get_status(), instance->get_orient(),
                           coordinate->get_x(), coordinate->get_y()});
   }
@@ -1055,7 +1178,12 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     return summary;
   }
 
-  const std::string computed_digest = buffer_action_digest(actions);
+  std::string computed_digest;
+  if (!try_buffer_action_digest(actions, &computed_digest)) {
+    summary["failed_count"] = actions.size();
+    summary["message"] = "buffer actions must be finite JSON-serializable data; database unchanged";
+    return summary;
+  }
   summary["computed_action_digest"] = computed_digest;
   summary["action_digest"] = action_digest;
   if (action_digest.empty() || action_digest != computed_digest) {
@@ -1079,16 +1207,25 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
       continue;
     }
     py::dict action = py::reinterpret_borrow<py::dict>(actions[index]);
-    const std::string kind = action_string(action, "action_kind");
-    has_insert = has_insert || kind == "buffer_insert";
-    has_remove = has_remove || kind == "buffer_remove";
+    const OptionalStringResult kind = optional_action_string(action, "action_kind");
+    if (const auto* kind_opt = std::get_if<std::optional<std::string>>(&kind); kind_opt != nullptr && kind_opt->has_value()) {
+      has_insert = has_insert || *kind_opt == "buffer_insert";
+      has_remove = has_remove || *kind_opt == "buffer_remove";
+    }
   }
   if (has_remove && !has_insert) {
-    return applyBufferRemovals(actions);
+    return applyBufferRemovals(actions, summary);
   }
   if (has_remove && has_insert) {
     summary["failed_count"] = actions.size();
     summary["message"] = "mixed buffer_insert and buffer_remove actions are not supported in one batch";
+    return summary;
+  }
+
+  BufferMasterResolver resolver(_db->get_liberty_generation());
+  if (!resolver.has_liberty()) {
+    summary["failed_count"] = actions.size();
+    summary["message"] = "buffer qualification requires initialized Liberty libraries";
     return summary;
   }
 
@@ -1148,62 +1285,86 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
 
   for (std::size_t index = 0; index < actions.size(); ++index) {
     if (!py::isinstance<py::dict>(actions[index])) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer action must be a mapping");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer action must be a mapping", "INVALID_ACTION");
       continue;
     }
     py::dict action = py::reinterpret_borrow<py::dict>(actions[index]);
-    if (action_string(action, "action_kind") != "buffer_insert") {
-      add_buffer_rejection(summary, static_cast<int>(index), "action_kind must be buffer_insert");
+    const RequiredStringResult kind_result = required_action_string(action, "action_kind");
+    if (const auto* err = std::get_if<BufferValidationError>(&kind_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
+      continue;
+    }
+    if (std::get<std::string>(kind_result) != "buffer_insert") {
+      add_buffer_rejection(summary, static_cast<int>(index), "action_kind must be buffer_insert", "INVALID_ACTION_KIND");
       continue;
     }
 
-    const std::string net_name = action_string(action, "net_name");
+    const RequiredStringResult net_name_result = required_action_string(action, "net_name");
+    if (const auto* err = std::get_if<BufferValidationError>(&net_name_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
+      continue;
+    }
+    const std::string& net_name = std::get<std::string>(net_name_result);
     auto* source_net = _design->get_net_list()->find_net(net_name);
     if (source_net == nullptr) {
-      add_buffer_rejection(summary, static_cast<int>(index), "source net does not exist");
+      add_buffer_rejection(summary, static_cast<int>(index), "source net does not exist", "MISSING_SOURCE_NET");
       continue;
     }
     if (source_net->is_clock() || source_net->is_pdn()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "clock, power and ground nets cannot be buffered");
+      add_buffer_rejection(summary, static_cast<int>(index), "clock, power and ground nets cannot be buffered", "PROTECTED_NET");
       continue;
     }
 
     const auto& net_entry = get_net_entry(source_net);
-    const std::string driver_name = action_string(action, "driver_pin_name");
+    const RequiredStringResult driver_name_result = required_action_string(action, "driver_pin_name");
+    if (const auto* err = std::get_if<BufferValidationError>(&driver_name_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
+      continue;
+    }
+    const std::string& driver_name = std::get<std::string>(driver_name_result);
     auto* driver_pin = find_cached_net_pin(source_net, net_entry, driver_name);
-    if (driver_pin == nullptr || net_entry.driving_pin != driver_pin) {
-      add_buffer_rejection(summary, static_cast<int>(index), "driver pin is not the source net driver");
+    if (driver_pin == nullptr || !validate_unique_net_driver(source_net, driver_pin)) {
+      add_buffer_rejection(summary, static_cast<int>(index), "driver pin is not the unique eligible source net driver",
+                           "INVALID_SOURCE_DRIVER");
       continue;
     }
 
     std::vector<std::string> load_names;
     if (action.contains("downstream_pin_names") && !action["downstream_pin_names"].is_none()) {
       if (!py::isinstance<py::list>(action["downstream_pin_names"])) {
-        add_buffer_rejection(summary, static_cast<int>(index), "downstream_pin_names must be a list");
+        add_buffer_rejection(summary, static_cast<int>(index), "downstream_pin_names must be a list", "INVALID_LOAD_LIST");
         continue;
       }
       bool load_name_error = false;
       for (const auto& item : action["downstream_pin_names"].cast<py::list>()) {
-        try {
-          load_names.push_back(py::cast<std::string>(item));
-        } catch (const py::cast_error&) {
+        if (!py::isinstance<py::str>(item)) {
           load_name_error = true;
           break;
         }
+        std::string name = py::cast<std::string>(item);
+        if (is_blank_string(name)) {
+          load_name_error = true;
+          break;
+        }
+        load_names.push_back(std::move(name));
       }
       if (load_name_error) {
-        add_buffer_rejection(summary, static_cast<int>(index), "downstream_pin_names must contain strings");
+        add_buffer_rejection(summary, static_cast<int>(index), "downstream_pin_names must contain non-empty strings", "INVALID_LOAD_NAME");
         continue;
       }
     }
     if (load_names.empty()) {
-      const std::string singleton = action_string(action, "load_pin_name");
-      if (!singleton.empty()) {
-        load_names.push_back(singleton);
+      const OptionalStringResult singleton_result = optional_action_string(action, "load_pin_name");
+      if (const auto* err = std::get_if<BufferValidationError>(&singleton_result); err != nullptr) {
+        add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
+        continue;
+      }
+      if (const auto& singleton = std::get<std::optional<std::string>>(singleton_result); singleton.has_value()) {
+        load_names.push_back(*singleton);
       }
     }
     if (load_names.empty()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "downstream load partition is empty");
+      add_buffer_rejection(summary, static_cast<int>(index), "downstream load partition is empty", "EMPTY_LOAD_PARTITION");
       continue;
     }
     std::vector<idb::IdbPin*> loads;
@@ -1213,54 +1374,65 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     bool load_error = false;
     for (const auto& load_name : load_names) {
       auto* load = find_cached_net_pin(source_net, net_entry, load_name);
-      if (load == nullptr || load == driver_pin || !seen_loads.insert(load).second || load->get_special_net() != nullptr) {
+      if (load == nullptr || load == driver_pin || !seen_loads.insert(load).second || load->get_special_net() != nullptr
+          || !is_valid_buffer_load_pin(load)) {
         load_error = true;
         break;
       }
       loads.push_back(load);
     }
     if (load_error) {
-      add_buffer_rejection(summary, static_cast<int>(index), "downstream load is missing, duplicated or not a regular-net pin");
+      add_buffer_rejection(summary, static_cast<int>(index), "downstream load is missing, duplicated or not a regular-net load pin",
+                           "INVALID_LOAD_PIN");
       continue;
     }
 
-    const std::string master_name = action_string(action, "buffer_master_name");
-    auto* master = _design->get_layout()->get_cell_master_list()->find_cell_master(master_name);
-    if (!is_sizable_master(master)) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer master does not exist as a standard cell");
+    const RequiredStringResult master_name_result = required_action_string(action, "buffer_master_name");
+    if (const auto* err = std::get_if<BufferValidationError>(&master_name_result); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
       continue;
     }
-    std::string input_pin_name;
-    std::string output_pin_name;
-    for (auto* term : master->get_term_list()) {
-      if (term == nullptr || term->get_type() == idb::IdbConnectType::kPower || term->get_type() == idb::IdbConnectType::kGround) {
-        continue;
-      }
-      if (term->get_direction() == idb::IdbConnectDirection::kInput && input_pin_name.empty()) {
-        input_pin_name = term->get_name();
-      } else if ((term->get_direction() == idb::IdbConnectDirection::kOutput
-                  || term->get_direction() == idb::IdbConnectDirection::kOutputTriState)
-                 && output_pin_name.empty()) {
-        output_pin_name = term->get_name();
-      }
+    const std::string& master_name = std::get<std::string>(master_name_result);
+    auto* master = _design->get_layout()->get_cell_master_list()->find_cell_master(master_name);
+    const BufferMasterResult resolved_master = resolver.resolve(master);
+    if (const auto* err = std::get_if<BufferValidationError>(&resolved_master); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
+      continue;
     }
-    if (input_pin_name.empty() || output_pin_name.empty()) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer master must have one signal input and output");
+    const BufferPins& resolved_pins = std::get<ResolvedBufferMaster>(resolved_master).pins;
+
+    const DeclaredPinsResult declared_pins = parse_declared_buffer_pins(action);
+    if (const auto* err = std::get_if<BufferValidationError>(&declared_pins); err != nullptr) {
+      add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
+      continue;
+    }
+    if (const auto pin_err = validate_declared_buffer_pins(std::get<std::optional<BufferPins>>(declared_pins), resolved_pins);
+        pin_err.has_value()) {
+      add_buffer_rejection(summary, static_cast<int>(index), pin_err->reason, pin_err->code);
       continue;
     }
 
     int32_t x = 0;
     int32_t y = 0;
     if (!action_coordinate(action, "candidate_location_x_dbu", &x) || !action_coordinate(action, "candidate_location_y_dbu", &y)) {
-      add_buffer_rejection(summary, static_cast<int>(index), "buffer candidate coordinates must be finite integer DBU values");
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer candidate coordinates must be finite integer DBU values",
+                           "INVALID_COORDINATE");
       continue;
     }
-    const int32_t depth = action.contains("segment_tree_depth") ? action["segment_tree_depth"].cast<int32_t>() : -1;
-    const int32_t parent = action.contains("segment_parent_node_id") ? action["segment_parent_node_id"].cast<int32_t>() : -1;
-    const int32_t child = action.contains("segment_child_node_id") ? action["segment_child_node_id"].cast<int32_t>() : -1;
-    const double ratio = action.contains("segment_split_ratio") ? action["segment_split_ratio"].cast<double>() : 0.0;
-    candidates.push_back(
-        {source_net, driver_pin, std::move(loads), master_name, input_pin_name, output_pin_name, x, y, depth, parent, child, ratio});
+    int32_t depth = -1;
+    int32_t parent = -1;
+    int32_t child = -1;
+    double ratio = 0.0;
+    if (!optional_action_int32(action, "segment_tree_depth", -1, &depth)
+        || !optional_action_int32(action, "segment_parent_node_id", -1, &parent)
+        || !optional_action_int32(action, "segment_child_node_id", -1, &child)
+        || !optional_action_double(action, "segment_split_ratio", 0.0, &ratio)) {
+      add_buffer_rejection(summary, static_cast<int>(index), "buffer segment ordering fields must be finite numbers",
+                           "INVALID_SEGMENT_FIELD");
+      continue;
+    }
+    candidates.push_back({source_net, driver_pin, std::move(loads), master_name, resolved_pins.input, resolved_pins.output, x, y, depth,
+                          parent, child, ratio});
   }
 
   if (summary["rejected_count"].cast<std::size_t>() != 0) {
@@ -1305,8 +1477,10 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
         auto& vec = io_pins->get_pin_list();
         std::vector<idb::IdbPin*> kept;
         kept.reserve(vec.size());
+        std::unordered_set<idb::IdbPin*> seen_io;
+        seen_io.reserve(vec.size());
         for (auto* pin : vec) {
-          if (pin != nullptr && pin->get_net() == net) {
+          if (pin != nullptr && pin->get_net() == net && seen_io.insert(pin).second) {
             kept.push_back(pin);
           }
         }
@@ -1319,8 +1493,10 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
         std::vector<idb::IdbPin*> kept;
         kept.reserve(vec.size());
         kept_insts.reserve(vec.size());
+        std::unordered_set<idb::IdbPin*> seen_inst;
+        seen_inst.reserve(vec.size());
         for (auto* pin : vec) {
-          if (pin != nullptr && pin->get_net() == net) {
+          if (pin != nullptr && pin->get_net() == net && seen_inst.insert(pin).second) {
             kept.push_back(pin);
             if (auto* inst = pin->get_instance(); inst != nullptr) {
               kept_insts.push_back(inst);
@@ -1412,11 +1588,10 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
         it->output_pin->remove_net();
       }
       if (it->source_net != nullptr) {
-        const std::string& src_name = it->source_net->get_net_name();
+        mark_dirty_net(it->source_net);
         for (auto* load : it->loads) {
           if (load != nullptr) {
-            load->set_net(it->source_net);
-            load->set_net_name(src_name);
+            attach_pin_fast(load, it->source_net);
           }
         }
       }

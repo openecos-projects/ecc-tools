@@ -326,6 +326,9 @@ void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
 
   nlohmann::json root;
   stream >> root;
+  if (!root.is_object()) {
+    FPLOG.error(Loc::current(), "IO Cell definition '", file_path, "' root must be a JSON object.");
+  }
   definition = IOCellDefinition();
   nlohmann::json corner = root.value("corner", nlohmann::json::object());
   definition.corner_master_name = corner.value("master", "");
@@ -333,36 +336,71 @@ void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
     definition.signal_master_names.push_back(master.get<std::string>());
   }
   auto parse_power_member = [&](const nlohmann::json& member_json) {
-    IOCellPowerMember member;
-    member.master_name = member_json.value("master", "");
-    member.pin_name = member_json.value("pin", "");
-    if (member_json.contains("net_pattern")) {
-      if (member_json["net_pattern"].is_array()) {
-        for (const nlohmann::json& pattern : member_json["net_pattern"]) {
-          member.net_patterns.push_back(pattern.get<std::string>());
-        }
-      } else {
-        member.net_patterns.push_back(member_json["net_pattern"].get<std::string>());
-      }
+    if (!member_json.is_object()) {
+      FPLOG.error(Loc::current(), "IO Cell power member in '", file_path, "' must be an object.");
     }
-    if (member.master_name.empty()) {
+    IOCellPowerMember member;
+    if (!member_json.contains("master") || !member_json["master"].is_string() || member_json["master"].get<std::string>().empty()) {
       FPLOG.error(Loc::current(), "IO Cell power member is missing 'master'.");
+    }
+    member.master_name = member_json["master"].get<std::string>();
+    const std::string context = "IO Cell power member '" + member.master_name + "'";
+    if (member_json.contains("pin") && !member_json["pin"].is_null()) {
+      if (!member_json["pin"].is_string()) {
+        FPLOG.error(Loc::current(), context, ": 'pin' must be a string.");
+      }
+      member.pin_name = member_json["pin"].get<std::string>();
+    }
+    if (member_json.contains("net_pattern") && !member_json["net_pattern"].is_null()) {
+      member.net_patterns = parseIOPadNetPatterns(member_json["net_pattern"], context);
+    }
+    if (member_json.contains("source") && !member_json["source"].is_null()) {
+      member.source = parseIOPadSourceSpec(member_json["source"], context);
     }
     member.prefix = getPowerPrefix(member.pin_name);
     definition.power_members.push_back(member);
   };
 
   if (root.contains("power_members")) {
+    if (!root["power_members"].is_array()) {
+      FPLOG.error(Loc::current(), "IO Cell definition 'power_members' must be an array.");
+    }
     for (const nlohmann::json& member_json : root["power_members"]) {
       parse_power_member(member_json);
     }
-  } else {
+  } else if (root.contains("power_groups")) {
+    if (!root["power_groups"].is_array()) {
+      FPLOG.error(Loc::current(), "IO Cell definition 'power_groups' must be an array.");
+    }
     // Backward compatibility: merge all members from the old power_groups schema.
-    for (const nlohmann::json& group_json : root.value("power_groups", nlohmann::json::array())) {
-      for (const nlohmann::json& member_json : group_json.value("members", nlohmann::json::array())) {
+    for (const nlohmann::json& group_json : root["power_groups"]) {
+      if (!group_json.is_object()) {
+        FPLOG.error(Loc::current(), "IO Cell 'power_groups' entry must be an object.");
+      }
+      if (!group_json.contains("members")) {
+        continue;
+      }
+      if (!group_json["members"].is_array()) {
+        FPLOG.error(Loc::current(), "IO Cell 'power_groups.members' must be an array.");
+      }
+      for (const nlohmann::json& member_json : group_json["members"]) {
         parse_power_member(member_json);
       }
     }
+  }
+
+  definition.pad_sources = parseIOPadSourceList(root, file_path);
+  {
+    std::vector<IOPadSourceDeclaration> all_sources;
+    for (const IOCellPowerMember& member : definition.power_members) {
+      if (member.source.has_value()) {
+        all_sources.push_back(IOPadSourceDeclaration{member.master_name, member.pin_name, member.net_patterns, *member.source, true});
+      }
+    }
+    for (const IOPadSourceDeclaration& extra : definition.pad_sources) {
+      all_sources.push_back(extra);
+    }
+    validateIOPadSourceDuplicates(all_sources, file_path);
   }
 
   for (const nlohmann::json& ring_json : root.value("ring_cells", nlohmann::json::array())) {
@@ -450,11 +488,20 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
   }
   std::set<std::string> prefixes;
   for (auto& member : definition.power_members) {
-    assign(member.master_name);
+    const auto& master = assign(member.master_name);
     if (member.prefix.empty() || !prefixes.insert(member.prefix).second || member.net_patterns.empty()) {
       FPLOG.error(Loc::current(), "Missing power pattern or missing/duplicate power role for '", member.master_name, "'.");
     }
     member.net_name = resolvePowerNet(db, member.net_patterns);
+    if (member.source.has_value()) {
+      (void) validateIOPadSourceSpec(db, master, member.pin_name, *member.source, /*require_routing_layer=*/false);
+    }
+  }
+  for (const auto& extra_source : definition.pad_sources) {
+    if (extra_source.required || masters.contains(extra_source.master_name)) {
+      const auto& master = lookup(extra_source.master_name);
+      (void) validateIOPadSourceSpec(db, master, extra_source.pin_name, extra_source.source, /*require_routing_layer=*/false);
+    }
   }
   for (const auto& filler : definition.filler_masters) {
     const auto& master = assign(filler.master_name);

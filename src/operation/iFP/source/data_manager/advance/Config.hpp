@@ -28,6 +28,13 @@
 
 namespace ifp {
 
+enum class PGSourceMode
+{
+  kMesh,
+  kIOPads,
+  kExternal
+};
+
 struct PGIOCoreConnectConfig
 {
   // Only straight paths (collinear direct_extension, preferred-direction
@@ -97,6 +104,7 @@ class Config
   std::string core_power_net;
   std::string core_ground_net;
   PGIOCoreConnectConfig pg_io_core_connect;
+  PGSourceMode pg_source_mode = PGSourceMode::kMesh;
   std::vector<std::string> pg_required_net_list;
   bool pg_connect_pads = false;
   bool pg_require_connected_pins = true;

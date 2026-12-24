@@ -32,6 +32,9 @@ add_library(iemir_core STATIC
     ${IEMIR_SOURCE}/grid/SpatialIndex.cpp
     ${IEMIR_SOURCE}/grid/Geometry.cpp
     ${IEMIR_SOURCE}/grid/Contacts.cpp
+    ${IEMIR_SOURCE}/grid/IORingMaster.cpp
+    ${IEMIR_SOURCE}/grid/IORingTopology.cpp
+    ${IEMIR_SOURCE}/grid/IORingBuilder.cpp
     ${IEMIR_SOURCE}/grid/GridBuilder.cpp
     ${IEMIR_SOURCE}/analysis/IRLinearSolver.cpp
     ${IEMIR_SOURCE}/analysis/SupplyCurrent.cpp

@@ -33,6 +33,7 @@
 #include "IdbViaMaster.h"
 #include "IdbVias.h"
 #include "PDNGenerator.hpp"
+#include "PGGeometry.hpp"
 #include "idb/PGNetValidation.hpp"
 #include "Utility.hpp"
 #include "def_read.h"
@@ -1701,6 +1702,118 @@ bool testPrePdnDefRoundTripShadowPGNet(const std::string& directory)
   return passed;
 }
 
+bool testDedicatedViaCutsAndEnclosureIdempotence(const std::string& directory)
+{
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  FPInterface::destroyInst();
+
+  auto* layout = lef.get_layout();
+  layout->set_manufacture_grid(5);
+  layout->get_units()->set_microns_dbu(1000);
+  auto* layers = layout->get_layers();
+  auto* m4 = dynamic_cast<idb::IdbLayerRouting*>(layers->set_layer("MET4", "ROUTING"));
+  layers->add_routing_layer(m4);
+  m4->set_order(7);
+  m4->set_direction(idb::IdbLayerDirection::kVertical);
+  m4->set_min_width(100);
+  m4->set_area(52000);
+  auto* m5 = dynamic_cast<idb::IdbLayerRouting*>(layers->set_layer("MET5", "ROUTING"));
+  layers->add_routing_layer(m5);
+  m5->set_order(9);
+  m5->set_direction(idb::IdbLayerDirection::kHorizontal);
+  m5->set_min_width(100);
+  m5->set_area(52000);
+  auto* v4 = dynamic_cast<idb::IdbLayerCut*>(layers->set_layer("VIA4", "CUT"));
+  layers->add_cut_layer(v4);
+  v4->set_order(8);
+  v4->set_width(90);
+  v4->add_spacing(new idb::IdbLayerCutSpacing(110));
+  auto* rule = layout->get_via_rule_list()->add_via_rule_generate("MET5_MET4");
+  rule->set_layer_bottom(m4);
+  rule->set_layer_cut(v4);
+  rule->set_layer_top(m5);
+  rule->set_cut_rect(-45, -45, 45, 45);
+  rule->set_spacing(130, 130);
+  rule->get_enclosure_bottom()->set_overhang_1(40);
+  rule->get_enclosure_bottom()->set_overhang_2(5);
+  rule->get_enclosure_top()->set_overhang_1(40);
+  rule->get_enclosure_top()->set_overhang_2(5);
+  v4->set_via_rule_default(rule);
+  v4->set_via_rule(rule);
+
+  initFixture(directory);
+  bool passed = true;
+
+  // 1. 4.0 x 1.7 um PAD bar overlap yields 20x9 = 180 cuts and intermediate smaller arrays without polluting VIAS.
+  const PlanarRect pad_bar(0, 0, 22420, 1700);
+  const PlanarRect upper_wire(9210, 0, 13210, 10000);
+  const PlanarRect overlap(9210, 0, 13210, 1700);
+  const auto landings = enumerateContainedViaLandings("MET4", pad_bar, "MET5", upper_wire, overlap, 5, 2);
+  passed = check(!landings.empty() && landings.front().cut_count == 180,
+                 "4.0 x 1.7 um VIA4 overlap must yield 20x9 = 180 cuts as top candidate")
+           && passed;
+  passed = check(landings.size() >= 2 && landings[1].cut_count < 180 && landings[1].cut_count >= 2,
+                 "enumerateContainedViaLandings must expose intermediate multi-cut step-down arrays")
+           && passed;
+  passed = check(def.get_design()->get_via_list()->get_num_via() == 0,
+                 "Speculative cut/shape queries must not register VIAS entries into the IDB design")
+           && passed;
+
+  // 2. Speculative getPGViaCutShapes() matches materialized buildIDBVia() cut count exactly.
+  PGSegment via;
+  via.set_net_name("PLL_AVDD");
+  via.set_type(PGSegmentType::kVia);
+  via.set_bottom_layer_name("MET4");
+  via.set_top_layer_name("MET5");
+  via.set_start_coord(landings.front().x, landings.front().y);
+  via.set_end_coord(landings.front().x, landings.front().y);
+  via.set_via_width(landings.front().width);
+  via.set_via_height(landings.front().height);
+  via.set_generated(true);
+  const auto speculative_cuts = FPI.getPGViaCutShapes(via);
+  const auto stack = FPI.getPGViaStack(via);
+  passed = check(stack.size() == 1 && static_cast<int32_t>(speculative_cuts.size()) == 180
+                     && stack.front()->get_cut_layer_shape().get_rect_list().size() == speculative_cuts.size(),
+                 "Speculative via cut shapes must exactly match materialized IDB via cuts")
+           && passed;
+
+  // 3. applyViaEnclosureAdjustment() is idempotent on mitered L-bend + via candidate.
+  PGSegment leg_v;
+  leg_v.set_net_name("PLL_AVDD");
+  leg_v.set_layer_name("MET5");
+  leg_v.set_type(PGSegmentType::kIoWire);
+  leg_v.set_width(4000);
+  leg_v.set_start_coord(landings.front().x, 0);
+  leg_v.set_end_coord(landings.front().x, 22000);
+  leg_v.set_generated(true);
+  PGSegment leg_h;
+  leg_h.set_net_name("PLL_AVDD");
+  leg_h.set_layer_name("MET5");
+  leg_h.set_type(PGSegmentType::kIoWire);
+  leg_h.set_width(4000);
+  leg_h.set_start_coord(landings.front().x - 2000, 20000);
+  leg_h.set_end_coord(50000, 20000);
+  leg_h.set_generated(true);
+  std::vector<PGSegment> cand{leg_v, leg_h, via};
+  FPI.applyViaEnclosureAdjustment(cand);
+  auto cand_again = cand;
+  FPI.applyViaEnclosureAdjustment(cand_again);
+  passed = check(cand[0].get_start_y() == cand_again[0].get_start_y() && cand[0].get_end_y() == cand_again[0].get_end_y()
+                     && cand[1].get_start_x() == cand_again[1].get_start_x() && cand[1].get_end_x() == cand_again[1].get_end_x(),
+                 "applyViaEnclosureAdjustment must be idempotent on dedicated L-bend + via candidates")
+           && passed;
+
+  FPInterface::destroyInst();
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
+
 }  // namespace
 
 bool testPDNViaExport(const std::string& directory)
@@ -1711,6 +1824,7 @@ bool testPDNViaExport(const std::string& directory)
   passed = testAdjacentCutSpacing(directory) && passed;
   passed = testFollowpinViaObsClearance(directory) && passed;
   passed = testPrePdnDefRoundTripShadowPGNet(directory) && passed;
+  passed = testDedicatedViaCutsAndEnclosureIdempotence(directory) && passed;
   return passed;
 }
 

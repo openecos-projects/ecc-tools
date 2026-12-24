@@ -17,10 +17,15 @@
 
 #include "IOCellPlacer.hpp"
 
+#include <fnmatch.h>
+
+#include <algorithm>
 #include <deque>
+#include <limits>
 #include <numeric>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "DataManager.hpp"
 
@@ -615,6 +620,86 @@ void fitOppositeSides(int32_t& required, int64_t first, int64_t second, const st
   }
 }
 
+struct SignalSlot
+{
+  int32_t instance_idx = -1;
+  int32_t cluster_id = -1;
+};
+
+struct SideSignalPlan
+{
+  std::vector<SignalSlot> slots;
+  std::optional<int64_t> desired_cluster_center;
+};
+
+std::pair<int64_t, int64_t> pointEdgeMetrics(IOEdgeType edge, const PlanarRect& die, int64_t px, int64_t py)
+{
+  switch (edge) {
+    case IOEdgeType::kBottom:
+      return {py - die.get_ll_y(), px - die.get_ll_x()};
+    case IOEdgeType::kRight:
+      return {die.get_ur_x() - px, py - die.get_ll_y()};
+    case IOEdgeType::kTop:
+      return {die.get_ur_y() - py, die.get_ur_x() - px};
+    case IOEdgeType::kLeft:
+      return {px - die.get_ll_x(), die.get_ur_y() - py};
+    default:
+      return {0, 0};
+  }
+}
+
+std::pair<int64_t, int64_t> rectEdgeMetrics(IOEdgeType edge, const PlanarRect& die, const PlanarRect& macro_box, const PlanarRect& rect)
+{
+  const int64_t cx = (int64_t{rect.get_ll_x()} + rect.get_ur_x()) / 2;
+  const int64_t cy = (int64_t{rect.get_ll_y()} + rect.get_ur_y()) / 2;
+  const int64_t mw = std::max<int64_t>(0, int64_t{macro_box.get_ur_x()} - macro_box.get_ll_x());
+  const int64_t mh = std::max<int64_t>(0, int64_t{macro_box.get_ur_y()} - macro_box.get_ll_y());
+  constexpr int64_t kFaceTol = 100;
+  switch (edge) {
+    case IOEdgeType::kBottom: {
+      const bool exposed = std::abs(int64_t{rect.get_ll_y()} - macro_box.get_ll_y()) <= kFaceTol;
+      const int64_t dist = (int64_t{rect.get_ll_y()} - die.get_ll_y()) + (exposed ? 0 : mh / 2);
+      return {dist, cx - die.get_ll_x()};
+    }
+    case IOEdgeType::kRight: {
+      const bool exposed = std::abs(int64_t{rect.get_ur_x()} - macro_box.get_ur_x()) <= kFaceTol;
+      const int64_t dist = (die.get_ur_x() - int64_t{rect.get_ur_x()}) + (exposed ? 0 : mw / 2);
+      return {dist, cy - die.get_ll_y()};
+    }
+    case IOEdgeType::kTop: {
+      const bool exposed = std::abs(int64_t{rect.get_ur_y()} - macro_box.get_ur_y()) <= kFaceTol;
+      const int64_t dist = (die.get_ur_y() - int64_t{rect.get_ur_y()}) + (exposed ? 0 : mh / 2);
+      return {dist, die.get_ur_x() - cx};
+    }
+    case IOEdgeType::kLeft: {
+      const bool exposed = std::abs(int64_t{rect.get_ll_x()} - macro_box.get_ll_x()) <= kFaceTol;
+      const int64_t dist = (int64_t{rect.get_ll_x()} - die.get_ll_x()) + (exposed ? 0 : mw / 2);
+      return {dist, die.get_ur_y() - cy};
+    }
+    default:
+      return pointEdgeMetrics(edge, die, cx, cy);
+  }
+}
+
+struct PadMacroLink
+{
+  int32_t macro_idx = -1;
+  int32_t hop = 1;
+  bool is_dedicated_pg = false;
+  bool is_power = false;
+  bool is_ground = false;
+  std::set<std::string> macro_pins;
+};
+
+struct MacroPadCluster
+{
+  int32_t id = -1;
+  int32_t macro_idx = -1;
+  bool placed = false;
+  int64_t total_width = 0;
+  std::vector<std::pair<int32_t, PadMacroLink>> members;
+};
+
 }  // namespace
 
 int64_t IOCellPlacer::Edge::length() const
@@ -644,14 +729,487 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
       FPLOG.error(Loc::current(), "Invalid IO die dimension on ", edge.name, ".");
     }
   }
-  std::array<std::vector<int32_t>, 4> signals;
-  size_t next_side = 0;
+  std::vector<int32_t> signal_pads;
+  std::vector<int32_t> macros;
   for (size_t i = 0; i < db.get_instance_list().size(); ++i) {
     const auto& instance = db.get_instance_list()[i];
-    if (!instance.is_delete_instance() && isSignalMaster(instance.get_master_name())) {
-      signals[next_side++ % 4].push_back(i);
+    if (instance.is_delete_instance()) {
+      continue;
+    }
+    if (isSignalMaster(instance.get_master_name())) {
+      signal_pads.push_back(static_cast<int32_t>(i));
+    } else if (instance.get_macro()) {
+      macros.push_back(static_cast<int32_t>(i));
     }
   }
+
+  auto build_side_signal_plans = [&]() -> std::array<SideSignalPlan, 4> {
+    std::array<SideSignalPlan, 4> plans;
+    auto assign_round_robin = [&]() {
+      size_t next_side = 0;
+      for (int32_t idx : signal_pads) {
+        plans[next_side++ % 4].slots.push_back({idx, -1});
+      }
+    };
+    if (signal_pads.empty() || macros.empty()) {
+      assign_round_robin();
+      return plans;
+    }
+
+    const auto& instances = db.get_instance_list();
+    const auto& name_to_idx = db.get_instance_name_to_idx_map();
+    std::unordered_set<std::string> global_supply_nets;
+    if (!_config.core_power_net.empty()) {
+      global_supply_nets.insert(_config.core_power_net);
+    }
+    if (!_config.core_ground_net.empty()) {
+      global_supply_nets.insert(_config.core_ground_net);
+    }
+    for (const auto& member : _definition.power_members) {
+      if (!member.net_name.empty()) {
+        global_supply_nets.insert(member.net_name);
+      }
+    }
+
+    // Index non-global global_connect entries that bind a small set of macros (e.g. dedicated analog macro supply).
+    auto pattern_matches = [](const std::string& pattern, const std::string& value) {
+      return pattern == "*" || fnmatch(pattern.c_str(), value.c_str(), 0) == 0;
+    };
+    struct GlobalMacroBinding
+    {
+      int32_t macro_idx = -1;
+      std::string pin_name;
+      bool is_power = false;
+    };
+    std::unordered_map<std::string, std::vector<GlobalMacroBinding>> global_macro_bindings;
+    for (const auto& gc : _config.pg_connect_list) {
+      if (gc.get_net_name().empty() || gc.get_pin_name().empty() || global_supply_nets.contains(gc.get_net_name())) {
+        continue;
+      }
+      std::vector<GlobalMacroBinding> matched;
+      for (int32_t macro_idx : macros) {
+        if (!pattern_matches(gc.get_instance_pattern(), instances[macro_idx].get_name())
+            || !pattern_matches(gc.get_master_pattern(), instances[macro_idx].get_master_name())) {
+          continue;
+        }
+        const auto m_it = masters.find(instances[macro_idx].get_master_name());
+        if (m_it == masters.end()) {
+          continue;
+        }
+        const auto& pg_shapes = m_it->second.get_pg_pin_shapes();
+        const bool has_pin = std::any_of(pg_shapes.begin(), pg_shapes.end(), [&](const auto& s) { return s.get_pin_name() == gc.get_pin_name(); });
+        if (has_pin) {
+          matched.push_back({macro_idx, gc.get_pin_name(), gc.get_net_type() == PGNetType::kPower});
+        }
+      }
+      if (!matched.empty() && matched.size() <= 4) {
+        auto& dst = global_macro_bindings[gc.get_net_name()];
+        dst.insert(dst.end(), matched.begin(), matched.end());
+      }
+    }
+
+    std::unordered_set<int32_t> signal_pad_set(signal_pads.begin(), signal_pads.end());
+    struct SmallNet
+    {
+      std::vector<std::pair<int32_t, std::string>> terminals;
+    };
+    std::vector<SmallNet> small_nets;
+    std::unordered_map<int32_t, std::vector<size_t>> inst_to_small_nets;
+
+    // 1-hop pad-to-macro links.
+    struct DirectAgg
+    {
+      int32_t link_count = 0;
+      bool is_dedicated_pg = false;
+      bool is_power = false;
+      bool is_ground = false;
+      std::set<std::string> macro_pins;
+    };
+    std::unordered_map<int32_t, std::map<int32_t, DirectAgg>> direct_links;
+
+    for (const Net& net : db.get_net_list()) {
+      if (global_supply_nets.contains(net.get_name())) {
+        continue;
+      }
+      std::vector<std::pair<int32_t, std::string>> terms;
+      std::unordered_set<int32_t> seen_inst;
+      for (const NetPin& pin : net.get_net_pin_list()) {
+        if (pin.get_io()) {
+          continue;
+        }
+        const auto it = name_to_idx.find(pin.get_instance_name());
+        if (it == name_to_idx.end()) {
+          continue;
+        }
+        const int32_t idx = it->second;
+        if (instances[idx].is_delete_instance()) {
+          continue;
+        }
+        seen_inst.insert(idx);
+        terms.emplace_back(idx, pin.get_pin_name());
+      }
+      bool via_global_connect = false;
+      bool gc_is_power = false;
+      if (const auto gc_it = global_macro_bindings.find(net.get_name()); gc_it != global_macro_bindings.end()) {
+        for (const auto& b : gc_it->second) {
+          if (seen_inst.insert(b.macro_idx).second) {
+            terms.emplace_back(b.macro_idx, b.pin_name);
+          }
+          via_global_connect = true;
+          gc_is_power = gc_is_power || b.is_power;
+        }
+      }
+      if (seen_inst.size() < 2 || seen_inst.size() > 32) {
+        continue;
+      }
+      std::vector<std::pair<int32_t, std::string>> net_pads;
+      std::vector<std::pair<int32_t, std::string>> net_macros;
+      for (const auto& [idx, pname] : terms) {
+        if (signal_pad_set.contains(idx)) {
+          net_pads.emplace_back(idx, pname);
+        } else if (instances[idx].get_macro()) {
+          net_macros.emplace_back(idx, pname);
+        }
+      }
+      if (!net_pads.empty() && !net_macros.empty()) {
+        const bool is_pg = net.get_pdn() || net.get_power() || net.get_ground() || via_global_connect;
+        const bool is_pwr = net.get_power() || (via_global_connect && gc_is_power);
+        const bool is_gnd = net.get_ground() || (via_global_connect && !gc_is_power);
+        for (const auto& [p_idx, p_pin] : net_pads) {
+          bool pad_pg = is_pg;
+          if (!pad_pg) {
+            if (const auto m_it = masters.find(instances[p_idx].get_master_name()); m_it != masters.end()) {
+              const auto& pg_shapes = m_it->second.get_pg_pin_shapes();
+              pad_pg = std::any_of(pg_shapes.begin(), pg_shapes.end(), [&](const auto& s) { return s.get_pin_name() == p_pin; });
+            }
+          }
+          for (const auto& [m_idx, m_pin] : net_macros) {
+            auto& agg = direct_links[p_idx][m_idx];
+            ++agg.link_count;
+            agg.is_dedicated_pg = agg.is_dedicated_pg || pad_pg;
+            agg.is_power = agg.is_power || is_pwr;
+            agg.is_ground = agg.is_ground || is_gnd;
+            if (!m_pin.empty()) {
+              agg.macro_pins.insert(m_pin);
+            }
+          }
+        }
+      }
+      if (seen_inst.size() <= 4) {
+        const size_t sn_idx = small_nets.size();
+        small_nets.push_back({std::move(terms)});
+        for (int32_t idx : seen_inst) {
+          inst_to_small_nets[idx].push_back(sn_idx);
+        }
+      }
+    }
+
+    std::unordered_map<int32_t, PadMacroLink> pad_affinity;
+    std::unordered_map<int32_t, int32_t> direct_pad_count;
+    for (int32_t p_idx : signal_pads) {
+      const auto it = direct_links.find(p_idx);
+      if (it == direct_links.end() || it->second.empty()) {
+        continue;
+      }
+      int32_t best_macro = -1;
+      const DirectAgg* best_agg = nullptr;
+      for (const auto& [m_idx, agg] : it->second) {
+        if (best_agg == nullptr || std::tie(agg.is_dedicated_pg, agg.link_count) > std::tie(best_agg->is_dedicated_pg, best_agg->link_count)) {
+          best_macro = m_idx;
+          best_agg = &agg;
+        }
+      }
+      if (best_macro >= 0) {
+        pad_affinity[p_idx] = {best_macro, 1, best_agg->is_dedicated_pg, best_agg->is_power, best_agg->is_ground, best_agg->macro_pins};
+        ++direct_pad_count[best_macro];
+      }
+    }
+
+    // Guarded 2-hop affinity: pull pads connected via a single low-fanout glue cell (e.g. clock mux)
+    // into a macro that already owns >= 2 direct IO pads.
+    for (int32_t p_idx : signal_pads) {
+      if (pad_affinity.contains(p_idx)) {
+        continue;
+      }
+      const auto sn_it = inst_to_small_nets.find(p_idx);
+      if (sn_it == inst_to_small_nets.end()) {
+        continue;
+      }
+      std::map<int32_t, std::set<std::string>> reached;
+      for (size_t n1 : sn_it->second) {
+        for (const auto& [cell_idx, unused_pin] : small_nets[n1].terminals) {
+          if (cell_idx == p_idx || signal_pad_set.contains(cell_idx) || instances[cell_idx].get_macro()) {
+            continue;
+          }
+          const auto cn_it = inst_to_small_nets.find(cell_idx);
+          if (cn_it == inst_to_small_nets.end()) {
+            continue;
+          }
+          for (size_t n2 : cn_it->second) {
+            if (n2 == n1) {
+              continue;
+            }
+            for (const auto& [m_idx, m_pin] : small_nets[n2].terminals) {
+              if (instances[m_idx].get_macro() && direct_pad_count[m_idx] >= 2) {
+                reached[m_idx].insert(m_pin);
+              }
+            }
+          }
+        }
+      }
+      if (reached.size() == 1) {
+        const auto& [m_idx, pins] = *reached.begin();
+        pad_affinity[p_idx] = {m_idx, 2, false, false, false, pins};
+      }
+    }
+
+    // Assemble active macro clusters and unclustered digital pads.
+    std::map<int32_t, std::vector<std::pair<int32_t, PadMacroLink>>> grouped;
+    for (int32_t p_idx : signal_pads) {
+      if (const auto it = pad_affinity.find(p_idx); it != pad_affinity.end()) {
+        grouped[it->second.macro_idx].emplace_back(p_idx, it->second);
+      }
+    }
+    std::vector<MacroPadCluster> clusters;
+    std::unordered_set<int32_t> clustered_pads;
+    for (auto& [m_idx, members] : grouped) {
+      const bool placed = instances[m_idx].get_placed();
+      const bool has_pg = std::any_of(members.begin(), members.end(), [](const auto& kv) { return kv.second.is_dedicated_pg; });
+      if (members.size() < 2 && !(placed && has_pg)) {
+        continue;
+      }
+      MacroPadCluster cluster;
+      cluster.id = static_cast<int32_t>(clusters.size());
+      cluster.macro_idx = m_idx;
+      cluster.placed = placed;
+      for (const auto& [p_idx, link] : members) {
+        cluster.total_width += masters.at(instances[p_idx].get_master_name()).get_width();
+        clustered_pads.insert(p_idx);
+      }
+      cluster.members = std::move(members);
+      clusters.push_back(std::move(cluster));
+    }
+    if (clusters.empty()) {
+      assign_round_robin();
+      return plans;
+    }
+
+    std::vector<int32_t> unclustered_pads;
+    int64_t total_signal_width = 0;
+    for (int32_t p_idx : signal_pads) {
+      total_signal_width += masters.at(instances[p_idx].get_master_name()).get_width();
+      if (!clustered_pads.contains(p_idx)) {
+        unclustered_pads.push_back(p_idx);
+      }
+    }
+
+    int64_t single_pkg_span = 0;
+    for (const auto& member : _definition.power_members) {
+      single_pkg_span += masters.at(member.master_name).get_width();
+    }
+    auto max_signal_cap = [&](int64_t line_len) -> int64_t {
+      if (line_len <= single_pkg_span) {
+        return 0;
+      }
+      if (single_pkg_span <= 0 || spacing <= 0) {
+        return line_len - single_pkg_span;
+      }
+      int64_t best = 0;
+      for (int64_t pkgs = 1; pkgs * single_pkg_span < line_len; ++pkgs) {
+        best = std::max(best, std::min(pkgs * spacing, line_len - pkgs * single_pkg_span));
+      }
+      return best;
+    };
+    std::array<int64_t, 4> avail_signal_cap{};
+    std::array<int64_t, 4> used_signal_width{};
+    for (size_t s = 0; s < kEdges.size(); ++s) {
+      avail_signal_cap[s] = max_signal_cap(kEdges[s].length() - 2 * corner);
+    }
+    const int64_t balanced_budget = (total_signal_width + 3) / 4;
+
+    // Sort clusters deterministically: placed first, then largest width, then macro name.
+    std::sort(clusters.begin(), clusters.end(), [&](const MacroPadCluster& a, const MacroPadCluster& b) {
+      return std::tie(b.placed, b.total_width, instances[a.macro_idx].get_name())
+             < std::tie(a.placed, a.total_width, instances[b.macro_idx].get_name());
+    });
+
+    auto pin_rects_for_member = [&](const Instance& macro, const PadMacroLink& link) -> std::vector<PlanarRect> {
+      std::vector<PlanarRect> rects;
+      if (!macro.get_placed()) {
+        return rects;
+      }
+      for (const auto& shape : macro.get_pin_shape_list()) {
+        if (link.macro_pins.contains(shape.get_pin_name())) {
+          rects.push_back(shape);
+        }
+      }
+      if (rects.empty()) {
+        rects.push_back(macro.get_bounding_rect());
+      }
+      return rects;
+    };
+
+    auto member_edge_metrics = [&](const Instance& macro, const PadMacroLink& link, size_t side) -> std::pair<int64_t, int64_t> {
+      const auto rects = pin_rects_for_member(macro, link);
+      int64_t best_dist = std::numeric_limits<int64_t>::max();
+      int64_t along_sum = 0;
+      for (const auto& r : rects) {
+        const auto [d, along] = rectEdgeMetrics(kEdges[side].type, plan.die, macro.get_bounding_rect(), r);
+        best_dist = std::min(best_dist, d);
+        along_sum += along;
+      }
+      return {best_dist, rects.empty() ? 0 : along_sum / static_cast<int64_t>(rects.size())};
+    };
+
+    auto sort_members_for_side = [&](std::vector<std::pair<int32_t, PadMacroLink>>& members, const Instance& macro, bool placed, size_t side) {
+      if (placed) {
+        std::sort(members.begin(), members.end(), [&](const auto& a, const auto& b) {
+          const auto [da, ta] = member_edge_metrics(macro, a.second, side);
+          const auto [db_dist, tb] = member_edge_metrics(macro, b.second, side);
+          const int32_t pg_a = a.second.is_dedicated_pg ? 0 : 1;
+          const int32_t pg_b = b.second.is_dedicated_pg ? 0 : 1;
+          const int32_t gnd_a = a.second.is_ground ? 1 : 0;
+          const int32_t gnd_b = b.second.is_ground ? 1 : 0;
+          return std::tie(ta, da, pg_a, gnd_a, instances[a.first].get_name())
+                 < std::tie(tb, db_dist, pg_b, gnd_b, instances[b.first].get_name());
+        });
+      } else {
+        std::sort(members.begin(), members.end(), [&](const auto& a, const auto& b) {
+          const int32_t pg_a = a.second.is_dedicated_pg ? 0 : 1;
+          const int32_t pg_b = b.second.is_dedicated_pg ? 0 : 1;
+          const int32_t gnd_a = a.second.is_ground ? 1 : 0;
+          const int32_t gnd_b = b.second.is_ground ? 1 : 0;
+          return std::tie(a.second.hop, pg_a, gnd_a, instances[a.first].get_name())
+                 < std::tie(b.second.hop, pg_b, gnd_b, instances[b.first].get_name());
+        });
+      }
+    };
+
+    for (auto& cluster : clusters) {
+      const Instance& macro = instances[cluster.macro_idx];
+      size_t primary_side = 0;
+      size_t corner_adj_side = 1;
+      if (cluster.placed) {
+        std::array<int64_t, 4> edge_score{};
+        for (size_t s = 0; s < kEdges.size(); ++s) {
+          int64_t score = 0;
+          for (const auto& [p_idx, link] : cluster.members) {
+            const int64_t w = link.is_dedicated_pg ? 4 : (link.hop == 1 ? 2 : 1);
+            score += w * member_edge_metrics(macro, link, s).first;
+          }
+          edge_score[s] = score;
+        }
+        primary_side = static_cast<size_t>(std::min_element(edge_score.begin(), edge_score.end()) - edge_score.begin());
+        const size_t next_s = (primary_side + 1) % 4;
+        const size_t prev_s = (primary_side + 3) % 4;
+        corner_adj_side = edge_score[next_s] <= edge_score[prev_s] ? next_s : prev_s;
+      } else {
+        int64_t best_slack = std::numeric_limits<int64_t>::lowest();
+        for (size_t s = 0; s < kEdges.size(); ++s) {
+          const int64_t slack = avail_signal_cap[s] - used_signal_width[s];
+          if (slack > best_slack) {
+            best_slack = slack;
+            primary_side = s;
+          }
+        }
+        corner_adj_side = (primary_side + 1) % 4;
+      }
+
+      sort_members_for_side(cluster.members, macro, cluster.placed, primary_side);
+
+      auto record_center = [&](size_t side, const std::vector<std::pair<int32_t, PadMacroLink>>& slice) {
+        if (!cluster.placed || slice.empty() || plans[side].desired_cluster_center.has_value()) {
+          return;
+        }
+        int64_t weighted_sum = 0;
+        int64_t weight_total = 0;
+        for (const auto& [p_idx, link] : slice) {
+          const int64_t w = link.is_dedicated_pg ? 4 : (link.hop == 1 ? 2 : 1);
+          weighted_sum += w * member_edge_metrics(macro, link, side).second;
+          weight_total += w;
+        }
+        if (weight_total > 0) {
+          plans[side].desired_cluster_center = weighted_sum / weight_total;
+        }
+      };
+
+      const int64_t remaining_primary = std::max<int64_t>(0, avail_signal_cap[primary_side] - used_signal_width[primary_side]);
+      const int64_t remaining_adj = std::max<int64_t>(0, avail_signal_cap[corner_adj_side] - used_signal_width[corner_adj_side]);
+      const bool avoid_mid_cluster_pkg_split = spacing > 0 && cluster.total_width > spacing
+                                               && cluster.total_width <= std::min(remaining_primary, spacing) + std::min(remaining_adj, spacing);
+      if (cluster.total_width <= remaining_primary && !avoid_mid_cluster_pkg_split) {
+        for (const auto& [p_idx, link] : cluster.members) {
+          plans[primary_side].slots.push_back({p_idx, cluster.id});
+          used_signal_width[primary_side] += masters.at(instances[p_idx].get_master_name()).get_width();
+        }
+        record_center(primary_side, cluster.members);
+      } else {
+        // Wrap contiguously around the shared corner so the cluster stays physically adjacent without forcing die growth or mid-cluster power splits.
+        int64_t max_primary = remaining_primary;
+        if (spacing > 0 && cluster.total_width > spacing && cluster.total_width - std::min(remaining_primary, spacing) <= remaining_adj) {
+          max_primary = std::min(remaining_primary, spacing);
+        }
+        const int64_t min_primary = std::max<int64_t>(0, cluster.total_width - remaining_adj);
+        const int64_t target_primary = std::max<int64_t>(0, balanced_budget - used_signal_width[primary_side]);
+        const int64_t primary_budget = min_primary <= max_primary
+                                           ? std::clamp(target_primary, min_primary, max_primary)
+                                           : std::max(remaining_primary, std::max<int64_t>((cluster.total_width + 1) / 2, target_primary));
+        const bool wrap_at_head = (corner_adj_side == (primary_side + 3) % 4);
+        std::vector<std::pair<int32_t, PadMacroLink>> primary_slice;
+        std::vector<std::pair<int32_t, PadMacroLink>> adj_slice;
+        int64_t acc = 0;
+        if (wrap_at_head) {
+          for (auto it = cluster.members.rbegin(); it != cluster.members.rend(); ++it) {
+            const int64_t w = masters.at(instances[it->first].get_master_name()).get_width();
+            if (acc + w <= primary_budget || primary_slice.empty()) {
+              primary_slice.push_back(*it);
+              acc += w;
+            } else {
+              adj_slice.push_back(*it);
+            }
+          }
+          std::reverse(primary_slice.begin(), primary_slice.end());
+          std::reverse(adj_slice.begin(), adj_slice.end());
+        } else {
+          for (const auto& member : cluster.members) {
+            const int64_t w = masters.at(instances[member.first].get_master_name()).get_width();
+            if (acc + w <= primary_budget || primary_slice.empty()) {
+              primary_slice.push_back(member);
+              acc += w;
+            } else {
+              adj_slice.push_back(member);
+            }
+          }
+        }
+        sort_members_for_side(adj_slice, macro, cluster.placed, corner_adj_side);
+        for (const auto& [p_idx, link] : primary_slice) {
+          plans[primary_side].slots.push_back({p_idx, cluster.id});
+          used_signal_width[primary_side] += masters.at(instances[p_idx].get_master_name()).get_width();
+        }
+        for (const auto& [p_idx, link] : adj_slice) {
+          plans[corner_adj_side].slots.push_back({p_idx, cluster.id});
+          used_signal_width[corner_adj_side] += masters.at(instances[p_idx].get_master_name()).get_width();
+        }
+        record_center(primary_side, primary_slice);
+        record_center(corner_adj_side, adj_slice);
+      }
+    }
+
+    // Balance remaining unclustered digital pads across the 4 sides by smallest used signal width.
+    for (int32_t p_idx : unclustered_pads) {
+      size_t best_side = 0;
+      for (size_t s = 1; s < kEdges.size(); ++s) {
+        if (used_signal_width[s] < used_signal_width[best_side]) {
+          best_side = s;
+        }
+      }
+      plans[best_side].slots.push_back({p_idx, -1});
+      used_signal_width[best_side] += masters.at(instances[p_idx].get_master_name()).get_width();
+    }
+    return plans;
+  };
+
+  const auto side_signal_plans = build_side_signal_plans();
 
   auto append = [&](SidePlan& side, const std::string& name, Role role, int32_t count = 1, int32_t index = -1) {
     const auto& master = masters.at(name);
@@ -684,16 +1242,30 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
       capacity.power_length += capacity.package_span;
     };
     int64_t run = 0;
-    for (int32_t index : signals[i]) {
-      const auto& name = db.get_instance_list()[index].get_master_name();
+    const auto& slots = side_signal_plans[i].slots;
+    std::unordered_map<int32_t, int64_t> cluster_span;
+    for (const auto& slot : slots) {
+      if (slot.cluster_id >= 0) {
+        cluster_span[slot.cluster_id] += masters.at(db.get_instance_list()[slot.instance_idx].get_master_name()).get_width();
+      }
+    }
+    int32_t prev_cluster = -1;
+    for (const auto& slot : slots) {
+      const auto& name = db.get_instance_list()[slot.instance_idx].get_master_name();
       const int64_t width = masters.at(name).get_width();
-      if (run > 0 && run + width > spacing) {
+      const bool starting_cluster = slot.cluster_id >= 0 && slot.cluster_id != prev_cluster;
+      if (starting_cluster && run > 0 && cluster_span[slot.cluster_id] <= spacing && run + cluster_span[slot.cluster_id] > spacing) {
+        // Place digital power package at the cluster boundary instead of splitting the analog/macro cluster.
+        add_package();
+        run = 0;
+      } else if (run > 0 && run + width > spacing) {
         add_package();
         run = 0;
       }
-      append(side, name, Role::kSignal, 1, index);
+      append(side, name, Role::kSignal, 1, slot.instance_idx);
       capacity.signal_length += width;
       run += width;
+      prev_cluster = slot.cluster_id;
     }
     add_package();
     free[i] = capacity.line_length - side.active_span;
@@ -710,12 +1282,72 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
     }
   }
 
+  // Detect IO fillers whose PG pins fail to span both abutment edges (0 and width) in LEF.
+  // Skip them when the remaining continuous fillers preserve the same filler width GCD so
+  // the IO power rings stay unbroken around corners and leading filler spans.
+  auto has_continuous_pg_abutment = [&](const std::string& master_name) -> bool {
+    const auto& master = masters.at(master_name);
+    const auto& pg_shapes = master.get_pg_pin_shapes();
+    if (pg_shapes.empty()) {
+      return true;
+    }
+    const int32_t w = master.get_width();
+    std::map<std::string, std::pair<int32_t, int32_t>> span_by_pin;
+    for (const auto& s : pg_shapes) {
+      auto [it, inserted] = span_by_pin.emplace(s.get_pin_name(), std::pair{s.get_ll_x(), s.get_ur_x()});
+      if (!inserted) {
+        it->second.first = std::min(it->second.first, s.get_ll_x());
+        it->second.second = std::max(it->second.second, s.get_ur_x());
+      }
+    }
+    for (const auto& [pin_name, span] : span_by_pin) {
+      if (span.first > 0 || span.second < w) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  int64_t all_gcd = 0;
+  int64_t cont_gcd = 0;
+  std::vector<size_t> active_filler_indices;
+  std::vector<std::string> skipped_fillers;
+  for (size_t j = 0; j < _definition.filler_masters.size(); ++j) {
+    const auto& fname = _definition.filler_masters[j].master_name;
+    const int64_t w = masters.at(fname).get_width();
+    all_gcd = std::gcd(all_gcd, w);
+    if (has_continuous_pg_abutment(fname)) {
+      cont_gcd = std::gcd(cont_gcd, w);
+      active_filler_indices.push_back(j);
+    } else {
+      skipped_fillers.push_back(fname);
+    }
+  }
+  if (active_filler_indices.empty() || cont_gcd != all_gcd) {
+    active_filler_indices.clear();
+    for (size_t j = 0; j < _definition.filler_masters.size(); ++j) {
+      active_filler_indices.push_back(j);
+    }
+    skipped_fillers.clear();
+  } else if (!skipped_fillers.empty()) {
+    std::string joined;
+    for (const auto& s : skipped_fillers) {
+      if (!joined.empty()) joined += ", ";
+      joined += s;
+    }
+    FPLOG.warn(Loc::current(), "Skipping IO filler master(s) with non-abutting PG pins to keep IO rings continuous: ", joined, ".");
+  }
+
   int64_t gcd = 0;
   std::vector<int64_t> widths;
-  for (const auto& filler : _definition.filler_masters) {
-    widths.push_back(masters.at(filler.master_name).get_width());
+  widths.reserve(active_filler_indices.size());
+  for (size_t j : active_filler_indices) {
+    widths.push_back(masters.at(_definition.filler_masters[j].master_name).get_width());
     gcd = std::gcd(gcd, widths.back());
   }
+  const size_t widest_idx = static_cast<size_t>(std::max_element(widths.begin(), widths.end()) - widths.begin());
+  const int64_t widest_filler = widths[widest_idx];
+
   for (size_t i = 0; i < kEdges.size(); ++i) {
     const auto& edge = kEdges[i];
     auto& side = plan.sides[i];
@@ -743,11 +1375,62 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
       }
       continue;
     }
-    int64_t cursor = corner + side.active_span;
+    // If a placed macro cluster sits on this edge, optionally split the free filler span
+    // into coarse leading fillers (multiples of widest_filler) + trailing fillers so the
+    // cluster aligns directly across from the macro without inserting fine micro-fillers mid-edge.
+    int64_t leading_shift = 0;
+    int64_t leading_widest_count = 0;
+    Fill trail_fill = fill;
+    if (side_signal_plans[i].desired_cluster_center.has_value() && free[i] > tail && widest_filler > 0) {
+      std::unordered_set<int32_t> edge_clustered;
+      for (const auto& slot : side_signal_plans[i].slots) {
+        if (slot.cluster_id >= 0) {
+          edge_clustered.insert(slot.instance_idx);
+        }
+      }
+      int64_t c_lo = std::numeric_limits<int64_t>::max();
+      int64_t c_hi = std::numeric_limits<int64_t>::lowest();
+      for (const auto& r : side.runs) {
+        if (r.role == Role::kSignal && edge_clustered.contains(r.instance_idx)) {
+          const int64_t w = masters.at(r.master).get_width();
+          c_lo = std::min(c_lo, r.offset);
+          c_hi = std::max(c_hi, r.offset + w);
+        }
+      }
+      if (c_lo < c_hi) {
+        const int64_t cluster_mid = (c_lo + c_hi) / 2;
+        const int64_t desired_lead = std::clamp<int64_t>(*side_signal_plans[i].desired_cluster_center - cluster_mid, 0, free[i] - tail);
+        const int64_t count = desired_lead / widest_filler;
+        const int64_t cand_lead_len = count * widest_filler;
+        if (cand_lead_len > 0 && cand_lead_len <= free[i] - tail) {
+          const auto cand_trail = solveFiller(free[i] - cand_lead_len, widths, gcd);
+          if (cand_lead_len + cand_trail.length == free[i]) {
+            leading_shift = cand_lead_len;
+            leading_widest_count = count;
+            trail_fill = cand_trail;
+          }
+        }
+      }
+    }
+
+    if (leading_shift > 0) {
+      std::vector<CellRun> shifted;
+      shifted.reserve(side.runs.size() + 1);
+      shifted.push_back(
+          {Role::kFiller, _definition.filler_masters[active_filler_indices[widest_idx]].master_name, corner, static_cast<int32_t>(leading_widest_count)});
+      for (auto& r : side.runs) {
+        r.offset += leading_shift;
+        shifted.push_back(std::move(r));
+      }
+      side.runs = std::move(shifted);
+    }
+
+    int64_t cursor = corner + leading_shift + side.active_span;
     for (size_t j = 0; j < widths.size(); ++j) {
-      if (fill.counts[j] > 0) {
-        side.runs.push_back({Role::kFiller, _definition.filler_masters[j].master_name, cursor, static_cast<int32_t>(fill.counts[j])});
-        cursor += fill.counts[j] * widths[j];
+      if (trail_fill.counts[j] > 0) {
+        side.runs.push_back(
+            {Role::kFiller, _definition.filler_masters[active_filler_indices[j]].master_name, cursor, static_cast<int32_t>(trail_fill.counts[j])});
+        cursor += trail_fill.counts[j] * widths[j];
       }
     }
     if (cursor + corner != edge.length()) {

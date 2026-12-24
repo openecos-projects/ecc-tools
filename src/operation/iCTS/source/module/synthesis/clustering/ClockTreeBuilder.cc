@@ -293,6 +293,13 @@ struct BoundaryTiming
   std::unordered_map<FastStaNodeId, Summary> summaries;
 };
 
+auto clockOwner(const Design& design, const Net* net) -> const Clock*
+{
+  const auto clocks = design.get_clocks();
+  const auto owner = std::ranges::find_if(clocks, [&](const Clock* clock) { return net != nullptr && clock != nullptr && clock->containsNet(net); });
+  return owner == clocks.end() ? nullptr : *owner;
+}
+
 auto failure(std::string reason) -> ClockBuildResult
 {
   ClockBuildResult result;
@@ -622,6 +629,7 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
   }
   const double port_slew = request.config->get_root_input_slew();
   const auto* arrival_reference = source;
+  bool root_cell_modeled = false;
   std::string preparation_failure;
   const auto build_with = [&](const std::vector<ClockLoad>& attempt_loads, bool use_slew_target, ClusterSynthMetrics& out_metrics,
                               DriverAnchorPullStats& out_pulls) -> std::optional<ClockBuildResult> {
@@ -649,13 +657,13 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
         }
       }
     }
-    const auto set_source_slews = [&](const Pin& slew_pin) -> void {
+    const auto set_source_slews = [&](const Pin& slew_pin, const Clock& input_owner, bool root_cell_input) -> void {
       input->source.slew_ns = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kLate);
       auto early_slew = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kEarly);
-      if (source_arc != nullptr && source_arc->input_pin == &slew_pin && request.design != nullptr) {
+      if (root_cell_input && request.design != nullptr) {
         const auto* upstream = slew_pin.get_net();
         const auto* driver = upstream == nullptr ? nullptr : upstream->get_driver();
-        const auto* driver_arc = driver == nullptr ? nullptr : request.timing_owner->findPropagationArc(driver);
+        const auto* driver_arc = driver == nullptr ? nullptr : input_owner.findPropagationArc(driver);
         const bool built_upstream = driver_arc != nullptr && driver_arc->output_pin == driver && driver_arc->origin == ClockPropagationOrigin::kSynthesized;
         const bool boundary_driver = driver_arc != nullptr && driver_arc->output_pin == driver && driver_arc->kind != ClockPropagationKind::kBuffer
                                      && driver_arc->kind != ClockPropagationKind::kInverter;
@@ -664,20 +672,20 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
                                     && upstream->get_loads().size() + upstream->get_ignore_loads().size() > config.get_max_fanout();
         // A boundary's input is priced before its upstream region is built.
         // Only use the CTS delivery budget on a net that CTS will drive.
-        if (upstream != nullptr && request.timing_owner->containsNet(upstream)
-            && (built_upstream || boundary_driver || oversized_tree || upstream == request.timing_owner->get_clock_source_net())
-            && !request.timing_owner->isExternalPadBoundaryNet(*upstream) && !request.design->dont_touch_nets().contains(upstream->get_name())
+        if (upstream != nullptr && input_owner.containsNet(upstream)
+            && (built_upstream || boundary_driver || oversized_tree || upstream == input_owner.get_clock_source_net())
+            && !input_owner.isExternalPadBoundaryNet(*upstream) && !request.design->dont_touch_nets().contains(upstream->get_name())
             && !request.wrapper->isPreexistingRoutedNet(upstream->get_name())) {
           const auto budget = request.wrapper->queryPinSlewLimit(
               {.pin = &slew_pin, .configured_max_sink_tran_ns = config.get_max_buf_tran(), .sdc_max_transition_ns = sdc_max_tran});
           const auto& master = slew_pin.get_inst()->get_cell_master();
-          const auto limits
-              = _limits.clockPin({Design::getPinFullName(&slew_pin), master, slew_pin.get_name(), slew_pin.is_io()},
-                                 request.wrapper->queryLibertyElectricalPin(master, slew_pin.get_name()), clock_name, budget, std::nullopt, sdc_max_tran);
+          const auto limits = _limits.clockPin({Design::getPinFullName(&slew_pin), master, slew_pin.get_name(), slew_pin.is_io()},
+                                               request.wrapper->queryLibertyElectricalPin(master, slew_pin.get_name()), input_owner.get_clock_name(), budget,
+                                               std::nullopt, sdc_max_tran);
           for (std::size_t edge = 0U; edge < early_slew.size(); ++edge) {
             double limit = budget.value_or(std::numeric_limits<double>::infinity());
             limit = std::min(limit, limits.slew_ns[edge].value_or(limit));
-            if (use_slew_target && has_clock_tran_budget) {
+            if (use_slew_target && has_clock_tran_budget && &input_owner == request.timing_owner) {
               limit = std::min(limit, *clock_tran);
             }
             input->source.slew_ns[edge] = std::min(input->source.slew_ns[edge], limit);
@@ -708,16 +716,28 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
       }
       // The closure's arrival is relative to the exact pin whose waveform it priced.
       arrival_reference = input->source.liberty ? source_arc->input_pin : source;
-      set_source_slews(*arrival_reference);
+      set_source_slews(*arrival_reference, *request.timing_owner, arrival_reference != source);
     } else if (input->source.liberty && source->get_inst() != nullptr) {
       for (const auto* pin : source->get_inst()->get_pins()) {
         if (pin->get_name() == input->source.liberty->input_port) {
-          set_source_slews(*pin);
+          set_source_slews(*pin, *request.timing_owner, false);
           break;
         }
       }
     } else {
-      set_source_slews(*source);
+      // A generated clock starts at a cell that another clock drives. Its
+      // propagated output slew describes the net before buffering, so price
+      // the cell itself on the load this tree gives it.
+      auto root_cell = request.timing_context ? request.fast_sta->resolveClockRootCell(*request.timing_context, Design::getPinFullName(source)) : std::nullopt;
+      const auto* input_pin = root_cell && request.design != nullptr ? request.design->findPin(root_cell->input_pin) : nullptr;
+      const auto* input_owner = input_pin == nullptr ? nullptr : clockOwner(*request.design, input_pin->get_net());
+      if (input_owner != nullptr) {
+        input->source.liberty = std::move(root_cell->cell);
+        root_cell_modeled = true;
+        set_source_slews(*input_pin, *input_owner, true);
+      } else {
+        set_source_slews(*source, *request.timing_owner, false);
+      }
     }
     preparation_lock.unlock();
     auto result = ClusterSynthesizer::build(*input, &out_metrics, &out_pulls);
@@ -768,9 +788,13 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
     }
     const EdgeArrivalWindow late{metrics.edge_arrival_min_ns, metrics.edge_arrival_max_ns};
     const auto reference_depth = metrics.max_path_depth + static_cast<std::size_t>(arrival_reference != source);
-    publish(*arrival_reference,
-            {metrics.arrival_min_ns, metrics.arrival_max_ns, metrics.terminal_count, reference_depth, buffer_count, late, metrics.max_generated_depth});
-    if (arrival_reference != source) {
+    // The cell driving a generated root belongs to its master clock's tree.
+    // Only the arrivals after that cell describe this root.
+    if (!root_cell_modeled) {
+      publish(*arrival_reference,
+              {metrics.arrival_min_ns, metrics.arrival_max_ns, metrics.terminal_count, reference_depth, buffer_count, late, metrics.max_generated_depth});
+    }
+    if (arrival_reference != source || root_cell_modeled) {
       const double post_min = std::max(0.0, metrics.arrival_min_ns - metrics.source_cell_delay_min_ns);
       const double post_max = std::max(post_min, metrics.arrival_max_ns - metrics.source_cell_delay_max_ns);
       EdgeArrivalWindow post;

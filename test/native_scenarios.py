@@ -351,6 +351,21 @@ def pyplacedb_timing(manifest: dict[str, Any]) -> dict[str, Path]:
                 raise AssertionError("setup constraint must address its cell's LUT row")
             if not any(float(value) > 0.0 for value in place_db.r_delay_flat_luts_values[lut_id]):
                 raise AssertionError("setup constraint must reference a populated LUT")
+        libcell_names = [str(value) for value in place_db.flat_libcell_names]
+        buffer_master_pins = list(place_db.buffer_master_pins)
+        if len(buffer_master_pins) != len(libcell_names):
+            raise AssertionError("buffer_master_pins must align 1:1 with flat_libcell_names")
+        pins_by_cell = dict(zip(libcell_names, buffer_master_pins, strict=True))
+        if pins_by_cell.get(manifest["profile"]["buffer_large"]) != ("A", "Y"):
+            raise AssertionError(
+                f"expected canonical ('A', 'Y') pins for {manifest['profile']['buffer_large']}, "
+                f"got {pins_by_cell.get(manifest['profile']['buffer_large'])!r}"
+            )
+        if pins_by_cell.get(manifest["profile"]["mux"]) is not None:
+            raise AssertionError("mux master must not be exported as a qualified buffer")
+        for cell_name, pair in pins_by_cell.items():
+            if cell_name.startswith("INV") and pair is not None:
+                raise AssertionError(f"inverter {cell_name} must not be exported as a qualified buffer")
         diagnostics = [str(value) for value in place_db.timing_diagnostics]
         if not any("min analysis AAT/RAT use max-analysis TimingPoint fallback" in value for value in diagnostics):
             raise AssertionError("the documented min-analysis fallback diagnostic is missing")
@@ -627,9 +642,183 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
         "downstream_pin_names": load_names,
     }
     actions = [action]
+    if int(place_db.buffer_action_schema_version) != 2:
+        raise AssertionError(
+            f"unexpected buffer_action_schema_version: {place_db.buffer_action_schema_version}"
+        )
+
+    def snapshot_db() -> tuple[list[str], list[str], list[str], list[int]]:
+        fresh = ecc_py.pydb(ecc_py.get_dmInst(), 4, 4, False, False)  # noqa: FBT003
+        return (
+            list(map(str, fresh.node_names)),
+            list(map(str, fresh.node_master_names)),
+            list(map(str, fresh.net_names)),
+            list(map(int, fresh.pin2net_map)),
+        )
+
+    baseline_snapshot = snapshot_db()
+    inverter_master = next(
+        str(master)
+        for master in place_db.node_master_names
+        if str(master).startswith("INV")
+    )
+
     invalid = place_db.apply_buffer_actions(actions, "0" * 64)
     if invalid["ok"] or invalid["failed_count"] != 1 or place_db.native_state_dirty:
         raise AssertionError(f"invalid buffer digest was not rejected atomically: {invalid}")
+
+    # Declared buffer pins and master eligibility are validated before the batch
+    # touches IDB, so every invalid pin pair or non-buffer master leaves the
+    # native snapshot untouched.
+    def require_pin_rejection(
+        rejected: dict[str, Any],
+        expected_reason: str,
+        label: str,
+        *,
+        expected_code: str | None = None,
+        expected_index: int = 0,
+    ) -> None:
+        rejected_items = list(rejected.get("rejected_actions", []))
+        reasons = [str(item.get("reason", "")) for item in rejected_items]
+        codes = [str(item.get("code", "")) for item in rejected_items]
+        indices = [item.get("index") for item in rejected_items]
+        if (
+            rejected.get("ok")
+            or rejected.get("accepted_count") != 0
+            or rejected.get("rejected_count") != 1
+            or rejected.get("failed_count") != 0
+            or rejected.get("topology_mutated")
+            or rejected.get("refresh_required")
+            or place_db.native_state_dirty
+            or place_db.native_mutation_epoch != 0
+            or expected_index not in indices
+            or not any(expected_reason in reason for reason in reasons)
+            or (expected_code is not None and expected_code not in codes)
+        ):
+            raise AssertionError(f"{label} was not refused before mutation: {rejected}")
+
+    pin_rejection_cases = [
+        (
+            [dict(action, buffer_input_pin_name="A")],
+            "must be declared together",
+            "INCOMPLETE_BUFFER_PIN_DECLARATION",
+            "input-only buffer pin declaration",
+        ),
+        (
+            [dict(action, buffer_output_pin_name="Y")],
+            "must be declared together",
+            "INCOMPLETE_BUFFER_PIN_DECLARATION",
+            "output-only buffer pin declaration",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="A", buffer_output_pin_name=None)],
+            "must be declared together",
+            "INCOMPLETE_BUFFER_PIN_DECLARATION",
+            "input with None output declaration",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="", buffer_output_pin_name="Y")],
+            "non-empty string",
+            "EMPTY_STRING_FIELD",
+            "empty buffer input pin declaration",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="A", buffer_output_pin_name="   ")],
+            "non-empty string",
+            "EMPTY_STRING_FIELD",
+            "blank buffer output pin declaration",
+        ),
+        (
+            [dict(action, buffer_input_pin_name=123, buffer_output_pin_name="Y")],
+            "non-empty string",
+            "INVALID_STRING_FIELD",
+            "non-string buffer input pin declaration",
+        ),
+        (
+            [dict(action, buffer_input_pin_name=False, buffer_output_pin_name="Y")],
+            "non-empty string",
+            "INVALID_STRING_FIELD",
+            "boolean buffer input pin declaration",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="__not_a_signal_pin__", buffer_output_pin_name="Y")],
+            "signal input of the master",
+            "BUFFER_INPUT_PIN_MISMATCH",
+            "a buffer input pin absent from the master",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="A", buffer_output_pin_name="__not_a_signal_pin__")],
+            "signal output of the master",
+            "BUFFER_OUTPUT_PIN_MISMATCH",
+            "a buffer output pin absent from the master",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="Y", buffer_output_pin_name="A")],
+            "reversed",
+            "REVERSED_BUFFER_PINS",
+            "reversed buffer input and output pins",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="A", buffer_output_pin_name="A")],
+            "must differ",
+            "DUPLICATE_BUFFER_PINS",
+            "identical buffer input and output pins",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="VDD", buffer_output_pin_name="Y")],
+            "signal input of the master",
+            "BUFFER_INPUT_PIN_MISMATCH",
+            "power pin declared as buffer input",
+        ),
+        (
+            [dict(action, buffer_input_pin_name="u0/A", buffer_output_pin_name="u0/Y")],
+            "signal input of the master",
+            "BUFFER_INPUT_PIN_MISMATCH",
+            "instance-qualified pin names",
+        ),
+        (
+            [dict(action, buffer_master_name=inverter_master)],
+            "noninverting Liberty buffer",
+            "BUFFER_MASTER_NOT_NONINVERTING_BUFFER",
+            "inverter master in buffer_insert",
+        ),
+        (
+            [dict(action, buffer_master_name=manifest["profile"]["mux"])],
+            "exactly one signal input and output",
+            "BUFFER_MASTER_MULTI_INPUT",
+            "multi-input standard cell in buffer_insert",
+        ),
+        (
+            [dict(action, candidate_location_x_dbu=True)],
+            "finite integer DBU",
+            "INVALID_COORDINATE",
+            "boolean coordinate in buffer_insert",
+        ),
+    ]
+    for case_actions, expected_reason, expected_code, label in pin_rejection_cases:
+        require_pin_rejection(
+            place_db.apply_buffer_actions(case_actions, _buffer_action_digest(case_actions)),
+            expected_reason,
+            label,
+            expected_code=expected_code,
+        )
+
+    mixed_valid_invalid = [
+        dict(action, action_id=10, buffer_input_pin_name="A", buffer_output_pin_name="Y"),
+        dict(action, action_id=11, buffer_input_pin_name="Y", buffer_output_pin_name="A"),
+    ]
+    require_pin_rejection(
+        place_db.apply_buffer_actions(
+            mixed_valid_invalid, _buffer_action_digest(mixed_valid_invalid)
+        ),
+        "reversed",
+        "mixed valid and reversed-pin batch",
+        expected_code="REVERSED_BUFFER_PINS",
+        expected_index=1,
+    )
+    if snapshot_db() != baseline_snapshot:
+        raise AssertionError("rejected buffer preflight batch modified the native database")
+
     rollback_actions = [action, dict(action, action_id=1)]
     rollback = place_db.apply_buffer_actions(
         rollback_actions, _buffer_action_digest(rollback_actions)
@@ -641,7 +830,14 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
         or place_db.native_mutation_epoch != 0
     ):
         raise AssertionError(f"mid-operation buffer failure was not rolled back: {rollback}")
-    committed = place_db.apply_buffer_actions(actions, _buffer_action_digest(actions))
+    if snapshot_db() != baseline_snapshot:
+        raise AssertionError("rolled-back buffer transaction left mutated native state")
+    explicit_pin_actions = [
+        dict(action, buffer_input_pin_name="A", buffer_output_pin_name="Y")
+    ]
+    committed = place_db.apply_buffer_actions(
+        explicit_pin_actions, _buffer_action_digest(explicit_pin_actions)
+    )
     if not committed["ok"] or committed["accepted_count"] != 1 or not committed["topology_mutated"]:
         raise AssertionError(f"valid buffer transaction did not commit: {committed}")
     if not place_db.native_state_dirty or place_db.native_mutation_epoch != 1:
@@ -660,10 +856,12 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
         raise AssertionError("committed loads are not connected to the downstream net")
 
     # A real Segment batch can insert an ancestor and repeaters on a child
-    # edge. Present it out of order to verify native topology ordering.
+    # edge. Present it out of order to verify native topology ordering and also
+    # exercise omitted vs explicit-None pin declarations.
     ancestor = dict(action, action_id=2, net_name=downstream_net,
                     driver_pin_name=committed_buffer + "/Y", segment_tree_depth=0,
-                    segment_parent_node_id=10, segment_child_node_id=11, segment_split_ratio=0.5)
+                    segment_parent_node_id=10, segment_child_node_id=11, segment_split_ratio=0.5,
+                    buffer_input_pin_name=None, buffer_output_pin_name=None)
     child = dict(ancestor, action_id=3, downstream_pin_names=load_names[:1],
                  segment_tree_depth=1, segment_parent_node_id=11, segment_child_node_id=12,
                  segment_split_ratio=0.25)
@@ -755,8 +953,42 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
         {
             "action_kind": "buffer_remove",
             "instance_name": port_buffer,
+            "buffer_input_pin_name": "A",
+            "buffer_output_pin_name": "Y",
         }
     ]
+    for bad_removal, expected_reason in (
+        (
+            [{"action_kind": "buffer_remove", "instance_name": port_buffer, "buffer_input_pin_name": "A"}],
+            "must be declared together",
+        ),
+        (
+            [
+                {
+                    "action_kind": "buffer_remove",
+                    "instance_name": port_buffer,
+                    "buffer_input_pin_name": "Y",
+                    "buffer_output_pin_name": "A",
+                }
+            ],
+            "reversed",
+        ),
+        (
+            [{"action_kind": "buffer_remove", "instance_name": port_buffer, "buffer_master_name": 123}],
+            "non-empty string",
+        ),
+    ):
+        bad_res = dict(
+            port_db.apply_buffer_actions(bad_removal, _buffer_action_digest(bad_removal))
+        )
+        if (
+            bad_res["ok"]
+            or bad_res["rejected_count"] != 1
+            or bad_res["failed_count"] != 0
+            or expected_reason not in str(bad_res["rejected_actions"])
+            or bad_res.get("action_digest") != bad_res.get("computed_action_digest")
+        ):
+            raise AssertionError(f"invalid removal declaration was not rejected: {bad_res}")
     missing_removal = [
         {
             "action_kind": "buffer_remove",
@@ -780,12 +1012,18 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
         mixed.get("message", "")
     ):
         raise AssertionError(f"mixed buffer transaction was not rejected: {mixed}")
+    removal_digest = _buffer_action_digest(removal_actions)
     removal = dict(
         port_db.apply_buffer_actions(
-            removal_actions, _buffer_action_digest(removal_actions)
+            removal_actions, removal_digest
         )
     )
-    if not removal["ok"] or removal["removed_count"] != 1:
+    if (
+        not removal["ok"]
+        or removal["removed_count"] != 1
+        or removal.get("action_digest") != removal_digest
+        or removal.get("computed_action_digest") != removal_digest
+    ):
         raise AssertionError(f"native buffer removal did not commit: {removal}")
     removal_db = ecc_py.pydb(ecc_py.get_dmInst(), 4, 4, False, False)  # noqa: FBT003
     removal_net_names = [str(name) for name in removal_db.net_names]

@@ -32,8 +32,6 @@ struct ViaRule
   double resistance_per_cut = 0.0;
   bool has_em_rule = false;
   double em_limit_ma = 0.0;
-  std::string lower_layer;
-  std::string upper_layer;
 };
 
 class Technology

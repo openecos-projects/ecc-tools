@@ -234,7 +234,8 @@ auto propagateBufferOutput(FastStaContext& context, FastStaNodeId output_node_id
       bool can_fall = false;
       const auto& from = cell_arc.from_port.empty() ? liberty_cell.input_port : cell_arc.from_port;
       const auto& to = cell_arc.to_port.empty() ? liberty_cell.output_port : cell_arc.to_port;
-      if (!output_node.logicFunction().empty() && !liberty_cell.clock_gate.has_value()
+      // A flop output is a function of its state, never of its clock pin.
+      if (!cell_arc.edge_triggered && !output_node.logicFunction().empty() && !liberty_cell.clock_gate.has_value()
           && FastStaCondition::isSensitized(output_node.logicFunction(), from, lookup) == FastStaLogicValue::kZero) {
         continue;
       }

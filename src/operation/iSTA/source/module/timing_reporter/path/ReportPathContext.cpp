@@ -225,8 +225,10 @@ std::string ReportPathContext::getEndPointCheckText(TimingPath& path)
   return std::string(falling ? "(falling edge-triggered flip-flop clocked by " : "(rising edge-triggered flip-flop clocked by ") + clock + ")";
 }
 
-bool ReportPathContext::shouldOutputTimingPoint(TimingPath& path, TimingPathPoint& point)
+bool ReportPathContext::shouldOutputTimingPoint(TimingPath& path, TimingPathPoint& point, bool input_pins)
 {
+  if (input_pins)
+    return true;
   const auto pin = _database.network().pins().find(point.get_pin_name());
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return true;

@@ -54,7 +54,6 @@ class PathReportWriter
   void outputTimingLine(std::ostream& report_file, std::string_view label, double incr, double path, bool has_incr, std::string transition,
                         std::size_t label_width, std::optional<std::size_t> fanout = std::nullopt);
   void outputTimingSummaryLine(std::ostream& report_file, std::string label, double value, std::size_t label_width);
-  void outputTimingPoint(std::ostream& report_file, TimingPath& timing_path, TimingPathPoint& path_point, bool is_first_point, std::size_t label_width);
   void outputRequiredClockInfo(std::ostream& report_file, TimingPath& timing_path, DelayType delay_type, std::size_t label_width);
   void outputTimingPathSummary(std::ostream& report_file, TimingPath& timing_path, std::size_t label_width);
   Database& _database;

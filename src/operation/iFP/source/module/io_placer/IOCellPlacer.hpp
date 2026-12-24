@@ -24,6 +24,7 @@
 
 #include "FPHeader.hpp"
 #include "IOEdgeType.hpp"
+#include "IOPadSource.hpp"
 #include "IOPort.hpp"
 #include "Instance.hpp"
 #include "PlacementOrientation.hpp"
@@ -75,6 +76,7 @@ class IOCellPlacer
     std::vector<std::string> net_patterns;
     std::string net_name;
     std::string prefix;
+    std::optional<IOPadSourceSpec> source;
   };
 
   struct IOCellRingMember
@@ -94,6 +96,7 @@ class IOCellPlacer
     std::string corner_master_name;
     std::vector<std::string> signal_master_names;
     std::vector<IOCellPowerMember> power_members;
+    std::vector<IOPadSourceDeclaration> pad_sources;
     std::vector<IOCellRingMember> ring_members;
     std::vector<IOCellFillerMaster> filler_masters;
     std::set<std::pair<std::string, std::string>> forbidden_adjacencies;

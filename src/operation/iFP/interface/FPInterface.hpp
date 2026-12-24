@@ -52,6 +52,7 @@ class Instance;
 class InstancePinShape;
 struct PGDesignCutObstacle;  // Defined with the geometry types in InstancePinShape.hpp.
 class PGSegment;
+class PlanarCoord;
 enum class IOPinDirection;
 enum class PlacementOrientation;
 
@@ -106,6 +107,18 @@ struct PGViaTransition
   PGViaGeometry geometry;
 };
 
+struct RetainedObstacle
+{
+  std::string layer_name;
+  std::string net_name;
+  int32_t ll_x = 0;
+  int32_t ll_y = 0;
+  int32_t ur_x = 0;
+  int32_t ur_y = 0;
+  int32_t min_spacing = 0;
+  bool is_cut = false;
+};
+
 #define FPI (ifp::FPInterface::getInst())
 
 class FPInterface
@@ -143,6 +156,7 @@ class FPInterface
   void wrapCellMasterMap();
   std::vector<InstancePinShape> getPlacedShapes(const Instance& instance, const std::vector<InstancePinShape>& shapes);
   std::vector<InstancePinShape> getPlacedPinCutShapes(const Instance& instance, const CellMaster& master);
+  PlanarCoord transformMasterPoint(const Instance& instance, const CellMaster& master, int32_t local_x, int32_t local_y);
   std::vector<PGDesignCutObstacle> getDesignCutObstacles(const std::set<std::string>& replaced_special_nets);
   void wrapRoutingLayerList();
   void wrapInstanceList();
@@ -152,6 +166,8 @@ class FPInterface
   PlacementOrientation wrapPlacementOrientation(idb::IdbOrient idb_orient);
   void wrapNetList();
   void wrapIOPinList();
+  bool hasExistingPGRouting(const std::string& net_name);
+  std::vector<RetainedObstacle> getRetainedRoutingObstacles();
 #endif
 
 #if 1  // output
@@ -186,11 +202,13 @@ class FPInterface
   PGCutSpacingRule getCutLayerSpacingRule(const std::string& cut_layer_name);
   int32_t getCutLayerSpacing(const std::string& cut_layer_name, bool same_net = false);
   std::vector<std::string> getPGViaCutLayerNames(const std::string& bottom_layer_name, const std::string& top_layer_name);
+  std::pair<int32_t, int32_t> getPGViaCutPitch(const std::string& cut_layer_name);
   // Routing enclosures and individual cuts are queried separately.
   std::vector<InstancePinShape> getPGViaShapes(PGSegment& pg_segment);
   std::vector<InstancePinShape> getPGViaCutShapes(PGSegment& pg_segment);
   // Count occupied slots without materializing generated cut rectangles.
   size_t getPGViaCutCount(PGSegment& pg_segment);
+  void applyViaEnclosureAdjustment(std::vector<PGSegment>& segments);
   idb::IdbVia* buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
   PGViaGeometry getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
   int32_t getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer, int32_t via_width = 0);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "GridBuilderInternal.hpp"
+#include "IORingBuilder.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -271,6 +272,10 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
     sourced_nets.insert(source.net_name);
   }
 
+  const IORingBuilder io_ring_builder(design);
+  io_ring_builder.validate(sources);
+  const auto* managed_io = io_ring_builder.empty() ? nullptr : &io_ring_builder.managedInstances();
+
   PowerGrid grid;
   for (const auto& phys_net : design.nets) {
     if (!sourced_nets.contains(phys_net.name)) {
@@ -286,8 +291,24 @@ PowerGrid buildPowerGrid(const Design& design, const Technology& technology, con
 
     detail::addWireEndpointAndIntersectionNodes(phys_net, wire_index, net_grid, scratch);
     detail::attachViaNodes(phys_net, wire_index, net_grid, scratch);
-    detail::attachConfiguredSources(phys_net, wire_index, sources, net_grid, scratch, grid.source_contacts);
-    detail::attachPinNodes(phys_net, wire_index, via_index, net_grid, scratch);
+
+    std::vector<bool> handled_sources(sources.size(), false);
+    if (!io_ring_builder.empty()) {
+      IOGridContext io_ctx{wire_index, via_index, sources, net_grid, scratch, grid.source_contacts, handled_sources};
+      io_ring_builder.assembleNet(phys_net, technology, temperature_c, io_ctx);
+    }
+
+    std::vector<PowerSource> remaining_sources;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+      if (!handled_sources[i] && sources[i].net_name == phys_net.name) {
+        remaining_sources.push_back(sources[i]);
+      }
+    }
+    if (!remaining_sources.empty()) {
+      detail::attachConfiguredSources(phys_net, wire_index, remaining_sources, net_grid, scratch, grid.source_contacts);
+    }
+
+    detail::attachPinNodes(phys_net, wire_index, via_index, net_grid, scratch, managed_io);
     buildWireEdges(phys_net, technology, temperature_c, net_grid, scratch);
     buildViaEdges(phys_net, technology, net_grid, scratch);
     verifyConnectivity(net_grid);
