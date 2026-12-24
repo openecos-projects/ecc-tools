@@ -12,6 +12,371 @@
 namespace eccdb {
 namespace {
 
+class PinAccessStorageTest : public DesignStorageTest
+{
+ protected:
+  void SetUp() override
+  {
+    DesignStorageTest::SetUp();
+    input_port = library.masterPortStorage().createMasterPort(input_term);
+    second_port = library.masterPortStorage().createMasterPort(input_term);
+    output_port = library.masterPortStorage().createMasterPort(output_term);
+    instance = design.netlistStorage().createInstance(createInstance("u1"));
+    input = design.netlistStorage().findInstanceTerm(instance, input_term);
+    output = design.netlistStorage().findInstanceTerm(instance, output_term);
+    ASSERT_TRUE(input);
+    ASSERT_TRUE(output);
+    io = design.netlistStorage().createBlockTerm({.name = "IO"}, {{.flags = DesignBlockPinFlag::kExplicit}});
+    ASSERT_EQ(design.netlistStorage().blockPins(io).size(), 1u);
+    block_pin = design.netlistStorage().blockPins(io).front();
+    point = {.point = {10, 20}, .layer = routing_layer};
+    preferred = {.master_port = input_port, .group_index = 7, .point_index = 0};
+  }
+
+  DesignInstancePinAccessUpdate selection(DesignInstanceId owner) const
+  {
+    const auto pin = design.netlistStorage().findInstanceTerm(owner, input_term);
+    return {.instance = owner, .group_index = 7, .preferences = {.entries = {{.pin = pin, .values = {preferred}}}}};
+  }
+
+  DesignPinAccessUpdate update() const
+  {
+    const DesignPinAccessCandidateGroup group{.group_index = 7, .points = {point}};
+    return {.master_ports = {{.master_port = input_port, .groups = {group}}},
+            .block_pins = {{.pin = block_pin, .candidates = {.groups = {group}}}},
+            .instances = {selection(instance)}};
+  }
+
+  DesignPinAccessStorage& access = design.pinAccessStorage();
+  LibraryMasterPortId input_port;
+  LibraryMasterPortId second_port;
+  LibraryMasterPortId output_port;
+  DesignInstanceId instance;
+  DesignInstanceTermId input;
+  DesignInstanceTermId output;
+  DesignBlockTermId io;
+  DesignBlockPinId block_pin;
+  DesignPinAccessPoint point;
+  DesignPreferredPinAccessRef preferred;
+};
+
+TEST_F(PinAccessStorageTest, RejectsNullStaleAndWrongKindHandlesAtEachOwnerBoundary)
+{
+  auto& registry = design.designRegistry().registry();
+  const auto stale = registry.create();
+  registry.destroy(stale);
+  EXPECT_EQ(access.rootId(), design.rootId());
+  for (const auto invalid : {DesignRootId{}, DesignRootId{stale}, DesignRootId{instance.entity()}}) {
+    access.rebindRoot(invalid);
+    EXPECT_THROW((void) access.catalog(), std::out_of_range);
+    EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  }
+  access.rebindRoot(design.rootId());
+  for (const auto invalid : {DesignInstanceId{}, DesignInstanceId{stale}, DesignInstanceId{io.entity()}}) {
+    EXPECT_THROW((void) access.instancePinAccessGroup(invalid), std::out_of_range);
+  }
+  for (const auto invalid : {DesignBlockTermId{}, DesignBlockTermId{stale}, DesignBlockTermId{block_pin.entity()}}) {
+    EXPECT_THROW((void) access.ioPinPortCandidateGroups(invalid, 0), std::out_of_range);
+  }
+  EXPECT_THROW((void) access.preferredInstancePinAccess(DesignInstanceTermId{instance.entity()}), std::out_of_range);
+  EXPECT_THROW((void) access.blockPinCandidateGroups(DesignBlockPinId{io.entity()}), std::out_of_range);
+
+  auto& libraries = library.libraryRegistry().registry();
+  const auto removed = libraries.create();
+  libraries.destroy(removed);
+  for (const auto invalid : {LibraryMasterPortId{}, LibraryMasterPortId{removed}, LibraryMasterPortId{input_term.entity()}}) {
+    EXPECT_THROW((void) access.masterPortCandidateGroups(invalid), std::out_of_range);
+  }
+  auto& owner = libraries.get<LibraryMasterPort>(input_port.entity()).term;
+  for (const auto invalid : {LibraryMasterTermId{}, LibraryMasterTermId{removed}, LibraryMasterTermId{master.entity()}}) {
+    owner = invalid;
+    EXPECT_THROW(access.setMasterPortCandidateGroup(input_port, 7, {point}), std::invalid_argument);
+  }
+  owner = input_term;
+  EXPECT_EQ(access.catalog(), nullptr);
+}
+
+TEST_F(PinAccessStorageTest, RejectsBrokenMasterTermAndPortRelationsDuringSelection)
+{
+  auto& libraries = library.libraryRegistry().registry();
+  const auto stale = libraries.create();
+  libraries.destroy(stale);
+  auto& owner = design.designRegistry().registry().get<DesignInstance>(instance.entity()).master;
+  ASSERT_FALSE(libraries.get<LibraryCellMaster>(master.entity()).terms.empty());
+  ASSERT_FALSE(libraries.get<LibraryMasterTerm>(input_term.entity()).ports.empty());
+  auto& term = libraries.get<LibraryCellMaster>(master.entity()).terms.front();
+  auto& port = libraries.get<LibraryMasterTerm>(input_term.entity()).ports.front();
+  access.setMasterPortCandidateGroup(input_port, 7, {point});
+  for (const auto invalid : {LibraryCellMasterId{}, LibraryCellMasterId{stale}, LibraryCellMasterId{site.entity()}}) {
+    owner = invalid;
+    EXPECT_THROW(access.setInstancePinAccessGroup(instance, 7), std::invalid_argument);
+  }
+  owner = master;
+  for (const auto invalid : {LibraryMasterTermId{}, LibraryMasterTermId{stale}, LibraryMasterTermId{site.entity()}}) {
+    term = invalid;
+    EXPECT_THROW(access.setInstancePinAccessGroup(instance, 7), std::invalid_argument);
+  }
+  term = input_term;
+  for (const auto invalid : {LibraryMasterPortId{}, LibraryMasterPortId{stale}, LibraryMasterPortId{site.entity()}}) {
+    port = invalid;
+    EXPECT_THROW(access.setInstancePinAccessGroup(instance, 7), std::invalid_argument);
+  }
+  port = input_port;
+  EXPECT_FALSE(access.instancePinAccessGroup(instance));
+  access.setInstancePinAccessGroup(instance, 7);
+  EXPECT_EQ(access.instancePinAccessGroup(instance), 7u);
+}
+
+TEST_F(PinAccessStorageTest, AccessPointValidationCoversLayerTypeDirectionViaAndSegmentBoundaries)
+{
+  const TechRoutingLayerId stale{tech.registry().create()};
+  tech.registry().destroy(stale.entity());
+  const auto reject = [&](auto change) {
+    auto invalid = point;
+    change(invalid);
+    EXPECT_THROW(access.setMasterPortCandidateGroup(input_port, 7, {point, invalid}), std::invalid_argument);
+    EXPECT_EQ(access.catalog(), nullptr);
+  };
+  for (const auto invalid : {TechRoutingLayerId{}, stale, TechRoutingLayerId{tech_via.entity()}}) {
+    reject([&](DesignPinAccessPoint& value) { value.layer = invalid; });
+  }
+  reject([](DesignPinAccessPoint& value) { value.access_directions = 1u << 6; });
+  reject([](DesignPinAccessPoint& value) { value.low_type = static_cast<DesignPinAccessType>(255); });
+  reject([](DesignPinAccessPoint& value) { value.high_type = static_cast<DesignPinAccessType>(255); });
+  reject([&](DesignPinAccessPoint& value) { value.vias = {{.cut_count = 0, .tech_via = tech_via}}; });
+  reject([](DesignPinAccessPoint& value) { value.vias = {{.cut_count = 1}}; });
+  reject([&](DesignPinAccessPoint& value) { value.vias = {{.cut_count = 1, .tech_via = TechViaMasterId{layer.entity()}}}; });
+  reject([&](DesignPinAccessPoint& value) { value.vias = {{.cut_count = 1, .design_via = DesignViaId{io.entity()}}}; });
+  reject([](DesignPinAccessPoint& value) { value.path_segments = {{.rectangle = {10, 10, 5, 15}}}; });
+  reject([](DesignPinAccessPoint& value) { value.path_segments = {{.rectangle = {5, 5, 5, 5}}}; });
+  reject([](DesignPinAccessPoint& value) { value.path_segments = {{.rectangle = {5, 5, 5, 7}, .flags = 4u}}; });
+  point.access_directions = DesignPinAccessDirection::kAll;
+  point.low_type = DesignPinAccessType::kHalfGrid;
+  point.high_type = DesignPinAccessType::kNearbyGrid;
+  point.path_segments = {{.rectangle = {10, 10, 10, 20}, .flags = DesignPinAccessPathSegmentFlag::kEndTruncated},
+                         {.rectangle = {0, 10, 10, 10}, .flags = DesignPinAccessPathSegmentFlag::kBeginTruncated}};
+  auto center = point;
+  center.low_type = DesignPinAccessType::kCenter;
+  center.high_type = DesignPinAccessType::kEncOpt;
+  access.setMasterPortCandidateGroup(input_port, 7, {point, center});
+  ASSERT_EQ(access.masterPortCandidateGroup(input_port, 7).points.size(), 2u);
+  EXPECT_EQ(access.masterPortCandidateGroup(input_port, 7).points.back().low_type, DesignPinAccessType::kCenter);
+  EXPECT_NO_THROW(access.validateRestoredState());
+}
+
+TEST_F(PinAccessStorageTest, MasterGroupRemovalDistinguishesSelectionPreferencesAndOtherMasters)
+{
+  EXPECT_TRUE(access.masterPortCandidateGroups(input_port).empty());
+  EXPECT_THROW(access.setInstancePinAccessGroup(instance, 7), std::invalid_argument);
+  EXPECT_FALSE(access.clearMasterPortCandidateGroup(input_port, 7));
+  EXPECT_FALSE(access.clearMasterPortCandidateGroups(input_port));
+  EXPECT_THROW((void) access.masterPortCandidateGroup(input_port, 7), std::out_of_range);
+  EXPECT_THROW(access.setPreferredInstancePinAccess(input, {preferred}), std::invalid_argument);
+  access.setMasterPortCandidateGroup(input_port, 7, {point});
+  EXPECT_FALSE(access.clearMasterPortCandidateGroup(second_port, 7));
+  EXPECT_FALSE(access.clearMasterPortCandidateGroup(input_port, 8));
+  access.setMasterPortCandidateGroup(input_port, 7, {point, point});
+  access.setMasterPortCandidateGroup(input_port, 8, {point});
+  access.setInstancePinAccessGroup(instance, 7);
+  EXPECT_THROW(access.setMasterPortCandidateGroup(input_port, 7, {point}), std::invalid_argument);
+  EXPECT_FALSE(access.clearMasterPortCandidateGroups(input_port));
+  EXPECT_THROW(access.setPreferredInstancePinAccess(input, {{.master_port = input_port, .group_index = 8}}), std::invalid_argument);
+  EXPECT_THROW(access.setPreferredInstancePinAccess(input, {{.master_port = second_port, .group_index = 7}}), std::invalid_argument);
+  access.setPreferredInstancePinAccess(input, {preferred});
+  preferred.point_index = 1;
+  access.setPreferredInstancePinAccess(input, {preferred});
+  access.setInstancePinAccessGroup(instance, 7);
+  EXPECT_THROW(access.setInstancePinAccessGroup(instance, 8), std::invalid_argument);
+  EXPECT_FALSE(access.clearMasterPortCandidateGroups(input_port));
+  EXPECT_TRUE(access.preferredInstancePinAccess(output).empty());
+  EXPECT_FALSE(access.clearPreferredInstancePinAccess(output));
+  ASSERT_EQ(access.preferredInstancePinAccess(input).size(), 1u);
+  EXPECT_EQ(access.preferredInstancePinAccess(input).front().point_index, 1u);
+  EXPECT_TRUE(access.clearMasterPortCandidateGroup(input_port, 8));
+  const auto other = library.cellMasterStorage().createCellMaster({.name = "other"});
+  const auto term = library.masterTermStorage().createMasterTerm(other, {.name = "A"});
+  const auto port = library.masterPortStorage().createMasterPort(term);
+  access.setMasterPortCandidateGroup(port, 7, {point});
+  EXPECT_TRUE(access.clearMasterPortCandidateGroups(port));
+  EXPECT_TRUE(access.hasMasterPortCandidateGroup(input_port, 7));
+  access.setPreferredInstancePinAccess(input, {});
+  EXPECT_TRUE(access.preferredInstancePinAccess(input).empty());
+  access.setMasterPortCandidateGroup(input_port, 8, {point});
+  access.setInstancePinAccessGroup(instance, 8);
+  EXPECT_TRUE(access.clearInstancePinAccessGroup(instance));
+  EXPECT_TRUE(access.clearMasterPortCandidateGroups(input_port));
+  EXPECT_EQ(access.catalog(), nullptr);
+  access.setMasterPortCandidateGroup(input_port, 7, {point});
+  EXPECT_TRUE(access.clearMasterPortCandidateGroup(input_port, 7));
+  EXPECT_EQ(access.catalog(), nullptr);
+}
+
+TEST_F(PinAccessStorageTest, IoOrdinalAndBlockPinOperationsShareReplacementAndRemovalState)
+{
+  EXPECT_FALSE(access.clearIoPinPortCandidateGroup(io, 0, 7));
+  EXPECT_FALSE(access.clearIoPinPortCandidateGroups(io, 0));
+  EXPECT_THROW((void) access.ioPinPortCandidateGroup(io, 0, 7), std::out_of_range);
+  access.setIoPinPortCandidateGroup(io, 0, 7, {point});
+  access.setIoPinPortCandidateGroup(io, 0, 8, {point});
+  point.point = {50, 60};
+  access.setBlockPinCandidateGroup(block_pin, 7, {point});
+  ASSERT_EQ(access.ioPinPortCandidateGroup(io, 0, 7).points.size(), 1u);
+  EXPECT_EQ(access.ioPinPortCandidateGroup(io, 0, 7).points.front().point, point.point);
+  EXPECT_FALSE(access.clearBlockPinCandidateGroup(block_pin, 9));
+  EXPECT_TRUE(access.clearIoPinPortCandidateGroup(io, 0, 7));
+  EXPECT_FALSE(access.hasBlockPinCandidateGroup(block_pin, 7));
+  EXPECT_TRUE(access.hasBlockPinCandidateGroup(block_pin, 8));
+  EXPECT_THROW((void) access.blockPinCandidateGroup(block_pin, 7), std::out_of_range);
+  EXPECT_TRUE(access.clearIoPinPortCandidateGroups(io, 0));
+  EXPECT_TRUE(access.blockPinCandidateGroups(block_pin).empty());
+}
+
+TEST_F(PinAccessStorageTest, ProposedBatchRejectsDuplicateOwnersAndInvalidPreferencesBeforePublishingAnyValues)
+{
+  const auto other = design.netlistStorage().createInstance(createInstance("u2"));
+  const auto other_input = design.netlistStorage().findInstanceTerm(other, input_term);
+  const auto reject = [&](const DesignPinAccessUpdate& proposed) {
+    EXPECT_THROW(access.replacePinAccess(proposed), std::invalid_argument);
+    EXPECT_EQ(access.catalog(), nullptr);
+    EXPECT_TRUE(access.blockPinCandidateGroups(block_pin).empty());
+    EXPECT_FALSE(access.instancePinAccessGroup(instance));
+    EXPECT_TRUE(access.preferredInstancePinAccess(input).empty());
+  };
+  auto proposed = update();
+  proposed.master_ports.push_back(proposed.master_ports.front());
+  reject(proposed);
+  proposed = update();
+  proposed.block_pins.push_back(proposed.block_pins.front());
+  reject(proposed);
+  proposed = update();
+  proposed.instances.push_back(proposed.instances.front());
+  reject(proposed);
+  proposed = update();
+  proposed.instances.front().group_index.reset();
+  reject(proposed);
+  proposed.instances.front().group_index = 8;
+  reject(proposed);
+  proposed = update();
+  auto& entries = proposed.instances.front().preferences.entries;
+  entries.push_back(entries.front());
+  reject(proposed);
+  entries.pop_back();
+  entries.front().pin = other_input;
+  reject(proposed);
+  entries.front().pin = input;
+  auto& references = entries.front().values;
+  references.clear();
+  reject(proposed);
+  references = {{.master_port = output_port, .group_index = 7}};
+  reject(proposed);
+  references = {{.master_port = input_port, .group_index = 8}};
+  reject(proposed);
+  references = {{.master_port = second_port, .group_index = 7}};
+  reject(proposed);
+  references = {{.master_port = input_port, .group_index = 7, .point_index = 1}};
+  reject(proposed);
+  references = {preferred, preferred};
+  reject(proposed);
+}
+
+TEST_F(PinAccessStorageTest, BatchChecksUntouchedSelectionsAndReplacesOrClearsOnlyNamedOwners)
+{
+  auto proposed = update();
+  access.replacePinAccess(proposed);
+  const auto second = design.netlistStorage().createInstance(createInstance("u2"));
+  access.setInstancePinAccessGroup(second, 7);
+  const DesignPinAccessUpdate clear_port{.master_ports = {{.master_port = input_port}}};
+  EXPECT_THROW(access.replacePinAccess(clear_port), std::invalid_argument);
+  auto replacement = point;
+  replacement.point = {50, 60};
+  proposed.master_ports.front().groups.front().points = {replacement};
+  proposed.block_pins.front().candidates.groups.front().points = {replacement};
+  access.replacePinAccess(proposed);
+  ASSERT_EQ(access.masterPortCandidateGroup(input_port, 7).points.size(), 1u);
+  ASSERT_EQ(access.blockPinCandidateGroup(block_pin, 7).points.size(), 1u);
+  EXPECT_EQ(access.masterPortCandidateGroup(input_port, 7).points.front().point, replacement.point);
+  EXPECT_EQ(access.blockPinCandidateGroup(block_pin, 7).points.front().point, replacement.point);
+  EXPECT_EQ(access.instancePinAccessGroup(second), 7u);
+  EXPECT_EQ(access.preferredInstancePinAccess(input).size(), 1u);
+  auto clear = clear_port;
+  clear.block_pins = {{.pin = block_pin}};
+  clear.instances = {{.instance = instance}};
+  EXPECT_THROW(access.replacePinAccess(clear), std::invalid_argument);
+  EXPECT_TRUE(access.hasBlockPinCandidateGroup(block_pin, 7));
+  EXPECT_EQ(access.preferredInstancePinAccess(input).size(), 1u);
+  clear.instances.push_back({.instance = second});
+  access.replacePinAccess(clear);
+  EXPECT_EQ(access.catalog(), nullptr);
+  EXPECT_FALSE(access.instancePinAccessGroup(instance));
+  EXPECT_FALSE(access.instancePinAccessGroup(second));
+  EXPECT_TRUE(access.blockPinCandidateGroups(block_pin).empty());
+  EXPECT_TRUE(access.preferredInstancePinAccess(input).empty());
+  access.replacePinAccess({.block_pins = proposed.block_pins});
+  EXPECT_TRUE(access.hasBlockPinCandidateGroup(block_pin, 7));
+  EXPECT_EQ(access.catalog(), nullptr);
+  EXPECT_NO_THROW(access.validateRestoredState());
+}
+
+TEST_F(PinAccessStorageTest, DetectsRestoredCatalogAndPreferenceCorruption)
+{
+  auto& registry = design.designRegistry().registry();
+  const auto other = design.netlistStorage().createInstance(createInstance("u2"));
+  const auto other_input = design.netlistStorage().findInstanceTerm(other, input_term);
+  const auto proposed = update();
+  access.replacePinAccess(proposed);
+  registry.emplace<DesignPinAccessCatalog>(other.entity());
+  EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  registry.remove<DesignPinAccessCatalog>(other.entity());
+  auto& catalog = registry.get<DesignPinAccessCatalog>(design.rootId().entity());
+  ASSERT_EQ(catalog.master_port_groups.size(), 1u);
+  catalog.master_port_groups.push_back(catalog.master_port_groups.front());
+  EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  catalog.master_port_groups.pop_back();
+  auto& groups = catalog.master_port_groups.front().groups;
+  ASSERT_EQ(groups.size(), 1u);
+  groups.push_back(groups.front());
+  EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  groups.pop_back();
+  auto& entries = registry.get<DesignInstancePreferredPinAccess>(instance.entity()).entries;
+  ASSERT_EQ(entries.size(), 1u);
+  entries.push_back(entries.front());
+  EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  entries.pop_back();
+  entries.front().pin = other_input;
+  EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  entries.front().pin = input;
+  entries.front().values.clear();
+  EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  entries.clear();
+  EXPECT_THROW(access.validateRestoredState(), std::runtime_error);
+  EXPECT_TRUE(access.clearInstancePinAccessGroup(instance));
+  entries.push_back({.pin = input, .values = {preferred}});
+  EXPECT_THROW(access.replacePinAccess({.master_ports = proposed.master_ports}), std::invalid_argument);
+  access.replacePinAccess(proposed);
+  EXPECT_NO_THROW(access.validateRestoredState());
+}
+
+TEST_F(PinAccessStorageTest, InvalidationDropsDerivedViaReferencesButKeepsTheOwners)
+{
+  access.invalidateAll();
+  const auto via = design.routingStorage().createVia({.name = "local", .rectangles = {{.layer = layer, .rectangle = {-1, -1, 1, 1}}}});
+  point.vias = {{.cut_count = 1, .tech_via = tech_via}, {.cut_count = 2, .design_via = via}};
+  access.replacePinAccess(update());
+  EXPECT_EQ(access.referencedDesignVias(), (std::vector<DesignViaId>{via}));
+  EXPECT_TRUE(access.referencesDesignVia(via));
+  EXPECT_FALSE(access.referencesDesignVia({}));
+  EXPECT_FALSE(design.routingStorage().destroyVia(via));
+  access.invalidateAll();
+  EXPECT_EQ(access.catalog(), nullptr);
+  EXPECT_TRUE(access.blockPinCandidateGroups(block_pin).empty());
+  EXPECT_FALSE(access.instancePinAccessGroup(instance));
+  EXPECT_TRUE(access.preferredInstancePinAccess(input).empty());
+  EXPECT_TRUE(access.referencedDesignVias().empty());
+  EXPECT_TRUE(design.routingStorage().destroyVia(via));
+  EXPECT_FALSE(access.referencesDesignVia(via));
+  EXPECT_NO_THROW(access.validateRestoredState());
+}
+
 TEST_F(DesignStorageTest, StoresSharedMasterCandidatesBlockPinCandidatesAndInstancePreferences)
 {
   const auto input_port = library.masterPortStorage().createMasterPort(input_term);
