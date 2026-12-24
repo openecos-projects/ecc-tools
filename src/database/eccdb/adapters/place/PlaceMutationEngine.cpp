@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <functional>
 #include <json.hpp>
 #include <limits>
@@ -482,6 +483,236 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
   return actions.size();
 }
 
+namespace {
+
+using Registry = DesignRegistry::registry_type;
+
+// Sessions and observers retain generation-bearing IDs across a silent rollback.
+// Reserve the exact retired IDs, then release them in reverse creation order
+// with their original versions. The write guard excludes intervening allocations.
+// Check the IDs returned by the services in case their allocation order changes.
+void prepareRecreation(Registry& registry, DesignEntity owner, std::span<const DesignInstanceTermId> pins = {})
+{
+  if (registry.create(owner) != owner)
+    throw std::logic_error("cannot recover retired buffer entity");
+  for (const auto pin : pins)
+    if (registry.create(pin.entity()) != pin.entity())
+      throw std::logic_error("cannot recover retired buffer terminal");
+  for (auto it = pins.rbegin(); it != pins.rend(); ++it)
+    registry.destroy(it->entity(), entt::to_version(it->entity()));
+  registry.destroy(owner, entt::to_version(owner));
+}
+
+// Net and blockage storage use swap-and-pop. DEF emits their dense order.
+template <class Component>
+void restoreSlot(Registry& registry, DesignEntity entity, std::size_t slot)
+{
+  auto& pool = registry.storage<Component>();
+  if (pool.index(entity) != slot)
+    pool.swap_elements(entity, pool.data()[slot]);
+}
+
+struct SavedConnections
+{
+  DesignNetId net;
+  std::vector<DesignInstanceTermId> pins;
+  std::vector<DesignBlockTermId> ports;
+
+  SavedConnections(const DesignNetlistStorage& netlist, DesignNetId id) : net(id)
+  {
+    const auto terms = netlist.instanceTerms(id);
+    const auto blocks = netlist.blockTerms(id);
+    pins.assign(terms.begin(), terms.end());
+    ports.assign(blocks.begin(), blocks.end());
+  }
+
+  void restore(DesignStore& design, ConnectivityService& connectivity)
+  {
+    auto& netlist = design.netlistStorage();
+    if (std::ranges::equal(pins, netlist.instanceTerms(net)) && std::ranges::equal(ports, netlist.blockTerms(net)))
+      return;
+    if (!netlist.specialNetWildcard(net)) {
+      connectivity.replaceNetConnections(net, pins, ports);
+      return;
+    }
+    // Bulk replacement clears wildcard selectors. Only explicit pins can
+    // have been detached from a special net, and their bindings are back.
+    DesignNetInstanceTerms order;
+    order.values = std::move(pins);
+    order.rebuildPositions();
+    design.designRegistry().registry().get<DesignNetInstanceTerms>(net.entity()) = std::move(order);
+  }
+};
+
+// A group can span many removal steps. Save it once, together with the
+// reverse order for every member affected by updateGroup's swap-and-pop.
+struct SavedGroups
+{
+  std::map<DesignEntity, DesignGroup> groups;
+  std::map<DesignEntity, std::vector<DesignEntity>> references;
+
+  void preflight(const DesignConstraintStorage& constraints, DesignInstanceId id, const std::string& name)
+  {
+    const auto remember = [&](DesignInstanceId member) {
+      const auto refs = constraints.instanceConstraints(member);
+      if (!refs.empty())
+        references.try_emplace(member.entity(), refs.begin(), refs.end());
+    };
+    remember(id);
+    std::unordered_set<DesignEntity> seen;
+    for (const auto entity : constraints.instanceConstraints(id)) {
+      // Each forward relation removes exactly one reverse reference.
+      if (!seen.insert(entity).second)
+        throw std::logic_error("duplicate buffer constraint reference on " + name);
+      const DesignGroupId group{entity};
+      if (constraints.contains(group)) {
+        const auto& value = constraints.group(group);
+        if (std::ranges::count(value.instances, id) != 1)
+          throw std::logic_error("invalid buffer group reference on " + name);
+        if (groups.try_emplace(entity, value).second)
+          for (const auto member : value.instances)
+            remember(member);
+      } else {
+        const DesignBlockageId blockage{entity};
+        if (!constraints.contains(blockage) || constraints.blockage(blockage).component != id)
+          throw std::logic_error("invalid buffer blockage reference on " + name);
+      }
+    }
+  }
+
+  void restore(DesignStore& design)
+  {
+    auto& constraints = design.constraintStorage();
+    for (auto& [entity, group] : groups) {
+      const DesignGroupId id{entity};
+      if (constraints.group(id).instances != group.instances)
+        constraints.updateGroup(id, std::move(group));
+    }
+    auto& registry = design.designRegistry().registry();
+    for (auto& [entity, refs] : references)
+      registry.get<DesignInstanceConstraintReferences>(entity).values = std::move(refs);
+  }
+};
+
+struct BufferRemovalUndo
+{
+  struct Blockage
+  {
+    DesignBlockageId id;
+    DesignBlockage value;
+    std::size_t slot;
+  };
+
+  DesignInstanceId instance;
+  DesignInstance value;
+  std::vector<DesignInstanceTermId> pins;
+  struct Terminal
+  {
+    DesignInstanceTerm value;
+    std::size_t slot;
+  };
+  std::size_t terms_slot;
+  std::vector<Terminal> terms;
+  DesignInstancePinAccessUpdate access;
+  std::vector<Blockage> blockages;
+  DesignNetId downstream;
+  DesignNet net;
+  std::size_t net_slot;
+  std::optional<DesignNetOptions> options;
+  std::optional<DesignNetAliases> aliases;
+  std::vector<DesignRouteGuide> guides;
+  std::vector<DesignTrackAssignmentShape> tracks;
+
+  BufferRemovalUndo(const DesignStore& design, DesignInstanceId id, DesignNetId output)
+      : instance(id), value(design.netlistStorage().instance(id)), downstream(output), net(design.netlistStorage().net(output))
+  {
+    const auto& registry = design.designRegistry().registry();
+    const auto& netlist = design.netlistStorage();
+    const auto& constraints = design.constraintStorage();
+    const auto& pa = design.pinAccessStorage();
+    access.instance = id;
+    access.group_index = pa.instancePinAccessGroup(id);
+    const auto terminals = netlist.instanceTerms(id);
+    terms_slot = registry.storage<DesignInstanceTerms>()->index(id.entity());
+    pins.assign(terminals.begin(), terminals.end());
+    terms.reserve(pins.size());
+    for (const auto pin : pins) {
+      terms.push_back({netlist.instanceTerm(pin), registry.storage<DesignInstanceTerm>()->index(pin.entity())});
+      const auto preferred = pa.preferredInstancePinAccess(pin);
+      if (!preferred.empty())
+        access.preferences.entries.push_back({pin, {preferred.begin(), preferred.end()}});
+    }
+    for (const auto entity : constraints.instanceConstraints(id)) {
+      const DesignBlockageId blockage{entity};
+      if (constraints.contains(blockage))
+        blockages.push_back({blockage, constraints.blockage(blockage), registry.storage<DesignBlockage>()->index(entity)});
+    }
+    net_slot = registry.storage<DesignNet>()->index(output.entity());
+    if (const auto* saved = netlist.netOptions(output))
+      options = *saved;
+    if (const auto* saved = netlist.netAliases(output))
+      aliases = *saved;
+    const auto routes = design.guideStorage().guides(output);
+    const auto assignments = design.guideStorage().trackAssignments(output);
+    guides.assign(routes.begin(), routes.end());
+    tracks.assign(assignments.begin(), assignments.end());
+  }
+
+  void restore(DesignStore& design, InstanceService& instances, ConnectivityService& connectivity)
+  {
+    auto& registry = design.designRegistry().registry();
+    const auto& netlist = design.netlistStorage();
+    if (!netlist.contains(downstream)) {
+      prepareRecreation(registry, downstream.entity());
+      if (connectivity.createNet(std::move(net)) != downstream)
+        throw std::logic_error("buffer rollback changed net identity");
+      restoreSlot<DesignNet>(registry, downstream.entity(), net_slot);
+      if (options)
+        connectivity.setNetOptions(downstream, std::move(*options));
+      if (aliases)
+        connectivity.setNetAliases(downstream, std::move(*aliases));
+      if (!guides.empty() || !tracks.empty())
+        design.guideStorage().replaceGuideStage(downstream, std::move(guides), std::move(tracks));
+    }
+    if (!netlist.contains(instance)) {
+      prepareRecreation(registry, instance.entity(), pins);
+      if (instances.create(std::move(value)) != instance || !std::ranges::equal(netlist.instanceTerms(instance), pins))
+        throw std::logic_error("buffer rollback changed instance or terminal identity");
+      restoreSlot<DesignInstanceTerms>(registry, instance.entity(), terms_slot);
+      // Stable terminal storage reuses the holes in reverse destruction order.
+      for (std::size_t i = 0; i < pins.size(); ++i)
+        restoreSlot<DesignInstanceTerm>(registry, pins[i].entity(), terms[i].slot);
+    }
+    for (std::size_t i = 0; i < pins.size(); ++i) {
+      const auto pin = pins[i];
+      const auto& term = terms[i].value;
+      if (netlist.findInstanceTerm(instance, term.master_term) != pin)
+        throw std::logic_error("buffer rollback changed master terminal binding");
+      registry.get<DesignInstanceTerm>(pin.entity()).flags = term.flags;
+      for (const auto binding : {term.net, term.special_net})
+        if (binding)
+          connectivity.reconnect(pin, binding);
+    }
+    if (access.group_index || !access.preferences.entries.empty()) {
+      DesignPinAccessUpdate update;
+      update.instances.push_back(std::move(access));
+      design.pinAccessStorage().replacePinAccess(std::move(update));
+    }
+    auto& constraints = design.constraintStorage();
+    for (auto it = blockages.rbegin(); it != blockages.rend(); ++it) {
+      if (constraints.contains(it->id))
+        continue;
+      prepareRecreation(registry, it->id.entity());
+      if (constraints.createBlockage(std::move(it->value)) != it->id)
+        throw std::logic_error("buffer rollback changed blockage identity");
+    }
+    for (const auto& blockage : blockages)
+      restoreSlot<DesignBlockage>(registry, blockage.id.entity(), blockage.slot);
+  }
+};
+
+}  // namespace
+
 std::size_t PlaceSession::removeBufferActions(std::span<const std::string> instance_names)
 {
   if (instance_names.empty())
@@ -490,8 +721,10 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
   auto& context = _db->context();
   const auto write = context.writeGuard();
   const PhysicalDesignService physical(context);
-  const auto& netlist = _db->design().netlistStorage();
-  const auto& routing = _db->design().routingStorage();
+  auto& design = _db->design();
+  const auto& netlist = design.netlistStorage();
+  const auto& routing = design.routingStorage();
+  SavedGroups saved_groups;
   using Direction = LibraryMasterTermDirection;
   using Use = LibraryMasterTermUse;
   struct Plan
@@ -520,6 +753,8 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
 
     Plan plan{.instance = id};
     for (const auto pin : netlist.instanceTerms(id)) {
+      if (!netlist.contains(pin) || netlist.instanceTerm(pin).instance != id)
+        throw std::logic_error("invalid buffer terminal on " + name);
       const auto& term = netlist.instanceTerm(pin);
       const auto& master = physical.masterTerm(term.master_term);
       // destroy() detaches every terminal, including supplies.
@@ -547,6 +782,9 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
     }
     if (!plan.input || !plan.output || plan.upstream == plan.downstream)
       throw std::invalid_argument("buffer requires distinct input and output nets on " + name);
+    saved_groups.preflight(design.constraintStorage(), id, name);
+    if (netlist.specialNetWildcard(plan.downstream))
+      throw std::logic_error("unexpected wildcard on buffer output net on " + name);
     if (netlist.net(plan.downstream).flags & DesignNetFlag::kUnmodeledRouting)
       throw std::invalid_argument("cannot delete buffer net with unmodeled DEF routing on " + name);
     if (!routing.wireIds(plan.downstream).empty() || routing.netGeometry(plan.downstream))
@@ -601,58 +839,85 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
   PinOrders next_order;
   std::vector<DesignEntity> retired;
   retired.reserve(touched_nets.size());
-  bool mutated = false;
-  try {
+  // Save each original inventory once, including shared supplies and nets
+  // between parent and child buffers. Intermediate inventories are transient.
+  std::vector<SavedConnections> connections;
+  connections.reserve(touched_nets.size());
+  for (const auto net : touched_nets)
+    connections.emplace_back(netlist, net);
+  std::vector<BufferRemovalUndo> undo;
+  undo.reserve(order.size());
+  std::exception_ptr failure;
+  {
     const auto deferred = context.deferNotifications();
     InstanceService instances(context);
     ConnectivityService connectivity(context);
-    for (const auto i : order) {
-      const auto& plan = plans[i];
-      const auto upstream = plan.upstream;
-      const auto downstream = plan.downstream;
-      // Child removals have already moved their sinks here. Copy both
-      // reverse lists before reconnect invalidates the borrowed spans.
-      const auto pins = netlist.instanceTerms(downstream);
-      const auto ports = netlist.blockTerms(downstream);
-      std::vector<DesignInstanceTermId> sinks(pins.begin(), pins.end());
-      std::erase(sinks, plan.output);
-      const std::vector<DesignBlockTermId> outputs(ports.begin(), ports.end());
-      if (_options.rebuild_timing_carrier || _options.publish_pin_order) {
-        auto& ranks = stagePinOrder(next_order, upstream);
-        ranks.rank.erase(plan.input.packed());
+    try {
+      for (const auto i : order) {
+        const auto& plan = plans[i];
+        const auto upstream = plan.upstream;
+        const auto downstream = plan.downstream;
+        // Child removals have already moved their sinks here. Copy both
+        // reverse lists before reconnect invalidates the borrowed spans.
+        const auto pins = netlist.instanceTerms(downstream);
+        const auto ports = netlist.blockTerms(downstream);
+        std::vector<DesignInstanceTermId> sinks(pins.begin(), pins.end());
+        std::erase(sinks, plan.output);
+        const std::vector<DesignBlockTermId> outputs(ports.begin(), ports.end());
+        if (_options.rebuild_timing_carrier || _options.publish_pin_order) {
+          auto& ranks = stagePinOrder(next_order, upstream);
+          ranks.rank.erase(plan.input.packed());
+          for (const auto pin : sinks)
+            ranks.rank.emplace(pin.packed(), ranks.next++);
+          next_order.erase(downstream.entity());
+        }
+        // Include the current step even when destroy() only partly completes.
+        undo.emplace_back(design, plan.instance, downstream);
         for (const auto pin : sinks)
-          ranks.rank.emplace(pin.packed(), ranks.next++);
-        next_order.erase(downstream.entity());
+          connectivity.reconnect(pin, upstream);
+        for (const auto port : outputs)
+          connectivity.reconnect(port, upstream);
+        if (!instances.destroy(plan.instance) || !connectivity.deleteNet(downstream))
+          throw std::logic_error("prepared buffer or net disappeared");
+        retired.push_back(downstream.entity());
       }
-      // A service can throw after changing storage, including inside destroy().
-      mutated = true;
-      for (const auto pin : sinks)
-        connectivity.reconnect(pin, upstream);
-      for (const auto port : outputs)
-        connectivity.reconnect(port, upstream);
-      static_cast<void>(instances.destroy(plan.instance));
-      static_cast<void>(connectivity.deleteNet(downstream));
-      retired.push_back(downstream.entity());
-    }
 
-    // Only restore a permutation, never reconnect a stale or moved endpoint.
-    for (const auto net : touched_nets) {
-      const auto previous = _split_orders.find(net.entity());
-      if (previous == _split_orders.end() || !netlist.contains(net))
-        continue;
-      const auto& split = previous->second;
-      if (split.pins.size() != netlist.instanceTerms(net).size() || split.ports.size() != netlist.blockTerms(net).size()
-          || !std::ranges::all_of(split.pins, [&](auto pin) { return netlist.contains(pin) && netlist.instanceTerm(pin).net == net; })
-          || !std::ranges::all_of(split.ports, [&](auto port) { return netlist.contains(port) && netlist.blockTerm(port).net == net; }))
-        continue;
-      connectivity.replaceNetConnections(net, split.pins, split.ports);
-      retired.push_back(net.entity());
+      // Only restore a permutation, never reconnect a stale or moved endpoint.
+      for (const auto net : touched_nets) {
+        const auto previous = _split_orders.find(net.entity());
+        if (previous == _split_orders.end() || !netlist.contains(net))
+          continue;
+        const auto& split = previous->second;
+        if (split.pins.size() != netlist.instanceTerms(net).size() || split.ports.size() != netlist.blockTerms(net).size()
+            || !std::ranges::all_of(split.pins, [&](auto pin) { return netlist.contains(pin) && netlist.instanceTerm(pin).net == net; })
+            || !std::ranges::all_of(split.ports, [&](auto port) { return netlist.contains(port) && netlist.blockTerm(port).net == net; }))
+          continue;
+        connectivity.replaceNetConnections(net, split.pins, split.ports);
+        retired.push_back(net.entity());
+      }
+    } catch (...) {
+      const auto original = std::current_exception();
+      try {
+        for (auto it = undo.rbegin(); it != undo.rend(); ++it)
+          it->restore(design, instances, connectivity);
+        // All IDs are live again. Bulk replacement moves sinks and output
+        // ports back and restores the exact pre-batch order in one pass.
+        if (!undo.empty()) {
+          for (auto& saved : connections)
+            saved.restore(design, connectivity);
+          saved_groups.restore(design);
+        }
+      } catch (...) {
+        failure = original;
+      }
+      if (!failure)
+        throw;
     }
-  } catch (...) {
-    // Deferral has ended. Invalidate readers even if only part of the batch survived.
-    if (mutated)
-      context.notifyAfter(change);
-    throw;
+  }
+  if (failure) {
+    // Only a failed undo can expose a partial batch to readers.
+    context.notifyAfter(change);
+    std::rethrow_exception(failure);
   }
 
   publishPinOrders(next_order, retired);
