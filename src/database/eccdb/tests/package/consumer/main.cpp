@@ -73,6 +73,24 @@ LAYER M1
  PITCH 0.2 ;
  WIDTH 0.1 ;
 END M1
+LAYER V1
+ TYPE CUT ;
+ SPACING 0.05 ;
+END V1
+LAYER M2
+ TYPE ROUTING ;
+ DIRECTION VERTICAL ;
+ PITCH 0.2 ;
+ WIDTH 0.12 ;
+END M2
+VIA V12 DEFAULT
+ LAYER M1 ;
+ RECT -0.04 -0.04 0.04 0.04 ;
+ LAYER V1 ;
+ RECT -0.02 -0.02 0.02 0.02 ;
+ LAYER M2 ;
+ RECT -0.05 -0.05 0.05 0.05 ;
+END V12
 SITE coreSite
  CLASS CORE ;
  SIZE 0.2 BY 0.4 ;
@@ -121,12 +139,54 @@ END DESIGN
 
 constexpr Rect bounds{0, 0, 2000, 2000};
 
+void testTechnologyAndLibrary(Database& db, MasterId master)
+{
+  const auto tech = db.tech();
+  check(tech.layerCount() == 3 && tech.viaMasterCount() == 1, "technology counts differ from LEF");
+  const auto cut = tech.layerAt(1);
+  check(cut.name == "V1" && cut.kind == ECCDB_LAYER_CUT && cut.order == 1, "unexpected cut layer");
+  const auto via = tech.viaMasterAt(0);
+  check(via.id.valid() && via.name == "V12" && !via.generated && via.bounds.ll_x == -50 && via.bounds.ll_y == -50
+            && via.bounds.ur_x == 50 && via.bounds.ur_y == 50,
+        "unexpected fixed via geometry");
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(tech.layerAt(tech.layerCount())); });
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(tech.viaMasterAt(tech.viaMasterCount())); });
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(tech.layerByName("missing")); });
+
+  const auto library = db.library();
+  check(library.cellMasterCount() == 1 && library.cellMasterAt(0).id == master, "master lookup disagrees with enumeration");
+  check(library.siteCount() == 1, "unexpected site count");
+  const auto site = library.siteAt(0);
+  check(site.name == "coreSite" && site.width == 200 && site.height == 400, "unexpected site geometry");
+  const auto input = library.masterTermAt(master, 0);
+  check(input.name == "A" && input.portCount == 1, "unexpected input terminal");
+  const auto output = library.masterTermAt(master, 1);
+  check(output.name == "Y" && output.portCount == 1 && input.direction != output.direction, "unexpected output terminal");
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(library.cellMasterAt(library.cellMasterCount())); });
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(library.siteAt(library.siteCount())); });
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(library.masterTermAt(master, library.masterTermCount(master))); });
+}
+
 void testGeometry(Database& db, InstanceId instance)
 {
+  const auto design = db.design();
+  const auto die = design.dieBounds();
+  check(die.ll_x == 0 && die.ll_y == 0 && die.ur_x == 2000 && die.ur_y == 2000, "unexpected die bounds");
+  check(design.rowCount() == 1, "missing placement row");
+  const auto row = design.rowAt(0);
+  check(row.name == "ROW0" && row.siteName == "coreSite" && row.orient == ECCDB_ORIENT_N && row.origin.x == 0 && row.origin.y == 0
+            && row.bounds.ur_x == 2000 && row.bounds.ur_y == 400,
+        "unexpected placement row");
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(design.rowAt(design.rowCount())); });
+  check(design.instanceCount() == 1 && design.netCount() == 1 && design.blockTermCount() == 0 && design.wireCount() == 1,
+        "DEF object counts differ from the input");
   const auto geometry = db.geometry();
   const auto instances = geometry.queryInstancesInRect(bounds, 4);
   check(instances.ids.size() == 1 && instances.ids.front() == instance && !instances.truncated, "unexpected instance query");
-
+  const auto limited = geometry.queryInstancesInRect(bounds, 0);
+  check(limited.ids.empty() && limited.truncated, "zero-capacity query lost truncation status");
+  const auto disjoint = geometry.queryInstancesInRect({1000, 1000, 1200, 1200}, 1);
+  check(disjoint.ids.empty() && !disjoint.truncated, "empty window reported a hit");
 }
 
 DeltaEvents testEditing(Database& db, MasterId master, InstanceId original)
@@ -151,11 +211,20 @@ DeltaEvents testEditing(Database& db, MasterId master, InstanceId original)
   {
     auto tx = db.beginTransaction();
     instance = design.createInstance("u1", master);
+    check(instance != original && design.instanceCount() == 2, "instance insertion did not grow the design");
+    expectError(ECCDB_ERR_CONFLICT, [&] { design.createInstance("u1", master); });
     const auto net = design.createNet("local");
     check(net.valid() && design.findNet("local") == net, "created net is missing");
+    expectError(ECCDB_ERR_CONFLICT, [&] { design.createNet("local"); });
+    expectError(ECCDB_ERR_NOT_FOUND, [&] { design.connectPin(instance, "missing", net); });
     design.connectPin(instance, "A", net);
     design.disconnectPin(instance, "A");
     design.destroyNet(net);
+    expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(design.findNet("local")); });
+    const auto supply = design.createNet("supply", true);
+    check(design.netCount() == 2 && design.findNet("supply") == supply, "special net is missing");
+    design.destroyNet(supply);
+    check(design.netCount() == 1, "net deletion left a stale entry");
     design.placeInstance(instance, {600, 700}, ECCDB_ORIENT_E, ECCDB_PLACED);
     auto moved = std::move(tx);
     moved.commit();
@@ -182,12 +251,15 @@ DeltaEvents testEditing(Database& db, MasterId master, InstanceId original)
             && events.front().after.y == 670 && design.getInstance(instance).origin.x == 620,
         "unexpected committed delta");
   design.destroyInstance(instance);
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(design.getInstance(instance)); });
+  check(design.instanceCount() == 1, "instance deletion left a stale entry");
   return moved;
 }
 
 PlacementBatch testPlacement(Database& db, Database& other, InstanceId id)
 {
   auto placement = db.exportPlacementBatch();
+  check(placement.revision() == db.revision(), "placement revision is stale");
   const std::span<const std::int32_t> snapshotX = placement.x();
   check(placement.size() == 1 && placement.instanceId(0) == id && placement.instanceIds().front() == id.raw() && snapshotX.front() == 200
             && placement.y().front() == 200 && placement.width().front() == 200 && placement.height().front() == 400
@@ -199,14 +271,23 @@ PlacementBatch testPlacement(Database& db, Database& other, InstanceId id)
   expectError(ECCDB_ERR_NOT_FOUND, [&] { other.applyPlacementBatch(moved); });
   const std::array<std::int32_t, 1> x{390}, y{500};
   expectError(ECCDB_ERR_INVALID_ARGUMENT, [&] { db.applyPlacementBatch(moved.instanceIds(), {}, y); });
+  expectError(ECCDB_ERR_INVALID_ARGUMENT, [&] { db.applyPlacementBatch(moved.instanceIds(), x, {}); });
+  const std::array<Orientation, 2> oversized{ECCDB_ORIENT_N, ECCDB_ORIENT_E};
+  expectError(ECCDB_ERR_INVALID_ARGUMENT, [&] { db.applyPlacementBatch(moved.instanceIds(), x, y, oversized); });
+  check(db.revision() == moved.revision(), "invalid columns changed the database revision");
   db.applyPlacementBatch(moved.instanceIds(), x, y);
   check(db.design().getInstance(id).origin.x == 390 && snapshotX.front() == 200, "placement apply changed the snapshot");
 
   auto instances = db.exportInstanceViewBatch();
+  check(instances.placement().revision() == db.revision() && instances.placement().revision() > moved.revision(),
+        "placement and instance view revisions disagree");
   const auto names = instances.names();
   check(instances.size() == 1 && instances.placement().instanceId(0) == id && instances.masterIds().size() == 1
             && instances.nameOffsets().back() == 2 && std::string_view(names.data(), names.size()) == "u0",
         "unexpected instance view");
+  instances.release();
+  check(instances.size() == 0 && instances.names().empty() && instances.nameOffsets().empty() && instances.placement().x().empty(),
+        "released instance view retained its columns");
   return moved;
 }
 
@@ -272,7 +353,9 @@ void lifecycle()
 
   auto other = Database::createEmpty();
   check(other.designInfo().instanceCount == 0, "empty database has instances");
-  const auto logical = Database::openLefVerilog(lefs, verilog, "consumer");
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(other.design().dieBounds()); });
+  expectError(ECCDB_ERR_NOT_FOUND, [&] { static_cast<void>(other.design().coreBounds()); });
+  auto logical = Database::openLefVerilog(lefs, verilog, "consumer");
   check(logical.designInfo().instanceCount == 1, "Verilog instance missing");
 
   PlacementBatch placement;
@@ -286,7 +369,9 @@ void lifecycle()
     const auto master = db.library().cellMasterByName("INV");
     check(master.name == "INV" && master.width == 200 && db.library().masterTermCount(master.id) == 2, "unexpected cell master");
     const auto instance = db.design().findInstance("u0");
+    check(instance != logical.design().findInstance("u0"), "instance identity leaked across databases");
     expectError(ECCDB_ERR_INVALID_DB_HANDLE, [&] { static_cast<void>(other.design().getInstance(instance)); });
+    testTechnologyAndLibrary(db, master.id);
     testGeometry(db, instance);
     events = testEditing(db, master.id, instance);
     placement = testPlacement(db, other, instance);
