@@ -4,6 +4,7 @@
 #include "tech/routing_layer/storage/RoutingLayerStorage.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -15,11 +16,11 @@ namespace {
 template <typename Value>
 void requireStrictlyIncreasing(const std::vector<Value>& values, const char* message)
 {
-  if (values.empty()) {
+  if (values.empty() || !std::isfinite(values.front())) {
     throw std::invalid_argument(message);
   }
   for (size_t index = 1; index < values.size(); ++index) {
-    if (values[index - 1] >= values[index]) {
+    if (!std::isfinite(values[index]) || values[index - 1] >= values[index]) {
       throw std::invalid_argument(message);
     }
   }
@@ -74,8 +75,7 @@ InterpolationBracket interpolationBracket(std::span<const Axis> axis, Value valu
     return {};
   }
 
-  const auto coordinate = static_cast<double>(value);
-  if (coordinate < static_cast<double>(axis.front()) || coordinate > static_cast<double>(axis.back())) {
+  if (!(value >= axis.front() && value <= axis.back())) {
     throw std::out_of_range(range_message);
   }
 
@@ -89,7 +89,7 @@ InterpolationBracket interpolationBracket(std::span<const Axis> axis, Value valu
   const auto low = high - 1;
   const auto low_value = static_cast<double>(axis[low]);
   const auto high_value = static_cast<double>(axis[high]);
-  return {.low = low, .high = high, .fraction = (coordinate - low_value) / (high_value - low_value)};
+  return {.low = low, .high = high, .fraction = (static_cast<double>(value) - low_value) / (high_value - low_value)};
 }
 
 double interpolate(double low, double high, double fraction)

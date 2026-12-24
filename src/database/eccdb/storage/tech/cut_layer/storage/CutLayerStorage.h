@@ -168,6 +168,32 @@ class TechCutLayerStorage
   [[nodiscard]] TechCutLayerId ownerOf(TechEntity rule) const;
 
   template <typename Rule>
+  [[nodiscard]] EnttId<TechEntity, Rule> addSingletonRule(TechCutLayerId owner, Rule rule)
+  {
+    using RuleId = EnttId<TechEntity, Rule>;
+    using Reference = TechRuleRef<RuleId>;
+    const auto entity = createOwnedRule(owner);
+    const RuleId id{entity};
+    try {
+      _registry.emplace<Rule>(entity, std::move(rule));
+      if (auto* ref = _registry.try_get<Reference>(owner.entity())) {
+        ref->rule = id;
+      } else {
+        _registry.emplace<Reference>(owner.entity(), Reference{.rule = id});
+      }
+    } catch (...) {
+      if (const auto* ref = _registry.try_get<Reference>(owner.entity()); ref && ref->rule == id) {
+        _registry.remove<Reference>(owner.entity());
+      }
+      if (_registry.valid(entity)) {
+        _registry.destroy(entity);
+      }
+      throw;
+    }
+    return id;
+  }
+
+  template <typename Rule>
   [[nodiscard]] EnttId<TechEntity, Rule> addRepeatedRule(TechCutLayerId owner, Rule rule)
   {
     const auto entity = createOwnedRule(owner);
