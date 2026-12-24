@@ -148,7 +148,8 @@ void ClockGatingChecker::infer()
       for (auto enable_index : incoming->second) {
         auto& enable_arc = graph.arcs()[enable_index];
         const auto& enable = enable_arc.get_source_pin(_database.strings());
-        if (enable_arc.get_type() != ArcType::kCell || query.isDisableArc(enable_arc) || has_clock(enable))
+        // An enable cut only to order a loop still gates the clock.
+        if (enable_arc.get_type() != ArcType::kCell || enable_arc.get_is_disable_arc() || has_clock(enable))
           continue;
         const auto& enable_port = network.pins().at(enable).get_pin_name(_database.strings());
         if (constants.contains(enable_port) || !function.is_sensitive_to(enable_port, values))
