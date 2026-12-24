@@ -69,7 +69,7 @@ std::vector<char> GraphOrderBuilder::findClockTree()
                                                       arc.get_sink_pin(_database.strings())));
     };
     const auto enqueue = [&](int32_t idx) {
-      if (!reached[idx]) {
+      if (!reached[idx] && _database.sdc().clockAllowsPin(clock_name, clock.get_source_list(), vertices[idx].get_pin_name())) {
         reached[idx] = 1;
         forward.push_back(idx);
       }
