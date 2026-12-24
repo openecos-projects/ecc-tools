@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "BufferMaster.h"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbInstance.h"
@@ -215,6 +216,10 @@ void PyPlaceDB::init_timing(const TimingData& snapshot, idm::DataManager* db)
 
   std::unordered_map<std::string, int32_t> cell_ids;
   auto* physical_masters = db == nullptr || db->get_idb_layout() == nullptr ? nullptr : db->get_idb_layout()->get_cell_master_list();
+  BufferMasterResolver buffer_resolver(db == nullptr ? nullptr : db->get_liberty_generation());
+  std::vector<bool> cell_is_qualified_buffer;
+  cell_is_qualified_buffer.reserve(snapshot.lib_cells.size());
+  buffer_master_pins = pybind11::list();
   for (const LibertyCellData& cell : snapshot.lib_cells) {
     const int32_t id = static_cast<int32_t>(cell_ids.size());
     cell_ids.emplace(cell.name, id);
@@ -224,6 +229,19 @@ void PyPlaceDB::init_timing(const TimingData& snapshot, idm::DataManager* db)
     flat_libcell_width.append(master == nullptr ? 0.0 : static_cast<double>(master->get_width()));
     flat_libcell_height.append(master == nullptr ? 0.0 : static_cast<double>(master->get_height()));
     flat_libcell_leakage.append(cell.leakage);
+    if (master != nullptr && buffer_resolver.has_liberty()) {
+      const auto resolved = buffer_resolver.resolve(master);
+      if (const auto* ok = std::get_if<ResolvedBufferMaster>(&resolved); ok != nullptr) {
+        buffer_master_pins.append(pybind11::make_tuple(ok->pins.input, ok->pins.output));
+        cell_is_qualified_buffer.push_back(true);
+      } else {
+        buffer_master_pins.append(pybind11::none());
+        cell_is_qualified_buffer.push_back(false);
+      }
+    } else {
+      buffer_master_pins.append(pybind11::none());
+      cell_is_qualified_buffer.push_back(false);
+    }
   }
   main_id_2_cell_id_start.append(0);
   for (std::size_t index = 1; index < snapshot.lib_cells.size(); ++index) {
@@ -244,7 +262,8 @@ void PyPlaceDB::init_timing(const TimingData& snapshot, idm::DataManager* db)
     bool buffer_family = true;
     for (std::size_t cell_id = begin; cell_id < end; ++cell_id) {
       const auto& cell = snapshot.lib_cells[cell_id];
-      buffer_family = buffer_family && cell.is_buffer;
+      const bool cell_qualified = buffer_resolver.has_liberty() ? cell_is_qualified_buffer[cell_id] : cell.is_buffer;
+      buffer_family = buffer_family && cell_qualified;
       auto* master = physical_masters == nullptr ? nullptr : physical_masters->find_cell_master(cell.name);
       if (master == nullptr || master->get_width() <= 0 || master->get_height() <= 0
           || (row_height != 0 && master->get_height() != row_height)) {
