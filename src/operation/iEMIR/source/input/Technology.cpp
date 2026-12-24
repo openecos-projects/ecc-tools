@@ -146,14 +146,6 @@ ViaRule parseViaBlock(const std::vector<std::string>& tokens, std::size_t open_b
   via.name = rule_name;
   close_idx = walkBraceBlock(tokens, open_brace_idx, "VIA block for " + rule_name + " in " + file_path.string(),
                              [&](const std::string& key, const std::string& raw_val) {
-                               if (key == "LOWERLAYER") {
-                                 via.lower_layer = raw_val;
-                                 return true;
-                               }
-                               if (key == "UPPERLAYER") {
-                                 via.upper_layer = raw_val;
-                                 return true;
-                               }
                                double value = 0.0;
                                if (!parseFiniteDouble(raw_val, value)) {
                                  return false;

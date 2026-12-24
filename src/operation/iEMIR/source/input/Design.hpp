@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <utility>
+#include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace iemir {
@@ -46,11 +48,20 @@ enum class Orient : uint8_t
   kFW,      // MX90
 };
 
+enum class IOMasterRole : uint8_t
+{
+  kPad = 0,
+  kSpacer,
+  kCorner,
+};
+
 struct LocalPinRect
 {
   std::string pin_name;
   std::string layer_name;
   int32_t layer_id = -1;
+  NetType pin_type = NetType::kPower;
+  int32_t port_index = 0;
   Rect box;
 };
 
@@ -59,18 +70,11 @@ struct PlacedIOInstance
   uint64_t instance_id = 0;
   std::string instance_name;
   std::string master_name;
+  IOMasterRole role = IOMasterRole::kPad;
   Point origin;
   Orient orient = Orient::kN;
   int32_t master_width = 0;
   int32_t master_height = 0;
-  int32_t master_origin_x = 0;
-  int32_t master_origin_y = 0;
-};
-
-struct CutLayerPair
-{
-  std::string lower_layer;
-  std::string upper_layer;
 };
 
 struct PointD
@@ -120,49 +124,6 @@ inline PointD transformLocalPointD(PointD local, const PlacedIOInstance& inst)
       break;
   }
   return PointD{static_cast<double>(inst.origin.x) + tx, static_cast<double>(inst.origin.y) + ty};
-}
-
-inline PointD inverseTransformPointD(PointD chip, const PlacedIOInstance& inst)
-{
-  const double dx = chip.x - static_cast<double>(inst.origin.x);
-  const double dy = chip.y - static_cast<double>(inst.origin.y);
-  const double w = static_cast<double>(inst.master_width);
-  const double h = static_cast<double>(inst.master_height);
-  switch (inst.orient) {
-    case Orient::kN:
-      return PointD{dx, dy};
-    case Orient::kW:
-      return PointD{dy, h - dx};
-    case Orient::kS:
-      return PointD{w - dx, h - dy};
-    case Orient::kE:
-      return PointD{w - dy, dx};
-    case Orient::kFN:
-      return PointD{w - dx, dy};
-    case Orient::kFS:
-      return PointD{dx, h - dy};
-    case Orient::kFW:
-      return PointD{dy, dx};
-    case Orient::kFE:
-      return PointD{w - dy, h - dx};
-  }
-  return PointD{dx, dy};
-}
-
-inline Rect inverseTransformRect(const Rect& chip_rect, const PlacedIOInstance& inst)
-{
-  const PointD p0 = inverseTransformPointD(PointD{static_cast<double>(chip_rect.low_x),
-                                                  static_cast<double>(chip_rect.low_y)},
-                                           inst);
-  const PointD p1 = inverseTransformPointD(PointD{static_cast<double>(chip_rect.high_x),
-                                                  static_cast<double>(chip_rect.high_y)},
-                                           inst);
-  return Rect{
-      static_cast<int32_t>(std::floor(std::min(p0.x, p1.x))),
-      static_cast<int32_t>(std::floor(std::min(p0.y, p1.y))),
-      static_cast<int32_t>(std::ceil(std::max(p0.x, p1.x))),
-      static_cast<int32_t>(std::ceil(std::max(p0.y, p1.y))),
-  };
 }
 
 inline std::pair<int, int> transformLocalNormal(int nx, int ny, Orient orient)
@@ -230,10 +191,13 @@ inline Point transformLocalPoint(Point local, const PlacedIOInstance& inst)
       ty = w - x;
       break;
   }
-  return Point{
-      static_cast<int32_t>(static_cast<int64_t>(inst.origin.x) + tx),
-      static_cast<int32_t>(static_cast<int64_t>(inst.origin.y) + ty),
-  };
+  const int64_t ox = static_cast<int64_t>(inst.origin.x) + tx;
+  const int64_t oy = static_cast<int64_t>(inst.origin.y) + ty;
+  if (ox < std::numeric_limits<int32_t>::min() || ox > std::numeric_limits<int32_t>::max()
+      || oy < std::numeric_limits<int32_t>::min() || oy > std::numeric_limits<int32_t>::max()) {
+    throw std::overflow_error("Transformed IO coordinate overflows int32_t DBU range");
+  }
+  return Point{static_cast<int32_t>(ox), static_cast<int32_t>(oy)};
 }
 
 inline Rect transformLocalRect(const Rect& local, const PlacedIOInstance& inst)
@@ -320,20 +284,9 @@ struct Design
   std::unordered_map<uint64_t, std::string> instance_id_to_name;
   std::unordered_map<uint64_t, std::string> instance_id_to_master;
   std::map<int32_t, std::string> layer_names;
-  std::map<std::string, CutLayerPair> cut_layer_stack;
   std::vector<PlacedIOInstance> io_instances;
   std::map<std::string, std::vector<LocalPinRect>> io_master_pins;
   std::vector<PhysicalNet> nets;
-
-  int32_t findLayerId(const std::string& layer_name) const
-  {
-    for (const auto& [id, name] : layer_names) {
-      if (name == layer_name) {
-        return id;
-      }
-    }
-    return -1;
-  }
 
   std::string formatInstance(uint64_t instance_id) const
   {

@@ -63,22 +63,25 @@ void rememberLayer(Design& design, int32_t id, const std::string& name)
   }
 }
 
-void recordMasterLocalPGPins(Design& design, idb::IdbCellMaster* master)
+bool recordMasterLocalPGPins(Design& design, idb::IdbCellMaster* master)
 {
   if (master == nullptr || master->get_name().empty()) {
-    return;
+    return false;
   }
   auto [it, inserted] = design.io_master_pins.try_emplace(master->get_name());
   if (!inserted) {
-    return;
+    return !it->second.empty();
   }
   auto& pin_rects = it->second;
   for (idb::IdbTerm* term : master->get_term_list()) {
     if (term == nullptr || (!term->is_power() && !term->is_ground())) {
       continue;
     }
+    const NetType pin_type = term->is_power() ? NetType::kPower : NetType::kGround;
+    int32_t port_index = 0;
     for (idb::IdbPort* port : term->get_port_list()) {
       if (port == nullptr) {
+        ++port_index;
         continue;
       }
       for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
@@ -95,12 +98,16 @@ void recordMasterLocalPGPins(Design& design, idb::IdbCellMaster* master)
               term->get_name(),
               layer->get_name(),
               layer->get_id(),
+              pin_type,
+              port_index,
               Rect{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()},
           });
         }
       }
+      ++port_index;
     }
   }
+  return !pin_rects.empty();
 }
 
 bool mapConnectType(idb::IdbConnectType connect_type, NetType& out_type)
@@ -307,37 +314,9 @@ Design extractDesignFromIdb()
   }
 
   if (auto* layers = idb_layout->get_layers()) {
-    std::vector<idb::IdbLayer*> ordered;
     for (auto* layer : layers->get_layers()) {
-      if (layer != nullptr) {
-        ordered.push_back(layer);
-        if (layer->is_routing()) {
-          rememberLayer(design, layer->get_id(), layer->get_name());
-        }
-      }
-    }
-    std::stable_sort(ordered.begin(), ordered.end(),
-                     [](idb::IdbLayer* a, idb::IdbLayer* b) { return a->get_order() < b->get_order(); });
-    for (std::size_t i = 0; i < ordered.size(); ++i) {
-      if (!ordered[i]->is_cut() || ordered[i]->get_name().empty()) {
-        continue;
-      }
-      std::string lower;
-      for (std::size_t j = i; j > 0; --j) {
-        if (ordered[j - 1]->is_routing() && !ordered[j - 1]->get_name().empty()) {
-          lower = ordered[j - 1]->get_name();
-          break;
-        }
-      }
-      std::string upper;
-      for (std::size_t j = i + 1; j < ordered.size(); ++j) {
-        if (ordered[j]->is_routing() && !ordered[j]->get_name().empty()) {
-          upper = ordered[j]->get_name();
-          break;
-        }
-      }
-      if (!lower.empty() && !upper.empty()) {
-        design.cut_layer_stack[ordered[i]->get_name()] = CutLayerPair{std::move(lower), std::move(upper)};
+      if (layer != nullptr && layer->is_routing()) {
+        rememberLayer(design, layer->get_id(), layer->get_name());
       }
     }
   }
@@ -366,44 +345,53 @@ Design extractDesignFromIdb()
         || master->get_height() == 0) {
       continue;
     }
-    const bool is_primary = master->is_pad() || master->is_pad_filler() || master->is_ring();
-    const bool is_corner = !is_primary && isCornerEndcap(master->get_type());
-    if (!is_primary && !is_corner) {
+    const bool is_spacer = master->is_pad_filler();
+    const bool is_pad = !is_spacer && master->is_pad();
+    const bool is_corner = !is_spacer && !is_pad && (master->is_ring() || isCornerEndcap(master->get_type()));
+    if (!is_spacer && !is_pad && !is_corner) {
       continue;
     }
     PlacedIOInstance placed;
     placed.instance_id = instance->get_id();
     placed.instance_name = instance->get_name();
     placed.master_name = master->get_name();
+    placed.role = is_spacer ? IOMasterRole::kSpacer : (is_corner ? IOMasterRole::kCorner : IOMasterRole::kPad);
     placed.origin = {instance->get_coordinate()->get_x(), instance->get_coordinate()->get_y()};
     placed.orient = mapOrient(instance->get_orient());
+    if (master->get_width() > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
+        || master->get_height() > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::overflow_error("IO master dimensions overflow int32_t DBU range: " + master->get_name());
+    }
     placed.master_width = static_cast<int32_t>(master->get_width());
     placed.master_height = static_cast<int32_t>(master->get_height());
-    placed.master_origin_x = static_cast<int32_t>(master->get_origin_x());
-    placed.master_origin_y = static_cast<int32_t>(master->get_origin_y());
     const Rect bbox = placedInstanceBBox(placed);
     CandidateIO cand{std::move(placed), bbox, master};
-    if (is_primary) {
+    if (is_spacer || is_pad) {
       primary_io.push_back(std::move(cand));
     } else {
       corner_candidates.push_back(std::move(cand));
     }
   }
 
+  // Filter out electrically empty pad masters (e.g. bond-pad overlays with PINS=[]).
+  std::vector<CandidateIO> active_primary_io;
   for (auto& cand : primary_io) {
-    recordMasterLocalPGPins(design, cand.master);
+    if (recordMasterLocalPGPins(design, cand.master)) {
+      active_primary_io.push_back(std::move(cand));
+    }
+  }
+  for (auto& cand : active_primary_io) {
     design.io_instances.push_back(std::move(cand.placed));
   }
   for (auto& corner : corner_candidates) {
     bool abuts_io = false;
-    for (const auto& pad : primary_io) {
+    for (const auto& pad : active_primary_io) {
       if (rectsAbutWithPositiveEdge(corner.bbox, pad.bbox)) {
         abuts_io = true;
         break;
       }
     }
-    if (abuts_io) {
-      recordMasterLocalPGPins(design, corner.master);
+    if (abuts_io && recordMasterLocalPGPins(design, corner.master)) {
       design.io_instances.push_back(std::move(corner.placed));
     }
   }
