@@ -267,6 +267,15 @@ static void visiblePointIncrements()
   checkLine(text, "in (in)", 0., 3.);
   checkLine(text, "u/Y", .10, 3.10);
   checkLine(text, "out (out)", .03, 3.13);
+
+  config.input_pins = true;
+  PathReportWriter(db, config).write(DelayType::kMax, StartEndType::kNone);
+  std::ifstream expanded_report(directory / "timing_max.rpt");
+  const std::string expanded{std::istreambuf_iterator<char>(expanded_report), {}};
+  checkLine(expanded, "in (in)", 0., 3.);
+  checkLine(expanded, "u/A", .02, 3.02);
+  checkLine(expanded, "u/Y", .08, 3.10);
+  checkLine(expanded, "out (out)", .03, 3.13);
   std::filesystem::remove_all(directory);
 }
 

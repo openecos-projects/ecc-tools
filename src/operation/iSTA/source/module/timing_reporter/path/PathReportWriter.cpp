@@ -147,7 +147,7 @@ std::size_t PathReportWriter::outputTimingPointList(std::ostream& report_file, T
   // Hidden input pins contribute their net delay to the next visible row.
   double previous_arrival = timing_path.get_launch_time() + timing_path.get_input_delay().value_or(0.0);
   for (TimingPathPoint& point : timing_path.get_point_list()) {
-    if (!_report_path_context.shouldOutputTimingPoint(timing_path, point))
+    if (!_report_path_context.shouldOutputTimingPoint(timing_path, point, _config.input_pins))
       continue;
     const double arrival = point.get_arrival();
     outputTimingLine(report_file, _report_path_context.getPointLabel(point), arrival - previous_arrival, arrival, true,
@@ -177,7 +177,7 @@ std::size_t PathReportWriter::getTimingLineLabelWidth(TimingPath& timing_path, D
   updateTimingLineLabelWidth(label_width, _report_path_context.getClockNetworkDelayLabel(timing_path, true));
 
   for (TimingPathPoint& path_point : timing_path.get_point_list()) {
-    if (_report_path_context.shouldOutputTimingPoint(timing_path, path_point)) {
+    if (_report_path_context.shouldOutputTimingPoint(timing_path, path_point, _config.input_pins)) {
       updateTimingLineLabelWidth(label_width, _report_path_context.getPointLabel(path_point));
     }
   }

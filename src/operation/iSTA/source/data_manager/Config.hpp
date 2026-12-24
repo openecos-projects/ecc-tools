@@ -33,6 +33,7 @@ class Config
   int32_t thread_number = 1;                // optional; also safe for embedded/default sessions
   int32_t path_report_number = 1;           // optional, report_timing -max_paths
   int32_t endpoint_path_report_number = 1;  // optional, report_timing -nworst
+  bool input_pins = false;  // Show intermediate inputs in text timing paths.
   int32_t output_timing_reports = 1;
   int32_t output_timing_features = 1;
   bool output_sdf = true;
