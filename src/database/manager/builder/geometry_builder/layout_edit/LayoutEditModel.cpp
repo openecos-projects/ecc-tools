@@ -2,14 +2,18 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
 
-#include "GeometryBuilder.h"
+#include "GeometryBuildDetail.h"
+#include "GeometrySnapshotV2.h"
 #include "IdbDesign.h"
 #include "IdbViaMaster.h"
+#include "NetWireEditAdapter.h"
 #include "layout_edit/LayoutEditGeometry.h"
 
 namespace ecc::geometry {
@@ -36,11 +40,18 @@ Box box(const IdbRect& rect)
   return {rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y()};
 }
 
-IdMap load_ids(IdbDesign& design, const GeometryStore* live)
+IdMap load_ids(IdbDesign& design, const GeometryStore* live, int geometry_schema_version)
 {
   IdMap ids;
-  GeometryStore snapshot;
-  if (!live) {
+  GeometryStore snapshot(GeometryStoreOptions{.bulk_export = true});
+  if (geometry_schema_version == 2) {
+    // Include all flat exceptions, pin vias, instances and halos in the export allocator.
+    // Only routing paths are editable here; instance IDs must never alias wire IDs.
+    const auto data = build_geometry_snapshot_v2(design, *design.get_layout(), snapshot);
+    for (const auto& via : data.via_instances) {
+      ids.paths[{OwnerType::kVia, via.owner_id, via.path0, via.path1, via.path2}].push_back(via.shape_id);
+    }
+  } else if (!live) {
     GeometryBuilder{}.rebuild_from_design(design, *design.get_layout(), snapshot);
   } else {
     ids.live = live;
@@ -110,14 +121,16 @@ void load_rect(EditShape& shape, Box r)
   shape.original_bbox = r;
 }
 
-template <class Net>
-void load_net(Net& net, OwnerId owner, std::vector<EditShape>& shapes, const IdMap& ids)
+template <class Net, class WireList>
+void load_wires(Net& net, WireList* list, OwnerId owner, std::vector<EditShape>& shapes, const IdMap& ids)
 {
   constexpr bool pdn = std::is_same_v<Net, IdbSpecialNet>;
+  constexpr bool special = std::is_same_v<WireList, IdbSpecialWireList>;
   constexpr auto type = pdn ? OwnerType::kSpecialWireSegment : OwnerType::kNetWireSegment;
-  const OwnerId via_owner = (static_cast<OwnerId>(type) << 56U) | (owner & 0x00ffffffffffffffULL);
-  const auto& wires = net.get_wire_list()->get_wire_list();
+  const OwnerId via_owner = build_detail::make_derived_owner_id(type, owner);
+  const auto& wires = list->get_wire_list();
   for (size_t wi = 0; wi < wires.size(); ++wi) {
+    const size_t path0 = special && !pdn ? wi | kSpecialWirePathBit : wi;
     auto* wire = wires[wi];
     if (!wire)
       continue;
@@ -132,8 +145,9 @@ void load_net(Net& net, OwnerId owner, std::vector<EditShape>& shapes, const IdM
       base.use = net.get_connect_type();
       base.layer = dynamic_cast<IdbLayerRouting*>(seg->get_layer());
       base.width = base.layer ? base.layer->get_width() : 0;
-      if constexpr (pdn) {
+      if constexpr (pdn)
         base.use = std::string_view(special_net_kind(net)) == "ground" ? IdbConnectType::kGround : IdbConnectType::kPower;
+      if constexpr (special) {
         base.special_wire = wire;
         base.special_segment = seg;
         base.kind = seg->get_shape_type();
@@ -146,17 +160,21 @@ void load_net(Net& net, OwnerId owner, std::vector<EditShape>& shapes, const IdM
         base.status = wire->get_wire_statement();
       }
 
+      const auto& pts = seg->get_point_list();
       if (base.layer && seg->is_rect() && seg->get_delta_rect()) {
         EditShape metal = base;
-        if constexpr (pdn) {
+        const size_t edge = special && !pts.empty() ? pts.size() - 1 : 0;
+        if constexpr (special) {
           load_rect(metal, box(*seg->get_delta_rect()));
+          metal.mask = seg->get_mask(edge);
         } else {
           load_rect(metal, box(seg->get_segment_rect()));
+          metal.mask = seg->get_mask();
         }
-        set_ids(metal, ids, {type, owner, wi, si, 0});
+        set_ids(metal, ids, {type, owner, path0, si, edge});
         shapes.push_back(std::move(metal));
-      } else if (base.layer) {
-        const auto& pts = seg->get_point_list();
+      }
+      if (base.layer && (special || !seg->is_rect())) {
         for (size_t i = 1; i < pts.size(); ++i) {
           if (!pts[i - 1] || !pts[i])
             continue;
@@ -165,26 +183,27 @@ void load_net(Net& net, OwnerId owner, std::vector<EditShape>& shapes, const IdM
           metal.b = point(pts[i]);
           metal.ext_a = seg->get_point_ext(pts[i - 1]);
           metal.ext_b = seg->get_point_ext(pts[i]);
-          if constexpr (!pdn) {
+          if constexpr (special) {
+            metal.mask = seg->get_mask(i - 1);
+            if (auto* bounds = seg->get_bounding_box(); pts.size() == 2 && !seg->is_via() && !seg->is_rect() && bounds
+                                                       && bounds->get_width() > 0 && bounds->get_height() > 0)
+              metal.original_bbox = box(*bounds);
+          } else {
+            metal.mask = seg->get_mask();
             metal.virtual_a = seg->is_virtual(pts[i - 1]);
             metal.virtual_b = seg->is_virtual(pts[i]);
+            metal.original_bbox = box(seg->get_wire_rect(i - 1));
           }
-          if (i == 1) {
-            if constexpr (pdn) {
-              if (auto* bounds = seg->get_bounding_box(); !seg->is_via() && bounds && bounds->get_width() > 0 && bounds->get_height() > 0)
-                metal.original_bbox = box(*bounds);
-            } else {
-              metal.original_bbox = box(seg->get_wire_rect());
-            }
-            set_ids(metal, ids, {type, owner, wi, si, 0});
-          }
+          set_ids(metal, ids, {type, owner, path0, si, i - 1});
           shapes.push_back(std::move(metal));
         }
       }
 
-      auto load_via = [&](IdbVia* via, size_t vi) {
+      const auto& vias = seg->get_via_list();
+      for (size_t vi = 0; vi < vias.size(); ++vi) {
+        auto* via = vias[vi];
         if (!via || !via->peek_instance())
-          return;
+          continue;
         EditShape cut = base;
         cut.master = via;
         cut.a = point(via->get_coordinate());
@@ -193,16 +212,9 @@ void load_net(Net& net, OwnerId owner, std::vector<EditShape>& shapes, const IdM
           cut.layer = bottom ? dynamic_cast<IdbLayerRouting*>(bottom->get_layer()) : nullptr;
         }
         if (!cut.layer)
-          return;
-        set_ids(cut, ids, {OwnerType::kVia, via_owner, wi, si, vi});
+          continue;
+        set_ids(cut, ids, {OwnerType::kVia, via_owner, path0, si, vi});
         shapes.push_back(std::move(cut));
-      };
-      if constexpr (pdn) {
-        load_via(seg->get_via(), 0);
-      } else {
-        auto& vias = seg->get_via_list();
-        for (size_t i = 0; i < vias.size(); ++i)
-          load_via(vias[i], i);
       }
     }
   }
@@ -224,13 +236,30 @@ void add_point(Segment* seg, Point p, std::optional<int> ext, bool is_virtual)
   seg->add_point(p[0], p[1]);
 }
 
-// Reuse the existing via object when an original segment is being split. An
-// instance can own its master, so cloning it then deleting it could dangle.
+// Keep the source array alive until all surviving placements have been copied.
+// DEF references share a library master. A private master owned by the anchor
+// must instead outlive deletion of *any* sibling, including in later patches.
+IdbVia* copy_placement(IdbVia& placement, const IdbVia& anchor)
+{
+  std::unique_ptr<IdbVia> copy(placement.clone());
+  if (anchor.owns_instance()) {
+    auto* source = placement.peek_instance();
+    auto* master = source->clone();
+    copy->set_instance(master);
+    copy->set_name(placement.get_name());
+    // IdbViaMaster::clone copies the definition, not its resolved layer shapes.
+    *master->get_bottom_layer_shape() = *source->get_bottom_layer_shape();
+    *master->get_cut_layer_shape() = *source->get_cut_layer_shape();
+    *master->get_top_layer_shape() = *source->get_top_layer_shape();
+  }
+  return copy.release();
+}
+
 IdbVia* take_via(EditShape& shape)
 {
   auto* via = shape.master;
-  if (shape.special_segment) {
-    via = shape.special_segment->release_via();
+  if (auto* seg = shape.special_segment) {
+    via = seg->get_via_list().size() > 1 ? copy_placement(*via, *seg->get_via()) : seg->release_via();
   } else if (shape.regular_segment) {
     std::erase(shape.regular_segment->get_via_list(), via);
   } else {
@@ -264,6 +293,7 @@ void materialize(EditShape& shape, Wire* wire)
     seg->set_layer_name(shape.layer->get_name());
   }
   seg->set_manual_edit(manual);
+  seg->set_mask(shape.mask);
   if (shape.master) {
     seg->set_is_via(true);
     seg->set_via(take_via(shape));
@@ -302,19 +332,27 @@ void retire_segment(Wire* wire, Segment* seg)
 }
 }  // namespace
 
-std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids, const GeometryStore* live_store)
+std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids, const GeometryStore* live_store,
+                                        int geometry_schema_version)
 {
-  auto ids = include_shape_ids ? load_ids(design, live_store) : IdMap{};
+  if (geometry_schema_version != 1 && geometry_schema_version != 2)
+    throw std::invalid_argument("invalid_geometry_schema_version");
+  if (live_store && geometry_schema_version != 1)
+    throw std::invalid_argument("live_store_requires_geometry_v1");
+  auto ids = include_shape_ids ? load_ids(design, live_store, geometry_schema_version) : IdMap{};
   std::vector<EditShape> shapes;
   auto& nets = design.get_net_list()->get_net_list();
   for (size_t i = 0; i < nets.size(); ++i) {
-    if (nets[i])
-      load_net(*nets[i], nets[i]->get_id() ? nets[i]->get_id() : i, shapes, ids);
+    if (auto* net = nets[i]) {
+      const auto owner = net->get_id() ? net->get_id() : i;
+      load_wires(*net, net->get_wire_list(), owner, shapes, ids);
+      load_wires(*net, net->get_special_wire_list(), owner, shapes, ids);
+    }
   }
   auto& special = design.get_special_net_list()->get_net_list();
   for (size_t i = 0; i < special.size(); ++i) {
     if (special[i])
-      load_net(*special[i], i, shapes, ids);
+      load_wires(*special[i], special[i]->get_wire_list(), i, shapes, ids);
   }
   return shapes;
 }
@@ -337,26 +375,28 @@ void commit_edit_shapes(idb::IdbDesign& design, std::vector<EditShape>& shapes)
   // replace originals after all surviving components have been materialized.
   std::set<std::pair<IdbRegularWire*, IdbRegularWireSegment*>> regular_segments;
   std::set<std::pair<IdbSpecialWire*, IdbSpecialWireSegment*>> special_segments;
-  std::set<std::pair<IdbNet*, IdbRegularWire*>> regular_wires;
-  std::set<std::pair<IdbSpecialNet*, IdbSpecialWire*>> special_wires;
+  std::set<std::pair<IdbRegularWireList*, IdbRegularWire*>> regular_wires;
+  std::set<std::pair<IdbSpecialWireList*, IdbSpecialWire*>> special_wires;
   for (auto& shape : shapes) {
     if (!shape.dirty && !shape.removed && !changed.contains(shape.regular_segment) && !changed.contains(shape.special_segment))
       continue;
-    if (shape.pdn) {
-      auto* net = design.createOrFindSpecialNet(shape.net, shape.dirty ? shape.use : IdbConnectType::kNone);
+    const auto use = shape.dirty ? shape.use : IdbConnectType::kNone;
+    if (shape.uses_special_wire()) {
+      auto* list = shape.pdn ? design.createOrFindSpecialNet(shape.net, use)->get_wire_list()
+                             : design.createOrFindNet(shape.net, use)->get_special_wire_list();
       if (!shape.removed)
-        materialize(shape, net->get_wire_list()->add_wire());
+        materialize(shape, list->add_wire());
       if (shape.special_segment) {
         special_segments.emplace(shape.special_wire, shape.special_segment);
-        special_wires.emplace(net, shape.special_wire);
+        special_wires.emplace(list, shape.special_wire);
       }
     } else {
-      auto* net = design.createOrFindNet(shape.net, shape.dirty ? shape.use : IdbConnectType::kNone);
+      auto* list = design.createOrFindNet(shape.net, use)->get_wire_list();
       if (!shape.removed)
-        materialize(shape, net->get_wire_list()->add_wire());
+        materialize(shape, list->add_wire());
       if (shape.regular_segment) {
         regular_segments.emplace(shape.regular_wire, shape.regular_segment);
-        regular_wires.emplace(net, shape.regular_wire);
+        regular_wires.emplace(list, shape.regular_wire);
       }
     }
   }
@@ -365,10 +405,10 @@ void commit_edit_shapes(idb::IdbDesign& design, std::vector<EditShape>& shapes)
   for (auto [wire, seg] : special_segments)
     retire_segment(wire, seg);
   auto retire_empty = [](const auto& wires) {
-    for (auto [net, wire] : wires) {
+    for (auto [list, wire] : wires) {
       if (!wire->get_segment_list().empty())
         continue;
-      std::erase(net->get_wire_list()->get_wire_list(), wire);
+      std::erase(list->get_wire_list(), wire);
       delete wire;
     }
   };

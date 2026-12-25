@@ -7,6 +7,8 @@
 #include <map>
 #include <stdexcept>
 
+#include "GeometrySnapshotV2.h"
+#include "GeometryTransform.h"
 #include "IdbDesign.h"
 #include "IdbLayer.h"
 #include "IdbViaMaster.h"
@@ -34,7 +36,7 @@ EditBox wire_box(const EditShape& shape)
   const int across = 1 - along;
   const bool forward = shape.a[along] <= shape.b[along];
   const int half = shape.width / 2;
-  const int default_extension = shape.pdn ? 0 : half;
+  const int default_extension = shape.uses_special_wire() ? 0 : half;
   const int low_ext = (forward ? shape.ext_a : shape.ext_b).value_or(default_extension);
   const int high_ext = (forward ? shape.ext_b : shape.ext_a).value_or(default_extension);
   EditBox result;
@@ -60,14 +62,16 @@ void visit_rects(const EditShape& shape, Visitor&& visit)
   if (!via) {
     return;
   }
+  const auto orient = v2_orient_from_idb(shape.master->get_orient());
   for (auto* layer_shape : {via->get_bottom_layer_shape(), via->get_cut_layer_shape(), via->get_top_layer_shape()}) {
     if (!layer_shape || !layer_shape->get_layer()) {
       continue;
     }
     for (auto* rect : layer_shape->get_rect_list()) {
       if (rect) {
-        visit(layer_shape->get_layer(), EditBox{offset(rect->get_low_x(), shape.a[0]), offset(rect->get_low_y(), shape.a[1]),
-                                                offset(rect->get_high_x(), shape.a[0]), offset(rect->get_high_y(), shape.a[1])});
+        const auto local = transform_via_rect({rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()}, 0, 0, orient);
+        visit(layer_shape->get_layer(), EditBox{offset(local.lx, shape.a[0]), offset(local.ly, shape.a[1]),
+                                                offset(local.hx, shape.a[0]), offset(local.hy, shape.a[1])});
       }
     }
   }

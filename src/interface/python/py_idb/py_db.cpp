@@ -24,10 +24,12 @@
 
 #include "GeometryEditSession.h"
 #include "GeometrySnapshotExporter.h"
+#include "GeometrySnapshotV2.h"
 #include "GeometrySnapshotWriter.h"
 #include "IdbDesign.h"
 #include "IdbNet.h"
 #include "IdbSpecialNet.h"
+#include "IdbThumbnail.h"
 #include "feature_manager.h"
 #include "layout_edit/LayoutWireEditEngine.h"
 #include "py_clock_tree.h"
@@ -254,10 +256,20 @@ bool exportGeometryDrcDisplay(const std::filesystem::path& output_path)
   return design && ecc::geometry::export_geometry_drc_display(output_path, collectDrcDistribution(*design));
 }
 
+bool saveThumbnail(const std::filesystem::path& output_path, uint32_t width, uint32_t height)
+{
+  auto* design = dmInst->get_idb_design();
+  auto* layout = dmInst->get_idb_layout();
+  return design && layout && ecc::geometry::render_idb_thumbnail_png(*design, *layout, output_path, width, height);
+}
+
 bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_drc,
                           const std::optional<std::filesystem::path>& thumbnail_path, const std::optional<std::string>& clock_tree_stage,
-                          const pybind11::object& clock_tree_graph)
+                          const pybind11::object& clock_tree_graph, int schema_version)
 {
+  if (schema_version != 1 && schema_version != 2) {
+    return false;
+  }
   idb::IdbDesign* design = dmInst->get_idb_design();
   idb::IdbLayout* layout = dmInst->get_idb_layout();
   if (design == nullptr || layout == nullptr) {
@@ -310,9 +322,9 @@ bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_
     }
     clock_tree_options = std::move(options);
   }
-  return ecc::geometry::export_geometry_snapshot(*design, *layout, output_dir, std::move(drc),
-                                                 thumbnail_path.value_or(std::filesystem::path{}), std::move(clock_tree_options),
-                                                 std::move(clock_tree_snapshot))
+  const auto exporter = schema_version == 2 ? ecc::geometry::export_geometry_snapshot_v2 : ecc::geometry::export_geometry_snapshot;
+  return exporter(*design, *layout, output_dir, std::move(drc), thumbnail_path.value_or(std::filesystem::path{}),
+                  std::move(clock_tree_options), std::move(clock_tree_snapshot))
       .ok;
 }
 
@@ -331,7 +343,7 @@ std::string layoutEditInspect()
   return ecc::geometry::layout_edit_inspect(*design);
 }
 
-std::string layoutEditApply(const std::string& patch_json, bool dry_run, bool snap_to_grid)
+std::string layoutEditApply(const std::string& patch_json, bool dry_run, bool snap_to_grid, int geometry_schema_version)
 {
   auto* design = dmInst->get_idb_design();
   if (!design) {
@@ -339,7 +351,7 @@ std::string layoutEditApply(const std::string& patch_json, bool dry_run, bool sn
   }
   auto& session = geometry_edit_session();
   const auto* store = session.initialized_for(*design) ? &session.store() : nullptr;
-  return ecc::geometry::layout_edit_apply(*design, patch_json, dry_run, snap_to_grid, store);
+  return ecc::geometry::layout_edit_apply(*design, patch_json, dry_run, snap_to_grid, store, geometry_schema_version);
 }
 
 bool syncNetGeometry(const std::string& net_name)

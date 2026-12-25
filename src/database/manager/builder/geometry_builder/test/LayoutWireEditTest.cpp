@@ -3,10 +3,17 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 
 #include "GeometryBuilder.h"
+#include "GeometrySnapshotExporter.h"
+#include "GeometrySnapshotReader.h"
+#include "GeometrySnapshotV2.h"
+#include "IdbCellMaster.h"
+#include "IdbInstance.h"
+#include "NetWireEditAdapter.h"
 #include "IdbViaMaster.h"
 #include "def_read.h"
 #include "def_write.h"
@@ -31,7 +38,7 @@ struct LayoutFixture
   IdbDefService service{&layout};
   IdbDesign& design = *service.get_design();
 
-  LayoutFixture()
+  explicit LayoutFixture(const std::string& def_sections = {})
   {
     layout.get_units()->set_microns_dbu(1000);
     layout.set_manufacture_grid(10);
@@ -61,7 +68,8 @@ struct LayoutFixture
     master->set_cut_row_col(1, 1);
     master->set_via_shape();
     std::ofstream(path) << "VERSION 5.8 ;\nDESIGN edit_test ;\nUNITS DISTANCE MICRONS 1000 ;\n"
-                           "DIEAREA ( 0 0 ) ( 20000 20000 ) ;\nEND DESIGN\n";
+                           "DIEAREA ( 0 0 ) ( 20000 20000 ) ;\n"
+                        << def_sections << "END DESIGN\n";
     require(DefRead(&service).createDb(path.c_str()), "initial DEF read failed");
   }
 
@@ -279,6 +287,164 @@ void testLiveShapeIdentity()
   diagnostic(trial(), "target_not_found");
 }
 
+ecc::geometry::SnapshotReadResult snapshot(LayoutFixture& f, int version, ecc::geometry::GeometryStore& store)
+{
+  using namespace ecc::geometry;
+  const auto dir = f.path.string() + ".snapshot";
+  std::filesystem::remove_all(dir);
+  const auto written
+      = version == 2 ? export_geometry_snapshot_v2(f.design, f.layout, dir) : export_geometry_snapshot(f.design, f.layout, dir);
+  require(written.ok, "geometry export failed");
+  auto loaded = GeometrySnapshotReader{}.read({written.manifest_path}, store);
+  std::filesystem::remove_all(dir);
+  require(loaded.ok && loaded.schema_version == static_cast<uint32_t>(version), "geometry read failed");
+  return loaded;
+}
+
+void testVersionedShapeIdentity(int version)
+{
+  using namespace ecc::geometry;
+  IdbCellMaster cell;
+  cell.set_name("unit");
+  cell.set_width(100);
+  cell.set_height(200);
+  LayoutFixture f;
+  auto* instance = f.design.get_instance_list()->add_instance("u0");
+  instance->set_cell_master(&cell);
+  instance->set_status_placed();
+  instance->set_coodinate(7000, 8000);
+  Json via = {{"op", "add_via"}, {"domain", "net"}, {"net", "sig"}, {"at", {3000, 4000}}, {"via_master", "VIA12"}};
+  auto second = via;
+  second["at"] = {5000, 4000};
+  apply(f.design, {wire("net", "sig", 1000), wire("net", "sig", 2000), via, second});
+
+  // Both IDs exist in BOTH snapshots on the SAME net, but refer to different physical objects.
+  GeometryStore v1, v2;
+  snapshot(f, 1, v1);
+  const auto data = snapshot(f, 2, v2);
+  require(data.instances.size() == 1 && data.via_instances.size() == 2, "v2 instance/via tables");
+  const auto wires = v2.query_owner_name("sig");
+  require(wires.size() == 2, "v2 flat wires");
+  const auto wire_id = wires.at(1);
+  const auto via_id = data.via_instances.at(1).shape_id;
+  require(v2.owner_of(wire_id).path0 == 1 && v1.owner_of(wire_id).type == OwnerType::kNetWireSegment && v1.owner_of(wire_id).path0 == 0,
+          "wire ID collision fixture");
+  require(data.via_instances.at(1).path0 == 3 && v1.owner_of(via_id).type == OwnerType::kVia && v1.owner_of(via_id).path0 == 2,
+          "via ID collision fixture");
+  Json move_wire = {{"op", "move_wire"}, {"domain", "net"}, {"target", {{"net", "sig"}, {"shape_id", wire_id}}}, {"dx", 0}, {"dy", 300}};
+  Json move_via = {{"op", "move_via"}, {"domain", "net"}, {"target", {{"net", "sig"}, {"shape_id", via_id}}}, {"dx", 500}, {"dy", 0}};
+  Json patch = {{"schema_version", 1}, {"ops", {move_wire, move_via}}};
+  const auto input = patch.dump();
+  diagnostic(Json::parse(layout_edit_apply(f.design, input, true, true, 3)), "invalid_geometry_schema_version");
+  diagnostic(Json::parse(layout_edit_apply(f.design, input, true, true, &v1, 2)), "live_store_requires_geometry_v1");
+  patch["ops"][0]["target"]["shape_id"] = data.instances.front().shape_id;
+  diagnostic(Json::parse(layout_edit_apply(f.design, patch.dump(), true, true, 2)), "target_not_found");
+  const auto result = Json::parse(version == 1 ? layout_edit_apply(f.design, input) : layout_edit_apply(f.design, input, false, true, 2));
+  require(result.at("ok") == true && result.at("summary").at("wires_moved") == 1 && result.at("summary").at("vias_moved") == 1,
+          result.dump());
+  std::multiset<int> ys, xs;
+  for (auto* wire : f.design.get_net_list()->find_net("sig")->get_wire_list()->get_wire_list()) {
+    for (auto* seg : wire->get_segment_list()) {
+      if (seg->is_wire())
+        ys.insert(seg->get_point_start()->get_y());
+      for (auto* placement : seg->get_via_list())
+        xs.insert(placement->get_coordinate()->get_x());
+    }
+  }
+  require(ys == (version == 1 ? std::multiset<int>{1300, 2000} : std::multiset<int>{1000, 2300}), "moved wrong wire on sig");
+  require(xs == (version == 1 ? std::multiset<int>{3500, 5000} : std::multiset<int>{3000, 5500}), "moved wrong via on sig");
+}
+
+void testSpecialViaArray(int version, unsigned index, bool remove, bool mixed = false)
+{
+  using namespace ecc::geometry;
+  const std::string name = mixed ? "clk" : "VDD";
+  LayoutFixture f("SPECIALNETS 1 ;\n- " + name + (mixed ? " + USE CLOCK" : " + USE POWER")
+                  + "\n  + ROUTED M1 100 ( 500 1000 ) MASK 2 ( 1000 1000 ) MASK 321 VIA12 W DO 3 BY 2 STEP 200 300 ;\nEND SPECIALNETS\n");
+  auto wires = [&](IdbDesign& design) {
+    if (mixed) {
+      auto* net = design.get_net_list()->find_net(name);
+      require(net && net->get_wire_list()->get_wire_list().empty(), "special path must stay on signal net");
+      return net->get_special_wire_list();
+    }
+    auto* supply = design.get_special_net_list()->find_net(name);
+    require(supply && supply->get_connect_type() == IdbConnectType::kPower, "missing VDD");
+    return supply->get_wire_list();
+  };
+  auto* source = wires(f.design)->find_wire(0)->get_segment(0);
+  require(source->get_via_list().size() == 6, "DEF array did not expand to six placements");
+  if (index == 0) {
+    // A locally constructed anchor may own the only copy of the master.
+    auto* anchor = source->get_via();
+    auto* master = anchor->peek_instance()->clone();
+    master->set_via_shape();
+    anchor->set_instance(master);
+    require(source->set_via_array({3, 2, 200, 300}), "private master array");
+  }
+  GeometryStore store;
+  const auto data = snapshot(f, version, store);
+  ShapeId id = 0;
+  if (version == 2) {
+    require(data.via_instances.size() == 6, "v2 must allocate one ID per placement");
+    const auto& placement = data.via_instances.at(index);
+    require(placement.path0 == (mixed ? kSpecialWirePathBit : 0) && placement.path1 == 0 && placement.path2 == index, "array path");
+    id = placement.shape_id;
+  } else {
+    for (const auto& r : store.records()) {
+      const auto& o = store.owners()[r.owner_index];
+      if (o.type == OwnerType::kVia && o.path2 == index && (o.path3 >> 30U) == 1)
+        id = r.id;  // v1: select the cut instead of the bottom enclosure.
+    }
+  }
+  require(id != 0, "missing array shape ID");
+  Json op = {{"op", remove ? "remove_via" : "move_via"}, {"domain", mixed ? "net" : "pdn"}, {"target", {{"shape_id", id}}}};
+  if (!remove)
+    op["at"] = {2400, 2700};
+  const Json patch = {{"schema_version", 1}, {"ops", {op}}};
+  auto run = [&](bool dry) { return Json::parse(layout_edit_apply(f.design, patch.dump(), dry, true, nullptr, version)); };
+  const auto dry = run(true);
+  require(dry.at("ok") == true && source->get_via_array() == IdbViaArray{3, 2, 200, 300}, "dry run changed array: " + dry.dump());
+  const auto result = run(false);
+  require(result.at("ok") == true && result.at("summary").at(remove ? "vias_removed" : "vias_moved") == 1, result.dump());
+
+  using Point = std::pair<int, int>;
+  const Point moved{2400, 2700};
+  std::multiset<Point> expected;
+  for (unsigned i = 0; i < 6; ++i) {
+    if (i != index)
+      expected.emplace(1000 + 200 * (i % 3), 1000 + 300 * (i / 3));
+  }
+  if (!remove)
+    expected.insert(moved);
+  auto verify = [&](IdbDesign& design) {
+    std::multiset<Point> actual;
+    int legs = 0;
+    for (auto* wire : wires(design)->get_wire_list()) {
+      for (auto* seg : wire->get_segment_list()) {
+        if (seg->is_wire()) {
+          ++legs;
+          require(seg->get_mask() == 2 && seg->get_point_start()->get_x() == 500 && seg->get_point_second()->get_x() == 1000,
+                  "array edit changed compound metal");
+        }
+        for (auto* via : seg->get_via_list()) {
+          const Point p{via->get_coordinate()->get_x(), via->get_coordinate()->get_y()};
+          actual.insert(p);
+          require(via->peek_instance() && via->peek_instance()->get_cut_layer_shape()->get_rect_list().size() == 1, "via master lost");
+          require(via->get_name() == "VIA12" && via->get_orient() == IdbOrient::kW_R90 && via->get_mask() == IdbViaMask{3, 2, 1},
+                  "via attributes lost");
+          require(wire->get_wire_state() == (p == moved ? IdbWiringStatement::kFixed : IdbWiringStatement::kRouted), "via status lost");
+        }
+      }
+    }
+    require(legs == 1 && actual == expected, "array edit lost, duplicated or moved a sibling");
+  };
+  verify(f.design);
+  require(DefWrite(&f.service, DefWriteType::kChip).writeDb(f.path.c_str()), "array DEF write failed");
+  IdbDefService restored(&f.layout);
+  require(DefRead(&restored).createDb(f.path.c_str()), "array DEF read failed");
+  verify(*restored.get_design());
+}
+
 void testCompoundPath()
 {
   LayoutFixture f;
@@ -377,6 +543,12 @@ int main()
     testAtomicValidationAndSpacing();
     testCompoundPath();
     testLiveShapeIdentity();
+    testVersionedShapeIdentity(1);
+    testVersionedShapeIdentity(2);
+    testSpecialViaArray(2, 4, false);
+    testSpecialViaArray(2, 2, true);
+    testSpecialViaArray(1, 0, true);
+    testSpecialViaArray(2, 5, false, true);
     generatedViaRoundTrip();
     testPinViaContact();
   } catch (const std::exception& e) {

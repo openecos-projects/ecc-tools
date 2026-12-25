@@ -35,6 +35,7 @@ struct EditShape
   idb::IdbWireShapeType kind = idb::IdbWireShapeType::kNone;
   idb::IdbLayerRouting* layer = nullptr;
   int width = 0;
+  int mask = 0;
   std::array<int, 2> a{}, b{};
   idb::IdbVia* master = nullptr;
   std::vector<uint64_t> ids;
@@ -46,9 +47,12 @@ struct EditShape
   idb::IdbSpecialWireSegment* special_segment = nullptr;
   bool virtual_a = false;
   bool virtual_b = false;
+
+  bool uses_special_wire() const { return pdn || special_wire != nullptr; }
 };
 
-std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids = true, const GeometryStore* live_store = nullptr);
+std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids = true, const GeometryStore* live_store = nullptr,
+                                        int geometry_schema_version = 1);
 void commit_edit_shapes(idb::IdbDesign& design, std::vector<EditShape>& shapes);
 
 }  // namespace ecc::geometry

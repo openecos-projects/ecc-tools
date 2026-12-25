@@ -30,21 +30,22 @@ std::unordered_map<std::string, std::string> read_manifest_values(const std::fil
   return values;
 }
 
-bool read_header(std::ifstream& file, GeometryFileKind expected_kind, uint32_t expected_record_size, GeometryFileHeader& header)
+bool read_header(std::ifstream& file, GeometryFileKind expected_kind, uint32_t expected_record_size, uint32_t schema_version,
+                 GeometryFileHeader& header)
 {
   file.read(reinterpret_cast<char*>(&header), sizeof(header));
   if (!file) {
     return false;
   }
 
-  return header.magic == kGeometryFileMagic && header.schema_version == kGeometrySchemaVersion
+  return header.magic == kGeometryFileMagic && header.schema_version == schema_version
          && header.header_size == sizeof(GeometryFileHeader) && header.file_kind == expected_kind
          && header.record_size == expected_record_size;
 }
 
 template <typename Record>
-bool read_record_file(const std::filesystem::path& path, GeometryFileKind expected_kind, std::vector<Record>& records,
-                      uint64_t& byte_size)
+bool read_record_file(const std::filesystem::path& path, GeometryFileKind expected_kind, uint32_t schema_version,
+                      std::vector<Record>& records, uint64_t& byte_size)
 {
   std::ifstream file(path, std::ios::binary);
   if (!file) {
@@ -52,7 +53,7 @@ bool read_record_file(const std::filesystem::path& path, GeometryFileKind expect
   }
 
   GeometryFileHeader header;
-  if (!read_header(file, expected_kind, sizeof(Record), header)) {
+  if (!read_header(file, expected_kind, sizeof(Record), schema_version, header)) {
     return false;
   }
 
@@ -71,8 +72,8 @@ bool read_record_file(const std::filesystem::path& path, GeometryFileKind expect
   return true;
 }
 
-bool read_payload_file(const std::filesystem::path& path, GeometryFileKind expected_kind, std::vector<std::byte>& payloads,
-                       uint64_t& byte_size)
+bool read_payload_file(const std::filesystem::path& path, GeometryFileKind expected_kind, uint32_t schema_version,
+                       std::vector<std::byte>& payloads, uint64_t& byte_size)
 {
   std::ifstream file(path, std::ios::binary);
   if (!file) {
@@ -80,7 +81,7 @@ bool read_payload_file(const std::filesystem::path& path, GeometryFileKind expec
   }
 
   GeometryFileHeader header;
-  if (!read_header(file, expected_kind, 1, header)) {
+  if (!read_header(file, expected_kind, 1, schema_version, header)) {
     return false;
   }
 
@@ -147,6 +148,34 @@ SnapshotReadResult GeometrySnapshotReader::read(const SnapshotReadOptions& optio
     return result;
   }
 
+  uint32_t schema_version = 0;
+  try {
+    if (manifest_values.contains("schema_version")) {
+      schema_version = static_cast<uint32_t>(std::stoul(manifest_values.at("schema_version")));
+    }
+  } catch (...) {
+    return result;
+  }
+  if (schema_version != kGeometrySchemaVersion && schema_version != kGeometrySchemaVersionV2) {
+    return result;
+  }
+  result.schema_version = schema_version;
+  if (schema_version == kGeometrySchemaVersionV2) {
+    // Unlike legacy v1 snapshots, v2 must explicitly publish the complete base
+    // set, including sidecars consumed by the viewer rather than GeometryStore.
+    if (manifest_values.contains("view"))
+      return result;
+    for (const char* key : {"meta", "shapes", "owners", "payload", "names", "name_index", "sidmap", "delta", "layers", "sites",
+                            "masters", "vias", "grids", "connectivity", "nets", "buses", "groups", "masters_geom", "masters_rects",
+                            "vias_geom", "vias_rects", "instances", "via_instances"}) {
+      const auto file = manifest_values.find(key);
+      std::error_code ec;
+      if (file == manifest_values.end() || file->second.empty()
+          || !std::filesystem::is_regular_file(options.manifest_path.parent_path() / file->second, ec))
+        return result;
+    }
+  }
+
   std::vector<ShapeRecord> records;
   std::vector<OwnerRef> owners;
   std::vector<std::byte> payloads;
@@ -163,19 +192,19 @@ SnapshotReadResult GeometrySnapshotReader::read(const SnapshotReadOptions& optio
 
   const bool read_meta =
       read_record_file(manifest_file_path(options.manifest_path, manifest_values, "meta", "geometry.meta.bin"),
-                       GeometryFileKind::kMeta, meta_records, meta_byte_size);
+                       GeometryFileKind::kMeta, schema_version, meta_records, meta_byte_size);
   const bool read_shapes =
       read_record_file(manifest_file_path(options.manifest_path, manifest_values, "shapes", "geometry.shapes.bin"),
-                       GeometryFileKind::kShapes, records, shapes_byte_size);
+                       GeometryFileKind::kShapes, schema_version, records, shapes_byte_size);
   const bool read_owners =
       read_record_file(manifest_file_path(options.manifest_path, manifest_values, "owners", "geometry.owners.bin"),
-                       GeometryFileKind::kOwners, owners, owners_byte_size);
+                       GeometryFileKind::kOwners, schema_version, owners, owners_byte_size);
   const bool read_payload =
       read_payload_file(manifest_file_path(options.manifest_path, manifest_values, "payload", "geometry.payload.bin"),
-                        GeometryFileKind::kPayload, payloads, result.payload_size);
+                        GeometryFileKind::kPayload, schema_version, payloads, result.payload_size);
   const bool read_sidmap =
       read_record_file(manifest_file_path(options.manifest_path, manifest_values, "sidmap", "geometry.sidmap.bin"),
-                       GeometryFileKind::kSidMap, sidmap_records, sidmap_byte_size);
+                       GeometryFileKind::kSidMap, schema_version, sidmap_records, sidmap_byte_size);
 
   if (!read_meta || !read_shapes || !read_owners || !read_payload || !read_sidmap) {
     return result;
@@ -185,12 +214,37 @@ SnapshotReadResult GeometrySnapshotReader::read(const SnapshotReadOptions& optio
   if (has_name_files) {
     const bool read_names =
         read_payload_file(manifest_file_path(options.manifest_path, manifest_values, "names", "geometry.names.bin"),
-                          GeometryFileKind::kNames, name_payloads, name_payload_size);
+                          GeometryFileKind::kNames, schema_version, name_payloads, name_payload_size);
     const bool read_name_index =
         read_record_file(manifest_file_path(options.manifest_path, manifest_values, "name_index", "geometry.name_index.bin"),
-                         GeometryFileKind::kNameIndex, name_records, name_index_byte_size);
+                         GeometryFileKind::kNameIndex, schema_version, name_records, name_index_byte_size);
 
     if (!read_names || !read_name_index) {
+      return result;
+    }
+  }
+
+  if (schema_version == kGeometrySchemaVersionV2) {
+    const auto read_v2 = [&](const char* key, GeometryFileKind kind, auto& output) {
+      uint64_t bytes = 0;
+      return read_record_file(options.manifest_path.parent_path() / manifest_values.at(key), kind, schema_version, output, bytes);
+    };
+    if (!read_v2("masters_geom", GeometryFileKind::kMasterGeomTable, result.master_geometries)
+        || !read_v2("masters_rects", GeometryFileKind::kMasterGeomRects, result.master_rects)
+        || !read_v2("vias_geom", GeometryFileKind::kViaGeomTable, result.via_geometries)
+        || !read_v2("vias_rects", GeometryFileKind::kViaGeomRects, result.via_rects)
+        || !read_v2("instances", GeometryFileKind::kInstances, result.instances)
+        || !read_v2("via_instances", GeometryFileKind::kViaInstances, result.via_instances)) {
+      return result;
+    }
+    const auto declared_count = [&](const char* key, uint64_t actual) {
+      const auto found = manifest_values.find(key);
+      if (found == manifest_values.end()) return false;
+      try { return std::stoull(found->second) == actual; } catch (...) { return false; }
+    };
+    if (!declared_count("master_geom_count", result.master_geometries.size())
+        || !declared_count("via_geom_count", result.via_geometries.size()) || !declared_count("instance_count", result.instances.size())
+        || !declared_count("via_instance_count", result.via_instances.size())) {
       return result;
     }
   }

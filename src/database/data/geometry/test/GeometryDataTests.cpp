@@ -8,6 +8,7 @@
 #include "GeometryThumbnail.h"
 #include "GeometryTilePyramid.h"
 #include "GeometryTypes.h"
+#include "GeometryTransform.h"
 #include "ShapeId.h"
 #include "ShapeTable.h"
 
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +32,27 @@
 namespace {
 
 using namespace ecc::geometry;
+
+void test_v2_layout_abi_and_orient_transforms()
+{
+  static_assert(sizeof(MasterGeomRecord) == 56);
+  static_assert(sizeof(MasterLocalRectRecord) == 32 && offsetof(MasterLocalRectRecord, path1) == 24);
+  static_assert(sizeof(ViaMasterGeomRecord) == 48);
+  static_assert(sizeof(ViaLocalRectRecord) == 20);
+  static_assert(sizeof(InstanceRecord) == 80 && offsetof(InstanceRecord, halo_shape_id_off) == 44);
+  static_assert(sizeof(ViaInstanceRecord) == 72 && offsetof(ViaInstanceRecord, reserved1) == 68);
+  const Rect32 local{2, 3, 5, 7};
+  const Rect32 expected[] = {{102, 203, 105, 207}, {101, 202, 105, 205}, {105, 201, 108, 205},
+                             {103, 205, 107, 208}, {102, 201, 105, 205}, {105, 203, 108, 207},
+                             {103, 202, 107, 205}, {101, 205, 105, 208}};
+  for (uint8_t orient = 0; orient < 8; ++orient) {
+    const Rect32 actual = transform_instance_rect(local, 100, 200, 10, 8, orient);
+    assert(actual.lx == expected[orient].lx && actual.ly == expected[orient].ly);
+    assert(actual.hx == expected[orient].hx && actual.hy == expected[orient].hy);
+    const Rect32 via = transform_via_rect(local, 100, 200, orient);
+    assert(via.lx <= via.hx && via.ly <= via.hy);
+  }
+}
 
 void test_rect_normalization_and_intersection()
 {
@@ -1138,6 +1161,7 @@ void test_geometry_display_writer_offsets_match_data_positions()
 
 int main()
 {
+  test_v2_layout_abi_and_orient_transforms();
   test_rect_normalization_and_intersection();
   test_shape_id_allocator_is_monotonic();
   test_shape_table_insert_update_and_delete();

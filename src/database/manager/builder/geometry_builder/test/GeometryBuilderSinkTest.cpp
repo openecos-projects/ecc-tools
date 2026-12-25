@@ -1,3 +1,6 @@
+#include <zlib.h>
+
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -5,6 +8,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,15 +25,18 @@
 #include "GeometrySnapshotExporter.h"
 #include "GeometrySnapshotReader.h"
 #include "GeometrySnapshotSchema.h"
+#include "GeometrySnapshotV2.h"
 #include "GeometrySnapshotWorkflow.h"
 #include "GeometrySnapshotWriter.h"
 #include "GeometryStore.h"
 #include "GeometryThumbnail.h"
+#include "GeometryTransform.h"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbInstance.h"
 #include "IdbLayer.h"
 #include "IdbObs.h"
+#include "IdbThumbnail.h"
 #include "IdbViaMaster.h"
 #include "IdbVias.h"
 #include "StoreGeometrySink.h"
@@ -4223,6 +4232,390 @@ void test_bulk_snapshot_matches_interactive_export()
   std::filesystem::remove_all(root);
 }
 
+// Use the on-disk v1 rectangles as the oracle, including duplicate rectangles and line end caps.
+using RectKey = std::array<int32_t, 5>;
+using RectBag = std::multiset<RectKey>;
+
+RectKey rect_key(LayerId layer, Rect32 r)
+{
+  return {layer, r.lx, r.ly, r.hx, r.hy};
+}
+
+std::filesystem::path side_file(const std::filesystem::path& manifest, const char* key)
+{
+  const auto value = manifest_value(manifest, key);
+  assert(!value.empty());
+  return manifest.parent_path() / value;
+}
+
+void expand_grid_file(const std::filesystem::path& manifest, Rect32 die, RectBag& rects)
+{
+  std::map<std::string, LayerId> layers;
+  std::ifstream catalog(side_file(manifest, "layers"));
+  std::string line;
+  std::getline(catalog, line);
+  while (std::getline(catalog, line)) {
+    std::istringstream row(line);
+    std::string field;
+    LayerId layer;
+    row >> layer;
+    for (int i = 0; i < 7; ++i)
+      row >> field;
+    assert(row);
+    layers.emplace(field, layer);
+  }
+  std::ifstream grids(side_file(manifest, "grids"));
+  std::getline(grids, line);
+  const auto before = rects.size();
+  while (std::getline(grids, line)) {
+    std::istringstream row(line);
+    std::string kind, axis, names;
+    int index, start, step, count, width;
+    assert(row >> kind >> index >> axis >> start >> step >> count >> width);
+    assert(axis == "x" || axis == "y");
+    std::vector<LayerId> ids;
+    if (kind == "track") {
+      assert(row >> names);
+      std::istringstream list(names);
+      while (std::getline(list, names, ','))
+        ids.push_back(layers.at(names));
+    } else {
+      assert(kind == "gcell");
+      ids.push_back(0);
+    }
+    const int half = (std::max(1, width) + 1) / 2;
+    for (auto layer : ids) {
+      for (int i = 0; i < count; ++i) {
+        const int p = start + i * step;
+        const auto box = axis == "x" ? Rect32{p - half, die.ly - half, p + half, die.hy + half}
+                                     : Rect32{die.lx - half, p - half, die.hx + half, p + half};
+        rects.insert(rect_key(layer, box));
+      }
+    }
+  }
+  assert(rects.size() - before == 3 * 2 + 2);
+}
+
+void check_v2_clock_owners(const SnapshotReadResult& snapshot, const GeometryStore& store)
+{
+  const auto& manifest = snapshot.manifest_path;
+  assert(manifest_value(manifest, "clock_tree_schema_version") == "1");
+  const auto path = side_file(manifest, "clock_tree_nodes");
+  const auto header = read_header(path);
+  assert(header.schema_version == 2 && header.record_size == sizeof(ClockNodeRecord));
+  assert(header.record_count == snapshot.instances.size() + 1);
+  const auto strings = read_text_file(side_file(manifest, "clock_tree_strings")).substr(sizeof(GeometryFileHeader));
+  std::ifstream nodes(path, std::ios::binary);
+  nodes.seekg(sizeof(GeometryFileHeader));
+  std::set<uint32_t> mapped;
+  for (size_t i = 0; i < header.record_count; ++i) {
+    ClockNodeRecord node;
+    assert(nodes.read(reinterpret_cast<char*>(&node), sizeof(node)));
+    if (!node.instance_size) {
+      assert(node.owner_index == UINT32_MAX && !(node.flags & kClockNodeOwnerValid));
+      continue;
+    }
+    assert((node.flags & kClockNodeOwnerValid) && node.owner_index >= snapshot.owner_count);
+    const auto& instance = snapshot.instances.at(node.owner_index - snapshot.owner_count);
+    assert(local_name_by_id(store, instance.name_id) == strings.substr(node.instance_offset, node.instance_size));
+    mapped.insert(node.owner_index);
+  }
+  assert(mapped.size() == snapshot.instances.size());
+}
+
+void check_v2_required_files(const std::filesystem::path& manifest)
+{
+  const auto text = read_text_file(manifest);
+  assert(text.find("\nview=") == std::string::npos);
+  const auto altered = manifest.parent_path() / "invalid.manifest";
+  GeometryStore store;
+  GeometrySnapshotReader reader;
+  for (const char* key : {"meta", "shapes", "owners", "payload", "names", "name_index", "sidmap", "delta", "layers", "sites",
+                          "masters", "vias", "grids", "connectivity", "nets", "buses", "groups", "masters_geom", "masters_rects",
+                          "vias_geom", "vias_rects", "instances", "via_instances"}) {
+    const auto path = side_file(manifest, key);
+    const auto hidden = path.string() + ".hidden";
+    std::filesystem::rename(path, hidden);
+    assert(!reader.read({manifest}, store).ok);
+    std::filesystem::rename(hidden, path);
+    const auto entry = std::string(key) + "=" + manifest_value(manifest, key) + "\n";
+    auto missing = text;
+    missing.erase(missing.find(entry), entry.size());
+    std::ofstream(altered) << missing;
+    assert(!reader.read({altered}, store).ok);
+  }
+  for (const char* view : {"view=\n", "view=geometry.view.bin\n"}) {
+    std::ofstream(altered) << text << view;
+    assert(!reader.read({altered}, store).ok);
+  }
+  assert(reader.read({manifest}, store).ok);
+}
+
+void check_idb_thumbnail(idb::IdbDesign& design, idb::IdbLayout& layout, const std::filesystem::path& path)
+{
+  constexpr uint32_t width = 320, height = 192;
+  assert(render_idb_thumbnail_png(design, layout, path, width, height));
+  const auto png = read_text_file(path);
+  assert(png.starts_with("\x89PNG\r\n\x1a\n"));
+  auto be32 = [&](size_t pos) {
+    uint32_t value = 0;
+    for (int i = 0; i < 4; ++i)
+      value = (value << 8) | static_cast<uint8_t>(png.at(pos + i));
+    return value;
+  };
+  std::string compressed;
+  size_t pos = 8;
+  while (pos < png.size()) {
+    const size_t n = be32(pos);
+    assert(pos + n + 12 <= png.size());
+    const auto type = png.substr(pos + 4, 4);
+    assert(crc32(0, reinterpret_cast<const Bytef*>(png.data() + pos + 4), n + 4) == be32(pos + 8 + n));
+    if (pos == 8) {
+      assert(type == "IHDR" && n == 13 && be32(pos + 8) == width && be32(pos + 12) == height);
+      assert(png[pos + 16] == 8 && png[pos + 17] == 2);  // RGB8
+    }
+    if (type == "IDAT")
+      compressed.append(png, pos + 8, n);
+    pos += n + 12;
+    if (pos == png.size())
+      assert(type == "IEND" && n == 0);
+  }
+  std::vector<Bytef> pixels(height * (1 + 3 * width));
+  uLongf size = pixels.size();
+  assert(uncompress(pixels.data(), &size, reinterpret_cast<const Bytef*>(compressed.data()), compressed.size()) == Z_OK);
+  assert(size == pixels.size());
+  for (size_t y = 0; y < height; ++y)
+    assert(pixels[y * (1 + 3 * width)] <= 4);
+}
+
+void test_instanced_snapshot_round_trip()
+{
+  const auto root = std::filesystem::temp_directory_path() / "geometry_instanced_round_trip";
+  std::filesystem::remove_all(root);
+  idb::IdbLayout layout;
+  layout.initDie(10, 20, 5100, 3100);
+  auto* bottom = layout.get_layers()->set_layer("M1", "ROUTING");
+  auto* cut = layout.get_layers()->set_layer("V1", "CUT");
+  auto* top = layout.get_layers()->set_layer("M2", "ROUTING");
+  auto* track = layout.get_track_grid_list()->add_track_grid();
+  track->get_track()->set_direction(idb::IdbTrackDirection::kDirectionX);
+  track->get_track()->set_start(103);
+  track->get_track()->set_pitch(231);
+  track->get_track()->set_width(5);
+  track->set_track_number(3);
+  track->add_layer_list(bottom);
+  track->add_layer_list(top);
+  auto* gcell = layout.get_gcell_grid_list()->add_gcell_grid();
+  gcell->set_direction(idb::IdbTrackDirection::kDirectionY);
+  gcell->set_start(84);
+  gcell->set_space(321);
+  gcell->set_num(2);
+
+  using O = idb::IdbOrient;
+  constexpr std::array orientations{O::kN_R0, O::kW_R90, O::kS_R180, O::kE_R270, O::kFS_MX, O::kFN_MY, O::kFW_MX90, O::kFE_MY90};
+  idb::IdbViaMaster via_master;
+  via_master.set_name("V12");
+  via_master.set_type_fixed();
+  via_master.get_bottom_layer_shape()->set_layer(bottom);
+  via_master.get_bottom_layer_shape()->add_rect(-12, -4, 9, 7);
+  via_master.get_cut_layer_shape()->set_layer(cut);
+  via_master.get_cut_layer_shape()->add_rect(-5, -3, -1, 2);
+  via_master.get_cut_layer_shape()->add_rect(1, -3, 5, 2);
+  via_master.get_top_layer_shape()->set_layer(top);
+  via_master.get_top_layer_shape()->add_rect(-8, -6, 11, 5);
+  auto via_at = [&](int x, int y, O orient) {
+    auto* via = new idb::IdbVia();
+    via->set_instance_reference(&via_master);
+    via->set_coordinate(x, y);
+    via->set_orient(orient);
+    via->set_mask({3, 2, 1});
+    return via;
+  };
+
+  idb::IdbCellMaster cell;
+  cell.set_name("DFF");
+  cell.set_type(idb::CellMasterType::kBlock);
+  cell.set_origin_x(13);
+  cell.set_origin_y(17);
+  cell.set_width(173);
+  cell.set_height(91);
+  cell.add_term("CK")->set_direction(idb::IdbConnectDirection::kInput);
+  auto* pin = cell.add_term("VDD");
+  pin->set_type(idb::IdbConnectType::kPower);
+  pin->set_average_position(26, 20);
+  pin->set_bounding_box(4, 7, 123, 67);
+  auto* first = pin->add_port();
+  auto* metal = first->add_layer_shape();
+  metal->set_layer(bottom);
+  metal->add_rect(4, 7, 37, 24);
+  metal->add_rect(45, 12, 57, 21);
+  first->add_via(via_at(26, 20, O::kFN_MY));
+  auto* second = pin->add_port()->add_layer_shape();
+  second->set_layer(bottom);
+  second->add_rect(4, 7, 37, 24);  // Deliberate duplicate: two independent PORTs.
+  second->add_rect(84, 44, 123, 67);
+  auto* obs = cell.add_obs()->add_obs_layer()->get_shape();
+  obs->set_layer(top);
+  obs->add_rect(60, 30, 81, 39);
+  obs->add_rect(90, 47, 106, 56);
+
+  idb::IdbDesign design(&layout);
+  auto* clk = design.get_net_list()->add_net("clk");
+  clk->set_connect_type(idb::IdbConnectType::kClock);
+  auto* input = design.get_io_pin_list()->add_pin_list("clk");
+  input->set_as_io();
+  input->set_location(100, 200);
+  input->set_term()->set_direction(idb::IdbConnectDirection::kInput);
+  input->get_via_list().push_back(via_at(100, 200, O::kNone));
+  clk->add_io_pin(input);
+  auto* route = clk->get_wire_list()->add_wire()->add_segment();
+  route->set_layer(bottom);
+  route->set_is_via(true);
+  // The instance record index must differ from the IDB path for clock owner lookups.
+  design.get_instance_list()->add_instance("unplaced")->set_status_unplaced();
+  for (int i = 0; i < 8; ++i) {
+    auto* instance = design.get_instance_list()->add_instance("u" + std::to_string(i));
+    instance->set_id(100 + i);
+    instance->set_cell_master(&cell);
+    instance->set_status_placed();
+    instance->set_orient(orientations[i], false);
+    auto* halo = instance->set_halo();
+    halo->set_extend_lef(3);
+    halo->set_extend_bottom(5);
+    halo->set_extend_right(7);
+    halo->set_extend_top(11);
+    instance->set_coodinate(400 + 500 * i, 1700);
+    auto* ck = instance->get_pin("CK");
+    ck->set_average_coordinate(420 + 500 * i, 1720);
+    clk->add_instance_pin(ck);
+    if (i == 0) {
+      auto* extra = new idb::IdbLayerShape();
+      extra->set_layer(top);
+      extra->add_rect(410, 1710, 430, 1721);
+      ck->get_port_box_list().push_back(extra);  // Dynamic pin survives as a flat exception.
+    }
+    auto* via = via_at(300 + 220 * i, 300, orientations[i]);
+    if (i == 2)
+      via->set_name("custom_V12");
+    route->set_via(via);
+  }
+  auto* pdn = design.createOrFindSpecialNet("VDD", idb::IdbConnectType::kPower)->get_wire_list()->add_wire()->add_segment();
+  pdn->set_layer(bottom);
+  pdn->set_route_width(40);
+  pdn->add_point(600, 800);
+  pdn->add_point(1000, 800);
+  pdn->set_mask(2);
+  pdn->set_is_via(true);
+  pdn->set_via(via_at(1000, 800, O::kFE_MY90));
+  assert(pdn->set_via_array({3, 2, 200, 300}));
+  pdn->set_bounding_box();
+  design.get_fill_list()->add_fill_via(via_at(0, 0, O::kFW_MX90))->add_coordinate(2400, 650);
+
+  ClockTreeCollectOptions clock;
+  clock.stage = ClockTreeStage::kPostFloorplan;
+  const auto flat = export_geometry_snapshot(design, layout, root / "flat");
+  const auto packed = export_geometry_snapshot_v2(design, layout, root / "packed", std::nullopt, {}, clock);
+  assert(flat.ok && packed.ok);
+  GeometryStore v1, v2;
+  GeometrySnapshotReader reader;
+  const auto old = reader.read({flat.manifest_path}, v1);
+  const auto data = reader.read({packed.manifest_path}, v2);
+  assert(old.ok && old.schema_version == 1 && data.ok && data.schema_version == 2);
+  assert(data.master_geometries.size() == 1 && data.instances.size() == 8);
+  assert(data.shape_count == 7 && data.owner_count == data.shape_count);
+  assert(data.via_geometries.size() == 1 && data.via_instances.size() == 8 + 6 + 1 + 8);
+  assert(!std::filesystem::exists(side_file(packed.manifest_path, "meta").parent_path() / "geometry.view.bin"));
+  const auto& master = data.master_geometries.front();
+  assert(master.origin_x == 13 && master.origin_y == 17 && master.pin_rect_count == 4 && master.rect_count == 6);
+  for (uint32_t i = 0; i < master.rect_count; ++i) {
+    const auto& r = data.master_rects.at(master.rect_first + i);
+    if (i < 4) {
+      assert(r.kind == 0 && local_name_by_id(v2, r.pin_name_id) == "VDD");
+      assert(r.path1 == 1 && r.path2 == i / 2 && r.path3 == i % 2);
+      const auto* source = pin->get_port_list().at(r.path2)->get_layer_shape().at(0)->get_rect_list().at(r.path3);
+      assert(r.local_rect.lx == source->get_low_x() && r.local_rect.ly == source->get_low_y());
+      assert(r.local_rect.hx == source->get_high_x() && r.local_rect.hy == source->get_high_y());
+    } else {
+      assert(r.kind == 1 && !r.pin_name_id && r.path1 == 0 && r.path2 == i - 4 && r.path3 == 0);
+    }
+  }
+
+  RectBag expected, expanded;
+  for (const auto& r : v1.records())
+    expected.insert(rect_key(r.layer_id, r.bbox));
+  ShapeId next = 1;
+  Rect32 die{};
+  const auto counts = v2.count_alive_shapes_by_owner_type();
+  assert(counts.at(OwnerType::kFill) == 4 && counts.at(OwnerType::kInstancePinPortShape) == 1);
+  assert(counts.at(OwnerType::kSpecialWireSegment) == 1 && counts.size() == 4);
+  for (const auto& r : v2.records()) {
+    assert(r.id == next);
+    ++next;
+    const auto& owner = v2.owners()[r.owner_index];
+    if (owner.type == OwnerType::kDie)
+      die = r.bbox;
+    if (owner.type == OwnerType::kSpecialWireSegment)
+      assert(owner.mask == 2);
+    expanded.insert(rect_key(r.layer_id, r.bbox));
+  }
+  size_t array_count = 0, regular_count = 0, pin_count = 0, io_count = 0;
+  for (const auto& via : data.via_instances) {
+    assert(via.shape_id == next);
+    ++next;
+    const auto& geom = data.via_geometries.at(via.via_master_id);
+    assert(geom.rect_count == 4 && via.mask_bottom == 1 && via.mask_cut == 2 && via.mask_top == 3);
+    const auto parent = static_cast<OwnerType>(via.owner_id >> 56U);
+    if (parent == OwnerType::kSpecialWireSegment) {
+      assert(via.path2 == array_count && via.x == 1000 + 200 * int(array_count % 3) && via.y == 800 + 300 * int(array_count / 3));
+      assert(via.orient == 7);
+      ++array_count;
+    } else if (parent == OwnerType::kNetWireSegment) {
+      assert(via.path2 == regular_count && via.orient == regular_count);
+      const auto name = local_name_by_id(v2, via.local_name_id ? via.local_name_id : geom.local_name_id);
+      assert(name.starts_with(regular_count == 2 ? "via:custom_V12 master:V12 " : "via:V12 master:V12 "));
+      ++regular_count;
+    } else if (parent == OwnerType::kInstancePinPortShape) {
+      assert(via.path0 == pin_count + 1 && via.path1 == 1 && via.path2 == 0 && via.orient == 5);
+      ++pin_count;
+    } else {
+      assert(parent == OwnerType::kIoPinPortShape && via.orient == 0);
+      ++io_count;
+    }
+    for (uint32_t i = 0; i < geom.rect_count; ++i) {
+      const auto& r = data.via_rects.at(geom.rect_first + i);
+      assert(r.part == (i == 0 ? 0 : i == 3 ? 2 : 1));
+      expanded.insert(rect_key(r.layer_id, transform_via_rect(r.local_rect, via.x, via.y, via.orient)));
+    }
+  }
+  assert(array_count == 6 && regular_count == 8 && pin_count == 8 && io_count == 1);
+  for (size_t i = 0; i < data.instances.size(); ++i) {
+    const auto& instance = data.instances[i];
+    assert(instance.shape_id == next && instance.path0 == i + 1 && instance.orient == i);
+    expanded.insert(rect_key(0, instance.bbox));
+    assert(instance.has_halo && instance.halo_shape_id_off == 1);
+    next += 2;
+    expanded.insert(rect_key(0, instance.halo_bbox));
+    const auto& geom = data.master_geometries.at(instance.master_id);
+    for (uint32_t j = 0; j < geom.rect_count; ++j) {
+      const auto& r = data.master_rects.at(geom.rect_first + j);
+      const auto world = transform_instance_rect(r.local_rect, instance.x, instance.y, geom.width, geom.height, instance.orient);
+      expanded.insert(rect_key(r.layer_id, world));
+    }
+  }
+  expand_grid_file(packed.manifest_path, die, expanded);
+  assert(expanded == expected);
+  assert(read_header(side_file(packed.manifest_path, "sidmap")).record_count == data.shape_count);
+  std::ifstream meta_file(side_file(packed.manifest_path, "meta"), std::ios::binary);
+  meta_file.seekg(sizeof(GeometryFileHeader));
+  GeometryMetaRecord meta;
+  assert(meta_file.read(reinterpret_cast<char*>(&meta), sizeof(meta)) && meta.next_shape_id == next);
+  meta_file.close();
+  check_v2_clock_owners(data, v2);
+  check_v2_required_files(packed.manifest_path);
+  check_idb_thumbnail(design, layout, root / "idb.png");
+  std::filesystem::remove_all(root);
+}
+
 void test_snapshot_streaming_reuse_checks_all_chunks_and_exact_length()
 {
   const auto dir = std::filesystem::temp_directory_path() / "geometry_streaming_reuse_test";
@@ -4724,6 +5117,7 @@ int main()
   test_geometry_snapshot_writer_switches_epoch_without_overwriting_previous_files();
   test_geometry_snapshot_writer_publishes_hierarchical_drc_in_same_epoch();
   test_bulk_snapshot_matches_interactive_export();
+  test_instanced_snapshot_round_trip();
   test_snapshot_streaming_reuse_checks_all_chunks_and_exact_length();
   test_geometry_snapshot_writer_reuses_unchanged_binary_side_files();
   test_geometry_snapshot_reader_round_trips_core_binary_files();

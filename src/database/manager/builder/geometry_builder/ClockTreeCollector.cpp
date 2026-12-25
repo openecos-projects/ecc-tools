@@ -6,10 +6,12 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "GeometrySnapshotSchema.h"
 #include "GeometryStore.h"
 #include "IdbDesign.h"
 #include "IdbInstance.h"
@@ -155,15 +157,42 @@ std::string pin_display_name(idb::IdbPin* pin)
   return pin->get_instance() == nullptr ? pin->get_pin_name() : pin->get_instance()->get_name() + "/" + pin->get_pin_name();
 }
 
-using InstanceOwnerIndex = std::unordered_map<uint32_t, uint32_t>;
+struct InstanceOwnerIndex
+{
+  std::unordered_map<OwnerId, uint32_t> by_id;
+  std::unordered_map<std::string_view, uint32_t> by_name;
+  bool instanced = false;
+};
 
-InstanceOwnerIndex build_instance_owner_index(const GeometryStore& store)
+InstanceOwnerIndex build_instance_owner_index(const GeometryStore& store, std::optional<std::span<const InstanceRecord>> instances)
 {
   InstanceOwnerIndex index;
   const auto owners = store.owners();
+  if (instances) {
+    index.instanced = true;
+    const auto names = store.name_records();
+    const auto bytes = store.name_payloads();
+    index.by_name.reserve(instances->size());
+    index.by_id.reserve(instances->size());
+    for (size_t i = 0; i < instances->size() && owners.size() + i < UINT32_MAX; ++i) {
+      const auto& record = (*instances)[i];
+      const auto address = static_cast<uint32_t>(owners.size() + i);
+      // A fallback path0 can collide with a real ID; prefer names and never guess on ambiguous IDs.
+      auto [it, inserted] = index.by_id.emplace(record.owner_id, address);
+      if (!inserted)
+        it->second = UINT32_MAX;
+      if (record.name_id && record.name_id <= names.size()) {
+        const auto& name = names[record.name_id - 1];
+        if (name.name_size && name.name_offset <= bytes.size() && name.name_size <= bytes.size() - name.name_offset) {
+          index.by_name.emplace(std::string_view(reinterpret_cast<const char*>(bytes.data() + name.name_offset), name.name_size), address);
+        }
+      }
+    }
+    return index;
+  }
   for (uint32_t owner_index = 0; owner_index < owners.size(); ++owner_index) {
     if (owners[owner_index].type == OwnerType::kInstanceBBox) {
-      index.emplace(static_cast<uint32_t>(owners[owner_index].owner_id), owner_index);
+      index.by_id.emplace(static_cast<uint32_t>(owners[owner_index].owner_id), owner_index);
     }
   }
   return index;
@@ -174,8 +203,16 @@ uint32_t find_instance_owner_index(const InstanceOwnerIndex& owners, idb::IdbIns
   if (instance == nullptr) {
     return UINT32_MAX;
   }
-  const auto found = owners.find(static_cast<uint32_t>(instance->get_id()));
-  return found == owners.end() ? UINT32_MAX : found->second;
+  if (owners.instanced) {
+    const auto named = owners.by_name.find(instance->get_name());
+    if (named != owners.by_name.end())
+      return named->second;
+    if (!instance->get_id())
+      return UINT32_MAX;
+  }
+  const OwnerId id = owners.instanced ? instance->get_id() : static_cast<uint32_t>(instance->get_id());
+  const auto found = owners.by_id.find(id);
+  return found == owners.by_id.end() ? UINT32_MAX : found->second;
 }
 
 bool pin_position(idb::IdbPin* pin, int32_t& x, int32_t& y)
@@ -225,7 +262,8 @@ uint64_t fingerprint_clocks(const ClockTreeSnapshot& snapshot)
 }  // namespace
 
 std::optional<ClockTreeSnapshot> collect_clock_tree_snapshot(idb::IdbDesign& design, idb::IdbLayout& layout, const GeometryStore& store,
-                                                             const ClockTreeCollectOptions& options)
+                                                             const ClockTreeCollectOptions& options,
+                                                             std::optional<std::span<const InstanceRecord>> instances)
 {
   if (design.get_net_list() == nullptr) {
     return std::nullopt;
@@ -244,7 +282,7 @@ std::optional<ClockTreeSnapshot> collect_clock_tree_snapshot(idb::IdbDesign& des
   std::vector<PinEntry> pins;
   std::unordered_map<std::string, uint32_t> node_by_pin;
   std::vector<ClockEdgeRecord> net_edges;
-  const InstanceOwnerIndex instance_owners = build_instance_owner_index(store);
+  const InstanceOwnerIndex instance_owners = build_instance_owner_index(store, instances);
 
   for (idb::IdbNet* net : design.get_net_list()->get_net_list()) {
     if (net == nullptr || !net->is_clock()) {

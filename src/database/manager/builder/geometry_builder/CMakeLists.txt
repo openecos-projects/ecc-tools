@@ -14,8 +14,10 @@ add_library(geometry_builder
     GeometryNameQuery.cpp
     GeometrySnapshotReader.cpp
     GeometrySnapshotExporter.cpp
+    GeometrySnapshotV2.cpp
     GeometrySnapshotWorkflow.cpp
     GeometrySnapshotWriter.cpp
+    IdbThumbnail.cpp
     InstanceEditAdapter.cpp
     NetWireEditAdapter.cpp
     PinPortEditAdapter.cpp
@@ -48,6 +50,7 @@ target_link_libraries(geometry_builder_tests
         geometry_builder
 )
 
+target_compile_options(geometry_builder_tests PRIVATE -UNDEBUG)
 add_test(NAME geometry_builder_tests COMMAND geometry_builder_tests)
 
 if(UNIX)

@@ -76,6 +76,9 @@ class GeometryStore
   bool is_bulk_export() const { return _bulk_export; }
   const GeometryTilePyramidOptions& lod_options() const { return _lod_pyramid.options(); }
   void reserve_for_bulk(size_t approx_shapes);
+  // Instanced side tables share the flat store's ID sequence, but have no ShapeTable entry.
+  ShapeId allocate_instanced_shape_id() { return _shape_ids.allocate(); }
+  ShapeId next_shape_id() const { return _shape_ids.next_id(); }
   void clear_preserving_shape_ids();
   bool replace_snapshot(std::vector<ShapeRecord> records, std::vector<OwnerRef> owners, std::vector<std::byte> payloads);
   bool replace_snapshot(std::vector<ShapeRecord> records, std::vector<OwnerRef> owners, std::vector<std::byte> payloads,

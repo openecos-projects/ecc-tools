@@ -116,6 +116,7 @@ struct Patch
   std::set<std::pair<bool, std::string>> modified;
   std::set<size_t> check_geometry;
   Json& report;
+  bool strict_ids;
 
   EditShape addition(const Json& op, bool pdn)
   {
@@ -171,6 +172,9 @@ struct Patch
         if (eligible(s) && std::find(s.ids.begin(), s.ids.end(), id) != s.ids.end())
           return i;
       }
+      // An instance, halo or pin via ID is not a routing selector. Never
+      // silently replace a v2 ID miss with a different object on the net.
+      require(!strict_ids, "target_not_found");
     }
     require(!net.empty(), "target_not_found");
     auto layer = t.value("layer", std::string{});
@@ -216,9 +220,9 @@ struct Patch
 
   void width(EditShape& s, int w)
   {
-    if (!s.pdn)
+    if (!s.uses_special_wire())
       require(w == s.layer->get_width(), "regular_wire_custom_width_unsupported");
-    require(w > 0 && (!s.pdn || w >= s.layer->get_min_width()), "width_below_minimum");
+    require(w > 0 && (!s.uses_special_wire() || w >= s.layer->get_min_width()), "width_below_minimum");
     s.width = w;
   }
 
@@ -235,7 +239,7 @@ struct Patch
     bool ascending = s.a[axis] < s.b[axis];
     auto& low = ascending ? s.a : s.b;
     auto& high = ascending ? s.b : s.a;
-    int ext = s.pdn ? 0 : w / 2;
+    int ext = s.uses_special_wire() ? 0 : w / 2;
     low[axis] = units.snapped(double(b[axis]) + (ascending ? s.ext_a : s.ext_b).value_or(ext));
     high[axis] = units.snapped(double(b[axis + 2]) - (ascending ? s.ext_b : s.ext_a).value_or(ext));
     require(low[axis] < high[axis], "invalid_bbox");
@@ -343,12 +347,14 @@ Json zero_summary()
 }
 }  // namespace
 
-std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid)
+std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid,
+                              int geometry_schema_version)
 {
-  return layout_edit_apply(design, input, dry_run, snap_to_grid, nullptr);
+  return layout_edit_apply(design, input, dry_run, snap_to_grid, nullptr, geometry_schema_version);
 }
 
-std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid, const GeometryStore* store)
+std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid, const GeometryStore* store,
+                              int geometry_schema_version)
 {
   auto arr = Json::array();
   Json out = {{"ok", false},        {"dry_run", dry_run},        {"applied_count", 0},   {"results", arr},
@@ -372,12 +378,13 @@ std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, 
         = std::any_of(ops.begin(), ops.end(), [](const auto& op) { return op.contains("target") && op["target"].contains("shape_id"); });
     Patch plan{design,
                {u == "um", dbu, std::max(1, design.get_layout()->get_munufacture_grid()), snap_to_grid},
-               load_edit_shapes(design, ids, store),
+               load_edit_shapes(design, ids, store, geometry_schema_version),
                {},
                {},
                {},
                {},
-               out};
+               out,
+               geometry_schema_version == 2};
     for (const auto& op : ops) {
       Json r = {{"index", out["results"].size()}, {"op", ""}, {"domain", ""}, {"status", "rejected"}, {"message", "invalid_operation"},
                 {"created_bboxes", arr}};
