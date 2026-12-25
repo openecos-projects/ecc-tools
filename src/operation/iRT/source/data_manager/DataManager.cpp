@@ -1009,9 +1009,13 @@ void DataManager::makeRoutingLayerList()
         int64_t start = grid.get_start_line();
         int64_t limit = hi;
         if (source.isFinite(x)) {
-          limit = std::min(limit, start + grid.get_step_num() * step);
-          if (start < lo)
-            start += ((lo - start + step - 1) / step) * step;
+          const int64_t half_width = std::max<int64_t>(0, layer.get_min_width() / 2);
+          const int64_t min_center = lo + half_width;
+          const int64_t max_center = hi - half_width;
+          limit = std::min(max_center, start + grid.get_step_num() * step);
+          if (start < min_center) {
+            start += ((min_center - start + step - 1) / step) * step;
+          }
         } else {
           // Keep the die-relative phase and one pitch of clearance at each edge.
           start = lo + step + (start % step + step) % step;
@@ -1448,11 +1452,26 @@ void DataManager::makeLayerViaMasterList()
     }
     direction_list.front() = first_direction;
   }
+  const PlanarRect& die_rect = _database.get_die().get_real_rect();
   for (int32_t layer_idx = 0; layer_idx < static_cast<int32_t>(layer_via_master_list.size()); layer_idx++) {
     std::vector<ViaMaster>& via_master_list = layer_via_master_list[layer_idx];
     std::sort(via_master_list.begin(), via_master_list.end(), [&direction_list](ViaMaster& a, ViaMaster& b) { return CmpViaMaster()(a, b, direction_list); });
     for (int32_t i = 0; i < static_cast<int32_t>(via_master_list.size()); i++) {
-      via_master_list[i].set_via_master_idx(layer_idx, i);
+      ViaMaster& via_master = via_master_list[i];
+      via_master.set_via_master_idx(layer_idx, i);
+      const LayerRect& below = via_master.get_below_enclosure();
+      const LayerRect& above = via_master.get_above_enclosure();
+      int32_t ll_x = std::min(below.get_ll_x(), above.get_ll_x());
+      int32_t ll_y = std::min(below.get_ll_y(), above.get_ll_y());
+      int32_t ur_x = std::max(below.get_ur_x(), above.get_ur_x());
+      int32_t ur_y = std::max(below.get_ur_y(), above.get_ur_y());
+      for (const PlanarRect& cut : via_master.get_cut_shape_list()) {
+        ll_x = std::min(ll_x, cut.get_ll_x());
+        ll_y = std::min(ll_y, cut.get_ll_y());
+        ur_x = std::max(ur_x, cut.get_ur_x());
+        ur_y = std::max(ur_y, cut.get_ur_y());
+      }
+      via_master.set_die_valid_rect(PlanarRect(die_rect.get_ll_x() - ll_x, die_rect.get_ll_y() - ll_y, die_rect.get_ur_x() - ur_x, die_rect.get_ur_y() - ur_y));
     }
   }
 }

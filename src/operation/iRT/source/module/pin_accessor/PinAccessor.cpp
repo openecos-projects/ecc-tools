@@ -1311,20 +1311,21 @@ std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_
   }
   const auto obs_layer_idx_list = getAccessObstacleLayerList(curr_layer_idx, via_master, mode);
   std::vector<PlanarRect> legal_rect_list = *shrunk;
-  for (int32_t layer : obs_layer_idx_list) {
-    if (via_master) {
-      const auto metal = getViaEnclosure(*via_master, layer);
-      const auto& die = RTDM.getDatabase().get_die().get_real_rect();
-      for (auto& r : legal_rect_list) {
-        r.set_ll(std::max(r.get_ll_x(), die.get_ll_x() - metal.get_ll_x()), std::max(r.get_ll_y(), die.get_ll_y() - metal.get_ll_y()));
-        r.set_ur(std::min(r.get_ur_x(), die.get_ur_x() - metal.get_ur_x()), std::min(r.get_ur_y(), die.get_ur_y() - metal.get_ur_y()));
-      }
-      std::erase_if(legal_rect_list, [](auto& rect) { return rect.isIncorrect(); });
-      if (legal_rect_list.empty())
-        return {};
+  if (via_master) {
+    const PlanarRect& die_valid = via_master->get_die_valid_rect();
+    for (auto& r : legal_rect_list) {
+      r.set_ll(std::max(r.get_ll_x(), die_valid.get_ll_x()), std::max(r.get_ll_y(), die_valid.get_ll_y()));
+      r.set_ur(std::min(r.get_ur_x(), die_valid.get_ur_x()), std::min(r.get_ur_y(), die_valid.get_ur_y()));
     }
-    if (tier == PALandingTier::kUncertifiedFallback)
+    std::erase_if(legal_rect_list, [](auto& rect) { return rect.isIncorrect(); });
+    if (legal_rect_list.empty()) {
+      return {};
+    }
+  }
+  for (int32_t layer : obs_layer_idx_list) {
+    if (tier == PALandingTier::kUncertifiedFallback) {
       continue;
+    }
     auto obstacles = getAccessObstacleList(curr_net_idx, curr_layer_idx, layer, pin_shape_list, enclosure_contained_in_pin, *shrunk, via_master, mode, cache);
     clipLandingRegions(legal_rect_list, obstacles);
     if (legal_rect_list.empty())
@@ -3569,8 +3570,13 @@ bool PinAccessor::tryDirectVerticalRoute(PABox& pa_box, PATask* pa_task, PAWorke
         ViaMasterIdx via;
         if (step == 0 && !ap->get_candidate_via_list().empty()) {
           via = getSelectedViaMasterIdx(pa_box, *ap, LayerCoord(planar, below), scratch.via_cost);
-        } else if (below >= 0 && below < static_cast<int32_t>(layer_via_masters.size()) && !layer_via_masters[below].empty()) {
-          via = layer_via_masters[below].front().get_via_master_idx();
+        } else if (below >= 0 && below < static_cast<int32_t>(layer_via_masters.size())) {
+          for (const ViaMaster& master : layer_via_masters[below]) {
+            if (master.fitsInDie(planar)) {
+              via = master.get_via_master_idx();
+              break;
+            }
+          }
         }
         if (!via.isValid()) {
           break;
@@ -3685,7 +3691,16 @@ void PinAccessor::expandSearching(PABox& pa_box, PAWorkerScratch& scratch)
           RTLOG.error(Loc::current(), "No via master is available for layer ", below_layer_idx);
           return;
         }
-        parent_via_master_idx = layer_via_master_list[below_layer_idx].front().get_via_master_idx();
+        const PlanarCoord via_planar = path_head_node->get_planar_coord();
+        for (const ViaMaster& master : layer_via_master_list[below_layer_idx]) {
+          if (master.fitsInDie(via_planar)) {
+            parent_via_master_idx = master.get_via_master_idx();
+            break;
+          }
+        }
+        if (!parent_via_master_idx.isValid()) {
+          continue;
+        }
       } else {
         LayerCoord via_coord = path_head_node->get_layer_idx() < neighbor_node->get_layer_idx() ? *path_head_node : *neighbor_node;
         parent_via_master_idx = getSelectedViaMasterIdx(pa_box, *source_access_point, via_coord, scratch.via_cost);
@@ -4030,6 +4045,9 @@ ViaMasterIdx PinAccessor::getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& ac
     if (via_master.get_below_enclosure().get_layer_idx() != via_coord.get_layer_idx()
         || via_master.get_above_enclosure().get_layer_idx() != via_coord.get_layer_idx() + 1) {
       RTLOG.error(Loc::current(), "The access point via master does not match the AP transition layer!");
+      continue;
+    }
+    if (!via_master.fitsInDie(via_coord.get_planar_coord())) {
       continue;
     }
     if (std::ranges::find(candidate_via_list, via_master_idx) == candidate_via_list.end()) {

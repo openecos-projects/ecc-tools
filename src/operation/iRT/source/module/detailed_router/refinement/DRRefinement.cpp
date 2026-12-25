@@ -3399,11 +3399,13 @@ inline std::vector<int32_t> selectAlternativeViaMasterIndices(const std::vector<
 std::vector<int32_t> DRRefinementImpl::getViaAlternatives(DRModel& model, const ViaMasterEdit& edit, int32_t routing_layer)
 {
   const int32_t below = edit.site.below_layer_idx;
+  const auto& masters = RTDM.getDatabase().get_layer_via_master_list()[below];
   const auto& original = edit.own.front().second;
   const int32_t current = original.get_below_layer_idx() == below ? original.get_via_idx() : -1;
   const auto allowed = getAllowedAPViaIndices(model, edit.site);
-  return selectAlternativeViaMasterIndices(RTDM.getDatabase().get_layer_via_master_list()[below], current, routing_layer, routing_layer >= 0,
-                                           allowed ? &*allowed : nullptr);
+  auto alternatives = selectAlternativeViaMasterIndices(masters, current, routing_layer, routing_layer >= 0, allowed ? &*allowed : nullptr);
+  std::erase_if(alternatives, [&](int32_t idx) { return !masters[idx].fitsInDie(edit.site.coord()); });
+  return alternatives;
 }
 
 void DRRefinementImpl::applyViaMasterOwnOnly(DRBox& box, const ViaMasterEdit& edit, std::optional<int32_t> via_idx)

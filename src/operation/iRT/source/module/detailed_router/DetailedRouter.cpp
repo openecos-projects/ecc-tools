@@ -2812,7 +2812,7 @@ struct DRSearchContext
         congested_lift_gcell_y_size(box.get_gcell_y_size()),
         congested_lift_weight(box.get_congested_lift_weight()),
         has_congested_lift(!box.get_initial_routing() && !has_evac_core && congested_lift_size > 0 && congested_lift_weight > 0.0),
-        via_layer_count(RTDM.getDatabase().get_layer_via_master_list().size())
+        via_masters(RTDM.getDatabase().get_layer_via_master_list())
   {
     if (has_evac_core) {
       const PlanarRect& core = box.get_evacuation_core_rect();
@@ -2926,7 +2926,7 @@ struct DRSearchContext
   const int32_t congested_lift_gcell_y_size;
   const double congested_lift_weight;
   const bool has_congested_lift;
-  const size_t via_layer_count;
+  const std::vector<std::vector<ViaMaster>>& via_masters;
   std::vector<std::vector<uint8_t>> x_in_evac;
   std::vector<std::vector<uint8_t>> y_in_evac;
 };
@@ -2934,6 +2934,16 @@ struct DRSearchContext
 constexpr int16_t kWideParentViaIdx = -2;
 constexpr uint32_t kDRDefaultReverseBudget = 32;
 constexpr double kDRHardObsPenaltyScale = 10.0;
+
+int32_t selectDieLegalViaIdx(const std::vector<ViaMaster>& masters, const PlanarCoord& site)
+{
+  for (size_t i = 0; i < masters.size(); ++i) {
+    if (masters[i].fitsInDie(site)) {
+      return static_cast<int32_t>(i);
+    }
+  }
+  return -1;
+}
 
 double addWirePenalties(double wire_cost, double wire_length, bool is_h, bool is_prefer, int32_t zu, int32_t xu, int32_t yu, int32_t xv, int32_t yv,
                         const DRSearchContext& ctx, const DRBoxGraph& graph)
@@ -2987,9 +2997,14 @@ double viaEdgeCost(uint32_t u, uint32_t v, int32_t zu, int32_t zv, int32_t xu, i
     }
   }
   const int32_t below_layer_idx = std::min(zu, zv);
-  if (below_layer_idx < 0 || static_cast<size_t>(below_layer_idx) >= ctx.via_layer_count) {
+  if (below_layer_idx < 0 || static_cast<size_t>(below_layer_idx) >= ctx.via_masters.size()) {
     RTLOG.error(Loc::current(), "The via edge has an invalid below layer! layer_idx: ", below_layer_idx);
   }
+  const auto& masters = ctx.via_masters[below_layer_idx];
+  if (masters.empty()) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const PlanarCoord site(graph.xCoord(zu, xu), graph.yCoord(zu, yu));
   if (((eu.flags | ev.flags) & kDRFlagHasAPVia) != 0) {
     int32_t via_idx = -1;
     for (uint32_t id : {u, v}) {
@@ -3002,6 +3017,15 @@ double viaEdgeCost(uint32_t u, uint32_t v, int32_t zu, int32_t zv, int32_t xu, i
         return std::numeric_limits<double>::infinity();
       }
       via_idx = required.get_via_idx();
+    }
+    if (via_idx < 0 || static_cast<size_t>(via_idx) >= masters.size() || !masters[via_idx].fitsInDie(site)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    parent_via_idx = via_idx <= std::numeric_limits<int16_t>::max() ? static_cast<int16_t>(via_idx) : kWideParentViaIdx;
+  } else if (!masters.front().fitsInDie(site)) {
+    const int32_t via_idx = selectDieLegalViaIdx(masters, site);
+    if (via_idx < 0) {
+      return std::numeric_limits<double>::infinity();
     }
     parent_via_idx = via_idx <= std::numeric_limits<int16_t>::max() ? static_cast<int16_t>(via_idx) : kWideParentViaIdx;
   }
@@ -3368,7 +3392,15 @@ std::vector<Segment<LayerCoord>> DetailedRouter::getRoutingSegmentListByNode(DRB
         via_master_idx = ViaMasterIdx(std::min(curr_coord.get_layer_idx(), parent_coord.get_layer_idx()), via_idx);
       } else if (via_idx == kWideParentViaIdx) {
         const ViaMasterIdx* required = route_state.findAPViaConstraint(curr_id);
-        via_master_idx = required != nullptr ? *required : *route_state.findAPViaConstraint(parent_id);
+        if (required == nullptr) {
+          required = route_state.findAPViaConstraint(parent_id);
+        }
+        if (required != nullptr) {
+          via_master_idx = *required;
+        } else {
+          const int32_t below = std::min(curr_coord.get_layer_idx(), parent_coord.get_layer_idx());
+          via_master_idx = ViaMasterIdx(below, selectDieLegalViaIdx(RTDM.getDatabase().get_layer_via_master_list()[below], curr_coord.get_planar_coord()));
+        }
       }
       routing_segment_list.emplace_back(curr_coord, parent_coord, via_master_idx);
     } else if (curr_orientation == planar_orientation) {
