@@ -532,6 +532,23 @@ auto matchFrontier(std::span<const MergeEdge> edges, std::span<const SourceLeg> 
   return mates;
 }
 
+namespace bg = boost::geometry;
+namespace bgi = boost::geometry::index;
+
+using FrontierSpatialPoint = bg::model::point<double, 2U, bg::cs::cartesian>;
+using FrontierSpatialValue = std::pair<FrontierSpatialPoint, std::size_t>;
+using FrontierSpatialTree = bgi::rtree<FrontierSpatialValue, bgi::quadratic<16U, 4U>>;
+
+auto frontierPolarityIndex(Polarity polarity) -> std::size_t
+{
+  return polarity == Polarity::kInverted ? 1U : 0U;
+}
+
+auto spatialPoint(const Point<int>& point) -> FrontierSpatialPoint
+{
+  return {static_cast<double>(point.get_x()), static_cast<double>(point.get_y())};
+}
+
 auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timing, const RouteEstimator& routing, const DriverPlacement& placement,
                     std::span<const ClusterNode> nodes, const LoadGroup& ids, std::span<const SourceLeg> legs, const FrontierReach& reach,
                     std::size_t frontier_max_stages, bool early_only, TrunkPullBudget budget) -> std::vector<FrontierMerge>
@@ -611,17 +628,75 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
     }
   }
   std::vector<MergeEdge> edges;
-  for (std::size_t i = 0U; i < ids.size(); ++i) {
-    for (std::size_t j = i + 1U; j < ids.size() && point(j).get_x() - static_cast<double>(point(i).get_x()) <= scan_bound; ++j) {
-      const auto& a = nodes[ids[i]].load;
-      const auto& b = nodes[ids[j]].load;
-      const double pair_bound = (a.kind == LoadKind::kBuiltBuffer || b.kind == LoadKind::kBuiltBuffer) ? trunk_wire_bound : wire_bound;
-      if (a.polarity != b.polarity || ManhattanDbu(point(i), point(j)) > pair_bound
-          || (early_only && std::abs(a.arrival_max_ns - b.arrival_max_ns) >= timing.stageDelay())) {
-        continue;
+  const bool large_frontier = ids.size() > 64U;
+  if (!large_frontier) {
+    for (std::size_t i = 0U; i < ids.size(); ++i) {
+      for (std::size_t j = i + 1U; j < ids.size() && point(j).get_x() - static_cast<double>(point(i).get_x()) <= scan_bound; ++j) {
+        const auto& a = nodes[ids[i]].load;
+        const auto& b = nodes[ids[j]].load;
+        const double pair_bound = (a.kind == LoadKind::kBuiltBuffer || b.kind == LoadKind::kBuiltBuffer) ? trunk_wire_bound : wire_bound;
+        if (a.polarity != b.polarity || ManhattanDbu(point(i), point(j)) > pair_bound
+            || (early_only && std::abs(a.arrival_max_ns - b.arrival_max_ns) >= timing.stageDelay())) {
+          continue;
+        }
+        if (auto merge = price({i, j})) {
+          edges.push_back({i, j, std::move(*merge)});
+        }
       }
-      if (auto merge = price({i, j})) {
-        edges.push_back({i, j, std::move(*merge)});
+    }
+  } else {
+    // On large frontiers where the wire-cap bound spans most of the die,
+    // exhaustive O(N^2) pair pricing and dense Edmonds matching blow up
+    // runtime without improving local trunk pairings. Restrict candidate
+    // edges to spatial K-nearest same-polarity neighbors and price in parallel.
+    std::array<FrontierSpatialTree, 2U> spatial;
+    for (std::size_t i = 0U; i < ids.size(); ++i) {
+      const auto pol = frontierPolarityIndex(nodes[ids[i]].load.polarity);
+      spatial[pol].insert({spatialPoint(point(i)), i});
+    }
+    const std::size_t k_neighbors = std::clamp<std::size_t>(input.max_fanout, 16U, 24U);
+    std::vector<std::pair<std::size_t, std::size_t>> candidate_pairs;
+    candidate_pairs.reserve(ids.size() * k_neighbors);
+    std::vector<FrontierSpatialValue> nearest;
+    nearest.reserve(k_neighbors + 1U);
+    for (std::size_t i = 0U; i < ids.size(); ++i) {
+      const auto& a = nodes[ids[i]].load;
+      const auto& tree = spatial[frontierPolarityIndex(a.polarity)];
+      nearest.clear();
+      tree.query(bgi::nearest(spatialPoint(point(i)), std::min(tree.size(), k_neighbors + 1U)), std::back_inserter(nearest));
+      for (const auto& entry : nearest) {
+        const auto j = entry.second;
+        if (j == i) {
+          continue;
+        }
+        const auto& b = nodes[ids[j]].load;
+        const double pair_bound = (a.kind == LoadKind::kBuiltBuffer || b.kind == LoadKind::kBuiltBuffer) ? trunk_wire_bound : wire_bound;
+        if (ManhattanDbu(point(i), point(j)) > pair_bound || (early_only && std::abs(a.arrival_max_ns - b.arrival_max_ns) >= timing.stageDelay())) {
+          continue;
+        }
+        candidate_pairs.emplace_back(std::min(i, j), std::max(i, j));
+      }
+    }
+    std::ranges::sort(candidate_pairs);
+    candidate_pairs.erase(std::ranges::unique(candidate_pairs).begin(), candidate_pairs.end());
+    std::vector<std::optional<FrontierMerge>> priced_edges(candidate_pairs.size());
+    std::vector<std::exception_ptr> errors(candidate_pairs.size());
+    const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+#pragma omp parallel for schedule(dynamic, 16) num_threads(workers) if (!omp_in_parallel() && workers > 1 && candidate_pairs.size() >= 64U)
+    for (std::ptrdiff_t idx = 0; idx < std::ssize(candidate_pairs); ++idx) {
+      try {
+        const auto [first, second] = candidate_pairs[static_cast<std::size_t>(idx)];
+        priced_edges[static_cast<std::size_t>(idx)] = price({first, second});
+      } catch (...) {
+        errors[static_cast<std::size_t>(idx)] = std::current_exception();
+      }
+    }
+    for (std::size_t idx = 0U; idx < candidate_pairs.size(); ++idx) {
+      if (errors[idx]) {
+        std::rethrow_exception(errors[idx]);
+      }
+      if (priced_edges[idx]) {
+        edges.push_back({candidate_pairs[idx].first, candidate_pairs[idx].second, std::move(*priced_edges[idx])});
       }
     }
   }
@@ -653,6 +728,14 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
     return std::tuple{merge.cost.first, driver.master->driver.liberty.area_um2 / static_cast<double>(merge.cluster.members.size()), merge.cost.second,
                       driver.load.arrival_max_ns, driver.route.wirelength_um};
   };
+  const auto group_anchor = [&](const FrontierMerge& group) -> Point<int> {
+    if (group.cluster.driver) {
+      return group.cluster.driver->output;
+    }
+    return point(group.cluster.members.front());
+  };
+  constexpr std::size_t max_large_group_peers = 16U;
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
   for (std::size_t i = 0U; i < groups.size(); ++i) {
     auto& group = groups[i];
     if (!group.cluster.driver || group.cluster.members.empty()) {
@@ -661,19 +744,69 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
     while (group.cluster.members.size() < input.max_fanout) {
       std::optional<FrontierMerge> best;
       std::size_t joined = 0U;
-      for (std::size_t j = 0U; j < groups.size(); ++j) {
-        const auto& other = groups[j];
-        if (j == i || other.cluster.members.empty() || group.cluster.members.size() + other.cluster.members.size() > input.max_fanout
-            || nodes[ids[group.cluster.members.front()]].load.polarity != nodes[ids[other.cluster.members.front()]].load.polarity
-            || ManhattanDbu(point(group.cluster.members.front()), point(other.cluster.members.front())) > scan_bound) {
-          continue;
+      if (large_frontier) {
+        std::vector<std::pair<double, std::size_t>> peer_candidates;
+        const auto anchor_i = group_anchor(group);
+        LoadGroup probe_members;
+        for (std::size_t j = 0U; j < groups.size(); ++j) {
+          const auto& other = groups[j];
+          if (j == i || other.cluster.members.empty() || group.cluster.members.size() + other.cluster.members.size() > input.max_fanout
+              || nodes[ids[group.cluster.members.front()]].load.polarity != nodes[ids[other.cluster.members.front()]].load.polarity
+              || ManhattanDbu(point(group.cluster.members.front()), point(other.cluster.members.front())) > scan_bound) {
+            continue;
+          }
+          probe_members = group.cluster.members;
+          probe_members.insert(probe_members.end(), other.cluster.members.begin(), other.cluster.members.end());
+          if (!fits_cap_lower_bound(probe_members)) {
+            continue;
+          }
+          peer_candidates.emplace_back(ManhattanDbu(anchor_i, group_anchor(other)), j);
         }
-        auto members = group.cluster.members;
-        members.insert(members.end(), other.cluster.members.begin(), other.cluster.members.end());
-        if (auto merged = price(std::move(members)); merged && merged->cost.first <= std::max({frontier_max_stages, group.cost.first, other.cost.first})
-                                                     && (!best || aggregate_cost(*merged) < aggregate_cost(*best))) {
-          best = std::move(merged);
-          joined = j;
+        if (peer_candidates.size() > max_large_group_peers) {
+          std::nth_element(peer_candidates.begin(), peer_candidates.begin() + static_cast<std::ptrdiff_t>(max_large_group_peers), peer_candidates.end());
+          peer_candidates.resize(max_large_group_peers);
+          std::ranges::sort(peer_candidates, {}, [](const auto& entry) -> std::size_t { return entry.second; });
+        }
+        std::vector<std::optional<FrontierMerge>> priced_peers(peer_candidates.size());
+        std::vector<std::exception_ptr> peer_errors(peer_candidates.size());
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && peer_candidates.size() >= 4U)
+        for (std::ptrdiff_t idx = 0; idx < std::ssize(peer_candidates); ++idx) {
+          try {
+            const auto j = peer_candidates[static_cast<std::size_t>(idx)].second;
+            auto members = group.cluster.members;
+            members.insert(members.end(), groups[j].cluster.members.begin(), groups[j].cluster.members.end());
+            priced_peers[static_cast<std::size_t>(idx)] = price(std::move(members));
+          } catch (...) {
+            peer_errors[static_cast<std::size_t>(idx)] = std::current_exception();
+          }
+        }
+        for (std::size_t idx = 0U; idx < peer_candidates.size(); ++idx) {
+          if (peer_errors[idx]) {
+            std::rethrow_exception(peer_errors[idx]);
+          }
+          const auto j = peer_candidates[idx].second;
+          auto& merged = priced_peers[idx];
+          if (merged && merged->cost.first <= std::max({frontier_max_stages, group.cost.first, groups[j].cost.first})
+              && (!best || aggregate_cost(*merged) < aggregate_cost(*best))) {
+            best = std::move(merged);
+            joined = j;
+          }
+        }
+      } else {
+        for (std::size_t j = 0U; j < groups.size(); ++j) {
+          const auto& other = groups[j];
+          if (j == i || other.cluster.members.empty() || group.cluster.members.size() + other.cluster.members.size() > input.max_fanout
+              || nodes[ids[group.cluster.members.front()]].load.polarity != nodes[ids[other.cluster.members.front()]].load.polarity
+              || ManhattanDbu(point(group.cluster.members.front()), point(other.cluster.members.front())) > scan_bound) {
+            continue;
+          }
+          auto members = group.cluster.members;
+          members.insert(members.end(), other.cluster.members.begin(), other.cluster.members.end());
+          if (auto merged = price(std::move(members)); merged && merged->cost.first <= std::max({frontier_max_stages, group.cost.first, other.cost.first})
+                                                       && (!best || aggregate_cost(*merged) < aggregate_cost(*best))) {
+            best = std::move(merged);
+            joined = j;
+          }
         }
       }
       if (!best) {
@@ -683,10 +816,11 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
       groups[joined] = {};
     }
   }
-  std::erase_if(groups, [](const auto& group) { return !group.cluster.driver || group.cluster.members.empty(); });
+  std::erase_if(groups, [](const auto& group) -> bool { return !group.cluster.driver || group.cluster.members.empty(); });
   LoadGroup dissolve_order(groups.size());
   std::iota(dissolve_order.begin(), dissolve_order.end(), std::size_t{0});
-  std::ranges::stable_sort(dissolve_order, {}, [&](auto index) { return groups[index].cluster.members.size(); });
+  std::ranges::stable_sort(dissolve_order, {}, [&](auto index) -> std::size_t { return groups[index].cluster.members.size(); });
+  constexpr std::size_t max_large_dissolve_peers = 12U;
   for (const auto index : dissolve_order) {
     const auto& donor = groups[index];
     if (donor.cluster.members.empty()) {
@@ -699,19 +833,70 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
     for (const auto member : members) {
       std::optional<FrontierMerge> best;
       std::size_t receiver = 0U;
-      for (std::size_t peer = 0U; peer < groups.size(); ++peer) {
-        const auto& group = replacements[peer] ? *replacements[peer] : groups[peer];
-        if (peer == index || group.cluster.members.empty() || group.cluster.members.size() == input.max_fanout
-            || nodes[ids[member]].load.polarity != nodes[ids[group.cluster.members.front()]].load.polarity
-            || ManhattanDbu(point(member), point(group.cluster.members.front())) > scan_bound) {
-          continue;
+      if (large_frontier) {
+        std::vector<std::pair<double, std::size_t>> peer_candidates;
+        const auto member_pt = point(member);
+        LoadGroup probe_joined;
+        for (std::size_t peer = 0U; peer < groups.size(); ++peer) {
+          const auto& group = replacements[peer] ? *replacements[peer] : groups[peer];
+          if (peer == index || group.cluster.members.empty() || group.cluster.members.size() == input.max_fanout
+              || nodes[ids[member]].load.polarity != nodes[ids[group.cluster.members.front()]].load.polarity
+              || ManhattanDbu(member_pt, point(group.cluster.members.front())) > scan_bound) {
+            continue;
+          }
+          probe_joined = group.cluster.members;
+          probe_joined.push_back(member);
+          if (!fits_cap_lower_bound(probe_joined)) {
+            continue;
+          }
+          peer_candidates.emplace_back(ManhattanDbu(member_pt, group_anchor(group)), peer);
         }
-        auto joined = group.cluster.members;
-        joined.push_back(member);
-        if (auto merged = price(std::move(joined));
-            merged && merged->cost.first <= std::max({frontier_max_stages, donor.cost.first, group.cost.first}) && (!best || merged->cost < best->cost)) {
-          receiver = peer;
-          best = std::move(merged);
+        if (peer_candidates.size() > max_large_dissolve_peers) {
+          std::nth_element(peer_candidates.begin(), peer_candidates.begin() + static_cast<std::ptrdiff_t>(max_large_dissolve_peers), peer_candidates.end());
+          peer_candidates.resize(max_large_dissolve_peers);
+          std::ranges::sort(peer_candidates, {}, [](const auto& entry) -> std::size_t { return entry.second; });
+        }
+        std::vector<std::optional<FrontierMerge>> priced_peers(peer_candidates.size());
+        std::vector<std::exception_ptr> peer_errors(peer_candidates.size());
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && peer_candidates.size() >= 4U)
+        for (std::ptrdiff_t idx = 0; idx < std::ssize(peer_candidates); ++idx) {
+          try {
+            const auto peer = peer_candidates[static_cast<std::size_t>(idx)].second;
+            const auto& group = replacements[peer] ? *replacements[peer] : groups[peer];
+            auto joined = group.cluster.members;
+            joined.push_back(member);
+            priced_peers[static_cast<std::size_t>(idx)] = price(std::move(joined));
+          } catch (...) {
+            peer_errors[static_cast<std::size_t>(idx)] = std::current_exception();
+          }
+        }
+        for (std::size_t idx = 0U; idx < peer_candidates.size(); ++idx) {
+          if (peer_errors[idx]) {
+            std::rethrow_exception(peer_errors[idx]);
+          }
+          const auto peer = peer_candidates[idx].second;
+          const auto& group = replacements[peer] ? *replacements[peer] : groups[peer];
+          auto& merged = priced_peers[idx];
+          if (merged && merged->cost.first <= std::max({frontier_max_stages, donor.cost.first, group.cost.first}) && (!best || merged->cost < best->cost)) {
+            receiver = peer;
+            best = std::move(merged);
+          }
+        }
+      } else {
+        for (std::size_t peer = 0U; peer < groups.size(); ++peer) {
+          const auto& group = replacements[peer] ? *replacements[peer] : groups[peer];
+          if (peer == index || group.cluster.members.empty() || group.cluster.members.size() == input.max_fanout
+              || nodes[ids[member]].load.polarity != nodes[ids[group.cluster.members.front()]].load.polarity
+              || ManhattanDbu(point(member), point(group.cluster.members.front())) > scan_bound) {
+            continue;
+          }
+          auto joined = group.cluster.members;
+          joined.push_back(member);
+          if (auto merged = price(std::move(joined));
+              merged && merged->cost.first <= std::max({frontier_max_stages, donor.cost.first, group.cost.first}) && (!best || merged->cost < best->cost)) {
+            receiver = peer;
+            best = std::move(merged);
+          }
         }
       }
       if (!best) {
@@ -746,28 +931,11 @@ auto unaryAncestors(std::span<const ClusterNode> nodes, std::size_t id) -> std::
   }
 }
 
-namespace bg = boost::geometry;
-namespace bgi = boost::geometry::index;
-
-using FrontierSpatialPoint = bg::model::point<double, 2U, bg::cs::cartesian>;
-using FrontierSpatialValue = std::pair<FrontierSpatialPoint, std::size_t>;
-using FrontierSpatialTree = bgi::rtree<FrontierSpatialValue, bgi::quadratic<16U, 4U>>;
-
 struct FrontierSpatialIndexes
 {
   std::array<FrontierSpatialTree, 2U> all;
   std::array<FrontierSpatialTree, 2U> outside_candidates;
 };
-
-auto frontierPolarityIndex(Polarity polarity) -> std::size_t
-{
-  return polarity == Polarity::kInverted ? 1U : 0U;
-}
-
-auto spatialPoint(const Point<int>& point) -> FrontierSpatialPoint
-{
-  return {static_cast<double>(point.get_x()), static_cast<double>(point.get_y())};
-}
 
 auto buildFrontierSpatialIndexes(const ArrivalFrontier& frontier, std::span<const std::size_t> candidates, std::span<const ClusterNode> nodes)
     -> FrontierSpatialIndexes
@@ -1071,7 +1239,10 @@ auto advanceDirectedFrontier(const ClusterSynthInput& input, const StageTimingMo
         CTSLOG.info(Loc::current(), "UnifiedCluster ascent comparison: root=", input.root_net->get_name(), ", frontier=", frontier.size(),
                     ", regular_stages=", regular_stages, ", regular_roots=", regular_roots, ", directed_stages=", directed_stages,
                     ", directed_roots=", directed_roots, ", local_stages=", local);
-        if (regular_score <= directed_score) {
+        // On large frontiers, do not let directed merging inflate the next
+        // frontier root count at the exact same projected stage count merely
+        // due to a minor stage-pressure tie-break.
+        if (regular_score <= directed_score || (frontier.size() > 64U && regular_stages == directed_stages && directed_roots > regular_roots)) {
           nodes.resize(before);
           return false;
         }

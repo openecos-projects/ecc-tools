@@ -9234,4 +9234,68 @@ TEST(UnifiedCluster, ContractTreeDepthPreservesIrreducibleWideTreeCleanly)
   ASSERT_NO_FATAL_FAILURE(expectLegalMaterializedTree(input, result, closed->metrics));
 }
 
+TEST(UnifiedCluster, ClusterHuddlerMoveCacheMatchesUncachedHuddle)
+{
+  ClusterFixture fixture({0, 400}, 4U, 2400, 10);
+  auto& input = fixture.input;
+  input.max_cap_pf = 0.25;
+  input.source.cap_limit_pf = 0.25;
+  input.route_rc = {.dbu_per_um = 10, .resistance_per_um_ohm = 0.2, .capacitance_per_um_pf = 0.001, .timing_capacitance_per_um_pf = 0.001};
+  for (int group = 0; group < 3; ++group) {
+    const int base_x = 1200 + group * 200;
+    const int base_y = 200 + group * 220;
+    fixture.addLoad({base_x, base_y});
+    fixture.addLoad({base_x + 40, base_y + 40});
+  }
+  const RouteEstimator routing(input.route_rc, {});
+  const auto timing = StageTimingModel::calibrateTopology(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  if (!timing) {
+    return;
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  std::vector<ClusterNode> nodes;
+  for (const auto& load : input.loads) {
+    nodes.emplace_back().load = load;
+  }
+  LoadGroup frontier;
+  for (std::size_t i = 0U; i < input.loads.size(); i += 2U) {
+    const LoadGroup group{i, i + 1U};
+    const std::array loads{nodes[i].load, nodes[i + 1U].load};
+    auto driver = placement.selectMerge(loads, input.source.polarity);
+    ASSERT_TRUE(driver.has_value());
+    frontier.push_back(nodes.size());
+    nodes.push_back({driver->load, group, std::move(driver), 1U});
+  }
+  const icts::clustering::ClusterHuddler huddler(nodes, frontier, *timing, routing, 10.0);
+  icts::clustering::ClusterHuddler::MoveCache move_cache;
+  move_cache.target = input.source.point;
+  move_cache.extend_leaves = false;
+  move_cache.furthest[0].resize(frontier.size());
+  move_cache.furthest[1].resize(frontier.size());
+
+  const std::array subsets{LoadGroup{0U, 1U}, LoadGroup{1U, 2U}, LoadGroup{0U, 1U, 2U}, LoadGroup{0U, 2U}};
+  for (const auto& subset : subsets) {
+    const auto uncached = huddler.huddleCluster(subset, placement, input.source.polarity, false, input.source.point, nullptr);
+    const auto cached = huddler.huddleCluster(subset, placement, input.source.polarity, false, input.source.point, &move_cache);
+    ASSERT_EQ(cached.has_value(), uncached.has_value());
+    if (cached && uncached) {
+      ASSERT_EQ(cached->driver.has_value(), uncached->driver.has_value());
+      if (cached->driver && uncached->driver) {
+        EXPECT_EQ(cached->driver->output, uncached->driver->output);
+        EXPECT_EQ(cached->driver->master, uncached->driver->master);
+        EXPECT_DOUBLE_EQ(cached->driver->load.arrival_max_ns, uncached->driver->load.arrival_max_ns);
+      }
+      ASSERT_EQ(cached->pulled_children.size(), uncached->pulled_children.size());
+      for (std::size_t idx = 0U; idx < cached->pulled_children.size(); ++idx) {
+        EXPECT_EQ(cached->pulled_children[idx].member, uncached->pulled_children[idx].member);
+        EXPECT_EQ(cached->pulled_children[idx].driver.output, uncached->pulled_children[idx].driver.output);
+        EXPECT_EQ(cached->pulled_children[idx].driver.master, uncached->pulled_children[idx].driver.master);
+      }
+    }
+  }
+  EXPECT_TRUE(std::ranges::any_of(move_cache.furthest[0], [](const auto& entry) { return entry.has_value(); })
+              || std::ranges::any_of(move_cache.furthest[1], [](const auto& entry) { return entry.has_value(); }));
+}
+
 }  // namespace
