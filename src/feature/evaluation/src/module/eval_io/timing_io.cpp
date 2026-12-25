@@ -67,8 +67,7 @@ void EvalTiming::printTimingResult()
     nlohmann::json clocks_json = nlohmann::json::array();
     for (const auto& clock_timing : timing_summary.clock_timings) {
       ECCLOG.info(ecc::Loc::current(), "Clock: ", clock_timing.clock_name, " Setup WNS: ", clock_timing.setup_wns,
-                  " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ", clock_timing.hold_tns,
-                  " Suggest freq: ", clock_timing.suggest_freq);
+                  " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ", clock_timing.hold_tns);
 
       nlohmann::json clock_json;
       clock_json["clock_name"] = clock_timing.clock_name;
@@ -76,7 +75,6 @@ void EvalTiming::printTimingResult()
       clock_json["setup_tns"] = clock_timing.setup_tns;
       clock_json["hold_wns"] = clock_timing.hold_wns;
       clock_json["hold_tns"] = clock_timing.hold_tns;
-      clock_json["suggest_freq"] = clock_timing.suggest_freq;
 
       clocks_json.push_back(clock_json);
     }
