@@ -217,50 +217,63 @@ class ExprParser
   }
 
  private:
+  // Liberty precedence: inversion, then XOR, then AND, then OR.
   std::unique_ptr<CppExprNode> parseExpr()
   {
-    auto left = parseDefaultAndExpr();
+    auto left = parseAnd();
     while (true) {
       skipSpaces();
-      LibertyExprOp op;
       if (peek() == '+') {
-        op = LibertyExprOp::kPlus;
+        left = makeBinary(LibertyExprOp::kPlus, std::move(left), &ExprParser::parseAnd);
       } else if (peek() == '|') {
-        op = LibertyExprOp::kOr;
-      } else if (peek() == '*') {
-        op = LibertyExprOp::kMult;
-      } else if (peek() == '&') {
-        op = LibertyExprOp::kAnd;
-      } else if (peek() == '^') {
-        op = LibertyExprOp::kXor;
+        left = makeBinary(LibertyExprOp::kOr, std::move(left), &ExprParser::parseAnd);
       } else {
-        break;
+        return left;
       }
-      consume();
-      auto node = std::make_unique<CppExprNode>(op);
-      node->left = std::move(left);
-      node->right = parseDefaultAndExpr();
-      left = std::move(node);
     }
-    return left;
   }
 
-  std::unique_ptr<CppExprNode> parseDefaultAndExpr()
+  std::unique_ptr<CppExprNode> parseAnd()
+  {
+    auto left = parseXor();
+    while (true) {
+      skipSpaces();
+      if (peek() == '*') {
+        left = makeBinary(LibertyExprOp::kMult, std::move(left), &ExprParser::parseXor);
+      } else if (peek() == '&') {
+        left = makeBinary(LibertyExprOp::kAnd, std::move(left), &ExprParser::parseXor);
+      } else if (startsUnary(peek())) {
+        // Adjacent operands are an implicit AND.
+        auto node = std::make_unique<CppExprNode>(LibertyExprOp::kAnd);
+        node->left = std::move(left);
+        node->right = parseXor();
+        left = std::move(node);
+      } else {
+        return left;
+      }
+    }
+  }
+
+  std::unique_ptr<CppExprNode> parseXor()
   {
     auto left = parseUnary();
     while (true) {
       skipSpaces();
-      const char current = peek();
-      if (startsUnary(current)) {
-        auto node = std::make_unique<CppExprNode>(LibertyExprOp::kAnd);
-        node->left = std::move(left);
-        node->right = parseUnary();
-        left = std::move(node);
-        continue;
+      if (peek() != '^') {
+        return left;
       }
-      break;
+      left = makeBinary(LibertyExprOp::kXor, std::move(left), &ExprParser::parseUnary);
     }
-    return left;
+  }
+
+  std::unique_ptr<CppExprNode> makeBinary(LibertyExprOp op, std::unique_ptr<CppExprNode> left,
+                                          std::unique_ptr<CppExprNode> (ExprParser::*parse_right)())
+  {
+    consume();
+    auto node = std::make_unique<CppExprNode>(op);
+    node->left = std::move(left);
+    node->right = (this->*parse_right)();
+    return node;
   }
 
   std::unique_ptr<CppExprNode> parseUnary()
