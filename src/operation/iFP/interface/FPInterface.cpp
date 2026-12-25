@@ -424,12 +424,55 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
     if (io_placer_json.contains("io_cell")) {
       nlohmann::json& io_cell_json = io_placer_json["io_cell"];
-      checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "auto_resize"}, "io_placer.io_cell");
+      checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "auto_resize", "bond_pad"}, "io_placer.io_cell");
       if (io_cell_json.contains("power")) {
         checkKeys(io_cell_json["power"], {"target_group_spacing"}, "io_placer.io_cell.power");
       }
       if (io_cell_json.contains("auto_resize")) {
         checkKeys(io_cell_json["auto_resize"], {"enable"}, "io_placer.io_cell.auto_resize");
+      }
+      if (io_cell_json.contains("bond_pad")) {
+        const nlohmann::json& bond_pad_json = io_cell_json["bond_pad"];
+        checkKeys(bond_pad_json, {"enable", "spread_for_single_row", "exclude_instances"}, "io_placer.io_cell.bond_pad");
+        if (bond_pad_json.contains("enable")) {
+          if (!bond_pad_json["enable"].is_boolean()) {
+            FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.enable must be a boolean.");
+          }
+          config.io_cell_bond_pad.enable = bond_pad_json["enable"].get<bool>();
+        }
+        if (bond_pad_json.contains("spread_for_single_row")) {
+          if (!bond_pad_json["spread_for_single_row"].is_boolean()) {
+            FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.spread_for_single_row must be a boolean.");
+          }
+          config.io_cell_bond_pad.spread_for_single_row = bond_pad_json["spread_for_single_row"].get<bool>();
+        }
+        if (bond_pad_json.contains("exclude_instances")) {
+          if (!bond_pad_json["exclude_instances"].is_array()) {
+            FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.exclude_instances must be an array.");
+          }
+          auto unescape_def_name = [](const std::string& raw) -> std::string {
+            std::string out;
+            out.reserve(raw.size());
+            for (size_t i = 0; i < raw.size(); ++i) {
+              if (raw[i] == '\\' && i + 1 < raw.size()) {
+                ++i;
+              }
+              out.push_back(raw[i]);
+            }
+            return out;
+          };
+          for (const nlohmann::json& entry : bond_pad_json["exclude_instances"]) {
+            if (!entry.is_string() || entry.get<std::string>().empty()) {
+              FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.exclude_instances entries must be non-empty strings.");
+            }
+            const std::string raw = entry.get<std::string>();
+            config.io_cell_bond_pad.exclude_instances.insert(raw);
+            const std::string unescaped = unescape_def_name(raw);
+            if (!unescaped.empty()) {
+              config.io_cell_bond_pad.exclude_instances.insert(unescaped);
+            }
+          }
+        }
       }
       config.io_cell_mode = GetPlacementModeByName()(io_cell_json.value("mode", "auto"));
       std::string io_cell_file_path = io_cell_json.value("file_path", "");
