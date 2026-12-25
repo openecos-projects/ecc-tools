@@ -164,19 +164,24 @@ struct Patch
     auto eligible = [&](const EditShape& s) {
       return !s.removed && s.pdn == pdn && (!via || *via == (s.master != nullptr)) && (net.empty() || net == s.net);
     };
+    std::optional<size_t> by_id;
     if (t.contains("shape_id")) {
       require(t["shape_id"].is_number_unsigned(), "invalid_shape_id");
       auto id = t["shape_id"].get<uint64_t>();
       for (size_t i = 0; i < shapes.size(); ++i) {
         const auto& s = shapes[i];
-        if (eligible(s) && std::find(s.ids.begin(), s.ids.end(), id) != s.ids.end())
-          return i;
+        if (eligible(s) && std::find(s.ids.begin(), s.ids.end(), id) != s.ids.end()) {
+          if (!t.contains("bbox"))
+            return i;
+          by_id = i;
+          break;
+        }
       }
       // An instance, halo or pin via ID is not a routing selector. Never
       // silently replace a v2 ID miss with a different object on the net.
-      require(!strict_ids, "target_not_found");
+      require(by_id || !strict_ids, "target_not_found");
     }
-    require(!net.empty(), "target_not_found");
+    require(by_id || !net.empty(), "target_not_found");
     auto layer = t.value("layer", std::string{});
     std::optional<EditBox> bbox;
     if (t.contains("bbox"))
@@ -184,7 +189,8 @@ struct Patch
     size_t best = shapes.size();
     int64_t score = INT64_MAX;
     bool ambiguous = false;
-    for (size_t i = 0; i < shapes.size(); ++i) {
+    const size_t end = by_id ? *by_id + 1 : shapes.size();
+    for (size_t i = by_id.value_or(0); i < end; ++i) {
       if (!eligible(shapes[i]))
         continue;
       int64_t nearest = INT64_MAX;
@@ -220,8 +226,10 @@ struct Patch
 
   void width(EditShape& s, int w)
   {
-    if (!s.uses_special_wire())
-      require(w == s.layer->get_width(), "regular_wire_custom_width_unsupported");
+    if (!s.uses_special_wire()) {
+      const int expected = s.regular_segment ? s.regular_segment->get_effective_width() : s.layer->get_width();
+      require(w == expected, "regular_wire_custom_width_unsupported");
+    }
     require(w > 0 && (!s.uses_special_wire() || w >= s.layer->get_min_width()), "width_below_minimum");
     s.width = w;
   }
@@ -239,7 +247,7 @@ struct Patch
     bool ascending = s.a[axis] < s.b[axis];
     auto& low = ascending ? s.a : s.b;
     auto& high = ascending ? s.b : s.a;
-    int ext = s.uses_special_wire() ? 0 : w / 2;
+    int ext = s.default_extension();
     low[axis] = units.snapped(double(b[axis]) + (ascending ? s.ext_a : s.ext_b).value_or(ext));
     high[axis] = units.snapped(double(b[axis + 2]) - (ascending ? s.ext_b : s.ext_a).value_or(ext));
     require(low[axis] < high[axis], "invalid_bbox");

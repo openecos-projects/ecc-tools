@@ -144,7 +144,7 @@ void load_wires(Net& net, WireList* list, OwnerId owner, std::vector<EditShape>&
       base.pdn = pdn;
       base.use = net.get_connect_type();
       base.layer = dynamic_cast<IdbLayerRouting*>(seg->get_layer());
-      base.width = base.layer ? base.layer->get_width() : 0;
+      base.width = seg->get_effective_width();
       if constexpr (pdn)
         base.use = std::string_view(special_net_kind(net)) == "ground" ? IdbConnectType::kGround : IdbConnectType::kPower;
       if constexpr (special) {
@@ -152,8 +152,6 @@ void load_wires(Net& net, WireList* list, OwnerId owner, std::vector<EditShape>&
         base.special_segment = seg;
         base.kind = seg->get_shape_type();
         base.status = wire->get_wire_state();
-        if (seg->get_route_width() > 0)
-          base.width = seg->get_route_width();
       } else {
         base.regular_wire = wire;
         base.regular_segment = seg;
@@ -161,19 +159,7 @@ void load_wires(Net& net, WireList* list, OwnerId owner, std::vector<EditShape>&
       }
 
       const auto& pts = seg->get_point_list();
-      if (base.layer && seg->is_rect() && seg->get_delta_rect()) {
-        EditShape metal = base;
-        const size_t edge = special && !pts.empty() ? pts.size() - 1 : 0;
-        if constexpr (special) {
-          load_rect(metal, box(*seg->get_delta_rect()));
-          metal.mask = seg->get_mask(edge);
-        } else {
-          load_rect(metal, box(seg->get_segment_rect()));
-          metal.mask = seg->get_mask();
-        }
-        set_ids(metal, ids, {type, owner, path0, si, edge});
-        shapes.push_back(std::move(metal));
-      }
+      size_t rect_idx = 0;
       if (base.layer && (special || !seg->is_rect())) {
         for (size_t i = 1; i < pts.size(); ++i) {
           if (!pts[i - 1] || !pts[i])
@@ -188,15 +174,30 @@ void load_wires(Net& net, WireList* list, OwnerId owner, std::vector<EditShape>&
             if (auto* bounds = seg->get_bounding_box(); pts.size() == 2 && !seg->is_via() && !seg->is_rect() && bounds
                                                        && bounds->get_width() > 0 && bounds->get_height() > 0)
               metal.original_bbox = box(*bounds);
+            // Keep diagonal legs for writeback, but get_metal_rects() gives them no path2.
+            if (!metal.is_special_diagonal())
+              set_ids(metal, ids, {type, owner, path0, si, rect_idx++});
           } else {
             metal.mask = seg->get_mask();
             metal.virtual_a = seg->is_virtual(pts[i - 1]);
             metal.virtual_b = seg->is_virtual(pts[i]);
             metal.original_bbox = box(seg->get_wire_rect(i - 1));
+            set_ids(metal, ids, {type, owner, path0, si, i - 1});
           }
-          set_ids(metal, ids, {type, owner, path0, si, i - 1});
           shapes.push_back(std::move(metal));
         }
+      }
+      if (base.layer && seg->is_rect() && seg->get_delta_rect()) {
+        EditShape metal = base;
+        if constexpr (special) {
+          load_rect(metal, box(*seg->get_delta_rect()));
+          metal.mask = seg->get_mask(pts.empty() ? 0 : pts.size() - 1);
+        } else {
+          load_rect(metal, box(seg->get_segment_rect()));
+          metal.mask = seg->get_mask();
+        }
+        set_ids(metal, ids, {type, owner, path0, si, rect_idx});
+        shapes.push_back(std::move(metal));
       }
 
       const auto& vias = seg->get_via_list();
@@ -287,6 +288,8 @@ void materialize(EditShape& shape, Wire* wire)
     seg->set_shape_type(shape.dirty && !shape.master && shape.kind == IdbWireShapeType::kNone ? IdbWireShapeType::kStripe : shape.kind);
   } else {
     if (shape.regular_segment) {
+      seg->set_taper_rule_name(shape.regular_segment->get_taper_rule_name());
+      seg->set_taper(shape.regular_segment->is_taper());
       manual |= shape.regular_segment->is_manual_edit();
       wire->set_shield_name(shape.regular_wire->get_shiled_name());
     }
@@ -331,6 +334,13 @@ void retire_segment(Wire* wire, Segment* seg)
     segments.front()->set_layer_status(false);
 }
 }  // namespace
+
+int EditShape::default_extension() const
+{
+  if (regular_segment)
+    return regular_segment->get_default_extension();
+  return uses_special_wire() ? 0 : width / 2;
+}
 
 std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids, const GeometryStore* live_store,
                                         int geometry_schema_version)
@@ -377,6 +387,7 @@ void commit_edit_shapes(idb::IdbDesign& design, std::vector<EditShape>& shapes)
   std::set<std::pair<IdbSpecialWire*, IdbSpecialWireSegment*>> special_segments;
   std::set<std::pair<IdbRegularWireList*, IdbRegularWire*>> regular_wires;
   std::set<std::pair<IdbSpecialWireList*, IdbSpecialWire*>> special_wires;
+  std::set<IdbSpecialWireList*> appended_paths;
   for (auto& shape : shapes) {
     if (!shape.dirty && !shape.removed && !changed.contains(shape.regular_segment) && !changed.contains(shape.special_segment))
       continue;
@@ -384,8 +395,10 @@ void commit_edit_shapes(idb::IdbDesign& design, std::vector<EditShape>& shapes)
     if (shape.uses_special_wire()) {
       auto* list = shape.pdn ? design.createOrFindSpecialNet(shape.net, use)->get_wire_list()
                              : design.createOrFindNet(shape.net, use)->get_special_wire_list();
-      if (!shape.removed)
+      if (!shape.removed) {
         materialize(shape, list->add_wire());
+        appended_paths.insert(list);
+      }
       if (shape.special_segment) {
         special_segments.emplace(shape.special_wire, shape.special_segment);
         special_wires.emplace(list, shape.special_wire);
@@ -414,6 +427,14 @@ void commit_edit_shapes(idb::IdbDesign& design, std::vector<EditShape>& shapes)
   };
   retire_empty(regular_wires);
   retire_empty(special_wires);
+  // DEF reads all paths before standalone RECT, POLYGON and VIA statements.
+  for (auto* list : appended_paths) {
+    auto& wires = list->get_wire_list();
+    std::stable_partition(wires.begin(), wires.end(), [](auto* wire) {
+      auto* seg = wire ? wire->get_segment(0) : nullptr;
+      return seg && seg->get_layer() && !seg->get_point_list().empty() && !seg->is_polygon();
+    });
+  }
   auto* pdn = design.get_special_net_list();
   if (edit_pdn && pdn->get_segment_array_num() != 0)
     pdn->initEdge(design.get_layout()->get_layers());

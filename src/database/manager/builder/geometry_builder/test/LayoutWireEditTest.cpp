@@ -445,6 +445,81 @@ void testSpecialViaArray(int version, unsigned index, bool remove, bool mixed = 
   verify(*restored.get_design());
 }
 
+void testViaArrayReload()
+{
+  using namespace ecc::geometry;
+  LayoutFixture f("SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 1000 1000 ) VIA12 DO 3 BY 2 STEP 200 300\n"
+                  "  + VIA VIA12 N ( 4000 5000 ) ;\nEND SPECIALNETS\n");
+  apply(f.design, {target("remove_via", "pdn", "VDD", "V1", {1180, 980, 1220, 1020})});
+  GeometryStore store;
+  const auto data = snapshot(f, 2, store);
+  ShapeId id = 0;
+  for (const auto& via : data.via_instances)
+    if (via.x == 4000 && via.y == 5000)
+      id = via.shape_id;
+  require(id && data.via_instances.size() == 6, "missing standalone via after array split");
+  require(DefWrite(&f.service, DefWriteType::kChip).writeDb(f.path.c_str()), "split DEF write failed");
+  IdbDefService restored(&f.layout);
+  require(DefRead(&restored).createDb(f.path.c_str()), "split DEF read failed");
+  auto& design = *restored.get_design();
+  Json op = {{"op", "remove_via"}, {"domain", "pdn"}, {"target", {{"net", "VDD"}, {"shape_id", id}}}};
+  Json patch = {{"schema_version", 1}, {"ops", {op}}};
+  const auto result = Json::parse(layout_edit_apply(design, patch.dump(), false, true, 2));
+  require(result.at("ok") == true && result.at("summary").at("vias_removed") == 1, result.dump());
+  std::multiset<std::pair<int, int>> remaining;
+  for (auto* wire : design.get_special_net_list()->find_net("VDD")->get_wire_list()->get_wire_list())
+    for (auto* seg : wire->get_segment_list())
+      for (auto* via : seg->get_via_list())
+        remaining.emplace(via->get_coordinate()->get_x(), via->get_coordinate()->get_y());
+  require(remaining == decltype(remaining){{1000, 1000}, {1400, 1000}, {1000, 1300}, {1200, 1300}, {1400, 1300}},
+          "snapshot ID removed an array sibling instead of standalone VIA");
+}
+
+void testMixedSpecialEdges()
+{
+  using namespace ecc::geometry;
+  LayoutFixture f("SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 500 500 ) ( 1000 1000 ) ( 2000 * ) ( * 3000 ) ;\n"
+                  "END SPECIALNETS\n");
+  GeometryStore store;
+  GeometryBuilder{}.rebuild_from_design(f.design, f.layout, store);
+  const auto ids = store.query_owner_name("VDD");
+  require(ids.size() == 2 && store.owner_of(ids[1]).path2 == 1 && store.find_shape(ids[1])->bbox.hy == 3000, "vertical edge ID");
+  auto op = target("remove_wire", "pdn", "VDD", "M1", {1000, 950, 2000, 1050});
+  op["target"]["shape_id"] = ids[1];
+  diagnostic(apply(f.design, {op}, true, "dbu", false), "target_not_found");
+  op["target"].erase("bbox");
+  apply(f.design, {op});
+  GeometryStore after;
+  GeometryBuilder{}.rebuild_from_design(f.design, f.layout, after);
+  const auto left = after.query_owner_name("VDD");
+  require(left.size() == 1, "expected one orthogonal edge");
+  const auto& b = after.find_shape(left.front())->bbox;
+  require(b.lx == 1000 && b.ly == 950 && b.hx == 2000 && b.hy == 1050, "horizontal edge changed");
+}
+
+void testCompoundTaperRule()
+{
+  LayoutFixture f("NONDEFAULTRULES 2 ;\n- WIDE + LAYER M1 WIDTH 300 WIREEXT 200 ;\n"
+                  "- BRANCH + LAYER M1 WIDTH 180 WIREEXT 130 ;\nEND NONDEFAULTRULES\n"
+                  "NETS 1 ;\n- sig + NONDEFAULTRULE WIDE + ROUTED M1 TAPERRULE BRANCH ( 1000 1000 ) ( 2000 * ) VIA12 ;\nEND NETS\n");
+  auto verify = [](IdbDesign& design, unsigned vias) {
+    auto* net = design.get_net_list()->find_net("sig");
+    require(net && net->get_via_num() == vias && net->get_segment_wire_num() == 1, "compound path counts");
+    auto* metal = net->get_wire_list()->find_wire(0)->get_segment_list().at(0);
+    const auto r = metal->get_wire_rect();
+    require(metal->get_taper_rule_name() == "BRANCH" && r.get_low_x() == 870 && r.get_high_x() == 2130 && r.get_low_y() == 910
+                && r.get_high_y() == 1090,
+            "TAPERRULE width or WIREEXT changed");
+  };
+  verify(f.design, 1);
+  apply(f.design, {target("remove_via", "net", "sig", "V1", {1980, 980, 2020, 1020})});
+  verify(f.design, 0);
+  require(DefWrite(&f.service, DefWriteType::kChip).writeDb(f.path.c_str()), "TAPERRULE DEF write failed");
+  IdbDefService restored(&f.layout);
+  require(DefRead(&restored).createDb(f.path.c_str()), "TAPERRULE DEF read failed");
+  verify(*restored.get_design(), 0);
+}
+
 void testCompoundPath()
 {
   LayoutFixture f;
@@ -453,6 +528,7 @@ void testCompoundPath()
   original->set_wire_state(IdbWiringStatement::kCover);
   auto* path = original->add_segment();
   path->set_layer(f.layout.get_layers()->find_layer("M1"));
+  path->set_taper();
   path->add_flush_point(1000, 1000, 0);
   path->add_point(2000, 1000);
   auto* via = path->copy_via(f.layout.get_via_list()->find_via("VIA12"));
@@ -465,7 +541,7 @@ void testCompoundPath()
   auto* metal = surviving->get_segment_list().at(0);
   require(surviving->get_wire_statement() == IdbWiringStatement::kCover && metal->is_wire() && !metal->is_via(),
           "compound metal and cover status survived");
-  require(metal->get_wire_rect().get_low_x() == 1000 && metal->get_wire_rect().get_high_x() == 2050,
+  require(metal->is_taper() && metal->get_wire_rect().get_low_x() == 1000 && metal->get_wire_rect().get_high_x() == 2050,
           "compound segment endpoint extension survived");
 }
 
@@ -541,6 +617,9 @@ int main()
     editLifecycle("net");
     testCoordinatesAndSelection();
     testAtomicValidationAndSpacing();
+    testViaArrayReload();
+    testMixedSpecialEdges();
+    testCompoundTaperRule();
     testCompoundPath();
     testLiveShapeIdentity();
     testVersionedShapeIdentity(1);

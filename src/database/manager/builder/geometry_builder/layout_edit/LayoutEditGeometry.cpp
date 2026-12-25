@@ -36,7 +36,7 @@ EditBox wire_box(const EditShape& shape)
   const int across = 1 - along;
   const bool forward = shape.a[along] <= shape.b[along];
   const int half = shape.width / 2;
-  const int default_extension = shape.uses_special_wire() ? 0 : half;
+  const int default_extension = shape.default_extension();
   const int low_ext = (forward ? shape.ext_a : shape.ext_b).value_or(default_extension);
   const int high_ext = (forward ? shape.ext_b : shape.ext_a).value_or(default_extension);
   EditBox result;
@@ -53,7 +53,7 @@ template <typename Visitor>
 void visit_rects(const EditShape& shape, Visitor&& visit)
 {
   if (!shape.master) {
-    if (shape.layer) {
+    if (shape.layer && !shape.is_special_diagonal()) {
       visit(shape.layer, wire_box(shape));
     }
     return;

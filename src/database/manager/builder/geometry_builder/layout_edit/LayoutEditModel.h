@@ -49,6 +49,8 @@ struct EditShape
   bool virtual_b = false;
 
   bool uses_special_wire() const { return pdn || special_wire != nullptr; }
+  bool is_special_diagonal() const { return special_segment && !master && a[0] != b[0] && a[1] != b[1]; }
+  int default_extension() const;
 };
 
 std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids = true, const GeometryStore* live_store = nullptr,
