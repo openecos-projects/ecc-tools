@@ -69,6 +69,28 @@ class Violation
   bool _origin_is_routing = true;
 };
 
+inline bool isPinAccessViolation(ViolationType type)
+{
+  switch (type) {
+    case ViolationType::kSameLayerCutSpacing:
+    case ViolationType::kDifferentLayerCutSpacing:
+    case ViolationType::kMetalShort:
+    case ViolationType::kParallelRunLengthSpacing:
+    case ViolationType::kEndOfLineSpacing:
+    case ViolationType::kCutEOLSpacing:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool nearPinAccess(const PlanarRect& shape, const PlanarRect& pin, int32_t pitch)
+{
+  const auto dx = std::max({int64_t{0}, int64_t{shape.get_ll_x()} - pin.get_ur_x(), int64_t{pin.get_ll_x()} - shape.get_ur_x()});
+  const auto dy = std::max({int64_t{0}, int64_t{shape.get_ll_y()} - pin.get_ur_y(), int64_t{pin.get_ll_y()} - shape.get_ur_y()});
+  return dx + dy <= 2LL * pitch;
+}
+
 struct CmpViolation
 {
   bool operator()(const Violation& a, const Violation& b) const

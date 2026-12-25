@@ -19,14 +19,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "CutSpacingGeometry.hpp"
 #include "DRNode.hpp"
 #include "LayerCoord.hpp"
 #include "Logger.hpp"
@@ -46,8 +49,8 @@ struct DRCutSpacingTarget
 {
   int32_t below_routing_layer_idx = -1;
   int32_t above_routing_layer_idx = -1;
-  int32_t enlarged_x_size = 0;
-  int32_t enlarged_y_size = 0;
+  CutSpacingRules rules;
+  std::vector<PlanarRect> cuts;
 };
 
 inline std::span<const std::pair<int32_t, int32_t>> pruneRoutingSpacingPairs(std::span<const std::pair<int32_t, int32_t>> pairs)
@@ -63,28 +66,6 @@ inline std::span<const std::pair<int32_t, int32_t>> pruneRoutingSpacingPairs(std
   return pairs;
 }
 
-inline void pruneCutSpacingTargets(std::vector<DRCutSpacingTarget>& targets)
-{
-  for (size_t i = 0; i < targets.size();) {
-    const auto& target = targets[i];
-    bool dominated = false;
-    for (size_t j = 0; j < targets.size(); ++j) {
-      const auto& other = targets[j];
-      if (target.below_routing_layer_idx == other.below_routing_layer_idx && target.above_routing_layer_idx == other.above_routing_layer_idx
-          && target.enlarged_x_size <= other.enlarged_x_size && target.enlarged_y_size <= other.enlarged_y_size
-          && (j < i || target.enlarged_x_size < other.enlarged_x_size || target.enlarged_y_size < other.enlarged_y_size)) {
-        dominated = true;
-        break;
-      }
-    }
-    if (dominated) {
-      targets.erase(targets.begin() + i);
-    } else {
-      ++i;
-    }
-  }
-}
-
 struct DRLayerSearchParam
 {
   bool prefer_horizontal = false;
@@ -96,6 +77,134 @@ struct DRLayerSearchParam
   int32_t target_self_wire_len = 0;
   int32_t non_prefer_clamp = 0;
   uint64_t higher_same_dir_mask = 0;
+};
+
+struct DRLayerGrid
+{
+  uint32_t base = 0;
+  int32_t nx = 0, ny = 0;
+  std::vector<int32_t> x_coords, y_coords;
+  std::vector<int32_t> dx_step, dy_step;
+  std::vector<int16_t> x_local_gcell, y_local_gcell;
+  std::vector<uint8_t> x_on_track, y_on_track;
+  DRLayerSearchParam param;
+
+  uint32_t nodeId(int32_t x, int32_t y) const { return base + uint32_t(x) * uint32_t(ny) + uint32_t(y); }
+};
+
+struct DRViaHardObsSide
+{
+  bool valid = false;
+  int32_t min_r = 0;
+  int32_t max_l = 0;
+  int32_t min_t = 0;
+  int32_t max_b = 0;
+};
+
+struct DRViaHardObsBounds
+{
+  DRViaHardObsSide lower;
+  DRViaHardObsSide upper;
+};
+
+struct DRViaEnclosure
+{
+  int32_t half_x;
+  int32_t half_y;
+  int32_t prl_spacing;
+};
+
+struct DRViaEnclosures
+{
+  DRViaEnclosure below;
+  DRViaEnclosure above;
+};
+
+struct DRLayerInterface
+{
+  std::optional<DRViaEnclosures> enclosures;
+  DRViaHardObsBounds hard_obs_bounds;
+  std::vector<int32_t> up_x, up_y, down_x, down_y;
+  std::vector<int32_t> common_x, common_y;
+  std::vector<int32_t> lower_x, lower_y, upper_x, upper_y;
+  bool uniform = false;
+
+  DRLayerInterface(const DRLayerGrid& lower, const DRLayerGrid& upper)
+  {
+    const auto intersect = [](const auto& a, const auto& b, auto& up, auto& down, auto& common, auto& lo, auto& hi) {
+      up.assign(a.size(), -1);
+      down.assign(b.size(), -1);
+      for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+        if (a[i] < b[j]) {
+          ++i;
+        } else if (a[i] > b[j]) {
+          ++j;
+        } else {
+          common.push_back(a[i]);
+          down[j] = static_cast<int32_t>(i);
+          up[i] = static_cast<int32_t>(j);
+          lo.push_back(down[j]);
+          hi.push_back(up[i]);
+          ++i;
+          ++j;
+        }
+      }
+    };
+    intersect(lower.x_coords, upper.x_coords, up_x, down_x, common_x, lower_x, upper_x);
+    intersect(lower.y_coords, upper.y_coords, up_y, down_y, common_y, lower_y, upper_y);
+    uniform = lower.x_coords == upper.x_coords && lower.y_coords == upper.y_coords;
+  }
+};
+
+// Exact distances in the relaxed graph with no obstacles, turn or history penalties.
+class DRLayerHeuristic
+{
+ public:
+  double estimate(int32_t z, int32_t target, double dx, double dy) const
+  {
+    if (dx == 0 && dy == 0)
+      return _via * std::abs(z - target);
+    const auto& options = _table[static_cast<size_t>(z) * _nz + target];
+    if (!options.count)
+      return _min_wire * (dx + dy) + _via * std::abs(z - target);
+    double best = options.values[0].cost(dx, dy);
+    for (int i = 1; i < options.count; ++i) {
+      best = std::min(best, options.values[i].cost(dx, dy));
+    }
+    return best;
+  }
+
+ private:
+  friend class DRBoxGraph;
+  void prepare(std::span<const DRLayerGrid> layers, double prefer, double non_prefer, double via);
+
+  struct Option
+  {
+    double cx, cy, via;
+    double cost(double dx, double dy) const { return cx * dx + cy * dy + via; }
+    bool dominates(const Option& other) const { return cx <= other.cx && cy <= other.cy && via <= other.via; }
+  };
+  struct Options
+  {
+    std::array<Option, 4> values;
+    int count = 0;
+    void add(Option option)
+    {
+      for (int i = 0; i < count; ++i) {
+        if (values[i].dominates(option))
+          return;
+      }
+      for (int i = count - 1; i >= 0; --i) {
+        if (option.dominates(values[i]))
+          values[i] = values[--count];
+      }
+      values[count++] = option;
+    }
+  };
+  std::vector<Options> _table;
+  size_t _nz = 0;
+  std::array<double, 3> _rates{};
+  double _via = 0, _min_wire = 0;
 };
 
 struct alignas(64) DRNodeEdgeState
@@ -243,44 +352,59 @@ class DRBoxGraph
   static constexpr int32_t kDy[6] = {0, 0, -1, 1, 0, 0};
   static constexpr int32_t kDz[6] = {0, 0, 0, 0, 1, -1};
 
-  void init(std::vector<int32_t> x_coords, std::vector<int32_t> y_coords, std::vector<int16_t> x_local_gcell, std::vector<int16_t> y_local_gcell,
-            std::vector<uint8_t> layer_x_on_track, std::vector<uint8_t> layer_y_on_track, std::vector<DRLayerSearchParam> layer_params, int inner_threads = 1)
+  void init(std::vector<DRLayerGrid> layers, int inner_threads = 1, std::span<const uint8_t> valid_via_interface = {})
   {
     constexpr uint64_t max_dim = std::numeric_limits<int32_t>::max();
-    if (x_coords.size() > max_dim || y_coords.size() > max_dim || layer_params.size() > max_dim) {
-      RTLOG.error(Loc::current(), "DR box graph dimension exceeds int32_t capacity!");
-    }
-    const uint64_t layer_stride = static_cast<uint64_t>(x_coords.size()) * y_coords.size();
-    if (layer_stride > max_dim || layer_stride * layer_params.size() >= kInvalidDRNodeId) {
-      RTLOG.error(Loc::current(), "DR box graph exceeds flat node ID or stride capacity!");
-    }
-
-    _nx = static_cast<int32_t>(x_coords.size());
-    _ny = static_cast<int32_t>(y_coords.size());
-    _nz = static_cast<int32_t>(layer_params.size());
-    _use_packed_xyz = _nz <= 64 && _nx <= 8192 && _ny <= 8192;
-    _layer_stride = static_cast<uint32_t>(layer_stride);
-    _total_nodes = _layer_stride * static_cast<uint32_t>(_nz);
-    _strides = {_ny, -_ny, -1, 1, static_cast<int32_t>(_layer_stride), -static_cast<int32_t>(_layer_stride)};
-    _x_coords = std::move(x_coords);
-    _y_coords = std::move(y_coords);
-    const auto init_steps = [](const std::vector<int32_t>& coords, std::vector<int32_t>& steps) {
+    if (layers.size() > max_dim)
+      RTLOG.error(Loc::current(), "Too many DR layers!");
+    _nz = static_cast<int32_t>(layers.size());
+    _layers = std::move(layers);
+    _interfaces.clear();
+    if (_nz > 1)
+      _interfaces.reserve(_nz - 1);
+    _heuristic = {};
+    _uniform_grid = true;
+    _use_packed_xyz = _nz <= 64;
+    _total_nodes = 0;
+    _layer_stride = 0;
+    _strides = {};
+    const auto init_steps = [](const auto& coords, auto& steps) {
       steps.clear();
-      if (!coords.empty()) {
-        steps.reserve(coords.size() - 1);
-        for (size_t i = 1; i < coords.size(); ++i) {
-          steps.push_back(coords[i] - coords[i - 1]);
-        }
+      for (size_t i = 1; i < coords.size(); ++i) {
+        const int64_t step = int64_t{coords[i]} - coords[i - 1];
+        if (step <= 0 || step > std::numeric_limits<int32_t>::max())
+          RTLOG.error(Loc::current(), "Invalid DR axis step!");
+        steps.push_back(static_cast<int32_t>(step));
       }
     };
-    init_steps(_x_coords, _dx_step);
-    init_steps(_y_coords, _dy_step);
-    _x_local_gcell = std::move(x_local_gcell);
-    _y_local_gcell = std::move(y_local_gcell);
-    _layer_x_on_track = std::move(layer_x_on_track);
-    _layer_y_on_track = std::move(layer_y_on_track);
-    _layer_params = std::move(layer_params);
-    _layer_enclosure_half_span.clear();
+    for (int32_t z = 0; z < _nz; ++z) {
+      auto& grid = _layers[z];
+      if (grid.x_coords.size() > max_dim || grid.y_coords.size() > max_dim)
+        RTLOG.error(Loc::current(), "DR axis too large!");
+      grid.nx = static_cast<int32_t>(grid.x_coords.size());
+      grid.ny = static_cast<int32_t>(grid.y_coords.size());
+      const uint64_t count = uint64_t(grid.nx) * grid.ny;
+      if (count > max_dim || _total_nodes + count >= kInvalidDRNodeId) {
+        RTLOG.error(Loc::current(), "DR box graph exceeds flat node ID or stride capacity!");
+      }
+      grid.base = _total_nodes;
+      _total_nodes += static_cast<uint32_t>(count);
+      _use_packed_xyz &= grid.nx <= 8192 && grid.ny <= 8192;
+      init_steps(grid.x_coords, grid.dx_step);
+      init_steps(grid.y_coords, grid.dy_step);
+      grid.x_on_track.resize(grid.nx);
+      grid.y_on_track.resize(grid.ny);
+      grid.x_local_gcell.resize(grid.nx, -1);
+      grid.y_local_gcell.resize(grid.ny, -1);
+      if (z > 0) {
+        _uniform_grid &= _interfaces.emplace_back(_layers[z - 1], grid).uniform;
+      }
+    }
+    if (_uniform_grid && _nz > 0) {
+      _layer_stride = _total_nodes / _nz;
+      const int32_t ny = _layers.front().ny;
+      _strides = {ny, -ny, -1, 1, static_cast<int32_t>(_layer_stride), -static_cast<int32_t>(_layer_stride)};
+    }
     _search.assign(_total_nodes, DRNodeSearchState{});
     _routed_single_count.resize(_total_nodes);
     _fixed_many_head.clear();
@@ -294,26 +418,30 @@ class DRBoxGraph
     std::fill_n(empty_edge.fixed_net, 6, kDRNoNetIdx);
     std::fill_n(empty_edge.routed_net, 6, kDRNoNetIdx);
     _edges.assign(_total_nodes, empty_edge);
+    _hard_obs_mask.assign(_total_nodes, 0);
+    const auto has_via
+        = [&](int32_t below) { return valid_via_interface.empty() || (size_t(below) < valid_via_interface.size() && valid_via_interface[below]); };
     const auto init_layer = [&](int32_t z) {
-      const bool planar = _layer_params[z].routing_hv;
-      const unsigned interior_mask = (planar ? 0xFU : 0U) | (z + 1 < _nz ? 1U << 4 : 0U) | (z > 0 ? 1U << 5 : 0U);
-      const int interior_num = std::popcount(interior_mask);
-      for (int32_t x = 0; x < _nx; ++x) {
-        const bool no_east = x == _nx - 1;
-        const bool no_west = x == 0;
-        const unsigned row_mask = interior_mask & ~((static_cast<unsigned>(no_east) << 0) | (static_cast<unsigned>(no_west) << 1));
-        const int row_num = interior_num - (planar ? no_east + no_west : 0);
-        uint32_t id = nodeId(z, x, 0);
-        const uint32_t packed_zx = (static_cast<uint32_t>(z) << 26) | (static_cast<uint32_t>(x) << 13);
-        for (int32_t y = 0; y < _ny; ++y) {
-          DRNodeEdgeState& edge = _edges[id++];
-          if (_use_packed_xyz) {
-            edge.packed_xyz = packed_zx | static_cast<uint32_t>(y);
-          }
-          const bool no_south = y == 0;
-          const bool no_north = y == _ny - 1;
-          edge.neighbor_mask = static_cast<uint8_t>(row_mask & ~((static_cast<unsigned>(no_south) << 2) | (static_cast<unsigned>(no_north) << 3)));
-          edge.neighbor_num = static_cast<uint8_t>(row_num - (planar ? no_south + no_north : 0));
+      const auto& grid = _layers[z];
+      const auto* up = z + 1 < _nz && has_via(z) ? &_interfaces[z] : nullptr;
+      const auto* down = z > 0 && has_via(z - 1) ? &_interfaces[z - 1] : nullptr;
+      for (int32_t x = 0; x < grid.nx; ++x) {
+        const unsigned horizontal = (x + 1 < grid.nx ? 1U : 0U) | (x > 0 ? 2U : 0U);
+        const bool above = up && up->up_x[x] >= 0;
+        const bool below = down && down->down_x[x] >= 0;
+        uint32_t id = grid.nodeId(x, 0);
+        const uint32_t packed_zx = (uint32_t(z) << 26) | (uint32_t(x) << 13);
+        for (int32_t y = 0; y < grid.ny; ++y) {
+          auto& edge = _edges[id++];
+          if (_use_packed_xyz)
+            edge.packed_xyz = packed_zx | uint32_t(y);
+          unsigned mask = grid.param.routing_hv ? horizontal | (y > 0 ? 4U : 0U) | (y + 1 < grid.ny ? 8U : 0U) : 0U;
+          if (above && up->up_y[y] >= 0)
+            mask |= 1U << 4;
+          if (below && down->down_y[y] >= 0)
+            mask |= 1U << 5;
+          edge.neighbor_mask = static_cast<uint8_t>(mask);
+          edge.neighbor_num = static_cast<uint8_t>(std::popcount(mask));
         }
       }
     };
@@ -330,7 +458,12 @@ class DRBoxGraph
     }
   }
 
-  std::vector<std::pair<int32_t, int32_t>>& layerEnclosureHalfSpans() { return _layer_enclosure_half_span; }
+  const DRViaHardObsBounds& viaHardObsBounds(int32_t below) const { return _interfaces[below].hard_obs_bounds; }
+  void setViaGeometry(int32_t below, const DRViaEnclosures& enclosures, const DRViaHardObsBounds& bounds)
+  {
+    _interfaces[below].enclosures = enclosures;
+    _interfaces[below].hard_obs_bounds = bounds;
+  }
 
   uint32_t nextEpoch()
   {
@@ -344,16 +477,36 @@ class DRBoxGraph
   }
 
   static constexpr uint8_t orientationIndex(Orientation orientation) { return static_cast<uint8_t>(orientation) - 1; }
-  uint32_t nodeId(int32_t z, int32_t x, int32_t y) const
+  const DRLayerGrid& layer(int32_t z) const { return _layers[z]; }
+  const DRLayerInterface& interface(int32_t below) const { return _interfaces[below]; }
+  bool isUniformGrid() const { return _uniform_grid; }
+  uint32_t nodeId(int32_t z, int32_t x, int32_t y) const { return layer(z).nodeId(x, y); }
+  uint32_t findNodeId(int32_t z, int32_t px, int32_t py) const
   {
-    return static_cast<uint32_t>(z) * _layer_stride + static_cast<uint32_t>(x) * static_cast<uint32_t>(_ny) + static_cast<uint32_t>(y);
+    if (z < 0 || z >= _nz)
+      return kInvalidDRNodeId;
+    const auto& grid = layer(z);
+    const auto x = std::ranges::lower_bound(grid.x_coords, px);
+    if (x == grid.x_coords.end() || *x != px)
+      return kInvalidDRNodeId;
+    const auto y = std::ranges::lower_bound(grid.y_coords, py);
+    if (y == grid.y_coords.end() || *y != py)
+      return kInvalidDRNodeId;
+    return grid.nodeId(static_cast<int32_t>(x - grid.x_coords.begin()), static_cast<int32_t>(y - grid.y_coords.begin()));
   }
   void decodeId(uint32_t id, int32_t& z, int32_t& x, int32_t& y) const
   {
-    z = static_cast<int32_t>(id / _layer_stride);
-    const uint32_t planar_id = id - static_cast<uint32_t>(z) * _layer_stride;
-    x = static_cast<int32_t>(planar_id / static_cast<uint32_t>(_ny));
-    y = static_cast<int32_t>(planar_id - static_cast<uint32_t>(x) * static_cast<uint32_t>(_ny));
+    if (_uniform_grid) {
+      z = static_cast<int32_t>(id / _layer_stride);
+    } else {
+      z = 0;
+      while (z + 1 < _nz && _layers[z + 1].base <= id)
+        ++z;
+    }
+    const auto& grid = layer(z);
+    const uint32_t planar = id - grid.base;
+    x = static_cast<int32_t>(planar / uint32_t(grid.ny));
+    y = static_cast<int32_t>(planar % uint32_t(grid.ny));
   }
   void decodeEdge(const DRNodeEdgeState& edge, uint32_t id, int32_t& z, int32_t& x, int32_t& y) const
   {
@@ -368,43 +521,57 @@ class DRBoxGraph
   }
 
   bool hasNeighbor(uint32_t id, uint8_t o) const { return (_edges[id].neighbor_mask & (1U << o)) != 0; }
+  // The caller has already tested the orientation bit in the source mask.
+  template <bool uniform_grid>
+  uint32_t neighbor(uint32_t id, int32_t z, int32_t x, int32_t y, uint8_t o, int32_t& zv, int32_t& xv, int32_t& yv) const
+  {
+    zv = z + kDz[o];
+    xv = x + kDx[o];
+    yv = y + kDy[o];
+    if constexpr (uniform_grid) {
+      return id + static_cast<uint32_t>(_strides[o]);
+    }
+    if (o < 4)
+      return id + kDx[o] * layer(z).ny + kDy[o];
+    const auto& iface = interface(std::min(z, zv));
+    if (!iface.uniform) {
+      xv = o == 4 ? iface.up_x[x] : iface.down_x[x];
+      yv = o == 4 ? iface.up_y[y] : iface.down_y[y];
+    }
+    return nodeId(zv, xv, yv);
+  }
   uint32_t neighborId(uint32_t id, uint8_t o) const
   {
-    // Unsigned arithmetic supports node IDs above INT32_MAX.
-    return hasNeighbor(id, o) ? id + static_cast<uint32_t>(_strides[o]) : kInvalidDRNodeId;
+    if (!hasNeighbor(id, o))
+      return kInvalidDRNodeId;
+    if (_uniform_grid)
+      return id + static_cast<uint32_t>(_strides[o]);
+    int32_t z, x, y, zv, xv, yv;
+    decodeEdge(_edges[id], id, z, x, y);
+    return neighbor<false>(id, z, x, y, o, zv, xv, yv);
   }
   LayerCoord getCoord(uint32_t id) const
   {
-    int32_t z;
-    int32_t x;
-    int32_t y;
+    int32_t z, x, y;
     decodeId(id, z, x, y);
-    return LayerCoord(_x_coords[x], _y_coords[y], z);
+    return LayerCoord(xCoord(z, x), yCoord(z, y), z);
   }
-  PlanarCoord getPlanarCoord(uint32_t id) const
-  {
-    const uint32_t planar_id = id % _layer_stride;
-    return PlanarCoord(_x_coords[planar_id / static_cast<uint32_t>(_ny)], _y_coords[planar_id % static_cast<uint32_t>(_ny)]);
-  }
+  PlanarCoord getPlanarCoord(uint32_t id) const { return getCoord(id).get_planar_coord(); }
 
-  int32_t nx() const { return _nx; }
-  int32_t ny() const { return _ny; }
   int32_t nz() const { return _nz; }
+  const DRLayerHeuristic& heuristic(double prefer, double non_prefer, double via)
+  {
+    _heuristic.prepare(_layers, prefer, non_prefer, via);
+    return _heuristic;
+  }
   uint32_t size() const { return _total_nodes; }
-  int32_t xCoord(int32_t x) const { return _x_coords[x]; }
-  int32_t yCoord(int32_t y) const { return _y_coords[y]; }
-  const std::vector<int32_t>& xCoords() const { return _x_coords; }
-  const std::vector<int32_t>& yCoords() const { return _y_coords; }
-  const std::vector<int32_t>& dxSteps() const { return _dx_step; }
-  const std::vector<int32_t>& dySteps() const { return _dy_step; }
-  PlanarRect getTrackGrid(const PlanarRect& rect) const { return Utility::getTrackGrid(rect, _x_coords, _y_coords); }
-  int16_t xLocalGCell(int32_t x) const { return _x_local_gcell[x]; }
-  int16_t yLocalGCell(int32_t y) const { return _y_local_gcell[y]; }
-  bool xOnTrack(int32_t z, int32_t x) const { return _layer_x_on_track[static_cast<size_t>(z) * _nx + x] != 0; }
-  bool yOnTrack(int32_t z, int32_t y) const { return _layer_y_on_track[static_cast<size_t>(z) * _ny + y] != 0; }
+  int32_t xCoord(int32_t z, int32_t x) const { return layer(z).x_coords[x]; }
+  int32_t yCoord(int32_t z, int32_t y) const { return layer(z).y_coords[y]; }
+  bool xOnTrack(int32_t z, int32_t x) const { return layer(z).x_on_track[x] != 0; }
+  bool yOnTrack(int32_t z, int32_t y) const { return layer(z).y_on_track[y] != 0; }
   bool isLayerPreferOnTrack(int32_t z, int32_t x, int32_t y) const
   {
-    const DRLayerSearchParam& param = _layer_params[z];
+    const DRLayerSearchParam& param = layer(z).param;
     if (param.prefer_horizontal) {
       return yOnTrack(z, y);
     }
@@ -413,18 +580,22 @@ class DRBoxGraph
     }
     return xOnTrack(z, x) && yOnTrack(z, y);
   }
-  bool isViaOnTrack(int32_t zu, int32_t zv, int32_t x, int32_t y) const
+  bool isViaOnTrack(int32_t zu, int32_t xu, int32_t yu, int32_t zv, int32_t xv, int32_t yv) const
   {
-    return isLayerPreferOnTrack(zu, x, y) && isLayerPreferOnTrack(zv, x, y);
+    return isLayerPreferOnTrack(zu, xu, yu) && isLayerPreferOnTrack(zv, xv, yv);
   }
-  const std::array<int32_t, 6>& strides() const { return _strides; }
   void setCutSpacingTable(std::vector<std::vector<DRCutSpacingTarget>> table) { _cut_spacing_table = std::move(table); }
   const std::vector<DRCutSpacingTarget>& cutSpacingTargets(int32_t cut_layer_idx) const { return _cut_spacing_table[cut_layer_idx]; }
-  const DRLayerSearchParam& layerParam(int32_t z) const { return _layer_params[z]; }
+  const DRLayerSearchParam& layerParam(int32_t z) const { return layer(z).param; }
   std::vector<DRNodeEdgeState>& edges() { return _edges; }
   const std::vector<DRNodeEdgeState>& edges() const { return _edges; }
   std::vector<DRNodeSearchState>& search() { return _search; }
   const std::vector<DRNodeSearchState>& search() const { return _search; }
+
+  const uint8_t* hardObsMask() const { return _hard_obs_mask.data(); }
+  void addHardObsEdge(uint32_t id, uint8_t o) { _hard_obs_mask[id] |= 1U << o; }
+  void delHardObsEdge(uint32_t id, uint8_t o) { _hard_obs_mask[id] &= ~(1U << o); }
+  bool hasHardObs(uint32_t id, uint8_t o) const { return (_hard_obs_mask[id] & (1U << o)) != 0; }
 
   void addFixedRectNet(uint32_t id, uint8_t o, int32_t net_idx)
   {
@@ -651,25 +822,19 @@ class DRBoxGraph
   }
 
   int32_t _nz = 0;
-  int32_t _nx = 0;
-  int32_t _ny = 0;
+  DRLayerHeuristic _heuristic;
+  bool _uniform_grid = true;
   uint32_t _layer_stride = 0;
   uint32_t _total_nodes = 0;
   uint32_t _search_epoch = 0;
   bool _use_packed_xyz = false;
   std::array<int32_t, 6> _strides{};
-  std::vector<int32_t> _x_coords;
-  std::vector<int32_t> _y_coords;
-  std::vector<int32_t> _dx_step;
-  std::vector<int32_t> _dy_step;
-  std::vector<int16_t> _x_local_gcell;
-  std::vector<int16_t> _y_local_gcell;
-  std::vector<uint8_t> _layer_x_on_track;
-  std::vector<uint8_t> _layer_y_on_track;
-  std::vector<DRLayerSearchParam> _layer_params;
-  std::vector<std::pair<int32_t, int32_t>> _layer_enclosure_half_span;
+  std::vector<DRLayerGrid> _layers;
+  std::vector<DRLayerInterface> _interfaces;
   std::vector<std::vector<DRCutSpacingTarget>> _cut_spacing_table;
   std::vector<DRNodeEdgeState> _edges;
+  // Bits 0..3: planar edges (E/W/S/N); bits 4..5: via edges (kAbove/kBelow).
+  std::vector<uint8_t> _hard_obs_mask;
   std::vector<DRNodeSearchState> _search;
   // Routed counts hold the pool head bits while the edge is in the many-net state.
   std::vector<std::array<int32_t, 6>> _routed_single_count;

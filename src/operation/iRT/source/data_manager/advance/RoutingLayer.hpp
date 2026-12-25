@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <algorithm>
+
 #include "Direction.hpp"
 #include "Logger.hpp"
 #include "Orientation.hpp"
@@ -66,6 +68,13 @@ class RoutingLayer
   const std::vector<ScaleGrid>& getYTrackGridList() const { return _track_axis.get_y_grid_list(); }
   std::vector<ScaleGrid>& getPreferTrackGridList() { return isPreferH() ? getYTrackGridList() : getXTrackGridList(); }
   std::vector<ScaleGrid>& getNonPreferTrackGridList() { return isPreferH() ? getXTrackGridList() : getYTrackGridList(); }
+  int32_t getBasePRLSpacing() const
+  {
+    const auto& spacing = _prl_spacing_table.get_width_parallel_length_map();
+    if (_prl_spacing_table.get_width_list().empty() || spacing.empty())
+      return 0;
+    return std::max<int32_t>(0, spacing[0][0]);
+  }
   int32_t getPRLSpacing(const PlanarRect& rect) const { return getPRLSpacing(rect.getWidth()); }
   int32_t getPRLSpacing(const int32_t width) const
   {

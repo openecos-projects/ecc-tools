@@ -252,15 +252,48 @@ class CheckpointIO
   }
 };
 
+uint64_t technologyFingerprint(Database& db, const Config& config)
+{
+  uint64_t hash = 14695981039346656037ULL;
+  const auto append = [&](uint64_t value) {
+    for (int i = 0; i < 8; ++i) {
+      hash ^= value & 255;
+      hash *= 1099511628211ULL;
+      value >>= 8;
+    }
+  };
+  const auto axis = [&](const ScaleAxis& tracks) {
+    for (const auto* grids : {&tracks.get_x_grid_list(), &tracks.get_y_grid_list()}) {
+      std::set<std::array<int32_t, 3>> runs;
+      for (const auto& grid : *grids)
+        runs.insert({grid.get_start_line(), grid.get_step_length(), grid.get_step_num()});
+      append(runs.size());
+      for (const auto& run : runs)
+        for (int32_t value : run)
+          append(value);
+    }
+  };
+  append(config.bottom_routing_layer_idx);
+  append(config.top_routing_layer_idx);
+  append(db.get_routing_layer_list().size());
+  for (auto& layer : db.get_routing_layer_list()) {
+    append(layer.get_layer_idx());
+    append(layer.get_layer_order());
+    append(static_cast<uint32_t>(layer.get_prefer_direction()));
+    axis(layer.get_track_axis());
+  }
+  axis(db.get_gcell_axis());
+  return hash;
+}
+
 template <typename IO>
-void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config)
+void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config, uint32_t version = 4)
 {
   uint64_t pin_count = 0;
   for (auto& net : db.get_net_list()) {
     pin_count += net.get_pin_list().size();
   }
   constexpr uint64_t magic = 0x54504b4354524345;
-  constexpr uint32_t version = 1;
   constexpr int32_t kCheckpointMultiAPMode = 2;
   const auto& die = db.get_die().get_real_rect();
   if (io.value(magic) != magic || io.value(version) != version || io.value(stage) != stage
@@ -270,6 +303,9 @@ void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config
       || io.value(config.top_routing_layer_idx) != config.top_routing_layer_idx || io.value(kCheckpointMultiAPMode) != kCheckpointMultiAPMode) {
     io.fail("stage, version, or design fingerprint mismatch");
   }
+  const auto fingerprint = technologyFingerprint(db, config);
+  if (io.value(fingerprint) != fingerprint)
+    io.fail("routing technology fingerprint mismatch");
 }
 
 template <typename IO>
@@ -372,6 +408,12 @@ void checkpointAccessPoint(IO& io, AccessPoint& ap)
   checkpointCoord(io, ap.get_grid_coord());
   const auto layer = io.value(ap.get_layer_idx());
   const auto pin = io.value(ap.get_pin_idx());
+  const auto tier = io.value(static_cast<uint8_t>(ap.get_landing_tier()));
+  if constexpr (IO::reading) {
+    if (tier > static_cast<uint8_t>(PALandingTier::kUncertifiedFallback))
+      io.fail("invalid landing tier");
+    ap.set_landing_tier(static_cast<PALandingTier>(tier));
+  }
   double cost = ap.get_init_cost();
   checkpointScalar(io, cost);
   checkpointVector(io, ap.get_candidate_via_list(), 8, checkpointVia<IO>);
@@ -563,6 +605,19 @@ void checkpointDRPayload(IO& io, DRCheckpointStage stage, DRModelResult& result,
   };
   flag(metadata.initial_routing);
   flag(metadata.clean_multi_ap_active);
+  auto& unlocked = metadata.unlocked_conflict_pins;
+  std::vector<std::pair<int32_t, int32_t>> indices(unlocked.begin(), unlocked.end());
+  checkpointVector(io, indices, 8, [](IO& in, auto& pair) {
+    checkpointScalar(in, pair.first);
+    checkpointScalar(in, pair.second);
+  });
+  if constexpr (IO::reading) {
+    auto& nets = RTDM.getDatabase().get_net_list();
+    for (auto [net, pin] : indices) {
+      if (net < 0 || size_t(net) >= nets.size() || pin < 0 || size_t(pin) >= nets[net].get_pin_list().size() || !unlocked.emplace(net, pin).second)
+        io.fail("invalid unlocked pin");
+    }
+  }
   flag(metadata.pre_cleaned);
   flag(metadata.clean_verified_connectivity);
   flag(metadata.residual_verified_connectivity);
@@ -575,6 +630,19 @@ void checkpointDRPayload(IO& io, DRCheckpointStage stage, DRModelResult& result,
   }
   checkpointRoutes(io, result.get_net_detailed_result_map());
   checkpointPatches(io, result.get_net_detailed_patch_map());
+  checkpointMap(io, result.get_net_pin_access_override_map(), [](IO& stream, auto& list) {
+    int32_t previous = -1;
+    checkpointVector(stream, list, 24, [&](IO& in, DRPinAccessOverride& entry) {
+      checkpointScalar(in, entry.pin_idx);
+      checkpointLayerCoord(in, entry.coord);
+      checkpointVia(in, entry.via_master_idx);
+      if (entry.pin_idx <= previous)
+        in.fail("unordered pin overrides");
+      previous = entry.pin_idx;
+    });
+    if (list.empty())
+      stream.fail("empty pin override list");
+  });
   checkpointVector(io, result.get_route_violation_list(), 58, checkpointViolation<IO>);
   checkpointDRSummaries(io, summary);
   if (middle_clean) {
@@ -606,7 +674,14 @@ void checkpointPayload(IO& io, CheckpointStage stage, Database& db)
         }
         checkpointAccessPoint(io, pin.get_access_point());
         auto& candidates = pin.get_candidate_access_point_list();
-        checkpointVector(io, candidates, 40, checkpointAccessPoint<IO>);
+        checkpointVector(io, candidates, 41, checkpointAccessPoint<IO>);
+        checkpointVector(io, pin.get_conflict_candidate_access_point_list(), 41, checkpointAccessPoint<IO>);
+        const auto risk = io.value(static_cast<uint8_t>(pin.get_pa_conflict_risk()));
+        if constexpr (IO::reading) {
+          if (risk > 1)
+            io.fail("invalid pin risk flag");
+          pin.set_pa_conflict_risk(risk);
+        }
         const auto early = io.value(static_cast<uint64_t>(pin.get_early_candidate_access_point_count()));
         if constexpr (IO::reading) {
           if (early > candidates.size()) {
@@ -895,7 +970,7 @@ void RTInterface::saveDRCheckpoint(const std::filesystem::path& directory, DRChe
 {
   auto& db = RTDM.getDatabase();
   saveCheckpoint(directory / checkpointName(stage), [&](auto& io) {
-    checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig());
+    checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig(), 5);
     checkpointDRPayload(io, stage, result, db.get_summary(), metadata, middle);
   });
 }
@@ -905,7 +980,7 @@ DRCheckpointMetadata RTInterface::loadDRCheckpoint(const std::filesystem::path& 
 {
   auto& db = RTDM.getDatabase();
   CheckpointIO<true> io(directory / checkpointName(stage));
-  checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig());
+  checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig(), 5);
   DRCheckpointMetadata metadata;
   checkpointDRPayload(io, stage, result, db.get_summary(), metadata, middle);
   io.finish();
@@ -1388,17 +1463,56 @@ void RTInterface::wrapLayerList()
 
 void RTInterface::wrapTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer)
 {
-  ScaleAxis& track_axis = routing_layer.get_track_axis();
+  importTrackAxis(routing_layer, *idb_layer, dmInst->get_idb_def_service()->get_layout()->get_track_grid_list());
+}
 
-  ScaleGrid x_track_grid;
-  x_track_grid.set_start_line(idb_layer->get_offset_x());
-  x_track_grid.set_step_length(idb_layer->get_pitch_x());
-  track_axis.set_x_grid_list({x_track_grid});
+void RTInterface::importTrackAxis(RoutingLayer& layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList* records)
+{
+  std::set<idb::IdbTrackGrid*> grids;
+  if (records) {
+    for (auto* grid : records->get_track_grid_list()) {
+      if (!grid)
+        continue;
+      const auto layers = grid->get_layer_list();
+      if (std::ranges::find(layers, &source) != layers.end())
+        grids.insert(grid);
+    }
+  }
+  for (auto* grid : source.get_track_grid_list()) {
+    if (grid)
+      grids.insert(grid);
+  }
 
-  ScaleGrid y_track_grid;
-  y_track_grid.set_start_line(idb_layer->get_offset_y());
-  y_track_grid.set_step_length(idb_layer->get_pitch_y());
-  track_axis.set_y_grid_list({y_track_grid});
+  ScaleAxis axis;
+  for (bool x : {true, false}) {
+    const auto direction = x ? idb::IdbTrackDirection::kDirectionX : idb::IdbTrackDirection::kDirectionY;
+    const int32_t pitch = x ? source.get_pitch_x() : source.get_pitch_y();
+    std::vector<ScaleGrid> runs;
+    for (auto* grid : grids) {
+      auto* track = grid->get_track();
+      const int64_t count = grid->get_track_num();
+      if (!track || track->get_direction() != direction || count == 0 || (count > 1 && track->get_pitch() == 0))
+        continue;
+      // A singleton has no measured interval. Supply a positive nominal step.
+      const int64_t step = track->get_pitch() ? track->get_pitch() : std::max(1, pitch);
+      const int64_t start = static_cast<int32_t>(track->get_start());
+      if (step > INT32_MAX || count - 1 > INT32_MAX || start + (count - 1) * step > INT32_MAX)
+        throw std::overflow_error("Track grid exceeds coordinate range");
+      auto& run = runs.emplace_back();
+      run.set_start_line(start);
+      run.set_step_length(step);
+      run.set_step_num(count - 1);
+      run.set_end_line(start + (count - 1) * step);
+    }
+    const bool finite = !runs.empty();
+    if (!finite) {
+      auto& pattern = runs.emplace_back();
+      pattern.set_start_line(x ? source.get_offset_x() : source.get_offset_y());
+      pattern.set_step_length(pitch);
+    }
+    axis.setTrackSource(x, std::move(runs), finite);
+  }
+  layer.set_track_axis(axis);
 }
 
 void RTInterface::wrapRoutingDesignRule(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer)
@@ -2517,31 +2631,38 @@ void RTInterface::outputTrackGrid()
       RTLOG.error(Loc::current(), "Can not find idb routing layer ", layer_name);
     }
 
-    const auto backfill = [&](idb::IdbTrackDirection direction, const std::vector<ScaleGrid>& scale_grid_list) {
-      const auto matches = [&](idb::IdbTrackGrid* grid) {
-        if (grid == nullptr || grid->get_track() == nullptr || grid->get_track()->get_direction() != direction) {
-          return false;
-        }
-        const auto layers = grid->get_layer_list();
-        return std::ranges::find(layers, idb_layer) != layers.end();
-      };
-      if (std::ranges::any_of(idb_routing_layer->get_track_grid_list(), matches) || std::ranges::any_of(idb_track_grid_list->get_track_grid_list(), matches)) {
-        return;
-      }
-      for (const ScaleGrid& scale_grid : scale_grid_list) {
-        idb::IdbTrackGrid* idb_track_grid = idb_track_grid_list->add_track_grid();
-        idb::IdbTrack* idb_track = idb_track_grid->get_track();
-        idb_track->set_direction(direction);
-        idb_track->set_start(scale_grid.get_start_line());
-        idb_track->set_pitch(scale_grid.get_step_length());
-        idb_track_grid->set_track_number(scale_grid.get_step_num() + 1);
-        idb_track_grid->add_layer_list(idb_layer);
-        idb_routing_layer->add_track_grid(idb_track_grid);
-      }
-    };
-    backfill(idb::IdbTrackDirection::kDirectionY, routing_layer.get_track_axis().get_y_grid_list());
-    backfill(idb::IdbTrackDirection::kDirectionX, routing_layer.get_track_axis().get_x_grid_list());
+    backfillTrackAxis(routing_layer, *idb_routing_layer, *idb_track_grid_list);
   }
+}
+
+void RTInterface::backfillTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList& records)
+{
+  const auto backfill = [&](idb::IdbTrackDirection direction, const std::vector<ScaleGrid>& scale_grid_list) {
+    const auto matches = [&](idb::IdbTrackGrid* grid) {
+      if (grid == nullptr || grid->get_track() == nullptr || grid->get_track()->get_direction() != direction) {
+        return false;
+      }
+      const auto layers = grid->get_layer_list();
+      return std::ranges::find(layers, &source) != layers.end();
+    };
+    if (std::ranges::any_of(source.get_track_grid_list(),
+                            [direction](auto* grid) { return grid && grid->get_track() && grid->get_track()->get_direction() == direction; })
+        || std::ranges::any_of(records.get_track_grid_list(), matches)) {
+      return;
+    }
+    for (const ScaleGrid& scale_grid : scale_grid_list) {
+      idb::IdbTrackGrid* idb_track_grid = records.add_track_grid();
+      idb::IdbTrack* idb_track = idb_track_grid->get_track();
+      idb_track->set_direction(direction);
+      idb_track->set_start(scale_grid.get_start_line());
+      idb_track->set_pitch(scale_grid.get_step_length());
+      idb_track_grid->set_track_number(scale_grid.get_step_num() + 1);
+      idb_track_grid->add_layer_list(&source);
+      source.add_track_grid(idb_track_grid);
+    }
+  };
+  backfill(idb::IdbTrackDirection::kDirectionY, routing_layer.get_track_axis().get_y_grid_list());
+  backfill(idb::IdbTrackDirection::kDirectionX, routing_layer.get_track_axis().get_x_grid_list());
 }
 
 void RTInterface::outputGCellGrid()
@@ -2684,7 +2805,10 @@ void RTInterface::outputNetList(bool release_routes)
           const auto& layer_vias = vias.at(below);
           const auto& master = segment.get_via_master_idx();
           const auto via_idx = master.get_via_idx();
-          const auto selected = master.get_below_layer_idx() == below && via_idx >= 0 && size_t(via_idx) < layer_vias.size() ? via_idx : 0;
+          if (master.isValid() && (master.get_below_layer_idx() != below || via_idx < 0 || size_t(via_idx) >= layer_vias.size())) {
+            RTLOG.error(Loc::current(), "Invalid explicit via master for layer ", below, ", master layer ", master.get_below_layer_idx(), ", index ", via_idx);
+          }
+          const auto selected = master.isValid() ? via_idx : 0;
           const auto& [via, top_layer] = layer_vias.at(selected);
           if (!via) {
             RTLOG.error(Loc::current(), "Can not find idb via ", database.get_layer_via_master_list()[below][selected].get_via_name());

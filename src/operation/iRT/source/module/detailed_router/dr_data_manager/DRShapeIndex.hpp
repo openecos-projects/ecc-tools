@@ -21,6 +21,7 @@
 #include <optional>
 #include <unordered_map>
 
+#include "../../../../../../database/interaction/RT_DRC/ids.hpp"
 #include "DataManager.hpp"
 #include "EXTLayerRect.hpp"
 #include "NetShape.hpp"
@@ -43,6 +44,8 @@ class DRShapeIndex
     Segment<LayerCoord>* segment = nullptr;
     EXTLayerRect* patch = nullptr;
     std::vector<LayerRect> rect_list;
+    // Box-local conversions expire with the borrowed geometry on removeNet/clear.
+    mutable std::vector<ids::Shape> ids_shapes;
   };
 
   bool isBuilt() const { return _built; }
@@ -81,7 +84,7 @@ class DRShapeIndex
     }
     const LayerRect rect = patch->getRealLayerRect();
     addRoutingShape(net_idx, NetShape(net_idx, rect, true));
-    addShape({net_idx, nullptr, patch, {rect}});
+    addShape({net_idx, nullptr, patch, {rect}, {}});
   }
 
   void build(bool immutable = false)

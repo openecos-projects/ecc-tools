@@ -35,6 +35,56 @@ struct DREndTarget
   int32_t x = 0;
   int32_t y = 0;
   int32_t z = 0;
+  uint32_t id = kInvalidDRNodeId;
+  double delta = 0;
+};
+
+// Reverse-search labels scoped to the current reverse epoch.
+struct DRReverseSearch
+{
+  struct Label
+  {
+    double dist;
+    uint32_t epoch;
+    uint32_t settled;
+  };
+  struct Item
+  {
+    double dist;
+    uint32_t id;
+    bool operator<(const Item& other) const { return dist > other.dist; }
+  };
+  std::vector<Label> labels;
+  std::vector<Item> heap;
+  uint32_t epoch = 0;
+
+  void begin(uint32_t nodes, size_t targets, uint32_t budget)
+  {
+    if (labels.size() < nodes)
+      labels.resize(nodes);
+    if (++epoch == 0) {
+      std::ranges::fill(labels, Label{});
+      epoch = 1;
+    }
+    heap.clear();
+    heap.reserve(targets + 5ULL * std::min(nodes, budget));
+  }
+
+  void relax(uint32_t id, double dist)
+  {
+    auto& label = labels[id];
+    if (label.epoch == epoch && label.dist <= dist)
+      return;
+    label = {dist, epoch, 0};
+    heap.push_back({dist, id});
+    std::push_heap(heap.begin(), heap.end());
+  }
+
+  void pop()
+  {
+    std::pop_heap(heap.begin(), heap.end());
+    heap.pop_back();
+  }
 };
 
 struct DRAPViaConstraint
@@ -51,6 +101,8 @@ class DRRouteState
   std::vector<std::vector<uint32_t>>& get_end_node_list_list() { return _end_node_list_list; }
   std::vector<uint32_t>& get_path_node_list() { return _path_node_list; }
   std::vector<Segment<LayerCoord>>& get_routing_segment_list() { return _routing_segment_list; }
+  DRReverseSearch& get_reverse_search() { return _reverse_search; }
+  std::vector<DREndTarget>& get_active_targets() { return _active_targets; }
   const std::vector<DREndTarget>& get_active_targets() const { return _active_targets; }
   void set_curr_route_task(DRTask* curr_route_task) { _curr_route_task = curr_route_task; }
 
@@ -104,7 +156,7 @@ class DRRouteState
         }
         int32_t z, x, y;
         graph.decodeId(id, z, x, y);
-        _active_targets.push_back({graph.xCoord(x), graph.yCoord(y), z});
+        _active_targets.push_back({graph.xCoord(z, x), graph.yCoord(z, y), z, id});
       }
     }
   }
@@ -237,6 +289,7 @@ class DRRouteState
   bool _has_ta_guide = false;
   std::vector<uint64_t> _ta_guide_layer_mask;
   DRPathOpenQueue _open_queue;
+  DRReverseSearch _reverse_search;
   uint32_t _path_head_node_id = kInvalidDRNodeId;
   int32_t _end_node_list_idx = -1;
 };

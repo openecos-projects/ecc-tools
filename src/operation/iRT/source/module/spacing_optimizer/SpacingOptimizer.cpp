@@ -2281,17 +2281,21 @@ SpacingOptimizerStats SpacingOptimizer::optimize(const SpacingOptimizerConfig& c
     if (idx < cfg.bottom_routing_layer_idx || idx > cfg.top_routing_layer_idx) {
       continue;
     }
-    auto& grids = layer.getPreferTrackGridList();
-    const auto grid = std::ranges::max_element(grids, {}, &ScaleGrid::get_step_num);
-    auto& cut_grids = layer.getNonPreferTrackGridList();
-    const auto cut_grid = std::ranges::max_element(cut_grids, {}, &ScaleGrid::get_step_num);
-    const bool has_cut_grid = cut_grid != cut_grids.end() && cut_grid->get_step_length() > 0;
+    const auto tracks = RTDM.getLandingTracks(idx, layer.isPreferH(), INT32_MIN, INT32_MAX);
+    int64_t step = tracks.size() < 2 ? 0 : int64_t{tracks[1]} - tracks[0];
+    for (size_t i = 2; i < tracks.size(); ++i) {
+      if (int64_t{tracks[i]} - tracks[i - 1] != step) {
+        step = 0;
+        break;
+      }
+    }
+    const int32_t cut_step = step > INT32_MAX ? 0 : static_cast<int32_t>(step);
     const auto width = layer.get_min_width();
-    const int32_t pitch = grid != grids.end() && grid->get_step_length() > 0 ? grid->get_step_length() : RTDM.getOnlyPitch();
+    const int32_t pitch = RTDM.getLayerPitch(idx);
     max_pitch = std::max(max_pitch, pitch);
     rules.push_back({idx, layer.isPreferH(), pitch, width, layer.getPRLSpacing(width), layer.get_eol_spacing(), layer.get_notch_spacing(),
                      db.get_manufacture_grid(), db.get_die().get_real_rect(), [&layer](int32_t w) { return layer.getPRLSpacing(w); },
-                     has_cut_grid ? cut_grid->get_start_line() : 0, has_cut_grid ? cut_grid->get_step_length() : 0});
+                     cut_step ? tracks.front() : 0, cut_step});
     obstacles.try_emplace(idx);
   }
 

@@ -39,13 +39,13 @@
 #include "DRCEngine.hpp"
 #include "GDSPlotter.hpp"
 #include "Monitor.hpp"
-#include "PatchGeometry.hpp"
 #include "PABox.hpp"
 #include "PABoxId.hpp"
 #include "PAComParam.hpp"
 #include "PAIterParam.hpp"
 #include "PANet.hpp"
 #include "PANode.hpp"
+#include "PatchGeometry.hpp"
 #include "PlanarCoord.hpp"
 #include "RTHeader.hpp"
 #include "RTInterface.hpp"
@@ -77,9 +77,33 @@ LayerRect toPALayerRect(const ids::Shape& shape)
   return LayerRect(PlanarRect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y), shape.layer_idx);
 }
 
-bool hasFullOnTrackAccessPoint(const std::vector<AccessPoint>& points)
+// Subtract open obstacles from closed center domains, retaining legal lines
+// and points even when a pin or a gap is exactly the size of the landing.
+void clipLandingRegions(std::vector<PlanarRect>& regions, const std::vector<PlanarRect>& obstacles)
 {
-  return std::ranges::any_of(points, [](const AccessPoint& point) { return point.get_init_cost() == 0.0; });
+  std::vector<PlanarRect> next;
+  for (const auto& o : obstacles) {
+    next.clear();
+    for (const auto& r : regions) {
+      if (!RTUTIL.isOpenOverlap(r, o)) {
+        next.push_back(r);
+        continue;
+      }
+      const auto l = r.get_ll_x(), b = r.get_ll_y(), u = r.get_ur_x(), t = r.get_ur_y();
+      if (l <= o.get_ll_x())
+        next.emplace_back(l, b, o.get_ll_x(), t);
+      if (u >= o.get_ur_x())
+        next.emplace_back(o.get_ur_x(), b, u, t);
+      const auto x1 = std::max(l, o.get_ll_x()), x2 = std::min(u, o.get_ur_x());
+      if (b <= o.get_ll_y())
+        next.emplace_back(x1, b, x2, o.get_ll_y());
+      if (t >= o.get_ur_y())
+        next.emplace_back(x1, o.get_ur_y(), x2, t);
+    }
+    regions.swap(next);
+    if (regions.empty())
+      break;
+  }
 }
 
 double getMinInitCost(const PAPin& pin)
@@ -107,9 +131,8 @@ bool needsBoundaryRecovery(const PAPin& pin, const AccessPoint& selected, const 
       || (box_rect.get_ur_y() < die_rect.get_ur_y() && box_rect.get_ur_y() - y < detection_distance)) {
     return true;
   }
-  return std::ranges::any_of(pin.get_access_point_list(), [&](const AccessPoint& ap) {
-    return ap.get_init_cost() == min_init_cost && !RTUTIL.isInside(box_rect, ap.get_real_coord());
-  });
+  return std::ranges::any_of(pin.get_access_point_list(),
+                             [&](const AccessPoint& ap) { return ap.get_init_cost() == min_init_cost && !RTUTIL.isInside(box_rect, ap.get_real_coord()); });
 }
 
 }  // namespace
@@ -461,6 +484,7 @@ struct PANodeStorage
 
 struct PinAccessor::PAWorkerScratch
 {
+  ViaCostScratch via_cost;
   PANodeStorage nodes;
   PANodeNetOverflowPool node_net_overflow_pool;
   PABoxDRCCache drc;
@@ -502,6 +526,9 @@ void PinAccessor::PAWorkerScratch::releaseBox()
 {
   node_net_overflow_pool.reset(0);
   drc.clear();
+  clearPAScratchVector(via_cost.candidate);
+  clearPAScratchVector(via_cost.result);
+  clearPAScratchVector(via_cost.fixed_hits);
   clearPAScratchVector(task_shapes);
   clearPAScratchVector(route_result_shapes);
   clearPAScratchVector(ap_via_result_shapes);
@@ -568,7 +595,7 @@ PinAccessor* PinAccessor::_pa_instance = nullptr;
 
 void PinAccessor::routePAModel(PAModel& pa_model)
 {
-  int32_t cost_unit = RTDM.getOnlyPitch();
+  int32_t cost_unit = RTDM.getReferencePitch();
   double prefer_wire_unit = 1;
   double non_prefer_wire_unit = 2.5 * prefer_wire_unit;
   double via_unit = 2 * non_prefer_wire_unit * cost_unit;
@@ -643,8 +670,7 @@ void PinAccessor::routePABoxMap(PAModel& pa_model)
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void PinAccessor::routePABoxList(PAModel& pa_model, const std::vector<PABoxId>& pa_box_id_list,
-                                 std::vector<PAWorkerScratch>& worker_scratch)
+void PinAccessor::routePABoxList(PAModel& pa_model, const std::vector<PABoxId>& pa_box_id_list, std::vector<PAWorkerScratch>& worker_scratch)
 {
   if (pa_box_id_list.empty()) {
     return;
@@ -743,36 +769,244 @@ void PinAccessor::routePABox(PABox& pa_box, PAWorkerScratch& scratch)
     for (int32_t task_idx : routing_task_list) {
       PATask* routing_task = &pa_box.get_pa_task_list()[task_idx];
       removeTaskResult(pa_box, routing_task);
-      routePATask(pa_box, routing_task, scratch);
+      if (!routePATask(pa_box, routing_task, scratch)) {
+        RTLOG.error(Loc::current(), "No PA path in box (", pa_box.get_pa_box_id().get_x(), ",", pa_box.get_pa_box_id().get_y(), "), net ",
+                    routing_task->get_net_idx(), ", pin ", routing_task->get_pa_pin()->get_pin_idx(), ", task ", task_idx, "!");
+      }
       patchPATask(pa_box, routing_task, scratch);
       routing_task->addRoutedTimes();
     }
     updateRouteViolationList(pa_box, scratch);
-    updateAccessPoint(pa_box);
+    updateAccessPoint(pa_box, pa_box.get_task_order_list());
     updateBestResult(pa_box);
     updateTaskSchedule(pa_box, routing_task_list, routing_rounds);
     routing_rounds++;
   }
   if (routing_rounds > 0) {
+    if (!pa_box.get_best_result().get_route_violation_list().empty())
+      repairAccessConflicts(pa_box);
     selectBestResult(pa_box);
   }
 }
 
-void PinAccessor::routePATask(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch)
+std::vector<std::vector<AccessPoint>> PinAccessor::getJointAccessCombinations(PABox& box, const std::vector<int32_t>& cluster)
+{
+  struct Option
+  {
+    AccessPoint ap;
+    std::vector<NetShape> shapes;
+    ViaConflictCost cost;
+  };
+  std::vector<std::vector<Option>> options(cluster.size());
+  ViaCostScratch scratch;
+  for (size_t i = 0; i < cluster.size(); ++i) {
+    auto& task = box.get_pa_task_list()[cluster[i]];
+    auto& choices = options[i];
+    for (const auto* source : task.get_source_access_points()) {
+      if (source->get_landing_tier() == PALandingTier::kUncertifiedFallback)
+        continue;
+      for (auto via : source->get_candidate_via_list()) {
+        const auto below = via.get_below_layer_idx();
+        const auto& pt = source->get_real_coord();
+        Segment<LayerCoord> segment({pt, below}, {pt, below + 1}, via);
+        const ViaConflictCost cost = getViaMasterCost(box, task.get_net_idx(), segment, scratch);
+        auto& choice = choices.emplace_back(*source, scratch.candidate, cost);
+        choice.ap.set_candidate_via_list({via});
+      }
+    }
+    if (choices.empty())
+      return {};
+    std::ranges::sort(choices, [](const Option& a, const Option& b) {
+      const auto key = [](const Option& o) {
+        return std::tuple{o.cost,
+                          o.ap.get_init_cost(),
+                          o.ap.get_landing_tier(),
+                          o.ap.get_layer_idx(),
+                          o.ap.get_real_x(),
+                          o.ap.get_real_y(),
+                          candidateViaRank(o.ap.get_candidate_via_list().front())};
+      };
+      return key(a) < key(b);
+    });
+    // Keep spatial alternatives before filling the remaining slots with other masters.
+    std::set<LayerCoord, CmpLayerCoordByXASC> coords;
+    std::vector<Option> unique, extra;
+    for (auto& choice : choices)
+      (coords.insert(choice.ap.getRealLayerCoord()).second ? unique : extra).push_back(std::move(choice));
+    for (auto& choice : extra)
+      unique.push_back(std::move(choice));
+    choices = std::move(unique);
+    if (choices.size() > 8)
+      choices.resize(8);
+  }
+  struct Trial
+  {
+    std::vector<AccessPoint> points;
+    ViaConflictCost pair_cost;
+    ViaConflictCost env_cost;
+    double init_cost;
+  };
+  std::vector<Trial> trials;
+  std::vector<const Option*> selected;
+  const auto enumerate = [&](auto&& self, ViaConflictCost pairs, ViaConflictCost env, double init) -> void {
+    if (selected.size() == options.size()) {
+      auto& trial = trials.emplace_back();
+      trial.pair_cost = pairs;
+      trial.env_cost = env;
+      trial.init_cost = init;
+      for (const auto* option : selected)
+        trial.points.push_back(option->ap);
+      return;
+    }
+    for (const auto& option : options[selected.size()]) {
+      ViaConflictCost cost = pairs;
+      for (const auto* prior : selected) {
+        for (const auto& shape : prior->shapes)
+          cost += getViaShapeCost(option.shapes, shape.get_is_routing(), shape.get_layer_idx(), shape);
+      }
+      ViaConflictCost next_env = env;
+      next_env += option.cost;
+      selected.push_back(&option);
+      self(self, cost, next_env, init + option.ap.get_init_cost());
+      selected.pop_back();
+    }
+  };
+  enumerate(enumerate, {}, {}, 0.0);
+  std::stable_sort(trials.begin(), trials.end(), [](const Trial& a, const Trial& b) {
+    return std::tie(a.pair_cost, a.env_cost, a.init_cost) < std::tie(b.pair_cost, b.env_cost, b.init_cost);
+  });
+  std::vector<std::vector<AccessPoint>> combinations;
+  for (auto& trial : trials) {
+    combinations.push_back(std::move(trial.points));
+    if (combinations.size() == 64)
+      break;
+  }
+  return combinations;
+}
+
+void PinAccessor::repairAccessConflicts(PABox& box)
+{
+  auto& best = box.get_best_result();
+  auto& current = box.get_curr_result();
+  auto& tasks = box.get_pa_task_list();
+  std::set<std::vector<int32_t>> clusters;
+  for (const auto& violation : best.get_route_violation_list()) {
+    if (!isPinAccessViolation(violation.get_violation_type()))
+      continue;
+    const auto pitch = RTDM.getViolationPitch(violation);
+    std::vector<int32_t> nearby;
+    for (const auto& task : tasks) {
+      if (!task.get_pa_pin()->get_is_core() || !violation.get_violation_net_set().contains(task.get_net_idx()))
+        continue;
+      const auto& coord = best.get_task_result_list()[task.get_task_idx()].get_access_point().get_real_coord();
+      if (nearPinAccess(violation.get_violation_shape().get_real_rect(), {coord, coord}, pitch))
+        nearby.push_back(task.get_task_idx());
+    }
+    if (nearby.size() >= 2 && nearby.size() <= 3)
+      clusters.insert(nearby);
+  }
+  if (clusters.empty())
+    return;
+  // Two markers sharing one terminal can require a simultaneous three-pin move.
+  std::map<int32_t, std::set<int32_t>> neighbors;
+  for (const auto& group : clusters) {
+    if (group.size() != 2)
+      continue;
+    neighbors[group[0]].insert(group[1]);
+    neighbors[group[1]].insert(group[0]);
+  }
+  for (const auto& [id, adjacent] : neighbors) {
+    if (adjacent.size() != 2)
+      continue;
+    std::vector<int32_t> triple{id, *adjacent.begin(), *adjacent.rbegin()};
+    std::ranges::sort(triple);
+    clusters.insert(std::move(triple));
+  }
+  // The graph still represents the last round. Rebase it once on the saved best.
+  const auto restore = [&](PATask& task) {
+    const int id = task.get_task_idx();
+    auto& result = current.get_task_result_list()[id];
+    result = best.get_task_result_list()[id];
+    task.set_selected_access_point(&result.get_access_point());
+    for (auto& segment : result.get_segment_list())
+      updateRectToEnvironment(box, ChangeType::kAdd, task.get_net_idx(), segment, false);
+    for (auto& patch : result.get_patch_list())
+      updateRectToEnvironment(box, ChangeType::kAdd, task.get_net_idx(), patch, true, false);
+  };
+  for (auto& task : tasks)
+    removeTaskResult(box, &task);
+  for (auto& task : tasks)
+    restore(task);
+  current.get_route_violation_list() = best.get_route_violation_list();
+  for (const auto& cluster : clusters) {
+    if (best.get_route_violation_list().empty())
+      break;
+    const auto rip_up = [&]() {
+      for (int id : cluster) {
+        removeTaskResult(box, &tasks[id]);
+        current.get_task_result_list()[id] = PATaskResult{};
+      }
+    };
+    rip_up();
+    auto combinations = getJointAccessCombinations(box, cluster);
+    PAWorkerScratch trial;
+    for (auto& combination : combinations) {
+      // Isolate DRC shape versions and cluster caches. Never add trial violations
+      // to the persistent history costs on the graph.
+      trial.drc.clear();
+      trial.task_shapes.clear();
+      trial.task_shapes.resize(tasks.size());
+      bool complete = true;
+      for (size_t i = 0; i < cluster.size(); ++i) {
+        auto& task = tasks[cluster[i]];
+        auto groups = task.get_pa_group_list();
+        auto sources = task.get_source_access_points();
+        auto pinned = groups;
+        pinned.front().set_coord_list({combination[i].getRealLayerCoord()});
+        task.set_pa_group_list(std::move(pinned));
+        task.get_source_access_points() = {&combination[i]};
+        complete = routePATask(box, &task, trial);
+        if (complete)
+          patchPATask(box, &task, trial);
+        task.set_pa_group_list(std::move(groups));
+        task.get_source_access_points() = std::move(sources);
+        if (!complete)
+          break;
+      }
+      if (complete) {
+        updateAccessPoint(box, cluster);
+        updateRouteViolationList(box, trial, false);
+        updateBestResult(box, /*require_improvement=*/true);
+      }
+      rip_up();
+      for (int id : cluster)
+        tasks[id].set_selected_access_point(nullptr);
+      current.get_route_violation_list() = best.get_route_violation_list();
+      if (best.get_route_violation_list().empty())
+        break;
+    }
+    for (int id : cluster)
+      restore(tasks[id]);
+  }
+}
+
+bool PinAccessor::routePATask(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch)
 {
   if (pa_box.get_initial_routing() && pa_task->get_routed_times() == 0 && tryDirectVerticalRoute(pa_box, pa_task, scratch)) {
-    return;
+    return true;
   }
   initSingleRouteTask(pa_box, pa_task);
-  if (!routeSinglePath(pa_box)) {
-    RTLOG.error(Loc::current(), "No PA path in box (", pa_box.get_pa_box_id().get_x(), ",", pa_box.get_pa_box_id().get_y(), "), net ", pa_task->get_net_idx(),
-                ", pin ", pa_task->get_pa_pin()->get_pin_idx(), ", task ", pa_task->get_task_idx(), "!");
+  if (!routeSinglePath(pa_box, scratch)) {
+    pa_box.get_route_state().resetPath();
+    pa_box.get_route_state().resetTask();
+    return false;
   }
   pa_box.get_route_state().get_routing_segment_list() = getRoutingSegmentListByNode(pa_box.get_route_state().get_path_head_node());
   selectAccessPoint(pa_box);
   pa_box.get_route_state().resetPath();
   updateTaskResult(pa_box, scratch, getRoutingSegmentList(pa_box));
   pa_box.get_route_state().resetTask();
+  return true;
 }
 
 void PinAccessor::patchPATask(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch)
@@ -836,6 +1070,7 @@ void PinAccessor::setPAComParam(PAModel& pa_model)
 
 void PinAccessor::initSelectedViaMasters(PAModel& pa_model)
 {
+  _macro_obs_trees = buildMacroObsRTreeList();
   _selected_via_master_list_map.clear();
   for (const RoutingLayer& layer : RTDM.getDatabase().get_routing_layer_list()) {
     _selected_via_master_list_map.emplace(layer.get_layer_idx(), getSelectedViaMasterList(pa_model, layer.get_layer_idx()));
@@ -866,50 +1101,6 @@ void PinAccessor::initAccessPointList(PAModel& pa_model)
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, int32_t net_idx, PAPin& pin, bool expand_vias)
-{
-  const std::map<int32_t, std::vector<ViaMaster*>> default_vias;
-  const auto generate = [&](const auto& via_map, bool allow_raw_fallback, bool* default_blocked = nullptr) {
-    auto shapes = getLegalShapeList(net_idx, pin, via_map, allow_raw_fallback);
-    return getAccessPointList(pa_model, net_idx, pin.get_pin_idx(), shapes, default_blocked);
-  };
-
-  std::vector<AccessPoint> points;
-  if (pin.get_is_core()) {
-    bool default_blocked = false;
-    if (!expand_vias) {
-      points = generate(default_vias, false, &default_blocked);
-    }
-    const bool needs_via_expansion = expand_vias || default_blocked || points.empty() || !hasFullOnTrackAccessPoint(points);
-    if (needs_via_expansion) {
-      auto expanded = generate(_selected_via_master_list_map, false);
-      if (!expanded.empty()) {
-        points = std::move(expanded);
-        pin.set_via_candidates_expanded(true);
-      }
-    }
-    if (points.empty() && expand_vias) {
-      points = generate(default_vias, true);
-    }
-    if (points.empty()) {
-      auto shapes = getRawPinShapeList(pin);
-      points = getAccessPointList(pa_model, net_idx, pin.get_pin_idx(), shapes);
-    }
-  } else {
-    points = generate(default_vias, true);
-  }
-  AccessPoint& selected = pin.get_access_point();
-  if (expand_vias && selected.get_layer_idx() >= 0 && selected.get_real_coord() != PlanarCoord(-1, -1)
-      && std::ranges::none_of(points, [&](AccessPoint& point) { return point.getRealLayerCoord() == selected.getRealLayerCoord(); })) {
-    points.push_back(selected);
-  }
-  if (points.empty()) {
-    RTLOG.error(Loc::current(), "No access point was generated!");
-  }
-  std::ranges::sort(points, CmpLayerCoordByXASC(), [](AccessPoint& point) { return point.getRealLayerCoord(); });
-  return points;
-}
-
 struct PinAccessor::APGeometryCache
 {
   using FixedHits = std::vector<std::pair<int32_t, const EXTLayerRect*>>;
@@ -917,84 +1108,144 @@ struct PinAccessor::APGeometryCache
   std::map<LayerRect, FixedHits, CmpLayerRectByXASC> fixed_by_window;
 };
 
-std::vector<PALegalShape> PinAccessor::getLegalShapeList(int32_t net_idx, PAPin& pa_pin,
-                                                        const std::map<int32_t, std::vector<ViaMaster*>>& selected_via_master_list_map,
-                                                        bool allow_raw_fallback)
+namespace {
+using PinLayerShapes = std::pair<int32_t, std::vector<EXTLayerRect>>;
+
+std::vector<PinLayerShapes> orderedPinLayers(const PAPin& pin)
 {
-  std::vector<std::pair<int32_t, std::vector<EXTLayerRect>>> routing_pin_shape_list;
-  {
-    for (const EXTLayerRect& routing_shape : pa_pin.get_routing_shape_list()) {
-      int32_t layer_idx = routing_shape.get_layer_idx();
-      auto layer = std::ranges::find(routing_pin_shape_list, layer_idx, &decltype(routing_pin_shape_list)::value_type::first);
-      if (layer == routing_pin_shape_list.end()) {
-        routing_pin_shape_list.emplace_back(layer_idx, std::vector<EXTLayerRect>{routing_shape});
-      } else {
-        layer->second.push_back(routing_shape);
-      }
-    }
-    if (pa_pin.get_is_core()) {
-      std::ranges::sort(routing_pin_shape_list, [](const std::pair<int32_t, std::vector<EXTLayerRect>>& a,
-                                                   const std::pair<int32_t, std::vector<EXTLayerRect>>& b) { return a.first > b.first; });
-    } else {
-      // macro/pad pin 优先使用开口方向对应的连接层, 使 AP 的 prefer 方向与 pin 的开口方向一致
-      int32_t preferred_conn_layer_idx = pa_pin.get_preferred_conn_layer_idx();
-      if (preferred_conn_layer_idx != -1) {
-        std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-        if (routing_layer_list[preferred_conn_layer_idx].get_prefer_direction() != pa_pin.get_preferred_escape_direction()) {
-          preferred_conn_layer_idx = -1;
-        }
-      }
-      std::ranges::sort(routing_pin_shape_list,
-                        [preferred_conn_layer_idx](const std::pair<int32_t, std::vector<EXTLayerRect>>& a,
-                                                   const std::pair<int32_t, std::vector<EXTLayerRect>>& b) {
-                          bool a_is_preferred = (a.first == preferred_conn_layer_idx);
-                          bool b_is_preferred = (b.first == preferred_conn_layer_idx);
-                          if (a_is_preferred != b_is_preferred) {
-                            return a_is_preferred;
-                          }
-                          return (a.first % 2 != 0 && b.first % 2 == 0) || (a.first % 2 == b.first % 2 && a.first > b.first);
-                        });
-    }
+  std::vector<PinLayerShapes> layers;
+  for (const auto& shape : pin.get_routing_shape_list()) {
+    const int32_t idx = shape.get_layer_idx();
+    auto it = std::ranges::find(layers, idx, &PinLayerShapes::first);
+    if (it == layers.end())
+      layers.emplace_back(idx, std::vector<EXTLayerRect>{shape});
+    else
+      it->second.push_back(shape);
   }
-  std::vector<PALegalShape> legal_shape_list;
-  for (auto& [routing_layer_idx, pin_shape_list] : routing_pin_shape_list) {
-    if (selected_via_master_list_map.empty()) {
-      legal_shape_list = getPlanarLegalShapeList(net_idx, pin_shape_list, nullptr, pa_pin.get_is_core());
-    } else {
-      auto iter = selected_via_master_list_map.find(routing_layer_idx);
-      if (iter == selected_via_master_list_map.end()) {
-        continue;
-      }
-      APGeometryCache geometry_cache;
-      APGeometryCache* cache = iter->second.size() > 1 ? &geometry_cache : nullptr;
-      for (ViaMaster* via_master : iter->second) {
-        for (PALegalShape& legal_shape : getPlanarLegalShapeList(net_idx, pin_shape_list, via_master, true, cache)) {
-          legal_shape_list.push_back(legal_shape);
-        }
-      }
-    }
-    if (!legal_shape_list.empty()) {
-      break;
-    }
+  if (pin.get_is_core()) {
+    std::ranges::sort(layers, std::greater<>(), &PinLayerShapes::first);
+    return layers;
   }
-  if (!legal_shape_list.empty() || !allow_raw_fallback || !selected_via_master_list_map.empty()) {
-    return legal_shape_list;
-  }
-  return getRawPinShapeList(pa_pin);
+
+  const auto& routing = RTDM.getDatabase().get_routing_layer_list();
+  const auto& config = RTDM.getConfig();
+  const auto direction = pin.get_preferred_escape_direction();
+  const auto rank = [&](const PinLayerShapes& layer) {
+    const int32_t idx = layer.first;
+    const bool in_range = idx >= config.bottom_routing_layer_idx && idx <= config.top_routing_layer_idx;
+    const bool matches = direction != Direction::kNone && routing.at(idx).get_prefer_direction() == direction;
+    const bool preferred = idx == pin.get_preferred_conn_layer_idx() && (in_range || matches);
+    return std::tuple{preferred, in_range, matches, idx};
+  };
+  std::ranges::sort(layers, std::greater<>(), rank);
+  return layers;
 }
 
-std::vector<PALegalShape> PinAccessor::getRawPinShapeList(PAPin& pa_pin)
+bool inPrimaryGCell(const PlanarCoord& coord, const ScaleAxis& axis, const BoundingBox& bounds, const PlanarCoord& grid, int32_t lb_x, int32_t lb_y)
 {
-  std::vector<PALegalShape> legal_shape_list;
-  legal_shape_list.reserve(pa_pin.get_routing_shape_list().size());
-  for (const EXTLayerRect& routing_shape : pa_pin.get_routing_shape_list()) {
-    legal_shape_list.push_back({LayerRect(routing_shape.get_real_rect(), routing_shape.get_layer_idx()), ViaMasterIdx()});
+  return RTUTIL.getGCellGridLB(coord.get_x(), axis.get_x_grid_list()) == lb_x && RTUTIL.getGCellGridLB(coord.get_y(), axis.get_y_grid_list()) == lb_y
+         && RTUTIL.getGCellGridCoordByBBox(coord, axis, bounds) == grid;
+}
+}  // namespace
+
+std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, int32_t net_idx, PAPin& pin, bool expand_vias)
+{
+  const auto layers = orderedPinLayers(pin);
+  auto& db = RTDM.getDatabase();
+  const auto& config = RTDM.getConfig();
+  const int32_t bottom = config.bottom_routing_layer_idx;
+  const int32_t top = config.top_routing_layer_idx;
+  const auto generate = [&](bool use_selected_vias, PALandingTier tier) -> std::vector<AccessPoint> {
+    for (const auto& [layer, shapes] : layers) {
+      std::vector<PALegalShape> legal;
+      auto mode = PALandingMode::kViaMaster;
+      if (!use_selected_vias || _selected_via_master_list_map.empty()) {
+        const auto plan = selectPinEscapePlan(pin.get_is_core(), layer, bottom, top, db.get_routing_layer_list().size());
+        ViaMaster* master = nullptr;
+        if (plan.isPlanar()) {
+          mode = PALandingMode::kPlanarWire;
+        } else {
+          const auto below = *plan.first_via_below_layer_idx;
+          auto& vias = db.get_layer_via_master_list();
+          if (size_t(below) >= vias.size() || vias[below].empty())
+            continue;
+          master = &vias[below].front();
+        }
+        legal = getPlanarLegalShapeList(net_idx, shapes, master, mode, nullptr, tier);
+      } else {
+        auto iter = _selected_via_master_list_map.find(layer);
+        if (iter == _selected_via_master_list_map.end())
+          continue;
+        APGeometryCache geometry_cache;
+        APGeometryCache* cache = iter->second.size() > 1 ? &geometry_cache : nullptr;
+        for (ViaMaster* master : iter->second) {
+          const int other = master->get_below_enclosure().get_layer_idx() == layer ? master->get_above_enclosure().get_layer_idx()
+                                                                                   : master->get_below_enclosure().get_layer_idx();
+          if ((layer <= bottom && other < layer) || (layer >= top && other > layer))
+            continue;
+          auto regions = getPlanarLegalShapeList(net_idx, shapes, master, mode, cache, tier);
+          legal.insert(legal.end(), regions.begin(), regions.end());
+        }
+      }
+      auto points = getAccessPointList(pa_model, net_idx, pin.get_pin_idx(), legal, mode);
+      if (!points.empty())
+        return points;
+    }
+    return {};
+  };
+  std::vector<AccessPoint> points;
+  if (!expand_vias || !pin.get_is_core()) {
+    points = generate(false, PALandingTier::kEnclosureInPin);
   }
-  return legal_shape_list;
+  if (pin.get_is_core() && (expand_vias || std::ranges::count_if(points, [](const AccessPoint& ap) { return ap.get_init_cost() == 0; }) < 2)) {
+    auto strict = generate(true, PALandingTier::kEnclosureInPin);
+    auto extended = generate(true, PALandingTier::kCutInPin);
+    // A given coordinate has one source node. Keep only the best tier's masters.
+    std::map<LayerCoord, AccessPoint, CmpLayerCoordByXASC> merged;
+    for (auto* list : {&strict, &points, &extended}) {
+      for (auto& ap : *list)
+        merged.try_emplace(ap.getRealLayerCoord(), std::move(ap));
+    }
+    points.clear();
+    for (auto& [coord, ap] : merged)
+      points.push_back(std::move(ap));
+    pin.set_via_candidates_expanded(true);
+    if (points.empty()) {
+      // Only a full-enclosure landing can be retained after failed clipping.
+      points = generate(true, PALandingTier::kUncertifiedFallback);
+    }
+  }
+  AccessPoint& selected = pin.get_access_point();
+  if (expand_vias && selected.get_layer_idx() >= 0 && selected.get_real_coord() != PlanarCoord(-1, -1)
+      && std::ranges::none_of(points, [&](AccessPoint& point) { return point.getRealLayerCoord() == selected.getRealLayerCoord(); })) {
+    points.push_back(selected);
+  }
+  // Exhaust inset landings on every layer before allowing a raw pin boundary.
+  for (bool inset : {true, false}) {
+    if (!points.empty())
+      break;
+    for (const auto& [layer, shapes] : layers) {
+      std::vector<PALegalShape> legal;
+      if (inset) {
+        legal = getPlanarLegalShapeList(net_idx, shapes, nullptr, PALandingMode::kPlanarWire, nullptr, PALandingTier::kUncertifiedFallback);
+      } else {
+        for (const auto& shape : shapes)
+          legal.push_back({LayerRect(shape.get_real_rect(), layer), ViaMasterIdx(), PALandingTier::kUncertifiedFallback});
+      }
+      points = getAccessPointList(pa_model, net_idx, pin.get_pin_idx(), legal, PALandingMode::kPlanarWire);
+      if (!points.empty())
+        break;
+    }
+  }
+  if (points.empty()) {
+    RTLOG.error(Loc::current(), "No in-die access coordinate for net ", net_idx, ", pin ", pin.get_pin_idx(), "!");
+  }
+  std::ranges::sort(points, CmpLayerCoordByXASC(), [](AccessPoint& point) { return point.getRealLayerCoord(); });
+  return points;
 }
 
 std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* via_master,
-                                                             bool use_exact_enclosure, APGeometryCache* cache)
+                                                               PALandingMode mode, APGeometryCache* cache, PALandingTier tier)
 {
   if (pin_shape_list.empty()) {
     RTLOG.error(Loc::current(), "The pin_shape_list is empty!");
@@ -1008,18 +1259,27 @@ std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_
     RTLOG.error(Loc::current(), "The pin layer index is out of range: ", curr_layer_idx);
     return {};
   }
-  const PlanarRect enclosure = via_master == nullptr ? getDefaultAccessEnclosure(curr_layer_idx, curr_layer_idx)
-                                                     : getViaEnclosure(*via_master, curr_layer_idx);
+  const PlanarRect enclosure = getAccessEnclosure(curr_layer_idx, curr_layer_idx, via_master, mode);
   const int32_t half_min_width = routing_layer_list[curr_layer_idx].get_min_width() / 2;
-  const int32_t shrink_x = std::max(half_min_width, enclosure.getXSpan() / 2);
-  const int32_t shrink_y = std::max(half_min_width, enclosure.getYSpan() / 2);
-  const auto insets = use_exact_enclosure
-                          ? std::array{std::max(half_min_width, -enclosure.get_ll_x()), std::max(half_min_width, -enclosure.get_ll_y()),
-                                       std::max(half_min_width, enclosure.get_ur_x()), std::max(half_min_width, enclosure.get_ur_y())}
-                          : std::array{shrink_x, shrink_y, shrink_x, shrink_y};
-  const bool enclosure_contained_in_pin
-      = insets[0] >= -enclosure.get_ll_x() && insets[1] >= -enclosure.get_ll_y()
-        && insets[2] >= enclosure.get_ur_x() && insets[3] >= enclosure.get_ur_y();
+  std::array insets{std::max(half_min_width, -enclosure.get_ll_x()), std::max(half_min_width, -enclosure.get_ll_y()),
+                    std::max(half_min_width, enclosure.get_ur_x()), std::max(half_min_width, enclosure.get_ur_y())};
+  const bool cut_only = tier == PALandingTier::kCutInPin;
+  if (cut_only && !via_master)
+    return {};
+  if (via_master) {
+    if (via_master->get_cut_shape_list().empty() || !via_master->get_via_master_idx().isValid())
+      return {};
+    if (cut_only)
+      insets.fill(0);
+    // Keep cuts inside the pin even if a master's cuts extend past its enclosure.
+    for (const auto& cut : via_master->get_cut_shape_list()) {
+      insets[0] = std::max(insets[0], -cut.get_ll_x());
+      insets[1] = std::max(insets[1], -cut.get_ll_y());
+      insets[2] = std::max(insets[2], cut.get_ur_x());
+      insets[3] = std::max(insets[3], cut.get_ur_y());
+    }
+  }
+  const bool enclosure_contained_in_pin = !cut_only;
   const auto shrink = [&] {
     std::vector<PlanarRect> origin_pin_shapes;
     origin_pin_shapes.reserve(pin_shape_list.size());
@@ -1049,44 +1309,53 @@ std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_
   if (shrunk->empty()) {
     return {};
   }
-  std::array<int32_t, 2> obs_layer_idx_list = getAccessObstacleLayerList(curr_layer_idx, via_master);
+  const auto obs_layer_idx_list = getAccessObstacleLayerList(curr_layer_idx, via_master, mode);
   std::vector<PlanarRect> legal_rect_list = *shrunk;
-  for (int32_t obs_layer_idx : obs_layer_idx_list) {
-    std::vector<PlanarRect> obs_shape_list = getAccessObstacleList(curr_net_idx, curr_layer_idx, obs_layer_idx, pin_shape_list,
-                                                                  enclosure_contained_in_pin, *shrunk, via_master, cache);
-    if (obs_shape_list.empty()) {
+  for (int32_t layer : obs_layer_idx_list) {
+    if (via_master) {
+      const auto metal = getViaEnclosure(*via_master, layer);
+      const auto& die = RTDM.getDatabase().get_die().get_real_rect();
+      for (auto& r : legal_rect_list) {
+        r.set_ll(std::max(r.get_ll_x(), die.get_ll_x() - metal.get_ll_x()), std::max(r.get_ll_y(), die.get_ll_y() - metal.get_ll_y()));
+        r.set_ur(std::min(r.get_ur_x(), die.get_ur_x() - metal.get_ur_x()), std::min(r.get_ur_y(), die.get_ur_y() - metal.get_ur_y()));
+      }
+      std::erase_if(legal_rect_list, [](auto& rect) { return rect.isIncorrect(); });
+      if (legal_rect_list.empty())
+        return {};
+    }
+    if (tier == PALandingTier::kUncertifiedFallback)
       continue;
-    }
-    std::vector<PlanarRect> cut_rect_list = RTUTIL.getClosedCuttingRectListByBoost(legal_rect_list, obs_shape_list);
-    if (cut_rect_list.empty()) {
-      // Preserve the last nonempty candidates; obstacle clipping is not a DRC certificate.
-      break;
-    }
-    legal_rect_list = std::move(cut_rect_list);
+    auto obstacles = getAccessObstacleList(curr_net_idx, curr_layer_idx, layer, pin_shape_list, enclosure_contained_in_pin, *shrunk, via_master, mode, cache);
+    clipLandingRegions(legal_rect_list, obstacles);
+    if (legal_rect_list.empty())
+      return {};
   }
-  ViaMasterIdx via_master_idx = (via_master == nullptr ? ViaMasterIdx() : via_master->get_via_master_idx());
+  if (legal_rect_list.size() > 1) {
+    auto vertical = RTUTIL.mergeRectListByBoost(legal_rect_list, Direction::kVertical);
+    auto horizontal = RTUTIL.mergeRectListByBoost(legal_rect_list, Direction::kHorizontal);
+    legal_rect_list = std::move(vertical);
+    legal_rect_list.insert(legal_rect_list.end(), horizontal.begin(), horizontal.end());
+  }
   std::vector<PALegalShape> legal_shape_list;
-  if (legal_rect_list.size() == 1) {
-    legal_shape_list.push_back({LayerRect(legal_rect_list.front(), curr_layer_idx), via_master_idx});
-    return legal_shape_list;
-  }
-  for (PlanarRect& legal_rect : RTUTIL.mergeRectListByBoost(legal_rect_list, Direction::kVertical)) {
-    legal_shape_list.push_back({LayerRect(legal_rect, curr_layer_idx), via_master_idx});
-  }
-  for (PlanarRect& legal_rect : RTUTIL.mergeRectListByBoost(legal_rect_list, Direction::kHorizontal)) {
-    legal_shape_list.push_back({LayerRect(legal_rect, curr_layer_idx), via_master_idx});
-  }
+  for (const auto& r : legal_rect_list)
+    legal_shape_list.push_back({LayerRect(r, curr_layer_idx), via_master ? via_master->get_via_master_idx() : ViaMasterIdx(), tier});
   return legal_shape_list;
 }
 
-PlanarRect PinAccessor::getDefaultAccessEnclosure(int32_t curr_layer_idx, int32_t target_layer_idx)
+PlanarRect PinAccessor::getAccessEnclosure(int32_t curr_layer_idx, int32_t target_layer_idx, ViaMaster* via_master, PALandingMode mode)
 {
   auto& database = RTDM.getDatabase();
+  if (mode == PALandingMode::kPlanarWire) {
+    const int32_t h = database.get_routing_layer_list()[curr_layer_idx].get_min_width() / 2;
+    return PlanarRect(-h, -h, h, h);
+  }
+  if (via_master)
+    return getViaEnclosure(*via_master, target_layer_idx);
+
   const auto& layer_enclosure_map = database.get_layer_enclosure_map();
   const auto& config = RTDM.getConfig();
   const int32_t layer_num = static_cast<int32_t>(database.get_routing_layer_list().size());
-  const int32_t escape_target
-      = selectDefaultEscapeTargetLayer(curr_layer_idx, config.bottom_routing_layer_idx, config.top_routing_layer_idx, layer_num);
+  const int32_t escape_target = selectDefaultEscapeTargetLayer(curr_layer_idx, config.bottom_routing_layer_idx, config.top_routing_layer_idx, layer_num);
   if (escape_target == curr_layer_idx) {
     return layer_enclosure_map.at(target_layer_idx);
   }
@@ -1107,10 +1376,12 @@ PlanarRect PinAccessor::getDefaultAccessEnclosure(int32_t curr_layer_idx, int32_
   return layer_enclosure_map.at(target_layer_idx);
 }
 
-std::array<int32_t, 2> PinAccessor::getAccessObstacleLayerList(int32_t curr_layer_idx, ViaMaster* via_master)
+std::vector<int32_t> PinAccessor::getAccessObstacleLayerList(int32_t curr_layer_idx, ViaMaster* via_master, PALandingMode mode)
 {
+  if (mode == PALandingMode::kPlanarWire)
+    return {curr_layer_idx};
   int32_t layer_num = static_cast<int32_t>(RTDM.getDatabase().get_routing_layer_list().size());
-  std::array<int32_t, 2> obs_layer_idx_list;
+  std::vector<int32_t> obs_layer_idx_list;
   if (via_master != nullptr) {
     int32_t below_layer_idx = via_master->get_below_enclosure().get_layer_idx();
     int32_t above_layer_idx = via_master->get_above_enclosure().get_layer_idx();
@@ -1124,8 +1395,8 @@ std::array<int32_t, 2> PinAccessor::getAccessObstacleLayerList(int32_t curr_laye
     }
   } else {
     const auto& config = RTDM.getConfig();
-    obs_layer_idx_list = {curr_layer_idx, selectDefaultEscapeTargetLayer(curr_layer_idx, config.bottom_routing_layer_idx,
-                                                                       config.top_routing_layer_idx, layer_num)};
+    obs_layer_idx_list
+        = {curr_layer_idx, selectDefaultEscapeTargetLayer(curr_layer_idx, config.bottom_routing_layer_idx, config.top_routing_layer_idx, layer_num)};
   }
   for (int32_t obs_layer_idx : obs_layer_idx_list) {
     if (obs_layer_idx < 0 || obs_layer_idx >= layer_num) {
@@ -1138,27 +1409,57 @@ std::array<int32_t, 2> PinAccessor::getAccessObstacleLayerList(int32_t curr_laye
 
 std::vector<PlanarRect> PinAccessor::getAccessObstacleList(int32_t curr_net_idx, int32_t curr_layer_idx, int32_t obs_layer_idx,
                                                            const std::vector<EXTLayerRect>& pin_shape_list, bool enclosure_contained_in_pin,
-                                                           const std::vector<PlanarRect>& shrinked_rect_list, ViaMaster* via_master, APGeometryCache* cache)
+                                                           const std::vector<PlanarRect>& shrinked_rect_list, ViaMaster* via_master, PALandingMode mode,
+                                                           APGeometryCache* cache)
 {
   const RoutingLayer& routing_layer = RTDM.getDatabase().get_routing_layer_list()[obs_layer_idx];
-  const PlanarRect enclosure = (via_master == nullptr ? getDefaultAccessEnclosure(curr_layer_idx, obs_layer_idx)
-                                                      : getViaEnclosure(*via_master, obs_layer_idx));
-  int32_t enclosure_half_x_span = enclosure.getXSpan() / 2;
-  int32_t enclosure_half_y_span = enclosure.getYSpan() / 2;
+  const PlanarRect enclosure = getAccessEnclosure(curr_layer_idx, obs_layer_idx, via_master, mode);
   std::pair<int32_t, int32_t> eol_spacing(routing_layer.get_eol_spacing(), routing_layer.get_eol_within());
   if (!routing_layer.isPreferH()) {
     std::swap(eol_spacing.first, eol_spacing.second);
   }
   std::vector<PlanarRect> obs_shape_list;
+  const auto skip_contained_same_layer_obs = [&](const PlanarRect& obs_rect) {
+    return obs_layer_idx == curr_layer_idx && enclosure_contained_in_pin
+           && std::ranges::none_of(pin_shape_list, [&](const EXTLayerRect& pin_shape) { return RTUTIL.isClosedOverlap(obs_rect, pin_shape.get_real_rect()); });
+  };
+  const auto add_obstacle = [&](const PlanarRect& obs, int32_t min_spacing) {
+    if (skip_contained_same_layer_obs(obs))
+      return;
+    const auto prl = std::max({0, min_spacing, routing_layer.getPRLSpacing(obs), routing_layer.getPRLSpacing(enclosure)});
+    const auto expand = [&](int32_t sx, int32_t sy) {
+      PlanarRect blocked(obs.get_ll_x() - sx - enclosure.get_ur_x(), obs.get_ll_y() - sy - enclosure.get_ur_y(), obs.get_ur_x() + sx - enclosure.get_ll_x(),
+                         obs.get_ur_y() + sy - enclosure.get_ll_y());
+      if (std::ranges::any_of(shrinked_rect_list, [&](const auto& r) { return RTUTIL.isOpenOverlap(r, blocked); }))
+        obs_shape_list.push_back(blocked);
+    };
+    expand(prl, prl);
+    if ((obs_layer_idx != curr_layer_idx || !enclosure_contained_in_pin) && (eol_spacing.first > prl || eol_spacing.second > prl))
+      expand(std::max(0, eol_spacing.first), std::max(0, eol_spacing.second));
+  };
+  const auto& table = routing_layer.get_prl_spacing_table();
+  int32_t margin = std::max({0, eol_spacing.first, eol_spacing.second});
+  for (size_t i = 0; i < table.get_width_list().size(); ++i)
+    margin = std::max(margin, table.get_width_parallel_length_map()[i].back());
+  const auto search_window = [&](const PlanarRect& r) {
+    return LayerRect(r.get_ll_x() + enclosure.get_ll_x() - margin, r.get_ll_y() + enclosure.get_ll_y() - margin, r.get_ur_x() + enclosure.get_ur_x() + margin,
+                     r.get_ur_y() + enclosure.get_ur_y() + margin, obs_layer_idx);
+  };
+  if (size_t(obs_layer_idx) < _macro_obs_trees.size() && !_macro_obs_trees[obs_layer_idx].empty()) {
+    const auto& tree = _macro_obs_trees[obs_layer_idx];
+    auto query = RTUTIL.convertToBGRectInt(search_window(RTUTIL.getBoundingBox(shrinked_rect_list)));
+    for (auto it = tree.qbegin(bgi::intersects(query)); it != tree.qend(); ++it) {
+      const auto* macro = it->second.first;
+      for (const auto& r : macro->obs_rect_list)
+        add_obstacle(r, macro->min_spacing);
+    }
+  }
   APGeometryCache::FixedHits local_hits;
   const auto query_hits = [&](const LayerRect& window, APGeometryCache::FixedHits& hits) {
     RTDM.forEachFixedRect(true, window, [&](int32_t net_idx, const EXTLayerRect* rect) { hits.emplace_back(net_idx, rect); });
-    std::ranges::sort(hits, [](const auto& a, const auto& b) {
-      return a.first == b.first ? std::less<const EXTLayerRect*>()(a.second, b.second) : a.first < b.first;
-    });
   };
   for (const PlanarRect& shrinked_rect : shrinked_rect_list) {
-    const LayerRect window(shrinked_rect, obs_layer_idx);
+    const LayerRect window = search_window(shrinked_rect);
     const auto* hits = &local_hits;
     if (cache) {
       auto [iter, inserted] = cache->fixed_by_window.try_emplace(window);
@@ -1174,31 +1475,16 @@ std::vector<PlanarRect> PinAccessor::getAccessObstacleList(int32_t curr_net_idx,
       if (net_idx == curr_net_idx) {
         continue;
       }
-      if (obs_layer_idx == curr_layer_idx && enclosure_contained_in_pin
-          && std::ranges::none_of(pin_shape_list, [&](const EXTLayerRect& pin_shape) {
-               return RTUTIL.isClosedOverlap(fixed_rect->get_real_rect(), pin_shape.get_real_rect());
-             })) {
-        continue;
-      }
-      int32_t prl_spacing = routing_layer.getPRLSpacing(fixed_rect->get_real_rect());
-      std::array<std::pair<int32_t, int32_t>, 2> spacing_pair_list = {{{prl_spacing, prl_spacing}, eol_spacing}};
-      size_t spacing_num = obs_layer_idx == curr_layer_idx ? 1 : 2;
-      for (size_t i = 0; i < spacing_num; i++) {
-        int32_t enlarged_x_size = spacing_pair_list[i].first + enclosure_half_x_span;
-        int32_t enlarged_y_size = spacing_pair_list[i].second + enclosure_half_y_span;
-        PlanarRect enlarged_rect
-            = RTUTIL.getEnlargedRect(fixed_rect->get_real_rect(), enlarged_x_size, enlarged_y_size, enlarged_x_size, enlarged_y_size);
-        if (RTUTIL.isOpenOverlap(shrinked_rect, enlarged_rect)) {
-          obs_shape_list.push_back(enlarged_rect);
-        }
-      }
+      add_obstacle(fixed_rect->get_real_rect(), 0);
     }
   }
+  std::ranges::sort(obs_shape_list, CmpPlanarRectByXASC());
+  obs_shape_list.erase(std::unique(obs_shape_list.begin(), obs_shape_list.end()), obs_shape_list.end());
   return obs_shape_list;
 }
 
-std::vector<AccessPoint> PinAccessor::getAccessPointList(PAModel& pa_model, int32_t net_idx, int32_t pin_idx, std::vector<PALegalShape>& legal_shape_list,
-                                                          bool* default_blocked)
+std::vector<AccessPoint> PinAccessor::getAccessPointList(PAModel& pa_model, int32_t net_idx, int32_t pin_idx, const std::vector<PALegalShape>& legal_shape_list,
+                                                         PALandingMode mode, bool all_tracks)
 {
   if (legal_shape_list.empty()) {
     return {};
@@ -1211,12 +1497,13 @@ std::vector<AccessPoint> PinAccessor::getAccessPointList(PAModel& pa_model, int3
     return {};
   }
   int32_t ap_per_via_master = std::max(1, pa_model.get_pa_com_param().get_ap_per_via_master());
-  int32_t cost_unit = RTDM.getOnlyPitch();
-  double violation_unit = 4 * 2.5 * cost_unit;
+  if (all_tracks)
+    ap_per_via_master = INT32_MAX;
+  const double violation_unit = all_tracks ? 0.0 : 4 * 2.5 * RTDM.getReferencePitch();
 
   PlanarRect die_valid_rect = die.get_real_rect();
   int32_t shrinked_size = INT32_MAX;
-  for (PALegalShape& legal_shape : legal_shape_list) {
+  for (const PALegalShape& legal_shape : legal_shape_list) {
     int32_t layer_idx = legal_shape.shape.get_layer_idx();
     if (layer_idx < 0 || layer_idx >= static_cast<int32_t>(routing_layer_list.size())) {
       RTLOG.error(Loc::current(), "The legal shape layer index is out of range: ", layer_idx);
@@ -1228,11 +1515,15 @@ std::vector<AccessPoint> PinAccessor::getAccessPointList(PAModel& pa_model, int3
     die_valid_rect = RTUTIL.getShrinkedRect(die_valid_rect, shrinked_size);
   }
 
-  bool use_via_candidate = false;
+  const bool via_mode = mode == PALandingMode::kViaMaster;
+  if (via_mode && std::ranges::any_of(legal_shape_list, [](const PALegalShape& s) { return !s.via_master_idx.isValid(); })) {
+    RTLOG.error(Loc::current(), "The via-mode legal shape is missing a via master index!");
+    return {};
+  }
   std::map<LayerCoord, int32_t, CmpLayerCoordByXASC> coord_track_num_map;
   std::map<std::pair<int32_t, int32_t>, std::map<LayerCoord, int32_t, CmpLayerCoordByXASC>> via_coord_track_num_map;
-  for (PALegalShape& legal_shape : legal_shape_list) {
-    LayerRect& shape = legal_shape.shape;
+  for (const PALegalShape& legal_shape : legal_shape_list) {
+    const LayerRect& shape = legal_shape.shape;
     int32_t ll_x = shape.get_ll_x();
     int32_t ll_y = shape.get_ll_y();
     int32_t ur_x = shape.get_ur_x();
@@ -1253,22 +1544,19 @@ std::vector<AccessPoint> PinAccessor::getAccessPointList(PAModel& pa_model, int3
     if (ll_x > ur_x || ll_y > ur_y) {
       continue;
     }
-    RoutingLayer& curr_routing_layer = routing_layer_list[curr_layer_idx];
-    std::vector<int32_t> x_track_list = RTUTIL.getScaleList(ll_x, ur_x, curr_routing_layer.getXTrackGridList());
-    std::vector<int32_t> y_track_list = RTUTIL.getScaleList(ll_y, ur_y, curr_routing_layer.getYTrackGridList());
-    std::vector<int32_t> x_candidate_list = getCandidateAxisCoordList(ll_x, ur_x, manufacture_grid, x_track_list);
-    std::vector<int32_t> y_candidate_list = getCandidateAxisCoordList(ll_y, ur_y, manufacture_grid, y_track_list);
+    const auto x_track_list = RTDM.getLandingTracks(curr_layer_idx, true, ll_x, ur_x);
+    const auto y_track_list = RTDM.getLandingTracks(curr_layer_idx, false, ll_y, ur_y);
+    std::vector<int32_t> x_candidate_list = all_tracks ? x_track_list : getCandidateAxisCoordList(ll_x, ur_x, manufacture_grid, x_track_list);
+    std::vector<int32_t> y_candidate_list = all_tracks ? y_track_list : getCandidateAxisCoordList(ll_y, ur_y, manufacture_grid, y_track_list);
 
-    bool has_selected_via_master = legal_shape.via_master_idx.isValid();
     std::map<LayerCoord, int32_t, CmpLayerCoordByXASC>* via_coord_track_map = nullptr;
-    if (has_selected_via_master) {
+    if (via_mode) {
       std::pair<int32_t, int32_t> via_key(legal_shape.via_master_idx.get_below_layer_idx(), legal_shape.via_master_idx.get_via_idx());
       if (via_key.first < 0 || via_key.first >= static_cast<int32_t>(RTDM.getDatabase().get_layer_via_master_list().size()) || via_key.second < 0
           || via_key.second >= static_cast<int32_t>(RTDM.getDatabase().get_layer_via_master_list()[via_key.first].size())) {
         RTLOG.error(Loc::current(), "The legal shape via master index is out of range!");
         return {};
       }
-      use_via_candidate = true;
       via_coord_track_map = &via_coord_track_num_map[via_key];
     }
     for (int32_t x : x_candidate_list) {
@@ -1281,7 +1569,7 @@ std::vector<AccessPoint> PinAccessor::getAccessPointList(PAModel& pa_model, int3
           RTLOG.error(Loc::current(), "The coord is off_grid!");
         }
         int32_t track_num = std::binary_search(x_track_list.begin(), x_track_list.end(), x) + std::binary_search(y_track_list.begin(), y_track_list.end(), y);
-        if (has_selected_via_master) {
+        if (via_mode) {
           via_coord_track_map->try_emplace(layer_coord, track_num);
         } else {
           auto [iter, inserted] = coord_track_num_map.emplace(layer_coord, track_num);
@@ -1293,45 +1581,22 @@ std::vector<AccessPoint> PinAccessor::getAccessPointList(PAModel& pa_model, int3
     }
   }
 
-  if (RTDM.hasFixedCuts()) {
-    const auto keep_clean = [](auto& coords, const auto& blocked) {
-      const auto clean = std::ranges::find_if_not(coords, blocked);
-      if (clean == coords.end()) {
-        return false;
-      }
-      coords.erase(coords.begin(), clean);
-      for (auto it = std::next(clean); it != coords.end();) {
-        it = blocked(*it) ? coords.erase(it) : std::next(it);
-      }
-      return true;
-    };
-    if (use_via_candidate) {
-      const auto& masters = RTDM.getDatabase().get_layer_via_master_list();
-      bool has_clean = false;
-      for (auto it = via_coord_track_num_map.begin(); it != via_coord_track_num_map.end(); ++it) {
-        auto& [key, coords] = *it;
-        const auto& via = masters[key.first][key.second];
-        const auto blocked = [&](const auto& entry) { return RTDM.hasFixedCutObstacleConflict(net_idx, entry.first, via); };
-        if (has_clean) {
-          std::erase_if(coords, blocked);
-        } else if (keep_clean(coords, blocked)) {
-          via_coord_track_num_map.erase(via_coord_track_num_map.begin(), it);
-          has_clean = true;
-        }
-      }
-    } else if (default_blocked || coord_track_num_map.size() > 1) {
-      const bool clean = keep_clean(coord_track_num_map, [net_idx](const auto& entry) {
-        return RTDM.hasDefaultCutObstacleConflict(net_idx, entry.first);
-      });
-      if (default_blocked) {
-        *default_blocked = !clean;
-      }
+  const auto tier = legal_shape_list.front().tier;
+  if (via_mode && RTDM.hasFixedCuts() && tier != PALandingTier::kUncertifiedFallback) {
+    const auto& masters = RTDM.getDatabase().get_layer_via_master_list();
+    for (auto& [key, coords] : via_coord_track_num_map) {
+      const auto& via = masters[key.first][key.second];
+      std::erase_if(coords, [&](const auto& entry) { return RTDM.hasEscapeCutObstacleConflict(net_idx, entry.first, via); });
     }
   }
-  if (use_via_candidate) {
-    return selectViaAccessPointList(pin_idx, ap_per_via_master, violation_unit, via_coord_track_num_map);
-  }
-  return selectPlanarAccessPointList(pin_idx, pa_model.get_pa_com_param().get_max_candidate_point_num(), violation_unit, coord_track_num_map);
+  // Raw fallback still needs one landing even if planar sampling has no budget.
+  const int32_t budget = pa_model.get_pa_com_param().get_max_candidate_point_num();
+  const int32_t planar_limit = tier == PALandingTier::kUncertifiedFallback ? std::max(1, budget) : budget;
+  auto points = via_mode ? selectViaAccessPointList(pin_idx, ap_per_via_master, violation_unit, via_coord_track_num_map)
+                         : selectPlanarAccessPointList(pin_idx, planar_limit, violation_unit, coord_track_num_map);
+  for (auto& point : points)
+    point.set_landing_tier(tier);
+  return points;
 }
 
 std::vector<int32_t> PinAccessor::getCandidateAxisCoordList(int32_t ll, int32_t ur, int32_t manufacture_grid, const std::vector<int32_t>& track_list)
@@ -1362,7 +1627,8 @@ std::vector<AccessPoint> PinAccessor::selectViaAccessPointList(
     int32_t track_num;
   };
   std::vector<AccessPoint> access_point_list;
-  access_point_list.reserve(via_coord_track_num_map.size() * ap_per_via_master);
+  if (ap_per_via_master != INT32_MAX)
+    access_point_list.reserve(via_coord_track_num_map.size() * ap_per_via_master);
   std::map<LayerCoord, size_t, CmpLayerCoordByXASC> coord_access_point_map;
   for (const auto& [via_key, coord_track_num_map] : via_coord_track_num_map) {
     ViaMasterIdx via_master_idx(via_key.first, via_key.second);
@@ -1417,18 +1683,10 @@ double PinAccessor::getAccessPointInitCost(int32_t track_num, double violation_u
 
 int32_t PinAccessor::getTargetLayerIdx(bool is_core, int32_t curr_layer_idx)
 {
-  int32_t bottom_layer_idx = RTDM.getConfig().bottom_routing_layer_idx;
-  int32_t top_layer_idx = RTDM.getConfig().top_routing_layer_idx;
-  if (!is_core) {
-    return std::clamp(curr_layer_idx, bottom_layer_idx, top_layer_idx);
-  }
-  if (curr_layer_idx < bottom_layer_idx) {
-    return bottom_layer_idx + 1;
-  }
-  if (curr_layer_idx > top_layer_idx) {
-    return top_layer_idx - 1;
-  }
-  return curr_layer_idx < top_layer_idx ? curr_layer_idx + 1 : curr_layer_idx - 1;
+  const auto& config = RTDM.getConfig();
+  return selectPinEscapePlan(is_core, curr_layer_idx, config.bottom_routing_layer_idx, config.top_routing_layer_idx,
+                             RTDM.getDatabase().get_routing_layer_list().size())
+      .target_layer_idx;
 }
 
 void PinAccessor::buildPinTargetCoordList(const PAPin& pa_pin, const PlanarRect& box_rect, std::vector<LayerCoord>& target_coord_list)
@@ -1469,13 +1727,19 @@ void PinAccessor::buildPinTargetCoordList(const PAPin& pa_pin, const PlanarRect&
 void PinAccessor::buildLayerTargetCoordList(RoutingLayer& source_layer, int32_t target_layer_idx, const std::vector<PlanarRect>& region_list,
                                             std::vector<LayerCoord>& target_coord_list)
 {
+  auto& target = RTDM.getDatabase().get_routing_layer_list()[target_layer_idx];
+  const auto tracks = [&](bool x, int32_t lo, int32_t hi) {
+    if (source_layer.isPreferH() != target.isPreferH() && source_layer.isPreferH() != x)
+      return RTUTIL.getScaleList(lo, hi, source_layer.getPreferTrackGridList());
+    return RTDM.getLandingTracks(target_layer_idx, x, lo, hi);
+  };
   // Union overlapping AP windows before expanding their Cartesian products.
   std::map<int32_t, std::vector<std::pair<int32_t, int32_t>>> x_y_range_map;
   for (const PlanarRect& region : region_list) {
     int32_t ll_y = region.get_ll_y();
     int32_t ur_y = region.get_ur_y();
     RTUTIL.swapByASC(ll_y, ur_y);
-    for (int32_t x : RTUTIL.getScaleList(region.get_ll_x(), region.get_ur_x(), source_layer.getXTrackGridList())) {
+    for (int32_t x : tracks(true, region.get_ll_x(), region.get_ur_x())) {
       x_y_range_map[x].emplace_back(ll_y, ur_y);
     }
   }
@@ -1486,7 +1750,7 @@ void PinAccessor::buildLayerTargetCoordList(RoutingLayer& source_layer, int32_t 
       while (i < y_range_list.size() && y_range_list[i].first <= ur_y) {
         ur_y = std::max(ur_y, y_range_list[i++].second);
       }
-      for (int32_t y : RTUTIL.getScaleList(ll_y, ur_y, source_layer.getYTrackGridList())) {
+      for (int32_t y : tracks(false, ll_y, ur_y)) {
         target_coord_list.emplace_back(x, y, target_layer_idx);
       }
     }
@@ -1689,8 +1953,7 @@ void PinAccessor::updatePinKeyGrid(PAPin& pin, std::vector<PlanarCoord>& owner_g
 {
   ScaleAxis& axis = RTDM.getDatabase().get_gcell_axis();
   const auto to_grid = [&](const AccessPoint& point) {
-    return PlanarCoord(RTUTIL.getGCellGridLB(point.get_real_x(), axis.get_x_grid_list()),
-                       RTUTIL.getGCellGridLB(point.get_real_y(), axis.get_y_grid_list()));
+    return PlanarCoord(RTUTIL.getGCellGridLB(point.get_real_x(), axis.get_x_grid_list()), RTUTIL.getGCellGridLB(point.get_real_y(), axis.get_y_grid_list()));
   };
   owner_grids.clear();
   const auto& points = pin.get_access_point_list();
@@ -1754,7 +2017,7 @@ void PinAccessor::expandDirtyBoxAccessPoints(PAModel& pa_model, const std::vecto
   }
 
   std::vector<std::vector<AccessPoint>> new_points(pins.size());
-#pragma omp parallel for if(pins.size() >= 64) schedule(dynamic, 16)
+#pragma omp parallel for if (pins.size() >= 64) schedule(dynamic, 16)
   for (size_t i = 0; i < pins.size(); ++i) {
     const auto [net_idx, pin_idx] = pins[i];
     new_points[i] = buildPinAccessPoints(pa_model, net_idx, nets[net_idx].get_pa_pin_list()[pin_idx], true);
@@ -1769,9 +2032,7 @@ void PinAccessor::expandDirtyBoxAccessPoints(PAModel& pa_model, const std::vecto
   }
   for (size_t i = 0; i < pins.size(); ++i) {
     const auto [net_idx, pin_idx] = pins[i];
-    PAPin& pin = nets[net_idx].get_pa_pin_list()[pin_idx];
-    pin.get_access_point_list() = std::move(new_points[i]);
-    pin.set_via_candidates_expanded(true);
+    nets[net_idx].get_pa_pin_list()[pin_idx].get_access_point_list() = std::move(new_points[i]);
   }
 
   std::vector<PlanarCoord> coords;
@@ -1935,8 +2196,8 @@ std::optional<PlanarRect> PinAccessor::getPABoxIndexRect(PAModel& pa_model, cons
   PlanarRect grid_rect = RTUTIL.getClosedGCellGridRect(clipped_rect, RTDM.getDatabase().get_gcell_axis());
   const auto& x_box_idx_list = pa_model.get_gcell_x_box_idx_list();
   const auto& y_box_idx_list = pa_model.get_gcell_y_box_idx_list();
-  return PlanarRect(x_box_idx_list[grid_rect.get_ll_x()], y_box_idx_list[grid_rect.get_ll_y()],
-                    x_box_idx_list[grid_rect.get_ur_x()], y_box_idx_list[grid_rect.get_ur_y()]);
+  return PlanarRect(x_box_idx_list[grid_rect.get_ll_x()], y_box_idx_list[grid_rect.get_ll_y()], x_box_idx_list[grid_rect.get_ur_x()],
+                    y_box_idx_list[grid_rect.get_ur_y()]);
 }
 
 void PinAccessor::buildBoxSchedule(PAModel& pa_model)
@@ -1996,7 +2257,7 @@ void PinAccessor::splitPAResult(PAModel& pa_model)
     }
   };
 
-#pragma omp parallel for if(slice_count > 1) schedule(static)
+#pragma omp parallel for if (slice_count > 1) schedule(static)
   for (int32_t slice = 0; slice < slice_count; ++slice) {
     visit_pins(slice, [&](int32_t x, PinRef) { ++cursors[size_t(slice) * x_size + x]; });
   }
@@ -2014,11 +2275,11 @@ void PinAccessor::splitPAResult(PAModel& pa_model)
   }
   {
     std::vector<PinRef> column_pins(column_begin.back());
-#pragma omp parallel for if(slice_count > 1) schedule(static)
+#pragma omp parallel for if (slice_count > 1) schedule(static)
     for (int32_t slice = 0; slice < slice_count; ++slice) {
       visit_pins(slice, [&](int32_t x, PinRef pin) { column_pins[cursors[size_t(slice) * x_size + x]++] = pin; });
     }
-#pragma omp parallel if(slice_count > 1)
+#pragma omp parallel if (slice_count > 1)
     {
       std::vector<NetShape> shapes;
 #pragma omp for schedule(dynamic, 4)
@@ -2141,8 +2402,9 @@ void PAEnvironmentGrid::build(GridMap<PABox>& boxes)
   };
 #pragma omp parallel for schedule(static)
   for (int32_t slice = 0; slice < slice_count; ++slice) {
-    visit_boxes(slice, [&](int32_t gx, PABox*) { ++cursors[size_t(slice) * x_size + gx]; },
-                [&](const PlanarRect& rect, PABox* box) { large_by_slice[slice].emplace_back(rect, box); });
+    visit_boxes(
+        slice, [&](int32_t gx, PABox*) { ++cursors[size_t(slice) * x_size + gx]; },
+        [&](const PlanarRect& rect, PABox* box) { large_by_slice[slice].emplace_back(rect, box); });
   }
 
   std::vector<size_t> column_begin(x_size + 1);
@@ -2164,8 +2426,7 @@ void PAEnvironmentGrid::build(GridMap<PABox>& boxes)
   std::vector<PABox*> column_boxes(column_begin.back());
 #pragma omp parallel for schedule(static)
   for (int32_t slice = 0; slice < slice_count; ++slice) {
-    visit_boxes(slice, [&](int32_t gx, PABox* box) { column_boxes[cursors[size_t(slice) * x_size + gx]++] = box; },
-                [](const PlanarRect&, PABox*) {});
+    visit_boxes(slice, [&](int32_t gx, PABox* box) { column_boxes[cursors[size_t(slice) * x_size + gx]++] = box; }, [](const PlanarRect&, PABox*) {});
   }
 #pragma omp parallel
   {
@@ -2229,7 +2490,7 @@ void PAEnvironmentGrid::clear()
 {
   const int32_t x_size = _grid.get_x_size();
   const int32_t y_size = _grid.get_y_size();
-#pragma omp parallel for if(x_size >= omp_get_max_threads() && y_size > 0) schedule(static)
+#pragma omp parallel for if (x_size >= omp_get_max_threads() && y_size > 0) schedule(static)
   for (int32_t x = 0; x < x_size; ++x) {
     for (int32_t y = 0; y < y_size; ++y) {
       std::vector<PABox*>().swap(_grid[x][y]);
@@ -2268,8 +2529,7 @@ void PinAccessor::updatePAEnvironmentIndex(PAModel& pa_model, const std::vector<
   }
 }
 
-void PinAccessor::buildPAEnvironment(PAModel& pa_model, const std::vector<PABoxId>& destination_box_ids,
-                                     const std::vector<PABoxId>& excluded_owner_box_ids)
+void PinAccessor::buildPAEnvironment(PAModel& pa_model, const std::vector<PABoxId>& destination_box_ids, const std::vector<PABoxId>& excluded_owner_box_ids)
 {
   if (destination_box_ids.empty()) {
     return;
@@ -2327,29 +2587,17 @@ void PinAccessor::freePABoxMap(PAModel& pa_model)
 
 namespace {
 
-PALayerWindow getPAActiveLayerWindow(int32_t min_task, int32_t max_task, int32_t bottom, int32_t top, int32_t layer_count,
-                                    bool initial_routing)
-{
-  if (min_task > max_task || layer_count <= 0) {
-    return {};
-  }
-  const int32_t lower = initial_routing ? std::max(bottom, min_task - 1) : bottom;
-  const int32_t upper = initial_routing ? std::min(top, max_task + 1) : top;
-  return {std::max(0, std::min(min_task, lower)), std::min(layer_count - 1, std::max(max_task, upper))};
-}
-
 std::vector<bool> getPAWindowCutMask(const auto& layers, PALayerWindow window)
 {
   std::vector<bool> used(layers.size());
   for (size_t cut = 0; cut < layers.size(); ++cut) {
-    used[cut] = std::ranges::any_of(layers[cut].via_routing_pairs,
-                                    [&](const auto& pair) { return window.contains(pair.first) && window.contains(pair.second); });
+    used[cut]
+        = std::ranges::any_of(layers[cut].via_routing_pairs, [&](const auto& pair) { return window.contains(pair.first) && window.contains(pair.second); });
   }
   return used;
 }
 
-std::vector<bool> getPANeededCutMask(const auto& layers, PALayerWindow stack_range, const std::vector<bool>& used_cuts,
-                                    const std::vector<bool>& used_routing)
+std::vector<bool> getPANeededCutMask(const auto& layers, PALayerWindow stack_range, const std::vector<bool>& used_cuts, const std::vector<bool>& used_routing)
 {
   std::vector<bool> needed = used_cuts;
   for (size_t cut = 0; cut < layers.size(); ++cut) {
@@ -2362,8 +2610,7 @@ std::vector<bool> getPANeededCutMask(const auto& layers, PALayerWindow stack_ran
         && std::ranges::any_of(layer.adjacent_routing_layers, [&](int32_t routing) { return used_routing[routing]; })) {
       needed[cut] = true;
     }
-    if (layer.has_cut_eol_context && layer.has_fixed_pin && !layer.adjacent_routing_layers.empty()
-        && used_routing[layer.adjacent_routing_layers.back()]) {
+    if (layer.has_cut_eol_context && layer.has_fixed_pin && !layer.adjacent_routing_layers.empty() && used_routing[layer.adjacent_routing_layers.back()]) {
       needed[cut] = true;
     }
   }
@@ -2409,13 +2656,12 @@ void PinAccessor::initCutLayerInteractions()
   for (const auto& masters : database.get_layer_via_master_list()) {
     for (const ViaMaster& via : masters) {
       _cut_layer_interactions[via.get_cut_layer_idx()].via_routing_pairs.emplace_back(via.get_below_enclosure().get_layer_idx(),
-                                                                                     via.get_above_enclosure().get_layer_idx());
+                                                                                      via.get_above_enclosure().get_layer_idx());
     }
   }
 
-  const bool has_cut_eol = std::ranges::any_of(cut_layers, [](const CutLayer& cut) {
-    return cut.get_curr_eol_spacing() > 0 || cut.get_curr_eol_prl_spacing() > 0;
-  });
+  const bool has_cut_eol
+      = std::ranges::any_of(cut_layers, [](const CutLayer& cut) { return cut.get_curr_eol_spacing() > 0 || cut.get_curr_eol_prl_spacing() > 0; });
   for (size_t cut = 0; cut < cut_layers.size(); ++cut) {
     const CutLayer& layer = cut_layers[cut];
     auto& interaction = _cut_layer_interactions[cut];
@@ -2429,8 +2675,8 @@ void PinAccessor::initCutLayerInteractions()
     interaction.has_enclosure_parallel = adjacent.size() >= 2 && layer.get_has_enclosure_parallel();
     if (cut > 0) {
       const CutLayer& below = cut_layers[cut - 1];
-      interaction.has_diff_spacing_below = layer.get_below_spacing() > 0 || layer.get_below_prl_spacing() > 0
-                                           || below.get_above_spacing() > 0 || below.get_above_prl_spacing() > 0;
+      interaction.has_diff_spacing_below
+          = layer.get_below_spacing() > 0 || layer.get_below_prl_spacing() > 0 || below.get_above_spacing() > 0 || below.get_above_prl_spacing() > 0;
     }
     if (has_cut_eol && !adjacent.empty()) {
       interaction.has_cut_eol_context = layer.get_curr_eol_spacing() > 0 || layer.get_curr_eol_prl_spacing() > 0
@@ -2479,12 +2725,18 @@ void PinAccessor::initActiveLayers(PABox& pa_box)
     add_layer(violation.get_violation_shape().get_layer_idx());
   }
   const auto& config = RTDM.getConfig();
-  pa_box.get_active_layers() = getPAActiveLayerWindow(min_layer, max_layer, config.bottom_routing_layer_idx, config.top_routing_layer_idx,
-                                                     _routing_layer_costs.size(), pa_box.get_initial_routing());
+  const int32_t layer_count = static_cast<int32_t>(_routing_layer_costs.size());
+  if (min_layer > max_layer || layer_count <= 0) {
+    pa_box.get_active_layers() = {};
+  } else {
+    const int32_t lower = pa_box.get_initial_routing() ? std::max(config.bottom_routing_layer_idx, min_layer - 1) : config.bottom_routing_layer_idx;
+    const int32_t upper = pa_box.get_initial_routing() ? std::min(config.top_routing_layer_idx, max_layer + 1) : config.top_routing_layer_idx;
+    pa_box.get_active_layers() = {std::max(0, std::min(min_layer, lower)), std::min(layer_count - 1, std::max(max_layer, upper))};
+  }
 }
 
 void PinAccessor::markSegmentLayers(const Segment<LayerCoord>& segment, std::vector<bool>& cut_mask, std::vector<bool>& routing_mask,
-                                   std::vector<NetShape>& shapes)
+                                    std::vector<NetShape>& shapes)
 {
   const int32_t first = segment.get_first().get_layer_idx();
   const int32_t second = segment.get_second().get_layer_idx();
@@ -2605,6 +2857,19 @@ void PAFixedGeometry::ensureIndex(bool include_cut)
   }
 }
 
+void PAFixedGeometry::appendLayerHits(bool is_routing, int32_t layer_idx, const PlanarRect& region, std::vector<size_t>& hits) const
+{
+  assert(is_routing ? _routing_index_built : _cut_index_built);
+  const auto& trees = is_routing ? _routing_rect_rtree_map : _cut_rect_rtree_map;
+  if (auto it = trees.find(layer_idx); it != trees.end()) {
+    const RectRTree& tree = it->second;
+    const BGRectInt query_rect = Utility::convertToBGRectInt(region);
+    for (auto iter = tree.qbegin(bgi::intersects(query_rect)); iter != tree.qend(); ++iter) {
+      hits.push_back(iter->second);
+    }
+  }
+}
+
 std::vector<size_t> PAFixedGeometry::query(const std::vector<LayerRect>& region_list, bool include_cut,
                                            const std::vector<std::vector<int32_t>>* routing_adjacent_cuts) const
 {
@@ -2628,20 +2893,11 @@ std::vector<size_t> PAFixedGeometry::query(const std::vector<LayerRect>& region_
     if (region.isIncorrect()) {
       RTLOG.error(Loc::current(), "Invalid fixed PA geometry query region!");
     }
-    const BGRectInt query_rect = Utility::convertToBGRectInt(region);
     const int32_t layer_idx = region.get_layer_idx();
-    const auto query_layer = [&](const auto& trees, int32_t layer) {
-      if (auto it = trees.find(layer); it != trees.end()) {
-        const RectRTree& rtree = it->second;
-        for (auto iter = rtree.qbegin(bgi::intersects(query_rect)); iter != rtree.qend(); ++iter) {
-          shape_idx_list.push_back(iter->second);
-        }
-      }
-    };
-    query_layer(_routing_rect_rtree_map, layer_idx);
+    appendLayerHits(true, layer_idx, region, shape_idx_list);
     if (include_cut && 0 <= layer_idx && static_cast<size_t>(layer_idx) < routing_adjacent_cuts->size()) {
       for (int32_t cut : (*routing_adjacent_cuts)[layer_idx]) {
-        query_layer(_cut_rect_rtree_map, cut);
+        appendLayerHits(false, cut, region, shape_idx_list);
       }
     }
   }
@@ -2654,9 +2910,8 @@ std::vector<size_t> PAFixedGeometry::query(const std::vector<LayerRect>& region_
 void PinAccessor::buildAccessPoint(PAModel& pa_model, PABox& pa_box)
 {
   PlanarRect query_rect = RTUTIL.getEnlargedRect(pa_box.get_box_rect().get_real_rect(), RTDM.getDatabase().get_detection_distance());
-  pa_model.get_access_point_grid().forEachInRect(query_rect, [&](int32_t net_idx, AccessPoint* point) {
-    pa_box.get_net_access_point_map()[net_idx].insert(point);
-  });
+  pa_model.get_access_point_grid().forEachInRect(query_rect,
+                                                 [&](int32_t net_idx, AccessPoint* point) { pa_box.get_net_access_point_map()[net_idx].insert(point); });
 }
 
 void PinAccessor::initPATaskList(PAModel& pa_model, PABox& pa_box)
@@ -2847,13 +3102,12 @@ void PinAccessor::buildBoxTrackAxis(PABox& pa_box)
   layer_axis_list.assign(routing_layer_list.size(), {});
   const PALayerWindow window = pa_box.get_active_layers();
   for (int32_t layer_idx = window.min; layer_idx <= window.max; ++layer_idx) {
-    RoutingLayer& routing_layer = routing_layer_list[layer_idx];
     auto& [layer_x_list, layer_y_list] = layer_axis_list[layer_idx];
-    for (int32_t x_scale : RTUTIL.getScaleList(ll_x, ur_x, routing_layer.getXTrackGridList())) {
+    for (int32_t x_scale : RTDM.getLandingTracks(layer_idx, true, ll_x, ur_x, window.min, window.max)) {
       x_scale_list.push_back(x_scale);
       layer_x_list.push_back(x_scale);
     }
-    for (int32_t y_scale : RTUTIL.getScaleList(ll_y, ur_y, routing_layer.getYTrackGridList())) {
+    for (int32_t y_scale : RTDM.getLandingTracks(layer_idx, false, ll_y, ur_y, window.min, window.max)) {
       y_scale_list.push_back(y_scale);
       layer_y_list.push_back(y_scale);
     }
@@ -2924,8 +3178,7 @@ void PinAccessor::buildLayerNodeMap(PABox& pa_box, PAWorkerScratch& scratch)
   for (int32_t layer_idx = window.min; layer_idx <= window.max; ++layer_idx) {
     const size_t offset = layer_idx - window.min;
     auto& pa_node_map = layer_node_map[layer_idx];
-    pa_node_map.attachExternal(x_list.size(), y_list.size(), storage.nodes.get() + offset * nodes_per_layer,
-                               storage.rows.get() + offset * x_list.size());
+    pa_node_map.attachExternal(x_list.size(), y_list.size(), storage.nodes.get() + offset * nodes_per_layer, storage.rows.get() + offset * x_list.size());
     for (size_t x = 0; x < x_list.size(); x++) {
       for (size_t y = 0; y < y_list.size(); y++) {
         auto& node = pa_node_map[x][y];
@@ -3236,8 +3489,8 @@ void PinAccessor::removeTaskResult(PABox& pa_box, PATask* pa_task)
 bool PinAccessor::tryDirectVerticalRoute(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch)
 {
   const auto& groups = pa_task->get_pa_group_list();
-  if (groups.size() != 2 || groups.front().get_is_target() || !groups.back().get_is_target()
-      || groups.front().get_coord_list().empty() || groups.back().get_coord_list().empty()) {
+  if (groups.size() != 2 || groups.front().get_is_target() || !groups.back().get_is_target() || groups.front().get_coord_list().empty()
+      || groups.back().get_coord_list().empty()) {
     return false;
   }
   const auto& source_coords = groups.front().get_coord_list();
@@ -3297,8 +3550,7 @@ bool PinAccessor::tryDirectVerticalRoute(PABox& pa_box, PATask* pa_task, PAWorke
     const PlanarCoord grid = RTUTIL.getTrackGrid(source, axis);
     for (int32_t offset : {min_layer_diff, -min_layer_diff}) {
       const int32_t target_layer = source_layer + offset;
-      if (!pa_box.hasRoutingNodes(target_layer)
-          || !std::ranges::binary_search(target_coords, LayerCoord(planar, target_layer), CmpLayerCoordByXASC())) {
+      if (!pa_box.hasRoutingNodes(target_layer) || !std::ranges::binary_search(target_coords, LayerCoord(planar, target_layer), CmpLayerCoordByXASC())) {
         if (offset == 0) {
           break;
         }
@@ -3316,7 +3568,7 @@ bool PinAccessor::tryDirectVerticalRoute(PABox& pa_box, PATask* pa_task, PAWorke
         const int32_t below = std::min(curr->get_layer_idx(), next->get_layer_idx());
         ViaMasterIdx via;
         if (step == 0 && !ap->get_candidate_via_list().empty()) {
-          via = getSelectedViaMasterIdx(pa_box, *ap, LayerCoord(planar, below));
+          via = getSelectedViaMasterIdx(pa_box, *ap, LayerCoord(planar, below), scratch.via_cost);
         } else if (below >= 0 && below < static_cast<int32_t>(layer_via_masters.size()) && !layer_via_masters[below].empty()) {
           via = layer_via_masters[below].front().get_via_master_idx();
         }
@@ -3384,7 +3636,7 @@ void PinAccessor::initSingleRouteTask(PABox& pa_box, PATask* pa_task)
   route_state.get_routing_segment_list().clear();
 }
 
-bool PinAccessor::routeSinglePath(PABox& pa_box)
+bool PinAccessor::routeSinglePath(PABox& pa_box, PAWorkerScratch& scratch)
 {
   auto& route_state = pa_box.get_route_state();
   const auto& source_access_point_map = route_state.get_source_node_access_point_map();
@@ -3400,13 +3652,13 @@ bool PinAccessor::routeSinglePath(PABox& pa_box)
     if (node->get_is_target()) {
       return true;
     }
-    expandSearching(pa_box);
+    expandSearching(pa_box, scratch);
   }
   route_state.set_path_head_node(nullptr);
   return false;
 }
 
-void PinAccessor::expandSearching(PABox& pa_box)
+void PinAccessor::expandSearching(PABox& pa_box, PAWorkerScratch& scratch)
 {
   OpenQueue<PANode>& open_queue = pa_box.get_route_state().get_open_queue();
   PANode* path_head_node = pa_box.get_route_state().get_path_head_node();
@@ -3436,7 +3688,7 @@ void PinAccessor::expandSearching(PABox& pa_box)
         parent_via_master_idx = layer_via_master_list[below_layer_idx].front().get_via_master_idx();
       } else {
         LayerCoord via_coord = path_head_node->get_layer_idx() < neighbor_node->get_layer_idx() ? *path_head_node : *neighbor_node;
-        parent_via_master_idx = getSelectedViaMasterIdx(pa_box, *source_access_point, via_coord);
+        parent_via_master_idx = getSelectedViaMasterIdx(pa_box, *source_access_point, via_coord, scratch.via_cost);
         if (!parent_via_master_idx.isValid()) {
           continue;
         }
@@ -3753,12 +4005,12 @@ double PinAccessor::getKnownSelfCost(PABox& pa_box, PANode* start_node, PANode* 
   return self_cost;
 }
 
-ViaMasterIdx PinAccessor::getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& access_point, const LayerCoord& via_coord)
+ViaMasterIdx PinAccessor::getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& access_point, const LayerCoord& via_coord, ViaCostScratch& scratch)
 {
   if (access_point.get_candidate_via_list().empty()) {
     return ViaMasterIdx();
   }
-  std::vector<ViaMasterIdx> candidate_via_list;
+  boost::container::small_vector<ViaMasterIdx, 8> candidate_via_list;
   for (ViaMasterIdx& via_master_idx : access_point.get_candidate_via_list()) {
     if (!via_master_idx.isValid()) {
       RTLOG.error(Loc::current(), "The access point contains an invalid via master index!");
@@ -3780,7 +4032,7 @@ ViaMasterIdx PinAccessor::getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& ac
       RTLOG.error(Loc::current(), "The access point via master does not match the AP transition layer!");
       continue;
     }
-    if (!RTUTIL.exist(candidate_via_list, via_master_idx)) {
+    if (std::ranges::find(candidate_via_list, via_master_idx) == candidate_via_list.end()) {
       candidate_via_list.push_back(via_master_idx);
     }
   }
@@ -3793,16 +4045,16 @@ ViaMasterIdx PinAccessor::getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& ac
 
   const size_t start_idx = static_cast<size_t>(pa_box.get_route_state().get_curr_route_task()->get_routed_times()) % candidate_via_list.size();
   ViaMasterIdx best_via_master_idx = candidate_via_list[start_idx];
-  double best_cost = DBL_MAX;
+  ViaConflictCost best_cost{INT32_MAX, INT64_MAX};
   LayerCoord above_coord(via_coord.get_planar_coord(), via_coord.get_layer_idx() + 1);
   for (size_t i = 0; i < candidate_via_list.size(); i++) {
     ViaMasterIdx& via_master_idx = candidate_via_list[(start_idx + i) % candidate_via_list.size()];
     Segment<LayerCoord> via_segment(via_coord, above_coord, via_master_idx);
-    double cost = getViaMasterCost(pa_box, pa_box.get_route_state().get_curr_route_task()->get_net_idx(), via_segment);
+    const ViaConflictCost cost = getViaMasterCost(pa_box, pa_box.get_route_state().get_curr_route_task()->get_net_idx(), via_segment, scratch);
     if (cost < best_cost) {
       best_cost = cost;
       best_via_master_idx = via_master_idx;
-      if (best_cost == 0 && pa_box.get_initial_routing() && pa_box.get_route_state().get_curr_route_task()->get_routed_times() == 0) {
+      if (best_cost.isZero() && pa_box.get_initial_routing() && pa_box.get_route_state().get_curr_route_task()->get_routed_times() == 0) {
         break;
       }
     }
@@ -3810,28 +4062,54 @@ ViaMasterIdx PinAccessor::getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& ac
   return best_via_master_idx;
 }
 
-double PinAccessor::getViaMasterCost(PABox& pa_box, int32_t net_idx, const Segment<LayerCoord>& via_segment)
+PinAccessor::ViaConflictCost PinAccessor::getViaMasterCost(PABox& pa_box, int32_t net_idx, const Segment<LayerCoord>& via_segment, ViaCostScratch& scratch)
 {
-  std::vector<NetShape> query_shape_list;
+  auto& query_shape_list = scratch.candidate;
   RTDM.getNetDetailedShapeList(net_idx, via_segment, query_shape_list);
-  std::erase_if(query_shape_list,
-                [&](const NetShape& shape) { return !shape.get_is_routing() || !pa_box.hasRoutingNodes(shape.get_layer_idx()); });
+  std::erase_if(query_shape_list, [&](const NetShape& shape) {
+    const int32_t layer = shape.get_layer_idx();
+    return shape.get_is_routing() ? !pa_box.hasRoutingNodes(layer) : layer < 0 || static_cast<size_t>(layer) >= _cut_layer_spacing_table.size();
+  });
   if (query_shape_list.empty()) {
-    return 0;
+    return {};
   }
-  std::vector<LayerRect> query_region_list(query_shape_list.begin(), query_shape_list.end());
-  double cost = 0;
+  // One worker owns this box throughout routing. Build both indexes once,
+  // then query cut layers directly, including layers without routing nodes.
   PAFixedGeometry& fixed_geometry = pa_box.get_fixed_geometry();
+  fixed_geometry.ensureIndex(/*include_cut=*/true);
+  auto& hits = scratch.fixed_hits;
+  hits.clear();
+  for (const NetShape& shape : query_shape_list) {
+    if (shape.get_is_routing()) {
+      fixed_geometry.appendLayerHits(true, shape.get_layer_idx(), shape, hits);
+      continue;
+    }
+    for (const auto& target : _cut_layer_spacing_table[shape.get_layer_idx()]) {
+      const int64_t reach = target.rules.reach();
+      const auto clamp = [](int64_t value) {
+        return static_cast<int32_t>(std::clamp<int64_t>(value, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
+      };
+      const PlanarRect region(clamp(shape.get_ll_x() - reach), clamp(shape.get_ll_y() - reach), clamp(shape.get_ur_x() + reach),
+                              clamp(shape.get_ur_y() + reach));
+      fixed_geometry.appendLayerHits(false, target.cut_layer_idx, region, hits);
+    }
+  }
+  std::ranges::sort(hits);
+  hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
+  ViaConflictCost cost;
   const auto& fixed_shape_list = fixed_geometry.get_shape_list();
-  // Accumulate in source index order to keep floating-point costs reproducible.
-  fixed_geometry.ensureIndex(/*include_cut=*/false);
-  for (size_t shape_idx : fixed_geometry.query(query_region_list, /*include_cut=*/false)) {
+  for (size_t shape_idx : hits) {
     const PAFixedShape& shape = fixed_shape_list[shape_idx];
-    if (!shape.is_routing || shape.net_idx == net_idx) {
+    if (shape.net_idx == net_idx) {
       continue;
     }
     cost += getViaShapeCost(query_shape_list, shape.is_routing, shape.rect->get_layer_idx(), shape.rect->get_real_rect());
   }
+  const auto add_result_cost = [&](int32_t other_net_idx, const Segment<LayerCoord>& segment) {
+    RTDM.getNetDetailedShapeList(other_net_idx, segment, scratch.result);
+    for (const NetShape& net_shape : scratch.result)
+      cost += getViaShapeCost(scratch.candidate, net_shape.get_is_routing(), net_shape.get_layer_idx(), net_shape.get_rect());
+  };
   for (auto& [other_net_idx, pin_result_map] : pa_box.get_net_pin_env_result_map()) {
     if (other_net_idx == net_idx) {
       continue;
@@ -3839,7 +4117,7 @@ double PinAccessor::getViaMasterCost(PABox& pa_box, int32_t net_idx, const Segme
     for (auto& [pin_idx, segment_set] : pin_result_map) {
       (void) pin_idx;
       for (Segment<LayerCoord>* segment : segment_set) {
-        cost += getViaResultCost(query_shape_list, other_net_idx, *segment);
+        add_result_cost(other_net_idx, *segment);
       }
     }
   }
@@ -3849,7 +4127,7 @@ double PinAccessor::getViaMasterCost(PABox& pa_box, int32_t net_idx, const Segme
       continue;
     }
     for (Segment<LayerCoord>& segment : pa_box.get_curr_result().get_task_result_list()[pa_task.get_task_idx()].get_segment_list()) {
-      cost += getViaResultCost(query_shape_list, other_net_idx, segment);
+      add_result_cost(other_net_idx, segment);
     }
   }
   for (auto& [other_net_idx, pin_patch_map] : pa_box.get_net_pin_env_patch_map()) {
@@ -3875,22 +4153,27 @@ double PinAccessor::getViaMasterCost(PABox& pa_box, int32_t net_idx, const Segme
   return cost;
 }
 
-double PinAccessor::getViaShapeCost(std::vector<NetShape>& query_shape_list, bool is_routing, int32_t layer_idx, const PlanarRect& rect)
+PinAccessor::ViaConflictCost PinAccessor::getViaShapeCost(const std::vector<NetShape>& query_shape_list, bool is_routing, int32_t layer_idx,
+                                                          const PlanarRect& rect)
 {
-  double cost = 0;
-  for (NetShape& query_shape : query_shape_list) {
-    if (query_shape.get_is_routing() == is_routing && query_shape.get_layer_idx() == layer_idx && RTUTIL.isOpenOverlap(query_shape.get_rect(), rect)) {
-      cost += RTUTIL.getOverlap(query_shape.get_rect(), rect).getArea() + 1;
+  ViaConflictCost cost;
+  for (const NetShape& query_shape : query_shape_list) {
+    if (query_shape.get_is_routing() != is_routing) {
+      continue;
     }
-  }
-  return cost;
-}
-
-double PinAccessor::getViaResultCost(std::vector<NetShape>& query_shape_list, int32_t net_idx, Segment<LayerCoord>& segment)
-{
-  double cost = 0;
-  for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
-    cost += getViaShapeCost(query_shape_list, net_shape.get_is_routing(), net_shape.get_layer_idx(), net_shape.get_rect());
+    if (is_routing) {
+      if (query_shape.get_layer_idx() == layer_idx && RTUTIL.isOpenOverlap(query_shape.get_rect(), rect)) {
+        ++cost.conflicts;
+        cost.overlap_area += RTUTIL.getOverlap(query_shape.get_rect(), rect).getArea();
+      }
+      continue;
+    }
+    for (const auto& target : _cut_layer_spacing_table[query_shape.get_layer_idx()]) {
+      if (target.cut_layer_idx == layer_idx && hasCutSpacingConflict(query_shape, rect, target.rules)) {
+        // Charge one violation per cut pair, even when several rules apply.
+        ++cost.conflicts;
+      }
+    }
   }
   return cost;
 }
@@ -3943,14 +4226,12 @@ bool hasOtherSameNetResults(PABox& box, const PATask& current)
   auto& results = box.get_curr_result().get_task_result_list();
   return std::ranges::any_of(box.get_pa_task_list(), [&](const PATask& task) {
     const int32_t idx = task.get_task_idx();
-    return task.get_net_idx() == net && idx != current.get_task_idx()
-           && (!results[idx].get_segment_list().empty() || !results[idx].get_patch_list().empty());
+    return task.get_net_idx() == net && idx != current.get_task_idx() && (!results[idx].get_segment_list().empty() || !results[idx].get_patch_list().empty());
   });
 }
 
 template <bool EnvPatchesFirst>
-void visitOtherSameNetShapes(PABox& box, const PATask& current, std::vector<NetShape>& detailed_shapes, const auto& visit_segment,
-                             const auto& visit_patch)
+void visitOtherSameNetShapes(PABox& box, const PATask& current, std::vector<NetShape>& detailed_shapes, const auto& visit_segment, const auto& visit_patch)
 {
   const int32_t net = current.get_net_idx();
   const auto add_segment = [&](const Segment<LayerCoord>& segment) {
@@ -4067,10 +4348,9 @@ bool PinAccessor::tryFastPatchPATask(PABox& pa_box, PATask* pa_task, PAWorkerScr
     if (rects.empty()) {
       continue;
     }
-    if (other_rects[layer].empty() && !fixed_rects[layer].empty()
-        && std::ranges::all_of(rects, [&](const PlanarRect& rect) {
-             return std::ranges::any_of(fixed_rects[layer], [&](const PlanarRect& pin_rect) { return RTUTIL.isInside(pin_rect, rect); });
-           })) {
+    if (other_rects[layer].empty() && !fixed_rects[layer].empty() && std::ranges::all_of(rects, [&](const PlanarRect& rect) {
+          return std::ranges::any_of(fixed_rects[layer], [&](const PlanarRect& pin_rect) { return RTUTIL.isInside(pin_rect, rect); });
+        })) {
       continue;
     }
     const int64_t min_area = routing_layers[layer].get_min_area();
@@ -4087,8 +4367,7 @@ bool PinAccessor::tryFastPatchPATask(PABox& pa_box, PATask* pa_task, PAWorkerScr
     int64_t poly_area = 0;
     h_rects.clear();
     v_rects.clear();
-    if (single_rect != nullptr
-        && !std::ranges::any_of(other_rects[layer], [&](const PlanarRect& other) { return RTUTIL.isClosedOverlap(*single_rect, other); })
+    if (single_rect != nullptr && !std::ranges::any_of(other_rects[layer], [&](const PlanarRect& other) { return RTUTIL.isClosedOverlap(*single_rect, other); })
         && !std::ranges::any_of(fixed_rects[layer], [&](const PlanarRect& other) { return RTUTIL.isClosedOverlap(*single_rect, other); })) {
       poly_area = static_cast<int64_t>(single_rect->getXSpan()) * single_rect->getYSpan();
       if (poly_area >= min_area || !RTUTIL.isOpenOverlap(box_rect, *single_rect)) {
@@ -4255,12 +4534,11 @@ void PinAccessor::initSinglePatchTask(PABox& pa_box, PATask* pa_task, PAWorkerSc
 
     const auto to_area_rect = [&](const PlanarRect& rect, bool is_env) {
       const PlanarRect clipped = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(rect, expand_size), bounds);
-      return PatchGeometry::AreaRect{rect,
-                                     PlanarRect((int64_t{clipped.get_ll_x()} - bounds.get_ll_x()) / cluster_size,
-                                                (int64_t{clipped.get_ll_y()} - bounds.get_ll_y()) / cluster_size,
-                                                (int64_t{clipped.get_ur_x()} - bounds.get_ll_x()) / cluster_size,
-                                                (int64_t{clipped.get_ur_y()} - bounds.get_ll_y()) / cluster_size),
-                                     is_env};
+      return PatchGeometry::AreaRect{
+          rect,
+          PlanarRect((int64_t{clipped.get_ll_x()} - bounds.get_ll_x()) / cluster_size, (int64_t{clipped.get_ll_y()} - bounds.get_ll_y()) / cluster_size,
+                     (int64_t{clipped.get_ur_x()} - bounds.get_ll_x()) / cluster_size, (int64_t{clipped.get_ur_y()} - bounds.get_ll_y()) / cluster_size),
+          is_env};
     };
     for (size_t layer = 0; layer < routing_layers.size(); ++layer) {
       const int64_t min_area = routing_layers[layer].get_min_area();
@@ -4291,9 +4569,9 @@ void PinAccessor::initSinglePatchTask(PABox& pa_box, PATask* pa_task, PAWorkerSc
   options.minimum_area_net = curr_net_idx;
   options.minimum_area_layers = check_region_list.empty() ? nullptr : &layers_needing_check;
   options.max_threads = 1;
-  pa_box.get_patch_state().set_patch_violation_list(
-      RTDE.getViolationList(scratch.patch_env_shapes, scratch.patch_result_shapes, scratch.drc.checked_net_set,
-                            kMinAreaTypes, check_region_list, DEProcType::kGet, DENetType::kPatchHybrid, &options, false));
+  pa_box.get_patch_state().set_patch_violation_list(RTDE.getViolationList(scratch.patch_env_shapes, scratch.patch_result_shapes, scratch.drc.checked_net_set,
+                                                                          kMinAreaTypes, check_region_list, DEProcType::kGet, DENetType::kPatchHybrid, &options,
+                                                                          false));
 }
 
 bool PinAccessor::searchViolation(PABox& pa_box, GTLPolyInt& patch_poly)
@@ -4322,8 +4600,7 @@ bool PinAccessor::searchViolation(PABox& pa_box, GTLPolyInt& patch_poly)
 bool PinAccessor::isBoxMinAreaViolation(PABox& pa_box, const Violation& violation)
 {
   // Geometry eligibility only; searchViolation separately selects the current task net.
-  return violation.get_violation_type() == ViolationType::kMinimumArea
-         && pa_box.hasRoutingNodes(violation.get_violation_shape().get_layer_idx())
+  return violation.get_violation_type() == ViolationType::kMinimumArea && pa_box.hasRoutingNodes(violation.get_violation_shape().get_layer_idx())
          && RTUTIL.isOpenOverlap(pa_box.get_box_rect().get_real_rect(), violation.get_violation_shape().get_real_rect());
 }
 
@@ -4433,8 +4710,8 @@ std::optional<size_t> PinAccessor::selectPatch(PABox& pa_box, const GTLPolyInt& 
   auto& result_ids_shapes = scratch.patch_result_shapes;
   size_t candidate_slot = 0;
   const auto check = [&] {
-    return RTDE.getViolationList(env_ids_shapes, result_ids_shapes, scratch.drc.checked_net_set, kEmptyCheckTypes, check_region_list,
-                                 DEProcType::kGet, DENetType::kPatchHybrid, &options, false);
+    return RTDE.getViolationList(env_ids_shapes, result_ids_shapes, scratch.drc.checked_net_set, kEmptyCheckTypes, check_region_list, DEProcType::kGet,
+                                 DENetType::kPatchHybrid, &options, false);
   };
   PatchViolationCounts baseline;
   std::vector<std::pair<LayerRect, bool>> checked_rects;
@@ -4501,7 +4778,7 @@ std::vector<PAPatch> PinAccessor::getCandidatePatchList(PABox& pa_box, const GTL
 }
 
 std::vector<PAPatch> PinAccessor::getCandidatePatchList(PABox& pa_box, int32_t violation_layer_idx, int64_t poly_area,
-                                                      const std::vector<GTLRectInt>& h_gtl_rect_list, const std::vector<GTLRectInt>& v_gtl_rect_list)
+                                                        const std::vector<GTLRectInt>& h_gtl_rect_list, const std::vector<GTLRectInt>& v_gtl_rect_list)
 {
   int32_t manufacture_grid = RTDM.getDatabase().get_manufacture_grid();
   Die& die = RTDM.getDatabase().get_die();
@@ -4719,9 +4996,8 @@ std::vector<PAPatch> PinAccessor::selectCandidatePatchList(PABox& pa_box, int32_
       zero_cost_patch_list.push_back(pa_patch);
     }
   }
-  auto cmp_pa_patch = [&layer_direction](const PAPatch& first_patch, const PAPatch& second_patch) {
-    return CmpPAPatch()(first_patch, second_patch, layer_direction);
-  };
+  auto cmp_pa_patch
+      = [&layer_direction](const PAPatch& first_patch, const PAPatch& second_patch) { return CmpPAPatch()(first_patch, second_patch, layer_direction); };
   if (zero_cost_patch_list.empty()) {
     return {*std::ranges::min_element(pa_patch_list, cmp_pa_patch)};
   }
@@ -4782,8 +5058,7 @@ void PinAccessor::updateTaskPatch(PABox& pa_box, PAWorkerScratch& scratch)
   std::vector<EXTLayerRect>& routing_patch_list = pa_box.get_curr_result().get_task_result_list()[curr_task_idx].get_patch_list();
   auto& next_patches = pa_box.get_patch_state().get_routing_patch_list();
   if (!std::ranges::equal(routing_patch_list, next_patches, [](const auto& a, const auto& b) {
-        return a.get_layer_idx() == b.get_layer_idx() && a.get_real_rect() == b.get_real_rect()
-               && a.get_grid_rect() == b.get_grid_rect();
+        return a.get_layer_idx() == b.get_layer_idx() && a.get_real_rect() == b.get_real_rect() && a.get_grid_rect() == b.get_grid_rect();
       })) {
     ++scratch.task_shapes[curr_task_idx].result_version;
   }
@@ -4794,18 +5069,20 @@ void PinAccessor::updateTaskPatch(PABox& pa_box, PAWorkerScratch& scratch)
   }
 }
 
-void PinAccessor::updateRouteViolationList(PABox& pa_box, PAWorkerScratch& scratch)
+void PinAccessor::updateRouteViolationList(PABox& pa_box, PAWorkerScratch& scratch, bool add_history)
 {
   std::vector<Violation>& violation_list = pa_box.get_curr_result().get_route_violation_list();
   violation_list.clear();
   std::set<Violation, CmpViolation> violation_set;
   for (Violation new_violation : getRouteViolationList(pa_box, scratch)) {
     if (RTUTIL.isClosedOverlap(pa_box.get_box_rect().get_real_rect(),
-                               RTUTIL.getEnlargedRect(new_violation.get_violation_shape().get_real_rect(), RTDM.getOnlyPitch()))
+                               RTUTIL.getEnlargedRect(new_violation.get_violation_shape().get_real_rect(), RTDM.getViolationPitch(new_violation)))
         && violation_set.insert(new_violation).second) {
       violation_list.push_back(std::move(new_violation));
     }
   }
+  if (!add_history)
+    return;
   for (Violation& violation : violation_list) {
     addRouteViolationToGraph(pa_box, violation);
   }
@@ -4828,9 +5105,9 @@ int32_t PinAccessor::getViolationScore(const std::vector<Violation>& violation_l
   return violation_score;
 }
 
-void PinAccessor::updateAccessPoint(PABox& pa_box)
+void PinAccessor::updateAccessPoint(PABox& pa_box, const std::vector<int32_t>& task_ids)
 {
-  for (int32_t task_idx : pa_box.get_task_order_list()) {
+  for (int32_t task_idx : task_ids) {
     PATask* pa_task = &pa_box.get_pa_task_list()[task_idx];
     AccessPoint* selected_access_point = pa_task->get_selected_access_point();
     if (selected_access_point == nullptr) {
@@ -4840,8 +5117,9 @@ void PinAccessor::updateAccessPoint(PABox& pa_box)
     LayerCoord access_coord = selected_access_point->getRealLayerCoord();
     AccessPoint access_point(pa_task->get_pa_pin()->get_pin_idx(), access_coord);
     access_point.set_init_cost(selected_access_point->get_init_cost());
-    if (selected_access_point->get_candidate_via_list().size() == 1) {
-      access_point.set_candidate_via_list(selected_access_point->get_candidate_via_list());
+    access_point.set_landing_tier(selected_access_point->get_landing_tier());
+    if (!selected_access_point->get_candidate_via_list().empty()) {
+      access_point.set_candidate_via_list({*std::ranges::min_element(selected_access_point->get_candidate_via_list(), {}, candidateViaRank)});
     }
 
     PATaskResult& task_result = pa_box.get_curr_result().get_task_result_list()[task_idx];
@@ -4855,7 +5133,7 @@ void PinAccessor::updateAccessPoint(PABox& pa_box)
   }
 }
 
-void PinAccessor::updateBestResult(PABox& pa_box)
+void PinAccessor::updateBestResult(PABox& pa_box, bool require_improvement)
 {
   PABoxResult& curr_result = pa_box.get_curr_result();
   PABoxResult& best_result = pa_box.get_best_result();
@@ -4869,7 +5147,7 @@ void PinAccessor::updateBestResult(PABox& pa_box)
       }
       return cost;
     };
-    if (best_score < curr_score || (best_score == curr_score && total_init_cost(curr_result) > total_init_cost(best_result))) {
+    if (best_score < curr_score || (best_score == curr_score && (require_improvement || total_init_cost(curr_result) > total_init_cost(best_result)))) {
       return;
     }
   }
@@ -4885,7 +5163,7 @@ void PinAccessor::updateTaskSchedule(PABox& pa_box, std::vector<int32_t>& routin
   std::vector<int32_t> new_routing_task_list;
   for (Violation& violation : pa_box.get_curr_result().get_route_violation_list()) {
     EXTLayerRect& violation_shape = violation.get_violation_shape();
-    PlanarRect enlarged_rect = RTUTIL.getEnlargedRect(violation_shape.get_real_rect(), RTDM.getOnlyPitch());
+    PlanarRect enlarged_rect = RTUTIL.getEnlargedRect(violation_shape.get_real_rect(), RTDM.getViolationPitch(violation));
     if (!RTUTIL.isClosedOverlap(pa_box.get_box_rect().get_real_rect(), enlarged_rect)) {
       continue;
     }
@@ -5191,15 +5469,12 @@ namespace {
 
 BGRectInt getMacroSearchBounds(const PlanarRect& rect, int32_t x_margin, int32_t y_margin)
 {
-  const auto clamp_coord = [](int64_t coord) {
-    return static_cast<int32_t>(std::clamp<int64_t>(coord, INT32_MIN, INT32_MAX));
-  };
-  return RTUTIL.convertToBGRectInt(
-      PlanarRect(clamp_coord(int64_t{rect.get_ll_x()} - x_margin), clamp_coord(int64_t{rect.get_ll_y()} - y_margin),
-                 clamp_coord(int64_t{rect.get_ur_x()} + x_margin), clamp_coord(int64_t{rect.get_ur_y()} + y_margin)));
+  const auto clamp_coord = [](int64_t coord) { return static_cast<int32_t>(std::clamp<int64_t>(coord, INT32_MIN, INT32_MAX)); };
+  return RTUTIL.convertToBGRectInt(PlanarRect(clamp_coord(int64_t{rect.get_ll_x()} - x_margin), clamp_coord(int64_t{rect.get_ll_y()} - y_margin),
+                                              clamp_coord(int64_t{rect.get_ur_x()} + x_margin), clamp_coord(int64_t{rect.get_ur_y()} + y_margin)));
 }
 
-}
+}  // namespace
 
 std::vector<PinAccessor::MacroObsRTree> PinAccessor::buildMacroObsRTreeList()
 {
@@ -5239,12 +5514,84 @@ std::vector<PinAccessor::MacroObsRTree> PinAccessor::buildMacroObsRTreeList()
   return trees;
 }
 
+std::vector<AccessPoint> PinAccessor::getViaLegalOnTrackAccessPoints(PAModel& model, int32_t net, const PAPin& pin, const AccessPoint& primary,
+                                                                     const BoundingBox& bounds)
+{
+  const int layer = primary.get_layer_idx();
+  const auto found = _selected_via_master_list_map.find(layer);
+  if (!pin.get_is_core() || found == _selected_via_master_list_map.end())
+    return {};
+  std::vector<EXTLayerRect> shapes;
+  for (const auto& shape : pin.get_routing_shape_list())
+    if (shape.get_layer_idx() == layer)
+      shapes.push_back(shape);
+  if (shapes.empty())
+    return {};
+  const auto& axis = RTDM.getDatabase().get_gcell_axis();
+  const auto& config = RTDM.getConfig();
+  const int32_t primary_lb_x = RTUTIL.getGCellGridLB(primary.get_real_x(), axis.get_x_grid_list());
+  const int32_t primary_lb_y = RTUTIL.getGCellGridLB(primary.get_real_y(), axis.get_y_grid_list());
+  APGeometryCache cache;
+  std::vector<AccessPoint> choices;
+  std::set<PlanarCoord, CmpPlanarCoordByXASC> seen{primary.get_real_coord()};
+  for (auto tier : {PALandingTier::kEnclosureInPin, PALandingTier::kCutInPin}) {
+    std::vector<PALegalShape> legal;
+    for (auto* via : found->second) {
+      const int other
+          = via->get_below_enclosure().get_layer_idx() == layer ? via->get_above_enclosure().get_layer_idx() : via->get_below_enclosure().get_layer_idx();
+      if (other < config.bottom_routing_layer_idx || other > config.top_routing_layer_idx)
+        continue;
+      auto regions = getPlanarLegalShapeList(net, shapes, via, PALandingMode::kViaMaster, &cache, tier);
+      legal.insert(legal.end(), regions.begin(), regions.end());
+    }
+    for (auto& ap : getAccessPointList(model, net, pin.get_pin_idx(), legal, PALandingMode::kViaMaster, true)) {
+      if (!inPrimaryGCell(ap.get_real_coord(), axis, bounds, primary.get_grid_coord(), primary_lb_x, primary_lb_y) || ap.get_candidate_via_list().empty()
+          || !seen.insert(ap.get_real_coord()).second)
+        continue;
+      // DR stores one required master at each terminal.
+      const auto best = *std::ranges::min_element(ap.get_candidate_via_list(), {}, candidateViaRank);
+      ap.set_candidate_via_list({best});
+      ap.set_grid_coord(primary.get_grid_coord());
+      choices.push_back(std::move(ap));
+    }
+  }
+  return choices;
+}
+
+void PinAccessor::tagConflictRisk(PAModel& model)
+{
+  auto& nets = model.get_pa_net_list();
+  for (auto& net : nets)
+    for (auto& pin : net.get_pa_pin_list()) {
+      pin.set_pa_conflict_risk(pin.get_is_core() && pin.get_access_point().get_landing_tier() == PALandingTier::kUncertifiedFallback);
+    }
+  for (const auto& violation : model.get_route_violation_list()) {
+    const auto pitch = RTDM.getViolationPitch(violation);
+    const auto& marker = violation.get_violation_shape().get_real_rect();
+    for (auto net : violation.get_violation_net_set()) {
+      if (net < 0 || size_t(net) >= nets.size())
+        continue;
+      for (auto& pin : nets[net].get_pa_pin_list()) {
+        if (!pin.get_is_core() || pin.get_pa_conflict_risk())
+          continue;
+        const auto& pt = pin.get_access_point().get_real_coord();
+        std::vector<PlanarRect> shapes;
+        for (const auto& shape : pin.get_routing_shape_list())
+          shapes.push_back(shape.get_real_rect());
+        if (nearPinAccess(marker, {pt, pt}, pitch) || (!shapes.empty() && nearPinAccess(marker, RTUTIL.getBoundingBox(shapes), pitch)))
+          pin.set_pa_conflict_risk(true);
+      }
+    }
+  }
+}
+
 void PinAccessor::uploadAccessPoint(PAModel& pa_model)
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 
   const Config& config = RTDM.getConfig();
+  tagConflictRisk(pa_model);
   size_t early_multi_ap_pin_count = 0;
   size_t early_alternate_ap_count = 0;
   size_t multi_ap_pin_count = 0;
@@ -5255,17 +5602,21 @@ void PinAccessor::uploadAccessPoint(PAModel& pa_model)
     const BoundingBox* bounding_box;
     const PAPin* pa_pin;
     Pin* origin_pin;
-    AccessPoint primary_ap;
   };
   const ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
   auto& pa_nets = pa_model.get_pa_net_list();
   const auto eligible = [&](PAPin& pin) {
     const AccessPoint& ap = pin.get_access_point();
     const int32_t layer = ap.get_layer_idx();
-    return !pin.get_is_pad()
-           && (layer >= config.bottom_routing_layer_idx ? layer <= config.top_routing_layer_idx : pin.get_is_core() && layer >= 0);
+    return !pin.get_is_pad() && (layer >= config.bottom_routing_layer_idx ? layer <= config.top_routing_layer_idx : pin.get_is_core() && layer >= 0);
   };
-  enum class UploadError { kNone, kNetIndex, kAccessPoint, kPinIndex };
+  enum class UploadError
+  {
+    kNone,
+    kNetIndex,
+    kAccessPoint,
+    kPinIndex
+  };
   UploadError first_error = UploadError::kNone;
   size_t error_net = pa_nets.size();
   int32_t error_pin = -1;
@@ -5320,6 +5671,8 @@ void PinAccessor::uploadAccessPoint(PAModel& pa_model)
         AccessPoint& ap = pin.get_access_point();
         ap.set_grid_coord(RTUTIL.getGCellGridCoordByBBox(ap.get_real_coord(), gcell_axis, bounding_box));
         origin_pin.set_access_point(ap);
+        origin_pin.set_pa_conflict_risk(pin.get_pa_conflict_risk());
+        origin_pin.get_conflict_candidate_access_point_list().clear();
         if (eligible(pin)) {
           ++count;
         } else {
@@ -5353,7 +5706,7 @@ void PinAccessor::uploadAccessPoint(PAModel& pa_model)
     size_t next = item_offsets[i];
     for (PAPin& pin : pa_net.get_pa_pin_list()) {
       if (eligible(pin)) {
-        work_items[next++] = {pa_net.get_net_idx(), &pa_net.get_bounding_box(), &pin, &origin_pins[pin.get_pin_idx()], pin.get_access_point()};
+        work_items[next++] = {pa_net.get_net_idx(), &pa_net.get_bounding_box(), &pin, &origin_pins[pin.get_pin_idx()]};
       }
     }
   }
@@ -5361,28 +5714,37 @@ void PinAccessor::uploadAccessPoint(PAModel& pa_model)
   if (!work_items.empty()) {
     const auto& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
     const auto& die = RTDM.getDatabase().get_die();
-    const auto macro_obs_rtree_list = buildMacroObsRTreeList();
-#pragma omp parallel for schedule(dynamic, 64) \
-    reduction(+ : early_multi_ap_pin_count, early_alternate_ap_count, multi_ap_pin_count, alternate_ap_count)
+
+#pragma omp parallel for schedule(dynamic, 64) reduction(+ : early_multi_ap_pin_count, early_alternate_ap_count, multi_ap_pin_count, alternate_ap_count)
     for (size_t i = 0; i < work_items.size(); ++i) {
-      const auto& [net_idx, bounding_box, pa_pin, origin_pin, primary_ap] = work_items[i];
+      const auto& [net_idx, bounding_box, pa_pin, origin_pin] = work_items[i];
+      const AccessPoint& primary_ap = origin_pin->get_access_point();
       const int32_t primary_lb_x = RTUTIL.getGCellGridLB(primary_ap.get_real_x(), gcell_axis.get_x_grid_list());
       const int32_t primary_lb_y = RTUTIL.getGCellGridLB(primary_ap.get_real_y(), gcell_axis.get_y_grid_list());
-      std::vector<AccessPoint> early_candidates;
+      std::vector<AccessPoint> early_candidates, off_track;
       for (const AccessPoint& candidate : pa_pin->get_access_point_list()) {
-        if (candidate.get_layer_idx() != primary_ap.get_layer_idx() || candidate.get_init_cost() != 0.0
+        if (candidate.get_landing_tier() == PALandingTier::kUncertifiedFallback || candidate.get_layer_idx() != primary_ap.get_layer_idx()
             || candidate.get_real_coord() == primary_ap.get_real_coord()
-            || RTUTIL.getGCellGridCoordByBBox(candidate.get_real_coord(), gcell_axis, *bounding_box) != primary_ap.get_grid_coord()
-            || RTUTIL.getGCellGridLB(candidate.get_real_x(), gcell_axis.get_x_grid_list()) != primary_lb_x
-            || RTUTIL.getGCellGridLB(candidate.get_real_y(), gcell_axis.get_y_grid_list()) != primary_lb_y) {
+            || !inPrimaryGCell(candidate.get_real_coord(), gcell_axis, *bounding_box, primary_ap.get_grid_coord(), primary_lb_x, primary_lb_y)) {
           continue;
         }
         early_candidates.push_back(candidate);
-        if (!RTDM.filterAccessPointVias(net_idx, early_candidates.back())) {
+        if (!RTDM.filterAccessPointVias(net_idx, early_candidates.back(), pa_pin->get_is_core())) {
           early_candidates.pop_back();
           continue;
         }
+        if (early_candidates.back().get_candidate_via_list().size() > 1) {
+          auto& vias = early_candidates.back().get_candidate_via_list();
+          const auto best = *std::ranges::min_element(vias, {}, candidateViaRank);
+          vias = {best};
+        }
         early_candidates.back().set_grid_coord(primary_ap.get_grid_coord());
+        if (candidate.get_init_cost() > 0) {
+          if (pa_pin->get_is_core() && !early_candidates.back().get_candidate_via_list().empty()) {
+            off_track.push_back(std::move(early_candidates.back()));
+          }
+          early_candidates.pop_back();
+        }
       }
 
       const int32_t layer_idx = primary_ap.get_layer_idx();
@@ -5395,13 +5757,51 @@ void PinAccessor::uploadAccessPoint(PAModel& pa_model)
         if (RTUTIL.hasShrinkedRect(die_valid_rect, half_min_width)) {
           die_valid_rect = RTUTIL.getShrinkedRect(die_valid_rect, half_min_width);
         }
-        clean_candidates
-            = getWireLegalOnTrackAccessPoints(net_idx, *pa_pin, primary_ap, *bounding_box, primary_lb_x, primary_lb_y,
-                                             die_valid_rect, macro_obs_rtree_list);
+        clean_candidates = getWireLegalOnTrackAccessPoints(net_idx, *pa_pin, primary_ap, *bounding_box, primary_lb_x, primary_lb_y, die_valid_rect);
       }
-      const auto tiered = selectTieredOnTrackCandidateAccessPoints(primary_ap, early_candidates, clean_candidates, 4, config.bottom_routing_layer_idx,
-                                                                  config.top_routing_layer_idx);
-      origin_pin->set_candidate_access_point_list(tiered.candidates);
+      const bool below_routing = layer_idx < config.bottom_routing_layer_idx;
+      const bool needs_expansion = pa_pin->get_pa_conflict_risk() || primary_ap.get_init_cost() > 0.0;
+      const auto strict = [](const AccessPoint& ap) { return ap.get_landing_tier() == PALandingTier::kEnclosureInPin; };
+      const bool reuse = below_routing && !needs_expansion && primary_ap.get_init_cost() == 0.0 && std::ranges::count_if(early_candidates, strict) >= 2;
+      std::vector<AccessPoint> expanded;
+      if (pa_pin->get_is_core() && (below_routing || needs_expansion) && !reuse)
+        expanded = getViaLegalOnTrackAccessPoints(pa_model, net_idx, *pa_pin, primary_ap, *bounding_box);
+      const auto& via_candidates = reuse ? early_candidates : expanded;
+      // The selector always includes the primary at index zero. Below the routing
+      // range the complete normal list must be enclosure-contained.
+      std::vector<AccessPoint> filtered;
+      const auto& normal = below_routing ? via_candidates : early_candidates;
+      const bool filter = below_routing && (!strict(primary_ap) || !std::ranges::all_of(normal, strict));
+      if (filter && strict(primary_ap))
+        std::ranges::copy_if(normal, std::back_inserter(filtered), strict);
+      auto tiered = selectTieredOnTrackCandidateAccessPoints(primary_ap, filter ? filtered : normal, clean_candidates, 4, config.bottom_routing_layer_idx,
+                                                             config.top_routing_layer_idx);
+      const auto conflict_only = [&](const AccessPoint& candidate) {
+        return !strict(candidate) || std::ranges::none_of(tiered.candidates, [&](const AccessPoint& ap) {
+          return ap.get_real_coord() == candidate.get_real_coord() && ap.get_candidate_via_list() == candidate.get_candidate_via_list();
+        });
+      };
+      if (!off_track.empty() || (!via_candidates.empty() && (needs_expansion || std::ranges::any_of(via_candidates, conflict_only)))) {
+        std::vector<AccessPoint> conflict{primary_ap};
+        appendOnTrackAlternates(primary_ap, via_candidates, 7, config.bottom_routing_layer_idx, config.top_routing_layer_idx, false, conflict);
+        // Off-track candidates remain dormant until this pin has a conflict.
+        while (conflict.size() < 7 && !off_track.empty()) {
+          const auto distance = [&](const AccessPoint& ap) {
+            int64_t nearest = INT64_MAX;
+            for (const auto& chosen : conflict) {
+              nearest = std::min(nearest, std::abs(int64_t{ap.get_real_x()} - chosen.get_real_x()) + std::abs(int64_t{ap.get_real_y()} - chosen.get_real_y()));
+            }
+            return nearest;
+          };
+          auto pick = std::ranges::max_element(off_track, {}, distance);
+          if (distance(*pick) == 0)
+            break;
+          conflict.push_back(std::move(*pick));
+          off_track.erase(pick);
+        }
+        if (conflict.size() > 1)
+          origin_pin->set_conflict_candidate_access_point_list(std::move(conflict));
+      }
       origin_pin->set_early_candidate_access_point_count(tiered.early_count);
       if (tiered.early_count >= 2) {
         ++early_multi_ap_pin_count;
@@ -5411,6 +5811,7 @@ void PinAccessor::uploadAccessPoint(PAModel& pa_model)
         ++multi_ap_pin_count;
         alternate_ap_count += tiered.candidates.size() - 1;
       }
+      origin_pin->get_candidate_access_point_list() = std::move(tiered.candidates);
     }
   }
   RTDM.rebuildAccessPointRTree();
@@ -5421,9 +5822,8 @@ void PinAccessor::uploadAccessPoint(PAModel& pa_model)
 }
 
 std::vector<AccessPoint> PinAccessor::getWireLegalOnTrackAccessPoints(int32_t net_idx, const PAPin& pa_pin, const AccessPoint& primary_ap,
-                                                                     const BoundingBox& bounding_box, int32_t primary_lb_x,
-                                                                     int32_t primary_lb_y, const PlanarRect& die_valid_rect,
-                                                                     const std::vector<MacroObsRTree>& macro_obs_rtree_list)
+                                                                      const BoundingBox& bounding_box, int32_t primary_lb_x, int32_t primary_lb_y,
+                                                                      const PlanarRect& die_valid_rect)
 {
   if (!pa_pin.get_is_core()) {
     return {};
@@ -5446,50 +5846,17 @@ std::vector<AccessPoint> PinAccessor::getWireLegalOnTrackAccessPoints(int32_t ne
   }
   const RoutingLayer& curr_layer = routing_layer_list[curr_layer_idx];
   const int32_t half_min_width = curr_layer.get_min_width() / 2;
-  auto legal_rect_list
-      = RTUTIL.getClosedShrinkedRectListByBoost(origin_pin_shape_list, half_min_width, half_min_width, half_min_width, half_min_width);
+  auto legal_rect_list = RTUTIL.getClosedShrinkedRectListByBoost(origin_pin_shape_list, half_min_width, half_min_width, half_min_width, half_min_width);
   if (legal_rect_list.empty()) {
     return {};
   }
 
-  for (int32_t obs_layer_idx : getAccessObstacleLayerList(curr_layer_idx, nullptr)) {
-    auto obs_shape_list = getAccessObstacleList(net_idx, curr_layer_idx, obs_layer_idx, pa_pin.get_routing_shape_list(), false, legal_rect_list, nullptr);
-    const auto& macro_obs_rtree = macro_obs_rtree_list[obs_layer_idx];
-    if (!macro_obs_rtree.empty()) {
-      const RoutingLayer& obs_layer = routing_layer_list[obs_layer_idx];
-      const PlanarRect enclosure = getDefaultAccessEnclosure(curr_layer_idx, obs_layer_idx);
-      const int32_t enclosure_half_x = enclosure.getXSpan() / 2;
-      const int32_t enclosure_half_y = enclosure.getYSpan() / 2;
-      const PlanarRect legal_bounds = RTUTIL.getBoundingBox(legal_rect_list);
-      const auto query = getMacroSearchBounds(legal_bounds, enclosure_half_x, enclosure_half_y);
-      for (auto iter = macro_obs_rtree.qbegin(bgi::intersects(query)); iter != macro_obs_rtree.qend(); ++iter) {
-        const auto& [macro, max_spacing] = iter->second;
-        const int32_t max_enlarge_x = enclosure_half_x + max_spacing;
-        const int32_t max_enlarge_y = enclosure_half_y + max_spacing;
-        const auto enlarged_bounds
-            = RTUTIL.getEnlargedRect(legal_bounds, max_enlarge_x, max_enlarge_y, max_enlarge_x, max_enlarge_y);
-        if (!RTUTIL.isClosedOverlap(macro->bounding_box, enlarged_bounds)) {
-          continue;
-        }
-        for (const auto& obs_rect : macro->obs_rect_list) {
-          const int32_t spacing = std::max(macro->min_spacing, obs_layer.getPRLSpacing(obs_rect));
-          const int32_t enlarged_x = spacing + enclosure_half_x;
-          const int32_t enlarged_y = spacing + enclosure_half_y;
-          const PlanarRect enlarged_rect = RTUTIL.getEnlargedRect(obs_rect, enlarged_x, enlarged_y, enlarged_x, enlarged_y);
-          if (std::ranges::any_of(legal_rect_list, [&](const PlanarRect& rect) { return RTUTIL.isOpenOverlap(rect, enlarged_rect); })) {
-            obs_shape_list.push_back(enlarged_rect);
-          }
-        }
-      }
-    }
-    if (!obs_shape_list.empty()) {
-      std::sort(obs_shape_list.begin(), obs_shape_list.end(), CmpPlanarRectByXASC());
-      obs_shape_list.erase(std::unique(obs_shape_list.begin(), obs_shape_list.end()), obs_shape_list.end());
-      legal_rect_list = RTUTIL.getClosedCuttingRectListByBoost(legal_rect_list, obs_shape_list);
-      if (legal_rect_list.empty()) {
-        return {};
-      }
-    }
+  for (int32_t obs_layer_idx : getAccessObstacleLayerList(curr_layer_idx, nullptr, PALandingMode::kViaMaster)) {
+    auto obs_shape_list = getAccessObstacleList(net_idx, curr_layer_idx, obs_layer_idx, pa_pin.get_routing_shape_list(), false, legal_rect_list, nullptr,
+                                                PALandingMode::kViaMaster);
+    clipLandingRegions(legal_rect_list, obs_shape_list);
+    if (legal_rect_list.empty())
+      return {};
   }
 
   const auto round_up = [manufacture_grid](int64_t coord) {
@@ -5511,22 +5878,20 @@ std::vector<AccessPoint> PinAccessor::getWireLegalOnTrackAccessPoints(int32_t ne
     if (ll_x > ur_x || ll_y > ur_y) {
       continue;
     }
-    const auto x_tracks = RTUTIL.getScaleList(static_cast<int32_t>(ll_x), static_cast<int32_t>(ur_x), curr_layer.getXTrackGridList());
-    const auto y_tracks = RTUTIL.getScaleList(static_cast<int32_t>(ll_y), static_cast<int32_t>(ur_y), curr_layer.getYTrackGridList());
+    const auto x_tracks = RTDM.getLandingTracks(curr_layer_idx, true, ll_x, ur_x);
+    const auto y_tracks = RTDM.getLandingTracks(curr_layer_idx, false, ll_y, ur_y);
     for (int32_t x : x_tracks) {
       for (int32_t y : y_tracks) {
         const LayerCoord coord(x, y, curr_layer_idx);
         if (x % manufacture_grid != 0 || y % manufacture_grid != 0 || !RTUTIL.isInside(die_valid_rect, coord)
-            || RTUTIL.getGCellGridLB(x, gcell_axis.get_x_grid_list()) != primary_lb_x
-            || RTUTIL.getGCellGridLB(y, gcell_axis.get_y_grid_list()) != primary_lb_y
-            || RTUTIL.getGCellGridCoordByBBox(coord, gcell_axis, bounding_box) != primary_grid_coord) {
+            || !inPrimaryGCell(coord, gcell_axis, bounding_box, primary_grid_coord, primary_lb_x, primary_lb_y)) {
           continue;
         }
         if (coord.get_planar_coord() == primary_ap.get_real_coord()) {
           continue;
         }
         auto& access_point = access_point_list.emplace_back(pa_pin.get_pin_idx(), coord);
-        if (!RTDM.filterAccessPointVias(net_idx, access_point)) {
+        if (!RTDM.filterAccessPointVias(net_idx, access_point, pa_pin.get_is_core())) {
           access_point_list.pop_back();
           continue;
         }
@@ -5612,8 +5977,9 @@ void PinAccessor::addRouteViolationToGraph(PABox& pa_box, Violation& violation)
   }
   LayerRect searched_rect = violation.get_violation_shape().getRealLayerRect();
   std::vector<Segment<LayerCoord>> overlap_segment_list;
+  const auto pitch = RTDM.getViolationPitch(violation);
   while (true) {
-    searched_rect.set_rect(RTUTIL.getEnlargedRect(searched_rect, RTDM.getOnlyPitch()));
+    searched_rect.set_rect(RTUTIL.getEnlargedRect(searched_rect, pitch));
     for (PATask& pa_task : pa_box.get_pa_task_list()) {
       if (!RTUTIL.exist(violation.get_violation_net_set(), pa_task.get_net_idx())) {
         continue;
@@ -5754,47 +6120,13 @@ void PinAccessor::initCutLayerSpacingTable()
   const auto& layer_via_master_list = RTDM.getDatabase().get_layer_via_master_list();
 
   _cut_layer_spacing_table.assign(cut_layer_list.size(), {});
-  using SpacingPairs = std::vector<std::pair<int32_t, int32_t>>;
-  const auto prune_pairs = [](SpacingPairs& pairs) {
-    std::ranges::sort(pairs, [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second > b.second; });
-    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
-    SpacingPairs kept;
-    kept.reserve(pairs.size());
-    for (const auto& p : pairs) {
-      bool dominated = false;
-      for (const auto& k : kept) {
-        if (k.first >= p.first && k.second >= p.second) {
-          dominated = true;
-          break;
-        }
-      }
-      if (!dominated) {
-        kept.push_back(p);
-      }
-    }
-    pairs = std::move(kept);
-  };
-
-  const auto add_rules = [](SpacingPairs& pairs, int32_t spacing, int32_t prl, int32_t prl_spacing) {
-    if (spacing > 0) {
-      const int32_t diagonal = static_cast<int32_t>(spacing / RT_SQRT_2);
-      pairs.emplace_back(0, spacing);
-      pairs.emplace_back(spacing, 0);
-      pairs.emplace_back(diagonal, diagonal);
-    }
-    if (prl_spacing > 0) {
-      const int32_t extension = std::max(0, prl);
-      pairs.emplace_back(extension, prl_spacing);
-      pairs.emplace_back(prl_spacing, extension);
-    }
-  };
-
-  for (int32_t src_cut_layer_idx = 0; src_cut_layer_idx < static_cast<int32_t>(cut_layer_list.size()); ++src_cut_layer_idx) {
-    const CutLayer& cut_layer = cut_layer_list[src_cut_layer_idx];
-    const auto add_target = [&](int32_t target_cut_layer_idx, const SpacingPairs& pairs) {
-      if (pairs.empty() || target_cut_layer_idx < 0 || target_cut_layer_idx >= static_cast<int32_t>(_cut_layer_interactions.size())) {
+  for (int32_t src = 0; src < static_cast<int32_t>(cut_layer_list.size()); ++src) {
+    const auto add_target = [&](int32_t target_cut_layer_idx) {
+      const CutSpacingRules rules = getCutSpacingRules(cut_layer_list[src], target_cut_layer_idx - src);
+      if (rules.reach() <= 0) {
         return;
       }
+      auto& target = _cut_layer_spacing_table[src].emplace_back(CutLayerTargetSpacing{target_cut_layer_idx, rules, {}});
       for (const auto& [below, above] : _cut_layer_interactions[target_cut_layer_idx].via_routing_pairs) {
         if (below < 0 || below >= above || static_cast<size_t>(above) >= _routing_layer_costs.size()
             || static_cast<size_t>(below) >= layer_via_master_list.size()) {
@@ -5804,13 +6136,10 @@ void PinAccessor::initCutLayerSpacingTable()
           return via.get_below_enclosure().get_layer_idx() == below && via.get_above_enclosure().get_layer_idx() == above
                  && via.get_cut_layer_idx() == target_cut_layer_idx;
         };
-        int32_t half_x = -1;
-        int32_t half_y = -1;
+        std::vector<PlanarRect> cuts;
         const auto include_cuts = [&](const ViaMaster& via) {
-          for (const PlanarRect& cut : via.get_cut_shape_list()) {
-            half_x = std::max({half_x, std::abs(cut.get_ll_x()), std::abs(cut.get_ur_x())});
-            half_y = std::max({half_y, std::abs(cut.get_ll_y()), std::abs(cut.get_ur_y())});
-          }
+          const auto& shapes = via.get_cut_shape_list();
+          cuts.insert(cuts.end(), shapes.begin(), shapes.end());
         };
         bool has_selected_match = false;
         if (auto it = _selected_via_master_list_map.find(below); it != _selected_via_master_list_map.end()) {
@@ -5827,33 +6156,19 @@ void PinAccessor::initCutLayerSpacingTable()
             include_cuts(*it);
           }
         }
-        if (half_x < 0) {
-          continue;
+        if (!cuts.empty()) {
+          deduplicateCutRects(cuts);
+          target.vias.push_back({below, above, std::move(cuts)});
         }
-        SpacingPairs enlarged_pairs;
-        enlarged_pairs.reserve(pairs.size());
-        for (const auto& [x, y] : pairs) {
-          enlarged_pairs.emplace_back(std::max(0, half_x + x - 1), std::max(0, half_y + y - 1));
-        }
-        prune_pairs(enlarged_pairs);
-        _cut_layer_spacing_table[src_cut_layer_idx].push_back({below, above, std::move(enlarged_pairs)});
       }
     };
 
-    SpacingPairs pairs;
-    add_rules(pairs, cut_layer.get_curr_spacing(), cut_layer.get_curr_prl(), cut_layer.get_curr_prl_spacing());
-    add_rules(pairs, cut_layer.get_curr_eol_spacing(), std::abs(cut_layer.get_curr_eol_prl()), cut_layer.get_curr_eol_prl_spacing());
-    add_target(src_cut_layer_idx, pairs);
-    if (_cut_layer_interactions[src_cut_layer_idx].has_diff_spacing_below) {
-      pairs.clear();
-      add_rules(pairs, cut_layer.get_below_spacing(), cut_layer.get_below_prl(), cut_layer.get_below_prl_spacing());
-      add_target(src_cut_layer_idx - 1, pairs);
+    add_target(src);
+    if (src > 0 && _cut_layer_interactions[src].has_diff_spacing_below) {
+      add_target(src - 1);
     }
-    if (src_cut_layer_idx + 1 < static_cast<int32_t>(_cut_layer_interactions.size())
-        && _cut_layer_interactions[src_cut_layer_idx + 1].has_diff_spacing_below) {
-      pairs.clear();
-      add_rules(pairs, cut_layer.get_above_spacing(), cut_layer.get_above_prl(), cut_layer.get_above_prl_spacing());
-      add_target(src_cut_layer_idx + 1, pairs);
+    if (src + 1 < static_cast<int32_t>(_cut_layer_interactions.size()) && _cut_layer_interactions[src + 1].has_diff_spacing_below) {
+      add_target(src + 1);
     }
   }
 }
@@ -5867,10 +6182,9 @@ void PinAccessor::updateRoutingNetShapeToGraph(PABox& pa_box, ChangeType change_
   int32_t layer_idx = net_shape.get_layer_idx();
   const auto& config = RTDM.getConfig();
   const int32_t layer_count = static_cast<int32_t>(_routing_layer_costs.size());
-  const bool has_routing_range = 0 <= config.bottom_routing_layer_idx && config.bottom_routing_layer_idx <= config.top_routing_layer_idx
-                                 && config.top_routing_layer_idx < layer_count;
-  if (!pa_box.hasRoutingNodes(layer_idx)
-      || (has_routing_range && (layer_idx < config.bottom_routing_layer_idx || config.top_routing_layer_idx < layer_idx))) {
+  const bool has_routing_range
+      = 0 <= config.bottom_routing_layer_idx && config.bottom_routing_layer_idx <= config.top_routing_layer_idx && config.top_routing_layer_idx < layer_count;
+  if (!pa_box.hasRoutingNodes(layer_idx) || (has_routing_range && (layer_idx < config.bottom_routing_layer_idx || config.top_routing_layer_idx < layer_idx))) {
     return;
   }
   // x_spacing y_spacing
@@ -5951,31 +6265,26 @@ void PinAccessor::updateCutNetShapeToGraph(PABox& pa_box, ChangeType change_type
   std::vector<GridMap<PANode>>& layer_node_map = pa_box.get_layer_node_map();
   ScaleAxis& box_track_axis = pa_box.get_box_track_axis();
   for (const CutLayerTargetSpacing& target : _cut_layer_spacing_table[src_cut_layer_idx]) {
-    if (!pa_box.hasRoutingNodes(target.below_routing_layer_idx) || !pa_box.hasRoutingNodes(target.above_routing_layer_idx)) {
-      continue;
-    }
-    GridMap<PANode>& below_node_map = layer_node_map[target.below_routing_layer_idx];
-    GridMap<PANode>& above_node_map = layer_node_map[target.above_routing_layer_idx];
-    for (const auto& [enlarged_x_size, enlarged_y_size] : target.enlarged_pair_list) {
-      PlanarRect space_enlarged_rect = RTUTIL.getEnlargedRect(net_shape.get_rect(), enlarged_x_size, enlarged_y_size, enlarged_x_size, enlarged_y_size);
-      for (const TrackGridOrientation& grid_orientation : RTUTIL.getTrackGridOrientationList(space_enlarged_rect, box_track_axis)) {
-        if (!grid_orientation.isValid() || (!grid_orientation.hasOrientation(Orientation::kAbove) && !grid_orientation.hasOrientation(Orientation::kBelow))) {
-          continue;
-        }
-        const PlanarRect& grid_rect = grid_orientation.grid_rect;
-        for (int32_t x = grid_rect.get_ll_x(); x <= grid_rect.get_ur_x(); x++) {
-          for (int32_t y = grid_rect.get_ll_y(); y <= grid_rect.get_ur_y(); y++) {
-            PANode& below_node = below_node_map[x][y];
-            if (below_node.hasNeighbor(Orientation::kAbove)) {
-              updateNodeNetToGraph(pa_box, below_node, change_type, net_shape.get_net_idx(), Orientation::kAbove, is_fixed);
-            }
-            PANode& above_node = above_node_map[x][y];
-            if (above_node.hasNeighbor(Orientation::kBelow)) {
-              updateNodeNetToGraph(pa_box, above_node, change_type, net_shape.get_net_idx(), Orientation::kBelow, is_fixed);
-            }
+    for (const auto& via : target.vias) {
+      if (!pa_box.hasRoutingNodes(via.below) || !pa_box.hasRoutingNodes(via.above)) {
+        continue;
+      }
+      GridMap<PANode>& below_node_map = layer_node_map[via.below];
+      GridMap<PANode>& above_node_map = layer_node_map[via.above];
+      const auto update_column = [&](int32_t x, int32_t gy_lo, int32_t gy_hi) {
+        for (int32_t y = gy_lo; y <= gy_hi; ++y) {
+          PANode& below_node = below_node_map[x][y];
+          if (below_node.hasNeighbor(Orientation::kAbove)) {
+            updateNodeNetToGraph(pa_box, below_node, change_type, net_shape.get_net_idx(), Orientation::kAbove, is_fixed);
+          }
+          PANode& above_node = above_node_map[x][y];
+          if (above_node.hasNeighbor(Orientation::kBelow)) {
+            updateNodeNetToGraph(pa_box, above_node, change_type, net_shape.get_net_idx(), Orientation::kBelow, is_fixed);
           }
         }
-      }
+      };
+      projectCutSpacingColumns(net_shape.get_rect(), via.cuts, target.rules, box_track_axis.get_x_scale_list(), box_track_axis.get_y_scale_list(),
+                               update_column);
     }
   }
 }
@@ -6123,9 +6432,8 @@ void PinAccessor::initPABoxDRCCache(PABox& pa_box, PAWorkerScratch& scratch)
     if (!scratch.drc_routing_mask[layer] || pa_box.get_active_layers().contains(layer)) {
       continue;
     }
-    RTDM.forEachFixedRect(true, LayerRect(pa_box.get_box_rect().get_real_rect(), layer), [&](int32_t net, EXTLayerRect* rect) {
-      cross_window_shapes.push_back({net, rect, true});
-    });
+    RTDM.forEachFixedRect(true, LayerRect(pa_box.get_box_rect().get_real_rect(), layer),
+                          [&](int32_t net, EXTLayerRect* rect) { cross_window_shapes.push_back({net, rect, true}); });
   }
   if (!cross_window_shapes.empty()) {
     std::ranges::sort(cross_window_shapes, [](const PAFixedShape& lhs, const PAFixedShape& rhs) {
@@ -6193,9 +6501,8 @@ void PinAccessor::prepareTaskDRCShapes(PABox& pa_box, PATask& task, PAWorkerScra
   cached.expanded_version = cached.result_version;
 }
 
-void PinAccessor::flattenPAResults(PABox& pa_box, PAWorkerScratch& scratch, std::vector<ids::Shape>& output,
-                                  const std::vector<LayerRect>& regions, PATask* patch_task,
-                                  const std::vector<EXTLayerRect>& live_patches, size_t* candidate_slot)
+void PinAccessor::flattenPAResults(PABox& pa_box, PAWorkerScratch& scratch, std::vector<ids::Shape>& output, const std::vector<LayerRect>& regions,
+                                   PATask* patch_task, const std::vector<EXTLayerRect>& live_patches, size_t* candidate_slot)
 {
   auto& tasks = pa_box.get_pa_task_list();
   for (PATask& task : tasks) {
@@ -6229,8 +6536,7 @@ void PinAccessor::flattenPAResults(PABox& pa_box, PAWorkerScratch& scratch, std:
     auto env = environment.begin();
     auto task = tasks.begin();
     while (env != environment.end() || task != tasks.end()) {
-      const int32_t net = (task == tasks.end() || (env != environment.end() && env->first <= task->get_net_idx()))
-                              ? env->first : task->get_net_idx();
+      const int32_t net = (task == tasks.end() || (env != environment.end() && env->first <= task->get_net_idx())) ? env->first : task->get_net_idx();
       if (env != environment.end() && env->first == net) {
         emit_env(net, env->second);
         ++env;
@@ -6240,8 +6546,9 @@ void PinAccessor::flattenPAResults(PABox& pa_box, PAWorkerScratch& scratch, std:
       }
     }
   };
-  merge_by_net(scratch.drc.env_result_ids_by_net, [&](int32_t, const auto& segments) { append_segments(segments); },
-               [&](int32_t, const PATask& task) { append_segments(scratch.task_shapes[task.get_task_idx()].segments); });
+  merge_by_net(
+      scratch.drc.env_result_ids_by_net, [&](int32_t, const auto& segments) { append_segments(segments); },
+      [&](int32_t, const PATask& task) { append_segments(scratch.task_shapes[task.get_task_idx()].segments); });
 
   if (candidate_slot) {
     *candidate_slot = output.size();
@@ -6251,23 +6558,24 @@ void PinAccessor::flattenPAResults(PABox& pa_box, PAWorkerScratch& scratch, std:
       *candidate_slot = output.size();
     }
   };
-  merge_by_net(scratch.drc.env_patch_ids_by_net,
-               [&](int32_t net, const auto& patches) {
-                 append_patches(patches);
-                 update_slot(net);
-               },
-               [&](int32_t net, const PATask& task) {
-                 if (&task == patch_task) {
-                   for (const auto& patch : live_patches) {
-                     if (overlapCheckRegion(patch.get_layer_idx(), patch.get_real_rect(), regions)) {
-                       output.push_back(RTI.getIDSShape(net, LayerRect(patch.get_real_rect(), patch.get_layer_idx()), true));
-                     }
-                   }
-                 } else {
-                   append_patches(scratch.task_shapes[task.get_task_idx()].patch_shapes);
-                 }
-                 update_slot(net);
-               });
+  merge_by_net(
+      scratch.drc.env_patch_ids_by_net,
+      [&](int32_t net, const auto& patches) {
+        append_patches(patches);
+        update_slot(net);
+      },
+      [&](int32_t net, const PATask& task) {
+        if (&task == patch_task) {
+          for (const auto& patch : live_patches) {
+            if (overlapCheckRegion(patch.get_layer_idx(), patch.get_real_rect(), regions)) {
+              output.push_back(RTI.getIDSShape(net, LayerRect(patch.get_real_rect(), patch.get_layer_idx()), true));
+            }
+          }
+        } else {
+          append_patches(scratch.task_shapes[task.get_task_idx()].patch_shapes);
+        }
+        update_slot(net);
+      });
 }
 
 std::vector<Violation> PinAccessor::getRouteViolationList(PABox& pa_box, PAWorkerScratch& scratch)
@@ -6306,12 +6614,12 @@ std::vector<Violation> PinAccessor::getRouteViolationList(PABox& pa_box, PAWorke
   options.max_threads = 1;
   options.env_cache_key = cache.env_cache_key;
   options.cluster_cache = &cache.route_cluster_cache;
-  auto violations = RTDE.getViolationList(cache.env_ids_shapes, route_shapes, cache.checked_net_set, {}, {}, DEProcType::kGet,
-                                           DENetType::kRouteHybrid, &options, false);
+  auto violations
+      = RTDE.getViolationList(cache.env_ids_shapes, route_shapes, cache.checked_net_set, {}, {}, DEProcType::kGet, DENetType::kRouteHybrid, &options, false);
   options.cluster_cache = &cache.ap_via_cluster_cache;
   options.env_cluster_cache = &cache.route_cluster_cache;
   auto ap_violations = RTDE.getViolationList(cache.env_ids_shapes, ap_via_shapes, cache.ap_via_checked_net_set, {}, {}, DEProcType::kGet,
-                                               DENetType::kRouteHybrid, &options, true);
+                                             DENetType::kRouteHybrid, &options, true);
   violations.insert(violations.end(), std::make_move_iterator(ap_violations.begin()), std::make_move_iterator(ap_violations.end()));
   return violations;
 }
@@ -6321,9 +6629,7 @@ std::vector<Violation> PinAccessor::getFullRouteViolationList(PAModel& pa_model)
   auto& pa_net_list = pa_model.get_pa_net_list();
   const size_t net_count = pa_net_list.size();
   const auto net_indices = std::views::iota(size_t{0}, net_count);
-  bool dense_net_indices = std::ranges::all_of(net_indices, [&](size_t i) {
-    return pa_net_list[i].get_net_idx() == static_cast<int32_t>(i);
-  });
+  bool dense_net_indices = std::ranges::all_of(net_indices, [&](size_t i) { return pa_net_list[i].get_net_idx() == static_cast<int32_t>(i); });
   auto& pa_box_map = pa_model.get_pa_box_map();
   auto order_by_net = [](size_t bucket_count, auto visit, auto sample) {
     std::vector<size_t> offsets(bucket_count + 1, 0);
@@ -6452,10 +6758,8 @@ std::vector<Violation> PinAccessor::getFullRouteViolationList(PAModel& pa_model)
         const auto bounds = tree.bounds();
         const PlanarRect rect(bg::get<bg::min_corner, 0>(bounds), bg::get<bg::min_corner, 1>(bounds), bg::get<bg::max_corner, 0>(bounds),
                               bg::get<bg::max_corner, 1>(bounds));
-        unfiltered_bounds.set_ll(std::min(unfiltered_bounds.get_ll_x(), rect.get_ll_x()),
-                                 std::min(unfiltered_bounds.get_ll_y(), rect.get_ll_y()));
-        unfiltered_bounds.set_ur(std::max(unfiltered_bounds.get_ur_x(), rect.get_ur_x()),
-                                 std::max(unfiltered_bounds.get_ur_y(), rect.get_ur_y()));
+        unfiltered_bounds.set_ll(std::min(unfiltered_bounds.get_ll_x(), rect.get_ll_x()), std::min(unfiltered_bounds.get_ll_y(), rect.get_ll_y()));
+        unfiltered_bounds.set_ur(std::max(unfiltered_bounds.get_ur_x(), rect.get_ur_x()), std::max(unfiltered_bounds.get_ur_y(), rect.get_ur_y()));
         if (is_routing && !drc_routing[layer_idx]) {
           omitted_layer = true;
           continue;
@@ -6464,8 +6768,7 @@ std::vector<Violation> PinAccessor::getFullRouteViolationList(PAModel& pa_model)
       }
     }
     if (omitted_layer) {
-      full_options.env_bounds = {unfiltered_bounds.get_ll_x(), unfiltered_bounds.get_ll_y(),
-                                 unfiltered_bounds.get_ur_x(), unfiltered_bounds.get_ur_y()};
+      full_options.env_bounds = {unfiltered_bounds.get_ll_x(), unfiltered_bounds.get_ll_y(), unfiltered_bounds.get_ur_x(), unfiltered_bounds.get_ur_y()};
     }
     const auto layer_threads = std::min<size_t>(omp_get_max_threads(), std::max<size_t>(1, fixed_layers.size()));
 #pragma omp parallel for schedule(dynamic) num_threads(layer_threads) reduction(&& : dense_net_indices)
@@ -6597,8 +6900,8 @@ std::vector<Violation> PinAccessor::getFullRouteViolationList(PAModel& pa_model)
       const auto& [net_idx, patch] = patches[i];
       result_shapes[shape_offsets.back() + i] = RTI.getIDSShape(net_idx, patch->getRealLayerRect(), true);
     }
-    return RTDE.getViolationList(env_shapes, result_shapes, checked_nets, {}, {}, DEProcType::kGet, DENetType::kRouteHybrid, &full_options,
-                                 ap_via_only, checked_net_count);
+    return RTDE.getViolationList(env_shapes, result_shapes, checked_nets, {}, {}, DEProcType::kGet, DENetType::kRouteHybrid, &full_options, ap_via_only,
+                                 checked_net_count);
   };
 
   std::vector<Violation> violation_list = check_routes(false);
@@ -6649,8 +6952,7 @@ std::vector<Violation> PinAccessor::getDirtyRouteViolationList(PAModel& pa_model
   std::vector<PAFixedShape> fixed_shapes;
   const auto& rect = pa_box.get_box_rect().get_real_rect();
   const auto query = [&](bool routing, int32_t layer) {
-    RTDM.forEachFixedRect(routing, LayerRect(rect, layer),
-                         [&](int32_t net, EXTLayerRect* shape) { fixed_shapes.push_back({net, shape, routing}); });
+    RTDM.forEachFixedRect(routing, LayerRect(rect, layer), [&](int32_t net, EXTLayerRect* shape) { fixed_shapes.push_back({net, shape, routing}); });
   };
   for (size_t cut = 0; cut < needed_cuts.size(); ++cut) {
     if (needed_cuts[cut]) {
@@ -6755,8 +7057,7 @@ void PinAccessor::updateSummary(PAModel& pa_model)
                 continue;
               }
               const auto& masters = layer_via_master_list[layer];
-              const bool use_selected = second_layer - first_layer == 1 && via_master_idx.isValid()
-                                        && via_master_idx.get_below_layer_idx() == layer
+              const bool use_selected = second_layer - first_layer == 1 && via_master_idx.isValid() && via_master_idx.get_below_layer_idx() == layer
                                         && static_cast<size_t>(via_master_idx.get_via_idx()) < masters.size();
               const auto& master = use_selected ? masters[via_master_idx.get_via_idx()] : masters.front();
               const int32_t cut_layer_idx = master.get_cut_layer_idx();

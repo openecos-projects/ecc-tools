@@ -32,6 +32,11 @@ class PAPin
   int32_t get_pin_idx() const { return _origin_pin->get_pin_idx(); }
   bool get_via_candidates_expanded() const { return _via_candidates_expanded; }
   bool needs_boundary_recovery() const { return _needs_boundary_recovery; }
+  bool get_pa_conflict_risk() const { return _origin_pin->get_pa_conflict_risk(); }
+  void set_pa_conflict_risk(bool risk) { _origin_pin->set_pa_conflict_risk(risk); }
+  auto& get_conflict_candidate_access_point_list() { return _origin_pin->get_conflict_candidate_access_point_list(); }
+  const auto& get_conflict_candidate_access_point_list() const { return _origin_pin->get_conflict_candidate_access_point_list(); }
+  void set_conflict_candidate_access_point_list(std::vector<AccessPoint> points) { _origin_pin->set_conflict_candidate_access_point_list(std::move(points)); }
   bool get_is_core() const { return _origin_pin->get_is_core(); }
   bool get_is_macro() const { return _origin_pin->get_is_macro(); }
   bool get_is_pad() const { return _origin_pin->get_is_pad(); }

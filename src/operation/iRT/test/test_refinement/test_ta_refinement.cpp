@@ -18,10 +18,12 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -86,10 +88,11 @@ void testOverlapIndex()
   auto& layers = database.get_routing_layer_list();
   layers.resize(4);
   for (auto& layer : layers) {
-    auto& grid = layer.getYTrackGridList().emplace_back();
+    ScaleGrid grid;
     grid.set_step_length(2);
     grid.set_step_num(60);
     grid.set_end_line(120);
+    layer.get_track_axis().set_y_grid_list({grid});
   }
   TATrackTable serial;
   TATrackTable parallel;
@@ -226,6 +229,48 @@ namespace irt {
 
 struct TARouterTestAccess
 {
+  static void testViaStackIntersection()
+  {
+    auto& db = RTDM.getDatabase();
+    auto saved_layers = std::exchange(db.get_routing_layer_list(), std::vector<RoutingLayer>(4));
+    auto saved_axis = db.get_gcell_axis();
+    std::vector<int32_t> cells{0, 100, 200};
+    db.get_gcell_axis().set_x_grid_list(Utility::makeScaleGridList(cells));
+    db.get_gcell_axis().set_y_grid_list(Utility::makeScaleGridList(cells));
+    TARouter router;
+    TARouter::TANet net;
+    std::vector<std::vector<int32_t>> tracks{{10, 30, 50, 70}, {20, 40, 60, 80, 100}, {15, 45, 70}, {25, 55, 80, 100}};
+    for (int z = 0; z < 4; ++z) {
+      auto& layer = db.get_routing_layer_list()[z];
+      layer.set_prefer_direction(z % 2 ? Direction::kVertical : Direction::kHorizontal);
+      if (layer.isPreferH())
+        layer.get_track_axis().set_y_grid_list(Utility::makeScaleGridList(tracks[z]));
+      else
+        layer.get_track_axis().set_x_grid_list(Utility::makeScaleGridList(tracks[z]));
+      net.node_list.push_back({{0, 0}, {50, 50, z}, {}, {}});
+      if (z)
+        router.addEdge(net, z - 1, z, z - 1, {0, 0, 100, 100}, true);
+    }
+    // The pin is closer to the shared boundary at 100 than to the common interior track at 80.
+    net.node_list[0].pin_ap_list.emplace_back(99, 50);
+    router.updateNodeAndViaCoords(net);
+    for (const auto& node : net.node_list)
+      require(node.real_coord.get_planar_coord() == PlanarCoord(80, 70), "Free via stack must prefer common interior tracks");
+    net.node_list[0].pin_ap_list.clear();
+    require(router.resolveViaStackFreeCoord(net, {0, 1, 2, 3}, {0, 0, 50, 50}, true) == 25, "Use nearest available X when no common track fits");
+    require(router.resolveViaStackFreeCoord(net, {0, 1, 2, 3}, {0, 0, 6, 6}, false) == 3, "Empty stack window must stay in bounds");
+
+    net.node_list.push_back({{0, 1}, {40, 150, 1}, {}, {}});
+    router.addEdge(net, 1, 4, 1, {0, 0, 100, 200}, false);
+    auto& wire = net.edge_list.back();
+    wire.track_coord = 40;  // Legal on layer 1, absent on layer 3.
+    router.updateNodeAndViaCoords(net);
+    for (const auto& node : net.node_list)
+      require(node.real_coord.get_x() == wire.track_coord, "Via stack must stay on its assigned vertical wire");
+    db.get_routing_layer_list() = std::move(saved_layers);
+    db.get_gcell_axis() = saved_axis;
+  }
+
   static void testBaseAssignmentWaves()
   {
     auto& config = RTDM.getConfig();
@@ -246,12 +291,12 @@ struct TARouterTestAccess
       grid.set_end_line(start + step * count);
       return grid;
     };
-    db.get_gcell_axis().get_x_grid_list() = {make_grid(0, 5, 400)};
-    db.get_gcell_axis().get_y_grid_list() = {make_grid(0, 5, 40)};
+    db.get_gcell_axis().set_x_grid_list({make_grid(0, 5, 400)});
+    db.get_gcell_axis().set_y_grid_list({make_grid(0, 5, 40)});
     auto& layer = db.get_routing_layer_list().front();
     layer.set_prefer_direction(Direction::kHorizontal);
     layer.set_min_width(2);
-    layer.getYTrackGridList() = {make_grid(100, 10, 1)};
+    layer.get_track_axis().set_y_grid_list({make_grid(100, 10, 1)});
     layer.get_prl_spacing_table().set_width_list({0});
     layer.get_prl_spacing_table().get_width_parallel_length_map().init(1, 1, 2);
 
@@ -341,7 +386,7 @@ struct TARouterTestAccess
       }
     }
 
-    layer.getXTrackGridList() = {make_grid(100, 10, 1)};
+    layer.get_track_axis().set_x_grid_list({make_grid(100, 10, 1)});
     fixture.ta_net_list_.clear();
     add_wire(2, 5, 95, 115);
     auto& vertical = fixture.ta_net_list_.emplace_back();
@@ -383,11 +428,11 @@ struct TARouterTestAccess
     std::swap(fixture.ta_net_list_[0], fixture.ta_net_list_[1]);
 
     fixture.ta_net_list_.clear();
-    layer.getXTrackGridList().clear();
+    layer.get_track_axis().set_x_grid_list({});
     auto& upper = db.get_routing_layer_list()[1];
     upper.set_prefer_direction(Direction::kVertical);
     upper.set_min_width(2);
-    upper.getXTrackGridList() = {make_grid(502, 10, 1)};
+    upper.get_track_axis().set_x_grid_list({make_grid(502, 10, 1)});
     upper.get_prl_spacing_table().set_width_list({0});
     upper.get_prl_spacing_table().get_width_parallel_length_map().init(1, 1, 2);
     auto& vias = db.get_layer_via_master_list();
@@ -600,9 +645,8 @@ struct TARouterTestAccess
     auto& spacing = layer.get_prl_spacing_table();
     spacing.set_width_list({0});
     spacing.get_width_parallel_length_map().init(1, 1, 6);
-    for (int32_t track : {52, 59, 68, 75}) {
-      layer.getYTrackGridList().emplace_back().set_start_line(track);
-    }
+    std::vector<int32_t> tracks{52, 59, 68, 75};
+    layer.get_track_axis().set_y_grid_list(Utility::makeScaleGridList(tracks));
 
     TARouter serial_router;
     TARouter parallel_router;
@@ -687,8 +731,10 @@ int main()
   DataManager::initInst();
   testOverlapIndex();
   TARouterTestAccess::testThreadCountInvariantWaves();
+  TARouterTestAccess::testViaStackIntersection();
   TARouterTestAccess::testBaseAssignmentWaves();
   TARouterTestAccess::testOrderedOutputAndSummary();
   DataManager::destroyInst();
   Logger::destroyInst();
+  return 0;
 }

@@ -49,8 +49,8 @@ class DataManager
   bool hasFixedCuts() const { return !_database.get_type_layer_fixed_rect_rtree_map()[false].empty() || !_macro_cut_trees.empty(); }
   bool hasFixedCutObstacleConflict(int32_t net_idx, const PlanarCoord& coord, const ViaMaster& via) const;
   bool hasFixedCutObstacleConflict(int32_t net_idx, const AccessPoint& ap, int32_t below_layer) const;
-  bool hasDefaultCutObstacleConflict(int32_t net_idx, const LayerCoord& coord) const;
-  bool filterAccessPointVias(int32_t net_idx, AccessPoint& candidate) const;
+  bool hasEscapeCutObstacleConflict(int32_t net_idx, const LayerCoord& coord, const ViaMaster& first_via) const;
+  bool filterAccessPointVias(int32_t net_idx, AccessPoint& candidate, bool is_core = true) const;
   void rebuildAccessPointRTree();
   void rebuildGlobalResultRTree();
   void updateViolationToRTree(ChangeType change_type, const Violation& violation);
@@ -99,16 +99,22 @@ class DataManager
   size_t getNetDetailedShapeCount(const Segment<LayerCoord>& segment);
 #endif
 
-#if 1  // 获得唯一的结果
-  int32_t getOnlyOffset();
-  int32_t getOnlyOffset(Direction direction);
-  int32_t getOnlyPitch();
-#endif
+  std::vector<int32_t> getLandingTracks(int32_t layer_idx, bool is_x, int32_t low_coord, int32_t high_coord, int32_t bottom_layer_idx = -1,
+                                        int32_t top_layer_idx = -1);
+  int32_t getNearestLandingTrack(int32_t layer_idx, bool is_x, int32_t coord);
+  std::vector<LayerRect> getCrossingWireList(const EXTLayerRect& region);
+  int32_t getReferencePitch();
+  int32_t getReferenceOffset(Direction direction);
+  int32_t getLayerPitch(int32_t layer_idx);
+  int32_t getViolationPitch(const Violation& violation);
+  int32_t getOnlyPitch() { return getReferencePitch(); }
 
   Config& getConfig() { return _config; }
   Database& getDatabase() { return _database; }
 
  private:
+  using TrackSources = std::array<const std::vector<int32_t>*, 2>;
+  TrackSources getLandingTrackSources(int32_t layer_idx, bool is_x, int32_t bottom_layer_idx, int32_t top_layer_idx);
   static DataManager* _dm_instance;
   // config & database
   Config _config;

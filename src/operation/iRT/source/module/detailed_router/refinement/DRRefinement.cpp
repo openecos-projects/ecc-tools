@@ -39,7 +39,9 @@
 #include <unordered_set>
 
 #include "AccessPoint.hpp"
+#include "CutSpacingGeometry.hpp"
 #include "DRCEngine.hpp"
+#include "DRConnectivity.hpp"
 #include "DataManager.hpp"
 #include "DetailedRouter.hpp"
 #include "EXTLayerRect.hpp"
@@ -244,12 +246,17 @@ bool isObstacleOrCut(const Violation& violation)
   return !violation.get_is_routing() || violation.get_violation_net_set().contains(-1);
 }
 
-int32_t computeCorridorMarginPitches(const Violation& violation)
+int32_t maxViolationPitch(const std::vector<Violation>& violations)
 {
-  const int32_t pitch = RTDM.getOnlyPitch();
-  if (pitch <= 0) {
-    return 4;
-  }
+  int32_t pitch = 0;
+  for (const auto& violation : violations)
+    pitch = std::max(pitch, RTDM.getViolationPitch(violation));
+  return pitch > 0 ? pitch : RTDM.getReferencePitch();
+}
+
+int32_t computeCorridorMargin(const Violation& violation)
+{
+  const int32_t pitch = RTDM.getViolationPitch(violation);
   const auto& layers = RTDM.getDatabase().get_routing_layer_list();
   const int64_t origin = violation.get_origin_layer_idx();
   const int32_t cut_span = violation.get_violation_type() == ViolationType::kDifferentLayerCutSpacing ? 2 : 1;
@@ -265,7 +272,7 @@ int32_t computeCorridorMarginPitches(const Violation& violation)
   }
   const int32_t needed = max_spacing > 0 ? static_cast<int32_t>((int64_t{max_spacing} + pitch - 1) / pitch) + 2 : 4;
   const int32_t det_pitches = std::max<int32_t>(4, static_cast<int32_t>((int64_t{RTDM.getDatabase().get_detection_distance()} + pitch - 1) / pitch));
-  return std::clamp<int32_t>(needed, 4, std::max<int32_t>(det_pitches + 1, 8));
+  return pitch * std::clamp<int32_t>(needed, 4, std::max<int32_t>(det_pitches + 1, 8));
 }
 
 inline int64_t rectManhattanDistance(const PlanarRect& a, const PlanarRect& b)
@@ -275,8 +282,7 @@ inline int64_t rectManhattanDistance(const PlanarRect& a, const PlanarRect& b)
   return dx + dy;
 }
 
-std::set<int32_t> collectAdjacentBlockerNets(const DRBox& box, const std::set<int32_t>& conflict_nets, size_t max_blockers,
-                                             int32_t* core_margin_pitches = nullptr)
+std::set<int32_t> collectAdjacentBlockerNets(const DRBox& box, const std::set<int32_t>& conflict_nets, size_t max_blockers, int32_t* core_margin = nullptr)
 {
   struct Blocker
   {
@@ -285,15 +291,19 @@ std::set<int32_t> collectAdjacentBlockerNets(const DRBox& box, const std::set<in
     int64_t min_dist = std::numeric_limits<int64_t>::max();
   };
   const auto& result = box.get_curr_result();
-  const int32_t pitch = RTDM.getOnlyPitch();
   const int32_t top_layer = RTDM.getConfig().top_routing_layer_idx;
   std::map<int32_t, Blocker> blockers;
   const auto physical_violations = deduplicatePhysicalViolations(result.get_route_violation_list());
-  const auto search = [&](int32_t margin_pitches, int32_t overhead_distance) {
+  int32_t margin = 0;
+  const auto search = [&](bool corridor) {
     for (const Violation& violation : physical_violations) {
+      const auto pitch = RTDM.getViolationPitch(violation);
+      const auto radius = corridor ? margin : 2 * pitch;
+      const auto overhead_distance = corridor ? margin : pitch;
+      margin = std::max(margin, radius);
       const auto& shape = violation.get_violation_shape();
       const auto& rect = shape.get_real_rect();
-      const PlanarRect query_rect = RTUTIL.getEnlargedRect(rect, margin_pitches * pitch);
+      const PlanarRect query_rect = RTUTIL.getEnlargedRect(rect, radius);
       const int64_t layer = shape.get_layer_idx();
       const int32_t cut_span = violation.get_violation_type() == ViolationType::kDifferentLayerCutSpacing ? 2 : 1;
       const auto record = [&](int32_t net_idx, int32_t l1, int32_t l2, const PlanarRect& geometry) {
@@ -315,21 +325,20 @@ std::set<int32_t> collectAdjacentBlockerNets(const DRBox& box, const std::set<in
       visitOwnedGeometry(result, [&](int32_t net_idx) { return conflict_nets.contains(net_idx); }, record);
     }
   };
-  int32_t margin_pitches = 2;
-  search(margin_pitches, pitch);
+  search(false);
   if (blockers.empty()) {
+    bool corridor = false;
     for (const auto& violation : physical_violations) {
       if (isObstacleOrCut(violation)) {
-        margin_pitches = std::max(margin_pitches, computeCorridorMarginPitches(violation));
+        margin = std::max(margin, computeCorridorMargin(violation));
+        corridor = true;
       }
     }
-    if (margin_pitches > 2) {
-      search(margin_pitches, margin_pitches * pitch);
-    }
+    if (corridor)
+      search(true);
   }
-  if (core_margin_pitches) {
-    *core_margin_pitches = margin_pitches;
-  }
+  if (core_margin)
+    *core_margin = margin;
   std::vector<Blocker> ranked;
   ranked.reserve(blockers.size());
   for (const auto& [_, blocker] : blockers) {
@@ -350,7 +359,7 @@ std::set<int32_t> collectAdjacentBlockerNets(const DRBox& box, const std::set<in
 }
 
 std::vector<int32_t> collectSpatialKnotNeighbors(const DRBox& box, const Violation& violation, const std::set<int32_t>& exclude_nets,
-                                                 const std::set<int32_t>& priority_conflict_nets, int32_t margin_pitches, size_t max_neighbors)
+                                                 const std::set<int32_t>& priority_conflict_nets, int32_t margin, size_t max_neighbors)
 {
   struct Neighbor
   {
@@ -361,10 +370,10 @@ std::vector<int32_t> collectSpatialKnotNeighbors(const DRBox& box, const Violati
   };
   const auto& shape = violation.get_violation_shape();
   const auto& rect = shape.get_real_rect();
-  const int32_t pitch = RTDM.getOnlyPitch();
-  const PlanarRect query_rect = RTUTIL.getEnlargedRect(rect, margin_pitches * pitch);
+  const int32_t pitch = RTDM.getViolationPitch(violation);
+  const PlanarRect query_rect = RTUTIL.getEnlargedRect(rect, margin);
   const int32_t layer = shape.get_layer_idx();
-  const bool include_adjacent_layers = margin_pitches >= 3;
+  const bool include_adjacent_layers = margin >= 3 * pitch;
   const bool include_adjacent_cuts = include_adjacent_layers || violation.get_violation_type() == ViolationType::kDifferentLayerCutSpacing;
   const bool scan_overhead = violation.get_is_routing() && layer < RTDM.getConfig().top_routing_layer_idx;
   std::map<int32_t, Neighbor> neighbors;
@@ -442,19 +451,20 @@ struct DRTightKnot
 {
   std::vector<int32_t> nets;
   bool used_corridor = false;
-  int32_t corridor_margin_pitches = 2;
-  int32_t wideMarginPitches() const { return used_corridor ? corridor_margin_pitches + 2 : 3; }
+  int32_t wide_margin;
   int maxMiniIters() const { return used_corridor ? 3 : 2; }
 };
 
-DRTightKnot collectTightKnot(const DRBox& box, const Violation& violation, const std::vector<int32_t>& base_nets,
-                             const std::set<int32_t>& exclude_nets, const std::set<int32_t>& priority_conflict_nets)
+DRTightKnot collectTightKnot(const DRBox& box, const Violation& violation, const std::vector<int32_t>& base_nets, const std::set<int32_t>& exclude_nets,
+                             const std::set<int32_t>& priority_conflict_nets)
 {
-  auto neighbors = collectSpatialKnotNeighbors(box, violation, exclude_nets, priority_conflict_nets, /*margin_pitches=*/2, /*max_neighbors=*/3);
-  DRTightKnot knot{base_nets, neighbors.empty() && isObstacleOrCut(violation)};
+  const auto pitch = RTDM.getViolationPitch(violation);
+  auto neighbors = collectSpatialKnotNeighbors(box, violation, exclude_nets, priority_conflict_nets, 2 * pitch, /*max_neighbors=*/3);
+  DRTightKnot knot{base_nets, neighbors.empty() && isObstacleOrCut(violation), 3 * pitch};
   if (knot.used_corridor) {
-    knot.corridor_margin_pitches = computeCorridorMarginPitches(violation);
-    neighbors = collectSpatialKnotNeighbors(box, violation, exclude_nets, priority_conflict_nets, knot.corridor_margin_pitches, 3);
+    const auto margin = computeCorridorMargin(violation);
+    knot.wide_margin = margin + 2 * pitch;
+    neighbors = collectSpatialKnotNeighbors(box, violation, exclude_nets, priority_conflict_nets, margin, 3);
   }
   knot.nets.insert(knot.nets.end(), neighbors.begin(), neighbors.end());
   return knot;
@@ -532,14 +542,6 @@ void restoreMapEntry(Map& target, const Map& source, int32_t net)
 }
 
 constexpr size_t kMaxMiddleCleanRestoredNets = 256;
-
-void restoreCleanupNet(DRModelResult& result, const DRModelResult& original, int32_t net_idx)
-{
-  result.bumpGeometryVersion();
-  result.invalidateFullRouteViolations();
-  restoreMapEntry(result.get_net_detailed_result_map(), original.get_net_detailed_result_map(), net_idx);
-  restoreMapEntry(result.get_net_detailed_patch_map(), original.get_net_detailed_patch_map(), net_idx);
-}
 
 struct DRMiddleCleanGuard
 {
@@ -662,6 +664,15 @@ std::vector<LayerRect> mergeOverlappingLayerRects(std::vector<LayerRect> rects)
 
 }  // namespace
 
+void restoreCleanupNet(DRModelResult& result, const DRModelResult& original, int32_t net_idx)
+{
+  result.bumpGeometryVersion();
+  result.invalidateFullRouteViolations();
+  restoreMapEntry(result.get_net_detailed_result_map(), original.get_net_detailed_result_map(), net_idx);
+  restoreMapEntry(result.get_net_detailed_patch_map(), original.get_net_detailed_patch_map(), net_idx);
+  restoreMapEntry(result.get_net_pin_access_override_map(), original.get_net_pin_access_override_map(), net_idx);
+}
+
 struct DRRefinementImpl
 {
   explicit DRRefinementImpl(DetailedRouter& router) : _router(router) {}
@@ -671,6 +682,7 @@ struct DRRefinementImpl
   bool routeNormalBoxes(DRModel& model);
 
  private:
+  friend class DetailedRouter;
   using RepairSnapshot = DetailedRouter::RepairSnapshot;
 
   DetailedRouter& _router;
@@ -724,27 +736,33 @@ struct DRRefinementImpl
   {
     size_t single_wins = 0;
     size_t pair_wins = 0;
+    size_t slide_wins = 0;
 
-    size_t wins() const { return single_wins + pair_wins; }
+    size_t wins() const { return single_wins + pair_wins + slide_wins; }
   };
 
   static std::optional<std::set<int32_t>> getAllowedAPViaIndices(DRModel& model, const ViaSite& site);
   static bool isNearMinimumArea(const ViaSite& site, const Violation& violation, int32_t pitch);
   static std::vector<ViaLayerBoxes> getViaLayerBoxes();
   static bool touchesVia(const ViaSite& site, const Violation& violation, const ViaLayerBoxes& boxes);
-  static ViaCandidates collectViaCandidates(DRModel& model, const DRBox& box, const std::vector<Violation>& violations,
-                                            const std::vector<ViaLayerBoxes>& layer_boxes, int32_t pitch, bool collect_pairs);
+  static std::optional<ViaSite> unitViaSite(int32_t net_idx, const Segment<LayerCoord>& segment);
+  static ViaCandidates collectViaCandidates(DRModel& model, const DRBox& box, const std::vector<Violation>& physical_violations,
+                                            const std::vector<ViaLayerBoxes>& layer_boxes, bool collect_pairs);
   static std::vector<ViaSite> rankViaSites(const std::map<ViaSite, ViaTouches>& sites, size_t limit);
   static std::vector<LayerRect> getViaCheckRegions(std::span<const ViaSite> sites, int32_t margin);
-  static ViaMasterEdit saveViaMasterEdit(DRBox& box, const ViaSite& site, bool update_graph);
+  static ViaMasterEdit saveViaMasterEdit(DRBox& box, const ViaSite& site);
   static std::vector<int32_t> getViaAlternatives(DRModel& model, const ViaMasterEdit& edit, int32_t routing_layer);
   void applyViaMasterOwnOnly(DRBox& box, const ViaMasterEdit& edit, std::optional<int32_t> via_idx);
-  void commitViaMasterToGraph(DRBox& box, const ViaMasterEdit& edit, int32_t accepted_via_idx);
+  void commitViaMasterToGraph(DRBox& box, const ViaMasterEdit& edit, int32_t accepted_via_idx, bool update_graph);
   std::vector<Violation> getLocalViaViolations(DRBox& box, const std::set<int32_t>& subset_nets, const std::vector<LayerRect>& check_regions);
   std::vector<Violation> getSubsetViolationsFast(DRBox& box, const std::set<int32_t>& subset_nets);
   bool tryViaMinAreaPatch(DRBox& box, const ViaMasterEdit& edit, const std::vector<Violation>& violations, const std::set<int32_t>& subset,
                           const std::vector<LayerRect>& regions, std::pair<size_t, size_t> baseline, bool update_graph,
                           const std::function<bool()>& accept_improvement);
+  struct SlideTrial;
+  static std::map<ViaSite, ViaTouches> collectSlideSites(const DRBox& box, const std::vector<Violation>& physical);
+  bool slideVia(DRModel& model, DRBox& box, const ViaSite& site, const std::vector<Violation>& physical, bool update_graph,
+                const std::function<bool()>& accept);
   DRViaOptStats optimizeBoxViaMasters(DRModel& model, DRBox& box, std::vector<Violation>& cur_violations, bool update_graph, size_t max_passes = 2,
                                       size_t max_single_vias = 48, size_t max_pairs = 24);
 
@@ -782,94 +800,102 @@ struct DRRefinementImpl
 
 namespace {
 
-struct DRCleanSpanBounds
+struct GroupBounds
 {
-  int64_t max_of_min_x = std::numeric_limits<int64_t>::min();
-  int64_t min_of_max_x = std::numeric_limits<int64_t>::max();
-  int64_t max_of_min_y = std::numeric_limits<int64_t>::min();
-  int64_t min_of_max_y = std::numeric_limits<int64_t>::max();
-  int64_t max_of_min_layer = std::numeric_limits<int64_t>::min();
-  int64_t min_of_max_layer = std::numeric_limits<int64_t>::max();
-  int64_t min_wire_floor = 0;
-  int64_t min_via_floor = 0;
-  int group_count = 0;
-  bool has_multi_point_group = false;
+  int64_t min_x, max_x, min_y, max_y, min_z, max_z;
+  bool isolated = true;
 
-  void addGroupBounds(int32_t g_min_x, int32_t g_max_x, int32_t g_min_y, int32_t g_max_y, int32_t g_min_layer, int32_t g_max_layer, bool multi_point)
-  {
-    max_of_min_x = std::max(max_of_min_x, int64_t{g_min_x});
-    min_of_max_x = std::min(min_of_max_x, int64_t{g_max_x});
-    max_of_min_y = std::max(max_of_min_y, int64_t{g_min_y});
-    min_of_max_y = std::min(min_of_max_y, int64_t{g_max_y});
-    max_of_min_layer = std::max(max_of_min_layer, int64_t{g_min_layer});
-    min_of_max_layer = std::min(min_of_max_layer, int64_t{g_max_layer});
-    ++group_count;
-    has_multi_point_group |= multi_point;
-  }
-
-  void tightenMinBounds(int64_t wire_dbu, int64_t via_steps)
-  {
-    min_wire_floor = std::max(min_wire_floor, wire_dbu);
-    min_via_floor = std::max(min_via_floor, via_steps);
-  }
-
-  int64_t minWireDbu() const
-  {
-    return group_count < 2 ? 0
-                           : std::max(min_wire_floor, std::max<int64_t>(0, max_of_min_x - min_of_max_x) + std::max<int64_t>(0, max_of_min_y - min_of_max_y));
-  }
-
-  int64_t minViaSteps() const { return group_count < 2 ? 0 : std::max(min_via_floor, std::max<int64_t>(0, max_of_min_layer - min_of_max_layer)); }
-
-  bool isMinimal(int64_t wire_dbu, int64_t via_steps) const
-  {
-    return group_count >= 2 && wire_dbu <= minWireDbu() && via_steps <= minViaSteps();
-  }
+  bool disjoint(const GroupBounds& b) const { return max_x < b.min_x || b.max_x < min_x || max_y < b.min_y || b.max_y < min_y; }
 };
 
-std::optional<DRCleanSpanBounds> taskLowerBound(const DRTask& task)
+// Minimize the distance from each layer interval to a common planar layer.
+// If the band misses the gap between intervals, use its nearest endpoint.
+int64_t minIntervalPairVias(int64_t lo_a, int64_t hi_a, int64_t lo_b, int64_t hi_b, int64_t bottom, int64_t top)
 {
-  DRCleanSpanBounds bounds;
-  const auto& groups = task.get_dr_group_list();
-  for (const auto& group : groups) {
-    const auto& points = group.get_coord_direction_map();
-    if (points.empty()) {
-      return std::nullopt;
-    }
-    const auto& first = points.begin()->first;
-    int32_t min_x = first.get_x();
-    int32_t max_x = min_x;
-    int32_t min_y = first.get_y();
-    int32_t max_y = min_y;
-    int32_t min_layer = first.get_layer_idx();
-    int32_t max_layer = min_layer;
-    for (const auto& [point, directions] : points) {
-      min_x = std::min(min_x, point.get_x());
-      max_x = std::max(max_x, point.get_x());
-      min_y = std::min(min_y, point.get_y());
-      max_y = std::max(max_y, point.get_y());
-      min_layer = std::min(min_layer, point.get_layer_idx());
-      max_layer = std::max(max_layer, point.get_layer_idx());
-    }
-    bounds.addGroupBounds(min_x, max_x, min_y, max_y, min_layer, max_layer, points.size() != 1);
+  if (bottom <= top) {
+    if (std::max(hi_a, hi_b) < bottom)
+      return 2 * bottom - hi_a - hi_b;
+    if (std::min(lo_a, lo_b) > top)
+      return lo_a + lo_b - 2 * top;
   }
-  if (groups.size() == 2 && bounds.has_multi_point_group) {
+  return std::max({int64_t{0}, lo_a - hi_b, lo_b - hi_a});
+}
+
+}  // namespace
+
+std::optional<DRCleanSpanBounds> taskLowerBound(const DRTask& task, int32_t bottom, int32_t top)
+{
+  const auto& groups = task.get_dr_group_list();
+  if (groups.size() < 2)
+    return std::nullopt;
+  if (groups.size() == 2) {
     const auto& p0 = groups[0].get_coord_direction_map();
     const auto& p1 = groups[1].get_coord_direction_map();
+    if (p0.empty() || p1.empty())
+      return std::nullopt;
     if (p0.size() <= 64 / p1.size()) {
-      int64_t exact_min_wire = std::numeric_limits<int64_t>::max();
-      int64_t exact_min_via = std::numeric_limits<int64_t>::max();
+      DRCleanSpanBounds exact{INT64_MAX, INT64_MAX};
       for (const auto& [a, a_directions] : p0) {
         for (const auto& [b, b_directions] : p1) {
-          exact_min_wire = std::min(exact_min_wire, std::abs(int64_t{a.get_x()} - b.get_x()) + std::abs(int64_t{a.get_y()} - b.get_y()));
-          exact_min_via = std::min(exact_min_via, std::abs(int64_t{a.get_layer_idx()} - b.get_layer_idx()));
+          exact.wire = std::min(exact.wire, std::abs(int64_t{a.get_x()} - b.get_x()) + std::abs(int64_t{a.get_y()} - b.get_y()));
+          const int64_t za = a.get_layer_idx(), zb = b.get_layer_idx();
+          const int64_t vias = (a.get_x() == b.get_x() && a.get_y() == b.get_y()) ? std::abs(za - zb) : minIntervalPairVias(za, za, zb, zb, bottom, top);
+          exact.vias = std::min(exact.vias, vias);
         }
       }
-      bounds.tightenMinBounds(exact_min_wire, exact_min_via);
+      return exact;
     }
   }
-  return bounds.group_count >= 2 ? std::optional{bounds} : std::nullopt;
+
+  std::vector<GroupBounds> boxes;
+  boxes.reserve(groups.size());
+  GroupBounds span{INT64_MIN, INT64_MAX, INT64_MIN, INT64_MAX, INT64_MIN, INT64_MAX};
+  int64_t pair_vias = 0;
+  for (const auto& group : groups) {
+    const auto& points = group.get_coord_direction_map();
+    if (points.empty())
+      return std::nullopt;
+    GroupBounds g{INT64_MAX, INT64_MIN, INT64_MAX, INT64_MIN, INT64_MAX, INT64_MIN};
+    for (const auto& [point, directions] : points) {
+      g.min_x = std::min<int64_t>(g.min_x, point.get_x());
+      g.max_x = std::max<int64_t>(g.max_x, point.get_x());
+      g.min_y = std::min<int64_t>(g.min_y, point.get_y());
+      g.max_y = std::max<int64_t>(g.max_y, point.get_y());
+      g.min_z = std::min<int64_t>(g.min_z, point.get_layer_idx());
+      g.max_z = std::max<int64_t>(g.max_z, point.get_layer_idx());
+    }
+    span.min_x = std::max(span.min_x, g.min_x);
+    span.max_x = std::min(span.max_x, g.max_x);
+    span.min_y = std::max(span.min_y, g.min_y);
+    span.max_y = std::min(span.max_y, g.max_y);
+    span.min_z = std::max(span.min_z, g.min_z);
+    span.max_z = std::min(span.max_z, g.max_z);
+    if (bottom <= top) {
+      for (auto& other : boxes) {
+        if (g.disjoint(other)) {
+          pair_vias = std::max(pair_vias, minIntervalPairVias(g.min_z, g.max_z, other.min_z, other.max_z, bottom, top));
+        } else {
+          g.isolated = other.isolated = false;
+        }
+      }
+    }
+    boxes.push_back(g);
+  }
+
+  // Only isolated groups are guaranteed distinct vertical columns. The pair
+  // and global spans can use those same vias, so combine them by maximum.
+  int64_t escapes = 0;
+  if (bottom <= top) {
+    for (const auto& g : boxes) {
+      if (g.isolated)
+        escapes += std::max({int64_t{0}, bottom - g.max_z, g.min_z - top});
+    }
+  }
+  const int64_t wire = std::max<int64_t>(0, span.min_x - span.max_x) + std::max<int64_t>(0, span.min_y - span.max_y);
+  return DRCleanSpanBounds{wire, std::max({pair_vias, escapes, span.min_z - span.max_z})};
 }
+
+namespace {
 
 std::optional<DRRouteGeometry> taskRouteGeometry(DRBox& box, const DRTask& task)
 {
@@ -885,7 +911,7 @@ std::optional<DRRouteGeometry> taskRouteGeometry(DRBox& box, const DRTask& task)
   return routeGeometry(component->second);
 }
 
-}
+}  // namespace
 
 std::vector<int32_t> selectCleanCandidates(DRBox& box)
 {
@@ -897,6 +923,8 @@ std::vector<int32_t> selectCleanCandidates(DRBox& box)
 
   const auto& param = *box.get_dr_iter_param();
   std::vector<int32_t> order;
+  const auto& config = RTDM.getConfig();
+  const auto violations = collectViolationNets(box.get_curr_result().get_route_violation_list());
   std::map<int32_t, CleanCandidate> net_candidates;
   for (int32_t index : box.get_task_order_list()) {
     const auto& task = box.get_dr_task_list()[index];
@@ -906,7 +934,8 @@ std::vector<int32_t> selectCleanCandidates(DRBox& box)
       order.push_back(net_idx);
     }
     auto& candidate = entry->second;
-    const auto bounds = taskLowerBound(task);
+    candidate.needs_clean |= violations.contains(net_idx);
+    const auto bounds = taskLowerBound(task, config.bottom_routing_layer_idx, config.top_routing_layer_idx);
     const auto geometry = bounds ? taskRouteGeometry(box, task) : std::nullopt;
     if (!bounds || !geometry) {
       // Keep unknown components eligible without guessing their excess cost.
@@ -960,7 +989,7 @@ void restoreNet(DRBox& box, const DRBoxResult& original, int32_t net)
   restoreMapEntry(candidate.get_net_own_patch_map(), original.get_net_own_patch_map(), net);
 }
 
-}
+}  // namespace
 
 bool DetailedRouter::retainCleanSubset(DRBox& box)
 {
@@ -1280,108 +1309,97 @@ bool isMegaDesign(DRModel& model)
 
 }  // namespace
 
-class DetailedRouter::RepairSnapshot
+DetailedRouter::RepairSnapshot::RepairSnapshot(DRModel& model, RepairSnapshot* parent, bool force_sparse)
+    : _result(model.get_curr_result()), _parent(parent), _sparse(force_sparse || isMegaDesign(model))
 {
- public:
-  explicit RepairSnapshot(DRModel& model, RepairSnapshot* parent = nullptr, bool force_sparse = false)
-      : _result(model.get_curr_result()), _parent(parent), _sparse(force_sparse || isMegaDesign(model))
-  {
-    if (!_sparse) {
-      assignResultParallel(_before, _result);
-    } else if (_result.get_full_violations_fresh()) {
-      _before.set_full_route_violation_list(_result.get_route_violation_list());
-    } else {
-      _before.get_route_violation_list() = _result.get_route_violation_list();
-    }
+  if (!_sparse) {
+    assignResultParallel(_before, _result);
+  } else if (_result.get_full_violations_fresh()) {
+    _before.set_full_route_violation_list(_result.get_route_violation_list());
+  } else {
+    _before.get_route_violation_list() = _result.get_route_violation_list();
   }
+}
 
-  void save(int32_t net)
-  {
-    if (!_sparse || !_saved.insert(net).second) {
-      return;
-    }
-    if (_parent) {
-      _parent->save(net);
-    }
-    restoreMapEntry(_before.get_net_detailed_result_map(), _result.get_net_detailed_result_map(), net);
-    restoreMapEntry(_before.get_net_detailed_patch_map(), _result.get_net_detailed_patch_map(), net);
+void DetailedRouter::RepairSnapshot::save(int32_t net)
+{
+  if (!_sparse || !_saved.insert(net).second) {
+    return;
   }
-
-  void save(const std::vector<int32_t>& nets)
-  {
-    for (int32_t net : nets) {
-      save(net);
-    }
+  if (_parent) {
+    _parent->save(net);
   }
+  restoreMapEntry(_before.get_net_detailed_result_map(), _result.get_net_detailed_result_map(), net);
+  restoreMapEntry(_before.get_net_detailed_patch_map(), _result.get_net_detailed_patch_map(), net);
+  restoreMapEntry(_before.get_net_pin_access_override_map(), _result.get_net_pin_access_override_map(), net);
+}
 
-  void save(const DRBoxResult& box)
-  {
-    for (const auto& [net, segments] : box.get_net_own_result_map()) {
-      save(net);
-    }
-    for (const auto& [net, patches] : box.get_net_own_patch_map()) {
-      save(net);
-    }
+void DetailedRouter::RepairSnapshot::save(const std::vector<int32_t>& nets)
+{
+  for (int32_t net : nets) {
+    save(net);
   }
+}
 
-  const DRModelResult& before() const { return _before; }
-
-  std::vector<int32_t> nets() const
-  {
-    std::vector<int32_t> result(_saved.begin(), _saved.end());
-    std::ranges::sort(result);
-    return result;
+void DetailedRouter::RepairSnapshot::save(const DRBoxResult& box)
+{
+  for (const auto& [net, segments] : box.get_net_own_result_map()) {
+    save(net);
   }
+  for (const auto& [net, patches] : box.get_net_own_patch_map()) {
+    save(net);
+  }
+}
 
-  std::vector<PlanarRect> dirtyRegions(std::span<DRBox> boxes) const
-  {
-    std::vector<PlanarRect> regions;
-    regions.reserve(boxes.size());
-    for (auto& box : boxes) {
-      regions.push_back(box.get_box_rect().get_real_rect());
-    }
-    const auto edited = nets();
-    std::vector<NetDelta> changes(edited.size());
+std::vector<int32_t> DetailedRouter::RepairSnapshot::nets() const
+{
+  std::vector<int32_t> result(_saved.begin(), _saved.end());
+  std::ranges::sort(result);
+  return result;
+}
+
+std::vector<PlanarRect> DetailedRouter::RepairSnapshot::dirtyRegions(std::span<DRBox> boxes) const
+{
+  std::vector<PlanarRect> regions;
+  regions.reserve(boxes.size());
+  for (auto& box : boxes) {
+    regions.push_back(box.get_box_rect().get_real_rect());
+  }
+  const auto edited = nets();
+  std::vector<NetDelta> changes(edited.size());
 #pragma omp parallel for schedule(dynamic, 16)
-    for (size_t i = 0; i < edited.size(); ++i) {
-      changes[i] = compareNet(_before, _result, edited[i]);
-    }
-    for (auto& change : changes) {
-      regions.insert(regions.end(), change.rects.begin(), change.rects.end());
-    }
-    return regions;
+  for (size_t i = 0; i < edited.size(); ++i) {
+    changes[i] = compareNet(_before, _result, edited[i]);
   }
-
-  void restore()
-  {
-    if (!_sparse) {
-      _result = std::move(_before);
-      return;
-    }
-    const auto restore_entries = [&](auto& target, auto& saved) {
-      for (int32_t net : _saved) {
-        target.erase(net);
-      }
-      target.merge(saved);
-    };
-    _result.bumpGeometryVersion();
-    restore_entries(_result.get_net_detailed_result_map(), _before.get_net_detailed_result_map());
-    restore_entries(_result.get_net_detailed_patch_map(), _before.get_net_detailed_patch_map());
-    if (_before.get_full_violations_fresh()) {
-      _result.set_full_route_violation_list(std::move(_before.get_route_violation_list()));
-    } else {
-      _result.invalidateFullRouteViolations();
-      _result.get_route_violation_list() = std::move(_before.get_route_violation_list());
-    }
+  for (auto& change : changes) {
+    regions.insert(regions.end(), change.rects.begin(), change.rects.end());
   }
+  return regions;
+}
 
- private:
-  DRModelResult& _result;
-  RepairSnapshot* _parent;
-  bool _sparse;
-  std::unordered_set<int32_t> _saved;
-  DRModelResult _before;
-};
+void DetailedRouter::RepairSnapshot::restore()
+{
+  if (!_sparse) {
+    _result = std::move(_before);
+    return;
+  }
+  const auto restore_entries = [&](auto& target, auto& saved) {
+    for (int32_t net : _saved) {
+      target.erase(net);
+    }
+    target.merge(saved);
+  };
+  _result.bumpGeometryVersion();
+  restore_entries(_result.get_net_detailed_result_map(), _before.get_net_detailed_result_map());
+  restore_entries(_result.get_net_detailed_patch_map(), _before.get_net_detailed_patch_map());
+  restore_entries(_result.get_net_pin_access_override_map(), _before.get_net_pin_access_override_map());
+  if (_before.get_full_violations_fresh()) {
+    _result.set_full_route_violation_list(std::move(_before.get_route_violation_list()));
+  } else {
+    _result.invalidateFullRouteViolations();
+    _result.get_route_violation_list() = std::move(_before.get_route_violation_list());
+  }
+}
 
 void DetailedRouter::savePatchNet(RepairSnapshot& snapshot, int32_t net)
 {
@@ -1563,10 +1581,8 @@ uint64_t FinalCleanPassState::hashCleanNets(const std::vector<int32_t>& nets)
 bool FinalCleanPassState::canReuse(const Box& previous, const std::vector<int32_t>& nets)
 {
   auto& modified = net_modified_since_pass[pass_idx % 2];
-  return pass_idx >= 2 && previous.clean_prev && previous.net_count == nets.size() && previous.net_hash == hashCleanNets(nets)
-         && previous.nets == nets && std::ranges::none_of(nets, [&](int32_t net) {
-              return std::atomic_ref<uint8_t>(modified[net]).load(std::memory_order_relaxed) != 0;
-            });
+  return pass_idx >= 2 && previous.clean_prev && previous.net_count == nets.size() && previous.net_hash == hashCleanNets(nets) && previous.nets == nets
+         && std::ranges::none_of(nets, [&](int32_t net) { return std::atomic_ref<uint8_t>(modified[net]).load(std::memory_order_relaxed) != 0; });
 }
 
 template <typename OwnerColor, typename FinalViolations>
@@ -1841,7 +1857,13 @@ class DRRefinementImpl::DRBoxDAGSchedule
 
   void collectInputs()
   {
-    const int32_t reach_dist = isNormal() ? std::max(2 * _distance, RTDM.getOnlyPitch()) : 2 * _distance;
+    int32_t reach_dist = 2 * _distance;
+    if (isNormal()) {
+      // New markers may reach adjacent boxes before their layer is known.
+      const auto& config = RTDM.getConfig();
+      for (int32_t z = config.bottom_routing_layer_idx; z <= config.top_routing_layer_idx; ++z)
+        reach_dist = std::max(reach_dist, RTDM.getLayerPitch(z));
+    }
     // Collect shape bounds before wiring dependencies because patches and vias can extend beyond their owners.
     std::vector<uint8_t> needed_as_source(size(), 0);
     const size_t xs = _grid.get_x_size();
@@ -2367,6 +2389,7 @@ DRModelResult DRRefinementImpl::collectCleanInput(DRModel& model)
   for (int32_t net : candidates) {
     restoreMapEntry(input.get_net_detailed_result_map(), result.get_net_detailed_result_map(), net);
     restoreMapEntry(input.get_net_detailed_patch_map(), result.get_net_detailed_patch_map(), net);
+    restoreMapEntry(input.get_net_pin_access_override_map(), result.get_net_pin_access_override_map(), net);
   }
   input.get_route_violation_list() = result.get_route_violation_list();
   return input;
@@ -2513,7 +2536,7 @@ DRMiddleProblems middleProblems(const std::vector<Violation>& violations)
   return result;
 }
 
-}
+}  // namespace
 
 bool observeMiddleBatch(DRBox& box, int completed_work, bool more_work)
 {
@@ -2600,6 +2623,8 @@ bool DRMiddleCleanGuard::ensureConnectivity(DRModel& model)
 bool DRRefinementImpl::runDRIteration(DRModel& model, int iter, DRIterParam& param, DRMiddlePass* pass, const DRMiddleRepairScope* repair_scope,
                                       DRMiddleCleanGuard* clean)
 {
+  if (iter >= 2)
+    model.unlockViolationPins();
   _router.setDRIterParam(model, iter, param);
   _router.initDRBoxMap(model);
   _router.buildBoxSchedule(model);
@@ -2633,6 +2658,8 @@ bool DRRefinementImpl::runDRIteration(DRModel& model, int iter, DRIterParam& par
   _router.freeDRBoxMap(model);
   _router.patchFinalMinArea(model, repair_scope);
   _router.updateBestResult(model);
+  if (iter >= 2)
+    model.unlockViolationPins();
   _router.updateSummary(model);
   _router.printSummary(model, param.get_reroute_clean_box() ? "Middle clean" : "DR iteration");
   _router.outputNetCSV(model);
@@ -2670,7 +2697,8 @@ void DRRefinementImpl::prepareMiddlePass(DRModel& model, DRMiddlePass& pass)
   GridMap<bool> dirty(clean_boxes.get_x_size(), clean_boxes.get_y_size(), false);
   GridMap<bool> occupied(clean_boxes.get_x_size(), clean_boxes.get_y_size(), false);
   for (const auto& violation : model.get_curr_result().get_route_violation_list()) {
-    for (const auto& id : _router.getDRBoxIdSet(probe, RTUTIL.getEnlargedRect(violation.get_violation_shape().get_real_rect(), RTDM.getOnlyPitch()))) {
+    const auto rect = RTUTIL.getEnlargedRect(violation.get_violation_shape().get_real_rect(), RTDM.getViolationPitch(violation));
+    for (const auto& id : _router.getDRBoxIdSet(probe, rect)) {
       dirty[id.get_x()][id.get_y()] = true;
     }
   }
@@ -2820,13 +2848,12 @@ DRMiddleOutcome DRRefinementImpl::runMiddleAwareIteration(DRModel& model, int it
     controller.recordClean(active, useful);
     return outcome;
   }
-  return runMiddleCleanStep(model, iter, param, clean_param, controller,
-                            {std::move(active), std::move(outcome.stalled), std::move(pass.yielded_ids)}, checkpoint, /*resuming=*/false);
+  return runMiddleCleanStep(model, iter, param, clean_param, controller, {std::move(active), std::move(outcome.stalled), std::move(pass.yielded_ids)},
+                            checkpoint, /*resuming=*/false);
 }
 
-DRMiddleOutcome DRRefinementImpl::runMiddleCleanStep(DRModel& model, int iter, DRIterParam& param, DRIterParam& clean_param,
-                                                     DRMiddleController& controller, DRMiddleCheckpoint middle,
-                                                     const DRMiddleCheckpointCallback& checkpoint, bool resuming)
+DRMiddleOutcome DRRefinementImpl::runMiddleCleanStep(DRModel& model, int iter, DRIterParam& param, DRIterParam& clean_param, DRMiddleController& controller,
+                                                     DRMiddleCheckpoint middle, const DRMiddleCheckpointCallback& checkpoint, bool resuming)
 {
   auto& result = model.get_curr_result();
   const auto& active = middle.active;
@@ -2938,13 +2965,7 @@ std::vector<Violation> DetailedRouter::getMiddleRepairAreaViolations(DRBox& dr_b
     return {};
   }
   // Check minimum metal area per net and include every net's fixed shapes for exemptions.
-  DETask de_task = buildPatchDETask(dr_box, {ViolationType::kMinimumArea}, check_region_list, true);
-  ids::VerificationOptions options;
-  options.minimum_area_net = net_idx;
-  options.minimum_area_layers = layers_needing_check;
-  options.max_threads = 1;
-  de_task.set_verification_options(&options);
-  auto violations = RTDE.getViolationList(de_task);
+  auto violations = checkPatchArea(dr_box, check_region_list, layers_needing_check, true);
   if (cacheable) {
     area_cache.recordAreaCheck(net_idx, wires, violations.empty());
   }
@@ -3059,7 +3080,7 @@ std::optional<std::set<int32_t>> DRRefinementImpl::getAllowedAPViaIndices(DRMode
   const auto& masters = RTDM.getDatabase().get_layer_via_master_list()[site.below_layer_idx];
   const int32_t bottom_layer = RTDM.getConfig().bottom_routing_layer_idx;
   std::optional<std::set<int32_t>> allowed;
-  const auto restrictToAP = [&](const AccessPoint& ap) {
+  const auto restrictToAP = [&](const AccessPoint& ap, bool strict) {
     const int32_t layer = ap.get_layer_idx();
     if ((layer != site.below_layer_idx && layer != site.below_layer_idx + 1) || ap.get_real_coord() != site.coord()) {
       return;
@@ -3076,10 +3097,11 @@ std::optional<std::set<int32_t>> DRRefinementImpl::getAllowedAPViaIndices(DRMode
       }
       pin_allowed.insert(via_idx);
     }
-    if (!required || (layer >= bottom_layer && pin_allowed.contains(0))) {
+    strict |= ap.get_landing_tier() == PALandingTier::kCutInPin;
+    if ((!required && (!strict || ap.get_candidate_via_list().empty())) || (!strict && layer >= bottom_layer && pin_allowed.contains(0))) {
       return;
     }
-    for (size_t i = 0; i < masters.size(); ++i) {
+    for (size_t i = 0; !strict && i < masters.size(); ++i) {
       if (hasIdenticalPinLayerFootprint(*required, masters[i], layer)) {
         pin_allowed.insert(static_cast<int32_t>(i));
       }
@@ -3091,12 +3113,11 @@ std::optional<std::set<int32_t>> DRRefinementImpl::getAllowedAPViaIndices(DRMode
     }
   };
   for (const auto& pin : model.get_dr_net_list()[site.net_idx].get_dr_pin_list()) {
-    const auto& primary = pin.get_access_point();
-    restrictToAP(primary);
-    for (const auto& candidate : pin.get_candidate_access_point_list()) {
-      if (candidate.getRealLayerCoord() != primary.getRealLayerCoord()) {
-        restrictToAP(candidate);
-      }
+    const bool strict = model.isConflictPinUnlocked(site.net_idx, pin.get_pin_idx());
+    std::vector<AccessPoint> storage;
+    const auto* prior = model.get_curr_result().findPinOverride(site.net_idx, pin.get_pin_idx());
+    for (const auto& candidate : getResultPinCandidates(model, model.get_curr_result(), site.net_idx, pin, storage)) {
+      restrictToAP(candidate, strict || (prior && prior->coord == candidate.getRealLayerCoord() && prior->via_master_idx.isValid()));
     }
   }
   return allowed;
@@ -3120,12 +3141,12 @@ std::vector<DRRefinementImpl::ViaLayerBoxes> DRRefinementImpl::getViaLayerBoxes(
   auto& layer_masters = RTDM.getDatabase().get_layer_via_master_list();
   std::vector<ViaLayerBoxes> layer_boxes(layer_masters.size());
   // A spacing marker can lie on one shape, away from the opposing via.
-  const int32_t margin = RTDM.getOnlyPitch();
   for (size_t below = 0; below < layer_masters.size(); ++below) {
     auto& masters = layer_masters[below];
     if (masters.size() <= 1) {
       continue;
     }
+    const int32_t margin = std::max(RTDM.getLayerPitch(below), RTDM.getLayerPitch(below + 1));
     auto& boxes = layer_boxes[below];
     boxes.below = masters.front().get_below_enclosure().get_rect();
     boxes.above = masters.front().get_above_enclosure().get_rect();
@@ -3175,8 +3196,18 @@ bool DRRefinementImpl::touchesVia(const ViaSite& site, const Violation& violatio
   return cut != boxes.cuts.end() && overlaps_cut(cut->second);
 }
 
-DRRefinementImpl::ViaCandidates DRRefinementImpl::collectViaCandidates(DRModel& model, const DRBox& box, const std::vector<Violation>& violations,
-                                                                       const std::vector<ViaLayerBoxes>& layer_boxes, int32_t pitch, bool collect_pairs)
+std::optional<DRRefinementImpl::ViaSite> DRRefinementImpl::unitViaSite(int32_t net_idx, const Segment<LayerCoord>& segment)
+{
+  const auto& a = segment.get_first();
+  const auto& b = segment.get_second();
+  if (a.get_planar_coord() != b.get_planar_coord() || std::abs(a.get_layer_idx() - b.get_layer_idx()) != 1) {
+    return std::nullopt;
+  }
+  return ViaSite{net_idx, std::min(a.get_layer_idx(), b.get_layer_idx()), a.get_x(), a.get_y()};
+}
+
+DRRefinementImpl::ViaCandidates DRRefinementImpl::collectViaCandidates(DRModel& model, const DRBox& box, const std::vector<Violation>& physical_violations,
+                                                                       const std::vector<ViaLayerBoxes>& layer_boxes, bool collect_pairs)
 {
   ViaCandidates candidates;
   const auto& own = box.get_curr_result().get_net_own_result_map();
@@ -3186,27 +3217,21 @@ DRRefinementImpl::ViaCandidates DRRefinementImpl::collectViaCandidates(DRModel& 
     auto [eligible, inserted] = eligible_by_net.try_emplace(net_idx);
     if (inserted) {
       for (const auto& segment : segments) {
-        const auto& first = segment.get_first();
-        const auto& second = segment.get_second();
-        const int32_t below = std::min(first.get_layer_idx(), second.get_layer_idx());
-        if (first.get_planar_coord() != second.get_planar_coord() || std::abs(first.get_layer_idx() - second.get_layer_idx()) != 1 || below < 0
-            || static_cast<size_t>(below) >= layer_masters.size() || layer_masters[below].size() <= 1) {
+        const auto site = unitViaSite(net_idx, segment);
+        if (!site || site->below_layer_idx < 0 || static_cast<size_t>(site->below_layer_idx) >= layer_masters.size()
+            || layer_masters[site->below_layer_idx].size() <= 1 || eligible->second.contains(*site)) {
           continue;
         }
-        const ViaSite site{net_idx, below, first.get_x(), first.get_y()};
-        if (eligible->second.contains(site)) {
-          continue;
-        }
-        const auto allowed = getAllowedAPViaIndices(model, site);
+        const auto allowed = getAllowedAPViaIndices(model, *site);
         if (!allowed || allowed->size() > 1) {
-          eligible->second.insert(site);
+          eligible->second.insert(*site);
         }
       }
     }
     return eligible->second;
   };
-  const auto physical_violations = deduplicatePhysicalViolations(violations);
   for (const auto& violation : physical_violations) {
+    const auto pitch = RTDM.getViolationPitch(violation);
     std::vector<ViaSite> touched;
     const auto& violation_nets = violation.get_violation_net_set();
     for (int32_t net_idx : violation_nets) {
@@ -3278,7 +3303,7 @@ std::vector<LayerRect> DRRefinementImpl::getViaCheckRegions(std::span<const ViaS
   return mergeOverlappingLayerRects(std::move(regions));
 }
 
-DRRefinementImpl::ViaMasterEdit DRRefinementImpl::saveViaMasterEdit(DRBox& box, const ViaSite& site, bool update_graph)
+DRRefinementImpl::ViaMasterEdit DRRefinementImpl::saveViaMasterEdit(DRBox& box, const ViaSite& site)
 {
   ViaMasterEdit edit{site, {}, {}};
   const LayerCoord first(site.coord(), site.below_layer_idx);
@@ -3293,12 +3318,10 @@ DRRefinementImpl::ViaMasterEdit DRRefinementImpl::saveViaMasterEdit(DRBox& box, 
     }
   };
   save(edit.own, box.get_curr_result().get_net_own_result_map().at(site.net_idx));
-  if (update_graph) {
-    auto& components = box.get_net_component_result_map();
-    if (auto net = components.find(site.net_idx); net != components.end()) {
-      for (auto& [_, segments] : net->second) {
-        save(edit.components, segments);
-      }
+  auto& components = box.get_net_component_result_map();
+  if (auto net = components.find(site.net_idx); net != components.end()) {
+    for (auto& [_, segments] : net->second) {
+      save(edit.components, segments);
     }
   }
   return edit;
@@ -3392,11 +3415,11 @@ void DRRefinementImpl::applyViaMasterOwnOnly(DRBox& box, const ViaMasterEdit& ed
   box.markDRCCacheNetDirty(edit.site.net_idx);
 }
 
-void DRRefinementImpl::commitViaMasterToGraph(DRBox& box, const ViaMasterEdit& edit, int32_t accepted_via_idx)
+void DRRefinementImpl::commitViaMasterToGraph(DRBox& box, const ViaMasterEdit& edit, int32_t accepted_via_idx, bool update_graph)
 {
   const int32_t net_idx = edit.site.net_idx;
   for (const auto& [segment, original] : edit.own) {
-    if (segment->get_via_master_idx() == original) {
+    if (!update_graph || segment->get_via_master_idx() == original) {
       continue;
     }
     Segment<LayerCoord> old_seg = *segment;
@@ -3422,9 +3445,8 @@ std::vector<Violation> DRRefinementImpl::getLocalViaViolations(DRBox& box, const
     return lhs_origin != rhs_origin ? lhs_origin < rhs_origin : CmpViolation{}(lhs, rhs);
   };
   std::set<Violation, decltype(compare)> unique(compare);
-  const int32_t pitch = RTDM.getOnlyPitch();
   for (auto& violation : violations) {
-    const PlanarRect rect = RTUTIL.getEnlargedRect(violation.get_violation_shape().get_real_rect(), pitch);
+    const PlanarRect rect = RTUTIL.getEnlargedRect(violation.get_violation_shape().get_real_rect(), RTDM.getViolationPitch(violation));
     if (RTUTIL.isOpenOverlap(box.get_box_rect().get_real_rect(), rect)) {
       unique.insert(std::move(violation));
     }
@@ -3470,9 +3492,9 @@ std::vector<Violation> DRRefinementImpl::getSubsetViolationsFast(DRBox& box, con
   return getLocalViaViolations(box, subset_nets, mergeOverlappingLayerRects(std::move(regions)));
 }
 
-bool DRRefinementImpl::tryViaMinAreaPatch(DRBox& box, const ViaMasterEdit& edit, const std::vector<Violation>& violations,
-                                         const std::set<int32_t>& subset, const std::vector<LayerRect>& regions, std::pair<size_t, size_t> baseline,
-                                         bool update_graph, const std::function<bool()>& accept_improvement)
+bool DRRefinementImpl::tryViaMinAreaPatch(DRBox& box, const ViaMasterEdit& edit, const std::vector<Violation>& violations, const std::set<int32_t>& subset,
+                                          const std::vector<LayerRect>& regions, std::pair<size_t, size_t> baseline, bool update_graph,
+                                          const std::function<bool()>& accept_improvement)
 {
   auto& own_patches = box.get_curr_result().get_net_own_patch_map();
   auto& own_segments = box.get_curr_result().get_net_own_result_map();
@@ -3481,8 +3503,7 @@ bool DRRefinementImpl::tryViaMinAreaPatch(DRBox& box, const ViaMasterEdit& edit,
     const auto& shape = violation.get_violation_shape();
     for (const int32_t net : violation.get_violation_net_set()) {
       if (net >= 0) {
-        regions_by_net[net].emplace_back(RTUTIL.getEnlargedRect(shape.get_real_rect(), RTDM.getDatabase().get_detection_distance()),
-                                         shape.get_layer_idx());
+        regions_by_net[net].emplace_back(RTUTIL.getEnlargedRect(shape.get_real_rect(), RTDM.getDatabase().get_detection_distance()), shape.get_layer_idx());
       }
     }
   }
@@ -3536,6 +3557,888 @@ bool DRRefinementImpl::tryViaMinAreaPatch(DRBox& box, const ViaMasterEdit& edit,
   return accepted;
 }
 
+namespace {
+using SlideWire = Segment<LayerCoord>;
+using SlideAPs = std::set<LayerCoord, CmpLayerCoordByXASC>;
+constexpr size_t kSlideBudget = 12;
+
+// Both inputs are sorted, deduplicated physical markers.
+bool strictlyImprovesWithoutNewMarkers(const std::vector<Violation>& before, const std::vector<Violation>& after)
+{
+  return after.size() < before.size() && std::includes(before.begin(), before.end(), after.begin(), after.end(), CmpViolation{});
+}
+
+// All intervals are closed and in absolute database coordinates.
+struct Corridor
+{
+  bool horizontal;
+  int32_t origin;
+  int64_t low, high;
+  std::vector<std::pair<int64_t, int64_t>> blocked;
+  int32_t along(const PlanarCoord& p) const { return horizontal ? p.get_x() : p.get_y(); }
+  int32_t across(const PlanarCoord& p) const { return horizontal ? p.get_y() : p.get_x(); }
+
+  void exclude(const PlanarRect& moving, const PlanarRect& obstacle, int32_t spacing)
+  {
+    const int64_t gap = std::max(int64_t{across(moving.get_ll())} - across(obstacle.get_ur()), int64_t{across(obstacle.get_ll())} - across(moving.get_ur()));
+    if (gap >= spacing)
+      return;
+    const int64_t clearance = maxCutVerticalGap(std::max<int64_t>(0, gap), spacing) + 1;
+    const int64_t first = int64_t{origin} + along(obstacle.get_ll()) - along(moving.get_ur()) - clearance + 1;
+    const int64_t last = int64_t{origin} + along(obstacle.get_ur()) - along(moving.get_ll()) + clearance - 1;
+    if (last >= low && first <= high)
+      blocked.emplace_back(first, last);
+  }
+
+  std::vector<int32_t> candidates(int32_t grid, const std::vector<int32_t>& tracks) const
+  {
+    if (grid <= 0 || low > high)
+      return {};
+    const auto down = [grid](int64_t x) { return x - (x % grid + grid) % grid; };
+    auto bands = blocked;
+    std::ranges::sort(bands);
+    std::vector<std::pair<int64_t, int64_t>> intervals;
+    const auto append = [&](int64_t a, int64_t b) {
+      a = -down(-a);
+      b = down(b);
+      if (a <= b)
+        intervals.emplace_back(a, b);
+    };
+    int64_t start = low;
+    for (auto [a, b] : bands) {
+      append(start, std::min(high, a - 1));
+      start = std::max(start, b + 1);
+    }
+    append(start, high);
+    std::ranges::sort(intervals, {}, [&](auto interval) {
+      const auto [a, b] = interval;
+      return std::pair{std::abs(std::clamp<int64_t>(origin, a, b) - origin), a};
+    });
+    std::vector<int32_t> result;
+    const auto emit = [&](int64_t x) {
+      if (x != origin && result.size() < kSlideBudget && std::ranges::find(result, x) == result.end())
+        result.push_back(x);
+    };
+    for (const auto& [a, b] : intervals) {
+      const bool left = std::abs(a - origin) <= std::abs(b - origin);
+      emit(left ? a : b);
+      emit(a + ((b - a) / grid + 1) / 2 * grid);
+      emit(left ? b : a);
+      std::optional<int32_t> nearest;
+      for (int32_t track : tracks) {
+        if (track >= a && track <= b && track != origin && track % grid == 0
+            && (!nearest || std::abs(int64_t{track} - origin) < std::abs(int64_t{*nearest} - origin)))
+          nearest = track;
+      }
+      if (nearest)
+        emit(*nearest);
+      if (a <= origin && origin <= b) {
+        if (down(int64_t{origin} - 1) >= a)
+          emit(down(int64_t{origin} - 1));
+        if (-down(-int64_t{origin} - 1) <= b)
+          emit(-down(-int64_t{origin} - 1));
+      }
+      if (result.size() == kSlideBudget)
+        break;
+    }
+    return result;
+  }
+};
+
+SlideAPs protectedSlidePoints(DRModel& model, DRBox& box, int net)
+{
+  SlideAPs points;
+  if (size_t(net) < model.get_dr_net_list().size()) {
+    for (const auto& pin : model.get_dr_net_list()[net].get_dr_pin_list()) {
+      points.insert(pin.get_access_point().getRealLayerCoord());
+      const auto add = [&](const auto& list) {
+        for (const auto& ap : list)
+          points.insert(ap.getRealLayerCoord());
+      };
+      add(pin.get_candidate_access_point_list());
+      add(pin.get_conflict_candidate_access_point_list());
+      if (const auto* prior = model.get_curr_result().findPinOverride(net, pin.get_pin_idx()))
+        points.insert(prior->coord);
+    }
+  }
+  auto& access = box.get_net_access_point_map();
+  if (auto it = access.find(net); it != access.end()) {
+    for (const auto* ap : it->second)
+      points.insert(ap->getRealLayerCoord());
+  }
+  return points;
+}
+
+bool fitsSlide(DRBox& box, const PlanarRect& shape)
+{
+  const auto inside
+      = [&](const PlanarRect& bounds) { return RTUTIL.isInside(bounds, shape.get_ll(), false) && RTUTIL.isInside(bounds, shape.get_ur(), false); };
+  return inside(box.get_box_rect().get_real_rect()) && inside(RTDM.getDatabase().get_die().get_real_rect());
+}
+
+struct SlidePlan
+{
+  int bottom, top;
+  Corridor axis;
+  std::vector<int> bridges;
+  std::set<size_t> edits;
+  bool incomplete = false;
+
+  auto rank() const { return std::tuple{bridges.size(), incomplete, top - bottom, bottom, !axis.horizontal}; }
+  PlanarCoord destination(PlanarCoord p, int x) const
+  {
+    if (axis.horizontal)
+      p.set_x(x);
+    else
+      p.set_y(x);
+    return p;
+  }
+};
+
+// Bound a shortening wire at its far end and before every intervening branch.
+void limitWire(Corridor& axis, const SlideWire& wire, const std::vector<SlideWire>& own, const std::vector<SlideWire*>& env, const SlideAPs& points)
+{
+  const int64_t far = axis.along(wire.get_first()) == axis.origin ? axis.along(wire.get_second()) : axis.along(wire.get_first());
+  if (far < axis.origin)
+    axis.low = std::max(axis.low, far);
+  else
+    axis.high = std::min(axis.high, far);
+  const auto stop = [&](const LayerCoord& p) {
+    if (!RTUTIL.isInside(wire, p))
+      return;
+    const int64_t x = axis.along(p);
+    if (x == far)
+      return;
+    if (x < axis.origin)
+      axis.low = std::max(axis.low, x + 1);
+    if (x > axis.origin)
+      axis.high = std::min(axis.high, x - 1);
+  };
+  const auto inspect = [&](const SlideWire& other) {
+    stop(other.get_first());
+    stop(other.get_second());
+    LayerCoord crossing = wire.get_first();
+    if (axis.horizontal)
+      crossing.set_x(other.get_first().get_x());
+    else
+      crossing.set_y(other.get_first().get_y());
+    if (RTUTIL.isInside(other, crossing))
+      stop(crossing);
+  };
+  for (const auto& other : own)
+    inspect(other);
+  for (const auto* other : env)
+    inspect(*other);
+  for (const auto& p : points)
+    stop(p);
+}
+
+bool planAttachments(SlidePlan& plan, DRBox& box, int net, PlanarCoord p, const SlideAPs& points)
+{
+  auto& own = box.get_curr_result().get_net_own_result_map().at(net);
+  const auto& environment = box.get_net_env_result_map();
+  const std::vector<SlideWire*> empty;
+  const auto& env = environment.contains(net) ? environment.at(net) : empty;
+  auto& axis = plan.axis;
+  for (int z = plan.bottom; z <= plan.top; ++z) {
+    const LayerCoord at(p, z);
+    if (points.contains(at))
+      return false;
+    const auto attached = [&](const ids::Shape& s) {
+      return s.net_idx == net && s.is_routing && s.layer_idx == z && RTUTIL.isInside(PlanarRect(s.ll_x, s.ll_y, s.ur_x, s.ur_y), p);
+    };
+    const auto& cache = box.get_drc_cache();
+    bool anchor = std::ranges::any_of(cache.env_ids_shapes, attached) || std::ranges::any_of(cache.env_result_ids_shapes, attached);
+    for (const auto* wire : env)
+      anchor |= RTUTIL.isInside(*wire, at);
+    std::vector<size_t> ends;
+    for (size_t i = 0; i < own.size(); ++i) {
+      const auto& w = own[i];
+      if (!RTUTIL.isInside(w, at))
+        continue;
+      const auto& a = w.get_first();
+      const auto& b = w.get_second();
+      if (a.get_layer_idx() != b.get_layer_idx()) {
+        if (std::min(a.get_layer_idx(), b.get_layer_idx()) >= plan.bottom && std::max(a.get_layer_idx(), b.get_layer_idx()) <= plan.top) {
+          plan.edits.insert(i);
+        } else
+          anchor = true;
+      } else if (axis.across(a) != axis.across(b) || (a != at && b != at)) {
+        anchor = true;
+      } else {
+        ends.push_back(i);
+      }
+    }
+    if (z > plan.bottom && z < plan.top) {
+      if (anchor || !ends.empty())
+        return false;
+    } else if (anchor) {
+      if (RTDM.getDatabase().get_routing_layer_list()[z].get_prefer_direction() != (axis.horizontal ? Direction::kHorizontal : Direction::kVertical))
+        return false;
+      plan.bridges.push_back(z);
+    } else {
+      for (auto i : ends) {
+        limitWire(axis, own[i], own, env, points);
+        plan.edits.insert(i);
+      }
+    }
+  }
+  return axis.low <= axis.high;
+}
+
+struct SlideObstacles
+{
+  struct RoutingObs
+  {
+    PlanarRect rect;
+    int32_t ndr_spacing;
+  };
+  std::vector<std::vector<RoutingObs>> routing;
+  std::vector<std::vector<PlanarRect>> cuts;
+};
+
+SlideObstacles buildSlideObstacles(DRBox& box, int net, int min_routing, int max_routing, const std::vector<uint8_t>& needed_cuts)
+{
+  auto& db = RTDM.getDatabase();
+  const size_t routing_count = db.get_routing_layer_list().size();
+  const size_t cut_count = db.get_cut_layer_list().size();
+  SlideObstacles obstacles;
+  obstacles.routing.resize(routing_count);
+  obstacles.cuts.resize(cut_count);
+  const auto collect = [&](const std::vector<ids::Shape>& shapes) {
+    for (const ids::Shape& s : shapes) {
+      if (s.is_routing) {
+        if (s.net_idx == net || s.layer_idx < min_routing || s.layer_idx > max_routing || size_t(s.layer_idx) >= routing_count)
+          continue;
+        obstacles.routing[s.layer_idx].push_back({PlanarRect(s.ll_x, s.ll_y, s.ur_x, s.ur_y), s.ndr_spacing});
+      } else if (s.layer_idx >= 0 && size_t(s.layer_idx) < needed_cuts.size() && needed_cuts[s.layer_idx]) {
+        obstacles.cuts[s.layer_idx].emplace_back(s.ll_x, s.ll_y, s.ur_x, s.ur_y);
+      }
+    }
+  };
+  const auto& cache = box.get_drc_cache();
+  collect(cache.env_ids_shapes);
+  collect(cache.env_result_ids_shapes);
+  for (const auto* table : {&cache.own_result_ids_by_net, &cache.own_patch_ids_by_net}) {
+    for (const auto& [other, list] : *table)
+      if (other != net)
+        collect(list);
+  }
+  return obstacles;
+}
+
+std::vector<int32_t> slideCoordinates(DRBox& box, int net, SlidePlan& plan, const SlideObstacles& obstacles)
+{
+  auto& db = RTDM.getDatabase();
+  auto& layers = db.get_routing_layer_list();
+  const auto& cut_layers = db.get_cut_layer_list();
+  auto& axis = plan.axis;
+  auto& own = box.get_curr_result().get_net_own_result_map().at(net);
+  const auto exclude_cut = [&](const PlanarRect& cut, const PlanarRect& obs, const CutSpacingRules& rules) {
+    emitCutSpacingIntervals({axis.across(obs.get_ll()), axis.across(obs.get_ur()), axis.along(obs.get_ll()), axis.along(obs.get_ur()),
+                             axis.across(cut.get_ll()), axis.across(cut.get_ur()), axis.along(cut.get_ll()), axis.along(cut.get_ur())},
+                            rules, [&](int64_t lo, int64_t hi) {
+                              const int64_t first = int64_t{axis.origin} + lo;
+                              const int64_t last = int64_t{axis.origin} + hi;
+                              if (last >= axis.low && first <= axis.high)
+                                axis.blocked.emplace_back(first, last);
+                            });
+  };
+  std::vector<ids::Shape> stationary_vias;
+  for (size_t j = 0; j < own.size(); ++j) {
+    if (!plan.edits.contains(j) && own[j].get_first().get_layer_idx() != own[j].get_second().get_layer_idx()) {
+      RTI.appendIDSShapes(net, own[j], stationary_vias);
+    }
+  }
+  for (size_t i : plan.edits) {
+    if (own[i].get_first().get_layer_idx() == own[i].get_second().get_layer_idx())
+      continue;
+    for (const auto& shape : RTDM.getNetDetailedShapeList(net, own[i])) {
+      for (const auto* bounds : {&box.get_box_rect().get_real_rect(), &db.get_die().get_real_rect()}) {
+        axis.low = std::max(axis.low, int64_t{axis.origin} + axis.along(bounds->get_ll()) - axis.along(shape.get_ll()) + 1);
+        axis.high = std::min(axis.high, int64_t{axis.origin} + axis.along(bounds->get_ur()) - axis.along(shape.get_ur()) - 1);
+      }
+      if (axis.low > axis.high)
+        return {};
+      const int z = shape.get_layer_idx();
+      if (shape.get_is_routing()) {
+        if (size_t(z) >= layers.size())
+          continue;
+        const auto& table = layers[z].get_prl_spacing_table();
+        const bool has_table = !table.get_width_list().empty() && !table.get_width_parallel_length_map().empty();
+        const int shape_prl = has_table ? layers[z].getPRLSpacing(shape) : 0;
+        for (const auto& obs : obstacles.routing[z]) {
+          const int spacing = has_table ? std::max(shape_prl, layers[z].getPRLSpacing(obs.rect)) : 0;
+          axis.exclude(shape, obs.rect, std::max(spacing, obs.ndr_spacing));
+        }
+      } else if (size_t(z) < cut_layers.size()) {
+        for (int delta : {-1, 0, 1}) {
+          const int other = z + delta;
+          if (other < 0 || size_t(other) >= cut_layers.size())
+            continue;
+          const auto rules = getCutSpacingRules(cut_layers[z], delta);
+          for (const auto& obs : obstacles.cuts[other])
+            exclude_cut(shape, obs, rules);
+        }
+        for (const ids::Shape& s : stationary_vias) {
+          if (!s.is_routing && std::abs(s.layer_idx - z) <= 1) {
+            exclude_cut(shape, PlanarRect(s.ll_x, s.ll_y, s.ur_x, s.ur_y), getCutSpacingRules(cut_layers[z], s.layer_idx - z));
+          }
+        }
+      }
+    }
+  }
+  std::vector<int32_t> tracks;
+  for (int z = plan.bottom; z <= plan.top; ++z) {
+    auto lines = RTUTIL.getScaleList(axis.low, axis.high, axis.horizontal ? layers[z].getXTrackGridList() : layers[z].getYTrackGridList());
+    tracks.insert(tracks.end(), lines.begin(), lines.end());
+  }
+  return axis.candidates(db.get_manufacture_grid(), tracks);
+}
+
+struct SlideGeometry
+{
+  bool built = false;
+  std::vector<std::vector<LayerRect>> original_metal;
+  std::vector<std::vector<LayerRect>> stationary_metal;
+
+  void ensure(DRBox& box, int net)
+  {
+    if (built)
+      return;
+    built = true;
+    std::vector<NetShape> scratch;
+    const auto wire_metal = [&](const SlideWire& wire) {
+      RTDM.getNetDetailedShapeList(net, wire, scratch);
+      std::vector<LayerRect> metal;
+      for (const auto& shape : scratch)
+        if (shape.get_is_routing())
+          metal.push_back(shape);
+      return metal;
+    };
+    const auto& own = box.get_curr_result().get_net_own_result_map().at(net);
+    original_metal.reserve(own.size());
+    for (const auto& wire : own)
+      original_metal.push_back(wire_metal(wire));
+    auto& env = box.get_net_env_result_map();
+    if (env.contains(net))
+      for (auto* w : env.at(net))
+        stationary_metal.push_back(wire_metal(*w));
+    auto& patches = box.get_net_env_patch_map();
+    if (patches.contains(net))
+      for (auto* r : patches.at(net))
+        stationary_metal.push_back({r->getRealLayerRect()});
+    for (const auto& shape : box.get_drc_cache().env_ids_shapes) {
+      if (shape.net_idx == net && shape.is_routing)
+        stationary_metal.push_back({LayerRect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y, shape.layer_idx)});
+    }
+  }
+};
+
+struct SlideEdit
+{
+  std::vector<SlideWire> wires;
+  std::vector<std::vector<LayerRect>> wire_metal;
+  std::vector<int> new_indices;
+  std::vector<LayerRect> regions;
+  std::vector<SlideWire>* component = nullptr;
+  std::vector<SlideWire> replacement;
+  std::vector<EXTLayerRect> patches;
+  std::set<size_t> affected;
+  bool translate = true;
+};
+
+void appendBridge(SlideEdit& edit, DRBox& box, int net, const SlidePlan& plan, int z, PlanarCoord p, int x)
+{
+  const auto& axis = plan.axis;
+  const int lo = std::min(x, axis.origin), hi = std::max(x, axis.origin);
+  std::vector<std::pair<int, int>> coverage;
+  const auto cover = [&](const SlideWire& wire) {
+    const auto& a = wire.get_first();
+    const auto& b = wire.get_second();
+    if (a.get_layer_idx() == z && b.get_layer_idx() == z && axis.across(a) == axis.across(p) && axis.across(b) == axis.across(p)) {
+      coverage.emplace_back(std::min(axis.along(a), axis.along(b)), std::max(axis.along(a), axis.along(b)));
+    }
+  };
+  for (const auto& wire : edit.wires)
+    cover(wire);
+  auto& env = box.get_net_env_result_map();
+  if (env.contains(net))
+    for (auto* wire : env.at(net))
+      cover(*wire);
+  std::ranges::sort(coverage);
+  for (auto [a, b] : subtractMiddleIntervals({{lo, hi}}, coverage)) {
+    edit.wires.emplace_back(LayerCoord(plan.destination(p, a), z), LayerCoord(plan.destination(p, b), z));
+  }
+}
+
+bool prepareSlide(DRBox& box, int net, const SlidePlan& plan, PlanarCoord p, int x, const SlideGeometry& geom, SlideEdit& edit)
+{
+  const auto& own = box.get_curr_result().get_net_own_result_map().at(net);
+  const auto dest = plan.destination(p, x);
+  std::vector<NetShape> shapes;
+  const auto record = [&](const SlideWire& wire, std::vector<LayerRect>& metal) {
+    RTDM.getNetDetailedShapeList(net, wire, shapes);
+    metal.clear();
+    for (const auto& shape : shapes) {
+      if (!fitsSlide(box, shape))
+        return false;
+      if (shape.get_is_routing()) {
+        edit.regions.push_back(shape);
+        metal.push_back(shape);
+      }
+    }
+    return true;
+  };
+  auto& components = box.get_net_component_result_map();
+  std::map<size_t, size_t> changed;
+  edit.wires.reserve(own.size() + plan.bridges.size());
+  edit.wire_metal.reserve(own.size() + plan.bridges.size());
+  edit.new_indices.reserve(own.size());
+  for (size_t i = 0; i < own.size(); ++i) {
+    auto wire = own[i];
+    if (plan.edits.contains(i)) {
+      edit.regions.insert(edit.regions.end(), geom.original_metal[i].begin(), geom.original_metal[i].end());
+      if (components.contains(net)) {
+        bool found = false;
+        for (auto& [_, group] : components.at(net)) {
+          for (size_t j = 0; j < group.size(); ++j) {
+            const auto& other = group[j];
+            if (!((wire.get_first() == other.get_first() && wire.get_second() == other.get_second())
+                  || (wire.get_first() == other.get_second() && wire.get_second() == other.get_first())))
+              continue;
+            if (found || (edit.component && edit.component != &group) || !changed.emplace(j, i).second)
+              return false;
+            found = true;
+            edit.component = &group;
+          }
+        }
+        if (!found)
+          return false;
+      }
+      for (auto* end : {&wire.get_first(), &wire.get_second()}) {
+        if (end->get_planar_coord() == p)
+          end->set_coord(dest);
+      }
+      if (wire.get_first() == wire.get_second()) {
+        edit.new_indices.push_back(-1);
+        continue;
+      }
+      std::vector<LayerRect> metal;
+      if (!record(wire, metal))
+        return false;
+      edit.new_indices.push_back(edit.wires.size());
+      edit.wires.push_back(wire);
+      edit.wire_metal.push_back(std::move(metal));
+    } else {
+      edit.new_indices.push_back(edit.wires.size());
+      edit.wires.push_back(wire);
+      edit.wire_metal.push_back(geom.original_metal[i]);
+    }
+  }
+  const size_t first_bridge = edit.wires.size();
+  for (int z : plan.bridges)
+    appendBridge(edit, box, net, plan, z, p, x);
+  for (size_t i = first_bridge; i < edit.wires.size(); ++i) {
+    std::vector<LayerRect> metal;
+    if (!record(edit.wires[i], metal))
+      return false;
+    edit.wire_metal.push_back(std::move(metal));
+  }
+  if (edit.component) {
+    for (size_t j = 0; j < edit.component->size(); ++j) {
+      if (!changed.contains(j))
+        edit.replacement.push_back(edit.component->at(j));
+      else if (int index = edit.new_indices[changed.at(j)]; index >= 0)
+        edit.replacement.push_back(edit.wires[index]);
+    }
+    edit.replacement.insert(edit.replacement.end(), edit.wires.begin() + first_bridge, edit.wires.end());
+  }
+  return true;
+}
+
+void classifySlidePatches(DRBox& box, int net, const SlidePlan& plan, PlanarCoord offset, const SlideGeometry& geom, SlideEdit& edit)
+{
+  auto& patches = box.get_curr_result().get_net_own_patch_map();
+  if (!patches.contains(net))
+    return;
+  edit.patches = patches.at(net);
+  DRConnectivity groups;
+  for (auto& patch : edit.patches)
+    groups.addEntity({patch.getRealLayerRect()});
+  groups.build();
+  std::vector<LayerRect> removed, surviving;
+  const auto& own = box.get_curr_result().get_net_own_result_map().at(net);
+  for (auto i : plan.edits)
+    removed.insert(removed.end(), geom.original_metal[i].begin(), geom.original_metal[i].end());
+  for (const auto& entity : geom.stationary_metal)
+    surviving.insert(surviving.end(), entity.begin(), entity.end());
+  std::set<int> translated_vias;
+  for (auto i : plan.edits) {
+    if (own[i].get_first().get_layer_idx() != own[i].get_second().get_layer_idx())
+      translated_vias.insert(edit.new_indices[i]);
+  }
+  for (size_t i = 0; i < edit.wire_metal.size(); ++i) {
+    if (!translated_vias.contains(i))
+      surviving.insert(surviving.end(), edit.wire_metal[i].begin(), edit.wire_metal[i].end());
+  }
+  std::set<int> affected, supported;
+  for (size_t i = 0; i < edit.patches.size(); ++i) {
+    const auto& patch = edit.patches[i];
+    const auto touches = [&](const LayerRect& r) { return r.get_layer_idx() == patch.get_layer_idx() && RTUTIL.isClosedOverlap(r, patch.get_real_rect()); };
+    if (std::ranges::any_of(removed, touches))
+      affected.insert(groups.getRoot(i));
+    if (std::ranges::any_of(surviving, touches))
+      supported.insert(groups.getRoot(i));
+  }
+  for (size_t i = 0; i < edit.patches.size(); ++i) {
+    if (!affected.contains(groups.getRoot(i)) || supported.contains(groups.getRoot(i)))
+      continue;
+    edit.affected.insert(i);
+    auto& patch = edit.patches[i];
+    edit.regions.push_back(patch.getRealLayerRect());
+    patch.set_real_rect(RTUTIL.getOffsetRect(patch.get_real_rect(), offset));
+    edit.regions.push_back(patch.getRealLayerRect());
+    if (!fitsSlide(box, patch.get_real_rect()))
+      edit.translate = false;
+    else
+      patch.set_grid_rect(RTUTIL.getClosedGCellGridRect(patch.get_real_rect(), RTDM.getDatabase().get_gcell_axis()));
+  }
+}
+
+// Compare partitions by entity identity, including moved vias. Stable endpoint
+// probes also catch a collapsed wire that no longer lands on metal.
+bool preservesSlideConnectivity(DRBox& box, int net, const SlideAPs& points, const SlidePlan& plan, PlanarCoord p, const SlideGeometry& geom,
+                                const SlideEdit& edit, bool regenerated)
+{
+  const auto& original = edit.wires;
+  const auto& patches = edit.patches;
+  auto& result = box.get_curr_result();
+  DRConnectivity before, after;
+  std::vector<std::pair<int, int>> pairs;
+  SlideAPs probes = points;
+  for (size_t i = 0; i < original.size(); ++i) {
+    const auto& w = original[i];
+    const int index = edit.new_indices[i];
+    before.addEntity(geom.original_metal[i]);
+    if (index >= 0)
+      pairs.emplace_back(i, index);
+    if (plan.edits.contains(i)) {
+      for (const auto& end : {w.get_first(), w.get_second()})
+        if (end.get_planar_coord() != p)
+          probes.insert(end);
+    }
+  }
+  for (const auto& metal : edit.wire_metal)
+    after.addEntity(metal);
+  for (const auto& entity : geom.stationary_metal)
+    pairs.emplace_back(before.addEntity(entity), after.addEntity(entity));
+  const int metal_count = after.get_shape_list_list().size();
+  int next = metal_count;
+  for (size_t i = 0; i < patches.size(); ++i) {
+    const auto& patch = patches[i];
+    const int old = before.addEntity({LayerRect(patch.get_real_rect(), patch.get_layer_idx())});
+    if (!regenerated || !edit.affected.contains(i))
+      pairs.emplace_back(old, next++);
+  }
+  auto& current = result.get_net_own_patch_map();
+  if (current.contains(net))
+    for (auto& r : current.at(net))
+      after.addEntity({r.getRealLayerRect()});
+  before.build();
+  after.build();
+  std::set<int> roots;
+  for (int i = 0; i < metal_count; ++i)
+    roots.insert(after.getRoot(i));
+  for (size_t i = metal_count; i < after.get_shape_list_list().size(); ++i) {
+    if (!roots.contains(after.getRoot(i)))
+      return false;
+  }
+  std::map<int, int> forward, reverse;
+  const auto match = [&](int a, int b) { return forward.emplace(a, b).first->second == b && reverse.emplace(b, a).first->second == a; };
+  for (auto [a, b] : pairs)
+    if (!match(before.getRoot(a), after.getRoot(b)))
+      return false;
+  for (const auto& probe : probes) {
+    auto old = before.getRootSet(probe);
+    auto now = after.getRootSet(probe);
+    if (!old.empty() && (now.empty() || !match(*old.begin(), *now.begin())))
+      return false;
+  }
+  return true;
+}
+
+bool touchesSlide(const std::vector<NetShape>& shapes, const Violation& marker)
+{
+  const auto& region = marker.get_violation_shape();
+  return std::ranges::any_of(shapes, [&](const NetShape& shape) {
+    const int delta = shape.get_layer_idx() - region.get_layer_idx();
+    return shape.get_is_routing() == marker.get_is_routing()
+           && (delta == 0 || (std::abs(delta) == 1 && marker.get_violation_type() == ViolationType::kDifferentLayerCutSpacing))
+           && RTUTIL.isClosedOverlap(shape, region.get_real_rect());
+  });
+}
+}  // namespace
+
+std::map<DRRefinementImpl::ViaSite, DRRefinementImpl::ViaTouches> DRRefinementImpl::collectSlideSites(const DRBox& box, const std::vector<Violation>& physical)
+{
+  std::map<ViaSite, ViaTouches> sites;
+  std::map<int, std::vector<const Violation*>> by_net;
+  for (const auto& marker : physical) {
+    for (int net : marker.get_violation_net_set())
+      if (net >= 0)
+        by_net[net].push_back(&marker);
+  }
+  const auto& own = box.get_curr_result().get_net_own_result_map();
+  auto& masters = RTDM.getDatabase().get_layer_via_master_list();
+  std::vector<NetShape> shapes;
+  for (const auto& [net, markers] : by_net) {
+    if (!own.contains(net))
+      continue;
+    for (const auto& wire : own.at(net)) {
+      const auto site = unitViaSite(net, wire);
+      if (!site || site->below_layer_idx < 0 || size_t(site->below_layer_idx) >= masters.size() || masters[site->below_layer_idx].empty())
+        continue;
+      RTDM.getNetDetailedShapeList(net, wire, shapes);
+      for (const auto* marker : markers) {
+        if (touchesSlide(shapes, *marker))
+          sites[*site].add(*marker);
+      }
+    }
+  }
+  return sites;
+}
+
+// Swapping the vectors keeps the original storage alive for borrowed shape
+// pointers. Only this net is reindexed. The graph and components are commit-only.
+struct DRRefinementImpl::SlideTrial
+{
+  DetailedRouter& router;
+  DRBox& box;
+  int net;
+  SlideEdit& edit;
+  bool had_patch;
+  bool warm;
+  bool committed = false;
+  bool checked_full = false;
+  ids::RVClusterCache clusters;
+  std::vector<ids::Shape> buffer;
+
+  SlideTrial(DetailedRouter& router, DRBox& box, int net, SlideEdit& edit)
+      : router(router),
+        box(box),
+        net(net),
+        edit(edit),
+        had_patch(box.get_curr_result().get_net_own_patch_map().contains(net)),
+        warm(box.get_routed_shape_index().isBuilt())
+  {
+    auto& result = box.get_curr_result();
+    result.get_net_own_result_map().at(net).swap(edit.wires);
+    if (had_patch)
+      result.get_net_own_patch_map().at(net).swap(edit.patches);
+  }
+  SlideTrial(const SlideTrial&) = delete;
+  SlideTrial& operator=(const SlideTrial&) = delete;
+
+  bool regenerate(const std::vector<LayerRect>& regions)
+  {
+    auto& current = box.get_curr_result().get_net_own_patch_map().at(net);
+    current.clear();
+    for (size_t i = 0; i < edit.patches.size(); ++i) {
+      if (!edit.affected.contains(i))
+        current.push_back(edit.patches[i]);
+    }
+    const auto kept = current.size();
+    router.updateNetShapeIndex(box, net);
+    DRTask task;
+    task.set_net_idx(net);
+    router.initSinglePatchTask(box, &task, regions);
+    router.patchDRTask(box, /*update_graph=*/false);
+    return std::all_of(current.begin() + kept, current.end(), [&](const EXTLayerRect& patch) {
+      return fitsSlide(box, patch.get_real_rect()) && std::ranges::any_of(regions, [&](const LayerRect& region) {
+               return region.get_layer_idx() == patch.get_layer_idx() && RTUTIL.isInside(region, patch.get_real_rect());
+             });
+    });
+  }
+
+  void saveVerificationCache()
+  {
+    if (checked_full)
+      return;
+    checked_full = true;
+    clusters = std::move(box.get_drc_cluster_cache());
+    buffer.swap(box.get_drc_cache().result_ids_buffer);
+  }
+
+  void commit(bool update_graph)
+  {
+    if (edit.component)
+      edit.component->swap(edit.replacement);
+    if (update_graph) {
+      auto& result = box.get_curr_result();
+      std::vector<EXTLayerRect> empty;
+      router.updateGraph(box, ChangeType::kDel, net, edit.wires, edit.patches);
+      router.updateGraph(box, ChangeType::kAdd, net, result.get_net_own_result_map().at(net), had_patch ? result.get_net_own_patch_map().at(net) : empty);
+    }
+    committed = true;
+  }
+
+  ~SlideTrial()
+  {
+    if (committed)
+      return;
+    auto& result = box.get_curr_result();
+    result.get_net_own_result_map().at(net).swap(edit.wires);
+    if (had_patch)
+      result.get_net_own_patch_map().at(net).swap(edit.patches);
+    else
+      result.get_net_own_patch_map().erase(net);
+    if (!warm)
+      box.get_routed_shape_index().clear();
+    router.updateNetShapeIndex(box, net);
+    router.refreshDRCCacheOwn(box);
+    if (checked_full) {
+      box.get_drc_cluster_cache() = std::move(clusters);
+      box.get_drc_cache().result_ids_buffer.swap(buffer);
+    }
+  }
+};
+
+bool DRRefinementImpl::slideVia(DRModel& model, DRBox& box, const ViaSite& site, const std::vector<Violation>& physical, bool update_graph,
+                                const std::function<bool()>& accept)
+{
+  const int net = site.net_idx, v = site.below_layer_idx;
+  const auto p = site.coord();
+  auto& config = RTDM.getConfig();
+  if (v < config.bottom_routing_layer_idx || v >= config.top_routing_layer_idx)
+    return false;
+  auto& db = RTDM.getDatabase();
+  auto& own = box.get_curr_result().get_net_own_result_map().at(net);
+  std::map<int, const SlideWire*> steps;
+  for (const auto& wire : own) {
+    const auto& a = wire.get_first();
+    const auto& b = wire.get_second();
+    if (a.get_layer_idx() == b.get_layer_idx() || (a.get_planar_coord() != p && b.get_planar_coord() != p))
+      continue;
+    const auto via = unitViaSite(net, wire);
+    if (!via || !steps.emplace(via->below_layer_idx, &wire).second)
+      return false;
+  }
+  if (!steps.contains(v))
+    return false;
+  int bot = v, top = v + 1;
+  while (steps.contains(bot - 1))
+    --bot;
+  while (steps.contains(top))
+    ++top;
+  std::set<int> implicated;
+  int pitch = db.get_detection_distance();
+  std::vector<uint8_t> needed_cuts(db.get_cut_layer_list().size(), 0);
+  std::vector<NetShape> step_shapes;
+  for (int z = bot; z < top; ++z) {
+    if (size_t(z) >= db.get_layer_via_master_list().size() || db.get_layer_via_master_list()[z].empty())
+      return false;
+    pitch = std::max({pitch, RTDM.getLayerPitch(z), RTDM.getLayerPitch(z + 1)});
+    RTDM.getNetDetailedShapeList(net, *steps.at(z), step_shapes);
+    for (const auto& shape : step_shapes) {
+      if (!shape.get_is_routing()) {
+        for (int delta : {-1, 0, 1}) {
+          const int c = shape.get_layer_idx() + delta;
+          if (c >= 0 && size_t(c) < needed_cuts.size())
+            needed_cuts[c] = 1;
+        }
+      }
+    }
+    for (const auto& marker : physical) {
+      if (marker.get_violation_net_set().contains(net) && touchesSlide(step_shapes, marker))
+        implicated.insert(z);
+    }
+  }
+  if (!implicated.contains(v))
+    return false;
+  const auto points = protectedSlidePoints(model, box, net);
+  if (points.contains({p, v}) || points.contains({p, v + 1}))
+    return false;
+  if (!box.get_drc_cache().initialized)
+    _router.initDRCCache(box);
+  _router.refreshDRCCacheOwn(box);
+  std::vector<SlidePlan> plans;
+  top = std::min(top, config.top_routing_layer_idx);
+  if (update_graph && box.get_box_graph().nz() > 0)
+    top = std::min(top, int(box.get_box_graph().nz()) - 1);
+  for (int a = std::max(bot, config.bottom_routing_layer_idx); a <= v; ++a) {
+    for (int b = v + 1; b <= top; ++b) {
+      for (bool horizontal : {true, false}) {
+        const int origin = horizontal ? site.x : site.y;
+        const int64_t reach = 2LL * pitch;
+        SlidePlan plan{a, b, {horizontal, origin, origin - reach, origin + reach, {}}, {}, {}};
+        plan.incomplete = *implicated.begin() < a || *implicated.rbegin() >= b;
+        if (planAttachments(plan, box, net, p, points))
+          plans.push_back(std::move(plan));
+      }
+    }
+  }
+  if (plans.empty())
+    return false;
+  std::ranges::sort(plans, {}, &SlidePlan::rank);
+  int min_routing = plans.front().bottom, max_routing = plans.front().top;
+  for (const auto& plan : plans) {
+    min_routing = std::min(min_routing, plan.bottom);
+    max_routing = std::max(max_routing, plan.top);
+  }
+  const auto obstacles = buildSlideObstacles(box, net, min_routing, max_routing, needed_cuts);
+  SlideGeometry geom;
+  // Charge both sides of a local comparison, including regeneration retries.
+  size_t budget = kSlideBudget;
+  for (auto& plan : plans) {
+    if (budget < 2)
+      break;
+    for (int x : slideCoordinates(box, net, plan, obstacles)) {
+      const auto dest = plan.destination(p, x);
+      if (std::ranges::any_of(points, [&](const LayerCoord& ap) {
+            return ap.get_layer_idx() >= plan.bottom && ap.get_layer_idx() <= plan.top && ap.get_planar_coord() == dest;
+          }))
+        continue;
+      geom.ensure(box, net);
+      SlideEdit edit;
+      if (!prepareSlide(box, net, plan, p, x, geom, edit))
+        continue;
+      classifySlidePatches(box, net, plan, {dest.get_x() - site.x, dest.get_y() - site.y}, geom, edit);
+      const int32_t local_margin = std::max(2 * pitch, RTDM.getDatabase().get_detection_distance());
+      for (auto& r : edit.regions)
+        r.set_rect(RTUTIL.getEnlargedRect(r, local_margin));
+      auto regions = mergeOverlappingLayerRects(std::move(edit.regions));
+      if (budget < 2)
+        return false;
+      --budget;
+      const auto before = deduplicatePhysicalViolations(getLocalViaViolations(box, {net}, regions));
+      if (before.empty())
+        continue;
+
+      SlideTrial trial(_router, box, net, edit);
+      _router.updateNetShapeIndex(box, net);
+      for (bool regenerate : {false, true}) {
+        if (!budget || (!regenerate && !edit.translate))
+          continue;
+        if (regenerate && (edit.affected.empty() || !trial.regenerate(regions)))
+          continue;
+        if (!preservesSlideConnectivity(box, net, points, plan, p, geom, edit, regenerate))
+          continue;
+        --budget;
+        const auto after = deduplicatePhysicalViolations(getLocalViaViolations(box, {net}, regions));
+        if (!strictlyImprovesWithoutNewMarkers(before, after))
+          continue;
+        trial.saveVerificationCache();
+        if (!accept())
+          continue;
+        trial.commit(update_graph);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 DRRefinementImpl::DRViaOptStats DRRefinementImpl::optimizeBoxViaMasters(DRModel& model, DRBox& box, std::vector<Violation>& cur_violations, bool update_graph,
                                                                         size_t max_passes, size_t max_single_vias, size_t max_pairs)
 {
@@ -3543,14 +4446,13 @@ DRRefinementImpl::DRViaOptStats DRRefinementImpl::optimizeBoxViaMasters(DRModel&
   if (cur_violations.empty() || max_passes == 0) {
     return stats;
   }
-  const int32_t pitch = RTDM.getOnlyPitch();
-  const int32_t check_margin = 2 * std::max(pitch, RTDM.getDatabase().get_detection_distance());
   const auto layer_boxes = getViaLayerBoxes();
   auto cur_physical = deduplicatePhysicalViolations(cur_violations);
-  const auto acceptImprovement = [&] {
+  const auto acceptImprovement = [&](bool strict = false) {
     auto next = _router.getIncrementalBoxRouteViolationList(box);
     auto next_physical = deduplicatePhysicalViolations(next);
-    if (std::pair{next_physical.size(), next.size()} >= std::pair{cur_physical.size(), cur_violations.size()}) {
+    if (strict ? !strictlyImprovesWithoutNewMarkers(cur_physical, next_physical)
+               : std::pair{next_physical.size(), next.size()} >= std::pair{cur_physical.size(), cur_violations.size()}) {
       return false;
     }
     cur_violations = std::move(next);
@@ -3558,20 +4460,23 @@ DRRefinementImpl::DRViaOptStats DRRefinementImpl::optimizeBoxViaMasters(DRModel&
     return true;
   };
 
+  std::set<ViaSite> attempted_slides;
   for (size_t pass = 0; pass < max_passes && !cur_violations.empty(); ++pass) {
     const size_t previous_wins = stats.wins();
-    const auto candidates = collectViaCandidates(model, box, cur_violations, layer_boxes, pitch, max_pairs > 0);
+    const int32_t check_margin = 2 * std::max(maxViolationPitch(cur_violations), RTDM.getDatabase().get_detection_distance());
+    const auto candidates = collectViaCandidates(model, box, cur_physical, layer_boxes, max_pairs > 0);
     for (const auto& site : rankViaSites(candidates.sites, max_single_vias)) {
       const auto& boxes = layer_boxes[site.below_layer_idx];
       ViaTouches touches;
       std::vector<Violation> nearby_min_area;
       std::set<int32_t> subset{site.net_idx};
       for (const auto& violation : cur_physical) {
-        const bool near_min_area = isNearMinimumArea(site, violation, pitch);
+        const bool is_min_area = violation.get_is_routing() && violation.get_violation_type() == ViolationType::kMinimumArea;
+        const bool near_min_area = is_min_area && isNearMinimumArea(site, violation, RTDM.getViolationPitch(violation));
         const bool touches_via = touchesVia(site, violation, boxes);
         if (near_min_area || touches_via) {
           touches.add(violation);
-          if (violation.get_is_routing() && violation.get_violation_type() == ViolationType::kMinimumArea) {
+          if (is_min_area) {
             nearby_min_area.push_back(violation);
             for (int32_t net : violation.get_violation_net_set()) {
               if (net >= 0) {
@@ -3584,7 +4489,7 @@ DRRefinementImpl::DRViaOptStats DRRefinementImpl::optimizeBoxViaMasters(DRModel&
       if (touches.count == 0) {
         continue;
       }
-      const auto edit = saveViaMasterEdit(box, site, update_graph);
+      const auto edit = saveViaMasterEdit(box, site);
       const auto alternatives = getViaAlternatives(model, edit, touches.routing_layer);
       if (alternatives.empty()) {
         continue;
@@ -3629,11 +4534,7 @@ DRRefinementImpl::DRViaOptStats DRRefinementImpl::optimizeBoxViaMasters(DRModel&
         }
       }
       if (best) {
-        if (update_graph) {
-          commitViaMasterToGraph(box, edit, *best);
-        } else {
-          _router.updateNetShapeIndex(box, site.net_idx);
-        }
+        commitViaMasterToGraph(box, edit, *best, update_graph);
         ++stats.single_wins;
       } else {
         applyViaMasterOwnOnly(box, edit, std::nullopt);
@@ -3667,8 +4568,8 @@ DRRefinementImpl::DRViaOptStats DRRefinementImpl::optimizeBoxViaMasters(DRModel&
       if (shared.count == 0) {
         continue;
       }
-      const auto edit_a = saveViaMasterEdit(box, a, update_graph);
-      const auto edit_b = saveViaMasterEdit(box, b, update_graph);
+      const auto edit_a = saveViaMasterEdit(box, a);
+      const auto edit_b = saveViaMasterEdit(box, b);
       const auto alternatives_a = getViaAlternatives(model, edit_a, shared.routing_layer);
       const auto alternatives_b = getViaAlternatives(model, edit_b, shared.routing_layer);
       if (alternatives_a.empty() || alternatives_b.empty()) {
@@ -3708,19 +4609,25 @@ DRRefinementImpl::DRViaOptStats DRRefinementImpl::optimizeBoxViaMasters(DRModel&
           applyViaMasterOwnOnly(box, edit_b, best->second);
         }
         if (acceptImprovement()) {
-          if (update_graph) {
-            commitViaMasterToGraph(box, edit_a, best->first);
-            commitViaMasterToGraph(box, edit_b, best->second);
-          } else {
-            _router.updateNetShapeIndex(box, a.net_idx);
-            _router.updateNetShapeIndex(box, b.net_idx);
-          }
+          commitViaMasterToGraph(box, edit_a, best->first, update_graph);
+          commitViaMasterToGraph(box, edit_b, best->second, update_graph);
           ++stats.pair_wins;
           continue;
         }
       }
       applyViaMasterOwnOnly(box, edit_a, std::nullopt);
       applyViaMasterOwnOnly(box, edit_b, std::nullopt);
+    }
+    if (!cur_physical.empty()) {
+      const auto slides = collectSlideSites(box, cur_physical);
+      for (const auto& site : rankViaSites(slides, max_single_vias)) {
+        if (cur_physical.empty()) {
+          break;
+        }
+        if (attempted_slides.insert(site).second && slideVia(model, box, site, cur_physical, update_graph, [&] { return acceptImprovement(true); })) {
+          ++stats.slide_wins;
+        }
+      }
     }
     if (stats.wins() == previous_wins) {
       break;
@@ -3738,6 +4645,7 @@ DRIterParam scaleRepairParam(const DRIterParam& base, double fixed_mult, double 
                      routed_mult * base.get_routed_rect_unit(), violation_mult * base.get_violation_unit(), base.get_max_routed_times(),
                      base.get_max_candidate_patch_num(), base.get_all_violation_update(), base.get_reroute_clean_box());
   scaled.set_final_clean(base.is_final_clean());
+  scaled.set_filter_minimal_clean_nets(base.get_filter_minimal_clean_nets());
   scaled.set_self_wire_unit(routed_mult * base.get_effective_self_wire_unit());
   scaled.set_allow_pin_short_jog(base.get_allow_pin_short_jog());
   return scaled.with_window(base.get_size(), base.get_offset_x(), base.get_offset_y());
@@ -3907,7 +4815,7 @@ DRBoxResult DRRefinementImpl::routeRepairWindowPrepared(DRModel& model, DRBox& p
     const size_t start_count = box.get_curr_result().get_route_violation_list().size();
     progress.rank_by_physical_drc = true;
     _router.updateBestResult(box);
-    _router.buildDRBoxGraph(box);
+    _router.buildDRBoxGraph(model, box);
     _router.exemptPinShape(model, box);
     bool no_path = false;
     try {
@@ -3971,7 +4879,7 @@ DRBoxResult DRRefinementImpl::routeRepairWindowPrepared(DRModel& model, DRBox& p
     DRBox box;
     build(box, -1, best_result, active_box_counter);
     _router.buildFixedRect(box);
-    _router.buildDRBoxGraph(box);
+    _router.buildDRBoxGraph(model, box);
     DRIterParam* const base_param_ptr = box.get_dr_iter_param();
     const DRIterParam& base_param = *base_param_ptr;
     auto peel_param = scaleRepairParam(base_param, /*fixed_mult=*/3.0, /*routed_mult=*/4.0, /*violation_mult=*/3.0);
@@ -4255,12 +5163,14 @@ DRBoxResult DRRefinementImpl::routeRepairWindowPrepared(DRModel& model, DRBox& p
           std::vector<int32_t> order = knot;
           // Reserve enough calls to reroute the full knot before resetting any net.
           for (int mini = 0; mini < max_mini_iters && peel_budget.canAfford(order.size()); ++mini) {
+            DRPendingAccessGuard pending_access(_router, box, order);
             for (int32_t net_idx : order) {
               _router.resetDRNetResult(box, net_idx, tasks_by_net.at(net_idx));
             }
             for (int32_t net_idx : order) {
               peel_budget.recordRoutes(1);
               _router.routeDRNet(box, net_idx);
+              pending_access.retire(net_idx);
             }
             const auto local_violations = getSubsetViolationsFast(box, knot_set);
             if (acceptImprovement(local_violations, old_touched)) {
@@ -4296,13 +5206,14 @@ DRBoxResult DRRefinementImpl::routeRepairWindowPrepared(DRModel& model, DRBox& p
           }
           auto exclude = unroutable_own_nets;
           exclude.insert(base_nets.begin(), base_nets.end());
-          const auto tight_neighbors = collectSpatialKnotNeighbors(box, conflict_group.representative, exclude, all_conflicts, 2, 4);
+          const auto pitch = RTDM.getViolationPitch(conflict_group.representative);
+          const auto tight_neighbors = collectSpatialKnotNeighbors(box, conflict_group.representative, exclude, all_conflicts, 2 * pitch, 4);
           auto tight_knot = base_nets;
           tight_knot.insert(tight_knot.end(), tight_neighbors.begin(), tight_neighbors.end());
           bool knot_attempted = tight_knot.size() >= 2;
           bool knot_won = knot_attempted && tryKnotLNS(tight_knot, /*max_mini_iters=*/2);
           if (!knot_won && !has_next_range && !peel_budget.exhausted()) {
-            const auto wide_neighbors = collectSpatialKnotNeighbors(box, conflict_group.representative, exclude, all_conflicts, 4, 8);
+            const auto wide_neighbors = collectSpatialKnotNeighbors(box, conflict_group.representative, exclude, all_conflicts, 4 * pitch, 8);
             if (wide_neighbors.size() > tight_neighbors.size()) {
               auto wide_knot = base_nets;
               wide_knot.insert(wide_knot.end(), wide_neighbors.begin(), wide_neighbors.end());
@@ -4445,7 +5356,7 @@ DRBoxResult DRRefinementImpl::routeRepairWindowPrepared(DRModel& model, DRBox& p
   return optimizeBestResultViaMasters(std::move(best_result));
 }
 
-void DetailedRouter::prepareJointRepair(DRBox& box, const std::vector<int32_t>& order, std::vector<int32_t>& routing)
+void DetailedRouter::scheduleJointRepair(DRBox& box, const std::vector<int32_t>& order, std::vector<int32_t>& routing)
 {
   const auto conflicts = collectViolationNets(box.get_curr_result().get_route_violation_list());
   routing.clear();
@@ -4459,16 +5370,6 @@ void DetailedRouter::prepareJointRepair(DRBox& box, const std::vector<int32_t>& 
     if (extra_nets.contains(net) && !conflicts.contains(net)) {
       routing.push_back(net);
     }
-  }
-  // Remove every participating component before routing and score the batch after all nets reconnect.
-  for (int net : routing) {
-    std::vector<DRTask*> tasks;
-    for (int task : box.get_task_order_list()) {
-      if (box.get_dr_task_list()[task].get_net_idx() == net) {
-        tasks.push_back(&box.get_dr_task_list()[task]);
-      }
-    }
-    resetDRNetResult(box, net, tasks);
   }
 }
 
@@ -4767,7 +5668,7 @@ bool DRRefinementImpl::evacuateHotspotClusters(DRModel& dr_model, DRIterParam& b
   if (!scoped) {
     _router.splitNetResultByGCell(dr_model);
   }
-  const int32_t pitch = RTDM.getOnlyPitch();
+  const int32_t pitch = RTDM.getReferencePitch();
   const PlanarRect grid_bounds(0, 0, gcell_x - 1, gcell_y - 1);
   const auto rectString
       = [](const PlanarRect& rect) { return RTUTIL.getString(rect.get_ll_x(), ",", rect.get_ll_y(), "-", rect.get_ur_x(), ",", rect.get_ur_y()); };
@@ -4850,7 +5751,7 @@ bool DRRefinementImpl::evacuateHotspotClusters(DRModel& dr_model, DRIterParam& b
     _router.initDRTaskList(dr_model, box);
     _router.buildFixedRect(box);
     box.get_curr_result().get_route_violation_list() = _router.getIncrementalBoxRouteViolationList(box);
-    _router.buildDRBoxGraph(box);
+    _router.buildDRBoxGraph(dr_model, box);
     _router.exemptPinShape(dr_model, box);
 
     const DRBoxResult original = box.get_curr_result();
@@ -5234,6 +6135,8 @@ void DRRefinementImpl::runDynamicRepair(DRModel& model, int iter, DRIterParam& p
   DRIterParam saved_param = model.get_dr_iter_param();
   int saved_iter = model.get_iter();
   RTLOG.info(Loc::current(), "DynamicRepair begin iter=", iter, " regions=", selected.size(), " drc=", before);
+  if (iter >= 2)
+    model.unlockViolationPins();
   _router.setDRIterParam(model, iter, param);
   std::vector<DRBox> boxes(selected.size());
   if (!scoped) {
@@ -5459,7 +6362,7 @@ struct FinalCleanupParameters
 
 FinalCleanupParameters makeFinalCleanupParameters()
 {
-  const int32_t unit = RTDM.getOnlyPitch();
+  const int32_t unit = RTDM.getReferencePitch();
   const double prefer = DRWireViaCost::prefer_wire_unit;
   const double non_prefer = DRWireViaCost::non_prefer_wire_unit;
   const double off_track = prefer;
@@ -5476,7 +6379,9 @@ FinalCleanupParameters makeFinalCleanupParameters()
   return result;
 }
 
-bool isNetDisconnected(DRNet& net, const DRModelResult& result, bool clean_multi_ap_active)
+}  // namespace
+
+bool DRModel::isNetDisconnected(DRNet& net, const DRModelResult& result) const
 {
   if (net.get_dr_pin_list().size() < 2) {
     return false;
@@ -5486,13 +6391,9 @@ bool isNetDisconnected(DRNet& net, const DRModelResult& result, bool clean_multi
   for (DRPin& pin : net.get_dr_pin_list()) {
     const int32_t pin_idx = pin.get_pin_idx();
     pin_ids.insert(pin_idx);
-    pins[pin.get_access_point().getRealLayerCoord()].insert(pin_idx);
-    const auto& all = pin.get_candidate_access_point_list();
-    const size_t count = clean_multi_ap_active ? all.size() : std::min(all.size(), pin.get_early_candidate_access_point_count());
-    if (count >= 2) {
-      for (size_t i = 0; i < count; ++i) {
-        pins[all[i].getRealLayerCoord()].insert(pin_idx);
-      }
+    std::vector<AccessPoint> storage;
+    for (const auto& ap : getResultPinCandidates(*this, result, net.get_net_idx(), pin, storage)) {
+      pins[ap.getRealLayerCoord()].insert(pin_idx);
     }
   }
   if (std::ranges::any_of(pins, [&](const auto& entry) { return entry.second.size() == pin_ids.size(); })) {
@@ -5517,6 +6418,7 @@ bool isNetDisconnected(DRNet& net, const DRModelResult& result, bool clean_multi
   return !RTUTIL.hasConnectedPins(root->first, segments, pins);
 }
 
+namespace {
 std::set<int32_t> getDisconnectedNets(DRModel& model, const std::vector<int32_t>* candidate_nets)
 {
   const auto started = std::chrono::steady_clock::now();
@@ -5529,7 +6431,7 @@ std::set<int32_t> getDisconnectedNets(DRModel& model, const std::vector<int32_t>
 #pragma omp parallel for schedule(dynamic, 64)
   for (size_t i = 0; i < count; ++i) {
     DRNet& net = netAt(i);
-    failed[i] = region.isActiveNet(net.get_net_idx()) && isNetDisconnected(net, result, model.get_clean_multi_ap_active());
+    failed[i] = region.isActiveNet(net.get_net_idx()) && model.isNetDisconnected(net, result);
   }
   std::set<int32_t> disconnected;
   for (size_t i = 0; i < count; ++i) {
@@ -5546,7 +6448,7 @@ std::set<int32_t> getDisconnectedNets(DRModel& model, const std::vector<int32_t>
 
 bool DetailedRouter::routeDRModel(DRModel& dr_model, const DRCheckpointOptions& checkpoints)
 {
-  int32_t cost_unit = RTDM.getOnlyPitch();
+  int32_t cost_unit = RTDM.getReferencePitch();
   const double prefer_wire_unit = DRWireViaCost::prefer_wire_unit;
   const double non_prefer_wire_unit = DRWireViaCost::non_prefer_wire_unit;
   double off_track_wire_unit = 1 * prefer_wire_unit;
@@ -5745,8 +6647,8 @@ bool DRRefinementImpl::runScopedClean(DRModel& model, DRIterParam clean, const s
     snapshot.restore();
   }
   RTLOG.info(Loc::current(), label, " complete: boxes=", box_count, ", scoped_nets=", scoped_nets.size(), ", disconnected=", disconnected.size(),
-             ", drc=", before_drc, "->", after_drc, ", wire_dbu=", before.wire_dbu, "->", after.wire_dbu, ", vias=", before.via_steps, "->",
-             after.via_steps, accept ? " (accepted)" : " (rolled back)", monitor.getStatsInfo());
+             ", drc=", before_drc, "->", after_drc, ", wire_dbu=", before.wire_dbu, "->", after.wire_dbu, ", vias=", before.via_steps, "->", after.via_steps,
+             accept ? " (accepted)" : " (rolled back)", monitor.getStatsInfo());
   return accept;
 }
 
@@ -5779,6 +6681,7 @@ void DRRefinementImpl::repairFinalCleanViolations(DRModel& model, const std::vec
   auto after_score = before_score;
   try {
     _router.setDRIterParam(model, saved_iter + 1, param);
+    model.unlockViolationPins();
     std::vector<DRBox> prepared(plan.boxes.size());
     for (size_t i = 0; i < prepared.size(); ++i) {
       _router.initRepairDRBox(model, prepared[i], plan.boxes[i], model.get_iter(), static_cast<int32_t>(i));
@@ -6176,7 +7079,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
                                       /*violation_mult=*/3.0, /*via_mult=*/0.50);
   micro_param.set_allow_pin_short_jog(true);
   _router.setDRIterParam(dr_model, dr_model.get_iter() + 1, micro_param);
-  const int32_t pitch = RTDM.getOnlyPitch();
+  const int32_t cost_unit = RTDM.getReferencePitch();
   const int32_t bottom_layer = RTDM.getConfig().bottom_routing_layer_idx;
   const int32_t top_layer = RTDM.getConfig().top_routing_layer_idx;
   const size_t routing_layer_count = database.get_routing_layer_list().size();
@@ -6215,7 +7118,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
     size_t input_drc = 0;
     size_t input_physical_drc = 0;
     std::set<int32_t> blockers;
-    int32_t joint_margin_pitches = 2;
+    int32_t joint_margin = 0;
     {
       DRBox base;
       const BoxCleanup cleanup{_router, base};
@@ -6233,7 +7136,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
       input_physical_drc = countPhysicalViolations(input_violations);
       if (input_physical_drc <= kTinyKnotLimit) {
         const auto conflicts = collectViolationNets(input_violations);
-        blockers = collectAdjacentBlockerNets(base, conflicts, std::clamp<size_t>(conflicts.size() + 2, 4, 8), &joint_margin_pitches);
+        blockers = collectAdjacentBlockerNets(base, conflicts, std::clamp<size_t>(conflicts.size() + 2, 4, 8), &joint_margin);
       }
       best_result = std::move(base.get_curr_result());
     }
@@ -6243,7 +7146,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
       uint64_t mask = 0;
       PlanarRect core_rect;
     };
-    const auto refreshLift = [&](DRBox& box, const std::vector<Violation>& physical_violations, int32_t margin_pitches) -> LiftState {
+    const auto refreshLift = [&](DRBox& box, const std::vector<Violation>& physical_violations, int32_t margin) -> LiftState {
       std::vector<size_t> layer_counts(routing_layer_count, 0);
       PlanarRect violation_bounds = physical_violations.front().get_violation_shape().get_real_rect();
       const auto countViolation = [&](int64_t layer) {
@@ -6265,8 +7168,9 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
         box.clear_evacuation_core();
         return {};
       }
-      const PlanarRect core_rect = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(violation_bounds, margin_pitches * pitch), box.get_box_rect().get_real_rect());
-      box.set_evacuation_core(core_rect, 4.0 * micro_param.get_prefer_wire_unit() * pitch, mask);
+      margin = std::max(margin, 2 * maxViolationPitch(physical_violations));
+      const PlanarRect core_rect = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(violation_bounds, margin), box.get_box_rect().get_real_rect());
+      box.set_evacuation_core(core_rect, 4.0 * micro_param.get_prefer_wire_unit() * cost_unit, mask);
       return {mask, core_rect};
     };
 
@@ -6303,9 +7207,9 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
       box.set_repair_strict_obstacles(true);
       box.set_repair_joint_initial(true);
       box.set_repair_extra_joint_nets(std::move(blockers));
-      lift_mask = refreshLift(box, deduplicatePhysicalViolations(best_result.get_route_violation_list()), joint_margin_pitches).mask;
+      lift_mask = refreshLift(box, deduplicatePhysicalViolations(best_result.get_route_violation_list()), joint_margin).mask;
       _router.updateBestResult(box);
-      _router.buildDRBoxGraph(box);
+      _router.buildDRBoxGraph(dr_model, box);
       _router.exemptPinShape(dr_model, box);
       DRProgressGuard progress;
       progress.rank_by_physical_drc = true;
@@ -6338,7 +7242,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
       const BoxCleanup cleanup{_router, box};
       build(box, best_result);
       _router.buildFixedRect(box);
-      _router.buildDRBoxGraph(box);
+      _router.buildDRBoxGraph(dr_model, box);
       _router.exemptPinShape(dr_model, box);
       box.set_repair_strict_obstacles(false);
       box.set_repair_joint_initial(false);
@@ -6448,7 +7352,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
         return true;
       };
 
-      auto lift_state = refreshLift(box, cur_physical, joint_margin_pitches);
+      auto lift_state = refreshLift(box, cur_physical, joint_margin);
       lift_mask = lift_state.mask;
       for (int round = 0; round < 3; ++round) {
         bumpHistory(cur_violations);
@@ -6543,10 +7447,10 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
       if (lift_state.mask != 0 && !cur_violations.empty() && window_routes < budgets.same_layer_lift_limit) {
         box_result.get_route_violation_list() = cur_violations;
         const auto conflicts = collectViolationNets(cur_physical);
-        int32_t lift_margin_pitches = 2;
-        const auto adjacent_blockers = collectAdjacentBlockerNets(box, conflicts, 24, &lift_margin_pitches);
-        if (lift_margin_pitches != joint_margin_pitches) {
-          lift_state = refreshLift(box, cur_physical, lift_margin_pitches);
+        int32_t lift_margin = 0;
+        const auto adjacent_blockers = collectAdjacentBlockerNets(box, conflicts, 24, &lift_margin);
+        if (lift_margin != joint_margin) {
+          lift_state = refreshLift(box, cur_physical, lift_margin);
           lift_mask = lift_state.mask;
         }
         for (int32_t net_idx : adjacent_blockers) {
@@ -6593,11 +7497,12 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
         }
         return mask;
       };
-      const double evacuation_weight = 4.0 * micro_param.get_prefer_wire_unit() * pitch;
+      const double evacuation_weight = 4.0 * micro_param.get_prefer_wire_unit() * cost_unit;
       std::vector<SavedNetState> pushed_saved;
       if (!cur_violations.empty() && window_routes < budgets.same_layer_lift_limit) {
         uint64_t remaining_layer_mask = 0;
         PlanarRect tight_viol_bounds;
+        int32_t tight_margin = 0;
         const uint64_t covered_layers = blocker_lifts > 0 ? lift_state.mask : 0;
         for (const auto& violation : cur_physical) {
           const auto& shape = violation.get_violation_shape();
@@ -6605,6 +7510,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
           if (affected_layers == 0) {
             continue;
           }
+          tight_margin = std::max(tight_margin, RTDM.getViolationPitch(violation));
           if (remaining_layer_mask == 0) {
             tight_viol_bounds = shape.get_real_rect();
           } else {
@@ -6613,7 +7519,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
           remaining_layer_mask |= affected_layers;
         }
         if (remaining_layer_mask != 0) {
-          const PlanarRect tight_core = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(tight_viol_bounds, pitch), box.get_box_rect().get_real_rect());
+          const PlanarRect tight_core = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(tight_viol_bounds, tight_margin), box.get_box_rect().get_real_rect());
           box.set_evacuation_core(tight_core, evacuation_weight, remaining_layer_mask);
           const auto push_pre_score = std::pair{cur_physical.size(), cur_violations.size()};
           std::vector<Violation> push_pre_violations;
@@ -6672,7 +7578,8 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
         uint64_t same_mask = 0;
         uint64_t overhead_mask = 0;
         std::optional<PlanarRect> viol_bounds;
-        std::map<int32_t, std::vector<PlanarRect>> violations_by_overhead_layer;
+        int32_t core_margin = 0;
+        std::map<int32_t, std::vector<std::pair<PlanarRect, int32_t>>> violations_by_overhead_layer;
         for (const auto& violation : cur_physical) {
           const auto& shape = violation.get_violation_shape();
           const auto& rect = shape.get_real_rect();
@@ -6683,6 +7590,8 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
           } else if (!has_overhead) {
             continue;
           }
+          const auto pitch = RTDM.getViolationPitch(violation);
+          core_margin = std::max(core_margin, pitch);
           if (!viol_bounds) {
             viol_bounds = rect;
           } else {
@@ -6690,7 +7599,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
           }
           if (has_overhead) {
             overhead_mask |= uint64_t{1} << overhead_layer;
-            violations_by_overhead_layer[overhead_layer].push_back(rect);
+            violations_by_overhead_layer[overhead_layer].emplace_back(rect, pitch);
           }
         }
         if (overhead_mask == 0 || (joint && same_mask == 0)) {
@@ -6711,7 +7620,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
           if (l1 != l2 || hits == violations_by_overhead_layer.end()) {
             return;
           }
-          for (const auto& rect : hits->second) {
+          for (const auto& [rect, pitch] : hits->second) {
             const auto dist = rectManhattanDistance(geometry, rect);
             if (dist <= pitch) {
               auto& nearest = overhead_dist.try_emplace(net_idx, dist).first->second;
@@ -6729,7 +7638,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
         }
         const size_t blocker_limit = std::min<size_t>(joint ? 4 : 6, ranked.size());
         std::ranges::partial_sort(ranked, ranked.begin() + blocker_limit);
-        const auto core = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(*viol_bounds, pitch), box.get_box_rect().get_real_rect());
+        const auto core = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(*viol_bounds, core_margin), box.get_box_rect().get_real_rect());
         std::vector<int32_t> same_blockers;
         if (joint) {
           box_result.get_route_violation_list() = cur_violations;
@@ -6857,12 +7766,14 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
           auto saved = snapshotNets(knot);
           auto order = knot;
           for (int mini = 0; mini < max_mini_iters && window_routes + order.size() <= max_window_routes; ++mini) {
+            DRPendingAccessGuard pending_access(_router, box, order);
             for (int32_t net_idx : order) {
               _router.resetDRNetResult(box, net_idx, tasks_by_net.at(net_idx));
             }
             for (int32_t net_idx : order) {
               ++window_routes;
               _router.routeDRNet(box, net_idx);
+              pending_access.retire(net_idx);
             }
             auto local_violations = getSubsetViolationsFast(box, knot_set);
             if (acceptImprovement(local_violations, old_touched)) {
@@ -6916,7 +7827,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
           if (cur_physical.size() > 24) {
             continue;
           }
-          const int32_t wide_margin = tight_knot.wideMarginPitches();
+          const int32_t wide_margin = tight_knot.wide_margin;
           const size_t min_wide_size = tight_knot.used_corridor && tight_knot.nets.size() < 2 ? 2 : 5;
           const auto wide_neighbors = collectSpatialKnotNeighbors(box, group.representative, exclude, all_conflicts, wide_margin, /*max_neighbors=*/5);
           auto wide_knot = group.base_nets;
@@ -6968,8 +7879,8 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
     }
     const auto spec = planResidualMicroWindowPasses(pass_start_phys)[pass_in_cycle];
     const auto violation_grid_rects = getViolationGridRects(physical_violations, database.get_gcell_axis());
-    const auto windows = buildResidualMicroWindows(violation_grid_rects, gcell_map.get_x_size(), gcell_map.get_y_size(), spec.expand_size,
-                                                   spec.max_box_size, spec.max_windows, &exhausted_windows);
+    const auto windows = buildResidualMicroWindows(violation_grid_rects, gcell_map.get_x_size(), gcell_map.get_y_size(), spec.expand_size, spec.max_box_size,
+                                                   spec.max_windows, &exhausted_windows);
     if (windows.empty()) {
       continue;
     }
@@ -6989,6 +7900,7 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
         break;
       }
       const auto& wave = waves[wave_idx];
+      dr_model.unlockViolationPins();
       const auto wave_before_score = violationScore(result.get_route_violation_list());
       RepairSnapshot wave_snapshot(dr_model, &entry_snapshot, scoped);
       std::vector<DRBox> prepared(wave.size());
@@ -7054,9 +7966,8 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
 
       // Check for disconnected edits before the global tree rebuild, which requires connected inputs.
       const auto& region = database.get_region_route();
-      const auto disconnected = std::ranges::find_if(edited_nets, [&](int32_t net_idx) {
-        return region.isActiveNet(net_idx) && isNetDisconnected(dr_model.get_dr_net_list()[net_idx], result, dr_model.get_clean_multi_ap_active());
-      });
+      const auto disconnected = std::ranges::find_if(
+          edited_nets, [&](int32_t net_idx) { return region.isActiveNet(net_idx) && dr_model.isNetDisconnected(dr_model.get_dr_net_list()[net_idx], result); });
       if (disconnected != edited_nets.end()) {
         RTLOG.warn(Loc::current(), detail_label, " wave rolled back due to disconnected net ", *disconnected);
         wave_snapshot.restore();
@@ -7130,8 +8041,8 @@ bool DRRefinementImpl::runResidualMicroWindowRepair(DRModel& dr_model, size_t ma
     _router.printSummary(dr_model, label);
     _router.outputNetCSV(dr_model);
     _router.outputViolationCSV(dr_model);
-    RTLOG.info(Loc::current(), label, " accepted: drc=", entry_drc, "->", final_score.second, " phys_drc=", entry_score.first, "->",
-               final_score.first, monitor.getStatsInfo());
+    RTLOG.info(Loc::current(), label, " accepted: drc=", entry_drc, "->", final_score.second, " phys_drc=", entry_score.first, "->", final_score.first,
+               monitor.getStatsInfo());
     if (modified_nets_out) {
       *modified_nets_out = entry_snapshot.nets();
       const auto& before = entry_snapshot.before();
@@ -7156,7 +8067,12 @@ constexpr size_t kFinalResidualMicroWindowMaxCycles = 4;
 class DRAdaptiveWindowSchedule
 {
  public:
-  enum class Stage : int32_t { kSmall = 12, kLarge = 20, kAntiResonance = 16 };
+  enum class Stage : int32_t
+  {
+    kSmall = 12,
+    kLarge = 20,
+    kAntiResonance = 16
+  };
 
   int32_t size() const { return static_cast<int32_t>(_stage); }
   const char* transitionReason() const { return _reason; }
@@ -7283,15 +8199,6 @@ class DRAdaptiveWindowSchedule
   int32_t _anti_passes = 0;
 };
 
-constexpr bool shouldRunFocusedRepairFollowUp(bool any_iter_improved, int32_t last_expand_size, int32_t focused_expand_size,
-                                              size_t residual_physical_drc)
-{
-  if (last_expand_size <= focused_expand_size || residual_physical_drc == 0 || residual_physical_drc > 64) {
-    return false;
-  }
-  return any_iter_improved || last_expand_size >= 2 * int64_t{focused_expand_size};
-}
-
 // Store the optional modified net list in a sidecar file alongside dr_residual.ckpt.
 void saveResidualCleanScope(const std::filesystem::path& directory, const std::vector<int32_t>& nets)
 {
@@ -7336,7 +8243,7 @@ std::vector<int32_t> loadResidualCleanScope(const std::filesystem::path& directo
   return nets;
 }
 
-}
+}  // namespace
 
 bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIterParam>& normal_params, std::vector<DRIterParam>& repair_params,
                                              const DRCheckpointOptions& checkpoints)
@@ -7348,6 +8255,8 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
     dr_model.set_iter(metadata.iter);
     dr_model.set_initial_routing(metadata.initial_routing);
     dr_model.set_clean_multi_ap_active(metadata.clean_multi_ap_active);
+    for (auto [net, pin] : metadata.unlocked_conflict_pins)
+      dr_model.unlockConflictPin(net, pin);
   }
   std::vector<int32_t> residual_modified_nets;
   const bool replay_on = ecc::replay::enabled();
@@ -7360,6 +8269,7 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
     metadata.iter = dr_model.get_iter();
     metadata.initial_routing = dr_model.get_initial_routing();
     metadata.clean_multi_ap_active = dr_model.get_clean_multi_ap_active();
+    metadata.unlocked_conflict_pins = dr_model.get_unlocked_conflict_pins();
     metadata.full_route_violations_valid = result.get_full_violations_fresh();
     RTInterface::saveDRCheckpoint(checkpoints.directory, stage, result, metadata, pass);
     if (stage == DRCheckpointStage::kResidual && metadata.residual_verified_connectivity) {
@@ -7382,6 +8292,7 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
     const auto clean = std::ranges::find_if(normal_params, &DRIterParam::get_reroute_clean_box);
     DRIterParam middle_clean_param = clean == normal_params.end() ? normal_params.front().with_window(6, 3, 3) : *clean;
     middle_clean_param.set_reroute_clean_box(true);
+    middle_clean_param.set_filter_minimal_clean_nets();
     DRIterParam dynamic_repair_param = scaleRepairParam(repair_params.front().with_window(10, 0, 0), 1.5, 2.0, 2.0, 0.65);
     const size_t active_net_num = getActiveDRNetNum(dr_model);
     const int32_t early_handoff_repair_limit = getScaledRepairViolationLimit(active_net_num, 1500);
@@ -7455,8 +8366,8 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
         last_sampled_iter = dr_model.get_iter();
       }
 
-      RTLOG.info(Loc::current(), "***** End Iteration ", iter, "/", log_count, "(", RTUTIL.getPercentage(iter, log_count), ")",
-                 monitor.getStatsInfo(), "*****");
+      RTLOG.info(Loc::current(), "***** End Iteration ", iter, "/", log_count, "(", RTUTIL.getPercentage(iter, log_count), ")", monitor.getStatsInfo(),
+                 "*****");
 
       int32_t curr_violation_num = _router.getRouteViolationNum(dr_model);
       const DRModelResult& best_result = dr_model.get_best_result();
@@ -7591,6 +8502,7 @@ void DRRefinementImpl::repairViolation(DRModel& dr_model, std::vector<DRIterPara
     RTLOG.info(Loc::current(), "***** Begin violation repair ", label, " *****");
     auto& model_result = dr_model.get_curr_result();
     _router.setDRIterParam(dr_model, dr_model.get_iter() + 1, repair_iter_param);
+    dr_model.unlockViolationPins();
 
     const auto& violations = model_result.get_route_violation_list();
     const auto physical_violations = deduplicatePhysicalViolations(violations);
@@ -7694,7 +8606,7 @@ void DRRefinementImpl::repairViolation(DRModel& dr_model, std::vector<DRIterPara
       }
       const auto& region = RTDM.getDatabase().get_region_route();
       for (int32_t net_idx : edited_nets) {
-        if (region.isActiveNet(net_idx) && isNetDisconnected(dr_model.get_dr_net_list()[net_idx], model_result, dr_model.get_clean_multi_ap_active())) {
+        if (region.isActiveNet(net_idx) && dr_model.isNetDisconnected(dr_model.get_dr_net_list()[net_idx], model_result)) {
           return net_idx;
         }
       }
@@ -7737,6 +8649,7 @@ void DRRefinementImpl::repairViolation(DRModel& dr_model, std::vector<DRIterPara
           break;
         }
         const auto& sub_wave = waves[wave_idx];
+        dr_model.unlockViolationPins();
         const auto wave_before_score = violationScore(model_result.get_route_violation_list());
         RepairSnapshot wave_snapshot(dr_model);
         auto wave_after_score = wave_before_score;
@@ -7784,6 +8697,7 @@ void DRRefinementImpl::repairViolation(DRModel& dr_model, std::vector<DRIterPara
           break;
         }
         const auto& wave = waves[wave_idx];
+        dr_model.unlockViolationPins();
         const auto wave_before_score = violationScore(model_result.get_route_violation_list());
         RepairSnapshot wave_snapshot(dr_model);
         try {
@@ -7859,7 +8773,8 @@ void DRRefinementImpl::repairViolation(DRModel& dr_model, std::vector<DRIterPara
     ensureFullRouteViolations(dr_model);
   }
   const size_t residual_physical_drc = countPhysicalViolations(dr_model.get_curr_result().get_route_violation_list());
-  if (!shouldRunFocusedRepairFollowUp(any_iter_improved, last_expand_size, kFocusedExpandSize, residual_physical_drc)) {
+  if (last_expand_size <= kFocusedExpandSize || residual_physical_drc == 0 || residual_physical_drc > 64
+      || (!any_iter_improved && last_expand_size < 2 * int64_t{kFocusedExpandSize})) {
     return;
   }
 
@@ -7869,4 +8784,4 @@ void DRRefinementImpl::repairViolation(DRModel& dr_model, std::vector<DRIterPara
   run_iteration(focused_param, repair_iter_num + 1, /*has_next_range=*/false);
 }
 
-}
+}  // namespace irt
