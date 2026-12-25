@@ -57,7 +57,7 @@ void register_idb(py::module& m)
   m.def("thumbnail_save", saveThumbnail, py::arg("output_path"), py::arg("width") = 1024, py::arg("height") = 1024);
   m.def("geometry_snapshot_save", saveGeometrySnapshot, py::arg("output_dir"), py::arg("include_drc") = false,
         py::arg("thumbnail_path") = py::none(), py::arg("clock_tree_stage") = py::none(), py::arg("clock_tree_graph") = py::none(),
-        py::arg("schema_version") = 1);
+        py::arg("schema_version") = 2);
   m.def("place_instance", placeInstance, py::arg("inst_name"), py::arg("llx"), py::arg("lly"), py::arg("orient"), py::arg("cellmaster"),
         py::arg("source") = "", py::arg("placement_status") = "fixed", py::arg("create_if_missing") = true);
   m.def("layout_edit_inspect", layoutEditInspect);
