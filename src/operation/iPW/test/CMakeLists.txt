@@ -1,3 +1,8 @@
+add_executable(test_ipw_delay_cache EXCLUDE_FROM_ALL delay_cache_test.cpp)
+target_link_libraries(test_ipw_delay_cache PRIVATE ipw_delay_calculator OpenMP::OpenMP_CXX gtest_main gtest)
+add_test(NAME ipw_delay_cache COMMAND test_ipw_delay_cache)
+set_tests_properties(ipw_delay_cache PROPERTIES TIMEOUT 30 ENVIRONMENT "OMP_DYNAMIC=FALSE")
+
 add_executable(test_ipw_io_boundary EXCLUDE_FROM_ALL io_boundary_test.cpp)
 target_link_libraries(test_ipw_io_boundary PRIVATE ipw_interface ipw_data_manager ipw_power_propagator idb)
 add_test(NAME ipw_io_boundary COMMAND test_ipw_io_boundary)
