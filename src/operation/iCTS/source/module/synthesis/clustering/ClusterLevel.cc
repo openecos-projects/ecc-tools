@@ -1317,7 +1317,7 @@ ClusterHuddler::ClusterHuddler(std::span<const ClusterNode> nodes, std::span<con
 }
 
 auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlacement& placement, Polarity upstream_polarity, bool extend_leaves,
-                                   std::optional<Point<int>> toward) const -> std::optional<PlacedCluster>
+                                   std::optional<Point<int>> toward, MoveCache* move_cache) const -> std::optional<PlacedCluster>
 {
   if (_pull_budgets_dbu.empty()) {
     return std::nullopt;
@@ -1466,20 +1466,32 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
       const auto& geom = child.original->placement.geometry;
       const double child_step_floor = std::max(_min_step_dbu, static_cast<double>(std::min(geom.width_dbu, geom.height_dbu)));
       max_cell_step_dbu = std::max(max_cell_step_dbu, static_cast<double>(geom.width_dbu + geom.height_dbu));
-      double hi = std::min(budget, ManhattanDbu(point(member), target));
       double lo = 0.0;
-      auto furthest = move(child, hi);
-      if (furthest) {
-        lo = hi;
+      std::optional<DriverChoice> furthest;
+      const std::size_t cache_slot = allow_trunk_upsize ? 1U : 0U;
+      const bool use_cache = toward.has_value() && move_cache != nullptr && move_cache->target == *toward && move_cache->extend_leaves == extend_leaves
+                             && member < move_cache->furthest[cache_slot].size();
+      if (use_cache && move_cache->furthest[cache_slot][member].has_value()) {
+        lo = move_cache->furthest[cache_slot][member]->first;
+        furthest = move_cache->furthest[cache_slot][member]->second;
       } else {
-        while (hi - lo > child_step_floor) {
-          const auto mid = std::midpoint(lo, hi);
-          if (auto trial = move(child, mid)) {
-            lo = mid;
-            furthest = std::move(trial);
-          } else {
-            hi = mid;
+        double hi = std::min(budget, ManhattanDbu(point(member), target));
+        furthest = move(child, hi);
+        if (furthest) {
+          lo = hi;
+        } else {
+          while (hi - lo > child_step_floor) {
+            const auto mid = std::midpoint(lo, hi);
+            if (auto trial = move(child, mid)) {
+              lo = mid;
+              furthest = std::move(trial);
+            } else {
+              hi = mid;
+            }
           }
+        }
+        if (use_cache) {
+          move_cache->furthest[cache_slot][member] = std::pair{lo, furthest};
         }
       }
       max_steps.push_back(lo);

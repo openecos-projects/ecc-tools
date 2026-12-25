@@ -49,13 +49,20 @@ struct PlacedCluster
 class ClusterHuddler
 {
  public:
+  struct MoveCache
+  {
+    Point<int> target;
+    bool extend_leaves = false;
+    std::array<std::vector<std::optional<std::pair<double, std::optional<DriverChoice>>>>, 2U> furthest{};
+  };
+
   ClusterHuddler(std::span<const ClusterNode> nodes, std::span<const std::size_t> ids, const StageTimingModel& timing, const RouteEstimator& routing,
                  double minimum_route_pitch_dbu);
 
   [[nodiscard]] auto leafAdjacent() const -> bool { return _leaf_adjacent; }
   [[nodiscard]] auto pullBudgetsDbu() const -> std::span<const double> { return _pull_budgets_dbu; }
   [[nodiscard]] auto huddleCluster(const LoadGroup& members, const DriverPlacement& placement, Polarity upstream_polarity, bool extend_leaves = false,
-                                   std::optional<Point<int>> toward = std::nullopt) const -> std::optional<PlacedCluster>;
+                                   std::optional<Point<int>> toward = std::nullopt, MoveCache* move_cache = nullptr) const -> std::optional<PlacedCluster>;
 
  private:
   std::span<const ClusterNode> _nodes;

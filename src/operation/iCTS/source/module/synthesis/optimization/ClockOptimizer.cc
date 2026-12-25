@@ -1001,7 +1001,17 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
     double after_slack_ns;
     double slack_at_zero_skew_ns;
   };
+  struct HoldSample
+  {
+    std::size_t index;
+    NodeId group;
+    double before_slack_ns;
+    double after_slack_ns;
+    double before_skew_ns;
+    double after_skew_ns;
+  };
   std::vector<SetupSample> setup_checks;
+  std::vector<HoldSample> hold_checks;
   for (std::size_t i = 0; i < before.clock_paths.size(); ++i) {
     const auto& old = before.clock_paths[i];
     const auto& path = after.clock_paths[i];
@@ -1016,8 +1026,8 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
     const auto group = groups[old.late];
     if (old.kind == FastStaTimingCheckKind::kSetup) {
       setup_checks.push_back({group, a.slack_ns, b.slack_ns, old.slack_at_zero_skew_ns});
-    } else if (b.slack_ns < std::min(0.0, a.slack_ns) - kTimingEpsilonNs) {
-      return false;
+    } else {
+      hold_checks.push_back({i, group, a.slack_ns, b.slack_ns, a.skew_ns, b.skew_ns});
     }
     if (old.kind == FastStaTimingCheckKind::kHold) {
       native_hold_floor = std::min(native_hold_floor, old.timing.slack_ns);
@@ -1033,6 +1043,19 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
   const double skew_gain = std::max(0.0, std::ranges::max(old_skews) - std::ranges::max(new_skews));
   const double domain_skew_gain = std::max(0.0, before.endpoints.skew() - after.endpoints.skew());
   const double effective_skew_gain = std::max(skew_gain, domain_skew_gain);
+  for (const auto& check : hold_checks) {
+    const double hold_tol = NegativeHoldReextractionToleranceNs(before.independent_routes, check.before_slack_ns, effective_skew_gain,
+                                                                std::max(old_skews[check.group], before.endpoints.skew()));
+    if (check.after_slack_ns < std::min(0.0, check.before_slack_ns) - hold_tol) {
+      const auto& old = before.clock_paths[check.index];
+      CTSLOG.info(Loc::current(), "Projected clock path check rejected: clock=", before.clock_name, ", kind=hold",
+                  ", late_pin=", before.branches[old.late].inputPinName(), ", early_pin=", before.branches[old.early].inputPinName(),
+                  ", before_slack_ns=", check.before_slack_ns, ", after_slack_ns=", check.after_slack_ns,
+                  ", slack_delta_ns=", check.after_slack_ns - check.before_slack_ns, ", tolerance_ns=", hold_tol, ", before_skew_ns=", check.before_skew_ns,
+                  ", after_skew_ns=", check.after_skew_ns);
+      return false;
+    }
+  }
   for (const auto& check : setup_checks) {
     const double skew_bound = std::max(effective_target, old_skews[check.group]);
     const double slack_floor = BalancedSetupSlackFloor(check.before_slack_ns, check.slack_at_zero_skew_ns, projected_setup_wns_floor, skew_bound);
@@ -1041,11 +1064,20 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
               ? kTimingEpsilonNs + std::min(0.05 * effective_skew_gain, 0.01 * std::max(old_skews[check.group], before.endpoints.skew()))
               : kTimingEpsilonNs;
     if (check.after_slack_ns < slack_floor - setup_tolerance) {
+      CTSLOG.info(Loc::current(), "Projected clock path check rejected: clock=", before.clock_name, ", kind=setup", ", before_slack_ns=", check.before_slack_ns,
+                  ", after_slack_ns=", check.after_slack_ns, ", slack_floor_ns=", slack_floor, ", tolerance_ns=", setup_tolerance);
       return false;
     }
   }
-  const auto hold_tolerance = [&](double floor) {
-    if (!(floor > 0.0) || !std::isfinite(floor) || !(skew_gain > kTimingEpsilonNs)) {
+  const auto hold_tolerance = [&](double floor) -> double {
+    if (!std::isfinite(floor) || !(effective_skew_gain > kTimingEpsilonNs)) {
+      return kTimingEpsilonNs;
+    }
+    if (floor < 0.0) {
+      return NegativeHoldReextractionToleranceNs(before.independent_routes, floor, effective_skew_gain,
+                                                 std::max(std::ranges::max(old_skews), before.endpoints.skew()));
+    }
+    if (!(floor > 0.0) || !(skew_gain > kTimingEpsilonNs)) {
       return kTimingEpsilonNs;
     }
     return std::max(kTimingEpsilonNs, std::min(0.5 * floor, 0.01 * skew_gain));
@@ -1204,10 +1236,15 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
         = (checkpoint == Checkpoint::kDelayReduction || checkpoint == Checkpoint::kSkewBalance) && prev.kind == FastStaTimingCheckKind::kSetup;
     const double slack_floor = balanced_setup ? BalancedSetupSlackFloor(prev.timing.slack_ns, prev.slack_at_zero_skew_ns, setup_wns_floor, setup_skew_bound)
                                               : std::min(0.0, prev.timing.slack_ns);
-    const double slack_tolerance = balancing_paths && before.independent_routes && prev.kind == FastStaTimingCheckKind::kSetup && prev.timing.slack_ns < 0.0
-                                           && window_skew_gain > kTimingEpsilonNs
-                                       ? kTimingEpsilonNs + std::min(0.05 * window_skew_gain, std::max(track_delay_ns, 0.01 * previous_window.skew()))
-                                       : kTimingEpsilonNs;
+    double slack_tolerance = kTimingEpsilonNs;
+    if (balancing_paths && before.independent_routes && prev.timing.slack_ns < 0.0 && window_skew_gain > kTimingEpsilonNs) {
+      if (prev.kind == FastStaTimingCheckKind::kSetup) {
+        slack_tolerance = kTimingEpsilonNs + std::min(0.05 * window_skew_gain, std::max(track_delay_ns, 0.01 * previous_window.skew()));
+      } else {
+        slack_tolerance
+            = NegativeHoldReextractionToleranceNs(before.independent_routes, prev.timing.slack_ns, window_skew_gain, previous_window.skew(), track_delay_ns);
+      }
+    }
     const bool preserves_slack = std::isfinite(next.timing.slack_ns) && next.timing.slack_ns >= slack_floor - slack_tolerance;
     const bool exceeds_skew = !delay_reduction && next.timing.skew_ns > ceiling + kTimingEpsilonNs;
     const bool drift

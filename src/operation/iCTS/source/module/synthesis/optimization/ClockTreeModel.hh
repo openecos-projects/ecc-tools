@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -541,6 +542,19 @@ auto ImprovesConnectedClockPathSkew(std::span<const ClockPathBudget> before, std
   }
   const double balanced = std::min(0.0, slack_at_zero_skew_ns - skew_target_ns);
   return std::max(setup_wns_floor_ns, std::min(retained_slack_ns, balanced));
+}
+
+// Absorb sub-picosecond physical route-reextraction jitter on pre-existing
+// negative hold paths when global skew improves on independent clock routes,
+// without relaxing passing hold checks (>= 0) or tolerating real regressions.
+[[nodiscard]] inline auto NegativeHoldReextractionToleranceNs(bool independent_routes, double before_slack_ns, double skew_gain_ns, double reference_skew_ns,
+                                                              double track_delay_ns = 0.0) -> double
+{
+  if (!independent_routes || !(before_slack_ns < 0.0) || !(skew_gain_ns > kTimingEpsilonNs)) {
+    return kTimingEpsilonNs;
+  }
+  const double skew_term = std::max(track_delay_ns, 0.005 * std::max(0.0, reference_skew_ns));
+  return kTimingEpsilonNs + std::min({0.001, 0.01 * skew_gain_ns, skew_term});
 }
 
 template <typename Depth>

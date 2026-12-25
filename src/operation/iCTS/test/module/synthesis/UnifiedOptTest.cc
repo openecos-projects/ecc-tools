@@ -7604,5 +7604,25 @@ TEST(UnifiedOpt, RepairClockDrvTracksAndSkipsStalledNets)
   EXPECT_FALSE(repaired_stalled.contains(repaired_tree.nodes()[driver].netName()));
 }
 
+TEST(UnifiedOpt, NegativeHoldReextractionToleranceIsStrictlyBounded)
+{
+  // Passing hold paths and coupled-route clocks never receive extra tolerance.
+  EXPECT_DOUBLE_EQ(NegativeHoldReextractionToleranceNs(true, 0.0, 0.15, 0.45), kTimingEpsilonNs);
+  EXPECT_DOUBLE_EQ(NegativeHoldReextractionToleranceNs(true, 0.05, 0.15, 0.45), kTimingEpsilonNs);
+  EXPECT_DOUBLE_EQ(NegativeHoldReextractionToleranceNs(false, -0.03, 0.15, 0.45), kTimingEpsilonNs);
+  EXPECT_DOUBLE_EQ(NegativeHoldReextractionToleranceNs(true, -0.03, 0.0, 0.45), kTimingEpsilonNs);
+
+  // Sub-picosecond jitter on a pre-existing negative hold path is absorbed
+  // when independent-route skew improves significantly, capped strictly at 1 ps.
+  const double large_gain_tol = NegativeHoldReextractionToleranceNs(true, -0.034, 0.15, 0.45);
+  EXPECT_DOUBLE_EQ(large_gain_tol, kTimingEpsilonNs + 0.001);
+  EXPECT_GT(large_gain_tol, 0.00017);
+  EXPECT_LT(large_gain_tol, 0.00349);
+
+  // Smaller skew improvements or tighter reference skew scale down proportionally.
+  EXPECT_NEAR(NegativeHoldReextractionToleranceNs(true, -0.034, 0.05, 0.45), kTimingEpsilonNs + 0.0005, 1e-12);
+  EXPECT_NEAR(NegativeHoldReextractionToleranceNs(true, -0.034, 0.15, 0.08), kTimingEpsilonNs + 0.0004, 1e-12);
+}
+
 }  // namespace
 }  // namespace icts::optimization
