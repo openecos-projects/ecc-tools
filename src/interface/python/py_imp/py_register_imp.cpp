@@ -20,6 +20,7 @@
 
 #include <pybind11/cast.h>
 
+#include "idb_to_imp_db/BufferInsertPlan.h"
 #include "idb_to_imp_db/PyPlaceDB.h"
 
 namespace python_interface {
@@ -27,6 +28,9 @@ namespace py = pybind11;
 
 void register_imp(pybind11::module& m)
 {
+  m.def("validate_buffer_insert", &validateBufferInsert, py::arg("action"), py::arg("instance_name"), py::arg("input_net"),
+        py::arg("output_net"), "Check a buffer insertion and destination names without changing IDB.");
+
   pybind11::class_<PyPlaceDB>(m, "PyPlaceDB")
       .def("getCongestionMap", &PyPlaceDB::getCongestionMap, py::arg("method") = "max", py::arg("stage") = "egr3D",
            py::arg("resolve_congestion") = "low")

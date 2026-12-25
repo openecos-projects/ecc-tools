@@ -15,6 +15,7 @@
 #include <variant>
 #include <vector>
 
+#include "BufferInsertPlan.h"
 #include "BufferMaster.h"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
@@ -1162,71 +1163,15 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions, py::dict& summa
   return summary;
 }
 
-py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::string& action_digest)
+std::vector<BufferInsertCandidate> planBufferInserts(idm::DataManager& db, const py::list& actions, py::dict& summary)
 {
-  py::dict summary = make_buffer_summary();
-  summary["action_count"] = actions.size();
-  if (_db == nullptr || _db->get_idb_design() == nullptr) {
-    summary["failed_count"] = actions.size();
-    summary["message"] = "native IDB is not initialized";
-    return summary;
-  }
-  if (actions.empty()) {
-    summary["status"] = "skipped";
-    summary["ok"] = true;
-    summary["message"] = "no buffer actions";
-    return summary;
-  }
-
-  std::string computed_digest;
-  if (!try_buffer_action_digest(actions, &computed_digest)) {
-    summary["failed_count"] = actions.size();
-    summary["message"] = "buffer actions must be finite JSON-serializable data; database unchanged";
-    return summary;
-  }
-  summary["computed_action_digest"] = computed_digest;
-  summary["action_digest"] = action_digest;
-  if (action_digest.empty() || action_digest != computed_digest) {
-    summary["failed_count"] = actions.size();
-    summary["message"] = "buffer action digest mismatch; database unchanged";
-    return summary;
-  }
-
-  _design = _db->get_idb_design();
-  if (_design->get_instance_list() == nullptr || _design->get_net_list() == nullptr || _design->get_layout() == nullptr
-      || _design->get_layout()->get_cell_master_list() == nullptr) {
-    summary["failed_count"] = actions.size();
-    summary["message"] = "native IDB connectivity or cell-master database is not initialized";
-    return summary;
-  }
-
-  bool has_insert = false;
-  bool has_remove = false;
-  for (std::size_t index = 0; index < actions.size(); ++index) {
-    if (!py::isinstance<py::dict>(actions[index])) {
-      continue;
-    }
-    py::dict action = py::reinterpret_borrow<py::dict>(actions[index]);
-    const OptionalStringResult kind = optional_action_string(action, "action_kind");
-    if (const auto* kind_opt = std::get_if<std::optional<std::string>>(&kind); kind_opt != nullptr && kind_opt->has_value()) {
-      has_insert = has_insert || *kind_opt == "buffer_insert";
-      has_remove = has_remove || *kind_opt == "buffer_remove";
-    }
-  }
-  if (has_remove && !has_insert) {
-    return applyBufferRemovals(actions, summary);
-  }
-  if (has_remove && has_insert) {
-    summary["failed_count"] = actions.size();
-    summary["message"] = "mixed buffer_insert and buffer_remove actions are not supported in one batch";
-    return summary;
-  }
-
-  BufferMasterResolver resolver(_db->get_liberty_generation());
+  auto* design = db.get_idb_design();
+  BufferMasterResolver resolver(db.get_liberty_generation());
   if (!resolver.has_liberty()) {
+    summary["code"] = "LIBERTY_NOT_INITIALIZED";
     summary["failed_count"] = actions.size();
     summary["message"] = "buffer qualification requires initialized Liberty libraries";
-    return summary;
+    return {};
   }
 
   struct NetPinCacheEntry
@@ -1265,22 +1210,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     return find_net_pin(net, requested);
   };
 
-  struct Candidate
-  {
-    idb::IdbNet* source_net;
-    idb::IdbPin* driver_pin;
-    std::vector<idb::IdbPin*> loads;
-    std::string master_name;
-    std::string input_pin_name;
-    std::string output_pin_name;
-    int32_t x;
-    int32_t y;
-    int32_t tree_depth;
-    int32_t parent_id;
-    int32_t child_id;
-    double split_ratio;
-  };
-  std::vector<Candidate> candidates;
+  std::vector<BufferInsertCandidate> candidates;
   candidates.reserve(actions.size());
 
   for (std::size_t index = 0; index < actions.size(); ++index) {
@@ -1305,7 +1235,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
       continue;
     }
     const std::string& net_name = std::get<std::string>(net_name_result);
-    auto* source_net = _design->get_net_list()->find_net(net_name);
+    auto* source_net = design->get_net_list()->find_net(net_name);
     if (source_net == nullptr) {
       add_buffer_rejection(summary, static_cast<int>(index), "source net does not exist", "MISSING_SOURCE_NET");
       continue;
@@ -1393,7 +1323,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
       continue;
     }
     const std::string& master_name = std::get<std::string>(master_name_result);
-    auto* master = _design->get_layout()->get_cell_master_list()->find_cell_master(master_name);
+    auto* master = design->get_layout()->get_cell_master_list()->find_cell_master(master_name);
     const BufferMasterResult resolved_master = resolver.resolve(master);
     if (const auto* err = std::get_if<BufferValidationError>(&resolved_master); err != nullptr) {
       add_buffer_rejection(summary, static_cast<int>(index), err->reason, err->code);
@@ -1437,6 +1367,73 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
 
   if (summary["rejected_count"].cast<std::size_t>() != 0) {
     summary["message"] = "buffer preflight rejected one or more actions; database unchanged";
+    return {};
+  }
+  return candidates;
+}
+
+py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::string& action_digest)
+{
+  py::dict summary = make_buffer_summary();
+  summary["action_count"] = actions.size();
+  if (_db == nullptr || _db->get_idb_design() == nullptr) {
+    summary["failed_count"] = actions.size();
+    summary["message"] = "native IDB is not initialized";
+    return summary;
+  }
+  if (actions.empty()) {
+    summary["status"] = "skipped";
+    summary["ok"] = true;
+    summary["message"] = "no buffer actions";
+    return summary;
+  }
+
+  std::string computed_digest;
+  if (!try_buffer_action_digest(actions, &computed_digest)) {
+    summary["failed_count"] = actions.size();
+    summary["message"] = "buffer actions must be finite JSON-serializable data; database unchanged";
+    return summary;
+  }
+  summary["computed_action_digest"] = computed_digest;
+  summary["action_digest"] = action_digest;
+  if (action_digest.empty() || action_digest != computed_digest) {
+    summary["failed_count"] = actions.size();
+    summary["message"] = "buffer action digest mismatch; database unchanged";
+    return summary;
+  }
+
+  _design = _db->get_idb_design();
+  if (_design->get_instance_list() == nullptr || _design->get_net_list() == nullptr || _design->get_layout() == nullptr
+      || _design->get_layout()->get_cell_master_list() == nullptr) {
+    summary["failed_count"] = actions.size();
+    summary["message"] = "native IDB connectivity or cell-master database is not initialized";
+    return summary;
+  }
+
+  bool has_insert = false;
+  bool has_remove = false;
+  for (std::size_t index = 0; index < actions.size(); ++index) {
+    if (!py::isinstance<py::dict>(actions[index])) {
+      continue;
+    }
+    py::dict action = py::reinterpret_borrow<py::dict>(actions[index]);
+    const OptionalStringResult kind = optional_action_string(action, "action_kind");
+    if (const auto* kind_opt = std::get_if<std::optional<std::string>>(&kind); kind_opt != nullptr && kind_opt->has_value()) {
+      has_insert = has_insert || *kind_opt == "buffer_insert";
+      has_remove = has_remove || *kind_opt == "buffer_remove";
+    }
+  }
+  if (has_remove && !has_insert) {
+    return applyBufferRemovals(actions, summary);
+  }
+  if (has_remove && has_insert) {
+    summary["failed_count"] = actions.size();
+    summary["message"] = "mixed buffer_insert and buffer_remove actions are not supported in one batch";
+    return summary;
+  }
+
+  auto candidates = planBufferInserts(*_db, actions, summary);
+  if (candidates.empty()) {
     return summary;
   }
 
@@ -1543,7 +1540,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     }
   };
   std::unordered_map<idb::IdbNet*, std::pair<bool, uint64_t>> next_net_index;
-  next_net_index.reserve(net_pin_cache.size());
+  next_net_index.reserve(candidates.size());
   auto make_unique_buffer_net_name = [&](idb::IdbNet* source_net) {
     const std::string base_name = source_net->get_net_name() + "__buffer";
     auto& state = next_net_index[source_net];
