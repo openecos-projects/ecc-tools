@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -38,7 +39,11 @@ class CtsEccdbPlacementTest : public testing::Test
 
   auto addRow() -> DesignRowId
   {
-    return design.floorplanStorage().createRow({.name = "ROW_0", .site = site, .origin = {100, 200}, .repeat_count_x = 20, .step_x = 200,
+    return design.floorplanStorage().createRow({.name = "ROW_0",
+                                                .site = site,
+                                                .origin = {100, 200},
+                                                .repeat_count_x = 20,
+                                                .step_x = 200,
                                                 .flags = DesignRowFlag::kHasDo | DesignRowFlag::kHasStep});
   }
 
@@ -103,13 +108,16 @@ TEST_F(CtsEccdbPlacementTest, PreservesEightOrientationsAndBothFootprintModes)
   auto& netlist = design.netlistStorage();
   for (std::size_t i = 0; i < orientations.size(); ++i) {
     const auto name = "cell_" + std::to_string(i);
-    ASSERT_TRUE(netlist.createInstance({.name = name, .master = cell, .origin = {800, 400}, .orientation = orientations[i],
+    ASSERT_TRUE(netlist.createInstance({.name = name,
+                                        .master = cell,
+                                        .origin = {800, 400},
+                                        .orientation = orientations[i],
                                         .placement_status = DesignPlacementStatus::kPlaced}));
     EXPECT_EQ(wrapper.queryInstOrientation(name), expected[i]);
   }
   EXPECT_FALSE(wrapper.queryInstOrientation("missing"));
-  const auto macro = library.cellMasterStorage().createCellMaster(
-      {.name = "MACRO", .type = LibraryCellMasterType::kBlock, .width = 600, .height = 300});
+  const auto macro
+      = library.cellMasterStorage().createCellMaster({.name = "MACRO", .type = LibraryCellMasterType::kBlock, .width = 600, .height = 300});
   ASSERT_TRUE(netlist.createInstance({.name = "fixed", .master = cell, .placement_status = DesignPlacementStatus::kFixed}));
   ASSERT_TRUE(netlist.createInstance({.name = "cover", .master = cell, .placement_status = DesignPlacementStatus::kCover}));
   ASSERT_TRUE(netlist.createInstance({.name = "block", .master = macro, .placement_status = DesignPlacementStatus::kPlaced}));
@@ -141,9 +149,13 @@ TEST_F(CtsEccdbPlacementTest, PreservesEightOrientationsAndBothFootprintModes)
 TEST_F(CtsEccdbPlacementTest, ReadsOriginalOrientationAndFenceDuringWritebackAndFrozenQueries)
 {
   const auto fence = design.constraintStorage().createRegion({.name = "fence", .rectangles = {{100, 200, 500, 1200}}});
-  ASSERT_TRUE(design.netlistStorage().createInstance({.name = "neighbor", .master = cell, .origin = {100, 200},
-                                                      .orientation = DesignOrientation::kFS, .placement_status = DesignPlacementStatus::kPlaced,
-                                                      .flags = DesignInstanceFlag::kHasRegion, .region = fence}));
+  ASSERT_TRUE(design.netlistStorage().createInstance({.name = "neighbor",
+                                                      .master = cell,
+                                                      .origin = {100, 200},
+                                                      .orientation = DesignOrientation::kFS,
+                                                      .placement_status = DesignPlacementStatus::kPlaced,
+                                                      .flags = DesignInstanceFlag::kHasRegion,
+                                                      .region = fence}));
   const auto check = [&]() {
     EXPECT_EQ(wrapper.queryInstOrientation("neighbor"), Orientation::kFS);
     EXPECT_EQ(wrapper.queryInstFenceRects("neighbor"), (std::vector<Bounds>{Bounds(100, 200, 500, 1200)}));
@@ -163,10 +175,12 @@ TEST_F(CtsEccdbPlacementTest, PreservesBlockageKindsAndRejectsNonFiniteDensity)
   addRow();
   auto& constraints = design.constraintStorage();
   const auto layer = technology.createRoutingLayer(TechLayerInfo{.name = "M1"},
-                                                    TechRoutingLayer{.direction = TechRoutingDirection::kHorizontal, .width = 100});
+                                                   TechRoutingLayer{.direction = TechRoutingDirection::kHorizontal, .width = 100});
   const PlanarGeometry geometry{.rects = {{100, 200, 300, 1200}}};
-  ASSERT_TRUE(constraints.createBlockage({.kind = DesignBlockageKind::kRouting, .flags = DesignBlockageFlag::kHasLayer,
-                                          .layer = TechLayerId{layer.entity()}, .geometry = geometry}));
+  ASSERT_TRUE(constraints.createBlockage({.kind = DesignBlockageKind::kRouting,
+                                          .flags = DesignBlockageFlag::kHasLayer,
+                                          .layer = TechLayerId{layer.entity()},
+                                          .geometry = geometry}));
   ASSERT_TRUE(constraints.createBlockage({.geometry = geometry}));
   ASSERT_TRUE(constraints.createBlockage({.flags = DesignBlockageFlag::kSoft, .geometry = geometry}));
   ASSERT_TRUE(constraints.createBlockage({.flags = DesignBlockageFlag::kHasPartial, .partial = 50, .geometry = geometry}));
@@ -181,9 +195,13 @@ TEST_F(CtsEccdbPlacementTest, PreservesBlockageKindsAndRejectsNonFiniteDensity)
   EXPECT_FALSE(env->blockages[1].max_density);
   EXPECT_EQ(env->blockages[2].max_density, 50);
   EXPECT_EQ(env->blockages[3].max_density, 0);
-  ASSERT_TRUE(constraints.createBlockage({.flags = DesignBlockageFlag::kHasPartial,
-                                          .partial = std::numeric_limits<double>::quiet_NaN(), .geometry = geometry}));
-  EXPECT_FALSE(wrapper.queryClockPlacementEnvironment());
+
+  const auto blockage_count = constraints.blockageCount();
+  const DesignBlockage invalid{
+      .flags = DesignBlockageFlag::kHasPartial, .partial = std::numeric_limits<double>::quiet_NaN(), .geometry = geometry};
+  EXPECT_THROW(static_cast<void>(constraints.createBlockage(invalid)), std::invalid_argument);
+  EXPECT_EQ(constraints.blockageCount(), blockage_count);
+  EXPECT_TRUE(wrapper.queryClockPlacementEnvironment().has_value());
 }
 
 TEST_F(CtsEccdbPlacementTest, ReadsParsedFenceMembershipAndRejectsAmbiguousAssignments)
@@ -235,7 +253,8 @@ END DESIGN
   EXPECT_EQ(wrapper.queryInstFenceRects("local"), std::vector<Bounds>{});
 
   auto& constraints = design.constraintStorage();
-  ASSERT_TRUE(constraints.createGroup({.name = "second", .flags = DesignGroupFlag::kHasRegion,
+  ASSERT_TRUE(constraints.createGroup({.name = "second",
+                                       .flags = DesignGroupFlag::kHasRegion,
                                        .region = constraints.findRegion("empty_fence"),
                                        .instances = {design.netlistStorage().findInstance("direct")}}));
   EXPECT_FALSE(wrapper.queryInstFenceRects("direct"));

@@ -196,9 +196,14 @@ TEST_F(WrapperPlacementTestInterface, RejectsMalformedPlacedFootprintAndPartialD
   unplaced.placement_status = eccdb::DesignPlacementStatus::kUnplaced;
   _db.nets().updateInstance(inst, unplaced);
   ASSERT_TRUE(_wrapper.queryClockPlacementEnvironment().has_value());
-  ASSERT_TRUE(_db.design().constraintStorage().createBlockage(
-      {.flags = eccdb::DesignBlockageFlag::kHasPartial, .partial = std::numeric_limits<double>::quiet_NaN(), .geometry = {.rects = {{100, 200, 500, 1200}}}}));
-  EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
+
+  auto& constraints = _db.design().constraintStorage();
+  const auto blockage_count = constraints.blockageCount();
+  const eccdb::DesignBlockage invalid{
+      .flags = eccdb::DesignBlockageFlag::kHasPartial, .partial = std::numeric_limits<double>::quiet_NaN(), .geometry = {.rects = {{100, 200, 500, 1200}}}};
+  EXPECT_THROW(static_cast<void>(constraints.createBlockage(invalid)), std::invalid_argument);
+  EXPECT_EQ(constraints.blockageCount(), blockage_count);
+  EXPECT_TRUE(_wrapper.queryClockPlacementEnvironment().has_value());
 }
 
 TEST(ClockCellGeometryTest, AllEightTerminalTransformsMatchTheDatabaseConvention)
