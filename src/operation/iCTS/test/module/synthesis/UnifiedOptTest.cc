@@ -7427,5 +7427,182 @@ TEST(UnifiedOpt, ElectricalRepairSplitsDriverOfPreservedClockBranchesWithoutAddi
   }
 }
 
+TEST(UnifiedOpt, BalancedSetupSlackFloorPreservesWnsAndPassingPaths)
+{
+  // Already-passing checks never become negative.
+  EXPECT_DOUBLE_EQ(BalancedSetupSlackFloor(0.15, -0.50, -100.0, 0.20), 0.0);
+  EXPECT_DOUBLE_EQ(BalancedSetupSlackFloor(0.0, -0.50, -100.0, 0.20), 0.0);
+  // Global WNS check is never allowed to regress.
+  EXPECT_DOUBLE_EQ(BalancedSetupSlackFloor(-100.0, -101.0, -100.0, 0.20), -100.0);
+  // Non-WNS negative check with accidental useful-skew bonus may relinquish
+  // only down to slack_at_zero_skew - skew_target (clamped at setup_wns_floor).
+  EXPECT_DOUBLE_EQ(BalancedSetupSlackFloor(-9.0, -10.0, -100.0, 0.20), -10.20);
+  // Non-WNS negative check already hurt by skew does not regress further.
+  EXPECT_DOUBLE_EQ(BalancedSetupSlackFloor(-10.8, -10.0, -100.0, 0.20), -10.8);
+}
+
+TEST(UnifiedOpt, IndependentRouteSkewBalancePadsEarlyBranchAcrossNegativePreCtsSetup)
+{
+  TreeFixture fixture;
+  fixture.environment.checkpoint = Checkpoint::kSkewBalance;
+  fixture.environment.independent_routes = true;
+  fixture.environment.target_ns = 0.01;
+  fixture.environment.padding_skew_bound_ns = 0.11;
+  fixture.environment.padding_depth_limit = 4U;
+
+  const auto early_leaf = fixture.stage(0U, 23);
+  const auto early_sink = fixture.endpoint(early_leaf, 23);
+  const auto late_trunk = fixture.stage(0U, 63);
+  const auto late_leaf = fixture.stage(late_trunk, 83);
+  const auto late_sink = fixture.endpoint(late_leaf, 83, 0.01, 0.20);
+  for (auto& node : fixture.nodes) {
+    node.resize = node.move = false;
+  }
+
+  // WNS setup path is hurt by skew (late launch -> early capture).
+  // Non-WNS negative setup path has accidental useful-skew bonus (early -> late).
+  // Hold path must remain strictly non-negative.
+  const std::array paths{
+      ClockPathBudget{.late = late_sink, .early = early_sink, .slack_at_zero_skew_ns = -50.0, .kind = FastStaTimingCheckKind::kSetup},
+      ClockPathBudget{.late = early_sink, .early = late_sink, .slack_at_zero_skew_ns = -10.0, .kind = FastStaTimingCheckKind::kSetup},
+      ClockPathBudget{.late = late_sink, .early = early_sink, .slack_at_zero_skew_ns = 0.50, .kind = FastStaTimingCheckKind::kHold},
+  };
+  const double ceiling = 100.0;
+  ClockTreeModel tree(fixture.environment, fixture.nodes, ceiling);
+  tree.protectClockPaths(paths, fixture.environment.target_ns);
+  const auto before = tree.window();
+  ASSERT_GT(before.skew(), *fixture.environment.padding_skew_bound_ns);
+
+  BalanceClockSkew(tree, ceiling);
+
+  EXPECT_LT(tree.window().skew(), before.skew());
+  EXPECT_LE(tree.window().skew(), *fixture.environment.padding_skew_bound_ns + kTolerance);
+  EXPECT_LE(tree.window().latest(), before.latest() + kTolerance);
+  EXPECT_GT(tree.nodes().size(), fixture.nodes.size());
+  EXPECT_TRUE(tree.preservesPaddedClockPaths());
+}
+
+TEST(UnifiedOpt, IndependentRouteSkewBalancePadsMutuallyTimedEarlySiblings)
+{
+  TreeFixture fixture;
+  fixture.environment.checkpoint = Checkpoint::kSkewBalance;
+  fixture.environment.independent_routes = true;
+  fixture.environment.target_ns = 0.01;
+  // Padding target is smaller than one single padding stage (~0.10 ns),
+  // e.g., a slower cell library where a single balancing buffer exceeds the skew bound.
+  fixture.environment.padding_skew_bound_ns = 0.05;
+  fixture.environment.padding_depth_limit = 5U;
+
+  const auto early_a_leaf = fixture.stage(0U, 23);
+  const auto early_a = fixture.endpoint(early_a_leaf, 23);
+  const auto early_b_leaf = fixture.stage(0U, 43);
+  const auto early_b = fixture.endpoint(early_b_leaf, 43);
+  const auto late_trunk = fixture.stage(0U, 83);
+  const auto late_leaf = fixture.stage(late_trunk, 103);
+  const auto late_sink = fixture.endpoint(late_leaf, 103, 0.01, 0.25);
+  for (auto& node : fixture.nodes) {
+    node.resize = node.move = false;
+  }
+
+  // Two early siblings have a mutual negative non-WNS setup check (early_a <-> early_b).
+  // Padding early_a alone temporarily opens ~0.10 ns skew > padding_skew_bound_ns (0.05 ns),
+  // which must be permitted within the group's skew ceiling (~0.35 ns) so both siblings
+  // can step up sequentially without deadlocking.
+  const std::array paths{
+      ClockPathBudget{.late = late_sink, .early = early_a, .slack_at_zero_skew_ns = -50.0, .kind = FastStaTimingCheckKind::kSetup},
+      ClockPathBudget{.late = early_a, .early = early_b, .slack_at_zero_skew_ns = -10.0, .kind = FastStaTimingCheckKind::kSetup},
+      ClockPathBudget{.late = early_b, .early = early_a, .slack_at_zero_skew_ns = -10.0, .kind = FastStaTimingCheckKind::kSetup},
+      ClockPathBudget{.late = late_sink, .early = early_a, .slack_at_zero_skew_ns = 0.50, .kind = FastStaTimingCheckKind::kHold},
+      ClockPathBudget{.late = late_sink, .early = early_b, .slack_at_zero_skew_ns = 0.50, .kind = FastStaTimingCheckKind::kHold},
+  };
+  const double ceiling = 100.0;
+  ClockTreeModel tree(fixture.environment, fixture.nodes, ceiling);
+  tree.protectClockPaths(paths, fixture.environment.target_ns);
+  const auto before = tree.window();
+  ASSERT_GT(before.skew(), 0.20);
+
+  BalanceClockSkew(tree, ceiling);
+
+  EXPECT_LT(tree.window().skew(), before.skew() - 0.15);
+  EXPECT_LE(tree.window().latest(), before.latest() + kTolerance);
+  EXPECT_TRUE(tree.preservesPaddedClockPaths());
+}
+
+TEST(UnifiedOpt, IndependentRouteSkewBalancePrefersLateShorteningOverEarlyWeakening)
+{
+  TreeFixture fixture;
+  fixture.environment.checkpoint = Checkpoint::kSkewBalance;
+  fixture.environment.independent_routes = true;
+  fixture.environment.target_ns = 0.08;
+  fixture.environment.padding_skew_bound_ns = 0.08;
+  fixture.environment.min_stage_delay_ns = 0.03;
+
+  // Early leg has a strong (downsizeable) buffer; late leg has a weak
+  // (upsizeable) buffer. Initial skew is ~0.095 ns (0.015 ns above target,
+  // less than one fastest stage delay). BalanceClockSkew must accelerate the
+  // late leg first rather than weakening the early trunk or adding pads.
+  const auto early_trunk = fixture.stage(0U, 23, 2U);
+  const auto early_sink = fixture.endpoint(early_trunk, 23);
+  const auto late_trunk = fixture.stage(0U, 63, 0U);
+  const auto late_sink = fixture.endpoint(late_trunk, 63, 0.01, 0.055);
+  const std::array paths{
+      ClockPathBudget{.late = late_sink, .early = early_sink, .slack_at_zero_skew_ns = 1.0, .kind = FastStaTimingCheckKind::kSetup},
+      ClockPathBudget{.late = late_sink, .early = early_sink, .slack_at_zero_skew_ns = 0.5, .kind = FastStaTimingCheckKind::kHold},
+  };
+  const double ceiling = 100.0;
+  ClockTreeModel tree(fixture.environment, fixture.nodes, ceiling);
+  tree.protectClockPaths(paths, fixture.environment.target_ns);
+  const auto before = tree.window();
+  const auto early_area_before = tree.nodes()[early_trunk].driverData().cell->area_um2;
+  ASSERT_GT(before.skew(), fixture.environment.target_ns);
+  ASSERT_LT(before.skew(), fixture.environment.target_ns + fixture.environment.min_stage_delay_ns);
+
+  BalanceClockSkew(tree, ceiling);
+
+  EXPECT_LT(tree.window().latest(), before.latest() - kTolerance);
+  EXPECT_LT(tree.window().skew(), before.skew() - kTolerance);
+  EXPECT_DOUBLE_EQ(tree.nodes()[early_trunk].driverData().cell->area_um2, early_area_before);
+  EXPECT_EQ(tree.nodes().size(), fixture.nodes.size());
+}
+
+TEST(UnifiedOpt, RepairClockDrvTracksAndSkipsStalledNets)
+{
+  TreeFixture fixture;
+  fixture.environment.checkpoint = Checkpoint::kElectricalClosure;
+  fixture.environment.preserve_closure_depth = true;
+  fixture.masters[0].liberty.output_cap_limit_pf = 0.02;
+
+  const auto driver = fixture.stage(0U, 23, 0U);
+  const auto sink = fixture.endpoint(driver, 23);
+  fixture.nodes[sink].editInput().pin_cap_pf = 0.05;
+  fixture.nodes[driver].editDriver().cap_limit_pf = 0.02;
+  fixture.nodes[driver].editDriver().driver_cap_limit_pf = 0.02;
+  fixture.nodes[driver].editDriver().cap_pf = 0.05;
+  // Lock every edit dimension so the targeted net cannot be repaired.
+  fixture.nodes[driver].move = fixture.nodes[driver].resize = fixture.nodes[driver].remove = fixture.nodes[driver].reconnect = false;
+  fixture.nodes[driver].edit_net = false;
+  fixture.nodes[driver].materialized_output_drv = true;
+
+  ClockTreeModel tree(fixture.environment, fixture.nodes, 100.0);
+  std::unordered_set<std::string> stalled;
+  RepairClockDrv(tree, std::array{driver}, true, nullptr, &stalled);
+  EXPECT_EQ(tree.edits(), 0U);
+  EXPECT_TRUE(stalled.contains(tree.nodes()[driver].netName()));
+
+  // Unlock the net and verify skip_nets prevents re-visiting it.
+  fixture.nodes[driver].resize = true;
+  fixture.nodes[driver].edit_net = true;
+  ClockTreeModel skipped_tree(fixture.environment, fixture.nodes, 100.0);
+  RepairClockDrv(skipped_tree, std::array{driver}, true, &stalled, nullptr);
+  EXPECT_EQ(skipped_tree.edits(), 0U);
+
+  // Without skip_nets, a repairable net is edited and must not be marked stalled.
+  ClockTreeModel repaired_tree(fixture.environment, fixture.nodes, 100.0);
+  std::unordered_set<std::string> repaired_stalled;
+  RepairClockDrv(repaired_tree, std::array{driver}, true, nullptr, &repaired_stalled);
+  EXPECT_GT(repaired_tree.edits(), 0U);
+  EXPECT_FALSE(repaired_stalled.contains(repaired_tree.nodes()[driver].netName()));
+}
+
 }  // namespace
 }  // namespace icts::optimization

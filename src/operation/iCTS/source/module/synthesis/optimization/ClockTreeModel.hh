@@ -529,6 +529,20 @@ auto ClockSkewGroups(std::span<const ClockPathBudget> paths, std::size_t nodes) 
 auto ImprovesConnectedClockPathSkew(std::span<const ClockPathBudget> before, std::span<const ClockPathBudget> after, std::span<const NodeId> groups,
                                     std::optional<double> improving_domain_target_ns) -> bool;
 
+// Allow an already-negative setup check to relinquish accidental useful-skew
+// bonus from an unbalanced initial clock tree down to its zero-skew timing
+// budget minus the effective skew target, without ever worsening global setup
+// WNS or creating a new violation on an already-passing path.
+[[nodiscard]] inline auto BalancedSetupSlackFloor(double retained_slack_ns, double slack_at_zero_skew_ns, double setup_wns_floor_ns, double skew_target_ns)
+    -> double
+{
+  if (retained_slack_ns >= 0.0) {
+    return 0.0;
+  }
+  const double balanced = std::min(0.0, slack_at_zero_skew_ns - skew_target_ns);
+  return std::max(setup_wns_floor_ns, std::min(retained_slack_ns, balanced));
+}
+
 template <typename Depth>
 auto ClockForkLegs(const ClockPathBudget& path, std::span<const Branch> branches, Depth depth) -> std::pair<NodeId, NodeId>
 {
@@ -576,6 +590,7 @@ struct ClockOptEnv
   double robust_slew_limit_ns = std::numeric_limits<double>::infinity();
   double nominal_slew_ns = std::numeric_limits<double>::infinity();
   double min_stage_delay_ns = 0.0;
+  double unit_buffer_delay_ns = 0.0;
   std::size_t fanout_limit = 0;
   double target_ns = 0.0;
   const ScopedElectricalLimits* electrical_limits = nullptr;
@@ -862,7 +877,8 @@ class ClockTreeModel
   auto repairDriverPair(NodeId focus) -> bool;
   auto editChain(std::span<const NodeId> chain, std::span<const Point<int>> desired_outputs, Objective objective, std::span<const DriverMaster* const> masters)
       -> bool;
-  friend auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only) -> void;
+  friend auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only,
+                             const std::unordered_set<std::string>* skip_nets, std::unordered_set<std::string>* stalled_nets_out) -> void;
   std::array<std::size_t, static_cast<std::size_t>(EditRejection::kCount)> _repair_rejections{};
   struct SlewRejection
   {
@@ -912,6 +928,8 @@ class ClockTreeModel
     double target_ns = 0.0;
     double hold_floor_ns = -std::numeric_limits<double>::infinity();
     double projected_hold_floor_ns = -std::numeric_limits<double>::infinity();
+    double setup_wns_floor_ns = 0.0;
+    double projected_setup_wns_floor_ns = 0.0;
   };
   [[nodiscard]] auto preservesClockPaths(Trial* trial, const TimingWindow& clock, Objective objective, std::vector<std::size_t>* newly_drifted = nullptr,
                                          std::vector<NodeId>* padding_blocked = nullptr, SizingCache* sizing_cache = nullptr,
@@ -1108,7 +1126,8 @@ class ClockTreeModel
   std::shared_ptr<std::unordered_map<NodeId, NetPrices>> _net_prices = std::make_shared<std::unordered_map<NodeId, NetPrices>>();
 };
 
-auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes = {}, bool measured_only = false) -> void;
+auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes = {}, bool measured_only = false,
+                    const std::unordered_set<std::string>* skip_nets = nullptr, std::unordered_set<std::string>* stalled_nets_out = nullptr) -> void;
 struct CouplingSizingResult
 {
   std::size_t funding_downsizes = 0U;

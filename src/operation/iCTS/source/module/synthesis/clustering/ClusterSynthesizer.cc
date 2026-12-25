@@ -1398,7 +1398,7 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
     }
     return result;
   };
-  const bool detailed = timing.reservesAccess() || (routing.hasPinAccessObstructions() && routing.hasSpatialCoupling());
+  const bool detailed = timing.reservesAccess() || ((routing.hasPinAccessObstructions() || routing.hasTrackPromotion()) && routing.hasSpatialCoupling());
   const auto delivered = detailed ? ClosedDriverSlews(input, routing, nodes, roots) : std::vector<DeliveredSlew>{};
   LocalLegalization::OccupiedRows occupied;
   std::vector<double> displacement;

@@ -513,9 +513,10 @@ auto captureFacts(DataManager& manager, ClockPlacementCache* cache) -> std::opti
   facts.environment.robust_slew_limit_ns = stage->robust_slew_limit_ns;
   facts.environment.nominal_slew_ns = stage->median_slew_ns;
   facts.environment.min_stage_delay_ns = stage->fastest_delay_ns;
+  facts.environment.unit_buffer_delay_ns = stage->unit_buffer_delay_ns;
   CTSLOG.info(Loc::current(), "Unified optimization library margins: nominal_median_slew_ns=", stage->median_slew_ns,
               ", nominal_median_load_pf=", stage->median_load_pf, ", robust_slew_limit_ns=", stage->robust_slew_limit_ns,
-              ", fastest_stage_delay_ns=", stage->fastest_delay_ns);
+              ", fastest_stage_delay_ns=", stage->fastest_delay_ns, ", unit_buffer_delay_ns=", stage->unit_buffer_delay_ns);
   return facts;
 }
 
@@ -967,10 +968,24 @@ auto projectedPathArrivals(std::span<const Branch> branches, const ClockRouteSeg
 }
 
 auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalState& after, std::span<const NodeId> groups, double target_ns,
-                               const ClockRouteSegmentRc& rc) -> bool
+                               const ClockRouteSegmentRc& rc, double effective_skew_target_ns = 0.0) -> bool
 {
   const auto previous = projectedPathArrivals(before.branches, rc);
   const auto next = projectedPathArrivals(after.branches, rc);
+  const double effective_target = std::max(target_ns, effective_skew_target_ns);
+  const auto common = [](const ClockPathBudget& budget, const ClockEvalState& state, const auto& arrivals) {
+    const auto id = budget.common_ancestor;
+    return id != kNoNode && budget.sharesTransition(state.branches[id].signal) ? &arrivals[id] : nullptr;
+  };
+  double projected_setup_wns_floor = 0.0;
+  for (const auto& old : before.clock_paths) {
+    if (old.connectsSinks() && old.kind == FastStaTimingCheckKind::kSetup) {
+      const auto a = old.measure(previous[old.late], previous[old.early], common(old, before, previous));
+      if (std::isfinite(a.slack_ns)) {
+        projected_setup_wns_floor = std::min(projected_setup_wns_floor, a.slack_ns);
+      }
+    }
+  }
   std::vector<double> old_skews(groups.size(), target_ns);
   std::vector<double> new_skews(groups.size(), target_ns);
   double native_hold_floor = std::numeric_limits<double>::infinity();
@@ -979,6 +994,14 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
   double next_projected_hold = native_hold_floor;
   double old_excess = 0.0;
   double new_excess = 0.0;
+  struct SetupSample
+  {
+    NodeId group;
+    double before_slack_ns;
+    double after_slack_ns;
+    double slack_at_zero_skew_ns;
+  };
+  std::vector<SetupSample> setup_checks;
   for (std::size_t i = 0; i < before.clock_paths.size(); ++i) {
     const auto& old = before.clock_paths[i];
     const auto& path = after.clock_paths[i];
@@ -988,13 +1011,12 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
     if (!path.connectsSinks()) {
       return false;
     }
-    const auto common = [](const ClockPathBudget& budget, const ClockEvalState& state, const auto& arrivals) {
-      const auto id = budget.common_ancestor;
-      return id != kNoNode && budget.sharesTransition(state.branches[id].signal) ? &arrivals[id] : nullptr;
-    };
     const auto a = old.measure(previous[old.late], previous[old.early], common(old, before, previous));
     const auto b = path.measure(next[path.late], next[path.early], common(path, after, next));
-    if (b.slack_ns < std::min(0.0, a.slack_ns) - kTimingEpsilonNs) {
+    const auto group = groups[old.late];
+    if (old.kind == FastStaTimingCheckKind::kSetup) {
+      setup_checks.push_back({group, a.slack_ns, b.slack_ns, old.slack_at_zero_skew_ns});
+    } else if (b.slack_ns < std::min(0.0, a.slack_ns) - kTimingEpsilonNs) {
       return false;
     }
     if (old.kind == FastStaTimingCheckKind::kHold) {
@@ -1003,13 +1025,33 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
       next_native_hold = std::min(next_native_hold, path.timing.slack_ns);
       next_projected_hold = std::min(next_projected_hold, b.slack_ns);
     }
-    const auto group = groups[old.late];
     old_skews[group] = std::max(old_skews[group], a.skew_ns);
     new_skews[group] = std::max(new_skews[group], b.skew_ns);
     old_excess += std::max(0.0, a.skew_ns - target_ns);
     new_excess += std::max(0.0, b.skew_ns - target_ns);
   }
-  const bool preserves_hold = next_native_hold >= native_hold_floor - kTimingEpsilonNs && next_projected_hold >= projected_hold_floor - kTimingEpsilonNs;
+  const double skew_gain = std::max(0.0, std::ranges::max(old_skews) - std::ranges::max(new_skews));
+  const double domain_skew_gain = std::max(0.0, before.endpoints.skew() - after.endpoints.skew());
+  const double effective_skew_gain = std::max(skew_gain, domain_skew_gain);
+  for (const auto& check : setup_checks) {
+    const double skew_bound = std::max(effective_target, old_skews[check.group]);
+    const double slack_floor = BalancedSetupSlackFloor(check.before_slack_ns, check.slack_at_zero_skew_ns, projected_setup_wns_floor, skew_bound);
+    const double setup_tolerance
+        = before.independent_routes && effective_skew_gain > kTimingEpsilonNs && check.before_slack_ns < 0.0
+              ? kTimingEpsilonNs + std::min(0.05 * effective_skew_gain, 0.01 * std::max(old_skews[check.group], before.endpoints.skew()))
+              : kTimingEpsilonNs;
+    if (check.after_slack_ns < slack_floor - setup_tolerance) {
+      return false;
+    }
+  }
+  const auto hold_tolerance = [&](double floor) {
+    if (!(floor > 0.0) || !std::isfinite(floor) || !(skew_gain > kTimingEpsilonNs)) {
+      return kTimingEpsilonNs;
+    }
+    return std::max(kTimingEpsilonNs, std::min(0.5 * floor, 0.01 * skew_gain));
+  };
+  const bool preserves_hold = next_native_hold >= native_hold_floor - hold_tolerance(native_hold_floor)
+                              && next_projected_hold >= projected_hold_floor - hold_tolerance(projected_hold_floor);
   const bool preserves_skew = std::ranges::equal(old_skews, new_skews, [](double old, double next) { return next <= old + kTimingEpsilonNs; });
   const bool improves_skew = std::ranges::max(new_skews) < std::ranges::max(old_skews) - kTimingEpsilonNs || new_excess < old_excess - kTimingEpsilonNs;
   CTSLOG.info(Loc::current(), "Projected clock path check: clock=", before.clock_name, ", max_skew_before_ns=", std::ranges::max(old_skews),
@@ -1022,7 +1064,7 @@ auto improvesProjectedPathSkew(const ClockEvalState& before, const ClockEvalStat
 auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const ClockEvalState& after, double area_ceiling, double target_ns,
                  const ClockRouteSegmentRc& rc, double track_delay_ns, std::optional<std::size_t> padding_depth_limit = std::nullopt,
                  std::vector<double>* directed_slack_reserve = nullptr, std::vector<std::size_t>* failed_checks = nullptr,
-                 std::vector<DelayConflict>* conflicts = nullptr) -> bool
+                 std::vector<DelayConflict>* conflicts = nullptr, double effective_skew_target_ns = 0.0, bool allow_depth_relief = false) -> bool
 {
   const bool connected = std::ranges::any_of(before.clock_paths, &ClockPathBudget::connectsSinks);
   const bool balancing_paths = connected && checkpoint == Checkpoint::kSkewBalance;
@@ -1058,7 +1100,11 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
     // edge, sink population, or any directed path budget.
     const bool saves_adp
         = !before.independent_routes && after.area_um2 < before.area_um2 && after.late_rise_sum_ns * after.area_um2 < before.late_rise_sum_ns * before.area_um2;
-    if (!preserves_frontier || next_window.latest() > previous_window.latest() + kTimingEpsilonNs
+    const double skew_gain = std::max(0.0, previous_window.skew() - next_window.skew());
+    const double latest_tolerance = balancing_paths && before.independent_routes && skew_gain > kTimingEpsilonNs
+                                        ? kTimingEpsilonNs + std::min(0.1 * skew_gain, std::max(track_delay_ns, 0.01 * previous_window.skew()))
+                                        : kTimingEpsilonNs;
+    if (!preserves_frontier || next_window.latest() > previous_window.latest() + latest_tolerance
         || (balancing_paths && next_window.skew() > previous_window.skew() + kTimingEpsilonNs)
         || (delay_reduction
             && (after.late_rise_sinks != before.late_rise_sinks
@@ -1090,7 +1136,8 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
     return (reduced_count || reduced_excess || compacted) && after.full_track_violations <= before.full_track_violations
            && after.projected_slew_violations <= before.projected_slew_violations
            && std::ranges::equal(after.native_violations, before.native_violations, std::less_equal<>{})
-           && after.endpoints.generated_depth <= before.endpoints.generated_depth;
+           && (allow_depth_relief ? after.endpoints.generated_depth <= before.endpoints.generated_depth + 1U
+                                  : after.endpoints.generated_depth <= before.endpoints.generated_depth);
   }
   if (after.violations.total() != 0U || after.area_um2 > area_ceiling + 1e-9 || before.clock_paths.size() != after.clock_paths.size()) {
     CTSLOG.info(Loc::current(), "Clock checkpoint budgets rejected: clock=", before.clock_name, ", violations=", after.violations.total(),
@@ -1106,10 +1153,11 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
   if (checkpoint == Checkpoint::kSkewBalance && !connected && !PreservesEditableSubtreeSkew(before, after, target_ns)) {
     return false;
   }
-  const auto groups = connected && !delay_reduction ? ClockSkewGroups(before.clock_paths, before.branches.size()) : std::vector<NodeId>{};
+  const double effective_target = std::max(target_ns, effective_skew_target_ns);
+  const auto groups = connected ? ClockSkewGroups(before.clock_paths, before.branches.size()) : std::vector<NodeId>{};
   const auto improving_domain_target = improves_domain ? std::optional{target_ns} : std::nullopt;
   if (balancing_paths
-      && !(before.independent_routes ? improvesProjectedPathSkew(before, after, groups, target_ns, rc)
+      && !(before.independent_routes ? improvesProjectedPathSkew(before, after, groups, target_ns, rc, effective_target)
                                      : ImprovesConnectedClockPathSkew(before.clock_paths, after.clock_paths, groups, improving_domain_target))) {
     const auto original = reportConnectedTiming(before, target_ns, "Skew trial before");
     const auto proposed = reportConnectedTiming(after, target_ns, "Skew trial after");
@@ -1122,10 +1170,17 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
   std::vector<double> group_ceiling(groups.size(), target_ns);
   for (const auto& path : before.clock_paths) {
     if (!groups.empty() && path.connectsSinks()) {
-      auto& ceiling = group_ceiling[groups[path.late]];
-      ceiling = std::max(ceiling, path.timing.skew_ns);
+      const auto group = groups[path.late];
+      group_ceiling[group] = std::max(group_ceiling[group], path.timing.skew_ns);
     }
   }
+  double setup_wns_floor = 0.0;
+  for (const auto& prev : before.clock_paths) {
+    if (prev.late != kNoNode && prev.kind == FastStaTimingCheckKind::kSetup && std::isfinite(prev.timing.slack_ns)) {
+      setup_wns_floor = std::min(setup_wns_floor, prev.timing.slack_ns);
+    }
+  }
+  const double window_skew_gain = std::max(0.0, previous_window.skew() - next_window.skew());
   double setup_before = std::numeric_limits<double>::infinity();
   double setup_after = setup_before;
   std::size_t slack_witnesses = 0U;
@@ -1144,7 +1199,16 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
       continue;
     }
     const double ceiling = !groups.empty() && prev.connectsSinks() ? group_ceiling[groups[prev.late]] : std::max(target_ns, prev.timing.skew_ns);
-    const bool preserves_slack = std::isfinite(next.timing.slack_ns) && next.timing.slack_ns >= std::min(0.0, prev.timing.slack_ns) - kTimingEpsilonNs;
+    const double setup_skew_bound = !groups.empty() && prev.connectsSinks() ? std::max(effective_target, ceiling) : effective_target;
+    const bool balanced_setup
+        = (checkpoint == Checkpoint::kDelayReduction || checkpoint == Checkpoint::kSkewBalance) && prev.kind == FastStaTimingCheckKind::kSetup;
+    const double slack_floor = balanced_setup ? BalancedSetupSlackFloor(prev.timing.slack_ns, prev.slack_at_zero_skew_ns, setup_wns_floor, setup_skew_bound)
+                                              : std::min(0.0, prev.timing.slack_ns);
+    const double slack_tolerance = balancing_paths && before.independent_routes && prev.kind == FastStaTimingCheckKind::kSetup && prev.timing.slack_ns < 0.0
+                                           && window_skew_gain > kTimingEpsilonNs
+                                       ? kTimingEpsilonNs + std::min(0.05 * window_skew_gain, std::max(track_delay_ns, 0.01 * previous_window.skew()))
+                                       : kTimingEpsilonNs;
+    const bool preserves_slack = std::isfinite(next.timing.slack_ns) && next.timing.slack_ns >= slack_floor - slack_tolerance;
     const bool exceeds_skew = !delay_reduction && next.timing.skew_ns > ceiling + kTimingEpsilonNs;
     const bool drift
         = exceeds_skew && prev.connectsSinks() && !balancing_paths && prev.timing.coversRoutedDrift(next.timing, ceiling, target_ns, track_delay_ns);
@@ -1230,6 +1294,7 @@ auto makeClockEnvironment(const ClockOptContext& facts, const ClockEvalState& ev
         environment.robust_slew_limit_ns = stage->robust_slew_limit_ns;
         environment.nominal_slew_ns = stage->median_slew_ns;
         environment.min_stage_delay_ns = stage->fastest_delay_ns;
+        environment.unit_buffer_delay_ns = stage->unit_buffer_delay_ns;
       } else {
         environment.robust_slew_limit_ns = std::min(environment.robust_slew_limit_ns, effective_limit);
       }
@@ -1297,13 +1362,23 @@ auto repairMaterializedViolations(Design& candidate, ClockLayout& layout, ClockO
   return edits;
 }
 
+struct ElectricalStallState
+{
+  const std::unordered_set<std::string>* skip_nets = nullptr;
+  std::unordered_set<std::string>* stalled_nets = nullptr;
+  std::unordered_set<std::string>* dirty_nets = nullptr;
+};
+
 auto runCheckpoint(Checkpoint checkpoint, ClockTreeModel& tree, const ClockEvalState& before, double area_ceiling, LateSubtreeSearch* search,
-                   bool combine_pin_access, bool coupling_recovered, std::pair<std::size_t, std::size_t>& coupling_range) -> void
+                   bool combine_pin_access, bool coupling_recovered, std::pair<std::size_t, std::size_t>& coupling_range,
+                   const ElectricalStallState* stall = nullptr) -> void
 {
   switch (checkpoint) {
     case Checkpoint::kElectricalClosure:
       if (!tree.environment().compact_repaired_trunks) {
-        RepairClockDrv(tree, before.violations.violating_nodes);
+        const bool measured_only = !tree.environment().preserve_closure_depth;
+        RepairClockDrv(tree, before.violations.violating_nodes, measured_only, stall != nullptr ? stall->skip_nets : nullptr,
+                       stall != nullptr ? stall->stalled_nets : nullptr);
       }
       if (tree.environment().independent_routes && tree.environment().routing->hasTrackPromotion()) {
         CompactClosedRoutes(tree);
@@ -1408,8 +1483,15 @@ auto areaCeiling(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
     const auto depth = std::max<std::size_t>(2U, before.endpoints.generated_depth);
     // Budget the minimum-size cells that could feed the existing drivers
     // through two tiers. Cap that reserve by the number of non-root tiers.
-    const auto stages = std::clamp(std::ceil(drivers / (fanout * fanout)), 1.0, static_cast<double>(depth - 1U));
-    const double allowance = stage_area * stages;
+    // When global skew still exceeds the effective padding floor, allow a
+    // bounded relative area reserve for upper-trunk sizing and shared padding.
+    const auto stages = std::clamp(std::ceil(static_cast<double>(drivers) / (fanout * fanout)), 1.0, static_cast<double>(depth - 1U));
+    const double padding_bound = environment.padding_skew_bound_ns.value_or(environment.target_ns);
+    const double padding_trigger = padding_bound + environment.min_stage_delay_ns;
+    double allowance = stage_area * stages;
+    if (before.independent_routes && before.endpoints.skew() > padding_trigger + kTimingEpsilonNs) {
+      allowance = std::max(allowance, 0.05 * before.area_um2);
+    }
     double balance_budget = allowance;
     if (environment.routing->hasPinAccessObstructions()) {
       // An obstruction-constrained shared clock can reuse the actual area
@@ -1590,6 +1672,8 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     return safe;
   };
   std::vector<double> delay_area_limit(retained->size());
+  std::vector<std::optional<std::size_t>> skew_depth_limit(retained->size());
+  std::vector<std::optional<double>> skew_area_limit(retained->size());
   std::vector<bool> needs_trunk_reclamation;
   needs_trunk_reclamation.reserve(retained->size());
   for (const auto& clock : *retained) {
@@ -1600,6 +1684,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     kFull,
     kCompactTrunks,
     kRowRepair,
+    kDepthRelief,
     kPinAccess
   };
   const auto full_track_loads = [](const std::vector<ClockEvalState>& states) {
@@ -1680,11 +1765,11 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
   std::vector<bool> coupling_committed(retained->size());
   std::vector<bool> hidden_minimum(retained->size());
   const auto combine_pin_access = [&](std::size_t clock) { return !(*retained)[clock].independent_routes && hidden_minimum[clock]; };
-  const auto try_clock
-      = [&](Checkpoint checkpoint, std::size_t clock, std::size_t repair_round, std::span<const double> slack_reserve = {},
-            std::vector<double>* rejected_slack = nullptr, TrialScope scope = TrialScope::kFull, std::vector<NodeId>* exposed = nullptr,
-            bool require_count_drop = false, LateSubtreeSearch* search = nullptr, std::vector<ClockTreeEdit>* replay = nullptr, Proposal* staged = nullptr,
-            std::vector<ClockPathBudget>* witnesses = nullptr, bool* reduced = nullptr, std::span<const Proposal> peers = {}) -> EditCounts {
+  const auto try_clock = [&](Checkpoint checkpoint, std::size_t clock, std::size_t repair_round, std::span<const double> slack_reserve = {},
+                             std::vector<double>* rejected_slack = nullptr, TrialScope scope = TrialScope::kFull, std::vector<NodeId>* exposed = nullptr,
+                             bool require_count_drop = false, LateSubtreeSearch* search = nullptr, std::vector<ClockTreeEdit>* replay = nullptr,
+                             Proposal* staged = nullptr, std::vector<ClockPathBudget>* witnesses = nullptr, bool* reduced = nullptr,
+                             std::span<const Proposal> peers = {}, ElectricalStallState* stall = nullptr) -> EditCounts {
     const bool compact_repaired_trunks = scope == TrialScope::kCompactTrunks;
     const auto& before = (*retained)[clock];
     std::optional<icts::StageTimingModel> clock_timing;
@@ -1708,23 +1793,48 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     }
     std::unique_ptr<Design> clone;
     std::optional<ClockRowRepair> row_repair;
-    if (scope == TrialScope::kRowRepair) {
+    if (scope == TrialScope::kRowRepair || scope == TrialScope::kDepthRelief) {
       row_repair.emplace(*retained_design, manager.getWrapper(), foreign);
       environment.row_repair = &*row_repair;
     }
     environment.checkpoint = checkpoint;
-    // Native and projected failures share the same depth budget. A load
-    // violation is not authority to grow the tree.
-    environment.preserve_closure_depth = checkpoint == Checkpoint::kElectricalClosure;
+    // Native and projected failures share the same depth budget while
+    // same-level repairs exist. Only after both vacancy and row-neighbor
+    // repairs stall with residual materialized DRVs may kDepthRelief insert
+    // a single relief tier on the remaining violating nets.
+    environment.preserve_closure_depth = checkpoint == Checkpoint::kElectricalClosure && scope != TrialScope::kDepthRelief;
     environment.compact_repaired_trunks = compact_repaired_trunks || (checkpoint == Checkpoint::kPolish && needs_trunk_reclamation[clock]);
-    environment.padding_skew_bound_ns = environment.target_ns;
+    const double padding_bound = std::max(environment.target_ns, environment.unit_buffer_delay_ns);
+    environment.padding_skew_bound_ns = padding_bound;
+    if (checkpoint == Checkpoint::kSkewBalance && padding_bound > environment.target_ns + kTimingEpsilonNs && repair_round == 1U) {
+      CTSLOG.info(Loc::current(), "Clock skew padding floor relaxed to library unit buffer delay: clock=", before.clock_name,
+                  ", configured_target_ns=", environment.target_ns, ", unit_buffer_delay_ns=", environment.unit_buffer_delay_ns,
+                  ", effective_padding_bound_ns=", padding_bound);
+    }
     if (checkpoint == Checkpoint::kSkewBalance && !environment.independent_routes && environment.routing->hasPinAccessObstructions()
         && std::ranges::any_of(before.branches, [](const Branch& branch) { return !branch.generated && (branch.clock_gate || branch.mux_output); })) {
       // A preserved boundary cannot move to share access corridors. Allow
       // one added balancing tier, subject to measured domain and path gain.
       environment.padding_depth_limit = before.endpoints.generated_depth + 1U;
+    } else if (checkpoint == Checkpoint::kSkewBalance && environment.independent_routes
+               && before.endpoints.skew() > padding_bound + environment.min_stage_delay_ns + kTimingEpsilonNs) {
+      // Wire-dominated trees across large dies may need additional balancing
+      // tiers on early branches to equalize arrival times toward the late edge.
+      if (!skew_depth_limit[clock]) {
+        const double stage_step = std::max({environment.unit_buffer_delay_ns, environment.min_stage_delay_ns, kTimingEpsilonNs});
+        const auto extra_tiers = std::clamp<std::size_t>(static_cast<std::size_t>(std::ceil((before.endpoints.skew() - padding_bound) / stage_step)), 1U, 6U);
+        skew_depth_limit[clock] = before.endpoints.generated_depth + extra_tiers;
+      }
+      environment.padding_depth_limit = skew_depth_limit[clock];
     }
     auto area_ceiling = areaCeiling(checkpoint, before, environment, recovered_area[clock]);
+    if (checkpoint == Checkpoint::kSkewBalance && environment.independent_routes) {
+      if (!skew_area_limit[clock]) {
+        skew_area_limit[clock] = area_ceiling;
+      } else {
+        area_ceiling = std::min(area_ceiling, *skew_area_limit[clock]);
+      }
+    }
     if (!environment.independent_routes && environment.routing->hasPinAccessObstructions() && before.endpoints.skew() > environment.target_ns) {
       if (checkpoint == Checkpoint::kDelayReduction) {
         delay_area_limit[clock] = area_ceiling;
@@ -1775,7 +1885,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       if (replay) {
         tree.captureEdits();
       }
-      runCheckpoint(checkpoint, tree, before, area_ceiling, search, combine_pin_access(clock), coupling_committed[clock], coupling_range);
+      runCheckpoint(checkpoint, tree, before, area_ceiling, search, combine_pin_access(clock), coupling_committed[clock], coupling_range, stall);
       coupled = coupling_range.second > coupling_range.first;
       if (exposed && !exposed->empty()) {
         RepairClockDrv(tree, *exposed);
@@ -1990,9 +2100,10 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
         = environment.timing && rc.dbu_per_um > 0 ? environment.timing->bufferedDelayPerUm() * facts->routing->minimumRoutePitchDbu() / rc.dbu_per_um : 0.0;
     std::vector<std::size_t> failed_checks;
     std::vector<DelayConflict> conflicts;
-    bool keep = next && (!require_count_drop || (*next)[clock].violations.total() < before.violations.total())
-                && acceptClock(checkpoint, before, (*next)[clock], area_ceiling, facts->environment.target_ns, rc, track_delay_ns,
-                               environment.padding_depth_limit, rejected_slack, filterable ? &failed_checks : nullptr, &conflicts);
+    bool keep
+        = next && (!require_count_drop || (*next)[clock].violations.total() < before.violations.total())
+          && acceptClock(checkpoint, before, (*next)[clock], area_ceiling, facts->environment.target_ns, rc, track_delay_ns, environment.padding_depth_limit,
+                         rejected_slack, filterable ? &failed_checks : nullptr, &conflicts, padding_bound, scope == TrialScope::kDepthRelief);
     if (next && !preserves_setup(checkpoint, *next)) {
       if (witnesses && witnesses->empty()) {
         *witnesses = setup_witnesses(before, (*next)[clock], MeasureClockWns(*retained).setup);
@@ -2013,7 +2124,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
           const auto& peer = peers[other];
           keep = keep
                  && acceptClock(checkpoint, (*retained)[other], (*next)[other], peer.ceiling, facts->environment.target_ns, rc, peer.track_delay,
-                                peer.padding_limit);
+                                peer.padding_limit, nullptr, nullptr, nullptr, padding_bound);
         } else if (other != clock && rechecked[other]) {
           const auto& previous = (*retained)[other];
           const auto& after = (*next)[other];
@@ -2021,7 +2132,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
                  && (checkpoint == Checkpoint::kElectricalClosure || previous.violations.total() != 0U
                          ? PreservesMaterializedElectrical(previous, after)
                          : acceptClock(checkpoint == Checkpoint::kSkewBalance ? Checkpoint::kPolish : checkpoint, previous, after, previous.area_um2,
-                                       facts->environment.target_ns, rc, track_delay_ns));
+                                       facts->environment.target_ns, rc, track_delay_ns, std::nullopt, nullptr, nullptr, nullptr, padding_bound));
         }
       }
       const bool final_checkpoint = checkpoint == Checkpoint::kPolish && final_timing != nullptr;
@@ -2092,6 +2203,9 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       }
       facts->balancing_cells = std::move(previous_balancing);
       return {};
+    }
+    if (stall != nullptr && stall->dirty_nets != nullptr) {
+      *stall->dirty_nets = dirty;
     }
     if (row_repair) {
       row_repair->commit(*placement_cache);
@@ -2209,6 +2323,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       std::vector<bool> rejected(count);
       std::vector<std::vector<ClockTreeEdit>> retries(count);
       std::size_t failures = 0U;
+      const double batch_effective_target = std::max(facts->environment.target_ns, facts->environment.unit_buffer_delay_ns);
       for (std::size_t i = 0; i < count; ++i) {
         auto& p = proposals[i];
         const auto& before = (*retained)[i];
@@ -2217,7 +2332,8 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
           if (checked[i]
               && !(closure || before.violations.total() != 0U ? PreservesMaterializedElectrical(before, after)
                                                               : acceptClock(checkpoint == Checkpoint::kSkewBalance ? Checkpoint::kPolish : checkpoint, before,
-                                                                            after, before.area_um2, facts->environment.target_ns, facts->routing->rc(), 0.0))) {
+                                                                            after, before.area_um2, facts->environment.target_ns, facts->routing->rc(), 0.0,
+                                                                            std::nullopt, nullptr, nullptr, nullptr, batch_effective_target))) {
             return {};
           }
           continue;
@@ -2228,7 +2344,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
         std::vector<std::size_t> failed;
         std::vector<DelayConflict> conflicts;
         if (acceptClock(checkpoint, before, after, p.ceiling, facts->environment.target_ns, facts->routing->rc(), p.track_delay, p.padding_limit, nullptr,
-                        !can_filter || p.journal.empty() ? nullptr : &failed, &conflicts)
+                        !can_filter || p.journal.empty() ? nullptr : &failed, &conflicts, batch_effective_target)
             && witnesses[i].empty()) {
           continue;
         }
@@ -2408,17 +2524,60 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       }
       // Re-certify exposed electrical limits within this stage. Every
       // retained repair must reduce violation severity before another trial.
-      // Give each outstanding electrical observation one incremental
-      // step before requiring another count reduction. This also bounds
-      // strictly improving sequences converging to a nonzero excess.
+      // Bound consecutive equal-count excess-only rounds so structurally
+      // unrepairable nets under fixed closure depth cannot spin for hundreds
+      // of full-tree retries.
+      constexpr std::size_t max_equal_count_electrical_rounds = 8U;
       std::size_t equal_count_steps = handled[clock] && initial_violations[clock] == (*retained)[clock].violations.total() ? 1U : 0U;
       std::size_t round = handled[clock] ? 2U : 1U;
+      std::unordered_set<std::string> stalled_nets;
+      TrialScope stalled_scope = TrialScope::kFull;
+      const auto invalidate_stalled = [&](const std::unordered_set<std::string>& dirty_nets, const ClockEvalState& state) -> void {
+        if (stalled_nets.empty() || dirty_nets.empty()) {
+          return;
+        }
+        std::vector<std::pair<Point<int>, double>> edited_sites;
+        for (const auto& branch : state.branches) {
+          if (!branch.active || !branch.driver() || !dirty_nets.contains(branch.netName())) {
+            continue;
+          }
+          const double radius = branch.driverData().placement ? 20.0 * static_cast<double>(branch.driverData().placement->geometry.height_dbu) : 50000.0;
+          edited_sites.emplace_back(branch.driverData().output, radius);
+        }
+        for (NodeId id = 0; id < state.branches.size(); ++id) {
+          const auto& branch = state.branches[id];
+          if (!branch.active || !branch.driver() || !stalled_nets.contains(branch.netName())) {
+            continue;
+          }
+          bool wake = dirty_nets.contains(branch.netName());
+          if (!wake && branch.parent != kNoNode) {
+            const auto& parent = state.branches[branch.parent];
+            wake = dirty_nets.contains(parent.netName()) || std::ranges::any_of(parent.driverData().children, [&](NodeId sibling) -> bool {
+                     return state.branches[sibling].driver() && dirty_nets.contains(state.branches[sibling].netName());
+                   });
+          }
+          if (!wake) {
+            wake = std::ranges::any_of(branch.driverData().children, [&](NodeId child) -> bool {
+              return state.branches[child].driver() && dirty_nets.contains(state.branches[child].netName());
+            });
+          }
+          if (!wake) {
+            const auto output = branch.driverData().output;
+            wake = std::ranges::any_of(edited_sites, [&](const auto& site) -> bool { return ManhattanDbu(output, site.first) <= site.second; });
+          }
+          if (wake) {
+            stalled_nets.erase(branch.netName());
+          }
+        }
+      };
       for (; !closure || (*retained)[clock].violations.total() != 0U; ++round) {
         const auto& before = (*retained)[clock];
         const auto initial_count = before.violations.total();
+        const double before_skew = before.endpoints.skew();
+        const bool before_independent = before.independent_routes;
         // Exhausting the incremental budget requires a count drop on
         // the next transaction, including any retry with row movement.
-        const bool require_count_drop = closure && equal_count_steps >= initial_count;
+        const bool require_count_drop = closure && equal_count_steps >= std::min(initial_count, max_equal_count_electrical_rounds);
         const bool calibrate = checkpoint == Checkpoint::kDelayReduction && !before.independent_routes && facts->routing->hasPinAccessObstructions();
         std::vector<double> rejected_slack;
         std::vector<NodeId> exposed;
@@ -2426,16 +2585,48 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
         std::vector<ClockTreeEdit> replay;
         const bool filter = !closure && !before.independent_routes && before.has_fixed_subtree_boundary && checkpoint != Checkpoint::kSkewBalance;
         std::vector<ClockPathBudget> witnesses;
+        std::unordered_set<std::string> round_stalled;
+        std::unordered_set<std::string> round_dirty;
+        if (closure && stalled_scope != TrialScope::kFull) {
+          stalled_nets.clear();
+          stalled_scope = TrialScope::kFull;
+        }
+        ElectricalStallState full_stall{&stalled_nets, &round_stalled, &round_dirty};
         auto accepted = try_clock(checkpoint, clock, round, {}, calibrate ? &rejected_slack : nullptr, TrialScope::kFull, closure ? &exposed : nullptr,
-                                  require_count_drop, &search, filter ? &replay : nullptr, nullptr, &witnesses);
+                                  require_count_drop, &search, filter ? &replay : nullptr, nullptr, &witnesses, nullptr, {}, closure ? &full_stall : nullptr);
+        if (closure && accepted.physical > 0U) {
+          stalled_nets.merge(round_stalled);
+          invalidate_stalled(round_dirty, (*retained)[clock]);
+        }
         if (!exposed.empty()) {
+          stalled_nets.clear();
           accepted = try_clock(checkpoint, clock, round, {}, nullptr, TrialScope::kFull, &exposed, require_count_drop);
         }
         // Only after the vacancy-only pass stalls, try the same repair
         // with movable row neighbours. Score the complete transaction,
         // including the changed signal-pin locations, before committing.
         if (closure && !accepted.physical && placement_cache && retained_design->edit_constraints_resolved()) {
-          accepted = try_clock(checkpoint, clock, round, {}, nullptr, TrialScope::kRowRepair, nullptr, require_count_drop);
+          if (stalled_scope != TrialScope::kRowRepair) {
+            stalled_nets.clear();
+            stalled_scope = TrialScope::kRowRepair;
+          }
+          round_stalled.clear();
+          round_dirty.clear();
+          ElectricalStallState row_stall{&stalled_nets, &round_stalled, &round_dirty};
+          accepted = try_clock(checkpoint, clock, round, {}, nullptr, TrialScope::kRowRepair, nullptr, require_count_drop, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, {}, &row_stall);
+          if (accepted.physical > 0U) {
+            stalled_nets.merge(round_stalled);
+            invalidate_stalled(round_dirty, (*retained)[clock]);
+          }
+        }
+        // Only after all depth-preserving vacancy and row-neighbor repairs
+        // stall with residual materialized DRVs, allow one relief stage on
+        // the remaining violating nets when it strictly drops DRV count.
+        if (closure && !accepted.physical && (*retained)[clock].violations.total() != 0U) {
+          stalled_nets.clear();
+          stalled_scope = TrialScope::kDepthRelief;
+          accepted = try_clock(checkpoint, clock, round, {}, nullptr, TrialScope::kDepthRelief, nullptr, true);
         }
         if (!replay.empty() || !witnesses.empty()) {
           accepted = try_filtered(checkpoint, clock, round, rejected_slack, &search, replay, witnesses);
@@ -2446,8 +2637,16 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
         }
         edits.physical += accepted.physical;
         edits.sizing += accepted.sizing;
-        if (!closure || accepted.physical == 0U) {
+        const double skew_floor = std::max(facts->environment.target_ns, facts->environment.unit_buffer_delay_ns);
+        const double pad_trigger = skew_floor + facts->environment.min_stage_delay_ns;
+        const bool continue_reanchored_skew = checkpoint == Checkpoint::kSkewBalance && before_independent && accepted.physical != 0U && round < 3U
+                                              && (*retained)[clock].endpoints.skew() > pad_trigger + kTimingEpsilonNs
+                                              && (*retained)[clock].endpoints.skew() < before_skew - 0.05 * skew_floor;
+        if ((!closure && !continue_reanchored_skew) || accepted.physical == 0U) {
           break;
+        }
+        if (!closure) {
+          continue;
         }
         if ((*retained)[clock].violations.total() < initial_count) {
           equal_count_steps = 0U;

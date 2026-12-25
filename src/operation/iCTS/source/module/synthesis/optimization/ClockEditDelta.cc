@@ -1388,8 +1388,9 @@ auto ClockTreeModel::insertStage(std::vector<std::pair<NodeId, Branch>>& changes
   std::shared_ptr<const CoupledSnapshot> retained_limits;
   // On a directed early frontier, the placement may be feasible with a
   // faster pad whose delay fits between the early target and the late edge.
-  const bool time_limited_padding = padding && _environment->checkpoint == Checkpoint::kSkewBalance && !_environment->independent_routes
-                                    && _environment->routing->hasPinAccessObstructions() && hasConnectedClockPaths();
+  const bool independent_time_limited_padding = _environment->independent_routes && _environment->padding_depth_limit.has_value();
+  const bool time_limited_padding = padding && _environment->checkpoint == Checkpoint::kSkewBalance
+                                    && (independent_time_limited_padding || _environment->routing->hasPinAccessObstructions()) && hasConnectedClockPaths();
   // Masters are ordered by area. Two independent pads need at least two
   // copies of the cheapest master with the required unateness.
   double split_area = 0.0;

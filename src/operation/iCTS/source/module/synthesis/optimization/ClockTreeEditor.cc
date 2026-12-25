@@ -548,7 +548,12 @@ auto ClockTreeModel::protectClockPaths(std::span<const ClockPathBudget> paths, d
                                      && _environment->routing->hasSpatialCoupling();
     double hold_floor = std::numeric_limits<double>::infinity();
     double projected_hold_floor = hold_floor;
+    double setup_wns_floor = 0.0;
+    double projected_setup_wns_floor = 0.0;
     for (const auto& path : index->paths) {
+      if (path.kind == FastStaTimingCheckKind::kSetup && std::isfinite(path.timing.slack_ns)) {
+        setup_wns_floor = std::min(setup_wns_floor, path.timing.slack_ns);
+      }
       if (path.connectsSinks()) {
         const auto group = index->sink_groups[path.late];
         auto& ceiling = index->group_skew_ceiling_ns[group];
@@ -561,6 +566,9 @@ auto ClockTreeModel::protectClockPaths(std::span<const ClockPathBudget> paths, d
           const auto timing
               = path.measure(index->initial_arrivals[path.late].projected(), index->initial_arrivals[path.early].projected(), shared ? &prefix : nullptr);
           projected = std::max(projected, timing.skew_ns);
+          if (path.kind == FastStaTimingCheckKind::kSetup && std::isfinite(timing.slack_ns)) {
+            projected_setup_wns_floor = std::min(projected_setup_wns_floor, timing.slack_ns);
+          }
           if (protect_hold_margin && path.kind == FastStaTimingCheckKind::kHold) {
             hold_floor = std::min(hold_floor, path.timing.slack_ns);
             projected_hold_floor = std::min(projected_hold_floor, timing.slack_ns);
@@ -572,6 +580,8 @@ auto ClockTreeModel::protectClockPaths(std::span<const ClockPathBudget> paths, d
       index->hold_floor_ns = hold_floor;
       index->projected_hold_floor_ns = projected_hold_floor;
     }
+    index->setup_wns_floor_ns = setup_wns_floor;
+    index->projected_setup_wns_floor_ns = projected_setup_wns_floor;
   }
   _fork_path_topology_changed.resize(index->paths.size());
   _clock_paths = std::move(index);
@@ -903,7 +913,13 @@ auto ClockTreeModel::preservesClockPaths(Trial* trial, const TimingWindow& clock
       const bool checks_skew = _environment->checkpoint != Checkpoint::kDelayReduction;
       const auto affected = !limits.slack_reserve.empty() && (dirtied(path.late) || dirtied(path.early));
       const double reserve = affected ? limits.slack_reserve[check] : 0.0;
-      const double retained_floor = std::min(0.0, retained.slack_ns) + reserve;
+      const double effective_target = _environment->padding_skew_bound_ns.value_or(limits.target_ns);
+      const double setup_skew_bound = std::max(effective_target, ceiling);
+      const bool relax_setup = (_environment->checkpoint == Checkpoint::kDelayReduction || _environment->checkpoint == Checkpoint::kSkewBalance)
+                               && path.kind == FastStaTimingCheckKind::kSetup && reserve == 0.0;
+      const double retained_floor = relax_setup
+                                        ? BalancedSetupSlackFloor(retained.slack_ns, path.slack_at_zero_skew_ns, limits.setup_wns_floor_ns, setup_skew_bound)
+                                        : std::min(0.0, retained.slack_ns) + reserve;
       if (next.slack_ns < retained_floor - kTimingEpsilonNs || (checks_skew && next.skew_ns > ceiling + kTimingEpsilonNs)) {
         if (sizing_cache != nullptr) {
           sizing_cache->rejected_path_excess_ns
@@ -917,9 +933,15 @@ auto ClockTreeModel::preservesClockPaths(Trial* trial, const TimingWindow& clock
         const auto projected_before = path.measure(late_retained.projected(), early_retained.projected(), prefix ? &old_projected : nullptr);
         const auto projected_after = path.measure(late_sample.projected(), early_sample.projected(), common ? &new_projected : nullptr);
         const auto projected_ceiling = limits.projected_group_skew_ceiling_ns[limits.sink_groups[path.late]];
+        const double projected_setup_skew_bound = std::max(effective_target, projected_ceiling);
         const bool hold = path.kind == FastStaTimingCheckKind::kHold;
-        const double slack_floor
-            = std::max(hold ? limits.projected_hold_floor_ns : -std::numeric_limits<double>::infinity(), std::min(0.0, projected_before.slack_ns));
+        double slack_floor = std::min(0.0, projected_before.slack_ns);
+        if (hold) {
+          slack_floor = std::max(limits.projected_hold_floor_ns, slack_floor);
+        } else if (relax_setup) {
+          slack_floor
+              = BalancedSetupSlackFloor(projected_before.slack_ns, path.slack_at_zero_skew_ns, limits.projected_setup_wns_floor_ns, projected_setup_skew_bound);
+        }
         if (projected_after.skew_ns > projected_ceiling + kTimingEpsilonNs || projected_after.slack_ns < slack_floor - kTimingEpsilonNs
             || (hold && next.slack_ns < limits.hold_floor_ns - kTimingEpsilonNs)) {
           if (sizing_cache != nullptr) {
@@ -2217,25 +2239,44 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
   const auto* observe = insertion == nullptr ? nullptr : insertion->observe;
   std::vector<std::size_t> newly_drifted;
   std::vector<NodeId> padding_blocked;
+  const double skew_bound = _environment->padding_skew_bound_ns.value_or(_environment->target_ns);
   const bool shared_skew_deficit
       = !_environment->independent_routes && _environment->routing->hasPinAccessObstructions() && before.skew() > _environment->target_ns;
+  const bool independent_skew_deficit = _environment->independent_routes && _environment->checkpoint == Checkpoint::kSkewBalance
+                                        && _environment->padding_depth_limit.has_value() && before.skew() > skew_bound;
   const bool improves_domain_skew = (objective == Objective::kBalance || objective == Objective::kPadding || objective == Objective::kLateSubtree)
-                                    && shared_skew_deficit && after.skew() < before.skew() - kTimingEpsilonNs;
-  const bool advances_tied_early_leg = [&] {
-    if (!improves || !shared_skew_deficit || (objective != Objective::kBalance && objective != Objective::kEarlyDownsize)
-        || _environment->checkpoint != Checkpoint::kSkewBalance || !before.preservesEarlyEdges(after) || !_nodes[focus].active) {
+                                    && (shared_skew_deficit || independent_skew_deficit) && after.skew() < before.skew() - kTimingEpsilonNs;
+  const bool advances_tied_early_leg = [&]() -> bool {
+    if (!improves || (!shared_skew_deficit && !independent_skew_deficit) || _environment->checkpoint != Checkpoint::kSkewBalance) {
+      return false;
+    }
+    if (independent_skew_deficit && objective == Objective::kPadding && before.preservesEarlyEdges(after)) {
+      for (std::size_t i = 0U; i < padded.size(); ++i) {
+        const auto next = window(padded[i]);
+        const auto& old = ctx.old_padded[i];
+        if (old.preservesEarlyEdges(next) && std::ranges::any_of(std::array{2U, 3U}, [&](const auto edge) -> bool {
+              return present(before.valid & old.valid, edge) && before.max[edge] - before.min[edge] > skew_bound
+                     && old.min[edge] <= before.min[edge] + kTimingEpsilonNs && next.min[edge] > old.min[edge] + kTimingEpsilonNs;
+            })) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if ((objective != Objective::kBalance && objective != Objective::kEarlyDownsize) || !_nodes[focus].active) {
       return false;
     }
     const auto next = window(focus);
+    const double deficit_bound = shared_skew_deficit ? _environment->target_ns : skew_bound;
     // Another early leg can hold the domain minimum while this leg is
     // delayed. Each leg still has to preserve its directed path budgets.
-    return old_focus.preservesEarlyEdges(next) && std::ranges::any_of(std::array{2U, 3U}, [&](const auto edge) {
-             return present(before.valid & old_focus.valid, edge) && before.max[edge] - before.min[edge] > _environment->target_ns
+    return before.preservesEarlyEdges(after) && old_focus.preservesEarlyEdges(next) && std::ranges::any_of(std::array{2U, 3U}, [&](const auto edge) {
+             return present(before.valid & old_focus.valid, edge) && before.max[edge] - before.min[edge] > deficit_bound
                     && old_focus.min[edge] <= before.min[edge] + kTimingEpsilonNs && next.min[edge] > old_focus.min[edge] + kTimingEpsilonNs;
            });
   }();
-  const bool weakens_early_trunk
-      = objective == Objective::kEarlyDownsize && !leaf(focus) && shared_skew_deficit && _environment->checkpoint == Checkpoint::kSkewBalance;
+  const bool weakens_early_trunk = objective == Objective::kEarlyDownsize && !leaf(focus) && (shared_skew_deficit || independent_skew_deficit)
+                                   && _environment->checkpoint == Checkpoint::kSkewBalance;
   const bool useful_edit = improves && (!weakens_early_trunk || advances_tied_early_leg);
   const bool paths_preserved = (!useful_edit && (insertion == nullptr || objective != Objective::kPadding))
                                || preservesClockPaths(&trial, after, ctx.objective, source_load_trial == nullptr ? &newly_drifted : nullptr,
