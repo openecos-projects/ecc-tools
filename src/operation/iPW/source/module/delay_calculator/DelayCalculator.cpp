@@ -19,6 +19,7 @@
 #include "ArcTimingLookup.hpp"
 #include "DelayCache.hpp"
 #include "OutputLoadEstimator.hpp"
+#include "SharedDriverResultCache.hpp"
 
 #include "DataManager.hpp"
 #include "Logger.hpp"
@@ -126,7 +127,9 @@ DelayCalculator* DelayCalculator::_dc_instance = nullptr;
 
 void DelayCalculator::clearParasiticCache()
 {
-  PWDCACHE.clear();
+  // Session boundary: workers must be done using pointers to shared results.
+  SharedDriverResultCache::getInst().clear();
+  DelayCache::invalidateAllThreads();
 }
 
 }  // namespace ipw
