@@ -1,11 +1,11 @@
 #include "GeometrySnapshotWriter.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <iterator>
 #include <map>
 #include <span>
 #include <string>
@@ -58,34 +58,22 @@ struct SnapshotManifestPaths
   std::string clock_tree_strings;
 };
 
-std::vector<char> make_geometry_file_bytes(GeometryFileKind file_kind, uint32_t record_size, uint64_t record_count, const void* data,
-                                           uint64_t data_size)
-{
-  GeometryFileHeader header;
-  header.file_kind = file_kind;
-  header.record_size = record_size;
-  header.record_count = record_count;
-  header.payload_size = data_size;
-
-  std::vector<char> bytes(sizeof(header) + static_cast<size_t>(data_size));
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  if (data_size > 0) {
-    std::memcpy(bytes.data() + sizeof(header), data, static_cast<size_t>(data_size));
-  }
-  return bytes;
-}
-
-bool write_file_bytes(const std::filesystem::path& path, const std::vector<char>& bytes)
+// The same payload producer can be replayed after a reuse miss. Contiguous files
+// pass their original buffer once; composite files provide a bounded series of chunks.
+template <class Payload>
+bool write_geometry_file_direct(const std::filesystem::path& path, const GeometryFileHeader& header, const Payload& payload)
 {
   std::ofstream file(path, std::ios::binary);
-  if (!file) {
+  const auto write = [&](const void* data, size_t size) {
+    if (size != 0) {
+      file.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+    return static_cast<bool>(file);
+  };
+  if (!write(&header, sizeof(header)) || !payload(write)) {
     return false;
   }
-
-  if (bytes.empty()) {
-    return static_cast<bool>(file);
-  }
-  file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  file.close();
   return static_cast<bool>(file);
 }
 
@@ -159,15 +147,24 @@ try {
   return false;
 }
 
-bool file_bytes_equal(const std::filesystem::path& path, const std::vector<char>& bytes)
+template <class Payload>
+bool geometry_file_equal(const std::filesystem::path& path, const GeometryFileHeader& header, const Payload& payload)
 {
   std::ifstream file(path, std::ios::binary);
-  if (!file) {
-    return false;
-  }
-
-  std::vector<char> existing((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-  return existing == bytes;
+  std::array<char, 64 * 1024> buffer;
+  const auto equal = [&](const void* data, size_t size) {
+    auto* expected = static_cast<const char*>(data);
+    while (size != 0) {
+      const size_t chunk = std::min(size, buffer.size());
+      if (!file.read(buffer.data(), static_cast<std::streamsize>(chunk)) || std::memcmp(buffer.data(), expected, chunk) != 0) {
+        return false;
+      }
+      expected += chunk;
+      size -= chunk;
+    }
+    return true;
+  };
+  return equal(&header, sizeof(header)) && payload(equal) && file.peek() == std::char_traits<char>::eof() && !file.bad();
 }
 
 std::unordered_map<std::string, std::string> read_manifest_values(const std::filesystem::path& path)
@@ -195,29 +192,42 @@ std::filesystem::path resolve_manifest_path(const std::filesystem::path& output_
   return path.is_absolute() ? path : output_dir / path;
 }
 
-bool write_or_reuse_file(const std::filesystem::path& output_dir, const std::filesystem::path& epoch_dir, const std::string& file_prefix,
-                         const std::unordered_map<std::string, std::string>& previous_manifest, const std::string& key,
-                         const std::string& filename, const std::vector<char>& bytes, std::string& manifest_value,
-                         SnapshotWriteResult& result)
+struct BinarySideFiles
 {
-  const auto previous_iter = previous_manifest.find(key);
-  if (previous_iter != previous_manifest.end() && !previous_iter->second.empty()) {
-    const std::filesystem::path previous_path = resolve_manifest_path(output_dir, previous_iter->second);
-    if (file_bytes_equal(previous_path, bytes)) {
-      manifest_value = previous_iter->second;
+  const std::filesystem::path& output_dir;
+  const std::filesystem::path& epoch_dir;
+  const std::string& file_prefix;
+  const std::unordered_map<std::string, std::string>& previous_manifest;
+  SnapshotWriteResult& result;
+
+  template <class Payload>
+  bool write(const std::string& key, const char* filename, std::string& manifest_value, const GeometryFileHeader& header,
+             const Payload& payload) const
+  {
+    const auto previous = previous_manifest.find(key);
+    if (previous != previous_manifest.end() && !previous->second.empty()
+        && geometry_file_equal(resolve_manifest_path(output_dir, previous->second), header, payload)) {
+      manifest_value = previous->second;
       ++result.reused_side_file_count;
       return true;
     }
+    if (!write_geometry_file_direct(epoch_dir / filename, header, payload)) {
+      return false;
+    }
+    manifest_value = (std::filesystem::path(file_prefix) / filename).generic_string();
+    ++result.written_side_file_count;
+    return true;
   }
 
-  const std::filesystem::path path = epoch_dir / filename;
-  if (!write_file_bytes(path, bytes)) {
-    return false;
+  template <class T>
+  bool records(const std::string& key, const char* filename, std::string& manifest_value, GeometryFileKind kind,
+               std::span<const T> data) const
+  {
+    const GeometryFileHeader header{
+        .file_kind = kind, .record_size = sizeof(T), .record_count = data.size(), .payload_size = data.size_bytes()};
+    return write(key, filename, manifest_value, header, [&](auto sink) { return sink(data.data(), data.size_bytes()); });
   }
-  manifest_value = (std::filesystem::path(file_prefix) / filename).generic_string();
-  ++result.written_side_file_count;
-  return true;
-}
+};
 
 std::string sanitize_manifest_value(std::string value)
 {
@@ -392,35 +402,31 @@ bool publish_manifest(const std::filesystem::path& output_dir, const SnapshotWri
   return !error;
 }
 
-ShapeId next_shape_id_from_records(std::span<const ShapeRecord> records)
+bool write_sidmap(const BinarySideFiles& files, std::string& manifest_value, std::span<const ShapeRecord> records,
+                  std::span<const OwnerRef> owners, uint64_t count)
 {
-  ShapeId next_shape_id = 1;
-  for (const ShapeRecord& record : records) {
-    if (record.id >= next_shape_id) {
-      next_shape_id = record.id + 1;
+  const GeometryFileHeader header{.file_kind = GeometryFileKind::kSidMap,
+                                  .record_size = sizeof(GeometrySidMapRecord),
+                                  .record_count = count,
+                                  .payload_size = count * sizeof(GeometrySidMapRecord)};
+  return files.write("sidmap", "geometry.sidmap.bin", manifest_value, header, [&](auto sink) {
+    constexpr size_t kChunkRecords = 4096;
+    std::vector<GeometrySidMapRecord> chunk;
+    chunk.reserve(std::min(kChunkRecords, records.size()));
+    for (const auto& record : records) {
+      if (record.owner_index >= owners.size()) {
+        continue;
+      }
+      chunk.push_back({record.id, owners[record.owner_index]});
+      if (chunk.size() == kChunkRecords) {
+        if (!sink(chunk.data(), chunk.size() * sizeof(GeometrySidMapRecord))) {
+          return false;
+        }
+        chunk.clear();
+      }
     }
-  }
-
-  return next_shape_id;
-}
-
-std::vector<GeometrySidMapRecord> make_sidmap_records(std::span<const ShapeRecord> records, std::span<const OwnerRef> owners)
-{
-  std::vector<GeometrySidMapRecord> sidmap_records;
-  sidmap_records.reserve(records.size());
-
-  for (const ShapeRecord& record : records) {
-    if (record.owner_index >= owners.size()) {
-      continue;
-    }
-
-    GeometrySidMapRecord sidmap_record;
-    sidmap_record.shape_id = record.id;
-    sidmap_record.owner = owners[record.owner_index];
-    sidmap_records.push_back(sidmap_record);
-  }
-
-  return sidmap_records;
+    return sink(chunk.data(), chunk.size() * sizeof(GeometrySidMapRecord));
+  });
 }
 
 std::vector<GeometryViewTileRecord> make_view_tile_records(std::span<const GeometryTileSummary> summaries)
@@ -741,27 +747,26 @@ try {
   return false;
 }
 
-std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
+bool write_clock_tree(const BinarySideFiles& files, SnapshotManifestPaths& paths, const ClockTreeSnapshot& tree)
 {
-  GeometryFileHeader header;
-  header.file_kind = GeometryFileKind::kClockTreeMeta;
-  header.record_size = sizeof(ClockTreeMetaRecord);
-  header.record_count = 1;
-  const uint64_t clocks_size = snapshot.clocks.size() * sizeof(ClockRecord);
-  const uint64_t roots_size = snapshot.roots.size() * sizeof(uint32_t);
-  header.payload_size = sizeof(ClockTreeMetaRecord) + clocks_size + roots_size;
-
-  std::vector<char> bytes(sizeof(header) + header.payload_size);
-  std::memcpy(bytes.data(), &header, sizeof(header));
-  std::memcpy(bytes.data() + sizeof(header), &snapshot.meta, sizeof(ClockTreeMetaRecord));
-  if (!snapshot.clocks.empty()) {
-    std::memcpy(bytes.data() + sizeof(header) + sizeof(ClockTreeMetaRecord), snapshot.clocks.data(), static_cast<size_t>(clocks_size));
-  }
-  if (!snapshot.roots.empty()) {
-    std::memcpy(bytes.data() + sizeof(header) + sizeof(ClockTreeMetaRecord) + clocks_size, snapshot.roots.data(),
-                static_cast<size_t>(roots_size));
-  }
-  return bytes;
+  const std::span clocks{tree.clocks};
+  const std::span roots{tree.roots};
+  const GeometryFileHeader header{.file_kind = GeometryFileKind::kClockTreeMeta,
+                                  .record_size = sizeof(ClockTreeMetaRecord),
+                                  .record_count = 1,
+                                  .payload_size = sizeof(tree.meta) + clocks.size_bytes() + roots.size_bytes()};
+  const auto meta_payload = [&](auto sink) {
+    return sink(&tree.meta, sizeof(tree.meta)) && sink(clocks.data(), clocks.size_bytes()) && sink(roots.data(), roots.size_bytes());
+  };
+  return files.write("clock_tree_meta", "geometry.clock_tree.meta.bin", paths.clock_tree_meta, header, meta_payload)
+         && files.records("clock_tree_nodes", "geometry.clock_tree.nodes.bin", paths.clock_tree_nodes, GeometryFileKind::kClockTreeNodes,
+                          std::span{tree.nodes})
+         && files.records("clock_tree_edges", "geometry.clock_tree.edges.bin", paths.clock_tree_edges, GeometryFileKind::kClockTreeEdges,
+                          std::span{tree.edges})
+         && files.records("clock_tree_timing", "geometry.clock_tree.timing.bin", paths.clock_tree_timing, GeometryFileKind::kClockTreeTiming,
+                          std::span{tree.timing})
+         && files.records("clock_tree_strings", "geometry.clock_tree.strings.bin", paths.clock_tree_strings,
+                          GeometryFileKind::kClockTreeStrings, std::span{tree.strings});
 }
 
 }  // namespace
@@ -808,18 +813,23 @@ try {
     }
   } epoch{epoch_dir};
 
-  result.dirty_lod_tile_count = static_cast<uint64_t>(store.dirty_lod_tile_count());
-  store.rebuild_dirty_lod_tiles();
-  result.dirty_lod_rebuild_candidate_count = static_cast<uint64_t>(store.last_dirty_lod_rebuild_candidate_count());
-
   const std::span<const ShapeRecord> records = store.records();
+  std::vector<GeometryTileSummary> lod_summaries;
+  if (store.is_bulk_export()) {
+    result.dirty_lod_tile_count = 0;
+    result.dirty_lod_rebuild_candidate_count = 0;
+    lod_summaries = GeometryTilePyramid::build_summaries_only(records, store.lod_options());
+  } else {
+    result.dirty_lod_tile_count = static_cast<uint64_t>(store.dirty_lod_tile_count());
+    store.rebuild_dirty_lod_tiles();
+    result.dirty_lod_rebuild_candidate_count = static_cast<uint64_t>(store.last_dirty_lod_rebuild_candidate_count());
+    lod_summaries = store.lod_summaries();
+  }
   const std::span<const OwnerRef> owners = store.owners();
   const std::span<const std::byte> payloads = store.payloads();
   const std::span<const GeometryNameRecord> name_records = store.name_records();
   const std::span<const std::byte> name_payloads = store.name_payloads();
   const std::span<const GeometryDeltaEvent> delta_events = store.delta_events();
-  const std::vector<GeometrySidMapRecord> sidmap_records = make_sidmap_records(records, owners);
-  const std::vector<GeometryTileSummary> lod_summaries = store.lod_summaries();
   const std::vector<GeometryViewTileRecord> view_records = make_view_tile_records(lod_summaries);
   // The physical-layer catalog is defined exclusively by IDB-derived options.layers.
   // Geometry records may use the internal layout layer or legacy unknown layers,
@@ -850,51 +860,37 @@ try {
   meta.payload_size = result.payload_size;
   meta.name_record_count = static_cast<uint64_t>(name_records.size());
   meta.name_payload_size = static_cast<uint64_t>(name_payloads.size());
-  meta.next_shape_id = next_shape_id_from_records(records);
+  uint64_t sidmap_count = 0;
+  for (const auto& record : records) {
+    if (record.id >= meta.next_shape_id) {
+      meta.next_shape_id = record.id + 1;
+    }
+    sidmap_count += record.owner_index < owners.size();
+  }
 
   const std::string file_prefix = (std::filesystem::path("epochs") / std::to_string(result.epoch)).generic_string();
   const std::unordered_map<std::string, std::string> previous_manifest = read_manifest_values(options.output_dir / "geometry.manifest");
   SnapshotManifestPaths paths;
 
-  const bool wrote_meta = write_or_reuse_file(
-      output_dir, epoch_dir, file_prefix, previous_manifest, "meta", "geometry.meta.bin",
-      make_geometry_file_bytes(GeometryFileKind::kMeta, sizeof(GeometryMetaRecord), 1, &meta, sizeof(meta)), paths.meta, result);
-  const bool wrote_shapes = write_or_reuse_file(
-      output_dir, epoch_dir, file_prefix, previous_manifest, "shapes", "geometry.shapes.bin",
-      make_geometry_file_bytes(GeometryFileKind::kShapes, sizeof(ShapeRecord), result.shape_count, records.data(), records.size_bytes()),
-      paths.shapes, result);
-  const bool wrote_owners = write_or_reuse_file(
-      output_dir, epoch_dir, file_prefix, previous_manifest, "owners", "geometry.owners.bin",
-      make_geometry_file_bytes(GeometryFileKind::kOwners, sizeof(OwnerRef), result.owner_count, owners.data(), owners.size_bytes()),
-      paths.owners, result);
-  const bool wrote_payload = write_or_reuse_file(
-      output_dir, epoch_dir, file_prefix, previous_manifest, "payload", "geometry.payload.bin",
-      make_geometry_file_bytes(GeometryFileKind::kPayload, 1, result.payload_size, payloads.data(), payloads.size_bytes()), paths.payload,
-      result);
-  const bool wrote_names = write_or_reuse_file(
-      output_dir, epoch_dir, file_prefix, previous_manifest, "names", "geometry.names.bin",
-      make_geometry_file_bytes(GeometryFileKind::kNames, 1, name_payloads.size(), name_payloads.data(), name_payloads.size_bytes()),
-      paths.names, result);
-  const bool wrote_name_index
-      = write_or_reuse_file(output_dir, epoch_dir, file_prefix, previous_manifest, "name_index", "geometry.name_index.bin",
-                            make_geometry_file_bytes(GeometryFileKind::kNameIndex, sizeof(GeometryNameRecord), name_records.size(),
-                                                     name_records.data(), name_records.size_bytes()),
-                            paths.name_index, result);
-  const bool wrote_sidmap = write_or_reuse_file(
-      output_dir, epoch_dir, file_prefix, previous_manifest, "sidmap", "geometry.sidmap.bin",
-      make_geometry_file_bytes(GeometryFileKind::kSidMap, sizeof(GeometrySidMapRecord), sidmap_records.size(), sidmap_records.data(),
-                               static_cast<uint64_t>(sidmap_records.size() * sizeof(GeometrySidMapRecord))),
-      paths.sidmap, result);
-  const bool wrote_delta
-      = write_or_reuse_file(output_dir, epoch_dir, file_prefix, previous_manifest, "delta", "geometry.delta.bin",
-                            make_geometry_file_bytes(GeometryFileKind::kDelta, sizeof(GeometryDeltaEvent), delta_events.size(),
-                                                     delta_events.data(), delta_events.size_bytes()),
-                            paths.delta, result);
-  const bool wrote_view = write_or_reuse_file(
-      output_dir, epoch_dir, file_prefix, previous_manifest, "view", "geometry.view.bin",
-      make_geometry_file_bytes(GeometryFileKind::kView, sizeof(GeometryViewTileRecord), view_records.size(), view_records.data(),
-                               static_cast<uint64_t>(view_records.size() * sizeof(GeometryViewTileRecord))),
-      paths.view, result);
+  const BinarySideFiles files{output_dir, epoch_dir, file_prefix, previous_manifest, result};
+  if (!files.records("meta", "geometry.meta.bin", paths.meta, GeometryFileKind::kMeta, std::span<const GeometryMetaRecord>(&meta, 1))
+      || !files.records("shapes", "geometry.shapes.bin", paths.shapes, GeometryFileKind::kShapes, records)
+      || !files.records("owners", "geometry.owners.bin", paths.owners, GeometryFileKind::kOwners, owners)
+      || !files.records("payload", "geometry.payload.bin", paths.payload, GeometryFileKind::kPayload, payloads)
+      || !files.records("names", "geometry.names.bin", paths.names, GeometryFileKind::kNames, name_payloads)
+      || !files.records("name_index", "geometry.name_index.bin", paths.name_index, GeometryFileKind::kNameIndex, name_records)
+      || !write_sidmap(files, paths.sidmap, records, owners, sidmap_count)
+      || !files.records("delta", "geometry.delta.bin", paths.delta, GeometryFileKind::kDelta, delta_events)
+      || !files.records("view", "geometry.view.bin", paths.view, GeometryFileKind::kView, std::span{view_records})) {
+    return result;
+  }
+  if (options.clock_tree) {
+    // As before, publish all five clock-tree files together in this epoch, not as reuse candidates.
+    const BinarySideFiles clock_files{output_dir, epoch_dir, file_prefix, {}, result};
+    if (!write_clock_tree(clock_files, paths, *options.clock_tree)) {
+      return result;
+    }
+  }
 
   paths.layers = (std::filesystem::path(file_prefix) / "geometry.layers.txt").generic_string();
   paths.sites = (std::filesystem::path(file_prefix) / "geometry.sites.txt").generic_string();
@@ -907,33 +903,6 @@ try {
   paths.groups = (std::filesystem::path(file_prefix) / "geometry.groups.gdisplay").generic_string();
   if (options.drc) {
     paths.drc = (std::filesystem::path(file_prefix) / "geometry.drc.gdisplay").generic_string();
-  }
-  bool wrote_clock_tree = true;
-  if (options.clock_tree) {
-    const ClockTreeSnapshot& clock_tree = *options.clock_tree;
-    paths.clock_tree_meta = (std::filesystem::path(file_prefix) / "geometry.clock_tree.meta.bin").generic_string();
-    paths.clock_tree_nodes = (std::filesystem::path(file_prefix) / "geometry.clock_tree.nodes.bin").generic_string();
-    paths.clock_tree_edges = (std::filesystem::path(file_prefix) / "geometry.clock_tree.edges.bin").generic_string();
-    paths.clock_tree_timing = (std::filesystem::path(file_prefix) / "geometry.clock_tree.timing.bin").generic_string();
-    paths.clock_tree_strings = (std::filesystem::path(file_prefix) / "geometry.clock_tree.strings.bin").generic_string();
-    wrote_clock_tree
-        = write_file_bytes(output_dir / paths.clock_tree_meta, make_clock_tree_meta_bytes(clock_tree))
-          && write_file_bytes(output_dir / paths.clock_tree_nodes,
-                              make_geometry_file_bytes(GeometryFileKind::kClockTreeNodes, sizeof(ClockNodeRecord), clock_tree.nodes.size(),
-                                                       clock_tree.nodes.data(), clock_tree.nodes.size() * sizeof(ClockNodeRecord)))
-          && write_file_bytes(output_dir / paths.clock_tree_edges,
-                              make_geometry_file_bytes(GeometryFileKind::kClockTreeEdges, sizeof(ClockEdgeRecord), clock_tree.edges.size(),
-                                                       clock_tree.edges.data(), clock_tree.edges.size() * sizeof(ClockEdgeRecord)))
-          && write_file_bytes(
-              output_dir / paths.clock_tree_timing,
-              make_geometry_file_bytes(GeometryFileKind::kClockTreeTiming, sizeof(ClockTimingRecord), clock_tree.timing.size(),
-                                       clock_tree.timing.data(), clock_tree.timing.size() * sizeof(ClockTimingRecord)))
-          && write_file_bytes(output_dir / paths.clock_tree_strings,
-                              make_geometry_file_bytes(GeometryFileKind::kClockTreeStrings, 1, clock_tree.strings.size(),
-                                                       clock_tree.strings.data(), clock_tree.strings.size()));
-    if (!wrote_clock_tree) {
-      return result;
-    }
   }
 
   const bool wrote_layers = write_layer_metadata_file(output_dir / paths.layers, layers);
@@ -950,13 +919,12 @@ try {
                                     + static_cast<uint64_t>(wrote_masters) + static_cast<uint64_t>(wrote_vias)
                                     + static_cast<uint64_t>(wrote_grids) + static_cast<uint64_t>(wrote_connectivity)
                                     + static_cast<uint64_t>(wrote_nets) + static_cast<uint64_t>(wrote_buses)
-                                    + static_cast<uint64_t>(wrote_groups) + static_cast<uint64_t>(options.clock_tree.has_value()) * 5U;
+                                    + static_cast<uint64_t>(wrote_groups);
   if (options.drc && wrote_drc) {
     ++result.written_side_file_count;
   }
-  const bool wrote_files = wrote_meta && wrote_shapes && wrote_owners && wrote_payload && wrote_names && wrote_name_index && wrote_sidmap
-                           && wrote_delta && wrote_view && wrote_layers && wrote_sites && wrote_masters && wrote_vias && wrote_grids
-                           && wrote_connectivity && wrote_nets && wrote_buses && wrote_groups && wrote_drc && wrote_clock_tree;
+  const bool wrote_files = wrote_layers && wrote_sites && wrote_masters && wrote_vias && wrote_grids && wrote_connectivity
+                           && wrote_nets && wrote_buses && wrote_groups && wrote_drc;
   const bool wrote_manifest = wrote_files && publish_manifest(options.output_dir, result, paths, options);
 
   epoch.published = wrote_manifest;

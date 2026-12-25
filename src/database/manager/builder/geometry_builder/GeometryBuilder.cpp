@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cctype>
 #include <limits>
+#include <optional>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -26,6 +28,7 @@
 #include "IdbInstance.h"
 #include "IdbLayout.h"
 #include "IdbNet.h"
+#include "IdbOrientTransform.h"
 #include "IdbRegion.h"
 #include "IdbRegularWire.h"
 #include "IdbSlot.h"
@@ -486,6 +489,40 @@ OwnerRef with_via_local_name(GeometryStore& store, idb::IdbVia* via, OwnerRef ow
   return owner;
 }
 
+// Only valid for one rebuild: both the IDB names and the store's NameIds can change between builds.
+struct ViaNameCache
+{
+  struct Entry
+  {
+    std::string master_name;
+    std::optional<NameId> default_id;
+    std::unordered_map<std::string, NameId> custom_ids;
+  };
+  std::unordered_map<const idb::IdbViaMaster*, Entry> entries;
+
+  NameId get(GeometryStore& store, idb::IdbVia* via)
+  {
+    const auto* master = via->peek_instance();
+    auto [it, inserted] = entries.try_emplace(master);
+    auto& entry = it->second;
+    if (inserted) {
+      entry.master_name = master->get_name();  // IdbViaMaster returns a copy.
+    }
+    const auto& name = via->get_name();
+    if (name.empty() || name == entry.master_name) {
+      if (!entry.default_id) {
+        entry.default_id = store.add_local_name(via_local_name(via));
+      }
+      return *entry.default_id;
+    }
+    auto [custom, is_new] = entry.custom_ids.try_emplace(name);
+    if (is_new) {
+      custom->second = store.add_local_name(via_local_name(via));
+    }
+    return custom->second;
+  }
+};
+
 std::string master_local_name(idb::IdbCellMaster* master)
 {
   if (master == nullptr || master->get_name().empty()) {
@@ -928,24 +965,43 @@ uint64_t emit_gcell_grid_lines(GeometryStore& store, idb::IdbGCellGrid* gcell_gr
   return shape_count;
 }
 
-uint64_t emit_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer_shape, OwnerRef owner, uint32_t path3_prefix,
-                                uint16_t flags = 0)
+template <class Visit>
+void visit_via_rects(idb::IdbVia* via, idb::IdbCoordinate<int32_t>* origin, OwnerRef owner, Visit visit)
 {
-  if (layer_shape.get_layer() == nullptr) {
-    return 0;
+  auto* master = via->peek_instance();
+  const auto orient = via->get_orient();
+  std::optional<idb::IdbOrientTransform> transform;
+  if (orient != idb::IdbOrient::kNone && orient != idb::IdbOrient::kN_R0) {
+    transform.emplace(orient, origin, 0, 0);
   }
-
-  uint64_t shape_count = 0;
-  uint32_t rect_index = 0;
-  for (auto* rect : layer_shape.get_rect_list()) {
-    OwnerRef rect_owner = owner;
-    rect_owner.path3 = path3_prefix + rect_index++;
-    if (emit_rect_if_present(store, layer_id_from_idb(layer_shape.get_layer()), rect_from_idb(rect), rect_owner, flags) != 0) {
-      ++shape_count;
+  const auto visit_layer = [&](idb::IdbLayerShape* shape, int32_t mask, uint32_t prefix) {
+    if (!shape || !shape->get_layer()) {
+      return;
     }
-  }
-
-  return shape_count;
+    const LayerId layer = layer_id_from_idb(shape->get_layer());
+    owner.mask = mask;
+    owner.path3 = prefix;
+    for (auto* rect : shape->get_rect_list()) {
+      if (!rect) {
+        continue;  // IdbLayerShape::clone also omits null entries.
+      }
+      // Match IdbVia::place_shape: translate first, then orient about this placement.
+      idb::IdbRect placed(*rect);
+      placed.moveByStep(origin->get_x(), origin->get_y());
+      if (transform) {
+        transform->transformRect(&placed);
+      }
+      const Rect32 bbox = rect_from_idb(placed);
+      if (is_non_empty(bbox)) {
+        visit(layer, bbox, owner);
+      }
+      ++owner.path3;
+    }
+  };
+  const auto mask = via->get_mask();
+  visit_layer(master->get_bottom_layer_shape(), mask.bottom, 0U);
+  visit_layer(master->get_cut_layer_shape(), mask.cut, 1U << 30U);
+  visit_layer(master->get_top_layer_shape(), mask.top, 2U << 30U);
 }
 
 OwnerRef with_mask(OwnerRef owner, int32_t mask)
@@ -954,40 +1010,23 @@ OwnerRef with_mask(OwnerRef owner, int32_t mask)
   return owner;
 }
 
-uint64_t emit_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner, uint16_t flags = 0)
+uint64_t emit_via_shapes_at(GeometryStore& store, ViaNameCache& names, idb::IdbVia* via, idb::IdbCoordinate<int32_t>* origin,
+                            OwnerRef owner, uint16_t flags = 0)
 {
-  if (via == nullptr || via->peek_instance() == nullptr) {
+  if (!via || !origin || !via->peek_instance()) {
     return 0;
   }
-
-  owner = with_via_local_name(store, via, owner);
-  idb::IdbLayerShape bottom_shape = via->get_bottom_layer_shape();
-  idb::IdbLayerShape cut_shape = via->get_cut_layer_shape();
-  idb::IdbLayerShape top_shape = via->get_top_layer_shape();
-  return emit_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U, flags)
-         + emit_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U, flags)
-         + emit_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U, flags);
+  owner.name_id = names.get(store, via);
+  uint64_t count = 0;
+  visit_via_rects(via, origin, owner, [&](LayerId layer, Rect32 bbox, OwnerRef path) {
+    count += store.add_rect(layer, bbox, path, flags) != 0;
+  });
+  return count;
 }
 
-uint64_t emit_via_shapes_at(GeometryStore& store, idb::IdbVia* via, idb::IdbCoordinate<int32_t>* origin, OwnerRef owner)
+uint64_t emit_via_shapes(GeometryStore& store, ViaNameCache& names, idb::IdbVia* via, OwnerRef owner, uint16_t flags = 0)
 {
-  if (via == nullptr || origin == nullptr || via->peek_instance() == nullptr) {
-    return 0;
-  }
-
-  owner = with_via_local_name(store, via, owner);
-  idb::IdbLayerShape bottom_shape;
-  via->peek_instance()->get_bottom_layer_shape()->clone(bottom_shape);
-  bottom_shape.moveToLocation(origin);
-  idb::IdbLayerShape cut_shape;
-  via->peek_instance()->get_cut_layer_shape()->clone(cut_shape);
-  cut_shape.moveToLocation(origin);
-  idb::IdbLayerShape top_shape;
-  via->peek_instance()->get_top_layer_shape()->clone(top_shape);
-  top_shape.moveToLocation(origin);
-  return emit_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U)
-         + emit_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U)
-         + emit_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U);
+  return emit_via_shapes_at(store, names, via, via ? via->get_coordinate() : nullptr, owner, flags);
 }
 
 ShapeId find_shape_by_owner_path(const GeometryStore& store, OwnerType type, OwnerId owner_id, uint32_t path0, uint32_t path1,
@@ -1239,61 +1278,22 @@ void reconcile_rect_shape(GeometryStore& store, OwnerType type, OwnerId owner_id
   }
 }
 
-void reconcile_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer_shape, OwnerRef owner, uint32_t path3_prefix,
-                                 std::unordered_set<ShapeId>& seen_shape_ids, GeometrySyncResult& result, uint16_t flags = 0)
+void reconcile_via_shapes_at(GeometryStore& store, idb::IdbVia* via, idb::IdbCoordinate<int32_t>* origin, OwnerRef owner,
+                             std::unordered_set<ShapeId>& seen_shape_ids, GeometrySyncResult& result, uint16_t flags = 0)
 {
-  if (layer_shape.get_layer() == nullptr) {
+  if (!via || !origin || !via->peek_instance()) {
     return;
   }
-
-  uint32_t rect_index = 0;
-  for (auto* rect : layer_shape.get_rect_list()) {
-    OwnerRef rect_owner = owner;
-    rect_owner.path3 = path3_prefix + rect_index++;
-    const Rect32 bbox = rect_from_idb(rect);
-    if (is_non_empty(bbox)) {
-      reconcile_rect_shape(store, rect_owner.type, rect_owner.owner_id, layer_id_from_idb(layer_shape.get_layer()), bbox, rect_owner,
-                           seen_shape_ids, result, flags);
-    }
-  }
+  owner = with_via_local_name(store, via, owner);
+  visit_via_rects(via, origin, owner, [&](LayerId layer, Rect32 bbox, OwnerRef path) {
+    reconcile_rect_shape(store, path.type, path.owner_id, layer, bbox, path, seen_shape_ids, result, flags);
+  });
 }
 
 void reconcile_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner, std::unordered_set<ShapeId>& seen_shape_ids,
                           GeometrySyncResult& result, uint16_t flags = 0)
 {
-  if (via == nullptr || via->peek_instance() == nullptr) {
-    return;
-  }
-
-  owner = with_via_local_name(store, via, owner);
-  idb::IdbLayerShape bottom_shape = via->get_bottom_layer_shape();
-  idb::IdbLayerShape cut_shape = via->get_cut_layer_shape();
-  idb::IdbLayerShape top_shape = via->get_top_layer_shape();
-  reconcile_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U, seen_shape_ids, result, flags);
-  reconcile_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U, seen_shape_ids, result, flags);
-  reconcile_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U, seen_shape_ids, result, flags);
-}
-
-void reconcile_via_shapes_at(GeometryStore& store, idb::IdbVia* via, idb::IdbCoordinate<int32_t>* origin, OwnerRef owner,
-                             std::unordered_set<ShapeId>& seen_shape_ids, GeometrySyncResult& result)
-{
-  if (via == nullptr || origin == nullptr || via->peek_instance() == nullptr) {
-    return;
-  }
-
-  owner = with_via_local_name(store, via, owner);
-  idb::IdbLayerShape bottom_shape;
-  via->peek_instance()->get_bottom_layer_shape()->clone(bottom_shape);
-  bottom_shape.moveToLocation(origin);
-  idb::IdbLayerShape cut_shape;
-  via->peek_instance()->get_cut_layer_shape()->clone(cut_shape);
-  cut_shape.moveToLocation(origin);
-  idb::IdbLayerShape top_shape;
-  via->peek_instance()->get_top_layer_shape()->clone(top_shape);
-  top_shape.moveToLocation(origin);
-  reconcile_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U, seen_shape_ids, result);
-  reconcile_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U, seen_shape_ids, result);
-  reconcile_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U, seen_shape_ids, result);
+  reconcile_via_shapes_at(store, via, via ? via->get_coordinate() : nullptr, owner, seen_shape_ids, result, flags);
 }
 
 template <class EmitMetal>
@@ -1372,8 +1372,8 @@ OwnerId pin_owner_id_from_path(idb::IdbPin* pin, uint32_t path0, uint32_t path1)
   return pin->get_id() != 0 ? pin->get_id() : (static_cast<OwnerId>(path0) << 32U | path1);
 }
 
-PinPortShapeCounts emit_pin_port_shapes(GeometryStore& store, idb::IdbPin* pin, OwnerType pin_owner_type, uint32_t path0, uint32_t path1,
-                                        idb::IdbCellMaster* master = nullptr)
+PinPortShapeCounts emit_pin_port_shapes(GeometryStore& store, ViaNameCache& via_names, idb::IdbPin* pin, OwnerType pin_owner_type,
+                                        uint32_t path0, uint32_t path1, NameId master_name_id = 0)
 {
   if (pin == nullptr) {
     return {};
@@ -1401,7 +1401,7 @@ PinPortShapeCounts emit_pin_port_shapes(GeometryStore& store, idb::IdbPin* pin, 
       owner.path1 = path1;
       owner.path2 = layer_shape_index;
       owner.path3 = rect_index++;
-      owner = with_master_local_name(store, master, owner);
+      owner.name_id = master_name_id;
 
       if (emit_rect_if_present(store, layer_id_from_idb(layer_shape->get_layer()), rect_from_idb(rect), owner) != 0) {
         ++counts.port_shape_count;
@@ -1419,7 +1419,7 @@ PinPortShapeCounts emit_pin_port_shapes(GeometryStore& store, idb::IdbPin* pin, 
     owner.path0 = path0;
     owner.path1 = path1;
     owner.path2 = via_index++;
-    counts.via_shape_count += emit_via_shapes(store, via, owner);
+    counts.via_shape_count += emit_via_shapes(store, via_names, via, owner);
   }
 
   return counts;
@@ -1476,7 +1476,17 @@ void reconcile_pin_port_shapes(GeometryStore& store, idb::IdbPin* pin, OwnerType
 GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design, idb::IdbLayout& layout, GeometryStore& store) const
 {
   store.clear_preserving_shape_ids();
+  if (store.is_bulk_export()) {
+    auto* instances = design.get_instance_list();
+    auto* nets = design.get_net_list();
+    // Approximate bbox/pin/OBS rectangles per instance and metal/via rectangles per routed net.
+    const size_t instance_count = instances ? instances->get_instance_list().size() : 0;
+    const size_t net_count = nets ? nets->get_net_list().size() : 0;
+    store.reserve_for_bulk(22 * instance_count + 44 * net_count);
+  }
 
+  std::unordered_map<const idb::IdbCellMaster*, NameId> master_names;
+  ViaNameCache via_names;
   GeometryBuildResult result;
 
   if (auto* die = layout.get_die(); die != nullptr) {
@@ -1570,14 +1580,19 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
       owner.owner_id = instance_owner_id;
       owner.path0 = instance_index;
       store.add_owner_name(owner.type, owner.owner_id, instance->get_name());
-      owner = with_master_local_name(store, instance->get_cell_master(), owner);
+      auto* master = instance->get_cell_master();
+      auto [name, inserted] = master_names.try_emplace(master);
+      if (inserted) {
+        name->second = store.add_local_name(master_local_name(master));
+      }
+      owner.name_id = name->second;
       if (emit_layout_rect_if_present(store, rect_from_idb(instance->get_bounding_box()), owner) != 0) {
         ++result.instance_shape_count;
       }
 
       if (auto* halo = instance->get_halo(); halo != nullptr) {
         Rect32 bbox = rect_from_idb(halo->get_bounding_box());
-        if (instance->get_cell_master() && instance->get_cell_master()->is_block()) {
+        if (master && master->is_block()) {
           bbox = rect_from_idb(instance->get_bounding_box());
           bbox.lx -= halo->get_extend_lef();
           bbox.ly -= halo->get_extend_bottom();
@@ -1590,7 +1605,7 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
         halo_owner.owner_id = instance_owner_id;
         halo_owner.path0 = instance_index;
         store.add_owner_name(halo_owner.type, halo_owner.owner_id, instance->get_name());
-        halo_owner = with_master_local_name(store, instance->get_cell_master(), halo_owner);
+        halo_owner.name_id = owner.name_id;
         if (emit_layout_rect_if_present(store, bbox, halo_owner) != 0) {
           ++result.instance_halo_shape_count;
         }
@@ -1599,16 +1614,15 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
       if (auto* pins = instance->get_pin_list(); pins != nullptr) {
         uint32_t pin_index = 0;
         for (auto* pin : pins->get_pin_list()) {
-          const PinPortShapeCounts pin_counts = emit_pin_port_shapes(store, pin, OwnerType::kInstancePinPortShape, instance_index,
-                                                                     pin_index++, instance->get_cell_master());
+          const PinPortShapeCounts pin_counts = emit_pin_port_shapes(store, via_names, pin, OwnerType::kInstancePinPortShape,
+                                                                     instance_index, pin_index++, owner.name_id);
           result.pin_shape_count += pin_counts.port_shape_count;
           result.via_shape_count += pin_counts.via_shape_count;
         }
       }
 
-      if (instance->get_cell_master() != nullptr) {
+      if (master != nullptr) {
         store.add_owner_name(OwnerType::kObs, instance_owner_id, instance->get_name());
-        auto* master = instance->get_cell_master();
         auto* position = instance->get_coordinate();
         idb::IdbOrientTransform transform(instance->get_orient(), position, master->get_width(), master->get_height());
         uint32_t obs_layer_index = 0;
@@ -1626,7 +1640,7 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
               obs_owner.path0 = instance_index;
               obs_owner.path1 = obs_layer_index;
               obs_owner.path2 = rect_index++;
-              obs_owner = with_master_local_name(store, master, obs_owner);
+              obs_owner.name_id = owner.name_id;
               if (emit_rect_if_present(store, layer_id_from_idb(shape->get_layer()), rect_from_idb(placed), obs_owner) != 0) {
                 ++result.obs_shape_count;
               }
@@ -1643,7 +1657,7 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
   if (auto* io_pins = design.get_io_pin_list(); io_pins != nullptr) {
     uint32_t pin_index = 0;
     for (auto* pin : io_pins->get_pin_list()) {
-      const PinPortShapeCounts pin_counts = emit_pin_port_shapes(store, pin, OwnerType::kIoPinPortShape, 0, pin_index++);
+      const PinPortShapeCounts pin_counts = emit_pin_port_shapes(store, via_names, pin, OwnerType::kIoPinPortShape, 0, pin_index++);
       result.pin_shape_count += pin_counts.port_shape_count;
       result.via_shape_count += pin_counts.via_shape_count;
     }
@@ -1692,7 +1706,7 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
               via_owner.path0 = wire_index;
               via_owner.path1 = current_segment_index;
               via_owner.path2 = via_index++;
-              result.via_shape_count += emit_via_shapes(store, via, via_owner, flags);
+              result.via_shape_count += emit_via_shapes(store, via_names, via, via_owner, flags);
             }
           }
         }
@@ -1705,7 +1719,9 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
           [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
             result.net_wire_shape_count += emit_rect_if_present(store, layer, bbox, owner, flags) != 0;
           },
-          [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) { result.via_shape_count += emit_via_shapes(store, via, owner, flags); });
+          [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) {
+            result.via_shape_count += emit_via_shapes(store, via_names, via, owner, flags);
+          });
 
       ++net_index;
     }
@@ -1729,7 +1745,9 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
           [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
             result.special_net_wire_shape_count += emit_rect_if_present(store, layer, bbox, owner, flags) != 0;
           },
-          [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) { result.via_shape_count += emit_via_shapes(store, via, owner, flags); });
+          [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) {
+            result.via_shape_count += emit_via_shapes(store, via_names, via, owner, flags);
+          });
 
       ++net_index;
     }
@@ -1788,7 +1806,7 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
           owner.owner_id = fill_index;
           owner.path0 = coordinate_index++;
 
-          result.fill_shape_count += emit_via_shapes_at(store, fill->get_via()->get_via(), coordinate, owner);
+          result.fill_shape_count += emit_via_shapes_at(store, via_names, fill->get_via()->get_via(), coordinate, owner);
         }
       }
 

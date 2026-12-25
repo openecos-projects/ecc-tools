@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -360,24 +361,21 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
       }
     }
 
+    std::map<LayerId, std::vector<const ShapeRecord*>> unknown_buckets;
+    std::vector<std::vector<const ShapeRecord*>> known_buckets(layers.size());
+    for (const ShapeRecord& record : records) {
+      if (record.state != ShapeState::kAlive) continue;
+      const auto order = layer_order.find(record.layer_id);
+      if (order == layer_order.end()) unknown_buckets[record.layer_id].push_back(&record);
+      else known_buckets[order->second].push_back(&record);
+    }
     std::vector<const ShapeRecord*> alive_records;
     alive_records.reserve(records.size());
-    for (const ShapeRecord& record : records) {
-      if (record.state == ShapeState::kAlive) {
-        alive_records.push_back(&record);
-      }
+    for (const auto& [layer_id, bucket] : unknown_buckets) {
+      (void) layer_id;
+      alive_records.insert(alive_records.end(), bucket.begin(), bucket.end());
     }
-    std::stable_sort(alive_records.begin(), alive_records.end(), [&layer_order](const ShapeRecord* lhs, const ShapeRecord* rhs) {
-      const bool lhs_known = layer_order.contains(lhs->layer_id);
-      const bool rhs_known = layer_order.contains(rhs->layer_id);
-      if (lhs_known != rhs_known) {
-        return rhs_known;
-      }
-      if (!lhs_known) {
-        return lhs->layer_id < rhs->layer_id;
-      }
-      return layer_order[lhs->layer_id] < layer_order[rhs->layer_id];
-    });
+    for (const auto& bucket : known_buckets) alive_records.insert(alive_records.end(), bucket.begin(), bucket.end());
 
     ThumbnailCanvas canvas(width, height, bounds);
     for (const ShapeRecord* record : alive_records) {

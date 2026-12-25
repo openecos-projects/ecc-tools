@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "GeometryDelta.h"
@@ -63,6 +64,7 @@ struct GeometryStoreOptions
 {
   GeometrySpatialIndexOptions spatial_index;
   GeometryTilePyramidOptions lod_pyramid;
+  bool bulk_export = false;
 };
 
 class GeometryStore
@@ -71,6 +73,9 @@ class GeometryStore
   explicit GeometryStore(GeometryStoreOptions options = {});
 
   void clear();
+  bool is_bulk_export() const { return _bulk_export; }
+  const GeometryTilePyramidOptions& lod_options() const { return _lod_pyramid.options(); }
+  void reserve_for_bulk(size_t approx_shapes);
   void clear_preserving_shape_ids();
   bool replace_snapshot(std::vector<ShapeRecord> records, std::vector<OwnerRef> owners, std::vector<std::byte> payloads);
   bool replace_snapshot(std::vector<ShapeRecord> records, std::vector<OwnerRef> owners, std::vector<std::byte> payloads,
@@ -148,12 +153,25 @@ class GeometryStore
   std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> _interned_name_payloads;
   std::vector<GeometryDeltaEvent> _delta_events;
   uint64_t _next_delta_sequence = 1;
-  std::unordered_map<LayerId, std::vector<ShapeId>> _layer_index;
   GeometrySpatialIndex _spatial_index;
   GeometryTilePyramid _lod_pyramid;
   std::unordered_map<OwnerIndexKey, std::vector<ShapeId>, OwnerIndexKeyHash> _owner_index;
   std::unordered_map<OwnerShapeKey, PreservedShapeState, OwnerShapeKeyHash> _preserved_shapes_by_owner_path;
-  std::unordered_map<std::string, std::vector<OwnerIndexKey>> _name_index;
+  std::unordered_map<std::string, std::unordered_set<OwnerIndexKey, OwnerIndexKeyHash>> _name_index;
+  struct BulkNameKey {
+    OwnerType type;
+    OwnerId owner_id;
+    uint64_t name_offset;
+    bool operator==(const BulkNameKey&) const = default;
+  };
+  struct BulkNameKeyHash {
+    size_t operator()(const BulkNameKey& key) const {
+      size_t seed = OwnerIndexKeyHash{}(OwnerIndexKey{key.type, key.owner_id});
+      return seed ^ (std::hash<uint64_t>{}(key.name_offset) + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U));
+    }
+  };
+  std::unordered_set<BulkNameKey, BulkNameKeyHash> _bulk_name_keys;
+  bool _bulk_export = false;
 };
 
 }  // namespace ecc::geometry

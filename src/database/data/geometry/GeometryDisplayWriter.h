@@ -46,6 +46,7 @@ class GeometryDisplayWriter
       header(0);
       _output.write(text.data(), text.size());
       _data_offset = static_cast<uint64_t>(_output.tellp());
+      _written_bytes = _data_offset;
     } catch (...) {
       _output.exceptions(std::ios::goodbit);
       _output.close();
@@ -93,8 +94,9 @@ class GeometryDisplayWriter
     auto bytes = nlohmann::json::to_msgpack(value);
     if (bytes.size() > 64 * 1024 * 1024)
       throw std::runtime_error("Geometry display record exceeds 64 MiB");
-    _offsets.push_back(static_cast<uint64_t>(_output.tellp()) - _data_offset);
+    _offsets.push_back(_written_bytes - _data_offset);
     _output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    _written_bytes += bytes.size();
     ++_count;
   }
 
@@ -104,7 +106,7 @@ class GeometryDisplayWriter
       throw std::runtime_error("Geometry display already published");
     uint64_t index = 0;
     if (_encoding == Encoding::kRecords) {
-      index = static_cast<uint64_t>(_output.tellp());
+      index = _written_bytes;
       _offsets.push_back(index - _data_offset);
       for (uint64_t offset : _offsets)
         integer(offset, 8);
@@ -155,6 +157,7 @@ class GeometryDisplayWriter
   std::ofstream _output;
   uint32_t _metadata_size = 0;
   uint64_t _data_offset = 0;
+  uint64_t _written_bytes = 0;
   uint64_t _count = 0;
   std::vector<uint64_t> _offsets;
   bool _finished = false;

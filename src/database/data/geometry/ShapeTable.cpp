@@ -7,11 +7,14 @@ namespace ecc::geometry {
 RecordIndex ShapeTable::insert_bytes(ShapeRecord record, const void* payload, uint32_t payload_size)
 {
   record.bbox = normalize(record.bbox);
+  record.reserved_padding0 = 0;
   append_payload(record, payload, payload_size);
 
   const RecordIndex index = static_cast<RecordIndex>(_records.size());
   _records.push_back(record);
-  _id_to_index[record.id] = index;
+  if (_maintain_id_index) {
+    _id_to_index[record.id] = index;
+  }
   return index;
 }
 
@@ -24,6 +27,7 @@ bool ShapeTable::update_bytes(ShapeId id, ShapeRecord record, const void* payloa
 
   record.id = id;
   record.bbox = normalize(record.bbox);
+  record.reserved_padding0 = 0;
   append_payload(record, payload, payload_size);
   *existing = record;
   return true;
@@ -51,10 +55,11 @@ void ShapeTable::clear()
 bool ShapeTable::replace_snapshot(std::vector<ShapeRecord> records, std::vector<std::byte> payloads)
 {
   std::unordered_map<ShapeId, RecordIndex> id_to_index;
+  if (_maintain_id_index) id_to_index.reserve(records.size());
 
   for (RecordIndex index = 0; index < records.size(); ++index) {
     ShapeRecord& record = records[index];
-    if (record.id == 0 || id_to_index.contains(record.id)) {
+    if (record.id == 0 || (_maintain_id_index && id_to_index.contains(record.id))) {
       return false;
     }
 
@@ -64,7 +69,8 @@ bool ShapeTable::replace_snapshot(std::vector<ShapeRecord> records, std::vector<
     }
 
     record.bbox = normalize(record.bbox);
-    id_to_index[record.id] = index;
+    record.reserved_padding0 = 0;
+    if (_maintain_id_index) id_to_index[record.id] = index;
   }
 
   _records = std::move(records);
@@ -73,24 +79,31 @@ bool ShapeTable::replace_snapshot(std::vector<ShapeRecord> records, std::vector<
   return true;
 }
 
+void ShapeTable::reserve(size_t record_count, size_t payload_bytes)
+{
+  _records.reserve(record_count);
+  _payloads.reserve(payload_bytes);
+  if (_maintain_id_index) _id_to_index.reserve(record_count);
+}
+
 const ShapeRecord* ShapeTable::find(ShapeId id) const
 {
   const auto iter = _id_to_index.find(id);
-  if (iter == _id_to_index.end()) {
-    return nullptr;
+  if (iter != _id_to_index.end()) return &_records[iter->second];
+  if (!_maintain_id_index) {
+    for (const ShapeRecord& record : _records) if (record.id == id) return &record;
   }
-
-  return &_records[iter->second];
+  return nullptr;
 }
 
 ShapeRecord* ShapeTable::find_mutable(ShapeId id)
 {
   const auto iter = _id_to_index.find(id);
-  if (iter == _id_to_index.end()) {
-    return nullptr;
+  if (iter != _id_to_index.end()) return &_records[iter->second];
+  if (!_maintain_id_index) {
+    for (ShapeRecord& record : _records) if (record.id == id) return &record;
   }
-
-  return &_records[iter->second];
+  return nullptr;
 }
 
 std::span<const ShapeRecord> ShapeTable::records() const

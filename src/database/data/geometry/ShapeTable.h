@@ -14,6 +14,9 @@ namespace ecc::geometry {
 class ShapeTable
 {
  public:
+  explicit ShapeTable(bool maintain_id_index = true) : _maintain_id_index(maintain_id_index) {}
+
+  void reserve(size_t record_count, size_t payload_bytes);
   template <typename Payload>
   RecordIndex insert(ShapeRecord record, const Payload& payload)
   {
@@ -44,6 +47,7 @@ class ShapeTable
   std::vector<ShapeRecord> _records;
   std::vector<std::byte> _payloads;
   std::unordered_map<ShapeId, RecordIndex> _id_to_index;
+  bool _maintain_id_index = true;
 };
 
 }  // namespace ecc::geometry

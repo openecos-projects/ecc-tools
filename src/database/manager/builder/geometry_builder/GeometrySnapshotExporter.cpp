@@ -34,7 +34,7 @@ SnapshotWriteResult export_geometry_snapshot(idb::IdbDesign& design, idb::IdbLay
     return {};
   }
 
-  GeometryStore store;
+  GeometryStore store(GeometryStoreOptions{.bulk_export = true});
   GeometryBuilder builder;
   builder.rebuild_from_design(design, layout, store);
 
