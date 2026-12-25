@@ -32,6 +32,7 @@
 
 namespace idb {
 class IdbLayer;
+class IdbTrackGridList;
 class IdbVia;
 class IdbLayerRouting;
 class IdbLayerCut;
@@ -181,6 +182,8 @@ class RTInterface
 #endif
 
  private:
+  static void importTrackAxis(RoutingLayer& layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList* records);
+  static void backfillTrackAxis(RoutingLayer& layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList& records);
   friend class GlobalRouter;
   friend class DetailedRouter;
   friend struct DRRefinementImpl;

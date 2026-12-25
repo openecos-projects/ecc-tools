@@ -172,6 +172,7 @@ class PAFixedGeometry
   void build(std::vector<PAFixedShape> shapes);
   void swapShapes(std::vector<PAFixedShape>& shapes) { _shape_list.swap(shapes); }
   void ensureIndex(bool include_cut);
+  void appendLayerHits(bool is_routing, int32_t layer_idx, const PlanarRect& region, std::vector<size_t>& hits) const;
   std::vector<size_t> query(const std::vector<LayerRect>& region_list, bool include_cut,
                             const std::vector<std::vector<int32_t>>* routing_adjacent_cuts = nullptr) const;
 

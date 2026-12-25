@@ -411,9 +411,8 @@ std::vector<LayerCoord> EarlyRouter::getAccessCoordList(ERModel& er_model, std::
     while (ur_y % manufacture_grid != 0) {
       ur_y--;
     }
-    RoutingLayer& curr_routing_layer = routing_layer_list[curr_layer_idx];
-    std::vector<int32_t> x_track_list = RTUTIL.getScaleList(ll_x, ur_x, curr_routing_layer.getXTrackGridList());
-    std::vector<int32_t> y_track_list = RTUTIL.getScaleList(ll_y, ur_y, curr_routing_layer.getYTrackGridList());
+    const auto x_track_list = RTDM.getLandingTracks(curr_layer_idx, true, ll_x, ur_x);
+    const auto y_track_list = RTDM.getLandingTracks(curr_layer_idx, false, ll_y, ur_y);
     std::vector<int32_t> x_shape_list;
     {
       x_shape_list.emplace_back(ll_x);
@@ -464,9 +463,9 @@ std::vector<LayerCoord> EarlyRouter::getAccessCoordList(ERModel& er_model, std::
   }
   {
     PlanarRect die_valid_rect = die.get_real_rect();
-    int32_t shrinked_size = RTDM.getOnlyPitch();
-    if (RTUTIL.hasShrinkedRect(die_valid_rect, shrinked_size)) {
-      die_valid_rect = RTUTIL.getShrinkedRect(die_valid_rect, shrinked_size);
+    const auto pitch = RTDM.getLayerPitch(curr_layer_idx);
+    if (RTUTIL.hasShrinkedRect(die_valid_rect, pitch)) {
+      die_valid_rect = RTUTIL.getShrinkedRect(die_valid_rect, pitch);
     }
     std::vector<LayerCoord> new_layer_coord_list;
     for (LayerCoord& layer_coord : layer_coord_list) {
@@ -772,33 +771,13 @@ void EarlyRouter::uploadAccessPatch(ERModel& er_model)
   std::map<int32_t, PlanarRect>& layer_enclosure_map = RTDM.getDatabase().get_layer_enclosure_map();
   int32_t bottom_routing_layer_idx = RTDM.getConfig().bottom_routing_layer_idx;
   int32_t top_routing_layer_idx = RTDM.getConfig().top_routing_layer_idx;
-  int32_t only_pitch = RTDM.getOnlyPitch();
 
   for (ERNet& er_net : er_model.get_er_net_list()) {
     for (ERPin& er_pin : er_net.get_er_pin_list()) {
       PlanarCoord access_coord = er_pin.get_access_point().get_real_coord();
       int32_t curr_layer_idx = er_pin.get_access_point().get_layer_idx();
-      {
-        RoutingLayer& routing_layer = routing_layer_list[curr_layer_idx];
-        std::vector<int32_t> x_track_list
-            = RTUTIL.getScaleList(access_coord.get_x() - only_pitch, access_coord.get_x() + only_pitch, routing_layer.getXTrackGridList());
-        std::vector<int32_t> y_track_list
-            = RTUTIL.getScaleList(access_coord.get_y() - only_pitch, access_coord.get_y() + only_pitch, routing_layer.getYTrackGridList());
-
-        int32_t min_distance = INT_MAX;
-        PlanarCoord best_coord = access_coord;
-        for (int32_t x : x_track_list) {
-          for (int32_t y : y_track_list) {
-            PlanarCoord track_coord(x, y);
-            int32_t distance = RTUTIL.getManhattanDistance(access_coord, track_coord);
-            if (distance < min_distance) {
-              min_distance = distance;
-              best_coord = track_coord;
-            }
-          }
-        }
-        access_coord = best_coord;
-      }
+      access_coord.set_x(RTDM.getNearestLandingTrack(curr_layer_idx, true, access_coord.get_x()));
+      access_coord.set_y(RTDM.getNearestLandingTrack(curr_layer_idx, false, access_coord.get_y()));
       int32_t min_layer_idx = curr_layer_idx;
       int32_t max_layer_idx = curr_layer_idx;
       {
@@ -1126,27 +1105,7 @@ EXTLayerRect EarlyRouter::getSearchRect(LayerCoord& first_coord, LayerCoord& sec
 
 std::vector<LayerRect> EarlyRouter::getCrossingWireList(EXTLayerRect& search_rect)
 {
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-
-  RoutingLayer& routing_layer = routing_layer_list[search_rect.get_layer_idx()];
-  int32_t half_wire_width = routing_layer.get_min_width() / 2;
-
-  int32_t real_ll_x = search_rect.get_real_ll_x();
-  int32_t real_ll_y = search_rect.get_real_ll_y();
-  int32_t real_ur_x = search_rect.get_real_ur_x();
-  int32_t real_ur_y = search_rect.get_real_ur_y();
-
-  std::vector<LayerRect> wire_list;
-  if (routing_layer.isPreferH()) {
-    for (int32_t y : RTUTIL.getScaleList(real_ll_y, real_ur_y, routing_layer.getYTrackGridList())) {
-      wire_list.emplace_back(real_ll_x, y - half_wire_width, real_ur_x, y + half_wire_width, search_rect.get_layer_idx());
-    }
-  } else {
-    for (int32_t x : RTUTIL.getScaleList(real_ll_x, real_ur_x, routing_layer.getXTrackGridList())) {
-      wire_list.emplace_back(x - half_wire_width, real_ll_y, x + half_wire_width, real_ur_y, search_rect.get_layer_idx());
-    }
-  }
-  return wire_list;
+  return RTDM.getCrossingWireList(search_rect);
 }
 
 bool EarlyRouter::isAccess(LayerRect& wire, std::vector<PlanarRect>& obs_rect_list)
@@ -2371,18 +2330,13 @@ void EarlyRouter::routeERPanel(ERModel& er_model, ERPanel& er_panel)
       RTUTIL.swapByCMP(ll_rect, ur_rect, [](PlanarRect& a, PlanarRect& b) { return CmpPlanarCoordByXASC()(a.getMidPoint(), b.getMidPoint()); });
       std::vector<int32_t> ll_scale_list = RTUTIL.getScaleList(ll_rect.get_ll_x(), ll_rect.get_ur_x(), x_track_grid_list);
       std::vector<int32_t> ur_scale_list = RTUTIL.getScaleList(ur_rect.get_ll_x(), ur_rect.get_ur_x(), x_track_grid_list);
-      auto ll_iter = ll_scale_list.rbegin();
-      auto ur_iter = ur_scale_list.begin();
-      while (ll_iter != ll_scale_list.rend() && ur_iter != ur_scale_list.end()) {
-        if (*ll_iter != *ur_iter) {
-          break;
-        }
-        ++ll_iter;
-        ++ur_iter;
-      }
-      int32_t ll_x = *ll_iter;
-      int32_t ur_x = *ur_iter;
+      const auto endpoints = RTUTIL.getTrackEndpoints(ll_scale_list, ur_scale_list);
+      if (!endpoints)
+        continue;
+      const auto [ll_x, ur_x] = *endpoints;
       std::vector<int32_t> scale_list = RTUTIL.getScaleList(ll_rect.get_ll_y(), ll_rect.get_ur_y(), y_track_grid_list);
+      if (scale_list.empty())
+        continue;
       int32_t y = scale_list[ll_x % scale_list.size()];
       er_panel.get_net_detailed_result_map()[net_idx].emplace_back(LayerCoord(ll_x, y, layer_idx), LayerCoord(ur_x, y, layer_idx));
 
@@ -2390,18 +2344,13 @@ void EarlyRouter::routeERPanel(ERModel& er_model, ERPanel& er_panel)
       RTUTIL.swapByCMP(ll_rect, ur_rect, [](PlanarRect& a, PlanarRect& b) { return CmpPlanarCoordByYASC()(a.getMidPoint(), b.getMidPoint()); });
       std::vector<int32_t> ll_scale_list = RTUTIL.getScaleList(ll_rect.get_ll_y(), ll_rect.get_ur_y(), y_track_grid_list);
       std::vector<int32_t> ur_scale_list = RTUTIL.getScaleList(ur_rect.get_ll_y(), ur_rect.get_ur_y(), y_track_grid_list);
-      auto ll_iter = ll_scale_list.rbegin();
-      auto ur_iter = ur_scale_list.begin();
-      while (ll_iter != ll_scale_list.rend() && ur_iter != ur_scale_list.end()) {
-        if (*ll_iter != *ur_iter) {
-          break;
-        }
-        ++ll_iter;
-        ++ur_iter;
-      }
-      int32_t ll_y = *ll_iter;
-      int32_t ur_y = *ur_iter;
+      const auto endpoints = RTUTIL.getTrackEndpoints(ll_scale_list, ur_scale_list);
+      if (!endpoints)
+        continue;
+      const auto [ll_y, ur_y] = *endpoints;
       std::vector<int32_t> scale_list = RTUTIL.getScaleList(ll_rect.get_ll_x(), ll_rect.get_ur_x(), x_track_grid_list);
+      if (scale_list.empty())
+        continue;
       int32_t x = scale_list[ll_y % scale_list.size()];
       er_panel.get_net_detailed_result_map()[net_idx].emplace_back(LayerCoord(x, ll_y, layer_idx), LayerCoord(x, ur_y, layer_idx));
     }

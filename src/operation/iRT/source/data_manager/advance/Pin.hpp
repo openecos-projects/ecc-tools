@@ -62,6 +62,11 @@ class Pin
   std::vector<AccessPoint>& get_candidate_access_point_list() { return _candidate_access_point_list; }
   const std::vector<AccessPoint>& get_candidate_access_point_list() const { return _candidate_access_point_list; }
   size_t get_early_candidate_access_point_count() const { return _early_candidate_access_point_count; }
+  bool get_pa_conflict_risk() const { return _pa_conflict_risk; }
+  void set_pa_conflict_risk(bool risk) { _pa_conflict_risk = risk; }
+  auto& get_conflict_candidate_access_point_list() { return _conflict_candidate_access_point_list; }
+  const auto& get_conflict_candidate_access_point_list() const { return _conflict_candidate_access_point_list; }
+  void set_conflict_candidate_access_point_list(std::vector<AccessPoint> points) { _conflict_candidate_access_point_list = std::move(points); }
   // setter
   void set_pin_idx(const int32_t pin_idx) { _pin_idx = pin_idx; }
   void set_pin_name(const std::string& pin_name) { _pin_name = pin_name; }
@@ -96,6 +101,8 @@ class Pin
   int32_t _orient = -1;
   PlanarCoord _inst_origin;
   std::string _local_pin_name;
+  bool _pa_conflict_risk = false;
+  std::vector<AccessPoint> _conflict_candidate_access_point_list;
   bool _is_core = false;
   bool _is_macro = false;
   bool _is_pad = false;

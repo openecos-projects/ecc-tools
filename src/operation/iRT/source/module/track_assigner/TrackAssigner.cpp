@@ -129,7 +129,7 @@ TANet TrackAssigner::convertToTANet(Net& net)
 
 void TrackAssigner::setTAComParam(TAModel& ta_model)
 {
-  int32_t cost_unit = RTDM.getOnlyPitch();
+  int32_t cost_unit = RTDM.getReferencePitch();
   double prefer_wire_unit = 1;
   double non_prefer_wire_unit = 2.5 * prefer_wire_unit;
   double fixed_rect_unit = 4 * non_prefer_wire_unit * cost_unit;
@@ -448,17 +448,10 @@ void TrackAssigner::initTATaskList(TAModel& ta_model, TAPanel& ta_panel)
         RTUTIL.swapByCMP(ll_rect, ur_rect, [](PlanarRect& a, PlanarRect& b) { return CmpPlanarCoordByXASC()(a.getMidPoint(), b.getMidPoint()); });
         std::vector<int32_t> ll_scale_list = RTUTIL.getScaleList(ll_rect.get_ll_x(), ll_rect.get_ur_x(), x_track_grid_list);
         std::vector<int32_t> ur_scale_list = RTUTIL.getScaleList(ur_rect.get_ll_x(), ur_rect.get_ur_x(), x_track_grid_list);
-        auto ll_iter = ll_scale_list.rbegin();
-        auto ur_iter = ur_scale_list.begin();
-        while (ll_iter != ll_scale_list.rend() && ur_iter != ur_scale_list.end()) {
-          if (*ll_iter != *ur_iter) {
-            break;
-          }
-          ++ll_iter;
-          ++ur_iter;
-        }
-        int32_t ll_x = *ll_iter;
-        int32_t ur_x = *ur_iter;
+        const auto endpoints = RTUTIL.getTrackEndpoints(ll_scale_list, ur_scale_list);
+        if (!endpoints)
+          continue;
+        const auto [ll_x, ur_x] = *endpoints;
         for (int32_t y : RTUTIL.getScaleList(ll_rect.get_ll_y(), ll_rect.get_ur_y(), y_track_grid_list)) {
           ta_group_list.front().get_coord_list().emplace_back(ll_x, y, layer_idx);
           ta_group_list.back().get_coord_list().emplace_back(ur_x, y, layer_idx);
@@ -467,22 +460,17 @@ void TrackAssigner::initTATaskList(TAModel& ta_model, TAPanel& ta_panel)
         RTUTIL.swapByCMP(ll_rect, ur_rect, [](PlanarRect& a, PlanarRect& b) { return CmpPlanarCoordByYASC()(a.getMidPoint(), b.getMidPoint()); });
         std::vector<int32_t> ll_scale_list = RTUTIL.getScaleList(ll_rect.get_ll_y(), ll_rect.get_ur_y(), y_track_grid_list);
         std::vector<int32_t> ur_scale_list = RTUTIL.getScaleList(ur_rect.get_ll_y(), ur_rect.get_ur_y(), y_track_grid_list);
-        auto ll_iter = ll_scale_list.rbegin();
-        auto ur_iter = ur_scale_list.begin();
-        while (ll_iter != ll_scale_list.rend() && ur_iter != ur_scale_list.end()) {
-          if (*ll_iter != *ur_iter) {
-            break;
-          }
-          ++ll_iter;
-          ++ur_iter;
-        }
-        int32_t ll_y = *ll_iter;
-        int32_t ur_y = *ur_iter;
+        const auto endpoints = RTUTIL.getTrackEndpoints(ll_scale_list, ur_scale_list);
+        if (!endpoints)
+          continue;
+        const auto [ll_y, ur_y] = *endpoints;
         for (int32_t x : RTUTIL.getScaleList(ll_rect.get_ll_x(), ll_rect.get_ur_x(), x_track_grid_list)) {
           ta_group_list.front().get_coord_list().emplace_back(x, ll_y, layer_idx);
           ta_group_list.back().get_coord_list().emplace_back(x, ur_y, layer_idx);
         }
       }
+      if (ta_group_list.front().get_coord_list().empty() || ta_group_list.back().get_coord_list().empty())
+        continue;
       TATask* ta_task = new TATask();
       ta_task->set_net_idx(ta_net.get_net_idx());
       ta_task->set_task_idx(static_cast<int32_t>(ta_task_list.size()));
@@ -1328,8 +1316,9 @@ void TrackAssigner::addViolationToGraph(TAPanel& ta_panel, Violation& violation)
   }
   LayerRect searched_rect = violation.get_violation_shape().get_real_rect();
   std::vector<Segment<LayerCoord>> overlap_segment_list;
+  const auto pitch = RTDM.getViolationPitch(violation);
   while (true) {
-    searched_rect.set_rect(RTUTIL.getEnlargedRect(searched_rect, RTDM.getOnlyPitch()));
+    searched_rect.set_rect(RTUTIL.getEnlargedRect(searched_rect, pitch));
     if (violation.get_is_routing()) {
       searched_rect.set_layer_idx(violation.get_violation_shape().get_layer_idx());
     } else {

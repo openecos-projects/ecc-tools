@@ -14,7 +14,7 @@ DR 使用 PA 已确定的 AP 及 via 约束，不负责重新生成或选择 PA 
 | 连通分量与任务 | initDRTaskList、buildNetTaskList | DRConnectivity、DRTaskComponent、DRTask、DRGroup |
 | 图搜索与 via 约束 | routeDRNet、routeDRTask、expandSearching、getRoutingSegmentList | DRRouteState、DRNode、AccessPoint |
 | Patch 生成与接受 | patchDRTask、getCandidatePatchList、getCompactPatchList、selectPatch、isPatchImprovement、updateTaskPatch | DRPatchState、DRPatch、std::optional<int32_t> 候选下标 |
-| 几何投影与 DRC 输入 | buildFixedRect、buildDRBoxGraph、buildDRShapeIndex、getRouteViolationList、getPatchViolationList | DRFixedGeometry、DRNodeNetState、DRShapeIndex、DETask |
+| 几何投影与 DRC 输入 | buildFixedRect、buildDRBoxGraph、buildPatchInput、getRouteViolationList、checkPatchArea | DRFixedGeometry、DRNodeNetState、DRShapeIndex、DETask |
 | 快照、汇总与发布 | updateBestResult、selectBestResult、updateDRModel、uploadDRModel、freeDRBox | DRBoxResult、DRModelResult |
 
 ## 2. 整体运行流程
@@ -210,23 +210,24 @@ grid、wire_width、max_candidate_patch_num 必须为正。DRPatch 不再维护 
 
 | selectPatch 情况 | 当前行为 |
 | --- | --- |
-| 多边形面积已足够 | kNone，不添加 patch |
-| 普通候选中有改善，包括唯一候选 | kImproved，接受第一个改善候选，不生成宽候选 |
-| 普通无候选或全部不改善 | 尝试宽候选，只检查新增宽候选，包括唯一宽候选 |
-| 两阶段全部不改善 | kNone，不添加 patch，保留违例供后续重布处理 |
-| 真实缺面积且两阶段均无候选 | 立即报错，不静默跳过 |
+| 多边形面积已足够 | 不添加 patch |
+| 当前窗口中有效 minimum-area 数为零 | 跳过这组候选的逐个验证，普通候选失败后仍独立检查宽候选窗口 |
+| 普通候选中有改善 | 优先违例最少者，同数按 CmpDRPatch 选择，零违例直接返回 |
+| 普通无候选或全部不改善 | 尝试宽候选，只检查新增宽候选 |
+| 两阶段均无改善 | 不添加 patch，保留违例供后续重布处理 |
 
 候选数量不影响接受条件；零代价只是预筛，不代表真实 DRC 通过。
 isBoxMinAreaViolation 与 PA 同名、同语义：minimum-area 且与 box 开重叠，当前 net 由 searchViolation 单独选择。
 `isPatchImprovement` 改为 PA 的按类型计数规则：其他环境及跨 net 违例不能增加，有效 minimum-area 在存在时必须减少。
 不再要求环境违例集合子集；所有候选都必须满足改善条件，不允许唯一候选或最终最优候选绕过检查。
 
-`buildPatchDETask` 从原 getPatchViolationList 抽出，保留 fixed、owner/env 索引取数、对象顺序和 checked nets；后者只负责执行。
-Patch DRC 用工作区已接受 patch 替代当前 net 的本地旧 patch，仍保留借用环境 patch。
-普通 `initSinglePatchTask` 根据当前 net 几何生成检查窗口；final-min-area 使用显式窗口重载，检查局部 box 的所有 routing layer。
-两种入口完成任务初始化后，共用 `patchDRTask(DRBox&)` 的违例搜索、候选修补与结果发布流程。
-selectPatch 按需构建一次输入和基线；只临时 push/pop 候选指针，不再 push/pop 工作区 patch。
-普通候选指针在宽候选合并扩容前已经弹出，工作区在整个选择期间保持稳定，DETask 不跨正式接受保存。
+`buildPatchInput` 按窗口查询 DRFixedGeometry，将命中项映射到 box 缓存中的位置，依次取环境和按 net 排序的 pin。
+只有完整、有序的环境输入可以复用 box 的 env_cache_key。子集使用独立的 key，同组候选共享局部 cluster 缓存。
+env 和 routed 两个索引分别按窗口取数。每个命中对象缓存完整的转换结果，跨层 via 即使只命中一个矩形也保留所有几何。
+先按 net 输出 segment，再按 net 输出 patch。同一 net 内先环境后本地，当前 net 的待发布 patch 之后预留候选位置。
+普通 `initSinglePatchTask` 保留所有命中 net 的聚类上下文，局部修复可仅取当前 net 的结果，两者保留窗口内所有固定形状。
+`selectPatch` 分别计算普通和宽候选的窗口及基线，只替换当前组的候选位置。
+每个候选后缀记录包围盒和最优排序项。若改善后只剩后续候选无法影响的原有标记，且后续排序无优势，则提前返回。
 待修列表在初始化时取得，不在每次接受后整体刷新；新接受 patch 参与下一条违例的候选 DRC，但任务末尾才投影 graph 并重建 net 索引。
 `updateTaskPatch` 在 owner patch 向量可能扩容前 removeNet，追加工作区 patch 后重建该 net 索引。
 graph 只增加本次工作区 patch 的贡献，不重新投影 owner 中已发布的旧 patch；清理时按 owner 列表逐项撤销。
@@ -242,7 +243,10 @@ graph 只增加本次工作区 patch 的贡献，不重新投影 owner 中已发
 | DRShapeIndex.env_shape_index | 借用环境 segment/patch 的原始形状副本和对象指针，外加固定矩形与环境形状的膨胀 halo | 建图时批量 build，box 求解期间只读；halo 用于 patch fixed 代价评分，不能作为 DRC 输入 |
 | DRShapeIndex.routed_shape_index | 本 box owner segment/patch 的原始形状副本、对象指针及膨胀 halo | 随 net 重布或 patch 写回更新，修改源向量前必须 removeNet；halo 用于 patch routed 代价评分 |
 
-`buildDRBoxGraph` 依次建立轨道、节点、邻接、graph 投影和形状索引（含 halo）。
+`buildDRBoxGraph` 保留所有层的轨道坐标，按任务、接入点、已有结果、固定几何、违例及 cut 投影范围确定稠密层数。
+顶部无平面边、无终端且无投影需求的竖直链不参与搜索。邻居数与堆位置表只覆盖 `nz()` 个有效层。
+A* 按起止层缓存所有覆盖两端的连续层区间的非支配代价，组合区间内最低水平、竖直线价与必要 via 代价。纯竖直路径只计层差。
+仅在剩余增量非负时提前跳过已无法严格改善的松弛。
 代价查询前必须完成对应 DRShapeIndex 的 build，未构建立即报错；已构建的空索引合法，routed index 随 net 整网重建。
 `getRoutingSpacingPairList` 共用 PRL/EOL 间距计算；平面投影处理 East/North 并同步反向端点，
 via 投影处理内部 track 的 Above/Below，cut 投影保留自己的层间 spacing 规则。
@@ -267,13 +271,12 @@ PA/DR 的 routed 均为贡献计数，但各自投影循环的命中次数不保
 | getRouteViolationList(DRBox&) | fixed rect、借用环境和本地 owner 结果；checked net 为 box task 的 net，使用 kRouteHybrid |
 | getFullRouteViolationList(DRModel&) | RTDM 全局 fixed rect 和已汇总的 model 结果；checked net 为所有 DR net，使用 kRouteHybrid |
 | getDirtyRouteViolationList | 从 model 重建的局部环境；checked net 来自环境 result/patch 表，每个 routing layer 使用原始 box 窗口，使用 kRouteHybrid |
-| getPatchViolationList | fixed_geometry、env/routed 索引查询及当前候选；checked net 为 box task 的 net，类型/窗口由调用者指定，使用 kPatchHybrid |
+| checkPatchArea、selectPatch | buildPatchInput 按窗口取数，checked net 为当前 net，使用 kPatchHybrid |
 
-这些路径直接填充 DETask 的指针容器，几何仍归 RTDM/model/box 所有，调用完成前不得移动或释放。
-`buildFixedDETask` 的 fixed_geometry 重载供 box/patch 使用，按 DETask 窗口查询；map 重载保留给 dirty DRC，避免额外建立 RTree。
+box 和 patch 直接使用转换后的形状。其余使用 DETask 的入口借用几何指针，调用完成前不得移动或释放。
+`buildFixedDETask` 的 map 重载保留给 dirty DRC，避免额外建立 RTree。
 两者都将 net_idx == -1 的形状放入环境，其余放入 pin 表；不因固定几何视图引入额外的空 pin map 项或扩大 checked net。
 PAFixedGeometry 的 net_idx_list 用于保留其空 pin 项契约，DR 没有照搬这一元数据。
-拆开索引后仍保持每个 DETask 输入列表内的原对象顺序，以及环境 patch 保留、当前 net 本地 patch 被候选替代的规则。
 全局 RTree 遍历保持原路径，不能用一个无差别全量合并器替代所有入口。
 
 ## 8. 违例、Dirty DRC 与最优结果

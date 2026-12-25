@@ -49,6 +49,7 @@ class RVModel;
 
 namespace irt {
 
+class DRPendingAccessGuard;
 struct DRWindowRefinement;
 
 struct DRBoxDRCCache
@@ -58,6 +59,7 @@ struct DRBoxDRCCache
   bool initialized = false;
   uint64_t env_cache_key = 0;
   std::vector<ids::Shape> env_ids_shapes;
+  std::vector<size_t> fixed_to_env_slot;
   ShapesByNet env_result_ids_by_net;
   ShapesByNet env_patch_ids_by_net;
   std::vector<ids::Shape> env_result_ids_shapes;
@@ -211,7 +213,6 @@ class DRBox
   std::map<int32_t, int32_t>& get_net_routed_times_map() { return _net_routed_times_map; }
   std::vector<DRTask>& get_dr_task_list() { return _dr_task_list; }
   std::vector<int32_t>& get_task_order_list() { return _task_order_list; }
-  ScaleAxis& get_box_track_axis() { return _box_track_axis; }
   DRBoxGraph& get_box_graph() { return _box_graph; }
   const DRBoxGraph& get_box_graph() const { return _box_graph; }
   int32_t get_gcell_x_size() const { return _gcell_x_size; }
@@ -224,8 +225,10 @@ class DRBox
   const std::vector<uint64_t>& get_congested_lift_gcell_mask() const { return _congested_lift_gcell_mask; }
   DRShapeIndex& get_env_shape_index() { return _env_shape_index; }
   DRShapeIndex& get_routed_shape_index() { return _routed_shape_index; }
+  DRPendingAccessGuard* get_pending_access() const { return _pending_access; }
 
   // setter
+  void set_pending_access(DRPendingAccessGuard* pending_access) { _pending_access = pending_access; }
   void set_box_rect(const EXTPlanarRect& box_rect) { _box_rect = box_rect; }
   void set_dr_box_id(const DRBoxId& dr_box_id) { _dr_box_id = dr_box_id; }
   void set_dr_iter_param(DRIterParam* dr_iter_param) { _dr_iter_param = dr_iter_param; }
@@ -261,7 +264,6 @@ class DRBox
     invalidateDRCCache();
     _net_env_patch_map = net_env_patch_map;
   }
-  void set_box_track_axis(const ScaleAxis& box_track_axis) { _box_track_axis = box_track_axis; }
   void set_gcell_size(int32_t gcell_x_size, int32_t gcell_y_size)
   {
     _gcell_x_size = gcell_x_size;
@@ -296,7 +298,7 @@ class DRBox
   }
   void invalidateDRCCache()
   {
-    if (_drc_cache.initialized || _drc_cluster_cache) {
+    if (_drc_cache.env_cache_key || _drc_cache.initialized || _drc_cluster_cache) {
       clearDRCCache();
     }
   }
@@ -336,7 +338,6 @@ class DRBox
   std::map<int32_t, int32_t> _net_routed_times_map;
   std::vector<DRTask> _dr_task_list;
   std::vector<int32_t> _task_order_list;
-  ScaleAxis _box_track_axis;
   DRBoxGraph _box_graph;
   int32_t _gcell_x_size = 0;
   int32_t _gcell_y_size = 0;
@@ -347,6 +348,7 @@ class DRBox
   std::vector<uint64_t> _congested_lift_gcell_mask;
   DRShapeIndex _env_shape_index;
   DRShapeIndex _routed_shape_index;
+  DRPendingAccessGuard* _pending_access = nullptr;
   DRRouteState _route_state;
   DRPatchState _patch_state;
 };
