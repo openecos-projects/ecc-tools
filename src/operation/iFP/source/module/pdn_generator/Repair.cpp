@@ -1272,9 +1272,47 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
     std::vector<PlocRow> rows;
     std::map<std::string, int32_t> instance_row_counts;
 
+    std::set<std::string> bonded_host_names;
+    std::set<std::string> bondable_host_masters;
+    std::map<std::string, std::string> renamed_from;
+    if (config.io_cell_bond_pad.enable) {
+      for (const Instance& inst : database.get_instance_list()) {
+        if (!inst.is_delete_instance() && inst.get_placed() && !inst.is_from_netlist() && inst.get_name().starts_with("IO_BOND_")) {
+          bonded_host_names.insert(inst.get_name().substr(8));
+        }
+      }
+      for (const auto& [old_name, new_name] : database.get_instance_rename_map()) {
+        renamed_from[new_name] = old_name;
+      }
+      if (!config.io_cell_definition_file.empty()) {
+        std::ifstream def_stream(config.io_cell_definition_file);
+        if (def_stream) {
+          nlohmann::json def_json;
+          def_stream >> def_json;
+          if (def_json.is_object() && def_json.contains("bond_pads") && def_json["bond_pads"].is_object()
+              && def_json["bond_pads"].contains("hosts") && def_json["bond_pads"]["hosts"].is_object()) {
+            for (const auto& [mname, _] : def_json["bond_pads"]["hosts"].items()) {
+              bondable_host_masters.insert(mname);
+            }
+          }
+        }
+      }
+    }
+
     for (const Instance& instance : database.get_instance_list()) {
       if (!instance.get_placed() || instance.is_delete_instance()) {
         continue;
+      }
+      if (config.io_cell_bond_pad.enable) {
+        const auto& inst_name = instance.get_name();
+        const bool explicitly_excluded = config.io_cell_bond_pad.exclude_instances.contains(inst_name)
+                                         || (renamed_from.contains(inst_name)
+                                             && config.io_cell_bond_pad.exclude_instances.contains(renamed_from.at(inst_name)));
+        const bool missing_bondpad = !bonded_host_names.empty() && bondable_host_masters.contains(instance.get_master_name())
+                                     && !bonded_host_names.contains(inst_name);
+        if (explicitly_excluded || missing_bondpad) {
+          continue;
+        }
       }
       auto pad_list_it = source_pads_by_master.find(instance.get_master_name());
       if (pad_list_it == source_pads_by_master.end()) {

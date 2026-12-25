@@ -910,6 +910,704 @@ bool testIOPadSourceValidation(const std::string& directory)
   return passed;
 }
 
+bool testBondPadPlacement(const std::string& directory)
+{
+  bool passed = true;
+  const std::string def_file = directory + "/bondpad_def.json";
+
+  auto write_definition = [&](const nlohmann::json& j) { std::ofstream(def_file) << j.dump(2); };
+  const auto base_def = nlohmann::json::parse(R"({
+    "corner": {"master": "CORNER"},
+    "signal_masters": ["SIG_PAD", "OSC_PAD", "CUT_PAD"],
+    "power_members": [
+      {"master": "PAD_VDD", "pin": "VDD", "net_pattern": ["VDD"]},
+      {"master": "PAD_VSS", "pin": "VSS", "net_pattern": ["VSS"]},
+      {"master": "PAD_VSSIO", "pin": "VSSD", "net_pattern": ["VSSIO"]},
+      {"master": "PAD_VDDIO", "pin": "VDDD", "net_pattern": ["VDDIO"]}
+    ],
+    "filler_masters": [
+      {"master": "FILL10", "width_micron": 10.0},
+      {"master": "FILL5", "width_micron": 5.0},
+      {"master": "FILL1", "width_micron": 1.0},
+      {"master": "FILL01", "width_micron": 0.1}
+    ],
+    "bond_pads": {
+      "min_spacing_micron": 5.0,
+      "rdl_spacing_micron": 5.0,
+      "outer_overhang_micron": 0.4,
+      "masters": {
+        "BP_SR_STD":      {"footprints_um": [[-7.5, -0.4, 37.5, 67.6]]},
+        "BP_SR_OSC":    {"footprints_um": [[-17.5, -0.4, 27.5, 67.6], [32.5, -0.4, 77.5, 67.6]]},
+        "BP_STAG_OUTER": {"footprints_um": [[-10.0, -0.4, 40.0, 67.6]]},
+        "BP_STAG_INNER":      {"footprints_um": [[-10.0, 73.415, 40.0, 141.415]]},
+        "BP_STAG_OSC":    {"footprints_um": [[-22.5, -0.4, 27.5, 67.6], [32.5, -0.4, 82.5, 67.6]]}
+      },
+      "schemes": {
+        "single_row": {"standard": ["BP_SR_STD"], "osc": ["BP_SR_OSC"]},
+        "staggered":  {"standard": ["BP_STAG_OUTER", "BP_STAG_INNER"], "osc": ["BP_STAG_OSC"]}
+      },
+      "hosts": {
+        "SIG_PAD": "standard",
+        "OSC_PAD": "osc",
+        "PAD_VDD": "standard",
+        "PAD_VSS": "standard",
+        "PAD_VSSIO": "standard",
+        "PAD_VDDIO": "standard"
+      }
+    }
+  })");
+  write_definition(base_def);
+
+  auto setup_bondpad_ring = [&](int32_t die_w, int32_t die_h, int32_t margin, int32_t num_sig, bool add_osc, bool add_cut, bool enable_bp, bool spread,
+                              std::set<std::string> exclude = {}) {
+    auto& db = FPDM.getDatabase();
+    db = Database();
+    db.set_micron_dbu(1000);
+    db.get_die().set_rect(0, 0, die_w, die_h);
+    db.get_core().set_rect(margin, margin, die_w - margin, die_h - margin);
+
+    auto add_pad_master = [&](const std::string& name, int32_t w, int32_t h, bool corner, bool filler) {
+      CellMaster m;
+      m.set_name(name);
+      m.set_width(w);
+      m.set_height(h);
+      m.set_pad(!corner && !filler);
+      m.set_corner(corner);
+      m.set_pad_filler(filler);
+      db.get_cell_master_map().emplace(name, std::move(m));
+    };
+    add_pad_master("CORNER", 119500, 119500, true, false);
+    add_pad_master("SIG_PAD", 30000, 119500, false, false);
+    add_pad_master("OSC_PAD", 60000, 119500, false, false);
+    add_pad_master("CUT_PAD", 30000, 119500, false, false);
+    add_pad_master("PAD_VDD", 30000, 119500, false, false);
+    add_pad_master("PAD_VSS", 30000, 119500, false, false);
+    add_pad_master("PAD_VSSIO", 30000, 119500, false, false);
+    add_pad_master("PAD_VDDIO", 30000, 119500, false, false);
+    add_pad_master("FILL10", 10000, 119500, false, true);
+    add_pad_master("FILL5", 5000, 119500, false, true);
+    add_pad_master("FILL1", 1000, 119500, false, true);
+    add_pad_master("FILL01", 100, 119500, false, true);
+    // Pinless CLASS PAD bondpad masters.
+    add_pad_master("BP_SR_STD", 30000, 119500, false, false);
+    add_pad_master("BP_SR_OSC", 60000, 119500, false, false);
+    add_pad_master("BP_STAG_OUTER", 30000, 119500, false, false);
+    add_pad_master("BP_STAG_INNER", 30000, 119500, false, false);
+    add_pad_master("BP_STAG_OSC", 60000, 119500, false, false);
+
+    // Attach inner OBS TOP_MET to BP_STAG_INNER to exercise LEF OBS clearance as well as footprint clearance.
+    {
+      InstancePinShape obs;
+      obs.set_layer_name("TOP_MET");
+      obs.set_rect(-8500, 68600, 38500, 139915);
+      obs.set_obs_spacing(400);
+      db.get_cell_master_map().at("BP_STAG_INNER").get_obs_only_shapes().push_back(obs);
+    }
+
+    for (const char* net_name : {"VDD", "VSS", "VDDIO", "VSSIO"}) {
+      Net net;
+      net.set_name(net_name);
+      db.get_net_list().push_back(net);
+    }
+
+    auto add_inst = [&](const std::string& name, const std::string& master_name, bool add_io_pin) {
+      Instance inst;
+      inst.set_name(name);
+      inst.set_master_name(master_name);
+      inst.set_from_netlist(true);
+      const auto& m = db.get_cell_master_map().at(master_name);
+      inst.set_width(m.get_width());
+      inst.set_height(m.get_height());
+      db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+      db.get_instance_list().push_back(inst);
+      if (add_io_pin) {
+        IOPin pin;
+        pin.set_name("pin_" + name);
+        db.get_io_pin_list().push_back(pin);
+        Net net;
+        net.set_name("net_" + name);
+        NetPin io_np;
+        io_np.set_pin_name("pin_" + name);
+        io_np.set_io(true);
+        NetPin pad_np;
+        pad_np.set_instance_name(name);
+        pad_np.set_pin_name("PAD");
+        net.get_net_pin_list().push_back(io_np);
+        net.get_net_pin_list().push_back(pad_np);
+        db.get_net_list().push_back(net);
+      }
+    };
+    for (int32_t i = 0; i < num_sig; ++i) {
+      add_inst("u_sig_" + std::to_string(i), "SIG_PAD", true);
+    }
+    if (add_osc) {
+      add_inst("u_osc", "OSC_PAD", true);
+    }
+    if (add_cut) {
+      add_inst("u_cut", "CUT_PAD", false);
+    }
+
+    auto& cfg = FPDM.getConfig();
+    cfg = Config();
+    cfg.io_placer_mode = IOPlacerMode::kIOCell;
+    cfg.io_cell_mode = PlacementMode::kAuto;
+    cfg.io_cell_definition_file = def_file;
+    cfg.io_cell_power_spacing_micron = 1000.0;
+    cfg.core_power_net = "VDD";
+    cfg.core_ground_net = "VSS";
+    cfg.pg_io_core_connect.enabled = true;
+    cfg.io_cell_bond_pad.enable = enable_bp;
+    cfg.io_cell_bond_pad.spread_for_single_row = spread;
+    cfg.io_cell_bond_pad.exclude_instances = std::move(exclude);
+  };
+
+  auto count_bondpads = [&]() {
+    std::map<std::string, int32_t> counts;
+    for (const auto& inst : FPDM.getDatabase().get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed()) {
+        continue;
+      }
+      if (inst.get_name().starts_with("IO_BOND_")) {
+        ++counts[inst.get_master_name()];
+      }
+    }
+    return counts;
+  };
+
+  // 1. Perimeter-abundant ring with spread_for_single_row=true selects single_row,
+  //    bonds signal + OSC + power pads, skips CUT_PAD/CORNER/FILL, and stays idempotent on repeat run.
+  setup_bondpad_ring(1200000, 1200000, 140000, 8, /*add_osc=*/true, /*add_cut=*/true, /*enable_bp=*/true, /*spread=*/true);
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place(), "Auto single-row spread bondpad placement must succeed") && passed;
+    const auto counts = count_bondpads();
+    // 8 signal + 4*4 power = 24 standard, 1 OSC; CUT_PAD unbonded.
+    passed = check(counts.size() == 2 && counts.at("BP_SR_STD") == 24 && counts.at("BP_SR_OSC") == 1,
+                   "Expected 24 BP_SR_STD + 1 BP_SR_OSC (CUT_PAD unbonded)")
+             && passed;
+    // Verify exact co-origin and identical orientation with every host.
+    const auto& db = FPDM.getDatabase();
+    for (const auto& inst : db.get_instance_list()) {
+      if (!inst.is_delete_instance() && inst.get_name().starts_with("IO_BOND_")) {
+        const std::string host_name = inst.get_name().substr(8);
+        const auto& host = db.get_instance_list().at(db.get_instance_name_to_idx_map().at(host_name));
+        passed = check(inst.get_x() == host.get_x() && inst.get_y() == host.get_y() && inst.get_orient() == host.get_orient() && inst.get_fixed(),
+                       "Bondpad must match host coordinate and orientation: " + inst.get_name())
+                 && passed;
+      }
+    }
+    // Repeat placement (simulating simple -> full floorplan) must NOT treat existing IO_BOND_* as signal IO cells.
+    IOCellPlacer placer2(FPDM.getConfig());
+    passed = check(placer2.checkCapacity().fits, "Repeated checkCapacity with existing IO_BOND_* must fit") && passed;
+    passed = check(placer2.place(), "Repeated place() with existing IO_BOND_* must succeed idempotently") && passed;
+    const auto counts2 = count_bondpads();
+    passed = check(counts2 == counts, "Repeated place() must keep identical bondpad counts") && passed;
+  }
+
+  // 2. Dense ring where single_row cannot fit and core_margin=140 um (< 146.415 um bondpad+RDL)
+  //    must fail closed with a core margin error (not silently allow bondpad/RDL core overlap).
+  setup_bondpad_ring(700000, 700000, 140000, 32, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    const auto report = placer.checkCapacity();
+    passed = check(!report.fits && !report.error.empty() && report.error.find("die_builder.margin") != std::string::npos,
+                   "Staggered ring at 140 um core margin must fail with explicit die_builder.margin diagnostic")
+             && passed;
+  }
+
+  // 3. Same dense ring with core_margin=155 um (>= 146.415 um) + OSC succeeds using staggered,
+  //    clears all 4 corners and nonadjacent OSC+T+B, and keeps core PG pads inside core projection.
+  setup_bondpad_ring(800000, 800000, 155000, 36, /*add_osc=*/true, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place(), "Dense staggered ring with 155 um margin + OSC must succeed") && passed;
+    const auto counts = count_bondpads();
+    const int32_t b_cnt = counts.contains("BP_STAG_OUTER") ? counts.at("BP_STAG_OUTER") : 0;
+    const int32_t t_cnt = counts.contains("BP_STAG_INNER") ? counts.at("BP_STAG_INNER") : 0;
+    const int32_t osc_cnt = counts.contains("BP_STAG_OSC") ? counts.at("BP_STAG_OSC") : 0;
+    passed = check(b_cnt > 0 && t_cnt > 0 && osc_cnt == 1 && b_cnt + t_cnt == 36 + 16,
+                   "Expected staggered B+T+OSC bondpads covering all 53 bondable hosts")
+             && passed;
+    // Verify every core PG pad (PAD_VDD/PAD_VSS) overlaps core_box tangentially (no outside_core skip).
+    const auto& db = FPDM.getDatabase();
+    const auto& core = db.get_core();
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed()) {
+        continue;
+      }
+      if (inst.get_master_name() == "PAD_VDD" || inst.get_master_name() == "PAD_VSS") {
+        const auto& r = inst.get_bounding_rect();
+        const bool horiz = (inst.get_orient() == PlacementOrientation::kN || inst.get_orient() == PlacementOrientation::kS);
+        const bool overlaps = horiz ? (r.get_ur_x() > core.get_ll_x() && r.get_ll_x() < core.get_ur_x())
+                                    : (r.get_ur_y() > core.get_ll_y() && r.get_ll_y() < core.get_ur_y());
+        passed = check(overlaps, "Core PG pad must stay inside core tangential projection: " + inst.get_name()) && passed;
+      }
+    }
+  }
+
+  // 4. exclude_instances skips specific host instance while bonding remaining hosts.
+  setup_bondpad_ring(1200000, 1200000, 140000, 4, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true, {"u_sig_0"});
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place(), "Bondpad placement with exclude_instances must succeed") && passed;
+    const auto& db = FPDM.getDatabase();
+    const auto& idx_map = db.get_instance_name_to_idx_map();
+    passed = check(!idx_map.contains("IO_BOND_u_sig_0") && idx_map.contains("IO_BOND_u_sig_1"),
+                   "Excluded host u_sig_0 must have no bondpad while u_sig_1 is bonded")
+             && passed;
+  }
+
+  // Helper to write a cleanly filler-tiled edge for file-mode IO placement tests.
+  auto emit_tiled_edge = [&](std::ostream& out, const std::string& edge_name, int32_t die_len_um, const std::string& orient,
+                             const std::vector<std::tuple<std::string, int32_t, std::string, int32_t, std::string>>& items) {
+    int32_t fill_id = 0;
+    auto emit_fill = [&](int32_t start_dbu, int32_t end_dbu) {
+      int32_t cur = start_dbu;
+      for (auto [fname, fw] :
+           {std::pair{"FILL10", 10000}, std::pair{"FILL5", 5000}, std::pair{"FILL1", 1000}, std::pair{"FILL01", 100}}) {
+        while (cur + fw <= end_dbu) {
+          out << "f_" << edge_name << "_" << fill_id++ << " " << edge_name << " " << (cur / 1000.0) << " " << fname << " " << orient << "\n";
+          cur += fw;
+        }
+      }
+    };
+    int32_t cursor = 119500;
+    const int32_t end_limit = die_len_um * 1000 - 119500;
+    for (const auto& [name, off_um, master, width_um, item_orient] : items) {
+      const int32_t off_dbu = off_um * 1000;
+      emit_fill(cursor, off_dbu);
+      out << name << " " << edge_name << " " << off_um << ".0 " << master << " " << item_orient << "\n";
+      cursor = off_dbu + width_um * 1000;
+    }
+    emit_fill(cursor, end_limit);
+  };
+
+  // 5. FS-flipped single-row bondpad on bottom edge with 120 um core margin reaches y=119.9 um (< 5 um core clearance) -> must reject.
+  setup_bondpad_ring(800000, 800000, 120000, 1, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/false);
+  {
+    const std::string io_file = (std::filesystem::path(directory) / "bondpad_fs_clearance.io").string();
+    {
+      std::ofstream out(io_file);
+      emit_tiled_edge(out, "bottom", 800, "N",
+                      {{"u_sig_0", 200, "SIG_PAD", 30, "FS"},
+                       {"vdd_b", 260, "PAD_VDD", 30, "N"},
+                       {"vss_b", 320, "PAD_VSS", 30, "N"},
+                       {"vssio_b", 380, "PAD_VSSIO", 30, "N"},
+                       {"vddio_b", 440, "PAD_VDDIO", 30, "N"}});
+      emit_tiled_edge(out, "right", 800, "W",
+                      {{"vddio_r", 200, "PAD_VDDIO", 30, "W"},
+                       {"vssio_r", 260, "PAD_VSSIO", 30, "W"},
+                       {"vss_r", 320, "PAD_VSS", 30, "W"},
+                       {"vdd_r", 380, "PAD_VDD", 30, "W"}});
+      emit_tiled_edge(out, "top", 800, "S",
+                      {{"vddio_t", 200, "PAD_VDDIO", 30, "S"},
+                       {"vssio_t", 260, "PAD_VSSIO", 30, "S"},
+                       {"vss_t", 320, "PAD_VSS", 30, "S"},
+                       {"vdd_t", 380, "PAD_VDD", 30, "S"}});
+      emit_tiled_edge(out, "left", 800, "E",
+                      {{"vdd_l", 200, "PAD_VDD", 30, "E"},
+                       {"vss_l", 260, "PAD_VSS", 30, "E"},
+                       {"vssio_l", 320, "PAD_VSSIO", 30, "E"},
+                       {"vddio_l", 380, "PAD_VDDIO", 30, "E"}});
+    }
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_mode = PlacementMode::kFile;
+    cfg.io_cell_file = io_file;
+    bool threw = false;
+    try {
+      IOCellPlacer placer(cfg);
+      placer.place();
+    } catch (const std::runtime_error& err) {
+      threw = std::string(err.what()).find("die_builder.margin") != std::string::npos;
+    }
+    passed = check(threw, "FS-flipped bottom bondpad violating 5 um core clearance at 120 um margin must be rejected") && passed;
+  }
+
+  // 6. Single-row spread violating power.target_group_spacing=60 um must reject spread and fall back to staggered.
+  setup_bondpad_ring(1200000, 1200000, 155000, 16, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+  {
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_power_spacing_micron = 60.0;
+    IOCellPlacer placer(cfg);
+    passed = check(placer.place(), "Ring with 60 um power spacing target must fall back to staggered instead of violating power spacing") && passed;
+    const auto counts = count_bondpads();
+    passed = check(!counts.contains("BP_SR_STD") && counts.contains("BP_STAG_OUTER"),
+                   "Single-row spread must be rejected when it violates power.target_group_spacing")
+             && passed;
+  }
+
+  // 7. Infeasible core-PG projection on compact single-row (619 um die, 155 um margin, 16 signals)
+  //    must NOT be clamped silently; must fall back to centered staggered keeping every core PG pad inside core.
+  setup_bondpad_ring(619000, 619000, 155000, 16, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place(), "619 um ring with 155 um margin must pick centered staggered keeping core PG inside core") && passed;
+    const auto& db = FPDM.getDatabase();
+    const auto& core = db.get_core();
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed()) {
+        continue;
+      }
+      if (inst.get_master_name() == "PAD_VDD" || inst.get_master_name() == "PAD_VSS") {
+        const auto& r = inst.get_bounding_rect();
+        const bool horiz = (inst.get_orient() == PlacementOrientation::kN || inst.get_orient() == PlacementOrientation::kS);
+        const bool overlaps = horiz ? (r.get_ur_x() > core.get_ll_x() && r.get_ll_x() < core.get_ur_x())
+                                    : (r.get_ur_y() > core.get_ll_y() && r.get_ll_y() < core.get_ur_y());
+        passed = check(overlaps, "Infeasible PG window must not be clamped; core PG pad must overlap core: " + inst.get_name()) && passed;
+      }
+    }
+  }
+
+  // 8. Excluded netlist power pad preserves its original name across repeat runs and stays unbonded.
+  setup_bondpad_ring(1200000, 1200000, 140000, 4, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true, {"u_vss_dummy_0"});
+  {
+    auto& db = FPDM.getDatabase();
+    Instance dummy_vss;
+    dummy_vss.set_name("u_vss_dummy_0");
+    dummy_vss.set_master_name("PAD_VSS");
+    dummy_vss.set_from_netlist(true);
+    dummy_vss.set_width(30000);
+    dummy_vss.set_height(119500);
+    db.get_instance_name_to_idx_map()["u_vss_dummy_0"] = static_cast<int32_t>(db.get_instance_list().size());
+    db.get_instance_list().push_back(dummy_vss);
+
+    IOCellPlacer placer1(FPDM.getConfig());
+    passed = check(placer1.place(), "Placement with excluded netlist power pad must succeed") && passed;
+    passed = check(db.get_instance_name_to_idx_map().contains("u_vss_dummy_0")
+                       && !db.get_instance_name_to_idx_map().contains("IO_BOND_u_vss_dummy_0"),
+                   "Excluded netlist power pad must keep its original name and remain unbonded")
+             && passed;
+    // Simulate a second floorplan run after reloading the DEF (fresh placer, no index cache).
+    IOCellPlacer placer2(FPDM.getConfig());
+    passed = check(placer2.place(), "Second run with preserved excluded netlist power pad must succeed") && passed;
+    passed = check(db.get_instance_name_to_idx_map().contains("u_vss_dummy_0")
+                       && !db.get_instance_name_to_idx_map().contains("IO_BOND_u_vss_dummy_0"),
+                   "Second run must still keep excluded netlist power pad unbonded")
+             && passed;
+  }
+
+  // 9. Removing bond_pads + disabling bonding must clean up stale IO_BOND_* without resurrecting them
+  //    as signal pads AND must preserve an unrelated user DIST instance of a bondpad master.
+  setup_bondpad_ring(1200000, 1200000, 140000, 4, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+  {
+    IOCellPlacer placer1(FPDM.getConfig());
+    passed = check(placer1.place(), "Initial bondpad run for cleanup test must succeed") && passed;
+    auto& db = FPDM.getDatabase();
+    Instance vendor;
+    vendor.set_name("vendor_bump");
+    vendor.set_master_name("BP_SR_STD");
+    vendor.set_from_netlist(false);
+    vendor.set_placed(true);
+    vendor.set_fixed(true);
+    vendor.set_coord(500000, 500000);
+    vendor.set_width(30000);
+    vendor.set_height(119500);
+    vendor.set_bounding_rect(500000, 500000, 530000, 619500);
+    db.get_instance_name_to_idx_map()["vendor_bump"] = static_cast<int32_t>(db.get_instance_list().size());
+    db.get_instance_list().push_back(vendor);
+
+    // Strip bond_pads from definition and disable bond_pad.enable.
+    nlohmann::json no_bp_def = base_def;
+    no_bp_def.erase("bond_pads");
+    write_definition(no_bp_def);
+    FPDM.getConfig().io_cell_bond_pad.enable = false;
+
+    IOCellPlacer placer2(FPDM.getConfig());
+    passed = check(placer2.place(), "Repeat run with bond_pads removed and disabled must succeed") && passed;
+    passed = check(count_bondpads().empty(), "All stale IO_BOND_* instances must be deleted without resurrection") && passed;
+    const auto& vendor_after = db.get_instance_list().at(db.get_instance_name_to_idx_map().at("vendor_bump"));
+    passed = check(!vendor_after.is_delete_instance() && vendor_after.get_placed(),
+                   "User-owned physical DIST instance must not be deleted by iFP bondpad cleanup")
+             && passed;
+    write_definition(base_def);
+  }
+
+  // 10. 26-host UNSAT 2-SAT chain terminates quickly & 27-host path finds exact global optimum (1, 14) for preferred host 0.
+  {
+    setup_bondpad_ring(1400000, 1400000, 155000, 26, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/false);
+    // Place PAD_VDD at index 0 followed by 26 SIG_PAD at 30 um pitch on bottom edge (27-host path).
+    const std::string io_opt = (std::filesystem::path(directory) / "bondpad_path_opt.io").string();
+    {
+      std::ofstream out(io_opt);
+      std::vector<std::tuple<std::string, int32_t, std::string, int32_t, std::string>> bot;
+      bot.emplace_back("vdd_b", 200, "PAD_VDD", 30, "N");
+      for (int i = 0; i < 26; ++i) {
+        bot.emplace_back("u_sig_" + std::to_string(i), 230 + i * 30, "SIG_PAD", 30, "N");
+      }
+      bot.emplace_back("vss_b", 1080, "PAD_VSS", 30, "N");
+      bot.emplace_back("vssio_b", 1140, "PAD_VSSIO", 30, "N");
+      bot.emplace_back("vddio_b", 1200, "PAD_VDDIO", 30, "N");
+      emit_tiled_edge(out, "bottom", 1400, "N", bot);
+      emit_tiled_edge(out, "right", 1400, "W",
+                      {{"vddio_r", 200, "PAD_VDDIO", 30, "W"}, {"vssio_r", 260, "PAD_VSSIO", 30, "W"}, {"vss_r", 320, "PAD_VSS", 30, "W"}, {"vdd_r", 380, "PAD_VDD", 30, "W"}});
+      emit_tiled_edge(out, "top", 1400, "S",
+                      {{"vddio_t", 200, "PAD_VDDIO", 30, "S"}, {"vssio_t", 260, "PAD_VSSIO", 30, "S"}, {"vss_t", 320, "PAD_VSS", 30, "S"}, {"vdd_t", 380, "PAD_VDD", 30, "S"}});
+      emit_tiled_edge(out, "left", 1400, "E",
+                      {{"vdd_l", 200, "PAD_VDD", 30, "E"}, {"vss_l", 260, "PAD_VSS", 30, "E"}, {"vssio_l", 320, "PAD_VSSIO", 30, "E"}, {"vddio_l", 380, "PAD_VDDIO", 30, "E"}});
+    }
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_mode = PlacementMode::kFile;
+    cfg.io_cell_file = io_opt;
+    auto& db = FPDM.getDatabase();
+    IOCellPlacer placer(cfg);
+    passed = check(placer.place(), "27-host path staggered placement must succeed") && passed;
+    const auto& idx_map = db.get_instance_name_to_idx_map();
+    const std::string vdd_b_master = db.get_instance_list().at(idx_map.at("IO_BOND_IO_POWER_vdd_bottom_0")).get_master_name();
+    int32_t chain_outer = (vdd_b_master == "BP_STAG_OUTER") ? 1 : 0;
+    for (int i = 0; i < 26; ++i) {
+      if (db.get_instance_list().at(idx_map.at("IO_BOND_u_sig_" + std::to_string(i))).get_master_name() == "BP_STAG_OUTER") {
+        ++chain_outer;
+      }
+    }
+    passed = check(vdd_b_master == "BP_STAG_OUTER" && chain_outer == 14,
+                   "Exact path DP must achieve global optimum (pg_outer=1, all_outer=14) on 27-host chain")
+             && passed;
+  }
+  {
+    // 26-host UNSAT chain: 24 standard hosts + 2 adjacent single-variant OSC_PAD hosts whose footprints clash.
+    setup_bondpad_ring(1500000, 1500000, 155000, 24, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/false);
+    auto& db = FPDM.getDatabase();
+    for (const char* osc_name : {"u_osc_a", "u_osc_b"}) {
+      Instance inst;
+      inst.set_name(osc_name);
+      inst.set_master_name("OSC_PAD");
+      inst.set_from_netlist(true);
+      inst.set_width(60000);
+      inst.set_height(119500);
+      db.get_instance_name_to_idx_map()[osc_name] = static_cast<int32_t>(db.get_instance_list().size());
+      db.get_instance_list().push_back(inst);
+    }
+    const std::string io_unsat = (std::filesystem::path(directory) / "bondpad_2sat_unsat.io").string();
+    {
+      std::ofstream out(io_unsat);
+      std::vector<std::tuple<std::string, int32_t, std::string, int32_t, std::string>> bot;
+      for (int i = 0; i < 24; ++i) {
+        bot.emplace_back("u_sig_" + std::to_string(i), 200 + i * 30, "SIG_PAD", 30, "N");
+      }
+      bot.emplace_back("u_osc_a", 920, "OSC_PAD", 60, "N");
+      bot.emplace_back("u_osc_b", 980, "OSC_PAD", 60, "N");
+      bot.emplace_back("vdd_b", 1080, "PAD_VDD", 30, "N");
+      bot.emplace_back("vss_b", 1140, "PAD_VSS", 30, "N");
+      bot.emplace_back("vssio_b", 1200, "PAD_VSSIO", 30, "N");
+      bot.emplace_back("vddio_b", 1260, "PAD_VDDIO", 30, "N");
+      emit_tiled_edge(out, "bottom", 1500, "N", bot);
+      emit_tiled_edge(out, "right", 1500, "W",
+                      {{"vddio_r", 200, "PAD_VDDIO", 30, "W"}, {"vssio_r", 260, "PAD_VSSIO", 30, "W"}, {"vss_r", 320, "PAD_VSS", 30, "W"}, {"vdd_r", 380, "PAD_VDD", 30, "W"}});
+      emit_tiled_edge(out, "top", 1500, "S",
+                      {{"vddio_t", 200, "PAD_VDDIO", 30, "S"}, {"vssio_t", 260, "PAD_VSSIO", 30, "S"}, {"vss_t", 320, "PAD_VSS", 30, "S"}, {"vdd_t", 380, "PAD_VDD", 30, "S"}});
+      emit_tiled_edge(out, "left", 1500, "E",
+                      {{"vdd_l", 200, "PAD_VDD", 30, "E"}, {"vss_l", 260, "PAD_VSS", 30, "E"}, {"vssio_l", 320, "PAD_VSSIO", 30, "E"}, {"vddio_l", 380, "PAD_VDDIO", 30, "E"}});
+    }
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_mode = PlacementMode::kFile;
+    cfg.io_cell_file = io_unsat;
+    bool threw = false;
+    try {
+      IOCellPlacer placer(cfg);
+      placer.place();
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "26-host UNSAT chain must terminate quickly and reject infeasible spacing") && passed;
+  }
+
+  // 11. Exact {4, 7} um filler closure search: 426 um square die, 4 power hosts/edge, 0 signals, PG off -> (lead=0, trail=7) succeeds.
+  {
+    nlohmann::json f47_def = base_def;
+    f47_def["filler_masters"] = {{{"master", "FILL7"}, {"width_micron", 7.0}}, {{"master", "FILL4"}, {"width_micron", 4.0}}};
+    write_definition(f47_def);
+    setup_bondpad_ring(426000, 426000, 140000, 0, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+    auto& db = FPDM.getDatabase();
+    for (auto [name, w] : {std::pair{"FILL7", 7000}, std::pair{"FILL4", 4000}}) {
+      CellMaster m;
+      m.set_name(name);
+      m.set_width(w);
+      m.set_height(119500);
+      m.set_pad_filler(true);
+      db.get_cell_master_map().emplace(name, std::move(m));
+    }
+    FPDM.getConfig().pg_io_core_connect.enabled = false;
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place(), "Exact {4, 7} um filler closure must find feasible (lead=0, trail=7) pair") && passed;
+    write_definition(base_def);
+  }
+
+  // 12. Single-row-only definition on tight 700 um die with 32 signals must request auto_resize >= 819 um.
+  {
+    nlohmann::json sr_only = base_def;
+    sr_only["bond_pads"]["schemes"].erase("staggered");
+    write_definition(sr_only);
+    setup_bondpad_ring(700000, 700000, 140000, 32, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+    IOCellPlacer placer(FPDM.getConfig());
+    const auto cap = placer.checkCapacity();
+    passed = check(!cap.fits && !cap.active_spans_fit && cap.required_die_width_dbu >= 819000 && cap.required_die_height_dbu >= 819000,
+                   "Single-row-only auto_resize must propagate exact spread perimeter requirement (>= 819 um)")
+             && passed;
+    write_definition(base_def);
+  }
+
+  // 13. OBS-only core clearance violation & malformed bondpad definitions (empty scheme, duplicate variant,
+  //     pin-bearing bondpad, CLASS COVER bondpad, mismatched LEF ORIGIN) must all be rejected.
+  {
+    // OBS-only failure: footprint ends at y=67.6 um (clears 140 um core), but OBS reaches y=139.8 um (< 0.4 um spacing to 140 um core).
+    setup_bondpad_ring(1200000, 1200000, 140000, 4, /*add_osc=*/false, /*add_cut=*/false, /*enable_bp=*/true, /*spread=*/true);
+    auto& db = FPDM.getDatabase();
+    InstancePinShape bad_obs;
+    bad_obs.set_layer_name("TOP_MET");
+    bad_obs.set_rect(0, 68000, 30000, 139800);
+    bad_obs.set_obs_spacing(400);
+    db.get_cell_master_map().at("BP_SR_STD").get_obs_only_shapes().push_back(bad_obs);
+    IOCellPlacer placer(FPDM.getConfig());
+    const auto cap = placer.checkCapacity();
+    passed = check(!cap.fits && cap.error.find("OBS") != std::string::npos,
+                   "OBS-only core clearance violation must fail even when bondpad footprint clears core")
+             && passed;
+  }
+  {
+    auto expect_bad_def = [&](const nlohmann::json& bad_def, const std::string& label) {
+      write_definition(bad_def);
+      setup_bondpad_ring(1200000, 1200000, 140000, 4, false, false, true, true);
+      bool threw = false;
+      try {
+        IOCellPlacer placer(FPDM.getConfig());
+        placer.checkCapacity();
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      passed = check(threw, label) && passed;
+    };
+    nlohmann::json empty_scheme = base_def;
+    empty_scheme["bond_pads"]["schemes"][""] = empty_scheme["bond_pads"]["schemes"]["single_row"];
+    expect_bad_def(empty_scheme, "Empty bondpad scheme name must be rejected");
+
+    nlohmann::json dup_variant = base_def;
+    dup_variant["bond_pads"]["schemes"]["single_row"]["standard"] = {"BP_SR_STD", "BP_SR_STD"};
+    expect_bad_def(dup_variant, "Duplicate bondpad variant within scheme must be rejected");
+
+    write_definition(base_def);
+    // Pin-bearing bondpad master.
+    setup_bondpad_ring(1200000, 1200000, 140000, 4, false, false, true, true);
+    FPDM.getDatabase().get_cell_master_map().at("BP_SR_STD").get_pg_pin_types()["VDD"] = PGNetType::kPower;
+    bool threw_pin = false;
+    try {
+      IOCellPlacer placer(FPDM.getConfig());
+      placer.checkCapacity();
+    } catch (const std::runtime_error&) {
+      threw_pin = true;
+    }
+    passed = check(threw_pin, "Pin-bearing bondpad master must be rejected") && passed;
+
+    // Non-PAD (CLASS COVER) bondpad master.
+    setup_bondpad_ring(1200000, 1200000, 140000, 4, false, false, true, true);
+    FPDM.getDatabase().get_cell_master_map().at("BP_SR_STD").set_pad(false);
+    bool threw_cls = false;
+    try {
+      IOCellPlacer placer(FPDM.getConfig());
+      placer.checkCapacity();
+    } catch (const std::runtime_error&) {
+      threw_cls = true;
+    }
+    passed = check(threw_cls, "Non-PAD bondpad master must be rejected") && passed;
+
+    // Mismatched LEF ORIGIN between host and bondpad master.
+    setup_bondpad_ring(1200000, 1200000, 140000, 4, false, false, true, true);
+    FPDM.getDatabase().get_cell_master_map().at("BP_SR_STD").set_origin_x(4000);
+    bool threw_origin = false;
+    try {
+      IOCellPlacer placer(FPDM.getConfig());
+      placer.checkCapacity();
+    } catch (const std::runtime_error&) {
+      threw_origin = true;
+    }
+    passed = check(threw_origin, "Mismatched LEF ORIGIN between host and bondpad master must be rejected") && passed;
+  }
+
+  // 14. Interior non-ring instance of a host master is NOT bonded, and a third custom scheme is reachable in auto mode.
+  {
+    nlohmann::json third_scheme_def = base_def;
+    third_scheme_def["bond_pads"]["masters"]["PAD_NARROW"] = {{"footprints_um", {{3.0, 2.0, 27.0, 60.0}}}};
+    third_scheme_def["bond_pads"]["schemes"]["custom_narrow"] = {{"standard", {"PAD_NARROW"}}, {"osc", {"BP_SR_OSC"}}};
+    write_definition(third_scheme_def);
+    setup_bondpad_ring(700000, 700000, 140000, 32, false, false, true, true);
+    CellMaster narrow;
+    narrow.set_name("PAD_NARROW");
+    narrow.set_width(30000);
+    narrow.set_height(119500);
+    narrow.set_pad(true);
+    FPDM.getDatabase().get_cell_master_map().emplace("PAD_NARROW", std::move(narrow));
+    // 14a. Third custom scheme is reachable in auto mode when single_row & staggered fail.
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place(), "Third custom scheme must be reachable in auto mode when single_row/staggered fail") && passed;
+    const auto counts = count_bondpads();
+    passed = check(counts.contains("PAD_NARROW") && counts.at("PAD_NARROW") == 32 + 16,
+                   "Custom third scheme must bond all 48 ring hosts")
+             && passed;
+    // 14b. An interior placed host cell (not touching any die edge) is NOT bonded in file mode.
+    {
+      nlohmann::json int_def = third_scheme_def;
+      int_def["bond_pads"]["hosts"]["INTERIOR_HOST"] = "standard";
+      write_definition(int_def);
+    }
+    setup_bondpad_ring(800000, 800000, 140000, 1, false, false, true, false);
+    {
+      auto& db = FPDM.getDatabase();
+      CellMaster int_m;
+      int_m.set_name("INTERIOR_HOST");
+      int_m.set_width(30000);
+      int_m.set_height(119500);
+      int_m.set_block(true);
+      db.get_cell_master_map().emplace("INTERIOR_HOST", std::move(int_m));
+      Instance interior;
+      interior.set_name("u_interior_pad");
+      interior.set_master_name("INTERIOR_HOST");
+      interior.set_from_netlist(false);
+      interior.set_placed(true);
+      interior.set_fixed(true);
+      interior.set_coord(300000, 300000);
+      interior.set_width(30000);
+      interior.set_height(119500);
+      interior.set_bounding_rect(300000, 300000, 330000, 419500);
+      db.get_instance_name_to_idx_map()["u_interior_pad"] = static_cast<int32_t>(db.get_instance_list().size());
+      db.get_instance_list().push_back(interior);
+      CellMaster narrow2;
+      narrow2.set_name("PAD_NARROW");
+      narrow2.set_width(30000);
+      narrow2.set_height(119500);
+      narrow2.set_pad(true);
+      db.get_cell_master_map().emplace("PAD_NARROW", std::move(narrow2));
+
+      const std::string io_int = (std::filesystem::path(directory) / "bondpad_interior_skip.io").string();
+      {
+        std::ofstream out(io_int);
+        emit_tiled_edge(out, "bottom", 800, "N",
+                        {{"u_sig_0", 200, "SIG_PAD", 30, "N"},
+                         {"vdd_b", 260, "PAD_VDD", 30, "N"},
+                         {"vss_b", 320, "PAD_VSS", 30, "N"},
+                         {"vssio_b", 380, "PAD_VSSIO", 30, "N"},
+                         {"vddio_b", 440, "PAD_VDDIO", 30, "N"}});
+        emit_tiled_edge(out, "right", 800, "W",
+                        {{"vddio_r", 200, "PAD_VDDIO", 30, "W"}, {"vssio_r", 260, "PAD_VSSIO", 30, "W"}, {"vss_r", 320, "PAD_VSS", 30, "W"}, {"vdd_r", 380, "PAD_VDD", 30, "W"}});
+        emit_tiled_edge(out, "top", 800, "S",
+                        {{"vddio_t", 200, "PAD_VDDIO", 30, "S"}, {"vssio_t", 260, "PAD_VSSIO", 30, "S"}, {"vss_t", 320, "PAD_VSS", 30, "S"}, {"vdd_t", 380, "PAD_VDD", 30, "S"}});
+        emit_tiled_edge(out, "left", 800, "E",
+                        {{"vdd_l", 200, "PAD_VDD", 30, "E"}, {"vss_l", 260, "PAD_VSS", 30, "E"}, {"vssio_l", 320, "PAD_VSSIO", 30, "E"}, {"vddio_l", 380, "PAD_VDDIO", 30, "E"}});
+      }
+      auto& cfg = FPDM.getConfig();
+      cfg.io_cell_mode = PlacementMode::kFile;
+      cfg.io_cell_file = io_int;
+      IOCellPlacer placer_int(cfg);
+      passed = check(placer_int.place(), "File-mode placement with unrelated interior SIG_PAD must succeed") && passed;
+      passed = check(!db.get_instance_name_to_idx_map().contains("IO_BOND_u_interior_pad")
+                         && db.get_instance_name_to_idx_map().contains("IO_BOND_u_sig_0"),
+                     "Non-ring interior SIG_PAD must NOT receive a bondpad")
+               && passed;
+    }
+    write_definition(base_def);
+  }
+
+  return passed;
+}
+
 }  // namespace
 }  // namespace ifp
 
@@ -937,6 +1635,7 @@ int main(int argc, char* argv[])
   passed = ifp::testSignalPins(directory) && passed;
   passed = ifp::testMacroAffiliatedPadClustering(directory) && passed;
   passed = ifp::testIOPadSourceValidation(directory) && passed;
+  passed = ifp::testBondPadPlacement(directory) && passed;
   ifp::FPInterface::destroyInst();
   ifp::DataManager::destroyInst();
   ifp::Utility::destroyInst();

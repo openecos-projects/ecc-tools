@@ -354,6 +354,8 @@ void FPInterface::wrapCellMasterMap()
     cell_master.set_name(idb_cell_master->get_name());
     cell_master.set_width(idb_cell_master->get_width());
     cell_master.set_height(idb_cell_master->get_height());
+    cell_master.set_origin_x(idb_cell_master->get_origin_x());
+    cell_master.set_origin_y(idb_cell_master->get_origin_y());
     cell_master.set_pad(idb_cell_master->is_pad());
     cell_master.set_block(idb_cell_master->is_block());
     cell_master.set_symmetry_x(idb_cell_master->is_symmetry_x());

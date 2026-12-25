@@ -39,6 +39,8 @@ class CellMaster
   std::string& get_name() { return _name; }
   int32_t get_width() const { return _width; }
   int32_t get_height() const { return _height; }
+  int64_t get_origin_x() const { return _origin_x; }
+  int64_t get_origin_y() const { return _origin_y; }
   bool get_pad() const { return _pad; }
   bool get_pad_filler() const { return _pad_filler; }
   bool get_spacer() const { return _spacer; }
@@ -76,6 +78,8 @@ class CellMaster
   void set_name(std::string name) { _name = name; }
   void set_width(int32_t width) { _width = width; }
   void set_height(int32_t height) { _height = height; }
+  void set_origin_x(int64_t origin_x) { _origin_x = origin_x; }
+  void set_origin_y(int64_t origin_y) { _origin_y = origin_y; }
   void set_pad(bool pad) { _pad = pad; }
   void set_pad_filler(bool pad_filler) { _pad_filler = pad_filler; }
   void set_spacer(bool spacer) { _spacer = spacer; }
@@ -99,6 +103,8 @@ class CellMaster
   std::string _name;
   int32_t _width = -1;
   int32_t _height = -1;
+  int64_t _origin_x = 0;
+  int64_t _origin_y = 0;
   bool _pad = false;
   bool _pad_filler = false;
   bool _spacer = false;

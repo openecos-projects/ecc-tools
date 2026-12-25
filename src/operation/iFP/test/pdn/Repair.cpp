@@ -1062,6 +1062,107 @@ bool testPruneUnmatchedScopedPGNets(const std::string& directory)
   return passed;
 }
 
+bool testBondPadExcludedPowerPloc(const std::string& directory)
+{
+  initRepairReviewFixture(directory);
+  auto& db = FPDM.getDatabase();
+  auto& cfg = FPDM.getConfig();
+  db.set_micron_dbu(1000);
+  db.get_die().set_rect(0, 0, 200000, 200000);
+  db.get_core().set_rect(30000, 30000, 170000, 170000);
+  cfg.core_power_net = "VDD";
+  cfg.core_ground_net = "VSS";
+  cfg.pg_source_mode = PGSourceMode::kIOPads;
+  cfg.io_cell_bond_pad.enable = true;
+  cfg.io_cell_bond_pad.exclude_instances = {"u_vss_dummy_0"};
+  const std::string def_file = (std::filesystem::path(directory) / "ploc_bondpad_def.json").string();
+  std::ofstream(def_file) << R"({
+    "corner": {"master": "CORNER"},
+    "power_groups": [{
+      "name": "g",
+      "min_groups_per_side": 1,
+      "max_spacing_micron": 1000.0,
+      "members": [
+        {"role": "PAD_VDD", "master": "PAD_VDD", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [15.0, 10.0]}},
+        {"role": "PAD_VSS", "master": "PAD_VSS", "pin": "VSS", "net_pattern": ["VSS"], "source": {"layer": "MET4", "anchor_um": [15.0, 10.0]}}
+      ]
+    }],
+    "filler_masters": [{"master": "FILL1", "width_micron": 1.0}],
+    "bond_pads": {
+      "masters": {"BP_STD": {"footprints_um": [[0.0, 0.0, 30.0, 20.0]]}},
+      "schemes": {"single_row": {"standard": ["BP_STD"]}},
+      "hosts": {"PAD_VDD": "standard", "PAD_VSS": "standard"}
+    }
+  })";
+  cfg.io_cell_definition_file = def_file;
+
+  for (const auto& [mname, pin, pwr] : {std::tuple{"PAD_VDD", "VDD", true}, std::tuple{"PAD_VSS", "VSS", false}}) {
+    CellMaster m;
+    m.set_name(mname);
+    m.set_width(30000);
+    m.set_height(20000);
+    m.set_pad(true);
+    m.get_pg_pin_types()[pin] = pwr ? PGNetType::kPower : PGNetType::kGround;
+    InstancePinShape shape;
+    shape.set_pin_name(pin);
+    shape.set_layer_name("MET4");
+    shape.set_rect(5000, 5000, 25000, 15000);
+    m.get_pg_pin_shapes().push_back(shape);
+    db.get_cell_master_map()[mname] = m;
+  }
+  {
+    CellMaster bp;
+    bp.set_name("BP_STD");
+    bp.set_width(30000);
+    bp.set_height(20000);
+    bp.set_pad(true);
+    db.get_cell_master_map()["BP_STD"] = bp;
+  }
+
+  auto add_pad = [&](const std::string& name, const std::string& master, const std::string& net, const std::string& pin, int32_t x,
+                     bool from_netlist = true) {
+    Instance inst;
+    inst.set_name(name);
+    inst.set_master_name(master);
+    inst.set_from_netlist(from_netlist);
+    inst.set_io_cell_net_name(net);
+    inst.set_io_cell_pin_name(pin);
+    inst.set_coord(x, 0);
+    inst.set_width(30000);
+    inst.set_height(20000);
+    inst.set_bounding_rect(x, 0, x + 30000, 20000);
+    inst.set_orient(PlacementOrientation::kN);
+    inst.set_placed(true);
+    db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+    db.get_instance_list().push_back(inst);
+  };
+  add_pad("vdd_bottom_0", "PAD_VDD", "VDD", "VDD", 40000);
+  add_pad("vss_bottom_0", "PAD_VSS", "VSS", "VSS", 80000);
+  // Renamed excluded dummy VSS pad (old name in exclude_instances, no IO_BOND_* overlay).
+  add_pad("vss_bottom_1", "PAD_VSS", "VSS", "VSS", 120000);
+  db.get_instance_rename_map()["u_vss_dummy_0"] = "vss_bottom_1";
+  // Bondpad overlays for the two bonded pads only.
+  add_pad("IO_BOND_vdd_bottom_0", "BP_STD", "", "", 40000, /*from_netlist=*/false);
+  add_pad("IO_BOND_vss_bottom_0", "BP_STD", "", "", 80000, /*from_netlist=*/false);
+
+  addLine("VDD", "MET4", PGSegmentType::kStripe, 55000, 30000, 55000, 170000, 1000);
+  addLine("VSS", "MET4", PGSegmentType::kStripe, 95000, 30000, 95000, 170000, 1000);
+  addLine("VDD", "MET5", PGSegmentType::kStripe, 30000, 60000, 170000, 60000, 1000);
+  addLine("VSS", "MET5", PGSegmentType::kStripe, 30000, 90000, 170000, 90000, 1000);
+  FPPG.generate();
+
+  std::ifstream ploc(std::filesystem::path(directory) / "power.ploc");
+  std::stringstream buf;
+  buf << ploc.rdbuf();
+  const std::string content = buf.str();
+  bool passed = check(content.find("vdd_bottom_0") != std::string::npos && content.find("vss_bottom_0") != std::string::npos,
+                      "Bonded power pads must emit power.ploc supply anchors");
+  passed = check(content.find("vss_bottom_1") == std::string::npos && content.find("u_vss_dummy_0") == std::string::npos,
+                 "Excluded / unbonded power pad (even post-rename) must NOT emit a power.ploc supply anchor")
+           && passed;
+  return passed;
+}
+
 }  // namespace
 
 bool testPDNRepair(const std::string& directory)
@@ -1082,6 +1183,7 @@ bool testPDNRepair(const std::string& directory)
   passed = testUncoveredEdgeStripe(directory, 8800, true) && passed;
   passed = testDedicatedConnectivityValidation(directory) && passed;
   passed = testPruneUnmatchedScopedPGNets(directory) && passed;
+  passed = testBondPadExcludedPowerPloc(directory) && passed;
   return passed;
 }
 

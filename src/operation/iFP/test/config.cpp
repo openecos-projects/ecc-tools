@@ -1322,6 +1322,57 @@ bool testPDNSourceModeConfig(const std::string& directory)
   return passed;
 }
 
+bool testBondPadConfig(const std::string& directory)
+{
+  const std::string path = directory + "/bond_pad_config.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+  bool passed = true;
+
+  // Defaults when io_cell.bond_pad is omitted.
+  {
+    auto config = makeTestConfig();
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& bp = FPDM.getConfig().io_cell_bond_pad;
+    passed = check(!bp.enable && bp.spread_for_single_row && bp.exclude_instances.empty(), "Default io_cell.bond_pad config mismatch") && passed;
+  }
+
+  // Explicit values, including DEF-escaped bus-bit exclusion names.
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["bond_pad"]
+        = {{"enable", true}, {"spread_for_single_row", false}, {"exclude_instances", {"u_vss_dummy_0", "u_pad\\[0\\]"}}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& bp = FPDM.getConfig().io_cell_bond_pad;
+    passed = check(bp.enable && !bp.spread_for_single_row && bp.exclude_instances.contains("u_vss_dummy_0")
+                       && bp.exclude_instances.contains("u_pad[0]") && bp.exclude_instances.contains("u_pad\\[0\\]"),
+                   "Explicit io_cell.bond_pad config failed to parse/unescape")
+             && passed;
+  }
+
+  // Unknown key and invalid types must fail.
+  for (const nlohmann::json& bad_bp : std::vector<nlohmann::json>{
+           nlohmann::json({{"enable", true}, {"bogus", 1}}),
+           nlohmann::json({{"enable", "yes"}}),
+           nlohmann::json({{"spread_for_single_row", 1}}),
+           nlohmann::json({{"exclude_instances", {""}}}),
+           nlohmann::json({{"exclude_instances", "u_pad"}}),
+       }) {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["bond_pad"] = bad_bp;
+    std::ofstream(path) << config.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Invalid io_cell.bond_pad config must be rejected") && passed;
+  }
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1336,6 +1387,7 @@ int main(int argc, char* argv[])
   bool passed = ifp::testLegacyMacroConfig(directory);
   passed = ifp::testRemovedRingConfig(directory) && passed;
   passed = ifp::testPDNSourceModeConfig(directory) && passed;
+  passed = ifp::testBondPadConfig(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;

@@ -37,7 +37,7 @@ bool IOCellPlacer::place()
   const bool file = _config.io_cell_mode == PlacementMode::kFile;
   if (file) {
     _plan = std::make_unique<const IORingPlan>(planFromFile());
-  } else if (!_plan || _plan->die != FPDM.getDatabase().get_die()) {
+  } else if (!_plan || _plan->die != FPDM.getDatabase().get_die() || _plan->core != FPDM.getDatabase().get_core()) {
     checkCapacity();
   }
   const auto plan = std::move(_plan);
@@ -56,6 +56,7 @@ bool IOCellPlacer::place()
   verifyAdjacencies();
   warnUnusedPowerPads();
   bindIOPins();
+  placeBondPads();
   return true;
 }
 
@@ -64,6 +65,7 @@ void IOCellPlacer::resetExistingPlacement()
   auto& instances = FPDM.getDatabase().get_instance_list();
   _power_instance_indices.clear();
   _ring_instance_indices.clear();
+  _excluded_bond_instance_indices.clear();
   std::map<std::string, int32_t> remaining;
   for (const auto& member : _definition.ring_members) {
     remaining[member.master_name] = member.count;
@@ -78,10 +80,22 @@ void IOCellPlacer::resetExistingPlacement()
     auto& instance = instances[index];
     const auto& name = instance.get_name();
     const auto& master = instance.get_master_name();
+    if (isExcludedBondHost(-1, name)) {
+      _excluded_bond_instance_indices.insert(static_cast<int32_t>(index));
+    }
+    const bool generated_bond = isGeneratedBondPad(instance);
     const bool generated = !instance.is_from_netlist()
-                           && (name.starts_with("IO_CORNER_") || name.starts_with("IO_FILL_") || name.starts_with("IO_POWER_") || name.starts_with("IO_RING_"));
+                           && (name.starts_with("IO_CORNER_") || name.starts_with("IO_FILL_") || name.starts_with("IO_POWER_") || name.starts_with("IO_RING_")
+                               || generated_bond);
     if (generated) {
       instance.set_delete_instance(true);
+    }
+    if (generated_bond) {
+      instance.set_coord(-1, -1);
+      instance.set_placed(false);
+      instance.set_fixed(false);
+      instance.set_placement_updated(false);
+      continue;
     }
     if (powerMember(master)) {
       _power_instance_indices.push_back(index);
@@ -340,6 +354,11 @@ void IOCellPlacer::normalizePowerInstanceNames()
       });
       for (size_t j = 0; j < count; ++j) {
         const auto& instance = instances[role[j]];
+        // Preserve the original name of a netlist power pad explicitly excluded from bondpads so
+        // pre->post floorplan reloads and downstream chip_finish retain the exact exclusion identity.
+        if (_config.io_cell_bond_pad.enable && instance.is_from_netlist() && isExcludedBondHost(role[j], instance.get_name())) {
+          continue;
+        }
         const auto target = (instance.is_from_netlist() ? "" : "IO_POWER_") + member.prefix + "_" + edge.name + "_" + std::to_string(j);
         if (instance.get_name() != target) {
           renames.emplace(instance.get_name(), target);
@@ -723,6 +742,7 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
   const int64_t spacing = micronToDbu(_config.io_cell_power_spacing_micron);
   IORingPlan plan;
   plan.die = db.get_die();
+  plan.core = db.get_core();
   auto& report = plan.capacity;
   for (const auto& edge : kEdges) {
     if (edge.length() <= 0 || edge.length() > INT32_MAX) {
@@ -733,7 +753,7 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
   std::vector<int32_t> macros;
   for (size_t i = 0; i < db.get_instance_list().size(); ++i) {
     const auto& instance = db.get_instance_list()[i];
-    if (instance.is_delete_instance()) {
+    if (instance.is_delete_instance() || isGeneratedBondPad(instance)) {
       continue;
     }
     if (isSignalMaster(instance.get_master_name())) {
@@ -1347,6 +1367,15 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
   }
   const size_t widest_idx = static_cast<size_t>(std::max_element(widths.begin(), widths.end()) - widths.begin());
   const int64_t widest_filler = widths[widest_idx];
+  std::array<SidePlan, 4> base_sides;
+  std::array<int64_t, 4> tails{};
+  std::array<std::optional<int64_t>, 4> desired_centers{};
+  if (_config.io_cell_bond_pad.enable) {
+    base_sides = plan.sides;
+    for (size_t i = 0; i < kEdges.size(); ++i) {
+      desired_centers[i] = side_signal_plans[i].desired_cluster_center;
+    }
+  }
 
   for (size_t i = 0; i < kEdges.size(); ++i) {
     const auto& edge = kEdges[i];
@@ -1357,6 +1386,7 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
     const int64_t next_depth = plan.sides[(i + 1) % 4].depth;
     const int64_t keepout = side.depth > corner ? std::max<int64_t>(0, next_depth - corner) : 0;
     const int64_t tail = (keepout + gcd - 1) / gcd * gcd;
+    tails[i] = tail;
     const auto fill = solveFiller(std::max(tail, free[i]), widths, gcd);
     capacity.free_length = std::max<int64_t>(0, free[i]);
     capacity.required_line = side.active_span + tail;
@@ -1437,7 +1467,13 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
       FPLOG.error(Loc::current(), "Unclosed IO ring on ", edge.name, ".");
     }
   }
-  if (!report.fits) {
+  if (report.fits && _config.io_cell_bond_pad.enable) {
+    finalizeAutoBondPadPlan(plan, base_sides, free, tails, desired_centers, active_filler_indices, widths, gcd, [&](int64_t gap) {
+      const Fill f = solveFiller(gap, widths, gcd);
+      return std::pair<int64_t, std::vector<int64_t>>{f.length, f.counts};
+    });
+  }
+  if (!report.fits && report.error.empty()) {
     auto occupied = [&](size_t i) { return 2 * corner + plan.sides[i].active_span; };
     fitOppositeSides(report.required_die_width_dbu, occupied(0), occupied(2), widths, gcd);
     fitOppositeSides(report.required_die_height_dbu, occupied(1), occupied(3), widths, gcd);
@@ -1450,6 +1486,7 @@ IOCellPlacer::IORingPlan IOCellPlacer::planFromFile() const
   const auto& db = FPDM.getDatabase();
   IORingPlan plan;
   plan.die = db.get_die();
+  plan.core = db.get_core();
   std::ifstream stream(_config.io_cell_file);
   if (!stream) {
     FPLOG.error(Loc::current(), "Failed to open IO Cell placement file '", _config.io_cell_file, "'.");
