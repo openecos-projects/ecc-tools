@@ -186,6 +186,18 @@ struct Patch
     std::optional<EditBox> bbox;
     if (t.contains("bbox"))
       bbox = units.box(t["bbox"]);
+    auto distance = [&](const EditBox& box) -> int64_t {
+      if (!bbox)
+        return 0;
+      int64_t sum = 0;
+      for (size_t j = 0; j < box.size(); ++j) {
+        const auto delta = std::abs(int64_t((*bbox)[j]) - box[j]);
+        if (delta > units.grid)
+          return INT64_MAX;
+        sum += delta;
+      }
+      return sum;
+    };
     size_t best = shapes.size();
     int64_t score = INT64_MAX;
     bool ambiguous = false;
@@ -194,22 +206,28 @@ struct Patch
       if (!eligible(shapes[i]))
         continue;
       int64_t nearest = INT64_MAX;
+      bool layer_matched = false;
+      std::optional<EditBox> world_bbox;
       for (const auto& [l, b] : shape_boxes(shapes[i])) {
-        if (!layer.empty() && layer != l)
-          continue;
-        int64_t distance = 0;
-        if (bbox) {
-          for (size_t j = 0; j < 4; ++j) {
-            auto delta = std::abs(int64_t((*bbox)[j]) - b[j]);
-            if (delta > units.grid) {
-              distance = INT64_MAX;
-              break;
-            }
-            distance += delta;
+        // A v2 via ID covers all transformed rectangles, even when the selector names just one layer.
+        if (by_id && shapes[i].master && b[0] < b[2] && b[1] < b[3]) {
+          if (!world_bbox)
+            world_bbox = b;
+          else {
+            auto& box = *world_bbox;
+            box[0] = std::min(box[0], b[0]);
+            box[1] = std::min(box[1], b[1]);
+            box[2] = std::max(box[2], b[2]);
+            box[3] = std::max(box[3], b[3]);
           }
         }
-        nearest = std::min(nearest, distance);
+        if (!layer.empty() && layer != l)
+          continue;
+        layer_matched = true;
+        nearest = std::min(nearest, distance(b));
       }
+      if (layer_matched && world_bbox)
+        nearest = std::min(nearest, distance(*world_bbox));
       if (nearest == INT64_MAX)
         continue;
       if (nearest < score) {

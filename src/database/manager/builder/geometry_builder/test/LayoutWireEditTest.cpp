@@ -38,7 +38,7 @@ struct LayoutFixture
   IdbDefService service{&layout};
   IdbDesign& design = *service.get_design();
 
-  explicit LayoutFixture(const std::string& def_sections = {})
+  explicit LayoutFixture(const std::string& def_sections = {}, bool asymmetric_via = false)
   {
     layout.get_units()->set_microns_dbu(1000);
     layout.set_manufacture_grid(10);
@@ -61,8 +61,10 @@ struct LayoutFixture
     for (const std::string name : {"M1", "V1", "M2"}) {
       auto* fixed = master->add_fixed(name);
       fixed->set_layer(layout.get_layers()->find_layer(name));
-      int half = name == "V1" ? 20 : 40;
-      fixed->add_rect(-half, -half, half, half);
+      const int half = name == "V1" ? 20 : 40;
+      const int dx = asymmetric_via && name == "M1" ? 100 : half;
+      const int dy = asymmetric_via && name == "M2" ? 80 : half;
+      fixed->add_rect(-dx, -dy, dx, dy);
     }
     master->set_cut_rect(-20, -20, 20, 20);
     master->set_cut_row_col(1, 1);
@@ -355,6 +357,46 @@ void testVersionedShapeIdentity(int version)
   require(xs == (version == 1 ? std::multiset<int>{3500, 5000} : std::multiset<int>{3000, 5500}), "moved wrong via on sig");
 }
 
+void testV2AsymmetricViaWorldBBox()
+{
+  using namespace ecc::geometry;
+  LayoutFixture f("SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 1000 1000 ) VIA12 W DO 2 BY 1 STEP 1000 0 ;\nEND SPECIALNETS\n",
+                  true);
+  auto placements = [&]() {
+    GeometryStore store;
+    return snapshot(f, 2, store).via_instances;
+  };
+  auto run = [&](Json op) {
+    const Json patch = {{"schema_version", 1}, {"ops", {op}}};
+    return Json::parse(layout_edit_apply(f.design, patch.dump(), false, true, 2));
+  };
+  auto bbox = [](const ViaInstanceRecord& via) {
+    const auto& b = via.world_bbox;
+    return Json{b.lx, b.ly, b.hx, b.hy};
+  };
+  const auto before = placements();
+  require(before.size() == 2 && bbox(before[0]) == Json{920, 900, 1080, 1100}, "rotated M1/M2 union bbox");
+  auto move = target("move_via", "pdn", "VDD", "V1", bbox(before[1]));
+  move["target"]["shape_id"] = before[0].shape_id;
+  move["at"] = {3000, 1000};
+  // The other placement's bbox must not override an ID hit on the same net.
+  diagnostic(run(move), "target_not_found");
+  move["target"]["bbox"] = bbox(before[0]);
+  const auto moved = run(move);
+  require(moved.at("ok") == true && moved.at("summary").at("vias_moved") == 1, moved.dump());
+
+  const auto after = placements();
+  require(after.size() == 2, "move lost a via");
+  const auto& via = after[0].x == 3000 ? after[0] : after[1];
+  require(bbox(via) == Json{2920, 900, 3080, 1100}, "moved via world bbox");
+  auto remove = target("remove_via", "pdn", "VDD", "M1", bbox(via));
+  remove["target"]["shape_id"] = via.shape_id;
+  const auto removed = run(remove);
+  require(removed.at("ok") == true && removed.at("summary").at("vias_removed") == 1, removed.dump());
+  const auto remaining = placements();
+  require(remaining.size() == 1 && bbox(remaining[0]) == bbox(before[1]), "edited the wrong via");
+}
+
 void testSpecialViaArray(int version, unsigned index, bool remove, bool mixed = false)
 {
   using namespace ecc::geometry;
@@ -624,6 +666,7 @@ int main()
     testLiveShapeIdentity();
     testVersionedShapeIdentity(1);
     testVersionedShapeIdentity(2);
+    testV2AsymmetricViaWorldBBox();
     testSpecialViaArray(2, 4, false);
     testSpecialViaArray(2, 2, true);
     testSpecialViaArray(1, 0, true);
