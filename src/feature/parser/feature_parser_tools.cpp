@@ -321,13 +321,10 @@ json FeatureParser::buildSummaryTO(std::string step)
     json_clock_timings[i]["clock_name"] = clock_timing.clock_name;
     json_clock_timings[i]["origin_tns"] = clock_timing.origin.tns;
     json_clock_timings[i]["origin_wns"] = clock_timing.origin.wns;
-    json_clock_timings[i]["origin_suggest_freq"] = clock_timing.origin.suggest_freq;
     json_clock_timings[i]["opt_tns"] = clock_timing.opt.tns;
     json_clock_timings[i]["opt_wns"] = clock_timing.opt.wns;
-    json_clock_timings[i]["opt_suggest_freq"] = clock_timing.opt.suggest_freq;
     json_clock_timings[i]["delta_tns"] = clock_timing.delta.tns;
     json_clock_timings[i]["delta_wns"] = clock_timing.delta.wns;
-    json_clock_timings[i]["delta_suggest_freq"] = clock_timing.delta.suggest_freq;
   }
 
   summary_to["clocks_timing"] = json_clock_timings;

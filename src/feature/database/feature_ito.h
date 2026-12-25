@@ -26,7 +26,6 @@ struct TOClockTiming
 {
   double tns;
   double wns;
-  double suggest_freq;
 };
 
 struct TOClockTimingCmp
