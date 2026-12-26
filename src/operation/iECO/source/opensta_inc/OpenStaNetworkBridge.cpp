@@ -1,0 +1,1190 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "OpenStaIncInternal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <stdexcept>
+#include <unordered_set>
+
+#include "sta/ConcreteLibrary.hh"
+#include "sta/GraphDelayCalc.hh"
+#include "sta/Network.hh"
+#include "sta/PortDirection.hh"
+#include "sta/TimingArc.hh"
+
+namespace ieco {
+
+using namespace opensta_detail;
+
+namespace opensta_detail {
+
+std::string toStaFlatEscapedName(std::string_view raw_name) {
+  std::string out;
+  out.reserve(raw_name.size() + 8);
+  for (size_t i = 0; i < raw_name.size(); ++i) {
+    const char c = raw_name[i];
+    if (c == '\\' && i + 1 < raw_name.size()) {
+      const char nxt = raw_name[i + 1];
+      if (nxt == '/' || nxt == '[' || nxt == ']' || nxt == '\\') {
+        out.push_back('\\');
+        out.push_back(nxt);
+        ++i;
+        continue;
+      }
+      // Preserve other escapes as escaped char
+      out.push_back(nxt);
+      ++i;
+      continue;
+    }
+    if (c == '/' || c == '[' || c == ']') {
+      out.push_back('\\');
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+std::string unescapePortName(std::string_view raw_name) {
+  std::string out;
+  out.reserve(raw_name.size());
+  for (size_t i = 0; i < raw_name.size(); ++i) {
+    if (raw_name[i] == '\\' && i + 1 < raw_name.size()) {
+      out.push_back(raw_name[i + 1]);
+      ++i;
+    } else {
+      out.push_back(raw_name[i]);
+    }
+  }
+  return out;
+}
+
+}  // namespace opensta_detail
+
+namespace {
+
+sta::PortDirection* toStaPortDir(PinDir d) {
+  switch (d) {
+    case PinDir::kInput: return sta::PortDirection::input();
+    case PinDir::kOutput: return sta::PortDirection::output();
+    case PinDir::kInout: return sta::PortDirection::bidirect();
+    default: return sta::PortDirection::unknown();
+  }
+}
+
+// OpenSTA's equivalent-cell edit updates arc sets leaving input pins.
+// Multi-output cells can also contain output-to-output arcs (e.g. carry
+// to sum). Visit incoming edges of every pin, including both vertices of
+// a bidirectional pin, without walking unrelated high-fanout wire loads.
+// Validate the whole edit before changing the first edge so a speculative
+// mismatch can fall back to the normal replacement path.
+bool rebindInternalArcs(sta::Graph* graph, sta::ConcreteNetwork* network,
+                        sta::Instance* inst, sta::LibertyCell* target) {
+  if (!graph) return true;
+  std::vector<std::pair<sta::Edge*, sta::TimingArcSet*>> updates;
+  std::unique_ptr<sta::InstancePinIterator> pins(network->pinIterator(inst));
+  while (pins->hasNext()) {
+    sta::Vertex* vertex = nullptr;
+    sta::Vertex* bidir = nullptr;
+    graph->pinVertices(pins->next(), vertex, bidir);
+    for (sta::Vertex* v : {vertex, bidir}) {
+      if (!v) continue;
+      sta::VertexInEdgeIterator edges(v, graph);
+      while (edges.hasNext()) {
+        auto* edge = edges.next();
+        if (edge->isWire() || network->instance(edge->from(graph)->pin()) != inst) continue;
+        auto* current = edge->timingArcSet();
+        if (!current) return false;
+        if (current->libertyCell() == target) continue;
+        auto* replacement = target->findTimingArcSet(current);
+        if (!replacement || replacement->arcCount() != current->arcCount()) return false;
+        updates.emplace_back(edge, replacement);
+      }
+    }
+  }
+  for (const auto& [edge, arcs] : updates) edge->setTimingArcSet(arcs);
+  return true;
+}
+
+bool isPhysicalOnlyMaster(const DesignView& design, MasterId mid) {
+  return design.isMasterFiller(mid) || design.isMasterEndcap(mid) || design.isMasterWelltap(mid);
+}
+
+}  // namespace
+
+// ============================================================================
+// Slot Capacity & Pin Binding Helpers
+// ============================================================================
+
+void OpenStaIncBackend::ensureSlotCapacities() {
+  const size_t n_insts = design_.numInstSlots();
+  if (inst_to_sta_.size() < n_insts) {
+    inst_to_sta_.resize(n_insts, nullptr);
+    synced_inst_master_.resize(n_insts, kInvalidId);
+    synced_inst_pins_.resize(n_insts);
+  }
+
+  const size_t n_nets = design_.numNetSlots();
+  if (net_to_sta_.size() < n_nets) {
+    net_to_sta_.resize(n_nets, nullptr);
+    synced_net_pins_.resize(n_nets);
+    cached_is_clk_net_.resize(n_nets, 0);
+    for (int c = 0; c < 2; ++c) {
+      rc_trees_[c].resize(n_nets);
+      has_rc_tree_[c].resize(n_nets, 0);
+      rc_dirty_[c].resize(n_nets, 0);
+    }
+  }
+
+  const size_t n_pins = design_.numPinSlots();
+  if (pin_to_sta_.size() < n_pins) {
+    pin_to_sta_.resize(n_pins, nullptr);
+    synced_pin_net_.resize(n_pins, kInvalidId);
+  }
+}
+
+void OpenStaIncBackend::trimReclaimedTailSlots() {
+  // EcoTransaction::rollback() pops newly created trailing slots back to orig_*_slots.
+  // Trim trailing dead/null slots here so the next paused-EventBus trial's prev_*_slots
+  // scans rediscover newly created objects that reuse those indices.
+  const size_t dv_insts = design_.numInstSlots();
+  while (inst_to_sta_.size() > dv_insts && inst_to_sta_.back() == nullptr &&
+         synced_inst_pins_.back().empty()) {
+    inst_to_sta_.pop_back();
+    synced_inst_master_.pop_back();
+    synced_inst_pins_.pop_back();
+  }
+  const size_t dv_nets = design_.numNetSlots();
+  while (net_to_sta_.size() > dv_nets && net_to_sta_.back() == nullptr &&
+         synced_net_pins_.back().empty()) {
+    net_to_sta_.pop_back();
+    synced_net_pins_.pop_back();
+    cached_is_clk_net_.pop_back();
+    for (int c = 0; c < 2; ++c) {
+      rc_trees_[c].pop_back();
+      has_rc_tree_[c].pop_back();
+      rc_dirty_[c].pop_back();
+    }
+  }
+  const size_t dv_pins = design_.numPinSlots();
+  while (pin_to_sta_.size() > dv_pins && pin_to_sta_.back() == nullptr &&
+         synced_pin_net_.back() == kInvalidId) {
+    pin_to_sta_.pop_back();
+    synced_pin_net_.pop_back();
+  }
+}
+
+void OpenStaIncBackend::bindInstancePins(InstId iid, sta::Instance* sta_inst) {
+  if (!sta_inst || !concrete_net_ || iid >= synced_inst_pins_.size()) return;
+  synced_inst_pins_[iid].clear();
+  for (PinId pid : design_.instPins(iid)) {
+    if (!design_.isPinAlive(pid) || pid >= pin_to_sta_.size()) continue;
+    const std::string_view tname = design_.pinTermName(pid);
+    sta::Pin* spin = concrete_net_->findPin(sta_inst, tname);
+    if (!spin) {
+      const std::string esc = toStaFlatEscapedName(tname);
+      spin = concrete_net_->findPin(sta_inst, esc);
+    }
+    if (!spin) {
+      const std::string unesc = unescapePortName(tname);
+      spin = concrete_net_->findPin(sta_inst, unesc);
+    }
+    if (spin) {
+      if (pin_to_sta_[pid] && pin_to_sta_[pid] != spin) {
+        sta_pin_to_id_.erase(pin_to_sta_[pid]);
+      }
+      pin_to_sta_[pid] = spin;
+      sta_pin_to_id_[spin] = pid;
+      synced_inst_pins_[iid].push_back(pid);
+    }
+  }
+}
+
+void OpenStaIncBackend::unbindInstancePins(InstId iid) {
+  if (iid >= synced_inst_pins_.size()) return;
+  for (PinId pid : synced_inst_pins_[iid]) {
+    slew_viol_pins_.erase(pid);
+    if (pid < pin_to_sta_.size() && pin_to_sta_[pid]) {
+      sta_pin_to_id_.erase(pin_to_sta_[pid]);
+      pin_to_sta_[pid] = nullptr;
+      synced_pin_net_[pid] = kInvalidId;
+    }
+  }
+  synced_inst_pins_[iid].clear();
+}
+
+// ============================================================================
+// Initial DesignView -> ConcreteNetwork Builder (invoked by linkDesign)
+// ============================================================================
+
+sta::Instance* OpenStaIncBackend::buildConcreteNetworkFromDesign(std::string_view top_cell_name) {
+  if (!concrete_net_) return nullptr;
+  ensureSlotCapacities();
+
+  const std::string top_name = top_cell_name.empty() ? "top" : std::string(top_cell_name);
+  sta::Library* design_lib = concrete_net_->makeLibrary("ieco_design", "");
+  sta::Cell* top_cell = concrete_net_->makeCell(design_lib, top_name, /*is_leaf=*/false, "");
+
+  // 1. Collect top-level IO ports and register them on top_cell
+  struct IoPortRec {
+    PinId pid = kInvalidId;
+    std::string port_name;
+    PinDir dir = PinDir::kUnknown;
+  };
+  std::vector<IoPortRec> io_ports;
+  const uint32_t n_pins = design_.numPinSlots();
+  for (PinId pid = 0; pid < n_pins; ++pid) {
+    if (!design_.isPinAlive(pid) || !design_.pinIsIoPort(pid)) continue;
+    const std::string pname = unescapePortName(design_.pinName(pid));
+    if (pname.empty()) continue;
+    sta::Port* port = concrete_net_->findPort(top_cell, pname);
+    if (!port) {
+      port = concrete_net_->makePort(top_cell, pname);
+      concrete_net_->setDirection(port, toStaPortDir(design_.pinDir(pid)));
+    }
+    io_ports.push_back({pid, pname, design_.pinDir(pid)});
+  }
+
+  // Group flat bus IO bits (e.g. din[0]..din[7]) into bus ports din[7:0] for SDC compatibility.
+  concrete_net_->groupBusPorts(top_cell, [](std::string_view) { return true; });
+
+  // 2. Create top instance and its port pins
+  sta::Instance* top = concrete_net_->makeInstance(top_cell, "", nullptr);
+  concrete_net_->makePins(top);
+  top_inst_ = top;
+
+  // Bind IO PinIds -> OpenSTA top pins
+  for (const auto& rec : io_ports) {
+    sta::Pin* spin = concrete_net_->findPin(top, rec.port_name);
+    if (!spin) {
+      const std::string esc = toStaFlatEscapedName(rec.port_name);
+      spin = concrete_net_->findPin(top, esc);
+    }
+    if (spin) {
+      pin_to_sta_[rec.pid] = spin;
+      sta_pin_to_id_[spin] = rec.pid;
+    }
+  }
+
+  // 3. Create all alive signal/clock nets under top_inst
+  const uint32_t n_nets = design_.numNetSlots();
+  for (NetId nid = 0; nid < n_nets; ++nid) {
+    if (!design_.isNetAlive(nid)) continue;
+    const std::string esc_net = toStaFlatEscapedName(design_.netName(nid));
+    sta::Net* snet = concrete_net_->findNet(top, esc_net);
+    if (!snet) {
+      snet = concrete_net_->makeNet(esc_net, top);
+    }
+    net_to_sta_[nid] = snet;
+  }
+
+  // 4. Connect top-level IO pins to their nets (creates ConcreteTerm on each IO pin)
+  for (const auto& rec : io_ports) {
+    const NetId nid = design_.pinNet(rec.pid);
+    if (nid == kInvalidId || nid >= net_to_sta_.size() || !net_to_sta_[nid]) continue;
+    sta::Pin* spin = pin_to_sta_[rec.pid];
+    if (!spin) continue;
+    sta::Port* sport = concrete_net_->port(spin);
+    if (!sport) continue;
+    sta::Pin* connected = concrete_net_->connect(top, sport, net_to_sta_[nid]);
+    if (connected) {
+      pin_to_sta_[rec.pid] = connected;
+      sta_pin_to_id_[connected] = rec.pid;
+      synced_pin_net_[rec.pid] = nid;
+      synced_net_pins_[nid].push_back(rec.pid);
+    }
+  }
+
+  // 5. Create all alive Liberty-backed leaf instances and connect their signal pins
+  const uint32_t n_insts = design_.numInstSlots();
+  for (InstId iid = 0; iid < n_insts; ++iid) {
+    if (!design_.isInstAlive(iid)) continue;
+    const MasterId mid = design_.instMaster(iid);
+    if (mid == kInvalidId || isPhysicalOnlyMaster(design_, mid)) continue;
+    sta::LibertyCell* lcell = linkCell(mid);
+    if (!lcell) continue;
+
+    const std::string esc_inst = toStaFlatEscapedName(design_.instName(iid));
+    sta::Instance* sinst = concrete_net_->makeInstance(lcell, esc_inst, top);
+    concrete_net_->makePins(sinst);
+    inst_to_sta_[iid] = sinst;
+    synced_inst_master_[iid] = mid;
+    bindInstancePins(iid, sinst);
+
+    for (PinId pid : design_.instPins(iid)) {
+      if (!design_.isPinAlive(pid) || pid >= pin_to_sta_.size()) continue;
+      const NetId nid = design_.pinNet(pid);
+      if (nid == kInvalidId || nid >= net_to_sta_.size() || !net_to_sta_[nid]) continue;
+      sta::Pin* spin = pin_to_sta_[pid];
+      if (!spin) continue;
+      sta::Port* sport = concrete_net_->port(spin);
+      if (!sport) continue;
+      sta::Pin* connected = concrete_net_->connect(sinst, sport, net_to_sta_[nid]);
+      if (connected) {
+        if (connected != spin) {
+          sta_pin_to_id_.erase(spin);
+          pin_to_sta_[pid] = connected;
+          sta_pin_to_id_[connected] = pid;
+        }
+        synced_pin_net_[pid] = nid;
+        synced_net_pins_[nid].push_back(pid);
+      }
+    }
+  }
+
+  return top;
+}
+
+// ============================================================================
+// Exact Incremental DesignView -> OpenSTA Delta Sync
+// (Handles both normal EventBus edits AND paused EventBus TrialScope edits!)
+// ============================================================================
+
+void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& extra_insts,
+                                             const std::unordered_set<NetId>& extra_nets,
+                                             bool record_in_trial) {
+  if (!attached_ || !sta_ || !concrete_net_ || !top_inst_) return;
+
+  const size_t prev_inst_slots = inst_to_sta_.size();
+  const size_t prev_net_slots = net_to_sta_.size();
+  const size_t prev_pin_slots = pin_to_sta_.size();
+  ensureSlotCapacities();
+
+  // 1. Strictly O(|actual edits|) delta collection — NEVER blindly expand across nets to all
+  // sibling instances (which would explode into clock nets / thousands of FFs on 1-cell trials!).
+  std::unordered_set<NetId> inspect_nets;
+  inspect_nets.reserve(dirty_nets_.size() + extra_nets.size() + 8);
+  std::vector<NetId> net_queue;
+  net_queue.reserve(dirty_nets_.size() + extra_nets.size() + 8);
+  auto enqueueInspectNet = [&](NetId nid) {
+    if (nid != kInvalidId && inspect_nets.insert(nid).second) {
+      net_queue.push_back(nid);
+    }
+  };
+  for (NetId nid : dirty_nets_) enqueueInspectNet(nid);
+  for (NetId nid : extra_nets) enqueueInspectNet(nid);
+  const size_t scan_net_start =
+      (!trial_stack_.empty()) ? std::min(prev_net_slots, trial_stack_.back().orig_net_slots)
+                              : prev_net_slots;
+  for (size_t nid = scan_net_start; nid < net_to_sta_.size(); ++nid) {
+    enqueueInspectNet(static_cast<NetId>(nid));
+  }
+
+  std::unordered_set<InstId> changed_insts;
+  changed_insts.reserve(dirty_insts_.size() + extra_insts.size() + 8);
+  auto checkAddInst = [&](InstId iid) -> bool {
+    if (iid == kInvalidId || iid >= inst_to_sta_.size()) return false;
+    const bool dv_alive = design_.isInstAlive(iid);
+    const MasterId cur_mid = dv_alive ? design_.instMaster(iid) : kInvalidId;
+    const bool sta_alive = (inst_to_sta_[iid] != nullptr);
+    const bool is_phys =
+        (dv_alive && cur_mid != kInvalidId && isPhysicalOnlyMaster(design_, cur_mid));
+    const bool should_exist = (dv_alive && !is_phys && cur_mid != kInvalidId &&
+                               linkCell(cur_mid) != nullptr);
+    if (should_exist != sta_alive || (should_exist && synced_inst_master_[iid] != cur_mid)) {
+      return changed_insts.insert(iid).second;
+    }
+    return false;
+  };
+
+  for (InstId iid : dirty_insts_) checkAddInst(iid);
+  for (InstId iid : extra_insts) checkAddInst(iid);
+  const size_t scan_inst_start =
+      (!trial_stack_.empty()) ? std::min(prev_inst_slots, trial_stack_.back().orig_inst_slots)
+                              : prev_inst_slots;
+  for (size_t iid = scan_inst_start; iid < inst_to_sta_.size(); ++iid) {
+    checkAddInst(static_cast<InstId>(iid));
+  }
+
+  // Newly created pins (e.g., paused-EventBus buffer insert / clone)
+  std::unordered_set<PinId> changed_pins;
+  changed_pins.reserve(16);
+  const size_t scan_pin_start =
+      (!trial_stack_.empty()) ? std::min(prev_pin_slots, trial_stack_.back().orig_pin_slots)
+                              : prev_pin_slots;
+  for (size_t pid = scan_pin_start; pid < pin_to_sta_.size(); ++pid) {
+    if (!design_.isPinAlive(static_cast<PinId>(pid)) && synced_pin_net_[pid] == kInvalidId) {
+      continue;
+    }
+    changed_pins.insert(static_cast<PinId>(pid));
+    if (synced_pin_net_[pid] != kInvalidId) enqueueInspectNet(synced_pin_net_[pid]);
+    if (design_.isPinAlive(static_cast<PinId>(pid))) {
+      const InstId iid = design_.pinInst(static_cast<PinId>(pid));
+      if (iid != kInvalidId) checkAddInst(iid);
+      const NetId nid = design_.pinNet(static_cast<PinId>(pid));
+      if (nid != kInvalidId) enqueueInspectNet(nid);
+    }
+  }
+
+  // Check explicit/dirty/changed instances' pins for pin-swaps or connectivity changes
+  auto checkInstPinDelta = [&](InstId iid) {
+    if (iid == kInvalidId || iid >= inst_to_sta_.size()) return;
+    const bool alive = design_.isInstAlive(iid);
+    for (PinId pid : synced_inst_pins_[iid]) {
+      if (pid >= synced_pin_net_.size()) continue;
+      const NetId cur_nid = (alive && design_.isPinAlive(pid)) ? design_.pinNet(pid) : kInvalidId;
+      if (cur_nid != synced_pin_net_[pid]) {
+        changed_pins.insert(pid);
+        if (synced_pin_net_[pid] != kInvalidId) enqueueInspectNet(synced_pin_net_[pid]);
+        if (cur_nid != kInvalidId) enqueueInspectNet(cur_nid);
+      }
+    }
+    if (alive) {
+      for (PinId pid : design_.instPins(iid)) {
+        if (pid >= synced_pin_net_.size()) continue;
+        const NetId cur_nid = design_.isPinAlive(pid) ? design_.pinNet(pid) : kInvalidId;
+        if (cur_nid != synced_pin_net_[pid]) {
+          changed_pins.insert(pid);
+          if (synced_pin_net_[pid] != kInvalidId) enqueueInspectNet(synced_pin_net_[pid]);
+          if (cur_nid != kInvalidId) enqueueInspectNet(cur_nid);
+        }
+      }
+    }
+  };
+  for (InstId iid : dirty_insts_) checkInstPinDelta(iid);
+  for (InstId iid : extra_insts) checkInstPinDelta(iid);
+  for (InstId iid : changed_insts) checkInstPinDelta(iid);
+
+  // Inspect ONLY inspect_nets for actual pin-connectivity or incident-instance deltas
+  // WITHOUT pulling untouched sibling instances or their clock nets into changed_insts!
+  for (size_t i = 0; i < net_queue.size(); ++i) {
+    const NetId nid = net_queue[i];
+    if (nid >= net_to_sta_.size()) continue;
+    const bool dv_net_alive = design_.isNetAlive(nid);
+    const bool sta_net_alive = (net_to_sta_[nid] != nullptr);
+    const auto dv_pins = dv_net_alive ? design_.netPins(nid) : std::vector<PinId>{};
+    // Fast skip for huge clock nets whose liveness and pin count are unchanged
+    if (isClockNetEffective(nid) && dv_net_alive == sta_net_alive &&
+        dv_pins.size() == synced_net_pins_[nid].size()) {
+      continue;
+    }
+    for (PinId pid : synced_net_pins_[nid]) {
+      if (pid >= pin_to_sta_.size()) continue;
+      const bool p_alive = design_.isPinAlive(pid);
+      const InstId iid = design_.pinInst(pid);
+      const bool i_alive =
+          design_.pinIsIoPort(pid) || (iid != kInvalidId && design_.isInstAlive(iid));
+      const NetId cur_nid = (p_alive && i_alive) ? design_.pinNet(pid) : kInvalidId;
+      if (cur_nid != nid) {
+        changed_pins.insert(pid);
+        if (cur_nid != kInvalidId) enqueueInspectNet(cur_nid);
+      }
+      if (!design_.pinIsIoPort(pid) && iid != kInvalidId) {
+        if (checkAddInst(iid)) checkInstPinDelta(iid);
+      }
+    }
+    for (PinId pid : dv_pins) {
+      if (pid >= pin_to_sta_.size()) continue;
+      if (synced_pin_net_[pid] != nid) {
+        changed_pins.insert(pid);
+        if (synced_pin_net_[pid] != kInvalidId) enqueueInspectNet(synced_pin_net_[pid]);
+      }
+      if (!design_.pinIsIoPort(pid)) {
+        const InstId iid = design_.pinInst(pid);
+        if (iid != kInvalidId) {
+          if (checkAddInst(iid)) checkInstPinDelta(iid);
+        }
+      }
+    }
+  }
+
+  std::unordered_set<NetId> topo_changed_nets;
+
+  // Helper to remove pid from synced_net_pins_[old_nid]
+  auto unlinkSyncedNetPin = [&](PinId pid, NetId old_nid) {
+    if (old_nid == kInvalidId || old_nid >= synced_net_pins_.size()) return;
+    auto& vec = synced_net_pins_[old_nid];
+    auto it = std::find(vec.begin(), vec.end(), pid);
+    if (it != vec.end()) {
+      *it = vec.back();
+      vec.pop_back();
+    }
+  };
+
+  auto shouldInvalidateTopoNet = [&](NetId nid, PinId pid) -> bool {
+    if (nid == kInvalidId) return false;
+    if (isClockNetEffective(nid) && !propagated_clock_ &&
+        design_.pinDir(pid) != PinDir::kOutput) {
+      return false;
+    }
+    return true;
+  };
+
+  // Phase A: Disconnect pins whose net changed or whose inst/net was destroyed
+  for (PinId pid : changed_pins) {
+    if (pid >= pin_to_sta_.size()) continue;
+    const NetId old_nid = synced_pin_net_[pid];
+    if (old_nid == kInvalidId) continue;
+    const bool pin_alive = design_.isPinAlive(pid);
+    const InstId iid = design_.pinInst(pid);
+    const bool inst_alive =
+        design_.pinIsIoPort(pid) || (iid != kInvalidId && design_.isInstAlive(iid));
+    const NetId new_nid = (pin_alive && inst_alive) ? design_.pinNet(pid) : kInvalidId;
+    if (new_nid != old_nid) {
+      if (sta::Pin* spin = pin_to_sta_[pid]) {
+        sta_->disconnectPin(spin);
+      }
+      unlinkSyncedNetPin(pid, old_nid);
+      synced_pin_net_[pid] = kInvalidId;
+      if (shouldInvalidateTopoNet(old_nid, pid)) topo_changed_nets.insert(old_nid);
+      if (shouldInvalidateTopoNet(new_nid, pid)) topo_changed_nets.insert(new_nid);
+      if (record_in_trial && !trial_stack_.empty()) {
+        trial_stack_.back().had_structural_mutation = true;
+      trial_stack_.back().structural_preamble_dirty = true;
+      }
+    }
+  }
+
+  // Phase B: Delete destroyed instances (all their pins were disconnected in Phase A)
+  for (InstId iid : changed_insts) {
+    if (iid >= inst_to_sta_.size() || !inst_to_sta_[iid]) continue;
+    const bool alive = design_.isInstAlive(iid);
+    const MasterId cur_mid = alive ? design_.instMaster(iid) : kInvalidId;
+    sta::LibertyCell* cur_lcell =
+        (alive && cur_mid != kInvalidId && !isPhysicalOnlyMaster(design_, cur_mid))
+            ? linkCell(cur_mid)
+            : nullptr;
+    if (!alive || !cur_lcell) {
+      // Ensure every pin of this instance is disconnected before deleteInstance
+      // (use synced_inst_pins_ because DesignView::instPins() returns empty on dead insts!)
+      for (PinId pid : synced_inst_pins_[iid]) {
+        if (record_in_trial && !trial_stack_.empty()) {
+          auto& tf = trial_stack_.back();
+          if (tf.saved_slew_viol.find(pid) == tf.saved_slew_viol.end()) {
+            tf.saved_slew_viol[pid] = (slew_viol_pins_.count(pid) > 0);
+          }
+        }
+        slew_viol_pins_.erase(pid);
+        if (pid < pin_to_sta_.size() && synced_pin_net_[pid] != kInvalidId) {
+          const NetId old_nid = synced_pin_net_[pid];
+          if (pin_to_sta_[pid]) sta_->disconnectPin(pin_to_sta_[pid]);
+          if (shouldInvalidateTopoNet(old_nid, pid)) topo_changed_nets.insert(old_nid);
+          unlinkSyncedNetPin(pid, old_nid);
+          synced_pin_net_[pid] = kInvalidId;
+        }
+      }
+      sta::Instance* sinst = inst_to_sta_[iid];
+      if (record_in_trial && !trial_stack_.empty() && iid < trial_stack_.back().orig_inst_slots) {
+        // Soft-delete pre-existing instances during speculative trials: all pins are already
+        // disconnected from OpenSTA nets (zero electrical/timing effect), while keeping sinst's
+        // Vertex + Search arrival/required paths alive so rollback reconnects in O(1) without
+        // invalidating the read-only baseline! Permanent deleteInstance runs on commit.
+        trial_stack_.back().soft_deleted_insts.insert(iid);
+        trial_stack_.back().had_structural_mutation = true;
+      trial_stack_.back().structural_preamble_dirty = true;
+      } else {
+        unbindInstancePins(iid);
+        sta_->deleteInstance(sinst);
+        inst_to_sta_[iid] = nullptr;
+        synced_inst_master_[iid] = kInvalidId;
+        if (record_in_trial && !trial_stack_.empty()) {
+          trial_stack_.back().had_structural_mutation = true;
+      trial_stack_.back().structural_preamble_dirty = true;
+        }
+      }
+    }
+  }
+
+  // Phase C: Delete destroyed nets
+  for (NetId nid : inspect_nets) {
+    if (nid >= net_to_sta_.size() || !net_to_sta_[nid]) continue;
+    if (!design_.isNetAlive(nid)) {
+      // Save pre-deletion RC snapshot into active trial frames before clearing so a rolled-back
+      // deleted original net recovers its exact RC, while reclaimed tail slots never see stale RC.
+      if (record_in_trial) {
+        for (auto& tf : trial_stack_) {
+          if (nid < tf.orig_net_slots && tf.saved_rc.find(nid) == tf.saved_rc.end()) {
+            tf.saved_rc.emplace(
+                nid, SavedRcSnapshot{{rc_trees_[0][nid], rc_trees_[1][nid]},
+                                     {has_rc_tree_[0][nid] != 0, has_rc_tree_[1][nid] != 0}});
+          }
+          tf.touched_nets.insert(nid);
+        }
+      }
+      sta::Net* snet = net_to_sta_[nid];
+      if (late_parasitics_) late_parasitics_->deleteParasitics(snet);
+      if (early_parasitics_ && early_parasitics_ != late_parasitics_) {
+        early_parasitics_->deleteParasitics(snet);
+      }
+      sta_->deleteNet(snet);
+      net_to_sta_[nid] = nullptr;
+      synced_net_pins_[nid].clear();
+      for (int c = 0; c < 2; ++c) {
+        rc_trees_[c][nid].reset();
+        has_rc_tree_[c][nid] = 0;
+        rc_dirty_[c][nid] = 0;
+      }
+      if (record_in_trial && !trial_stack_.empty()) {
+        auto& tf = trial_stack_.back();
+        if (tf.saved_cap_viol.find(nid) == tf.saved_cap_viol.end()) {
+          tf.saved_cap_viol[nid] = (cap_viol_nets_.count(nid) > 0);
+        }
+        if (tf.saved_fo_viol.find(nid) == tf.saved_fo_viol.end()) {
+          tf.saved_fo_viol[nid] = (fo_viol_nets_.count(nid) > 0);
+        }
+      }
+      cap_viol_nets_.erase(nid);
+      fo_viol_nets_.erase(nid);
+      topo_changed_nets.erase(nid);
+      if (record_in_trial && !trial_stack_.empty()) {
+        trial_stack_.back().had_structural_mutation = true;
+      trial_stack_.back().structural_preamble_dirty = true;
+      }
+    }
+  }
+
+  // Phase D: Create newly alive nets
+  for (NetId nid : inspect_nets) {
+    if (nid >= net_to_sta_.size() || net_to_sta_[nid]) continue;
+    if (!design_.isNetAlive(nid)) continue;
+    const std::string esc_net = toStaFlatEscapedName(design_.netName(nid));
+    sta::Net* snet = concrete_net_->findNet(top_inst_, esc_net);
+    if (!snet) {
+      snet = concrete_net_->makeNet(esc_net, top_inst_);
+    }
+    net_to_sta_[nid] = snet;
+    topo_changed_nets.insert(nid);
+    if (record_in_trial && !trial_stack_.empty()) {
+      trial_stack_.back().had_structural_mutation = true;
+      trial_stack_.back().structural_preamble_dirty = true;
+    }
+  }
+
+  // Phase E: Create newly alive instances OR replaceCell on master-changed instances
+  for (InstId iid : changed_insts) {
+    if (iid >= inst_to_sta_.size() || !design_.isInstAlive(iid)) continue;
+    const MasterId cur_mid = design_.instMaster(iid);
+    if (cur_mid == kInvalidId || isPhysicalOnlyMaster(design_, cur_mid)) continue;
+    sta::LibertyCell* target_lcell = linkCell(cur_mid);
+    if (!target_lcell) continue;
+
+    if (!inst_to_sta_[iid]) {
+      const std::string esc_inst = toStaFlatEscapedName(design_.instName(iid));
+      // Guard against name collision with any soft-deleted instance still in top_inst_->children_:
+      // evicting a live/soft-deleted child from ConcreteInstance::children_ would orphan its
+      // vertices from VertexIterator (breaking Search::deletePaths -> dangling TagGroup* UAF!).
+      if (sta::Instance* colliding = concrete_net_->findChild(top_inst_, esc_inst)) {
+        for (auto& tf : trial_stack_) {
+          for (auto it = tf.soft_deleted_insts.begin(); it != tf.soft_deleted_insts.end(); ++it) {
+            const InstId old_iid = *it;
+            if (old_iid < inst_to_sta_.size() && inst_to_sta_[old_iid] == colliding) {
+              unbindInstancePins(old_iid);
+              sta_->deleteInstance(colliding);
+              inst_to_sta_[old_iid] = nullptr;
+              synced_inst_master_[old_iid] = kInvalidId;
+              tf.soft_deleted_insts.erase(it);
+              rollback_baseline_valid_ = false;
+              colliding = nullptr;
+              break;
+            }
+          }
+          if (!colliding) break;
+        }
+      }
+      sta::Instance* sinst = sta_->makeInstance(esc_inst.c_str(), target_lcell, top_inst_);
+      inst_to_sta_[iid] = sinst;
+      synced_inst_master_[iid] = cur_mid;
+      bindInstancePins(iid, sinst);
+      for (PinId pid : design_.instPins(iid)) changed_pins.insert(pid);
+      if (record_in_trial && !trial_stack_.empty()) {
+        trial_stack_.back().had_structural_mutation = true;
+      trial_stack_.back().structural_preamble_dirty = true;
+      }
+    } else if (synced_inst_master_[iid] != cur_mid) {
+      sta::Instance* sinst = inst_to_sta_[iid];
+      sta::Cell* cur_cell = concrete_net_->cell(sinst);
+      sta::Cell* target_cell = concrete_net_->cell(target_lcell);
+      bool same_ports =
+          (cur_cell && target_cell &&
+           concrete_net_->portBitCount(cur_cell) == concrete_net_->portBitCount(target_cell));
+      if (same_ports) {
+        sta::CellPortBitIterator* pbit = concrete_net_->portBitIterator(cur_cell);
+        while (pbit->hasNext()) {
+          sta::Port* cp = pbit->next();
+          if (!concrete_net_->findPort(target_cell, concrete_net_->name(cp))) {
+            same_ports = false;
+            break;
+          }
+        }
+        delete pbit;
+      }
+      if (same_ports) {
+        // Fast non-polluting in-place equiv-cell swap during speculative combinational trials:
+        // updates ConcreteNetwork cell + internal edge TimingArcSets WITHOUT polluting
+        // OpenSTA's Search arrival/required invalidation queues or deleting PiElmore on
+        // huge (>32-pin) input nets! On commit, commitFastEquivSwapInvalidations() issues
+        // exact OpenSTA invalidation ONCE for the winning cell.
+        const MasterId prev_mid = synced_inst_master_[iid];
+        sta::LibertyCell* from_lcell = concrete_net_->libertyCell(sinst);
+        bool did_fast_swap = false;
+        if (record_in_trial && !trial_stack_.empty() && sta_->graph() &&
+            !isMasterSequential(cur_mid) && !isMasterSequential(prev_mid) &&
+            from_lcell && sta::equivCellsArcs(from_lcell, target_lcell)) {
+          auto& tf = trial_stack_.back();
+          bool already_recorded = false;
+          for (const auto& sw : tf.fast_equiv_swaps) {
+            if (sw.iid == iid) {
+              already_recorded = true;
+              break;
+            }
+          }
+          if (applyFastEquivSwapInPlace(iid, sinst, cur_mid, target_cell, target_lcell,
+                                        /*invalidate_small_input_pi=*/true)) {
+            if (!already_recorded) {
+              tf.fast_equiv_swaps.push_back({iid, sinst, prev_mid, cur_cell, from_lcell});
+            }
+            did_fast_swap = true;
+          }
+        }
+        if (!did_fast_swap) {
+          // Sta::replaceCell already invalidates input net drivers (when cap changed, skipping
+          // ideal clock pins) + reduced parasitics on input nets + output driver delay.
+          sta_->replaceCell(sinst, target_lcell);
+          if (!rebindInternalArcs(sta_->graph(), concrete_net_, sinst, target_lcell)) {
+            throw std::runtime_error("OpenSTA could not rebind internal arcs for " +
+                                     std::string(design_.instName(iid)));
+          }
+          synced_inst_master_[iid] = cur_mid;
+          bindInstancePins(iid, sinst);
+          for (PinId pid : design_.instPins(iid)) {
+            if (design_.pinDir(pid) == PinDir::kOutput && pid < pin_to_sta_.size() &&
+                pin_to_sta_[pid]) {
+              sta_->delaysInvalidFrom(pin_to_sta_[pid]);
+            }
+          }
+        }
+      } else {
+        // Safe fallback if port bit count or port names differ (e.g. single-output Y <-> Z remap):
+        // mark structural mutation so active TrialScope uses full rollback/levelize cleanly!
+        if (record_in_trial && !trial_stack_.empty()) {
+          trial_stack_.back().had_structural_mutation = true;
+      trial_stack_.back().structural_preamble_dirty = true;
+        }
+        for (PinId pid : synced_inst_pins_[iid]) {
+          if (pid < pin_to_sta_.size() && synced_pin_net_[pid] != kInvalidId) {
+            const NetId old_nid = synced_pin_net_[pid];
+            if (pin_to_sta_[pid]) sta_->disconnectPin(pin_to_sta_[pid]);
+            // OpenSTA converts each disconnected pin to an anonymous RC node.
+            // A port rename keeps the DesignView PinId, but recreates all STA
+            // pins. Reinstall the saved trees after Phase F reconnects them.
+            if (has_rc_tree_[0][old_nid]) rc_dirty_[0][old_nid] = 1;
+            if (split_corner_parasitics_ && has_rc_tree_[1][old_nid]) rc_dirty_[1][old_nid] = 1;
+            inspect_nets.insert(old_nid);
+            if (shouldInvalidateTopoNet(old_nid, pid)) topo_changed_nets.insert(old_nid);
+            unlinkSyncedNetPin(pid, old_nid);
+            synced_pin_net_[pid] = kInvalidId;
+          }
+          changed_pins.insert(pid);
+        }
+        unbindInstancePins(iid);
+        sta_->deleteInstance(sinst);
+        const std::string esc_inst = toStaFlatEscapedName(design_.instName(iid));
+        sta::Instance* new_sinst = sta_->makeInstance(esc_inst.c_str(), target_lcell, top_inst_);
+        inst_to_sta_[iid] = new_sinst;
+        synced_inst_master_[iid] = cur_mid;
+        bindInstancePins(iid, new_sinst);
+        for (PinId pid : design_.instPins(iid)) changed_pins.insert(pid);
+      }
+    }
+  }
+
+  // Phase F: Connect pins whose current DesignView net != synced_pin_net_
+  for (PinId pid : changed_pins) {
+    if (pid >= pin_to_sta_.size() || !design_.isPinAlive(pid)) continue;
+    const NetId target_nid = design_.pinNet(pid);
+    if (target_nid == kInvalidId || target_nid == synced_pin_net_[pid]) continue;
+    if (target_nid >= net_to_sta_.size() || !net_to_sta_[target_nid]) continue;
+
+    sta::Net* snet = net_to_sta_[target_nid];
+    sta::Instance* sinst = nullptr;
+    sta::Port* sport = nullptr;
+    if (design_.pinIsIoPort(pid)) {
+      sinst = top_inst_;
+      if (pin_to_sta_[pid]) sport = concrete_net_->port(pin_to_sta_[pid]);
+    } else {
+      const InstId iid = design_.pinInst(pid);
+      if (iid == kInvalidId || iid >= inst_to_sta_.size() || !inst_to_sta_[iid]) continue;
+      sinst = inst_to_sta_[iid];
+      if (!pin_to_sta_[pid]) bindInstancePins(iid, sinst);
+      if (pin_to_sta_[pid]) sport = concrete_net_->port(pin_to_sta_[pid]);
+    }
+    if (!sinst || !sport) continue;
+
+    sta_->connectPin(sinst, sport, snet);
+    sta::Pin* connected = concrete_net_->findPin(sinst, sport);
+    if (connected) {
+      if (pin_to_sta_[pid] && pin_to_sta_[pid] != connected) {
+        sta_pin_to_id_.erase(pin_to_sta_[pid]);
+      }
+      pin_to_sta_[pid] = connected;
+      sta_pin_to_id_[connected] = pid;
+    }
+    synced_pin_net_[pid] = target_nid;
+    synced_net_pins_[target_nid].push_back(pid);
+    if (shouldInvalidateTopoNet(target_nid, pid)) topo_changed_nets.insert(target_nid);
+  }
+
+  // Record ONLY actually mutated objects into active TrialFrame so endTrialScope stays O(|edits|)
+  if (record_in_trial && !trial_stack_.empty()) {
+    auto& frame = trial_stack_.back();
+    for (InstId iid : changed_insts) frame.touched_insts.insert(iid);
+    for (NetId nid : topo_changed_nets) frame.touched_nets.insert(nid);
+    for (NetId nid : dirty_nets_) {
+      if (!isClockNetEffective(nid) || propagated_clock_) {
+        frame.touched_nets.insert(nid);
+      }
+    }
+  }
+
+  // Phase G: Sync ONLY genuinely dirty NetRcTree parasitics and invalidate ONLY affected drivers!
+  // During non-structural speculative trials, defer Search/Graph invalidation for trial RC edits
+  // until commit or full-STA fallback so rolled-back trials avoid polluting OpenSTA queues.
+  std::unordered_set<NetId> rc_changed_nets;
+  syncAllDirtyParasiticsToSta(inspect_nets, rc_changed_nets);
+  const bool defer_trial_rc_invalidation =
+      record_in_trial && !trial_stack_.empty() && topo_changed_nets.empty() &&
+      !trial_stack_.back().had_structural_mutation;
+  if (!defer_trial_rc_invalidation) {
+    for (NetId nid : rc_changed_nets) {
+      invalidateStaNet(nid, /*delete_reduced=*/false);
+    }
+  }
+  for (NetId nid : topo_changed_nets) {
+    if (rc_changed_nets.count(nid) == 0) {
+      invalidateStaNet(nid, /*delete_reduced=*/true);
+    }
+  }
+  const bool skip_trial_dirty_invalidation =
+      record_in_trial && !trial_stack_.empty() && topo_changed_nets.empty() &&
+      !trial_stack_.back().had_structural_mutation;
+  if (!skip_trial_dirty_invalidation) {
+    for (NetId nid : dirty_nets_) {
+      if (rc_changed_nets.count(nid) == 0 && topo_changed_nets.count(nid) == 0) {
+        if (!isClockNetEffective(nid) || propagated_clock_) {
+          invalidateStaNet(nid, /*delete_reduced=*/false);
+        }
+      }
+    }
+  }
+}
+
+bool OpenStaIncBackend::applyFastEquivSwapInPlace(InstId iid, sta::Instance* sinst,
+                                                  MasterId target_mid, sta::Cell* target_cell,
+                                                  sta::LibertyCell* target_lcell,
+                                                  bool invalidate_small_input_pi) {
+  if (!sta_ || !sta_->graph() || !concrete_net_ || !sinst || !target_cell || !target_lcell) {
+    return false;
+  }
+  sta::LibertyCell* from_lcell = concrete_net_->libertyCell(sinst);
+  if (!from_lcell || !sta::equivCellsArcs(from_lcell, target_lcell)) return false;
+
+  if (!rebindInternalArcs(sta_->graph(), concrete_net_, sinst, target_lcell)) return false;
+  concrete_net_->replaceCell(sinst, target_cell);
+  synced_inst_master_[iid] = target_mid;
+  bindInstancePins(iid, sinst);
+
+  if (invalidate_small_input_pi && design_.isInstAlive(iid)) {
+    for (PinId pid : design_.instPins(iid)) {
+      if (design_.pinDir(pid) != PinDir::kInput || pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) {
+        continue;
+      }
+      const NetId nid = design_.pinNet(pid);
+      if (nid == kInvalidId || !design_.isNetAlive(nid) || isClockNetEffective(nid)) continue;
+      if (design_.netPins(nid).size() > 32) continue;
+      sta::Pin* spin = pin_to_sta_[pid];
+      if (late_parasitics_) late_parasitics_->loadPinCapacitanceChanged(spin);
+      if (early_parasitics_ && early_parasitics_ != late_parasitics_) {
+        early_parasitics_->loadPinCapacitanceChanged(spin);
+      }
+    }
+  }
+  return true;
+}
+
+void OpenStaIncBackend::commitFastEquivSwapInvalidations(const TrialFrame& frame) {
+  if (!sta_ || frame.fast_equiv_swaps.empty()) return;
+  for (const auto& sw : frame.fast_equiv_swaps) {
+    if (!design_.isInstAlive(sw.iid) || sw.iid >= inst_to_sta_.size() ||
+        inst_to_sta_[sw.iid] != sw.sinst) {
+      continue;
+    }
+    for (PinId pid : design_.instPins(sw.iid)) {
+      if (pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) continue;
+      sta::Pin* spin = pin_to_sta_[pid];
+      if (design_.pinDir(pid) == PinDir::kInput) {
+        const NetId nid = design_.pinNet(pid);
+        if (nid != kInvalidId && isClockNetEffective(nid) && !propagated_clock_) continue;
+        sta_->delaysInvalidFromFanin(spin);
+        if (late_parasitics_) late_parasitics_->loadPinCapacitanceChanged(spin);
+        if (early_parasitics_ && early_parasitics_ != late_parasitics_) {
+          early_parasitics_->loadPinCapacitanceChanged(spin);
+        }
+      } else if (design_.pinDir(pid) == PinDir::kOutput) {
+        sta_->delaysInvalidFrom(spin);
+      }
+    }
+  }
+}
+
+void OpenStaIncBackend::ensureSeparateEarlyParasitics() {
+  if (split_corner_parasitics_ || !sta_ || !early_scene_) return;
+  early_parasitics_ = sta_->makeConcreteParasitics("ieco_early", "");
+  if (dual_corner_ && early_scene_ != late_scene_) {
+    early_scene_->setParasitics(early_parasitics_, sta::MinMaxAll::all());
+  } else {
+    early_scene_->setParasitics(early_parasitics_, sta::MinMaxAll::min());
+  }
+  split_corner_parasitics_ = true;
+  // Backfill any already-set late RC trees into early_parasitics_ so untouched nets stay consistent
+  for (NetId nid = 0; nid < net_to_sta_.size(); ++nid) {
+    if (has_rc_tree_[1][nid] && rc_trees_[1][nid]) {
+      rc_dirty_[1][nid] = 1;
+    } else if (has_rc_tree_[0][nid] && rc_trees_[0][nid]) {
+      rc_trees_[1][nid] = rc_trees_[0][nid];
+      has_rc_tree_[1][nid] = 1;
+      rc_dirty_[1][nid] = 1;
+    }
+  }
+}
+
+void OpenStaIncBackend::applyNetRcTreeToParasitics(NetId nid, int corner_idx,
+                                                   sta::Parasitics* parasitics) {
+  if (!parasitics || !concrete_net_ || nid >= net_to_sta_.size()) return;
+  sta::Net* snet = net_to_sta_[nid];
+  if (!snet) return;
+
+  parasitics->deleteParasitics(snet);
+  if (!has_rc_tree_[corner_idx][nid] || !rc_trees_[corner_idx][nid]) {
+    return;
+  }
+
+  const NetRcTree& tree = *rc_trees_[corner_idx][nid];
+  const size_t n_nodes = std::max(tree.node_pins.size(), tree.node_cap_f.size());
+  if (n_nodes == 0 && tree.segments.empty()) return;
+
+  sta::Parasitic* pnet = parasitics->makeParasiticNetwork(snet, /*includes_pin_caps=*/false);
+  if (!pnet) return;
+
+  std::vector<sta::ParasiticNode*> pnodes(n_nodes, nullptr);
+  uint32_t next_subnode_id = 1;
+  for (size_t i = 0; i < n_nodes; ++i) {
+    const PinId pid = (i < tree.node_pins.size()) ? tree.node_pins[i] : kInvalidId;
+    sta::Pin* spin = (pid != kInvalidId && pid < pin_to_sta_.size()) ? pin_to_sta_[pid] : nullptr;
+    if (spin && concrete_net_->net(spin) == snet) {
+      pnodes[i] = parasitics->ensureParasiticNode(pnet, spin, concrete_net_);
+    } else if (spin && design_.pinIsIoPort(pid)) {
+      // Top-level IO port pin connects via ConcreteTerm to snet
+      pnodes[i] = parasitics->ensureParasiticNode(pnet, spin, concrete_net_);
+    } else {
+      pnodes[i] = parasitics->ensureParasiticNode(pnet, snet, next_subnode_id++, concrete_net_);
+    }
+    if (pnodes[i] && i < tree.node_cap_f.size() && tree.node_cap_f[i] > 0.0) {
+      parasitics->incrCap(pnodes[i], static_cast<float>(tree.node_cap_f[i]));
+    }
+  }
+
+  uint32_t res_id = 1;
+  for (const auto& seg : tree.segments) {
+    if (seg.u >= pnodes.size() || seg.v >= pnodes.size()) continue;
+    sta::ParasiticNode* n1 = pnodes[seg.u];
+    sta::ParasiticNode* n2 = pnodes[seg.v];
+    if (!n1 || !n2) continue;
+    const float r = static_cast<float>(std::max(1e-6, seg.resistance_ohm));
+    parasitics->makeResistor(pnet, res_id++, r, n1, n2);
+    if (seg.capacitance_f > 0.0) {
+      const float half_c = static_cast<float>(0.5 * seg.capacitance_f);
+      parasitics->incrCap(n1, half_c);
+      parasitics->incrCap(n2, half_c);
+    }
+  }
+}
+
+void OpenStaIncBackend::syncAllDirtyParasiticsToSta(const std::unordered_set<NetId>& extra_nets,
+                                                    std::unordered_set<NetId>& rc_changed_nets) {
+  if (!attached_ || !sta_ || !late_parasitics_) return;
+  auto syncNet = [&](NetId nid) {
+    if (nid >= net_to_sta_.size()) return;
+    bool changed = false;
+    if (rc_dirty_[0][nid]) {
+      applyNetRcTreeToParasitics(nid, 0, late_parasitics_);
+      rc_dirty_[0][nid] = 0;
+      if (!split_corner_parasitics_) {
+        rc_dirty_[1][nid] = 0;
+      }
+      changed = true;
+    }
+    if (split_corner_parasitics_ && early_parasitics_ && rc_dirty_[1][nid]) {
+      applyNetRcTreeToParasitics(nid, 1, early_parasitics_);
+      rc_dirty_[1][nid] = 0;
+      changed = true;
+    }
+    if (changed) rc_changed_nets.insert(nid);
+  };
+  for (NetId nid : dirty_nets_) syncNet(nid);
+  for (NetId nid : extra_nets) syncNet(nid);
+}
+
+void OpenStaIncBackend::invalidateStaNet(NetId nid, bool delete_reduced) {
+  if (!sta_ || nid >= net_to_sta_.size() || !net_to_sta_[nid]) return;
+  sta::Net* snet = net_to_sta_[nid];
+  if (delete_reduced) {
+    if (late_parasitics_) late_parasitics_->deleteReducedParasitics(snet);
+    if (early_parasitics_ && early_parasitics_ != late_parasitics_) {
+      early_parasitics_->deleteReducedParasitics(snet);
+    }
+  }
+  // Invalidate ONLY driver pin(s) of the net — NEVER delaysInvalidFromFanin(snet), which
+  // would invalidate every load cell on high-fanout nets! GraphDelayCalc::findVertexDelay on
+  // the driver automatically recomputes gate+wire delays & load slews and propagates downstream
+  // only when slews actually change.
+  bool invalidated_any = false;
+  if (design_.isNetAlive(nid)) {
+    const PinId drv = design_.netDriverPin(nid);
+    if (drv != kInvalidId && drv < pin_to_sta_.size() && pin_to_sta_[drv]) {
+      sta_->delaysInvalidFrom(pin_to_sta_[drv]);
+      invalidated_any = true;
+    }
+  }
+  if (sta::PinSet* drvrs = concrete_net_->drivers(snet)) {
+    for (const sta::Pin* dpin : *drvrs) {
+      if (dpin) {
+        sta_->delaysInvalidFrom(dpin);
+        invalidated_any = true;
+      }
+    }
+  }
+  if (!invalidated_any) {
+    sta_->delaysInvalidFromFanin(snet);
+  }
+}
+
+// ============================================================================
+// EventBus Listener Hooks
+// ============================================================================
+
+void OpenStaIncBackend::onMasterChanged(InstId inst, MasterId, MasterId) {
+  if (!attached_) return;
+  dirty_insts_.insert(inst);
+  for (auto& frame : trial_stack_) frame.touched_insts.insert(inst);
+  for (PinId pid : design_.instPins(inst)) {
+    const NetId nid = design_.pinNet(pid);
+    if (nid == kInvalidId) continue;
+    if (isClockNetEffective(nid) && design_.pinDir(pid) != PinDir::kOutput) continue;
+    dirty_nets_.insert(nid);
+    for (auto& frame : trial_stack_) frame.touched_nets.insert(nid);
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onInstMoved(InstId inst, PointDbu, Orient, PointDbu, Orient) {
+  if (!attached_) return;
+  for (PinId pid : design_.instPins(inst)) {
+    const NetId nid = design_.pinNet(pid);
+    if (nid == kInvalidId) continue;
+    if (isClockNetEffective(nid) && design_.pinDir(pid) != PinDir::kOutput) continue;
+    dirty_nets_.insert(nid);
+    for (auto& frame : trial_stack_) frame.touched_nets.insert(nid);
+  }
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onInstCreated(InstId inst, MasterId) {
+  if (!attached_) return;
+  ensureSlotCapacities();
+  dirty_insts_.insert(inst);
+  for (auto& frame : trial_stack_) {
+    frame.touched_insts.insert(inst);
+    frame.had_structural_mutation = true;
+    frame.structural_preamble_dirty = true;
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onInstDestroyed(InstId inst) {
+  if (!attached_) return;
+  dirty_insts_.insert(inst);
+  for (auto& frame : trial_stack_) {
+    frame.touched_insts.insert(inst);
+    frame.had_structural_mutation = true;
+    frame.structural_preamble_dirty = true;
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onNetCreated(NetId net) {
+  if (!attached_) return;
+  ensureSlotCapacities();
+  dirty_nets_.insert(net);
+  for (auto& frame : trial_stack_) {
+    frame.touched_nets.insert(net);
+    frame.had_structural_mutation = true;
+    frame.structural_preamble_dirty = true;
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onNetDestroyed(NetId net) {
+  if (!attached_) return;
+  dirty_nets_.insert(net);
+  for (auto& frame : trial_stack_) {
+    frame.touched_nets.insert(net);
+    frame.had_structural_mutation = true;
+    frame.structural_preamble_dirty = true;
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onPinConnected(PinId pin, NetId net) {
+  if (!attached_) return;
+  ensureSlotCapacities();
+  dirty_nets_.insert(net);
+  for (auto& frame : trial_stack_) {
+    frame.touched_nets.insert(net);
+    frame.had_structural_mutation = true;
+    frame.structural_preamble_dirty = true;
+  }
+  const InstId iid = design_.pinInst(pin);
+  if (iid != kInvalidId) {
+    dirty_insts_.insert(iid);
+    for (auto& frame : trial_stack_) frame.touched_insts.insert(iid);
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onPinDisconnected(PinId pin, NetId net) {
+  if (!attached_) return;
+  dirty_nets_.insert(net);
+  for (auto& frame : trial_stack_) {
+    frame.touched_nets.insert(net);
+    frame.had_structural_mutation = true;
+    frame.structural_preamble_dirty = true;
+  }
+  const InstId iid = design_.pinInst(pin);
+  if (iid != kInvalidId) {
+    dirty_insts_.insert(iid);
+    for (auto& frame : trial_stack_) frame.touched_insts.insert(iid);
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  if (trial_stack_.empty()) rollback_baseline_valid_ = false;
+}
+
+void OpenStaIncBackend::onFullResync() {
+  if (attached_) {
+    syncFromAuthoritativeSta();
+  }
+}
+
+}  // namespace ieco
