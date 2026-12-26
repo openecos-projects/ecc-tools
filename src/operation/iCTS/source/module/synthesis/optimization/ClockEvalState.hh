@@ -157,6 +157,7 @@ struct ClockOptContext
   std::optional<icts::StageTimingModel> timing;
   std::unordered_map<std::string, double> unbuffered_port_cap_ceilings;
   std::map<std::pair<std::string, std::string>, FastStaClockPathLimits> path_limits;
+  const Config* config = nullptr;
 };
 
 struct DesignNetOwnership

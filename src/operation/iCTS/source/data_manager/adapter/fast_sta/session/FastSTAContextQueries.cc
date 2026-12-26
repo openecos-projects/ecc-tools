@@ -1019,6 +1019,11 @@ auto FastStaClockPinTiming::active() const -> bool
   return node != nullptr && !node->clock_inactive;
 }
 
+auto FastStaClockPinTiming::name() const -> std::string
+{
+  return node != nullptr ? node->name() : std::string{};
+}
+
 auto FastStaClockPinTiming::visitStates(const std::function<void(const FastStaClockGraphTimingState&)>& visit) const -> void
 {
   if (active()) {

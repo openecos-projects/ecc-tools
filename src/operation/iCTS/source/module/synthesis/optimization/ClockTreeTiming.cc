@@ -459,7 +459,15 @@ auto ClockTreeModel::recalculate(NodeId id) const -> TimingWindow
   const auto& node = _nodes[id];
   TimingWindow result;
   if (node.active && node.endpoint && node.signal.valid != 0U) {
-    result = {.valid = node.signal.valid, .endpoints = 1U, .late_samples = {hasState(node.signal.valid, 2U), hasState(node.signal.valid, 3U)}};
+    TimingValues v{};
+    v.fill(node.virtual_delay_ns);
+    result = {.min = v,
+              .max = v,
+              .valid = node.signal.valid,
+              .endpoints = 1U,
+              .late_arrival_sum = {hasState(node.signal.valid, 2U) ? node.virtual_delay_ns : 0.0,
+                                   hasState(node.signal.valid, 3U) ? node.virtual_delay_ns : 0.0},
+              .late_samples = {hasState(node.signal.valid, 2U), hasState(node.signal.valid, 3U)}};
   }
   for (const auto child : node.driverData().children) {
     const auto& receiver = _nodes[child];
@@ -732,7 +740,9 @@ auto ClockTreeModel::independentSubtree(NodeId id) const -> const RouteWindowCac
     }
     addRouteDelay(current, result.window);
     if (node.endpoint) {
-      mergeIndependentWindow(result.window, {.valid = node.signal.valid, .endpoints = 1U}, {}, result.skew);
+      TimingValues v{};
+      v.fill(node.virtual_delay_ns);
+      mergeIndependentWindow(result.window, {.min = v, .max = v, .valid = node.signal.valid, .endpoints = 1U}, {}, result.skew);
     }
     result.window.valid &= node.signal.valid;
     _route_windows[current] = result;
@@ -785,9 +795,15 @@ auto ClockTreeModel::coupledSubtree(NodeId id, const CoupledArrival& arrival, bo
   }
   TimingWindow result;
   if (node.endpoint) {
-    result = {.min = arrival.values, .max = arrival.values, .valid = arrival.valid, .endpoints = 1U};
+    auto shifted = arrival.values;
+    if (node.virtual_delay_ns != 0.0) {
+      for (auto& t : shifted) {
+        t += node.virtual_delay_ns;
+      }
+    }
+    result = {.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U};
     if (spatial) {
-      for (std::size_t state = 2U; state < arrival.values.size(); ++state) {
+      for (std::size_t state = 2U; state < shifted.size(); ++state) {
         result.max[state] += arrival.route_delay[state];
       }
     }
@@ -848,10 +864,16 @@ auto ClockTreeModel::paddingSubtree(NodeId id, const PaddingArrival& arrival, bo
   }
   PaddingWindowCache next{.revision = node.timing_revision, .arrival = arrival, .exposed = {}, .quiet = {}};
   if (node.endpoint) {
-    next.exposed = {.min = arrival.values, .max = arrival.values, .valid = arrival.valid, .endpoints = 1U};
+    auto shifted = arrival.values;
+    if (node.virtual_delay_ns != 0.0) {
+      for (auto& t : shifted) {
+        t += node.virtual_delay_ns;
+      }
+    }
+    next.exposed = {.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U};
     if (spatial) {
       next.quiet = next.exposed;
-      for (std::size_t state = 2U; state < arrival.values.size(); ++state) {
+      for (std::size_t state = 2U; state < shifted.size(); ++state) {
         next.exposed.max[state] += arrival.route_delay[state];
         if (std::isfinite(arrival.exposure[state])) {
           next.quiet.max[state] = next.exposed.max[state] - arrival.exposure[state];
@@ -904,7 +926,13 @@ auto ClockTreeModel::coupledPaddingWindows(std::span<const NodeId> ids, std::vec
       const auto next = paddingArrival(parent, child, arrival, spatial);
       if (spatial) {
         if (_nodes[parent].endpoint) {
-          limit.include({.min = arrival.values, .max = arrival.values, .valid = arrival.valid, .endpoints = 1U}, arrival.route_delay);
+          auto shifted = arrival.values;
+          if (_nodes[parent].virtual_delay_ns != 0.0) {
+            for (auto& t : shifted) {
+              t += _nodes[parent].virtual_delay_ns;
+            }
+          }
+          limit.include({.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U}, arrival.route_delay);
         }
         for (const auto sibling : _nodes[parent].driverData().children) {
           if (sibling != child && _nodes[sibling].localWindow().endpoints != 0U) {

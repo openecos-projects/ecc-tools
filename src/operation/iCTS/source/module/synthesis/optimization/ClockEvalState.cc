@@ -33,6 +33,7 @@
 
 #include "FastSTALiberty.hh"
 #include "Logger.hh"
+#include "config/Config.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/InstEditAuthority.hh"
@@ -257,8 +258,9 @@ auto ExcludeRefinementCulprits(std::vector<ClockTreeEdit>& edits, const ClockEva
       const auto& node = nodes[arrival.id];
       if (node.endpoint) {
         for (std::size_t state = 2U; state < arrival.times.size(); ++state) {
+          const double eff_t = arrival.times[state] + node.virtual_delay_ns;
           if ((timing.valid & arrival.valid & (1U << state)) != 0U
-              && (arrival.times[state] > allowed_latest_ns || arrival.times[state] < timing.max[state] - allowed_skew_ns)) {
+              && (eff_t > allowed_latest_ns || eff_t < timing.max[state] - allowed_skew_ns)) {
             for (auto id = arrival.id; id != kNoNode && !timing_path[id]; id = nodes[id].parent) {
               timing_path[id] = true;
             }
@@ -954,6 +956,7 @@ auto readBranches(const Design& design, const Clock& clock, Wrapper& wrapper, Cl
           endpoint.editInput() = std::move(input);
         }
         endpoint.endpoint = is_terminal;
+        endpoint.virtual_delay_ns = (is_terminal && facts.config != nullptr) ? static_cast<float>(facts.config->virtualSinkDelayNs(name)) : 0.0F;
         endpoint.macro = inst != nullptr && inst->is_macro_block();
         endpoint.reconnect = can_reconnect;
         if (eval_state.violations.slew != 0U && slewViolated(limits, name)) {
@@ -1177,7 +1180,13 @@ auto editableSubtreeTimings(std::span<const Branch> branches, bool& has_fixed_bo
         current.arrival[state] += node.signal.arrival[state];
       }
       if (node.endpoint) {
-        window.include({.min = current.arrival, .max = current.arrival, .valid = current.valid, .endpoints = 1U}, {});
+        auto shifted = current.arrival;
+        if (node.virtual_delay_ns != 0.0) {
+          for (auto& t : shifted) {
+            t += node.virtual_delay_ns;
+          }
+        }
+        window.include({.min = shifted, .max = shifted, .valid = current.valid, .endpoints = 1U}, {});
       }
       for (const auto child : node.driverData().children) {
         const auto& descendant = branches[child];
@@ -1338,6 +1347,17 @@ auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapp
   eval_state.slew_target_ns = slew_target_ns;
   eval_state.slew_limit_by_edge_ns = hard_slew_limit_by_edge_ns;
   eval_state.external_pad_cap_violations = limits->external_pad_cap_violations;
+  const bool has_vdelay = facts.config != nullptr && facts.config->has_sink_latency_offsets();
+  const auto sink_signal = [&](const FastStaClockPinTiming& point) -> Signal {
+    auto state = signal(point);
+    const double vdelay = has_vdelay ? facts.config->virtualSinkDelayNs(point.name()) : 0.0;
+    if (vdelay != 0.0) {
+      for (auto& t : state.arrival) {
+        t += vdelay;
+      }
+    }
+    return state;
+  };
   const auto accumulate_sink = [&](const Signal& state) {
     eval_state.endpoints.include({.min = state.arrival, .max = state.arrival, .valid = state.valid, .endpoints = 1U}, {});
     if ((state.valid & (1U << 2U)) != 0U) {
@@ -1355,7 +1375,7 @@ auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapp
 #pragma omp parallel for schedule(static) num_threads(workers)
     for (std::ptrdiff_t slot = 0; slot < std::ssize(sinks); ++slot) {
       try {
-        timing[slot] = signal(sinks[slot]);
+        timing[slot] = sink_signal(sinks[slot]);
       } catch (...) {
 #pragma omp critical
         if (!sink_exception) {
@@ -1370,7 +1390,7 @@ auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapp
       accumulate_sink(state);
     }
   } else {
-    pins->visitSinks([&](const auto& point) { accumulate_sink(signal(point)); });
+    pins->visitSinks([&](const auto& point) { accumulate_sink(sink_signal(point)); });
   }
   std::optional<DesignNetOwnership> local_ownership;
   const DesignNetOwnership* resolved_ownership = ownership;

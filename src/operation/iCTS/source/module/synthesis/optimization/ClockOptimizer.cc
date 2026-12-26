@@ -492,6 +492,7 @@ auto captureFacts(DataManager& manager, ClockPlacementCache* cache) -> std::opti
       .timing = std::nullopt,
       .unbuffered_port_cap_ceilings = {},
       .path_limits = {},
+      .config = &config,
   };
   for (const auto& name : config.get_buffer_types()) {
     auto liberty = FastStaLiberty::extractBufferCell(wrapper, name);

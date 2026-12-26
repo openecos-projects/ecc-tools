@@ -303,15 +303,25 @@ struct Branch
   bool materialized_output_drv : 1 = false;
   bool conditional_output_repair : 1 = false;
   bool resized_chain_net : 1 = false;
+  float virtual_delay_ns = 0.0F;
 
   [[nodiscard]] auto localWindow() const -> TimingWindow
   {
     if (downstream_window) {
       return *downstream_window;
     }
-    return active && endpoint && signal.valid != 0U
-               ? TimingWindow{.valid = signal.valid, .endpoints = 1U, .late_samples = {(signal.valid & 4U) != 0U, (signal.valid & 8U) != 0U}}
-               : TimingWindow{};
+    if (!active || !endpoint || signal.valid == 0U) {
+      return {};
+    }
+    const double vd = static_cast<double>(virtual_delay_ns);
+    TimingValues v{};
+    v.fill(vd);
+    return TimingWindow{.min = v,
+                        .max = v,
+                        .valid = signal.valid,
+                        .endpoints = 1U,
+                        .late_arrival_sum = {(signal.valid & 4U) != 0U ? vd : 0.0, (signal.valid & 8U) != 0U ? vd : 0.0},
+                        .late_samples = {(signal.valid & 4U) != 0U, (signal.valid & 8U) != 0U}};
   }
 
   auto setLocalWindow(TimingWindow window) -> void
