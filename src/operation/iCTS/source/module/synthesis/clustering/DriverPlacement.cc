@@ -206,6 +206,13 @@ auto DriverPlacement::withCertificationReuse() const -> DriverPlacement
   return copy;
 }
 
+auto DriverPlacement::withoutCertificationReuse() const -> DriverPlacement
+{
+  auto copy = *this;
+  copy._certifications.reset();
+  return copy;
+}
+
 auto LoadBounds(std::span<const ClockLoad> loads) -> Rect<int>
 {
   auto low = loads.front().access_geom.point;

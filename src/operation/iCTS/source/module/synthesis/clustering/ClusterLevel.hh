@@ -65,8 +65,16 @@ class ClusterHuddler
                                    std::optional<Point<int>> toward = std::nullopt, MoveCache* move_cache = nullptr) const -> std::optional<PlacedCluster>;
 
  private:
-  std::span<const ClusterNode> _nodes;
-  std::span<const std::size_t> _ids;
+  struct MemberSnapshot
+  {
+    ClockLoad load;
+    std::optional<DriverChoice> driver;
+    std::vector<ClockLoad> child_loads;
+    Rect<int> child_bounds;
+    bool trunk = false;
+  };
+
+  std::vector<MemberSnapshot> _members;
   std::vector<double> _own_budgets_dbu;
   std::vector<double> _electrical_budgets_dbu;
   std::vector<double> _pull_budgets_dbu;
