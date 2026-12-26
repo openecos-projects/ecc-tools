@@ -33,6 +33,7 @@ class AntennaReportingTest
     testPartialAreaOnLayerQualifiedPinReachedViaUpperLayer();
     testCumulativeAreaSurvivesGatelessLayer();
     testDriverOnlyLowerIslandAccumulates();
+    testRulelessLayerAreaAccumulates();
     MJI.destroyMJ();
     dmInst->reset();
   }
@@ -41,10 +42,10 @@ class AntennaReportingTest
   std::filesystem::path _data = std::filesystem::path(__FILE__).parent_path() / "data";
   std::filesystem::path _output = std::filesystem::temp_directory_path() / ("test_imj_antenna_" + std::to_string(getpid()));
 
-  void loadDesign(const std::string& def = "design.def.in")
+  void loadDesign(const std::string& def = "design.def.in", const std::string& tech = "tech.lef")
   {
     dmInst->reset();
-    require(dmInst->readLef(std::vector<std::string>{(_data / "tech.lef").string()}, true), "read technology LEF");
+    require(dmInst->readLef(std::vector<std::string>{(_data / tech).string()}, true), "read technology LEF");
     require(dmInst->readLef(std::vector<std::string>{(_data / "cell.lef").string()}), "read cell LEF");
     require(dmInst->readLef(std::vector<std::string>{(_data / "cell_layer_qualified.lef").string()}), "read layer-qualified cell LEF");
     require(dmInst->readDef((_data / def).string()), "read routed DEF");
@@ -752,6 +753,30 @@ END DESIGN
             "driver-only lower-layer island inflated M2 CAR");
     require(imj::Utility::equalDoubleByError(getNumber(car, "Diffusion area: "), 2.0, 1e-9),
             "driver diffusion on lower layer lost when merged on M2");
+  }
+
+  void testRulelessLayerAreaAccumulates()
+  {
+    // tech_ruleless.lef gives M2 and V2 no antenna rules at all. Their physical
+    // area still has to feed the cumulative ratios checked above them: LEF 5.8
+    // cumulative ratios sum every metal layer below the checked layer whether or
+    // not the intermediate layer carries a rule of its own. Geometry of
+    // design_ruleless.def.in: M1 = 4 um2 (driver 1 + wire 2 + gate pin 1),
+    // V1 cut = 0.04 um2, M2 = 6.5 um2, M3 = 1 um2 (V23 top enclosure),
+    // gate(M3) = g5 (1) + g52 (1) = 2, so M3 CAR = (4 + 6.5 + 1) / 2 = 5.75 > 5.
+    loadDesign("design_ruleless.def.in", "tech_ruleless.lef");
+    MJI.checkAntenna({});
+    std::string report = readText(_output / "antenna_checker/antenna_check.rpt");
+    require(report.find("Total Violations: 5\n") != std::string::npos, "expected M1 PAR/CAR, V1 CutPAR/CutCAR and M3 CAR");
+    std::string car = getViolationOf(report, "ruleless", "M3", "CAR");
+    require(imj::Utility::equalDoubleByError(getNumber(car, "Ratio: "), 5.75, 1e-9),
+            "M3 CAR must include the area of the ruleless M2 layer");
+    require(imj::Utility::equalDoubleByError(getNumber(car, "Gate area: "), 2.0, 1e-9), "unexpected gate area for the M3 cumulative check");
+    require(imj::Utility::equalDoubleByError(getNumber(getViolationOf(report, "ruleless", "M1", "CAR"), "Ratio: "), 4.0, 1e-9),
+            "M1 CAR changed for ruled layers");
+    require(imj::Utility::equalDoubleByError(getNumber(getViolationOf(report, "ruleless", "V1", "CutCAR"), "Ratio: "), 0.04, 1e-9),
+            "V1 CutCAR changed for ruled cut layers");
+    require(report.find("Layer: M2 |") == std::string::npos, "a layer without antenna rules must not be checked itself");
   }
 };
 
