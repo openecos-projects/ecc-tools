@@ -5,15 +5,19 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <future>
 #include <map>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <unordered_map>
 #include <vector>
 
 #include "ClockTreeSchema.h"
+#include "GeometryDeflater.h"
 #include "GeometryDisplayWriter.h"
 #include "GeometrySnapshotSchema.h"
 #include "json.hpp"
@@ -47,6 +51,7 @@ struct SnapshotManifestPaths
   std::string vias_geom;
   std::string vias_rects;
   std::string instances;
+  std::string wires;
   std::string via_instances;
   std::string layers;
   std::string sites;
@@ -120,7 +125,9 @@ bool write_legacy_drc_file(const std::filesystem::path& path, const GeometryDrcD
   return static_cast<bool>(file);
 }
 
-bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
+using Encoding = GeometryDisplayWriter::Encoding;
+
+bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution, Encoding encoding)
 try {
   if (isGeometryTextShadowEnabled()) {
     auto text_path = path;
@@ -128,8 +135,7 @@ try {
     if (!write_legacy_drc_file(text_path, distribution))
       return false;
   }
-  GeometryDisplayWriter writer(path, {{"kind", "drc"}, {"key", "drc"}, {"label", "DRC violations"}},
-                               GeometryDisplayWriter::Encoding::kRecords);
+  GeometryDisplayWriter writer(path, {{"kind", "drc"}, {"key", "drc"}, {"label", "DRC violations"}}, encoding);
   for (const auto& [type, layers] : distribution) {
     for (const auto& [layer, violations] : layers) {
       for (const auto& violation : violations) {
@@ -198,6 +204,20 @@ std::filesystem::path resolve_manifest_path(const std::filesystem::path& output_
   return path.is_absolute() ? path : output_dir / path;
 }
 
+template <class Payload>
+std::vector<Bytef> compress_payload(const Payload& payload)
+{
+  std::vector<Bytef> bytes;
+  GeometryDeflater compressor([&](const Bytef* data, size_t size) { bytes.insert(bytes.end(), data, data + size); });
+  if (!payload([&](const void* data, size_t size) {
+        compressor.append(data, size);
+        return true;
+      }))
+    throw std::runtime_error("Invalid geometry table");
+  compressor.finish();
+  return bytes;
+}
+
 struct BinarySideFiles
 {
   const std::filesystem::path& output_dir;
@@ -207,12 +227,23 @@ struct BinarySideFiles
   SnapshotWriteResult& result;
   uint32_t schema_version;
 
-  template <class Payload>
-  bool write(const std::string& key, const char* filename, std::string& manifest_value, GeometryFileHeader header,
-             const Payload& payload) const
+  struct Pending
   {
-    header.schema_version = schema_version;
-    const auto previous = previous_manifest.find(key);
+    std::string key;
+    const char* filename;
+    std::string& manifest_value;
+    GeometryFileHeader header;
+    std::future<std::vector<Bytef>> bytes;
+  };
+  std::deque<Pending> pending{};
+
+  // Only the calling thread touches the filesystem, manifest paths and counters.
+  template <class Payload>
+  bool commit(const std::string& key, const char* filename, std::string& manifest_value, const GeometryFileHeader& header,
+              const Payload& payload) const
+  {
+    // Clock-tree files always publish as one set in the new epoch.
+    const auto previous = key.starts_with("clock_tree_") ? previous_manifest.end() : previous_manifest.find(key);
     if (previous != previous_manifest.end() && !previous->second.empty()
         && geometry_file_equal(resolve_manifest_path(output_dir, previous->second), header, payload)) {
       manifest_value = previous->second;
@@ -227,13 +258,49 @@ struct BinarySideFiles
     return true;
   }
 
+  bool commit_next()
+  {
+    auto& job = pending.front();
+    const auto bytes = job.bytes.get();
+    const bool ok
+        = commit(job.key, job.filename, job.manifest_value, job.header, [&](auto sink) { return sink(bytes.data(), bytes.size()); });
+    pending.pop_front();
+    return ok;
+  }
+
+  bool finish()
+  {
+    while (!pending.empty()) {
+      if (!commit_next())
+        return false;
+    }
+    return true;
+  }
+
+  // Producers capture spans by value. Their backing stores outlive this bounded queue,
+  // including on early return (async futures join on destruction).
+  template <class Payload>
+  bool write(const std::string& key, const char* filename, std::string& manifest_value, GeometryFileHeader header, Payload payload)
+  {
+    header.schema_version = schema_version;
+    if (schema_version != kGeometrySchemaVersionV2 || header.payload_size < 4096)
+      return commit(key, filename, manifest_value, header, payload);
+
+    constexpr size_t kMaxPending = 4;
+    if (pending.size() == kMaxPending && !commit_next())
+      return false;
+    header.flags |= kGeometryFileFlagZlib;
+    pending.push_back({key, filename, manifest_value, header, std::async(std::launch::async, compress_payload<Payload>, payload)});
+    return true;
+  }
+
   template <class T>
-  bool records(const std::string& key, const char* filename, std::string& manifest_value, GeometryFileKind kind,
-               std::span<const T> data) const
+  bool records(const std::string& key, const char* filename, std::string& manifest_value, GeometryFileKind kind, std::span<const T> data,
+               ShapeId base = 0)
   {
     const GeometryFileHeader header{
-        .file_kind = kind, .record_size = sizeof(T), .record_count = data.size(), .payload_size = data.size_bytes()};
-    return write(key, filename, manifest_value, header, [&](auto sink) { return sink(data.data(), data.size_bytes()); });
+        .file_kind = kind, .record_size = sizeof(T), .record_count = data.size(), .payload_size = data.size_bytes(), .reserved0 = base};
+    return write(key, filename, manifest_value, header, [data](auto sink) { return sink(data.data(), data.size_bytes()); });
   }
 };
 
@@ -255,7 +322,7 @@ bool write_manifest(const std::filesystem::path& path, const SnapshotWriteResult
     return false;
   }
 
-  file << "schema_version=" << (options.v2 ? kGeometrySchemaVersionV2 : kGeometrySchemaVersion) << '\n';
+  file << "schema_version=" << options.schema_version() << '\n';
   file << "active_epoch=" << result.epoch << '\n';
   if (!options.design_name.empty()) {
     file << "design_name=" << sanitize_manifest_value(options.design_name) << '\n';
@@ -272,7 +339,8 @@ bool write_manifest(const std::filesystem::path& path, const SnapshotWriteResult
   file << "shape_count=" << result.shape_count << '\n';
   file << "owner_count=" << result.owner_count << '\n';
   file << "payload_size=" << result.payload_size << '\n';
-  if (options.v2) {
+  if (options.instanced) {
+    file << "wire_count=" << result.wire_count << '\n';
     file << "instance_count=" << result.instance_count << '\n';
     file << "via_instance_count=" << result.via_instance_count << '\n';
     file << "master_geom_count=" << result.master_geom_count << '\n';
@@ -290,7 +358,8 @@ bool write_manifest(const std::filesystem::path& path, const SnapshotWriteResult
   file << "name_index=" << paths.name_index << '\n';
   file << "sidmap=" << paths.sidmap << '\n';
   file << "delta=" << paths.delta << '\n';
-  if (options.v2) {
+  if (options.instanced) {
+    file << "wires=" << paths.wires << '\n';
     file << "masters_geom=" << paths.masters_geom << '\n';
     file << "masters_rects=" << paths.masters_rects << '\n';
     file << "vias_geom=" << paths.vias_geom << '\n';
@@ -425,14 +494,14 @@ bool publish_manifest(const std::filesystem::path& output_dir, const SnapshotWri
   return !error;
 }
 
-bool write_sidmap(const BinarySideFiles& files, std::string& manifest_value, std::span<const ShapeRecord> records,
+bool write_sidmap(BinarySideFiles& files, std::string& manifest_value, std::span<const ShapeRecord> records,
                   std::span<const OwnerRef> owners, uint64_t count)
 {
   const GeometryFileHeader header{.file_kind = GeometryFileKind::kSidMap,
                                   .record_size = sizeof(GeometrySidMapRecord),
                                   .record_count = count,
                                   .payload_size = count * sizeof(GeometrySidMapRecord)};
-  return files.write("sidmap", "geometry.sidmap.bin", manifest_value, header, [&](auto sink) {
+  return files.write("sidmap", "geometry.sidmap.bin", manifest_value, header, [records, owners](auto sink) {
     constexpr size_t kChunkRecords = 4096;
     std::vector<GeometrySidMapRecord> chunk;
     chunk.reserve(std::min(kChunkRecords, records.size()));
@@ -617,7 +686,8 @@ bool write_grid_metadata_file(const std::filesystem::path& path, std::span<const
   return static_cast<bool>(file);
 }
 
-bool write_connectivity_metadata_file(const std::filesystem::path& path, std::span<const GeometryConnectivityMetadata> connectivity)
+bool write_connectivity_metadata_file(const std::filesystem::path& path, std::span<const GeometryConnectivityMetadata> connectivity,
+                                      Encoding encoding)
 try {
   const bool emit_text = isGeometryTextShadowEnabled();
   std::ofstream file;
@@ -631,8 +701,7 @@ try {
     file << "net\tkind\tendpoint_type\tinstance\tpin\tmaster\n";
   }
 
-  GeometryDisplayWriter binary(path, {{"kind", "connectivity"}, {"key", "connectivity"}, {"label", "connectivity"}},
-                               GeometryDisplayWriter::Encoding::kRecords);
+  GeometryDisplayWriter binary(path, {{"kind", "connectivity"}, {"key", "connectivity"}, {"label", "connectivity"}}, encoding);
   for (const GeometryConnectivityMetadata& endpoint : connectivity) {
     binary.record({{"net_name", endpoint.net_name},
                    {"net_kind", endpoint.net_kind},
@@ -658,7 +727,7 @@ try {
   return false;
 }
 
-bool write_net_metadata_file(const std::filesystem::path& path, std::span<const GeometryNetMetadata> nets)
+bool write_net_metadata_file(const std::filesystem::path& path, std::span<const GeometryNetMetadata> nets, Encoding encoding)
 try {
   const bool emit_text = isGeometryTextShadowEnabled();
   std::ofstream file;
@@ -672,7 +741,7 @@ try {
     file << "name\tkind\n";
   }
 
-  GeometryDisplayWriter binary(path, {{"kind", "net"}, {"key", "net"}, {"label", "net"}}, GeometryDisplayWriter::Encoding::kRecords);
+  GeometryDisplayWriter binary(path, {{"kind", "net"}, {"key", "net"}, {"label", "net"}}, encoding);
   for (const GeometryNetMetadata& net : nets) {
     binary.record({{"name", net.name}, {"kind", net.kind}});
     if (emit_text) {
@@ -691,7 +760,7 @@ try {
   return false;
 }
 
-bool write_bus_metadata_file(const std::filesystem::path& path, std::span<const GeometryBusMetadata> buses)
+bool write_bus_metadata_file(const std::filesystem::path& path, std::span<const GeometryBusMetadata> buses, Encoding encoding)
 try {
   const bool emit_text = isGeometryTextShadowEnabled();
   std::ofstream file;
@@ -705,7 +774,7 @@ try {
     file << "name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins\n";
   }
 
-  GeometryDisplayWriter binary(path, {{"kind", "bus"}, {"key", "bus"}, {"label", "bus"}}, GeometryDisplayWriter::Encoding::kRecords);
+  GeometryDisplayWriter binary(path, {{"kind", "bus"}, {"key", "bus"}, {"label", "bus"}}, encoding);
   for (const GeometryBusMetadata& bus : buses) {
     binary.record({{"name", bus.name},
                    {"bus_type", bus.bus_type},
@@ -733,7 +802,7 @@ try {
   return false;
 }
 
-bool write_group_metadata_file(const std::filesystem::path& path, std::span<const GeometryGroupMetadata> groups)
+bool write_group_metadata_file(const std::filesystem::path& path, std::span<const GeometryGroupMetadata> groups, Encoding encoding)
 try {
   const bool emit_text = isGeometryTextShadowEnabled();
   std::ofstream file;
@@ -747,7 +816,7 @@ try {
     file << "name\tregion\tinstance_count\tinstances\n";
   }
 
-  GeometryDisplayWriter binary(path, {{"kind", "group"}, {"key", "group"}, {"label", "group"}}, GeometryDisplayWriter::Encoding::kRecords);
+  GeometryDisplayWriter binary(path, {{"kind", "group"}, {"key", "group"}, {"label", "group"}}, encoding);
   for (const GeometryGroupMetadata& group : groups) {
     binary.record({{"name", group.name},
                    {"region_name", group.region_name},
@@ -770,7 +839,7 @@ try {
   return false;
 }
 
-bool write_instanced_geometry(const BinarySideFiles& files, SnapshotManifestPaths& paths, const SnapshotV2Data& data)
+bool write_instanced_geometry(BinarySideFiles& files, SnapshotManifestPaths& paths, const InstancedSnapshotData& data)
 {
   return files.records("masters_geom", "geometry.masters_geom.bin", paths.masters_geom, GeometryFileKind::kMasterGeomTable,
                        std::span{data.master_geometries})
@@ -781,11 +850,13 @@ bool write_instanced_geometry(const BinarySideFiles& files, SnapshotManifestPath
          && files.records("vias_rects", "geometry.vias_rects.bin", paths.vias_rects, GeometryFileKind::kViaGeomRects,
                           std::span{data.via_rects})
          && files.records("instances", "geometry.instances.bin", paths.instances, GeometryFileKind::kInstances, std::span{data.instances})
+         && files.records("wires", "geometry.wires.bin", paths.wires, GeometryFileKind::kWires, std::span{data.wires},
+                          data.wire_base_shape_id)
          && files.records("via_instances", "geometry.vias.bin", paths.via_instances, GeometryFileKind::kViaInstances,
-                          std::span{data.via_instances});
+                          std::span{data.via_instances}, data.via_base_shape_id);
 }
 
-bool write_clock_tree(const BinarySideFiles& files, SnapshotManifestPaths& paths, const ClockTreeSnapshot& tree)
+bool write_clock_tree(BinarySideFiles& files, SnapshotManifestPaths& paths, const ClockTreeSnapshot& tree)
 {
   const std::span clocks{tree.clocks};
   const std::span roots{tree.roots};
@@ -793,7 +864,7 @@ bool write_clock_tree(const BinarySideFiles& files, SnapshotManifestPaths& paths
                                   .record_size = sizeof(ClockTreeMetaRecord),
                                   .record_count = 1,
                                   .payload_size = sizeof(tree.meta) + clocks.size_bytes() + roots.size_bytes()};
-  const auto meta_payload = [&](auto sink) {
+  const auto meta_payload = [&tree, clocks, roots](auto sink) {
     return sink(&tree.meta, sizeof(tree.meta)) && sink(clocks.data(), clocks.size_bytes()) && sink(roots.data(), roots.size_bytes());
   };
   return files.write("clock_tree_meta", "geometry.clock_tree.meta.bin", paths.clock_tree_meta, header, meta_payload)
@@ -812,7 +883,7 @@ bool write_clock_tree(const BinarySideFiles& files, SnapshotManifestPaths& paths
 bool export_geometry_drc_display(const std::filesystem::path& output_path, const GeometryDrcDistribution& distribution)
 {
   // GeometryDisplayWriter::finish atomically publishes the completed sibling file.
-  return write_drc_file(output_path, distribution);
+  return write_drc_file(output_path, distribution, Encoding::kRecordsZlib);
 }
 
 SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const SnapshotWriteOptions& options) const
@@ -853,11 +924,13 @@ try {
 
   const std::span<const ShapeRecord> records = store.records();
   std::vector<GeometryTileSummary> lod_summaries;
-  if (options.v2) {
-    result.instance_count = options.v2->instances.size();
-    result.via_instance_count = options.v2->via_instances.size();
-    result.master_geom_count = options.v2->master_geometries.size();
-    result.via_geom_count = options.v2->via_geometries.size();
+  if (options.instanced) {
+    const auto& data = *options.instanced;
+    result.instance_count = data.instances.size();
+    result.wire_count = data.wires.size();
+    result.via_instance_count = data.via_instances.size();
+    result.master_geom_count = data.master_geometries.size();
+    result.via_geom_count = data.via_geometries.size();
   } else if (store.is_bulk_export()) {
     result.dirty_lod_tile_count = 0;
     result.dirty_lod_rebuild_candidate_count = 0;
@@ -914,14 +987,13 @@ try {
   const std::unordered_map<std::string, std::string> previous_manifest = read_manifest_values(options.output_dir / "geometry.manifest");
   SnapshotManifestPaths paths;
 
-  if (options.v2) {
+  if (options.instanced) {
     if (sidmap_count != result.shape_count)
       return result;
     meta.next_shape_id = store.next_shape_id();
   }
 
-  const BinarySideFiles files{output_dir,        epoch_dir, file_prefix,
-                              previous_manifest, result,    options.v2 ? kGeometrySchemaVersionV2 : kGeometrySchemaVersion};
+  BinarySideFiles files{output_dir, epoch_dir, file_prefix, previous_manifest, result, options.schema_version()};
   if (!files.records("meta", "geometry.meta.bin", paths.meta, GeometryFileKind::kMeta, std::span<const GeometryMetaRecord>(&meta, 1))
       || !files.records("shapes", "geometry.shapes.bin", paths.shapes, GeometryFileKind::kShapes, records)
       || !files.records("owners", "geometry.owners.bin", paths.owners, GeometryFileKind::kOwners, owners)
@@ -932,21 +1004,16 @@ try {
       || !files.records("delta", "geometry.delta.bin", paths.delta, GeometryFileKind::kDelta, delta_events)) {
     return result;
   }
-  if (options.v2) {
-    if (!write_instanced_geometry(files, paths, *options.v2))
+  if (options.instanced) {
+    if (!write_instanced_geometry(files, paths, *options.instanced))
       return result;
   } else {
     const auto view_records = make_view_tile_records(lod_summaries);
     if (!files.records("view", "geometry.view.bin", paths.view, GeometryFileKind::kView, std::span{view_records}))
       return result;
   }
-  if (options.clock_tree) {
-    // As before, publish all five clock-tree files together in this epoch, not as reuse candidates.
-    const BinarySideFiles clock_files{output_dir, epoch_dir, file_prefix, {}, result, files.schema_version};
-    if (!write_clock_tree(clock_files, paths, *options.clock_tree)) {
-      return result;
-    }
-  }
+  if ((options.clock_tree && !write_clock_tree(files, paths, *options.clock_tree)) || !files.finish())
+    return result;
 
   paths.layers = (std::filesystem::path(file_prefix) / "geometry.layers.txt").generic_string();
   paths.sites = (std::filesystem::path(file_prefix) / "geometry.sites.txt").generic_string();
@@ -966,11 +1033,12 @@ try {
   const bool wrote_masters = write_master_metadata_file(output_dir / paths.masters, options.masters);
   const bool wrote_vias = write_via_metadata_file(output_dir / paths.vias, options.vias);
   const bool wrote_grids = write_grid_metadata_file(output_dir / paths.grids, options.grids);
-  const bool wrote_connectivity = write_connectivity_metadata_file(output_dir / paths.connectivity, options.connectivity);
-  const bool wrote_nets = write_net_metadata_file(output_dir / paths.nets, options.nets);
-  const bool wrote_buses = write_bus_metadata_file(output_dir / paths.buses, options.buses);
-  const bool wrote_groups = write_group_metadata_file(output_dir / paths.groups, options.groups);
-  const bool wrote_drc = !options.drc || export_geometry_drc_display(output_dir / paths.drc, *options.drc);
+  const auto encoding = options.instanced ? Encoding::kRecordsZlib : Encoding::kRecords;
+  const bool wrote_connectivity = write_connectivity_metadata_file(output_dir / paths.connectivity, options.connectivity, encoding);
+  const bool wrote_nets = write_net_metadata_file(output_dir / paths.nets, options.nets, encoding);
+  const bool wrote_buses = write_bus_metadata_file(output_dir / paths.buses, options.buses, encoding);
+  const bool wrote_groups = write_group_metadata_file(output_dir / paths.groups, options.groups, encoding);
+  const bool wrote_drc = !options.drc || write_drc_file(output_dir / paths.drc, *options.drc, encoding);
   result.written_side_file_count
       += static_cast<uint64_t>(wrote_layers) + static_cast<uint64_t>(wrote_sites) + static_cast<uint64_t>(wrote_masters)
          + static_cast<uint64_t>(wrote_vias) + static_cast<uint64_t>(wrote_grids) + static_cast<uint64_t>(wrote_connectivity)

@@ -1,10 +1,15 @@
 #include "GeometrySnapshotReader.h"
 
-#include "GeometrySnapshotSchema.h"
+#include <zlib.h>
 
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -12,128 +17,123 @@
 namespace ecc::geometry {
 namespace {
 
-std::unordered_map<std::string, std::string> read_manifest_values(const std::filesystem::path& path)
+using Manifest = std::unordered_map<std::string, std::string>;
+
+Manifest read_manifest_values(const std::filesystem::path& path)
 {
-  std::unordered_map<std::string, std::string> values;
+  Manifest values;
   std::ifstream file(path);
   std::string line;
-
   while (std::getline(file, line)) {
-    const std::string::size_type delimiter = line.find('=');
-    if (delimiter == std::string::npos) {
-      continue;
-    }
-
-    values[line.substr(0, delimiter)] = line.substr(delimiter + 1);
+    const auto delimiter = line.find('=');
+    if (delimiter != std::string::npos)
+      values[line.substr(0, delimiter)] = line.substr(delimiter + 1);
   }
-
   return values;
 }
 
-bool read_header(std::ifstream& file, GeometryFileKind expected_kind, uint32_t expected_record_size, uint32_t schema_version,
-                 GeometryFileHeader& header)
+template <class T>
+bool number(const Manifest& values, const char* key, T& value)
 {
-  file.read(reinterpret_cast<char*>(&header), sizeof(header));
-  if (!file) {
+  const auto it = values.find(key);
+  if (it == values.end())
     return false;
-  }
-
-  return header.magic == kGeometryFileMagic && header.schema_version == schema_version
-         && header.header_size == sizeof(GeometryFileHeader) && header.file_kind == expected_kind
-         && header.record_size == expected_record_size;
+  const auto& text = it->second;
+  const char* end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
-template <typename Record>
-bool read_record_file(const std::filesystem::path& path, GeometryFileKind expected_kind, uint32_t schema_version,
-                      std::vector<Record>& records, uint64_t& byte_size)
+// A null destination validates a viewer-only table without retaining its decoded bytes.
+bool inflate_exact(std::ifstream& file, Bytef* output, uint64_t remaining)
 {
-  std::ifstream file(path, std::ios::binary);
-  if (!file) {
+  z_stream stream{};
+  if (inflateInit(&stream) != Z_OK)
     return false;
-  }
-
-  GeometryFileHeader header;
-  if (!read_header(file, expected_kind, sizeof(Record), schema_version, header)) {
-    return false;
-  }
-
-  const uint64_t expected_size = header.record_count * sizeof(Record);
-  if (header.payload_size != expected_size) {
-    return false;
-  }
-
-  records.resize(static_cast<size_t>(header.record_count));
-  file.read(reinterpret_cast<char*>(records.data()), static_cast<std::streamsize>(expected_size));
-  if (!file && expected_size != 0) {
-    return false;
-  }
-
-  byte_size = expected_size;
-  return true;
-}
-
-bool read_payload_file(const std::filesystem::path& path, GeometryFileKind expected_kind, uint32_t schema_version,
-                       std::vector<std::byte>& payloads, uint64_t& byte_size)
-{
-  std::ifstream file(path, std::ios::binary);
-  if (!file) {
-    return false;
-  }
-
-  GeometryFileHeader header;
-  if (!read_header(file, expected_kind, 1, schema_version, header)) {
-    return false;
-  }
-
-  if (header.record_count != header.payload_size) {
-    return false;
-  }
-
-  payloads.resize(static_cast<size_t>(header.payload_size));
-  file.read(reinterpret_cast<char*>(payloads.data()), static_cast<std::streamsize>(header.payload_size));
-  if (!file && header.payload_size != 0) {
-    return false;
-  }
-
-  byte_size = header.payload_size;
-  return true;
-}
-
-bool validate_meta_records(const std::vector<GeometryMetaRecord>& meta_records, uint64_t shape_count, uint64_t owner_count,
-                           uint64_t payload_size, uint64_t name_record_count, uint64_t name_payload_size)
-{
-  if (meta_records.size() != 1) {
-    return false;
-  }
-
-  const GeometryMetaRecord& meta = meta_records[0];
-  return meta.shape_count == shape_count && meta.owner_count == owner_count && meta.payload_size == payload_size
-         && meta.name_record_count == name_record_count && meta.name_payload_size == name_payload_size
-         && meta.next_shape_id != 0;
-}
-
-bool validate_sidmap_records(const std::vector<GeometrySidMapRecord>& sidmap_records, const std::vector<ShapeRecord>& records)
-{
-  if (sidmap_records.size() != records.size()) {
-    return false;
-  }
-
-  for (size_t i = 0; i < records.size(); ++i) {
-    if (sidmap_records[i].shape_id != records[i].id) {
-      return false;
+  std::array<Bytef, 64 * 1024> input, scratch;
+  int status = Z_OK;
+  while (status == Z_OK) {
+    if (!stream.avail_in) {
+      file.read(reinterpret_cast<char*>(input.data()), input.size());
+      stream.next_in = input.data();
+      stream.avail_in = static_cast<uInt>(file.gcount());
     }
+    // After the last output byte, still allow zlib to consume the checksum, but no more data.
+    const bool direct = output && remaining;
+    stream.next_out = direct ? output : scratch.data();
+    const uInt capacity = direct ? static_cast<uInt>(std::min<uint64_t>(remaining, std::numeric_limits<uInt>::max())) : scratch.size();
+    stream.avail_out = capacity;
+    status = inflate(&stream, Z_NO_FLUSH);
+    const auto produced = capacity - stream.avail_out;
+    if (produced > remaining) {
+      status = Z_DATA_ERROR;
+      break;
+    }
+    remaining -= produced;
+    if (direct)
+      output += produced;
   }
-
-  return true;
+  const bool exact
+      = status == Z_STREAM_END && !remaining && !stream.avail_in && file.peek() == std::char_traits<char>::eof() && !file.bad();
+  inflateEnd(&stream);
+  return exact;
 }
 
-std::filesystem::path manifest_file_path(const std::filesystem::path& manifest_path,
-                                         const std::unordered_map<std::string, std::string>& values,
-                                         const std::string& key, const std::string& fallback)
+template <class T>
+bool read_table(const std::filesystem::path& path, GeometryFileKind kind, uint32_t version, std::vector<T>* rows, ShapeId* base = nullptr)
 {
-  const auto iter = values.find(key);
-  const std::string& filename = iter == values.end() ? fallback : iter->second;
-  return manifest_path.parent_path() / filename;
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  const auto length = file.tellg();
+  GeometryFileHeader header;
+  if (length < static_cast<std::streamoff>(sizeof(header)) || !file.seekg(0).read(reinterpret_cast<char*>(&header), sizeof(header))
+      || header.magic != kGeometryFileMagic || header.schema_version != version || header.header_size != sizeof(header)
+      || header.file_kind != kind || (header.flags & ~kGeometryFileFlagZlib) || header.record_size != sizeof(T))
+    return false;
+
+  // Clock-tree meta has a single fixed prefix followed by clocks and root indices.
+  if (kind == GeometryFileKind::kClockTreeMeta) {
+    if (rows || header.record_count != 1 || header.payload_size < sizeof(T))
+      return false;
+  } else if (header.payload_size % sizeof(T) || header.record_count != header.payload_size / sizeof(T)) {
+    return false;
+  }
+  const auto stored = static_cast<uint64_t>(length) - sizeof(header);
+  const bool compressed = header.flags & kGeometryFileFlagZlib;
+  // DEFLATE's longest match is 258 bytes for at least two bits. Reject impossible sizes before allocating.
+  if (compressed ? (!stored || header.payload_size / 1032 > stored) : stored != header.payload_size)
+    return false;
+  if (base)
+    *base = header.reserved0;
+  if (rows) {
+    if (header.record_count > rows->max_size())
+      return false;
+    rows->resize(header.record_count);
+  }
+  auto* bytes = rows ? reinterpret_cast<Bytef*>(rows->data()) : nullptr;
+  if (compressed)
+    return inflate_exact(file, bytes, header.payload_size);
+  return !bytes || !header.payload_size || file.read(reinterpret_cast<char*>(bytes), header.payload_size);
+}
+
+bool valid_instanced_ids(const InstancedSnapshotData& data, ShapeId next, ShapeId end)
+{
+  if (data.wire_base_shape_id != (data.wires.empty() ? 0 : next))
+    return false;
+  next += data.wires.size();
+  if (data.via_base_shape_id != (data.via_instances.empty() ? 0 : next))
+    return false;
+  next += data.via_instances.size();
+  for (const auto& via : data.via_instances) {
+    if (via.via_master_id >= data.via_geometries.size() || via.orient > 7)
+      return false;
+  }
+  for (const auto& instance : data.instances) {
+    if (instance.shape_id != next++ || (instance.has_halo && instance.halo_shape_id_off != 1))
+      return false;
+    if (instance.has_halo)
+      ++next;
+  }
+  return next == end;
 }
 
 }  // namespace
@@ -142,122 +142,96 @@ SnapshotReadResult GeometrySnapshotReader::read(const SnapshotReadOptions& optio
 {
   SnapshotReadResult result;
   result.manifest_path = options.manifest_path;
-
-  const std::unordered_map<std::string, std::string> manifest_values = read_manifest_values(options.manifest_path);
-  if (manifest_values.empty()) {
+  const auto values = read_manifest_values(options.manifest_path);
+  uint32_t version = 0;
+  if (!number(values, "schema_version", version) || !supported_geometry_schema(version))
     return result;
-  }
-
-  uint32_t schema_version = 0;
-  try {
-    if (manifest_values.contains("schema_version")) {
-      schema_version = static_cast<uint32_t>(std::stoul(manifest_values.at("schema_version")));
-    }
-  } catch (...) {
-    return result;
-  }
-  if (schema_version != kGeometrySchemaVersion && schema_version != kGeometrySchemaVersionV2) {
-    return result;
-  }
-  result.schema_version = schema_version;
-  if (schema_version == kGeometrySchemaVersionV2) {
-    // Unlike legacy v1 snapshots, v2 must explicitly publish the complete base
-    // set, including sidecars consumed by the viewer rather than GeometryStore.
-    if (manifest_values.contains("view"))
+  result.schema_version = version;
+  const bool instanced = version == kGeometrySchemaVersionV2;
+  const auto dir = options.manifest_path.parent_path();
+  const auto path = [&](const std::string& key) {
+    const auto it = values.find(key);
+    if (it != values.end())
+      return dir / it->second;
+    return instanced ? std::filesystem::path{} : dir / ("geometry." + key + ".bin");
+  };
+  const auto read = [&](const char* key, GeometryFileKind kind, auto& output, ShapeId* base = nullptr) {
+    return read_table(path(key), kind, version, &output, base);
+  };
+  const auto declared = [&](const char* key, uint64_t actual) {
+    uint64_t count = 0;
+    return number(values, key, count) && count == actual;
+  };
+  if (instanced) {
+    if (values.contains("view"))
       return result;
-    for (const char* key : {"meta", "shapes", "owners", "payload", "names", "name_index", "sidmap", "delta", "layers", "sites",
-                            "masters", "vias", "grids", "connectivity", "nets", "buses", "groups", "masters_geom", "masters_rects",
-                            "vias_geom", "vias_rects", "instances", "via_instances"}) {
-      const auto file = manifest_values.find(key);
+    for (const char* key : {"layers", "sites", "masters", "vias", "grids", "connectivity", "nets", "buses", "groups"}) {
       std::error_code ec;
-      if (file == manifest_values.end() || file->second.empty()
-          || !std::filesystem::is_regular_file(options.manifest_path.parent_path() / file->second, ec))
+      if (!std::filesystem::is_regular_file(path(key), ec))
         return result;
     }
   }
 
+  if ((instanced || values.contains("delta")) && !read_table<GeometryDeltaEvent>(path("delta"), GeometryFileKind::kDelta, version, nullptr))
+    return result;
+  if (values.contains("view") && !read_table<GeometryViewTileRecord>(path("view"), GeometryFileKind::kView, version, nullptr))
+    return result;
+  if (values.contains("clock_tree_schema_version")
+      && (!declared("clock_tree_schema_version", kClockTreeSchemaVersion)
+          || !read_table<ClockTreeMetaRecord>(path("clock_tree_meta"), GeometryFileKind::kClockTreeMeta, version, nullptr)
+          || !read_table<ClockNodeRecord>(path("clock_tree_nodes"), GeometryFileKind::kClockTreeNodes, version, nullptr)
+          || !read_table<ClockEdgeRecord>(path("clock_tree_edges"), GeometryFileKind::kClockTreeEdges, version, nullptr)
+          || !read_table<ClockTimingRecord>(path("clock_tree_timing"), GeometryFileKind::kClockTreeTiming, version, nullptr)
+          || !read_table<std::byte>(path("clock_tree_strings"), GeometryFileKind::kClockTreeStrings, version, nullptr)))
+    return result;
+
+  std::vector<GeometryMetaRecord> metadata;
   std::vector<ShapeRecord> records;
   std::vector<OwnerRef> owners;
-  std::vector<std::byte> payloads;
+  std::vector<std::byte> payloads, name_payloads;
   std::vector<GeometryNameRecord> name_records;
-  std::vector<std::byte> name_payloads;
-  std::vector<GeometryMetaRecord> meta_records;
-  std::vector<GeometrySidMapRecord> sidmap_records;
-  uint64_t meta_byte_size = 0;
-  uint64_t shapes_byte_size = 0;
-  uint64_t owners_byte_size = 0;
-  uint64_t sidmap_byte_size = 0;
-  uint64_t name_index_byte_size = 0;
-  uint64_t name_payload_size = 0;
-
-  const bool read_meta =
-      read_record_file(manifest_file_path(options.manifest_path, manifest_values, "meta", "geometry.meta.bin"),
-                       GeometryFileKind::kMeta, schema_version, meta_records, meta_byte_size);
-  const bool read_shapes =
-      read_record_file(manifest_file_path(options.manifest_path, manifest_values, "shapes", "geometry.shapes.bin"),
-                       GeometryFileKind::kShapes, schema_version, records, shapes_byte_size);
-  const bool read_owners =
-      read_record_file(manifest_file_path(options.manifest_path, manifest_values, "owners", "geometry.owners.bin"),
-                       GeometryFileKind::kOwners, schema_version, owners, owners_byte_size);
-  const bool read_payload =
-      read_payload_file(manifest_file_path(options.manifest_path, manifest_values, "payload", "geometry.payload.bin"),
-                        GeometryFileKind::kPayload, schema_version, payloads, result.payload_size);
-  const bool read_sidmap =
-      read_record_file(manifest_file_path(options.manifest_path, manifest_values, "sidmap", "geometry.sidmap.bin"),
-                       GeometryFileKind::kSidMap, schema_version, sidmap_records, sidmap_byte_size);
-
-  if (!read_meta || !read_shapes || !read_owners || !read_payload || !read_sidmap) {
+  std::vector<GeometrySidMapRecord> sidmap;
+  if (!read("meta", GeometryFileKind::kMeta, metadata) || metadata.size() != 1 || !read("shapes", GeometryFileKind::kShapes, records)
+      || !read("owners", GeometryFileKind::kOwners, owners) || !read("payload", GeometryFileKind::kPayload, payloads)
+      || !read("sidmap", GeometryFileKind::kSidMap, sidmap))
     return result;
-  }
-
-  const bool has_name_files = manifest_values.contains("names") || manifest_values.contains("name_index");
-  if (has_name_files) {
-    const bool read_names =
-        read_payload_file(manifest_file_path(options.manifest_path, manifest_values, "names", "geometry.names.bin"),
-                          GeometryFileKind::kNames, schema_version, name_payloads, name_payload_size);
-    const bool read_name_index =
-        read_record_file(manifest_file_path(options.manifest_path, manifest_values, "name_index", "geometry.name_index.bin"),
-                         GeometryFileKind::kNameIndex, schema_version, name_records, name_index_byte_size);
-
-    if (!read_names || !read_name_index) {
+  if (instanced || values.contains("names") || values.contains("name_index")) {
+    if (!read("names", GeometryFileKind::kNames, name_payloads) || !read("name_index", GeometryFileKind::kNameIndex, name_records))
       return result;
-    }
   }
-
-  if (schema_version == kGeometrySchemaVersionV2) {
-    const auto read_v2 = [&](const char* key, GeometryFileKind kind, auto& output) {
-      uint64_t bytes = 0;
-      return read_record_file(options.manifest_path.parent_path() / manifest_values.at(key), kind, schema_version, output, bytes);
-    };
-    if (!read_v2("masters_geom", GeometryFileKind::kMasterGeomTable, result.master_geometries)
-        || !read_v2("masters_rects", GeometryFileKind::kMasterGeomRects, result.master_rects)
-        || !read_v2("vias_geom", GeometryFileKind::kViaGeomTable, result.via_geometries)
-        || !read_v2("vias_rects", GeometryFileKind::kViaGeomRects, result.via_rects)
-        || !read_v2("instances", GeometryFileKind::kInstances, result.instances)
-        || !read_v2("via_instances", GeometryFileKind::kViaInstances, result.via_instances)) {
-      return result;
-    }
-    const auto declared_count = [&](const char* key, uint64_t actual) {
-      const auto found = manifest_values.find(key);
-      if (found == manifest_values.end()) return false;
-      try { return std::stoull(found->second) == actual; } catch (...) { return false; }
-    };
-    if (!declared_count("master_geom_count", result.master_geometries.size())
-        || !declared_count("via_geom_count", result.via_geometries.size()) || !declared_count("instance_count", result.instances.size())
-        || !declared_count("via_instance_count", result.via_instances.size())) {
-      return result;
-    }
-  }
-
-  if (!validate_meta_records(meta_records, records.size(), owners.size(), payloads.size(), name_records.size(), name_payloads.size())
-      || !validate_sidmap_records(sidmap_records, records)) {
+  const auto& meta = metadata.front();
+  if (meta.shape_count != records.size() || meta.owner_count != owners.size() || meta.payload_size != payloads.size()
+      || meta.name_record_count != name_records.size() || meta.name_payload_size != name_payloads.size() || !meta.next_shape_id
+      || sidmap.size() != records.size())
     return result;
+  for (size_t i = 0; i < records.size(); ++i) {
+    if (sidmap[i].shape_id != records[i].id || (instanced && records[i].id != i + 1))
+      return result;
   }
 
-  result.shape_count = static_cast<uint64_t>(records.size());
-  result.owner_count = static_cast<uint64_t>(owners.size());
+  if (instanced) {
+    if (!read("masters_geom", GeometryFileKind::kMasterGeomTable, result.master_geometries)
+        || !read("masters_rects", GeometryFileKind::kMasterGeomRects, result.master_rects)
+        || !read("vias_geom", GeometryFileKind::kViaGeomTable, result.via_geometries)
+        || !read("vias_rects", GeometryFileKind::kViaGeomRects, result.via_rects)
+        || !read("instances", GeometryFileKind::kInstances, result.instances)
+        || !read("wires", GeometryFileKind::kWires, result.wires, &result.wire_base_shape_id)
+        || !read("via_instances", GeometryFileKind::kViaInstances, result.via_instances, &result.via_base_shape_id)
+        || !valid_instanced_ids(result, records.size() + 1, meta.next_shape_id))
+      return result;
+    if (!declared("shape_count", records.size()) || !declared("owner_count", owners.size()) || !declared("payload_size", payloads.size())
+        || !declared("wire_count", result.wires.size()) || !declared("master_geom_count", result.master_geometries.size())
+        || !declared("via_geom_count", result.via_geometries.size()) || !declared("instance_count", result.instances.size())
+        || !declared("via_instance_count", result.via_instances.size()))
+      return result;
+  }
+  result.shape_count = records.size();
+  result.owner_count = owners.size();
+  result.payload_size = payloads.size();
   result.ok = store.replace_snapshot(std::move(records), std::move(owners), std::move(payloads), std::move(name_records),
                                      std::move(name_payloads));
+  if (result.ok && instanced)
+    store.reserve_instanced_shape_ids(meta.next_shape_id - 1);
   return result;
 }
 

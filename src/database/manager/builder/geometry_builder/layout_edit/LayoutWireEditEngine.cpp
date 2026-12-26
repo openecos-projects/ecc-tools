@@ -178,7 +178,7 @@ struct Patch
         }
       }
       // An instance, halo or pin via ID is not a routing selector. Never
-      // silently replace a v2 ID miss with a different object on the net.
+      // silently replace an instanced ID miss with a different object on the net.
       require(by_id || !strict_ids, "target_not_found");
     }
     require(by_id || !net.empty(), "target_not_found");
@@ -209,7 +209,7 @@ struct Patch
       bool layer_matched = false;
       std::optional<EditBox> world_bbox;
       for (const auto& [l, b] : shape_boxes(shapes[i])) {
-        // A v2 via ID covers all transformed rectangles, even when the selector names just one layer.
+        // A via ID covers all transformed rectangles, even when the selector names just one layer.
         if (by_id && shapes[i].master && b[0] < b[2] && b[1] < b[3]) {
           if (!world_bbox)
             world_bbox = b;

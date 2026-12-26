@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 add_library(geometry_builder
     ReplayCapture.cpp
     BlockageEditAdapter.cpp
@@ -39,6 +41,8 @@ target_link_libraries(geometry_builder
         geometry_data
         idb
         geometry_db
+    PRIVATE
+        Threads::Threads
 )
 
 add_executable(geometry_builder_tests

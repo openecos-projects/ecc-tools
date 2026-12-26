@@ -78,13 +78,25 @@ struct MasterEntry
 class InstancedBuilder
 {
  public:
-  InstancedBuilder(GeometryStore& store, SnapshotV2Data& data) : _store(store), _data(data) {}
+  InstancedBuilder(GeometryStore& store, InstancedSnapshotData& data) : _store(store), _data(data) {}
 
   void build(idb::IdbDesign& design, idb::IdbLayout& layout)
   {
-    if (auto* nets = design.get_net_list())
-      _data.via_instances.reserve(4 * nets->get_net_list().size());
-    rebuild_geometry(design, layout, _store, [&](idb::IdbVia* via, const OwnerRef& owner, uint16_t flags) { add_via(via, owner, flags); });
+    if (auto* nets = design.get_net_list()) {
+      const auto count = nets->get_net_list().size();
+      _data.via_instances.reserve(4 * count);
+      _data.wires.reserve(8 * count);
+    }
+    const auto wire = [&](LayerId layer, Rect32 rect, const OwnerRef& owner, uint16_t flags) {
+      if (owner.path2 > UINT16_MAX || owner.path3 || owner.name_id || owner.mask < 0 || owner.mask > UINT8_MAX)
+        return false;
+      _data.wires.push_back({owner.owner_id, owner.path0, owner.path1, static_cast<uint16_t>(owner.path2), layer, flags,
+                             static_cast<uint8_t>(owner.type == OwnerType::kSpecialWireSegment), static_cast<uint8_t>(owner.mask),
+                             normalize(rect)});
+      return true;
+    };
+    rebuild_geometry(
+        design, layout, _store, [&](idb::IdbVia* via, const OwnerRef& owner, uint16_t flags) { add_via(via, owner, flags); }, wire);
 
     // Include unused LEF masters too: adding the first filler of a type must not renumber templates.
     if (auto* masters = layout.get_cell_master_list()) {
@@ -106,8 +118,15 @@ class InstancedBuilder
 
     // The last exception rectangle is now in the flat store. Allocate in final file order,
     // not traversal order, so new fillers cannot shift the IDs of routed metal or vias.
-    for (auto& via : _data.via_instances)
-      via.shape_id = _store.allocate_instanced_shape_id();
+    const auto reserve_ids = [&](size_t count) -> ShapeId {
+      if (!count)
+        return 0;
+      const auto base = _store.next_shape_id();
+      _store.reserve_instanced_shape_ids(base + count - 1);
+      return base;
+    };
+    _data.wire_base_shape_id = reserve_ids(_data.wires.size());
+    _data.via_base_shape_id = reserve_ids(_data.via_instances.size());
     for (auto& instance : _data.instances) {
       instance.shape_id = _store.allocate_instanced_shape_id();
       if (instance.has_halo) {
@@ -167,7 +186,7 @@ class InstancedBuilder
     auto& entry = it->second;
     if (inserted)
       add_via_master(*via, entry);
-    ViaInstanceRecord record{};
+    auto& record = _data.via_instances.emplace_back();
     record.owner_id = owner.owner_id;
     record.path0 = owner.path0;
     record.path1 = owner.path1;
@@ -189,9 +208,6 @@ class InstancedBuilder
     record.mask_cut = static_cast<uint8_t>(mask.cut);
     record.mask_top = static_cast<uint8_t>(mask.top);
     record.flags = flags;
-    // All eight transforms are signed axis permutations: transforming the union bbox is exact.
-    record.world_bbox = transform_via_rect(_data.via_geometries[entry.id].local_bbox, record.x, record.y, record.orient);
-    _data.via_instances.push_back(record);
   }
 
   void add_master_layer(MasterEntry& entry, MasterGeomRecord& record, idb::IdbLayerShape* shape, bool obs, NameId pin_name, uint32_t path1,
@@ -433,16 +449,16 @@ class InstancedBuilder
   }
 
   GeometryStore& _store;
-  SnapshotV2Data& _data;
+  InstancedSnapshotData& _data;
   std::unordered_map<idb::IdbViaMaster*, ViaEntry> _vias;
   std::unordered_map<idb::IdbCellMaster*, MasterEntry> _masters;
 };
 
 }  // namespace
 
-SnapshotV2Data build_geometry_snapshot_v2(idb::IdbDesign& design, idb::IdbLayout& layout, GeometryStore& store)
+InstancedSnapshotData build_geometry_snapshot_v2(idb::IdbDesign& design, idb::IdbLayout& layout, GeometryStore& store)
 {
-  SnapshotV2Data data;
+  InstancedSnapshotData data;
   InstancedBuilder(store, data).build(design, layout);
   return data;
 }
@@ -456,13 +472,13 @@ SnapshotWriteResult export_geometry_snapshot_v2(idb::IdbDesign& design, idb::Idb
     return {};
   GeometryStore store(GeometryStoreOptions{.bulk_export = true});
   auto options = collect_snapshot_options(design, layout, output_dir);
-  options.v2 = build_geometry_snapshot_v2(design, layout, store);
+  options.instanced = build_geometry_snapshot_v2(design, layout, store);
   options.drc = std::move(drc);
   if (clock_tree_snapshot) {
     options.clock_tree = std::move(clock_tree_snapshot);
   } else if (clock_tree_options) {
-    options.clock_tree
-        = collect_clock_tree_snapshot(design, layout, store, *clock_tree_options, std::span<const InstanceRecord>{options.v2->instances});
+    options.clock_tree = collect_clock_tree_snapshot(design, layout, store, *clock_tree_options,
+                                                     std::span<const InstanceRecord>{options.instanced->instances});
   }
   auto result = GeometrySnapshotWriter{}.write(store, options);
   if (result.ok && !thumbnail_path.empty())

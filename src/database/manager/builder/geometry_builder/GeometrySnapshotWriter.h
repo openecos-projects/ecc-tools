@@ -10,20 +10,10 @@
 #include "GeometryDesignMetadata.h"
 #include "GeometryDrc.h"
 #include "GeometryLayerMetadata.h"
-#include "GeometrySnapshotSchema.h"
 #include "GeometryStore.h"
+#include "InstancedSnapshotData.h"
 
 namespace ecc::geometry {
-
-struct SnapshotV2Data
-{
-  std::vector<MasterGeomRecord> master_geometries;
-  std::vector<MasterLocalRectRecord> master_rects;
-  std::vector<ViaMasterGeomRecord> via_geometries;
-  std::vector<ViaLocalRectRecord> via_rects;
-  std::vector<InstanceRecord> instances;
-  std::vector<ViaInstanceRecord> via_instances;
-};
 
 struct SnapshotWriteOptions
 {
@@ -43,7 +33,9 @@ struct SnapshotWriteOptions
   std::string design_version;
   int32_t dbu_per_micron = 0;
   int32_t manufacture_grid = -1;
-  std::optional<SnapshotV2Data> v2;
+  std::optional<InstancedSnapshotData> instanced;
+
+  uint32_t schema_version() const { return instanced ? kGeometrySchemaVersionV2 : kGeometrySchemaVersion; }
 };
 
 struct SnapshotWriteResult
@@ -73,6 +65,7 @@ struct SnapshotWriteResult
   uint64_t reused_side_file_count = 0;
   uint64_t epoch = 0;
   uint64_t instance_count = 0;
+  uint64_t wire_count = 0;
   uint64_t via_instance_count = 0;
   uint64_t master_geom_count = 0;
   uint64_t via_geom_count = 0;

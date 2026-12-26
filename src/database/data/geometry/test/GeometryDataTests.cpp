@@ -1,18 +1,18 @@
+#include <zlib.h>
+
+#include "GeometryDelta.h"
 #include "GeometryDisplayWriter.h"
 #include "GeometryEdit.h"
-#include "GeometryDelta.h"
 #include "GeometryLayerMetadata.h"
-#include "GeometrySpatialIndex.h"
 #include "GeometrySnapshotSchema.h"
+#include "GeometrySpatialIndex.h"
 #include "GeometryStore.h"
 #include "GeometryThumbnail.h"
 #include "GeometryTilePyramid.h"
-#include "GeometryTypes.h"
 #include "GeometryTransform.h"
+#include "GeometryTypes.h"
 #include "ShapeId.h"
 #include "ShapeTable.h"
-
-#include <zlib.h>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -40,11 +40,13 @@ void test_v2_layout_abi_and_orient_transforms()
   static_assert(sizeof(ViaMasterGeomRecord) == 48);
   static_assert(sizeof(ViaLocalRectRecord) == 20);
   static_assert(sizeof(InstanceRecord) == 80 && offsetof(InstanceRecord, halo_shape_id_off) == 44);
-  static_assert(sizeof(ViaInstanceRecord) == 72 && offsetof(ViaInstanceRecord, reserved1) == 68);
+  static_assert(sizeof(WireSegmentRecord) == 40 && offsetof(WireSegmentRecord, rect) == 24);
+  static_assert(sizeof(ViaInstanceRecord) == 48 && offsetof(ViaInstanceRecord, reserved1) == 44);
+  static_assert(supported_geometry_schema(1) && supported_geometry_schema(2));
+  static_assert(!supported_geometry_schema(0) && !supported_geometry_schema(3));
   const Rect32 local{2, 3, 5, 7};
-  const Rect32 expected[] = {{102, 203, 105, 207}, {101, 202, 105, 205}, {105, 201, 108, 205},
-                             {103, 205, 107, 208}, {102, 201, 105, 205}, {105, 203, 108, 207},
-                             {103, 202, 107, 205}, {101, 205, 105, 208}};
+  const Rect32 expected[] = {{102, 203, 105, 207}, {101, 202, 105, 205}, {105, 201, 108, 205}, {103, 205, 107, 208},
+                             {102, 201, 105, 205}, {105, 203, 108, 207}, {103, 202, 107, 205}, {101, 205, 105, 208}};
   for (uint8_t orient = 0; orient < 8; ++orient) {
     const Rect32 actual = transform_instance_rect(local, 100, 200, 10, 8, orient);
     assert(actual.lx == expected[orient].lx && actual.ly == expected[orient].ly);
@@ -738,8 +740,7 @@ void test_geometry_store_preserves_versions_for_unchanged_rebuilt_shapes()
 void test_geometry_store_marks_and_rebuilds_dirty_lod_tiles()
 {
   GeometryStore store;
-  const ShapeId shape_id =
-      store.add_rect(5, Rect32{0, 0, 100, 100}, OwnerRef{OwnerType::kNetWireSegment});
+  const ShapeId shape_id = store.add_rect(5, Rect32{0, 0, 100, 100}, OwnerRef{OwnerType::kNetWireSegment});
 
   assert(store.dirty_lod_tile_count() > 0);
   store.rebuild_dirty_lod_tiles();
@@ -761,11 +762,9 @@ void test_geometry_store_reports_indexed_dirty_lod_rebuild_candidate_count()
   options.lod_pyramid = GeometryTilePyramidOptions{4096, 3};
   GeometryStore store(options);
 
-  const ShapeId moving_shape =
-      store.add_rect(6, Rect32{0, 0, 10, 10}, OwnerRef{OwnerType::kNetWireSegment});
+  const ShapeId moving_shape = store.add_rect(6, Rect32{0, 0, 10, 10}, OwnerRef{OwnerType::kNetWireSegment});
   for (int32_t i = 0; i < 128; ++i) {
-    store.add_rect(6, Rect32{100000 + i * 100, 100000, 100010 + i * 100, 100010},
-                   OwnerRef{OwnerType::kNetWireSegment});
+    store.add_rect(6, Rect32{100000 + i * 100, 100000, 100010 + i * 100, 100010}, OwnerRef{OwnerType::kNetWireSegment});
   }
   store.rebuild_lod_tiles();
 
@@ -844,8 +843,7 @@ void test_geometry_edit_diagnostic_flags_round_trip()
   result.flags = set_geometry_edit_diagnostic(result.flags, GeometryEditDiagnostic::kUnsupportedOwner);
 
   assert(geometry_edit_diagnostic(result) == GeometryEditDiagnostic::kUnsupportedOwner);
-  assert(geometry_edit_diagnostic_message(geometry_edit_diagnostic(result))
-         == std::string("owner type is read-only for this edit path"));
+  assert(geometry_edit_diagnostic_message(geometry_edit_diagnostic(result)) == std::string("owner type is read-only for this edit path"));
 
   result.flags = set_geometry_edit_diagnostic(result.flags, GeometryEditDiagnostic::kUnsupportedTransform);
 
@@ -997,8 +995,7 @@ void test_render_thumbnail_png_writes_valid_png()
   size_t offset = 8;
   while (offset + 12 <= bytes.size()) {
     const uint32_t length = read_be32(bytes, offset);
-    const bool is_idat = bytes[offset + 4] == 'I' && bytes[offset + 5] == 'D' && bytes[offset + 6] == 'A'
-                         && bytes[offset + 7] == 'T';
+    const bool is_idat = bytes[offset + 4] == 'I' && bytes[offset + 5] == 'D' && bytes[offset + 6] == 'A' && bytes[offset + 7] == 'T';
     if (is_idat) {
       compressed.insert(compressed.end(), bytes.begin() + offset + 8, bytes.begin() + offset + 8 + length);
     }
@@ -1037,7 +1034,8 @@ void test_bulk_export_matches_default_record_payload_and_names()
   GeometryStore bulk(options);
   bulk.reserve_for_bulk(16);
   for (OwnerId i = 0; i < 8; ++i) {
-    OwnerRef owner{OwnerType::kNetWireSegment}; owner.owner_id = i;
+    OwnerRef owner{OwnerType::kNetWireSegment};
+    owner.owner_id = i;
     normal.add_rect(static_cast<LayerId>(i % 2), {static_cast<int32_t>(i * 100), 0, static_cast<int32_t>(i * 100 + 5), 5}, owner);
     bulk.add_rect(static_cast<LayerId>(i % 2), {static_cast<int32_t>(i * 100), 0, static_cast<int32_t>(i * 100 + 5), 5}, owner);
     normal.add_owner_name(OwnerType::kNetWireSegment, i, "VDD");
@@ -1055,7 +1053,8 @@ void test_bulk_export_matches_default_record_payload_and_names()
 
   GeometryStore indexed;
   indexed.add_rect(1, {0, 0, 1, 1}, OwnerRef{OwnerType::kDie});
-  for (OwnerId i = 0; i < 10000; ++i) indexed.add_owner_name(OwnerType::kDie, i, "VSS");
+  for (OwnerId i = 0; i < 10000; ++i)
+    indexed.add_owner_name(OwnerType::kDie, i, "VSS");
   assert(indexed.name_records().size() == 10000);
   assert(indexed.name_payloads().size() == 3);
 }
@@ -1063,8 +1062,14 @@ void test_bulk_export_matches_default_record_payload_and_names()
 void test_tile_pyramid_large_shapes_keep_each_lod_and_clean_up()
 {
   GeometryTilePyramidOptions options{64, 4, 1};
-  ShapeRecord large; large.id = 900; large.layer_id = 4; large.state = ShapeState::kAlive; large.bbox = {0, 0, 10000, 10000};
-  ShapeRecord ordinary = large; ordinary.id = 901; ordinary.bbox = {1, 1, 2, 2};
+  ShapeRecord large;
+  large.id = 900;
+  large.layer_id = 4;
+  large.state = ShapeState::kAlive;
+  large.bbox = {0, 0, 10000, 10000};
+  ShapeRecord ordinary = large;
+  ordinary.id = 901;
+  ordinary.bbox = {1, 1, 2, 2};
   GeometryTilePyramid pyramid(options);
   std::vector<ShapeRecord> records{large, ordinary};
   pyramid.rebuild(records);
@@ -1077,8 +1082,11 @@ void test_tile_pyramid_large_shapes_keep_each_lod_and_clean_up()
     assert(incremental[i].shape_count == streamed[i].shape_count);
     assert(incremental[i].bbox.lx == streamed[i].bbox.lx && incremental[i].bbox.hx == streamed[i].bbox.hx);
   }
-  assert(std::count_if(incremental.begin(), incremental.end(), [](const auto& s) { return s.shape_count == 1 && s.bbox.hx == 10000; }) == 4);
-  ShapeRecord moved = large; moved.version = 2; moved.bbox = {20000, 20000, 20001, 20001};
+  assert(std::count_if(incremental.begin(), incremental.end(), [](const auto& s) { return s.shape_count == 1 && s.bbox.hx == 10000; })
+         == 4);
+  ShapeRecord moved = large;
+  moved.version = 2;
+  moved.bbox = {20000, 20000, 20001, 20001};
   pyramid.mark_dirty_record_update(large, moved);
   pyramid.rebuild_dirty_tiles();
   const auto old_far = pyramid.query(0, 4, {9000, 9000, 9100, 9100});
@@ -1099,8 +1107,10 @@ void test_thumbnail_preserves_layer_order_independent_of_record_order()
   second.add_rect(2, overlap, OwnerRef{OwnerType::kCore});
   second.add_rect(1, overlap, OwnerRef{OwnerType::kDie});
   std::vector<GeometryLayerMetadata> layers(2);
-  layers[0].layer_id = 2; layers[0].name = "METAL2";
-  layers[1].layer_id = 1; layers[1].name = "METAL1";
+  layers[0].layer_id = 2;
+  layers[0].name = "METAL2";
+  layers[1].layer_id = 1;
+  layers[1].name = "METAL1";
   const auto first_path = std::filesystem::temp_directory_path() / "geometry_thumbnail_layer_order_a.png";
   const auto second_path = std::filesystem::temp_directory_path() / "geometry_thumbnail_layer_order_b.png";
   assert(render_thumbnail_png(first, layers, first_path, 32, 32));
@@ -1131,7 +1141,8 @@ void test_geometry_display_writer_offsets_match_data_positions()
   auto u64 = [&bytes](size_t off) {
     assert(off <= bytes.size() && bytes.size() - off >= 8);
     uint64_t value = 0;
-    for (int i = 0; i < 8; ++i) value |= uint64_t(bytes[off + i]) << (8 * i);
+    for (int i = 0; i < 8; ++i)
+      value |= uint64_t(bytes[off + i]) << (8 * i);
     return value;
   };
   const size_t data = 40 + metadata.dump().size();

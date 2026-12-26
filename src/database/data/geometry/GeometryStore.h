@@ -50,8 +50,8 @@ struct OwnerShapeKey
 
   bool operator==(const OwnerShapeKey& other) const
   {
-    return type == other.type && owner_id == other.owner_id && path0 == other.path0 && path1 == other.path1
-           && path2 == other.path2 && path3 == other.path3;
+    return type == other.type && owner_id == other.owner_id && path0 == other.path0 && path1 == other.path1 && path2 == other.path2
+           && path3 == other.path3;
   }
 };
 
@@ -78,6 +78,7 @@ class GeometryStore
   void reserve_for_bulk(size_t approx_shapes);
   // Instanced side tables share the flat store's ID sequence, but have no ShapeTable entry.
   ShapeId allocate_instanced_shape_id() { return _shape_ids.allocate(); }
+  void reserve_instanced_shape_ids(ShapeId last) { _shape_ids.reserve_seen_id(last); }
   ShapeId next_shape_id() const { return _shape_ids.next_id(); }
   void clear_preserving_shape_ids();
   bool replace_snapshot(std::vector<ShapeRecord> records, std::vector<OwnerRef> owners, std::vector<std::byte> payloads);
@@ -137,8 +138,7 @@ class GeometryStore
     Rect32 old_bbox;
   };
 
-  AllocatedShapeIdentity allocate_shape_identity(OwnerRef owner, LayerId layer_id, ShapeKind kind, uint16_t flags,
-                                                 Rect32 bbox);
+  AllocatedShapeIdentity allocate_shape_identity(OwnerRef owner, LayerId layer_id, ShapeKind kind, uint16_t flags, Rect32 bbox);
   void append_rebuild_delta(const AllocatedShapeIdentity& identity, const ShapeRecord& record);
   void index_shape(const ShapeRecord& record, OwnerRef owner);
   void append_delta(GeometryDeltaOp op, ShapeId shape_id, ShapeVersion old_version, ShapeVersion new_version, Rect32 old_bbox,
@@ -161,14 +161,17 @@ class GeometryStore
   std::unordered_map<OwnerIndexKey, std::vector<ShapeId>, OwnerIndexKeyHash> _owner_index;
   std::unordered_map<OwnerShapeKey, PreservedShapeState, OwnerShapeKeyHash> _preserved_shapes_by_owner_path;
   std::unordered_map<std::string, std::unordered_set<OwnerIndexKey, OwnerIndexKeyHash>> _name_index;
-  struct BulkNameKey {
+  struct BulkNameKey
+  {
     OwnerType type;
     OwnerId owner_id;
     uint64_t name_offset;
     bool operator==(const BulkNameKey&) const = default;
   };
-  struct BulkNameKeyHash {
-    size_t operator()(const BulkNameKey& key) const {
+  struct BulkNameKeyHash
+  {
+    size_t operator()(const BulkNameKey& key) const
+    {
       size_t seed = OwnerIndexKeyHash{}(OwnerIndexKey{key.type, key.owner_id});
       return seed ^ (std::hash<uint64_t>{}(key.name_offset) + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U));
     }

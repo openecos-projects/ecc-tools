@@ -10,13 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include <algorithm>
-#include <limits>
-#include <tuple>
-#include <unordered_set>
-#include <utility>
-#include <vector>
-
 #include "GeometryBuildDetail.h"
 #include "IdbBlockages.h"
 #include "IdbBus.h"
@@ -1677,19 +1670,22 @@ void emit_io_pins(idb::IdbDesign& design, GeometryStore& store, ViaNameCache& vi
 
 GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design, idb::IdbLayout& layout, GeometryStore& store) const
 {
-  return rebuild_geometry(design, layout, store, {});
+  return rebuild_geometry(design, layout, store, {}, {});
 }
 
 GeometryBuildResult build_detail::rebuild_geometry(idb::IdbDesign& design, idb::IdbLayout& layout, GeometryStore& store,
-                                                   const ViaVisitor& instanced_via)
+                                                   const ViaVisitor& instanced_via, const WireVisitor& compact_wire)
 {
-  store.clear_preserving_shape_ids();
-  if (store.is_bulk_export()) {
+  if (compact_wire)
+    store.clear();  // Compact IDs follow a fresh, contiguous flat prefix.
+  else
+    store.clear_preserving_shape_ids();
+  if (store.is_bulk_export() && !compact_wire) {
     auto* instances = design.get_instance_list();
     auto* nets = design.get_net_list();
     const size_t instance_count = instances ? instances->get_instance_list().size() : 0;
     const size_t net_count = nets ? nets->get_net_list().size() : 0;
-    store.reserve_for_bulk(instanced_via ? 8 * net_count : 22 * instance_count + 44 * net_count);
+    store.reserve_for_bulk(22 * instance_count + 44 * net_count);
   }
   ViaNameCache via_names;
   GeometryBuildResult result;
@@ -1698,6 +1694,14 @@ GeometryBuildResult build_detail::rebuild_geometry(idb::IdbDesign& design, idb::
     emit_flat_grids_and_instances(design, layout, store, via_names, result);
     emit_io_pins(design, store, via_names, result, instanced_via);
   }
+  const auto emit_route_metal = [&](LayerId layer, Rect32 bbox, const OwnerRef& owner, uint16_t flags) {
+    if (!is_non_empty(bbox))
+      return;
+    if (compact_wire && compact_wire(layer, bbox, owner, flags))
+      return;
+    auto& count = owner.type == OwnerType::kSpecialWireSegment ? result.special_net_wire_shape_count : result.net_wire_shape_count;
+    count += store.add_rect(layer, bbox, owner, flags) != 0;
+  };
   const auto emit_route_via = [&](idb::IdbVia* via, const OwnerRef& owner, uint16_t flags) {
     if (instanced_via) {
       instanced_via(via, owner, flags);
@@ -1736,9 +1740,8 @@ GeometryBuildResult build_detail::rebuild_geometry(idb::IdbDesign& design, idb::
           owner.path0 = wire_index;
           owner.path1 = current_segment_index;
 
-          visit_regular_metal(segment, owner, [&](LayerId layer, Rect32 bbox, OwnerRef path) {
-            result.net_wire_shape_count += emit_rect_if_present(store, layer, bbox, path, flags) != 0;
-          });
+          visit_regular_metal(segment, owner,
+                              [&](LayerId layer, Rect32 bbox, OwnerRef path) { emit_route_metal(layer, bbox, path, flags); });
 
           if (segment != nullptr) {
             uint32_t via_index = 0;
@@ -1757,12 +1760,8 @@ GeometryBuildResult build_detail::rebuild_geometry(idb::IdbDesign& design, idb::
         ++wire_index;
       }
 
-      visit_special_wires(
-          std::as_const(*net).get_special_wire_list(), OwnerType::kNetWireSegment, net_owner_id,
-          [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
-            result.net_wire_shape_count += emit_rect_if_present(store, layer, bbox, owner, flags) != 0;
-          },
-          emit_route_via);
+      visit_special_wires(std::as_const(*net).get_special_wire_list(), OwnerType::kNetWireSegment, net_owner_id, emit_route_metal,
+                          emit_route_via);
 
       ++net_index;
     }
@@ -1781,12 +1780,7 @@ GeometryBuildResult build_detail::rebuild_geometry(idb::IdbDesign& design, idb::
       const OwnerId via_owner_id = make_derived_owner_id(OwnerType::kSpecialWireSegment, net_owner_id);
       store.add_owner_name(OwnerType::kVia, via_owner_id, net->get_net_name());
 
-      visit_special_wires(
-          net->get_wire_list(), OwnerType::kSpecialWireSegment, net_owner_id,
-          [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
-            result.special_net_wire_shape_count += emit_rect_if_present(store, layer, bbox, owner, flags) != 0;
-          },
-          emit_route_via);
+      visit_special_wires(net->get_wire_list(), OwnerType::kSpecialWireSegment, net_owner_id, emit_route_metal, emit_route_via);
 
       ++net_index;
     }

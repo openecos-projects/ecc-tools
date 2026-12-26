@@ -53,7 +53,7 @@ std::size_t canonicalizeNetNames();
 bool placeInstance(const std::string& inst_name, int llx, int lly, const std::string& orient, const std::string& cellmaster,
                    const std::string& source = "", const std::string& placement_status = "fixed", bool create_if_missing = true);
 std::string layoutEditInspect();
-std::string layoutEditApply(const std::string& patch_json, bool dry_run, bool snap_to_grid, int geometry_schema_version = 1);
+std::string layoutEditApply(const std::string& patch_json, bool dry_run, bool snap_to_grid, int geometry_schema_version = 2);
 bool syncNetGeometry(const std::string& net_name);
 bool syncSpecialNetGeometry(const std::string& net_name);
 bool initializeGeometrySession();

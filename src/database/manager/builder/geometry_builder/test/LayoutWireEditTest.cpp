@@ -11,10 +11,11 @@
 #include "GeometrySnapshotExporter.h"
 #include "GeometrySnapshotReader.h"
 #include "GeometrySnapshotV2.h"
+#include "GeometryTransform.h"
 #include "IdbCellMaster.h"
 #include "IdbInstance.h"
-#include "NetWireEditAdapter.h"
 #include "IdbViaMaster.h"
+#include "NetWireEditAdapter.h"
 #include "def_read.h"
 #include "def_write.h"
 #include "json.hpp"
@@ -278,7 +279,7 @@ void testLiveShapeIdentity()
   builder.rebuild_from_design(f.design, f.layout, store);
   auto id = store.query_owner_name("sig").at(0);
   Json patch = {{"schema_version", 1}, {"ops", {{{"op", "remove_wire"}, {"domain", "net"}, {"target", {{"shape_id", id}}}}}}};
-  auto trial = [&]() { return Json::parse(ecc::geometry::layout_edit_apply(f.design, patch.dump(), true, true, &store)); };
+  auto trial = [&]() { return Json::parse(ecc::geometry::layout_edit_apply(f.design, patch.dump(), true, true, &store, 1)); };
   require(trial().at("ok").get<bool>(), "live shape id resolved");
   auto* segment = net->get_wire_list()->find_wire(0)->get_segment_list().at(0);
   segment->get_point_second()->set_xy(3000, 1000);
@@ -325,11 +326,10 @@ void testVersionedShapeIdentity(int version)
   snapshot(f, 1, v1);
   const auto data = snapshot(f, 2, v2);
   require(data.instances.size() == 1 && data.via_instances.size() == 2, "v2 instance/via tables");
-  const auto wires = v2.query_owner_name("sig");
-  require(wires.size() == 2, "v2 flat wires");
-  const auto wire_id = wires.at(1);
-  const auto via_id = data.via_instances.at(1).shape_id;
-  require(v2.owner_of(wire_id).path0 == 1 && v1.owner_of(wire_id).type == OwnerType::kNetWireSegment && v1.owner_of(wire_id).path0 == 0,
+  require(data.wires.size() == 2, "v2 compact wires");
+  const auto wire_id = data.wire_base_shape_id + 1;
+  const auto via_id = data.via_base_shape_id + 1;
+  require(data.wires.at(1).path0 == 1 && v1.owner_of(wire_id).type == OwnerType::kNetWireSegment && v1.owner_of(wire_id).path0 == 0,
           "wire ID collision fixture");
   require(data.via_instances.at(1).path0 == 3 && v1.owner_of(via_id).type == OwnerType::kVia && v1.owner_of(via_id).path0 == 2,
           "via ID collision fixture");
@@ -341,7 +341,7 @@ void testVersionedShapeIdentity(int version)
   diagnostic(Json::parse(layout_edit_apply(f.design, input, true, true, &v1, 2)), "live_store_requires_geometry_v1");
   patch["ops"][0]["target"]["shape_id"] = data.instances.front().shape_id;
   diagnostic(Json::parse(layout_edit_apply(f.design, patch.dump(), true, true, 2)), "target_not_found");
-  const auto result = Json::parse(version == 1 ? layout_edit_apply(f.design, input) : layout_edit_apply(f.design, input, false, true, 2));
+  const auto result = Json::parse(version == 2 ? layout_edit_apply(f.design, input) : layout_edit_apply(f.design, input, false, true, 1));
   require(result.at("ok") == true && result.at("summary").at("wires_moved") == 1 && result.at("summary").at("vias_moved") == 1,
           result.dump());
   std::multiset<int> ys, xs;
@@ -357,44 +357,95 @@ void testVersionedShapeIdentity(int version)
   require(xs == (version == 1 ? std::multiset<int>{3500, 5000} : std::multiset<int>{3000, 5500}), "moved wrong via on sig");
 }
 
-void testV2AsymmetricViaWorldBBox()
+void testV2RoutingIdentity()
+{
+  using namespace ecc::geometry;
+  IdbCellMaster cell;
+  cell.set_name("unit");
+  cell.set_width(100);
+  cell.set_height(200);
+  cell.add_term("P")->set_direction(IdbConnectDirection::kInput);
+  LayoutFixture f;
+  auto* instance = f.design.get_instance_list()->add_instance("u0");
+  instance->set_cell_master(&cell);
+  instance->set_status_placed();
+  instance->set_coodinate(7000, 8000);
+  instance->set_halo();
+  Json via = {{"op", "add_via"}, {"domain", "net"}, {"net", "sig"}, {"at", {3000, 4000}}, {"via_master", "VIA12"}};
+  apply(f.design, {wire("net", "sig", 1000), wire("net", "sig", 2000), via});
+  auto* net = f.design.get_net_list()->find_net("sig");
+  auto* first = net->get_wire_list()->find_wire(0)->get_segment_list().at(0);
+  first->set_mask(256);  // A flat exception must remain selectable alongside compact metal.
+  for (auto* pin : {f.design.createOrFindIoPin("io"), instance->get_pin("P")}) {
+    auto* pin_via = f.layout.get_via_list()->find_via("VIA12")->clone();
+    pin_via->set_coordinate(9000, 9000);
+    pin->get_via_list().push_back(pin_via);
+  }
+
+  GeometryStore store;
+  const auto data = snapshot(f, 2, store);
+  const auto flat = store.query_owner_name("sig");
+  require(flat.size() == 1 && store.owner_of(flat.front()).mask == 256, "flat fallback lost mask");
+  require(data.wires.size() == 1 && data.wires.front().path0 == 1 && data.wire_base_shape_id == data.shape_count + 1, "compact wire ID");
+  require(data.via_instances.size() == 3 && data.via_base_shape_id == data.wire_base_shape_id + 1, "compact via IDs");
+  const auto& placed = data.instances.at(0);
+  require(placed.has_halo && placed.shape_id == data.via_base_shape_id + 3 && store.next_shape_id() == placed.shape_id + 2, "halo IDs");
+  Json metal = {
+      {"op", "move_wire"}, {"domain", "net"}, {"target", {{"net", "sig"}, {"shape_id", data.wire_base_shape_id}}}, {"dx", 0}, {"dy", 300}};
+  Json cut
+      = {{"op", "move_via"}, {"domain", "net"}, {"target", {{"net", "sig"}, {"shape_id", data.via_base_shape_id}}}, {"dx", 500}, {"dy", 0}};
+  const auto run = [&](Json op, const GeometryStore* live = nullptr) {
+    const Json patch = {{"schema_version", 1}, {"ops", {op}}};
+    return Json::parse(layout_edit_apply(f.design, patch.dump(), true, true, live));
+  };
+  require(run(metal).at("ok") && run(cut).at("ok"), "v2 routing IDs rejected");
+  diagnostic(run(metal, &store), "live_store_requires_geometry_v1");
+  metal["target"]["shape_id"] = flat.front();
+  require(run(metal).at("ok"), "flat exception ID rejected");
+  // A unique matching via on the same net must not be used as a fallback for any other ID.
+  for (ShapeId id : {ShapeId{0}, ShapeId{UINT64_MAX}, placed.shape_id, placed.shape_id + placed.halo_shape_id_off,
+                     data.via_base_shape_id + 1, data.via_base_shape_id + 2}) {
+    cut["target"]["shape_id"] = id;
+    diagnostic(run(cut), "target_not_found");
+  }
+}
+
+void testAsymmetricViaWorldBBox()
 {
   using namespace ecc::geometry;
   LayoutFixture f("SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 1000 1000 ) VIA12 W DO 2 BY 1 STEP 1000 0 ;\nEND SPECIALNETS\n",
                   true);
-  auto placements = [&]() {
-    GeometryStore store;
-    return snapshot(f, 2, store).via_instances;
-  };
+  GeometryStore store;
   auto run = [&](Json op) {
     const Json patch = {{"schema_version", 1}, {"ops", {op}}};
-    return Json::parse(layout_edit_apply(f.design, patch.dump(), false, true, 2));
+    return Json::parse(layout_edit_apply(f.design, patch.dump()));
   };
-  auto bbox = [](const ViaInstanceRecord& via) {
-    const auto& b = via.world_bbox;
+  auto bbox = [](const SnapshotReadResult& data, size_t index) {
+    const auto& via = data.via_instances.at(index);
+    const auto b = transform_via_rect(data.via_geometries.at(via.via_master_id).local_bbox, via.x, via.y, via.orient);
     return Json{b.lx, b.ly, b.hx, b.hy};
   };
-  const auto before = placements();
-  require(before.size() == 2 && bbox(before[0]) == Json{920, 900, 1080, 1100}, "rotated M1/M2 union bbox");
-  auto move = target("move_via", "pdn", "VDD", "V1", bbox(before[1]));
-  move["target"]["shape_id"] = before[0].shape_id;
+  const auto before = snapshot(f, 2, store);
+  require(before.via_instances.size() == 2 && bbox(before, 0) == Json{920, 900, 1080, 1100}, "rotated M1/M2 union bbox");
+  auto move = target("move_via", "pdn", "VDD", "V1", bbox(before, 1));
+  move["target"]["shape_id"] = before.via_base_shape_id;
   move["at"] = {3000, 1000};
   // The other placement's bbox must not override an ID hit on the same net.
   diagnostic(run(move), "target_not_found");
-  move["target"]["bbox"] = bbox(before[0]);
+  move["target"]["bbox"] = bbox(before, 0);
   const auto moved = run(move);
   require(moved.at("ok") == true && moved.at("summary").at("vias_moved") == 1, moved.dump());
 
-  const auto after = placements();
-  require(after.size() == 2, "move lost a via");
-  const auto& via = after[0].x == 3000 ? after[0] : after[1];
-  require(bbox(via) == Json{2920, 900, 3080, 1100}, "moved via world bbox");
-  auto remove = target("remove_via", "pdn", "VDD", "M1", bbox(via));
-  remove["target"]["shape_id"] = via.shape_id;
+  const auto after = snapshot(f, 2, store);
+  require(after.via_instances.size() == 2, "move lost a via");
+  const size_t index = after.via_instances.front().x == 3000 ? 0 : 1;
+  require(bbox(after, index) == Json{2920, 900, 3080, 1100}, "moved via world bbox");
+  auto remove = target("remove_via", "pdn", "VDD", "M1", bbox(after, index));
+  remove["target"]["shape_id"] = after.via_base_shape_id + index;
   const auto removed = run(remove);
   require(removed.at("ok") == true && removed.at("summary").at("vias_removed") == 1, removed.dump());
-  const auto remaining = placements();
-  require(remaining.size() == 1 && bbox(remaining[0]) == bbox(before[1]), "edited the wrong via");
+  const auto remaining = snapshot(f, 2, store);
+  require(remaining.via_instances.size() == 1 && bbox(remaining, 0) == bbox(before, 1), "edited the wrong via");
 }
 
 void testSpecialViaArray(int version, unsigned index, bool remove, bool mixed = false)
@@ -427,10 +478,12 @@ void testSpecialViaArray(int version, unsigned index, bool remove, bool mixed = 
   const auto data = snapshot(f, version, store);
   ShapeId id = 0;
   if (version == 2) {
-    require(data.via_instances.size() == 6, "v2 must allocate one ID per placement");
+    const auto& metal = data.wires.at(0);
+    require(metal.is_special == !mixed && metal.path0 == (mixed ? kSpecialWirePathBit : 0) && metal.mask == 2, "wire domain or mask");
+    require(data.via_instances.size() == 6, "must allocate one ID per placement");
     const auto& placement = data.via_instances.at(index);
     require(placement.path0 == (mixed ? kSpecialWirePathBit : 0) && placement.path1 == 0 && placement.path2 == index, "array path");
-    id = placement.shape_id;
+    id = data.via_base_shape_id + index;
   } else {
     for (const auto& r : store.records()) {
       const auto& o = store.owners()[r.owner_index];
@@ -490,15 +543,18 @@ void testSpecialViaArray(int version, unsigned index, bool remove, bool mixed = 
 void testViaArrayReload()
 {
   using namespace ecc::geometry;
-  LayoutFixture f("SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 1000 1000 ) VIA12 DO 3 BY 2 STEP 200 300\n"
-                  "  + VIA VIA12 N ( 4000 5000 ) ;\nEND SPECIALNETS\n");
+  LayoutFixture f(
+      "SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 1000 1000 ) VIA12 DO 3 BY 2 STEP 200 300\n"
+      "  + VIA VIA12 N ( 4000 5000 ) ;\nEND SPECIALNETS\n");
   apply(f.design, {target("remove_via", "pdn", "VDD", "V1", {1180, 980, 1220, 1020})});
   GeometryStore store;
   const auto data = snapshot(f, 2, store);
   ShapeId id = 0;
-  for (const auto& via : data.via_instances)
+  for (size_t i = 0; i < data.via_instances.size(); ++i) {
+    const auto& via = data.via_instances[i];
     if (via.x == 4000 && via.y == 5000)
-      id = via.shape_id;
+      id = data.via_base_shape_id + i;
+  }
   require(id && data.via_instances.size() == 6, "missing standalone via after array split");
   require(DefWrite(&f.service, DefWriteType::kChip).writeDb(f.path.c_str()), "split DEF write failed");
   IdbDefService restored(&f.layout);
@@ -520,30 +576,29 @@ void testViaArrayReload()
 void testMixedSpecialEdges()
 {
   using namespace ecc::geometry;
-  LayoutFixture f("SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 500 500 ) ( 1000 1000 ) ( 2000 * ) ( * 3000 ) ;\n"
-                  "END SPECIALNETS\n");
+  LayoutFixture f(
+      "SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED M1 100 ( 500 500 ) ( 1000 1000 ) ( 2000 * ) ( * 3000 ) ;\n"
+      "END SPECIALNETS\n");
   GeometryStore store;
-  GeometryBuilder{}.rebuild_from_design(f.design, f.layout, store);
-  const auto ids = store.query_owner_name("VDD");
-  require(ids.size() == 2 && store.owner_of(ids[1]).path2 == 1 && store.find_shape(ids[1])->bbox.hy == 3000, "vertical edge ID");
+  const auto data = snapshot(f, 2, store);
+  require(data.wires.size() == 2 && data.wires[1].path2 == 1 && data.wires[1].rect.hy == 3000, "vertical edge ID");
   auto op = target("remove_wire", "pdn", "VDD", "M1", {1000, 950, 2000, 1050});
-  op["target"]["shape_id"] = ids[1];
+  op["target"]["shape_id"] = data.wire_base_shape_id + 1;
   diagnostic(apply(f.design, {op}, true, "dbu", false), "target_not_found");
   op["target"].erase("bbox");
   apply(f.design, {op});
-  GeometryStore after;
-  GeometryBuilder{}.rebuild_from_design(f.design, f.layout, after);
-  const auto left = after.query_owner_name("VDD");
-  require(left.size() == 1, "expected one orthogonal edge");
-  const auto& b = after.find_shape(left.front())->bbox;
+  const auto after = snapshot(f, 2, store);
+  require(after.wires.size() == 1, "expected one orthogonal edge");
+  const auto& b = after.wires.front().rect;
   require(b.lx == 1000 && b.ly == 950 && b.hx == 2000 && b.hy == 1050, "horizontal edge changed");
 }
 
 void testCompoundTaperRule()
 {
-  LayoutFixture f("NONDEFAULTRULES 2 ;\n- WIDE + LAYER M1 WIDTH 300 WIREEXT 200 ;\n"
-                  "- BRANCH + LAYER M1 WIDTH 180 WIREEXT 130 ;\nEND NONDEFAULTRULES\n"
-                  "NETS 1 ;\n- sig + NONDEFAULTRULE WIDE + ROUTED M1 TAPERRULE BRANCH ( 1000 1000 ) ( 2000 * ) VIA12 ;\nEND NETS\n");
+  LayoutFixture f(
+      "NONDEFAULTRULES 2 ;\n- WIDE + LAYER M1 WIDTH 300 WIREEXT 200 ;\n"
+      "- BRANCH + LAYER M1 WIDTH 180 WIREEXT 130 ;\nEND NONDEFAULTRULES\n"
+      "NETS 1 ;\n- sig + NONDEFAULTRULE WIDE + ROUTED M1 TAPERRULE BRANCH ( 1000 1000 ) ( 2000 * ) VIA12 ;\nEND NETS\n");
   auto verify = [](IdbDesign& design, unsigned vias) {
     auto* net = design.get_net_list()->find_net("sig");
     require(net && net->get_via_num() == vias && net->get_segment_wire_num() == 1, "compound path counts");
@@ -634,10 +689,9 @@ void testAtomicValidationAndSpacing()
   }
   require(segment_count == 2, "polyline segment count");
   ecc::geometry::GeometryStore store;
-  ecc::geometry::GeometryBuilder{}.rebuild_from_design(f.design, f.layout, store);
-  auto shape_ids = store.query_owner_name("data");
-  require(shape_ids.size() == 2, "snapshot has both polyline segments");
-  Json remove = {{"op", "remove_wire"}, {"domain", "net"}, {"target", {{"shape_id", shape_ids.at(0)}}}};
+  const auto data = snapshot(f, 2, store);
+  require(data.wires.size() == 2, "snapshot has both polyline segments");
+  Json remove = {{"op", "remove_wire"}, {"domain", "net"}, {"target", {{"shape_id", data.wire_base_shape_id}}}};
   apply(f.design, {remove, invalid}, false, "dbu", false);
   require(signal->get_segment_wire_num() == 2, "rolled-back shape-id deletion");
   apply(f.design, {remove}, true);
@@ -666,11 +720,12 @@ int main()
     testLiveShapeIdentity();
     testVersionedShapeIdentity(1);
     testVersionedShapeIdentity(2);
-    testV2AsymmetricViaWorldBBox();
+    testV2RoutingIdentity();
+    testAsymmetricViaWorldBBox();
     testSpecialViaArray(2, 4, false);
     testSpecialViaArray(2, 2, true);
-    testSpecialViaArray(1, 0, true);
     testSpecialViaArray(2, 5, false, true);
+    testSpecialViaArray(1, 0, true);
     generatedViaRoundTrip();
     testPinViaContact();
   } catch (const std::exception& e) {

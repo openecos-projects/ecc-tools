@@ -267,7 +267,7 @@ bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_
                           const std::optional<std::filesystem::path>& thumbnail_path, const std::optional<std::string>& clock_tree_stage,
                           const pybind11::object& clock_tree_graph, int schema_version)
 {
-  if (schema_version != 1 && schema_version != 2) {
+  if (!ecc::geometry::supported_geometry_schema(schema_version)) {
     return false;
   }
   idb::IdbDesign* design = dmInst->get_idb_design();

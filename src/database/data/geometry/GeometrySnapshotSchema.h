@@ -13,6 +13,13 @@ namespace ecc::geometry {
 
 constexpr uint32_t kGeometrySchemaVersion = 1;
 constexpr uint32_t kGeometrySchemaVersionV2 = 2;
+constexpr uint16_t kGeometryFileFlagZlib = 1u << 0;
+
+constexpr bool supported_geometry_schema(uint32_t version)
+{
+  return version == kGeometrySchemaVersion || version == kGeometrySchemaVersionV2;
+}
+
 constexpr uint64_t kGeometryFileMagic = 0x454347454f4d3031ULL;  // ECGEOM01
 
 enum class GeometryFileKind : uint16_t
@@ -40,6 +47,7 @@ enum class GeometryFileKind : uint16_t
   kViaGeomRects = 20,
   kInstances = 21,
   kViaInstances = 22,
+  kWires = 23,
 };
 
 struct MasterGeomRecord
@@ -110,27 +118,6 @@ struct InstanceRecord
   Rect32 halo_bbox;
 };
 
-struct ViaInstanceRecord
-{
-  ShapeId shape_id;
-  OwnerId owner_id;
-  uint32_t path0;
-  uint32_t path1;
-  uint32_t path2;
-  uint32_t via_master_id;
-  NameId local_name_id;
-  int32_t x;
-  int32_t y;
-  uint8_t orient;
-  uint8_t mask_bottom;
-  uint8_t mask_cut;
-  uint8_t mask_top;
-  uint16_t flags;
-  uint16_t reserved0;
-  Rect32 world_bbox;
-  uint32_t reserved1;
-};
-
 static_assert(std::is_trivially_copyable_v<MasterGeomRecord> && sizeof(MasterGeomRecord) == 56);
 static_assert(offsetof(MasterGeomRecord, master_id) == 0 && offsetof(MasterGeomRecord, name_id) == 4);
 static_assert(offsetof(MasterGeomRecord, origin_x) == 8 && offsetof(MasterGeomRecord, origin_y) == 12);
@@ -161,16 +148,55 @@ static_assert(offsetof(InstanceRecord, x) == 32 && offsetof(InstanceRecord, y) =
 static_assert(offsetof(InstanceRecord, orient) == 40 && offsetof(InstanceRecord, has_halo) == 41);
 static_assert(offsetof(InstanceRecord, flags) == 42 && offsetof(InstanceRecord, halo_shape_id_off) == 44);
 static_assert(offsetof(InstanceRecord, bbox) == 48 && offsetof(InstanceRecord, halo_bbox) == 64);
-static_assert(std::is_trivially_copyable_v<ViaInstanceRecord> && sizeof(ViaInstanceRecord) == 72);
-static_assert(offsetof(ViaInstanceRecord, shape_id) == 0 && offsetof(ViaInstanceRecord, owner_id) == 8);
-static_assert(offsetof(ViaInstanceRecord, path0) == 16 && offsetof(ViaInstanceRecord, path1) == 20);
-static_assert(offsetof(ViaInstanceRecord, path2) == 24 && offsetof(ViaInstanceRecord, via_master_id) == 28);
-static_assert(offsetof(ViaInstanceRecord, local_name_id) == 32 && offsetof(ViaInstanceRecord, x) == 36);
-static_assert(offsetof(ViaInstanceRecord, y) == 40 && offsetof(ViaInstanceRecord, orient) == 44);
-static_assert(offsetof(ViaInstanceRecord, mask_bottom) == 45 && offsetof(ViaInstanceRecord, mask_cut) == 46);
-static_assert(offsetof(ViaInstanceRecord, mask_top) == 47 && offsetof(ViaInstanceRecord, flags) == 48);
-static_assert(offsetof(ViaInstanceRecord, reserved0) == 50 && offsetof(ViaInstanceRecord, world_bbox) == 52);
-static_assert(offsetof(ViaInstanceRecord, reserved1) == 68);
+
+// Routing IDs are implicit: GeometryFileHeader::reserved0 + row index.
+struct alignas(8) WireSegmentRecord
+{
+  OwnerId owner_id;
+  uint32_t path0;
+  uint32_t path1;
+  uint16_t path2;
+  LayerId layer_id;
+  uint16_t flags;
+  uint8_t is_special;
+  uint8_t mask;
+  Rect32 rect;
+};
+
+struct alignas(8) ViaInstanceRecord
+{
+  OwnerId owner_id;
+  uint32_t path0;
+  uint32_t path1;
+  uint32_t path2;
+  uint32_t via_master_id;
+  NameId local_name_id;
+  int32_t x;
+  int32_t y;
+  uint16_t flags;
+  uint8_t orient;
+  uint8_t mask_bottom;
+  uint8_t mask_cut;
+  uint8_t mask_top;
+  uint16_t reserved0;
+  uint32_t reserved1;
+};
+
+static_assert(std::is_trivially_copyable_v<WireSegmentRecord> && sizeof(WireSegmentRecord) == 40 && alignof(WireSegmentRecord) == 8);
+static_assert(offsetof(WireSegmentRecord, owner_id) == 0 && offsetof(WireSegmentRecord, path0) == 8);
+static_assert(offsetof(WireSegmentRecord, path1) == 12 && offsetof(WireSegmentRecord, path2) == 16);
+static_assert(offsetof(WireSegmentRecord, layer_id) == 18 && offsetof(WireSegmentRecord, flags) == 20);
+static_assert(offsetof(WireSegmentRecord, is_special) == 22 && offsetof(WireSegmentRecord, mask) == 23);
+static_assert(offsetof(WireSegmentRecord, rect) == 24);
+static_assert(std::is_trivially_copyable_v<ViaInstanceRecord> && sizeof(ViaInstanceRecord) == 48 && alignof(ViaInstanceRecord) == 8);
+static_assert(offsetof(ViaInstanceRecord, owner_id) == 0 && offsetof(ViaInstanceRecord, path0) == 8);
+static_assert(offsetof(ViaInstanceRecord, path1) == 12 && offsetof(ViaInstanceRecord, path2) == 16);
+static_assert(offsetof(ViaInstanceRecord, via_master_id) == 20 && offsetof(ViaInstanceRecord, local_name_id) == 24);
+static_assert(offsetof(ViaInstanceRecord, x) == 28 && offsetof(ViaInstanceRecord, y) == 32);
+static_assert(offsetof(ViaInstanceRecord, flags) == 36 && offsetof(ViaInstanceRecord, orient) == 38);
+static_assert(offsetof(ViaInstanceRecord, mask_bottom) == 39 && offsetof(ViaInstanceRecord, mask_cut) == 40);
+static_assert(offsetof(ViaInstanceRecord, mask_top) == 41 && offsetof(ViaInstanceRecord, reserved0) == 42);
+static_assert(offsetof(ViaInstanceRecord, reserved1) == 44);
 
 struct GeometryFileHeader
 {
@@ -185,6 +211,9 @@ struct GeometryFileHeader
   uint64_t reserved0 = 0;
   uint64_t reserved1 = 0;
 };
+
+static_assert(sizeof(GeometryFileHeader) == 56 && offsetof(GeometryFileHeader, flags) == 18
+              && offsetof(GeometryFileHeader, reserved0) == 40);
 
 struct GeometryMetaRecord
 {

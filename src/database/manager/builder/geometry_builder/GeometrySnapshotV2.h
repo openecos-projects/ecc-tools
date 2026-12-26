@@ -35,7 +35,7 @@ inline uint8_t v2_orient_from_idb(idb::IdbOrient orient)
 }
 
 // Build the flat and instanced tables together, using the same ShapeId allocator for export and static layout edits.
-SnapshotV2Data build_geometry_snapshot_v2(idb::IdbDesign& design, idb::IdbLayout& layout, GeometryStore& store);
+InstancedSnapshotData build_geometry_snapshot_v2(idb::IdbDesign& design, idb::IdbLayout& layout, GeometryStore& store);
 
 SnapshotWriteResult export_geometry_snapshot_v2(idb::IdbDesign& design, idb::IdbLayout& layout, const std::filesystem::path& output_dir,
                                                 std::optional<GeometryDrcDistribution> drc = std::nullopt,

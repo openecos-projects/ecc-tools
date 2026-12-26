@@ -54,7 +54,7 @@ struct EditShape
 };
 
 std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids = true, const GeometryStore* live_store = nullptr,
-                                        int geometry_schema_version = 1);
+                                        int geometry_schema_version = 2);
 void commit_edit_shapes(idb::IdbDesign& design, std::vector<EditShape>& shapes);
 
 }  // namespace ecc::geometry

@@ -44,12 +44,20 @@ IdMap load_ids(IdbDesign& design, const GeometryStore* live, int geometry_schema
 {
   IdMap ids;
   GeometryStore snapshot(GeometryStoreOptions{.bulk_export = true});
-  if (geometry_schema_version == 2) {
+  if (geometry_schema_version == kGeometrySchemaVersionV2) {
     // Include all flat exceptions, pin vias, instances and halos in the export allocator.
     // Only routing paths are editable here; instance IDs must never alias wire IDs.
     const auto data = build_geometry_snapshot_v2(design, *design.get_layout(), snapshot);
-    for (const auto& via : data.via_instances) {
-      ids.paths[{OwnerType::kVia, via.owner_id, via.path0, via.path1, via.path2}].push_back(via.shape_id);
+    for (size_t i = 0; i < data.wires.size(); ++i) {
+      const auto& wire = data.wires[i];
+      const auto type = wire.is_special ? OwnerType::kSpecialWireSegment : OwnerType::kNetWireSegment;
+      ids.paths[{type, wire.owner_id, wire.path0, wire.path1, wire.path2}].push_back(data.wire_base_shape_id + i);
+    }
+    for (size_t i = 0; i < data.via_instances.size(); ++i) {
+      const auto& via = data.via_instances[i];
+      const auto parent = static_cast<OwnerType>(via.owner_id >> 56U);
+      if (parent == OwnerType::kNetWireSegment || parent == OwnerType::kSpecialWireSegment)
+        ids.paths[{OwnerType::kVia, via.owner_id, via.path0, via.path1, via.path2}].push_back(data.via_base_shape_id + i);
     }
   } else if (!live) {
     GeometryBuilder{}.rebuild_from_design(design, *design.get_layout(), snapshot);
@@ -171,8 +179,8 @@ void load_wires(Net& net, WireList* list, OwnerId owner, std::vector<EditShape>&
           metal.ext_b = seg->get_point_ext(pts[i]);
           if constexpr (special) {
             metal.mask = seg->get_mask(i - 1);
-            if (auto* bounds = seg->get_bounding_box(); pts.size() == 2 && !seg->is_via() && !seg->is_rect() && bounds
-                                                       && bounds->get_width() > 0 && bounds->get_height() > 0)
+            if (auto* bounds = seg->get_bounding_box();
+                pts.size() == 2 && !seg->is_via() && !seg->is_rect() && bounds && bounds->get_width() > 0 && bounds->get_height() > 0)
               metal.original_bbox = box(*bounds);
             // Keep diagonal legs for writeback, but get_metal_rects() gives them no path2.
             if (!metal.is_special_diagonal())
@@ -345,7 +353,7 @@ int EditShape::default_extension() const
 std::vector<EditShape> load_edit_shapes(idb::IdbDesign& design, bool include_shape_ids, const GeometryStore* live_store,
                                         int geometry_schema_version)
 {
-  if (geometry_schema_version != 1 && geometry_schema_version != 2)
+  if (!supported_geometry_schema(geometry_schema_version))
     throw std::invalid_argument("invalid_geometry_schema_version");
   if (live_store && geometry_schema_version != 1)
     throw std::invalid_argument("live_store_requires_geometry_v1");

@@ -62,7 +62,7 @@ void register_idb(py::module& m)
         py::arg("source") = "", py::arg("placement_status") = "fixed", py::arg("create_if_missing") = true);
   m.def("layout_edit_inspect", layoutEditInspect);
   m.def("layout_edit_apply", layoutEditApply, py::arg("patch_json"), py::arg("dry_run") = false, py::arg("snap_to_grid") = true,
-        py::arg("geometry_schema_version") = 1);
+        py::arg("geometry_schema_version") = 2);
   m.def("sync_net_geometry", syncNetGeometry, py::arg("net_name"));
   m.def("sync_special_net_geometry", syncSpecialNetGeometry, py::arg("net_name"));
   m.def("initialize_geometry_session", initializeGeometrySession);
