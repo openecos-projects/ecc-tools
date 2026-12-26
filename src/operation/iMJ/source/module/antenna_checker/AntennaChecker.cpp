@@ -321,6 +321,11 @@ void AntennaChecker::initLayers(ACModel& ac_model, idb::IdbDesign* design)
   rule_map.clear();
   thickness_by_order.clear();
 
+  // Thickness of every routing layer, declared or not: the cumulative side-wall
+  // area of the layers above needs it even when this layer carries no antenna
+  // rules of its own.
+  std::vector<std::pair<int, double>> routing_thicknesses;
+
   max_layer_order = 0;
 
   for (idb::IdbLayer* layer : layers->get_layers()) {
@@ -357,6 +362,11 @@ void AntennaChecker::initLayers(ACModel& ac_model, idb::IdbDesign* design)
     has_any_rule |= routing->has_antenna_area_diff_reduce_pwl();
     has_any_rule |= routing->get_antenna_cum_routing_plus_cut();
 
+    const double layer_thickness_um = Utility::getRatio(static_cast<int64_t>(routing->get_thickness()), ac_model.get_micron_dbu());
+    if (layer_thickness_um > 0.0) {
+      routing_thicknesses.emplace_back(static_cast<int>(routing->get_order()), layer_thickness_um);
+    }
+
     if (!has_any_rule) {
       continue;
     }
@@ -365,7 +375,7 @@ void AntennaChecker::initLayers(ACModel& ac_model, idb::IdbDesign* design)
     rule.layer_name = routing->get_name();
     rule.layer_order = static_cast<int>(routing->get_order());
     rule.is_routing = true;
-    rule.thickness_um = Utility::getRatio(static_cast<int64_t>(routing->get_thickness()), ac_model.get_micron_dbu());
+    rule.thickness_um = layer_thickness_um;
 
     if (routing->has_antenna_area_ratio()) {
       rule.area_ratio = routing->get_antenna_area_ratio();
@@ -609,6 +619,12 @@ void AntennaChecker::initLayers(ACModel& ac_model, idb::IdbDesign* design)
   rule_map.resize(static_cast<size_t>(max_layer_order) + 1);
   thickness_by_order.assign(static_cast<size_t>(max_layer_order) + 1, 0.0);
   conductive_order.assign(static_cast<size_t>(max_layer_order) + 1, false);
+
+  for (const auto& [order, thickness] : routing_thicknesses) {
+    if (order >= 0 && static_cast<size_t>(order) < thickness_by_order.size() && thickness_by_order[order] <= 0.0) {
+      thickness_by_order[order] = thickness;
+    }
+  }
 
   for (const auto& rule : rules) {
     if (rule.layer_order >= 0 && static_cast<size_t>(rule.layer_order) < rule_map.size()) {
@@ -1340,27 +1356,6 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
       continue;
     }
 
-    if (routing_rule == nullptr && cut_rule == nullptr) {
-      for (int root : active_roots) {
-        ACUFNode& root_data = uf.d[root];
-        if (!Utility::equalDoubleByError(root_data.gate_area, 0.0, MJ_ERROR)) {
-          for (int u : comps_by_root[root]) {
-            if (nodes[u].is_conductor && nodes[u].declared_area > 0.0) {
-              if (nodes[u].is_cut) {
-                root_data.cum_cut_num += nodes[u].declared_area;
-              } else if (nodes[u].is_side) {
-                root_data.cum_side_num += nodes[u].declared_area;
-              } else if (nodes[u].is_routing) {
-                root_data.cum_area_num += nodes[u].declared_area;
-              }
-            }
-          }
-        }
-        comps_by_root[root].clear();
-      }
-      continue;
-    }
-
     for (int root : active_roots) {
       auto& comp_nodes = comps_by_root[root];
       ACUFNode& root_data = uf.d[root];
@@ -1421,16 +1416,6 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
         }
       }
 
-      if (!Utility::equalDoubleByError(root_data.gate_area, 0.0, MJ_ERROR)) {
-        if (routing_rule == nullptr) {
-          root_data.cum_area_num += declared_routing_area;
-          root_data.cum_side_num += declared_side_area;
-        }
-        if (cut_rule == nullptr) {
-          root_data.cum_cut_num += declared_cut_area;
-        }
-      }
-
       double cut_area_um = declared_cut_area;
       if (!cut_rects.empty()) {
         double physical_cut_area_um = 0.0;
@@ -1460,6 +1445,22 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
       if (!has_routing && !has_cut) {
         comps_by_root[root].clear();
         continue;
+      }
+
+      // A layer that declares no antenna rules of its own still exposes real
+      // metal/cut area: it has to enter the cumulative numerators of the layers
+      // above (LEF cumulative ratios sum every metal/cut layer below, whether or
+      // not the layer itself carries a rule). metal_area_um/side_area_um/
+      // cut_area_um already include the LEF-declared partial areas, so the
+      // declared-only carry-over of layers that do have rules is unchanged.
+      if (!Utility::equalDoubleByError(root_data.gate_area, 0.0, MJ_ERROR)) {
+        if (routing_rule == nullptr) {
+          root_data.cum_area_num += metal_area_um;
+          root_data.cum_side_num += side_area_um;
+        }
+        if (cut_rule == nullptr) {
+          root_data.cum_cut_num += cut_area_um;
+        }
       }
 
       const bool diff_active = root_data.diff_connected ||
@@ -1527,6 +1528,8 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
           const double cut_scale = factor(cut_rule->area_factor, cut_rule->area_factor_diffuse_only);
           const double reduce_factor = Utility::getPWLValue(cut_rule->area_diff_reduce_pwl, root_data.diff_area, 1.0);
           const double minus_diff = (cut_rule->area_minus_diff >= 0.0) ? cut_rule->area_minus_diff * root_data.diff_area : 0.0;
+          // Same LEF 5.8 Appendix C semantics as the routing counterpart below:
+          // minusDiff inside each PAR term, cumulative truncated at every step.
           const double par_cut_num = (cut_scale * cut_area_um) * reduce_factor - minus_diff;
           const double prev_cut_num = cut_rule->cum_routing_plus_cut ? root_data.cum_area_num : root_data.cum_cut_num;
           root_data.cum_cut_num = std::max(0.0, prev_cut_num + par_cut_num);
@@ -1567,6 +1570,13 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
           const double area_reduce = Utility::getPWLValue(routing_rule->area_diff_reduce_pwl, root_data.diff_area, 1.0);
           const double minus_diff = (routing_rule->area_minus_diff >= 0.0) ? routing_rule->area_minus_diff * root_data.diff_area : 0.0;
 
+          // LEF 5.8 semantics (Appendix C, "Process Antenna Model Example"):
+          // minusDiffFactor is subtracted inside each layer's PAR and the running
+          // cumulative is truncated to zero at every step of the chain, e.g.
+          //   CAR(V2,G1) = PAR(V2,G1) + CAR(M2,G1) = -16.0 + 0 = -16.0
+          //   CAR(M3,G1) = PAR(M3,G1) + CAR(V2,G1) = -11.67 + 0, truncate to 0
+          // so the subtraction stays in par_area_num and the clamp in the
+          // accumulator below.
           const double par_area_num = (area_scale * metal_area_um) * area_reduce - minus_diff;
           const double par_side_num = side_scale * side_area_um;
           const double prev_area_num = routing_rule->cum_routing_plus_cut ? root_data.cum_cut_num : root_data.cum_area_num;
@@ -1610,7 +1620,7 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
         }
       }
 
-      if (!checked_any_gate) {
+      if (!checked_any_gate && (routing_rule != nullptr || cut_rule != nullptr)) {
         comps_without_gate.fetch_add(1, std::memory_order_relaxed);
       }
 
