@@ -5365,12 +5365,32 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
 
 struct ExactEgrSession::Impl
 {
+  static inline uint64_t splitMix64(uint64_t x)
+  {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  }
+
+  static inline uint64_t usageEdgeZobrist(uint32_t idx, int16_t u)
+  {
+    if (u == 0) {
+      return 0ULL;
+    }
+    return splitMix64((static_cast<uint64_t>(idx) << 16) ^ static_cast<uint64_t>(static_cast<uint16_t>(u)) ^ 0xa5a5a5a55a5a5a5aULL);
+  }
+
   ExactEgrConfig cfg;
   ExactGrid3D grid;
   Flute::LutLease flute_lease;
   int32_t num_threads = 1;
   double init_ms = 0.0;
   uint64_t epoch = 0;
+  uint64_t usage_hash = 0;
+  int64_t total_overflow_units = 0;
+  uint64_t epoch_dirty_log_base_epoch = 1;
+  std::vector<std::pair<uint64_t, int32_t>> epoch_dirty_log;
 
   // Pending net specs consumed and cleared by buildInitial.
   std::vector<ExactEgrNetSpec> pending_nets;
@@ -5422,11 +5442,39 @@ struct ExactEgrSession::Impl
     return string_pool.substr(off, len);
   }
 
+  void recordDirtyNet(int32_t net_id, uint64_t ep)
+  {
+    if (net_id < 0 || net_id >= static_cast<int32_t>(metas.size())) {
+      return;
+    }
+    metas[net_id].dirty_epoch = ep;
+    epoch_dirty_log.emplace_back(ep, net_id);
+    if (epoch_dirty_log.size() > std::max<size_t>(4096, metas.size() * 4)) {
+      epoch_dirty_log.clear();
+      epoch_dirty_log.reserve(metas.size());
+      for (int32_t id = 0; id < static_cast<int32_t>(metas.size()); ++id) {
+        if (metas[id].dirty_epoch > epoch_dirty_log_base_epoch) {
+          epoch_dirty_log.emplace_back(metas[id].dirty_epoch, id);
+        }
+      }
+      std::sort(epoch_dirty_log.begin(), epoch_dirty_log.end());
+    }
+  }
+
   void applyUsageDelta(const ExactEgrGridSeg* segs, int32_t n_segs, const ExactEgrGridVia* vias, int32_t n_vias, int16_t wire_units, int16_t sign)
   {
     visitRouteUsage(grid, segs, n_segs, vias, n_vias, wire_units, cfg.via_demand_units, [&](uint32_t idx, int16_t units) {
-      const int32_t updated = static_cast<int32_t>(grid.usage[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
-      grid.usage[idx] = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
+      const int16_t prev = grid.usage[idx];
+      const int32_t updated = static_cast<int32_t>(prev) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
+      const int16_t next = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
+      if (next != prev) {
+        grid.usage[idx] = next;
+        usage_hash ^= usageEdgeZobrist(idx, prev) ^ usageEdgeZobrist(idx, next);
+        const int32_t usable = grid.usableUnits(idx);
+        const int32_t old_ov = prev > usable ? (static_cast<int32_t>(prev) - usable) : 0;
+        const int32_t new_ov = next > usable ? (static_cast<int32_t>(next) - usable) : 0;
+        total_overflow_units += static_cast<int64_t>(new_ov - old_ov);
+      }
     });
   }
 
@@ -5442,6 +5490,15 @@ struct ExactEgrSession::Impl
           return;
         }
         if (__atomic_compare_exchange_n(&grid.usage[idx], &prev, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+          const uint64_t h_delta = usageEdgeZobrist(idx, prev) ^ usageEdgeZobrist(idx, next);
+          __atomic_fetch_xor(&usage_hash, h_delta, __ATOMIC_RELAXED);
+          const int32_t usable = grid.usableUnits(idx);
+          const int32_t old_ov = prev > usable ? (static_cast<int32_t>(prev) - usable) : 0;
+          const int32_t new_ov = next > usable ? (static_cast<int32_t>(next) - usable) : 0;
+          const int64_t ov_delta = static_cast<int64_t>(new_ov - old_ov);
+          if (ov_delta != 0) {
+            __atomic_fetch_add(&total_overflow_units, ov_delta, __ATOMIC_RELAXED);
+          }
           cost_cache.markDirtyAtomic(horiz, ex, ey, tls_hb2, tls_vb2);
           return;
         }
@@ -5476,8 +5533,17 @@ struct ExactEgrSession::Impl
   void applyNetUsage(int32_t net_id, int16_t sign)
   {
     visitNetUsage(net_id, [&](uint32_t idx, int16_t units) {
-      const int32_t updated = static_cast<int32_t>(grid.usage[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
-      grid.usage[idx] = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
+      const int16_t prev = grid.usage[idx];
+      const int32_t updated = static_cast<int32_t>(prev) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
+      const int16_t next = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
+      if (next != prev) {
+        grid.usage[idx] = next;
+        usage_hash ^= usageEdgeZobrist(idx, prev) ^ usageEdgeZobrist(idx, next);
+        const int32_t usable = grid.usableUnits(idx);
+        const int32_t old_ov = prev > usable ? (static_cast<int32_t>(prev) - usable) : 0;
+        const int32_t new_ov = next > usable ? (static_cast<int32_t>(next) - usable) : 0;
+        total_overflow_units += static_cast<int64_t>(new_ov - old_ov);
+      }
     });
   }
 
@@ -5509,13 +5575,23 @@ struct ExactEgrSession::Impl
     const int32_t gy_lo = coordToGCell(grid.info.y_edges, box.yl);
     const int32_t gy_hi = coordToGCell(grid.info.y_edges, box.yh);
     const int32_t a = 0;
+    auto updateCellBlocked = [&](uint32_t idx) {
+      const int32_t old_usable = grid.usableUnits(idx);
+      const int32_t v = static_cast<int32_t>(grid.cell_blocked[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(blockage_units);
+      grid.cell_blocked[idx] = static_cast<uint16_t>(clampInt(v, 0, UINT16_MAX));
+      const int32_t new_usable = grid.usableUnits(idx);
+      if (new_usable != old_usable) {
+        const int32_t u = static_cast<int32_t>(grid.usage[idx]);
+        const int32_t old_ov = u > old_usable ? (u - old_usable) : 0;
+        const int32_t new_ov = u > new_usable ? (u - new_usable) : 0;
+        total_overflow_units += static_cast<int64_t>(new_ov - old_ov);
+      }
+    };
     if (grid.active_horizontal[a]) {
       for (int32_t gy = gy_lo; gy <= gy_hi; ++gy) {
         for (int32_t gx = gx_lo; gx <= gx_hi; ++gx) {
           if (grid.hasEdge(a, gx, gy)) {
-            const uint32_t idx = grid.edgeIdx(a, gx, gy);
-            const int32_t v = static_cast<int32_t>(grid.cell_blocked[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(blockage_units);
-            grid.cell_blocked[idx] = static_cast<uint16_t>(clampInt(v, 0, UINT16_MAX));
+            updateCellBlocked(grid.edgeIdx(a, gx, gy));
           }
         }
       }
@@ -5523,9 +5599,7 @@ struct ExactEgrSession::Impl
       for (int32_t gx = gx_lo; gx <= gx_hi; ++gx) {
         for (int32_t gy = gy_lo; gy <= gy_hi; ++gy) {
           if (grid.hasEdge(a, gx, gy)) {
-            const uint32_t idx = grid.edgeIdx(a, gx, gy);
-            const int32_t v = static_cast<int32_t>(grid.cell_blocked[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(blockage_units);
-            grid.cell_blocked[idx] = static_cast<uint16_t>(clampInt(v, 0, UINT16_MAX));
+            updateCellBlocked(grid.edgeIdx(a, gx, gy));
           }
         }
       }
@@ -5662,6 +5736,8 @@ struct ExactEgrSession::Impl
     grid.static_blocked.assign(total_edges, 0);
     grid.cell_blocked.assign(total_edges, 0);
     grid.usage.assign(total_edges, 0);
+    usage_hash = 0;
+    total_overflow_units = 0;
     grid.edge_flags.assign(total_edges, 0);
 
     std::vector<std::vector<const ExactEgrObstacleSpec*>> obs_by_layer(static_cast<size_t>(grid.num_active_layers));
@@ -6249,14 +6325,90 @@ struct ExactEgrSession::Impl
       // Single-GCell net: rebuild intra-GCell tree with updated coordinates.
       emitSingleGCellRoute(grid, in, route);
     } else {
-      // Cross-GCell net: update leaf pin coordinates in place without changing topology or grid usage.
+      // Cross-GCell net: check if any exact pin coordinate moved; if so, refit trunk/leaf
+      // vertices from the invariant GCell topology (zero grid usage change, exact median-snapped
+      // 3D geometry parity with fresh routing!).
+      bool any_coord_changed = false;
       for (int32_t i = 0; i < old_p_cnt; ++i) {
-        route.pins[i].x_dbu = in.pins[i].x_dbu;
-        route.pins[i].y_dbu = in.pins[i].y_dbu;
+        if (route.pins[i].x_dbu != in.pins[i].x_dbu || route.pins[i].y_dbu != in.pins[i].y_dbu) {
+          any_coord_changed = true;
+          break;
+        }
+      }
+      if (any_coord_changed) {
+        CleanTree2D tree;
+        std::unordered_map<uint64_t, int32_t> node_map;
+        node_map.reserve(route.grid_segs.size() * 2 + 8);
+        auto getNode = [&](int32_t gx, int32_t gy) -> int32_t {
+          const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(gx)) << 32) | static_cast<uint32_t>(gy);
+          auto [it, inserted] = node_map.emplace(key, static_cast<int32_t>(tree.nodes.size()));
+          if (inserted) {
+            tree.nodes.emplace_back(gx, gy);
+          }
+          return it->second;
+        };
+        std::vector<int32_t> edge_layers;
+        edge_layers.reserve(route.grid_segs.size());
+        tree.edges.reserve(route.grid_segs.size());
+        for (const auto& s : route.grid_segs) {
+          const int32_t u = getNode(static_cast<int32_t>(s.gx1), static_cast<int32_t>(s.gy1));
+          const int32_t v = getNode(static_cast<int32_t>(s.gx2), static_cast<int32_t>(s.gy2));
+          tree.edges.push_back({u, v, s.is_horizontal != 0});
+          edge_layers.push_back(static_cast<int32_t>(s.active_layer));
+        }
+        tree.pin_to_node.assign(static_cast<size_t>(old_p_cnt), -1);
+        bool all_pins_mapped = true;
+        for (int32_t i = 0; i < old_p_cnt; ++i) {
+          const int32_t gx = coordToGCell(grid.info.x_edges, in.pins[i].x_dbu);
+          const int32_t gy = coordToGCell(grid.info.y_edges, in.pins[i].y_dbu);
+          const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(gx)) << 32) | static_cast<uint32_t>(gy);
+          auto it = node_map.find(key);
+          if (it == node_map.end()) {
+            all_pins_mapped = false;
+            break;
+          }
+          tree.pin_to_node[static_cast<size_t>(i)] = it->second;
+        }
+        if (!all_pins_mapped) {
+          return false;
+        }
+        ExactEgrNetRoute refitted;
+        refitted.net_id = route.net_id;
+        refitted.name = route.name;
+        refitted.is_clock = route.is_clock;
+        refitted.is_giant = route.is_giant;
+        refitted.track_demand_units = route.track_demand_units;
+        RoutingScratch scratch;
+        emitFitted3DRoute(grid, tree, edge_layers, in, scratch, refitted);
+        // Guardrail: only accept fast-path refit if emitted GCell segments & pass-through vias
+        // match the existing usage footprint exactly (zero usage drift).
+        auto sameGridSegs = [](const std::vector<ExactEgrGridSeg>& a, const std::vector<ExactEgrGridSeg>& b) {
+          if (a.size() != b.size()) return false;
+          for (size_t k = 0; k < a.size(); ++k) {
+            if (a[k].gx1 != b[k].gx1 || a[k].gy1 != b[k].gy1 || a[k].gx2 != b[k].gx2 || a[k].gy2 != b[k].gy2 || a[k].active_layer != b[k].active_layer
+                || a[k].is_horizontal != b[k].is_horizontal) {
+              return false;
+            }
+          }
+          return true;
+        };
+        auto sameGridVias = [](const std::vector<ExactEgrGridVia>& a, const std::vector<ExactEgrGridVia>& b) {
+          if (a.size() != b.size()) return false;
+          for (size_t k = 0; k < a.size(); ++k) {
+            if (a[k].gx != b[k].gx || a[k].gy != b[k].gy || a[k].active_layer != b[k].active_layer) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (!sameGridSegs(route.grid_segs, refitted.grid_segs) || !sameGridVias(route.grid_vias, refitted.grid_vias)) {
+          return false;
+        }
+        route = std::move(refitted);
       }
     }
     route.dirty_epoch = new_epoch;
-    meta.dirty_epoch = new_epoch;
+    recordDirtyNet(net_id, new_epoch);
     meta.criticality = in.criticality;
     return true;
   }
@@ -6265,6 +6417,10 @@ struct ExactEgrSession::Impl
   {
     const double t_build0 = omp_get_wtime();
     std::fill(grid.usage.begin(), grid.usage.end(), 0);
+    usage_hash = 0;
+    total_overflow_units = 0;
+    epoch_dirty_log.clear();
+    epoch_dirty_log_base_epoch = 1;
     arena_vertices.clear();
     arena_edges.clear();
     arena_pins.clear();
@@ -6992,7 +7148,7 @@ struct ExactEgrSession::Impl
       metas[nid].setBit(1u << 4, false);
       metas[nid].setBit(1u << 5, true);
       metas[nid].status = ExactEgrNetStatus::kExcluded;
-      metas[nid].dirty_epoch = epoch;
+      recordDirtyNet(nid, epoch);
       ++stats.removed_nets;
     }
 
@@ -7096,7 +7252,7 @@ struct ExactEgrSession::Impl
       meta.min_active_layer = in.min_active_layer;
       meta.max_active_layer = in.max_active_layer;
       meta.criticality = in.criticality;
-      meta.dirty_epoch = epoch;
+      recordDirtyNet(nid, epoch);
       r.dirty_epoch = epoch;
       if (r.status == ExactEgrNetStatus::kRouted) {
         applyUsageDelta(r.grid_segs.data(), static_cast<int32_t>(r.grid_segs.size()), r.grid_vias.data(), static_cast<int32_t>(r.grid_vias.size()),
@@ -7281,7 +7437,8 @@ struct ExactEgrSession::Impl
     return out;
   }
 
-  ExactEgrRepairStats repairLocalOverflowImpl(const ExactEgrBBox& roi, int32_t max_nets)
+  ExactEgrRepairStats repairLocalOverflowImpl(const ExactEgrBBox& roi, int32_t max_nets,
+                                              std::vector<ExactEgrNetRoute>* pre_repair_routes_out = nullptr)
   {
     const double t0 = omp_get_wtime();
     ExactEgrRepairStats stats;
@@ -7414,12 +7571,15 @@ struct ExactEgrSession::Impl
       for (const auto& rp : view.pins) {
         in.pins.push_back({rp.name, rp.x_dbu, rp.y_dbu, rp.physical_layer, rp.is_driver, false, false, {}});
       }
+      if (pre_repair_routes_out != nullptr) {
+        pre_repair_routes_out->push_back(exportNetRouteImpl(nid));
+      }
       applyNetUsage(nid, -1);
       ExactEgrNetRoute nr = routeNetWithFixedModel(grid, cfg, in, getFixedModel(nid), nullptr, /*allow_outbox=*/true, /*allow_macro_astar=*/true, scratch);
       nr.dirty_epoch = epoch;
       meta.status = nr.status;
       meta.setBit(1u << 4, true);
-      meta.dirty_epoch = epoch;
+      recordDirtyNet(nid, epoch);
       if (nr.status == ExactEgrNetStatus::kRouted) {
         applyUsageDelta(nr.grid_segs.data(), static_cast<int32_t>(nr.grid_segs.size()), nr.grid_vias.data(), static_cast<int32_t>(nr.grid_vias.size()),
                         static_cast<int16_t>(nr.track_demand_units), +1);
@@ -7456,6 +7616,132 @@ struct ExactEgrSession::Impl
     }
     return max_diff == 0 && neg == 0;
   }
+
+  ExactEgrNetRoute exportNetRouteImpl(int32_t net_id) const
+  {
+    ExactEgrNetRoute out;
+    out.net_id = net_id;
+    if (net_id < 0 || net_id >= static_cast<int32_t>(metas.size())) {
+      out.status = ExactEgrNetStatus::kExcluded;
+      return out;
+    }
+    const auto& meta = metas[net_id];
+    out.name = readString(meta.name_off, meta.name_len);
+    out.status = meta.isDeleted() ? ExactEgrNetStatus::kExcluded : meta.status;
+    out.is_clock = meta.isClock();
+    out.is_giant = meta.isGiant();
+    out.track_demand_units = meta.track_demand_units;
+    out.dirty_epoch = meta.dirty_epoch;
+    if (meta.isDeleted()) {
+      return out;
+    }
+    if (meta.inDynamic()) {
+      auto it = dynamic_routes.find(net_id);
+      if (it != dynamic_routes.end()) {
+        out = it->second;
+      }
+      return out;
+    }
+    out.vertices.assign(arena_vertices.begin() + meta.v_off, arena_vertices.begin() + meta.v_off + meta.v_cnt);
+    out.edges.assign(arena_edges.begin() + meta.e_off, arena_edges.begin() + meta.e_off + meta.e_cnt);
+    out.pins.reserve(meta.p_cnt);
+    for (uint32_t i = 0; i < meta.p_cnt; ++i) {
+      const auto& ap = arena_pins[meta.p_off + i];
+      out.pins.push_back(
+          {readString(ap.name_off, ap.name_len), ap.x_dbu, ap.y_dbu, ap.gx, ap.gy, ap.physical_layer, ap.access_layer, ap.vertex_idx, ap.is_driver != 0});
+    }
+    out.grid_segs.assign(arena_segs.begin() + meta.s_off, arena_segs.begin() + meta.s_off + meta.s_cnt);
+    out.grid_vias.assign(arena_vias.begin() + meta.via_off, arena_vias.begin() + meta.via_off + meta.via_cnt);
+    return out;
+  }
+
+  bool restoreNetRoutesImpl(const std::vector<ExactEgrNetRoute>& saved_routes, const std::vector<int32_t>& remove_net_ids)
+  {
+    if (!built) {
+      return false;
+    }
+    ++epoch;
+    for (int32_t nid : remove_net_ids) {
+      if (nid < 0 || nid >= static_cast<int32_t>(metas.size()) || metas[nid].isDeleted()) {
+        continue;
+      }
+      applyNetUsage(nid, -1);
+      dynamic_routes.erase(nid);
+      metas[nid].setBit(1u << 4, false);
+      metas[nid].setBit(1u << 5, true);
+      metas[nid].status = ExactEgrNetStatus::kExcluded;
+      recordDirtyNet(nid, epoch);
+    }
+    for (const auto& saved : saved_routes) {
+      const int32_t nid = saved.net_id;
+      if (nid < 0 || nid >= static_cast<int32_t>(metas.size())) {
+        continue;
+      }
+      auto& meta = metas[nid];
+      if (!meta.isDeleted()) {
+        applyNetUsage(nid, -1);
+      }
+      if (saved.status == ExactEgrNetStatus::kExcluded) {
+        dynamic_routes.erase(nid);
+        meta.setBit(1u << 4, false);
+        meta.setBit(1u << 5, true);
+        meta.status = ExactEgrNetStatus::kExcluded;
+        recordDirtyNet(nid, epoch);
+        continue;
+      }
+      meta.setBit(1u << 0, saved.is_clock);
+      meta.setBit(1u << 2, saved.is_giant);
+      meta.setBit(1u << 4, true);
+      meta.setBit(1u << 5, false);
+      meta.status = saved.status;
+      meta.track_demand_units = saved.track_demand_units;
+      recordDirtyNet(nid, epoch);
+      dynamic_routes[nid] = saved;
+      applyNetUsage(nid, +1);
+    }
+    return true;
+  }
+
+  double totalOverflowTracksImpl() const
+  {
+    return static_cast<double>(total_overflow_units) / static_cast<double>(kExactEgrTrackUnit);
+  }
+
+  float cellOverflowAtImpl(int32_t x_dbu, int32_t y_dbu) const
+  {
+    if (grid.num_active_layers <= 0 || grid.info.nx <= 0 || grid.info.ny <= 0) {
+      return 0.0f;
+    }
+    const int32_t gx = coordToGCell(grid.info.x_edges, x_dbu);
+    const int32_t gy = coordToGCell(grid.info.y_edges, y_dbu);
+    double ovfl_units = 0.0;
+    auto addEdge = [&](int32_t a, int32_t ex, int32_t ey) {
+      if (!grid.hasEdge(a, ex, ey)) {
+        return;
+      }
+      const uint32_t idx = grid.edgeIdx(a, ex, ey);
+      const int32_t usable = static_cast<int32_t>(grid.usableUnits(idx));
+      const int32_t usage = static_cast<int32_t>(grid.usage[idx]);
+      if (usage > usable) {
+        ovfl_units += static_cast<double>(usage - usable);
+      }
+    };
+    for (int32_t a = 0; a < grid.num_active_layers; ++a) {
+      if (grid.active_horizontal[a]) {
+        if (gx > 0) addEdge(a, gx - 1, gy);
+        addEdge(a, gx, gy);
+      } else {
+        if (gy > 0) addEdge(a, gx, gy - 1);
+        addEdge(a, gx, gy);
+      }
+    }
+    return static_cast<float>(ovfl_units / static_cast<double>(kExactEgrTrackUnit));
+  }
+
+  uint64_t usageChecksumImpl() const
+  {
+    return usage_hash ^ splitMix64(static_cast<uint64_t>(grid.usage.size()) ^ 0x1469598103934665ULL);
+  }
 };
 
 ExactEgrSession::ExactEgrSession() : _impl(std::make_unique<Impl>())
@@ -7464,6 +7750,11 @@ ExactEgrSession::ExactEgrSession() : _impl(std::make_unique<Impl>())
 ExactEgrSession::~ExactEgrSession() = default;
 ExactEgrSession::ExactEgrSession(ExactEgrSession&&) noexcept = default;
 ExactEgrSession& ExactEgrSession::operator=(ExactEgrSession&&) noexcept = default;
+
+ExactEgrDesignSpec ExactEgrSession::extractSpecFromIdb(const ExactEgrConfig& cfg)
+{
+  return readDesignSpecFromIdb(cfg);
+}
 
 std::unique_ptr<ExactEgrSession> ExactEgrSession::fromIdb(const ExactEgrConfig& cfg)
 {
@@ -7504,11 +7795,26 @@ ExactEgrNetRouteView ExactEgrSession::getNetRoute(int32_t net_id) const
 std::vector<int32_t> ExactEgrSession::dirtyNetIds(uint64_t since_epoch) const
 {
   std::vector<int32_t> out;
-  for (int32_t id = 0; id < static_cast<int32_t>(_impl->metas.size()); ++id) {
-    if (_impl->metas[id].dirty_epoch > since_epoch) {
+  if (since_epoch < _impl->epoch_dirty_log_base_epoch) {
+    for (int32_t id = 0; id < static_cast<int32_t>(_impl->metas.size()); ++id) {
+      if (_impl->metas[id].dirty_epoch > since_epoch) {
+        out.push_back(id);
+      }
+    }
+    return out;
+  }
+  const auto& log = _impl->epoch_dirty_log;
+  for (auto it = log.rbegin(); it != log.rend(); ++it) {
+    if (it->first <= since_epoch) {
+      break;
+    }
+    const int32_t id = it->second;
+    if (id >= 0 && id < static_cast<int32_t>(_impl->metas.size()) && _impl->metas[id].dirty_epoch > since_epoch) {
       out.push_back(id);
     }
   }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
 }
 
@@ -7532,9 +7838,10 @@ ExactEgrCongestionView ExactEgrSession::queryCongestion(const ExactEgrBBox* roi)
   return _impl->queryCongestionImpl(roi);
 }
 
-ExactEgrRepairStats ExactEgrSession::repairLocalOverflow(const ExactEgrBBox& roi, int32_t max_nets)
+ExactEgrRepairStats ExactEgrSession::repairLocalOverflow(const ExactEgrBBox& roi, int32_t max_nets,
+                                                         std::vector<ExactEgrNetRoute>* pre_repair_routes_out)
 {
-  return _impl->repairLocalOverflowImpl(roi, max_nets);
+  return _impl->repairLocalOverflowImpl(roi, max_nets, pre_repair_routes_out);
 }
 
 bool ExactEgrSession::verifyUsageZeroDrift(int64_t* max_abs_diff, int32_t* negative_edges) const
@@ -7545,6 +7852,32 @@ bool ExactEgrSession::verifyUsageZeroDrift(int64_t* max_abs_diff, int32_t* negat
 std::vector<int16_t> ExactEgrSession::usageSnapshot() const
 {
   return _impl->grid.usage;
+}
+
+ExactEgrNetRoute ExactEgrSession::exportNetRoute(int32_t net_id) const
+{
+  return _impl->exportNetRouteImpl(net_id);
+}
+
+bool ExactEgrSession::restoreNetRoutes(const std::vector<ExactEgrNetRoute>& saved_routes,
+                                       const std::vector<int32_t>& remove_net_ids)
+{
+  return _impl->restoreNetRoutesImpl(saved_routes, remove_net_ids);
+}
+
+double ExactEgrSession::totalOverflowTracks() const
+{
+  return _impl->totalOverflowTracksImpl();
+}
+
+float ExactEgrSession::cellOverflowAt(int32_t x_dbu, int32_t y_dbu) const
+{
+  return _impl->cellOverflowAtImpl(x_dbu, y_dbu);
+}
+
+uint64_t ExactEgrSession::usageChecksum() const
+{
+  return _impl->usageChecksumImpl();
 }
 
 }  // namespace irt

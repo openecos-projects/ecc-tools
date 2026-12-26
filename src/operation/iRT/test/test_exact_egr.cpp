@@ -409,12 +409,110 @@ void testDeterminismAndFullFlowStress()
   std::printf("[PASS] testDeterminismAndFullFlowStress (50k routed in %.1f ms)\n", ms);
 }
 
+void testIncrementalChecksumOverflowJournalAndSameGCellRefit()
+{
+  // Incremental checksum, overflow, rollback journal, and same-GCell refit test:
+  // 1. O(1) usageChecksum() and totalOverflowTracks() stay exact vs queryCongestion()
+  //    across buildInitial, cell blockage deltas, incremental upserts, repairLocalOverflow,
+  //    and restoreNetRoutes.
+  // 2. dirtyNetIds(prev_epoch) matches exact mutated nets via epoch_dirty_log.
+  // 3. Same-GCell fast path refits cross-GCell trunk/leaf vertices to moved pin coordinates
+  //    with zero usage drift.
+  // 4. repairLocalOverflow(..., &pre_repair_routes) captures collateral routes so restoreNetRoutes
+  //    reverts usageSnapshot() & usageChecksum() bit-for-bit.
+  auto spec = makeBaseSpec(48000, 48000);
+  // Create dense horizontal crossings in the center band to force nonzero overflow.
+  for (int32_t i = 0; i < 64; ++i) {
+    ExactEgrNetSpec ns;
+    ns.net_id = i;
+    ns.name = "ov_" + std::to_string(i);
+    const int32_t y = 16000 + (i % 4) * 300;
+    ns.pins.push_back({"d", 4000 + (i % 3) * 100, y, 0, true});
+    ns.pins.push_back({"s", 42000 - (i % 3) * 100, y, 0, false});
+    spec.nets.push_back(std::move(ns));
+  }
+  ExactEgrConfig cfg;
+  cfg.num_threads = 4;
+  cfg.reroute_rounds = 1;
+  auto s = ExactEgrSession::fromSpec(spec, cfg);
+  s->buildInitial();
+
+  auto checkOverflowExact = [&](const char* tag) {
+    const double fast_ov = s->totalOverflowTracks();
+    const auto cong = s->queryCongestion(nullptr);
+    check(std::abs(fast_ov - cong.total_overflow_tracks) <= 1e-9,
+          (std::string("O(1) totalOverflowTracks mismatch at ") + tag).c_str());
+  };
+  checkOverflowExact("initial");
+
+  // Same-GCell refit check: move both pins vertically within the same GCell and
+  // verify vertices actually update to the new snapped Y coordinate with zero usage change.
+  const auto& gi = s->gridInfo();
+  const auto v0 = s->getNetRoute(0);
+  check(v0.status == ExactEgrNetStatus::kRouted && v0.pins.size() == 2 && v0.num_vertices > 0,
+        "net 0 must be routed");
+  const int32_t gy0 = v0.pins[0].gy;
+  const int32_t new_y = std::clamp(v0.pins[0].y_dbu + 400, gi.y_edges[gy0] + 4, gi.y_edges[gy0 + 1] - 4);
+  if (new_y != v0.pins[0].y_dbu) {
+    const uint64_t ep_before = s->currentEpoch();
+    const uint64_t chk_before = s->usageChecksum();
+    const auto u_before = s->usageSnapshot();
+    ExactEgrNetUpdate upd;
+    upd.net_id = 0;
+    upd.name = v0.name;
+    upd.pins.push_back({v0.pins[0].name, v0.pins[0].x_dbu, new_y, v0.pins[0].physical_layer, true});
+    upd.pins.push_back({v0.pins[1].name, v0.pins[1].x_dbu, new_y, v0.pins[1].physical_layer, false});
+    const auto st = s->applyChanges({}, {upd});
+    check(st.same_gcell_fastpath_hits == 1, "same-GCell pin shift must hit fast path");
+    check(s->usageSnapshot() == u_before && s->usageChecksum() == chk_before,
+          "same-GCell refit must preserve exact usage & checksum");
+    const auto v1 = s->getNetRoute(0);
+    bool saw_new_y = false;
+    for (int32_t k = 0; k < v1.num_vertices; ++k) {
+      if (v1.vertices[k].y_dbu == new_y) saw_new_y = true;
+    }
+    check(saw_new_y, "same-GCell refit must update fitted trunk vertex Y to moved pin Y");
+    const auto dirty = s->dirtyNetIds(ep_before);
+    check(dirty.size() == 1 && dirty[0] == 0, "epoch_dirty_log dirtyNetIds must return {0}");
+  }
+
+  // Cell-blockage delta must keep O(1) totalOverflowTracks exact.
+  const std::vector<ExactEgrCellDelta> cdeltas = {
+      {1, false, {}, 0, true, {8000, 14000, 36000, 22000}, 4}};
+  s->applyChanges({}, {}, &cdeltas);
+  checkOverflowExact("after_cell_blockage");
+
+  // RepairLocalOverflow pre-repair journal + exact rollback.
+  const uint64_t chk_pre_rep = s->usageChecksum();
+  const auto u_pre_rep = s->usageSnapshot();
+  const double ov_pre_rep = s->totalOverflowTracks();
+  const uint64_t ep_pre_rep = s->currentEpoch();
+  std::vector<ExactEgrNetRoute> pre_routes;
+  const auto rep_st = s->repairLocalOverflow({0, 0, 48000, 48000}, 16, &pre_routes);
+  checkOverflowExact("after_repair");
+  check(static_cast<int32_t>(pre_routes.size()) == rep_st.rerouted_nets,
+        "pre_repair_routes_out must record every repaired net");
+  if (rep_st.rerouted_nets > 0) {
+    const auto rep_dirty = s->dirtyNetIds(ep_pre_rep);
+    check(static_cast<int32_t>(rep_dirty.size()) == rep_st.rerouted_nets,
+          "epoch_dirty_log must record every repaired net");
+    check(s->restoreNetRoutes(pre_routes, {}), "restoreNetRoutes on pre_repair_routes must succeed");
+    check(s->usageSnapshot() == u_pre_rep && s->usageChecksum() == chk_pre_rep,
+          "restoring pre_repair_routes must revert usage & checksum bit-for-bit");
+    check(std::abs(s->totalOverflowTracks() - ov_pre_rep) <= 1e-9,
+          "restoring pre_repair_routes must revert O(1) overflow bit-for-bit");
+  }
+  check(s->verifyUsageZeroDrift(), "final session must have zero usage drift");
+  std::printf("[PASS] testIncrementalChecksumOverflowJournalAndSameGCellRefit\n");
+}
+
 }  // namespace
 
 int main()
 {
   testIncrementalZeroDriftAndConcurrentTrial();
   testDeterminismAndFullFlowStress();
+  testIncrementalChecksumOverflowJournalAndSameGCellRefit();
   std::printf("ALL ExactEgr C++ UNIT TESTS PASSED!\n");
   return 0;
 }
