@@ -173,12 +173,22 @@ struct IrtIncNativeAdapter::Impl {
 
   static irt::PlanarCoord toGCellCoord(PointDbu loc, const irt::GRGridGraph& grid) {
     auto& gcell_axis = RTDM.getDatabase().get_gcell_axis();
-    const int32_t gx = std::clamp(
-        RTUTIL.getGCellGridLB(loc.x, gcell_axis.get_x_grid_list()), 0,
-        std::max(0, grid.getXSize() - 1));
-    const int32_t gy = std::clamp(
-        RTUTIL.getGCellGridLB(loc.y, gcell_axis.get_y_grid_list()), 0,
-        std::max(0, grid.getYSize() - 1));
+    const auto& x_grids = gcell_axis.get_x_grid_list();
+    const auto& y_grids = gcell_axis.get_y_grid_list();
+    const int32_t max_gx = std::max(0, grid.getXSize() - 1);
+    const int32_t max_gy = std::max(0, grid.getYSize() - 1);
+    int32_t gx = 0;
+    if (!x_grids.empty()) {
+      const int32_t clamped_x =
+          std::clamp(loc.x, x_grids.front().get_start_line(), x_grids.back().get_end_line());
+      gx = std::clamp(RTUTIL.getGCellGridLB(clamped_x, x_grids), 0, max_gx);
+    }
+    int32_t gy = 0;
+    if (!y_grids.empty()) {
+      const int32_t clamped_y =
+          std::clamp(loc.y, y_grids.front().get_start_line(), y_grids.back().get_end_line());
+      gy = std::clamp(RTUTIL.getGCellGridLB(clamped_y, y_grids), 0, max_gy);
+    }
     return irt::PlanarCoord(gx, gy);
   }
 

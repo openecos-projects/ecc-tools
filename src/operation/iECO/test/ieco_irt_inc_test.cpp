@@ -537,6 +537,24 @@ int main() {
       check(rv.activeSnapshotCount() == 0, "releaseSnapshot must free native snapshot entry");
       check(!rv.restoreRoutes(native_snap), "released snapshot must not restore again");
 
+      // Out-of-die coordinates (e.g. unplaced IO pin sentinel {-1, -1} or queries
+      // beyond the GCell axis bounds) must clamp safely in toGCellCoord without
+      // throwing in RTUTIL.getGCellGridLB().
+      {
+        const auto die = dv.dieBox();
+        const float ovf_neg1 = rv.congestionOverflowAt({-1, -1});
+        const float ovf_below = rv.congestionOverflowAt({die.xl - 10000, die.yl - 10000});
+        const float ovf_above = rv.congestionOverflowAt({die.xh + 10000, die.yh + 10000});
+        const float ovf_corner_ll = rv.congestionOverflowAt({die.xl, die.yl});
+        const float ovf_corner_ur = rv.congestionOverflowAt({die.xh, die.yh});
+        check(std::isfinite(ovf_neg1) && ovf_neg1 == ovf_corner_ll,
+              "native congestionOverflowAt({-1,-1}) must clamp to lower-left GCell");
+        check(std::isfinite(ovf_below) && ovf_below == ovf_corner_ll,
+              "native congestionOverflowAt below die must clamp to lower-left GCell");
+        check(std::isfinite(ovf_above) && ovf_above == ovf_corner_ur,
+              "native congestionOverflowAt above die must clamp to upper-right GCell");
+      }
+
       // Bounded snapshot eviction guard: 100 un-released snapshots must remain capped (<= 64)
       {
         ieco::RouteSnapshot last_snap;
