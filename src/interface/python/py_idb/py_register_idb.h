@@ -54,12 +54,15 @@ void register_idb(py::module& m)
   m.def("supports_gzip_spef", [] { return true; });
   m.def("supports_gzip_instance_power", [] { return true; });
   m.def("export_geometry_drc_display", exportGeometryDrcDisplay, py::arg("output_path"));
+  m.def("thumbnail_save", saveThumbnail, py::arg("output_path"), py::arg("width") = 1024, py::arg("height") = 1024);
   m.def("geometry_snapshot_save", saveGeometrySnapshot, py::arg("output_dir"), py::arg("include_drc") = false,
-        py::arg("thumbnail_path") = py::none(), py::arg("clock_tree_stage") = py::none(), py::arg("clock_tree_graph") = py::none());
+        py::arg("thumbnail_path") = py::none(), py::arg("clock_tree_stage") = py::none(), py::arg("clock_tree_graph") = py::none(),
+        py::arg("schema_version") = 2);
   m.def("place_instance", placeInstance, py::arg("inst_name"), py::arg("llx"), py::arg("lly"), py::arg("orient"), py::arg("cellmaster"),
         py::arg("source") = "", py::arg("placement_status") = "fixed", py::arg("create_if_missing") = true);
   m.def("layout_edit_inspect", layoutEditInspect);
-  m.def("layout_edit_apply", layoutEditApply, py::arg("patch_json"), py::arg("dry_run") = false, py::arg("snap_to_grid") = true);
+  m.def("layout_edit_apply", layoutEditApply, py::arg("patch_json"), py::arg("dry_run") = false, py::arg("snap_to_grid") = true,
+        py::arg("geometry_schema_version") = 2);
   m.def("sync_net_geometry", syncNetGeometry, py::arg("net_name"));
   m.def("sync_special_net_geometry", syncSpecialNetGeometry, py::arg("net_name"));
   m.def("initialize_geometry_session", initializeGeometrySession);

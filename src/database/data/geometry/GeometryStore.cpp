@@ -60,7 +60,19 @@ size_t OwnerShapeKeyHash::operator()(const OwnerShapeKey& key) const
   return seed;
 }
 
-GeometryStore::GeometryStore(GeometryStoreOptions options) : _spatial_index(options.spatial_index), _lod_pyramid(options.lod_pyramid) {}
+GeometryStore::GeometryStore(GeometryStoreOptions options)
+    : _shapes(options.bulk_export ? ShapeTable(false) : ShapeTable(true)), _spatial_index(options.spatial_index),
+      _lod_pyramid(options.lod_pyramid), _bulk_export(options.bulk_export)
+{
+}
+
+void GeometryStore::reserve_for_bulk(size_t approx_shapes)
+{
+  if (!_bulk_export) return;
+  _shapes.reserve(approx_shapes, approx_shapes * sizeof(RectPayload));
+  _owners.reserve(approx_shapes);
+  _delta_events.clear();
+}
 
 void GeometryStore::clear()
 {
@@ -69,9 +81,9 @@ void GeometryStore::clear()
   _owners.clear();
   _name_records.clear();
   _name_payloads.clear();
+  _bulk_name_keys.clear();
   _delta_events.clear();
   _next_delta_sequence = 1;
-  _layer_index.clear();
   _spatial_index.clear();
   _lod_pyramid.clear();
   _owner_index.clear();
@@ -171,7 +183,6 @@ void GeometryStore::append_rebuild_delta(const AllocatedShapeIdentity& identity,
 
 void GeometryStore::index_shape(const ShapeRecord& record, OwnerRef owner)
 {
-  _layer_index[record.layer_id].push_back(record.id);
   _spatial_index.insert(record);
   _owner_index[make_owner_key(owner.type, owner.owner_id)].push_back(record.id);
 }
@@ -213,9 +224,11 @@ ShapeId GeometryStore::add_rect(LayerId layer_id, Rect32 rect, OwnerRef owner, u
 
   const RectPayload payload{rect};
   _shapes.insert(record, payload);
-  index_shape(record, owner);
-  _lod_pyramid.mark_dirty_record_insert(record);
-  append_rebuild_delta(identity, record);
+  if (!_bulk_export) {
+    index_shape(record, owner);
+    _lod_pyramid.mark_dirty_record_insert(record);
+    append_rebuild_delta(identity, record);
+  }
   return record.id;
 }
 
@@ -240,9 +253,11 @@ ShapeId GeometryStore::add_point(LayerId layer_id, PointPayload point, OwnerRef 
   record.bbox = bbox;
 
   _shapes.insert(record, point);
-  index_shape(record, owner);
-  _lod_pyramid.mark_dirty_record_insert(record);
-  append_rebuild_delta(identity, record);
+  if (!_bulk_export) {
+    index_shape(record, owner);
+    _lod_pyramid.mark_dirty_record_insert(record);
+    append_rebuild_delta(identity, record);
+  }
   return record.id;
 }
 
@@ -272,9 +287,11 @@ ShapeId GeometryStore::add_line(LayerId layer_id, LinePayload line, OwnerRef own
   record.bbox = bbox;
 
   _shapes.insert(record, line);
-  index_shape(record, owner);
-  _lod_pyramid.mark_dirty_record_insert(record);
-  append_rebuild_delta(identity, record);
+  if (!_bulk_export) {
+    index_shape(record, owner);
+    _lod_pyramid.mark_dirty_record_insert(record);
+    append_rebuild_delta(identity, record);
+  }
   return record.id;
 }
 
@@ -308,12 +325,27 @@ void GeometryStore::add_owner_name(OwnerType type, OwnerId owner_id, std::string
   }
 
   const OwnerIndexKey owner_key = make_owner_key(type, owner_id);
-  auto it = _name_index.try_emplace(std::string{name}).first;
-  auto& keys = it->second;
-  if (std::find(keys.begin(), keys.end(), owner_key) == keys.end()) {
-    append_name(type, owner_id, it->first);
-    keys.push_back(owner_key);
+  if (_bulk_export) {
+    const std::string key{name};
+    auto [name_iter, inserted] = _interned_name_payloads.try_emplace(key, _name_payloads.size(), static_cast<uint32_t>(key.size()));
+    if (inserted) {
+      const auto* bytes = reinterpret_cast<const std::byte*>(key.data());
+      _name_payloads.insert(_name_payloads.end(), bytes, bytes + key.size());
+    }
+    if (_bulk_name_keys.insert(BulkNameKey{type, owner_id, name_iter->second.first}).second) {
+      if (_name_records.size() >= std::numeric_limits<NameId>::max()) throw std::length_error("Too many geometry name records");
+      GeometryNameRecord record;
+      record.owner_type = type;
+      record.owner_id = owner_id;
+      record.name_offset = name_iter->second.first;
+      record.name_size = name_iter->second.second;
+      _name_records.push_back(record);
+    }
+    return;
   }
+  const std::string key{name};
+  auto it = _name_index.try_emplace(key).first;
+  if (it->second.insert(owner_key).second) append_name(type, owner_id, it->first);
 }
 
 NameId GeometryStore::add_local_name(std::string_view name)
@@ -567,6 +599,7 @@ bool GeometryStore::replace_names(std::vector<GeometryNameRecord> name_records, 
 void GeometryStore::rebuild_name_index()
 {
   _name_index.clear();
+  _bulk_name_keys.clear();
   _local_name_ids.clear();
   _interned_name_payloads.clear();
 
@@ -580,9 +613,13 @@ void GeometryStore::rebuild_name_index()
     const char* data = reinterpret_cast<const char*>(_name_payloads.data() + record.name_offset);
     const std::string name(data, record.name_size);
     // Preserve duplicate legacy records and resolve new references to the first occurrence.
-    _interned_name_payloads.try_emplace(name, record.name_offset, record.name_size);
+    const auto interned = _interned_name_payloads.try_emplace(name, record.name_offset, record.name_size).first;
     if (record.owner_type != OwnerType::kNone) {
-      _name_index[name].push_back(make_owner_key(record.owner_type, record.owner_id));
+      if (_bulk_export) {
+        _bulk_name_keys.insert(BulkNameKey{record.owner_type, record.owner_id, interned->second.first});
+      } else {
+        _name_index[name].insert(make_owner_key(record.owner_type, record.owner_id));
+      }
     } else if (record.owner_id == 0) {
       _local_name_ids.try_emplace(name, static_cast<NameId>(i + 1));
     }

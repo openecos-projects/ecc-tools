@@ -116,6 +116,7 @@ struct Patch
   std::set<std::pair<bool, std::string>> modified;
   std::set<size_t> check_geometry;
   Json& report;
+  bool strict_ids;
 
   EditShape addition(const Json& op, bool pdn)
   {
@@ -163,43 +164,70 @@ struct Patch
     auto eligible = [&](const EditShape& s) {
       return !s.removed && s.pdn == pdn && (!via || *via == (s.master != nullptr)) && (net.empty() || net == s.net);
     };
+    std::optional<size_t> by_id;
     if (t.contains("shape_id")) {
       require(t["shape_id"].is_number_unsigned(), "invalid_shape_id");
       auto id = t["shape_id"].get<uint64_t>();
       for (size_t i = 0; i < shapes.size(); ++i) {
         const auto& s = shapes[i];
-        if (eligible(s) && std::find(s.ids.begin(), s.ids.end(), id) != s.ids.end())
-          return i;
+        if (eligible(s) && std::find(s.ids.begin(), s.ids.end(), id) != s.ids.end()) {
+          if (!t.contains("bbox"))
+            return i;
+          by_id = i;
+          break;
+        }
       }
+      // An instance, halo or pin via ID is not a routing selector. Never
+      // silently replace an instanced ID miss with a different object on the net.
+      require(by_id || !strict_ids, "target_not_found");
     }
-    require(!net.empty(), "target_not_found");
+    require(by_id || !net.empty(), "target_not_found");
     auto layer = t.value("layer", std::string{});
     std::optional<EditBox> bbox;
     if (t.contains("bbox"))
       bbox = units.box(t["bbox"]);
+    auto distance = [&](const EditBox& box) -> int64_t {
+      if (!bbox)
+        return 0;
+      int64_t sum = 0;
+      for (size_t j = 0; j < box.size(); ++j) {
+        const auto delta = std::abs(int64_t((*bbox)[j]) - box[j]);
+        if (delta > units.grid)
+          return INT64_MAX;
+        sum += delta;
+      }
+      return sum;
+    };
     size_t best = shapes.size();
     int64_t score = INT64_MAX;
     bool ambiguous = false;
-    for (size_t i = 0; i < shapes.size(); ++i) {
+    const size_t end = by_id ? *by_id + 1 : shapes.size();
+    for (size_t i = by_id.value_or(0); i < end; ++i) {
       if (!eligible(shapes[i]))
         continue;
       int64_t nearest = INT64_MAX;
+      bool layer_matched = false;
+      std::optional<EditBox> world_bbox;
       for (const auto& [l, b] : shape_boxes(shapes[i])) {
-        if (!layer.empty() && layer != l)
-          continue;
-        int64_t distance = 0;
-        if (bbox) {
-          for (size_t j = 0; j < 4; ++j) {
-            auto delta = std::abs(int64_t((*bbox)[j]) - b[j]);
-            if (delta > units.grid) {
-              distance = INT64_MAX;
-              break;
-            }
-            distance += delta;
+        // A via ID covers all transformed rectangles, even when the selector names just one layer.
+        if (by_id && shapes[i].master && b[0] < b[2] && b[1] < b[3]) {
+          if (!world_bbox)
+            world_bbox = b;
+          else {
+            auto& box = *world_bbox;
+            box[0] = std::min(box[0], b[0]);
+            box[1] = std::min(box[1], b[1]);
+            box[2] = std::max(box[2], b[2]);
+            box[3] = std::max(box[3], b[3]);
           }
         }
-        nearest = std::min(nearest, distance);
+        if (!layer.empty() && layer != l)
+          continue;
+        layer_matched = true;
+        nearest = std::min(nearest, distance(b));
       }
+      if (layer_matched && world_bbox)
+        nearest = std::min(nearest, distance(*world_bbox));
       if (nearest == INT64_MAX)
         continue;
       if (nearest < score) {
@@ -216,9 +244,11 @@ struct Patch
 
   void width(EditShape& s, int w)
   {
-    if (!s.pdn)
-      require(w == s.layer->get_width(), "regular_wire_custom_width_unsupported");
-    require(w > 0 && (!s.pdn || w >= s.layer->get_min_width()), "width_below_minimum");
+    if (!s.uses_special_wire()) {
+      const int expected = s.regular_segment ? s.regular_segment->get_effective_width() : s.layer->get_width();
+      require(w == expected, "regular_wire_custom_width_unsupported");
+    }
+    require(w > 0 && (!s.uses_special_wire() || w >= s.layer->get_min_width()), "width_below_minimum");
     s.width = w;
   }
 
@@ -235,7 +265,7 @@ struct Patch
     bool ascending = s.a[axis] < s.b[axis];
     auto& low = ascending ? s.a : s.b;
     auto& high = ascending ? s.b : s.a;
-    int ext = s.pdn ? 0 : w / 2;
+    int ext = s.default_extension();
     low[axis] = units.snapped(double(b[axis]) + (ascending ? s.ext_a : s.ext_b).value_or(ext));
     high[axis] = units.snapped(double(b[axis + 2]) - (ascending ? s.ext_b : s.ext_a).value_or(ext));
     require(low[axis] < high[axis], "invalid_bbox");
@@ -343,12 +373,14 @@ Json zero_summary()
 }
 }  // namespace
 
-std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid)
+std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid,
+                              int geometry_schema_version)
 {
-  return layout_edit_apply(design, input, dry_run, snap_to_grid, nullptr);
+  return layout_edit_apply(design, input, dry_run, snap_to_grid, nullptr, geometry_schema_version);
 }
 
-std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid, const GeometryStore* store)
+std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, bool dry_run, bool snap_to_grid, const GeometryStore* store,
+                              int geometry_schema_version)
 {
   auto arr = Json::array();
   Json out = {{"ok", false},        {"dry_run", dry_run},        {"applied_count", 0},   {"results", arr},
@@ -372,12 +404,13 @@ std::string layout_edit_apply(idb::IdbDesign& design, const std::string& input, 
         = std::any_of(ops.begin(), ops.end(), [](const auto& op) { return op.contains("target") && op["target"].contains("shape_id"); });
     Patch plan{design,
                {u == "um", dbu, std::max(1, design.get_layout()->get_munufacture_grid()), snap_to_grid},
-               load_edit_shapes(design, ids, store),
+               load_edit_shapes(design, ids, store, geometry_schema_version),
                {},
                {},
                {},
                {},
-               out};
+               out,
+               geometry_schema_version == 2};
     for (const auto& op : ops) {
       Json r = {{"index", out["results"].size()}, {"op", ""}, {"domain", ""}, {"status", "rejected"}, {"message", "invalid_operation"},
                 {"created_bboxes", arr}};
