@@ -1238,6 +1238,73 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
         break;
     }
   }
+  // When an IO pad pin lies on an active routing layer surrounded by macro/pad
+  // OBS (often falling through to kUncertifiedFallback planar landings), prefer
+  // on-track points whose pin metal strictly contains at least one active
+  // adjacent-layer via enclosure (checking upward escape first) so DR can drop
+  // a via without overhanging into surrounding OBS.
+  if (pin.get_is_pad() && !points.empty()) {
+    const int32_t layer = points.front().get_layer_idx();
+    if (layer >= bottom && layer <= top) {
+      const auto layer_it = std::ranges::find(layers, layer, &PinLayerShapes::first);
+      if (layer_it != layers.end()) {
+        std::vector<PlanarRect> origin_pin_shapes;
+        origin_pin_shapes.reserve(layer_it->second.size());
+        for (const auto& shape : layer_it->second) {
+          origin_pin_shapes.push_back(shape.get_real_rect());
+        }
+        const int32_t half_min_width = db.get_routing_layer_list()[layer].get_min_width() / 2;
+        auto& layer_vias = db.get_layer_via_master_list();
+        auto filterByViaContainment = [&](int32_t below) -> std::vector<AccessPoint> {
+          if (below < 0 || static_cast<size_t>(below) >= layer_vias.size())
+            return {};
+          const int32_t other = (below == layer) ? layer + 1 : layer - 1;
+          if (other < bottom || other > top)
+            return {};
+          std::vector<std::pair<PlanarRect, const ViaMaster*>> via_safe_rects;
+          for (ViaMaster& via : layer_vias[below]) {
+            if (via.get_cut_shape_list().empty() || !via.get_via_master_idx().isValid())
+              continue;
+            const PlanarRect enc = getViaEnclosure(via, layer);
+            std::array insets{std::max(half_min_width, -enc.get_ll_x()), std::max(half_min_width, -enc.get_ll_y()),
+                              std::max(half_min_width, enc.get_ur_x()), std::max(half_min_width, enc.get_ur_y())};
+            for (const auto& cut : via.get_cut_shape_list()) {
+              insets[0] = std::max(insets[0], -cut.get_ll_x());
+              insets[1] = std::max(insets[1], -cut.get_ll_y());
+              insets[2] = std::max(insets[2], cut.get_ur_x());
+              insets[3] = std::max(insets[3], cut.get_ur_y());
+            }
+            for (const PlanarRect& shrunk : RTUTIL.getClosedShrinkedRectListByBoost(origin_pin_shapes, insets[0], insets[1], insets[2], insets[3])) {
+              via_safe_rects.emplace_back(shrunk, &via);
+            }
+          }
+          if (via_safe_rects.empty())
+            return {};
+          std::vector<AccessPoint> kept;
+          kept.reserve(points.size());
+          for (const AccessPoint& ap : points) {
+            if (ap.get_init_cost() > 0.0)
+              continue;
+            const bool fits = std::ranges::any_of(via_safe_rects, [&](const auto& entry) {
+              return RTUTIL.isInside(entry.first, ap.get_real_coord()) && entry.second->fitsInDie(ap.get_real_coord())
+                     && !RTDM.hasEscapeCutObstacleConflict(net_idx, ap.getRealLayerCoord(), *entry.second);
+            });
+            if (fits) {
+              kept.push_back(ap);
+            }
+          }
+          return kept;
+        };
+        std::vector<AccessPoint> via_safe = filterByViaContainment(layer);
+        if (via_safe.empty()) {
+          via_safe = filterByViaContainment(layer - 1);
+        }
+        if (!via_safe.empty()) {
+          points = std::move(via_safe);
+        }
+      }
+    }
+  }
   if (points.empty()) {
     RTLOG.error(Loc::current(), "No in-die access coordinate for net ", net_idx, ", pin ", pin.get_pin_idx(), "!");
   }

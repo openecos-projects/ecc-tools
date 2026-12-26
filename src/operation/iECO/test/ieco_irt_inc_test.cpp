@@ -850,6 +850,289 @@ int main() {
       session.flushAllAndDetach();
     }
 
+    // Regression test: IO pad pin on an active routing layer surrounded by same-layer
+    // OBS must prefer an on-track access point whose pin metal strictly contains an
+    // adjacent-layer via enclosure, avoiding corner tracks where every via overhangs OBS.
+    {
+      const fs::path pad_dir = work_dir / "pad_obs_via";
+      fs::create_directories(pad_dir);
+      const fs::path p_tech = pad_dir / "tech.lef";
+      const fs::path p_cell = pad_dir / "cells.lef";
+      const fs::path p_def = pad_dir / "design.def";
+      const fs::path p_lib = pad_dir / "pad.lib";
+      const fs::path p_sdc = pad_dir / "pad.sdc";
+      const fs::path p_rt_dir = pad_dir / "rt_tmp";
+      fs::create_directories(p_rt_dir);
+
+      writeText(p_tech, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+SITE core
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.200 BY 1.000 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.200 ;
+  OFFSET 0.100 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+  RESISTANCE RPERSQ 0.5 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M1
+LAYER V12
+  TYPE CUT ;
+  SPACING 0.100 ;
+END V12
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.200 ;
+  OFFSET 0.100 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+  RESISTANCE RPERSQ 0.4 ;
+  CAPACITANCE CPERSQDIST 0.00018 ;
+END M2
+LAYER V23
+  TYPE CUT ;
+  SPACING 0.100 ;
+END V23
+LAYER M3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.200 ;
+  OFFSET 0.100 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+  RESISTANCE RPERSQ 0.25 ;
+  CAPACITANCE CPERSQDIST 0.00015 ;
+END M3
+LAYER V34
+  TYPE CUT ;
+  SPACING 0.100 ;
+END V34
+LAYER M4
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.200 ;
+  OFFSET 0.100 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+  RESISTANCE RPERSQ 0.20 ;
+  CAPACITANCE CPERSQDIST 0.00014 ;
+END M4
+VIA VIA12 DEFAULT
+  LAYER M1 ; RECT -0.050 -0.050 0.050 0.050 ;
+  LAYER V12 ; RECT -0.045 -0.045 0.045 0.045 ;
+  LAYER M2 ; RECT -0.050 -0.050 0.050 0.050 ;
+END VIA12
+VIA VIA23 DEFAULT
+  LAYER M2 ; RECT -0.050 -0.050 0.050 0.050 ;
+  LAYER V23 ; RECT -0.045 -0.045 0.045 0.045 ;
+  LAYER M3 ; RECT -0.050 -0.050 0.050 0.050 ;
+END VIA23
+VIA VIA34_VERT DEFAULT
+  LAYER M3 ; RECT -0.050 -0.085 0.050 0.085 ;
+  LAYER V34 ; RECT -0.045 -0.045 0.045 0.045 ;
+  LAYER M4 ; RECT -0.085 -0.050 0.085 0.050 ;
+END VIA34_VERT
+VIA VIA34_HORIZ DEFAULT
+  LAYER M3 ; RECT -0.085 -0.050 0.085 0.050 ;
+  LAYER V34 ; RECT -0.045 -0.045 0.045 0.045 ;
+  LAYER M4 ; RECT -0.085 -0.050 0.085 0.050 ;
+END VIA34_HORIZ
+END LIBRARY
+)LEF");
+
+      writeText(p_cell, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO BUFX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.4 0.35 0.6 ; END END Y
+END BUFX1
+MACRO PADX1
+  CLASS PAD ; ORIGIN 0 0 ; SIZE 2.000 BY 2.100 ; SYMMETRY X Y ;
+  PIN ST DIRECTION INPUT ; USE SIGNAL ;
+    PORT
+      LAYER M3 ; RECT 0.440 1.840 0.940 2.100 ;
+    END
+  END ST
+  OBS
+    LAYER M1 ; RECT 0 0 2.000 2.100 ;
+    LAYER M2 ; RECT 0 0 2.000 2.100 ;
+    LAYER M3 ; RECT 0 0 2.000 2.100 ;
+  END
+END PADX1
+END LIBRARY
+)LEF");
+
+      writeText(p_def, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN pad_obs_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 12000 ) ;
+ROW ROW_0 core 1000 4000 N DO 80 BY 1 STEP 200 0 ;
+ROW ROW_1 core 1000 5000 FS DO 80 BY 1 STEP 200 0 ;
+ROW ROW_2 core 1000 6000 N DO 80 BY 1 STEP 200 0 ;
+TRACKS X 100 DO 100 STEP 200 LAYER M1 ;
+TRACKS Y 100 DO 60 STEP 200 LAYER M1 ;
+TRACKS X 100 DO 100 STEP 200 LAYER M2 ;
+TRACKS Y 100 DO 60 STEP 200 LAYER M2 ;
+TRACKS X 100 DO 100 STEP 200 LAYER M3 ;
+TRACKS Y 100 DO 60 STEP 200 LAYER M3 ;
+TRACKS X 100 DO 100 STEP 200 LAYER M4 ;
+TRACKS Y 100 DO 60 STEP 200 LAYER M4 ;
+GCELLGRID X 0 DO 11 STEP 2000 ;
+GCELLGRID Y 0 DO 7 STEP 2000 ;
+PINS 1 ;
+  - in0 + NET in0 + DIRECTION INPUT + USE SIGNAL + LAYER M2 ( -50 -50 ) ( 50 50 ) + PLACED ( 100 4500 ) N ;
+END PINS
+COMPONENTS 2 ;
+  - u_drv BUFX1 + PLACED ( 8000 4000 ) N ;
+  - u_pad PADX1 + FIXED ( 4000 0 ) N ;
+END COMPONENTS
+NETS 2 ;
+  - in0 ( PIN in0 ) ( u_drv A ) + USE SIGNAL ;
+  - n_pad ( u_drv Y ) ( u_pad ST ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+
+      writeText(p_lib, R"LIB(library (pad_lib) {
+  delay_model : table_lookup;
+  time_unit : "1ps";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  capacitive_load_unit (1, pf);
+  leakage_power_unit : "1nW";
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 0.70;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
+  input_threshold_pct_rise : 50.0;
+  input_threshold_pct_fall : 50.0;
+  output_threshold_pct_rise : 50.0;
+  output_threshold_pct_fall : 50.0;
+  lu_table_template (lut_2x2) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("10.0, 100.0");
+    index_2 ("0.001, 0.050");
+  }
+  cell (BUFX1) {
+    area : 0.40; cell_leakage_power : 10.0;
+    pin (A) { direction : input; capacitance : 0.004; }
+    pin (Y) { direction : output; function : "A";
+      timing () { related_pin : "A"; timing_sense : positive_unate; timing_type : combinational;
+        cell_rise (lut_2x2) { values ("35, 105", "55, 145"); }
+        cell_fall (lut_2x2) { values ("34, 102", "54, 142"); }
+        rise_transition (lut_2x2) { values ("18, 80", "32, 110"); }
+        fall_transition (lut_2x2) { values ("17, 76", "30, 106"); }
+      }
+    }
+  }
+  cell (PADX1) {
+    area : 4.20; cell_leakage_power : 0.0;
+    pin (ST) { direction : input; capacitance : 0.004; }
+  }
+}
+)LIB");
+      writeText(p_sdc, "set_load 0.005 [all_outputs]\n");
+
+      const fs::path p_rt_json = pad_dir / "rt_config.json";
+      {
+        std::ostringstream oss;
+        oss << "{\n"
+            << "  \"RT\": {\n"
+            << "    \"-temp_directory_path\": \"" << p_rt_dir.string() << "\",\n"
+            << "    \"-bottom_routing_layer\": \"M2\",\n"
+            << "    \"-top_routing_layer\": \"M4\",\n"
+            << "    \"-thread_number\": \"2\",\n"
+            << "    \"-enable_timing\": \"0\",\n"
+            << "    \"-output_csv\": \"0\",\n"
+            << "    \"-output_inter_result\": \"0\"\n"
+            << "  }\n"
+            << "}\n";
+        writeText(p_rt_json, oss.str());
+      }
+
+      dmInst->reset();
+      dmInst->init("");
+      dmInst->readLef({p_tech.string(), p_cell.string()}, true);
+      dmInst->readDef(p_def.string());
+
+      ieco::EcoSession pad_session;
+      check(pad_session.design().attachFromCurrentIdm(),
+            "pad_obs_via attachFromCurrentIdm failed");
+      ieco::RoutingConfig pad_cfg;
+      pad_cfg.rt_config_file = p_rt_json.string();
+      pad_cfg.max_overflow_iters = 4;
+      check(pad_session.routing().attachFromGlobalRoute(pad_cfg),
+            "pad_obs_via attachFromGlobalRoute failed");
+      check(pad_session.routing().handoffToDetailedRouter(/*run_detailed_route=*/true),
+            "pad_obs_via handoffToDetailedRouter failed");
+
+      // PIN ST on u_pad occupies [4440, 4940] x [1840, 2100] on M3 inside OBS [4000, 6000] x [0, 2100].
+      // Track (4500, 1900) is 60 dbu from both left & bottom OBS so no VIA34 master fits;
+      // PinAccessor must reject (4500, 1900) and route via (4700, 1900) with zero OBS overhang.
+      auto* pad_net = dmInst->get_idb_design()->get_net_list()->find_net("n_pad");
+      check(pad_net != nullptr && pad_net->get_wire_list() != nullptr, "n_pad missing routed wires");
+      int pad_contacts = 0;
+      int pad_obs_overhangs = 0;
+      for (auto* wire : pad_net->get_wire_list()->get_wire_list()) {
+        if (!wire) continue;
+        for (auto* seg : wire->get_segment_list()) {
+          if (!seg) continue;
+          if (seg->is_via()) {
+            for (auto* via : seg->get_via_list()) {
+              if (!via || !via->get_instance() || !via->get_coordinate()) continue;
+              const auto* c = via->get_coordinate();
+              if (c->get_x() >= 4000 && c->get_x() <= 6000 && c->get_y() >= 0 && c->get_y() <= 2100) {
+                ++pad_contacts;
+                const auto name = via->get_instance()->get_name();
+                const int32_t hx = (name == "VIA34_HORIZ") ? 85 : 50;
+                const int32_t hy = (name == "VIA34_VERT") ? 85 : 50;
+                if (c->get_x() - hx < 4440 || c->get_x() + hx > 4940 ||
+                    c->get_y() - hy < 1840 || c->get_y() + hy > 2100) {
+                  ++pad_obs_overhangs;
+                }
+              }
+            }
+          } else {
+            for (auto* pt : seg->get_point_list()) {
+              if (!pt) continue;
+              if (pt->get_x() >= 4440 && pt->get_x() <= 4940 && pt->get_y() >= 1840 && pt->get_y() <= 2100) {
+                ++pad_contacts;
+                if (pt->get_x() < 4600) {
+                  ++pad_obs_overhangs;
+                }
+              }
+            }
+          }
+        }
+      }
+      check(pad_contacts > 0, "n_pad must contact u_pad:ST inside pin metal");
+      check(pad_obs_overhangs == 0,
+            "u_pad:ST contact must avoid corner track (4500,1900) where VIA34 overhangs OBS");
+      pad_session.flushAllAndDetach();
+      std::cout << "PinAccessor pad OBS via-containment test PASSED (pad_contacts="
+                << pad_contacts << ")\n";
+    }
+
     STAI.destroySTA();
     fs::remove_all(work_dir);
     std::cout << "ieco_irt_inc_test PASSED\n";
