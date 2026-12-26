@@ -5,6 +5,7 @@ add_library(py_ista ${PY_ISTA_SRC})
 target_link_libraries(py_ista
     PUBLIC
         ista_interface
+        ecc_sta_config
         tcl
         pybind11::pybind11
         ecc_logger

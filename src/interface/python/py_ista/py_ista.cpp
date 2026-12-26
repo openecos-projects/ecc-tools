@@ -19,12 +19,10 @@
 #include <unordered_map>
 
 #include "STAInterface.hpp"
+#include "StaConfigMap.h"
 #include "py_path_utils.h"
 
 namespace python_interface {
-
-bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std::any>& config_map);
-void initStaConfigMapByDict(std::map<std::string, std::string>& config_dict, std::map<std::string, std::any>& config_map);
 
 bool initSTA(const std::optional<std::filesystem::path>& config, std::map<std::string, std::string>& config_dict,
              const std::vector<std::string>& min_lib_paths)

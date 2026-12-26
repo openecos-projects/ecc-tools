@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <thread>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -1215,6 +1216,158 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
   return completed;
 }
 
+bool RTInterface::initAndRunGlobalRouteResident(std::map<std::string, std::any> config_map)
+{
+  if (_resident_gr_active) {
+    abortResidentGlobalRoute();
+  }
+  _resident_config_map = config_map;
+  initRT(std::move(config_map));
+
+  RTTB.init();
+  RTGP.init();
+  RTDE.init();
+
+  bool ok = false;
+  try {
+    PinAccessor::initInst();
+    RTPA.access();
+    PinAccessor::destroyInst();
+    RTUTIL.releaseMemory("PinAccessor");
+    initNetSteinerLengthMap();
+    initRegionRoute();
+
+    GlobalRouter::initInst();
+    ok = RTGR.route({}, false, false);
+  } catch (...) {
+    GlobalRouter::destroyInst();
+    RTTB.destroy();
+    RTGP.destroy();
+    RTDE.destroy();
+    destroyRT(false);
+    _resident_config_map.clear();
+    throw;
+  }
+
+  if (!ok) {
+    GlobalRouter::destroyInst();
+    RTTB.destroy();
+    RTGP.destroy();
+    RTDE.destroy();
+    destroyRT(false);
+    _resident_config_map.clear();
+    return false;
+  }
+  _resident_gr_active = true;
+  return true;
+}
+
+bool RTInterface::finishDetailedRouteFromResidentGr(const std::unordered_map<std::string, GRTree>& preserved_trees,
+                                                    bool netlist_or_placement_mutated)
+{
+  if (!_resident_gr_active) {
+    return false;
+  }
+  auto saved_cfg = _resident_config_map;
+  _resident_gr_active = false;
+  _resident_config_map.clear();
+
+  Monitor monitor;
+  RTLOG.info(Loc::current(), "Continuing directly from resident GlobalRoute to TA -> DR -> SO (mutated=",
+             netlist_or_placement_mutated ? "true" : "false", ", preserved_trees=", preserved_trees.size(), ")...");
+
+  auto destroy_stage_services = [&] {
+    RTTB.destroy();
+    RTGP.destroy();
+    RTDE.destroy();
+  };
+
+  bool completed = true;
+  try {
+    if (!netlist_or_placement_mutated) {
+      if (GlobalRouter::hasInst()) {
+        RTGR.uploadGRResultPublic();
+        GlobalRouter::destroyInst();
+        RTUTIL.releaseMemory("GlobalRouter");
+      }
+    } else {
+      if (GlobalRouter::hasInst()) {
+        GlobalRouter::destroyInst();
+        RTUTIL.releaseMemory("GlobalRouter");
+      }
+      destroy_stage_services();
+      destroyRT(false);
+
+      initRT(saved_cfg);
+      RTTB.init();
+      RTGP.init();
+      RTDE.init();
+
+      PinAccessor::initInst();
+      RTPA.access();
+      PinAccessor::destroyInst();
+      RTUTIL.releaseMemory("PinAccessor");
+      initNetSteinerLengthMap();
+      initRegionRoute();
+
+      GlobalRouter::initInst();
+      completed = RTGR.routeWithPreservedGuides(preserved_trees);
+      GlobalRouter::destroyInst();
+      RTUTIL.releaseMemory("GlobalRouter");
+    }
+
+    if (completed) {
+      TARouter::initInst();
+      RTTR.route();
+      TARouter::destroyInst();
+      RTUTIL.releaseMemory("TARouter");
+    }
+    if (completed) {
+      DetailedRouter::initInst();
+      completed = RTDR.route();
+      DetailedRouter::destroyInst();
+      RTUTIL.releaseMemory("DetailedRouter");
+    }
+    if (completed) {
+      RTDM.releaseAfterDR();
+      SpacingOptimizer::initInst();
+      RTSO.optimize();
+      SpacingOptimizer::destroyInst();
+      RTUTIL.releaseMemory("SpacingOptimizer");
+      ViolationReporter::initInst();
+      RTVR.report();
+      ViolationReporter::destroyInst();
+    }
+  } catch (...) {
+    GlobalRouter::destroyInst();
+    destroy_stage_services();
+    destroyRT(false);
+    throw;
+  }
+
+  destroy_stage_services();
+  RTLOG.info(Loc::current(), completed ? "Completed resident GR -> DR handoff" : "Stopped early", monitor.getStatsInfo());
+  destroyRT(completed);
+  return completed;
+}
+
+void RTInterface::abortResidentGlobalRoute()
+{
+  if (!_resident_gr_active) {
+    return;
+  }
+  _resident_gr_active = false;
+  _resident_config_map.clear();
+  if (GlobalRouter::hasInst()) {
+    GlobalRouter::destroyInst();
+    RTUTIL.releaseMemory("GlobalRouter");
+  }
+  RTTB.destroy();
+  RTGP.destroy();
+  RTDE.destroy();
+  destroyRT(false);
+}
+
 void RTInterface::outputDef(const std::string& def_name)
 {
   const std::string def_path = RTDM.getConfig().temp_directory_path + def_name;
@@ -1368,7 +1521,8 @@ void RTInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 {
   /////////////////////////////////////////////
   RTDM.getConfig().temp_directory_path = RTUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./rt_temp_directory");
-  RTDM.getConfig().thread_number = RTUTIL.getConfigValue<int32_t>(config_map, "-thread_number", 128);
+  const int32_t default_threads = std::min<int32_t>(16, std::max<int32_t>(1, static_cast<int32_t>(std::thread::hardware_concurrency())));
+  RTDM.getConfig().thread_number = RTUTIL.getConfigValue<int32_t>(config_map, "-thread_number", default_threads);
   omp_set_num_threads(std::max(RTDM.getConfig().thread_number, 1));
   RTDM.getConfig().bottom_routing_layer = RTUTIL.getConfigValue<std::string>(config_map, "-bottom_routing_layer", "");
   RTDM.getConfig().top_routing_layer = RTUTIL.getConfigValue<std::string>(config_map, "-top_routing_layer", "");

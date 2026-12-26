@@ -45,7 +45,40 @@ void GRNet::init(Net& net, const GRGridGraph& grid)
   for (Pin& pin : net.get_pin_list()) {
     AccessPoint& access_point = pin.get_access_point();
     int32_t layer_idx = std::clamp(access_point.get_layer_idx(), bottom_layer_idx, top_layer_idx);
-    pin_list_.push_back(GRPin{&pin, access_point.get_grid_coord(), layer_idx});
+    pin_list_.push_back(GRPin{&pin, access_point.get_grid_coord(), layer_idx, access_point.get_real_coord()});
+  }
+  buildExemptEdgeSet(grid);
+}
+
+void GRNet::initFromPins(Net* origin_net, bool is_clock, std::vector<GRPin> pins, const GRGridGraph& grid)
+{
+  origin_net_ = origin_net;
+  is_clock_ = is_clock;
+  pin_list_ = std::move(pins);
+  exempt_edges_.clear();
+  tree_ = GRTree();
+  bbox_ = BoundingBox();
+  if (!pin_list_.empty()) {
+    int32_t gx_min = pin_list_.front().grid_coord.get_x();
+    int32_t gx_max = gx_min;
+    int32_t gy_min = pin_list_.front().grid_coord.get_y();
+    int32_t gy_max = gy_min;
+    int32_t rx_min = pin_list_.front().real_coord.get_x();
+    int32_t rx_max = rx_min;
+    int32_t ry_min = pin_list_.front().real_coord.get_y();
+    int32_t ry_max = ry_min;
+    for (const GRPin& gp : pin_list_) {
+      gx_min = std::min(gx_min, gp.grid_coord.get_x());
+      gx_max = std::max(gx_max, gp.grid_coord.get_x());
+      gy_min = std::min(gy_min, gp.grid_coord.get_y());
+      gy_max = std::max(gy_max, gp.grid_coord.get_y());
+      rx_min = std::min(rx_min, gp.real_coord.get_x());
+      rx_max = std::max(rx_max, gp.real_coord.get_x());
+      ry_min = std::min(ry_min, gp.real_coord.get_y());
+      ry_max = std::max(ry_max, gp.real_coord.get_y());
+    }
+    bbox_.set_grid_rect(PlanarRect(gx_min, gy_min, gx_max, gy_max));
+    bbox_.set_real_rect(PlanarRect(rx_min, ry_min, rx_max, ry_max));
   }
   buildExemptEdgeSet(grid);
 }
@@ -59,7 +92,7 @@ void GRNet::buildExemptEdgeSet(const GRGridGraph& grid)
     int32_t layer_idx = gr_pin.layer_idx;
     bool is_horizontal = grid.isHorizontalLayer(layer_idx);
     // the nearest edge for macro pin
-    MacroPinEdge macro_pin_edge = pin->get_macro_pin_edge();
+    MacroPinEdge macro_pin_edge = pin ? pin->get_macro_pin_edge() : MacroPinEdge::kNone;
     bool is_vertical_macro_edge = macro_pin_edge == MacroPinEdge::kNorth || macro_pin_edge == MacroPinEdge::kSouth;
     bool is_horizontal_macro_edge = macro_pin_edge == MacroPinEdge::kEast || macro_pin_edge == MacroPinEdge::kWest;
     bool toward_low = false;
@@ -68,7 +101,7 @@ void GRNet::buildExemptEdgeSet(const GRGridGraph& grid)
     } else {
       PlanarRect gcell_rect = RTUTIL.getRealRectByGCell(gr_pin.grid_coord, gcell_axis);
       PlanarCoord gcell_mid_coord = gcell_rect.getMidPoint();
-      PlanarCoord real_coord = pin->get_access_point().get_real_coord();
+      PlanarCoord real_coord = pin ? pin->get_access_point().get_real_coord() : gr_pin.real_coord;
       if (is_horizontal) {
         if (real_coord.get_x() < gcell_mid_coord.get_x()) {
           toward_low = true;
@@ -108,7 +141,7 @@ void GRNet::buildExemptEdgeSet(const GRGridGraph& grid)
     }
     exempt_edges_.push_back(edge_id);
 
-    if (pin->get_is_macro() || pin->get_is_pad()) {
+    if (pin && (pin->get_is_macro() || pin->get_is_pad())) {
       addPinEscapeCorridor(grid, gr_pin, is_horizontal, direction);
     }
   }
