@@ -3776,6 +3776,7 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
     }
   }
   const auto workers = omp_in_parallel() ? 1 : static_cast<int>(Wrapper::queryParallelWorkerCount());
+  const auto parallel_placement = placement.withoutCertificationReuse();
   std::vector<std::exception_ptr> sector_errors(sector_ranges.size());
 #pragma omp parallel for schedule(dynamic, 4) num_threads(workers) if (workers > 1 && sector_ranges.size() >= 16U)
   for (std::ptrdiff_t idx = 0; idx < std::ssize(sector_ranges); ++idx) {
@@ -3797,11 +3798,11 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
       }
       std::optional<DriverChoice> driver;
       if (children.size() != 1U || children.front().polarity != input.source.polarity) {
-        driver = placement.selectMerge(children, input.source.polarity);
+        driver = parallel_placement.selectMerge(children, input.source.polarity);
         if (!driver) {
           continue;
         }
-        *driver = sourceFacingEntrance(input, routing, placement, children, *driver);
+        *driver = sourceFacingEntrance(input, routing, parallel_placement, children, *driver);
       }
       const auto& load = driver ? driver->load : children.front();
       const auto route = routing.measure(input.source.point, std::span(&load, 1U), input.source.pin_layers);

@@ -592,6 +592,9 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
     }
     return pin_cap <= max_hard_cap;
   };
+  const bool large_frontier = ids.size() > 64U;
+  const auto parallel_placement = placement.withoutCertificationReuse();
+  const auto& price_placement = large_frontier ? parallel_placement : placement;
   const auto price = [&](LoadGroup members) -> std::optional<FrontierMerge> {
     if (!fits_cap_lower_bound(members)) {
       return std::nullopt;
@@ -610,8 +613,8 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
         return std::nullopt;
       }
     }
-    if (auto driver = placement.selectMerge(loads, input.source.polarity)) {
-      if (auto pulled = pullTrunkTowardSource(input, routing, placement, reach, frontier_max_stages, *driver, loads, height + 1U, budget)) {
+    if (auto driver = price_placement.selectMerge(loads, input.source.polarity)) {
+      if (auto pulled = pullTrunkTowardSource(input, routing, price_placement, reach, frontier_max_stages, *driver, loads, height + 1U, budget)) {
         driver = std::move(pulled);
       }
       const auto cost = reach.leg(driver->load, height + 1U).cost;
@@ -628,7 +631,6 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
     }
   }
   std::vector<MergeEdge> edges;
-  const bool large_frontier = ids.size() > 64U;
   if (!large_frontier) {
     for (std::size_t i = 0U; i < ids.size(); ++i) {
       for (std::size_t j = i + 1U; j < ids.size() && point(j).get_x() - static_cast<double>(point(i).get_x()) <= scan_bound; ++j) {
