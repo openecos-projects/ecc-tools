@@ -2583,19 +2583,21 @@ void RTInterface::wrapPinList(Net& net, idb::IdbNet* idb_net)
     wrapPinShapeList(pin, idb_pin);
     pin.set_is_macro(cell_master->is_block());
     pin.set_is_pad(cell_master->is_pad());
-    if (pin.get_is_macro() || pin.get_is_pad()) {
+    if (pin.get_is_core() || pin.get_is_macro() || pin.get_is_pad()) {
       idb_inst->set_bounding_box();
       idb::IdbRect* inst_bbox = idb_inst->get_bounding_box();
       if (inst_bbox != nullptr) {
         pin.set_inst_bbox(PlanarRect(inst_bbox->get_low_x(), inst_bbox->get_low_y(), inst_bbox->get_high_x(), inst_bbox->get_high_y()));
-        MacroPinEdge macro_pin_edge = getMacroPinEdge(pin);
-        pin.set_macro_pin_edge(macro_pin_edge);
-        if (macro_pin_edge == MacroPinEdge::kNorth || macro_pin_edge == MacroPinEdge::kSouth) {
-          pin.set_preferred_escape_direction(Direction::kVertical);
-        } else if (macro_pin_edge == MacroPinEdge::kEast || macro_pin_edge == MacroPinEdge::kWest) {
-          pin.set_preferred_escape_direction(Direction::kHorizontal);
+        if (pin.get_is_macro() || pin.get_is_pad()) {
+          MacroPinEdge macro_pin_edge = getMacroPinEdge(pin);
+          pin.set_macro_pin_edge(macro_pin_edge);
+          if (macro_pin_edge == MacroPinEdge::kNorth || macro_pin_edge == MacroPinEdge::kSouth) {
+            pin.set_preferred_escape_direction(Direction::kVertical);
+          } else if (macro_pin_edge == MacroPinEdge::kEast || macro_pin_edge == MacroPinEdge::kWest) {
+            pin.set_preferred_escape_direction(Direction::kHorizontal);
+          }
+          pin.set_preferred_conn_layer_idx(getPreferredConnLayerIdx(pin));
         }
-        pin.set_preferred_conn_layer_idx(getPreferredConnLayerIdx(pin));
       }
     }
     pin_list.push_back(std::move(pin));

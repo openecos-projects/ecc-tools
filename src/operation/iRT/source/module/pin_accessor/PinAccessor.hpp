@@ -103,7 +103,8 @@ class PinAccessor
   void updatePinKeyGrid(PAPin& pin, std::vector<PlanarCoord>& owner_grids);
   struct APGeometryCache;
   std::vector<PALegalShape> getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* via_master,
-                                                    PALandingMode mode, APGeometryCache* cache = nullptr, PALandingTier tier = PALandingTier::kEnclosureInPin);
+                                                    PALandingMode mode, APGeometryCache* cache = nullptr, PALandingTier tier = PALandingTier::kEnclosureInPin,
+                                                    const PlanarRect* core_cell_bbox = nullptr);
   PlanarRect getAccessEnclosure(int32_t curr_layer_idx, int32_t target_layer_idx, ViaMaster* via_master, PALandingMode mode);
   std::vector<int32_t> getAccessObstacleLayerList(int32_t curr_layer_idx, ViaMaster* via_master, PALandingMode mode);
   std::vector<PlanarRect> getAccessObstacleList(int32_t curr_net_idx, int32_t curr_layer_idx, int32_t obs_layer_idx,

@@ -112,6 +112,11 @@ VIA VIA12 DEFAULT
   LAYER V12 ; RECT -0.050 -0.050 0.050 0.050 ;
   LAYER M2 ; RECT -0.050 -0.050 0.050 0.050 ;
 END VIA12
+VIA VIA12_WIDE DEFAULT
+  LAYER M1 ; RECT -0.085 -0.050 0.085 0.050 ;
+  LAYER V12 ; RECT -0.045 -0.045 0.045 0.045 ;
+  LAYER M2 ; RECT -0.050 -0.085 0.050 0.085 ;
+END VIA12_WIDE
 VIA VIA23 DEFAULT
   LAYER M2 ; RECT -0.050 -0.050 0.050 0.050 ;
   LAYER V23 ; RECT -0.050 -0.050 0.050 0.050 ;
@@ -589,6 +594,31 @@ int main() {
             "unmutated native resident GR -> TA -> DR -> SO fast-path handoff failed");
       check(!rv.isAttached(), "unmutated handoffToDetailedRouter must detach RoutingView");
 
+      // Re-attach, commit a move + incremental GR reroute, then commit a revert move so net iDB
+      // diff is zero while RTGR was mutated — handoffToDetailedRouter must still succeed cleanly
+      // without uploading stale/mismatched GR guides to TARouter.
+      check(rv.attachFromGlobalRoute(native_cfg), "re-attach native iRT for revert-edit test failed");
+      {
+        const ieco::InstId b0 = dv.findInst("u_b0");
+        const auto orig_loc = dv.instLocation(b0);
+        const auto orig_ori = dv.instOrient(b0);
+        {
+          ieco::EcoTransaction fwd_tx(dv);
+          check(dv.moveInst(b0, {orig_loc.x + 2200, orig_loc.y}, orig_ori), "fwd moveInst failed");
+          fwd_tx.commit();
+        }
+        check(rv.updateDirtyNets(4) >= 1, "fwd updateDirtyNets failed");
+        {
+          ieco::EcoTransaction rev_tx(dv);
+          check(dv.moveInst(b0, orig_loc, orig_ori), "rev moveInst failed");
+          rev_tx.commit();
+        }
+        check(rv.updateDirtyNets(4) >= 1, "rev updateDirtyNets failed");
+      }
+      check(rv.handoffToDetailedRouter(/*run_detailed_route=*/true),
+            "committed-then-reverted native GR -> TA -> DR -> SO handoff failed");
+      check(!rv.isAttached(), "reverted-edit handoffToDetailedRouter must detach RoutingView");
+
       // Re-attach, commit a real ECO edit, incrementally update GR, and run the mutated handoff path
       check(rv.attachFromGlobalRoute(native_cfg), "re-attach native iRT failed");
       {
@@ -602,6 +632,49 @@ int main() {
       check(rv.handoffToDetailedRouter(/*run_detailed_route=*/true),
             "mutated native resident GR -> TA -> DR -> SO handoff failed");
       check(!rv.isAttached(), "native handoffToDetailedRouter must detach RoutingView");
+
+      // Verify core-cell horizontal abutment keepout: no routed M1-M2 via's M1 enclosure may
+      // encroach within half M1 min spacing (50 dbu) of its owning core cell's X boundary.
+      {
+        auto* idb_design = dmInst->get_idb_design();
+        check(idb_design != nullptr, "idb_design missing after DR handoff");
+        int via12_checked = 0;
+        int abutment_violations = 0;
+        for (auto* net : idb_design->get_net_list()->get_net_list()) {
+          if (!net || !net->get_wire_list()) continue;
+          for (auto* wire : net->get_wire_list()->get_wire_list()) {
+            if (!wire) continue;
+            for (auto* seg : wire->get_segment_list()) {
+              if (!seg || !seg->is_via()) continue;
+              for (auto* via : seg->get_via_list()) {
+                if (!via || !via->get_instance()) continue;
+                auto* vm = via->get_instance();
+                if (vm->get_name() != "VIA12" && vm->get_name() != "VIA12_WIDE") continue;
+                const auto* c = via->get_coordinate();
+                if (!c) continue;
+                const int32_t half_x = (vm->get_name() == "VIA12_WIDE") ? 85 : 50;
+                ++via12_checked;
+                for (auto* inst : idb_design->get_instance_list()->get_instance_list()) {
+                  if (!inst || !inst->get_cell_master() || !inst->get_cell_master()->is_core()) continue;
+                  auto* bbox = inst->get_bounding_box();
+                  if (!bbox) continue;
+                  if (c->get_x() >= bbox->get_low_x() && c->get_x() <= bbox->get_high_x() &&
+                      c->get_y() >= bbox->get_low_y() && c->get_y() <= bbox->get_high_y()) {
+                    if ((c->get_x() - half_x) < bbox->get_low_x() + 50 ||
+                        (c->get_x() + half_x) > bbox->get_high_x() - 50) {
+                      ++abutment_violations;
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+        check(via12_checked > 0, "expected routed VIA12 instances after DR handoff");
+        check(abutment_violations == 0,
+              "routed VIA12 M1 enclosure encroached within core-cell horizontal abutment keepout");
+      }
       std::cout << "Native iRT resident GR + exact rollback + unmutated & mutated DR handoffs PASSED\n";
 
       // 7. ExactEgr fast 3D incremental GR backend + synthetic ECO insert + bit-exact rollback

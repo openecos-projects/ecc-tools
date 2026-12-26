@@ -1155,6 +1155,7 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
   const auto& config = RTDM.getConfig();
   const int32_t bottom = config.bottom_routing_layer_idx;
   const int32_t top = config.top_routing_layer_idx;
+  const PlanarRect* core_cell_bbox = pin.get_is_core() ? &pin.get_inst_bbox() : nullptr;
   const auto generate = [&](bool use_selected_vias, PALandingTier tier) -> std::vector<AccessPoint> {
     for (const auto& [layer, shapes] : layers) {
       std::vector<PALegalShape> legal;
@@ -1171,7 +1172,7 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
             continue;
           master = &vias[below].front();
         }
-        legal = getPlanarLegalShapeList(net_idx, shapes, master, mode, nullptr, tier);
+        legal = getPlanarLegalShapeList(net_idx, shapes, master, mode, nullptr, tier, core_cell_bbox);
       } else {
         auto iter = _selected_via_master_list_map.find(layer);
         if (iter == _selected_via_master_list_map.end())
@@ -1183,7 +1184,7 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
                                                                                    : master->get_below_enclosure().get_layer_idx();
           if ((layer <= bottom && other < layer) || (layer >= top && other > layer))
             continue;
-          auto regions = getPlanarLegalShapeList(net_idx, shapes, master, mode, cache, tier);
+          auto regions = getPlanarLegalShapeList(net_idx, shapes, master, mode, cache, tier, core_cell_bbox);
           legal.insert(legal.end(), regions.begin(), regions.end());
         }
       }
@@ -1245,7 +1246,8 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
 }
 
 std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* via_master,
-                                                               PALandingMode mode, APGeometryCache* cache, PALandingTier tier)
+                                                               PALandingMode mode, APGeometryCache* cache, PALandingTier tier,
+                                                               const PlanarRect* core_cell_bbox)
 {
   if (pin_shape_list.empty()) {
     RTLOG.error(Loc::current(), "The pin_shape_list is empty!");
@@ -1316,6 +1318,26 @@ std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_
     for (auto& r : legal_rect_list) {
       r.set_ll(std::max(r.get_ll_x(), die_valid.get_ll_x()), std::max(r.get_ll_y(), die_valid.get_ll_y()));
       r.set_ur(std::min(r.get_ur_x(), die_valid.get_ur_x()), std::min(r.get_ur_y(), die_valid.get_ur_y()));
+    }
+    if (cut_only && core_cell_bbox != nullptr && curr_layer_idx < RTDM.getConfig().bottom_routing_layer_idx
+        && core_cell_bbox->get_ll_x() < core_cell_bbox->get_ur_x()) {
+      const int32_t half_spacing = (routing_layer_list[curr_layer_idx].getPRLSpacing(enclosure) + 1) / 2;
+      int32_t pin_ll_x = pin_shape_list.front().get_real_ll_x();
+      int32_t pin_ur_x = pin_shape_list.front().get_real_ur_x();
+      for (const auto& shape : pin_shape_list) {
+        pin_ll_x = std::min(pin_ll_x, shape.get_real_ll_x());
+        pin_ur_x = std::max(pin_ur_x, shape.get_real_ur_x());
+      }
+      // Keep cut-in-pin overhang within the standard cell's horizontal abutment
+      // margin so post-route decap/filler insertion cannot introduce spacing DRCs.
+      const int32_t safe_ll_x = std::min(core_cell_bbox->get_ll_x() + half_spacing, pin_ll_x);
+      const int32_t safe_ur_x = std::max(core_cell_bbox->get_ur_x() - half_spacing, pin_ur_x);
+      const int32_t min_center_x = safe_ll_x - enclosure.get_ll_x();
+      const int32_t max_center_x = safe_ur_x - enclosure.get_ur_x();
+      for (auto& r : legal_rect_list) {
+        r.set_ll_x(std::max(r.get_ll_x(), min_center_x));
+        r.set_ur_x(std::min(r.get_ur_x(), max_center_x));
+      }
     }
     std::erase_if(legal_rect_list, [](auto& rect) { return rect.isIncorrect(); });
     if (legal_rect_list.empty()) {
@@ -5559,7 +5581,7 @@ std::vector<AccessPoint> PinAccessor::getViaLegalOnTrackAccessPoints(PAModel& mo
           = via->get_below_enclosure().get_layer_idx() == layer ? via->get_above_enclosure().get_layer_idx() : via->get_below_enclosure().get_layer_idx();
       if (other < config.bottom_routing_layer_idx || other > config.top_routing_layer_idx)
         continue;
-      auto regions = getPlanarLegalShapeList(net, shapes, via, PALandingMode::kViaMaster, &cache, tier);
+      auto regions = getPlanarLegalShapeList(net, shapes, via, PALandingMode::kViaMaster, &cache, tier, &pin.get_inst_bbox());
       legal.insert(legal.end(), regions.begin(), regions.end());
     }
     for (auto& ap : getAccessPointList(model, net, pin.get_pin_idx(), legal, PALandingMode::kViaMaster, true)) {
