@@ -626,6 +626,22 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
       }
       downstream_window_max_ns = std::max(downstream_window_max_ns, load.arrival_max_ns);
     }
+    if (config.has_sink_latency_offsets() && (load.kind == LoadKind::kSinkFF || load.kind == LoadKind::kSinkMacro)) {
+      const double virt_ns = config.virtualSinkDelayNs(pins[index].name);
+      if (virt_ns > 0.0) {
+        load.arrival_min_ns += virt_ns;
+        load.arrival_max_ns += virt_ns;
+        for (std::size_t edge = 0U; edge < load.late_arrivals.min_ns.size(); ++edge) {
+          if (std::isfinite(load.late_arrivals.min_ns[edge])) {
+            load.late_arrivals.min_ns[edge] += virt_ns;
+          }
+          if (std::isfinite(load.late_arrivals.max_ns[edge])) {
+            load.late_arrivals.max_ns[edge] += virt_ns;
+          }
+        }
+        downstream_window_max_ns = std::max(downstream_window_max_ns, load.arrival_max_ns);
+      }
+    }
   }
   const double port_slew = request.config->get_root_input_slew();
   const auto* arrival_reference = source;

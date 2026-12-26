@@ -40,6 +40,7 @@ class PAPin
   bool get_is_core() const { return _origin_pin->get_is_core(); }
   bool get_is_macro() const { return _origin_pin->get_is_macro(); }
   bool get_is_pad() const { return _origin_pin->get_is_pad(); }
+  const PlanarRect& get_inst_bbox() const { return _origin_pin->get_inst_bbox(); }
   MacroPinEdge get_macro_pin_edge() const { return _origin_pin->get_macro_pin_edge(); }
   Direction get_preferred_escape_direction() const { return _origin_pin->get_preferred_escape_direction(); }
   int32_t get_preferred_conn_layer_idx() const { return _origin_pin->get_preferred_conn_layer_idx(); }

@@ -185,6 +185,9 @@ struct TimingData
   std::vector<TimingClockData> clock_metadata;
   std::vector<LibertyCellData> lib_cells;
   std::vector<std::string> clock_names;
+  // Physical nets of the effective SDC clock sources, including generated
+  // clock targets. Virtual clocks have no physical source net.
+  std::vector<std::string> clock_source_net_names;
   SparseTimingSnapshot sparse;
   SparseTimingSnapshot sparse_min;
 };

@@ -397,7 +397,19 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
     if (!instance.get_output_pin_name().empty())
       snapshot.ff_output_pins.push_back(instance.get_output_pin_name());
   }
+  std::set<std::string> clock_source_nets;
   for (auto& [clock_name, clock] : database.sdc().get_clock_map()) {
+    // SDC has already evaluated Tcl and resolved hierarchical clock targets.
+    // Preserve physical net identities rather than reinterpreting SDC text.
+    const auto& network = database.network();
+    for (const auto& source : clock.get_source_list()) {
+      if (const auto pin = network.pins().find(source); pin != network.pins().end()) {
+        if (!pin->second.get_net_name().empty())
+          clock_source_nets.insert(pin->second.get_net_name());
+      } else if (network.hasNet(source)) {
+        clock_source_nets.insert(network.physicalNet(source));
+      }
+    }
     snapshot.clock_names.push_back(clock_name);
     TimingClockData exported_clock;
     exported_clock.name = clock_name;
@@ -411,6 +423,7 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
     }
     snapshot.clock_metadata.push_back(std::move(exported_clock));
   }
+  snapshot.clock_source_net_names.assign(clock_source_nets.begin(), clock_source_nets.end());
   snapshot.start_points = database.graph().startpoints();
   snapshot.end_points = database.graph().endpoints();
 

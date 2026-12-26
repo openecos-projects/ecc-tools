@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -46,11 +47,23 @@ class GlobalRouter
 {
  public:
   static void initInst();
+  static bool hasInst() { return gr_instance_ != nullptr; }
   static GlobalRouter& getInst();
   static void destroyInst();
   bool route(const std::filesystem::path& checkpoint_dir = {}, bool resume_refinement = false, bool stop_after_basegr = false, bool fast_probe = false);
+  bool routeWithPreservedGuides(const std::unordered_map<std::string, GRTree>& preserved_trees);
   nlohmann::json regionOverflow(const std::array<int32_t, 4>& bbox) const;
   void exportOverflowMaps(const std::filesystem::path& output_dir) const;
+
+  // Incremental ECO accessors & single-net reroute hooks (used by iECO/irt_inc)
+  const GRGridGraph& gridGraph() const { return grid_graph_; }
+  GRGridGraph& gridGraph() { return grid_graph_; }
+  const GRParams& params() const { return params_; }
+  GRParams& params() { return params_; }
+  const std::vector<GRNet>& netList() const { return net_list_; }
+  std::vector<GRNet>& netList() { return net_list_; }
+  bool incrementalRerouteNet(GRNet& net);
+  void uploadGRResultPublic();
 
  private:
   friend class RTInterface;

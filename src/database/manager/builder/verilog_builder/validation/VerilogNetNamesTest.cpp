@@ -185,6 +185,51 @@ void topologyEdit(Fixture& fixture)
   require(design.canonicalizeNetNames() == 0, "inout naming must be idempotent");
   roundTrip(fixture, service, ".gz");
 }
+
+void specialPowerPins(Fixture& fixture)
+{
+  const auto path = fixture.write("special_pg.def", R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+COMPONENTS 1 ;
+- u0 BUF ;
+END COMPONENTS
+PINS 4 ;
+- a + NET a + DIRECTION INPUT + USE SIGNAL ;
+- y + NET y + DIRECTION OUTPUT + USE SIGNAL ;
+- VDD + NET VDD + SPECIAL + DIRECTION INOUT + USE POWER ;
+- VSS + NET VSS + SPECIAL + DIRECTION INOUT + USE GROUND ;
+END PINS
+SPECIALNETS 2 ;
+- VDD + USE POWER ;
+- VSS + USE GROUND ;
+END SPECIALNETS
+NETS 4 ;
+- a ( PIN a ) ( u0 A ) + USE SIGNAL ;
+- y ( PIN y ) ( u0 Y ) + USE SIGNAL ;
+- VDD + USE POWER ;
+- VSS + USE GROUND ;
+END NETS
+END DESIGN
+)");
+  idb::IdbDefService service(&fixture.layout);
+  require(idb::DefRead(&service).createDb(path.c_str()), "special PG DEF fixture import failed");
+  auto& design = *service.get_design();
+  require(design.get_net_list()->find_net("VDD") != nullptr, "POWER net must keep its name");
+  require(design.get_net_list()->find_net("VSS") != nullptr, "GROUND net must keep its name");
+  require(design.get_net_list()->find_net("__ecc_net_0") == nullptr, "special PG pins must not trigger __ecc_net_* renames");
+  require(design.canonicalizeNetNames() == 0, "special PG canonicalization must be a no-op");
+  const std::set<std::string> excluded;
+  const auto verilog_path = fixture.directory / "special_pg.v";
+  idb::VerilogWriter(verilog_path.c_str(), excluded, design, false).writeModule();
+  std::ifstream in(verilog_path);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  require(text.find("__ecc_net_") == std::string::npos, "Verilog export must not contain renamed PG nets");
+  require(text.find("wire VDD;") != std::string::npos && text.find("wire VSS;") != std::string::npos,
+          "Verilog export must preserve PG wire names");
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -198,6 +243,7 @@ int main(int argc, char** argv)
     else {
       collisions(fixture);
       topologyEdit(fixture);
+      specialPowerPins(fixture);
     }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
