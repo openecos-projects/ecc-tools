@@ -238,6 +238,7 @@ class IdbDesign
   IdbSpecialNet* findSpecialNetForInstancePin(IdbPin* pin) const;
   int32_t connectInstancePinsToSpecialNet(const std::vector<std::string>& pin_name_list, IdbSpecialNet* net);
   int32_t materializeSpecialNetWildcardPins(IdbSpecialNet* net);
+  int32_t materializeSpecialNetWildcardPinsForInstances(const std::vector<IdbInstance*>& instances);
   int32_t materializeAllSpecialNetWildcardPins();
   bool disconnectPinFromSpecialNet(IdbPin* pin);
   bool removeSpecialNetSafe(const std::string& net_name);
