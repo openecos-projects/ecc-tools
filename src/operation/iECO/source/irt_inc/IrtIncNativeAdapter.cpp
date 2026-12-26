@@ -94,6 +94,7 @@ struct IrtIncNativeAdapter::Impl {
     int32_t gr_idx = -1;
     bool had_tree = false;
     bool is_clock = false;
+    bool was_gr_mutated = false;
     irt::Net* origin_net = nullptr;
     std::vector<irt::GRPin> pins;
     irt::GRTree tree;
@@ -108,6 +109,7 @@ struct IrtIncNativeAdapter::Impl {
   std::deque<irt::Net> eco_synthetic_nets;
   size_t orig_gr_net_count = 0;
   uint64_t attach_idb_write_epoch = 0;
+  std::unordered_set<int32_t> mutated_gr_indices;
   std::vector<int32_t> free_eco_gr_indices;
   std::unordered_set<int32_t> free_eco_gr_set;
 
@@ -455,7 +457,7 @@ struct IrtIncNativeAdapter::Impl {
                  box.xl <= old.real_coord.get_x() && old.real_coord.get_x() <= box.xh &&
                  box.yl <= old.real_coord.get_y() && old.real_coord.get_y() <= box.yh;
         });
-        if (valid_ap && old.grid_coord == gc) {
+        if (valid_ap) {
           out.push_back(old);
           continue;
         }
@@ -531,6 +533,7 @@ bool IrtIncNativeAdapter::attach(const RoutingConfig& cfg) {
   impl_->eco_synthetic_nets.clear();
   impl_->orig_gr_net_count = gr_nets.size();
   impl_->attach_idb_write_epoch = design_.idbWriteEpoch();
+  impl_->mutated_gr_indices.clear();
   impl_->free_eco_gr_indices.clear();
   impl_->free_eco_gr_set.clear();
   impl_->snapshots.clear();
@@ -601,7 +604,8 @@ bool IrtIncNativeAdapter::handoffToDetailedRouter(bool run_detailed_route) {
     design_.flushDirtyToIdb(nullptr, &flushed_now);
   }
   const bool mutated =
-      flushed_now || (design_.isAttached() && design_.idbWriteEpoch() != impl_->attach_idb_write_epoch);
+      flushed_now || (design_.isAttached() && design_.idbWriteEpoch() != impl_->attach_idb_write_epoch) ||
+      !impl_->mutated_gr_indices.empty();
   if (mutated && design_.isAttached()) {
     if (auto* idb_design = dmInst->get_idb_design()) {
       idb_design->canonicalizeNetNames();
@@ -636,6 +640,7 @@ bool IrtIncNativeAdapter::handoffToDetailedRouter(bool run_detailed_route) {
   impl_->free_eco_gr_set.clear();
   impl_->eco_synthetic_nets.clear();
   impl_->orig_gr_net_count = 0;
+  impl_->mutated_gr_indices.clear();
 
   return RTI.finishDetailedRouteFromResidentGr(preserved_trees, mutated);
 }
@@ -713,6 +718,9 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
         irt::GRTree old_tree = gnet.release_tree();
         if (!old_tree.wire_list.empty() || !old_tree.via_list.empty()) {
           gnet.ripupUsage(grid, params, old_tree);
+          if (gidx < static_cast<int32_t>(impl_->orig_gr_net_count)) {
+            impl_->mutated_gr_indices.insert(gidx);
+          }
         }
         if (!design_.isNetAlive(nid) &&
             gidx >= static_cast<int32_t>(impl_->orig_gr_net_count)) {
@@ -774,6 +782,9 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
     }
 
     RTGR.incrementalRerouteNet(gr_nets[static_cast<size_t>(gidx)]);
+    if (gidx < static_cast<int32_t>(impl_->orig_gr_net_count)) {
+      impl_->mutated_gr_indices.insert(gidx);
+    }
     routed_gr_indices.emplace_back(nid, static_cast<size_t>(gidx));
     touched.insert(nid);
   }
@@ -864,6 +875,7 @@ RouteSnapshot IrtIncNativeAdapter::snapshotRoutes(std::span<const NetId> nets) {
       const auto& gnet = gr_nets[static_cast<size_t>(entry.gr_idx)];
       entry.had_tree = !gnet.get_tree().wire_list.empty() || !gnet.get_tree().via_list.empty();
       entry.is_clock = gnet.isClock();
+      entry.was_gr_mutated = impl_->mutated_gr_indices.contains(entry.gr_idx);
       entry.origin_net = gnet.get_origin_net();
       entry.pins = gnet.get_pin_list();
       entry.tree = gnet.get_tree();
@@ -927,6 +939,11 @@ bool IrtIncNativeAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
       if (entry.had_tree) {
         gnet.commitUsage(grid, params, entry.tree);
         gnet.set_tree(entry.tree);
+      }
+      if (entry.was_gr_mutated) {
+        impl_->mutated_gr_indices.insert(entry.gr_idx);
+      } else {
+        impl_->mutated_gr_indices.erase(entry.gr_idx);
       }
     }
     impl_->cached_trees[entry.net] = entry.route_tree_3d;
