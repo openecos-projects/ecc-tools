@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include "EXTLayerCoord.hpp"
 #include "LayerCoord.hpp"
 #include "Orientation.hpp"
+#include "PlanarRect.hpp"
 #include "RTHeader.hpp"
 #include "SortStatus.hpp"
 #include "ViaMasterIdx.hpp"
@@ -479,5 +481,29 @@ struct CmpAccessPoint
 
   bool operator()(const AccessPoint* a, const AccessPoint* b) const { return operator()(*a, *b); }
 };
+
+/// Compute relaxed pin-shrink insets for manufacturing-grid micro-shifted via
+/// landings when every strict cut-in-pin landing is clipped by adjacent obstacles.
+/// Keeps every inset non-negative so the via center stays strictly inside the pin
+/// span while allowing enough shift to clear via-enclosure overhang past the cut.
+inline std::array<int32_t, 4> computeCutMicroShiftInsets(const std::array<int32_t, 4>& cut_insets,
+                                                         const PlanarRect& enclosure,
+                                                         int32_t manufacture_grid)
+{
+  const int32_t mfg_grid = std::max(1, manufacture_grid);
+  const std::array<int32_t, 4> overhang{
+      std::max(0, -enclosure.get_ll_x() - cut_insets[0]),
+      std::max(0, -enclosure.get_ll_y() - cut_insets[1]),
+      std::max(0, enclosure.get_ur_x() - cut_insets[2]),
+      std::max(0, enclosure.get_ur_y() - cut_insets[3]),
+  };
+  std::array<int32_t, 4> relaxed = cut_insets;
+  for (size_t side = 0; side < 4; ++side) {
+    const int32_t cut_i = std::max(0, cut_insets[side]);
+    const int32_t max_shift = std::min(cut_i, std::max({mfg_grid, overhang[side], cut_i / 2}));
+    relaxed[side] = cut_i - max_shift;
+  }
+  return relaxed;
+}
 
 }  // namespace irt

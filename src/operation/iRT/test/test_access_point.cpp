@@ -63,5 +63,14 @@ int main()
   // An off-track primary is a deliberate choice of pin access and must stay the only option.
   const auto dropped = irt::selectTieredOnTrackCandidateAccessPoints(makeAccessPoint(290, 700, 500.0), on_track, on_track);
   assert(dropped.candidates.empty() && dropped.early_count == 0);
+
+  // Micro-shifted cut insets stay non-negative (via center inside pin) while
+  // granting enough freedom to clear via-enclosure overhang past a tight cut.
+  const auto relaxed = irt::computeCutMicroShiftInsets({45, 45, 45, 45}, irt::PlanarRect(-50, -85, 50, 85), 5);
+  assert(relaxed[0] == 23 && relaxed[2] == 23);
+  assert(relaxed[1] == 5 && relaxed[3] == 5);
+  const auto clamped = irt::computeCutMicroShiftInsets({10, 10, 10, 10}, irt::PlanarRect(-30, -12, 30, 12), 5);
+  assert(clamped[0] == 0 && clamped[2] == 0);
+  assert(clamped[1] == 5 && clamped[3] == 5);
   return 0;
 }

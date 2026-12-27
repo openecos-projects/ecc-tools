@@ -1156,7 +1156,7 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
   const int32_t bottom = config.bottom_routing_layer_idx;
   const int32_t top = config.top_routing_layer_idx;
   const PlanarRect* core_cell_bbox = pin.get_is_core() ? &pin.get_inst_bbox() : nullptr;
-  const auto generate = [&](bool use_selected_vias, PALandingTier tier) -> std::vector<AccessPoint> {
+  const auto generate = [&](bool use_selected_vias, PALandingTier tier, bool allow_cut_micro_shift = false) -> std::vector<AccessPoint> {
     for (const auto& [layer, shapes] : layers) {
       std::vector<PALegalShape> legal;
       auto mode = PALandingMode::kViaMaster;
@@ -1172,7 +1172,7 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
             continue;
           master = &vias[below].front();
         }
-        legal = getPlanarLegalShapeList(net_idx, shapes, master, mode, nullptr, tier, core_cell_bbox);
+        legal = getPlanarLegalShapeList(net_idx, shapes, master, mode, nullptr, tier, core_cell_bbox, allow_cut_micro_shift);
       } else {
         auto iter = _selected_via_master_list_map.find(layer);
         if (iter == _selected_via_master_list_map.end())
@@ -1184,7 +1184,7 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
                                                                                    : master->get_below_enclosure().get_layer_idx();
           if ((layer <= bottom && other < layer) || (layer >= top && other > layer))
             continue;
-          auto regions = getPlanarLegalShapeList(net_idx, shapes, master, mode, cache, tier, core_cell_bbox);
+          auto regions = getPlanarLegalShapeList(net_idx, shapes, master, mode, cache, tier, core_cell_bbox, allow_cut_micro_shift);
           legal.insert(legal.end(), regions.begin(), regions.end());
         }
       }
@@ -1211,6 +1211,11 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
     for (auto& [coord, ap] : merged)
       points.push_back(std::move(ap));
     pin.set_via_candidates_expanded(true);
+    if (points.empty()) {
+      // Before dropping to uncertified landings, allow bounded manufacturing-grid
+      // micro-shifts inside the pin span with full obstacle/cut-spacing certification.
+      points = generate(true, PALandingTier::kCutInPin, /*allow_cut_micro_shift=*/true);
+    }
     if (points.empty()) {
       // Only a full-enclosure landing can be retained after failed clipping.
       points = generate(true, PALandingTier::kUncertifiedFallback);
@@ -1314,7 +1319,7 @@ std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, in
 
 std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* via_master,
                                                                PALandingMode mode, APGeometryCache* cache, PALandingTier tier,
-                                                               const PlanarRect* core_cell_bbox)
+                                                               const PlanarRect* core_cell_bbox, bool allow_cut_micro_shift)
 {
   if (pin_shape_list.empty()) {
     RTLOG.error(Loc::current(), "The pin_shape_list is empty!");
@@ -1346,6 +1351,9 @@ std::vector<PALegalShape> PinAccessor::getPlanarLegalShapeList(int32_t curr_net_
       insets[1] = std::max(insets[1], -cut.get_ll_y());
       insets[2] = std::max(insets[2], cut.get_ur_x());
       insets[3] = std::max(insets[3], cut.get_ur_y());
+    }
+    if (cut_only && allow_cut_micro_shift) {
+      insets = computeCutMicroShiftInsets(insets, enclosure, RTDM.getDatabase().get_manufacture_grid());
     }
   }
   const bool enclosure_contained_in_pin = !cut_only;
