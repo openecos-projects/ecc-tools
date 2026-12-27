@@ -28,48 +28,12 @@
 #include "Monitor.hpp"
 #include "PDNGenerator.hpp"
 #include "PGGeometry.hpp"
+#include "PGModel.hpp"
 #include "PGSegment.hpp"
 #include "PlanarRect.hpp"
 #include "Utility.hpp"
 
 namespace ifp {
-
-struct PGConnectivity
-{
-  explicit PGConnectivity(int32_t segment_num) : _parent_list(segment_num), _size_list(segment_num, 1)
-  {
-    for (int32_t idx = 0; idx < segment_num; idx++) {
-      _parent_list[idx] = idx;
-    }
-  }
-  ~PGConnectivity() = default;
-  // function
-  int32_t getRoot(int32_t idx)
-  {
-    while (_parent_list[idx] != idx) {
-      _parent_list[idx] = _parent_list[_parent_list[idx]];
-      idx = _parent_list[idx];
-    }
-    return idx;
-  }
-  void connect(int32_t first, int32_t second)
-  {
-    first = getRoot(first);
-    second = getRoot(second);
-    if (first == second) {
-      return;
-    }
-    if (_size_list[first] < _size_list[second]) {
-      std::swap(first, second);
-    }
-    _parent_list[second] = first;
-    _size_list[first] += _size_list[second];
-  }
-
- private:
-  std::vector<int32_t> _parent_list;
-  std::vector<int32_t> _size_list;
-};
 
 struct PGRepairGroup
 {
@@ -109,7 +73,8 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
   for (size_t i = 0; i < segments.size(); ++i) {
     if (!supplied[i] && segments[i].get_type() == PGSegmentType::kFollowPin && segments[i].is_horizontal()) {
       isolated_rails.insert(segments[i].get_layer_name());
-    } else if (supplied[i] && segments[i].get_type() == PGSegmentType::kStripe && segments[i].is_horizontal()) {
+    } else if (supplied[i] && (segments[i].get_type() == PGSegmentType::kStripe || segments[i].get_type() == PGSegmentType::kRing)
+               && segments[i].is_horizontal()) {
       supplied_stripes.insert(segments[i].get_layer_name());
     }
   }
@@ -179,7 +144,8 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
   SupplyStripes supplies;
   for (size_t index = 0; index < segments.size(); ++index) {
     const auto& stripe = segments[index];
-    if (supplied[index] && stripe.get_type() == PGSegmentType::kStripe && stripe.get_layer_name() == top_layer_name && stripe.is_horizontal()) {
+    if (supplied[index] && (stripe.get_type() == PGSegmentType::kStripe || stripe.get_type() == PGSegmentType::kRing)
+        && stripe.get_layer_name() == top_layer_name && stripe.is_horizontal()) {
       supplies[stripe.get_net_name()].push_back(wireRect(stripe));
     }
   }
@@ -222,6 +188,7 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
     FPDM.getDatabase().get_pg_segment_list().push_back(candidate);
   }
   buildLayerConnect(pg_model);
+  connectRingMeshCrossings(pg_model);
   repairDisconnectedSupplyStripes(pg_model);
 }
 
@@ -1403,14 +1370,42 @@ std::vector<bool> PDNGenerator::getSupplyReachability(const PGModel& pg_model, b
   PGConnectivity connectivity = buildPGConnectivity();
   std::set<int32_t> supply_root_set;
   const std::string& supply_layer = pg_model.get_power_layer_pair().get_second_layer_name();
+  const bool has_rings = !pg_model.get_ring_groups().empty();
+  std::map<std::string, int32_t> top_order_by_net;
+  if (has_rings) {
+    // Select each net's highest supply-conductor layer (ring or stripe) as root.
+    for (const PGSegment& segment : segments) {
+      if (segment.get_type() != PGSegmentType::kStripe && segment.get_type() != PGSegmentType::kRing) {
+        continue;
+      }
+      const RoutingLayer* rl = findRoutingLayer(segment.get_layer_name());
+      if (rl != nullptr) {
+        auto [it, inserted] = top_order_by_net.try_emplace(segment.get_net_name(), rl->get_order());
+        if (!inserted) {
+          it->second = std::max(it->second, rl->get_order());
+        }
+      }
+    }
+  }
+  auto is_supply_conductor = [&](const PGSegment& segment) {
+    if (has_rings) {
+      if (segment.get_type() != PGSegmentType::kStripe && segment.get_type() != PGSegmentType::kRing) {
+        return false;
+      }
+      const RoutingLayer* rl = findRoutingLayer(segment.get_layer_name());
+      const auto it = top_order_by_net.find(segment.get_net_name());
+      return rl != nullptr && it != top_order_by_net.end() && rl->get_order() == it->second;
+    }
+    return segment.get_type() == PGSegmentType::kStripe && (supply_layer.empty() || segment.get_layer_name() == supply_layer);
+  };
+
   std::string unused_supply_name;
   std::string unused_bridge_name;
   const bool enforce_single = single_component_per_net && hasOrthogonalStripePair(pg_model, unused_supply_name, unused_bridge_name);
 
   if (!enforce_single) {
     for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
-      const PGSegment& segment = segments[idx];
-      if (segment.get_type() == PGSegmentType::kStripe && (supply_layer.empty() || segment.get_layer_name() == supply_layer)) {
+      if (is_supply_conductor(segments[idx])) {
         supply_root_set.insert(connectivity.getRoot(idx));
       }
     }
@@ -1438,8 +1433,8 @@ std::vector<bool> PDNGenerator::getSupplyReachability(const PGModel& pg_model, b
         st.has_load = true;
       } else if (segment.get_type() == PGSegmentType::kFollowPin || (segment.get_type() == PGSegmentType::kVia && segment.is_macro_pin_via())) {
         st.has_load = true;
-      } else if (segment.get_type() == PGSegmentType::kStripe) {
-        if (segment.get_layer_name() == supply_layer) {
+      } else if (segment.get_type() == PGSegmentType::kStripe || segment.get_type() == PGSegmentType::kRing) {
+        if (is_supply_conductor(segment)) {
           ++st.supply_stripe_count;
         } else {
           st.has_cross_layer_stripe = true;
@@ -2236,37 +2231,65 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
     return;
   }
 
-  // PGSourceMode::kMesh: emit top-layer stripe intersection points only.
+  // PGSourceMode::kMesh: emit top-layer stripe intersection points; fall back
+  // to dual-layer ring corner vias when rings are the sole top supply pair.
+  auto& source_layers = pg_model.get_power_net_source_layer_map();
+  source_layers.clear();
   const auto& pair = pg_model.get_power_layer_pair();
   if (!pair.get_first_layer_name().empty() && !pair.get_second_layer_name().empty()) {
     const bool technology_rules = hasTechnologyViaRules();
-    PGGeometryIndex stripes(10 * micron_dbu);
-    for (auto& segment : database.get_pg_segment_list()) {
-      if (segment.get_type() == PGSegmentType::kStripe
-          && (segment.get_layer_name() == pair.get_first_layer_name() || segment.get_layer_name() == pair.get_second_layer_name())) {
-        addPGSegmentGeometry(stripes, database, segment, technology_rules);
-      }
-    }
-    for (auto& via : database.get_pg_segment_list()) {
-      if (via.get_type() != PGSegmentType::kVia || via.get_bottom_layer_name() != pair.get_first_layer_name()
-          || via.get_top_layer_name() != pair.get_second_layer_name()) {
-        continue;
-      }
-      const auto net = database.get_pg_net_name_to_idx_map().find(via.get_net_name());
-      if (net == database.get_pg_net_name_to_idx_map().end()) {
-        continue;
-      }
-      const int32_t net_id = net->second;
-      bool touches_bottom = false;
-      bool touches_top = false;
-      for (const auto& shape : viaLayerShapes(via, technology_rules)) {
-        if (stripes.touching(shape.get_layer_name(), shape).contains(net_id)) {
-          touches_bottom |= shape.get_layer_name() == pair.get_first_layer_name();
-          touches_top |= shape.get_layer_name() == pair.get_second_layer_name();
+    auto collect_pair_vias = [&](PGSegmentType conductor_type) {
+      PGGeometryIndex conductors(10 * micron_dbu);
+      for (auto& segment : database.get_pg_segment_list()) {
+        if (segment.get_type() == conductor_type
+            && (segment.get_layer_name() == pair.get_first_layer_name() || segment.get_layer_name() == pair.get_second_layer_name())) {
+          addPGSegmentGeometry(conductors, database, segment, technology_rules);
         }
       }
-      if (touches_bottom && touches_top) {
-        mesh_coords[via.get_net_name()].emplace(via.get_start_x(), via.get_start_y());
+      for (auto& via : database.get_pg_segment_list()) {
+        if (via.get_type() != PGSegmentType::kVia || via.get_bottom_layer_name() != pair.get_first_layer_name()
+            || via.get_top_layer_name() != pair.get_second_layer_name()) {
+          continue;
+        }
+        const auto net = database.get_pg_net_name_to_idx_map().find(via.get_net_name());
+        if (net == database.get_pg_net_name_to_idx_map().end()) {
+          continue;
+        }
+        const int32_t net_id = net->second;
+        bool touches_bottom = false;
+        bool touches_top = false;
+        for (const auto& shape : viaLayerShapes(via, technology_rules)) {
+          if (conductors.touching(shape.get_layer_name(), shape).contains(net_id)) {
+            touches_bottom |= shape.get_layer_name() == pair.get_first_layer_name();
+            touches_top |= shape.get_layer_name() == pair.get_second_layer_name();
+          }
+        }
+        if (touches_bottom && touches_top) {
+          mesh_coords[via.get_net_name()].emplace(via.get_start_x(), via.get_start_y());
+          source_layers[via.get_net_name()] = pair.get_second_layer_name();
+        }
+      }
+    };
+    collect_pair_vias(PGSegmentType::kStripe);
+    if (mesh_coords.empty() && !pg_model.get_ring_groups().empty()) {
+      collect_pair_vias(PGSegmentType::kRing);
+    }
+  }
+  if (!pg_model.get_ring_groups().empty()) {
+    for (const auto& group : pg_model.get_ring_groups()) {
+      for (const std::string& net_name : group.nets) {
+        if (mesh_coords.contains(net_name) && !mesh_coords[net_name].empty()) {
+          continue;
+        }
+        for (const auto& corner : group.corners) {
+          if (corner.net_name != net_name) {
+            continue;
+          }
+          const int32_t cx = (corner.overlap.get_ll_x() + corner.overlap.get_ur_x()) / 2;
+          const int32_t cy = (corner.overlap.get_ll_y() + corner.overlap.get_ur_y()) / 2;
+          mesh_coords[net_name].emplace(cx, cy);
+          source_layers[net_name] = corner.top_layer;
+        }
       }
     }
   }
@@ -2274,10 +2297,12 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
   power_file->precision(std::numeric_limits<double>::digits10);
   FPUTIL.pushStream(power_file, "# name x_um y_um layer net\n");
   for (auto& [net_name, coord_set] : pg_model.get_power_net_coord_map()) {
+    const auto layer_it = source_layers.find(net_name);
+    const std::string& layer_name
+        = (layer_it != source_layers.end() && !layer_it->second.empty()) ? layer_it->second : pg_model.get_power_layer_pair().get_second_layer_name();
     int32_t source_idx = 0;
     for (const auto& [x, y] : coord_set) {
-      FPUTIL.pushStream(power_file, net_name, "_", source_idx++, " ", x / 1.0 / micron_dbu, " ", y / 1.0 / micron_dbu, " ",
-                        pg_model.get_power_layer_pair().get_second_layer_name(), " ", net_name, "\n");
+      FPUTIL.pushStream(power_file, net_name, "_", source_idx++, " ", x / 1.0 / micron_dbu, " ", y / 1.0 / micron_dbu, " ", layer_name, " ", net_name, "\n");
     }
   }
   power_file->flush();

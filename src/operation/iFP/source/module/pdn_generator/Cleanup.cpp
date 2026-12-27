@@ -665,7 +665,7 @@ void PDNGenerator::pruneRedundantStripes(const PGModel& pg_model)
   std::map<std::pair<std::string, std::string>, std::set<std::string>> lower_mesh_layers;
   std::set<std::pair<std::string, std::string>> stripe_net_layers;
   for (const PGSegment& segment : segments) {
-    if (segment.get_type() == PGSegmentType::kStripe && !dedicated_nets.contains(segment.get_net_name())) {
+    if ((segment.get_type() == PGSegmentType::kStripe || segment.get_type() == PGSegmentType::kRing) && !dedicated_nets.contains(segment.get_net_name())) {
       stripe_net_layers.emplace(segment.get_net_name(), segment.get_layer_name());
     }
   }
@@ -1053,7 +1053,8 @@ void PDNGenerator::pruneRedundantStripes(const PGModel& pg_model)
           if (!needs_supply_check) {
             return;
           }
-          if (!has_supply_stripe && segments[u].get_type() == PGSegmentType::kStripe && segments[u].get_layer_name() == supply_top_layer) {
+          if (!has_supply_stripe && (segments[u].get_type() == PGSegmentType::kStripe || segments[u].get_type() == PGSegmentType::kRing)
+              && segments[u].get_layer_name() == supply_top_layer) {
             has_supply_stripe = true;
           }
           if (!has_supply_via && via_is_supply_ref[u]) {

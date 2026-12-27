@@ -22,6 +22,7 @@
 #include "PGGlobalConnect.hpp"
 #include "PGLayerPair.hpp"
 #include "PGRail.hpp"
+#include "PGRing.hpp"
 #include "PGStripe.hpp"
 #include "PlacementMode.hpp"
 #include "PlacementOrientation.hpp"
@@ -119,6 +120,7 @@ class Config
   std::vector<std::string> pg_access_layer_list;
   std::vector<PGRail> pg_rail_list;                        // optional
   std::vector<PGStripe> pg_stripe_list;                    // optional
+  std::vector<PGRing> pg_ring_list;                        // optional
   std::vector<PGLayerPair> pg_layer_pair_list;             // optional
   std::string tapcell_name;                                // optional
   double tap_distance_micron;                              // optional

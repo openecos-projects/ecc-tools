@@ -249,6 +249,25 @@ void DataManager::printConfig()
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "stripe: ", pg_stripe.get_layer_name(), ", width: ", pg_stripe.get_width_micron(),
                ", pitch: ", pg_stripe.get_pitch_micron(), ", offset: ", pg_stripe.get_offset_micron());
   }
+  for (const PGRing& pg_ring : _config.pg_ring_list) {
+    std::string layers_desc = "{";
+    for (size_t idx = 0; idx < pg_ring.get_layers().size(); ++idx) {
+      if (idx != 0) {
+        layers_desc += ", ";
+      }
+      const auto& layer = pg_ring.get_layers()[idx];
+      layers_desc += layer.routing_layer_name + "(w=" + std::to_string(layer.width_micron);
+      if (layer.has_spacing) {
+        layers_desc += ",s=" + std::to_string(layer.spacing_micron);
+      }
+      layers_desc += ")";
+    }
+    layers_desc += "}";
+    const auto& offs = pg_ring.get_offsets_micron();
+    FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "ring: ", pg_ring.get_name(), ", layers: ", layers_desc,
+               ", offset_mode: ", pg_ring.get_offset_mode() == PGRingOffsetMode::kCore ? "core" : "pad", ", offsets: {", offs[0], " ", offs[1], " ", offs[2],
+               " ", offs[3], "}");
+  }
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "phy_insert");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "well_tap: ", _config.tapcell_name, ", interval: ", _config.tap_distance_micron);

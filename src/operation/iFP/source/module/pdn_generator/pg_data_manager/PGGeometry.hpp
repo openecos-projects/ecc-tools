@@ -125,7 +125,8 @@ class PGGeometryIndex
     if (layer_it == _layers.end()) {
       return true;
     }
-    PlanarRect query(rect.get_ll_x() - spacing, rect.get_ll_y() - spacing, rect.get_ur_x() + spacing, rect.get_ur_y() + spacing);
+    const int32_t query_bound = std::max(std::max(0, spacing), maxObstacleSpacing(layer));
+    const PlanarRect query(rect.get_ll_x() - query_bound, rect.get_ll_y() - query_bound, rect.get_ur_x() + query_bound, rect.get_ur_y() + query_bound);
     bool clear = true;
     visit(query, [&](int32_t x, int32_t y) {
       if (!clear) {
@@ -139,11 +140,12 @@ class PGGeometryIndex
         if (obstacle.group_id >= 0 && _retired.contains(obstacle.group_id))
           continue;
         const auto& box = obstacle.rect;
+        const int32_t req = std::max(spacing, obstacle.required_spacing);
         // Callers may authorize their own OBS on the active pin layer.
         // Signal pins and foreign PG pins carry no exemptible owner.
         const bool ignored_obstruction = ignore_owner >= 0 && obstacle.owner == ignore_owner && obstacle.net < 0;
-        if (obstacle.net != net && !ignored_obstruction && std::max(query.get_ll_x(), box.get_ll_x()) < std::min(query.get_ur_x(), box.get_ur_x())
-            && std::max(query.get_ll_y(), box.get_ll_y()) < std::min(query.get_ur_y(), box.get_ur_y())) {
+        if (obstacle.net != net && !ignored_obstruction && std::max(rect.get_ll_x() - req, box.get_ll_x()) < std::min(rect.get_ur_x() + req, box.get_ur_x())
+            && std::max(rect.get_ll_y() - req, box.get_ll_y()) < std::min(rect.get_ur_y() + req, box.get_ur_y())) {
           // Independent IO paths may meet inside their destination stripe.
           // An overlapping trunk outside that stripe is still rejected.
           if (shared_contact) {
@@ -168,8 +170,8 @@ class PGGeometryIndex
             bool separated = true;
             for (const auto& a : outside_contact(rect)) {
               for (const auto& b : outside_contact(box)) {
-                if (a.get_ll_x() - spacing < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() + spacing && a.get_ll_y() - spacing < b.get_ur_y()
-                    && b.get_ll_y() < a.get_ur_y() + spacing)
+                if (a.get_ll_x() - req < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() + req && a.get_ll_y() - req < b.get_ur_y()
+                    && b.get_ll_y() < a.get_ur_y() + req)
                   separated = false;
               }
             }

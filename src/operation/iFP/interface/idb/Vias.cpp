@@ -292,6 +292,9 @@ inline bool extendStripeEnds(std::vector<PGSegment*>& line_segment_list, int32_t
 {
   bool covered = false;
   for (PGSegment* line_segment : line_segment_list) {
+    if (line_segment->get_type() == PGSegmentType::kRing) {
+      continue;
+    }
     if (line_segment->is_vertical()) {
       if (enclosure_ll_x < line_segment->get_ll_x() || line_segment->get_ur_x() < enclosure_ur_x || line_segment->get_ur_y() < enclosure_ll_y
           || enclosure_ur_y < line_segment->get_ll_y()) {
@@ -361,7 +364,7 @@ void extendStripesForVias(std::vector<PGSegment>& pg_segment_list, size_t& adjus
   };
   std::map<std::string, LayerStripeIndex> stripe_index_by_net_layer;
   for (PGSegment& pg_segment : pg_segment_list) {
-    if (!pg_segment.is_line() || pg_segment.get_type() == PGSegmentType::kFollowPin) {
+    if (!pg_segment.is_line() || pg_segment.get_type() == PGSegmentType::kFollowPin || pg_segment.get_type() == PGSegmentType::kRing) {
       continue;
     }
     const std::string pg_net_layer_key = FPUTIL.getString(pg_segment.get_net_name(), "|", pg_segment.get_layer_name());

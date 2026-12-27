@@ -1076,6 +1076,9 @@ void FPInterface::outputPGSegmentList()
       case PGSegmentType::kFollowPin:
         shape = idb::IdbWireShapeType::kFollowPin;
         break;
+      case PGSegmentType::kRing:
+        shape = idb::IdbWireShapeType::kRing;
+        break;
       case PGSegmentType::kBlockWire:
         shape = idb::IdbWireShapeType::kBlockWire;
         break;

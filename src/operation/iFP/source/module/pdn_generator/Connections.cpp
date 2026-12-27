@@ -60,8 +60,9 @@ void PDNGenerator::mergeOverlappingViaStacks()
   std::map<ViaKey, std::vector<size_t>> groups;
   for (size_t index = 0; index < segments.size(); ++index) {
     const PGSegment& segment = segments[index];
-    if (segment.get_type() != PGSegmentType::kVia || !segment.get_generated() || segment.is_macro_pin_via() || segment.get_via_width() <= 0
-        || segment.get_via_height() <= 0 || !database.get_pg_net_name_to_idx_map().contains(segment.get_net_name())) {
+    if (segment.get_type() != PGSegmentType::kVia || !segment.get_generated() || segment.is_macro_pin_via() || segment.is_mandatory_ring_via()
+        || segment.get_via_width() <= 0 || segment.get_via_height() <= 0
+        || !database.get_pg_net_name_to_idx_map().contains(segment.get_net_name())) {
       continue;
     }
     groups[{segment.get_net_name(), segment.get_bottom_layer_name(), segment.get_top_layer_name(), segment.get_cut_layer_name()}].push_back(index);
@@ -246,22 +247,37 @@ void PDNGenerator::mergeOverlappingViaStacks()
 void PDNGenerator::initPowerLayerPair(PGModel& pg_model)
 {
   std::map<int32_t, std::string> stripe_layer_map;
+  std::map<int32_t, std::string> ring_layer_map;
   for (PGSegment& pg_segment : FPDM.getDatabase().get_pg_segment_list()) {
-    if (pg_segment.get_type() != PGSegmentType::kStripe) {
+    if (pg_segment.get_type() != PGSegmentType::kStripe && pg_segment.get_type() != PGSegmentType::kRing) {
       continue;
     }
     RoutingLayer* routing_layer = findRoutingLayer(pg_segment.get_layer_name());
     if (routing_layer != nullptr) {
-      stripe_layer_map[routing_layer->get_order()] = routing_layer->get_name();
+      if (pg_segment.get_type() == PGSegmentType::kStripe) {
+        stripe_layer_map[routing_layer->get_order()] = routing_layer->get_name();
+      } else {
+        ring_layer_map[routing_layer->get_order()] = routing_layer->get_name();
+      }
     }
   }
-  if (stripe_layer_map.size() < 2) {
+  const auto& chosen = stripe_layer_map.size() >= 2 ? stripe_layer_map : ring_layer_map;
+  if (chosen.size() >= 2) {
+    auto layer_iter = chosen.rbegin();
+    pg_model.get_power_layer_pair().set_second_layer_name(layer_iter->second);
+    ++layer_iter;
+    pg_model.get_power_layer_pair().set_first_layer_name(layer_iter->second);
     return;
   }
-  std::map<int32_t, std::string>::reverse_iterator layer_iter = stripe_layer_map.rbegin();
-  pg_model.get_power_layer_pair().set_second_layer_name(layer_iter->second);
-  layer_iter++;
-  pg_model.get_power_layer_pair().set_first_layer_name(layer_iter->second);
+  // Mixed single-stripe + ring fallback.
+  std::map<int32_t, std::string> combined = stripe_layer_map;
+  combined.insert(ring_layer_map.begin(), ring_layer_map.end());
+  if (combined.size() >= 2) {
+    auto layer_iter = combined.rbegin();
+    pg_model.get_power_layer_pair().set_second_layer_name(layer_iter->second);
+    ++layer_iter;
+    pg_model.get_power_layer_pair().set_first_layer_name(layer_iter->second);
+  }
 }
 
 void PDNGenerator::buildLayerConnect(PGModel& pg_model)
@@ -279,11 +295,10 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
     if (!segment.is_line()) {
       continue;
     }
-    // IO-core connections are closed on their own pin layer.  Inserting a via
-    // at every IOWIRE crossing with another PG layer would create redundant,
-    // tightly packed via arrays along the core boundary.  Layer-change IO
-    // connections are handled explicitly in buildIOCoreConnect().
-    if (segment.get_type() == PGSegmentType::kIoWire) {
+    // IO-core connections are closed on their own pin layer.  Ring corners and
+    // ring-to-mesh attachments are owned exclusively by buildMandatoryRingConnections
+    // / connectRingMeshCrossings so ring-side via containment is always enforced.
+    if (segment.get_type() == PGSegmentType::kIoWire || segment.get_type() == PGSegmentType::kRing) {
       continue;
     }
     by_net_layer[{segment.get_net_name(), segment.get_layer_name()}].push_back(index);
@@ -2390,6 +2405,20 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     add_band_lanes(core.get_ur_x(), io_inner.get_ur_x(), true, 6);
     add_band_lanes(io_inner.get_ll_y(), core.get_ll_y(), false, 6);
     add_band_lanes(core.get_ur_y(), io_inner.get_ur_y(), false, 6);
+
+    // Ring-straddling transition lanes so dedicated analog routes can change layer
+    // immediately outside and inside core power rings without cutting them.
+    for (const auto& ring_group : pg_model.get_ring_groups()) {
+      const int32_t ring_clear = FPUTIL.alignUp(hw + max_layer_sp + grid, grid);
+      push_x(ring_group.outer_outline.get_ll_x() - ring_clear);
+      push_x(ring_group.outer_outline.get_ur_x() + ring_clear);
+      push_y(ring_group.outer_outline.get_ll_y() - ring_clear);
+      push_y(ring_group.outer_outline.get_ur_y() + ring_clear);
+      push_x(ring_group.inner_outline.get_ll_x() + ring_clear);
+      push_x(ring_group.inner_outline.get_ur_x() - ring_clear);
+      push_y(ring_group.inner_outline.get_ll_y() + ring_clear);
+      push_y(ring_group.inner_outline.get_ur_y() - ring_clear);
+    }
 
     // Macro halo lanes on all 4 sides of the target macro.
     const PlanarRect halo = compute_macro_routing_halo(*task.macro_inst);

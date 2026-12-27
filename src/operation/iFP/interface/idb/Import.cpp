@@ -273,7 +273,9 @@ void FPInterface::wrapDBInfo()
       auto& row = rows.emplace_back();
       row.set_name(source->get_name());
       row.set_site_name(source->get_site()->get_name());
+      row.set_site_origin_x(box->get_low_x());
       row.set_y(box->get_low_y());
+      row.set_orient(wrapPlacementOrientation(source->get_orient()));
       row.set_rect(box->get_low_x(), box->get_low_y(), box->get_high_x(), box->get_high_y());
     }
   }

@@ -196,7 +196,7 @@ inline std::vector<PlanarRect> subtractPinsFromObstruction(const PlanarRect& obs
 
 inline void collectIOCorePortTasks(Database& database, const Config& config, const PGPinBindings& bindings, std::map<int32_t, IOStripeMap>& stripe_targets,
                                    PGGeometryIndex& geometry, PGCutGeometryIndex& cut_geometry, bool technology_rules, std::vector<IOPortTask>& tasks,
-                                   std::vector<IOCoreFailure>& failures)
+                                   std::vector<IOCoreFailure>& failures, const std::map<int32_t, IOStripeMap>* ring_targets = nullptr)
 {
   indexPlacedInstanceCutGeometry(cut_geometry, database);
   for (auto& segment : database.get_pg_segment_list())
@@ -254,7 +254,11 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         continue;
       }
       if (!io_master) {
-        geometry.add(shape.get_layer_name(), shape, -1);
+        if (ring_targets != nullptr && shape.get_obs_spacing() > 0) {
+          geometry.addSpaced(shape.get_layer_name(), shape, -1, -1, shape.get_obs_spacing());
+        } else {
+          geometry.add(shape.get_layer_name(), shape, -1);
+        }
         continue;
       }
       std::vector<PlanarRect> obs_pieces{PlanarRect(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y())};
@@ -285,32 +289,57 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         }
       }
       for (const PlanarRect& piece : obs_pieces) {
-        geometry.add(shape.get_layer_name(), piece, -1);
+        if (ring_targets != nullptr && shape.get_obs_spacing() > 0) {
+          geometry.addSpaced(shape.get_layer_name(), piece, -1, -1, shape.get_obs_spacing());
+        } else {
+          geometry.add(shape.get_layer_name(), piece, -1);
+        }
       }
     }
   }
 
-  auto outermost_rail_outside_core = [&](DieSide side, const std::map<std::string, std::vector<InstancePinShape>>& rails) {
+  auto outermost_rail_outside_core = [&](DieSide side, const std::map<std::string, std::vector<InstancePinShape>>& rails, const IOStripeMap* net_rings) {
     const auto& core = database.get_core();
     const bool normal_x = side == DieSide::kLeft || side == DieSide::kRight;
-    const int32_t core_low = normal_x ? core.get_ll_y() : core.get_ll_x();
-    const int32_t core_high = normal_x ? core.get_ur_y() : core.get_ur_x();
+    int32_t reach_low = normal_x ? core.get_ll_y() : core.get_ll_x();
+    int32_t reach_high = normal_x ? core.get_ur_y() : core.get_ur_x();
+    const bool has_ring_target = net_rings != nullptr && !net_rings->empty();
+    if (has_ring_target) {
+      for (const auto& [layer_name, layer_targets] : *net_rings) {
+        for (const auto& t : layer_targets) {
+          const bool parallel = normal_x ? t.segment.is_vertical() : t.segment.is_horizontal();
+          if (!parallel) {
+            continue;
+          }
+          const PlanarRect box = wireRect(t.segment);
+          reach_low = std::min(reach_low, normal_x ? box.get_ll_y() : box.get_ll_x());
+          reach_high = std::max(reach_high, normal_x ? box.get_ur_y() : box.get_ur_x());
+        }
+      }
+    }
+    bool any_layer_reaches = false;
+    bool has_valid_layer = false;
     for (const auto& [layer_name, layer_rails] : rails) {
       if (!has_routing_layer(layer_name)) {
         continue;
       }
+      has_valid_layer = true;
       bool layer_reaches_core = false;
       for (const auto& rail : layer_rails) {
         const int32_t rail_low = normal_x ? rail.get_ll_y() : rail.get_ll_x();
         const int32_t rail_high = normal_x ? rail.get_ur_y() : rail.get_ur_x();
-        if (std::max(rail_low, core_low) <= std::min(rail_high, core_high)) {
+        if (std::max(rail_low, reach_low) <= std::min(rail_high, reach_high)) {
           layer_reaches_core = true;
           break;
         }
       }
-      if (!layer_reaches_core) {
+      any_layer_reaches |= layer_reaches_core;
+      if ((!has_ring_target || config.pg_io_core_connect.require_each_pin_layer) && !layer_reaches_core) {
         return true;
       }
+    }
+    if (has_ring_target && !config.pg_io_core_connect.require_each_pin_layer) {
+      return has_valid_layer && !any_layer_reaches;
     }
     return false;
   };
@@ -326,9 +355,16 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
     }
     const int32_t net_idx = net_it->second;
     const auto target_it = stripe_targets.find(net_idx);
+    const IOStripeMap* net_rings = nullptr;
+    if (ring_targets != nullptr) {
+      const auto ring_it = ring_targets->find(net_idx);
+      if (ring_it != ring_targets->end() && !ring_it->second.empty()) {
+        net_rings = &ring_it->second;
+      }
+    }
     const auto shape_it = placed_shapes.find(instance.get_name());
     const std::string terminal = instance.get_name() + "/" + instance.get_io_cell_pin_name();
-    if (target_it == stripe_targets.end() || target_it->second.empty()) {
+    if ((target_it == stripe_targets.end() || target_it->second.empty()) && net_rings == nullptr) {
       failures.push_back({terminal, "NO_SAME_NET_STRIPE"});
       continue;
     }
@@ -443,8 +479,9 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         continue;
       }
 
-      const bool outside_core = outermost_rail_outside_core(side, rails);
-      tasks.push_back({&instance, port, net_idx, side, &target_it->second, std::move(rails), {}, {}, 0, {}, outside_core});
+      const bool outside_core = outermost_rail_outside_core(side, rails, net_rings);
+      IOStripeMap* stripe_map = (target_it == stripe_targets.end() || target_it->second.empty()) ? nullptr : &target_it->second;
+      tasks.push_back({&instance, port, net_idx, side, stripe_map, std::move(rails), {}, {}, 0, {}, outside_core});
     }
   }
 }
@@ -460,7 +497,24 @@ struct IOCoreRouteStats
   int32_t stripe_inner_boundary_failures = 0;
 };
 
+struct IORingPortSummary
+{
+  std::string terminal;
+  std::string ring_name;
+  std::string target_layer;
+  std::string pin_layer;
+  std::string route_layer;
+  std::string strategy;
+  int32_t finger_count = 0;
+  int32_t finger_width = 0;
+  int32_t total_access_width = 0;
+  int32_t min_finger_spacing = 0;
+  int32_t step_via_cuts = 0;
+  int32_t target_via_cuts = 0;
+  std::string fallback_reason;
+};
+
 void reportIOCoreConnect(const Config& config, std::vector<IOPortTask>& tasks, std::vector<IOCoreFailure>& failures, const IOCoreRouteStats& stats,
-                         const std::vector<std::string>& contact_details);
+                         const std::vector<std::string>& contact_details, const std::vector<IORingPortSummary>& ring_summaries = {});
 
 }  // namespace ifp

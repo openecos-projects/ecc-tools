@@ -116,24 +116,143 @@ bool testLegacyMacroConfig(const std::string& directory)
          && passed;
 }
 
-bool testRemovedRingConfig(const std::string& directory)
+bool testRingConfigValidation(const std::string& directory)
 {
-  auto config = makeTestConfig();
   const std::string path = directory + "/ring.json";
   std::map<std::string, std::any> config_map{{"-config", path}};
   bool passed = true;
-  for (const auto& nets : {nlohmann::json::array(), nlohmann::json::array({"VDD", "VSS"})}) {
-    config["pdn_generator"]["ring"]
-        = {{"nets", nets}, {"horizontal_layer", "MET5"}, {"vertical_layer", "MET4"}, {"width_micron", 2.0}, {"spacing_micron", 2.0}, {"offset_micron", 5.0}};
+
+  auto expect_rejected = [&](const nlohmann::json& pdn_patch, const std::string& label) {
+    auto config = makeTestConfig();
+    config["pdn_generator"] = pdn_patch;
     std::ofstream(path) << config.dump();
     bool rejected = false;
     try {
       FPI.wrapConfig(config_map);
-    } catch (const std::runtime_error& error) {
-      rejected = std::string(error.what()).find("Unknown config key 'pdn_generator.ring'.") != std::string::npos;
+    } catch (const std::runtime_error&) {
+      rejected = true;
     }
-    passed = check(rejected, "Expected pdn_generator.ring to be rejected for nets=" + nets.dump()) && passed;
+    passed = check(rejected, "Expected pdn_generator.ring config to be rejected: " + label) && passed;
+  };
+
+  // Valid single unnamed ring + extend_to_ring: true on stripe and rail.
+  {
+    auto config = makeTestConfig();
+    config["pdn_generator"] = nlohmann::json::parse(R"({
+      "ring": [{
+        "layers": [
+          {"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0},
+          {"routing_layer_name": "M5", "width_micron": 2.5, "spacing_micron": 1.5}
+        ],
+        "core_offset_micron": 3.0
+      }],
+      "rail": [{"routing_layer_name": "M1", "width_micron": 0.3, "extend_to_ring": true}],
+      "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 1.0, "extend_to_ring": true}],
+      "connect_layers": [{"bottom_routing_layer_name": "M4", "top_routing_layer_name": "M5"}]
+    })");
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.pg_ring_list.size() == 1 && !cfg.pg_ring_list[0].has_explicit_name()
+                       && cfg.pg_ring_list[0].get_offset_mode() == PGRingOffsetMode::kCore
+                       && cfg.pg_ring_list[0].get_offsets_micron() == std::array<double, 4>{3.0, 3.0, 3.0, 3.0}
+                       && cfg.pg_ring_list[0].get_layers().size() == 2 && cfg.pg_rail_list[0].has_extend_to_ring()
+                       && cfg.pg_rail_list[0].get_extend_to_ring_name().empty() && cfg.pg_stripe_list[0].has_extend_to_ring()
+                       && cfg.pg_stripe_list[0].get_extend_to_ring_name().empty(),
+                   "Single unnamed ring + extend_to_ring=true did not parse cleanly")
+             && passed;
   }
+
+  // Valid multi-ring with explicit names, asymmetric pad_offset, single-net single-layer ring without spacing.
+  {
+    auto config = makeTestConfig();
+    config["pdn_generator"] = nlohmann::json::parse(R"({
+      "ring": [
+        {
+          "name": "inner",
+          "layers": [{"routing_layer_name": "M4", "width_micron": 2.0}],
+          "core_offset_micron": [1.0, 2.0, 3.0, 4.0],
+          "nets": ["VDD"]
+        },
+        {
+          "name": "outer",
+          "layers": [
+            {"routing_layer_name": "M5", "width_micron": 3.0, "spacing_micron": 2.0},
+            {"routing_layer_name": "M6", "width_micron": 3.0, "spacing_micron": 2.0}
+          ],
+          "pad_offset_micron": [5.0, 6.0, 7.0, 8.0],
+          "nets": ["VSS", "VDD"]
+        }
+      ],
+      "stripe": [{"routing_layer_name": "M5", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 1.0, "extend_to_ring": "outer"}]
+    })");
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.pg_ring_list.size() == 2 && cfg.pg_ring_list[0].get_name() == "inner" && cfg.pg_ring_list[1].get_name() == "outer"
+                       && cfg.pg_ring_list[0].get_offsets_micron() == std::array<double, 4>{1.0, 2.0, 3.0, 4.0}
+                       && cfg.pg_ring_list[1].get_offset_mode() == PGRingOffsetMode::kPad
+                       && cfg.pg_ring_list[1].get_offsets_micron() == std::array<double, 4>{5.0, 6.0, 7.0, 8.0}
+                       && cfg.pg_stripe_list[0].get_extend_to_ring_name() == "outer",
+                   "Multi-ring config did not parse cleanly")
+             && passed;
+  }
+
+  // Legacy object-shaped ring must be rejected.
+  expect_rejected(nlohmann::json::parse(R"({"ring": {"horizontal_layer": "M5", "vertical_layer": "M4", "width_micron": 2.0}})"),
+                  "legacy object-shaped ring");
+  // Missing offset or specifying both offsets.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}]}]})"),
+                  "missing offset");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0, "pad_offset_micron": 1.0}]})"),
+                  "both core and pad offset");
+  // Negative offset or wrong array length.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": -1.0}]})"),
+                  "negative offset");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": [1.0, 2.0]}]})"),
+                  "2-element offset array");
+  // Multi-ring missing explicit name or duplicate names.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [
+    {"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0},
+    {"layers": [{"routing_layer_name": "M5", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 2.0}
+  ]})"),
+                  "multi-ring without explicit names");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [
+    {"name": "dup", "layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0},
+    {"name": "dup", "layers": [{"routing_layer_name": "M5", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 2.0}
+  ]})"),
+                  "duplicate ring names");
+  // Ambiguous extend_to_ring=true with multiple rings, unknown target, or no rings.
+  expect_rejected(nlohmann::json::parse(R"({
+    "ring": [
+      {"name": "a", "layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0},
+      {"name": "b", "layers": [{"routing_layer_name": "M5", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 2.0}
+    ],
+    "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 10.0, "offset_micron": 1.0, "extend_to_ring": true}]
+  })"),
+                  "extend_to_ring=true with multiple rings");
+  expect_rejected(nlohmann::json::parse(R"({
+    "ring": [{"name": "a", "layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0}],
+    "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 10.0, "offset_micron": 1.0, "extend_to_ring": "missing"}]
+  })"),
+                  "unknown extend_to_ring name");
+  expect_rejected(nlohmann::json::parse(R"({
+    "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 10.0, "offset_micron": 1.0, "extend_to_ring": true}]
+  })"),
+                  "extend_to_ring with no ring");
+  // Missing spacing on multi-net ring, duplicate layer, single-layer extend_to_boundary, unknown key.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0}], "core_offset_micron": 1.0}]})"),
+                  "missing spacing_micron on multi-net ring");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [
+    {"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0},
+    {"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}
+  ], "core_offset_micron": 1.0}]})"),
+                  "duplicate layer inside ring");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0, "extend_to_boundary": true}]})"),
+                  "single-layer extend_to_boundary");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0, "bogus": 1}]})"),
+                  "unknown key inside ring");
+
   return passed;
 }
 
@@ -1385,7 +1504,7 @@ int main(int argc, char* argv[])
   ifp::DataManager::initInst();
   FPUTIL.createDir(directory);
   bool passed = ifp::testLegacyMacroConfig(directory);
-  passed = ifp::testRemovedRingConfig(directory) && passed;
+  passed = ifp::testRingConfigValidation(directory) && passed;
   passed = ifp::testPDNSourceModeConfig(directory) && passed;
   passed = ifp::testBondPadConfig(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;

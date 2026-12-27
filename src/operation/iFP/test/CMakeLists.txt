@@ -16,6 +16,7 @@
 # ***************************************************************************************
 add_executable(test_ifp_pdn_generator
     pdn/Mesh.cpp
+    pdn/Ring.cpp
     pdn/Repair.cpp
     pdn/Vias.cpp
     pdn/IOCore.cpp

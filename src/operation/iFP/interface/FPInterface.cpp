@@ -550,8 +550,8 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
     nlohmann::json& pdn_generator_json = config_json["pdn_generator"];
     checkKeys(pdn_generator_json,
-              {"global_connect", "rail", "stripe", "connect_layers", "core_power_net", "core_ground_net", "io_core_connect", "source_mode", "required_nets",
-               "connect_pads", "require_connected_pins", "access_layers"},
+              {"global_connect", "rail", "stripe", "ring", "connect_layers", "core_power_net", "core_ground_net", "io_core_connect", "source_mode",
+               "required_nets", "connect_pads", "require_connected_pins", "access_layers"},
               "pdn_generator");
     config.core_power_net = pdn_generator_json.value("core_power_net", "");
     config.core_ground_net = pdn_generator_json.value("core_ground_net", "");
@@ -603,21 +603,199 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       pg_connect.set_master_pattern(pg_connect_json.value("master_pattern", "*"));
       config.pg_connect_list.push_back(pg_connect);
     }
+    auto parse_extend_to_ring = [&](const nlohmann::json& item, const char* path, bool& enabled, std::string& target_name) {
+      if (!item.contains("extend_to_ring")) {
+        return;
+      }
+      const auto& val = item.at("extend_to_ring");
+      if (val.is_boolean()) {
+        enabled = val.get<bool>();
+        target_name.clear();
+      } else if (val.is_string()) {
+        target_name = val.get<std::string>();
+        if (target_name.empty()) {
+          FPLOG.error(Loc::current(), path, ".extend_to_ring must not be an empty string.");
+        }
+        enabled = true;
+      } else {
+        FPLOG.error(Loc::current(), path, ".extend_to_ring must be a boolean or a non-empty ring name string.");
+      }
+    };
+    auto parse_ring_offsets = [&](const nlohmann::json& val, const char* path) -> std::array<double, 4> {
+      if (val.is_number()) {
+        const double v = number(val, path, 0.0);
+        return {v, v, v, v};
+      }
+      if (val.is_array() && val.size() == 4) {
+        return {number(val[0], path, 0.0), number(val[1], path, 0.0), number(val[2], path, 0.0), number(val[3], path, 0.0)};
+      }
+      FPLOG.error(Loc::current(), path, " must be a non-negative number or a 4-element [left, bottom, right, top] array.");
+      return {0.0, 0.0, 0.0, 0.0};
+    };
     for (const nlohmann::json& pg_rail_json : optionalArray(pdn_generator_json, "rail", "pdn_generator")) {
-      checkKeys(pg_rail_json, {"routing_layer_name", "width_micron"}, "pdn_generator.rail[]");
+      checkKeys(pg_rail_json, {"routing_layer_name", "width_micron", "extend_to_ring"}, "pdn_generator.rail[]");
       PGRail pg_rail;
       pg_rail.set_layer_name(pg_rail_json["routing_layer_name"].get<std::string>());
       pg_rail.set_width_micron(number(pg_rail_json.at("width_micron"), "pdn_generator.rail[].width_micron", 0.0, false));
+      bool extend = false;
+      std::string extend_target;
+      parse_extend_to_ring(pg_rail_json, "pdn_generator.rail[]", extend, extend_target);
+      if (extend) {
+        if (extend_target.empty()) {
+          pg_rail.set_extend_to_ring(true);
+        } else {
+          pg_rail.set_extend_to_ring_name(std::move(extend_target));
+        }
+      }
       config.pg_rail_list.push_back(pg_rail);
     }
     for (const nlohmann::json& pg_stripe_json : optionalArray(pdn_generator_json, "stripe", "pdn_generator")) {
-      checkKeys(pg_stripe_json, {"routing_layer_name", "width_micron", "pitch_micron", "offset_micron"}, "pdn_generator.stripe[]");
+      checkKeys(pg_stripe_json, {"routing_layer_name", "width_micron", "pitch_micron", "offset_micron", "extend_to_ring"}, "pdn_generator.stripe[]");
       PGStripe pg_stripe;
       pg_stripe.set_layer_name(pg_stripe_json["routing_layer_name"].get<std::string>());
       pg_stripe.set_width_micron(number(pg_stripe_json.at("width_micron"), "pdn_generator.stripe[].width_micron", 0.0, false));
       pg_stripe.set_pitch_micron(number(pg_stripe_json.at("pitch_micron"), "pdn_generator.stripe[].pitch_micron", 0.0, false));
       pg_stripe.set_offset_micron(number(pg_stripe_json.at("offset_micron"), "pdn_generator.stripe[].offset_micron", 0.0));
+      bool extend = false;
+      std::string extend_target;
+      parse_extend_to_ring(pg_stripe_json, "pdn_generator.stripe[]", extend, extend_target);
+      if (extend) {
+        if (extend_target.empty()) {
+          pg_stripe.set_extend_to_ring(true);
+        } else {
+          pg_stripe.set_extend_to_ring_name(std::move(extend_target));
+        }
+      }
       config.pg_stripe_list.push_back(pg_stripe);
+    }
+    std::set<std::string> explicit_ring_names;
+    const auto& ring_array = optionalArray(pdn_generator_json, "ring", "pdn_generator");
+    for (size_t ring_idx = 0; ring_idx < ring_array.size(); ++ring_idx) {
+      const nlohmann::json& ring_json = ring_array[ring_idx];
+      checkKeys(ring_json, {"name", "layers", "core_offset_micron", "pad_offset_micron", "nets", "extend_to_boundary"}, "pdn_generator.ring[]");
+      PGRing pg_ring;
+      if (ring_json.contains("name")) {
+        if (!ring_json["name"].is_string() || ring_json["name"].get<std::string>().empty()) {
+          FPLOG.error(Loc::current(), "pdn_generator.ring[].name must be a non-empty string.");
+        }
+        const std::string name = ring_json["name"].get<std::string>();
+        if (!explicit_ring_names.insert(name).second) {
+          FPLOG.error(Loc::current(), "Duplicate pdn_generator.ring[].name '", name, "'.");
+        }
+        pg_ring.set_name(name, true);
+      } else {
+        pg_ring.set_name(FPUTIL.getString("ring_", ring_idx), false);
+      }
+      if (!ring_json.contains("layers") || !ring_json["layers"].is_array() || ring_json["layers"].empty() || ring_json["layers"].size() > 2) {
+        FPLOG.error(Loc::current(), "pdn_generator.ring[].layers must be an array of 1 or 2 layer objects.");
+      }
+      std::vector<PGRingLayer> ring_layers;
+      std::set<std::string> ring_layer_names;
+      for (const nlohmann::json& layer_json : ring_json["layers"]) {
+        checkKeys(layer_json, {"routing_layer_name", "width_micron", "spacing_micron"}, "pdn_generator.ring[].layers[]");
+        if (!layer_json.contains("routing_layer_name") || !layer_json["routing_layer_name"].is_string()
+            || layer_json["routing_layer_name"].get<std::string>().empty()) {
+          FPLOG.error(Loc::current(), "pdn_generator.ring[].layers[].routing_layer_name must be a non-empty string.");
+        }
+        PGRingLayer ring_layer;
+        ring_layer.routing_layer_name = layer_json["routing_layer_name"].get<std::string>();
+        if (!ring_layer_names.insert(ring_layer.routing_layer_name).second) {
+          FPLOG.error(Loc::current(), "Duplicate routing_layer_name '", ring_layer.routing_layer_name, "' inside pdn_generator.ring '", pg_ring.get_name(), "'.");
+        }
+        ring_layer.width_micron = number(layer_json.at("width_micron"), "pdn_generator.ring[].layers[].width_micron", 0.0, false);
+        if (layer_json.contains("spacing_micron")) {
+          ring_layer.spacing_micron = number(layer_json.at("spacing_micron"), "pdn_generator.ring[].layers[].spacing_micron", 0.0, false);
+          ring_layer.has_spacing = true;
+        }
+        ring_layers.push_back(std::move(ring_layer));
+      }
+      pg_ring.set_layers(std::move(ring_layers));
+
+      const bool has_core_offset = ring_json.contains("core_offset_micron");
+      const bool has_pad_offset = ring_json.contains("pad_offset_micron");
+      if (has_core_offset == has_pad_offset) {
+        FPLOG.error(Loc::current(), "pdn_generator.ring '", pg_ring.get_name(), "' must specify exactly one of core_offset_micron or pad_offset_micron.");
+      }
+      if (has_core_offset) {
+        pg_ring.set_offset_mode(PGRingOffsetMode::kCore);
+        pg_ring.set_offsets_micron(parse_ring_offsets(ring_json.at("core_offset_micron"), "pdn_generator.ring[].core_offset_micron"));
+      } else {
+        pg_ring.set_offset_mode(PGRingOffsetMode::kPad);
+        pg_ring.set_offsets_micron(parse_ring_offsets(ring_json.at("pad_offset_micron"), "pdn_generator.ring[].pad_offset_micron"));
+      }
+
+      if (ring_json.contains("nets")) {
+        if (!ring_json["nets"].is_array() || ring_json["nets"].empty()) {
+          FPLOG.error(Loc::current(), "pdn_generator.ring[].nets must be a non-empty array of net names.");
+        }
+        std::vector<std::string> nets;
+        std::set<std::string> seen_nets;
+        for (const auto& net_val : ring_json["nets"]) {
+          if (!net_val.is_string() || net_val.get<std::string>().empty()) {
+            FPLOG.error(Loc::current(), "pdn_generator.ring[].nets entries must be non-empty strings.");
+          }
+          const std::string net_name = net_val.get<std::string>();
+          if (!seen_nets.insert(net_name).second) {
+            FPLOG.error(Loc::current(), "Duplicate net '", net_name, "' in pdn_generator.ring '", pg_ring.get_name(), "'.");
+          }
+          nets.push_back(net_name);
+        }
+        pg_ring.set_nets(std::move(nets));
+      }
+
+      if (ring_json.contains("extend_to_boundary")) {
+        if (!ring_json["extend_to_boundary"].is_boolean()) {
+          FPLOG.error(Loc::current(), "pdn_generator.ring[].extend_to_boundary must be a boolean.");
+        }
+        pg_ring.set_extend_to_boundary(ring_json["extend_to_boundary"].get<bool>());
+      }
+      if (pg_ring.get_extend_to_boundary()) {
+        if (pg_ring.get_layers().size() == 1) {
+          FPLOG.error(Loc::current(), "pdn_generator.ring '", pg_ring.get_name(), "' cannot enable extend_to_boundary on a single-layer ring.");
+        }
+        if (pg_ring.get_offset_mode() == PGRingOffsetMode::kPad) {
+          FPLOG.error(Loc::current(), "pdn_generator.ring '", pg_ring.get_name(), "' cannot combine extend_to_boundary with pad_offset_micron.");
+        }
+      }
+
+      const bool multi_net = pg_ring.get_nets().empty() || pg_ring.get_nets().size() > 1;
+      if (multi_net) {
+        for (const auto& layer : pg_ring.get_layers()) {
+          if (!layer.has_spacing) {
+            FPLOG.error(Loc::current(), "pdn_generator.ring '", pg_ring.get_name(), "' layer '", layer.routing_layer_name,
+                        "' requires spacing_micron when the ring carries multiple nets.");
+          }
+        }
+      }
+      config.pg_ring_list.push_back(std::move(pg_ring));
+    }
+    if (config.pg_ring_list.size() > 1) {
+      for (const auto& ring : config.pg_ring_list) {
+        if (!ring.has_explicit_name()) {
+          FPLOG.error(Loc::current(), "Multiple pdn_generator.ring entries require an explicit unique 'name' on each ring.");
+        }
+      }
+    }
+    auto validate_extend_ref = [&](bool enabled, const std::string& target, const char* path) {
+      if (!enabled) {
+        return;
+      }
+      if (config.pg_ring_list.empty()) {
+        FPLOG.error(Loc::current(), path, ".extend_to_ring requires at least one pdn_generator.ring entry.");
+      }
+      if (target.empty()) {
+        if (config.pg_ring_list.size() != 1) {
+          FPLOG.error(Loc::current(), path, ".extend_to_ring=true is only valid with a single ring; specify the target ring name.");
+        }
+      } else if (!explicit_ring_names.contains(target)) {
+        FPLOG.error(Loc::current(), path, ".extend_to_ring references unknown ring '", target, "'.");
+      }
+    };
+    for (const auto& rail : config.pg_rail_list) {
+      validate_extend_ref(rail.has_extend_to_ring(), rail.get_extend_to_ring_name(), "pdn_generator.rail[]");
+    }
+    for (const auto& stripe : config.pg_stripe_list) {
+      validate_extend_ref(stripe.has_extend_to_ring(), stripe.get_extend_to_ring_name(), "pdn_generator.stripe[]");
     }
     for (const nlohmann::json& layer_connect_json : optionalArray(pdn_generator_json, "connect_layers", "pdn_generator")) {
       checkKeys(layer_connect_json, {"bottom_routing_layer_name", "top_routing_layer_name"}, "pdn_generator.connect_layers[]");
@@ -775,6 +953,17 @@ void FPInterface::validateMicronRanges(int32_t dbu)
     check(stripe.get_width_micron(), "pdn_generator.stripe[].width_micron");
     check(stripe.get_pitch_micron(), "pdn_generator.stripe[].pitch_micron");
     check(stripe.get_offset_micron(), "pdn_generator.stripe[].offset_micron");
+  }
+  for (const auto& ring : cfg.pg_ring_list) {
+    for (const auto& layer : ring.get_layers()) {
+      check(layer.width_micron, "pdn_generator.ring[].layers[].width_micron");
+      if (layer.has_spacing) {
+        check(layer.spacing_micron, "pdn_generator.ring[].layers[].spacing_micron");
+      }
+    }
+    for (double off : ring.get_offsets_micron()) {
+      check(off, ring.get_offset_mode() == PGRingOffsetMode::kCore ? "pdn_generator.ring[].core_offset_micron" : "pdn_generator.ring[].pad_offset_micron");
+    }
   }
 }
 
