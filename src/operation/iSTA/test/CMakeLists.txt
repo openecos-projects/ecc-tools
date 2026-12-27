@@ -131,7 +131,7 @@ add_test(NAME ista_arc_binding COMMAND test_ista_arc_binding)
 set_tests_properties(ista_arc_binding PROPERTIES TIMEOUT 30)
 
 add_executable(test_ista_logic EXCLUDE_FROM_ALL sim_test.cpp)
-target_link_libraries(test_ista_logic PRIVATE ista_logic_simulator)
+target_link_libraries(test_ista_logic PRIVATE ista_logic_simulator ista_reader)
 add_test(NAME ista_logic_simulator COMMAND test_ista_logic)
 set_tests_properties(ista_logic_simulator PROPERTIES TIMEOUT 30)
 

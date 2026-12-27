@@ -217,9 +217,13 @@ class ExprParser
   }
 
  private:
-  std::unique_ptr<CppExprNode> parseExpr()
+  // Standard Liberty Boolean operator precedence (lowest to highest):
+  //   OR ('+', '|') < XOR ('^') < AND ('*', '&', implicit juxtaposition) < unary ('!', '~', postfix '\'')
+  std::unique_ptr<CppExprNode> parseExpr() { return parseOrExpr(); }
+
+  std::unique_ptr<CppExprNode> parseOrExpr()
   {
-    auto left = parseDefaultAndExpr();
+    auto left = parseXorExpr();
     while (true) {
       skipSpaces();
       LibertyExprOp op;
@@ -227,30 +231,57 @@ class ExprParser
         op = LibertyExprOp::kPlus;
       } else if (peek() == '|') {
         op = LibertyExprOp::kOr;
-      } else if (peek() == '*') {
-        op = LibertyExprOp::kMult;
-      } else if (peek() == '&') {
-        op = LibertyExprOp::kAnd;
-      } else if (peek() == '^') {
-        op = LibertyExprOp::kXor;
       } else {
         break;
       }
       consume();
       auto node = std::make_unique<CppExprNode>(op);
       node->left = std::move(left);
-      node->right = parseDefaultAndExpr();
+      node->right = parseXorExpr();
       left = std::move(node);
     }
     return left;
   }
 
-  std::unique_ptr<CppExprNode> parseDefaultAndExpr()
+  std::unique_ptr<CppExprNode> parseXorExpr()
+  {
+    auto left = parseAndExpr();
+    while (true) {
+      skipSpaces();
+      if (peek() != '^') {
+        break;
+      }
+      consume();
+      auto node = std::make_unique<CppExprNode>(LibertyExprOp::kXor);
+      node->left = std::move(left);
+      node->right = parseAndExpr();
+      left = std::move(node);
+    }
+    return left;
+  }
+
+  std::unique_ptr<CppExprNode> parseAndExpr()
   {
     auto left = parseUnary();
     while (true) {
       skipSpaces();
       const char current = peek();
+      if (current == '*') {
+        consume();
+        auto node = std::make_unique<CppExprNode>(LibertyExprOp::kMult);
+        node->left = std::move(left);
+        node->right = parseUnary();
+        left = std::move(node);
+        continue;
+      }
+      if (current == '&') {
+        consume();
+        auto node = std::make_unique<CppExprNode>(LibertyExprOp::kAnd);
+        node->left = std::move(left);
+        node->right = parseUnary();
+        left = std::move(node);
+        continue;
+      }
       if (startsUnary(current)) {
         auto node = std::make_unique<CppExprNode>(LibertyExprOp::kAnd);
         node->left = std::move(left);
@@ -266,7 +297,7 @@ class ExprParser
   std::unique_ptr<CppExprNode> parseUnary()
   {
     skipSpaces();
-    if (peek() == '!') {
+    if (peek() == '!' || peek() == '~') {
       consume();
       auto node = std::make_unique<CppExprNode>(LibertyExprOp::kNot);
       node->left = parseUnary();
@@ -329,7 +360,7 @@ class ExprParser
 
   bool startsUnary(char c) const
   {
-    return c == '!' || c == '(' || c == '_' || std::isalnum(static_cast<unsigned char>(c));
+    return c == '!' || c == '~' || c == '(' || c == '_' || std::isalnum(static_cast<unsigned char>(c));
   }
 
   char peek() const
