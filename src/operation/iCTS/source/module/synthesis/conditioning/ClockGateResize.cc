@@ -1189,11 +1189,12 @@ auto ClockGateResize::verifyHold(FastSTA& sta, FastStaContextId source, const Sd
   if (!sta.synchronizeClockContext(*pending.context_id,
                                    {.clock = design.findClock(clock_name, net_name),
                                     .constraints = &constraints,
-                                    .require_power = verified_timing != nullptr,
+                                    .require_power = false,
                                     .committed_design = &design,
                                     .committed_layout = &layout,
                                     .propagate_all_clocks = true,
-                                    .compact_trial_timing = true},
+                                    .compact_trial_timing = true,
+                                    .optional_power = verified_timing != nullptr},
                                    reusable_routes)
            .ok()) {
     return false;

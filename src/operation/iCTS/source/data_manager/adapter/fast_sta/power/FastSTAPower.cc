@@ -85,11 +85,15 @@ auto resolveCellVoltage(const FastStaContext& context, const std::string& cell_m
   return context.wrapper != nullptr ? context.wrapper->queryCellSupplyVoltage(cell_master) : std::nullopt;
 }
 
-auto resolveNetVoltage(const FastStaContext& context, const FastStaNet& net) -> std::optional<double>
+auto resolveNetVoltage(const FastStaContext& context, const FastStaNet& net, std::string* reason = nullptr) -> std::optional<double>
 {
   const auto& driver = context.nodes.at(net.driver_node_id);
   if (!driver.cellMaster().empty()) {
-    return resolveCellVoltage(context, driver.cellMaster());
+    const auto voltage = resolveCellVoltage(context, driver.cellMaster());
+    if (!voltage.has_value() && reason != nullptr) {
+      *reason = "driver master \"" + driver.cellMaster() + "\" has no valid supply voltage";
+    }
+    return voltage;
   }
 
   // A primary input has no Liberty driver. Infer its swing only from the
@@ -102,10 +106,23 @@ auto resolveNetVoltage(const FastStaContext& context, const FastStaNet& net) -> 
       continue;
     }
     const auto load_voltage = resolveCellVoltage(context, load.cellMaster());
-    if (!load_voltage.has_value() || (voltage.has_value() && *voltage != *load_voltage)) {
+    if (!load_voltage.has_value()) {
+      if (reason != nullptr) {
+        *reason = "primary-input load master \"" + load.cellMaster() + "\" has no valid supply voltage";
+      }
+      return std::nullopt;
+    }
+    if (voltage.has_value() && *voltage != *load_voltage) {
+      if (reason != nullptr) {
+        *reason = "primary-input loads have conflicting supply voltages (" + std::to_string(*voltage) + " V vs " + std::to_string(*load_voltage)
+                  + " V on master \"" + load.cellMaster() + "\")";
+      }
       return std::nullopt;
     }
     voltage = load_voltage;
+  }
+  if (!voltage.has_value() && reason != nullptr) {
+    *reason = "primary-input net has no load cell with a supply voltage";
   }
   return voltage;
 }
@@ -123,19 +140,22 @@ auto findBufferInputNode(const FastStaContext& context, const FastStaNode& outpu
   return kInvalidFastStaNodeId;
 }
 
-auto calcNetSwitchingPowerW(const FastStaContext& context, const FastStaNet& net) -> std::optional<double>
+auto calcNetSwitchingPowerW(const FastStaContext& context, const FastStaNet& net, std::string* reason = nullptr) -> std::optional<double>
 {
   if (net.domain != FastStaNetDomain::kClock) {
     return 0.0;
   }
   const auto activity_density = nodeActivityDensity(context, context.nodes.at(net.driver_node_id));
   if (!activity_density.has_value()) {
+    if (reason != nullptr) {
+      *reason = "clock activity density unavailable";
+    }
     return std::nullopt;
   }
   if (*activity_density == 0.0 || net.load_cap_pf <= 0.0) {
     return 0.0;
   }
-  const auto voltage = resolveNetVoltage(context, net);
+  const auto voltage = resolveNetVoltage(context, net, reason);
   if (!voltage.has_value()) {
     return std::nullopt;
   }
@@ -252,8 +272,11 @@ auto FastStaPower::update(FastStaContext& context) -> bool
       continue;
     }
     net.editClockState().switching_power_w = 0.0;
-    const auto switching_power = calcNetSwitchingPowerW(context, net);
+    std::string reason;
+    const auto switching_power = calcNetSwitchingPowerW(context, net, &reason);
     if (!switching_power.has_value()) {
+      CTSLOG.warn(Loc::current(), "FastSTA power: switching power unavailable for clock net \"", net.name(), "\" of clock \"", context.clock_name,
+                  "\": ", reason.empty() ? "unspecified" : reason, ".");
       return false;
     }
     net.editClockState().switching_power_w = *switching_power;

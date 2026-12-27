@@ -452,6 +452,9 @@ struct FastStaBuildInput
   bool compact_trial_timing = false;
   const FastStaGateResizeMeasurements* gate_trial_baseline = nullptr;
   bool gate_bypass_trial = false;
+  // When require_power is false, still attempt power analysis when available
+  // without failing timing-only contexts on incomplete or mixed-supply power data.
+  bool optional_power = false;
 };
 
 struct FastStaBuildResult

@@ -161,7 +161,8 @@ class DataManager final
 
   auto readClockData() -> DataManagerStatus;
   auto initializeTiming() -> DataManagerStatus;
-  auto buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts) -> DataManagerStatus;
+  auto buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts,
+                           bool optional_power = false) -> DataManagerStatus;
   auto prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts, ScopedFastStaContext* reusable_routes = nullptr,
                              ScopedFastStaContext* verified_timing = nullptr) -> DataManagerStatus;
   auto commitPreparedTimingContexts(TimingContextSet& contexts) -> DataManagerStatus;
