@@ -14,17 +14,7 @@ void wrapLibertySupplies(TimingCell& cell, idb::LibCell& raw_cell)
 {
   auto& library = *raw_cell.get_owner_lib();
   const std::string context = "Liberty supplies for " + std::string(raw_cell.get_cell_name()) + ": ";
-  std::string unit = library.get_voltage_unit_name().value_or("1V");
-  std::size_t suffix = 0;
-  double scale = std::stod(unit, &suffix);
-  if (unit.substr(suffix) == "mV") {
-    scale *= 1E-3;
-  } else if (unit.substr(suffix) != "V") {
-    throw std::runtime_error(context + "unsupported voltage_unit " + unit);
-  }
-  if (!std::isfinite(scale) || scale <= 0.0) {
-    throw std::runtime_error(context + "invalid voltage_unit " + unit);
-  }
+  const double scale = library.get_voltage_unit_v_scale();
   cell.set_nom_voltage(library.get_nom_voltage() * scale);
   auto& pins = raw_cell.get_supply_pins();
   std::set<std::string> power_pins;

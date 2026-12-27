@@ -79,8 +79,7 @@ bool SignalPropagator::shouldStopSignalSlewPropagation(Arc& arc)
   if (!isSequentialClockPin(sink_pin_index)) {
     return false;
   }
-  // 必须读实时的 TimingPoint：ClockPropagator 在建图之后才 mark clock point，
-  // PinStaticContext 里的 is_clock_point 只是那时的快照。
+  // 必须读实时的 TimingPoint：ClockPropagator 在建图之后才 mark clock point。
   TimingPoint* timing_point = findTimingPoint(sink_pin_index);
   return timing_point != nullptr && timing_point->get_is_clock_point();
 }
