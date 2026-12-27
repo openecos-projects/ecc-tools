@@ -1887,7 +1887,7 @@ IOCellPlacer::SideLayoutResult IOCellPlacer::solveSideLayout(size_t side_idx, co
   const bool has_core = core.get_width() > 0 && core.get_height() > 0;
   const bool check_pg = _config.pg_io_core_connect.enabled && has_core;
 
-  auto emit_exact_fillers = [&](std::vector<CellRun>& dst, int64_t& cur_from_corner, int64_t gap) -> bool {
+  auto emit_std_fillers = [&](std::vector<CellRun>& dst, int64_t& cur_from_corner, int64_t gap) -> bool {
     if (gap < 0) {
       return false;
     }
@@ -1908,6 +1908,87 @@ IOCellPlacer::SideLayoutResult IOCellPlacer::solveSideLayout(size_t side_idx, co
     return true;
   };
 
+  int64_t max_bondpad_overhang_dbu = 0;
+  if (_config.io_cell_bond_pad.enable && _definition.bond_pads.configured) {
+    for (const auto& [bp_name, _] : _definition.bond_pads.masters) {
+      const auto [lmin, lmax] = bondPadLocalXRange(bp_name);
+      const auto mit = masters.find(bp_name);
+      const int64_t bw = mit != masters.end() ? mit->second.get_width() : 0;
+      max_bondpad_overhang_dbu = std::max({max_bondpad_overhang_dbu, -lmin, bw > 0 ? (lmax - bw) : int64_t{0}});
+    }
+  }
+
+  auto emit_gap_fillers = [&](std::vector<CellRun>& dst, int64_t& cur_from_corner, int64_t gap, const std::string& left_master,
+                              const std::string& right_master, bool at_start_corner, bool at_end_corner, int64_t end_keepout) -> bool {
+    if (gap < 0) {
+      return false;
+    }
+    if (gap == 0) {
+      return true;
+    }
+    if (!_definition.vss_filler.enabled) {
+      return emit_std_fillers(dst, cur_from_corner, gap);
+    }
+    const std::string& vss_master = _definition.vss_filler.master_name;
+    const auto& vss_cm = masters.at(vss_master);
+    const int64_t w_vss = vss_cm.get_width();
+    const int64_t vss_end_keepout = (at_end_corner && vss_cm.get_height() > corner) ? end_keepout : 0;
+    if (w_vss <= 0 || gap < w_vss + vss_end_keepout) {
+      return emit_std_fillers(dst, cur_from_corner, gap);
+    }
+    const bool forbid_left = !left_master.empty() && _definition.forbidden_adjacencies.contains({left_master, vss_master});
+    const bool forbid_right = !right_master.empty() && _definition.forbidden_adjacencies.contains({vss_master, right_master});
+    const bool forbid_self = _definition.forbidden_adjacencies.contains({vss_master, vss_master});
+    const int64_t pref_iso = w_vss;
+    const int64_t fallback_iso = std::min(w_vss, std::max<int64_t>(10 * dbu, max_bondpad_overhang_dbu));
+
+    auto try_pack = [&](int64_t iso) -> bool {
+      const int64_t req_L = forbid_left ? iso : 0;
+      const int64_t req_R = std::max<int64_t>(forbid_right ? iso : 0, vss_end_keepout);
+      if (req_L + w_vss + req_R > gap) {
+        return false;
+      }
+      int64_t k_hi = (gap - req_L - req_R) / w_vss;
+      if (forbid_self) {
+        k_hi = std::min<int64_t>(k_hi, 1);
+      }
+      for (int64_t k = k_hi; k >= 1; --k) {
+        const int64_t total_std = gap - k * w_vss;
+        if (total_std < req_L + req_R) {
+          continue;
+        }
+        int64_t left_std = -1;
+        int64_t right_std = -1;
+        if (req_L > 0 && req_R > 0) {
+          if (const auto snapped_L = filler_solver.snapExactGap(req_L, req_L, total_std - req_R, total_std); snapped_L.has_value()) {
+            left_std = *snapped_L;
+            right_std = total_std - *snapped_L;
+          }
+        } else if (filler_solver.isExact(total_std)) {
+          // Keep IO_FILL_VSS_* directly abutting legal active IO neighbors (0 PFILL*),
+          // pushing sub-pitch remainder fillers toward forbidden-isolation or corner ends.
+          const bool push_left = (req_L > 0) || (req_R == 0 && at_start_corner && !at_end_corner);
+          left_std = push_left ? total_std : 0;
+          right_std = push_left ? 0 : total_std;
+        }
+        if (left_std >= 0 && right_std >= 0) {
+          if (!emit_std_fillers(dst, cur_from_corner, left_std)) {
+            return false;
+          }
+          dst.push_back({Role::kGroundFiller, vss_master, corner + cur_from_corner, static_cast<int32_t>(k)});
+          cur_from_corner += k * w_vss;
+          return emit_std_fillers(dst, cur_from_corner, right_std);
+        }
+      }
+      return false;
+    };
+
+    if (try_pack(pref_iso) || (fallback_iso < pref_iso && try_pack(fallback_iso))) {
+      return true;
+    }
+    return emit_std_fillers(dst, cur_from_corner, gap);
+  };
+
   const size_t num_blocks = blocks.size();
   std::vector<CellRun> flat_cells;
   std::vector<size_t> blk_begin(num_blocks, 0);
@@ -1926,9 +2007,15 @@ IOCellPlacer::SideLayoutResult IOCellPlacer::solveSideLayout(size_t side_idx, co
   if (flat_cells.empty()) {
     res.required_line = filler_solver.decompose(std::max<int64_t>(tail, line_len)).length;
     int64_t cur = 0;
-    if (!filler_solver.isExact(line_len) || line_len < tail || !emit_exact_fillers(res.plan.runs, cur, line_len)) {
+    if (!filler_solver.isExact(line_len) || line_len < tail
+        || !emit_gap_fillers(res.plan.runs, cur, line_len, "", "", /*at_start_corner=*/true, /*at_end_corner=*/true, tail)) {
       res.fits = false;
       return res;
+    }
+    if (_definition.vss_filler.enabled) {
+      for (const auto& r : res.plan.runs) {
+        res.plan.depth = std::max<int64_t>(res.plan.depth, masters.at(r.master).get_height());
+      }
     }
     res.fits = true;
     return res;
@@ -2237,7 +2324,9 @@ IOCellPlacer::SideLayoutResult IOCellPlacer::solveSideLayout(size_t side_idx, co
       return res;
     }
 
-    if (!emit_exact_fillers(distributed, cursor, *snapped_gap)) {
+    const std::string left_m = (m == 0) ? std::string{} : flat_cells[blk_end[m - 1] - 1].master;
+    const std::string& right_m = flat_cells[blk_begin[m]].master;
+    if (!emit_gap_fillers(distributed, cursor, *snapped_gap, left_m, right_m, /*at_start_corner=*/(m == 0), /*at_end_corner=*/false, 0)) {
       res.fits = false;
       return res;
     }
@@ -2256,7 +2345,7 @@ IOCellPlacer::SideLayoutResult IOCellPlacer::solveSideLayout(size_t side_idx, co
       distributed.push_back(std::move(cell));
       cursor += w;
       if (k + 1 < b1 && base_gaps[k] > 0) {
-        if (!emit_exact_fillers(distributed, cursor, base_gaps[k])) {
+        if (!emit_gap_fillers(distributed, cursor, base_gaps[k], flat_cells[k].master, flat_cells[k + 1].master, false, false, 0)) {
           res.fits = false;
           return res;
         }
@@ -2269,9 +2358,16 @@ IOCellPlacer::SideLayoutResult IOCellPlacer::solveSideLayout(size_t side_idx, co
     }
   }
 
-  if (remaining < tail || !emit_exact_fillers(distributed, cursor, remaining) || corner + cursor + corner != edge.length()) {
+  if (remaining < tail
+      || !emit_gap_fillers(distributed, cursor, remaining, flat_cells.back().master, "", /*at_start_corner=*/false, /*at_end_corner=*/true, tail)
+      || corner + cursor + corner != edge.length()) {
     res.fits = false;
     return res;
+  }
+  if (_definition.vss_filler.enabled) {
+    for (const auto& r : distributed) {
+      res.plan.depth = std::max<int64_t>(res.plan.depth, masters.at(r.master).get_height());
+    }
   }
 
   res.fits = true;
@@ -2480,7 +2576,7 @@ void IOCellPlacer::resetExistingPlacement()
     if (generated) {
       instance.set_delete_instance(true);
     }
-    if (generated_bond) {
+    if (generated_bond || (!instance.is_from_netlist() && (name.starts_with("IO_CORNER_") || name.starts_with("IO_FILL_")))) {
       instance.set_coord(-1, -1);
       instance.set_placed(false);
       instance.set_fixed(false);
@@ -2543,7 +2639,16 @@ void IOCellPlacer::placeCell(Instance& instance, const Edge& edge, int64_t offse
   instance.set_placed(true);
   instance.set_delete_instance(false);
   instance.set_placement_updated(!instance.is_new_instance());
-  if (const auto* member = powerMember(instance.get_master_name())) {
+  if (!instance.is_from_netlist() && instance.get_name().starts_with("IO_FILL_")) {
+    if (instance.get_name().starts_with("IO_FILL_VSS_") && _config.io_cell_vss_filler.connect_to_core && !_definition.vss_filler.net_name.empty()
+        && !_definition.vss_filler.pin_name.empty()) {
+      instance.set_io_cell_net_name(_definition.vss_filler.net_name);
+      instance.set_io_cell_pin_name(_definition.vss_filler.pin_name);
+    } else {
+      instance.set_io_cell_net_name("");
+      instance.set_io_cell_pin_name("");
+    }
+  } else if (const auto* member = powerMember(instance.get_master_name())) {
     instance.set_io_cell_net_name(member->net_name);
     instance.set_io_cell_pin_name(member->pin_name);
   }
@@ -2584,17 +2689,21 @@ void IOCellPlacer::placeAuto(const IORingPlan& plan)
     if (run.role == Role::kSignal) {
       return instances.at(run.instance_idx);
     }
-    auto& pool = available[run.master];
-    if (!pool.empty()) {
-      const auto index = pool.front();
-      pool.pop_front();
-      return instances[index];
+    if (run.role == Role::kPower || run.role == Role::kRing) {
+      auto& pool = available[run.master];
+      if (!pool.empty()) {
+        const auto index = pool.front();
+        pool.pop_front();
+        return instances[index];
+      }
     }
     std::string prefix = "IO_POWER_TMP_";
     if (run.role == Role::kRing) {
       prefix = "IO_RING_" + run.master + "_";
     } else if (run.role == Role::kFiller) {
       prefix = std::string("IO_FILL_") + edge.name + "_";
+    } else if (run.role == Role::kGroundFiller) {
+      prefix = std::string("IO_FILL_VSS_") + edge.name + "_";
     }
     std::string name;
     do {
@@ -2688,7 +2797,8 @@ void IOCellPlacer::normalizePowerInstanceNames()
   for (size_t index = 0; index < instances.size(); ++index) {
     auto& instance = instances[index];
     const auto* member = powerMember(instance.get_master_name());
-    if (!member || !instance.get_placed() || instance.is_delete_instance()) {
+    if (!member || !instance.get_placed() || instance.is_delete_instance()
+        || (!instance.is_from_netlist() && instance.get_name().starts_with("IO_FILL_"))) {
       continue;
     }
     const auto& rect = instance.get_bounding_rect();
@@ -2795,7 +2905,8 @@ void IOCellPlacer::bindIOPins()
       const auto& instance = db.get_instance_list()[it->second];
       const bool power = powerMember(instance.get_master_name()) != nullptr;
       if (!instance.get_placed() || instance.is_delete_instance() || instance.get_macro()
-          || (!instance.is_from_netlist() && instance.get_name().starts_with("IO_POWER_")) || (!power && !isSignalMaster(instance.get_master_name()))) {
+          || (!instance.is_from_netlist() && (instance.get_name().starts_with("IO_POWER_") || instance.get_name().starts_with("IO_FILL_")))
+          || (!power && !isSignalMaster(instance.get_master_name()))) {
         continue;
       }
       terminals.emplace(instance.get_name(), pin.get_pin_name());

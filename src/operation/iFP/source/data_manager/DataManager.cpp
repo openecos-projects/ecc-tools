@@ -190,6 +190,8 @@ void DataManager::printConfig()
              ", power_spacing: ", _config.io_cell_power_spacing_micron,
              ", max_signals_per_group: ", _config.io_cell_power_max_signals_per_group,
              ", min_groups_per_side: ", _config.io_cell_power_min_groups_per_side,
+             ", vss_filler: ",
+             _config.io_cell_vss_filler.enable ? (_config.io_cell_vss_filler.master.empty() ? "auto" : _config.io_cell_vss_filler.master) : "false",
              ", auto_resize: ", _config.io_cell_auto_resize ? "true" : "false");
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "pg_connect_list");

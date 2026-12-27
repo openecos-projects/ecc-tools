@@ -2091,7 +2091,8 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
     }
 
     for (const Instance& instance : database.get_instance_list()) {
-      if (!instance.get_placed() || instance.is_delete_instance()) {
+      if (!instance.get_placed() || instance.is_delete_instance()
+          || (!instance.is_from_netlist() && instance.get_name().starts_with("IO_FILL_"))) {
         continue;
       }
       if (config.io_cell_bond_pad.enable) {

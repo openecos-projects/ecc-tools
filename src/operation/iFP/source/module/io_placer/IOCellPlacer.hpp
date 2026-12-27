@@ -119,6 +119,14 @@ class IOCellPlacer
     std::map<std::string, std::string> hosts;
   };
 
+  struct IOCellVssFillerSpec
+  {
+    bool enabled = false;
+    std::string master_name;
+    std::string pin_name;
+    std::string net_name;
+  };
+
   struct IOCellDefinition
   {
     std::string corner_master_name;
@@ -131,6 +139,7 @@ class IOCellPlacer
     std::vector<IOCellFillerMaster> filler_masters;
     std::set<std::pair<std::string, std::string>> forbidden_adjacencies;
     BondPadDefinition bond_pads;
+    IOCellVssFillerSpec vss_filler;
   };
 
   struct Edge
@@ -154,6 +163,7 @@ class IOCellPlacer
     kPower,
     kRing,
     kFiller,
+    kGroundFiller,
     kFile
   };
   struct CellRun

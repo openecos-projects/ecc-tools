@@ -42,8 +42,15 @@ enum class PGSourceMode
 struct IOBondPadConfig
 {
   bool enable = false;
-  bool spread_for_single_row = true;
+  bool spread_for_single_row = false;
   std::set<std::string> exclude_instances;
+};
+
+struct IOVssFillerConfig
+{
+  bool enable = false;
+  std::string master;
+  bool connect_to_core = true;
 };
 
 struct PGIOCoreConnectConfig
@@ -116,6 +123,7 @@ class Config
   bool io_cell_power_min_groups_explicit = false;     // true when min_groups_per_side was explicitly set in JSON
   std::array<std::optional<int32_t>, 4> io_cell_power_groups_per_side;  // optional explicit override [bottom, right, top, left]
   bool io_cell_auto_resize = true;                    // io_cell.auto_resize.enable
+  IOVssFillerConfig io_cell_vss_filler;               // io_cell.vss_filler
   IOBondPadConfig io_cell_bond_pad;                   // io_cell.bond_pad
   std::vector<PGGlobalConnect> pg_connect_list;       // optional
   std::string core_power_net;

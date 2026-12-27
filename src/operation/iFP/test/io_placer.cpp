@@ -122,7 +122,7 @@ bool checkClosedRing(int32_t expected_deep_pads_per_side = 0)
   std::vector<const Instance*> placed;
   int32_t corners = 0;
   for (const auto& cell : db.get_instance_list()) {
-    if (cell.is_delete_instance() || !cell.get_placed() || cell.get_macro()) {
+    if (cell.is_delete_instance() || !cell.get_placed() || cell.get_macro() || cell.get_name().starts_with("IO_BOND_")) {
       continue;
     }
     const auto& rect = cell.get_bounding_rect();
@@ -2355,6 +2355,126 @@ bool testPowerGroupSizingAndDistribution(const std::string& directory)
                        && (bot_vdd_x[1] - (bot_vdd_x[0] + 120000) <= 1000000),
                    "Decoupled public power groups must cover both left and right halves of the 2200 um Bottom edge within 1000 um spacing")
              && passed;
+  }
+
+  // 9. VSS filler replacement (`io_cell.vss_filler`):
+  //    - Automatically infers VSS_M (30 um) from core_ground_net = "VSS" when master == "".
+  //    - Replaces wide filler stretches with unbonded IO_FILL_VSS_* instances while preserving a
+  //      1-cell-width (30 um = 3 x FILL_10) physical buffer next to forbidden neighbors (VDDIO_M <-> VSS_M)
+  //      and flushing IO_FILL_VSS_* cleanly against PCORNER / POC_M / VDD_M boundaries.
+  //    - Keeps IO_POWER_* group counts balanced, emits 0 bondpads on IO_FILL_VSS_*, binds core ground
+  //      only when connect_to_core = true, and stays idempotent across repeated place() calls.
+  setup_4member_ring(2100000, 2100000, 150000, 16);
+  {
+    auto& db = FPDM.getDatabase();
+    addMaster("POC_M", 30000, 119500);
+    db.get_net_list().emplace_back().set_name("POC");
+    {
+      std::ifstream in(FPDM.getConfig().io_cell_definition_file);
+      nlohmann::json def_j = nlohmann::json::parse(in);
+      def_j["ring_cells"] = nlohmann::json::array({{{"master", "POC_M"}, {"count", 1}}});
+      def_j["forbidden_adjacencies"] = nlohmann::json::array({
+          {{"left", "VSS_M"}, {"right", "VDDIO_M"}},
+          {{"left", "VDDIO_M"}, {"right", "VSS_M"}},
+      });
+      def_j["bond_pads"]["hosts"]["POC_M"] = "standard";
+      std::ofstream(FPDM.getConfig().io_cell_definition_file) << def_j.dump();
+    }
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_vss_filler.enable = true;
+    cfg.io_cell_vss_filler.master = "";  // Auto-resolve to VSS_M
+    cfg.io_cell_vss_filler.connect_to_core = true;
+    cfg.io_cell_bond_pad.enable = true;
+    passed = check(!cfg.io_cell_bond_pad.spread_for_single_row,
+                   "Default bond_pad.spread_for_single_row must be false to keep signal IOs abutted")
+             && passed;
+
+    // Add a staggered bondpad variant so dense active blocks bond cleanly while IO_FILL_VSS_* stay unbonded.
+    addMaster("BP_STAG_B", 30000, 119500);
+    addMaster("BP_STAG_T", 30000, 119500);
+    db.get_cell_master_map().at("BP_STAG_B").set_pad(true);
+    db.get_cell_master_map().at("BP_STAG_T").set_pad(true);
+    {
+      std::ifstream in(cfg.io_cell_definition_file);
+      nlohmann::json def_j = nlohmann::json::parse(in);
+      def_j["bond_pads"]["masters"]["BP_STAG_B"] = {{"footprints_um", {{-10.0, -0.4, 40.0, 67.6}}}};
+      def_j["bond_pads"]["masters"]["BP_STAG_T"] = {{"footprints_um", {{-10.0, 73.415, 40.0, 141.415}}}};
+      def_j["bond_pads"]["schemes"]["staggered"] = {{"standard", {"BP_STAG_B", "BP_STAG_T"}}};
+      std::ofstream(cfg.io_cell_definition_file) << def_j.dump();
+    }
+
+    IOCellPlacer placer(cfg);
+    passed = check(placer.place() && placer.place() && checkClosedRing(),
+                   "Idempotent VSS filler + bondpad + forbidden_adjacencies placement must close ring cleanly")
+             && passed;
+
+    int32_t vss_fill_cnt = 0;
+    int32_t std_fill_cnt = 0;
+    int32_t active_vss_cnt = 0;
+    int32_t bond_on_vss_fill = 0;
+    int32_t bond_total = 0;
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed()) {
+        continue;
+      }
+      if (inst.get_name().starts_with("IO_BOND_")) {
+        ++bond_total;
+        if (inst.get_name().find("IO_FILL_") != std::string::npos) {
+          ++bond_on_vss_fill;
+        }
+        continue;
+      }
+      if (inst.get_name().starts_with("IO_FILL_VSS_")) {
+        ++vss_fill_cnt;
+        passed = check(inst.get_master_name() == "VSS_M" && inst.get_io_cell_net_name() == "VSS" && inst.get_io_cell_pin_name() == "VSS",
+                       "IO_FILL_VSS_* must use inferred VSS_M and bind core VSS pin when connect_to_core=true")
+                 && passed;
+      } else if (inst.get_name().starts_with("IO_FILL_")) {
+        ++std_fill_cnt;
+      } else if (inst.get_master_name() == "VSS_M") {
+        ++active_vss_cnt;
+        passed = check(inst.get_name().starts_with("IO_POWER_vss_"), "Active power VSS_M must retain IO_POWER_vss_* naming") && passed;
+      }
+    }
+    passed = check(vss_fill_cnt >= 60 && active_vss_cnt == 8 && bond_on_vss_fill == 0 && bond_total == 16 + 8 * 4 + 1,
+                   "VSS filler must pack wide gaps without bonding IO_FILL_VSS_* or perturbing 8 active power groups")
+             && passed;
+
+    // Verify every VDDIO_M boundary facing a filler zone has >= 30 um (1 IO cell pitch) of standard filler separation from VSS_M.
+    for (int32_t edge_y : {0, 2100000 - 119500}) {
+      std::vector<const Instance*> row;
+      for (const auto& inst : db.get_instance_list()) {
+        if (!inst.is_delete_instance() && inst.get_placed() && !inst.get_name().starts_with("IO_BOND_")
+            && inst.get_bounding_rect().get_ll_y() == edge_y && inst.get_master_name() != "CORNER") {
+          row.push_back(&inst);
+        }
+      }
+      std::ranges::sort(row, {}, [](const Instance* a) { return a->get_bounding_rect().get_ll_x(); });
+      for (size_t i = 0; i < row.size(); ++i) {
+        if (row[i]->get_master_name() != "VDDIO_M") {
+          continue;
+        }
+        const int32_t vddio_lx = row[i]->get_bounding_rect().get_ll_x();
+        const int32_t vddio_ux = row[i]->get_bounding_rect().get_ur_x();
+        for (const Instance* other : row) {
+          if (other->get_name().starts_with("IO_FILL_VSS_")) {
+            const int32_t dist = std::max(vddio_lx - other->get_bounding_rect().get_ur_x(), other->get_bounding_rect().get_ll_x() - vddio_ux);
+            passed = check(dist >= 30000, "IO_FILL_VSS_* must keep >= 30 um (1 IO cell width) separation from VDDIO_M, got " + std::to_string(dist))
+                     && passed;
+          }
+        }
+      }
+    }
+
+    // Also verify connect_to_core = false leaves io_cell_net_name empty on IO_FILL_VSS_* while preserving IO_POWER_vss_*.
+    cfg.io_cell_vss_filler.connect_to_core = false;
+    IOCellPlacer placer_no_core(cfg);
+    passed = check(placer_no_core.place() && checkClosedRing(), "vss_filler with connect_to_core=false must place cleanly") && passed;
+    for (const auto& inst : db.get_instance_list()) {
+      if (!inst.is_delete_instance() && inst.get_placed() && inst.get_name().starts_with("IO_FILL_VSS_")) {
+        passed = check(inst.get_io_cell_net_name().empty(), "connect_to_core=false must not bind core IO routing task on IO_FILL_VSS_*") && passed;
+      }
+    }
   }
 
   return passed;

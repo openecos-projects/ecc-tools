@@ -1128,15 +1128,16 @@ class IORingFingerProber
         if (snapped % grid == 0 && std::find(lows.begin(), lows.end(), snapped) == lows.end())
           lows.push_back(snapped);
       };
+      // Prefer stepping up right before the foreign ring bar so the pin layer
+      // spans the channel uniformly and the upper jumper stays minimal.
+      push_low(forward ? low_max : low_min);
+      push_low(forward ? low_max - pin_sep_margin : low_min + pin_sep_margin);
+      push_low(forward ? low_max - (low_max - low_min) / 4 : low_min + (low_max - low_min) / 4);
       push_low(std::midpoint(low_min, low_max));
       push_low(forward ? low_min + upper_clear : low_max - upper_clear);
-      push_low(forward ? low_max - pin_sep_margin : low_min + pin_sep_margin);
       for (int32_t edge : {io_axis, normal_x ? pad_edge.get_x() : pad_edge.get_y()})
         push_low(forward ? FPUTIL.alignUp(edge + std::max(cut_spacing, upper_clear), grid) : edge - std::max(cut_spacing, upper_clear) - overlap_n);
-      push_low(low_min + (low_max - low_min) / 4);
-      push_low(low_max - (low_max - low_min) / 4);
-      push_low(low_min);
-      push_low(low_max);
+      push_low(forward ? low_min : low_max);
 
       for (int32_t step_low : lows) {
         const int32_t step_high = step_low + overlap_n;
@@ -1154,6 +1155,28 @@ class IORingFingerProber
   IORingConnectContext& _ctx;
   Database& _db;
 };
+
+inline bool canConnectPGLayers(const Database& db, const Config& cfg, const RoutingLayer& first, const RoutingLayer& second, bool technology_rules)
+{
+  if (first.get_name() == second.get_name())
+    return true;
+  const std::string& bottom = first.get_order() < second.get_order() ? first.get_name() : second.get_name();
+  const std::string& top = first.get_order() < second.get_order() ? second.get_name() : first.get_name();
+  if (const auto [min_w, min_h] = FPI.getPGViaMinSize(bottom, top); min_w > 0 && min_h > 0)
+    return true;
+  if (technology_rules)
+    return false;
+  const auto& layer_idx = db.get_routing_layer_name_to_idx_map();
+  const auto& layers = db.get_routing_layer_list();
+  const int32_t lo = std::min(first.get_order(), second.get_order());
+  const int32_t hi = std::max(first.get_order(), second.get_order());
+  return std::any_of(cfg.pg_layer_pair_list.begin(), cfg.pg_layer_pair_list.end(), [&](const PGLayerPair& pair) {
+    const auto ia = layer_idx.find(pair.get_first_layer_name());
+    const auto ib = layer_idx.find(pair.get_second_layer_name());
+    return ia != layer_idx.end() && ib != layer_idx.end() && std::min(layers[ia->second].get_order(), layers[ib->second].get_order()) <= lo
+           && hi <= std::max(layers[ia->second].get_order(), layers[ib->second].get_order());
+  });
+}
 
 constexpr int64_t kSplitCopperGainNum = 115;
 constexpr int64_t kSplitCopperGainDen = 100;
@@ -1190,39 +1213,19 @@ class IORingPlanner
       const bool bx = tb.side == DieSide::kLeft || tb.side == DieSide::kRight;
       const int32_t ca = ax ? ta.instance->get_bounding_rect().get_ll_y() : ta.instance->get_bounding_rect().get_ll_x();
       const int32_t cb = bx ? tb.instance->get_bounding_rect().get_ll_y() : tb.instance->get_bounding_rect().get_ll_x();
-      return std::tuple{static_cast<int32_t>(ta.side), ca, ta.instance->get_name(), ta.port}
-             < std::tuple{static_cast<int32_t>(tb.side), cb, tb.instance->get_name(), tb.port};
+      return std::tuple{ta.optional_filler ? 1 : 0, static_cast<int32_t>(ta.side), ca, ta.instance->get_name(), ta.port}
+             < std::tuple{tb.optional_filler ? 1 : 0, static_cast<int32_t>(tb.side), cb, tb.instance->get_name(), tb.port};
     });
     for (size_t idx : port_order)
       routePort(_ctx.tasks[idx]);
   }
 
  private:
-  bool canConnectLayers(const RoutingLayer& first, const RoutingLayer& second) const
-  {
-    if (first.get_name() == second.get_name())
-      return true;
-    const std::string& bottom = first.get_order() < second.get_order() ? first.get_name() : second.get_name();
-    const std::string& top = first.get_order() < second.get_order() ? second.get_name() : first.get_name();
-    const auto [min_w, min_h] = FPI.getPGViaMinSize(bottom, top);
-    if (min_w > 0 && min_h > 0)
-      return true;
-    if (_ctx.technology_rules)
-      return false;
-    const int32_t lo = std::min(first.get_order(), second.get_order());
-    const int32_t hi = std::max(first.get_order(), second.get_order());
-    return std::any_of(_cfg.pg_layer_pair_list.begin(), _cfg.pg_layer_pair_list.end(), [&](const PGLayerPair& pair) {
-      const auto* a = _prober.findLayer(pair.get_first_layer_name());
-      const auto* b = _prober.findLayer(pair.get_second_layer_name());
-      return a != nullptr && b != nullptr && std::min(a->get_order(), b->get_order()) <= lo && hi <= std::max(a->get_order(), b->get_order());
-    });
-  }
-
   int32_t viaTransitionCount(const RoutingLayer& first, const RoutingLayer& second) const
   {
     if (first.get_name() == second.get_name())
       return 0;
-    if (!canConnectLayers(first, second))
+    if (!canConnectPGLayers(_db, _cfg, first, second, _ctx.technology_rules))
       return -1;
     const std::string& bottom = first.get_order() < second.get_order() ? first.get_name() : second.get_name();
     const std::string& top = first.get_order() < second.get_order() ? second.get_name() : first.get_name();
@@ -1283,19 +1286,24 @@ class IORingPlanner
       const RoutingLayer* target_layer = _prober.findLayer(rt.bar->layer_name);
       if (target_layer == nullptr)
         continue;
+      const RoutingLayer* h_rl = _prober.findLayer(rt.group->horiz_layer);
+      const RoutingLayer* v_rl = _prober.findLayer(rt.group->vert_layer);
+      const int32_t min_ring_order = std::min(h_rl != nullptr ? h_rl->get_order() : target_layer->get_order(),
+                                              v_rl != nullptr ? v_rl->get_order() : target_layer->get_order());
       for (const auto& [pin_layer_name, pins] : task.rails) {
         if (pins.empty())
           continue;
         const RoutingLayer* pin_layer = _prober.findLayer(pin_layer_name);
         if (pin_layer == nullptr)
           continue;
+        const int32_t tier = pin_layer->get_order() >= min_ring_order ? 0 : 10;
         const int32_t direct_jump = viaTransitionCount(*pin_layer, *target_layer);
         if (direct_jump >= 0) {
           const bool same_layer = pin_layer->get_name() == target_layer->get_name();
           const bool pref = pin_layer->get_prefer_direction() == desired_dir;
-          const int32_t rank = (pref && (same_layer || direct_jump == 1)) ? 0 : same_layer ? 1 : pref ? 2 : 4;
-          choices.push_back({rank, rt.normal_gap, direct_jump, pref ? 0 : 1, -pin_layer->get_order(), -pin_layer->get_order(), rt.group->group_idx,
-                             rt.bar->ring_idx, rt.target.database_index, RingStepMode::kNone, &rt, pin_layer, pin_layer, target_layer});
+          const int32_t base_rank = same_layer ? 0 : (pref && direct_jump == 1) ? 1 : pref ? 2 : 5;
+          choices.push_back({tier + base_rank, rt.normal_gap, direct_jump, pref ? 0 : 1, -pin_layer->get_order(), -pin_layer->get_order(),
+                             rt.group->group_idx, rt.bar->ring_idx, rt.target.database_index, RingStepMode::kNone, &rt, pin_layer, pin_layer, target_layer});
         }
         for (const auto& upper_layer : _db.get_routing_layer_list()) {
           if (upper_layer.get_order() <= pin_layer->get_order())
@@ -1308,10 +1316,14 @@ class IORingPlanner
           const bool same_upper_target = upper_layer.get_name() == target_layer->get_name();
           if (!pref && !same_upper_target)
             continue;
-          choices.push_back({3, rt.normal_gap, up_jump + land_jump, pref ? 0 : 1, -pin_layer->get_order(), -upper_layer.get_order(), rt.group->group_idx,
-                             rt.bar->ring_idx, rt.target.database_index, RingStepMode::kOnPin, &rt, pin_layer, &upper_layer, target_layer});
-          choices.push_back({5, rt.normal_gap, up_jump + land_jump, pref ? 0 : 1, -pin_layer->get_order(), -upper_layer.get_order(), rt.group->group_idx,
-                             rt.bar->ring_idx, rt.target.database_index, RingStepMode::kMargin, &rt, pin_layer, &upper_layer, target_layer});
+          // Prefer commercial sroute-style margin step-up (exiting IO pad on pin_layer across the channel,
+          // with a short upper-layer jumper strictly over the foreign ring bar), falling back to on-pin step-up.
+          choices.push_back({tier + 3, rt.normal_gap, up_jump + land_jump, pref ? 0 : 1, -pin_layer->get_order(), -upper_layer.get_order(),
+                             rt.group->group_idx, rt.bar->ring_idx, rt.target.database_index, RingStepMode::kMargin, &rt, pin_layer, &upper_layer,
+                             target_layer});
+          choices.push_back({tier + 4, rt.normal_gap, up_jump + land_jump, pref ? 0 : 1, -pin_layer->get_order(), -upper_layer.get_order(),
+                             rt.group->group_idx, rt.bar->ring_idx, rt.target.database_index, RingStepMode::kOnPin, &rt, pin_layer, &upper_layer,
+                             target_layer});
         }
       }
     }
@@ -1888,24 +1900,7 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
                          enable_ring_mode ? &ring_targets : nullptr);
 
   auto can_connect_layers = [&](const RoutingLayer& first, const RoutingLayer& second) {
-    if (first.get_name() == second.get_name())
-      return true;
-    const std::string& bottom = first.get_order() < second.get_order() ? first.get_name() : second.get_name();
-    const std::string& top = first.get_order() < second.get_order() ? second.get_name() : first.get_name();
-    const auto [min_w, min_h] = FPI.getPGViaMinSize(bottom, top);
-    if (min_w > 0 && min_h > 0)
-      return true;
-    if (technology_rules)
-      return false;
-    if (isLayerPairConfigured(bottom, top))
-      return true;
-    const int32_t low_order = std::min(first.get_order(), second.get_order());
-    const int32_t high_order = std::max(first.get_order(), second.get_order());
-    return std::any_of(config.pg_layer_pair_list.begin(), config.pg_layer_pair_list.end(), [&](const PGLayerPair& pair) {
-      auto* a = findRoutingLayer(pair.get_first_layer_name());
-      auto* b = findRoutingLayer(pair.get_second_layer_name());
-      return a && b && std::min(a->get_order(), b->get_order()) <= low_order && high_order <= std::max(a->get_order(), b->get_order());
-    });
+    return canConnectPGLayers(database, config, first, second, technology_rules);
   };
   std::vector<std::string> contact_details;
   std::vector<IORingPortSummary> ring_summaries;
@@ -1991,7 +1986,7 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
   for (auto& task : tasks) {
     if (task.outside_core || task.targets == nullptr)
       continue;
-    if (enable_ring_mode && port_satisfied(task))
+    if (enable_ring_mode && (task.optional_filler || port_satisfied(task)))
       continue;
     auto& instance = *task.instance;
     const auto& net_name = instance.get_io_cell_net_name();
@@ -2874,7 +2869,9 @@ void reportIOCoreConnect(const Config& config, std::vector<IOPortTask>& tasks, s
     for (const auto& [layer, rails] : task.rails) {
       const auto& stats = task.layers[layer];
       if (config.pg_io_core_connect.require_each_pin_layer && stats.count() == 0) {
-        failures.push_back({terminal, "NO_LEGAL_PATH_" + layer});
+        if (!task.optional_filler) {
+          failures.push_back({terminal, "NO_LEGAL_PATH_" + layer});
+        }
         complete = false;
       }
       std::string detail = FPUTIL.getString(terminal, " policy=straight outside_core_range=", task.outside_core, " layer=", layer, " rails=", rails.size(),
@@ -2885,7 +2882,9 @@ void reportIOCoreConnect(const Config& config, std::vector<IOPortTask>& tasks, s
       layer_details.push_back(std::move(detail));
     }
     if (task.contacts < config.pg_io_core_connect.min_contacts_per_port) {
-      failures.push_back({terminal, "INSUFFICIENT_CONTACTS"});
+      if (!task.optional_filler) {
+        failures.push_back({terminal, "INSUFFICIENT_CONTACTS"});
+      }
       complete = false;
     }
     if (task.contacts > 0)

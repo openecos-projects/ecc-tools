@@ -437,13 +437,35 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
     if (io_placer_json.contains("io_cell")) {
       nlohmann::json& io_cell_json = io_placer_json["io_cell"];
-      checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "auto_resize", "bond_pad"}, "io_placer.io_cell");
+      checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "vss_filler", "auto_resize", "bond_pad"}, "io_placer.io_cell");
       if (io_cell_json.contains("power")) {
         if (!io_cell_json["power"].is_object()) {
           FPLOG.error(Loc::current(), "io_placer.io_cell.power must be an object.");
         }
         checkKeys(io_cell_json["power"], {"target_group_spacing", "max_signals_per_group", "min_groups_per_side", "groups_per_side"},
                   "io_placer.io_cell.power");
+      }
+      if (io_cell_json.contains("vss_filler")) {
+        const nlohmann::json& vf_json = io_cell_json["vss_filler"];
+        checkKeys(vf_json, {"enable", "master", "connect_to_core"}, "io_placer.io_cell.vss_filler");
+        if (vf_json.contains("enable")) {
+          if (!vf_json["enable"].is_boolean()) {
+            FPLOG.error(Loc::current(), "io_placer.io_cell.vss_filler.enable must be a boolean.");
+          }
+          config.io_cell_vss_filler.enable = vf_json["enable"].get<bool>();
+        }
+        if (vf_json.contains("master")) {
+          if (!vf_json["master"].is_string()) {
+            FPLOG.error(Loc::current(), "io_placer.io_cell.vss_filler.master must be a string.");
+          }
+          config.io_cell_vss_filler.master = vf_json["master"].get<std::string>();
+        }
+        if (vf_json.contains("connect_to_core")) {
+          if (!vf_json["connect_to_core"].is_boolean()) {
+            FPLOG.error(Loc::current(), "io_placer.io_cell.vss_filler.connect_to_core must be a boolean.");
+          }
+          config.io_cell_vss_filler.connect_to_core = vf_json["connect_to_core"].get<bool>();
+        }
       }
       if (io_cell_json.contains("auto_resize")) {
         checkKeys(io_cell_json["auto_resize"], {"enable"}, "io_placer.io_cell.auto_resize");

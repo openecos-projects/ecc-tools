@@ -76,6 +76,7 @@ struct IOPortTask
   int32_t contacts = 0;
   std::map<std::string, std::vector<IOAccessPoint>> access_points;
   bool outside_core = false;
+  bool optional_filler = false;
 };
 
 struct IOCoreFailure
@@ -362,19 +363,26 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         net_rings = &ring_it->second;
       }
     }
+    const bool optional_filler = !instance.is_from_netlist() && instance.get_name().starts_with("IO_FILL_");
     const auto shape_it = placed_shapes.find(instance.get_name());
     const std::string terminal = instance.get_name() + "/" + instance.get_io_cell_pin_name();
     if ((target_it == stripe_targets.end() || target_it->second.empty()) && net_rings == nullptr) {
-      failures.push_back({terminal, "NO_SAME_NET_STRIPE"});
+      if (!optional_filler) {
+        failures.push_back({terminal, "NO_SAME_NET_STRIPE"});
+      }
       continue;
     }
     if (shape_it == placed_shapes.end()) {
-      failures.push_back({terminal, "NO_ROUTING_SHAPE"});
+      if (!optional_filler) {
+        failures.push_back({terminal, "NO_ROUTING_SHAPE"});
+      }
       continue;
     }
     const auto binding = bindings.find({instance.get_name(), instance.get_io_cell_pin_name()});
     if (binding == bindings.end() || binding->second != net_idx) {
-      failures.push_back({terminal, "NET_BINDING_MISMATCH"});
+      if (!optional_filler) {
+        failures.push_back({terminal, "NET_BINDING_MISMATCH"});
+      }
       continue;
     }
 
@@ -394,7 +402,9 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
       });
     }
     if (ports.empty()) {
-      failures.push_back({terminal, "NO_ROUTING_SHAPE"});
+      if (!optional_filler) {
+        failures.push_back({terminal, "NO_ROUTING_SHAPE"});
+      }
       continue;
     }
 
@@ -413,7 +423,9 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         layer_shapes[shape->get_layer_name()].push_back(shape);
       }
       if (layer_shapes.empty()) {
-        failures.push_back({terminal + " PORT " + std::to_string(port), "PIN_LAYER_UNAVAILABLE"});
+        if (!optional_filler) {
+          failures.push_back({terminal + " PORT " + std::to_string(port), "PIN_LAYER_UNAVAILABLE"});
+        }
         continue;
       }
 
@@ -469,21 +481,26 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
           required_layers.insert(layer);
       }
       if (required_layers.empty()) {
-        failures.push_back({terminal + " PORT " + std::to_string(port), "PIN_LAYER_UNAVAILABLE"});
+        if (!optional_filler) {
+          failures.push_back({terminal + " PORT " + std::to_string(port), "PIN_LAYER_UNAVAILABLE"});
+        }
         continue;
       }
       if (config.pg_io_core_connect.max_contacts_per_port > 0
           && config.pg_io_core_connect.max_contacts_per_port
                  < (config.pg_io_core_connect.require_each_pin_layer ? static_cast<int32_t>(required_layers.size()) : 1)) {
-        failures.push_back({terminal + " PORT " + std::to_string(port), "CONTACT_LIMIT"});
+        if (!optional_filler) {
+          failures.push_back({terminal + " PORT " + std::to_string(port), "CONTACT_LIMIT"});
+        }
         continue;
       }
 
       const bool outside_core = outermost_rail_outside_core(side, rails, net_rings);
       IOStripeMap* stripe_map = (target_it == stripe_targets.end() || target_it->second.empty()) ? nullptr : &target_it->second;
-      tasks.push_back({&instance, port, net_idx, side, stripe_map, std::move(rails), {}, {}, 0, {}, outside_core});
+      tasks.push_back({&instance, port, net_idx, side, stripe_map, std::move(rails), {}, {}, 0, {}, outside_core, optional_filler});
     }
   }
+  std::stable_partition(tasks.begin(), tasks.end(), [](const IOPortTask& t) { return !t.optional_filler; });
 }
 
 struct IOCoreRouteStats

@@ -320,7 +320,7 @@ bool IOCellPlacer::isSignalMaster(const std::string& master) const
   if (std::ranges::find(_definition.signal_master_names, master) != _definition.signal_master_names.end()) {
     return true;
   }
-  if (powerMember(master) || isRingMaster(master) || master == _definition.corner_master_name
+  if (powerMember(master) || isRingMaster(master) || master == _definition.corner_master_name || master == _definition.vss_filler.master_name
       || std::ranges::any_of(_definition.filler_masters, [&](const auto& filler) { return filler.master_name == master; })) {
     return false;
   }
@@ -338,7 +338,7 @@ bool IOCellPlacer::isIOMaster(const std::string& master) const
   auto it = masters.find(master);
   return it != masters.end()
          && (it->second.get_pad() || it->second.get_pad_filler() || it->second.get_corner() || isSignalMaster(master) || powerMember(master)
-             || isRingMaster(master) || master == _definition.corner_master_name
+             || isRingMaster(master) || master == _definition.corner_master_name || master == _definition.vss_filler.master_name
              || std::ranges::any_of(_definition.filler_masters, [&](const auto& filler) { return filler.master_name == master; }));
 }
 
@@ -810,6 +810,96 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
           }
         }
       }
+    }
+  }
+
+  definition.vss_filler = {};
+  if (_config.io_cell_vss_filler.enable) {
+    auto is_ground_net = [&](const std::string& net_name) {
+      if (!_config.core_ground_net.empty() && net_name == _config.core_ground_net) {
+        return true;
+      }
+      return std::ranges::any_of(_config.pg_connect_list, [&](const PGGlobalConnect& r) {
+        return r.get_net_name() == net_name && r.get_net_type() == PGNetType::kGround;
+      });
+    };
+    if (_config.io_cell_vss_filler.master.empty()) {
+      const IOCellPowerMember* chosen = nullptr;
+      for (const auto& member : definition.power_members) {
+        if (!_config.core_ground_net.empty() && member.net_name == _config.core_ground_net) {
+          chosen = &member;
+          break;
+        }
+      }
+      if (chosen == nullptr) {
+        for (const auto& member : definition.power_members) {
+          if (is_ground_net(member.net_name) && (powerRoleOrder(member.prefix) == 1 || isCorePGMaster(member.master_name))) {
+            chosen = &member;
+            break;
+          }
+        }
+      }
+      if (chosen == nullptr) {
+        for (const auto& member : definition.power_members) {
+          if (powerRoleOrder(member.prefix) == 1) {
+            chosen = &member;
+            break;
+          }
+        }
+      }
+      if (chosen == nullptr) {
+        FPLOG.error(Loc::current(),
+                    "io_placer.io_cell.vss_filler.enable is true, but no core ground IO cell could be inferred from power_groups; specify "
+                    "io_placer.io_cell.vss_filler.master explicitly.");
+      }
+      definition.vss_filler = {true, chosen->master_name, chosen->pin_name, chosen->net_name};
+    } else {
+      const std::string& mname = _config.io_cell_vss_filler.master;
+      const auto& vf_master = lookup(mname);
+      if (mname == definition.corner_master_name || vf_master.get_corner() || vf_master.get_block()
+          || std::ranges::find(definition.signal_master_names, mname) != definition.signal_master_names.end()
+          || std::ranges::any_of(definition.ring_members, [&](const auto& r) { return r.master_name == mname; })
+          || definition.bond_pads.masters.contains(mname)) {
+        FPLOG.error(Loc::current(), "Invalid vss_filler master '", mname, "': must be a ground/filler IO cell master.");
+      }
+      if (vf_master.get_height() > corner.get_height()) {
+        FPLOG.error(Loc::current(), "IO vss_filler '", mname, "' is deeper than the corner.");
+      }
+      std::string pin_name;
+      std::string net_name;
+      for (const auto& member : definition.power_members) {
+        if (member.master_name == mname) {
+          pin_name = member.pin_name;
+          net_name = member.net_name;
+          break;
+        }
+      }
+      if (pin_name.empty()) {
+        for (const auto& [pg_pin, pg_type] : vf_master.get_pg_pin_types()) {
+          if (pg_type != PGNetType::kGround) {
+            continue;
+          }
+          for (const PGGlobalConnect& rule : _config.pg_connect_list) {
+            if (rule.get_net_type() == PGNetType::kGround && rule.get_pin_name() == pg_pin && matchPattern(mname, rule.get_master_pattern())
+                && (_config.core_ground_net.empty() || rule.get_net_name() == _config.core_ground_net)) {
+              pin_name = pg_pin;
+              net_name = rule.get_net_name();
+              break;
+            }
+          }
+          if (!pin_name.empty()) {
+            break;
+          }
+        }
+        if (pin_name.empty() && !_config.core_ground_net.empty()) {
+          const auto pit = vf_master.get_pg_pin_types().find(_config.core_ground_net);
+          if (pit != vf_master.get_pg_pin_types().end() && pit->second == PGNetType::kGround) {
+            pin_name = pit->first;
+            net_name = _config.core_ground_net;
+          }
+        }
+      }
+      definition.vss_filler = {true, mname, pin_name, net_name};
     }
   }
 }
@@ -1821,7 +1911,7 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPads(const std::vector<Bond
 
 bool IOCellPlacer::isCellBonded(const CellRun& cell) const
 {
-  if (!_definition.bond_pads.hosts.contains(cell.master)) {
+  if (cell.role == Role::kFiller || cell.role == Role::kGroundFiller || !_definition.bond_pads.hosts.contains(cell.master)) {
     return false;
   }
   if (isExcludedBondHost(cell.instance_idx, cell.name)) {
@@ -1858,7 +1948,7 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPadsForSidePlans(const std:
     const auto& edge = kEdges[s];
     std::vector<CellRun> expanded;
     for (const auto& run : sides[s].runs) {
-      if (run.role == Role::kFiller) {
+      if (run.role == Role::kFiller || run.role == Role::kGroundFiller) {
         continue;
       }
       const int64_t w = masters.at(run.master).get_width();
@@ -1914,7 +2004,7 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPadsForPlacedHosts(const st
       continue;
     }
     const auto& master = masters.at(inst.get_master_name());
-    if (master.get_corner() || master.get_pad_filler()) {
+    if (master.get_corner() || master.get_pad_filler() || (!inst.is_from_netlist() && inst.get_name().starts_with("IO_FILL_"))) {
       continue;
     }
     if (isExcludedBondHost(static_cast<int32_t>(idx), inst.get_name())) {

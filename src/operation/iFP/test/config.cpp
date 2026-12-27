@@ -1457,18 +1457,18 @@ bool testBondPadConfig(const std::string& directory)
     std::ofstream(path) << config.dump();
     FPI.wrapConfig(config_map);
     const auto& bp = FPDM.getConfig().io_cell_bond_pad;
-    passed = check(!bp.enable && bp.spread_for_single_row && bp.exclude_instances.empty(), "Default io_cell.bond_pad config mismatch") && passed;
+    passed = check(!bp.enable && !bp.spread_for_single_row && bp.exclude_instances.empty(), "Default io_cell.bond_pad config mismatch") && passed;
   }
 
   // Explicit values, including DEF-escaped bus-bit exclusion names.
   {
     auto config = makeTestConfig();
     config["io_placer"]["io_cell"]["bond_pad"]
-        = {{"enable", true}, {"spread_for_single_row", false}, {"exclude_instances", {"u_vss_dummy_0", "u_pad\\[0\\]"}}};
+        = {{"enable", true}, {"spread_for_single_row", true}, {"exclude_instances", {"u_vss_dummy_0", "u_pad\\[0\\]"}}};
     std::ofstream(path) << config.dump();
     FPI.wrapConfig(config_map);
     const auto& bp = FPDM.getConfig().io_cell_bond_pad;
-    passed = check(bp.enable && !bp.spread_for_single_row && bp.exclude_instances.contains("u_vss_dummy_0")
+    passed = check(bp.enable && bp.spread_for_single_row && bp.exclude_instances.contains("u_vss_dummy_0")
                        && bp.exclude_instances.contains("u_pad[0]") && bp.exclude_instances.contains("u_pad\\[0\\]"),
                    "Explicit io_cell.bond_pad config failed to parse/unescape")
              && passed;
@@ -1595,6 +1595,50 @@ bool testIOCellPowerConfig(const std::string& directory)
   return passed;
 }
 
+bool testIOCellVssFillerConfig(const std::string& directory)
+{
+  const std::string path = directory + "/io_cell_vss_filler_config.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+  bool passed = true;
+
+  {
+    auto config = makeTestConfig();
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& vf = FPDM.getConfig().io_cell_vss_filler;
+    passed = check(!vf.enable && vf.master.empty() && vf.connect_to_core, "Default io_cell.vss_filler config mismatch") && passed;
+  }
+
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["vss_filler"] = {{"enable", true}, {"master", "PAD_VSS"}, {"connect_to_core", false}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& vf = FPDM.getConfig().io_cell_vss_filler;
+    passed = check(vf.enable && vf.master == "PAD_VSS" && !vf.connect_to_core, "Explicit io_cell.vss_filler config mismatch") && passed;
+  }
+
+  for (const nlohmann::json& bad_vf : std::vector<nlohmann::json>{
+           nlohmann::json("auto"),
+           nlohmann::json({{"bogus", true}}),
+           nlohmann::json({{"enable", "yes"}}),
+           nlohmann::json({{"master", 123}}),
+           nlohmann::json({{"connect_to_core", 1}}),
+       }) {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["vss_filler"] = bad_vf;
+    std::ofstream(path) << config.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Invalid io_cell.vss_filler config must be rejected: " + bad_vf.dump()) && passed;
+  }
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1611,6 +1655,7 @@ int main(int argc, char* argv[])
   passed = ifp::testPDNSourceModeConfig(directory) && passed;
   passed = ifp::testBondPadConfig(directory) && passed;
   passed = ifp::testIOCellPowerConfig(directory) && passed;
+  passed = ifp::testIOCellVssFillerConfig(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;

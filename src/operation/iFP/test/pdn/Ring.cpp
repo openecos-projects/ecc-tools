@@ -1101,7 +1101,7 @@ void writeIORingConfig(const std::string& cfg_path, const std::string& sub, cons
 void bindPads()
 {
   for (auto& inst : FPDM.getDatabase().get_instance_list()) {
-    if (inst.get_name().starts_with("pad_")) {
+    if (inst.get_name().starts_with("pad_") || inst.get_name().starts_with("IO_FILL_VSS_")) {
       const bool is_vdd = inst.get_name().find("vdd") != std::string::npos;
       inst.set_io_cell_net_name(is_vdd ? "VDD" : "VSS");
       inst.set_io_cell_pin_name(is_vdd ? "VDD" : "VSS");
@@ -1129,7 +1129,7 @@ std::map<std::string, PortIoSummary> summarizePadIoWires()
   std::map<std::string, PortIoSummary> out;
   const auto& db = FPDM.getDatabase();
   for (const auto& inst : db.get_instance_list()) {
-    if (!inst.get_name().starts_with("pad_")) {
+    if (!inst.get_name().starts_with("pad_") && !inst.get_name().starts_with("IO_FILL_VSS_")) {
       continue;
     }
     const PlanarRect box = inst.get_bounding_rect();
@@ -1167,9 +1167,12 @@ bool verifyAllIoWiresHaveContainedRingVias()
 {
   const auto& db = FPDM.getDatabase();
   std::vector<PGSegment> vias;
+  std::vector<PGSegment> rings;
   for (const auto& seg : db.get_pg_segment_list()) {
     if (seg.get_type() == PGSegmentType::kVia) {
       vias.push_back(seg);
+    } else if (seg.get_type() == PGSegmentType::kRing) {
+      rings.push_back(seg);
     }
   }
   int32_t io_wires = 0;
@@ -1179,8 +1182,21 @@ bool verifyAllIoWiresHaveContainedRingVias()
     }
     ++io_wires;
     const PlanarRect wbox = wireRect(seg);
-    bool has_contained_via = false;
+    bool connected = false;
+    for (const auto& ring : rings) {
+      if (ring.get_net_name() == seg.get_net_name() && ring.get_layer_name() == seg.get_layer_name()) {
+        const PlanarRect rbox = wireRect(ring);
+        if (std::max(wbox.get_ll_x(), rbox.get_ll_x()) < std::min(wbox.get_ur_x(), rbox.get_ur_x())
+            && std::max(wbox.get_ll_y(), rbox.get_ll_y()) < std::min(wbox.get_ur_y(), rbox.get_ur_y())) {
+          connected = true;
+          break;
+        }
+      }
+    }
     for (auto via : vias) {
+      if (connected) {
+        break;
+      }
       if (via.get_net_name() != seg.get_net_name()) {
         continue;
       }
@@ -1193,15 +1209,12 @@ bool verifyAllIoWiresHaveContainedRingVias()
       for (const auto& sh : viaLayerShapes(via, true)) {
         if (sh.get_layer_name() == seg.get_layer_name() && sh.get_ll_x() >= wbox.get_ll_x() && sh.get_ll_y() >= wbox.get_ll_y()
             && sh.get_ur_x() <= wbox.get_ur_x() && sh.get_ur_y() <= wbox.get_ur_y()) {
-          has_contained_via = true;
+          connected = true;
           break;
         }
       }
-      if (has_contained_via) {
-        break;
-      }
     }
-    if (!has_contained_via) {
+    if (!connected) {
       return false;
     }
   }
@@ -1254,16 +1267,22 @@ bool testStandardStackUnifiedSingleLayer(const std::string& directory)
   for (const char* pad : {"pad_b_vdd", "pad_b_vss", "pad_t_vdd", "pad_t_vss"}) {
     const auto& s = summary.at(pad);
     passed = check(s.cnt("M3") == 0 && s.cnt("M5") == 0 && s.cnt("M4") >= 4 && s.wid("M4") >= 16000,
-                   std::string("Bottom/Top pad ") + pad + " unified single-layer M4->M5")
+                   std::string("Bottom/Top pad ") + pad + " unified M4->M5")
              && passed;
   }
-  for (const char* pad : {"pad_l_vss", "pad_r_vss", "pad_l_vdd", "pad_r_vdd"}) {
+  for (const char* pad : {"pad_l_vss", "pad_r_vss"}) {
     const auto& s = summary.at(pad);
-    passed = check(s.cnt("M4") == 0 && s.cnt("M5") == 0 && s.cnt("M3") >= 4 && s.wid("M3") >= 16000,
-                   std::string("Left/Right pad ") + pad + " unified single-layer M3->M4")
+    passed = check(s.cnt("M3") == 0 && s.cnt("M5") == 0 && s.cnt("M4") >= 4 && s.wid("M4") >= 16000,
+                   std::string("Left/Right outer VSS pad ") + pad + " 0-via direct M4->M4")
              && passed;
   }
-  passed = check(verifyAllIoWiresHaveContainedRingVias(), "All IO-to-ring wires must have contained positive-cut vias") && passed;
+  for (const char* pad : {"pad_l_vdd", "pad_r_vdd"}) {
+    const auto& s = summary.at(pad);
+    passed = check(s.cnt("M3") == 0 && s.cnt("M4") >= 4 && s.cnt("M5") >= 4 && s.wid("M4") >= 16000,
+                   std::string("Left/Right inner VDD pad ") + pad + " exits on M4 with M5 crossover (0 M3)")
+             && passed;
+  }
+  passed = check(verifyAllIoWiresHaveContainedRingVias(), "All IO-to-ring wires must connect cleanly to ring bars") && passed;
   const std::string rpt = readReportText();
   passed = check(rpt.find("[ring_ports: DBU]") != std::string::npos && rpt.find("Unresolved ports: 0") != std::string::npos,
                  "Report includes [ring_ports: DBU] and 0 unresolved")
@@ -1275,8 +1294,9 @@ bool testStandardStackUnifiedSingleLayer(const std::string& directory)
 bool testFlippedStackAndUpperPinDownward(const std::string& directory)
 {
   // Flipped H/V: M1 V, M2 H, M3 V, M4 H, M5 V. Ring M4 H / M5 V.
-  // Bottom/Top PAD_UPPER_M5_PWR has only M5 (V) pin -> lands DOWNWARD onto M4 (H) ring (Rank 0 single-layer M5->V45->M4)!
-  // Left/Right PAD_PWR_WIDE/PAD_GND_WIDE have M2 (H), M3 (V), M4 (H) -> Rank 0 single-layer M4 (H) onto M5 (V) ring!
+  // Bottom/Top PAD_UPPER_M5_PWR has only M5 (V) pin -> lands DOWNWARD onto M4 (H) ring (single-layer M5->V45->M4)!
+  // Left/Right PAD_PWR_WIDE/PAD_GND_WIDE have M2, M3, M4 (H) -> single-layer M4 (H) onto M5 (V) ring!
+  // Bottom/Top outer VSS has M4 (H) pin -> 0-via direct M4->M4 onto M4 (H) ring!
   TechStackSpec tech;
   tech.flipped_hv = true;
   auto pads = defaultEightPads();
@@ -1292,12 +1312,12 @@ bool testFlippedStackAndUpperPinDownward(const std::string& directory)
                  "Flipped H/V upper-pin M5 pads land downward onto M4 ring with single-layer M5")
            && passed;
   passed = check(summary.at("pad_l_vdd").cnt("M4") >= 4 && summary.at("pad_l_vdd").cnt("M3") == 0 && summary.at("pad_r_vss").cnt("M4") >= 4,
-                 "Flipped H/V Left/Right pads automatically switch to preferred M4->M5")
+                 "Flipped H/V Left/Right pads stay in ring stack M4->M5")
            && passed;
-  passed = check(summary.at("pad_b_vss").cnt("M3") >= 4 && summary.at("pad_b_vss").cnt("M4") == 0,
-                 "Flipped H/V Bottom VSS automatically switches to preferred M3->M4")
+  passed = check(summary.at("pad_b_vss").cnt("M4") >= 4 && summary.at("pad_b_vss").cnt("M3") == 0,
+                 "Flipped H/V Bottom VSS uses 0-via direct M4->M4")
            && passed;
-  passed = check(verifyAllIoWiresHaveContainedRingVias(), "Flipped H/V vias strictly contained") && passed;
+  passed = check(verifyAllIoWiresHaveContainedRingVias(), "Flipped H/V vias/merges strictly valid") && passed;
   cleanupIDBFixture();
   return passed;
 }
@@ -1350,25 +1370,40 @@ bool testStepUpOnPinPartialObsAndMarginFallback(const std::string& directory)
       {"pad_r_vss", "PAD_M4_ONLY_GND", 220000, 120000, "W"}, {"pad_b_vdd", "PAD_M4_ONLY_PWR", 70000, 0, "N"},
       {"pad_b_vss", "PAD_M4_ONLY_GND", 120000, 0, "N"},      {"pad_t_vss", "PAD_M4_ONLY_GND", 120000, 220000, "S"},
   };
-  for (auto mode : {M5ObsMode::kNone, M5ObsMode::kPartialBackHalf, M5ObsMode::kFullPin}) {
+  // 1. Standard 4.0 um pad_offset prioritizes commercial sroute-style step_up_margin (exiting on M4 + short M5 jumper),
+  //    even when M5 OBS covers the entire pad pin.
+  for (auto mode : {M5ObsMode::kNone, M5ObsMode::kFullPin}) {
     TechStackSpec tech;
     tech.m5_obs = mode;
-    const std::string tag = mode == M5ObsMode::kNone ? "onpin" : mode == M5ObsMode::kPartialBackHalf ? "partial_onpin" : "margin";
+    const std::string tag = mode == M5ObsMode::kNone ? "margin_no_obs" : "margin_full_obs";
     passed = check(runCase(directory + "/stepup_" + tag, tech, pads, kStdRing4um, kStdStripes, kStdConnect), "Run step-up " + tag) && passed;
     const auto summary = summarizePadIoWires();
     const std::string rpt = readReportText();
     passed = check(summary.at("pad_l_vss").cnt("M4") == 5 && summary.at("pad_l_vss").cnt("M5") == 0, "Outer M4-only VSS uses 0-via M4->M4") && passed;
-    if (mode != M5ObsMode::kFullPin) {
-      passed = check(summary.at("pad_l_vdd").cnt("M4") == 0 && summary.at("pad_l_vdd").cnt("M5") >= 4
-                         && rpt.find("strategy=step_up_on_pin") != std::string::npos,
-                     "M4-only inner VDD (" + tag + ") uses single-layer step_up_on_pin M5")
-               && passed;
-    } else {
-      passed = check(summary.at("pad_l_vdd").cnt("M4") >= 4 && summary.at("pad_l_vdd").cnt("M5") >= 4
-                         && rpt.find("strategy=step_up_margin") != std::string::npos,
-                     "Full pin M5 OBS falls back to step_up_margin M4+M5")
-               && passed;
-    }
+    passed = check(summary.at("pad_l_vdd").cnt("M4") >= 4 && summary.at("pad_l_vdd").cnt("M5") >= 4
+                       && rpt.find("strategy=step_up_margin") != std::string::npos,
+                   "M4-only inner VDD (" + tag + ") prioritizes step_up_margin M4+M5")
+             && passed;
+    cleanupIDBFixture();
+  }
+  // 2. Ultra-tight 0.8 um pad_offset (margin < via enclosure) automatically falls back to step_up_on_pin when M5 pin is open/partially open.
+  const std::string tight_ring = R"([{
+    "layers": [
+      {"routing_layer_name": "M4", "width_micron": 4.0, "spacing_micron": 2.0},
+      {"routing_layer_name": "M5", "width_micron": 4.0, "spacing_micron": 2.0}
+    ], "pad_offset_micron": 0.8, "nets": ["VDD", "VSS"]
+  }])";
+  for (auto mode : {M5ObsMode::kNone, M5ObsMode::kPartialBackHalf}) {
+    TechStackSpec tech;
+    tech.m5_obs = mode;
+    const std::string tag = mode == M5ObsMode::kNone ? "tight_onpin" : "tight_partial_onpin";
+    passed = check(runCase(directory + "/stepup_" + tag, tech, pads, tight_ring, kStdStripes, kStdConnect), "Run tight step-up " + tag) && passed;
+    const auto summary = summarizePadIoWires();
+    const std::string rpt = readReportText();
+    passed = check(summary.at("pad_l_vdd").cnt("M4") == 0 && summary.at("pad_l_vdd").cnt("M5") >= 4
+                       && rpt.find("strategy=step_up_on_pin") != std::string::npos,
+                   "Ultra-tight pad_offset (" + tag + ") falls back cleanly to single-layer step_up_on_pin M5")
+             && passed;
     cleanupIDBFixture();
   }
   return passed;
@@ -1420,7 +1455,7 @@ bool testDisjointPinsMinContactsAndCombinedQuotas(const std::string& directory)
     cleanupIDBFixture();
   }
 
-  // 3. Conditional 15% split (8um ring on 22.48um PAD_GND_WIDE -> 3 unified M3 fingers >= 18.4um) + tight 2.0um pad_offset.
+  // 3. Conditional 15% split (8um ring on 22.48um PAD_GND_WIDE -> 3 unified M4 0-via fingers >= 18.4um) + tight 2.0um pad_offset.
   {
     const std::string ring_8um = R"([{
       "layers": [
@@ -1431,11 +1466,11 @@ bool testDisjointPinsMinContactsAndCombinedQuotas(const std::string& directory)
     const std::string stripe_32 = R"([{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 32.0, "offset_micron": 2.0, "extend_to_ring": true}])";
     passed = check(runCase(directory + "/split_8um_tight", {}, defaultEightPads(), ring_8um, stripe_32, kStdConnect), "Run 8um split & tight offset") && passed;
     const auto s = summarizePadIoWires();
-    passed = check(s.at("pad_l_vss").cnt("M3") == 3 && s.at("pad_l_vss").cnt("M4") == 0 && s.at("pad_l_vss").wid("M3") >= 18400,
-                   "22.48um PAD_GND_WIDE facing 8um ring triggers conditional split to 3 unified M3 fingers >= 18.4um")
+    passed = check(s.at("pad_l_vss").cnt("M4") == 3 && s.at("pad_l_vss").cnt("M3") == 0 && s.at("pad_l_vss").wid("M4") >= 18400,
+                   "22.48um PAD_GND_WIDE facing 8um ring triggers conditional split to 3 unified M4 0-via fingers >= 18.4um")
              && passed;
-    passed = check(s.at("pad_l_vdd").cnt("M3") >= 3 && s.at("pad_l_vdd").cnt("M4") == 0 && s.at("pad_l_vdd").wid("M3") >= 18000,
-                   "Tight 2.0um pad_offset on Left VDD connects cleanly with unified single-layer M3->M4")
+    passed = check(s.at("pad_l_vdd").cnt("M3") == 0 && s.at("pad_l_vdd").cnt("M5") >= 3 && s.at("pad_l_vdd").wid("M5") >= 18000,
+                   "Tight 2.0um pad_offset on Left VDD stays in ring stack (M4/M5, 0 M3)")
              && passed;
     cleanupIDBFixture();
   }
@@ -1456,13 +1491,13 @@ bool testAllowBridgeFalseAndExplicitObsSpacing(const std::string& directory)
     cleanupIDBFixture();
   }
 
-  // 2. Explicit OBS SPACING 2.0um on M3 in channel next to pad_l_vdd must be strictly honored.
+  // 2. Explicit OBS SPACING 2.0um on M3 in channel next to pad_l_vdd (with pin_layers=["M3"]) must be strictly honored.
   {
     TechStackSpec tech;
     tech.add_spaced_obs_blocker = true;
     const PlanarRect obs_rect(21000, 83000, 23000, 87000);
-    passed = check(runCase(directory + "/explicit_obs_spacing", tech, defaultEightPads(), kStdRing4um, kStdStripes, kStdConnect, "",
-                           {{"blk_m3", "SPACED_BLOCKER", 21000, 83000, "N"}}),
+    passed = check(runCase(directory + "/explicit_obs_spacing", tech, defaultEightPads(), kStdRing4um, kStdStripes, kStdConnect,
+                           R"(, "pin_layers": ["M3"])", {{"blk_m3", "SPACED_BLOCKER", 21000, 83000, "N"}}),
                    "Run explicit OBS spacing case")
              && passed;
     for (const auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
@@ -1501,6 +1536,68 @@ bool testNoRingExactParity(const std::string& directory)
   return passed;
 }
 
+bool testOpportunisticVssFillerRingConnect(const std::string& directory)
+{
+  auto pads = defaultEightPads();
+  // Core is [45..195 um]; with core_offset_micron=4.0, 2x4um+2um ring spans [31..209 um].
+  // Add one in-projection generated VSS filler pad (160..190 um, facing the Bottom VSS ring)
+  // and one corner-margin outside-projection generated VSS filler pad (0..30 um < 31 um).
+  pads.push_back({"IO_FILL_VSS_bottom_in", "PAD_GND_WIDE", 160000, 0, "N"});
+  pads.push_back({"IO_FILL_VSS_bottom_corner", "PAD_GND_WIDE", 0, 0, "N"});
+
+  const std::string core_offset_ring = R"([{
+    "layers": [
+      {"routing_layer_name": "M4", "width_micron": 4.0, "spacing_micron": 2.0},
+      {"routing_layer_name": "M5", "width_micron": 4.0, "spacing_micron": 2.0}
+    ], "core_offset_micron": 4.0, "nets": ["VDD", "VSS"]
+  }])";
+  const auto mark_generated_fillers = [](PGIOCoreConnectConfig&) {
+    for (auto& inst : FPDM.getDatabase().get_instance_list()) {
+      if (inst.get_name().starts_with("IO_FILL_VSS_")) {
+        inst.set_from_netlist(false);
+      }
+    }
+  };
+
+  bool passed = check(runCase(directory + "/vss_filler_ring", {}, pads, core_offset_ring, kStdStripes, kStdConnect, "", {}, mark_generated_fillers),
+                      "Run opportunistic VSS filler ring case");
+
+  const std::string rpt = readReportText();
+  passed = check(rpt.find("Unresolved ports: 0") != std::string::npos,
+                 "Outside-projection IO_FILL_VSS_bottom_corner must not trigger fail_on_unresolved in ring mode")
+           && passed;
+  const auto summary = summarizePadIoWires();
+  passed = check(summary.at("IO_FILL_VSS_bottom_in").cnt("M4") >= 4 && summary.at("IO_FILL_VSS_bottom_in").cnt("M5") == 0,
+                 "In-projection IO_FILL_VSS_bottom_in must connect directly on M4 to the VSS ring")
+           && passed;
+  passed = check(summary.at("IO_FILL_VSS_bottom_corner").totalCount() == 0,
+                 "Corner-margin IO_FILL_VSS_bottom_corner outside ring projection must emit 0 IO wires")
+           && passed;
+  passed = check(verifyAllIoWiresHaveContainedRingVias(), "All active + VSS-filler ring wires must land cleanly") && passed;
+  cleanupIDBFixture();
+
+  // Also verify ringless mesh mode: IO_FILL_VSS_bottom_corner (10..40 um) is outside Core [45..195 um],
+  // must skip gracefully under fail_on_unresolved=true while IO_FILL_VSS_bottom_in connects to M4 stripes.
+  auto mesh_pads = defaultEightPads();
+  mesh_pads.push_back({"IO_FILL_VSS_bottom_in", "PAD_GND_WIDE", 160000, 0, "N"});
+  mesh_pads.push_back({"IO_FILL_VSS_bottom_corner", "PAD_GND_WIDE", 10000, 0, "N"});
+  const std::string no_ring_stripes = R"([
+    {"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 0.5},
+    {"routing_layer_name": "M5", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 0.5}
+  ])";
+  passed = check(runCase(directory + "/vss_filler_mesh", {}, mesh_pads, "[]", no_ring_stripes, kStdConnect, "", {}, mark_generated_fillers),
+                 "Run opportunistic VSS filler mesh case")
+           && passed;
+  passed = check(readReportText().find("Unresolved ports: 0") != std::string::npos,
+                 "Outside-core IO_FILL_VSS_bottom_corner must not trigger fail_on_unresolved in mesh mode")
+           && passed;
+  const auto mesh_summary = summarizePadIoWires();
+  passed = check(mesh_summary.at("IO_FILL_VSS_bottom_in").cnt("M4") >= 1 && mesh_summary.at("IO_FILL_VSS_bottom_corner").totalCount() == 0,
+                 "Mesh mode connects in-core IO_FILL_VSS_bottom_in and skips corner-margin IO_FILL_VSS_bottom_corner")
+           && passed;
+  cleanupIDBFixture();
+  return passed;
+}
 
 bool testIORing(const std::string& directory)
 {
@@ -1512,6 +1609,7 @@ bool testIORing(const std::string& directory)
   passed = testDisjointPinsMinContactsAndCombinedQuotas(directory) && passed;
   passed = testAllowBridgeFalseAndExplicitObsSpacing(directory) && passed;
   passed = testNoRingExactParity(directory) && passed;
+  passed = testOpportunisticVssFillerRingConnect(directory) && passed;
   return passed;
 }
 
