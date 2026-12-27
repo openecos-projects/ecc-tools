@@ -1286,9 +1286,13 @@ bool testIOCellRingCellsExport(const std::string& directory)
                  "Lowering ring_cells count must delete excess IO_RING_* instances")
            && passed;
   if (poc0 != nullptr) {
-    passed = check(poc0->get_coordinate()->get_x() == 180000 && poc0->get_coordinate()->get_y() == 30000 && poc0->get_orient() == idb::IdbOrient::kW_R90
-                       && poc0->is_fixed(),
-                   "IO_RING_POC_CELL_0 must be FIXED immediately adjacent to the Right power group")
+    idb::IdbInstance* vdd_r = design->get_instance_list()->find_instance("IO_POWER_vdd_right_0");
+    passed = check(poc0->get_coordinate()->get_x() == 180000 && poc0->get_coordinate()->get_y() >= 10000 && poc0->get_coordinate()->get_y() <= 180000
+                       && poc0->get_orient() == idb::IdbOrient::kW_R90 && poc0->is_fixed(),
+                   "IO_RING_POC_CELL_0 must be FIXED on the Right edge")
+             && passed;
+    passed = check(vdd_r != nullptr && vdd_r->get_coordinate()->get_y() >= 25000 && vdd_r->get_coordinate()->get_y() <= 165000,
+                   "Right power group must be centered within the core projection window")
              && passed;
   }
   passed = check(design->get_io_pin_list()->find_pin("POC") == nullptr && design->get_io_pin_list()->get_pin_num() == 3,
@@ -1492,6 +1496,105 @@ bool testBondPadConfig(const std::string& directory)
   return passed;
 }
 
+bool testIOCellPowerConfig(const std::string& directory)
+{
+  const std::string path = directory + "/io_cell_power_config.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+  bool passed = true;
+
+  // Defaults when io_cell.power is omitted.
+  {
+    auto config = makeTestConfig();
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.io_cell_power_spacing_micron == 1000.0 && !cfg.io_cell_power_spacing_explicit && cfg.io_cell_power_max_signals_per_group == 16
+                       && cfg.io_cell_power_min_groups_per_side == 1 && !cfg.io_cell_power_min_groups_explicit
+                       && std::ranges::none_of(cfg.io_cell_power_groups_per_side, [](const auto& v) { return v.has_value(); }),
+                   "Default io_cell.power config mismatch")
+             && passed;
+  }
+
+  // Explicit scalar groups_per_side and bounds.
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"]
+        = {{"target_group_spacing", 800.0}, {"max_signals_per_group", 12}, {"min_groups_per_side", 2}, {"groups_per_side", 3}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.io_cell_power_spacing_micron == 800.0 && cfg.io_cell_power_spacing_explicit && cfg.io_cell_power_max_signals_per_group == 12
+                       && cfg.io_cell_power_min_groups_per_side == 2 && cfg.io_cell_power_min_groups_explicit
+                       && cfg.io_cell_power_groups_per_side == std::array<std::optional<int32_t>, 4>{3, 3, 3, 3},
+                   "Explicit scalar io_cell.power config mismatch")
+             && passed;
+  }
+
+  // Object groups_per_side with "all" + per-edge override, and max_signals_per_group=0 (disabled).
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"]
+        = {{"max_signals_per_group", 0}, {"groups_per_side", {{"all", 2}, {"bottom", 4}}}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.io_cell_power_max_signals_per_group == 0
+                       && cfg.io_cell_power_groups_per_side == std::array<std::optional<int32_t>, 4>{4, 2, 2, 2},
+                   "Object groups_per_side with 'all' + edge override mismatch")
+             && passed;
+  }
+
+  // Partial edge object & empty object.
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"] = {{"groups_per_side", {{"top", 3}}}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(!cfg.io_cell_power_groups_per_side[0].has_value() && !cfg.io_cell_power_groups_per_side[1].has_value()
+                       && cfg.io_cell_power_groups_per_side[2] == 3 && !cfg.io_cell_power_groups_per_side[3].has_value(),
+                   "Partial groups_per_side object mismatch")
+             && passed;
+  }
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"] = {{"groups_per_side", nlohmann::json::object()}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(std::ranges::none_of(cfg.io_cell_power_groups_per_side, [](const auto& v) { return v.has_value(); }),
+                   "Empty groups_per_side object must keep all sides automatic")
+             && passed;
+  }
+
+  // Reject invalid keys, types, and out-of-range values.
+  for (const nlohmann::json& bad_power : std::vector<nlohmann::json>{
+           nlohmann::json({{"bogus", 1}}),
+           nlohmann::json({{"max_signals_per_group", -1}}),
+           nlohmann::json({{"max_signals_per_group", 1.5}}),
+           nlohmann::json({{"max_signals_per_group", true}}),
+           nlohmann::json({{"min_groups_per_side", 0}}),
+           nlohmann::json({{"min_groups_per_side", false}}),
+           nlohmann::json({{"groups_per_side", 0}}),
+           nlohmann::json({{"groups_per_side", true}}),
+           nlohmann::json({{"groups_per_side", "auto"}}),
+           nlohmann::json({{"groups_per_side", {{"bogus", 2}}}}),
+           nlohmann::json({{"groups_per_side", {{"bottom", 0}}}}),
+       }) {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"] = bad_power;
+    std::ofstream(path) << config.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Invalid io_cell.power config must be rejected: " + bad_power.dump()) && passed;
+  }
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1507,6 +1610,7 @@ int main(int argc, char* argv[])
   passed = ifp::testRingConfigValidation(directory) && passed;
   passed = ifp::testPDNSourceModeConfig(directory) && passed;
   passed = ifp::testBondPadConfig(directory) && passed;
+  passed = ifp::testIOCellPowerConfig(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;

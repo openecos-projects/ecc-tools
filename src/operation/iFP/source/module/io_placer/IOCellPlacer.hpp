@@ -17,11 +17,12 @@
 #pragma once
 
 #include <array>
-#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -123,6 +124,8 @@ class IOCellPlacer
     std::string corner_master_name;
     std::vector<std::string> signal_master_names;
     std::vector<IOCellPowerMember> power_members;
+    std::optional<int32_t> min_groups_per_side;
+    std::optional<double> max_spacing_micron;
     std::vector<IOPadSourceDeclaration> pad_sources;
     std::vector<IOCellRingMember> ring_members;
     std::vector<IOCellFillerMaster> filler_masters;
@@ -157,7 +160,7 @@ class IOCellPlacer
   {
     Role role;
     std::string master;
-    int64_t offset;  // From the die corner in counterclockwise traversal order.
+    int64_t offset = 0;  // From the die corner in counterclockwise traversal order.
     int32_t count = 1;
     int32_t instance_idx = -1;
     std::string name{};
@@ -175,6 +178,71 @@ class IOCellPlacer
     PlanarRect core;
     IOCapacityReport capacity;
     std::array<SidePlan, 4> sides;
+  };
+
+  struct FillerDecomposition
+  {
+    int64_t length = 0;
+    std::vector<int64_t> counts;
+  };
+
+  // Precomputed residue-table exact coin-change filler solver (O(1) exactness queries, minimum-coin decomposition).
+  struct FillerSolver
+  {
+    std::vector<size_t> active_indices;
+    std::vector<int64_t> widths;
+    std::vector<int64_t> units;
+    int64_t gcd = 1;
+    int64_t min_unit = 1;
+    int64_t max_unit = 1;
+    size_t min_idx = 0;
+    size_t max_idx = 0;
+    std::unordered_map<int64_t, std::pair<int64_t, size_t>> reached;
+
+    bool isExact(int64_t gap) const;
+    FillerDecomposition decompose(int64_t gap) const;
+    std::optional<int64_t> snapExactGap(int64_t want, int64_t lo, int64_t hi, int64_t remaining) const;
+    void fitOppositeSides(int32_t& required, int64_t first, int64_t second) const;
+  };
+
+  struct SignalSlot
+  {
+    int32_t instance_idx = -1;
+    int32_t cluster_id = -1;
+  };
+
+  struct SideSignalPlan
+  {
+    std::vector<SignalSlot> slots;
+    std::optional<int64_t> desired_cluster_center;
+    int32_t desired_cluster_id = -1;
+  };
+
+  struct AtomicSignalUnit
+  {
+    std::vector<SignalSlot> slots;
+    int64_t width = 0;
+    int32_t cluster_id = -1;
+  };
+
+  // Contiguous active block on one side (each CellRun inside `cells` has count == 1 and pre-assigned planned name).
+  struct SideBlock
+  {
+    std::vector<CellRun> cells;
+    int64_t width = 0;
+    bool has_power = false;
+    bool has_desired_cluster = false;
+    size_t cluster_begin_idx = 0;
+    size_t cluster_end_idx = 0;
+  };
+
+  struct SideLayoutResult
+  {
+    bool fits = false;
+    bool spacing_ok = true;
+    bool pg_ok = true;
+    int64_t required_line = 0;
+    SidePlan plan;
   };
 
   struct BondPadHost
@@ -209,6 +277,8 @@ class IOCellPlacer
 
   static bool isRotated(PlacementOrientation orient);
   static bool isGeneratedBondPad(const Instance& instance);
+  static std::pair<int32_t, int32_t> edgeOffsetToDieCoord(const Edge& edge, const PlanarRect& die, int64_t offset, int32_t placed_w, int32_t placed_h);
+
   const IOCellPowerMember* powerMember(const std::string& master) const;
   bool isRingMaster(const std::string& master) const;
   bool isBondPadMaster(const std::string& master) const;
@@ -217,21 +287,46 @@ class IOCellPlacer
   bool isCorePGMaster(const std::string& master) const;
   bool isCoreOrSourcePGMaster(const std::string& master) const;
   bool isExcludedBondHost(int32_t instance_idx, const std::string& instance_name) const;
+  bool isCellBonded(const CellRun& cell) const;
+
   void loadDefinition(IOCellDefinition& definition);
   void validateDefinition(IOCellDefinition& definition);
   void prepareDefinition();
   std::set<std::string> powerGroundIOPinNames() const;
   void warnUnusedPowerPads() const;
   int32_t micronToDbu(double micron) const;
+  double effectivePowerSpacingMicron() const;
+  int32_t effectivePowerSpacingDbu() const;
+  int32_t effectiveMinGroupsPerSide() const;
 
-  using FillerDecomposer = std::function<std::pair<int64_t, std::vector<int64_t>>(int64_t)>;
+  void assignPlannedPowerNames(size_t side_idx, std::vector<CellRun>& cells) const;
+  std::vector<std::pair<int64_t, int64_t>> corePGLayerSpans(const std::string& master_name) const;
+  std::pair<int64_t, int64_t> singleCellCorePGBounds(const Edge& edge, const PlanarRect& die, const PlanarRect& core, int64_t corner,
+                                                     const std::string& master_name) const;
+  bool checkSidePowerSpacing(size_t side_idx, const std::vector<CellRun>& cells, const std::vector<int64_t>& gaps) const;
+  std::pair<int64_t, int64_t> bondPadLocalXRange(const std::string& bp_name) const;
+
+  // 5-stage IO cell ring planning pipeline.
+  std::array<SideSignalPlan, 4> planSideSignals(const PlanarRect& die, int64_t corner, int64_t single_pkg_span, int64_t spacing) const;
+  std::array<int64_t, 4> sizePowerGroups(const std::array<std::vector<AtomicSignalUnit>, 4>& side_units, const std::array<int64_t, 4>& side_line_len,
+                                         const std::array<int64_t, 4>& side_sig_width, const std::array<int64_t, 4>& side_sig_count,
+                                         int64_t single_pkg_span, int64_t spacing) const;
+  std::array<std::vector<SideBlock>, 4> buildSideBlocks(const std::array<SideSignalPlan, 4>& signal_plans,
+                                                        const std::array<std::vector<AtomicSignalUnit>, 4>& side_units,
+                                                        const std::array<int64_t, 4>& side_line_len, const std::array<int64_t, 4>& side_sig_width,
+                                                        const std::array<int64_t, 4>& side_sig_count, std::array<int64_t, 4>& target_groups,
+                                                        std::array<int64_t, 4>& free, int64_t corner, int64_t single_pkg_span, int64_t spacing) const;
+  FillerSolver buildFillerSolver() const;
+  SideLayoutResult solveSideLayout(size_t side_idx, const std::vector<SideBlock>& blocks, const SideSignalPlan& sig_plan,
+                                   const std::vector<int64_t>& min_cell_gaps, int64_t tail, int64_t corner_reserve, bool center_when_free,
+                                   bool strict_pg_projection, const PlanarRect& die, const PlanarRect& core, const FillerSolver& filler_solver) const;
+
   BondPadSolution solveBondPads(const std::vector<BondPadHost>& hosts, const std::string& only_scheme = "") const;
   BondPadSolution solveBondPadsForSidePlans(const std::array<SidePlan, 4>& sides, const std::string& only_scheme = "") const;
   BondPadSolution solveBondPadsForPlacedHosts(const std::string& only_scheme = "") const;
-  void finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<SidePlan, 4>& base_sides, const std::array<int64_t, 4>& base_free,
-                               const std::array<int64_t, 4>& tails, const std::array<std::optional<int64_t>, 4>& desired_centers,
-                               const std::vector<size_t>& active_filler_indices, const std::vector<int64_t>& filler_widths, int64_t filler_gcd,
-                               const FillerDecomposer& decompose_filler) const;
+  void finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<std::vector<SideBlock>, 4>& side_blocks,
+                               const std::array<SideSignalPlan, 4>& signal_plans, const std::array<int64_t, 4>& base_free,
+                               const std::array<int64_t, 4>& tails, const FillerSolver& filler_solver) const;
   void placeBondPads();
 
   IORingPlan buildRingPlan() const;

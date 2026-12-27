@@ -16,6 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
+#include <array>
+#include <optional>
+
 #include "DieMode.hpp"
 #include "FPHeader.hpp"
 #include "IOPlacerMode.hpp"
@@ -107,6 +110,11 @@ class Config
   std::string io_cell_file;                           // io_cell.file_path
   std::string io_cell_definition_file;                // io_cell.definition_file_path
   double io_cell_power_spacing_micron = 1000.0;       // io_cell.power.target_group_spacing
+  bool io_cell_power_spacing_explicit = false;        // true when target_group_spacing was explicitly set in JSON
+  int32_t io_cell_power_max_signals_per_group = 16;   // io_cell.power.max_signals_per_group (0 disables SSO cap)
+  int32_t io_cell_power_min_groups_per_side = 1;      // io_cell.power.min_groups_per_side
+  bool io_cell_power_min_groups_explicit = false;     // true when min_groups_per_side was explicitly set in JSON
+  std::array<std::optional<int32_t>, 4> io_cell_power_groups_per_side;  // optional explicit override [bottom, right, top, left]
   bool io_cell_auto_resize = true;                    // io_cell.auto_resize.enable
   IOBondPadConfig io_cell_bond_pad;                   // io_cell.bond_pad
   std::vector<PGGlobalConnect> pg_connect_list;       // optional

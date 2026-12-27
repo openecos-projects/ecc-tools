@@ -439,7 +439,11 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       nlohmann::json& io_cell_json = io_placer_json["io_cell"];
       checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "auto_resize", "bond_pad"}, "io_placer.io_cell");
       if (io_cell_json.contains("power")) {
-        checkKeys(io_cell_json["power"], {"target_group_spacing"}, "io_placer.io_cell.power");
+        if (!io_cell_json["power"].is_object()) {
+          FPLOG.error(Loc::current(), "io_placer.io_cell.power must be an object.");
+        }
+        checkKeys(io_cell_json["power"], {"target_group_spacing", "max_signals_per_group", "min_groups_per_side", "groups_per_side"},
+                  "io_placer.io_cell.power");
       }
       if (io_cell_json.contains("auto_resize")) {
         checkKeys(io_cell_json["auto_resize"], {"enable"}, "io_placer.io_cell.auto_resize");
@@ -493,8 +497,52 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       config.io_cell_file = io_cell_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, io_cell_file_path);
       config.io_cell_definition_file = definition_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, definition_file_path);
       nlohmann::json power_json = io_cell_json.value("power", nlohmann::json::object());
-      config.io_cell_power_spacing_micron
-          = number(power_json.value("target_group_spacing", nlohmann::json(1000.0)), "io_placer.io_cell.power.target_group_spacing", 0.0, false);
+      auto parse_power_int = [](const nlohmann::json& value, const std::string& key, int32_t min_val) -> int32_t {
+        if (!value.is_number_integer() || value.is_boolean()) {
+          FPLOG.error(Loc::current(), key, " must be an integer.");
+        }
+        const int64_t parsed = value.get<int64_t>();
+        if (parsed < min_val || parsed > INT32_MAX) {
+          FPLOG.error(Loc::current(), key, " must be >= ", min_val, ".");
+        }
+        return static_cast<int32_t>(parsed);
+      };
+      if (power_json.contains("target_group_spacing")) {
+        config.io_cell_power_spacing_micron
+            = number(power_json["target_group_spacing"], "io_placer.io_cell.power.target_group_spacing", 0.0, false);
+        config.io_cell_power_spacing_explicit = true;
+      }
+      if (power_json.contains("max_signals_per_group")) {
+        config.io_cell_power_max_signals_per_group
+            = parse_power_int(power_json["max_signals_per_group"], "io_placer.io_cell.power.max_signals_per_group", 0);
+      }
+      if (power_json.contains("min_groups_per_side")) {
+        config.io_cell_power_min_groups_per_side
+            = parse_power_int(power_json["min_groups_per_side"], "io_placer.io_cell.power.min_groups_per_side", 1);
+        config.io_cell_power_min_groups_explicit = true;
+      }
+      if (power_json.contains("groups_per_side") && !power_json["groups_per_side"].is_null()) {
+        const auto& gps = power_json["groups_per_side"];
+        if (gps.is_number_integer() && !gps.is_boolean()) {
+          const int32_t count = parse_power_int(gps, "io_placer.io_cell.power.groups_per_side", 1);
+          config.io_cell_power_groups_per_side.fill(count);
+        } else if (gps.is_object()) {
+          checkKeys(gps, {"all", "bottom", "right", "top", "left"}, "io_placer.io_cell.power.groups_per_side");
+          if (gps.contains("all") && !gps["all"].is_null()) {
+            const int32_t count = parse_power_int(gps["all"], "io_placer.io_cell.power.groups_per_side.all", 1);
+            config.io_cell_power_groups_per_side.fill(count);
+          }
+          static constexpr std::array<const char*, 4> kEdgeNames{"bottom", "right", "top", "left"};
+          for (size_t e = 0; e < kEdgeNames.size(); ++e) {
+            if (gps.contains(kEdgeNames[e]) && !gps[kEdgeNames[e]].is_null()) {
+              config.io_cell_power_groups_per_side[e]
+                  = parse_power_int(gps[kEdgeNames[e]], std::string("io_placer.io_cell.power.groups_per_side.") + kEdgeNames[e], 1);
+            }
+          }
+        } else {
+          FPLOG.error(Loc::current(), "io_placer.io_cell.power.groups_per_side must be a positive integer or an edge object.");
+        }
+      }
       nlohmann::json auto_resize_json = io_cell_json.value("auto_resize", nlohmann::json::object());
       config.io_cell_auto_resize = auto_resize_json.value("enable", true);
     }
