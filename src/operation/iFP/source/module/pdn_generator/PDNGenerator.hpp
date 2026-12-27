@@ -108,6 +108,8 @@ class PDNGenerator
   void buildDedicatedPGConnect(PGModel& pg_model);
 
   void repairPGConnectivity(PGModel& pg_model);
+  void repairDisconnectedSupplyStripes(PGModel& pg_model);
+  bool hasOrthogonalStripePair(const PGModel& pg_model, std::string& supply_layer_name, std::string& bridge_layer_name);
   std::string getRepairStripeLayerName();
   std::string getRepairTopLayerName(const std::string& repair_layer_name);
   bool isLayerPairConfigured(const std::string& first_layer_name, const std::string& second_layer_name) const;
@@ -130,7 +132,7 @@ class PDNGenerator
                             const PGCutGeometryIndex& cut_geometry, const RepairObstacles& obstacles);
   void validatePGConnectivity(PGModel& pg_model);
   void validateDedicatedPGConnectivity(PGModel& pg_model);
-  std::vector<bool> getSupplyReachability(const PGModel& pg_model);
+  std::vector<bool> getSupplyReachability(const PGModel& pg_model, bool single_component_per_net = false);
   PGConnectivity buildPGConnectivity();
 
   std::vector<Instance*> _placed_macro_list;

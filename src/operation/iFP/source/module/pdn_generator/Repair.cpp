@@ -16,6 +16,7 @@
 // ***************************************************************************************
 
 #include <fstream>
+#include <functional>
 #include <numeric>
 
 #include "DataManager.hpp"
@@ -113,6 +114,7 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
     }
   }
   if (isolated_rails.empty()) {
+    repairDisconnectedSupplyStripes(pg_model);
     return;
   }
 
@@ -142,11 +144,13 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
   int32_t repair_width = getRepairStripeWidth(repair_layer_name);
   RoutingLayer* repair_layer = findRoutingLayer(repair_layer_name);
   if (repair_layer_name.empty() || top_layer_name.empty() || repair_width <= 0 || repair_layer == nullptr) {
+    repairDisconnectedSupplyStripes(pg_model);
     return;
   }
 
   auto group_list = buildRepairGroupList(repair_width, repair_layer_name, supplied);
   if (group_list.empty()) {
+    repairDisconnectedSupplyStripes(pg_model);
     return;
   }
   auto& database = FPDM.getDatabase();
@@ -218,6 +222,740 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
     FPDM.getDatabase().get_pg_segment_list().push_back(candidate);
   }
   buildLayerConnect(pg_model);
+  repairDisconnectedSupplyStripes(pg_model);
+}
+
+bool PDNGenerator::hasOrthogonalStripePair(const PGModel& pg_model, std::string& supply_layer_name, std::string& bridge_layer_name)
+{
+  supply_layer_name = pg_model.get_power_layer_pair().get_second_layer_name();
+  bridge_layer_name.clear();
+  RoutingLayer* supply_layer = findRoutingLayer(supply_layer_name);
+  if (supply_layer == nullptr) {
+    return false;
+  }
+  const auto& config = FPDM.getConfig();
+  auto is_configured_stripe = [&](const std::string& name) {
+    return std::any_of(config.pg_stripe_list.begin(), config.pg_stripe_list.end(),
+                       [&](const PGStripe& s) { return s.get_layer_name() == name; });
+  };
+  const std::string& first_name = pg_model.get_power_layer_pair().get_first_layer_name();
+  if (!first_name.empty() && is_configured_stripe(first_name) && isLayerPairConfigured(first_name, supply_layer_name)) {
+    RoutingLayer* first_layer = findRoutingLayer(first_name);
+    if (first_layer != nullptr && first_layer->get_prefer_direction() != supply_layer->get_prefer_direction()) {
+      bridge_layer_name = first_name;
+      return true;
+    }
+  }
+  int32_t best_dist = INT32_MAX;
+  int32_t best_order = -1;
+  for (const PGStripe& stripe : config.pg_stripe_list) {
+    RoutingLayer* candidate = findRoutingLayer(stripe.get_layer_name());
+    if (candidate == nullptr || candidate->get_prefer_direction() == supply_layer->get_prefer_direction()
+        || !isLayerPairConfigured(candidate->get_name(), supply_layer_name)) {
+      continue;
+    }
+    const int32_t dist = std::abs(supply_layer->get_order() - candidate->get_order());
+    if (dist < best_dist || (dist == best_dist && candidate->get_order() > best_order)) {
+      best_dist = dist;
+      best_order = candidate->get_order();
+      bridge_layer_name = candidate->get_name();
+    }
+  }
+  return !bridge_layer_name.empty();
+}
+
+void PDNGenerator::repairDisconnectedSupplyStripes(PGModel& pg_model)
+{
+  std::string supply_layer_name;
+  std::string bridge_layer_name;
+  if (!hasOrthogonalStripePair(pg_model, supply_layer_name, bridge_layer_name)) {
+    return;
+  }
+  RoutingLayer* supply_layer = findRoutingLayer(supply_layer_name);
+  RoutingLayer* bridge_layer = findRoutingLayer(bridge_layer_name);
+  const int32_t bridge_width = getRepairStripeWidth(bridge_layer_name);
+  if (supply_layer == nullptr || bridge_layer == nullptr || bridge_width <= 0) {
+    return;
+  }
+
+  Database& database = FPDM.getDatabase();
+  const int32_t grid = std::max(1, database.get_manufacture_grid());
+  const bool bridge_vertical = bridge_layer->get_prefer_direction() == Direction::kVertical;
+  const bool technology_rules = hasTechnologyViaRules();
+  const int32_t core_span = bridge_vertical ? database.get_core().get_height() : database.get_core().get_width();
+  const int32_t bridge_max_spacing
+      = std::max(bridge_layer->get_spacing(), FPI.getRoutingLayerSpacing(bridge_layer_name, bridge_width, core_span));
+
+  auto cross_ll = [&](const PlanarRect& r) { return bridge_vertical ? r.get_ll_x() : r.get_ll_y(); };
+  auto cross_ur = [&](const PlanarRect& r) { return bridge_vertical ? r.get_ur_x() : r.get_ur_y(); };
+  auto span_ll = [&](const PlanarRect& r) { return bridge_vertical ? r.get_ll_y() : r.get_ll_x(); };
+  auto span_ur = [&](const PlanarRect& r) { return bridge_vertical ? r.get_ur_y() : r.get_ur_x(); };
+  auto make_bridge_rect = [&](int32_t coord, int32_t s1, int32_t s2) -> PlanarRect {
+    const int32_t lo = std::min(s1, s2);
+    const int32_t hi = std::max(s1, s2);
+    return bridge_vertical ? PlanarRect(coord - bridge_width / 2, lo, coord + bridge_width / 2, hi)
+                           : PlanarRect(lo, coord - bridge_width / 2, hi, coord + bridge_width / 2);
+  };
+  auto make_bridge_segment = [&](const std::string& net_name, int32_t coord, int32_t s1, int32_t s2) -> PGSegment {
+    PGSegment seg;
+    seg.set_net_name(net_name);
+    seg.set_layer_name(bridge_layer_name);
+    seg.set_type(PGSegmentType::kStripe);
+    seg.set_width(bridge_width);
+    const int32_t lo = std::min(s1, s2);
+    const int32_t hi = std::max(s1, s2);
+    if (bridge_vertical) {
+      seg.set_start_coord(coord, lo);
+      seg.set_end_coord(coord, hi);
+    } else {
+      seg.set_start_coord(lo, coord);
+      seg.set_end_coord(hi, coord);
+    }
+    return seg;
+  };
+  auto get_physical_macro_rect = [&](const Instance& inst, int32_t spacing) -> PlanarRect {
+    const PlanarRect& body = inst.get_bounding_rect();
+    const PlanarRect& rh = inst.get_routing_halo_rect();
+    PlanarRect base = ((rh.get_width() <= 0 && rh.get_height() <= 0) || rh.get_ll_x() > body.get_ll_x() || rh.get_ur_x() < body.get_ur_x()
+                       || rh.get_ll_y() > body.get_ll_y() || rh.get_ur_y() < body.get_ur_y())
+                          ? body
+                          : rh;
+    const int32_t sp = std::max(0, spacing);
+    return PlanarRect(std::min(base.get_ll_x(), body.get_ll_x() - sp), std::min(base.get_ll_y(), body.get_ll_y() - sp),
+                      std::max(base.get_ur_x(), body.get_ur_x() + sp), std::max(base.get_ur_y(), body.get_ur_y() + sp));
+  };
+
+  struct BridgeCandidate
+  {
+    PGSegment segment;
+    int32_t extend_segment_idx = -1;
+    int32_t tier = 1;
+    int32_t macro_clearance = 0;
+    int32_t span_length = 0;
+  };
+  struct BridgeGroup
+  {
+    std::string net_name;
+    PlanarRect iso_rect;
+    std::vector<PlanarRect> iso_stripes;
+    std::vector<BridgeCandidate> candidates;
+    int32_t selected_idx = -1;
+  };
+
+  for (int32_t pass = 0; pass < 4; ++pass) {
+    auto& segments = database.get_pg_segment_list();
+    PGConnectivity connectivity = buildPGConnectivity();
+    const auto supplied = getSupplyReachability(pg_model, true);
+
+    // Identify connected components that carry real physical load (rails, IO wires, macro vias, or direct macro/IO PG pin contacts).
+    std::set<int32_t> load_roots;
+    std::map<std::string, PGGeometryIndex> net_seg_geometry;
+    for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); ++idx) {
+      PGSegment& seg = segments[idx];
+      const int32_t root = connectivity.getRoot(idx);
+      if (seg.get_type() == PGSegmentType::kFollowPin || seg.get_type() == PGSegmentType::kIoWire
+          || (seg.get_type() == PGSegmentType::kVia && seg.is_macro_pin_via())) {
+        load_roots.insert(root);
+      }
+      if (!_placed_macro_list.empty() || !database.get_io_pin_list().empty()) {
+        auto& geo = net_seg_geometry.try_emplace(seg.get_net_name(), 10 * database.get_micron_dbu()).first->second;
+        if (seg.is_line()) {
+          geo.add(seg.get_layer_name(), wireRect(seg), idx);
+        } else if (seg.get_type() == PGSegmentType::kVia) {
+          for (const auto& shape : viaLayerShapes(seg, technology_rules)) {
+            geo.add(shape.get_layer_name(), shape, idx);
+          }
+        }
+      }
+    }
+    for (const auto& net : database.get_pg_net_list()) {
+      auto geo_it = net_seg_geometry.find(net.get_name());
+      if (geo_it == net_seg_geometry.end()) {
+        continue;
+      }
+      for (const auto& [inst_name, pin_name] : net.get_instance_pins()) {
+        const auto inst_it = database.get_instance_name_to_idx_map().find(inst_name);
+        if (inst_it == database.get_instance_name_to_idx_map().end()) {
+          continue;
+        }
+        const Instance& inst = database.get_instance_list()[inst_it->second];
+        if (!inst.get_placed() || inst.is_delete_instance() || !inst.get_macro()) {
+          continue;
+        }
+        const auto master_it = database.get_cell_master_map().find(inst.get_master_name());
+        const auto shapes
+            = master_it == database.get_cell_master_map().end() ? inst.get_pin_shape_list() : FPI.getPlacedShapes(inst, master_it->second.get_pg_pin_shapes());
+        for (const auto& shape : shapes) {
+          if (shape.get_pin_name() != pin_name) {
+            continue;
+          }
+          for (int32_t seg_idx : geo_it->second.touching(shape.get_layer_name(), shape)) {
+            load_roots.insert(connectivity.getRoot(seg_idx));
+          }
+        }
+      }
+    }
+
+    std::map<std::string, std::vector<PlanarRect>> primary_supply_stripes;
+    std::map<std::string, std::vector<std::pair<int32_t, PlanarRect>>> primary_bridge_stripes;
+    std::vector<BridgeGroup> groups;
+
+    for (const auto& net : database.get_pg_net_list()) {
+      const auto net_id_it = database.get_pg_net_name_to_idx_map().find(net.get_name());
+      if (net_id_it == database.get_pg_net_name_to_idx_map().end() || pg_model.isDedicatedPGNet(net_id_it->second)) {
+        continue;
+      }
+      std::vector<PlanarRect> iso_stripes;
+      for (size_t i = 0; i < segments.size(); ++i) {
+        const PGSegment& seg = segments[i];
+        if (seg.get_net_name() != net.get_name() || seg.get_type() != PGSegmentType::kStripe) {
+          continue;
+        }
+        const bool seg_matches_supply = seg.get_layer_name() == supply_layer_name && (bridge_vertical ? seg.is_horizontal() : seg.is_vertical());
+        const bool seg_matches_bridge = seg.get_layer_name() == bridge_layer_name && (bridge_vertical ? seg.is_vertical() : seg.is_horizontal())
+                                        && seg.get_width() == bridge_width;
+        if (supplied[i]) {
+          if (seg_matches_supply) {
+            primary_supply_stripes[net.get_name()].push_back(wireRect(seg));
+          } else if (seg_matches_bridge) {
+            primary_bridge_stripes[net.get_name()].emplace_back(static_cast<int32_t>(i), wireRect(seg));
+          }
+        } else if (seg_matches_supply && load_roots.contains(connectivity.getRoot(static_cast<int32_t>(i)))) {
+          iso_stripes.push_back(wireRect(seg));
+        }
+      }
+      if (iso_stripes.empty() || primary_supply_stripes[net.get_name()].empty()) {
+        continue;
+      }
+
+      // Partition isolated stripes relative to the primary supply span so stripes on opposite sides do not force one group across the whole core.
+      int32_t primary_min = INT32_MAX;
+      int32_t primary_max = INT32_MIN;
+      for (const PlanarRect& ps : primary_supply_stripes[net.get_name()]) {
+        primary_min = std::min(primary_min, span_ll(ps));
+        primary_max = std::max(primary_max, span_ur(ps));
+      }
+      std::sort(iso_stripes.begin(), iso_stripes.end(), [&](const PlanarRect& a, const PlanarRect& b) {
+        if (cross_ll(a) != cross_ll(b)) {
+          return cross_ll(a) < cross_ll(b);
+        }
+        return span_ll(a) < span_ll(b);
+      });
+      auto side_of = [&](const PlanarRect& r) {
+        if (span_ur(r) <= primary_min) {
+          return -1;
+        }
+        if (span_ll(r) >= primary_max) {
+          return 1;
+        }
+        return 0;
+      };
+      std::vector<BridgeGroup> net_groups;
+      for (const PlanarRect& iso : iso_stripes) {
+        const int32_t iso_side = side_of(iso);
+        bool merged = false;
+        for (BridgeGroup& g : net_groups) {
+          if (side_of(g.iso_rect) != iso_side) {
+            continue;
+          }
+          const int32_t cll = std::max(cross_ll(g.iso_rect), cross_ll(iso));
+          const int32_t cur = std::min(cross_ur(g.iso_rect), cross_ur(iso));
+          if (cur - cll >= bridge_width) {
+            const int32_t sll = std::min(span_ll(g.iso_rect), span_ll(iso));
+            const int32_t sur = std::max(span_ur(g.iso_rect), span_ur(iso));
+            g.iso_rect = bridge_vertical ? PlanarRect(cll, sll, cur, sur) : PlanarRect(sll, cll, sur, cur);
+            g.iso_stripes.push_back(iso);
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          BridgeGroup g;
+          g.net_name = net.get_name();
+          g.iso_rect = iso;
+          g.iso_stripes.push_back(iso);
+          net_groups.push_back(std::move(g));
+        }
+      }
+      for (auto& g : net_groups) {
+        groups.push_back(std::move(g));
+      }
+    }
+
+    if (groups.empty()) {
+      break;
+    }
+
+    // Build full obstacle geometry indexes once per pass.
+    const int32_t bin_size = 10 * database.get_micron_dbu();
+    PGGeometryIndex repair_geometry(bin_size);
+    PGGeometryIndex full_geometry(bin_size);
+    PGCutGeometryIndex cut_geometry(database);
+    indexPlacedInstanceGeometry(full_geometry, database);
+    indexPlacedInstanceCutGeometry(cut_geometry, database);
+    RepairObstacles obstacles;
+    for (auto& segment : segments) {
+      addPGSegmentGeometry(full_geometry, database, segment, technology_rules);
+      addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules);
+      const auto net_it = database.get_pg_net_name_to_idx_map().find(segment.get_net_name());
+      const int32_t net_id = net_it == database.get_pg_net_name_to_idx_map().end() ? -1 : net_it->second;
+      if (segment.is_line() && segment.get_layer_name() == bridge_layer_name) {
+        const PlanarRect rect = wireRect(segment);
+        repair_geometry.add(bridge_layer_name, rect, net_id);
+        obstacles.emplace_back(net_id, rect);
+      } else if (segment.get_type() == PGSegmentType::kVia) {
+        for (const auto& shape : viaLayerShapes(segment, technology_rules)) {
+          if (shape.get_layer_name() == bridge_layer_name) {
+            repair_geometry.add(bridge_layer_name, shape, net_id);
+            obstacles.emplace_back(net_id, shape);
+          }
+        }
+      }
+    }
+    PGGeometryIndex instance_geometry(bin_size);
+    indexPlacedInstanceGeometry(instance_geometry, database);
+
+    auto macro_clearance_and_legal = [&](int32_t coord, int32_t s1, int32_t s2, int32_t tier, int32_t& out_clearance) -> bool {
+      const int32_t lo = std::min(s1, s2);
+      const int32_t hi = std::max(s1, s2);
+      if (lo >= hi) {
+        return false;
+      }
+      const int32_t spacing
+          = std::max(bridge_layer->get_spacing(), FPI.getRoutingLayerSpacing(bridge_layer_name, bridge_width, hi - lo));
+      if (tier == 1) {
+        const bool clear = bridge_vertical ? getMacroBlockageIntervalList(bridge_layer_name, bridge_width, coord, lo, coord, hi).empty()
+                                           : getMacroBlockageIntervalList(bridge_layer_name, bridge_width, lo, coord, hi, coord).empty();
+        if (!clear) {
+          return false;
+        }
+      }
+      const PlanarRect rect = make_bridge_rect(coord, lo, hi);
+      int32_t min_clearance = INT32_MAX;
+      for (Instance* macro : _placed_macro_list) {
+        if (getMacroTopLayerOrder(*macro) < bridge_layer->get_order()) {
+          continue;
+        }
+        const PlanarRect phys = get_physical_macro_rect(*macro, spacing);
+        if (span_ur(rect) <= span_ll(phys) || span_ur(phys) <= span_ll(rect)) {
+          continue;
+        }
+        if (cross_ll(rect) < cross_ur(phys) && cross_ll(phys) < cross_ur(rect)) {
+          return false;
+        }
+        const int32_t dist = cross_ur(rect) <= cross_ll(phys) ? (cross_ll(phys) - cross_ur(rect)) : (cross_ll(rect) - cross_ur(phys));
+        min_clearance = std::min(min_clearance, dist);
+      }
+      out_clearance = min_clearance;
+      return true;
+    };
+
+    auto build_group_candidates = [&](BridgeGroup& group, int32_t max_tier) {
+      group.candidates.clear();
+      const int32_t group_net_id = database.get_pg_net_name_to_idx_map().at(group.net_name);
+      const int32_t min_c = FPUTIL.alignUp(cross_ll(group.iso_rect) + bridge_width / 2, grid);
+      const int32_t max_c = FPUTIL.alignDown(cross_ur(group.iso_rect) - bridge_width / 2, grid);
+      if (min_c > max_c) {
+        return;
+      }
+      const auto& primary_supplies = primary_supply_stripes[group.net_name];
+      const auto& primary_bridges = primary_bridge_stripes[group.net_name];
+      const bool supply_below = supply_layer->get_order() < bridge_layer->get_order();
+      auto crossing_clear = [&](const PlanarRect& supply_rect, const PlanarRect& bridge_rect) {
+        const PlanarRect overlap = getOverlapRect(supply_rect, bridge_rect);
+        if (overlap.get_width() <= 0 || overlap.get_height() <= 0) {
+          return false;
+        }
+        return legalLayerCrossing(supply_below ? supply_layer_name : bridge_layer_name, supply_below ? supply_rect : bridge_rect,
+                                  supply_below ? bridge_layer_name : supply_layer_name, supply_below ? bridge_rect : supply_rect, overlap, grid, false,
+                                  cut_geometry, group_net_id,
+                                  [&](PGSegment& via) { return viaClearsGeometry(via, full_geometry, group_net_id, technology_rules, &cut_geometry); })
+            .has_value();
+      };
+      auto segment_geometry_clear = [&](const PlanarRect& rect, int32_t span_len) {
+        const int32_t spacing
+            = std::max(bridge_layer->get_spacing(), FPI.getRoutingLayerSpacing(bridge_layer_name, bridge_width, span_len));
+        return repair_geometry.clear(bridge_layer_name, rect, group_net_id, spacing)
+               && instance_geometry.clear(bridge_layer_name, rect, group_net_id, spacing);
+      };
+
+      // Priority 0: Collinear extension of an existing primary bridge_layer stripe on the same net.
+      for (int32_t tier = 1; tier <= max_tier; ++tier) {
+        for (const auto& [seg_idx, b_rect] : primary_bridges) {
+          const int32_t coord = (cross_ll(b_rect) + cross_ur(b_rect)) / 2;
+          if (coord < min_c || coord > max_c || coord % grid != 0) {
+            continue;
+          }
+          int32_t ext_lo = 0;
+          int32_t ext_hi = 0;
+          if (span_ur(group.iso_rect) <= span_ll(b_rect)) {
+            ext_lo = span_ll(group.iso_rect);
+            ext_hi = span_ll(b_rect);
+          } else if (span_ll(group.iso_rect) >= span_ur(b_rect)) {
+            ext_lo = span_ur(b_rect);
+            ext_hi = span_ur(group.iso_rect);
+          } else {
+            ext_lo = std::min(span_ll(group.iso_rect), span_ll(b_rect));
+            ext_hi = std::max(span_ur(group.iso_rect), span_ur(b_rect));
+          }
+          if (ext_lo >= ext_hi) {
+            continue;
+          }
+          int32_t macro_clearance = 0;
+          if (!macro_clearance_and_legal(coord, ext_lo, ext_hi, tier, macro_clearance)) {
+            continue;
+          }
+          const PlanarRect ext_rect = make_bridge_rect(coord, ext_lo, ext_hi);
+          if (!segment_geometry_clear(ext_rect, ext_hi - ext_lo)) {
+            continue;
+          }
+          const PlanarRect full_rect = make_bridge_rect(coord, std::min(ext_lo, span_ll(b_rect)), std::max(ext_hi, span_ur(b_rect)));
+          if (!std::all_of(group.iso_stripes.begin(), group.iso_stripes.end(),
+                           [&](const PlanarRect& iso) { return crossing_clear(iso, full_rect); })) {
+            continue;
+          }
+          bool dup = std::any_of(group.candidates.begin(), group.candidates.end(), [&](const BridgeCandidate& c) {
+            return c.extend_segment_idx == seg_idx && c.segment.get_ll_x() == ext_rect.get_ll_x() && c.segment.get_ll_y() == ext_rect.get_ll_y()
+                   && c.segment.get_ur_x() == ext_rect.get_ur_x() && c.segment.get_ur_y() == ext_rect.get_ur_y();
+          });
+          if (!dup) {
+            group.candidates.push_back({make_bridge_segment(group.net_name, coord, ext_lo, ext_hi), seg_idx, tier, macro_clearance, ext_hi - ext_lo});
+          }
+        }
+      }
+
+      // Priority 1: Fresh bridge stripe connecting the isolated supply group to a primary supply stripe.
+      std::vector<int32_t> coords;
+      auto add_c = [&](int32_t c) {
+        if (min_c <= c && c <= max_c && c % grid == 0) {
+          coords.push_back(c);
+        }
+      };
+      const int32_t center_c = FPUTIL.alignDown((min_c + max_c) / 2, grid);
+      add_c(center_c);
+      add_c(min_c);
+      add_c(max_c);
+      for (const PlanarRect& ps : primary_supplies) {
+        add_c(FPUTIL.alignUp(cross_ll(ps) + bridge_width / 2, grid));
+        add_c(FPUTIL.alignDown(cross_ur(ps) - bridge_width / 2, grid));
+      }
+      // Compute physical open channels between macros to seed channel midpoints and clearance edges.
+      std::vector<std::pair<int32_t, int32_t>> blocked_intervals;
+      for (Instance* macro : _placed_macro_list) {
+        if (getMacroTopLayerOrder(*macro) < bridge_layer->get_order()) {
+          continue;
+        }
+        const PlanarRect phys = get_physical_macro_rect(*macro, bridge_max_spacing);
+        blocked_intervals.emplace_back(cross_ll(phys), cross_ur(phys));
+        add_c(FPUTIL.alignDown(cross_ll(phys) - bridge_width / 2, grid));
+        add_c(FPUTIL.alignUp(cross_ur(phys) + bridge_width / 2, grid));
+        const PlanarRect halo = getMacroPGBlockageRect(*macro, bridge_max_spacing);
+        add_c(FPUTIL.alignDown(cross_ll(halo) - bridge_width / 2, grid));
+        add_c(FPUTIL.alignUp(cross_ur(halo) + bridge_width / 2, grid));
+      }
+      std::sort(blocked_intervals.begin(), blocked_intervals.end());
+      int32_t cursor = cross_ll(group.iso_rect);
+      const int32_t step = FPUTIL.alignUp(bridge_width + bridge_max_spacing, grid);
+      auto seed_open_channel = [&](int32_t ch_lo, int32_t ch_hi) {
+        if (ch_hi - ch_lo < bridge_width) {
+          return;
+        }
+        const int32_t mid = FPUTIL.alignDown((ch_lo + ch_hi) / 2, grid);
+        add_c(mid);
+        if (step > 0) {
+          for (int32_t k = 1; k <= 3; ++k) {
+            add_c(mid - k * step);
+            add_c(mid + k * step);
+          }
+        }
+      };
+      for (const auto& [b_lo, b_hi] : blocked_intervals) {
+        if (b_lo > cursor) {
+          seed_open_channel(cursor, std::min(b_lo, cross_ur(group.iso_rect)));
+        }
+        cursor = std::max(cursor, b_hi);
+      }
+      if (cursor < cross_ur(group.iso_rect)) {
+        seed_open_channel(cursor, cross_ur(group.iso_rect));
+      }
+      for (const auto& [obs_net_id, obs_rect] : obstacles) {
+        if (obs_net_id != group_net_id) {
+          add_c(FPUTIL.alignDown(cross_ll(obs_rect) - bridge_max_spacing - bridge_width / 2, grid));
+          add_c(FPUTIL.alignUp(cross_ur(obs_rect) + bridge_max_spacing + bridge_width / 2, grid));
+        }
+      }
+      const int32_t track_pitch = bridge_layer->get_prefer_track_pitch();
+      if (track_pitch > 0) {
+        const int32_t start_c = bridge_layer->get_prefer_track_offset() + FPUTIL.alignUp(min_c - bridge_layer->get_prefer_track_offset(), track_pitch);
+        for (int32_t c = start_c; c <= max_c; c += std::max(track_pitch, step)) {
+          add_c(c);
+        }
+      }
+      if (step > 0) {
+        for (int32_t c = min_c; c <= max_c; c += step) {
+          add_c(c);
+        }
+      }
+      std::sort(coords.begin(), coords.end());
+      coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
+
+      for (int32_t tier = 1; tier <= max_tier; ++tier) {
+        for (int32_t coord : coords) {
+          // Pick the shortest valid span to any primary supply stripe at this coord.
+          std::vector<std::pair<int32_t, const PlanarRect*>> targets;
+          for (const PlanarRect& ps : primary_supplies) {
+            if (cross_ur(ps) < coord - bridge_width / 2 || coord + bridge_width / 2 < cross_ll(ps)) {
+              continue;
+            }
+            const int32_t s1 = std::min(span_ll(group.iso_rect), span_ll(ps));
+            const int32_t s2 = std::max(span_ur(group.iso_rect), span_ur(ps));
+            targets.emplace_back(s2 - s1, &ps);
+          }
+          std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+          for (const auto& [span_len, ps_ptr] : targets) {
+            const int32_t s1 = std::min(span_ll(group.iso_rect), span_ll(*ps_ptr));
+            const int32_t s2 = std::max(span_ur(group.iso_rect), span_ur(*ps_ptr));
+            int32_t macro_clearance = 0;
+            if (!macro_clearance_and_legal(coord, s1, s2, tier, macro_clearance)) {
+              continue;
+            }
+            const PlanarRect rect = make_bridge_rect(coord, s1, s2);
+            if (!segment_geometry_clear(rect, span_len)) {
+              continue;
+            }
+            if (!crossing_clear(*ps_ptr, rect)) {
+              continue;
+            }
+            if (!std::all_of(group.iso_stripes.begin(), group.iso_stripes.end(),
+                             [&](const PlanarRect& iso) { return crossing_clear(iso, rect); })) {
+              continue;
+            }
+            group.candidates.push_back({make_bridge_segment(group.net_name, coord, s1, s2), -1, tier, macro_clearance, span_len});
+            break;  // Shortest legal target at this coord dominates longer ones.
+          }
+        }
+      }
+
+      // Rank candidates: Tier 1 before Tier 2, collinear extension before fresh bridge, shorter span, larger macro clearance.
+      std::stable_sort(group.candidates.begin(), group.candidates.end(), [&](const BridgeCandidate& a, const BridgeCandidate& b) {
+        if (a.tier != b.tier) {
+          return a.tier < b.tier;
+        }
+        const bool a_ext = a.extend_segment_idx >= 0;
+        const bool b_ext = b.extend_segment_idx >= 0;
+        if (a_ext != b_ext) {
+          return a_ext;
+        }
+        if (a.span_length != b.span_length) {
+          return a.span_length < b.span_length;
+        }
+        if (a.macro_clearance != b.macro_clearance) {
+          return a.macro_clearance > b.macro_clearance;
+        }
+        const int32_t a_c = bridge_vertical ? a.segment.get_start_x() : a.segment.get_start_y();
+        const int32_t b_c = bridge_vertical ? b.segment.get_start_x() : b.segment.get_start_y();
+        return std::abs(a_c - center_c) < std::abs(b_c - center_c);
+      });
+    };
+
+    auto solve_groups = [&](std::vector<BridgeGroup>& target_groups) -> bool {
+      for (BridgeGroup& g : target_groups) {
+        g.selected_idx = -1;
+      }
+      auto compatible = [&](const PGSegment& cand, const std::vector<int32_t>& comp) {
+        const PlanarRect cand_rect = wireRect(cand);
+        for (int32_t gi : comp) {
+          const BridgeGroup& other = target_groups[gi];
+          if (other.selected_idx < 0 || other.net_name == cand.get_net_name()) {
+            continue;
+          }
+          if (isRepairRectConflict(cand_rect, wireRect(other.candidates[other.selected_idx].segment), bridge_max_spacing)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      std::function<bool(const std::vector<int32_t>&)> search = [&](const std::vector<int32_t>& comp) -> bool {
+        int32_t next_gi = -1;
+        std::vector<int32_t> next_cands;
+        for (int32_t gi : comp) {
+          const BridgeGroup& g = target_groups[gi];
+          if (g.selected_idx >= 0) {
+            continue;
+          }
+          std::vector<int32_t> valid;
+          for (int32_t ci = 0; ci < static_cast<int32_t>(g.candidates.size()); ++ci) {
+            if (compatible(g.candidates[ci].segment, comp)) {
+              valid.push_back(ci);
+            }
+          }
+          if (valid.empty()) {
+            return false;
+          }
+          if (next_gi < 0 || valid.size() < next_cands.size()) {
+            next_gi = gi;
+            next_cands = std::move(valid);
+          }
+        }
+        if (next_gi < 0) {
+          return true;
+        }
+        BridgeGroup& next = target_groups[next_gi];
+        for (int32_t ci : next_cands) {
+          next.selected_idx = ci;
+          if (search(comp)) {
+            return true;
+          }
+          next.selected_idx = -1;
+        }
+        return false;
+      };
+
+      PGConnectivity comp_uf(static_cast<int32_t>(target_groups.size()));
+      std::vector<PlanarRect> bounds;
+      bounds.reserve(target_groups.size());
+      for (const BridgeGroup& g : target_groups) {
+        PlanarRect b = g.iso_rect;
+        for (const BridgeCandidate& c : g.candidates) {
+          const PlanarRect r = wireRect(c.segment);
+          b.set_rect(std::min(b.get_ll_x(), r.get_ll_x()), std::min(b.get_ll_y(), r.get_ll_y()), std::max(b.get_ur_x(), r.get_ur_x()),
+                     std::max(b.get_ur_y(), r.get_ur_y()));
+        }
+        bounds.push_back(b);
+      }
+      for (int32_t i = 0; i < static_cast<int32_t>(target_groups.size()); ++i) {
+        for (int32_t j = i + 1; j < static_cast<int32_t>(target_groups.size()); ++j) {
+          if (target_groups[i].net_name != target_groups[j].net_name && isRepairRectConflict(bounds[i], bounds[j], bridge_max_spacing)) {
+            comp_uf.connect(i, j);
+          }
+        }
+      }
+      std::map<int32_t, std::vector<int32_t>> comp_map;
+      for (int32_t i = 0; i < static_cast<int32_t>(target_groups.size()); ++i) {
+        comp_map[comp_uf.getRoot(i)].push_back(i);
+      }
+      bool all_solved = true;
+      for (const auto& [root, comp] : comp_map) {
+        if (!search(comp)) {
+          all_solved = false;
+        }
+      }
+      return all_solved;
+    };
+
+    // Try Tier 1 (outside placement_halo_rect) first; fall back to Tier 2 (outside physical macro body/routing_halo + spacing) if needed.
+    for (BridgeGroup& g : groups) {
+      build_group_candidates(g, 1);
+    }
+    if (!solve_groups(groups)) {
+      for (BridgeGroup& g : groups) {
+        build_group_candidates(g, 2);
+      }
+      while (!solve_groups(groups)) {
+        const bool can_split = std::any_of(groups.begin(), groups.end(), [](const BridgeGroup& g) {
+          return g.selected_idx < 0 && g.iso_stripes.size() > 1;
+        });
+        if (!can_split) {
+          break;
+        }
+        std::vector<BridgeGroup> split_groups;
+        for (BridgeGroup& g : groups) {
+          if (g.selected_idx < 0 && g.iso_stripes.size() > 1) {
+            for (const PlanarRect& iso : g.iso_stripes) {
+              BridgeGroup sg;
+              sg.net_name = g.net_name;
+              sg.iso_rect = iso;
+              sg.iso_stripes.push_back(iso);
+              build_group_candidates(sg, 2);
+              split_groups.push_back(std::move(sg));
+            }
+          } else {
+            split_groups.push_back(std::move(g));
+          }
+        }
+        groups = std::move(split_groups);
+      }
+    }
+
+    int32_t committed = 0;
+    const bool supply_below = supply_layer->get_order() < bridge_layer->get_order();
+    const std::string via_bottom = supply_below ? supply_layer_name : bridge_layer_name;
+    const std::string via_top = supply_below ? bridge_layer_name : supply_layer_name;
+
+    for (BridgeGroup& g : groups) {
+      if (g.selected_idx < 0) {
+        continue;
+      }
+      BridgeCandidate& chosen = g.candidates[g.selected_idx];
+      const int32_t net_id = database.get_pg_net_name_to_idx_map().at(g.net_name);
+      const PlanarRect new_span_rect = wireRect(chosen.segment);
+      PlanarRect full_bridge_rect = new_span_rect;
+
+      if (chosen.extend_segment_idx >= 0) {
+        PGSegment& existing = segments[chosen.extend_segment_idx];
+        if (bridge_vertical) {
+          existing.set_start_y(std::min(existing.get_start_y(), chosen.segment.get_start_y()));
+          existing.set_end_y(std::max(existing.get_end_y(), chosen.segment.get_end_y()));
+        } else {
+          existing.set_start_x(std::min(existing.get_start_x(), chosen.segment.get_start_x()));
+          existing.set_end_x(std::max(existing.get_end_x(), chosen.segment.get_end_x()));
+        }
+        full_bridge_rect = wireRect(existing);
+        full_geometry.add(bridge_layer_name, new_span_rect, net_id);
+      } else {
+        chosen.segment.set_generated(true);
+        chosen.segment.mark_rail_repair();
+        segments.push_back(chosen.segment);
+        full_geometry.add(bridge_layer_name, new_span_rect, net_id);
+      }
+
+      // Drop verified vias at every crossing along the newly added/extended span.
+      const size_t seg_count = segments.size();
+      for (size_t i = 0; i < seg_count; ++i) {
+        const PGSegment& other = segments[i];
+        if (other.get_net_name() != g.net_name || !other.is_line() || other.get_type() == PGSegmentType::kIoWire) {
+          continue;
+        }
+        const bool is_supply_stripe = other.get_type() == PGSegmentType::kStripe && other.get_layer_name() == supply_layer_name;
+        const bool is_followpin = other.get_type() == PGSegmentType::kFollowPin && isLayerPairConfigured(other.get_layer_name(), bridge_layer_name);
+        if (!is_supply_stripe && !is_followpin) {
+          continue;
+        }
+        const PlanarRect other_rect = wireRect(other);
+        const PlanarRect span_overlap = getOverlapRect(other_rect, new_span_rect);
+        if (span_overlap.get_width() <= 0 || span_overlap.get_height() <= 0) {
+          continue;
+        }
+        const PlanarRect overlap = getOverlapRect(other_rect, full_bridge_rect);
+        const RoutingLayer* other_layer = findRoutingLayer(other.get_layer_name());
+        if (other_layer == nullptr) {
+          continue;
+        }
+        const bool other_below = other_layer->get_order() < bridge_layer->get_order();
+        const std::string& b_name = is_supply_stripe ? via_bottom : (other_below ? other.get_layer_name() : bridge_layer_name);
+        const std::string& t_name = is_supply_stripe ? via_top : (other_below ? bridge_layer_name : other.get_layer_name());
+        const PlanarRect& b_rect = other_below ? other_rect : full_bridge_rect;
+        const PlanarRect& t_rect = other_below ? full_bridge_rect : other_rect;
+        const auto landing = legalLayerCrossing(b_name, b_rect, t_name, t_rect, overlap, grid, is_followpin, cut_geometry, net_id,
+                                                [&](PGSegment& via) { return viaClearsGeometry(via, full_geometry, net_id, technology_rules, &cut_geometry); });
+        if (!landing) {
+          continue;
+        }
+        const size_t before = segments.size();
+        addViaSegment(pg_model, g.net_name, b_name, t_name, "", landing->x, landing->y, landing->width, landing->height, is_followpin);
+        if (segments.size() != before) {
+          addPGSegmentGeometry(full_geometry, database, segments.back(), technology_rules);
+          addPGSegmentCutGeometry(cut_geometry, database, segments.back(), technology_rules);
+        }
+      }
+      ++committed;
+    }
+
+    if (committed == 0) {
+      break;
+    }
+    FPLOG.info(Loc::current(), "Bridged ", committed, " disconnected PG supply stripe island(s) via ", bridge_layer_name, " -> ", supply_layer_name, ".");
+  }
 }
 
 std::string PDNGenerator::getRepairStripeLayerName()
@@ -658,21 +1396,79 @@ void PDNGenerator::splitRepairGroupList(std::vector<PGRepairGroup>& group_list, 
   group_list = std::move(split_group_list);
 }
 
-std::vector<bool> PDNGenerator::getSupplyReachability(const PGModel& pg_model)
+std::vector<bool> PDNGenerator::getSupplyReachability(const PGModel& pg_model, bool single_component_per_net)
 {
-  const auto& segments = FPDM.getDatabase().get_pg_segment_list();
+  auto& database = FPDM.getDatabase();
+  auto& segments = database.get_pg_segment_list();
   PGConnectivity connectivity = buildPGConnectivity();
   std::set<int32_t> supply_root_set;
   const std::string& supply_layer = pg_model.get_power_layer_pair().get_second_layer_name();
-  for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
-    const PGSegment& segment = segments[idx];
-    if (segment.get_type() == PGSegmentType::kStripe && (supply_layer.empty() || segment.get_layer_name() == supply_layer)) {
-      supply_root_set.insert(connectivity.getRoot(idx));
+  std::string unused_supply_name;
+  std::string unused_bridge_name;
+  const bool enforce_single = single_component_per_net && hasOrthogonalStripePair(pg_model, unused_supply_name, unused_bridge_name);
+
+  if (!enforce_single) {
+    for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
+      const PGSegment& segment = segments[idx];
+      if (segment.get_type() == PGSegmentType::kStripe && (supply_layer.empty() || segment.get_layer_name() == supply_layer)) {
+        supply_root_set.insert(connectivity.getRoot(idx));
+      }
+    }
+  } else {
+    struct ComponentStats
+    {
+      std::string net_name;
+      bool has_io_wire = false;
+      bool has_load = false;
+      bool has_cross_layer_stripe = false;
+      int32_t supply_stripe_count = 0;
+      int32_t total_segment_count = 0;
+    };
+    std::map<int32_t, ComponentStats> stats_by_root;
+    for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
+      const PGSegment& segment = segments[idx];
+      const int32_t root = connectivity.getRoot(idx);
+      ComponentStats& st = stats_by_root[root];
+      if (st.net_name.empty()) {
+        st.net_name = segment.get_net_name();
+      }
+      ++st.total_segment_count;
+      if (segment.get_type() == PGSegmentType::kIoWire) {
+        st.has_io_wire = true;
+        st.has_load = true;
+      } else if (segment.get_type() == PGSegmentType::kFollowPin || (segment.get_type() == PGSegmentType::kVia && segment.is_macro_pin_via())) {
+        st.has_load = true;
+      } else if (segment.get_type() == PGSegmentType::kStripe) {
+        if (segment.get_layer_name() == supply_layer) {
+          ++st.supply_stripe_count;
+        } else {
+          st.has_cross_layer_stripe = true;
+        }
+      }
+    }
+    // Pick the single primary supply component per net so floating supply-layer islands are not treated as connected to the main mesh.
+    std::map<std::string, int32_t> best_root_by_net;
+    auto rank = [](const ComponentStats& st, int32_t root) {
+      return std::make_tuple(st.has_io_wire ? 1 : 0, st.has_load ? 1 : 0, st.has_cross_layer_stripe ? 1 : 0, st.supply_stripe_count,
+                             st.total_segment_count, -root);
+    };
+    for (const auto& [root, st] : stats_by_root) {
+      if (st.supply_stripe_count <= 0) {
+        continue;
+      }
+      auto it = best_root_by_net.find(st.net_name);
+      if (it == best_root_by_net.end() || rank(st, root) > rank(stats_by_root.at(it->second), it->second)) {
+        best_root_by_net[st.net_name] = root;
+      }
+    }
+    for (const auto& [net_name, root] : best_root_by_net) {
+      supply_root_set.insert(root);
     }
   }
+
   std::vector<bool> supplied(segments.size());
   for (size_t index = 0; index < segments.size(); ++index) {
-    supplied[index] = supply_root_set.contains(connectivity.getRoot(index));
+    supplied[index] = supply_root_set.contains(connectivity.getRoot(static_cast<int32_t>(index)));
   }
   return supplied;
 }
@@ -720,7 +1516,7 @@ void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
     }
   }
 
-  const auto supplied = getSupplyReachability(pg_model);
+  const auto supplied = getSupplyReachability(pg_model, true);
   int32_t isolated_rail_num = 0;
   for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
     const PGSegment& segment = segments[idx];

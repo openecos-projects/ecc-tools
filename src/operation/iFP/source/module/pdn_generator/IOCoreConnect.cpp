@@ -282,7 +282,7 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
     }
   }
 
-  const std::vector<bool> supplied = getSupplyReachability(pg_model);
+  const std::vector<bool> supplied = getSupplyReachability(pg_model, true);
   std::map<int32_t, IOStripeMap> stripe_targets;
   for (size_t index = 0; index < database.get_pg_segment_list().size(); ++index) {
     const auto& segment = database.get_pg_segment_list()[index];

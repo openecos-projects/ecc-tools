@@ -1163,6 +1163,237 @@ bool testBondPadExcludedPowerPloc(const std::string& directory)
   return passed;
 }
 
+bool testDisconnectedMacroSupplyBridgeChannel(const std::string& directory)
+{
+  // Two bottom macros whose placement halos close the inter-macro channel for
+  // regular MET4 stripes while leaving a physically clear MET4 channel between
+  // their macro bodies. Horizontal MET5 stripes feed the macros via VIA4 and
+  // must be bridged back into the single primary supply mesh per net.
+  initPlacementHaloFixture(directory);
+  auto& db = FPDM.getDatabase();
+  db.set_micron_dbu(1000);
+  db.set_manufacture_grid(10);
+  db.get_core().set_rect(2000, 2000, 191600, 140000);
+  for (RoutingLayer& layer : db.get_routing_layer_list()) {
+    if (layer.get_name() == "MET4") {
+      layer.set_spacing(600);
+      layer.set_prefer_track_pitch(400);
+      layer.set_prefer_track_offset(0);
+    }
+  }
+  for (const char* layer : {"MET4", "MET5"}) {
+    PGStripe stripe;
+    stripe.set_layer_name(layer);
+    stripe.set_width_micron(1.0);
+    stripe.set_pitch_micron(16.0);
+    stripe.set_offset_micron(0.5);
+    FPDM.getConfig().pg_stripe_list.push_back(stripe);
+  }
+  addConnect("MET1", "MET4");
+  addConnect("MET4", "MET5");
+  for (int32_t y = 46000; y <= 130000; y += 3600) {
+    addLine("VDD", "MET1", PGSegmentType::kFollowPin, 2000, y, 191600, y, 300);
+    addLine("VSS", "MET1", PGSegmentType::kFollowPin, 2000, y + 1800, 191600, y + 1800, 300);
+  }
+
+  auto add_bottom_macro = [&](const std::string& name, int32_t llx, int32_t urx, int32_t halo) {
+    Instance macro;
+    macro.set_name(name);
+    macro.set_macro(true);
+    macro.set_placed(true);
+    macro.set_bounding_rect(llx, 4000, urx, 30000);
+    macro.get_placement_halo_rect().set_rect(llx - halo, 0, urx + halo, 42000);
+    macro.get_routing_halo_rect().set_rect(llx, 4000, urx, 30000);
+    for (const auto& [pin_name, py] : std::vector<std::pair<std::string, int32_t>>{{"VDD", 19000}, {"VSS", 11000}, {"VSS", 27000}}) {
+      InstancePinShape pin;
+      pin.set_pin_name(pin_name);
+      pin.set_layer_name("MET4");
+      pin.set_rect(llx + 2000, py - 500, urx - 2000, py + 500);
+      macro.get_pin_shape_list().push_back(pin);
+    }
+    db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+    db.get_instance_list().push_back(macro);
+  };
+  add_bottom_macro("u_macro_left", 3800, 90600, 16000);
+  add_bottom_macro("u_macro_right", 118200, 189800, 16000);
+
+  bool passed = true;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    return check(false, std::string("Disconnected macro supply bridge must succeed: ") + error.what());
+  }
+
+  std::map<std::string, std::vector<const PGSegment*>> bridged_m4;
+  for (const PGSegment& seg : db.get_pg_segment_list()) {
+    if (seg.get_type() == PGSegmentType::kStripe && seg.get_layer_name() == "MET4" && seg.is_vertical() && seg.get_ll_y() < 30000) {
+      bridged_m4[seg.get_net_name()].push_back(&seg);
+    }
+  }
+  passed = check(bridged_m4["VDD"].size() == 1 && bridged_m4["VSS"].size() == 1,
+                 "Each PG net must bridge the disconnected bottom MET5 island via one MET4 trunk in the open physical channel")
+           && passed;
+  if (bridged_m4["VDD"].size() == 1 && bridged_m4["VSS"].size() == 1) {
+    const PGSegment* vdd = bridged_m4["VDD"].front();
+    const PGSegment* vss = bridged_m4["VSS"].front();
+    passed = check(vdd->get_ll_x() >= 91200 && vdd->get_ur_x() <= 117600 && vss->get_ll_x() >= 91200 && vss->get_ur_x() <= 117600,
+                   "Bridged MET4 trunks must stay inside the physical macro channel with full spacing")
+             && passed;
+    passed = check(std::abs(vdd->get_start_x() - vss->get_start_x()) >= 1600,
+                   "VDD and VSS MET4 bridge trunks must preserve full layer spacing")
+             && passed;
+    passed = check(hasVia("VDD", "MET4", "MET5", vdd->get_start_x(), 19000) && hasVia("VSS", "MET4", "MET5", vss->get_start_x(), 11000)
+                       && hasVia("VSS", "MET4", "MET5", vss->get_start_x(), 27000),
+                   "Bridged MET4 trunks must connect to every bottom macro-feeding MET5 stripe via VIA4")
+             && passed;
+  }
+  return passed;
+}
+
+bool testDisconnectedMacroSupplyBridgeFreshChannel(const std::string& directory)
+{
+  // Narrower physical channel x=[100000, 106000] (6 um) where no regular 16 um-pitch
+  // MET4 stripe lands (VDD at 99000/115000, VSS at 91000/107000). Fresh MET4 bridge
+  // stripes must be synthesized for both VDD and VSS inside the physical channel.
+  initPlacementHaloFixture(directory);
+  auto& db = FPDM.getDatabase();
+  db.set_micron_dbu(1000);
+  db.set_manufacture_grid(10);
+  db.get_core().set_rect(2000, 2000, 191600, 140000);
+  for (RoutingLayer& layer : db.get_routing_layer_list()) {
+    if (layer.get_name() == "MET4") {
+      layer.set_spacing(600);
+      layer.set_prefer_track_pitch(400);
+      layer.set_prefer_track_offset(0);
+    }
+  }
+  for (const char* layer : {"MET4", "MET5"}) {
+    PGStripe stripe;
+    stripe.set_layer_name(layer);
+    stripe.set_width_micron(1.0);
+    stripe.set_pitch_micron(16.0);
+    stripe.set_offset_micron(0.5);
+    FPDM.getConfig().pg_stripe_list.push_back(stripe);
+  }
+  addConnect("MET1", "MET4");
+  addConnect("MET4", "MET5");
+  for (int32_t y = 46000; y <= 130000; y += 3600) {
+    addLine("VDD", "MET1", PGSegmentType::kFollowPin, 2000, y, 191600, y, 300);
+    addLine("VSS", "MET1", PGSegmentType::kFollowPin, 2000, y + 1800, 191600, y + 1800, 300);
+  }
+
+  auto add_bottom_macro = [&](const std::string& name, int32_t llx, int32_t urx, int32_t halo) {
+    Instance macro;
+    macro.set_name(name);
+    macro.set_macro(true);
+    macro.set_placed(true);
+    macro.set_bounding_rect(llx, 4000, urx, 30000);
+    macro.get_placement_halo_rect().set_rect(llx - halo, 0, urx + halo, 42000);
+    macro.get_routing_halo_rect().set_rect(llx, 4000, urx, 30000);
+    for (const auto& [pin_name, py] : std::vector<std::pair<std::string, int32_t>>{{"VDD", 19000}, {"VSS", 11000}}) {
+      InstancePinShape pin;
+      pin.set_pin_name(pin_name);
+      pin.set_layer_name("MET4");
+      pin.set_rect(llx + 2000, py - 500, urx - 2000, py + 500);
+      macro.get_pin_shape_list().push_back(pin);
+    }
+    db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+    db.get_instance_list().push_back(macro);
+  };
+  add_bottom_macro("u_macro_left", 3800, 100000, 10000);
+  add_bottom_macro("u_macro_right", 106000, 189800, 10000);
+
+  bool passed = true;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    return check(false, std::string("Fresh off-pitch macro supply bridge must succeed: ") + error.what());
+  }
+
+  std::map<std::string, std::vector<const PGSegment*>> bridged_m4;
+  for (const PGSegment& seg : db.get_pg_segment_list()) {
+    if (seg.get_type() == PGSegmentType::kStripe && seg.get_layer_name() == "MET4" && seg.is_vertical() && seg.get_ll_y() < 30000) {
+      bridged_m4[seg.get_net_name()].push_back(&seg);
+    }
+  }
+  passed = check(bridged_m4["VDD"].size() == 1 && bridged_m4["VSS"].size() == 1,
+                 "Both VDD and VSS must synthesize fresh MET4 bridges inside an off-pitch physical channel")
+           && passed;
+  if (bridged_m4["VDD"].size() == 1 && bridged_m4["VSS"].size() == 1) {
+    const PGSegment* vdd = bridged_m4["VDD"].front();
+    const PGSegment* vss = bridged_m4["VSS"].front();
+    passed = check(vdd->get_ll_x() >= 100600 && vdd->get_ur_x() <= 105400 && vss->get_ll_x() >= 100600 && vss->get_ur_x() <= 105400,
+                   "Fresh MET4 bridge stripes must fit legally inside the narrow physical channel")
+             && passed;
+    passed = check(std::abs(vdd->get_start_x() - vss->get_start_x()) >= 1600,
+                   "Fresh VDD and VSS MET4 bridge stripes must preserve full layer spacing")
+             && passed;
+    passed = check(hasVia("VDD", "MET4", "MET5", vdd->get_start_x(), 19000) && hasVia("VDD", "MET4", "MET5", vdd->get_start_x(), 51000)
+                       && hasVia("VSS", "MET4", "MET5", vss->get_start_x(), 11000) && hasVia("VSS", "MET4", "MET5", vss->get_start_x(), 43000),
+                   "Fresh MET4 bridge stripes must land VIA4s on both the isolated island and the primary supply mesh")
+             && passed;
+  }
+  return passed;
+}
+
+bool testDisconnectedMacroSupplyValidationRejectsAbuttingMacros(const std::string& directory)
+{
+  // Negative control: a full-width macro barrier leaves zero physical channel on MET4
+  // anywhere across the core, so the bottom MET5 stripe feeding the macro cannot connect
+  // to the primary supply mesh. validatePGConnectivity must reject the disconnected macro terminal.
+  initPlacementHaloFixture(directory);
+  auto& db = FPDM.getDatabase();
+  db.set_micron_dbu(1000);
+  db.set_manufacture_grid(10);
+  db.get_core().set_rect(2000, 2000, 191600, 140000);
+  for (RoutingLayer& layer : db.get_routing_layer_list()) {
+    if (layer.get_name() == "MET4") {
+      layer.set_spacing(600);
+      layer.set_prefer_track_pitch(400);
+      layer.set_prefer_track_offset(0);
+    }
+  }
+  for (const char* layer : {"MET4", "MET5"}) {
+    PGStripe stripe;
+    stripe.set_layer_name(layer);
+    stripe.set_width_micron(1.0);
+    stripe.set_pitch_micron(16.0);
+    stripe.set_offset_micron(0.5);
+    FPDM.getConfig().pg_stripe_list.push_back(stripe);
+  }
+  addConnect("MET1", "MET4");
+  addConnect("MET4", "MET5");
+  for (int32_t y = 46000; y <= 130000; y += 3600) {
+    addLine("VDD", "MET1", PGSegmentType::kFollowPin, 2000, y, 191600, y, 300);
+    addLine("VSS", "MET1", PGSegmentType::kFollowPin, 2000, y + 1800, 191600, y + 1800, 300);
+  }
+
+  Instance barrier;
+  barrier.set_name("u_full_width_macro");
+  barrier.set_macro(true);
+  barrier.set_placed(true);
+  barrier.set_bounding_rect(2000, 4000, 191600, 30000);
+  barrier.get_placement_halo_rect().set_rect(0, 0, 193600, 42000);
+  barrier.get_routing_halo_rect().set_rect(2000, 4000, 191600, 30000);
+  for (const auto& [pin_name, py] : std::vector<std::pair<std::string, int32_t>>{{"VDD", 19000}, {"VSS", 11000}}) {
+    InstancePinShape pin;
+    pin.set_pin_name(pin_name);
+    pin.set_layer_name("MET4");
+    pin.set_rect(10000, py - 500, 180000, py + 500);
+    barrier.get_pin_shape_list().push_back(pin);
+  }
+  db.get_instance_name_to_idx_map()[barrier.get_name()] = static_cast<int32_t>(db.get_instance_list().size());
+  db.get_instance_list().push_back(barrier);
+
+  bool caught = false;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    caught = std::string(error.what()).find("Unconnected macro PG terminal") != std::string::npos;
+  }
+  return check(caught, "validatePGConnectivity must reject a macro terminal stranded on a disconnected supply-layer island");
+}
+
 }  // namespace
 
 bool testPDNRepair(const std::string& directory)
@@ -1184,6 +1415,9 @@ bool testPDNRepair(const std::string& directory)
   passed = testDedicatedConnectivityValidation(directory) && passed;
   passed = testPruneUnmatchedScopedPGNets(directory) && passed;
   passed = testBondPadExcludedPowerPloc(directory) && passed;
+  passed = testDisconnectedMacroSupplyBridgeChannel(directory) && passed;
+  passed = testDisconnectedMacroSupplyBridgeFreshChannel(directory) && passed;
+  passed = testDisconnectedMacroSupplyValidationRejectsAbuttingMacros(directory) && passed;
   return passed;
 }
 
