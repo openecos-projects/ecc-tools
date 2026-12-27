@@ -556,6 +556,13 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     WrapperTimingGraphStatus status = WrapperTimingGraphStatus::kComplete;
     std::exception_ptr error;
   };
+  const auto is_pg_instance_pin = [](idb::IdbPin* pin) -> bool {
+    if (pin == nullptr || pin->is_io_pin()) {
+      return false;
+    }
+    auto* term = pin->get_term();
+    return term != nullptr && (term->is_power() || term->is_ground() || term->is_pdn());
+  };
   const auto read_net = [&](std::size_t ordinal, NetRoster& roster) {
     auto* net = input_nets[ordinal];
     if (net == nullptr || (!net->is_clock() && !net->is_signal() && net->get_connect_type() != idb::IdbConnectType::kNone)) {
@@ -564,7 +571,55 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     if (net->get_pin_number() == 0) {
       return;
     }
+    bool has_pg_inst_pin = false;
+    bool has_signal_inst_pin = false;
+    if (auto* inst_pins = net->get_instance_pin_list(); inst_pins != nullptr) {
+      for (auto* pin : inst_pins->get_pin_list()) {
+        if (pin == nullptr) {
+          continue;
+        }
+        if (is_pg_instance_pin(pin)) {
+          has_pg_inst_pin = true;
+        } else {
+          has_signal_inst_pin = true;
+        }
+      }
+    }
+    // Skip supply nets tagged + USE SIGNAL whose instance endpoints are all
+    // LEF POWER/GROUND terms (e.g., analog macro/pad supplies with pg_pin-only
+    // Liberty definitions).
+    if (has_pg_inst_pin && !has_signal_inst_pin) {
+      return;
+    }
     auto* driver = net->get_driving_pin();
+    if (is_pg_instance_pin(driver)) {
+      driver = nullptr;
+      for (auto* io_pin : net->io_pins()) {
+        if (io_pin != nullptr && io_pin->get_term() != nullptr) {
+          const auto dir = io_pin->get_term()->get_direction();
+          if (dir == idb::IdbConnectDirection::kInput || dir == idb::IdbConnectDirection::kInOut) {
+            driver = io_pin;
+            break;
+          }
+        }
+      }
+      if (driver == nullptr && net->get_instance_pin_list() != nullptr) {
+        for (auto* inst_pin : net->get_instance_pin_list()->get_pin_list()) {
+          if (inst_pin == nullptr || is_pg_instance_pin(inst_pin) || inst_pin->get_term() == nullptr) {
+            continue;
+          }
+          const auto dir = inst_pin->get_term()->get_direction();
+          if (dir == idb::IdbConnectDirection::kOutput || dir == idb::IdbConnectDirection::kOutputTriState
+              || dir == idb::IdbConnectDirection::kInOut) {
+            driver = inst_pin;
+            break;
+          }
+        }
+      }
+      if (driver == nullptr) {
+        return;
+      }
+    }
     auto driver_name = canonicalPinName(driver);
     if (driver == nullptr || driver_name.empty()) {
       roster.status = WrapperTimingGraphStatus::kConnectivityInvalid;
@@ -604,7 +659,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     using Pins = std::span<idb::IdbPin* const>;
     for (const auto pins : {Pins(net->io_pins()), Pins(net->get_instance_pin_list()->get_pin_list())}) {
       for (auto* load : pins) {
-        if (load == driver) {
+        if (load == driver || is_pg_instance_pin(load)) {
           continue;
         }
         auto load_name = canonicalPinName(load);
