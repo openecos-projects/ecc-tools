@@ -260,7 +260,9 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::unordered_map<NetId, bool> saved_cap_viol;
     std::unordered_map<NetId, bool> saved_fo_viol;
     std::vector<PinId> dcalc_drvr_pins;
+    std::unordered_set<PinId> snapped_phase2_drvr_pins;
     std::vector<PinId> seq_check_endpoint_pins;
+    std::vector<PinId> trial_recomputed_ep_pins;
     std::unordered_set<InstId> soft_deleted_insts;
     std::vector<FastEquivSwapRec> fast_equiv_swaps;
     std::vector<SavedVertexSlew> saved_vertex_slews;
@@ -400,6 +402,8 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   void refreshNetDrvViol(NetId nid);
   void rebuildDrvViolSets();
   void recomputeGlobalMetrics(MeasuredEndpointPins* measured = nullptr);
+  void invalidateEndpointCache();
+  void eraseCachedEndpointVertex(sta::Vertex* v);
   void refreshClockNetCache();
   void readSearchVertexArrivals(sta::Vertex* v, CornerMode mode, float& out_r, float& out_f) const;
   void readSearchVertexRequireds(sta::Vertex* v, CornerMode mode, float& out_r, float& out_f) const;
@@ -430,6 +434,22 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool rollback_baseline_valid_ = false;
   bool prev_paths_cleared_ = false;
   int ensured_dcalc_max_level_ = -1;
+  struct CachedEndpointSlacks {
+    sta::Vertex* v = nullptr;
+    uint8_t cap_kind = 0;  // 0=reg, 1=icg, 2=io
+    float max_slk = opensta_detail::kPosInf;
+    float min_slk = opensta_detail::kPosInf;
+    float r2r_max = opensta_detail::kPosInf;
+    float r2r_min = opensta_detail::kPosInf;
+    float icg_max = opensta_detail::kPosInf;
+    float icg_min = opensta_detail::kPosInf;
+    float io_max = opensta_detail::kPosInf;
+    float io_min = opensta_detail::kPosInf;
+  };
+  bool ep_cache_valid_ = false;
+  std::vector<CachedEndpointSlacks> ep_cache_;
+  std::unordered_map<sta::Vertex*, size_t> ep_cache_idx_;
+
   bool split_corner_parasitics_ = false;
   bool had_spef_loaded_ = false;
 

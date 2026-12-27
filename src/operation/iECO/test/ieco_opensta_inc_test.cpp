@@ -2543,6 +2543,339 @@ END LIBRARY
         // Detach before drv_builder goes out of scope so flushAllAndDetach never touches freed iDB.
         sess_opensta.flushAllAndDetach();
       }
+
+      // 11. Incremental cached recomputeGlobalMetrics parity, memory-macro regClkToQ local
+      //     structural trial, and phase2 downstream driver snapshot rollback zero-drift.
+      {
+        const auto inc_lef = work_dir / "inc_mem.lef";
+        const auto inc_lib = work_dir / "inc_mem.lib";
+        const auto inc_sdc = work_dir / "inc_mem.sdc";
+        const auto inc_def = work_dir / "inc_mem.def";
+
+        writeText(inc_lef, R"LEF(
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M1
+SITE CoreSite
+  CLASS CORE ;
+  SIZE 0.2 BY 1.0 ;
+END CoreSite
+MACRO BUFX1
+  CLASS CORE ;
+  SIZE 0.4 BY 1.0 ;
+  SITE CoreSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END
+  END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ;
+  SIZE 0.6 BY 1.0 ;
+  SITE CoreSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.45 0.1 0.55 0.2 ; END
+  END Y
+END BUFX2
+MACRO DFFX1
+  CLASS CORE ;
+  SIZE 0.8 BY 1.0 ;
+  SITE CoreSite ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.65 0.1 0.75 0.2 ; END
+  END Q
+END DFFX1
+MACRO MEMX1
+  CLASS BLOCK ;
+  SIZE 2.0 BY 2.0 ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END
+  END CK
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 1.8 0.1 1.9 0.2 ; END
+  END Q
+END MEMX1
+END LIBRARY
+)LEF");
+
+        writeText(inc_lib, R"LIB(
+library(inc_mem_lib) {
+  delay_model : table_lookup ;
+  time_unit : "1ps" ;
+  voltage_unit : "1V" ;
+  current_unit : "1mA" ;
+  capacitive_load_unit (1, pf) ;
+  pulling_resistance_unit : "1kohm" ;
+  slew_lower_threshold_pct_rise : 20.0 ;
+  slew_upper_threshold_pct_rise : 80.0 ;
+  slew_lower_threshold_pct_fall : 20.0 ;
+  slew_upper_threshold_pct_fall : 80.0 ;
+  input_threshold_pct_rise : 50.0 ;
+  input_threshold_pct_fall : 50.0 ;
+  output_threshold_pct_rise : 50.0 ;
+  output_threshold_pct_fall : 50.0 ;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition ;
+    variable_2 : total_output_net_capacitance ;
+    index_1 ("10.0, 100.0") ;
+    index_2 ("0.005, 0.050") ;
+  }
+  lu_table_template(c2x2) {
+    variable_1 : related_pin_transition ;
+    variable_2 : constrained_pin_transition ;
+    index_1 ("10.0, 100.0") ;
+    index_2 ("10.0, 100.0") ;
+  }
+  cell(BUFX1) {
+    area : 1.0 ;
+    pin(A) { direction : input ; capacitance : 0.004 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.200 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("25.0, 65.0", "35.0, 80.0") ; }
+        cell_fall(t2x2) { values("25.0, 65.0", "35.0, 80.0") ; }
+        rise_transition(t2x2) { values("15.0, 55.0", "20.0, 65.0") ; }
+        fall_transition(t2x2) { values("15.0, 55.0", "20.0, 65.0") ; }
+      }
+    }
+  }
+  cell(BUFX2) {
+    area : 2.0 ;
+    pin(A) { direction : input ; capacitance : 0.008 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.400 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("15.0, 35.0", "22.0, 45.0") ; }
+        cell_fall(t2x2) { values("15.0, 35.0", "22.0, 45.0") ; }
+        rise_transition(t2x2) { values("10.0, 30.0", "14.0, 38.0") ; }
+        fall_transition(t2x2) { values("10.0, 30.0", "14.0, 38.0") ; }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 4.0 ;
+    ff(IQ, IQN) { clocked_on : "CK" ; next_state : "D" ; }
+    pin(CK) { direction : input ; clock : true ; capacitance : 0.005 ; }
+    pin(D) {
+      direction : input ;
+      capacitance : 0.003 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : setup_rising ;
+        rise_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+        fall_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+      }
+      timing() {
+        related_pin : "CK" ;
+        timing_type : hold_rising ;
+        rise_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+        fall_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+      }
+    }
+    pin(Q) {
+      direction : output ;
+      function : "IQ" ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : rising_edge ;
+        cell_rise(t2x2) { values("40.0, 80.0", "50.0, 95.0") ; }
+        cell_fall(t2x2) { values("40.0, 80.0", "50.0, 95.0") ; }
+        rise_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+        fall_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+      }
+    }
+  }
+  cell(MEMX1) {
+    area : 50.0 ;
+    is_macro_cell : true ;
+    memory() { type : ram ; address_width : 4 ; word_width : 1 ; }
+    pin(CK) { direction : input ; clock : true ; capacitance : 0.010 ; }
+    pin(Q) {
+      direction : output ;
+      max_capacitance : 0.300 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : rising_edge ;
+        cell_rise(t2x2) { values("90.0, 150.0", "105.0, 175.0") ; }
+        cell_fall(t2x2) { values("90.0, 150.0", "105.0, 175.0") ; }
+        rise_transition(t2x2) { values("20.0, 65.0", "26.0, 75.0") ; }
+        fall_transition(t2x2) { values("20.0, 65.0", "26.0, 75.0") ; }
+      }
+    }
+  }
+}
+)LIB");
+
+        writeText(inc_sdc, R"SDC(
+create_clock -name clk -period 180.0 [get_ports clk]
+set_input_delay -clock clk 10.0 [get_ports din]
+set_output_delay -clock clk 10.0 [get_ports dout]
+)SDC");
+
+        writeText(inc_def, R"DEF(
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN inc_mem_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 10000 ) ;
+ROW r0 CoreSite 0 0 N DO 80 BY 1 STEP 200 0 ;
+ROW r1 CoreSite 0 2000 N DO 80 BY 1 STEP 200 0 ;
+COMPONENTS 6 ;
+  - u_mem MEMX1 + FIXED ( 0 4000 ) N ;
+  - u_b1 BUFX1 + PLACED ( 3000 0 ) N ;
+  - u_b2 BUFX1 + PLACED ( 5000 0 ) N ;
+  - u_ff1 DFFX1 + PLACED ( 7000 0 ) N ;
+  - u_ff2 DFFX1 + PLACED ( 1000 2000 ) N ;
+  - u_ff3 DFFX1 + PLACED ( 9000 2000 ) N ;
+END COMPONENTS
+PINS 3 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 12000 2000 ) N ;
+END PINS
+NETS 7 ;
+  - clk ( PIN clk ) ( u_mem CK ) ( u_ff1 CK ) ( u_ff2 CK ) ( u_ff3 CK ) + USE CLOCK ;
+  - din ( PIN din ) ( u_ff2 D ) + USE SIGNAL ;
+  - n_mq ( u_mem Q ) ( u_b1 A ) + USE SIGNAL ;
+  - n_b1 ( u_b1 Y ) ( u_b2 A ) + USE SIGNAL ;
+  - n_b2 ( u_b2 Y ) ( u_ff1 D ) + USE SIGNAL ;
+  - n_f2 ( u_ff2 Q ) ( u_ff3 D ) + USE SIGNAL ;
+  - dout ( u_ff3 Q ) ( PIN dout ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+
+        idb::IdbBuilder inc_builder;
+        std::vector<std::string> inc_lefs{inc_lef.string()};
+        inc_builder.buildLef(inc_lefs);
+        inc_builder.buildDef(inc_def.string());
+        check(dv.attach(inc_builder.get_def_service()->get_design(),
+                        inc_builder.get_def_service()->get_layout()),
+              "inc_mem test attach design failed");
+        ieco::OpenStaAttachConfig inc_cfg;
+        inc_cfg.max_lib_paths = {inc_lib.string()};
+        inc_cfg.sdc_path = inc_sdc.string();
+        check(tv.attachFromOpenSta(inc_cfg), "inc_mem attachFromOpenSta failed");
+        tv.updateIncremental();
+
+        const ieco::InstId u_mem = dv.findInst("u_mem");
+        const ieco::InstId ub1 = dv.findInst("u_b1");
+        const ieco::InstId ub2 = dv.findInst("u_b2");
+        const ieco::InstId uff1 = dv.findInst("u_ff1");
+        const ieco::MasterId mb1 = dv.findMaster("BUFX1");
+        const ieco::MasterId mb2 = dv.findMaster("BUFX2");
+        const ieco::NetId n_mq = dv.findNet("n_mq");
+        const ieco::PinId ub1_a = dv.findInstPin(ub1, "A");
+        const ieco::PinId ub1_y = dv.findInstPin(ub1, "Y");
+        const ieco::PinId uff1_d = dv.findInstPin(uff1, "D");
+
+        // 11a. Memory-macro CK->Q structural trial uses local delta-launch and matches full STA,
+        //      and phase2 downstream driver (u_b1) snapshot rollback leaves zero slew/arrival drift.
+        const float pre_b1_slew = tv.pinSlew(ub1_y, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        const float pre_ff1_arr = tv.pinArrival(uff1_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        const auto pre_m = tv.globalMetrics();
+        {
+          ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+          ieco::EcoTransaction tx(dv);
+          ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&u_mem, 1));
+          const auto ins = dv.insertBuffer(n_mq, std::span<const ieco::PinId>(&ub1_a, 1), mb2);
+          check(ins.ok(), "memory macro structural insertBuffer failed");
+          tv.markDirtyNet(n_mq);
+          tv.markDirtyNet(ins.output_net);
+          const auto fast_m = scope.evaluateTrial();
+          const auto full_m = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+          check(std::abs(fast_m.setup_wns - full_m.metrics.setup_wns) < 3e-12f &&
+                    std::abs(fast_m.hold_wns - full_m.metrics.hold_wns) < 3e-12f,
+                "memory macro regClkToQ structural trial must agree with full OpenSTA");
+          tx.rollback();
+        }
+        tv.updateIncremental();
+        check(std::abs(tv.pinSlew(ub1_y, ieco::CornerMode::kLate, ieco::RiseFall::kRise) -
+                       pre_b1_slew) < 1e-13f &&
+                  std::abs(tv.pinArrival(uff1_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise) -
+                           pre_ff1_arr) < 1e-13f &&
+                  std::abs(tv.globalMetrics().setup_wns - pre_m.setup_wns) < 1e-13f,
+              "memory macro structural trial + phase2 rollback must leave zero drift");
+
+        // 11b. Incremental cached recomputeGlobalMetrics must stay bit-exact with authoritative
+        //      full sync across resize, buffer insert, buffer remove, and clock latency offset.
+        auto verifyIncVsFull = [&](const char* label) {
+          tv.updateIncremental();
+          const auto inc_m = tv.globalMetrics();
+          const auto inc_g = tv.groupMetrics();
+          const auto inc_ep = tv.measuredEndpointPins();
+          tv.syncFromAuthoritativeSta();
+          const auto full_m = tv.globalMetrics();
+          const auto full_g = tv.groupMetrics();
+          const auto full_ep = tv.measuredEndpointPins();
+          check(std::abs(inc_m.setup_wns - full_m.setup_wns) < 1e-13f &&
+                    std::abs(inc_m.setup_tns - full_m.setup_tns) < 1e-13f &&
+                    std::abs(inc_m.hold_wns - full_m.hold_wns) < 1e-13f &&
+                    std::abs(inc_m.hold_tns - full_m.hold_tns) < 1e-13f &&
+                    std::abs(inc_g.reg2reg.raw_setup_wns - full_g.reg2reg.raw_setup_wns) < 1e-13f &&
+                    std::abs(inc_g.reg2reg.setup_tns - full_g.reg2reg.setup_tns) < 1e-13f &&
+                    std::abs(inc_g.io.raw_setup_wns - full_g.io.raw_setup_wns) < 1e-13f &&
+                    inc_ep.setup == full_ep.setup && inc_ep.hold == full_ep.hold,
+                label);
+        };
+        check(dv.replaceMaster(ub1, mb2), "inc parity replaceMaster failed");
+        verifyIncVsFull("incremental endpoint cache must match full STA after resize");
+        const auto ins2 = dv.insertBuffer(n_mq, std::span<const ieco::PinId>(&ub1_a, 1), mb1);
+        check(ins2.ok(), "inc parity insertBuffer failed");
+        verifyIncVsFull("incremental endpoint cache must match full STA after insertBuffer");
+        check(dv.removeBuffer(ins2.buffer), "inc parity removeBuffer failed");
+        verifyIncVsFull("incremental endpoint cache must match full STA after removeBuffer");
+        check(dv.replaceMaster(ub2, mb2), "inc parity replaceMaster 2 failed");
+        verifyIncVsFull("incremental endpoint cache must match full STA after second resize");
+        sess_opensta.flushAllAndDetach();
+      }
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();

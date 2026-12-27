@@ -202,10 +202,16 @@ void OpenStaIncBackend::bindInstancePins(InstId iid, sta::Instance* sta_inst) {
 
 void OpenStaIncBackend::unbindInstancePins(InstId iid) {
   if (iid >= synced_inst_pins_.size()) return;
+  sta::Graph* graph = (ep_cache_valid_ && sta_) ? sta_->graph() : nullptr;
   for (PinId pid : synced_inst_pins_[iid]) {
     slew_viol_pins_.erase(pid);
     if (pid < pin_to_sta_.size() && pin_to_sta_[pid]) {
-      sta_pin_to_id_.erase(pin_to_sta_[pid]);
+      sta::Pin* spin = pin_to_sta_[pid];
+      if (graph) {
+        if (sta::Vertex* lv = graph->pinLoadVertex(spin)) eraseCachedEndpointVertex(lv);
+        if (sta::Vertex* dv = graph->pinDrvrVertex(spin)) eraseCachedEndpointVertex(dv);
+      }
+      sta_pin_to_id_.erase(spin);
       pin_to_sta_[pid] = nullptr;
       synced_pin_net_[pid] = kInvalidId;
     }

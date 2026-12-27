@@ -149,6 +149,9 @@ void OpenStaIncBackend::clearInternalState() {
   cached_is_clk_net_.clear();
   reconciled_topo_seq_ = 0;
   trial_stack_.clear();
+  ep_cache_valid_ = false;
+  ep_cache_.clear();
+  ep_cache_idx_.clear();
   late_scene_seq_.clear();
   early_scene_seq_.clear();
   all_scene_seq_.clear();
@@ -471,6 +474,10 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
   }
 
   // 7. Initial timing propagation, clock/constraint extraction, and EventBus subscription
+  if (sta_->search()) {
+    sta_->search()->setTrackDirtyEndpoints(true);
+  }
+  invalidateEndpointCache();
   pullDesignLimitsAndClocks();
   sta_->updateTiming(/*full=*/true);
   sta_->findRequireds();
@@ -563,6 +570,7 @@ bool OpenStaIncBackend::readSpef(std::string_view spef_path, CornerMode mode) {
     requireds_dirty_ = true;
     drv_sets_dirty_ = true;
     rollback_baseline_valid_ = false;
+    invalidateEndpointCache();
   }
   return ok;
 }
@@ -605,6 +613,7 @@ void OpenStaIncBackend::syncFromAuthoritativeSta() {
   metrics_dirty_ = false;
   drv_sets_dirty_ = true;
   rollback_baseline_valid_ = false;
+  invalidateEndpointCache();
   recomputeGlobalMetrics();
 }
 
@@ -1113,11 +1122,35 @@ TaggedSnapshot OpenStaIncBackend::collectTaggedChecks(std::span<const PinId> pin
   return snap;
 }
 
+void OpenStaIncBackend::invalidateEndpointCache() {
+  ep_cache_valid_ = false;
+  ep_cache_.clear();
+  ep_cache_idx_.clear();
+  if (sta_ && sta_->search()) {
+    sta_->search()->markAllEndpointsDirty();
+  }
+}
+
+void OpenStaIncBackend::eraseCachedEndpointVertex(sta::Vertex* v) {
+  if (!v || ep_cache_idx_.empty()) return;
+  auto it = ep_cache_idx_.find(v);
+  if (it == ep_cache_idx_.end()) return;
+  const size_t rem_idx = it->second;
+  const size_t last_idx = ep_cache_.size() - 1u;
+  if (rem_idx != last_idx) {
+    ep_cache_[rem_idx] = ep_cache_[last_idx];
+    ep_cache_idx_[ep_cache_[rem_idx].v] = rem_idx;
+  }
+  ep_cache_.pop_back();
+  ep_cache_idx_.erase(it);
+}
+
 void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
   if (!attached_ || !sta_) return;
 
   TimingMetrics m;
   sta::Scene* hold_sc = early_scene_ ? early_scene_ : late_scene_;
+  // Flush OpenSTA's invalid_endpoints_ before checking/consuming dirty endpoints.
   const sta::VertexSet& ep_set = sta_->endpoints();
   const size_t n_ep = ep_set.size();
   const float init_slack = static_cast<float>(sta::MinMax::min()->initValue());
@@ -1127,140 +1160,148 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
   float raw_hold_wns = init_slack;
   float raw_hold_tns = 0.0f;
 
-  // Pure read-only multi-threaded WNS/TNS directly via VisitPathEnds + per-worker
-  // CycleAccting cache (eliminates OpenSTA's single-threaded wnsTnsPreamble()/seedRequired()
-  // and global Sdc::cycle_acctings_lock_ / Search::tns_lock_ contention while preserving
-  // bit-exact deterministic WNS and TNS across both single-scene and dual-corner modes).
+  // Pure read-only incremental + multi-threaded WNS/TNS directly via VisitPathEnds + per-worker
+  // CycleAccting cache. After the initial endpoint build, only endpoints invalidated by OpenSTA's
+  // Search arrival/required/check updates are re-visited, preserving bit-exact WNS/TNS/groups.
   if (n_ep > 0 && late_scene_ && hold_sc && sta_->graph() && sta_->search()) {
-    const sta::Search* srch = sta_->search();
-    std::vector<sta::Vertex*> eps;
-    eps.reserve(n_ep);
-    for (sta::Vertex* v : ep_set) {
-      if (v && srch->tagGroup(v) != nullptr) {
-        eps.push_back(v);
+    sta::Search* srch = sta_->search();
+    sta::VertexSeq dirty_eps;
+    const bool need_full = !ep_cache_valid_ || srch->consumeDirtyEndpoints(dirty_eps);
+
+    auto classifyCapKind = [&](sta::Vertex* v) -> uint8_t {
+      const PinId pid = lookupPinId(v->pin());
+      if (pid == kInvalidId || !design_.isPinAlive(pid)) return 0u;
+      if (design_.pinIsIoPort(pid)) return 2u;
+      const InstId inst = design_.pinInst(pid);
+      if (inst != kInvalidId && design_.isInstAlive(inst) &&
+          isMasterClockGating(design_.instMaster(inst))) {
+        return 1u;
       }
-    }
-    const size_t nv = eps.size();
-    if (nv > 0) {
-      sta::SceneSeq scene_seq;
-      scene_seq.push_back(late_scene_);
-      if (hold_sc != late_scene_) scene_seq.push_back(hold_sc);
-      const sta::SceneSet scenes_set = sta::Scene::sceneSet(scene_seq);
-      const sta::MinMaxAll* mm_all = sta::MinMaxAll::all();
+      return 0u;
+    };
 
-      struct CycleCacheEntry {
-        sta::Sdc* sdc = nullptr;
-        const sta::ClockEdge* src = nullptr;
-        const sta::ClockEdge* tgt = nullptr;
-        sta::CycleAccting* acct = nullptr;
-      };
+    sta::SceneSeq scene_seq;
+    scene_seq.push_back(late_scene_);
+    if (hold_sc != late_scene_) scene_seq.push_back(hold_sc);
+    const sta::SceneSet scenes_set = sta::Scene::sceneSet(scene_seq);
+    const sta::MinMaxAll* mm_all = sta::MinMaxAll::all();
+    const sta::Slack kInit = sta::MinMax::min()->initValue();
 
-      struct EndSlackCollector final : public sta::PathEndVisitor {
-        const sta::StaState* st = nullptr;
-        const sta::Scene* setup_sc = nullptr;
-        const sta::Scene* hold_sc_ptr = nullptr;
-        uint8_t cur_cap_kind = 0;  // 0=reg, 1=icg, 2=io
-        sta::Slack best_max = sta::MinMax::min()->initValue();
-        sta::Slack best_min = sta::MinMax::min()->initValue();
-        sta::Slack best_r2r_max = sta::MinMax::min()->initValue();
-        sta::Slack best_r2r_min = sta::MinMax::min()->initValue();
-        sta::Slack best_icg_max = sta::MinMax::min()->initValue();
-        sta::Slack best_icg_min = sta::MinMax::min()->initValue();
-        sta::Slack best_io_max = sta::MinMax::min()->initValue();
-        sta::Slack best_io_min = sta::MinMax::min()->initValue();
-        std::array<CycleCacheEntry, 16> cycle_cache{};
-        size_t cycle_cache_size = 0;
+    struct CycleCacheEntry {
+      sta::Sdc* sdc = nullptr;
+      const sta::ClockEdge* src = nullptr;
+      const sta::ClockEdge* tgt = nullptr;
+      sta::CycleAccting* acct = nullptr;
+    };
 
-        EndSlackCollector(const sta::StaState* s, const sta::Scene* ss, const sta::Scene* hs)
-            : st(s), setup_sc(ss), hold_sc_ptr(hs) {}
-        sta::PathEndVisitor* copy() const override { return new EndSlackCollector(*this); }
-        bool isIoLaunch(const sta::Path* p) const {
-          if (!p || !st) return false;
-          const sta::Path* cur = p;
-          const sta::Path* start = cur;
-          while (cur) {
-            start = cur;
-            const sta::Path* prev = cur->prevPath();
-            if (!prev || prev->isClock(st)) break;
-            cur = prev;
-          }
-          if (!start) return false;
-          if (const sta::Tag* t = start->tag(st)) {
-            if (t->inputDelay() != nullptr) return true;
-          }
-          const sta::Pin* spin = start->pin(st);
-          return spin != nullptr && st->network() && st->network()->isTopLevelPort(spin);
+    struct EndSlackCollector final : public sta::PathEndVisitor {
+      const sta::StaState* st = nullptr;
+      const sta::Scene* setup_sc = nullptr;
+      const sta::Scene* hold_sc_ptr = nullptr;
+      uint8_t cur_cap_kind = 0;  // 0=reg, 1=icg, 2=io
+      sta::Slack best_max = sta::MinMax::min()->initValue();
+      sta::Slack best_min = sta::MinMax::min()->initValue();
+      sta::Slack best_r2r_max = sta::MinMax::min()->initValue();
+      sta::Slack best_r2r_min = sta::MinMax::min()->initValue();
+      sta::Slack best_icg_max = sta::MinMax::min()->initValue();
+      sta::Slack best_icg_min = sta::MinMax::min()->initValue();
+      sta::Slack best_io_max = sta::MinMax::min()->initValue();
+      sta::Slack best_io_min = sta::MinMax::min()->initValue();
+      std::array<CycleCacheEntry, 16> cycle_cache{};
+      size_t cycle_cache_size = 0;
+
+      EndSlackCollector(const sta::StaState* s, const sta::Scene* ss, const sta::Scene* hs)
+          : st(s), setup_sc(ss), hold_sc_ptr(hs) {}
+      sta::PathEndVisitor* copy() const override { return new EndSlackCollector(*this); }
+      bool isIoLaunch(const sta::Path* p) const {
+        if (!p || !st) return false;
+        const sta::Path* cur = p;
+        const sta::Path* start = cur;
+        while (cur) {
+          start = cur;
+          const sta::Path* prev = cur->prevPath();
+          if (!prev || prev->isClock(st)) break;
+          cur = prev;
         }
-        uint8_t classifyPathGroup(sta::PathEnd* path_end) const {
-          const auto ptype = path_end->type();
-          if (cur_cap_kind == 2u || ptype == sta::PathEnd::Type::output_delay) {
-            return 2u;  // io (reg2out / in2out)
-          }
-          if (isIoLaunch(path_end->path())) {
-            return 2u;  // io (in2reg / in2icg) - NEVER pollutes reg2reg/reg2icg
-          }
-          if (cur_cap_kind == 1u || ptype == sta::PathEnd::Type::gated_clk) {
-            return 1u;  // reg2icg
-          }
-          if (ptype == sta::PathEnd::Type::check || ptype == sta::PathEnd::Type::latch_check) {
-            return 0u;  // reg2reg
-          }
-          return 3u;  // other
+        if (!start) return false;
+        if (const sta::Tag* t = start->tag(st)) {
+          if (t->inputDelay() != nullptr) return true;
         }
-        sta::CycleAccting* lookupCycleAccting(sta::Sdc* sdc, const sta::ClockEdge* src,
-                                              const sta::ClockEdge* tgt) {
-          for (size_t i = 0; i < cycle_cache_size; ++i) {
-            if (cycle_cache[i].sdc == sdc && cycle_cache[i].src == src &&
-                cycle_cache[i].tgt == tgt) {
-              return cycle_cache[i].acct;
+        const sta::Pin* spin = start->pin(st);
+        return spin != nullptr && st->network() && st->network()->isTopLevelPort(spin);
+      }
+      uint8_t classifyPathGroup(sta::PathEnd* path_end) const {
+        const auto ptype = path_end->type();
+        if (cur_cap_kind == 2u || ptype == sta::PathEnd::Type::output_delay) {
+          return 2u;  // io (reg2out / in2out)
+        }
+        if (isIoLaunch(path_end->path())) {
+          return 2u;  // io (in2reg / in2icg) - NEVER pollutes reg2reg/reg2icg
+        }
+        if (cur_cap_kind == 1u || ptype == sta::PathEnd::Type::gated_clk) {
+          return 1u;  // reg2icg
+        }
+        if (ptype == sta::PathEnd::Type::check || ptype == sta::PathEnd::Type::latch_check) {
+          return 0u;  // reg2reg
+        }
+        return 3u;  // other
+      }
+      sta::CycleAccting* lookupCycleAccting(sta::Sdc* sdc, const sta::ClockEdge* src,
+                                            const sta::ClockEdge* tgt) {
+        for (size_t i = 0; i < cycle_cache_size; ++i) {
+          if (cycle_cache[i].sdc == sdc && cycle_cache[i].src == src &&
+              cycle_cache[i].tgt == tgt) {
+            return cycle_cache[i].acct;
+          }
+        }
+        sta::CycleAccting* acct = sdc->cycleAccting(src, tgt);
+        if (cycle_cache_size < cycle_cache.size()) {
+          cycle_cache[cycle_cache_size++] = {sdc, src, tgt, acct};
+        }
+        return acct;
+      }
+      sta::Slack computeSlackFast(sta::PathEnd* path_end) {
+        if (path_end->type() == sta::PathEnd::Type::check && !path_end->multiCyclePath()) {
+          const sta::ClockEdge* src_edge = path_end->sourceClkEdge(st);
+          const sta::ClockEdge* tgt_edge = path_end->targetClkEdge(st);
+          if (src_edge && tgt_edge) {
+            const sta::TimingRole* check_role = path_end->checkRole(st);
+            sta::Sdc* sdc = path_end->path()->sdc(st);
+            if (sta::CycleAccting* acct = lookupCycleAccting(sdc, src_edge, tgt_edge)) {
+              const float tgt_clk_time = acct->requiredTime(check_role);
+              const sta::Arrival clk_arrival =
+                  sta::delaySum(path_end->targetClkDelay(st), tgt_clk_time, st);
+              const float uncertainty = path_end->targetClkUncertainty(st);
+              const sta::Arrival tgt_clk_arr_nocrpr =
+                  sta::delaySum(clk_arrival, uncertainty, st);
+              const sta::ArcDelay check_margin = path_end->margin(st);
+              const float macro_delay = path_end->macroClkTreeDelay(st);
+              const bool is_setup =
+                  (path_end->checkGenericRole(st) == sta::TimingRole::setup());
+              const sta::Required req_nocrpr =
+                  is_setup
+                      ? sta::delayDiff(tgt_clk_arr_nocrpr,
+                                       sta::delaySum(check_margin, macro_delay, st), st)
+                      : sta::delaySum(tgt_clk_arr_nocrpr,
+                                      sta::delayDiff(check_margin, macro_delay, st), st);
+              const sta::Required req =
+                  sta::delaySum(req_nocrpr, path_end->checkCrpr(st), st);
+              const sta::Arrival arr = path_end->dataArrivalTime(st);
+              return is_setup ? sta::delayDiff(req, arr, st) : sta::delayDiff(arr, req, st);
             }
           }
-          sta::CycleAccting* acct = sdc->cycleAccting(src, tgt);
-          if (cycle_cache_size < cycle_cache.size()) {
-            cycle_cache[cycle_cache_size++] = {sdc, src, tgt, acct};
-          }
-          return acct;
         }
-        sta::Slack computeSlackFast(sta::PathEnd* path_end) {
-          if (path_end->type() == sta::PathEnd::Type::check && !path_end->multiCyclePath()) {
-            const sta::ClockEdge* src_edge = path_end->sourceClkEdge(st);
-            const sta::ClockEdge* tgt_edge = path_end->targetClkEdge(st);
-            if (src_edge && tgt_edge) {
-              const sta::TimingRole* check_role = path_end->checkRole(st);
-              sta::Sdc* sdc = path_end->path()->sdc(st);
-              if (sta::CycleAccting* acct = lookupCycleAccting(sdc, src_edge, tgt_edge)) {
-                const float tgt_clk_time = acct->requiredTime(check_role);
-                const sta::Arrival clk_arrival =
-                    sta::delaySum(path_end->targetClkDelay(st), tgt_clk_time, st);
-                const float uncertainty = path_end->targetClkUncertainty(st);
-                const sta::Arrival tgt_clk_arr_nocrpr =
-                    sta::delaySum(clk_arrival, uncertainty, st);
-                const sta::ArcDelay check_margin = path_end->margin(st);
-                const float macro_delay = path_end->macroClkTreeDelay(st);
-                const bool is_setup =
-                    (path_end->checkGenericRole(st) == sta::TimingRole::setup());
-                const sta::Required req_nocrpr =
-                    is_setup
-                        ? sta::delayDiff(tgt_clk_arr_nocrpr,
-                                         sta::delaySum(check_margin, macro_delay, st), st)
-                        : sta::delaySum(tgt_clk_arr_nocrpr,
-                                        sta::delayDiff(check_margin, macro_delay, st), st);
-                const sta::Required req =
-                    sta::delaySum(req_nocrpr, path_end->checkCrpr(st), st);
-                const sta::Arrival arr = path_end->dataArrivalTime(st);
-                return is_setup ? sta::delayDiff(req, arr, st) : sta::delayDiff(arr, req, st);
-              }
-            }
-          }
-          return path_end->slack(st);
-        }
-        void visit(sta::PathEnd* path_end) override {
-          if (path_end->isUnconstrained()) return;
-          const sta::Scene* sc = path_end->path()->scene(st);
-          const sta::MinMax* mm = path_end->minMax(st);
-          if (mm == sta::MinMax::max() && sc == setup_sc) {
-            const sta::Slack slk = computeSlackFast(path_end);
-            if (sta::delayLess(slk, best_max, st)) best_max = slk;
+        return path_end->slack(st);
+      }
+      void visit(sta::PathEnd* path_end) override {
+        if (path_end->isUnconstrained()) return;
+        const sta::Scene* sc = path_end->path()->scene(st);
+        const sta::MinMax* mm = path_end->minMax(st);
+        if (mm == sta::MinMax::max() && sc == setup_sc) {
+          const sta::Slack slk = computeSlackFast(path_end);
+          if (sta::delayLess(slk, best_max, st)) best_max = slk;
+          if (sta::delayLess(slk, best_r2r_max, st) || sta::delayLess(slk, best_icg_max, st) ||
+              sta::delayLess(slk, best_io_max, st)) {
             const uint8_t grp = classifyPathGroup(path_end);
             if (grp == 0u) {
               if (sta::delayLess(slk, best_r2r_max, st)) best_r2r_max = slk;
@@ -1269,9 +1310,12 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
             } else if (grp == 2u) {
               if (sta::delayLess(slk, best_io_max, st)) best_io_max = slk;
             }
-          } else if (mm == sta::MinMax::min() && sc == hold_sc_ptr) {
-            const sta::Slack slk = computeSlackFast(path_end);
-            if (sta::delayLess(slk, best_min, st)) best_min = slk;
+          }
+        } else if (mm == sta::MinMax::min() && sc == hold_sc_ptr) {
+          const sta::Slack slk = computeSlackFast(path_end);
+          if (sta::delayLess(slk, best_min, st)) best_min = slk;
+          if (sta::delayLess(slk, best_r2r_min, st) || sta::delayLess(slk, best_icg_min, st) ||
+              sta::delayLess(slk, best_io_min, st)) {
             const uint8_t grp = classifyPathGroup(path_end);
             if (grp == 0u) {
               if (sta::delayLess(slk, best_r2r_min, st)) best_r2r_min = slk;
@@ -1282,88 +1326,183 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
             }
           }
         }
-      };
+      }
+    };
 
-      std::vector<uint8_t> ep_cap_kind(nv, 0u);
-      for (size_t i = 0; i < nv; ++i) {
-        const PinId pid = lookupPinId(eps[i]->pin());
-        if (pid == kInvalidId || !design_.isPinAlive(pid)) continue;
-        if (design_.pinIsIoPort(pid)) {
-          ep_cap_kind[i] = 2u;
-        } else {
-          const InstId inst = design_.pinInst(pid);
-          if (inst != kInvalidId && design_.isInstAlive(inst) &&
-              isMasterClockGating(design_.instMaster(inst))) {
-            ep_cap_kind[i] = 1u;
-          }
+    auto evalCachedEntry = [&](sta::VisitPathEnds& vpe, EndSlackCollector& col, size_t idx) {
+      auto& ent = ep_cache_[idx];
+      col.cur_cap_kind = ent.cap_kind;
+      col.best_max = kInit;
+      col.best_min = kInit;
+      col.best_r2r_max = kInit;
+      col.best_r2r_min = kInit;
+      col.best_icg_max = kInit;
+      col.best_icg_min = kInit;
+      col.best_io_max = kInit;
+      col.best_io_min = kInit;
+      vpe.visitPathEnds(ent.v, scenes_set, mm_all, /*filtered=*/false, &col);
+      ent.max_slk = static_cast<float>(col.best_max);
+      ent.min_slk = static_cast<float>(col.best_min);
+      ent.r2r_max = static_cast<float>(col.best_r2r_max);
+      ent.r2r_min = static_cast<float>(col.best_r2r_min);
+      ent.icg_max = static_cast<float>(col.best_icg_max);
+      ent.icg_min = static_cast<float>(col.best_icg_min);
+      ent.io_max = static_cast<float>(col.best_io_max);
+      ent.io_min = static_cast<float>(col.best_io_min);
+    };
+
+    if (need_full) {
+      ep_cache_.clear();
+      ep_cache_.reserve(n_ep);
+      ep_cache_idx_.clear();
+      ep_cache_idx_.reserve(n_ep * 2 + 16);
+      for (sta::Vertex* v : ep_set) {
+        if (v && srch->tagGroup(v) != nullptr) {
+          const size_t idx = ep_cache_.size();
+          CachedEndpointSlacks ent;
+          ent.v = v;
+          ent.cap_kind = classifyCapKind(v);
+          ent.max_slk = init_slack;
+          ent.min_slk = init_slack;
+          ent.r2r_max = init_slack;
+          ent.r2r_min = init_slack;
+          ent.icg_max = init_slack;
+          ent.icg_min = init_slack;
+          ent.io_max = init_slack;
+          ent.io_min = init_slack;
+          ep_cache_.push_back(ent);
+          ep_cache_idx_.emplace(v, idx);
         }
       }
-
-      std::vector<float> ep_max(nv, init_slack);
-      std::vector<float> ep_min(nv, init_slack);
-      std::vector<float> ep_r2r_max(nv, init_slack);
-      std::vector<float> ep_r2r_min(nv, init_slack);
-      std::vector<float> ep_icg_max(nv, init_slack);
-      std::vector<float> ep_icg_min(nv, init_slack);
-      std::vector<float> ep_io_max(nv, init_slack);
-      std::vector<float> ep_io_min(nv, init_slack);
+      const size_t nv = ep_cache_.size();
       const unsigned req_thr =
           std::clamp<unsigned>(static_cast<unsigned>(sta_->threadCount()), 1u, 8u);
-      // Avoid per-call pthread_create / TLS-memset overhead on small/medium designs (< 8192 endpoints).
       const unsigned n_thr =
           (nv < 8192u) ? 1u
                        : std::min<unsigned>(req_thr, static_cast<unsigned>(nv / 2048u));
-      const sta::Slack kInit = sta::MinMax::min()->initValue();
-
-      auto runEndpoint = [&](sta::VisitPathEnds& vpe, EndSlackCollector& col, size_t i) {
-        col.cur_cap_kind = ep_cap_kind[i];
-        col.best_max = kInit;
-        col.best_min = kInit;
-        col.best_r2r_max = kInit;
-        col.best_r2r_min = kInit;
-        col.best_icg_max = kInit;
-        col.best_icg_min = kInit;
-        col.best_io_max = kInit;
-        col.best_io_min = kInit;
-        vpe.visitPathEnds(eps[i], scenes_set, mm_all, /*filtered=*/false, &col);
-        ep_max[i] = static_cast<float>(col.best_max);
-        ep_min[i] = static_cast<float>(col.best_min);
-        ep_r2r_max[i] = static_cast<float>(col.best_r2r_max);
-        ep_r2r_min[i] = static_cast<float>(col.best_r2r_min);
-        ep_icg_max[i] = static_cast<float>(col.best_icg_max);
-        ep_icg_min[i] = static_cast<float>(col.best_icg_min);
-        ep_io_max[i] = static_cast<float>(col.best_io_max);
-        ep_io_min[i] = static_cast<float>(col.best_io_min);
-      };
-
-      if (n_thr <= 1u) {
-        sta::VisitPathEnds vpe(sta_.get());
-        EndSlackCollector col(sta_.get(), late_scene_, hold_sc);
-        for (size_t i = 0; i < nv; ++i) {
-          runEndpoint(vpe, col, i);
-        }
-      } else {
-        std::atomic<size_t> next_i{0};
-        auto worker = [&]() {
-          constexpr size_t kGrain = 64u;
+      if (nv > 0) {
+        if (n_thr <= 1u) {
           sta::VisitPathEnds vpe(sta_.get());
           EndSlackCollector col(sta_.get(), late_scene_, hold_sc);
-          while (true) {
-            const size_t s = next_i.fetch_add(kGrain, std::memory_order_relaxed);
-            if (s >= nv) break;
-            const size_t e = std::min(s + kGrain, nv);
-            for (size_t i = s; i < e; ++i) {
-              runEndpoint(vpe, col, i);
+          for (size_t i = 0; i < nv; ++i) {
+            evalCachedEntry(vpe, col, i);
+          }
+        } else {
+          std::atomic<size_t> next_i{0};
+          auto worker = [&]() {
+            constexpr size_t kGrain = 64u;
+            sta::VisitPathEnds vpe(sta_.get());
+            EndSlackCollector col(sta_.get(), late_scene_, hold_sc);
+            while (true) {
+              const size_t s = next_i.fetch_add(kGrain, std::memory_order_relaxed);
+              if (s >= nv) break;
+              const size_t e = std::min(s + kGrain, nv);
+              for (size_t i = s; i < e; ++i) {
+                evalCachedEntry(vpe, col, i);
+              }
+            }
+          };
+          std::vector<std::thread> threads;
+          threads.reserve(n_thr - 1u);
+          for (unsigned t = 1u; t < n_thr; ++t) threads.emplace_back(worker);
+          worker();
+          for (auto& th : threads) th.join();
+        }
+      }
+      ep_cache_valid_ = true;
+    } else {
+      std::vector<size_t> update_indices;
+      update_indices.reserve(dirty_eps.size());
+      const bool in_trial = !trial_stack_.empty();
+      // Pass 1: erase vertices that are no longer active endpoints (swap-and-pop safe).
+      for (sta::Vertex* v : dirty_eps) {
+        if (!v) continue;
+        const bool active_ep = srch->isEndpoint(v) && (srch->tagGroup(v) != nullptr);
+        if (!active_ep) {
+          if (ep_cache_idx_.count(v) > 0) {
+            eraseCachedEndpointVertex(v);
+            if (in_trial && v->pin()) {
+              const PinId pid = lookupPinId(v->pin());
+              if (pid != kInvalidId) {
+                trial_stack_.back().trial_recomputed_ep_pins.push_back(pid);
+              }
             }
           }
-        };
-        std::vector<std::thread> threads;
-        threads.reserve(n_thr - 1u);
-        for (unsigned t = 1u; t < n_thr; ++t) threads.emplace_back(worker);
-        worker();
-        for (auto& th : threads) th.join();
+        }
       }
+      // Pass 2: insert/refresh remaining active dirty endpoints and collect indices.
+      for (sta::Vertex* v : dirty_eps) {
+        if (!v) continue;
+        const bool active_ep = srch->isEndpoint(v) && (srch->tagGroup(v) != nullptr);
+        if (!active_ep) continue;
+        auto it = ep_cache_idx_.find(v);
+        size_t idx = 0;
+        if (it == ep_cache_idx_.end()) {
+          idx = ep_cache_.size();
+          CachedEndpointSlacks ent;
+          ent.v = v;
+          ent.cap_kind = classifyCapKind(v);
+          ent.max_slk = init_slack;
+          ent.min_slk = init_slack;
+          ent.r2r_max = init_slack;
+          ent.r2r_min = init_slack;
+          ent.icg_max = init_slack;
+          ent.icg_min = init_slack;
+          ent.io_max = init_slack;
+          ent.io_min = init_slack;
+          ep_cache_.push_back(ent);
+          ep_cache_idx_.emplace(v, idx);
+        } else {
+          idx = it->second;
+          ep_cache_[idx].cap_kind = classifyCapKind(v);
+        }
+        update_indices.push_back(idx);
+        if (in_trial && v->pin()) {
+          const PinId pid = lookupPinId(v->pin());
+          if (pid != kInvalidId) {
+            trial_stack_.back().trial_recomputed_ep_pins.push_back(pid);
+          }
+        }
+      }
+      const size_t nu = update_indices.size();
+      if (nu > 0) {
+        const unsigned req_thr =
+            std::clamp<unsigned>(static_cast<unsigned>(sta_->threadCount()), 1u, 8u);
+        const unsigned n_thr =
+            (nu < 128u) ? 1u
+                        : std::min<unsigned>(req_thr, static_cast<unsigned>(nu / 64u));
+        if (n_thr <= 1u) {
+          sta::VisitPathEnds vpe(sta_.get());
+          EndSlackCollector col(sta_.get(), late_scene_, hold_sc);
+          for (size_t idx : update_indices) {
+            evalCachedEntry(vpe, col, idx);
+          }
+        } else {
+          std::atomic<size_t> next_k{0};
+          auto worker = [&]() {
+            constexpr size_t kGrain = 32u;
+            sta::VisitPathEnds vpe(sta_.get());
+            EndSlackCollector col(sta_.get(), late_scene_, hold_sc);
+            while (true) {
+              const size_t s = next_k.fetch_add(kGrain, std::memory_order_relaxed);
+              if (s >= nu) break;
+              const size_t e = std::min(s + kGrain, nu);
+              for (size_t k = s; k < e; ++k) {
+                evalCachedEntry(vpe, col, update_indices[k]);
+              }
+            }
+          };
+          std::vector<std::thread> threads;
+          threads.reserve(n_thr - 1u);
+          for (unsigned t = 1u; t < n_thr; ++t) threads.emplace_back(worker);
+          worker();
+          for (auto& th : threads) th.join();
+        }
+      }
+    }
 
+    const size_t nv = ep_cache_.size();
+    if (nv > 0) {
       double sum_setup_tns = 0.0;
       double sum_hold_tns = 0.0;
       uint32_t measured_setup_eps = 0;
@@ -1392,29 +1531,30 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
         }
       };
       for (size_t i = 0; i < nv; ++i) {
-        if (measured && (isStaFinite(ep_max[i]) || isStaFinite(ep_min[i]))) {
-          const PinId id = lookupPinId(eps[i]->pin());
+        const auto& ent = ep_cache_[i];
+        const float sm = ent.max_slk;
+        const float sh = ent.min_slk;
+        if (measured && (isStaFinite(sm) || isStaFinite(sh))) {
+          const PinId id = lookupPinId(ent.v->pin());
           // Missing IDs must be visible as a count mismatch to the verifier.
           if (id != kInvalidId && design_.isPinAlive(id)) {
-            if (isStaFinite(ep_max[i])) measured->setup.push_back(id);
-            if (isStaFinite(ep_min[i])) measured->hold.push_back(id);
+            if (isStaFinite(sm)) measured->setup.push_back(id);
+            if (isStaFinite(sh)) measured->hold.push_back(id);
           }
         }
-        const float sm = ep_max[i];
         if (isStaFinite(sm)) {
           ++measured_setup_eps;
           if (sm < raw_setup_wns) raw_setup_wns = sm;
           if (sm < 0.0f) sum_setup_tns += static_cast<double>(sm);
         }
-        const float sh = ep_min[i];
         if (isStaFinite(sh)) {
           ++measured_hold_eps;
           if (sh < raw_hold_wns) raw_hold_wns = sh;
           if (sh < 0.0f) sum_hold_tns += static_cast<double>(sh);
         }
-        accumGroup(grp.reg2reg, r2r_stns, r2r_htns, ep_r2r_max[i], ep_r2r_min[i]);
-        accumGroup(grp.reg2icg, icg_stns, icg_htns, ep_icg_max[i], ep_icg_min[i]);
-        accumGroup(grp.io, io_stns, io_htns, ep_io_max[i], ep_io_min[i]);
+        accumGroup(grp.reg2reg, r2r_stns, r2r_htns, ent.r2r_max, ent.r2r_min);
+        accumGroup(grp.reg2icg, icg_stns, icg_htns, ent.icg_max, ent.icg_min);
+        accumGroup(grp.io, io_stns, io_htns, ent.io_max, ent.io_min);
       }
       grp.reg2reg.setup_tns = static_cast<float>(r2r_stns);
       grp.reg2reg.hold_tns = static_cast<float>(r2r_htns);
@@ -1737,7 +1877,7 @@ bool OpenStaIncBackend::readRegClkQDelay(sta::Vertex* dv,
     if (!late_active && !early_active) continue;
     if (role->genericRole() != sta::TimingRole::regClkToQ()) return false;
     const sta::LibertyPort* lp = concrete_net_->libertyPort(from_v->pin());
-    if (!lp || !lp->libertyCell() || lp->libertyCell()->isMacro()) return false;
+    if (!lp || !lp->libertyCell()) return false;
     const sta::TimingArcSet* aset = ie->timingArcSet();
     if (!aset) continue;
     for (const sta::TimingArc* arc : aset->arcs()) {
@@ -1838,16 +1978,11 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
   if (!search->requiredsExist() || !search->evalPred()) return false;
   ++frame.eval_count;
 
-  // Snapshot untouched CK->Q delays of any sequential drivers in touched_insts/touched_nets
+  // Snapshot untouched CK->Q delays of any sequential/memory drivers in touched_insts/touched_nets
   // BEFORE sta_->findDelays(-1) or gdc->findDelays(dv) can overwrite them!
   if (!frame.had_structural_mutation || frame.allow_seq_launch_delta) {
     auto snapSeqDrvr = [&](PinId pid) {
       if (pid == kInvalidId || !design_.isPinAlive(pid) || design_.pinIsIoPort(pid)) return;
-      const InstId iid = design_.pinInst(pid);
-      if (iid == kInvalidId || !design_.isInstAlive(iid) ||
-          !isMasterSequential(design_.instMaster(iid))) {
-        return;
-      }
       if (sta::Vertex* dv = pinVertex(pid)) {
         if (frame.saved_reg_clk_q_delay.find(dv) == frame.saved_reg_clk_q_delay.end()) {
           std::array<std::array<float, 2>, 2> old_d{};
@@ -1858,7 +1993,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       }
     };
     for (InstId iid : frame.touched_insts) {
-      if (!design_.isInstAlive(iid) || !isMasterSequential(design_.instMaster(iid))) continue;
+      if (!design_.isInstAlive(iid)) continue;
       for (PinId pid : design_.instPins(iid)) {
         if (design_.pinDir(pid) == PinDir::kOutput) snapSeqDrvr(pid);
       }
@@ -1946,12 +2081,15 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
   const size_t ap_count = graph->slewCount() / sta::RiseFall::index_count;
   frame.saved_vertex_slews.clear();
   frame.saved_edge_delays.clear();
+  frame.snapped_phase2_drvr_pins.clear();
   frame.graph_snapshot_valid = false;
   std::unordered_set<sta::Vertex*> snapped_v;
   std::unordered_set<sta::Edge*> snapped_e;
   bool want_snapshot =
       (frame.eval_count == 1u) && !frame.had_structural_mutation &&
       (!frame.fast_equiv_swaps.empty() || !frame.saved_rc.empty());
+  const bool want_phase2_struct_snapshot =
+      (frame.eval_count == 1u) && frame.had_structural_mutation;
   auto snapVertex = [&](sta::Vertex* v) {
     if (!want_snapshot || !v || !snapped_v.insert(v).second) return;
     SavedVertexSlew sv;
@@ -2098,7 +2236,56 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
               return (a->level() != b->level()) ? (a->level() < b->level()) : (a < b);
             });
   for (sta::Vertex* dv2 : phase2_drvrs) {
-    snapDriverCone(dv2);
+    if (want_snapshot) {
+      snapDriverCone(dv2);
+    } else if (want_phase2_struct_snapshot && dv2 && dv2->pin()) {
+      // Untouched 1-hop downstream drivers keep identical Graph vertices & edges across
+      // structural rollback: snapshot their slews/delays so rollback restores in ~1us!
+      const PinId dpid = lookupPinId(dv2->pin());
+      bool safe_snap = (dpid != kInvalidId && dpid < frame.orig_pin_slots &&
+                        design_.isPinAlive(dpid) && !design_.pinIsIoPort(dpid));
+      if (safe_snap) {
+        const InstId iid = design_.pinInst(dpid);
+        const NetId onid = design_.pinNet(dpid);
+        if (iid == kInvalidId || iid >= frame.orig_inst_slots || !design_.isInstAlive(iid) ||
+            frame.touched_insts.count(iid) > 0 || onid == kInvalidId ||
+            onid >= frame.orig_net_slots || !design_.isNetAlive(onid) ||
+            frame.touched_nets.count(onid) > 0 || frame.saved_rc.count(onid) > 0) {
+          safe_snap = false;
+        }
+        if (safe_snap) {
+          if (sta::Net* snet = concrete_net_->net(dv2->pin())) {
+            if (sta::PinSet* drvrs = concrete_net_->drivers(snet); drvrs && drvrs->size() > 1) {
+              safe_snap = false;
+            }
+          }
+        }
+        if (safe_snap) {
+          for (PinId lpid : design_.netPins(onid)) {
+            if (lpid >= frame.orig_pin_slots || !design_.isPinAlive(lpid)) {
+              safe_snap = false;
+              break;
+            }
+            if (!design_.pinIsIoPort(lpid)) {
+              const InstId liid = design_.pinInst(lpid);
+              if (liid == kInvalidId || liid >= frame.orig_inst_slots ||
+                  frame.touched_insts.count(liid) > 0) {
+                safe_snap = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (safe_snap) {
+        want_snapshot = true;
+        snapDriverCone(dv2);
+        if (want_snapshot) {
+          frame.snapped_phase2_drvr_pins.insert(dpid);
+        }
+        want_snapshot = false;
+      }
+    }
     gdc->findDelays(dv2);
   }
   frame.graph_snapshot_valid = want_snapshot;
@@ -3130,7 +3317,6 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
   for (InstId iid : seed_insts) {
     frame.touched_insts.insert(iid);
     if (design_.isInstAlive(iid)) {
-      const bool is_seq = isMasterSequential(design_.instMaster(iid));
       for (PinId pid : design_.instPins(iid)) {
         const NetId nid = design_.pinNet(pid);
         if (nid != kInvalidId &&
@@ -3138,7 +3324,7 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
           frame.touched_nets.insert(nid);
         }
         // Snapshot exact untouched pre-trial CK->Q arc delays BEFORE any mutation or findDelays!
-        if (is_seq && design_.pinDir(pid) == PinDir::kOutput) {
+        if (design_.pinDir(pid) == PinDir::kOutput) {
           if (sta::Vertex* dv = pinVertex(pid)) {
             std::array<std::array<float, 2>, 2> old_d{};
             if (readRegClkQDelay(dv, old_d)) {
@@ -3153,10 +3339,6 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
     if (!design_.isNetAlive(nid) || isClockNetEffective(nid)) continue;
     const PinId dp = design_.netDriverPin(nid);
     if (dp == kInvalidId || design_.pinIsIoPort(dp)) continue;
-    const InstId di = design_.pinInst(dp);
-    if (di == kInvalidId || !design_.isInstAlive(di) || !isMasterSequential(design_.instMaster(di))) {
-      continue;
-    }
     if (sta::Vertex* dv = pinVertex(dp)) {
       if (frame.saved_reg_clk_q_delay.find(dv) == frame.saved_reg_clk_q_delay.end()) {
         std::array<std::array<float, 2>, 2> old_d{};
@@ -3766,7 +3948,10 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
           if (seen_rd.insert(v).second) restore_drvrs.push_back(v);
         }
       };
-      for (PinId dpid : frame.dcalc_drvr_pins) pushRestorePin(dpid);
+      for (PinId dpid : frame.dcalc_drvr_pins) {
+        if (frame.snapped_phase2_drvr_pins.count(dpid) > 0) continue;
+        pushRestorePin(dpid);
+      }
       for (NetId nid : frame.touched_nets) {
         if (!design_.isNetAlive(nid) || isClockNetEffective(nid)) continue;
         pushRestorePin(design_.netDriverPin(nid));
@@ -3784,6 +3969,40 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       sta::GraphDelayCalc* gdc = sta_->graphDelayCalc();
       for (sta::Vertex* dv : restore_drvrs) {
         gdc->findDelays(dv);
+      }
+      if (!frame.snapped_phase2_drvr_pins.empty() && sta_->graph()) {
+        sta::Graph* graph = sta_->graph();
+        const size_t ap_count = graph->slewCount() / sta::RiseFall::index_count;
+        for (const auto& sv : frame.saved_vertex_slews) {
+          if (!sv.v || sv.slews.size() < 2 * ap_count) continue;
+          for (sta::DcalcAPIndex ap = 0; ap < static_cast<sta::DcalcAPIndex>(ap_count); ++ap) {
+            graph->setSlew(sv.v, sta::RiseFall::rise(), ap, sv.slews[2 * ap]);
+            graph->setSlew(sv.v, sta::RiseFall::fall(), ap, sv.slews[2 * ap + 1]);
+          }
+        }
+        for (const auto& se : frame.saved_edge_delays) {
+          if (!se.edge) continue;
+          if (se.is_wire) {
+            if (se.delays.size() < 2 * ap_count) continue;
+            for (sta::DcalcAPIndex ap = 0; ap < static_cast<sta::DcalcAPIndex>(ap_count); ++ap) {
+              graph->setWireArcDelay(se.edge, sta::RiseFall::rise(), ap, se.delays[2 * ap]);
+              graph->setWireArcDelay(se.edge, sta::RiseFall::fall(), ap, se.delays[2 * ap + 1]);
+            }
+          } else if (sta::TimingArcSet* aset = se.edge->timingArcSet()) {
+            const auto& arcs = aset->arcs();
+            if (se.delays.size() == arcs.size() * ap_count) {
+              for (const sta::TimingArc* arc : arcs) {
+                const size_t base_i = static_cast<size_t>(arc->index()) * ap_count;
+                for (sta::DcalcAPIndex ap = 0; ap < static_cast<sta::DcalcAPIndex>(ap_count);
+                     ++ap) {
+                  if (base_i + ap < se.delays.size()) {
+                    graph->setArcDelay(se.edge, arc, ap, se.delays[base_i + ap]);
+                  }
+                }
+              }
+            }
+          }
+        }
       }
       if (!frame.seq_check_endpoint_pins.empty() && sta_->search()) {
         bool need_full_dcalc = false;
@@ -3805,6 +4024,13 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       rollback_baseline_valid_ = true;
     } else {
       rollback_baseline_valid_ = false;
+    }
+    if (!frame.trial_recomputed_ep_pins.empty() && sta_ && sta_->search()) {
+      for (PinId pid : frame.trial_recomputed_ep_pins) {
+        if (sta::Vertex* v = pinVertex(pid)) {
+          sta_->search()->markDirtyEndpoint(v);
+        }
+      }
     }
 
     if (frame.used_full_drv) {
@@ -4804,6 +5030,7 @@ void OpenStaIncBackend::setDesignMaxFanout(float max_fanout) {
     drv_sets_dirty_ = true;
     metrics_dirty_ = true;
     rollback_baseline_valid_ = false;
+    invalidateEndpointCache();
   }
 }
 
@@ -4835,6 +5062,7 @@ void OpenStaIncBackend::setPropagatedClock(bool propagated) {
   metrics_dirty_ = true;
   requireds_dirty_ = true;
   rollback_baseline_valid_ = false;
+  invalidateEndpointCache();
 }
 
 void OpenStaIncBackend::setClockLatencyOffset(PinId clk_pin, float delta_s) {
@@ -4927,6 +5155,7 @@ void OpenStaIncBackend::setClockLatencyOffset(PinId clk_pin, float delta_s) {
   metrics_dirty_ = true;
   requireds_dirty_ = true;
   rollback_baseline_valid_ = false;
+  invalidateEndpointCache();
 }
 
 void OpenStaIncBackend::setClockLatencyOffsets(
