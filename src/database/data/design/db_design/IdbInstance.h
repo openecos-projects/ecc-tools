@@ -279,7 +279,7 @@ class IdbInstanceList
   std::vector<IdbInstance*> _instance_list;
   using NameIndex = std::unordered_map<std::string_view, IdbInstance*>;
   std::unique_ptr<NameIndex> _instance_map;
-  std::unique_ptr<std::unordered_set<IdbInstance*>> _ref_index;
+  std::unique_ptr<std::unordered_map<IdbInstance*, size_t>> _ref_index;
   void index_reference(IdbInstance* instance);
 };
 

@@ -555,10 +555,12 @@ bool IdbDesign::disconnectPinFromNet(IdbPin* pin)
   IdbInstance* instance = pin->get_instance();
   if (instance != nullptr) {
     bool keep_instance = false;
-    for (auto* net_pin : net->get_instance_pin_list()->get_pin_list()) {
-      if (net_pin != nullptr && net_pin->get_instance() == instance) {
-        keep_instance = true;
-        break;
+    if (auto* inst_pins = instance->get_existing_pin_list(); inst_pins != nullptr) {
+      for (auto* inst_pin : inst_pins->get_pin_list()) {
+        if (inst_pin != nullptr && inst_pin != pin && inst_pin->get_net() == net) {
+          keep_instance = true;
+          break;
+        }
       }
     }
     if (!keep_instance) {
@@ -784,10 +786,12 @@ bool IdbDesign::disconnectPinFromSpecialNet(IdbPin* pin)
   IdbInstance* instance = pin->get_instance();
   if (instance != nullptr) {
     bool keep_instance = false;
-    for (auto* net_pin : net->get_instance_pin_list()->get_pin_list()) {
-      if (net_pin != nullptr && net_pin->get_instance() == instance) {
-        keep_instance = true;
-        break;
+    if (auto* inst_pins = instance->get_existing_pin_list(); inst_pins != nullptr) {
+      for (auto* inst_pin : inst_pins->get_pin_list()) {
+        if (inst_pin != nullptr && inst_pin != pin && inst_pin->get_special_net() == net) {
+          keep_instance = true;
+          break;
+        }
       }
     }
     if (!keep_instance) {

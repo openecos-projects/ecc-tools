@@ -847,7 +847,9 @@ void IdbPins::add_pin_refs_unique(const std::vector<IdbPin*>& pins)
 void IdbPins::update_pin_ref_index(IdbPin* pin)
 {
   if (_pin_ref_index != nullptr) {
-    _pin_ref_index->insert(pin);
+    if (pin != nullptr && !_pin_list.empty()) {
+      (*_pin_ref_index)[pin] = _pin_list.size() - 1;
+    }
     return;
   }
 
@@ -855,11 +857,11 @@ void IdbPins::update_pin_ref_index(IdbPin* pin)
     return;
   }
 
-  _pin_ref_index = std::make_unique<std::unordered_set<IdbPin*>>();
+  _pin_ref_index = std::make_unique<std::unordered_map<IdbPin*, size_t>>();
   _pin_ref_index->reserve(_pin_list.size());
-  for (auto* pin : _pin_list) {
-    if (pin != nullptr) {
-      _pin_ref_index->insert(pin);
+  for (size_t index = 0; index < _pin_list.size(); ++index) {
+    if (_pin_list[index] != nullptr) {
+      (*_pin_ref_index)[_pin_list[index]] = index;
     }
   }
 }
@@ -912,15 +914,41 @@ void IdbPins::remove_pin(IdbPin* pin_remove)
 
 bool IdbPins::erase_pin_ref(IdbPin* pin_remove)
 {
+  if (pin_remove == nullptr) {
+    return false;
+  }
+
+  if (_pin_ref_index != nullptr) {
+    auto map_it = _pin_ref_index->find(pin_remove);
+    if (map_it != _pin_ref_index->end()) {
+      const size_t idx = map_it->second;
+      if (idx < _pin_list.size() && _pin_list[idx] == pin_remove) {
+        const size_t last = _pin_list.size() - 1;
+        if (idx != last) {
+          IdbPin* moved = _pin_list[last];
+          _pin_list[idx] = moved;
+          if (moved != nullptr) {
+            (*_pin_ref_index)[moved] = idx;
+          }
+        }
+        _pin_list.pop_back();
+        _pin_ref_index->erase(map_it);
+        return true;
+      }
+      _pin_ref_index.reset();
+    } else if (_pin_ref_index->size() == _pin_list.size()) {
+      return false;
+    } else {
+      _pin_ref_index.reset();
+    }
+  }
+
   auto it = std::find(_pin_list.begin(), _pin_list.end(), pin_remove);
   if (it == _pin_list.end()) {
     return false;
   }
 
   _pin_list.erase(it);
-  if (_pin_ref_index != nullptr) {
-    _pin_ref_index->erase(pin_remove);
-  }
   return true;
 }
 
