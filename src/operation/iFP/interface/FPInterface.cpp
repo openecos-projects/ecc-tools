@@ -108,19 +108,32 @@ void FPInterface::runFP()
   FPDB.build();
   DieBuilder::destroyInst();
 
-  IOPlacer::initInst();
-  if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell && !FPIP.planDieForIO()) {
-    FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping floorplan.");
+  if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell) {
+    IOPlacer::initInst();
+    if (!FPIP.planDieForIO()) {
+      FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping floorplan.");
+      IOPlacer::destroyInst();
+      return;
+    }
+    FPIP.place();
+    captureReplay("io_placement", "place io pins");
     IOPlacer::destroyInst();
-    return;
-  }
-  FPIP.place();
-  captureReplay("io_placement", "place io pins");
-  IOPlacer::destroyInst();
 
-  MacroPlacer::initInst();
-  FPMP.place();
-  MacroPlacer::destroyInst();
+    MacroPlacer::initInst();
+    FPMP.place();
+    MacroPlacer::destroyInst();
+  } else {
+    // Place macros and generate macro routing blockages before auto IO pin
+    // placement so IOPlacer can avoid trapping pins behind edge-adjacent macros.
+    MacroPlacer::initInst();
+    FPMP.place();
+    MacroPlacer::destroyInst();
+
+    IOPlacer::initInst();
+    FPIP.place();
+    captureReplay("io_placement", "place io pins");
+    IOPlacer::destroyInst();
+  }
 
   PhyPlacer::initInst();
   FPPP.place();
