@@ -20,6 +20,7 @@
 #include <tuple>
 
 #include "DataManager.hpp"
+#include "DieBuilder.hpp"
 #include "FPInterface.hpp"
 #include "IdbHalo.h"
 #include "Logger.hpp"
@@ -536,6 +537,130 @@ void testBufferAccessUnfoldingFlow()
   check(fast_coords == off_coords && fast_access.has_capacity, "Fast path must not perturb an already-accessible placement");
 }
 
+void testDieUtilMacroCoreFit()
+{
+  auto buildAndCheck = [](double cell_area_um2, double util, double aspect, double halo_um,
+                          const std::vector<std::tuple<std::string, int, int, bool>>& macro_specs) {
+    DataManager::initInst();
+    DieBuilder::initInst();
+    MacroPlacer::initInst();
+    struct Guard
+    {
+      ~Guard()
+      {
+        MacroPlacer::destroyInst();
+        DieBuilder::destroyInst();
+        FPInterface::destroyInst();
+        DataManager::destroyInst();
+        Utility::destroyInst();
+        Logger::destroyInst();
+      }
+    } guard;
+
+    auto& config = FPDM.getConfig();
+    config = Config{};
+    config.die_mode = DieMode::kDieUtil;
+    config.die_site_name = "SITE";
+    config.die_aspect_ratio = aspect;
+    config.die_utilization = util;
+    config.die_margin_left_micron = 2.0;
+    config.die_margin_right_micron = 2.0;
+    config.die_margin_top_micron = 2.0;
+    config.die_margin_bottom_micron = 2.0;
+    config.macro_placement_halo = halo_um;
+    config.macro_routing_halo = halo_um;
+    config.macro_route_bottom_layer = "MET2";
+    config.macro_route_top_layer = "MET5";
+
+    auto& database = FPDM.getDatabase();
+    database.set_micron_dbu(1000);
+    database.set_manufacture_grid(5);
+    database.set_cell_area(cell_area_um2);
+    auto& site = database.get_site_map()["SITE"];
+    site.set_width(200);
+    site.set_height(1800);
+    for (int idx = 5; idx >= 1; --idx) {
+      auto& layer = database.get_routing_layer_list().emplace_back();
+      layer.set_name("MET" + std::to_string(idx));
+      layer.set_order(idx);
+      layer.set_pitch_x(200);
+      layer.set_pitch_y(200);
+      layer.set_prefer_direction(idx % 2 ? Direction::kHorizontal : Direction::kVertical);
+      database.get_routing_layer_name_to_idx_map()[layer.get_name()] = database.get_routing_layer_list().size() - 1;
+    }
+
+    int macro_idx = 0;
+    for (const auto& [mname, w_dbu, h_dbu, is_pad] : macro_specs) {
+      auto& master = addMaster(database, mname, w_dbu, h_dbu, true);
+      if (is_pad) {
+        master.set_pad(true);
+      }
+      addCell(database, "u_m_" + std::to_string(macro_idx++), mname);
+    }
+
+    FPDB.build();
+    const auto core = database.get_core();
+    FPMP.placeMacros();
+    // Simulate post_floorplan: macros are now FIXED+PLACED and routing_halo may be 0;
+    // DieBuilder::build() must reproduce the exact same core and keep every macro inside it.
+    config.macro_routing_halo = 0.0;
+    for (auto& cell : database.get_instance_list()) {
+      if (cell.get_macro() && cell.get_placed()) {
+        cell.set_fixed(true);
+      }
+    }
+    FPDB.build();
+    const auto post_core = database.get_core();
+    check(post_core.get_width() == core.get_width() && post_core.get_height() == core.get_height(),
+          "post_floorplan die_util rebuild with fixed macros must preserve core dimensions");
+    for (const auto& cell : database.get_instance_list()) {
+      if (!cell.get_macro() || !cell.get_placed()) {
+        continue;
+      }
+      const auto& rect = cell.get_bounding_rect();
+      check(rect.get_ll_x() >= post_core.get_ll_x() && rect.get_ur_x() <= post_core.get_ur_x()
+                && rect.get_ll_y() >= post_core.get_ll_y() && rect.get_ur_y() <= post_core.get_ur_y(),
+            "Placed macro must remain inside rebuilt post_floorplan core");
+    }
+    return std::pair{core.get_width(), core.get_height()};
+  };
+
+  // 1. Wide single macro exceeding naive square die_util core (231.63x58.535 um in ~230x230 um).
+  {
+    const auto [cw, ch] = buildAndCheck(21133.2, 0.4, 1.0, 3.0, {{"WIDE_BLK", 231630, 58535, false}});
+    check(cw >= 231630 + 6000 && ch >= 58535 + 6000,
+          "Wide macro must expand die_util core width with halo clearance and pass placeMacros");
+    check(static_cast<double>(cw) * static_cast<double>(ch) / 1e6 >= 21133.2 / 0.4 - 1e-3,
+          "Expanded core must preserve requested utilization area");
+  }
+
+  // 2. Tall single macro exceeding naive square die_util core.
+  {
+    const auto [cw, ch] = buildAndCheck(21133.2, 0.4, 1.0, 3.0, {{"TALL_BLK", 58535, 240000, false}});
+    check(ch >= 240000 + 6000 && cw >= 58535 + 6000,
+          "Tall macro must expand die_util core height with halo clearance and pass placeMacros");
+  }
+
+  // 3. Two wide macros that individually fit width, but cannot stack or sit side-by-side without growth.
+  {
+    const auto [cw, ch] =
+        buildAndCheck(24000.0, 0.8, 1.8, 3.0, {{"M2", 180000, 60000, false}, {"M2", 180000, 60000, false}});
+    check(cw >= 186000 && ch >= 126000,
+          "Multi-macro shelf packing must expand core so both macros fit and place cleanly");
+  }
+
+  // 4. Already-fitting macro & peripheral-only pad must NOT perturb naive die_util dimensions.
+  {
+    const auto [cw_base, ch_base] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {});
+    const auto [cw_fit, ch_fit] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {{"SMALL_ROM", 60000, 50000, false}});
+    const auto [cw_pad, ch_pad] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {{"WIDE_PAD", 400000, 50000, true}});
+    check(cw_fit == cw_base && ch_fit == ch_base,
+          "Core that already fits all macros with halo must remain bit-identical");
+    check(cw_pad == cw_base && ch_pad == ch_base,
+          "Peripheral IO pads must not trigger in-core macro core expansion");
+  }
+}
+
 }  // namespace ifp::mp
 
 int main()
@@ -546,6 +671,7 @@ int main()
     ifp::mp::testPreFixedPllWithHalo();
     ifp::mp::testCornerEscapeUnfoldingFlow();
     ifp::mp::testBufferAccessUnfoldingFlow();
+    ifp::mp::testDieUtilMacroCoreFit();
   } catch (const std::exception& error) {
     std::cerr << "Macro placer test failed: " << error.what() << '\n';
     return EXIT_FAILURE;
