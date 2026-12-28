@@ -52,19 +52,19 @@ inline constexpr const char* kIgnoreUnknown = "ignore_unknown_commands";
 
 struct SdcTraceRecord
 {
-  unsigned line = 0;              // 1-based line of the command in the evaluated script
-  std::string command;            // command name (first Tcl word), e.g. "set_load"
-  std::string raw;                // raw command text, whitespace-collapsed
-  std::string execution_status;   // trace_status::k*
-  std::string reason;             // trace_reason::k* ("" when APPLIED)
-  std::string error;              // error message when REJECTED ("" otherwise)
-  long resolved_count = -1;       // resolved selector count; -1 = not captured
+  unsigned line = 0;             // 1-based line of the command in the evaluated script
+  std::string command;           // command name (first Tcl word), e.g. "set_load"
+  std::string raw;               // raw command text, whitespace-collapsed
+  std::string execution_status;  // trace_status::k*
+  std::string reason;            // trace_reason::k* ("" when APPLIED)
+  std::string error;             // error message when REJECTED ("" otherwise)
+  long resolved_count = -1;      // resolved selector count; -1 = not captured
 };
 
 struct SdcTrace
 {
-  std::string mode;               // trace_mode::*
-  bool aborted = false;           // script stopped at the first error (partial application)
+  std::string mode;      // trace_mode::*
+  bool aborted = false;  // script stopped at the first error (partial application)
   std::vector<SdcTraceRecord> records;
 };
 

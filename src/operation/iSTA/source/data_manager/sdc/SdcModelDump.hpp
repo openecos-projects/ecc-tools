@@ -12,13 +12,13 @@
 
 #pragma once
 
-#include "json.hpp"
-
 #include "Database.hpp"
-#include "sdc/Sdc.hpp"
 #include "common/AnalysisType.hpp"
-#include "common/TransType.hpp"
 #include "common/TimingCaseValue.hpp"
+#include "common/TimingValues.hpp"
+#include "common/TransType.hpp"
+#include "json.hpp"
+#include "sdc/Sdc.hpp"
 
 namespace ista {
 
@@ -178,7 +178,7 @@ inline nlohmann::json sourceLatency(const ClockSourceLatency& latency)
   return result;
 }
 
-inline nlohmann::json networkLatency(const std::map<AnalysisType, std::map<TransType, double>>& latency)
+inline nlohmann::json networkLatency(const AnalysisEdgeValues& latency)
 {
   nlohmann::json result = nlohmann::json::object();
   for (const auto& [analysis, transitions] : latency) {
@@ -292,10 +292,8 @@ inline nlohmann::json dumpSdcModel(const Database& database)
     entry["output_delays"] = sdc_dump::ioDelays(constraint.get_output_delay_list());
     nlohmann::json loads = nlohmann::json::array();
     for (const TimingPortLoad& load : constraint.get_loads())
-      loads.push_back({{"analysis", GetAnalysisTypeName{}(load.analysis)},
-                       {"trans", GetTransTypeName{}(load.transition)},
-                       {"value", load.value},
-                       {"wire", load.wire}});
+      loads.push_back(
+          {{"analysis", GetAnalysisTypeName{}(load.analysis)}, {"trans", GetTransTypeName{}(load.transition)}, {"value", load.value}, {"wire", load.wire}});
     entry["loads"] = std::move(loads);
     entry["has_input_transition"] = constraint.get_has_input_transition();
     entry["input_transition_max"] = constraint.get_input_transition(AnalysisType::kMax, TransType::kRise);

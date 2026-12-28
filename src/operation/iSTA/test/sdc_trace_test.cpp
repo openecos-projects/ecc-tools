@@ -21,9 +21,9 @@
 #include "DataManager.hpp"
 #include "Logger.hpp"
 #include "SdcCommand.hpp"
+#include "SdcTestDesign.hpp"
 #include "SdcTraceJson.hpp"
 #include "sdc/SdcModelDump.hpp"
-#include "SdcTestDesign.hpp"
 
 using namespace ista;
 
@@ -40,8 +40,7 @@ void expectRecord(const SdcTrace& trace, std::size_t index, unsigned line, const
   const SdcTraceRecord& record = recordAt(trace, index);
   require(record.line == line, "record " + std::to_string(index) + " line mismatch: got " + std::to_string(record.line) + " want " + std::to_string(line));
   require(record.command == command, "record " + std::to_string(index) + " command mismatch: got '" + record.command + "' want '" + command + "'");
-  require(record.execution_status == status,
-          "record " + std::to_string(index) + " status mismatch: got " + record.execution_status + " want " + status);
+  require(record.execution_status == status, "record " + std::to_string(index) + " status mismatch: got " + record.execution_status + " want " + status);
   require(record.reason == reason, "record " + std::to_string(index) + " reason mismatch: got '" + record.reason + "' want '" + reason + "'");
 }
 
@@ -59,9 +58,10 @@ SdcTrace run(const std::string& script, bool expect_ok)
 // F1 - generated clock: two commands applied, master + divide ratio retained.
 void testGeneratedClock()
 {
-  const SdcTrace trace = run("create_clock -name master_clk -period 10 [get_ports clk]\n"
-                             "create_generated_clock -name div2 -source [get_ports clk] -master_clock master_clk -divide_by 2 [get_pins cdc/source_reg/CK]",
-                             true);
+  const SdcTrace trace = run(
+      "create_clock -name master_clk -period 10 [get_ports clk]\n"
+      "create_generated_clock -name div2 -source [get_ports clk] -master_clock master_clk -divide_by 2 [get_pins cdc/source_reg/CK]",
+      true);
   require(trace.records.size() == 2, "F1 must produce two records");
   expectRecord(trace, 0, 1, "create_clock", trace_status::kApplied, trace_reason::kNone);
   expectRecord(trace, 1, 2, "create_generated_clock", trace_status::kApplied, trace_reason::kNone);
@@ -81,9 +81,10 @@ void testGeneratedClock()
 // form because iSTA accepts a single positional multiplier per command.
 void testMulticycle()
 {
-  const SdcTrace trace = run("set_multicycle_path -setup 2 -from [get_clocks master_clk] -to [get_clocks div2]\n"
-                             "set_multicycle_path -hold 1 -from [get_clocks master_clk] -to [get_clocks div2]",
-                             true);
+  const SdcTrace trace = run(
+      "set_multicycle_path -setup 2 -from [get_clocks master_clk] -to [get_clocks div2]\n"
+      "set_multicycle_path -hold 1 -from [get_clocks master_clk] -to [get_clocks div2]",
+      true);
   require(trace.records.size() == 2, "F2 must produce two records");
   expectRecord(trace, 0, 1, "set_multicycle_path", trace_status::kApplied, trace_reason::kNone);
   expectRecord(trace, 1, 2, "set_multicycle_path", trace_status::kApplied, trace_reason::kNone);
@@ -129,10 +130,11 @@ void testEmptySelector()
 // Verified against SdcCommand.cpp abort-on-first-error (return TCL_ERROR).
 void testPartialApplication()
 {
-  const SdcTrace trace = run("set_load 0.4 [get_ports out]\n"
-                             "unknown_sdc_command\n"
-                             "set_load 0.8 [get_ports another_out]",
-                             false);
+  const SdcTrace trace = run(
+      "set_load 0.4 [get_ports out]\n"
+      "unknown_sdc_command\n"
+      "set_load 0.8 [get_ports another_out]",
+      false);
   require(trace.records.size() == 3, "F5 must produce exactly three records");
   expectRecord(trace, 0, 1, "set_load", trace_status::kApplied, trace_reason::kNone);
   expectRecord(trace, 1, 2, "unknown_sdc_command", trace_status::kRejected, trace_reason::kNoHandler);
@@ -191,8 +193,7 @@ void testTraceJson()
   const auto& record = json.at("records").front();
   require(record.at("execution_status").get<std::string>() == trace_status::kRejected, "trace JSON must carry REJECTED");
   require(record.at("reason").get<std::string>() == trace_reason::kEmptyMatch, "trace JSON must carry EMPTY_MATCH");
-  require(!record.at("resolved_count").is_null() && record.at("resolved_count").get<long>() == 0,
-          "trace JSON must carry resolved_count 0, not null");
+  require(!record.at("resolved_count").is_null() && record.at("resolved_count").get<long>() == 0, "trace JSON must carry resolved_count 0, not null");
 
   // A command that never resolved a selector keeps resolved_count null so a
   // stale count cannot be read as a real one. Hold the document in a local so

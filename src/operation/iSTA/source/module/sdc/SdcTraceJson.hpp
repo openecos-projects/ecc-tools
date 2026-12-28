@@ -10,9 +10,8 @@
 
 #pragma once
 
-#include "json.hpp"
-
 #include "SdcTrace.hpp"
+#include "json.hpp"
 
 namespace ista {
 
