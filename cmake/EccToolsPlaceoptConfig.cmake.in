@@ -4,6 +4,10 @@
 # geometry snapshot. The link closure is the one CMake resolved for the
 # ecc_placeopt_native target in this ECC-Tools build tree.
 
+set(EccToolsPlaceopt_API_VERSION "@ECC_TOOLS_PLACEOPT_API_VERSION@")
+set(EccToolsPlaceopt_GIT_COMMIT "@ECC_TOOLS_GIT_COMMIT@")
+set(EccToolsPlaceopt_OPENSTA_ENABLED "@IECO_HAS_OPENSTA@")
+
 if(TARGET EccTools::placeopt_native)
   return()
 endif()

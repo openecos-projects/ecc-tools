@@ -25,21 +25,37 @@ target_include_directories(ecc_sta_config
 
 # Design I/O, placement timing session and write-back without pybind11.
 add_library(ecc_placeopt_native PlaceoptSession.cpp)
-target_link_libraries(ecc_placeopt_native PUBLIC ecc_placedb ieco idm PRIVATE ista_interface icts_interface irt_interface ecc_sta_config)
+target_link_libraries(ecc_placeopt_native PUBLIC ecc_placedb ieco idm
+    PRIVATE ista_interface icts_interface irt_interface ecc_sta_config geometry_builder)
 target_include_directories(ecc_placeopt_native
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${HOME_OPERATION}/iRT/source/module/early_router
     PRIVATE ${HOME_UTILITY}/json ${HOME_THIRDPARTY}/json)
 
 # Dumps the geometry snapshot of a design for comparison with PyPlaceDB.
 add_executable(placedb_dump placedb_dump.cpp)
 target_link_libraries(placedb_dump PRIVATE ecc_placeopt_native)
 
+if(BUILD_TESTING)
+  add_executable(test_placeopt_session_sdk test_placeopt_session_sdk.cpp)
+  target_link_libraries(test_placeopt_session_sdk PRIVATE ecc_placeopt_native geometry_builder)
+  target_compile_options(test_placeopt_session_sdk PRIVATE -UNDEBUG)
+  add_test(NAME test_placeopt_session_sdk COMMAND test_placeopt_session_sdk)
+endif()
+
 # Package config for ecc-placeopt: find_package(EccToolsPlaceopt) with
 # EccToolsPlaceopt_DIR=<ECC-Tools build>/EccToolsPlaceopt. The link closure is
 # taken from the resolved link of placedb_dump (same dependencies as
 # ecc_placeopt_native + ieco), recorded by cmake/WritePlaceoptPackage.cmake.
+set_property(TARGET placedb_dump APPEND PROPERTY LINK_DEPENDS
+    ${PROJECT_SOURCE_DIR}/cmake/WritePlaceoptPackage.cmake
+    ${PROJECT_SOURCE_DIR}/cmake/EccToolsPlaceoptConfig.cmake.in)
 add_custom_command(TARGET placedb_dump POST_BUILD
   COMMAND ${CMAKE_COMMAND}
+          "-DECC_TOOLS_GIT_COMMIT=${ECC_TOOLS_GIT_COMMIT}"
+          -DECC_TOOLS_PLACEOPT_API_VERSION=2
+          -DIECO_HAS_OPENSTA=${IECO_HAS_OPENSTA}
           -DNINJA_FILE=${CMAKE_BINARY_DIR}/build.ninja
           -DBUILD_DIR=${CMAKE_BINARY_DIR}
           -DTEMPLATE=${PROJECT_SOURCE_DIR}/cmake/EccToolsPlaceoptConfig.cmake.in

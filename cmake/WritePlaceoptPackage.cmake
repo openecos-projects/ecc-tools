@@ -1,5 +1,12 @@
 # Write EccToolsPlaceoptConfig.cmake from the placedb_dump link statement in
 # build.ninja (Ninja generator). Link items become absolute paths.
+if(NOT ECC_TOOLS_GIT_COMMIT)
+  execute_process(COMMAND git rev-parse HEAD
+      WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/.."
+      OUTPUT_VARIABLE ECC_TOOLS_GIT_COMMIT
+      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+endif()
+
 file(READ ${NINJA_FILE} ninja)
 string(REGEX MATCH "build [^\n]*bin/placedb_dump: [^\n]*\n([ ][^\n]*\n)*" stmt "${ninja}")
 string(REGEX MATCH "LINK_LIBRARIES = ([^\n]*)" _ "${stmt}")
