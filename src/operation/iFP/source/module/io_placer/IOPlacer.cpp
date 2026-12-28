@@ -132,6 +132,309 @@ PinTracks makeTracks(const EdgeAxis& axis, const RoutingLayer& layer, const Rout
 }
 
 using EdgeTracks = std::array<std::vector<PinTracks>, 4>;
+using EdgeShadows = std::array<std::vector<std::pair<int64_t, int64_t>>, 4>;
+
+double computeRectUnionArea(const std::vector<std::array<int64_t, 4>>& rects)
+{
+  if (rects.empty()) {
+    return 0.0;
+  }
+  std::vector<int64_t> xs;
+  xs.reserve(rects.size() * 2);
+  for (const auto& r : rects) {
+    if (r[2] > r[0] && r[3] > r[1]) {
+      xs.push_back(r[0]);
+      xs.push_back(r[2]);
+    }
+  }
+  if (xs.size() < 2) {
+    return 0.0;
+  }
+  std::sort(xs.begin(), xs.end());
+  xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+  double area = 0.0;
+  std::vector<std::pair<int64_t, int64_t>> ys;
+  ys.reserve(rects.size());
+  for (size_t i = 0; i + 1 < xs.size(); ++i) {
+    const int64_t x0 = xs[i];
+    const int64_t x1 = xs[i + 1];
+    if (x1 <= x0) {
+      continue;
+    }
+    ys.clear();
+    for (const auto& r : rects) {
+      if (r[0] <= x0 && r[2] >= x1 && r[3] > r[1]) {
+        ys.emplace_back(r[1], r[3]);
+      }
+    }
+    if (ys.empty()) {
+      continue;
+    }
+    std::sort(ys.begin(), ys.end());
+    int64_t cur_lo = ys[0].first;
+    int64_t cur_hi = ys[0].second;
+    int64_t covered_y = 0;
+    for (size_t j = 1; j < ys.size(); ++j) {
+      if (ys[j].first <= cur_hi) {
+        cur_hi = std::max(cur_hi, ys[j].second);
+      } else {
+        covered_y += cur_hi - cur_lo;
+        cur_lo = ys[j].first;
+        cur_hi = ys[j].second;
+      }
+    }
+    covered_y += cur_hi - cur_lo;
+    area += static_cast<double>(x1 - x0) * static_cast<double>(covered_y);
+  }
+  return area;
+}
+
+std::vector<const RoutingLayer*> resolveActiveSignalLayers(const Database& db, const Config& config)
+{
+  const auto& layers = db.get_routing_layer_list();
+  const auto& name_map = db.get_routing_layer_name_to_idx_map();
+  if (layers.empty()) {
+    return {};
+  }
+  int32_t bot_idx = -1;
+  int32_t top_idx = -1;
+  if (!config.macro_route_bottom_layer.empty()) {
+    if (const auto it = name_map.find(config.macro_route_bottom_layer); it != name_map.end()) {
+      bot_idx = it->second;
+    }
+  }
+  if (!config.macro_route_top_layer.empty()) {
+    if (const auto it = name_map.find(config.macro_route_top_layer); it != name_map.end()) {
+      top_idx = it->second;
+    }
+  }
+  int32_t max_io_min_width = 0;
+  int32_t min_io_idx = static_cast<int32_t>(layers.size());
+  for (const auto& name : config.io_pin_layer_name_list) {
+    if (const auto it = name_map.find(name); it != name_map.end()) {
+      min_io_idx = std::min(min_io_idx, it->second);
+      max_io_min_width = std::max(max_io_min_width, layers[it->second].get_min_width());
+    }
+  }
+  if (bot_idx < 0) {
+    bot_idx = min_io_idx < static_cast<int32_t>(layers.size()) ? min_io_idx : 0;
+  }
+  if (top_idx < 0 || top_idx < bot_idx) {
+    top_idx = static_cast<int32_t>(layers.size()) - 1;
+    if (max_io_min_width > 0) {
+      while (top_idx > bot_idx && layers[top_idx].get_min_width() > 4 * max_io_min_width) {
+        --top_idx;
+      }
+    }
+  }
+  std::vector<const RoutingLayer*> active;
+  for (int32_t idx = std::max(0, bot_idx); idx <= std::min<int32_t>(top_idx, static_cast<int32_t>(layers.size()) - 1); ++idx) {
+    if (layers[idx].get_prefer_direction() != Direction::kNone) {
+      active.push_back(&layers[idx]);
+    }
+  }
+  return active;
+}
+
+bool macroBlocksPerpendicularEscape(const Database& db, const Instance& inst, const CellMaster& master,
+                                    const std::vector<const RoutingLayer*>& signal_layers, bool edge_is_vertical)
+{
+  const PlanarRect box = inst.get_bounding_rect();
+  const double box_area = static_cast<double>(box.get_width()) * static_cast<double>(box.get_height());
+  const double master_area = static_cast<double>(master.get_width()) * static_cast<double>(master.get_height());
+  if (box_area <= 0.0 || master_area <= 0.0) {
+    return false;
+  }
+  const Direction perp_dir = edge_is_vertical ? Direction::kHorizontal : Direction::kVertical;
+  std::vector<const RoutingLayer*> perp_layers;
+  for (const auto* layer : signal_layers) {
+    if (layer->get_prefer_direction() == perp_dir) {
+      perp_layers.push_back(layer);
+    }
+  }
+  if (perp_layers.empty()) {
+    return false;
+  }
+
+  // Collect master-local OBS/PG obstruction rectangles by layer.
+  std::map<std::string, std::vector<std::array<int64_t, 4>>> obs_by_layer;
+  for (const auto* shapes : {&master.get_obstruction_shapes(), &master.get_obs_only_shapes(), &master.get_pg_pin_shapes()}) {
+    for (const auto& shape : *shapes) {
+      const int64_t x0 = std::min(shape.get_ll_x(), shape.get_ur_x());
+      const int64_t y0 = std::min(shape.get_ll_y(), shape.get_ur_y());
+      const int64_t x1 = std::max(shape.get_ll_x(), shape.get_ur_x());
+      const int64_t y1 = std::max(shape.get_ll_y(), shape.get_ur_y());
+      if (x1 > x0 && y1 > y0) {
+        obs_by_layer[shape.get_layer_name()].push_back({x0, y0, x1, y1});
+      }
+    }
+  }
+
+  // Collect world-coordinate macro routing blockages intersecting this macro by layer.
+  std::map<std::string, std::vector<std::array<int64_t, 4>>> blk_by_layer;
+  for (const auto& blk : db.get_macro_routing_blockage_list()) {
+    const int64_t x0 = std::max<int64_t>(box.get_ll_x(), blk.rect.get_ll_x());
+    const int64_t y0 = std::max<int64_t>(box.get_ll_y(), blk.rect.get_ll_y());
+    const int64_t x1 = std::min<int64_t>(box.get_ur_x(), blk.rect.get_ur_x());
+    const int64_t y1 = std::min<int64_t>(box.get_ur_y(), blk.rect.get_ur_y());
+    if (x1 > x0 && y1 > y0) {
+      blk_by_layer[blk.layer_name].push_back({x0, y0, x1, y1});
+    }
+  }
+
+  if (obs_by_layer.empty() && blk_by_layer.empty()) {
+    return false;
+  }
+
+  constexpr double kBlockedCoverageThreshold = 0.50;
+  for (const auto* layer : perp_layers) {
+    bool layer_blocked = false;
+    if (const auto bit = blk_by_layer.find(layer->get_name()); bit != blk_by_layer.end()) {
+      if (computeRectUnionArea(bit->second) >= kBlockedCoverageThreshold * box_area) {
+        layer_blocked = true;
+      }
+    }
+    if (!layer_blocked) {
+      if (const auto oit = obs_by_layer.find(layer->get_name()); oit != obs_by_layer.end()) {
+        // Inflate OBS/PG shapes by wire clearance (spacing + min_width/2) so dense
+        // PG stripe arrays whose inter-stripe gaps cannot fit a signal track are
+        // accurately recognized as blocking straight-through routing.
+        const int64_t inflate = std::max<int64_t>(0, int64_t{layer->get_spacing()} + layer->get_min_width() / 2);
+        const int64_t mw = master.get_width();
+        const int64_t mh = master.get_height();
+        std::vector<std::array<int64_t, 4>> inflated;
+        inflated.reserve(oit->second.size());
+        for (const auto& r : oit->second) {
+          const int64_t x0 = std::max<int64_t>(0, r[0] - inflate);
+          const int64_t y0 = std::max<int64_t>(0, r[1] - inflate);
+          const int64_t x1 = std::min<int64_t>(mw, r[2] + inflate);
+          const int64_t y1 = std::min<int64_t>(mh, r[3] + inflate);
+          if (x1 > x0 && y1 > y0) {
+            inflated.push_back({x0, y0, x1, y1});
+          }
+        }
+        if (computeRectUnionArea(inflated) >= kBlockedCoverageThreshold * master_area) {
+          layer_blocked = true;
+        }
+      }
+    }
+    if (!layer_blocked) {
+      return false;
+    }
+  }
+  return true;
+}
+
+EdgeShadows collectMacroEdgeShadows(const Database& db, const Config& config, const EdgeTracks& tracks)
+{
+  EdgeShadows shadows;
+  const auto signal_layers = resolveActiveSignalLayers(db, config);
+  if (signal_layers.empty()) {
+    return shadows;
+  }
+  const auto& die = db.get_die();
+  const auto& core = db.get_core();
+  const int64_t dbu = db.get_micron_dbu();
+  const int64_t halo_dbu = dbu > 0 ? std::llround(std::max(0.0, config.macro_placement_halo) * dbu) : 0;
+
+  const std::array<int64_t, 4> core_margins{
+      std::max<int64_t>(0, int64_t{core.get_ll_x()} - die.get_ll_x()),
+      std::max<int64_t>(0, int64_t{die.get_ur_x()} - core.get_ur_x()),
+      std::max<int64_t>(0, int64_t{core.get_ll_y()} - die.get_ll_y()),
+      std::max<int64_t>(0, int64_t{die.get_ur_y()} - core.get_ur_y()),
+  };
+  std::array<int64_t, 4> max_shadow_gap{};
+  std::array<int64_t, 4> half_pin_widths{};
+  for (size_t e = 0; e < 4; ++e) {
+    int64_t min_pitch = std::numeric_limits<int64_t>::max();
+    int64_t max_w = 0;
+    for (const auto& layer : tracks[e]) {
+      min_pitch = std::min(min_pitch, layer.pitch);
+      max_w = std::max<int64_t>(max_w, layer.width);
+    }
+    if (min_pitch == std::numeric_limits<int64_t>::max()) {
+      min_pitch = 0;
+    }
+    max_shadow_gap[e] = std::max<int64_t>(core_margins[e] + std::max<int64_t>(halo_dbu, 20 * min_pitch),
+                                          2 * core_margins[e] + 10 * min_pitch);
+    half_pin_widths[e] = (max_w + 1) / 2;
+  }
+
+  for (const auto& inst : db.get_instance_list()) {
+    if (!inst.get_macro() || !inst.get_placed() || inst.is_delete_instance()) {
+      continue;
+    }
+    const auto mit = db.get_cell_master_map().find(inst.get_master_name());
+    if (mit == db.get_cell_master_map().end()) {
+      continue;
+    }
+    const auto& master = mit->second;
+    if (master.get_pad() || master.get_pad_filler() || master.get_spacer() || master.get_corner()) {
+      continue;
+    }
+    const PlanarRect box = inst.get_bounding_rect();
+    if (box.get_width() <= 0 || box.get_height() <= 0) {
+      continue;
+    }
+    const std::array<int64_t, 4> gaps{
+        int64_t{box.get_ll_x()} - die.get_ll_x(),
+        int64_t{die.get_ur_x()} - box.get_ur_x(),
+        int64_t{box.get_ll_y()} - die.get_ll_y(),
+        int64_t{die.get_ur_y()} - box.get_ur_y(),
+    };
+    const std::array<std::pair<int64_t, int64_t>, 4> spans{
+        std::pair<int64_t, int64_t>{box.get_ll_y(), box.get_ur_y()},
+        std::pair<int64_t, int64_t>{box.get_ll_y(), box.get_ur_y()},
+        std::pair<int64_t, int64_t>{box.get_ll_x(), box.get_ur_x()},
+        std::pair<int64_t, int64_t>{box.get_ll_x(), box.get_ur_x()},
+    };
+    const bool blocks_vertical_edge = macroBlocksPerpendicularEscape(db, inst, master, signal_layers, true);
+    const bool blocks_horizontal_edge = macroBlocksPerpendicularEscape(db, inst, master, signal_layers, false);
+    for (size_t e = 0; e < 4; ++e) {
+      if (tracks[e].empty()) {
+        continue;
+      }
+      const bool blocks = (e < 2) ? blocks_vertical_edge : blocks_horizontal_edge;
+      if (!blocks || gaps[e] > max_shadow_gap[e]) {
+        continue;
+      }
+      shadows[e].emplace_back(spans[e].first - half_pin_widths[e], spans[e].second + half_pin_widths[e]);
+    }
+  }
+
+  for (auto& intervals : shadows) {
+    if (intervals.size() <= 1) {
+      continue;
+    }
+    std::sort(intervals.begin(), intervals.end());
+    std::vector<std::pair<int64_t, int64_t>> merged;
+    merged.push_back(intervals.front());
+    for (size_t i = 1; i < intervals.size(); ++i) {
+      if (intervals[i].first <= merged.back().second) {
+        merged.back().second = std::max(merged.back().second, intervals[i].second);
+      } else {
+        merged.push_back(intervals[i]);
+      }
+    }
+    intervals.swap(merged);
+  }
+  return shadows;
+}
+
+bool hasAnyShadow(const EdgeShadows& shadows)
+{
+  return std::ranges::any_of(shadows, [](const auto& intervals) { return !intervals.empty(); });
+}
+
+int64_t shadowEscapeDistance(int64_t coord, const std::vector<std::pair<int64_t, int64_t>>& intervals)
+{
+  for (const auto& [lo, hi] : intervals) {
+    if (coord >= lo && coord <= hi) {
+      return std::min(coord - lo, hi - coord);
+    }
+  }
+  return -1;
+}
 
 EdgeTracks buildTracks(bool from_file)
 {
@@ -225,50 +528,167 @@ std::vector<PinShape> placeIOPinsFromFile(const EdgeTracks& tracks, size_t signa
   return shapes;
 }
 
-std::vector<PinShape> autoPlacePins(EdgeTracks& tracks, const std::vector<IOPin*>& pins)
+std::vector<PinShape> autoPlacePins(EdgeTracks& tracks, const std::vector<IOPin*>& pins, const EdgeShadows& shadows)
 {
-  std::array<int64_t, 4> slots{}, counts{};
-  int64_t total = 0;
-  for (size_t i = 0; i < tracks.size(); ++i) {
-    for (const auto& layer : tracks[i]) {
-      slots[i] += layer.capacity();
+  if (!hasAnyShadow(shadows)) {
+    std::array<int64_t, 4> slots{}, counts{};
+    int64_t total = 0;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+      for (const auto& layer : tracks[i]) {
+        slots[i] += layer.capacity();
+      }
+      total += slots[i];
     }
-    total += slots[i];
+    const int64_t num = pins.size();
+    if (num > total) {
+      FPLOG.error(Loc::current(), "IO pins exceed legal track capacity (", num, " pins, ", total, " slots).");
+    }
+    int64_t remaining = num;
+    for (size_t i = 0; i < counts.size(); ++i) {
+      counts[i] = static_cast<int64_t>(static_cast<long double>(num) * slots[i] / total);
+      remaining -= counts[i];
+    }
+    for (size_t i = 0; remaining > 0; i = (i + 1) % counts.size()) {
+      if (counts[i] < slots[i]) {
+        ++counts[i];
+        --remaining;
+      }
+    }
+    std::vector<PinShape> shapes;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+      auto& layers = tracks[i];
+      for (size_t j = 0; counts[i] > 0; j = (j + 1) % layers.size()) {
+        if (layers[j].count < layers[j].capacity()) {
+          ++layers[j].count;
+          --counts[i];
+        }
+      }
+      for (const auto& layer : layers) {
+        const int64_t n = layer.count;
+        if (!n) {
+          continue;
+        }
+        const auto span = std::min(layer.capacity() - 1, (n - 1) * 10);
+        const int64_t start = n == 1 ? layer.capacity() / 2 : (layer.capacity() - 1 - span) / 2;
+        for (int64_t j = 0; j < n; ++j) {
+          const int64_t index = n == 1 ? start : start + j * (span / (n - 1)) + std::min(j, span % (n - 1));
+          shapes.push_back(layer.shape(*pins[shapes.size()], layer.first + index * layer.stride));
+        }
+      }
+    }
+    return shapes;
   }
-  const int64_t num = pins.size();
+
+  // Partition each (edge, layer)'s legal track coordinates into unobstructed
+  // (clear) slots and macro-shadowed slots, preferring clear slots first.
+  struct LayerSlots
+  {
+    std::vector<int64_t> clear_coords;
+    std::vector<std::pair<int64_t, int64_t>> shadow_coords;  // (escape_dist, coord)
+    int64_t clear_count = 0;
+    int64_t shadow_count = 0;
+  };
+  std::array<std::vector<LayerSlots>, 4> edge_slots;
+  std::array<int64_t, 4> clear_slots_by_edge{}, shadow_slots_by_edge{};
+  int64_t total_clear = 0;
+  int64_t total_shadow = 0;
+  for (size_t e = 0; e < tracks.size(); ++e) {
+    edge_slots[e].resize(tracks[e].size());
+    for (size_t l = 0; l < tracks[e].size(); ++l) {
+      const auto& layer = tracks[e][l];
+      const int64_t cap = layer.capacity();
+      auto& ls = edge_slots[e][l];
+      ls.clear_coords.reserve(static_cast<size_t>(cap));
+      for (int64_t k = 0; k < cap; ++k) {
+        const int64_t coord = layer.first + k * layer.stride;
+        const int64_t dist = shadowEscapeDistance(coord, shadows[e]);
+        if (dist < 0) {
+          ls.clear_coords.push_back(coord);
+        } else {
+          ls.shadow_coords.emplace_back(dist, coord);
+        }
+      }
+      std::sort(ls.shadow_coords.begin(), ls.shadow_coords.end());
+      clear_slots_by_edge[e] += static_cast<int64_t>(ls.clear_coords.size());
+      shadow_slots_by_edge[e] += static_cast<int64_t>(ls.shadow_coords.size());
+    }
+    total_clear += clear_slots_by_edge[e];
+    total_shadow += shadow_slots_by_edge[e];
+  }
+
+  const int64_t num = static_cast<int64_t>(pins.size());
+  const int64_t total = total_clear + total_shadow;
   if (num > total) {
     FPLOG.error(Loc::current(), "IO pins exceed legal track capacity (", num, " pins, ", total, " slots).");
   }
-  int64_t remaining = num;
-  for (size_t i = 0; i < counts.size(); ++i) {
-    counts[i] = static_cast<int64_t>(static_cast<long double>(num) * slots[i] / total);
-    remaining -= counts[i];
-  }
-  for (size_t i = 0; remaining > 0; i = (i + 1) % counts.size()) {
-    if (counts[i] < slots[i]) {
-      ++counts[i];
-      --remaining;
+
+  auto distribute = [](int64_t demand, const std::array<int64_t, 4>& cap_by_edge, int64_t total_cap) {
+    std::array<int64_t, 4> alloc{};
+    if (demand <= 0 || total_cap <= 0) {
+      return alloc;
     }
-  }
+    int64_t remaining = demand;
+    for (size_t e = 0; e < alloc.size(); ++e) {
+      alloc[e] = std::min(cap_by_edge[e], static_cast<int64_t>(static_cast<long double>(demand) * cap_by_edge[e] / total_cap));
+      remaining -= alloc[e];
+    }
+    for (size_t e = 0; remaining > 0; e = (e + 1) % alloc.size()) {
+      if (alloc[e] < cap_by_edge[e]) {
+        ++alloc[e];
+        --remaining;
+      }
+    }
+    return alloc;
+  };
+
+  const int64_t clear_demand = std::min(num, total_clear);
+  const int64_t shadow_demand = num - clear_demand;
+  const auto clear_counts = distribute(clear_demand, clear_slots_by_edge, total_clear);
+  const auto shadow_counts = distribute(shadow_demand, shadow_slots_by_edge, total_shadow);
+
+  FPLOG.info(Loc::current(), "IOPlacer macro-shadow avoidance: pins=", num, ", clear_slots=", total_clear, ", shadowed_slots=", total_shadow,
+             ", placed_clear=", clear_demand, ", placed_shadowed=", shadow_demand);
+
   std::vector<PinShape> shapes;
-  for (size_t i = 0; i < tracks.size(); ++i) {
-    auto& layers = tracks[i];
-    for (size_t j = 0; counts[i] > 0; j = (j + 1) % layers.size()) {
-      if (layers[j].count < layers[j].capacity()) {
-        ++layers[j].count;
-        --counts[i];
+  shapes.reserve(pins.size());
+  for (size_t e = 0; e < tracks.size(); ++e) {
+    auto& layers = tracks[e];
+    auto& slots = edge_slots[e];
+    int64_t rem_clear = clear_counts[e];
+    for (size_t l = 0; rem_clear > 0; l = (l + 1) % layers.size()) {
+      if (slots[l].clear_count < static_cast<int64_t>(slots[l].clear_coords.size())) {
+        ++slots[l].clear_count;
+        --rem_clear;
       }
     }
-    for (const auto& layer : layers) {
-      const int64_t n = layer.count;
-      if (!n) {
-        continue;
+    int64_t rem_shadow = shadow_counts[e];
+    for (size_t l = 0; rem_shadow > 0; l = (l + 1) % layers.size()) {
+      if (slots[l].shadow_count < static_cast<int64_t>(slots[l].shadow_coords.size())) {
+        ++slots[l].shadow_count;
+        --rem_shadow;
       }
-      const auto span = std::min(layer.capacity() - 1, (n - 1) * 10);
-      const int64_t start = n == 1 ? layer.capacity() / 2 : (layer.capacity() - 1 - span) / 2;
-      for (int64_t j = 0; j < n; ++j) {
-        const int64_t index = n == 1 ? start : start + j * (span / (n - 1)) + std::min(j, span % (n - 1));
-        shapes.push_back(layer.shape(*pins[shapes.size()], layer.first + index * layer.stride));
+    }
+    for (size_t l = 0; l < layers.size(); ++l) {
+      const auto& layer = layers[l];
+      const auto& ls = slots[l];
+      std::vector<int64_t> chosen;
+      chosen.reserve(static_cast<size_t>(ls.clear_count + ls.shadow_count));
+      if (ls.clear_count > 0) {
+        const int64_t cap = static_cast<int64_t>(ls.clear_coords.size());
+        const int64_t n = ls.clear_count;
+        const int64_t span = std::min(cap - 1, (n - 1) * 10);
+        const int64_t start = n == 1 ? cap / 2 : (cap - 1 - span) / 2;
+        for (int64_t j = 0; j < n; ++j) {
+          const int64_t index = n == 1 ? start : start + j * (span / (n - 1)) + std::min(j, span % (n - 1));
+          chosen.push_back(ls.clear_coords[static_cast<size_t>(index)]);
+        }
+      }
+      for (int64_t j = 0; j < ls.shadow_count; ++j) {
+        chosen.push_back(ls.shadow_coords[static_cast<size_t>(j)].second);
+      }
+      std::sort(chosen.begin(), chosen.end());
+      for (int64_t coord : chosen) {
+        shapes.push_back(layer.shape(*pins[shapes.size()], coord));
       }
     }
   }
@@ -487,7 +907,8 @@ void IOPlacer::placePins(bool from_file)
     FPLOG.error(Loc::current(), "Invalid micron DBU for IO pins.");
   }
   auto tracks = buildTracks(from_file);
-  auto shapes = from_file ? placeIOPinsFromFile(tracks, signals.size()) : autoPlacePins(tracks, signals);
+  const auto shadows = from_file ? EdgeShadows{} : collectMacroEdgeShadows(db, FPDM.getConfig(), tracks);
+  auto shapes = from_file ? placeIOPinsFromFile(tracks, signals.size()) : autoPlacePins(tracks, signals, shadows);
   checkPinSpacing(shapes);
   buildNetIOPinIndex();
   for (const auto& [pin, layer, rect, x, y, spacing] : shapes) {

@@ -231,7 +231,12 @@ double GRMazeCostContext::getLengthWeight(const GRParams& params) const
 double GRMazeCostContext::getReweightedLengthWeight(const GRNet& net, const GRParams& params, const GRTree& tree) const
 {
   double length_weight = getLengthWeight(params);
-  double reference_length_um = getReferenceLength(net.get_origin_net()->get_net_idx());
+  const int32_t net_idx = net.get_origin_net() ? net.get_origin_net()->get_net_idx() : -1;
+  double reference_length_um = (net_idx >= 0 && static_cast<size_t>(net_idx) < reference_length_um_list_.size()
+                                && reference_length_um_list_[static_cast<size_t>(net_idx)] > 0.0)
+                                   ? reference_length_um_list_[static_cast<size_t>(net_idx)]
+                                   : std::max(unit_length_um_,
+                                              static_cast<double>(net.get_bbox().getXSize() + net.get_bbox().getYSize()) * unit_length_um_);
   double ratio = getTreeLength(tree) / reference_length_um;
   if (params.maze_detour_ratio_weight == 0.0 || ratio <= params.maze_detour_ratio_reweight_start) {
     return length_weight;
@@ -249,7 +254,12 @@ double GRMazeCostContext::getTreeCost(const GRGridGraph& grid, const GRNet& net,
   double length_um = getTreeLength(tree);
   double length_cost = length_weight * length_um;
   if (params.maze_detour_ratio_weight > 0.0) {
-    double reference_length_um = getReferenceLength(net.get_origin_net()->get_net_idx());
+    const int32_t net_idx = net.get_origin_net() ? net.get_origin_net()->get_net_idx() : -1;
+    double reference_length_um = (net_idx >= 0 && static_cast<size_t>(net_idx) < reference_length_um_list_.size()
+                                  && reference_length_um_list_[static_cast<size_t>(net_idx)] > 0.0)
+                                     ? reference_length_um_list_[static_cast<size_t>(net_idx)]
+                                     : std::max(unit_length_um_,
+                                                static_cast<double>(net.get_bbox().getXSize() + net.get_bbox().getYSize()) * unit_length_um_);
     double excess = std::max(0.0, length_um / reference_length_um - params.maze_detour_ratio_free);
     double scale = mazeLengthCostScale(params);
     double ratio_cost = scale * params.maze_detour_ratio_weight * std::pow(excess, params.maze_detour_ratio_power);

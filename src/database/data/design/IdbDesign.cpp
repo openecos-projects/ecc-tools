@@ -555,10 +555,12 @@ bool IdbDesign::disconnectPinFromNet(IdbPin* pin)
   IdbInstance* instance = pin->get_instance();
   if (instance != nullptr) {
     bool keep_instance = false;
-    for (auto* net_pin : net->get_instance_pin_list()->get_pin_list()) {
-      if (net_pin != nullptr && net_pin->get_instance() == instance) {
-        keep_instance = true;
-        break;
+    if (auto* inst_pins = instance->get_existing_pin_list(); inst_pins != nullptr) {
+      for (auto* inst_pin : inst_pins->get_pin_list()) {
+        if (inst_pin != nullptr && inst_pin != pin && inst_pin->get_net() == net) {
+          keep_instance = true;
+          break;
+        }
       }
     }
     if (!keep_instance) {
@@ -784,10 +786,12 @@ bool IdbDesign::disconnectPinFromSpecialNet(IdbPin* pin)
   IdbInstance* instance = pin->get_instance();
   if (instance != nullptr) {
     bool keep_instance = false;
-    for (auto* net_pin : net->get_instance_pin_list()->get_pin_list()) {
-      if (net_pin != nullptr && net_pin->get_instance() == instance) {
-        keep_instance = true;
-        break;
+    if (auto* inst_pins = instance->get_existing_pin_list(); inst_pins != nullptr) {
+      for (auto* inst_pin : inst_pins->get_pin_list()) {
+        if (inst_pin != nullptr && inst_pin != pin && inst_pin->get_special_net() == net) {
+          keep_instance = true;
+          break;
+        }
       }
     }
     if (!keep_instance) {
@@ -919,7 +923,7 @@ int32_t IdbDesign::materializeSpecialNetWildcardPins(IdbSpecialNet* net)
   }
 
   std::unordered_set<std::string> wildcard_terms(net->get_pin_string_list().begin(), net->get_pin_string_list().end());
-  std::unordered_map<std::string, std::vector<IdbPin*>> pins_by_term;
+  int32_t number = 0;
 
   for (auto* instance : _instance_list->get_instance_list()) {
     if (instance == nullptr || instance->get_pin_list() == nullptr) {
@@ -929,22 +933,13 @@ int32_t IdbDesign::materializeSpecialNetWildcardPins(IdbSpecialNet* net)
       if (pin == nullptr || pin->get_term() == nullptr) {
         continue;
       }
-      const std::string term_name = pin->get_term_name();
-      if (wildcard_terms.find(term_name) != wildcard_terms.end()) {
-        pins_by_term[term_name].emplace_back(pin);
+      if (pin->get_special_net() == net) {
+        continue;
       }
-    }
-  }
-
-  int32_t number = 0;
-  for (const auto& term : wildcard_terms) {
-    auto iter = pins_by_term.find(term);
-    if (iter == pins_by_term.end()) {
-      continue;
-    }
-    for (auto* pin : iter->second) {
-      if (!net->has_instance_pin(pin) && connectPinToSpecialNet(pin, net)) {
-        ++number;
+      if (wildcard_terms.find(pin->get_term()->get_name()) != wildcard_terms.end()) {
+        if (!net->has_instance_pin(pin) && connectPinToSpecialNet(pin, net)) {
+          ++number;
+        }
       }
     }
   }
@@ -952,9 +947,9 @@ int32_t IdbDesign::materializeSpecialNetWildcardPins(IdbSpecialNet* net)
   return number;
 }
 
-int32_t IdbDesign::materializeAllSpecialNetWildcardPins()
+int32_t IdbDesign::materializeSpecialNetWildcardPinsForInstances(const std::vector<IdbInstance*>& instances)
 {
-  if (_special_net_list == nullptr || _instance_list == nullptr) {
+  if (_special_net_list == nullptr || instances.empty()) {
     return 0;
   }
 
@@ -973,7 +968,7 @@ int32_t IdbDesign::materializeAllSpecialNetWildcardPins()
   }
 
   int32_t number = 0;
-  for (auto* instance : _instance_list->get_instance_list()) {
+  for (auto* instance : instances) {
     if (instance == nullptr || instance->get_pin_list() == nullptr) {
       continue;
     }
@@ -981,12 +976,16 @@ int32_t IdbDesign::materializeAllSpecialNetWildcardPins()
       if (pin == nullptr || pin->get_term() == nullptr) {
         continue;
       }
-      auto iter = nets_by_term.find(pin->get_term_name());
+      auto iter = nets_by_term.find(pin->get_term()->get_name());
       if (iter == nets_by_term.end()) {
         continue;
       }
+      IdbSpecialNet* current_snet = pin->get_special_net();
       for (auto* net : iter->second) {
-        if (net != nullptr && !net->has_instance_pin(pin) && connectPinToSpecialNet(pin, net)) {
+        if (net == nullptr || current_snet == net) {
+          continue;
+        }
+        if (!net->has_instance_pin(pin) && connectPinToSpecialNet(pin, net)) {
           ++number;
           break;
         }
@@ -995,6 +994,14 @@ int32_t IdbDesign::materializeAllSpecialNetWildcardPins()
   }
 
   return number;
+}
+
+int32_t IdbDesign::materializeAllSpecialNetWildcardPins()
+{
+  if (_special_net_list == nullptr || _instance_list == nullptr) {
+    return 0;
+  }
+  return materializeSpecialNetWildcardPinsForInstances(_instance_list->get_instance_list());
 }
 
 bool IdbDesign::removeSpecialNetSafe(const std::string& net_name)

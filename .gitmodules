@@ -1,0 +1,4 @@
+[submodule "src/third_party/OpenSTA"]
+	path = src/third_party/OpenSTA
+	url = https://github.com/zhaoxueyan1/OpenSTA.git
+	branch = feat/ieco-opt

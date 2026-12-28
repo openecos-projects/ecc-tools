@@ -564,6 +564,172 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
   return passed;
 }
 
+bool testAutoPinMacroShadowAvoidance(idb::IdbLayout& layout)
+{
+  auto init_macro_pin_case = [&](int32_t die_w, int32_t die_h, int32_t pin_count) {
+    auto& db = FPDM.getDatabase();
+    db = Database();
+    db.set_micron_dbu(1000);
+    db.get_die().set_rect(0, 0, die_w, die_h);
+    db.get_core().set_rect(2000, 2000, die_w - 2000, die_h - 2000);
+    auto& config = FPDM.getConfig();
+    config = Config();
+    config.io_placer_mode = IOPlacerMode::kIOPin;
+    config.io_pin_layer_name_list = {"M3", "M4"};
+    config.macro_placement_halo = 3.0;
+    config.macro_route_bottom_layer = "M2";
+    config.macro_route_top_layer = "M5";
+    for (const auto& [name, dir] :
+         std::array<std::pair<const char*, Direction>, 4>{{{"M2", Direction::kVertical}, {"M3", Direction::kHorizontal}, {"M4", Direction::kVertical}, {"M5", Direction::kHorizontal}}}) {
+      auto* idb_layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(name, "ROUTING"));
+      auto table = std::make_shared<idb::IdbLayerSpacingTable>();
+      auto parallel = std::make_shared<idb::IdbParallelSpacingTable>(1, 1);
+      parallel->set_width(0, 0);
+      parallel->set_parallel_length(0, 0);
+      parallel->set_spacing(0, 0, 100);
+      table->set_parallel(parallel);
+      idb_layer->set_spacing_table(table);
+
+      db.get_routing_layer_name_to_idx_map()[name] = static_cast<int32_t>(db.get_routing_layer_list().size());
+      auto& layer = db.get_routing_layer_list().emplace_back();
+      layer.set_name(name);
+      layer.set_prefer_direction(dir);
+      layer.set_prefer_track_pitch(200);
+      layer.set_min_width(100);
+      layer.set_min_area(50000);
+      layer.set_spacing(100);
+    }
+    for (int32_t i = 0; i < pin_count; ++i) {
+      const std::string name = "p" + std::to_string(i);
+      db.get_io_pin_name_to_idx_map()[name] = i;
+      auto& pin = db.get_io_pin_list().emplace_back();
+      pin.set_name(name);
+    }
+  };
+
+  auto add_blocking_macro = [&](const std::string& inst_name, const std::string& master_name, int32_t x, int32_t y, int32_t w, int32_t h,
+                                bool add_m5_blockage) {
+    auto& db = FPDM.getDatabase();
+    auto& master = db.get_cell_master_map()[master_name];
+    master.set_name(master_name);
+    master.set_width(w);
+    master.set_height(h);
+    master.set_block(true);
+    std::vector<InstancePinShape> obs;
+    for (const char* lname : {"M2", "M3", "M4"}) {
+      InstancePinShape s;
+      s.set_layer_name(lname);
+      s.set_rect(0, 0, w, h);
+      obs.push_back(s);
+    }
+    master.set_obs_only_shapes(obs);
+
+    db.get_instance_name_to_idx_map()[inst_name] = static_cast<int32_t>(db.get_instance_list().size());
+    auto& inst = db.get_instance_list().emplace_back();
+    inst.set_name(inst_name);
+    inst.set_master_name(master_name);
+    inst.set_macro(true);
+    inst.set_placed(true);
+    inst.set_fixed(true);
+    inst.set_coord(x, y);
+    inst.set_bounding_rect(x, y, x + w, y + h);
+    if (add_m5_blockage) {
+      db.get_macro_routing_blockage_list().push_back({"M5", PlanarRect(x, y, x + w, y + h), true});
+    }
+  };
+
+  // Case 1: Bit-identical preservation when no macro shadows any die edge
+  // (no macro vs macro placed deep inside the core far from all edges).
+  init_macro_pin_case(100000, 100000, 40);
+  FPIP.placeAuto();
+  std::vector<std::tuple<std::string, int32_t, int32_t>> baseline;
+  for (const auto& pin : FPDM.getDatabase().get_io_pin_list()) {
+    baseline.emplace_back(pin.get_new_port_list().front().get_layer_name(), pin.get_x(), pin.get_y());
+  }
+  init_macro_pin_case(100000, 100000, 40);
+  add_blocking_macro("u_center", "SRAM_SMALL", 35000, 35000, 20000, 20000, true);
+  FPIP.placeAuto();
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    const auto& pin = FPDM.getDatabase().get_io_pin_list()[i];
+    const auto cur = std::make_tuple(pin.get_new_port_list().front().get_layer_name(), pin.get_x(), pin.get_y());
+    if (!check(cur == baseline[i], "Interior macro far from edges must preserve bit-identical IO pin placement")) {
+      return false;
+    }
+  }
+
+  // Case 2: Wide macro flush against BOTTOM edge (plus striped-PG top-left macro
+  // whose raw metal area is <50% but inter-stripe gaps cannot fit a signal track)
+  // must not trap any IO pins behind either macro.
+  init_macro_pin_case(100000, 100000, 80);
+  add_blocking_macro("u_bot", "SRAM_BOT", 3000, 2000, 94000, 20000, true);
+  {
+    auto& db = FPDM.getDatabase();
+    auto& master = db.get_cell_master_map()["SRAM_TOP_STRIPED"];
+    master.set_name("SRAM_TOP_STRIPED");
+    master.set_width(40000);
+    master.set_height(20000);
+    master.set_block(true);
+    std::vector<InstancePinShape> obs;
+    for (const char* lname : {"M2", "M3"}) {
+      InstancePinShape s;
+      s.set_layer_name(lname);
+      s.set_rect(0, 0, 40000, 20000);
+      obs.push_back(s);
+    }
+    // Dense M4 vertical PG bars (width 150, gap 250 -> 37.5% raw area, 100% track-blocked
+    // because min_width 100 + 2*spacing 100 = 300 > 250 gap).
+    for (int32_t sx = 0; sx < 40000; sx += 400) {
+      InstancePinShape s;
+      s.set_layer_name("M4");
+      s.set_rect(sx, 0, std::min(40000, sx + 150), 20000);
+      obs.push_back(s);
+    }
+    master.set_obs_only_shapes(obs);
+    db.get_instance_name_to_idx_map()["u_top"] = static_cast<int32_t>(db.get_instance_list().size());
+    auto& inst = db.get_instance_list().emplace_back();
+    inst.set_name("u_top");
+    inst.set_master_name("SRAM_TOP_STRIPED");
+    inst.set_macro(true);
+    inst.set_placed(true);
+    inst.set_fixed(true);
+    inst.set_coord(2000, 78000);
+    inst.set_bounding_rect(2000, 78000, 42000, 98000);
+    db.get_macro_routing_blockage_list().push_back({"M5", PlanarRect(2000, 78000, 42000, 98000), true});
+  }
+  FPIP.placeAuto();
+  for (const auto& pin : FPDM.getDatabase().get_io_pin_list()) {
+    const int32_t x = pin.get_x();
+    const int32_t y = pin.get_y();
+    const bool on_bot = y < 1000;
+    const bool on_top = y > 99000;
+    const bool on_left = x < 1000;
+    const bool on_right = x > 99000;
+    if (!check(!(on_bot && x >= 3000 && x <= 97000), "Bottom IO pin trapped behind bottom macro at x=" + std::to_string(x))) {
+      return false;
+    }
+    if (!check(!(on_top && x >= 2000 && x <= 42000), "Top IO pin trapped behind top-left macro at x=" + std::to_string(x))) {
+      return false;
+    }
+    if (!check(!(on_left && ((y >= 2000 && y <= 22000) || (y >= 78000 && y <= 98000))),
+               "Left IO pin trapped behind edge-adjacent macro at y=" + std::to_string(y))) {
+      return false;
+    }
+    if (!check(!(on_right && y >= 2000 && y <= 22000), "Right IO pin trapped behind bottom macro at y=" + std::to_string(y))) {
+      return false;
+    }
+  }
+
+  // Case 3: Graceful fallback when pins exceed unobstructed capacity (uses all clear slots first, then nearest shadow slots).
+  init_macro_pin_case(20000, 20000, 120);
+  add_blocking_macro("u_full", "SRAM_FULL", 2000, 2000, 16000, 16000, true);
+  FPIP.placeAuto();
+  int32_t placed = 0;
+  for (const auto& pin : FPDM.getDatabase().get_io_pin_list()) {
+    placed += pin.get_placed() ? 1 : 0;
+  }
+  return check(placed == 120, "Macro-shadow fallback must still place all 120 pins when total perimeter capacity suffices");
+}
+
 bool testSignalPins(const std::string& directory)
 {
   idb::IdbLefService lef;
@@ -572,6 +738,7 @@ bool testSignalPins(const std::string& directory)
   IOPlacer::initInst();
   bool passed = testAutoPinSpacing(*lef.get_layout());
   passed = testPinPlacementFile(directory, *lef.get_layout()) && passed;
+  passed = testAutoPinMacroShadowAvoidance(*lef.get_layout()) && passed;
   IOPlacer::destroyInst();
   dmInst->set_idb_lef_service(previous_lef);
   return passed;

@@ -453,6 +453,7 @@ class ExactEgrSession
   ExactEgrSession& operator=(ExactEgrSession&&) noexcept;
 
   // Construct a session from the active iDB design or an explicit design specification.
+  static ExactEgrDesignSpec extractSpecFromIdb(const ExactEgrConfig& cfg = {});
   static std::unique_ptr<ExactEgrSession> fromIdb(const ExactEgrConfig& cfg = {});
   static std::unique_ptr<ExactEgrSession> fromSpec(const ExactEgrDesignSpec& spec, const ExactEgrConfig& cfg = {});
 
@@ -476,12 +477,27 @@ class ExactEgrSession
   ExactEgrCongestionView queryCongestion(const ExactEgrBBox* roi = nullptr) const;
 
   // Reroute overflowing nets intersecting the given ROI.
-  ExactEgrRepairStats repairLocalOverflow(const ExactEgrBBox& roi, int32_t max_nets = 256);
+  // If `pre_repair_routes_out` is non-null, appends each candidate net's pre-repair route
+  // before mutating it so transaction callers can journal collateral rollback state.
+  ExactEgrRepairStats repairLocalOverflow(const ExactEgrBBox& roi, int32_t max_nets = 256,
+                                          std::vector<ExactEgrNetRoute>* pre_repair_routes_out = nullptr);
 
   // Recompute grid usage from committed routes and verify zero drift.
   bool verifyUsageZeroDrift(int64_t* max_abs_diff = nullptr, int32_t* negative_edges = nullptr) const;
 
   std::vector<int16_t> usageSnapshot() const;
+
+  // Export full internal route record for exact rollback snapshots.
+  ExactEgrNetRoute exportNetRoute(int32_t net_id) const;
+
+  // Bit-exact restore of saved routes and removal of nets created after snapshot.
+  bool restoreNetRoutes(const std::vector<ExactEgrNetRoute>& saved_routes,
+                        const std::vector<int32_t>& remove_net_ids);
+
+  // Fast read-only congestion and demand checksum queries.
+  double totalOverflowTracks() const;
+  float cellOverflowAt(int32_t x_dbu, int32_t y_dbu) const;
+  uint64_t usageChecksum() const;
 
  private:
   struct Impl;

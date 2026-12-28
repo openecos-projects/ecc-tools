@@ -61,25 +61,25 @@ class ReadLiberty
   ReadLiberty(LibertyLibrary& liberty, const Network& network) : _liberty(liberty), _network(network) {}
   void read(const std::vector<std::string>& min_lib_paths = {}, std::shared_ptr<const idm::RawLibertyGeneration> generation = {});
   bool readMetadataFromIdb(std::shared_ptr<const idm::RawLibertyGeneration> generation = {});
+  using MasterCounts = std::map<std::string, int32_t>;
   void readPort(LibertyCell& timing_cell, idb::LibPort* lib_port);
   LogicExpression readLogicExpression(const std::string& expression_string);
+  void readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts = {});
+  LibertyCell readCell(idb::LibCell* lib_cell);
+  void readCellArcs(LibertyCell& timing_cell, idb::LibArcSet* lib_arc_set);
 
  private:
   LibertyLibrary& _liberty;
   const Network& _network;
   void readCells(const std::vector<idb::LibLibrary*>& lib_list, const std::vector<std::string>& min_lib_paths);
   void checkCellReferences() const;
-  using MasterCounts = std::map<std::string, int32_t>;
-  void readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
   idb::LibLibrary* findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
   TimingCapacitiveUnit capacitanceUnit(idb::LibLibrary* lib_library);
   TimingResistanceUnit resistanceUnit(idb::LibLibrary* lib_library);
   TimingTimeUnit timeUnit(idb::LibLibrary* lib_library);
-  LibertyCell readCell(idb::LibCell* lib_cell);
   void readClockChecks(LibertyCell& cell, idb::LibPort* port);
   void readLogicTerms(LogicExpression& logic_expression, LibertyExpr* liberty_expr);
   LogicOperationType logicOperation(const int32_t liberty_expr_op);
-  void readCellArcs(LibertyCell& timing_cell, idb::LibArcSet* lib_arc_set);
   bool isSdfDelayArc(idb::LibArc* lib_arc);
   bool isSdfCheckArc(idb::LibArc* lib_arc);
   TimingCellArc readDelayArc(idb::LibArcSet* lib_arc_set);

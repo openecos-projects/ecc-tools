@@ -131,7 +131,7 @@ add_test(NAME ista_arc_binding COMMAND test_ista_arc_binding)
 set_tests_properties(ista_arc_binding PROPERTIES TIMEOUT 30)
 
 add_executable(test_ista_logic EXCLUDE_FROM_ALL sim_test.cpp)
-target_link_libraries(test_ista_logic PRIVATE ista_logic_simulator)
+target_link_libraries(test_ista_logic PRIVATE ista_logic_simulator ista_reader)
 add_test(NAME ista_logic_simulator COMMAND test_ista_logic)
 set_tests_properties(ista_logic_simulator PROPERTIES TIMEOUT 30)
 
@@ -380,6 +380,11 @@ add_test(NAME ista_clock_waveform COMMAND test_ista_clock_waveform)
 add_executable(test_ista_shared_sdc EXCLUDE_FROM_ALL shared_sdc_test.cpp)
 target_link_libraries(test_ista_shared_sdc PRIVATE ista_sdc_frontend ista_data_manager)
 add_test(NAME ista_shared_sdc COMMAND test_ista_shared_sdc)
+
+add_executable(test_ista_clock_source_export EXCLUDE_FROM_ALL clock_source_export_test.cpp)
+target_link_libraries(test_ista_clock_source_export PRIVATE ista_data_exporter ista_sdc_frontend ista_data_manager)
+add_test(NAME ista_clock_source_export COMMAND test_ista_clock_source_export)
+set_tests_properties(ista_clock_source_export PROPERTIES TIMEOUT 30)
 
 add_executable(test_ista_check_slew_order EXCLUDE_FROM_ALL check_slew_order_test.cpp)
 target_link_libraries(test_ista_check_slew_order PRIVATE ista_delay_calculator ista_data_manager)

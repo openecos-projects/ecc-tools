@@ -677,8 +677,10 @@ auto FastSTA::buildContextImpl(const FastStaBuildInput& input, std::optional<Fas
   // loop-closing edges were disabled so propagation on the acyclic remainder
   // is well defined. Surface it because timing inside the loop is undefined.
   warnCombinationalLoopIfPresent(*context);
-  if (input.require_power && !FastStaPower::update(*context)) {
-    return FastStaBuildResult{.failure_reason = "power_analysis_unavailable:" + context->clock_name};
+  if (input.require_power || input.optional_power) {
+    if (!FastStaPower::update(*context) && input.require_power) {
+      return FastStaBuildResult{.failure_reason = "power_analysis_unavailable:" + context->clock_name};
+    }
   }
 
   const auto context_id = _contexts->contexts.size();
@@ -836,10 +838,12 @@ auto FastSTA::synchronizeClockContextImpl(FastStaContextId pending_id, const Fas
     if (!failure) {
       context->logic_preparation = logic_preparation;
     }
-    if (!failure
-        && (!FastStaTiming::update(*context, input.defer_logic_timing, original.cold_state.get(), compact_timing)
-            || (input.require_power && !FastStaPower::update(*context)))) {
-      failure = "clock_source_normalization_analysis_failed:" + context->timing_summary.fallback_reason;
+    if (!failure) {
+      const bool timed = FastStaTiming::update(*context, input.defer_logic_timing, original.cold_state.get(), compact_timing);
+      const bool power_ok = (!input.require_power && !input.optional_power) || FastStaPower::update(*context) || !input.require_power;
+      if (!timed || !power_ok) {
+        failure = "clock_source_normalization_analysis_failed:" + context->timing_summary.fallback_reason;
+      }
     }
     if (failure) {
       original.swap(*context);
@@ -967,7 +971,7 @@ auto FastSTA::synchronizeClockContextImpl(FastStaContextId pending_id, const Fas
   for (const auto id : region.node_ids) {
     if (id < context->input_node_count && !nodes[id]) {
       const auto& node = context->nodes[id];
-      if (input.require_power && node.kind == FastStaNodeKind::kBufferOutput && node.domain == FastStaNodeDomain::kClock) {
+      if ((input.require_power || input.optional_power) && node.kind == FastStaNodeKind::kBufferOutput && node.domain == FastStaNodeDomain::kClock) {
         const auto& side = node.side();
         original.additional_node_power.push_back({id, {side.internal_power_w, side.leakage_power_w, side.area_um2}});
       }
@@ -1037,7 +1041,7 @@ auto FastSTA::synchronizeClockContextImpl(FastStaContextId pending_id, const Fas
     original.swap(*context);
     return {.failure_reason = "clock_topology_analysis_failed:" + reason};
   }
-  if (input.require_power && !FastStaPower::update(*context)) {
+  if ((input.require_power || input.optional_power) && !FastStaPower::update(*context) && input.require_power) {
     original.swap(*context);
     return {.failure_reason = "clock_topology_power_analysis_failed"};
   }

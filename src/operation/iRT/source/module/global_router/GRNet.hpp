@@ -38,6 +38,7 @@ struct GRPin
   Pin* pin = nullptr;
   PlanarCoord grid_coord;
   int32_t layer_idx = -1;
+  PlanarCoord real_coord;
 };
 
 struct GRWireSegment
@@ -80,6 +81,7 @@ class GRNet
   GRNet() = default;
 
   void init(Net& net, const GRGridGraph& grid);
+  void initFromPins(Net* origin_net, bool is_clock, std::vector<GRPin> pins, const GRGridGraph& grid);
 
   Net* get_origin_net() const { return origin_net_; }
   const BoundingBox& get_bbox() const { return bbox_; }

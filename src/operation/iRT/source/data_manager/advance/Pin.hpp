@@ -51,6 +51,7 @@ class Pin
   bool get_is_macro() const { return _is_macro; }
   bool get_is_pad() const { return _is_pad; }
   PlanarRect& get_inst_bbox() { return _inst_bbox; }
+  const PlanarRect& get_inst_bbox() const { return _inst_bbox; }
   MacroPinEdge get_macro_pin_edge() const { return _macro_pin_edge; }
   Direction get_preferred_escape_direction() const { return _preferred_escape_direction; }
   int32_t get_preferred_conn_layer_idx() const { return _preferred_conn_layer_idx; }

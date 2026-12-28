@@ -23,6 +23,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -52,6 +53,7 @@ struct DRCheckpointMetadata;
 struct DRMiddleCheckpoint;
 class Config;
 class GlobalRouter;
+struct GRTree;
 class RoutingLayer;
 class CutLayer;
 class Violation;
@@ -93,6 +95,13 @@ class RTInterface
   void initRT(std::map<std::string, std::any> config_map);
   void runERT(std::map<std::string, std::any> config_map);
   bool runRT();
+  // Resident GlobalRoute lifecycle for iECO (runs PA -> GR and keeps RTDM + RTGR alive in memory,
+  // then hands off directly to TA -> DR -> SO without repeating full-chip GR).
+  bool initAndRunGlobalRouteResident(std::map<std::string, std::any> config_map);
+  bool finishDetailedRouteFromResidentGr(const std::unordered_map<std::string, GRTree>& preserved_trees,
+                                         bool netlist_or_placement_mutated);
+  void abortResidentGlobalRoute();
+  bool hasResidentGlobalRoute() const { return _resident_gr_active; }
   std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox);
   std::string checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps = false);
   enum class CheckpointStage : uint32_t
@@ -199,6 +208,8 @@ class RTInterface
   bool _eco_dirty_nets_enabled = false;
   bool _eco_routing_succeeded = false;
   std::unordered_set<std::string> _eco_dirty_nets;
+  bool _resident_gr_active = false;
+  std::map<std::string, std::any> _resident_config_map;
 
   RTInterface() = default;
   RTInterface(const RTInterface& other) = delete;

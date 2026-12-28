@@ -102,6 +102,8 @@ class DRCInterface
   std::vector<DRCShape> buildEnvShapeList();
   bool isSkipping(idb::IdbNet* idb_net);
   std::vector<DRCShape> buildResultShapeList();
+  std::vector<ids::Violation> getExceptPgNetBlockageViolationList(const std::vector<DRCShape>& drc_result_shape_list,
+                                                                  const std::vector<DRCShape>& drc_env_shape_list);
   void printSummary(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
   void outputViolationJson(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
   void outputViolationFile(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);

@@ -619,9 +619,17 @@ bool IdbInstanceList::contains(IdbInstance* instance)
 void IdbInstanceList::index_reference(IdbInstance* instance)
 {
   if (_ref_index) {
-    _ref_index->insert(instance);
+    if (instance != nullptr && !_instance_list.empty()) {
+      (*_ref_index)[instance] = _instance_list.size() - 1;
+    }
   } else if (_instance_list.size() > 32) {
-    _ref_index = std::make_unique<std::unordered_set<IdbInstance*>>(_instance_list.begin(), _instance_list.end());
+    _ref_index = std::make_unique<std::unordered_map<IdbInstance*, size_t>>();
+    _ref_index->reserve(_instance_list.size());
+    for (size_t index = 0; index < _instance_list.size(); ++index) {
+      if (_instance_list[index] != nullptr) {
+        (*_ref_index)[_instance_list[index]] = index;
+      }
+    }
   }
 }
 
@@ -661,9 +669,8 @@ IdbInstance* IdbInstanceList::add_instance(IdbInstance* instance)
     if (!pInstance->get_name().empty()) {
       (*_instance_map)[pInstance->get_name()] = pInstance;
     }
-  } else {
-    index_reference(pInstance);
   }
+  index_reference(pInstance);
 
   return pInstance;
 }
@@ -682,9 +689,8 @@ IdbInstance* IdbInstanceList::add_instance(string name)
   if (_instance_map) {
     pInstance->_name_owner = this;
     (*_instance_map)[pInstance->get_name()] = pInstance;
-  } else {
-    index_reference(pInstance);
   }
+  index_reference(pInstance);
 
   return pInstance;
 }
@@ -712,9 +718,8 @@ bool IdbInstanceList::add_instance_ref(IdbInstance* instance)
   _instance_list.emplace_back(instance);
   if (_instance_map && !name.empty()) {
     _instance_map->emplace(name, instance);
-  } else {
-    index_reference(instance);
   }
+  index_reference(instance);
   return true;
 }
 
@@ -743,24 +748,11 @@ bool IdbInstanceList::add_instance_refs(const std::vector<IdbInstance*>& instanc
 
 bool IdbInstanceList::erase_instance_ref(string name)
 {
-  if (_instance_map) {
-    _instance_map->erase(name);
-  }
-
-  auto iter = std::find_if(_instance_list.begin(), _instance_list.end(),
-                           [&name](auto instance) { return instance != nullptr && instance->get_name() == name; });
-  if (iter == _instance_list.end()) {
+  IdbInstance* target = find_instance(name);
+  if (target == nullptr) {
     return false;
   }
-
-  if (_ref_index) {
-    _ref_index->erase(*iter);
-  }
-  if ((*iter)->_name_owner == this) {
-    (*iter)->_name_owner = nullptr;
-  }
-  _instance_list.erase(iter);
-  return true;
+  return erase_instance_ref(target);
 }
 
 bool IdbInstanceList::erase_instance_ref(IdbInstance* instance)
@@ -769,7 +761,50 @@ bool IdbInstanceList::erase_instance_ref(IdbInstance* instance)
     return false;
   }
 
-  return erase_instance_ref(instance->get_name());
+  if (_ref_index) {
+    auto map_it = _ref_index->find(instance);
+    if (map_it != _ref_index->end()) {
+      const size_t idx = map_it->second;
+      if (idx < _instance_list.size() && _instance_list[idx] == instance) {
+        if (_instance_map && !instance->get_name().empty()) {
+          _instance_map->erase(instance->get_name());
+        }
+        if (instance->_name_owner == this) {
+          instance->_name_owner = nullptr;
+        }
+        const size_t last = _instance_list.size() - 1;
+        if (idx != last) {
+          IdbInstance* moved = _instance_list[last];
+          _instance_list[idx] = moved;
+          if (moved != nullptr) {
+            (*_ref_index)[moved] = idx;
+          }
+        }
+        _instance_list.pop_back();
+        _ref_index->erase(map_it);
+        return true;
+      }
+      _ref_index.reset();
+    } else if (_ref_index->size() == _instance_list.size()) {
+      return false;
+    } else {
+      _ref_index.reset();
+    }
+  }
+
+  auto iter = std::find(_instance_list.begin(), _instance_list.end(), instance);
+  if (iter == _instance_list.end()) {
+    return false;
+  }
+
+  if (_instance_map && !instance->get_name().empty()) {
+    _instance_map->erase(instance->get_name());
+  }
+  if (instance->_name_owner == this) {
+    instance->_name_owner = nullptr;
+  }
+  _instance_list.erase(iter);
+  return true;
 }
 
 /**
@@ -780,34 +815,26 @@ bool IdbInstanceList::erase_instance_ref(IdbInstance* instance)
  */
 bool IdbInstanceList::remove_instance(string name)
 {
-  /// remove instance from instance list map
-  if (_instance_map) {
-    _instance_map->erase(name);
-  }
-
-  /// remove instance from instance list
-  auto it = std::find_if(_instance_list.begin(), _instance_list.end(), [name](auto instance) { return name == instance->get_name(); });
-  if (it == _instance_list.end()) {
+  IdbInstance* target = find_instance(name);
+  if (target == nullptr) {
     return false;
   }
 
   /// remove all the pin connection in net
-  auto pins = (*it)->get_existing_pin_list();
+  auto pins = target->get_existing_pin_list();
   for (auto pin : pins->get_pin_list()) {
     auto net = pin->get_net();
     if (net != nullptr) {
       net->remove_pin(pin);
-      net->erase_instance_ref(*it);
+      net->erase_instance_ref(target);
     }
   }
 
   /// delete instance & release resource
-  if (_ref_index) {
-    _ref_index->erase(*it);
+  if (!erase_instance_ref(target)) {
+    return false;
   }
-  delete *it;
-  *it = nullptr;
-  _instance_list.erase(it);
+  delete target;
 
   return true;
 }

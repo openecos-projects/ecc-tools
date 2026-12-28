@@ -32,7 +32,7 @@ string(TOLOWER "${LINKER}" LINKER_CHOICE)
 
 
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -Wall -Werror=return-type")
+set(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -DNDEBUG -Wall -Werror=return-type")
 set(CMAKE_CXX_FLAGS_DEBUG "$ENV{CXXFLAGS} -O0 -g -Wall -Werror=return-type")
 # set(CMAKE_BUILD_TYPE "Release")
 set(BUILD_ECOS ON)
@@ -51,12 +51,12 @@ else()
 endif()
 option(USE_PROFILER "Enable performance profiling (default OFF)" OFF)
 option(SANITIZER "Enable address sanitizer (default OFF)" OFF)
-option(COMPATIBILITY_MODE "Enable compatibility mode (disable aggressive optimizations)" OFF)
-
-
-set(BUILD_PYTHON ON)
-set(BUILD_STATIC_LIB OFF)
+option(COMPATIBILITY_MODE "Enable compatibility mode (disable aggressive optimizations)" ON)
+# Shadow any stale COMPATIBILITY_MODE=OFF in restored CMakeCache.txt so portable
+# builds never silently turn on -march=native / -flto=auto across CI runners.
 set(COMPATIBILITY_MODE ON)
+option(IECO_ENABLE_OPENSTA "Enable optional OpenSTA timing backend in iECO (GPLv3)" OFF)
+set(IECO_OPENSTA_SOURCE_DIR "" CACHE PATH "Optional external path to OpenSTA source tree (defaults to src/third_party/OpenSTA)")
 
 if(LINKER_CHOICE STREQUAL "lld")
     find_program(LLD_PATH NAMES "ld.lld" "lld")

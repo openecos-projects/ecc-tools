@@ -47,3 +47,7 @@ set_tests_properties(idrc_case_bad_no_expectation PROPERTIES PASS_REGULAR_EXPRES
 add_executable(idrc_summary_test drc_summary_test.cpp)
 target_link_libraries(idrc_summary_test PRIVATE idrc_interface idrc_data_manager idm)
 add_test(NAME idrc_summary_test COMMAND idrc_summary_test)
+
+add_executable(idrc_except_pgnet_test drc_except_pgnet_test.cpp)
+target_link_libraries(idrc_except_pgnet_test PRIVATE idrc_interface idrc_data_manager idrc_rule_validator idm)
+add_test(NAME idrc_except_pgnet_test COMMAND idrc_except_pgnet_test)

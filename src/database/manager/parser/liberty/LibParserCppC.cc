@@ -279,7 +279,7 @@ class ExprParser
   std::unique_ptr<CppExprNode> parseUnary()
   {
     skipSpaces();
-    if (peek() == '!') {
+    if (peek() == '!' || peek() == '~') {
       consume();
       auto node = std::make_unique<CppExprNode>(LibertyExprOp::kNot);
       node->left = parseUnary();
@@ -342,7 +342,7 @@ class ExprParser
 
   bool startsUnary(char c) const
   {
-    return c == '!' || c == '(' || c == '_' || std::isalnum(static_cast<unsigned char>(c));
+    return c == '!' || c == '~' || c == '(' || c == '_' || std::isalnum(static_cast<unsigned char>(c));
   }
 
   char peek() const

@@ -56,6 +56,7 @@ struct FastStaClockPinTiming
   bool sink = false;
 
   [[nodiscard]] auto active() const -> bool;
+  [[nodiscard]] auto name() const -> std::string;
   auto visitStates(const std::function<void(const FastStaClockGraphTimingState&)>& visit) const -> void;
 };
 

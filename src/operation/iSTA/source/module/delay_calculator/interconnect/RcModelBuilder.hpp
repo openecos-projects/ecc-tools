@@ -44,6 +44,9 @@ class RcModelBuilder
   }
   ParasiticDmpModel& dmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
   ParasiticArnoldiModel& arnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
+  static void buildParasiticDmpPiModel(ParasiticDmpModel& dmp_model, std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
+                                       std::vector<double>& capacitance_list);
+  static ParasiticDmpLoadModel buildParasiticDmpLoadModel(double moment1, double moment2, double moment3);
 
  private:
   void selectNet(const std::string& net) { if (_active_net != net) { clear(); _active_net = net; } }
@@ -52,11 +55,8 @@ class RcModelBuilder
 
   std::string getParasiticDmpModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
   ParasiticDmpModel buildParasiticDmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
-  void buildParasiticDmpPiModel(ParasiticDmpModel& dmp_model, std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
-                                std::vector<double>& capacitance_list);
   void buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list, std::vector<int32_t>& parent_idx_list,
                                       std::vector<double>& resistance_list, std::vector<double>& capacitance_list, const std::string& source_node_name);
-  ParasiticDmpLoadModel buildParasiticDmpLoadModel(double moment1, double moment2, double moment3);
   ArnoldiModelKey getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
   ParasiticArnoldiModel buildParasiticArnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                    TransType trans_type);

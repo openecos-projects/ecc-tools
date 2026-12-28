@@ -1,6 +1,7 @@
 // iEDA is licensed under Mulan PSL v2. See LICENSE for details.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -313,6 +314,109 @@ void testStreamingArchiveAndExport()
   require(verilog == readFile(restored_v), "binary round trip changed Verilog output");
 }
 
+void testReplaceInstanceMasterScale()
+{
+  constexpr size_t kNumInstances = 100000;
+  constexpr size_t kNumResizes = 50000;
+
+  IdbLayout layout;
+  IdbDesign design(&layout);
+
+  auto makeMaster = [&](const std::string& name, int32_t width) {
+    auto* m = layout.get_cell_master_list()->set_cell_master(name);
+    m->set_width(width);
+    m->set_height(20);
+    m->add_term("A");
+    m->add_term("Y");
+    auto* vdd = m->add_term("VDD");
+    vdd->set_type(IdbConnectType::kPower);
+    auto* vss = m->add_term("VSS");
+    vss->set_type(IdbConnectType::kGround);
+    return m;
+  };
+
+  auto* buf1 = makeMaster("BUF_X1", 40);
+  auto* buf2 = makeMaster("BUF_X2", 80);
+
+  auto* vdd_net = design.createOrFindSpecialNet("VDD", IdbConnectType::kPower);
+  auto* vss_net = design.createOrFindSpecialNet("VSS", IdbConnectType::kGround);
+  vdd_net->add_pin_string("VDD");
+  vss_net->add_pin_string("VSS");
+  auto* clk_net = design.createOrFindNet("clk", IdbConnectType::kClock);
+
+  design.get_instance_list()->init(static_cast<int32_t>(kNumInstances));
+  std::vector<IdbInstance*> instances;
+  instances.reserve(kNumInstances);
+  std::vector<std::string> names;
+  names.reserve(kNumInstances);
+  std::vector<IdbPin*> vdd_pins;
+  std::vector<IdbPin*> vss_pins;
+  vdd_pins.reserve(kNumInstances);
+  vss_pins.reserve(kNumInstances);
+
+  for (size_t i = 0; i < kNumInstances; ++i) {
+    names.push_back("u_" + std::to_string(i));
+    auto* inst = design.createInstance(names.back(), buf1);
+    inst->set_orient(IdbOrient::kN_R0, false);
+    inst->set_coodinate(static_cast<int32_t>(i * 40), 0);
+    instances.push_back(inst);
+    design.connectPinToNet(inst->get_pin("A"), clk_net);
+    vdd_pins.push_back(inst->get_pin_by_term("VDD"));
+    vss_pins.push_back(inst->get_pin_by_term("VSS"));
+  }
+  require(design.connectPinsToSpecialNet(vdd_pins, vdd_net), "bulk VDD connect failed");
+  require(design.connectPinsToSpecialNet(vss_pins, vss_net), "bulk VSS connect failed");
+  require(vdd_net->get_instance_list()->get_num() == static_cast<int32_t>(kNumInstances),
+          "VDD instance count mismatch before resizes");
+  require(vdd_net->get_instance_pin_list()->get_pin_num() == kNumInstances,
+          "VDD pin count mismatch before resizes");
+
+  const auto t0 = std::chrono::steady_clock::now();
+  // Half with preserve_connection=true (in-place master swap preserving all net/special-net links),
+  // half with preserve_connection=false followed by wildcard PG re-materialization (iECO flush path).
+  constexpr size_t kHalf = kNumResizes / 2;
+  for (size_t i = 0; i < kHalf; ++i) {
+    const size_t idx = i * 2;
+    require(design.replaceInstanceMaster(names[idx], "BUF_X2", /*preserve_connection=*/true),
+            "preserve_connection=true replaceInstanceMaster failed");
+  }
+  std::vector<IdbInstance*> remat_targets;
+  remat_targets.reserve(kHalf);
+  for (size_t i = 0; i < kHalf; ++i) {
+    const size_t idx = i * 2 + 1;
+    require(design.replaceInstanceMaster(names[idx], "BUF_X2", /*preserve_connection=*/false),
+            "preserve_connection=false replaceInstanceMaster failed");
+    design.connectPinToNet(instances[idx]->get_pin("A"), clk_net);
+    remat_targets.push_back(instances[idx]);
+  }
+  design.materializeSpecialNetWildcardPinsForInstances(remat_targets);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double elapsed_s = std::chrono::duration<double>(t1 - t0).count();
+
+  require(vdd_net->get_instance_list()->get_num() == static_cast<int32_t>(kNumInstances),
+          "VDD instance count mismatch after 50k resizes");
+  require(vdd_net->get_instance_pin_list()->get_pin_num() == kNumInstances,
+          "VDD pin count mismatch after 50k resizes");
+  require(vss_net->get_instance_list()->get_num() == static_cast<int32_t>(kNumInstances),
+          "VSS instance count mismatch after 50k resizes");
+  require(vss_net->get_instance_pin_list()->get_pin_num() == kNumInstances,
+          "VSS pin count mismatch after 50k resizes");
+  require(clk_net->get_instance_list()->get_num() == static_cast<int32_t>(kNumInstances),
+          "clk instance count mismatch after 50k resizes");
+  require(clk_net->get_instance_pin_list()->get_pin_num() == kNumInstances,
+          "clk pin count mismatch after 50k resizes");
+  for (size_t i = 0; i < kNumResizes; ++i) {
+    require(instances[i]->get_cell_master() == buf2, "resized instance master did not update");
+    require(instances[i]->get_pin_by_term("VDD")->get_special_net() == vdd_net, "resized VDD link lost");
+    require(instances[i]->get_pin_by_term("VSS")->get_special_net() == vss_net, "resized VSS link lost");
+    require(instances[i]->get_pin("A")->get_net() == clk_net, "resized signal net link lost");
+  }
+  const std::string budget_msg =
+      "50k replaceInstanceMaster on 100k instances exceeded O(1) budget: " + std::to_string(elapsed_s) + "s";
+  require(elapsed_s < 5.0, budget_msg.c_str());
+  std::cout << "replace_master_scale: 50k resizes on 100k instances completed in " << elapsed_s << "s\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -329,6 +433,8 @@ int main(int argc, char** argv)
       testNetInstances();
     } else if (test == "stream_archive_export") {
       testStreamingArchiveAndExport();
+    } else if (test == "replace_master_scale") {
+      testReplaceInstanceMasterScale();
     } else {
       throw std::runtime_error("unknown iDB overhaul test");
     }
