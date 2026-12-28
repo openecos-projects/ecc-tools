@@ -139,6 +139,10 @@ ecc::PowerDataset PWInterface::runPW(ecc::PowerMode mode, std::optional<double> 
   PWCP.propagate();
   ClockPropagator::destroyInst();
 
+  SignalPropagator::initInst();
+  PWSP.propagate();
+  SignalPropagator::destroyInst();
+
   if (mode == ecc::PowerMode::kWindowed) {
     PowerPropagator::initInst();
     PowerAnalyzer::initInst();
@@ -167,9 +171,6 @@ void PWInterface::runAveragedPower()
 
   // vcd_init can replace the trace between two calls to run_pw.
   wrapVcdActivity();
-  SignalPropagator::initInst();
-  PWSP.propagate();
-  SignalPropagator::destroyInst();
 
   PowerPropagator::initInst();
   PWPP.propagate();
@@ -861,7 +862,7 @@ TimingPowerArc PWInterface::wrapTimingPowerArc(idb::LibPowerArc* lib_power_arc)
   }
   timing_power_arc.set_time_unit_scale(wrapLibTimeUnitScale(lib_library));
   timing_power_arc.set_cap_unit_scale(wrapLibCapUnitScale(lib_library));
-  wrapTimingPowerArcTable(timing_power_arc, internal_power_info->get_power_table_model());
+  wrapTimingPowerArcTable(timing_power_arc, internal_power_info->get_power_table_model(), lib_library);
   return timing_power_arc;
 }
 
@@ -878,11 +879,15 @@ TimingPowerArc PWInterface::wrapTimingPortPowerArc(
   timing_power_arc.set_when_expression(wrapLogicExpression(when_string));
   timing_power_arc.set_time_unit_scale(wrapLibTimeUnitScale(lib_library));
   timing_power_arc.set_cap_unit_scale(wrapLibCapUnitScale(lib_library));
-  wrapTimingPowerArcTable(timing_power_arc, internal_power_info->get_power_table_model());
+  wrapTimingPowerArcTable(timing_power_arc, internal_power_info->get_power_table_model(), lib_library);
   return timing_power_arc;
 }
 
-void PWInterface::wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, idb::LibTableModel* power_table_model)
+void PWInterface::wrapTimingPowerArcTable(
+    TimingPowerArc& timing_power_arc,
+    idb::LibTableModel* power_table_model,
+    idb::LibLibrary* lib_library
+)
 {
   if (power_table_model == nullptr || !power_table_model->isPowerModel()) {
     return;
@@ -891,11 +896,22 @@ void PWInterface::wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, idb:
       = power_table_model->getTable(CAST_POWER_TYPE_TO_INDEX(idb::LibTable::TableType::kRisePower));
   idb::LibTable* fall_power_table
       = power_table_model->getTable(CAST_POWER_TYPE_TO_INDEX(idb::LibTable::TableType::kFallPower));
+  // PowerAnalyzer expects energy in pJ.
+  const double energy_scale = lib_library->get_internal_energy_pj_scale();
+  const auto wrap_energy_table = [&](idb::LibTable* power_table) {
+    TimingTable energy_table = wrapTimingTable(power_table);
+    std::vector<double> value_list = energy_table.get_value_list();
+    for (double& value : value_list) {
+      value *= energy_scale;
+    }
+    energy_table.set_value_list(value_list);
+    return energy_table;
+  };
   if (rise_power_table != nullptr) {
-    timing_power_arc.get_energy_table_map()[TransType::kRise] = wrapTimingTable(rise_power_table);
+    timing_power_arc.get_energy_table_map()[TransType::kRise] = wrap_energy_table(rise_power_table);
   }
   if (fall_power_table != nullptr) {
-    timing_power_arc.get_energy_table_map()[TransType::kFall] = wrapTimingTable(fall_power_table);
+    timing_power_arc.get_energy_table_map()[TransType::kFall] = wrap_energy_table(fall_power_table);
   }
 }
 

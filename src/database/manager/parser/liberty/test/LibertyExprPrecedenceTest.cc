@@ -135,14 +135,14 @@ TEST(LibertyExprPrecedenceTest, FullAdderSumAndCarry)
                    [](const auto& v) { return (v.at("A") && v.at("B")) || (v.at("A") && v.at("CI")) || (v.at("B") && v.at("CI")); });
 }
 
-TEST(LibertyExprPrecedenceTest, AndOverXorOverOr)
+TEST(LibertyExprPrecedenceTest, XorOverAndOverOr)
 {
   verifyTruthTable("A&B ^ C&D", {"A", "B", "C", "D"},
-                   [](const auto& v) { return (v.at("A") && v.at("B")) != (v.at("C") && v.at("D")); });
+                   [](const auto& v) { return v.at("A") && (v.at("B") != v.at("C")) && v.at("D"); });
   verifyTruthTable("A^B + C^D", {"A", "B", "C", "D"},
                    [](const auto& v) { return (v.at("A") != v.at("B")) || (v.at("C") != v.at("D")); });
   verifyTruthTable("A&B ^ C + D&E", {"A", "B", "C", "D", "E"},
-                   [](const auto& v) { return ((v.at("A") && v.at("B")) != v.at("C")) || (v.at("D") && v.at("E")); });
+                   [](const auto& v) { return (v.at("A") && (v.at("B") != v.at("C"))) || (v.at("D") && v.at("E")); });
 }
 
 TEST(LibertyExprPrecedenceTest, UnaryPostfixPrefixAndNestedParens)
@@ -152,6 +152,7 @@ TEST(LibertyExprPrecedenceTest, UnaryPostfixPrefixAndNestedParens)
   verifyTruthTable("(A + B) & (C + D)", {"A", "B", "C", "D"},
                    [](const auto& v) { return (v.at("A") || v.at("B")) && (v.at("C") || v.at("D")); });
   verifyTruthTable("((A + B) * C)'", {"A", "B", "C"}, [](const auto& v) { return !((v.at("A") || v.at("B")) && v.at("C")); });
+  verifyTruthTable("A ~B", {"A", "B"}, [](const auto& v) { return v.at("A") && !v.at("B"); });
   verifyTruthTable("!!A + !B' + 0 & 1;", {"A", "B"}, [](const auto& v) { return v.at("A") || v.at("B"); });
 }
 

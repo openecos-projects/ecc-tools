@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <tuple>
+#include <unordered_map>
 
 namespace ecc::geometry {
 namespace {
@@ -21,6 +23,31 @@ Rect32 union_rect(Rect32 lhs, Rect32 rhs)
   lhs = normalize(lhs);
   rhs = normalize(rhs);
   return Rect32{std::min(lhs.lx, rhs.lx), std::min(lhs.ly, rhs.ly), std::max(lhs.hx, rhs.hx), std::max(lhs.hy, rhs.hy)};
+}
+
+bool tile_summary_less(const GeometryTileSummary& a, const GeometryTileSummary& b)
+{
+  return std::tie(a.lod_level, a.layer_id, a.tile_x, a.tile_y, a.bbox.lx, a.bbox.ly, a.bbox.hx, a.bbox.hy, a.shape_count)
+         < std::tie(b.lod_level, b.layer_id, b.tile_x, b.tile_y, b.bbox.lx, b.bbox.ly, b.bbox.hx, b.bbox.hy, b.shape_count);
+}
+
+int32_t tile_size_for(const GeometryTilePyramidOptions& options, uint8_t lod_level)
+{
+  return options.base_tile_size << lod_level;
+}
+
+uint64_t tile_span_count_for(const GeometryTilePyramidOptions& options, uint8_t lod_level, Rect32 bbox)
+{
+  bbox = normalize(bbox);
+  const int32_t size = tile_size_for(options, lod_level);
+  const int32_t min_x = floor_div(bbox.lx, size);
+  const int32_t min_y = floor_div(bbox.ly, size);
+  const int32_t max_x = floor_div(bbox.hx, size);
+  const int32_t max_y = floor_div(bbox.hy, size);
+  const uint64_t x_count = static_cast<uint64_t>(max_x) - static_cast<uint64_t>(min_x) + 1;
+  const uint64_t y_count = static_cast<uint64_t>(max_y) - static_cast<uint64_t>(min_y) + 1;
+  if (x_count > std::numeric_limits<uint64_t>::max() / y_count) return std::numeric_limits<uint64_t>::max();
+  return x_count * y_count;
 }
 
 }  // namespace
@@ -77,9 +104,11 @@ void GeometryTilePyramid::rebuild(std::span<const ShapeRecord> records)
 
 void GeometryTilePyramid::mark_dirty_tiles(LayerId layer_id, Rect32 old_bbox, Rect32 new_bbox)
 {
+  const bool same_bbox = normalize(old_bbox).lx == normalize(new_bbox).lx && normalize(old_bbox).ly == normalize(new_bbox).ly
+                         && normalize(old_bbox).hx == normalize(new_bbox).hx && normalize(old_bbox).hy == normalize(new_bbox).hy;
   for (uint8_t lod = 0; lod < _options.lod_level_count; ++lod) {
     add_dirty_keys(lod, layer_id, old_bbox);
-    add_dirty_keys(lod, layer_id, new_bbox);
+    if (!same_bbox) add_dirty_keys(lod, layer_id, new_bbox);
   }
 }
 
@@ -187,11 +216,9 @@ void GeometryTilePyramid::rebuild_dirty_tiles(std::span<const ShapeRecord> recor
         add_large_record_summary(lod, record);
         continue;
       }
-      for (GeometryTileKey key : keys_for(lod, record.layer_id, record.bbox)) {
-        if (dirty_tiles.contains(key)) {
-          add_record_to_key(key, record);
-        }
-      }
+      for_each_key(lod, record.layer_id, record.bbox, [&](GeometryTileKey key) {
+        if (dirty_tiles.contains(key)) add_record_to_key(key, record);
+      });
     }
   }
 
@@ -216,21 +243,52 @@ std::vector<GeometryTileSummary> GeometryTilePyramid::summaries() const
   for (const auto& [key, summary] : _summaries) {
     result.push_back(summary);
   }
-  for (const LargeShapeSummary& large_summary : _large_shape_summaries) {
-    result.push_back(large_summary.summary);
+  for (const auto& [shape_id, summaries] : _large_shape_summaries) {
+    (void) shape_id;
+    result.insert(result.end(), summaries.begin(), summaries.end());
   }
-  std::sort(result.begin(), result.end(), [](const GeometryTileSummary& lhs, const GeometryTileSummary& rhs) {
-    if (lhs.lod_level != rhs.lod_level) {
-      return lhs.lod_level < rhs.lod_level;
+  std::sort(result.begin(), result.end(), tile_summary_less);
+  return result;
+}
+
+std::vector<GeometryTileSummary> GeometryTilePyramid::build_summaries_only(std::span<const ShapeRecord> records,
+                                                                                   const GeometryTilePyramidOptions& input_options)
+{
+  GeometryTilePyramidOptions options = input_options;
+  if (options.base_tile_size <= 0) options.base_tile_size = 4096;
+  if (options.lod_level_count == 0) options.lod_level_count = 1;
+  if (options.max_tile_refs_per_shape == 0) options.max_tile_refs_per_shape = 1;
+  std::unordered_map<GeometryTileKey, GeometryTileSummary, GeometryTileKeyHash> tiles;
+  tiles.reserve(std::min<size_t>(records.size() / 4 + 64, 512 * 1024));
+  std::vector<GeometryTileSummary> large;
+  for (const ShapeRecord& record : records) {
+    if (record.id == 0 || record.state != ShapeState::kAlive) continue;
+    const Rect32 bbox = normalize(record.bbox);
+    for (uint8_t lod = 0; lod < options.lod_level_count; ++lod) {
+      const int32_t size = tile_size_for(options, lod);
+      const int32_t min_x = floor_div(bbox.lx, size), max_x = floor_div(bbox.hx, size);
+      const int32_t min_y = floor_div(bbox.ly, size), max_y = floor_div(bbox.hy, size);
+      if (tile_span_count_for(options, lod, bbox) > options.max_tile_refs_per_shape) {
+        large.push_back(GeometryTileSummary{lod, record.layer_id, min_x, min_y, 1, bbox});
+        continue;
+      }
+      for (int32_t x = min_x;; ++x) {
+        for (int32_t y = min_y;; ++y) {
+          const GeometryTileKey key{lod, record.layer_id, x, y};
+          auto [it, inserted] = tiles.try_emplace(key, GeometryTileSummary{lod, record.layer_id, x, y, 0, bbox});
+          if (!inserted) it->second.bbox = union_rect(it->second.bbox, bbox);
+          ++it->second.shape_count;
+          if (y == max_y) break;
+        }
+        if (x == max_x) break;
+      }
     }
-    if (lhs.layer_id != rhs.layer_id) {
-      return lhs.layer_id < rhs.layer_id;
-    }
-    if (lhs.tile_x != rhs.tile_x) {
-      return lhs.tile_x < rhs.tile_x;
-    }
-    return lhs.tile_y < rhs.tile_y;
-  });
+  }
+  std::vector<GeometryTileSummary> result;
+  result.reserve(tiles.size() + large.size());
+  for (const auto& [key, summary] : tiles) { (void) key; result.push_back(summary); }
+  result.insert(result.end(), large.begin(), large.end());
+  std::sort(result.begin(), result.end(), tile_summary_less);
   return result;
 }
 
@@ -262,10 +320,10 @@ std::vector<GeometryTileSummary> GeometryTilePyramid::query(uint8_t lod_level, L
       break;
     }
   }
-  for (const LargeShapeSummary& large_summary : _large_shape_summaries) {
-    const GeometryTileSummary& summary = large_summary.summary;
-    if (summary.lod_level == lod_level && summary.layer_id == layer_id && intersects(summary.bbox, viewport)) {
-      result.push_back(summary);
+  for (const auto& [shape_id, summaries] : _large_shape_summaries) {
+    (void) shape_id;
+    for (const GeometryTileSummary& summary : summaries) {
+      if (summary.lod_level == lod_level && summary.layer_id == layer_id && intersects(summary.bbox, viewport)) result.push_back(summary);
     }
   }
 
@@ -285,50 +343,32 @@ GeometryTileKey GeometryTilePyramid::key_for(uint8_t lod_level, LayerId layer_id
   return GeometryTileKey{lod_level, layer_id, floor_div(bbox.lx, size), floor_div(bbox.ly, size)};
 }
 
-std::vector<GeometryTileKey> GeometryTilePyramid::keys_for(uint8_t lod_level, LayerId layer_id, Rect32 bbox) const
+void GeometryTilePyramid::for_each_key(uint8_t lod_level, LayerId layer_id, Rect32 bbox,
+                                        const std::function<void(GeometryTileKey)>& callback) const
 {
-  std::vector<GeometryTileKey> keys;
   bbox = normalize(bbox);
   const int32_t size = tile_size(lod_level);
   const int32_t min_x = floor_div(bbox.lx, size);
   const int32_t min_y = floor_div(bbox.ly, size);
   const int32_t max_x = floor_div(bbox.hx, size);
   const int32_t max_y = floor_div(bbox.hy, size);
-
-  for (int32_t x = min_x; x <= max_x; ++x) {
-    for (int32_t y = min_y; y <= max_y; ++y) {
-      keys.push_back(GeometryTileKey{lod_level, layer_id, x, y});
-      if (y == max_y) {
-        break;
-      }
+  for (int32_t x = min_x;; ++x) {
+    for (int32_t y = min_y;; ++y) {
+      callback(GeometryTileKey{lod_level, layer_id, x, y});
+      if (y == max_y) break;
     }
-    if (x == max_x) {
-      break;
-    }
+    if (x == max_x) break;
   }
-
-  return keys;
 }
 
 int32_t GeometryTilePyramid::tile_size(uint8_t lod_level) const
 {
-  return _options.base_tile_size << lod_level;
+  return tile_size_for(_options, lod_level);
 }
 
 uint64_t GeometryTilePyramid::tile_span_count(uint8_t lod_level, Rect32 bbox) const
 {
-  bbox = normalize(bbox);
-  const int32_t size = tile_size(lod_level);
-  const int32_t min_x = floor_div(bbox.lx, size);
-  const int32_t min_y = floor_div(bbox.ly, size);
-  const int32_t max_x = floor_div(bbox.hx, size);
-  const int32_t max_y = floor_div(bbox.hy, size);
-  const uint64_t x_count = static_cast<uint64_t>(max_x) - static_cast<uint64_t>(min_x) + 1;
-  const uint64_t y_count = static_cast<uint64_t>(max_y) - static_cast<uint64_t>(min_y) + 1;
-  if (x_count > std::numeric_limits<uint64_t>::max() / y_count) {
-    return std::numeric_limits<uint64_t>::max();
-  }
-  return x_count * y_count;
+  return tile_span_count_for(_options, lod_level, bbox);
 }
 
 void GeometryTilePyramid::add_dirty_keys(uint8_t lod_level, LayerId layer_id, Rect32 bbox)
@@ -338,9 +378,7 @@ void GeometryTilePyramid::add_dirty_keys(uint8_t lod_level, LayerId layer_id, Re
     return;
   }
 
-  for (GeometryTileKey key : keys_for(lod_level, layer_id, bbox)) {
-    _dirty_tiles.insert(key);
-  }
+  for_each_key(lod_level, layer_id, bbox, [&](GeometryTileKey key) { _dirty_tiles.insert(key); });
 }
 
 void GeometryTilePyramid::add_record(uint8_t lod_level, const ShapeRecord& record)
@@ -350,28 +388,22 @@ void GeometryTilePyramid::add_record(uint8_t lod_level, const ShapeRecord& recor
     return;
   }
 
-  for (GeometryTileKey key : keys_for(lod_level, record.layer_id, record.bbox)) {
-    add_record_to_key(key, record);
-  }
+  for_each_key(lod_level, record.layer_id, record.bbox, [&](GeometryTileKey key) { add_record_to_key(key, record); });
 }
 
 void GeometryTilePyramid::add_record_for_dirty_tiles(const ShapeRecord& record,
                                                      const std::unordered_set<GeometryTileKey, GeometryTileKeyHash>& dirty_tiles,
                                                      bool rebuild_large_summary)
 {
+  if (rebuild_large_summary) remove_large_record_summary(record.id);
   for (uint8_t lod = 0; lod < _options.lod_level_count; ++lod) {
     if (tile_span_count(lod, record.bbox) > _options.max_tile_refs_per_shape) {
-      if (rebuild_large_summary) {
-        remove_large_record_summary(record.id);
-        add_large_record_summary(lod, record);
-      }
+      if (rebuild_large_summary) add_large_record_summary(lod, record);
       continue;
     }
-    for (GeometryTileKey key : keys_for(lod, record.layer_id, record.bbox)) {
-      if (dirty_tiles.contains(key)) {
-        add_record_to_key(key, record);
-      }
-    }
+    for_each_key(lod, record.layer_id, record.bbox, [&](GeometryTileKey key) {
+      if (dirty_tiles.contains(key)) add_record_to_key(key, record);
+    });
   }
 }
 
@@ -391,8 +423,8 @@ void GeometryTilePyramid::add_record_to_key(GeometryTileKey key, const ShapeReco
 void GeometryTilePyramid::add_large_record_summary(uint8_t lod_level, const ShapeRecord& record)
 {
   const GeometryTileKey key = key_for(lod_level, record.layer_id, record.bbox);
-  _large_shape_summaries.push_back(
-      LargeShapeSummary{record.id, GeometryTileSummary{key.lod_level, key.layer_id, key.tile_x, key.tile_y, 1, normalize(record.bbox)}});
+  _large_shape_summaries[record.id].push_back(
+      GeometryTileSummary{key.lod_level, key.layer_id, key.tile_x, key.tile_y, 1, normalize(record.bbox)});
   _tile_shape_ids[key].insert(record.id);
   _shape_tile_keys[record.id].push_back(key);
 }
@@ -417,9 +449,7 @@ void GeometryTilePyramid::remove_record_membership(ShapeId shape_id)
 
 void GeometryTilePyramid::remove_large_record_summary(ShapeId shape_id)
 {
-  _large_shape_summaries.erase(std::remove_if(_large_shape_summaries.begin(), _large_shape_summaries.end(),
-                                              [shape_id](const LargeShapeSummary& summary) { return summary.shape_id == shape_id; }),
-                               _large_shape_summaries.end());
+  _large_shape_summaries.erase(shape_id);
 }
 
 }  // namespace ecc::geometry

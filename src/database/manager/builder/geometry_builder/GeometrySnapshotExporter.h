@@ -12,6 +12,8 @@ class IdbLayout;
 
 namespace ecc::geometry {
 
+SnapshotWriteOptions collect_snapshot_options(idb::IdbDesign& design, idb::IdbLayout& layout, const std::filesystem::path& output_dir);
+
 SnapshotWriteResult export_geometry_snapshot(idb::IdbDesign& design, idb::IdbLayout& layout, const std::filesystem::path& output_dir,
                                              std::optional<GeometryDrcDistribution> drc = std::nullopt,
                                              const std::filesystem::path& thumbnail_path = {},

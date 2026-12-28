@@ -28,7 +28,6 @@ struct ClockTiming
   double setup_wns;
   double hold_tns;
   double hold_wns;
-  double suggest_freq;
 };
 
 }  // namespace ecc_feature

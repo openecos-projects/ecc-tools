@@ -11,6 +11,7 @@
 #include "GeometryDrc.h"
 #include "GeometryLayerMetadata.h"
 #include "GeometryStore.h"
+#include "InstancedSnapshotData.h"
 
 namespace ecc::geometry {
 
@@ -32,6 +33,9 @@ struct SnapshotWriteOptions
   std::string design_version;
   int32_t dbu_per_micron = 0;
   int32_t manufacture_grid = -1;
+  std::optional<InstancedSnapshotData> instanced;
+
+  uint32_t schema_version() const { return instanced ? kGeometrySchemaVersionV2 : kGeometrySchemaVersion; }
 };
 
 struct SnapshotWriteResult
@@ -60,6 +64,11 @@ struct SnapshotWriteResult
   uint64_t written_side_file_count = 0;
   uint64_t reused_side_file_count = 0;
   uint64_t epoch = 0;
+  uint64_t instance_count = 0;
+  uint64_t wire_count = 0;
+  uint64_t via_instance_count = 0;
+  uint64_t master_geom_count = 0;
+  uint64_t via_geom_count = 0;
 };
 
 bool export_geometry_drc_display(const std::filesystem::path& output_path, const GeometryDrcDistribution& distribution);

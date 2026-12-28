@@ -233,7 +233,6 @@ json FeatureParser::buildSummaryTiming()
       timing[routing_type][i]["setup_wns"] = clock_timings[i].setup_wns;
       timing[routing_type][i]["hold_tns"] = clock_timings[i].hold_tns;
       timing[routing_type][i]["hold_wns"] = clock_timings[i].hold_wns;
-      timing[routing_type][i]["suggest_freq"] = clock_timings[i].suggest_freq;
     }
   };
 
