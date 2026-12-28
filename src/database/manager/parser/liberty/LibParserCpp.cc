@@ -44,14 +44,12 @@
 
 #include "CppLibertyDriver.hh"
 #include "Lib.hh"
+#include "LibParserStateTable.hh"
 #include "utility/logger/Logger.hpp"
-
 namespace idb {
-
 LibertyReader::LibertyReader(const char* file_name) : _file_name(file_name == nullptr ? "" : file_name)
 {
 }
-
 LibertyReader::~LibertyReader()
 {
   if (_lib_file != nullptr) {
@@ -59,7 +57,6 @@ LibertyReader::~LibertyReader()
     _lib_file = nullptr;
   }
 }
-
 LibertyReader::LibertyReader(LibertyReader&& other) noexcept
     : _lib_file(std::exchange(other._lib_file, nullptr)),
       _build_cells(std::move(other._build_cells)),
@@ -67,7 +64,6 @@ LibertyReader::LibertyReader(LibertyReader&& other) noexcept
       _library_builder(std::move(other._library_builder))
 {
 }
-
 LibertyReader& LibertyReader::operator=(LibertyReader&& rhs) noexcept
 {
   if (this == &rhs) {
@@ -82,12 +78,10 @@ LibertyReader& LibertyReader::operator=(LibertyReader&& rhs) noexcept
   _library_builder = std::move(rhs._library_builder);
   return *this;
 }
-
 void LibertyReader::set_library_builder(LibBuilder* library_builder)
 {
   _library_builder.reset(library_builder);
 }
-
 std::unique_ptr<LibLibrary> LibertyReader::takeLib()
 {
   if (_library_builder == nullptr) {
@@ -97,36 +91,29 @@ std::unique_ptr<LibLibrary> LibertyReader::takeLib()
   _library_builder.reset();
   return library;
 }
-
 namespace {
-
 double getRawFloatValue(const liberty_ast::LibValue* value)
 {
   return value ? value->asFloat() : 0.0;
 }
-
 const char* getRawStringValue(const liberty_ast::LibValue* value)
 {
   return value ? value->asString() : "";
 }
-
 bool isEqual(std::string_view lhs, std::string_view rhs)
 {
   return lhs == rhs;
 }
-
 bool isNoCaseEqual(std::string_view lhs, std::string_view rhs)
 {
   return lhs.size() == rhs.size() && std::equal(lhs.begin(), lhs.end(), rhs.begin(), [](char lhs_char, char rhs_char) {
            return std::tolower(static_cast<unsigned char>(lhs_char)) == std::tolower(static_cast<unsigned char>(rhs_char));
          });
 }
-
 bool startsWith(std::string_view str, std::string_view prefix)
 {
   return str.starts_with(prefix);
 }
-
 std::vector<std::string> splitString(std::string_view str, char delimiter)
 {
   std::vector<std::string> result;
@@ -144,7 +131,6 @@ std::vector<std::string> splitString(std::string_view str, char delimiter)
   }
   return result;
 }
-
 std::vector<std::string> matchPattern(const char* str, const std::string& regex_pattern)
 {
   std::vector<std::string> result;
@@ -155,49 +141,41 @@ std::vector<std::string> matchPattern(const char* str, const std::string& regex_
   }
   return result;
 }
-
 std::string makeIndexedName(const std::string& name, std::int64_t index)
 {
   return name + "[" + std::to_string(index) + "]";
 }
-
 void appendDelimitedFloatValues(const char* value, std::vector<double>& values)
 {
   if (!value) {
     return;
   }
-
   const char* segment_begin = value;
   while (true) {
     const char* segment_end = segment_begin;
     while (*segment_end != '\0' && *segment_end != ',') {
       ++segment_end;
     }
-
     if (segment_end != segment_begin) {
       values.push_back(std::strtod(segment_begin, nullptr));
     }
-
     if (*segment_end == '\0') {
       return;
     }
     segment_begin = segment_end + 1;
   }
 }
-
 std::vector<double> convertRawAxisValues(liberty_ast::LibValueList* attri_values)
 {
   std::vector<double> result_values;
   if (!attri_values) {
     return result_values;
   }
-
   result_values.reserve(attri_values->size());
   for (auto& attri_value : *attri_values) {
     if (!attri_value) {
       continue;
     }
-
     if (attri_value->isString()) {
       appendDelimitedFloatValues(attri_value->asString(), result_values);
     } else {
@@ -206,9 +184,7 @@ std::vector<double> convertRawAxisValues(liberty_ast::LibValueList* attri_values
   }
   return result_values;
 }
-
 }  // namespace
-
 /**
  * @brief liberty expr builder.
  *
@@ -224,7 +200,6 @@ void LibertyExprBuilder::execute()
   auto* expr_result = liberty_parse_expr(_expr_str.c_str());
   _result_expr = liberty_convert_expr(expr_result);
 }
-
 /**
  * @brief Visit the liberty simple attribute statement.
  *
@@ -246,28 +221,22 @@ unsigned LibertyReader::visitSimpleAttri(LibertySimpleAttrStmt* attri)
   auto* lib_obj = lib_builder->get_obj();
   using Owner = LibBuilder::ArcAttributeOwner;
   const auto attribute_owner = lib_builder->get_arc_attribute_owner();
-
   double cap_unit_convert = 1.0;  // sta use pf internal
   if (CapacitiveUnit::kFF == current_lib->get_cap_unit()) {
     cap_unit_convert = 0.001;
   }
-
   double resistance_unit_convert = 1000.0;  // sta use ohm internal
   if (ResistanceUnit::kOHM == current_lib->get_resistance_unit()) {
     resistance_unit_convert = 1.0;
   }
-
   const char* attri_name = attri->attri_name;
   void* attri_value = const_cast<void*>(attri->attri_value);
-
   auto convert_string_to_bool = [](const std::string& str) -> bool {
     bool ret;
     std::istringstream(str) >> std::boolalpha >> ret;
     return ret;
   };
-
   auto is_attri = [attri_name](const char* candidate) { return isEqual(attri_name, candidate); };
-
   if (is_attri("related_power_pin") || is_attri("related_ground_pin")) {
     auto* value = liberty_convert_string_value(attri_value);
     if (lib_port != nullptr) {
@@ -568,6 +537,7 @@ unsigned LibertyReader::visitSimpleAttri(LibertySimpleAttrStmt* attri)
     min_slew_limit = current_lib->convert_time_unit_to_ns(min_slew_limit);
     lib_port->set_port_slew_limit(AnalysisMode::kMin, min_slew_limit);
     liberty_free_float_value(attri_value_handle);
+  } else if (applyInternalPortAttribute(lib_port, attri_name, attri_value)) {
   } else if (is_attri("function")) {
     auto* attri_value_handle = liberty_convert_string_value(attri_value);
     const char* expr_str = attri_value_handle->value;
@@ -714,10 +684,8 @@ unsigned LibertyReader::visitSimpleAttri(LibertySimpleAttrStmt* attri)
     port_bus->set_bus_type(lib_type);
     liberty_free_string_value(attri_value_handle);
   }
-
   return 1;
 }
-
 /**
  * @brief Visit table axis and values.
  *
@@ -727,10 +695,8 @@ unsigned LibertyReader::visitSimpleAttri(LibertySimpleAttrStmt* attri)
 unsigned LibertyReader::visitAxisOrValues(LibertyComplexAttrStmt* attri)
 {
   LibBuilder* lib_builder = get_library_builder();
-
   const char* attri_name = attri->attri_name;
   auto& attribute_values = attri->attri_values;
-
   /**
   @note the origial value may be quote by string.
    * So we need recover the double value.*/
@@ -746,9 +712,7 @@ unsigned LibertyReader::visitAxisOrValues(LibertyComplexAttrStmt* attri)
       }
       return results;
     };
-
     std::vector<double> result_values;
-
     void* attri_value;
     FOREACH_LIBERTY_VEC_ELEM(&attribute_values, void, attri_value)
     {
@@ -762,14 +726,11 @@ unsigned LibertyReader::visitAxisOrValues(LibertyComplexAttrStmt* attri)
         result_values.push_back(liberty_convert_float_value(attri_value)->value);
       }
     }
-
     return result_values;
   };
-
   auto* lib_obj = lib_builder->get_obj();
   if (lib_obj) {
     auto result_values = convert_attri_values(attribute_values);
-
     if (isEqual(attri_name, "values")) {
       auto* lib_table = dynamic_cast<LibTable*>(lib_obj);
       if (!lib_table) {
@@ -784,10 +745,8 @@ unsigned LibertyReader::visitAxisOrValues(LibertyComplexAttrStmt* attri)
       lib_obj->addAxis(std::move(liberty_axis));
     }
   }
-
   return 1;
 }
-
 /**
  * @brief Visit the liberty complex attribute statement.
  *
@@ -806,19 +765,14 @@ unsigned LibertyReader::visitComplexAttri(LibertyComplexAttrStmt* attri)
   auto* the_lib = lib_builder->get_lib();
   auto* lib_obj = lib_builder->get_obj();
   auto* lib_port = lib_builder->get_port();
-
   auto& attri_values = attri->attri_values;
-
   unsigned is_ok = 1;
-
   void* attri_0 = GetLibertyVecElem<void>(&attri_values, 0);
   void* attri_1 = GetLibertyVecElem<void>(&attri_values, 1);
-
   double cap_unit_convert = 1.0;  // sta use pf internal
   if (the_lib && CapacitiveUnit::kFF == the_lib->get_cap_unit()) {
     cap_unit_convert = 0.001;
   }
-
   if (isEqual(attri_name, "voltage_map")) {
     auto* name = liberty_convert_string_value(attri_0);
     auto* voltage = liberty_convert_float_value(attri_1);
@@ -838,7 +792,6 @@ unsigned LibertyReader::visitComplexAttri(LibertyComplexAttrStmt* attri)
     double max_rise_cap = liberty_convert_float_value(attri_1)->value;
     min_rise_cap *= cap_unit_convert;
     max_rise_cap *= cap_unit_convert;
-
     lib_port->set_port_cap(AnalysisMode::kMin, TransType::kRise, min_rise_cap);
     lib_port->set_port_cap(AnalysisMode::kMax, TransType::kRise, max_rise_cap);
   } else if (isEqual(attri_name, "fall_capacitance_range")) {
@@ -846,7 +799,6 @@ unsigned LibertyReader::visitComplexAttri(LibertyComplexAttrStmt* attri)
     double max_fall_cap = liberty_convert_float_value(attri_1)->value;
     min_fall_cap *= cap_unit_convert;
     max_fall_cap *= cap_unit_convert;
-
     lib_port->set_port_cap(AnalysisMode::kMin, TransType::kFall, min_fall_cap);
     lib_port->set_port_cap(AnalysisMode::kMax, TransType::kFall, max_fall_cap);
   } else if (isEqual(attri_name, "fanout_length")) {
@@ -858,16 +810,13 @@ unsigned LibertyReader::visitComplexAttri(LibertyComplexAttrStmt* attri)
       // this case is fix cx55 issue, such as:
       // fanout_length("1", \
       //  "0");
-
       char* fanout_length = liberty_convert_string_value(attri_0)->value;
       auto fanout_lenth_vec = splitString(fanout_length, ',');
       if (fanout_lenth_vec.size() != 2) {
         ECCLOG.error(ecc::Loc::current(), "Invalid liberty fanout_length attribute.");
       }
-
       double fanout = std::atof(fanout_lenth_vec[0].c_str());
       double length = std::atof(fanout_lenth_vec[1].c_str());
-
       dynamic_cast<LibWireLoad*>(lib_obj)->add_length_to_map(static_cast<int>(fanout), length);
     }
   } else if (isEqual(attri_name, "library_features")) {
@@ -894,7 +843,6 @@ unsigned LibertyReader::visitComplexAttri(LibertyComplexAttrStmt* attri)
   }
   return is_ok;
 }
-
 /**
  * @brief Visit group attri for name.
  *
@@ -908,10 +856,8 @@ const char* LibertyReader::getGroupAttriName(LibertyGroupStmt* group)
     ECCLOG.error(ecc::Loc::current(), "Liberty group attribute is not a string.");
   }
   auto* lib_name_attri = liberty_convert_string_value(attri_values.data);
-
   return lib_name_attri->value;
 }
-
 /**
  * @brief Visit stmt of the group stmt.
  *
@@ -921,7 +867,6 @@ const char* LibertyReader::getGroupAttriName(LibertyGroupStmt* group)
 unsigned LibertyReader::visitStmtInGroup(LibertyGroupStmt* group)
 {
   unsigned is_ok = 1;
-
   auto lib_stmts = group->stmts;
   void* lib_stmt;
   FOREACH_LIBERTY_VEC_ELEM(&lib_stmts, void, lib_stmt)
@@ -933,7 +878,6 @@ unsigned LibertyReader::visitStmtInGroup(LibertyGroupStmt* group)
       liberty_free_simple_attribute_stmt(simple_lib_stmt);
     }
   }
-
   // visit complex/group data finally.
   FOREACH_LIBERTY_VEC_ELEM(&lib_stmts, void, lib_stmt)
   {
@@ -948,16 +892,13 @@ unsigned LibertyReader::visitStmtInGroup(LibertyGroupStmt* group)
       liberty_free_group_stmt(group_lib_stmt);
     }
   }
-
   return is_ok;
 }
-
 unsigned LibertyReader::visitSimpleAttri(liberty_ast::LibSimpleAttribute* attri)
 {
   if (!attri) {
     return 0;
   }
-
   void* value_slot = attri->getFirstValue();
   LibertySimpleAttrStmt simple_attri{};
   simple_attri.file_name = const_cast<char*>(attri->getSourceFile());
@@ -966,13 +907,11 @@ unsigned LibertyReader::visitSimpleAttri(liberty_ast::LibSimpleAttribute* attri)
   simple_attri.attri_value = &value_slot;
   return visitSimpleAttri(&simple_attri);
 }
-
 unsigned LibertyReader::visitVariable(liberty_ast::LibVarDecl* var_decl)
 {
   if (!var_decl) {
     return 0;
   }
-
   liberty_ast::LibFloatValue var_value(var_decl->getValue());
   void* value_slot = &var_value;
   LibertySimpleAttrStmt simple_attri{};
@@ -982,7 +921,6 @@ unsigned LibertyReader::visitVariable(liberty_ast::LibVarDecl* var_decl)
   simple_attri.attri_value = &value_slot;
   return visitSimpleAttri(&simple_attri);
 }
-
 unsigned LibertyReader::visitAxisOrValues(liberty_ast::LibComplexAttribute* attri)
 {
   LibBuilder* lib_builder = get_library_builder();
@@ -1285,22 +1223,32 @@ unsigned LibertyReader::visitSequential(LibertyGroupStmt* group)
   LibBuilder* lib_builder = get_library_builder();
   LibCell* lib_cell = lib_builder->get_cell();
   LibSequential sequential;
+  const bool state_table = isEqual(group->group_name, "statetable");
   sequential.is_latch = isEqual(group->group_name, "latch");
   void* parameter;
   FOREACH_LIBERTY_VEC_ELEM(&group->attri_values, void, parameter)
   {
     // Ignore an unsupported definition as a whole; do not shift state names.
     if (!liberty_is_string_value(parameter)) {
+      if (state_table) {
+        lib_cell->set_unmodeled_resize_semantics();
+      }
       return 1;
     }
     auto* value = liberty_convert_string_value(parameter);
     sequential.state_variables.emplace_back(value->value);
     liberty_free_string_value(value);
     if (sequential.state_variables.back().empty()) {
+      if (state_table) {
+        lib_cell->set_unmodeled_resize_semantics();
+      }
       return 1;
     }
   }
   if (sequential.state_variables.empty()) {
+    if (state_table) {
+      lib_cell->set_unmodeled_resize_semantics();
+    }
     return 1;
   }
   void* statement;
@@ -1316,6 +1264,9 @@ unsigned LibertyReader::visitSequential(LibertyGroupStmt* group)
       }
       liberty_free_simple_attribute_stmt(attr);
     }
+  }
+  if (state_table) {
+    return finishStateTable(*lib_cell, sequential);
   }
   lib_cell->addSequential(std::move(sequential));
   return 1;
@@ -1797,7 +1748,7 @@ unsigned LibertyReader::visitGroup(LibertyGroupStmt* group)
     is_ok = visitOutputCurrentTemplate(group);
   } else if (isEqual(group_name, "cell")) {
     is_ok = visitCell(group);
-  } else if (isEqual(group_name, "ff") || isEqual(group_name, "latch")) {
+  } else if (isEqual(group_name, "ff") || isEqual(group_name, "latch") || isEqual(group_name, "statetable")) {
     is_ok = visitSequential(group);
   } else if (isEqual(group_name, "leakage_power")) {
     is_ok = visitLeakagePower(group);
@@ -1807,7 +1758,7 @@ unsigned LibertyReader::visitGroup(LibertyGroupStmt* group)
     is_ok = visitPin(group);
   } else if (isEqual(group_name, "pg_pin")) {
     is_ok = visitSupplyPin(group);
-  } else if (isEqual(group_name, "statetable") || isEqual(group_name, "ff_bank") || isEqual(group_name, "latch_bank")) {
+  } else if (isEqual(group_name, "ff_bank") || isEqual(group_name, "latch_bank")) {
     if (auto* cell = get_library_builder()->get_cell()) {
       cell->set_unmodeled_resize_semantics();
     }
@@ -1954,7 +1905,7 @@ unsigned LibertyReader::visitCell(liberty_ast::LibGroup* group)
       }
       const auto* value = attr->getFirstValue();
       if (!attr->isSimple() || value == nullptr || !value->isString()) {
-        return 1;
+        continue;
       }
       if (name == "cell_footprint") {
         header.footprint = getRawStringValue(value);
@@ -1985,17 +1936,24 @@ unsigned LibertyReader::visitSequential(liberty_ast::LibGroup* group)
   LibBuilder* lib_builder = get_library_builder();
   LibCell* lib_cell = lib_builder->get_cell();
   LibSequential sequential;
+  const bool state_table = isEqual(group->getGroupType(), "statetable");
   sequential.is_latch = isEqual(group->getGroupType(), "latch");
   if (auto* parameters = group->getParams()) {
     for (auto& parameter : *parameters) {
       // Ignore an unsupported definition as a whole; do not shift state names.
       if (!parameter || !parameter->isString() || getRawStringValue(parameter.get())[0] == '\0') {
+        if (state_table) {
+          lib_cell->set_unmodeled_resize_semantics();
+        }
         return 1;
       }
       sequential.state_variables.emplace_back(getRawStringValue(parameter.get()));
     }
   }
   if (sequential.state_variables.empty()) {
+    if (state_table) {
+      lib_cell->set_unmodeled_resize_semantics();
+    }
     return 1;
   }
   for (auto* statement : group->getStatements()) {
@@ -2006,6 +1964,9 @@ unsigned LibertyReader::visitSequential(liberty_ast::LibGroup* group)
         sequential.attributes[attr->getName()] = getRawStringValue(value);
       }
     }
+  }
+  if (state_table) {
+    return finishStateTable(*lib_cell, sequential);
   }
   lib_cell->addSequential(std::move(sequential));
   return 1;
@@ -2314,7 +2275,7 @@ unsigned LibertyReader::visitGroup(liberty_ast::LibGroup* group)
     is_ok = visitOutputCurrentTemplate(group);
   } else if (isEqual(group_name, "cell")) {
     is_ok = visitCell(group);
-  } else if (isEqual(group_name, "ff") || isEqual(group_name, "latch")) {
+  } else if (isEqual(group_name, "ff") || isEqual(group_name, "latch") || isEqual(group_name, "statetable")) {
     is_ok = visitSequential(group);
     // A latch group additionally carries the clock-gate data/enable
     // expressions used by the CTS cell model; keep that extraction on the
@@ -2341,7 +2302,7 @@ unsigned LibertyReader::visitGroup(liberty_ast::LibGroup* group)
     is_ok = visitPin(group);
   } else if (isEqual(group_name, "pg_pin")) {
     is_ok = visitSupplyPin(group);
-  } else if (isEqual(group_name, "statetable") || isEqual(group_name, "ff_bank") || isEqual(group_name, "latch_bank")) {
+  } else if (isEqual(group_name, "ff_bank") || isEqual(group_name, "latch_bank")) {
     if (auto* cell = get_library_builder()->get_cell()) {
       cell->set_unmodeled_resize_semantics();
     }
