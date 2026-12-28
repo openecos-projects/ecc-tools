@@ -233,9 +233,11 @@ auto sourceHopLegal(const ClusterSynthInput& input, const ClockLoad& load, doubl
   if (std::max(physical_cap_pf, timing_cap_pf) * branch_count > planning_limit || (full_track_cap_pf && *full_track_cap_pf * branch_count > full_track_limit)) {
     return false;
   }
+  const auto* cell = source.liberty ? &*source.liberty : nullptr;
   const auto check = [&](const EdgeValues& slew, FastStaAnalysisKind analysis) {
-    const auto driver = StageTimingModel::evaluateDriver(*source.liberty, slew, timing_cap_pf * branch_count, analysis);
-    return driver && driverLegal(&*source.liberty, *driver, input.max_slew_ns, source.electrical.slew_ns)
+    const auto driver = cell != nullptr ? StageTimingModel::evaluateDriver(*cell, slew, timing_cap_pf * branch_count, analysis)
+                                        : std::optional<DriverTiming>{{.slew_ns = slew}};
+    return driver && driverLegal(cell, *driver, input.max_slew_ns, source.electrical.slew_ns)
            && load.acceptsSlew(StageTimingModel::evaluateChild(*driver, elmore_ns, load.receiver_cell).worst_slew_ns);
   };
   return check(source.slew_ns, FastStaAnalysisKind::kLate)
@@ -2491,7 +2493,7 @@ auto closeElectricalBuffered(const ClusterSynthInput& input, const RouteEstimato
                              ClosureNodes& nodes, const LoadGroup& frontier, RootClosureCache& cache, EntranceCloseAttempt* attempt = nullptr)
     -> std::optional<ClosedTree>
 {
-  if (!input.source.liberty || frontier.empty() || frontier.size() > EffectiveRootMaxFanout(input)) {
+  if (frontier.empty() || frontier.size() > EffectiveRootMaxFanout(input)) {
     return std::nullopt;
   }
   double distance_dbu = 0.0;
@@ -2545,7 +2547,7 @@ auto closeElectricalBuffered(const ClusterSynthInput& input, const RouteEstimato
 
 auto logElectricalSource(const ClusterSynthInput& input, const RouteEstimator& routing, std::span<const ClockLoad> roots, std::string_view trial) -> void
 {
-  if (roots.empty()) {
+  if (!input.source.liberty || roots.empty()) {
     return;
   }
   const auto route = routing.measure(input.source.point, roots, input.source.pin_layers);
@@ -3176,7 +3178,7 @@ auto closeBuffered(const ClusterSynthInput& input, const RouteEstimator& routing
   }
   if (!best) {
     best = closeElectricalBuffered(input, routing, placement, timing, nodes, frontier, repeater_reach);
-    if (!best && input.source.liberty) {
+    if (!best) {
       best = closeMultiStageEntrance(input, routing, placement, timing, nodes, frontier, repeater_reach, trial);
     }
     if (best) {
@@ -7950,9 +7952,6 @@ static auto geometricFeed(const ClusterSynthInput& input, const RouteEstimator& 
   if (feed && feed->first.node == roots.front()) {
     return feed->first;
   }
-  if (!input.source.liberty) {
-    return std::nullopt;
-  }
   // Discard the ordinary leg before retrying with a slew-qualified first hop.
   trial.resize(nodes.size());
   auto recovered = closeElectricalBuffered(input, routing, placement, timing, trial, roots, cache);
@@ -9815,7 +9814,7 @@ auto JoinSparseTrunkCorridors(const ClusterSynthInput& input, const RouteEstimat
 auto RecoverSourceClosure(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
                           std::vector<ClusterNode>& nodes, const LoadGroup& frontier) -> std::optional<ClosedTree>
 {
-  if (!input.source.liberty || frontier.empty() || frontier.size() > input.max_fanout) {
+  if (frontier.empty() || frontier.size() > input.max_fanout) {
     return std::nullopt;
   }
   RootClosureCache reach(input, timing, routing);

@@ -6185,6 +6185,61 @@ TEST(UnifiedCluster, WeakSourceRecoversAcrossPlacementOnlyBlockage)
   expectLegalMaterializedTree(input, result, closed->metrics);
 }
 
+TEST(UnifiedCluster, PrimaryInputPortRecoversMultiStageEntranceAroundMacro)
+{
+  const Point<int> source{300, 500};
+  ClusterFixture fixture(source, 4U, 1000);
+  auto& input = fixture.input;
+  ASSERT_FALSE(input.source.liberty.has_value());
+  input.source.cap_limit_pf = 0.018;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.01;
+  input.masters.front().liberty.output_cap_limit_pf = 0.075;
+  const icts::ClockWireRect wall{400, 100, 650, 900};
+  input.obstructions = {{wall}, {wall}, {wall}};
+  input.placement.blockages.push_back({.bounds = {400, 100, 650, 900}, .max_density = std::nullopt});
+  for (const int y : {400, 600}) {
+    fixture.addLoad({651, y}, {.kind = LoadKind::kExistingClockBranch});
+  }
+
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes{{.load = input.loads[0], .children = {}}, {.load = input.loads[1], .children = {}}};
+  AssignmentWork work;
+  EXPECT_FALSE(CloseTree(input, routing, placement, *timing, nodes, {0U, 1U}, work));
+  const auto closed = icts::clustering::RecoverSourceClosure(input, routing, placement, *timing, nodes, {0U, 1U});
+  ASSERT_TRUE(closed);
+  ASSERT_EQ(closed->roots.size(), 1U);
+  EXPECT_EQ(closed->metrics.terminal_count, 2U);
+  EXPECT_GT(std::ranges::min(closed->metrics.depths), 2U);
+  const auto result = MaterializeTree(input, nodes, closed->roots);
+  expectLegalMaterializedTree(input, result, closed->metrics);
+}
+
+TEST(UnifiedCluster, PrimaryInputPortSynthesizesAcrossPlacementMacroWall)
+{
+  const Point<int> source{80, 500};
+  ClusterFixture fixture(source, 4U, 1000);
+  auto& input = fixture.input;
+  ASSERT_FALSE(input.source.liberty.has_value());
+  input.source.cap_limit_pf = 0.018;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.01;
+  input.masters.front().liberty.output_cap_limit_pf = 0.075;
+  input.placement.blockages.push_back({.bounds = {180, 0, 300, 800}, .max_density = std::nullopt});
+  input.placement.blockages.push_back({.bounds = {380, 200, 500, 1000}, .max_density = std::nullopt});
+  input.placement.blockages.push_back({.bounds = {590, 0, 720, 800}, .max_density = std::nullopt});
+  fixture.addLoad({865, 480});
+  fixture.addLoad({865, 520});
+
+  ClusterSynthMetrics metrics;
+  const auto result = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(result.summary.success);
+  EXPECT_EQ(metrics.terminal_count, 2U);
+  EXPECT_GT(std::ranges::min(metrics.depths), 1U);
+  expectLegalMaterializedTree(input, result, metrics);
+}
+
 auto expectIdenticalClosure(const ClosedTree& a, const ClosedTree& b, const std::vector<ClusterNode>& a_nodes, const std::vector<ClusterNode>& b_nodes) -> void
 {
   EXPECT_EQ(a.roots, b.roots);
