@@ -142,6 +142,58 @@ inline std::vector<PlanarRect> subtractRectFromList(const std::vector<PlanarRect
   return result;
 }
 
+inline std::map<std::string, std::vector<InstancePinShape>> selectCoreFacingPadShapes(const std::vector<InstancePinShape>& shapes, DieSide side)
+{
+  const bool normal_x = side == DieSide::kLeft || side == DieSide::kRight;
+  std::map<std::string, std::vector<const InstancePinShape*>> by_layer;
+  for (const auto& shape : shapes) {
+    by_layer[shape.get_layer_name()].push_back(&shape);
+  }
+  std::map<std::string, std::vector<InstancePinShape>> result;
+  for (auto& [layer, candidates] : by_layer) {
+    int32_t outer_edge = INT32_MIN;
+    for (const auto* s : candidates) {
+      outer_edge = std::max(outer_edge, coreFacingCoordinate(*s, side));
+    }
+    auto normal_interval = [&](const InstancePinShape& s) {
+      return normal_x ? std::pair{s.get_ll_x(), s.get_ur_x()} : std::pair{s.get_ll_y(), s.get_ur_y()};
+    };
+    auto tangent_low = [&](const InstancePinShape& s) { return normal_x ? s.get_ll_y() : s.get_ll_x(); };
+    auto tangent_high = [&](const InstancePinShape& s) { return normal_x ? s.get_ur_y() : s.get_ur_x(); };
+    std::sort(candidates.begin(), candidates.end(), [&](const auto* a, const auto* b) {
+      return std::pair{normal_interval(*a), tangent_low(*a)} < std::pair{normal_interval(*b), tangent_low(*b)};
+    });
+    auto& merged = result[layer];
+    for (const auto* s : candidates) {
+      if (coreFacingCoordinate(*s, side) != outer_edge) {
+        continue;
+      }
+      if (!merged.empty() && normal_interval(merged.back()) == normal_interval(*s) && tangent_low(*s) <= tangent_high(merged.back())) {
+        if (normal_x) {
+          merged.back().set_ur_y(std::max(merged.back().get_ur_y(), s->get_ur_y()));
+        } else {
+          merged.back().set_ur_x(std::max(merged.back().get_ur_x(), s->get_ur_x()));
+        }
+      } else {
+        merged.push_back(*s);
+      }
+    }
+  }
+  return result;
+}
+
+inline std::vector<PlanarRect> subtractPinsFromObstruction(const PlanarRect& obs, const std::vector<PlanarRect>& pins)
+{
+  std::vector<PlanarRect> pieces{obs};
+  for (const auto& pin : pins) {
+    pieces = subtractRectFromList(pieces, pin);
+    if (pieces.empty()) {
+      break;
+    }
+  }
+  return pieces;
+}
+
 inline void collectIOCorePortTasks(Database& database, const Config& config, const PGPinBindings& bindings, std::map<int32_t, IOStripeMap>& stripe_targets,
                                    PGGeometryIndex& geometry, PGCutGeometryIndex& cut_geometry, bool technology_rules, std::vector<IOPortTask>& tasks,
                                    std::vector<IOCoreFailure>& failures)

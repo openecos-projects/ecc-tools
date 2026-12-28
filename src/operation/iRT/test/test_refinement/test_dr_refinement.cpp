@@ -18,9 +18,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
+#include <climits>
+#include <optional>
 
 #include "AccessPoint.hpp"
+#include "CutSpacingGeometry.hpp"
 #include "DRBox.hpp"
 #include "DRBoxGraph.hpp"
 #include "DRModel.hpp"
@@ -40,51 +44,46 @@ struct DRBoxGraphTestAccess
   {
     DetailedRouter::resolveResultViaMasters(0, pins, input, output);
   }
-
-  static void updateNetResult(DRModel& model)
-  {
-    DetailedRouter router;
-    router.updateNetResult(model);
-  }
-
+  static void updateNetResult(DRModel& model) { DetailedRouter().updateNetResult(model); }
   static void updateViolations(DRModel& model, const std::vector<PlanarRect>& regions, const DetailedRouter::RouteViolationCheck& check)
   {
-    DetailedRouter router;
-    router.updateViolationForRegions(model, regions, check);
+    DetailedRouter().updateViolationForRegions(model, regions, check);
   }
-
   static void updatePlanarRect(DRBox& box, ChangeType change_type, int32_t net_idx, int32_t layer_idx, const PlanarRect& rect, bool is_fixed)
   {
-    DetailedRouter router;
-    router.updatePlanarRectToGraph(box, change_type, net_idx, layer_idx, rect, is_fixed);
+    DetailedRouter().updatePlanarRectToGraph(box, change_type, net_idx, layer_idx, rect, is_fixed);
   }
-
   static void splitRepairWave(DRModel& model, std::vector<DRBox>& boxes, bool batch)
   {
     DetailedRouter router;
     if (batch) {
       router.splitRepairBoxResultBatch(model, boxes);
     } else {
-      for (auto& box : boxes) {
+      for (auto& box : boxes)
         router.splitRepairBoxResult(model, box);
-      }
     }
   }
-
   static void buildRepairEnvironment(DRModel& model, std::vector<DRBox>& boxes, bool batch)
   {
     DetailedRouter router;
     if (batch) {
       router.buildRepairNetEnvironmentBatch(model, boxes);
     } else {
-      for (auto& box : boxes) {
+      for (auto& box : boxes)
         router.buildRepairNetEnvironment(model, box);
-      }
     }
+  }
+  static void build(DRModel& model, DRBox& box) { DetailedRouter().buildLayerNodeMap(model, box); }
+  static bool search(DRBox& box, std::optional<uint32_t> budget = {}) { return DetailedRouter().routeSinglePath(box, budget); }
+  static void useGeneralPath(DRBoxGraph& graph) { graph._uniform_grid = false; }
+  static void projectFixed(DRBox& box, PlanarRect rect, ChangeType change, int32_t layer)
+  {
+    NetShape shape(-1, LayerRect(rect, layer), true);
+    DetailedRouter().updateRoutingNetShapeToGraph(box, change, shape, true, std::array{std::pair{9, 9}});
   }
 };
 
-}
+}  // namespace irt
 
 namespace {
 
@@ -454,13 +453,20 @@ void testDRBoxGraphSemantics()
   constexpr int32_t nz = 3;
   constexpr int32_t nx = 4;
   constexpr int32_t ny = 5;
-  std::vector<DRLayerSearchParam> layers(nz);
-  layers[0].routing_hv = layers[1].routing_hv = true;
+  std::vector<DRLayerGrid> grids(nz);
+  for (int32_t z = 0; z < nz; ++z) {
+    grids[z].x_coords = {10, 20, 35, 40};
+    grids[z].y_coords = {100, 200, 230, 400, 550};
+    grids[z].x_local_gcell = {0, 0, 1, 1};
+    grids[z].y_local_gcell = {0, 1, 1, 2, 2};
+    grids[z].param.routing_hv = z < 2;
+  }
   DRBoxGraph graph;
-  graph.init({10, 20, 35, 40}, {100, 200, 230, 400, 550}, {0, 0, 1, 1}, {0, 1, 1, 2, 2}, std::vector<uint8_t>(nz * nx), std::vector<uint8_t>(nz * ny), layers);
-  assert((graph.dxSteps() == std::vector<int32_t>{10, 15, 5}));
-  assert((graph.dySteps() == std::vector<int32_t>{100, 30, 170, 150}));
+  graph.init(std::move(grids));
+  assert((graph.layer(0).dx_step == std::vector<int32_t>{10, 15, 5}));
+  assert((graph.layer(0).dy_step == std::vector<int32_t>{100, 30, 170, 150}));
   assert(graph.size() == nz * nx * ny);
+  const std::array<int32_t, 6> expected_strides{ny, -ny, -1, 1, nx * ny, -(nx * ny)};
   for (int32_t z = 0; z < nz; ++z) {
     for (int32_t x = 0; x < nx; ++x) {
       for (int32_t y = 0; y < ny; ++y) {
@@ -481,7 +487,7 @@ void testDRBoxGraphSemantics()
           if (neighbors[o]) {
             mask |= static_cast<uint8_t>(1U << o);
             ++count;
-            assert(neighbor == id + static_cast<uint32_t>(graph.strides()[o]));
+            assert(neighbor == id + static_cast<uint32_t>(expected_strides[o]));
             assert(graph.neighborId(neighbor, o ^ 1U) == id);
           } else {
             assert(neighbor == kInvalidDRNodeId);
@@ -585,17 +591,22 @@ void testDRBoxGraphSemantics()
 void testDRBoxGraphRectUpdates()
 {
   DRBox box;
-  auto& axis = box.get_box_track_axis();
+  ScaleAxis axis;
   std::vector<int32_t> x_coords{10, 20, 35, 40};
   std::vector<int32_t> y_coords{100, 200, 300, 500};
   axis.set_x_grid_list(RTUTIL.makeScaleGridList(x_coords));
   axis.set_y_grid_list(RTUTIL.makeScaleGridList(y_coords));
   constexpr int32_t nz = 2;
-  std::vector<DRLayerSearchParam> layers(nz);
-  layers[1].routing_hv = true;
+  std::vector<DRLayerGrid> grids(nz);
+  for (int32_t z = 0; z < nz; ++z) {
+    grids[z].x_coords = RTUTIL.getScaleList(5, 45, axis.get_x_grid_list());
+    grids[z].y_coords = RTUTIL.getScaleList(90, 550, axis.get_y_grid_list());
+    grids[z].x_local_gcell.assign(grids[z].x_coords.size(), 0);
+    grids[z].y_local_gcell.assign(grids[z].y_coords.size(), 0);
+    grids[z].param.routing_hv = z == 1;
+  }
   auto& graph = box.get_box_graph();
-  graph.init(RTUTIL.getScaleList(5, 45, axis.get_x_grid_list()), RTUTIL.getScaleList(90, 550, axis.get_y_grid_list()), std::vector<int16_t>(x_coords.size()),
-             std::vector<int16_t>(y_coords.size()), std::vector<uint8_t>(nz * x_coords.size()), std::vector<uint8_t>(nz * y_coords.size()), layers);
+  graph.init(std::move(grids));
 
   constexpr uint8_t above = DRBoxGraph::orientationIndex(Orientation::kAbove);
   graph.addFixedRectNet(graph.nodeId(0, 1, 1), above, 42);
@@ -632,7 +643,7 @@ void testDRBoxGraphRectUpdates()
   const std::vector<PlanarRect> rects{{10, 100, 40, 500}, {40, 500, 40, 500}, {12, 110, 36, 380}, {21, 100, 34, 500}, {10, 201, 40, 299}, {21, 201, 34, 299},
                                       {0, 0, 20, 200},    {0, 0, 4, 89},      {46, 551, 90, 900}, {30, 100, 25, 500}, {10, 290, 40, 210}};
   for (const PlanarRect& rect : rects) {
-    assert(graph.getTrackGrid(rect) == RTUTIL.getTrackGrid(rect, axis));
+    assert(Utility::getTrackGrid(rect, graph.layer(0).x_coords, graph.layer(0).y_coords) == RTUTIL.getTrackGrid(rect, axis));
     for (int32_t z = 0; z < nz; ++z) {
       for (bool is_fixed : {false, true}) {
         for (ChangeType change_type : {ChangeType::kAdd, ChangeType::kAdd, ChangeType::kDel, ChangeType::kDel}) {
@@ -712,6 +723,168 @@ void testMiddleGeometryDelta()
   DataManager::destroyInst();
 }
 
+void testMixedPitchGraphAndSearchFlow()
+{
+  DataManager::initInst();
+  auto& db = RTDM.getDatabase();
+  RTDM.getConfig().bottom_routing_layer_idx = 0;
+  RTDM.getConfig().top_routing_layer_idx = 3;
+  db.get_die().set_real_rect({0, 0, 100, 100});
+  db.set_manufacture_grid(1);
+  db.set_detection_distance(1);
+  std::vector<int32_t> gcells{0, 25, 50, 75, 100};
+  db.get_gcell_axis().set_x_grid_list(Utility::makeScaleGridList(gcells));
+  db.get_gcell_axis().set_y_grid_list(Utility::makeScaleGridList(gcells));
+  SpacingTable spacing;
+  spacing.set_width_list({0});
+  spacing.get_width_parallel_length_map().init(1, 1, 2);
+  auto& layers = db.get_routing_layer_list();
+  layers.resize(4);
+  const std::vector<int32_t> fine_x{0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+  const std::vector<int32_t> fine_y{5, 15, 25, 35, 45, 55, 65, 75, 85, 95};
+  const std::vector<int32_t> wide_x{3, 33, 63, 93};
+  const std::vector<int32_t> wide_y{7, 37, 67, 97};
+  const auto set_tracks = [&](int z, Direction dir, const std::vector<int32_t>& pref, const std::vector<int32_t>& cross) {
+    layers[z].set_layer_idx(z);
+    layers[z].set_prefer_direction(dir);
+    layers[z].set_min_width(4);
+    layers[z].set_prl_spacing_table(spacing);
+    auto p = pref, c = cross;
+    layers[z].get_track_axis().set_x_grid_list(Utility::makeScaleGridList(dir == Direction::kHorizontal ? c : p));
+    layers[z].get_track_axis().set_y_grid_list(Utility::makeScaleGridList(dir == Direction::kHorizontal ? p : c));
+  };
+  set_tracks(0, Direction::kVertical, fine_x, fine_x);
+  set_tracks(1, Direction::kHorizontal, fine_y, fine_y);
+  set_tracks(2, Direction::kVertical, wide_x, wide_x);
+  set_tracks(3, Direction::kHorizontal, wide_y, wide_y);
+  db.get_cut_layer_list().resize(3);
+  db.get_layer_via_master_list().resize(3);
+  for (int z = 0; z < 3; ++z) {
+    auto& via = db.get_layer_via_master_list()[z].emplace_back();
+    via.set_via_master_idx(z, 0);
+    via.set_below_enclosure({-2, -2, 2, 2, z});
+    via.set_above_enclosure({-2, -2, 2, 2, z + 1});
+    via.set_cut_layer_idx(z);
+    via.set_cut_shape_list({{-1, -1, 1, 1}});
+  }
+
+  DRModel model;
+  DRBox box;
+  DRIterParam params{1, 2.5, 1, 2, 4, 1, 0, 1, 10, 10, 10, 1, 5};
+  box.set_dr_iter_param(&params);
+  box.get_box_rect().set_real_rect({0, 0, 100, 100});
+  box.get_box_rect().set_grid_rect({0, 0, 3, 3});
+  box.get_fixed_geometry().build(std::vector<DRFixedShape>{});
+  DRBoxGraphTestAccess::build(model, box);
+  auto& graph = box.get_box_graph();
+  assert(!graph.isUniformGrid());
+  assert(graph.size() == 11 * 10 + 15 * 10 + 4 * 14 + 4 * 4);
+  assert(graph.findNodeId(0, 3, 5) == kInvalidDRNodeId);
+  assert(graph.findNodeId(2, 10, 5) == kInvalidDRNodeId);
+  assert(graph.neighborId(graph.findNodeId(1, 3, 5), 4) == graph.findNodeId(2, 3, 5));
+
+  // Verify hard-obstacle strict rejection, single retry, and reversible deletion.
+  DRTask task;
+  task.set_net_idx(2);
+  auto& state = box.get_route_state();
+  state.set_curr_route_task(&task);
+  state.get_open_queue().prepareNodeIds(graph.size());
+  const auto src = graph.findNodeId(0, 10, 5), dst = graph.findNodeId(1, 10, 5);
+  state.get_start_node_list_list() = {{src}};
+  state.get_end_node_list_list() = {{dst}};
+  DRBoxGraphTestAccess::projectFixed(box, {-1, 4, 101, 6}, ChangeType::kAdd, 0);
+  assert(graph.hasHardObs(src, 4) && graph.hasHardObs(dst, 5));
+  box.set_repair_strict_obstacles(true);
+  assert(!DRBoxGraphTestAccess::search(box, 32));
+  box.set_repair_strict_obstacles(false);
+  state.resetPath();
+  state.get_start_node_list_list() = {{src}};
+  assert(DRBoxGraphTestAccess::search(box, 32));
+  assert(graph.search()[dst].epoch == 3 && graph.search()[dst].known_cost >= 10.0 * params.get_fixed_rect_unit());
+  DRBoxGraphTestAccess::projectFixed(box, {-1, 4, 101, 6}, ChangeType::kDel, 0);
+  assert(!graph.hasHardObs(src, 4) && !graph.hasHardObs(dst, 5));
+
+  // Natural uniform fast path and general path must be bit-exact on identical axes.
+  for (int z = 0; z < 4; ++z)
+    set_tracks(z, z % 2 ? Direction::kHorizontal : Direction::kVertical, fine_x, fine_x);
+  state.clearActiveEndMarks(graph);
+  DRBoxGraphTestAccess::build(model, box);
+  assert(graph.isUniformGrid() && graph.size() == 4 * 11 * 11);
+  const auto u0 = graph.findNodeId(0, 10, 10), u1 = graph.findNodeId(3, 80, 80);
+  graph.addFixedRectNet(u0, 0, 8);
+  state.get_open_queue().prepareNodeIds(graph.size());
+  state.get_start_node_list_list() = {{u0}};
+  state.get_end_node_list_list() = {{u1}};
+  const auto run_search = [&](bool general) {
+    state.resetPath();
+    if (general)
+      DRBoxGraphTestAccess::useGeneralPath(graph);
+    assert(DRBoxGraphTestAccess::search(box, 32));
+    std::vector<std::tuple<uint32_t, uint32_t, uint64_t, uint64_t, uint8_t>> visited;
+    const auto epoch = graph.search()[u0].epoch;
+    for (uint32_t id = 0; id < graph.size(); ++id) {
+      const auto& s = graph.search()[id];
+      if (s.epoch == epoch)
+        visited.emplace_back(id, s.parent_id, std::bit_cast<uint64_t>(s.known_cost), std::bit_cast<uint64_t>(s.estimated_cost), s.state_pdir);
+    }
+    return visited;
+  };
+  const auto fast = run_search(false);
+  assert(fast == run_search(true));
+  DataManager::destroyInst();
+}
+
+void testCutSpacingAnalyticalOracle()
+{
+  const CutGaps wide({INT32_MIN, 0, INT32_MIN + 10, 10}, {INT32_MAX - 10, 0, INT32_MAX, 10});
+  assert(wide.x > int64_t{INT32_MAX} && !wide.overlap() && !wide.closerThan(INT32_MAX));
+  assert(hasCutSpacingConflict({0, 0, 10, 10}, {60, 129, 80, 149}, {130}));
+  assert(!hasCutSpacingConflict({0, 0, 10, 10}, {60, 130, 80, 150}, {130}));
+
+  const std::vector<CutSpacingRules> rule_sets{{12, 4, 16, 6, 18, false}, {12, -3, 16, 0, 0, false}, {10, 4, 15, 0, 0, true}, {10, -4, 15, 0, 0, true}};
+  const std::vector<PlanarRect> obstacles{{-10, -8, -4, 2}, {0, 0, 6, 10}};
+  const std::vector<PlanarRect> cuts{{-2, -3, 4, 3}, {2, -1, 2, 4}};
+  std::vector<int32_t> xs, ys;
+  for (int i = -30; i <= 30; ++i) {
+    if (i % 4 != 1)
+      xs.push_back(i * 2);
+    if (i % 5 != 2)
+      ys.push_back(i * 2);
+  }
+  for (const auto& rules : rule_sets) {
+    for (const auto& obs : obstacles) {
+      for (const auto& cut : cuts) {
+        for (bool horizontal : {true, false}) {
+          std::vector<std::pair<int64_t, int64_t>> bands;
+          const CutAxisGeometry geom = horizontal ? CutAxisGeometry{obs.get_ll_y(), obs.get_ur_y(), obs.get_ll_x(), obs.get_ur_x(),
+                                                                    cut.get_ll_y(), cut.get_ur_y(), cut.get_ll_x(), cut.get_ur_x()}
+                                                  : CutAxisGeometry{obs.get_ll_x(), obs.get_ur_x(), obs.get_ll_y(), obs.get_ur_y(),
+                                                                    cut.get_ll_x(), cut.get_ur_x(), cut.get_ll_y(), cut.get_ur_y()};
+          emitCutSpacingIntervals(geom, rules, [&](int64_t lo, int64_t hi) { bands.emplace_back(lo, hi); });
+          for (int64_t d = -35; d <= 35; ++d) {
+            const PlanarRect moved(cut.get_ll_x() + (horizontal ? d : 0), cut.get_ll_y() + (horizontal ? 0 : d), cut.get_ur_x() + (horizontal ? d : 0),
+                                   cut.get_ur_y() + (horizontal ? 0 : d));
+            const bool actual = std::ranges::any_of(bands, [&](auto b) { return b.first <= d && d <= b.second; });
+            assert(actual == hasCutSpacingConflict(moved, obs, rules));
+          }
+        }
+      }
+      std::vector<int> hits(xs.size() * ys.size());
+      projectCutSpacingColumns(obs, cuts, rules, xs, ys, [&](int32_t x, int32_t lo, int32_t hi) {
+        for (int32_t y = lo; y <= hi; ++y)
+          ++hits[x * ys.size() + y];
+      });
+      for (size_t x = 0; x < xs.size(); ++x) {
+        for (size_t y = 0; y < ys.size(); ++y) {
+          const bool expected = std::ranges::any_of(cuts, [&](const PlanarRect& c) {
+            return hasCutSpacingConflict(obs, {xs[x] + c.get_ll_x(), ys[y] + c.get_ll_y(), xs[x] + c.get_ur_x(), ys[y] + c.get_ur_y()}, rules);
+          });
+          assert(hits[x * ys.size() + y] == int(expected));
+        }
+      }
+    }
+  }
+}
 }
 
 int main()
@@ -726,4 +899,6 @@ int main()
   testDRBoxGraphRectUpdates();
   testExactLocalMinimumArea();
   testMiddleGeometryDelta();
+  testMixedPitchGraphAndSearchFlow();
+  testCutSpacingAnalyticalOracle();
 }

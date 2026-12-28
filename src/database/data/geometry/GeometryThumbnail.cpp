@@ -13,20 +13,14 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
 namespace ecc::geometry {
+namespace thumbnail {
 namespace {
-
-struct LayerStyle
-{
-  uint8_t r = 0;
-  uint8_t g = 0;
-  uint8_t b = 0;
-  uint8_t alpha = 150;
-};
 
 std::optional<int> level_after_token(const std::string& upper_name, const std::string& token)
 {
@@ -103,6 +97,8 @@ LayerStyle hsl_fallback_style(size_t index)
   return style;
 }
 
+}  // namespace
+
 LayerStyle layer_style(const GeometryLayerMetadata& layer, size_t fallback_index)
 {
   static constexpr std::array<std::array<uint8_t, 3>, 7> kMetalColors = {
@@ -138,112 +134,86 @@ LayerStyle layer_style(const GeometryLayerMetadata& layer, size_t fallback_index
   return style;
 }
 
-template <typename T>
-const T* payload_at(std::span<const std::byte> payloads, const ShapeRecord& record)
+ThumbnailCanvas::ThumbnailCanvas(uint32_t width, uint32_t height, Rect32 world_rect)
+    : _width(width), _height(height), _pixels(static_cast<size_t>(width) * height * 4, 255)
 {
-  if (record.payload_size < sizeof(T) || record.payload_offset + sizeof(T) > payloads.size_bytes()) {
-    return nullptr;
-  }
-  return reinterpret_cast<const T*>(payloads.data() + record.payload_offset);
+  const double margin_x = 0.05 * (world_rect.hx - world_rect.lx);
+  const double margin_y = 0.05 * (world_rect.hy - world_rect.ly);
+  _world_lx = world_rect.lx - margin_x;
+  _world_ly_max = world_rect.hy + margin_y;
+  const double world_w = (world_rect.hx - world_rect.lx) + 2.0 * margin_x;
+  const double world_h = (world_rect.hy - world_rect.ly) + 2.0 * margin_y;
+  _scale = std::min(_width / world_w, _height / world_h);
+  _offset_x = (_width - world_w * _scale) / 2.0;
+  _offset_y = (_height - world_h * _scale) / 2.0;
 }
 
-class ThumbnailCanvas
+void ThumbnailCanvas::fill_rect(Rect32 rect, const LayerStyle& style)
 {
- public:
-  ThumbnailCanvas(uint32_t width, uint32_t height, Rect32 world_rect)
-      : _width(width), _height(height), _pixels(static_cast<size_t>(width) * height * 4, 255)
-  {
-    const double margin_x = 0.05 * (world_rect.hx - world_rect.lx);
-    const double margin_y = 0.05 * (world_rect.hy - world_rect.ly);
-    _world_lx = world_rect.lx - margin_x;
-    _world_ly_max = world_rect.hy + margin_y;
-    const double world_w = (world_rect.hx - world_rect.lx) + 2.0 * margin_x;
-    const double world_h = (world_rect.hy - world_rect.ly) + 2.0 * margin_y;
-    _scale = std::min(_width / world_w, _height / world_h);
-    _offset_x = (_width - world_w * _scale) / 2.0;
-    _offset_y = (_height - world_h * _scale) / 2.0;
+  rect = normalize(rect);
+  int x0 = clamp_pixel_x(std::floor(pixel_x(rect.lx)));
+  int x1 = clamp_pixel_x(std::floor(pixel_x(rect.hx)));
+  int y0 = clamp_pixel_y(std::floor(pixel_y(rect.hy)));
+  int y1 = clamp_pixel_y(std::floor(pixel_y(rect.ly)));
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      blend_pixel(x, y, style);
+    }
   }
+}
 
-  void fill_rect(Rect32 rect, const LayerStyle& style)
-  {
-    rect = normalize(rect);
-    int x0 = clamp_pixel_x(std::floor(pixel_x(rect.lx)));
-    int x1 = clamp_pixel_x(std::floor(pixel_x(rect.hx)));
-    int y0 = clamp_pixel_y(std::floor(pixel_y(rect.hy)));
-    int y1 = clamp_pixel_y(std::floor(pixel_y(rect.ly)));
-    for (int y = y0; y <= y1; ++y) {
-      for (int x = x0; x <= x1; ++x) {
+void ThumbnailCanvas::draw_line(const LinePayload& line, const LayerStyle& style)
+{
+  if (line.begin.y == line.end.y) {
+    fill_rect(Rect32{std::min(line.begin.x, line.end.x), line.begin.y - line.width / 2, std::max(line.begin.x, line.end.x),
+                     line.begin.y + line.width / 2},
+              style);
+  } else if (line.begin.x == line.end.x) {
+    fill_rect(Rect32{line.begin.x - line.width / 2, std::min(line.begin.y, line.end.y), line.begin.x + line.width / 2,
+                     std::max(line.begin.y, line.end.y)},
+              style);
+  } else {
+    fill_rect(Rect32{std::min(line.begin.x, line.end.x) - line.width / 2, std::min(line.begin.y, line.end.y) - line.width / 2,
+                     std::max(line.begin.x, line.end.x) + line.width / 2, std::max(line.begin.y, line.end.y) + line.width / 2},
+              style);
+  }
+}
+
+void ThumbnailCanvas::draw_point(const PointPayload& point, const LayerStyle& style)
+{
+  const int cx = clamp_pixel_x(std::floor(pixel_x(point.point.x)));
+  const int cy = clamp_pixel_y(std::floor(pixel_y(point.point.y)));
+  for (int y = cy - 1; y <= cy + 1; ++y) {
+    for (int x = cx - 1; x <= cx + 1; ++x) {
+      if (x >= 0 && x < static_cast<int>(_width) && y >= 0 && y < static_cast<int>(_height)) {
         blend_pixel(x, y, style);
       }
     }
   }
+}
 
-  void draw_line(const LinePayload& line, const LayerStyle& style)
-  {
-    if (line.begin.y == line.end.y) {
-      fill_rect(Rect32{std::min(line.begin.x, line.end.x), line.begin.y - line.width / 2, std::max(line.begin.x, line.end.x),
-                       line.begin.y + line.width / 2},
-                style);
-    } else if (line.begin.x == line.end.x) {
-      fill_rect(Rect32{line.begin.x - line.width / 2, std::min(line.begin.y, line.end.y), line.begin.x + line.width / 2,
-                       std::max(line.begin.y, line.end.y)},
-                style);
-    } else {
-      fill_rect(Rect32{std::min(line.begin.x, line.end.x) - line.width / 2, std::min(line.begin.y, line.end.y) - line.width / 2,
-                       std::max(line.begin.x, line.end.x) + line.width / 2,
-                       std::max(line.begin.y, line.end.y) + line.width / 2},
-                style);
-    }
-  }
+int ThumbnailCanvas::clamp_pixel_x(double value) const
+{
+  return static_cast<int>(std::clamp(value, 0.0, static_cast<double>(_width) - 1.0));
+}
 
-  void draw_point(const PointPayload& point, const LayerStyle& style)
-  {
-    const int cx = clamp_pixel_x(std::floor(pixel_x(point.point.x)));
-    const int cy = clamp_pixel_y(std::floor(pixel_y(point.point.y)));
-    for (int y = cy - 1; y <= cy + 1; ++y) {
-      for (int x = cx - 1; x <= cx + 1; ++x) {
-        if (x >= 0 && x < static_cast<int>(_width) && y >= 0 && y < static_cast<int>(_height)) {
-          blend_pixel(x, y, style);
-        }
-      }
-    }
-  }
+int ThumbnailCanvas::clamp_pixel_y(double value) const
+{
+  return static_cast<int>(std::clamp(value, 0.0, static_cast<double>(_height) - 1.0));
+}
 
-  const std::vector<uint8_t>& pixels() const { return _pixels; }
+void ThumbnailCanvas::blend_pixel(int x, int y, const LayerStyle& style)
+{
+  uint8_t* pixel = _pixels.data() + (static_cast<size_t>(y) * _width + x) * 4;
+  const unsigned alpha = style.alpha;
+  const unsigned inverse = 255 - alpha;
+  pixel[0] = static_cast<uint8_t>((style.r * alpha + pixel[0] * inverse) / 255);
+  pixel[1] = static_cast<uint8_t>((style.g * alpha + pixel[1] * inverse) / 255);
+  pixel[2] = static_cast<uint8_t>((style.b * alpha + pixel[2] * inverse) / 255);
+  pixel[3] = 255;
+}
 
- private:
-  double pixel_x(int32_t world_x) const { return _offset_x + (world_x - _world_lx) * _scale; }
-  double pixel_y(int32_t world_y) const { return _offset_y + (_world_ly_max - world_y) * _scale; }
-
-  int clamp_pixel_x(double value) const
-  {
-    return static_cast<int>(std::clamp(value, 0.0, static_cast<double>(_width) - 1.0));
-  }
-  int clamp_pixel_y(double value) const
-  {
-    return static_cast<int>(std::clamp(value, 0.0, static_cast<double>(_height) - 1.0));
-  }
-
-  void blend_pixel(int x, int y, const LayerStyle& style)
-  {
-    uint8_t* pixel = _pixels.data() + (static_cast<size_t>(y) * _width + x) * 4;
-    const unsigned alpha = style.alpha;
-    const unsigned inverse = 255 - alpha;
-    pixel[0] = static_cast<uint8_t>((style.r * alpha + pixel[0] * inverse) / 255);
-    pixel[1] = static_cast<uint8_t>((style.g * alpha + pixel[1] * inverse) / 255);
-    pixel[2] = static_cast<uint8_t>((style.b * alpha + pixel[2] * inverse) / 255);
-    pixel[3] = 255;
-  }
-
-  uint32_t _width;
-  uint32_t _height;
-  double _world_lx = 0.0;
-  double _world_ly_max = 0.0;
-  double _scale = 0.0;
-  double _offset_x = 0.0;
-  double _offset_y = 0.0;
-  std::vector<uint8_t> _pixels;
-};
+namespace {
 
 void append_be32(std::vector<uint8_t>& out, uint32_t value)
 {
@@ -272,6 +242,8 @@ bool write_png_chunk(std::ofstream& out, const char type[4], const std::vector<u
   out.write(reinterpret_cast<const char*>(crc_bytes.data()), crc_bytes.size());
   return static_cast<bool>(out);
 }
+
+}  // namespace
 
 bool write_png(const std::filesystem::path& png_path, uint32_t width, uint32_t height, const std::vector<uint8_t>& rgba)
 {
@@ -319,11 +291,25 @@ bool write_png(const std::filesystem::path& png_path, uint32_t width, uint32_t h
   return static_cast<bool>(out);
 }
 
+}  // namespace thumbnail
+
+namespace {
+
+template <typename T>
+const T* payload_at(std::span<const std::byte> payloads, const ShapeRecord& record)
+{
+  if (record.payload_size < sizeof(T) || record.payload_offset + sizeof(T) > payloads.size_bytes()) {
+    return nullptr;
+  }
+  return reinterpret_cast<const T*>(payloads.data() + record.payload_offset);
+}
+
 }  // namespace
 
 bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLayerMetadata> layers,
                           const std::filesystem::path& png_path, uint32_t width, uint32_t height)
 {
+  using namespace thumbnail;
   if (width == 0 || height == 0 || png_path.empty()) {
     return false;
   }
@@ -360,24 +346,21 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
       }
     }
 
+    std::map<LayerId, std::vector<const ShapeRecord*>> unknown_buckets;
+    std::vector<std::vector<const ShapeRecord*>> known_buckets(layers.size());
+    for (const ShapeRecord& record : records) {
+      if (record.state != ShapeState::kAlive) continue;
+      const auto order = layer_order.find(record.layer_id);
+      if (order == layer_order.end()) unknown_buckets[record.layer_id].push_back(&record);
+      else known_buckets[order->second].push_back(&record);
+    }
     std::vector<const ShapeRecord*> alive_records;
     alive_records.reserve(records.size());
-    for (const ShapeRecord& record : records) {
-      if (record.state == ShapeState::kAlive) {
-        alive_records.push_back(&record);
-      }
+    for (const auto& [layer_id, bucket] : unknown_buckets) {
+      (void) layer_id;
+      alive_records.insert(alive_records.end(), bucket.begin(), bucket.end());
     }
-    std::stable_sort(alive_records.begin(), alive_records.end(), [&layer_order](const ShapeRecord* lhs, const ShapeRecord* rhs) {
-      const bool lhs_known = layer_order.contains(lhs->layer_id);
-      const bool rhs_known = layer_order.contains(rhs->layer_id);
-      if (lhs_known != rhs_known) {
-        return rhs_known;
-      }
-      if (!lhs_known) {
-        return lhs->layer_id < rhs->layer_id;
-      }
-      return layer_order[lhs->layer_id] < layer_order[rhs->layer_id];
-    });
+    for (const auto& bucket : known_buckets) alive_records.insert(alive_records.end(), bucket.begin(), bucket.end());
 
     ThumbnailCanvas canvas(width, height, bounds);
     for (const ShapeRecord* record : alive_records) {
@@ -388,7 +371,7 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
       } else {
         // Layers without metadata carry structural background (die/core/row/instance bbox):
         // draw a neutral tint underneath every real layer.
-        style = LayerStyle{170, 170, 170, 120};
+        style = kBackgroundStyle;
       }
       switch (record->kind) {
         case ShapeKind::kRect: {

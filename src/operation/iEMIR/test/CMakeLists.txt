@@ -8,6 +8,10 @@ add_executable(iemir_geometry_test ${IEMIR_TEST}/geometry_test.cpp)
 target_link_libraries(iemir_geometry_test PRIVATE iemir_core)
 add_test(NAME iemir_geometry_test COMMAND iemir_geometry_test)
 
+add_executable(iemir_io_ring_builder_test ${IEMIR_TEST}/io_ring_builder_test.cpp)
+target_link_libraries(iemir_io_ring_builder_test PRIVATE iemir_core)
+add_test(NAME iemir_io_ring_builder_test COMMAND iemir_io_ring_builder_test)
+
 add_executable(iemir_power_source_test ${IEMIR_TEST}/power_source_test.cpp)
 target_link_libraries(iemir_power_source_test PRIVATE iemir_core iemir_interface)
 target_include_directories(iemir_power_source_test PRIVATE ${IEMIR_SOURCE}/report)

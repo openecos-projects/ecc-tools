@@ -711,6 +711,49 @@ auto ResolveClockArcCell(const FastStaContext& context, const std::string& inst_
   return true;
 }
 
+auto ResolveClockRootCell(const FastStaContext& context, const std::string& output_pin) -> std::optional<FastStaClockRootCell>
+{
+  const auto output_id = context.findNodeId(output_pin);
+  const auto inputs = context.clock_cell_inputs_by_output.find(output_id);
+  // With several clock inputs, only the propagated timing knows which one is active.
+  if (context.wrapper == nullptr || output_id >= context.nodes.size() || inputs == context.clock_cell_inputs_by_output.end() || inputs->second.size() != 1U) {
+    return std::nullopt;
+  }
+  const auto& arc = inputs->second.front();
+  if (arc.input_node_id >= context.nodes.size() || context.nodes.at(arc.input_node_id).clock_inactive) {
+    return std::nullopt;
+  }
+  const auto& output = context.nodes.at(output_id);
+  FastStaClockRootCell root{.input_pin = context.nodes.at(arc.input_node_id).name(), .cell = {}};
+  if (!arc.edge_triggered) {
+    return ResolveClockArcCell(context, output.instName(), output.cellMaster(), arc.from_port, arc.to_port, root.cell) ? std::optional{std::move(root)}
+                                                                                                                       : std::nullopt;
+  }
+  auto launch = FastStaLiberty::extractLaunchArc(*context.wrapper, output.cellMaster(), arc.from_port, arc.to_port, arc.trigger_transition);
+  if (!launch) {
+    return std::nullopt;
+  }
+  const auto lookup = FastStaConstraints::caseLookup(context, output.instName());
+  std::vector<FastStaLibertyArc> active;
+  for (auto& variant : launch->timing_arcs) {
+    if (FastStaCondition::evaluate(variant.when, lookup) == FastStaLogicValue::kZero) {
+      continue;
+    }
+    // Both output edges follow the trigger edge, whatever sense Liberty declares.
+    variant.positive_unate = true;
+    variant.negative_unate = false;
+    variant.conditional = false;
+    active.push_back(std::move(variant));
+  }
+  if (active.empty()) {
+    return std::nullopt;
+  }
+  launch->timing_arc = active.front();
+  launch->timing_arcs = std::move(active);
+  root.cell = std::move(*launch);
+  return root;
+}
+
 auto QueryCapStatus(const FastStaContext& context, FastStaNetId net_id) -> std::optional<FastStaCapStatus>
 {
   if (!context.clock_timing_valid || net_id >= context.nets.size() || !context.nets.at(net_id).parasiticValid()) {

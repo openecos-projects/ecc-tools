@@ -192,6 +192,7 @@ class Sdc
   // Constraint rules consume read-only connectivity, never propagated timing.
   void setClockSources(const Network& network, TimingClock& clock, const std::vector<std::string>& objects) const;
   bool matchesClockSource(const Network& network, const std::string& source, const std::string& pin) const;
+  bool clockAllowsPin(std::string_view name, const std::vector<std::string>& sources, const std::string& pin) const;
   bool clockAllowsNetArc(const Network& network, const std::string& clock, const std::string& driver, const std::string& load,
                          int before = std::numeric_limits<int>::max()) const;
   std::vector<std::pair<const LibertyCell*, const LibertyPort*>> drivingCellPorts(const LibertyLibrary& liberty, const std::string& pin) const;

@@ -461,7 +461,7 @@ void PDNGenerator::addUncoveredEdgeStripes(PGModel& pg_model)
 }
 
 void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y,
-                                  int32_t end_x, int32_t end_y, bool mark_macro_gap_candidates)
+                                  int32_t end_x, int32_t end_y, bool mark_macro_cut_candidates)
 {
   if (width <= 0 || (start_x == end_x && start_y == end_y)) {
     return;
@@ -475,26 +475,11 @@ void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, 
     return;
   }
 
-  RoutingLayer* routing_layer = findRoutingLayer(layer_name);
-  auto inside_macro_placement_halo = [&](int32_t sx, int32_t sy, int32_t ex, int32_t ey) {
-    const PlanarRect box(std::min(sx, ex) - width / 2, std::min(sy, ey) - width / 2, std::max(sx, ex) + width / 2, std::max(sy, ey) + width / 2);
-    for (Instance* inst : _placed_macro_list) {
-      if (routing_layer != nullptr && routing_layer->get_order() > getMacroTopLayerOrder(*inst)) {
-        continue;
-      }
-      const PlanarRect& halo = inst->get_placement_halo_rect();
-      if (halo.get_ll_x() <= box.get_ll_x() && box.get_ur_x() <= halo.get_ur_x() && halo.get_ll_y() <= box.get_ll_y() && box.get_ur_y() <= halo.get_ur_y()) {
-        return true;
-      }
-    }
-    return false;
-  };
-
+  const bool macro_cut_candidate = mark_macro_cut_candidates && segment_type == PGSegmentType::kStripe;
   bool horizontal = start_y == end_y;
   int32_t line_begin = horizontal ? std::min(start_x, end_x) : std::min(start_y, end_y);
   int32_t line_end = horizontal ? std::max(start_x, end_x) : std::max(start_y, end_y);
   int32_t current_coord = line_begin;
-  bool has_previous_blockage = false;
   for (std::pair<int32_t, int32_t>& blockage_interval : blockage_interval_list) {
     if (blockage_interval.second <= current_coord) {
       continue;
@@ -504,12 +489,9 @@ void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, 
       const int32_t sy = horizontal ? start_y : current_coord;
       const int32_t ex = horizontal ? blockage_interval.first : start_x;
       const int32_t ey = horizontal ? start_y : blockage_interval.first;
-      const bool macro_gap_candidate
-          = mark_macro_gap_candidates && segment_type == PGSegmentType::kStripe && (has_previous_blockage || inside_macro_placement_halo(sx, sy, ex, ey));
-      addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_gap_candidate);
+      addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_cut_candidate);
     }
     current_coord = std::max(current_coord, blockage_interval.second);
-    has_previous_blockage = true;
     if (current_coord >= line_end) {
       return;
     }
@@ -519,13 +501,12 @@ void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, 
     const int32_t sy = horizontal ? start_y : current_coord;
     const int32_t ex = horizontal ? line_end : start_x;
     const int32_t ey = horizontal ? start_y : line_end;
-    const bool macro_gap_candidate = mark_macro_gap_candidates && segment_type == PGSegmentType::kStripe && inside_macro_placement_halo(sx, sy, ex, ey);
-    addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_gap_candidate);
+    addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_cut_candidate);
   }
 }
 
 void PDNGenerator::addUnblockedLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x,
-                                           int32_t start_y, int32_t end_x, int32_t end_y, bool macro_gap_candidate)
+                                           int32_t start_y, int32_t end_x, int32_t end_y, bool macro_cut_candidate)
 {
   if (start_x == end_x && start_y == end_y) {
     return;
@@ -538,8 +519,8 @@ void PDNGenerator::addUnblockedLineSegment(std::string net_name, std::string lay
   pg_segment.set_start_coord(start_x, start_y);
   pg_segment.set_end_coord(end_x, end_y);
   pg_segment.set_generated(true);
-  if (macro_gap_candidate) {
-    pg_segment.mark_macro_gap_stripe();
+  if (macro_cut_candidate) {
+    pg_segment.mark_macro_cut_stripe();
   }
   FPDM.getDatabase().get_pg_segment_list().push_back(pg_segment);
 }

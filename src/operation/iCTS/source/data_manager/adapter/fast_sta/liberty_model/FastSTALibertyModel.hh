@@ -148,4 +148,10 @@ struct FastStaLibertyCell
   auto operator==(const FastStaLibertyCell&) const -> bool = default;
 };
 
+struct FastStaClockRootCell
+{
+  std::string input_pin = "";
+  FastStaLibertyCell cell;
+};
+
 }  // namespace icts

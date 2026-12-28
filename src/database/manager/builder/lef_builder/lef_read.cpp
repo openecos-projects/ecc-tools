@@ -31,7 +31,6 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
 #include "lef_read.h"
 
 #include <algorithm>
@@ -45,6 +44,7 @@
 #include "property_parser/cutlayer_parser.h"
 #include "property_parser/masterslicelayer_parser.h"
 #include "property_parser/routinglayer_parser.h"
+#include "utility/logger/Logger.hpp"
 
 using std::string;
 using std::vector;
@@ -498,7 +498,8 @@ int LefRead::parse_layer(lefiLayer* lef_layer)
   return kDbSuccess;
 }
 
-static lefiAntennaModel* select_antenna_model(lefiLayer* lef_layer) {
+static lefiAntennaModel* select_antenna_model(lefiLayer* lef_layer)
+{
   const int num_models = lef_layer->numAntennaModel();
   if (num_models <= 0) {
     return nullptr;
@@ -514,11 +515,14 @@ static lefiAntennaModel* select_antenna_model(lefiLayer* lef_layer) {
   return lef_layer->antennaModel(0);
 }
 
-static void parse_antenna_model(lefiLayer* lef_layer, IdbLayerAntennaProps* dest) {
-  if (!lef_layer || !dest) return;
+static void parse_antenna_model(lefiLayer* lef_layer, IdbLayerAntennaProps* dest)
+{
+  if (!lef_layer || !dest)
+    return;
 
   lefiAntennaModel* am = select_antenna_model(lef_layer);
-  if (am == nullptr) return;
+  if (am == nullptr)
+    return;
 
   if (lef_layer->numAntennaModel() > 1) {
     ECCLOG.warn(ecc::Loc::current(), "[idb warning] Layer ", lef_layer->name(), " declares ", lef_layer->numAntennaModel(),
@@ -526,30 +530,42 @@ static void parse_antenna_model(lefiLayer* lef_layer, IdbLayerAntennaProps* dest
                 " is stored; the antenna limits of the other oxides are ignored.");
   }
 
-  if (am->hasAntennaAreaRatio()) dest->set_antenna_area_ratio(am->antennaAreaRatio());
-  if (am->hasAntennaCumAreaRatio()) dest->set_antenna_cum_area_ratio(am->antennaCumAreaRatio());
+  if (am->hasAntennaAreaRatio())
+    dest->set_antenna_area_ratio(am->antennaAreaRatio());
+  if (am->hasAntennaCumAreaRatio())
+    dest->set_antenna_cum_area_ratio(am->antennaCumAreaRatio());
   if (am->hasAntennaAreaFactor()) {
     dest->set_antenna_area_factor(am->antennaAreaFactor());
     dest->set_antenna_area_factor_diffuse_only(am->hasAntennaAreaFactorDUO());
   }
-  if (am->hasAntennaSideAreaRatio()) dest->set_antenna_side_area_ratio(am->antennaSideAreaRatio());
-  if (am->hasAntennaCumSideAreaRatio()) dest->set_antenna_cum_side_area_ratio(am->antennaCumSideAreaRatio());
+  if (am->hasAntennaSideAreaRatio())
+    dest->set_antenna_side_area_ratio(am->antennaSideAreaRatio());
+  if (am->hasAntennaCumSideAreaRatio())
+    dest->set_antenna_cum_side_area_ratio(am->antennaCumSideAreaRatio());
   if (am->hasAntennaSideAreaFactor()) {
     dest->set_antenna_side_area_factor(am->antennaSideAreaFactor());
     dest->set_antenna_side_area_factor_diffuse_only(am->hasAntennaSideAreaFactorDUO());
   }
-  if (am->hasAntennaGatePlusDiff()) dest->set_antenna_gate_plus_diff(am->antennaGatePlusDiff());
-  if (am->hasAntennaAreaMinusDiff()) dest->set_antenna_area_minus_diff(am->antennaAreaMinusDiff());
+  if (am->hasAntennaGatePlusDiff())
+    dest->set_antenna_gate_plus_diff(am->antennaGatePlusDiff());
+  if (am->hasAntennaAreaMinusDiff())
+    dest->set_antenna_area_minus_diff(am->antennaAreaMinusDiff());
 
-  if (am->hasAntennaDiffAreaRatio()) dest->set_antenna_diff_area_ratio(am->antennaDiffAreaRatio());
-  if (am->hasAntennaCumDiffAreaRatio()) dest->set_antenna_cum_diff_area_ratio(am->antennaCumDiffAreaRatio());
-  if (am->hasAntennaDiffSideAreaRatio()) dest->set_antenna_diff_side_area_ratio(am->antennaDiffSideAreaRatio());
-  if (am->hasAntennaCumDiffSideAreaRatio()) dest->set_antenna_cum_diff_side_area_ratio(am->antennaCumDiffSideAreaRatio());
+  if (am->hasAntennaDiffAreaRatio())
+    dest->set_antenna_diff_area_ratio(am->antennaDiffAreaRatio());
+  if (am->hasAntennaCumDiffAreaRatio())
+    dest->set_antenna_cum_diff_area_ratio(am->antennaCumDiffAreaRatio());
+  if (am->hasAntennaDiffSideAreaRatio())
+    dest->set_antenna_diff_side_area_ratio(am->antennaDiffSideAreaRatio());
+  if (am->hasAntennaCumDiffSideAreaRatio())
+    dest->set_antenna_cum_diff_side_area_ratio(am->antennaCumDiffSideAreaRatio());
 
-  if (am->hasAntennaCumRoutingPlusCut()) dest->set_antenna_cum_routing_plus_cut(true);
+  if (am->hasAntennaCumRoutingPlusCut())
+    dest->set_antenna_cum_routing_plus_cut(true);
 
   auto parse_pwl = [](lefiAntennaPWL* pwl, std::vector<std::pair<double, double>>& out) {
-    if (!pwl) return;
+    if (!pwl)
+      return;
     for (int k = 0; k < pwl->numPWL(); ++k) {
       out.push_back({pwl->PWLdiffusion(k), pwl->PWLratio(k)});
     }
@@ -1114,6 +1130,8 @@ int LefRead::parse_pin(lefiPin* lef_pin)
 
   if (lef_pin->hasUse()) {
     term->set_type(lef_pin->use());
+  } else {
+    term->set_type(IdbConnectType::kSignal);
   }
 
   if (lef_pin->hasShape()) {
@@ -1190,7 +1208,6 @@ int LefRead::parse_pin(lefiPin* lef_pin)
       term->add_antenna_partial_cut_area(l, lef_pin->antennaPartialCutArea(i));
     }
   }
-
 
   // Calculate average coordinate of all the ports
   int32_t coordinate_x = 0;
@@ -1582,12 +1599,11 @@ int LefRead::parse_via(lefiVia* lef_via)
     /// rows and cols
     int32_t num_rows = 1;
     int32_t num_cols = 1;
-    if (lef_via->hasRowCol()){
+    if (lef_via->hasRowCol()) {
       num_rows = lef_via->numCutRows();
       num_cols = lef_via->numCutCols();
     }
     via_master->set_cut_row_col(num_rows, num_cols);
-
   }
 
   return kDbSuccess;

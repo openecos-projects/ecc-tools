@@ -32,6 +32,7 @@ TclInitSTA::TclInitSTA(const char* cmd_name) : TclCmd(cmd_name)
   // int32_t thread_number;            // optional
   _config_list.push_back(std::make_pair("-thread_number", ValueType::kInt));
   _config_list.push_back(std::make_pair("-output_sdf", ValueType::kString));
+  _config_list.push_back(std::make_pair("-input_pins", ValueType::kString));
   // int32_t output_timing_reports;     // optional
   _config_list.push_back(std::make_pair("-output_timing_reports", ValueType::kInt));
   // int32_t output_timing_features;    // optional
@@ -73,11 +74,11 @@ unsigned TclInitSTA::exec()
       return 0;
     }
   }
-  for (const std::string key : {"-output_sdf", "-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
+  for (const std::string key : {"-output_sdf", "-input_pins", "-min_slew_degradation", "-adjust_driver_resistance", "-check_constant_capacitance"}) {
     if (!config_map.contains(key))
       continue;
     std::string value = std::any_cast<std::string>(config_map.at(key));
-    if (key == "-output_sdf" && (value == "true" || value == "false"))
+    if ((key == "-output_sdf" || key == "-input_pins") && (value == "true" || value == "false"))
       value = value == "true" ? "1" : "0";
     if (value != "0" && value != "1") {
       const std::string message = key + " must be 0 or 1";
@@ -86,6 +87,7 @@ unsigned TclInitSTA::exec()
     }
     config_map[key] = int32_t(value == "1");
   }
+  config_map.try_emplace("-input_pins", true);
   try {
     if (!STAI.initSTA(config_map)) {
       Tcl_SetObjResult(ecc::ScriptEngine::getOrCreateInstance()->get_interp(),

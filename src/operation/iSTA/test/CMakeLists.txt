@@ -425,6 +425,11 @@ target_link_libraries(test_ista_clock_gating PRIVATE ista_clock_checker ista_pat
 add_test(NAME ista_clock_gating COMMAND test_ista_clock_gating)
 set_tests_properties(ista_clock_gating PROPERTIES TIMEOUT 30)
 
+add_executable(test_ista_clock_loop EXCLUDE_FROM_ALL clock_loop_test.cpp)
+target_link_libraries(test_ista_clock_loop PRIVATE ista_delay_calculator ista_sdc ista_interface ista_timing_analyzer)
+add_test(NAME ista_clock_loop COMMAND test_ista_clock_loop)
+set_tests_properties(ista_clock_loop PROPERTIES TIMEOUT 30)
+
 add_executable(test_ista_waveform_solver EXCLUDE_FROM_ALL waveform_solver_test.cpp)
 target_link_libraries(test_ista_waveform_solver PRIVATE ista_arnoldi_delay_calculator)
 add_test(NAME ista_waveform_solver COMMAND test_ista_waveform_solver)

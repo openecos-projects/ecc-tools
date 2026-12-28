@@ -1214,7 +1214,8 @@ void ClockTreeModel::recoverTrunkHeadroom()
   }
 }
 
-auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only) -> void
+auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only,
+                    const std::unordered_set<std::string>* skip_nets, std::unordered_set<std::string>* stalled_nets_out) -> void
 {
   std::vector<bool> targeted(tree.nodes().size());
   for (const auto id : materialized_violating_nodes) {
@@ -1231,7 +1232,11 @@ auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_v
     if (measured_only && !targeted[id]) {
       continue;
     }
-    const bool trace = targeted[id] && tree.environment().row_repair && tree.environment().preserve_closure_depth;
+    const auto& net_name = tree.nodes()[id].netName();
+    if (skip_nets != nullptr && !net_name.empty() && skip_nets->contains(net_name)) {
+      continue;
+    }
+    const bool trace = targeted[id] && tree.environment().row_repair != nullptr && tree.environment().preserve_closure_depth;
     const auto initial_edits = tree.edits();
     if (trace) {
       tree._repair_rejections.fill(0U);
@@ -1296,6 +1301,9 @@ auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_v
       } else if (!tree.leaf(id) && tree.downsizeTrunkReceiver(id)) {
         CTSLOG.info(Loc::current(), "Clock electrical receiver downsize: net=", tree.nodes()[id].netName());
       }
+    }
+    if (stalled_nets_out != nullptr && targeted[id] && tree.edits() == initial_edits && !net_name.empty()) {
+      stalled_nets_out->insert(net_name);
     }
     if (trace) {
       using Reason = ClockTreeModel::EditRejection;

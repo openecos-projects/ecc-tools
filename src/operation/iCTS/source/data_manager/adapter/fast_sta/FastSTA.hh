@@ -142,6 +142,8 @@ class FastSTA
   auto collectSharedClockPathLimits(std::span<const FastStaContextId> contexts, std::span<FastStaClockPathCapture> captures) const -> bool;
   auto resolveClockArcCell(FastStaContextId context_id, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
                            const std::string& output_port, FastStaLibertyCell& out) const -> bool;
+  // The cell that carries another clock into this clock root, such as a divider flop.
+  auto resolveClockRootCell(FastStaContextId context_id, const std::string& output_pin) const -> std::optional<FastStaClockRootCell>;
   auto queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>;
   auto queryFanoutStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaFanoutStatus>;
   auto querySlewStatus(FastStaContextId context_id, FastStaNodeId node_id) const -> std::optional<FastStaSlewStatus>;

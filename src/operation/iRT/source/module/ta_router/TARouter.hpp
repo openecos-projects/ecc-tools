@@ -124,7 +124,7 @@ class TARouter
   void addEdge(TANet& ta_net, int32_t first_node_idx, int32_t second_node_idx, int32_t layer_idx, const PlanarRect& guide_rect, bool is_via);
   void attachPins(TANet& ta_net, NodeMap& node_map);
   std::vector<int32_t> collectViaStackNodes(const TANet& ta_net, int32_t start_edge_idx, std::vector<bool>& via_edge_visited) const;
-  const RoutingLayer* getViaStackTrackLayer(const TANet& ta_net, const std::vector<int32_t>& stack_node_idx_list, bool is_x) const;
+  std::vector<int32_t> getViaStackTracks(const TANet& net, const std::vector<int32_t>& nodes, bool is_x, int32_t lo, int32_t hi) const;
   int32_t resolveViaStackFreeCoord(const TANet& ta_net, const std::vector<int32_t>& stack_node_idx_list, const PlanarRect& gcell_rect,
                                    bool is_x) const;
   void updateNodeAndViaCoords(TANet& ta_net) const;

@@ -9,9 +9,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
+#include "GeometryDeflater.h"
 #include "json.hpp"
 
 namespace ecc::geometry {
@@ -24,7 +26,8 @@ class GeometryDisplayWriter
   enum class Encoding : uint32_t
   {
     kCells = 1,
-    kRecords = 2
+    kRecords = 2,
+    kRecordsZlib = 3
   };
 
   GeometryDisplayWriter(const std::filesystem::path& path, nlohmann::json metadata, Encoding encoding)
@@ -40,6 +43,9 @@ class GeometryDisplayWriter
     _metadata_size = static_cast<uint32_t>(text.size());
     if (!path.parent_path().empty())
       std::filesystem::create_directories(path.parent_path());
+    if (encoding == Encoding::kRecordsZlib)
+      _deflater = std::make_unique<GeometryDeflater>(
+          [this](const Bytef* data, size_t size) { _output.write(reinterpret_cast<const char*>(data), size); });
     _output.exceptions(std::ios::badbit | std::ios::failbit);
     try {
       _output.open(_temporary, std::ios::binary | std::ios::trunc);
@@ -87,14 +93,15 @@ class GeometryDisplayWriter
 
   void record(nlohmann::json value)
   {
-    if (_encoding != Encoding::kRecords)
+    if (_encoding == Encoding::kCells)
       throw std::runtime_error("Geometry display encoding mismatch");
     sanitize(value);
     auto bytes = nlohmann::json::to_msgpack(value);
     if (bytes.size() > 64 * 1024 * 1024)
       throw std::runtime_error("Geometry display record exceeds 64 MiB");
-    _offsets.push_back(static_cast<uint64_t>(_output.tellp()) - _data_offset);
-    _output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    append_offset();
+    payload(bytes.data(), bytes.size());
+    _blob_size += bytes.size();
     ++_count;
   }
 
@@ -103,11 +110,13 @@ class GeometryDisplayWriter
     if (_finished)
       throw std::runtime_error("Geometry display already published");
     uint64_t index = 0;
-    if (_encoding == Encoding::kRecords) {
-      index = static_cast<uint64_t>(_output.tellp());
-      _offsets.push_back(index - _data_offset);
-      for (uint64_t offset : _offsets)
-        integer(offset, 8);
+    if (_encoding != Encoding::kCells) {
+      // Raw indexes are file-relative; compressed indexes are decoded-stream-relative.
+      index = _deflater ? _blob_size : _data_offset + _blob_size;
+      append_offset();
+      payload(_offsets.data(), _offsets.size());
+      if (_deflater)
+        _deflater->finish();
     }
     _output.seekp(0);
     header(index);
@@ -133,6 +142,20 @@ class GeometryDisplayWriter
     }
   }
 
+  void payload(const uint8_t* data, size_t size)
+  {
+    if (_deflater)
+      _deflater->append(data, size);
+    else
+      _output.write(reinterpret_cast<const char*>(data), size);
+  }
+
+  void append_offset()
+  {
+    for (unsigned i = 0; i < 8; ++i)
+      _offsets.push_back(static_cast<uint8_t>(_blob_size >> (8 * i)));
+  }
+
   void integer(uint64_t value, unsigned bytes)
   {
     for (unsigned i = 0; i < bytes; ++i)
@@ -155,8 +178,10 @@ class GeometryDisplayWriter
   std::ofstream _output;
   uint32_t _metadata_size = 0;
   uint64_t _data_offset = 0;
+  uint64_t _blob_size = 0;
+  std::unique_ptr<GeometryDeflater> _deflater;
   uint64_t _count = 0;
-  std::vector<uint64_t> _offsets;
+  std::vector<uint8_t> _offsets;
   bool _finished = false;
 };
 

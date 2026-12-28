@@ -114,14 +114,14 @@ evaluation/api文件夹提供外部使用的接口，根据指标进行分类，
 ### Timing(Power) API
 
 支持通过四种不同的线长模型（HPWL，FLUTE，EGR，DR）完成RC Tree的构建，并进行静态时序分析和功耗分析。支持时序、功耗各项指标的计算，支持设计级、线网级、路径级的时序和功耗指标查询。值得注意的是，时序评估器尚未支持直接基于布线结果(route.def)构建RCTree进行时序和功耗分析，目前EGR和DR需要调用iRT分别执行完对应GR和DR的流程，较为耗时。
-- 时序：setup_tns, setup_wns, hold_tns, hold_wns, suggest_freq
+- 时序：setup_tns, setup_wns, hold_tns, hold_wns
 - 功耗：static_power, dynamic_power
 
 |  接口名   |                   输入参数                  |                     返回类型                     |    底层逻辑  |
 | :-----: | :--------------------------------------: | :------------------------------------------: | :------------------------------------------: |
 |  `runSTA()` |    —              |      —           | 启动iSTA/iPW进行时序/功耗的评估，保存在对应线长模型与评估指标的map中，默认执行五种线长模型   |
 |  `evalTiming(string, bool)` |    线长模型，是否在流程中执行过iRT            |      —           | 启动iSTA/iPW进行时序/功耗的评估，只评估指定线长模型对应的时序/功耗，保存在对应线长模型与评估指标的map中   |
-|  `evalDesign()` |    —            | `struct{clock_name, setup_tns, setup_wns, hold_tns, hold_wns, suggest_freq, static_power, dynamic_power}`               | 从线长模型与评估指标的map中，查询并返回整个设计的时序和功耗信息，默认执行五种线长模型   |
+|  `evalDesign()` |    —            | `struct{clock_name, setup_tns, setup_wns, hold_tns, hold_wns, static_power, dynamic_power}`               | 从线长模型与评估指标的map中，查询并返回整个设计的时序和功耗信息，默认执行五种线长模型   |
 |  `evalNetPower()` |    —            | `map<线长模型，<线网名称，switch power>>`               | 从线长模型与功耗指标的map中，查询并返回特定线长模型下每个线网对应的切换功耗   |
 |  `getEarlySlack(string)` |    引脚名称            |        `early_slack`        | 计算引脚对应的early_slack值   |
 |  `getLateSlack(string)` |    引脚名称            |        `late_slack`        | 计算引脚对应的late_slack值   |

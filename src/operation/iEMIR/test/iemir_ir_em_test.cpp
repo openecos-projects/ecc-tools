@@ -204,8 +204,8 @@ void checkViaCutLayerAndParallelVias()
   Technology tech;
   MetalRule m1{"MET1", 1.0, 25.0, 0.0, 0.0, true, 1.0, 0.0};
   MetalRule m2{"MET2", 1.0, 25.0, 0.0, 0.0, true, 1.0, 0.0};
-  ViaRule v1{"VIA1", 1.0, true, 10.0, "MET1", "MET2"};
-  ViaRule v2{"VIA2", 12.0, true, 1.0, "MET1", "MET2"};
+  ViaRule v1{"VIA1", 1.0, true, 10.0};
+  ViaRule v2{"VIA2", 12.0, true, 1.0};
   tech.addMetalRule(m1);
   tech.addMetalRule(m2);
   tech.addViaRule(v1);

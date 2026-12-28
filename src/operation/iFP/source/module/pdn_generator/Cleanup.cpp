@@ -14,8 +14,11 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 
+#include <algorithm>
+#include <deque>
 #include <fstream>
 #include <numeric>
+#include <set>
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
@@ -26,151 +29,6 @@
 #include "Utility.hpp"
 
 namespace ifp {
-
-void PDNGenerator::pruneDeadEndStripes()
-{
-  Monitor monitor;
-  FPLOG.info(Loc::current(), "Starting...");
-  auto& database = FPDM.getDatabase();
-  auto& segments = database.get_pg_segment_list();
-  if (segments.empty()) {
-    FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-    return;
-  }
-
-  auto overlaps = [](const PlanarRect& first, const PlanarRect& second) {
-    return first.get_ll_x() <= second.get_ur_x() && second.get_ll_x() <= first.get_ur_x() && first.get_ll_y() <= second.get_ur_y()
-           && second.get_ll_y() <= first.get_ur_y();
-  };
-
-  // PG pin shapes of placed macros/pads.  Standard-cell PG pins are on the
-  // lower layers and are irrelevant to an upper-layer PG stripe.
-  std::map<std::string, std::vector<InstancePinShape>> pin_shapes_by_layer;
-  for (auto& instance : database.get_instance_list()) {
-    if (!instance.get_placed() || instance.is_delete_instance()) {
-      continue;
-    }
-    auto master_it = database.get_cell_master_map().find(instance.get_master_name());
-    if (master_it == database.get_cell_master_map().end()) {
-      continue;
-    }
-    const CellMaster& master = master_it->second;
-    if (!instance.get_macro() && !master.get_pad() && !master.get_pad_filler() && !master.get_corner()) {
-      continue;
-    }
-    for (const auto& shape : FPI.getPlacedShapes(instance, master.get_pg_pin_shapes())) {
-      pin_shapes_by_layer[shape.get_layer_name()].push_back(shape);
-    }
-  }
-
-  std::map<std::pair<std::string, std::string>, std::vector<size_t>> lines_by_net_layer;
-  for (size_t index = 0; index < segments.size(); ++index) {
-    if (segments[index].is_line()) {
-      lines_by_net_layer[{segments[index].get_net_name(), segments[index].get_layer_name()}].push_back(index);
-    }
-  }
-
-  const int32_t dbu = std::max(1, database.get_micron_dbu());
-  const int64_t max_dead_end_length = static_cast<int64_t>(10) * dbu;
-  std::vector<bool> remove(segments.size(), false);
-  std::ofstream report;
-  const Config& config = FPDM.getConfig();
-  if (!config.pg_temp_directory_path.empty()) {
-    report.open(config.pg_temp_directory_path + "/dead_end_stripes.rpt");
-    report << "net layer direction fixed_coord begin end length\n";
-  }
-
-  int32_t pruned = 0;
-  for (size_t index = 0; index < segments.size(); ++index) {
-    const PGSegment& stripe = segments[index];
-    if (stripe.get_type() != PGSegmentType::kStripe) {
-      continue;
-    }
-    const bool horizontal = stripe.is_horizontal();
-    const int32_t begin = horizontal ? stripe.get_start_x() : stripe.get_start_y();
-    const int32_t end = horizontal ? stripe.get_end_x() : stripe.get_end_y();
-    const int64_t length = std::abs(static_cast<int64_t>(end) - begin);
-    if (length >= max_dead_end_length) {
-      continue;
-    }
-
-    const PlanarRect stripe_rect = wireRect(stripe);
-    bool has_contact = false;
-    auto pin_iter = pin_shapes_by_layer.find(stripe.get_layer_name());
-    if (pin_iter != pin_shapes_by_layer.end()) {
-      for (const auto& shape : pin_iter->second) {
-        if (overlaps(stripe_rect, shape)) {
-          has_contact = true;
-          break;
-        }
-      }
-    }
-    if (!has_contact) {
-      auto line_iter = lines_by_net_layer.find({stripe.get_net_name(), stripe.get_layer_name()});
-      if (line_iter != lines_by_net_layer.end()) {
-        for (size_t other_index : line_iter->second) {
-          if (other_index == index) {
-            continue;
-          }
-          if (overlaps(stripe_rect, wireRect(segments[other_index]))) {
-            has_contact = true;
-            break;
-          }
-        }
-      }
-    }
-    if (!has_contact) {
-      for (const auto& layer_pair : config.pg_layer_pair_list) {
-        std::string other_layer;
-        if (layer_pair.get_first_layer_name() == stripe.get_layer_name()) {
-          other_layer = layer_pair.get_second_layer_name();
-        } else if (layer_pair.get_second_layer_name() == stripe.get_layer_name()) {
-          other_layer = layer_pair.get_first_layer_name();
-        } else {
-          continue;
-        }
-        auto other_iter = lines_by_net_layer.find({stripe.get_net_name(), other_layer});
-        if (other_iter == lines_by_net_layer.end()) {
-          continue;
-        }
-        for (size_t other_index : other_iter->second) {
-          if (overlaps(stripe_rect, wireRect(segments[other_index]))) {
-            has_contact = true;
-            break;
-          }
-        }
-        if (has_contact) {
-          break;
-        }
-      }
-    }
-    if (has_contact) {
-      continue;
-    }
-
-    remove[index] = true;
-    ++pruned;
-    if (report) {
-      report << stripe.get_net_name() << ' ' << stripe.get_layer_name() << ' ' << (horizontal ? "H" : "V") << ' '
-             << (horizontal ? stripe.get_start_y() : stripe.get_start_x()) << ' ' << begin << ' ' << end << ' ' << length << '\n';
-    }
-  }
-
-  if (pruned == 0) {
-    FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-    return;
-  }
-  std::vector<PGSegment> kept;
-  kept.reserve(segments.size() - pruned);
-  for (size_t index = 0; index < segments.size(); ++index) {
-    if (!remove[index]) {
-      kept.push_back(std::move(segments[index]));
-    }
-  }
-  segments = std::move(kept);
-  FPLOG.info(Loc::current(), "Pruned ", pruned, " dead-end stripe segment(s) without a pin or same-layer connection.");
-  FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-}
 
 void PDNGenerator::trimStripeEnds(bool preserve_io_core_ends, const std::string& report_name)
 {
@@ -479,7 +337,9 @@ void PDNGenerator::trimStripeEnds(bool preserve_io_core_ends, const std::string&
   const int32_t grid = std::max(1, database.get_manufacture_grid());
   for (const auto& candidate : candidates) {
     if (candidate.first_contact == INT32_MAX) {
-      FPLOG.warn(Loc::current(), "PG stripe has no physical contact; retained on '", segments[candidate.index].get_net_name(), "'.");
+      if (preserve_io_core_ends || !segments[candidate.index].is_macro_cut_stripe()) {
+        FPLOG.warn(Loc::current(), "PG stripe has no physical contact; retained on '", segments[candidate.index].get_net_name(), "'.");
+      }
       continue;
     }
     auto& stripe = segments[candidate.index];
@@ -786,7 +646,7 @@ void PDNGenerator::trimDanglingFollowPins()
   }
 }
 
-void PDNGenerator::pruneUnneededMacroGapStripes()
+void PDNGenerator::pruneRedundantStripes(const PGModel& pg_model)
 {
   Database& database = FPDM.getDatabase();
   auto& segments = database.get_pg_segment_list();
@@ -794,33 +654,21 @@ void PDNGenerator::pruneUnneededMacroGapStripes()
     return;
   }
 
-  const int32_t bin_size = std::max(1, database.get_micron_dbu() * 64);
-  const bool technology_rules = hasTechnologyViaRules();
-  PGGeometryIndex segment_geometry(bin_size);
-  PGGeometryIndex pin_geometry(bin_size);
-  std::vector<std::vector<std::pair<std::string, PlanarRect>>> segment_shapes(segments.size());
-  for (size_t index = 0; index < segments.size(); ++index) {
-    PGSegment& segment = segments[index];
-    auto net_iter = database.get_pg_net_name_to_idx_map().find(segment.get_net_name());
-    if (net_iter == database.get_pg_net_name_to_idx_map().end()) {
-      continue;
-    }
-    const int32_t net = net_iter->second;
-    if (segment.is_line()) {
-      segment_shapes[index].emplace_back(segment.get_layer_name(), wireRect(segment));
-    } else if (segment.get_type() == PGSegmentType::kVia) {
-      for (const auto& shape : viaLayerShapes(segment, technology_rules)) {
-        segment_shapes[index].emplace_back(shape.get_layer_name(), shape);
-      }
-    }
-    for (const auto& [layer, rect] : segment_shapes[index]) {
-      segment_geometry.add(layer, rect, net, static_cast<int32_t>(index));
-    }
+  const auto& net_idx_map = database.get_pg_net_name_to_idx_map();
+  std::set<std::string> dedicated_nets;
+  for (const auto& conn : pg_model.get_dedicated_pg_connections()) {
+    dedicated_nets.insert(conn.net_name);
   }
 
-  forEachPlacedPGPin(database, [&](const std::string& layer, const PlanarRect& rect, int32_t net) { pin_geometry.add(layer, rect, net); });
-
-  std::map<std::pair<std::string, std::string>, std::set<std::string>> upper_mesh_layers_by_net_and_layer;
+  // Collect configured multilayer stripe-mesh adjacencies per (net, layer).
+  std::map<std::pair<std::string, std::string>, std::set<std::string>> upper_mesh_layers;
+  std::map<std::pair<std::string, std::string>, std::set<std::string>> lower_mesh_layers;
+  std::set<std::pair<std::string, std::string>> stripe_net_layers;
+  for (const PGSegment& segment : segments) {
+    if (segment.get_type() == PGSegmentType::kStripe && !dedicated_nets.contains(segment.get_net_name())) {
+      stripe_net_layers.emplace(segment.get_net_name(), segment.get_layer_name());
+    }
+  }
   for (const PGLayerPair& pair : FPDM.getConfig().pg_layer_pair_list) {
     RoutingLayer* first_layer = findRoutingLayer(pair.get_first_layer_name());
     RoutingLayer* second_layer = findRoutingLayer(pair.get_second_layer_name());
@@ -829,126 +677,430 @@ void PDNGenerator::pruneUnneededMacroGapStripes()
     }
     const std::string& lower_name = first_layer->get_order() < second_layer->get_order() ? first_layer->get_name() : second_layer->get_name();
     const std::string& upper_name = first_layer->get_order() < second_layer->get_order() ? second_layer->get_name() : first_layer->get_name();
-    const bool configured_stripe = std::any_of(FPDM.getConfig().pg_stripe_list.begin(), FPDM.getConfig().pg_stripe_list.end(),
-                                               [&](const PGStripe& stripe) { return stripe.get_layer_name() == upper_name; });
-    if (!configured_stripe) {
-      continue;
-    }
-    for (const PGSegment& segment : segments) {
-      if (segment.get_type() == PGSegmentType::kStripe && segment.get_layer_name() == upper_name) {
-        upper_mesh_layers_by_net_and_layer[{segment.get_net_name(), lower_name}].insert(upper_name);
+    for (const PGNet& net : database.get_pg_net_list()) {
+      const std::string& net_name = net.get_name();
+      if (dedicated_nets.contains(net_name)) {
+        continue;
+      }
+      if (stripe_net_layers.contains({net_name, upper_name})) {
+        upper_mesh_layers[{net_name, lower_name}].insert(upper_name);
+      }
+      if (stripe_net_layers.contains({net_name, lower_name})) {
+        lower_mesh_layers[{net_name, upper_name}].insert(lower_name);
       }
     }
   }
 
-  auto get_upper_mesh_layers = [&](const PGSegment& candidate) {
-    auto layer_iter = upper_mesh_layers_by_net_and_layer.find({candidate.get_net_name(), candidate.get_layer_name()});
-    if (layer_iter == upper_mesh_layers_by_net_and_layer.end()) {
-      return std::set<std::string>{};
+  auto is_basic_candidate = [&](const PGSegment& segment) {
+    if (!segment.is_macro_cut_stripe() || !segment.get_generated() || segment.is_rail_repair() || segment.get_type() != PGSegmentType::kStripe) {
+      return false;
     }
-    return layer_iter->second;
+    if (dedicated_nets.contains(segment.get_net_name()) || !net_idx_map.contains(segment.get_net_name())) {
+      return false;
+    }
+    const std::pair<std::string, std::string> key{segment.get_net_name(), segment.get_layer_name()};
+    return upper_mesh_layers.contains(key) || lower_mesh_layers.contains(key);
   };
 
-  std::vector<bool> remove_segment(segments.size(), false);
-  int32_t removed_stripe_count = 0;
-  int32_t removed_via_count = 0;
+  std::set<int32_t> candidate_nets;
+  std::deque<int32_t> worklist;
+  std::vector<bool> in_queue(segments.size(), false);
   for (size_t index = 0; index < segments.size(); ++index) {
-    const PGSegment& candidate = segments[index];
-    if (!candidate.is_macro_gap_stripe() || !candidate.get_generated() || candidate.is_rail_repair() || candidate.get_type() != PGSegmentType::kStripe) {
-      continue;
+    if (is_basic_candidate(segments[index])) {
+      candidate_nets.insert(net_idx_map.at(segments[index].get_net_name()));
+      worklist.push_back(static_cast<int32_t>(index));
+      in_queue[index] = true;
     }
-    const std::set<std::string> upper_layers = get_upper_mesh_layers(candidate);
-    if (upper_layers.empty()) {
-      continue;
+  }
+  if (worklist.empty()) {
+    return;
+  }
+
+  const int32_t bin_size = std::max(1, database.get_micron_dbu() * 10);
+  const bool technology_rules = hasTechnologyViaRules();
+  PGGeometryIndex segment_geometry(bin_size);
+  PGGeometryIndex pin_geometry(bin_size);
+  std::vector<bool> net_has_terminals(database.get_pg_net_list().size(), false);
+  forEachPlacedPGPin(database, [&](const std::string& layer, const PlanarRect& rect, int32_t net) {
+    if (candidate_nets.contains(net)) {
+      pin_geometry.add(layer, rect, net);
+      if (net >= 0 && static_cast<size_t>(net) < net_has_terminals.size()) {
+        net_has_terminals[net] = true;
+      }
     }
-    auto net_iter = database.get_pg_net_name_to_idx_map().find(candidate.get_net_name());
-    RoutingLayer* candidate_layer = findRoutingLayer(candidate.get_layer_name());
-    if (net_iter == database.get_pg_net_name_to_idx_map().end() || candidate_layer == nullptr) {
+  });
+
+  const size_t total_segments = segments.size();
+  std::vector<std::vector<std::pair<std::string, PlanarRect>>> segment_shapes(total_segments);
+  std::vector<std::vector<int32_t>> adj(total_segments);
+  std::vector<int32_t> segment_net_id(total_segments, -1);
+  for (size_t index = 0; index < total_segments; ++index) {
+    PGSegment& segment = segments[index];
+    auto net_iter = net_idx_map.find(segment.get_net_name());
+    if (net_iter == net_idx_map.end() || !candidate_nets.contains(net_iter->second)) {
       continue;
     }
     const int32_t net = net_iter->second;
+    segment_net_id[index] = net;
+    if (segment.get_type() == PGSegmentType::kFollowPin || segment.get_type() == PGSegmentType::kIoWire) {
+      net_has_terminals[net] = true;
+    }
+    if (segment.is_line()) {
+      segment_shapes[index].emplace_back(segment.get_layer_name(), wireRect(segment));
+    } else if (segment.get_type() == PGSegmentType::kVia) {
+      for (const auto& shape : viaLayerShapes(segment, technology_rules)) {
+        segment_shapes[index].emplace_back(shape.get_layer_name(), shape);
+      }
+    }
+    const int32_t idx = static_cast<int32_t>(index);
+    for (const auto& [layer, rect] : segment_shapes[index]) {
+      for (int32_t other : segment_geometry.touchingOwners(layer, rect, net)) {
+        if (other >= 0 && other != idx) {
+          adj[idx].push_back(other);
+          adj[other].push_back(idx);
+        }
+      }
+      segment_geometry.add(layer, rect, net, idx);
+    }
+  }
+  for (auto& neighbors : adj) {
+    if (neighbors.size() > 1) {
+      std::sort(neighbors.begin(), neighbors.end());
+      neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+    }
+  }
+
+  const std::string& supply_bottom_layer = pg_model.get_power_layer_pair().get_first_layer_name();
+  const std::string& supply_top_layer = pg_model.get_power_layer_pair().get_second_layer_name();
+  const RoutingLayer* supply_top_routing = supply_top_layer.empty() ? nullptr : findRoutingLayer(supply_top_layer);
+  const int32_t supply_top_order = supply_top_routing != nullptr ? supply_top_routing->get_order() : -1;
+
+  std::vector<bool> via_touches_supply_top(total_segments, false);
+  std::vector<bool> via_is_supply_ref(total_segments, false);
+  if (!supply_top_layer.empty()) {
+    for (size_t index = 0; index < total_segments; ++index) {
+      if (segment_net_id[index] < 0 || segments[index].get_type() != PGSegmentType::kVia) {
+        continue;
+      }
+      bool has_top = false;
+      bool has_lower = false;
+      bool has_bottom = false;
+      for (const auto& [layer, rect] : segment_shapes[index]) {
+        if (layer == supply_top_layer) {
+          has_top = true;
+        } else {
+          if (!supply_bottom_layer.empty() && layer == supply_bottom_layer) {
+            has_bottom = true;
+          }
+          const RoutingLayer* rl = findRoutingLayer(layer);
+          if (rl != nullptr && supply_top_order >= 0 && rl->get_order() < supply_top_order) {
+            has_lower = true;
+          }
+        }
+      }
+      via_touches_supply_top[index] = has_top;
+      via_is_supply_ref[index] = has_top && (!supply_bottom_layer.empty() ? has_bottom : has_lower);
+    }
+  }
+
+  auto rects_touch = [](const PlanarRect& first, const PlanarRect& second) {
+    const int32_t dx = std::min(first.get_ur_x(), second.get_ur_x()) - std::max(first.get_ll_x(), second.get_ll_x());
+    const int32_t dy = std::min(first.get_ur_y(), second.get_ur_y()) - std::max(first.get_ll_y(), second.get_ll_y());
+    return dx >= 0 && dy >= 0 && (dx > 0 || dy > 0);
+  };
+
+  std::vector<bool> active(total_segments, true);
+  std::vector<int32_t> visited_stamp(total_segments, 0);
+  std::vector<int32_t> removal_stamp(total_segments, 0);
+  std::vector<int32_t> boundary_stamp(total_segments, 0);
+  int32_t cur_visit_stamp = 0;
+  int32_t cur_removal_stamp = 0;
+  int32_t cur_boundary_stamp = 0;
+  std::vector<int32_t> bfs_queue;
+  bfs_queue.reserve(1024);
+
+  int32_t removed_stripe_count = 0;
+  int32_t removed_via_count = 0;
+
+  while (!worklist.empty()) {
+    const int32_t idx = worklist.front();
+    worklist.pop_front();
+    in_queue[idx] = false;
+    if (!active[idx]) {
+      continue;
+    }
+
+    const PGSegment& candidate = segments[idx];
+    if (!is_basic_candidate(candidate)) {
+      continue;
+    }
+    const RoutingLayer* candidate_layer = findRoutingLayer(candidate.get_layer_name());
+    const int32_t net = segment_net_id[idx];
+    if (candidate_layer == nullptr || net < 0) {
+      continue;
+    }
+
+    const std::pair<std::string, std::string> net_layer_key{candidate.get_net_name(), candidate.get_layer_name()};
+    const auto upper_iter = upper_mesh_layers.find(net_layer_key);
+    const auto lower_iter = lower_mesh_layers.find(net_layer_key);
+    const std::set<std::string> empty_layers;
+    const std::set<std::string>& upper_layers = upper_iter != upper_mesh_layers.end() ? upper_iter->second : empty_layers;
+    const std::set<std::string>& lower_layers = lower_iter != lower_mesh_layers.end() ? lower_iter->second : empty_layers;
+    if (upper_layers.empty() && lower_layers.empty()) {
+      continue;
+    }
+
     const PlanarRect candidate_rect = wireRect(candidate);
     if (!pin_geometry.touchingOwners(candidate.get_layer_name(), candidate_rect, net).empty()) {
       continue;
     }
 
     std::set<int32_t> attached_vias;
-    bool has_external_contact = false;
-    for (int32_t owner : segment_geometry.touchingOwners(candidate.get_layer_name(), candidate_rect, net)) {
-      if (owner < 0 || static_cast<size_t>(owner) == index || static_cast<size_t>(owner) >= segments.size()) {
+    bool has_protected_contact = false;
+    for (int32_t neighbor : adj[idx]) {
+      if (!active[neighbor]) {
         continue;
       }
-      if (segments[owner].is_line()) {
-        has_external_contact = true;
-      } else if (segments[owner].get_type() == PGSegmentType::kVia) {
-        attached_vias.insert(owner);
+      if (segments[neighbor].is_line()) {
+        has_protected_contact = true;
+        break;
+      }
+      if (segments[neighbor].get_type() == PGSegmentType::kVia) {
+        attached_vias.insert(neighbor);
+      } else {
+        has_protected_contact = true;
+        break;
       }
     }
-    if (has_external_contact) {
+    if (has_protected_contact) {
       continue;
     }
 
-    std::set<int32_t> upper_stripes;
-    for (int32_t via_index : attached_vias) {
-      const PGSegment& via = segments[via_index];
-      if (!via.get_generated()) {
-        has_external_contact = true;
+    std::set<int32_t> upper_targets;
+    std::set<int32_t> lower_targets;
+    for (int32_t via_idx : attached_vias) {
+      const PGSegment& via = segments[via_idx];
+      if (!via.get_generated() || via.is_macro_pin_via() || via.is_followpin_via() || segment_shapes[via_idx].empty()) {
+        has_protected_contact = true;
         break;
       }
-      for (const auto& [layer_name, via_rect] : segment_shapes[via_index]) {
-        if (!pin_geometry.touchingOwners(layer_name, via_rect, net).empty()) {
-          has_external_contact = true;
+      for (const auto& [shape_layer_name, via_rect] : segment_shapes[via_idx]) {
+        if (!pin_geometry.touchingOwners(shape_layer_name, via_rect, net).empty()) {
+          has_protected_contact = true;
           break;
         }
-        RoutingLayer* via_layer = findRoutingLayer(layer_name);
-        if (via_layer == nullptr) {
-          has_external_contact = true;
+        const RoutingLayer* shape_layer = findRoutingLayer(shape_layer_name);
+        if (shape_layer == nullptr) {
+          has_protected_contact = true;
           break;
         }
-        if (via_layer->get_order() < candidate_layer->get_order()) {
-          has_external_contact = true;
-          break;
-        }
-        const std::set<int32_t> connected_owners = segment_geometry.touchingOwners(layer_name, via_rect, net);
-        if (layer_name == candidate.get_layer_name()) {
-          for (int32_t owner : connected_owners) {
-            if (owner >= 0 && owner != via_index && static_cast<size_t>(owner) != index) {
-              has_external_contact = true;
-              break;
-            }
-          }
-        } else if (via_layer->get_order() > candidate_layer->get_order()) {
-          for (int32_t owner : connected_owners) {
-            if (owner < 0 || owner == via_index || static_cast<size_t>(owner) >= segments.size()) {
+
+        const std::set<int32_t> owners = segment_geometry.touchingOwners(shape_layer_name, via_rect, net);
+        if (shape_layer_name == candidate.get_layer_name()) {
+          for (int32_t owner : owners) {
+            if (owner < 0 || !active[owner] || owner == via_idx || owner == idx) {
               continue;
             }
-            const PGSegment& connected = segments[owner];
-            if (connected.is_line() && upper_layers.contains(layer_name) && connected.get_type() == PGSegmentType::kStripe && !connected.is_rail_repair()) {
-              upper_stripes.insert(owner);
+            if (!attached_vias.contains(owner)) {
+              has_protected_contact = true;
+              break;
+            }
+          }
+        } else {
+          std::vector<int32_t> same_layer_lines;
+          std::vector<int32_t> same_layer_vias;
+          for (int32_t owner : owners) {
+            if (owner < 0 || !active[owner] || owner == via_idx || owner == idx) {
+              continue;
+            }
+            if (segments[owner].is_line()) {
+              same_layer_lines.push_back(owner);
+            } else if (segments[owner].get_type() == PGSegmentType::kVia) {
+              if (!attached_vias.contains(owner)) {
+                same_layer_vias.push_back(owner);
+              }
             } else {
-              has_external_contact = true;
+              has_protected_contact = true;
+              break;
+            }
+          }
+          if (has_protected_contact) {
+            break;
+          }
+
+          const bool is_upper = shape_layer->get_order() > candidate_layer->get_order();
+          const std::set<std::string>& allowed_layers = is_upper ? upper_layers : lower_layers;
+          std::set<int32_t>& target_set = is_upper ? upper_targets : lower_targets;
+          for (int32_t line_owner : same_layer_lines) {
+            const PGSegment& connected = segments[line_owner];
+            if (connected.get_generated() && connected.get_type() == PGSegmentType::kStripe && !connected.is_rail_repair()
+                && allowed_layers.contains(shape_layer_name)) {
+              target_set.insert(line_owner);
+            } else {
+              has_protected_contact = true;
+              break;
+            }
+          }
+          if (has_protected_contact) {
+            break;
+          }
+
+          // Allow incidental opposite-side via-to-via enclosure overlap when
+          // the surviving target stripe independently supports the other via.
+          for (int32_t other_via : same_layer_vias) {
+            bool supported_by_target = false;
+            for (int32_t line_owner : same_layer_lines) {
+              const PlanarRect target_rect = wireRect(segments[line_owner]);
+              for (const auto& [ov_layer, ov_rect] : segment_shapes[other_via]) {
+                if (ov_layer == shape_layer_name && rects_touch(target_rect, ov_rect)) {
+                  supported_by_target = true;
+                  break;
+                }
+              }
+              if (supported_by_target) {
+                break;
+              }
+            }
+            if (!supported_by_target) {
+              has_protected_contact = true;
               break;
             }
           }
         }
-        if (has_external_contact) {
+        if (has_protected_contact) {
           break;
         }
       }
-      if (has_external_contact) {
+      if (has_protected_contact) {
         break;
       }
     }
-    if (has_external_contact || upper_stripes.size() > 1) {
+    if (has_protected_contact) {
       continue;
     }
 
-    remove_segment[index] = true;
+    // Preserve interlayer couplers bridging both upper and lower mesh layers.
+    if (!upper_targets.empty() && !lower_targets.empty()) {
+      continue;
+    }
+
+    const size_t total_targets = upper_targets.size() + lower_targets.size();
+    const bool tier_a = total_targets <= 1;
+    const int32_t axial_length = std::abs(candidate.get_end_x() - candidate.get_start_x()) + std::abs(candidate.get_end_y() - candidate.get_start_y());
+    const bool is_top_supply = !supply_top_layer.empty() && candidate.get_layer_name() == supply_top_layer && upper_layers.empty();
+    const bool tier_b = !tier_a && is_top_supply && axial_length < candidate.get_width() && upper_targets.empty() && lower_targets.size() == 2
+                        && (supply_bottom_layer.empty() || std::all_of(lower_targets.begin(), lower_targets.end(), [&](int32_t target) {
+                              return segments[target].get_layer_name() == supply_bottom_layer;
+                            }));
+    if (!tier_a && !tier_b) {
+      continue;
+    }
+
+    // Mark deletion set D = {idx} U attached_vias and collect surviving boundary B.
+    ++cur_removal_stamp;
+    removal_stamp[idx] = cur_removal_stamp;
+    bool touches_supply_top = !supply_top_layer.empty() && candidate.get_layer_name() == supply_top_layer;
+    for (int32_t via_idx : attached_vias) {
+      removal_stamp[via_idx] = cur_removal_stamp;
+      touches_supply_top |= via_touches_supply_top[via_idx];
+    }
+
+    ++cur_boundary_stamp;
+    std::vector<int32_t> boundary;
+    auto collect_boundary = [&](int32_t removed_vertex) {
+      for (int32_t nb : adj[removed_vertex]) {
+        if (active[nb] && removal_stamp[nb] != cur_removal_stamp && boundary_stamp[nb] != cur_boundary_stamp) {
+          boundary_stamp[nb] = cur_boundary_stamp;
+          boundary.push_back(nb);
+        }
+      }
+    };
+    collect_boundary(idx);
+    for (int32_t via_idx : attached_vias) {
+      collect_boundary(via_idx);
+    }
+
+    const bool needs_supply_check = touches_supply_top && !boundary.empty() && net_has_terminals[net];
+
+    // Fast path for Tier A when a single surviving target directly supports
+    // every boundary vertex and no supply-reference search is required.
+    bool safe_to_remove = true;
+    if (!boundary.empty()) {
+      bool fast_connected = false;
+      if (tier_a && !needs_supply_check) {
+        if (boundary.size() == 1) {
+          fast_connected = true;
+        } else if (total_targets == 1) {
+          const int32_t target = !upper_targets.empty() ? *upper_targets.begin() : *lower_targets.begin();
+          const auto& target_adj = adj[target];
+          fast_connected = std::all_of(boundary.begin(), boundary.end(), [&](int32_t b) {
+            return b == target || std::binary_search(target_adj.begin(), target_adj.end(), b);
+          });
+        }
+      }
+
+      if (!fast_connected) {
+        ++cur_visit_stamp;
+        bfs_queue.clear();
+        const int32_t start = boundary.front();
+        visited_stamp[start] = cur_visit_stamp;
+        bfs_queue.push_back(start);
+
+        size_t reached_boundary = 1;
+        bool has_supply_stripe = false;
+        bool has_supply_via = false;
+        auto inspect_supply = [&](int32_t u) {
+          if (!needs_supply_check) {
+            return;
+          }
+          if (!has_supply_stripe && segments[u].get_type() == PGSegmentType::kStripe && segments[u].get_layer_name() == supply_top_layer) {
+            has_supply_stripe = true;
+          }
+          if (!has_supply_via && via_is_supply_ref[u]) {
+            has_supply_via = true;
+          }
+        };
+        inspect_supply(start);
+
+        size_t head = 0;
+        while (head < bfs_queue.size()) {
+          if (reached_boundary == boundary.size() && (!needs_supply_check || (has_supply_stripe && has_supply_via))) {
+            break;
+          }
+          const int32_t u = bfs_queue[head++];
+          for (int32_t v : adj[u]) {
+            if (!active[v] || removal_stamp[v] == cur_removal_stamp || visited_stamp[v] == cur_visit_stamp) {
+              continue;
+            }
+            visited_stamp[v] = cur_visit_stamp;
+            if (boundary_stamp[v] == cur_boundary_stamp) {
+              ++reached_boundary;
+            }
+            inspect_supply(v);
+            bfs_queue.push_back(v);
+          }
+        }
+
+        safe_to_remove = (reached_boundary == boundary.size()) && (!needs_supply_check || (has_supply_stripe && has_supply_via));
+      }
+    }
+
+    if (!safe_to_remove) {
+      continue;
+    }
+
+    active[idx] = false;
     ++removed_stripe_count;
-    for (int32_t via_index : attached_vias) {
-      if (!remove_segment[via_index]) {
-        remove_segment[via_index] = true;
+    for (int32_t via_idx : attached_vias) {
+      if (active[via_idx]) {
+        active[via_idx] = false;
         ++removed_via_count;
+      }
+    }
+    for (int32_t b : boundary) {
+      if (active[b] && !in_queue[b] && is_basic_candidate(segments[b])) {
+        worklist.push_back(b);
+        in_queue[b] = true;
       }
     }
   }
@@ -958,15 +1110,15 @@ void PDNGenerator::pruneUnneededMacroGapStripes()
   }
 
   std::vector<PGSegment> kept_segments;
-  kept_segments.reserve(segments.size() - removed_stripe_count - removed_via_count);
-  for (size_t index = 0; index < segments.size(); ++index) {
-    if (!remove_segment[index]) {
+  kept_segments.reserve(total_segments - removed_stripe_count - removed_via_count);
+  for (size_t index = 0; index < total_segments; ++index) {
+    if (active[index]) {
       kept_segments.push_back(std::move(segments[index]));
     }
   }
   segments = std::move(kept_segments);
   FPI.resetPGViaAdjustment();
-  FPLOG.info(Loc::current(), "Removed ", removed_stripe_count, " unneeded macro-gap stripe(s) and ", removed_via_count, " exclusive via(s).");
+  FPLOG.info(Loc::current(), "Removed ", removed_stripe_count, " redundant macro-cut stripe(s) and ", removed_via_count, " exclusive via(s).");
 }
 
 }  // namespace ifp

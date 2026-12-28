@@ -28,6 +28,20 @@
 
 namespace ifp {
 
+enum class PGSourceMode
+{
+  kMesh,
+  kIOPads,
+  kExternal
+};
+
+struct IOBondPadConfig
+{
+  bool enable = false;
+  bool spread_for_single_row = true;
+  std::set<std::string> exclude_instances;
+};
+
 struct PGIOCoreConnectConfig
 {
   // Only straight paths (collinear direct_extension, preferred-direction
@@ -93,10 +107,12 @@ class Config
   std::string io_cell_definition_file;                // io_cell.definition_file_path
   double io_cell_power_spacing_micron = 1000.0;       // io_cell.power.target_group_spacing
   bool io_cell_auto_resize = true;                    // io_cell.auto_resize.enable
+  IOBondPadConfig io_cell_bond_pad;                   // io_cell.bond_pad
   std::vector<PGGlobalConnect> pg_connect_list;       // optional
   std::string core_power_net;
   std::string core_ground_net;
   PGIOCoreConnectConfig pg_io_core_connect;
+  PGSourceMode pg_source_mode = PGSourceMode::kMesh;
   std::vector<std::string> pg_required_net_list;
   bool pg_connect_pads = false;
   bool pg_require_connected_pins = true;

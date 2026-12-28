@@ -1,9 +1,10 @@
 #pragma once
 
-#include "GeometryStore.h"
-
 #include <cstdint>
 #include <filesystem>
+
+#include "GeometryStore.h"
+#include "InstancedSnapshotData.h"
 
 namespace ecc::geometry {
 
@@ -12,8 +13,9 @@ struct SnapshotReadOptions
   std::filesystem::path manifest_path;
 };
 
-struct SnapshotReadResult
+struct SnapshotReadResult : InstancedSnapshotData
 {
+  uint32_t schema_version = kGeometrySchemaVersion;
   bool ok = false;
   std::filesystem::path manifest_path;
   uint64_t shape_count = 0;

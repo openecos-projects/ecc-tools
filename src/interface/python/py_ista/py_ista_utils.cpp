@@ -48,13 +48,13 @@ double parseSmallNetLimit(const std::string& text)
   return checkedSmallNetLimit(value);
 }
 
-bool parseOutputSdf(const std::string& value)
+bool parseSwitch(const std::string& key, const std::string& value)
 {
   if (value == "0" || value == "false")
     return false;
   if (value == "1" || value == "true")
     return true;
-  throw std::invalid_argument("-output_sdf must be 0, 1, false or true");
+  throw std::invalid_argument(key + " must be 0, 1, false or true");
 }
 }  // namespace
 
@@ -69,10 +69,12 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
   config_file >> json;
 
   const auto& sta = json.contains("STA") ? json.at("STA") : json;
-  for (const auto* key : {"output_sdf", "-output_sdf"}) {
-    if (sta.contains(key)) {
-      const auto& flag = sta.at(key);
-      config_map["-output_sdf"] = parseOutputSdf(flag.is_string() ? flag.get<std::string>() : flag.dump());
+  for (const std::string option : {"-output_sdf", "-input_pins"}) {
+    for (const auto& key : {option.substr(1), option}) {
+      if (sta.contains(key)) {
+        const auto& flag = sta.at(key);
+        config_map[option] = parseSwitch(option, flag.is_string() ? flag.get<std::string>() : flag.dump());
+      }
     }
   }
 
@@ -151,8 +153,11 @@ bool initStaConfigMapByJSON(const std::string& config, std::map<std::string, std
 
 void initStaConfigMapByDict(std::map<std::string, std::string>& config_dict, std::map<std::string, std::any>& config_map)
 {
-  if (config_dict.contains("-output_sdf"))
-    config_map["-output_sdf"] = parseOutputSdf(config_dict.at("-output_sdf"));
+  for (const auto* key : {"-output_sdf", "-input_pins"}) {
+    if (config_dict.contains(key))
+      config_map[key] = parseSwitch(key, config_dict.at(key));
+  }
+  config_map.try_emplace("-input_pins", true);
   if (config_dict.contains("-hierarchy_verilog"))
     config_map["-hierarchy_verilog"] = config_dict["-hierarchy_verilog"];
   if (config_dict.count("-temp_directory_path") > 0 && !config_dict["-temp_directory_path"].empty()) {

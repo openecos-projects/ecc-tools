@@ -232,14 +232,14 @@ void testBaseGlobalRouterThreadParity()
     return grid;
   };
   db.set_micron_dbu(1000);
-  db.get_gcell_axis().get_x_grid_list().push_back(scale(x_size));
-  db.get_gcell_axis().get_y_grid_list().push_back(scale(y_size));
+  db.get_gcell_axis().set_x_grid_list({scale(x_size)});
+  db.get_gcell_axis().set_y_grid_list({scale(y_size)});
   db.get_routing_layer_list().resize(3);
   for (auto& layer : db.get_routing_layer_list()) {
     auto pitch = scale(10);
     pitch.set_step_length(1);
     pitch.set_end_line(10);
-    layer.get_track_axis().get_x_grid_list().push_back(pitch);
+    layer.get_track_axis().set_x_grid_list({pitch});
   }
   db.get_gcell_map().init(x_size, y_size);
   GRGridGraph grid;
@@ -621,8 +621,8 @@ void testBaseGR()
   };
   db.set_micron_dbu(cell_size);
   db.get_die().set_real_rect({0, 0, x_size * cell_size, y_size * cell_size});
-  db.get_gcell_axis().get_x_grid_list().push_back(scale(cell_size, x_size));
-  db.get_gcell_axis().get_y_grid_list().push_back(scale(cell_size, y_size));
+  db.get_gcell_axis().set_x_grid_list({scale(cell_size, x_size)});
+  db.get_gcell_axis().set_y_grid_list({scale(cell_size, y_size)});
   auto& gcells = db.get_gcell_map();
   gcells.init(x_size, y_size);
   for (int x = 0; x < x_size; ++x) {
@@ -633,9 +633,9 @@ void testBaseGR()
   auto& layers = db.get_routing_layer_list();
   layers.resize(2);
   layers[0].set_prefer_direction(Direction::kHorizontal);
-  layers[0].get_track_axis().get_y_grid_list().push_back(scale(333, 3 * y_size - 1, 167));
+  layers[0].get_track_axis().set_y_grid_list({scale(333, 3 * y_size - 1, 167)});
   layers[1].set_prefer_direction(Direction::kVertical);
-  layers[1].get_track_axis().get_x_grid_list().push_back(scale(333, 3 * x_size - 1, 167));
+  layers[1].get_track_axis().set_x_grid_list({scale(333, 3 * x_size - 1, 167)});
   for (auto& layer : layers) {
     layer.set_min_width(40);
   }
@@ -682,8 +682,8 @@ void testMazeSpeculationThreadParity()
     return axis;
   };
   db.set_micron_dbu(cell_size);
-  db.get_gcell_axis().get_x_grid_list().push_back(scale(x_size));
-  db.get_gcell_axis().get_y_grid_list().push_back(scale(y_size));
+  db.get_gcell_axis().set_x_grid_list({scale(x_size)});
+  db.get_gcell_axis().set_y_grid_list({scale(y_size)});
   db.get_gcell_map().init(x_size, y_size);
   GRGridGraph grid;
   grid.init({x_size, y_size, 1, 0, 0, {true}});
@@ -921,7 +921,7 @@ void testRefinementThreadParity()
   db.get_gcell_axis().set_y_grid_list({scales(0, dbu, side)});
   db.get_routing_layer_list().resize(2);
   for (auto& layer : db.get_routing_layer_list()) {
-    layer.get_track_axis().get_x_grid_list().push_back(scales(0, 10, 10));
+    layer.get_track_axis().set_x_grid_list({scales(0, 10, 10)});
   }
   auto& cells = db.get_gcell_map();
   cells.init(side, side);

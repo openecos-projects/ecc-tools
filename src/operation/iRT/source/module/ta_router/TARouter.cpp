@@ -25,6 +25,7 @@
 #include <queue>
 #include <set>
 #include <span>
+#include <tuple>
 #include <utility>
 
 #include "DataManager.hpp"
@@ -326,26 +327,46 @@ std::vector<int32_t> TARouter::collectViaStackNodes(const TANet& ta_net, int32_t
   return stack_node_idx_list;
 }
 
-const RoutingLayer* TARouter::getViaStackTrackLayer(const TANet& ta_net, const std::vector<int32_t>& stack_node_idx_list, bool is_x) const
+std::vector<int32_t> TARouter::getViaStackTracks(const TANet& net, const std::vector<int32_t>& nodes, bool is_x, int32_t lo, int32_t hi) const
 {
   const auto& layers = RTDM.getDatabase().get_routing_layer_list();
-  const bool prefer_h = !is_x;
-  const auto rank = [&](int32_t idx) { return std::pair{layers[idx].isPreferH() != prefer_h, idx}; };
-  int32_t layer_idx = -1;
-  for (int32_t node_idx : stack_node_idx_list) {
-    const int32_t candidate = ta_net.node_list[node_idx].real_coord.get_layer_idx();
-    if (candidate < 0 || static_cast<size_t>(candidate) >= layers.size()) {
-      continue;
-    }
-    if (layer_idx < 0 || rank(candidate) < rank(layer_idx)) {
-      layer_idx = candidate;
+  std::set<int32_t> participating;
+  for (int32_t node : nodes) {
+    const auto z = net.node_list[node].real_coord.get_layer_idx();
+    if (size_t(z) < layers.size() && layers[z].isPreferH() != is_x)
+      participating.insert(z);
+  }
+  if (participating.empty()) {
+    for (int32_t node : nodes) {
+      const auto z = net.node_list[node].real_coord.get_layer_idx();
+      if (size_t(z) < layers.size())
+        participating.insert(z);
     }
   }
-  return layer_idx < 0 ? nullptr : &layers[layer_idx];
+  std::vector<int32_t> common;
+  std::vector<int32_t> available;
+  for (int32_t z : participating) {
+    const auto& layer = layers[z];
+    auto tracks = RTUTIL.getScaleList(lo, hi, is_x ? layer.getXTrackGridList() : layer.getYTrackGridList());
+    if (participating.size() == 1)
+      return tracks;
+    available.insert(available.end(), tracks.begin(), tracks.end());
+    if (z == *participating.begin()) {
+      common = std::move(tracks);
+    } else {
+      std::vector<int32_t> intersection;
+      std::set_intersection(common.begin(), common.end(), tracks.begin(), tracks.end(), std::back_inserter(intersection));
+      common = std::move(intersection);
+    }
+  }
+  if (!common.empty())
+    return common;
+  std::ranges::sort(available);
+  available.erase(std::unique(available.begin(), available.end()), available.end());
+  return available;
 }
 
-int32_t TARouter::resolveViaStackFreeCoord(const TANet& ta_net, const std::vector<int32_t>& stack_node_idx_list,
-                                         const PlanarRect& gcell_rect, bool is_x) const
+int32_t TARouter::resolveViaStackFreeCoord(const TANet& ta_net, const std::vector<int32_t>& stack_node_idx_list, const PlanarRect& gcell_rect, bool is_x) const
 {
   int64_t sum = 0;
   int32_t count = 0;
@@ -355,24 +376,15 @@ int32_t TARouter::resolveViaStackFreeCoord(const TANet& ta_net, const std::vecto
       ++count;
     }
   }
-  if (count == 0) {
-    return is_x ? gcell_rect.getMidPoint().get_x() : gcell_rect.getMidPoint().get_y();
-  }
-
-  const int32_t target = static_cast<int32_t>(sum / count);
   const int32_t lo = is_x ? gcell_rect.get_ll_x() : gcell_rect.get_ll_y();
   const int32_t hi = is_x ? gcell_rect.get_ur_x() : gcell_rect.get_ur_y();
-  if (const RoutingLayer* layer = getViaStackTrackLayer(ta_net, stack_node_idx_list, is_x)) {
-    const auto tracks = RTUTIL.getScaleList(lo, hi, is_x ? layer->getXTrackGridList() : layer->getYTrackGridList());
-    // Keep adjacent GCell endpoints off their shared boundary when possible.
-    const auto best = std::ranges::min_element(tracks, {}, [&](int32_t track) {
-      return std::tuple{track <= lo || track >= hi, std::abs(int64_t{track} - target), track};
-    });
-    if (best != tracks.end()) {
-      return *best;
-    }
-  }
-  return (int64_t{hi} - lo >= 2) ? std::clamp(target, lo + 1, hi - 1) : static_cast<int32_t>((int64_t{lo} + hi) / 2);
+  const int32_t center = count ? sum / count : (int64_t{lo} + hi) / 2;
+  const auto tracks = getViaStackTracks(ta_net, stack_node_idx_list, is_x, lo, hi);
+  const auto best
+      = std::ranges::min_element(tracks, {}, [&](int32_t track) { return std::tuple{track <= lo || track >= hi, std::abs(int64_t{track} - center), track}; });
+  if (best != tracks.end())
+    return *best;
+  return (int64_t{hi} - lo >= 2) ? std::clamp(center, lo + 1, hi - 1) : static_cast<int32_t>((int64_t{lo} + hi) / 2);
 }
 
 void TARouter::assignTracksForNets(const std::set<int32_t>* overflow_nets)
@@ -929,8 +941,8 @@ void TARouter::updateNodeAndViaCoords(TANet& ta_net) const
     }
 
     PlanarRect gcell_rect = RTUTIL.getRealRectByGCell(ta_net.node_list[stack_node_idx_list.front()].grid_coord, gcell_axis);
-    const int32_t x = (v_track != -1) ? v_track : resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, true);
-    const int32_t y = (h_track != -1) ? h_track : resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, false);
+    const int32_t x = v_track != -1 ? v_track : resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, true);
+    const int32_t y = h_track != -1 ? h_track : resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, false);
     for (int32_t node_idx : stack_node_idx_list) {
       TANode& ta_node = ta_net.node_list[node_idx];
       ta_node.real_coord = LayerCoord(x, y, ta_node.real_coord.get_layer_idx());

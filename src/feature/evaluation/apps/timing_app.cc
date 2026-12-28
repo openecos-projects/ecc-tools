@@ -53,8 +53,7 @@ void TestTiming(const string& db_config_path)
     ECCLOG.info(ecc::Loc::current(), "Routing type: ", routing_type);
     for (auto& clock_timing : timing_summary.clock_timings) {
       ECCLOG.info(ecc::Loc::current(), "Clock: ", clock_timing.clock_name, " Setup WNS: ", clock_timing.setup_wns,
-                  " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ", clock_timing.hold_tns,
-                  " Suggest freq: ", clock_timing.suggest_freq);
+                  " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ", clock_timing.hold_tns);
     }
     ECCLOG.info(ecc::Loc::current(), "Static power: ", timing_summary.static_power);
     ECCLOG.info(ecc::Loc::current(), "Dynamic power: ", timing_summary.dynamic_power);

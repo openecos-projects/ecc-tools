@@ -519,22 +519,7 @@ EXTLayerRect GlobalRouter::getSearchRect(const LayerCoord& first_coord, const La
 
 std::vector<LayerRect> GlobalRouter::getCrossingWireList(const EXTLayerRect& search_rect)
 {
-  RoutingLayer& routing_layer = RTDM.getDatabase().get_routing_layer_list()[search_rect.get_layer_idx()];
-  const PlanarRect& real_rect = search_rect.get_real_rect();
-  int32_t layer_idx = search_rect.get_layer_idx();
-  int32_t half_wire_width = routing_layer.get_min_width() / 2;
-
-  std::vector<LayerRect> wire_list;
-  if (routing_layer.isPreferH()) {
-    for (int32_t y : RTUTIL.getScaleList(real_rect.get_ll_y(), real_rect.get_ur_y(), routing_layer.getYTrackGridList())) {
-      wire_list.emplace_back(real_rect.get_ll_x(), y - half_wire_width, real_rect.get_ur_x(), y + half_wire_width, layer_idx);
-    }
-  } else {
-    for (int32_t x : RTUTIL.getScaleList(real_rect.get_ll_x(), real_rect.get_ur_x(), routing_layer.getXTrackGridList())) {
-      wire_list.emplace_back(x - half_wire_width, real_rect.get_ll_y(), x + half_wire_width, real_rect.get_ur_y(), layer_idx);
-    }
-  }
-  return wire_list;
+  return RTDM.getCrossingWireList(search_rect);
 }
 
 void GlobalRouter::initNetList()

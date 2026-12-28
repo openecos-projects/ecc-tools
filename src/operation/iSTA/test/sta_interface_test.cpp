@@ -172,7 +172,7 @@ int main()
     require(engine->evalString(command.c_str()) == TCL_ERROR, "invalid small network limit was accepted by Tcl");
     require(sta.isTimingReady(), "invalid small network limit destroyed the live timing session");
   }
-  for (const auto* option : {"-check_constant_capacitance", "-output_sdf"}) {
+  for (const auto* option : {"-check_constant_capacitance", "-output_sdf", "-input_pins"}) {
     const std::string command = std::string("init_sta ") + option + " 2";
     require(engine->evalString(command.c_str()) == TCL_ERROR, "invalid calculation/check switch was accepted by Tcl");
     require(sta.isTimingReady(), "invalid switch mutated the live timing session");
@@ -237,6 +237,13 @@ int main()
   require(sta.isTimingReady(), "successful model extraction lost completed timing");
   sta.destroySTA();
   require(!sta.isTimingReady(), "destroy retained ready timing");
+  Tcl_SetVar(engine->get_interp(), "sta_dir", fixture.directory.c_str(), TCL_GLOBAL_ONLY);
+  for (const auto& [option, expected] : {std::pair{"-input_pins 0", false}, std::pair{"", true}, std::pair{"-input_pins 1", true}}) {
+    const std::string command = std::string("init_sta -temp_directory_path $sta_dir -thread_number 1 ") + option;
+    require(engine->evalString(command.c_str()) == TCL_OK, "Tcl report initialization failed");
+    require(STADM.getConfig().input_pins == expected, "Tcl input pin setting was lost");
+    sta.destroySTA();
+  }
   for (int32_t output_sdf : {0, 1}) {
     require(sta.initSTA({{"-temp_directory_path", fixture.directory.string()}, {"-thread_number", int32_t{1}}, {"-output_sdf", output_sdf}}),
             "STA output fixture failed");

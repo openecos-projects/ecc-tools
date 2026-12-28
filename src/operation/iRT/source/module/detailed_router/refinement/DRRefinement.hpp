@@ -45,6 +45,7 @@
 namespace irt {
 
 class DRBox;
+class DRTask;
 class Database;
 class DRModelResult;
 
@@ -72,6 +73,8 @@ inline size_t countPhysicalViolations(const std::vector<Violation>& violations)
 }
 
 std::string formatPhysicalViolationBreakdown(const std::vector<Violation>& violations, Database& database);
+
+void restoreCleanupNet(DRModelResult& result, const DRModelResult& original, int32_t net_idx);
 
 void mergeAdjacentRepairBoxes(std::vector<PlanarRect>& rects);
 
@@ -225,6 +228,15 @@ inline std::optional<double> cleanGeometrySaving(const DRRouteGeometry& before, 
   return saving > 0.0 ? std::optional<double>{saving} : std::nullopt;
 }
 
+struct DRCleanSpanBounds
+{
+  int64_t wire, vias;
+  int64_t minWireDbu() const { return wire; }
+  int64_t minViaSteps() const { return vias; }
+  bool isMinimal(int64_t wire_dbu, int64_t via_steps) const { return wire_dbu <= wire && via_steps <= vias; }
+};
+
+std::optional<DRCleanSpanBounds> taskLowerBound(const DRTask& task, int32_t bottom_layer, int32_t top_layer);
 std::vector<int32_t> selectCleanCandidates(DRBox& box);
 
 inline std::set<int32_t> collectViolationNets(const std::vector<Violation>& violations)

@@ -68,9 +68,10 @@ class DRIterParam
   bool get_all_violation_update() const { return _all_violation_update; }
   bool get_reroute_clean_box() const { return _reroute_clean_box; }
   bool is_final_clean() const { return _final_clean; }
-  bool get_filter_minimal_clean_nets() const { return _final_clean; }
+  bool get_filter_minimal_clean_nets() const { return _filter_minimal_clean_nets; }
   void set_self_wire_unit(double unit) { _self_wire_unit = unit; }
-  void set_final_clean(bool enabled = true) { _final_clean = enabled; }
+  void set_final_clean(bool enabled = true) { _final_clean = _filter_minimal_clean_nets = enabled; }
+  void set_filter_minimal_clean_nets(bool enabled = true) { _filter_minimal_clean_nets = enabled; }
   bool get_allow_pin_short_jog() const { return _allow_pin_short_jog; }
   void set_allow_pin_short_jog(bool enabled = true) { _allow_pin_short_jog = enabled; }
   void set_reroute_clean_box(bool enabled) { _reroute_clean_box = enabled; }
@@ -112,6 +113,7 @@ class DRIterParam
   bool _all_violation_update = false;
   bool _reroute_clean_box = false;
   bool _final_clean = false;
+  bool _filter_minimal_clean_nets = false;
   bool _allow_pin_short_jog = false;
 };
 

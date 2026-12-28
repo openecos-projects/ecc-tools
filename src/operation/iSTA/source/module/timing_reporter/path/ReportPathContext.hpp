@@ -42,7 +42,7 @@ class ReportPathContext
   bool isClockSourceStartPoint(const std::string& pin_name);
   ReportEndpoint startPoint(TimingPath& timing_path);
   ReportEndpoint endPoint(TimingPath& timing_path);
-  bool shouldOutputTimingPoint(TimingPath& timing_path, TimingPathPoint& path_point);
+  bool shouldOutputTimingPoint(TimingPath& timing_path, TimingPathPoint& path_point, bool input_pins);
   std::string getLaunchClockEdgeText(TimingPath& timing_path);
   std::string getClockName(TimingPath& timing_path);
   std::string_view getClockNetworkDelayLabel(TimingPath& path, bool capture);

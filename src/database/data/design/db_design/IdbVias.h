@@ -73,6 +73,7 @@ class IdbVia : public IdbObject
   const string& get_name() const { return _name; }
   IdbViaMaster* get_instance();
   IdbViaMaster* peek_instance() const { return _master_instance; }
+  bool owns_instance() const { return _master_instance && !_b_master_clone; }
   IdbViaMask get_mask() const { return _mask; }
   void set_mask(IdbViaMask mask) { _mask = mask; }
   IdbOrient get_orient() const { return _orient; }

@@ -19,11 +19,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 
 #include "ChangeType.hpp"
 #include "Config.hpp"
@@ -32,6 +34,7 @@
 #include "DRModel.hpp"
 #include "DRNet.hpp"
 #include "DRPatch.hpp"
+#include "DRShapeIndex.hpp"
 #include "DataManager.hpp"
 #include "Database.hpp"
 #include "Net.hpp"
@@ -67,14 +70,22 @@ enum class DRCheckpointStage : uint32_t
 constexpr int drCheckpointOrder(DRCheckpointStage stage)
 {
   switch (stage) {
-    case DRCheckpointStage::kNone: return 0;
-    case DRCheckpointStage::kIter1: return 1;
-    case DRCheckpointStage::kMiddleCleanBefore: return 2;
-    case DRCheckpointStage::kMiddleCleanAfter: return 3;
-    case DRCheckpointStage::kIter: return 4;
-    case DRCheckpointStage::kPreRepair: return 5;
-    case DRCheckpointStage::kFinalClean: return 6;
-    case DRCheckpointStage::kResidual: return 7;
+    case DRCheckpointStage::kNone:
+      return 0;
+    case DRCheckpointStage::kIter1:
+      return 1;
+    case DRCheckpointStage::kMiddleCleanBefore:
+      return 2;
+    case DRCheckpointStage::kMiddleCleanAfter:
+      return 3;
+    case DRCheckpointStage::kIter:
+      return 4;
+    case DRCheckpointStage::kPreRepair:
+      return 5;
+    case DRCheckpointStage::kFinalClean:
+      return 6;
+    case DRCheckpointStage::kResidual:
+      return 7;
   }
   throw std::invalid_argument("Invalid mid-DR checkpoint stage");
 }
@@ -92,6 +103,7 @@ struct DRCheckpointMetadata
   int32_t iter = -1;
   bool initial_routing = true;
   bool clean_multi_ap_active = false;
+  std::set<std::pair<int32_t, int32_t>> unlocked_conflict_pins;
   bool pre_cleaned = false;
   bool clean_verified_connectivity = false;
   bool residual_verified_connectivity = false;
@@ -110,6 +122,7 @@ class DetailedRouter
 
  private:
   friend struct DRRefinementImpl;
+  friend class DRPendingAccessGuard;
   friend struct DRBoxGraphTestAccess;
 
   // self
@@ -135,7 +148,7 @@ class DetailedRouter
   static int32_t getMaxViaShapeReach();
   static void collectGCellCuts(const std::vector<ScaleGrid>& grids, int32_t first, int32_t last, std::vector<int32_t>& cuts);
   static void resolveResultViaMasters(int32_t net_idx, std::vector<DRPin>& pins, const std::vector<Segment<LayerCoord>>& input,
-                                      std::vector<Segment<LayerCoord>>& output);
+                                      std::vector<Segment<LayerCoord>>& output, const DRModel& model = DRModel{});
   void splitNetResultByGCell(DRModel& dr_model, const std::vector<int32_t>* edited_nets = nullptr);
   void splitNetResult(DRModel& dr_model);
   static std::optional<PlanarRect> getDRBoxIndexRect(DRModel& model, const PlanarRect& rect);
@@ -160,9 +173,15 @@ class DetailedRouter
   void buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t net_idx);
   void buildRouteViolation(DRModel& dr_model, const std::vector<DRBoxId>& dr_box_id_list);
   bool needRouting(DRBox& dr_box);
-  void buildDRBoxGraph(DRBox& dr_box);
-  void buildBoxTrackAxis(DRBox& dr_box);
-  void buildLayerNodeMap(DRBox& dr_box);
+  void buildDRBoxGraph(DRModel& model, DRBox& dr_box);
+  struct LayerTracks
+  {
+    std::vector<int32_t> x_coords, y_coords, physical_cross;
+  };
+  std::vector<LayerTracks> buildBoxTrackAxis(DRBox& box, std::vector<DRLayerGrid>& layers, int32_t highest);
+  int32_t collectLayerCoords(DRModel& model, DRBox& box, std::vector<DRLayerGrid>& layers, int32_t bottom, int32_t top);
+  int32_t getActiveLayerCount(DRBox& box, int32_t highest, int32_t total, const std::vector<std::vector<DRCutSpacingTarget>>& cuts);
+  void buildLayerNodeMap(DRModel& model, DRBox& dr_box);
   void buildOrientNetMap(DRBox& dr_box);
   void updateMacroRectToGraph(DRBox& dr_box);
   void ensureEnvShapeIndex(DRBox& dr_box);
@@ -179,7 +198,7 @@ class DetailedRouter
   void routeDRTask(DRBox& dr_box, DRTask* dr_task);
   void initSingleRouteTask(DRBox& dr_box, DRTask* dr_task);
   bool isConnectedAllEnd(DRBox& dr_box);
-  bool routeSinglePath(DRBox& dr_box);
+  bool routeSinglePath(DRBox& dr_box, std::optional<uint32_t> reverse_budget = {});
   void updatePathResult(DRBox& dr_box);
   std::vector<Segment<LayerCoord>> getRoutingSegmentListByNode(DRBox& dr_box, uint32_t node_id);
   void updateDirectionSet(DRBox& dr_box);
@@ -192,15 +211,25 @@ class DetailedRouter
   void initSinglePatchTask(DRBox& dr_box, DRTask* dr_task, const std::vector<LayerRect>& check_region_list, bool scoped_repair = false,
                            const std::set<int32_t>* layers_needing_check = nullptr);
   std::vector<Violation> getMiddleRepairAreaViolations(DRBox& dr_box, int32_t net_idx, const std::vector<LayerRect>& check_region_list,
-                                                      const std::set<int32_t>* layers_needing_check);
-  std::vector<Violation> getPatchViolationList(DRBox& dr_box, const std::set<ViolationType>& check_type_set, const std::vector<LayerRect>& check_region_list);
-  DETask buildPatchDETask(DRBox& dr_box, const std::set<ViolationType>& check_type_set, const std::vector<LayerRect>& check_region_list,
-                          bool current_net_only = false, bool keep_cluster_context = false);
+                                                       const std::set<int32_t>* layers_needing_check);
+  struct PatchInput
+  {
+    // The box owns the full immutable list for the duration of a check.
+    const std::vector<ids::Shape>* full_environment = nullptr;
+    std::vector<ids::Shape> subset;
+    const std::vector<ids::Shape>& environment() const { return full_environment ? *full_environment : subset; }
+    std::vector<ids::Shape> results;
+    size_t candidate_slot = 0;
+    uint64_t env_key = 0;
+  };
+  PatchInput buildPatchInput(DRBox& box, const std::vector<LayerRect>& regions, bool current_net_only = false);
+  std::vector<Violation> checkPatchArea(DRBox& box, const std::vector<LayerRect>& regions, const std::set<int32_t>* layers, bool current_net_only);
   bool searchViolation(DRBox& dr_box, GTLPolyInt& patch_poly);
   bool isBoxMinAreaViolation(DRBox& dr_box, const Violation& violation);
   GTLPolyInt getViolationOverlapPoly(DRBox& dr_box, Violation& violation);
   void patchSingleViolation(DRBox& dr_box, const GTLPolyInt& patch_poly);
-  std::optional<int32_t> selectPatch(DRBox& dr_box, const GTLPolyInt& patch_poly, std::vector<DRPatch>& candidate_patch_list);
+  using PatchVerifier = std::function<std::vector<Violation>(const PatchInput&, const std::vector<LayerRect>&, const ids::VerificationOptions&)>;
+  std::optional<int32_t> selectPatch(DRBox& dr_box, const GTLPolyInt& patch_poly, std::vector<DRPatch>& candidate_patch_list, const PatchVerifier& verify);
   std::vector<DRPatch> getCandidatePatchList(DRBox& dr_box, const GTLPolyInt& patch_poly);
   std::vector<DRPatch> getCompactPatchList(DRBox& dr_box, const GTLPolyInt& patch_poly, const std::vector<DRPatch>& candidate_patch_list);
   void updatePatchCost(DRBox& dr_box, DRPatch& dr_patch, const std::vector<GTLRectInt>& poly_rect_list);
@@ -216,8 +245,7 @@ class DetailedRouter
   void initDRCCache(DRBox& dr_box);
   void refreshDRCCacheOwn(DRBox& dr_box);
   std::vector<Violation> getRouteViolationList(DRBox& dr_box);
-  std::vector<Violation> getCachedSubsetRouteViolationList(DRBox& dr_box, const std::set<int32_t>& subset_nets,
-                                                           const std::vector<LayerRect>& check_region_list,
+  std::vector<Violation> getCachedSubsetRouteViolationList(DRBox& dr_box, const std::set<int32_t>& subset_nets, const std::vector<LayerRect>& check_region_list,
                                                            const ids::VerificationOptions* options = nullptr);
   std::vector<Violation> getBoxRouteViolationList(DRBox& dr_box);
   std::vector<Violation> getIncrementalBoxRouteViolationList(DRBox& dr_box);
@@ -242,7 +270,7 @@ class DetailedRouter
   bool stopIteration(DRModel& dr_model);
   void selectBestResult(DRModel& dr_model, bool retain_best = false);
   static constexpr int32_t kFinalRepairViolationLimit = 100;
-  void prepareJointRepair(DRBox& box, const std::vector<int32_t>& order, std::vector<int32_t>& routing);
+  void scheduleJointRepair(DRBox& box, const std::vector<int32_t>& order, std::vector<int32_t>& routing);
   std::vector<PlanarRect> getRepairBoxRectList(const std::vector<Violation>& violation_list, int32_t expand_size);
   void initRepairDRBox(DRModel& dr_model, DRBox& dr_box, const PlanarRect& grid_rect, int32_t repair_iter, int32_t box_idx);
   void splitRepairBoxResult(DRModel& dr_model, DRBox& dr_box);
@@ -252,10 +280,34 @@ class DetailedRouter
   void buildRepairNetEnvironmentBatch(DRModel& dr_model, std::span<DRBox> dr_box_list, int32_t minimum_halo = 0, bool exact_query = false);
   void buildRepairRouteViolation(DRModel& dr_model, DRBox& dr_box);
   void updateRepairDRModel(DRModel& dr_model, DRBoxResult& box_result);
-  void patchFinalMinArea(DRModel& dr_model, const std::set<DRBoxId, CmpDRBoxId>* scope = nullptr,
-                         const std::function<void(int32_t)>& before_patch = {});
+  void patchFinalMinArea(DRModel& dr_model, const std::set<DRBoxId, CmpDRBoxId>* scope = nullptr, const std::function<void(int32_t)>& before_patch = {});
   std::vector<std::vector<size_t>> buildPatchBoxWaveList(const std::vector<PlanarRect>& patch_box_rect_list);
-  class RepairSnapshot;
+  class RepairSnapshot
+  {
+   public:
+    explicit RepairSnapshot(DRModel& model, RepairSnapshot* parent = nullptr, bool force_sparse = false);
+
+    void save(int32_t net);
+
+    void save(const std::vector<int32_t>& nets);
+
+    void save(const DRBoxResult& box);
+
+    const DRModelResult& before() const { return _before; }
+
+    std::vector<int32_t> nets() const;
+
+    std::vector<PlanarRect> dirtyRegions(std::span<DRBox> boxes) const;
+
+    void restore();
+
+   private:
+    DRModelResult& _result;
+    RepairSnapshot* _parent;
+    bool _sparse;
+    std::unordered_set<int32_t> _saved;
+    DRModelResult _before;
+  };
   static void savePatchNet(RepairSnapshot& snapshot, int32_t net);
   void patchFinalSameNetSpacing(DRModel& dr_model, const std::set<DRBoxId, CmpDRBoxId>* scope = nullptr, RepairSnapshot* snapshot = nullptr);
   void patchFinalSameNetSpacing(DRBox& dr_box, const std::vector<Violation>& violations);
@@ -275,7 +327,6 @@ class DetailedRouter
   void updateRoutingNetShapeToGraph(DRBox& dr_box, ChangeType change_type, NetShape& net_shape, bool is_fixed,
                                     std::span<const std::pair<int32_t, int32_t>> spacing_pair_list);
   void updatePlanarRectToGraph(DRBox& dr_box, ChangeType change_type, int32_t net_idx, int32_t layer_idx, const PlanarRect& rect, bool is_fixed);
-  void updateViaRectToGraph(DRBox& dr_box, ChangeType change_type, int32_t net_idx, int32_t layer_idx, const PlanarRect& rect, bool is_fixed);
   void updateCutNetShapeToGraph(DRBox& dr_box, ChangeType change_type, NetShape& net_shape, bool is_fixed);
   std::array<std::pair<int32_t, int32_t>, 2> getRoutingSpacingPairList(const NetShape& net_shape);
 #endif
@@ -298,6 +349,27 @@ class DetailedRouter
   void debugPlotDRModel(DRModel& dr_model, std::string flag);
   void debugPlotDRBox(DRBox& dr_box, std::string flag);
 #endif
+};
+
+// Keep mandatory access visible while the participating nets are ripped up.
+class DRPendingAccessGuard
+{
+ public:
+  DRPendingAccessGuard(DetailedRouter& router, DRBox& box, std::span<const int32_t> nets);
+  ~DRPendingAccessGuard();
+  DRPendingAccessGuard(const DRPendingAccessGuard&) = delete;
+  DRPendingAccessGuard& operator=(const DRPendingAccessGuard&) = delete;
+
+  const DRShapeIndex& shapeIndex();
+  void retire(int32_t net_idx);
+
+ private:
+  DetailedRouter& _router;
+  DRBox& _box;
+  using ViaKey = std::pair<uint32_t, int32_t>;
+  std::map<int32_t, std::map<ViaKey, Segment<LayerCoord>>> _pending;
+  // The index borrows segments from _pending.
+  std::optional<DRShapeIndex> _shape_index;
 };
 
 }  // namespace irt

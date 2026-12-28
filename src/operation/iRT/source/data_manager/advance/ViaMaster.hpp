@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <climits>
+
 #include "LayerRect.hpp"
 #include "RoutingLayer.hpp"
 #include "SortStatus.hpp"
@@ -38,9 +40,11 @@ class ViaMaster
   std::vector<PlanarRect>& get_cut_shape_list() { return _cut_shape_list; }
   int32_t get_cut_layer_idx() const { return _cut_layer_idx; }
   // const getter
+  const ViaMasterIdx& get_via_master_idx() const { return _via_master_idx; }
   const LayerRect& get_above_enclosure() const { return _above_enclosure; }
   const LayerRect& get_below_enclosure() const { return _below_enclosure; }
   const std::vector<PlanarRect>& get_cut_shape_list() const { return _cut_shape_list; }
+  const PlanarRect& get_die_valid_rect() const { return _die_valid_rect; }
   // setter
   void set_via_master_idx(const ViaMasterIdx& via_master_idx) { _via_master_idx = via_master_idx; }
   void set_via_master_idx(const int32_t below_layer_idx, const int32_t via_idx)
@@ -55,7 +59,13 @@ class ViaMaster
   void set_below_direction(const Direction& below_direction) { _below_direction = below_direction; }
   void set_cut_shape_list(const std::vector<PlanarRect>& cut_shape_list) { _cut_shape_list = cut_shape_list; }
   void set_cut_layer_idx(const int32_t cut_layer_idx) { _cut_layer_idx = cut_layer_idx; }
+  void set_die_valid_rect(const PlanarRect& die_valid_rect) { _die_valid_rect = die_valid_rect; }
   // function
+  bool fitsInDie(const PlanarCoord& coord) const
+  {
+    return _die_valid_rect.get_ll_x() <= coord.get_x() && coord.get_x() <= _die_valid_rect.get_ur_x() && _die_valid_rect.get_ll_y() <= coord.get_y()
+           && coord.get_y() <= _die_valid_rect.get_ur_y();
+  }
 
  private:
   ViaMasterIdx _via_master_idx;
@@ -66,6 +76,7 @@ class ViaMaster
   Direction _below_direction = Direction::kNone;
   std::vector<PlanarRect> _cut_shape_list;
   int32_t _cut_layer_idx;
+  PlanarRect _die_valid_rect{INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX};
 };
 
 struct CmpViaMaster

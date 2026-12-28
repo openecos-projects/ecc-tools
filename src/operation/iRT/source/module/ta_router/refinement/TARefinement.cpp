@@ -17,6 +17,7 @@
 #include "TARefinement.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -169,10 +170,13 @@ struct TAOverlayBounds
   bool overlaps(const PlanarRect& rect) const { return rect.get_ll_x() < x1 && rect.get_ur_x() > x0 && rect.get_ll_y() < y1 && rect.get_ur_y() > y0; }
 };
 
+using TAOverlayLayers = TASmallMap<std::pair<bool, int>, TAOverlayBounds>;
+
 struct TACostOverlay
 {
   int net;
   const TAPlanIndex& replacement;
+  const TAOverlayLayers& layers;
 };
 
 // Visit a shape only at the first shared bin and index very large shapes in an R-tree.
@@ -1477,6 +1481,12 @@ TALocalCost evaluateInTANeighborhood(int net, const std::vector<TAPlanShape>& sh
   };
   for (const auto& shape : shapes) {
     const auto& rect = shape.rect;
+    if (overlay) {
+      const auto layer = overlay->layers.find({shape.routing, shape.layer});
+      if (layer == overlay->layers.end() || !layer->second.overlaps(rect)) {
+        continue;
+      }
+    }
     if (rect.get_ll_x() < die.get_ll_x() || rect.get_ll_y() < die.get_ll_y() || rect.get_ur_x() > die.get_ur_x() || rect.get_ur_y() > die.get_ur_y()) {
       result.outside_die = true;
       if (bound) {
@@ -1591,34 +1601,36 @@ TALocalCost evaluateInTANeighborhood(int net, const std::vector<TAPlanShape>& sh
   return result;
 }
 
-TAOverlayBounds expandedOverlayBounds(std::span<const TAPlanShape> shapes, const TALocalNeighborhood& neighborhood)
+TAOverlayLayers expandedOverlayBounds(std::span<const TAPlanShape> shapes, const TALocalNeighborhood& neighborhood)
 {
-  TAOverlayBounds bounds;
-  const int64_t detection = RTDM.getDatabase().get_detection_distance();
+  TAOverlayLayers layers;
   for (const auto& shape : shapes) {
     const auto& r = shape.rect;
     if (r.getXSpan() <= 0 || r.getYSpan() <= 0) {
       continue;
     }
-    const int64_t halo = std::max(detection, int64_t(neighborhood.layerMaxSpacing(shape.routing, shape.layer)) + 1);
-    // Translating the halo without clipping gives a conservative bound for the replacement query.
+    auto& bounds = layers[{shape.routing, shape.layer}];
+    // Each rectangle expands by ceil(gap / 2), bounding any possible overlap.
+    const int64_t gap = neighborhood.layerMaxSpacing(shape.routing, shape.layer);
+    const int64_t halo = 2 * ((gap + 1) / 2);
     bounds.x0 = std::min(bounds.x0, int64_t(r.get_ll_x()) - halo);
     bounds.y0 = std::min(bounds.y0, int64_t(r.get_ll_y()) - halo);
     bounds.x1 = std::max(bounds.x1, int64_t(r.get_ur_x()) + halo);
     bounds.y1 = std::max(bounds.y1, int64_t(r.get_ur_y()) + halo);
   }
-  return bounds;
+  return layers;
 }
 
 void evaluateOverlayContacts(int net, const std::vector<TAPlanShape>& shapes, const PlanarRect& bounds, const TALocalNeighborhood& neighborhood,
-                             TAContactGroups& contacts, const TACostOverlay& overlay, const TAOverlayBounds& overlay_bounds)
+                             TAContactGroups& contacts, const TACostOverlay& overlay)
 {
-  if (overlay_bounds.overlaps(bounds)) {
-    evaluateInTANeighborhood(net, shapes, neighborhood, &contacts, nullptr, nullptr, kNoOwner, &overlay);
-  } else {
+  // Reject distant nets by whole-net bbox before per-layer checks.
+  if (std::none_of(overlay.layers.begin(), overlay.layers.end(), [&](const auto& layer) { return layer.second.overlaps(bounds); })) {
     contacts.groups.clear();
     contacts.rects.clear();
+    return;
   }
+  evaluateInTANeighborhood(net, shapes, neighborhood, &contacts, nullptr, nullptr, kNoOwner, &overlay);
 }
 
 }
@@ -1694,6 +1706,10 @@ class TARefiner
     };
 
     State state = State::kEmpty;
+    bool geometry_initialized = false;
+    bool geometry_eligible = false;
+    double geometry_delta = 0.0;
+    double pure_geometry = 0.0;
     double pruned_ceiling = -std::numeric_limits<double>::infinity();
     double pruned_ceiling_scale = 0.0;
     TAContactSummary moved;
@@ -1737,7 +1753,7 @@ class TARefiner
     size_t full = 0;
     std::optional<Candidate> first;
     std::optional<TAPlanIndex> replacement;
-    TAOverlayBounds overlay_bounds;
+    TAOverlayLayers overlay_bounds;
     std::vector<JointProbe> probes;
   };
   struct JointResult
@@ -1790,7 +1806,7 @@ class TARefiner
                                                  TAContactGroups* measured = nullptr);
   std::vector<TAPlanShape> replacementShapes(const Variable& variable, const TrialGeometry& projected) const;
   TrackSearch prepareTrack(SearchContext& context, int track, double delta) const;
-  JointResult searchJoint(const TrackSearch& search, JointProbe& probe, size_t ti, double geometry_delta, double best_delta) const;
+  JointResult searchJoint(const TrackSearch& search, JointProbe& probe, size_t ti, double best_delta) const;
   WaveResult evaluateVariable(size_t vi, bool spatial_history, bool allow_skip_cost, bool allow_skip_track) const;
   bool isWaveResultClean(size_t vi, const WaveResult& result, const TALocalNeighborhood::GenerationSnapshot& snapshot) const;
   void commit(Candidate candidate, const TrialGeometry& projected);
@@ -1904,17 +1920,13 @@ void TARefiner::buildVariables(size_t position, const Net& net, std::vector<Vari
         lo = std::max(lo, axis ? edge.guide_rect.get_ll_y() : edge.guide_rect.get_ll_x());
         hi = std::min(hi, axis ? edge.guide_rect.get_ur_y() : edge.guide_rect.get_ur_x());
       }
+      if (lo > hi)
+        continue;
       if (group.wires.empty()) {
-        if (lo >= hi) {
-          continue;
-        }
-        const RoutingLayer* layer = router_.getViaStackTrackLayer(net, group.nodes, axis == 0);
-        if (layer == nullptr) {
-          continue;
-        }
-        group.tracks = RTUTIL.getScaleList(lo, hi, axis ? layer->getYTrackGridList() : layer->getXTrackGridList());
+        group.tracks = router_.getViaStackTracks(net, group.nodes, axis == 0, lo, hi);
         std::erase_if(group.tracks, [lo, hi](int track) { return track <= lo || track >= hi; });
       } else {
+        // A wire can use any of its legal tracks in the guide, even off the other stack layers' grids.
         std::erase_if(group.tracks, [lo, hi](int track) { return track < lo || track > hi; });
       }
       if (group.tracks.empty()) {
@@ -2431,7 +2443,7 @@ TARefiner::TrackSearch TARefiner::prepareTrack(SearchContext& c, int track, doub
         search.replacement->build();
       }
     }
-    TACostOverlay overlay{owner, *search.replacement};
+    TACostOverlay overlay{owner, *search.replacement, search.overlay_bounds};
     const size_t other_pos = posOf(other);
     const Net& original_other = router_.ta_net_list_[other_pos];
     search.first_delta = first.cost.cost() + first.geometry - c.full_before;
@@ -2471,12 +2483,15 @@ TARefiner::TrackSearch TARefiner::prepareTrack(SearchContext& c, int track, doub
   return search;
 }
 
-TARefiner::JointResult TARefiner::searchJoint(const TrackSearch& search, JointProbe& probe, size_t ti, double geometry_delta, double best_delta) const
+TARefiner::JointResult TARefiner::searchJoint(const TrackSearch& search, JointProbe& probe, size_t ti, double best_delta) const
 {
   JointResult result;
   const auto& variable = variables_[probe.variable];
   const int track = variable.tracks[ti];
   const auto& original = router_.ta_net_list_[variable.net];
+  using State = JointTrackBase::State;
+  auto& base = probe.base->tracks[ti];
+  const double geometry_delta = base.geometry_delta;
   const double before = probe.before.cost();
   const double base_ceiling = before - search.first_delta - geometry_delta + probe.history;
   if (base_ceiling < -kCostEps) {
@@ -2484,7 +2499,7 @@ TARefiner::JointResult TARefiner::searchJoint(const TrackSearch& search, JointPr
   }
 
   const bool partial = bool(probe.base->unmoved);
-  const double pure = geometryForTrack(variable, geometry_delta);
+  const double pure = base.pure_geometry;
   auto best_ceiling = [&](double geom) {
     // Round outward at each step when converting the final score delta to a cost ceiling.
     const auto up = [](double value) { return std::nextafter(value, std::numeric_limits<double>::infinity()); };
@@ -2494,18 +2509,15 @@ TARefiner::JointResult TARefiner::searchJoint(const TrackSearch& search, JointPr
     return result;
   }
 
+  if (base.state == State::kHardRuledOut) {
+    return result;
+  }
   const auto& projected = trialGeometry(original, variable, track);
   double ceiling = base_ceiling - projected.history;
   if (!partial) {
     ceiling = std::min(ceiling, best_ceiling(pure + projected.history) + kCostEps);
   }
   if (ceiling < -kCostEps) {
-    return result;
-  }
-
-  using State = JointTrackBase::State;
-  auto& base = probe.base->tracks[ti];
-  if (base.state == State::kHardRuledOut) {
     return result;
   }
 
@@ -2550,10 +2562,16 @@ TARefiner::JointResult TARefiner::searchJoint(const TrackSearch& search, JointPr
     return result;
   }
 
-  TACostOverlay overlay{first_owner, *search.replacement};
+  // Dynamic overlay for first_owner uses distinct keys so split terms stay additive.
+  if (partial && base.full && first_owner != probe.other && !base.full->cost.dynamic_pairs.contains(first_owner)
+      && base.full->cost.cost() > best_ceiling(pure + base.full_history) + kCostEps) {
+    return result;
+  }
+
+  TACostOverlay overlay{first_owner, *search.replacement, search.overlay_bounds};
   thread_local TAContactGroups overlay_moved;
   overlay_moved.retain_rects = partial;
-  evaluateOverlayContacts(probe.other, projected.shapes, projected.bounds, *neighborhood_, overlay_moved, overlay, search.overlay_bounds);
+  evaluateOverlayContacts(probe.other, projected.shapes, projected.bounds, *neighborhood_, overlay_moved, overlay);
   const bool moved_overlay_empty = overlay_moved.groups.empty();
   std::optional<TALocalCost> merged_cost;
   if (!moved_overlay_empty) {
@@ -2573,7 +2591,7 @@ TARefiner::JointResult TARefiner::searchJoint(const TrackSearch& search, JointPr
     summarizeUnmoved(unmoved, variable, first_owner);
     if (!probe.overlay_unmoved) {
       probe.overlay_unmoved.emplace();
-      evaluateOverlayContacts(probe.other, unmoved.shapes, unmoved.bounds, *neighborhood_, *probe.overlay_unmoved, overlay, search.overlay_bounds);
+      evaluateOverlayContacts(probe.other, unmoved.shapes, unmoved.bounds, *neighborhood_, *probe.overlay_unmoved, overlay);
     }
     if (!base.full) {
       base.full.emplace();
@@ -2757,12 +2775,21 @@ TARefiner::WaveResult TARefiner::evaluateVariable(size_t vi, bool spatial_histor
       const auto& other_variable = variables_[probe.variable];
       const auto& original_other = router_.ta_net_list_[other_variable.net];
       for (size_t ti = 0; ti < other_variable.tracks.size(); ++ti) {
-        const int other_track = other_variable.tracks[ti];
-        if (unchanged(original_other, other_variable, other_track) || !validGeometryForTrack(original_other, other_variable, other_track)) {
+        auto& base = probe.base->tracks[ti];
+        if (!base.geometry_initialized) {
+          const int other_track = other_variable.tracks[ti];
+          base.geometry_eligible
+              = !unchanged(original_other, other_variable, other_track) && validGeometryForTrack(original_other, other_variable, other_track);
+          if (base.geometry_eligible) {
+            base.geometry_delta = geometryDeltaForTrack(original_other, other_variable, other_track);
+            base.pure_geometry = geometryForTrack(other_variable, base.geometry_delta);
+          }
+          base.geometry_initialized = true;
+        }
+        if (!base.geometry_eligible) {
           continue;
         }
-        const double other_delta = geometryDeltaForTrack(original_other, other_variable, other_track);
-        auto joint = searchJoint(search, probe, ti, other_delta, result.best_delta);
+        auto joint = searchJoint(search, probe, ti, result.best_delta);
         result.joint += joint.joint;
         result.full += joint.full;
         if (joint.second) {

@@ -62,12 +62,13 @@ const std::set<ViolationType>& getExpandedCheckTypes(DENetType net_type, const s
   static const std::set<ViolationType> route_types = [] {
     auto types = multi_net_types;
     types.insert({ViolationType::kEnclosureParallel, ViolationType::kJogToJogSpacing, ViolationType::kMaxViaStack, ViolationType::kMinHole,
-                  ViolationType::kMinimumArea, ViolationType::kMinStep, ViolationType::kNonsufficientMetalOverlap, ViolationType::kNotchSpacing});
+                  ViolationType::kMinimumArea, ViolationType::kMinStep, ViolationType::kNonsufficientMetalOverlap, ViolationType::kNotchSpacing,
+                  ViolationType::kOutOfDie});
     return types;
   }();
   static const std::set<ViolationType> patch_types = [] {
     auto types = route_types;
-    types.insert({ViolationType::kMaximumWidth, ViolationType::kMinimumWidth, ViolationType::kOffGridOrWrongWay, ViolationType::kOutOfDie});
+    types.insert({ViolationType::kMaximumWidth, ViolationType::kMinimumWidth, ViolationType::kOffGridOrWrongWay});
     return types;
   }();
   return net_type == DENetType::kRouteHybrid ? route_types : patch_types;
@@ -313,6 +314,8 @@ std::vector<Violation> DRCEngine::getExpandedViolationList(DENetType net_type, V
       case ViolationType::kOffGridOrWrongWay:
         break;
       case ViolationType::kOutOfDie:
+        new_real_rect = enlargeRect(new_real_rect, 0);
+        layer_routing_list = expandLayer(violation, {0});
         break;
       case ViolationType::kParallelRunLengthSpacing:
         new_real_rect = enlargeRect(new_real_rect, violation.get_required_size());

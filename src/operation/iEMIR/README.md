@@ -6,7 +6,7 @@ Static and synchronized windowed IR-drop and electromigration (EM) analysis for 
 
 - **`iemir_data_manager`** (`source/power/`): standalone `PowerDataset` (`power.tsv` / `power.tsv.gz`) indexer and sequential window stream reader (also reused by iPW tests).
 - **`iemir_core`** (`source/input/`, `source/grid/`, `source/analysis/`): IDB-free domain types (`Design`, `Technology`, `PowerGrid`), grid construction, unified supply/generic current loading, reusable hierarchical LDLT / ICCG solver (`IRLinearSolver`), synchronized window evaluation, and EM evaluation.
-- **`iemir_interface`** (`interface/`, `source/input/IdbAdapter.*`, `source/report/`): owning `iemir::Session` lifecycle, IDB extraction, canonical text/tabular reports, native `.gdisplay` binary publication, and diagnostics.
+- **`iemir_interface`** (`interface/`, `source/integration/IdbAdapter.*`, `source/report/`): owning `iemir::Session` lifecycle, IDB extraction, canonical text/tabular reports, native `.gdisplay` binary publication, and diagnostics.
 
 ## Inputs and Commands
 
@@ -60,6 +60,14 @@ destroy_emir
 | `-ir_solver_tolerance` | Relative residual tolerance (`<= 1e-8`, default `1e-10`). |
 | `-ir_solver_max_iterations` | ICCG iteration cap (default `2000`). |
 | `-thread_number` / `thread_number` | OpenMP thread count (restored on exit). |
+
+## IO-Ring Modeling
+
+When a design contains placed `CLASS PAD` / `CLASS PAD SPACER` / `CLASS PAD AREAIO` / `CLASS ENDCAP` (corner) macros with boundary PG pin ports in LEF, `IORingBuilder` constructs a pure-LEF equivalent resistor network without reading GDS:
+
+- **Abutment & validation**: exact integer-DBU boundary seam matching between adjacent IO cells verifies layer, interval, and net ownership (`[CROSS_NET_SHORT]`, `[PG_CONNECTION_INVALID]`, `[RING_OPEN]`).
+- **Distributed sheet resistance**: straight half-spans, passive spacer series spans, analytical quarter-turn corner resistance (`L = (pi/4) * (r_in + r_out)`), supply-pad electrode-to-ring access resistance, and shared core-port terminals that stitch to DEF `SPECIALNETS` wires/vias and accept PLOC contacts (`io_lef_pin`).
+- **EM scope**: synthetic IO-ring model edges are marked non-EM-checkable and counted under `excluded` in `em_summary.csv`; routed DEF wires and vias remain EM-eligible and are evaluated whenever matching technology EM rules and valid geometry are present.
 
 ## Outputs
 

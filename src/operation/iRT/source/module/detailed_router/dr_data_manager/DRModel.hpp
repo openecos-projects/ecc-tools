@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -60,8 +61,7 @@ struct DRModelDRCCache
     const auto& a = segment.get_first();
     const auto& b = segment.get_second();
     const auto& via = segment.get_via_master_idx();
-    return std::array{a.get_x(), a.get_y(), a.get_layer_idx(), b.get_x(), b.get_y(), b.get_layer_idx(), via.get_below_layer_idx(),
-                      via.get_via_idx()};
+    return std::array{a.get_x(), a.get_y(), a.get_layer_idx(), b.get_x(), b.get_y(), b.get_layer_idx(), via.get_below_layer_idx(), via.get_via_idx()};
   }
 
   static auto patchFields(const EXTLayerRect& patch)
@@ -108,11 +108,14 @@ class DRModel
   ~DRModel() = default;
   // getter
   DRModelDRCCache& get_drc_cache() { return _drc_cache; }
+  const DRModelResult& get_curr_result() const { return _curr_result; }
   DRModelResult& get_curr_result() { return _curr_result; }
   DRModelResult& get_previous_result() { return _previous_result; }
   DRModelResult& get_best_result() { return _best_result; }
   std::vector<DRNet>& get_dr_net_list() { return _dr_net_list; }
   bool get_initial_routing() const { return _initial_routing; }
+  const auto& get_combined_candidates() const { return _combined_candidates; }
+  const auto& get_unlocked_conflict_pins() const { return _unlocked_conflict_pins; }
   bool get_clean_multi_ap_active() const { return _clean_multi_ap_active; }
   int32_t get_iter() const { return _iter; }
   DRIterParam& get_dr_iter_param() { return _dr_iter_param; }
@@ -132,6 +135,11 @@ class DRModel
   void set_dr_box_id_list_list(const std::vector<std::vector<DRBoxId>>& dr_box_id_list_list) { _dr_box_id_list_list = dr_box_id_list_list; }
   void set_gcell_x_box_idx_list(const std::vector<int32_t>& gcell_x_box_idx_list) { _gcell_x_box_idx_list = gcell_x_box_idx_list; }
   void set_gcell_y_box_idx_list(const std::vector<int32_t>& gcell_y_box_idx_list) { _gcell_y_box_idx_list = gcell_y_box_idx_list; }
+  // function
+  void unlockConflictPin(int32_t net_idx, int32_t pin_idx);
+  bool isConflictPinUnlocked(int32_t net_idx, int32_t pin_idx) const { return _unlocked_conflict_pins.contains({net_idx, pin_idx}); }
+  bool isNetDisconnected(DRNet& net, const DRModelResult& result) const;
+  void unlockViolationPins();
 
  private:
   DRModelDRCCache _drc_cache;
@@ -140,6 +148,10 @@ class DRModel
   DRModelResult _best_result;
   std::vector<DRNet> _dr_net_list;
   bool _initial_routing = true;
+  std::set<std::pair<int32_t, int32_t>> _unlocked_conflict_pins;
+  // Only needed when an already connected normal terminal lies outside
+  // the bounded set of via-certified alternatives.
+  std::map<std::pair<int32_t, int32_t>, std::vector<AccessPoint>> _combined_candidates;
   bool _clean_multi_ap_active = false;
   int32_t _iter = -1;
   DRIterParam _dr_iter_param;
@@ -149,4 +161,50 @@ class DRModel
   std::vector<int32_t> _gcell_y_box_idx_list;
 };
 
+inline std::span<const AccessPoint> getActivePinCandidates(const DRModel& model, int32_t net, const DRPin& pin)
+{
+  const auto& conflict = pin.get_conflict_candidate_access_point_list();
+  if (!conflict.empty() && model.isConflictPinUnlocked(net, pin.get_pin_idx())) {
+    const auto& combined = model.get_combined_candidates();
+    auto it = combined.find({net, pin.get_pin_idx()});
+    return it == combined.end() ? conflict : it->second;
+  }
+  const auto& all = pin.get_candidate_access_point_list();
+  const size_t count = model.get_clean_multi_ap_active() ? all.size() : std::min(all.size(), pin.get_early_candidate_access_point_count());
+  if (count >= 2)
+    return {all.data(), count};
+  return {&pin.get_access_point(), 1};
+}
+
+// Borrow the existing span for ordinary pins. Only committed pins need storage
+// to reinstate an inactive coordinate or narrow its via choice.
+inline std::span<const AccessPoint> getResultPinCandidates(const DRModel& model, const DRModelResult& result, int32_t net, const DRPin& pin,
+                                                           std::vector<AccessPoint>& storage)
+{
+  auto active = getActivePinCandidates(model, net, pin);
+  const auto* prior = result.findPinOverride(net, pin.get_pin_idx());
+  if (!prior)
+    return active;
+  storage.assign(active.begin(), active.end());
+  const auto matches = [&](const AccessPoint& ap) { return ap.getRealLayerCoord() == prior->coord; };
+  auto it = std::ranges::find_if(storage, matches);
+  if (it == storage.end()) {
+    for (const auto* list : {&pin.get_candidate_access_point_list(), &pin.get_conflict_candidate_access_point_list()}) {
+      auto found = std::ranges::find_if(*list, matches);
+      if (found != list->end()) {
+        storage.push_back(*found);
+        break;
+      }
+    }
+    if (storage.size() == active.size()) {
+      auto& ap = storage.emplace_back(pin.get_pin_idx(), prior->coord);
+      ap.set_grid_coord(pin.get_access_point().get_grid_coord());
+      ap.set_landing_tier(PALandingTier::kUncertifiedFallback);
+    }
+    it = std::prev(storage.end());
+  }
+  if (prior->via_master_idx.isValid())
+    it->set_candidate_via_list({prior->via_master_idx});
+  return storage;
+}
 }  // namespace irt

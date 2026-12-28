@@ -594,15 +594,6 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
           ++route_stats.cross_layer_connections;
       }
 
-      const int32_t pad_x = std::midpoint(start.get_x(), io_inner.get_x());
-      const int32_t pad_y = std::midpoint(start.get_y(), io_inner.get_y());
-      const auto& box = instance.get_bounding_rect();
-      const int64_t center_distance = std::abs(2LL * pad_x - box.get_ll_x() - box.get_ur_x()) + std::abs(2LL * pad_y - box.get_ll_y() - box.get_ur_y());
-      const IOPowerLocation candidate{net_name, pin_layer_name, pin_layer.get_order(), pad_x, pad_y, center_distance};
-      auto [best, inserted] = pg_model.get_io_power_locations().try_emplace(instance.get_name(), candidate);
-      if (!inserted && candidate.preferredTo(best->second))
-        best->second = candidate;
-
       const bool direct_like = mode == RouteMode::kDirectExtension || mode == RouteMode::kStepUpExtension;
       contact_details.push_back(FPUTIL.getString(
           instance.get_name(), "/", instance.get_io_cell_pin_name(), " PORT ", port, " net=", net_name, " mode=", route_name(mode),

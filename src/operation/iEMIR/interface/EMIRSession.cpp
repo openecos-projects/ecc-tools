@@ -135,7 +135,12 @@ struct Session::Impl
     output.prepare();
     output.info("Initialized EMIR session for design '", design.name, "', power_nets=", design.nets.size(),
                 ", power_windows=", windows.size(), ", ploc_sources=", sources.size(),
-                ", tech_metals=", technology.metalRuleCount(), ", tech_vias=", technology.viaRuleCount());
+                ", io_instances=", design.io_instances.size(), ", tech_metals=", technology.metalRuleCount(),
+                ", tech_vias=", technology.viaRuleCount());
+    if (!design.io_instances.empty()) {
+      output.info("IO-ring resistance is estimated from LEF PG pin terminal geometry; internal IO-cell current-density "
+                  "limits are outside EM evaluation scope.");
+    }
     if (!technology.hasAnyEmRule()) {
       output.warn("No EM rule was parsed from ", technology.sourcePath().string(), "; EM_Ratio will be reported as N/A.");
     }

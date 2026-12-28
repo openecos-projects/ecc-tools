@@ -39,6 +39,13 @@ int main()
               && config.adjust_driver_resistance == 0 && config.timing_corner.empty(),
           "default export config");
   require(config.check_constant_capacitance == 0, "default calculation/check policy changed");
+  require(!config.input_pins, "core reports should default to compact paths");
+  options = {{"-input_pins", int32_t{1}}};
+  STADM.readConfig(options);
+  require(config.input_pins, "input pins were not enabled");
+  options.clear();
+  STADM.readConfig(options);
+  require(!config.input_pins, "input pins leaked across sessions");
   const double default_limit = config.small_net_limit_ps;
   for (double value : {0., 2., 5.}) {
     options = {{"-small_net_limit_ps", value}};

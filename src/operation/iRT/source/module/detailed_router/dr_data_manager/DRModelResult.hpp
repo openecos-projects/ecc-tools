@@ -1,7 +1,24 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 #pragma once
 
 #include <omp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +34,14 @@
 
 namespace irt {
 
+struct DRPinAccessOverride
+{
+  int32_t pin_idx = -1;
+  LayerCoord coord;
+  ViaMasterIdx via_master_idx;
+  bool operator==(const DRPinAccessOverride&) const = default;
+};
+
 class DRModelResult
 {
  public:
@@ -31,6 +56,7 @@ class DRModelResult
       _full_violations_fresh = other._full_violations_fresh;
       _net_detailed_result_map = std::move(other._net_detailed_result_map);
       _net_detailed_patch_map = std::move(other._net_detailed_patch_map);
+      _net_pin_access_override_map = std::move(other._net_pin_access_override_map);
       _route_violation_list = std::move(other._route_violation_list);
       _geometry_version = std::exchange(other._geometry_version, 0);
     }
@@ -38,7 +64,19 @@ class DRModelResult
   }
 
   bool get_valid() const { return _valid; }
-  // Call bumpGeometryVersion before editing either geometry map or its vectors.
+  // Call bumpGeometryVersion before editing any geometry map or its vectors.
+  auto& get_net_pin_access_override_map() { return _net_pin_access_override_map; }
+  const auto& get_net_pin_access_override_map() const { return _net_pin_access_override_map; }
+  const DRPinAccessOverride* findPinOverride(int32_t net_idx, int32_t pin_idx) const
+  {
+    auto it = _net_pin_access_override_map.find(net_idx);
+    if (it == _net_pin_access_override_map.end()) {
+      return nullptr;
+    }
+    const auto& list = it->second;
+    auto entry = std::ranges::lower_bound(list, pin_idx, {}, &DRPinAccessOverride::pin_idx);
+    return entry != list.end() && entry->pin_idx == pin_idx ? &*entry : nullptr;
+  }
   std::map<int32_t, std::vector<Segment<LayerCoord>>>& get_net_detailed_result_map() { return _net_detailed_result_map; }
   std::map<int32_t, std::vector<EXTLayerRect>>& get_net_detailed_patch_map() { return _net_detailed_patch_map; }
   std::vector<Violation>& get_route_violation_list() { return _route_violation_list; }
@@ -118,6 +156,7 @@ class DRModelResult
   bool _full_violations_fresh = false;
   std::map<int32_t, std::vector<Segment<LayerCoord>>> _net_detailed_result_map;
   std::map<int32_t, std::vector<EXTLayerRect>> _net_detailed_patch_map;
+  std::map<int32_t, std::vector<DRPinAccessOverride>> _net_pin_access_override_map;
   std::vector<Violation> _route_violation_list;
   uint64_t _geometry_version = 0;
 };
@@ -133,6 +172,7 @@ inline void assignResultParallel(DRModelResult& dst, const DRModelResult& src)
     dst._geometry_version = 0;
     DRModelResult::assignGeometryMap(dst._net_detailed_result_map, src._net_detailed_result_map);
     DRModelResult::assignGeometryMap(dst._net_detailed_patch_map, src._net_detailed_patch_map);
+    DRModelResult::assignGeometryMap(dst._net_pin_access_override_map, src._net_pin_access_override_map);
     dst._geometry_version = src._geometry_version;
   }
   dst._route_violation_list = src._route_violation_list;
