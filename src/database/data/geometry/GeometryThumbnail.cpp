@@ -385,8 +385,6 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
   bool has_alive = false;
   Rect32 bounds{std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max(),
                 std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::min()};
-  std::vector<const ShapeRecord*> filtered_records;
-  filtered_records.reserve(records.size());
   for (const ShapeRecord& record : records) {
     if (record.state != ShapeState::kAlive || is_power_or_ground_shape(record, owners, excluded_owners)) {
       continue;
@@ -396,7 +394,6 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
     bounds.ly = std::min(bounds.ly, bbox.ly);
     bounds.hx = std::max(bounds.hx, bbox.hx);
     bounds.hy = std::max(bounds.hy, bbox.hy);
-    filtered_records.push_back(&record);
     has_alive = true;
   }
   if (!has_alive) {
@@ -416,26 +413,20 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
 
     std::map<LayerId, std::vector<const ShapeRecord*>> unknown_buckets;
     std::vector<std::vector<const ShapeRecord*>> known_buckets(layers.size());
-    for (const ShapeRecord* record : filtered_records) {
-      const auto order = layer_order.find(record->layer_id);
-      if (order == layer_order.end()) {
-        unknown_buckets[record->layer_id].push_back(record);
-      } else {
-        known_buckets[order->second].push_back(record);
+    for (const ShapeRecord& record : records) {
+      if (record.state != ShapeState::kAlive || is_power_or_ground_shape(record, owners, excluded_owners)) {
+        continue;
       }
-    }
-    std::vector<const ShapeRecord*> alive_records;
-    alive_records.reserve(filtered_records.size());
-    for (const auto& [layer_id, bucket] : unknown_buckets) {
-      (void) layer_id;
-      alive_records.insert(alive_records.end(), bucket.begin(), bucket.end());
-    }
-    for (const auto& bucket : known_buckets) {
-      alive_records.insert(alive_records.end(), bucket.begin(), bucket.end());
+      const auto order = layer_order.find(record.layer_id);
+      if (order == layer_order.end()) {
+        unknown_buckets[record.layer_id].push_back(&record);
+      } else {
+        known_buckets[order->second].push_back(&record);
+      }
     }
 
     ThumbnailCanvas canvas(width, height, bounds);
-    for (const ShapeRecord* record : alive_records) {
+    const auto render_record = [&](const ShapeRecord* record) {
       LayerStyle style;
       const auto style_iter = layer_styles.find(record->layer_id);
       if (style_iter != layer_styles.end()) {
@@ -467,6 +458,17 @@ bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLa
         }
         default:
           break;
+      }
+    };
+    for (const auto& [layer_id, bucket] : unknown_buckets) {
+      (void) layer_id;
+      for (const ShapeRecord* record : bucket) {
+        render_record(record);
+      }
+    }
+    for (const auto& bucket : known_buckets) {
+      for (const ShapeRecord* record : bucket) {
+        render_record(record);
       }
     }
 

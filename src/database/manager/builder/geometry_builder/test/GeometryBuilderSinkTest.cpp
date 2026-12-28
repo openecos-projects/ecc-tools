@@ -5184,6 +5184,88 @@ void test_clock_tree_collector_skips_inout_pad_self_loop_and_orients_primary_inp
   std::filesystem::remove_all(output_dir);
 }
 
+void test_idb_thumbnail_excludes_power_shapes()
+{
+  idb::IdbLayout layout;
+  layout.initDie(0, 0, 1000, 1000);
+  auto* m1 = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer("METAL1", "ROUTING"));
+  auto* m7 = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer("METAL7", "ROUTING"));
+  assert(m1 != nullptr && m7 != nullptr);
+  m1->set_width(200);
+  m7->set_width(300);
+
+  idb::IdbDesign design(&layout);
+  auto* sig = design.get_net_list()->add_net("sig_a");
+  sig->set_connect_type(idb::IdbConnectType::kSignal);
+  auto* sig_seg = sig->get_wire_list()->add_wire()->add_segment();
+  sig_seg->set_layer(m1);
+  sig_seg->add_point(200, 100);
+  sig_seg->add_point(200, 900);
+
+  // Special wire attached to a regular net on the right half (must be excluded).
+  auto* sig_special = sig->get_special_wire_list()->add_wire()->add_segment();
+  sig_special->set_layer(m7);
+  sig_special->set_route_width(300);
+  sig_special->add_point(750, 100);
+  sig_special->add_point(750, 900);
+  sig_special->set_bounding_box();
+
+  // Regular net marked as ground on the right half (must be excluded).
+  auto* vss = design.get_net_list()->add_net("VSS");
+  vss->set_connect_type(idb::IdbConnectType::kGround);
+  auto* vss_seg = vss->get_wire_list()->add_wire()->add_segment();
+  vss_seg->set_layer(m7);
+  vss_seg->add_point(750, 100);
+  vss_seg->add_point(750, 900);
+
+  // Full-die PDN special net stripe on METAL7 (must be excluded).
+  auto* pdn = design.createOrFindSpecialNet("VDD", idb::IdbConnectType::kPower)->get_wire_list()->add_wire()->add_segment();
+  pdn->set_layer(m7);
+  pdn->set_route_width(1000);
+  pdn->add_point(500, 0);
+  pdn->add_point(500, 1000);
+  pdn->set_bounding_box();
+
+  const auto png_path = std::filesystem::temp_directory_path() / "idb_thumbnail_no_power_test.png";
+  std::filesystem::remove(png_path);
+  constexpr uint32_t width = 128;
+  constexpr uint32_t height = 128;
+  assert(render_idb_thumbnail_png(design, layout, png_path, width, height));
+
+  const auto png = read_text_file(png_path);
+  std::filesystem::remove(png_path);
+  assert(png.starts_with("\x89PNG\r\n\x1a\n"));
+  auto be32 = [&](size_t pos) {
+    uint32_t value = 0;
+    for (int i = 0; i < 4; ++i) {
+      value = (value << 8) | static_cast<uint8_t>(png.at(pos + i));
+    }
+    return value;
+  };
+  std::string compressed;
+  size_t pos = 8;
+  while (pos + 12 <= png.size()) {
+    const size_t n = be32(pos);
+    if (png.substr(pos + 4, 4) == "IDAT") {
+      compressed.append(png, pos + 8, n);
+    }
+    pos += n + 12;
+  }
+  std::vector<Bytef> raw(height * (1 + 3 * width));
+  uLongf raw_size = raw.size();
+  assert(uncompress(raw.data(), &raw_size, reinterpret_cast<const Bytef*>(compressed.data()), compressed.size()) == Z_OK);
+  auto rgb_at = [&](size_t x, size_t y) {
+    const size_t off = y * (1 + 3 * width) + 1 + 3 * x;
+    return std::array<uint8_t, 3>{raw[off], raw[off + 1], raw[off + 2]};
+  };
+  // Right half (x=96, y=64): only neutral grey die background (R==G==B), no METAL7 power stripe.
+  const auto right_px = rgb_at(96, 64);
+  assert(right_px[0] == right_px[1] && right_px[1] == right_px[2]);
+  // Left half (x=28, y=64): METAL1 blue signal wire must be rendered (B > R).
+  const auto left_px = rgb_at(28, 64);
+  assert(left_px[2] > left_px[0]);
+}
+
 }  // namespace
 
 int main()
@@ -5261,5 +5343,6 @@ int main()
   test_geometry_snapshot_reload_preserves_shape_id_and_version_during_rebuild();
   test_geometry_snapshot_apply_edit_on_reloaded_store_is_incremental_without_rebuild();
   test_clock_tree_collector_skips_inout_pad_self_loop_and_orients_primary_input();
+  test_idb_thumbnail_excludes_power_shapes();
   return 0;
 }

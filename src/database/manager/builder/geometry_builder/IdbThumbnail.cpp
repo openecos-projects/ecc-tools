@@ -12,8 +12,6 @@
 #include "IdbLayout.h"
 #include "IdbNet.h"
 #include "IdbRegularWire.h"
-#include "IdbSpecialNet.h"
-#include "IdbSpecialWire.h"
 #include "IdbViaMaster.h"
 #include "IdbVias.h"
 
@@ -59,11 +57,9 @@ void draw_instances(ThumbnailCanvas& canvas, idb::IdbInstanceList& instances)
 // Keep only IDB references and via centers, not a copy of every polyline leg or via shape.
 struct LayerBucket
 {
-  std::vector<idb::IdbSpecialWireSegment*> special;
   std::vector<idb::IdbRegularWireSegment*> regular;
   std::vector<Point32> vias;
 
-  void add(idb::IdbSpecialWireSegment* segment) { special.push_back(segment); }
   void add(idb::IdbRegularWireSegment* segment)
   {
     if (segment->is_wire() || segment->is_rect()) {
@@ -79,11 +75,6 @@ struct LayerBucket
         canvas.fill_rect(box, style);
       }
     };
-    for (auto* segment : special) {
-      for (const auto& rect : segment->get_metal_rects()) {
-        draw_metal(rect);
-      }
-    }
     for (auto* segment : regular) {
       if (segment->is_rect() && segment->get_delta_rect()) {
         draw_metal(segment->get_segment_rect());
@@ -132,19 +123,14 @@ void collect_wires(WireList* wires, LayerBuckets& buckets)
 void draw_routing(ThumbnailCanvas& canvas, idb::IdbDesign& design, idb::IdbLayout& layout)
 {
   LayerBuckets buckets;
-  if (auto* nets = design.get_special_net_list()) {
-    for (auto* net : nets->get_net_list()) {
-      if (net) {
-        collect_wires(net->get_wire_list(), buckets);
-      }
-    }
-  }
+  // Exclude PDN/special nets, special wires, and power/ground nets so top-metal
+  // power grids do not obscure signal routing in output thumbnails.
   if (auto* nets = design.get_net_list()) {
     for (auto* net : nets->get_net_list()) {
-      if (net) {
-        collect_wires(net->get_special_wire_list(), buckets);
-        collect_wires(net->get_wire_list(), buckets);
+      if (!net || net->is_power() || net->is_ground()) {
+        continue;
       }
+      collect_wires(net->get_wire_list(), buckets);
     }
   }
   const auto layers = GeometryBuilder{}.collect_layer_metadata(layout);
