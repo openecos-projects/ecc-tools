@@ -157,7 +157,11 @@ class PWInterface
       std::string& port_name,
       idb::LibLibrary* lib_library
   );
-  void wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, idb::LibTableModel* power_table_model);
+  void wrapTimingPowerArcTable(
+      TimingPowerArc& timing_power_arc,
+      idb::LibTableModel* power_table_model,
+      idb::LibLibrary* lib_library
+  );
   TimingLeakagePower wrapTimingLeakagePower(idb::LibLeakagePower* lib_leakage_power);
   LogicExpression wrapLogicExpression(const std::string& expression_string);
   void wrapLogicExpressionTermList(LogicExpression& logic_expression, LibertyExpr* liberty_expr);
