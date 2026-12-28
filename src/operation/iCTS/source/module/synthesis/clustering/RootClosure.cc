@@ -2334,7 +2334,7 @@ auto closeElectricalBuffered(const ClusterSynthInput& input, const RouteEstimato
                              ClosureNodes& nodes, const LoadGroup& frontier, RootClosureCache& cache, EntranceCloseAttempt* attempt = nullptr)
     -> std::optional<ClosedTree>
 {
-  if (!input.source.liberty || frontier.empty() || frontier.size() > EffectiveRootMaxFanout(input)) {
+  if (frontier.empty() || frontier.size() > EffectiveRootMaxFanout(input)) {
     return std::nullopt;
   }
   double distance_dbu = 0.0;
@@ -2388,7 +2388,7 @@ auto closeElectricalBuffered(const ClusterSynthInput& input, const RouteEstimato
 
 auto logElectricalSource(const ClusterSynthInput& input, const RouteEstimator& routing, std::span<const ClockLoad> roots, std::string_view trial) -> void
 {
-  if (roots.empty()) {
+  if (!input.source.liberty || roots.empty()) {
     return;
   }
   const auto route = routing.measure(input.source.point, roots, input.source.pin_layers);
@@ -3025,7 +3025,7 @@ auto closeBuffered(const ClusterSynthInput& input, const RouteEstimator& routing
   }
   if (!best) {
     best = closeElectricalBuffered(input, routing, placement, timing, nodes, frontier, repeater_reach);
-    if (!best && input.source.liberty) {
+    if (!best) {
       best = closeMultiStageEntrance(input, routing, placement, timing, nodes, frontier, repeater_reach, trial);
     }
     if (best) {
@@ -7838,9 +7838,6 @@ static auto geometricFeed(const ClusterSynthInput& input, const RouteEstimator& 
   if (feed && feed->first.node == roots.front()) {
     return feed->first;
   }
-  if (!input.source.liberty) {
-    return std::nullopt;
-  }
   // Discard the ordinary leg before retrying with a slew-qualified first hop.
   trial.resize(nodes.size());
   auto recovered = closeElectricalBuffered(input, routing, placement, timing, trial, roots, cache);
@@ -9702,7 +9699,7 @@ auto JoinSparseTrunkCorridors(const ClusterSynthInput& input, const RouteEstimat
 auto RecoverSourceClosure(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
                           std::vector<ClusterNode>& nodes, const LoadGroup& frontier) -> std::optional<ClosedTree>
 {
-  if (!input.source.liberty || frontier.empty() || frontier.size() > input.max_fanout) {
+  if (frontier.empty() || frontier.size() > input.max_fanout) {
     return std::nullopt;
   }
   RootClosureCache reach(input, timing, routing);
