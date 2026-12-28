@@ -405,6 +405,126 @@ auto DriverPlacement::select(std::span<const ClockLoad> loads, Polarity upstream
   return centered;
 }
 
+auto DriverPlacement::selectIrreducibleSingleTerminal(const ClockLoad& load, Polarity upstream_polarity) const -> std::optional<DriverChoice>
+{
+  if (!terminal(load)) {
+    return std::nullopt;
+  }
+  const auto loads = std::span(&load, 1U);
+  const auto anchors = MakeDriverAnchors(loads, *_routing);
+  if (anchors.empty()) {
+    return std::nullopt;
+  }
+  const bool invert = upstream_polarity != load.polarity;
+  std::optional<DriverChoice> best;
+  std::tuple<bool, bool, double, double, double, double, double, double> best_key;
+  for (const auto* entry : _masters_by_area) {
+    const auto& master = *entry;
+    const auto& cell = master.driver.liberty;
+    if (cell.timing_arc.negative_unate != invert) {
+      continue;
+    }
+    const double liberty_cap = UsableElectricalLimit(cell.output_cap_limit_pf).value_or(std::numeric_limits<double>::infinity());
+    const double config_cap = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
+    const double driver_slew_limit = std::min(_slew_limit_ns, UsableElectricalLimit(cell.output_slew_limit_ns).value_or(_slew_limit_ns));
+    const auto& output_slew_limits = master.driver.output_limits.slew_ns;
+    const EdgeValues input_slew{master.safe_slew_ns, master.safe_slew_ns};
+    const bool multi_arc = cell.timing_arcs.size() > 1U && std::ranges::none_of(cell.timing_arcs, [](const auto& arc) { return arc.conditional; });
+    const auto consider = [&](const DriverAnchor& anchor) {
+      const auto& pose = placeAnchor(anchor, master.driver.geometry);
+      if (!pose) {
+        return;
+      }
+      const auto output = terminalAt(*pose, pose->geometry.output_offset_dbu);
+      const auto input = terminalAt(*pose, pose->geometry.input_offset_dbu);
+      if (!_routing->outsideObstructions(input) || !_routing->outsideObstructions(output)) {
+        return;
+      }
+      auto route = _routing->measure(output, loads, master.driver.output_layers);
+      if (!route || !(route->wirelength_um > 0.0)) {
+        return;
+      }
+      const auto late_driver = StageTimingModel::evaluateDriver(cell, input_slew, route->timing_load_pf, FastStaAnalysisKind::kLate);
+      if (!late_driver) {
+        return;
+      }
+      const auto early_driver = multi_arc ? StageTimingModel::evaluateDriver(cell, input_slew, route->timing_load_pf, FastStaAnalysisKind::kEarly) : late_driver;
+      if (!early_driver) {
+        return;
+      }
+      const auto late_child = StageTimingModel::evaluateChild(*late_driver, route->elmore_ns[0U], load.receiver_cell);
+      const auto early_child = multi_arc ? StageTimingModel::evaluateChild(*early_driver, route->elmore_ns[0U], load.receiver_cell) : late_child;
+      ArrivalWindow delay;
+      delay.min_ns = std::min(early_child.delay_ns[0U], early_child.delay_ns[1U]);
+      delay.max_ns = std::max(late_child.delay_ns[0U], late_child.delay_ns[1U]);
+      delay.late = {late_child.delay_ns, late_child.delay_ns};
+      ArrivalWindow window{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+      IncludeRoutedArrival(window, delay, load, invert);
+
+      const double measured_cap = std::max(route->physical_load_pf, route->timing_load_pf);
+      const double liberty_cap_excess = std::max(0.0, measured_cap - liberty_cap);
+      const double config_cap_excess = std::max(0.0, measured_cap - config_cap);
+      double driver_slew_excess = 0.0;
+      double child_slew_excess = 0.0;
+      for (std::size_t edge = 0U; edge < late_child.worst_slew_ns.size(); ++edge) {
+        const double drv_limit = std::min(driver_slew_limit, output_slew_limits[edge].value_or(driver_slew_limit));
+        driver_slew_excess = std::max(driver_slew_excess, std::max(0.0, late_driver->worst_slew_ns[edge] - drv_limit));
+        const double recv_limit = load.electrical.slew_ns[edge].value_or(load.slew_limit_ns);
+        child_slew_excess = std::max(child_slew_excess, std::max(0.0, late_child.worst_slew_ns[edge] - recv_limit));
+      }
+
+      const EdgeValues input_limits{master.driver.input_limits.slew_ns[0U].value_or(master.safe_input_slew_ns),
+                                    master.driver.input_limits.slew_ns[1U].value_or(master.safe_input_slew_ns)};
+      ClockLoad built{
+          .kind = LoadKind::kBuiltBuffer,
+          .access_geom = {.point = input,
+                          .pin_layers = master.driver.input_layers,
+                          .movable_cell_span_dbu = CellSpanDbu(pose->geometry),
+                          .cell_footprint = Rect<int>{pose->origin, {pose->origin.get_x() + pose->geometry.width_dbu, pose->origin.get_y() + pose->geometry.height_dbu}}},
+          .pin_cap_pf = cell.input_cap_pf,
+          .slew_limit_ns = std::ranges::min(input_limits),
+          .arrival_min_ns = window.min_ns,
+          .arrival_max_ns = window.max_ns,
+          .polarity = upstream_polarity,
+          .sink_weight = load.sink_weight,
+          .receiver_cell = &cell,
+          .electrical = master.driver.input_limits,
+          .late_arrivals = window.late,
+      };
+      built.electrical.slew_ns = {input_limits[0U], input_limits[1U]};
+      const double wire_um = route->wirelength_um;
+      const double stage_cost = built.arrival_max_ns + _timing->masters().front().slope_ns_per_pf * cell.input_cap_pf;
+      const auto key = std::tuple{liberty_cap_excess > 0.0, driver_slew_excess > 0.0, child_slew_excess, liberty_cap_excess, config_cap_excess,
+                                  window.max_ns, wire_um, cell.area_um2};
+      if (!best || key < best_key) {
+        best_key = key;
+        best = DriverChoice{&master,
+                            *pose,
+                            anchor.kind,
+                            std::move(built),
+                            output,
+                            std::move(*route),
+                            stage_cost + (window.max_ns - window.min_ns),
+                            0U,
+                            _placement_revision,
+                            false};
+      }
+    };
+    std::ranges::for_each(anchors, consider);
+    if (_routing->hasRoutingObstructions()) {
+      if (const auto& pose = placeAnchor(anchors.front(), master.driver.geometry)) {
+        const auto output = terminalAt(*pose, pose->geometry.output_offset_dbu);
+        for (const auto& escape : _routing->detourEscapeAnchors(output, loads)) {
+          if (std::ranges::find(anchors, escape, &DriverAnchor::point) == anchors.end()) {
+            consider({AnchorKind::kMacroEscape, escape});
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+
 auto DriverPlacement::selectDepthDriver(std::span<const ClockLoad> loads, Polarity upstream_polarity) const -> std::optional<DriverChoice>
 {
   auto anchors = MakeDriverAnchors(loads, *_routing);
