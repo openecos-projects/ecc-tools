@@ -47,3 +47,9 @@ add_custom_command(TARGET placedb_dump POST_BUILD
           "-DINCLUDE_DIRS=${CMAKE_CURRENT_SOURCE_DIR}|${PLACEDB_DIR}|${HOME_PLATFORM}/data_manager|${HOME_DATABASE}/data/design|${HOME_OPERATION}/iECO/include|${HOME_OPERATION}/iRT/source/module/early_router"
           -P ${PROJECT_SOURCE_DIR}/cmake/WritePlaceoptPackage.cmake
   VERBATIM)
+
+if(BUILD_TESTING AND UNIX)
+    add_executable(test_placedb_sparse_timing test_placedb_sparse_timing.cpp)
+    target_link_libraries(test_placedb_sparse_timing PRIVATE ecc_placedb)
+    add_test(NAME placedb_sparse_timing COMMAND test_placedb_sparse_timing)
+endif()

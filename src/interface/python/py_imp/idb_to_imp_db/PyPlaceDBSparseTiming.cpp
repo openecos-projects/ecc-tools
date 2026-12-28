@@ -9,6 +9,7 @@
 
 #include "PyPlaceDB.h"
 #include "TimingData.hpp"
+#include "utility/logger/Logger.hpp"
 
 namespace python_interface {
 namespace {
@@ -53,17 +54,27 @@ void PyPlaceDB::init_sparse_timing(const ista::TimingData& snapshot)
   pins.reserve(pin_names.size());
   for (std::size_t index = 0; index < pin_names.size(); ++index)
     pins.emplace(pin_names[index].cast<std::string>(), index);
-  std::unordered_map<std::string_view, std::string_view> pin_net_names;
-  pin_net_names.reserve(snapshot.pins.size());
-  for (const auto& pin : snapshot.pins)
-    pin_net_names.emplace(pin.name, pin.net_name);
+  std::unordered_map<std::string_view, const ista::TimingPinData*> timing_pins;
+  timing_pins.reserve(snapshot.pins.size());
+  std::unordered_map<std::string_view, std::size_t> net_instance_pin_counts;
+  std::unordered_map<std::string_view, std::size_t> net_port_pin_counts;
+  for (const auto& pin : snapshot.pins) {
+    timing_pins.emplace(pin.name, &pin);
+    if (!pin.net_name.empty()) {
+      if (pin.is_port) {
+        ++net_port_pin_counts[pin.net_name];
+      } else {
+        ++net_instance_pin_counts[pin.net_name];
+      }
+    }
+  }
   std::unordered_set<std::string> clock_net_name_set;
   for (std::size_t index = 0; index < clock_net_names.size(); ++index)
     clock_net_name_set.insert(clock_net_names[index].cast<std::string>());
   for (const std::string& clock_pin : snapshot.clock_pins) {
-    const auto it = pin_net_names.find(clock_pin);
-    if (it != pin_net_names.end() && !it->second.empty())
-      clock_net_name_set.emplace(it->second);
+    const auto it = timing_pins.find(clock_pin);
+    if (it != timing_pins.end() && !it->second->net_name.empty())
+      clock_net_name_set.emplace(it->second->net_name);
   }
   // Snapshot graph IDs and runtime level-order cell IDs are different domains.
   using ArcKey = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
@@ -151,8 +162,8 @@ void PyPlaceDB::init_sparse_timing(const ista::TimingData& snapshot)
       if (remap.at(edge.source) < 0)
         throw std::runtime_error("sparse net driver missing from placement: " + view.states[edge.source].pin);
       const auto& net_arc = snapshot.net_arcs.at(edge.base_arc);
-      const auto net_it = pin_net_names.find(net_arc.source_pin);
-      if (net_it != pin_net_names.end() && clock_net_name_set.contains(std::string(net_it->second))) {
+      const auto net_it = timing_pins.find(net_arc.source_pin);
+      if (net_it != timing_pins.end() && clock_net_name_set.contains(net_it->second->net_name)) {
         const auto sink_state = static_cast<std::size_t>(remap.at(edge.sink));
         seed[sink_state * 2] = valid[sink_state * 2];
         seed[sink_state * 2 + 1] = valid[sink_state * 2 + 1];
@@ -163,12 +174,50 @@ void PyPlaceDB::init_sparse_timing(const ista::TimingData& snapshot)
       const auto& adjustment = view.net_threshold_adjustments.at(index);
       net_adjustments.insert(net_adjustments.end(), adjustment.begin(), adjustment.end());
     }
+    std::vector<uint8_t> state_has_incoming_edge(view.states.size(), 0);
+    auto markIncomingEdges = [&](const auto& edges) {
+      for (const auto& edge : edges) {
+        if (edge.sink >= 0 && static_cast<std::size_t>(edge.sink) < state_has_incoming_edge.size())
+          state_has_incoming_edge[static_cast<std::size_t>(edge.sink)] = 1;
+      }
+    };
+    markIncomingEdges(view.cell_edges);
+    markIncomingEdges(view.slew_only_cell_edges);
+    markIncomingEdges(view.net_edges);
+    auto isFloatingUnconnectedPortCheck = [&](const ista::SparseTimingCheck& row) -> bool {
+      if (row.endpoint_arc >= 0 || row.state < 0 || static_cast<std::size_t>(row.state) >= view.states.size())
+        return false;
+      if (state_has_incoming_edge[static_cast<std::size_t>(row.state)] != 0)
+        return false;
+      const auto pin_it = timing_pins.find(view.states[row.state].pin);
+      if (pin_it == timing_pins.end() || !pin_it->second->is_port)
+        return false;
+      const std::string_view net_name = pin_it->second->net_name;
+      if (net_name.empty())
+        return true;
+      const auto inst_it = net_instance_pin_counts.find(net_name);
+      if (inst_it != net_instance_pin_counts.end() && inst_it->second > 0)
+        return false;
+      const auto port_it = net_port_pin_counts.find(net_name);
+      return port_it == net_port_pin_counts.end() || port_it->second <= 1;
+    };
     std::vector<int64_t> check_index;
     std::vector<double> check_values;
     std::vector<int64_t> model_check_values;
+    std::size_t excluded_floating_io_checks = 0;
+    std::unordered_set<std::string_view> excluded_floating_io_pins;
+    std::vector<std::string> excluded_floating_io_samples;
     for (const auto& row : view.checks) {
-      if (remap.at(row.state) < 0)
+      if (remap.at(row.state) < 0) {
+        if (isFloatingUnconnectedPortCheck(row)) {
+          ++excluded_floating_io_checks;
+          const std::string& pin_name = view.states[row.state].pin;
+          if (excluded_floating_io_pins.insert(pin_name).second && excluded_floating_io_samples.size() < 8)
+            excluded_floating_io_samples.push_back(pin_name);
+          continue;
+        }
         throw std::runtime_error("sparse constrained endpoint missing from placement: " + view.states[row.state].pin);
+      }
       check_index.insert(check_index.end(), {remap.at(row.state), row.capture_domain, row.endpoint_arc, row.transition, row.constraint,
                                              static_cast<int64_t>(row.kind), row.valid});
       check_values.insert(check_values.end(), {row.intercept_ps, row.check_coefficient, row.clock_slew_ps, row.reference_required_ps});
@@ -179,6 +228,22 @@ void PyPlaceDB::init_sparse_timing(const ista::TimingData& snapshot)
           static_cast<int64_t>(std::llround(row.intercept_ps * 1e9)),
           static_cast<int64_t>(std::llround(row.check_coefficient * 1e9)),
           static_cast<int64_t>(std::llround(row.clock_slew_ps * 1e9))});
+    }
+    if (excluded_floating_io_checks > 0) {
+      std::string sample_list;
+      for (std::size_t i = 0; i < excluded_floating_io_samples.size(); ++i) {
+        if (i > 0)
+          sample_list += ", ";
+        sample_list += excluded_floating_io_samples[i];
+      }
+      if (excluded_floating_io_pins.size() > excluded_floating_io_samples.size())
+        sample_list += ", ...";
+      const std::string msg = "Excluded " + std::to_string(excluded_floating_io_checks)
+                              + " sparse timing check(s) on " + std::to_string(excluded_floating_io_pins.size())
+                              + " floating/unconnected primary IO endpoint(s) absent from placement"
+                              + (sample_list.empty() ? "" : " (" + sample_list + ")");
+      timing_diagnostics.append(msg);
+      ECCLOG.info(ecc::Loc::current(), msg);
     }
     py::dict arrays;
     std::vector<double> pin_cap(pin_names.size() * 2, 0);
@@ -236,6 +301,8 @@ void PyPlaceDB::init_sparse_timing(const ista::TimingData& snapshot)
     metadata["format_version"] = 3;
     metadata["analysis"] = view.early ? "min" : "max";
     metadata["excluded_unconnected_states"] = view.states.size() - order.size();
+    if (excluded_floating_io_checks > 0)
+      metadata["excluded_unconnected_checks"] = excluded_floating_io_checks;
     metadata["domains"] = view.domains;
     metadata["tags"] = view.tags;
     metadata["launch_tags"] = view.launch_tags;
