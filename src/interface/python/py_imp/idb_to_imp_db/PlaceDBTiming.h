@@ -120,6 +120,7 @@ struct SparseTimingExport
   // metadata
   bool early = false;
   std::size_t excluded_unconnected_states = 0;
+  std::size_t excluded_unconnected_checks = 0;
   std::vector<std::string> domains, tags, launch_tags, unsupported;
   int64_t sequential_instances = 0;
   std::vector<int64_t> clock_reached_pins, clock_reached_sequential_pins;
