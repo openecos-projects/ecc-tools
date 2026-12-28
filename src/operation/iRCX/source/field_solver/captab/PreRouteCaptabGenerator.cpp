@@ -170,6 +170,10 @@ PreRoutePlan buildJobsAndLayerMeta(const FieldStack& stack,
 
     const double min_w_drawn = fl.wmin / hns;
     const double min_s_drawn = fl.smin / hns;
+    const double r_etch_drawn = fl.resistive_etch / hns;
+    if (!std::isfinite(r_etch_drawn) || min_w_drawn - 2.0 * r_etch_drawn <= 0.0) {
+      throw std::runtime_error("PreRouteCaptabGenerator: invalid resistive etch on layer '" + fl.design_name + "'");
+    }
     const double gap_below =
         (idx == 0) ? (stack.gate_plane.has_value() ? (fl.z0 - stack.gate_plane->z1) : fl.z0)
                    : (fl.z0 - stack.routing_layers[static_cast<std::size_t>(idx - 1)].z1);
@@ -185,6 +189,7 @@ PreRoutePlan buildJobsAndLayerMeta(const FieldStack& stack,
     ml.r_sheet_ohm = fl.r_sheet_ohm.value_or(0.0);
     ml.crt1 = fl.crt1;
     ml.crt2 = fl.crt2;
+    ml.r_etch_um = r_etch_drawn;
     out_data.metals.push_back(ml);
 
     std::vector<double> ws = options.full_widths
@@ -526,14 +531,15 @@ void PreRouteCaptabGenerator::writeStream(const PreRouteCaptabData& data, std::o
      << "TEMP_C   " << std::fixed << std::setprecision(1) << data.temp_c << "\n\n";
 
   os << "BEGIN LAYER_RC\n"
-     << "  # METAL name       min_w       min_s   gap_below   gap_above    r_sheet         crt1         crt2\n";
+     << "  # METAL name       min_w       min_s   gap_below   gap_above    r_sheet         crt1         crt2      r_etch\n";
   for (const auto& ml : data.metals) {
     os << "  METAL " << std::left << std::setw(6) << ml.name << std::right << " " << std::setw(11)
        << formatGeomUm(ml.min_w_um) << " " << std::setw(11) << formatGeomUm(ml.min_s_um) << " " << std::setw(11)
        << formatGeomUm(ml.gap_below_um) << " " << std::setw(11)
        << (ml.gap_above_um < 0.0 ? std::string("open") : formatGeomUm(ml.gap_above_um)) << " " << std::fixed
        << std::setprecision(5) << std::setw(10) << ml.r_sheet_ohm << " " << std::scientific << std::setprecision(4)
-       << std::setw(12) << ml.crt1 << " " << std::setw(12) << ml.crt2 << "\n";
+       << std::setw(12) << ml.crt1 << " " << std::setw(12) << ml.crt2 << " " << std::setw(11)
+       << formatGeomUm(ml.r_etch_um) << "\n";
   }
 
   os << "\n  # VIA name    from   to        r_via    c_via         crt1         crt2\n";
@@ -580,6 +586,12 @@ PreRouteCaptabStats PreRouteCaptabGenerator::generateToFile(const FieldStack& st
     if (parsed.metals().size() != data.metals.size() || parsed.vias().size() != data.vias.size() ||
         parsed.preroute_tables().size() != data.layer_tables.size()) {
       throw std::runtime_error("PreRouteCaptabGenerator: round-trip table structure mismatch");
+    }
+    for (std::size_t i = 0; i < data.metals.size(); ++i) {
+      const double diff = std::abs(parsed.metals()[i].r_etch_um - data.metals[i].r_etch_um);
+      if (diff > 1e-8 * std::max(1.0, std::abs(data.metals[i].r_etch_um))) {
+        throw std::runtime_error("PreRouteCaptabGenerator: round-trip r_etch mismatch on " + data.metals[i].name);
+      }
     }
     for (const auto& lt : data.layer_tables) {
       const auto& grid = parsed.preroute_tables().at(lt.layer_name);

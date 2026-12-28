@@ -497,6 +497,7 @@ FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const Standal
         const ProcessConductor* nc = it_nc->second;
         fl.side_tangent = nc->get_side_tangent();
         fl.capacitive_etch = nc->get_etch() + nc->get_capacitive_only_etch();
+        fl.resistive_etch = nc->get_etch() + nc->get_resistive_only_etch();
         if (nc->get_sheet_resistance() > 0.0) {
           fl.r_sheet_ohm = nc->get_sheet_resistance();
         } else if (nc->get_resistivity() > 0.0 && fl.thickness() > 0.0) {

@@ -26,7 +26,8 @@ struct FieldLayer
   double z0 = 0.0;                       // Bottom elevation above substrate (um)
   double z1 = 0.0;                       // Top elevation above substrate (um)
   double side_tangent = 0.0;             // Damascene trench sidewall slope
-  double capacitive_etch = 0.0;          // Scalar per-sidewall capacitive etch (um)
+  double capacitive_etch = 0.0;          // Scalar per-sidewall capacitive etch (um, silicon)
+  double resistive_etch = 0.0;           // Scalar per-sidewall resistive etch (um, silicon)
   std::optional<double> r_sheet_ohm;     // Reference sheet resistance (ohm/sq) when resolved
   double crt1 = 0.0;                     // Linear resistance temperature coefficient (1/C)
   double crt2 = 0.0;                     // Quadratic resistance temperature coefficient (1/C^2)

@@ -109,7 +109,7 @@ GLOBAL_TEMPERATURE = 25.0
 HALF_NODE_SCALE_FACTOR = 0.9
 
 DIELECTRIC PASS { THICKNESS = 0.50 ER = 4.0 }
-CONDUCTOR  M2   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 CAPACITIVE_ONLY_ETCH = -0.009 }
+CONDUCTOR  M2   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 ETCH = 0.002 RESISTIVE_ONLY_ETCH = 0.016 CAPACITIVE_ONLY_ETCH = -0.009 }
 DIELECTRIC IMD1 { THICKNESS = 0.29 ER = 3.0 }
 CONDUCTOR  M1   { THICKNESS = 0.18 WMIN = 0.081 SMIN = 0.081 RPSQ = 0.083 CRT1 = 3.2e-3 CRT2 = 6.8e-6 CAPACITIVE_ONLY_ETCH = -0.008 }
 DIELECTRIC ILD1 { THICKNESS = 0.45 ER = 4.0 }
@@ -206,7 +206,7 @@ HALF_NODE_SCALE_FACTOR = 0.9
 DIELECTRIC PASS { THICKNESS = 0.50 ER = 4.0 }
 CONDUCTOR  M3   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 CAPACITIVE_ONLY_ETCH = -0.009 }
 DIELECTRIC IMD2 { THICKNESS = 0.29 ER = 3.0 }
-CONDUCTOR  M2   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 CAPACITIVE_ONLY_ETCH = -0.009 }
+CONDUCTOR  M2   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 ETCH = 0.002 RESISTIVE_ONLY_ETCH = 0.016 CAPACITIVE_ONLY_ETCH = -0.009 }
 DIELECTRIC IMD1 { THICKNESS = 0.29 ER = 3.0 }
 CONDUCTOR  M1   { THICKNESS = 0.18 WMIN = 0.081 SMIN = 0.081 RPSQ = 0.083 CRT1 = 3.2e-3 CRT2 = 6.8e-6 CAPACITIVE_ONLY_ETCH = -0.008 }
 DIELECTRIC ILD1 { THICKNESS = 0.45 ER = 4.0 }
@@ -281,10 +281,23 @@ via_layers
   const auto [rv1, cv1] = tab.via_rc("VIA1", 25.0);
   require(nearVal(rv1, 2.0, 1e-6) && cv1 > 0.005 && cv1 < 0.1, "unexpected VIA1 RC");
 
+  // Verify resistive etch drawn scaling: (ETCH=0.002 + RESISTIVE_ONLY_ETCH=0.016) / hns(0.9) = 0.020 um
+  require(nearVal(tab.metal("MET1").r_etch_um, 0.0, 1e-12), "MET1 without resistive etch must emit 0");
+  require(nearVal(tab.metal("MET2").r_etch_um, 0.020, 1e-9), "MET2 r_etch_um must equal (etch + r_only_etch) / hns");
+  // Physical silicon R/um_drawn = r_sq * 0.9 / (0.09 - 2 * 0.018) = 0.065 / (0.10 - 2 * 0.020) = 0.065 / 0.060
+  require(nearVal(tab.wire_resistance_per_um("MET2", 0.10, 25.0), 0.065 / 0.060, 1e-9),
+          "MET2 resistance must honor drawn-scaled resistive etch");
+
   // Verify process_name header validation & missing resistance policy
   const auto parsed = ircx::readProcessFile(itf_path);
   const auto lmap = ircx::field_solver::FieldStackAdapter::readLayerMapFile(map_path);
   const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology, &lmap);
+
+  // Reject excessive resistive etch consuming >= half of min_w
+  auto stack_bad_etch = stack;
+  stack_bad_etch.routing_layers[1].resistive_etch = 0.5 * stack_bad_etch.routing_layers[1].wmin;
+  requireThrows([&]() { (void)ircx::field_solver::PreRouteCaptabGenerator::generate(stack_bad_etch, {}); },
+                "resistive_etch consuming entire minimum width");
 
   ircx::field_solver::PreRouteCaptabOptions bad_opts;
   bad_opts.process_name = "BAD\nPROCESS";
