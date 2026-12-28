@@ -1,9 +1,11 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 
 #include "ClockTreeSnapshot.h"
+#include "GeometrySnapshotSchema.h"
 
 namespace idb {
 class IdbDesign;
@@ -24,7 +26,9 @@ struct ClockTreeCollectOptions
   double temperature_c = 0.0;
 };
 
+// An engaged span (even when empty) selects the v2 virtual owner address space.
 std::optional<ClockTreeSnapshot> collect_clock_tree_snapshot(idb::IdbDesign& design, idb::IdbLayout& layout, const GeometryStore& store,
-                                                             const ClockTreeCollectOptions& options);
+                                                             const ClockTreeCollectOptions& options,
+                                                             std::optional<std::span<const InstanceRecord>> instances = std::nullopt);
 
 }  // namespace ecc::geometry
