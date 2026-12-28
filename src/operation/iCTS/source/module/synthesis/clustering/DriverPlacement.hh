@@ -153,6 +153,7 @@ class DriverPlacement
                   TrunkSizing trunk_sizing = TrunkSizing::kMinimumArea);
 
   [[nodiscard]] auto select(std::span<const ClockLoad> loads, Polarity upstream_polarity, bool pack = false) const -> std::optional<DriverChoice>;
+  [[nodiscard]] auto selectIrreducibleSingleTerminal(const ClockLoad& load, Polarity upstream_polarity) const -> std::optional<DriverChoice>;
   [[nodiscard]] auto selectDepthDriver(std::span<const ClockLoad> loads, Polarity upstream_polarity) const -> std::optional<DriverChoice>;
   [[nodiscard]] auto selectRadialAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point, double area_price,
                                     double input_cap_price) const -> std::optional<DriverChoice>;

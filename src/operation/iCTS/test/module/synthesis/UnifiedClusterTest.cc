@@ -6240,6 +6240,64 @@ TEST(UnifiedCluster, PrimaryInputPortSynthesizesAcrossPlacementMacroWall)
   expectLegalMaterializedTree(input, result, metrics);
 }
 
+TEST(UnifiedCluster, IrreducibleBlockedTerminalUsesStrongestLegalLeafDriver)
+{
+  const Point<int> source{80, 500};
+  ClusterFixture fixture(source, 4U, 2000);
+  auto& input = fixture.input;
+  input.max_cap_pf = 0.08;
+  input.source.cap_limit_pf = 0.15;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  input.route_rc.resistance_per_um_ohm = 0.05;
+  input.masters.front().liberty.output_cap_limit_pf = 0.10;
+  auto strong = makeMaster(false, 0.50);
+  strong.liberty.cell_master = "STRONG_BUF";
+  strong.liberty.area_um2 = 2.0 * input.masters.front().liberty.area_um2;
+  input.masters.push_back(strong);
+  // Block placement around the far macro pin so the nearest legal site exceeds max_cap_pf (0.08 pF)
+  // while remaining within STRONG_BUF's Liberty cap limit (0.50 pF).
+  input.placement.blockages.push_back({.bounds = {900, 0, 2000, 2000}, .max_density = std::nullopt});
+  fixture.addLoad({200, 500});
+  fixture.addLoad({1600, 500}, {.kind = LoadKind::kSinkMacro});
+
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  EXPECT_FALSE(placement.select(std::span(&input.loads[1], 1U), Polarity::kNonInverted));
+
+  ClusterSynthMetrics metrics;
+  const auto result = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+  EXPECT_EQ(metrics.terminal_count, 2U);
+  const bool used_strong = std::ranges::any_of(result.output.inserted_insts,
+                                               [](const auto& inst) { return inst->get_cell_master() == "STRONG_BUF"; });
+  EXPECT_TRUE(used_strong);
+}
+
+TEST(UnifiedCluster, IrreducibleMacroArrayTerminalSurvivesWireSlewExcess)
+{
+  const Point<int> source{80, 500};
+  ClusterFixture fixture(source, 4U, 2000);
+  auto& input = fixture.input;
+  input.max_cap_pf = 0.08;
+  input.source.cap_limit_pf = 0.15;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  input.route_rc.resistance_per_um_ohm = 2.0;
+  input.masters.front().liberty.output_cap_limit_pf = 0.50;
+  // Block placement across the entire macro array so even the closest legal site yields
+  // wire cap > max_cap_pf and Elmore wire slew > receiver slew_limit_ns.
+  input.placement.blockages.push_back({.bounds = {800, 0, 2000, 2000}, .max_density = std::nullopt});
+  fixture.addLoad({200, 500});
+  fixture.addLoad({1800, 500}, {.kind = LoadKind::kSinkMacro, .slew_limit_ns = 0.05});
+
+  ClusterSynthMetrics metrics;
+  const auto result = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+  EXPECT_EQ(metrics.terminal_count, 2U);
+  EXPECT_FALSE(result.output.inserted_insts.empty());
+}
+
 auto expectIdenticalClosure(const ClosedTree& a, const ClosedTree& b, const std::vector<ClusterNode>& a_nodes, const std::vector<ClusterNode>& b_nodes) -> void
 {
   EXPECT_EQ(a.roots, b.roots);

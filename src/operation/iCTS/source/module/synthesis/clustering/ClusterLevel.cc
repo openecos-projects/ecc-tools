@@ -1592,6 +1592,8 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   {
     std::vector<PlacedCluster> clusters;
     std::vector<PulledChild> pulled_children;
+    std::size_t irreducible_terminals = 0U;
+    double max_irreducible_wire_um = 0.0;
     bool success = true;
   };
   const auto certify = [&](LoadGroup root) -> CertifiedGroup {
@@ -1633,6 +1635,19 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
             continue;
           }
         }
+        if (members.size() == 1U && terminal(loads[members.front()])) {
+          const auto& leaf_load = loads[members.front()];
+          auto fallback = parallel_placement.selectIrreducibleSingleTerminal(leaf_load, options.upstream_polarity);
+          if (!fallback && invert) {
+            fallback = parallel_placement.selectIrreducibleSingleTerminal(leaf_load, leaf_load.polarity);
+          }
+          if (fallback) {
+            ++certified.irreducible_terminals;
+            certified.max_irreducible_wire_um = std::max(certified.max_irreducible_wire_um, fallback->route.wirelength_um);
+            certified.clusters.push_back({std::move(members), std::move(*fallback)});
+            continue;
+          }
+        }
         certified.success = false;
         break;
       }
@@ -1666,6 +1681,8 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   }
   std::vector<PlacedCluster> result;
   std::vector<PulledChild> pulled_children;
+  std::size_t irreducible_terminals = 0U;
+  double max_irreducible_wire_um = 0.0;
   // Match the original depth-first stack order before mutating shared groups.
   for (auto index = certified.size(); index > 0U; --index) {
     auto& group = certified[index - 1U];
@@ -1675,8 +1692,14 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
     if (!group.success) {
       return std::nullopt;
     }
+    irreducible_terminals += group.irreducible_terminals;
+    max_irreducible_wire_um = std::max(max_irreducible_wire_um, group.max_irreducible_wire_um);
     std::ranges::move(group.clusters, std::back_inserter(result));
     std::ranges::move(group.pulled_children, std::back_inserter(pulled_children));
+  }
+  if (irreducible_terminals > 0U) {
+    CTSLOG.warn(Loc::current(), "Clock cluster level used irreducible single-terminal fallback: count=", irreducible_terminals,
+                ", max_wirelength_um=", max_irreducible_wire_um);
   }
   // Any post-split repair must price the same child poses that AppendCluster
   // will use, including when a pulled child changes groups.
