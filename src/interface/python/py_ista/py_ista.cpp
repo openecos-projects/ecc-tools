@@ -36,8 +36,9 @@ bool initSTA(const std::optional<std::filesystem::path>& config, std::map<std::s
   }
   initStaConfigMapByDict(config_dict, config_map);
   config_map["-min_lib_paths"] = min_lib_paths;
-  STAI.initSTA(config_map);
-  return true;
+  // Hand back the loader's own answer. A rejected load - one refused command
+  // takes the whole file with it - must not be reported as success here.
+  return STAI.initSTA(config_map);
 }
 
 bool runSTA()

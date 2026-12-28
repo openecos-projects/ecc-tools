@@ -24,11 +24,15 @@ inline nlohmann::json traceToJson(const SdcTrace& trace)
   nlohmann::json records = nlohmann::json::array();
   for (const SdcTraceRecord& record : trace.records) {
     nlohmann::json entry;
+    entry["ordinal"] = record.ordinal;
+    entry["source_offset"] = record.source_offset;
+    entry["source_file"] = record.source_file;
     entry["line"] = record.line;
     entry["command"] = record.command;
     entry["raw"] = record.raw;
     entry["execution_status"] = record.execution_status;
     entry["reason"] = record.reason;
+    entry["uncertainty"] = record.uncertainty;
     entry["error"] = record.error;
     // -1 means "not captured"; emitted as null so a consumer never mistakes it
     // for a real zero (which is the EMPTY_MATCH fact).

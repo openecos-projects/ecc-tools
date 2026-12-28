@@ -52,6 +52,10 @@ class SdcCommand
   static SdcCommand& getInst();
   static void destroyInst();
   static bool isInitialized();
+  // The trace is observability, not behaviour. It can be turned off so its
+  // cost and its non-interference can both be measured (plan §8).
+  static void setTraceEnabled(bool enabled);
+  static bool isTraceEnabled();
 
   SdcCommand();
   SdcCommand(std::initializer_list<Command> commands);

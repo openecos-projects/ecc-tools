@@ -12,7 +12,9 @@
 // independently by the Python comparator against the golden oracle (plan P2);
 // it is intentionally not asserted here.
 
+#include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -208,6 +210,204 @@ void testTraceJson()
   require(nlohmann::json::parse(serialized) == traceToJson(trace), "trace JSON must round-trip");
 }
 
+// Evaluate a script through the real loader path (a file), which is where the
+// trace is produced in anger. Returns the trace and leaves the interpreter's
+// result code in `code`.
+
+// A one-line rendering of the structured errors, so two runs can be compared
+// without depending on pointer identity or insertion order beyond the list's.
+std::string describeErrors(const std::vector<SdcError>& errors)
+{
+  std::string text;
+  for (const SdcError& error : errors)
+    text += std::to_string(error.line_number) + ":" + error.message + ";";
+  return text;
+}
+
+SdcTrace runFile(const std::string& script, int* code = nullptr)
+{
+  const std::string path = "sdc_trace_case.sdc";
+  std::ofstream out(path);
+  out << script;
+  out.close();
+  SdcCommand& interpreter = SdcCommand::getInst();
+  const int status = interpreter.evalScriptFile(path);
+  if (code != nullptr)
+    *code = status;
+  const SdcTrace trace = interpreter.getTrace();
+  return trace;
+}
+
+// F6 - a false conditional branch. The body is not a top-level command, so the
+// trace claims nothing about it: no record, and therefore no false APPLIED.
+// What it does claim is that the `if` itself ran and the command after it ran.
+void testFalseIfBranch()
+{
+  const SdcTrace trace = runFile("if {0} { set_load 0.4 [get_ports out] }\nset_load 0.8 [get_ports in]\n");
+  require(trace.records.size() == 2, "a skipped branch must not add a record");
+  expectRecord(trace, 0, 1, "if", trace_status::kApplied, trace_reason::kNone);
+  expectRecord(trace, 1, 2, "set_load", trace_status::kApplied, trace_reason::kNone);
+  require(!trace.aborted, "a false branch is not a failure");
+}
+
+// F7 - `return` ends the file while leaving the load reporting success. The
+// commands after it never ran, so they must not be APPLIED; nothing shows
+// whether the `return` itself fired, so they are UNKNOWN, not NOT_EXECUTED.
+void testReturnStopsTheFile()
+{
+  const SdcTrace trace = runFile("set_load 0.4 [get_ports out]\nreturn\nset_load 0.8 [get_ports in]\n");
+  require(trace.records.size() == 3, "three commands must be recorded");
+  expectRecord(trace, 0, 1, "set_load", trace_status::kApplied, trace_reason::kNone);
+  expectRecord(trace, 1, 2, "return", trace_status::kApplied, trace_reason::kNone);
+  const SdcTraceRecord& after = recordAt(trace, 2);
+  require(after.line == 3 && after.command == "set_load", "the command after return must be located");
+  require(after.execution_status == trace_status::kUnknown, "a command after return must not be APPLIED, got " + after.execution_status);
+  require(after.uncertainty == trace_uncertainty::kPossibleEarlyStop, "the uncertainty must say why, got " + after.uncertainty);
+  require(!trace.aborted, "return is not a failure");
+}
+
+// F8 - two commands on one line, the first failing. Tcl reports a line, not a
+// command, so the trace must not guess which one failed: it locates both by
+// ordinal and offset and leaves both UNKNOWN.
+void testSameLineFailureIsNotGuessed()
+{
+  const SdcTrace trace = runFile("set_load 0.4 [get_ports out]\nunknown_sdc_command; set_load 0.8 [get_ports in]\n", nullptr);
+  require(trace.aborted, "an unknown command must abort");
+  require(trace.records.size() == 3, "three commands must be recorded");
+  expectRecord(trace, 0, 1, "set_load", trace_status::kApplied, trace_reason::kNone);
+  const SdcTraceRecord& bad = recordAt(trace, 1);
+  const SdcTraceRecord& after = recordAt(trace, 2);
+  require(bad.ordinal == 2 && after.ordinal == 3, "ordinals must separate the two commands on one line");
+  require(bad.source_offset != after.source_offset, "offsets must separate the two commands on one line");
+  require(bad.line == 2 && after.line == 2, "both commands share the reported line");
+  require(bad.execution_status == trace_status::kUnknown && after.execution_status == trace_status::kUnknown,
+          "an ambiguous same-line failure must not be attributed");
+  require(bad.uncertainty == trace_uncertainty::kSameLineAmbiguity, "the uncertainty must say why, got " + bad.uncertainty);
+  require(after.uncertainty == trace_uncertainty::kSameLineAmbiguity, "the uncertainty must say why, got " + after.uncertainty);
+}
+
+// F9 - a nested `source`. The nested commands keep their own file name and line,
+// and the flat order is the execution order Tcl follows.
+void testNestedSourceKeepsItsOwnCoordinates()
+{
+  {
+    std::ofstream nested("sdc_trace_nested.sdc");
+    nested << "set_load 0.4 [get_ports out]\n";
+    nested.close();
+  }
+  const SdcTrace trace = runFile("set_load 0.2 [get_ports reset]\nsource sdc_trace_nested.sdc\nset_load 0.8 [get_ports in]\n");
+  require(trace.records.size() == 4, "the nested command must be recorded alongside the outer ones");
+  const SdcTraceRecord& nested_command = recordAt(trace, 2);
+  require(nested_command.source_file.find("sdc_trace_nested.sdc") != std::string::npos,
+          "a nested command must keep its own source file, got " + nested_command.source_file);
+  require(nested_command.line == 1, "a nested command must be numbered within its own file");
+  require(nested_command.ordinal == 1, "a nested command must be numbered within its own file");
+  expectRecord(trace, 0, 1, "set_load", trace_status::kApplied, trace_reason::kNone);
+  require(recordAt(trace, 3).command == "set_load" && recordAt(trace, 3).line == 3, "outer commands keep outer coordinates");
+}
+
+// F10 - a failing nested `source`. The error is in the nested file, so the outer
+// commands after the `source` provably never ran, and the nested ones before the
+// failure provably did.
+void testNestedSourceFailureIsAttributedInOrder()
+{
+  {
+    std::ofstream nested("sdc_trace_nested.sdc");
+    nested << "set_load 0.4 [get_ports out]\nunknown_nested_command\nset_load 0.5 [get_ports in]\n";
+    nested.close();
+  }
+  const SdcTrace trace = runFile("set_load 0.2 [get_ports reset]\nsource sdc_trace_nested.sdc\nset_load 0.8 [get_ports in]\n", nullptr);
+  require(trace.aborted, "a failing nested command must abort the load");
+  const SdcTraceRecord& nested_bad = recordAt(trace, 2);
+  // The outer `source` and the nested failure share the reported line 2, so Tcl
+  // cannot say which of them failed. What the trace does prove is the ordering:
+  // the outer command before it ran, and nothing after it did.
+  require(nested_bad.execution_status == trace_status::kUnknown, "an unattributable nested failure must not be blamed on a command");
+  // The outer `source` and the nested failure share reported line 2, so the trace
+  // says which of them failed cannot be shown - and says so instead of picking.
+  require(recordAt(trace, 1).execution_status == trace_status::kUnknown, "an unattributable candidate must not be called APPLIED");
+  require(recordAt(trace, 1).uncertainty == trace_uncertainty::kNestedSource, "the ambiguity must name its cause");
+  // The command before the ambiguity provably ran, and nothing after it did.
+  require(recordAt(trace, 0).execution_status == trace_status::kApplied, "the command before the failure provably ran");
+  require(recordAt(trace, 4).execution_status == trace_status::kNotExecuted, "the rest of the nested file never ran");
+  require(recordAt(trace, 5).execution_status == trace_status::kNotExecuted, "the outer command after source never ran");
+}
+
+// F11 - the trace is observability, not behaviour. The same script must produce
+// the same Tcl return code, the same interpreter result, the same structured
+// errors and the same retained model whether the trace is on or off. Anything
+// else means rebuilding the trace is reaching into the evaluation it describes.
+void testTraceChangesNothingForCallers()
+{
+  struct Case
+  {
+    const char* script;
+  };
+  const Case cases[] = {
+      {"set_load 0.4 [get_ports out]"},
+      {"set_load 0.4 [get_ports out]\nset_load 0.8 [get_ports in]\n"},
+      {"unknown_sdc_command"},
+      {"set_input_delay 0.5 -clock master_clk [get_ports does_not_exist]"},
+      {"set_load 0.4 [get_ports out]; set_load 0.5 [get_ports in]"},
+      {"if {0} { set_load 0.4 [get_ports out] }\nreturn\nset_load 0.8 [get_ports in]\n"},
+  };
+
+  for (const Case& item : cases) {
+    SdcCommand& interpreter = SdcCommand::getInst();
+
+    SdcCommand::setTraceEnabled(true);
+    interpreter.evalString(item.script);
+    const int on_code = interpreter.evalString(item.script);
+    const std::string on_result = Tcl_GetStringResult(interpreter.getInterp());
+    const std::string on_errors = describeErrors(interpreter.getErrors());
+    const std::string on_model = dumpSdcModel(STADM.getDatabase()).dump();
+
+    SdcCommand::setTraceEnabled(false);
+    interpreter.evalString(item.script);
+    const int off_code = interpreter.evalString(item.script);
+    const std::string off_result = Tcl_GetStringResult(interpreter.getInterp());
+    const std::string off_errors = describeErrors(interpreter.getErrors());
+    const std::string off_model = dumpSdcModel(STADM.getDatabase()).dump();
+    SdcCommand::setTraceEnabled(true);
+
+    require(on_code == off_code, std::string("trace changed the Tcl return code for: ") + item.script);
+    require(on_result == off_result, std::string("trace changed the interpreter result for: ") + item.script);
+    require(on_errors == off_errors, std::string("trace changed the structured errors for: ") + item.script);
+    require(on_model == off_model, std::string("trace changed the retained model for: ") + item.script);
+    require(interpreter.getTrace().mode == std::string(trace_mode::kNormal), "the trace must come back on");
+  }
+}
+
+// F12 - the cost of the trace, measured rather than asserted by taste. The
+// numbers are printed so the budget can be agreed on evidence; the assertion is
+// only that the trace does not blow the load up.
+void testTraceOverheadIsMeasured()
+{
+  std::string script;
+  for (int index = 0; index < 40; ++index)
+    script += "set_load 0." + std::to_string(1 + index % 9) + " [get_ports in]\n";
+
+  const int rounds = 40;
+  SdcCommand& interpreter = SdcCommand::getInst();
+
+  auto measure = [&](bool enabled) {
+    SdcCommand::setTraceEnabled(enabled);
+    interpreter.evalString(script);  // warm the loader and the model
+    const auto start = std::chrono::steady_clock::now();
+    for (int round = 0; round < rounds; ++round)
+      interpreter.evalString(script);
+    const auto stop = std::chrono::steady_clock::now();
+    SdcCommand::setTraceEnabled(true);
+    return std::chrono::duration<double, std::milli>(stop - start).count() / rounds;
+  };
+
+  const double off_ms = measure(false);
+  const double on_ms = measure(true);
+  const double overhead = off_ms > 0.0 ? (on_ms - off_ms) / off_ms * 100.0 : 0.0;
+  std::fprintf(stderr, "  [perf] %d commands per load: trace off %.3f ms, on %.3f ms, overhead %+.1f%%\n", 40, off_ms, on_ms, overhead);
+  require(on_ms < off_ms * 4.0 + 5.0, "the trace must not dominate the cost of loading");
+}
+
 }  // namespace
 
 int main()
@@ -226,7 +426,14 @@ int main()
     testPartialApplication();
     testModelDump();
     testTraceJson();
-    STALOG.info(Loc::current(), "SDC trace tests passed (F1-F5)");
+    testFalseIfBranch();
+    testReturnStopsTheFile();
+    testSameLineFailureIsNotGuessed();
+    testNestedSourceKeepsItsOwnCoordinates();
+    testNestedSourceFailureIsAttributedInOrder();
+    testTraceChangesNothingForCallers();
+    testTraceOverheadIsMeasured();
+    STALOG.info(Loc::current(), "SDC trace tests passed (F1-F12: attribution, uncertainty, compatibility, overhead)");
   } catch (const std::exception& error) {
     STALOG.warn(Loc::current(), error.what());
     status = 1;
