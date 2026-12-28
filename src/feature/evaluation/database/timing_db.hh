@@ -21,7 +21,6 @@ struct ClockTiming
   double setup_tns;
   double hold_wns;
   double hold_tns;
-  double suggest_freq;
 };
 struct TimingSummary
 {
