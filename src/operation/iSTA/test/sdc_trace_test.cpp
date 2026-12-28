@@ -21,6 +21,7 @@
 #include "DataManager.hpp"
 #include "Logger.hpp"
 #include "SdcCommand.hpp"
+#include "sdc/SdcModelDump.hpp"
 #include "SdcTestDesign.hpp"
 
 using namespace ista;
@@ -138,6 +139,42 @@ void testPartialApplication()
   require(trace.aborted, "F5 must abort after the failing command");
 }
 
+// Model dump: the retained model projected to JSON (plan P1). Verifies the
+// facts the golden comparator will rely on: clocks, generated-clock definition,
+// and multicycle multipliers survive into the structured dump.
+void testModelDump()
+{
+  const nlohmann::json model = dumpSdcModel(STADM.getDatabase());
+
+  // Clocks: the master and the generated div2 with divide_by 2.
+  const auto& clocks = model.at("clocks");
+  require(clocks.contains("master_clk") && clocks.contains("div2"), "model dump must retain both clocks");
+  require(clocks.at("div2").at("is_generated").get<bool>(), "div2 must be marked generated in the dump");
+  require(clocks.at("div2").at("master_clock").get<std::string>() == "master_clk", "div2 master must be master_clk in the dump");
+  require(clocks.at("div2").at("generated").at("divide_by").get<double>() == 2.0, "div2 divide_by must be 2 in the dump");
+
+  // Path exceptions: setup mult 2 and hold mult 1 survive as multipliers.
+  bool saw_setup_two = false;
+  bool saw_hold_one = false;
+  for (const auto& exception : model.at("path_exceptions")) {
+    if (exception.at("type").get<std::string>() != "multicycle")
+      continue;
+    if (!exception.at("setup_multiplier").is_null() && exception.at("setup_multiplier").get<int>() == 2)
+      saw_setup_two = true;
+    if (!exception.at("hold_multiplier").is_null() && exception.at("hold_multiplier").get<int>() == 1)
+      saw_hold_one = true;
+  }
+  require(saw_setup_two, "model dump must retain a setup multicycle multiplier of 2");
+  require(saw_hold_one, "model dump must retain a hold multicycle multiplier of 1");
+
+  // Units are present so the consumer can interpret magnitudes.
+  require(model.at("units").contains("time_in_ns") && model.at("units").contains("cap_in_pf"), "model dump must carry units");
+
+  // The dump must be valid, re-serialisable JSON (the Python side parses it).
+  const std::string serialized = model.dump();
+  require(!serialized.empty() && nlohmann::json::parse(serialized) == model, "model dump must round-trip through JSON");
+}
+
 }  // namespace
 
 int main()
@@ -154,6 +191,7 @@ int main()
     testUnsupportedCommand();
     testEmptySelector();
     testPartialApplication();
+    testModelDump();
     STALOG.info(Loc::current(), "SDC trace tests passed (F1-F5)");
   } catch (const std::exception& error) {
     STALOG.warn(Loc::current(), error.what());
