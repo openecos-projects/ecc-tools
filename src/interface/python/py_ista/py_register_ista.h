@@ -41,6 +41,7 @@ void register_ista(py::module& m)
   native.def("sta_clock_graph", staClockGraph);
   native.def("sdc_trace_json", sdcTraceJson);
   native.def("sdc_model_json", sdcModelJson);
+  native.def("sta_slack", staSlack);
 }
 
 }  // namespace python_interface

@@ -43,4 +43,7 @@ pybind11::dict staClockGraph();
 pybind11::str sdcTraceJson();
 pybind11::str sdcModelJson();
 
+// Per-path slack with its point decomposition (plan TA-1), as a list of dicts.
+pybind11::list staSlack();
+
 }  // namespace python_interface

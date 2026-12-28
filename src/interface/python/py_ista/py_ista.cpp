@@ -186,4 +186,31 @@ pybind11::str sdcModelJson()
   return pybind11::str(STAI.exportSdcModelJson());
 }
 
+pybind11::list staSlack()
+{
+  namespace py = pybind11;
+  py::list rows;
+  for (const ista::TimingSlackData& path : STAI.exportSlackData()) {
+    py::dict row;
+    row["endpoint"] = path.endpoint;
+    row["check"] = path.check;
+    row["slack_ns"] = path.slack;
+    row["required_ns"] = path.required;
+    row["arrival_ns"] = path.arrival;
+    py::list points;
+    for (const ista::TimingSlackPoint& point : path.points) {
+      py::dict entry;
+      entry["pin"] = point.pin;
+      entry["arc"] = point.arc;
+      entry["cell"] = point.cell;
+      entry["arc_delay_ns"] = point.arc_delay;
+      entry["arrival_ns"] = point.arrival;
+      points.append(std::move(entry));
+    }
+    row["points"] = std::move(points);
+    rows.append(std::move(row));
+  }
+  return rows;
+}
+
 }  // namespace python_interface

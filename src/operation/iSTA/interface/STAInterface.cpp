@@ -423,6 +423,37 @@ std::string STAInterface::exportSdcModelJson()
   return ista::dumpSdcModel(STADM.getDatabase()).dump();
 }
 
+std::vector<TimingSlackData> STAInterface::exportSlackData()
+{
+  if (!isTimingReady()) {
+    throw std::runtime_error("slack export requires initialized and executed current-main STA");
+  }
+  std::vector<TimingSlackData> result;
+  for (PathGroup& group : STADM.getDatabase().pathGroups()) {
+    for (auto& [endpoint, paths] : group.endpointPaths()) {
+      for (TimingPath& path : paths) {
+        TimingSlackData row;
+        row.endpoint = endpoint;
+        row.check = path.get_analysis_type() == AnalysisType::kMax ? "setup" : "hold";
+        row.slack = path.get_slack();
+        row.required = path.get_required_time();
+        for (TimingPathPoint& point : path.get_point_list()) {
+          TimingSlackPoint entry;
+          entry.pin = point.get_pin_name();
+          entry.arc = point.get_arc_name();
+          entry.cell = point.get_cell_name();
+          entry.arc_delay = point.get_arc_delay();
+          entry.arrival = point.get_arrival();
+          row.arrival = point.get_arrival();
+          row.points.push_back(std::move(entry));
+        }
+        result.push_back(std::move(row));
+      }
+    }
+  }
+  return result;
+}
+
 void STAInterface::readDesign(std::map<std::string, std::any>& config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> generation)
 {
   Monitor monitor;
