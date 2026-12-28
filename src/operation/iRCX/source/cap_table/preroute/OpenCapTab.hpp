@@ -136,11 +136,8 @@ class OpenCapTab {
         if (tok == "METAL") {
           MetalLayer ml;
           std::string mw, ms, gb, ga, rs, c1, c2, re;
-          if (!(ss >> ml.name >> mw >> ms >> gb >> ga >> rs >> c1 >> c2)) {
-            throw std::runtime_error("OpenCapTab: malformed METAL row");
-          }
-          if (ss >> re) {
-            ml.r_etch_um = parseStrictFiniteDouble(re, "METAL r_etch");
+          if (!(ss >> ml.name >> mw >> ms >> gb >> ga >> rs >> c1 >> c2 >> re)) {
+            throw std::runtime_error("OpenCapTab: malformed METAL row (expected 9 columns including r_etch)");
           }
           rejectTrailingTokens(ss, "METAL " + ml.name);
           ml.min_w_um = parseStrictFiniteDouble(mw, "METAL min_w");
@@ -150,6 +147,7 @@ class OpenCapTab {
           ml.r_sheet_ohm = parseStrictFiniteDouble(rs, "METAL r_sheet");
           ml.crt1 = parseStrictFiniteDouble(c1, "METAL crt1");
           ml.crt2 = parseStrictFiniteDouble(c2, "METAL crt2");
+          ml.r_etch_um = parseStrictFiniteDouble(re, "METAL r_etch");
           if (ml.min_w_um <= 0.0 || ml.min_s_um <= 0.0 || ml.gap_below_um < 0.0 ||
               (ga != "open" && ml.gap_above_um < 0.0) || ml.r_sheet_ohm < 0.0 ||
               ml.min_w_um - 2.0 * ml.r_etch_um <= 0.0) {

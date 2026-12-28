@@ -52,7 +52,7 @@ PROCESS  SYNTHETIC_NO_GATE_TYP
 TEMP_C   25.0
 
 BEGIN LAYER_RC
-  METAL MET1 0.100 0.100 0.50000 0.10000 0.10000 3.0000e-03 1.0000e-06
+  METAL MET1 0.100 0.100 0.50000 0.10000 0.10000 3.0000e-03 1.0000e-06 0.000
   METAL MET2 0.100 0.100 0.10000    open 0.08000 3.0000e-03 1.0000e-06 0.020
   VIA   VIA1 MET1 MET2 2.50000 0.02000 1.0000e-03 0.0000e+00
 END LAYER_RC
@@ -110,9 +110,9 @@ END PREROUTE_CAP_TABLE
   require(std::abs(comp_m2.c_above) < 1e-12, "c_above must be 0 on top metal");
   require(comp_m2.c_below > 0.0, "c_below must be > 0 on M2");
 
-  // Temperature-adjusted wire resistance and via RC (including backward-compatible 8-col & 9-col r_etch_um)
-  require(std::abs(tab.metal("MET1").r_etch_um) < 1e-12, "8-column METAL must default r_etch_um to 0");
-  require(std::abs(tab.metal("MET2").r_etch_um - 0.020) < 1e-12, "9-column METAL must parse r_etch_um");
+  // Temperature-adjusted wire resistance and via RC (strict 9-column METAL with r_etch_um)
+  require(std::abs(tab.metal("MET1").r_etch_um) < 1e-12, "MET1 r_etch_um must be 0");
+  require(std::abs(tab.metal("MET2").r_etch_um - 0.020) < 1e-12, "MET2 must parse r_etch_um");
   const double r_25 = tab.wire_resistance_per_um("MET1", 0.10, 25.0);
   const double r_125 = tab.wire_resistance_per_um("MET1", 0.10, 125.0);
   require(std::abs(r_25 - 1.0) < 1e-9, "unexpected r_25");
@@ -132,7 +132,7 @@ FORMAT OPEN_CAPTAB 1.0
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
@@ -152,6 +152,22 @@ BEGIN LAYER_RC
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
+    open 0.1 0.1 0.02 0 0 0.05
+    open 0.1 inf 0.04 0 0 0.00
+  END LAYER
+END PREROUTE_CAP_TABLE
+)",
+                    "legacy 8-column METAL missing r_etch");
+
+  requireLoadThrows(R"(
+FORMAT OPEN_CAPTAB 1.0
+PROCESS P
+TEMP_C 25.0
+BEGIN LAYER_RC
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
     open 0.12abc 0.1 0.02 0 0 0.05
     open 0.12abc inf 0.04 0 0 0.00
   END LAYER
@@ -164,7 +180,7 @@ FORMAT OPEN_CAPTAB 1.0
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
   VIA V1 M1 M2 2.0 0.02 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
@@ -181,7 +197,7 @@ FORMAT OPEN_CAPTAB 1.0
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
@@ -201,7 +217,7 @@ FORMAT OPEN_CAPTAB 1.0
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
