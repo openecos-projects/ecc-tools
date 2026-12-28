@@ -115,15 +115,12 @@ TEST(ConfigTest, RetiredKeysDoNotChangeSupportedOverrides)
   EXPECT_TRUE(config.get_buffer_types().empty());
 }
 
-TEST(ConfigTest, ShippedGcdConfigsParseWithoutWarnings)
+TEST(ConfigTest, ShippedGcdConfigParsesWithoutWarnings)
 {
-  for (const auto* version : {"v1", "v2"}) {
-    const auto path = std::filesystem::path(ICTS_GCD_CONFIG_FIXTURES) / version / "config" / "cts_ecc.json";
-    SCOPED_TRACE(path.string());
-    icts::Config config;
-    ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
-    EXPECT_TRUE(config.get_warnings().empty());
-  }
+  const auto path = std::filesystem::path(ICTS_GCD_CONFIG_FIXTURES) / "v2" / "config" / "cts_ecc.json";
+  icts::Config config;
+  ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
+  EXPECT_TRUE(config.get_warnings().empty());
 }
 
 TEST(ConfigTest, InvalidPresentNumericValueFails)

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "GeometryLayerMetadata.h"
@@ -55,6 +56,6 @@ bool write_png(const std::filesystem::path& png_path, uint32_t width, uint32_t h
 }  // namespace thumbnail
 
 bool render_thumbnail_png(const GeometryStore& store, std::span<const GeometryLayerMetadata> layers, const std::filesystem::path& png_path,
-                          uint32_t width, uint32_t height);
+                          uint32_t width, uint32_t height, std::span<const std::string> excluded_power_nets = {});
 
 }  // namespace ecc::geometry

@@ -20,6 +20,7 @@
 #include "RunOutput.hpp"
 #include "SupplyBinding.hpp"
 #include "Technology.hpp"
+#include "utility/ecos_diag/NativeToolError.hpp"
 
 namespace iemir {
 namespace {
@@ -45,11 +46,12 @@ std::filesystem::path normalizeOutputDirectory(const std::filesystem::path& raw)
   return resolved;
 }
 
-void validateInputPathOutsideOutput(const std::filesystem::path& input_path, const std::filesystem::path& output_dir)
+void validateInputPathOutsideOutput(const std::filesystem::path& input_path, const std::filesystem::path& output_dir, const char* label,
+                                    const char* missing_code)
 {
   namespace fs = std::filesystem;
   if (input_path.empty()) {
-    throw std::invalid_argument("empty input path");
+    throw ecos::diag::NativeArgumentError(missing_code, "init_emir", std::string("empty ") + label + " input path");
   }
   const fs::path resolved_target = fs::weakly_canonical(fs::absolute(input_path));
   for (fs::path entry = fs::absolute(input_path); !entry.empty();) {
@@ -65,20 +67,21 @@ void validateInputPathOutsideOutput(const std::filesystem::path& input_path, con
     entry = parent;
   }
   if (!fs::is_regular_file(resolved_target)) {
-    throw std::invalid_argument("cannot read input file: " + input_path.string());
+    throw ecos::diag::NativeArgumentError(missing_code, "init_emir", std::string("cannot read ") + label + " input file: " + input_path.string());
   }
 }
 
 void validateConfig(Config& config)
 {
   if (config.power.empty()) {
-    throw std::invalid_argument("power is required");
+    throw ecos::diag::NativeArgumentError("artifact.missing", "init_emir", "power is required");
   }
   if (config.technology_file.empty()) {
-    throw std::invalid_argument("technology_file_path is required for internal power-grid resistance extraction!");
+    throw ecos::diag::NativeArgumentError("pdk.tech_file_missing", "init_emir",
+                                          "technology_file_path is required for internal power-grid resistance extraction!");
   }
   if (config.ploc_files.empty()) {
-    throw std::invalid_argument("ploc_files is required and must contain at least one supply input file");
+    throw ecos::diag::NativeArgumentError("artifact.missing", "init_emir", "ploc_files is required and must contain at least one supply input file");
   }
   if (!std::isfinite(config.temperature_c)) {
     throw std::invalid_argument("temperature_c must be finite");
@@ -93,13 +96,10 @@ void validateConfig(Config& config)
   validateIRSolverConfig(config.solver);
 
   const auto output_dir = normalizeOutputDirectory(config.output_directory);
-  validateInputPathOutsideOutput(config.power, output_dir);
-  validateInputPathOutsideOutput(config.technology_file, output_dir);
+  validateInputPathOutsideOutput(config.power, output_dir, "power", "artifact.missing");
+  validateInputPathOutsideOutput(config.technology_file, output_dir, "technology", "pdk.tech_file_missing");
   for (const auto& path : config.ploc_files) {
-    if (path.empty()) {
-      throw std::invalid_argument("empty supply input path");
-    }
-    validateInputPathOutsideOutput(path, output_dir);
+    validateInputPathOutsideOutput(path, output_dir, "PLOC", "artifact.missing");
   }
 
   config.output_directory = output_dir;
@@ -107,6 +107,20 @@ void validateConfig(Config& config)
   config.technology_file = std::filesystem::absolute(config.technology_file);
   for (auto& path : config.ploc_files) {
     path = std::filesystem::absolute(path);
+  }
+}
+
+// Only attribute parser failures to an input artifact. Database extraction,
+// solver and output errors have different causes.
+template <typename Read>
+auto readInput(Read read)
+{
+  try {
+    return read();
+  } catch (const ecos::diag::NativeToolError&) {
+    throw;
+  } catch (const std::runtime_error& e) {
+    throw ecos::diag::NativeToolError("artifact.corrupt_or_stale", "init_emir", e.what());
   }
 }
 
@@ -150,11 +164,14 @@ struct Session::Impl
 Session::Session(Config config)
 {
   validateConfig(config);
-  auto windows = InstancePowerReader::readWindowIndex(config.power.string());
+  auto windows = readInput([&] { return InstancePowerReader::readWindowIndex(config.power.string()); });
   Design design = extractDesignFromIdb();
-  Technology technology = Technology::parseFile(config.technology_file);
-  std::vector<PowerSource> sources = readPlocFiles(config.ploc_files, design.micron_dbu);
-  validatePowerSources(sources, design);
+  Technology technology = readInput([&] { return Technology::parseFile(config.technology_file); });
+  auto sources = readInput([&] {
+    auto parsed = readPlocFiles(config.ploc_files, design.micron_dbu);
+    validatePowerSources(parsed, design);
+    return parsed;
+  });
   validateSupplyGroundNetsAgainstDesign(config.supply_ground_nets, buildPGConnectivityIndex(design));
 
   _impl = std::make_unique<Impl>(std::move(config), std::move(windows), std::move(design), std::move(technology),
@@ -185,6 +202,9 @@ void Session::run()
   }
 
   ScopedTimer ir_timer;
+  if (!std::filesystem::is_regular_file(s.config.power)) {
+    throw ecos::diag::NativeToolError("artifact.missing", "run_emir", "cannot read power input file: " + s.config.power.string());
+  }
   auto stream = InstancePowerReader::openStream(s.config.power.string(), s.windows);
   const WindowAnalysisResult ir_result
       = analyzeIRFrames(s.design, *s.grid, s.prepared_ir, s.config.solver, stream, s.config.power,

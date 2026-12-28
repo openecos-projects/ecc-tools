@@ -33,17 +33,17 @@ def _write_feedthrough_design(tmp_path: Path) -> dict[str, Path]:
               CAPACITANCE CPERSQDIST 0.0001 ;
               EDGECAPACITANCE 0.0001 ;
             END METAL2
-            SITE core7
+            SITE SC9T_site
               CLASS CORE ;
-              SIZE 0.2 BY 1.4 ;
+              SIZE 0.2 BY 1.8 ;
               SYMMETRY X Y ;
-            END core7
-            MACRO BUFX1
+            END SC9T_site
+            MACRO BUFX1_9TSVT
               CLASS CORE ;
               ORIGIN 0 0 ;
-              SIZE 1.0 BY 1.4 ;
+              SIZE 0.8 BY 1.8 ;
               SYMMETRY X Y ;
-              SITE core7 ;
+              SITE SC9T_site ;
               PIN A
                 DIRECTION INPUT ;
                 USE SIGNAL ;
@@ -60,13 +60,13 @@ def _write_feedthrough_design(tmp_path: Path) -> dict[str, Path]:
                     RECT 0.7 0.1 0.8 0.2 ;
                 END
               END Y
-            END BUFX1
-            MACRO DFFX1
+            END BUFX1_9TSVT
+            MACRO DFFQX1_9TSVT
               CLASS CORE ;
               ORIGIN 0 0 ;
-              SIZE 2.0 BY 1.4 ;
+              SIZE 4.0 BY 1.8 ;
               SYMMETRY X Y ;
-              SITE core7 ;
+              SITE SC9T_site ;
               PIN CK
                 DIRECTION INPUT ;
                 USE CLOCK ;
@@ -91,7 +91,7 @@ def _write_feedthrough_design(tmp_path: Path) -> dict[str, Path]:
                     RECT 1.6 0.1 1.7 0.2 ;
                 END
               END Q
-            END DFFX1
+            END DFFQX1_9TSVT
             END LIBRARY
             """
         ),
@@ -116,8 +116,8 @@ def _write_feedthrough_design(tmp_path: Path) -> dict[str, Path]:
               output_threshold_pct_rise : 50.0;
               input_threshold_pct_fall : 50.0;
               output_threshold_pct_fall : 50.0;
-              cell (BUFX1) {
-                area : 1.0;
+              cell (BUFX1_9TSVT) {
+                area : 1.44;
                 pin (A) {
                   direction : input;
                   capacitance : 0.01;
@@ -135,8 +135,8 @@ def _write_feedthrough_design(tmp_path: Path) -> dict[str, Path]:
                   }
                 }
               }
-              cell (DFFX1) {
-                area : 2.0;
+              cell (DFFQX1_9TSVT) {
+                area : 7.2;
                 ff (IQ, IQN) {
                   clocked_on : "CK";
                   next_state : "D";
@@ -189,12 +189,12 @@ def _write_feedthrough_design(tmp_path: Path) -> dict[str, Path]:
             VERSION 5.8 ;
             DESIGN feedthrough_top ;
             UNITS DISTANCE MICRONS 1000 ;
-            DIEAREA ( 0 0 ) ( 10000 2800 ) ;
-            ROW R0 core7 0 0 N DO 50 BY 1 STEP 200 0 ;
-            ROW R1 core7 0 1400 FS DO 50 BY 1 STEP 200 0 ;
+            DIEAREA ( 0 0 ) ( 10000 3600 ) ;
+            ROW R0 SC9T_site 0 0 N DO 50 BY 1 STEP 200 0 ;
+            ROW R1 SC9T_site 0 1800 FS DO 50 BY 1 STEP 200 0 ;
             COMPONENTS 2 ;
-            - u_buf BUFX1 + PLACED ( 2000 0 ) N ;
-            - u_ff DFFX1 + PLACED ( 4000 0 ) N ;
+            - u_buf BUFX1_9TSVT + PLACED ( 2000 0 ) N ;
+            - u_ff DFFQX1_9TSVT + PLACED ( 4000 0 ) N ;
             END COMPONENTS
             PINS 6 ;
             - clk + NET clk + DIRECTION INPUT + USE SIGNAL + PLACED ( 0 400 ) N + LAYER METAL1 ( -50 -50 ) ( 50 50 ) ;
@@ -231,8 +231,8 @@ def _write_feedthrough_design(tmp_path: Path) -> dict[str, Path]:
               output dangling_o
             );
               wire n_buf;
-              BUFX1 u_buf (.A(in_a), .Y(n_buf));
-              DFFX1 u_ff (.CK(clk), .D(n_buf), .Q(out_a));
+              BUFX1_9TSVT u_buf (.A(in_a), .Y(n_buf));
+              DFFQX1_9TSVT u_ff (.CK(clk), .D(n_buf), .Q(out_a));
               assign aux_o = aux_i;
             endmodule
             """
