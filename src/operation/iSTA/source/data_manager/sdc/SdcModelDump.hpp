@@ -154,6 +154,47 @@ inline nlohmann::json exceptionObjects(const ExceptionObjects& objects)
   return result;
 }
 
+inline const char* variationName(ClockVariation variation)
+{
+  return variation == ClockVariation::kEarly ? "early" : "late";
+}
+
+// Latencies are stored as nested maps keyed by analysis/variation/transition.
+// Flattening them by their own keys keeps the projection faithful: an unset cell
+// simply is not present, and nothing is filled in with a default.
+inline nlohmann::json sourceLatency(const ClockSourceLatency& latency)
+{
+  nlohmann::json result = nlohmann::json::object();
+  for (const auto& [analysis, variations] : latency) {
+    nlohmann::json by_variation = nlohmann::json::object();
+    for (const auto& [variation, transitions] : variations) {
+      nlohmann::json by_transition = nlohmann::json::object();
+      for (const auto& [transition, value] : transitions)
+        by_transition[GetTransTypeName{}(transition)] = value;
+      by_variation[variationName(variation)] = std::move(by_transition);
+    }
+    result[GetAnalysisTypeName{}(analysis)] = std::move(by_variation);
+  }
+  return result;
+}
+
+inline nlohmann::json networkLatency(const std::map<AnalysisType, std::map<TransType, double>>& latency)
+{
+  nlohmann::json result = nlohmann::json::object();
+  for (const auto& [analysis, transitions] : latency) {
+    nlohmann::json by_transition = nlohmann::json::object();
+    for (const auto& [transition, value] : transitions)
+      by_transition[GetTransTypeName{}(transition)] = value;
+    result[GetAnalysisTypeName{}(analysis)] = std::move(by_transition);
+  }
+  return result;
+}
+
+inline nlohmann::json optionalValue(const std::optional<double>& value)
+{
+  return value.has_value() ? nlohmann::json(*value) : nlohmann::json(nullptr);
+}
+
 inline nlohmann::json ioDelays(const std::vector<TimingIoDelay>& delays)
 {
   nlohmann::json result = nlohmann::json::array();
@@ -189,6 +230,11 @@ inline nlohmann::json dumpSdcModel(const Database& database)
     entry["is_generated"] = clock.get_is_generated();
     entry["master_clock"] = clock.get_master_clock_name();
     entry["comment"] = clock.get_comment();
+    // set_clock_uncertainty in its single-clock form stores on the clock itself
+    // (ClockUncertainty.cpp:158-163), not in the inter-clock list, so both forms
+    // must be projected for the model to show a clock's uncertainty at all.
+    entry["setup_uncertainty"] = clock.get_setup_uncertainty();
+    entry["hold_uncertainty"] = clock.get_hold_uncertainty();
     if (clock.get_is_generated()) {
       nlohmann::json generated;
       const auto& definition = clock.get_generated_clock_definition();
@@ -202,6 +248,25 @@ inline nlohmann::json dumpSdcModel(const Database& database)
     clocks[name] = std::move(entry);
   }
   root["clocks"] = std::move(clocks);
+
+  // Per-object clock annotations (propagated, latencies, uncertainty). These are
+  // stored per pin/clock rather than in a list, so a dump that only walks lists
+  // would report them as lost.
+  nlohmann::json pin_constraints = nlohmann::json::object();
+  for (const auto& [object, by_clock] : sdc.clockPinConstraints()) {
+    nlohmann::json entry = nlohmann::json::object();
+    for (const auto& [clock, constraint] : by_clock) {
+      nlohmann::json item;
+      item["propagated"] = constraint.propagated.has_value() ? nlohmann::json(*constraint.propagated) : nlohmann::json(nullptr);
+      item["setup_uncertainty"] = sdc_dump::optionalValue(constraint.setup_uncertainty);
+      item["hold_uncertainty"] = sdc_dump::optionalValue(constraint.hold_uncertainty);
+      item["source_latency"] = sdc_dump::sourceLatency(constraint.source_latency);
+      item["network_latency"] = sdc_dump::networkLatency(constraint.network_latency);
+      entry[clock] = std::move(item);
+    }
+    pin_constraints[object] = std::move(entry);
+  }
+  root["clock_pin_constraints"] = std::move(pin_constraints);
 
   // Clock groups.
   nlohmann::json groups = nlohmann::json::array();
