@@ -6,6 +6,7 @@ set(PY_IMP_SRC
     idb_to_imp_db/PyPlaceDBSparseTiming.cpp
     idb_to_imp_db/PyPlaceDBRoutbility.cpp
     idb_to_imp_db/BufferMaster.cpp
+    idb_to_imp_db/BufferInsertPlan.cpp
     idb_to_imp_db/MutationBridge.cpp
 )
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
+from data.buffer_preflight import assert_buffer_preflight
 from data.placement_writeback import write_placements
 from data.timing_defaults import assert_placement_timing_defaults
 from data.timing_qualification import assert_endpoint_qualification
@@ -657,6 +658,7 @@ def buffer_mutation(manifest: dict[str, Any], *, verify_timing: bool = True) -> 
         )
 
     baseline_snapshot = snapshot_db()
+    assert_buffer_preflight(action, str(place_db.node_names[0]), snapshot_db)
     inverter_master = next(
         str(master)
         for master in place_db.node_master_names
