@@ -586,7 +586,7 @@ std::vector<std::pair<int32_t, int32_t>> PDNGenerator::getMacroBlockageIntervalL
     if (routing_layer != nullptr && routing_layer->get_order() > getMacroTopLayerOrder(instance)) {
       continue;
     }
-    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, layer_spacing, allow_perimeter_channel);
+    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, layer_spacing, allow_perimeter_channel, layer_name);
     if (horizontal) {
       if (line_coord + half_width <= pg_blockage_rect.get_ll_y() || pg_blockage_rect.get_ur_y() <= line_coord - half_width) {
         continue;
@@ -612,17 +612,57 @@ std::vector<std::pair<int32_t, int32_t>> PDNGenerator::getMacroBlockageIntervalL
   return blockage_interval_list;
 }
 
-PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing, bool allow_perimeter_channel)
+PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing, bool allow_perimeter_channel, const std::string& layer_name)
 {
+  Database& database = FPDM.getDatabase();
+  const PlanarRect& body = instance.get_bounding_rect();
+  PlanarRect obs_bounds = body;
+  int32_t macro_obs_spacing = 0;
+  if (!layer_name.empty()) {
+    const auto master_it = database.get_cell_master_map().find(instance.get_master_name());
+    if (master_it != database.get_cell_master_map().end()) {
+      const CellMaster& master = master_it->second;
+      bool protrudes = false;
+      for (const auto& shape : master.get_obstruction_shapes()) {
+        if (shape.get_layer_name() != layer_name) {
+          continue;
+        }
+        macro_obs_spacing = std::max(macro_obs_spacing, shape.get_obs_spacing());
+        if (shape.get_ll_x() < 0 || shape.get_ll_y() < 0 || shape.get_ur_x() > master.get_width() || shape.get_ur_y() > master.get_height()) {
+          protrudes = true;
+        }
+      }
+      if (protrudes) {
+        for (const auto& placed : FPI.getPlacedShapes(instance, master.get_obstruction_shapes())) {
+          if (placed.get_layer_name() != layer_name) {
+            continue;
+          }
+          obs_bounds.set_rect(std::min(obs_bounds.get_ll_x(), placed.get_ll_x()), std::min(obs_bounds.get_ll_y(), placed.get_ll_y()),
+                              std::max(obs_bounds.get_ur_x(), placed.get_ur_x()), std::max(obs_bounds.get_ur_y(), placed.get_ur_y()));
+        }
+      }
+    } else {
+      for (const auto& shape : instance.get_pin_shape_list()) {
+        if (shape.get_layer_name() == layer_name) {
+          macro_obs_spacing = std::max(macro_obs_spacing, shape.get_obs_spacing());
+        }
+      }
+    }
+  }
+
   PlanarRect rect = instance.get_placement_halo_rect();
+  if (macro_obs_spacing > 0) {
+    rect.set_rect(std::min(rect.get_ll_x(), obs_bounds.get_ll_x() - macro_obs_spacing),
+                  std::min(rect.get_ll_y(), obs_bounds.get_ll_y() - macro_obs_spacing),
+                  std::max(rect.get_ur_x(), obs_bounds.get_ur_x() + macro_obs_spacing),
+                  std::max(rect.get_ur_y(), obs_bounds.get_ur_y() + macro_obs_spacing));
+  }
   const Config& config = FPDM.getConfig();
   if (!allow_perimeter_channel || !config.pg_io_core_connect.enabled) {
     return rect;
   }
 
-  Database& database = FPDM.getDatabase();
   const Core& core = database.get_core();
-  const PlanarRect& body = instance.get_bounding_rect();
   auto valid_routing_halo = [](const Instance& inst) {
     const PlanarRect& b = inst.get_bounding_rect();
     const PlanarRect& r = inst.get_routing_halo_rect();
@@ -633,11 +673,11 @@ PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t laye
     return r;
   };
   PlanarRect routing_rect = valid_routing_halo(instance);
-  const int32_t spacing = std::max(0, layer_spacing);
-  routing_rect.set_rect(std::clamp(std::min(routing_rect.get_ll_x(), body.get_ll_x() - spacing), rect.get_ll_x(), rect.get_ur_x()),
-                        std::clamp(std::min(routing_rect.get_ll_y(), body.get_ll_y() - spacing), rect.get_ll_y(), rect.get_ur_y()),
-                        std::clamp(std::max(routing_rect.get_ur_x(), body.get_ur_x() + spacing), rect.get_ll_x(), rect.get_ur_x()),
-                        std::clamp(std::max(routing_rect.get_ur_y(), body.get_ur_y() + spacing), rect.get_ll_y(), rect.get_ur_y()));
+  const int32_t spacing = std::max({0, layer_spacing, macro_obs_spacing});
+  routing_rect.set_rect(std::clamp(std::min(routing_rect.get_ll_x(), obs_bounds.get_ll_x() - spacing), rect.get_ll_x(), rect.get_ur_x()),
+                        std::clamp(std::min(routing_rect.get_ll_y(), obs_bounds.get_ll_y() - spacing), rect.get_ll_y(), rect.get_ur_y()),
+                        std::clamp(std::max(routing_rect.get_ur_x(), obs_bounds.get_ur_x() + spacing), rect.get_ll_x(), rect.get_ur_x()),
+                        std::clamp(std::max(routing_rect.get_ur_y(), obs_bounds.get_ur_y() + spacing), rect.get_ll_y(), rect.get_ur_y()));
 
   const int32_t dbu = std::max(1, database.get_micron_dbu());
   const int32_t top_macro_order = getMacroTopLayerOrder(instance);
@@ -818,7 +858,7 @@ void PDNGenerator::alignStripeSegment(PGSegment& stripe_segment, const PGAlignme
       continue;
     }
 
-    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, stripe_spacing);
+    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, stripe_spacing, true, stripe_segment.get_layer_name());
     if (vertical) {
       if (stripe_segment.get_ur_x() <= pg_blockage_rect.get_ll_x() || pg_blockage_rect.get_ur_x() <= stripe_segment.get_ll_x()) {
         continue;

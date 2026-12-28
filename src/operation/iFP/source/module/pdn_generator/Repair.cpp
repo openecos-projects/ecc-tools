@@ -1118,7 +1118,8 @@ void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::str
   for (auto* macro : _placed_macro_list) {
     if (getMacroTopLayerOrder(*macro) >= layer.get_order()) {
       const PlanarRect rect
-          = getMacroPGBlockageRect(*macro, FPI.getRoutingLayerSpacing(layer.get_name(), repair_width, FPDM.getDatabase().get_core().get_height()));
+          = getMacroPGBlockageRect(*macro, FPI.getRoutingLayerSpacing(layer.get_name(), repair_width, FPDM.getDatabase().get_core().get_height()), true,
+                                   layer.get_name());
       add_x(FPUTIL.alignDown(rect.get_ll_x() - repair_width / 2, grid));
       add_x(FPUTIL.alignUp(rect.get_ur_x() + repair_width / 2, grid));
     }

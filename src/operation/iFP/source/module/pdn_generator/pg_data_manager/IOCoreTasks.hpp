@@ -118,31 +118,6 @@ inline int32_t coreFacingCoordinate(const InstancePinShape& shape, DieSide side)
   return 0;
 }
 
-inline std::vector<PlanarRect> subtractRectFromList(const std::vector<PlanarRect>& pieces, const PlanarRect& cutout)
-{
-  std::vector<PlanarRect> result;
-  result.reserve(pieces.size());
-  for (const PlanarRect& r : pieces) {
-    const int32_t lx = std::max(r.get_ll_x(), cutout.get_ll_x());
-    const int32_t ly = std::max(r.get_ll_y(), cutout.get_ll_y());
-    const int32_t ux = std::min(r.get_ur_x(), cutout.get_ur_x());
-    const int32_t uy = std::min(r.get_ur_y(), cutout.get_ur_y());
-    if (lx >= ux || ly >= uy) {
-      result.push_back(r);
-      continue;
-    }
-    if (r.get_ll_x() < lx)
-      result.emplace_back(r.get_ll_x(), r.get_ll_y(), lx, r.get_ur_y());
-    if (ux < r.get_ur_x())
-      result.emplace_back(ux, r.get_ll_y(), r.get_ur_x(), r.get_ur_y());
-    if (r.get_ll_y() < ly)
-      result.emplace_back(lx, r.get_ll_y(), ux, ly);
-    if (uy < r.get_ur_y())
-      result.emplace_back(lx, uy, ux, r.get_ur_y());
-  }
-  return result;
-}
-
 inline std::map<std::string, std::vector<InstancePinShape>> selectCoreFacingPadShapes(const std::vector<InstancePinShape>& shapes, DieSide side)
 {
   const bool normal_x = side == DieSide::kLeft || side == DieSide::kRight;
@@ -181,18 +156,6 @@ inline std::map<std::string, std::vector<InstancePinShape>> selectCoreFacingPadS
     }
   }
   return result;
-}
-
-inline std::vector<PlanarRect> subtractPinsFromObstruction(const PlanarRect& obs, const std::vector<PlanarRect>& pins)
-{
-  std::vector<PlanarRect> pieces{obs};
-  for (const auto& pin : pins) {
-    pieces = subtractRectFromList(pieces, pin);
-    if (pieces.empty()) {
-      break;
-    }
-  }
-  return pieces;
 }
 
 inline void collectIOCorePortTasks(Database& database, const Config& config, const PGPinBindings& bindings, std::map<int32_t, IOStripeMap>& stripe_targets,

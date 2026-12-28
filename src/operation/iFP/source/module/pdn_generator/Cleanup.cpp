@@ -159,7 +159,7 @@ void PDNGenerator::trimStripeEnds(bool preserve_io_core_ends, const std::string&
       if (stripe_layer != nullptr && stripe_layer->get_order() > getMacroTopLayerOrder(*instance)) {
         continue;
       }
-      const PlanarRect halo = getMacroPGBlockageRect(*instance, stripe_spacing);
+      const PlanarRect halo = getMacroPGBlockageRect(*instance, stripe_spacing, true, stripe.get_layer_name());
       if (horizontal ? (stripe.get_ur_y() <= halo.get_ll_y() || halo.get_ur_y() <= stripe.get_ll_y())
                      : (stripe.get_ur_x() <= halo.get_ll_x() || halo.get_ur_x() <= stripe.get_ll_x())) {
         continue;

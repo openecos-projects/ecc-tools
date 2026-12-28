@@ -1023,6 +1023,22 @@ MACRO SPACED_BLOCKER
   CLASS BLOCK ; SIZE 2.0 BY 4.0 ;
   OBS LAYER M3 SPACING 2.0 ; RECT 0.0 0.0 2.0 4.0 ; END
 END SPACED_BLOCKER
+
+MACRO PERIM_MEM_BLOCK
+  CLASS BLOCK ; SIZE 80.0 BY 30.145 ;
+  PIN VDD
+    DIRECTION INOUT ; USE POWER ;
+    PORT LAYER M4 ; RECT 10.0 2.0 12.0 29.5 ; END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ; USE GROUND ;
+    PORT LAYER M4 ; RECT 26.0 2.0 28.0 29.5 ; END
+  END VSS
+  OBS
+    LAYER M4 SPACING 0.150 ;
+      POLYGON 0.0 0.0 80.0 0.0 80.0 30.145 0.0 30.145 ;
+  END
+END PERIM_MEM_BLOCK
 )";
   }
   lef << "END LIBRARY\n";
@@ -1505,6 +1521,66 @@ bool testAllowBridgeFalseAndExplicitObsSpacing(const std::string& directory)
         passed = check(!rectsConflictWithSpacing(wireRect(seg), obs_rect, 2000), "M3 IO-to-ring wire must honor explicit 2.0um OBS SPACING") && passed;
       }
     }
+    cleanupIDBFixture();
+  }
+
+  // 3. Top-perimeter macro with POLYGON M4 OBS SPACING 0.150 (> tech 0.100) and an M5 horizontal stripe
+  //    45 DBU above the macro top edge: perimeter-channel M4 stripes, M4/M5 crossing vias, and trimmed
+  //    stripe ends must all maintain >= 150 DBU clearance from the macro's M4 OBS.
+  {
+    TechStackSpec tech;
+    tech.add_spaced_obs_blocker = true;
+    const PlanarRect macro_body(80000, 150000, 160000, 180145);
+    const std::vector<PlanarRect> own_m4_pins = {PlanarRect(90000, 152000, 92000, 179500), PlanarRect(106000, 152000, 108000, 179500)};
+    const std::string perim_stripes = R"([
+      {"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 0.5, "extend_to_ring": true},
+      {"routing_layer_name": "M5", "width_micron": 1.6, "pitch_micron": 12.0, "offset_micron": 3.19, "extend_to_ring": true}
+    ])";
+    const auto set_perim_halo = [&](PGIOCoreConnectConfig&) {
+      for (auto& inst : FPDM.getDatabase().get_instance_list()) {
+        if (inst.get_name() == "top_mem") {
+          inst.set_macro(true);
+          inst.get_placement_halo_rect().set_rect(65600, 135600, 174400, 194545);
+          inst.get_routing_halo_rect().set_rect(80000, 150000, 160000, 180145);
+        }
+      }
+    };
+    passed = check(runCase(directory + "/perim_macro_m4_obs_spacing", tech, defaultEightPads(), kStdRing4um, perim_stripes, kStdConnect, "",
+                           {{"top_mem", "PERIM_MEM_BLOCK", 80000, 150000, "N"}}, set_perim_halo),
+                   "Run top-perimeter macro M4 POLYGON OBS SPACING 0.150 crossing case")
+             && passed;
+    const auto obs_pieces = subtractPinsFromObstruction(macro_body, own_m4_pins);
+    int32_t top_channel_m4_stripes = 0;
+    int32_t top_channel_v45_vias = 0;
+    for (auto seg : FPDM.getDatabase().get_pg_segment_list()) {
+      if (seg.is_line() && seg.get_layer_name() == "M4") {
+        const PlanarRect r = wireRect(seg);
+        if (r.get_ur_x() > macro_body.get_ll_x() && r.get_ll_x() < macro_body.get_ur_x() && r.get_ll_y() >= macro_body.get_ur_y()) {
+          ++top_channel_m4_stripes;
+          passed = check(r.get_ll_y() >= macro_body.get_ur_y() + 150,
+                         "Top-perimeter M4 stripe must start/trim at least 150 DBU above macro M4 OBS")
+                   && passed;
+        }
+      } else if (seg.get_type() == PGSegmentType::kVia && !seg.is_macro_pin_via()) {
+        for (const auto& vs : viaLayerShapes(seg, true)) {
+          if (vs.get_layer_name() != "M4") {
+            continue;
+          }
+          if (vs.get_ur_x() > macro_body.get_ll_x() && vs.get_ll_x() < macro_body.get_ur_x() && vs.get_ll_y() >= macro_body.get_ur_y()
+              && vs.get_ur_y() <= 195000) {
+            ++top_channel_v45_vias;
+          }
+          for (const auto& piece : obs_pieces) {
+            passed = check(!rectsConflictWithSpacing(vs, piece, 150),
+                           "Non-pin M4 via enclosure must honor macro M4 POLYGON OBS SPACING 0.150")
+                     && passed;
+          }
+        }
+      }
+    }
+    passed = check(top_channel_m4_stripes >= 4 && top_channel_v45_vias >= 4,
+                   "Top-perimeter channel above macro must retain M4 stripes and M4/M5 crossing vias")
+             && passed;
     cleanupIDBFixture();
   }
   return passed;

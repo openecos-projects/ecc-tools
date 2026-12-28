@@ -478,7 +478,8 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
     if (master != nullptr) {
       for (const auto& shape : FPI.getPlacedShapes(instance, master->get_obstruction_shapes())) {
         const int32_t obs_owner = shape.get_pin_name().empty() ? owner : -1;
-        geometry.add(shape.get_layer_name(), shape, pinNet(bindings, instance, shape), obs_owner);
+        const int32_t obs_sp = shape.get_pin_name().empty() ? std::max(0, shape.get_obs_spacing()) : 0;
+        geometry.addSpaced(shape.get_layer_name(), shape, pinNet(bindings, instance, shape), obs_owner, obs_sp);
       }
     }
   }

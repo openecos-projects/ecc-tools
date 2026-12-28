@@ -582,6 +582,43 @@ inline void indexPlacedInstanceCutGeometry(PGCutGeometryIndex& cut_geometry, con
   }
 }
 
+inline std::vector<PlanarRect> subtractRectFromList(const std::vector<PlanarRect>& pieces, const PlanarRect& cutout)
+{
+  std::vector<PlanarRect> result;
+  result.reserve(pieces.size());
+  for (const PlanarRect& r : pieces) {
+    const int32_t lx = std::max(r.get_ll_x(), cutout.get_ll_x());
+    const int32_t ly = std::max(r.get_ll_y(), cutout.get_ll_y());
+    const int32_t ux = std::min(r.get_ur_x(), cutout.get_ur_x());
+    const int32_t uy = std::min(r.get_ur_y(), cutout.get_ur_y());
+    if (lx >= ux || ly >= uy) {
+      result.push_back(r);
+      continue;
+    }
+    if (r.get_ll_x() < lx)
+      result.emplace_back(r.get_ll_x(), r.get_ll_y(), lx, r.get_ur_y());
+    if (ux < r.get_ur_x())
+      result.emplace_back(ux, r.get_ll_y(), r.get_ur_x(), r.get_ur_y());
+    if (r.get_ll_y() < ly)
+      result.emplace_back(lx, r.get_ll_y(), ux, ly);
+    if (uy < r.get_ur_y())
+      result.emplace_back(lx, uy, ux, r.get_ur_y());
+  }
+  return result;
+}
+
+inline std::vector<PlanarRect> subtractPinsFromObstruction(const PlanarRect& obs, const std::vector<PlanarRect>& pins)
+{
+  std::vector<PlanarRect> pieces{obs};
+  for (const auto& pin : pins) {
+    pieces = subtractRectFromList(pieces, pin);
+    if (pieces.empty()) {
+      break;
+    }
+  }
+  return pieces;
+}
+
 inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Database& database)
 {
   const auto bindings = pgPinBindings(database);
@@ -589,26 +626,42 @@ inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Databas
     if (!instance.get_placed() || instance.is_delete_instance()) {
       continue;
     }
-    auto add_shape = [&](const InstancePinShape& shape) {
+    std::map<std::string, std::vector<PlanarRect>> own_pg_pins_by_layer;
+    auto add_pin_shape = [&](const InstancePinShape& shape) {
       const int32_t net = pinNet(bindings, instance, shape);
       if (shape.get_obs_spacing() > 0) {
         geometry.addSpaced(shape.get_layer_name(), shape, net, -1, shape.get_obs_spacing());
       } else {
         geometry.add(shape.get_layer_name(), shape, net);
       }
+      if (net >= 0) {
+        own_pg_pins_by_layer[shape.get_layer_name()].push_back(shape);
+      }
     };
     const auto master = database.get_cell_master_map().find(instance.get_master_name());
     if (master == database.get_cell_master_map().end() || instance.get_macro()) {
       for (const auto& shape : instance.get_pin_shape_list()) {
-        add_shape(shape);
+        add_pin_shape(shape);
       }
     }
     if (master != database.get_cell_master_map().end()) {
-      for (const auto& shape : FPI.getPlacedShapes(instance, master->second.get_obstruction_shapes())) {
-        add_shape(shape);
-      }
       for (const auto& shape : FPI.getPlacedShapes(instance, master->second.get_pg_pin_shapes())) {
-        add_shape(shape);
+        add_pin_shape(shape);
+      }
+      for (const auto& shape : FPI.getPlacedShapes(instance, master->second.get_obstruction_shapes())) {
+        if (!shape.get_pin_name().empty()) {
+          add_pin_shape(shape);
+          continue;
+        }
+        const int32_t obs_sp = std::max(0, shape.get_obs_spacing());
+        const auto pin_it = own_pg_pins_by_layer.find(shape.get_layer_name());
+        if (pin_it == own_pg_pins_by_layer.end()) {
+          geometry.addSpaced(shape.get_layer_name(), shape, -1, -1, obs_sp);
+        } else {
+          for (const auto& piece : subtractPinsFromObstruction(shape, pin_it->second)) {
+            geometry.addSpaced(shape.get_layer_name(), piece, -1, -1, obs_sp);
+          }
+        }
       }
     }
   }
