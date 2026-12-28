@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "SdcTrace.hpp"
+
 #if __has_include(<tcl8.6/tcl.h>)
 #include <tcl8.6/tcl.h>
 #else
@@ -69,6 +71,11 @@ class SdcCommand
   const std::vector<SdcError>& getErrors() const { return _errors; }
   void clearErrors() { _errors.clear(); }
 
+  // Structured execution trace for the fidelity harness (plan P1). Rebuilt on
+  // every eval* call; empty until an eval* has run. Captured in normal mode.
+  const SdcTrace& getTrace() const { return _trace; }
+  void clearTrace() { _trace = SdcTrace{}; }
+
  private:
   SdcCommand(const SdcCommand&) = delete;
   SdcCommand& operator=(const SdcCommand&) = delete;
@@ -76,10 +83,15 @@ class SdcCommand
   int evalScript(const std::string& script);
   void addError(unsigned line_number, std::string message);
 
+  // Reconstruct the per-command trace after evaluation from a read-only
+  // enumeration of the script plus the single failing line (plan §4.1).
+  void buildTrace(const std::string& script, bool success, int error_line, const std::string& error_msg);
+
   Tcl_Interp* _interp = nullptr;
   std::vector<SdcError> _errors;
   bool _ignore_unknown_commands = false;
   std::vector<std::string> _ignored_commands;
+  SdcTrace _trace;
 };
 
 namespace sdc {
