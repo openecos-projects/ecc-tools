@@ -1370,7 +1370,7 @@ bool testStepUpOnPinPartialObsAndMarginFallback(const std::string& directory)
       {"pad_r_vss", "PAD_M4_ONLY_GND", 220000, 120000, "W"}, {"pad_b_vdd", "PAD_M4_ONLY_PWR", 70000, 0, "N"},
       {"pad_b_vss", "PAD_M4_ONLY_GND", 120000, 0, "N"},      {"pad_t_vss", "PAD_M4_ONLY_GND", 120000, 220000, "S"},
   };
-  // 1. Standard 4.0 um pad_offset prioritizes commercial sroute-style step_up_margin (exiting on M4 + short M5 jumper),
+  // 1. Standard 4.0 um pad_offset prioritizes margin step-up (step_up_margin: exiting on M4 + short M5 jumper),
   //    even when M5 OBS covers the entire pad pin.
   for (auto mode : {M5ObsMode::kNone, M5ObsMode::kFullPin}) {
     TechStackSpec tech;

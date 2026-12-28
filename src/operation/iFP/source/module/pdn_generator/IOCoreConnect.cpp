@@ -1316,7 +1316,7 @@ class IORingPlanner
           const bool same_upper_target = upper_layer.get_name() == target_layer->get_name();
           if (!pref && !same_upper_target)
             continue;
-          // Prefer commercial sroute-style margin step-up (exiting IO pad on pin_layer across the channel,
+          // Prefer margin step-up (exiting IO pad on pin_layer across the channel,
           // with a short upper-layer jumper strictly over the foreign ring bar), falling back to on-pin step-up.
           choices.push_back({tier + 3, rt.normal_gap, up_jump + land_jump, pref ? 0 : 1, -pin_layer->get_order(), -upper_layer.get_order(),
                              rt.group->group_idx, rt.bar->ring_idx, rt.target.database_index, RingStepMode::kMargin, &rt, pin_layer, &upper_layer,

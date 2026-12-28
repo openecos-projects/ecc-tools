@@ -1622,7 +1622,7 @@ std::array<std::vector<IOCellPlacer::SideBlock>, 4> IOCellPlacer::buildSideBlock
     free[i] = side_line_len[i] - (target_groups[i] * single_pkg_span + side_sig_width[i]);
   }
 
-  // Distribute ring cells (e.g. PVDDPOC) as individual count=1 runs to the freest sides.
+  // Distribute ring/POC cells as individual count=1 runs to the freest sides.
   std::array<std::vector<CellRun>, 4> side_ring_cells;
   for (const auto& ring : _definition.ring_members) {
     const int64_t width = masters.at(ring.master_name).get_width();
@@ -1645,7 +1645,7 @@ std::array<std::vector<IOCellPlacer::SideBlock>, 4> IOCellPlacer::buildSideBlock
     const int64_t n_groups = target_groups[s];
     auto& blocks = side_blocks[s];
     int64_t emitted_pkgs = 0;
-    // Attach ring_cells directly onto the PVDD2/VDDIO end of the outer power package so local +X adjacency
+    // Attach ring_cells directly onto the IO-supply end of the outer power package so local +X adjacency
     // matches across all 4 edges (leading start of pkg 0 on reverse_package Right/Top; trailing end of pkg N-1 on Bottom/Left).
     const int64_t ring_target_pkg = edge.reverse_package ? 0 : (n_groups - 1);
 
@@ -1965,7 +1965,7 @@ IOCellPlacer::SideLayoutResult IOCellPlacer::solveSideLayout(size_t side_idx, co
             right_std = total_std - *snapped_L;
           }
         } else if (filler_solver.isExact(total_std)) {
-          // Keep IO_FILL_VSS_* directly abutting legal active IO neighbors (0 PFILL*),
+          // Keep IO_FILL_VSS_* directly abutting legal active IO neighbors (no standard fillers between),
           // pushing sub-pitch remainder fillers toward forbidden-isolation or corner ends.
           const bool push_left = (req_L > 0) || (req_R == 0 && at_start_corner && !at_end_corner);
           left_std = push_left ? total_std : 0;
