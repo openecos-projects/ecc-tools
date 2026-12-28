@@ -666,9 +666,9 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     for (const nlohmann::json& pg_connect_json : optionalArray(pdn_generator_json, "global_connect", "pdn_generator")) {
       checkKeys(pg_connect_json, {"net_name", "instance_pin_name", "is_power", "instance_pattern", "master_pattern"}, "pdn_generator.global_connect[]");
       PGGlobalConnect pg_connect;
-      pg_connect.set_net_name(pg_connect_json["net_name"].get<std::string>());
-      pg_connect.set_pin_name(pg_connect_json["instance_pin_name"].get<std::string>());
-      pg_connect.set_net_type(pg_connect_json["is_power"].get<bool>() ? PGNetType::kPower : PGNetType::kGround);
+      pg_connect.set_net_name(pg_connect_json.at("net_name").get<std::string>());
+      pg_connect.set_pin_name(pg_connect_json.at("instance_pin_name").get<std::string>());
+      pg_connect.set_net_type(pg_connect_json.at("is_power").get<bool>() ? PGNetType::kPower : PGNetType::kGround);
       pg_connect.set_instance_pattern(pg_connect_json.value("instance_pattern", "*"));
       pg_connect.set_master_pattern(pg_connect_json.value("master_pattern", "*"));
       config.pg_connect_list.push_back(pg_connect);
@@ -705,7 +705,7 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     for (const nlohmann::json& pg_rail_json : optionalArray(pdn_generator_json, "rail", "pdn_generator")) {
       checkKeys(pg_rail_json, {"routing_layer_name", "width_micron", "extend_to_ring"}, "pdn_generator.rail[]");
       PGRail pg_rail;
-      pg_rail.set_layer_name(pg_rail_json["routing_layer_name"].get<std::string>());
+      pg_rail.set_layer_name(pg_rail_json.at("routing_layer_name").get<std::string>());
       pg_rail.set_width_micron(number(pg_rail_json.at("width_micron"), "pdn_generator.rail[].width_micron", 0.0, false));
       bool extend = false;
       std::string extend_target;
@@ -722,7 +722,7 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     for (const nlohmann::json& pg_stripe_json : optionalArray(pdn_generator_json, "stripe", "pdn_generator")) {
       checkKeys(pg_stripe_json, {"routing_layer_name", "width_micron", "pitch_micron", "offset_micron", "extend_to_ring"}, "pdn_generator.stripe[]");
       PGStripe pg_stripe;
-      pg_stripe.set_layer_name(pg_stripe_json["routing_layer_name"].get<std::string>());
+      pg_stripe.set_layer_name(pg_stripe_json.at("routing_layer_name").get<std::string>());
       pg_stripe.set_width_micron(number(pg_stripe_json.at("width_micron"), "pdn_generator.stripe[].width_micron", 0.0, false));
       pg_stripe.set_pitch_micron(number(pg_stripe_json.at("pitch_micron"), "pdn_generator.stripe[].pitch_micron", 0.0, false));
       pg_stripe.set_offset_micron(number(pg_stripe_json.at("offset_micron"), "pdn_generator.stripe[].offset_micron", 0.0));
@@ -870,8 +870,8 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     for (const nlohmann::json& layer_connect_json : optionalArray(pdn_generator_json, "connect_layers", "pdn_generator")) {
       checkKeys(layer_connect_json, {"bottom_routing_layer_name", "top_routing_layer_name"}, "pdn_generator.connect_layers[]");
       PGLayerPair pg_layer_pair;
-      pg_layer_pair.set_first_layer_name(layer_connect_json["bottom_routing_layer_name"].get<std::string>());
-      pg_layer_pair.set_second_layer_name(layer_connect_json["top_routing_layer_name"].get<std::string>());
+      pg_layer_pair.set_first_layer_name(layer_connect_json.at("bottom_routing_layer_name").get<std::string>());
+      pg_layer_pair.set_second_layer_name(layer_connect_json.at("top_routing_layer_name").get<std::string>());
       config.pg_layer_pair_list.push_back(pg_layer_pair);
     }
 

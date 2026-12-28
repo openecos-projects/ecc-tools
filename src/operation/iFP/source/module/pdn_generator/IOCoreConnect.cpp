@@ -1198,12 +1198,12 @@ class IORingPlanner
   {
   }
 
-  void run()
+  void run(bool optional_only = false)
   {
     std::vector<size_t> port_order;
     port_order.reserve(_ctx.tasks.size());
     for (size_t i = 0; i < _ctx.tasks.size(); ++i) {
-      if (!_ctx.tasks[i].outside_core)
+      if (!_ctx.tasks[i].outside_core && _ctx.tasks[i].optional_filler == optional_only)
         port_order.push_back(i);
     }
     std::sort(port_order.begin(), port_order.end(), [&](size_t a, size_t b) {
@@ -1213,8 +1213,8 @@ class IORingPlanner
       const bool bx = tb.side == DieSide::kLeft || tb.side == DieSide::kRight;
       const int32_t ca = ax ? ta.instance->get_bounding_rect().get_ll_y() : ta.instance->get_bounding_rect().get_ll_x();
       const int32_t cb = bx ? tb.instance->get_bounding_rect().get_ll_y() : tb.instance->get_bounding_rect().get_ll_x();
-      return std::tuple{ta.optional_filler ? 1 : 0, static_cast<int32_t>(ta.side), ca, ta.instance->get_name(), ta.port}
-             < std::tuple{tb.optional_filler ? 1 : 0, static_cast<int32_t>(tb.side), cb, tb.instance->get_name(), tb.port};
+      return std::tuple{static_cast<int32_t>(ta.side), ca, ta.instance->get_name(), ta.port}
+             < std::tuple{static_cast<int32_t>(tb.side), cb, tb.instance->get_name(), tb.port};
     });
     for (size_t idx : port_order)
       routePort(_ctx.tasks[idx]);
@@ -1894,10 +1894,31 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
     }
   }
 
+  const std::set<std::string> replaced_special_nets = replacedPGSpecialNetNames(database, config, &pg_model);
   std::vector<IOPortTask> tasks;
   std::vector<IOCoreFailure> failures;
   collectIOCorePortTasks(database, config, bindings, stripe_targets, geometry, cut_geometry, technology_rules, tasks, failures,
-                         enable_ring_mode ? &ring_targets : nullptr);
+                         enable_ring_mode ? &ring_targets : nullptr, &replaced_special_nets);
+
+  // Index surviving signal IO ports and retained non-replaced routing obstacles
+  // for both ring-mode and direct-mesh IO connections. (Cut obstacles are
+  // already indexed by indexPlacedInstanceCutGeometry above.)
+  for (const auto& port : collectSurvivingIOPinPorts(database)) {
+    geometry.add(port.layer_name, port.rect, -1);
+  }
+  for (const auto& obs : FPI.getRetainedRoutingObstacles(replaced_special_nets)) {
+    if (obs.is_cut) {
+      continue;
+    }
+    const PlanarRect rect(obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y);
+    int32_t obs_net = -1;
+    if (!obs.net_name.empty()) {
+      if (const auto it = database.get_pg_net_name_to_idx_map().find(obs.net_name); it != database.get_pg_net_name_to_idx_map().end()) {
+        obs_net = it->second;
+      }
+    }
+    geometry.addSpaced(obs.layer_name, rect, obs_net, -1, std::max(0, obs.min_spacing));
+  }
 
   auto can_connect_layers = [&](const RoutingLayer& first, const RoutingLayer& second) {
     return canConnectPGLayers(database, config, first, second, technology_rules);
@@ -1906,32 +1927,16 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
   std::vector<IORingPortSummary> ring_summaries;
   IOCoreRouteStats route_stats;
 
+  IORingConnectContext ring_ctx{pg_model, tasks, ring_targets, geometry, cut_geometry, io_paths, existing_vias, technology_rules, grid,
+                                configured_bridge_spacing, route_stats, contact_details, ring_summaries};
+  std::optional<IORingPlanner> ring_planner;
   if (enable_ring_mode) {
-    // Index surviving signal IO ports and retained routing obstacles for Ring-mode IO clearance.
-    for (const auto& port : collectSurvivingIOPinPorts(database)) {
-      geometry.add(port.layer_name, port.rect, -1);
-    }
-    for (const auto& obs : FPI.getRetainedRoutingObstacles()) {
-      const PlanarRect rect(obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y);
-      int32_t obs_net = -1;
-      if (!obs.net_name.empty()) {
-        if (const auto it = database.get_pg_net_name_to_idx_map().find(obs.net_name); it != database.get_pg_net_name_to_idx_map().end()) {
-          obs_net = it->second;
-        }
-      }
-      if (obs.is_cut) {
-        cut_geometry.add(obs.layer_name, rect, obs_net, std::max(0, obs.min_spacing));
-      } else {
-        geometry.addSpaced(obs.layer_name, rect, obs_net, -1, std::max(0, obs.min_spacing));
-      }
-    }
-    IORingConnectContext ring_ctx{pg_model, tasks, ring_targets, geometry, cut_geometry, io_paths, existing_vias, technology_rules, grid,
-                                  configured_bridge_spacing, route_stats, contact_details, ring_summaries};
-    IORingPlanner ring_planner(ring_ctx, [&](const std::string& net_name, const PGSegment& via_spec) {
+    ring_planner.emplace(ring_ctx, [&](const std::string& net_name, const PGSegment& via_spec) {
       return addViaSegment(pg_model, net_name, via_spec.get_bottom_layer_name(), via_spec.get_top_layer_name(), "", via_spec.get_start_x(),
                            via_spec.get_start_y(), via_spec.get_via_width(), via_spec.get_via_height(), false, nullptr, technology_rules, &cut_geometry);
     });
-    ring_planner.run();
+    // Route mandatory IO power pads to facing rings before any optional filler.
+    ring_planner->run(/*optional_only=*/false);
   }
 
   enum class StepUp
@@ -1983,11 +1988,9 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
     return true;
   };
 
-  for (auto& task : tasks) {
+  auto route_task_to_mesh = [&](IOPortTask& task) {
     if (task.outside_core || task.targets == nullptr)
-      continue;
-    if (enable_ring_mode && (task.optional_filler || port_satisfied(task)))
-      continue;
+      return;
     auto& instance = *task.instance;
     const auto& net_name = instance.get_io_cell_net_name();
     const int32_t net_idx = task.net_idx;
@@ -2851,6 +2854,35 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
         }
       }
     }
+  };
+
+  // Phase 2: Route mandatory pads that still need core-mesh contacts before
+  // any optional unbonded filler reserves channel or via space.
+  for (auto& task : tasks) {
+    if (task.optional_filler) {
+      continue;
+    }
+    if (enable_ring_mode && port_satisfied(task)) {
+      continue;
+    }
+    route_task_to_mesh(task);
+  }
+
+  // Phase 3: Opportunistically connect optional unbonded fillers to facing rings.
+  if (ring_planner) {
+    ring_planner->run(/*optional_only=*/true);
+  }
+
+  // Phase 4: Opportunistically connect optional unbonded fillers to core mesh
+  // when no ring targets exist for that filler's net (ringless or single-net ring).
+  for (auto& task : tasks) {
+    if (!task.optional_filler) {
+      continue;
+    }
+    if (enable_ring_mode && ring_targets.contains(task.net_idx)) {
+      continue;
+    }
+    route_task_to_mesh(task);
   }
 
   reportIOCoreConnect(config, tasks, failures, route_stats, contact_details, ring_summaries);

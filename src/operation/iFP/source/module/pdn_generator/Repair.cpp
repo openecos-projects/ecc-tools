@@ -1489,7 +1489,9 @@ void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
     }
     auto check_shape = [&](const std::string& layer, const PlanarRect& rect) {
       int32_t other = -1;
-      if (!final_geometry.clear(layer, rect, id->second, 0, nullptr, -1, &other)) {
+      const RoutingLayer* routing_layer = findRoutingLayer(layer);
+      const bool reject_touch = routing_layer == nullptr || routing_layer->get_spacing() > 0;
+      if (!final_geometry.clear(layer, rect, id->second, 0, nullptr, -1, &other, reject_touch)) {
         FPLOG.error(Loc::current(), "Cross-net PDN short on ", layer, " between ", segment.get_net_name(), " and ", net_names.at(other), " at rect (",
                     rect.get_ll_x(), ", ", rect.get_ll_y(), ")-(", rect.get_ur_x(), ", ", rect.get_ur_y(), ").");
       }

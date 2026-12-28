@@ -541,6 +541,9 @@ size_t cutRuleSignature(const std::vector<idb::IdbLayerCut*>& cuts)
 // VIARULE GENERATE SPACING is a centre-to-centre pitch.
 std::pair<int32_t, int32_t> resolveCutPitch(idb::IdbLayerCut* cut, idb::IdbViaRuleGenerate* rule)
 {
+  if (cut == nullptr || rule == nullptr || rule->get_cut_rect() == nullptr) {
+    return {0, 0};
+  }
   const auto spacings = cut->get_spacings();
   const auto limits = cutSpacings(cut, spacings);
   const int32_t width = rule->get_cut_rect()->get_width();
@@ -902,7 +905,7 @@ std::pair<int32_t, int32_t> FPInterface::getPGViaCutPitch(const std::string& cut
     return {0, 0};
   }
   auto* cut = dynamic_cast<idb::IdbLayerCut*>(idb_layout->get_layers()->find_layer(cut_layer_name));
-  if (cut == nullptr) {
+  if (cut == nullptr || cut->get_via_rule() == nullptr || cut->get_via_rule()->get_cut_rect() == nullptr) {
     return {0, 0};
   }
   return resolveCutPitch(cut, cut->get_via_rule());

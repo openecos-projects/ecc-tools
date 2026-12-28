@@ -44,6 +44,35 @@
 
 namespace ifp {
 
+inline bool rectsTouchOrOverlap(const PlanarRect& a, const PlanarRect& b)
+{
+  return a.get_ll_x() <= b.get_ur_x() && b.get_ll_x() <= a.get_ur_x() && a.get_ll_y() <= b.get_ur_y() && b.get_ll_y() <= a.get_ur_y();
+}
+
+inline bool rectsPositiveOverlap(const PlanarRect& a, const PlanarRect& b)
+{
+  return a.get_ll_x() < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() && a.get_ll_y() < b.get_ur_y() && b.get_ll_y() < a.get_ur_y();
+}
+
+inline int32_t rectParallelRunLength(const PlanarRect& a, const PlanarRect& b)
+{
+  const int32_t ox = std::min(a.get_ur_x(), b.get_ur_x()) - std::max(a.get_ll_x(), b.get_ll_x());
+  const int32_t oy = std::min(a.get_ur_y(), b.get_ur_y()) - std::max(a.get_ll_y(), b.get_ll_y());
+  if (ox > 0 && oy > 0) {
+    return std::max(ox, oy);
+  }
+  return std::max({0, ox, oy});
+}
+
+inline bool rectsConflictWithSpacing(const PlanarRect& a, const PlanarRect& b, int32_t spacing)
+{
+  if (spacing <= 0) {
+    return rectsTouchOrOverlap(a, b);
+  }
+  return a.get_ll_x() - spacing < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() + spacing && a.get_ll_y() - spacing < b.get_ur_y()
+         && b.get_ll_y() < a.get_ur_y() + spacing;
+}
+
 // A small per-layer spatial index keeps pin-access checks independent of mesh size.
 class PGGeometryIndex
 {
@@ -119,7 +148,7 @@ class PGGeometryIndex
   std::set<int32_t> touchingOwners(const std::string& layer, const PlanarRect& rect, int32_t net) const { return contacts(layer, rect, net); }
 
   bool clear(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t spacing, const PlanarRect* shared_contact = nullptr,
-             int32_t ignore_owner = -1, int32_t* blocking_net = nullptr) const
+             int32_t ignore_owner = -1, int32_t* blocking_net = nullptr, bool reject_touch_at_zero = false) const
   {
     auto layer_it = _layers.find(layer);
     if (layer_it == _layers.end()) {
@@ -144,8 +173,10 @@ class PGGeometryIndex
         // Callers may authorize their own OBS on the active pin layer.
         // Signal pins and foreign PG pins carry no exemptible owner.
         const bool ignored_obstruction = ignore_owner >= 0 && obstacle.owner == ignore_owner && obstacle.net < 0;
-        if (obstacle.net != net && !ignored_obstruction && std::max(rect.get_ll_x() - req, box.get_ll_x()) < std::min(rect.get_ur_x() + req, box.get_ur_x())
-            && std::max(rect.get_ll_y() - req, box.get_ll_y()) < std::min(rect.get_ur_y() + req, box.get_ur_y())) {
+        const auto conflicts = [&](const PlanarRect& a, const PlanarRect& b) {
+          return (req > 0 || reject_touch_at_zero) ? rectsConflictWithSpacing(a, b, req) : rectsPositiveOverlap(a, b);
+        };
+        if (obstacle.net != net && !ignored_obstruction && conflicts(rect, box)) {
           // Independent IO paths may meet inside their destination stripe.
           // An overlapping trunk outside that stripe is still rejected.
           if (shared_contact) {
@@ -170,8 +201,7 @@ class PGGeometryIndex
             bool separated = true;
             for (const auto& a : outside_contact(rect)) {
               for (const auto& b : outside_contact(box)) {
-                if (a.get_ll_x() - req < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() + req && a.get_ll_y() - req < b.get_ur_y()
-                    && b.get_ll_y() < a.get_ur_y() + req)
+                if (conflicts(a, b))
                   separated = false;
               }
             }
@@ -482,12 +512,53 @@ inline int32_t pinNet(const PGPinBindings& bindings, const Instance& instance, c
   return binding == bindings.end() ? -1 : binding->second;
 }
 
-inline void indexPlacedInstanceCutGeometry(PGCutGeometryIndex& cut_geometry, const Database& database)
+inline std::set<std::string> replacedPGSpecialNetNames(const Database& database, const Config& config, const PGModel* pg_model = nullptr)
+{
+  std::set<std::string> replaced;
+  auto add = [&](const std::string& name) {
+    if (!name.empty()) {
+      replaced.insert(name);
+    }
+  };
+  if (pg_model != nullptr) {
+    add(pg_model->get_default_power_net_name());
+    add(pg_model->get_default_ground_net_name());
+    for (const auto& req : pg_model->get_dedicated_pg_connections()) {
+      add(req.net_name);
+    }
+    for (const auto& group : pg_model->get_ring_groups()) {
+      for (const auto& net : group.nets) {
+        add(net);
+      }
+    }
+  } else {
+    add(config.core_power_net);
+    add(config.core_ground_net);
+  }
+  for (const auto& ring : config.pg_ring_list) {
+    for (const auto& net : ring.get_nets()) {
+      add(net);
+    }
+  }
+  if (config.pg_io_core_connect.enabled) {
+    for (const auto& net : config.pg_io_core_connect.nets) {
+      add(net);
+    }
+  }
+  for (const auto& seg : database.get_pg_segment_list()) {
+    add(seg.get_net_name());
+  }
+  return replaced;
+}
+
+inline void indexPlacedInstanceCutGeometry(PGCutGeometryIndex& cut_geometry, const Database& database,
+                                           const std::set<std::string>* replaced_special_nets_override = nullptr)
 {
   auto net_ids = database.get_pg_net_name_to_idx_map();
-  std::set<std::string> replaced_special_nets;
-  for (const auto& [name, id] : net_ids)
-    replaced_special_nets.insert(name);
+  const std::set<std::string> fallback_replaced = replaced_special_nets_override == nullptr
+                                                      ? replacedPGSpecialNetNames(database, FPDM.getConfig())
+                                                      : std::set<std::string>{};
+  const auto& replaced_special_nets = replaced_special_nets_override != nullptr ? *replaced_special_nets_override : fallback_replaced;
   for (const auto& obstacle : FPI.getDesignCutObstacles(replaced_special_nets)) {
     // Retained wire vias have real net IDs. Only blockages use OBS spacing.
     const int32_t net = obstacle.net_name.empty() ? -1 : net_ids.try_emplace(obstacle.net_name, net_ids.size()).first->second;
@@ -518,7 +589,14 @@ inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Databas
     if (!instance.get_placed() || instance.is_delete_instance()) {
       continue;
     }
-    auto add_shape = [&](const InstancePinShape& shape) { geometry.add(shape.get_layer_name(), shape, pinNet(bindings, instance, shape)); };
+    auto add_shape = [&](const InstancePinShape& shape) {
+      const int32_t net = pinNet(bindings, instance, shape);
+      if (shape.get_obs_spacing() > 0) {
+        geometry.addSpaced(shape.get_layer_name(), shape, net, -1, shape.get_obs_spacing());
+      } else {
+        geometry.add(shape.get_layer_name(), shape, net);
+      }
+    };
     const auto master = database.get_cell_master_map().find(instance.get_master_name());
     if (master == database.get_cell_master_map().end() || instance.get_macro()) {
       for (const auto& shape : instance.get_pin_shape_list()) {
@@ -905,35 +983,6 @@ inline bool rectContains(const PlanarRect& outer, const PlanarRect& inner)
 {
   return outer.get_ll_x() <= inner.get_ll_x() && outer.get_ll_y() <= inner.get_ll_y() && inner.get_ur_x() <= outer.get_ur_x()
          && inner.get_ur_y() <= outer.get_ur_y();
-}
-
-inline bool rectsTouchOrOverlap(const PlanarRect& a, const PlanarRect& b)
-{
-  return a.get_ll_x() <= b.get_ur_x() && b.get_ll_x() <= a.get_ur_x() && a.get_ll_y() <= b.get_ur_y() && b.get_ll_y() <= a.get_ur_y();
-}
-
-inline bool rectsPositiveOverlap(const PlanarRect& a, const PlanarRect& b)
-{
-  return a.get_ll_x() < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() && a.get_ll_y() < b.get_ur_y() && b.get_ll_y() < a.get_ur_y();
-}
-
-inline int32_t rectParallelRunLength(const PlanarRect& a, const PlanarRect& b)
-{
-  const int32_t ox = std::min(a.get_ur_x(), b.get_ur_x()) - std::max(a.get_ll_x(), b.get_ll_x());
-  const int32_t oy = std::min(a.get_ur_y(), b.get_ur_y()) - std::max(a.get_ll_y(), b.get_ll_y());
-  if (ox > 0 && oy > 0) {
-    return std::max(ox, oy);
-  }
-  return std::max({0, ox, oy});
-}
-
-inline bool rectsConflictWithSpacing(const PlanarRect& a, const PlanarRect& b, int32_t spacing)
-{
-  if (spacing <= 0) {
-    return rectsTouchOrOverlap(a, b);
-  }
-  return a.get_ll_x() - spacing < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() + spacing && a.get_ll_y() - spacing < b.get_ur_y()
-         && b.get_ll_y() < a.get_ur_y() + spacing;
 }
 
 struct PlacedIOPinPort

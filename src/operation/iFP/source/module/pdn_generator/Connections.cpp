@@ -958,6 +958,7 @@ struct DedicatedDRCContext
 {
   Database* database = nullptr;
   const Config* config = nullptr;
+  const std::set<std::string>* replaced_special_nets = nullptr;
   bool technology_rules = false;
   int32_t grid = 1;
   PGGeometryIndex base_metal;
@@ -971,9 +972,10 @@ struct DedicatedDRCContext
   std::map<std::string, const RoutingLayer*> layers_by_name;
   std::vector<std::tuple<int32_t, int32_t, PlanarRect>> macro_routing_halos;  // (owner, top_order, rect)
 
-  explicit DedicatedDRCContext(Database& db, const Config& cfg, bool tech_rules)
+  explicit DedicatedDRCContext(Database& db, const Config& cfg, bool tech_rules, const std::set<std::string>& replaced_nets)
       : database(&db),
         config(&cfg),
+        replaced_special_nets(&replaced_nets),
         technology_rules(tech_rules),
         grid(std::max(1, db.get_manufacture_grid())),
         base_metal(32 * db.get_micron_dbu()),
@@ -1132,7 +1134,7 @@ struct DedicatedDRCContext
     }
 
     // 4. Retained fixed routing, preserved special routing, and non-EXCEPTPGNET routing blockages.
-    for (const auto& obs : FPI.getRetainedRoutingObstacles()) {
+    for (const auto& obs : FPI.getRetainedRoutingObstacles(*replaced_special_nets)) {
       const PlanarRect rect(obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y);
       int32_t net_idx = -1;
       if (!obs.net_name.empty()) {
@@ -1633,7 +1635,8 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
   const int32_t grid = std::max(1, database.get_manufacture_grid());
   auto snap = [&](int32_t coord) { return FPUTIL.alignDown(coord, grid); };
 
-  DedicatedDRCContext drc(database, config, technology_rules);
+  const std::set<std::string> replaced_special_nets = replacedPGSpecialNetNames(database, config, &pg_model);
+  DedicatedDRCContext drc(database, config, technology_rules, replaced_special_nets);
 
   // Determine the inner IO ring perimeter bounds from placed pad/corner/filler instances.
   const PlanarRect& die = database.get_die();

@@ -197,9 +197,10 @@ inline std::vector<PlanarRect> subtractPinsFromObstruction(const PlanarRect& obs
 
 inline void collectIOCorePortTasks(Database& database, const Config& config, const PGPinBindings& bindings, std::map<int32_t, IOStripeMap>& stripe_targets,
                                    PGGeometryIndex& geometry, PGCutGeometryIndex& cut_geometry, bool technology_rules, std::vector<IOPortTask>& tasks,
-                                   std::vector<IOCoreFailure>& failures, const std::map<int32_t, IOStripeMap>* ring_targets = nullptr)
+                                   std::vector<IOCoreFailure>& failures, const std::map<int32_t, IOStripeMap>* ring_targets = nullptr,
+                                   const std::set<std::string>* replaced_special_nets = nullptr)
 {
-  indexPlacedInstanceCutGeometry(cut_geometry, database);
+  indexPlacedInstanceCutGeometry(cut_geometry, database, replaced_special_nets);
   for (auto& segment : database.get_pg_segment_list())
     addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules);
 
@@ -255,7 +256,7 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         continue;
       }
       if (!io_master) {
-        if (ring_targets != nullptr && shape.get_obs_spacing() > 0) {
+        if (shape.get_obs_spacing() > 0) {
           geometry.addSpaced(shape.get_layer_name(), shape, -1, -1, shape.get_obs_spacing());
         } else {
           geometry.add(shape.get_layer_name(), shape, -1);
@@ -290,7 +291,7 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         }
       }
       for (const PlanarRect& piece : obs_pieces) {
-        if (ring_targets != nullptr && shape.get_obs_spacing() > 0) {
+        if (shape.get_obs_spacing() > 0) {
           geometry.addSpaced(shape.get_layer_name(), piece, -1, -1, shape.get_obs_spacing());
         } else {
           geometry.add(shape.get_layer_name(), piece, -1);

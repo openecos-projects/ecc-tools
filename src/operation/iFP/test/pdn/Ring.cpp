@@ -1599,6 +1599,108 @@ bool testOpportunisticVssFillerRingConnect(const std::string& directory)
   return passed;
 }
 
+bool testBatch1PDNRegressions(const std::string& directory)
+{
+  bool passed = true;
+
+  // 1. PGGeometryIndex::clear(..., reject_touch_at_zero=true) must reject opposite-net edge/corner-touching shorts at spacing == 0.
+  {
+    PGGeometryIndex geom(1000);
+    geom.add("M4", PlanarRect(0, 0, 100, 100), 1);
+    passed = check(!geom.clear("M4", PlanarRect(100, 0, 200, 100), 2, 0, nullptr, -1, nullptr, true),
+                   "PGGeometryIndex::clear(reject_touch_at_zero=true) must flag opposite-net edge-touching short")
+             && passed;
+    passed = check(!geom.clear("M4", PlanarRect(100, 100, 200, 200), 2, 0, nullptr, -1, nullptr, true),
+                   "PGGeometryIndex::clear(reject_touch_at_zero=true) must flag opposite-net corner-touching short")
+             && passed;
+    passed = check(geom.clear("M4", PlanarRect(100, 0, 200, 100), 1, 0, nullptr, -1, nullptr, true),
+                   "PGGeometryIndex::clear(reject_touch_at_zero=true) must allow same-net edge abutment")
+             && passed;
+    passed = check(geom.clear("M4", PlanarRect(101, 0, 200, 100), 2, 0, nullptr, -1, nullptr, true),
+                   "PGGeometryIndex::clear(reject_touch_at_zero=true) must allow strictly separated opposite-net shapes")
+             && passed;
+  }
+
+  // 2. Explicit OBS SPACING must be honored in no-ring IO-to-mesh mode (not gated behind ring_targets != nullptr).
+  {
+    TechStackSpec tech;
+    tech.add_spaced_obs_blocker = true;
+    const PlanarRect obs_rect(21000, 83000, 23000, 87000);
+    const std::string no_ring_stripes = R"([
+      {"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 0.5},
+      {"routing_layer_name": "M5", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 0.5}
+    ])";
+    passed = check(runCase(directory + "/no_ring_explicit_obs_spacing", tech, defaultEightPads(), "[]", no_ring_stripes, kStdConnect,
+                           R"(, "pin_layers": ["M3"])", {{"blk_m3", "SPACED_BLOCKER", 21000, 83000, "N"}}),
+                   "Run no-ring explicit OBS spacing case")
+             && passed;
+    for (const auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
+      if (seg.get_type() == PGSegmentType::kIoWire && seg.get_layer_name() == "M3") {
+        passed = check(!rectsConflictWithSpacing(wireRect(seg), obs_rect, 2000),
+                       "No-ring M3 IO wire must honor explicit 2.0um OBS SPACING")
+                 && passed;
+      }
+    }
+    cleanupIDBFixture();
+  }
+
+  // 3. Single-net ring (VDD only) must still allow optional IO_FILL_VSS_* fillers to connect to VSS core stripes.
+  {
+    auto pads = defaultEightPads();
+    pads.push_back({"IO_FILL_VSS_bottom_in", "PAD_GND_WIDE", 160000, 0, "N"});
+    const std::string vdd_only_ring = R"([{
+      "layers": [
+        {"routing_layer_name": "M4", "width_micron": 4.0, "spacing_micron": 2.0},
+        {"routing_layer_name": "M5", "width_micron": 4.0, "spacing_micron": 2.0}
+      ], "core_offset_micron": 4.0, "nets": ["VDD"]
+    }])";
+    const auto mark_generated_fillers = [](PGIOCoreConnectConfig&) {
+      for (auto& inst : FPDM.getDatabase().get_instance_list()) {
+        if (inst.get_name().starts_with("IO_FILL_VSS_")) {
+          inst.set_from_netlist(false);
+        }
+      }
+    };
+    passed = check(runCase(directory + "/vss_filler_single_net_ring", {}, pads, vdd_only_ring, kStdStripes, kStdConnect, "", {}, mark_generated_fillers),
+                   "Run single-net VDD ring with VSS filler case")
+             && passed;
+    passed = check(readReportText().find("Unresolved ports: 0") != std::string::npos,
+                   "Single-net VDD ring must resolve all mandatory VDD and VSS pads")
+             && passed;
+    const auto summary = summarizePadIoWires();
+    passed = check(summary.at("IO_FILL_VSS_bottom_in").cnt("M4") >= 1,
+                   "Single-net VDD ring must still connect IO_FILL_VSS_bottom_in to VSS core mesh stripes")
+             && passed;
+
+    // 4. getRetainedRoutingObstacles must filter replaced SPECIALNETS while retaining preserved ones.
+    auto* design = dmInst->get_idb_design();
+    auto* layout = dmInst->get_idb_lef_service()->get_layout();
+    auto* m4 = layout->get_layers()->find_layer("M4");
+    auto add_special_wire = [&](const std::string& net_name, int32_t x) {
+      auto* snet = design->get_special_net_list()->add_net(net_name);
+      auto* wire = snet->get_wire_list()->add_wire();
+      wire->set_wire_state(idb::IdbWiringStatement::kRouted);
+      auto* seg = wire->add_segment();
+      seg->set_layer(m4);
+      seg->set_route_width(1000);
+      seg->add_point(x, 60000);
+      seg->add_point(x, 80000);
+      seg->set_bounding_box();
+    };
+    add_special_wire("VDD", 70000);
+    add_special_wire("AUX_PRESERVED", 75000);
+    const auto filtered = FPI.getRetainedRoutingObstacles({"VDD"});
+    const bool has_vdd = std::any_of(filtered.begin(), filtered.end(), [](const RetainedObstacle& o) { return o.net_name == "VDD"; });
+    const bool has_aux = std::any_of(filtered.begin(), filtered.end(), [](const RetainedObstacle& o) { return o.net_name == "AUX_PRESERVED"; });
+    passed = check(!has_vdd && has_aux,
+                   "getRetainedRoutingObstacles must exclude replaced SPECIALNETS (VDD) and keep preserved ones (AUX_PRESERVED)")
+             && passed;
+    cleanupIDBFixture();
+  }
+
+  return passed;
+}
+
 bool testIORing(const std::string& directory)
 {
   bool passed = true;
@@ -1610,6 +1712,7 @@ bool testIORing(const std::string& directory)
   passed = testAllowBridgeFalseAndExplicitObsSpacing(directory) && passed;
   passed = testNoRingExactParity(directory) && passed;
   passed = testOpportunisticVssFillerRingConnect(directory) && passed;
+  passed = testBatch1PDNRegressions(directory) && passed;
   return passed;
 }
 

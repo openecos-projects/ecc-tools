@@ -94,7 +94,8 @@ struct RingObstacleContext
   std::map<std::string, int32_t> layer_order;
   std::vector<std::pair<int32_t, PlanarRect>> macro_halos;  // (top_macro_order, halo_rect)
 
-  explicit RingObstacleContext(const Database& database, const Config& config) : metal(std::max(1, 32 * database.get_micron_dbu()))
+  explicit RingObstacleContext(const Database& database, const Config& config, const std::set<std::string>& replaced_special_nets)
+      : metal(std::max(1, 32 * database.get_micron_dbu()))
   {
     for (const auto& layer : database.get_routing_layer_list()) {
       layers_by_name[layer.get_name()] = &layer;
@@ -181,7 +182,7 @@ struct RingObstacleContext
       metal.addSpaced(port.layer_name, port.rect, -1, -1, own_spacing(port.layer_name, port.rect));
     }
 
-    for (const auto& obs : FPI.getRetainedRoutingObstacles()) {
+    for (const auto& obs : FPI.getRetainedRoutingObstacles(replaced_special_nets)) {
       if (obs.is_cut) {
         continue;
       }
@@ -639,7 +640,8 @@ void PDNGenerator::resolveAndValidateRingPlans(PGModel& pg_model)
   }
 
   // 6. Validate all ring bars against placed obstacles and cross-group ring conflicts (fail-fast).
-  const RingObstacleContext obs_ctx(database, config);
+  const std::set<std::string> replaced_special_nets = replacedPGSpecialNetNames(database, config, &pg_model);
+  const RingObstacleContext obs_ctx(database, config, replaced_special_nets);
   std::vector<const ResolvedRingBar*> all_bars;
   for (const auto& group : resolved_groups) {
     for (const auto& bar : group.bars) {
@@ -753,7 +755,8 @@ void PDNGenerator::validateRingGeometryAndClosure(PGModel& pg_model)
   }
 
   // 2. Final PRL clearance audit on every kRing bar against all foreign PDN geometry and placed obstacles.
-  RingObstacleContext obs_ctx(database, FPDM.getConfig());
+  const std::set<std::string> replaced_special_nets = replacedPGSpecialNetNames(database, FPDM.getConfig(), &pg_model);
+  RingObstacleContext obs_ctx(database, FPDM.getConfig(), replaced_special_nets);
   for (size_t idx = 0; idx < segments.size(); ++idx) {
     auto& seg = segments[idx];
     const auto nit = net_map.find(seg.get_net_name());
@@ -946,12 +949,13 @@ void PDNGenerator::extendMeshToRings(PGModel& pg_model)
   const bool technology_rules = hasTechnologyViaRules();
   const auto& net_map = database.get_pg_net_name_to_idx_map();
 
+  const std::set<std::string> replaced_special_nets = replacedPGSpecialNetNames(database, config, &pg_model);
   PGGeometryIndex foreign_geometry(std::max(1, 16 * database.get_micron_dbu()));
   indexPlacedInstanceGeometry(foreign_geometry, database);
   for (const auto& port : collectSurvivingIOPinPorts(database)) {
     foreign_geometry.add(port.layer_name, port.rect, -1);
   }
-  for (const auto& obs : FPI.getRetainedRoutingObstacles()) {
+  for (const auto& obs : FPI.getRetainedRoutingObstacles(replaced_special_nets)) {
     if (!obs.is_cut) {
       int32_t nid = -1;
       if (!obs.net_name.empty()) {
@@ -959,7 +963,7 @@ void PDNGenerator::extendMeshToRings(PGModel& pg_model)
           nid = it->second;
         }
       }
-      foreign_geometry.add(obs.layer_name, PlanarRect(obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y), nid);
+      foreign_geometry.addSpaced(obs.layer_name, PlanarRect(obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y), nid, -1, std::max(0, obs.min_spacing));
     }
   }
   for (auto& seg : segments) {
@@ -1116,15 +1120,19 @@ void PDNGenerator::buildMandatoryRingConnections(PGModel& pg_model)
   const int32_t grid = std::max(1, database.get_manufacture_grid());
   const bool technology_rules = hasTechnologyViaRules();
 
+  const std::set<std::string> replaced_special_nets = replacedPGSpecialNetNames(database, FPDM.getConfig(), &pg_model);
   PGGeometryIndex geometry(std::max(1, 16 * database.get_micron_dbu()));
   PGCutGeometryIndex cut_geometry(database);
   indexPlacedInstanceGeometry(geometry, database);
-  indexPlacedInstanceCutGeometry(cut_geometry, database);
+  indexPlacedInstanceCutGeometry(cut_geometry, database, &replaced_special_nets);
   for (const auto& port : collectSurvivingIOPinPorts(database)) {
     geometry.add(port.layer_name, port.rect, -1);
   }
   const auto& net_map = database.get_pg_net_name_to_idx_map();
-  for (const auto& obs : FPI.getRetainedRoutingObstacles()) {
+  for (const auto& obs : FPI.getRetainedRoutingObstacles(replaced_special_nets)) {
+    if (obs.is_cut) {
+      continue;
+    }
     int32_t nid = -1;
     if (!obs.net_name.empty()) {
       if (const auto it = net_map.find(obs.net_name); it != net_map.end()) {
@@ -1132,11 +1140,7 @@ void PDNGenerator::buildMandatoryRingConnections(PGModel& pg_model)
       }
     }
     const PlanarRect r(obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y);
-    if (obs.is_cut) {
-      cut_geometry.add(obs.layer_name, r, nid, obs.min_spacing);
-    } else {
-      geometry.add(obs.layer_name, r, nid);
-    }
+    geometry.addSpaced(obs.layer_name, r, nid, -1, std::max(0, obs.min_spacing));
   }
   for (auto& seg : segments) {
     addPGSegmentGeometry(geometry, database, seg, technology_rules);
@@ -1224,12 +1228,25 @@ void PDNGenerator::connectRingMeshCrossings(PGModel& pg_model)
     return;
   }
 
+  const std::set<std::string> replaced_special_nets = replacedPGSpecialNetNames(database, FPDM.getConfig(), &pg_model);
   PGGeometryIndex geometry(std::max(1, 16 * database.get_micron_dbu()));
   PGCutGeometryIndex cut_geometry(database);
   indexPlacedInstanceGeometry(geometry, database);
-  indexPlacedInstanceCutGeometry(cut_geometry, database);
+  indexPlacedInstanceCutGeometry(cut_geometry, database, &replaced_special_nets);
   for (const auto& port : collectSurvivingIOPinPorts(database)) {
     geometry.add(port.layer_name, port.rect, -1);
+  }
+  for (const auto& obs : FPI.getRetainedRoutingObstacles(replaced_special_nets)) {
+    if (obs.is_cut) {
+      continue;
+    }
+    int32_t nid = -1;
+    if (!obs.net_name.empty()) {
+      if (const auto it = net_map.find(obs.net_name); it != net_map.end()) {
+        nid = it->second;
+      }
+    }
+    geometry.addSpaced(obs.layer_name, PlanarRect(obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y), nid, -1, std::max(0, obs.min_spacing));
   }
   for (auto& seg : segments) {
     addPGSegmentGeometry(geometry, database, seg, technology_rules);

@@ -481,6 +481,22 @@ std::vector<InstancePinShape> FPInterface::getPlacedShapes(const Instance& insta
   return placed;
 }
 
+void FPInterface::refreshPlacedMacroPinShapes(Instance& instance, bool was_placed)
+{
+  auto* design = dmInst->get_idb_design();
+  auto* idb_instances = design != nullptr ? design->get_instance_list() : nullptr;
+  idb::IdbInstance* idb_instance = idb_instances != nullptr ? idb_instances->find_instance(instance.get_name()) : nullptr;
+  if (idb_instance != nullptr && idb_instance->get_cell_master() != nullptr) {
+    instance.get_pin_shape_list().clear();
+    wrapUnplacedMacroPinShapeList(idb_instance, instance);
+    instance.set_pin_shape_list(getPlacedShapes(instance, instance.get_pin_shape_list()));
+    return;
+  }
+  if (!was_placed && !instance.get_pin_shape_list().empty()) {
+    instance.set_pin_shape_list(getPlacedShapes(instance, instance.get_pin_shape_list()));
+  }
+}
+
 std::vector<InstancePinShape> FPInterface::getPlacedPinCutShapes(const Instance& instance, const CellMaster& master)
 {
   auto placed = getPlacedShapes(instance, master.get_pin_cut_shapes());
@@ -920,7 +936,7 @@ bool FPInterface::hasExistingPGRouting(const std::string& net_name)
   return false;
 }
 
-std::vector<RetainedObstacle> FPInterface::getRetainedRoutingObstacles()
+std::vector<RetainedObstacle> FPInterface::getRetainedRoutingObstacles(const std::set<std::string>& replaced_special_nets)
 {
   std::vector<RetainedObstacle> obstacles;
   auto* design = dmInst->get_idb_design();
@@ -1028,7 +1044,7 @@ std::vector<RetainedObstacle> FPInterface::getRetainedRoutingObstacles()
   }
   if (auto* special_nets = design->get_special_net_list(); special_nets != nullptr) {
     for (auto* net : special_nets->get_net_list()) {
-      if (net != nullptr && net->get_segment_num() > 0) {
+      if (net != nullptr && net->get_segment_num() > 0 && !replaced_special_nets.contains(net->get_net_name())) {
         append_special_wires(net->get_wire_list(), net->get_net_name());
       }
     }

@@ -1639,6 +1639,61 @@ bool testIOCellVssFillerConfig(const std::string& directory)
   return passed;
 }
 
+bool testMissingPDNKeysAndNullViaRulePitch(const std::string& directory)
+{
+  bool passed = true;
+  const std::string path = directory + "/missing_pdn_keys.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+
+  auto expect_reject = [&](nlohmann::json cfg, const std::string& label) {
+    std::ofstream(path) << cfg.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Missing required PDN config key must throw cleanly: " + label) && passed;
+  };
+
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["global_connect"] = nlohmann::json::array({{{"net_name", "VDD"}, {"instance_pin_name", "VDD"}}});
+    expect_reject(cfg, "global_connect[].is_power");
+  }
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["rail"] = nlohmann::json::array({{{"width_micron", 0.3}}});
+    expect_reject(cfg, "rail[].routing_layer_name");
+  }
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["stripe"] = nlohmann::json::array({{{"width_micron", 1.0}, {"pitch_micron", 16.0}, {"offset_micron", 0.5}}});
+    expect_reject(cfg, "stripe[].routing_layer_name");
+  }
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["connect_layers"] = nlohmann::json::array({{{"bottom_routing_layer_name", "M1"}}});
+    expect_reject(cfg, "connect_layers[].top_routing_layer_name");
+  }
+
+  // getPGViaCutPitch must return {0, 0} safely when a cut layer has no VIARULE GENERATE.
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  auto* cut = dynamic_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->set_layer("VIA_NO_RULE", "CUT"));
+  passed = check(cut != nullptr && cut->get_via_rule() == nullptr, "Synthetic cut layer must lack via rule") && passed;
+  const auto pitch = FPI.getPGViaCutPitch("VIA_NO_RULE");
+  passed = check(pitch == std::make_pair(0, 0), "getPGViaCutPitch without VIARULE GENERATE must return {0, 0}") && passed;
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  FPInterface::destroyInst();
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1656,6 +1711,7 @@ int main(int argc, char* argv[])
   passed = ifp::testBondPadConfig(directory) && passed;
   passed = ifp::testIOCellPowerConfig(directory) && passed;
   passed = ifp::testIOCellVssFillerConfig(directory) && passed;
+  passed = ifp::testMissingPDNKeysAndNullViaRulePitch(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;
