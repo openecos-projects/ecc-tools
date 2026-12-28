@@ -38,4 +38,9 @@ bool isTimingReady();
 
 pybind11::dict staClockGraph();
 
+// Fidelity-harness channels [B] and [C] (plan §4.6): two JSON documents the
+// Python comparator parses. No verdict is produced here.
+pybind11::str sdcTraceJson();
+pybind11::str sdcModelJson();
+
 }  // namespace python_interface

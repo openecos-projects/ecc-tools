@@ -21,6 +21,7 @@
 #include "DataManager.hpp"
 #include "Logger.hpp"
 #include "SdcCommand.hpp"
+#include "SdcTraceJson.hpp"
 #include "sdc/SdcModelDump.hpp"
 #include "SdcTestDesign.hpp"
 
@@ -175,6 +176,37 @@ void testModelDump()
   require(!serialized.empty() && nlohmann::json::parse(serialized) == model, "model dump must round-trip through JSON");
 }
 
+// Trace JSON: the projection the Python harness parses (plan P2). Asserts the
+// two facts a consumer must not confuse - mode is normal, and resolved_count
+// distinguishes "captured 0" (EMPTY_MATCH) from "not captured" (null).
+void testTraceJson()
+{
+  const SdcTrace trace = run("set_input_delay 0.5 -clock master_clk [get_ports does_not_exist]", false);
+  const nlohmann::json json = traceToJson(trace);
+
+  require(json.at("mode").get<std::string>() == std::string(trace_mode::kNormal), "trace JSON must record normal mode");
+  require(json.at("aborted").get<bool>(), "trace JSON must record the abort");
+  require(json.at("records").size() == 1, "trace JSON must carry one record");
+
+  const auto& record = json.at("records").front();
+  require(record.at("execution_status").get<std::string>() == trace_status::kRejected, "trace JSON must carry REJECTED");
+  require(record.at("reason").get<std::string>() == trace_reason::kEmptyMatch, "trace JSON must carry EMPTY_MATCH");
+  require(!record.at("resolved_count").is_null() && record.at("resolved_count").get<long>() == 0,
+          "trace JSON must carry resolved_count 0, not null");
+
+  // A command that never resolved a selector keeps resolved_count null so a
+  // stale count cannot be read as a real one. Hold the document in a local so
+  // the reference below does not dangle on a temporary.
+  const SdcTrace applied = run("set_load 0.4 [get_ports out]", true);
+  const nlohmann::json applied_json = traceToJson(applied);
+  const auto& applied_record = applied_json.at("records").front();
+  require(applied_record.at("resolved_count").is_null(), "unresolved selectors must serialise as null");
+  require(applied_record.at("reason").get<std::string>().empty(), "an APPLIED record must carry no reason");
+
+  const std::string serialized = traceToJson(trace).dump();
+  require(nlohmann::json::parse(serialized) == traceToJson(trace), "trace JSON must round-trip");
+}
+
 }  // namespace
 
 int main()
@@ -192,6 +224,7 @@ int main()
     testEmptySelector();
     testPartialApplication();
     testModelDump();
+    testTraceJson();
     STALOG.info(Loc::current(), "SDC trace tests passed (F1-F5)");
   } catch (const std::exception& error) {
     STALOG.warn(Loc::current(), error.what());

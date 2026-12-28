@@ -176,4 +176,14 @@ pybind11::dict staClockGraph()
   return result;
 }
 
+pybind11::str sdcTraceJson()
+{
+  return pybind11::str(STAI.exportSdcTraceJson());
+}
+
+pybind11::str sdcModelJson()
+{
+  return pybind11::str(STAI.exportSdcModelJson());
+}
+
 }  // namespace python_interface

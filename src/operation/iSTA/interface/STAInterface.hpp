@@ -51,6 +51,16 @@ class STAInterface
   // current completed timing run. The returned graph owns all strings.
   ClockTreeGraphData exportClockTreeGraph();
 
+  // Fidelity-harness exports (plan §4.6, channels [B] and [C]). Both need only
+  // a successful initSTA() - timing need not be run - and return a JSON document
+  // the Python comparator parses. They never expose a verdict: the third axis is
+  // computed independently against the hand-written oracle.
+  //
+  // [B] what iSTA did: per-command Execution Status + Reason + evaluation mode.
+  std::string exportSdcTraceJson();
+  // [C] what iSTA kept: the retained constraint model, without write_sdc text.
+  std::string exportSdcModelJson();
+
  private:
   static STAInterface* _sta_interface_instance;
 

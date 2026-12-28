@@ -49,6 +49,8 @@
 #include "PathChecker.hpp"
 #include "SdcCommand.hpp"
 #include "SdcReader.hpp"
+#include "SdcTraceJson.hpp"
+#include "sdc/SdcModelDump.hpp"
 #include "SdfWriter.hpp"
 #include "TimingAnalyzer.hpp"
 #include "TimingReporter.hpp"
@@ -404,6 +406,21 @@ ClockTreeGraphData STAInterface::exportClockTreeGraph()
     throw std::runtime_error("clock-tree graph export requires initialized and executed current-main STA");
   }
   return ista::exportClockTreeGraph(STADM.getDatabase());
+}
+
+// Fidelity channels [B] and [C] (plan §4.6). Deliberately not gated on
+// _initialized: a rejected SDC leaves _initialized false while the commands
+// before the failure are already retained (plan F5), which is exactly the state
+// the comparator must see. An interpreter that never ran yields an empty trace,
+// whose mode is "" - rejected by the consumer rather than read as "clean".
+std::string STAInterface::exportSdcTraceJson()
+{
+  return ista::traceToJson(SdcCommand::getInst().getTrace()).dump();
+}
+
+std::string STAInterface::exportSdcModelJson()
+{
+  return ista::dumpSdcModel(STADM.getDatabase()).dump();
 }
 
 void STAInterface::readDesign(std::map<std::string, std::any>& config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> generation)
