@@ -11,8 +11,7 @@
 #include <variant>
 
 #include "FastEgr.hpp"
-#include "FixedRouting.h"
-#include "adapters/common/PolygonRectDecomposer.h"
+#include "EgrReadDetail.h"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/RouteViaArray.h"
 #include "storage/design/DesignStore.h"
@@ -67,17 +66,9 @@ void readLayers(const PhysicalDesignService& physical, irt::FastEgrInitConfig& c
   config.top_routing_layer = name(layers[last]);
   for (auto i = first; i <= last; ++i) {
     const auto id = layers[i];
-    const auto& layer = physical.routingLayer(id);
-    const bool horizontal = layer.direction == TechRoutingDirection::kHorizontal;
-    const auto width = (layer.flags & TechRoutingLayerFlag::kHasMinWidth) ? layer.min_width : layer.width;
-    const auto spacing = physical.routingSpacing(id, width);
-    double pitch = horizontal ? layer.pitch_y : layer.pitch_x;
-    if (pitch <= 0)
-      pitch = horizontal ? layer.pitch_x : layer.pitch_y;
-    if (pitch <= 0)
-      pitch = std::max(1., double(width) + spacing);
+    const auto [horizontal, width, spacing, pitch] = egr_detail::layerGeometry(physical, id);
     inputs.indices.emplace(TechLayerId{id.entity()}.packed(), static_cast<int32_t>(inputs.layers.size()));
-    auto& spec = inputs.layers.emplace_back(horizontal, pitch, std::max(0., double(spacing)), std::max(0., double(width)));
+    auto& spec = inputs.layers.emplace_back(horizontal, double(pitch), double(spacing), double(width));
     int preferred = 0;
     physical.design().floorplanStorage().forEachTrackGrid(id, [&](auto, const DesignTrackGrid& tracks) {
       if (tracks.axis != (horizontal ? DesignAxis::kY : DesignAxis::kX)) return;
@@ -88,11 +79,6 @@ void readLayers(const PhysicalDesignService& physical, irt::FastEgrInitConfig& c
   }
 }
 
-bool isPad(LibraryCellMasterType type)
-{
-  return type >= LibraryCellMasterType::kPad && type <= LibraryCellMasterType::kPadAreaIo;
-}
-
 bool isRoutable(const PhysicalDesignService& physical, DesignNetId id, const DesignNet& net)
 {
   if (net.use == DesignSignalUse::kClock || net.use == DesignSignalUse::kPower || net.use == DesignSignalUse::kGround)
@@ -101,7 +87,7 @@ bool isRoutable(const PhysicalDesignService& physical, DesignNetId id, const Des
   const auto& nl = design.netlistStorage();
   const auto terms = nl.instanceTerms(id);
   const auto ports = nl.blockTerms(id);
-  if (terms.size() == 1 && ports.size() == 1 && isPad(physical.master(nl.instance(nl.instanceTerm(terms.front()).instance).master).type))
+  if (terms.size() == 1 && ports.size() == 1 && egr_detail::isPad(physical.master(nl.instance(nl.instanceTerm(terms.front()).instance).master).type))
     return false;
   int count = 0;
   for (const auto term : terms)
@@ -151,7 +137,6 @@ void readMaster(const PhysicalDesignService& physical, const SupplyInputs& input
 void readObstacles(const PhysicalDesignService& physical, SupplyInputs& inputs, irt::FastEgrNetlist& netlist)
 {
   const auto& design = physical.design();
-  const auto& routing = design.routingStorage();
   const auto& nl = design.netlistStorage();
   const auto append = [&](TechLayerId layer, Rect rect) { inputs.append(layer, rect); };
   auto fixed = geometryVisitor(append);
@@ -166,19 +151,8 @@ void readObstacles(const PhysicalDesignService& physical, SupplyInputs& inputs, 
   };
   const auto pg_metal = geometryVisitor([&](TechLayerId layer, Rect rect) { inputs.append(layer, rect, false, true); });
   const auto appendNetGeometry = [&](DesignNetId id, bool pg = false) {
-    routing.forEachNetGeometry(
-        id, {.rectangle = [&](const auto& shape) { inputs.append(TechLayerId{shape.layer.entity()}, shape.rectangle, false, pg); },
-             .polygon =
-                 [&](const auto& polygon) {
-                   for (auto rect : decomposePolygonToRectangles(polygon.points))
-                     inputs.append(TechLayerId{polygon.layer.entity()}, rect, false, pg);
-                 },
-             .via =
-                 [&](const auto& shape) {
-                   for (auto origin : shape.origins)
-                     visitViaPlacement(physical, {.tech_via = shape.tech_via, .design_via = shape.design_via,
-                                                  .origin = origin, .orientation = shape.orientation}, pg ? pg_metal : fixed);
-                 }});
+    egr_detail::visitNetGeometry(physical, id, [&](TechLayerId layer, Rect rect) { inputs.append(layer, rect, false, pg); },
+                                 [&](const PhysicalViaPlacement& placement) { visitViaPlacement(physical, placement, pg ? pg_metal : fixed); });
   };
   physical.forEachSpecialNet([&](auto id, const auto& net) {
     const bool pg = net.use == DesignSignalUse::kPower || net.use == DesignSignalUse::kGround || isPgName(net.name);
@@ -203,10 +177,10 @@ void readObstacles(const PhysicalDesignService& physical, SupplyInputs& inputs, 
   std::unordered_map<uint64_t, std::unordered_map<DesignOrientation, size_t>> master_ids;
   physical.forEachInstance([&](auto id, const auto& inst, auto terms) {
     const auto type = physical.master(inst.master).type;
-    const bool block = type >= LibraryCellMasterType::kBlock && type <= LibraryCellMasterType::kBlockSoft;
+    const bool block = egr_detail::isBlock(type);
     const auto status = inst.placement_status;
     if (status != DesignPlacementStatus::kFixed && status != DesignPlacementStatus::kCover
-        && !(status == DesignPlacementStatus::kPlaced && (block || isPad(type)))) {
+        && !(status == DesignPlacementStatus::kPlaced && (block || egr_detail::isPad(type)))) {
       auto [it, inserted] = master_ids[inst.master.packed()].try_emplace(inst.orientation, netlist.masters.size());
       if (inserted) readMaster(physical, inputs, inst, netlist.masters.emplace_back());
       ++netlist.masters[it->second].instances;

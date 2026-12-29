@@ -6,6 +6,7 @@
 #include <optional>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -73,21 +74,37 @@ int32_t effectiveMinWidth(const eccdb::TechRoutingLayer& tech_layer)
   return (tech_layer.flags & eccdb::TechRoutingLayerFlag::kHasMinWidth) != 0 ? tech_layer.min_width : tech_layer.width;
 }
 
-void wrapTrackAxisFromEccdb(RoutingLayer& routing_layer, const eccdb::TechRoutingLayer& tech_layer)
+void wrapTrackAxisFromEccdb(RoutingLayer& routing_layer, const eccdb::TechRoutingLayer& tech_layer,
+                            eccdb::TechRoutingLayerId layer_id, const eccdb::DesignStore& design)
 {
-  // iDB lef_read defaults a missing OFFSET to pitch/2. EccDB stores the omitted
-  // clause as offset_form=kNone and offset=0; apply the same default here.
-  const int32_t offset_x = tech_layer.offset_form == eccdb::TechRoutingAxisValueForm::kNone ? tech_layer.pitch_x / 2 : tech_layer.offset_x;
-  const int32_t offset_y = tech_layer.offset_form == eccdb::TechRoutingAxisValueForm::kNone ? tech_layer.pitch_y / 2 : tech_layer.offset_y;
-  ScaleAxis& track_axis = routing_layer.get_track_axis();
-  ScaleGrid x_track_grid;
-  x_track_grid.set_start_line(offset_x);
-  x_track_grid.set_step_length(tech_layer.pitch_x);
-  track_axis.get_x_grid_list().push_back(x_track_grid);
-  ScaleGrid y_track_grid;
-  y_track_grid.set_start_line(offset_y);
-  y_track_grid.set_step_length(tech_layer.pitch_y);
-  track_axis.get_y_grid_list().push_back(y_track_grid);
+  // Defer expansion of finite DEF runs until DataManager clips them to the die.
+  for (bool x : {true, false}) {
+    const auto axis = x ? eccdb::DesignAxis::kX : eccdb::DesignAxis::kY;
+    const int32_t pitch = x ? tech_layer.pitch_x : tech_layer.pitch_y;
+    std::vector<ScaleGrid> runs;
+    design.floorplanStorage().forEachTrackGrid(layer_id, [&](auto, const eccdb::DesignTrackGrid& grid) {
+      if (grid.axis != axis || grid.track_count == 0 || (grid.track_count > 1 && grid.step <= 0))
+        return;
+      const int32_t step = grid.step > 0 ? grid.step : std::max(1, pitch);
+      const int64_t intervals = grid.track_count - 1;
+      const int64_t end = grid.start + intervals * step;
+      if (intervals > INT32_MAX || end > INT32_MAX)
+        throw std::overflow_error("Track grid exceeds coordinate range");
+      auto& run = runs.emplace_back();
+      run.set_start_line(grid.start);
+      run.set_step_length(step);
+      run.set_step_num(static_cast<int32_t>(intervals));
+      run.set_end_line(static_cast<int32_t>(end));
+    });
+    const bool finite = !runs.empty();
+    if (!finite) {
+      const int32_t offset = x ? tech_layer.offset_x : tech_layer.offset_y;
+      auto& pattern = runs.emplace_back();
+      pattern.set_start_line(tech_layer.offset_form == eccdb::TechRoutingAxisValueForm::kNone ? pitch / 2 : offset);
+      pattern.set_step_length(pitch);
+    }
+    routing_layer.get_track_axis().setTrackSource(x, std::move(runs), finite);
+  }
 }
 
 void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRoutingLayerId layer_id, const eccdb::TechStore& tech)
@@ -300,7 +317,7 @@ void wrapTechnology(Database& database, const eccdb::DesignStore& design, const 
       routing_layer.set_layer_order(index->order);
       routing_layer.set_layer_name(tech.layerInfo(layer).name);
       routing_layer.set_prefer_direction(directionFromTech(tech_layer.direction));
-      wrapTrackAxisFromEccdb(routing_layer, tech_layer);
+      wrapTrackAxisFromEccdb(routing_layer, tech_layer, routing_id, design);
       wrapRoutingDesignRuleFromEccdb(routing_layer, routing_id, tech);
       routing_layer_list.push_back(std::move(routing_layer));
     } else if (index->cut) {

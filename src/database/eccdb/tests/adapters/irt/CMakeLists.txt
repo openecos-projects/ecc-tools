@@ -16,6 +16,7 @@ target_link_libraries(irt_adapter_differential_test
     irt_interface
     eccdb_irt_adapter
     irt_data_manager
+    irt_early_router
     irt_source
     idrc_interface
     eccdb_idrc_adapter

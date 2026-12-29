@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -146,28 +147,29 @@ eccdb::TechRoutingLayerId requireEccdbRoutingLayer(eccdb::TechRoutingLayerId lay
 void EccdbRtDesignSource::outputTrackGrid(Database& database)
 {
   auto& routing_layers = database.get_routing_layer_list();
-  std::vector<eccdb::DesignTrackGrid> replacements;
-  for (int32_t index = static_cast<int32_t>(routing_layers.size()) - 1; index >= 0; --index) {
-    const auto& name = routing_layers[static_cast<std::size_t>(index)].get_layer_name();
+  eccdb::FloorplanService floorplan{databaseContext()};
+  for (auto& routing_layer : std::views::reverse(routing_layers)) {
+    const auto& name = routing_layer.get_layer_name();
     const auto layer = requireEccdbRoutingLayer(findEccdbRoutingLayer(*_tech, name), name);
-    auto& axis = routing_layers[static_cast<std::size_t>(index)].get_track_axis();
-    for (const ScaleGrid& grid : axis.get_x_grid_list()) {
-      replacements.push_back(eccdb::DesignTrackGrid{.axis = eccdb::DesignAxis::kX,
-                                                            .start = grid.get_start_line(),
-                                                            .track_count = static_cast<uint32_t>(grid.get_step_num() + 1),
-                                                            .step = grid.get_step_length(),
-                                                            .layers = {layer}});
-    }
-    for (const ScaleGrid& grid : axis.get_y_grid_list()) {
-      replacements.push_back(eccdb::DesignTrackGrid{.axis = eccdb::DesignAxis::kY,
-                                                            .start = grid.get_start_line(),
-                                                            .track_count = static_cast<uint32_t>(grid.get_step_num() + 1),
-                                                            .step = grid.get_step_length(),
-                                                            .layers = {layer}});
-    }
+    // Keep the original DEF statements, including shared layers, masks and off-die tracks.
+    const auto backfill = [&](eccdb::DesignAxis axis, const std::vector<ScaleGrid>& grids) {
+      bool present = false;
+      _design->floorplanStorage().forEachTrackGrid(layer, [&](auto, const eccdb::DesignTrackGrid& grid) {
+        present |= grid.axis == axis;
+      });
+      if (present)
+        return;
+      for (const auto& grid : grids) {
+        static_cast<void>(floorplan.createTrackGrid({.axis = axis,
+                                                     .start = grid.get_start_line(),
+                                                     .track_count = static_cast<uint32_t>(grid.get_step_num()) + 1,
+                                                     .step = grid.get_step_length(),
+                                                     .layers = {layer}}));
+      }
+    };
+    backfill(eccdb::DesignAxis::kX, routing_layer.getXTrackGridList());
+    backfill(eccdb::DesignAxis::kY, routing_layer.getYTrackGridList());
   }
-
-  static_cast<void>(eccdb::FloorplanService{databaseContext()}.replaceTrackGrids(std::move(replacements)));
 }
 
 void EccdbRtDesignSource::outputGCellGrid(Database& database)
@@ -293,10 +295,10 @@ void EccdbRtDesignSource::outputNetList(DataManager& results, const std::unorder
             if (segment.hasValidViaMaster()) {
               const auto& via_master_idx = segment.get_via_master_idx();
               const int32_t via_idx = via_master_idx.get_via_idx();
-              if (via_master_idx.get_below_layer_idx() == below_layer && via_idx >= 0
-                  && via_idx < static_cast<int32_t>(layer_vias[static_cast<std::size_t>(below_layer)].size())) {
-                via_index = static_cast<std::size_t>(via_idx);
+              if (via_master_idx.get_below_layer_idx() != below_layer || static_cast<std::size_t>(via_idx) >= layer_vias[below_layer].size()) {
+                throw std::runtime_error("iRT output invalid explicit via master for layer " + std::to_string(below_layer));
               }
+              via_index = static_cast<std::size_t>(via_idx);
             }
             const auto& via = requireVia(static_cast<std::size_t>(below_layer), via_index);
             // Keep the existing iRT/IDB writeback convention: a via shape is

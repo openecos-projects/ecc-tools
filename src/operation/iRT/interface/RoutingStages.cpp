@@ -243,15 +243,48 @@ class CheckpointIO
   }
 };
 
+uint64_t technologyFingerprint(Database& db, const Config& config)
+{
+  uint64_t hash = 14695981039346656037ULL;
+  const auto append = [&](uint64_t value) {
+    for (int i = 0; i < 8; ++i) {
+      hash ^= value & 255;
+      hash *= 1099511628211ULL;
+      value >>= 8;
+    }
+  };
+  const auto axis = [&](const ScaleAxis& tracks) {
+    for (const auto* grids : {&tracks.get_x_grid_list(), &tracks.get_y_grid_list()}) {
+      std::set<std::array<int32_t, 3>> runs;
+      for (const auto& grid : *grids)
+        runs.insert({grid.get_start_line(), grid.get_step_length(), grid.get_step_num()});
+      append(runs.size());
+      for (const auto& run : runs)
+        for (int32_t value : run)
+          append(value);
+    }
+  };
+  append(config.bottom_routing_layer_idx);
+  append(config.top_routing_layer_idx);
+  append(db.get_routing_layer_list().size());
+  for (auto& layer : db.get_routing_layer_list()) {
+    append(layer.get_layer_idx());
+    append(layer.get_layer_order());
+    append(static_cast<uint32_t>(layer.get_prefer_direction()));
+    axis(layer.get_track_axis());
+  }
+  axis(db.get_gcell_axis());
+  return hash;
+}
+
 template <typename IO>
-void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config)
+void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config, uint32_t version = 4)
 {
   uint64_t pin_count = 0;
   for (auto& net : db.get_net_list()) {
     pin_count += net.get_pin_list().size();
   }
   constexpr uint64_t magic = 0x54504b4354524345;
-  constexpr uint32_t version = 1;
   constexpr int32_t kCheckpointMultiAPMode = 2;
   const auto& die = db.get_die().get_real_rect();
   if (io.value(magic) != magic || io.value(version) != version || io.value(stage) != stage
@@ -263,6 +296,9 @@ void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config
       || io.value(kCheckpointMultiAPMode) != kCheckpointMultiAPMode) {
     io.fail("stage, version, or design fingerprint mismatch");
   }
+  const auto fingerprint = technologyFingerprint(db, config);
+  if (io.value(fingerprint) != fingerprint)
+    io.fail("routing technology fingerprint mismatch");
 }
 
 template <typename IO>
@@ -365,6 +401,12 @@ void checkpointAccessPoint(IO& io, AccessPoint& ap)
   checkpointCoord(io, ap.get_grid_coord());
   const auto layer = io.value(ap.get_layer_idx());
   const auto pin = io.value(ap.get_pin_idx());
+  const auto tier = io.value(static_cast<uint8_t>(ap.get_landing_tier()));
+  if constexpr (IO::reading) {
+    if (tier > static_cast<uint8_t>(PALandingTier::kUncertifiedFallback))
+      io.fail("invalid landing tier");
+    ap.set_landing_tier(static_cast<PALandingTier>(tier));
+  }
   double cost = ap.get_init_cost();
   checkpointScalar(io, cost);
   checkpointVector(io, ap.get_candidate_via_list(), 8, checkpointVia<IO>);
@@ -557,6 +599,19 @@ void checkpointDRPayload(IO& io, DRCheckpointStage stage, DRModelResult& result,
   };
   flag(metadata.initial_routing);
   flag(metadata.clean_multi_ap_active);
+  auto& unlocked = metadata.unlocked_conflict_pins;
+  std::vector<std::pair<int32_t, int32_t>> indices(unlocked.begin(), unlocked.end());
+  checkpointVector(io, indices, 8, [](IO& in, auto& pair) {
+    checkpointScalar(in, pair.first);
+    checkpointScalar(in, pair.second);
+  });
+  if constexpr (IO::reading) {
+    auto& nets = RTDM.getDatabase().get_net_list();
+    for (auto [net, pin] : indices) {
+      if (net < 0 || size_t(net) >= nets.size() || pin < 0 || size_t(pin) >= nets[net].get_pin_list().size() || !unlocked.emplace(net, pin).second)
+        io.fail("invalid unlocked pin");
+    }
+  }
   flag(metadata.pre_cleaned);
   flag(metadata.clean_verified_connectivity);
   flag(metadata.residual_verified_connectivity);
@@ -569,6 +624,19 @@ void checkpointDRPayload(IO& io, DRCheckpointStage stage, DRModelResult& result,
   }
   checkpointRoutes(io, result.get_net_detailed_result_map());
   checkpointPatches(io, result.get_net_detailed_patch_map());
+  checkpointMap(io, result.get_net_pin_access_override_map(), [](IO& stream, auto& list) {
+    int32_t previous = -1;
+    checkpointVector(stream, list, 24, [&](IO& in, DRPinAccessOverride& entry) {
+      checkpointScalar(in, entry.pin_idx);
+      checkpointLayerCoord(in, entry.coord);
+      checkpointVia(in, entry.via_master_idx);
+      if (entry.pin_idx <= previous)
+        in.fail("unordered pin overrides");
+      previous = entry.pin_idx;
+    });
+    if (list.empty())
+      stream.fail("empty pin override list");
+  });
   checkpointVector(io, result.get_route_violation_list(), 58, checkpointViolation<IO>);
   checkpointDRSummaries(io, summary);
   if (middle_clean) {
@@ -600,7 +668,14 @@ void checkpointPayload(IO& io, CheckpointStage stage, Database& db)
         }
         checkpointAccessPoint(io, pin.get_access_point());
         auto& candidates = pin.get_candidate_access_point_list();
-        checkpointVector(io, candidates, 40, checkpointAccessPoint<IO>);
+        checkpointVector(io, candidates, 41, checkpointAccessPoint<IO>);
+        checkpointVector(io, pin.get_conflict_candidate_access_point_list(), 41, checkpointAccessPoint<IO>);
+        const auto risk = io.value(static_cast<uint8_t>(pin.get_pa_conflict_risk()));
+        if constexpr (IO::reading) {
+          if (risk > 1)
+            io.fail("invalid pin risk flag");
+          pin.set_pa_conflict_risk(risk);
+        }
         const auto early = io.value(static_cast<uint64_t>(pin.get_early_candidate_access_point_count()));
         if constexpr (IO::reading) {
           if (early > candidates.size()) {
@@ -780,7 +855,7 @@ void RTInterface::saveDRCheckpoint(const std::filesystem::path& directory, DRChe
 {
   auto& db = RTDM.getDatabase();
   saveCheckpoint(directory / checkpointName(stage), [&](auto& io) {
-    checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig());
+    checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig(), 5);
     checkpointDRPayload(io, stage, result, db.get_summary(), metadata, middle);
   });
 }
@@ -790,7 +865,7 @@ DRCheckpointMetadata RTInterface::loadDRCheckpoint(const std::filesystem::path& 
 {
   auto& db = RTDM.getDatabase();
   CheckpointIO<true> io(directory / checkpointName(stage));
-  checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig());
+  checkpointHeader(io, static_cast<uint32_t>(stage), db, RTDM.getConfig(), 5);
   DRCheckpointMetadata metadata;
   checkpointDRPayload(io, stage, result, db.get_summary(), metadata, middle);
   io.finish();
@@ -801,6 +876,134 @@ DRCheckpointMetadata RTInterface::loadDRCheckpoint(const std::filesystem::path& 
     result.invalidateFullRouteViolations();
   }
   return metadata;
+}
+
+void RTInterface::initStageServices(bool needs_topology)
+{
+  if (needs_topology) {
+    RTTB.init();
+    _topo_initialized = true;
+  }
+  RTGP.init();
+  _drc_engine_initialized = true;
+  RTDE.init();
+}
+
+void RTInterface::destroyStageServices()
+{
+  if (_topo_initialized) {
+    RTTB.destroy();
+    _topo_initialized = false;
+  }
+  RTGP.destroy();
+  RTDE.destroy();
+  _drc_engine_initialized = false;
+}
+
+void RTInterface::runPinAccess()
+{
+  PinAccessor::initInst();
+  RTPA.access();
+  PinAccessor::destroyInst();
+  RTUTIL.releaseMemory("PinAccessor");
+  initNetSteinerLengthMap();
+}
+
+void RTInterface::runTrackAssignment()
+{
+  TARouter::initInst();
+  RTTR.route();
+  RTDM.getDatabase().get_summary().ta_measured = true;
+  TARouter::destroyInst();
+  RTUTIL.releaseMemory("TARouter");
+}
+
+void RTInterface::runSpacingOptimization()
+{
+  SpacingOptimizer::initInst();
+  RTSO.optimize();
+  SpacingOptimizer::destroyInst();
+  RTUTIL.releaseMemory("SpacingOptimizer");
+  ViolationReporter::initInst();
+  RTVR.report();
+  RTDM.getDatabase().get_summary().vr_measured = true;
+  ViolationReporter::destroyInst();
+}
+
+bool RTInterface::initAndRunGlobalRouteResident(std::map<std::string, std::any> config_map)
+{
+  try {
+    initRT(config_map);
+    _resident_config_map = std::move(config_map);
+    initStageServices(true);
+    runPinAccess();
+    initRegionRoute();
+    GlobalRouter::initInst();
+    if (!RTGR.route()) {
+      abortRT();
+      return false;
+    }
+    _resident_gr_active = true;
+    return true;
+  } catch (...) {
+    abortRT();
+    throw;
+  }
+}
+
+bool RTInterface::finishDetailedRouteFromResidentGr(const std::unordered_map<std::string, GRTree>& preserved_trees,
+                                                    bool netlist_or_placement_mutated)
+{
+  if (!_resident_gr_active) {
+    return false;
+  }
+
+  try {
+    bool completed = true;
+    if (netlist_or_placement_mutated) {
+      // Reproject the changed design through the attached source before reusing guides.
+      auto config = std::move(_resident_config_map);
+      abortResidentGlobalRoute();
+      initRT(std::move(config));
+      initStageServices(true);
+      runPinAccess();
+      initRegionRoute();
+      GlobalRouter::initInst();
+      completed = RTGR.routeWithPreservedGuides(preserved_trees);
+    } else {
+      RTGR.uploadGRResultPublic();
+    }
+    _resident_gr_active = false;
+    _resident_config_map.clear();
+    GlobalRouter::destroyInst();
+    RTUTIL.releaseMemory("GlobalRouter");
+
+    if (completed) {
+      runTrackAssignment();
+      DetailedRouter::initInst();
+      completed = RTDR.route();
+      DetailedRouter::destroyInst();
+      RTUTIL.releaseMemory("DetailedRouter");
+    }
+    if (completed) {
+      RTDM.releaseAfterDR();
+      runSpacingOptimization();
+      _eco_routing_succeeded = true;
+    }
+    destroyStageServices();
+    destroyRT(completed);
+    return completed;
+  } catch (...) {
+    abortRT();
+    throw;
+  }
+}
+
+void RTInterface::abortResidentGlobalRoute()
+{
+  if (_resident_gr_active) {
+    abortRT();
+  }
 }
 
 bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, std::string& evidence, bool export_overflow_maps)
@@ -862,25 +1065,13 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
   const auto load = [&](CheckpointStage stage) { loadStageCheckpoint(checkpoint_dir, stage, db, config); };
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
-  if (needs_topology) {
-    RTTB.init();
-    _topo_initialized = true;
-  }
-  RTGP.init();
-  _drc_engine_initialized = true;
-  RTDE.init();
+  initStageServices(needs_topology);
   struct StageServices
   {
     RTInterface& router;
     ~StageServices()
     {
-      if (router._topo_initialized) {
-        RTTB.destroy();
-        router._topo_initialized = false;
-      }
-      RTGP.destroy();
-      RTDE.destroy();
-      router._drc_engine_initialized = false;
+      router.destroyStageServices();
     }
   };
   std::optional<StageServices> stage_services(std::in_place, *this);
@@ -902,11 +1093,7 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
 
   bool completed = true;
   if (start == kPinAccess) {
-    PinAccessor::initInst();
-    RTPA.access();
-    PinAccessor::destroyInst();
-    RTUTIL.releaseMemory("PinAccessor");
-    initNetSteinerLengthMap();
+    runPinAccess();
     save(CheckpointStage::kPA);
   }
   if (needs_topology && stop > kPinAccess) {
@@ -939,11 +1126,7 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
     }
   }
   if (!bboxes && completed && start <= kTrackAssign && stop >= kTrackAssign) {
-    TARouter::initInst();
-    RTTR.route();
-    RTDM.getDatabase().get_summary().ta_measured = true;
-    TARouter::destroyInst();
-    RTUTIL.releaseMemory("TARouter");
+    runTrackAssignment();
     save(CheckpointStage::kTA);
   }
   if (!bboxes && completed && start <= kDRDone && stop >= kDRIter1) {
@@ -968,14 +1151,7 @@ bool RTInterface::runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, 
     RTLOG.info(Loc::current(), "Diagnostic stop after ", kRoutingStages[stop].diagnostic_name, " (ECC_RT_STOP_AFTER=", config.stop_after_stage, ")");
   }
   if (!bboxes && completed && stop == kEnd) {
-    SpacingOptimizer::initInst();
-    RTSO.optimize();
-    SpacingOptimizer::destroyInst();
-    RTUTIL.releaseMemory("SpacingOptimizer");
-    ViolationReporter::initInst();
-    RTVR.report();
-    RTDM.getDatabase().get_summary().vr_measured = true;
-    ViolationReporter::destroyInst();
+    runSpacingOptimization();
   }
 
   stage_services.reset();

@@ -35,6 +35,10 @@
 #include "DRCInterface.hpp"
 #include "IdrcWrappedDatabaseCompare.h"
 #include "IrtWrappedDatabaseCompare.h"
+#include "ExactEgr.hpp"
+#include "FastEgr.hpp"
+#include "adapters/irt/NativeExactEgr.h"
+#include "adapters/irt/NativeFastEgr.h"
 #include "ViaMaster.hpp"
 #include "adapters/idrc/DRCInterfaceEccdb.h"
 #include "adapters/irt/RTInterfaceEccdb.h"
@@ -1104,6 +1108,110 @@ TEST(EarlyRouteCongestion, ExportsNativeGridWithoutCsv)
   }
 }
 
+TEST(Routing, NativeExactAndFastEgr)
+{
+  TemporaryWorkspace workspace;
+  const auto lef = workspace.path("native.lef");
+  const auto def = workspace.path("native.def");
+  writeText(lef, kGeneratedViaLef);
+  std::string text{kWritebackDef};
+  const std::string original = "+ ROUTED M1 ( 200 200 ) ( 400 200 )";
+  text.replace(text.find(original), original.size(), "+ FIXED M1 ( 200 200 ) ( 400 200 ) VIA12");
+  writeText(def, text);
+  EccdbDesignFixture fixture(lef, def);
+  eccdb::DatabaseContext context(fixture.technology, fixture.library, fixture.design);
+  const auto revision = context.revision();
+  ExactEgrConfig config;
+  config.num_threads = 1;
+  config.skip_bottom_layer = false;
+  const auto spec = eccdb::adapters::extractExactEgrSpec(context, config);
+  EXPECT_EQ(spec.row_height, 400);
+  ASSERT_EQ(spec.layers.size(), 2u);
+  ASSERT_EQ(spec.layers[0].track_grids.size(), 1u);
+  EXPECT_TRUE(spec.layers[0].track_grids[0].horizontal);
+  EXPECT_EQ(spec.layers[0].track_grids[0].count, 10);
+  EXPECT_EQ(spec.layers[0].track_grids[0].start, 100);
+  ASSERT_EQ(spec.nets.size(), 2u);
+  const auto partial = std::ranges::find(spec.nets, "a_net", &ExactEgrNetSpec::name);
+  ASSERT_NE(partial, spec.nets.end());
+  EXPECT_TRUE(partial->has_fixed_preroute);
+  EXPECT_FALSE(partial->is_fixed_routed);
+  ASSERT_EQ(partial->fixed_vias.size(), 1u);
+  EXPECT_EQ(partial->fixed_vias.front().bottom_box.xl, 320);
+  ASSERT_EQ(partial->pins.size(), 2u);
+  const auto driver = std::ranges::find(partial->pins, true, &ExactEgrPinSpec::is_driver);
+  ASSERT_NE(driver, partial->pins.end());
+  EXPECT_EQ(driver->name, "A");
+  EXPECT_FALSE(driver->shapes.empty());
+  auto session = ExactEgrSession::fromSpec(spec, config);
+  const auto summary = session->buildInitial();
+  EXPECT_EQ(summary.total_nets, 2);
+  EXPECT_TRUE(session->verifyUsageZeroDrift());
+  EXPECT_EQ(session->totalOverflowTracks(), session->queryCongestion().total_overflow_tracks);
+
+  FastEgrInitConfig fast_config;
+  fast_config.num_threads = 1;
+  fast_config.grid_spec.nx = fast_config.grid_spec.ny = 2;
+  const auto fast = eccdb::adapters::makeFastEgr(context, fast_config);
+  EXPECT_EQ(fast->get_bottom_layer_pitch(), 200);
+  EXPECT_EQ(fast->get_active_h_layers(), 1);
+  EXPECT_EQ(fast->get_active_v_layers(), 1);
+  EXPECT_EQ(context.revision(), revision);
+}
+
+TEST(Routing, FiniteTracksAndCheckpointFingerprint)
+{
+  TemporaryWorkspace workspace;
+  const auto lef = workspace.path("tracks.lef");
+  const auto def = workspace.path("tracks.def");
+  writeText(lef, kGeneratedViaLef);
+  std::string text{kWritebackDef};
+  const std::string original = "TRACKS Y 100 DO 10 STEP 200 LAYER M1 ;";
+  text.replace(text.find(original), original.size(), "TRACKS Y -200 DO 5 STEP 200 LAYER M1 ;\nTRACKS Y 1300 DO 1 STEP 200 LAYER M1 ;");
+  writeText(def, text);
+  EccdbDesignFixture fixture(lef, def);
+  eccdb::DatabaseContext context(fixture.technology, fixture.library, fixture.design);
+  eccdb::adapters::bindRtSource(RTI, &context);
+  const RtSessionCleanup cleanup;
+  RTI.initRT(buildOnlyConfig(workspace.path("run")));
+  auto& db = RTDM.getDatabase();
+  auto& axis = db.get_routing_layer_list().at(rtRoutingLayerIndex("M1")).get_track_axis();
+  EXPECT_EQ(axis.get_y_scale_list(), (std::vector<int32_t>{200, 400, 600, 1300}));
+  EXPECT_FALSE(axis.get_x_scale_list().empty());
+  const auto& via = db.get_layer_via_master_list().front().front();
+  EXPECT_TRUE(via.fitsInDie({80, 1920}));
+  EXPECT_FALSE(via.fitsInDie({79, 1920}));
+
+  auto& pin = db.get_net_list().front().get_pin_list().front();
+  pin.get_access_point().set_landing_tier(PALandingTier::kCutInPin);
+  pin.set_pa_conflict_risk(true);
+  pin.set_conflict_candidate_access_point_list({pin.get_access_point()});
+  const auto dir = workspace.path("run");
+  const auto stage = RTInterface::CheckpointStage::kPA;
+  RTI.saveStageCheckpoint(dir, stage, db, RTDM.getConfig());
+  pin.set_pa_conflict_risk(false);
+  pin.set_conflict_candidate_access_point_list({});
+  RTI.loadStageCheckpoint(dir, stage, db, RTDM.getConfig());
+  EXPECT_TRUE(pin.get_pa_conflict_risk());
+  ASSERT_EQ(pin.get_conflict_candidate_access_point_list().size(), 1u);
+  EXPECT_EQ(pin.get_conflict_candidate_access_point_list().front().get_landing_tier(), PALandingTier::kCutInPin);
+  auto& runs = axis.get_y_grid_list();
+  std::reverse(runs.begin(), runs.end());
+  EXPECT_NO_THROW(RTI.loadStageCheckpoint(dir, stage, db, RTDM.getConfig()));
+  runs.front().set_start_line(1350);
+  EXPECT_THROW(RTI.loadStageCheckpoint(dir, stage, db, RTDM.getConfig()), std::runtime_error);
+
+  const auto& floorplan = fixture.design.floorplanStorage();
+  const auto original_ids = floorplan.trackGrids();
+  RTI.outputTrackGrid();
+  for (auto id : original_ids)
+    EXPECT_TRUE(floorplan.contains(id));
+  EXPECT_EQ(floorplan.trackGrids().size(), original_ids.size() + 2);
+  const auto revision = context.revision();
+  RTI.outputTrackGrid();
+  EXPECT_EQ(context.revision(), revision);
+}
+
 TEST(Wrap, NativeEccdbPreservesNetDeclarationOrder)
 {
   TemporaryWorkspace workspace;
@@ -1288,6 +1396,10 @@ TEST(Writeback, InvalidLaterNetLeavesAllPublishedRoutesIntact)
   segments.emplace_back(LayerCoord{1200, 400, m1}, LayerCoord{1200, 400, rtRoutingLayerIndex("M2")})
       .set_via_master_idx(ViaMasterIdx{m1, via_idx});
   expectRollback("iRT output VIA must resolve exactly once in EccDB: missing_via");
+  segments.back().set_via_master_idx(ViaMasterIdx{m1, via_idx + 1});
+  expectRollback("iRT output invalid explicit via master for layer " + std::to_string(m1));
+  segments.back().set_via_master_idx(ViaMasterIdx{m1 + 1, 0});
+  expectRollback("iRT output invalid explicit via master for layer " + std::to_string(m1));
 
   segments.pop_back();
   EXPECT_NO_THROW(RTI.outputNetList());

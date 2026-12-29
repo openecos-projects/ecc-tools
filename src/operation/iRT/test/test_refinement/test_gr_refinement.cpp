@@ -33,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -243,14 +244,14 @@ void testBaseGlobalRouterThreadParity()
     return grid;
   };
   db.set_micron_dbu(1000);
-  db.get_gcell_axis().get_x_grid_list().push_back(scale(x_size));
-  db.get_gcell_axis().get_y_grid_list().push_back(scale(y_size));
+  db.get_gcell_axis().set_x_grid_list({scale(x_size)});
+  db.get_gcell_axis().set_y_grid_list({scale(y_size)});
   db.get_routing_layer_list().resize(3);
   for (auto& layer : db.get_routing_layer_list()) {
     auto pitch = scale(10);
     pitch.set_step_length(1);
     pitch.set_end_line(10);
-    layer.get_track_axis().get_x_grid_list().push_back(pitch);
+    layer.get_track_axis().set_x_grid_list({pitch});
   }
   db.get_gcell_map().init(x_size, y_size);
   GRGridGraph grid;
@@ -552,6 +553,35 @@ END DESIGN
   std::cout << "PASS: Dirty-net ECO removes stale ROUTED wire and preserves the clean route\n";
 }
 
+void testResidentGlobalRoute(eccdb::DatabaseContext& context, const std::filesystem::path& work)
+{
+  const std::map<std::string, std::any> config{{"-temp_directory_path", (work / "resident").string()}, {"-thread_number", 1}};
+  const auto revision = context.revision();
+  assert(!RTI.finishDetailedRouteFromResidentGr({}, false));
+  assert(RTI.initAndRunGlobalRouteResident(config));
+  assert(RTI.hasResidentGlobalRoute() && GlobalRouter::hasInst());
+  RTI.abortResidentGlobalRoute();
+  assert(!RTI.hasResidentGlobalRoute() && !GlobalRouter::hasInst() && !DataManager::hasInst());
+  assert(context.revision() == revision);
+
+  for (bool rebuild : {false, true}) {
+    assert(RTI.initAndRunGlobalRouteResident(config));
+    assert(RTGR.netList().size() == 1);
+    const auto summary = RTI.summary().la_summary;
+    RTGR.uploadGRResultPublic();
+    assert(summary.total_wire_length > 0 && RTI.summary().la_summary.total_wire_length == summary.total_wire_length);
+    assert(RTI.summary().la_summary.total_via_num == summary.total_via_num);
+    auto& net = RTGR.netList().front();
+    assert(RTGR.incrementalRerouteNet(net));
+    assert(grTreeConnected(net.get_pin_list(), net.get_tree()));
+    std::unordered_map<std::string, GRTree> guides{{net.get_origin_net()->get_net_name(), net.get_tree()}};
+    assert(RTI.finishDetailedRouteFromResidentGr(guides, rebuild));
+    assert(!RTI.hasResidentGlobalRoute() && !GlobalRouter::hasInst() && !DataManager::hasInst());
+    const auto id = context.design().netlistStorage().findRegularNet("n0");
+    assert(!context.design().routingStorage().wireIds(id).empty());
+  }
+}
+
 void testFastGRProbe(const std::filesystem::path& work)
 {
   const auto lef = work / "probe.lef";
@@ -601,6 +631,8 @@ END DESIGN
   assert(stages.find("GR maze overflow") == std::string::npos);
   assert(stages.find("GR cleanup") == std::string::npos);
   std::cout << "PASS: Fast regional GR routes around blockages without a checkpoint\n";
+  unsetenv("ECC_RT_STOP_AFTER");
+  testResidentGlobalRoute(database.context(), work);
 }
 
 void testBaseGR()
@@ -643,8 +675,8 @@ void testBaseGR()
   };
   db.set_micron_dbu(cell_size);
   db.get_die().set_real_rect({0, 0, x_size * cell_size, y_size * cell_size});
-  db.get_gcell_axis().get_x_grid_list().push_back(scale(cell_size, x_size));
-  db.get_gcell_axis().get_y_grid_list().push_back(scale(cell_size, y_size));
+  db.get_gcell_axis().set_x_grid_list({scale(cell_size, x_size)});
+  db.get_gcell_axis().set_y_grid_list({scale(cell_size, y_size)});
   auto& gcells = db.get_gcell_map();
   gcells.init(x_size, y_size);
   for (int x = 0; x < x_size; ++x) {
@@ -655,9 +687,9 @@ void testBaseGR()
   auto& layers = db.get_routing_layer_list();
   layers.resize(2);
   layers[0].set_prefer_direction(Direction::kHorizontal);
-  layers[0].get_track_axis().get_y_grid_list().push_back(scale(333, 3 * y_size - 1, 167));
+  layers[0].get_track_axis().set_y_grid_list({scale(333, 3 * y_size - 1, 167)});
   layers[1].set_prefer_direction(Direction::kVertical);
-  layers[1].get_track_axis().get_x_grid_list().push_back(scale(333, 3 * x_size - 1, 167));
+  layers[1].get_track_axis().set_x_grid_list({scale(333, 3 * x_size - 1, 167)});
   for (auto& layer : layers) {
     layer.set_min_width(40);
   }
@@ -705,8 +737,8 @@ void testMazeSpeculationThreadParity()
     return axis;
   };
   db.set_micron_dbu(cell_size);
-  db.get_gcell_axis().get_x_grid_list().push_back(scale(x_size));
-  db.get_gcell_axis().get_y_grid_list().push_back(scale(y_size));
+  db.get_gcell_axis().set_x_grid_list({scale(x_size)});
+  db.get_gcell_axis().set_y_grid_list({scale(y_size)});
   db.get_gcell_map().init(x_size, y_size);
   GRGridGraph grid;
   grid.init({x_size, y_size, 1, 0, 0, {true}});
@@ -955,7 +987,7 @@ void testRefinementThreadParity()
   db.get_gcell_axis().set_y_grid_list({scales(0, dbu, side)});
   db.get_routing_layer_list().resize(2);
   for (auto& layer : db.get_routing_layer_list()) {
-    layer.get_track_axis().get_x_grid_list().push_back(scales(0, 10, 10));
+    layer.get_track_axis().set_x_grid_list({scales(0, 10, 10)});
   }
   auto& cells = db.get_gcell_map();
   cells.init(side, side);

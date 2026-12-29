@@ -24,6 +24,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -40,6 +41,7 @@ struct DRCheckpointMetadata;
 struct DRMiddleCheckpoint;
 class Config;
 class GlobalRouter;
+struct GRTree;
 class RTDesignSource;
 class Summary;
 class RoutingLayer;
@@ -83,6 +85,13 @@ class RTInterface
     return _early_route_congestion;
   }
   bool runRT();
+  // Resident GlobalRoute lifecycle for iECO (runs PA -> GR and keeps RTDM + RTGR alive in memory,
+  // then hands off directly to TA -> DR -> SO without repeating full-chip GR).
+  bool initAndRunGlobalRouteResident(std::map<std::string, std::any> config_map);
+  bool finishDetailedRouteFromResidentGr(const std::unordered_map<std::string, GRTree>& preserved_trees,
+                                         bool netlist_or_placement_mutated);
+  void abortResidentGlobalRoute();
+  bool hasResidentGlobalRoute() const { return _resident_gr_active; }
   std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox);
   std::string checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps = false);
   enum class CheckpointStage : uint32_t
@@ -169,6 +178,8 @@ class RTInterface
   bool _eco_dirty_nets_enabled = false;
   bool _eco_routing_succeeded = false;
   std::unordered_set<std::string> _eco_dirty_nets;
+  bool _resident_gr_active = false;
+  std::map<std::string, std::any> _resident_config_map;
   std::shared_ptr<RTDesignSource> _design_source;
   EarlyRouteCongestionGrid _early_route_congestion;
 
@@ -184,6 +195,11 @@ class RTInterface
   bool _topo_initialized = false;
   bool _drc_engine_initialized = false;
   bool _idrc_initialized = false;
+  void initStageServices(bool needs_topology);
+  void destroyStageServices();
+  void runPinAccess();
+  void runTrackAssignment();
+  void runSpacingOptimization();
   void initRegionRoute();
   bool runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, std::string& evidence, bool export_overflow_maps = false);
   void initNetSteinerLengthMap();

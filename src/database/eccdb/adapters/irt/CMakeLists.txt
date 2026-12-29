@@ -8,6 +8,7 @@ add_library(eccdb_irt_adapter STATIC
   RTInterfaceEccdbNets.cpp
   NativeEarlyRoute.cpp
   NativeFastEgr.cpp
+  NativeExactEgr.cpp
   NativeRudyEval.cpp
 )
 

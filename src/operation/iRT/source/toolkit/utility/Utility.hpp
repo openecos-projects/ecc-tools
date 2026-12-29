@@ -17,6 +17,7 @@
 #pragma once
 
 #include <numeric>
+#include <optional>
 
 #include "Direction.hpp"
 #include "EXTPlanarRect.hpp"
@@ -1595,9 +1596,9 @@ class Utility
         if (first_line > last_line) {
           continue;
         }
-        int32_t first_idx = (first_line - start_line + step_length - 1) / step_length;
-        int32_t last_idx = (last_line - start_line) / step_length;
-        for (int32_t i = first_idx; i <= last_idx; i++) {
+        int64_t first_idx = (int64_t{first_line} - start_line + step_length - 1) / step_length;
+        int64_t last_idx = (int64_t{last_line} - start_line) / step_length;
+        for (int64_t i = first_idx; i <= last_idx; i++) {
           scale_line_list.push_back(start_line + i * step_length);
         }
       }
@@ -1605,6 +1606,19 @@ class Utility
     std::sort(scale_line_list.begin(), scale_line_list.end());
     scale_line_list.erase(std::unique(scale_line_list.begin(), scale_line_list.end()), scale_line_list.end());
     return scale_line_list;
+  }
+
+  static std::optional<std::pair<int32_t, int32_t>> getTrackEndpoints(const std::vector<int32_t>& lower, const std::vector<int32_t>& upper)
+  {
+    auto lo = lower.rbegin();
+    auto hi = upper.begin();
+    while (lo != lower.rend() && hi != upper.end() && *lo == *hi) {
+      ++lo;
+      ++hi;
+    }
+    if (lo == lower.rend() || hi == upper.end())
+      return std::nullopt;
+    return std::pair{*lo, *hi};
   }
 
   /**

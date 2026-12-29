@@ -174,11 +174,13 @@ void wrapNets(Database& database, const eccdb::DesignStore& design, const eccdb:
           // Distinct via enclosures must not create pin access in the gap.
           appendPinShapes(pin, via.routing, via.cut, layers, instance.origin);
         }
-        if (pin.get_is_macro() || pin.get_is_pad()) {
+        if (pin.get_is_core() || pin.get_is_macro() || pin.get_is_pad()) {
           const auto body = placeMasterRect(
               eccdb::Rect{.ll_x = 0, .ll_y = 0, .ur_x = static_cast<int32_t>(master.width), .ur_y = static_cast<int32_t>(master.height)},
               instance.origin, instance.orientation, static_cast<int32_t>(master.width), static_cast<int32_t>(master.height));
           pin.set_inst_bbox(PlanarRect{body.ll_x, body.ll_y, body.ur_x, body.ur_y});
+        }
+        if (pin.get_is_macro() || pin.get_is_pad()) {
           const auto edge = RTI.getMacroPinEdge(pin);
           pin.set_macro_pin_edge(edge);
           if (edge == MacroPinEdge::kNorth || edge == MacroPinEdge::kSouth) {

@@ -31,6 +31,11 @@ class DRPin
   explicit DRPin(Pin* pin) : _pin(std::shared_ptr<Pin>{}, pin) {}
 
   int32_t get_pin_idx() const { return _pin->get_pin_idx(); }
+  bool get_pa_conflict_risk() const { return _pin->get_pa_conflict_risk(); }
+  void set_pa_conflict_risk(bool risk) { _pin->set_pa_conflict_risk(risk); }
+  auto& get_conflict_candidate_access_point_list() { return _pin->get_conflict_candidate_access_point_list(); }
+  const auto& get_conflict_candidate_access_point_list() const { return _pin->get_conflict_candidate_access_point_list(); }
+  void set_conflict_candidate_access_point_list(std::vector<AccessPoint> points) { _pin->set_conflict_candidate_access_point_list(std::move(points)); }
   bool get_is_core() const { return _pin->get_is_core(); }
   bool get_is_macro() const { return _pin->get_is_macro(); }
   MacroPinEdge get_macro_pin_edge() const { return _pin->get_macro_pin_edge(); }

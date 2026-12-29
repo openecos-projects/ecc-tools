@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include "DRCEngine.hpp"
@@ -53,6 +54,7 @@ RTInterface& RTInterface::getInst()
 void RTInterface::destroyInst()
 {
   if (_rt_interface_instance != nullptr) {
+    _rt_interface_instance->abortResidentGlobalRoute();
     delete _rt_interface_instance;
     _rt_interface_instance = nullptr;
   }
@@ -67,6 +69,7 @@ void RTInterface::setDesignSource(std::shared_ptr<RTDesignSource> source)
 
 void RTInterface::initRT(std::map<std::string, std::any> config_map)
 {
+  abortResidentGlobalRoute();
   _eco_dirty_nets_enabled = false;
   _eco_routing_succeeded = false;
   _eco_dirty_nets.clear();
@@ -123,6 +126,9 @@ void RTInterface::initRT(std::map<std::string, std::any> config_map)
 
 void RTInterface::runERT(std::map<std::string, std::any> config_map)
 {
+  if (_resident_gr_active) {
+    throw std::logic_error("Finish or abort the resident global route before starting another routing stage");
+  }
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 
@@ -144,6 +150,9 @@ void RTInterface::runERT(std::map<std::string, std::any> config_map)
 
 bool RTInterface::runRT()
 {
+  if (_resident_gr_active) {
+    throw std::logic_error("Finish or abort the resident global route before starting another routing stage");
+  }
   std::string unused;
   return runRouting(nullptr, unused);
 }
@@ -155,6 +164,9 @@ std::string RTInterface::checkGlobalRouteRegion(const std::array<int32_t, 4>& bb
 
 std::string RTInterface::checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps)
 {
+  if (_resident_gr_active) {
+    throw std::logic_error("Finish or abort the resident global route before starting another routing stage");
+  }
   if (!_rt_initialized) {
     throw std::logic_error("init_rt must be called before routing or regional global-route checks");
   }
@@ -269,11 +281,17 @@ const Summary& RTInterface::summary() const
 
 void RTInterface::destroyRT()
 {
+  if (_resident_gr_active) {
+    abortResidentGlobalRoute();
+    return;
+  }
   destroyRT(true);
 }
 
 void RTInterface::abortRT()
 {
+  _resident_gr_active = false;
+  _resident_config_map.clear();
   _early_route_congestion = {};
   // runRT owns these short-lived workers between their init/destroy pairs.
   // An exception skips the pair's trailing destroy call, so release them
@@ -365,7 +383,8 @@ void RTInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 {
   /////////////////////////////////////////////
   RTDM.getConfig().temp_directory_path = RTUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./rt_temp_directory");
-  RTDM.getConfig().thread_number = RTUTIL.getConfigValue<int32_t>(config_map, "-thread_number", 128);
+  const int32_t default_threads = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+  RTDM.getConfig().thread_number = RTUTIL.getConfigValue<int32_t>(config_map, "-thread_number", default_threads);
   omp_set_num_threads(std::max(RTDM.getConfig().thread_number, 1));
   RTDM.getConfig().bottom_routing_layer = RTUTIL.getConfigValue<std::string>(config_map, "-bottom_routing_layer", "");
   RTDM.getConfig().top_routing_layer = RTUTIL.getConfigValue<std::string>(config_map, "-top_routing_layer", "");
