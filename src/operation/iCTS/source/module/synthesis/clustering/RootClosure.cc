@@ -2542,7 +2542,7 @@ auto entranceHopBudget(double distance_um, double pitch_um) -> std::size_t
   return static_cast<std::size_t>(std::ceil(distance_um / pitch_um));
 }
 
-auto entrancePlacementObstacles(RootClosureCache& cache) -> std::vector<ClockWireRect>
+auto entrancePlacementObstacles(const ClusterSynthInput& input, RootClosureCache& cache) -> std::vector<ClockWireRect>
 {
   std::vector<ClockWireRect> blocked;
   const auto clearance = static_cast<std::int64_t>(std::ceil(cache.min_cell_span_dbu));
@@ -2551,14 +2551,146 @@ auto entrancePlacementObstacles(RootClosureCache& cache) -> std::vector<ClockWir
   }
   if (const auto& region = cache.placementRegion()) {
     // Repeater stations outside the available rows cannot realize a detour.
+    // Make the exterior walls thicker than the placement span so the guide
+    // cannot shortcut around an interior macro peninsula outside the rows.
     const auto left = static_cast<std::int64_t>(region->get_min_x());
     const auto right = static_cast<std::int64_t>(region->get_max_x());
     const auto bottom = static_cast<std::int64_t>(region->get_min_y());
     const auto top = static_cast<std::int64_t>(region->get_max_y());
-    blocked.push_back({left - clearance, bottom - clearance, left, top + clearance});
-    blocked.push_back({right, bottom - clearance, right + clearance, top + clearance});
-    blocked.push_back({left - clearance, bottom - clearance, right + clearance, bottom});
-    blocked.push_back({left - clearance, top, right + clearance, top + clearance});
+    const auto wall = std::max<std::int64_t>(clearance, (right - left) + (top - bottom));
+    blocked.push_back({left - wall, bottom - wall, left, top + wall});
+    blocked.push_back({right, bottom - wall, right + wall, top + wall});
+    blocked.push_back({left - wall, bottom - wall, right + wall, bottom});
+    blocked.push_back({left - wall, top, right + wall, top + wall});
+
+    // Macro halos and narrow channels are often represented by cut placement
+    // rows without explicit placement blockages. Block row-free voids so the
+    // entrance guide routes repeater stations through regions with real rows.
+    const auto& rows = input.placementEnvironment().rows;
+    if (!rows.empty()) {
+      const int min_x = region->get_min_x();
+      const int max_x = region->get_max_x();
+      const int min_y = region->get_min_y();
+      const int max_y = region->get_max_y();
+      const int min_span = std::max(1, static_cast<int>(clearance));
+      const int max_hoppable_slot = static_cast<int>(std::floor(0.5 * cache.max_driver_wire_um * input.route_rc.dbu_per_um));
+      std::vector<ClockWireRect> row_voids;
+      const auto emit_void = [&](int vx0, int vy0, int vx1, int vy1) {
+        if (vx1 - vx0 <= min_span || vy1 - vy0 <= min_span) {
+          return;
+        }
+        // A narrow chip-spanning slot can be jumped in a single repeater hop;
+        // blocking it would artificially disconnect the placement guide.
+        if (vx0 <= min_x && vx1 >= max_x && vy1 - vy0 <= max_hoppable_slot) {
+          return;
+        }
+        if (vy0 <= min_y && vy1 >= max_y && vx1 - vx0 <= max_hoppable_slot) {
+          return;
+        }
+        // Extend boundary-touching voids into the exterior walls so
+        // ClockRouteObstacles' strict interior tests cannot slip along the seam.
+        const std::int64_t bx0 = vx0 <= min_x ? left - wall : vx0;
+        const std::int64_t bx1 = vx1 >= max_x ? right + wall : vx1;
+        const std::int64_t by0 = vy0 <= min_y ? bottom - wall : vy0;
+        const std::int64_t by1 = vy1 >= max_y ? top + wall : vy1;
+        row_voids.push_back({bx0, by0, bx1, by1});
+      };
+      struct RowBox
+      {
+        int x0;
+        int y0;
+        int x1;
+        int y1;
+      };
+      std::vector<RowBox> boxes;
+      boxes.reserve(rows.size());
+      std::vector<int> ys;
+      ys.reserve(rows.size() * 2U + 2U);
+      ys.push_back(min_y);
+      ys.push_back(max_y);
+      for (const auto& row : rows) {
+        const int x0 = std::max(min_x, row.origin.get_x());
+        const int y0 = std::max(min_y, row.origin.get_y());
+        const int row_x_end = row.origin.get_x() + std::max(0, row.count_x - 1) * row.pitch_x_dbu + std::max(row.site_width_dbu, row.pitch_x_dbu);
+        const int row_y_end = row.origin.get_y() + std::max(0, row.count_y - 1) * row.pitch_y_dbu + std::max(row.site_height_dbu, row.pitch_y_dbu);
+        const int x1 = std::min(max_x, row_x_end);
+        const int y1 = std::min(max_y, row_y_end);
+        if (x1 > x0 && y1 > y0) {
+          boxes.push_back({x0, y0, x1, y1});
+          ys.push_back(y0);
+          ys.push_back(y1);
+        }
+      }
+      std::ranges::sort(boxes, {}, &RowBox::y0);
+      std::ranges::sort(ys);
+      ys.erase(std::ranges::unique(ys).begin(), ys.end());
+
+      std::vector<RowBox> active;
+      std::size_t next_box = 0U;
+      std::map<std::pair<int, int>, int> open_voids;
+      std::vector<std::pair<int, int>> covered;
+      std::vector<std::pair<int, int>> slab_voids;
+      for (std::size_t idx = 0U; idx + 1U < ys.size(); ++idx) {
+        const int y_lo = ys[idx];
+        const int y_hi = ys[idx + 1U];
+        if (y_hi <= y_lo) {
+          continue;
+        }
+        std::erase_if(active, [y_lo](const RowBox& box) { return box.y1 <= y_lo; });
+        while (next_box < boxes.size() && boxes[next_box].y0 <= y_lo) {
+          if (boxes[next_box].y1 > y_lo) {
+            active.push_back(boxes[next_box]);
+          }
+          ++next_box;
+        }
+        covered.clear();
+        for (const auto& box : active) {
+          covered.emplace_back(box.x0, box.x1);
+        }
+        std::ranges::sort(covered);
+        slab_voids.clear();
+        int cursor = min_x;
+        for (const auto& [cx0, cx1] : covered) {
+          if (cx0 > cursor + min_span) {
+            slab_voids.emplace_back(cursor, cx0);
+          }
+          cursor = std::max(cursor, cx1);
+        }
+        if (max_x > cursor + min_span) {
+          slab_voids.emplace_back(cursor, max_x);
+        }
+        for (auto it = open_voids.begin(); it != open_voids.end();) {
+          if (!std::ranges::binary_search(slab_voids, it->first)) {
+            emit_void(it->first.first, it->second, it->first.second, y_lo);
+            it = open_voids.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        for (const auto& span : slab_voids) {
+          open_voids.try_emplace(span, y_lo);
+        }
+      }
+      for (const auto& [span, start_y] : open_voids) {
+        emit_void(span.first, start_y, span.second, max_y);
+      }
+      // Seal shared horizontal seams between vertically abutting voids of
+      // different widths so the obstacle router cannot thread through y = seam.
+      const auto void_count = row_voids.size();
+      for (std::size_t i = 0U; i < void_count; ++i) {
+        for (std::size_t j = i + 1U; j < void_count; ++j) {
+          const auto& a = row_voids[i];
+          const auto& b = row_voids[j];
+          const auto ox0 = std::max(a.xmin, b.xmin);
+          const auto ox1 = std::min(a.xmax, b.xmax);
+          if (ox1 > ox0 && (a.ymax == b.ymin || b.ymax == a.ymin)) {
+            const auto seam_y = a.ymax == b.ymin ? a.ymax : b.ymax;
+            row_voids.push_back({ox0, seam_y - 1, ox1, seam_y + 1});
+          }
+        }
+      }
+      blocked.insert(blocked.end(), row_voids.begin(), row_voids.end());
+    }
   }
   return blocked;
 }
@@ -2567,7 +2699,9 @@ auto advanceEntranceAroundPlacement(const ClusterSynthInput& input, const RouteE
                                     const ClockRouteObstacles& guide, const ClockLoad& load, const Point<int>& toward, std::span<const Point<int>> visited)
     -> std::optional<DriverChoice>
 {
-  const auto path = guide.route(toward, load.access_geom.point, true, true);
+  const auto& region = cache.placementRegion();
+  const auto goal = region ? region->clamp(toward) : toward;
+  const auto path = guide.route(goal, load.access_geom.point, true, true);
   if (path.size() < 2U) {
     return std::nullopt;
   }
@@ -2590,7 +2724,7 @@ auto advanceEntranceAroundPlacement(const ClusterSynthInput& input, const RouteE
     }
     // The guide prices placement detours. Each new net is still certified
     // with the original electrical router and the actual snapped pins.
-    const auto remaining = guide.route(toward, hop->load.access_geom.point, true, true);
+    const auto remaining = guide.route(goal, hop->load.access_geom.point, true, true);
     if (remaining.size() < 2U) {
       continue;
     }
@@ -2809,8 +2943,14 @@ auto closeMultiStageEntrance(const ClusterSynthInput& input, const RouteEstimato
       }
       if (!hop && progress) {
         if (!placement_guide) {
-          const auto blocked = entrancePlacementObstacles(cache);
+          const auto blocked = entrancePlacementObstacles(input, cache);
           placement_guide.emplace(blocked, blocked, blocked);
+        }
+        if (!progress->following_guide) {
+          const auto& region = cache.placementRegion();
+          const auto goal = region ? region->clamp(input.source.point) : input.source.point;
+          const double guide_um = pathDistances(placement_guide->route(goal, load.access_geom.point, true, true)).back() / routing.rc().dbu_per_um;
+          progress->budget = std::max(progress->budget, entranceHopBudget(guide_um, input.minimum_route_pitch_dbu / routing.rc().dbu_per_um));
         }
         hop = advanceEntranceAroundPlacement(input, routing, placement, cache, *placement_guide, load, input.source.point, history);
         if (hop) {

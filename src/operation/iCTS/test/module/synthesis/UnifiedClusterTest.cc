@@ -6211,6 +6211,57 @@ TEST(UnifiedCluster, IrreducibleMacroArrayTerminalSurvivesWireSlewExcess)
   EXPECT_FALSE(result.output.inserted_insts.empty());
 }
 
+TEST(UnifiedCluster, PrimaryInputPortGuidedEntranceDetoursAroundRowCutPeninsula)
+{
+  const Point<int> source{15, 820};
+  ClusterFixture fixture(source, 4U, 1000);
+  auto& input = fixture.input;
+  ASSERT_FALSE(input.source.liberty.has_value());
+  input.source.cap_limit_pf = 0.018;
+  input.route_rc.capacitance_per_um_pf = input.route_rc.timing_capacitance_per_um_pf = 0.01;
+  input.masters.front().liberty.output_cap_limit_pf = 0.075;
+  // Build a C-shaped row layout with NO explicit placement blockages:
+  // bottom band Y=[100,260] X=[100,900], right corridor Y=[260,740] X=[760,900],
+  // top band Y=[740,900] X=[20,900]. A solid row-cut macro peninsula occupies
+  // X=[0,760], Y=[260,740], forcing the lower root to detour east -> north -> west.
+  input.placement.rows.clear();
+  const auto add_row_band = [&](int x0, int x1, int y0, int y1) {
+    const int pitch_y = 10;
+    input.placement.rows.push_back({
+        .name = "band_" + std::to_string(y0),
+        .site_name = "core",
+        .origin = {x0, y0},
+        .count_x = x1 - x0,
+        .count_y = (y1 - y0) / pitch_y,
+        .pitch_x_dbu = 1,
+        .pitch_y_dbu = pitch_y,
+        .site_width_dbu = 1,
+        .site_height_dbu = 4,
+    });
+  };
+  add_row_band(100, 900, 100, 260);
+  add_row_band(760, 900, 260, 740);
+  add_row_band(20, 900, 740, 900);
+  // Individual macro footprints separated by wide row-cut channels (not merged by gap_pad).
+  input.placement.footprints.push_back({.bounds = {50, 300, 300, 700}, .hard_obstacle = true});
+  input.placement.footprints.push_back({.bounds = {400, 300, 680, 700}, .hard_obstacle = true});
+  fixture.addLoad({25, 820}, {.kind = LoadKind::kExistingClockBranch});
+  fixture.addLoad({220, 250}, {.kind = LoadKind::kExistingClockBranch});
+
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing);
+  const DriverPlacement placement(*timing, routing, input.placement, source, input.max_slew_ns);
+  std::vector<ClusterNode> nodes{{.load = input.loads[0], .children = {}}, {.load = input.loads[1], .children = {}}};
+  AssignmentWork work;
+  EXPECT_FALSE(CloseTree(input, routing, placement, *timing, nodes, {0U, 1U}, work));
+  const auto closed = icts::clustering::RecoverSourceClosure(input, routing, placement, *timing, nodes, {0U, 1U});
+  ASSERT_TRUE(closed);
+  EXPECT_EQ(closed->metrics.terminal_count, 2U);
+  const auto result = MaterializeTree(input, nodes, closed->roots);
+  expectLegalMaterializedTree(input, result, closed->metrics);
+}
+
 auto expectIdenticalClosure(const ClosedTree& a, const ClosedTree& b, const std::vector<ClusterNode>& a_nodes, const std::vector<ClusterNode>& b_nodes) -> void
 {
   EXPECT_EQ(a.roots, b.roots);
