@@ -403,6 +403,81 @@ int main() {
       (void)base_demand_checksum;
       (void)base_wl;
 
+      // 4b. Verify skip_timing_rc_extract + lastTouchedNets()/touched_nets_out on lightweight GR:
+      //     inject a high-capacitance sentinel RC on n1, toggle skip_timing_rc_extract=true,
+      //     reroute + restore, and confirm sentinel RC is NEVER clobbered while touched sets match.
+      {
+        auto injectSentinelRc = [&](ieco::NetId nid, double cap_f) {
+          ieco::NetRcTree sentinel;
+          sentinel.net = nid;
+          const ieco::PinId drv = dv.netDriverPin(nid);
+          sentinel.node_pins.push_back(drv);
+          sentinel.node_cap_f.push_back(0.0);
+          for (ieco::PinId p : dv.netPins(nid)) {
+            if (p == drv) continue;
+            const uint32_t idx = static_cast<uint32_t>(sentinel.node_pins.size());
+            sentinel.node_pins.push_back(p);
+            sentinel.node_cap_f.push_back(cap_f);
+            sentinel.segments.push_back({0, idx, 500.0, cap_f});
+          }
+          tv.setNetRcTree(sentinel);
+          tv.markDirtyNet(nid);
+          tv.updateIncremental();
+        };
+        const ieco::InstId b1_inst = dv.findInst("u_b1");
+        const ieco::PinId b1_in = dv.findInstPin(b1_inst, "A");
+        const ieco::NetId n2_id = dv.findNet("n2");
+        injectSentinelRc(n1, 5.0e-12);
+        const float sentinel_elm = tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        check(sentinel_elm > 1.0e-9f, "lightweight sentinel RC must produce >1ns Elmore delay");
+        rv.setSkipTimingRcExtract(true);
+        check(rv.skipTimingRcExtract(), "setSkipTimingRcExtract(true) must report true");
+        const std::array<ieco::NetId, 2> skip_nets{n1, n2_id};
+        const auto skip_snap = rv.snapshotRoutes(skip_nets);
+        std::vector<ieco::NetId> upd_touched;
+        {
+          ieco::EcoTransaction stx(dv);
+          const auto loc = dv.instLocation(b1_inst);
+          check(dv.moveInst(b1_inst, {loc.x + 2600, loc.y}, dv.instOrient(b1_inst)),
+                "lightweight skip moveInst failed");
+          check(rv.updateDirtyNets(/*max_overflow_iters=*/2, &upd_touched) >= 2,
+                "lightweight skip updateDirtyNets failed");
+          check(upd_touched == rv.lastTouchedNets(),
+                "lightweight touched_nets_out must equal lastTouchedNets()");
+          check(std::binary_search(upd_touched.begin(), upd_touched.end(), n1) &&
+                    std::binary_search(upd_touched.begin(), upd_touched.end(), n2_id),
+                "lightweight lastTouchedNets() must include moved incident nets");
+          tv.updateIncremental();
+          const float after_upd_elm =
+              tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          check(std::abs(after_upd_elm - sentinel_elm) < 1e-13f,
+                "skipTimingRcExtract=true must NOT overwrite custom TimingView RC on updateDirtyNets");
+          stx.rollback();
+        }
+        std::vector<ieco::NetId> rest_touched;
+        check(rv.restoreRoutes(skip_snap, &rest_touched), "lightweight skip restoreRoutes failed");
+        rv.releaseSnapshot(skip_snap);
+        check(rest_touched == rv.lastTouchedNets() &&
+                  std::binary_search(rest_touched.begin(), rest_touched.end(), n1) &&
+                  std::binary_search(rest_touched.begin(), rest_touched.end(), n2_id),
+              "lightweight restoreRoutes must report all restored nets in lastTouchedNets()");
+        tv.updateIncremental();
+        const float after_rest_elm =
+            tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        check(std::abs(after_rest_elm - sentinel_elm) < 1e-13f,
+              "skipTimingRcExtract=true must NOT overwrite custom TimingView RC on restoreRoutes");
+        // Verify turning skip back off restores default auto-extraction behavior.
+        rv.setSkipTimingRcExtract(false);
+        check(!rv.skipTimingRcExtract(), "setSkipTimingRcExtract(false) must report false");
+        rv.markDirtyNet(n1);
+        rv.updateDirtyNets(0);
+        tv.updateIncremental();
+        const float after_auto_elm =
+            tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        check(after_auto_elm < sentinel_elm * 0.25f,
+              "default skipTimingRcExtract=false must re-extract 1D RC into TimingView");
+      }
+
       // 5. Verify handoffToDetailedRouter() cleanly detaches and releases standalone resident grid
       check(!rv.isUsingNativeIrt(), "standalone fallback should report isUsingNativeIrt() == false");
       check(rv.handoffToDetailedRouter(), "handoffToDetailedRouter failed");
@@ -536,6 +611,67 @@ int main() {
       rv.releaseSnapshot(native_snap);
       check(rv.activeSnapshotCount() == 0, "releaseSnapshot must free native snapshot entry");
       check(!rv.restoreRoutes(native_snap), "released snapshot must not restore again");
+
+      // Verify skip_timing_rc_extract + lastTouchedNets()/touched_nets_out on native iRT GR
+      {
+        const ieco::InstId b1 = dv.findInst("u_b1");
+        const ieco::PinId b1_in = dv.findInstPin(b1, "A");
+        const ieco::NetId n1_id = dv.pinNet(b1_in);
+        const ieco::NetId n2_id = dv.findNet("n2");
+        const ieco::PinId n1_drv = dv.netDriverPin(n1_id);
+        ieco::NetRcTree sentinel;
+        sentinel.net = n1_id;
+        sentinel.node_pins = {n1_drv, b1_in};
+        sentinel.node_cap_f = {0.0, 5.0e-12};
+        sentinel.segments.push_back({0, 1, 600.0, 5.0e-12});
+        tv.setNetRcTree(sentinel);
+        tv.markDirtyNet(n1_id);
+        tv.updateIncremental();
+        const float sentinel_elm =
+            tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+        check(sentinel_elm > 1.0e-9f, "native iRT sentinel RC must produce >1ns Elmore delay");
+
+        rv.setSkipTimingRcExtract(true);
+        check(rv.skipTimingRcExtract(), "native setSkipTimingRcExtract(true) must report true");
+        const std::array<ieco::NetId, 2> nat_skip_nets = {n1_id, n2_id};
+        auto nat_skip_snap = rv.snapshotRoutes(nat_skip_nets);
+        std::vector<ieco::NetId> nat_upd_touched;
+        {
+          ieco::EcoTransaction nstx(dv);
+          const auto loc = dv.instLocation(b1);
+          check(dv.moveInst(b1, {loc.x + 2400, loc.y}, dv.instOrient(b1)),
+                "native skip moveInst failed");
+          check(rv.updateDirtyNets(/*max_overflow_iters=*/2, &nat_upd_touched) >= 1,
+                "native skip updateDirtyNets failed");
+          check(nat_upd_touched == rv.lastTouchedNets() &&
+                    std::binary_search(nat_upd_touched.begin(), nat_upd_touched.end(), n1_id),
+                "native updateDirtyNets must report touched nets in lastTouchedNets()");
+          tv.updateIncremental();
+          check(std::abs(tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise) -
+                         sentinel_elm) < 1e-13f,
+                "native skipTimingRcExtract=true must preserve sentinel RC on updateDirtyNets");
+          nstx.rollback();
+        }
+        std::vector<ieco::NetId> nat_rest_touched;
+        check(rv.restoreRoutes(nat_skip_snap, &nat_rest_touched),
+              "native skip restoreRoutes failed");
+        rv.releaseSnapshot(nat_skip_snap);
+        check(nat_rest_touched == rv.lastTouchedNets() &&
+                  std::binary_search(nat_rest_touched.begin(), nat_rest_touched.end(), n1_id) &&
+                  std::binary_search(nat_rest_touched.begin(), nat_rest_touched.end(), n2_id),
+              "native restoreRoutes must report all restored nets in lastTouchedNets()");
+        tv.updateIncremental();
+        check(std::abs(tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise) -
+                       sentinel_elm) < 1e-13f,
+              "native skipTimingRcExtract=true must preserve sentinel RC on restoreRoutes");
+        rv.setSkipTimingRcExtract(false);
+        rv.markDirtyNet(n1_id);
+        rv.updateDirtyNets(0);
+        tv.updateIncremental();
+        check(tv.elmoreDelay(b1_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise) <
+                  sentinel_elm * 0.25f,
+              "native skipTimingRcExtract=false must restore automatic 1D RC extraction");
+      }
 
       // Out-of-die coordinates (e.g. unplaced IO pin sentinel {-1, -1} or queries
       // beyond the GCell axis bounds) must clamp safely in toGCellCoord without
@@ -810,6 +946,69 @@ int main() {
           rv.releaseSnapshot(psnap);
           check(rv.edgeDemandChecksum() == egr_chk0 && rv.totalWirelengthDbu() == egr_wl0,
                 "ExactEgr collateral journal must restore bit-exact checksum & WL");
+        }
+
+        // Verify skip_timing_rc_extract + collateral-net touched reporting on ExactEgr:
+        // snapshot ONLY n1_id, inject sentinel RC on un-snapshotted collateral n2_id, move u_b2,
+        // updateDirtyNets + restoreRoutes must preserve sentinel RC AND report n2_id as touched!
+        {
+          const ieco::InstId b2 = dv.findInst("u_b2");
+          const ieco::PinId b2_in = dv.findInstPin(b2, "A");
+          const ieco::NetId n2_id = dv.pinNet(b2_in);
+          const ieco::PinId n2_drv = dv.netDriverPin(n2_id);
+          ieco::NetRcTree sentinel;
+          sentinel.net = n2_id;
+          sentinel.node_pins = {n2_drv, b2_in};
+          sentinel.node_cap_f = {0.0, 5.0e-12};
+          sentinel.segments.push_back({0, 1, 600.0, 5.0e-12});
+          tv.setNetRcTree(sentinel);
+          tv.markDirtyNet(n2_id);
+          tv.updateIncremental();
+          const float sentinel_elm =
+              tv.elmoreDelay(b2_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          check(sentinel_elm > 1.0e-9f, "ExactEgr sentinel RC must produce >1ns Elmore delay");
+
+          rv.setSkipTimingRcExtract(true);
+          const std::array<ieco::NetId, 1> partial_only_n1 = {n1_id};
+          auto skip_psnap = rv.snapshotRoutes(partial_only_n1);
+          std::vector<ieco::NetId> egr_upd_touched;
+          {
+            ieco::EcoTransaction sptx(dv);
+            const auto loc2 = dv.instLocation(b2);
+            check(dv.moveInst(b2, {loc2.x + 2800, loc2.y}, dv.instOrient(b2)),
+                  "ExactEgr skip collateral moveInst failed");
+            check(rv.updateDirtyNets(/*max_overflow_iters=*/2, &egr_upd_touched) >= 1,
+                  "ExactEgr skip collateral updateDirtyNets failed");
+            check(egr_upd_touched == rv.lastTouchedNets() &&
+                      std::binary_search(egr_upd_touched.begin(), egr_upd_touched.end(), n2_id),
+                  "ExactEgr updateDirtyNets must report touched collateral net n2_id");
+            tv.updateIncremental();
+            const float after_upd_elm =
+                tv.elmoreDelay(b2_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            check(std::abs(after_upd_elm - sentinel_elm) < 1e-13f,
+                  "ExactEgr skipTimingRcExtract=true must preserve sentinel RC on updateDirtyNets");
+            sptx.rollback();
+          }
+          std::vector<ieco::NetId> egr_rest_touched;
+          check(rv.restoreRoutes(skip_psnap, &egr_rest_touched),
+                "ExactEgr skip collateral restoreRoutes failed");
+          rv.releaseSnapshot(skip_psnap);
+          check(egr_rest_touched == rv.lastTouchedNets() &&
+                    std::binary_search(egr_rest_touched.begin(), egr_rest_touched.end(), n1_id) &&
+                    std::binary_search(egr_rest_touched.begin(), egr_rest_touched.end(), n2_id),
+                "ExactEgr restoreRoutes must report both snapshotted and journaled collateral nets");
+          tv.updateIncremental();
+          const float after_rest_elm =
+              tv.elmoreDelay(b2_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          check(std::abs(after_rest_elm - sentinel_elm) < 1e-13f,
+                "ExactEgr skipTimingRcExtract=true must preserve sentinel RC on restoreRoutes");
+          rv.setSkipTimingRcExtract(false);
+          rv.markDirtyNet(n2_id);
+          rv.updateDirtyNets(0);
+          tv.updateIncremental();
+          check(tv.elmoreDelay(b2_in, ieco::CornerMode::kLate, ieco::RiseFall::kRise) <
+                    sentinel_elm * 0.25f,
+                "ExactEgr skipTimingRcExtract=false must restore automatic 1D RC extraction");
         }
 
         // Nested snapshot rollback must preserve an outer transaction's pre-existing
