@@ -7,6 +7,7 @@
 set(EccToolsPlaceopt_API_VERSION "@ECC_TOOLS_PLACEOPT_API_VERSION@")
 set(EccToolsPlaceopt_GIT_COMMIT "@ECC_TOOLS_GIT_COMMIT@")
 set(EccToolsPlaceopt_OPENSTA_ENABLED "@IECO_HAS_OPENSTA@")
+set(EccToolsPlaceopt_OPENSTA_LICENSE "@OPENSTA_LICENSE_FILE@")
 
 if(TARGET EccTools::placeopt_native)
   return()

@@ -51,11 +51,18 @@ endif()
 set_property(TARGET placedb_dump APPEND PROPERTY LINK_DEPENDS
     ${PROJECT_SOURCE_DIR}/cmake/WritePlaceoptPackage.cmake
     ${PROJECT_SOURCE_DIR}/cmake/EccToolsPlaceoptConfig.cmake.in)
+if(IECO_OPENSTA_SOURCE_DIR)
+  set(_placeopt_opensta_license "${IECO_OPENSTA_SOURCE_DIR}/LICENSE")
+else()
+  set(_placeopt_opensta_license "${PROJECT_SOURCE_DIR}/src/third_party/OpenSTA/LICENSE")
+endif()
+
 add_custom_command(TARGET placedb_dump POST_BUILD
   COMMAND ${CMAKE_COMMAND}
           "-DECC_TOOLS_GIT_COMMIT=${ECC_TOOLS_GIT_COMMIT}"
           -DECC_TOOLS_PLACEOPT_API_VERSION=2
           -DIECO_HAS_OPENSTA=${IECO_HAS_OPENSTA}
+          "-DOPENSTA_LICENSE_FILE=${_placeopt_opensta_license}"
           -DNINJA_FILE=${CMAKE_BINARY_DIR}/build.ninja
           -DBUILD_DIR=${CMAKE_BINARY_DIR}
           -DTEMPLATE=${PROJECT_SOURCE_DIR}/cmake/EccToolsPlaceoptConfig.cmake.in
