@@ -60,15 +60,10 @@ struct PGIOPinPlan
 inline std::set<std::string> nonPowerPadMasters(const Config& config)
 {
   std::set<std::string> excluded;
-  if (config.io_cell_definition_file.empty()) {
+  if (!hasIOCellDefinition(config)) {
     return excluded;
   }
-  std::ifstream stream(config.io_cell_definition_file);
-  if (!stream) {
-    FPLOG.error(Loc::current(), "Cannot read IO cell definition '", config.io_cell_definition_file, "'.");
-  }
-  nlohmann::json definition;
-  stream >> definition;
+  const nlohmann::json definition = resolveIOCellDefinitionJson(config);
   for (const auto* key : {"ring_cells", "filler_masters"}) {
     for (const auto& member : definition.value(key, nlohmann::json::array())) {
       excluded.insert(member.at("master").get<std::string>());

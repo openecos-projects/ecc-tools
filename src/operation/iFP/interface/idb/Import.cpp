@@ -25,6 +25,7 @@
 #include "Config.hpp"
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "IOPadSource.hpp"
 #include "IdbArea.h"
 #include "IdbBlockages.h"
 #include "IdbHalo.h"
@@ -159,14 +160,10 @@ bool isUtilizationCell(const idb::IdbInstance& instance, const std::string& io_c
 
 std::string configuredIOCorner(const Config& config)
 {
-  if (config.io_placer_mode != IOPlacerMode::kIOCell || config.io_cell_definition_file.empty()) {
+  if (config.io_placer_mode != IOPlacerMode::kIOCell || !hasIOCellDefinition(config)) {
     return {};
   }
-  std::ifstream stream(config.io_cell_definition_file);
-  if (!stream) {
-    FPLOG.error(Loc::current(), "Cannot read IO cell definition '", config.io_cell_definition_file, "'.");
-  }
-  const auto definition = nlohmann::json::parse(stream);
+  const auto definition = resolveIOCellDefinitionJson(config);
   return definition.value("corner", nlohmann::json::object()).value("master", "");
 }
 

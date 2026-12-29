@@ -116,6 +116,7 @@ class Config
   PlacementMode io_cell_mode = PlacementMode::kAuto;  // io_cell.mode
   std::string io_cell_file;                           // io_cell.file_path
   std::string io_cell_definition_file;                // io_cell.definition_file_path
+  nlohmann::json io_cell_definition = nlohmann::json::object();  // io_cell.definition (inline JSON object)
   double io_cell_power_spacing_micron = 1000.0;       // io_cell.power.target_group_spacing
   bool io_cell_power_spacing_explicit = false;        // true when target_group_spacing was explicitly set in JSON
   int32_t io_cell_power_max_signals_per_group = 16;   // io_cell.power.max_signals_per_group (0 disables SSO cap)

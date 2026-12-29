@@ -345,10 +345,11 @@ bool IOCellPlacer::isIOMaster(const std::string& master) const
 void IOCellPlacer::prepareDefinition()
 {
   if (!_definition_ready) {
+    const std::string def_label = !_config.io_cell_definition_file.empty() ? _config.io_cell_definition_file : "io_placer.io_cell.definition";
     try {
       loadDefinition(_definition);
     } catch (const nlohmann::json::exception& error) {
-      FPLOG.error(Loc::current(), "Invalid IO cell definition '", _config.io_cell_definition_file, "': ", error.what());
+      FPLOG.error(Loc::current(), "Invalid IO cell definition '", def_label, "': ", error.what());
     }
     validateDefinition(_definition);
     _definition_ready = true;
@@ -386,21 +387,11 @@ std::set<std::string> IOCellPlacer::powerGroundIOPinNames() const
 
 void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
 {
-  const std::string& file_path = _config.io_cell_definition_file;
-  if (file_path.empty()) {
-    FPLOG.error(Loc::current(), "io_cell.definition_file_path must not be empty.");
+  if (!hasIOCellDefinition(_config)) {
+    FPLOG.error(Loc::current(), "io_cell.definition_file_path or io_cell.definition must not be empty.");
   }
-
-  std::ifstream stream(file_path);
-  if (!stream.is_open()) {
-    FPLOG.error(Loc::current(), "Failed to open IO Cell definition file '", file_path, "'.");
-  }
-
-  nlohmann::json root;
-  stream >> root;
-  if (!root.is_object()) {
-    FPLOG.error(Loc::current(), "IO Cell definition '", file_path, "' root must be a JSON object.");
-  }
+  std::string file_path;
+  nlohmann::json root = resolveIOCellDefinitionJson(_config, &file_path);
   definition = IOCellDefinition();
   nlohmann::json corner = root.value("corner", nlohmann::json::object());
   definition.corner_master_name = corner.value("master", "");
@@ -683,6 +674,64 @@ void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
                                        definition.signal_master_names.end());
   std::stable_sort(definition.power_members.begin(), definition.power_members.end(),
                    [](const IOCellPowerMember& lhs, const IOCellPowerMember& rhs) { return powerRoleOrder(lhs.prefix) < powerRoleOrder(rhs.prefix); });
+
+  std::set<std::string> claimed;
+  if (!definition.corner_master_name.empty()) {
+    claimed.insert(definition.corner_master_name);
+  }
+  for (const auto& name : definition.signal_master_names) {
+    claimed.insert(name);
+  }
+  for (const auto& member : definition.power_members) {
+    claimed.insert(member.master_name);
+  }
+  for (const auto& ring : definition.ring_members) {
+    claimed.insert(ring.master_name);
+  }
+  for (const auto& filler : definition.filler_masters) {
+    claimed.insert(filler.master_name);
+  }
+  for (const auto& [bp_name, _] : definition.bond_pads.masters) {
+    claimed.insert(bp_name);
+  }
+
+  if (definition.corner_master_name.empty()) {
+    std::vector<std::string> corner_candidates;
+    for (const auto& [mname, master] : FPDM.getDatabase().get_cell_master_map()) {
+      if (!claimed.contains(mname) && master.get_corner() && master.get_width() > 0 && master.get_width() == master.get_height()) {
+        corner_candidates.push_back(mname);
+      }
+    }
+    if (corner_candidates.size() == 1) {
+      definition.corner_master_name = corner_candidates.front();
+      claimed.insert(definition.corner_master_name);
+    } else if (corner_candidates.size() > 1) {
+      FPLOG.error(Loc::current(), "Multiple corner cell masters found in LEF; specify corner.master explicitly.");
+    }
+  }
+
+  if (definition.filler_masters.empty()) {
+    const int32_t dbu = FPDM.getDatabase().get_micron_dbu();
+    if (dbu > 0) {
+      std::vector<std::pair<int32_t, std::string>> filler_candidates;
+      for (const auto& [mname, master] : FPDM.getDatabase().get_cell_master_map()) {
+        if (!claimed.contains(mname) && master.get_pad_filler() && !master.get_corner() && master.get_width() > 0 && master.get_height() > 0) {
+          filler_candidates.emplace_back(master.get_width(), mname);
+        }
+      }
+      std::sort(filler_candidates.begin(), filler_candidates.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.first != rhs.first) {
+          return lhs.first > rhs.first;
+        }
+        return lhs.second < rhs.second;
+      });
+      for (const auto& [w_dbu, mname] : filler_candidates) {
+        definition.filler_masters.push_back({mname, static_cast<double>(w_dbu) / dbu});
+        claimed.insert(mname);
+      }
+    }
+  }
+
   if (definition.corner_master_name.empty()) {
     FPLOG.error(Loc::current(), "IO Cell definition does not specify corner.master.");
   }
@@ -759,15 +808,52 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
       FPLOG.error(Loc::current(), "IO filler '", filler.master_name, "' width does not match LEF.");
     }
   }
-  for (const auto& ring : definition.ring_members) {
-    assign(ring.master_name);
+  std::set<std::string> known_nets;
+  if (!_config.core_power_net.empty()) {
+    known_nets.insert(_config.core_power_net);
   }
+  if (!_config.core_ground_net.empty()) {
+    known_nets.insert(_config.core_ground_net);
+  }
+  for (const auto& net : db.get_net_list()) {
+    known_nets.insert(net.get_name());
+  }
+  std::vector<IOCellRingMember> active_rings;
+  for (auto ring : definition.ring_members) {
+    const auto& ring_master = assign(ring.master_name);
+    int32_t netlist_cnt = 0;
+    for (const auto& inst : db.get_instance_list()) {
+      if (!inst.is_delete_instance() && inst.is_from_netlist() && inst.get_master_name() == ring.master_name) {
+        ++netlist_cnt;
+      }
+    }
+    if (netlist_cnt > ring.count) {
+      ring.count = netlist_cnt;
+    }
+    bool all_pg_pins_mapped = true;
+    if (netlist_cnt == 0 && !ring_master.get_pg_pin_types().empty()) {
+      for (const auto& [pg_pin, _] : ring_master.get_pg_pin_types()) {
+        const bool rule_mapped = std::ranges::any_of(_config.pg_connect_list, [&](const PGGlobalConnect& r) {
+          return r.get_pin_name() == pg_pin && matchPattern(ring.master_name, r.get_master_pattern());
+        });
+        if (!rule_mapped && !known_nets.contains(pg_pin)) {
+          all_pg_pins_mapped = false;
+          break;
+        }
+      }
+    }
+    if (all_pg_pins_mapped) {
+      active_rings.push_back(std::move(ring));
+    }
+  }
+  definition.ring_members = std::move(active_rings);
   for (const auto& [left, right] : definition.forbidden_adjacencies) {
     lookup(left);
     lookup(right);
   }
   if (_config.io_cell_bond_pad.enable && !definition.bond_pads.configured) {
-    FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.enable is true, but IO cell definition '", _config.io_cell_definition_file,
+    const std::string def_label = !_config.io_cell_definition_file.empty() ? _config.io_cell_definition_file : "io_placer.io_cell.definition";
+    FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.enable is true, but IO cell definition '", def_label,
                 "' does not define 'bond_pads'.");
   }
   if (definition.bond_pads.configured) {

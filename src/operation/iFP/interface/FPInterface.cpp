@@ -437,7 +437,14 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
     if (io_placer_json.contains("io_cell")) {
       nlohmann::json& io_cell_json = io_placer_json["io_cell"];
-      checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "vss_filler", "auto_resize", "bond_pad"}, "io_placer.io_cell");
+      checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "definition", "power", "vss_filler", "auto_resize", "bond_pad"},
+                "io_placer.io_cell");
+      if (io_cell_json.contains("definition") && !io_cell_json["definition"].is_null()) {
+        if (!io_cell_json["definition"].is_object()) {
+          FPLOG.error(Loc::current(), "io_placer.io_cell.definition must be an object.");
+        }
+        config.io_cell_definition = io_cell_json["definition"];
+      }
       if (io_cell_json.contains("power")) {
         if (!io_cell_json["power"].is_object()) {
           FPLOG.error(Loc::current(), "io_placer.io_cell.power must be an object.");

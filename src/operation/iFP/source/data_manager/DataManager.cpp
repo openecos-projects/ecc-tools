@@ -185,8 +185,10 @@ void DataManager::printConfig()
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "input_path: ", _config.input_io_pin_path);
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "io_placer");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "mode: ", GetIOPlacerModeName()(_config.io_placer_mode));
+  const std::string def_label
+      = !_config.io_cell_definition_file.empty() ? _config.io_cell_definition_file : (!_config.io_cell_definition.empty() ? "<inline>" : "");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "io_cell_mode: ", GetPlacementModeName()(_config.io_cell_mode),
-             ", placement_file: ", _config.io_cell_file, ", definition_file: ", _config.io_cell_definition_file,
+             ", placement_file: ", _config.io_cell_file, ", definition_file: ", def_label,
              ", power_spacing: ", _config.io_cell_power_spacing_micron,
              ", max_signals_per_group: ", _config.io_cell_power_max_signals_per_group,
              ", min_groups_per_side: ", _config.io_cell_power_min_groups_per_side,

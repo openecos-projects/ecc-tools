@@ -2477,6 +2477,51 @@ bool testPowerGroupSizingAndDistribution(const std::string& directory)
     }
   }
 
+  // 10. Adaptive ring_cells: unmapped auxiliary PG pin skips auto-insertion when uninstantiated,
+  //     and netlist count > configured count scales ring placement to cover all netlist instances.
+  setup_4member_ring(1200000, 1200000, 150000, 0);
+  {
+    auto& db = FPDM.getDatabase();
+    addMaster("SYN_RING_CTRL", 30000, 119500);
+    db.get_cell_master_map().at("SYN_RING_CTRL").get_pg_pin_types()["AUX_CTRL"] = PGNetType::kGround;
+    {
+      std::ifstream in(FPDM.getConfig().io_cell_definition_file);
+      nlohmann::json def_j = nlohmann::json::parse(in);
+      def_j["ring_cells"] = nlohmann::json::array({{{"master", "SYN_RING_CTRL"}, {"count", 1}}});
+      std::ofstream(FPDM.getConfig().io_cell_definition_file) << def_j.dump();
+    }
+    {
+      IOCellPlacer placer_skip(FPDM.getConfig());
+      passed = check(placer_skip.place() && checkClosedRing(), "Unmapped auxiliary ring_cells must skip auto-insertion cleanly") && passed;
+      bool has_ctrl = false;
+      for (const auto& inst : db.get_instance_list()) {
+        if (!inst.is_delete_instance() && inst.get_placed() && inst.get_master_name() == "SYN_RING_CTRL") {
+          has_ctrl = true;
+        }
+      }
+      passed = check(!has_ctrl, "Unmapped ring_cells master must not be auto-inserted when absent from netlist") && passed;
+    }
+    for (int i = 0; i < 3; ++i) {
+      const std::string cname = "u_ring_ctrl_" + std::to_string(i);
+      db.get_instance_name_to_idx_map()[cname] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& inst = db.get_instance_list().emplace_back();
+      inst.set_name(cname);
+      inst.set_master_name("SYN_RING_CTRL");
+      inst.set_from_netlist(true);
+    }
+    {
+      IOCellPlacer placer_scale(FPDM.getConfig());
+      passed = check(placer_scale.place() && checkClosedRing(), "Netlist ring_cells exceeding configured count must scale cleanly") && passed;
+      int placed_ctrl = 0;
+      for (const auto& inst : db.get_instance_list()) {
+        if (!inst.is_delete_instance() && inst.get_placed() && inst.get_master_name() == "SYN_RING_CTRL") {
+          ++placed_ctrl;
+        }
+      }
+      passed = check(placed_ctrl == 3, "All 3 netlist ring_cells instances must be placed, got " + std::to_string(placed_ctrl)) && passed;
+    }
+  }
+
   return passed;
 }
 

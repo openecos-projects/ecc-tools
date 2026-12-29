@@ -1694,6 +1694,193 @@ bool testMissingPDNKeysAndNullViaRulePitch(const std::string& directory)
   return passed;
 }
 
+bool testIOCellInlineDefinitionAndLefDiscovery(const std::string& directory)
+{
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  DataManager::destroyInst();
+
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+
+  idb::IdbLayout* layout = lef.get_layout();
+  layout->get_units()->set_microns_dbu(1000);
+  layout->set_manufacture_grid(5);
+  auto* site = layout->get_sites()->add_site_list("SITE");
+  site->set_class(idb::IdbSiteClass::kCore);
+  site->set_width(1000);
+  site->set_height(1000);
+
+  auto* corner_site = layout->get_sites()->add_site_list("CORNER_SITE");
+  corner_site->set_class(idb::IdbSiteClass::kCorner);
+  corner_site->set_width(10000);
+  corner_site->set_height(10000);
+
+  auto* met4 = dynamic_cast<idb::IdbLayerRouting*>(layout->get_layers()->set_layer("MET4", "ROUTING"));
+  layout->get_layers()->add_routing_layer(met4);
+  met4->set_order(1);
+  met4->set_direction(idb::IdbLayerDirection::kHorizontal);
+  met4->set_min_width(200);
+  met4->set_max_width(10000);
+  met4->set_area(100000);
+
+  auto add_term_port = [&](idb::IdbCellMaster* master, const std::string& term_name, idb::IdbConnectType type) {
+    idb::IdbTerm* term = master->add_term(term_name);
+    term->set_direction(idb::IdbConnectDirection::kInOut);
+    term->set_type(type);
+    idb::IdbPort* port = term->add_port();
+    idb::IdbLayerShape* shape = port->add_layer_shape();
+    shape->set_type_rect();
+    shape->set_layer(met4);
+    shape->add_rect(1000, 2000, 9000, 8000);
+  };
+
+  auto* corner = layout->get_cell_master_list()->set_cell_master("SYN_CORNER");
+  corner->set_site(corner_site);
+  corner->set_width(10000);
+  corner->set_height(10000);
+
+  auto* fill1 = layout->get_cell_master_list()->set_cell_master("SYN_FILL_1");
+  fill1->set_type("PAD SPACER");
+  fill1->set_width(1000);
+  fill1->set_height(10000);
+
+  auto* fill5 = layout->get_cell_master_list()->set_cell_master("SYN_FILL_5");
+  fill5->set_type("PAD SPACER");
+  fill5->set_width(5000);
+  fill5->set_height(10000);
+
+  auto* io_vdd = layout->get_cell_master_list()->set_cell_master("SYN_VDD");
+  io_vdd->set_type("PAD");
+  io_vdd->set_width(10000);
+  io_vdd->set_height(10000);
+  add_term_port(io_vdd, "VDD", idb::IdbConnectType::kPower);
+
+  auto* io_vss = layout->get_cell_master_list()->set_cell_master("SYN_VSS");
+  io_vss->set_type("PAD");
+  io_vss->set_width(10000);
+  io_vss->set_height(10000);
+  add_term_port(io_vss, "VSS", idb::IdbConnectType::kGround);
+
+  auto* sig_master = layout->get_cell_master_list()->set_cell_master("SYN_SIG");
+  sig_master->set_type("PAD");
+  sig_master->set_width(10000);
+  sig_master->set_height(10000);
+  add_term_port(sig_master, "PAD", idb::IdbConnectType::kSignal);
+
+  auto* ana_master = layout->get_cell_master_list()->set_cell_master("SYN_ANA_SUP");
+  ana_master->set_type("PAD");
+  ana_master->set_width(10000);
+  ana_master->set_height(10000);
+  add_term_port(ana_master, "AVDD", idb::IdbConnectType::kPower);
+
+  idb::IdbDesign* design = def.get_design();
+  design->set_design_name("IO_CELL_INLINE_DEF");
+  design->get_units()->set_microns_dbu(1000);
+  {
+    idb::IdbPin* pin = design->createOrFindIoPin("sig0");
+    pin->set_as_io();
+    pin->set_net_name("sig0");
+    idb::IdbTerm* term = pin->set_term(nullptr);
+    term->set_name("sig0");
+    term->set_direction(idb::IdbConnectDirection::kInOut);
+    term->set_type(idb::IdbConnectType::kSignal);
+    design->connectPinToNet(pin, design->createOrFindNet("sig0", idb::IdbConnectType::kSignal));
+    design->get_instance_list()->add_instance("u_sig_0")->set_cell_master(sig_master);
+    design->connectInstancePinToNet("u_sig_0", "PAD", "sig0");
+    design->get_instance_list()->add_instance("u_ana_0")->set_cell_master(ana_master);
+  }
+
+  // Inline io_cell.definition omits corner, signal_masters, and filler_masters (all discovered from LEF).
+  auto config = makeTestConfig();
+  config["ifp"]["temp_directory_path"] = "inline_io_def";
+  config["macro_placer"]["file_path"] = "";
+  config["die_builder"]["die_size"] = {{"width_micron", 120.0}, {"height_micron", 120.0}};
+  config["die_builder"]["margin"] = {{"left_micron", 15.0}, {"right_micron", 15.0}, {"top_micron", 15.0}, {"bottom_micron", 15.0}};
+  config["io_placer"] = {
+      {"mode", "io_cell"},
+      {"io_cell",
+       {{"mode", "auto"},
+        {"definition",
+         nlohmann::json::parse(R"({
+           "power_groups": [{
+             "members": [
+               {"master": "SYN_VDD", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [5.0, 5.0]}},
+               {"master": "SYN_VSS", "pin": "VSS", "net_pattern": ["VSS"], "source": {"layer": "MET4", "anchor_um": [5.0, 5.0]}}
+             ]
+           }],
+           "pad_sources": [
+             {"master": "SYN_ANA_SUP", "pin": "AVDD", "source": {"layer": "MET4", "anchor_um": [5.0, 5.0]}}
+           ]
+         })")}}},
+  };
+  config["phy_placer"]["well_tap"]["cell_name"] = "";
+  config["phy_placer"]["side_endcap"] = {{"left_cell_name", ""}, {"right_cell_name", ""}};
+  config["phy_placer"]["edge_endcap"] = nlohmann::json::object();
+  config["phy_placer"]["boundary_tap"] = {{"rule_micron", 0.0}};
+  config["pdn_generator"] = nlohmann::json::parse(R"({
+    "core_power_net": "VDD",
+    "core_ground_net": "VSS",
+    "source_mode": "io_pads",
+    "io_core_connect": {"enable": false},
+    "global_connect": [
+      {"net_name": "VDD", "instance_pin_name": "VDD", "is_power": true},
+      {"net_name": "VSS", "instance_pin_name": "VSS", "is_power": false},
+      {"net_name": "AVDD", "instance_pin_name": "AVDD", "is_power": true}
+    ]
+  })");
+  const std::string config_path = directory + "/io_cell_inline_def_config.json";
+  std::ofstream(config_path) << config.dump();
+
+  FPI.initFP({{"-config", config_path}});
+  FPI.runFP();
+  FPI.destroyFP();
+
+  bool passed = check(design->get_instance_list()->find_instance("IO_CORNER_BL") != nullptr
+                          && design->get_instance_list()->find_instance("IO_CORNER_BL")->get_cell_master()->get_name() == "SYN_CORNER",
+                      "Inline definition must auto-discover corner cell master from LEF");
+  auto* u_sig = design->get_instance_list()->find_instance("u_sig_0");
+  auto* u_ana = design->get_instance_list()->find_instance("u_ana_0");
+  passed = check(u_sig != nullptr && u_sig->is_fixed() && u_ana != nullptr && u_ana->is_fixed(),
+                 "Inline definition must auto-accept netlist CLASS PAD signal and analog supply instances")
+           && passed;
+  bool used_fill5 = false;
+  for (auto* inst : design->get_instance_list()->get_instance_list()) {
+    if (inst->get_cell_master() != nullptr && inst->get_cell_master()->get_name() == "SYN_FILL_5") {
+      used_fill5 = true;
+      break;
+    }
+  }
+  passed = check(used_fill5, "Inline definition must auto-discover and prefer wider CLASS PAD SPACER fillers from LEF") && passed;
+
+  std::ifstream ploc_stream(directory + "/inline_io_def/pdn_generator/power.ploc");
+  const std::string ploc_text((std::istreambuf_iterator<char>(ploc_stream)), std::istreambuf_iterator<char>());
+  passed = check(ploc_text.find("u_ana_0") != std::string::npos && ploc_text.find("AVDD") != std::string::npos,
+                 "source_mode=io_pads must read pad_sources from inline io_cell.definition")
+           && passed;
+
+  DataManager::initInst();
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+
+  {
+    auto bad_cfg = makeTestConfig();
+    bad_cfg["io_placer"]["io_cell"]["definition"] = "not_an_object";
+    std::ofstream(config_path) << bad_cfg.dump();
+    bool threw = false;
+    std::map<std::string, std::any> bad_map{{"-config", config_path}};
+    try {
+      FPI.wrapConfig(bad_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Non-object io_placer.io_cell.definition must be rejected") && passed;
+  }
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1712,6 +1899,7 @@ int main(int argc, char* argv[])
   passed = ifp::testIOCellPowerConfig(directory) && passed;
   passed = ifp::testIOCellVssFillerConfig(directory) && passed;
   passed = ifp::testMissingPDNKeysAndNullViaRulePitch(directory) && passed;
+  passed = ifp::testIOCellInlineDefinitionAndLefDiscovery(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;

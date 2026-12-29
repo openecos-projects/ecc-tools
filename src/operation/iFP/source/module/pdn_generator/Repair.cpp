@@ -1984,10 +1984,11 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
     if (micron_dbu <= 0) {
       FPLOG.error(Loc::current(), "Cannot write power.ploc: invalid micron DBU.");
     }
-    const auto declarations = loadIOPadSourceDeclarations(config.io_cell_definition_file);
+    std::string def_source_label;
+    const auto declarations = loadIOPadSourceDeclarations(config, &def_source_label);
     if (declarations.empty()) {
       FPLOG.error(Loc::current(), "Cannot write power.ploc in source_mode 'io_pads': no IO supply pad source declared in '",
-                  config.io_cell_definition_file, "'.");
+                  def_source_label, "'.");
     }
 
     struct ResolvedSourcePad
@@ -2078,16 +2079,12 @@ void PDNGenerator::outputPowerLocation(PGModel& pg_model)
       for (const auto& [old_name, new_name] : database.get_instance_rename_map()) {
         renamed_from[new_name] = old_name;
       }
-      if (!config.io_cell_definition_file.empty()) {
-        std::ifstream def_stream(config.io_cell_definition_file);
-        if (def_stream) {
-          nlohmann::json def_json;
-          def_stream >> def_json;
-          if (def_json.is_object() && def_json.contains("bond_pads") && def_json["bond_pads"].is_object()
-              && def_json["bond_pads"].contains("hosts") && def_json["bond_pads"]["hosts"].is_object()) {
-            for (const auto& [mname, _] : def_json["bond_pads"]["hosts"].items()) {
-              bondable_host_masters.insert(mname);
-            }
+      if (hasIOCellDefinition(config)) {
+        const nlohmann::json def_json = resolveIOCellDefinitionJson(config);
+        if (def_json.is_object() && def_json.contains("bond_pads") && def_json["bond_pads"].is_object()
+            && def_json["bond_pads"].contains("hosts") && def_json["bond_pads"]["hosts"].is_object()) {
+          for (const auto& [mname, _] : def_json["bond_pads"]["hosts"].items()) {
+            bondable_host_masters.insert(mname);
           }
         }
       }
