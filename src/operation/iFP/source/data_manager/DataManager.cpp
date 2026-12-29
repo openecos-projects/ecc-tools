@@ -185,9 +185,16 @@ void DataManager::printConfig()
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "input_path: ", _config.input_io_pin_path);
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "io_placer");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "mode: ", GetIOPlacerModeName()(_config.io_placer_mode));
+  const std::string def_label
+      = !_config.io_cell_definition_file.empty() ? _config.io_cell_definition_file : (!_config.io_cell_definition.empty() ? "<inline>" : "");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "io_cell_mode: ", GetPlacementModeName()(_config.io_cell_mode),
-             ", placement_file: ", _config.io_cell_file, ", definition_file: ", _config.io_cell_definition_file,
-             ", power_spacing: ", _config.io_cell_power_spacing_micron, ", auto_resize: ", _config.io_cell_auto_resize ? "true" : "false");
+             ", placement_file: ", _config.io_cell_file, ", definition_file: ", def_label,
+             ", power_spacing: ", _config.io_cell_power_spacing_micron,
+             ", max_signals_per_group: ", _config.io_cell_power_max_signals_per_group,
+             ", min_groups_per_side: ", _config.io_cell_power_min_groups_per_side,
+             ", vss_filler: ",
+             _config.io_cell_vss_filler.enable ? (_config.io_cell_vss_filler.master.empty() ? "auto" : _config.io_cell_vss_filler.master) : "false",
+             ", auto_resize: ", _config.io_cell_auto_resize ? "true" : "false");
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "pg_connect_list");
   std::vector<std::string> pg_net_name_list;
@@ -248,6 +255,25 @@ void DataManager::printConfig()
   for (PGStripe& pg_stripe : _config.pg_stripe_list) {
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "stripe: ", pg_stripe.get_layer_name(), ", width: ", pg_stripe.get_width_micron(),
                ", pitch: ", pg_stripe.get_pitch_micron(), ", offset: ", pg_stripe.get_offset_micron());
+  }
+  for (const PGRing& pg_ring : _config.pg_ring_list) {
+    std::string layers_desc = "{";
+    for (size_t idx = 0; idx < pg_ring.get_layers().size(); ++idx) {
+      if (idx != 0) {
+        layers_desc += ", ";
+      }
+      const auto& layer = pg_ring.get_layers()[idx];
+      layers_desc += layer.routing_layer_name + "(w=" + std::to_string(layer.width_micron);
+      if (layer.has_spacing) {
+        layers_desc += ",s=" + std::to_string(layer.spacing_micron);
+      }
+      layers_desc += ")";
+    }
+    layers_desc += "}";
+    const auto& offs = pg_ring.get_offsets_micron();
+    FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "ring: ", pg_ring.get_name(), ", layers: ", layers_desc,
+               ", offset_mode: ", pg_ring.get_offset_mode() == PGRingOffsetMode::kCore ? "core" : "pad", ", offsets: {", offs[0], " ", offs[1], " ", offs[2],
+               " ", offs[3], "}");
   }
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "phy_insert");

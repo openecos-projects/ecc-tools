@@ -160,16 +160,22 @@ void MacroPlacer::placeMacros()
   for (size_t i = 0; i < result.macros.size(); ++i) {
     const auto& macro = result.macros[i];
     auto& cell = instances[macro.instance_idx];
+    const bool was_placed = cell.get_placed();
     const int32_t width = cell.get_width(), height = cell.get_height();
+    const bool rotated_90 = macro.orient == PlacementOrientation::kW || macro.orient == PlacementOrientation::kE
+                            || macro.orient == PlacementOrientation::kFW || macro.orient == PlacementOrientation::kFE;
+    const int32_t bbox_w = rotated_90 ? height : width;
+    const int32_t bbox_h = rotated_90 ? width : height;
     const auto [x_dbu, y_dbu] = result.coordinates_dbu.at(i);
     // Clear any imported absolute halo before moving the macro.
     cell.set_has_imported_placement_halo(false);
     cell.set_coord(x_dbu, y_dbu);
     cell.set_orient(macro.orient);
-    cell.set_bounding_rect(x_dbu, y_dbu, x_dbu + width, y_dbu + height);
+    cell.set_bounding_rect(x_dbu, y_dbu, x_dbu + bbox_w, y_dbu + bbox_h);
     cell.set_placed(true);
     cell.set_fixed(true);
     cell.set_placement_updated(true);
+    FPI.refreshPlacedMacroPinShapes(cell, was_placed);
     _placed_macro_list.push_back(&cell);
   }
   checkMacroInCore();

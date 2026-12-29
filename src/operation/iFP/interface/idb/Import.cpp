@@ -25,6 +25,7 @@
 #include "Config.hpp"
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "IOPadSource.hpp"
 #include "IdbArea.h"
 #include "IdbBlockages.h"
 #include "IdbHalo.h"
@@ -159,14 +160,10 @@ bool isUtilizationCell(const idb::IdbInstance& instance, const std::string& io_c
 
 std::string configuredIOCorner(const Config& config)
 {
-  if (config.io_placer_mode != IOPlacerMode::kIOCell || config.io_cell_definition_file.empty()) {
+  if (config.io_placer_mode != IOPlacerMode::kIOCell || !hasIOCellDefinition(config)) {
     return {};
   }
-  std::ifstream stream(config.io_cell_definition_file);
-  if (!stream) {
-    FPLOG.error(Loc::current(), "Cannot read IO cell definition '", config.io_cell_definition_file, "'.");
-  }
-  const auto definition = nlohmann::json::parse(stream);
+  const auto definition = resolveIOCellDefinitionJson(config);
   return definition.value("corner", nlohmann::json::object()).value("master", "");
 }
 
@@ -273,7 +270,9 @@ void FPInterface::wrapDBInfo()
       auto& row = rows.emplace_back();
       row.set_name(source->get_name());
       row.set_site_name(source->get_site()->get_name());
+      row.set_site_origin_x(box->get_low_x());
       row.set_y(box->get_low_y());
+      row.set_orient(wrapPlacementOrientation(source->get_orient()));
       row.set_rect(box->get_low_x(), box->get_low_y(), box->get_high_x(), box->get_high_y());
     }
   }
@@ -477,6 +476,22 @@ std::vector<InstancePinShape> FPInterface::getPlacedShapes(const Instance& insta
     shape.set_rect(rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y());
   }
   return placed;
+}
+
+void FPInterface::refreshPlacedMacroPinShapes(Instance& instance, bool was_placed)
+{
+  auto* design = dmInst->get_idb_design();
+  auto* idb_instances = design != nullptr ? design->get_instance_list() : nullptr;
+  idb::IdbInstance* idb_instance = idb_instances != nullptr ? idb_instances->find_instance(instance.get_name()) : nullptr;
+  if (idb_instance != nullptr && idb_instance->get_cell_master() != nullptr) {
+    instance.get_pin_shape_list().clear();
+    wrapUnplacedMacroPinShapeList(idb_instance, instance);
+    instance.set_pin_shape_list(getPlacedShapes(instance, instance.get_pin_shape_list()));
+    return;
+  }
+  if (!was_placed && !instance.get_pin_shape_list().empty()) {
+    instance.set_pin_shape_list(getPlacedShapes(instance, instance.get_pin_shape_list()));
+  }
 }
 
 std::vector<InstancePinShape> FPInterface::getPlacedPinCutShapes(const Instance& instance, const CellMaster& master)
@@ -918,7 +933,7 @@ bool FPInterface::hasExistingPGRouting(const std::string& net_name)
   return false;
 }
 
-std::vector<RetainedObstacle> FPInterface::getRetainedRoutingObstacles()
+std::vector<RetainedObstacle> FPInterface::getRetainedRoutingObstacles(const std::set<std::string>& replaced_special_nets)
 {
   std::vector<RetainedObstacle> obstacles;
   auto* design = dmInst->get_idb_design();
@@ -1026,7 +1041,7 @@ std::vector<RetainedObstacle> FPInterface::getRetainedRoutingObstacles()
   }
   if (auto* special_nets = design->get_special_net_list(); special_nets != nullptr) {
     for (auto* net : special_nets->get_net_list()) {
-      if (net != nullptr && net->get_segment_num() > 0) {
+      if (net != nullptr && net->get_segment_num() > 0 && !replaced_special_nets.contains(net->get_net_name())) {
         append_special_wires(net->get_wire_list(), net->get_net_name());
       }
     }

@@ -122,7 +122,7 @@ bool checkClosedRing(int32_t expected_deep_pads_per_side = 0)
   std::vector<const Instance*> placed;
   int32_t corners = 0;
   for (const auto& cell : db.get_instance_list()) {
-    if (cell.is_delete_instance() || !cell.get_placed()) {
+    if (cell.is_delete_instance() || !cell.get_placed() || cell.get_macro() || cell.get_name().starts_with("IO_BOND_")) {
       continue;
     }
     const auto& rect = cell.get_bounding_rect();
@@ -194,10 +194,12 @@ bool testDeepPadCorners(const std::string& directory)
 
 bool testLargeFillerClosure(const std::string& directory)
 {
-  // A 2501000 DBU gap needs an odd number of 3000 DBU fillers.
+  // A 2511000 DBU line with spacing=1000 um gets 3 power groups (30000 DBU),
+  // leaving a 2481000 DBU gap that still needs an odd number of 3000 DBU fillers.
   initRing(directory, 2531000, 2531000, 10000, 1000, {2000, 3000});
   const auto exact = IOCellPlacer(FPDM.getConfig()).checkCapacity();
-  bool passed = check(exact.fits && exact.sides[0].free_length == 2501000, "Large gap must be exactly fillable without resize");
+  bool passed = check(exact.fits && exact.sides[0].group_count == 3 && exact.sides[0].free_length == 2481000,
+                      "Large gap must be exactly fillable without resize");
   passed = planAndPlace() && checkClosedRing() && passed;
   passed = check(FPDM.getDatabase().get_die().get_width() == 2531000, "Exact filler closure must preserve the die size") && passed;
 
@@ -470,7 +472,7 @@ bool testPowerOrderAndForbiddenAdjacencies(const std::string& directory)
     } catch (const std::runtime_error& failure) {
       error = failure.what();
     }
-    passed = check(error.find("Forbidden IO cell adjacency 'IO_POWER_vss_bottom_0' (PAD_VSS, N) -> 'IO_POWER_vssd_bottom_0' (PAD_VSSIO, N) at x = 40 um.")
+    passed = check(error.find("Forbidden IO cell adjacency 'IO_POWER_vss_bottom_0' (PAD_VSS, N) -> 'IO_POWER_vssd_bottom_0' (PAD_VSSIO, N) at x = 50 um.")
                        != std::string::npos,
                    "Expected forbidden auto adjacency error with seam details, got: " + error)
              && passed;
@@ -950,8 +952,24 @@ bool testMacroAffiliatedPadClustering(const std::string& directory)
     passed = check(top_cnt > 0 && left_cnt > 0 && top_cnt + left_cnt == 15,
                    "Oversized macro cluster must split across TOP and LEFT corner sides")
              && passed;
-    passed = check(report.sides[2].group_count == 1 && report.sides[3].group_count == 1,
-                   "Wrapped cluster slices must stay within spacing without inserting mid-cluster power packages")
+    passed = check(report.sides[2].group_count == 2 && report.sides[3].group_count == 2,
+                   "180 um edges with 100 um spacing must place 2 power groups per side without expanding die")
+             && passed;
+    int32_t top_min_x = INT32_MAX, top_max_x = INT32_MIN;
+    int32_t left_min_y = INT32_MAX, left_max_y = INT32_MIN;
+    for (int32_t i = 0; i < 15; ++i) {
+      const auto& inst = db.get_instance_list()[db.get_instance_name_to_idx_map().at("ana_sig_" + std::to_string(i))];
+      const int32_t s = pad_side(inst, db.get_die());
+      if (s == 2) {
+        top_min_x = std::min(top_min_x, inst.get_bounding_rect().get_ll_x());
+        top_max_x = std::max(top_max_x, inst.get_bounding_rect().get_ur_x());
+      } else if (s == 3) {
+        left_min_y = std::min(left_min_y, inst.get_bounding_rect().get_ll_y());
+        left_max_y = std::max(left_max_y, inst.get_bounding_rect().get_ur_y());
+      }
+    }
+    passed = check(top_max_x - top_min_x == top_cnt * 10000 && left_max_y - left_min_y == left_cnt * 10000,
+                   "Wrapped cluster slices must stay strictly contiguous without mid-cluster power packages")
              && passed;
   }
 
@@ -1775,6 +1793,738 @@ bool testBondPadPlacement(const std::string& directory)
   return passed;
 }
 
+bool testPowerGroupSizingAndDistribution(const std::string& directory)
+{
+  bool passed = true;
+
+  auto setup_4member_ring = [&](int32_t die_w, int32_t die_h, int32_t margin, int32_t num_sig, bool use_power_groups_def = false,
+                                int32_t def_min_groups = 1, double def_max_spacing = 1000.0) {
+    auto& db = FPDM.getDatabase();
+    db = Database();
+    db.set_micron_dbu(1000);
+    db.set_manufacture_grid(5);
+    db.get_die().set_rect(0, 0, die_w, die_h);
+    db.get_core().set_rect(margin, margin, die_w - margin, die_h - margin);
+    auto& site = db.get_site_map()["SITE"];
+    site.set_name("SITE");
+    site.set_width(200);
+    site.set_height(1400);
+    for (const auto* net_name : {"VDD", "VSS", "VDDIO", "VSSIO"}) {
+      db.get_net_list().emplace_back().set_name(net_name);
+    }
+    db.get_routing_layer_name_to_idx_map()["MET4"] = 0;
+    auto& met4 = db.get_routing_layer_list().emplace_back();
+    met4.set_name("MET4");
+
+    addMaster("CORNER", 119500, 119500);
+    addMaster("SIG_M", 30000, 119500);
+    addMaster("VDD_M", 30000, 119500);
+    addMaster("VSS_M", 30000, 119500);
+    addMaster("VDDIO_M", 30000, 119500);
+    addMaster("VSSIO_M", 30000, 119500);
+    addMaster("BP_SR", 30000, 119500);
+    db.get_cell_master_map().at("BP_SR").set_pad(true);
+    for (const auto* m : {"VDD_M", "VSS_M"}) {
+      InstancePinShape shape;
+      shape.set_pin_name(std::string(m) == "VDD_M" ? "VDD" : "VSS");
+      shape.set_layer_name("MET4");
+      shape.set_rect(5000, 100000, 25000, 119500);
+      db.get_cell_master_map().at(m).get_pg_pin_shapes().push_back(shape);
+    }
+    for (const auto& [fname, fw] : std::vector<std::pair<std::string, int32_t>>{
+             {"F10", 10000}, {"F5", 5000}, {"F1", 1000}, {"F01", 100}, {"F001", 10}, {"F0001", 1}}) {
+      addMaster(fname, fw, 119500);
+    }
+    for (int32_t i = 0; i < num_sig; ++i) {
+      const std::string name = "u_sig_" + std::to_string(i);
+      db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& inst = db.get_instance_list().emplace_back();
+      inst.set_name(name);
+      inst.set_master_name("SIG_M");
+      inst.set_from_netlist(true);
+    }
+
+    nlohmann::json def_json = {
+        {"corner", {{"master", "CORNER"}}},
+        {"signal_masters", {"SIG_M"}},
+        {"filler_masters",
+         {{{"master", "F10"}, {"width_micron", 10.0}},
+          {{"master", "F5"}, {"width_micron", 5.0}},
+          {{"master", "F1"}, {"width_micron", 1.0}},
+          {{"master", "F01"}, {"width_micron", 0.1}},
+          {{"master", "F001"}, {"width_micron", 0.01}},
+          {{"master", "F0001"}, {"width_micron", 0.001}}}},
+        {"bond_pads",
+         {{"min_spacing_micron", 5.0},
+          {"rdl_spacing_micron", 5.0},
+          {"outer_overhang_micron", 0.4},
+          {"masters", {{"BP_SR", {{"footprints_um", {{-7.5, -0.4, 37.5, 67.6}}}}}}},
+          {"schemes", {{"single_row", {{"standard", {"BP_SR"}}}}}},
+          {"hosts", {{"SIG_M", "standard"}, {"VDD_M", "standard"}, {"VSS_M", "standard"}, {"VDDIO_M", "standard"}, {"VSSIO_M", "standard"}}}}},
+    };
+    const nlohmann::json members = {
+        {{"master", "VDD_M"}, {"pin", "VDD"}, {"net_pattern", {"VDD"}}},
+        {{"master", "VSS_M"}, {"pin", "VSS"}, {"net_pattern", {"VSS"}}},
+        {{"master", "VSSIO_M"}, {"pin", "VSSD"}, {"net_pattern", {"VSSIO"}}},
+        {{"master", "VDDIO_M"}, {"pin", "VDDD"}, {"net_pattern", {"VDDIO"}}},
+    };
+    if (use_power_groups_def) {
+      def_json["power_groups"] = nlohmann::json::array({{
+          {"name", "supply"},
+          {"min_groups_per_side", def_min_groups},
+          {"max_spacing_micron", def_max_spacing},
+          {"members", members},
+      }});
+    } else {
+      def_json["power_members"] = members;
+    }
+    const std::string def_path = directory + "/power_sizing_def.json";
+    std::ofstream(def_path) << def_json.dump();
+
+    auto& cfg = FPDM.getConfig();
+    cfg = Config();
+    cfg.io_placer_mode = IOPlacerMode::kIOCell;
+    cfg.io_cell_mode = PlacementMode::kAuto;
+    cfg.io_cell_definition_file = def_path;
+    cfg.ip_temp_directory_path = directory + "/";
+    cfg.die_mode = DieMode::kDieSize;
+    cfg.die_site_name = "SITE";
+    cfg.die_width_micron = die_w / 1000.0;
+    cfg.die_height_micron = die_h / 1000.0;
+    cfg.die_margin_left_micron = margin / 1000.0;
+    cfg.die_margin_right_micron = margin / 1000.0;
+    cfg.die_margin_top_micron = margin / 1000.0;
+    cfg.die_margin_bottom_micron = margin / 1000.0;
+    cfg.core_power_net = "VDD";
+    cfg.core_ground_net = "VSS";
+    cfg.pg_io_core_connect.enabled = true;
+  };
+
+  // 1. Core-limited 4000x4000 um die with only 32 signal pads (8/side = 240 um < 1000 um):
+  //    line_len = 3761 um, W_pkg = 120 um, spacing = 1000 um -> ceil(3761 / 1120) = 4 groups/side,
+  //    uniformly distributed inside Core [140, 3860] um with inter-group gaps <= 1000 um.
+  setup_4member_ring(4000000, 4000000, 140000, 32);
+  {
+    IOCellPlacer placer(FPDM.getConfig());
+    const auto cap = placer.checkCapacity();
+    passed = check(cap.fits && cap.sides[0].group_count == 4 && cap.sides[1].group_count == 4 && cap.sides[2].group_count == 4
+                       && cap.sides[3].group_count == 4,
+                   "4000 um core-limited die must place 4 power groups per side")
+             && passed;
+    passed = check(placer.place() && checkClosedRing(), "4000 um core-limited die must place and close ring cleanly") && passed;
+    const auto& db = FPDM.getDatabase();
+    const auto& core = db.get_core();
+    std::vector<int32_t> bottom_vdd_x;
+    int32_t bottom_sig_cnt = 0;
+    int32_t bottom_sig_min_x = INT32_MAX;
+    int32_t bottom_sig_max_x = INT32_MIN;
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed()) {
+        continue;
+      }
+      if (inst.get_master_name() == "SIG_M" && inst.get_bounding_rect().get_ll_y() == 0) {
+        ++bottom_sig_cnt;
+        bottom_sig_min_x = std::min(bottom_sig_min_x, inst.get_bounding_rect().get_ll_x());
+        bottom_sig_max_x = std::max(bottom_sig_max_x, inst.get_bounding_rect().get_ur_x());
+      }
+      if (inst.get_master_name() == "VDD_M" || inst.get_master_name() == "VSS_M") {
+        const auto& r = inst.get_bounding_rect();
+        const bool horiz = (inst.get_orient() == PlacementOrientation::kN || inst.get_orient() == PlacementOrientation::kS);
+        const bool inside_core = horiz ? (r.get_ll_x() >= core.get_ll_x() && r.get_ur_x() <= core.get_ur_x())
+                                       : (r.get_ll_y() >= core.get_ll_y() && r.get_ur_y() <= core.get_ur_y());
+        passed = check(inside_core, "Core PG pad must lie inside core projection: " + inst.get_name()) && passed;
+        if (inst.get_master_name() == "VDD_M" && r.get_ll_y() == 0) {
+          bottom_vdd_x.push_back(r.get_ll_x());
+        }
+      }
+    }
+    std::ranges::sort(bottom_vdd_x);
+    passed = check(bottom_vdd_x.size() == 4, "Bottom edge must have 4 VDD_M pads") && passed;
+    if (bottom_vdd_x.size() == 4) {
+      for (size_t k = 1; k < bottom_vdd_x.size(); ++k) {
+        const int32_t pitch = bottom_vdd_x[k] - bottom_vdd_x[k - 1];
+        const int32_t edge_gap = pitch - 120000;
+        passed = check(edge_gap <= 1000000, "Inter-group edge gap must stay <= target_group_spacing (1000 um)") && passed;
+      }
+      passed = check(bottom_sig_cnt == 8 && (bottom_sig_max_x - bottom_sig_min_x == 8 * 30000)
+                         && bottom_vdd_x[1] + 120000 == bottom_sig_min_x && bottom_sig_max_x == bottom_vdd_x[2],
+                     "Plan A1 must keep all 8 bottom signals in one zero-gap contiguous block tightly bracketed by P_1 and P_2")
+               && passed;
+      passed = check(bottom_vdd_x.front() <= 900000 && bottom_vdd_x.back() >= 2950000,
+                     "Outer extra power groups P_0 and P_3 must cover the 4000 um Core edge")
+               && passed;
+    }
+    // 1b. Same 4000 um core-limited die with single_row bondpad spread enabled must preserve
+    //     outer distributed power groups while keeping the central 8-signal block compact at 50 um single-row pitch.
+    FPDM.getConfig().io_cell_bond_pad.enable = true;
+    FPDM.getConfig().io_cell_bond_pad.spread_for_single_row = true;
+    IOCellPlacer bp_placer(FPDM.getConfig());
+    passed = check(bp_placer.place(), "4000 um die with single_row bondpads must place cleanly") && passed;
+    std::vector<int32_t> bp_bottom_vdd_x;
+    int32_t bp_sig_min_x = INT32_MAX;
+    int32_t bp_sig_max_x = INT32_MIN;
+    int32_t bp_count = 0;
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed()) {
+        continue;
+      }
+      if (inst.get_name().starts_with("IO_BOND_")) {
+        ++bp_count;
+      } else if (inst.get_master_name() == "VDD_M" && inst.get_bounding_rect().get_ll_y() == 0) {
+        bp_bottom_vdd_x.push_back(inst.get_bounding_rect().get_ll_x());
+      } else if (inst.get_master_name() == "SIG_M" && inst.get_bounding_rect().get_ll_y() == 0) {
+        bp_sig_min_x = std::min(bp_sig_min_x, inst.get_bounding_rect().get_ll_x());
+        bp_sig_max_x = std::max(bp_sig_max_x, inst.get_bounding_rect().get_ur_x());
+      }
+    }
+    std::ranges::sort(bp_bottom_vdd_x);
+    passed = check(bp_count == 32 + 16 * 4 && bp_bottom_vdd_x.size() == 4 && bp_bottom_vdd_x.front() < 900000 && bp_bottom_vdd_x.back() > 2900000
+                       && (bp_sig_max_x - bp_sig_min_x == 7 * 50000 + 30000),
+                   "Single-row bondpad spread must keep outer power groups distributed and central 8-signal block at exact 50 um pitch")
+             && passed;
+  }
+  //    1000x1000 um die (line=761 um < 1120 -> N_edge=1), 80 signals (20/side = 600 um < 1000 um):
+  //    - default max_signals_per_group=16 -> ceil(20/16) = 2 groups/side (total 600+240=840 -> triggers auto-resize or fits larger die)
+  //    - on 1200x1200 um die (line=961 um < 1120 -> N_edge=1), 20 signals/side (600 um):
+  //      * max_signals_per_group=16 -> 2 groups/side (600 + 240 = 840 <= 961)
+  //      * max_signals_per_group=8  -> 3 groups/side (600 + 360 = 960 <= 961)
+  //      * max_signals_per_group=0  -> 1 group/side  (disabled SSO cap, N_edge=1)
+  setup_4member_ring(1200000, 1200000, 140000, 80);
+  {
+    const auto cap_def = IOCellPlacer(FPDM.getConfig()).checkCapacity();
+    passed = check(cap_def.fits && cap_def.sides[0].group_count == 2,
+                   "20 signals/side with default max_signals_per_group=16 must yield 2 groups/side")
+             && passed;
+    FPDM.getConfig().io_cell_power_max_signals_per_group = 8;
+    const auto cap_sso8 = IOCellPlacer(FPDM.getConfig()).checkCapacity();
+    passed = check(cap_sso8.fits && cap_sso8.sides[0].group_count == 3,
+                   "20 signals/side with max_signals_per_group=8 must yield 3 groups/side")
+             && passed;
+    FPDM.getConfig().io_cell_power_max_signals_per_group = 0;
+    const auto cap_sso0 = IOCellPlacer(FPDM.getConfig()).checkCapacity();
+    passed = check(cap_sso0.fits && cap_sso0.sides[0].group_count == 1,
+                   "20 signals/side with max_signals_per_group=0 must disable SSO cap and yield 1 group/side")
+             && passed;
+  }
+
+  // 3. Netlist power group floor: small 700x700 um die (line=461 um) with 8 complete netlist power groups
+  //    must place all 8 groups (2 per side) and leave zero unplaced netlist power pads.
+  setup_4member_ring(700000, 700000, 140000, 8);
+  {
+    auto& db = FPDM.getDatabase();
+    for (int32_t g = 0; g < 8; ++g) {
+      for (const auto* m : {"VDD_M", "VSS_M", "VSSIO_M", "VDDIO_M"}) {
+        const std::string name = std::string("u_nl_") + m + "_" + std::to_string(g);
+        db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+        auto& inst = db.get_instance_list().emplace_back();
+        inst.set_name(name);
+        inst.set_master_name(m);
+        inst.set_from_netlist(true);
+      }
+    }
+    IOCellPlacer placer(FPDM.getConfig());
+    const auto cap = placer.checkCapacity();
+    const int64_t total_groups = cap.sides[0].group_count + cap.sides[1].group_count + cap.sides[2].group_count + cap.sides[3].group_count;
+    passed = check(cap.fits && total_groups == 8, "Auto sizing must preserve all 8 netlist power groups") && passed;
+    passed = check(placer.place() && checkClosedRing(), "Ring with 8 netlist power groups must place cleanly") && passed;
+    int32_t unplaced_nl_pwr = 0;
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_from_netlist() && !inst.get_placed()
+          && (inst.get_master_name() == "VDD_M" || inst.get_master_name() == "VSS_M" || inst.get_master_name() == "VDDIO_M"
+              || inst.get_master_name() == "VSSIO_M")) {
+        ++unplaced_nl_pwr;
+      }
+    }
+    passed = check(unplaced_nl_pwr == 0, "Zero netlist power pads may remain unplaced when absorbed by floor") && passed;
+  }
+
+  // 4. Explicit groups_per_side override (asymmetric per-edge counts) overrides auto spacing & SSO.
+  setup_4member_ring(3000000, 3000000, 140000, 16);
+  {
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_power_groups_per_side = {3, 1, 2, 1};
+    IOCellPlacer placer(cfg);
+    const auto cap = placer.checkCapacity();
+    passed = check(cap.fits && cap.sides[0].group_count == 3 && cap.sides[1].group_count == 1 && cap.sides[2].group_count == 2
+                       && cap.sides[3].group_count == 1,
+                   "Explicit groups_per_side {3, 1, 2, 1} must override automatic sizing")
+             && passed;
+    passed = check(placer.place() && checkClosedRing(), "Asymmetric explicit groups_per_side must place and close ring cleanly") && passed;
+  }
+
+  // 5. io_cell_definition.json power_groups[].min_groups_per_side & max_spacing_micron fallback,
+  //    overridden when floorplan config sets them explicitly.
+  setup_4member_ring(1200000, 1200000, 140000, 8, /*use_power_groups_def=*/true, /*def_min_groups=*/2, /*def_max_spacing=*/400.0);
+  {
+    // Unoverridden config picks up definition max_spacing=400 (line=961, pkg=120 -> ceil(961/520)=2) and min_groups=2.
+    const auto cap_from_def = IOCellPlacer(FPDM.getConfig()).checkCapacity();
+    passed = check(cap_from_def.fits && cap_from_def.sides[0].group_count == 2,
+                   "io_cell_definition power_groups defaults must apply when floorplan config omits them")
+             && passed;
+    // Explicit floorplan config overrides definition defaults back to 1000 um / min 1 -> 1 group/side.
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_power_spacing_micron = 1000.0;
+    cfg.io_cell_power_spacing_explicit = true;
+    cfg.io_cell_power_min_groups_per_side = 1;
+    cfg.io_cell_power_min_groups_explicit = true;
+    const auto cap_override = IOCellPlacer(cfg).checkCapacity();
+    passed = check(cap_override.fits && cap_override.sides[0].group_count == 1,
+                   "Explicit floorplan config must override io_cell_definition power defaults")
+             && passed;
+  }
+
+  // 6. Bus-contiguous side assignment + Plan A1 tight bracketed layout + abutted ring_cells:
+  //    48 bus pads (bus_a_0..11, bus_b_0..11, bus_c_0..11, bus_d_0..11) added in interleaved/reverse
+  //    netlist order on a 2100x2100 um die must partition into 4 intact 12-bit buses (one per side)
+  //    in natural bit order 0..11, each forming a single 360 um contiguous block tightly bracketed by
+  //    [PWR_0][12 bus pads][PWR_1] with ring_cells (POC_M) directly abutting PWR_1.
+  setup_4member_ring(2100000, 2100000, 150000, 0);
+  {
+    auto& db = FPDM.getDatabase();
+    addMaster("POC_M", 30000, 119500);
+    db.get_net_list().emplace_back().set_name("POC");
+    {
+      std::ifstream in(FPDM.getConfig().io_cell_definition_file);
+      nlohmann::json def_j = nlohmann::json::parse(in);
+      def_j["ring_cells"] = nlohmann::json::array({{{"master", "POC_M"}, {"count", 4}}});
+      def_j["forbidden_adjacencies"]
+          = nlohmann::json::array({{{"left", "VDD_M"}, {"right", "POC_M"}}, {{"left", "POC_M"}, {"right", "VDD_M"}}});
+      std::ofstream(FPDM.getConfig().io_cell_definition_file) << def_j.dump();
+    }
+    const std::array<const char*, 4> prefixes{"bus_a_", "bus_b_", "bus_c_", "bus_d_"};
+    // Insert in scrambled bit and bus order (11 down to 0, cycling d/b/a/c) to verify natural sort.
+    for (int32_t bit = 11; bit >= 0; --bit) {
+      for (size_t p : {size_t{3}, size_t{1}, size_t{0}, size_t{2}}) {
+        const std::string name = std::string(prefixes[p]) + std::to_string(bit);
+        db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+        auto& inst = db.get_instance_list().emplace_back();
+        inst.set_name(name);
+        inst.set_master_name("SIG_M");
+        inst.set_from_netlist(true);
+      }
+    }
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place() && checkClosedRing(), "2100 um 4-bus Plan A1 ring must place and close cleanly") && passed;
+
+    const auto& die = db.get_die();
+    auto side_of = [&](const PlanarRect& r) -> int32_t {
+      if (r.get_ll_y() == die.get_ll_y()) return 0;
+      if (r.get_ur_x() == die.get_ur_x()) return 1;
+      if (r.get_ur_y() == die.get_ur_y()) return 2;
+      if (r.get_ll_x() == die.get_ll_x()) return 3;
+      return -1;
+    };
+    // Counterclockwise offset from each edge's starting corner (matching IOCellPlacer::placeCell).
+    auto ccw_offset = [&](int32_t s, const PlanarRect& r) -> int32_t {
+      switch (s) {
+        case 0: return r.get_ll_x() - die.get_ll_x();
+        case 1: return r.get_ll_y() - die.get_ll_y();
+        case 2: return die.get_ur_x() - r.get_ur_x();
+        case 3: return die.get_ur_y() - r.get_ur_y();
+        default: return -1;
+      }
+    };
+
+    const auto& idx_map = db.get_instance_name_to_idx_map();
+    for (size_t s = 0; s < 4; ++s) {
+      int32_t prev_off = -1;
+      for (int32_t bit = 0; bit < 12; ++bit) {
+        const std::string name = std::string(prefixes[s]) + std::to_string(bit);
+        const auto& inst = db.get_instance_list().at(idx_map.at(name));
+        const int32_t placed_side = side_of(inst.get_bounding_rect());
+        const int32_t off = ccw_offset(static_cast<int32_t>(s), inst.get_bounding_rect());
+        passed = check(placed_side == static_cast<int32_t>(s),
+                       "Bus pad " + name + " must stay grouped on side " + std::to_string(s))
+                 && passed;
+        if (bit > 0) {
+          passed = check(off == prev_off + 30000,
+                         "Adjacent bus bits must abut in ascending natural order without internal filler: " + name)
+                   && passed;
+        }
+        prev_off = off;
+      }
+      // Verify tight power-group bracketing around the 12-pad bus block: [PWR (120 um)][12 sigs (360 um)][PWR (120 um)].
+      int32_t pwr_min = INT32_MAX;
+      int32_t pwr_max = INT32_MIN;
+      int32_t poc_off = -1;
+      for (const auto& inst : db.get_instance_list()) {
+        if (inst.is_delete_instance() || !inst.get_placed() || side_of(inst.get_bounding_rect()) != static_cast<int32_t>(s)) {
+          continue;
+        }
+        const auto& m = inst.get_master_name();
+        const int32_t off = ccw_offset(static_cast<int32_t>(s), inst.get_bounding_rect());
+        if (m == "VDD_M" || m == "VSS_M" || m == "VSSIO_M" || m == "VDDIO_M") {
+          pwr_min = std::min(pwr_min, off);
+          pwr_max = std::max(pwr_max, off + 30000);
+        } else if (m == "POC_M") {
+          poc_off = off;
+        }
+      }
+      const int32_t sig_first = ccw_offset(static_cast<int32_t>(s),
+                                           db.get_instance_list().at(idx_map.at(std::string(prefixes[s]) + "0")).get_bounding_rect());
+      passed = check(pwr_min + 120000 == sig_first && sig_first + 360000 + 120000 == pwr_max,
+                     "Power packages must tightly bracket the 12-bit bus block with zero filler gap on side " + std::to_string(s))
+               && passed;
+      const bool rev_pkg = (s == 1 || s == 2);
+      const int32_t expected_poc = rev_pkg ? (pwr_min - 30000) : pwr_max;
+      passed = check(poc_off == expected_poc,
+                     "ring_cells (POC_M) must abut the VDDIO_M outer side of the power package on side " + std::to_string(s))
+               && passed;
+    }
+  }
+
+  // 7. Intact multi-wire peripheral bus grouping + 2-hop placed-macro barycenter edge preference:
+  //    4-wire SPI, 2-wire I2C, and 2-wire UART must each stay intact on a single edge (no mid-bus corner splits),
+  //    and a bus connected via glue logic to a placed Left-edge SRAM macro prefers the Left edge.
+  setup_4member_ring(1720000, 1720000, 140000, 0);
+  {
+    auto& db = FPDM.getDatabase();
+    addMaster("SRAM_M", 200000, 200000);
+    addMaster("BUF_M", 2000, 2000);
+    db.get_instance_name_to_idx_map()["u_left_sram"] = static_cast<int32_t>(db.get_instance_list().size());
+    auto& sram = db.get_instance_list().emplace_back();
+    sram.set_name("u_left_sram");
+    sram.set_master_name("SRAM_M");
+    sram.set_macro(true);
+    sram.set_from_netlist(true);
+    sram.set_placed(true);
+    sram.set_fixed(true);
+    sram.set_coord(160000, 760000);
+    sram.set_bounding_rect(160000, 760000, 360000, 960000);
+
+    const std::vector<std::string> pad_names = {
+        "gpio_pads[0].u_pad", "gpio_pads[1].u_pad", "gpio_pads[2].u_pad", "gpio_pads[3].u_pad",
+        "gpio_pads[4].u_pad", "gpio_pads[5].u_pad", "gpio_pads[6].u_pad", "gpio_pads[7].u_pad",
+        "u_clk_pad.u_cell",   "u_fault_pad.u_cell", "u_reset_pad.u_cell",
+        "u_i2c_scl_pad.u_pad", "u_i2c_sda_pad.u_pad",
+        "u_spi_cs_pad.u_cell", "u_spi_miso_pad.u_cell", "u_spi_mosi_pad.u_cell", "u_spi_sck_pad.u_cell",
+        "u_uart_rx_pad.u_cell", "u_uart_tx_pad.u_cell",
+    };
+    for (const auto& name : pad_names) {
+      db.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& inst = db.get_instance_list().emplace_back();
+      inst.set_name(name);
+      inst.set_master_name("SIG_M");
+      inst.set_from_netlist(true);
+    }
+    // Connect SPI bus via 4 separate buffer cells + multi-fanout internal net (so it isn't a 1-hop dedicated analog cluster,
+    // exercising the Stage-2 digital bus barycenter preference toward u_left_sram on the Left edge).
+    for (size_t k = 0; k < 4; ++k) {
+      const std::string bname = "u_spi_buf_" + std::to_string(k);
+      db.get_instance_name_to_idx_map()[bname] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& buf = db.get_instance_list().emplace_back();
+      buf.set_name(bname);
+      buf.set_master_name("BUF_M");
+      buf.set_from_netlist(true);
+
+      const std::string sname = "u_spi_sink_" + std::to_string(k);
+      db.get_instance_name_to_idx_map()[sname] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& sink = db.get_instance_list().emplace_back();
+      sink.set_name(sname);
+      sink.set_master_name("BUF_M");
+      sink.set_from_netlist(true);
+
+      const std::string pad_n = pad_names[13 + k];
+      auto& n1 = db.get_net_list().emplace_back();
+      n1.set_name("n_spi_pad_" + std::to_string(k));
+      n1.get_net_pin_list().emplace_back().set_instance_name(pad_n);
+      n1.get_net_pin_list().emplace_back().set_instance_name(bname);
+
+      auto& n2 = db.get_net_list().emplace_back();
+      n2.set_name("n_spi_sram_" + std::to_string(k));
+      n2.get_net_pin_list().emplace_back().set_instance_name(bname);
+      n2.get_net_pin_list().emplace_back().set_instance_name(sname);
+      n2.get_net_pin_list().emplace_back().set_instance_name("u_left_sram");
+      // Add 3 more dummy logic pins so seen_inst > 4 (preventing Stage-1 2-hop analog clustering).
+      for (int d = 0; d < 3; ++d) {
+        const std::string dname = "u_spi_logic_" + std::to_string(k) + "_" + std::to_string(d);
+        db.get_instance_name_to_idx_map()[dname] = static_cast<int32_t>(db.get_instance_list().size());
+        auto& lg = db.get_instance_list().emplace_back();
+        lg.set_name(dname);
+        lg.set_master_name("BUF_M");
+        lg.set_from_netlist(true);
+        n2.get_net_pin_list().emplace_back().set_instance_name(dname);
+      }
+    }
+
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place() && checkClosedRing(), "Peripheral bus grouping ring must place and close cleanly") && passed;
+    const auto& die = db.get_die();
+    const auto& idx_map = db.get_instance_name_to_idx_map();
+    auto side_of_name = [&](const std::string& nm) -> int32_t {
+      const auto& r = db.get_instance_list().at(idx_map.at(nm)).get_bounding_rect();
+      if (r.get_ll_y() == die.get_ll_y()) return 0;
+      if (r.get_ur_x() == die.get_ur_x()) return 1;
+      if (r.get_ur_y() == die.get_ur_y()) return 2;
+      if (r.get_ll_x() == die.get_ll_x()) return 3;
+      return -1;
+    };
+    const int32_t spi_s = side_of_name("u_spi_cs_pad.u_cell");
+    passed = check(spi_s == 3 && side_of_name("u_spi_miso_pad.u_cell") == spi_s && side_of_name("u_spi_mosi_pad.u_cell") == spi_s
+                       && side_of_name("u_spi_sck_pad.u_cell") == spi_s,
+                   "All 4 SPI pads must stay intact on the Left edge facing u_left_sram")
+             && passed;
+    const int32_t i2c_s = side_of_name("u_i2c_scl_pad.u_pad");
+    passed = check(i2c_s >= 0 && side_of_name("u_i2c_sda_pad.u_pad") == i2c_s, "Both I2C pads must stay intact on one edge") && passed;
+    const int32_t uart_s = side_of_name("u_uart_rx_pad.u_cell");
+    passed = check(uart_s >= 0 && side_of_name("u_uart_tx_pad.u_cell") == uart_s, "Both UART pads must stay intact on one edge") && passed;
+  }
+
+  // 8. Dual-Zone Analog/Macro Cluster Decoupling & Full-Edge Digital Supply Coverage:
+  //    On a 2200x2200 um chip with a placed bottom-right PLL macro (x=1820..2020, y=180..360),
+  //    the Bottom edge must decouple the right-aligned pure PLL cluster from the left-half digital pads
+  //    and global digital power group (eliminating >1000 um unpowered Core edge spans and isolating analog/digital IOs).
+  setup_4member_ring(2200000, 2200000, 150000, 0);
+  {
+    auto& db = FPDM.getDatabase();
+    addMaster("PLL_M", 200000, 180000);
+    db.get_instance_name_to_idx_map()["u_pll"] = static_cast<int32_t>(db.get_instance_list().size());
+    auto& pll = db.get_instance_list().emplace_back();
+    pll.set_name("u_pll");
+    pll.set_master_name("PLL_M");
+    pll.set_macro(true);
+    pll.set_from_netlist(true);
+    pll.set_placed(true);
+    pll.set_fixed(true);
+    pll.set_coord(1820000, 180000);
+    pll.set_bounding_rect(1820000, 180000, 2020000, 360000);
+
+    for (int32_t i = 0; i < 8; ++i) {
+      const std::string p_name = "pad_pll_" + std::to_string(i);
+      const std::string pin_n = "P" + std::to_string(i);
+      db.get_instance_name_to_idx_map()[p_name] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& inst = db.get_instance_list().emplace_back();
+      inst.set_name(p_name);
+      inst.set_master_name("SIG_M");
+      inst.set_from_netlist(true);
+
+      InstancePinShape ps;
+      ps.set_pin_name(pin_n);
+      ps.set_layer_name("MET4");
+      ps.set_rect(1830000 + i * 20000, 180000, 1840000 + i * 20000, 182000);
+      pll.get_pin_shape_list().push_back(ps);
+
+      auto& net = db.get_net_list().emplace_back();
+      net.set_name("n_pll_" + std::to_string(i));
+      net.get_net_pin_list().emplace_back().set_instance_name(p_name);
+      auto& mp = net.get_net_pin_list().emplace_back();
+      mp.set_instance_name("u_pll");
+      mp.set_pin_name(pin_n);
+    }
+    for (int32_t i = 0; i < 36; ++i) {
+      const std::string d_name = "pad_dig_" + std::to_string(i);
+      db.get_instance_name_to_idx_map()[d_name] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& inst = db.get_instance_list().emplace_back();
+      inst.set_name(d_name);
+      inst.set_master_name("SIG_M");
+      inst.set_from_netlist(true);
+    }
+
+    IOCellPlacer placer(FPDM.getConfig());
+    passed = check(placer.place() && checkClosedRing(), "Dual-zone analog/digital 2200 um chip must place and close cleanly") && passed;
+    const auto& idx_map = db.get_instance_name_to_idx_map();
+    int32_t pll_min_x = INT32_MAX, pll_max_x = INT32_MIN;
+    for (int32_t i = 0; i < 8; ++i) {
+      const auto& r = db.get_instance_list().at(idx_map.at("pad_pll_" + std::to_string(i))).get_bounding_rect();
+      passed = check(r.get_ll_y() == 0, "PLL pad must land on Bottom edge facing u_pll") && passed;
+      pll_min_x = std::min(pll_min_x, r.get_ll_x());
+      pll_max_x = std::max(pll_max_x, r.get_ur_x());
+    }
+    int32_t dig_bot_cnt = 0;
+    int32_t dig_max_x = INT32_MIN;
+    std::vector<int32_t> bot_vdd_x;
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed() || inst.get_bounding_rect().get_ll_y() != 0) {
+        continue;
+      }
+      if (inst.get_name().starts_with("pad_dig_")) {
+        ++dig_bot_cnt;
+        dig_max_x = std::max(dig_max_x, inst.get_bounding_rect().get_ur_x());
+      } else if (inst.get_master_name() == "VDD_M") {
+        bot_vdd_x.push_back(inst.get_bounding_rect().get_ll_x());
+      }
+    }
+    std::ranges::sort(bot_vdd_x);
+    passed = check(pll_max_x - pll_min_x == 8 * 30000 && (pll_min_x + pll_max_x) / 2 >= 1700000,
+                   "PLL analog cluster must stay contiguous and aligned opposite bottom-right u_pll")
+             && passed;
+    passed = check(dig_bot_cnt > 0 && pll_min_x - dig_max_x >= 120000,
+                   "Bottom digital pads must be physically decoupled from the PLL analog cluster (separated by filler + PWR_near)")
+             && passed;
+    passed = check(bot_vdd_x.size() == 2 && bot_vdd_x[0] < 1050000 && bot_vdd_x[1] > 1450000
+                       && (bot_vdd_x[1] - (bot_vdd_x[0] + 120000) <= 1000000),
+                   "Decoupled public power groups must cover both left and right halves of the 2200 um Bottom edge within 1000 um spacing")
+             && passed;
+  }
+
+  // 9. VSS filler replacement (`io_cell.vss_filler`):
+  //    - Automatically infers VSS_M (30 um) from core_ground_net = "VSS" when master == "".
+  //    - Replaces wide filler stretches with unbonded IO_FILL_VSS_* instances while preserving a
+  //      1-cell-width (30 um = 3 x FILL_10) physical buffer next to forbidden neighbors (VDDIO_M <-> VSS_M)
+  //      and flushing IO_FILL_VSS_* cleanly against PCORNER / POC_M / VDD_M boundaries.
+  //    - Keeps IO_POWER_* group counts balanced, emits 0 bondpads on IO_FILL_VSS_*, binds core ground
+  //      only when connect_to_core = true, and stays idempotent across repeated place() calls.
+  setup_4member_ring(2100000, 2100000, 150000, 16);
+  {
+    auto& db = FPDM.getDatabase();
+    addMaster("POC_M", 30000, 119500);
+    db.get_net_list().emplace_back().set_name("POC");
+    {
+      std::ifstream in(FPDM.getConfig().io_cell_definition_file);
+      nlohmann::json def_j = nlohmann::json::parse(in);
+      def_j["ring_cells"] = nlohmann::json::array({{{"master", "POC_M"}, {"count", 1}}});
+      def_j["forbidden_adjacencies"] = nlohmann::json::array({
+          {{"left", "VSS_M"}, {"right", "VDDIO_M"}},
+          {{"left", "VDDIO_M"}, {"right", "VSS_M"}},
+      });
+      def_j["bond_pads"]["hosts"]["POC_M"] = "standard";
+      std::ofstream(FPDM.getConfig().io_cell_definition_file) << def_j.dump();
+    }
+    auto& cfg = FPDM.getConfig();
+    cfg.io_cell_vss_filler.enable = true;
+    cfg.io_cell_vss_filler.master = "";  // Auto-resolve to VSS_M
+    cfg.io_cell_vss_filler.connect_to_core = true;
+    cfg.io_cell_bond_pad.enable = true;
+    passed = check(!cfg.io_cell_bond_pad.spread_for_single_row,
+                   "Default bond_pad.spread_for_single_row must be false to keep signal IOs abutted")
+             && passed;
+
+    // Add a staggered bondpad variant so dense active blocks bond cleanly while IO_FILL_VSS_* stay unbonded.
+    addMaster("BP_STAG_B", 30000, 119500);
+    addMaster("BP_STAG_T", 30000, 119500);
+    db.get_cell_master_map().at("BP_STAG_B").set_pad(true);
+    db.get_cell_master_map().at("BP_STAG_T").set_pad(true);
+    {
+      std::ifstream in(cfg.io_cell_definition_file);
+      nlohmann::json def_j = nlohmann::json::parse(in);
+      def_j["bond_pads"]["masters"]["BP_STAG_B"] = {{"footprints_um", {{-10.0, -0.4, 40.0, 67.6}}}};
+      def_j["bond_pads"]["masters"]["BP_STAG_T"] = {{"footprints_um", {{-10.0, 73.415, 40.0, 141.415}}}};
+      def_j["bond_pads"]["schemes"]["staggered"] = {{"standard", {"BP_STAG_B", "BP_STAG_T"}}};
+      std::ofstream(cfg.io_cell_definition_file) << def_j.dump();
+    }
+
+    IOCellPlacer placer(cfg);
+    passed = check(placer.place() && placer.place() && checkClosedRing(),
+                   "Idempotent VSS filler + bondpad + forbidden_adjacencies placement must close ring cleanly")
+             && passed;
+
+    int32_t vss_fill_cnt = 0;
+    int32_t std_fill_cnt = 0;
+    int32_t active_vss_cnt = 0;
+    int32_t bond_on_vss_fill = 0;
+    int32_t bond_total = 0;
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.get_placed()) {
+        continue;
+      }
+      if (inst.get_name().starts_with("IO_BOND_")) {
+        ++bond_total;
+        if (inst.get_name().find("IO_FILL_") != std::string::npos) {
+          ++bond_on_vss_fill;
+        }
+        continue;
+      }
+      if (inst.get_name().starts_with("IO_FILL_VSS_")) {
+        ++vss_fill_cnt;
+        passed = check(inst.get_master_name() == "VSS_M" && inst.get_io_cell_net_name() == "VSS" && inst.get_io_cell_pin_name() == "VSS",
+                       "IO_FILL_VSS_* must use inferred VSS_M and bind core VSS pin when connect_to_core=true")
+                 && passed;
+      } else if (inst.get_name().starts_with("IO_FILL_")) {
+        ++std_fill_cnt;
+      } else if (inst.get_master_name() == "VSS_M") {
+        ++active_vss_cnt;
+        passed = check(inst.get_name().starts_with("IO_POWER_vss_"), "Active power VSS_M must retain IO_POWER_vss_* naming") && passed;
+      }
+    }
+    passed = check(vss_fill_cnt >= 60 && active_vss_cnt == 8 && bond_on_vss_fill == 0 && bond_total == 16 + 8 * 4 + 1,
+                   "VSS filler must pack wide gaps without bonding IO_FILL_VSS_* or perturbing 8 active power groups")
+             && passed;
+
+    // Verify every VDDIO_M boundary facing a filler zone has >= 30 um (1 IO cell pitch) of standard filler separation from VSS_M.
+    for (int32_t edge_y : {0, 2100000 - 119500}) {
+      std::vector<const Instance*> row;
+      for (const auto& inst : db.get_instance_list()) {
+        if (!inst.is_delete_instance() && inst.get_placed() && !inst.get_name().starts_with("IO_BOND_")
+            && inst.get_bounding_rect().get_ll_y() == edge_y && inst.get_master_name() != "CORNER") {
+          row.push_back(&inst);
+        }
+      }
+      std::ranges::sort(row, {}, [](const Instance* a) { return a->get_bounding_rect().get_ll_x(); });
+      for (size_t i = 0; i < row.size(); ++i) {
+        if (row[i]->get_master_name() != "VDDIO_M") {
+          continue;
+        }
+        const int32_t vddio_lx = row[i]->get_bounding_rect().get_ll_x();
+        const int32_t vddio_ux = row[i]->get_bounding_rect().get_ur_x();
+        for (const Instance* other : row) {
+          if (other->get_name().starts_with("IO_FILL_VSS_")) {
+            const int32_t dist = std::max(vddio_lx - other->get_bounding_rect().get_ur_x(), other->get_bounding_rect().get_ll_x() - vddio_ux);
+            passed = check(dist >= 30000, "IO_FILL_VSS_* must keep >= 30 um (1 IO cell width) separation from VDDIO_M, got " + std::to_string(dist))
+                     && passed;
+          }
+        }
+      }
+    }
+
+    // Also verify connect_to_core = false leaves io_cell_net_name empty on IO_FILL_VSS_* while preserving IO_POWER_vss_*.
+    cfg.io_cell_vss_filler.connect_to_core = false;
+    IOCellPlacer placer_no_core(cfg);
+    passed = check(placer_no_core.place() && checkClosedRing(), "vss_filler with connect_to_core=false must place cleanly") && passed;
+    for (const auto& inst : db.get_instance_list()) {
+      if (!inst.is_delete_instance() && inst.get_placed() && inst.get_name().starts_with("IO_FILL_VSS_")) {
+        passed = check(inst.get_io_cell_net_name().empty(), "connect_to_core=false must not bind core IO routing task on IO_FILL_VSS_*") && passed;
+      }
+    }
+  }
+
+  // 10. Adaptive ring_cells: unmapped auxiliary PG pin skips auto-insertion when uninstantiated,
+  //     and netlist count > configured count scales ring placement to cover all netlist instances.
+  setup_4member_ring(1200000, 1200000, 150000, 0);
+  {
+    auto& db = FPDM.getDatabase();
+    addMaster("SYN_RING_CTRL", 30000, 119500);
+    db.get_cell_master_map().at("SYN_RING_CTRL").get_pg_pin_types()["AUX_CTRL"] = PGNetType::kGround;
+    {
+      std::ifstream in(FPDM.getConfig().io_cell_definition_file);
+      nlohmann::json def_j = nlohmann::json::parse(in);
+      def_j["ring_cells"] = nlohmann::json::array({{{"master", "SYN_RING_CTRL"}, {"count", 1}}});
+      std::ofstream(FPDM.getConfig().io_cell_definition_file) << def_j.dump();
+    }
+    {
+      IOCellPlacer placer_skip(FPDM.getConfig());
+      passed = check(placer_skip.place() && checkClosedRing(), "Unmapped auxiliary ring_cells must skip auto-insertion cleanly") && passed;
+      bool has_ctrl = false;
+      for (const auto& inst : db.get_instance_list()) {
+        if (!inst.is_delete_instance() && inst.get_placed() && inst.get_master_name() == "SYN_RING_CTRL") {
+          has_ctrl = true;
+        }
+      }
+      passed = check(!has_ctrl, "Unmapped ring_cells master must not be auto-inserted when absent from netlist") && passed;
+    }
+    for (int i = 0; i < 3; ++i) {
+      const std::string cname = "u_ring_ctrl_" + std::to_string(i);
+      db.get_instance_name_to_idx_map()[cname] = static_cast<int32_t>(db.get_instance_list().size());
+      auto& inst = db.get_instance_list().emplace_back();
+      inst.set_name(cname);
+      inst.set_master_name("SYN_RING_CTRL");
+      inst.set_from_netlist(true);
+    }
+    {
+      IOCellPlacer placer_scale(FPDM.getConfig());
+      passed = check(placer_scale.place() && checkClosedRing(), "Netlist ring_cells exceeding configured count must scale cleanly") && passed;
+      int placed_ctrl = 0;
+      for (const auto& inst : db.get_instance_list()) {
+        if (!inst.is_delete_instance() && inst.get_placed() && inst.get_master_name() == "SYN_RING_CTRL") {
+          ++placed_ctrl;
+        }
+      }
+      passed = check(placed_ctrl == 3, "All 3 netlist ring_cells instances must be placed, got " + std::to_string(placed_ctrl)) && passed;
+    }
+  }
+
+  return passed;
+}
+
 }  // namespace
 }  // namespace ifp
 
@@ -1803,6 +2553,7 @@ int main(int argc, char* argv[])
   passed = ifp::testMacroAffiliatedPadClustering(directory) && passed;
   passed = ifp::testIOPadSourceValidation(directory) && passed;
   passed = ifp::testBondPadPlacement(directory) && passed;
+  passed = ifp::testPowerGroupSizingAndDistribution(directory) && passed;
   ifp::FPInterface::destroyInst();
   ifp::DataManager::destroyInst();
   ifp::Utility::destroyInst();

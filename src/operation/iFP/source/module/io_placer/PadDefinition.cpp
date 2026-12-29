@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <tuple>
@@ -319,7 +320,7 @@ bool IOCellPlacer::isSignalMaster(const std::string& master) const
   if (std::ranges::find(_definition.signal_master_names, master) != _definition.signal_master_names.end()) {
     return true;
   }
-  if (powerMember(master) || isRingMaster(master) || master == _definition.corner_master_name
+  if (powerMember(master) || isRingMaster(master) || master == _definition.corner_master_name || master == _definition.vss_filler.master_name
       || std::ranges::any_of(_definition.filler_masters, [&](const auto& filler) { return filler.master_name == master; })) {
     return false;
   }
@@ -337,17 +338,18 @@ bool IOCellPlacer::isIOMaster(const std::string& master) const
   auto it = masters.find(master);
   return it != masters.end()
          && (it->second.get_pad() || it->second.get_pad_filler() || it->second.get_corner() || isSignalMaster(master) || powerMember(master)
-             || isRingMaster(master) || master == _definition.corner_master_name
+             || isRingMaster(master) || master == _definition.corner_master_name || master == _definition.vss_filler.master_name
              || std::ranges::any_of(_definition.filler_masters, [&](const auto& filler) { return filler.master_name == master; }));
 }
 
 void IOCellPlacer::prepareDefinition()
 {
   if (!_definition_ready) {
+    const std::string def_label = !_config.io_cell_definition_file.empty() ? _config.io_cell_definition_file : "io_placer.io_cell.definition";
     try {
       loadDefinition(_definition);
     } catch (const nlohmann::json::exception& error) {
-      FPLOG.error(Loc::current(), "Invalid IO cell definition '", _config.io_cell_definition_file, "': ", error.what());
+      FPLOG.error(Loc::current(), "Invalid IO cell definition '", def_label, "': ", error.what());
     }
     validateDefinition(_definition);
     _definition_ready = true;
@@ -385,21 +387,11 @@ std::set<std::string> IOCellPlacer::powerGroundIOPinNames() const
 
 void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
 {
-  const std::string& file_path = _config.io_cell_definition_file;
-  if (file_path.empty()) {
-    FPLOG.error(Loc::current(), "io_cell.definition_file_path must not be empty.");
+  if (!hasIOCellDefinition(_config)) {
+    FPLOG.error(Loc::current(), "io_cell.definition_file_path or io_cell.definition must not be empty.");
   }
-
-  std::ifstream stream(file_path);
-  if (!stream.is_open()) {
-    FPLOG.error(Loc::current(), "Failed to open IO Cell definition file '", file_path, "'.");
-  }
-
-  nlohmann::json root;
-  stream >> root;
-  if (!root.is_object()) {
-    FPLOG.error(Loc::current(), "IO Cell definition '", file_path, "' root must be a JSON object.");
-  }
+  std::string file_path;
+  nlohmann::json root = resolveIOCellDefinitionJson(_config, &file_path);
   definition = IOCellDefinition();
   nlohmann::json corner = root.value("corner", nlohmann::json::object());
   definition.corner_master_name = corner.value("master", "");
@@ -443,10 +435,32 @@ void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
     if (!root["power_groups"].is_array()) {
       FPLOG.error(Loc::current(), "IO Cell definition 'power_groups' must be an array.");
     }
-    // Backward compatibility: merge all members from the old power_groups schema.
+    // Backward compatibility: merge all members from the old power_groups schema
+    // while retaining technology-level min_groups_per_side / max_spacing_micron defaults.
     for (const nlohmann::json& group_json : root["power_groups"]) {
       if (!group_json.is_object()) {
         FPLOG.error(Loc::current(), "IO Cell 'power_groups' entry must be an object.");
+      }
+      if (group_json.contains("min_groups_per_side") && !group_json["min_groups_per_side"].is_null()) {
+        const auto& val = group_json["min_groups_per_side"];
+        if (!val.is_number_integer() || val.is_boolean() || val.get<int64_t>() < 1 || val.get<int64_t>() > INT32_MAX) {
+          FPLOG.error(Loc::current(), "IO Cell 'power_groups.min_groups_per_side' must be a positive integer.");
+        }
+        const int32_t parsed = static_cast<int32_t>(val.get<int64_t>());
+        definition.min_groups_per_side
+            = definition.min_groups_per_side.has_value() ? std::max(*definition.min_groups_per_side, parsed) : parsed;
+      }
+      if (group_json.contains("max_spacing_micron") && !group_json["max_spacing_micron"].is_null()) {
+        const auto& val = group_json["max_spacing_micron"];
+        if (!val.is_number() || val.is_boolean()) {
+          FPLOG.error(Loc::current(), "IO Cell 'power_groups.max_spacing_micron' must be a positive number.");
+        }
+        const double parsed = val.get<double>();
+        if (!std::isfinite(parsed) || parsed <= 0.0) {
+          FPLOG.error(Loc::current(), "IO Cell 'power_groups.max_spacing_micron' must be finite and > 0.");
+        }
+        definition.max_spacing_micron
+            = definition.max_spacing_micron.has_value() ? std::min(*definition.max_spacing_micron, parsed) : parsed;
       }
       if (!group_json.contains("members")) {
         continue;
@@ -660,6 +674,64 @@ void IOCellPlacer::loadDefinition(IOCellDefinition& definition)
                                        definition.signal_master_names.end());
   std::stable_sort(definition.power_members.begin(), definition.power_members.end(),
                    [](const IOCellPowerMember& lhs, const IOCellPowerMember& rhs) { return powerRoleOrder(lhs.prefix) < powerRoleOrder(rhs.prefix); });
+
+  std::set<std::string> claimed;
+  if (!definition.corner_master_name.empty()) {
+    claimed.insert(definition.corner_master_name);
+  }
+  for (const auto& name : definition.signal_master_names) {
+    claimed.insert(name);
+  }
+  for (const auto& member : definition.power_members) {
+    claimed.insert(member.master_name);
+  }
+  for (const auto& ring : definition.ring_members) {
+    claimed.insert(ring.master_name);
+  }
+  for (const auto& filler : definition.filler_masters) {
+    claimed.insert(filler.master_name);
+  }
+  for (const auto& [bp_name, _] : definition.bond_pads.masters) {
+    claimed.insert(bp_name);
+  }
+
+  if (definition.corner_master_name.empty()) {
+    std::vector<std::string> corner_candidates;
+    for (const auto& [mname, master] : FPDM.getDatabase().get_cell_master_map()) {
+      if (!claimed.contains(mname) && master.get_corner() && master.get_width() > 0 && master.get_width() == master.get_height()) {
+        corner_candidates.push_back(mname);
+      }
+    }
+    if (corner_candidates.size() == 1) {
+      definition.corner_master_name = corner_candidates.front();
+      claimed.insert(definition.corner_master_name);
+    } else if (corner_candidates.size() > 1) {
+      FPLOG.error(Loc::current(), "Multiple corner cell masters found in LEF; specify corner.master explicitly.");
+    }
+  }
+
+  if (definition.filler_masters.empty()) {
+    const int32_t dbu = FPDM.getDatabase().get_micron_dbu();
+    if (dbu > 0) {
+      std::vector<std::pair<int32_t, std::string>> filler_candidates;
+      for (const auto& [mname, master] : FPDM.getDatabase().get_cell_master_map()) {
+        if (!claimed.contains(mname) && master.get_pad_filler() && !master.get_corner() && master.get_width() > 0 && master.get_height() > 0) {
+          filler_candidates.emplace_back(master.get_width(), mname);
+        }
+      }
+      std::sort(filler_candidates.begin(), filler_candidates.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.first != rhs.first) {
+          return lhs.first > rhs.first;
+        }
+        return lhs.second < rhs.second;
+      });
+      for (const auto& [w_dbu, mname] : filler_candidates) {
+        definition.filler_masters.push_back({mname, static_cast<double>(w_dbu) / dbu});
+        claimed.insert(mname);
+      }
+    }
+  }
+
   if (definition.corner_master_name.empty()) {
     FPLOG.error(Loc::current(), "IO Cell definition does not specify corner.master.");
   }
@@ -686,8 +758,19 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
   if (corner.get_width() != corner.get_height()) {
     FPLOG.error(Loc::current(), "IO corner master must be square.");
   }
-  if (db.get_micron_dbu() <= 0 || micronToDbu(_config.io_cell_power_spacing_micron) <= 0) {
+  if (db.get_micron_dbu() <= 0 || effectivePowerSpacingDbu() <= 0) {
     FPLOG.error(Loc::current(), "IO cell power spacing must be at least one DBU.");
+  }
+  if (_config.io_cell_power_max_signals_per_group < 0) {
+    FPLOG.error(Loc::current(), "IO cell max_signals_per_group must be >= 0.");
+  }
+  if (effectiveMinGroupsPerSide() < 1) {
+    FPLOG.error(Loc::current(), "IO cell min_groups_per_side must be >= 1.");
+  }
+  for (size_t s = 0; s < kEdges.size(); ++s) {
+    if (_config.io_cell_power_groups_per_side[s].has_value() && *_config.io_cell_power_groups_per_side[s] < 1) {
+      FPLOG.error(Loc::current(), "IO cell groups_per_side on ", kEdges[s].name, " must be >= 1.");
+    }
   }
   std::set<std::string> assigned{definition.corner_master_name};
   auto assign = [&](const std::string& name) -> const CellMaster& {
@@ -725,15 +808,52 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
       FPLOG.error(Loc::current(), "IO filler '", filler.master_name, "' width does not match LEF.");
     }
   }
-  for (const auto& ring : definition.ring_members) {
-    assign(ring.master_name);
+  std::set<std::string> known_nets;
+  if (!_config.core_power_net.empty()) {
+    known_nets.insert(_config.core_power_net);
   }
+  if (!_config.core_ground_net.empty()) {
+    known_nets.insert(_config.core_ground_net);
+  }
+  for (const auto& net : db.get_net_list()) {
+    known_nets.insert(net.get_name());
+  }
+  std::vector<IOCellRingMember> active_rings;
+  for (auto ring : definition.ring_members) {
+    const auto& ring_master = assign(ring.master_name);
+    int32_t netlist_cnt = 0;
+    for (const auto& inst : db.get_instance_list()) {
+      if (!inst.is_delete_instance() && inst.is_from_netlist() && inst.get_master_name() == ring.master_name) {
+        ++netlist_cnt;
+      }
+    }
+    if (netlist_cnt > ring.count) {
+      ring.count = netlist_cnt;
+    }
+    bool all_pg_pins_mapped = true;
+    if (netlist_cnt == 0 && !ring_master.get_pg_pin_types().empty()) {
+      for (const auto& [pg_pin, _] : ring_master.get_pg_pin_types()) {
+        const bool rule_mapped = std::ranges::any_of(_config.pg_connect_list, [&](const PGGlobalConnect& r) {
+          return r.get_pin_name() == pg_pin && matchPattern(ring.master_name, r.get_master_pattern());
+        });
+        if (!rule_mapped && !known_nets.contains(pg_pin)) {
+          all_pg_pins_mapped = false;
+          break;
+        }
+      }
+    }
+    if (all_pg_pins_mapped) {
+      active_rings.push_back(std::move(ring));
+    }
+  }
+  definition.ring_members = std::move(active_rings);
   for (const auto& [left, right] : definition.forbidden_adjacencies) {
     lookup(left);
     lookup(right);
   }
   if (_config.io_cell_bond_pad.enable && !definition.bond_pads.configured) {
-    FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.enable is true, but IO cell definition '", _config.io_cell_definition_file,
+    const std::string def_label = !_config.io_cell_definition_file.empty() ? _config.io_cell_definition_file : "io_placer.io_cell.definition";
+    FPLOG.error(Loc::current(), "io_placer.io_cell.bond_pad.enable is true, but IO cell definition '", def_label,
                 "' does not define 'bond_pads'.");
   }
   if (definition.bond_pads.configured) {
@@ -776,6 +896,96 @@ void IOCellPlacer::validateDefinition(IOCellDefinition& definition)
           }
         }
       }
+    }
+  }
+
+  definition.vss_filler = {};
+  if (_config.io_cell_vss_filler.enable) {
+    auto is_ground_net = [&](const std::string& net_name) {
+      if (!_config.core_ground_net.empty() && net_name == _config.core_ground_net) {
+        return true;
+      }
+      return std::ranges::any_of(_config.pg_connect_list, [&](const PGGlobalConnect& r) {
+        return r.get_net_name() == net_name && r.get_net_type() == PGNetType::kGround;
+      });
+    };
+    if (_config.io_cell_vss_filler.master.empty()) {
+      const IOCellPowerMember* chosen = nullptr;
+      for (const auto& member : definition.power_members) {
+        if (!_config.core_ground_net.empty() && member.net_name == _config.core_ground_net) {
+          chosen = &member;
+          break;
+        }
+      }
+      if (chosen == nullptr) {
+        for (const auto& member : definition.power_members) {
+          if (is_ground_net(member.net_name) && (powerRoleOrder(member.prefix) == 1 || isCorePGMaster(member.master_name))) {
+            chosen = &member;
+            break;
+          }
+        }
+      }
+      if (chosen == nullptr) {
+        for (const auto& member : definition.power_members) {
+          if (powerRoleOrder(member.prefix) == 1) {
+            chosen = &member;
+            break;
+          }
+        }
+      }
+      if (chosen == nullptr) {
+        FPLOG.error(Loc::current(),
+                    "io_placer.io_cell.vss_filler.enable is true, but no core ground IO cell could be inferred from power_groups; specify "
+                    "io_placer.io_cell.vss_filler.master explicitly.");
+      }
+      definition.vss_filler = {true, chosen->master_name, chosen->pin_name, chosen->net_name};
+    } else {
+      const std::string& mname = _config.io_cell_vss_filler.master;
+      const auto& vf_master = lookup(mname);
+      if (mname == definition.corner_master_name || vf_master.get_corner() || vf_master.get_block()
+          || std::ranges::find(definition.signal_master_names, mname) != definition.signal_master_names.end()
+          || std::ranges::any_of(definition.ring_members, [&](const auto& r) { return r.master_name == mname; })
+          || definition.bond_pads.masters.contains(mname)) {
+        FPLOG.error(Loc::current(), "Invalid vss_filler master '", mname, "': must be a ground/filler IO cell master.");
+      }
+      if (vf_master.get_height() > corner.get_height()) {
+        FPLOG.error(Loc::current(), "IO vss_filler '", mname, "' is deeper than the corner.");
+      }
+      std::string pin_name;
+      std::string net_name;
+      for (const auto& member : definition.power_members) {
+        if (member.master_name == mname) {
+          pin_name = member.pin_name;
+          net_name = member.net_name;
+          break;
+        }
+      }
+      if (pin_name.empty()) {
+        for (const auto& [pg_pin, pg_type] : vf_master.get_pg_pin_types()) {
+          if (pg_type != PGNetType::kGround) {
+            continue;
+          }
+          for (const PGGlobalConnect& rule : _config.pg_connect_list) {
+            if (rule.get_net_type() == PGNetType::kGround && rule.get_pin_name() == pg_pin && matchPattern(mname, rule.get_master_pattern())
+                && (_config.core_ground_net.empty() || rule.get_net_name() == _config.core_ground_net)) {
+              pin_name = pg_pin;
+              net_name = rule.get_net_name();
+              break;
+            }
+          }
+          if (!pin_name.empty()) {
+            break;
+          }
+        }
+        if (pin_name.empty() && !_config.core_ground_net.empty()) {
+          const auto pit = vf_master.get_pg_pin_types().find(_config.core_ground_net);
+          if (pit != vf_master.get_pg_pin_types().end() && pit->second == PGNetType::kGround) {
+            pin_name = pit->first;
+            net_name = _config.core_ground_net;
+          }
+        }
+      }
+      definition.vss_filler = {true, mname, pin_name, net_name};
     }
   }
 }
@@ -1604,14 +1814,43 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPads(const std::vector<Bond
       }
     }
 
-    // Build exact pairwise conflict lists across all hosts (including nonadjacent & cross-edge corners).
+    // Build exact pairwise conflict lists across all hosts using X-interval scanline pruning.
     ConflictTable all_conflicts(n);
     std::vector<std::vector<size_t>> neighbors(n);
+    std::pair<size_t, size_t> first_fixed_pair{n, n};
     std::string first_fixed_clash;
     bool fixed_clash = false;
 
+    std::vector<int64_t> host_min_x(n, std::numeric_limits<int64_t>::max());
+    std::vector<int64_t> host_max_x(n, std::numeric_limits<int64_t>::lowest());
+    std::vector<size_t> sorted_hosts;
+    sorted_hosts.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      for (size_t j = i + 1; j < n; ++j) {
+      for (size_t v = 0; v < variant_names[i].size(); ++v) {
+        if (!allowed_no_core[i][v]) {
+          continue;
+        }
+        for (const auto& fp : unary[i][v].transformed_footprints) {
+          host_min_x[i] = std::min(host_min_x[i], fp.ll_x);
+          host_max_x[i] = std::max(host_max_x[i], fp.ur_x);
+        }
+      }
+      if (host_min_x[i] <= host_max_x[i]) {
+        sorted_hosts.push_back(i);
+      }
+    }
+    std::sort(sorted_hosts.begin(), sorted_hosts.end(), [&](size_t a, size_t b) {
+      return std::tie(host_min_x[a], a) < std::tie(host_min_x[b], b);
+    });
+
+    for (size_t a = 0; a < sorted_hosts.size(); ++a) {
+      const size_t ua = sorted_hosts[a];
+      for (size_t b = a + 1; b < sorted_hosts.size(); ++b) {
+        const size_t ub = sorted_hosts[b];
+        if (host_min_x[ub] >= host_max_x[ua] + min_spacing) {
+          break;
+        }
+        const auto [i, j] = std::minmax(ua, ub);
         bool any_active_edge = false;
         for (size_t vi = 0; vi < variant_names[i].size(); ++vi) {
           if (!allowed_no_core[i][vi]) {
@@ -1635,17 +1874,21 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPads(const std::vector<Bond
           neighbors[j].push_back(i);
           const bool i_single = (allowed[i][0] != allowed[i][1]);
           const bool j_single = (allowed[j][0] != allowed[j][1]);
-          if (i_single && j_single && first_fixed_clash.empty()) {
+          if (i_single && j_single && std::pair{i, j} < first_fixed_pair) {
             const size_t vi = allowed[i][0] ? 0 : 1;
             const size_t vj = allowed[j][0] ? 0 : 1;
             if (rectListClashes64(unary[i][vi].transformed_footprints, unary[j][vj].transformed_footprints, min_spacing)) {
               fixed_clash = true;
+              first_fixed_pair = {i, j};
               first_fixed_clash = "bondpad '" + variant_names[i][vi] + "' on '" + hosts[i].name + "' clashes (< " + formatUm(min_spacing, dbu)
                                   + " um) with '" + variant_names[j][vj] + "' on '" + hosts[j].name + "'";
             }
           }
         }
       }
+    }
+    for (auto& nb : neighbors) {
+      std::sort(nb.begin(), nb.end());
     }
 
     auto feasible_ignoring_core = [&]() -> bool {
@@ -1752,109 +1995,78 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPads(const std::vector<Bond
   return failure;
 }
 
+bool IOCellPlacer::isCellBonded(const CellRun& cell) const
+{
+  if (cell.role == Role::kFiller || cell.role == Role::kGroundFiller || !_definition.bond_pads.hosts.contains(cell.master)) {
+    return false;
+  }
+  if (isExcludedBondHost(cell.instance_idx, cell.name)) {
+    return false;
+  }
+  if (cell.name.starts_with("IO_POWER_") && isExcludedBondHost(-1, cell.name.substr(9))) {
+    return false;
+  }
+  return true;
+}
+
+std::pair<int64_t, int64_t> IOCellPlacer::bondPadLocalXRange(const std::string& bp_name) const
+{
+  const auto& masters = FPDM.getDatabase().get_cell_master_map();
+  const auto mit = masters.find(bp_name);
+  const int64_t bp_ox = mit != masters.end() ? mit->second.get_origin_x() : 0;
+  int64_t mn = std::numeric_limits<int64_t>::max();
+  int64_t mx = std::numeric_limits<int64_t>::lowest();
+  for (const auto& fp : _definition.bond_pads.masters.at(bp_name).footprints) {
+    mn = std::min<int64_t>(mn, int64_t{fp.get_ll_x()} + bp_ox);
+    mx = std::max<int64_t>(mx, int64_t{fp.get_ur_x()} + bp_ox);
+  }
+  return {mn, mx};
+}
+
 IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPadsForSidePlans(const std::array<SidePlan, 4>& sides, const std::string& only_scheme) const
 {
   const auto& db = FPDM.getDatabase();
   const auto& die = db.get_die();
   const auto& masters = db.get_cell_master_map();
-  const auto& instances = db.get_instance_list();
   std::vector<BondPadHost> hosts;
 
   for (size_t s = 0; s < kEdges.size(); ++s) {
     const auto& edge = kEdges[s];
-    // Pre-number power runs along the same sort order as normalizePowerInstanceNames() so exclusions match.
-    std::map<std::string, int32_t> power_seq;
-    struct ExpandedPlanRun
-    {
-      const CellRun* run = nullptr;
-      int64_t offset = 0;
-      std::string planned_name;
-    };
-    std::vector<ExpandedPlanRun> expanded;
+    std::vector<CellRun> expanded;
     for (const auto& run : sides[s].runs) {
-      if (run.role == Role::kFiller) {
+      if (run.role == Role::kFiller || run.role == Role::kGroundFiller) {
         continue;
       }
-      const auto& master = masters.at(run.master);
-      int64_t offset = run.offset;
+      const int64_t w = masters.at(run.master).get_width();
       for (int32_t j = 0; j < run.count; ++j) {
-        std::string hname = run.name;
-        if (hname.empty() && run.instance_idx >= 0) {
-          hname = instances[run.instance_idx].get_name();
-        }
-        expanded.push_back({&run, offset, std::move(hname)});
-        offset += master.get_width();
+        CellRun single = run;
+        single.count = 1;
+        single.offset = run.offset + j * w;
+        expanded.push_back(std::move(single));
       }
     }
-    // Match normalizePowerInstanceNames() ordering: bottom/top sort by ascending x, left/right by descending y.
-    std::vector<size_t> order(expanded.size());
-    for (size_t k = 0; k < expanded.size(); ++k) {
-      order[k] = k;
-    }
-    if (edge.type == IOEdgeType::kTop || edge.type == IOEdgeType::kRight) {
-      std::reverse(order.begin(), order.end());
-    }
-    for (size_t idx : order) {
-      auto& item = expanded[idx];
-      if (!item.planned_name.empty()) {
-        continue;
-      }
-      if (const auto* pm = powerMember(item.run->master); pm != nullptr) {
-        const int32_t seq = power_seq[pm->prefix]++;
-        item.planned_name = "IO_POWER_" + pm->prefix + "_" + std::string(edge.name) + "_" + std::to_string(seq);
-      } else {
-        item.planned_name = std::string(edge.name) + "_" + item.run->master + "_" + std::to_string(item.offset);
-      }
-    }
+    assignPlannedPowerNames(s, expanded);
 
-    for (const auto& item : expanded) {
-      const auto& run = *item.run;
-      auto kind_it = _definition.bond_pads.hosts.find(run.master);
-      if (kind_it == _definition.bond_pads.hosts.end()) {
+    for (const auto& cell : expanded) {
+      if (!isCellBonded(cell)) {
         continue;
       }
-      if (isExcludedBondHost(run.instance_idx, item.planned_name)) {
-        continue;
-      }
-      // Also check netlist-normalized power alias (<prefix>_<edge>_<seq>) when prefix matches.
-      if (item.planned_name.starts_with("IO_POWER_") && isExcludedBondHost(-1, item.planned_name.substr(9))) {
-        continue;
-      }
-      const auto& master = masters.at(run.master);
-      const PlacementOrientation orient = run.orient == PlacementOrientation::kNone ? edge.orient : run.orient;
+      const auto& master = masters.at(cell.master);
+      const PlacementOrientation orient = cell.orient == PlacementOrientation::kNone ? edge.orient : cell.orient;
       const int32_t placed_w = isRotated(orient) ? master.get_height() : master.get_width();
       const int32_t placed_h = isRotated(orient) ? master.get_width() : master.get_height();
-      int64_t x = die.get_ll_x();
-      int64_t y = die.get_ll_y();
-      switch (edge.type) {
-        case IOEdgeType::kBottom:
-          x += item.offset;
-          break;
-        case IOEdgeType::kRight:
-          x = die.get_ur_x() - placed_w;
-          y += item.offset;
-          break;
-        case IOEdgeType::kTop:
-          x = die.get_ur_x() - item.offset - placed_w;
-          y = die.get_ur_y() - placed_h;
-          break;
-        case IOEdgeType::kLeft:
-          y = die.get_ur_y() - item.offset - placed_h;
-          break;
-        default:
-          break;
-      }
-      hosts.push_back(BondPadHost{run.instance_idx,
-                                  item.planned_name,
-                                  kind_it->second,
+      const auto [x, y] = edgeOffsetToDieCoord(edge, die, cell.offset, placed_w, placed_h);
+      hosts.push_back(BondPadHost{cell.instance_idx,
+                                  cell.name,
+                                  _definition.bond_pads.hosts.at(cell.master),
                                   s,
-                                  item.offset,
-                                  static_cast<int32_t>(x),
-                                  static_cast<int32_t>(y),
+                                  cell.offset,
+                                  x,
+                                  y,
                                   master.get_width(),
                                   master.get_height(),
                                   orient,
-                                  isCoreOrSourcePGMaster(run.master)});
+                                  isCoreOrSourcePGMaster(cell.master)});
     }
   }
   return solveBondPads(hosts, only_scheme);
@@ -1878,7 +2090,7 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPadsForPlacedHosts(const st
       continue;
     }
     const auto& master = masters.at(inst.get_master_name());
-    if (master.get_corner() || master.get_pad_filler()) {
+    if (master.get_corner() || master.get_pad_filler() || (!inst.is_from_netlist() && inst.get_name().starts_with("IO_FILL_"))) {
       continue;
     }
     if (isExcludedBondHost(static_cast<int32_t>(idx), inst.get_name())) {
@@ -1900,7 +2112,6 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPadsForPlacedHosts(const st
       edge_idx = 3;
       offset = int64_t{die.get_ur_y()} - rect.get_ur_y();
     } else {
-      // Only IO ring cells abutting a die edge are eligible bondpad hosts.
       continue;
     }
     hosts.push_back(BondPadHost{static_cast<int32_t>(idx),
@@ -1921,351 +2132,50 @@ IOCellPlacer::BondPadSolution IOCellPlacer::solveBondPadsForPlacedHosts(const st
   return solveBondPads(hosts, only_scheme);
 }
 
-void IOCellPlacer::finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<SidePlan, 4>& base_sides, const std::array<int64_t, 4>& base_free,
-                                           const std::array<int64_t, 4>& tails, const std::array<std::optional<int64_t>, 4>& desired_centers,
-                                           const std::vector<size_t>& active_filler_indices, const std::vector<int64_t>& filler_widths, int64_t filler_gcd,
-                                           const FillerDecomposer& decompose_filler) const
+double IOCellPlacer::effectivePowerSpacingMicron() const
+{
+  const bool overridden = _config.io_cell_power_spacing_explicit || _config.io_cell_power_spacing_micron != Config{}.io_cell_power_spacing_micron;
+  if (overridden) {
+    return _config.io_cell_power_spacing_micron;
+  }
+  return _definition.max_spacing_micron.value_or(_config.io_cell_power_spacing_micron);
+}
+
+int32_t IOCellPlacer::effectivePowerSpacingDbu() const
+{
+  return micronToDbu(effectivePowerSpacingMicron());
+}
+
+int32_t IOCellPlacer::effectiveMinGroupsPerSide() const
+{
+  const bool overridden = _config.io_cell_power_min_groups_explicit
+                          || _config.io_cell_power_min_groups_per_side != Config{}.io_cell_power_min_groups_per_side;
+  if (overridden) {
+    return _config.io_cell_power_min_groups_per_side;
+  }
+  return _definition.min_groups_per_side.value_or(_config.io_cell_power_min_groups_per_side);
+}
+
+void IOCellPlacer::finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<std::vector<SideBlock>, 4>& side_blocks,
+                                           const std::array<SideSignalPlan, 4>& signal_plans, const std::array<int64_t, 4>& base_free,
+                                           const std::array<int64_t, 4>& tails, const FillerSolver& filler_solver) const
 {
   if (!_config.io_cell_bond_pad.enable || !_definition.bond_pads.configured || !plan.capacity.fits) {
     return;
   }
   const auto& db = FPDM.getDatabase();
-  const auto& die = db.get_die();
-  const auto& core = db.get_core();
   const auto& masters = db.get_cell_master_map();
-  const auto& instances = db.get_instance_list();
   const int64_t corner = masters.at(_definition.corner_master_name).get_width();
   const int32_t dbu = std::max(1, db.get_micron_dbu());
   const int64_t min_spacing = micronToDbu(_definition.bond_pads.min_spacing_micron);
-  const int64_t power_spacing = micronToDbu(_config.io_cell_power_spacing_micron);
-  const bool check_pg_proj = _config.pg_io_core_connect.enabled && core.get_width() > 0 && core.get_height() > 0;
-  const int64_t min_pg_overlap = std::max<int64_t>(1, 4 * dbu);
-
-  auto expand_side = [&](size_t s, const SidePlan& side) -> std::vector<CellRun> {
-    std::vector<CellRun> cells;
-    for (const auto& run : side.runs) {
-      if (run.role == Role::kFiller) {
-        continue;
-      }
-      const int64_t w = masters.at(run.master).get_width();
-      for (int32_t j = 0; j < run.count; ++j) {
-        CellRun single = run;
-        single.count = 1;
-        single.offset = run.offset + j * w;
-        if (single.name.empty() && single.instance_idx >= 0) {
-          single.name = instances[single.instance_idx].get_name();
-        }
-        cells.push_back(std::move(single));
-      }
-    }
-    // Annotate unnamed power runs with their planned normalized names so exclusions match across all passes.
-    std::map<std::string, int32_t> power_seq;
-    std::vector<size_t> order(cells.size());
-    for (size_t k = 0; k < cells.size(); ++k) {
-      order[k] = k;
-    }
-    if (kEdges[s].type == IOEdgeType::kTop || kEdges[s].type == IOEdgeType::kRight) {
-      std::reverse(order.begin(), order.end());
-    }
-    for (size_t idx : order) {
-      if (!cells[idx].name.empty()) {
-        continue;
-      }
-      if (const auto* pm = powerMember(cells[idx].master); pm != nullptr) {
-        const int32_t seq = power_seq[pm->prefix]++;
-        cells[idx].name = "IO_POWER_" + pm->prefix + "_" + std::string(kEdges[s].name) + "_" + std::to_string(seq);
-      }
-    }
-    return cells;
-  };
-
-  auto is_cell_bonded = [&](const CellRun& cell) -> bool {
-    if (!_definition.bond_pads.hosts.contains(cell.master)) {
-      return false;
-    }
-    if (isExcludedBondHost(cell.instance_idx, cell.name)) {
-      return false;
-    }
-    if (cell.name.starts_with("IO_POWER_") && isExcludedBondHost(-1, cell.name.substr(9))) {
-      return false;
-    }
-    return true;
-  };
-
-  // Validate consecutive power-package spacing (matching validateFileSide) on reconstructed cells + gaps.
-  auto check_power_spacing = [&](const std::vector<CellRun>& cells, const std::vector<int64_t>& gaps) -> bool {
-    const size_t n_members = _definition.power_members.size();
-    if (n_members == 0) {
-      return true;
-    }
-    size_t power_count = 0;
-    int64_t previous_end = 0;
-    int64_t cursor = 0;
-    for (size_t k = 0; k < cells.size(); ++k) {
-      const int64_t w = masters.at(cells[k].master).get_width();
-      if (powerMember(cells[k].master) != nullptr) {
-        if (power_count > 0 && power_count % n_members == 0 && cursor - previous_end > power_spacing) {
-          return false;
-        }
-        ++power_count;
-        previous_end = cursor + w;
-      }
-      cursor += w;
-      if (k < gaps.size()) {
-        cursor += gaps[k];
-      }
-    }
-    return true;
-  };
-
-  auto append_exact_fillers = [&](std::vector<CellRun>& runs, int64_t& cursor, int64_t gap) -> bool {
-    if (gap < 0) {
-      return false;
-    }
-    if (gap == 0) {
-      return true;
-    }
-    const auto [length, counts] = decompose_filler(gap);
-    if (length != gap) {
-      return false;
-    }
-    for (size_t j = 0; j < counts.size(); ++j) {
-      if (counts[j] > 0) {
-        runs.push_back({Role::kFiller, _definition.filler_masters[active_filler_indices[j]].master_name, cursor, static_cast<int32_t>(counts[j])});
-        cursor += counts[j] * filler_widths[j];
-      }
-    }
-    return true;
-  };
-
-  // Per-layer tangential PG rail spans [x0, x1] in master bbox-local coordinates (matching IOCoreTasks.hpp).
-  auto core_pg_layer_spans = [&](const std::string& master_name) -> std::vector<std::pair<int64_t, int64_t>> {
-    const auto& master = masters.at(master_name);
-    const auto* member = powerMember(master_name);
-    const auto& allowed_layers = _config.pg_io_core_connect.pin_layers;
-    std::map<std::string, std::pair<int64_t, int64_t>> by_layer;
-    for (const auto& shape : master.get_pg_pin_shapes()) {
-      if (member != nullptr && !member->pin_name.empty() && shape.get_pin_name() != member->pin_name) {
-        continue;
-      }
-      if (!db.get_routing_layer_name_to_idx_map().contains(shape.get_layer_name())) {
-        continue;
-      }
-      if (!allowed_layers.empty() && std::ranges::find(allowed_layers, shape.get_layer_name()) == allowed_layers.end()) {
-        continue;
-      }
-      auto [it, inserted] = by_layer.emplace(shape.get_layer_name(), std::pair<int64_t, int64_t>{shape.get_ll_x(), shape.get_ur_x()});
-      if (!inserted) {
-        it->second.first = std::min<int64_t>(it->second.first, shape.get_ll_x());
-        it->second.second = std::max<int64_t>(it->second.second, shape.get_ur_x());
-      }
-    }
-    std::vector<std::pair<int64_t, int64_t>> spans;
-    spans.reserve(by_layer.size());
-    for (const auto& [_, span] : by_layer) {
-      if (span.first < span.second) {
-        spans.push_back(span);
-      }
-    }
-    if (spans.empty()) {
-      spans.emplace_back(0, master.get_width());
-    }
-    return spans;
-  };
-
-  // Compute unmodified feasible leading shift window [pg_lo, pg_hi] so every selected core PG rail overlaps core tangentially.
-  auto pg_lead_window = [&](size_t s, const std::vector<CellRun>& cells, const std::vector<int64_t>& gaps, int64_t slack) -> std::pair<int64_t, int64_t> {
-    int64_t lo = 0;
-    int64_t hi = slack;
-    if (!check_pg_proj) {
-      return {lo, hi};
-    }
-    const Edge& edge = kEdges[s];
-    int64_t rel = 0;
-    for (size_t k = 0; k < cells.size(); ++k) {
-      const int64_t w = masters.at(cells[k].master).get_width();
-      if (isCorePGMaster(cells[k].master)) {
-        for (const auto& [px0, px1] : core_pg_layer_spans(cells[k].master)) {
-          const int64_t pw = std::max<int64_t>(1, px1 - px0);
-          const int64_t req = std::min<int64_t>(pw / 2, min_pg_overlap);
-          const int64_t r0 = rel + px0;
-          const int64_t r1 = rel + px1;
-          int64_t cell_lo = 0;
-          int64_t cell_hi = slack;
-          switch (edge.type) {
-            case IOEdgeType::kBottom:
-              cell_lo = (int64_t{core.get_ll_x()} + req) - (int64_t{die.get_ll_x()} + corner + r1);
-              cell_hi = (int64_t{core.get_ur_x()} - req) - (int64_t{die.get_ll_x()} + corner + r0);
-              break;
-            case IOEdgeType::kRight:
-              cell_lo = (int64_t{core.get_ll_y()} + req) - (int64_t{die.get_ll_y()} + corner + r1);
-              cell_hi = (int64_t{core.get_ur_y()} - req) - (int64_t{die.get_ll_y()} + corner + r0);
-              break;
-            case IOEdgeType::kTop:
-              cell_lo = (int64_t{die.get_ur_x()} - corner - r1) - (int64_t{core.get_ur_x()} - req);
-              cell_hi = (int64_t{die.get_ur_x()} - corner - r0) - (int64_t{core.get_ll_x()} + req);
-              break;
-            case IOEdgeType::kLeft:
-              cell_lo = (int64_t{die.get_ur_y()} - corner - r1) - (int64_t{core.get_ur_y()} - req);
-              cell_hi = (int64_t{die.get_ur_y()} - corner - r0) - (int64_t{core.get_ll_y()} + req);
-              break;
-            default:
-              break;
-          }
-          lo = std::max(lo, cell_lo);
-          hi = std::min(hi, cell_hi);
-        }
-      }
-      rel += w;
-      if (k < gaps.size()) {
-        rel += gaps[k];
-      }
-    }
-    return {lo, hi};
-  };
-
-  auto is_exact_gap = [&](int64_t gap) -> bool { return gap == 0 || (gap > 0 && decompose_filler(gap).first == gap); };
-
-  // Build one side by finding the closest filler-exact (lead, trail) pair inside the feasible [lo, hi] window.
-  auto build_side = [&](size_t s, const std::vector<CellRun>& cells, const std::vector<int64_t>& gaps, int64_t min_corner_reserve,
-                        bool center_when_free, SidePlan& out) -> bool {
-    int64_t span = 0;
-    for (size_t k = 0; k < cells.size(); ++k) {
-      span += masters.at(cells[k].master).get_width();
-      if (k < gaps.size()) {
-        span += gaps[k];
-      }
-    }
-    const int64_t line_len = kEdges[s].length() - 2 * corner;
-    const int64_t rem = line_len - span;
-    if (rem < tails[s]) {
-      return false;
-    }
-    const int64_t slack = rem - tails[s];
-    const auto [pg_lo, pg_hi] = pg_lead_window(s, cells, gaps, slack);
-    // Reject immediately if core-PG projection window is empty; never clamp an impossible interval.
-    if (pg_lo > pg_hi || pg_hi < 0 || pg_lo > slack) {
-      return false;
-    }
-    const int64_t hard_lo = std::max<int64_t>(0, pg_lo);
-    const int64_t hard_hi = std::min<int64_t>(slack, pg_hi);
-    int64_t lo = hard_lo;
-    int64_t hi = hard_hi;
-    if (min_corner_reserve > 0) {
-      const int64_t r_lo = std::max(hard_lo, min_corner_reserve);
-      const int64_t r_hi = std::min(hard_hi, slack - min_corner_reserve);
-      if (r_lo <= r_hi) {
-        lo = r_lo;
-        hi = r_hi;
-      }
-    }
-    int64_t desired = lo;
-    if (desired_centers[s].has_value()) {
-      desired = std::clamp<int64_t>(*desired_centers[s] - (corner + span / 2), lo, hi);
-    } else if (center_when_free) {
-      desired = std::clamp<int64_t>(slack / 2, lo, hi);
-    }
-
-    auto find_exact_lead = [&](int64_t w_lo, int64_t w_hi, int64_t target) -> std::optional<int64_t> {
-      if (w_lo > w_hi) {
-        return std::nullopt;
-      }
-      target = std::clamp(target, w_lo, w_hi);
-      auto valid_lead = [&](int64_t cand) -> bool {
-        if (cand < w_lo || cand > w_hi) {
-          return false;
-        }
-        const int64_t trail = rem - cand;
-        return trail >= tails[s] && is_exact_gap(cand) && is_exact_gap(trail);
-      };
-      if (valid_lead(target)) {
-        return target;
-      }
-      const int64_t snapped = decompose_filler(target).first;
-      if (valid_lead(snapped)) {
-        return snapped;
-      }
-      const int64_t base = (target / filler_gcd) * filler_gcd;
-      for (int64_t step = 0; step <= 64; ++step) {
-        const int64_t delta = step * filler_gcd;
-        if (valid_lead(base + delta)) {
-          return base + delta;
-        }
-        if (step > 0 && valid_lead(base - delta)) {
-          return base - delta;
-        }
-      }
-      if (valid_lead(w_lo)) {
-        return w_lo;
-      }
-      if (valid_lead(w_hi)) {
-        return w_hi;
-      }
-      return std::nullopt;
-    };
-
-    auto chosen_lead = find_exact_lead(lo, hi, desired);
-    if (!chosen_lead.has_value() && (lo != hard_lo || hi != hard_hi)) {
-      chosen_lead = find_exact_lead(hard_lo, hard_hi, desired);
-    }
-    if (!chosen_lead.has_value()) {
-      return false;
-    }
-    const int64_t lead = *chosen_lead;
-    const int64_t trail = rem - lead;
-
-    out = base_sides[s];
-    out.runs.clear();
-    out.active_span = span;
-    int64_t cursor = corner;
-    if (!append_exact_fillers(out.runs, cursor, lead)) {
-      return false;
-    }
-    for (size_t k = 0; k < cells.size(); ++k) {
-      CellRun cell = cells[k];
-      cell.offset = cursor;
-      out.runs.push_back(cell);
-      cursor += masters.at(cell.master).get_width();
-      if (k < gaps.size() && gaps[k] > 0) {
-        if (!append_exact_fillers(out.runs, cursor, gaps[k])) {
-          return false;
-        }
-      }
-    }
-    if (!append_exact_fillers(out.runs, cursor, trail)) {
-      return false;
-    }
-    return cursor + corner == kEdges[s].length();
-  };
-
-  auto check_plan_pg_projection = [&](const std::array<SidePlan, 4>& sides) -> bool {
-    if (!check_pg_proj) {
-      return true;
-    }
-    for (size_t s = 0; s < 4; ++s) {
-      const auto cells = expand_side(s, sides[s]);
-      if (cells.empty()) {
-        continue;
-      }
-      std::vector<int64_t> gaps(cells.size() > 1 ? cells.size() - 1 : 0, 0);
-      for (size_t k = 0; k + 1 < cells.size(); ++k) {
-        gaps[k] = cells[k + 1].offset - (cells[k].offset + masters.at(cells[k].master).get_width());
-      }
-      const int64_t actual_lead = cells.front().offset - corner;
-      const int64_t line_len = kEdges[s].length() - 2 * corner;
-      const int64_t span = (cells.back().offset + masters.at(cells.back().master).get_width()) - cells.front().offset;
-      const int64_t slack = line_len - span - tails[s];
-      const auto [pg_lo, pg_hi] = pg_lead_window(s, cells, gaps, slack);
-      if (pg_lo > pg_hi || actual_lead < pg_lo || actual_lead > pg_hi) {
-        return false;
-      }
-    }
-    return true;
-  };
 
   std::array<std::vector<CellRun>, 4> side_cells;
+  std::array<int64_t, 4> base_active_spans{};
   for (size_t s = 0; s < 4; ++s) {
-    side_cells[s] = expand_side(s, base_sides[s]);
+    for (const auto& blk : side_blocks[s]) {
+      base_active_spans[s] += blk.width;
+      side_cells[s].insert(side_cells[s].end(), blk.cells.begin(), blk.cells.end());
+    }
   }
 
   BondPadSolution last_solution;
@@ -2277,11 +2187,8 @@ void IOCellPlacer::finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<Si
     }
   };
 
-  // Track exact perimeter requirement per side across schemes so auto_resize gets true deficits.
   std::array<int64_t, 4> best_required_line{};
-  for (size_t s = 0; s < 4; ++s) {
-    best_required_line[s] = std::numeric_limits<int64_t>::max();
-  }
+  best_required_line.fill(std::numeric_limits<int64_t>::max());
   auto update_required_lines = [&](const std::array<int64_t, 4>& req_lines) {
     int64_t cur_max = 0;
     int64_t new_max = 0;
@@ -2304,45 +2211,64 @@ void IOCellPlacer::finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<Si
     }
   };
 
-  // Iterate all configured schemes in order (single_row -> staggered -> any additional custom schemes).
+  auto try_scheme_layout = [&](const std::string& scheme_name, const std::array<std::vector<int64_t>, 4>& min_gaps, int64_t corner_reserve,
+                               bool center, bool record_for_resize) -> bool {
+    std::array<SidePlan, 4> cand_sides;
+    std::array<int64_t, 4> req_lines{};
+    bool all_fit = true;
+    bool spacing_ok = true;
+    for (size_t s = 0; s < 4; ++s) {
+      auto layout = solveSideLayout(s, side_blocks[s], signal_plans[s], min_gaps[s], tails[s], corner_reserve, center,
+                                    /*strict_pg_projection=*/true, plan.die, plan.core, filler_solver);
+      req_lines[s] = layout.required_line;
+      if (!layout.spacing_ok) {
+        spacing_ok = false;
+      }
+      if (!layout.fits) {
+        all_fit = false;
+      }
+      cand_sides[s] = std::move(layout.plan);
+    }
+    if (record_for_resize && spacing_ok) {
+      update_required_lines(req_lines);
+    }
+    if (!all_fit) {
+      return false;
+    }
+    auto sol = solveBondPadsForSidePlans(cand_sides, scheme_name);
+    if (sol.valid) {
+      accept_plan(std::move(cand_sides));
+      return true;
+    }
+    record_failure(std::move(sol));
+    return false;
+  };
+
+  const std::array<std::vector<int64_t>, 4> zero_gaps{};
+
   for (const auto& scheme : _definition.bond_pads.schemes) {
     if (scheme.name == "single_row") {
-      // Phase B1: Compact single_row (must also respect core PG projection).
-      if (check_plan_pg_projection(plan.sides)) {
-        auto sol = solveBondPadsForSidePlans(plan.sides, scheme.name);
-        if (sol.valid) {
-          return;
-        }
-        record_failure(std::move(sol));
+      if (try_scheme_layout(scheme.name, zero_gaps, /*corner_reserve=*/0, /*center=*/true, /*record_for_resize=*/false)) {
+        return;
       }
-      // Phase B2: Spread bonded hosts for single_row when perimeter has slack & power spacing stays valid.
       if (_config.io_cell_bond_pad.spread_for_single_row) {
-        std::array<SidePlan, 4> spread_sides;
-        std::array<int64_t, 4> spread_req{};
-        bool all_fit = true;
-        bool spacing_ok = true;
+        std::array<std::vector<int64_t>, 4> sr_gaps;
         for (size_t s = 0; s < 4; ++s) {
           const auto& cells = side_cells[s];
-          std::vector<int64_t> gaps(cells.size() > 1 ? cells.size() - 1 : 0, 0);
+          auto& gaps = sr_gaps[s];
+          gaps.assign(cells.size() > 1 ? cells.size() - 1 : 0, 0);
           int64_t cursor = 0;
           bool has_prev_bonded = false;
           int64_t prev_fp_max_x = std::numeric_limits<int64_t>::lowest();
           for (size_t k = 0; k < cells.size(); ++k) {
             const int64_t w = masters.at(cells[k].master).get_width();
-            if (is_cell_bonded(cells[k])) {
+            if (isCellBonded(cells[k])) {
               const std::string& kind = _definition.bond_pads.hosts.at(cells[k].master);
-              const std::string& bp_name = scheme.variants.at(kind).front();
-              const auto& fps = _definition.bond_pads.masters.at(bp_name).footprints;
-              int64_t local_min_x = std::numeric_limits<int64_t>::max();
-              int64_t local_max_x = std::numeric_limits<int64_t>::lowest();
-              for (const auto& fp : fps) {
-                local_min_x = std::min<int64_t>(local_min_x, fp.get_ll_x());
-                local_max_x = std::max<int64_t>(local_max_x, fp.get_ur_x());
-              }
+              const auto [local_min_x, local_max_x] = bondPadLocalXRange(scheme.variants.at(kind).front());
               if (has_prev_bonded && k > 0) {
                 const int64_t min_start = prev_fp_max_x + min_spacing - local_min_x;
                 if (min_start > cursor) {
-                  const int64_t need = decompose_filler(min_start - cursor).first;
+                  const int64_t need = filler_solver.decompose(min_start - cursor).length;
                   gaps[k - 1] += need;
                   cursor += need;
                 }
@@ -2352,145 +2278,67 @@ void IOCellPlacer::finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<Si
             }
             cursor += w;
           }
-          spread_req[s] = cursor + tails[s];
-          if (!check_power_spacing(cells, gaps)) {
-            spacing_ok = false;
-            all_fit = false;
-            break;
-          }
-          if (!build_side(s, cells, gaps, 0, true, spread_sides[s])) {
-            all_fit = false;
-          }
         }
-        if (spacing_ok) {
-          update_required_lines(spread_req);
-        }
-        if (all_fit) {
-          auto sol = solveBondPadsForSidePlans(spread_sides, scheme.name);
-          if (sol.valid) {
-            accept_plan(std::move(spread_sides));
-            return;
-          }
-          record_failure(std::move(sol));
+        if (try_scheme_layout(scheme.name, sr_gaps, /*corner_reserve=*/0, /*center=*/true, /*record_for_resize=*/true)) {
+          return;
         }
       }
     } else if (scheme.name == "staggered") {
-      // Phase C: Staggered with corner reserves, strict PG projection, and deduplicated single-pass OSC gaps.
-      auto try_staggered = [&](bool center, int64_t corner_reserve, bool add_osc_gaps) -> bool {
-        std::array<SidePlan, 4> cand;
-        std::array<int64_t, 4> stag_req{};
-        bool all_built = true;
-        for (size_t s = 0; s < 4; ++s) {
-          const auto& cells = side_cells[s];
-          std::vector<int64_t> gaps(cells.size() > 1 ? cells.size() - 1 : 0, 0);
-          if (add_osc_gaps && cells.size() >= 2) {
-            // Single forward pass: allocate only the positive residual gap per conflicting pair (adjacent or 2-hop).
-            auto fp_x_range = [&](const std::string& bp_name) -> std::pair<int64_t, int64_t> {
-              int64_t mn = std::numeric_limits<int64_t>::max();
-              int64_t mx = std::numeric_limits<int64_t>::lowest();
-              for (const auto& fp : _definition.bond_pads.masters.at(bp_name).footprints) {
-                mn = std::min<int64_t>(mn, fp.get_ll_x());
-                mx = std::max<int64_t>(mx, fp.get_ur_x());
-              }
-              return {mn, mx};
-            };
-            for (size_t p = 0; p < cells.size(); ++p) {
-              if (!is_cell_bonded(cells[p])) {
-                continue;
-              }
-              const auto& vp = scheme.variants.at(_definition.bond_pads.hosts.at(cells[p].master));
-              const int64_t wp = masters.at(cells[p].master).get_width();
-              const auto [p_min_x, p_max_x] = fp_x_range(vp.front());
-              for (size_t hop = 1; hop <= 2 && p + hop < cells.size(); ++hop) {
-                const size_t q = p + hop;
-                if (!is_cell_bonded(cells[q])) {
-                  continue;
-                }
-                const auto& vq = scheme.variants.at(_definition.bond_pads.hosts.at(cells[q].master));
-                const bool both_single = (vp.size() == 1 && vq.size() == 1);
-                const bool one_single_2hop = (hop == 2 && (vp.size() == 1 || vq.size() == 1));
-                if (!both_single && !one_single_2hop) {
-                  continue;
-                }
-                const auto [q_min_x, q_max_x] = fp_x_range(vq.front());
-                (void)q_max_x;
-                int64_t existing_sep = 0;
-                for (size_t m = p + 1; m < q; ++m) {
-                  existing_sep += masters.at(cells[m].master).get_width();
-                }
-                for (size_t m = p; m < q; ++m) {
-                  existing_sep += gaps[m];
-                }
-                const int64_t need_raw = (p_max_x - wp) + min_spacing - q_min_x - existing_sep;
-                if (need_raw > 0) {
-                  const int64_t add = decompose_filler(need_raw).first;
-                  gaps[q - 1] += add;
-                }
-              }
+      std::array<std::vector<int64_t>, 4> osc_gaps;
+      for (size_t s = 0; s < 4; ++s) {
+        const auto& cells = side_cells[s];
+        auto& gaps = osc_gaps[s];
+        gaps.assign(cells.size() > 1 ? cells.size() - 1 : 0, 0);
+        for (size_t p = 0; p < cells.size(); ++p) {
+          if (!isCellBonded(cells[p])) {
+            continue;
+          }
+          const auto& vp = scheme.variants.at(_definition.bond_pads.hosts.at(cells[p].master));
+          const int64_t wp = masters.at(cells[p].master).get_width();
+          const auto [p_min_x, p_max_x] = bondPadLocalXRange(vp.front());
+          (void) p_min_x;
+          for (size_t hop = 1; hop <= 2 && p + hop < cells.size(); ++hop) {
+            const size_t q = p + hop;
+            if (!isCellBonded(cells[q])) {
+              continue;
+            }
+            const auto& vq = scheme.variants.at(_definition.bond_pads.hosts.at(cells[q].master));
+            const bool both_single = (vp.size() == 1 && vq.size() == 1);
+            const bool one_single_2hop = (hop == 2 && (vp.size() == 1 || vq.size() == 1));
+            if (!both_single && !one_single_2hop) {
+              continue;
+            }
+            const auto [q_min_x, _] = bondPadLocalXRange(vq.front());
+            int64_t existing_sep = 0;
+            for (size_t m = p + 1; m < q; ++m) {
+              existing_sep += masters.at(cells[m].master).get_width();
+            }
+            for (size_t m = p; m < q; ++m) {
+              existing_sep += gaps[m];
+            }
+            const int64_t need_raw = (p_max_x - wp) + min_spacing - q_min_x - existing_sep;
+            if (need_raw > 0) {
+              gaps[q - 1] += filler_solver.decompose(need_raw).length;
             }
           }
-          int64_t span = 0;
-          for (size_t k = 0; k < cells.size(); ++k) {
-            span += masters.at(cells[k].master).get_width();
-            if (k < gaps.size()) {
-              span += gaps[k];
-            }
-          }
-          stag_req[s] = span + tails[s] + 2 * corner_reserve;
-          if (!check_power_spacing(cells, gaps) || !build_side(s, cells, gaps, corner_reserve, center, cand[s])) {
-            all_built = false;
-          }
         }
-        if (add_osc_gaps || corner_reserve > 0) {
-          update_required_lines(stag_req);
-        }
-        if (!all_built) {
-          return false;
-        }
-        auto sol = solveBondPadsForSidePlans(cand, scheme.name);
-        if (sol.valid) {
-          accept_plan(std::move(cand));
-          return true;
-        }
-        record_failure(std::move(sol));
-        return false;
-      };
-
+      }
       const int64_t step10 = 10 * dbu;
       const int64_t step25 = 25 * dbu;
       const int64_t step40 = 40 * dbu;
-      if (try_staggered(/*center=*/true, 0, /*add_osc_gaps=*/false) || try_staggered(/*center=*/false, 0, /*add_osc_gaps=*/false)
-          || try_staggered(/*center=*/true, step10, /*add_osc_gaps=*/false) || try_staggered(/*center=*/true, step25, /*add_osc_gaps=*/false)
-          || try_staggered(/*center=*/true, step40, /*add_osc_gaps=*/false) || try_staggered(/*center=*/true, step10, /*add_osc_gaps=*/true)
-          || try_staggered(/*center=*/true, step40, /*add_osc_gaps=*/true)) {
+      if (try_scheme_layout(scheme.name, zero_gaps, 0, /*center=*/true, /*record_for_resize=*/false)
+          || try_scheme_layout(scheme.name, zero_gaps, 0, /*center=*/false, /*record_for_resize=*/false)
+          || try_scheme_layout(scheme.name, zero_gaps, step10, /*center=*/true, /*record_for_resize=*/true)
+          || try_scheme_layout(scheme.name, zero_gaps, step25, /*center=*/true, /*record_for_resize=*/true)
+          || try_scheme_layout(scheme.name, zero_gaps, step40, /*center=*/true, /*record_for_resize=*/true)
+          || try_scheme_layout(scheme.name, osc_gaps, step10, /*center=*/true, /*record_for_resize=*/true)
+          || try_scheme_layout(scheme.name, osc_gaps, step40, /*center=*/true, /*record_for_resize=*/true)) {
         return;
       }
     } else {
-      // Any additional user-configured scheme: evaluate consistently on compact and centered rings.
-      if (check_plan_pg_projection(plan.sides)) {
-        auto sol = solveBondPadsForSidePlans(plan.sides, scheme.name);
-        if (sol.valid) {
-          return;
-        }
-        record_failure(std::move(sol));
-      }
-      std::array<SidePlan, 4> centered;
-      bool all_built = true;
-      for (size_t s = 0; s < 4; ++s) {
-        const auto& cells = side_cells[s];
-        std::vector<int64_t> gaps(cells.size() > 1 ? cells.size() - 1 : 0, 0);
-        if (!build_side(s, cells, gaps, 0, true, centered[s])) {
-          all_built = false;
-          break;
-        }
-      }
-      if (all_built) {
-        auto sol = solveBondPadsForSidePlans(centered, scheme.name);
-        if (sol.valid) {
-          accept_plan(std::move(centered));
-          return;
-        }
-        record_failure(std::move(sol));
+      if (try_scheme_layout(scheme.name, zero_gaps, 0, /*center=*/true, /*record_for_resize=*/false)
+          || try_scheme_layout(scheme.name, zero_gaps, 0, /*center=*/false, /*record_for_resize=*/false)) {
+        return;
       }
     }
   }
@@ -2502,16 +2350,16 @@ void IOCellPlacer::finalizeAutoBondPadPlan(IORingPlan& plan, const std::array<Si
     return;
   }
 
-  const int64_t fallback_reserve = std::max<int64_t>(20 * dbu, decompose_filler(20 * dbu).first);
+  const int64_t fallback_reserve = std::max<int64_t>(20 * dbu, filler_solver.decompose(20 * dbu).length);
   bool bumped = false;
   for (size_t s = 0; s < 4; ++s) {
     int64_t target_line = best_required_line[s];
     if (target_line == std::numeric_limits<int64_t>::max()) {
-      target_line = base_sides[s].active_span + tails[s] + 2 * fallback_reserve;
+      target_line = base_active_spans[s] + tails[s] + 2 * fallback_reserve;
     }
     const int64_t avail_line = plan.capacity.sides[s].line_length;
     if (target_line > avail_line || base_free[s] < tails[s] + 2 * fallback_reserve) {
-      const int64_t need_line = std::max(target_line, base_sides[s].active_span + tails[s] + 2 * fallback_reserve);
+      const int64_t need_line = std::max(target_line, base_active_spans[s] + tails[s] + 2 * fallback_reserve);
       const int64_t need_dim = need_line + 2 * corner;
       plan.capacity.sides[s].required_line = std::max(plan.capacity.sides[s].required_line, need_line);
       plan.capacity.sides[s].deficit = std::max<int64_t>(0, need_line - avail_line);

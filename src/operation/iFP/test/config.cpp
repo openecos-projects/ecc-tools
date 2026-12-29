@@ -116,24 +116,143 @@ bool testLegacyMacroConfig(const std::string& directory)
          && passed;
 }
 
-bool testRemovedRingConfig(const std::string& directory)
+bool testRingConfigValidation(const std::string& directory)
 {
-  auto config = makeTestConfig();
   const std::string path = directory + "/ring.json";
   std::map<std::string, std::any> config_map{{"-config", path}};
   bool passed = true;
-  for (const auto& nets : {nlohmann::json::array(), nlohmann::json::array({"VDD", "VSS"})}) {
-    config["pdn_generator"]["ring"]
-        = {{"nets", nets}, {"horizontal_layer", "MET5"}, {"vertical_layer", "MET4"}, {"width_micron", 2.0}, {"spacing_micron", 2.0}, {"offset_micron", 5.0}};
+
+  auto expect_rejected = [&](const nlohmann::json& pdn_patch, const std::string& label) {
+    auto config = makeTestConfig();
+    config["pdn_generator"] = pdn_patch;
     std::ofstream(path) << config.dump();
     bool rejected = false;
     try {
       FPI.wrapConfig(config_map);
-    } catch (const std::runtime_error& error) {
-      rejected = std::string(error.what()).find("Unknown config key 'pdn_generator.ring'.") != std::string::npos;
+    } catch (const std::runtime_error&) {
+      rejected = true;
     }
-    passed = check(rejected, "Expected pdn_generator.ring to be rejected for nets=" + nets.dump()) && passed;
+    passed = check(rejected, "Expected pdn_generator.ring config to be rejected: " + label) && passed;
+  };
+
+  // Valid single unnamed ring + extend_to_ring: true on stripe and rail.
+  {
+    auto config = makeTestConfig();
+    config["pdn_generator"] = nlohmann::json::parse(R"({
+      "ring": [{
+        "layers": [
+          {"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0},
+          {"routing_layer_name": "M5", "width_micron": 2.5, "spacing_micron": 1.5}
+        ],
+        "core_offset_micron": 3.0
+      }],
+      "rail": [{"routing_layer_name": "M1", "width_micron": 0.3, "extend_to_ring": true}],
+      "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 1.0, "extend_to_ring": true}],
+      "connect_layers": [{"bottom_routing_layer_name": "M4", "top_routing_layer_name": "M5"}]
+    })");
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.pg_ring_list.size() == 1 && !cfg.pg_ring_list[0].has_explicit_name()
+                       && cfg.pg_ring_list[0].get_offset_mode() == PGRingOffsetMode::kCore
+                       && cfg.pg_ring_list[0].get_offsets_micron() == std::array<double, 4>{3.0, 3.0, 3.0, 3.0}
+                       && cfg.pg_ring_list[0].get_layers().size() == 2 && cfg.pg_rail_list[0].has_extend_to_ring()
+                       && cfg.pg_rail_list[0].get_extend_to_ring_name().empty() && cfg.pg_stripe_list[0].has_extend_to_ring()
+                       && cfg.pg_stripe_list[0].get_extend_to_ring_name().empty(),
+                   "Single unnamed ring + extend_to_ring=true did not parse cleanly")
+             && passed;
   }
+
+  // Valid multi-ring with explicit names, asymmetric pad_offset, single-net single-layer ring without spacing.
+  {
+    auto config = makeTestConfig();
+    config["pdn_generator"] = nlohmann::json::parse(R"({
+      "ring": [
+        {
+          "name": "inner",
+          "layers": [{"routing_layer_name": "M4", "width_micron": 2.0}],
+          "core_offset_micron": [1.0, 2.0, 3.0, 4.0],
+          "nets": ["VDD"]
+        },
+        {
+          "name": "outer",
+          "layers": [
+            {"routing_layer_name": "M5", "width_micron": 3.0, "spacing_micron": 2.0},
+            {"routing_layer_name": "M6", "width_micron": 3.0, "spacing_micron": 2.0}
+          ],
+          "pad_offset_micron": [5.0, 6.0, 7.0, 8.0],
+          "nets": ["VSS", "VDD"]
+        }
+      ],
+      "stripe": [{"routing_layer_name": "M5", "width_micron": 1.0, "pitch_micron": 16.0, "offset_micron": 1.0, "extend_to_ring": "outer"}]
+    })");
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.pg_ring_list.size() == 2 && cfg.pg_ring_list[0].get_name() == "inner" && cfg.pg_ring_list[1].get_name() == "outer"
+                       && cfg.pg_ring_list[0].get_offsets_micron() == std::array<double, 4>{1.0, 2.0, 3.0, 4.0}
+                       && cfg.pg_ring_list[1].get_offset_mode() == PGRingOffsetMode::kPad
+                       && cfg.pg_ring_list[1].get_offsets_micron() == std::array<double, 4>{5.0, 6.0, 7.0, 8.0}
+                       && cfg.pg_stripe_list[0].get_extend_to_ring_name() == "outer",
+                   "Multi-ring config did not parse cleanly")
+             && passed;
+  }
+
+  // Legacy object-shaped ring must be rejected.
+  expect_rejected(nlohmann::json::parse(R"({"ring": {"horizontal_layer": "M5", "vertical_layer": "M4", "width_micron": 2.0}})"),
+                  "legacy object-shaped ring");
+  // Missing offset or specifying both offsets.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}]}]})"),
+                  "missing offset");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0, "pad_offset_micron": 1.0}]})"),
+                  "both core and pad offset");
+  // Negative offset or wrong array length.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": -1.0}]})"),
+                  "negative offset");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": [1.0, 2.0]}]})"),
+                  "2-element offset array");
+  // Multi-ring missing explicit name or duplicate names.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [
+    {"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0},
+    {"layers": [{"routing_layer_name": "M5", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 2.0}
+  ]})"),
+                  "multi-ring without explicit names");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [
+    {"name": "dup", "layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0},
+    {"name": "dup", "layers": [{"routing_layer_name": "M5", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 2.0}
+  ]})"),
+                  "duplicate ring names");
+  // Ambiguous extend_to_ring=true with multiple rings, unknown target, or no rings.
+  expect_rejected(nlohmann::json::parse(R"({
+    "ring": [
+      {"name": "a", "layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0},
+      {"name": "b", "layers": [{"routing_layer_name": "M5", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 2.0}
+    ],
+    "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 10.0, "offset_micron": 1.0, "extend_to_ring": true}]
+  })"),
+                  "extend_to_ring=true with multiple rings");
+  expect_rejected(nlohmann::json::parse(R"({
+    "ring": [{"name": "a", "layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0}],
+    "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 10.0, "offset_micron": 1.0, "extend_to_ring": "missing"}]
+  })"),
+                  "unknown extend_to_ring name");
+  expect_rejected(nlohmann::json::parse(R"({
+    "stripe": [{"routing_layer_name": "M4", "width_micron": 1.0, "pitch_micron": 10.0, "offset_micron": 1.0, "extend_to_ring": true}]
+  })"),
+                  "extend_to_ring with no ring");
+  // Missing spacing on multi-net ring, duplicate layer, single-layer extend_to_boundary, unknown key.
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0}], "core_offset_micron": 1.0}]})"),
+                  "missing spacing_micron on multi-net ring");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [
+    {"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0},
+    {"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}
+  ], "core_offset_micron": 1.0}]})"),
+                  "duplicate layer inside ring");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0, "extend_to_boundary": true}]})"),
+                  "single-layer extend_to_boundary");
+  expect_rejected(nlohmann::json::parse(R"({"ring": [{"layers": [{"routing_layer_name": "M4", "width_micron": 2.0, "spacing_micron": 1.0}], "core_offset_micron": 1.0, "bogus": 1}]})"),
+                  "unknown key inside ring");
+
   return passed;
 }
 
@@ -1167,9 +1286,13 @@ bool testIOCellRingCellsExport(const std::string& directory)
                  "Lowering ring_cells count must delete excess IO_RING_* instances")
            && passed;
   if (poc0 != nullptr) {
-    passed = check(poc0->get_coordinate()->get_x() == 180000 && poc0->get_coordinate()->get_y() == 30000 && poc0->get_orient() == idb::IdbOrient::kW_R90
-                       && poc0->is_fixed(),
-                   "IO_RING_POC_CELL_0 must be FIXED immediately adjacent to the Right power group")
+    idb::IdbInstance* vdd_r = design->get_instance_list()->find_instance("IO_POWER_vdd_right_0");
+    passed = check(poc0->get_coordinate()->get_x() == 180000 && poc0->get_coordinate()->get_y() >= 10000 && poc0->get_coordinate()->get_y() <= 180000
+                       && poc0->get_orient() == idb::IdbOrient::kW_R90 && poc0->is_fixed(),
+                   "IO_RING_POC_CELL_0 must be FIXED on the Right edge")
+             && passed;
+    passed = check(vdd_r != nullptr && vdd_r->get_coordinate()->get_y() >= 25000 && vdd_r->get_coordinate()->get_y() <= 165000,
+                   "Right power group must be centered within the core projection window")
              && passed;
   }
   passed = check(design->get_io_pin_list()->find_pin("POC") == nullptr && design->get_io_pin_list()->get_pin_num() == 3,
@@ -1334,18 +1457,18 @@ bool testBondPadConfig(const std::string& directory)
     std::ofstream(path) << config.dump();
     FPI.wrapConfig(config_map);
     const auto& bp = FPDM.getConfig().io_cell_bond_pad;
-    passed = check(!bp.enable && bp.spread_for_single_row && bp.exclude_instances.empty(), "Default io_cell.bond_pad config mismatch") && passed;
+    passed = check(!bp.enable && !bp.spread_for_single_row && bp.exclude_instances.empty(), "Default io_cell.bond_pad config mismatch") && passed;
   }
 
   // Explicit values, including DEF-escaped bus-bit exclusion names.
   {
     auto config = makeTestConfig();
     config["io_placer"]["io_cell"]["bond_pad"]
-        = {{"enable", true}, {"spread_for_single_row", false}, {"exclude_instances", {"u_vss_dummy_0", "u_pad\\[0\\]"}}};
+        = {{"enable", true}, {"spread_for_single_row", true}, {"exclude_instances", {"u_vss_dummy_0", "u_pad\\[0\\]"}}};
     std::ofstream(path) << config.dump();
     FPI.wrapConfig(config_map);
     const auto& bp = FPDM.getConfig().io_cell_bond_pad;
-    passed = check(bp.enable && !bp.spread_for_single_row && bp.exclude_instances.contains("u_vss_dummy_0")
+    passed = check(bp.enable && bp.spread_for_single_row && bp.exclude_instances.contains("u_vss_dummy_0")
                        && bp.exclude_instances.contains("u_pad[0]") && bp.exclude_instances.contains("u_pad\\[0\\]"),
                    "Explicit io_cell.bond_pad config failed to parse/unescape")
              && passed;
@@ -1373,6 +1496,391 @@ bool testBondPadConfig(const std::string& directory)
   return passed;
 }
 
+bool testIOCellPowerConfig(const std::string& directory)
+{
+  const std::string path = directory + "/io_cell_power_config.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+  bool passed = true;
+
+  // Defaults when io_cell.power is omitted.
+  {
+    auto config = makeTestConfig();
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.io_cell_power_spacing_micron == 1000.0 && !cfg.io_cell_power_spacing_explicit && cfg.io_cell_power_max_signals_per_group == 16
+                       && cfg.io_cell_power_min_groups_per_side == 1 && !cfg.io_cell_power_min_groups_explicit
+                       && std::ranges::none_of(cfg.io_cell_power_groups_per_side, [](const auto& v) { return v.has_value(); }),
+                   "Default io_cell.power config mismatch")
+             && passed;
+  }
+
+  // Explicit scalar groups_per_side and bounds.
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"]
+        = {{"target_group_spacing", 800.0}, {"max_signals_per_group", 12}, {"min_groups_per_side", 2}, {"groups_per_side", 3}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.io_cell_power_spacing_micron == 800.0 && cfg.io_cell_power_spacing_explicit && cfg.io_cell_power_max_signals_per_group == 12
+                       && cfg.io_cell_power_min_groups_per_side == 2 && cfg.io_cell_power_min_groups_explicit
+                       && cfg.io_cell_power_groups_per_side == std::array<std::optional<int32_t>, 4>{3, 3, 3, 3},
+                   "Explicit scalar io_cell.power config mismatch")
+             && passed;
+  }
+
+  // Object groups_per_side with "all" + per-edge override, and max_signals_per_group=0 (disabled).
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"]
+        = {{"max_signals_per_group", 0}, {"groups_per_side", {{"all", 2}, {"bottom", 4}}}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(cfg.io_cell_power_max_signals_per_group == 0
+                       && cfg.io_cell_power_groups_per_side == std::array<std::optional<int32_t>, 4>{4, 2, 2, 2},
+                   "Object groups_per_side with 'all' + edge override mismatch")
+             && passed;
+  }
+
+  // Partial edge object & empty object.
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"] = {{"groups_per_side", {{"top", 3}}}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(!cfg.io_cell_power_groups_per_side[0].has_value() && !cfg.io_cell_power_groups_per_side[1].has_value()
+                       && cfg.io_cell_power_groups_per_side[2] == 3 && !cfg.io_cell_power_groups_per_side[3].has_value(),
+                   "Partial groups_per_side object mismatch")
+             && passed;
+  }
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"] = {{"groups_per_side", nlohmann::json::object()}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& cfg = FPDM.getConfig();
+    passed = check(std::ranges::none_of(cfg.io_cell_power_groups_per_side, [](const auto& v) { return v.has_value(); }),
+                   "Empty groups_per_side object must keep all sides automatic")
+             && passed;
+  }
+
+  // Reject invalid keys, types, and out-of-range values.
+  for (const nlohmann::json& bad_power : std::vector<nlohmann::json>{
+           nlohmann::json({{"bogus", 1}}),
+           nlohmann::json({{"max_signals_per_group", -1}}),
+           nlohmann::json({{"max_signals_per_group", 1.5}}),
+           nlohmann::json({{"max_signals_per_group", true}}),
+           nlohmann::json({{"min_groups_per_side", 0}}),
+           nlohmann::json({{"min_groups_per_side", false}}),
+           nlohmann::json({{"groups_per_side", 0}}),
+           nlohmann::json({{"groups_per_side", true}}),
+           nlohmann::json({{"groups_per_side", "auto"}}),
+           nlohmann::json({{"groups_per_side", {{"bogus", 2}}}}),
+           nlohmann::json({{"groups_per_side", {{"bottom", 0}}}}),
+       }) {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["power"] = bad_power;
+    std::ofstream(path) << config.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Invalid io_cell.power config must be rejected: " + bad_power.dump()) && passed;
+  }
+  return passed;
+}
+
+bool testIOCellVssFillerConfig(const std::string& directory)
+{
+  const std::string path = directory + "/io_cell_vss_filler_config.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+  bool passed = true;
+
+  {
+    auto config = makeTestConfig();
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& vf = FPDM.getConfig().io_cell_vss_filler;
+    passed = check(!vf.enable && vf.master.empty() && vf.connect_to_core, "Default io_cell.vss_filler config mismatch") && passed;
+  }
+
+  {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["vss_filler"] = {{"enable", true}, {"master", "PAD_VSS"}, {"connect_to_core", false}};
+    std::ofstream(path) << config.dump();
+    FPI.wrapConfig(config_map);
+    const auto& vf = FPDM.getConfig().io_cell_vss_filler;
+    passed = check(vf.enable && vf.master == "PAD_VSS" && !vf.connect_to_core, "Explicit io_cell.vss_filler config mismatch") && passed;
+  }
+
+  for (const nlohmann::json& bad_vf : std::vector<nlohmann::json>{
+           nlohmann::json("auto"),
+           nlohmann::json({{"bogus", true}}),
+           nlohmann::json({{"enable", "yes"}}),
+           nlohmann::json({{"master", 123}}),
+           nlohmann::json({{"connect_to_core", 1}}),
+       }) {
+    auto config = makeTestConfig();
+    config["io_placer"]["io_cell"]["vss_filler"] = bad_vf;
+    std::ofstream(path) << config.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Invalid io_cell.vss_filler config must be rejected: " + bad_vf.dump()) && passed;
+  }
+  return passed;
+}
+
+bool testMissingPDNKeysAndNullViaRulePitch(const std::string& directory)
+{
+  bool passed = true;
+  const std::string path = directory + "/missing_pdn_keys.json";
+  std::map<std::string, std::any> config_map{{"-config", path}};
+
+  auto expect_reject = [&](nlohmann::json cfg, const std::string& label) {
+    std::ofstream(path) << cfg.dump();
+    bool threw = false;
+    try {
+      FPI.wrapConfig(config_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Missing required PDN config key must throw cleanly: " + label) && passed;
+  };
+
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["global_connect"] = nlohmann::json::array({{{"net_name", "VDD"}, {"instance_pin_name", "VDD"}}});
+    expect_reject(cfg, "global_connect[].is_power");
+  }
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["rail"] = nlohmann::json::array({{{"width_micron", 0.3}}});
+    expect_reject(cfg, "rail[].routing_layer_name");
+  }
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["stripe"] = nlohmann::json::array({{{"width_micron", 1.0}, {"pitch_micron", 16.0}, {"offset_micron", 0.5}}});
+    expect_reject(cfg, "stripe[].routing_layer_name");
+  }
+  {
+    auto cfg = makeTestConfig();
+    cfg["pdn_generator"]["connect_layers"] = nlohmann::json::array({{{"bottom_routing_layer_name", "M1"}}});
+    expect_reject(cfg, "connect_layers[].top_routing_layer_name");
+  }
+
+  // getPGViaCutPitch must return {0, 0} safely when a cut layer has no VIARULE GENERATE.
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  auto* cut = dynamic_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->set_layer("VIA_NO_RULE", "CUT"));
+  passed = check(cut != nullptr && cut->get_via_rule() == nullptr, "Synthetic cut layer must lack via rule") && passed;
+  const auto pitch = FPI.getPGViaCutPitch("VIA_NO_RULE");
+  passed = check(pitch == std::make_pair(0, 0), "getPGViaCutPitch without VIARULE GENERATE must return {0, 0}") && passed;
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  FPInterface::destroyInst();
+  return passed;
+}
+
+bool testIOCellInlineDefinitionAndLefDiscovery(const std::string& directory)
+{
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  auto* previous_def = dmInst->get_idb_def_service();
+  DataManager::destroyInst();
+
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+
+  idb::IdbLayout* layout = lef.get_layout();
+  layout->get_units()->set_microns_dbu(1000);
+  layout->set_manufacture_grid(5);
+  auto* site = layout->get_sites()->add_site_list("SITE");
+  site->set_class(idb::IdbSiteClass::kCore);
+  site->set_width(1000);
+  site->set_height(1000);
+
+  auto* corner_site = layout->get_sites()->add_site_list("CORNER_SITE");
+  corner_site->set_class(idb::IdbSiteClass::kCorner);
+  corner_site->set_width(10000);
+  corner_site->set_height(10000);
+
+  auto* met4 = dynamic_cast<idb::IdbLayerRouting*>(layout->get_layers()->set_layer("MET4", "ROUTING"));
+  layout->get_layers()->add_routing_layer(met4);
+  met4->set_order(1);
+  met4->set_direction(idb::IdbLayerDirection::kHorizontal);
+  met4->set_min_width(200);
+  met4->set_max_width(10000);
+  met4->set_area(100000);
+
+  auto add_term_port = [&](idb::IdbCellMaster* master, const std::string& term_name, idb::IdbConnectType type) {
+    idb::IdbTerm* term = master->add_term(term_name);
+    term->set_direction(idb::IdbConnectDirection::kInOut);
+    term->set_type(type);
+    idb::IdbPort* port = term->add_port();
+    idb::IdbLayerShape* shape = port->add_layer_shape();
+    shape->set_type_rect();
+    shape->set_layer(met4);
+    shape->add_rect(1000, 2000, 9000, 8000);
+  };
+
+  auto* corner = layout->get_cell_master_list()->set_cell_master("SYN_CORNER");
+  corner->set_site(corner_site);
+  corner->set_width(10000);
+  corner->set_height(10000);
+
+  auto* fill1 = layout->get_cell_master_list()->set_cell_master("SYN_FILL_1");
+  fill1->set_type("PAD SPACER");
+  fill1->set_width(1000);
+  fill1->set_height(10000);
+
+  auto* fill5 = layout->get_cell_master_list()->set_cell_master("SYN_FILL_5");
+  fill5->set_type("PAD SPACER");
+  fill5->set_width(5000);
+  fill5->set_height(10000);
+
+  auto* io_vdd = layout->get_cell_master_list()->set_cell_master("SYN_VDD");
+  io_vdd->set_type("PAD");
+  io_vdd->set_width(10000);
+  io_vdd->set_height(10000);
+  add_term_port(io_vdd, "VDD", idb::IdbConnectType::kPower);
+
+  auto* io_vss = layout->get_cell_master_list()->set_cell_master("SYN_VSS");
+  io_vss->set_type("PAD");
+  io_vss->set_width(10000);
+  io_vss->set_height(10000);
+  add_term_port(io_vss, "VSS", idb::IdbConnectType::kGround);
+
+  auto* sig_master = layout->get_cell_master_list()->set_cell_master("SYN_SIG");
+  sig_master->set_type("PAD");
+  sig_master->set_width(10000);
+  sig_master->set_height(10000);
+  add_term_port(sig_master, "PAD", idb::IdbConnectType::kSignal);
+
+  auto* ana_master = layout->get_cell_master_list()->set_cell_master("SYN_ANA_SUP");
+  ana_master->set_type("PAD");
+  ana_master->set_width(10000);
+  ana_master->set_height(10000);
+  add_term_port(ana_master, "AVDD", idb::IdbConnectType::kPower);
+
+  idb::IdbDesign* design = def.get_design();
+  design->set_design_name("IO_CELL_INLINE_DEF");
+  design->get_units()->set_microns_dbu(1000);
+  {
+    idb::IdbPin* pin = design->createOrFindIoPin("sig0");
+    pin->set_as_io();
+    pin->set_net_name("sig0");
+    idb::IdbTerm* term = pin->set_term(nullptr);
+    term->set_name("sig0");
+    term->set_direction(idb::IdbConnectDirection::kInOut);
+    term->set_type(idb::IdbConnectType::kSignal);
+    design->connectPinToNet(pin, design->createOrFindNet("sig0", idb::IdbConnectType::kSignal));
+    design->get_instance_list()->add_instance("u_sig_0")->set_cell_master(sig_master);
+    design->connectInstancePinToNet("u_sig_0", "PAD", "sig0");
+    design->get_instance_list()->add_instance("u_ana_0")->set_cell_master(ana_master);
+  }
+
+  // Inline io_cell.definition omits corner, signal_masters, and filler_masters (all discovered from LEF).
+  auto config = makeTestConfig();
+  config["ifp"]["temp_directory_path"] = "inline_io_def";
+  config["macro_placer"]["file_path"] = "";
+  config["die_builder"]["die_size"] = {{"width_micron", 120.0}, {"height_micron", 120.0}};
+  config["die_builder"]["margin"] = {{"left_micron", 15.0}, {"right_micron", 15.0}, {"top_micron", 15.0}, {"bottom_micron", 15.0}};
+  config["io_placer"] = {
+      {"mode", "io_cell"},
+      {"io_cell",
+       {{"mode", "auto"},
+        {"definition",
+         nlohmann::json::parse(R"({
+           "power_groups": [{
+             "members": [
+               {"master": "SYN_VDD", "pin": "VDD", "net_pattern": ["VDD"], "source": {"layer": "MET4", "anchor_um": [5.0, 5.0]}},
+               {"master": "SYN_VSS", "pin": "VSS", "net_pattern": ["VSS"], "source": {"layer": "MET4", "anchor_um": [5.0, 5.0]}}
+             ]
+           }],
+           "pad_sources": [
+             {"master": "SYN_ANA_SUP", "pin": "AVDD", "source": {"layer": "MET4", "anchor_um": [5.0, 5.0]}}
+           ]
+         })")}}},
+  };
+  config["phy_placer"]["well_tap"]["cell_name"] = "";
+  config["phy_placer"]["side_endcap"] = {{"left_cell_name", ""}, {"right_cell_name", ""}};
+  config["phy_placer"]["edge_endcap"] = nlohmann::json::object();
+  config["phy_placer"]["boundary_tap"] = {{"rule_micron", 0.0}};
+  config["pdn_generator"] = nlohmann::json::parse(R"({
+    "core_power_net": "VDD",
+    "core_ground_net": "VSS",
+    "source_mode": "io_pads",
+    "io_core_connect": {"enable": false},
+    "global_connect": [
+      {"net_name": "VDD", "instance_pin_name": "VDD", "is_power": true},
+      {"net_name": "VSS", "instance_pin_name": "VSS", "is_power": false},
+      {"net_name": "AVDD", "instance_pin_name": "AVDD", "is_power": true}
+    ]
+  })");
+  const std::string config_path = directory + "/io_cell_inline_def_config.json";
+  std::ofstream(config_path) << config.dump();
+
+  FPI.initFP({{"-config", config_path}});
+  FPI.runFP();
+  FPI.destroyFP();
+
+  bool passed = check(design->get_instance_list()->find_instance("IO_CORNER_BL") != nullptr
+                          && design->get_instance_list()->find_instance("IO_CORNER_BL")->get_cell_master()->get_name() == "SYN_CORNER",
+                      "Inline definition must auto-discover corner cell master from LEF");
+  auto* u_sig = design->get_instance_list()->find_instance("u_sig_0");
+  auto* u_ana = design->get_instance_list()->find_instance("u_ana_0");
+  passed = check(u_sig != nullptr && u_sig->is_fixed() && u_ana != nullptr && u_ana->is_fixed(),
+                 "Inline definition must auto-accept netlist CLASS PAD signal and analog supply instances")
+           && passed;
+  bool used_fill5 = false;
+  for (auto* inst : design->get_instance_list()->get_instance_list()) {
+    if (inst->get_cell_master() != nullptr && inst->get_cell_master()->get_name() == "SYN_FILL_5") {
+      used_fill5 = true;
+      break;
+    }
+  }
+  passed = check(used_fill5, "Inline definition must auto-discover and prefer wider CLASS PAD SPACER fillers from LEF") && passed;
+
+  std::ifstream ploc_stream(directory + "/inline_io_def/pdn_generator/power.ploc");
+  const std::string ploc_text((std::istreambuf_iterator<char>(ploc_stream)), std::istreambuf_iterator<char>());
+  passed = check(ploc_text.find("u_ana_0") != std::string::npos && ploc_text.find("AVDD") != std::string::npos,
+                 "source_mode=io_pads must read pad_sources from inline io_cell.definition")
+           && passed;
+
+  DataManager::initInst();
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+
+  {
+    auto bad_cfg = makeTestConfig();
+    bad_cfg["io_placer"]["io_cell"]["definition"] = "not_an_object";
+    std::ofstream(config_path) << bad_cfg.dump();
+    bool threw = false;
+    std::map<std::string, std::any> bad_map{{"-config", config_path}};
+    try {
+      FPI.wrapConfig(bad_map);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    passed = check(threw, "Non-object io_placer.io_cell.definition must be rejected") && passed;
+  }
+  return passed;
+}
+
 }  // namespace ifp
 
 int main(int argc, char* argv[])
@@ -1385,9 +1893,13 @@ int main(int argc, char* argv[])
   ifp::DataManager::initInst();
   FPUTIL.createDir(directory);
   bool passed = ifp::testLegacyMacroConfig(directory);
-  passed = ifp::testRemovedRingConfig(directory) && passed;
+  passed = ifp::testRingConfigValidation(directory) && passed;
   passed = ifp::testPDNSourceModeConfig(directory) && passed;
   passed = ifp::testBondPadConfig(directory) && passed;
+  passed = ifp::testIOCellPowerConfig(directory) && passed;
+  passed = ifp::testIOCellVssFillerConfig(directory) && passed;
+  passed = ifp::testMissingPDNKeysAndNullViaRulePitch(directory) && passed;
+  passed = ifp::testIOCellInlineDefinitionAndLefDiscovery(directory) && passed;
   passed = ifp::testIOCellSupplyNets(directory) && passed;
   passed = ifp::testIOCellUnplacedSignalPinExport(directory) && passed;
   passed = ifp::testIOCellPGPhysicalPinExport(directory) && passed;

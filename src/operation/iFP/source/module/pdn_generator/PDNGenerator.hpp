@@ -72,17 +72,25 @@ class PDNGenerator
   PGNet& getPGNet(std::string net_name);
 
   void buildRail(PGModel& pg_model);
+  void resolveAndValidateRingPlans(PGModel& pg_model);
+  void materializeRingBars(PGModel& pg_model);
+  void extendMeshToRings(PGModel& pg_model);
+  void buildMandatoryRingConnections(PGModel& pg_model);
+  void connectRingMeshCrossings(PGModel& pg_model);
+  void validateRingGeometryAndClosure(PGModel& pg_model);
   void mergeRailSegmentList();
   void mergeIoWireSegmentList();
   void mergeOverlappingViaStacks();
   RoutingLayer* findRoutingLayer(std::string layer_name);
   void addLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
-                      int32_t end_y, bool mark_macro_cut_candidates = false);
+                      int32_t end_y, bool mark_macro_cut_candidates = false, int32_t spec_idx = -1);
   void addUnblockedLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y,
-                               int32_t end_x, int32_t end_y, bool macro_cut_candidate = false);
+                               int32_t end_x, int32_t end_y, bool macro_cut_candidate = false, int32_t spec_idx = -1, bool core_low_end = false,
+                               bool core_high_end = false);
   std::vector<std::pair<int32_t, int32_t>> getMacroBlockageIntervalList(std::string layer_name, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
                                                                         int32_t end_y, bool allow_perimeter_channel = true);
-  PlanarRect getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing = 0, bool allow_perimeter_channel = true);
+  PlanarRect getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing = 0, bool allow_perimeter_channel = true,
+                                    const std::string& layer_name = "");
   int32_t getMacroTopLayerOrder(Instance& instance);
 
   void buildStripe(PGModel& pg_model);
