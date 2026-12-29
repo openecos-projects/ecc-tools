@@ -29,6 +29,7 @@ void IstaIncBackend::onMasterChanged(InstId inst, MasterId old_master, MasterId)
   }
   dirty_insts.insert(inst);
   for (PinId pid : design.instPins(inst)) {
+    savePin(pid);
     syncPinMasterState(pid);
     const NetId nid = design.pinNet(pid);
     if (nid == kInvalidId) continue;
@@ -36,6 +37,7 @@ void IstaIncBackend::onMasterChanged(InstId inst, MasterId old_master, MasterId)
     // cell is resized; only mark a clock net dirty if its clock driver changes.
     if (isClockNetEffective(nid) && design.pinDir(pid) != PinDir::kOutput) continue;
     dirty_nets.insert(nid);
+    saveNet(nid);
     if (nid < net_caches.size()) net_caches[nid].rc_eval_dirty = true;
   }
   metrics_dirty = true;
@@ -56,8 +58,11 @@ void IstaIncBackend::onInstMoved(InstId inst, PointDbu old_loc, Orient, PointDbu
 }
 
 void IstaIncBackend::onInstCreated(InstId inst, MasterId) {
+  through_cache.clear();
+  saveDrv();
   ensureSlotCapacities();
   for (PinId pid : design.instPins(inst)) {
+    savePin(pid);
     initFreshPinState(pid);
     slew_viol_pins.erase(pid);
   }
@@ -68,6 +73,8 @@ void IstaIncBackend::onInstCreated(InstId inst, MasterId) {
 }
 
 void IstaIncBackend::onInstDestroyed(InstId inst) {
+  through_cache.clear();
+  saveDrv();
   dirty_insts.erase(inst);
   topo_dirty = true;
   drv_sets_dirty = true;
@@ -75,6 +82,9 @@ void IstaIncBackend::onInstDestroyed(InstId inst) {
 }
 
 void IstaIncBackend::onNetCreated(NetId net) {
+  through_cache.clear();
+  saveDrv();
+  saveNet(net);
   ensureSlotCapacities();
   if (net < net_caches.size()) {
     net_caches[net] = NetTimingCache{};
@@ -88,6 +98,9 @@ void IstaIncBackend::onNetCreated(NetId net) {
 }
 
 void IstaIncBackend::onNetDestroyed(NetId net) {
+  through_cache.clear();
+  saveDrv();
+  saveNet(net);
   dirty_nets.erase(net);
   cap_viol_nets.erase(net);
   fo_viol_nets.erase(net);
@@ -100,8 +113,12 @@ void IstaIncBackend::onNetDestroyed(NetId net) {
 }
 
 void IstaIncBackend::onPinConnected(PinId pin, NetId net) {
+  saveConnection(pin, kInvalidId);
+  through_cache.clear();
+  savePin(pin);
   ensureSlotCapacities();
   dirty_nets.insert(net);
+  saveNet(net);
   if (net < net_caches.size()) net_caches[net].rc_eval_dirty = true;
   const InstId iid = design.pinInst(pin);
   if (iid != kInvalidId) dirty_insts.insert(iid);
@@ -110,7 +127,11 @@ void IstaIncBackend::onPinConnected(PinId pin, NetId net) {
 }
 
 void IstaIncBackend::onPinDisconnected(PinId pin, NetId net) {
+  saveConnection(pin, net);
+  through_cache.clear();
+  savePin(pin);
   dirty_nets.insert(net);
+  saveNet(net);
   if (net < net_caches.size()) net_caches[net].rc_eval_dirty = true;
   const InstId iid = design.pinInst(pin);
   if (iid != kInvalidId) dirty_insts.insert(iid);
@@ -132,6 +153,7 @@ bool IstaIncBackend::attachFromIsta(ista::Database* max_db_in, ista::DelayCalcul
                                     ista::Database* min_db_in, ista::DelayCalculator* min_dcalc_in) {
   if (!max_db_in || !design.isAttached()) return false;
   if (attached) bus.unsubscribe(this);
+  owned_min_liberty.reset();
   max_db = max_db_in;
   max_dcalc = max_dcalc_in;
   min_db = min_db_in;
@@ -150,6 +172,10 @@ void IstaIncBackend::detach() {
   if (!attached) return;
   bus.unsubscribe(this);
   attached = false;
+  dual_corner = false;
+  boundaries.clear();
+  through_cache.clear();
+  propagated_clock_nets.clear();
   max_db = nullptr;
   max_dcalc = nullptr;
   min_db = nullptr;
@@ -181,6 +207,7 @@ void IstaIncBackend::syncFromAuthoritativeSta() {
 void IstaIncBackend::markDirtyNet(NetId net) {
   if (!attached) return;
   dirty_nets.insert(net);
+  saveNet(net);
   if (net < net_caches.size()) net_caches[net].rc_eval_dirty = true;
   metrics_dirty = true;
 }
@@ -198,7 +225,7 @@ uint64_t IstaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) {
 }
 
 TimingMetrics IstaIncBackend::evaluateTrialScope(uint64_t scope_id) {
-  return evaluateTrialScopeImpl(scope_id);
+  return evaluateTrialScopeDetailed(scope_id, TrialAccuracy::kLocalProjection).metrics;
 }
 
 void IstaIncBackend::endTrialScope(uint64_t scope_id) { endTrialScopeImpl(scope_id); }
@@ -208,8 +235,59 @@ void IstaIncBackend::endTrialScope(uint64_t scope_id) { endTrialScopeImpl(scope_
 TimingMetrics IstaIncBackend::globalMetrics() const {
   if (!attached) return {};
   auto* self = const_cast<IstaIncBackend*>(this);
-  if (self->metrics_dirty) self->runIncrementalUpdate();
+  if (!localTrial()) self->runIncrementalUpdate();
   return cached_metrics;
+}
+
+TrialTimingResult IstaIncBackend::globalMetricsDetailed() const {
+  if (!attached) return {};
+  if (localTrial()) {
+    TrialTimingResult result;
+    result.valid = true;
+    result.metrics = cached_metrics;
+    result.raw_setup_wns = cached_metrics.setup_wns;
+    result.raw_hold_wns = cached_metrics.hold_wns;
+    result.measured_setup_endpoints = cached_detail.measured_setup_endpoints;
+    result.measured_hold_endpoints = cached_detail.measured_hold_endpoints;
+    return result;
+  }
+  ensureRequiredsReady();
+  if (drv_sets_dirty) const_cast<IstaIncBackend*>(this)->rebuildAllDrvSets();
+  return cached_detail;
+}
+
+TimingGroupMetrics IstaIncBackend::groupMetrics() const {
+  if (!attached || localTrial()) return {};
+  ensureRequiredsReady();
+  return cached_groups;
+}
+
+MeasuredEndpointPins IstaIncBackend::measuredEndpointPins() const {
+  MeasuredEndpointPins pins;
+  if (!attached || localTrial()) return pins;
+  ensureRequiredsReady();
+  for (PinId ep : endpoints) {
+    if (!design.isPinAlive(ep) || ep >= pin_states.size()) continue;
+    const auto& slacks = pin_states[ep].slacks.global;
+    if (std::isfinite(slacks[0])) pins.setup.push_back(ep);
+    if (std::isfinite(slacks[1])) pins.hold.push_back(ep);
+  }
+  for (auto* list : {&pins.setup, &pins.hold}) {
+    std::sort(list->begin(), list->end());
+    list->erase(std::unique(list->begin(), list->end()), list->end());
+  }
+  return pins;
+}
+
+void IstaIncBackend::rebuildAllDrvSets() {
+  if (!attached) return;
+  saveDrv();
+  rebuildDrvViolSets();
+  cached_metrics.slew_violations = slew_viol_pins.size();
+  cached_metrics.cap_violations = cap_viol_nets.size();
+  cached_metrics.fanout_violations = fo_viol_nets.size();
+  cached_detail.metrics = cached_metrics;
+  cached_detail.complete_drv = true;
 }
 
 float IstaIncBackend::pinArrival(PinId pin, CornerMode mode, RiseFall rf) const {
@@ -222,18 +300,36 @@ float IstaIncBackend::pinRequired(PinId pin, CornerMode mode, RiseFall rf) const
   return pin_states[pin].required[modeIdx(mode)][rfIdx(rf)];
 }
 
+const IstaIncBackend::PathLane* IstaIncBackend::worstLane(PinId pin, int m, int rf) const {
+  if (!attached || pin >= pin_states.size() || !design.isPinAlive(pin)) return nullptr;
+  const PathLane* worst = nullptr;
+  for (int r = 0; r < 2; ++r) {
+    if (rf >= 0 && r != rf) continue;
+    for (const auto& lane : pin_states[pin].lanes[m][r])
+      if (lane.slack(m) < (worst ? worst->slack(m) : kPosInf)) worst = &lane;
+  }
+  return worst;
+}
+
 float IstaIncBackend::pinSlack(PinId pin, CornerMode mode, RiseFall rf) const {
-  if (!attached || pin >= pin_states.size()) return kPosInf;
-  const auto& ps = pin_states[pin];
-  const int m = modeIdx(mode);
-  const int r = rfIdx(rf);
-  if (!std::isfinite(ps.arrival[m][r]) || !std::isfinite(ps.required[m][r])) return kPosInf;
-  return (mode == CornerMode::kLate) ? (ps.required[m][r] - ps.arrival[m][r])
-                                     : (ps.arrival[m][r] - ps.required[m][r]);
+  const auto* lane = worstLane(pin, modeIdx(mode), rfIdx(rf));
+  return lane ? lane->slack(modeIdx(mode)) : kPosInf;
 }
 
 float IstaIncBackend::pinWorstSlack(PinId pin, CornerMode mode) const {
-  return std::min(pinSlack(pin, mode, RiseFall::kRise), pinSlack(pin, mode, RiseFall::kFall));
+  const auto* lane = worstLane(pin, modeIdx(mode));
+  return lane ? lane->slack(modeIdx(mode)) : kPosInf;
+}
+
+PinPathTiming IstaIncBackend::pinWorstPathTiming(PinId pin, CornerMode mode) const {
+  PinPathTiming result;
+  const int m = modeIdx(mode);
+  for (int r = 0; r < 2; ++r) {
+    const auto* lane = worstLane(pin, m, r);
+    if (lane && lane->slack(m) < result.slack_s)
+      result = {lane->arrival_s, lane->required_s, lane->slack(m), rfAt(r)};
+  }
+  return result;
 }
 
 float IstaIncBackend::pinSlew(PinId pin, CornerMode mode, RiseFall rf) const {
@@ -289,23 +385,22 @@ std::vector<PathEndSummary> IstaIncBackend::findPathEnds(CornerMode mode,
   std::vector<PathEndSummary> out;
   if (!attached) return out;
   auto* self = const_cast<IstaIncBackend*>(this);
-  if (self->metrics_dirty) self->runIncrementalUpdate();
+  if (!localTrial()) self->runIncrementalUpdate();
 
   const int m = modeIdx(mode);
   for (PinId ep : endpoints) {
     if (!design.isPinAlive(ep) || ep >= pin_states.size()) continue;
-    const auto& ps = pin_states[ep];
     for (int r = 0; r < 2; ++r) {
       const RiseFall rf = (r == 0) ? RiseFall::kRise : RiseFall::kFall;
-      const float slk = pinSlack(ep, mode, rf);
-      if (!std::isfinite(slk)) continue;
+      const auto* lane = worstLane(ep, m, r);
+      if (!lane) continue;
       PathEndSummary sum;
       sum.endpoint_pin = ep;
       sum.mode = mode;
       sum.rf = rf;
-      sum.arrival_s = ps.arrival[m][r];
-      sum.required_s = ps.required[m][r];
-      sum.slack_s = slk;
+      sum.arrival_s = lane->arrival_s;
+      sum.required_s = lane->required_s;
+      sum.slack_s = lane->slack(m);
       out.push_back(std::move(sum));
     }
   }
@@ -316,20 +411,13 @@ std::vector<PathEndSummary> IstaIncBackend::findPathEnds(CornerMode mode,
 
   for (auto& p : out) {
     PinId cur = p.endpoint_pin;
-    int cur_r = rfIdx(p.rf);
+    const auto* lane = worstLane(cur, m, rfIdx(p.rf));
     std::unordered_set<PinId> seen;
-    while (cur != kInvalidId && cur < pin_states.size() && seen.insert(cur).second) {
+    while (lane && seen.insert(cur).second) {
       p.path_pins.push_back(cur);
-      const PinId prev = pin_states[cur].pred_pin[m][cur_r];
-      if (prev == kInvalidId) break;
-      if (!design.pinIsIoPort(cur) && design.pinDir(cur) == PinDir::kOutput &&
-          design.pinInst(cur) == design.pinInst(prev)) {
-        const MasterId mid = design.instMaster(design.pinInst(cur));
-        if (mid < master_models.size() && master_models[mid].is_inverter) {
-          cur_r = 1 - cur_r;
-        }
-      }
-      cur = prev;
+      cur = lane->pred_pin;
+      if (cur >= pin_states.size()) break;
+      lane = lookup(pin_states[cur].lanes[m][rfIdx(lane->pred_rf)], lane->pred_tag);
     }
     std::reverse(p.path_pins.begin(), p.path_pins.end());
   }
@@ -339,7 +427,7 @@ std::vector<PathEndSummary> IstaIncBackend::findPathEnds(CornerMode mode,
 void IstaIncBackend::ensureRequiredsReady() const {
   if (!attached) return;
   auto* self = const_cast<IstaIncBackend*>(this);
-  if (self->metrics_dirty) self->runIncrementalUpdate();
+  if (!localTrial()) self->runIncrementalUpdate();
 }
 
 std::vector<PinId> IstaIncBackend::allEndpointPins() const {
@@ -358,7 +446,25 @@ std::vector<TimingFaninArc> IstaIncBackend::pinFaninArcs(PinId pin, CornerMode m
   if (!attached || !design.isPinAlive(pin) || pin >= pin_states.size()) return out;
   ensureRequiredsReady();
   const int m = modeIdx(mode);
-  const bool is_late = (mode == CornerMode::kLate);
+  const auto* worst = worstLane(pin, m);
+  auto delay = [&](PinId from) {
+    float best = kPosInf, value = 0;
+    for (const auto& arc : pin_states[pin].incoming) {
+      if (arc.from != from || arc.mode != m) continue;
+      const auto* input = lookup(pin_states[from].lanes[m][arc.in_rf], arc.from_tag);
+      const auto* dst = lookup(pin_states[pin].lanes[m][arc.out_rf], arc.to_tag);
+      if (!input || !dst) continue;
+      if (dst == worst && dst->pred_pin == from && dst->pred_tag == arc.from_tag &&
+          rfIdx(dst->pred_rf) == arc.in_rf) return arc.delay_s;
+      const float slack = (m ? 1 : -1) * (input->arrival_s + arc.delay_s - dst->required_s);
+      if (slack < best) {
+        best = slack;
+        value = arc.delay_s;
+      }
+    }
+    if (worst && from == worst->launch_clk_pin) return worst->arrival_s - worst->launch_time_s;
+    return value;
+  };
 
   // Wire fanin: signal sink pin or primary output port driven by a net.
   if (design.pinDir(pin) == PinDir::kInput ||
@@ -367,10 +473,7 @@ std::vector<TimingFaninArc> IstaIncBackend::pinFaninArcs(PinId pin, CornerMode m
     if (nid != kInvalidId && design.isNetAlive(nid) && !isClockNetEffective(nid)) {
       const PinId drv = design.netDriverPin(nid);
       if (drv != kInvalidId && drv != pin && design.isPinAlive(drv)) {
-        const auto& ps = pin_states[pin];
-        const float wd0 = std::max(0.0f, ps.wire_delay_s[m][0]);
-        const float wd1 = std::max(0.0f, ps.wire_delay_s[m][1]);
-        const float wd = is_late ? std::max(wd0, wd1) : std::min(wd0, wd1);
+        const float wd = delay(drv);
         out.push_back(TimingFaninArc{drv, wd, /*is_wire=*/true, /*is_combinational=*/false});
       }
     }
@@ -385,9 +488,6 @@ std::vector<TimingFaninArc> IstaIncBackend::pinFaninArcs(PinId pin, CornerMode m
     if (mid == kInvalidId || mid >= master_models.size() || !master_models[mid].valid) return out;
     const auto& mm = master_models[mid];
     const std::string_view out_term = design.pinTermName(pin);
-    const auto& out_ps = pin_states[pin];
-    const float out_arr = is_late ? std::max(out_ps.arrival[m][0], out_ps.arrival[m][1])
-                                  : std::min(out_ps.arrival[m][0], out_ps.arrival[m][1]);
     std::unordered_set<PinId> seen;
     for (const auto& arc : mm.arcs) {
       if (arc.out_term != out_term) continue;
@@ -397,13 +497,7 @@ std::vector<TimingFaninArc> IstaIncBackend::pinFaninArcs(PinId pin, CornerMode m
         continue;
       }
       const bool is_comb = (!arc.is_clock_arc && !mm.is_sequential && !mm.is_clock_gating);
-      float d = 0.0f;
-      if (in_pin < pin_states.size() && std::isfinite(out_arr)) {
-        const auto& in_ps = pin_states[in_pin];
-        const float in_arr = is_late ? std::max(in_ps.arrival[m][0], in_ps.arrival[m][1])
-                                     : std::min(in_ps.arrival[m][0], in_ps.arrival[m][1]);
-        if (std::isfinite(in_arr)) d = std::max(0.0f, out_arr - in_arr);
-      }
+      const float d = delay(in_pin);
       out.push_back(TimingFaninArc{in_pin, d, /*is_wire=*/false, is_comb});
     }
   }
@@ -413,20 +507,8 @@ std::vector<TimingFaninArc> IstaIncBackend::pinFaninArcs(PinId pin, CornerMode m
 uint32_t IstaIncBackend::pinClockDomainId(PinId pin, CornerMode mode) const {
   if (!attached || !design.isPinAlive(pin) || pin >= pin_states.size()) return 0u;
   ensureRequiredsReady();
-  const auto& ps = pin_states[pin];
-  const int m = modeIdx(mode);
-  PinId clk_pin = ps.capture_clk_pin;
-  if (clk_pin == kInvalidId) clk_pin = ps.launch_clk_pin[m][0];
-  if (clk_pin == kInvalidId) clk_pin = ps.launch_clk_pin[m][1];
-  if (clk_pin == kInvalidId) return 0u;
-  // Walk up to clock root if tracked in clk_nodes so all sinks of the same clock share one domain ID.
-  std::unordered_set<PinId> visited;
-  while (clk_pin < clk_nodes.size() && clk_nodes[clk_pin].valid &&
-         clk_nodes[clk_pin].parent_pin != kInvalidId && visited.insert(clk_pin).second) {
-    clk_pin = clk_nodes[clk_pin].parent_pin;
-  }
-  const uint32_t id = static_cast<uint32_t>(clk_pin) + 1u;
-  return (id == 0u) ? 1u : id;
+  const auto* lane = worstLane(pin, modeIdx(mode));
+  return lane ? tags.values[lane->tag].launch_clk_id : 0;
 }
 
 bool IstaIncBackend::isEndpointPin(PinId pin) const {
@@ -761,6 +843,7 @@ bool IstaIncBackend::isPropagatedClock() const { return propagated_clock; }
 
 void IstaIncBackend::setClockLatencyOffset(PinId clk_pin, float delta_s) {
   if (!attached || clk_pin >= pin_states.size()) return;
+  savePin(clk_pin);
   pin_states[clk_pin].clk_latency_offset_s = delta_s;
   const InstId iid = design.pinInst(clk_pin);
   if (iid != kInvalidId) {
@@ -776,7 +859,10 @@ void IstaIncBackend::setClockLatencyOffset(PinId clk_pin, float delta_s) {
 
 void IstaIncBackend::clearClockLatencyOffsets() {
   if (!attached) return;
-  for (auto& ps : pin_states) ps.clk_latency_offset_s = 0.0f;
+  for (PinId pin = 0; pin < pin_states.size(); ++pin) {
+    if (pin_states[pin].clk_latency_offset_s != 0) savePin(pin);
+    pin_states[pin].clk_latency_offset_s = 0;
+  }
   topo_dirty = true;
   metrics_dirty = true;
 }
@@ -791,11 +877,7 @@ void IstaIncBackend::setNetRcTree(const NetRcTree& tree) {
   if (!attached || tree.net == kInvalidId) return;
   ensureSlotCapacities();
   if (tree.net >= net_caches.size()) return;
-  for (auto& frame : trial_stack) {
-    if (tree.net < frame.orig_net_cache_size && frame.saved_net_cache_set.insert(tree.net).second) {
-      frame.saved_net_caches.emplace_back(tree.net, net_caches[tree.net]);
-    }
-  }
+  saveNet(tree.net);
   auto& nc = net_caches[tree.net];
   const bool valid = !tree.segments.empty() || !tree.node_cap_f.empty();
   auto sp = valid ? std::make_shared<const NetRcTree>(tree) : std::shared_ptr<const NetRcTree>{};
@@ -813,11 +895,7 @@ void IstaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& tre
   if (!attached || tree.net == kInvalidId) return;
   ensureSlotCapacities();
   if (tree.net >= net_caches.size()) return;
-  for (auto& frame : trial_stack) {
-    if (tree.net < frame.orig_net_cache_size && frame.saved_net_cache_set.insert(tree.net).second) {
-      frame.saved_net_caches.emplace_back(tree.net, net_caches[tree.net]);
-    }
-  }
+  saveNet(tree.net);
   auto& nc = net_caches[tree.net];
   const int cm = modeIdx(mode);
   const bool valid = !tree.segments.empty() || !tree.node_cap_f.empty();
@@ -832,11 +910,7 @@ void IstaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& tre
 
 void IstaIncBackend::clearNetParasitics(NetId net) {
   if (!attached || net >= net_caches.size()) return;
-  for (auto& frame : trial_stack) {
-    if (net < frame.orig_net_cache_size && frame.saved_net_cache_set.insert(net).second) {
-      frame.saved_net_caches.emplace_back(net, net_caches[net]);
-    }
-  }
+  saveNet(net);
   auto& nc = net_caches[net];
   nc.has_rc_tree[0] = nc.has_rc_tree[1] = false;
   nc.rc_tree[0].reset();

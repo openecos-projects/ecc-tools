@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -208,7 +208,7 @@ std::string makeLiberty(const std::string& lib_name, double voltage, double temp
       "  cell (DFFX1) {\n"
       "    area : 1.60; cell_leakage_power : 40.0;\n"
       "    ff (IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; }\n"
-      "    pin (CK) { direction : input; clock : true; capacitance : 0.006; }\n"
+      "    pin (CK) { direction : input; clock : true; capacitance : 0.006; rise_capacitance : 0.006; fall_capacitance : 0.007; }\n"
       "    pin (D) { direction : input; capacitance : 0.004;\n"
       "      timing () { related_pin : \"CK\"; timing_type : setup_rising;\n"
       "        rise_constraint (chk_2x2) { values (\"25.0, 30.0\", \"30.0, 35.0\"); }\n"
@@ -301,6 +301,15 @@ std::string makeLiberty(const std::string& lib_name, double voltage, double temp
       "    }\n"
       "  }\n"
       "}\n";
+  // Give all three NAND inputs identical negative-unate timing tables.
+  const auto first = s.find("      timing ()", s.find("cell (NAND3X1)"));
+  const auto end = s.find("    }\n  }\n", first);
+  auto arc = s.substr(first, end - first);
+  const auto related = arc.find("\"A\"") + 1;
+  for (char input : {'B', 'C'}) {
+    arc[related] = input;
+    s.insert(end, arc);
+  }
   return s;
 }
 
@@ -346,6 +355,300 @@ set_output_delay -clock core_clk 15.0 [get_ports out0]
 set_load 0.010 [get_ports out0]
 )SDC";
 
+const char* kMixedDef = R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN tagged ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 10000 ) ;
+ROW ROW_0 core 1000 1000 N DO 80 BY 1 STEP 200 0 ;
+PINS 4 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + PLACED ( 0 1000 ) N ;
+  - p1 + NET p1 + DIRECTION INPUT + USE SIGNAL + PLACED ( 0 2000 ) N ;
+  - p2 + NET p2 + DIRECTION INPUT + USE SIGNAL + PLACED ( 0 3000 ) N ;
+  - y + NET y + DIRECTION OUTPUT + USE SIGNAL + PLACED ( 20000 2000 ) N ;
+END PINS
+COMPONENTS 5 ;
+  - launch DFFX1 + PLACED ( 2000 1000 ) N ;
+  - mix NAND3X1 + PLACED ( 4000 1000 ) N ;
+  - buf BUFX1 + PLACED ( 6000 1000 ) N ;
+  - capture DFFX1 + PLACED ( 8000 1000 ) N ;
+  - gate ICGX0P5 + PLACED ( 10000 1000 ) N ;
+END COMPONENTS
+NETS 6 ;
+  - clk ( PIN clk ) ( launch CK ) ( capture CK ) ( gate CK ) + USE CLOCK ;
+  - p1 ( PIN p1 ) ( launch D ) ( mix A ) + USE SIGNAL ;
+  - p2 ( PIN p2 ) ( mix B ) + USE SIGNAL ;
+  - q ( launch Q ) ( mix C ) + USE SIGNAL ;
+  - n ( mix Y ) ( buf A ) + USE SIGNAL ;
+  - y ( buf Y ) ( PIN y ) ( capture D ) ( gate E ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF";
+
+// The fixture Liberty uses ps.
+const char* kMixedSdc = R"SDC(
+create_clock -name core -period 10000 [get_ports clk]
+set_input_delay -clock core 6000 [get_ports {p1 p2}]
+set_output_delay -clock core 6000 [get_ports y]
+set_clock_uncertainty -setup 200 [get_clocks core]
+set_clock_uncertainty -hold 100 [get_clocks core]
+set_multicycle_path 4 -setup -end -from [all_inputs] -to [all_outputs]
+set_multicycle_path 3 -hold -end -from [all_inputs] -to [all_outputs]
+)SDC";
+
+const char* kCombDef = R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN comb ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 10000 ) ;
+ROW ROW_0 core 1000 1000 N DO 80 BY 1 STEP 200 0 ;
+PINS 2 ;
+  - a + NET a + DIRECTION INPUT + USE SIGNAL + PLACED ( 0 2000 ) N ;
+  - z + NET z + DIRECTION OUTPUT + USE SIGNAL + PLACED ( 20000 2000 ) N ;
+END PINS
+COMPONENTS 1 ;
+  - buf BUFX1 + PLACED ( 4000 1000 ) N ;
+END COMPONENTS
+NETS 2 ;
+  - a ( PIN a ) ( buf A ) + USE SIGNAL ;
+  - z ( buf Y ) ( PIN z ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF";
+
+using ieco::CornerMode;
+using ieco::RiseFall;
+using ieco::TrialAccuracy;
+using Kind = ista::ExceptionObjectType;
+using Type = ista::TimingExceptionType;
+constexpr auto late = CornerMode::kLate;
+constexpr auto early = CornerMode::kEarly;
+constexpr auto rise = RiseFall::kRise;
+
+void nearNs(float actual_s, double expected_ns, const std::string& message) {
+  check(std::abs(actual_s * 1e9 - expected_ns) < 1e-4,
+        message + " expected " + std::to_string(expected_ns) + " ns, got " + std::to_string(actual_s * 1e9));
+}
+
+ieco::PinId outputPin(ieco::DesignView& design, const std::string& name) {
+  for (auto pin : design.netPins(design.findNet(name)))
+    if (design.pinIsIoPort(pin)) return pin;
+  throw std::runtime_error("missing port " + name);
+}
+
+ista::TimingException exception(Type type, const std::string& from, const std::string& to, double delay = 0) {
+  ista::TimingException ex;
+  ex.set_type(type);
+  ex.set_from_objects({{Kind::kPort, from}});
+  ex.set_to_objects({{Kind::kPort, to}});
+  ex.set_delay(delay);
+  return ex;
+}
+
+void testMixed(ieco::DesignView& design, ieco::TimingView& timing) {
+  const auto y = outputPin(design, "y");
+  const auto p1 = design.netDriverPin(design.findNet("p1"));
+  const auto p2 = design.netDriverPin(design.findNet("p2"));
+  const auto d = design.findInstPin(design.findInst("capture"), "D");
+  const auto q = design.findInstPin(design.findInst("launch"), "Q");
+  const auto enable = design.findInstPin(design.findInst("gate"), "E");
+  const auto buf = design.findInst("buf");
+  const auto baseline = timing.globalMetricsDetailed();
+  const auto groups = timing.groupMetrics();
+  const auto pins = timing.measuredEndpointPins();
+  check(baseline.valid && baseline.raw_setup_wns > 0 && baseline.raw_hold_wns > 0 &&
+            baseline.metrics.setup_wns == 0 && baseline.metrics.hold_wns == 0, "positive raw WNS");
+  check(groups.valid && groups.reg2reg.measured_setup_endpoints == 1 &&
+            groups.reg2icg.measured_setup_endpoints == 1 && groups.io.measured_setup_endpoints == 4,
+        "mixed endpoints must participate in every applicable group");
+  check(pins.setup.size() == 4 && pins.hold == pins.setup &&
+            pins.setup.size() == baseline.measured_setup_endpoints && pins.hold.size() == baseline.measured_hold_endpoints &&
+            std::is_sorted(pins.setup.begin(), pins.setup.end()) &&
+            std::adjacent_find(pins.setup.begin(), pins.setup.end()) == pins.setup.end() &&
+            std::all_of(pins.setup.begin(), pins.setup.end(), [&](auto pin) { return design.isPinAlive(pin); }),
+        "measured pins must be sorted, live and unique");
+  const auto path = timing.pinWorstPathTiming(y, late);
+  nearNs(path.required_s, 3.8, "reg2out setup");
+  check(path.arrival_s < 1e-9 && path.slack_s > 0 && path.slack_s == timing.pinWorstSlack(y, late) &&
+            timing.pinArrival(y, late, rise) > 6e-9, "reg2out must win over a later multicycle PI arrival");
+  nearNs(timing.pinRequired(y, early, rise), -5.9, "output hold uncertainty");
+  check(timing.pinRequired(d, early, rise) > 0.13e-9f && timing.pinRequired(d, early, rise) < 0.16e-9f,
+        "hold check must include 100 ps uncertainty");
+  const auto ends = timing.findPathEnds(late, 20);
+  check(std::count_if(ends.begin(), ends.end(), [&](const auto& end) {
+    return end.endpoint_pin == y && end.path_pins.front() == q && end.slack_s > 0;
+  }) == 2, "both output transitions must backtrack to the register");
+
+  {
+    ieco::EcoTransaction tx(design);
+    ieco::TimingView::TrialScope scope(timing, std::span<const ieco::InstId>(&buf, 1));
+    check(design.replaceMaster(buf, design.findMaster("BUFX2")), "mixed trial resize");
+    const auto local = scope.evaluateTrialDetailed(TrialAccuracy::kLocalProjection);
+    check(local.valid && local.actual_accuracy == TrialAccuracy::kLocalProjection &&
+              !local.complete_requireds && !local.complete_drv && local.raw_setup_wns == local.metrics.setup_wns &&
+              local.raw_hold_wns == local.metrics.hold_wns && !timing.groupMetrics().valid &&
+              timing.measuredEndpointPins().setup.empty() && timing.measuredEndpointPins().hold.empty(),
+          "local projection coverage");
+    const auto full = scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+    check(full.valid && full.actual_accuracy == TrialAccuracy::kFullIncremental &&
+              full.complete_requireds && full.complete_drv && full.raw_setup_wns > baseline.raw_setup_wns &&
+              full.raw_reg2reg_setup_wns > baseline.raw_reg2reg_setup_wns &&
+              full.raw_reg2icg_setup_wns > baseline.raw_reg2icg_setup_wns &&
+              timing.groupMetrics().valid && timing.measuredEndpointPins().setup == pins.setup,
+          "full trial must measure positive raw improvement");
+    tx.rollback();
+  }
+  const auto restored = timing.globalMetricsDetailed();
+  check(restored.raw_setup_wns == baseline.raw_setup_wns && restored.raw_hold_wns == baseline.raw_hold_wns &&
+            timing.pinWorstPathTiming(y, late).arrival_s == path.arrival_s &&
+            timing.groupMetrics().reg2reg.raw_setup_wns == groups.reg2reg.raw_setup_wns,
+        "full rollback drift");
+
+  auto& sdc = STADM.getDatabase().sdc();
+  auto& exceptions = sdc.get_path_exception_list();
+  auto skip_reg = exception(Type::kFalsePath, "", "y");
+  skip_reg.set_from_objects({{Kind::kPin, "launch:Q"}});
+  exceptions.push_back(skip_reg);
+  timing.syncFromAuthoritativeSta();
+  nearNs(timing.pinWorstPathTiming(y, late).required_s, 33.8, "PI multicycle setup");
+  nearNs(timing.pinWorstPathTiming(y, early).required_s, -5.9, "hold cancels setup multicycle");
+
+  auto& port = sdc.get_port_constraint_map().at("p2");
+  auto delays = port.get_input_delay_list();
+  for (auto& delay : delays) delay.set_delay(12);
+  port.set_input_delays(delays, false);
+  timing.syncFromAuthoritativeSta();
+  const auto negative = timing.globalMetricsDetailed();
+  const auto mixed = timing.groupMetrics();
+  check(mixed.io.raw_setup_wns < 0 && mixed.reg2reg.raw_setup_wns > 0 && mixed.reg2icg.raw_setup_wns > 0 &&
+            mixed.io.setup_violating_endpoints == 2 && negative.measured_setup_endpoints == 4,
+        "PI violations must not pollute register groups");
+  nearNs(negative.metrics.setup_tns, (timing.pinWorstSlack(d, late) + timing.pinWorstSlack(enable, late)) * 1e9,
+         "global TNS counts each mixed endpoint once");
+
+  // Both starts match both selectors through the clock. Only specificity
+  // separates the tags. The earlier p1 arrival has the tighter budget.
+  auto p1_budget = exception(Type::kMaxDelay, "p1", "y", 11);
+  p1_budget.set_from_objects({{Kind::kPort, "p1"}, {Kind::kClock, "core"}});
+  auto p2_budget = exception(Type::kMaxDelay, "p2", "y", 22);
+  p2_budget.set_from_objects({{Kind::kPort, "p2"}, {Kind::kClock, "core"}});
+  exceptions.push_back(p1_budget);
+  exceptions.push_back(p2_budget);
+  timing.syncFromAuthoritativeSta();
+  nearNs(timing.pinWorstPathTiming(y, late).required_s, 4.8, "specificity class for p1");
+  check(timing.pinWorstPathTiming(y, late).arrival_s < 7e-9, "p1 specificity lost at reconvergence");
+  exceptions.pop_back();
+  exceptions.pop_back();
+  exceptions.push_back(exception(Type::kFalsePath, "p2", "y"));
+  auto general = exception(Type::kMaxDelay, "", "y", 7);
+  general.set_from_objects({{Kind::kClock, "core"}});
+  exceptions.push_back(general);
+  auto specific = exception(Type::kMaxDelay, "p1", "y", 13);
+  specific.set_ignore_clock_latency(true);
+  ista::TimingExceptionThrough first, second;
+  first.set_objects({{Kind::kPin, "mix:A"}});
+  second.set_objects({{Kind::kCell, "buf"}});
+  specific.set_through_list({first, second});
+  exceptions.push_back(specific);
+  exceptions.push_back(exception(Type::kMinDelay, "p1", "y", 11));
+  timing.syncFromAuthoritativeSta();
+  nearNs(timing.pinWorstPathTiming(y, late).required_s, 7, "ordered through, concrete beats clock selector");
+  nearNs(timing.pinWorstPathTiming(y, early).required_s, 5.1, "explicit min delay with uncertainty");
+  check(timing.pinWorstPathTiming(y, late).arrival_s < 7e-9 && timing.pinArrival(y, late, rise) > 12e-9,
+        "false-pathed p2 must not erase p1");
+  exceptions[exceptions.size() - 2].set_through_list({second, first});
+  timing.syncFromAuthoritativeSta();
+  nearNs(timing.pinWorstPathTiming(y, late).required_s, 0.8, "reversed through must not match");
+  // A through selector on a trial-only cell must produce a new state at y.
+  // No matching frozen required exists, so the local request must escalate.
+  second.set_objects({{Kind::kCell, "eco_buf"}});
+  ista::TimingExceptionThrough trial_net;
+  trial_net.set_objects({{Kind::kNet, "eco_net"}});
+  exceptions[exceptions.size() - 2].set_through_list({first, second, trial_net});
+  timing.syncFromAuthoritativeSta();
+  const auto before = timing.globalMetricsDetailed();
+  const auto in = design.findInstPin(buf, "A");
+  const auto n = design.findNet("n");
+  {
+    ieco::EcoTransaction tx(design);
+    ieco::TimingView::TrialScope scope(timing, std::span<const ieco::InstId>(&buf, 1));
+    const auto inserted = design.createInst("eco_buf", design.findMaster("BUFX1"), {5000, 1000});
+    const auto wire = design.createNet("eco_net");
+    check(design.disconnectPin(in) && design.connectPin(design.findInstPin(inserted, "A"), n) &&
+              design.connectPin(design.findInstPin(inserted, "Y"), wire) && design.connectPin(in, wire),
+          "insert through buffer");
+    const auto trial = scope.evaluateTrialDetailed(TrialAccuracy::kLocalProjection);
+    check(trial.actual_accuracy == TrialAccuracy::kFullIncremental && trial.complete_requireds && trial.complete_drv,
+          "unseen boundary tag must escalate");
+    nearNs(timing.pinWorstPathTiming(y, late).required_s, 7, "through new cell");
+    tx.rollback();
+  }
+  check(design.pinNet(in) == n && timing.globalMetricsDetailed().raw_setup_wns == before.raw_setup_wns,
+        "structural trial rollback");
+  nearNs(timing.pinWorstPathTiming(y, late).required_s, 0.8, "restored through state");
+  exceptions.push_back(exception(Type::kFalsePath, "p1", "y"));
+  timing.syncFromAuthoritativeSta();
+  check(!std::isfinite(timing.pinWorstSlack(y, late)) && !std::isfinite(timing.pinWorstSlack(y, early)) &&
+            timing.measuredEndpointPins().setup.size() == 3, "false endpoints must be unmeasured");
+  check(std::isfinite(timing.pinWorstSlack(p1, late)) && std::isfinite(timing.pinWorstSlack(p2, late)),
+        "per-output false paths must preserve other fanouts");
+}
+
+void testCombinational(ieco::DesignView& design, ieco::TimingView& timing) {
+  const auto z = outputPin(design, "z");
+  check(timing.primaryClockPeriod() == 0 && std::isfinite(timing.pinArrival(z, late, rise)) &&
+            !std::isfinite(timing.pinWorstSlack(z, late)) && timing.measuredEndpointPins().setup.empty(),
+        "clockless fallback must not invent setup");
+  auto& list = STADM.getDatabase().sdc().get_path_exception_list();
+  list.push_back(exception(Type::kMaxDelay, "a", "z", 0.5));
+  list.push_back(exception(Type::kMinDelay, "a", "z", 0.02));
+  STADM.getDatabase().sdc().markChanged();
+  timing.updateIncremental();
+  nearNs(timing.pinWorstPathTiming(z, late).required_s, 0.5, "clockless max delay");
+  nearNs(timing.pinWorstPathTiming(z, early).required_s, 0.02, "clockless min delay");
+  check(timing.globalMetricsDetailed().valid, "explicit clockless delay must be measured");
+
+  // Two virtual clocks launch and capture on the same ports. Cross-domain
+  // paths are disabled. The earlier arrival on fast wins on setup slack.
+  list.clear();
+  auto& sdc = STADM.getDatabase().sdc();
+  auto& ports = sdc.get_port_constraint_map();
+  const auto mode = ista::AnalysisType::kMax;
+  for (const std::string name : {"slow", "fast"}) {
+    const bool fast = name == "fast";
+    auto& clock = sdc.get_clock_map()[name];
+    clock.set_clock_name(name);
+    clock.set_period(fast ? 4 : 20);
+    clock.set_waveform(fast ? std::vector<double>{0, 2} : std::vector<double>{0, 10});
+    clock.set_source_latency(mode, ista::clockVariation(mode), ista::TransType::kRise, 0.3);
+    clock.set_network_latency(mode, ista::TransType::kRise, 0.4);
+    ista::TimingIoDelay delay;
+    delay.set_clock_name(name);
+    delay.set_delay(fast ? 1 : 8);
+    delay.set_source_latency_included(!fast);
+    delay.set_network_latency_included(!fast);
+    ports["a"].set_input_delays({delay}, true);
+    delay.set_delay(fast ? 0.5 : 2);
+    ports["z"].set_output_delays({delay}, true);
+  }
+  auto& relation = sdc.get_clock_group_list().emplace_back();
+  relation.set_groups({{"slow"}, {"fast"}});
+  auto& pair = sdc.get_clock_uncertainty_list().emplace_back();
+  pair.set_from_clocks({"fast"});
+  pair.set_to_clocks({"fast"});
+  pair.set_value(0.2);
+  timing.syncFromAuthoritativeSta();
+  const auto input = design.netDriverPin(design.findNet("a"));
+  nearNs(timing.pinArrival(input, late, rise), 8, "included source and network latency");
+  nearNs(timing.pinWorstPathTiming(input, late).arrival_s, 1.7, "fast launch latency");
+  nearNs(timing.pinWorstPathTiming(z, late).required_s, 3.3, "pair uncertainty and clock groups");
+  check(timing.pinClockDomainId(input, late) == timing.pinClockDomainId(z, late) &&
+            timing.pinClockDomainId(z, late) != 0 && !std::isfinite(timing.pinSlack(z, late, RiseFall::kFall)),
+        "consistent clock domain and edge-specific output coverage");
+}
+
 }  // namespace
 
 int main() {
@@ -363,7 +666,10 @@ int main() {
     writeText(tech_lef, kTechLef);
     writeText(cell_lef, kCellLef);
     writeText(max_lib, makeLiberty("typ_lib", 0.70, 25.0, 1.0));
-    writeText(min_lib, makeLiberty("min_lib", 0.77, 0.0, 0.55));  // Different PVT & 0.55x faster!
+    auto min_text = makeLiberty("min_lib", 0.77, 0.0, 0.55);
+    const std::string ck_cap = "rise_capacitance : 0.006";
+    min_text.replace(min_text.find(ck_cap), ck_cap.size(), "rise_capacitance : 0.009");
+    writeText(min_lib, min_text);
     writeText(def_path, kDef);
     writeText(sdc_path, kSdc);
 
@@ -390,8 +696,21 @@ int main() {
     auto& tv = session.timing();
     check(dv.attachFromCurrentIdm(), "attachFromCurrentIdm failed");
     check(tv.attachFromCurrentIsta(), "attachFromCurrentIsta failed");
+    check(!tv.hasDualCorner(), "rise/fall capacitances must not activate a second corner");
+    const auto ck = dv.findInstPin(dv.findInst("u_ff1"), "CK");
+    check(std::abs(tv.pinInputCap(ck, early, rise) - 6e-15f) < 1e-18f, "single SS CK cap");
+    const auto unrelated = work_dir / "unrelated.lib";
+    writeText(unrelated, R"LIB(library (other) {
+      time_unit : "1ps"; capacitive_load_unit (1, pf);
+      cell (UNUSED) { pin (A) { direction : input; capacitance : 0.001; } }
+    })LIB");
+    for (int attempt = 0; attempt < 2; ++attempt)
+      check(!tv.loadMinCornerLiberty({unrelated.string()}) && !tv.hasDualCorner(),
+            "unmatched MIN library including cache hit must be rejected");
     check(tv.loadMinCornerLiberty({min_lib.string()}), "loadMinCornerLiberty failed");
     check(tv.hasDualCorner(), "expected dual-corner active");
+    check(std::abs(tv.pinInputCap(ck, early, rise) - 9e-15f) < 1e-18f &&
+              std::abs(tv.pinInputCap(ck, late, rise) - 6e-15f) < 1e-18f, "independent MIN and MAX CK caps");
 
     // 1. Cross-check zero-wire arrival vs authoritative iSTA (< 2% tolerance!)
     const ieco::PinId ff2_d = dv.findInstPin(dv.findInst("u_ff2"), "D");
@@ -482,7 +801,38 @@ int main() {
     const ieco::InstId u_b1 = dv.findInst("u_b1");
     const ieco::InstId u_b2 = dv.findInst("u_b2");
 
-    std::mt19937 rng(42);
+    // The forward wave reaches beyond the frozen cone. Every touched lane
+    // and DRV set must return to the exact pre-trial state.
+    const auto before_full = tv.globalMetricsDetailed();
+    const auto before_path = tv.pinWorstPathTiming(ff2_d, late);
+    const float before_cap = tv.netTotalCap(n2, late);
+    {
+      ieco::EcoTransaction tx(dv);
+      ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&u_b1, 1));
+      check(dv.replaceMaster(u_b1, m_b2), "full resize");
+      const auto improved = scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+      check(improved.valid && improved.complete_requireds && improved.complete_drv &&
+                improved.metrics.setup_wns > before_full.metrics.setup_wns,
+            "full trial must improve negative WNS");
+      auto overloaded = rc;
+      overloaded.node_cap_f[1] = 500e-15;
+      tv.setNetRcTree(overloaded);
+      const auto worse = scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+      check(worse.metrics.cap_violations > before_full.metrics.cap_violations &&
+                worse.raw_setup_wns < before_full.raw_setup_wns, "trial RC and DRV coverage");
+      tx.rollback();
+    }
+    const auto after_full = tv.globalMetricsDetailed();
+    const auto after_path = tv.pinWorstPathTiming(ff2_d, late);
+    check(before_full.raw_setup_wns == after_full.raw_setup_wns && before_full.raw_hold_wns == after_full.raw_hold_wns &&
+              before_path.arrival_s == after_path.arrival_s && before_path.required_s == after_path.required_s &&
+              before_cap == tv.netTotalCap(n2, late) && before_full.metrics.cap_violations == after_full.metrics.cap_violations &&
+              before_full.metrics.slew_violations == after_full.metrics.slew_violations,
+          "full trial must restore pin, net, DRV and raw metrics");
+    tv.rebuildAllDrvSets();
+    check(tv.globalMetrics().cap_violations == before_full.metrics.cap_violations &&
+              tv.globalMetrics().slew_violations == before_full.metrics.slew_violations, "DRV rebuild parity");
+
     double total_trial_us = 0.0;
     constexpr int kTrials = 1000;
     for (int t = 0; t < kTrials; ++t) {
@@ -630,6 +980,8 @@ int main() {
         ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&u_b1, 1));
         check(dv.replaceMaster(u_b1, m_b2), "in-place commit replaceMaster failed");
         (void)scope.evaluateTrial();
+        const auto full = scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+        check(full.valid && full.metrics.setup_wns > m_before.setup_wns, "full trial with paused callbacks");
         tx.commit();
       }
       // Without manual markDirty*, globalMetrics() must trigger incremental recomputation
@@ -826,6 +1178,26 @@ int main() {
 
     session.flushAllAndDetach();
     STAI.destroySTA();
+    auto runFixture = [&](const char* def, const char* sdc, auto test) {
+      writeText(def_path, def);
+      writeText(sdc_path, sdc);
+      dmInst->reset();
+      dmInst->init("");
+      dmInst->readLef({tech_lef.string(), cell_lef.string()}, true);
+      dmInst->readDef(def_path.string());
+      dmInst->readLib({max_lib.string()});
+      dmInst->get_config().set_sdc_path(sdc_path.string());
+      check(STAI.initSTA(sta_cfg), "fixture STA initialization");
+      STAI.runSTA();
+      ieco::EcoSession fixture;
+      check(fixture.design().attachFromCurrentIdm() && fixture.timing().attachFromCurrentIsta(),
+            "fixture attachment");
+      test(fixture.design(), fixture.timing());
+      fixture.flushAllAndDetach();
+      STAI.destroySTA();
+    };
+    runFixture(kMixedDef, kMixedSdc, testMixed);
+    runFixture(kCombDef, "# No periodic clock\n", testCombinational);
     fs::remove_all(work_dir);
     std::cout << "ieco_ista_inc_test PASSED\n";
     return 0;

@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,6 +35,7 @@
 #include "liberty/TimingArcSense.hpp"
 #include "liberty/TimingCheckArc.hpp"
 #include "liberty/TimingTable.hpp"
+#include "sdc/ExceptionMatcher.hpp"
 #include "sdc/Sdc.hpp"
 #include "sdc/TimingDerates.hpp"
 
@@ -45,6 +47,14 @@ constexpr float kPosInf = std::numeric_limits<float>::infinity();
 constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 constexpr double kConvergeEpsS = 1e-15;  // 0.001 ps
 
+inline RiseFall rfAt(int r) { return r ? RiseFall::kFall : RiseFall::kRise; }
+inline ista::AnalysisType analysisAt(int m) {
+  return m ? ista::AnalysisType::kMin : ista::AnalysisType::kMax;
+}
+inline float openRequired(int m) { return m ? kNegInf : kPosInf; }
+inline void tighten(float& value, float candidate, int m) {
+  value = m ? std::max(value, candidate) : std::min(value, candidate);
+}
 inline int modeIdx(CornerMode m) { return m == CornerMode::kLate ? 0 : 1; }
 inline int rfIdx(RiseFall rf) { return rf == RiseFall::kRise ? 0 : 1; }
 inline ista::AnalysisType toIstaMode(CornerMode m) {
@@ -147,32 +157,118 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
     std::vector<ista::TimingCheckArc*> check_arcs[2];  // [0]=max_lib, [1]=min_lib
   };
 
+  using TagId = uint32_t;
+  enum class LaunchClass : uint8_t { kReg, kIo };
+
+  // Pin identities belong to the winning arrival, never to the equivalence key.
+  struct PathTag {
+    LaunchClass source;
+    uint32_t launch_clk_id;
+    RiseFall launch_edge;
+    uint32_t launch_edge_index;
+    uint32_t exc_state_id = 0;
+    uint32_t start_spec_class_id = 0;
+    auto operator<=>(const PathTag&) const = default;
+  };
+
+  template <typename T>
+  struct InternTable {
+    std::vector<T> values;
+    std::map<T, uint32_t> ids;
+    void truncate(size_t size) {
+      while (values.size() > size) {
+        ids.erase(values.back());
+        values.pop_back();
+      }
+    }
+    uint32_t intern(const T& value) {
+      auto [it, added] = ids.try_emplace(value, values.size());
+      if (added) values.push_back(value);
+      return it->second;
+    }
+  };
+  InternTable<std::string> clocks;
+  std::vector<const ista::TimingClock*> clock_defs;
+  uint64_t sdc_revision = 0;
+  InternTable<std::vector<int32_t>> exception_states;
+  InternTable<std::vector<int>> start_classes;
+  InternTable<PathTag> tags;
+  bool has_through_exceptions = false;
+  ista::ExceptionThroughIndex through_index;
+  std::map<std::tuple<uint32_t, PinId, RiseFall, PinId>, uint32_t> through_cache;
+
+  struct PathLane {
+    TagId tag = 0;
+    PinId start_pin = kInvalidId;
+    PinId launch_clk_pin = kInvalidId;
+    PinId pred_pin = kInvalidId;
+    TagId pred_tag = 0;
+    RiseFall pred_rf = RiseFall::kRise;
+    float arrival_s = 0;
+    float required_s = ista_inc_detail::kPosInf;
+    float slew_s = 0;
+    float launch_time_s = 0;
+    const ista::TimingArc* driver_arc = nullptr;
+
+    float slack(int m) const { return m ? arrival_s - required_s : required_s - arrival_s; }
+  };
+  using Lanes = std::vector<PathLane>;
+  static const PathLane* lookup(const Lanes& lanes, TagId id) {
+    for (const auto& lane : lanes) if (lane.tag == id) return &lane;
+    return nullptr;
+  }
+
+  // Retain losing fanins too. The reverse pass must use the same derated
+  // DMP delay and exception-state transition as the forward pass.
+  struct LaneArc {
+    PinId from;
+    TagId from_tag, to_tag;
+    int8_t mode, in_rf, out_rf;
+    float delay_s;
+  };
+  struct ClockEdge {
+    PinId pin = kInvalidId;
+    uint32_t clock = 0;
+    uint32_t index = 0;
+    int local_rf = 0;
+    float latency_s = 0, source_s = 0, slew_s = 0, uncertainty_s = 0;
+  };
+  struct LaunchLane {
+    ClockEdge edge;
+    TagId tag;
+    float delay_s;
+    float slew_s;
+  };
+  struct Capture {
+    ClockEdge edge;
+    std::optional<ista::TimingIoDelay> output;
+    bool fallback = false;
+    bool check = false;
+    bool gating_hold = false;
+  };
+  struct Boundaries {
+    std::vector<LaunchLane> launches[2][2];
+    std::vector<Capture> captures[2][2];
+  };
+  std::unordered_map<PinId, Boundaries> boundaries;
+
+  struct EndpointSlacks {
+    float global[2] = {ista_inc_detail::kPosInf, ista_inc_detail::kPosInf};
+    float reg2reg[2] = {ista_inc_detail::kPosInf, ista_inc_detail::kPosInf};
+    float reg2icg[2] = {ista_inc_detail::kPosInf, ista_inc_detail::kPosInf};
+    float io[2] = {ista_inc_detail::kPosInf, ista_inc_detail::kPosInf};
+  };
+
   struct PinState {
+    Lanes lanes[2][2];
+    std::vector<LaneArc> incoming;
+    EndpointSlacks slacks;
     float arrival[2][2] = {{ista_inc_detail::kNegInf, ista_inc_detail::kNegInf},
                            {ista_inc_detail::kPosInf, ista_inc_detail::kPosInf}};
     float slew[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
     float required[2][2] = {{ista_inc_detail::kPosInf, ista_inc_detail::kPosInf},
                             {ista_inc_detail::kNegInf, ista_inc_detail::kNegInf}};
-    PinId pred_pin[2][2] = {{kInvalidId, kInvalidId}, {kInvalidId, kInvalidId}};
-    PinId launch_clk_pin[2][2] = {{kInvalidId, kInvalidId}, {kInvalidId, kInvalidId}};
-    float elmore_s[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-    float wire_delay_s[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
     float ext_load_f[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-    float launch_arrival[2][2] = {{ista_inc_detail::kNegInf, ista_inc_detail::kNegInf},
-                                  {ista_inc_detail::kPosInf, ista_inc_detail::kPosInf}};
-    float launch_slew[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-    float endpoint_required[2][2] = {{ista_inc_detail::kPosInf, ista_inc_detail::kPosInf},
-                                     {ista_inc_detail::kNegInf, ista_inc_detail::kNegInf}};
-    float launch_edge_offset_s = 0.0f;
-    // Endpoint capture base (excluding live 2D CheckDelayCalculator margin and clock latency)
-    float capture_req_no_check_s[2] = {0.0f, 0.0f};
-    float hold_req_no_check_s[2] = {0.0f, 0.0f};
-    float cap_clk_lat_late_s = 0.0f;
-    float cap_clk_lat_early_s = 0.0f;
-    float cap_clk_slew_late_s = 20e-12f;
-    float cap_clk_slew_early_s = 20e-12f;
-    PinId capture_clk_pin = kInvalidId;
-    PinId startpoint_clk_pin = kInvalidId;
     float max_slew_s = ista_inc_detail::kPosInf;
     float max_cap_f = ista_inc_detail::kPosInf;
     float max_fanout = ista_inc_detail::kPosInf;
@@ -180,15 +276,8 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
     float sdc_max_cap_f = ista_inc_detail::kPosInf;
     float sdc_max_fanout = ista_inc_detail::kPosInf;
     MasterId last_limit_master = kInvalidId;
-    MasterId last_chk_master = kInvalidId;
-    float last_chk_clk_slew[2] = {-1.0f, -1.0f};
-    float last_chk_data_slew[2][2] = {{-1.0f, -1.0f}, {-1.0f, -1.0f}};
-    float cached_setup_chk[2] = {0.0f, 0.0f};
-    float cached_hold_chk[2] = {0.0f, 0.0f};
     float clk_latency_offset_s = 0.0f;
     int32_t level = 0;
-    bool has_capture_req_base = false;
-    bool has_hold_req_base = false;
     bool is_async_check_endpoint = false;
     bool is_startpoint = false;
     bool is_endpoint = false;
@@ -284,15 +373,30 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
     std::unordered_set<PinId> boundary_set;
     std::vector<std::pair<PinId, PinState>> saved_states;
     std::vector<std::pair<PinId, NetId>> saved_pin_nets;
-    std::unordered_set<PinId> saved_pin_set;
+    std::unordered_map<PinId, size_t> saved_pin_index;
     std::vector<SavedInstSnapshot> saved_insts;
     std::unordered_set<InstId> saved_inst_set;
     std::vector<std::pair<NetId, NetTimingCache>> saved_net_caches;
     std::unordered_set<NetId> saved_net_cache_set;
     size_t orig_pin_state_size = 0;
     size_t orig_net_cache_size = 0;
+    size_t orig_tags = 0, orig_states = 0;
+    bool saved_propagated = false;
     TimingMetrics saved_metrics;
+    TrialTimingResult saved_detail;
+    TimingGroupMetrics saved_groups;
     bool saved_topo_dirty = false;
+    bool saved_order_stale = false;
+    bool saved_drv_dirty = false;
+    bool used_local_eval = false;
+    bool requires_full = false;
+    bool saved_topology = false;
+    bool saved_drv = false;
+    std::vector<PinId> topo_order;
+    std::vector<ClockNodeState> clocks;
+    std::unordered_set<NetId> clock_nets;
+    std::unordered_set<PinId> slew;
+    std::unordered_set<NetId> cap, fanout;
   };
 
   DesignView& design;
@@ -337,6 +441,8 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
   std::unordered_set<NetId> fo_viol_nets;
   bool drv_sets_dirty = true;
   TimingMetrics cached_metrics;
+  TrialTimingResult cached_detail;
+  TimingGroupMetrics cached_groups;
 
   uint64_t next_scope_id = 1;
   std::vector<TrialSandboxFrame> trial_stack;
@@ -362,6 +468,19 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
   TimingMetrics evaluateTrialScope(uint64_t scope_id) override;
   void endTrialScope(uint64_t scope_id) override;
   TimingMetrics globalMetrics() const override;
+  TrialTimingResult globalMetricsDetailed() const override;
+  TimingGroupMetrics groupMetrics() const override;
+  MeasuredEndpointPins measuredEndpointPins() const override;
+  TrialTimingResult evaluateTrialScopeDetailed(uint64_t scope_id, TrialAccuracy accuracy) override;
+  PinPathTiming pinWorstPathTiming(PinId pin, CornerMode mode) const override;
+  void rebuildAllDrvSets() override;
+  const PathLane* worstLane(PinId pin, int mode, int rf = -1) const;
+  bool localTrial() const { return !trial_stack.empty() && trial_stack.back().used_local_eval; }
+  void savePin(PinId pid);
+  void saveConnection(PinId pin, NetId original);
+  void saveNet(NetId nid);
+  void saveDrv();
+  void saveTopology();
   float pinArrival(PinId pin, CornerMode mode, RiseFall rf) const override;
   float pinRequired(PinId pin, CornerMode mode, RiseFall rf) const override;
   float pinSlack(PinId pin, CornerMode mode, RiseFall rf) const override;
@@ -470,6 +589,12 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
   static float estimateDriveResFromModel(const MasterModel& mm, int corner);
   void buildMasterModels();
   void pullSdcAndAuthoritativeBoundaries();
+  std::string fullPinName(PinId pin) const;
+  void rebuildThroughIndex();
+  TagId advanceTag(TagId tag, PinId pin, RiseFall rf, PinId src);
+  std::pair<float, float> clockTiming(const ClockEdge& edge, int m, bool capture) const;
+  void summarizeRequired(PinState& ps);
+  bool evalPinRequired(PinId pin);
   bool loadMinCornerLibertyImpl(const std::vector<std::string>& min_lib_paths);
 
   // Delay & RC & Check kernels reusing real iSTA calculators (defined in IstaIncDelayKernel.cpp)
@@ -490,12 +615,13 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
                                       CornerMode mode, RiseFall out_rf,
                                       std::optional<RiseFall> forced_in_rf = std::nullopt) const;
   std::pair<float, float> evalWireReceiverResponse(NetId nid, PinId sink_pin, int m, int r,
-                                                   float drv_slew_s);
+                                                   float drv_slew_s,
+                                                   const ista::TimingArc* driver_arc = nullptr);
   float evalEndpointCheckSec(const MasterModel& mm, const std::string& data_term,
                              bool is_hold, bool is_async_endpoint, RiseFall clk_rf,
                              RiseFall data_rf, float clk_slew_s, float data_slew_s,
-                             int corner_m) const;
-  bool evalEndpointRequired(PinId ep);
+                             int corner_m, std::string_view clock_term = {}) const;
+  void evalEndpointRequired(PinId ep);
 
   // Clock tree, CPPR, topology, propagation & TrialScope (defined in IstaIncPropagator.cpp)
   PinId findClockLca(PinId ck_a, PinId ck_b) const;
