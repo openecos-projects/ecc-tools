@@ -170,7 +170,7 @@ void FillerInserter::initRowList(FIModel& fi_model, idb::IdbLayout* idb_layout)
     }
     return a.get_origin_y() < b.get_origin_y();
   });
-  fi_model.set_row_list(fi_row_list);
+  fi_model.set_row_list(std::move(fi_row_list));
   if (fi_model.get_row_list().empty()) {
     MJLOG.error(Loc::current(), "The filler row list is empty!");
   }
@@ -302,18 +302,42 @@ void FillerInserter::addRectBlockage(FIModel& fi_model, int32_t ll_x, int32_t ll
   if (ur_x <= ll_x || ur_y <= ll_y) {
     return;
   }
-  for (FIRow& fi_row : fi_model.get_row_list()) {
-    if (ur_y <= fi_row.get_origin_y() || ll_y >= fi_row.get_end_y()) {
+  auto& row_list = fi_model.get_row_list();
+  const auto& y_bands = fi_model.get_row_y_band_list();
+  if (y_bands.empty()) {
+    return;
+  }
+  const int64_t min_origin_y = static_cast<int64_t>(ll_y) - static_cast<int64_t>(fi_model.get_max_row_height());
+  auto band_it = std::upper_bound(y_bands.begin(), y_bands.end(), min_origin_y,
+                                  [](int64_t threshold, const FIRowYBand& band) { return threshold < band.origin_y; });
+  for (; band_it != y_bands.end() && band_it->origin_y < ur_y; ++band_it) {
+    if (band_it->max_end_y <= ll_y) {
       continue;
     }
-    int32_t clipped_ll_x = std::max(ll_x, fi_row.get_origin_x());
-    int32_t clipped_ur_x = std::min(ur_x, fi_row.get_end_x());
-    if (clipped_ur_x <= clipped_ll_x) {
-      continue;
+    size_t row_idx = band_it->begin_idx;
+    if (band_it->disjoint_x && band_it->end_idx - band_it->begin_idx > 4) {
+      auto row_it = std::upper_bound(row_list.begin() + static_cast<std::ptrdiff_t>(band_it->begin_idx),
+                                     row_list.begin() + static_cast<std::ptrdiff_t>(band_it->end_idx), ll_x,
+                                     [](int32_t query_ll_x, const FIRow& row) { return query_ll_x < row.get_end_x(); });
+      row_idx = static_cast<size_t>(row_it - row_list.begin());
     }
-    int32_t begin_site_idx = (clipped_ll_x - fi_row.get_origin_x()) / fi_row.get_site_width();
-    int32_t end_site_idx = getCeilDiv(clipped_ur_x - fi_row.get_origin_x(), fi_row.get_site_width()) - 1;
-    fi_row.blockSiteRange(begin_site_idx, end_site_idx);
+    for (; row_idx < band_it->end_idx; ++row_idx) {
+      FIRow& fi_row = row_list[row_idx];
+      if (fi_row.get_origin_x() >= ur_x) {
+        break;
+      }
+      if (ur_y <= fi_row.get_origin_y() || ll_y >= fi_row.get_end_y()) {
+        continue;
+      }
+      int32_t clipped_ll_x = std::max(ll_x, fi_row.get_origin_x());
+      int32_t clipped_ur_x = std::min(ur_x, fi_row.get_end_x());
+      if (clipped_ur_x <= clipped_ll_x) {
+        continue;
+      }
+      int32_t begin_site_idx = (clipped_ll_x - fi_row.get_origin_x()) / fi_row.get_site_width();
+      int32_t end_site_idx = getCeilDiv(clipped_ur_x - fi_row.get_origin_x(), fi_row.get_site_width()) - 1;
+      fi_row.blockSiteRange(begin_site_idx, end_site_idx);
+    }
   }
 }
 

@@ -75,6 +75,9 @@ void DataManager::inputDatabase(std::map<std::string, std::any>& config_map, Dat
   wrapConfig(config_map);
   ++_database_revision;
   _database = std::move(database);
+  _raw_def_blockages.clear();
+  _def_blockage_layer_entries.clear();
+  _def_blockage_layer_indexes.clear();
   buildMacroObsLayerIndexes();
   wrapLayerInfo();
   buildConfig();
@@ -142,6 +145,7 @@ void DataManager::wrapDatabase()
   wrapLayerInfo();
   wrapMacroObsList();
   buildMacroObsLayerIndexes();
+  wrapDefBlockageList();
 }
 
 void DataManager::wrapDBInfo()
@@ -750,6 +754,208 @@ void DataManager::buildMacroObsLayerIndexes()
   }
 }
 
+void DataManager::wrapDefBlockageList()
+{
+  _raw_def_blockages.clear();
+  _def_blockage_layer_entries.clear();
+  _def_blockage_layer_indexes.clear();
+  auto* def_service = dmInst->get_idb_def_service();
+  if (def_service == nullptr || def_service->get_design() == nullptr || def_service->get_design()->get_blockage_list() == nullptr) {
+    return;
+  }
+  auto* idb_design = def_service->get_design();
+  const auto is_pg_pin = [&](idb::IdbPin* pin) {
+    if (pin == nullptr || pin->is_special_net_pin()) {
+      return true;
+    }
+    if (idb::IdbTerm* term = pin->get_term(); term != nullptr && term->is_pdn()) {
+      return true;
+    }
+    if (idb::IdbNet* net = pin->get_net(); net != nullptr && net->is_pdn()) {
+      return true;
+    }
+    return !pin->is_io_pin() && idb_design->findSpecialNetForInstancePin(pin) != nullptr;
+  };
+  std::map<idb::IdbLayer*, std::vector<GTLRectInt>> global_macro_io_pin_rects;
+  const auto collect_pin_rects = [&](idb::IdbPin* idb_pin) {
+    if (is_pg_pin(idb_pin)) {
+      return;
+    }
+    for (idb::IdbLayerShape* port_box : idb_pin->get_port_box_list()) {
+      if (port_box == nullptr || port_box->get_layer() == nullptr) {
+        continue;
+      }
+      auto& dst = global_macro_io_pin_rects[port_box->get_layer()];
+      for (idb::IdbRect* rect : port_box->get_rect_list()) {
+        if (rect != nullptr) {
+          dst.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+        }
+      }
+    }
+    for (idb::IdbVia* idb_via : idb_pin->get_via_list()) {
+      if (idb_via == nullptr) {
+        continue;
+      }
+      for (idb::IdbLayerShape via_shape : {idb_via->get_top_layer_shape(), idb_via->get_bottom_layer_shape()}) {
+        if (via_shape.get_layer() != nullptr) {
+          idb::IdbRect via_box = via_shape.get_bounding_box();
+          global_macro_io_pin_rects[via_shape.get_layer()].emplace_back(via_box.get_low_x(), via_box.get_low_y(), via_box.get_high_x(),
+                                                                        via_box.get_high_y());
+        }
+      }
+      idb::IdbLayerShape cut_shape = idb_via->get_cut_layer_shape();
+      if (cut_shape.get_layer() != nullptr) {
+        auto& dst = global_macro_io_pin_rects[cut_shape.get_layer()];
+        for (idb::IdbRect* cut_rect : cut_shape.get_rect_list()) {
+          if (cut_rect != nullptr) {
+            dst.emplace_back(cut_rect->get_low_x(), cut_rect->get_low_y(), cut_rect->get_high_x(), cut_rect->get_high_y());
+          }
+        }
+      }
+    }
+  };
+  if (idb_design->get_instance_list() != nullptr) {
+    for (idb::IdbInstance* inst : idb_design->get_instance_list()->get_instance_list()) {
+      if (inst == nullptr || inst->is_unplaced() || inst->get_status() == idb::IdbPlacementStatus::kNone) {
+        continue;
+      }
+      idb::IdbCellMaster* master = inst->get_cell_master();
+      if (master == nullptr || (!master->is_block() && !master->is_pad())) {
+        continue;
+      }
+      for (idb::IdbPin* pin : inst->get_pin_list()->get_pin_list()) {
+        collect_pin_rects(pin);
+      }
+    }
+  }
+  if (idb_design->get_io_pin_list() != nullptr) {
+    for (idb::IdbPin* io_pin : idb_design->get_io_pin_list()->get_pin_list()) {
+      collect_pin_rects(io_pin);
+    }
+  }
+
+  for (idb::IdbBlockage* idb_blockage : idb_design->get_blockage_list()->get_blockage_list()) {
+    if (idb_blockage == nullptr || !idb_blockage->is_routing_blockage()) {
+      continue;
+    }
+    auto* routing_blockage = static_cast<idb::IdbRoutingBlockage*>(idb_blockage);
+    if (routing_blockage->is_slots() || routing_blockage->is_fills()) {
+      continue;
+    }
+    idb::IdbLayer* layer = routing_blockage->get_layer();
+    if (layer == nullptr || (!layer->is_routing() && !layer->is_cut())) {
+      continue;
+    }
+
+    GTLPolySetInt blockage_polyset;
+    int32_t blk_lx = INT32_MAX, blk_ly = INT32_MAX, blk_ux = INT32_MIN, blk_uy = INT32_MIN;
+    for (idb::IdbRect* rect : routing_blockage->get_rect_list()) {
+      if (rect != nullptr) {
+        blk_lx = std::min(blk_lx, rect->get_low_x());
+        blk_ly = std::min(blk_ly, rect->get_low_y());
+        blk_ux = std::max(blk_ux, rect->get_high_x());
+        blk_uy = std::max(blk_uy, rect->get_high_y());
+        blockage_polyset += GTLRectInt(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+      }
+    }
+    if (blk_lx > blk_ux || blk_ly > blk_uy) {
+      continue;
+    }
+    GTLPolySetInt pin_polyset;
+    bool has_pin_overlap = false;
+    if (idb::IdbInstance* idb_instance = routing_blockage->get_instance(); idb_instance != nullptr) {
+      for (idb::IdbPin* idb_pin : idb_instance->get_pin_list()->get_pin_list()) {
+        for (idb::IdbLayerShape* port_box : idb_pin->get_port_box_list()) {
+          if (port_box->get_layer() != layer) {
+            continue;
+          }
+          for (idb::IdbRect* rect : port_box->get_rect_list()) {
+            pin_polyset += GTLRectInt(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+            has_pin_overlap = true;
+          }
+        }
+        for (idb::IdbVia* idb_via : idb_pin->get_via_list()) {
+          if (layer->is_routing()) {
+            for (idb::IdbLayerShape via_shape : {idb_via->get_top_layer_shape(), idb_via->get_bottom_layer_shape()}) {
+              if (via_shape.get_layer() == layer) {
+                idb::IdbRect via_box = via_shape.get_bounding_box();
+                pin_polyset += GTLRectInt(via_box.get_low_x(), via_box.get_low_y(), via_box.get_high_x(), via_box.get_high_y());
+                has_pin_overlap = true;
+              }
+            }
+          } else {
+            idb::IdbLayerShape cut_shape = idb_via->get_cut_layer_shape();
+            if (cut_shape.get_layer() == layer) {
+              for (idb::IdbRect* cut_rect : cut_shape.get_rect_list()) {
+                pin_polyset += GTLRectInt(cut_rect->get_low_x(), cut_rect->get_low_y(), cut_rect->get_high_x(), cut_rect->get_high_y());
+                has_pin_overlap = true;
+              }
+            }
+          }
+        }
+      }
+    } else if (auto pin_it = global_macro_io_pin_rects.find(layer); pin_it != global_macro_io_pin_rects.end()) {
+      for (const GTLRectInt& pin_rect : pin_it->second) {
+        if (gtl::xh(pin_rect) > blk_lx && gtl::xl(pin_rect) < blk_ux && gtl::yh(pin_rect) > blk_ly && gtl::yl(pin_rect) < blk_uy) {
+          pin_polyset += pin_rect;
+          has_pin_overlap = true;
+        }
+      }
+    }
+    if (has_pin_overlap) {
+      blockage_polyset -= pin_polyset;
+    }
+
+    std::vector<GTLRectInt> blockage_rects;
+    gtl::get_max_rectangles(blockage_rects, blockage_polyset);
+    const bool is_routing = layer->is_routing();
+    const int32_t layer_id = layer->get_id();
+    const bool is_except_pgnet = routing_blockage->is_except_pgnet();
+    const int32_t min_spacing = std::max(0, routing_blockage->get_min_spacing());
+    const int32_t effective_width = std::max(0, routing_blockage->get_effective_width());
+    for (const GTLRectInt& rect : blockage_rects) {
+      _raw_def_blockages.push_back(
+          {DRCUTIL.convertToPlanarRect(rect), is_routing, layer_id, is_except_pgnet, min_spacing, effective_width});
+    }
+  }
+}
+
+void DataManager::buildDefBlockageLayerIndexes()
+{
+  _def_blockage_layer_entries.clear();
+  _def_blockage_layer_indexes.clear();
+  if (_raw_def_blockages.empty()) {
+    return;
+  }
+
+  std::vector<int32_t> layer_max_prl_spacing(_database.get_routing_layer_list().size(), 0);
+  for (size_t i = 0; i < _database.get_routing_layer_list().size(); ++i) {
+    auto& prl_rule = _database.get_routing_layer_list()[i].get_parallel_run_length_spacing_rule();
+    const int32_t table_sp = prl_rule.has_spacing_table ? prl_rule.getMaxSpacing() : 0;
+    const int32_t list_sp = prl_rule.has_spacing_list ? prl_rule.getSpacingMaxWidth() : 0;
+    layer_max_prl_spacing[i] = std::max({0, table_sp, list_sp});
+  }
+
+  for (const DefBlockageEntry& entry : _raw_def_blockages) {
+    _def_blockage_layer_entries[{entry.is_routing, entry.layer_idx}].push_back(entry);
+  }
+  for (const auto& [key, entries] : _def_blockage_layer_entries) {
+    std::vector<DefBlockageRTreeValue> values;
+    values.reserve(entries.size());
+    for (size_t idx = 0; idx < entries.size(); ++idx) {
+      int32_t expand = entries[idx].min_spacing;
+      if (expand <= 0 && entries[idx].effective_width > 0 && entries[idx].is_routing
+          && entries[idx].layer_idx >= 0
+          && static_cast<size_t>(entries[idx].layer_idx) < layer_max_prl_spacing.size()) {
+        expand = layer_max_prl_spacing[static_cast<size_t>(entries[idx].layer_idx)];
+      }
+      const PlanarRect query_rect = expand > 0 ? DRCUTIL.getEnlargedRect(entries[idx].rect, expand) : entries[idx].rect;
+      values.emplace_back(getMacroObsIndexBox(query_rect), idx);
+    }
+    _def_blockage_layer_indexes.emplace(key, DefBlockageRTree(values));
+  }
+}
+
 DataManager::MacroObsIndexBox DataManager::getMacroObsIndexBox(const PlanarRect& rect)
 {
   // Use wider coordinates because packed box centers and spans can exceed the input type.
@@ -807,6 +1013,7 @@ void DataManager::buildDatabase()
   buildDesignRule();
   buildLayerList();
   buildLayerInfo();
+  buildDefBlockageLayerIndexes();
 }
 
 void DataManager::buildDie()
@@ -856,6 +1063,10 @@ void DataManager::transLayerList()
   }
   for (CutLayer& cut_layer : _database.get_cut_layer_list()) {
     cut_layer.set_layer_idx(getLayerIdx(cut_idb_layer_id_to_idx_map, cut_layer.get_layer_idx(), "cut"));
+  }
+  for (DefBlockageEntry& entry : _raw_def_blockages) {
+    entry.layer_idx = entry.is_routing ? getLayerIdx(routing_idb_layer_id_to_idx_map, entry.layer_idx, "routing")
+                                       : getLayerIdx(cut_idb_layer_id_to_idx_map, entry.layer_idx, "cut");
   }
 }
 

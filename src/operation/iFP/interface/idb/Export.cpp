@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <boost/polygon/polygon.hpp>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -914,7 +915,14 @@ void FPInterface::outputMacroHalo()
 
 void FPInterface::outputMacroRoutingBlockages()
 {
-  auto* blockages = dmInst->get_idb_design()->get_blockage_list();
+  namespace gtl = boost::polygon;
+  using PolySet = gtl::polygon_90_set_data<int32_t>;
+  using Rect = gtl::rectangle_data<int32_t>;
+  using gtl::operators::operator+=;
+  using gtl::operators::operator-=;
+
+  auto* idb_design = dmInst->get_idb_design();
+  auto* blockages = idb_design->get_blockage_list();
   auto* layers = dmInst->get_idb_layout()->get_layers();
   std::set<std::tuple<std::string, bool, int32_t, int32_t, int32_t, int32_t>> seen;
   for (auto* blockage : blockages->get_blockage_list()) {
@@ -924,17 +932,115 @@ void FPInterface::outputMacroRoutingBlockages()
       }
     }
   }
+
+  const auto is_pg_pin = [&](idb::IdbPin* pin) {
+    if (pin == nullptr || pin->is_special_net_pin()) {
+      return true;
+    }
+    if (idb::IdbTerm* term = pin->get_term(); term != nullptr && term->is_pdn()) {
+      return true;
+    }
+    if (idb::IdbNet* net = pin->get_net(); net != nullptr && net->is_pdn()) {
+      return true;
+    }
+    return !pin->is_io_pin() && idb_design->findSpecialNetForInstancePin(pin) != nullptr;
+  };
+
+  std::map<idb::IdbLayer*, std::vector<Rect>> macro_io_pin_rects;
+  const auto collect_pin_rects = [&](idb::IdbPin* pin) {
+    if (is_pg_pin(pin)) {
+      return;
+    }
+    for (idb::IdbLayerShape* port_box : pin->get_port_box_list()) {
+      if (port_box == nullptr || port_box->get_layer() == nullptr) {
+        continue;
+      }
+      auto& dst = macro_io_pin_rects[port_box->get_layer()];
+      for (idb::IdbRect* r : port_box->get_rect_list()) {
+        if (r != nullptr) {
+          dst.emplace_back(r->get_low_x(), r->get_low_y(), r->get_high_x(), r->get_high_y());
+        }
+      }
+    }
+    for (idb::IdbVia* via : pin->get_via_list()) {
+      if (via == nullptr) {
+        continue;
+      }
+      for (idb::IdbLayerShape via_shape : {via->get_top_layer_shape(), via->get_bottom_layer_shape()}) {
+        if (via_shape.get_layer() != nullptr) {
+          idb::IdbRect via_box = via_shape.get_bounding_box();
+          macro_io_pin_rects[via_shape.get_layer()].emplace_back(via_box.get_low_x(), via_box.get_low_y(), via_box.get_high_x(), via_box.get_high_y());
+        }
+      }
+    }
+  };
+  if (idb_design->get_instance_list() != nullptr) {
+    for (idb::IdbInstance* inst : idb_design->get_instance_list()->get_instance_list()) {
+      if (inst == nullptr || inst->is_unplaced() || inst->get_status() == idb::IdbPlacementStatus::kNone) {
+        continue;
+      }
+      idb::IdbCellMaster* master = inst->get_cell_master();
+      if (master == nullptr || (!master->is_block() && !master->is_pad())) {
+        continue;
+      }
+      for (idb::IdbPin* pin : inst->get_pin_list()->get_pin_list()) {
+        collect_pin_rects(pin);
+      }
+    }
+  }
+  if (idb_design->get_io_pin_list() != nullptr) {
+    for (idb::IdbPin* io_pin : idb_design->get_io_pin_list()->get_pin_list()) {
+      collect_pin_rects(io_pin);
+    }
+  }
+
   for (const auto& [name, rect, except_pg] : FPDM.getDatabase().get_macro_routing_blockage_list()) {
     auto* layer = layers->find_layer(name);
     if (layer == nullptr || !layer->is_routing()) {
       FPLOG.error(Loc::current(), "Invalid macro blockage routing layer '", name, "'.");
       continue;
     }
-    if (seen.emplace(name, except_pg, rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()).second) {
+    int32_t clearance = 0;
+    if (auto* routing_layer = dynamic_cast<idb::IdbLayerRouting*>(layer); routing_layer != nullptr) {
+      const int32_t min_w = std::max(0, routing_layer->get_min_width());
+      clearance = min_w + std::max(0, routing_layer->get_spacing(min_w));
+    }
+
+    PolySet blk_polyset;
+    blk_polyset += Rect(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y());
+    if (auto pin_it = macro_io_pin_rects.find(layer); pin_it != macro_io_pin_rects.end()) {
+      PolySet pin_polyset;
+      bool has_overlap = false;
+      for (const Rect& pin_rect : pin_it->second) {
+        const int32_t px0 = static_cast<int32_t>(std::max<int64_t>(INT32_MIN, int64_t{gtl::xl(pin_rect)} - clearance));
+        const int32_t py0 = static_cast<int32_t>(std::max<int64_t>(INT32_MIN, int64_t{gtl::yl(pin_rect)} - clearance));
+        const int32_t px1 = static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t{gtl::xh(pin_rect)} + clearance));
+        const int32_t py1 = static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t{gtl::yh(pin_rect)} + clearance));
+        if (px1 > rect.get_ll_x() && px0 < rect.get_ur_x() && py1 > rect.get_ll_y() && py0 < rect.get_ur_y()) {
+          pin_polyset += Rect(px0, py0, px1, py1);
+          has_overlap = true;
+        }
+      }
+      if (has_overlap) {
+        blk_polyset -= pin_polyset;
+      }
+    }
+
+    std::vector<Rect> pieces;
+    gtl::get_max_rectangles(pieces, blk_polyset);
+    std::vector<Rect> to_emit;
+    for (const Rect& piece : pieces) {
+      if (seen.emplace(name, except_pg, gtl::xl(piece), gtl::yl(piece), gtl::xh(piece), gtl::yh(piece)).second) {
+        to_emit.push_back(piece);
+      }
+    }
+    if (!to_emit.empty()) {
       auto* route = blockages->add_blockage_routing(name);
       route->set_layer(layer);
       route->set_except_pgnet(except_pg);
-      route->add_rect(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y());
+      for (const Rect& piece : to_emit) {
+        route->add_rect(gtl::xl(piece), gtl::yl(piece), gtl::xh(piece), gtl::yh(piece));
+      }
     }
   }
 }

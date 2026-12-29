@@ -119,7 +119,7 @@ std::vector<Violation> ViolationReporter::getViolationList()
   for (size_t i = 0; i < fixed_buckets.size(); ++i) {
     auto [tree, routing, offset] = fixed_buckets[i];
     for (const auto& [box, entry] : *tree) {
-      env_shapes[offset++] = RTI.getIDSShape(entry.first, entry.second->getRealLayerRect(), routing);
+      env_shapes[offset++] = RTI.getIDSShape(entry.first, entry.second, routing);
     }
   }
   if (db.get_net_list().size() <= Database::kMegaScaleNetThreshold) {

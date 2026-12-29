@@ -108,8 +108,8 @@ NetRcTree extractNetRcFromSegments(const DesignView& design, const RouteTree3D& 
     double r_ohm = 0.0;
     double c_f = 0.0;
     const double len_dbu =
-        static_cast<double>(std::abs(seg.x2 - seg.x1)) +
-        static_cast<double>(std::abs(seg.y2 - seg.y1));
+        static_cast<double>(std::abs(static_cast<int64_t>(seg.x2) - static_cast<int64_t>(seg.x1))) +
+        static_cast<double>(std::abs(static_cast<int64_t>(seg.y2) - static_cast<int64_t>(seg.y1)));
     if (len_dbu > 0.0) {
       const int32_t wire_layer = std::min(seg.layer1, seg.layer2);
       const LayerRcEntry rc = resolveLayerRc(wire_layer, layer_rc_override, lef_layers);
@@ -210,8 +210,8 @@ NetRcTree extractNetRcFromSegments(const DesignView& design, const RouteTree3D& 
   for (uint32_t ni = 0; ni < total_nodes; ++ni) {
     if (!visited[ni] && out.node_pins[ni] != kInvalidId) {
       const double dist_m =
-          (static_cast<double>(std::abs(node_coords[ni].x - node_coords[root_node].x)) +
-           static_cast<double>(std::abs(node_coords[ni].y - node_coords[root_node].y))) /
+          (static_cast<double>(std::abs(static_cast<int64_t>(node_coords[ni].x) - static_cast<int64_t>(node_coords[root_node].x))) +
+           static_cast<double>(std::abs(static_cast<int64_t>(node_coords[ni].y) - static_cast<int64_t>(node_coords[root_node].y)))) /
           dbu_per_m;
       out.segments.push_back(
           {root_node, ni, dist_m * fallback_rc.res_ohm_per_m, dist_m * fallback_rc.cap_f_per_m});

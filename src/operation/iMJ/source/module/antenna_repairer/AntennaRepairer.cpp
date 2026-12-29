@@ -320,6 +320,18 @@ ARSummary AntennaRepairer::repair(std::map<std::string, std::any> config_map)
 
   RowSiteGrid row_grid;
   row_grid.init(design);
+  if (!row_grid.hasAnyFreeSiteForDiodes(diodes)) {
+    MJLOG.warn(Loc::current(), "No unoccupied core site available for antenna diode insertion.");
+    std::set<std::string> uniq_nets;
+    for (const ACViolation& v : violations) {
+      uniq_nets.insert(v.net_name);
+    }
+    summary.iterations = 1;
+    summary.nets_unrepaired = static_cast<int>(uniq_nets.size());
+    summary.ok = writeRepairOutputs(summary, cfg.report_path, cfg.step_json_path);
+    MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+    return summary;
+  }
   const PGSpecialNets pg_nets = findDefaultPGSpecialNets(design);
 
   LocalStubRouter router;

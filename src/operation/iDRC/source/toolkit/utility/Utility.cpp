@@ -45,20 +45,24 @@ void Utility::destroyInst()
 
 int32_t Utility::getManhattanDistance(PlanarCoord start_coord, PlanarCoord end_coord)
 {
-  return std::abs(start_coord.get_x() - end_coord.get_x()) + std::abs(start_coord.get_y() - end_coord.get_y());
+  const int64_t dist = std::abs(static_cast<int64_t>(start_coord.get_x()) - static_cast<int64_t>(end_coord.get_x()))
+                       + std::abs(static_cast<int64_t>(start_coord.get_y()) - static_cast<int64_t>(end_coord.get_y()));
+  return static_cast<int32_t>(std::min<int64_t>(dist, INT32_MAX));
 }
 
 double Utility::getEuclideanDistance(const PlanarRect& a, const PlanarRect& b)
 {
-  int32_t x_spacing = std::max(b.get_ll_x() - a.get_ur_x(), a.get_ll_x() - b.get_ur_x());
-  int32_t y_spacing = std::max(b.get_ll_y() - a.get_ur_y(), a.get_ll_y() - b.get_ur_y());
+  const int64_t x_spacing = std::max(static_cast<int64_t>(b.get_ll_x()) - static_cast<int64_t>(a.get_ur_x()),
+                                     static_cast<int64_t>(a.get_ll_x()) - static_cast<int64_t>(b.get_ur_x()));
+  const int64_t y_spacing = std::max(static_cast<int64_t>(b.get_ll_y()) - static_cast<int64_t>(a.get_ur_y()),
+                                     static_cast<int64_t>(a.get_ll_y()) - static_cast<int64_t>(b.get_ur_y()));
 
   if (x_spacing > 0 && y_spacing > 0) {
-    double x = x_spacing;
-    double y = y_spacing;
+    const double x = static_cast<double>(x_spacing);
+    const double y = static_cast<double>(y_spacing);
     return std::sqrt(x * x + y * y);
   } else {
-    return std::max(std::max(x_spacing, y_spacing), 0);
+    return static_cast<double>(std::max<int64_t>(std::max(x_spacing, y_spacing), 0));
   }
 }
 
@@ -762,8 +766,8 @@ int32_t Utility::getWidth(BGRectInt& a)
 
 PlanarCoord Utility::getCenter(BGRectInt& a)
 {
-  int32_t center_x = std::abs(a.max_corner().x() + a.min_corner().x()) / 2;
-  int32_t center_y = std::abs(a.max_corner().y() + a.min_corner().y()) / 2;
+  int32_t center_x = static_cast<int32_t>((static_cast<int64_t>(a.max_corner().x()) + static_cast<int64_t>(a.min_corner().x())) / 2);
+  int32_t center_y = static_cast<int32_t>((static_cast<int64_t>(a.max_corner().y()) + static_cast<int64_t>(a.min_corner().y())) / 2);
   return PlanarCoord(center_x, center_y);
 }
 
@@ -846,15 +850,15 @@ int32_t Utility::getEuclideanDistance(BGRectInt& a, BGRectInt& b)
   int32_t b_ll_x = b.min_corner().x(), b_ll_y = b.min_corner().y();
   int32_t b_ur_x = b.max_corner().x(), b_ur_y = b.max_corner().y();
 
-  int32_t x_spacing = std::max(b_ll_x - a_ur_x, a_ll_x - b_ur_x);
-  int32_t y_spacing = std::max(b_ll_y - a_ur_y, a_ll_y - b_ur_y);
+  const int64_t x_spacing = std::max(static_cast<int64_t>(b_ll_x) - a_ur_x, static_cast<int64_t>(a_ll_x) - b_ur_x);
+  const int64_t y_spacing = std::max(static_cast<int64_t>(b_ll_y) - a_ur_y, static_cast<int64_t>(a_ll_y) - b_ur_y);
 
   if (x_spacing > 0 && y_spacing > 0) {
-    double x = x_spacing;
-    double y = y_spacing;
-    return static_cast<int32_t>(std::sqrt(x * x + y * y));
+    const double x = static_cast<double>(x_spacing);
+    const double y = static_cast<double>(y_spacing);
+    return static_cast<int32_t>(std::min<double>(std::sqrt(x * x + y * y), static_cast<double>(INT32_MAX)));
   } else {
-    return std::max(std::max(x_spacing, y_spacing), 0);
+    return static_cast<int32_t>(std::clamp<int64_t>(std::max<int64_t>({x_spacing, y_spacing, 0}), 0, INT32_MAX));
   }
 }
 

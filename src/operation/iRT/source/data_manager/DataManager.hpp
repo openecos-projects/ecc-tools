@@ -90,6 +90,22 @@ class DataManager
   std::vector<Violation> getViolationList(EXTPlanarRect& region);
   std::vector<Violation> getViolationList(EXTLayerRect& region);
   std::vector<MacroObsLayer*> getMacroObsLayerList(EXTPlanarRect& region);
+  const Obstacle* findObstacle(const EXTLayerRect* rect, bool is_routing) const
+  {
+    if (rect == nullptr) {
+      return nullptr;
+    }
+    const auto& list = is_routing ? _database.get_routing_obstacle_list() : _database.get_cut_obstacle_list();
+    if (list.empty()) {
+      return nullptr;
+    }
+    const EXTLayerRect* begin = list.data();
+    const EXTLayerRect* end = list.data() + list.size();
+    if (std::less_equal<const EXTLayerRect*>{}(begin, rect) && std::less<const EXTLayerRect*>{}(rect, end)) {
+      return static_cast<const Obstacle*>(rect);
+    }
+    return nullptr;
+  }
 #endif
 
 #if 1  // 获得NetShapeList

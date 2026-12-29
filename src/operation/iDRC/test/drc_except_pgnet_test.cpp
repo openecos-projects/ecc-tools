@@ -57,7 +57,10 @@ LAYER M5
   PITCH 0.4 ;
   WIDTH 0.2 ;
   MINWIDTH 0.2 ;
-  SPACING 0.2 ;
+  SPACINGTABLE
+    PARALLELRUNLENGTH 0.0
+      WIDTH 0.0 0.2
+      WIDTH 1.0 0.5 ;
 END M5
 
 VIA VIA4_200 DEFAULT
@@ -73,6 +76,29 @@ SITE CORE
   CLASS CORE ;
   SIZE 0.4 BY 2.0 ;
 END CORE
+
+MACRO MACRO_TOP_PIN
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 12.0 BY 8.0 ;
+  SYMMETRY X Y R90 ;
+  PIN DOUT
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M5 ;
+        RECT 2.0 0.0 2.6 0.6 ;
+    END
+  END DOUT
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M5 ;
+        RECT 8.0 0.0 9.0 8.0 ;
+    END
+  END VDD
+END MACRO_TOP_PIN
 
 END LIBRARY
 )";
@@ -241,8 +267,123 @@ END DESIGN
             "Expected 1 M5 metal_short for PG stripe crossing non-EXCEPTPGNET blockage, got " + drc.dump());
   }
 
+  // Case 5: + DESIGNRULEWIDTH vs default 0-spacing floorplan blockage, plus incremental DRCI.getViolationList parity (DRC-03).
+  const std::string def_drw_vs_zero = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN drw_vs_zero ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 40000 ) ;
+TRACKS X 200 DO 100 STEP 400 LAYER M4 ;
+TRACKS Y 200 DO 100 STEP 400 LAYER M4 ;
+TRACKS X 200 DO 100 STEP 400 LAYER M5 ;
+TRACKS Y 200 DO 100 STEP 400 LAYER M5 ;
+BLOCKAGES 2 ;
+    - LAYER M5 RECT ( 4000 4000 ) ( 16000 10000 ) ;
+    - LAYER M5 + EXCEPTPGNET + DESIGNRULEWIDTH 1200 RECT ( 4000 20000 ) ( 16000 26000 ) ;
+END BLOCKAGES
+SPECIALNETS 1 ;
+    - VDD
+      + ROUTED M5 1000 + SHAPE STRIPE ( 4000 26300 ) ( 8000 * )
+      + USE POWER ;
+END SPECIALNETS
+NETS 3 ;
+    - sig_near_zero_blk
+      + ROUTED M5 ( 4000 10200 ) ( 16000 * )
+      + USE SIGNAL ;
+    - sig_viol_drw
+      + ROUTED M5 ( 10000 26400 ) ( 16000 * )
+      + USE SIGNAL ;
+    - sig_clean_drw
+      + ROUTED M5 ( 4000 19400 ) ( 16000 * )
+      + USE SIGNAL ;
+END NETS
+END DESIGN
+)";
+  {
+    // Note: M5 wire width = 200 (half = 100):
+    // - sig_near_zero_blk center y=10200 -> rect [10100..10300], gap=100 from 0-spacing blockage [4000..10000] -> MUST be 0 violations!
+    // - VDD PG stripe center y=26300 -> rect [25800..26800], overlaps EXCEPTPGNET+DRW blockage -> PG MUST be exempt!
+    // - sig_viol_drw center y=26400 -> rect [26300..26500], gap=300 < 500 (DRW=1200 >= 1000 -> PRL spacing 500) -> MUST report 1 PRL violation!
+    // - sig_clean_drw center y=19400 -> rect [19300..19500], gap=500 >= 500 -> MUST be clean!
+    const auto drc = runCase(root, "drw_vs_zero", lef_path, def_drw_vs_zero);
+    require(drc.at("number") == 1 && drc.at("distribution").contains("parallel_run_length_spacing")
+                && drc.at("distribution").at("parallel_run_length_spacing").at("layers").at("M5").at("number") == 1,
+            "Expected exactly 1 M5 PRL violation from + DESIGNRULEWIDTH (0 from 0-spacing blockage & PG), got " + drc.dump());
+
+    // Verify incremental DRCI.getViolationList (used by iRT) produces exact parity on the same loaded design!
+    const auto inc_dir = root / "drw_vs_zero_inc";
+    std::filesystem::create_directories(inc_dir);
+    std::map<std::string, std::any> config_map;
+    config_map["-temp_directory_path"] = (inc_dir.string() + "/");
+    config_map["-thread_number"] = 1;
+    DRCI.initDRC(config_map, true);
+
+    const auto make_m5_wire = [](int32_t net_idx, int32_t lx, int32_t ly, int32_t ux, int32_t uy) {
+      ids::Shape s;
+      s.net_idx = net_idx;
+      s.ll_x = lx;
+      s.ll_y = ly;
+      s.ur_x = ux;
+      s.ur_y = uy;
+      s.layer_idx = 1;  // M4=0, M5=1
+      s.is_routing = true;
+      return s;
+    };
+    // Also pass a sentinel layer_idx = -1 keepout shape in env to confirm iDRC safely ignores it.
+    ids::Shape sentinel = make_m5_wire(-1, 4000, 4000, 16000, 10000);
+    sentinel.layer_idx = -1;
+
+    const std::vector<ids::Shape> inc_results = {
+        make_m5_wire(0, 4000, 10100, 16000, 10300),   // sig_near_zero_blk: gap 100 to 0-spacing blk -> clean
+        make_m5_wire(1, 10000, 26300, 16000, 26500),  // sig_viol_drw: gap 300 < 500 to DRW=1200 blk -> 1 PRL violation
+        make_m5_wire(2, 4000, 19300, 16000, 19500),   // sig_clean_drw: gap 500 >= 500 -> clean
+        make_m5_wire(3, 4000, 25800, 8000, 26800),    // special net VDD (net_idx = 3 >= regular_net_num=3) -> PG exempt
+    };
+    const auto inc_viols = DRCI.getViolationList({sentinel}, inc_results, {}, {});
+    DRCI.destroyDRC();
+    require(inc_viols.size() == 1 && inc_viols.front().violation_type == "parallel_run_length_spacing"
+                && inc_viols.front().required_size == 500 && inc_viols.front().violation_net_set.contains(1),
+            "Incremental DRCI.getViolationList mismatch on DRC-03 blockage semantics, count=" + std::to_string(inc_viols.size()));
+  }
+
+  // Case 6: Macro signal pin under componentless floorplan BLOCKAGES - LAYER M5 + EXCEPTPGNET (IRT-P0-03 / DRC-03).
+  const std::string def_macro_pin_under_blk = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN macro_pin_under_blk ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 40000 ) ;
+TRACKS X 200 DO 100 STEP 400 LAYER M4 ;
+TRACKS Y 200 DO 100 STEP 400 LAYER M4 ;
+TRACKS X 200 DO 100 STEP 400 LAYER M5 ;
+TRACKS Y 200 DO 100 STEP 400 LAYER M5 ;
+COMPONENTS 2 ;
+    - u_m0 MACRO_TOP_PIN + FIXED ( 10000 10000 ) N ;
+    - u_m1 MACRO_TOP_PIN + FIXED ( 10000 24000 ) FS ;
+END COMPONENTS
+BLOCKAGES 2 ;
+    - LAYER M5 + EXCEPTPGNET RECT ( 10000 10000 ) ( 22000 18000 ) ;
+    - LAYER M5 + EXCEPTPGNET RECT ( 10000 24000 ) ( 22000 32000 ) ;
+END BLOCKAGES
+NETS 1 ;
+    - sig_macro
+      ( u_m0 DOUT ) ( u_m1 DOUT )
+      + ROUTED M5 ( 12300 10300 ) ( * 8000 ) VIA4_200
+      NEW M4 ( 12300 8000 ) ( * 34000 )
+      NEW M5 ( 12300 31700 ) ( * 34000 ) VIA4_200
+      + USE SIGNAL ;
+END NETS
+END DESIGN
+)";
+  {
+    const auto drc = runCase(root, "macro_pin_under_blk", lef_path, def_macro_pin_under_blk);
+    require(drc.at("number") == 0,
+            "Expected 0 DRC for signal wire landing on macro pin inside componentless M5 + EXCEPTPGNET blockage, got " + drc.dump());
+  }
+
   dmInst->reset();
   std::filesystem::remove_all(root);
-  std::cout << "PASS: idrc_except_pgnet_test (all 4 E2E DEF/LEF cases passed)\n";
+  std::cout << "PASS: idrc_except_pgnet_test (all 6 E2E DEF/LEF + incremental DRC-03 cases passed)\n";
   return 0;
 }

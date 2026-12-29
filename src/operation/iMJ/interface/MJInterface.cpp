@@ -210,6 +210,43 @@ void MJInterface::wrapDriverDesign(DAModel& da_model)
 std::set<std::string> MJInterface::getDriverPGNetNameSet(idb::IdbDesign* design)
 {
   std::set<std::string> pg_net_name_set;
+  const auto isPgTerm = [](idb::IdbTerm* term) {
+    return term != nullptr && (term->get_type() == idb::IdbConnectType::kPower || term->get_type() == idb::IdbConnectType::kGround);
+  };
+  const auto hasPgPinInList = [&](const std::vector<idb::IdbPin*>& pins) {
+    for (idb::IdbPin* pin : pins) {
+      if (pin != nullptr && isPgTerm(pin->get_term())) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Pre-collect which terminal names exist as power/ground vs non-PG across present cell masters
+  // so wildcard SPECIALNETS (e.g. "* VDD") never scan 1M post-filler instances merely to classify PG nets.
+  std::unordered_map<std::string, bool> present_term_has_pg;
+  if (design->get_instance_list() != nullptr) {
+    std::unordered_set<idb::IdbCellMaster*> seen_masters;
+    for (idb::IdbInstance* instance : design->get_instance_list()->get_instance_list()) {
+      if (instance == nullptr || instance->get_cell_master() == nullptr) {
+        continue;
+      }
+      idb::IdbCellMaster* master = instance->get_cell_master();
+      if (!seen_masters.insert(master).second) {
+        continue;
+      }
+      for (idb::IdbTerm* term : master->get_term_list()) {
+        if (term == nullptr) {
+          continue;
+        }
+        auto [it, inserted] = present_term_has_pg.try_emplace(term->get_name(), isPgTerm(term));
+        if (!inserted && isPgTerm(term)) {
+          it->second = true;
+        }
+      }
+    }
+  }
+
   // Classify the whole logical net before wrapping either its NETS or SPECIALNETS record.
   for (int32_t special = 0; special < 2; special++) {
     int32_t count = special ? design->get_special_net_list()->get_num() : design->get_net_list()->get_num();
@@ -218,15 +255,20 @@ std::set<std::string> MJInterface::getDriverPGNetNameSet(idb::IdbDesign* design)
       idb::IdbSpecialNet* special_net = special ? design->get_special_net_list()->get_net_list()[idx] : nullptr;
       idb::IdbConnectType type = special ? special_net->get_connect_type() : net->get_connect_type();
       bool is_pg = type == idb::IdbConnectType::kPower || type == idb::IdbConnectType::kGround;
-      for (int32_t io = 0; io < 2 && !is_pg; io++) {
-        std::vector<idb::IdbPin*> pin_list
-            = special ? getSpecialNetPinList(design, special_net, io != 0) : (io ? net->get_io_pins() : net->get_instance_pin_list())->get_pin_list();
-        for (idb::IdbPin* pin : pin_list) {
-          if (pin->get_term() != nullptr
-              && (pin->get_term()->get_type() == idb::IdbConnectType::kPower || pin->get_term()->get_type() == idb::IdbConnectType::kGround)) {
-            is_pg = true;
-            break;
+      if (!is_pg) {
+        if (special) {
+          is_pg = hasPgPinInList(special_net->get_instance_pin_list()->get_pin_list()) || hasPgPinInList(special_net->get_io_pins()->get_pin_list());
+          if (!is_pg) {
+            for (const std::string& term_name : special_net->get_pin_string_list()) {
+              auto it = present_term_has_pg.find(term_name);
+              if (it != present_term_has_pg.end() && it->second) {
+                is_pg = true;
+                break;
+              }
+            }
           }
+        } else {
+          is_pg = hasPgPinInList(net->get_instance_pin_list()->get_pin_list()) || hasPgPinInList(net->get_io_pins()->get_pin_list());
         }
       }
       if (is_pg) {
@@ -240,13 +282,54 @@ std::set<std::string> MJInterface::getDriverPGNetNameSet(idb::IdbDesign* design)
 std::vector<idb::IdbPin*> MJInterface::getSpecialNetPinList(idb::IdbDesign* design, idb::IdbSpecialNet* net, bool is_io)
 {
   std::vector<idb::IdbPin*> pin_list = (is_io ? net->get_io_pins() : net->get_instance_pin_list())->get_pin_list();
-  if (!is_io && !net->get_pin_string_list().empty()) {
-    std::set<idb::IdbPin*> pin_set(pin_list.begin(), pin_list.end());
-    for (idb::IdbInstance* instance : design->get_instance_list()->get_instance_list()) {
-      for (const std::string& term_name : net->get_pin_string_list()) {
-        idb::IdbPin* pin = instance->get_pin_by_term(term_name);
-        if (pin != nullptr && pin_set.insert(pin).second) {
-          pin_list.push_back(pin);
+  if (!is_io && !net->get_pin_string_list().empty() && design->get_instance_list() != nullptr) {
+    const auto& instances = design->get_instance_list()->get_instance_list();
+    std::vector<std::string> unique_terms;
+    unique_terms.reserve(net->get_pin_string_list().size());
+    for (const std::string& term_name : net->get_pin_string_list()) {
+      if (std::find(unique_terms.begin(), unique_terms.end(), term_name) == unique_terms.end()) {
+        unique_terms.push_back(term_name);
+      }
+    }
+
+    // Cache matching terminal names per cell master so masters lacking wildcard PG pins are skipped in O(1).
+    std::unordered_map<idb::IdbCellMaster*, std::vector<const std::string*>> master_matching_terms;
+    std::unordered_set<idb::IdbPin*> pin_set;
+    pin_set.reserve(pin_list.size() + instances.size() * unique_terms.size());
+    for (idb::IdbPin* existing : pin_list) {
+      pin_set.insert(existing);
+    }
+    pin_list.reserve(pin_list.size() + instances.size());
+
+    for (idb::IdbInstance* instance : instances) {
+      if (instance == nullptr) {
+        continue;
+      }
+      idb::IdbCellMaster* master = instance->get_cell_master();
+      if (master != nullptr) {
+        auto [it, inserted] = master_matching_terms.try_emplace(master);
+        if (inserted) {
+          for (const std::string& term_name : unique_terms) {
+            for (idb::IdbTerm* term : master->get_term_list()) {
+              if (term != nullptr && term->get_name() == term_name) {
+                it->second.push_back(&term_name);
+                break;
+              }
+            }
+          }
+        }
+        for (const std::string* term_ptr : it->second) {
+          idb::IdbPin* pin = instance->get_pin_by_term(*term_ptr);
+          if (pin != nullptr && pin_set.insert(pin).second) {
+            pin_list.push_back(pin);
+          }
+        }
+      } else {
+        for (const std::string& term_name : unique_terms) {
+          idb::IdbPin* pin = instance->get_pin_by_term(term_name);
+          if (pin != nullptr && pin_set.insert(pin).second) {
+            pin_list.push_back(pin);
+          }
         }
       }
     }

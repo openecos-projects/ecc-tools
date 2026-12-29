@@ -20,6 +20,11 @@
 #include "MIRect.hpp"
 #include "MetalInserter.hpp"
 
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <vector>
+
 int main()
 {
   imj::MIRect rect(0, 0, 10, 4);
@@ -69,6 +74,39 @@ int main()
   if (mi_instance != &MJMI) {
     return 1;
   }
+
+  // Exact union area on overlapping & nested rectangles (IMJ-03).
+  {
+    const std::vector<imj::MIRect> rects = {
+        imj::MIRect(0, 0, 10, 10),   // 100
+        imj::MIRect(5, 5, 15, 15),   // +100 - 25 = 175
+        imj::MIRect(2, 2, 8, 8),     // nested -> +0 = 175
+        imj::MIRect(15, 0, 20, 10),  // abutting -> +50 = 225
+    };
+    const double area = MJMI.getUnionArea(rects);
+    if (std::abs(area - 225.0) > 1e-6) {
+      return 1;
+    }
+  }
+
+  // O(K log K) sweep-line performance check on 20,000 overlapping rectangles.
+  {
+    std::vector<imj::MIRect> large_rects;
+    large_rects.reserve(20000);
+    for (int32_t i = 0; i < 20000; ++i) {
+      const int32_t x0 = (i * 37) % 5000;
+      const int32_t y0 = (i * 53) % 5000;
+      large_rects.emplace_back(x0, y0, x0 + 100, y0 + 80);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const double area = MJMI.getUnionArea(large_rects);
+    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!(area > 0.0 && area <= 5100.0 * 5080.0) || elapsed_s > 2.0) {
+      return 1;
+    }
+    std::cout << "PASS: MetalInserter::getUnionArea 20k rects area=" << area << " in " << elapsed_s << "s\n";
+  }
+
   imj::MetalInserter::destroyInst();
   return 0;
 }

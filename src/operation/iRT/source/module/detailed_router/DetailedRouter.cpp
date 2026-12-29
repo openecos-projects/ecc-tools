@@ -180,7 +180,8 @@ void DRModel::unlockViolationPins()
       if (net < 0 || size_t(net) >= get_dr_net_list().size())
         continue;
       for (const auto& pin : get_dr_net_list()[net].get_dr_pin_list()) {
-        if (!pin.get_is_core() || pin.get_conflict_candidate_access_point_list().empty() || isConflictPinUnlocked(net, pin.get_pin_idx()))
+        if ((!pin.get_is_core() && !pin.get_is_macro()) || pin.get_conflict_candidate_access_point_list().empty()
+            || isConflictPinUnlocked(net, pin.get_pin_idx()))
           continue;
         std::vector<AccessPoint> storage;
         for (const auto& ap : getResultPinCandidates(*this, get_curr_result(), net, pin, storage)) {
@@ -2404,12 +2405,14 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
   std::vector<DRNet>& dr_net_list = dr_model.get_dr_net_list();
   DRBoxGraph& graph = dr_box.get_box_graph();
   auto& routing_fixed_rect_rtree_map = RTDM.getDatabase().get_type_layer_fixed_rect_rtree_map()[true];
-  const auto overlapsFixedMetal = [&](const AccessPoint& ap, int32_t below) {
+  const auto overlapsFixedMetal = [&](const DRPin& pin, const AccessPoint& ap, int32_t below) {
     const auto& layers = RTDM.getDatabase().get_layer_via_master_list();
     if (below < 0 || size_t(below) >= layers.size() || layers[below].empty())
       return true;
     const auto& candidates = ap.get_candidate_via_list();
     const auto match = std::ranges::find(candidates, below, &ViaMasterIdx::get_below_layer_idx);
+    if (!pin.get_is_core() && match == candidates.end())
+      return true;
     const int32_t idx = match == candidates.end() ? 0 : match->get_via_idx();
     if (idx < 0 || size_t(idx) >= layers[below].size())
       return true;
@@ -2422,10 +2425,32 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
       if (found == routing_fixed_rect_rtree_map.end())
         continue;
       const auto metal = RTUTIL.getOffsetRect(*enclosure, ap.get_real_coord());
+      const bool covered_by_pin = !pin.get_is_core()
+                                  && std::ranges::any_of(pin.get_routing_shape_list(), [&](const EXTLayerRect& pin_shape) {
+                                       return pin_shape.get_layer_idx() == layer && RTUTIL.isInside(pin_shape.get_real_rect(), metal);
+                                     });
+      const int32_t check_margin = (!pin.get_is_core() && !covered_by_pin) ? routing_layer_list[layer].getPRLSpacing(metal) : 0;
+      const auto query_box = RTUTIL.convertToBGRectInt(check_margin > 0 ? RTUTIL.getEnlargedRect(metal, check_margin) : metal);
       const auto& tree = found->second;
-      for (auto hit = tree.qbegin(bgi::intersects(RTUTIL.convertToBGRectInt(metal))); hit != tree.qend(); ++hit) {
-        if (hit->second.first == -1 && RTUTIL.isOpenOverlap(metal, hit->second.second->get_real_rect()))
+      for (auto hit = tree.qbegin(bgi::intersects(query_box)); hit != tree.qend(); ++hit) {
+        if (hit->second.first != -1) {
+          continue;
+        }
+        const PlanarRect& obs_rect = hit->second.second->get_real_rect();
+        if (RTUTIL.isOpenOverlap(metal, obs_rect)) {
           return true;
+        }
+        if (check_margin > 0) {
+          int32_t req = check_margin;
+          if (const Obstacle* obs_meta = RTDM.findObstacle(hit->second.second, true); obs_meta != nullptr && obs_meta->is_keepout_blockage()) {
+            req = obs_meta->get_min_spacing() > 0
+                      ? obs_meta->get_min_spacing()
+                      : (obs_meta->get_effective_width() > 0 ? routing_layer_list[layer].getPRLSpacing(obs_meta->get_effective_width()) : 0);
+          }
+          if (req > 0 && RTUTIL.getEuclideanDistance(metal, obs_rect) < req) {
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -2435,7 +2460,7 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
   constexpr auto above = DRBoxGraph::orientationIndex(Orientation::kAbove);
   std::vector<uint32_t> exempt_edges;
   std::unordered_set<uint32_t> protected_edges;
-  const auto exemptCoreAP = [&](int32_t net_idx, const AccessPoint& access_point, bool is_primary) {
+  const auto exemptCoreAP = [&](int32_t net_idx, const DRPin& pin, const AccessPoint& access_point, bool is_primary) {
     const auto& coord = access_point.get_real_coord();
     const uint32_t id = graph.findNodeId(access_point.get_layer_idx(), coord.get_x(), coord.get_y());
     if (id == kInvalidDRNodeId)
@@ -2443,14 +2468,16 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
     for (Orientation orient : {Orientation::kAbove, Orientation::kBelow}) {
       const uint8_t o = DRBoxGraph::orientationIndex(orient);
       const int32_t fixed = graph.edges()[id].fixed_net[o];
-      if (fixed != -1 && fixed != kDRManyNetIdx)
+      const bool hard_obs = graph.hasHardObs(id, o);
+      if (fixed != -1 && fixed != kDRManyNetIdx && !hard_obs)
         continue;
       const uint32_t neighbor = graph.neighborId(id, o);
       if (neighbor == kInvalidDRNodeId)
         continue;
       const uint32_t lower = o == above ? id : neighbor;
       const int32_t below_layer = orient == Orientation::kAbove ? access_point.get_layer_idx() : access_point.get_layer_idx() - 1;
-      if ((!is_primary && RTDM.hasFixedCutObstacleConflict(net_idx, access_point, below_layer)) || overlapsFixedMetal(access_point, below_layer))
+      if (((!is_primary || !pin.get_is_core()) && RTDM.hasFixedCutObstacleConflict(net_idx, access_point, below_layer))
+          || overlapsFixedMetal(pin, access_point, below_layer))
         protected_edges.insert(lower);
       else
         exempt_edges.push_back(lower);
@@ -2461,62 +2488,101 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
     std::vector<DRPin>& dr_pin_list = dr_net_list[dr_net_idx].get_dr_pin_list();
     for (AccessPoint* access_point : access_point_set) {
       DRPin& dr_pin = dr_pin_list[access_point->get_pin_idx()];
+      std::vector<AccessPoint> storage;
+      const auto active_candidates = getResultPinCandidates(dr_model, dr_model.get_curr_result(), dr_net_idx, dr_pin, storage);
       if (dr_pin.get_is_core()) {
-        std::vector<AccessPoint> storage;
-        const auto active_candidates = getResultPinCandidates(dr_model, dr_model.get_curr_result(), dr_net_idx, dr_pin, storage);
         if (!active_candidates.empty()) {
           for (size_t i = 0; i < active_candidates.size(); ++i) {
-            exemptCoreAP(dr_net_idx, active_candidates[i], i == 0);
+            exemptCoreAP(dr_net_idx, dr_pin, active_candidates[i], i == 0);
           }
         } else {
-          exemptCoreAP(dr_net_idx, *access_point, true);
+          exemptCoreAP(dr_net_idx, dr_pin, *access_point, true);
         }
       } else {
-        const auto& layer = routing_layer_list[access_point->get_layer_idx()];
-        const auto exempt_orientation_list = getExemptOrientationList(dr_pin, layer.isPreferH());
-        auto rtree_iter = routing_fixed_rect_rtree_map.find(access_point->get_layer_idx());
-        const auto real_rect = getPinExemptionRect(dr_pin, *access_point, layer.get_min_width(), detection_distance);
-        const auto& grid = graph.layer(access_point->get_layer_idx());
-        const auto grid_rect = Utility::getTrackGrid(real_rect, grid.x_coords, grid.y_coords);
-        if (grid_rect.get_ll_x() < 0)
-          continue;
-        for (int32_t x = grid_rect.get_ll_x(); x <= grid_rect.get_ur_x(); x++) {
-          for (int32_t y = grid_rect.get_ll_y(); y <= grid_rect.get_ur_y(); y++) {
-            const uint32_t id = graph.nodeId(access_point->get_layer_idx(), x, y);
-
-            bool within_shape = false;
-            if (rtree_iter != routing_fixed_rect_rtree_map.end()) {
+        const auto exemptNonCoreAP = [&](const AccessPoint& ap, bool is_primary) {
+          if (!ap.get_candidate_via_list().empty()) {
+            exemptCoreAP(dr_net_idx, dr_pin, ap, is_primary);
+          }
+          const int32_t layer_idx = ap.get_layer_idx();
+          if (layer_idx < 0 || layer_idx >= graph.nz()) {
+            return;
+          }
+          const auto& layer = routing_layer_list[layer_idx];
+          const int32_t half_min_width = layer.get_min_width() / 2;
+          const auto exempt_orientation_list = getExemptOrientationList(dr_pin, layer.isPreferH());
+          auto rtree_iter = routing_fixed_rect_rtree_map.find(layer_idx);
+          const auto real_rect = getPinExemptionRect(dr_pin, ap, layer.get_min_width(), detection_distance);
+          const auto& grid = graph.layer(layer_idx);
+          const auto grid_rect = Utility::getTrackGrid(real_rect, grid.x_coords, grid.y_coords);
+          if (grid_rect.get_ll_x() < 0)
+            return;
+          for (int32_t x = grid_rect.get_ll_x(); x <= grid_rect.get_ur_x(); x++) {
+            for (int32_t y = grid_rect.get_ll_y(); y <= grid_rect.get_ur_y(); y++) {
+              const uint32_t id = graph.nodeId(layer_idx, x, y);
               const PlanarCoord coord = graph.getPlanarCoord(id);
-              PlanarRect query_rect(coord, coord);
-              for (auto query_iter = rtree_iter->second.qbegin(bgi::intersects(RTUTIL.convertToBGRectInt(query_rect))); query_iter != rtree_iter->second.qend();
-                   query_iter++) {
-                if (query_iter->second.first == dr_net_idx) {
+              bool within_other_pin = false;
+              if (rtree_iter != routing_fixed_rect_rtree_map.end()) {
+                PlanarRect query_rect(coord, coord);
+                for (auto query_iter = rtree_iter->second.qbegin(bgi::intersects(RTUTIL.convertToBGRectInt(query_rect)));
+                     query_iter != rtree_iter->second.qend(); query_iter++) {
+                  if (query_iter->second.first == dr_net_idx) {
+                    continue;
+                  }
+                  within_other_pin = true;
+                  break;
+                }
+              }
+              if (within_other_pin) {
+                continue;
+              }
+              for (Orientation orientation : exempt_orientation_list) {
+                const uint8_t o = DRBoxGraph::orientationIndex(orientation);
+                const uint32_t neighbor_id = graph.neighborId(id, o);
+                if (neighbor_id == kInvalidDRNodeId) {
                   continue;
                 }
-                within_shape = true;
-                break;
-              }
-            }
-            if (within_shape) {
-              continue;
-            }
-            for (Orientation orientation : exempt_orientation_list) {
-              const uint8_t o = DRBoxGraph::orientationIndex(orientation);
-              graph.delFixedRectNet(id, o, -1);
-              const uint32_t neighbor_id = graph.neighborId(id, o);
-              if (neighbor_id != kInvalidDRNodeId) {
+                bool wire_overlaps_obs = false;
+                if (rtree_iter != routing_fixed_rect_rtree_map.end()) {
+                  const PlanarCoord neighbor_coord = graph.getPlanarCoord(neighbor_id);
+                  const PlanarRect wire_rect = RTUTIL.getEnlargedRect(RTUTIL.getRect(coord, neighbor_coord), half_min_width);
+                  for (auto hit = rtree_iter->second.qbegin(bgi::intersects(RTUTIL.convertToBGRectInt(wire_rect))); hit != rtree_iter->second.qend(); ++hit) {
+                    if (hit->second.first == dr_net_idx) {
+                      continue;
+                    }
+                    if (RTUTIL.isOpenOverlap(wire_rect, hit->second.second->get_real_rect())) {
+                      wire_overlaps_obs = true;
+                      break;
+                    }
+                  }
+                }
+                if (wire_overlaps_obs) {
+                  continue;
+                }
+                graph.delFixedRectNet(id, o, -1);
                 graph.delFixedRectNet(neighbor_id, o ^ 1U, -1);
+                graph.delHardObsEdge(id, o);
+                graph.delHardObsEdge(neighbor_id, o ^ 1U);
               }
             }
           }
+        };
+        if (!active_candidates.empty()) {
+          for (size_t i = 0; i < active_candidates.size(); ++i) {
+            exemptNonCoreAP(active_candidates[i], i == 0);
+          }
+        } else {
+          exemptNonCoreAP(*access_point, true);
         }
       }
     }
   }
   for (uint32_t lower : exempt_edges) {
     if (!protected_edges.contains(lower)) {
+      const uint32_t upper = graph.neighborId(lower, above);
       graph.delFixedRectNet(lower, above, -1);
-      graph.delFixedRectNet(graph.neighborId(lower, above), above ^ 1U, -1);
+      graph.delFixedRectNet(upper, above ^ 1U, -1);
+      graph.delHardObsEdge(lower, above);
+      graph.delHardObsEdge(upper, above ^ 1U);
     }
   }
 }
@@ -2710,8 +2776,10 @@ void DetailedRouter::routeDRTask(DRBox& dr_box, DRTask* dr_task)
   initSingleRouteTask(dr_box, dr_task);
   while (!isConnectedAllEnd(dr_box)) {
     if (!routeSinglePath(dr_box)) {
-      if (dr_box.get_repair_strict_obstacles())
+      if (dr_box.get_repair_strict_obstacles()) {
+        dr_box.get_route_state().resetFailedTask(dr_box.get_box_graph());
         throw DRRepairNoPath(dr_task->get_net_idx());
+      }
       RTLOG.error(Loc::current(), "No DR path in box (", dr_box.get_dr_box_id().get_x(), ",", dr_box.get_dr_box_id().get_y(), "), net ", dr_task->get_net_idx(),
                   ", component ", dr_task->get_component_idx(), ", task ", dr_task->get_task_idx(), "!");
     }
@@ -4602,7 +4670,7 @@ void ensureFixedEnvironment(DRBox& box)
   const auto append = [&](size_t i) {
     const auto& shape = fixed[i];
     cache.fixed_to_env_slot[i] = cache.env_ids_shapes.size();
-    cache.env_ids_shapes.push_back(RTI.getIDSShape(shape.net_idx, shape.rect->getRealLayerRect(), shape.is_routing));
+    cache.env_ids_shapes.push_back(RTI.getIDSShape(shape.net_idx, shape.rect, shape.is_routing));
   };
   std::map<int32_t, std::vector<size_t>> pins;
   for (size_t i = 0; i < fixed.size(); ++i) {
@@ -5501,7 +5569,7 @@ std::vector<Violation> DetailedRouter::getFullRouteViolationList(DRModel& dr_mod
         for (const auto& [rect, net_fixed_rect] : fixed_rect_rtree) {
           const auto [net_idx, fixed_rect] = net_fixed_rect;
           auto& shapes = net_idx == -1 ? env_shapes : pin_shapes[net_idx];
-          shapes.push_back(RTI.getIDSShape(net_idx, fixed_rect->getRealLayerRect(), is_routing));
+          shapes.push_back(RTI.getIDSShape(net_idx, fixed_rect, is_routing));
         }
       }
     }
@@ -6683,6 +6751,22 @@ void DetailedRouter::uploadDRModel(DRModel& dr_model)
 void DetailedRouter::updateFixedRectToGraph(DRBox& dr_box, ChangeType change_type, int32_t net_idx, EXTLayerRect* fixed_rect, bool is_routing)
 {
   NetShape net_shape(net_idx, fixed_rect->getRealLayerRect(), is_routing);
+  if (is_routing && net_idx == -1) {
+    if (const Obstacle* obs = RTDM.findObstacle(fixed_rect, true); obs != nullptr && obs->is_keepout_blockage()) {
+      int32_t sp = 0;
+      if (obs->get_min_spacing() > 0) {
+        sp = obs->get_min_spacing();
+      } else if (obs->get_effective_width() > 0) {
+        const int32_t layer_idx = net_shape.get_layer_idx();
+        if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < RTDM.getDatabase().get_routing_layer_list().size()) {
+          sp = RTDM.getDatabase().get_routing_layer_list()[layer_idx].getPRLSpacing(obs->get_effective_width());
+        }
+      }
+      const std::array<std::pair<int32_t, int32_t>, 1> keepout_pairs{std::make_pair(sp, sp)};
+      updateRoutingNetShapeToGraph(dr_box, change_type, net_shape, true, keepout_pairs, /*is_keepout_blockage=*/true);
+      return;
+    }
+  }
   updateNetShapeToGraph(dr_box, change_type, net_shape, true);
 }
 
@@ -7015,7 +7099,7 @@ void DetailedRouter::updateRoutingNetShapeToGraph(DRBox& dr_box, ChangeType chan
 }
 
 void DetailedRouter::updateRoutingNetShapeToGraph(DRBox& dr_box, ChangeType change_type, NetShape& net_shape, bool is_fixed,
-                                                  std::span<const std::pair<int32_t, int32_t>> spacing_pair_list)
+                                                  std::span<const std::pair<int32_t, int32_t>> spacing_pair_list, bool is_keepout_blockage)
 {
   if (!net_shape.get_is_routing()) {
     RTLOG.error(Loc::current(), "The type of net_shape is cut!");
@@ -7038,11 +7122,12 @@ void DetailedRouter::updateRoutingNetShapeToGraph(DRBox& dr_box, ChangeType chan
         graph.delHardObsEdge(id, o);
     };
     const auto& via_masters = RTDM.getDatabase().get_layer_via_master_list();
-    const int32_t spacing = routing_layer.getBasePRLSpacing();
+    const int32_t spacing = is_keepout_blockage ? (spacing_pair_list.empty() ? 0 : spacing_pair_list.front().first) : routing_layer.getBasePRLSpacing();
     visitHardViaEdges(graph, layer_idx, false, shape_rect, spacing, via_masters, update_hard_obs);
     visitHardViaEdges(graph, layer_idx - 1, true, shape_rect, spacing, via_masters, update_hard_obs);
     if (routing_hv && half_wire_width > 0) {
-      const auto overlap = RTUTIL.getEnlargedRect(shape_rect, half_wire_width - 1);
+      const int32_t planar_hard_expand = is_keepout_blockage ? (half_wire_width + spacing - 1) : (half_wire_width - 1);
+      const auto overlap = RTUTIL.getEnlargedRect(shape_rect, planar_hard_expand);
       visitPlanarEdges(graph, layer_idx, overlap, update_hard_obs);
     }
   }
@@ -7070,8 +7155,10 @@ void DetailedRouter::updateRoutingNetShapeToGraph(DRBox& dr_box, ChangeType chan
     const auto project = [&](int32_t below, const DRViaEnclosure& enclosure) {
       const auto& iface = graph.interface(below);
       for (const auto& [x_spacing, y_spacing] : pruned_pairs) {
-        const int32_t dx = enclosure.half_x + std::max(x_spacing, enclosure.prl_spacing) - 1;
-        const int32_t dy = enclosure.half_y + std::max(y_spacing, enclosure.prl_spacing) - 1;
+        const int32_t eff_x_spacing = is_keepout_blockage ? x_spacing : std::max(x_spacing, enclosure.prl_spacing);
+        const int32_t eff_y_spacing = is_keepout_blockage ? y_spacing : std::max(y_spacing, enclosure.prl_spacing);
+        const int32_t dx = enclosure.half_x + eff_x_spacing - 1;
+        const int32_t dy = enclosure.half_y + eff_y_spacing - 1;
         const auto range = Utility::getTrackGrid(RTUTIL.getEnlargedRect(shape_rect, dx, dy, dx, dy), iface.common_x, iface.common_y);
         for (int32_t cx = range.get_ll_x(); range.get_ll_x() >= 0 && cx <= range.get_ur_x(); ++cx)
           visitViaColumn(graph, below, cx, range.get_ll_y(), range.get_ur_y(), update_net);

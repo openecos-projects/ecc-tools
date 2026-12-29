@@ -1479,7 +1479,7 @@ class RouteVerifier
       for (const auto& [layer, tree] : trees[routing]) {
         if (scope.empty()) {
           for (const auto& [bounds, fixed] : tree) {
-            shapes.push_back(RTI.getIDSShape(fixed.first, fixed.second->getRealLayerRect(), routing));
+            shapes.push_back(RTI.getIDSShape(fixed.first, fixed.second, routing));
           }
         } else {
           std::unordered_set<const EXTLayerRect*> seen;
@@ -1487,7 +1487,7 @@ class RouteVerifier
             for (auto it = tree.qbegin(bgi::intersects(query)); it != tree.qend(); ++it) {
               const auto& [net, fixed] = it->second;
               if (seen.insert(fixed).second) {
-                shapes.push_back(RTI.getIDSShape(net, fixed->getRealLayerRect(), routing));
+                shapes.push_back(RTI.getIDSShape(net, fixed, routing));
               }
             }
           }

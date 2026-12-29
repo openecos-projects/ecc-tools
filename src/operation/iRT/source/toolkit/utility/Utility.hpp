@@ -188,14 +188,18 @@ class Utility
   // 获得两坐标的曼哈顿距离
   static int32_t getManhattanDistance(LayerCoord start_coord, LayerCoord end_coord)
   {
-    return std::abs(start_coord.get_x() - end_coord.get_x()) + std::abs(start_coord.get_y() - end_coord.get_y())
-           + std::abs(start_coord.get_layer_idx() - end_coord.get_layer_idx());
+    const int64_t dist = std::abs(static_cast<int64_t>(start_coord.get_x()) - static_cast<int64_t>(end_coord.get_x()))
+                         + std::abs(static_cast<int64_t>(start_coord.get_y()) - static_cast<int64_t>(end_coord.get_y()))
+                         + std::abs(static_cast<int64_t>(start_coord.get_layer_idx()) - static_cast<int64_t>(end_coord.get_layer_idx()));
+    return static_cast<int32_t>(std::min<int64_t>(dist, INT32_MAX));
   }
 
   // 获得两坐标的曼哈顿距离
   static int32_t getManhattanDistance(PlanarCoord start_coord, PlanarCoord end_coord)
   {
-    return std::abs(start_coord.get_x() - end_coord.get_x()) + std::abs(start_coord.get_y() - end_coord.get_y());
+    const int64_t dist = std::abs(static_cast<int64_t>(start_coord.get_x()) - static_cast<int64_t>(end_coord.get_x()))
+                         + std::abs(static_cast<int64_t>(start_coord.get_y()) - static_cast<int64_t>(end_coord.get_y()));
+    return static_cast<int32_t>(std::min<int64_t>(dist, INT32_MAX));
   }
 
   // 获得线段和点的最短曼哈顿距离
@@ -227,15 +231,19 @@ class Utility
   }
 
   // 获得两个矩形的欧式距离
-  static double getEuclideanDistance(PlanarRect& a, PlanarRect& b)
+  static double getEuclideanDistance(const PlanarRect& a, const PlanarRect& b)
   {
-    int32_t x_spacing = std::max(b.get_ll_x() - a.get_ur_x(), a.get_ll_x() - b.get_ur_x());
-    int32_t y_spacing = std::max(b.get_ll_y() - a.get_ur_y(), a.get_ll_y() - b.get_ur_y());
+    const int64_t x_spacing = std::max(static_cast<int64_t>(b.get_ll_x()) - static_cast<int64_t>(a.get_ur_x()),
+                                       static_cast<int64_t>(a.get_ll_x()) - static_cast<int64_t>(b.get_ur_x()));
+    const int64_t y_spacing = std::max(static_cast<int64_t>(b.get_ll_y()) - static_cast<int64_t>(a.get_ur_y()),
+                                       static_cast<int64_t>(a.get_ll_y()) - static_cast<int64_t>(b.get_ur_y()));
 
     if (x_spacing > 0 && y_spacing > 0) {
-      return std::sqrt((double) (x_spacing * x_spacing + y_spacing * y_spacing));
+      const double dx = static_cast<double>(x_spacing);
+      const double dy = static_cast<double>(y_spacing);
+      return std::sqrt(dx * dx + dy * dy);
     } else {
-      return std::max(std::max(x_spacing, y_spacing), 0);
+      return static_cast<double>(std::max<int64_t>(std::max(x_spacing, y_spacing), 0));
     }
   }
 
@@ -488,20 +496,24 @@ class Utility
    */
   static bool isInside(const PlanarRect& master, const PlanarRect& rect) { return (isInside(master, rect.get_ll()) && isInside(master, rect.get_ur())); }
 
-  static void addOffset(PlanarCoord& coord, PlanarCoord& offset_coord) { addOffset(coord, offset_coord.get_x(), offset_coord.get_y()); }
+  static void addOffset(PlanarCoord& coord, const PlanarCoord& offset_coord) { addOffset(coord, offset_coord.get_x(), offset_coord.get_y()); }
 
   static void addOffset(PlanarCoord& coord, int32_t x_offset, int32_t y_offset)
   {
-    coord.set_x(coord.get_x() + x_offset);
-    coord.set_y(coord.get_y() + y_offset);
+    const int64_t next_x = static_cast<int64_t>(coord.get_x()) + static_cast<int64_t>(x_offset);
+    const int64_t next_y = static_cast<int64_t>(coord.get_y()) + static_cast<int64_t>(y_offset);
+    coord.set_x(static_cast<int32_t>(std::clamp<int64_t>(next_x, INT32_MIN, INT32_MAX)));
+    coord.set_y(static_cast<int32_t>(std::clamp<int64_t>(next_y, INT32_MIN, INT32_MAX)));
   }
 
-  static void minusOffset(PlanarCoord& coord, PlanarCoord& offset_coord) { minusOffset(coord, offset_coord.get_x(), offset_coord.get_y()); }
+  static void minusOffset(PlanarCoord& coord, const PlanarCoord& offset_coord) { minusOffset(coord, offset_coord.get_x(), offset_coord.get_y()); }
 
   static void minusOffset(PlanarCoord& coord, int32_t x_offset, int32_t y_offset)
   {
-    coord.set_x((coord.get_x() - x_offset) < 0 ? 0 : (coord.get_x() - x_offset));
-    coord.set_y((coord.get_y() - y_offset) < 0 ? 0 : (coord.get_y() - y_offset));
+    const int64_t next_x = static_cast<int64_t>(coord.get_x()) - static_cast<int64_t>(x_offset);
+    const int64_t next_y = static_cast<int64_t>(coord.get_y()) - static_cast<int64_t>(y_offset);
+    coord.set_x(static_cast<int32_t>(std::clamp<int64_t>(next_x, INT32_MIN, INT32_MAX)));
+    coord.set_y(static_cast<int32_t>(std::clamp<int64_t>(next_y, INT32_MIN, INT32_MAX)));
   }
 
   // 三个坐标是否共线
@@ -565,10 +577,12 @@ class Utility
   }
 
   // 三个点的叉乘
-  static int32_t crossProduct(PlanarCoord& first_coord, PlanarCoord& second_coord, PlanarCoord& third_coord)
+  static int64_t crossProduct(const PlanarCoord& first_coord, const PlanarCoord& second_coord, const PlanarCoord& third_coord)
   {
-    return (second_coord.get_x() - first_coord.get_x()) * (third_coord.get_y() - first_coord.get_y())
-           - (second_coord.get_y() - first_coord.get_y()) * (third_coord.get_x() - first_coord.get_x());
+    return (static_cast<int64_t>(second_coord.get_x()) - static_cast<int64_t>(first_coord.get_x()))
+               * (static_cast<int64_t>(third_coord.get_y()) - static_cast<int64_t>(first_coord.get_y()))
+           - (static_cast<int64_t>(second_coord.get_y()) - static_cast<int64_t>(first_coord.get_y()))
+                 * (static_cast<int64_t>(third_coord.get_x()) - static_cast<int64_t>(first_coord.get_x()));
   }
 
   // 获得两个线段的交点
@@ -2485,9 +2499,10 @@ class Utility
 
   static int32_t getDiagonalLength(BGRectInt& a)
   {
-    int32_t length = getLength(a);
-    int32_t width = getWidth(a);
-    return (int32_t) std::sqrt((length * length + width * width));
+    const double length = static_cast<double>(getLength(a));
+    const double width = static_cast<double>(getWidth(a));
+    const double diag = std::sqrt(length * length + width * width);
+    return static_cast<int32_t>(std::min<double>(diag, static_cast<double>(INT32_MAX)));
   }
 
   static int32_t getEuclideanDistance(BGRectInt& a, BGRectInt& b)
@@ -2498,13 +2513,16 @@ class Utility
     int32_t b_ll_x = b.min_corner().x(), b_ll_y = b.min_corner().y();
     int32_t b_ur_x = b.max_corner().x(), b_ur_y = b.max_corner().y();
 
-    int32_t x_spacing = std::max(b_ll_x - a_ur_x, a_ll_x - b_ur_x);
-    int32_t y_spacing = std::max(b_ll_y - a_ur_y, a_ll_y - b_ur_y);
+    const int64_t x_spacing = std::max(static_cast<int64_t>(b_ll_x) - a_ur_x, static_cast<int64_t>(a_ll_x) - b_ur_x);
+    const int64_t y_spacing = std::max(static_cast<int64_t>(b_ll_y) - a_ur_y, static_cast<int64_t>(a_ll_y) - b_ur_y);
 
     if (x_spacing > 0 && y_spacing > 0) {
-      return (int32_t) std::sqrt((x_spacing * x_spacing + y_spacing * y_spacing));
+      const double dx = static_cast<double>(x_spacing);
+      const double dy = static_cast<double>(y_spacing);
+      const double dist = std::sqrt(dx * dx + dy * dy);
+      return static_cast<int32_t>(std::min<double>(dist, static_cast<double>(INT32_MAX)));
     } else {
-      return std::max(std::max(x_spacing, y_spacing), 0);
+      return static_cast<int32_t>(std::clamp<int64_t>(std::max<int64_t>({x_spacing, y_spacing, 0}), 0, INT32_MAX));
     }
   }
 

@@ -65,8 +65,8 @@ class PlanarRect
   inline int32_t getLength() const;
   inline int32_t getWidth() const;
   inline Direction getRectDirection(Direction point_direction) const;
-  inline int32_t getHalfPerimeter() const;
-  inline int32_t getPerimeter() const;
+  inline int64_t getHalfPerimeter() const;
+  inline int64_t getPerimeter() const;
   inline double getArea() const;
   inline std::vector<Segment<PlanarCoord>> getEdgeList() const;
   inline std::vector<Segment<PlanarCoord>> getCounterclockwiseEdgeList() const;
@@ -82,12 +82,14 @@ class PlanarRect
 
 inline int32_t PlanarRect::getXSpan() const
 {
-  return get_ur_x() - get_ll_x();
+  const int64_t span = static_cast<int64_t>(get_ur_x()) - static_cast<int64_t>(get_ll_x());
+  return static_cast<int32_t>(std::clamp<int64_t>(span, INT32_MIN, INT32_MAX));
 }
 
 inline int32_t PlanarRect::getYSpan() const
 {
-  return get_ur_y() - get_ll_y();
+  const int64_t span = static_cast<int64_t>(get_ur_y()) - static_cast<int64_t>(get_ll_y());
+  return static_cast<int32_t>(std::clamp<int64_t>(span, INT32_MIN, INT32_MAX));
 }
 
 inline int32_t PlanarRect::getLength() const
@@ -104,8 +106,8 @@ inline Direction PlanarRect::getRectDirection(Direction point_direction = Direct
 {
   Direction direction = Direction::kNone;
 
-  int32_t x_length = get_ur_x() - get_ll_x();
-  int32_t y_length = get_ur_y() - get_ll_y();
+  const int64_t x_length = static_cast<int64_t>(get_ur_x()) - static_cast<int64_t>(get_ll_x());
+  const int64_t y_length = static_cast<int64_t>(get_ur_y()) - static_cast<int64_t>(get_ll_y());
 
   if (x_length > y_length) {
     direction = Direction::kHorizontal;
@@ -118,21 +120,23 @@ inline Direction PlanarRect::getRectDirection(Direction point_direction = Direct
   return direction;
 }
 
-inline int32_t PlanarRect::getHalfPerimeter() const
+inline int64_t PlanarRect::getHalfPerimeter() const
 {
-  return getLength() + getWidth();
+  const int64_t x_span = static_cast<int64_t>(get_ur_x()) - static_cast<int64_t>(get_ll_x());
+  const int64_t y_span = static_cast<int64_t>(get_ur_y()) - static_cast<int64_t>(get_ll_y());
+  return x_span + y_span;
 }
 
-inline int32_t PlanarRect::getPerimeter() const
+inline int64_t PlanarRect::getPerimeter() const
 {
   return getHalfPerimeter() * 2;
 }
 
 inline double PlanarRect::getArea() const
 {
-  double area = getLength();
-  area *= getWidth();
-  return area;
+  const double x_span = static_cast<double>(static_cast<int64_t>(get_ur_x()) - static_cast<int64_t>(get_ll_x()));
+  const double y_span = static_cast<double>(static_cast<int64_t>(get_ur_y()) - static_cast<int64_t>(get_ll_y()));
+  return x_span * y_span;
 }
 
 inline std::vector<Segment<PlanarCoord>> PlanarRect::getEdgeList() const
@@ -205,7 +209,8 @@ inline Orientation PlanarRect::getEdgeOrient(Segment<PlanarCoord> segment) const
 
 inline PlanarCoord PlanarRect::getMidPoint() const
 {
-  return PlanarCoord((get_ll_x() + get_ur_x()) / 2, (get_ll_y() + get_ur_y()) / 2);
+  return PlanarCoord(static_cast<int32_t>((static_cast<int64_t>(get_ll_x()) + static_cast<int64_t>(get_ur_x())) / 2),
+                     static_cast<int32_t>((static_cast<int64_t>(get_ll_y()) + static_cast<int64_t>(get_ur_y())) / 2));
 }
 
 inline bool PlanarRect::isIncorrect() const

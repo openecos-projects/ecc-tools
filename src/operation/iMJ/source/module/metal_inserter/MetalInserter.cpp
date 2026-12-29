@@ -329,40 +329,100 @@ bool MetalInserter::isMetalShape(ecc::geometry::OwnerType owner_type)
 
 double MetalInserter::getUnionArea(const std::vector<MIRect>& rect_list)
 {
-  std::vector<int32_t> x_coord_list;
-  for (const MIRect& rect : rect_list) {
-    x_coord_list.push_back(rect.get_ll_x());
-    x_coord_list.push_back(rect.get_ur_x());
+  if (rect_list.empty()) {
+    return 0.0;
   }
-  std::sort(x_coord_list.begin(), x_coord_list.end());
-  x_coord_list.erase(std::unique(x_coord_list.begin(), x_coord_list.end()), x_coord_list.end());
+
+  struct VerticalEvent
+  {
+    int32_t x = 0;
+    int32_t delta = 0;
+    int32_t ll_y = 0;
+    int32_t ur_y = 0;
+  };
+
+  std::vector<int32_t> y_coords;
+  y_coords.reserve(rect_list.size() * 2);
+  std::vector<VerticalEvent> events;
+  events.reserve(rect_list.size() * 2);
+  for (const MIRect& rect : rect_list) {
+    if (rect.get_ll_x() >= rect.get_ur_x() || rect.get_ll_y() >= rect.get_ur_y()) {
+      continue;
+    }
+    y_coords.push_back(rect.get_ll_y());
+    y_coords.push_back(rect.get_ur_y());
+    events.push_back({rect.get_ll_x(), +1, rect.get_ll_y(), rect.get_ur_y()});
+    events.push_back({rect.get_ur_x(), -1, rect.get_ll_y(), rect.get_ur_y()});
+  }
+  if (events.empty()) {
+    return 0.0;
+  }
+
+  std::sort(y_coords.begin(), y_coords.end());
+  y_coords.erase(std::unique(y_coords.begin(), y_coords.end()), y_coords.end());
+  const int32_t interval_num = static_cast<int32_t>(y_coords.size()) - 1;
+  if (interval_num <= 0) {
+    return 0.0;
+  }
+
+  std::sort(events.begin(), events.end(), [](const VerticalEvent& a, const VerticalEvent& b) {
+    if (a.x != b.x) {
+      return a.x < b.x;
+    }
+    return a.delta > b.delta;
+  });
+
+  struct SegNode
+  {
+    int32_t cover = 0;
+    int64_t covered_len = 0;
+  };
+  std::vector<SegNode> tree(static_cast<size_t>(4) * static_cast<size_t>(interval_num));
+
+  const auto pull = [&](int32_t node, int32_t lo, int32_t hi) {
+    if (tree[static_cast<size_t>(node)].cover > 0) {
+      tree[static_cast<size_t>(node)].covered_len =
+          static_cast<int64_t>(y_coords[static_cast<size_t>(hi + 1)]) - static_cast<int64_t>(y_coords[static_cast<size_t>(lo)]);
+    } else if (lo == hi) {
+      tree[static_cast<size_t>(node)].covered_len = 0;
+    } else {
+      tree[static_cast<size_t>(node)].covered_len =
+          tree[static_cast<size_t>(node * 2)].covered_len + tree[static_cast<size_t>(node * 2 + 1)].covered_len;
+    }
+  };
+
+  const auto update = [&](auto&& self, int32_t node, int32_t lo, int32_t hi, int32_t qlo, int32_t qhi, int32_t delta) -> void {
+    if (qhi < lo || hi < qlo) {
+      return;
+    }
+    if (qlo <= lo && hi <= qhi) {
+      tree[static_cast<size_t>(node)].cover += delta;
+      pull(node, lo, hi);
+      return;
+    }
+    const int32_t mid = lo + (hi - lo) / 2;
+    self(self, node * 2, lo, mid, qlo, qhi, delta);
+    self(self, node * 2 + 1, mid + 1, hi, qlo, qhi, delta);
+    pull(node, lo, hi);
+  };
 
   double union_area = 0.0;
-  for (int32_t x_idx = 0; x_idx + 1 < static_cast<int32_t>(x_coord_list.size()); ++x_idx) {
-    int32_t ll_x = x_coord_list[x_idx];
-    int32_t ur_x = x_coord_list[x_idx + 1];
-    std::vector<std::pair<int32_t, int32_t>> y_interval_list;
-    for (const MIRect& rect : rect_list) {
-      if (rect.get_ll_x() < ur_x && ll_x < rect.get_ur_x()) {
-        y_interval_list.emplace_back(rect.get_ll_y(), rect.get_ur_y());
-      }
+  int32_t prev_x = events.front().x;
+  size_t idx = 0;
+  while (idx < events.size()) {
+    const int32_t curr_x = events[idx].x;
+    if (curr_x > prev_x && tree[1].covered_len > 0) {
+      union_area += static_cast<double>(static_cast<int64_t>(curr_x) - static_cast<int64_t>(prev_x)) * static_cast<double>(tree[1].covered_len);
     }
-    std::sort(y_interval_list.begin(), y_interval_list.end());
-    int32_t current_ll_y = 0;
-    int32_t current_ur_y = 0;
-    for (const std::pair<int32_t, int32_t>& y_interval : y_interval_list) {
-      if (current_ll_y == current_ur_y) {
-        current_ll_y = y_interval.first;
-        current_ur_y = y_interval.second;
-      } else if (y_interval.first <= current_ur_y) {
-        current_ur_y = std::max(current_ur_y, y_interval.second);
-      } else {
-        union_area += static_cast<double>(ur_x - ll_x) * static_cast<double>(current_ur_y - current_ll_y);
-        current_ll_y = y_interval.first;
-        current_ur_y = y_interval.second;
+    while (idx < events.size() && events[idx].x == curr_x) {
+      const int32_t y_lo = static_cast<int32_t>(std::lower_bound(y_coords.begin(), y_coords.end(), events[idx].ll_y) - y_coords.begin());
+      const int32_t y_hi = static_cast<int32_t>(std::lower_bound(y_coords.begin(), y_coords.end(), events[idx].ur_y) - y_coords.begin()) - 1;
+      if (y_lo <= y_hi) {
+        update(update, 1, 0, interval_num - 1, y_lo, y_hi, events[idx].delta);
       }
+      ++idx;
     }
-    union_area += static_cast<double>(ur_x - ll_x) * static_cast<double>(current_ur_y - current_ll_y);
+    prev_x = curr_x;
   }
   return union_area;
 }

@@ -35,6 +35,8 @@ class RowSiteGrid
   std::vector<SiteCandidate> findCandidates(const DiodeCandidateMaster& dm, int32_t anchor_x, int32_t anchor_y,
                                             int32_t radius_dbu, size_t max_candidates = 24) const;
 
+  bool hasAnyFreeSiteForDiodes(const std::vector<DiodeCandidateMaster>& diodes) const;
+
   void markOccupied(size_t row_idx, int32_t site_idx, int32_t sites_needed);
   void unmarkOccupied(size_t row_idx, int32_t site_idx, int32_t sites_needed);
 
@@ -55,9 +57,21 @@ class RowSiteGrid
     void blockRect(const idb::IdbRect& r);
   };
 
+  struct RowYBand
+  {
+    int32_t y0 = 0;
+    int32_t max_y1 = 0;
+    size_t begin_idx = 0;
+    size_t end_idx = 0;
+  };
+
+  void blockRectAcrossRows(const idb::IdbRect& r);
   void setOccupiedRange(size_t row_idx, int32_t site_idx, int32_t sites_needed, bool value);
 
   std::vector<RowOccupancy> _rows;
+  std::vector<size_t> _sorted_row_indices;
+  std::vector<RowYBand> _y_bands;
+  int32_t _max_row_height = 0;
 };
 
 }  // namespace imj

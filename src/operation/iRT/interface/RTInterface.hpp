@@ -199,6 +199,7 @@ class RTInterface
                              std::vector<ids::Shape>& ids_env_shape_list);
   void appendIDSShapes(int32_t net_idx, Segment<LayerCoord>& segment, std::vector<ids::Shape>& shape_list);
   ids::Shape getIDSShape(int32_t net_idx, LayerRect layer_rect, bool is_routing);
+  ids::Shape getIDSShape(int32_t net_idx, const EXTLayerRect* fixed_rect, bool is_routing);
 #endif
 
 #endif

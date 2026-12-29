@@ -80,7 +80,9 @@ class Database
   std::map<int32_t, PlanarRect>& get_layer_enclosure_map() { return _layer_enclosure_map; }
   std::map<int32_t, PlanarRect>& get_layer_cut_shape_map() { return _layer_cut_shape_map; }
   std::vector<Obstacle>& get_routing_obstacle_list() { return _routing_obstacle_list; }
+  const std::vector<Obstacle>& get_routing_obstacle_list() const { return _routing_obstacle_list; }
   std::vector<Obstacle>& get_cut_obstacle_list() { return _cut_obstacle_list; }
+  const std::vector<Obstacle>& get_cut_obstacle_list() const { return _cut_obstacle_list; }
   std::vector<Macro>& get_macro_list() { return _macro_list; }
   std::vector<MacroObs>& get_macro_obs_list() { return _macro_obs_list; }
   std::vector<Net>& get_net_list() { return _net_list; }

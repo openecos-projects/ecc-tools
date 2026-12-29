@@ -1289,6 +1289,33 @@ int main() {
       check(tv.equivMasters(m_icg05) == pos_eq, "restored latch-based ICGs must be equivalent");
     }
 
+    // 17. Verify NetRcExtractor handles > INT32_MAX DBU coordinate spans without int32_t overflow (IRT-P0-05)
+    {
+      check(dv.moveInst(u_b1, ieco::PointDbu{-1200000000, -1200000000}, dv.instOrient(u_b1), dv.instStatus(u_b1)),
+            "moveInst extreme negative DBU failed");
+      const ieco::InstId u_inv1 = dv.findInst("u_inv1");
+      check(dv.moveInst(u_inv1, ieco::PointDbu{1200000000, 1200000000}, dv.instOrient(u_inv1), dv.instStatus(u_inv1)),
+            "moveInst extreme positive DBU failed");
+      ieco::RouteTree3D huge_rt;
+      huge_rt.net = n2;
+      const auto p0 = dv.pinLocation(b1_y);
+      const auto p1 = dv.pinLocation(inv1_a);
+      huge_rt.segments.push_back({p0.x, p0.y, 0, p1.x, p0.y, 0});
+      huge_rt.segments.push_back({p1.x, p0.y, 0, p1.x, p1.y, 0});
+      const ieco::NetRcTree huge_rc = ieco::extractNetRcFromSegments(dv, huge_rt);
+      check(huge_rc.net == n2 && !huge_rc.segments.empty(), "extractNetRcFromSegments on > INT32_MAX span failed");
+      for (const auto& seg : huge_rc.segments) {
+        check(std::isfinite(seg.resistance_ohm) && seg.resistance_ohm > 0.0
+                  && std::isfinite(seg.capacitance_f) && seg.capacitance_f > 0.0,
+              "expected positive finite R/C across > INT32_MAX DBU span");
+      }
+      tv.setNetRcTree(huge_rc);
+      tv.updateIncremental();
+      const float extreme_arr = tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+      check(std::isfinite(extreme_arr) && extreme_arr > 0.0f,
+            "expected finite positive arrival across > INT32_MAX DBU net span");
+    }
+
     session.flushAllAndDetach();
     STAI.destroySTA();
     auto runFixture = [&](const char* def, const char* sdc, auto test) {

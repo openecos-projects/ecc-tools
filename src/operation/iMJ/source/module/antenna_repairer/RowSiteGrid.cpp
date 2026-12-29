@@ -83,9 +83,34 @@ void RowSiteGrid::RowOccupancy::blockRect(const idb::IdbRect& r)
   }
 }
 
+void RowSiteGrid::blockRectAcrossRows(const idb::IdbRect& r)
+{
+  if (_y_bands.empty() || r.get_high_x() <= r.get_low_x() || r.get_high_y() <= r.get_low_y()) {
+    return;
+  }
+  const int64_t min_y0 = static_cast<int64_t>(r.get_low_y()) - static_cast<int64_t>(_max_row_height);
+  auto band_it = std::upper_bound(_y_bands.begin(), _y_bands.end(), min_y0,
+                                  [](int64_t threshold, const RowYBand& band) { return threshold < band.y0; });
+  for (; band_it != _y_bands.end() && band_it->y0 < r.get_high_y(); ++band_it) {
+    if (band_it->max_y1 <= r.get_low_y()) {
+      continue;
+    }
+    for (size_t k = band_it->begin_idx; k < band_it->end_idx; ++k) {
+      RowOccupancy& ro = _rows[_sorted_row_indices[k]];
+      if (ro.x0 >= r.get_high_x()) {
+        break;
+      }
+      ro.blockRect(r);
+    }
+  }
+}
+
 void RowSiteGrid::init(idb::IdbDesign* design)
 {
   _rows.clear();
+  _sorted_row_indices.clear();
+  _y_bands.clear();
+  _max_row_height = 0;
   if (!design || !design->get_layout() || !design->get_layout()->get_rows()) {
     return;
   }
@@ -111,7 +136,37 @@ void RowSiteGrid::init(idb::IdbDesign* design)
     ro.num_sites = num_sites;
     ro.orient = normalizeOrient(row->get_orient());
     ro.occupied.assign(static_cast<size_t>(num_sites), false);
+    _max_row_height = std::max(_max_row_height, height);
     _rows.push_back(std::move(ro));
+  }
+
+  _sorted_row_indices.resize(_rows.size());
+  for (size_t i = 0; i < _rows.size(); ++i) {
+    _sorted_row_indices[i] = i;
+  }
+  std::sort(_sorted_row_indices.begin(), _sorted_row_indices.end(), [&](size_t a, size_t b) {
+    if (_rows[a].y0 != _rows[b].y0) {
+      return _rows[a].y0 < _rows[b].y0;
+    }
+    if (_rows[a].x0 != _rows[b].x0) {
+      return _rows[a].x0 < _rows[b].x0;
+    }
+    return a < b;
+  });
+  for (size_t idx = 0; idx < _sorted_row_indices.size();) {
+    const RowOccupancy& first_ro = _rows[_sorted_row_indices[idx]];
+    RowYBand band;
+    band.y0 = first_ro.y0;
+    band.max_y1 = first_ro.y0 + first_ro.height;
+    band.begin_idx = idx;
+    ++idx;
+    while (idx < _sorted_row_indices.size() && _rows[_sorted_row_indices[idx]].y0 == band.y0) {
+      const RowOccupancy& cur = _rows[_sorted_row_indices[idx]];
+      band.max_y1 = std::max(band.max_y1, cur.y0 + cur.height);
+      ++idx;
+    }
+    band.end_idx = idx;
+    _y_bands.push_back(band);
   }
 
   if (design->get_instance_list()) {
@@ -127,9 +182,7 @@ void RowSiteGrid::init(idb::IdbDesign* design)
       if (!bb) {
         continue;
       }
-      for (RowOccupancy& ro : _rows) {
-        ro.blockRect(*bb);
-      }
+      blockRectAcrossRows(*bb);
       if (idb::IdbHalo* halo = inst->get_halo()) {
         const int32_t ext_l = std::max(0, halo->get_extend_lef());
         const int32_t ext_b = std::max(0, halo->get_extend_bottom());
@@ -137,9 +190,7 @@ void RowSiteGrid::init(idb::IdbDesign* design)
         const int32_t ext_t = std::max(0, halo->get_extend_top());
         idb::IdbRect halo_rect(bb->get_low_x() - ext_l, bb->get_low_y() - ext_b, bb->get_high_x() + ext_r,
                                bb->get_high_y() + ext_t);
-        for (RowOccupancy& ro : _rows) {
-          ro.blockRect(halo_rect);
-        }
+        blockRectAcrossRows(halo_rect);
       }
     }
   }
@@ -154,9 +205,7 @@ void RowSiteGrid::init(idb::IdbDesign* design)
         if (!r) {
           continue;
         }
-        for (RowOccupancy& ro : _rows) {
-          ro.blockRect(*r);
-        }
+        blockRectAcrossRows(*r);
       }
     }
   }
@@ -170,12 +219,51 @@ void RowSiteGrid::init(idb::IdbDesign* design)
         if (!r) {
           continue;
         }
-        for (RowOccupancy& ro : _rows) {
-          ro.blockRect(*r);
+        blockRectAcrossRows(*r);
+      }
+    }
+  }
+}
+
+bool RowSiteGrid::hasAnyFreeSiteForDiodes(const std::vector<DiodeCandidateMaster>& diodes) const
+{
+  for (const DiodeCandidateMaster& dm : diodes) {
+    if (!dm.master) {
+      continue;
+    }
+    const idb::IdbSite* master_site = dm.master->get_site();
+    const std::string master_site_name = master_site ? master_site->get_name() : "";
+    for (const RowOccupancy& ro : _rows) {
+      if (!master_site_name.empty() && ro.site_name != master_site_name) {
+        continue;
+      }
+      if (!macroSupportsOrient(dm.master, ro.orient)) {
+        continue;
+      }
+      if (dm.master->get_height() > static_cast<uint32_t>(ro.height)) {
+        continue;
+      }
+      if (ro.step_x > ro.site_width && dm.master->get_width() > static_cast<uint32_t>(ro.site_width)) {
+        continue;
+      }
+      const int32_t sites_needed =
+          static_cast<int32_t>(std::max<int64_t>(1, ceilDiv(dm.master->get_width(), ro.step_x)));
+      if (sites_needed > ro.num_sites) {
+        continue;
+      }
+      int32_t free_run = 0;
+      for (int32_t s = 0; s < ro.num_sites; ++s) {
+        if (!ro.occupied[static_cast<size_t>(s)]) {
+          if (++free_run >= sites_needed) {
+            return true;
+          }
+        } else {
+          free_run = 0;
         }
       }
     }
   }
+  return false;
 }
 
 std::vector<SiteCandidate> RowSiteGrid::findCandidates(const DiodeCandidateMaster& dm, int32_t anchor_x,

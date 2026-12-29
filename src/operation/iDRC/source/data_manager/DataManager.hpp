@@ -41,6 +41,18 @@ class DataManager
   using MacroObsIndexBox = bg::model::box<bg::model::d2::point_xy<int64_t>>;
   using MacroObsLayerRTree = bgi::rtree<std::pair<MacroObsIndexBox, MacroObsLayerId>, bgi::quadratic<16>>;
 
+  struct DefBlockageEntry
+  {
+    PlanarRect rect;
+    bool is_routing = true;
+    int32_t layer_idx = -1;
+    bool is_except_pgnet = false;
+    int32_t min_spacing = 0;
+    int32_t effective_width = 0;
+  };
+  using DefBlockageRTreeValue = std::pair<MacroObsIndexBox, std::size_t>;
+  using DefBlockageRTree = bgi::rtree<DefBlockageRTreeValue, bgi::quadratic<16>>;
+
   static void initInst();
   static DataManager& getInst();
   static void destroyInst();
@@ -61,6 +73,8 @@ class DataManager
   Database& getDatabase() { return _database; }
   uint64_t getDatabaseRevision() const { return _database_revision; }
   const auto& getMacroObsLayerIndexes() const { return _macro_obs_layer_indexes; }
+  const auto& getDefBlockageLayerEntries() const { return _def_blockage_layer_entries; }
+  const auto& getDefBlockageLayerIndexes() const { return _def_blockage_layer_indexes; }
 
  private:
   friend class DRCInterface;
@@ -71,6 +85,9 @@ class DataManager
   Config _config;
   Database _database;
   std::map<std::pair<bool, int32_t>, MacroObsLayerRTree> _macro_obs_layer_indexes;
+  std::vector<DefBlockageEntry> _raw_def_blockages;
+  std::map<std::pair<bool, int32_t>, std::vector<DefBlockageEntry>> _def_blockage_layer_entries;
+  std::map<std::pair<bool, int32_t>, DefBlockageRTree> _def_blockage_layer_indexes;
   int32_t _only_pitch = -1;
 
   DataManager() = default;
@@ -90,6 +107,8 @@ class DataManager
   void wrapLayerList();
   void wrapMacroObsList();
   void buildMacroObsLayerIndexes();
+  void wrapDefBlockageList();
+  void buildDefBlockageLayerIndexes();
   static MacroObsIndexBox getMacroObsIndexBox(const PlanarRect& rect);
   void wrapTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
   void wrapRoutingDesignRule(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
