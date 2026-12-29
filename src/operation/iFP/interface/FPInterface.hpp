@@ -155,6 +155,7 @@ class FPInterface
   void wrapSiteMap();
   void wrapCellMasterMap();
   std::vector<InstancePinShape> getPlacedShapes(const Instance& instance, const std::vector<InstancePinShape>& shapes);
+  void refreshPlacedMacroPinShapes(Instance& instance, bool was_placed);
   std::vector<InstancePinShape> getPlacedPinCutShapes(const Instance& instance, const CellMaster& master);
   PlanarCoord transformMasterPoint(const Instance& instance, const CellMaster& master, int32_t local_x, int32_t local_y);
   std::vector<PGDesignCutObstacle> getDesignCutObstacles(const std::set<std::string>& replaced_special_nets);
@@ -167,7 +168,7 @@ class FPInterface
   void wrapNetList();
   void wrapIOPinList();
   bool hasExistingPGRouting(const std::string& net_name);
-  std::vector<RetainedObstacle> getRetainedRoutingObstacles();
+  std::vector<RetainedObstacle> getRetainedRoutingObstacles(const std::set<std::string>& replaced_special_nets = {});
 #endif
 
 #if 1  // output

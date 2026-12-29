@@ -661,6 +661,45 @@ void testDieUtilMacroCoreFit()
   }
 }
 
+void testAutoPlacedMacroTransformsPinShapes()
+{
+  PlacementFixture fixture(300000, 300000, 200);
+  auto& database = FPDM.getDatabase();
+  auto& config = FPDM.getConfig();
+  database.get_die().set_rect(0, 0, 400000, 400000);
+  database.get_core().set_rect(50000, 50000, 350000, 350000);
+  for (auto& row : database.get_row_list()) {
+    row.set_site_origin_x(50000);
+    row.set_y(row.get_y() + 50000);
+    row.set_rect(row.get_ll_x() + 50000, row.get_ll_y() + 50000, row.get_ur_x() + 50000, row.get_ur_y() + 50000);
+  }
+  config.macro_placement_halo = 5.0;
+  config.macro_routing_halo = 0.0;
+  config.macro_adaptive_halo_spacing = false;
+  config.macro_dynamic_halo = false;
+
+  auto& master = addMaster(database, "MEM_LOCAL_PIN", 40000, 20000, true);
+  master.set_signal_pin_count(1);
+  InstancePinShape local_pin;
+  local_pin.set_pin_name("D");
+  local_pin.set_layer_name("MET4");
+  local_pin.set_rect(1000, 1000, 3000, 2000);
+  master.get_signal_pin_shapes().push_back(local_pin);
+
+  auto& macro = addCell(database, "u_auto_mem", "MEM_LOCAL_PIN");
+  macro.get_pin_shape_list().push_back(local_pin);
+
+  FPMP.placeMacros();
+  const auto& placed = database.get_instance_list().front();
+  check(placed.get_placed() && placed.get_x() >= 50000 && placed.get_y() >= 50000, "Auto-placed macro must reside inside core");
+  check(placed.get_pin_shape_list().size() == 1, "Auto-placed macro must preserve pin shape count");
+  const auto& pin = placed.get_pin_shape_list().front();
+  const auto& box = placed.get_bounding_rect();
+  check(pin.get_ll_x() >= box.get_ll_x() && pin.get_ur_x() <= box.get_ur_x() && pin.get_ll_y() >= box.get_ll_y()
+            && pin.get_ur_y() <= box.get_ur_y(),
+        "Auto-placed macro pin_shape_list must be transformed into placed die coordinates (not left near origin)");
+}
+
 }  // namespace ifp::mp
 
 int main()
@@ -672,6 +711,7 @@ int main()
     ifp::mp::testCornerEscapeUnfoldingFlow();
     ifp::mp::testBufferAccessUnfoldingFlow();
     ifp::mp::testDieUtilMacroCoreFit();
+    ifp::mp::testAutoPlacedMacroTransformsPinShapes();
   } catch (const std::exception& error) {
     std::cerr << "Macro placer test failed: " << error.what() << '\n';
     return EXIT_FAILURE;

@@ -54,5 +54,6 @@ bool testPDNVias(const std::string& directory);
 bool testPDNViaExport(const std::string& directory);
 bool testIOCore(const std::string& directory);
 bool testIOCoreMacroPerimeterChannel(const std::string& directory);
+bool testPDNRing(const std::string& directory);
 
 }  // namespace ifp

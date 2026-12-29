@@ -23,12 +23,48 @@
 #include <string>
 #include <vector>
 
+#include "Config.hpp"
 #include "Database.hpp"
 #include "FPHeader.hpp"
 #include "Logger.hpp"
 #include "PlanarCoord.hpp"
 
 namespace ifp {
+
+inline bool hasIOCellDefinition(const Config& config)
+{
+  return !config.io_cell_definition_file.empty() || (config.io_cell_definition.is_object() && !config.io_cell_definition.empty());
+}
+
+inline nlohmann::json resolveIOCellDefinitionJson(const Config& config, std::string* source_label = nullptr)
+{
+  if (!config.io_cell_definition_file.empty()) {
+    nlohmann::json resolved;
+    std::ifstream stream(config.io_cell_definition_file);
+    if (!stream.is_open()) {
+      FPLOG.error(Loc::current(), "Failed to open IO Cell definition file '", config.io_cell_definition_file, "'.");
+    }
+    try {
+      stream >> resolved;
+    } catch (const nlohmann::json::exception& error) {
+      FPLOG.error(Loc::current(), "Invalid IO cell definition '", config.io_cell_definition_file, "': ", error.what());
+    }
+    if (!resolved.is_object()) {
+      FPLOG.error(Loc::current(), "IO Cell definition '", config.io_cell_definition_file, "' root must be a JSON object.");
+    }
+    if (source_label != nullptr) {
+      *source_label = config.io_cell_definition_file;
+    }
+    return resolved;
+  }
+  if (!config.io_cell_definition.is_object()) {
+    FPLOG.error(Loc::current(), "IO Cell definition 'io_placer.io_cell.definition' must be a JSON object.");
+  }
+  if (source_label != nullptr) {
+    *source_label = "io_placer.io_cell.definition";
+  }
+  return config.io_cell_definition;
+}
 
 struct IOPadSourceSpec
 {
@@ -205,38 +241,25 @@ inline void validateIOPadSourceDuplicates(const std::vector<IOPadSourceDeclarati
   }
 }
 
-inline std::vector<IOPadSourceDeclaration> loadIOPadSourceDeclarations(const std::string& definition_file_path)
+inline std::vector<IOPadSourceDeclaration> parseIOPadSourceDeclarations(const nlohmann::json& root, const std::string& source_label)
 {
-  if (definition_file_path.empty()) {
-    FPLOG.error(Loc::current(), "io_cell.definition_file_path must not be empty for source_mode 'io_pads'.");
-  }
-  std::ifstream stream(definition_file_path);
-  if (!stream.is_open()) {
-    FPLOG.error(Loc::current(), "Failed to open IO Cell definition file '", definition_file_path, "'.");
-  }
-  nlohmann::json root;
-  try {
-    stream >> root;
-  } catch (const nlohmann::json::exception& error) {
-    FPLOG.error(Loc::current(), "Invalid IO cell definition '", definition_file_path, "': ", error.what());
-  }
   if (!root.is_object()) {
-    FPLOG.error(Loc::current(), "IO Cell definition '", definition_file_path, "' root must be a JSON object.");
+    FPLOG.error(Loc::current(), "IO Cell definition '", source_label, "' root must be a JSON object.");
   }
 
   std::vector<IOPadSourceDeclaration> declarations;
   std::set<std::string> seen_power_masters;
   auto parse_member = [&](const nlohmann::json& member_json) {
     if (!member_json.is_object()) {
-      FPLOG.error(Loc::current(), "IO Cell power member in '", definition_file_path, "' must be an object.");
+      FPLOG.error(Loc::current(), "IO Cell power member in '", source_label, "' must be an object.");
     }
     if (!member_json.contains("master") || !member_json["master"].is_string() || member_json["master"].get<std::string>().empty()) {
-      FPLOG.error(Loc::current(), "IO Cell power member in '", definition_file_path, "' must specify non-empty string 'master'.");
+      FPLOG.error(Loc::current(), "IO Cell power member in '", source_label, "' must specify non-empty string 'master'.");
     }
     const std::string master_name = member_json["master"].get<std::string>();
     const std::string context = "IO Cell power member '" + master_name + "'";
     if (!seen_power_masters.insert(master_name).second) {
-      FPLOG.error(Loc::current(), "Duplicate IO power member master '", master_name, "' in '", definition_file_path, "'.");
+      FPLOG.error(Loc::current(), "Duplicate IO power member master '", master_name, "' in '", source_label, "'.");
     }
     std::string pin_name;
     if (member_json.contains("pin") && !member_json["pin"].is_null()) {
@@ -262,24 +285,24 @@ inline std::vector<IOPadSourceDeclaration> loadIOPadSourceDeclarations(const std
 
   if (root.contains("power_members")) {
     if (!root["power_members"].is_array()) {
-      FPLOG.error(Loc::current(), "IO Cell definition 'power_members' in '", definition_file_path, "' must be an array.");
+      FPLOG.error(Loc::current(), "IO Cell definition 'power_members' in '", source_label, "' must be an array.");
     }
     for (const nlohmann::json& member_json : root["power_members"]) {
       parse_member(member_json);
     }
   } else if (root.contains("power_groups")) {
     if (!root["power_groups"].is_array()) {
-      FPLOG.error(Loc::current(), "IO Cell definition 'power_groups' in '", definition_file_path, "' must be an array.");
+      FPLOG.error(Loc::current(), "IO Cell definition 'power_groups' in '", source_label, "' must be an array.");
     }
     for (const nlohmann::json& group_json : root["power_groups"]) {
       if (!group_json.is_object()) {
-        FPLOG.error(Loc::current(), "IO Cell 'power_groups' entry in '", definition_file_path, "' must be an object.");
+        FPLOG.error(Loc::current(), "IO Cell 'power_groups' entry in '", source_label, "' must be an object.");
       }
       if (!group_json.contains("members")) {
         continue;
       }
       if (!group_json["members"].is_array()) {
-        FPLOG.error(Loc::current(), "IO Cell 'power_groups.members' in '", definition_file_path, "' must be an array.");
+        FPLOG.error(Loc::current(), "IO Cell 'power_groups.members' in '", source_label, "' must be an array.");
       }
       for (const nlohmann::json& member_json : group_json["members"]) {
         parse_member(member_json);
@@ -287,11 +310,42 @@ inline std::vector<IOPadSourceDeclaration> loadIOPadSourceDeclarations(const std
     }
   }
 
-  for (IOPadSourceDeclaration& extra : parseIOPadSourceList(root, definition_file_path)) {
+  for (IOPadSourceDeclaration& extra : parseIOPadSourceList(root, source_label)) {
     declarations.push_back(std::move(extra));
   }
-  validateIOPadSourceDuplicates(declarations, definition_file_path);
+  validateIOPadSourceDuplicates(declarations, source_label);
   return declarations;
+}
+
+inline std::vector<IOPadSourceDeclaration> loadIOPadSourceDeclarations(const std::string& definition_file_path)
+{
+  if (definition_file_path.empty()) {
+    FPLOG.error(Loc::current(), "io_cell.definition_file_path must not be empty for source_mode 'io_pads'.");
+  }
+  std::ifstream stream(definition_file_path);
+  if (!stream.is_open()) {
+    FPLOG.error(Loc::current(), "Failed to open IO Cell definition file '", definition_file_path, "'.");
+  }
+  nlohmann::json root;
+  try {
+    stream >> root;
+  } catch (const nlohmann::json::exception& error) {
+    FPLOG.error(Loc::current(), "Invalid IO cell definition '", definition_file_path, "': ", error.what());
+  }
+  return parseIOPadSourceDeclarations(root, definition_file_path);
+}
+
+inline std::vector<IOPadSourceDeclaration> loadIOPadSourceDeclarations(const Config& config, std::string* source_label_out = nullptr)
+{
+  if (!hasIOCellDefinition(config)) {
+    FPLOG.error(Loc::current(), "io_placer.io_cell requires 'definition' or 'definition_file_path' for source_mode 'io_pads'.");
+  }
+  std::string label;
+  const nlohmann::json root = resolveIOCellDefinitionJson(config, &label);
+  if (source_label_out != nullptr) {
+    *source_label_out = label;
+  }
+  return parseIOPadSourceDeclarations(root, label);
 }
 
 // Validates source layer existence, cell-local DBU bounds, and (when LEF pin shapes

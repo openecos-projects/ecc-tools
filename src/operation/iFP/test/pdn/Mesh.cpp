@@ -1500,6 +1500,7 @@ int main(int argc, char* argv[])
   passed = ifp::testPDNViaExport(directory) && passed;
   passed = ifp::testIOCore(directory) && passed;
   passed = ifp::testIOCoreMacroPerimeterChannel(directory) && passed;
+  passed = ifp::testPDNRing(directory) && passed;
   ifp::PDNGenerator::destroyInst();
   ifp::DataManager::destroyInst();
   ifp::Utility::destroyInst();

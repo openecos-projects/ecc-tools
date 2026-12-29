@@ -27,6 +27,8 @@ class PGRail
   // getter
   std::string& get_layer_name() { return _layer_name; }
   double get_width_micron() const { return _width_micron; }
+  bool has_extend_to_ring() const { return _extend_to_ring; }
+  const std::string& get_extend_to_ring_name() const { return _extend_to_ring_name; }
 
   // const getter
   const std::string& get_layer_name() const { return _layer_name; }
@@ -34,12 +36,20 @@ class PGRail
   // setter
   void set_layer_name(std::string layer_name) { _layer_name = layer_name; }
   void set_width_micron(double width_micron) { _width_micron = width_micron; }
+  void set_extend_to_ring(bool value) { _extend_to_ring = value; }
+  void set_extend_to_ring_name(std::string name)
+  {
+    _extend_to_ring_name = std::move(name);
+    _extend_to_ring = true;
+  }
 
   // function
 
  private:
   std::string _layer_name;
   double _width_micron = -1.0;
+  bool _extend_to_ring = false;
+  std::string _extend_to_ring_name;
 };
 
 }  // namespace ifp

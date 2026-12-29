@@ -292,6 +292,9 @@ inline bool extendStripeEnds(std::vector<PGSegment*>& line_segment_list, int32_t
 {
   bool covered = false;
   for (PGSegment* line_segment : line_segment_list) {
+    if (line_segment->get_type() == PGSegmentType::kRing) {
+      continue;
+    }
     if (line_segment->is_vertical()) {
       if (enclosure_ll_x < line_segment->get_ll_x() || line_segment->get_ur_x() < enclosure_ur_x || line_segment->get_ur_y() < enclosure_ll_y
           || enclosure_ur_y < line_segment->get_ll_y()) {
@@ -361,7 +364,7 @@ void extendStripesForVias(std::vector<PGSegment>& pg_segment_list, size_t& adjus
   };
   std::map<std::string, LayerStripeIndex> stripe_index_by_net_layer;
   for (PGSegment& pg_segment : pg_segment_list) {
-    if (!pg_segment.is_line() || pg_segment.get_type() == PGSegmentType::kFollowPin) {
+    if (!pg_segment.is_line() || pg_segment.get_type() == PGSegmentType::kFollowPin || pg_segment.get_type() == PGSegmentType::kRing) {
       continue;
     }
     const std::string pg_net_layer_key = FPUTIL.getString(pg_segment.get_net_name(), "|", pg_segment.get_layer_name());
@@ -538,6 +541,9 @@ size_t cutRuleSignature(const std::vector<idb::IdbLayerCut*>& cuts)
 // VIARULE GENERATE SPACING is a centre-to-centre pitch.
 std::pair<int32_t, int32_t> resolveCutPitch(idb::IdbLayerCut* cut, idb::IdbViaRuleGenerate* rule)
 {
+  if (cut == nullptr || rule == nullptr || rule->get_cut_rect() == nullptr) {
+    return {0, 0};
+  }
   const auto spacings = cut->get_spacings();
   const auto limits = cutSpacings(cut, spacings);
   const int32_t width = rule->get_cut_rect()->get_width();
@@ -899,7 +905,7 @@ std::pair<int32_t, int32_t> FPInterface::getPGViaCutPitch(const std::string& cut
     return {0, 0};
   }
   auto* cut = dynamic_cast<idb::IdbLayerCut*>(idb_layout->get_layers()->find_layer(cut_layer_name));
-  if (cut == nullptr) {
+  if (cut == nullptr || cut->get_via_rule() == nullptr || cut->get_via_rule()->get_cut_rect() == nullptr) {
     return {0, 0};
   }
   return resolveCutPitch(cut, cut->get_via_rule());
