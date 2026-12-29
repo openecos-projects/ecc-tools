@@ -29,7 +29,12 @@ if(UNIX AND NOT APPLE)
 endif()
 
 add_subdirectory(py_eccdb)
-target_link_libraries(ecc_py PRIVATE py_eccdb)
+target_link_libraries(ecc_py PRIVATE py_eccdb ecos_diag)
+
+if(BUILD_TESTING)
+    add_test(NAME native_python_diagnostics
+        COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/native_diagnostics_test.py" "$<TARGET_FILE_DIR:ecc_py>")
+endif()
 
 set_target_properties(ecc_py PROPERTIES
     INSTALL_RPATH "$ORIGIN/lib"

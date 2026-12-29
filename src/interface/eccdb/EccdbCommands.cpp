@@ -64,6 +64,7 @@
 #include "library/LibraryStore.h"
 #include "import/verilog/VerilogNetlistImportService.h"
 #include "tech/TechStore.h"
+#include "utility/logger/NativeOperation.hpp"
 
 namespace ecc::scripting {
 namespace {
@@ -86,7 +87,8 @@ using ConfigMap = std::map<std::string, std::any>;
   }
   std::ifstream input(path);
   if (!input) {
-    throw std::invalid_argument(std::string{purpose} + " cannot open JSON file: " + path.string());
+    throw ecos::diag::NativeArgumentError("artifact.missing", NativeOperation::nameOr("run_tool"),
+                                          std::string{purpose} + " cannot open JSON file: " + path.string());
   }
   try {
     Json value;
@@ -96,7 +98,8 @@ using ConfigMap = std::map<std::string, std::any>;
     }
     return value;
   } catch (const Json::exception& error) {
-    throw std::invalid_argument(std::string{purpose} + " contains invalid JSON (" + path.string() + "): " + error.what());
+    throw ecos::diag::NativeArgumentError("artifact.corrupt_or_stale", NativeOperation::nameOr("run_tool"),
+                                          std::string{purpose} + " contains invalid JSON (" + path.string() + "): " + error.what());
   }
 }
 
@@ -256,7 +259,11 @@ using ConfigMap = std::map<std::string, std::any>;
 {
   Json result = Json::object();
   for (auto it = options.begin(); it != options.end(); ++it) {
-    const std::string key = isFrontendKey(it.key()) ? undashed(it.key()) : configKey(it.key());
+    std::string key = isFrontendKey(it.key()) ? undashed(it.key()) : configKey(it.key());
+    if (tool == "emir" && key == "-supply_ground_pins")
+      key = "-supply_ground_nets";
+    if (tool == "sta" && key == "-include_input_pins")
+      key = "-input_pins";
     if (const auto existing = result.find(key);
         existing != result.end()
         && (*existing != it.value() || ((tool == "fp" || tool == "cts") && key == "-thread_number" && existing->type() != it->type()))) {
@@ -271,8 +278,8 @@ using ConfigMap = std::map<std::string, std::any>;
 {
   const Json config_root = readJsonFile(config, "EccDB tool configuration");
   const Json options_root = readOptions(options_json);
-  Json merged = canonicalizeToolOptions(toolSection(config_root, tool), "tool configuration");
-  const Json overrides = canonicalizeToolOptions(toolSection(options_root, tool), "tool options");
+  Json merged = canonicalizeToolOptions(toolSection(config_root, tool), "tool configuration", tool);
+  const Json overrides = canonicalizeToolOptions(toolSection(options_root, tool), "tool options", tool);
   for (auto it = overrides.begin(); it != overrides.end(); ++it) {
     merged[it.key()] = it.value();
   }
@@ -306,9 +313,9 @@ using ConfigMap = std::map<std::string, std::any>;
       result[key] = number == 0. ? 0. : number;
       continue;
     }
-    if (key == "-supply_ground_pins") {
+    if (key == "-supply_ground_nets") {
       if (!value.is_object() || !std::all_of(value.begin(), value.end(), [](const Json& item) { return item.is_string(); })) {
-        throw std::invalid_argument("EccDB option '-supply_ground_pins' must map pin names to supply or ground nets");
+        throw std::invalid_argument("EccDB option '-supply_ground_nets' must map supply nets to ground nets");
       }
       result[key] = value.get<std::map<std::string, std::string>>();
     } else if (key == "-allow_unmapped_pg_pins") {
@@ -746,8 +753,8 @@ void runEmir(eccdb::DatabaseContext& context, const Json& options)
   if (const auto* value = findValue(options, "em_violation_threshold_percent")) {
     config.em_violation_threshold_percent = jsonDouble(*value, "em_violation_threshold_percent");
   }
-  if (const auto* value = findValue(options, "supply_ground_pins")) {
-    config.supply_ground_pins = value->get<std::map<std::string, std::string>>();
+  if (const auto* value = findValue(options, "supply_ground_nets")) {
+    config.supply_ground_nets = value->get<std::map<std::string, std::string>>();
   }
   config.allow_unmapped_pg_pins = boolOption(options, "allow_unmapped_pg_pins");
   if (findValue(options, "add_ploc_from_top_def")) {
@@ -935,6 +942,9 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
   const Json options = mergedToolOptions(config, tool, options_json);
   auto native_options = options;
   if (tool == "sta") {
+    // Python timing reports include intermediate inputs by default.
+    if (!native_options.contains("-input_pins") || native_options.at("-input_pins").is_null())
+      native_options["-input_pins"] = true;
     // ChipCompiler passes the corner-level inputs separately.
     native_options.erase("-liberty");
     native_options.erase("-signoff");

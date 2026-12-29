@@ -62,7 +62,7 @@ struct Config
 
   SolverConfig solver;
 
-  // The ECCDB command layer still uses this spelling. Values are DEF net pairs.
+  // Compatibility spelling for older C++ callers. Values are DEF net pairs.
   std::map<std::string, std::string> supply_ground_pins;
 };
 

@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
+#include "../py_native_operation.h"
 #include "EccdbCommands.h"
 #include "binary/v3/BinaryV3Archive.h"
 #include "bindings.h"
@@ -50,6 +51,7 @@ py::list checkRegions(Database& db, const std::vector<Region>& boxes, const std:
   auto owner = db.sessionHandle();
   std::string reports;
   {
+    ecc::NativeOperation scope("check_global_route_regions");
     py::gil_scoped_release release;
     reports = ecc::scripting::checkGlobalRouteRegions(owner->context(), config.value_or(fs::path{}), json, boxes, export_maps);
   }
@@ -61,7 +63,7 @@ py::object checkRegion(Database& db, const Region& box, const std::optional<fs::
   return checkRegions(db, {box}, config, options, false)[0];
 }
 
-py::object runTool(Database& db, const std::string& tool, const std::optional<fs::path>& config, const py::object& options)
+py::object invokeTool(Database& db, const std::string& tool, const std::optional<fs::path>& config, const py::object& options)
 {
   const auto json = optionsJson(options);
   db.checkAccess();
@@ -84,6 +86,11 @@ py::object runTool(Database& db, const std::string& tool, const std::optional<fs
   return py::none();
 }
 
+py::object runTool(Database& db, const std::string& tool, const std::optional<fs::path>& config, const py::object& options)
+{
+  return nativeOperation("run_tool", [&] { return invokeTool(db, tool, config, options); });
+}
+
 }  // namespace
 
 void bindTools(py::module_& module, DatabaseClass& db)
@@ -102,8 +109,10 @@ void bindTools(py::module_& module, DatabaseClass& db)
   tools.emplace_back("ifp");
   for (const auto& name : tools) {
     const auto method = "run_" + name;
-    const auto call = [tool = name == "ifp" ? "fp" : name](Database& database, const std::optional<fs::path>& config,
-                                                           const py::object& options) { return runTool(database, tool, config, options); };
+    const auto call = [method, tool = name == "ifp" ? "fp" : name](Database& database, const std::optional<fs::path>& config,
+                                                                 const py::object& options) {
+      return nativeOperation(method, [&] { return invokeTool(database, tool, config, options); });
+    };
     module.def(method.c_str(), call, "database"_a, "config"_a = "", "options"_a = py::none());
     db.def(method.c_str(), call, "config"_a = "", "options"_a = py::none());
   }

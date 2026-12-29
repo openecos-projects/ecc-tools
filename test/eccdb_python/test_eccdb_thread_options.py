@@ -65,14 +65,23 @@ def test_run_fp_rejects_mixed_type_thread_aliases(db, tmp_path):
 @pytest.mark.parametrize("include_thread_number", [False, True], ids=["omitted", "null"])
 def test_run_fp_with_thread_override(lefs, tmp_path, openmp, include_thread_number):
     assert eccdb.NATIVE_THREAD_OVERRIDES is True
-    db = eccdb.Database.open_lef_verilog(lefs, FIXTURE / "reference.v", "top")
+    tech = tmp_path / "io.lef"
+    tech.write_text(lefs[0].read_text().replace("END LIBRARY", """LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.200 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+END M2
+END LIBRARY"""))
+    db = eccdb.Database.open_lef_verilog([tech, lefs[1]], FIXTURE / "reference.v", "top")
     settings = json.loads((GCD_CONFIG / "floorplan_ecc.json").read_text())
     settings["ifp"].pop("thread_number")
     if include_thread_number:
         settings["ifp"]["thread_number"] = None
     settings["macro_placer"]["file_path"] = ""
     settings["die_builder"].update(mode="die_size", site_name="CORE")
-    settings["io_placer"]["io_layer_list"] = ["M1"]
+    settings["io_placer"]["io_layer_list"] = ["M1", "M2"]
     config = tmp_path / "fp.json"
     config.write_text(json.dumps(settings))
 
@@ -234,6 +243,9 @@ def test_cts_rejects_non_integer_worker_count_before_loading_liberty(db, tmp_pat
     ("options", "invalid"),
     [
         ({}, None),
+        ({"include_input_pins": True}, None),
+        ({"-input_pins": False}, None),
+        ({"input_pins": True, "-include_input_pins": False}, "conflicting aliases"),
         *[
             ({"-small_net_limit_ps": value}, None)
             for value in (None, "", 0, -0.0, "1e-320", "3.5")

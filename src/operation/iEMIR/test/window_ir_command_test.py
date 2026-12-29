@@ -153,9 +153,10 @@ def main():
             assert "SUPPLY_PAIR_MISSING" in str(error), error
         else:
             raise AssertionError("accepted a missing return net")
-        # The ECCDB wrapper still spells this option supply_ground_pins.
         # The pair must refer to DEF nets, even though the cell pins are VP and VG.
-        run("blank_ground.tsv", "paired", ploc_files=ploc, supply_ground_pins={"VDD": "VSS"})
+        run("blank_ground.tsv", "paired", ploc_files=ploc, supply_ground_nets={"VDD": "VSS"})
+        run("blank_ground.tsv", "alias", ploc_files=ploc, supply_ground_pins={"VDD": "VSS"})
+        assert source_counts(root / "alias") == {"VDD": 1, "VSS": 1}
         assert source_counts(root / "paired") == {"VDD": 1, "VSS": 1}
         run("2.tsv", "file", ploc_files=ploc)
         assert source_counts(root / "file") == {"VDD": 1, "VSS": 1}
