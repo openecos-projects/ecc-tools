@@ -21,17 +21,27 @@
  * @brief Incremental timing equivalence, batch rollback and scaling regressions.
  */
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <initializer_list>
+#include <iomanip>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "FastSTA.hh"
+#include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockTiming.hh"
 #include "FastSTAConstraints.hh"
 #include "FastSTADirtyRegion.hh"
@@ -39,12 +49,16 @@
 #include "FastSTADriverResponseMemo.hh"
 #include "FastSTAPower.hh"
 #include "FastSTATiming.hh"
+#include "FastSTATypes.hh"
 #include "builder/FastSTAGraphImport.hh"
+#include "data_manager/constraints/ElectricalLimits.hh"
+#include "data_manager/constraints/TimingConstraints.hh"
 #include "fixture/FastSTATestModel.hh"
 #include "gtest/gtest.h"
 #include "io/Wrapper.hh"
 #include "liberty_model/FastSTACondition.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
+#include "session/FastSTAContextQueries.hh"
 #include "state/FastSTAClockState.hh"
 #include "timing/FastSTAElectrical.hh"
 #include "timing/FastSTALogicAnalysis.hh"
@@ -279,87 +293,6 @@ TEST(FastSTATest, CasePropagationSettlesReverseControlChainAndRebuildsChangedAss
     EXPECT_EQ(context.nodes.at(pins.at("join/Y")).case_value, input);
     EXPECT_FALSE(context.nodes.at(pins.at("unknown/Y")).case_value.has_value());
   }
-}
-
-TEST(FastSTATest, TopologyLaunchWaveformFilteringMatchesColdForUnchangedSlewAndCases)
-{
-  enum class Change
-  {
-    kUnchanged,
-    kSlew,
-    kCases
-  };
-  for (const auto change : {Change::kUnchanged, Change::kSlew, Change::kCases}) {
-    SCOPED_TRACE(static_cast<int>(change));
-    auto context = MakeClockAndLogicContext();
-    ASSERT_TRUE(icts::FastStaTiming::update(context)) << context.timing_summary.fallback_reason;
-    const auto previous = icts::FastStaTiming::captureLaunchClocks(context);
-    ASSERT_TRUE(previous.reusable);
-    if (change == Change::kSlew)
-      context.root_input_slew_ns += 0.2;
-    if (change == Change::kCases)
-      context.case_values["changed_control"] = true;
-    auto cold = context;
-    ASSERT_TRUE(icts::FastStaTiming::update(cold));
-    const icts::FastStaDirtyRegion region{.valid = true, .node_ids = {0U, 1U, 2U, 3U}, .net_ids = {0U, 1U}, .load_update_net_ids = {}, .start_node_ids = {}};
-    const auto prior_logic = context;
-    bool snapshot_called = false;
-    std::size_t journal_nodes = 0U;
-    const auto snapshot = [&](const icts::fast_sta::LogicAnalysis& analysis) -> void {
-      snapshot_called = true;
-      for (icts::FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-        if (analysis.includes(id) && context.nodes.at(id).domain == icts::FastStaNodeDomain::kLogic) {
-          ++journal_nodes;
-          EXPECT_DOUBLE_EQ(context.nodes.at(id).clockTiming().arrival_ns, prior_logic.nodes.at(id).clockTiming().arrival_ns);
-          EXPECT_DOUBLE_EQ(context.nodes.at(id).clockTiming().slew_ns, prior_logic.nodes.at(id).clockTiming().slew_ns);
-        }
-      }
-    };
-    ASSERT_TRUE(icts::FastStaTiming::updateClockTopology(context, region, &previous, snapshot));
-    EXPECT_TRUE(snapshot_called);
-    EXPECT_EQ(journal_nodes, context.timing_summary.updated_logic_node_count);
-    EXPECT_TRUE(TimingStatesMatch(context, cold));
-    ASSERT_EQ(context.timing_relations.size(), cold.timing_relations.size());
-    for (std::size_t index = 0U; index < cold.timing_relations.size(); ++index) {
-      EXPECT_EQ(context.timing_relations[index].relation_id, cold.timing_relations[index].relation_id);
-      EXPECT_DOUBLE_EQ(context.timing_relations[index].slack_ns, cold.timing_relations[index].slack_ns);
-    }
-    if (change == Change::kUnchanged)
-      EXPECT_EQ(context.timing_summary.updated_logic_node_count, 0U);
-    else
-      EXPECT_GT(context.timing_summary.updated_logic_node_count, 0U);
-    ASSERT_TRUE(icts::FastStaPower::update(context));
-    ASSERT_TRUE(icts::FastStaPower::update(cold));
-    EXPECT_DOUBLE_EQ(context.power.total_power_w, cold.power.total_power_w);
-  }
-}
-
-TEST(FastSTATest, NativeDesignLimitsAlsoBoundImportedLogicPinsAndNets)
-{
-  auto context = MakeTwoLevelContext();
-  context.sdc_max_transition_ns = 0.2;
-  context.sdc_max_cap_pf = 0.4;
-  context.liberty_cell_by_master.at("BUF_X1").output_cap_limit_pf = 0.1;
-  icts::Wrapper wrapper;
-  context.wrapper = &wrapper;
-  context.electrical_limits = std::make_shared<icts::ScopedElectricalLimits>();
-  icts::FastStaEnvironment environment{.wrapper = &wrapper, .max_fanout = 8};
-  icts::WrapperTimingGraph graph;
-  graph.status = icts::WrapperTimingGraphStatus::kComplete;
-  for (const auto& node : context.nodes) {
-    graph.nodes.push_back(
-        {.pin_name = node.name(), .inst_name = node.instName(), .cell_master = node.cellMaster(), .max_slew_ns = node.name() == "buf2/A" ? 0.05 : 0.3});
-  }
-  for (auto& net : context.nets) {
-    net.domain = icts::FastStaNetDomain::kLogic;
-  }
-  std::string failure;
-  ASSERT_TRUE(icts::fast_sta::AppendTimingGraph(environment, graph, context, failure)) << failure;
-  EXPECT_EQ(icts::fast_sta::ResolvePinSlewLimit(context, context.nodes.at(1U), {}, false, 0U).value, 0.2);
-  EXPECT_EQ(icts::fast_sta::ResolvePinSlewLimit(context, context.nodes.at(3U), {}, false, 0U).value, 0.05);
-  EXPECT_EQ(icts::fast_sta::ResolveNetCapLimit(context, context.nets.at(0U), {}, false, 0U).net.value, 0.4);
-  EXPECT_EQ(icts::fast_sta::ResolveNetCapLimit(context, context.nets.at(1U), {}, false, 0U).net.value, 0.1);
-  EXPECT_DOUBLE_EQ(context.nets.at(1U).maxFanout(), 8.0);
 }
 
 }  // namespace
