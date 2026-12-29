@@ -4,6 +4,7 @@
 #include "FPInterfaceEccdbDetail.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -100,6 +101,11 @@ void eccdb_detail::importRoutingLayers(const eccdb::PhysicalDesignService& physi
     target.set_offset_y(source.offset_y);
     target.set_min_width(source.min_width > 0 ? source.min_width : source.width);
     target.set_max_width(source.max_width);
+    target.set_wire_width(source.width > 0 ? source.width : target.get_min_width());
+    const auto positive = [](double value) { return std::isfinite(value) && value > 0 ? value : 0.0; };
+    target.set_resistance_per_sq(positive(source.resistance));
+    target.set_capacitance_per_sq_um(positive(source.capacitance));
+    target.set_edge_capacitance_per_um(positive(source.edge_capacitance));
     target.set_min_area(std::max<int64_t>(source.area, 0));
     importSpacing(physical, layer, target);
     target.set_prefer_track_offset(source.direction == eccdb::TechRoutingDirection::kHorizontal ? source.offset_y : source.offset_x);

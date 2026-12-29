@@ -90,15 +90,26 @@ void DataManager::buildConfig()
   _config.pg_temp_directory_path = _config.temp_directory_path + "pdn_generator/";
   _config.pp_temp_directory_path = _config.temp_directory_path + "phy_placer/";
 
-  FPUTIL.removeDir(_config.temp_directory_path);
   FPUTIL.createDir(_config.temp_directory_path);
-  FPUTIL.createDirByFile(_config.log_file_path);
-  FPUTIL.createDir(_config.dm_temp_directory_path);
-  FPUTIL.createDir(_config.db_temp_directory_path);
-  FPUTIL.createDir(_config.ip_temp_directory_path);
-  FPUTIL.createDir(_config.mp_temp_directory_path);
-  FPUTIL.createDir(_config.pg_temp_directory_path);
-  FPUTIL.createDir(_config.pp_temp_directory_path);
+  for (const auto* managed : {&_config.dm_temp_directory_path, &_config.db_temp_directory_path, &_config.ip_temp_directory_path,
+                              &_config.mp_temp_directory_path, &_config.pg_temp_directory_path, &_config.pp_temp_directory_path}) {
+    // Drop the trailing slash so a symlink is removed as an entry and never traversed.
+    const auto path = std::filesystem::path(*managed).parent_path();
+    if (managed == &_config.pg_temp_directory_path && _config.pg_source_mode == PGSourceMode::kExternal
+        && std::filesystem::is_directory(std::filesystem::symlink_status(path))) {
+      // External power.ploc belongs to the caller, including across initFP.
+      for (const auto& entry : std::filesystem::directory_iterator(path)) {
+        if (entry.path().filename() != "power.ploc") std::filesystem::remove_all(entry.path());
+      }
+    } else {
+      std::filesystem::remove_all(path);
+    }
+    FPUTIL.createDir(path.string());
+  }
+  const auto log_status = std::filesystem::symlink_status(_config.log_file_path);
+  if (std::filesystem::exists(log_status) && (!std::filesystem::is_regular_file(log_status) || std::filesystem::hard_link_count(_config.log_file_path) != 1)) {
+    FPLOG.error(Loc::current(), "Cannot truncate '", _config.log_file_path, "' safely.");
+  }
   FPLOG.openLogFileStream(_config.log_file_path);
 }
 
@@ -168,8 +179,7 @@ void DataManager::printConfig()
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "thread_number");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), _config.thread_number);
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "macro_placer");
-  FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "placement_halo: ", _config.macro_placement_halo,
-             ", routing_halo: ", _config.macro_routing_halo);
+  FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "placement_halo: ", _config.macro_placement_halo, ", routing_halo: ", _config.macro_routing_halo);
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "input_path: ", _config.input_macro_path);
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "die");
@@ -195,9 +205,15 @@ void DataManager::printConfig()
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "input_path: ", _config.input_io_pin_path);
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "io_placer");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "mode: ", GetIOPlacerModeName()(_config.io_placer_mode));
+  const std::string def_label
+      = !_config.io_cell_definition_file.empty() ? _config.io_cell_definition_file : (!_config.io_cell_definition.empty() ? "<inline>" : "");
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "io_cell_mode: ", GetPlacementModeName()(_config.io_cell_mode),
-             ", placement_file: ", _config.io_cell_file, ", definition_file: ", _config.io_cell_definition_file,
+             ", placement_file: ", _config.io_cell_file, ", definition_file: ", def_label,
              ", power_spacing: ", _config.io_cell_power_spacing_micron,
+             ", max_signals_per_group: ", _config.io_cell_power_max_signals_per_group,
+             ", min_groups_per_side: ", _config.io_cell_power_min_groups_per_side,
+             ", vss_filler: ",
+             _config.io_cell_vss_filler.enable ? (_config.io_cell_vss_filler.master.empty() ? "auto" : _config.io_cell_vss_filler.master) : "false",
              ", auto_resize: ", _config.io_cell_auto_resize ? "true" : "false");
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "pg_connect_list");
@@ -232,21 +248,22 @@ void DataManager::printConfig()
       }
       std::string result = "{";
       for (size_t i = 0; i < names.size(); ++i) {
-        if (i != 0) result += " ";
+        if (i != 0)
+          result += " ";
         result += names[i];
       }
       return result + "}";
     };
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "io_core_connect: nets=", join_names(_config.pg_io_core_connect.nets),
-               ", pin_layers=", join_names(_config.pg_io_core_connect.pin_layers),
-               ", min_contacts=", _config.pg_io_core_connect.min_contacts_per_port,
+               ", pin_layers=", join_names(_config.pg_io_core_connect.pin_layers), ", min_contacts=", _config.pg_io_core_connect.min_contacts_per_port,
                ", bridge_min_spacing_micron=", _config.pg_io_core_connect.bridge_min_spacing_micron,
                ", fail_on_unresolved=", _config.pg_io_core_connect.fail_on_unresolved);
   }
   if (!_config.pg_required_net_list.empty()) {
     std::string required_names = "{";
     for (size_t i = 0; i < _config.pg_required_net_list.size(); ++i) {
-      if (i != 0) required_names += " ";
+      if (i != 0)
+        required_names += " ";
       required_names += _config.pg_required_net_list[i];
     }
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "required_nets: ", required_names, "}");
@@ -258,6 +275,25 @@ void DataManager::printConfig()
   for (PGStripe& pg_stripe : _config.pg_stripe_list) {
     FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "stripe: ", pg_stripe.get_layer_name(), ", width: ", pg_stripe.get_width_micron(),
                ", pitch: ", pg_stripe.get_pitch_micron(), ", offset: ", pg_stripe.get_offset_micron());
+  }
+  for (const PGRing& pg_ring : _config.pg_ring_list) {
+    std::string layers_desc = "{";
+    for (size_t idx = 0; idx < pg_ring.get_layers().size(); ++idx) {
+      if (idx != 0) {
+        layers_desc += ", ";
+      }
+      const auto& layer = pg_ring.get_layers()[idx];
+      layers_desc += layer.routing_layer_name + "(w=" + std::to_string(layer.width_micron);
+      if (layer.has_spacing) {
+        layers_desc += ",s=" + std::to_string(layer.spacing_micron);
+      }
+      layers_desc += ")";
+    }
+    layers_desc += "}";
+    const auto& offs = pg_ring.get_offsets_micron();
+    FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(2), "ring: ", pg_ring.get_name(), ", layers: ", layers_desc,
+               ", offset_mode: ", pg_ring.get_offset_mode() == PGRingOffsetMode::kCore ? "core" : "pad", ", offsets: {", offs[0], " ", offs[1], " ", offs[2],
+               " ", offs[3], "}");
   }
 
   FPLOG.info(Loc::current(), FPUTIL.getSpaceByTabNum(1), "phy_insert");

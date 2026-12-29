@@ -48,6 +48,10 @@ class EccdbFpSource final : public FPDesignSource {
  public:
   EccdbFpSource(FPInterface& interface, eccdb::DatabaseContext* context, bool macro_only = false)
       : _interface(&interface), _database_context(context), _macro_only(macro_only) {}
+  bool loadMacroPinShapes(Instance& instance) override;
+  bool hasExistingPGRouting(const std::string& name) override;
+  std::vector<RetainedObstacle> retainedRoutingObstacles(const std::set<std::string>& replaced_special_nets) override;
+  std::pair<int32_t, int32_t> pgViaCutPitch(const std::string& name) override;
   void clearCaches() override;
   std::vector<PGDesignCutObstacle> designCutObstacles(const std::set<std::string>& replaced_special_nets) override;
   PGCutSpacingRule cutLayerSpacingRule(const std::string& cut_layer) override;

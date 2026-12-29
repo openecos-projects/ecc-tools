@@ -10,10 +10,7 @@ add_library(ifp_logger
     ${IFP_TOOLKIT}/logger/Logger.cpp
 )
 
-target_link_libraries(ifp_logger
-    PUBLIC
-    ifp_data_manager
-)
+target_link_libraries(ifp_logger PUBLIC ecos_diag)
 
 target_include_directories(ifp_logger
     PUBLIC

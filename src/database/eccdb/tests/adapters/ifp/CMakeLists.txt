@@ -34,6 +34,7 @@ gtest_discover_tests(ifp_native_adapter_test
 
 add_executable(test_ifp_pdn_generator
   pdn/Mesh.cpp
+  pdn/Ring.cpp
   pdn/Repair.cpp
   pdn/Vias.cpp
   pdn/IOCore.cpp
@@ -42,9 +43,23 @@ add_executable(test_ifp_pdn_generator
 target_compile_features(test_ifp_pdn_generator PRIVATE cxx_std_20)
 target_link_libraries(test_ifp_pdn_generator PRIVATE
   ifp_interface ifp_pdn_generator ifp_toolkit eccdb_ifp_adapter eccdb_core eccdb_database_owner
+  eccdb_lef_import eccdb_def_import eccdb_def_export
 )
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/test_pdn_generator)
 add_test(NAME test_ifp_pdn_generator
   COMMAND test_ifp_pdn_generator ${CMAKE_CURRENT_BINARY_DIR}/test_pdn_generator/pdn_generator
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/test_pdn_generator
 )
+
+add_executable(test_ifp_io_placer IOPlacerTest.cpp)
+target_link_libraries(test_ifp_io_placer PRIVATE
+  ifp_interface ifp_io_placer ifp_toolkit eccdb_ifp_adapter eccdb_core eccdb_database_owner
+)
+add_test(NAME test_ifp_io_placer COMMAND test_ifp_io_placer ${CMAKE_CURRENT_BINARY_DIR}/io_placer)
+
+add_executable(test_ifp_config ConfigTest.cpp)
+target_link_libraries(test_ifp_config PRIVATE
+  ifp_interface ifp_toolkit eccdb_ifp_adapter eccdb_core eccdb_database_owner
+  eccdb_lef_import eccdb_def_import eccdb_def_export
+)
+add_test(NAME test_ifp_config COMMAND test_ifp_config ${CMAKE_CURRENT_BINARY_DIR}/config)

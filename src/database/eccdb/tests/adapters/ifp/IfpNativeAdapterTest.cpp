@@ -62,6 +62,10 @@ class CountingDesignSource final : public ifp::FPDesignSource
  public:
   explicit CountingDesignSource(std::shared_ptr<SourceLifecycleState> state) : _state(std::move(state)) {}
 
+  bool loadMacroPinShapes(ifp::Instance&) override { return false; }
+  bool hasExistingPGRouting(const std::string&) override { return false; }
+  std::vector<ifp::RetainedObstacle> retainedRoutingObstacles(const std::set<std::string>&) override { return {}; }
+  std::pair<int32_t, int32_t> pgViaCutPitch(const std::string&) override { return {}; }
   void clearCaches() override {}
   std::vector<ifp::PGDesignCutObstacle> designCutObstacles(const std::set<std::string>&) override { return {}; }
   ifp::PGCutSpacingRule cutLayerSpacingRule(const std::string&) override { return {}; }
@@ -921,6 +925,53 @@ TEST_F(IfpNativeAdapterTest, WrapsAndWritesFloorplanInstanceAndPowerGridNatively
   EXPECT_EQ(design.routingStorage().wires(vdd).size(), 2u);
 }
 
+TEST_F(IfpNativeAdapterTest, RegeneratedRingReplacesSpecialRoutingAndRetainsFixedRegularWires)
+{
+  const auto signal = eccdb::ConnectivityService{context}.createNet({.name = "SIG"}, false);
+  eccdb::RoutingService routing{context};
+  auto add_wire = [&](eccdb::DesignWireStatus status, int32_t y) {
+    const auto wire = routing.createWire({.net = signal, .status = status});
+    static_cast<void>(routing.createShape(
+        wire, {.wire = wire, .layer = routing_layer,
+               .geometry = eccdb::DesignRouteSegment{.begin = {.position = {10, y}}, .end = {.position = {90, y}}}}));
+  };
+  add_wire(eccdb::DesignWireStatus::kCover, 30);
+  add_wire(eccdb::DesignWireStatus::kFixed, 50);
+  add_wire(eccdb::DesignWireStatus::kRouted, 70);
+  static_cast<void>(design.routingStorage().appendNetShape(
+      vdd, eccdb::DesignNetRectangle{.layer = routing_layer, .rectangle = {20, 20, 40, 40}}));
+  FPI.wrapDatabase();
+  EXPECT_TRUE(FPI.hasExistingPGRouting("VDD"));
+  EXPECT_TRUE(FPI.hasExistingPGRouting("SIG"));
+  EXPECT_FALSE(FPI.hasExistingPGRouting("MISSING"));
+  EXPECT_EQ(FPI.getRetainedRoutingObstacles().size(), 4u);
+  auto retained = FPI.getRetainedRoutingObstacles({"VDD"});
+  ASSERT_EQ(retained.size(), 2u);
+  std::ranges::sort(retained, {}, &ifp::RetainedObstacle::ll_y);
+  EXPECT_EQ(retained[0].ll_y, 25);
+  EXPECT_EQ(retained[1].ll_y, 45);
+  EXPECT_TRUE(retained[0].net_name.empty());
+
+  auto& db = FPDM.getDatabase();
+  db.get_pg_net_list().front().set_generated(true);
+  auto& bar = db.get_pg_segment_list().emplace_back();
+  bar.set_net_name("VDD");
+  bar.set_type(ifp::PGSegmentType::kRing);
+  bar.set_layer_name("M1");
+  bar.set_start_coord(20, 80);
+  bar.set_end_coord(80, 80);
+  bar.set_width(10);
+  bar.set_generated(true);
+  std::vector<ifp::PGSegment*> lines{&bar};
+  EXPECT_FALSE(FPI.adjustLineSegmentByViaEnclosure(lines, 15, 76, 25, 84));
+  EXPECT_EQ(bar.get_start_x(), 20);
+  FPI.output();
+  EXPECT_TRUE(design.routingStorage().netShapes(vdd).empty());
+  EXPECT_EQ(design.routingStorage().wires(vdd).size(), 1u);
+  EXPECT_EQ(design.routingStorage().wires(signal).size(), 3u);
+  EXPECT_NE(eccdb::DefDesignExporter{design}.exportText().find("+ SHAPE RING"), std::string::npos);
+}
+
 TEST_F(IfpNativeAdapterTest, WritesGeneratedPowerShapeSemanticsToDef)
 {
   ASSERT_NO_THROW(FPI.wrapDatabase());
@@ -1060,6 +1111,37 @@ TEST_F(IfpNativeAdapterTest, HonorsConfiguredCornerMasterOnlyInIoCellMode)
   const auto& cells = FPDM.getDatabase().get_cell_master_map();
   EXPECT_TRUE(cells.at("RING_CORNER").get_corner());
   EXPECT_FALSE(cells.at("RING_CORNER_ALT").get_corner());
+}
+
+TEST_F(IfpNativeAdapterTest, InlineCornerAndScopedSupplyRulesUseActualMasterTerminals)
+{
+  static_cast<void>(library.cellMasterStorage().createCellMaster(
+      {.name = "EDGE", .type = eccdb::LibraryCellMasterType::kPad, .width = 10, .height = 10}));
+  auto& config = FPDM.getConfig();
+  config.io_placer_mode = ifp::IOPlacerMode::kIOCell;
+  config.io_cell_definition = {{"corner", {{"master", "EDGE"}}}};
+  config.core_ground_net = "CORE_GND";
+  config.pg_required_net_list = {"REQUIRED"};
+  auto add = [&](const char* net, const char* instance, const char* pin) {
+    auto& rule = config.pg_connect_list.emplace_back();
+    rule.set_net_name(net);
+    rule.set_net_type(ifp::PGNetType::kPower);
+    rule.set_pin_name(pin);
+    rule.set_instance_pattern(instance);
+    rule.set_master_pattern("CORE?ELL");
+  };
+  add("MATCH", "u[0-3]", "VDD");
+  add("NO_INSTANCE", "pad*", "VDD");
+  add("NO_TERMINAL", "u*", "UNUSED");
+  add("REQUIRED", "pad*", "VDD");
+  FPI.wrapDatabase();
+  const auto& netlist = design.netlistStorage();
+  EXPECT_TRUE(FPDM.getDatabase().get_cell_master_map().at("EDGE").get_corner());
+  EXPECT_TRUE(netlist.findRegularNet("MATCH"));
+  EXPECT_TRUE(netlist.findRegularNet("REQUIRED"));
+  EXPECT_FALSE(netlist.findRegularNet("NO_INSTANCE"));
+  EXPECT_FALSE(netlist.findRegularNet("NO_TERMINAL"));
+  EXPECT_EQ(netlist.net(netlist.findRegularNet("CORE_GND")).use, eccdb::DesignSignalUse::kGround);
 }
 
 TEST_F(IfpNativeAdapterTest, ChecksIoCellDefinitionBeforeCreatingSupplyNets)
@@ -1241,6 +1323,17 @@ TEST_F(IfpNativeAdapterTest, WrapsMacroPortsAndWritesRouteHalo)
   EXPECT_EQ(unplaced_shape.get_ll_y(), 2);
   EXPECT_EQ(unplaced_shape.get_ur_x(), 5);
   EXPECT_EQ(unplaced_shape.get_ur_y(), 6);
+
+  placed_macro->set_coord(10, 20);
+  placed_macro->set_orient(ifp::PlacementOrientation::kN);
+  FPI.refreshPlacedMacroPinShapes(*placed_macro, true);
+  ASSERT_EQ(placed_macro->get_pin_shape_list().size(), 1u);
+  EXPECT_EQ(placed_macro->get_pin_shape_list().front().get_ll_x(), 11);
+  EXPECT_EQ(placed_macro->get_pin_shape_list().front().get_ll_y(), 22);
+  placed_macro->set_coord(50, 40);
+  placed_macro->set_orient(ifp::PlacementOrientation::kE);
+  FPI.refreshPlacedMacroPinShapes(*placed_macro, true);
+  EXPECT_EQ(placed_macro->get_pin_shape_list().front().get_ll_x(), 52);
 
   // The placed macro bounds are (50,40)-(60,60) after E orientation.
   placed_macro->get_routing_halo_rect().set_rect(45, 35, 65, 65);
@@ -2640,6 +2733,15 @@ TEST_F(IfpNativeAdapterTest, CutPortsRotateViaCentersAndClipComponentBlockages)
   EXPECT_EQ(db.get_track_list().front().get_y_pitch(), 20);
 }
 
+TEST_F(IfpNativeAdapterTest, ViaPitchRequiresCutLayerAndGenerateRule)
+{
+  static_cast<void>(technology.createCutLayer({.name = "NO_RULE"}, {.width = 2}));
+  FPI.wrapDatabase();
+  EXPECT_EQ(FPI.getPGViaCutPitch("NO_RULE"), std::make_pair(0, 0));
+  EXPECT_EQ(FPI.getPGViaCutPitch("M1"), std::make_pair(0, 0));
+  EXPECT_EQ(FPI.getPGViaCutPitch("MISSING"), std::make_pair(0, 0));
+}
+
 TEST_F(IfpNativeAdapterTest, GeneratedViaSpacingUsesCenterPitch)
 {
   const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 2});
@@ -2658,6 +2760,7 @@ TEST_F(IfpNativeAdapterTest, GeneratedViaSpacingUsesCenterPitch)
   via.set_type(ifp::PGSegmentType::kVia);
   via.set_bottom_layer_name("M1");
   via.set_top_layer_name("M2");
+  EXPECT_EQ(FPI.getPGViaCutPitch("V1"), std::make_pair(6, 6));
   via.set_via_width(12);
   via.set_via_height(12);
   via.set_start_coord(40, 10);

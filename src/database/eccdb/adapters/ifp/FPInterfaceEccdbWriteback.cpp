@@ -28,6 +28,7 @@
 
 #include "DataManager.hpp"
 #include "IOCellPlacer.hpp"
+#include "IOPadSource.hpp"
 #include "Logger.hpp"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
@@ -202,7 +203,8 @@ eccdb::DesignInstanceId requireInstance(const eccdb::PhysicalDesignService& phys
 
 bool isIoRingCell(std::string_view name) noexcept
 {
-  return name.starts_with("IO_FILL_") || name.starts_with("IO_CORNER_") || name.starts_with("IO_POWER_");
+  return name.starts_with("IO_FILL_") || name.starts_with("IO_CORNER_") || name.starts_with("IO_POWER_")
+         || name.starts_with("IO_RING_") || name.starts_with("IO_BOND_");
 }
 
 bool isEndcapOrTap(std::string_view name) noexcept
@@ -528,17 +530,43 @@ eccdb::DesignBlockPin supplyBlockPin(const eccdb::PhysicalDesignService& physica
           .rectangles = {{.layer = eccdb::TechLayerId{layer.entity()}, .rectangle = box}}};
 }
 
+inline std::set<std::string> nonPowerPadMasters(const Config& config)
+{
+  std::set<std::string> excluded;
+  if (!hasIOCellDefinition(config)) {
+    return excluded;
+  }
+  const nlohmann::json definition = resolveIOCellDefinitionJson(config);
+  for (const auto* key : {"ring_cells", "filler_masters"}) {
+    for (const auto& member : definition.value(key, nlohmann::json::array())) {
+      excluded.insert(member.at("master").get<std::string>());
+    }
+  }
+  if (definition.contains("corner")) {
+    excluded.insert(definition.at("corner").at("master").get<std::string>());
+  }
+  if (definition.contains("bond_pads") && definition["bond_pads"].is_object() && definition["bond_pads"].contains("masters")
+      && definition["bond_pads"]["masters"].is_object()) {
+    for (const auto& [master_name, _] : definition["bond_pads"]["masters"].items()) {
+      excluded.insert(master_name);
+    }
+  }
+  return excluded;
+}
+
 SupplyPorts planSupplyPorts(const eccdb::PhysicalDesignService& physical, const Database& database)
 {
   if (FPDM.getConfig().io_placer_mode != IOPlacerMode::kIOCell || database.get_pg_net_list().empty()) {
     return {};
   }
+  const auto excluded = nonPowerPadMasters(FPDM.getConfig());
   // Only power pads bound by IOCellPlacer provide external access. Matching a
   // wildcard supply on a signal pad or a ring filler is insufficient.
   std::map<std::string, std::map<std::string, const Instance*>> pads;
   for (const auto& pad : database.get_instance_list()) {
     if (!pad.get_io_cell_net_name().empty() && !pad.get_io_cell_pin_name().empty() && pad.get_placed()
-        && !pad.is_delete_instance() && !pad.get_macro()) {
+        && !pad.is_delete_instance() && !pad.get_macro() && !excluded.contains(pad.get_master_name())
+        && !pad.get_name().starts_with("IO_BOND_") && !pad.get_name().starts_with("IO_FILL_") && !pad.get_name().starts_with("IO_RING_")) {
       pads[pad.get_io_cell_net_name()].emplace(pad.get_name(), &pad);
     }
   }
@@ -561,7 +589,7 @@ SupplyPorts planSupplyPorts(const eccdb::PhysicalDesignService& physical, const 
       if (type != master.get_pg_pin_types().end() && type->second != net.get_type()) {
         throw std::invalid_argument("iFP supply type disagrees with pad terminal: " + instance + "/" + pin);
       }
-      if (const auto port = IOCellPlacer::supplyPadPort(database, *pad, master.get_pg_pin_shapes())) {
+      if (const auto port = IOCellPlacer::buildEmbeddedPadPort(*pad, master.get_pg_pin_shapes(), pin, true)) {
         ports.push_back(supplyBlockPin(physical, *port));
       } else {
         FPLOG.warn(Loc::current(), "No routing access rectangle for PG pin '", name, "' on PAD '", instance, "/", pin, "'.");

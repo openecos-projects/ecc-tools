@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <string_view>
@@ -40,13 +41,19 @@ struct RoutingLayerInfo
 {
   std::string name;
   Direction direction;
-  double pitch_um;
+  double pitch_um = 0.0;
+  double wire_width_um = 0.0;
+  double resistance_per_sq = 0.0;
+  double capacitance_per_sq_um = 0.0;
+  double edge_capacitance_per_um = 0.0;
 };
 
 struct RoutingProfile
 {
   std::vector<RoutingLayerInfo> interval_layers;
   std::vector<RoutingLayerInfo> capacity_layers;
+  std::vector<std::string> unknown_h_layers;
+  std::vector<std::string> unknown_v_layers;
   double track_pitch_um = 0.0;
   bool unknown_h = false, unknown_v = false;
 };
@@ -118,6 +125,8 @@ struct MPMacro
   int pin_count = 0;
   double over_h_tracks_per_um = 0.0;
   double over_v_tracks_per_um = 0.0;
+  bool unknown_over_h = false;
+  bool unknown_over_v = false;
 
   double cx() const { return x + w / 2; }
   double cy() const { return y + h / 2; }
@@ -146,6 +155,19 @@ struct PlacementGrid
   int32_t manufacturing_grid_dbu = 1;
 };
 
+struct BufferAccessContext;
+
+struct BufferAccessMetrics
+{
+  double max_distance_um = 0.0;
+  double p95_distance_um = 0.0;
+  double excess = 0.0;
+  int worst_macro_index = -1;
+  int violating_count = 0;
+  int band_count = 0;
+  bool has_capacity = true;
+};
+
 struct DrcAwareOptions
 {
   double spacing_um = -1.0;
@@ -158,9 +180,11 @@ struct DrcAwareOptions
   double site_width_um = 0.0;
   double edge_inset_um = 0.0;
   std::optional<double> h_tracks_per_um, v_tracks_per_um;
+  std::optional<double> buffer_reach_um;
   PlacementGrid grid;
   bool spacing_explicit = false;
   const MacroConnectivity* connectivity = nullptr;
+  const BufferAccessContext* buffer_access = nullptr;
   std::vector<FixedObstacle> fixed_obstacles;
 };
 
@@ -401,6 +425,14 @@ AdaptiveHaloPlan deriveAdaptiveHaloAndSpacing(const Database& database, const Co
 std::map<int32_t, PlanarRect> computeDynamicMacroHalos(const Database& database, const Config& config, const AdaptiveHaloPlan& plan);
 std::vector<MacroRoutingBlockage> computeSoleLayerBlockages(const Database& database, const Config& config);
 void populateMacroRoutingCapacities(const Database& database, const Config& config, const AdaptiveHaloPlan& plan, Macros& macros, DrcAwareOptions& opts);
+std::shared_ptr<const BufferAccessContext> buildBufferAccessContext(const Database& database, const Config& config, const AdaptiveHaloPlan& plan,
+                                                                    int32_t min_pg_channel_width_dbu);
+std::optional<double> resolveBufferReach(const Config& config, const AdaptiveHaloPlan& plan, std::string* source = nullptr);
+BufferAccessMetrics evaluateBufferAccess(const Macros& placed, const BufferAccessContext& context, double reach_um, bool include_fixed = true);
+BufferAccessMetrics evaluateBufferAccessOnRows(const Macros& placed, const std::vector<Row>& usable_rows, const Database& database,
+                                               const BufferAccessContext& context, double reach_um, bool include_fixed = true);
+BufferAccessMetrics evaluateCornerBufferAccess(const Layout& layout, const Macros& macros, const BufferAccessContext& context, Point anchor_origin_um,
+                                               double reach_um);
 MacroConnectivity prepareMacroPlacement(const Database& database, Macros& macros, const Box& core, double& solve_seconds);
 
 DrcAwareResult placeDrcAwareCornerGroups(const Macros& macros, const DrcAwareOptions& opts);
@@ -412,7 +444,10 @@ Point center(const Macros& macros, const Ids& ids);
 Groups buildMacroGroups(const Macros& macros, const MacroConnectivity* connectivity);
 Ids independentArray(const HierarchyGroup& group, const Macros& macros);
 EscapeMetrics escapeScore(const Layout& layout, const Macros& macros);
-std::vector<Layout> groupLayout(const HierarchyGroup& group, const Macros& macros, double width, double height, double spacing);
+std::vector<Layout> groupLayout(const HierarchyGroup& group, const Macros& macros, double width, double height, double spacing,
+                                std::optional<double> h_tracks = std::nullopt, std::optional<double> v_tracks = std::nullopt,
+                                const BufferAccessContext* buffer_access = nullptr, Point anchor_origin_um = {},
+                                std::optional<double> buffer_reach_um = std::nullopt);
 bool checkGeometry(const Macros& macros, const Box& core, double spacing, const std::vector<Box>& keepouts = {});
 void validatePlacementInputs(const Macros& macros, const DrcAwareOptions& opts);
 void finishPlacement(DrcAwareResult& result, const DrcAwareOptions& opts);

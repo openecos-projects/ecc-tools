@@ -32,6 +32,7 @@ namespace ifp {
 
 class CellMaster;
 class Instance;
+class PlanarCoord;
 class InstancePinShape;
 struct PGDesignCutObstacle;
 class PGSegment;
@@ -74,6 +75,18 @@ struct PGViaLayerRect
   int32_t ur_y = 0;
 };
 
+struct RetainedObstacle
+{
+  std::string layer_name;
+  std::string net_name;
+  int32_t ll_x = 0;
+  int32_t ll_y = 0;
+  int32_t ur_x = 0;
+  int32_t ur_y = 0;
+  int32_t min_spacing = 0;
+  bool is_cut = false;
+};
+
 #define FPI (ifp::FPInterface::getInst())
 
 class FPInterface
@@ -110,6 +123,12 @@ class FPInterface
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
+  void refreshPlacedMacroPinShapes(Instance& instance, bool was_placed);
+  PlanarCoord transformMasterPoint(const Instance& instance, const CellMaster& master, int32_t local_x, int32_t local_y);
+  bool hasExistingPGRouting(const std::string& net_name);
+  std::vector<RetainedObstacle> getRetainedRoutingObstacles(const std::set<std::string>& replaced_special_nets = {});
+  std::pair<int32_t, int32_t> getPGViaCutPitch(const std::string& cut_layer_name);
+  void applyViaEnclosureAdjustment(std::vector<PGSegment>& segments);
   std::vector<InstancePinShape> getPlacedPinCutShapes(const Instance& instance, const CellMaster& master);
   std::vector<PGDesignCutObstacle> getDesignCutObstacles(const std::set<std::string>& replaced_special_nets);
   std::vector<InstancePinShape> getPlacedShapes(const Instance& instance, const std::vector<InstancePinShape>& shapes);
@@ -154,6 +173,8 @@ class FPInterface
   FPInterface& operator=(const FPInterface& other) = delete;
   FPInterface& operator=(FPInterface&& other) = delete;
   // function
+  void validateMicronRanges(int32_t dbu);
+  void extendStripesForVias(std::vector<PGSegment>& segments, size_t& adjusted);
   void inputMacroPlacement(const std::string& macro_place_file_path);
 };
 

@@ -22,6 +22,7 @@
 #include "Fixtures.hpp"
 #include "Technology.hpp"
 #include "PDNGenerator.hpp"
+#include "PGGeometry.hpp"
 #include "Utility.hpp"
 
 namespace ifp {
@@ -239,11 +240,78 @@ bool testIoWireSkipsLayerVia(const std::string& directory)
   return passed;
 }
 
+bool testDedicatedViaCutsAndEnclosureIdempotence(const std::string& directory)
+{
+  Technology technology(5);
+  technology.addVia("MET4", "VIA4", "MET5", 45, 200, 40, 5, 40, 5);
+  initFixture(directory);
+  FPDM.getDatabase().set_micron_dbu(1000);
+  FPDM.getDatabase().set_manufacture_grid(5);
+  bool passed = true;
+
+  const PlanarRect pad_bar(0, 0, 22420, 1700);
+  const PlanarRect upper_wire(9210, 0, 13210, 10000);
+  const PlanarRect overlap(9210, 0, 13210, 1700);
+  const auto landings = enumerateContainedViaLandings("MET4", pad_bar, "MET5", upper_wire, overlap, 5, 2);
+  passed = check(!landings.empty() && landings.front().cut_count == 180,
+                 "4.0 x 1.7 um VIA4 overlap must yield 20x9 = 180 cuts as top candidate")
+           && passed;
+  passed = check(landings.size() >= 2 && landings[1].cut_count < 180 && landings[1].cut_count >= 2,
+                 "enumerateContainedViaLandings must expose intermediate multi-cut step-down arrays")
+           && passed;
+  if (landings.empty()) {
+    return false;
+  }
+
+  PGSegment via;
+  via.set_net_name("PLL_AVDD");
+  via.set_type(PGSegmentType::kVia);
+  via.set_bottom_layer_name("MET4");
+  via.set_top_layer_name("MET5");
+  via.set_start_coord(landings.front().x, landings.front().y);
+  via.set_end_coord(landings.front().x, landings.front().y);
+  via.set_via_width(landings.front().width);
+  via.set_via_height(landings.front().height);
+  via.set_generated(true);
+  const auto speculative_cuts = FPI.getPGViaCutShapes(via);
+  passed = check(speculative_cuts.size() == 180 && FPI.getPGViaCutCount(via) == speculative_cuts.size(),
+                 "Via cut shapes and count must agree with the selected landing")
+           && passed;
+
+  PGSegment leg_v;
+  leg_v.set_net_name("PLL_AVDD");
+  leg_v.set_layer_name("MET5");
+  leg_v.set_type(PGSegmentType::kIoWire);
+  leg_v.set_width(4000);
+  leg_v.set_start_coord(landings.front().x, 0);
+  leg_v.set_end_coord(landings.front().x, 22000);
+  leg_v.set_generated(true);
+  PGSegment leg_h;
+  leg_h.set_net_name("PLL_AVDD");
+  leg_h.set_layer_name("MET5");
+  leg_h.set_type(PGSegmentType::kIoWire);
+  leg_h.set_width(4000);
+  leg_h.set_start_coord(landings.front().x - 2000, 20000);
+  leg_h.set_end_coord(50000, 20000);
+  leg_h.set_generated(true);
+  std::vector<PGSegment> cand{leg_v, leg_h, via};
+  FPI.applyViaEnclosureAdjustment(cand);
+  auto cand_again = cand;
+  FPI.applyViaEnclosureAdjustment(cand_again);
+  passed = check(cand[0].get_start_y() == cand_again[0].get_start_y() && cand[0].get_end_y() == cand_again[0].get_end_y()
+                     && cand[1].get_start_x() == cand_again[1].get_start_x() && cand[1].get_end_x() == cand_again[1].get_end_x(),
+                 "applyViaEnclosureAdjustment must be idempotent on dedicated L-bend + via candidates")
+           && passed;
+
+  return passed;
+}
+
 }  // namespace
 
 bool testPDNVias(const std::string& directory)
 {
   bool passed = true;
+  passed = testDedicatedViaCutsAndEnclosureIdempotence(directory) && passed;
   passed = testActualViaOverlap(directory) && passed;
   passed = testOverlappingViaStacks(directory) && passed;
   passed = testViaMergeObstacles(directory) && passed;

@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <boost/polygon/polygon.hpp>
 #include <cstdint>
-#include <fstream>
+#include <fnmatch.h>
 #include <limits>
 #include <map>
 #include <memory>
@@ -27,6 +27,8 @@
 #include <vector>
 
 #include "DataManager.hpp"
+#include "IOPadSource.hpp"
+#include "PlacementTransform.hpp"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "design/floorplan/model/FloorplanComponents.h"
@@ -100,20 +102,12 @@ PlacementOrientation toFpOrientation(eccdb::DesignOrientation orientation) noexc
 
 std::string configuredCornerMaster(const Config& config)
 {
-  const auto& path = config.io_cell_definition_file;
-  if (config.io_placer_mode != IOPlacerMode::kIOCell || path.empty()) {
+  if (config.io_placer_mode != IOPlacerMode::kIOCell || !hasIOCellDefinition(config)) {
     return {};
   }
-  std::ifstream stream(path);
-  if (!stream) {
-    throw std::runtime_error("Cannot read IO cell definition '" + path + "'.");
-  }
-  try {
-    const auto definition = nlohmann::json::parse(stream);
-    return definition.value("corner", nlohmann::json::object()).value("master", "");
-  } catch (const nlohmann::json::exception& error) {
-    throw std::invalid_argument("Invalid IO cell definition '" + path + "': " + error.what());
-  }
+  ecc::NativeOperation operation(ecc::NativeOperation::nameOr("iFP"));
+  const auto definition = resolveIOCellDefinitionJson(config);
+  return definition.value("corner", nlohmann::json::object()).value("master", "");
 }
 
 bool isPad(eccdb::LibraryCellMasterType type) noexcept
@@ -230,10 +224,15 @@ eccdb::Rect instanceBounds(const eccdb::DesignInstance& instance, const eccdb::L
           instance.origin.y + (quarter_turn ? width : height)};
 }
 
-// iFP needs a representative location, not a Pin Access candidate. For RECT
-// pins, divide the sum of master-local endpoints once before placement, as
-// iDB does. Polygon vertices supply a native fallback without changing the
-// stored pin geometry or pretending that the anchor is a legal access point.
+// ECCDB stores LEF geometry relative to ORIGIN. iFP places geometry relative
+// to the lower left of the master box. Translate once before orientation.
+eccdb::Point masterOrigin(const eccdb::LibraryCellMaster& master)
+{
+  return {eccdb::checkedDbu(master.origin_x), eccdb::checkedDbu(master.origin_y)};
+}
+
+// Divide the sum of local endpoints once before placement. Polygon vertices
+// supply a representative anchor when no rectangular ports are available.
 struct PinAnchor
 {
   int64_t sum_x = 0;
@@ -289,7 +288,12 @@ void appendNetPins(const eccdb::PhysicalDesignService& physical, eccdb::DesignNe
         for (const auto pin : physical.masterPorts(term.master_term)) {
           physical.forEachMasterPinGeometry(pin, visitor);
         }
-        const auto offset = anchor.location();
+        const auto origin = masterOrigin(physical.master(instance.master));
+        auto offset = anchor.location();
+        if (anchor.count) {
+          offset.x = eccdb::checkedDbu(int64_t{offset.x} + origin.x);
+          offset.y = eccdb::checkedDbu(int64_t{offset.y} + origin.y);
+        }
         NetPin pin;
         pin.set_instance_name(instance.name);
         pin.set_pin_name(master_term.name);
@@ -347,9 +351,10 @@ void appendMacroPinRectangle(Instance& target, std::string_view pin_name, const 
   target.get_pin_shape_list().push_back(std::move(shape));
 }
 
-void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, bool use_master_geometry,
+void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, const eccdb::LibraryCellMaster& master, bool use_master_geometry,
                           std::span<const eccdb::DesignInstanceTermId> terms, Instance& target)
 {
+  const auto [dx, dy] = masterOrigin(master);
   const auto append_via = [&](std::string_view pin_name, const eccdb::PhysicalViaPlacement& placement) {
     const auto append_rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
       appendMacroPinRectangle(target, pin_name, rectangle, physical);
@@ -372,14 +377,19 @@ void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, bool use
     auto visitor = eccdb_detail::routingRectangles(physical, append_geometry);
     visitor.via = [&](const eccdb::PhysicalViaPlacement& placement) { append_via(master_term.name, placement); };
     for (const auto master_pin : physical.masterPorts(instance_term.master_term)) {
-      if (use_master_geometry) {
-        // Legacy iFP exposes unplaced macro PORT rectangles in master-local
-        // coordinates.  Keep that contract while the placed case is fully
-        // transformed by PhysicalDesignService.
+      if (use_master_geometry || dx || dy) {
         physical.forEachMasterPinGeometry(master_pin, visitor);
       } else {
         physical.forEachPlacedInstanceMasterPinGeometry(term_id, master_pin, visitor);
       }
+    }
+  }
+  if (dx || dy) {
+    for (auto& shape : target.get_pin_shape_list()) {
+      const auto box = eccdb::Rect{shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}.offset(dx, dy);
+      const PlanarRect local(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
+      const auto rect = use_master_geometry ? local : placeRect(target, local);
+      shape.set_rect(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y());
     }
   }
 }
@@ -439,6 +449,7 @@ std::vector<PGDesignCutObstacle> EccdbFpSource::designCutObstacles(const std::se
   const eccdb::PhysicalDesignService physical{*_database_context};
   std::vector<PGDesignCutObstacle> obstacles;
   physical.forEachCutBlockage([&](auto, const eccdb::DesignBlockage& blockage) {
+    if (blockage.flags & eccdb::DesignBlockageFlag::kExceptPgNet) return;
     gtl::polygon_90_set_data<int32_t> blocked;
     const auto box = [](const eccdb::Rect& r) { return Box(r.ll_x, r.ll_y, r.ur_x, r.ur_y); };
     visitRectangles(blockage.geometry, [&](const auto& r) { blocked += box(r); });
@@ -485,6 +496,81 @@ std::vector<PGDesignCutObstacle> EccdbFpSource::designCutObstacles(const std::se
   return obstacles;
 }
 
+bool EccdbFpSource::loadMacroPinShapes(Instance& instance)
+{
+  const eccdb::PhysicalDesignService physical{*_database_context};
+  const auto id = physical.design().netlistStorage().findInstance(instance.get_name());
+  if (!id) return false;
+  instance.get_pin_shape_list().clear();
+  appendMacroPinShapes(physical, physical.master(physical.instance(id).master), true, physical.instanceTerms(id), instance);
+  return true;
+}
+
+bool EccdbFpSource::hasExistingPGRouting(const std::string& name)
+{
+  const auto& design = _database_context->design();
+  const auto& netlist = design.netlistStorage();
+  const auto& routing = design.routingStorage();
+  for (auto net : {netlist.findSpecialNet(name), netlist.findRegularNet(name)}) {
+    if (!net) continue;
+    if (!routing.netShapes(net).empty()) return true;
+    for (const auto wire : routing.wireIds(net)) {
+      if (!routing.shapeIds(wire).empty()) return true;
+    }
+  }
+  return false;
+}
+
+std::vector<RetainedObstacle> EccdbFpSource::retainedRoutingObstacles(const std::set<std::string>& replaced_special_nets)
+{
+  const eccdb::PhysicalDesignService physical{*_database_context};
+  const auto& routing = physical.design().routingStorage();
+  std::vector<RetainedObstacle> obstacles;
+  auto append = [&](eccdb::TechLayerId layer, const std::string& net, const eccdb::Rect& rect, int32_t spacing = 0) {
+    if (!layer || rect.ll_x >= rect.ur_x || rect.ll_y >= rect.ur_y) return;
+    const auto kind = physical.layerKind(layer);
+    if (kind != eccdb::GeometryLayerKind::kRouting && kind != eccdb::GeometryLayerKind::kCut) return;
+    obstacles.push_back({physical.layerInfo(layer).name, net, rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y,
+                         std::max(0, spacing), kind == eccdb::GeometryLayerKind::kCut});
+  };
+  auto append_blockage = [&](auto, const eccdb::DesignBlockage& blockage) {
+    if (blockage.flags & eccdb::DesignBlockageFlag::kExceptPgNet) return;
+    int32_t spacing = blockage.spacing;
+    if (blockage.design_rule_width > 0 && physical.layerKind(blockage.layer) == eccdb::GeometryLayerKind::kRouting) {
+      spacing = std::max(spacing, _interface->getRoutingLayerSpacing(physical.layerInfo(blockage.layer).name, blockage.design_rule_width));
+    }
+    visitRectangles(blockage.geometry, [&](const auto& rect) { append(blockage.layer, {}, rect, spacing); });
+  };
+  physical.forEachRoutingBlockage(append_blockage);
+  physical.forEachCutBlockage(append_blockage);
+
+  auto append_net = [&](eccdb::DesignNetId id, const eccdb::DesignNet& net, bool special) {
+    const std::string owner = special || isSupplyNet(net, FPDM.getConfig()) ? net.name : "";
+    auto append_via_shape = [&](eccdb::TechLayerId layer, const eccdb::Rect& rect) { append(layer, owner, rect); };
+    routing.forEachNetWireShape(id, [&](auto, const auto& wire, auto shape_id, const auto& shape, const auto*) {
+      if (!special && wire.status != eccdb::DesignWireStatus::kFixed && wire.status != eccdb::DesignWireStatus::kCover) return;
+      if (std::holds_alternative<eccdb::DesignRouteVia>(shape.geometry)) {
+        static_cast<void>(routing.forEachViaLayerBounds(shape_id, append_via_shape));
+      } else {
+        append(eccdb::TechLayerId{shape.layer.entity()}, owner, routing.shapeBoundingBox(shape_id));
+      }
+    });
+    routing.forEachNetGeometry(id, {
+        .rectangle = [&](const auto& rect) { append(eccdb::TechLayerId{rect.layer.entity()}, owner, rect.rectangle); },
+        .polygon = [&](const auto& polygon) {
+          for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
+            append(eccdb::TechLayerId{polygon.layer.entity()}, owner, rect);
+          }
+        },
+        .via = [&](const auto& via) { static_cast<void>(routing.forEachViaLayerBounds(via, append_via_shape)); }});
+  };
+  physical.forEachSpecialNet([&](auto id, const auto& net) {
+    if (!replaced_special_nets.contains(net.name)) append_net(id, net, true);
+  });
+  physical.forEachRegularNet([&](auto id, const auto& net) { append_net(id, net, false); });
+  return obstacles;
+}
+
 void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
 {
   if (_database_context == nullptr || _database_context->technology() == nullptr || _database_context->library() == nullptr) {
@@ -493,15 +579,6 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   auto& context = *_database_context;
   const auto& config = FPDM.getConfig();
   const auto corner_master = configuredCornerMaster(config);
-  if (!_macro_only && config.io_placer_mode == IOPlacerMode::kIOCell) {
-    auto& netlist = context.design().netlistStorage();
-    for (const auto& rule : config.pg_connect_list) {
-      const auto& name = rule.get_net_name();
-      if (!netlist.findRegularNet(name) && !netlist.findSpecialNet(name)) {
-        static_cast<void>(netlist.createNet({.name = name, .use = toSignalUse(rule.get_net_type())}));
-      }
-    }
-  }
   const eccdb::PhysicalDesignService physical{context};
   clearNativeInput(database);
 
@@ -536,6 +613,9 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     target.set_name(source.name);
     target.set_width(static_cast<int32_t>(source.width));
     target.set_height(static_cast<int32_t>(source.height));
+    const auto origin = masterOrigin(source);
+    target.set_origin_x(source.origin_x);
+    target.set_origin_y(source.origin_y);
     target.set_symmetry_x(source.symmetry_x);
     target.set_symmetry_y(source.symmetry_y);
     target.set_pad(isPad(source.type));
@@ -565,7 +645,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
       int32_t port_index = 0;
       for (const auto pin : physical.masterPorts(term_id)) {
         const auto& port = context.library()->masterPortStorage().masterPort(pin);
-        const auto import_shape = [&](eccdb::TechLayerId layer, const eccdb::Rect& box, const eccdb::Point* via_origin) {
+        const auto import_shape = [&](eccdb::TechLayerId layer, const eccdb::Rect& raw_box, const eccdb::Point* via_origin) {
           const auto kind = physical.layerKind(layer);
           if (kind != eccdb::GeometryLayerKind::kCut && (via_origin || kind != eccdb::GeometryLayerKind::kRouting)) return;
           InstancePinShape shape;
@@ -573,9 +653,11 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
           shape.set_layer_name(physical.layerInfo(layer).name);
           shape.set_port_idx(port_index);
           shape.set_core_port(port.port_class == eccdb::LibraryMasterPortClass::kCore);
+          const auto box = via_origin ? raw_box : raw_box.offset(origin.x, origin.y);
           shape.set_rect(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
           if (via_origin) {
-            target.get_pin_via_cuts().push_back({via_origin->x, via_origin->y, std::move(shape)});
+            target.get_pin_via_cuts().push_back({eccdb::checkedDbu(int64_t{via_origin->x} + origin.x),
+                                                 eccdb::checkedDbu(int64_t{via_origin->y} + origin.y), std::move(shape)});
             return;
           }
           if (kind == eccdb::GeometryLayerKind::kCut) {
@@ -610,7 +692,8 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
       for (const auto& clause : masters.obs(id).layer_clauses) {
         const auto kind = physical.layerKind(clause.layer);
         if (kind != eccdb::GeometryLayerKind::kCut && kind != eccdb::GeometryLayerKind::kRouting) continue;
-        visitRectangles(clause.geometry, [&](const auto& box) {
+        visitRectangles(clause.geometry, [&](const auto& raw_box) {
+          const auto box = raw_box.offset(origin.x, origin.y);
           InstancePinShape obstruction;
           obstruction.set_layer_name(physical.layerInfo(clause.layer).name);
           obstruction.set_rect(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
@@ -693,7 +776,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     }
     const bool pad = isPad(master.type);
     if (pad || target.get_macro()) {
-      appendMacroPinShapes(physical, pad || use_macro_placement || !target.get_placed(), terms, target);
+      appendMacroPinShapes(physical, master, pad || use_macro_placement || !target.get_placed(), terms, target);
     }
     if (utilization) {
       const auto area = uint64_t{master.width} * master.height;
@@ -707,6 +790,49 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   database.set_cell_area(static_cast<double>(cell_area) / info.database_units_per_micron / info.database_units_per_micron);
 
   const auto& netlist = physical.design().netlistStorage();
+  if (!_macro_only && config.io_placer_mode == IOPlacerMode::kIOCell) {
+    auto ensure_supply = [&](const std::string& name, PGNetType type) {
+      if (!name.empty() && !netlist.findRegularNet(name) && !netlist.findSpecialNet(name)) {
+        static_cast<void>(context.design().netlistStorage().createNet({.name = name, .use = toSignalUse(type)}));
+      }
+    };
+    auto pattern_matches = [](const std::string& pattern, const std::string& value) {
+      return pattern == "*" || fnmatch(pattern.c_str(), value.c_str(), 0) == 0;
+    };
+    const auto& masters = database.get_cell_master_map();
+    const std::set<std::string> required_nets(config.pg_required_net_list.begin(), config.pg_required_net_list.end());
+    auto rule_has_target = [&](const PGGlobalConnect& rule) {
+      if ((rule.get_instance_pattern() == "*" && rule.get_master_pattern() == "*") || required_nets.contains(rule.get_net_name())) {
+        return true;
+      }
+      for (const Instance& instance : database.get_instance_list()) {
+        if (instance.is_delete_instance() || !pattern_matches(rule.get_instance_pattern(), instance.get_name())
+            || !pattern_matches(rule.get_master_pattern(), instance.get_master_name())) {
+          continue;
+        }
+        if (const auto it = masters.find(instance.get_master_name()); it != masters.end()) {
+          if (it->second.get_pg_pin_types().contains(rule.get_pin_name())) {
+            return true;
+          }
+        } else {
+          for (const auto& shape : instance.get_pin_shape_list()) {
+            if (shape.get_pin_name() == rule.get_pin_name()) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+    for (const auto& rule : config.pg_connect_list) {
+      if (rule_has_target(rule)) {
+        ensure_supply(rule.get_net_name(), rule.get_net_type());
+      }
+    }
+    ensure_supply(config.core_power_net, PGNetType::kPower);
+    ensure_supply(config.core_ground_net, PGNetType::kGround);
+  }
+
   const auto append_supply = [&](Net& target, eccdb::DesignNetId id, eccdb::DesignNetId regular) {
     const auto& supply = netlist.net(id);
     target.set_pdn(true);

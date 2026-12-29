@@ -11,6 +11,8 @@
 namespace ifp {
 
 class Database;
+class Instance;
+struct RetainedObstacle;
 class InstancePinShape;
 class PGSegment;
 struct PGDesignCutObstacle;
@@ -23,6 +25,10 @@ class FPDesignSource
 {
  public:
   virtual ~FPDesignSource() = default;
+  virtual bool loadMacroPinShapes(Instance& instance) = 0;
+  virtual bool hasExistingPGRouting(const std::string& name) = 0;
+  virtual std::vector<RetainedObstacle> retainedRoutingObstacles(const std::set<std::string>& replaced_special_nets) = 0;
+  virtual std::pair<int32_t, int32_t> pgViaCutPitch(const std::string& name) = 0;
   virtual void clearCaches() = 0;
   virtual std::vector<PGDesignCutObstacle> designCutObstacles(const std::set<std::string>& replaced_special_nets) = 0;
   virtual PGCutSpacingRule cutLayerSpacingRule(const std::string& cut_layer) = 0;

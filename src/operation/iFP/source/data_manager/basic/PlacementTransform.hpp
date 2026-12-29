@@ -9,12 +9,10 @@
 namespace ifp {
 
 // Project master-local coordinates into the oriented instance bounding box.
-inline PlanarCoord placePoint(const Instance& instance, int32_t x, int32_t y)
+inline PlanarCoord placePoint(const Instance& instance, int32_t x, int32_t y, int32_t width, int32_t height)
 {
   const auto ox = instance.get_x();
   const auto oy = instance.get_y();
-  const auto width = instance.get_width();
-  const auto height = instance.get_height();
   switch (instance.get_orient()) {
     case PlacementOrientation::kW: return {ox + height - y, oy + x};
     case PlacementOrientation::kS: return {ox + width - x, oy + height - y};
@@ -25,6 +23,11 @@ inline PlanarCoord placePoint(const Instance& instance, int32_t x, int32_t y)
     case PlacementOrientation::kFE: return {ox + height - y, oy + width - x};
     default: return {ox + x, oy + y};
   }
+}
+
+inline PlanarCoord placePoint(const Instance& instance, int32_t x, int32_t y)
+{
+  return placePoint(instance, x, y, instance.get_width(), instance.get_height());
 }
 
 inline PlanarRect placeRect(const Instance& instance, const PlanarRect& rect)

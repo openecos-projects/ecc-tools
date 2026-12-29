@@ -16,17 +16,42 @@
 // ***************************************************************************************
 #pragma once
 
+#include <array>
+#include <optional>
+
 #include "DieMode.hpp"
 #include "FPHeader.hpp"
 #include "IOPlacerMode.hpp"
 #include "PGGlobalConnect.hpp"
 #include "PGLayerPair.hpp"
 #include "PGRail.hpp"
+#include "PGRing.hpp"
 #include "PGStripe.hpp"
 #include "PlacementMode.hpp"
 #include "PlacementOrientation.hpp"
 
 namespace ifp {
+
+enum class PGSourceMode
+{
+  kMesh,
+  kIOPads,
+  kExternal
+};
+
+struct IOBondPadConfig
+{
+  bool enable = false;
+  bool spread_for_single_row = false;
+  std::set<std::string> exclude_instances;
+};
+
+struct IOVssFillerConfig
+{
+  bool enable = false;
+  std::string master;
+  bool connect_to_core = true;
+};
 
 struct PGIOCoreConnectConfig
 {
@@ -91,18 +116,28 @@ class Config
   PlacementMode io_cell_mode = PlacementMode::kAuto;  // io_cell.mode
   std::string io_cell_file;                           // io_cell.file_path
   std::string io_cell_definition_file;                // io_cell.definition_file_path
+  nlohmann::json io_cell_definition = nlohmann::json::object();  // io_cell.definition (inline JSON object)
   double io_cell_power_spacing_micron = 1000.0;       // io_cell.power.target_group_spacing
+  bool io_cell_power_spacing_explicit = false;        // true when target_group_spacing was explicitly set in JSON
+  int32_t io_cell_power_max_signals_per_group = 16;   // io_cell.power.max_signals_per_group (0 disables SSO cap)
+  int32_t io_cell_power_min_groups_per_side = 1;      // io_cell.power.min_groups_per_side
+  bool io_cell_power_min_groups_explicit = false;     // true when min_groups_per_side was explicitly set in JSON
+  std::array<std::optional<int32_t>, 4> io_cell_power_groups_per_side;  // optional explicit override [bottom, right, top, left]
   bool io_cell_auto_resize = true;                    // io_cell.auto_resize.enable
+  IOVssFillerConfig io_cell_vss_filler;               // io_cell.vss_filler
+  IOBondPadConfig io_cell_bond_pad;                   // io_cell.bond_pad
   std::vector<PGGlobalConnect> pg_connect_list;       // optional
   std::string core_power_net;
   std::string core_ground_net;
   PGIOCoreConnectConfig pg_io_core_connect;
+  PGSourceMode pg_source_mode = PGSourceMode::kMesh;
   std::vector<std::string> pg_required_net_list;
   bool pg_connect_pads = false;
   bool pg_require_connected_pins = true;
   std::vector<std::string> pg_access_layer_list;
   std::vector<PGRail> pg_rail_list;                        // optional
   std::vector<PGStripe> pg_stripe_list;                    // optional
+  std::vector<PGRing> pg_ring_list;                        // optional
   std::vector<PGLayerPair> pg_layer_pair_list;             // optional
   std::string tapcell_name;                                // optional
   double tap_distance_micron;                              // optional

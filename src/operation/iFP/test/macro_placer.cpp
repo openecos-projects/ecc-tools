@@ -20,6 +20,7 @@
 #include <tuple>
 
 #include "DataManager.hpp"
+#include "DieBuilder.hpp"
 #include "FPInterface.hpp"
 #include "Logger.hpp"
 #include "MPPlacementUtil.hpp"
@@ -88,6 +89,7 @@ struct PlacementFixture
       layer.set_name("MET" + std::to_string(idx));
       layer.set_order(idx);
       layer.set_pitch_x(200);
+      layer.set_pitch_y(200);
       layer.set_prefer_direction(idx % 2 ? Direction::kHorizontal : Direction::kVertical);
       database.get_routing_layer_name_to_idx_map()[layer.get_name()] = database.get_routing_layer_list().size() - 1;
     }
@@ -309,6 +311,355 @@ void testPreFixedPllWithHalo()
   }
 }
 
+void testCornerEscapeUnfoldingFlow()
+{
+  PlacementFixture fixture(6000000, 6000000, 200);
+  auto& database = FPDM.getDatabase();
+  for (auto& layer : database.get_routing_layer_list()) {
+    layer.set_pitch_x(400);
+    layer.set_pitch_y(400);
+  }
+  auto& ram = addMaster(database, "HIGH_PIN_SRAM", 120000, 40000, true);
+  ram.set_signal_pin_count(450);
+  ram.get_signal_pin_shapes().emplace_back().set_rect(59500, 0, 60500, 500);
+  for (int layer_idx = 1; layer_idx <= 4; ++layer_idx) {
+    auto& obs = ram.get_obs_only_shapes().emplace_back();
+    obs.set_layer_name("MET" + std::to_string(layer_idx));
+    obs.set_rect(0, 0, 120000, 40000);
+  }
+  auto& small = addMaster(database, "SMALL_SRAM", 80000, 40000, true);
+  small.set_signal_pin_count(32);
+  small.get_signal_pin_shapes().emplace_back().set_rect(39500, 0, 40500, 500);
+  // Keep memories per group < 4 to exercise corner_groups.
+  for (int bank = 0; bank < 2; ++bank) {
+    for (int i = 0; i < 8; ++i) {
+      addCell(database, "bank_bl.m" + std::to_string(bank) + ".sram" + std::to_string(i), "HIGH_PIN_SRAM");
+    }
+  }
+  for (const char* prefix : {"aux_br", "aux_tl", "aux_tr"}) {
+    for (int bank = 0; bank < 2; ++bank) {
+      for (int i = 0; i < 2; ++i) {
+        addCell(database, std::string(prefix) + ".m" + std::to_string(bank) + ".sram" + std::to_string(i), "SMALL_SRAM");
+      }
+    }
+  }
+  addMaster(database, "logic", 2000000, 2000000);
+  addCell(database, "stdcells", "logic");
+
+  FPMP.placeMacros();
+  FPMP.place();
+
+  int xl = INT32_MAX, yl = INT32_MAX, xh = INT32_MIN, yh = INT32_MIN;
+  int high_pin_count = 0;
+  for (const auto& cell : database.get_instance_list()) {
+    if (!cell.get_macro()) {
+      continue;
+    }
+    check(cell.get_placed() && cell.get_fixed(), "Macro must be placed and fixed: " + cell.get_name());
+    if (cell.get_master_name() == "HIGH_PIN_SRAM") {
+      ++high_pin_count;
+      const auto& body = cell.get_bounding_rect();
+      xl = std::min(xl, body.get_ll_x());
+      yl = std::min(yl, body.get_ll_y());
+      xh = std::max(xh, body.get_ur_x());
+      yh = std::max(yh, body.get_ur_y());
+    }
+    const auto& halo = cell.get_placement_halo_rect();
+    for (const auto& row : database.get_row_list()) {
+      check(row.get_ur_y() <= halo.get_ll_y() || row.get_ll_y() >= halo.get_ur_y() || row.get_ur_x() <= halo.get_ll_x() || row.get_ll_x() >= halo.get_ur_x(),
+            "Usable row crosses dynamic halo of " + cell.get_name());
+    }
+  }
+  check(high_pin_count == 16 && !database.get_row_list().empty(), "Expected 16 high-pin macros and surviving rows");
+  check((xh - xl) <= 130000 || (yh - yl) <= 50000, "High-pin blocked macro bank must unfold into a single-column tower or single-row strip");
+}
+
+void testBufferAccessUnfoldingFlow()
+{
+  PlacementFixture fixture(5400000, 5400000, 200);
+  auto& database = FPDM.getDatabase();
+  const auto& config = FPDM.getConfig();
+  auto& low_pin = addMaster(database, "LOW_PIN_SRAM", 200000, 200000, true);
+  low_pin.set_signal_pin_count(32);
+  low_pin.get_signal_pin_shapes().emplace_back().set_rect(99500, 0, 100500, 500);
+  for (int layer_idx = 1; layer_idx <= 4; ++layer_idx) {
+    auto& obs = low_pin.get_obs_only_shapes().emplace_back();
+    obs.set_layer_name("MET" + std::to_string(layer_idx));
+    obs.set_rect(0, 0, 200000, 200000);
+  }
+  auto add_stdcell = [&](const std::string& name, int width, int height, bool sequential, int input_pins, int output_pins) {
+    auto& master = addMaster(database, name, width, height, false);
+    master.set_sequential(sequential);
+    master.set_signal_pin_count(input_pins + output_pins);
+    master.get_pg_pin_types()["VDD"] = PGNetType::kPower;
+    master.get_pin_directions()["VDD"] = IOPinDirection::kInOut;
+    for (int i = 0; i < input_pins; ++i) {
+      master.get_pin_directions()["A" + std::to_string(i)] = IOPinDirection::kInput;
+    }
+    for (int i = 0; i < output_pins; ++i) {
+      master.get_pin_directions()["Y" + std::to_string(i)] = IOPinDirection::kOutput;
+    }
+  };
+  for (int i = 0; i < 19; ++i) {
+    add_stdcell("BUF_" + std::to_string(i), 800 + i * 200, 1400, false, 1, 1);
+  }
+  add_stdcell("DLY_OUTLIER", 20000, 1400, false, 1, 1);
+  add_stdcell("DFF_WIDE", 12000, 1400, true, 1, 1);
+  add_stdcell("NAND_WIDE", 10000, 1400, false, 2, 1);
+  add_stdcell("DOUBLE_H", 10000, 2800, false, 1, 1);
+
+  for (int i = 0; i < 36; ++i) {
+    addCell(database, "g_bl.m0.sram" + std::to_string(i), "LOW_PIN_SRAM");
+  }
+  for (int i = 0; i < 2; ++i) {
+    addCell(database, "g_bl.m1.sram" + std::to_string(i), "LOW_PIN_SRAM");
+  }
+  for (const char* prefix : {"g_br", "g_tl", "g_tr"}) {
+    for (int bank = 0; bank < 2; ++bank) {
+      for (int i = 0; i < 2; ++i) {
+        addCell(database, std::string(prefix) + ".m" + std::to_string(bank) + ".sram" + std::to_string(i), "LOW_PIN_SRAM");
+      }
+    }
+  }
+  addMaster(database, "logic", 2000000, 2000000);
+  addCell(database, "stdcells", "logic");
+
+  const auto original_instances = database.get_instance_list();
+  const auto uncut_rows = database.get_row_list();
+  auto set_layer_rc = [&](double r_scale) {
+    for (auto& layer : database.get_routing_layer_list()) {
+      layer.set_wire_width(100);
+      if (layer.get_name() == "MET4") {
+        layer.set_resistance_per_sq(0.1 * r_scale);
+        layer.set_capacitance_per_sq_um(0.002);
+        layer.set_edge_capacitance_per_um(0.000075);
+      } else if (layer.get_name() == "MET5") {
+        layer.set_resistance_per_sq(0.1 * r_scale);
+        layer.set_capacitance_per_sq_um(0.001);
+        layer.set_edge_capacitance_per_um(0.00005);
+      }
+    }
+  };
+  set_layer_rc(1.0);
+  const auto plan = deriveAdaptiveHaloAndSpacing(database, config);
+  std::string reach_source;
+  const auto auto_reach = resolveBufferReach(config, plan, &reach_source);
+  check(auto_reach.has_value() && std::abs(*auto_reach - 500.0) < 1e-6 && reach_source == "lef_rc_model(MET4+MET5)",
+        "Auto buffer reach must derive 500.0 um from synthetic MET4/MET5 RC");
+
+  auto run_flow = [&](double r_scale) {
+    database.get_instance_list() = original_instances;
+    database.set_row_list(uncut_rows);
+    database.set_new_row_list(uncut_rows);
+    set_layer_rc(r_scale);
+    const auto active_plan = deriveAdaptiveHaloAndSpacing(database, config);
+    const auto access_context = buildBufferAccessContext(database, config, active_plan, 0);
+    FPMP.placeMacros();
+    Macros placed;
+    std::vector<std::pair<int, int>> coords;
+    for (const auto& cell : database.get_instance_list()) {
+      if (!cell.get_macro()) {
+        continue;
+      }
+      coords.emplace_back(cell.get_x(), cell.get_y());
+      MPMacro macro;
+      macro.name = cell.get_name();
+      macro.master_name = cell.get_master_name();
+      macro.x = cell.get_x() / 1000.0;
+      macro.y = cell.get_y() / 1000.0;
+      macro.w = cell.get_width() / 1000.0;
+      macro.h = cell.get_height() / 1000.0;
+      macro.orient = cell.get_orient();
+      macro.pin_side = "bottom";
+      macro.pin_count = 32;
+      placed.push_back(std::move(macro));
+    }
+    const auto predicted = evaluateBufferAccess(placed, *access_context, *auto_reach, false);
+    FPMP.place();
+    const auto actual = evaluateBufferAccessOnRows(placed, database.get_row_list(), database, *access_context, *auto_reach, false);
+    check(std::abs(predicted.max_distance_um - actual.max_distance_um) <= 1e-6 && predicted.band_count == actual.band_count,
+          "Predicted buffer-access depth must match post-cutRowList actual rows");
+    return std::pair{actual, coords};
+  };
+
+  const auto [off_access, off_coords] = run_flow(0.0);
+  check(!resolveBufferReach(config, deriveAdaptiveHaloAndSpacing(database, config), &reach_source).has_value() && reach_source == "disabled_no_rc",
+        "Missing Tech LEF R/C must report disabled_no_rc");
+  check(off_access.max_distance_um > *auto_reach && off_access.violating_count > 0,
+        "Disabled buffer reach should leave deep low-pin SRAM block buried past RC reach");
+
+  const auto [auto_access, auto_coords] = run_flow(1.0);
+  check(auto_access.has_capacity && auto_access.max_distance_um <= *auto_reach + kEps && auto_access.violating_count == 0,
+        "Auto Tech LEF RC reach must unfold buried low-pin SRAM block within reach");
+
+  const auto [fast_access, fast_coords] = run_flow(0.0625);
+  check(fast_coords == off_coords && fast_access.has_capacity, "Fast path must not perturb an already-accessible placement");
+}
+
+void testDieUtilMacroCoreFit()
+{
+  auto buildAndCheck = [](double cell_area_um2, double util, double aspect, double halo_um,
+                          const std::vector<std::tuple<std::string, int, int, bool>>& macro_specs) {
+    DataManager::initInst();
+    DieBuilder::initInst();
+    MacroPlacer::initInst();
+    struct Guard
+    {
+      ~Guard()
+      {
+        MacroPlacer::destroyInst();
+        DieBuilder::destroyInst();
+        FPInterface::destroyInst();
+        DataManager::destroyInst();
+        Utility::destroyInst();
+        Logger::destroyInst();
+      }
+    } guard;
+
+    auto& config = FPDM.getConfig();
+    config = Config{};
+    config.die_mode = DieMode::kDieUtil;
+    config.die_site_name = "SITE";
+    config.die_aspect_ratio = aspect;
+    config.die_utilization = util;
+    config.die_margin_left_micron = 2.0;
+    config.die_margin_right_micron = 2.0;
+    config.die_margin_top_micron = 2.0;
+    config.die_margin_bottom_micron = 2.0;
+    config.macro_placement_halo = halo_um;
+    config.macro_routing_halo = halo_um;
+    config.macro_route_bottom_layer = "MET2";
+    config.macro_route_top_layer = "MET5";
+
+    auto& database = FPDM.getDatabase();
+    database.set_micron_dbu(1000);
+    database.set_manufacture_grid(5);
+    database.set_cell_area(cell_area_um2);
+    auto& site = database.get_site_map()["SITE"];
+    site.set_width(200);
+    site.set_height(1800);
+    for (int idx = 5; idx >= 1; --idx) {
+      auto& layer = database.get_routing_layer_list().emplace_back();
+      layer.set_name("MET" + std::to_string(idx));
+      layer.set_order(idx);
+      layer.set_pitch_x(200);
+      layer.set_pitch_y(200);
+      layer.set_pitch_y(200);
+      layer.set_prefer_direction(idx % 2 ? Direction::kHorizontal : Direction::kVertical);
+      database.get_routing_layer_name_to_idx_map()[layer.get_name()] = database.get_routing_layer_list().size() - 1;
+    }
+
+    int macro_idx = 0;
+    for (const auto& [mname, w_dbu, h_dbu, is_pad] : macro_specs) {
+      auto& master = addMaster(database, mname, w_dbu, h_dbu, true);
+      if (is_pad) {
+        master.set_pad(true);
+      }
+      addCell(database, "u_m_" + std::to_string(macro_idx++), mname);
+    }
+
+    FPDB.build();
+    const auto core = database.get_core();
+    FPMP.placeMacros();
+    // Simulate post_floorplan: macros are now FIXED+PLACED and routing_halo may be 0;
+    // DieBuilder::build() must reproduce the exact same core and keep every macro inside it.
+    config.macro_routing_halo = 0.0;
+    for (auto& cell : database.get_instance_list()) {
+      if (cell.get_macro() && cell.get_placed()) {
+        cell.set_fixed(true);
+      }
+    }
+    FPDB.build();
+    const auto post_core = database.get_core();
+    check(post_core.get_width() == core.get_width() && post_core.get_height() == core.get_height(),
+          "post_floorplan die_util rebuild with fixed macros must preserve core dimensions");
+    for (const auto& cell : database.get_instance_list()) {
+      if (!cell.get_macro() || !cell.get_placed()) {
+        continue;
+      }
+      const auto& rect = cell.get_bounding_rect();
+      check(rect.get_ll_x() >= post_core.get_ll_x() && rect.get_ur_x() <= post_core.get_ur_x()
+                && rect.get_ll_y() >= post_core.get_ll_y() && rect.get_ur_y() <= post_core.get_ur_y(),
+            "Placed macro must remain inside rebuilt post_floorplan core");
+    }
+    return std::pair{core.get_width(), core.get_height()};
+  };
+
+  // 1. Wide single macro exceeding naive square die_util core (231.63x58.535 um in ~230x230 um).
+  {
+    const auto [cw, ch] = buildAndCheck(21133.2, 0.4, 1.0, 3.0, {{"WIDE_BLK", 231630, 58535, false}});
+    check(cw >= 231630 + 6000 && ch >= 58535 + 6000,
+          "Wide macro must expand die_util core width with halo clearance and pass placeMacros");
+    check(static_cast<double>(cw) * static_cast<double>(ch) / 1e6 >= 21133.2 / 0.4 - 1e-3,
+          "Expanded core must preserve requested utilization area");
+  }
+
+  // 2. Tall single macro exceeding naive square die_util core.
+  {
+    const auto [cw, ch] = buildAndCheck(21133.2, 0.4, 1.0, 3.0, {{"TALL_BLK", 58535, 240000, false}});
+    check(ch >= 240000 + 6000 && cw >= 58535 + 6000,
+          "Tall macro must expand die_util core height with halo clearance and pass placeMacros");
+  }
+
+  // 3. Two wide macros that individually fit width, but cannot stack or sit side-by-side without growth.
+  {
+    const auto [cw, ch] =
+        buildAndCheck(24000.0, 0.8, 1.8, 3.0, {{"M2", 180000, 60000, false}, {"M2", 180000, 60000, false}});
+    check(cw >= 186000 && ch >= 126000,
+          "Multi-macro shelf packing must expand core so both macros fit and place cleanly");
+  }
+
+  // 4. Already-fitting macro & peripheral-only pad must NOT perturb naive die_util dimensions.
+  {
+    const auto [cw_base, ch_base] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {});
+    const auto [cw_fit, ch_fit] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {{"SMALL_ROM", 60000, 50000, false}});
+    const auto [cw_pad, ch_pad] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {{"WIDE_PAD", 400000, 50000, true}});
+    check(cw_fit == cw_base && ch_fit == ch_base,
+          "Core that already fits all macros with halo must remain bit-identical");
+    check(cw_pad == cw_base && ch_pad == ch_base,
+          "Peripheral IO pads must not trigger in-core macro core expansion");
+  }
+}
+
+void testAutoPlacedMacroTransformsPinShapes()
+{
+  PlacementFixture fixture(300000, 300000, 200);
+  auto& database = FPDM.getDatabase();
+  auto& config = FPDM.getConfig();
+  database.get_die().set_rect(0, 0, 400000, 400000);
+  database.get_core().set_rect(50000, 50000, 350000, 350000);
+  for (auto& row : database.get_row_list()) {
+    row.set_site_origin_x(50000);
+    row.set_y(row.get_y() + 50000);
+    row.set_rect(row.get_ll_x() + 50000, row.get_ll_y() + 50000, row.get_ur_x() + 50000, row.get_ur_y() + 50000);
+  }
+  config.macro_placement_halo = 5.0;
+  config.macro_routing_halo = 0.0;
+  config.macro_adaptive_halo_spacing = false;
+  config.macro_dynamic_halo = false;
+
+  auto& master = addMaster(database, "MEM_LOCAL_PIN", 40000, 20000, true);
+  master.set_signal_pin_count(1);
+  InstancePinShape local_pin;
+  local_pin.set_pin_name("D");
+  local_pin.set_layer_name("MET4");
+  local_pin.set_rect(1000, 1000, 3000, 2000);
+  master.get_signal_pin_shapes().push_back(local_pin);
+
+  auto& macro = addCell(database, "u_auto_mem", "MEM_LOCAL_PIN");
+  macro.get_pin_shape_list().push_back(local_pin);
+
+  FPMP.placeMacros();
+  const auto& placed = database.get_instance_list().front();
+  check(placed.get_placed() && placed.get_x() >= 50000 && placed.get_y() >= 50000, "Auto-placed macro must reside inside core");
+  check(placed.get_pin_shape_list().size() == 1, "Auto-placed macro must preserve pin shape count");
+  const auto& pin = placed.get_pin_shape_list().front();
+  const auto& box = placed.get_bounding_rect();
+  check(pin.get_ll_x() >= box.get_ll_x() && pin.get_ur_x() <= box.get_ur_x() && pin.get_ll_y() >= box.get_ll_y()
+            && pin.get_ur_y() <= box.get_ur_y(),
+        "Auto-placed macro pin_shape_list must be transformed into placed die coordinates (not left near origin)");
+}
+
 }  // namespace ifp::mp
 
 int main()
@@ -317,6 +668,10 @@ int main()
   try {
     ifp::mp::testCornerInsetsAndStripeIndependence();
     ifp::mp::testPreFixedPllWithHalo();
+    ifp::mp::testCornerEscapeUnfoldingFlow();
+    ifp::mp::testBufferAccessUnfoldingFlow();
+    ifp::mp::testDieUtilMacroCoreFit();
+    ifp::mp::testAutoPlacedMacroTransformsPinShapes();
   } catch (const std::exception& error) {
     std::cerr << "Macro placer test failed: " << error.what() << '\n';
     return EXIT_FAILURE;

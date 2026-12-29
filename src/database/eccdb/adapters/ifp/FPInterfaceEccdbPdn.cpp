@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -628,11 +629,16 @@ void writePgSegmentsImpl(eccdb::DatabaseContext& context, Database& database, FP
   std::optional<PgViaTechnology> via_technology;
   eccdb::RoutingService routing{context};
   std::map<std::string, eccdb::DesignWireId> wires;
+  std::set<std::string> regenerated;
+  for (const auto& net : database.get_pg_net_list()) {
+    if (net.get_generated()) regenerated.insert(net.get_name());
+  }
   std::unordered_map<std::string, eccdb::DesignViaId> generated_vias;
   std::unordered_map<std::string, eccdb::DesignWireVia> resolved_vias;
   std::map<std::pair<std::string, std::string>, std::vector<PGSegment*>> lines;
   for (auto& segment : database.get_pg_segment_list()) {
-    if (segment.get_generated() && segment.is_line() && segment.get_type() != PGSegmentType::kFollowPin) {
+    if (segment.get_generated() && segment.is_line() && segment.get_type() != PGSegmentType::kFollowPin
+        && segment.get_type() != PGSegmentType::kRing) {
       lines[{segment.get_net_name(), segment.get_layer_name()}].push_back(&segment);
     }
   }
@@ -701,6 +707,19 @@ void writePgSegmentsImpl(eccdb::DatabaseContext& context, Database& database, FP
     }
     auto [wire_it, inserted] = wires.try_emplace(segment.get_net_name());
     if (inserted) {
+      // A full PDN rebuild planned around retained geometry only. Replace the
+      // old special routing once, leaving incremental edits to imported nets additive.
+      if (regenerated.contains(segment.get_net_name())) {
+        const auto& storage = physical.design().routingStorage();
+        for (const auto wire : storage.wires(net)) {
+          static_cast<void>(routing.destroyWire(wire));
+        }
+        while (!storage.netShapes(net).empty()) {
+          if (!routing.destroyNetShape(net, storage.netShapes(net).back().id)) {
+            throw std::runtime_error("Failed to replace special routing on " + segment.get_net_name());
+          }
+        }
+      }
       wire_it->second = routing.createWire(eccdb::DesignWire{.net = net, .status = eccdb::DesignWireStatus::kFixed});
     }
     if (segment.get_type() == PGSegmentType::kVia) {
@@ -730,7 +749,14 @@ void writePgSegmentsImpl(eccdb::DatabaseContext& context, Database& database, FP
           .flags = eccdb::DesignWirePathFlag::kHasWidth | eccdb::DesignWirePathFlag::kHasShape,
           .geometry = eccdb::DesignRouteSegment{.begin = {.position = {segment.get_start_x(), segment.get_start_y()}},
                                                  .end = {.position = {segment.get_end_x(), segment.get_end_y()}}}};
-      const auto shape_name = segment.get_type() == PGSegmentType::kFollowPin ? "FOLLOWPIN" : "STRIPE";
+      const char* shape_name = "STRIPE";
+      switch (segment.get_type()) {
+        case PGSegmentType::kFollowPin: shape_name = "FOLLOWPIN"; break;
+        case PGSegmentType::kRing: shape_name = "RING"; break;
+        case PGSegmentType::kBlockWire: shape_name = "BLOCKWIRE"; break;
+        case PGSegmentType::kIoWire: shape_name = "IOWIRE"; break;
+        default: break;
+      }
       static_cast<void>(routing.createShape(wire_it->second, shape,
                                             eccdb::DesignRouteShapeAttributes{.width = width, .shape = shape_name}));
     }
@@ -771,6 +797,28 @@ PGCutSpacingRule EccdbFpSource::cutLayerSpacingRule(const std::string& name)
   const auto layer = physical.tech().findLayer(name);
   if (!layer || physical.layerKind(layer) != eccdb::GeometryLayerKind::kCut) return {};
   return eccdb_detail::cutSpacings(physical.tech().cutLayerStorage(), eccdb::TechCutLayerId{layer.entity()});
+}
+
+std::pair<int32_t, int32_t> EccdbFpSource::pgViaCutPitch(const std::string& name)
+{
+  if (!_database_context || !_database_context->technology()) return {};
+  const eccdb::PhysicalDesignService physical{*_database_context};
+  const auto layer = physical.tech().findLayer(name);
+  if (!layer || physical.layerKind(layer) != eccdb::GeometryLayerKind::kCut) return {};
+  const eccdb::TechCutLayerId id{layer.entity()};
+  const auto& rules = viaTechnology(physical).rules_by_cut;
+  const auto it = rules.find(id.packed());
+  if (it == rules.end()) return {};
+  const auto limits = eccdb_detail::cutSpacings(physical.tech().cutLayerStorage(), id);
+  for (const auto rule : it->second) {
+    const auto& cut = physical.tech().viaRuleGenerateStorage().cutLayer(rule);
+    const int64_t width = int64_t{cut.cut_rect.ur_x} - cut.cut_rect.ll_x;
+    const int64_t height = int64_t{cut.cut_rect.ur_y} - cut.cut_rect.ll_y;
+    if (width <= 0 || height <= 0 || width > INT32_MAX || height > INT32_MAX) continue;
+    return {eccdb_detail::resolveCutPitch(limits, cut.spacing_x, width, height),
+            eccdb_detail::resolveCutPitch(limits, cut.spacing_y, height, width)};
+  }
+  return {};
 }
 
 std::vector<std::string> EccdbFpSource::pgViaCutLayerNames(const std::string& bottom, const std::string& top)
