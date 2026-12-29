@@ -1,6 +1,8 @@
 add_library(
   icts_source_data_manager_adapter_fast_sta_timing
   STATIC
+  FastSTAClockGateResize.cc
+  FastSTAClockGateResizeMeasurements.cc
   FastSTAClockPropagation.cc
   FastSTAConstraints.cc
   FastSTADmpCeff.cc
@@ -11,6 +13,9 @@ add_library(
   FastSTAElectrical.cc
   FastSTAEvents.cc
   FastSTALogicAnalysis.cc
+  FastSTALaunchDag.cc
+  FastSTAGateBatchCheck.cc
+  FastSTALogicPublication.cc
   FastSTALogicPropagation.cc
   FastSTATiming.cc
 )

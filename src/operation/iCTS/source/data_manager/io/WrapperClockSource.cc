@@ -40,20 +40,18 @@
 #include "IdbTerm.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "WrapperClockSourceHelpers.hh"
 #include "adapter/fast_sta/liberty_model/FastSTACondition.hh"
 #include "config/Config.hh"
 #include "design/Design.hh"
 #include "idm.h"
 #include "liberty/Lib.hh"
-
 namespace icts {
 namespace {
-
 auto signalTerm(idb::IdbTerm* term) -> bool
 {
   return term != nullptr && term->get_type() != idb::IdbConnectType::kPower && term->get_type() != idb::IdbConnectType::kGround;
 }
-
 auto hasRouting(idb::IdbNet* net) -> bool
 {
   return net != nullptr && (net->has_special_wires() || net->has_unmodeled_def_routing() || !net->wires().empty());
@@ -91,7 +89,7 @@ auto signalPorts(idb::LibCell& cell) -> std::map<std::string, PortType>
 {
   std::map<std::string, PortType> ports;
   for (const auto& port : cell.get_cell_ports()) {
-    if (port && port->get_port_type() != PortType::kDefault) {
+    if (port && port->get_port_type() != PortType::kDefault && port->get_port_type() != PortType::kInternal) {
       ports.emplace(port->get_port_name(), port->get_port_type());
     }
   }
@@ -176,22 +174,6 @@ auto timingSignature(idb::LibCell& cell)
     }
   }
   return signature;
-}
-
-auto sameIntegratedGateBehavior(idb::LibCell& current, idb::LibCell& candidate) -> bool
-{
-  const auto& state = current.get_sequentials();
-  const auto& replacement = candidate.get_sequentials();
-  return current.get_clock_gating_integrated_cell() == candidate.get_clock_gating_integrated_cell() && state.size() == replacement.size()
-         && std::ranges::equal(state, replacement,
-                               [](const auto& lhs, const auto& rhs) -> bool {
-                                 return std::tie(lhs.is_latch, lhs.state_variables, lhs.attributes)
-                                        == std::tie(rhs.is_latch, rhs.state_variables, rhs.attributes);
-                               })
-         && std::ranges::all_of(current.get_cell_ports(), [&](const auto& port) -> bool {
-              auto* other = candidate.get_cell_port_or_port_bus(port->get_port_name());
-              return other != nullptr && port->get_func_expr_str() == other->get_func_expr_str() && (!port->isOutput() || !port->get_func_expr_str().empty());
-            });
 }
 
 using PinShape = std::tuple<std::string, int, int, int, int>;
@@ -656,7 +638,7 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
       ++liberty_rejections["pin_roles_or_timing_signature"];
       continue;
     }
-    if (current->isICG() ? !sameIntegratedGateBehavior(*current, *cell)
+    if (current->isICG() ? !clock_source::sameIntegratedGateBehavior(*current, *cell)
                          : (arcSenses(*cell, active_input, active_output) != senses || truthTables(*cell, ports) != tables)) {
       continue;
     }

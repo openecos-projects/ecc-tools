@@ -56,12 +56,12 @@ struct SourceTiming
   double cap_limit_pf = 0.0;
   // Driver input slew for a Liberty source cell, output slew for an input port.
   EdgeValues slew_ns{};
+  std::optional<EdgeValues> input_limit_ns = std::nullopt;
   std::optional<EdgeValues> early_slew_ns = std::nullopt;
   std::optional<FastStaLibertyCell> liberty = std::nullopt;
   std::optional<std::vector<int32_t>> pin_layers = std::nullopt;
   ClockPinElectricalLimits electrical{};
   bool default_port_cap_budget = false;
-  std::optional<double> full_track_cap_limit_pf = std::nullopt;
   bool preserved_cell = false;
   bool feeds_parent_region = false;
   std::size_t enclosing_generated_depth = 0U;
@@ -115,6 +115,7 @@ struct ClusterSynthInput
   bool defer_connections = false;
   bool report_failure = true;
   bool align_boundary_latency = true;
+  bool single_gate_tier = false;
   // Given the late reference load, identify its timed early counterparts.
   // The original clock graph belongs to the builder's timing snapshot.
   std::function<std::vector<bool>(std::span<const ClockLoad>, std::size_t)> timed_early_loads;
@@ -146,13 +147,14 @@ struct ClusterSynthMetrics
   EdgeValues edge_arrival_min_ns{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
   EdgeValues edge_arrival_max_ns{-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
   double intrinsic_source_delay_ns = 0.0;
+  double source_slew_ns = 0.0;
   double source_cell_delay_min_ns = 0.0;
   double source_cell_delay_max_ns = 0.0;
   EdgeValues source_cell_late_delay_ns{};
   bool source_inverts = false;
   double routed_wirelength_um = 0.0;
   double source_wirelength_um = 0.0;
-  double source_full_track_load_pf = 0.0;
+  double source_load_pf = 0.0;
   double pin_access_crossing_um = 0.0;
   std::size_t pin_access_crossed_nets = 0U;
   double buffer_area_um2 = 0.0;
@@ -236,6 +238,8 @@ class ClusterSynthesizer
   static auto prepare(Wrapper& wrapper, const Config& config, Net& root_net, std::span<const ClockLoad> loads, const EdgeValues& source_slew_ns,
                       const std::string& object_name_prefix, const ScopedElectricalLimits& limits, std::string_view clock_name, bool use_slew_target,
                       ClusterPreparation* cache = nullptr, std::string* diagnostic = nullptr) -> std::optional<ClusterSynthInput>;
+
+  static auto directClosure(const ClusterSynthInput& input, const RouteEstimator& routing) -> std::optional<ClusterSynthMetrics>;
 
   // On success the inserted nets own their terminal connections.
   // The caller connects root_input_pins to the root net.

@@ -248,7 +248,7 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
                                         const std::function<void(const fast_sta::LogicAnalysis&)>& before_publish, std::span<FastStaClockPathCapture> inspect,
                                         fast_sta::PendingLogicPublication* deferred, bool defer_logic_timing,
                                         const std::function<const FastStaTimingSummary*()>& reuse_logic, bool compact_trial_timing,
-                                        const std::function<bool()>& reject_clock_trial) -> bool
+                                        const std::function<bool()>& reject_clock_trial, bool require_power) -> bool
 {
   if (!dirty_region.valid) {
     return false;
@@ -312,7 +312,7 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
                   ", rss_after_trim_mib=", memory.rss_after_mb);
     }
     const auto logic_started = std::chrono::steady_clock::now();
-    auto analysis = compact_trial_timing ? AnalyzeLogic(context, {}, inspect, true, true)
+    auto analysis = compact_trial_timing ? AnalyzeLogic(context, {}, inspect, true, true, require_power)
                                          : AnalyzeLogicRegion(context, dirty_region, changed ? &*changed : nullptr, inspect, deferred != nullptr);
     if (!analysis.complete()) {
       context.timing_summary = {.status = FastStaTimingStatus::kUnsupported, .fallback_reason = analysis.diagnostic};

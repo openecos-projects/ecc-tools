@@ -146,10 +146,9 @@ auto pullTrunkInsideReceiverBox(ClockTreeModel& tree, NodeId id, const Point<int
   }
   const auto& supply = tree.nodes()[branch.parent].driverData();
   const auto& routing = *tree.environment().routing;
-  const double headroom = supply.cap_limit_pf - supply.full_track_trunk_load_pf;
+  const double headroom = supply.cap_limit_pf - supply.route_load_pf;
   const double relocation_dbu = ManhattanDbu(output, nearest);
-  const auto extension_cap
-      = routing.hasPinAccessObstructions() ? routing.promotedTrackExtensionCapPf(relocation_dbu) : routing.fullTrackExtensionCapPf(relocation_dbu);
+  const auto extension_cap = routing.extensionCapPf(relocation_dbu);
   const auto fraction = extension_cap > 0.0 ? std::clamp(headroom / extension_cap, 0.0, 1.0) : 1.0;
   const auto within_headroom = Point<int>{static_cast<int>(std::lround(std::lerp(output.get_x(), nearest.get_x(), fraction))),
                                           static_cast<int>(std::lround(std::lerp(output.get_y(), nearest.get_y(), fraction)))};
@@ -345,7 +344,7 @@ auto redistributeTrunkReceivers(ClockTreeModel& tree, std::span<const NodeId> st
         const auto& receiver = nodes[peer];
         const auto& to = receiver.driverData();
         if (peer == donor || !receiver.active || !receiver.generated || tree.depth(peer) != depth || to.children.size() >= to.fanout_limit
-            || to.full_track_trunk_load_pf + nodes[child].inputData().pin_cap_pf > to.cap_limit_pf) {
+            || to.route_load_pf + nodes[child].inputData().pin_cap_pf > to.cap_limit_pf) {
           continue;
         }
         const auto prior = bounds(to.children, kNoNode);

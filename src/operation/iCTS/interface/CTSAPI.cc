@@ -196,7 +196,7 @@ auto CTSAPI::runCTS() -> CTSStatus
                              {"Committed Clock Cap DRVs", ToLogTableCell(committed_drv.cap)},
                              {"Committed Clock Slew DRVs", ToLogTableCell(committed_drv.slew)},
                              {"Committed Clock Fanout DRVs", ToLogTableCell(committed_drv.fanout)},
-                             {"Materialized Full-track DRVs", ToLogTableCell(optimization.electrical_violations.full_track)},
+                             {"Materialized Route DRVs", ToLogTableCell(optimization.electrical_violations.routed)},
                              {"Maximum Clock Net Wirelength (um)", ToLogTableCell(qor.max_clock_net_wirelength_um)},
                              {"Total Clock Network Wirelength (um)", ToLogTableCell(qor.total_clock_network_wirelength_um)},
                              {"Path Buffer Minimum", ToLogTableCell(qor.clock_path_min_buffer)},

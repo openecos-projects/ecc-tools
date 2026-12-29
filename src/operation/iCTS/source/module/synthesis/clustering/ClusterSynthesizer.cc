@@ -18,7 +18,6 @@
  * @file ClusterSynthesizer.cc
  * @brief Build synchronous clock trunk levels and close the tree at its source.
  */
-
 #include "ClusterSynthesizer.hh"
 
 #include <omp.h>
@@ -46,76 +45,14 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ClusterSynthesizerHelpers.hh"
 #include "ClusterTree.hh"
 #include "FastSTAClockNetParasitic.hh"
 #include "Logger.hh"
 #include "config/Config.hh"
 #include "io/Wrapper.hh"
-
 namespace icts::clustering {
 namespace {
-
-auto positive(double value) -> bool
-{
-  return std::isfinite(value) && value > 0.0;
-}
-
-auto nonnegative(double value) -> bool
-{
-  return std::isfinite(value) && value >= 0.0;
-}
-
-auto validPoint(const Point<int>& point) -> bool
-{
-  return point.get_x() >= 0 && point.get_y() >= 0;
-}
-
-auto validInput(const ClusterSynthInput& input) -> bool
-{
-  if (input.root_net == nullptr || input.root_net->get_driver() == nullptr || input.loads.empty() || (!input.timing && input.masters.empty())
-      || input.max_fanout < Config::kMinFanout || input.max_fanout > Config::kMaxFanout || !validPoint(input.source.point)
-      || input.source.point != input.root_net->get_driver()->get_location() || !positive(input.source.cap_limit_pf) || !positive(input.max_cap_pf)
-      || !positive(input.max_slew_ns) || !nonnegative(input.target_skew_ns) || !std::ranges::all_of(input.source.slew_ns, nonnegative)
-      || (input.source.early_slew_ns && !std::ranges::all_of(*input.source.early_slew_ns, nonnegative)) || input.route_rc.dbu_per_um <= 0
-      || input.minimum_route_pitch_dbu <= 0.0 || !std::isfinite(input.minimum_route_pitch_dbu)) {
-    return false;
-  }
-  const auto& rc = input.route_rc;
-  const std::array coefficients{rc.resistance_per_um_ohm, rc.capacitance_per_um_pf, rc.timing_capacitance_per_um_pf, rc.capacitance_end_pf,
-                                rc.timing_capacitance_end_pf};
-  if (!std::ranges::all_of(coefficients, nonnegative)) {
-    return false;
-  }
-  const auto valid_obstruction = [](const ClockWireRect& box) -> bool {
-    constexpr int lower = std::numeric_limits<int>::min();
-    constexpr int upper = std::numeric_limits<int>::max();
-    return box.xmin >= lower && box.ymin >= lower && box.xmax <= upper && box.ymax <= upper && box.xmin < box.xmax && box.ymin < box.ymax;
-  };
-  if (!std::ranges::all_of(input.routeObstructions().horizontal_blocked, valid_obstruction)
-      || !std::ranges::all_of(input.routeObstructions().vertical_blocked, valid_obstruction)) {
-    return false;
-  }
-  std::unordered_set<const Pin*> pins;
-  std::size_t weight = 0U;
-  for (const auto& load : input.loads) {
-    if (load.pin == nullptr || load.pin == input.root_net->get_driver() || !pins.insert(load.pin).second || load.kind == LoadKind::kBuiltBuffer
-        || !validPoint(load.access_geom.point) || load.access_geom.point != load.pin->get_location() || !nonnegative(load.pin_cap_pf)
-        || !positive(load.slew_limit_ns) || !std::isfinite(load.arrival_min_ns) || !std::isfinite(load.arrival_max_ns)
-        || load.arrival_max_ns < load.arrival_min_ns || load.sink_weight == 0U || load.sink_weight > std::numeric_limits<std::size_t>::max() - weight) {
-      return false;
-    }
-    weight += load.sink_weight;
-  }
-  return true;
-}
-
-auto failure(std::string reason) -> ClockBuildResult
-{
-  ClockBuildResult result;
-  result.summary.failure_reason = std::move(reason);
-  return result;
-}
-
 struct AscentCohorts
 {
   std::array<LoadGroup, 2U> loads;
@@ -187,13 +124,8 @@ class FrontierReach
 {
  public:
   FrontierReach(const ClusterSynthInput& input, const StageTimingModel& timing, const RouteEstimator& routing, double length_bound_um,
-                std::optional<RadialPullCoverage> radial = std::nullopt, bool price_source_exposure = false)
-      : _input(input),
-        _timing(timing),
-        _routing(routing),
-        _through_um(RepeaterReachUm(timing, routing, input.max_slew_ns, length_bound_um)),
-        _radial(radial),
-        _price_source_exposure(price_source_exposure)
+                std::optional<RadialPullCoverage> radial = std::nullopt)
+      : _input(input), _timing(timing), _routing(routing), _through_um(RepeaterReachUm(timing, routing, input.max_slew_ns, length_bound_um)), _radial(radial)
   {
   }
 
@@ -205,7 +137,7 @@ class FrontierReach
       return {inf, 0.0, {std::numeric_limits<std::size_t>::max(), inf}, inf};
     }
     const double length = route->wirelength_um;
-    const double cap = std::max(_input.source.full_track_cap_limit_pf ? route->physical_load_pf : route->fullTrackLoadPf(), route->timing_load_pf);
+    const double cap = route->loadPf();
     const double limit = LoadConstrainedCap(_input.source.cap_limit_pf, _input.source.electrical.cap_forced, std::span(&load, 1U));
     const auto deficit_for = [&](double demand, double budget) {
       if (demand <= budget) {
@@ -215,13 +147,6 @@ class FrontierReach
     };
     double deficit = deficit_for(cap, limit);
     bool requires_repeater = cap > limit;
-    if (_price_source_exposure && load.kind == LoadKind::kBuiltBuffer) {
-      const double full_limit = LoadConstrainedCap(_input.source.full_track_cap_limit_pf.value_or(_input.source.cap_limit_pf),
-                                                   _input.source.electrical.cap_forced, std::span(&load, 1U));
-      const double projected = RouteEstimator::projectedDriverLoadPf(*route, full_limit, true, false, true);
-      deficit = std::max(deficit, deficit_for(projected, full_limit));
-      requires_repeater |= projected > full_limit;
-    }
     const double hop = RepeaterReachUm(_timing, _routing, _input.max_slew_ns, length, load);
     if (!requires_repeater) {
       return {length, hop, {height, 0.0}, static_cast<double>(height)};
@@ -256,7 +181,6 @@ class FrontierReach
   const RouteEstimator& _routing;
   double _through_um;
   std::optional<RadialPullCoverage> _radial;
-  bool _price_source_exposure;
 };
 
 auto fanoutDepth(const ClusterSynthInput& input, std::size_t loads) -> std::size_t
@@ -397,8 +321,7 @@ auto ascend(const ClusterSynthInput& input, const StageTimingModel& timing, cons
     const auto kind = nodes[entry.second].load.kind;
     return kind == LoadKind::kBuiltBuffer || kind == LoadKind::kExistingClockBranch;
   });
-  const FrontierReach reach(input, timing, routing, trunk_level ? frontierLengthBound(placement, frontier, nodes) : 0.0, radial,
-                            placement.pricesPromotedPartitions());
+  const FrontierReach reach(input, timing, routing, trunk_level ? frontierLengthBound(placement, frontier, nodes) : 0.0, radial);
   std::size_t frontier_max_stages = 0U;
   if (trunk_level) {
     for (const auto& [arrival, id] : frontier) {
@@ -560,10 +483,10 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
   const double dbu = routing.rc().dbu_per_um;
   const double wire_bound = std::ranges::max_element(timing.masters(), {}, &MasterTiming::safe_wirelength_um)->safe_wirelength_um * dbu;
   const double max_hard_cap = std::ranges::max_element(timing.masters(), {}, &MasterTiming::hard_cap_pf)->hard_cap_pf;
-  const double min_full_track_cap_per_um = routing.minFullTrackCapPerUm();
+  const double min_routed_cap_per_um = routing.minWireCapPerUm();
   // Trunk placement can legally fall back to characterized hard limits.
   // Prune only by the physical cap lower bound before fully pricing a merge.
-  const double trunk_wire_bound = min_full_track_cap_per_um > 0.0 ? (max_hard_cap / min_full_track_cap_per_um) * dbu : wire_bound;
+  const double trunk_wire_bound = min_routed_cap_per_um > 0.0 ? (max_hard_cap / min_routed_cap_per_um) * dbu : wire_bound;
   const bool all_built = std::ranges::all_of(ids, [&](auto id) { return nodes[id].load.kind == LoadKind::kBuiltBuffer; });
   const double scan_bound = all_built ? trunk_wire_bound : wire_bound;
   const auto fits_cap_lower_bound = [&](std::span<const std::size_t> members) -> bool {
@@ -587,8 +510,8 @@ auto directedMerges(const ClusterSynthInput& input, const StageTimingModel& timi
     if (hpwl_dbu > (has_built ? trunk_wire_bound : wire_bound)) {
       return false;
     }
-    if (has_built && min_full_track_cap_per_um > 0.0) {
-      return pin_cap + (hpwl_dbu / dbu) * min_full_track_cap_per_um <= max_hard_cap;
+    if (has_built && min_routed_cap_per_um > 0.0) {
+      return pin_cap + (hpwl_dbu / dbu) * min_routed_cap_per_um <= max_hard_cap;
     }
     return pin_cap <= max_hard_cap;
   };
@@ -1139,7 +1062,7 @@ auto advanceDirectedFrontier(const ClusterSynthInput& input, const StageTimingMo
     return std::tuple{point.get_x(), point.get_y(), id};
   };
   std::ranges::sort(ids, {}, point_key);
-  const FrontierReach reach(input, timing, routing, frontierLengthBound(placement, frontier, nodes), radial, placement.pricesPromotedPartitions());
+  const FrontierReach reach(input, timing, routing, frontierLengthBound(placement, frontier, nodes), radial);
   std::unordered_map<std::size_t, SourceLeg> source_legs;
   std::size_t frontier_max_stages = 0U;
   for (const auto& [arrival, id] : frontier) {
@@ -1220,8 +1143,7 @@ auto advanceDirectedFrontier(const ClusterSynthInput& input, const StageTimingMo
         std::ranges::sort(pressures, std::greater{});
         const auto route = roots.size() <= EffectiveRootMaxFanout(input) ? routing.measure(input.source.point, roots, input.source.pin_layers) : std::nullopt;
         const auto limit = LoadConstrainedCap(input.source.cap_limit_pf, input.source.electrical.cap_forced, roots);
-        const auto cap = route ? std::max(input.source.full_track_cap_limit_pf ? route->physical_load_pf : route->fullTrackLoadPf(), route->timing_load_pf)
-                               : std::numeric_limits<double>::infinity();
+        const auto cap = route ? route->loadPf() : std::numeric_limits<double>::infinity();
         const bool needs_level = cap > limit || std::ranges::any_of(roots, [&](const auto& root) { return root.polarity != input.source.polarity; });
         const auto depth = std::max({stages, height + static_cast<std::size_t>(needs_level), fanoutDepth(input, candidate.size())});
         return std::tuple{depth, std::move(pressures), candidate.size()};
@@ -1386,32 +1308,6 @@ auto retainedDepth(const ArrivalFrontier& frontier, std::span<const ClusterNode>
   return depth;
 }
 
-auto tryDirectSingleLoadClosure(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
-                                std::vector<ClusterNode>& nodes, AssignmentWork& work, ClusterSynthMetrics* metrics) -> std::optional<ClockBuildResult>
-{
-  if (input.loads.size() != 1U || !input.source.liberty.has_value() || nodes[0U].load.polarity != input.source.polarity
-      || routing.pinAccessDetours(input.source.point, input.loads) != 0U) {
-    return std::nullopt;
-  }
-  if (auto direct = CloseTree(input, routing, placement, timing, nodes, LoadGroup{0U}, work);
-      direct && direct->candidate_kind == "direct" && direct->metrics.leaf_fanouts.empty() && direct->metrics.internal_fanouts.empty()) {
-    const auto& summary = direct->metrics;
-    const auto [min_depth, max_depth] = std::ranges::minmax(summary.depths);
-    CTSLOG.info(Loc::current(), "UnifiedCluster closure: root=", input.root_net->get_name(), ", roots=", direct->roots.size(), ", min_depth=", min_depth,
-                ", max_depth=", max_depth, ", checked_nets=", summary.checked_net_count, ", area_um2=", summary.buffer_area_um2,
-                ", arrival_min_ns=", summary.arrival_min_ns, ", arrival_max_ns=", summary.arrival_max_ns, ", wirelength_um=", summary.routed_wirelength_um,
-                ", target_skew_ns=", input.target_skew_ns, ", direct_roots=", direct->direct_roots, ", candidate_kind=", direct->candidate_kind);
-    if (metrics != nullptr) {
-      *metrics = std::move(direct->metrics);
-      metrics->nearest_queries = work.nearest_queries;
-      metrics->candidates_scored = work.candidates_scored;
-    }
-    return MaterializeTree(input, nodes, direct->roots);
-  }
-  nodes.resize(input.loads.size());
-  return std::nullopt;
-}
-
 auto balancesDepth(const ClusterSynthMetrics& balanced, const ClusterSynthMetrics& mixed) -> bool
 {
   const auto [shallow, deep] = std::ranges::minmax_element(balanced.depths);
@@ -1435,8 +1331,8 @@ auto betterFrontierClosure(const ClosedTree& candidate, const ClosedTree& incumb
   if (state.price_source_headroom) {
     const auto key = [&](const ClosedTree& tree) {
       const auto& metrics = tree.metrics;
-      return std::tuple{metrics.skewNs() > target_skew_ns + kClosureTolerance, metrics.source_full_track_load_pf, metrics.routed_wirelength_um,
-                        metrics.arrival_max_ns, metrics.buffer_area_um2};
+      return std::tuple{metrics.skewNs() > target_skew_ns + kClosureTolerance, metrics.source_load_pf, metrics.routed_wirelength_um, metrics.arrival_max_ns,
+                        metrics.buffer_area_um2};
     };
     return key(candidate) < key(incumbent);
   }
@@ -1484,8 +1380,8 @@ auto considerFrontierClosure(const ClusterSynthInput& input, const RouteEstimato
                 ", roots=", closed->roots.size(), ", kind=", closed->candidate_kind, ", min_depth=", min_depth, ", max_depth=", max_depth,
                 ", checked_nets=", closed->metrics.checked_net_count, ", area_um2=", closed->metrics.buffer_area_um2, ", skew_ns=", closed->metrics.skewNs(),
                 ", wirelength_um=", closed->metrics.routed_wirelength_um, ", source_wire_um=", closed->metrics.source_wirelength_um,
-                ", source_full_track_load_pf=", closed->metrics.source_full_track_load_pf,
-                ", pin_access_crossed_nets=", closed->metrics.pin_access_crossed_nets, ", pin_access_crossing_um=", closed->metrics.pin_access_crossing_um);
+                ", source_load_pf=", closed->metrics.source_load_pf, ", pin_access_crossed_nets=", closed->metrics.pin_access_crossed_nets,
+                ", pin_access_crossing_um=", closed->metrics.pin_access_crossing_um);
     const auto suffix = nodes.begin() + static_cast<std::ptrdiff_t>(before);
     const bool mixed = closed->candidate_kind.starts_with("mixed_");
     if (!CanCloseFrontier(frontier.size(), EffectiveRootMaxFanout(input))) {
@@ -1533,11 +1429,122 @@ auto selectBestClosure(ClosureSelectionState& state, double target_skew_ns, doub
   }
 }
 
+struct DriverSite
+{
+  LocalLegalization::CellPlacement cell;
+  NetParasitics route;
+  double nearest_um;
+  double displacement_um;
+  bool over_budget;
+  bool slew_ok;
+};
+
+template <typename Search, typename Price, typename Best, typename Master>
+auto improveCrossingFork(const RouteEstimator& routing, const Point<int>& target, std::span<const ClockLoad> children, std::string_view name,
+                         const Master& master, bool trunk, bool replacing, Best& best, Search&& search, Price&& price, std::size_t id) -> void
+{
+  if (!trunk || !best || std::get<1>(*best) <= 0.0)
+    return;
+  const auto before = std::get<1>(*best);
+  for (const auto& child : children) {
+    const auto point = child.access_geom.point;
+    if (routing.pinAccessCrossingUm(target, point) <= 0.0)
+      continue;
+    for (const auto bend : {Point<int>{target.get_x(), point.get_y()}, Point<int>{point.get_x(), target.get_y()}}) {
+      LocalLegalization::CellRequest request{.name = std::string(name), .desired_output = bend, .geometry = master.driver.geometry};
+      if (const auto next = search(request); next.success)
+        price(next.placements.front(), true);
+    }
+  }
+  if (std::get<1>(*best) < before && !replacing)
+    CTSLOG.info(Loc::current(), "Clock crossing fork: node=", id, ", before_um=", before, ", after_um=", std::get<1>(*best));
+}
+
+template <typename Locate>
+auto recertifyDriver(const ClusterSynthInput& input, const StageTimingModel& timing, const DriverPlacement& placement, DriverChoice& driver,
+                     ClusterNode& branch, DriverSite& site, bool accelerate, bool trunk, std::span<const ClockLoad> children, Locate&& locate, ClosedTree& tree)
+    -> bool
+{
+  const auto cost = [&](const MasterTiming& master, const DriverSite& pose) {
+    return master.delay(pose.route.timing_load_pf) + timing.masters().front().slope_ns_per_pf * master.driver.liberty.input_cap_pf;
+  };
+  const bool slow = accelerate && trunk && site.slew_ok && driver.master->delay(site.route.timing_load_pf) > timing.stageDelay() + input.target_skew_ns;
+  if (site.slew_ok && !slow)
+    return false;
+  const auto original = cost(*driver.master, site);
+  double best_cost = original;
+  std::optional<DriverChoice> replacement;
+  for (const auto& model : timing.masters()) {
+    if (&model == driver.master || (!slow && replacement && model.driver.liberty.area_um2 >= replacement->master->driver.liberty.area_um2))
+      continue;
+    auto trial = placement.recertifyAt(driver, model, children);
+    if (!trial)
+      continue;
+    if (auto legal = locate(*trial, true)) {
+      const double score = cost(model, *legal);
+      if (slow && (score >= best_cost || original - score <= input.target_skew_ns))
+        continue;
+      best_cost = score;
+      site = std::move(*legal);
+      replacement = std::move(trial);
+    }
+  }
+  if (!replacement)
+    return false;
+  tree.metrics.buffer_area_um2 += replacement->master->driver.liberty.area_um2 - driver.master->driver.liberty.area_um2;
+  driver = std::move(*replacement);
+  branch.load = driver.load;
+  return slow;
+}
+
+auto insertOverloadedTrunkRepeaters(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement,
+                                    std::vector<ClusterNode>& nodes, std::span<const std::size_t> order, LocalLegalization::OccupiedRows& occupied)
+    -> std::size_t
+{
+  const auto initial_size = nodes.size();
+  for (const auto id : order) {
+    auto& parent = nodes[id];
+    if (!parent.driver)
+      continue;
+    auto& drive = parent.driver.value();
+    const auto& model = *drive.master;
+    std::vector<ClockLoad> children;
+    children.reserve(parent.children.size());
+    for (const auto child : parent.children)
+      children.push_back(nodes[child].load);
+    const auto limit = LoadConstrainedCap(model.hard_cap_pf, model.driver.output_limits.cap_forced, children);
+    if (drive.route.loadPf() <= limit)
+      continue;
+    for (std::size_t index = 0; index < children.size(); ++index) {
+      const auto& load = children[index];
+      const auto point = load.access_geom.point;
+      const Point<int> middle{std::midpoint(drive.output.get_x(), point.get_x()), std::midpoint(drive.output.get_y(), point.get_y())};
+      auto bridge = placement.selectRepeaterAt(load, middle, limit);
+      if (!bridge || bridge->load.polarity != load.polarity || occupied.overlaps(bridge->placement))
+        continue;
+      auto trial = children;
+      trial[index] = bridge->load;
+      const auto route = routing.measure(drive.output, trial, model.driver.output_layers);
+      if (!route)
+        continue;
+      if (route->loadPf() > LoadConstrainedCap(model.hard_cap_pf, model.driver.output_limits.cap_forced, trial))
+        continue;
+      const auto child = parent.children[index];
+      occupied.insert(nodes.size(), bridge->placement);
+      parent.children[index] = nodes.size();
+      drive.route = route.value();
+      nodes.push_back({bridge->load, {child}, std::move(bridge), nodes[child].height + 1U, TrunkOrigin::kRepeater});
+      break;
+    }
+  }
+  return initial_size;
+}
+
 // Connectivity search works with ideal terminals. Allocate physical drivers
 // bottom up, once both the child fanout and the upstream budget are known.
 // All reservations belong to this forest and expire if it is discarded.
 auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
-                       std::vector<ClusterNode>& nodes, ClosedTree& tree) -> bool
+                       std::vector<ClusterNode>& nodes, ClosedTree& tree, bool accelerate = true) -> bool
 {
   const auto& roots = tree.roots;
   const auto base = input.occupied_placement ? input.occupied_placement : input.prepared_placement;
@@ -1561,8 +1568,6 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
       }
     }
   }
-  const bool independent = input.source.default_port_cap_budget
-                           && std::ranges::all_of(input.loads, [](const auto& l) { return l.kind == LoadKind::kSinkFF || l.kind == LoadKind::kSinkMacro; });
   const auto loads = [&](const LoadGroup& ids) {
     std::vector<ClockLoad> result;
     result.reserve(ids.size());
@@ -1571,12 +1576,18 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
     }
     return result;
   };
-  const bool detailed = timing.reservesAccess() || ((routing.hasPinAccessObstructions() || routing.hasTrackPromotion()) && routing.hasSpatialCoupling());
+  const bool detailed = timing.hasOperatingLimits() || ((routing.hasPinAccessObstructions() || routing.hasTrackPromotion()) && routing.hasSpatialCoupling());
   const auto delivered = detailed ? ClosedDriverSlews(input, routing, nodes, roots) : std::vector<DeliveredSlew>{};
   LocalLegalization::OccupiedRows occupied;
   std::vector<double> displacement;
   std::size_t blocked = 0U;
   std::size_t over_budget = 0U;
+  const auto area = tree.metrics.buffer_area_um2;
+  std::vector<std::pair<std::size_t, ClusterNode>> original;
+  if (accelerate)
+    for (auto id : order)
+      original.emplace_back(id, nodes[id]);
+  std::size_t accelerated = 0U;
   double largest_move = 0.0;
   for (const auto id : order | std::views::reverse) {
     auto& branch = nodes[id];
@@ -1592,16 +1603,15 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
     const bool trunk
         = std::ranges::any_of(children, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer || load.kind == LoadKind::kExistingClockBranch; });
     const auto accepts = [&](const MasterTiming& model, const NetParasitics& route, const FastStaPiModel& pi) {
-      if (!detailed || (!trunk && !model.reservesAccess())) {
+      if (!detailed || (!trunk && !model.hasOperatingLimits())) {
         return true;
       }
       const auto cap = LoadConstrainedCap(model.hard_cap_pf, model.driver.output_limits.cap_forced, children);
-      const double base_projection = RouteEstimator::projectedDriverLoadPf(route, cap, trunk, !trunk, independent);
-      const double projected = model.reservesAccess() ? model.operatingLoadPf(route, base_projection, trunk ? 0U : children.size()) : base_projection;
-      if (model.reservesAccess() && projected > std::min(cap, model.loadLimitPf(!trunk)))
+      const double projected = route.loadPf();
+      if (model.hasOperatingLimits() && projected > std::min(cap, model.loadLimitPf(!trunk)))
         return false;
       const auto& cell = model.driver.liberty;
-      const auto limit = std::min(model.reservesAccess() ? model.operatingLimitNs(!trunk) : input.max_slew_ns,
+      const auto limit = std::min(model.hasOperatingLimits() ? model.operatingLimitNs(!trunk) : input.max_slew_ns,
                                   UsableElectricalLimit(cell.output_slew_limit_ns).value_or(input.max_slew_ns));
       const EdgeValues fallback{model.safe_slew_ns, model.safe_slew_ns};
       for (const auto mode : {FastStaAnalysisKind::kLate, FastStaAnalysisKind::kEarly}) {
@@ -1616,29 +1626,13 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
     };
     // Assign provisionally. A larger cell changes both the pin load and
     // the legal site. Commit its reservation only after checking both nets.
-    struct Site
-    {
-      LocalLegalization::CellPlacement cell;
-      NetParasitics route;
-      double nearest_um;
-      double displacement_um;
-      bool over_budget;
-      bool slew_ok;
-    };
-    const auto locate = [&](const DriverChoice& choice, bool replacing) -> std::optional<Site> {
+    const auto locate = [&](const DriverChoice& choice, bool replacing) -> std::optional<DriverSite> {
       siblings[slot] = replacing ? choice.load : branch.load;
       const auto& master = *choice.master;
       const auto lower_limit = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, children);
       const auto upper_limit = upstream ? LoadConstrainedCap(upstream->master->hard_cap_pf, upstream->master->driver.output_limits.cap_forced, siblings)
-                                        : LoadConstrainedCap(input.source.full_track_cap_limit_pf.value_or(input.source.cap_limit_pf),
-                                                             input.source.electrical.cap_forced, siblings);
-      const auto ratio = [&](const NetParasitics& net, double cap, bool internal) {
-        if (!(cap > 0)) {
-          return 0.0;
-        }
-        const auto projected = RouteEstimator::projectedDriverLoadPf(net, cap, internal, !internal, independent);
-        return std::max({net.physical_load_pf, net.timing_load_pf, projected, internal ? net.fullTrackLoadPf() : 0.0}) / cap;
-      };
+                                        : LoadConstrainedCap(input.source.cap_limit_pf, input.source.electrical.cap_forced, siblings);
+      const auto ratio = [](const NetParasitics& net, double cap) { return cap > 0.0 ? net.loadPf() / cap : 0.0; };
       const auto target = choice.output;
       LocalLegalization::CellRequest request{.name = std::to_string(id), .desired_output = target, .geometry = master.driver.geometry};
       const auto search = [&](const LocalLegalization::CellRequest& cell) {
@@ -1668,11 +1662,11 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
       bool slew_ok = false;
       auto chosen = nearest.placements.front();
       std::vector<Point<int>> seen;
-      const auto price = [&](const LocalLegalization::CellPlacement& cell) {
+      const auto price = [&](const LocalLegalization::CellPlacement& cell, bool bypass = false) {
         const auto output = cell.origin + cell.geometry.output_offset_dbu;
         const auto pin = cell.origin + cell.geometry.input_offset_dbu;
-        if (ManhattanDbu(target, output) > max_distance || std::ranges::find(seen, output) != seen.end() || !routing.outsideObstructions(pin)
-            || !routing.outsideObstructions(output)) {
+        if ((!bypass && ManhattanDbu(target, output) > static_cast<double>(max_distance)) || std::ranges::find(seen, output) != seen.end()
+            || !routing.outsideObstructions(pin) || !routing.outsideObstructions(output)) {
           return;
         }
         seen.push_back(output);
@@ -1680,20 +1674,19 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
         access.point = pin;
         access.cell_footprint = Rect<int>{cell.origin, cell.origin + Point<int>{cell.geometry.width_dbu, cell.geometry.height_dbu}};
         FastStaPiModel pi;
-        auto down = routing.measure(output, children, master.driver.output_layers, detailed && (trunk || master.reservesAccess()) ? &pi : nullptr);
+        auto down = routing.measure(output, children, master.driver.output_layers, detailed && (trunk || master.hasOperatingLimits()) ? &pi : nullptr);
         auto up = routing.measure(source, siblings, layers);
         if (!up || !down) {
           return;
         }
         // The child pin and the legal station are both part of the parent load.
-        if (replacing && upstream && upstream->master->reservesAccess()) {
-          const auto projected = RouteEstimator::projectedDriverLoadPf(*up, upper_limit, true, false, independent);
-          if (upstream->master->operatingLoadPf(*up, projected, 0U) > std::min(upper_limit, upstream->master->safe_cap_pf))
+        if (replacing && upstream && upstream->master->hasOperatingLimits()) {
+          if (up->loadPf() > std::min(upper_limit, upstream->master->safe_cap_pf))
             return;
         }
-        const auto over = std::max({1.0, ratio(*up, upper_limit, true), ratio(*down, lower_limit, trunk)}) - 1.0;
+        const auto over = std::max({1.0, ratio(*up, upper_limit), ratio(*down, lower_limit)}) - 1.0;
         const bool legal_slew = accepts(master, *down, pi);
-        if (replacing && (over > 0.0 || !legal_slew)) {
+        if ((replacing || bypass) && (over > 0.0 || !legal_slew)) {
           return;
         }
         double crossing = routing.pinAccessCrossingUm(source, pin);
@@ -1737,35 +1730,17 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
           price(trial.placements.front());
         }
       }
+      improveCrossingFork(routing, target, children, request.name, master, trunk, replacing, best, search, price, id);
       if (!best) {
         return std::nullopt;
       }
-      return Site{chosen, std::move(*chosen_route), move, std::get<4>(*best), std::get<0>(*best) > 0.0, slew_ok};
+      return DriverSite{chosen, std::move(*chosen_route), move, std::get<4>(*best), std::get<0>(*best) > 0.0, slew_ok};
     };
     auto site = locate(driver, false);
     if (!site) {
       return false;
     }
-    if (!site->slew_ok) {
-      std::optional<DriverChoice> replacement;
-      for (const auto& model : timing.masters()) {
-        if (&model == driver.master || (replacement && model.driver.liberty.area_um2 >= replacement->master->driver.liberty.area_um2)) {
-          continue;
-        }
-        auto trial = placement.recertifyAt(driver, model, children);
-        if (trial) {
-          if (auto legal = locate(*trial, true)) {
-            site = std::move(legal);
-            replacement = std::move(trial);
-          }
-        }
-      }
-      if (replacement) {
-        tree.metrics.buffer_area_um2 += replacement->master->driver.liberty.area_um2 - driver.master->driver.liberty.area_um2;
-        driver = std::move(*replacement);
-        branch.load = driver.load;
-      }
-    }
+    accelerated += recertifyDriver(input, timing, placement, driver, branch, *site, accelerate, trunk, children, locate, tree);
     const auto& chosen = site->cell;
     displacement.push_back(site->nearest_um);
     blocked += site->nearest_um > 0.0;
@@ -1778,6 +1753,19 @@ auto assignDriverSites(const ClusterSynthInput& input, const RouteEstimator& rou
     branch.load.access_geom.point = chosen.origin + chosen.geometry.input_offset_dbu;
     branch.load.access_geom.cell_footprint = Rect<int>{chosen.origin, chosen.origin + Point<int>{chosen.geometry.width_dbu, chosen.geometry.height_dbu}};
     driver.load = branch.load;
+  }
+  const auto initial_size = insertOverloadedTrunkRepeaters(input, routing, placement, nodes, order, occupied);
+  if (accelerated)
+    CTSLOG.info(Loc::current(), "Clock slow trunk repricing: root=", input.root_net->get_name(), ", accelerated=", accelerated);
+  if ((nodes.size() != initial_size || accelerated) && !RefreshPlacedTiming(input, routing, nodes, tree)) {
+    if (!accelerated)
+      return false;
+    nodes.resize(initial_size);
+    for (auto& [id, node] : original)
+      nodes[id] = std::move(node);
+    tree.metrics.buffer_area_um2 = area;
+    CTSLOG.info(Loc::current(), "Clock slow trunk rollback: root=", input.root_net->get_name(), ", reverted=", accelerated);
+    return assignDriverSites(input, routing, placement, timing, nodes, tree, false);
   }
   if (!displacement.empty() && !input.concise) {
     std::ranges::sort(displacement);
@@ -1801,7 +1789,7 @@ auto materializeBestClosure(const ClusterSynthInput& input, const RouteEstimator
                             const DriverPlacement* promoted_placement, bool align_boundaries) -> ClockBuildResult
 {
   if (!state.best.has_value()) {
-    return failure("no polarity-compatible, DRV-legal FLUTE clock tree could be closed");
+    return SynthFailure("no polarity-compatible, DRV-legal FLUTE clock tree could be closed");
   }
   auto& best = *state.best;
   // Ascent keeps the winning frontier intact. Rebase only its saved closure nodes.
@@ -1874,7 +1862,7 @@ auto materializeBestClosure(const ClusterSynthInput& input, const RouteEstimator
   const auto delay_stages = align_boundaries ? AlignBoundaryBranches(input, routing, placement, timing, nodes, best, delay_nodes) : 0U;
   best.metrics.boundary_delay_stages = delay_stages;
   if (!assignDriverSites(input, routing, placement, timing, nodes, best)) {
-    return failure("no routable legal row site for a generated clock driver");
+    return SynthFailure("no routable legal row site for a generated clock driver");
   }
   const auto& summary = best.metrics;
   const auto [min_depth, max_depth] = std::ranges::minmax(summary.depths);
@@ -1913,7 +1901,7 @@ auto buildFailure(const ClusterSynthInput& input, std::string reason, const auto
                   const DirectClosureRejections& rejections = {}) -> ClockBuildResult
 {
   if (!input.report_failure) {
-    return failure(std::move(reason));
+    return SynthFailure(std::move(reason));
   }
   std::size_t inverted = 0U;
   double nearest = std::numeric_limits<double>::infinity();
@@ -1938,17 +1926,16 @@ auto buildFailure(const ClusterSynthInput& input, std::string reason, const auto
               distances_available ? std::to_string(farthest) : "n/a", "], polarities={noninverted=", frontier.size() - inverted, ", inverted=", inverted,
               "}, direct_rejections={fanout=", rejections.fanout, ", polarity=", rejections.polarity, ", route=", rejections.route, ", cap=", rejections.cap,
               ", driver_model=", rejections.driver_model, ", driver_slew=", rejections.driver_slew, ", child_slew=", rejections.child_slew, "}");
-  return failure(std::move(reason));
+  return SynthFailure(std::move(reason));
 }
 
 }  // namespace
 
-auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetrics* metrics, DriverAnchorPullStats* clock_pulls) -> ClockBuildResult
-{
+static const auto buildImpl = [](const ClusterSynthInput& input, ClusterSynthMetrics* metrics, DriverAnchorPullStats* clock_pulls) -> ClockBuildResult {
   if (metrics != nullptr) {
     *metrics = {};
   }
-  if (!validInput(input)) {
+  if (!SynthValidInput(input)) {
     return buildFailure(input, "invalid unified clock clustering input", input.loads);
   }
   const auto root_fanout_budget = EffectiveRootMaxFanout(input);
@@ -1971,9 +1958,8 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
     for (const auto& master : timing->masters()) {
       CTSLOG.info(Loc::current(), "TierTimingModel master: root=", input.root_net->get_name(), ", master=", master.driver.liberty.cell_master,
                   ", safe_cap_pf=", master.safe_cap_pf, ", safe_slew_ns=", master.safe_slew_ns, ", safe_wirelength_um=", master.safe_wirelength_um,
-                  ", operating_slew_ns=", master.transition_budget_ns, ", landing_pf=", master.access_pf,
-                  ", stack_pf=", input.route_rc.access_stack_pf.value_or(0.0), ", terminal_cap_pf=", master.terminal_cap_pf,
-                  ", terminal_slew_ns=", master.terminal_slew_ns, ", terminal_access_pf=", master.accessReservePf(1U));
+                  ", operating_slew_ns=", master.transition_budget_ns, ", terminal_cap_pf=", master.terminal_cap_pf,
+                  ", terminal_slew_ns=", master.terminal_slew_ns);
     }
   }
   std::optional<RouteEstimator> standalone_routing;
@@ -2001,9 +1987,6 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
                                      : std::nullopt;
   std::optional<ClusterSynthInput> adjusted;
   const bool ideal_port_waveform = input.source.slew_ns == EdgeValues{} && input.source.early_slew_ns.value_or(EdgeValues{}) == EdgeValues{};
-  // The ideal port waveform is prescribed independently of load. Its closure
-  // uses the full-track electrical limit while driven and non-ideal sources
-  // continue to use the characterized or calibrated source budget.
   if (input.source.default_port_cap_budget && !input.source.liberty.has_value() && !ideal_port_waveform) {
     double port_budget = timing->unbufferedPortCapLimit(input.source.cap_limit_pf);
     if (const auto min_entry_cap = placement.minSingleEntryCapFromSource(); min_entry_cap && *min_entry_cap > port_budget) {
@@ -2011,39 +1994,9 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
     }
     if (port_budget < input.source.cap_limit_pf) {
       adjusted.emplace(input);
-      adjusted->source.full_track_cap_limit_pf = input.source.cap_limit_pf;
       adjusted->source.cap_limit_pf = port_budget;
       CTSLOG.info(Loc::current(), "Unbuffered primary port cap budget: root=", input.root_net->get_name(), ", source_cap_pf=", input.source.cap_limit_pf,
                   ", port_budget_pf=", port_budget);
-    }
-  }
-  // When floorplan obstructions place every legal standard-cell site beyond the
-  // worst-case full-track capacitance of a fixed source while real physical and
-  // timing capacitance remain legal, bound the full-track guard by the exact
-  // irreducible single-entry geometric floor rather than failing closure.
-  {
-    const auto& source_ref = adjusted ? adjusted->source : input.source;
-    const double current_full_track_limit = source_ref.full_track_cap_limit_pf.value_or(source_ref.cap_limit_pf);
-    if (current_full_track_limit > 0.0) {
-      const auto prepared_entry = placement.minSingleEntrySourceCap(nullptr, source_ref.cap_limit_pf, source_ref.default_port_cap_budget);
-      const auto occupied_entry = input.occupied_placement
-                                      ? placement.minSingleEntrySourceCap(input.occupied_placement, source_ref.cap_limit_pf, source_ref.default_port_cap_budget)
-                                      : std::nullopt;
-      std::optional<double> floor_pf;
-      if (prepared_entry && prepared_entry->full_track_pf > current_full_track_limit) {
-        floor_pf = prepared_entry->full_track_pf;
-      }
-      if (occupied_entry && occupied_entry->full_track_pf > current_full_track_limit) {
-        floor_pf = floor_pf ? std::max(*floor_pf, occupied_entry->full_track_pf) : occupied_entry->full_track_pf;
-      }
-      if (floor_pf) {
-        if (!adjusted) {
-          adjusted.emplace(input);
-        }
-        adjusted->source.full_track_cap_limit_pf = *floor_pf + kClosureTolerance;
-        CTSLOG.info(Loc::current(), "Irreducible source entrance full-track floor: root=", input.root_net->get_name(),
-                    ", cap_limit_pf=", adjusted->source.cap_limit_pf, ", full_track_floor_pf=", *adjusted->source.full_track_cap_limit_pf);
-      }
     }
   }
   const auto& effective_input = adjusted ? *adjusted : input;
@@ -2063,8 +2016,28 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   AssignmentWork work;
   DriverAnchorPullStats local_pulls;
   auto& pulls = clock_pulls != nullptr ? *clock_pulls : local_pulls;
-  if (auto direct_build = tryDirectSingleLoadClosure(effective_input, routing, placement, *timing, nodes, work, metrics)) {
-    return std::move(*direct_build);
+  if (auto direct = ClusterSynthesizer::directClosure(effective_input, routing)) {
+    LoadGroup roots(nodes.size());
+    std::iota(roots.begin(), roots.end(), 0U);
+    if (input.loads.size() > 1U && input.single_gate_tier) {
+      if (auto driver = placement.selectAt(input.loads, input.source.polarity, input.source.point);
+          driver && direct->source_slew_ns > driver->master->safe_slew_ns) {
+        const double parasitic_delay = driver->master->intercept_ns;
+        ClosedTree buffered{{nodes.size()}, {}};
+        const auto height = std::ranges::max_element(nodes, {}, &ClusterNode::height)->height + 1U;
+        nodes.push_back({driver->load, roots, std::move(driver), height});
+        if (RefreshPlacedTiming(effective_input, routing, nodes, buffered) && direct->arrival_max_ns - buffered.metrics.arrival_max_ns > parasitic_delay) {
+          roots = std::move(buffered.roots);
+          direct = std::move(buffered.metrics);
+        } else {
+          nodes.pop_back();
+        }
+      }
+    }
+    if (metrics != nullptr) {
+      *metrics = std::move(*direct);
+    }
+    return MaterializeTree(effective_input, nodes, roots);
   }
   // Establish the leaf stage before source closure or arrival-driven ascent.
   // Preserved branches participate only after all raw sinks have drivers.
@@ -2148,7 +2121,9 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
     bool previous_sparse = false;
     std::optional<std::size_t> rejected_frontier;
     frontiers = std::to_string(active.size());
-    while (!active.empty()) {
+    for (;;) {
+      if (active.empty())
+        break;
       const auto dominated = [&](const ClosedTree& incumbent) {
         return effective_input.target_skew_ns > 0.0 && incumbent.metrics.skewNs() <= effective_input.target_skew_ns + kClosureTolerance
                && std::max(physical_depth, static_cast<double>(retainedDepth(active, trial_nodes))) > incumbent.metrics.max_path_depth;
@@ -2545,7 +2520,8 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
         const bool price_geometry = !price_trunk_depth && (wide || wire_limited) && merged * 2U < active.size();
         // Isolated hops change positions without merging branches. Retry
         // a rejected geometric handoff only after a real contraction.
-        if (!first_hop && active.size() > 1U && (stalled_merge || price_geometry) && (!rejected_frontier || active.size() < *rejected_frontier)) {
+        const auto active_count = active.size();
+        if (!first_hop && active_count > 1U && (stalled_merge || price_geometry) && (!rejected_frontier || active_count < *rejected_frontier)) {
           const double span_um = frontierLengthBound(trial_placement, active, trial_nodes);
           const auto reach = trunkReach(effective_input, routing, *timing, span_um);
           const auto pairwise_levels = std::bit_width(active.size() - 1U);
@@ -2713,7 +2689,9 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
       };
       // A fixed source and macro access detours can make an upper branch a full
       // stage later. Grow the earlier cohort before adding delay to that branch.
-      auto cohorts = levelCohorts(active, trial_nodes, effective_input.source.polarity, timing->stageDelay(), structural_offset || driven_macro_frontier, true);
+      const bool fold_boundaries = price_trunk_depth && !input.source.liberty && !input.source.default_port_cap_budget;
+      auto cohorts = levelCohorts(active, trial_nodes, effective_input.source.polarity, timing->stageDelay(),
+                                  !fold_boundaries && (structural_offset || driven_macro_frontier), !fold_boundaries);
       const bool deferred_built = cohorts.deferred_built;
       const bool deferred_existing = cohorts.deferred_existing;
       bool deferred_entrance = false;
@@ -2958,7 +2936,6 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   if (compare_trunk_drivers && !(wire_limited && merged_trunk)
       && (!winner_ptr->closure.best || std::ranges::max(winner_ptr->closure.best->metrics.depths) > physical_depth)) {
     depth_trial.emplace(AscentTrial{.nodes = can_compress ? nodes : std::move(nodes)});
-    // Estimate reachable depth with physical RC and full-track trunk
     // limits, retaining pin-access obstructions. As in promoted recovery,
     // price the complete projection at the allocated parent/child sites.
     const DriverPlacement depth_placement(*timing, routing, input.placementEnvironment(), input.source.point, input.max_slew_ns, input.source.pin_layers,
@@ -2975,8 +2952,8 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
         if (incumbent == nullptr) {
           return true;
         }
-        const auto candidate_depth = std::ranges::max(candidate.depths);
-        const auto incumbent_depth = std::ranges::max(incumbent->depths);
+        const auto candidate_depth = candidate.max_generated_depth;
+        const auto incumbent_depth = incumbent->max_generated_depth;
         if (!(candidate_depth < incumbent_depth && candidate.arrival_max_ns <= incumbent->arrival_max_ns
               && candidate.weighted_arrival_sum_ns * candidate.buffer_area_um2 <= incumbent->weighted_arrival_sum_ns * incumbent->buffer_area_um2)) {
           return false;
@@ -3100,8 +3077,8 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
               ", trunk_pull=", pull_name, ", priced_frontiers=", winner.closure.priced_frontiers, ", pruned_frontiers=", winner.closure.pruned_frontiers);
   const auto& rejections = winner.closure.direct_rejections;
   CTSLOG.info(Loc::current(), "UnifiedCluster direct closure rejections: root=", effective_input.root_net->get_name(), ", fanout=", rejections.fanout,
-              ", polarity=", rejections.polarity, ", route=", rejections.route, ", cap=", rejections.cap, ", projected_cap=", rejections.projected_cap,
-              ", driver_model=", rejections.driver_model, ", driver_slew=", rejections.driver_slew, ", child_slew=", rejections.child_slew);
+              ", polarity=", rejections.polarity, ", route=", rejections.route, ", cap=", rejections.cap, ", driver_model=", rejections.driver_model,
+              ", driver_slew=", rejections.driver_slew, ", child_slew=", rejections.child_slew);
   LoadGroup stalled_roots;
   if (!winner.closure.best && effective_input.report_failure && !winner.tried_geometric_trunk) {
     stalled_roots.reserve(winner.stalled.size());
@@ -3125,6 +3102,11 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   }
   const auto stalled_loads = stalled_roots | std::views::transform([&](auto id) -> const ClockLoad& { return winner.nodes[id].load; });
   return buildFailure(effective_input, "no polarity-compatible, DRV-legal FLUTE clock tree could be closed", stalled_loads, &placement, rejections);
+};
+
+auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetrics* metrics, DriverAnchorPullStats* clock_pulls) -> ClockBuildResult
+{
+  return buildImpl(input, metrics, clock_pulls);
 }
 
 }  // namespace icts::clustering

@@ -33,6 +33,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -137,6 +138,8 @@ struct LogicPathRow
   std::array<double, 4U> slew_ns{};
   std::array<FastStaPointIndex, 4U> launch{kInvalidFastStaPointIndex, kInvalidFastStaPointIndex, kInvalidFastStaPointIndex, kInvalidFastStaPointIndex};
 
+  std::array<FastStaPointIndex, 4U> windows{};
+
   [[nodiscard]] auto point(std::size_t state) const -> LogicPathPoint { return {arrival_ns[state], slew_ns[state], launch[state]}; }
 
   void set(std::size_t state, const FastStaTimingPoint& point, FastStaPointIndex launch_id)
@@ -144,10 +147,11 @@ struct LogicPathRow
     arrival_ns[state] = point.arrival_ns;
     slew_ns[state] = point.slew_ns;
     launch[state] = launch_id;
+    windows[state] = point.window;
   }
 };
 
-static_assert(sizeof(LogicPathRow) == 80U);
+static_assert(sizeof(LogicPathRow) == 80U + 4U * sizeof(FastStaPointIndex));
 
 // Mapping large electrical blocks keeps the memory lifetime independent of
 // malloc arena retention. Every block has one owner and can be freed as soon
@@ -354,6 +358,8 @@ struct LogicAnalysis : LogicTimingBuffers
       }
     };
 
+    std::mutex merge_mutex;
+    std::vector<CompactLaunchMerge> merges;
     LogicScratchRows<LogicPathRow> points;
     LogicScratchRows<std::array<FastStaTimingEdges, 2U>> waveforms;
     std::vector<std::pair<std::size_t, std::size_t>> level_ends;
@@ -418,6 +424,7 @@ struct LogicAnalysis : LogicTimingBuffers
   bool compact_publication = false;
   bool capture_paths_only = false;
   std::vector<bool> gate_control_fanin;
+  std::vector<bool> distinct_launch_clocks;
   std::size_t node_count = 0U;
   LogicTagRows tagged_early;
   LogicTagRows tagged_late;
@@ -435,17 +442,15 @@ struct LogicAnalysis : LogicTimingBuffers
   auto initialize(const FastStaContext& context, bool retain_tags, const std::vector<bool>* affected = nullptr, bool electrical_only = false,
                   bool paths_only = false, std::span<const unsigned char> complete_nets = {}, const LogicTraversal* traversal = nullptr,
                   bool publish_compact = false) -> void
-  {
+
+  // clang-format off
+ {
     baseline = &context;
     node_count = context.nodes.size();
     compact_publication = publish_compact;
-    capture_paths_only = paths_only;
-    tagged = retain_tags;
-    electrical_pass = electrical_only;
-    std::size_t count = context.nodes.size();
+    capture_paths_only = paths_only && !publish_compact; tagged = retain_tags; electrical_pass = electrical_only; std::size_t count = context.nodes.size();
     if (affected != nullptr) {
-      local_index.assign(context.nodes.size(), kInvalidFastStaPointIndex);
-      count = 0U;
+      local_index.assign(context.nodes.size(), kInvalidFastStaPointIndex); count = 0U;
       for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
         if (affected->at(node_id) || context.nodes.at(node_id).domain == FastStaNodeDomain::kClock) {
           local_index.at(node_id) = FastStaPointIndexOf(count++);
@@ -453,10 +458,7 @@ struct LogicAnalysis : LogicTimingBuffers
       }
     }
     if (paths_only || compact_publication || (electrical_pass && traversal != nullptr)) {
-      // Only drivers retain the electrical state needed to calculate a
-      // missing receiver response. Other nodes propagate arrival and tags.
-      std::vector<bool> drives_net(context.nodes.size(), false);
-      std::vector<bool> seed_clock(context.nodes.size(), false);
+      std::vector<bool> drives_net(context.nodes.size(), false); std::vector<bool> seed_clock(context.nodes.size(), false);
       for (FastStaNetId id = 0U; id < context.nets.size(); ++id) {
         const auto& net = context.nets[id];
         if (net.domain == FastStaNetDomain::kLogic && net.driver_node_id < drives_net.size()) {
@@ -478,8 +480,6 @@ struct LogicAnalysis : LogicTimingBuffers
             seed_clock[check.data_node_id] = true;
           }
         }
-        // Omit scratch rows for unobserved clock pins. Clock propagation
-        // already owns their waveforms, including the launch clock of each FF.
         for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
           if (context.nodes[id].domain == FastStaNodeDomain::kClock && seed_clock[id]) {
             clock_seeds.push_back(id);
@@ -493,17 +493,11 @@ struct LogicAnalysis : LogicTimingBuffers
           launch_outputs[launch.output_node_id] = true;
         }
       }
-      path_timing = std::make_unique<PathTiming>();
-      path_timing->storage_index.resize(count, kInvalidFastStaPointIndex);
-      path_timing->compact_nodes.resize(count);
-      std::size_t waveform_count = 0U;
-      std::size_t path_count = 0U;
-      const auto assign_storage = [&](FastStaNodeId id) {
+      path_timing = std::make_unique<PathTiming>(); path_timing->storage_index.resize(count, kInvalidFastStaPointIndex); path_timing->compact_nodes.resize(count); std::size_t waveform_count = 0U; std::size_t path_count = 0U; const auto assign_storage = [&](FastStaNodeId id) {
         if (!includes(id)) {
           return;
         }
-        const auto slot = index(id);
-        const auto& node = context.nodes[id];
+        const auto slot = index(id); const auto& node = context.nodes[id];
         if (sparse_clock_seeds && node.domain == FastStaNodeDomain::kClock && !seed_clock[id]) {
           return;
         }
@@ -516,8 +510,7 @@ struct LogicAnalysis : LogicTimingBuffers
             path_timing->input_drivers.push_back(incoming.front().first);
           }
         }
-        path_timing->compact_nodes[slot] = compact;
-        path_timing->storage_index[slot] = FastStaPointIndexOf(compact ? path_count++ : waveform_count++);
+        path_timing->compact_nodes[slot] = compact; path_timing->storage_index[slot] = FastStaPointIndexOf(compact ? path_count++ : waveform_count++);
       };
       if (traversal != nullptr) {
         std::vector<bool> assigned(context.nodes.size());
@@ -539,12 +532,10 @@ struct LogicAnalysis : LogicTimingBuffers
         }
       }
       if (electrical_pass) {
-        electrical.reset(waveform_count);
-        electrical_inputs.reset(path_count);
+        electrical.reset(waveform_count); electrical_inputs.reset(path_count);
       } else {
-        path_timing->waveforms.reset(waveform_count);
-        path_timing->points.reset(path_count);
-        if (compact_publication) {
+        path_timing->waveforms.reset(waveform_count); path_timing->points.reset(path_count);
+        if (compact_publication && !paths_only) {
           path_timing->provenance_overrides.resize(path_count);
         }
         path_timing->launch_heads.resize(context.nodes.size() + 1U, kInvalidFastStaPointIndex);
@@ -552,19 +543,34 @@ struct LogicAnalysis : LogicTimingBuffers
     } else if (electrical_pass) {
       electrical.resize(count);
     } else {
-      // On the initial commit the destination is empty. Build directly in
-      // resident node order so publication can move the timings in one step.
-      dense_publication = affected == nullptr || (count != 0U && context.logic_timing.early.empty() && count >= context.nodes.size() / 2U);
-      early.resize(dense_publication ? context.nodes.size() : count);
-      late.resize(dense_publication ? context.nodes.size() : count);
+      dense_publication = affected == nullptr || (count != 0U && context.logic_timing.early.empty() && count >= context.nodes.size() / 2U); early.resize(dense_publication ? context.nodes.size() : count); late.resize(dense_publication ? context.nodes.size() : count);
+    }
+    if (!electrical_pass && context.logicGraph().launches.size() > 1U) {
+      std::vector<FastStaPointIndex> first_clock(node_count, kInvalidFastStaPointIndex);
+      for (const auto& launch : context.logicGraph().launches) {
+        if (launch.output_node_id >= node_count || launch.clock_node_id >= node_count) {
+          continue;  // SeedLogicTiming diagnoses invalid launch arcs.
+        }
+        auto& first = first_clock[launch.output_node_id];
+        if (first == kInvalidFastStaPointIndex) {
+          first = launch.clock_node_id;
+        } else if (first != launch.clock_node_id) {
+          if (distinct_launch_clocks.empty()) {
+            distinct_launch_clocks.resize(node_count);
+          }
+          distinct_launch_clocks[first] = true; distinct_launch_clocks[launch.clock_node_id] = true;
+        }
+      }
+      tagged |= !distinct_launch_clocks.empty();
     }
     if (tagged) {
-      tagged_early.resize(count);
-      tagged_late.resize(count);
+      tagged_early.resize(count); tagged_late.resize(count);
     }
     for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
       updated_logic_node_count += includes(node_id) && context.nodes.at(node_id).domain == FastStaNodeDomain::kLogic ? 1U : 0U;
     }
+
+    // clang-format on
   }
 
   [[nodiscard]] auto includes(FastStaNodeId node_id) const -> bool { return local_index.empty() || local_index.at(node_id) != kInvalidFastStaPointIndex; }
@@ -625,7 +631,8 @@ struct LogicAnalysis : LogicTimingBuffers
       const auto storage = pointStorageIndex(node_id);
       const auto packed = path_timing->points.getOrDefault(storage).point(state);
       auto point = path_timing->timingPoint(packed);
-      if (compact_publication && point.valid) {
+      point.window = path_timing->points.getOrDefault(storage).windows[state];
+      if (!path_timing->provenance_overrides.empty() && point.valid) {
         const auto& override = path_timing->provenance_overrides[storage];
         if (override && (*override)[state].valid) {
           (*override)[state].apply(point);
@@ -663,7 +670,7 @@ struct LogicAnalysis : LogicTimingBuffers
       }
       const auto storage = pointStorageIndex(node_id);
       path_timing->points[storage].set(state, point, launch);
-      if (compact_publication && point.valid) {
+      if (!path_timing->provenance_overrides.empty() && point.valid) {
         const auto identity = [](const FastStaTimingPoint& value) {
           return std::tuple{value.stage_input_node_id,
                             value.driver_model_index,
@@ -711,260 +718,29 @@ struct LogicAnalysis : LogicTimingBuffers
   [[nodiscard]] auto complete() const -> bool { return diagnostic.empty(); }
 };
 
-struct CellResponse
-{
-  double gate_delay_ns = 0.0;
-  double driver_slew_ns = 0.0;
-  FastStaPointIndex arc_variant_index = 0U;
-  FastStaTransition input_transition = FastStaTransition::kRise;
-  FastStaTransition output_transition = FastStaTransition::kRise;
-  std::uint8_t analysis_index = 0U;
-  bool valid = false;
-};
+}  // namespace fast_sta
+}  // namespace icts
 
-class CellResponses
-{
- public:
-  [[nodiscard]] auto find(FastStaPointIndex variant, FastStaTransition input, FastStaTransition output, std::uint8_t analysis,
-                          const std::array<double, 4U>* slew) const -> std::optional<CellResponse>
-  {
-    if (_spill) {
-      const auto found = std::ranges::find_if(*_spill, [&](const auto& value) {
-        return value.arc_variant_index == variant && value.input_transition == input && value.output_transition == output && value.analysis_index == analysis;
-      });
-      return found == _spill->end() ? std::nullopt : std::optional{*found};
-    }
-    const auto slot = 2U * analysis + static_cast<unsigned>(input == FastStaTransition::kFall);
-    if ((_present & (1U << slot)) == 0U || variant != _variant || falling(slot) != (output == FastStaTransition::kFall)) {
-      return std::nullopt;
-    }
-    return response(slot, slew);
-  }
+namespace icts {
+namespace fast_sta {
+struct LogicResponseCache;
+struct LogicSlewSnapshot;
+class LaunchDag;
+}  // namespace fast_sta
+}  // namespace icts
 
-  auto push_back(const CellResponse& value, std::array<double, 4U>& slew) -> void
-  {
-    if (!_spill) {
-      const auto slot = 2U * value.analysis_index + static_cast<unsigned>(value.input_transition == FastStaTransition::kFall);
-      const auto bit = 1U << slot;
-      if ((_present == 0U || _variant == value.arc_variant_index) && (_present & bit) == 0U) {
-        _variant = value.arc_variant_index;
-        _delay[slot] = value.gate_delay_ns;
-        slew[slot] = value.driver_slew_ns;
-        _present |= bit;
-        _falling |= value.output_transition == FastStaTransition::kFall ? bit : 0U;
-        _valid |= value.valid ? bit : 0U;
-        return;
-      }
-      _spill = std::make_unique<std::vector<CellResponse>>();
-      for (std::size_t i = 0U; i < _delay.size(); ++i) {
-        if ((_present & (1U << i)) != 0U) {
-          _spill->push_back(response(i, &slew));
-        }
-      }
-    }
-    _spill->push_back(value);
-  }
+#define FAST_STA_LOGIC_ANALYSIS_TYPES_INCLUDED
+#include "FastSTALogicAnalysisTypes.hh"
+#undef FAST_STA_LOGIC_ANALYSIS_TYPES_INCLUDED
 
- private:
-  [[nodiscard]] auto falling(std::size_t slot) const -> bool { return (_falling & (1U << slot)) != 0U; }
-
-  [[nodiscard]] auto response(std::size_t slot, const std::array<double, 4U>* slew) const -> CellResponse
-  {
-    return {_delay[slot],
-            slew == nullptr ? 0.0 : (*slew)[slot],
-            _variant,
-            (slot & 1U) ? FastStaTransition::kFall : FastStaTransition::kRise,
-            falling(slot) ? FastStaTransition::kFall : FastStaTransition::kRise,
-            static_cast<std::uint8_t>(slot / 2U),
-            (_valid & (1U << slot)) != 0U};
-  }
-
-  // A single unate variant has one case per analysis and input edge.
-  // Extra variants and non-unate responses retain their exact keys.
-  std::array<double, 4U> _delay{};
-  std::unique_ptr<std::vector<CellResponse>> _spill;
-  FastStaPointIndex _variant = 0U;
-  std::uint8_t _present = 0U;
-  std::uint8_t _falling = 0U;
-  std::uint8_t _valid = 0U;
-};
-
-static_assert(sizeof(CellResponses) <= 48U);
-
-// The arrival pass only needs the selected electrical slew and its driver.
-struct LogicSlewPoint
-{
-  double slew_ns = 0.0;
-  double driver_input_slew_ns = 0.0;
-  FastStaPointIndex driver_model_index = kInvalidFastStaPointIndex;
-  FastStaPointIndex driver_arc_variant_index = kInvalidFastStaPointIndex;
-  bool driver_is_launch = false;
-  bool valid = false;
-};
-
-struct LogicSlewRow
-{
-  std::array<double, 4U> slew_ns;
-  std::array<double, 4U> driver_input_slew_ns;
-  std::array<FastStaPointIndex, 4U> driver;
-  std::array<FastStaPointIndex, 4U> arc;
-  std::uint8_t launch_mask = 0U;
-  std::uint8_t valid_mask = 0U;
-
-  auto set(std::size_t slot, const LogicElectricalPoint& point) -> void
-  {
-    slew_ns[slot] = point.slew_ns;
-    driver_input_slew_ns[slot] = point.slew_input_slew_ns;
-    driver[slot] = point.slew_driver;
-    arc[slot] = point.slew_arc;
-    const auto mask = 1U << slot;
-    launch_mask = static_cast<std::uint8_t>((launch_mask & ~mask) | (point.slew_launch ? mask : 0U));
-    valid_mask = static_cast<std::uint8_t>((valid_mask & ~mask) | (point.valid ? mask : 0U));
-  }
-
-  [[nodiscard]] auto at(std::size_t slot) const -> LogicSlewPoint
-  {
-    return {.slew_ns = slew_ns.at(slot),
-            .driver_input_slew_ns = driver_input_slew_ns[slot],
-            .driver_model_index = driver[slot],
-            .driver_arc_variant_index = arc[slot],
-            .driver_is_launch = (launch_mask & (1U << slot)) != 0U,
-            .valid = (valid_mask & (1U << slot)) != 0U};
-  }
-};
-
-static_assert(sizeof(LogicSlewRow) <= 104U);
-
-struct LogicSlewSnapshot
-{
-  struct InputSlew
-  {
-    std::array<double, 4U> values;
-    unsigned valid = 0U;
-  };
-
-  LogicScratchRows<LogicSlewRow> drivers;
-  LogicScratchRows<InputSlew> inputs;
-  std::vector<FastStaPointIndex> input_drivers;
-  std::vector<FastStaPointIndex> storage_index;
-  std::vector<bool> compact_nodes;
-
-  auto retainDrivers(LogicAnalysis& analysis, std::size_t block) -> void
-  {
-    if (analysis.electrical.hasBlock(block)) {
-      drivers.allocateBlock(block);
-      const auto from = analysis.electrical.block(block);
-      const auto to = drivers.block(block);
-      for (std::size_t row = 0U; row < from.size(); ++row) {
-        for (std::size_t state = 0U; state < from[row].size(); ++state) {
-          to[row].set(state, from[row][state]);
-        }
-      }
-      analysis.electrical.releaseBlock(block);
-    }
-  }
-
-  auto retainInputs(LogicAnalysis& analysis, std::size_t block) -> void
-  {
-    if (analysis.electrical_inputs.hasBlock(block)) {
-      inputs.allocateBlock(block);
-      const auto from = analysis.electrical_inputs.block(block);
-      const auto to = inputs.block(block);
-      for (std::size_t row = 0U; row < from.size(); ++row) {
-        for (std::size_t state = 0U; state < from[row].size(); ++state) {
-          to[row].values[state] = from[row][state].slew_ns;
-          to[row].valid |= static_cast<unsigned>(from[row][state].valid) << state;
-        }
-      }
-      analysis.electrical_inputs.releaseBlock(block);
-    }
-  }
-
-  auto retainIndex(LogicAnalysis& analysis) -> void
-  {
-    if (analysis.path_timing) {
-      storage_index = std::move(analysis.path_timing->storage_index);
-      compact_nodes = std::move(analysis.path_timing->compact_nodes);
-      input_drivers = std::move(analysis.path_timing->input_drivers);
-    }
-  }
-
-  [[nodiscard]] auto point(const LogicAnalysis& analysis, FastStaNodeId id, std::size_t state) const -> LogicSlewPoint
-  {
-    const auto index = analysis.index(id);
-    const auto slot = storage_index.empty() ? index : storage_index[index];
-    if (!compact_nodes.empty() && compact_nodes[index]) {
-      const auto& input = inputs.getOrDefault(slot);
-      LogicSlewPoint point{.slew_ns = input.values[state], .valid = (input.valid & (1U << state)) != 0U};
-      if (point.valid && !input_drivers.empty()) {
-        // A pin reached only by a net inherits the driver's electrical
-        // provenance. The wire changes the receiver slew, never its model.
-        const auto driver = input_drivers[slot];
-        if (analysis.includes(driver)) {
-          const auto source = drivers.getOrDefault(storage_index[analysis.index(driver)]).at(state);
-          point.driver_input_slew_ns = source.driver_input_slew_ns;
-          point.driver_model_index = source.driver_model_index;
-          point.driver_arc_variant_index = source.driver_arc_variant_index;
-          point.driver_is_launch = source.driver_is_launch;
-        } else {
-          const auto source = analysis.baseline->nodeTiming(driver, state < 2U)[state % 2U];
-          point.driver_input_slew_ns = source.slew_driver_input_slew_ns;
-          point.driver_model_index = source.slew_driver_model_index;
-          point.driver_arc_variant_index = source.slew_driver_arc_variant_index;
-          point.driver_is_launch = source.slew_driver_is_launch;
-        }
-      }
-      return point;
-    }
-    return drivers.getOrDefault(slot).at(state);
-  }
-};
-
-struct LogicResponseCache
-{
-  struct DriverKey
-  {
-    const FastStaLibertyCell* cell = nullptr;
-    std::size_t arc = 0U;
-    FastStaPiModel pi;
-    FastStaTransition transition = FastStaTransition::kRise;
-    double slew_ns = 0.0;
-    auto operator==(const DriverKey&) const -> bool = default;
-  };
-
-  using DriverEntry = std::pair<DriverKey, FastStaDmpDriverResult>;
-  // Workers own separate storage for this analysis. Results depend only on
-  // the electrical inputs, so equal inputs can share responses across pins.
-  mutable std::vector<std::vector<DriverEntry>> local_drivers;
-  std::optional<FastStaDriverResponseMemo::Frame> driver_memo = std::nullopt;
-  LogicScratchRows<CellResponses> cell_responses;
-  LogicScratchRows<std::array<double, 4U>> cell_slews;
-  std::vector<FastStaPointIndex> cell_response_index;
-  std::vector<std::size_t> cell_response_level_end;
-  std::vector<FastStaPointIndex> net_load_begin;
-  std::vector<std::size_t> net_response_level_end;
-  std::vector<unsigned char> complete_nets;
-  using LoadEdges = std::array<std::array<double, 2U>, 2U>;
-  LogicScratchRows<LoadEdges> load_delays;
-  LogicScratchRows<LoadEdges> load_slews;
-
-  LogicResponseCache() = default;
-  explicit LogicResponseCache(const FastStaContext& context);
-
-  // Arrival reduction uses the selected slew snapshot once all incoming
-  // responses for a point are merged. Keep the delays and drop the electrical
-  // slew samples that can no longer affect that reduction.
-  auto releaseSlewSamples() -> void
-  {
-    cell_slews.reset(0U);
-    load_slews.reset(0U);
-  }
-};
+namespace icts {
+namespace fast_sta {
 
 auto LogicNetLoad(const FastStaContext& context, const FastStaNet& net) -> double;
 auto ProposedDelta(const std::unordered_map<FastStaNodeId, double>& deltas, FastStaNodeId node_id) -> double;
 auto TimingSources(const LogicAnalysis& analysis, FastStaNodeId node, std::size_t transition, bool early, FastStaTimingPoint& scratch)
     -> std::span<const FastStaTimingPoint>;
+inline constexpr auto kTimingSources = &TimingSources;
 auto MakeLogicPreparation(const FastStaContext& context) -> std::shared_ptr<const FastStaLogicPreparation>;
 auto PrepareLogicTopology(FastStaContext& context) -> bool;
 auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result,
@@ -974,10 +750,16 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
                           LogicSlewSnapshot* slew_snapshot = nullptr, LogicSlewSnapshot* retained_slew = nullptr) -> bool;
 auto CollectDeferredClockPathLimits(const FastStaContext& context, std::span<const FastStaNodeId> late, std::span<const FastStaNodeId> early)
     -> std::optional<FastStaClockPathLimits>;
+auto ExtractLogicRelations(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result,
+                           std::span<FastStaClockPathCapture> path_limits, bool compact_checks) -> bool;
+auto trimLogicScratch(const FastStaContext& context, const char* phase) -> void;
 auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas,
-                  std::span<FastStaClockPathCapture> path_limits = {}, bool compact_checks = false, bool compact_replacement = false) -> LogicAnalysis;
+                  std::span<FastStaClockPathCapture> path_limits = {}, bool compact_checks = false, bool compact_replacement = false, bool require_power = true)
+    -> LogicAnalysis;
 auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const FastStaLogicAdjacency<LogicEdge>& outgoing,
                         const std::vector<FastStaNodeId>* changed_launch_clocks = nullptr) -> std::vector<bool>;
+auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const FastStaLogicAdjacency<LogicEdge>& outgoing,
+                        const std::vector<FastStaNodeId>* changed_launch_clocks) -> std::vector<bool>;
 auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region,
                         const std::vector<FastStaNodeId>* changed_launch_clocks = nullptr, std::span<FastStaClockPathCapture> path_limits = {},
                         bool compact_checks = false) -> LogicAnalysis;

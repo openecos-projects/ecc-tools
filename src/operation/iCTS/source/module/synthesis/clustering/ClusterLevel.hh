@@ -81,6 +81,7 @@ class ClusterHuddler
   double _min_step_dbu;
   bool _leaf_adjacent = true;
   double _min_full_track_cap_per_um = 0.0;
+  double _min_routed_cap_per_um = 0.0;
   double _max_hard_cap_pf = 0.0;
   double _dbu_per_um = 0.0;
 };

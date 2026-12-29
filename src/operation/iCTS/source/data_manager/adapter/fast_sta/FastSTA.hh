@@ -163,6 +163,9 @@ class FastSTA
                                    std::span<FastStaClockPathCapture> inspect_paths, bool defer_logic_until_commit = false,
                                    std::unique_ptr<FastStaContext>* captured_routes = nullptr, ScopedFastStaContext* last_route_owner = nullptr,
                                    std::optional<FastStaContextId> shared_logic_source = std::nullopt) -> FastStaBuildResult;
+  static auto collectGateControls(const FastStaContext& context, const fast_sta::LogicAnalysis& result, std::vector<FastStaTimingRelationFact>& composed)
+      -> bool;
+  static auto validateReceipts(const FastStaContext& context, const Design& design) -> bool;
   static auto gateBypassFailsSkewChecks(const FastStaContext& context, std::span<const FastStaGateResizeMeasurements::SkewWitness> witnesses) -> bool;
   static auto gateTrialFailsPulseChecks(const FastStaContext& context, std::span<const FastStaNodeId> clock_nodes,
                                         const FastStaGateResizeMeasurements& baseline, std::span<const std::string> resized_instances) -> bool;

@@ -1,8 +1,10 @@
 add_library(
   icts_source_module_synthesis_conditioning
   STATIC
+  BoundaryRegionSynthesis.cc
   ClockConditioner.cc
   ClockGateResize.cc
+  ClockGateResizeRestore.cc
   SinkClassifier.cc
 )
 
@@ -11,12 +13,13 @@ target_link_libraries(
   PUBLIC
   icts_source_data_manager_adapter_fast_sta
   icts_source_data_manager_design
+  icts_source_module_synthesis_model
   PRIVATE
   icts_source_data_manager_adapter_fast_sta_liberty
   icts_source_data_manager_config
   icts_source_data_manager_io
   icts_source_module_routing_legalization
-  icts_source_module_synthesis_model
+  icts_source_module_synthesis_clustering
   icts_source_module_synthesis_realization
   icts_source_toolkit_logger
   icts_source_toolkit_monitor

@@ -105,7 +105,7 @@ struct PlacementBounds
   double dbu;
   double min_track_cap;
 
-  PlacementBounds(const StageTimingModel& timing, const RouteEstimator& routing) : dbu(routing.rc().dbu_per_um), min_track_cap(routing.minFullTrackCapPerUm())
+  PlacementBounds(const StageTimingModel& timing, const RouteEstimator& routing) : dbu(routing.rc().dbu_per_um), min_track_cap(routing.minWireCapPerUm())
   {
     for (const auto& master : timing.masters()) {
       safe_wire = std::max({safe_wire, master.safe_wirelength_um, master.wireLimitUm(true)});
@@ -177,12 +177,12 @@ auto pullBudgetDbu(const DriverChoice& driver, const MasterTiming& master, const
   const bool forced = master.driver.output_limits.cap_forced;
   const bool leaf = std::ranges::all_of(loads, terminal);
   const double safe_cap = LoadConstrainedCap(master.loadLimitPf(leaf), forced, loads);
-  const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, forced, loads) - TrunkCapReservePf(routing, master.driver.geometry, loads);
+  const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, forced, loads);
   const double wire_margin = master.wireLimitUm(leaf) - route.wirelength_um;
   const auto budget = rc.dbu_per_um
                       * std::min({wire_margin, length(safe_cap - route.physical_load_pf, rc.capacitance_per_um_pf),
                                   length(safe_cap - route.timing_load_pf, rc.timing_capacitance_per_um_pf),
-                                  length(hard_cap - route.fullTrackLoadPf(), routing.fullTrackExtensionCapPf(rc.dbu_per_um))});
+                                  length(hard_cap - route.loadPf(), routing.extensionCapPf(rc.dbu_per_um))});
   return std::isfinite(budget) ? std::max(0.0, budget) : 0.0;
 }
 
@@ -1265,7 +1265,8 @@ auto splitStretchedLeaves(std::span<const ClockLoad> loads, std::vector<PlacedCl
 ClusterHuddler::ClusterHuddler(std::span<const ClusterNode> nodes, std::span<const std::size_t> ids, const StageTimingModel& timing,
                                const RouteEstimator& routing, double minimum_route_pitch_dbu)
     : _min_step_dbu(std::max(1.0, minimum_route_pitch_dbu)),
-      _min_full_track_cap_per_um(routing.minFullTrackCapPerUm()),
+      _min_full_track_cap_per_um(routing.minWireCapPerUm()),
+      _min_routed_cap_per_um(routing.minWireCapPerUm()),
       _max_hard_cap_pf(timing.masters().empty() ? 0.0 : std::ranges::max_element(timing.masters(), {}, &MasterTiming::hard_cap_pf)->hard_cap_pf),
       _dbu_per_um(routing.rc().dbu_per_um)
 {
@@ -1394,8 +1395,7 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
         opt_max_y = std::max(opt_max_y, oy);
       }
       const double opt_hpwl_um = ((opt_max_x - opt_min_x) + (opt_max_y - opt_min_y)) / _dbu_per_um;
-      if (pin_cap > _max_hard_cap_pf
-          || (has_built && _min_full_track_cap_per_um > 0.0 && pin_cap + opt_hpwl_um * _min_full_track_cap_per_um > _max_hard_cap_pf)) {
+      if (pin_cap > _max_hard_cap_pf || (has_built && _min_routed_cap_per_um > 0.0 && pin_cap + opt_hpwl_um * _min_routed_cap_per_um > _max_hard_cap_pf)) {
         continue;
       }
     }
@@ -1435,9 +1435,7 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
         const auto moved = driver->load.access_geom.point;
         const auto& master = *driver->master;
         const auto hard_cap = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, child.loads);
-        const auto routed_load = !(child.trunk ? compact_trunks : compact_leaves) ? driver->route.fullTrackLoadPf()
-                                 : child.trunk ? RouteEstimator::projectedDetailedLoadPf(driver->route, hard_cap, true)
-                                               : std::max(driver->route.fullTrackLoadPf(), RouteEstimator::projectedLeafLoadPf(driver->route, hard_cap, true));
+        const double routed_load = driver->route.loadPf();
         if (routed_load <= hard_cap && ManhattanDbu(origin, moved) <= step && ManhattanDbu(moved, target) < ManhattanDbu(origin, target)
             && (!bounded_leaf || outsideSpanDbu(box, driver->output) <= leaf_extension_dbu)) {
           return driver;
@@ -1552,9 +1550,9 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   const auto parallel_placement = placement.withoutCertificationReuse();
   const bool invert = loads.front().polarity != options.upstream_polarity;
   const bool all_terminal = std::ranges::all_of(loads, terminal);
-  const double full_track_rate = routing.minFullTrackCapPerUm();
+  const double routed_rate = routing.minWireCapPerUm();
   const auto capacity_rank = [&](const MasterTiming& master) {
-    const double wire_reach = full_track_rate > 0.0 ? master.hard_cap_pf / full_track_rate : master.safe_wirelength_um;
+    const double wire_reach = routed_rate > 0.0 ? master.hard_cap_pf / routed_rate : master.safe_wirelength_um;
     return std::tuple{master.driver.liberty.timing_arc.negative_unate == invert, std::min(master.loadLimitPf(all_terminal), master.hard_cap_pf),
                       all_terminal ? master.wireLimitUm(true) : std::min(master.safe_wirelength_um, wire_reach)};
   };
@@ -1585,7 +1583,7 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   // The uncongested level retains the leaf-adjacent, minimum input-cap
   // solution. Drive alternatives belong where the frontier runs out of reach.
   auto certification_options = options;
-  certification_options.price_trunk_depth &= options.compression_target.has_value() || splits.cap + splits.full_track > 0U;
+  certification_options.price_trunk_depth &= options.compression_target.has_value() || splits.cap + splits.routed > 0U;
   const auto assigned = std::chrono::steady_clock::now();
   const auto needs_driver = [&](const auto& members) -> bool { return members.size() != 1U || invert || terminal(loads[members.front()]); };
   struct CertifiedGroup
@@ -1711,7 +1709,7 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   }
   CTSLOG.info(Loc::current(), "Clock cluster level: loads=", loads.size(), ", clusters=", result.size(), ", compact_leaves=", sizing.compact,
               ", assigned_clusters=", pending.size(), ", certified_clusters=", certified_clusters, ", assignment_fanout_splits=", splits.fanout,
-              ", assignment_cap_splits=", splits.cap, ", assignment_full_track_splits=", splits.full_track,
+              ", assignment_cap_splits=", splits.cap, ", assignment_routed_splits=", splits.routed,
               ", assignment_s=", std::chrono::duration<double>(assigned - started).count(),
               ", certification_s=", std::chrono::duration<double>(certified_at - assigned).count(),
               ", repair_s=", std::chrono::duration<double>(repaired - certified_at).count(),
