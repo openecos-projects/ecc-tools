@@ -17,11 +17,15 @@
 #include "DieBuilder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "DataManager.hpp"
+#include "FPInterface.hpp"
 #include "Logger.hpp"
 #include "MPPlacementUtil.hpp"
 #include "Monitor.hpp"
@@ -76,6 +80,62 @@ int32_t alignUpChecked(int64_t value, int32_t step)
   return static_cast<int32_t>(aligned);
 }
 
+int32_t ioTrackPitch(const RoutingLayer& layer)
+{
+  const auto pitch = layer.get_prefer_direction() == Direction::kHorizontal ? layer.get_pitch_y() : layer.get_pitch_x();
+  return pitch > 0 ? pitch : layer.get_prefer_track_pitch();
+}
+
+int64_t ioSnapTrack(int64_t value, const RoutingLayer& layer, bool up)
+{
+  const int64_t pitch = ioTrackPitch(layer);
+  const auto offset = layer.get_prefer_direction() == Direction::kHorizontal ? layer.get_offset_y() : layer.get_offset_x();
+  const auto origin = offset < 0 ? std::max(layer.get_prefer_track_offset(), 0) : offset;
+  const int64_t mod = ((value - origin) % pitch + pitch) % pitch;
+  return value - mod + (up && mod ? pitch : 0);
+}
+
+// Mirrors IOPlacer::makeTracks() capacity calculation for a single (edge, layer) pair.
+// Returns -1 when the die span cannot fit the layer's minimum IO pin depth.
+int64_t ioEdgeLayerCapacity(const RoutingLayer& layer, const RoutingLayer& access, bool increasing, int64_t along_lo, int64_t along_hi,
+                            int64_t perp_lo, int64_t perp_hi, int64_t die_along_lo, int64_t die_along_hi, int64_t* out_stride = nullptr,
+                            int64_t* out_guard = nullptr)
+{
+  const int32_t width = layer.get_min_width();
+  const int64_t pitch = ioTrackPitch(layer);
+  const int64_t access_pitch = ioTrackPitch(access);
+  if (width <= 0 || pitch <= 0 || access_pitch <= 0) {
+    return -1;
+  }
+  const int64_t half = (int64_t{width} + 1) / 2;
+  const int64_t min_depth = (int64_t{layer.get_min_area()} + width - 1) / width;
+  const int64_t distance = std::max(half, min_depth - half);
+  const int64_t boundary = increasing ? perp_lo : perp_hi;
+  const int64_t track = ioSnapTrack(boundary + (increasing ? distance : -distance), access, increasing);
+  const int64_t depth = std::abs(track - boundary) + half;
+  if (depth > INT32_MAX || depth > perp_hi - perp_lo) {
+    return -1;
+  }
+  const int32_t spacing = std::max(layer.get_spacing(), FPI.getRoutingLayerSpacing(layer.get_name(), width, static_cast<int32_t>(depth)));
+  const int64_t stride = (int64_t{width} + spacing + pitch - 1) / pitch * pitch;
+  if (stride <= 0) {
+    return -1;
+  }
+  if (out_stride != nullptr) {
+    *out_stride = stride;
+  }
+  if (out_guard != nullptr) {
+    *out_guard = access_pitch;
+  }
+  const int64_t lo = std::max(along_lo, die_along_lo + access_pitch);
+  const int64_t hi = std::min(along_hi, die_along_hi - access_pitch);
+  const int64_t first = ioSnapTrack(lo + width / 2, layer, true);
+  const int64_t last = ioSnapTrack(hi - half, layer, false);
+  if (first < INT32_MIN || first > INT32_MAX || last < INT32_MIN || last > INT32_MAX) {
+    return -1;
+  }
+  return last < first ? 0 : (last - first) / stride + 1;
+}
 }  // namespace
 
 void DieBuilder::build()
@@ -274,6 +334,187 @@ void DieBuilder::buildFloorplan()
     };
     core_width = coverPlaced(core_width, left, lx, max_placed_x, site->second.get_width());
     core_height = coverPlaced(core_height, bottom, ly, max_placed_y, site->second.get_height());
+
+    // Ensure auto-sized die_util cores have enough perimeter IO track slots for all signal IO pins
+    // when auto IO pin placement is active, while leaving cores that already fit bit-identical.
+    if (config.io_placer_mode == IOPlacerMode::kIOPin && config.io_pin_placement_mode != PlacementMode::kFile
+        && !config.io_pin_layer_name_list.empty()) {
+      int64_t signal_io_count = 0;
+      for (const auto& pin : database.get_io_pin_list()) {
+        if (!pin.get_special_net()) {
+          ++signal_io_count;
+        }
+      }
+      if (signal_io_count > 0) {
+        std::vector<const RoutingLayer*> horizontal;
+        std::vector<const RoutingLayer*> vertical;
+        std::set<std::string> seen_layers;
+        const auto& layer_map = database.get_routing_layer_name_to_idx_map();
+        const auto& layer_list = database.get_routing_layer_list();
+        for (const auto& name : config.io_pin_layer_name_list) {
+          const auto it = layer_map.find(name);
+          if (!seen_layers.insert(name).second || it == layer_map.end()) {
+            continue;
+          }
+          const auto& layer = layer_list.at(it->second);
+          if (layer.get_min_width() <= 0 || ioTrackPitch(layer) <= 0 || layer.get_prefer_direction() == Direction::kNone) {
+            continue;
+          }
+          (layer.get_prefer_direction() == Direction::kHorizontal ? horizontal : vertical).push_back(&layer);
+        }
+        if (!horizontal.empty() && !vertical.empty()) {
+          const int32_t site_w = site->second.get_width();
+          const int32_t site_h = site->second.get_height();
+          const int32_t grid = std::max(1, database.get_manufacture_grid());
+          const int64_t core_lx = alignUpChecked(left, grid);
+          const int64_t core_ly = alignUpChecked(bottom, grid);
+
+          auto compute_io_slots = [&](int64_t cand_w, int64_t cand_h, double* out_rate_w = nullptr, double* out_rate_h = nullptr,
+                                      double* out_loss_slots = nullptr) -> int64_t {
+            if (left + cand_w + right > INT32_MAX || bottom + cand_h + top > INT32_MAX) {
+              return -1;
+            }
+            const int64_t die_w = left + cand_w + right;
+            const int64_t die_h = bottom + cand_h + top;
+            const int64_t eff_w = FPUTIL.alignDown(std::max<int64_t>(0, left + cand_w - core_lx), site_w);
+            const int64_t eff_h = FPUTIL.alignDown(std::max<int64_t>(0, bottom + cand_h - core_ly), site_h);
+            if (eff_w < site_w || eff_h < site_h) {
+              return -1;
+            }
+            const int64_t core_ux = core_lx + eff_w;
+            const int64_t core_uy = core_ly + eff_h;
+
+            int64_t total_slots = 0;
+            double rate_w = 0.0;
+            double rate_h = 0.0;
+            double loss_slots = 0.0;
+            // LEFT & RIGHT (vertical edges, horizontal pin layers, vertical access layer)
+            for (const bool increasing : {true, false}) {
+              for (const auto* layer : horizontal) {
+                int64_t stride = 0;
+                int64_t guard = 0;
+                const int64_t cap =
+                    ioEdgeLayerCapacity(*layer, *vertical.front(), increasing, core_ly, core_uy, 0, die_w, 0, die_h, &stride, &guard);
+                if (cap < 0) {
+                  return -1;
+                }
+                total_slots += cap;
+                if (stride > 0) {
+                  rate_h += 1.0 / static_cast<double>(stride);
+                  const int64_t loss_dbu = std::max<int64_t>(0, guard - core_ly) + std::max<int64_t>(0, guard - (die_h - core_uy))
+                                           + layer->get_min_width() + stride;
+                  loss_slots += static_cast<double>(loss_dbu) / static_cast<double>(stride);
+                }
+              }
+            }
+            // BOTTOM & TOP (horizontal edges, vertical pin layers, horizontal access layer)
+            for (const bool increasing : {true, false}) {
+              for (const auto* layer : vertical) {
+                int64_t stride = 0;
+                int64_t guard = 0;
+                const int64_t cap =
+                    ioEdgeLayerCapacity(*layer, *horizontal.front(), increasing, core_lx, core_ux, 0, die_h, 0, die_w, &stride, &guard);
+                if (cap < 0) {
+                  return -1;
+                }
+                total_slots += cap;
+                if (stride > 0) {
+                  rate_w += 1.0 / static_cast<double>(stride);
+                  const int64_t loss_dbu = std::max<int64_t>(0, guard - core_lx) + std::max<int64_t>(0, guard - (die_w - core_ux))
+                                           + layer->get_min_width() + stride;
+                  loss_slots += static_cast<double>(loss_dbu) / static_cast<double>(stride);
+                }
+              }
+            }
+            if (out_rate_w != nullptr) {
+              *out_rate_w = rate_w;
+            }
+            if (out_rate_h != nullptr) {
+              *out_rate_h = rate_h;
+            }
+            if (out_loss_slots != nullptr) {
+              *out_loss_slots = loss_slots;
+            }
+            return total_slots;
+          };
+
+          double rate_w = 0.0;
+          double rate_h = 0.0;
+          double loss_slots = 0.0;
+          const int64_t init_slots = compute_io_slots(core_width, core_height, &rate_w, &rate_h, &loss_slots);
+          if (init_slots < signal_io_count) {
+            const int64_t base_w = core_width;
+            const int64_t base_h = core_height;
+            // Fallback analytical rate if the initial die was too tiny to fit minimum pin depth.
+            if (rate_w <= 0.0 || rate_h <= 0.0) {
+              rate_w = 0.0;
+              rate_h = 0.0;
+              loss_slots = 0.0;
+              for (const auto* layer : horizontal) {
+                const int64_t pitch = ioTrackPitch(*layer);
+                const int64_t stride = (int64_t{layer->get_min_width()} + std::max(0, layer->get_spacing()) + pitch - 1) / pitch * pitch;
+                if (stride > 0) {
+                  rate_h += 2.0 / static_cast<double>(stride);
+                  loss_slots += 4.0;
+                }
+              }
+              for (const auto* layer : vertical) {
+                const int64_t pitch = ioTrackPitch(*layer);
+                const int64_t stride = (int64_t{layer->get_min_width()} + std::max(0, layer->get_spacing()) + pitch - 1) / pitch * pitch;
+                if (stride > 0) {
+                  rate_w += 2.0 / static_cast<double>(stride);
+                  loss_slots += 4.0;
+                }
+              }
+            }
+
+            const double rate_per_scale = static_cast<double>(base_w) * rate_w + static_cast<double>(base_h) * rate_h;
+            double scale = 1.0;
+            if (rate_per_scale > 0.0) {
+              scale = std::max(scale, (static_cast<double>(signal_io_count) + loss_slots) / rate_per_scale);
+            } else if (init_slots > 0) {
+              scale = std::max(scale, static_cast<double>(signal_io_count) / static_cast<double>(init_slots));
+            }
+            const int64_t max_access_pitch = std::max<int64_t>(ioTrackPitch(*horizontal.front()), ioTrackPitch(*vertical.front()));
+            int64_t cand_w = std::max<int64_t>(base_w, alignUpChecked(checkedDBU(std::ceil(static_cast<double>(base_w) * scale)), site_w));
+            int64_t cand_h = std::max<int64_t>(base_h, alignUpChecked(checkedDBU(std::ceil(static_cast<double>(base_h) * scale)), site_h));
+            int64_t final_slots = init_slots;
+            for (int iter = 0; iter < 16; ++iter) {
+              double iter_rate_w = 0.0;
+              double iter_rate_h = 0.0;
+              const int64_t slots = compute_io_slots(cand_w, cand_h, &iter_rate_w, &iter_rate_h);
+              if (slots >= signal_io_count) {
+                final_slots = slots;
+                break;
+              }
+              if (slots < 0) {
+                const int64_t bump = std::max<int64_t>(max_access_pitch * 4, std::max(site_w, site_h));
+                cand_w = alignUpChecked(cand_w + bump, site_w);
+                cand_h = alignUpChecked(cand_h + bump, site_h);
+                continue;
+              }
+              final_slots = slots;
+              const int64_t deficit = signal_io_count - slots;
+              const double iter_rate = static_cast<double>(base_w) * iter_rate_w + static_cast<double>(base_h) * iter_rate_h;
+              const double delta_s = iter_rate > 0.0 ? (static_cast<double>(deficit) / iter_rate) : 0.05;
+              const int64_t step_w
+                  = std::max<int64_t>(site_w, alignUpChecked(checkedDBU(std::ceil(static_cast<double>(base_w) * delta_s)), site_w));
+              const int64_t step_h
+                  = std::max<int64_t>(site_h, alignUpChecked(checkedDBU(std::ceil(static_cast<double>(base_h) * delta_s)), site_h));
+              cand_w = alignUpChecked(cand_w + step_w, site_w);
+              cand_h = alignUpChecked(cand_h + step_h, site_h);
+            }
+            if (final_slots >= signal_io_count) {
+              FPLOG.info(Loc::current(), "Expanded die_util core for ", signal_io_count, " signal IO pin(s) (", init_slots, " -> ",
+                         final_slots, " legal slots): ", static_cast<double>(base_w) / dbu, "x", static_cast<double>(base_h) / dbu,
+                         " um -> ", static_cast<double>(cand_w) / dbu, "x", static_cast<double>(cand_h) / dbu, " um.");
+              core_width = cand_w;
+              core_height = cand_h;
+            }
+          }
+        }
+      }
+    }
     if (left + core_width + right > INT32_MAX || bottom + core_height + top > INT32_MAX) {
       FPLOG.error(Loc::current(), "Die size including margins exceeds the supported DBU range.");
     }
