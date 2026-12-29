@@ -62,7 +62,7 @@ std::string IdbDirectionToString(idb::IdbConnectDirection direction)
       return "INPUT";
     case idb::IdbConnectDirection::kOutput:
       return "OUTPUT";
-    case idb::IdbConnectDirection::kOutputTristate:
+    case idb::IdbConnectDirection::kOutputTriState:
       return "OUTPUT_TRISTATE";
     case idb::IdbConnectDirection::kInOut:
       return "INOUT";
