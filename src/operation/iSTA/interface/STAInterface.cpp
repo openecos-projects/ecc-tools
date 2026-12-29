@@ -173,6 +173,8 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
         throw std::invalid_argument(key + " must be 0 or 1");
     }
   }
+  // Reject malformed report options before invalidating a completed timing session.
+  DataManager::readReportSwitches(config_map);
   // From this point initialization may mutate the shared design and constraints.
   _initialized = false;
   _model_ready = false;

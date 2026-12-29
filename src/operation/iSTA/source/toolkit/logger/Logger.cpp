@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "Logger.hpp"
 
+#include "utility/logger/NativeOperation.hpp"
+
 namespace ista {
 
 // public
@@ -43,7 +45,27 @@ void Logger::destroyInst()
   }
 }
 
+void Logger::openLogFileStream(const std::string& log_file_path)
+{
+  closeLogFileStream();
+  _log_file.clear();
+  _log_file.open(log_file_path);
+  if (!_log_file.is_open()) {
+    throw ecos::diag::NativeToolError("artifact.write_failed", ecc::NativeOperation::nameOr("iSTA"), "Failed to open log file '" + log_file_path + "'");
+  }
+  _log_file_path = log_file_path;
+}
+
 // private
+
+[[noreturn]] void Logger::fail(const std::string& message)
+{
+  if (ecc::NativeOperation::throwOnError()) {
+    throw ecos::diag::NativeToolError("sta.corner_failed", ecc::NativeOperation::nameOr("iSTA"), message);
+  }
+  closeLogFileStream();
+  std::exit(EXIT_FAILURE);
+}
 
 Logger* Logger::_log_instance = nullptr;
 

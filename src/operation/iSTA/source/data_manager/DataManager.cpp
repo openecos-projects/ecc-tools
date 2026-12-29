@@ -70,11 +70,39 @@ void DataManager::destroyInst()
 
 // function
 
+DataManager::ReportSwitches DataManager::readReportSwitches(const std::map<std::string, std::any>& config_map)
+{
+  const auto read_switch = [&](const std::string& key, bool fallback) {
+    const auto it = config_map.find(key);
+    if (it == config_map.end())
+      return fallback;
+    if (const auto* flag = std::any_cast<bool>(&it->second))
+      return *flag;
+    // The ECCDB command layer forwards string-valued JSON options verbatim.
+    if (const auto* text = std::any_cast<std::string>(&it->second)) {
+      if (*text == "1" || *text == "true")
+        return true;
+      if (*text == "0" || *text == "false")
+        return false;
+    }
+    const auto* value = std::any_cast<int32_t>(&it->second);
+    if (!value || (*value != 0 && *value != 1))
+      throw std::invalid_argument(key + " must be 0 or 1");
+    return *value != 0;
+  };
+  const bool include = read_switch("-include_input_pins", false);
+  const bool input_pins = read_switch("-input_pins", include);
+  if (config_map.contains("-include_input_pins") && input_pins != include)
+    throw std::invalid_argument("conflicting -input_pins and -include_input_pins values");
+  return {.output_sdf = read_switch("-output_sdf", true), .input_pins = input_pins};
+}
+
 void DataManager::readConfig(std::map<std::string, std::any>& config_map)
 {
   const double small_net_limit = STAUTIL.getConfigValue<double>(config_map, "-small_net_limit_ps", Config{}.small_net_limit_ps);
   if (!std::isfinite(small_net_limit) || small_net_limit < 0.)
     throw std::invalid_argument("-small_net_limit_ps must be finite and nonnegative");
+  const auto switches = readReportSwitches(config_map);
   Config& config = _config;
   /////////////////////////////////////////////
   config.temp_directory_path = STAUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./sta_temp_directory");
@@ -82,17 +110,8 @@ void DataManager::readConfig(std::map<std::string, std::any>& config_map)
   // reflect an explicit thread count from the previous STA session.
   const int available_threads = std::max(1, std::min(omp_get_num_procs(), omp_get_thread_limit()));
   config.thread_number = STAUTIL.getConfigValue<int32_t>(config_map, "-thread_number", available_threads);
-  config.output_sdf = true;
-  if (auto it = config_map.find("-output_sdf"); it != config_map.end()) {
-    if (const auto* flag = std::any_cast<bool>(&it->second)) {
-      config.output_sdf = *flag;
-    } else {
-      const auto value = std::any_cast<int32_t>(it->second);
-      if (value != 0 && value != 1)
-        throw std::invalid_argument("-output_sdf must be 0 or 1");
-      config.output_sdf = value != 0;
-    }
-  }
+  config.output_sdf = switches.output_sdf;
+  config.input_pins = switches.input_pins;
   config.output_timing_reports = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_reports", 1);
   config.output_timing_features = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_features", 1);
   config.output_parasitic_usage

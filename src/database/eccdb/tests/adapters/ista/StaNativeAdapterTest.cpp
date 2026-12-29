@@ -4,11 +4,14 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <any>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include "DataManager.hpp"
 #include "Lib.hh"
@@ -426,6 +429,9 @@ TEST_F(StaNativeAdapterTest, RunsTimingAfterLibertyAndSpefInputsAreDestroyed)
 {
   TemporarySpef fixture{kEscapedSpef};
   const auto run_dir = fixture.path().parent_path() / "sta";
+  const auto sdc_path = fixture.path().parent_path() / "clocks.sdc";
+  std::ofstream(sdc_path) << "create_clock -name root -period 10 [get_nets bus*]\n"
+                            "create_clock -name virtual -period 20\n";
   const auto lib_path = fixture.path().parent_path() / "cells.lib";
   std::ofstream(lib_path) << R"(
 library(test) {
@@ -450,16 +456,31 @@ library(test) {
     ASSERT_TRUE(spef.read(fixture.path().string()));
     spef.expandName();
     interface.setTimingInputs({.liberty_libraries = {owned_lib.get()}, .spef_reader = &spef,
-                               .spef_path = fixture.path().string()});
+                               .sdc_path = sdc_path.string(), .spef_path = fixture.path().string()});
+    for (const auto& [key, value, expected] : std::vector<std::tuple<std::string, std::any, bool>>{
+             {"-input_pins", int32_t{0}, false}, {"-input_pins", int32_t{1}, true}, {"-include_input_pins", std::string{"true"}, true}}) {
+      ASSERT_TRUE(interface.initSTA({{"-temp_directory_path", run_dir.string()}, {"-thread_number", 1}, {key, value}}));
+      EXPECT_EQ(STADM.getConfig().input_pins, expected);
+      interface.destroySTA();
+    }
     ASSERT_TRUE(interface.initSTA({{"-temp_directory_path", run_dir.string()}, {"-thread_number", 1}}));
+    EXPECT_FALSE(STADM.getConfig().input_pins);
     interface.releaseTransientInputs();
   }
 
   ASSERT_NO_THROW(interface.runSTA());
   EXPECT_TRUE(interface.isTimingReady());
+  for (const auto* key : {"-input_pins", "-include_input_pins", "-output_sdf", "-check_constant_capacitance"}) {
+    EXPECT_THROW(interface.initSTA({{key, int32_t{2}}}), std::invalid_argument);
+    EXPECT_TRUE(interface.isTimingReady());
+  }
+  EXPECT_THROW(interface.initSTA({{"-input_pins", true}, {"-include_input_pins", false}}), std::invalid_argument);
+  EXPECT_TRUE(interface.isTimingReady());
+  const auto timing = interface.exportTimingData();
   EXPECT_NO_THROW((void)interface.exportClockTreeGraph());
   EXPECT_EQ(STADM.getDatabase().parasitics().nets().at("bus[0]").resistors().size(), 2u);
   interface.destroySTA();
+  EXPECT_EQ(timing.clock_source_net_names, std::vector<std::string>{"bus[0]"});
 }
 
 void StaNativeAdapterTest::checkDistinctSpefNets(char divider, bool mapped)

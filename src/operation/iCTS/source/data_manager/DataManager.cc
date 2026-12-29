@@ -633,13 +633,13 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       .worker_count = Wrapper::queryParallelWorkerCount(),
       .clock_wire_technology = technology ? std::make_shared<const ClockWireTechnology>(std::move(*technology)) : nullptr,
   });
-  const auto status = buildTimingContexts(*_design, _clock_layout, true, _timing_contexts);
+  const auto status = buildTimingContexts(*_design, _clock_layout, false, _timing_contexts, true);
   if (!status.ok()) {
     releaseTimingContexts(_timing_contexts);
     return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_initial_timing_failed:" + status.message);
   }
   (void) Utility::releaseMemory();
-  return okStatus("FastSTA initial clock timing and power are ready.");
+  return okStatus("FastSTA initial clock timing is ready.");
 }
 
 namespace {
@@ -655,8 +655,8 @@ auto canShareClockScopes(const std::vector<Clock*>& clocks, const SdcClockData& 
 
 }  // namespace
 
-auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts)
-    -> DataManagerStatus
+auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts,
+                                      bool optional_power) -> DataManagerStatus
 {
   TimingContextSet candidate;
   const auto& clocks = design.get_clocks();
@@ -670,7 +670,8 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
                                                 .read_live_timing_graph = true,
                                                 .defer_logic_timing = true,
                                                 .use_design_clock_order = true,
-                                                .collect_clock_scopes = true});
+                                                .collect_clock_scopes = true,
+                                                .optional_power = optional_power});
     if (!shared.ok() || !shared.context_id) {
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_shared_candidate_rejected:" + shared.failure_reason);
     }
@@ -719,10 +720,12 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
             .propagate_all_clocks = true,
             .read_live_timing_graph = true,
             .defer_logic_timing = clock != nullptr || !clocks.empty(),
+            .optional_power = optional_power,
         },
         std::nullopt, std::nullopt, live_graph_source);
     CTSLOG.info(Loc::current(), "FastSTA complete context build: clock=", name.empty() ? "unclocked" : name, ", require_power=", require_power,
-                ", wall_s=", build_monitor.getElapsedSeconds(), ", cpu_s=", build_monitor.getCPUSeconds(), ", success=", result.ok(), ".");
+                ", optional_power=", optional_power, ", wall_s=", build_monitor.getElapsedSeconds(), ", cpu_s=", build_monitor.getCPUSeconds(),
+                ", success=", result.ok(), ".");
     if (!result.ok()) {
       releaseTimingContexts(candidate);
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_candidate_rejected:" + name + ":" + result.failure_reason);
@@ -808,10 +811,11 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
       const auto result = _fast_sta.synchronizeClockContext(*id,
                                                             {.clock = owner,
                                                              .constraints = &_timing_constraints,
-                                                             .require_power = true,
+                                                             .require_power = false,
                                                              .committed_design = &design,
                                                              .committed_layout = &clock_layout,
-                                                             .propagate_all_clocks = true},
+                                                             .propagate_all_clocks = true,
+                                                             .optional_power = true},
                                                             reusable_routes == nullptr ? std::nullopt : reusable_routes->id());
       if (result.ok()) {
         if (const auto released = verified_timing->release()) {
@@ -841,12 +845,13 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
         = _fast_sta.synchronizeClockContextImpl(id,
                                                 {.clock = owner,
                                                  .constraints = &_timing_constraints,
-                                                 .require_power = true,
+                                                 .require_power = false,
                                                  .committed_design = &design,
                                                  .committed_layout = &clock_layout,
                                                  .propagate_all_clocks = true,
                                                  .use_design_clock_order = true,
-                                                 .collect_clock_scopes = true},
+                                                 .collect_clock_scopes = true,
+                                                 .optional_power = true},
                                                 reusable_routes == nullptr ? std::nullopt : reusable_routes->id(), {}, true, nullptr, reusable_routes);
     if (!update.ok() || !_fast_sta.prepareClockScopes(id, declarations)) {
       (void) _fast_sta.discardContextTransaction(id);
@@ -881,12 +886,13 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
     const auto result = _fast_sta.synchronizeClockContextImpl(*pending.context_id,
                                                               {.clock = owner,
                                                                .constraints = &_timing_constraints,
-                                                               .require_power = true,
+                                                               .require_power = false,
                                                                .committed_design = &design,
                                                                .committed_layout = &clock_layout,
                                                                .propagate_all_clocks = true,
                                                                .defer_logic_timing = owner == nullptr && !design.get_clocks().empty(),
-                                                               .use_design_clock_order = multi_clock},
+                                                               .use_design_clock_order = multi_clock,
+                                                               .optional_power = true},
                                                               reusable_routes == nullptr ? std::nullopt : reusable_routes->id(), {}, true, nullptr,
                                                               --remaining == 0U ? reusable_routes : nullptr, logic_source);
     if (!result.context_id.has_value()) {

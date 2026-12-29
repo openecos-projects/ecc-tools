@@ -632,6 +632,39 @@ TEST_F(NativeCtsEccdbAdapterTest, TimingGraphKeepsHierarchicalNameAndSkipsDiscon
   EXPECT_FALSE(wrapper.collectTimingGraph([](const auto&) { return false; }).complete());
 }
 
+TEST_F(NativeCtsEccdbAdapterTest, MixedSupplyNetKeepsOnlySignalEndpointsWithAValidDriver)
+{
+  auto& store = design.netlistStorage();
+  store.disconnect(pg_seed_power, power_net);
+  store.connect(pg_seed_power, unrelated_net);
+  const auto source = makeSource();
+  std::string reason;
+  auto snapshot = source->timingSnapshot(reason);
+  ASSERT_NE(snapshot, nullptr) << reason;
+  EXPECT_EQ(snapshot->findNet("data_keep"), nullptr);
+
+  const auto port = store.createBlockTerm({.name = "data_in", .direction = DesignBlockTermDirection::kInput});
+  store.connect(port, unrelated_net);
+  snapshot = source->timingSnapshot(reason);
+  ASSERT_NE(snapshot, nullptr) << reason;
+  const auto* net = snapshot->findNet("data_keep");
+  ASSERT_NE(net, nullptr);
+  EXPECT_EQ(net->driver, snapshot->findPin("data_in"));
+  ASSERT_EQ(net->pins.size(), 2U);
+  EXPECT_EQ(net->pins.back(), snapshot->findPin("unrelated/D"));
+  ASSERT_NE(snapshot->findPin("pg_seed/P_SUPPLY"), nullptr);
+  EXPECT_FALSE(snapshot->findPin("pg_seed/P_SUPPLY")->connected);
+
+  store.disconnect(port);
+  store.connect(store.findInstanceTerm(pg_seed, "Y"), unrelated_net);
+  snapshot = source->timingSnapshot(reason);
+  ASSERT_NE(snapshot, nullptr) << reason;
+  net = snapshot->findNet("data_keep");
+  ASSERT_NE(net, nullptr);
+  EXPECT_EQ(net->driver, snapshot->findPin("pg_seed/Y"));
+  EXPECT_EQ(net->pins.size(), 2U);
+}
+
 TEST_F(NativeCtsEccdbAdapterTest, TimingDriverRanksAndConnectionGuards)
 {
   auto& store = design.netlistStorage();

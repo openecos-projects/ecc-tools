@@ -31,7 +31,7 @@ add_test(NAME ista_report_path_filter_integration COMMAND test_ista_report_path_
 set_tests_properties(ista_report_path_filter_integration PROPERTIES TIMEOUT 30)
 
 add_executable(test_ista_read_config read_config_test.cpp)
-target_link_libraries(test_ista_read_config PRIVATE ista_data_manager)
+target_link_libraries(test_ista_read_config PRIVATE ista_data_manager ecos_diag)
 add_test(NAME ista_read_config COMMAND test_ista_read_config)
 set_tests_properties(ista_read_config PROPERTIES TIMEOUT 30)
 
@@ -94,7 +94,7 @@ add_test(NAME ista_arc_binding COMMAND test_ista_arc_binding)
 set_tests_properties(ista_arc_binding PROPERTIES TIMEOUT 30)
 
 add_executable(test_ista_logic sim_test.cpp)
-target_link_libraries(test_ista_logic PRIVATE ista_logic_simulator)
+target_link_libraries(test_ista_logic PRIVATE ista_logic_simulator ista_reader)
 add_test(NAME ista_logic_simulator COMMAND test_ista_logic)
 set_tests_properties(ista_logic_simulator PROPERTIES TIMEOUT 30)
 
@@ -332,6 +332,11 @@ add_executable(test_ista_shared_sdc shared_sdc_test.cpp)
 target_link_libraries(test_ista_shared_sdc PRIVATE ista_sdc_frontend ista_data_manager)
 add_test(NAME ista_shared_sdc COMMAND test_ista_shared_sdc)
 
+add_executable(test_ista_clock_source_export clock_source_export_test.cpp)
+target_link_libraries(test_ista_clock_source_export PRIVATE ista_data_exporter ista_sdc_frontend ista_data_manager)
+add_test(NAME ista_clock_source_export COMMAND test_ista_clock_source_export)
+set_tests_properties(ista_clock_source_export PROPERTIES TIMEOUT 30)
+
 add_executable(test_ista_check_slew_order check_slew_order_test.cpp)
 target_link_libraries(test_ista_check_slew_order PRIVATE ista_delay_calculator ista_data_manager)
 add_test(NAME ista_check_slew_order COMMAND test_ista_check_slew_order)
@@ -372,6 +377,11 @@ add_executable(test_ista_clock_gating clock_gating_test.cpp)
 target_link_libraries(test_ista_clock_gating PRIVATE ista_clock_checker ista_path_checker ista_delay_calculator ista_sdc ista_interface ista_data_exporter ista_timing_analyzer)
 add_test(NAME ista_clock_gating COMMAND test_ista_clock_gating)
 set_tests_properties(ista_clock_gating PROPERTIES TIMEOUT 30)
+
+add_executable(test_ista_clock_loop clock_loop_test.cpp)
+target_link_libraries(test_ista_clock_loop PRIVATE ista_delay_calculator ista_sdc ista_interface ista_timing_analyzer)
+add_test(NAME ista_clock_loop COMMAND test_ista_clock_loop)
+set_tests_properties(ista_clock_loop PROPERTIES TIMEOUT 30)
 
 add_executable(test_ista_waveform_solver waveform_solver_test.cpp)
 target_link_libraries(test_ista_waveform_solver PRIVATE ista_arnoldi_delay_calculator)

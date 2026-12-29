@@ -535,7 +535,7 @@ auto close(const ClusterSynthInput& input, const RouteEstimator& routing, const 
   if (std::max(route->physical_load_pf, route->timing_load_pf) > planning_cap || route->fullTrackLoadPf() > full_track_cap) {
     return reject(&DirectClosureRejections::cap);
   }
-  if (routing.hasPinAccessObstructions() && routing.hasSpatialCoupling()
+  if ((routing.hasPinAccessObstructions() || routing.hasTrackPromotion()) && routing.hasSpatialCoupling()
       && std::ranges::any_of(root_loads, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; })
       && RouteEstimator::projectedDriverLoadPf(*route, full_track_cap, true, false, input.source.default_port_cap_budget) > full_track_cap) {
     if (rejections != nullptr) {
@@ -3532,17 +3532,80 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
   if (unreachableNarrowLeaf(input, routing, cache, nodes, frontier))
     return;
   const auto before = nodes.size();
+  const ClusterHuddler huddler(nodes, frontier, timing, routing, input.minimum_route_pitch_dbu);
+  ClusterHuddler::MoveCache huddle_move_cache{.target = input.source.point, .extend_leaves = true};
+  huddle_move_cache.furthest[0U].resize(frontier.size());
+  huddle_move_cache.furthest[1U].resize(frontier.size());
   // Singleton entries from the immutable prefix recur across many sectors.
-  // A suffix index, in contrast, can name a new group in every trial.
-  std::map<std::size_t, DriverChoice> entrances;
+  // Keying by immutable prefix children and driver pose also reuses exact
+  // entrance searches across pulled singleton copies and repeated groups.
+  struct EntranceChildKey
+  {
+    std::size_t prefix_id = std::numeric_limits<std::size_t>::max();
+    LoadGroup children{};
+    int output_x = 0;
+    int output_y = 0;
+    const MasterTiming* master = nullptr;
+    AnchorKind anchor{};
+    Polarity polarity = Polarity::kNonInverted;
+    std::size_t pin_access_detours = 0U;
+
+    auto operator<=>(const EntranceChildKey&) const = default;
+  };
+  struct EntranceKey
+  {
+    std::vector<EntranceChildKey> children{};
+    int output_x = 0;
+    int output_y = 0;
+    const MasterTiming* master = nullptr;
+    AnchorKind anchor{};
+    Polarity polarity = Polarity::kNonInverted;
+    std::size_t pin_access_detours = 0U;
+
+    auto operator<=>(const EntranceKey&) const = default;
+  };
+  std::map<EntranceKey, DriverChoice> entrances;
   const auto entrance = [&](std::size_t id) -> DriverChoice {
-    if (const auto found = entrances.find(id); found != entrances.end())
-      return found->second;
     const auto& root = nodes[id];
-    auto candidate = sourceFacingEntrance(input, routing, placement, loadsOf(nodes, root.children), *root.driver);
-    if (id < before)
-      entrances.emplace(id, candidate);
-    return candidate;
+    if (root.driver.has_value()) {
+      EntranceKey key{{},
+                      root.driver->output.get_x(),
+                      root.driver->output.get_y(),
+                      root.driver->master,
+                      root.driver->anchor,
+                      root.driver->load.polarity,
+                      root.driver->pin_access_detours};
+      key.children.reserve(root.children.size());
+      bool cacheable = true;
+      for (const auto child : root.children) {
+        if (child < before) {
+          key.children.push_back(EntranceChildKey{.prefix_id = child});
+        } else {
+          const auto& cnode = nodes[child];
+          if (!cnode.driver.has_value() || !std::ranges::all_of(cnode.children, [&](std::size_t grandchild) -> bool { return grandchild < before; })) {
+            cacheable = false;
+            break;
+          }
+          key.children.push_back(EntranceChildKey{.prefix_id = std::numeric_limits<std::size_t>::max(),
+                                                  .children = cnode.children,
+                                                  .output_x = cnode.driver->output.get_x(),
+                                                  .output_y = cnode.driver->output.get_y(),
+                                                  .master = cnode.driver->master,
+                                                  .anchor = cnode.driver->anchor,
+                                                  .polarity = cnode.driver->load.polarity,
+                                                  .pin_access_detours = cnode.driver->pin_access_detours});
+        }
+      }
+      if (cacheable) {
+        if (const auto found = entrances.find(key); found != entrances.end()) {
+          return found->second;
+        }
+        auto candidate = sourceFacingEntrance(input, routing, placement, loadsOf(nodes, root.children), *root.driver);
+        entrances.emplace(std::move(key), candidate);
+        return candidate;
+      }
+    }
+    return sourceFacingEntrance(input, routing, placement, loadsOf(nodes, root.children), *root.driver);
   };
   const auto submit = [&](std::vector<PlacedCluster> groups) -> bool {
     LoadGroup roots;
@@ -3612,9 +3675,10 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
       return std::pair{loads[id].polarity, axis < projections.size() ? static_cast<double>(projections[axis]) : heading};
     });
   }
+  std::map<std::pair<bool, LoadGroup>, std::optional<PlacedCluster>> placed_group_cache;
   const auto place_groups = [&](const std::vector<LoadGroup>& partition, bool pull_children) -> bool {
-    const ClusterHuddler huddler(nodes, frontier, timing, routing, input.minimum_route_pitch_dbu);
     std::vector<PlacedCluster> groups;
+    groups.reserve(partition.size());
     for (const auto& members : partition) {
       if (members.size() == 1U && loads[members.front()].polarity == input.source.polarity) {
         auto& group = groups.emplace_back(PlacedCluster{members, std::nullopt});
@@ -3622,6 +3686,14 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
         if (pull_children && pulled_drivers[member]) {
           group.pulled_children.push_back({member, *pulled_drivers[member]});
         }
+        continue;
+      }
+      const auto cache_key = std::pair{pull_children, members};
+      if (const auto found = placed_group_cache.find(cache_key); found != placed_group_cache.end()) {
+        if (!found->second) {
+          return true;
+        }
+        groups.push_back(*found->second);
         continue;
       }
       std::vector<ClockLoad> child_loads;
@@ -3634,8 +3706,9 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
         }
       }
       auto driver = placement.selectMerge(child_loads, input.source.polarity);
+      std::optional<PlacedCluster> built;
       if (pull_children) {
-        if (auto huddled = huddler.huddleCluster(members, placement, input.source.polarity, true, input.source.point)) {
+        if (auto huddled = huddler.huddleCluster(members, placement, input.source.polarity, true, input.source.point, &huddle_move_cache)) {
           auto huddled_loads = child_loads;
           for (std::size_t index = 0U; index < members.size(); ++index) {
             const auto pull = std::ranges::find(huddled->pulled_children, members[index], &PulledChild::member);
@@ -3643,22 +3716,29 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
           }
           auto huddled_entry = sourceFacingEntrance(input, routing, placement, huddled_loads, *huddled->driver);
           if (!driver || placement.sourceDistanceUm(huddled_entry.load) < placement.sourceDistanceUm(driver->load)) {
-            groups.push_back({members, std::move(huddled_entry), std::move(huddled->pulled_children)});
-            continue;
+            built.emplace(PlacedCluster{members, std::move(huddled_entry), std::move(huddled->pulled_children)});
           }
         }
-        if (driver) {
+        if (!built && driver) {
           *driver = sourceFacingEntrance(input, routing, placement, child_loads, *driver);
         }
       }
-      if (!driver) {
+      if (!built && driver) {
+        built.emplace(PlacedCluster{members, std::move(driver), std::move(pulls)});
+      }
+      const auto [it, inserted] = placed_group_cache.emplace(cache_key, std::move(built));
+      if (!it->second) {
         return true;
       }
-      groups.push_back({members, std::move(driver), std::move(pulls)});
+      groups.push_back(*it->second);
     }
     return submit(std::move(groups));
   };
-  const auto try_partition = [&](const std::vector<LoadGroup>& partition) {
+  std::set<std::vector<LoadGroup>> seen_partitions;
+  const auto try_partition = [&](const std::vector<LoadGroup>& partition) -> void {
+    if (!seen_partitions.insert(partition).second) {
+      return;
+    }
     if (place_groups(partition, false)) {
       place_groups(partition, true);
     }
@@ -3688,30 +3768,54 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
     double source_cap_pf;
   };
   std::vector<std::vector<std::optional<Sector>>> intervals(size, std::vector<std::optional<Sector>>(size + 1U));
+  std::vector<std::pair<std::size_t, std::size_t>> sector_ranges;
+  sector_ranges.reserve(size * std::min<std::size_t>(size, input.max_fanout));
   for (std::size_t begin = 0U; begin < size; ++begin) {
-    LoadGroup members;
-    std::vector<ClockLoad> children;
-    std::vector<PulledChild> pulls;
     for (auto end = begin + 1U; end <= size && end - begin <= input.max_fanout; ++end) {
-      const auto member = sectors[end - 1U];
-      members.push_back(member);
-      children.push_back(pulled_loads[member]);
-      if (pulled_drivers[member]) {
-        pulls.push_back({member, *pulled_drivers[member]});
+      sector_ranges.emplace_back(begin, end);
+    }
+  }
+  const auto workers = omp_in_parallel() ? 1 : static_cast<int>(Wrapper::queryParallelWorkerCount());
+  const auto parallel_placement = placement.withoutCertificationReuse();
+  std::vector<std::exception_ptr> sector_errors(sector_ranges.size());
+#pragma omp parallel for schedule(dynamic, 4) num_threads(workers) if (workers > 1 && sector_ranges.size() >= 16U)
+  for (std::ptrdiff_t idx = 0; idx < std::ssize(sector_ranges); ++idx) {
+    try {
+      const auto [begin, end] = sector_ranges[static_cast<std::size_t>(idx)];
+      LoadGroup members;
+      std::vector<ClockLoad> children;
+      std::vector<PulledChild> pulls;
+      const auto span = end - begin;
+      members.reserve(span);
+      children.reserve(span);
+      for (auto pos = begin; pos < end; ++pos) {
+        const auto member = sectors[pos];
+        members.push_back(member);
+        children.push_back(pulled_loads[member]);
+        if (pulled_drivers[member]) {
+          pulls.push_back({member, *pulled_drivers[member]});
+        }
       }
       std::optional<DriverChoice> driver;
       if (children.size() != 1U || children.front().polarity != input.source.polarity) {
-        driver = placement.selectMerge(children, input.source.polarity);
+        driver = parallel_placement.selectMerge(children, input.source.polarity);
         if (!driver) {
           continue;
         }
-        *driver = sourceFacingEntrance(input, routing, placement, children, *driver);
+        *driver = sourceFacingEntrance(input, routing, parallel_placement, children, *driver);
       }
       const auto& load = driver ? driver->load : children.front();
       const auto route = routing.measure(input.source.point, std::span(&load, 1U), input.source.pin_layers);
       if (route) {
-        intervals[begin][end] = Sector{{members, std::move(driver), pulls}, std::max(route->fullTrackLoadPf(), route->timing_load_pf)};
+        intervals[begin][end] = Sector{{std::move(members), std::move(driver), std::move(pulls)}, std::max(route->fullTrackLoadPf(), route->timing_load_pf)};
       }
+    } catch (...) {
+      sector_errors[static_cast<std::size_t>(idx)] = std::current_exception();
+    }
+  }
+  for (const auto& error : sector_errors) {
+    if (error) {
+      std::rethrow_exception(error);
     }
   }
   struct SectorPartition
@@ -3745,7 +3849,6 @@ auto tryNarrowPartitions(const ClusterSynthInput& input, const RouteEstimator& r
   }
 
   for (auto count = kMinBranchFanout; count <= max_entries; ++count) {
-    const ClusterHuddler huddler(nodes, frontier, timing, routing, input.minimum_route_pitch_dbu);
     if (auto groups = BuildClusterLevel(loads, timing, routing, placement, {input.max_fanout, input.source.polarity, count}, work, &huddler);
         groups && groups->size() == count) {
       std::vector<LoadGroup> partition;
@@ -4440,7 +4543,8 @@ struct DeadCompaction
 template <bool compress_depth>
 auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& initial_placement, const StageTimingModel& timing,
                        std::vector<ClusterNode>& nodes, ClosedTree& tree, ClosureMemoization reuse, bool limit_to_deepest = false, bool prefer_source = true,
-                       ContractionRouteReserve reserve = {}, std::optional<double> skew_ceiling_ns = std::nullopt) -> void
+                       ContractionRouteReserve reserve = {}, std::optional<double> skew_ceiling_ns = std::nullopt, std::size_t* source_steps_out = nullptr)
+    -> void
 {
   if (input.source.preserved_cell) {
     // Test a batch of disjoint, fixed-pose unary bypasses. One routed
@@ -4523,6 +4627,7 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
   double trial_area_allowance = reserve.exterior_um ? (tree.roots.size() + 1U) * driver_area : reserve.wire_um > 0.0 ? driver_area : area_allowance;
   std::size_t source_trials = 0U;
   std::size_t source_legal = 0U;
+  std::size_t source_steps = 0U;
   std::size_t branch_trials = 0U;
   std::size_t branch_legal = 0U;
   std::size_t branch_shorter = 0U;
@@ -4530,6 +4635,10 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
   std::size_t branch_delay_rejected = 0U;
   std::size_t branch_exterior_rejected = 0U;
   std::size_t branch_area_rejected = 0U;
+  const std::size_t max_closure_trials = std::max<std::size_t>(512U, 2U * std::max<std::size_t>(1U, initial_count));
+  const auto budget_exhausted = [&]() -> bool { return limit_to_deepest && (source_trials + branch_trials >= max_closure_trials); };
+  std::set<std::tuple<std::size_t, std::size_t, int, int>> failed_in_sweep;
+  std::set<std::size_t> failed_rebalance;
   double lowest_source_cap = std::numeric_limits<double>::infinity();
   const auto reduces_limiting_paths = [&](const ClusterSynthMetrics& candidate) {
     return std::ranges::count(candidate.depths, depth_limit) < std::ranges::count(tree.metrics.depths, depth_limit);
@@ -4664,6 +4773,20 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
   const auto index_baseline = [&] {
     index_visits(baseline.late, late_index, nodes.size());
     index_visits(baseline.early, early_index, nodes.size());
+  };
+  const auto sync_memoized_tree = [&]() -> void {
+    if (!memoize) {
+      return;
+    }
+    geometry.resize(nodes.size(), no_parent);
+    for (std::size_t id = 0U; id < geometry.size(); ++id) {
+      if (geometry[id] == no_parent) {
+        geometry[id] = next_geometry++;
+      }
+    }
+    timing_cache.commit(next_geometry);
+    close(input, routing, nodes, tree.roots, nullptr, nullptr, &timing_cache, &baseline);
+    index_baseline();
   };
   if (memoize) {
     index_baseline();
@@ -4990,15 +5113,11 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         }
       }
       if (changed) {
+        ++source_steps;
+        failed_in_sweep.clear();
+        failed_rebalance.clear();
         // Source routing determines the initial waveform of every root.
-        if (memoize) {
-          while (geometry.size() < nodes.size()) {
-            geometry.push_back(next_geometry++);
-          }
-          timing_cache.commit(next_geometry);
-          close(input, routing, nodes, tree.roots, nullptr, nullptr, &timing_cache, &baseline);
-          index_baseline();
-        }
+        sync_memoized_tree();
         unary_stages = std::ranges::count(tree.metrics.internal_fanouts, 1U);
       }
       return changed;
@@ -5083,10 +5202,24 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
       return true;
     };
     const auto try_replacement = [&](std::size_t original_id, LoadGroup trial_children, std::optional<DriverChoice> driver, std::size_t trial_start,
-                                     CompactionDelta delta, DeadCompaction& failure) {
-      if (!driver) {
+                                     CompactionDelta delta, DeadCompaction& failure, bool exact_delta = true) {
+      if (!driver || budget_exhausted()) {
         return false;
       }
+      refresh_geometry();
+      const auto current_area = tree.metrics.buffer_area_um2;
+      const auto current_wire = tree.metrics.routed_wirelength_um;
+      const auto area_exceeds_budget = [&]() -> bool {
+        if constexpr (!compress_depth) {
+          return false;
+        }
+        if (!exact_delta) {
+          return false;
+        }
+        const double area_limit = initial_area + trial_area_allowance;
+        const long double excess = static_cast<long double>(current_area) + delta.area - static_cast<long double>(area_limit);
+        return provablyIncreases(excess, area_limit, initial_count);
+      };
       auto old_id = original_id;
       auto depth = std::size_t{0};
       bool replay_ancestors = false;
@@ -5157,6 +5290,10 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         nodes.push_back({driver->load, std::move(trial_children), std::move(driver), height});
         const auto ancestor = parents[old_id];
         const bool congruent = memoize && physicallyCongruentLoad(nodes[old_id].load, nodes[replacement].load);
+        if (!replay_ancestors) {
+          delta.add(*nodes[old_id].driver, -1);
+          delta.add(*nodes[replacement].driver, 1);
+        }
         if (memoize) {
           // Only the copied ancestors retain the geometry identity. Their
           // ordered child loads are congruent, even if a child now has a new ID.
@@ -5169,14 +5306,28 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
             if (depth == failure.path.size()) {
               failure.path.push_back(geometry[old_id]);
             }
-            delta.add(*nodes[old_id].driver, -1);
-            delta.add(*nodes[replacement].driver, 1);
             delta.unary_stages += static_cast<int>(unary(nodes[replacement])) - static_cast<int>(unary(nodes[old_id]));
             if (stable_path[old_id] && physicallyCongruentLoad(nodes[old_id].load, nodes[replacement].load)) {
+              if (area_exceeds_budget()) {
+                if (limit_to_deepest) {
+                  ++branch_area_rejected;
+                }
+                failure.memoizable = false;
+                break;
+              }
               if (!compress_depth
                   && (provablyIncreases(delta.area, initial_area, initial_count) || provablyIncreases(delta.wire, initial_wire, initial_count))) {
                 failure.stable_suffix = std::min(failure.stable_suffix.value_or(depth), depth);
                 break;
+              }
+              if (limit_to_deepest && exact_delta) {
+                const double wire_limit = initial_wire + reserve.wire_um;
+                const long double wire_excess = static_cast<long double>(current_wire) + delta.wire - static_cast<long double>(wire_limit);
+                if (provablyIncreases(wire_excess, wire_limit, initial_count)) {
+                  ++branch_wire_rejected;
+                  failure.memoizable = false;
+                  break;
+                }
               }
               const auto certify = [&](const std::vector<Visit>& visits, const LoadGroup& indices, FastStaAnalysisKind analysis) {
                 if (visits.empty()) {
@@ -5214,12 +5365,20 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         if (ancestor == no_parent) {
           auto roots = tree.roots;
           std::ranges::replace(roots, old_id, replacement);
+          if (area_exceeds_budget()) {
+            if (limit_to_deepest) {
+              ++branch_area_rejected;
+            }
+            failure.memoizable = false;
+            break;
+          }
           std::optional<NetParasitics> source_route;
           if (memoize && !replay_ancestors) {
             if (!compress_depth && provablyIncreases(delta.area, initial_area, initial_count)) {
               break;
             }
-            source_route = routing.measure(input.source.point, loadsOf(nodes, roots), input.source.pin_layers);
+            const auto root_loads = loadsOf(nodes, roots);
+            source_route = routing.measure(input.source.point, root_loads, input.source.pin_layers);
             if (!source_route
                 || (!compress_depth && provablyIncreases(delta.wire + source_route->wirelength_um - baseline.source_wire, initial_wire, initial_count))) {
               // Source routing depends on the unchanged root loads as
@@ -5229,6 +5388,21 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
                 failure.source_geometry.push_back(geometry[root]);
               }
               break;
+            }
+            if (limit_to_deepest && exact_delta) {
+              const auto source_cap_limit = LoadConstrainedCap(input.source.full_track_cap_limit_pf.value_or(input.source.cap_limit_pf),
+                                                               input.source.electrical.cap_forced, root_loads);
+              if (source_route->fullTrackLoadPf() <= source_cap_limit) {
+                const double wire_limit = initial_wire + reserve.wire_um;
+                const long double wire_excess = static_cast<long double>(current_wire) + delta.wire
+                                                + static_cast<long double>(source_route->wirelength_um - baseline.source_wire)
+                                                - static_cast<long double>(wire_limit);
+                if (provablyIncreases(wire_excess, wire_limit, initial_count)) {
+                  ++branch_wire_rejected;
+                  failure.memoizable = false;
+                  break;
+                }
+              }
             }
           }
           if (locally_scored) {
@@ -5271,10 +5445,21 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
           }
           refresh_geometry();
           const ClosureReplay replay{baseline, late_index, early_index, trial_start};
-          auto metrics = limit_to_deepest && !memoize
-                             ? close_contraction(roots)
-                             : close(input, routing, nodes, roots, nullptr, nullptr, memoize ? &timing_cache : nullptr, memoize ? &trial_visits : nullptr,
-                                     source_route ? &*source_route : nullptr, memoize ? &replay : nullptr);
+          bool used_repair = false;
+          std::optional<ClusterSynthMetrics> metrics;
+          if (limit_to_deepest && !memoize) {
+            metrics = close_contraction(roots);
+          } else {
+            DirectClosureRejections trial_rejections;
+            std::optional<std::size_t> failed_stage;
+            metrics = close(input, routing, nodes, roots, limit_to_deepest ? &trial_rejections : nullptr, limit_to_deepest ? &failed_stage : nullptr,
+                            memoize ? &timing_cache : nullptr, memoize ? &trial_visits : nullptr, source_route ? &*source_route : nullptr,
+                            memoize ? &replay : nullptr);
+            if (!metrics && limit_to_deepest && (trial_rejections.cap > 0U || failed_stage.has_value())) {
+              metrics = close_contraction(roots);
+              used_repair = metrics.has_value();
+            }
+          }
           const bool within_route = limit_to_deepest && metrics && fits_route_budget(*metrics, roots);
           if (limit_to_deepest) {
             ++branch_trials;
@@ -5317,16 +5502,21 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
             geometry_stale = false;
             tree.roots = std::move(roots);
             if (memoize) {
-              // Congruent ancestors already share cached electrical timing.
-              // Give freshly priced stages identities only when committed.
-              for (std::size_t id = trial_start; id < geometry.size(); ++id) {
-                if (geometry[id] == no_parent) {
-                  geometry[id] = next_geometry++;
+              if (used_repair) {
+                sync_memoized_tree();
+              } else {
+                // Congruent ancestors already share cached electrical timing.
+                // Give freshly priced stages identities only when committed.
+                geometry.resize(nodes.size(), no_parent);
+                for (std::size_t id = trial_start; id < geometry.size(); ++id) {
+                  if (geometry[id] == no_parent) {
+                    geometry[id] = next_geometry++;
+                  }
                 }
+                timing_cache.commit(next_geometry);
+                std::swap(baseline, trial_visits);
+                index_baseline();
               }
-              timing_cache.commit(next_geometry);
-              std::swap(baseline, trial_visits);
-              index_baseline();
             }
             return true;
           }
@@ -5375,7 +5565,7 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         old_id = ancestor;
       }
       nodes.resize(trial_start);
-      if (memoize) {
+      if (memoize && geometry.size() > trial_start) {
         geometry.resize(trial_start);
       }
       return false;
@@ -5385,6 +5575,9 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
       std::iota(members.begin(), members.end(), 0U);
       const auto upstream = parents[parent] == no_parent ? input.source.point : nodes[parents[parent]].driver->output;
       for (const auto target : {std::optional<Point<int>>{}, std::optional{upstream}}) {
+        if (budget_exhausted()) {
+          return false;
+        }
         const ClusterHuddler huddler(nodes, children, timing, routing, input.minimum_route_pitch_dbu);
         auto merged = huddler.huddleCluster(members, placement, nodes[parent].load.polarity, target.has_value(), target);
         if (!merged) {
@@ -5392,14 +5585,17 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         }
         const auto trial_start = nodes.size();
         auto moved_children = children;
+        CompactionDelta delta;
         for (auto& [member, driver] : merged->pulled_children) {
           const auto& child = nodes[children[member]];
+          delta.add(*child.driver, -1);
+          delta.add(driver, 1);
           ClusterNode moved{driver.load, child.children, std::move(driver), child.height};
           moved_children[member] = nodes.size();
           nodes.push_back(std::move(moved));
         }
         DeadCompaction failure;
-        if (try_replacement(parent, std::move(moved_children), std::move(merged->driver), trial_start, {}, failure)) {
+        if (try_replacement(parent, std::move(moved_children), std::move(merged->driver), trial_start, delta, failure)) {
           return true;
         }
         nodes.resize(trial_start);
@@ -5410,6 +5606,9 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
       const auto stage = *nodes[id].driver;
       const auto receivers = nodes[id].children;
       for (const auto child : receivers) {
+        if (budget_exhausted()) {
+          return false;
+        }
         if (levels[id] + 1U + nodes[child].height < depth_limit) {
           continue;
         }
@@ -5424,6 +5623,9 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         const auto trial_start = nodes.size();
         *std::ranges::find(children, id) = trial_start;
         children.push_back(child);
+        CompactionDelta delta;
+        delta.add(stage, -1);
+        delta.add(*reduced, 1);
         // Keep the sibling loads on their original supply and let only the
         // limiting receiver share the routed wire of the preceding stage.
         nodes.push_back({reduced->load, remaining, std::move(reduced), parentHeight(nodes, remaining)});
@@ -5433,34 +5635,66 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
           driver = placement.selectDepthDriver(loads, supply.load.polarity);
         }
         DeadCompaction failure;
-        if (try_replacement(parent, std::move(children), std::move(driver), trial_start, {}, failure)) {
+        if (try_replacement(parent, std::move(children), std::move(driver), trial_start, delta, failure)) {
           return true;
         }
         nodes.resize(trial_start);
       }
       return false;
     };
+    struct RebalancePeer
+    {
+      std::size_t id = 0U;
+      bool leaf = false;
+      Rect<int> bounds;
+      double span = 0.0;
+    };
+    std::vector<RebalancePeer> rebalance_peers;
+    std::size_t leaf_peer_spare_slots = 0U;
+    if (limit_to_deepest && reserve.exterior_um) {
+      rebalance_peers.reserve(order.size());
+      for (const auto peer : order) {
+        const auto& candidate = nodes[peer];
+        if (candidate.driver && candidate.children.size() < input.max_fanout && levels[peer] + 1U < depth_limit) {
+          RebalancePeer entry{.id = peer, .leaf = isLeafDriver(nodes, candidate)};
+          if (entry.leaf) {
+            entry.bounds = LoadBounds(loadsOf(nodes, candidate.children));
+            entry.span = ManhattanDbu(entry.bounds.get_lower_left(), entry.bounds.get_upper_right());
+            leaf_peer_spare_slots += input.max_fanout - candidate.children.size();
+          }
+          rebalance_peers.push_back(entry);
+        }
+      }
+    }
     const auto try_rebalance_receivers = [&](std::size_t id) {
+      if (budget_exhausted() || rebalance_peers.empty()) {
+        return false;
+      }
+      const auto donor_key = memoize && id < geometry.size() && geometry[id] != no_parent ? std::optional{geometry[id]} : std::nullopt;
+      if (donor_key && failed_rebalance.contains(*donor_key)) {
+        return false;
+      }
       const auto donor = nodes[id];
       const bool terminal_transfer = isLeafDriver(nodes, donor);
       for (const auto child : donor.children) {
+        if (budget_exhausted()) {
+          return false;
+        }
         if (levels[id] + 1U + nodes[child].height < depth_limit) {
           continue;
         }
         const auto point = nodes[child].load.access_geom.point;
         std::vector<std::pair<double, std::size_t>> peers;
-        for (const auto peer : order) {
+        for (const auto& entry : rebalance_peers) {
+          const auto peer = entry.id;
           const auto& candidate = nodes[peer];
-          if (levels[peer] >= levels[id] || !candidate.driver || candidate.children.size() >= input.max_fanout || candidate.load.polarity != donor.load.polarity
-              || (terminal_transfer && !isLeafDriver(nodes, candidate))) {
+          if (levels[peer] >= levels[id] || candidate.load.polarity != donor.load.polarity || (terminal_transfer && !entry.leaf)) {
             continue;
           }
           const double distance = ManhattanDbu(point, candidate.driver->output);
           if (terminal_transfer) {
-            const auto bounds = LoadBounds(loadsOf(nodes, candidate.children));
-            const auto span = ManhattanDbu(bounds.get_lower_left(), bounds.get_upper_right());
-            const auto extension = ManhattanDbu(point, bounds.clamp(point));
-            if (extension > std::max(span, input.minimum_route_pitch_dbu)) {
+            const auto extension = ManhattanDbu(point, entry.bounds.clamp(point));
+            if (extension > std::max(entry.span, input.minimum_route_pitch_dbu)) {
               continue;
             }
           }
@@ -5471,6 +5705,9 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         }
         std::ranges::sort(peers);
         for (const auto& [distance, peer] : peers | std::views::take(input.max_fanout)) {
+          if (budget_exhausted()) {
+            return false;
+          }
           auto revised = tree.roots;
           std::map<std::size_t, LoadGroup> rosters;
           std::set<std::pair<std::size_t, std::size_t>, std::greater<>> pending;
@@ -5482,17 +5719,19 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
           roster(peer).push_back(child);
           const auto trial_start = nodes.size();
           bool feasible = true;
+          long double area_delta = 0.0L;
           while (!pending.empty()) {
             const auto stage = pending.begin()->second;
             pending.erase(pending.begin());
             auto& children = rosters.at(stage);
             auto& siblings = parents[stage] == no_parent ? revised : roster(parents[stage]);
             auto slot = std::ranges::find(siblings, stage);
+            const auto original = *nodes[stage].driver;
             if (children.empty()) {
+              area_delta -= static_cast<long double>(original.master->driver.liberty.area_um2);
               siblings.erase(slot);
               continue;
             }
-            const auto original = *nodes[stage].driver;
             const auto loads = loadsOf(nodes, children);
             auto driver = placement.repositionRobustAt(original, loads, original.output);
             if (!driver) {
@@ -5502,9 +5741,18 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
               feasible = false;
               break;
             }
+            area_delta
+                += static_cast<long double>(driver->master->driver.liberty.area_um2) - static_cast<long double>(original.master->driver.liberty.area_um2);
             *slot = nodes.size();
             const auto height = parentHeight(nodes, children);
             nodes.push_back({driver->load, std::move(children), std::move(driver), height});
+          }
+          const double area_limit = initial_area + trial_area_allowance;
+          if (feasible
+              && provablyIncreases(static_cast<long double>(tree.metrics.buffer_area_um2) + area_delta - static_cast<long double>(area_limit), area_limit,
+                                   initial_count)) {
+            ++branch_area_rejected;
+            feasible = false;
           }
           if (feasible) {
             auto metrics = close_contraction(revised);
@@ -5516,14 +5764,24 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
               CTSLOG.info(Loc::current(), "Depth contraction receiver transfer: distance_um=", distance / dbu, ", donor_level=", levels[id],
                           ", receiver_level=", levels[peer], ", limiting_sinks=", std::ranges::count(metrics->depths, depth_limit),
                           ", source_cap_pf=", metrics->source_full_track_load_pf);
+              const bool freed_budget
+                  = metrics->buffer_area_um2 < tree.metrics.buffer_area_um2 || metrics->routed_wirelength_um < tree.metrics.routed_wirelength_um;
               metrics->used_final_buffer_level = tree.metrics.used_final_buffer_level;
               tree.roots = std::move(revised);
               tree.metrics = std::move(*metrics);
+              sync_memoized_tree();
+              if (freed_budget) {
+                failed_in_sweep.clear();
+                failed_rebalance.clear();
+              }
               return true;
             }
           }
           nodes.resize(trial_start);
         }
+      }
+      if (donor_key) {
+        failed_rebalance.insert(*donor_key);
       }
       return false;
     };
@@ -5584,7 +5842,7 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         return false;
       }
       DeadCompaction failure;
-      return try_replacement(id, std::move(roots), std::move(driver), trial_start, {}, failure);
+      return try_replacement(id, std::move(roots), std::move(driver), trial_start, {}, failure, false);
     };
     // Adjacent branches can share a driver even when a unary leg cannot
     // be bypassed on its own.
@@ -5733,16 +5991,24 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         continue;
       }
     }
-    if (limit_to_deepest && reserve.wire_um > 0.0) {
+    if (limit_to_deepest) {
       // Give routes serving more of the limiting frontier first access
-      // to the bounded reserve. Numerous small cuts can spend it locally.
+      // to the contraction pass and bounded reserve before small leaf cuts.
       std::ranges::stable_sort(bypass_candidates, {}, [&](auto id) { return nodes[id].load.sink_weight; });
     }
     for (const auto id : bypass_candidates | std::views::reverse) {
+      if (budget_exhausted()) {
+        break;
+      }
       const auto parent = parents[id];
       const auto& removed = nodes[id];
       const auto removed_anchor = removed.driver->output;
       const auto upstream = parents[parent] == no_parent ? input.source.point : nodes[parents[parent]].driver->output;
+      const auto sweep_key
+          = memoize && limit_to_deepest ? std::optional{std::tuple{geometry[id], geometry[parent], upstream.get_x(), upstream.get_y()}} : std::nullopt;
+      if (sweep_key && failed_in_sweep.contains(*sweep_key)) {
+        continue;
+      }
       std::array<bool, static_cast<std::size_t>(BypassPlacement::kCount)> dead{};
       if (memoize) {
         const auto variants = std::span{dead}.first(
@@ -5760,6 +6026,9 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
           changed = true;
           break;
         }
+        if (sweep_key) {
+          failed_in_sweep.insert(*sweep_key);
+        }
         continue;
       }
       std::erase(children, id);
@@ -5768,9 +6037,11 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
       const auto parent_driver = *nodes[parent].driver;
       const auto bbox = LoadBounds(loads);
       const auto facing = bbox.clamp(upstream);
+      const double area_before_step = tree.metrics.buffer_area_um2;
+      const double wire_before_step = tree.metrics.routed_wirelength_um;
       CompactionDelta delta;
+      delta.add(*removed.driver, -1);
       if (memoize) {
-        delta.add(*removed.driver, -1);
         delta.unary_stages -= unary(removed);
       }
       const auto trial_start = nodes.size();
@@ -5858,26 +6129,39 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         }
       }
       if (changed) {
+        if (tree.metrics.buffer_area_um2 < area_before_step || tree.metrics.routed_wirelength_um < wire_before_step) {
+          failed_in_sweep.clear();
+          failed_rebalance.clear();
+        }
         break;
       }
+      if (sweep_key) {
+        failed_in_sweep.insert(*sweep_key);
+      }
     }
-    if (limit_to_deepest && !prefer_source && !changed) {
+    if (limit_to_deepest && !prefer_source && !changed && !budget_exhausted()) {
       promote_source();
     }
-    if (limit_to_deepest && !changed && reserve.exterior_um) {
+    if (limit_to_deepest && !changed && !budget_exhausted() && reserve.exterior_um) {
       // A parallel driver can take a limiting receiver when the donor's
       // supply cannot drive it. Certify both branches and their shared feed.
       changed = std::ranges::any_of(bypass_candidates | std::views::reverse, try_rebalance_receivers);
-      if (!changed) {
+      // Single-sink leaf transfers consume at least one closure trial and one
+      // lower-level leaf fanout slot per limiting sink; skip the scan when
+      // neither capacity can possibly clear the limiting frontier.
+      const auto limiting_sinks = static_cast<std::size_t>(std::ranges::count(tree.metrics.depths, depth_limit));
+      const auto remaining_trials = source_trials + branch_trials < max_closure_trials ? max_closure_trials - (source_trials + branch_trials) : 0U;
+      if (!changed && !budget_exhausted() && limiting_sinks <= leaf_peer_spare_slots && limiting_sinks <= remaining_trials) {
         changed = std::ranges::any_of(order | std::views::reverse, [&](std::size_t id) {
           return levels[id] + nodes[id].height == depth_limit && isLeafDriver(nodes, nodes[id]) && try_rebalance_receivers(id);
         });
       }
-      if (!changed) {
+      if (!changed && !budget_exhausted()) {
         changed = std::ranges::any_of(order | std::views::reverse, try_rebuild_limiting_branch);
       }
     }
-    if (limit_to_deepest && !changed && reserve.wire_um > 0.0 && !reserve.exterior_um && std::ranges::max(tree.metrics.depths) == depth_limit) {
+    if (limit_to_deepest && !changed && !budget_exhausted() && reserve.wire_um > 0.0 && !reserve.exterior_um
+        && std::ranges::max(tree.metrics.depths) == depth_limit) {
       const auto entry_span = incumbent->metrics.source_wirelength_um;
       // Extend the stalled partial sequence from its current geometry.
       // Repartitioning the interior can spend wire across several tiers.
@@ -5891,6 +6175,12 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
       }
       reclaimable_exterior_um = std::min(reclaimable_exterior_um, entry_span);
       trial_area_allowance = (incumbent->roots.size() + 1U) * driver_area;
+      failed_in_sweep.clear();
+      failed_rebalance.clear();
+      for (auto& table : dead_bypasses) {
+        table.clear();
+      }
+      dead_joins.clear();
       CTSLOG.info(Loc::current(), "Depth contraction continued: limiting_sinks=", std::ranges::count(tree.metrics.depths, depth_limit),
                   ", wire_delta_um=", tree.metrics.routed_wirelength_um - initial_wire,
                   ", extension_delta_um=", (trunk_extension(tree.roots) - initial_extension) / dbu);
@@ -5968,6 +6258,9 @@ auto compactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
   if (window_proofs != 0U) {
     CTSLOG.info(Loc::current(), "Compaction window proofs: stored=", window_proofs, ", reused=", window_hits);
   }
+  if (source_steps_out != nullptr) {
+    *source_steps_out = source_steps;
+  }
   if (incumbent
       && (compress_depth ? !PrefersDepthCompression(tree.metrics, incumbent->metrics, area_allowance, input.target_skew_ns)
                          : std::ranges::max(tree.metrics.depths) >= std::ranges::max(incumbent->metrics.depths))) {
@@ -5997,9 +6290,14 @@ auto ContractTreeDepth(const ClusterSynthInput& input, const RouteEstimator& rou
   // a repeater tier. Bound the sum of any added wire and exterior reach.
   for (const auto route_reserve_um : {0.0, tree.metrics.source_wirelength_um}) {
     for (const bool prefer_source : {true, false}) {
-      compactClosedTree<true>(input, routing, placement, timing, nodes, tree, ClosureMemoization::kDisabled, true, prefer_source, {route_reserve_um});
+      std::size_t source_steps = 0U;
+      compactClosedTree<true>(input, routing, placement, timing, nodes, tree, ClosureMemoization::kEnabled, true, prefer_source, {route_reserve_um},
+                              std::nullopt, &source_steps);
       if (std::ranges::max(tree.metrics.depths) < depth) {
         return;
+      }
+      if (prefer_source && source_steps == 0U) {
+        break;
       }
     }
   }
@@ -9728,6 +10026,51 @@ auto CloseTree(const ClusterSynthInput& input, const RouteEstimator& routing, co
   std::chrono::steady_clock::duration sharing{};
   const auto workers = omp_in_parallel() ? 1 : static_cast<int>(Wrapper::queryParallelWorkerCount());
   ClosureTimingCache serial_timing_cache(before);
+  // Source pulls and narrow partitions revisit identical shifted prefix hubs
+  // and pulled-child hubs across hundreds of trials. Cache exact absorption +
+  // anchor-pull results whenever children lie in the immutable prefix or are
+  // pulled copies of immutable prefix nodes.
+  struct HubChildKey
+  {
+    std::size_t prefix_id = std::numeric_limits<std::size_t>::max();
+    LoadGroup children{};
+    int input_x = 0;
+    int input_y = 0;
+    int output_x = 0;
+    int output_y = 0;
+    const MasterTiming* master = nullptr;
+    AnchorKind anchor{};
+    Polarity polarity = Polarity::kNonInverted;
+    std::size_t pin_access_detours = 0U;
+    double arrival_min_ns = 0.0;
+    double arrival_max_ns = 0.0;
+    double wirelength_um = 0.0;
+
+    auto operator<=>(const HubChildKey&) const = default;
+  };
+  struct HubPostprocessKey
+  {
+    std::vector<HubChildKey> children{};
+    int output_x = 0;
+    int output_y = 0;
+    const MasterTiming* master = nullptr;
+    AnchorKind anchor{};
+    Polarity polarity = Polarity::kNonInverted;
+    std::size_t pin_access_detours = 0U;
+    double arrival_min_ns = 0.0;
+    double arrival_max_ns = 0.0;
+    double wirelength_um = 0.0;
+
+    auto operator<=>(const HubPostprocessKey&) const = default;
+  };
+  struct CachedHubPostprocess
+  {
+    bool absorbed = false;
+    ClusterNode after_absorb;
+    std::vector<std::optional<std::size_t>> absorbed_child_slots{};
+    HubAnchorPull pull;
+  };
+  std::map<HubPostprocessKey, CachedHubPostprocess> hub_postprocess_cache;
   // Source pulls revisit the same physical root across multiple partitions.
   // Narrow trials are priced synchronously. Keep their certificates local
   // to this frontier and out of the parallel mixed-dissolution workers.
@@ -9773,11 +10116,95 @@ auto CloseTree(const ClusterSynthInput& input, const RouteEstimator& routing, co
     // The wide two-stage trial has already priced its prescribed partition.
     if (wide_l2 == 0U && kind != "source_corridor" && nodes.size() > before) {
       const auto hub_end = nodes.size();
+      const bool use_hub_cache = reuse == ClosureMemoization::kEnabled && &timing_cache == &serial_timing_cache;
       for (auto id = before; id < hub_end; ++id) {
         // Pulled child copies already contributed to the parent's timing.
         if (std::ranges::find(roots, id) != roots.end()) {
-          absorbed |= absorbBuiltChildren(placement, nodes, id, input.max_fanout, input.target_skew_ns);
-          applyHubPull(nodes, id, evaluateHubPull(routing, placement, nodes, id, input.target_skew_ns), pulls, true);
+          const auto& hub = nodes[id];
+          bool cacheable_hub = use_hub_cache && hub.driver.has_value() && hub.load.kind == LoadKind::kBuiltBuffer;
+          HubPostprocessKey key{};
+          if (cacheable_hub) {
+            key = HubPostprocessKey{{},
+                                    hub.driver->output.get_x(),
+                                    hub.driver->output.get_y(),
+                                    hub.driver->master,
+                                    hub.driver->anchor,
+                                    hub.load.polarity,
+                                    hub.driver->pin_access_detours,
+                                    hub.load.arrival_min_ns,
+                                    hub.load.arrival_max_ns,
+                                    hub.driver->route.wirelength_um};
+            key.children.reserve(hub.children.size());
+            std::optional<std::size_t> prev_suffix_child;
+            for (const auto child : hub.children) {
+              if (child < before) {
+                key.children.push_back(HubChildKey{.prefix_id = child});
+              } else {
+                const auto& cnode = nodes[child];
+                if ((prev_suffix_child && child <= *prev_suffix_child) || cnode.load.kind != LoadKind::kBuiltBuffer || !cnode.driver.has_value()
+                    || !std::ranges::all_of(cnode.children, [&](std::size_t grandchild) -> bool { return grandchild < before; })) {
+                  cacheable_hub = false;
+                  break;
+                }
+                prev_suffix_child = child;
+                key.children.push_back(HubChildKey{.prefix_id = std::numeric_limits<std::size_t>::max(),
+                                                   .children = cnode.children,
+                                                   .input_x = cnode.load.access_geom.point.get_x(),
+                                                   .input_y = cnode.load.access_geom.point.get_y(),
+                                                   .output_x = cnode.driver->output.get_x(),
+                                                   .output_y = cnode.driver->output.get_y(),
+                                                   .master = cnode.driver->master,
+                                                   .anchor = cnode.driver->anchor,
+                                                   .polarity = cnode.load.polarity,
+                                                   .pin_access_detours = cnode.driver->pin_access_detours,
+                                                   .arrival_min_ns = cnode.load.arrival_min_ns,
+                                                   .arrival_max_ns = cnode.load.arrival_max_ns,
+                                                   .wirelength_um = cnode.driver->route.wirelength_um});
+              }
+            }
+          }
+          if (cacheable_hub) {
+            if (const auto found = hub_postprocess_cache.find(key); found != hub_postprocess_cache.end()) {
+              absorbed |= found->second.absorbed;
+              if (found->second.absorbed) {
+                const auto origin = nodes[id].origin;
+                const auto current_children = nodes[id].children;
+                auto restored = found->second.after_absorb;
+                restored.origin = origin;
+                for (std::size_t k = 0U; k < found->second.absorbed_child_slots.size(); ++k) {
+                  if (const auto slot = found->second.absorbed_child_slots[k]) {
+                    restored.children[k] = current_children[*slot];
+                  }
+                }
+                editNode(nodes, id) = std::move(restored);
+              }
+              applyHubPull(nodes, id, found->second.pull, pulls, true);
+              continue;
+            }
+            const auto orig_children = nodes[id].children;
+            const bool did_absorb = absorbBuiltChildren(placement, nodes, id, input.max_fanout, input.target_skew_ns);
+            absorbed |= did_absorb;
+            std::vector<std::optional<std::size_t>> absorbed_slots;
+            if (did_absorb) {
+              const auto& new_children = nodes[id].children;
+              absorbed_slots.resize(new_children.size());
+              for (std::size_t k = 0U; k < new_children.size(); ++k) {
+                if (new_children[k] >= before) {
+                  const auto it = std::ranges::find(orig_children, new_children[k]);
+                  if (it != orig_children.end()) {
+                    absorbed_slots[k] = static_cast<std::size_t>(std::distance(orig_children.begin(), it));
+                  }
+                }
+              }
+            }
+            auto hub_pull = evaluateHubPull(routing, placement, nodes, id, input.target_skew_ns);
+            hub_postprocess_cache.emplace(std::move(key),
+                                          CachedHubPostprocess{did_absorb, did_absorb ? nodes[id] : ClusterNode{}, std::move(absorbed_slots), hub_pull});
+            applyHubPull(nodes, id, std::move(hub_pull), pulls, true);
+          } else {
+            absorbed |= absorbBuiltChildren(placement, nodes, id, input.max_fanout, input.target_skew_ns);
+            applyHubPull(nodes, id, evaluateHubPull(routing, placement, nodes, id, input.target_skew_ns), pulls, true);
+          }
         }
       }
     }

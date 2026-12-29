@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <initializer_list>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -7,6 +8,7 @@
 
 #include "Database.hpp"
 #include "LogicSimulator.hpp"
+#include "ReadLiberty.hpp"
 
 namespace {
 using namespace ista;
@@ -237,6 +239,70 @@ void longChainAndDelayedThreeState()
   require(!db.graph().simValues().isDriverDisabled("pad:PAD"), "delayed control did not enable driver");
   require(!db.graph().simValues().value("load"), "conflicting delayed driver produced a constant");
 }
+
+void libertyFunctionPrecedence()
+{
+  Database db;
+  ReadLiberty reader(db.liberty(), db.network());
+  const auto mixed = reader.readLogicExpression("A B^C + ~D");
+  const auto nested = reader.readLogicExpression("!(A | B) * (C ^ D)';");
+  for (unsigned bits = 0; bits < 16; ++bits) {
+    const bool a = bits & 1U;
+    const bool b = bits & 2U;
+    const bool c = bits & 4U;
+    const bool d = bits & 8U;
+    const std::map<std::string, bool> values{{"A", a}, {"B", b}, {"C", c}, {"D", d}};
+    require(mixed.evaluate_constant(values) == ((a && (b != c)) || !d), "XOR must bind before implicit AND and OR");
+    require(nested.evaluate_constant(values) == (!(a || b) && (c == d)), "nested Liberty inversion lost grouping");
+  }
+}
+
+void muxFunctionPrecedenceSensitivity()
+{
+  Database db;
+  for (const auto& name : {"mux:A", "mux:B", "mux:S"})
+    pin(db.network(), name, PinDirection::kInput);
+  pin(db.network(), "mux:Y", PinDirection::kOutput);
+  db.network().instances().at("mux").set_cell_name("MX2");
+
+  auto& cell = db.liberty().get_cell_map()["MX2"];
+  auto& y = cell.get_port_map()["Y"];
+  y.set_is_output(true);
+  ReadLiberty reader(db.liberty(), db.network());
+  y.set_function_expression(reader.readLogicExpression("A&!S + B&S"));
+
+  auto add_mux_arc = [&](const std::string& src) {
+    Arc arc;
+    arc.set_type(ArcType::kCell);
+    arc.set_source_pin(db.strings(), "mux:" + src);
+    arc.set_sink_pin(db.strings(), "mux:Y");
+    arc.set_owner_name(db.strings(), "mux");
+    arc.set_library_source_port(db.strings(), src);
+    arc.set_library_sink_port(db.strings(), "Y");
+    db.graph().arcs().push_back(arc);
+  };
+  add_mux_arc("A");
+  add_mux_arc("B");
+  add_mux_arc("S");
+
+  // With S unconstrained, both A->Y and B->Y (and S->Y) must stay enabled.
+  propagate(db);
+  require(!db.graph().arcs()[0].get_is_case_analysis_disable(), "unconstrained MX2 disabled A->Y");
+  require(!db.graph().arcs()[1].get_is_case_analysis_disable(), "unconstrained MX2 disabled B->Y");
+  require(!db.graph().arcs()[2].get_is_case_analysis_disable(), "unconstrained MX2 disabled S->Y");
+
+  // With S=0, A->Y stays enabled and B->Y is disabled.
+  db.sdc().get_case_analysis_map()["mux:S"] = TimingCaseValue::kZero;
+  propagate(db);
+  require(!db.graph().arcs()[0].get_is_case_analysis_disable(), "MX2 with S=0 disabled A->Y");
+  require(db.graph().arcs()[1].get_is_case_analysis_disable(), "MX2 with S=0 failed to disable B->Y");
+
+  // With S=1, B->Y stays enabled and A->Y is disabled.
+  db.sdc().get_case_analysis_map()["mux:S"] = TimingCaseValue::kOne;
+  propagate(db);
+  require(db.graph().arcs()[0].get_is_case_analysis_disable(), "MX2 with S=1 failed to disable A->Y");
+  require(!db.graph().arcs()[1].get_is_case_analysis_disable(), "MX2 with S=1 disabled B->Y");
+}
 }  // namespace
 
 int main()
@@ -245,4 +311,6 @@ int main()
   inoutAndMultipleDrivers();
   arcConditionsAndSequentialSensitivity();
   longChainAndDelayedThreeState();
+  libertyFunctionPrecedence();
+  muxFunctionPrecedenceSensitivity();
 }

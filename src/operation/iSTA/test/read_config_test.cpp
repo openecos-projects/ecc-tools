@@ -13,6 +13,7 @@
 
 #include "DataManager.hpp"
 #include "Logger.hpp"
+#include "utility/logger/NativeOperation.hpp"
 
 using namespace ista;
 
@@ -39,6 +40,13 @@ int main()
               && config.adjust_driver_resistance == 0 && config.timing_corner.empty(),
           "default export config");
   require(config.check_constant_capacitance == 0, "default calculation/check policy changed");
+  require(!config.input_pins, "core reports should default to compact paths");
+  options = {{"-input_pins", int32_t{1}}};
+  STADM.readConfig(options);
+  require(config.input_pins, "input pins were not enabled");
+  options.clear();
+  STADM.readConfig(options);
+  require(!config.input_pins, "input pins leaked across sessions");
   const double default_limit = config.small_net_limit_ps;
   for (double value : {0., 2., 5.}) {
     options = {{"-small_net_limit_ps", value}};
@@ -108,6 +116,20 @@ int main()
   const bool preserved = std::filesystem::is_regular_file(directory / "inputs/design.sdc") && std::filesystem::is_regular_file(directory / "notes.txt");
   const bool refreshed = std::filesystem::is_directory(directory / "timing_reporter") && !std::filesystem::exists(directory / "timing_reporter/timing_max.rpt");
   Logger::getInst().closeLogFileStream();
+  {
+    ecc::NativeOperation operation("run_sta");
+    try {
+      STALOG.openLogFileStream(directory.string());
+      require(false, "opened a directory as a log file");
+    } catch (const ecos::diag::NativeToolError& error) {
+      require(error.canonical_code() == "artifact.write_failed" && error.operation() == "run_sta", "missing native log error metadata");
+    }
+    try {
+      STALOG.error(Loc::current(), "corner failed");
+    } catch (const ecos::diag::NativeToolError& error) {
+      require(error.canonical_code() == "sta.corner_failed" && error.operation() == "run_sta", "missing native corner error metadata");
+    }
+  }
   std::filesystem::remove_all(directory);
   require(preserved, "STA initialization removed unrelated files from the output root");
   require(refreshed, "STA-owned report directory retained stale results");

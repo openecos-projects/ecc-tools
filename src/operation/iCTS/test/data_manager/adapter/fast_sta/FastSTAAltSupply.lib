@@ -1,0 +1,25 @@
+/* Second voltage domain for the mixed-supply FastSTA test. */
+library(FastSTAAltSupply) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit(1, pf);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  leakage_power_unit : "1nW";
+  nom_voltage : 1.2;
+  nom_temperature : 25;
+  nom_process : 1;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  cell(ALT_SEQ) {
+    area : 10;
+    cell_leakage_power : 0;
+    pin(CLK) { direction : input; clock : true; capacitance : 0.02; }
+  }
+}

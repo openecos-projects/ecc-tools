@@ -144,12 +144,15 @@ std::size_t PathReportWriter::outputTimingPointList(std::ostream& report_file, T
   outputTimingPointHeader(report_file, label_width);
   report_file << "  " << std::string(label_width + kTimingTableExtraWidth, '-') << "\n";
   outputLaunchClockInfo(report_file, timing_path, delay_type, label_width);
-  bool is_first_point = true;
-  for (TimingPathPoint& path_point : timing_path.get_point_list()) {
-    if (_report_path_context.shouldOutputTimingPoint(timing_path, path_point)) {
-      outputTimingPoint(report_file, timing_path, path_point, is_first_point, label_width);
-      is_first_point = false;
-    }
+  // Hidden input pins contribute their net delay to the next visible row.
+  double previous_arrival = timing_path.get_launch_time() + timing_path.get_input_delay().value_or(0.0);
+  for (TimingPathPoint& point : timing_path.get_point_list()) {
+    if (!_report_path_context.shouldOutputTimingPoint(timing_path, point, _config.input_pins))
+      continue;
+    const double arrival = point.get_arrival();
+    outputTimingLine(report_file, _report_path_context.getPointLabel(point), arrival - previous_arrival, arrival, true,
+                     GetTransTypeInitial()(point.get_trans_type()), label_width, _report_path_context.getPinFanout(point.get_pin_name()));
+    previous_arrival = arrival;
   }
   outputTimingSummaryLine(report_file, "data arrival time", timing_path.get_path_delay(), label_width);
   report_file << "\n";
@@ -174,7 +177,7 @@ std::size_t PathReportWriter::getTimingLineLabelWidth(TimingPath& timing_path, D
   updateTimingLineLabelWidth(label_width, _report_path_context.getClockNetworkDelayLabel(timing_path, true));
 
   for (TimingPathPoint& path_point : timing_path.get_point_list()) {
-    if (_report_path_context.shouldOutputTimingPoint(timing_path, path_point)) {
+    if (_report_path_context.shouldOutputTimingPoint(timing_path, path_point, _config.input_pins)) {
       updateTimingLineLabelWidth(label_width, _report_path_context.getPointLabel(path_point));
     }
   }
@@ -250,16 +253,6 @@ void PathReportWriter::outputTimingLine(std::ostream& report_file, std::string_v
 void PathReportWriter::outputTimingSummaryLine(std::ostream& report_file, std::string label, double value, std::size_t label_width)
 {
   outputTimingLine(report_file, label, 0.0, value, false, "", label_width);
-}
-
-void PathReportWriter::outputTimingPoint(std::ostream& report_file, TimingPath& timing_path, TimingPathPoint& path_point, bool is_first_point,
-                                         std::size_t label_width)
-{
-  double arc_delay = path_point.get_arc_delay();
-  if (is_first_point)
-    arc_delay = path_point.get_arrival() - timing_path.get_launch_time() - timing_path.get_input_delay().value_or(0.0);
-  outputTimingLine(report_file, _report_path_context.getPointLabel(path_point), arc_delay, path_point.get_arrival(), true,
-                   GetTransTypeInitial()(path_point.get_trans_type()), label_width, _report_path_context.getPinFanout(path_point.get_pin_name()));
 }
 
 void PathReportWriter::outputRequiredClockInfo(std::ostream& report_file, TimingPath& timing_path, DelayType delay_type, std::size_t label_width)

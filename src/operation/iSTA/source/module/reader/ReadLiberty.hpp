@@ -63,21 +63,21 @@ class ReadLiberty
   void checkCellReferences() const;
   void readPort(LibertyCell& timing_cell, eccdb::LibPort* lib_port);
   LogicExpression readLogicExpression(const std::string& expression_string);
+  void readLibraryInfo(const std::vector<eccdb::LibLibrary*>& lib_list, const MasterCounts& counts = {});
+  LibertyCell readCell(eccdb::LibCell* lib_cell);
+  void readCellArcs(LibertyCell& timing_cell, eccdb::LibArcSet* lib_arc_set);
 
  private:
   LibertyLibrary& _liberty;
   const Network& _network;
   void readCells(const std::vector<eccdb::LibLibrary*>& lib_list, const std::vector<std::string>& min_lib_paths);
-  void readLibraryInfo(const std::vector<eccdb::LibLibrary*>& lib_list, const MasterCounts& counts);
   eccdb::LibLibrary* findReferenceLibrary(const std::vector<eccdb::LibLibrary*>& lib_list, const MasterCounts& counts);
   TimingCapacitiveUnit capacitanceUnit(eccdb::LibLibrary* lib_library);
   TimingResistanceUnit resistanceUnit(eccdb::LibLibrary* lib_library);
   TimingTimeUnit timeUnit(eccdb::LibLibrary* lib_library);
-  LibertyCell readCell(eccdb::LibCell* lib_cell);
   void readClockChecks(LibertyCell& cell, eccdb::LibPort* port);
   void readLogicTerms(LogicExpression& logic_expression, LibertyExpr* liberty_expr);
   LogicOperationType logicOperation(const int32_t liberty_expr_op);
-  void readCellArcs(LibertyCell& timing_cell, eccdb::LibArcSet* lib_arc_set);
   bool isSdfDelayArc(eccdb::LibArc* lib_arc);
   bool isSdfCheckArc(eccdb::LibArc* lib_arc);
   TimingCellArc readDelayArc(eccdb::LibArcSet* lib_arc_set);

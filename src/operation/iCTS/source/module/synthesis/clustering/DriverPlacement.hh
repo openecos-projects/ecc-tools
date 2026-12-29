@@ -163,6 +163,7 @@ class DriverPlacement
       -> std::optional<DriverChoice>;
   [[nodiscard]] auto selectRobustAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point) const -> std::optional<DriverChoice>;
   [[nodiscard]] auto withCertificationReuse() const -> DriverPlacement;
+  [[nodiscard]] auto withoutCertificationReuse() const -> DriverPlacement;
   [[nodiscard]] auto repositionRobustAt(const DriverChoice& driver, std::span<const ClockLoad> loads, const Point<int>& point,
                                         std::vector<ArrivalWindow>* child_delays = nullptr, const DriverChoice* other_legal_pose = nullptr) const
       -> std::optional<DriverChoice>;

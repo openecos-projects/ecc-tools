@@ -106,16 +106,7 @@ void ClockNetworkBuilder::markClock(ClockSource& clock)
     if (pin.get_is_port() && pin.get_direction() == PinDirection::kOutput && vertex.get_outgoing_arc_list().empty()) {
       continue;
     }
-    bool another_root = false;
-    for (auto& [name, definition] : database.sdc().get_clock_map()) {
-      if (name != clock.get_clock_name()
-          && std::find(definition.get_source_objects().begin(), definition.get_source_objects().end(), pin_name) != definition.get_source_objects().end()
-          && std::find(clock.get_source_list().begin(), clock.get_source_list().end(), pin_name) == clock.get_source_list().end()) {
-        another_root = true;
-        break;
-      }
-    }
-    if (another_root) {
+    if (!database.sdc().clockAllowsPin(clock.get_clock_name(), clock.get_source_list(), pin_name)) {
       continue;
     }
     TimingPoint& timing_point = vertex.get_timing_point();

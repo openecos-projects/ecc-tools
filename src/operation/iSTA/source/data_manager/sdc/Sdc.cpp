@@ -72,6 +72,19 @@ bool Sdc::matchesClockSource(const Network& network, const std::string& source, 
   return std::find(drivers.begin(), drivers.end(), pin) != drivers.end();
 }
 
+bool Sdc::clockAllowsPin(std::string_view name, const std::vector<std::string>& sources, const std::string& pin) const
+{
+  // Clocks sharing a source may coexist. Only a different downstream root stops propagation.
+  if (std::find(sources.begin(), sources.end(), pin) != sources.end())
+    return true;
+  for (const auto& [other, definition] : _clock_map) {
+    const auto& objects = definition.get_source_objects();
+    if (other != name && std::find(objects.begin(), objects.end(), pin) != objects.end())
+      return false;
+  }
+  return true;
+}
+
 bool Sdc::clockAllowsNetArc(const Network& network, const std::string& name, const std::string& from, const std::string& to, int before) const
 {
   if (!network.hasHierarchyPins())

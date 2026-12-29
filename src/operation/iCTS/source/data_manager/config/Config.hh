@@ -25,10 +25,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -92,6 +94,9 @@ class Config
     _log_file = "./result/cts/cts.log";
     _visualization_dir = "./result/cts/visualization";
     _statistics_dir = "./result/cts/statistics";
+    _sink_latency_file.clear();
+    _sink_latency_offsets_ns.clear();
+    _max_sink_latency_offset_ns = 0.0;
     _last_error.clear();
     _warnings.clear();
   }
@@ -128,6 +133,23 @@ class Config
   auto get_max_fanout() const -> unsigned { return _max_fanout; }
   auto get_routing_layers() const -> const std::vector<unsigned>& { return _routing_layers; }
   auto get_buffer_types() const -> const std::vector<std::string>& { return _buffer_types; }
+  auto get_sink_latency_file() const -> const std::string& { return _sink_latency_file; }
+  auto has_sink_latency_offsets() const -> bool { return !_sink_latency_offsets_ns.empty(); }
+  auto sinkLatencyOffsetNs(std::string_view pin_name) const -> double
+  {
+    if (_sink_latency_offsets_ns.empty()) {
+      return 0.0;
+    }
+    const auto it = _sink_latency_offsets_ns.find(std::string(pin_name));
+    return it == _sink_latency_offsets_ns.end() ? 0.0 : it->second;
+  }
+  auto virtualSinkDelayNs(std::string_view pin_name) const -> double
+  {
+    if (_sink_latency_offsets_ns.empty()) {
+      return 0.0;
+    }
+    return std::max(0.0, _max_sink_latency_offset_ns - sinkLatencyOffsetNs(pin_name));
+  }
 
   // file
   auto get_work_dir() const -> const std::string& { return _work_dir; }
@@ -163,6 +185,17 @@ class Config
   }
   auto set_routing_layers(const std::vector<unsigned>& routing_layers) -> void { _routing_layers = routing_layers; }
   auto set_buffer_types(const std::vector<std::string>& types) -> void { _buffer_types = types; }
+  auto set_sink_latency_file(const std::string& file) -> void { _sink_latency_file = file; }
+  auto set_sink_latency_offsets_ns(std::unordered_map<std::string, double> offsets) -> void
+  {
+    _sink_latency_offsets_ns = std::move(offsets);
+    _max_sink_latency_offset_ns = 0.0;
+    for (const auto& [pin, offset] : _sink_latency_offsets_ns) {
+      if (std::isfinite(offset)) {
+        _max_sink_latency_offset_ns = std::max(_max_sink_latency_offset_ns, offset);
+      }
+    }
+  }
 
   // file
   auto set_work_dir(const std::string& work_dir) -> void { _work_dir = work_dir; }
@@ -203,6 +236,9 @@ class Config
   std::string _log_file = "./result/cts/cts.log";
   std::string _visualization_dir = "./result/cts/visualization";
   std::string _statistics_dir = "./result/cts/statistics";
+  std::string _sink_latency_file;
+  std::unordered_map<std::string, double> _sink_latency_offsets_ns;
+  double _max_sink_latency_offset_ns = 0.0;
 
   std::string _last_error;
   std::vector<std::string> _warnings;

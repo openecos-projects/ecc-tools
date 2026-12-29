@@ -37,6 +37,12 @@ class DataManager
   static bool isInitialized() { return _dm_instance != nullptr; }
   static DataManager& getInst();
   static void destroyInst();
+  struct ReportSwitches
+  {
+    bool output_sdf;
+    bool input_pins;
+  };
+  static ReportSwitches readReportSwitches(const std::map<std::string, std::any>& config_map);
   // Read run options into the owned Config; buildDesign prepares directories.
   void readConfig(std::map<std::string, std::any>& config_map);
   // Build derived database data after readers have populated the model.

@@ -43,8 +43,8 @@ namespace {
 
 // The externally configurable surface: the values a design owner decides.
 // Unrecognized keys are reported as warnings and ignored.
-constexpr std::array<std::string_view, 9> kSupportedConfigKeys = {
-    "skew_bound", "max_buf_tran", "root_input_slew", "max_sink_tran", "max_cap", "max_fanout", "routing_layer", "buffer_type", "wire_width",
+constexpr std::array<std::string_view, 10> kSupportedConfigKeys = {
+    "skew_bound", "max_buf_tran", "root_input_slew", "max_sink_tran", "max_cap", "max_fanout", "routing_layer", "buffer_type", "wire_width", "sink_latency_file",
 };
 
 template <std::size_t N>
@@ -321,6 +321,47 @@ auto Config::parse(const std::string& json_file) -> bool
   ApplyBufferTypesIfPresent(json, *this);
   if (!ApplyDoubleIfPresent(json, "wire_width", *this, &Config::set_wire_width, json_file)) {
     return false;
+  }
+  if (json.contains("sink_latency_file")) {
+    const std::string latency_file = parse_string(json.at("sink_latency_file"), "");
+    if (!latency_file.empty()) {
+      set_sink_latency_file(latency_file);
+      std::ifstream lfs(latency_file);
+      if (!lfs) {
+        set_last_error("failed to open sink_latency_file: " + latency_file);
+        CTSLOG.warn(Loc::current(), get_last_error());
+        return false;
+      }
+      nlohmann::json ljson;
+      try {
+        lfs >> ljson;
+      } catch (const nlohmann::json::exception& error) {
+        set_last_error("failed to parse sink_latency_file " + latency_file + ": " + std::string(error.what()));
+        CTSLOG.warn(Loc::current(), get_last_error());
+        return false;
+      }
+      if (!ljson.is_object()) {
+        set_last_error("sink_latency_file root must be a JSON object: " + latency_file);
+        CTSLOG.warn(Loc::current(), get_last_error());
+        return false;
+      }
+      std::unordered_map<std::string, double> offsets;
+      offsets.reserve(ljson.size());
+      double min_off = 0.0;
+      double max_off = 0.0;
+      for (const auto& [pin, val] : ljson.items()) {
+        const auto parsed = parse_double(val);
+        if (parsed && std::isfinite(*parsed)) {
+          offsets.emplace(pin, *parsed);
+          min_off = std::min(min_off, *parsed);
+          max_off = std::max(max_off, *parsed);
+        }
+      }
+      const std::size_t count = offsets.size();
+      set_sink_latency_offsets_ns(std::move(offsets));
+      CTSLOG.info(Loc::current(), "Loaded useful-skew sink targets from ", latency_file, ": pins=", count, ", min_offset_ps=", min_off * 1000.0,
+                  ", max_offset_ps=", max_off * 1000.0, ", span_ps=", (max_off - min_off) * 1000.0);
+    }
   }
   SanitizeExposedValues();
   return true;

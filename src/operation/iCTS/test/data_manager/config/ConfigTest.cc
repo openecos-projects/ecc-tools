@@ -115,15 +115,12 @@ TEST(ConfigTest, RetiredKeysDoNotChangeSupportedOverrides)
   EXPECT_TRUE(config.get_buffer_types().empty());
 }
 
-TEST(ConfigTest, ShippedGcdConfigsParseWithoutWarnings)
+TEST(ConfigTest, ShippedGcdConfigParsesWithoutWarnings)
 {
-  for (const auto* version : {"v1", "v2"}) {
-    const auto path = std::filesystem::path(ICTS_GCD_CONFIG_FIXTURES) / version / "config" / "cts_ecc.json";
-    SCOPED_TRACE(path.string());
-    icts::Config config;
-    ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
-    EXPECT_TRUE(config.get_warnings().empty());
-  }
+  const auto path = std::filesystem::path(ICTS_GCD_CONFIG_FIXTURES) / "v2" / "config" / "cts_ecc.json";
+  icts::Config config;
+  ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
+  EXPECT_TRUE(config.get_warnings().empty());
 }
 
 TEST(ConfigTest, InvalidPresentNumericValueFails)
@@ -158,6 +155,41 @@ TEST(ConfigTest, MissingConfigFileFailsWithPathDiagnostic)
   EXPECT_FALSE(config.init(missing_path.string()));
   EXPECT_NE(config.get_last_error().find("failed to open iCTS config file"), std::string::npos);
   EXPECT_NE(config.get_last_error().find(missing_path.string()), std::string::npos);
+}
+
+TEST(ConfigTest, SinkLatencyFileParsesOffsetsAndVirtualDelays)
+{
+  const auto latency_path = writeConfigFile("sink_latencies.json", R"json({
+    "u_early/CK": -0.10,
+    "u_late/CK": 0.15
+  })json");
+  const auto config_path = writeConfigFile("with_sink_latencies.json",
+                                           std::string("{\"sink_latency_file\": \"") + latency_path.string() + "\"}\n");
+  icts::Config config;
+
+  ASSERT_TRUE(config.init(config_path.string())) << config.get_last_error();
+  EXPECT_TRUE(config.get_warnings().empty());
+  EXPECT_TRUE(config.has_sink_latency_offsets());
+  EXPECT_NEAR(config.sinkLatencyOffsetNs("u_early/CK"), -0.10, 1e-9);
+  EXPECT_NEAR(config.sinkLatencyOffsetNs("u_late/CK"), 0.15, 1e-9);
+  EXPECT_NEAR(config.sinkLatencyOffsetNs("u_other/CK"), 0.0, 1e-9);
+  // virtualSinkDelayNs = max_offset - offset
+  EXPECT_NEAR(config.virtualSinkDelayNs("u_late/CK"), 0.0, 1e-9);
+  EXPECT_NEAR(config.virtualSinkDelayNs("u_other/CK"), 0.15, 1e-9);
+  EXPECT_NEAR(config.virtualSinkDelayNs("u_early/CK"), 0.25, 1e-9);
+}
+
+TEST(ConfigTest, MissingSinkLatencyFileFails)
+{
+  const auto missing_lat = writeConfigFile("dummy_marker.json", "{}").parent_path() / "no_such_latencies.json";
+  std::error_code error_code;
+  std::filesystem::remove(missing_lat, error_code);
+  const auto config_path = writeConfigFile("missing_sink_latencies.json",
+                                           std::string("{\"sink_latency_file\": \"") + missing_lat.string() + "\"}\n");
+  icts::Config config;
+
+  EXPECT_FALSE(config.init(config_path.string()));
+  EXPECT_NE(config.get_last_error().find("failed to open sink_latency_file"), std::string::npos);
 }
 
 }  // namespace

@@ -3,6 +3,7 @@ add_library(ista_logger
 )
 
 target_link_libraries(ista_logger
+    PRIVATE ecos_diag
     PUBLIC
     ista_common
 )

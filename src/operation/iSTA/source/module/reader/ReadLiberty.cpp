@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -26,6 +27,56 @@
 
 namespace ista {
 namespace {
+// Make Liberty precedence explicit for ECCDB readers that fold binary
+// operators left to right. Each product encloses its XOR factors, leaving
+// inversion and port spelling to the native expression builder.
+std::string groupLogicProducts(std::string_view expression)
+{
+  std::string grouped = "((";
+  bool after_operand = false;
+  while (!expression.empty()) {
+    const char c = expression.front();
+    if (c == ';')
+      break;
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      expression.remove_prefix(1);
+      continue;
+    }
+    if (c == '+' || c == '|') {
+      grouped += "))+((";
+      after_operand = false;
+    } else if (c == '&' || c == '*') {
+      grouped += ")&(";
+      after_operand = false;
+    } else if (c == '^') {
+      grouped += c;
+      after_operand = false;
+    } else if (c == ')') {
+      grouped += ")))";
+      after_operand = true;
+    } else if (c == '\'') {
+      grouped += c;
+    } else {
+      if (after_operand)
+        grouped += ")&(";  // Adjacent operands imply AND.
+      after_operand = false;
+      if (c == '(') {
+        grouped += "(((";
+      } else if (c == '!' || c == '~') {
+        grouped += '!';
+      } else {
+        const auto end = expression.find_first_of(" \t\r\n;()+|&*^!'~");
+        grouped += expression.substr(0, end);
+        expression.remove_prefix(std::min(end, expression.size()));
+        after_operand = true;
+        continue;
+      }
+    }
+    expression.remove_prefix(1);
+  }
+  return grouped + "))";
+}
+
 ThreeStateEvent threeStateEvent(eccdb::LibArc* arc)
 {
   using Type = eccdb::LibArc::TimingType;
@@ -383,7 +434,8 @@ LogicExpression ReadLiberty::readLogicExpression(const std::string& expression_s
   if (expression_string.empty()) {
     return logic_expression;
   }
-  eccdb::LibertyExprBuilder expression_builder(expression_string.c_str());
+  const bool needs_grouping = expression_string.find_first_of("+|^~") != std::string::npos;
+  eccdb::LibertyExprBuilder expression_builder(needs_grouping ? groupLogicProducts(expression_string).c_str() : expression_string.c_str());
   expression_builder.execute();
   LibertyExpr* liberty_expr = expression_builder.get_result_expr();
   if (liberty_expr == nullptr) {

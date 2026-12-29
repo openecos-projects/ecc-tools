@@ -171,10 +171,14 @@ auto balanceShallowLeaves(ClockTreeModel& tree) -> void
   }
 }
 
-auto isEarly(const ClockTreeModel& tree, const TimingWindow& branch, const TimingWindow& clock, const TimingWindow& exposed, const TimingWindow& late_limit,
-             double required_slack_ns) -> bool
+auto paddingTargetNs(const ClockTreeModel& tree) -> double
 {
-  const auto& environment = tree.environment();
+  return tree.environment().padding_skew_bound_ns.value_or(tree.environment().target_ns);
+}
+
+auto isEarly(const TimingWindow& branch, const TimingWindow& clock, const TimingWindow& exposed, const TimingWindow& late_limit, double required_slack_ns,
+             double target_ns) -> bool
+{
   bool early = false;
   for (std::size_t state = 2; state < 4; ++state) {
     const auto bit = 1U << state;
@@ -188,7 +192,7 @@ auto isEarly(const ClockTreeModel& tree, const TimingWindow& branch, const Timin
     if ((exposed.valid & bit) == 0U || exposed.max[state] >= limit - required_slack_ns) {
       return false;
     }
-    early = early || branch.min[state] < clock.max[state] - environment.target_ns;
+    early = early || branch.min[state] < clock.max[state] - target_ns;
   }
   return early;
 }
@@ -199,12 +203,12 @@ struct PaddingSite
   std::vector<NodeId> group;
 };
 
-auto deficit(const ClockTreeModel& tree, const TimingWindow& clock, const TimingWindow& branch_window) -> double
+auto deficit(const TimingWindow& clock, const TimingWindow& branch_window, double target_ns) -> double
 {
   double worst = 0.0;
   for (std::size_t state = 2U; state < branch_window.min.size(); ++state) {
     if ((branch_window.valid & clock.valid & (1U << state)) != 0U) {
-      worst = std::max(worst, clock.max[state] - tree.environment().target_ns - branch_window.min[state]);
+      worst = std::max(worst, clock.max[state] - target_ns - branch_window.min[state]);
     }
   }
   return worst;
@@ -212,6 +216,7 @@ auto deficit(const ClockTreeModel& tree, const TimingWindow& clock, const Timing
 
 auto downsizeEarlyFrontier(ClockTreeModel& tree) -> void
 {
+  const double target_ns = tree.environment().target_ns;
   if (!hasFixedSubtreeBoundary(tree)) {
     const auto clock = tree.window();
     const auto& coupled = tree.coupledTimingWindows();
@@ -221,14 +226,14 @@ auto downsizeEarlyFrontier(ClockTreeModel& tree) -> void
       if (stage.generated && stage.resize) {
         const auto branch = tree.window(id);
         const auto& limit = coupled.padding_limits.empty() ? coupled.clock : coupled.padding_limits[id];
-        if (isEarly(tree, branch, clock, coupled.branch_windows[id], limit, 0.0)) {
-          order.emplace_back(-deficit(tree, clock, branch), id);
+        if (isEarly(branch, clock, coupled.branch_windows[id], limit, 0.0, target_ns)) {
+          order.emplace_back(-deficit(clock, branch, target_ns), id);
         }
       }
     }
     std::ranges::sort(order);
     for (const auto& [gap, id] : order) {
-      if (tree.window().skew() <= tree.environment().target_ns) {
+      if (tree.window().skew() <= target_ns) {
         break;
       }
       DownsizeEarlyBranch(tree, id);
@@ -238,7 +243,7 @@ auto downsizeEarlyFrontier(ClockTreeModel& tree) -> void
   std::vector<NodeId> subtree_stages;
   for (const auto root : editableSubtreeRoots(tree)) {
     const auto clock = tree.window(root);
-    if (clock.skew() <= tree.environment().target_ns) {
+    if (clock.skew() <= target_ns) {
       continue;
     }
     std::vector<std::pair<double, NodeId>> order;
@@ -248,16 +253,16 @@ auto downsizeEarlyFrontier(ClockTreeModel& tree) -> void
       bool early = false;
       for (std::size_t state = 2U; state < branch.min.size(); ++state) {
         if ((branch.valid & clock.valid & (1U << state)) != 0U) {
-          early = early || branch.min[state] < clock.max[state] - tree.environment().target_ns;
+          early = early || branch.min[state] < clock.max[state] - target_ns;
         }
       }
       if (early) {
-        order.emplace_back(-deficit(tree, clock, branch), id);
+        order.emplace_back(-deficit(clock, branch, target_ns), id);
       }
     }
     std::ranges::sort(order);
     for (const auto& [gap, id] : order) {
-      if (tree.window(root).skew() <= tree.environment().target_ns) {
+      if (tree.window(root).skew() <= target_ns) {
         break;
       }
       DownsizeEarlyBranch(tree, id);
@@ -285,7 +290,7 @@ auto weakenLimitingTrunks(ClockTreeModel& tree, std::string_view clock_name) -> 
     return;
   }
   auto stages = tree.stageIds();
-  std::ranges::stable_sort(stages, {}, [&](NodeId id) { return tree.depth(id); });
+  std::ranges::stable_sort(stages, {}, [&](NodeId id) -> std::size_t { return tree.depth(id); });
   std::size_t examined = 0U;
   std::size_t resized = 0U;
   std::size_t moved = 0U;
@@ -363,15 +368,16 @@ using PaddingPriority = std::tuple<double, double, std::size_t>;
 auto paddingPriority(const ClockTreeModel& tree, const TimingWindow& clock, const PaddingSite& site) -> PaddingPriority
 {
   const auto& env = tree.environment();
+  const double padding_bound = paddingTargetNs(tree);
   double pin_cap = 0.0;
   double benefit = 0.0;
   double worst = 0.0;
   for (const auto id : site.group) {
     const auto branch_window = tree.window(id);
-    const double gap = deficit(tree, clock, branch_window);
+    const double gap = deficit(clock, branch_window, padding_bound);
     pin_cap += tree.nodes()[id].inputData().pin_cap_pf;
     benefit += gap * static_cast<double>(branch_window.endpoints);
-    worst = std::max(worst, limitingDeficit(clock, branch_window, env.target_ns));
+    worst = std::max(worst, limitingDeficit(clock, branch_window, padding_bound));
   }
   const auto master = std::ranges::find_if(env.masters, [&](const auto& candidate) -> bool {
     const auto& cell = candidate.liberty;
@@ -402,9 +408,10 @@ auto splitPaddingSite(const ClockTreeModel& tree, PaddingSite site, std::vector<
 auto insertAtBestAnchor(ClockTreeModel& tree, const TimingWindow& clock, const PaddingSite& site, std::span<const TimingWindow> limits, double area_ceiling,
                         std::vector<NodeId>& late_overflow) -> bool
 {
+  const double padding_bound = paddingTargetNs(tree);
   const auto largest = *std::ranges::max_element(site.group, {}, [&](NodeId id) -> double {
     const auto branch_window = tree.window(id);
-    return deficit(tree, clock, branch_window) * static_cast<double>(branch_window.endpoints);
+    return deficit(clock, branch_window, padding_bound) * static_cast<double>(branch_window.endpoints);
   });
   const auto source = tree.nodes()[site.parent].driverData().output;
   const auto parent_pose = tree.nodes()[site.parent].driverData().placement;
@@ -434,7 +441,7 @@ auto insertAtBestAnchor(ClockTreeModel& tree, const TimingWindow& clock, const P
       }
       double remaining = 0.0;
       for (const auto id : site.group) {
-        remaining = std::max(remaining, deficit(trial, clock, trial.window(id)));
+        remaining = std::max(remaining, deficit(clock, trial.window(id), padding_bound));
       }
       const auto rank = std::tuple{trial.window().skew(), remaining, area};
       if (!best_anchor || rank < best_score) {
@@ -451,7 +458,17 @@ auto insertAtBestAnchor(ClockTreeModel& tree, const TimingWindow& clock, const P
   return best_anchor && tree.insert(site.parent, site.group, *best_anchor, Objective::kPadding, area_ceiling, limits);
 }
 
-auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double area_ceiling, std::vector<TimingWindow>& limits) -> bool
+struct PaddingDiagnostics
+{
+  std::size_t depth_blocked = 0U;
+  std::size_t queued_sites = 0U;
+  std::size_t attempted_sites = 0U;
+  std::size_t overflow_prunes = 0U;
+  std::size_t splits = 0U;
+};
+
+auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double area_ceiling, std::vector<TimingWindow>& limits,
+                      PaddingDiagnostics* diagnostics = nullptr) -> bool
 {
   const bool spatial = tree.environment().routing != nullptr && tree.environment().routing->hasSpatialCoupling();
   const auto global = spatial ? TimingWindow{} : tree.coupledClockWindow();
@@ -480,6 +497,7 @@ auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double ar
   std::vector<SiteRange> sites;
   const bool bound_depth = tree.environment().checkpoint == Checkpoint::kSkewBalance;
   const bool connected = tree.hasConnectedClockPaths();
+  const double padding_bound = paddingTargetNs(tree);
   std::vector<std::optional<std::size_t>> late_depths(tree.nodes().size());
   for (const auto id : tree.stageIds()) {
     const auto& stage = tree.nodes()[id];
@@ -498,12 +516,20 @@ auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double ar
     bool limiting = false;
     for (const auto child : stage.driverData().children) {
       const auto& branch = tree.nodes()[child];
-      if (branch.generated && branch.reconnect && (!late_leg_depth || tree.canPadToDepth(child, *late_leg_depth))) {
-        const auto window = tree.window(child);
-        limiting |= limitingDeficit(clock, window, tree.environment().target_ns) > 0.0;
-        children.push_back(child);
-        nominal.push_back(window);
+      if (!branch.generated || !branch.reconnect) {
+        continue;
       }
+      const auto window = tree.window(child);
+      const bool child_limiting = limitingDeficit(clock, window, padding_bound) > 0.0;
+      if (late_leg_depth && !tree.canPadToDepth(child, *late_leg_depth)) {
+        if (diagnostics != nullptr && child_limiting) {
+          ++diagnostics->depth_blocked;
+        }
+        continue;
+      }
+      limiting |= child_limiting;
+      children.push_back(child);
+      nominal.push_back(window);
     }
     // The queue discards groups that reach no limiting endpoint. Retain
     // their canonical positions only for the groups that can enter a trial.
@@ -521,11 +547,14 @@ auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double ar
     for (std::size_t i = begin; i < end; ++i) {
       const auto child = children[i];
       const auto& limit = spatial ? limits[child] : global;
-      if (isEarly(tree, nominal[i], clock, exposed[i], limit, required_slack)) {
+      if (isEarly(nominal[i], clock, exposed[i], limit, required_slack, padding_bound)) {
         group.push_back(child);
       }
     }
     if (!group.empty()) {
+      if (diagnostics != nullptr) {
+        ++diagnostics->queued_sites;
+      }
       queue_site({parent, std::move(group)});
     }
   }
@@ -539,14 +568,23 @@ auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double ar
     std::pop_heap(pending.begin(), pending.end(), later);
     auto site = std::move(pending.back().site);
     pending.pop_back();
+    if (diagnostics != nullptr) {
+      ++diagnostics->attempted_sites;
+    }
     std::vector<NodeId> late_overflow;
     if (insertAtBestAnchor(tree, clock, site, limits, area_ceiling, late_overflow)) {
       return true;
     }
     if (!late_overflow.empty()) {
+      if (diagnostics != nullptr) {
+        ++diagnostics->overflow_prunes;
+      }
       std::erase_if(site.group, [&](NodeId child) -> bool { return std::ranges::find(late_overflow, child) != late_overflow.end(); });
       queue_site(std::move(site));
     } else if (site.group.size() > 1U) {
+      if (diagnostics != nullptr) {
+        ++diagnostics->splits;
+      }
       std::vector<PaddingSite> split;
       splitPaddingSite(tree, std::move(site), split);
       for (auto& next : split) {
@@ -557,7 +595,7 @@ auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double ar
   return false;
 }
 
-auto balanceDomainFrontier(ClockTreeModel& tree, std::string_view clock_name) -> void
+auto balanceDomainFrontier(ClockTreeModel& tree, std::string_view clock_name, bool accelerate_late_only = false) -> void
 {
   const auto& env = tree.environment();
   const auto initial = tree.window();
@@ -565,7 +603,7 @@ auto balanceDomainFrontier(ClockTreeModel& tree, std::string_view clock_name) ->
   auto stages = tree.stageIds();
   // An editable ancestor can adjust a complete branch while preserving
   // the sink-to-sink timing below it. Try it before its individual leaves.
-  std::ranges::stable_sort(stages, {}, [&](NodeId id) { return tree.depth(id); });
+  std::ranges::stable_sort(stages, {}, [&](NodeId id) -> std::size_t { return tree.depth(id); });
   std::vector<NodeId> early_legs;
   std::vector<NodeId> late_legs;
   for (const auto id : stages) {
@@ -586,7 +624,7 @@ auto balanceDomainFrontier(ClockTreeModel& tree, std::string_view clock_name) ->
         early |= branch.min[edge] <= clock.min[edge] + kTimingEpsilonNs;
       }
     }
-    if (early == late || (stage.balancing && (late || env.checkpoint != Checkpoint::kSkewBalance))) {
+    if (early == late || (accelerate_late_only && early) || (stage.balancing && (late || env.checkpoint != Checkpoint::kSkewBalance))) {
       continue;
     }
     (early ? early_legs : late_legs).push_back(id);
@@ -613,17 +651,57 @@ auto balanceDomainFrontier(ClockTreeModel& tree, std::string_view clock_name) ->
       }
     }
   }
-  for (const auto late : late_legs) {
-    if (tree.window().skew() <= env.target_ns || !tree.nodes()[late].active) {
-      continue;
+  if (!accelerate_late_only) {
+    for (const auto late : late_legs) {
+      if (tree.window().skew() <= env.target_ns || !tree.nodes()[late].active) {
+        continue;
+      }
+      std::ranges::any_of(early_legs, [&](NodeId early) { return tree.nodes()[early].active && tree.exchangeDriveForSkew(early, late); });
     }
-    std::ranges::any_of(early_legs, [&](NodeId early) { return tree.nodes()[early].active && tree.exchangeDriveForSkew(early, late); });
   }
   CTSLOG.info(Loc::current(), "Clock domain frontier balance: clock=", clock_name, ", edits=", tree.edits() - initial_edits,
               ", skew_before_ps=", initial.skew() * 1000.0, ", skew_after_ps=", tree.window().skew() * 1000.0);
 }
 
-auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_view clock_name) -> void
+auto downsizeLimitingEarlyFrontier(ClockTreeModel& tree, double bound_ns, std::string_view clock_name) -> void
+{
+  const auto& env = tree.environment();
+  const auto initial = tree.window();
+  if (initial.skew() <= bound_ns + kTimingEpsilonNs) {
+    return;
+  }
+  const auto initial_edits = tree.edits();
+  auto stages = tree.stageIds();
+  std::ranges::stable_sort(stages, {}, [&](NodeId id) -> std::size_t { return tree.depth(id); });
+  for (std::size_t sweep = 0U; sweep < initial.generated_depth; ++sweep) {
+    const auto sweep_edits = tree.edits();
+    for (const auto id : stages) {
+      const auto current = tree.window();
+      if (current.skew() <= bound_ns + kTimingEpsilonNs) {
+        break;
+      }
+      const auto& stage = tree.nodes()[id];
+      if (!stage.active || !stage.generated || !stage.resize || stage.driverData().cell == nullptr) {
+        continue;
+      }
+      const auto branch = tree.window(id);
+      if (limitingDeficit(current, branch, bound_ns) <= 0.0 || branch.latest() >= current.latest() - kTimingEpsilonNs) {
+        continue;
+      }
+      const double area = stage.driverData().cell->area_um2;
+      (void) std::ranges::any_of(env.masters | std::views::reverse, [&](const DriverMaster& master) -> bool {
+        return master.liberty.area_um2 < area && tree.resize(id, master, Objective::kBalance);
+      });
+    }
+    if (tree.edits() == sweep_edits || tree.window().skew() <= bound_ns + kTimingEpsilonNs) {
+      break;
+    }
+  }
+  CTSLOG.info(Loc::current(), "Clock early frontier downsize: clock=", clock_name, ", edits=", tree.edits() - initial_edits,
+              ", skew_before_ps=", initial.skew() * 1000.0, ", skew_after_ps=", tree.window().skew() * 1000.0);
+}
+
+auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_view clock_name, bool allow_leaf_padding = true) -> void
 {
   const auto stages = tree.stageIds().size();
   const auto budget = static_cast<std::size_t>(std::ceil(std::sqrt(stages)));
@@ -701,8 +779,9 @@ auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_vi
     const auto [late_fork, early_fork] = ClockForkLegs(path, tree.nodes(), [&](NodeId id) { return tree.depth(id) + 1U; });
     const auto early_parent = tree.nodes()[path.early].parent;
     const auto late_depth = tree.generatedDepth(path.late);
-    const bool shallow_early = tree.generatedDepth(path.early) < late_depth && path.timing.skew_ns > tree.environment().min_stage_delay_ns;
-    shallow_pairs += shallow_early;
+    const double pad_floor = std::max(tree.environment().min_stage_delay_ns, paddingTargetNs(tree));
+    const bool shallow_early = tree.generatedDepth(path.early) < late_depth && path.timing.skew_ns > pad_floor;
+    shallow_pairs += shallow_early ? 1U : 0U;
     const bool prefer_latency = tree.environment().independent_routes;
     if (!prefer_latency && shallow_early && ((early_fork != kNoNode && try_pad(early_fork, late_depth)) || pad_leg(early_parent, early_fork, late_depth))) {
       refresh();
@@ -750,7 +829,7 @@ auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_vi
       refresh();
       continue;
     }
-    if (prefer_latency && shallow_early && pad_leg(early_parent, early_fork, late_depth)) {
+    if (prefer_latency && allow_leaf_padding && shallow_early && pad_leg(early_parent, early_fork, late_depth)) {
       refresh();
       continue;
     }
@@ -827,7 +906,7 @@ auto AccelerateLateSubtrees(ClockTreeModel& tree, std::string_view clock_name, L
     return;
   }
   auto stages = tree.stageIds();
-  std::ranges::stable_sort(stages, {}, [&](NodeId id) { return tree.depth(id); });
+  std::ranges::stable_sort(stages, {}, [&](NodeId id) -> std::size_t { return tree.depth(id); });
   std::size_t examined = 0U;
   std::size_t collapsed = 0U;
   std::size_t resized = 0U;
@@ -893,14 +972,28 @@ auto AccelerateLateSubtrees(ClockTreeModel& tree, std::string_view clock_name, L
 auto BalanceClockSkew(ClockTreeModel& tree, double area_ceiling, std::string_view clock_name, unsigned checkpoint, bool hidden_minimum) -> void
 {
   const bool connected = tree.hasConnectedClockPaths();
+  const double padding_bound = paddingTargetNs(tree);
+  const double independent_pad_trigger = padding_bound + tree.environment().min_stage_delay_ns;
+  const bool independent_connected = connected && !hasFixedSubtreeBoundary(tree) && tree.environment().independent_routes;
   if (connected) {
     BalanceUnpaddedClockFrontier(tree, clock_name, nullptr, hidden_minimum);
     // Connected endpoints can share an early frontier across several timed
     // pairs. Price the limiting frontier before spending area on individual
     // paths. The generated depth of the whole clock bounds these group edits.
     if (!hasFixedSubtreeBoundary(tree)) {
-      balanceTimedPaths(tree, area_ceiling, clock_name);
-      return;
+      // On independent routes, accelerate timing-connected late legs first so
+      // small skew deficits are resolved by lowering max latency rather than
+      // weakening early trunks or inserting unnecessary balancing tiers. When
+      // residual skew warrants shared upper-trunk padding, defer single-pair
+      // leaf padding until after the global early-frontier pass.
+      const bool defer_leaf_padding = independent_connected && tree.window().skew() > independent_pad_trigger + kTimingEpsilonNs && tree.area() < area_ceiling;
+      balanceTimedPaths(tree, area_ceiling, clock_name, !defer_leaf_padding);
+      if (!independent_connected) {
+        return;
+      }
+      if (tree.window().skew() <= independent_pad_trigger + kTimingEpsilonNs || tree.area() >= area_ceiling) {
+        return;
+      }
     }
   } else {
     if (tree.window().skew() <= tree.environment().target_ns
@@ -914,24 +1007,30 @@ auto BalanceClockSkew(ClockTreeModel& tree, double area_ceiling, std::string_vie
       downsizeEarlyFrontier(tree);
     }
   }
-  const double padding_bound = tree.environment().padding_skew_bound_ns.value_or(tree.environment().target_ns);
   if (tree.window().skew() <= padding_bound || tree.area() >= area_ceiling) {
-    if (connected) {
+    if (connected && !independent_connected) {
       balanceTimedPaths(tree, area_ceiling, clock_name);
     }
     return;
   }
   tree.beginPaddingJournal();
-  auto best_stage_count = tree.nodes().size();
-  auto best_area = tree.area();
-  auto best_skew = tree.window().skew();
+  const auto initial_stage_count = tree.nodes().size();
+  const auto initial_area = tree.area();
+  const auto initial_skew = tree.window().skew();
+  auto best_stage_count = initial_stage_count;
+  auto best_area = initial_area;
+  auto best_skew = initial_skew;
   std::vector<TimingWindow> limits;
   // Every successful pad consumes a site on the existing tree. The
   // prefix is retained once its limiting skew and directed paths improve.
   const auto site_budget = tree.stageIds().size();
   auto clock = tree.window();
+  PaddingDiagnostics last_diag{};
+  bool stopped_by_no_pad = false;
   for (std::size_t pad = 0; pad < site_budget && clock.skew() > padding_bound && tree.area() < area_ceiling; ++pad) {
-    if (!padEarlyFrontier(tree, clock, area_ceiling, limits)) {
+    last_diag = {};
+    if (!padEarlyFrontier(tree, clock, area_ceiling, limits, &last_diag)) {
+      stopped_by_no_pad = true;
       break;
     }
     clock = tree.window();
@@ -949,8 +1048,30 @@ auto BalanceClockSkew(ClockTreeModel& tree, double area_ceiling, std::string_vie
                 ", skew_retained_ps=", best_skew * 1000.0);
   }
   tree.finishPaddingJournal(!rollback);
+  const char* stop_reason = "site_budget";
+  if (clock.skew() <= padding_bound) {
+    stop_reason = "target_met";
+  } else if (tree.area() >= area_ceiling) {
+    stop_reason = "area_ceiling";
+  } else if (stopped_by_no_pad) {
+    stop_reason = "no_legal_site";
+  }
+  CTSLOG.info(Loc::current(), "Clock early frontier padding: clock=", clock_name, ", pads=", best_stage_count - initial_stage_count,
+              ", area_added_um2=", best_area - initial_area, ", skew_before_ps=", initial_skew * 1000.0, ", skew_after_ps=", best_skew * 1000.0,
+              ", stop=", stop_reason, ", last_depth_blocked=", last_diag.depth_blocked, ", last_queued=", last_diag.queued_sites,
+              ", last_attempted=", last_diag.attempted_sites, ", last_overflow_prunes=", last_diag.overflow_prunes, ", last_splits=", last_diag.splits);
   if (connected) {
-    balanceTimedPaths(tree, area_ceiling, clock_name);
+    if (independent_connected && best_stage_count > initial_stage_count && tree.window().skew() > padding_bound + kTimingEpsilonNs) {
+      // After shared early-frontier padding commits, accelerate the global
+      // late frontier (strictly global-skew-reducing edits only) and resize
+      // limiting early stages (including depth-capped balancing stages)
+      // without wire-stretching moves.
+      balanceDomainFrontier(tree, clock_name, true);
+      downsizeLimitingEarlyFrontier(tree, padding_bound, clock_name);
+    }
+    if (!independent_connected || best_stage_count > initial_stage_count) {
+      balanceTimedPaths(tree, area_ceiling, clock_name, true);
+    }
     if (!tree.environment().independent_routes && tree.environment().routing->hasPinAccessObstructions()) {
       BalanceUnpaddedClockFrontier(tree, clock_name, nullptr, hidden_minimum);
       weakenLimitingTrunks(tree, clock_name);

@@ -241,5 +241,179 @@ END DESIGN
   EXPECT_EQ(graph.arcs.size(), 1U);
 }
 
+TEST(WrapperTimingGraphTest, SignalTaggedSupplyNetWithPgPadPinsIsSkipped)
+{
+  const ScopedTempDir sandbox("icts_wrapper_timing_graph_pg_supply");
+  const auto tech_lef = sandbox.dir / "tech.lef";
+  const auto cell_lef = sandbox.dir / "cells.lef";
+  const auto lib_path = sandbox.dir / "cells.lib";
+  const auto def_path = sandbox.dir / "design.def";
+
+  ASSERT_TRUE(writeText(tech_lef, R"lef(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.1 ;
+  WIDTH 0.05 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.001 ;
+  EDGECAPACITANCE 0.0001 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.1 ;
+  WIDTH 0.05 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.001 ;
+  EDGECAPACITANCE 0.0001 ;
+END M2
+SITE CORE_SITE
+  CLASS CORE ;
+  SIZE 0.1 BY 1 ;
+  SYMMETRY X Y ;
+END CORE_SITE
+END LIBRARY
+)lef"));
+
+  ASSERT_TRUE(writeText(cell_lef, R"lef(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO BUFx1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE CORE_SITE ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.8 0.1 0.9 0.2 ; END
+  END Y
+END BUFx1
+MACRO PWR_PAD
+  CLASS PAD ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  PIN AVDDI
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT LAYER M2 ; RECT 0.2 0.2 0.8 0.8 ; END
+  END AVDDI
+  PIN AVSSI
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT LAYER M2 ; RECT 0.2 0.2 0.8 0.8 ; END
+  END AVSSI
+END PWR_PAD
+MACRO ANA_BLK
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 2 ;
+  PIN AVDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT LAYER M2 ; RECT 0.2 0.2 0.8 0.8 ; END
+  END AVDD
+  PIN AVSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT LAYER M2 ; RECT 1.2 0.2 1.8 0.8 ; END
+  END AVSS
+END ANA_BLK
+END LIBRARY
+)lef"));
+
+  ASSERT_TRUE(writeText(lib_path, R"lib(library (pg_supply_test) {
+  time_unit : "1ns";
+  capacitive_load_unit (1, pf);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  leakage_power_unit : "1nW";
+  nom_voltage : 1.0;
+  lu_table_template (delay_template) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 1.0");
+    index_2 ("0.01, 1.0");
+  }
+  cell (BUFx1) {
+    area : 1.0;
+    pin (A) { direction : input; capacitance : 0.01; }
+    pin (Y) {
+      direction : output;
+      function : "A";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise (delay_template) { index_1 ("0.01, 1.0"); index_2 ("0.01, 1.0"); values ("0.01, 0.02", "0.02, 0.03"); }
+        cell_fall (delay_template) { index_1 ("0.01, 1.0"); index_2 ("0.01, 1.0"); values ("0.01, 0.02", "0.02, 0.03"); }
+        rise_transition (delay_template) { index_1 ("0.01, 1.0"); index_2 ("0.01, 1.0"); values ("0.02, 0.03", "0.03, 0.04"); }
+        fall_transition (delay_template) { index_1 ("0.01, 1.0"); index_2 ("0.01, 1.0"); values ("0.02, 0.03", "0.03, 0.04"); }
+      }
+    }
+  }
+  cell (PWR_PAD) {
+    area : 1.0;
+    pad_cell : true;
+    pg_pin (AVDDI) { pg_type : primary_power; voltage_name : "AVDD"; }
+    pg_pin (AVSSI) { pg_type : primary_ground; voltage_name : "AVSS"; }
+  }
+  cell (ANA_BLK) {
+    area : 4.0;
+    pin (AVDD) { direction : inout; capacitance : 0.02; }
+    pin (AVSS) { direction : inout; capacitance : 0.02; }
+  }
+}
+)lib"));
+
+  ASSERT_TRUE(writeText(def_path, R"def(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN pg_supply_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 6000 6000 ) ;
+ROW r0 CORE_SITE 0 0 N DO 60 BY 1 STEP 100 0 ;
+COMPONENTS 3 ;
+- u_buf BUFx1 + PLACED ( 1000 0 ) N ;
+- u_pad PWR_PAD + FIXED ( 0 2000 ) N ;
+- u_blk ANA_BLK + FIXED ( 2000 2000 ) N ;
+END COMPONENTS
+PINS 3 ;
+- in_p + NET in_net + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 10 10 ) + PLACED ( 0 0 ) N ;
+- out_p + NET out_net + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 10 10 ) + PLACED ( 5000 0 ) N ;
+- ana_vdd + NET ana_vdd + DIRECTION INOUT + USE SIGNAL + LAYER M2 ( 0 0 ) ( 10 10 ) + PLACED ( 0 3000 ) N ;
+END PINS
+NETS 4 ;
+- in_net ( PIN in_p ) ( u_buf A ) + USE SIGNAL ;
+- out_net ( u_buf Y ) ( PIN out_p ) + USE SIGNAL ;
+- ana_vdd ( PIN ana_vdd ) ( u_blk AVDD ) ( u_pad AVDDI ) + USE SIGNAL ;
+- ana_vss_int ( u_blk AVSS ) ( u_pad AVSSI ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)def"));
+
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.load({tech_lef, cell_lef}, def_path));
+  ASSERT_TRUE(db.loadLiberty({lib_path.string()}));
+  icts::Wrapper wrapper;
+  wrapper.init(db.source({}, "M1"));
+  const auto graph = wrapper.collectTimingGraph();
+  EXPECT_TRUE(graph.complete()) << graph.diagnostic;
+  EXPECT_EQ(graph.nets.size(), 2U);
+  EXPECT_EQ(graph.arcs.size(), 1U);
+}
+
 }  // namespace
 }  // namespace icts_test

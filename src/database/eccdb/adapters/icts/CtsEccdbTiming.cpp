@@ -221,10 +221,37 @@ auto CtsEccdbAdapter::timingSnapshot(std::string& diagnostic) const -> std::shar
     if (net.use != DesignSignalUse::kSignal && net.use != DesignSignalUse::kClock && net.use != DesignSignalUse::kNone) {
       continue;
     }
-    auto& target = input->nets.emplace_back();
-    target.name = net.name;
     const auto ports = store.blockTerms(id);
     const auto terms = store.instanceTerms(id);
+    const auto is_supply = [](const LibraryMasterTerm& port) {
+      return port.use == LibraryMasterTermUse::kPower || port.use == LibraryMasterTermUse::kGround;
+    };
+    // A SIGNAL net may connect only supply terminals, even with a pad.
+    // On mixed nets, require a real driver after excluding the PG pins.
+    bool has_supply = false;
+    bool has_signal = false;
+    bool has_driver = false;
+    for (const auto term_id : terms) {
+      const auto& port = physical.masterTerm(store.instanceTerm(term_id).master_term);
+      if (is_supply(port)) {
+        has_supply = true;
+      } else {
+        has_signal = true;
+        has_driver |= port.direction == LibraryMasterTermDirection::kOutput || port.direction == LibraryMasterTermDirection::kOutputTriState
+                      || port.direction == LibraryMasterTermDirection::kInOut;
+      }
+    }
+    if (has_supply) {
+      const auto drives_net = [&](DesignBlockTermId id) {
+        const auto direction = store.blockTerm(id).direction;
+        return direction == DesignBlockTermDirection::kInput || direction == DesignBlockTermDirection::kInOut;
+      };
+      if (!has_signal || (!has_driver && std::ranges::none_of(ports, drives_net))) {
+        continue;
+      }
+    }
+    auto& target = input->nets.emplace_back();
+    target.name = net.name;
     target.pins.reserve(ports.size() + terms.size());
     // Match the physical driver precedence, preserving the first terminal
     // within each class. Singleton pins still participate in timing nodes.
@@ -245,9 +272,14 @@ auto CtsEccdbAdapter::timingSnapshot(std::string& diagnostic) const -> std::shar
     }
     for (const auto term_id : terms) {
       const auto& term = store.instanceTerm(term_id);
+      const auto& port = physical.masterTerm(term.master_term);
+      if (is_supply(port)) {
+        continue;
+      }
       const auto& instance = store.instance(term.instance);
-      auto& pin = input->pins.at(instance.name + "/" + physical.masterTerm(term.master_term).name);
-      append(pin, averageInstancePinLocationLikeIdb(physical, term_id, instance.origin), pin.output ? 0U : 4U);
+      auto& pin = input->pins.at(instance.name + "/" + port.name);
+      const bool drives = pin.output || (has_supply && port.direction == LibraryMasterTermDirection::kInOut);
+      append(pin, averageInstancePinLocationLikeIdb(physical, term_id, instance.origin), drives ? 0U : 4U);
     }
   }
   input->net_index.reserve(input->nets.size());

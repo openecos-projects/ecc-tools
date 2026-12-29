@@ -57,6 +57,7 @@ struct LibraryStageTiming
   double median_delay_ns;
   double fastest_delay_ns;
   double robust_slew_limit_ns;
+  double unit_buffer_delay_ns = 0.0;
 };
 
 auto MeasureLibraryStageTiming(std::span<const DriverMaster> masters, double cap_limit_pf, double slew_limit_ns, const ClockRouteSegmentRc* rc = nullptr)
