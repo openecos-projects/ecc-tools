@@ -49,3 +49,8 @@ gtest_discover_tests(idrc_adapter_differential_test
   PROPERTIES
     RUN_SERIAL TRUE
 )
+
+add_executable(idrc_except_pgnet_test drc_except_pgnet_test.cpp)
+target_link_libraries(idrc_except_pgnet_test PRIVATE
+  idrc_interface eccdb_idrc_adapter eccdb_design eccdb_tech_database eccdb_library eccdb_lef_import eccdb_def_import)
+add_test(NAME idrc_except_pgnet_test COMMAND idrc_except_pgnet_test)

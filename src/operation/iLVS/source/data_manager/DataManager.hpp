@@ -65,7 +65,6 @@ class DataManager
   void buildPhysicalGraph();
   void buildPhysicalGraphNode(PhysicalGraphBuildData& physical_graph_build_data, int32_t net_id, const NetRoutingGraph& routing_graph);
   void buildPhysicalGraphComponent(PhysicalGraphBuildData& physical_graph_build_data);
-  BGRectInt convertToBGRectInt(const Shape& shape);
   void printConfig();
   void printDatabase();
 #endif

@@ -1,26 +1,265 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <cfenv>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "DataManager.hpp"
 #include "GzipStream.h"
 #include "LayerTable.hpp"
 #include "LayoutData.hpp"
+#include "Logger.hpp"
 #include "SPEFSanitizer.hpp"
+#include "SPEFWriter.hpp"
 #include "SpefParser.hh"
 #include "TopoPool.hpp"
+#include "Utility.hpp"
 #include "builder/PlotSpefModelBuilder.hh"
 #include "config/PlotSpefConfig.hh"
+#include "json.hpp"
 #include "model/PlotSpefModel.hh"
 #include "reader/SpefReader.hh"
 #include "select/PlotSpefSelect.hh"
 #include "support/TestSupport.hpp"
 #include "topology/SpefTopologyBuilder.hh"
+
+namespace ircx::test {
+namespace {
+
+// Parse decimal digits, not doubles: this oracle must not repeat the writer's rounding or accumulate floating-point error.
+std::uint64_t parseMicro(std::string value)
+{
+  const auto dot = value.find('.');
+  require(dot != std::string::npos && dot > 0 && value.size() - dot == 7, "not a fixed-six SPEF value: " + value);
+  value.erase(dot, 1);
+  require(value.find_first_not_of("0123456789") == std::string::npos, "invalid SPEF digits: " + value);
+  return std::stoull(value);
+}
+
+std::string checkCornerSummary(const std::filesystem::path& path, const nlohmann::json& entry)
+{
+  ecc::BufferedGzipInput input(path);
+  require(input.is_open(), "cannot open " + path.string());
+  std::uint64_t nets = 0, grounds = 0, couplings = 0, resistors = 0;
+  __uint128_t ground = 0, coupling = 0, resistance = 0;
+  std::string section;
+  std::string records;
+  bool ok = true;
+  for (std::string line; input.getline(line, ok);) {
+    if (line.starts_with("*D_NET ")) {
+      ++nets;
+    }
+    if (nets != 0) {
+      records += line + '\n';
+    }
+    if (line.starts_with('*')) {
+      section = line;
+    } else if (!line.empty() && (section == "*CAP" || section == "*RES")) {
+      std::istringstream row(line.substr(0, line.find("//")));
+      std::string index, node, third, fourth;
+      require(bool(row >> index >> node >> third), "incomplete SPEF record: " + line);
+      if (section == "*RES") {
+        require(bool(row >> fourth), "missing SPEF resistance");
+        ++resistors;
+        resistance += parseMicro(fourth);
+      } else if (row >> fourth) {
+        ++couplings;
+        coupling += parseMicro(fourth);
+      } else {
+        ++grounds;
+        ground += parseMicro(third);
+      }
+    }
+  }
+  require(ok && input.finish(), "incomplete SPEF: " + path.string());
+  const nlohmann::json expected = {{"net_count", nets},
+                                   {"ground_capacitance_count", grounds},
+                                   {"ground_capacitance_ff", ground / 1e6},
+                                   {"coupling_capacitance_count", couplings},
+                                   {"coupling_capacitance_ff", coupling / 1e6},
+                                   {"total_capacitance_ff", (ground + coupling) / 1e6},
+                                   {"resistance_count", resistors},
+                                   {"total_resistance_ohm", resistance / 1e6}};
+  for (const auto& [key, value] : expected.items()) {
+    require(entry.at(key) == value && (!value.is_number_integer() || entry.at(key).is_number_unsigned()),
+            path.string() + ": wrong " + key + ", expected " + value.dump() + ", got " + entry.at(key).dump());
+  }
+  return records;
+}
+
+std::vector<std::string> checkSummary(const std::filesystem::path& directory, bool compressed, const std::vector<std::string>& corners = {"TYPICAL_25C"})
+{
+  std::ifstream stream(directory / "rcx_summary.json", std::ios::binary);
+  const std::string bytes{std::istreambuf_iterator<char>(stream), {}};
+  const auto summary = nlohmann::json::parse(bytes);
+  require(summary.size() == 3 && bytes == summary.dump() + "\n", "unexpected v1 summary encoding");
+  require(summary.at("schema_version").is_number_integer() && summary.at("schema_version") == 1 && summary.at("design") == "interface_test",
+          "wrong RCX summary header");
+  const auto& entries = summary.at("corners");
+  require(entries.is_array() && entries.size() == corners.size(), "wrong number of RCX summary corners");
+  std::vector<std::string> records;
+  for (std::size_t i = 0; i < corners.size(); ++i) {
+    const auto& entry = entries.at(i);
+    const auto stem = "interface_test_" + corners[i];
+    const auto file = stem + (compressed ? ".spef.gz" : ".spef");
+    const auto path = directory / file;
+    const auto size = std::filesystem::file_size(path);
+    require(entry.size() == 13 && entry.at("corner") == corners[i] && entry.at("stem") == stem && entry.at("file") == file
+                && entry.at("compressed") == compressed && entry.at("size_bytes").is_number_unsigned() && size > 0 && entry.at("size_bytes") == size,
+            "wrong SPEF metadata for " + file);
+    records.push_back(checkCornerSummary(path, entry));
+  }
+  return records;
+}
+
+void checkWriterSummary()
+{
+  // Fill a whole wave (64 x 512), then a partial chunk and a nodeless net that must not emit *D_NET.
+  constexpr int32_t kNets = 32770;
+  Logger::initInst();
+  Utility::initInst();
+  DataManager::initInst();
+  auto& database = RCXDM.getDatabase();
+  database.set_design_name("interface_test");
+  database.get_layout_data().set_dbu_per_micron(1000);
+  auto& config = RCXDM.getConfig();
+  auto& nets = database.get_layout_data().get_net_list();
+  auto& topo = database.get_topo_pool();
+  auto& rc = database.get_rc_data();
+  auto& corners = database.get_corner_data_list();
+  unsetenv("ECC_REPLAY_CAPTURE_DIR");  // Display recording would force serial output.
+  config.report_geometry = false;
+  SPEFWriter::initInst();
+
+  // Rewriting a single corner with no edges must also replace the previous totals.
+  corners.resize(1);
+  corners[0].set_corner_name("TYPICAL_25C");
+  nets.resize(1);
+  nets[0].set_net_idx(0);
+  nets[0].set_net_name("n0");
+  config.thread_number = 1;
+  config.compress_spef = false;
+  {
+    TemporaryDirectory output("ircx-single-corner");
+    config.sw_temp_directory_path = output.path().string();
+    TopoEdge edge(0);
+    edge.set_start_node_idx(0);
+    edge.set_end_node_idx(1);
+    topo.add_net({TopoNode(0), TopoNode(0)}, {edge});
+    rc.init(1, 1, topo);
+    rc.get_corner_net_ground_capacitance_list(CornerNetIdx(0, 0))[0] = 2.0;
+    rc.get_corner_net_resistance_list(CornerNetIdx(0, 0))[0] = 1.23456789;
+    SPEFWriter::getInst().write();
+    const auto records = checkSummary(output.path(), false).front();
+    require(records.find("\n*CAP\n") != std::string::npos && records.find("\n*RES\n") != std::string::npos, "missing CAP or RES section");
+
+    topo = TopoPool{};
+    topo.add_net({TopoNode(0)}, {});
+    rc.init(1, 1, topo);
+    SPEFWriter::getInst().write();
+    const auto isolated = checkSummary(output.path(), false).front();
+    require(isolated.starts_with("*D_NET ") && isolated.find("\n*CAP\n") == std::string::npos && isolated.find("\n*RES\n") == std::string::npos,
+            "unexpected sections on a net without edges");
+  }
+
+  corners.resize(2);
+  corners[1].set_corner_name("FAST_0C");
+  nets.resize(kNets + 1);
+  topo = TopoPool{};
+  topo.reserve(kNets + 1, 2 * kNets, kNets);
+  for (int32_t i = 0; i <= kNets; ++i) {
+    nets[i].set_net_idx(i);
+    nets[i].set_net_name("n" + std::to_string(i));
+    if (i == kNets) {
+      topo.add_net({}, {});
+      continue;
+    }
+    TopoEdge edge(i);
+    edge.set_start_node_idx(2 * i);
+    edge.set_end_node_idx(2 * i + 1);
+    topo.add_net({TopoNode(i), TopoNode(i)}, {edge});
+  }
+  rc.init(2, kNets + 1, topo);
+  for (int32_t i = 0; i < kNets; ++i) {
+    rc.get_corner_net_ground_capacitance_list(CornerNetIdx(0, i))[0] = 0.24691356;
+    rc.get_corner_net_resistance_list(CornerNetIdx(0, i))[0] = 1.23456789;
+    // Exact binary ties round in opposite directions. Three maximum resistances overflow a 64-bit micro-ohm sum.
+    rc.get_corner_net_ground_capacitance_list(CornerNetIdx(1, i))[0] = 0.015625;
+    rc.get_corner_net_resistance_list(CornerNetIdx(1, i))[0] = i < 3 ? 9e12 : 0.00000049;
+    if (i % 2 == 0) {
+      rc.get_merged_coupling_capacitance_map()[CouplingKey(i, i + 1)] = {0.04567891, 0.0234375};
+    }
+  }
+
+  std::vector<std::string> serial;
+  for (bool compressed : {false, true}) {
+    config.compress_spef = compressed;
+    for (int threads : {1, 4}) {
+      TemporaryDirectory output("ircx-summary");
+      config.sw_temp_directory_path = output.path().string();
+      config.thread_number = threads;
+      const int previous = std::fegetround();
+      require(std::fesetround(FE_UPWARD) == 0, "cannot change rounding mode");
+      SPEFWriter::getInst().write();
+      require(std::fegetround() == FE_UPWARD, "writer did not restore rounding mode");
+      std::fesetround(previous);
+      const auto records = checkSummary(output.path(), compressed, {"TYPICAL_25C", "FAST_0C"});
+      if (serial.empty()) {
+        serial = records;
+        const auto entries = nlohmann::json::parse(std::ifstream(output.path() / "rcx_summary.json")).at("corners");
+        for (const auto& entry : entries) {
+          require(entry.at("net_count") == kNets && entry.at("ground_capacitance_count") == 2 * kNets && entry.at("coupling_capacitance_count") == kNets
+                      && entry.at("resistance_count") == kNets,
+                  "missing or extra SPEF records");
+        }
+        require(entries[0].at("total_capacitance_ff") == kNets * (2 * 123457LL + 45679) / 1e6
+                    && entries[0].at("total_resistance_ohm") == kNets * 1234568LL / 1e6 && entries[1].at("ground_capacitance_ff") == kNets * 2 * 7812 / 1e6
+                    && entries[1].at("coupling_capacitance_ff") == kNets * 23438 / 1e6 && entries[1].at("total_resistance_ohm") == 27e12,
+                "incorrect per-record fixed-six rounding");
+      } else {
+        require(records == serial, "serial, parallel, plain and gzip SPEF records differ");
+      }
+    }
+
+    // Fail in the second corner, after the first has been published. No partial summary or temporary files may survive.
+    TemporaryDirectory failed("ircx-summary-failure");
+    config.sw_temp_directory_path = failed.path().string();
+    config.thread_number = 4;
+    // Exercise failure both among concurrent chunks and after a complete wave has reached the temporary stream.
+    const CornerNetIdx bad_net(1, compressed ? kNets - 1 : 1025);
+    auto& invalid = compressed ? rc.get_corner_net_ground_capacitance_list(bad_net)[0] : rc.get_corner_net_resistance_list(bad_net)[0];
+    const auto saved = invalid;
+    invalid = compressed ? std::numeric_limits<double>::quiet_NaN() : -1.0;
+    bool caught = false;
+    try {
+      SPEFWriter::getInst().write();
+    } catch (const std::runtime_error& error) {
+      caught = std::string(error.what()).find(compressed ? "capacitance" : "resistance") != std::string::npos;
+    }
+    invalid = saved;
+    require(caught, "parallel SPEF writer did not propagate the invalid RC value");
+    const auto first = failed.path() / (compressed ? "interface_test_TYPICAL_25C.spef.gz" : "interface_test_TYPICAL_25C.spef");
+    require(std::filesystem::exists(first), "first SPEF was not published");
+    for (const auto& file : std::filesystem::directory_iterator(failed.path())) {
+      require(file.path() == first, "unexpected artifact after SPEF failure: " + file.path().string());
+    }
+  }
+  SPEFWriter::destroyInst();
+  DataManager::destroyInst();
+  Utility::destroyInst();
+  Logger::destroyInst();
+}
+
+}  // namespace
+}  // namespace ircx::test
 
 namespace {
 
@@ -648,7 +887,9 @@ int main(int argc, char** argv)
 {
   try {
     const std::string scenario = argc > 1 ? argv[1] : "decode";
-    if (scenario == "decode") {
+    if (scenario == "summary") {
+      ircx::test::checkWriterSummary();
+    } else if (scenario == "decode") {
       checkDecode();
     } else if (scenario == "names") {
       checkNames();

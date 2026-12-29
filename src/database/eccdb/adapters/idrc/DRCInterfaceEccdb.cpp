@@ -428,7 +428,12 @@ class EccdbDrcSource final : public DRCDesignSource
   void wrapDatabase() override;
   int32_t regularNetCount() const override { return _regular_net_count; }
   std::string netName(int32_t net_idx, bool initialized) const override;
-  std::vector<ids::Shape> environmentShapes(std::set<size_t>* obs_shape_idx_set) const override;
+  bool isPgNet(int32_t net_idx) const override
+  {
+    return net_idx >= 0 && static_cast<size_t>(net_idx) < _pg_nets.size() && _pg_nets[net_idx];
+  }
+  std::vector<ids::Shape> environmentShapes(std::set<size_t>* obs_shape_idx_set,
+                                            std::vector<ExceptPgNetBlockage>* except_pgnet) const override;
   std::vector<ids::Shape> resultShapes() const override;
 
  private:
@@ -437,6 +442,7 @@ class EccdbDrcSource final : public DRCDesignSource
   eccdb::LibraryStore* _library;
   int32_t _regular_net_count = 0;
   std::vector<std::string> _net_names;
+  std::vector<bool> _pg_nets;
 };
 
 void EccdbDrcSource::beginRun()
@@ -447,11 +453,17 @@ void EccdbDrcSource::beginRun()
   const auto special = netlist.specialNets();
   _regular_net_count = static_cast<int32_t>(regular.size());
   _net_names.reserve(regular.size() + special.size());
+  _pg_nets.reserve(regular.size() + special.size());
+  const auto append_net = [&](const eccdb::DesignNet& net, bool is_special) {
+    using Use = eccdb::DesignSignalUse;
+    _net_names.push_back(net.name);
+    _pg_nets.push_back(net.use == Use::kPower || net.use == Use::kGround || (is_special && net.use == Use::kNone));
+  };
   for (const auto net : regular) {
-    _net_names.push_back(netlist.net(net).name);
+    append_net(netlist.net(net), false);
   }
   for (const auto net : special) {
-    _net_names.push_back(netlist.net(net).name);
+    append_net(netlist.net(net), true);
   }
 }
 
@@ -459,6 +471,7 @@ void EccdbDrcSource::endRun() noexcept
 {
   _regular_net_count = 0;
   _net_names.clear();
+  _pg_nets.clear();
 }
 
 std::string EccdbDrcSource::netName(int32_t net_idx, bool initialized) const
@@ -504,7 +517,8 @@ void EccdbDrcSource::wrapDatabase()
   appendMacroObs(DRCDM.getDatabase().get_macro_obs_list(), design, tech, *_library, layers);
 }
 
-std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_shape_idx_set) const
+std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_shape_idx_set,
+                                                           std::vector<ExceptPgNetBlockage>* except_pgnet) const
 {
   std::vector<ids::Shape> env_shape_list;
   if (_design == nullptr || _tech == nullptr || _library == nullptr) {
@@ -519,6 +533,22 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
   const eccdb::PhysicalDesignService physical(tech, library, design);
   const NetIndexMap net_index_map = netIndexMap(design);
   NetSkipCache skip_cache;
+
+  // Record ranges in the placed pin projection only for components named by a blockage.
+  // This reuses the transformed port rectangles and via enclosures, including unconnected pins.
+  std::vector<const eccdb::DesignBlockage*> blockages;
+  entt::dense_map<uint64_t, std::pair<size_t, size_t>> component_pins;
+  const auto collect_blockage = [&](auto, const eccdb::DesignBlockage& blockage) {
+    if (blockage.flags & (eccdb::DesignBlockageFlag::kSlots | eccdb::DesignBlockageFlag::kFills)) {
+      return;
+    }
+    blockages.push_back(&blockage);
+    if (blockage.component) {
+      component_pins.try_emplace(blockage.component.packed());
+    }
+  };
+  physical.forEachRoutingBlockage(collect_blockage);
+  physical.forEachCutBlockage(collect_blockage);
 
   for (const auto instance_id : design.netlistStorage().instances()) {
     if (!physical.isPlaced(instance_id)) {
@@ -544,6 +574,7 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
     auto master_obstruction = obstruction;
     master_obstruction.via = [&](const auto& via) { eccdb::visitViaPlacement(physical, via, obstruction); };
     physical.forEachPlacedMasterObstructionGeometry(instance_id, master_obstruction);
+    const auto pin_begin = env_shape_list.size();
 
     for (const auto pin_id : design.netlistStorage().instanceTerms(instance_id)) {
       const auto& pin = design.netlistStorage().instanceTerm(pin_id);
@@ -572,6 +603,9 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
           appendViaRoutingBoundingBoxes(env_shape_list, layers, via, net_idx);
         }
       }
+    }
+    if (auto it = component_pins.find(instance_id.packed()); it != component_pins.end()) {
+      it->second = {pin_begin, env_shape_list.size()};
     }
   }
 
@@ -603,19 +637,43 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
     }
   }
 
-  physical.forEachRoutingBlockage([&](const auto blockage_id, const auto&) {
-    physical.forEachRoutingBlockageGeometry(
-        blockage_id,
-        eccdb::PhysicalGeometryVisitor{
-            .rectangle = [&](const eccdb::PhysicalLayerRect& shape) {
-              appendShape(env_shape_list, layers, shape.layer, shape.rectangle, -1);
-            },
-            .polygon = [&](const eccdb::PhysicalLayerPolygon& shape) {
-              for (const auto& rect : eccdb::decomposePolygonToRectangles(shape.points)) {
-                appendShape(env_shape_list, layers, shape.layer, rect, -1);
-              }
-            }});
-  });
+  for (const auto* blockage : blockages) {
+    const auto* index = layers.find(blockage->layer);
+    if (index == nullptr || index->wrap_idx < 0) {
+      continue;
+    }
+    GTLPolySetInt blocked;
+    for (const auto& rect : eccdb::geometryRects(blockage->geometry)) {
+      blocked += GTLRectInt(rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y);
+    }
+    if (blockage->component) {
+      const auto [begin, end] = component_pins.at(blockage->component.packed());
+      GTLPolySetInt pins;
+      for (size_t i = begin; i < end; ++i) {
+        const auto& pin = env_shape_list[i];
+        if (pin.layer_idx == index->wrap_idx && pin.is_routing == index->routing) {
+          pins += GTLRectInt(pin.ll_x, pin.ll_y, pin.ur_x, pin.ur_y);
+        }
+      }
+      blocked -= pins;
+    }
+    std::vector<GTLRectInt> rectangles;
+    gtl::get_max_rectangles(rectangles, blocked);
+    for (const auto& rect : rectangles) {
+      ids::Shape shape{.ll_x = gtl::xl(rect), .ll_y = gtl::yl(rect), .ur_x = gtl::xh(rect), .ur_y = gtl::yh(rect),
+                       .layer_idx = index->wrap_idx, .is_routing = index->routing};
+      if (blockage->flags & eccdb::DesignBlockageFlag::kExceptPgNet) {
+        if (except_pgnet != nullptr) {
+          except_pgnet->push_back({shape, std::max(0, blockage->spacing)});
+        }
+      } else {
+        if (obs_shape_idx_set != nullptr) {
+          obs_shape_idx_set->insert(env_shape_list.size());
+        }
+        env_shape_list.push_back(shape);
+      }
+    }
+  }
 
   return env_shape_list;
 }

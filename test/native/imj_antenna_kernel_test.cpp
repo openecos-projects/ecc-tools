@@ -84,9 +84,62 @@ bool expectViolation()
   return true;
 }
 
+bool expectRulelessContributions()
+{
+  imj::ACModel model;
+  model.get_micron_dbu() = 1000;
+  imj::ACAntennaRule metal;
+  metal.layer_name = "M2";
+  metal.layer_order = 2;
+  metal.is_routing = true;
+  metal.thickness_um = 0.25;
+  metal.cum_area_ratio = 2.0;
+  metal.cum_side_area_ratio = 2.0;
+  imj::ACAntennaRule cut;
+  cut.layer_name = "V2";
+  cut.layer_order = 3;
+  cut.is_routing = false;
+  cut.cum_area_ratio = 1.5;
+  model.get_rule_list() = {metal, cut};
+  imj::AntennaKernel::initializeRuleIndex(model);
+  model.get_thickness_by_order()[0] = 0.5;
+
+  auto input = makeGraph(2000);
+  input.nodes[1].declared_area = 0.25;
+  for (int time = 1; time <= 3; ++time) {
+    const bool is_cut = time != 2;
+    imj::AntennaGraphNode node;
+    node.id = time + 1;
+    node.time = time;
+    node.is_conductor = true;
+    node.is_routing = !is_cut;
+    node.is_cut = is_cut;
+    node.shapes.push_back({.layer_order = time, .rectangle = {.ll_x = 0, .ll_y = 0, .ur_x = 1000, .ur_y = 1000}});
+    input.edges.push_back({.first = time, .second = node.id, .time = time});
+    input.nodes.push_back(std::move(node));
+  }
+  // An isolated conductor on a ruleless layer should not increment the no-gate count.
+  auto isolated = input.nodes[1];
+  isolated.id = static_cast<int>(input.nodes.size());
+  isolated.shapes.front().rectangle = {.ll_x = 4000, .ll_y = 0, .ur_x = 5000, .ur_y = 1000};
+  input.nodes.push_back(std::move(isolated));
+
+  std::vector<imj::ACViolation> violations;
+  imj::AntennaKernel::checkNet(model, input, violations);
+  using Type = imj::ACViolationType;
+  if (violations.size() != 3 || violations[0].type != Type::kAntennaCar || violations[0].ratio != 3.25
+      || violations[1].type != Type::kAntennaCsr || violations[1].ratio != 4.0
+      || violations[2].type != Type::kAntennaCutCar || violations[2].ratio != 2.0
+      || model.get_comps_without_gate().load() != 0) {
+    std::cerr << "unexpected cumulative metal, sidewall or cut area from ruleless layers\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main()
 {
-  return expectPass() && expectViolation() ? 0 : 1;
+  return expectPass() && expectViolation() && expectRulelessContributions() ? 0 : 1;
 }

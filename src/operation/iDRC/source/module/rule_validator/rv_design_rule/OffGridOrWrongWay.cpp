@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "RuleValidator.hpp"
 
+#include <algorithm>
+
 namespace idrc {
 
 namespace {
@@ -29,6 +31,16 @@ void appendOffGridViolation(RVCluster& rv_cluster, const GTLPointInt& begin_poin
 void RuleValidator::verifyOffGridOrWrongWay(RVCluster& rv_cluster)
 {
   const int32_t manufacture_grid = DRCDM.getDatabase().get_off_grid_or_wrong_way_rule().manufacture_grid;
+
+  // Union vertices only use shape coordinates, so aligned shapes cannot form an off-grid edge.
+  const auto is_aligned = [&](const DRCShape* drc_shape) {
+    const PlanarRect& rect = drc_shape->get_rect();
+    return rect.get_ll_x() % manufacture_grid == 0 && rect.get_ll_y() % manufacture_grid == 0 && rect.get_ur_x() % manufacture_grid == 0
+           && rect.get_ur_y() % manufacture_grid == 0;
+  };
+  if (std::ranges::all_of(rv_cluster.get_drc_result_shape_list(), is_aligned)) {
+    return;
+  }
 
   std::map<int32_t, std::map<int32_t, GTLPolySetInt>> routing_net_gtl_poly_set_map;
   std::map<int32_t, int32_t> cut_routing_layer_map;

@@ -30,7 +30,7 @@ if(BUILD_TESTING)
 
   add_executable(ircx_spef_test RCXSPEFTest.cpp)
   target_link_libraries(ircx_spef_test PRIVATE ircx_spef_writer ircx_aux spef)
-  foreach(scenario decode names comments empty_sections plot_names topology_names)
+  foreach(scenario summary decode names comments empty_sections plot_names topology_names)
     add_test(NAME ircx_spef_${scenario} COMMAND ircx_spef_test ${scenario})
   endforeach()
 endif()

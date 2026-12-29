@@ -35,7 +35,7 @@ void RuleValidator::verifyMinimumWidth(RVCluster& rv_cluster)
       }
       std::vector<GTLRectInt> violation_rect_list;
       for (const PolygonData& polygon_data : rv_layer_data.getPolygons(routing_net)) {
-        if (polygon_data.isEnv) {
+        if (polygon_data.isEnv || (polygon_data.min_span > 0 && polygon_data.min_span >= min_width)) {
           continue;
         }
         GTLPolySetInt polygon_poly_set;
@@ -56,6 +56,9 @@ void RuleValidator::verifyMinimumWidth(RVCluster& rv_cluster)
             violation_rect_list.push_back(gtl_rect);
           }
         }
+      }
+      if (violation_rect_list.empty()) {
+        continue;
       }
       GTLPolySetInt violation_gtl_poly_set;
       violation_gtl_poly_set.insert(violation_rect_list.begin(), violation_rect_list.end());

@@ -104,7 +104,8 @@ void DRCInterface::runDRC()
   std::map<std::string, std::vector<ids::Violation>> type_violation_map;
   ecc::replay::analysisPhase("drc_shapes_started", "run DRC");
   std::set<size_t> obs_shape_idx_set;
-  auto env_shapes = _design_source->environmentShapes(&obs_shape_idx_set);
+  std::vector<ExceptPgNetBlockage> except_pgnet;
+  auto env_shapes = _design_source->environmentShapes(&obs_shape_idx_set, &except_pgnet);
   auto result_shapes = _design_source->resultShapes();
   ecc::replay::analysisPhase("drc_shapes_completed", "run DRC");
   std::vector<DRCShape> drc_env_shapes;
@@ -120,7 +121,11 @@ void DRCInterface::runDRC()
     drc_result_shapes.push_back(convertToDRCShape(shape));
     drc_result_shapes.back().set_is_special_net(shape.net_idx >= regular_net_count);
   }
+  auto blockage_violations = getExceptPgNetBlockageViolationList(except_pgnet, drc_result_shapes, drc_env_shapes);
   for (auto& violation : getViolationList(std::move(drc_env_shapes), std::move(drc_result_shapes), {}, {})) {
+    type_violation_map[violation.violation_type].push_back(std::move(violation));
+  }
+  for (auto& violation : blockage_violations) {
     type_violation_map[violation.violation_type].push_back(std::move(violation));
   }
   ecc::replay::analysisPhase("drc_checks_completed", "run DRC");
@@ -449,6 +454,201 @@ bool DRCInterface::isMacroPinOverlapped(const std::vector<PlanarRect>& pin_rect_
     }
   }
   return false;
+}
+
+std::vector<ids::Violation> DRCInterface::getExceptPgNetBlockageViolationList(const std::vector<ExceptPgNetBlockage>& blockages,
+                                                                              const std::vector<DRCShape>& drc_result_shape_list,
+                                                                              const std::vector<DRCShape>& drc_env_shape_list)
+{
+  struct BlockageRectEntry
+  {
+    PlanarRect rect;
+    int32_t min_spacing = 0;
+  };
+  using BlockageRTreeValue = std::pair<DataManager::MacroObsIndexBox, size_t>;
+  using BlockageRTree = bgi::rtree<BlockageRTreeValue, bgi::quadratic<16>>;
+
+  std::map<std::pair<bool, int32_t>, std::vector<BlockageRectEntry>> layer_entries;
+  for (const auto& [shape, min_spacing] : blockages) {
+    layer_entries[{shape.is_routing, shape.layer_idx}].push_back({PlanarRect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y), min_spacing});
+  }
+  if (layer_entries.empty()) {
+    return {};
+  }
+
+  std::map<std::pair<bool, int32_t>, BlockageRTree> layer_rtrees;
+  for (const auto& [key, entries] : layer_entries) {
+    std::vector<BlockageRTreeValue> rtree_values;
+    rtree_values.reserve(entries.size());
+    for (size_t idx = 0; idx < entries.size(); ++idx) {
+      const PlanarRect query_rect = entries[idx].min_spacing > 0 ? DRCUTIL.getEnlargedRect(entries[idx].rect, entries[idx].min_spacing) : entries[idx].rect;
+      rtree_values.emplace_back(DataManager::getMacroObsIndexBox(query_rect), idx);
+    }
+    layer_rtrees.emplace(key, BlockageRTree(rtree_values));
+  }
+
+  std::map<std::pair<int32_t, int32_t>, std::vector<PlanarRect>> metal_short_overlaps;
+  std::map<std::pair<int32_t, int32_t>, std::vector<PlanarRect>> cut_short_overlaps;
+  std::vector<Violation> violation_list;
+  std::vector<BlockageRTreeValue> hits;
+
+  auto cut_report_layer_idx = [](int32_t cut_layer_idx) {
+    const std::vector<int32_t>& adj_layers = DRCDM.getAdjacentRoutingLayerIdxList(cut_layer_idx);
+    if (adj_layers.empty()) {
+      return cut_layer_idx;
+    }
+    return *std::min_element(adj_layers.begin(), adj_layers.end());
+  };
+
+  for (const DRCShape& shape : drc_result_shape_list) {
+    const int32_t net_idx = shape.get_net_idx();
+    if (net_idx < 0 || _design_source->isPgNet(net_idx)) {
+      continue;
+    }
+    const auto key = std::make_pair(shape.get_is_routing(), shape.get_layer_idx());
+    const auto rtree_it = layer_rtrees.find(key);
+    if (rtree_it == layer_rtrees.end()) {
+      continue;
+    }
+    const auto& entries = layer_entries.at(key);
+    const PlanarRect shape_rect = shape.get_rect();
+    const auto query_box = DataManager::getMacroObsIndexBox(shape_rect);
+    hits.clear();
+    rtree_it->second.query(bgi::intersects(query_box), std::back_inserter(hits));
+    for (const auto& [box, entry_idx] : hits) {
+      (void) box;
+      const BlockageRectEntry& entry = entries[entry_idx];
+      if (DRCUTIL.isClosedOverlap(shape_rect, entry.rect)) {
+        const PlanarRect overlap = DRCUTIL.getOverlap(shape_rect, entry.rect);
+        if (shape.get_is_routing()) {
+          metal_short_overlaps[{shape.get_layer_idx(), net_idx}].push_back(overlap);
+        } else {
+          cut_short_overlaps[{shape.get_layer_idx(), net_idx}].push_back(overlap);
+        }
+      } else if (entry.min_spacing > 0 && DRCUTIL.getEuclideanDistance(entry.rect, shape_rect) < entry.min_spacing) {
+        Violation violation;
+        violation.set_violation_type(shape.get_is_routing() ? ViolationType::kParallelRunLengthSpacing : ViolationType::kSameLayerCutSpacing);
+        violation.set_is_routing(true);
+        violation.set_violation_net_set({net_idx, -1});
+        violation.set_layer_idx(shape.get_is_routing() ? shape.get_layer_idx() : cut_report_layer_idx(shape.get_layer_idx()));
+        violation.set_rect(DRCUTIL.getSpacingRect(entry.rect, shape_rect));
+        violation.set_required_size(entry.min_spacing);
+        violation_list.push_back(std::move(violation));
+      }
+    }
+  }
+
+  // Exempt overlaps already covered by fixed pin geometry on the same signal net.
+  std::map<std::pair<int32_t, int32_t>, std::vector<PlanarRect>> fixed_env_by_layer_net;
+  if (!metal_short_overlaps.empty()) {
+    for (const DRCShape& env_shape : drc_env_shape_list) {
+      if (!env_shape.get_is_routing() || env_shape.get_net_idx() < 0) {
+        continue;
+      }
+      const auto key = std::make_pair(env_shape.get_layer_idx(), env_shape.get_net_idx());
+      if (metal_short_overlaps.contains(key)) {
+        fixed_env_by_layer_net[key].push_back(env_shape.get_rect());
+      }
+    }
+  }
+
+  for (const auto& [layer_net, overlaps] : metal_short_overlaps) {
+    const auto [layer_idx, net_idx] = layer_net;
+    GTLPolySetInt overlap_polyset;
+    std::vector<PlanarRect> zero_area_overlaps;
+    for (const PlanarRect& overlap : overlaps) {
+      if (overlap.getArea() == 0) {
+        zero_area_overlaps.push_back(overlap);
+      } else {
+        overlap_polyset += DRCUTIL.convertToGTLRectInt(overlap);
+      }
+    }
+    const auto fixed_it = fixed_env_by_layer_net.find(layer_net);
+    if (fixed_it != fixed_env_by_layer_net.end()) {
+      const auto& blk_entries = layer_entries.at({true, layer_idx});
+      GTLPolySetInt fixed_overlap_polyset;
+      std::vector<PlanarRect> fixed_zero_area;
+      for (const PlanarRect& fixed_rect : fixed_it->second) {
+        for (const BlockageRectEntry& entry : blk_entries) {
+          if (!DRCUTIL.isClosedOverlap(fixed_rect, entry.rect)) {
+            continue;
+          }
+          const PlanarRect fixed_overlap = DRCUTIL.getOverlap(fixed_rect, entry.rect);
+          if (fixed_overlap.getArea() == 0) {
+            fixed_zero_area.push_back(fixed_overlap);
+          } else {
+            fixed_overlap_polyset += DRCUTIL.convertToGTLRectInt(fixed_overlap);
+          }
+        }
+      }
+      if (!gtl::empty(fixed_overlap_polyset)) {
+        overlap_polyset -= fixed_overlap_polyset;
+      }
+      std::vector<GTLRectInt> fixed_rects;
+      gtl::get_max_rectangles(fixed_rects, fixed_overlap_polyset);
+      std::erase_if(zero_area_overlaps, [&](const PlanarRect& zr) {
+        for (const GTLRectInt& fr : fixed_rects) {
+          if (DRCUTIL.isInside(DRCUTIL.convertToPlanarRect(fr), zr)) {
+            return true;
+          }
+        }
+        for (const PlanarRect& fz : fixed_zero_area) {
+          if (DRCUTIL.isInside(fz, zr)) {
+            return true;
+          }
+        }
+        return false;
+      });
+    }
+    std::vector<GTLRectInt> merged_rects;
+    gtl::get_max_rectangles(merged_rects, overlap_polyset);
+    std::vector<PlanarRect> final_rects;
+    final_rects.reserve(merged_rects.size() + zero_area_overlaps.size());
+    for (const GTLRectInt& mr : merged_rects) {
+      final_rects.push_back(DRCUTIL.convertToPlanarRect(mr));
+    }
+    for (const PlanarRect& zr : zero_area_overlaps) {
+      bool covered = false;
+      for (const PlanarRect& kept : final_rects) {
+        if (DRCUTIL.isInside(kept, zr)) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        final_rects.push_back(zr);
+      }
+    }
+    for (const PlanarRect& rect : final_rects) {
+      Violation violation;
+      violation.set_violation_type(ViolationType::kMetalShort);
+      violation.set_is_routing(true);
+      violation.set_violation_net_set({net_idx, -1});
+      violation.set_layer_idx(layer_idx);
+      violation.set_rect(rect);
+      violation.set_required_size(0);
+      violation_list.push_back(std::move(violation));
+    }
+  }
+
+  for (const auto& [cut_net, overlaps] : cut_short_overlaps) {
+    const auto [cut_layer_idx, net_idx] = cut_net;
+    const int32_t report_layer_idx = cut_report_layer_idx(cut_layer_idx);
+    for (const PlanarRect& rect : overlaps) {
+      Violation violation;
+      violation.set_violation_type(ViolationType::kCutShort);
+      violation.set_is_routing(true);
+      violation.set_violation_net_set({net_idx, -1});
+      violation.set_layer_idx(report_layer_idx);
+      violation.set_rect(rect);
+      violation.set_required_size(0);
+      violation_list.push_back(std::move(violation));
+    }
+  }
+
+  std::sort(violation_list.begin(), violation_list.end(), CmpViolation());
+  violation_list.erase(std::unique(violation_list.begin(), violation_list.end()), violation_list.end());
+  return convertToIDSViolationList(violation_list);
 }
 
 std::vector<ids::Violation> DRCInterface::convertToIDSViolationList(const std::vector<Violation>& violation_list)

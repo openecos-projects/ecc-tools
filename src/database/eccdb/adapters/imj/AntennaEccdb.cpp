@@ -606,13 +606,15 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
     ecc::replay::analysisPhase("antenna_report_completed", "check antenna");
   };
 
+  std::vector<double> routing_thickness(physical.tech().layerSequence().size());
   physical.forEachRoutingLayer([&](eccdb::TechRoutingLayerId layer,
-                                   uint32_t,
+                                   uint32_t position,
                                    uint32_t,
                                    const eccdb::TechLayerInfo&,
                                    const eccdb::TechRoutingLayer& routing) {
-    appendLayerRule(model, physical, antenna, eccdb::TechLayerId{layer.entity()}, true,
-                    static_cast<double>(routing.thickness) / static_cast<double>(std::max(1, model.get_micron_dbu())), summary);
+    const double thickness = static_cast<double>(routing.thickness) / std::max(1, model.get_micron_dbu());
+    routing_thickness[position] = std::max(0.0, thickness);
+    appendLayerRule(model, physical, antenna, eccdb::TechLayerId{layer.entity()}, true, thickness, summary);
   });
   physical.forEachCutLayer([&](eccdb::TechCutLayerId layer, uint32_t, const eccdb::TechLayerInfo&, const eccdb::TechCutLayer&) {
     appendLayerRule(model, physical, antenna, eccdb::TechLayerId{layer.entity()}, false, 0.0, summary);
@@ -629,6 +631,8 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
     }
   });
   AntennaKernel::initializeRuleIndex(model);
+  // Sidewall area depends on thickness even where there is no local rule.
+  model.get_thickness_by_order() = std::move(routing_thickness);
   summary.rule_layer_count = model.get_rule_list().size();
   if (model.get_rule_list().empty()) {
     summary.coverage_diagnostics.push_back("technology LEF contains no supported antenna layer rule; no antenna ratios were evaluated");

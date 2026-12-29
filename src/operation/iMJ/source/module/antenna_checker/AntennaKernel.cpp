@@ -518,7 +518,9 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
         continue;
       }
       if (!hasValue(state.gate_area) && !hasValue(state.diff_area) && !state.diff_connected) {
-        model.get_comps_without_gate().fetch_add(1, std::memory_order_relaxed);
+        if (routing_rule != nullptr || cut_rule != nullptr) {
+          model.get_comps_without_gate().fetch_add(1, std::memory_order_relaxed);
+        }
         members.clear();
         continue;
       }
@@ -622,12 +624,13 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
         }
       };
 
+      // Ruleless layers still contribute physical and declared areas to higher layers.
       if (has_gate && !cut_rule) {
-        state.cum_cut_num += declared_cut;
+        state.cum_cut_num += cut_area;
       }
       if (has_gate && !routing_rule) {
-        state.cum_area_num += declared_routing;
-        state.cum_side_num += declared_side;
+        state.cum_area_num += metal_area;
+        state.cum_side_num += side_area;
       }
       if (cut_rule && has_cut) {
         evaluate(*cut_rule, true);
