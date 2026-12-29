@@ -18,6 +18,25 @@
 #include "sdc/Sdc.hpp"
 
 namespace ista {
+class QueryCacheHandle
+{
+ public:
+  QueryCacheHandle() = default;
+  QueryCacheHandle(const QueryCacheHandle&) {}
+  QueryCacheHandle& operator=(const QueryCacheHandle&)
+  {
+    _storage.reset();
+    return *this;
+  }
+  QueryCacheHandle(QueryCacheHandle&&) noexcept = default;
+  QueryCacheHandle& operator=(QueryCacheHandle&&) noexcept = default;
+  std::shared_ptr<void>& storage() const { return _storage; }
+  void clear() const { _storage.reset(); }
+
+ private:
+  mutable std::shared_ptr<void> _storage;
+};
+
 // Session-owned domain composition. Network and Graph retain shared ownership
 // of append-only name storage; copies never borrow the containing Database.
 // Graph repairs its vertex references on copy.
@@ -51,6 +70,8 @@ class Database
   const std::vector<ClockCheck>& clockChecks() const { return _clock_checks; }
   TimingExecutionStats& timingExecutionStats() { return _timing_execution_stats; }
   const TimingExecutionStats& timingExecutionStats() const { return _timing_execution_stats; }
+  const QueryCacheHandle& queryCache() const { return _query_cache; }
+  void invalidateQueryCache() const { _query_cache.clear(); }
 
  private:
   Network _network;
@@ -64,5 +85,6 @@ class Database
   std::vector<ElectricalCheck> _electrical_checks;
   std::vector<ClockCheck> _clock_checks;
   TimingExecutionStats _timing_execution_stats;
+  QueryCacheHandle _query_cache;
 };
 }  // namespace ista

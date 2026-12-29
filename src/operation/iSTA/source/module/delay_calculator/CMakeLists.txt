@@ -32,7 +32,7 @@ target_include_directories(ista_parasitic_delay PUBLIC
 # Arc selection and cell/check evaluation share the calculator's request boundary.
 add_library(ista_delay_calculator DelayCalculator.cpp NetThresholdAdjustment.cpp
     cell/LibertyArcSelector.cpp cell/CellDelayCalculator.cpp cell/CheckDelayCalculator.cpp)
-target_link_libraries(ista_delay_calculator PUBLIC ista_delay_data ista_parasitic_delay PRIVATE ista_data_manager)
+target_link_libraries(ista_delay_calculator PUBLIC ista_delay_data ista_parasitic_delay PRIVATE ista_data_manager OpenMP::OpenMP_CXX)
 target_include_directories(ista_delay_calculator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/cell)
 foreach(target ista_delay_calculator ista_parasitic_delay ista_dmp_ceff_calculator ista_dmp_delay_calculator ista_arnoldi_delay_calculator)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)

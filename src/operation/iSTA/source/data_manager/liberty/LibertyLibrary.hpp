@@ -70,6 +70,7 @@ class LibertyLibrary
   std::optional<bool>& get_simulation() { return _simulation; }
   std::vector<std::string>& get_library_feature_list() { return _library_feature_list; }
   std::vector<std::string>& get_library_name_list() { return _library_name_list; }
+  const std::vector<std::string>& get_library_name_list() const { return _library_name_list; }
   std::string& get_default_operating_conditions() { return _default_operating_conditions; }
   std::string& get_default_wire_load() { return _default_wire_load; }
   std::optional<std::string>& get_current_unit_name() { return _current_unit_name; }

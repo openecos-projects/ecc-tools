@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <map>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -97,79 +99,195 @@ bool parseFilterNumber(const std::string& text, double& value)
   return end != text.c_str() && *end == '\0' && std::isfinite(value);
 }
 
-bool evaluateFilterExpression(Tcl_Interp* interp, const std::string& raw_expression, const std::map<std::string, std::string>& attributes, bool regexp,
-                              bool nocase)
+std::string toLowerCopy(std::string text)
+{
+  std::transform(text.begin(), text.end(), text.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+  return text;
+}
+
+}  // namespace
+
+struct CompiledFilter::Node
+{
+  enum class Kind
+  {
+    kOr,
+    kAnd,
+    kNot,
+    kMatch,
+    kNotMatch,
+    kEq,
+    kNeq,
+    kGe,
+    kLe,
+    kGt,
+    kLt,
+    kTruthy
+  };
+  Kind kind = Kind::kTruthy;
+  std::unique_ptr<Node> left;
+  std::unique_ptr<Node> right;
+  std::string attribute;
+  std::string expected;
+  std::string raw_expression;
+  std::optional<double> expected_number;
+  Tcl_RegExp compiled_regexp = nullptr;
+};
+
+std::unique_ptr<CompiledFilter::Node> CompiledFilter::parseNode(Tcl_Interp* interp, const std::string& raw_expression, bool regexp, bool nocase)
 {
   const std::string expression = trimFilterText(raw_expression);
   if (expression.empty())
-    return true;
+    return nullptr;
   for (std::string_view operation : {std::string_view("||"), std::string_view("&&")}) {
     const std::size_t position = findFilterOperator(expression, operation);
     if (position != std::string::npos) {
-      const bool left = evaluateFilterExpression(interp, expression.substr(0, position), attributes, regexp, nocase);
-      const bool right = evaluateFilterExpression(interp, expression.substr(position + operation.size()), attributes, regexp, nocase);
-      return operation == "||" ? left || right : left && right;
+      auto node = std::make_unique<Node>();
+      node->kind = operation == "||" ? Node::Kind::kOr : Node::Kind::kAnd;
+      node->left = parseNode(interp, expression.substr(0, position), regexp, nocase);
+      node->right = parseNode(interp, expression.substr(position + operation.size()), regexp, nocase);
+      return node;
     }
   }
-  if (expression.front() == '!')
-    return !evaluateFilterExpression(interp, expression.substr(1), attributes, regexp, nocase);
+  if (expression.front() == '!') {
+    auto node = std::make_unique<Node>();
+    node->kind = Node::Kind::kNot;
+    node->left = parseNode(interp, expression.substr(1), regexp, nocase);
+    return node;
+  }
 
   for (std::string_view operation : {std::string_view("!~"), std::string_view("=~"), std::string_view("!="), std::string_view("=="), std::string_view(">="),
                                      std::string_view("<="), std::string_view(">"), std::string_view("<")}) {
     const std::size_t position = findFilterOperator(expression, operation);
     if (position == std::string::npos)
       continue;
-    const std::string attribute = trimFilterText(expression.substr(0, position));
-    const std::string expected = trimFilterText(expression.substr(position + operation.size()));
-    const auto actual_iter = attributes.find(attribute);
-    if (actual_iter == attributes.end())
-      throw std::invalid_argument("unknown filter attribute: " + attribute);
-    const std::string& actual = actual_iter->second;
+    auto node = std::make_unique<Node>();
+    node->attribute = trimFilterText(expression.substr(0, position));
+    node->expected = trimFilterText(expression.substr(position + operation.size()));
+    node->raw_expression = expression;
     if (operation == "=~" || operation == "!~") {
-      bool match = false;
+      node->kind = operation == "=~" ? Node::Kind::kMatch : Node::Kind::kNotMatch;
       if (regexp) {
-        const std::string pattern = std::string(nocase ? "(?i)" : "") + "^(?:" + expected + ")$";
-        if (Tcl_RegExpMatch(interp, "", pattern.c_str()) < 0) {
-          throw std::invalid_argument("invalid filter regular expression: " + expected);
+        const std::string pattern = std::string(nocase ? "(?i)" : "") + "^(?:" + node->expected + ")$";
+        node->compiled_regexp = Tcl_RegExpCompile(interp, pattern.c_str());
+        if (node->compiled_regexp == nullptr) {
+          throw std::invalid_argument("invalid filter regular expression: " + node->expected);
         }
-        match = Tcl_RegExpMatch(interp, actual.c_str(), pattern.c_str()) == 1;
       } else if (nocase) {
-        std::string folded_actual = actual;
-        std::string folded_expected = expected;
-        std::transform(folded_actual.begin(), folded_actual.end(), folded_actual.begin(), [](unsigned char value) { return std::tolower(value); });
-        std::transform(folded_expected.begin(), folded_expected.end(), folded_expected.begin(), [](unsigned char value) { return std::tolower(value); });
-        match = Tcl_StringMatch(folded_actual.c_str(), folded_expected.c_str()) != 0;
-      } else {
-        match = Tcl_StringMatch(actual.c_str(), expected.c_str()) != 0;
+        node->expected = toLowerCopy(std::move(node->expected));
       }
-      return operation == "=~" ? match : !match;
+      return node;
     }
     if (operation == "==" || operation == "!=") {
-      const bool match = actual == expected;
-      return operation == "==" ? match : !match;
+      node->kind = operation == "==" ? Node::Kind::kEq : Node::Kind::kNeq;
+      return node;
     }
-    double left = 0.0;
-    double right = 0.0;
-    if (!parseFilterNumber(actual, left) || !parseFilterNumber(expected, right)) {
-      throw std::invalid_argument("numeric filter comparison requires numbers: " + expression);
-    }
+    double parsed = 0.0;
+    if (parseFilterNumber(node->expected, parsed))
+      node->expected_number = parsed;
     if (operation == ">=")
-      return left >= right;
-    if (operation == "<=")
-      return left <= right;
-    if (operation == ">")
-      return left > right;
-    return left < right;
+      node->kind = Node::Kind::kGe;
+    else if (operation == "<=")
+      node->kind = Node::Kind::kLe;
+    else if (operation == ">")
+      node->kind = Node::Kind::kGt;
+    else
+      node->kind = Node::Kind::kLt;
+    return node;
   }
-  const auto attribute = attributes.find(expression);
-  return attribute != attributes.end() && attribute->second != "false" && attribute->second != "0" && !attribute->second.empty();
+  auto node = std::make_unique<Node>();
+  node->kind = Node::Kind::kTruthy;
+  node->attribute = expression;
+  return node;
 }
 
-}  // namespace
+bool CompiledFilter::evalNode(const Node* node, Tcl_Interp* interp, const AttributeLookup& lookup, bool regexp, bool nocase)
+{
+  if (!node)
+    return true;
+  using Kind = Node::Kind;
+  switch (node->kind) {
+    case Kind::kOr: {
+      const bool left = evalNode(node->left.get(), interp, lookup, regexp, nocase);
+      return left || evalNode(node->right.get(), interp, lookup, regexp, nocase);
+    }
+    case Kind::kAnd: {
+      const bool left = evalNode(node->left.get(), interp, lookup, regexp, nocase);
+      return left && evalNode(node->right.get(), interp, lookup, regexp, nocase);
+    }
+    case Kind::kNot:
+      return !evalNode(node->left.get(), interp, lookup, regexp, nocase);
+    case Kind::kTruthy: {
+      const auto actual = lookup(node->attribute);
+      return actual.has_value() && *actual != "false" && *actual != "0" && !actual->empty();
+    }
+    default:
+      break;
+  }
+  const auto actual_opt = lookup(node->attribute);
+  if (!actual_opt.has_value())
+    throw std::invalid_argument("unknown filter attribute: " + node->attribute);
+  const std::string& actual = *actual_opt;
+  if (node->kind == Kind::kMatch || node->kind == Kind::kNotMatch) {
+    bool match = false;
+    if (regexp) {
+      match = Tcl_RegExpExec(interp, node->compiled_regexp, actual.c_str(), actual.c_str()) == 1;
+    } else if (nocase) {
+      const std::string folded_actual = toLowerCopy(actual);
+      match = Tcl_StringMatch(folded_actual.c_str(), node->expected.c_str()) != 0;
+    } else {
+      match = Tcl_StringMatch(actual.c_str(), node->expected.c_str()) != 0;
+    }
+    return node->kind == Kind::kMatch ? match : !match;
+  }
+  if (node->kind == Kind::kEq || node->kind == Kind::kNeq) {
+    const bool match = actual == node->expected;
+    return node->kind == Kind::kEq ? match : !match;
+  }
+  double left = 0.0;
+  if (!node->expected_number.has_value() || !parseFilterNumber(actual, left)) {
+    throw std::invalid_argument("numeric filter comparison requires numbers: " + node->raw_expression);
+  }
+  const double right = *node->expected_number;
+  if (node->kind == Kind::kGe)
+    return left >= right;
+  if (node->kind == Kind::kLe)
+    return left <= right;
+  if (node->kind == Kind::kGt)
+    return left > right;
+  return left < right;
+}
+
+CompiledFilter::CompiledFilter(Tcl_Interp* interp, const std::string& expression, bool regexp, bool nocase)
+    : _root(parseNode(interp, expression, regexp, nocase)), _interp(interp), _regexp(regexp), _nocase(nocase)
+{
+}
+
+CompiledFilter::~CompiledFilter() = default;
+CompiledFilter::CompiledFilter(CompiledFilter&&) noexcept = default;
+CompiledFilter& CompiledFilter::operator=(CompiledFilter&&) noexcept = default;
+
+bool CompiledFilter::empty() const
+{
+  return !_root;
+}
+
+bool CompiledFilter::matches(const AttributeLookup& lookup) const
+{
+  return evalNode(_root.get(), _interp, lookup, _regexp, _nocase);
+}
 
 bool matchesFilter(Tcl_Interp* interp, const std::string& expression, const std::map<std::string, std::string>& attributes, bool regexp, bool nocase)
 {
-  return evaluateFilterExpression(interp, expression, attributes, regexp, nocase);
+  const CompiledFilter filter(interp, expression, regexp, nocase);
+  if (filter.empty())
+    return true;
+  return filter.matches([&attributes](std::string_view key) -> std::optional<std::string> {
+    const auto found = attributes.find(std::string(key));
+    if (found == attributes.end())
+      return std::nullopt;
+    return found->second;
+  });
 }
 
 }  // namespace ista::sdc

@@ -92,7 +92,7 @@ std::string objectFullName(Database& database, Tcl_Obj* object)
         return name;
       break;
     case SdcObjectType::kCell:
-      if (network.instances().contains(name) || network.hierarchyCells().contains(name))
+      if (network.instances().contains(name) || hasHierarchyCell(database, name))
         return name;
       break;
     case SdcObjectType::kNet:
@@ -111,11 +111,19 @@ std::string objectFullName(Database& database, Tcl_Obj* object)
       break;
     case SdcObjectType::kLibrary:
     case SdcObjectType::kLibCell:
-    case SdcObjectType::kLibPin:
-      for (const auto& candidate : collectObjectMatches(database, queryObjectType(object)))
-        if (candidate.object_name == name)
-          return candidate.attributes.at("full_name");
+    case SdcObjectType::kLibPin: {
+      std::optional<std::string> full_name;
+      forEachCatalogEntry(database, queryObjectType(object), [&](const CatalogEntry& candidate) {
+        if (candidate.object_name == name) {
+          full_name = candidate.display_name;
+          return false;
+        }
+        return true;
+      });
+      if (full_name)
+        return *full_name;
       break;
+    }
     case SdcObjectType::kNone:
       throw std::invalid_argument("expected an object collection, got text: " + name);
   }
@@ -157,23 +165,134 @@ std::set<std::string> resolveRelatedObjects(Tcl_Interp* interp, Database& databa
   return result;
 }
 
-bool matchObjectName(Tcl_Interp* interp, std::string actual, std::string pattern, const ObjectQueryOptions& options, bool escape_brackets)
+void toLowerInto(const std::string& input, std::string& scratch)
 {
+  scratch.resize(input.size());
+  for (std::size_t i = 0; i < input.size(); ++i)
+    scratch[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(input[i])));
+}
+
+std::string prepareTextPattern(const std::string& pattern, const ObjectQueryOptions& options, bool escape_brackets)
+{
+  std::string result = pattern;
   if (options.nocase && !options.regexp) {
-    std::transform(actual.begin(), actual.end(), actual.begin(), [](unsigned char value) { return std::tolower(value); });
-    std::transform(pattern.begin(), pattern.end(), pattern.begin(), [](unsigned char value) { return std::tolower(value); });
+    std::transform(result.begin(), result.end(), result.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
   }
-  if (options.exact)
-    return actual == pattern;
-  if (options.regexp) {
-    const std::string expression = (options.nocase ? "(?i)^(?:" : "^(?:") + pattern + ")$";
-    if (Tcl_RegExpMatch(interp, "", expression.c_str()) < 0)
-      throw std::invalid_argument("invalid regular expression: " + pattern);
-    return Tcl_RegExpMatch(interp, actual.c_str(), expression.c_str()) == 1;
+  if (!options.exact && !options.regexp && escape_brackets)
+    result = escapeGlobBrackets(result);
+  return result;
+}
+
+struct PreparedPattern
+{
+  std::string raw_pattern;
+  std::string flat_pattern;
+  std::vector<std::string> parts;
+  std::vector<std::string> pin_parts;
+  std::size_t raw_parts_size = 0;
+  std::ptrdiff_t slash_count = 0;
+  Tcl_RegExp compiled_regexp = nullptr;
+
+  static PreparedPattern build(Tcl_Interp* interp, const std::string& pattern, const ObjectQueryOptions& options, bool escape_brackets)
+  {
+    PreparedPattern prepared;
+    prepared.raw_pattern = pattern;
+    if (options.has_of_objects)
+      return prepared;
+    if (options.regexp) {
+      const std::string expression = (options.nocase ? "(?i)^(?:" : "^(?:") + pattern + ")$";
+      prepared.compiled_regexp = Tcl_RegExpCompile(interp, expression.c_str());
+      if (prepared.compiled_regexp == nullptr)
+        throw std::invalid_argument("invalid regular expression: " + pattern);
+      return prepared;
+    }
+    prepared.flat_pattern = prepareTextPattern(pattern, options, escape_brackets);
+    prepared.slash_count = std::count(pattern.begin(), pattern.end(), '/');
+    if (!options.exact) {
+      std::size_t begin = 0;
+      do {
+        const auto end = pattern.find('/', begin);
+        prepared.parts.push_back(pattern.substr(begin, end == std::string::npos ? end : end - begin));
+        if (end == std::string::npos)
+          break;
+        begin = end + 1;
+      } while (true);
+      prepared.raw_parts_size = prepared.parts.size();
+      prepared.pin_parts = prepared.parts;
+      if (prepared.pin_parts.size() >= 2) {
+        auto pin_part = std::move(prepared.pin_parts.back());
+        prepared.pin_parts.pop_back();
+        prepared.pin_parts.back() += "/" + pin_part;
+      }
+      for (auto& part : prepared.parts)
+        part = prepareTextPattern(part, options, escape_brackets);
+      for (auto& part : prepared.pin_parts)
+        part = prepareTextPattern(part, options, escape_brackets);
+    }
+    return prepared;
   }
-  if (escape_brackets)
-    pattern = escapeGlobBrackets(pattern);
-  return Tcl_StringMatch(actual.c_str(), pattern.c_str()) != 0;
+};
+
+bool matchPreparedText(Tcl_Interp* interp, const std::string& actual, const std::string& prepared_text, Tcl_RegExp compiled_regexp,
+                       const ObjectQueryOptions& options, std::string& scratch)
+{
+  if (options.regexp)
+    return Tcl_RegExpExec(interp, compiled_regexp, actual.c_str(), actual.c_str()) == 1;
+  if (options.exact) {
+    if (options.nocase) {
+      toLowerInto(actual, scratch);
+      return scratch == prepared_text;
+    }
+    return actual == prepared_text;
+  }
+  if (prepared_text == "*")
+    return true;
+  if (options.nocase) {
+    toLowerInto(actual, scratch);
+    return Tcl_StringMatch(scratch.c_str(), prepared_text.c_str()) != 0;
+  }
+  return Tcl_StringMatch(actual.c_str(), prepared_text.c_str()) != 0;
+}
+
+bool matchCatalogEntry(Tcl_Interp* interp, const CatalogEntry& candidate, const PreparedPattern& prepared, const ObjectQueryOptions& options,
+                       std::string& scratch)
+{
+  if (options.has_of_objects)
+    return true;  // No patterns are permitted with -of_objects.
+  if (!options.regexp && !options.exact && !candidate.match_path.empty()) {
+    if (prepared.raw_pattern == candidate.object_name)
+      return true;
+    if (candidate.pin_merged && !options.hierarchical && prepared.raw_parts_size == 1 && prepared.raw_pattern != "*")
+      return false;
+    const auto& active_parts = candidate.pin_merged ? prepared.pin_parts : prepared.parts;
+    if (options.hierarchical && active_parts.size() == 1)
+      return matchPreparedText(interp, candidate.match_path.back(), active_parts.back(), nullptr, options, scratch);
+    if (active_parts.size() != candidate.match_path.size())
+      return false;
+    for (std::size_t i = 0; i < active_parts.size(); ++i)
+      if (!matchPreparedText(interp, candidate.match_path[i], active_parts[i], nullptr, options, scratch))
+        return false;
+    return true;
+  }
+  const bool check_slashes = !options.regexp && !options.exact
+                             && (candidate.kind == QueryObjectType::kCell || candidate.kind == QueryObjectType::kPin
+                                 || candidate.kind == QueryObjectType::kNet);
+  auto match_name = [&](const std::string& name) {
+    if (check_slashes && std::count(name.begin(), name.end(), '/') != prepared.slash_count)
+      return false;
+    return matchPreparedText(interp, name, prepared.flat_pattern, prepared.compiled_regexp, options, scratch);
+  };
+  if (match_name(candidate.object_name))
+    return true;
+  if (candidate.display_name != candidate.object_name && match_name(candidate.display_name))
+    return true;
+  if (options.hierarchical && candidate.leaf_name != candidate.object_name && candidate.leaf_name != candidate.display_name
+      && match_name(candidate.leaf_name))
+    return true;
+  for (const auto& alias : candidate.extra_names)
+    if (match_name(alias))
+      return true;
+  return false;
 }
 
 }  // namespace
@@ -230,7 +349,7 @@ std::vector<std::string> findObjects(Tcl_Interp* interp, Database& database, con
       } else if (type == QueryObjectType::kPort) {
         if (database.network().pins().contains(name) && database.network().pins().at(name).get_is_port())
           out.insert(name);
-      } else if (type == QueryObjectType::kCell && (database.network().instances().contains(name) || database.network().hierarchyCells().contains(name)))
+      } else if (type == QueryObjectType::kCell && (database.network().instances().contains(name) || hasHierarchyCell(database, name)))
         out.insert(name);
       else if (type == QueryObjectType::kClock && database.sdc().get_clock_map().contains(name))
         out.insert(name);
@@ -279,67 +398,16 @@ std::vector<std::string> findObjects(Tcl_Interp* interp, Database& database, con
       = options.of_objects.empty() ? std::set<std::string>{} : resolveRelatedObjects(interp, database, options.of_objects, type, options.leaf);
   const auto& network = database.network();
   const bool prefer_canonical_net = type == QueryObjectType::kNet && options.exact && !options.hierarchical && !options.nocase && !options.has_of_objects;
-  std::optional<std::vector<ObjectMatch>> object_matches;
+  const CompiledFilter compiled_filter(interp, options.filter, options.regexp, options.nocase);
   std::set<std::string> found;
+  std::string nocase_scratch;
+  bool filter_validated = compiled_filter.empty();
 
-  auto isEligible = [&](const ObjectMatch& candidate) {
-    return (!options.has_of_objects || of_objects.contains(candidate.object_name))
-           && matchesFilter(interp, options.filter, candidate.attributes, options.regexp, options.nocase);
-  };
-  auto matches = [&](const ObjectMatch& candidate, const std::string& pattern, bool escape_brackets) {
-    if (options.has_of_objects)
-      return true;  // No patterns are permitted with -of_objects.
-    if (!options.regexp && !options.exact && !candidate.path.empty()) {
-      if (pattern == candidate.object_name)
-        return true;
-      std::vector<std::string> parts;
-      size_t begin = 0;
-      do {
-        const auto end = pattern.find('/', begin);
-        parts.push_back(pattern.substr(begin, end == std::string::npos ? end : end - begin));
-        if (end == std::string::npos)
-          break;
-        begin = end + 1;
-      } while (true);
-      auto path = candidate.path;
-      if (candidate.attributes.at("object_class") == "pin" && path.size() >= 2) {
-        if (!options.hierarchical && parts.size() == 1 && pattern != "*")
-          return false;
-        // At each search level a pin is named cell/pin, not just pin.
-        // That last separator is not another design hierarchy level.
-        auto pin = std::move(path.back());
-        path.pop_back();
-        path.back() += "/" + pin;
-        if (parts.size() >= 2) {
-          auto pin_pattern = std::move(parts.back());
-          parts.pop_back();
-          parts.back() += "/" + pin_pattern;
-        }
-      }
-      if (options.hierarchical && parts.size() == 1)
-        return matchObjectName(interp, path.back(), parts.back(), options, escape_brackets);
-      if (parts.size() != path.size())
-        return false;
-      for (size_t i = 0; i < parts.size(); ++i)
-        if (!matchObjectName(interp, path[i], parts[i], options, escape_brackets))
-          return false;
+  auto matches_filter = [&](const CatalogEntry& candidate) {
+    if (compiled_filter.empty())
       return true;
-    }
-    for (std::size_t index = 0; index < candidate.names.size(); ++index) {
-      if (index == 2 && !options.hierarchical)
-        continue;
-      const auto& kind = candidate.attributes.at("object_class");
-      if (!options.regexp && !options.exact && (kind == "cell" || kind == "pin" || kind == "net")) {
-        // A glob matches one hierarchy level. Explicit path components still
-        // select deeper objects; hierarchical queries also try the local name.
-        const auto& name = candidate.names[index];
-        if (std::count(name.begin(), name.end(), '/') != std::count(pattern.begin(), pattern.end(), '/'))
-          continue;
-      }
-      if (matchObjectName(interp, candidate.names[index], pattern, options, escape_brackets))
-        return true;
-    }
-    return false;
+    filter_validated = true;
+    return compiled_filter.matches([&](std::string_view key) { return objectAttribute(database, candidate, key); });
   };
 
   for (const std::string& pattern : patterns) {
@@ -349,26 +417,46 @@ std::vector<std::string> findObjects(Tcl_Interp* interp, Database& database, con
       found.insert(pattern);
       continue;
     }
-    if (!object_matches)
-      object_matches.emplace(collectObjectMatches(database, type));
+    const auto prepared = PreparedPattern::build(interp, pattern, options, false);
 
     bool pattern_matched = false;
-    for (const ObjectMatch& candidate : *object_matches) {
-      if (isEligible(candidate) && (canonical_net ? candidate.object_name == pattern : matches(candidate, pattern, false))) {
+    forEachCatalogEntry(database, type, [&](const CatalogEntry& candidate) {
+      if (options.has_of_objects && !of_objects.contains(candidate.object_name))
+        return true;
+      if (!(canonical_net ? candidate.object_name == pattern : matchCatalogEntry(interp, candidate, prepared, options, nocase_scratch)))
+        return true;
+      if (matches_filter(candidate)) {
         found.insert(candidate.object_name);
         pattern_matched = true;
       }
-    }
+      return true;
+    });
 
     // Retry a non-regexp query with literal brackets when the normal glob pass
     // found nothing. This is required for names such as bus[0].
     if (!pattern_matched && !options.regexp && !options.exact && hasUnescapedBracket(pattern)) {
-      for (const ObjectMatch& candidate : *object_matches) {
-        if (isEligible(candidate) && matches(candidate, pattern, true)) {
+      const auto escaped_prepared = PreparedPattern::build(interp, pattern, options, true);
+      forEachCatalogEntry(database, type, [&](const CatalogEntry& candidate) {
+        if (options.has_of_objects && !of_objects.contains(candidate.object_name))
+          return true;
+        if (!matchCatalogEntry(interp, candidate, escaped_prepared, options, nocase_scratch))
+          return true;
+        if (matches_filter(candidate)) {
           found.insert(candidate.object_name);
         }
-      }
+        return true;
+      });
     }
+  }
+  // Preserve filter error reporting on unknown attributes / invalid numeric
+  // comparisons even when no candidate name matched the pattern.
+  if (!filter_validated) {
+    forEachCatalogEntry(database, type, [&](const CatalogEntry& candidate) {
+      if (options.has_of_objects && !of_objects.contains(candidate.object_name))
+        return true;
+      (void)matches_filter(candidate);
+      return false;
+    });
   }
   return {found.begin(), found.end()};
 }
@@ -419,11 +507,14 @@ std::vector<std::string> findQueryObjects(Tcl_Interp* interp, Database& database
     found.insert(Tcl_GetString(item));
   }
   if (!options.filter.empty()) {
-    const auto catalog = collectObjectMatches(database, type);
+    const CompiledFilter compiled_filter(interp, options.filter, options.regexp, options.nocase);
     std::set<std::string> eligible;
-    for (const auto& candidate : catalog)
-      if (found.contains(candidate.object_name) && matchesFilter(interp, options.filter, candidate.attributes, options.regexp, options.nocase))
+    forEachCatalogEntry(database, type, [&](const CatalogEntry& candidate) {
+      if (found.contains(candidate.object_name)
+          && compiled_filter.matches([&](std::string_view key) { return objectAttribute(database, candidate, key); }))
         eligible.insert(candidate.object_name);
+      return true;
+    });
     found = std::move(eligible);
   }
   if (!patterns.empty()) {
@@ -539,7 +630,7 @@ ExceptionObjects findExceptionObjects(Tcl_Interp* interp, Database& database, co
         const bool exists = query == QueryObjectType::kClock ? database.sdc().get_clock_map().contains(name)
                             : query == QueryObjectType::kNet ? database.network().hasNet(name)
                             : query == QueryObjectType::kCell
-                                ? database.network().instances().contains(name) || database.network().hierarchyCells().contains(name)
+                                ? database.network().instances().contains(name) || hasHierarchyCell(database, name)
                             : query == QueryObjectType::kPort
                                 ? pin != database.network().pins().end() && pin->second.get_is_port()
                                 : database.network().isHierarchyPin(name) || (pin != database.network().pins().end() && !pin->second.get_is_port());

@@ -15,6 +15,7 @@ void LinkNetwork::link()
   linkInstancePins();
   linkNets();
   linkInstances();
+  _network.markChanged();
 }
 
 void LinkNetwork::linkInstancePins()

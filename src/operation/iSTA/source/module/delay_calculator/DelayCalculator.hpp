@@ -68,7 +68,8 @@ class DelayCalculator
         _selection(database),
         _check(_selection),
         _cell(database, _load, _dmp, _arnoldi, _selection),
-        _wire(database, _rc, _dmp, _arnoldi, _input_port)
+        _wire(database, _rc, _dmp, _arnoldi, _input_port),
+        _thread_number(std::max(1, config.thread_number))
   {
     // Partition from the beginning of the run, so clock/startpoint entries
     // remain available to slew and later wire arcs. No cache or DB is copied.
@@ -163,6 +164,7 @@ class DelayCalculator
   WireDelayCalculator _wire;
   std::vector<std::unique_ptr<DelayCalculator>> _shards;
   std::mutex _shard_mutex;
+  int _thread_number = 1;
 };
 #define STADC (ista::DelayCalculator::getInst())
 }  // namespace ista

@@ -43,6 +43,7 @@ void Network::setNetSegments(std::map<std::string, NetSegment> segments)
   _net_query_names = std::move(query_names);
   _net_segments = std::move(segments);
   _pin_nets = std::move(pin_nets);
+  ++_revision;
 }
 
 const NetSegment& Network::netSegment(const std::string& name) const

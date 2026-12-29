@@ -149,6 +149,7 @@ int main()
   require(!sta.isTimingReady(), "model-only export published numeric timing as ready");
   sta.runSTA();
   require(sta.isTimingReady(), "successful analysis is not ready");
+  require(!STADM.getConfig().output_sdf, "output_sdf should default to false");
   const auto sdf_path = fixture.directory / "sdf_writer/interface_contract.sdf";
   auto check_sdf = [&] {
     std::ifstream file(sdf_path);
@@ -157,7 +158,7 @@ int main()
                 && sdf.find("(DESIGN \"interface_contract\")") != std::string::npos && sdf.ends_with(")\n"),
             "missing or invalid SDF");
   };
-  check_sdf();
+  require(!std::filesystem::exists(sdf_path), "default runSTA wrote SDF without -output_sdf 1");
   checkSlackExport(sta);
   const auto complete = sta.exportTimingData();
   require(complete.phase_calls
@@ -281,6 +282,12 @@ int main()
     const std::string command = std::string("init_sta -temp_directory_path $sta_dir -thread_number 1 ") + option;
     require(engine->evalString(command.c_str()) == TCL_OK, "Tcl report initialization failed");
     require(STADM.getConfig().input_pins == expected, "Tcl input pin setting was lost");
+    sta.destroySTA();
+  }
+  for (const auto& [option, expected] : {std::pair{"", false}, std::pair{"-output_sdf 0", false}, std::pair{"-output_sdf 1", true}}) {
+    const std::string command = std::string("init_sta -temp_directory_path $sta_dir -thread_number 1 ") + option;
+    require(engine->evalString(command.c_str()) == TCL_OK, "Tcl SDF initialization failed");
+    require(STADM.getConfig().output_sdf == expected, "Tcl output_sdf default or override was lost");
     sta.destroySTA();
   }
   for (int32_t output_sdf : {0, 1}) {

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -69,7 +70,13 @@ class Network
   std::string netQueryName(const std::string& physical_name) const;
   std::vector<std::string> netSegmentPins(const std::string& name, bool leaf) const;
   const std::vector<std::string>& pinNets(const std::string& pin) const;
-  void setName(const std::string& name) { _name = name; }
+  void setName(const std::string& name)
+  {
+    _name = name;
+    ++_revision;
+  }
+  std::uint64_t revision() const { return _revision; }
+  void markChanged() { ++_revision; }
   const LibertyPort* libertyPort(const LibertyLibrary& liberty, const Pin& pin) const;
   TransType launchClockTransition(std::string_view start) const;
   bool hasHierarchyPins() const;
@@ -91,5 +98,6 @@ class Network
   std::map<std::string, Net> _nets;
   std::map<std::string, HierarchyPin> _hierarchy_pins;
   std::unordered_map<std::string, size_t> _hierarchy_indices;
+  std::uint64_t _revision = 0;
 };
 }  // namespace ista

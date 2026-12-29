@@ -311,12 +311,80 @@ void regression()
     require(clock_case.graph().points().at("g0_0:A").get_data_slew_map().empty() == is_clock,
             "sequential clock sink stopping changed");
   }
-  auto multiple_drivers = fixture(256, 2, false);
-  const auto name = multiple_drivers.network().nets().begin()->first;
-  multiple_drivers.network().nets().begin()->second.get_driver_pin_list().push_back("other");
-  multiple_drivers.parasitics().nets()[name].set_net_name(name);
-  require(detail::ArrivalLevelPlan(multiple_drivers, detail::ArrivalLevelPlan::Purpose::kSlew).workers(8) == 1,
-          "multi-driver RC did not preserve serial model re-rooting");
+  auto multiple_drivers = fixture(256, 2, true);
+  // Add a real multi-driver parasitic RC net (two active drivers feeding a
+  // shared RC tree and downstream receivers, as on INOUT/tri-state nets).
+  const auto md_net_name = "n0_0";
+  auto& md_net = multiple_drivers.network().nets().at(md_net_name);
+  const auto extra_driver = std::string("g0_1:Y");
+  md_net.get_driver_pin_list().push_back(extra_driver);
+  auto& md_parasitic = multiple_drivers.parasitics().nets().at(md_net_name);
+  ista::fixtureNodes(md_parasitic)[extra_driver].set_capacitance(.0015);
+  {
+    ParasiticResistor r;
+    r.set_source_node(extra_driver);
+    r.set_sink_node("g1_0:A");
+    r.set_resistance(55.);
+    md_parasitic.resistors().push_back(ista::fixtureResistor(md_parasitic, r));
+  }
+  // Connect extra_driver -> g1_0:A as a second net arc on md_net_name.
+  int32_t extra_src_v = -1, md_sink_v = -1;
+  for (std::size_t v = 0; v < multiple_drivers.graph().vertices().size(); ++v) {
+    if (multiple_drivers.graph().vertices()[v].get_pin_name() == extra_driver)
+      extra_src_v = static_cast<int32_t>(v);
+    if (multiple_drivers.graph().vertices()[v].get_pin_name() == "g1_0:A")
+      md_sink_v = static_cast<int32_t>(v);
+  }
+  require(extra_src_v >= 0 && md_sink_v >= 0, "failed to locate multi-driver RC vertices");
+  {
+    Arc md_arc;
+    md_arc.set_type(ArcType::kNet);
+    md_arc.set_owner_name(multiple_drivers.strings(), md_net_name);
+    md_arc.set_source_pin(multiple_drivers.strings(), extra_driver);
+    md_arc.set_sink_pin(multiple_drivers.strings(), "g1_0:A");
+    md_arc.set_source_vertex_idx(extra_src_v);
+    md_arc.set_sink_vertex_idx(md_sink_v);
+    const auto idx = multiple_drivers.graph().arcs().size();
+    multiple_drivers.graph().vertices()[extra_src_v].get_outgoing_arc_list().push_back(idx);
+    multiple_drivers.graph().vertices()[md_sink_v].get_incoming_arc_list().push_back(idx);
+    multiple_drivers.graph().arcs().push_back(std::move(md_arc));
+  }
+  const detail::ArrivalLevelPlan md_plan(multiple_drivers, detail::ArrivalLevelPlan::Purpose::kSlew);
+  require(md_plan.workers(8) > 1, "multi-driver RC net disabled parallel slew globally");
+  require(!md_plan.ownsFanout(static_cast<std::size_t>(extra_src_v)), "multi-driver RC driver must not claim exclusive fanout");
+  auto md_serial = multiple_drivers;
+  run(md_serial, 1);
+  // Confirm both drivers on the multi-driver parasitic net computed positive RC wire delay.
+  bool saw_driver0 = false, saw_driver1 = false;
+  for (auto& arc : md_serial.graph().arcs()) {
+    if (arc.get_type() == ArcType::kNet && arc.get_owner_name(md_serial.strings()) == md_net_name
+        && arc.get_sink_pin(md_serial.strings()) == "g1_0:A") {
+      const auto delay = arc.laneDelay(AnalysisType::kMax, TransType::kRise, TransType::kRise);
+      require(delay.has_value() && *delay > 0., "multi-driver RC arc missing positive wire delay");
+      if (arc.get_source_pin(md_serial.strings()) == "g0_0:Y")
+        saw_driver0 = true;
+      if (arc.get_source_pin(md_serial.strings()) == extra_driver)
+        saw_driver1 = true;
+    }
+  }
+  require(saw_driver0 && saw_driver1, "multi-driver RC fixture did not exercise both drivers");
+  for (int threads : {2, 8}) {
+    auto md_parallel = multiple_drivers;
+    run(md_parallel, threads);
+    compare(md_serial, md_parallel);
+  }
+  // Verify bidirectional INOUT-style multi-driver net (two exclusive-sink
+  // drivers on the same parasitic net) also retains parallelism and bit parity.
+  auto inout_md = fixture(256, 2, true);
+  const auto inout_name = inout_md.network().nets().begin()->first;
+  inout_md.network().nets().begin()->second.get_driver_pin_list().push_back("other");
+  inout_md.parasitics().nets()[inout_name].set_net_name(inout_name);
+  require(detail::ArrivalLevelPlan(inout_md, detail::ArrivalLevelPlan::Purpose::kSlew).workers(8) > 1,
+          "INOUT multi-driver RC net disabled parallel slew globally");
+  auto inout_serial = inout_md;
+  run(inout_serial, 1);
+  run(inout_md, 8);
+  compare(inout_serial, inout_md);
 }
 } // namespace
 

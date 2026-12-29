@@ -193,6 +193,7 @@ class BasicEnumTable {
   void clear() { _values = {}; _presence = 0; }
   template <typename Key> auto erase(Key key) { return view().erase(key); }
   template <typename Map> BasicEnumTable& operator=(const Map& map) { view().assign(map); return *this; }
+  bool operator==(const BasicEnumTable& other) const { return view().equals(other); }
   template <typename Map> bool operator==(const Map& map) const { return view().equals(map); }
  private:
   Storage _values;
