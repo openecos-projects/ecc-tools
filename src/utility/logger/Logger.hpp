@@ -32,10 +32,13 @@
 #include <vector>
 
 #include "LogLevel.hpp"
+#include "NativeOperation.hpp"
 
 namespace ecc {
 
 using Loc = std::experimental::source_location;
+
+using LoggerToolError = ecos::diag::NativeToolError;
 
 #define ECCLOG (ecc::Logger::getInst())
 
@@ -93,10 +96,9 @@ class Logger
   {
     std::string message = getString(value, args...);
     printLog(LogLevel::kError, location, value, args...);
-    // Hosts embedding ecc-tools (the Python module) set ECC_LOGGER_THROW_ON_ERROR
-    // so that errors surface as exceptions instead of terminating the host process.
-    if (std::getenv("ECC_LOGGER_THROW_ON_ERROR") != nullptr) {
-      throw std::runtime_error(message);
+    if (NativeOperation::throwOnError()) {
+      const char* fn = location.function_name();
+      throw LoggerToolError("ecc_tools.logger_error", NativeOperation::nameOr(fn ? fn : "unknown"), message);
     }
     closeLogFileStream();
     std::exit(EXIT_FAILURE);
