@@ -79,4 +79,8 @@ if(BUILD_TESTING AND UNIX)
     add_executable(test_placedb_pin_direct test_placedb_pin_direct.cpp)
     target_link_libraries(test_placedb_pin_direct PRIVATE ecc_placeopt_native)
     add_test(NAME placedb_pin_direct COMMAND test_placedb_pin_direct)
+
+    add_executable(test_placeopt_writeback_double test_placeopt_writeback_double.cpp)
+    target_link_libraries(test_placeopt_writeback_double PRIVATE ecc_placeopt_native)
+    add_test(NAME placeopt_writeback_double COMMAND test_placeopt_writeback_double)
 endif()

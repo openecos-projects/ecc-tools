@@ -315,6 +315,7 @@ python_interface::PlaceDBRoutability buildPlaceDBRoutability(const python_interf
                                                              int num_routing_grids_y);
 
 /// DataManager::write_placement_back: x/y for the first len iDB instances.
+void writePlacementBack(const std::vector<double>& x, const std::vector<double>& y);
 void writePlacementBack(const std::vector<float>& x, const std::vector<float>& y);
 
 /// PyPlaceDB::syncPlacementFromIdb: refresh movable coordinates, orientations
@@ -323,6 +324,8 @@ void syncPlacementFromIdb(python_interface::PlaceDB& geometry);
 
 /// PyPlaceDB::writeMacroPlacementBack: commit the frozen macro candidates of
 /// geometry using movable-node coordinates. Returns the number of updates.
+std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, const std::vector<double>& movable_x,
+                                    const std::vector<double>& movable_y);
 std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, const std::vector<float>& movable_x,
                                     const std::vector<float>& movable_y);
 

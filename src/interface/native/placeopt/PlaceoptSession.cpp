@@ -222,9 +222,15 @@ python_interface::PlaceDBRoutability buildPlaceDBRoutability(const python_interf
   return python_interface::PlaceDBRoutability::build(dmInst, geometry, num_routing_grids_x, num_routing_grids_y);
 }
 
-void writePlacementBack(const std::vector<float>& x, const std::vector<float>& y)
+void writePlacementBack(const std::vector<double>& x, const std::vector<double>& y)
 {
   // As ecc_py.write_placement_back: movable nodes precede fixed ones.
+  const auto len = std::min(x.size(), y.size());
+  dmInst->write_placement_back(x.data(), y.data(), len);
+}
+
+void writePlacementBack(const std::vector<float>& x, const std::vector<float>& y)
+{
   const auto len = std::min(x.size(), y.size());
   std::vector<double> xd(len);
   std::vector<double> yd(len);
@@ -232,7 +238,7 @@ void writePlacementBack(const std::vector<float>& x, const std::vector<float>& y
     xd[i] = static_cast<double>(x[i]);
     yd[i] = static_cast<double>(y[i]);
   }
-  dmInst->write_placement_back(xd.data(), yd.data(), len);
+  writePlacementBack(xd, yd);
 }
 
 void syncPlacementFromIdb(python_interface::PlaceDB& geometry)
@@ -241,8 +247,8 @@ void syncPlacementFromIdb(python_interface::PlaceDB& geometry)
 }
 
 // Same checks and conversion as PyPlaceDB::writeMacroPlacementBack.
-std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, const std::vector<float>& movable_x,
-                                    const std::vector<float>& movable_y)
+std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, const std::vector<double>& movable_x,
+                                    const std::vector<double>& movable_y)
 {
   const auto num_movable_nodes = static_cast<std::ptrdiff_t>(geometry.num_nodes - geometry.num_terminals - geometry.num_terminal_NIs);
   if (movable_x.size() != movable_y.size() || static_cast<std::ptrdiff_t>(movable_x.size()) != num_movable_nodes) {
@@ -254,21 +260,33 @@ std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, c
     if (candidate.node_id < 0 || candidate.node_id >= num_movable_nodes) {
       throw std::runtime_error("Frozen macro candidate is outside the movable node range");
     }
-    const float candidate_x = movable_x[candidate.node_id];
-    const float candidate_y = movable_y[candidate.node_id];
-    const double checked_x = static_cast<double>(candidate_x);
-    const double checked_y = static_cast<double>(candidate_y);
+    const double candidate_x = movable_x[candidate.node_id];
+    const double candidate_y = movable_y[candidate.node_id];
     if (!std::isfinite(candidate_x) || !std::isfinite(candidate_y)
-        || checked_x < static_cast<double>(std::numeric_limits<int32_t>::lowest())
-        || checked_x > static_cast<double>(std::numeric_limits<int32_t>::max())
-        || checked_y < static_cast<double>(std::numeric_limits<int32_t>::lowest())
-        || checked_y > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+        || candidate_x < static_cast<double>(std::numeric_limits<int32_t>::lowest())
+        || candidate_x > static_cast<double>(std::numeric_limits<int32_t>::max())
+        || candidate_y < static_cast<double>(std::numeric_limits<int32_t>::lowest())
+        || candidate_y > static_cast<double>(std::numeric_limits<int32_t>::max())) {
       throw std::invalid_argument("Macro placement writeback coordinates must be finite int32-compatible values");
     }
-    updates.push_back({candidate.instance_name, candidate.instance_id, static_cast<int32_t>(candidate_x), static_cast<int32_t>(candidate_y),
-                       candidate.orient});
+    updates.push_back({candidate.instance_name, candidate.instance_id, static_cast<int32_t>(candidate_x),
+                       static_cast<int32_t>(candidate_y), candidate.orient});
   }
   return dmInst->write_selected_placement_back(updates);
+}
+
+std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, const std::vector<float>& movable_x,
+                                    const std::vector<float>& movable_y)
+{
+  std::vector<double> xd(movable_x.size());
+  std::vector<double> yd(movable_y.size());
+  for (std::size_t i = 0; i < movable_x.size(); ++i) {
+    xd[i] = static_cast<double>(movable_x[i]);
+  }
+  for (std::size_t i = 0; i < movable_y.size(); ++i) {
+    yd[i] = static_cast<double>(movable_y[i]);
+  }
+  return writeMacroPlacementBack(geometry, xd, yd);
 }
 
 python_interface::SizingSummary applySizing(const python_interface::PlaceDB& geometry, const std::vector<int>& cell_ids,
