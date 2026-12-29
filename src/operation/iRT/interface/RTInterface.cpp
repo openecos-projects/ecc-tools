@@ -1336,6 +1336,7 @@ bool RTInterface::finishDetailedRouteFromResidentGr(const std::unordered_map<std
       RTUTIL.releaseMemory("SpacingOptimizer");
       ViolationReporter::initInst();
       RTVR.report();
+      RTDM.getDatabase().get_summary().vr_measured = true;
       ViolationReporter::destroyInst();
     }
   } catch (...) {
@@ -1349,6 +1350,39 @@ bool RTInterface::finishDetailedRouteFromResidentGr(const std::unordered_map<std
   RTLOG.info(Loc::current(), completed ? "Completed resident GR -> DR handoff" : "Stopped early", monitor.getStatsInfo());
   destroyRT(completed);
   return completed;
+}
+
+void RTInterface::clearLastDetailedRouteSummary()
+{
+  auto* summary = featureInst->get_summary();
+  if (summary == nullptr) {
+    return;
+  }
+  ecc_feature::RTSummary& top_rt_summary = summary->get_summary_irt();
+  top_rt_summary.vr_measured = false;
+  top_rt_summary.vr_summary = {};
+}
+
+DetailedRouteSummary RTInterface::getLastDetailedRouteSummary() const
+{
+  DetailedRouteSummary out;
+  auto* summary = featureInst->get_summary();
+  if (summary == nullptr) {
+    return out;
+  }
+  const ecc_feature::RTSummary& top_rt_summary = summary->get_summary_irt();
+  if (!top_rt_summary.vr_measured) {
+    return out;
+  }
+  const auto& vr = top_rt_summary.vr_summary;
+  out.measured = true;
+  out.within_net_violations = vr.within_net_total_violation_num > 0 ? static_cast<uint64_t>(vr.within_net_total_violation_num) : 0;
+  out.among_net_violations = vr.among_net_total_violation_num > 0 ? static_cast<uint64_t>(vr.among_net_total_violation_num) : 0;
+  out.total_violations = out.within_net_violations + out.among_net_violations;
+  out.total_vias = vr.total_via_num > 0 ? static_cast<uint64_t>(vr.total_via_num) : 0;
+  out.total_patches = vr.total_patch_num > 0 ? static_cast<uint64_t>(vr.total_patch_num) : 0;
+  out.total_wirelength_um = vr.total_wire_length;
+  return out;
 }
 
 void RTInterface::abortResidentGlobalRoute()

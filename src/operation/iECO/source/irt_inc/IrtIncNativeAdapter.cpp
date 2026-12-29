@@ -30,7 +30,13 @@ namespace ieco {
 
 namespace {
 
-bool parseRtConfigToAnyMap(const RoutingConfig& cfg, std::map<std::string, std::any>& out) {
+bool parseRtConfigToAnyMap(const RoutingConfig& cfg, const DesignView& design,
+                           std::map<std::string, std::any>& out) {
+  auto parseBoolOrInt = [](const std::string& raw) -> int {
+    if (raw == "true" || raw == "TRUE" || raw == "True") return 1;
+    if (raw == "false" || raw == "FALSE" || raw == "False") return 0;
+    return std::stoi(raw);
+  };
   if (!cfg.rt_config_file.empty()) {
     std::ifstream ifs(cfg.rt_config_file);
     if (!ifs.is_open()) return false;
@@ -39,9 +45,10 @@ bool parseRtConfigToAnyMap(const RoutingConfig& cfg, std::map<std::string, std::
     if (j.contains("RT") && j["RT"].is_object()) {
       const auto& rt = j["RT"];
       auto readStr = [&](const char* k) -> std::string {
-        if (!rt.contains(k)) return "";
+        if (!rt.contains(k) || rt[k].is_null()) return "";
         const auto& v = rt[k];
         if (v.is_string()) return v.get<std::string>();
+        if (v.is_boolean()) return v.get<bool>() ? "1" : "0";
         if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
         return "";
       };
@@ -51,15 +58,24 @@ bool parseRtConfigToAnyMap(const RoutingConfig& cfg, std::map<std::string, std::
       }
       for (const char* k : {"-thread_number", "-output_inter_result", "-enable_timing", "-output_csv"}) {
         const std::string v = readStr(k);
-        if (!v.empty()) out[k] = std::stoi(v);
+        if (!v.empty()) out[k] = parseBoolOrInt(v);
       }
     }
+  }
+  const auto& rlayers = design.routingLayers();
+  if (cfg.bottom_layer > 0 && static_cast<size_t>(cfg.bottom_layer) < rlayers.size()) {
+    out["-bottom_routing_layer"] = rlayers[static_cast<size_t>(cfg.bottom_layer)].name;
+  } else if (cfg.bottom_layer == 0 && !out.count("-bottom_routing_layer") && !rlayers.empty()) {
+    out["-bottom_routing_layer"] = rlayers[0].name;
+  }
+  if (cfg.top_layer >= 0 && static_cast<size_t>(cfg.top_layer) < rlayers.size()) {
+    out["-top_routing_layer"] = rlayers[static_cast<size_t>(cfg.top_layer)].name;
   }
   for (const auto& [k, v] : cfg.rt_overrides) {
     if (v.empty()) continue;
     if (k == "-thread_number" || k == "-output_inter_result" || k == "-enable_timing" ||
         k == "-output_csv") {
-      out[k] = std::stoi(v);
+      out[k] = parseBoolOrInt(v);
     } else {
       out[k] = v;
     }
@@ -511,7 +527,7 @@ bool IrtIncNativeAdapter::attach(const RoutingConfig& cfg) {
   if (cfg.rt_config_file.empty()) return false;
 
   std::map<std::string, std::any> cfg_map;
-  if (!parseRtConfigToAnyMap(cfg, cfg_map)) return false;
+  if (!parseRtConfigToAnyMap(cfg, design_, cfg_map)) return false;
 
   // Flush any pending DesignView edits incrementally to iDB before running real iRT PA + GR.
   design_.flushDirtyToIdb();
@@ -652,7 +668,20 @@ bool IrtIncNativeAdapter::handoffToDetailedRouter(bool run_detailed_route) {
   impl_->orig_gr_net_count = 0;
   impl_->mutated_gr_indices.clear();
 
-  return RTI.finishDetailedRouteFromResidentGr(preserved_trees, mutated);
+  last_dr_summary_ = {};
+  RTI.clearLastDetailedRouteSummary();
+  const bool ok = RTI.finishDetailedRouteFromResidentGr(preserved_trees, mutated);
+  const auto rt_sum = RTI.getLastDetailedRouteSummary();
+  if (rt_sum.measured) {
+    last_dr_summary_.measured = true;
+    last_dr_summary_.within_net_violations = rt_sum.within_net_violations;
+    last_dr_summary_.among_net_violations = rt_sum.among_net_violations;
+    last_dr_summary_.total_violations = rt_sum.total_violations;
+    last_dr_summary_.total_vias = rt_sum.total_vias;
+    last_dr_summary_.total_patches = rt_sum.total_patches;
+    last_dr_summary_.total_wirelength_um = rt_sum.total_wirelength_um;
+  }
+  return ok;
 }
 
 void IrtIncNativeAdapter::detach() {

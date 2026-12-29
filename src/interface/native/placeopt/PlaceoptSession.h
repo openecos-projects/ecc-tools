@@ -458,6 +458,13 @@ struct NativeRtResult
 {
   bool ok = false;
   std::string message;
+  bool has_dr_summary = false;
+  uint64_t within_net_violations = 0;
+  uint64_t among_net_violations = 0;
+  uint64_t total_violations = 0;
+  uint64_t total_vias = 0;
+  uint64_t total_patches = 0;
+  double total_wirelength_um = 0.0;
 };
 
 /// Thin C++ wrapper invoking iRT detailed routing (initRT -> runRT -> destroyRT) on the live iDB design.

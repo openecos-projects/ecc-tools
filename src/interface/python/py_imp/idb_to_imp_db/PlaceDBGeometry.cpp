@@ -70,4 +70,22 @@ std::string IdbOrientToString(IdbOrient orient)
   }
 }
 
+std::string IdbDirectionToString(IdbConnectDirection direction)
+{
+  switch (direction) {
+    case IdbConnectDirection::kInput:
+      return "INPUT";
+    case IdbConnectDirection::kOutput:
+      return "OUTPUT";
+    case IdbConnectDirection::kOutputTriState:
+      return "OUTPUT_TRISTATE";
+    case IdbConnectDirection::kInOut:
+      return "INOUT";
+    case IdbConnectDirection::kFeedThru:
+      return "FEEDTHRU";
+    default:
+      return "UNKNOWN";
+  }
+}
+
 }  // namespace python_interface

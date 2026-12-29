@@ -83,6 +83,17 @@ namespace irt {
 
 #define RTI (irt::RTInterface::getInst())
 
+struct DetailedRouteSummary
+{
+  bool measured = false;
+  uint64_t within_net_violations = 0;
+  uint64_t among_net_violations = 0;
+  uint64_t total_violations = 0;
+  uint64_t total_vias = 0;
+  uint64_t total_patches = 0;
+  double total_wirelength_um = 0.0;
+};
+
 class RTInterface
 {
  public:
@@ -102,6 +113,8 @@ class RTInterface
                                          bool netlist_or_placement_mutated);
   void abortResidentGlobalRoute();
   bool hasResidentGlobalRoute() const { return _resident_gr_active; }
+  void clearLastDetailedRouteSummary();
+  DetailedRouteSummary getLastDetailedRouteSummary() const;
   std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox);
   std::string checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps = false);
   enum class CheckpointStage : uint32_t

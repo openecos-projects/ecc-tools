@@ -80,6 +80,7 @@ struct RoutingView::Impl : public DesignEventListener {
 
   bool attached = false;
   bool use_native_irt = false;
+  DetailedRouteSummary last_dr_summary{};
   std::unique_ptr<IrtIncNativeAdapter> native_adapter;
   RoutingConfig cfg{};
 
@@ -833,6 +834,7 @@ RoutingView::~RoutingView() {
 
 bool RoutingView::attachFromGlobalRoute(const RoutingConfig& cfg) {
   detach();
+  impl_->last_dr_summary = {};
   impl_->cfg = cfg;
   impl_->dirty_nets.clear();
 
@@ -867,8 +869,10 @@ bool RoutingView::attachFromGlobalRoute(const RoutingConfig& cfg) {
 
 bool RoutingView::handoffToDetailedRouter(bool run_detailed_route) {
   if (!impl_->attached) return false;
+  impl_->last_dr_summary = {};
   if (impl_->use_native_irt && impl_->native_adapter) {
     const bool ok = impl_->native_adapter->handoffToDetailedRouter(run_detailed_route);
+    impl_->last_dr_summary = impl_->native_adapter->lastDetailedRouteSummary();
     impl_->native_adapter.reset();
     impl_->use_native_irt = false;
     impl_->attached = false;
@@ -907,6 +911,7 @@ bool RoutingView::isUsingExactEgr() const {
   return impl_->attached && impl_->use_native_irt && impl_->native_adapter &&
          impl_->native_adapter->isUsingExactEgr();
 }
+DetailedRouteSummary RoutingView::lastDetailedRouteSummary() const { return impl_->last_dr_summary; }
 
 void RoutingView::markDirtyNet(NetId net) {
   if (!impl_->attached || net == kInvalidId) return;

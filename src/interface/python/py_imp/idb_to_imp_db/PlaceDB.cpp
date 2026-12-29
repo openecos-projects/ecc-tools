@@ -523,7 +523,8 @@ PlaceDB PlaceDB::build(idm::DataManager* db, const PlaceDBOptions& options)
     }
     for (IdbPin* pin : net->get_instance_pin_list()->get_pin_list()) {
       IdbInstance* node = pin->get_instance();
-      out.pin_direct.push_back(IdbOrientToString(node->get_orient()));
+      IdbTerm* term = pin->get_term();
+      out.pin_direct.push_back(term != nullptr ? IdbDirectionToString(term->get_direction()) : "UNKNOWN");
       // for fixed macros with multiple boxes, put all pins to the first one
       std::string temp_name = node->get_name();
       assert(mNode2PyNondeID.count(temp_name));
@@ -543,7 +544,8 @@ PlaceDB PlaceDB::build(idm::DataManager* db, const PlaceDBOptions& options)
 
     for (IdbPin* pin : net->get_io_pins()->get_pin_list()) {
       std::string io_pin_name = pin->get_pin_name();
-      out.pin_direct.push_back("R0");
+      IdbTerm* term = pin->get_term();
+      out.pin_direct.push_back(term != nullptr ? IdbDirectionToString(term->get_direction()) : "UNKNOWN");
       assert(mNode2PyNondeID.count(io_pin_name));
       index_type new_node_id = mNode2PyNondeID[io_pin_name];
       out.pin_offset_x.push_back(0);
@@ -719,8 +721,8 @@ void PlaceDB::syncPlacementFromIdb(idm::DataManager* db)
           pin_offset_x[static_cast<std::size_t>(pin_id)] = pin_coord->get_x() - inst_coord->get_x();
           pin_offset_y[static_cast<std::size_t>(pin_id)] = pin_coord->get_y() - inst_coord->get_y();
         }
-        if (static_cast<std::size_t>(pin_id) < pin_direct.size()) {
-          pin_direct[static_cast<std::size_t>(pin_id)] = orient_str;
+        if (static_cast<std::size_t>(pin_id) < pin_direct.size() && pin != nullptr && pin->get_term() != nullptr) {
+          pin_direct[static_cast<std::size_t>(pin_id)] = IdbDirectionToString(pin->get_term()->get_direction());
         }
       }
     }

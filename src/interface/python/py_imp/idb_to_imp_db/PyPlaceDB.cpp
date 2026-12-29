@@ -593,7 +593,8 @@ void PyPlaceDB::set(idm::DataManager* db, int numRoutingGridsX, int numRoutingGr
     for (IdbPin* pin : net->get_instance_pin_list()->get_pin_list()) {
       // Pin const& pin = db.pin(i);
       IdbInstance* node = pin->get_instance();
-      pin_direct.append(pybind11::str(IdbOrientToString(node->get_orient())));
+      IdbTerm* term = pin->get_term();
+      pin_direct.append(pybind11::str(term != nullptr ? IdbDirectionToString(term->get_direction()) : "UNKNOWN"));
       // for fixed macros with multiple boxes, put all pins to the first one
       string temp_name = node->get_name();
       // if (mNode2PyNondeID.find(node->get_name()) == mNode2PyNondeID.end()
@@ -621,7 +622,8 @@ void PyPlaceDB::set(idm::DataManager* db, int numRoutingGridsX, int numRoutingGr
     for (IdbPin* pin : net->get_io_pins()->get_pin_list()) {
       // Pin const& pin = db.pin(i);
       string io_pin_name = pin->get_pin_name();
-      pin_direct.append(pybind11::str("R0"));
+      IdbTerm* term = pin->get_term();
+      pin_direct.append(pybind11::str(term != nullptr ? IdbDirectionToString(term->get_direction()) : "UNKNOWN"));
       // for fixed macros with multiple boxes, put all pins to the first one
       assert(mNode2PyNondeID.count(io_pin_name));
       index_type new_node_id = mNode2PyNondeID[io_pin_name];

@@ -55,6 +55,24 @@ std::string IdbOrientToString(IdbOrient orient)
   }
 }
 
+std::string IdbDirectionToString(idb::IdbConnectDirection direction)
+{
+  switch (direction) {
+    case idb::IdbConnectDirection::kInput:
+      return "INPUT";
+    case idb::IdbConnectDirection::kOutput:
+      return "OUTPUT";
+    case idb::IdbConnectDirection::kOutputTristate:
+      return "OUTPUT_TRISTATE";
+    case idb::IdbConnectDirection::kInOut:
+      return "INOUT";
+    case idb::IdbConnectDirection::kFeedThru:
+      return "FEEDTHRU";
+    default:
+      return "UNKNOWN";
+  }
+}
+
 void PyPlaceDB::init_routability(idm::DataManager* db, std::vector<IdbInstance*> inst_resort_list)
 {
   routing_grid_xl = xl;

@@ -74,3 +74,9 @@ add_custom_command(TARGET placedb_dump POST_BUILD
           "-DINCLUDE_DIRS=${CMAKE_CURRENT_SOURCE_DIR}|${PLACEDB_DIR}|${HOME_PLATFORM}/data_manager|${HOME_DATABASE}/data/design|${HOME_OPERATION}/iECO/include|${HOME_OPERATION}/iRT/source/module/early_router"
           -P ${PROJECT_SOURCE_DIR}/cmake/WritePlaceoptPackage.cmake
   VERBATIM)
+
+if(BUILD_TESTING AND UNIX)
+    add_executable(test_placedb_pin_direct test_placedb_pin_direct.cpp)
+    target_link_libraries(test_placedb_pin_direct PRIVATE ecc_placeopt_native)
+    add_test(NAME placedb_pin_direct COMMAND test_placedb_pin_direct)
+endif()

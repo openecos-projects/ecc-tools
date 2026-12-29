@@ -39,6 +39,7 @@ class IrtIncNativeAdapter {
   void detach();
   bool isAttached() const { return attached_; }
   bool isUsingExactEgr() const { return attached_ && exact_egr_ != nullptr; }
+  DetailedRouteSummary lastDetailedRouteSummary() const { return last_dr_summary_; }
 
   void markDirtyNet(NetId net);
   uint32_t dirtyNetCount() const;
@@ -68,6 +69,7 @@ class IrtIncNativeAdapter {
   TimingView& timing_;
   RoutingConfig cfg_{};
   bool attached_ = false;
+  DetailedRouteSummary last_dr_summary_{};
   std::unordered_set<NetId> dirty_nets_;
   std::unique_ptr<ExactEgrAdapter> exact_egr_;
   Impl* impl_ = nullptr;

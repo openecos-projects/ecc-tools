@@ -31,6 +31,16 @@ struct RouteSnapshot {
   std::vector<RouteTree3D> saved_trees;
 };
 
+struct DetailedRouteSummary {
+  bool measured = false;
+  uint64_t within_net_violations = 0;
+  uint64_t among_net_violations = 0;
+  uint64_t total_violations = 0;
+  uint64_t total_vias = 0;
+  uint64_t total_patches = 0;
+  double total_wirelength_um = 0.0;
+};
+
 struct RoutingConfig {
   int32_t gcell_pitch_dbu = 0;       // 0 => auto-derived from row height / layer pitch
   uint32_t default_track_supply = 8; // Fallback tracks per GCell edge if LEF pitch is absent
@@ -74,6 +84,7 @@ class RoutingView {
   bool isAttached() const;
   bool isUsingNativeIrt() const;
   bool isUsingExactEgr() const;
+  DetailedRouteSummary lastDetailedRouteSummary() const;
 
   // --- Incremental Dirty-Net Routing ---
   void markDirtyNet(NetId net);

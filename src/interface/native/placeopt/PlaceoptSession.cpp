@@ -1450,6 +1450,11 @@ bool buildRtConfigMap(const std::filesystem::path& config_file,
                       const std::map<std::string, std::string>& overrides,
                       std::map<std::string, std::any>& out)
 {
+  auto parseBoolOrInt = [](const std::string& raw) -> int {
+    if (raw == "true" || raw == "TRUE" || raw == "True") return 1;
+    if (raw == "false" || raw == "FALSE" || raw == "False") return 0;
+    return std::stoi(raw);
+  };
   if (!config_file.empty()) {
     std::ifstream ifs(config_file);
     if (!ifs.is_open()) {
@@ -1457,19 +1462,30 @@ bool buildRtConfigMap(const std::filesystem::path& config_file,
     }
     nlohmann::json j;
     ifs >> j;
-    for (const char* k : {"-temp_directory_path", "-bottom_routing_layer", "-top_routing_layer"}) {
-      const std::string v = ecc::getJsonData(j, {"RT", k});
-      if (!v.empty()) out[k] = v;
-    }
-    for (const char* k : {"-thread_number", "-output_inter_result", "-enable_timing", "-output_csv"}) {
-      const std::string v = ecc::getJsonData(j, {"RT", k});
-      if (!v.empty()) out[k] = std::stoi(v);
+    if (j.contains("RT") && j["RT"].is_object()) {
+      const auto& rt = j["RT"];
+      auto readScalarStr = [&](const char* k) -> std::string {
+        if (!rt.contains(k) || rt[k].is_null()) return "";
+        const auto& v = rt[k];
+        if (v.is_string()) return v.get<std::string>();
+        if (v.is_boolean()) return v.get<bool>() ? "1" : "0";
+        if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
+        return "";
+      };
+      for (const char* k : {"-temp_directory_path", "-bottom_routing_layer", "-top_routing_layer"}) {
+        const std::string v = readScalarStr(k);
+        if (!v.empty()) out[k] = v;
+      }
+      for (const char* k : {"-thread_number", "-output_inter_result", "-enable_timing", "-output_csv"}) {
+        const std::string v = readScalarStr(k);
+        if (!v.empty()) out[k] = parseBoolOrInt(v);
+      }
     }
   }
   for (const auto& [k, v] : overrides) {
     if (v.empty()) continue;
     if (k == "-thread_number" || k == "-output_inter_result" || k == "-enable_timing" || k == "-output_csv") {
-      out[k] = std::stoi(v);
+      out[k] = parseBoolOrInt(v);
     } else {
       out[k] = v;
     }
@@ -1493,11 +1509,22 @@ NativeRtResult runNativeRouting(const std::filesystem::path& config_file,
       res.message = "cannot open RT config: " + config_file.string();
       return res;
     }
+    RTI.clearLastDetailedRouteSummary();
     RTI.initRT(cfg_map);
     const bool ok = RTI.runRT();
     RTI.destroyRT();
     res.ok = ok;
     res.message = ok ? "ok" : "iRT runRT returned false";
+    const auto dr_sum = RTI.getLastDetailedRouteSummary();
+    if (dr_sum.measured) {
+      res.has_dr_summary = true;
+      res.within_net_violations = dr_sum.within_net_violations;
+      res.among_net_violations = dr_sum.among_net_violations;
+      res.total_violations = dr_sum.total_violations;
+      res.total_vias = dr_sum.total_vias;
+      res.total_patches = dr_sum.total_patches;
+      res.total_wirelength_um = dr_sum.total_wirelength_um;
+    }
   } catch (const std::exception& ex) {
     res.ok = false;
     res.message = ex.what();

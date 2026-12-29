@@ -611,11 +611,20 @@ int main() {
       check(rv.handoffToDetailedRouter(/*run_detailed_route=*/true),
             "unmutated native resident GR -> TA -> DR -> SO fast-path handoff failed");
       check(!rv.isAttached(), "unmutated handoffToDetailedRouter must detach RoutingView");
+      {
+        const auto dr_sum = rv.lastDetailedRouteSummary();
+        check(dr_sum.measured, "resident DR handoff must report measured vr_summary");
+        check(dr_sum.total_violations == dr_sum.within_net_violations + dr_sum.among_net_violations,
+              "DR summary total_violations must equal within + among");
+        check(dr_sum.total_wirelength_um > 0.0, "DR summary must report positive routed wirelength");
+      }
 
       // Re-attach, commit a move + incremental GR reroute, then commit a revert move so net iDB
       // diff is zero while RTGR was mutated — handoffToDetailedRouter must still succeed cleanly
       // without uploading stale/mismatched GR guides to TARouter.
       check(rv.attachFromGlobalRoute(native_cfg), "re-attach native iRT for revert-edit test failed");
+      check(!rv.lastDetailedRouteSummary().measured,
+            "attachFromGlobalRoute must clear stale DR summary before next DR");
       {
         const ieco::InstId b0 = dv.findInst("u_b0");
         const auto orig_loc = dv.instLocation(b0);
@@ -636,6 +645,39 @@ int main() {
       check(rv.handoffToDetailedRouter(/*run_detailed_route=*/true),
             "committed-then-reverted native GR -> TA -> DR -> SO handoff failed");
       check(!rv.isAttached(), "reverted-edit handoffToDetailedRouter must detach RoutingView");
+
+      // Verify boolean JSON values and RoutingConfig bottom_layer/top_layer forwarding to native iRT.
+      {
+        const fs::path bool_rt_json = work_dir / "rt_bool_layers.json";
+        const fs::path bool_rt_tmp = work_dir / "rt_bool_tmp";
+        fs::create_directories(bool_rt_tmp);
+        std::ostringstream oss;
+        oss << "{\n  \"RT\": {\n"
+            << "    \"-temp_directory_path\": \"" << bool_rt_tmp.string() << "\",\n"
+            << "    \"-bottom_routing_layer\": \"M1\",\n"
+            << "    \"-top_routing_layer\": \"M4\",\n"
+            << "    \"-thread_number\": 2,\n"
+            << "    \"-enable_timing\": false,\n"
+            << "    \"-output_csv\": false,\n"
+            << "    \"-output_inter_result\": false\n"
+            << "  }\n}\n";
+        writeText(bool_rt_json, oss.str());
+        ieco::RoutingConfig bounded_cfg;
+        bounded_cfg.rt_config_file = bool_rt_json.string();
+        bounded_cfg.bottom_layer = 1;  // M2
+        bounded_cfg.top_layer = 2;     // M3
+        bounded_cfg.max_overflow_iters = 2;
+        bounded_cfg.route_clock_nets = true;
+        check(rv.attachFromGlobalRoute(bounded_cfg),
+              "native iRT attach with boolean JSON flags and bottom/top layer bounds failed");
+        const auto bounded_tree = rv.netRouteTree(n1);
+        check(bounded_tree.valid(), "bounded layer native iRT must route n1");
+        for (const auto& seg : bounded_tree.segments) {
+          check(seg.layer1 >= 1 && seg.layer1 <= 2 && seg.layer2 >= 1 && seg.layer2 <= 2,
+                "native iRT GR segment escaped forwarded [M2..M3] layer bounds");
+        }
+        rv.detach();
+      }
 
       // Re-attach, commit a real ECO edit, incrementally update GR, and run the mutated handoff path
       check(rv.attachFromGlobalRoute(native_cfg), "re-attach native iRT failed");
