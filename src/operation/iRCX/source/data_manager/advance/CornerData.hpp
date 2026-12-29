@@ -19,12 +19,11 @@
 #include <stdexcept>
 
 #include "Logger.hpp"
-#include "PatternCapConfig.hpp"
 #include "ProcessTechnology.hpp"
 
 namespace ircx {
 
-namespace pattern { class PatternGrid; }
+namespace signoff { class CapLibrary; }
 
 class CornerData
 {
@@ -40,14 +39,11 @@ class CornerData
   // const getter
   const std::vector<ProcessConductor>& get_process_conductor_list() const { return _process_technology->conductors; }
   const std::vector<ProcessVia>& get_process_via_list() const { return _process_technology->vias; }
-  const std::shared_ptr<const pattern::PatternGrid>& get_pattern_grid() const { return _pattern_grid; }
-  const PatternCapConfig& get_pattern_cap_config() const { return _pattern_cap_config; }
-  PatternCapConfig& get_pattern_cap_config() { return _pattern_cap_config; }
+  const std::shared_ptr<const signoff::CapLibrary>& get_cap_library() const { return _cap_library; }
   // setter
   void set_corner_name(const std::string& corner_name) { _corner_name = corner_name; }
   void set_tmpr(double tmpr) { _tmpr = tmpr; }
-  void set_pattern_grid(std::shared_ptr<const pattern::PatternGrid> grid) { _pattern_grid = std::move(grid); }
-  void set_pattern_cap_config(const PatternCapConfig& cfg) { _pattern_cap_config = cfg; }
+  void set_cap_library(std::shared_ptr<const signoff::CapLibrary> library) { _cap_library = std::move(library); }
   void set_process_technology(std::shared_ptr<const ProcessTechnology> model)
   {
     if (!model)
@@ -60,8 +56,7 @@ class CornerData
   std::shared_ptr<const ProcessTechnology> _process_technology = std::make_shared<const ProcessTechnology>();
   std::string _corner_name;
   double _tmpr = -1.0;
-  std::shared_ptr<const pattern::PatternGrid> _pattern_grid;
-  PatternCapConfig _pattern_cap_config;
+  std::shared_ptr<const signoff::CapLibrary> _cap_library;
 };
 
 }  // namespace ircx

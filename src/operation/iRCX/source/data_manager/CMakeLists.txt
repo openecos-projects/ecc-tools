@@ -16,6 +16,7 @@ target_link_libraries(ircx_data_manager
     ircx_toolkit
     ircx_process_parser
     ircx_cap_table
+    PRIVATE ircx_field_stack
 )
 
 target_include_directories(ircx_data_manager

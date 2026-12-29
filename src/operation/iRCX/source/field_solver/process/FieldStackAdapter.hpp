@@ -22,8 +22,8 @@ class FieldStackAdapter
   // Supports '*', '#', and '//' comments as well as conducting_layers / via_layers sections.
   static StandaloneLayerMap readLayerMapFile(const std::string& map_file_path);
 
-  // Override routing layer nominal silicon widths from a two-column width map file (<layer> <width_um>).
-  static void applyWidthMapFile(const std::string& width_map_path, FieldStack& stack);
+  // Exact, process-only identity, independent of layout aliases and temperature.
+  static std::string processFingerprint(const FieldStack& stack);
 
   // Build normalized 2D/3D FieldStack from ProcessTechnology and an online LayerTable.
   static FieldStack buildFromLayerTable(const ProcessTechnology& tech, LayerTable& layer_table);

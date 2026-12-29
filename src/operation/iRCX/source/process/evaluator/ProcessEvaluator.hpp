@@ -15,9 +15,6 @@ enum class EtchDimensions { kPlanar, kCrossSection };
 // Cross sections require subsequent thickness and sidewall finalization.
 ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType effect,
                                                              EtchDimensions dimensions = EtchDimensions::kCrossSection);
-// Grid profiles retain signed gaps for the two facing wall lookups. Check
-// the span's neighbor indices to distinguish a closed gap from an absent wire.
-ProcessResult<WireGeometryProfiles> evaluateCapacitanceGridProfiles(std::span<const WireGeometryInput> wires);
 // Resistance profiles clamp etch-closed sub-SMIN spacing gaps to contact (0.0)
 // so designs with minor drawn spacing waivers remain extractable while preserving
 // strict width validity checks.

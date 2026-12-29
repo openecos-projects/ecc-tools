@@ -53,8 +53,7 @@ endif()
 ircx_test_target(ircx_data_manager_test SOURCES RCXDataManagerTest.cpp LIBRARIES ircx_data_manager)
 ircx_test_target(ircx_utility_test SOURCES RCXUtilityTest.cpp LIBRARIES ircx_utility)
 ircx_test_target(ircx_metal_density_test SOURCES RCXMetalDensityTest.cpp LIBRARIES ircx_metal_density)
-ircx_test_target(ircx_pattern_test SOURCES RCXPatternTest.cpp LIBRARIES ircx_cap_extractor)
-foreach(suite data_manager utility metal_density pattern)
+foreach(suite data_manager utility metal_density)
   ircx_test_case(ircx_${suite}_test ircx_${suite}_test unit)
 endforeach()
 
@@ -63,25 +62,18 @@ ircx_test_target(ircx_layout_density_test SOURCES RCXLayoutDensityTest.cpp
   LIBRARIES ircx_var_processor ircx_process_parser)
 ircx_test_case(ircx_layout_density_test ircx_layout_density_test integration)
 
-ircx_test_target(ircx_grid_layer_names_test SOURCES RCXGridLayerNamesTest.cpp LIBRARIES ircx_cap_extractor)
-ircx_test_case(ircx_grid_layer_names_test ircx_grid_layer_names_test integration)
-foreach(model side_tangent polynomial)
-  ircx_test_case(ircx_nominal_table_${model} ircx_grid_layer_names_test integration ${model})
-endforeach()
-
 ircx_test_target(ircx_interface_test
   SOURCES RCXInterfaceTest.cpp RCXInterfaceCapacitanceTest.cpp RCXInterfaceSPEFTest.cpp
   LIBRARIES ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility idm spef)
 ircx_test_case(ircx_interface_test ircx_interface_test integration)
 foreach(scenario missing_database missing_lef missing_def retry_after_missing_database
     spef_gzip spef_escaping spef_writer_sections spef_writer_names density_metal multicut touching_routes interior_via pin_via_contact
-    grid_capacitive_etch grid_invalid_resistive_etch grid_expanding_resistive_etch
-    grid_invalid_capacitive_width grid_closed_capacitive_gap grid_scaled_geometry
-    grid_invalid_taper grid_partitioned_etch grid_same_net_jog grid_flush_jog grid_facing_walls)
+    signoff_capacitive_etch signoff_invalid_resistive_etch signoff_expanding_resistive_etch
+    signoff_invalid_capacitive_width signoff_closed_capacitive_gap signoff_scaled_geometry
+    signoff_invalid_taper signoff_partitioned_etch signoff_same_net_jog signoff_flush_jog signoff_facing_walls)
   ircx_test_case(ircx_interface_${scenario} ircx_interface_test integration ${scenario})
 endforeach()
-foreach(scenario grid override corners coupling overlap process_names reject_a reject_b reject_empty reject_mixed reject_v2
-    override_corners override_v2)
+foreach(scenario isolated corners coupling overlap reject_text reject_empty reject_options reject_alias wrong_process)
   ircx_test_case(ircx_interface_captab_${scenario} ircx_interface_test integration captab_${scenario})
 endforeach()
 
@@ -100,15 +92,34 @@ foreach(scenario wire_etch via_area invalid_geometry process_input logger_exit n
   ircx_test_case(ircx_resistance_${scenario} ircx_resistance_geometry_test integration ${scenario})
 endforeach()
 
+ircx_test_target(ircx_open_captab_test
+  SOURCES RCXOpenCapTabTest.cpp)
+target_include_directories(ircx_open_captab_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../source/cap_table")
+ircx_test_case(ircx_open_captab_test ircx_open_captab_test unit)
+
+ircx_test_target(ircx_signoff_cap_library_test
+  SOURCES RCXSignoffCapLibraryTest.cpp
+  LIBRARIES ircx_signoff_cap_table)
+ircx_test_case(ircx_signoff_cap_library_test ircx_signoff_cap_library_test unit)
+
+ircx_test_target(ircx_signoff_cap_accuracy_test
+  SOURCES RCXSignoffCapAccuracyTest.cpp
+  LIBRARIES ircx_interface ircx_signoff_cap_table ircx_process_parser ircx_field_stack ircx_sfs_fdm2d)
+ircx_test_case(ircx_signoff_cap_accuracy_test ircx_signoff_cap_accuracy_test integration)
+
+ircx_test_target(ircx_captab_gen_test
+  SOURCES RCXCaptabGenTest.cpp
+  LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
+ircx_test_case(ircx_captab_gen_test ircx_captab_gen_test integration)
+
 ircx_test_target(ircx_field_solver_test
   SOURCES RCXFieldSolverTest.cpp
   LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
 ircx_test_case(ircx_field_solver_test ircx_field_solver_test integration)
 
-ircx_test_target(ircx_pattern_cap_engine_test
-  SOURCES RCXPatternCapEngineTest.cpp
+ircx_test_target(ircx_signoff_cap_engine_test
+  SOURCES RCXSignoffCapEngineTest.cpp
   LIBRARIES ircx_cap_extractor ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility idm spef)
-foreach(scenario exact_cross_coverage pattern_table_green_etch process_edge_unclamped
-    retention_exact_layer config_pattern_library_dir unified_v2_bundle)
-  ircx_test_case(ircx_pattern_cap_engine_${scenario} ircx_pattern_cap_engine_test unit ${scenario})
+foreach(scenario exact_cross_coverage process_edge_unclamped end_to_end conservation topology_and_shielding)
+  ircx_test_case(ircx_signoff_cap_engine_${scenario} ircx_signoff_cap_engine_test unit ${scenario})
 endforeach()

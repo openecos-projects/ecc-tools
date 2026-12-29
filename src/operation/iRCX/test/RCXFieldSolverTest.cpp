@@ -14,6 +14,7 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -23,7 +24,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "CaptabGenerator.hpp"
 #include "DataManager.hpp"
 #include "FRWCapExtractor.hpp"
 #include "FieldStackAdapter.hpp"
@@ -31,7 +31,9 @@
 #include "ProcessReader.hpp"
 #include "RCXInterface.hpp"
 #include "Utility.hpp"
-#include "grid/PatternGrid.hpp"
+#include "signoff/CapLibraryBuilder.hpp"
+#include "signoff/CapLibraryIO.hpp"
+#include "signoff/CapResponse.hpp"
 #include "idm.h"
 #include "sfs/sfs.hpp"
 #include "../../source/field_solver/sfs/src/sfs/frw/GreenTable.hpp"
@@ -186,38 +188,67 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
   const auto map = ircx::field_solver::FieldStackAdapter::readLayerMapFile(map_path);
   const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology, &map);
 
-  ircx::field_solver::CaptabOptions opts_scaled;
-  opts_scaled.spacing_ratios = {1.0, 2.0, 4.0};
-  opts_scaled.fdm_config = sfs::fdm::FDM2DConfig::fast();
-  opts_scaled.num_threads = 2;
-  opts_scaled.apply_half_node_scale = true;
+  ircx::field_solver::signoff::CapLibraryBuildOptions options;
+  options.preset = ircx::field_solver::signoff::SamplingPreset::kFast;
+  options.fdm_config = sfs::fdm::FDM2DConfig::fast();
+  options.num_threads = 8;
+  const auto lib = ircx::field_solver::signoff::CapLibraryBuilder::build(*parsed.technology, options);
+  require(lib.header.half_node_scale == .9, "scale lost");
+  require(lib.header.process_fingerprint == ircx::field_solver::FieldStackAdapter::processFingerprint(stack),
+          "design aliases affected process fingerprint");
+  auto modified = stack;
+  auto& layer = modified.routing_layers.front();
+  auto& dielectric = modified.raw_dielectrics.front();
+  for (auto* field : {&modified.geometry_scale, &layer.z0, &layer.z1, &layer.wmin, &layer.smin, &layer.side_tangent,
+                      &layer.capacitive_etch, &dielectric.z0, &dielectric.z1, &dielectric.er}) {
+    const double saved = *field;
+    *field = std::nextafter(saved, 1000.);
+    require(lib.header.process_fingerprint != ircx::field_solver::FieldStackAdapter::processFingerprint(modified),
+            "process fingerprint lost a geometry change");
+    *field = saved;
+  }
+  require(lib.layerIndex("M1") == 0 && !lib.layerIndex("MET1"), "table must use process names");
+  const auto response = ircx::signoff::evaluateBase(lib, {{0}, .09 * stack.geometry_scale, {}, {}});
+  require(response.status == ircx::signoff::QueryStatus::kOk && response.c_ref > 0., "physical width lookup failed");
+}
 
-  const std::string out_scaled = (tmp.path() / "scaled.captab").string();
-  const auto stats = ircx::field_solver::CaptabGenerator::generateToFile(stack, opts_scaled, out_scaled);
-  require(stats.total_rows > 0 && stats.solved_patterns > 0, "CaptabGenerator must solve patterns");
+void testNativeSignoffFixture()
+{
+  const auto dir = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "native";
+  const auto parsed = ircx::readProcessFile((dir / "nominal.itf").string());
+  require(static_cast<bool>(parsed), "cannot read native test ITF");
+  const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology);
+  const auto lib = ircx::signoff::readCapLibraryFile((dir / "nominal.captab").string());
+  require(lib.layers.size() == 7 && lib.header.process_fingerprint == ircx::field_solver::FieldStackAdapter::processFingerprint(stack),
+          "regenerate nominal.captab for the current nominal.itf");
+  for (auto it = lib.axes.begin(); it != lib.axes.end(); ++it) {
+    require(std::find(lib.axes.begin(), it, *it) == it, "duplicate axes in generated library");
+  }
 
-  ircx::pattern::PatternGrid grid_scaled(out_scaled);
-  std::string qerr;
-  // Drawn width for MET1 = 0.081 / 0.9 = 0.09; drawn min spacing = 0.09
-  const auto c_drawn = grid_scaled.queryChecked("MET1", "SUBSTRATE", "-", 0.09, 0.09, 0.09, qerr);
-  require(c_drawn.has_value(), "PatternGrid lookup on MET1 failed: " + qerr);
-  require(c_drawn->ground > 0.0 && c_drawn->left > 0.0 && c_drawn->right > 0.0, "capacitances must be positive");
-  require(nearVal(c_drawn->left, c_drawn->right, 1e-4), "symmetric gaps must yield symmetric left/right coupling");
-
-  const auto c_open_left = grid_scaled.queryChecked("MET1", "SUBSTRATE", "-", 0.09, -1.0, 0.09, qerr);
-  require(c_open_left.has_value() && c_open_left->left == 0.0 && c_open_left->right > 0.0,
-          "-1 side must have zero coupling");
-
-  // Compare against unscaled silicon table: cap_drawn == 0.9 * cap_si
-  ircx::field_solver::CaptabOptions opts_si = opts_scaled;
-  opts_si.apply_half_node_scale = false;
-  const std::string out_si = (tmp.path() / "si.captab").string();
-  ircx::field_solver::CaptabGenerator::generateToFile(stack, opts_si, out_si);
-  ircx::pattern::PatternGrid grid_si(out_si);
-  const auto c_si = grid_si.queryChecked("MET1", "SUBSTRATE", "-", 0.081, 0.081, 0.081, qerr);
-  require(c_si.has_value(), "unscaled PatternGrid lookup failed: " + qerr);
-  require(nearVal(c_drawn->ground, 0.9 * c_si->ground, 1e-5), "drawn ground cap/um must equal 0.9 * silicon cap/um");
-  require(nearVal(c_drawn->left, 0.9 * c_si->left, 1e-5), "drawn left cap/um must equal 0.9 * silicon cap/um");
+  // Check independent examples with bounding planes, a reverse span of four and interior screens.
+  using ircx::signoff::ContextId;
+  using ircx::signoff::ResponseKind;
+  auto require_response = [&](ResponseKind kind, ContextId ctx) {
+    const auto* tensor = lib.findTensor(kind, ctx);
+    require(tensor != nullptr, "missing required response in generated library");
+    auto incomplete = lib;
+    incomplete.tensors.erase(incomplete.tensors.begin() + (tensor - lib.tensors.data()));
+    try {
+      incomplete.validate();
+    } catch (const std::runtime_error& error) {
+      require(std::string(error.what()).find("missing") != std::string::npos, error.what());
+      return;
+    }
+    throw std::runtime_error("incomplete signoff inventory accepted");
+  };
+  require_response(ResponseKind::kIsolated, {3, 1, 5});
+  require_response(ResponseKind::kLateralSide, {3, 1, 5});
+  require_response(ResponseKind::kLateralInteraction, {3, 1, 5});
+  require_response(ResponseKind::kLayerPair, {5, ContextId::kSubstrate, ContextId::kOpen, 1});
+  require_response(ResponseKind::kLayerPairSide, {3, 1, 5, 4});
+  require_response(ResponseKind::kLayerPairInteraction, {3, 1, 5, 4});
+  require_response(ResponseKind::kTransmission, {1, ContextId::kNone, ContextId::kNone, 5, 4});
+  require_response(ResponseKind::kTransmissionInteraction, {1, ContextId::kNone, ContextId::kNone, 5, 2, 4});
 }
 
 void testFDM3DLayeredPlates()
@@ -341,13 +372,13 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
   const std::string map_path = tmp.write("frw.map", "conducting_layers\nMET1 M1\nMET2 M2\nvia_layers\nVIA1 V1\n");
   const std::string captab_path = (tmp.path() / "frw.captab").string();
 
-  // 1. Standalone captab_gen before init_rcx
+  // 1. Standalone signoff captab_gen before init_rcx
   RCXI.useFS({{"-preset", std::string("fast")}});
   RCXI.captabGen({
+      {"-mode", std::string("signoff")},
       {"-itf", itf_path},
-      {"-map", map_path},
       {"-out", captab_path},
-      {"-ratios", std::string("1,2,4")},
+      {"-preset", std::string("fast")},
       {"-threads", std::string("2")},
   });
   require(std::filesystem::exists(captab_path), "standalone captab_gen did not produce captab file");
@@ -1169,6 +1200,7 @@ int main()
 {
   testFieldStackAdapter();
   testCaptabGeneratorAndScaling();
+  testNativeSignoffFixture();
   testFDM3DLayeredPlates();
   testFDM3DWireSlice();
   testFDM3DBoundaries();

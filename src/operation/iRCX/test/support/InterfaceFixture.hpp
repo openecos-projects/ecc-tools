@@ -37,6 +37,7 @@
 #include "Utility.hpp"
 #include "TopoBuilder.hpp"
 #include "VarProcessor.hpp"
+#include "SignoffFixture.hpp"
 #include "idm.h"
 #include "reader/SpefReader.hh"
 
@@ -60,8 +61,7 @@ class InterfaceFixture
   void prepare(bool has_lef = true, bool has_def = true)
   {
     write("mapping.map", "conducting_layers\nM1 metal1\nvia_layers\nmarker_layers\nremove_layers\nPO\nCT\n");
-    write("typical.itf", "CONDUCTOR metal1 { THICKNESS=0.1 RPSQ=0.12 }\n");
-    write("typical.captab", "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n-1 .2 0 0 0\n.2 -1 0 0 0\n.2 .2 0 0 0\n");
+    setProcess("CONDUCTOR metal1 { THICKNESS=0.1 RPSQ=0.12 }");
     write("ircx.config", R"({
       "thread_num": 1,
       "output": "output",
@@ -140,8 +140,7 @@ class InterfaceFixture
     wire->set_via(via);
     wire->set_is_via(true);
     write("mapping.map", "conducting_layers\nM1 metal1\nM2 metal2\nvia_layers\nV1 via1\nmarker_layers\nremove_layers\nPO\nCT\n");
-    write("typical.itf",
-          "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }\nCONDUCTOR metal2 { THICKNESS=.1 RPSQ=.12 }\n"
+    setProcess("CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }\nCONDUCTOR metal2 { THICKNESS=.1 RPSQ=.12 }\n"
           "VIA via1 { FROM=metal1 TO=metal2 AREA=.01 RPV=4 }\n");
   }
 
@@ -191,6 +190,11 @@ class InterfaceFixture
     fill->add_coordinate(2400, 0);
   }
 
+  void setProcess(const std::string& text)
+  {
+    writeSignoffFixture(directory() / "typical.itf", directory() / "typical.captab", text);
+  }
+
   void init()
   {
     RCXI.initRCX({{"-config", (_temporary.path() / "ircx.config").string()}});
@@ -212,8 +216,8 @@ class InterfaceFixture
   idb::IdbDefService _def_service{_lef_service.get_layout()};
 };
 
-void checkPatternGridInput(const std::string& scenario);
-void checkGridGeometry(const std::string& scenario);
+void checkSignoffInput(const std::string& scenario);
+void checkSignoffGeometry(const std::string& scenario);
 void checkPartitionedCapacitance();
 void checkSpefEscaping();
 void checkGzipSpef();
