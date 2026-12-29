@@ -684,6 +684,220 @@ int main() {
               std::to_string(elapsed_ms) + " ms)");
   }
 
+  // Mega-HFN scaling & exact-order rollback benchmark:
+  //   1) Threshold-crossing (70 -> 58 pins across kSwapPopPinThreshold=64) exact-order LIFO rollback
+  //   2) 265,000-sink 4-level buffer tree (4,369 buffers) applyBufferTree + full rollback
+  //      verifying 100% bit-exact pin order across all 265,001 pins + zero tombstone bloat,
+  //      followed by committed applyBufferTree + flushDirtyToIdb verifying raw iDB connectivity.
+  {
+    auto hfn_layout = std::make_unique<idb::IdbLayout>();
+    auto* lunits = new idb::IdbUnits();
+    lunits->set_microns_dbu(1000);
+    hfn_layout->set_units(lunits);
+    hfn_layout->initDie(0, 0, 2000000, 2000000);
+
+    auto* site = hfn_layout->get_sites()->add_site_list("core");
+    site->set_width(200);
+    site->set_height(1000);
+    site->set_type_core();
+    hfn_layout->get_sites()->set_core_site(site);
+    hfn_layout->createRow("ROW_0", "core", 0, 0, idb::IdbOrient::kN_R0, 10000, 1, 200, 0);
+
+    auto* mlist = hfn_layout->get_cell_master_list();
+    addMaster(mlist, site, "BUFX1", 400, 1000, idb::CellMasterType::kCore,
+              {{"A", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, 100, 500},
+               {"Y", idb::IdbConnectDirection::kOutput, idb::IdbConnectType::kSignal, 300, 500}});
+
+    auto hfn_design = std::make_unique<idb::IdbDesign>(hfn_layout.get());
+    hfn_design->set_design_name("ieco_mega_hfn_265k");
+    auto* dunits = new idb::IdbUnits();
+    dunits->set_microns_dbu(1000);
+    hfn_design->set_units(dunits);
+
+    constexpr int kBoundarySinks = 69;  // 70 pins total (crosses 64-pin swap-pop boundary)
+    constexpr int kMegaSinks = 265000;
+    hfn_design->get_instance_list()->init(2 + kBoundarySinks + kMegaSinks + 5000);
+
+    auto* bnd_net = hfn_design->createOrFindNet("n_bnd", idb::IdbConnectType::kSignal);
+    auto* bnd_drv = hfn_design->createInstance("u_bnd_drv", "BUFX1", idb::IdbInstanceType::kNetlist,
+                                               idb::IdbPlacementStatus::kPlaced,
+                                               idb::IdbOrient::kN_R0, 0, 0);
+    hfn_design->connectPinToNet(bnd_drv->get_pin_by_term("Y"), bnd_net);
+    for (int i = 0; i < kBoundarySinks; ++i) {
+      auto* sk = hfn_design->createInstance("u_bs_" + std::to_string(i), "BUFX1",
+                                            idb::IdbInstanceType::kNetlist,
+                                            idb::IdbPlacementStatus::kPlaced,
+                                            idb::IdbOrient::kN_R0, (i + 1) * 400, 0);
+      hfn_design->connectPinToNet(sk->get_pin_by_term("A"), bnd_net);
+    }
+
+    auto* mega_net = hfn_design->createOrFindNet("n_mega_265k", idb::IdbConnectType::kSignal);
+    auto* mega_drv = hfn_design->createInstance("u_mega_drv", "BUFX1",
+                                                idb::IdbInstanceType::kNetlist,
+                                                idb::IdbPlacementStatus::kPlaced,
+                                                idb::IdbOrient::kN_R0, 0, 1000);
+    hfn_design->connectPinToNet(mega_drv->get_pin_by_term("Y"), mega_net);
+    for (int i = 0; i < kMegaSinks; ++i) {
+      auto* sk = hfn_design->createInstance("u_ms_" + std::to_string(i), "BUFX1",
+                                            idb::IdbInstanceType::kNetlist,
+                                            idb::IdbPlacementStatus::kPlaced,
+                                            idb::IdbOrient::kN_R0, (i % 4096) * 400,
+                                            2000 + (i / 4096) * 1000);
+      hfn_design->connectPinToNet(sk->get_pin_by_term("A"), mega_net);
+    }
+
+    ieco::EcoSession hfn_session;
+    auto& hdv = hfn_session.design();
+    check(hdv.attach(hfn_design.get(), hfn_layout.get()), "mega-HFN attach failed");
+    const ieco::MasterId buf_m = hdv.findMaster("BUFX1");
+    check(buf_m != ieco::kInvalidId, "mega-HFN BUFX1 missing");
+
+    // 1) Boundary crossing (70 -> 58 pins across swap-pop threshold) WITHOUT preserveNetPinOrder:
+    //    proves exact-inverse LIFO swap-restore + shift-insert restores exact pin order on its own!
+    {
+      const ieco::NetId bn = hdv.findNet("n_bnd");
+      const std::vector<ieco::PinId> orig_bnd = hdv.netPins(bn);
+      check(orig_bnd.size() == static_cast<size_t>(kBoundarySinks + 1), "bnd pin count mismatch");
+      {
+        ieco::EcoTransaction tx(hdv);
+        for (int i = 1; i <= 12; ++i) {
+          check(hdv.disconnectPin(orig_bnd[static_cast<size_t>(i * 3)]),
+                "bnd disconnect failed");
+        }
+        const ieco::InstId tmp_b = hdv.createInst("u_bnd_tmp", buf_m, {800, 0}, ieco::Orient::kN);
+        check(hdv.connectPin(hdv.findInstPin(tmp_b, "A"), bn), "bnd extra connect failed");
+        check(hdv.disconnectPin(orig_bnd[1]), "bnd second disconnect failed");
+        tx.rollback();
+      }
+      check(hdv.netPins(bn) == orig_bnd,
+            "threshold-crossing LIFO rollback failed to restore bit-exact pin order");
+    }
+
+    // 2) Build 4-level balanced tree over all 265,000 sinks: 1 -> 16 -> 256 -> 4,096 = 4,369 bufs.
+    const ieco::NetId mn = hdv.findNet("n_mega_265k");
+    const ieco::PinId m_drv_pin = hdv.netDriverPin(mn);
+    const std::vector<ieco::PinId> orig_mega_pins = hdv.netPins(mn);
+    check(orig_mega_pins.size() == static_cast<size_t>(kMegaSinks + 1),
+          "mega-HFN initial pin count mismatch");
+    std::vector<ieco::PinId> all_sinks;
+    all_sinks.reserve(kMegaSinks);
+    for (ieco::PinId p : orig_mega_pins) {
+      if (p != m_drv_pin) all_sinks.push_back(p);
+    }
+    check(all_sinks.size() == static_cast<size_t>(kMegaSinks), "mega-HFN sink count mismatch");
+
+    ieco::BufferTreePlan plan;
+    plan.net = mn;
+    // Level 0: node 0 (root) -> children 1..16
+    // Level 1: nodes 1..16   -> children 17..272
+    // Level 2: nodes 17..272 -> children 273..4368
+    // Level 3: nodes 273..4368 (4,096 leaves owning ~64-65 sinks each)
+    constexpr size_t kL1Start = 1;
+    constexpr size_t kL2Start = 1 + 16;
+    constexpr size_t kL3Start = 1 + 16 + 256;
+    constexpr size_t kL3Count = 4096;
+    constexpr size_t kTotalNodes = kL3Start + kL3Count;
+    plan.nodes.resize(kTotalNodes);
+    for (size_t i = 0; i < kTotalNodes; ++i) {
+      plan.nodes[i].master = buf_m;
+      plan.nodes[i].location = {static_cast<int32_t>((i % 256) * 1000),
+                                static_cast<int32_t>(1000 + (i / 256) * 1000)};
+    }
+    for (size_t c = 0; c < 16; ++c) plan.nodes[0].children.push_back(kL1Start + c);
+    for (size_t p = 0; p < 16; ++p) {
+      for (size_t c = 0; c < 16; ++c) {
+        plan.nodes[kL1Start + p].children.push_back(kL2Start + p * 16 + c);
+      }
+    }
+    for (size_t p = 0; p < 256; ++p) {
+      for (size_t c = 0; c < 16; ++c) {
+        plan.nodes[kL2Start + p].children.push_back(kL3Start + p * 16 + c);
+      }
+    }
+    for (size_t s = 0; s < all_sinks.size(); ++s) {
+      plan.nodes[kL3Start + (s % kL3Count)].loads.push_back(all_sinks[s]);
+    }
+
+    const uint32_t base_inst_slots = hdv.numInstSlots();
+    const uint32_t base_net_slots = hdv.numNetSlots();
+    const uint32_t base_pin_slots = hdv.numPinSlots();
+    const uint32_t base_alive_insts = hdv.aliveInstCount();
+    const uint32_t base_alive_nets = hdv.aliveNetCount();
+
+    ieco::BufferInsertionOptions naming;
+    naming.buffer_name_prefix = "mhfn_b";
+    naming.net_name_prefix = "mhfn_n";
+
+    // 2a) Trial applyBufferTree + full rollback
+    double apply_ms = 0.0;
+    double rollback_ms = 0.0;
+    {
+      ieco::EcoTransaction trial_tx(hdv);
+      const auto t_a0 = std::chrono::steady_clock::now();
+      const auto edits = hdv.applyBufferTree(plan, naming);
+      const auto t_a1 = std::chrono::steady_clock::now();
+      apply_ms = std::chrono::duration<double, std::milli>(t_a1 - t_a0).count();
+
+      check(edits.ok && edits.roots.size() == 1 && edits.insertions.size() == kTotalNodes,
+            "265k applyBufferTree trial failed");
+      check(hdv.netPins(mn).size() == 2, "265k root net should have driver + 1 root buffer input");
+      check(hdv.netDriverPin(mn) == m_drv_pin, "265k root net driver pin changed");
+      size_t leaf_sink_sum = 0;
+      for (size_t i = kL3Start; i < kTotalNodes; ++i) {
+        const auto lpins = hdv.netPins(edits.insertions[i].output_net);
+        check(lpins.size() == 1 + plan.nodes[i].loads.size(), "leaf buffer net pin count mismatch");
+        leaf_sink_sum += lpins.size() - 1;
+      }
+      check(leaf_sink_sum == static_cast<size_t>(kMegaSinks), "leaf sink sum != 265,000");
+
+      const auto t_r0 = std::chrono::steady_clock::now();
+      trial_tx.rollback();
+      const auto t_r1 = std::chrono::steady_clock::now();
+      rollback_ms = std::chrono::duration<double, std::milli>(t_r1 - t_r0).count();
+    }
+
+    check(hdv.netPins(mn) == orig_mega_pins,
+          "265k applyBufferTree rollback failed to restore bit-exact 265,001-pin order");
+    check(hdv.numInstSlots() == base_inst_slots && hdv.numNetSlots() == base_net_slots &&
+              hdv.numPinSlots() == base_pin_slots && hdv.aliveInstCount() == base_alive_insts &&
+              hdv.aliveNetCount() == base_alive_nets,
+          "265k rollback left leaked slots or count mismatch");
+    check(hdv.netDriverPin(mn) == m_drv_pin, "265k driver pin mismatch after rollback");
+
+    // 2b) Committed applyBufferTree + flushDirtyToIdb
+    const auto t_c0 = std::chrono::steady_clock::now();
+    const auto commit_edits = hdv.applyBufferTree(plan, naming);
+    const auto t_c1 = std::chrono::steady_clock::now();
+    const double commit_apply_ms = std::chrono::duration<double, std::milli>(t_c1 - t_c0).count();
+    check(commit_edits.ok && commit_edits.insertions.size() == kTotalNodes,
+          "265k committed applyBufferTree failed");
+
+    std::vector<std::string> flushed_hfn_nets;
+    const auto t_f0 = std::chrono::steady_clock::now();
+    check(hdv.flushDirtyToIdb(&flushed_hfn_nets), "265k flushDirtyToIdb failed");
+    const auto t_f1 = std::chrono::steady_clock::now();
+    const double flush_ms = std::chrono::duration<double, std::milli>(t_f1 - t_f0).count();
+
+    check(flushed_hfn_nets.size() == kTotalNodes + 1, "265k flushed dirty net count mismatch");
+    check(mega_net->get_instance_pin_list()->get_pin_num() == 2,
+          "265k raw iDB root net pin count mismatch after flush");
+    size_t raw_leaf_sinks = 0;
+    for (size_t i = kL3Start; i < kTotalNodes; ++i) {
+      auto* raw_ln = hdv.rawIdbNet(commit_edits.insertions[i].output_net);
+      check(raw_ln != nullptr, "265k leaf net missing in raw iDB");
+      raw_leaf_sinks += raw_ln->get_instance_pin_list()->get_pin_num() - 1;
+    }
+    check(raw_leaf_sinks == static_cast<size_t>(kMegaSinks),
+          "265k raw iDB leaf sink total mismatch");
+
+    std::cout << "mega_hfn_265k_4level_4369buf: trial_apply=" << apply_ms
+              << " ms, rollback=" << rollback_ms << " ms, commit_apply=" << commit_apply_ms
+              << " ms, flush_idb=" << flush_ms << " ms\n";
+    check(apply_ms < 2000.0 && rollback_ms < 2000.0 && commit_apply_ms < 2000.0 &&
+              flush_ms < 5000.0,
+          "265k applyBufferTree / rollback / flush exceeded linear scaling budget");
+  }
+
   std::cout << "ieco_idb_eco_test PASSED\n";
   return 0;
 }

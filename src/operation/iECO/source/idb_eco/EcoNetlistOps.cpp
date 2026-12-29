@@ -7,8 +7,29 @@ namespace ieco {
 // Internal Raw Pin Connect / Disconnect (used by forward ops & LIFO rollback)
 // ============================================================================
 
+void DesignView::Impl::recomputeNetDriver(NetId nid) {
+  if (nid >= nets.size()) return;
+  auto& nr = nets[nid];
+  PinId inst_drv = kInvalidId;
+  PinId io_drv = kInvalidId;
+  for (PinId pid : nr.pins) {
+    if (!isValidPin(pid)) continue;
+    const auto& p = pins[pid];
+    if (!p.is_io && p.dir == PinDir::kOutput) {
+      inst_drv = pid;
+      break;
+    }
+    if (p.is_io && (p.dir == PinDir::kInput || p.dir == PinDir::kInout) &&
+        io_drv == kInvalidId) {
+      io_drv = pid;
+    }
+  }
+  nr.cached_driver = (inst_drv != kInvalidId) ? inst_drv : io_drv;
+  nr.driver_cache_valid = true;
+}
+
 bool DesignView::Impl::rawConnectPin(PinId pid, NetId nid, EventBus& bus, bool record_undo,
-                                     std::optional<uint32_t> insert_idx) {
+                                     std::optional<uint32_t> insert_idx, bool swap_restore) {
   if (!isValidPin(pid) || !isValidNet(nid)) return false;
   auto& pr = pins[pid];
   if (pr.net_id == nid) return true;
@@ -16,10 +37,52 @@ bool DesignView::Impl::rawConnectPin(PinId pid, NetId nid, EventBus& bus, bool r
     if (!rawDisconnectPin(pid, bus, record_undo)) return false;
   }
   auto& nr = nets[nid];
-  if (insert_idx.has_value() && *insert_idx <= nr.pins.size()) {
-    nr.pins.insert(nr.pins.begin() + static_cast<std::ptrdiff_t>(*insert_idx), pid);
+  if (insert_idx.has_value()) {
+    const uint32_t idx = *insert_idx;
+    if (swap_restore) {
+      // Exact O(1) LIFO inverse of swap-pop disconnect: move displaced element back to tail
+      // and place `pid` back into `idx`.
+      if (idx < nr.pins.size()) {
+        const PinId displaced = nr.pins[idx];
+        nr.pins.push_back(displaced);
+        if (displaced < pins.size()) {
+          pins[displaced].net_pin_idx = static_cast<uint32_t>(nr.pins.size() - 1);
+        }
+        nr.pins[idx] = pid;
+        pr.net_pin_idx = idx;
+      } else {
+        pr.net_pin_idx = static_cast<uint32_t>(nr.pins.size());
+        nr.pins.push_back(pid);
+      }
+    } else if (idx <= nr.pins.size()) {
+      nr.pins.insert(nr.pins.begin() + static_cast<std::ptrdiff_t>(idx), pid);
+      for (size_t i = idx; i < nr.pins.size(); ++i) {
+        const PinId moved = nr.pins[i];
+        if (moved < pins.size()) pins[moved].net_pin_idx = static_cast<uint32_t>(i);
+      }
+    } else {
+      pr.net_pin_idx = static_cast<uint32_t>(nr.pins.size());
+      nr.pins.push_back(pid);
+    }
+    if ((!pr.is_io && pr.dir == PinDir::kOutput) ||
+        (pr.is_io && (pr.dir == PinDir::kInput || pr.dir == PinDir::kInout))) {
+      nr.driver_cache_valid = false;
+    }
   } else {
+    pr.net_pin_idx = static_cast<uint32_t>(nr.pins.size());
     nr.pins.push_back(pid);
+    if (nr.driver_cache_valid) {
+      if (!pr.is_io && pr.dir == PinDir::kOutput) {
+        if (nr.cached_driver == kInvalidId ||
+            (nr.cached_driver < pins.size() && pins[nr.cached_driver].is_io)) {
+          nr.cached_driver = pid;
+        }
+      } else if (pr.is_io && (pr.dir == PinDir::kInput || pr.dir == PinDir::kInout)) {
+        if (nr.cached_driver == kInvalidId) {
+          nr.cached_driver = pid;
+        }
+      }
+    }
   }
   pr.net_id = nid;
   dirty_floating_pins.erase(pid);
@@ -45,17 +108,44 @@ bool DesignView::Impl::rawDisconnectPin(PinId pid, EventBus& bus, bool record_un
   if (pr.net_id == kInvalidId) return true;
   const NetId old_net = pr.net_id;
   uint32_t old_idx = 0;
+  bool was_swap_pop = false;
   if (old_net < nets.size()) {
-    auto& vec = nets[old_net].pins;
-    auto it = std::find(vec.begin(), vec.end(), pid);
-    if (it != vec.end()) {
-      old_idx = static_cast<uint32_t>(std::distance(vec.begin(), it));
-      vec.erase(it);
+    auto& nr = nets[old_net];
+    auto& vec = nr.pins;
+    uint32_t idx = pr.net_pin_idx;
+    if (idx >= vec.size() || vec[idx] != pid) {
+      auto it = std::find(vec.begin(), vec.end(), pid);
+      idx = (it != vec.end()) ? static_cast<uint32_t>(std::distance(vec.begin(), it))
+                              : kInvalidId;
+    }
+    if (idx != kInvalidId) {
+      old_idx = idx;
+      if (vec.size() > kSwapPopPinThreshold) {
+        // O(1) swap-pop on high-fanout nets; LIFO rollback reverses via exact O(1) swap-restore.
+        was_swap_pop = true;
+        const uint32_t last = static_cast<uint32_t>(vec.size() - 1);
+        if (idx != last) {
+          const PinId moved = vec[last];
+          vec[idx] = moved;
+          if (moved < pins.size()) pins[moved].net_pin_idx = idx;
+        }
+        vec.pop_back();
+      } else {
+        vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(idx));
+        for (size_t i = idx; i < vec.size(); ++i) {
+          const PinId moved = vec[i];
+          if (moved < pins.size()) pins[moved].net_pin_idx = static_cast<uint32_t>(i);
+        }
+      }
+    }
+    if (pid == nr.cached_driver) {
+      nr.driver_cache_valid = false;
     }
     markNetDirty(old_net);
     recordTopoNet(old_net);
   }
   pr.net_id = kInvalidId;
+  pr.net_pin_idx = kInvalidId;
   dirty_floating_pins.insert(pid);
   if (record_undo) {
     if (!in_rollback && !tx_stack.empty()) {
@@ -66,6 +156,7 @@ bool DesignView::Impl::rawDisconnectPin(PinId pid, EventBus& bus, bool record_un
     cmd.id = pid;
     cmd.aux_id = old_net;
     cmd.aux_index = old_idx;
+    cmd.old_flag = was_swap_pop;
     pushUndo(std::move(cmd));
   }
   bus.emitPinDisconnected(pid, old_net);
@@ -168,6 +259,8 @@ NetId DesignView::createNet(std::string_view name, bool is_clock) {
   nr.is_clock = is_clock;
   nr.in_idb = false;
   nr.dirty_idb = true;
+  nr.cached_driver = kInvalidId;
+  nr.driver_cache_valid = true;
   impl_->name_to_net[sname] = nid;
   ++impl_->alive_net_count;
   impl_->nets.push_back(std::move(nr));
@@ -307,6 +400,9 @@ bool DesignView::replaceMaster(InstId inst, MasterId target_master) {
         pr.pin_name = t.name;
         pr.term_name = t.name;
       }
+      if (pr.dir != t.dir && pr.net_id != kInvalidId && pr.net_id < impl_->nets.size()) {
+        impl_->nets[pr.net_id].driver_cache_valid = false;
+      }
       pr.dir = t.dir;
       new_pins.push_back(pid);
       kept.insert(pid);
@@ -405,6 +501,7 @@ BufferInsertionResult DesignView::insertBuffer(NetId net, std::span<const PinId>
   std::vector<PinId> unique_loads;
   unique_loads.reserve(loads.size());
   std::unordered_set<PinId> seen;
+  seen.reserve(loads.size() * 2 + 4);
   for (PinId lp : loads) {
     if (!impl_->isValidPin(lp) || impl_->pins[lp].net_id != net || lp == driver) {
       res.status = BufferInsertionStatus::kInvalidLoad;
@@ -417,7 +514,9 @@ BufferInsertionResult DesignView::insertBuffer(NetId net, std::span<const PinId>
   }
 
   EcoTransaction tx(*this);
-  tx.preserveNetPinOrder(net);
+  if (impl_->nets[net].pins.size() <= Impl::kAutoPreservePinOrderCap) {
+    tx.preserveNetPinOrder(net);
+  }
 
   const PointDbu buf_loc = opts.location.value_or(pinLocation(driver));
   const std::string buf_name = makeUniqueInstName(opts.buffer_name_prefix);
@@ -504,8 +603,12 @@ bool DesignView::removeBuffer(InstId buf_inst) {
   if (in_has_io && out_has_io) return false;
 
   EcoTransaction tx(*this);
-  tx.preserveNetPinOrder(in_net);
-  tx.preserveNetPinOrder(out_net);
+  if (impl_->nets[in_net].pins.size() <= Impl::kAutoPreservePinOrderCap) {
+    tx.preserveNetPinOrder(in_net);
+  }
+  if (impl_->nets[out_net].pins.size() <= Impl::kAutoPreservePinOrderCap) {
+    tx.preserveNetPinOrder(out_net);
+  }
 
   const NetId survivor = (!in_has_io && out_has_io) ? out_net : in_net;
   const NetId victim = (survivor == in_net) ? out_net : in_net;
@@ -526,30 +629,41 @@ BufferTreeEdits DesignView::applyBufferTree(const BufferTreePlan& plan,
   BufferTreeEdits edits;
   if (!impl_->isValidNet(plan.net)) return edits;
 
-  EcoTransaction tx(*this);
-  tx.preserveNetPinOrder(plan.net);
-
-  if (plan.driver_replacement.has_value()) {
-    const PinId drv = netDriverPin(plan.net);
-    const InstId drv_inst = pinInst(drv);
-    if (drv_inst == kInvalidId || !replaceMaster(drv_inst, *plan.driver_replacement)) {
-      return edits;
-    }
-    edits.driver_replaced = true;
-  }
-
   const size_t n = plan.nodes.size();
   if (n == 0) {
+    EcoTransaction tx(*this);
+    if (plan.driver_replacement.has_value()) {
+      const PinId drv = netDriverPin(plan.net);
+      const InstId drv_inst = pinInst(drv);
+      if (drv_inst == kInvalidId || !replaceMaster(drv_inst, *plan.driver_replacement)) {
+        return edits;
+      }
+      edits.driver_replaced = true;
+    }
     tx.commit();
     edits.ok = true;
     return edits;
   }
 
+  if (impl_->nets[plan.net].dont_touch) return edits;
+  const PinId orig_driver = netDriverPin(plan.net);
+  if (orig_driver == kInvalidId) return edits;
+
+  // Validate tree structure, buffer masters, and direct leaf loads upfront in O(N_buf + F)
+  // so every leaf sink is moved ONCE directly from `plan.net` to its owning buffer's output net
+  // instead of O(depth * F) redundant top-down rewiring across intermediate nets.
   std::vector<uint32_t> indeg(n, 0);
+  std::vector<std::pair<uint32_t, uint32_t>> node_io_terms(n, {kInvalidId, kInvalidId});
   for (size_t i = 0; i < n; ++i) {
+    const MasterId mid = plan.nodes[i].master;
+    if (!impl_->isValidMaster(mid) || impl_->masters[mid].dont_use) return edits;
+    const uint32_t in_idx = impl_->findBufferSignalInput(mid);
+    const uint32_t out_idx = impl_->findBufferSignalOutput(mid);
+    if (in_idx == kInvalidId || out_idx == kInvalidId) return edits;
+    node_io_terms[i] = {in_idx, out_idx};
     for (size_t ch : plan.nodes[i].children) {
       if (ch >= n) return edits;
-      ++indeg[ch];
+      if (++indeg[ch] > 1) return edits;
     }
   }
   for (size_t i = 0; i < n; ++i) {
@@ -557,36 +671,120 @@ BufferTreeEdits DesignView::applyBufferTree(const BufferTreePlan& plan,
   }
   if (edits.roots.empty()) return edits;
 
-  std::vector<std::vector<PinId>> subtree_loads(n);
-  std::vector<uint8_t> state(n, 0);
-  auto gatherLoads = [&](auto&& self, size_t u) -> bool {
-    if (state[u] == 2) return true;
-    if (state[u] == 1) return false;
-    state[u] = 1;
-    std::vector<PinId> acc = plan.nodes[u].loads;
+  std::vector<std::vector<PinId>> unique_node_loads(n);
+  std::unordered_set<PinId> claimed_loads;
+  {
+    size_t total_raw_loads = 0;
+    for (size_t i = 0; i < n; ++i) total_raw_loads += plan.nodes[i].loads.size();
+    claimed_loads.reserve(total_raw_loads * 2 + 4);
+    for (size_t i = 0; i < n; ++i) {
+      const auto& raw_loads = plan.nodes[i].loads;
+      if (raw_loads.empty()) continue;
+      auto& dst = unique_node_loads[i];
+      dst.reserve(raw_loads.size());
+      std::unordered_set<PinId> local_seen;
+      if (raw_loads.size() > 8) local_seen.reserve(raw_loads.size() * 2 + 4);
+      for (PinId lp : raw_loads) {
+        if (!impl_->isValidPin(lp) || impl_->pins[lp].net_id != plan.net || lp == orig_driver) {
+          edits.roots.clear();
+          return edits;
+        }
+        if (local_seen.insert(lp).second) {
+          if (!claimed_loads.insert(lp).second) {
+            // Load claimed by two distinct tree nodes — fail cleanly like nested insertBuffer.
+            edits.roots.clear();
+            return edits;
+          }
+          dst.push_back(lp);
+        }
+      }
+    }
+  }
+
+  std::vector<uint8_t> visit_state(n, 0);
+  std::vector<uint8_t> subtree_has_loads(n, 0);
+  size_t visited_nodes = 0;
+  auto validateTree = [&](auto&& self, size_t u) -> bool {
+    if (visit_state[u] == 2) return true;
+    if (visit_state[u] == 1) return false;
+    visit_state[u] = 1;
+    ++visited_nodes;
+    bool has_load = !unique_node_loads[u].empty();
     for (size_t ch : plan.nodes[u].children) {
       if (!self(self, ch)) return false;
-      acc.insert(acc.end(), subtree_loads[ch].begin(), subtree_loads[ch].end());
+      if (subtree_has_loads[ch]) has_load = true;
     }
-    subtree_loads[u] = std::move(acc);
-    state[u] = 2;
+    if (!has_load) return false;
+    subtree_has_loads[u] = 1;
+    visit_state[u] = 2;
     return true;
   };
   for (size_t r : edits.roots) {
-    if (!gatherLoads(gatherLoads, r)) return edits;
+    if (!validateTree(validateTree, r)) {
+      edits.roots.clear();
+      return edits;
+    }
+  }
+  if (visited_nodes != n) {
+    edits.roots.clear();
+    return edits;
   }
 
+  EcoTransaction tx(*this);
+  if (impl_->nets[plan.net].pins.size() <= Impl::kAutoPreservePinOrderCap) {
+    tx.preserveNetPinOrder(plan.net);
+  }
+
+  if (plan.driver_replacement.has_value()) {
+    const InstId drv_inst = pinInst(orig_driver);
+    if (drv_inst == kInvalidId || !replaceMaster(drv_inst, *plan.driver_replacement)) {
+      edits.roots.clear();
+      return edits;
+    }
+    edits.driver_replaced = true;
+  }
+
+  const bool net_is_clk = isClockNet(plan.net);
   edits.insertions.resize(n);
-  auto buildSubtree = [&](auto&& self, size_t u, NetId cur_net) -> bool {
+  auto buildSubtree = [&](auto&& self, size_t u, NetId parent_net) -> bool {
     const auto& node = plan.nodes[u];
-    BufferInsertionOptions opts = naming;
-    opts.location = node.location;
-    auto res = insertBuffer(cur_net, subtree_loads[u], node.master, opts);
-    if (!res.ok()) return false;
-    const NetId child_net = res.output_net;
+    const auto [in_term_idx, out_term_idx] = node_io_terms[u];
+    const std::string buf_name = makeUniqueInstName(naming.buffer_name_prefix);
+    const std::string out_net_name = makeUniqueNetName(naming.net_name_prefix);
+
+    const InstId buf_inst =
+        createInst(buf_name, node.master, node.location, Orient::kN, PlacementStatus::kPlaced);
+    const NetId out_net = createNet(out_net_name, net_is_clk);
+    if (buf_inst == kInvalidId || out_net == kInvalidId) return false;
+
+    const std::string& in_term_name = impl_->masters[node.master].terms[in_term_idx].name;
+    const std::string& out_term_name = impl_->masters[node.master].terms[out_term_idx].name;
+    const PinId buf_in = findInstPin(buf_inst, in_term_name);
+    const PinId buf_out = findInstPin(buf_inst, out_term_name);
+    if (buf_in == kInvalidId || buf_out == kInvalidId) return false;
+
+    if (!connectPin(buf_in, parent_net) || !connectPin(buf_out, out_net)) return false;
+
+    const auto& direct_loads = unique_node_loads[u];
+    if (!direct_loads.empty()) {
+      impl_->nets[out_net].pins.reserve(1 + direct_loads.size() + node.children.size());
+      for (PinId lp : direct_loads) {
+        if (!disconnectPin(lp) || !connectPin(lp, out_net)) return false;
+      }
+    }
+
+    BufferInsertionResult res;
+    res.status = BufferInsertionStatus::kSuccess;
+    res.buffer = buf_inst;
+    res.input_pin = buf_in;
+    res.output_pin = buf_out;
+    res.input_net = parent_net;
+    res.output_net = out_net;
+    res.affected_nets = {parent_net, out_net};
     edits.insertions[u] = std::move(res);
+
     for (size_t ch : node.children) {
-      if (!self(self, ch, child_net)) return false;
+      if (!self(self, ch, out_net)) return false;
     }
     return true;
   };
@@ -595,6 +793,7 @@ BufferTreeEdits DesignView::applyBufferTree(const BufferTreePlan& plan,
     if (!buildSubtree(buildSubtree, r, plan.net)) {
       edits.insertions.clear();
       edits.roots.clear();
+      edits.driver_replaced = false;
       return edits;
     }
   }
@@ -674,7 +873,9 @@ InstId DesignView::cloneInst(InstId orig, std::span<const PinId> moved_loads, Po
   }
 
   EcoTransaction tx(*this);
-  tx.preserveNetPinOrder(orig_out_net);
+  if (impl_->nets[orig_out_net].pins.size() <= Impl::kAutoPreservePinOrderCap) {
+    tx.preserveNetPinOrder(orig_out_net);
+  }
 
   const std::string clone_name = makeUniqueInstName(name_prefix);
   const std::string clone_net_name = makeUniqueNetName(std::string(name_prefix) + "_net");
@@ -692,7 +893,9 @@ InstId DesignView::cloneInst(InstId orig, std::span<const PinId> moved_loads, Po
     if (orig_pin == out_pin) {
       if (!connectPin(cpin, clone_net)) return kInvalidId;
     } else if (orig_pin_net != kInvalidId) {
-      tx.preserveNetPinOrder(orig_pin_net);
+      if (impl_->nets[orig_pin_net].pins.size() <= Impl::kAutoPreservePinOrderCap) {
+        tx.preserveNetPinOrder(orig_pin_net);
+      }
       if (!connectPin(cpin, orig_pin_net)) return kInvalidId;
     }
   }

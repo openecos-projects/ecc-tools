@@ -303,20 +303,35 @@ void DesignView::Impl::loadFromIdb() {
         for (auto* p : io_pins->get_pin_list()) {
           auto pit = raw_pin_to_id.find(p);
           if (pit != raw_pin_to_id.end()) {
-            nr.pins.push_back(pit->second);
-            pins[pit->second].net_id = nid;
+            const PinId pid = pit->second;
+            pins[pid].net_pin_idx = static_cast<uint32_t>(nr.pins.size());
+            nr.pins.push_back(pid);
+            pins[pid].net_id = nid;
+            const auto& pr = pins[pid];
+            if (nr.cached_driver == kInvalidId &&
+                (pr.dir == PinDir::kInput || pr.dir == PinDir::kInout)) {
+              nr.cached_driver = pid;
+            }
           }
         }
       }
       if (auto* inst_pins = net->get_instance_pin_list()) {
+        nr.pins.reserve(nr.pins.size() + inst_pins->get_pin_list().size());
         for (auto* p : inst_pins->get_pin_list()) {
           auto pit = raw_pin_to_id.find(p);
           if (pit != raw_pin_to_id.end()) {
-            nr.pins.push_back(pit->second);
-            pins[pit->second].net_id = nid;
+            const PinId pid = pit->second;
+            pins[pid].net_pin_idx = static_cast<uint32_t>(nr.pins.size());
+            nr.pins.push_back(pid);
+            pins[pid].net_id = nid;
+            if (pins[pid].dir == PinDir::kOutput &&
+                (nr.cached_driver == kInvalidId || pins[nr.cached_driver].is_io)) {
+              nr.cached_driver = pid;
+            }
           }
         }
       }
+      nr.driver_cache_valid = true;
       name_to_net[nr.name] = nid;
       ++alive_net_count;
       nets.push_back(std::move(nr));
@@ -556,6 +571,7 @@ bool DesignView::flushDirtyToIdb(std::vector<std::string>* out_dirty_net_names,
     if (!just_created) {
       std::vector<idb::IdbPin*> desired_io;
       std::vector<idb::IdbPin*> desired_inst;
+      desired_inst.reserve(nr.pins.size());
       for (PinId pid : nr.pins) {
         if (!impl_->isValidPin(pid)) continue;
         auto* rpin = impl_->pins[pid].raw;

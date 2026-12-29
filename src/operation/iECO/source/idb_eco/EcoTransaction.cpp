@@ -182,6 +182,10 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
             if (pid < impl_->pins.size()) {
               impl_->pins[pid].alive = true;
               impl_->pins[pid].dir = dir;
+              const NetId pn = impl_->pins[pid].net_id;
+              if (pn != kInvalidId && pn < impl_->nets.size()) {
+                impl_->nets[pn].driver_cache_valid = false;
+              }
             }
           }
           for (const auto& spn : cmd.saved_pin_names) {
@@ -276,7 +280,8 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
         break;
       }
       case Impl::UndoKind::kDisconnectPin: {
-        impl_->rawConnectPin(cmd.id, cmd.aux_id, bus_, /*record_undo=*/false, cmd.aux_index);
+        impl_->rawConnectPin(cmd.id, cmd.aux_id, bus_, /*record_undo=*/false, cmd.aux_index,
+                             /*swap_restore=*/cmd.old_flag);
         break;
       }
       case Impl::UndoKind::kSetDontTouchInst: {
@@ -330,6 +335,13 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
         }
         if (valid_perm) {
           nr.pins = saved_pins;
+          for (size_t i = 0; i < nr.pins.size(); ++i) {
+            const PinId pid = nr.pins[i];
+            if (pid < impl_->pins.size()) {
+              impl_->pins[pid].net_pin_idx = static_cast<uint32_t>(i);
+            }
+          }
+          impl_->recomputeNetDriver(nid);
           impl_->markNetDirty(nid);
           impl_->recordTopoNet(nid);
           restored_nets.push_back(nid);

@@ -135,6 +135,7 @@ void OpenStaIncBackend::clearInternalState() {
   synced_net_pins_.clear();
   pin_to_sta_.clear();
   synced_pin_net_.clear();
+  synced_pin_net_pos_.clear();
   cached_pin_late_slew_.clear();
   sta_pin_to_id_.clear();
   dirty_pins_.clear();

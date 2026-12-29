@@ -571,6 +571,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   std::vector<std::vector<PinId>> synced_net_pins_;
   std::vector<sta::Pin*> pin_to_sta_;
   std::vector<NetId> synced_pin_net_;
+  std::vector<uint32_t> synced_pin_net_pos_;
   std::vector<std::array<float, 2>> cached_pin_late_slew_;
   std::unordered_map<const sta::Pin*, PinId> sta_pin_to_id_;
   std::unordered_set<PinId> dirty_pins_;

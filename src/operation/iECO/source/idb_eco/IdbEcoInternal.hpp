@@ -238,6 +238,8 @@ struct DesignView::Impl {
     bool dont_touch = false;
     bool in_idb = false;
     bool dirty_idb = false;
+    PinId cached_driver = kInvalidId;
+    bool driver_cache_valid = false;
     std::vector<PinId> pins;
   };
 
@@ -245,6 +247,7 @@ struct DesignView::Impl {
     idb::IdbPin* raw = nullptr;
     InstId inst_id = kInvalidId;
     NetId net_id = kInvalidId;
+    uint32_t net_pin_idx = kInvalidId;
     std::string pin_name;
     std::string term_name;
     PinDir dir = PinDir::kUnknown;
@@ -357,6 +360,10 @@ struct DesignView::Impl {
 
   void recordTopoInst(InstId iid) {
     ++topo_mutation_seq;
+    if (!topo_inst_log.empty() && topo_inst_log.back().second == iid) {
+      topo_inst_log.back().first = topo_mutation_seq;
+      return;
+    }
     if (topo_inst_log.size() >= kMaxTopoLogEntries) {
       const size_t drop = topo_inst_log.size() / 2;
       topo_log_base_seq = std::max(topo_log_base_seq, topo_inst_log[drop].first);
@@ -367,6 +374,10 @@ struct DesignView::Impl {
   }
   void recordTopoNet(NetId nid) {
     ++topo_mutation_seq;
+    if (!topo_net_log.empty() && topo_net_log.back().second == nid) {
+      topo_net_log.back().first = topo_mutation_seq;
+      return;
+    }
     if (topo_net_log.size() >= kMaxTopoLogEntries) {
       const size_t drop = topo_net_log.size() / 2;
       topo_log_base_seq = std::max(topo_log_base_seq, topo_net_log[drop].first);
@@ -407,9 +418,14 @@ struct DesignView::Impl {
   PointDbu computePinLocation(const PinRec& p) const;
   std::vector<std::pair<int32_t, BoxDbu>> computePinShapes(const PinRec& p) const;
 
+  static constexpr size_t kSwapPopPinThreshold = 64;
+  static constexpr size_t kAutoPreservePinOrderCap = 4096;
+
   bool rawConnectPin(PinId pid, NetId nid, EventBus& bus, bool record_undo,
-                     std::optional<uint32_t> insert_idx = std::nullopt);
+                     std::optional<uint32_t> insert_idx = std::nullopt,
+                     bool swap_restore = false);
   bool rawDisconnectPin(PinId pid, EventBus& bus, bool record_undo);
+  void recomputeNetDriver(NetId nid);
 
   PinId findBufferSignalInput(MasterId mid) const;
   PinId findBufferSignalOutput(MasterId mid) const;

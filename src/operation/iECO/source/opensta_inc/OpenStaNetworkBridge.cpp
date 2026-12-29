@@ -141,6 +141,7 @@ void OpenStaIncBackend::ensureSlotCapacities() {
   if (pin_to_sta_.size() < n_pins) {
     pin_to_sta_.resize(n_pins, nullptr);
     synced_pin_net_.resize(n_pins, kInvalidId);
+    synced_pin_net_pos_.resize(n_pins, kInvalidId);
     cached_pin_late_slew_.resize(n_pins, {kNegInf, kNegInf});
   }
 }
@@ -174,6 +175,9 @@ void OpenStaIncBackend::trimReclaimedTailSlots() {
          synced_pin_net_.back() == kInvalidId) {
     pin_to_sta_.pop_back();
     synced_pin_net_.pop_back();
+    if (synced_pin_net_pos_.size() > pin_to_sta_.size()) {
+      synced_pin_net_pos_.pop_back();
+    }
     if (cached_pin_late_slew_.size() > pin_to_sta_.size()) {
       cached_pin_late_slew_.pop_back();
     }
@@ -220,6 +224,7 @@ void OpenStaIncBackend::unbindInstancePins(InstId iid) {
       sta_pin_to_id_.erase(spin);
       pin_to_sta_[pid] = nullptr;
       synced_pin_net_[pid] = kInvalidId;
+      if (pid < synced_pin_net_pos_.size()) synced_pin_net_pos_[pid] = kInvalidId;
     }
   }
   synced_inst_pins_[iid].clear();
@@ -303,6 +308,7 @@ sta::Instance* OpenStaIncBackend::buildConcreteNetworkFromDesign(std::string_vie
       pin_to_sta_[rec.pid] = connected;
       sta_pin_to_id_[connected] = rec.pid;
       synced_pin_net_[rec.pid] = nid;
+      synced_pin_net_pos_[rec.pid] = static_cast<uint32_t>(synced_net_pins_[nid].size());
       synced_net_pins_[nid].push_back(rec.pid);
     }
   }
@@ -339,6 +345,7 @@ sta::Instance* OpenStaIncBackend::buildConcreteNetworkFromDesign(std::string_vie
           sta_pin_to_id_[connected] = pid;
         }
         synced_pin_net_[pid] = nid;
+        synced_pin_net_pos_[pid] = static_cast<uint32_t>(synced_net_pins_[nid].size());
         synced_net_pins_[nid].push_back(pid);
       }
     }
@@ -505,15 +512,27 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
 
   std::unordered_set<NetId> topo_changed_nets;
 
-  // Helper to remove pid from synced_net_pins_[old_nid]
+  // O(1) indexed swap-pop removal from synced_net_pins_[old_nid] (avoids O(F^2) std::find on
+  // mega-fanout HFN splits/rollbacks).
   auto unlinkSyncedNetPin = [&](PinId pid, NetId old_nid) {
     if (old_nid == kInvalidId || old_nid >= synced_net_pins_.size()) return;
     auto& vec = synced_net_pins_[old_nid];
-    auto it = std::find(vec.begin(), vec.end(), pid);
-    if (it != vec.end()) {
-      *it = vec.back();
+    uint32_t idx = (pid < synced_pin_net_pos_.size()) ? synced_pin_net_pos_[pid] : kInvalidId;
+    if (idx >= vec.size() || vec[idx] != pid) {
+      auto it = std::find(vec.begin(), vec.end(), pid);
+      idx = (it != vec.end()) ? static_cast<uint32_t>(std::distance(vec.begin(), it))
+                              : kInvalidId;
+    }
+    if (idx != kInvalidId) {
+      const uint32_t last = static_cast<uint32_t>(vec.size() - 1);
+      if (idx != last) {
+        const PinId moved = vec[last];
+        vec[idx] = moved;
+        if (moved < synced_pin_net_pos_.size()) synced_pin_net_pos_[moved] = idx;
+      }
       vec.pop_back();
     }
+    if (pid < synced_pin_net_pos_.size()) synced_pin_net_pos_[pid] = kInvalidId;
   };
 
   auto shouldInvalidateTopoNet = [&](NetId nid, PinId pid) -> bool {
@@ -665,6 +684,9 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       sta_->deleteNet(snet);
       any_dv_delta_applied = true;
       net_to_sta_[nid] = nullptr;
+      for (PinId old_p : synced_net_pins_[nid]) {
+        if (old_p < synced_pin_net_pos_.size()) synced_pin_net_pos_[old_p] = kInvalidId;
+      }
       synced_net_pins_[nid].clear();
       for (int c = 0; c < 2; ++c) {
         rc_trees_[c][nid].reset();
@@ -920,6 +942,9 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       }
     }
     synced_pin_net_[pid] = target_nid;
+    if (pid < synced_pin_net_pos_.size()) {
+      synced_pin_net_pos_[pid] = static_cast<uint32_t>(synced_net_pins_[target_nid].size());
+    }
     synced_net_pins_[target_nid].push_back(pid);
     any_dv_delta_applied = true;
     pin_swap_nets.insert(target_nid);
