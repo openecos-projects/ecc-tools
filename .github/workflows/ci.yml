@@ -38,6 +38,11 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
         run: |
           cmake -S . -B build -DBUILD_TESTING=ON -DECCDB_BUILD_TESTS=ON
+          cmake --build build --target native_diagnostics_test test_ifp_pdn_generator test_ifp_io_placer \
+            test_ifp_config test_lvs_data_manager test_ista_read_config test_ista_path_io_report \
+            iemir_io_ring_builder_test --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error \
+            -R '^(native_diagnostics|test_ifp_(pdn_generator|io_placer|config)|test_lvs_data_manager|ista_(read_config|path_io_report)|iemir_(io_ring_builder|window_ir_command)_test)$'
           cmake --build build --target imj_native_adapter_test imj_antenna_kernel_test imj_metal_kernel_test ifp_native_adapter_test test_ifp_phy_placer test_lvs_flow test_lvs_physical_graph test_ista_liberty_export_contract icts_eccdb_adapter_test eccdb_lvs_routed_via_test eccdb_rcx_routed_via_test eccdb_wp06b1_lef_test PlaceSessionTest --parallel 2
           ctest --test-dir build -R '^(PlaceSession(Test|RouterTest)[.]|Abstract(PinAntenna|LefExporter)Test[.]|Imj|Ifp|test_ifp_phy_placer|test_lvs_(flow|physical_graph)|ista_liberty_export_contract|NativeCtsEccdbAdapterTest|NativeCtsGeometryTest|CtsEccdbPlacementTest|RoutedViaFixture\.(Lvs|Rcx))' --output-on-failure --no-tests=error
 
@@ -82,6 +87,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install test prerequisites
+        run: |
+          dnf install -y 'dnf-command(config-manager)'
+          dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
+          dnf install -y gh git make curl tar bzip2 unzip
+
       - name: Setup Python 3.11
         run: echo "/opt/python/cp311-cp311/bin" >> "$GITHUB_PATH"
 
@@ -104,13 +115,35 @@ jobs:
           cd test
           ../.venv-test/bin/python -c 'from ecc_tools_bin import ecc_py; print(ecc_py.__file__)'
 
+      - name: Set up ICS55 v2 PDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PDK_COMMIT: 525ac37736bc43223259d853e20314f5bf60fe33
+          PDK_RELEASE_TAG: v2-2026.10.28
+        run: |
+          git init icsprout55-pdk
+          git -C icsprout55-pdk remote add origin https://github.com/openecos-projects/icsprout55-pdk.git
+          git -C icsprout55-pdk fetch --depth 1 origin "$PDK_COMMIT"
+          git -C icsprout55-pdk checkout --detach FETCH_HEAD
+          cd icsprout55-pdk
+          test "$(git rev-parse HEAD)" = "$PDK_COMMIT"
+          test "$(cat VERSION)" = ics55-v2
+          # The pinned PDK verifies both archives and extracted files.
+          gh release download "$PDK_RELEASE_TAG" --repo openecos-projects/icsprout55-pdk \
+            --pattern 'ICsprout55_SC9T_BASIC_*_liberty_nldm.tar.bz2' \
+            --pattern 'ICsprout55_SC9T_BASIC_*_gds.tar.bz2' \
+            --pattern 'ICsprout_55LLULP1225_IO_0901_gds.tar.bz2'
+          make unzip RELEASE_TAG="$PDK_RELEASE_TAG"
+
       - name: Run Python API integration tests
         working-directory: test
         env:
+          ECC_PDK_ROOT: ${{ github.workspace }}/icsprout55-pdk
           ECC_LOGGER_THROW_ON_ERROR: '1'
         run: |
           python=../.venv-test/bin/python
           export PYTHONPATH="$("$python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/ecc_tools_bin"
+          "$python" ../src/interface/python/native_diagnostics_test.py "$PYTHONPATH"
           "$python" -m pytest eccdb_python -v --maxfail=1
 
       - name: Run native EccDB Python smokes
@@ -131,7 +164,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ecc-tools-python-api-artifacts
+          name: ecc-tools-python-api-artifacts-v2
           if-no-files-found: ignore
           path: test-artifacts/
 

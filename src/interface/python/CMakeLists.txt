@@ -40,6 +40,17 @@ set_target_properties(ecc_py PROPERTIES
     INSTALL_RPATH "$ORIGIN/lib"
 )
 
+# Native SDK installs put libeccdb_core in the prefix library directory.
+# Wheels keep it alongside Tcl under ecc_tools_bin/lib.
+if(ECCDB_INSTALL_SDK)
+    include(GNUInstallDirs)
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set_property(TARGET ecc_py APPEND PROPERTY INSTALL_RPATH "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        set_property(TARGET ecc_py APPEND PROPERTY INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    endif()
+endif()
+
 install(TARGETS ecc_py
     DESTINATION ecc_tools_bin
 )
