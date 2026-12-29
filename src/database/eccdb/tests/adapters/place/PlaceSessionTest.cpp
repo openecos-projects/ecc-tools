@@ -48,6 +48,51 @@ struct ChangeObserver final : DatabaseObserver
   unsigned after = 0;
 };
 
+// Timing tests use a compatible pair of Liberty cells.
+struct BufferLibrary
+{
+  std::filesystem::path path;
+  ~BufferLibrary() { std::filesystem::remove_all(path); }
+};
+
+void writeBufferLibrary(BufferLibrary& scratch, std::string_view extra_cells = {})
+{
+  auto pattern = (std::filesystem::temp_directory_path() / "place-timing-test-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+  scratch.path = pattern;
+  const auto liberty = scratch.path / "buffers.lib";
+  {
+    std::ofstream output(liberty);
+    ASSERT_TRUE(output);
+    output << R"(library (buffers) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit (1, pf);
+  nom_voltage : 1;
+)";
+    for (const auto* cell : {"BUF1", "BUF2"}) {
+      output << "  cell (" << cell << R"() {
+    pin (A) { direction : input; capacitance : 0.02; }
+    pin (Y) {
+      direction : output;
+      function : "A";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise (scalar) { values ("0.1"); }
+        cell_fall (scalar) { values ("0.1"); }
+        rise_transition (scalar) { values ("0.04"); }
+        fall_transition (scalar) { values ("0.04"); }
+      }
+    }
+  }
+)";
+    }
+    output << extra_cells << "}\n";
+  }
+}
+
 class PlaceSessionTest : public testing::Test
 {
  protected:
@@ -77,7 +122,14 @@ class PlaceSessionTest : public testing::Test
     const auto& netlist = db->design().netlistStorage();
     connectivity.connect(netlist.findInstanceTerm(driver, "Y"), signal);
     connectivity.connect(netlist.findInstanceTerm(sink, "A"), signal);
-    session = std::make_unique<PlaceSession>(db);
+    ASSERT_NO_FATAL_FAILURE(writeBufferLibrary(buffers, R"(
+  cell (BUF_PG) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A"; }
+  }
+)"));
+    paths = {(buffers.path / "buffers.lib").string()};
+    session = std::make_unique<PlaceSession>(db, PlaceOptions{.liberty_paths = paths});
   }
 
   LibraryCellMasterId makeMaster(const std::string& name, int32_t width,
@@ -92,6 +144,8 @@ class PlaceSessionTest : public testing::Test
     return id;
   }
 
+  BufferLibrary buffers;
+  std::vector<std::string> paths;
   std::shared_ptr<ChipSession> db;
   std::unique_ptr<PlaceSession> session;
   LibrarySiteId site;
@@ -199,7 +253,7 @@ TEST_F(PlaceSessionTest, NodePinOrderDoesNotRenumberPinsAcrossRebuilds)
   connectivity.connect(netlist.findInstanceTerm(driver, "A"), input);
 
   // The master declares A before Y, but the signal net exported Y first.
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .liberty_paths = paths});
   const auto table = carrier.physicalTable();
   const auto native = session->physicalTable();
   EXPECT_EQ(column<int32_t>(native, "flat_node2pin_map"), (std::vector<int32_t>{2, 0, 1, 3}));
@@ -221,7 +275,7 @@ TEST_F(PlaceSessionTest, NodePinOrderDoesNotRenumberPinsAcrossRebuilds)
 
 TEST_F(PlaceSessionTest, TimingCarrierReordersSignalPinsOnlyAfterSuccessfulSizing)
 {
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .liberty_paths = paths});
   const auto& netlist = db->design().netlistStorage();
   const auto pin = netlist.findInstanceTerm(driver, "Y");
   const auto initial = carrier.physicalTable();
@@ -253,7 +307,7 @@ TEST_F(PlaceSessionTest, CarrierSizingPreservesSeparateSpecialNetConnections)
   ASSERT_FALSE(netlist.instanceTerm(pin).net);
   ASSERT_EQ(netlist.instanceTerm(pin).special_net, supply);
 
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .liberty_paths = paths});
   const std::array<int32_t, 1> nodes{0};
   const std::array<std::string, 1> masters{"BUF2"};
   ASSERT_EQ(carrier.applySizing(nodes, masters), 1);
@@ -273,7 +327,7 @@ TEST_F(PlaceSessionTest, RebuiltCarrierKeepsHighFanoutOrderPrivateAcrossRepeated
   // Two pins of one cell share the same net. Preserve the old terminal order
   // of both pins while leaving the other 65 connections in place.
   connectivity.connect(netlist.findInstanceTerm(sink, "Y"), signal);
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .liberty_paths = paths});
   const auto initial = carrier.physicalTable();
   const auto& names = initial->strings.at("node_names");
   const auto find_node = [&](const auto& name) { return static_cast<int32_t>(std::ranges::find(names, name) - names.begin()); };
@@ -314,7 +368,7 @@ TEST_F(PlaceSessionTest, TimingCarrierKeepsConnectionOrderWhenSplittingHighFanou
     if (i < 35)
       parent.sink_pins.push_back(name + ":A");
   }
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .liberty_paths = paths});
   const std::array<int32_t, 1> nodes{1};
   const std::array<std::string, 1> masters{"BUF2"};
   ASSERT_EQ(carrier.applySizing(nodes, masters), 1);
@@ -351,7 +405,7 @@ TEST_F(PlaceSessionTest, TimingCarrierKeepsConnectionOrderWhenSplittingHighFanou
 
 TEST_F(PlaceSessionTest, BufferRemovalKeepsPostSplitSizingPrivateUntilGlobalWriteback)
 {
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .publish_pin_order = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .publish_pin_order = true, .liberty_paths = paths});
   const std::array actions{PlaceBufferAction{.action_id = "b0",
                                               .source_net = "signal",
                                               .instance_name = "b0",
@@ -390,49 +444,32 @@ TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
   EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
 }
 
-// Timing tests use a compatible pair of Liberty cells.
-struct BufferLibrary
+TEST_F(PlaceSessionTest, BufferQualificationIsReadOnlyAndRequiresEveryMatchingLibertyCell)
 {
-  std::filesystem::path path;
-  ~BufferLibrary() { std::filesystem::remove_all(path); }
-};
-
-void writeBufferLibrary(BufferLibrary& scratch, std::string_view extra_cells = {})
-{
-  auto pattern = (std::filesystem::temp_directory_path() / "place-timing-test-XXXXXX").string();
-  ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
-  scratch.path = pattern;
-  const auto liberty = scratch.path / "buffers.lib";
-  {
-    std::ofstream output(liberty);
-    ASSERT_TRUE(output);
-    output << R"(library (buffers) {
-  delay_model : table_lookup;
-  time_unit : "1ns";
-  capacitive_load_unit (1, pf);
-  nom_voltage : 1;
-)";
-    for (const auto* cell : {"BUF1", "BUF2"}) {
-      output << "  cell (" << cell << R"() {
-    pin (A) { direction : input; capacitance : 0.02; }
-    pin (Y) {
-      direction : output;
-      function : "A";
-      timing () {
-        related_pin : "A";
-        timing_sense : positive_unate;
-        timing_type : combinational;
-        cell_rise (scalar) { values ("0.1"); }
-        cell_fall (scalar) { values ("0.1"); }
-        rise_transition (scalar) { values ("0.04"); }
-        fall_transition (scalar) { values ("0.04"); }
-      }
+  const auto before = db->context().revision();
+  PlaceBufferAction action{.action_id = "add", .source_net = "signal", .instance_name = "newbuf",
+                           .net_name = "newnet", .master = "BUF1", .sink_pins = {"sink:A"}, .driver_pin = "driver/Y"};
+  PlaceSession unqualified(db);
+  EXPECT_THROW(unqualified.validateBufferInsert(action, "other"), std::invalid_argument);
+  BufferLibrary conflict;
+  ASSERT_NO_FATAL_FAILURE(writeBufferLibrary(conflict));
+  const auto file = conflict.path / "buffers.lib";
+  std::ofstream(file) << R"(library (slow) {
+    cell (BUF1) {
+      pin (A) { direction : input; }
+      pin (Y) { direction : output; function : "!A"; }
     }
-  }
-)";
-    }
-    output << extra_cells << "}\n";
-  }
+  })";
+  PlaceSession corners(db, {.liberty_paths = {paths.front(), file.string()}});
+  EXPECT_THROW(corners.validateBufferInsert(action, "other"), std::invalid_argument);
+  EXPECT_NO_THROW(session->validateBufferInsert(action, "other"));
+  const auto& terms = db->library().masterTermStorage();
+  EXPECT_EQ(terms.masterTerm(terms.findMasterTerm(small, "A")).use, LibraryMasterTermUse::kNone);
+  action.input_pin = "Y";
+  action.output_pin = "A";
+  const std::array actions{action};
+  EXPECT_THROW(session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), std::invalid_argument);
+  EXPECT_EQ(before, db->context().revision());
 }
 
 TEST_F(PlaceSessionTest, TimingTablesRecordCompletenessBeforePadding)
@@ -840,7 +877,7 @@ TEST_F(PlaceSessionTest, BufferRemovalRollsBackDeletedChildAndPartiallyRemovedPa
   design.globalStorage().setDieArea({.boundary = {{0, 0}, {12000, 12000}}});
   const auto& netlist = design.netlistStorage();
   ConnectivityService connectivity(context);
-  session = std::make_unique<PlaceSession>(db, PlaceOptions{.publish_pin_order = true});
+  session = std::make_unique<PlaceSession>(db, PlaceOptions{.publish_pin_order = true, .liberty_paths = paths});
   const auto cell = makeMaster("BUF_PG", 150);
   const auto pg = db->library().masterTermStorage().createMasterTerm(
       cell, {.name = "VDD", .direction = LibraryMasterTermDirection::kInOut, .use = LibraryMasterTermUse::kPower});
@@ -1304,7 +1341,7 @@ TEST_F(PlaceSessionTest, GlobalWritebackPublishesCarrierOrderAcrossEdbAndDef)
     const auto leaf = instances.create({.name = "leaf" + std::to_string(i), .master = small});
     connectivity.connect(netlist.findInstanceTerm(leaf, "A"), signal);
   }
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .publish_pin_order = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .publish_pin_order = true, .liberty_paths = paths});
   const auto initial = session->physicalTable()->strings.at("pin_names");
   ASSERT_EQ(carrier.applySizing(std::array{0}, std::array<std::string, 1>{"BUF2"}), 1);
   const std::array actions{PlaceBufferAction{.action_id = "split",
@@ -1369,7 +1406,7 @@ TEST_F(PlaceSessionTest, OnlyCompleteGlobalWritesPublishPendingNetOrder)
   const auto driver_pin = netlist.findInstanceTerm(driver, "Y");
   const auto sink_pin = netlist.findInstanceTerm(sink, "A");
   const std::array x{100.0, 500.0}, y{100.0, 200.0};
-  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .publish_pin_order = true});
+  PlaceSession carrier(db, {.rebuild_timing_carrier = true, .publish_pin_order = true, .liberty_paths = paths});
   ASSERT_EQ(carrier.applyPlacement(x, y, "global"), 2);
   ASSERT_EQ(carrier.applySizing(std::array{0}, std::array<std::string, 1>{"BUF2"}), 1);
   ASSERT_EQ(carrier.applyPlacement(x, y, "preserve"), 2);

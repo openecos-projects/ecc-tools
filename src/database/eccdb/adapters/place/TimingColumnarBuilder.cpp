@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "BufferMaster.h"
 #include "TimingColumns.h"
 #include "TimingData.hpp"
 #include "adapters/common/TimingPinLocation.h"
@@ -39,7 +40,7 @@ void appendQualification(std::vector<int32_t>& valid, std::vector<int32_t>& reas
 }
 
 void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical, const TimingData& snapshot,
-                         const PlaceOptions& options)
+                         const PlaceOptions& options, const BufferMasterResolver& resolver)
 {
   const auto& pin_names = geometry.strings.at("pin_names");
   const auto& node_names = geometry.strings.at("node_names");
@@ -282,6 +283,10 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     appendTimingRow(flat_libcell_info_indices, cell.main_id, cell.size_index, cell.vt_index);
     const auto master_id = cell_masters[index] = physical.library().cellMasterStorage().findCellMaster(cell.name);
     const auto* master = master_id ? &physical.master(master_id) : nullptr;
+    const auto resolved = resolver.resolve(master_id);
+    auto& pair = table.buffer_master_pins.emplace_back();
+    if (auto* pins = std::get_if<BufferPins>(&resolved))
+      pair.emplace(pins->input, pins->output);
     flat_libcell_width.push_back(master == nullptr ? 0.0 : static_cast<double>(master->width));
     flat_libcell_height.push_back(master == nullptr ? 0.0 : static_cast<double>(master->height));
     flat_libcell_leakage.push_back(cell.leakage);
@@ -305,7 +310,7 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     bool buffer_family = true;
     for (std::size_t cell_id = begin; cell_id < end; ++cell_id) {
       const auto& cell = snapshot.lib_cells[cell_id];
-      buffer_family = buffer_family && cell.is_buffer;
+      buffer_family = buffer_family && table.buffer_master_pins[cell_id].has_value();
       const auto master_id = cell_masters[cell_id];
       const auto* master = master_id ? &physical.master(master_id) : nullptr;
       if (master == nullptr || master->width <= 0 || master->height <= 0 || (row_height != 0 && master->height != row_height)) {
@@ -683,9 +688,9 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
 }  // namespace
 
 void buildBaseTiming(PlaceTable& table, const PlaceTable& geometry, const PhysicalDesignService& physical, const ista::TimingData& snapshot,
-                     const PlaceOptions& options)
+                     const PlaceOptions& options, const BufferMasterResolver& resolver)
 {
-  buildBaseTimingImpl(table, geometry, physical, snapshot, options);
+  buildBaseTimingImpl(table, geometry, physical, snapshot, options, resolver);
 }
 
 }  // namespace eccdb

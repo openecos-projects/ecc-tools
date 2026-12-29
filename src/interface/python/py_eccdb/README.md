@@ -149,3 +149,26 @@ buffers when exported from one `PlacementArrays` object. NumPy provides the
 DLPack protocol for consumers that support read-only DLPack 1.0 exports.
 Transactions restore the design on exception. View objects resolve the current
 database state on each call.
+
+### Buffer edits
+
+Create a placement session with `{"liberty_paths": ["cells.lib"]}` for buffer
+insertion or removal. Its timing table pairs each `flat_libcell_names` entry
+with `buffer_master_pins`, either an input/output tuple or `None`. Both edits
+accept an optional pair of `buffer_input_pin_name` and `buffer_output_pin_name`.
+The compact insert format also accepts `input_pin` and `output_pin`.
+`remove_buffer_actions` accepts instance names or action dictionaries.
+
+Use `db.validate_buffer_insert(action, instance_name, input_net, output_net,
+liberty_files=["cells.lib"])` to check a proposed net split without editing
+the design. The same method on a placement session reuses its Liberty inputs.
+The result contains `ok`, `code` and `reason`. The ECO action specifies
+`action_kind="buffer_insert"`, `net_name`, `driver_pin_name`,
+`downstream_pin_names`, `buffer_master_name`, `candidate_location_x_dbu` and
+`candidate_location_y_dbu`.
+
+`db.net_pin_names(net)` returns instance and pin pairs with an empty instance
+for ports. Use `formatted=True` for the ECO wrapper's `inst/pin` and `PIN/port`
+strings. `connect_pin_to_net` moves an endpoint and accepts either an empty
+instance or `PIN` for ports. The create and delete methods for instances and
+nets return booleans. `create_inst` defaults to an unplaced instance.

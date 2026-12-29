@@ -92,6 +92,7 @@ void bindDesignViews(py::module_& module, DatabaseClass& db);
 void bindGeometryView(py::module_& module, DatabaseClass& db);
 void bindColumnar(py::module_& module, DatabaseClass& db);
 void bindFastEgr(py::module_& module);
+void bindEco(DatabaseClass& db);
 void bindPlaceSession(py::module_& module);
 void bindTools(py::module_& module, DatabaseClass& db);
 

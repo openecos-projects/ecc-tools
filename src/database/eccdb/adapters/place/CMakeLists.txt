@@ -7,6 +7,8 @@ add_library(eccdb_place_adapter
     NativePlaceTiming.cpp
     HoldTimingColumns.cpp
     SparseTimingColumns.cpp
+    BufferMaster.cpp
+    BufferInsertPlan.cpp
     PlaceMutationEngine.cpp
 )
 target_compile_features(eccdb_place_adapter PUBLIC cxx_std_20)

@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "BufferInsertPlan.h"
 #include "PlaceSession.h"
 #include "Sha256.h"
 #include "connectivity/ConnectivityService.h"
@@ -294,6 +295,8 @@ std::string PlaceSession::bufferActionDigest(std::span<const PlaceBufferAction> 
   for (const auto& a : actions) {
     json.push_back({a.action_id, a.parent_action_id, a.source_net, a.instance_name, a.net_name, a.master, a.input_pin, a.output_pin,
                     a.sink_pins, a.position.x, a.position.y});
+    if (!a.driver_pin.empty())
+      json.back().push_back(a.driver_pin);
   }
   Sha256 hash;
   hash.update(json.dump(-1, ' ', true));
@@ -309,51 +312,17 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
   const auto write = context.writeGuard();
   const PhysicalDesignService physical(context);
   auto& netlist = _db->design().netlistStorage();
-  using Sink = std::variant<DesignInstanceTermId, DesignBlockTermId>;
+  const auto resolver = bufferResolver();
+  using Sink = BufferEndpoint;
   const auto sink_key = [](const Sink& sink) { return std::pair{sink.index(), std::visit([](auto id) { return id.packed(); }, sink)}; };
-  struct Plan
-  {
-    const PlaceBufferAction* action;
-    DesignNetId source;
-    LibraryCellMasterId master;
-    std::vector<Sink> sinks;
-    std::optional<std::size_t> parent;
-  };
-  std::vector<Plan> plans;
+  std::vector<BufferInsertPlan> plans;
   std::set<std::string> instance_names, net_names;
   std::map<std::string, std::size_t> ids;
   for (const auto& action : actions) {
-    const auto net = netlist.findRegularNet(action.source_net);
-    const auto master = physical.library().cellMasterStorage().findCellMaster(action.master);
-    if (action.action_id.empty() || !ids.emplace(action.action_id, plans.size()).second || !net
-        || (netlist.net(net).flags & DesignNetFlag::kMustJoin) || !master || action.sink_pins.empty() || action.instance_name.empty()
-        || !instance_names.insert(action.instance_name).second || netlist.findInstance(action.instance_name) || action.net_name.empty()
-        || !net_names.insert(action.net_name).second || netlist.findRegularNet(action.net_name)
-        || netlist.findSpecialNet(action.net_name))
+    if (action.action_id.empty() || !ids.emplace(action.action_id, plans.size()).second || action.instance_name.empty()
+        || !instance_names.insert(action.instance_name).second || action.net_name.empty() || !net_names.insert(action.net_name).second)
       throw std::invalid_argument("invalid buffer action " + action.action_id);
-    const auto input = physical.library().masterTermStorage().findMasterTerm(master, action.input_pin);
-    const auto output = physical.library().masterTermStorage().findMasterTerm(master, action.output_pin);
-    if (!input || !output || physical.masterTerm(input).direction != LibraryMasterTermDirection::kInput
-        || physical.masterTerm(output).direction != LibraryMasterTermDirection::kOutput)
-      throw std::invalid_argument("invalid buffer input or output terminal");
-    Plan plan{&action, net, master, {}, {}};
-    for (const auto& sink : action.sink_pins) {
-      if (const auto id = netlist.findBlockTerm(sink);
-          id && netlist.blockTerm(id).net == net && netlist.blockTerm(id).direction == DesignBlockTermDirection::kOutput) {
-        plan.sinks.emplace_back(id);
-        continue;
-      }
-      const auto separator = sink.find_last_of(":/");
-      if (separator == std::string::npos)
-        throw std::invalid_argument("unknown buffer sink " + sink);
-      const auto inst = netlist.findInstance(sink.substr(0, separator));
-      const auto terminal = inst ? netlist.findInstanceTerm(inst, sink.substr(separator + 1)) : DesignInstanceTermId{};
-      if (!terminal || physical.instanceTerm(terminal).net != net
-          || physical.masterTerm(physical.instanceTerm(terminal).master_term).direction != LibraryMasterTermDirection::kInput)
-        throw std::invalid_argument("buffer sink is outside its source net " + sink);
-      plan.sinks.emplace_back(terminal);
-    }
-    plans.push_back(std::move(plan));
+    plans.push_back(planBufferInsert(physical, resolver, action));
   }
   std::vector<std::size_t> order;
   std::vector<uint8_t> state(plans.size());
@@ -444,7 +413,7 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
         const auto net = connectivity.createNet({.name = action.net_name, .use = netlist.net(source).use});
         created_nets.push_back(net);
         downstream[i] = net;
-        const auto input = netlist.findInstanceTerm(instance, action.input_pin);
+        const auto input = netlist.findInstanceTerm(instance, plan.pins.input);
         if (_options.rebuild_timing_carrier || _options.publish_pin_order) {
           // Capture each upstream net before the first detach, including a
           // branch created earlier in this batch. Append sibling inputs in order.
@@ -455,7 +424,7 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
               pins.rank.erase(pin->packed());
         }
         connectivity.connect(input, source);
-        connectivity.connect(netlist.findInstanceTerm(instance, action.output_pin), net);
+        connectivity.connect(netlist.findInstanceTerm(instance, plan.pins.output), net);
         for (const auto& sink : plan.sinks) {
           reconnect(sink, net);
           moved.emplace_back(sink, source);
@@ -715,7 +684,15 @@ struct BufferRemovalUndo
 
 std::size_t PlaceSession::removeBufferActions(std::span<const std::string> instance_names)
 {
-  if (instance_names.empty())
+  std::vector<PlaceBufferRemoval> actions;
+  for (const auto& name : instance_names)
+    actions.push_back({.instance_name = name});
+  return removeBufferActions(actions);
+}
+
+std::size_t PlaceSession::removeBufferActions(std::span<const PlaceBufferRemoval> actions)
+{
+  if (actions.empty())
     return 0;
   std::lock_guard lock(_mutex);
   auto& context = _db->context();
@@ -725,7 +702,6 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
   const auto& netlist = design.netlistStorage();
   const auto& routing = design.routingStorage();
   SavedGroups saved_groups;
-  using Direction = LibraryMasterTermDirection;
   using Use = LibraryMasterTermUse;
   struct Plan
   {
@@ -740,8 +716,10 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
   std::vector<DesignNetId> touched_nets;
   std::unordered_set<uint64_t> seen;
   std::unordered_map<uint64_t, std::size_t> drivers;
-  plans.reserve(instance_names.size());
-  for (const auto& name : instance_names) {
+  const auto resolver = bufferResolver();
+  plans.reserve(actions.size());
+  for (const auto& action : actions) {
+    const auto& name = action.instance_name;
     const auto id = netlist.findInstance(name);
     if (name.empty() || !id || !seen.insert(id.packed()).second)
       throw std::invalid_argument("missing or duplicate buffer instance " + name);
@@ -751,6 +729,9 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
         || pad(type))
       throw std::invalid_argument("cannot remove fixed, cover, macro or pad instance " + name);
 
+    if (!action.master.empty() && action.master != physical.master(inst.master).name)
+      throw std::invalid_argument("buffer master does not match instance " + name);
+    const auto pins = resolver.require(inst.master, action.input_pin, action.output_pin);
     Plan plan{.instance = id};
     for (const auto pin : netlist.instanceTerms(id)) {
       if (!netlist.contains(pin) || netlist.instanceTerm(pin).instance != id)
@@ -770,10 +751,10 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
       if (!term.net || netlist.isSpecialNet(term.net) || netlist.net(term.net).use == DesignSignalUse::kPower
           || netlist.net(term.net).use == DesignSignalUse::kGround)
         throw std::invalid_argument("buffer signal terminal requires a regular signal net on " + name);
-      if (master.direction == Direction::kInput && !plan.input) {
+      if (master.name == pins.input && !plan.input) {
         plan.input = pin;
         plan.upstream = term.net;
-      } else if (master.direction == Direction::kOutput && !plan.output) {
+      } else if (master.name == pins.output && !plan.output) {
         plan.output = pin;
         plan.downstream = term.net;
       } else {
@@ -782,6 +763,11 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
     }
     if (!plan.input || !plan.output || plan.upstream == plan.downstream)
       throw std::invalid_argument("buffer requires distinct input and output nets on " + name);
+    if ((!action.upstream.empty() && action.upstream != netlist.net(plan.upstream).name)
+        || (!action.downstream.empty() && action.downstream != netlist.net(plan.downstream).name))
+      throw std::invalid_argument("buffer net does not match instance " + name);
+    checkBufferNet(physical, plan.upstream, {}, true);
+    checkBufferNet(physical, plan.downstream);
     saved_groups.preflight(design.constraintStorage(), id, name);
     if (netlist.specialNetWildcard(plan.downstream))
       throw std::logic_error("unexpected wildcard on buffer output net on " + name);
@@ -794,14 +780,6 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
         continue;
       const auto& term = netlist.instanceTerm(pin);
       touched_instances.push_back(term.instance);
-      const auto dir = physical.masterTerm(term.master_term).direction;
-      if (dir == Direction::kOutput || dir == Direction::kOutputTriState || dir == Direction::kInOut)
-        throw std::invalid_argument("another instance drives buffer output net on " + name);
-    }
-    for (const auto port : netlist.blockTerms(plan.downstream)) {
-      const auto dir = netlist.blockTerm(port).direction;
-      if (dir != DesignBlockTermDirection::kOutput)
-        throw std::invalid_argument("buffer output net requires output ports on " + name);
     }
     drivers.emplace(plan.downstream.packed(), plans.size());
     plans.push_back(plan);
@@ -922,7 +900,7 @@ std::size_t PlaceSession::removeBufferActions(std::span<const std::string> insta
 
   publishPinOrders(next_order, retired);
   context.notifyAfter(change);
-  return instance_names.size();
+  return actions.size();
 }
 
 }  // namespace eccdb

@@ -4,12 +4,12 @@
 
 #include "adapters/place/PlaceSession.h"
 #include "bindings.h"
+#include "py_buffer_actions.h"
 
 namespace python_interface::sdk {
 namespace {
 
 using namespace py::literals;
-using eccdb::PlaceBufferAction;
 using eccdb::PlaceTable;
 
 template <class T>
@@ -58,6 +58,8 @@ py::dict exportTable(const std::shared_ptr<PlaceTable>& table)
 {
   py::dict result;
   py::capsule owner(new std::shared_ptr<PlaceTable>(table), [](void* ptr) { delete static_cast<std::shared_ptr<PlaceTable>*>(ptr); });
+  if (table->strings.contains("flat_libcell_names"))
+    result["buffer_master_pins"] = py::cast(table->buffer_master_pins);
   for (const auto& [key, value] : table->scalars)
     result[py::str(key)] = py::cast(value);
   for (const auto& [key, value] : table->strings)
@@ -91,24 +93,6 @@ py::dict exportTable(const std::shared_ptr<PlaceTable>& table)
 py::object tableNamespace(const std::shared_ptr<PlaceTable>& table)
 {
   return py::module_::import("types").attr("SimpleNamespace")(**exportTable(table));
-}
-
-std::vector<PlaceBufferAction> parseActions(const std::vector<py::dict>& actions)
-{
-  std::vector<PlaceBufferAction> result;
-  result.reserve(actions.size());
-  for (const auto& a : actions)
-    result.push_back({.action_id = a["action_id"].cast<std::string>(),
-                      .parent_action_id = option(a, "parent_action_id", std::string{}),
-                      .source_net = a["source_net"].cast<std::string>(),
-                      .instance_name = a["instance_name"].cast<std::string>(),
-                      .net_name = a["net_name"].cast<std::string>(),
-                      .master = a["master"].cast<std::string>(),
-                      .input_pin = a["input_pin"].cast<std::string>(),
-                      .output_pin = a["output_pin"].cast<std::string>(),
-                      .sink_pins = a["sink_pins"].cast<std::vector<std::string>>(),
-                      .position = {a["x"].cast<int32_t>(), a["y"].cast<int32_t>()}});
-  return result;
 }
 
 template <class T>
@@ -216,8 +200,14 @@ void bindPlaceSession(py::module_& module)
           },
           "actions"_a, "action_digest"_a)
       .def(
+          "validate_buffer_insert",
+          [](BoundSession& binding, const py::dict& action, const std::string& instance, const std::string& input,
+             const std::string& output) { return validateInsert(binding.checked(), action, instance, input, output); },
+          "action"_a, "instance_name"_a, "input_net"_a, "output_net"_a)
+      .def(
           "remove_buffer_actions",
-          [](BoundSession& binding, const std::vector<std::string>& names) {
+          [](BoundSession& binding, const py::sequence& actions) {
+            const auto names = parseRemovals(actions);
             auto& session = binding.checked();
             py::gil_scoped_release unlock;
             return session.removeBufferActions(names);

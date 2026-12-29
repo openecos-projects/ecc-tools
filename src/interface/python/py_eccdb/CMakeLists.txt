@@ -15,6 +15,8 @@ add_library(py_eccdb
     DesignModelAdapter.cpp
     py_columnar.cpp
     py_place_session.cpp
+    py_buffer_actions.cpp
+    py_eco.cpp
     py_fast_egr.cpp
     py_tools.cpp
 )

@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -19,6 +20,7 @@
 namespace eccdb {
 
 class ChipSession;
+class BufferMasterResolver;
 enum class LibraryCellMasterType : uint8_t;
 
 struct PlaceOptions
@@ -56,6 +58,7 @@ struct PlaceColumn
 using PlaceScalar = std::variant<int32_t, double, std::string>;
 struct PlaceTable
 {
+  std::vector<std::optional<std::pair<std::string, std::string>>> buffer_master_pins;
   std::map<std::string, PlaceScalar> scalars;
   std::map<std::string, std::vector<std::string>> strings;
   std::map<std::string, PlaceColumn> columns;
@@ -81,6 +84,12 @@ struct PlaceBufferAction
   std::string output_pin;
   std::vector<std::string> sink_pins;
   Point position;
+  std::string driver_pin;
+};
+
+struct PlaceBufferRemoval
+{
+  std::string instance_name, master, input_pin, output_pin, upstream, downstream;
 };
 
 class PlaceSession final : private DatabaseObserver
@@ -100,12 +109,15 @@ class PlaceSession final : private DatabaseObserver
   std::size_t applySizing(std::span<const int32_t> nodes, std::span<const std::string> masters);
   std::size_t applyBufferActions(std::span<const PlaceBufferAction> actions, const std::string& digest);
   std::size_t removeBufferActions(std::span<const std::string> instance_names);
+  std::size_t removeBufferActions(std::span<const PlaceBufferRemoval> actions);
+  void validateBufferInsert(const PlaceBufferAction& action, const std::string& input_net);
   static std::string bufferActionDigest(std::span<const PlaceBufferAction> actions);
 
  private:
   static bool macro(LibraryCellMasterType type);
   static bool pad(LibraryCellMasterType type);
   struct LibertyInputs;
+  BufferMasterResolver bufferResolver();
   void afterChange(const DatabaseChange& change) noexcept override;
   std::shared_ptr<PlaceTable> physicalTableLocked();
   std::shared_ptr<PlaceTable> buildPhysical();

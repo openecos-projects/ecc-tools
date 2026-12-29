@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "BufferMaster.h"
 #include "DataManager.hpp"
 #include "Lib.hh"
 #include "LibParserCpp.hh"
@@ -69,6 +70,20 @@ struct PlaceSession::LibertyInputs
   std::optional<ista::Parasitics> parasitics;
 };
 
+BufferMasterResolver PlaceSession::bufferResolver()
+{
+  if (!_liberty) {
+    try {
+      _liberty = std::make_shared<LibertyInputs>(_options.liberty_paths);
+    } catch (const std::invalid_argument& error) {
+      throw BufferValidationError{"LIBERTY_NOT_INITIALIZED", error.what()};
+    } catch (const std::runtime_error& error) {
+      throw BufferValidationError{"LIBERTY_NOT_INITIALIZED", error.what()};
+    }
+  }
+  return {_db->library(), _liberty->libraries};
+}
+
 std::shared_ptr<PlaceTable> PlaceSession::refreshTiming(const std::string& mode)
 {
   std::lock_guard lock(_mutex);
@@ -91,8 +106,7 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
   auto geometry = physicalTableLocked();
   if (STAI.isInitialized())
     throw std::runtime_error("another STA session is active");
-  if (!_liberty)
-    _liberty = std::make_shared<LibertyInputs>(_options.liberty_paths);
+  const auto resolver = bufferResolver();
   spef::SpefReader spef;
   if (!reuse_network && !_options.spef_path.empty()) {
     if (!spef.read(_options.spef_path))
@@ -154,7 +168,7 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
   const auto snapshot = model_only ? STAI.exportTimingModel() : STAI.exportTimingData();
   auto next = std::make_shared<PlaceTable>();
   next->scalars["timing_preparation_mode"] = model_only ? "model_only" : "complete";
-  buildBaseTiming(*next, *geometry, PhysicalDesignService(_db->context()), snapshot, _options);
+  buildBaseTiming(*next, *geometry, PhysicalDesignService(_db->context()), snapshot, _options, resolver);
   buildHoldColumns(*next, *geometry, snapshot);
   buildSparseColumns(*next, *geometry, snapshot);
   next->scalars["has_propagated_clock"] = static_cast<int32_t>(propagated);
