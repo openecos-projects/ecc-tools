@@ -1629,6 +1629,8 @@ class LibLibrary : public LibObject
 
   void set_voltage_unit_name(std::string voltage_unit_name) { _voltage_unit_name = std::move(voltage_unit_name); }
   const std::optional<std::string>& get_voltage_unit_name() const { return _voltage_unit_name; }
+  double get_voltage_unit_v_scale() const;
+  double get_internal_energy_pj_scale() const;
 
   void set_cap_unit(CapacitiveUnit cap_unit)
   {

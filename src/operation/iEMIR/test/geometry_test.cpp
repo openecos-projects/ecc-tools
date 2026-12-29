@@ -466,7 +466,7 @@ void checkOffCenterViaAndConflictingWidths()
     // Off-center via at (2000, 50) (within half-width 100): must project onto (2000, 0) with zero extra resistance.
     net.vias.push_back(PhysicalVia{"V_OFF", "MET1", "MET2", "VIA1", 1, 2, {2000, 50}, 1, 0.01, {},
                                    {{-40, -40, 40, 40}}, {{-40, -40, 40, 40}}, true});
-    net.pin_has_geometry[{1, "VDD"}] = true;
+    net.pin_connections[{1, "VDD"}] = {true, true, true};
     net.pin_shapes.push_back(PinShape{1, "VDD", 1, {5000, 0}, {4900, -100, 5100, 100}});
     design.nets.push_back(std::move(net));
 
@@ -558,7 +558,7 @@ void checkMacroViaOnlyPinContact()
     net.vias.push_back(PhysicalVia{"V4_EMPTY_BOT", "MET4", "MET5", "VIA4", 4, 5, {finger1_x + 50, stripe_y}, 2, 0.02, {},
                                    {}, {{-50, -50, 50, 50}}, true});
 
-    net.pin_has_geometry[{5458, name}] = true;
+    net.pin_connections[{5458, name}] = {true, true, true};
     net.pin_shapes.push_back(PinShape{5458, name, 4, {finger1_x, 5000}, {finger1_x - 200, 0, finger1_x + 200, 10000}});
     net.pin_shapes.push_back(PinShape{5458, name, 4, {finger2_x, 5000}, {finger2_x - 200, 0, finger2_x + 200, 10000}});
     return net;
@@ -613,7 +613,7 @@ void checkMacroViaOnlyPinContact()
     rnet.wires.push_back(WireSegment{1, "MET4", {0, 0}, {10000, 0}, 200, true});
     rnet.vias.push_back(PhysicalVia{"V_DANGLING", "MET4", "MET5", "VIA4", 1, 2, {2000, 0}, 1, 0.01, {},
                                     {{-50, -50, 50, 50}}, {{-50, -50, 50, 50}}, true});
-    rnet.pin_has_geometry[{1, "VDD"}] = true;
+    rnet.pin_connections[{1, "VDD"}] = {true, true, true};
     rnet.pin_shapes.push_back(PinShape{1, "VDD", 1, {5000, 0}, {0, -100, 10000, 100}});
     rail_design.nets.push_back(std::move(rnet));
     const PowerGrid rgrid = buildPowerGrid(rail_design, tech, {{"S0", {0, 0}, "MET4", "VDD"}}, 25.0);
@@ -638,7 +638,7 @@ void checkMacroViaOnlyPinContact()
   tnet.wires.push_back(WireSegment{4, "MET4", {0, 0}, {4000, 0}, 500, true});
   tnet.vias.push_back(PhysicalVia{"V_SRC", "MET4", "MET5", "VIA4", 4, 5, {0, 0}, 2, 0.02, {}});
   tnet.vias.push_back(PhysicalVia{"V_LOAD", "MET4", "MET5", "VIA4", 4, 5, {4000, 0}, 2, 0.02, {}});
-  tnet.pin_has_geometry[{1, "VDD"}] = true;
+  tnet.pin_connections[{1, "VDD"}] = {true, true, true};
   tnet.pin_shapes.push_back(PinShape{1, "VDD", 5, {4000, 0}, {3900, -100, 4100, 100}});
   top_design.nets.push_back(std::move(tnet));
   const PowerGrid top_grid = buildPowerGrid(top_design, tech, {{"S_TOP", {0, 0}, "MET5", "VDD"}}, 25.0);

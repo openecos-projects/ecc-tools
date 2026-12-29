@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -216,7 +217,6 @@ InstancePowerWindow parseWindow(const std::vector<std::string>& fields, ecc::Pow
 }
 
 InstancePowerRecord parseRow(const std::string& current, std::size_t number, const InstancePowerWindow& window,
-                             const std::map<std::string, std::string>& supply_ground_pins,
                              std::map<std::string, std::set<std::string>>& instance_pins)
 {
   const auto fields = splitTab(current);
@@ -225,16 +225,12 @@ InstancePowerRecord parseRow(const std::string& current, std::size_t number, con
     throw std::runtime_error("Power dataset changed at line " + std::to_string(number));
   }
   InstancePowerRecord record;
+  record.line_number = number;
   record.instance_name = trim(fields[3]);
   record.power_pin = trim(fields[4]);
   record.ground_pin = trim(fields[5]);
   if (record.instance_name.empty()) {
     throw std::runtime_error("Empty instance name at line " + std::to_string(number));
-  }
-  if (!record.power_pin.empty() && record.ground_pin.empty()) {
-    if (auto ground = supply_ground_pins.find(record.power_pin); ground != supply_ground_pins.end()) {
-      record.ground_pin = ground->second;
-    }
   }
   if (!record.ground_pin.empty() && (record.power_pin.empty() || record.power_pin == record.ground_pin)) {
     throw std::runtime_error("Invalid power/ground pin pair at line " + std::to_string(number));
@@ -250,16 +246,11 @@ InstancePowerRecord parseRow(const std::string& current, std::size_t number, con
   if (record.voltage <= 0.0 || !std::isfinite(record.averageCurrent())) {
     throw std::runtime_error("Invalid voltage or derived current at line " + std::to_string(number));
   }
-  if (!record.power_pin.empty() && record.ground_pin.empty() && record.averageCurrent() != 0.0) {
-    throw std::runtime_error("Missing return ground for " + record.instance_name + "/" + record.power_pin
-                             + ". Provide supply_ground_pins.");
-  }
   return record;
 }
 
 std::vector<InstancePowerRecord> readWindowRows(LineSource& source, const std::string& file_path,
-                                                const InstancePowerWindow& window,
-                                                const std::map<std::string, std::string>& supply_ground_pins)
+                                                const InstancePowerWindow& window)
 {
   std::vector<InstancePowerRecord> records;
   records.reserve(window.row_count);
@@ -269,7 +260,7 @@ std::vector<InstancePowerRecord> readWindowRows(LineSource& source, const std::s
     if (skipLine(line)) {
       continue;
     }
-    records.push_back(parseRow(line, source.lineNumber(), window, supply_ground_pins, instance_pins));
+    records.push_back(parseRow(line, source.lineNumber(), window, instance_pins));
   }
   if (records.size() != window.row_count) {
     throw std::runtime_error("Truncated power dataset " + file_path);
@@ -279,36 +270,21 @@ std::vector<InstancePowerRecord> readWindowRows(LineSource& source, const std::s
 
 }  // namespace
 
-void validateSupplyGroundPins(const std::map<std::string, std::string>& supply_ground_pins)
-{
-  for (const auto& [power, ground] : supply_ground_pins) {
-    if (power.empty() || ground.empty() || power == ground) {
-      throw std::invalid_argument("supply_ground_pins requires distinct, nonempty power/ground pin names");
-    }
-  }
-}
-
 struct InstancePowerStream::Impl
 {
   std::string file_path;
   std::vector<InstancePowerWindow> windows;
-  std::map<std::string, std::string> supply_ground_pins;
   std::size_t next_index = 0;
   LineSource source;
 
-  Impl(std::string path, std::vector<InstancePowerWindow> index_windows, std::map<std::string, std::string> returns)
-      : file_path(std::move(path)),
-        windows(std::move(index_windows)),
-        supply_ground_pins(std::move(returns)),
-        source(file_path)
+  Impl(std::string path, std::vector<InstancePowerWindow> index_windows)
+      : file_path(std::move(path)), windows(std::move(index_windows)), source(file_path)
   {
-    validateSupplyGroundPins(supply_ground_pins);
   }
 };
 
-InstancePowerStream::InstancePowerStream(const std::string& file_path, std::vector<InstancePowerWindow> windows,
-                                         std::map<std::string, std::string> supply_ground_pins)
-    : _impl(std::make_unique<Impl>(file_path, std::move(windows), std::move(supply_ground_pins)))
+InstancePowerStream::InstancePowerStream(const std::string& file_path, std::vector<InstancePowerWindow> windows)
+    : _impl(std::make_unique<Impl>(file_path, std::move(windows)))
 {
 }
 
@@ -342,7 +318,7 @@ std::vector<InstancePowerRecord> InstancePowerStream::readNext(InstancePowerWind
   }
 
   _impl->source.advanceToLine(window.line_number);
-  auto records = readWindowRows(_impl->source, _impl->file_path, window, _impl->supply_ground_pins);
+  auto records = readWindowRows(_impl->source, _impl->file_path, window);
   ++_impl->next_index;
   if (_impl->next_index == _impl->windows.size()) {
     _impl->source.finishExhaustedStream();
@@ -411,23 +387,20 @@ std::vector<InstancePowerWindow> InstancePowerReader::readWindowIndex(const std:
   return windows;
 }
 
-std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& file_path, const InstancePowerWindow& window,
-                                                           const std::map<std::string, std::string>& supply_ground_pins)
+std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& file_path, const InstancePowerWindow& window)
 {
-  validateSupplyGroundPins(supply_ground_pins);
   LineSource source(file_path);
   if (window.offset >= 0 && !source.isGzip()) {
     source.seekPlain(window.offset, window.line_number - 1);
   } else {
     source.advanceToLine(window.line_number);
   }
-  return readWindowRows(source, file_path, window, supply_ground_pins);
+  return readWindowRows(source, file_path, window);
 }
 
-InstancePowerStream InstancePowerReader::openStream(const std::string& file_path, const std::vector<InstancePowerWindow>& windows,
-                                                    const std::map<std::string, std::string>& supply_ground_pins)
+InstancePowerStream InstancePowerReader::openStream(const std::string& file_path, const std::vector<InstancePowerWindow>& windows)
 {
-  return InstancePowerStream(file_path, windows, supply_ground_pins);
+  return InstancePowerStream(file_path, windows);
 }
 
 }  // namespace iemir

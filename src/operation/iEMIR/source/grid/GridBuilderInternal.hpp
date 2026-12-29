@@ -73,7 +73,9 @@ struct NetBuildScratch
   std::unordered_set<std::size_t> source_node_set;
 
   NetBuildScratch(std::size_t wire_count, std::size_t via_count)
-      : segment_nodes(wire_count), via_bottom_nodes(via_count, 0), via_top_nodes(via_count, 0)
+      : segment_nodes(wire_count),
+        via_bottom_nodes(via_count, 0),
+        via_top_nodes(via_count, 0)
   {
   }
 };
@@ -140,6 +142,7 @@ void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex
                              const std::vector<PowerSource>& sources, NetGrid& net_grid, NetBuildScratch& scratch,
                              std::vector<SourceContactRecord>& records);
 void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& wire_index, const ViaSpatialIndex& via_index,
-                    NetGrid& net_grid, NetBuildScratch& scratch);
+                    NetGrid& net_grid, NetBuildScratch& scratch,
+                    const std::unordered_set<uint64_t>* skip_instances = nullptr);
 
 }  // namespace iemir::detail

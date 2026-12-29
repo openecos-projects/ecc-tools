@@ -159,7 +159,11 @@ class PWInterface
       std::string& port_name,
       eccdb::LibLibrary* lib_library
   );
-  void wrapTimingPowerArcTable(TimingPowerArc& timing_power_arc, eccdb::LibTableModel* power_table_model);
+  void wrapTimingPowerArcTable(
+      TimingPowerArc& timing_power_arc,
+      eccdb::LibTableModel* power_table_model,
+      eccdb::LibLibrary* lib_library
+  );
   TimingLeakagePower wrapTimingLeakagePower(eccdb::LibLeakagePower* lib_leakage_power);
   LogicExpression wrapLogicExpression(const std::string& expression_string);
   void wrapLogicExpressionTermList(LogicExpression& logic_expression, LibertyExpr* liberty_expr);

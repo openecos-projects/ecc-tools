@@ -226,14 +226,17 @@ PreparedIR prepareIR(const PowerGrid& grid, const SolverConfig& solver_config)
 }
 
 Snapshot solveIRSnapshot(const Design& design, const PowerGrid& grid, PreparedIR& prepared, const FrameLoads& loads,
-                         bool allow_unmapped_pg_pins, const SupplyLookup* lookup)
+                         bool allow_unmapped_pg_pins, const SupplyLookup* lookup,
+                         const SupplyCoverage* precomputed_coverage)
 {
   if (prepared.nets.size() != grid.nets.size()) {
     throw std::logic_error("PreparedIR net count mismatch");
   }
   Snapshot snapshot;
   snapshot.window = loads.window;
-  snapshot.coverage = computeSupplyCoverage(design, grid, loads, allow_unmapped_pg_pins, lookup);
+  snapshot.coverage = precomputed_coverage != nullptr
+                          ? *precomputed_coverage
+                          : computeSupplyCoverage(design, grid, loads, allow_unmapped_pg_pins, lookup);
   snapshot.nets.reserve(grid.nets.size());
   for (std::size_t i = 0; i < grid.nets.size(); ++i) {
     snapshot.nets.push_back(solveNet(grid, grid.nets[i], prepared.nets[i], loads, lookup));

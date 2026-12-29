@@ -53,7 +53,7 @@ struct Config
 
   std::vector<std::filesystem::path> ploc_files;
 
-  std::map<std::string, std::string> supply_ground_pins;
+  std::map<std::string, std::string> supply_ground_nets;
   bool allow_unmapped_pg_pins = false;
 
   double temperature_c = 25.0;
@@ -61,6 +61,9 @@ struct Config
   int thread_number = 128;
 
   SolverConfig solver;
+
+  // The ECCDB command layer still uses this spelling. Values are DEF net pairs.
+  std::map<std::string, std::string> supply_ground_pins;
 };
 
 }  // namespace iemir

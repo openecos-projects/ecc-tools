@@ -145,6 +145,18 @@ def main():
                 assert "ploc_files" in str(error)
             else:
                 raise AssertionError("accepted invalid voltage source inputs")
+        blank_ground = (root / "2.tsv").read_text().replace("\tVP\tVG\t", "\tVP\t\t")
+        (root / "blank_ground.tsv").write_text(blank_ground)
+        try:
+            run("blank_ground.tsv", "missing_pair", ploc_files=ploc)
+        except RuntimeError as error:
+            assert "SUPPLY_PAIR_MISSING" in str(error), error
+        else:
+            raise AssertionError("accepted a missing return net")
+        # The ECCDB wrapper still spells this option supply_ground_pins.
+        # The pair must refer to DEF nets, even though the cell pins are VP and VG.
+        run("blank_ground.tsv", "paired", ploc_files=ploc, supply_ground_pins={"VDD": "VSS"})
+        assert source_counts(root / "paired") == {"VDD": 1, "VSS": 1}
         run("2.tsv", "file", ploc_files=ploc)
         assert source_counts(root / "file") == {"VDD": 1, "VSS": 1}
         for power, name in (
@@ -223,15 +235,19 @@ def main():
             for line in original.splitlines(keepends=True)
             if not line.startswith("2\t20\t30\tu1")
         )
-        changed = original.replace("2\t20\t30\tu1\tVP\tVG", "2\t20\t30\tu1\tVP\tother")
+        changed_voltage = original.replace("2\t20\t30\tu0\tVP\tVG\t1\t", "2\t20\t30\tu0\tVP\tVG\t1.1\t").replace(
+            "2\t20\t30\tu1\tVP\tVG\t1\t", "2\t20\t30\tu1\tVP\tVG\t1.1\t"
+        )
+        invalid_ground = original.replace("2\t20\t30\tu1\tVP\tVG", "2\t20\t30\tu1\tVP\tother")
         partial = original.replace("\tu1\t", "\tunknown\t")
         overflow = original.replace("\t0.003\t", "\t1e308\t").replace(
             "\t0.001\t", "\t1e308\t"
         )
         for bad, index, detail in (
             (missing, 2, "row count"),
-            (changed, 2, "supply changed"),
-            (partial, 1, "coverage is below 95%"),
+            (changed_voltage, 2, "supply changed"),
+            (invalid_ground, 2, "PG_CONNECTION_INVALID"),
+            (partial, 1, "UNMATCHED_INSTANCE"),
             (overflow, 1, "Non-finite total power"),
         ):
             frame.write_text(bad)

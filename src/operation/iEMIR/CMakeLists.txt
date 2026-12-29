@@ -27,10 +27,14 @@ target_link_libraries(iemir_data_manager
 add_library(iemir_core STATIC
     ${IEMIR_SOURCE}/input/Technology.cpp
     ${IEMIR_SOURCE}/input/PowerSources.cpp
+    ${IEMIR_SOURCE}/input/SupplyBinding.cpp
     ${IEMIR_SOURCE}/input/LoadMapping.cpp
     ${IEMIR_SOURCE}/grid/SpatialIndex.cpp
     ${IEMIR_SOURCE}/grid/Geometry.cpp
     ${IEMIR_SOURCE}/grid/Contacts.cpp
+    ${IEMIR_SOURCE}/grid/IORingMaster.cpp
+    ${IEMIR_SOURCE}/grid/IORingTopology.cpp
+    ${IEMIR_SOURCE}/grid/IORingBuilder.cpp
     ${IEMIR_SOURCE}/grid/GridBuilder.cpp
     ${IEMIR_SOURCE}/analysis/IRLinearSolver.cpp
     ${IEMIR_SOURCE}/analysis/SupplyCurrent.cpp
@@ -70,6 +74,7 @@ target_include_directories(iemir_interface
 )
 target_link_libraries(iemir_interface
     PRIVATE
+        ecos_diag
         iemir_core
         OpenMP::OpenMP_CXX
         ecc_replay_capture

@@ -36,6 +36,50 @@ namespace {
   return std::nullopt;
 }
 
+[[nodiscard]] std::optional<NetType> toNetType(eccdb::LibraryMasterTermUse use)
+{
+  if (use == eccdb::LibraryMasterTermUse::kPower) return NetType::kPower;
+  if (use == eccdb::LibraryMasterTermUse::kGround) return NetType::kGround;
+  return std::nullopt;
+}
+
+[[nodiscard]] Orient mapOrient(eccdb::DesignOrientation orient)
+{
+  using Orientation = eccdb::DesignOrientation;
+  switch (orient) {
+    case Orientation::kN: return Orient::kN;
+    case Orientation::kS: return Orient::kS;
+    case Orientation::kE: return Orient::kE;
+    case Orientation::kW: return Orient::kW;
+    case Orientation::kFN: return Orient::kFN;
+    case Orientation::kFS: return Orient::kFS;
+    case Orientation::kFE: return Orient::kFE;
+    case Orientation::kFW: return Orient::kFW;
+  }
+  throw std::invalid_argument("Invalid IO instance orientation");
+}
+
+bool isCornerEndcap(eccdb::LibraryCellMasterType type)
+{
+  using Type = eccdb::LibraryCellMasterType;
+  return type == Type::kEndcapTopLeft || type == Type::kEndcapTopRight || type == Type::kEndcapBottomLeft
+         || type == Type::kEndcapBottomRight;
+}
+
+Rect placedInstanceBBox(const PlacedIOInstance& inst)
+{
+  return transformLocalRect(Rect{0, 0, inst.master_width, inst.master_height}, inst);
+}
+
+bool rectsAbutWithPositiveEdge(const Rect& a, const Rect& b)
+{
+  const int64_t x_ov = std::min<int64_t>(a.high_x, b.high_x) - std::max<int64_t>(a.low_x, b.low_x);
+  const int64_t y_ov = std::min<int64_t>(a.high_y, b.high_y) - std::max<int64_t>(a.low_y, b.low_y);
+  const bool x_touch = (a.high_x == b.low_x) || (b.high_x == a.low_x);
+  const bool y_touch = (a.high_y == b.low_y) || (b.high_y == a.low_y);
+  return (x_touch && y_ov > 0) || (y_touch && x_ov > 0) || (x_ov > 0 && y_ov > 0);
+}
+
 [[nodiscard]] int32_t layerIndex(const eccdb::TechLayerId layer)
 {
   return static_cast<int32_t>(layer.packed());
@@ -227,30 +271,117 @@ void appendPin(PhysicalNet& net, uint64_t instance_id, const std::string& name, 
                             .box = {box.ll_x, box.ll_y, box.ur_x, box.ur_y}});
 }
 
-void appendPinContacts(PhysicalNet& net, const eccdb::PhysicalDesignService& physical, eccdb::DesignInstanceTermId pin,
-                       uint64_t instance_id, const std::string& name)
+// Preserve LEF PORT grouping for the ring model and use the same polygon
+// decomposition and via landings for local and placed pin geometry.
+void visitPinBoxes(const eccdb::PhysicalDesignService& physical, const auto& visit, const auto& append, const auto& on_via)
 {
-  auto& has_geometry = net.pin_has_geometry[{instance_id, name}];
-  const auto append = [&](const eccdb::PhysicalLayerRect& box) {
-    const auto layer = box.layer;
-    if (physical.isMastersliceLayer(layer)
-        || physical.tech().implantLayerStorage().contains(eccdb::TechImplantLayerId{layer.entity()})) return;
-    has_geometry = true;
-    if (physical.tech().routingLayerStorage().contains(eccdb::TechRoutingLayerId{layer.entity()})) {
-      appendPin(net, instance_id, name, box);
-    }
-  };
   const auto polygon = [&](const eccdb::PhysicalLayerPolygon& shape) { visitContactBoxes(shape, append); };
   const eccdb::PhysicalGeometryVisitor contacts{.rectangle = append, .polygon = polygon};
   const auto via = [&](const eccdb::PhysicalViaPlacement& placement) {
-    has_geometry = true;
+    on_via();
     if (placement.tech_via) {
       physical.forEachTechViaGeometry(placement.tech_via, placement.origin, placement.orientation, contacts);
     } else if (placement.design_via) {
       physical.forEachDesignViaGeometry(placement.design_via, placement.origin, placement.orientation, contacts);
     }
   };
-  physical.forEachPlacedInstancePinGeometry(pin, {.rectangle = append, .polygon = polygon, .via = via});
+  visit(eccdb::PhysicalGeometryVisitor{.rectangle = append, .polygon = polygon, .via = via});
+}
+
+void appendPinContacts(PhysicalNet& net, const eccdb::PhysicalDesignService& physical, eccdb::DesignInstanceTermId pin,
+                       uint64_t instance_id, const std::string& name, PGPinConnection& connection)
+{
+  const auto append = [&](const eccdb::PhysicalLayerRect& box) {
+    const auto layer = box.layer;
+    if (physical.isMastersliceLayer(layer)
+        || physical.tech().implantLayerStorage().contains(eccdb::TechImplantLayerId{layer.entity()})) return;
+    connection.has_non_device_geometry = true;
+    if (physical.tech().routingLayerStorage().contains(eccdb::TechRoutingLayerId{layer.entity()})) {
+      connection.has_routing_metal = true;
+      appendPin(net, instance_id, name, box);
+    }
+  };
+  visitPinBoxes(physical, [&](const auto& visitor) { physical.forEachPlacedInstancePinGeometry(pin, visitor); },
+                append, [&] { connection.has_non_device_geometry = true; });
+}
+
+bool recordMasterLocalPGPins(Design& design, const eccdb::PhysicalDesignService& physical, const eccdb::LibraryCellMaster& master)
+{
+  auto [entry, inserted] = design.io_master_pins.try_emplace(master.name);
+  auto& pins = entry->second;
+  if (!inserted) return !pins.empty();
+
+  for (const auto term_id : master.terms) {
+    const auto& term = physical.masterTerm(term_id);
+    const auto type = toNetType(term.use);
+    if (!type) continue;
+    int32_t port_index = 0;
+    for (const auto port : physical.masterPorts(term_id)) {
+      const auto append = [&](const eccdb::PhysicalLayerRect& shape) {
+        const auto layer = layerIndex(shape.layer);
+        const auto name = design.layer_names.find(layer);
+        if (name == design.layer_names.end()) return;  // Only routing layers are indexed.
+        const auto& box = shape.rectangle;
+        pins.push_back({term.name, name->second, layer, *type, port_index, {box.ll_x, box.ll_y, box.ur_x, box.ur_y}});
+      };
+      visitPinBoxes(physical, [&](const auto& visitor) { physical.forEachMasterPinGeometry(port, visitor); }, append, [] {});
+      ++port_index;
+    }
+  }
+  return !pins.empty();
+}
+
+void collectInstances(Design& design, const eccdb::PhysicalDesignService& physical)
+{
+  using Type = eccdb::LibraryCellMasterType;
+  std::vector<Rect> primary_boxes;
+  std::vector<std::pair<PlacedIOInstance, eccdb::LibraryCellMasterId>> corners;
+  physical.forEachInstance([&](const auto id, const auto& instance, const auto) {
+    const auto instance_id = static_cast<uint64_t>(id.packed());
+    design.instance_name_to_id.emplace(instance.name, instance_id);
+    design.instance_id_to_name.emplace(instance_id, instance.name);
+    if (!instance.master) return;
+    const auto& master = physical.master(instance.master);
+    if (master.name.empty()) return;
+    design.instance_id_to_master.emplace(instance_id, master.name);
+    if (!physical.isPlaced(id) || master.width == 0 || master.height == 0) return;
+
+    const bool spacer = master.pad_filler || master.type == Type::kPadSpacer;
+    const bool pad = master.type >= Type::kPad && master.type <= Type::kPadAreaIo;
+    const bool corner = master.type == Type::kRing || isCornerEndcap(master.type);
+    if (!spacer && !pad && !corner) return;
+
+    PlacedIOInstance placed{.instance_id = instance_id,
+                            .instance_name = instance.name,
+                            .master_name = master.name,
+                            .role = spacer ? IOMasterRole::kSpacer : (corner ? IOMasterRole::kCorner : IOMasterRole::kPad),
+                            .origin = {instance.origin.x, instance.origin.y},
+                            .orient = mapOrient(instance.orientation),
+                            .master_width = eccdb::checkedDbu(master.width),
+                            .master_height = eccdb::checkedDbu(master.height)};
+    if (placed.role == IOMasterRole::kCorner) {
+      corners.emplace_back(std::move(placed), instance.master);
+    } else if (recordMasterLocalPGPins(design, physical, master)) {
+      primary_boxes.push_back(placedInstanceBBox(placed));
+      design.io_instances.push_back(std::move(placed));
+    }
+  });
+
+  // Ignore core endcaps and corner cells touching only an empty pad overlay.
+  for (auto& [corner, master] : corners) {
+    const auto bbox = placedInstanceBBox(corner);
+    if (std::ranges::any_of(primary_boxes, [&](const Rect& box) { return rectsAbutWithPositiveEdge(bbox, box); })
+        && recordMasterLocalPGPins(design, physical, physical.master(master))) {
+      design.io_instances.push_back(std::move(corner));
+    }
+  }
+  std::sort(design.io_instances.begin(), design.io_instances.end(),
+            [](const PlacedIOInstance& a, const PlacedIOInstance& b) {
+              if (a.instance_name != b.instance_name) {
+                return a.instance_name < b.instance_name;
+              }
+              return a.instance_id < b.instance_id;
+            });
 }
 
 }  // namespace
@@ -262,8 +393,6 @@ static Design projectDesign(eccdb::DatabaseContext& context)
   }
 
   const eccdb::PhysicalDesignService physical{context};
-  const auto& design = context.design();
-  const auto& netlist = design.netlistStorage();
   Design database;
   if (!physical.hasDesignInfo() || physical.databaseUnitsPerMicron() <= 0) {
     throw std::invalid_argument("Native EMIR requires a positive design DBU per micron");
@@ -273,11 +402,7 @@ static Design projectDesign(eccdb::DatabaseContext& context)
   physical.forEachRoutingLayer([&](auto id, auto, auto, const auto& info, const auto&) {
     database.layer_names.emplace(layerIndex(eccdb::TechLayerId{id.entity()}), info.name);
   });
-  netlist.forEachInstance([&](const auto id, const auto& instance, const auto) {
-    const auto instance_id = static_cast<uint64_t>(id.packed());
-    database.instance_name_to_id.emplace(instance.name, instance_id);
-    database.instance_id_to_name.emplace(instance_id, instance.name);
-  });
+  collectInstances(database, physical);
 
   physical.forEachSpecialNet([&](const auto net_id, const auto& net) {
     const auto type = toNetType(net.use);
@@ -305,13 +430,17 @@ static Design projectDesign(eccdb::DatabaseContext& context)
         net_id,
         {.instance_pin = [&](const auto pin_id, const auto& instance_pin, const auto&, const auto& term) {
            const auto instance_id = static_cast<uint64_t>(instance_pin.instance.packed());
-           if (!physical.isPlaced(instance_pin.instance)) {
-             target.pin_has_geometry[{instance_id, term.name}] = true;
-             return;
+           const PinKey key{instance_id, term.name};
+           auto& connection = target.pin_connections[key];
+           connection.is_pg_use = term.use == eccdb::LibraryMasterTermUse::kNone || toNetType(term.use) == target.type;
+           if (physical.isPlaced(instance_pin.instance)) {
+             appendPinContacts(target, physical, pin_id, instance_id, term.name, connection);
+           } else {
+             connection.has_non_device_geometry = true;
            }
-           appendPinContacts(target, physical, pin_id, instance_id, term.name);
+           target.pin_has_geometry.emplace(key, connection.has_non_device_geometry);
          }});
-    if (!target.wires.empty() || !target.vias.empty() || !target.pin_shapes.empty() || !target.pin_has_geometry.empty()) {
+    if (!target.wires.empty() || !target.vias.empty() || !target.pin_shapes.empty() || !target.pin_connections.empty()) {
       database.nets.push_back(std::move(target));
     }
   });

@@ -15,12 +15,30 @@
 // ***************************************************************************************
 #include "DelayCache.hpp"
 
+#include <atomic>
+#include <cstdint>
+
 namespace ipw {
+namespace {
+std::atomic<std::uint64_t> cache_generation{0};
+}  // namespace
 
 DelayCache& DelayCache::threadCache()
 {
   static thread_local DelayCache cache;
+  static thread_local std::uint64_t seen_generation = 0;
+  const auto generation = cache_generation.load(std::memory_order_acquire);
+  if (seen_generation != generation) {
+    cache.clear();
+    seen_generation = generation;
+  }
   return cache;
+}
+
+void DelayCache::invalidateAllThreads()
+{
+  cache_generation.fetch_add(1, std::memory_order_release);
+  threadCache();  // Apply the new generation immediately on the calling thread.
 }
 
 void DelayCache::clear()

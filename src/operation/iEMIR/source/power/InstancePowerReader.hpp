@@ -3,7 +3,6 @@
 
 #include <cstddef>
 #include <ios>
-#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -11,8 +10,6 @@
 #include "PowerDataset.hpp"
 
 namespace iemir {
-
-void validateSupplyGroundPins(const std::map<std::string, std::string>& supply_ground_pins);
 
 struct InstancePowerWindow
 {
@@ -34,6 +31,7 @@ struct InstancePowerRecord
   double leakage_power = 0.0;
   std::string power_pin;
   std::string ground_pin;
+  std::size_t line_number = 0;
 
   double totalPower() const { return internal_power + switching_power + leakage_power; }
   double averageCurrent() const { return totalPower() / voltage; }
@@ -42,8 +40,7 @@ struct InstancePowerRecord
 class InstancePowerStream
 {
  public:
-  InstancePowerStream(const std::string& file_path, std::vector<InstancePowerWindow> windows,
-                      std::map<std::string, std::string> supply_ground_pins = {});
+  InstancePowerStream(const std::string& file_path, std::vector<InstancePowerWindow> windows);
   ~InstancePowerStream();
 
   InstancePowerStream(const InstancePowerStream&) = delete;
@@ -66,10 +63,8 @@ class InstancePowerReader
  public:
   // Scan the time columns once and retain offsets, never the whole waveform.
   static std::vector<InstancePowerWindow> readWindowIndex(const std::string& file_path);
-  static std::vector<InstancePowerRecord> read(const std::string& file_path, const InstancePowerWindow& window,
-                                               const std::map<std::string, std::string>& supply_ground_pins = {});
-  static InstancePowerStream openStream(const std::string& file_path, const std::vector<InstancePowerWindow>& windows,
-                                        const std::map<std::string, std::string>& supply_ground_pins = {});
+  static std::vector<InstancePowerRecord> read(const std::string& file_path, const InstancePowerWindow& window);
+  static InstancePowerStream openStream(const std::string& file_path, const std::vector<InstancePowerWindow>& windows);
 };
 
 }  // namespace iemir

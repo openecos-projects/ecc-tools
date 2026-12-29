@@ -156,12 +156,12 @@ void checkAllSourceNetworkDiagnostics()
   PhysicalNet pnet;
   pnet.name = "VDD";
   pnet.type = NetType::kPower;
-  pnet.pin_has_geometry[{1, "VDD"}] = true;
+  pnet.pin_connections[{1, "VDD"}] = {true, true, true};
   design.nets.push_back(pnet);
   PhysicalNet gnet;
   gnet.name = "VSS";
   gnet.type = NetType::kGround;
-  gnet.pin_has_geometry[{1, "VSS"}] = true;
+  gnet.pin_connections[{1, "VSS"}] = {true, true, true};
   design.nets.push_back(gnet);
 
   PowerGrid grid;
@@ -204,8 +204,8 @@ void checkViaCutLayerAndParallelVias()
   Technology tech;
   MetalRule m1{"MET1", 1.0, 25.0, 0.0, 0.0, true, 1.0, 0.0};
   MetalRule m2{"MET2", 1.0, 25.0, 0.0, 0.0, true, 1.0, 0.0};
-  ViaRule v1{"VIA1", 1.0, true, 10.0, "MET1", "MET2"};
-  ViaRule v2{"VIA2", 12.0, true, 1.0, "MET1", "MET2"};
+  ViaRule v1{"VIA1", 1.0, true, 10.0};
+  ViaRule v2{"VIA2", 12.0, true, 1.0};
   tech.addMetalRule(m1);
   tech.addMetalRule(m2);
   tech.addViaRule(v1);

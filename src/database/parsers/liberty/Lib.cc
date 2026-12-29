@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -33,6 +34,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -2166,17 +2168,53 @@ double LibCell::convertTablePowerToMw(double query_table_power)
 }
 
 /**
- * @brief Preserve internal_power table entries as per-transition energy.
+ * @brief Convert an internal_power table entry to energy per transition in mW*ns (pJ).
  *
- * Liberty internal_power LUT entries model energy. CTS and iPA callers multiply
- * this value by transitions/ns to get averaged power in mW.
+ * CTS and iPW callers multiply this value by transitions/ns to get averaged
+ * power in mW.
  *
  * @param query_table_power
  * @return double
  */
 double LibCell::convertInternalPowerTableToMwNs(double query_table_power)
 {
-  return query_table_power;
+  return query_table_power * get_owner_lib()->get_internal_energy_pj_scale();
+}
+
+/**
+ * @brief Volts per library voltage unit. A library without voltage_unit uses 1V.
+ */
+double LibLibrary::get_voltage_unit_v_scale() const
+{
+  if (!_voltage_unit_name) {
+    return 1.0;
+  }
+  const std::string& unit = *_voltage_unit_name;
+  std::istringstream input(unit);
+  double scale = 0.0;
+  std::string suffix;
+  std::string extra;
+  if (!(input >> scale >> suffix) || (input >> extra) || !std::isfinite(scale) || scale <= 0.0) {
+    throw std::runtime_error("invalid voltage_unit " + unit + " in library " + _lib_name);
+  }
+  if (suffix == "mV" || suffix == "mv") {
+    scale *= 1E-3;
+  } else if (suffix == "uV" || suffix == "uv") {
+    scale *= 1E-6;
+  } else if (suffix != "V" && suffix != "v") {
+    throw std::runtime_error("unsupported voltage_unit " + unit + " in library " + _lib_name);
+  }
+  return scale;
+}
+
+/**
+ * @brief pJ per internal_power table unit, which is voltage_unit^2 * capacitive_load_unit.
+ */
+double LibLibrary::get_internal_energy_pj_scale() const
+{
+  const double voltage_scale = get_voltage_unit_v_scale();
+  const double cap_pf_scale = _cap_unit == CapacitiveUnit::kFF ? 1E-3 : 1.0;
+  return voltage_scale * voltage_scale * cap_pf_scale;
 }
 
 LibWireLoad::LibWireLoad(const char* wire_load_name) : _wire_load_name(wire_load_name)

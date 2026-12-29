@@ -8,6 +8,10 @@ add_executable(iemir_geometry_test ${IEMIR_TEST}/geometry_test.cpp)
 target_link_libraries(iemir_geometry_test PRIVATE iemir_core)
 add_test(NAME iemir_geometry_test COMMAND iemir_geometry_test)
 
+add_executable(iemir_io_ring_builder_test ${IEMIR_TEST}/io_ring_builder_test.cpp)
+target_link_libraries(iemir_io_ring_builder_test PRIVATE iemir_core)
+add_test(NAME iemir_io_ring_builder_test COMMAND iemir_io_ring_builder_test)
+
 add_executable(iemir_power_source_test ${IEMIR_TEST}/power_source_test.cpp)
 target_link_libraries(iemir_power_source_test PRIVATE iemir_core iemir_interface)
 target_include_directories(iemir_power_source_test PRIVATE ${IEMIR_SOURCE}/report)
@@ -32,6 +36,12 @@ add_test(NAME iemir_supply_current_test COMMAND iemir_supply_current_test)
 add_executable(iemir_instance_power_test ${IEMIR_TEST}/instance_power_test.cpp)
 target_link_libraries(iemir_instance_power_test PRIVATE iemir_data_manager ecc_gzip)
 add_test(NAME iemir_instance_power_test COMMAND iemir_instance_power_test)
+
+if(ECCDB_BUILD_TESTS AND TARGET eccdb_iemir_adapter)
+    add_executable(iemir_io_projection_test ${HOME_DATABASE}/eccdb/tests/adapters/iemir/EmirIoProjectionTest.cpp)
+    target_link_libraries(iemir_io_projection_test PRIVATE eccdb_iemir_adapter eccdb_core gtest_main gtest)
+    add_test(NAME iemir_io_projection_test COMMAND iemir_io_projection_test)
+endif()
 
 if(BUILD_PYTHON)
     add_test(NAME iemir_window_ir_command_test

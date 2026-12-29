@@ -7,8 +7,10 @@
 
 namespace iemir {
 
-WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid, PreparedIR& prepared,
-                                     InstancePowerStream& stream, const std::filesystem::path& power_path,
+WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid, std::optional<PreparedIR>& prepared,
+                                     const SolverConfig& solver_config, InstancePowerStream& stream,
+                                     const std::filesystem::path& power_path,
+                                     const std::map<std::string, std::string>& supply_ground_nets,
                                      bool allow_unmapped_pg_pins)
 {
   if (grid.nets.empty()) {
@@ -17,6 +19,7 @@ WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid
 
   // Precompute immutable design/grid pin mappings once across all power windows.
   const SupplyLookup supply_lookup = buildSupplyLookup(design, grid);
+  validateSupplyGroundNetsAgainstDesign(supply_ground_nets, supply_lookup.connectivity);
 
   WindowAnalysisResult result;
   SupplyConsistencyTracker tracker;
@@ -26,11 +29,18 @@ WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid
   while (stream.hasNext()) {
     InstancePowerWindow window;
     const auto records = stream.readNext(&window);
-    const FrameLoads loads = mapPowerRecords(design, window, records, power_path, &tracker);
+    const FrameLoads loads
+        = mapPowerRecords(design, supply_lookup.connectivity, window, records, power_path, supply_ground_nets, &tracker);
 
     Snapshot snapshot;
     try {
-      snapshot = solveIRSnapshot(design, grid, prepared, loads, allow_unmapped_pg_pins, &supply_lookup);
+      // Validate logical/physical supply coverage before factoring the solver matrix.
+      const SupplyCoverage coverage
+          = computeSupplyCoverage(design, grid, loads, allow_unmapped_pg_pins, &supply_lookup);
+      if (!prepared) {
+        prepared = prepareIR(grid, solver_config);
+      }
+      snapshot = solveIRSnapshot(design, grid, *prepared, loads, allow_unmapped_pg_pins, &supply_lookup, &coverage);
     } catch (const std::exception& error) {
       if (window.mode == ecc::PowerMode::kWindowed) {
         throw std::runtime_error("IR window " + std::to_string(window.index) + ": " + error.what());

@@ -1,3 +1,8 @@
+add_executable(test_ipw_delay_cache delay_cache_test.cpp)
+target_link_libraries(test_ipw_delay_cache PRIVATE ipw_delay_calculator OpenMP::OpenMP_CXX gtest_main gtest)
+add_test(NAME ipw_delay_cache COMMAND test_ipw_delay_cache)
+set_tests_properties(ipw_delay_cache PROPERTIES TIMEOUT 30 ENVIRONMENT "OMP_DYNAMIC=FALSE")
+
 add_executable(test_ipw_bidirectional_graph bidirectional_graph_test.cpp)
 target_link_libraries(test_ipw_bidirectional_graph PRIVATE ipw_interface ipw_source)
 add_test(NAME ipw_bidirectional_graph COMMAND test_ipw_bidirectional_graph)
