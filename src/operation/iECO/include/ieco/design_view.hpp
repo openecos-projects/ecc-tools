@@ -232,6 +232,12 @@ class DesignView {
   uint64_t currentTransactionId() const;
   uint64_t lastEndedTransactionId() const;
   bool lastEndedTransactionCommitted() const;
+  uint64_t activeTransactionId() const;
+  size_t activeTransactionCmdCount() const;
+  uint64_t committedTxCount() const;
+  uint64_t rolledBackTxCount() const;
+  uint64_t lastCommittedTxId() const;
+  uint64_t lastRolledBackTxId() const;
 
   // Sparse topology mutation log (inst create/destroy/replaceMaster, net create/destroy/connect/disconnect/clock).
   uint64_t topologyMutationSeq() const;

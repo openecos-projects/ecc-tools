@@ -30,6 +30,10 @@ void DesignView::Impl::clearAll() {
   alive_net_count = 0;
   tx_stack.clear();
   in_rollback = false;
+  committed_tx_count = 0;
+  rolled_back_tx_count = 0;
+  last_committed_tx_id = 0;
+  last_rolled_back_tx_id = 0;
   topo_inst_log.clear();
   topo_net_log.clear();
   ++topo_mutation_seq;

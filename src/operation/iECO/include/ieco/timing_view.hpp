@@ -305,6 +305,9 @@ class TimingView {
     TimingMetrics evaluateTrial();
     TrialTimingResult evaluateTrialDetailed(
         TrialAccuracy accuracy = TrialAccuracy::kLocalProjection);
+    /// Explicitly mark this TrialScope as committed so endTrialScope preserves
+    /// trial-only parasitic/timing updates even without an accompanying DesignView diff.
+    void commit();
 
    private:
     TimingView& timing_;
@@ -413,6 +416,7 @@ class TimingView {
   TimingMetrics evaluateTrialScope(uint64_t scope_id);
   TrialTimingResult evaluateTrialScopeDetailed(
       uint64_t scope_id, TrialAccuracy accuracy = TrialAccuracy::kLocalProjection);
+  void commitTrialScope(uint64_t scope_id);
   void endTrialScope(uint64_t scope_id);
 
  private:

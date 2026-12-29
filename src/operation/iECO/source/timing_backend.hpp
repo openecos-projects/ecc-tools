@@ -54,6 +54,7 @@ class ITimingBackend {
     r.valid = isAttached();
     return r;
   }
+  virtual void commitTrialScope(uint64_t /*scope_id*/) {}
   virtual void endTrialScope(uint64_t scope_id) = 0;
 
   // --- Pin & Global Timing Queries ---
