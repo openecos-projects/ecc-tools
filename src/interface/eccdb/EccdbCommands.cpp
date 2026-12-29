@@ -753,7 +753,7 @@ void runEmir(eccdb::DatabaseContext& context, const Json& options)
   if (const auto* value = findValue(options, "em_violation_threshold_percent")) {
     config.em_violation_threshold_percent = jsonDouble(*value, "em_violation_threshold_percent");
   }
-  if (const auto* value = findValue(options, "supply_ground_nets")) {
+  if (const auto* value = findValue(options, "supply_ground_nets"); value != nullptr && !value->is_null()) {
     config.supply_ground_nets = value->get<std::map<std::string, std::string>>();
   }
   config.allow_unmapped_pg_pins = boolOption(options, "allow_unmapped_pg_pins");

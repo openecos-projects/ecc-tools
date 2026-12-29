@@ -1,6 +1,5 @@
 """Exercise crash handling, typed failures and results with the real extension."""
 
-import json
 import os
 import sys
 import tempfile
@@ -13,6 +12,7 @@ def main(module_dir):
 
     for key in (
         "ECC_LOGGER_THROW_ON_ERROR",
+        "ECOS_CRASH_RAW_PATH",
         "ECOS_ATTEMPT_ID",
         "ECOS_TOOL_RESULT_PATH",
         "ECOS_TOOL_RESULT_DIR_FD",
@@ -30,6 +30,9 @@ def main(module_dir):
             function(*args, **kwargs)
         except ecc.NativeToolError as error:
             assert isinstance(error, RuntimeError)
+            if code == "input.invalid_argument":
+                assert isinstance(error, ecc.NativeArgumentError)
+                assert isinstance(error, ValueError)
             assert error.canonical_code == error.rule_id == code, vars(error)
             assert error.operation == error.substage == function.__name__, vars(error)
             assert error.message == str(error) and 0 < len(error.message.encode()) <= 512
@@ -43,6 +46,7 @@ def main(module_dir):
     else:
         raise AssertionError("accepted an invalid keyword")
 
+    assert ecc.install_crash_handler(disable_core=False)
     read_fd, write_fd = os.pipe2(os.O_NONBLOCK)
     try:
         assert not ecc.install_crash_handler_fd(pipe_fd=read_fd, disable_core=False)
@@ -52,7 +56,7 @@ def main(module_dir):
         os.close(read_fd)
         os.close(write_fd)
 
-    assert isinstance(expect("input.invalid_argument", db.run_pw), ValueError)
+    expect("input.invalid_argument", db.run_pw)
     expect("input.invalid_argument", db.run_tool, "unknown")
     expect("input.invalid_argument", db.run_fp)
     expect("input.invalid_argument", db.run_emir, options={"supply_ground_nets": []})
@@ -62,12 +66,24 @@ def main(module_dir):
         expect("artifact.missing", db.run_sta, root / os.fsdecode(b"\xff" * 250))
         invalid = root / "invalid.json"
         invalid.write_text("{")
-        os.environ["ECOS_TOOL_RESULT_PATH"] = str(root / "failed.json")
-        expect("artifact.corrupt_or_stale", db.run_sta, invalid)
-        failure = json.loads((root / "failed.json").read_text())
-        assert failure["status"] == "failed"
-        assert failure["observations"][0]["rule_id"] == "artifact.corrupt_or_stale"
+        assert not ecc.install_crash_handler(str(invalid), disable_core=False)
+        result = root / "tool-result.v1.json"
 
+        def check_worker_calls(mode):
+            expect("artifact.corrupt_or_stale", db.run_sta, invalid)
+            assert not result.exists()
+            for run in range(2):
+                options = dict(
+                    reference_verilog=str(fixture / "reference.v"),
+                    top_module="top",
+                    temp_directory_path=str(root / f"lvs-{mode}-{run}"),
+                    thread_number=2,
+                )
+                assert db.run_lvs(options=options) is None
+                assert not result.exists()
+
+        os.environ["ECOS_TOOL_RESULT_PATH"] = str(result)
+        check_worker_calls("path")
         directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.environ.update(
@@ -76,24 +92,9 @@ def main(module_dir):
                 ECOS_TOOL_RESULT_DIR_FD=str(directory),
                 ECOS_PASS_ID="lvs",
             )
-            options = dict(
-                reference_verilog=str(fixture / "reference.v"),
-                top_module="top",
-                temp_directory_path=str(root / "lvs"),
-                thread_number=2,
-            )
-            assert db.run_lvs(options=options) is None
-            result = json.loads((root / "tool-result.v1.json").read_text())
-            assert result == dict(
-                schema_version=1,
-                tool_id="ecc",
-                attempt_id="attempt",
-                invocation_id="invocation",
-                pass_id="lvs",
-                status="ok",
-                observations=[],
-                artifacts=[],
-            )
+            check_worker_calls("managed")
+            del os.environ["ECOS_TOOL_RESULT_PATH"]
+            check_worker_calls("fd")
         finally:
             os.close(directory)
     print("Native diagnostics checks passed")

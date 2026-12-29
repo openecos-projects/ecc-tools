@@ -38,6 +38,7 @@
 #include "ExactEgr.hpp"
 #include "FastEgr.hpp"
 #include "adapters/irt/NativeExactEgr.h"
+#include "adapters/irt/NativeExactEgrDetail.h"
 #include "adapters/irt/NativeFastEgr.h"
 #include "ViaMaster.hpp"
 #include "adapters/idrc/DRCInterfaceEccdb.h"
@@ -1106,6 +1107,44 @@ TEST(EarlyRouteCongestion, ExportsNativeGridWithoutCsv)
   for (const auto& entry : std::filesystem::recursive_directory_iterator(output)) {
     EXPECT_NE(entry.path().extension(), ".csv");
   }
+}
+
+TEST(Routing, NativeExactEgrKeepsRoutedWireOutOfPartialPreroute)
+{
+  TemporaryWorkspace workspace;
+  const auto lef = workspace.path("mixed.lef");
+  const auto def = workspace.path("mixed.def");
+  writeText(lef, kGeneratedViaLef);
+  std::string text{kWritebackDef};
+  const std::string original = "+ ROUTED M1 ( 200 200 ) ( 400 200 )";
+  text.replace(text.find(original), original.size(),
+               "+ FIXED M1 ( 200 200 ) ( 400 200 ) VIA12\n  + ROUTED M1 ( 600 600 ) ( 800 800 ) VIA12");
+  writeText(def, text);
+  EccdbDesignFixture fixture(lef, def);
+  eccdb::DatabaseContext context(fixture.technology, fixture.library, fixture.design);
+  ExactEgrConfig config;
+  config.skip_bottom_layer = false;
+  config.respect_routed_wires = true;
+
+  // Full extraction preserves mixed solutions as a whole. Exercise the metal
+  // reader with a partial net so both wire statuses reach the same collector.
+  const eccdb::PhysicalDesignService physical(context);
+  eccdb::adapters::egr_detail::ExactReader reader{physical, config};
+  reader.readFloorplan();
+  const auto id = fixture.design.netlistStorage().findRegularNet("a_net");
+  ExactEgrNetSpec partial;
+  reader.readMetal(id, ExactEgrObstacleClass::kPreroute, !config.respect_routed_wires, &partial);
+  EXPECT_FALSE(partial.has_unsupported_fixed_geometry);
+  ASSERT_EQ(partial.fixed_metal_rects.size(), 1u);
+  EXPECT_EQ(partial.fixed_metal_rects.front().yl, 150);
+  ASSERT_EQ(partial.fixed_vias.size(), 1u);
+  EXPECT_EQ(partial.fixed_vias.front().x_dbu, 400);
+  EXPECT_TRUE(std::ranges::any_of(reader.spec.static_obstacles, [](const auto& obstacle) {
+    return obstacle.obs_class == ExactEgrObstacleClass::kPreroute && obstacle.layer == 0 && obstacle.xl <= 600 && obstacle.xh >= 800;
+  }));
+  EXPECT_TRUE(std::ranges::any_of(reader.spec.static_obstacles, [](const auto& obstacle) {
+    return obstacle.obs_class == ExactEgrObstacleClass::kPreroute && obstacle.layer == 1 && obstacle.xl == 720 && obstacle.yl == 720;
+  }));
 }
 
 TEST(Routing, NativeExactAndFastEgr)

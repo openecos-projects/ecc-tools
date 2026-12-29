@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ecc_py import eccdb
+from ecc_py import NativeArgumentError, eccdb
 
 FIXTURE = Path(__file__).resolve().parents[1] / "native" / "fixtures" / "ilvs-ecc-py"
 GCD_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "gcd" / "v2"
@@ -228,6 +228,14 @@ def test_unified_types_and_native_entry_points(db, lefs):
         eccdb.run_tool(db, "invalid")
     with pytest.raises(ValueError, match="RCX is not supported"):
         db.run_rcx()
+
+
+@pytest.mark.parametrize("option", ["supply_ground_nets", "supply_ground_pins"])
+def test_emir_null_supply_mapping_reaches_ploc_validation(db, option):
+    # Missing ploc_files stops the call after option parsing, before any solver I/O.
+    options = {"power": "power", "technology_file_path": "tech", option: None}
+    with pytest.raises(NativeArgumentError, match="requires option 'ploc_files'"):
+        db.run_emir(options=options)
 
 
 @pytest.mark.parametrize("codec", ["none", eccdb.BinaryCodec.kZstd], ids=["none", "zstd"])

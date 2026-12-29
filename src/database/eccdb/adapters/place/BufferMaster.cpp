@@ -132,6 +132,9 @@ BufferMasterResult BufferMasterResolver::resolve(LibraryCellMasterId id) const
 
   bool found = false;
   for (auto* library : _libraries) {
+    if (!library) {
+      continue;
+    }
     if (auto* cell = library->findCell(master.name.c_str())) {
       found = true;
       auto result = qualify_liberty_cell(cell, pins);
