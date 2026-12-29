@@ -275,6 +275,11 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::vector<sta::ArcDelay> delays;
   };
 
+  struct SavedPinSlewState {
+    bool viol = false;
+    std::array<float, 2> late_slew = {opensta_detail::kNegInf, opensta_detail::kNegInf};
+  };
+
   struct TrialFrame {
     uint64_t scope_id = 0;
     uint64_t orig_tx_id = 0;
@@ -284,7 +289,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::unordered_set<InstId> touched_insts;
     std::unordered_set<NetId> touched_nets;
     std::unordered_map<NetId, SavedRcSnapshot> saved_rc;
-    std::unordered_map<PinId, bool> saved_slew_viol;
+    std::unordered_map<PinId, SavedPinSlewState> saved_slew_viol;
     std::unordered_map<NetId, bool> saved_cap_viol;
     std::unordered_map<NetId, bool> saved_fo_viol;
     std::vector<PinId> dcalc_drvr_pins;
@@ -455,8 +460,12 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   void invalidateGenclksIfNetTouched(const sta::Net* net);
   void ensureTimingUpdated(bool need_requireds) const;
   void runIncrementalUpdateImpl(bool need_requireds);
-  void refreshPinSlewViol(PinId pid);
+  bool refreshPinSlewViol(PinId pid);
   void refreshNetDrvViol(NetId nid);
+  void savePinSlewForTrial(TrialFrame& frame, PinId pid);
+  void refreshDrvSetsIncremental(const std::unordered_set<NetId>& seed_nets,
+                                 const std::unordered_set<InstId>& touched_insts,
+                                 TrialFrame* record_frame);
   void rebuildDrvViolSets();
   void recomputeGlobalMetrics(MeasuredEndpointPins* measured = nullptr);
   void invalidateEndpointCache();
@@ -541,7 +550,9 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   std::vector<std::vector<PinId>> synced_net_pins_;
   std::vector<sta::Pin*> pin_to_sta_;
   std::vector<NetId> synced_pin_net_;
+  std::vector<std::array<float, 2>> cached_pin_late_slew_;
   std::unordered_map<const sta::Pin*, PinId> sta_pin_to_id_;
+  std::unordered_set<PinId> dirty_pins_;
 
   // Parasitic RC trees managed via setNetRcTree / setNetRcTreeForCorner
   std::vector<std::shared_ptr<const NetRcTree>> rc_trees_[2];

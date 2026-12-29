@@ -140,6 +140,7 @@ void OpenStaIncBackend::ensureSlotCapacities() {
   if (pin_to_sta_.size() < n_pins) {
     pin_to_sta_.resize(n_pins, nullptr);
     synced_pin_net_.resize(n_pins, kInvalidId);
+    cached_pin_late_slew_.resize(n_pins, {kNegInf, kNegInf});
   }
 }
 
@@ -171,6 +172,9 @@ void OpenStaIncBackend::trimReclaimedTailSlots() {
          synced_pin_net_.back() == kInvalidId) {
     pin_to_sta_.pop_back();
     synced_pin_net_.pop_back();
+    if (cached_pin_late_slew_.size() > pin_to_sta_.size()) {
+      cached_pin_late_slew_.pop_back();
+    }
   }
 }
 
@@ -594,12 +598,12 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       // (use synced_inst_pins_ because DesignView::instPins() returns empty on dead insts!)
       for (PinId pid : synced_inst_pins_[iid]) {
         if (record_in_trial && !trial_stack_.empty()) {
-          auto& tf = trial_stack_.back();
-          if (tf.saved_slew_viol.find(pid) == tf.saved_slew_viol.end()) {
-            tf.saved_slew_viol[pid] = (slew_viol_pins_.count(pid) > 0);
-          }
+          savePinSlewForTrial(trial_stack_.back(), pid);
         }
         slew_viol_pins_.erase(pid);
+        if (pid < cached_pin_late_slew_.size()) {
+          cached_pin_late_slew_[pid] = {kNegInf, kNegInf};
+        }
         if (pid < pin_to_sta_.size() && synced_pin_net_[pid] != kInvalidId) {
           const NetId old_nid = synced_pin_net_[pid];
           snapshotNetRcForActiveTrials(old_nid);
@@ -1174,14 +1178,41 @@ void OpenStaIncBackend::invalidateStaNet(NetId nid, bool delete_reduced) {
 // EventBus Listener Hooks
 // ============================================================================
 
-void OpenStaIncBackend::onMasterChanged(InstId inst, MasterId, MasterId) {
+void OpenStaIncBackend::onMasterChanged(InstId inst, MasterId old_master, MasterId new_master) {
   if (!attached_) return;
   dirty_insts_.insert(inst);
   for (auto& frame : trial_stack_) frame.touched_insts.insert(inst);
+  auto inputPortCapUnchanged = [&](std::string_view term) -> bool {
+    if (old_master == kInvalidId || new_master == kInvalidId || old_master == new_master) {
+      return false;
+    }
+    const int n_corners = dual_corner_ ? 2 : 1;
+    for (int cm = 0; cm < n_corners; ++cm) {
+      sta::LibertyCell* old_lc = resolveMasterLibertyCell(old_master, cm);
+      sta::LibertyCell* new_lc = resolveMasterLibertyCell(new_master, cm);
+      if (!old_lc || !new_lc) return false;
+      const sta::LibertyPort* old_p = old_lc->findLibertyPort(term);
+      const sta::LibertyPort* new_p = new_lc->findLibertyPort(term);
+      if (!old_p || !new_p) return false;
+      const sta::MinMax* mm = (cm == 0) ? sta::MinMax::max() : sta::MinMax::min();
+      for (const sta::RiseFall* rf : {sta::RiseFall::rise(), sta::RiseFall::fall()}) {
+        const float c0 = old_p->capacitance(rf, mm);
+        const float c1 = new_p->capacitance(rf, mm);
+        const bool f0 = isStaFinite(c0);
+        const bool f1 = isStaFinite(c1);
+        if (f0 != f1) return false;
+        if (f0 && std::abs(c0 - c1) > 1e-21f) return false;
+      }
+    }
+    return true;
+  };
   for (PinId pid : design_.instPins(inst)) {
     const NetId nid = design_.pinNet(pid);
     if (nid == kInvalidId) continue;
     if (isClockNetEffective(nid) && design_.pinDir(pid) != PinDir::kOutput) continue;
+    if (design_.pinDir(pid) == PinDir::kInput && inputPortCapUnchanged(design_.pinTermName(pid))) {
+      continue;
+    }
     dirty_nets_.insert(nid);
     for (auto& frame : trial_stack_) frame.touched_nets.insert(nid);
   }
@@ -1284,6 +1315,7 @@ void OpenStaIncBackend::onPinConnected(PinId pin, NetId net) {
 void OpenStaIncBackend::onPinDisconnected(PinId pin, NetId net) {
   if (!attached_) return;
   dirty_nets_.insert(net);
+  if (trial_stack_.empty()) dirty_pins_.insert(pin);
   for (auto& frame : trial_stack_) {
     frame.touched_nets.insert(net);
     frame.had_structural_mutation = true;

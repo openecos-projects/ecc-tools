@@ -3966,6 +3966,374 @@ set_output_delay 20.0 -clock SYS [get_ports {dout spi_mosi}]
         gc_sess.flushAllAndDetach();
         std::cout << "[GENCLK] All 10 generated-clock P0/P1/P2 regressions PASSED!\n";
       }
+
+      // ------------------------------------------------------------------
+      // Test 12 (IECO-12): Incremental DRV set maintenance on >= 34-pin HFN nets
+      // ------------------------------------------------------------------
+      {
+        const fs::path hfn_dir = work_dir / "hfn_drv_parity";
+        fs::create_directories(hfn_dir);
+        const fs::path hfn_lef = hfn_dir / "hfn.lef";
+        const fs::path hfn_lib = hfn_dir / "hfn.lib";
+        const fs::path hfn_sdc = hfn_dir / "hfn.sdc";
+        const fs::path hfn_def = hfn_dir / "hfn.def";
+
+        writeText(hfn_lef, R"LEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE CoreSite CLASS CORE ; SIZE 0.200 BY 2.000 ; END CoreSite
+LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.400 ; WIDTH 0.200 ; END M1
+MACRO BUFX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.5 0.15 1.5 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.5 0.35 1.5 ; END END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.800 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.5 0.15 1.5 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.5 0.75 1.5 ; END END Y
+END BUFX2
+MACRO BUFX1_VT
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.5 0.15 1.5 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.5 0.35 1.5 ; END END Y
+END BUFX1_VT
+MACRO DFFX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 1.200 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.1 0.5 0.2 1.5 ; END END CK
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.5 0.4 1.5 ; END END D
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.9 0.5 1.0 1.5 ; END END Q
+END DFFX1
+END LIBRARY
+)LEF");
+
+        writeText(hfn_lib, R"LIB(library(hfn_drv_lib) {
+  delay_model : table_lookup ;
+  time_unit : "1ps" ;
+  voltage_unit : "1V" ;
+  current_unit : "1mA" ;
+  capacitive_load_unit(1, pf) ;
+  pulling_resistance_unit : "1kohm" ;
+  nom_process : 1.0 ;
+  nom_temperature : 25.0 ;
+  nom_voltage : 1.0 ;
+  default_max_transition : 100.0 ;
+  slew_lower_threshold_pct_rise : 20 ;
+  slew_upper_threshold_pct_rise : 80 ;
+  slew_lower_threshold_pct_fall : 20 ;
+  slew_upper_threshold_pct_fall : 80 ;
+  input_threshold_pct_rise : 50 ;
+  input_threshold_pct_fall : 50 ;
+  output_threshold_pct_rise : 50 ;
+  output_threshold_pct_fall : 50 ;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition ;
+    variable_2 : total_output_net_capacitance ;
+    index_1 ("10.0, 200.0") ;
+    index_2 ("0.01, 0.50") ;
+  }
+  lu_table_template(c2x2) {
+    variable_1 : constrained_pin_transition ;
+    variable_2 : related_pin_transition ;
+    index_1 ("10.0, 200.0") ;
+    index_2 ("10.0, 200.0") ;
+  }
+  cell(BUFX1) {
+    area : 1.0 ;
+    pin(A) { direction : input ; capacitance : 0.005 ; max_transition : 90.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.150 ;
+      max_fanout : 40.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("20.0, 140.0", "55.0, 200.0") ; }
+        cell_fall(t2x2) { values("20.0, 140.0", "55.0, 200.0") ; }
+        rise_transition(t2x2) { values("15.0, 220.0", "50.0, 280.0") ; }
+        fall_transition(t2x2) { values("15.0, 220.0", "50.0, 280.0") ; }
+      }
+    }
+  }
+  cell(BUFX1_VT) {
+    area : 1.0 ;
+    pin(A) { direction : input ; capacitance : 0.005 ; max_transition : 90.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.200 ;
+      max_fanout : 40.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("16.0, 110.0", "45.0, 160.0") ; }
+        cell_fall(t2x2) { values("16.0, 110.0", "45.0, 160.0") ; }
+        rise_transition(t2x2) { values("12.0, 180.0", "40.0, 230.0") ; }
+        fall_transition(t2x2) { values("12.0, 180.0", "40.0, 230.0") ; }
+      }
+    }
+  }
+  cell(BUFX2) {
+    area : 2.0 ;
+    pin(A) { direction : input ; capacitance : 0.012 ; max_transition : 90.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.600 ;
+      max_fanout : 64.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("10.0, 35.0", "22.0, 60.0") ; }
+        cell_fall(t2x2) { values("10.0, 35.0", "22.0, 60.0") ; }
+        rise_transition(t2x2) { values("8.0, 45.0", "16.0, 75.0") ; }
+        fall_transition(t2x2) { values("8.0, 45.0", "16.0, 75.0") ; }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 4.0 ;
+    ff(IQ, IQN) { clocked_on : "CK" ; next_state : "D" ; }
+    pin(CK) { direction : input ; clock : true ; capacitance : 0.005 ; }
+    pin(D) {
+      direction : input ;
+      capacitance : 0.003 ;
+      max_transition : 90.0 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : setup_rising ;
+        rise_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+        fall_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+      }
+      timing() {
+        related_pin : "CK" ;
+        timing_type : hold_rising ;
+        rise_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+        fall_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+      }
+    }
+    pin(Q) {
+      direction : output ;
+      function : "IQ" ;
+      max_capacitance : 0.500 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : rising_edge ;
+        cell_rise(t2x2) { values("25.0, 50.0", "35.0, 70.0") ; }
+        cell_fall(t2x2) { values("25.0, 50.0", "35.0, 70.0") ; }
+        rise_transition(t2x2) { values("12.0, 35.0", "18.0, 45.0") ; }
+        fall_transition(t2x2) { values("12.0, 35.0", "18.0, 45.0") ; }
+      }
+    }
+  }
+}
+)LIB");
+
+        writeText(hfn_sdc, R"SDC(
+create_clock -name clk -period 1000.0 [get_ports clk]
+set_input_delay -clock clk 10.0 [get_ports din]
+set_output_delay -clock clk 10.0 [get_ports dout]
+)SDC");
+
+        // Build 48-fanout (49-pin, >= 34 pins) HFN net driving 48 2-stage comb chains +
+        // 6000 unrelated background cells so full rebuildDrvViolSets() scans ~12,000+ pins/nets
+        // while incremental update touches only the affected HFN & downstream cone.
+        constexpr int kHfnFanout = 48;
+        constexpr int kBgCells = 6000;
+        const int total_comps = 2 + kHfnFanout * 3 + kBgCells + 2;
+        const int total_nets = 3 + kHfnFanout * 3 + kBgCells + 1;
+        std::ostringstream def_ss;
+        def_ss << "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\n"
+               << "DESIGN hfn_drv_top ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+               << "DIEAREA ( 0 0 ) ( 200000 100000 ) ;\n";
+        for (int r = 0; r < 40; ++r) {
+          def_ss << "ROW r" << r << " CoreSite 0 " << (r * 2000) << " N DO 800 BY 1 STEP 200 0 ;\n";
+        }
+        def_ss << "COMPONENTS " << total_comps << " ;\n";
+        def_ss << "  - u_launch DFFX1 + PLACED ( 0 0 ) N ;\n";
+        def_ss << "  - u_hfn_drv BUFX2 + PLACED ( 2000 0 ) N ;\n";
+        for (int i = 0; i < kHfnFanout; ++i) {
+          def_ss << "  - u_hfn_s" << i << " BUFX1 + PLACED ( " << (4000 + i * 1000) << " 2000 ) N ;\n";
+          def_ss << "  - u_hfn_d" << i << " BUFX1 + PLACED ( " << (4000 + i * 1000) << " 4000 ) N ;\n";
+          def_ss << "  - u_hfn_ff" << i << " DFFX1 + PLACED ( " << (4000 + i * 1000) << " 6000 ) N ;\n";
+        }
+        def_ss << "  - u_bg_src DFFX1 + PLACED ( 0 10000 ) N ;\n";
+        for (int i = 0; i < kBgCells; ++i) {
+          const int row = 10 + (i / 60);
+          const int x = 2000 + (i % 60) * 1200;
+          def_ss << "  - u_bg_" << i << " BUFX1 + PLACED ( " << x << " " << (row * 2000) << " ) N ;\n";
+        }
+        def_ss << "  - u_bg_cap DFFX1 + PLACED ( 80000 70000 ) N ;\n";
+        def_ss << "END COMPONENTS\n";
+        def_ss << "PINS 3 ;\n"
+               << "  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;\n"
+               << "  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;\n"
+               << "  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 90000 70000 ) N ;\n"
+               << "END PINS\n";
+        def_ss << "NETS " << total_nets << " ;\n";
+        def_ss << "  - clk ( PIN clk ) ( u_launch CK ) ( u_bg_src CK ) ( u_bg_cap CK )";
+        for (int i = 0; i < kHfnFanout; ++i) def_ss << " ( u_hfn_ff" << i << " CK )";
+        def_ss << " + USE CLOCK ;\n";
+        def_ss << "  - din ( PIN din ) ( u_launch D ) ( u_bg_src D ) + USE SIGNAL ;\n";
+        def_ss << "  - n_launch ( u_launch Q ) ( u_hfn_drv A ) + USE SIGNAL ;\n";
+        def_ss << "  - n_hfn ( u_hfn_drv Y )";
+        for (int i = 0; i < kHfnFanout; ++i) def_ss << " ( u_hfn_s" << i << " A )";
+        def_ss << " + USE SIGNAL ;\n";
+        for (int i = 0; i < kHfnFanout; ++i) {
+          def_ss << "  - n_s" << i << " ( u_hfn_s" << i << " Y ) ( u_hfn_d" << i << " A ) + USE SIGNAL ;\n";
+          def_ss << "  - n_d" << i << " ( u_hfn_d" << i << " Y ) ( u_hfn_ff" << i << " D ) + USE SIGNAL ;\n";
+          def_ss << "  - n_q" << i << " ( u_hfn_ff" << i << " Q ) + USE SIGNAL ;\n";
+        }
+        def_ss << "  - n_bg_0 ( u_bg_src Q ) ( u_bg_0 A ) + USE SIGNAL ;\n";
+        for (int i = 0; i + 1 < kBgCells; ++i) {
+          def_ss << "  - n_bg_" << (i + 1) << " ( u_bg_" << i << " Y ) ( u_bg_" << (i + 1) << " A ) + USE SIGNAL ;\n";
+        }
+        def_ss << "  - n_bg_end ( u_bg_" << (kBgCells - 1) << " Y ) ( u_bg_cap D ) + USE SIGNAL ;\n";
+        def_ss << "  - dout ( u_bg_cap Q ) ( PIN dout ) + USE SIGNAL ;\n";
+        def_ss << "END NETS\nEND DESIGN\n";
+        writeText(hfn_def, def_ss.str());
+
+        idb::IdbBuilder hfn_builder;
+        std::vector<std::string> hfn_lefs{hfn_lef.string()};
+        hfn_builder.buildLef(hfn_lefs);
+        hfn_builder.buildDef(hfn_def.string());
+        check(dv.attach(hfn_builder.get_def_service()->get_design(),
+                        hfn_builder.get_def_service()->get_layout()),
+              "hfn_drv_parity attach design failed");
+        ieco::OpenStaAttachConfig hfn_cfg;
+        hfn_cfg.max_lib_paths = {hfn_lib.string()};
+        hfn_cfg.sdc_path = hfn_sdc.string();
+        check(tv.attachFromOpenSta(hfn_cfg), "hfn_drv_parity attachFromOpenSta failed");
+        tv.updateIncremental();
+
+        const ieco::InstId hfn_drv = dv.findInst("u_hfn_drv");
+        const ieco::InstId hfn_s0 = dv.findInst("u_hfn_s0");
+        const ieco::MasterId mb1 = dv.findMaster("BUFX1");
+        const ieco::MasterId mb1_vt = dv.findMaster("BUFX1_VT");
+        const ieco::MasterId mb2 = dv.findMaster("BUFX2");
+
+        auto checkDrvParity = [&](const char* label) -> ieco::TimingMetrics {
+          tv.updateIncremental();
+          const auto inc_det = tv.globalMetricsDetailed();
+          check(inc_det.complete_drv, std::string(label) + ": complete_drv must stay true");
+          const auto inc_m = inc_det.metrics;
+          tv.rebuildAllDrvSets();
+          const auto full_m = tv.globalMetrics();
+          check(inc_m.slew_violations == full_m.slew_violations &&
+                    inc_m.cap_violations == full_m.cap_violations &&
+                    inc_m.fanout_violations == full_m.fanout_violations,
+                std::string(label) + ": DRV parity mismatch inc=(" +
+                    std::to_string(inc_m.slew_violations) + "," +
+                    std::to_string(inc_m.cap_violations) + "," +
+                    std::to_string(inc_m.fanout_violations) + ") vs full=(" +
+                    std::to_string(full_m.slew_violations) + "," +
+                    std::to_string(full_m.cap_violations) + "," +
+                    std::to_string(full_m.fanout_violations) + ")");
+          return inc_m;
+        };
+
+        // 12a. Baseline (BUFX2 driving 48*0.005pF = 0.24pF): 0 DRV violations.
+        const auto m_clean = checkDrvParity("hfn baseline clean");
+        check(m_clean.slew_violations == 0 && m_clean.cap_violations == 0 &&
+                  m_clean.fanout_violations == 0,
+              "hfn baseline expected 0 DRVs");
+
+        // 12b. Downsize HFN driver BUFX2 -> BUFX1 on 49-pin net: adds cap, fanout, and slew DRVs
+        //      (including downstream slew violations on u_hfn_s*!). Must match full rebuild exactly.
+        check(dv.replaceMaster(hfn_drv, mb1), "hfn downsize BUFX1 failed");
+        const auto m_viol = checkDrvParity("hfn downsize adds violations");
+        check(m_viol.cap_violations >= 1 && m_viol.fanout_violations >= 1 &&
+                  m_viol.slew_violations >= kHfnFanout,
+              "hfn downsize must produce cap + fanout + >=48 slew violations");
+
+        // 12c. Same-cap VT swap on HFN sink u_hfn_s0 (BUFX1 -> BUFX1_VT) + cap-changing resize
+        //      (BUFX1_VT -> BUFX2 -> BUFX1) on the 49-pin net: parity preserved both ways!
+        check(dv.replaceMaster(hfn_s0, mb1_vt), "hfn sink same-cap VT swap failed");
+        checkDrvParity("hfn sink same-cap VT swap");
+        check(dv.replaceMaster(hfn_s0, mb2), "hfn sink upsize failed");
+        checkDrvParity("hfn sink cap-changing upsize");
+        check(dv.replaceMaster(hfn_s0, mb1), "hfn sink restore failed");
+        checkDrvParity("hfn sink restore");
+
+        // 12d. TrialScope kFullIncremental eval + rollback on the 49-pin net must restore exact DRVs.
+        {
+          ieco::EcoTransaction tx(dv);
+          ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&hfn_drv, 1));
+          check(dv.replaceMaster(hfn_drv, mb2), "hfn trial upsize failed");
+          const auto tr = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+          check(tr.complete_drv && tr.metrics.slew_violations == 0 &&
+                    tr.metrics.cap_violations == 0 && tr.metrics.fanout_violations == 0,
+                "hfn TrialScope kFullIncremental must clear all DRVs accurately");
+          tx.rollback();
+        }
+        const auto m_after_rb = checkDrvParity("hfn after TrialScope rollback");
+        check(m_after_rb.slew_violations == m_viol.slew_violations &&
+                  m_after_rb.cap_violations == m_viol.cap_violations &&
+                  m_after_rb.fanout_violations == m_viol.fanout_violations,
+              "hfn TrialScope rollback must restore exact pre-trial DRV counts");
+
+        // 12e. Upsize HFN driver BUFX1 -> BUFX2: clears all cap, fanout, and slew violations!
+        check(dv.replaceMaster(hfn_drv, mb2), "hfn upsize BUFX2 failed");
+        const auto m_cleared = checkDrvParity("hfn upsize clears violations");
+        check(m_cleared.slew_violations == 0 && m_cleared.cap_violations == 0 &&
+                  m_cleared.fanout_violations == 0,
+              "hfn upsize must clear all DRVs");
+
+        // 12f. Micro-benchmark (apples-to-apples): 30x HFN sink edits with incremental DRV
+        //      maintenance vs pre-IECO-12 full rebuildDrvViolSets() on every edit.
+        constexpr int kBenchIters = 30;
+        const auto t_inc0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb2 : mb1), "bench replaceMaster failed");
+          tv.updateIncremental();
+          (void)tv.globalMetrics();
+        }
+        const double inc_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_inc0)
+                .count();
+        const auto t_full0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb2 : mb1), "bench full replaceMaster failed");
+          tv.updateIncremental();
+          tv.rebuildAllDrvSets();
+          (void)tv.globalMetrics();
+        }
+        const double full_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_full0)
+                .count();
+        const auto t_vt_inc0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb1_vt : mb1), "bench vt replaceMaster failed");
+          tv.updateIncremental();
+          (void)tv.globalMetrics();
+        }
+        const double vt_inc_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vt_inc0)
+                .count();
+        const auto t_vt_full0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb1_vt : mb1), "bench vt full replaceMaster failed");
+          tv.updateIncremental();
+          tv.rebuildAllDrvSets();
+          (void)tv.globalMetrics();
+        }
+        const double vt_full_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vt_full0)
+                .count();
+        std::cout << "[IECO-12 bench] 30x 49-pin HFN cap-changing edit (6000 bg cells): inc="
+                  << inc_ms << "ms vs full_rebuild=" << full_ms << "ms (speedup="
+                  << (full_ms / std::max(inc_ms, 1e-6)) << "x)\n";
+        std::cout << "[IECO-12 bench] 30x 49-pin HFN same-cap VT swap (6000 bg cells): inc="
+                  << vt_inc_ms << "ms vs full_rebuild=" << vt_full_ms << "ms (speedup="
+                  << (vt_full_ms / std::max(vt_inc_ms, 1e-6)) << "x)\n";
+        check(inc_ms < full_ms, "incremental HFN DRV update must be faster than full rebuild");
+        check(vt_inc_ms < vt_full_ms, "incremental HFN same-cap VT swap must be faster than full rebuild");
+        sess_opensta.flushAllAndDetach();
+      }
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();
