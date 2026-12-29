@@ -396,7 +396,7 @@ auto DriverPlacement::select(std::span<const ClockLoad> loads, Polarity upstream
   if (_trunk_anchors == TrunkAnchors::kSourceFacing && centered) {
     auto facing = pullTrunkWithinLoads(*centered, loads, 0.0);
     if (facing && facing->route.wirelength_um <= centered->route.wirelength_um && facing->route.physical_load_pf <= centered->route.physical_load_pf
-        && facing->route.timing_load_pf <= centered->route.timing_load_pf && facing->route.fullTrackLoadPf() <= centered->route.fullTrackLoadPf()) {
+        && facing->route.timing_load_pf <= centered->route.timing_load_pf && facing->route.loadPf() <= centered->route.loadPf()) {
       const auto& load = facing->load;
       facing->score_ns = load.arrival_max_ns + _timing->masters().front().slope_ns_per_pf * load.pin_cap_pf + (load.arrival_max_ns - load.arrival_min_ns);
       return facing;
@@ -437,7 +437,7 @@ auto DriverPlacement::selectRadialAt(std::span<const ClockLoad> loads, Polarity 
       continue;
     }
     auto choice = certify(*master, anchor, loads, upstream_polarity, weight, false, true, &access);
-    if (!choice || choice->route.fullTrackLoadPf() > LoadConstrainedCap(master->hard_cap_pf, master->driver.output_limits.cap_forced, loads)) {
+    if (!choice || choice->route.loadPf() > LoadConstrainedCap(master->hard_cap_pf, master->driver.output_limits.cap_forced, loads)) {
       continue;
     }
     const auto wave = StageTimingModel::evaluateDriver(cell, _timing->referenceSlew(), choice->route.timing_load_pf, FastStaAnalysisKind::kLate);
@@ -469,7 +469,7 @@ auto DriverPlacement::selectMerge(std::span<const ClockLoad> loads, Polarity ups
     const auto bounds = LoadBounds(loads);
     const double dbu = _routing->rc().dbu_per_um;
     const double span_um = dbu > 0.0 ? ManhattanDbu(bounds.get_lower_left(), bounds.get_upper_right()) / dbu : 0.0;
-    const double wire_cap = _routing->minFullTrackCapPerUm();
+    const double wire_cap = _routing->minWireCapPerUm();
     const bool built = std::ranges::any_of(loads, [](const ClockLoad& load) { return load.kind == LoadKind::kBuiltBuffer; });
     const auto could_certify = [&](const MasterTiming* master) {
       if (master->driver.liberty.timing_arc.negative_unate != invert) {
@@ -477,7 +477,7 @@ auto DriverPlacement::selectMerge(std::span<const ClockLoad> loads, Polarity ups
       }
       const auto force = master->driver.output_limits.cap_forced;
       const auto cap_limit = LoadConstrainedCap(master->hard_cap_pf, force, loads);
-      if (built && wire_cap > 0.0 && pin_cap + span_um * wire_cap > cap_limit - TrunkCapReservePf(*_routing, master->driver.geometry, loads)) {
+      if (built && wire_cap > 0.0 && pin_cap + span_um * wire_cap > cap_limit) {
         return false;
       }
       return loads.size() == 1U ? pin_cap <= cap_limit
@@ -549,11 +549,11 @@ auto DriverPlacement::repositionRobustAt(const DriverChoice& driver, std::span<c
     if (lower_wire > driver.master->wireLimitUm(std::ranges::all_of(loads, terminal))) {
       return std::nullopt;
     }
-    const auto min_full_track = _routing->minFullTrackCapPerUm();
-    if (lower_wire > 0.0 && min_full_track > 0.0 && std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; })) {
+    const auto min_routed = _routing->minWireCapPerUm();
+    if (lower_wire > 0.0 && min_routed > 0.0 && std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; })) {
       const auto pin_cap = std::accumulate(loads.begin(), loads.end(), 0.0, [](double sum, const auto& load) { return sum + load.pin_cap_pf; });
       const auto hard_cap = LoadConstrainedCap(driver.master->hard_cap_pf, driver.master->driver.output_limits.cap_forced, loads);
-      if (pin_cap + lower_wire * min_full_track > hard_cap) {
+      if (pin_cap + lower_wire * min_routed > hard_cap) {
         return std::nullopt;
       }
     }
@@ -623,36 +623,7 @@ auto footprint(const LocalLegalization::CellPlacement& pose) -> Rect<int>
   return {pose.origin, {pose.origin.get_x() + pose.geometry.width_dbu, pose.origin.get_y() + pose.geometry.height_dbu}};
 }
 
-auto overlapsArea(const Rect<int>& first, const Rect<int>& second) -> bool
-{
-  const auto overlap = first.intersect(second);
-  return overlap && overlap->get_min_x() < overlap->get_max_x() && overlap->get_min_y() < overlap->get_max_y();
-}
-
 }  // namespace
-
-auto TrunkCapReservePf(const RouteEstimator& routing, const ClockCellGeometry& geometry, std::span<const ClockLoad> loads,
-                       const LocalLegalization::CellPlacement* parent) -> double
-{
-  double displacement_dbu = 0.0;
-  bool trunk = false;
-  const auto parent_box = parent ? footprint(*parent) : Rect<int>{};
-  for (const auto& load : loads) {
-    trunk = trunk || load.kind == LoadKind::kBuiltBuffer;
-    if (load.access_geom.movable_cell_span_dbu <= 0.0) {
-      continue;
-    }
-    const auto& box = load.access_geom.cell_footprint;
-    if (!box || (parent && overlapsArea(*box, parent_box)) || std::ranges::any_of(loads, [&](const ClockLoad& other) {
-          return &load != &other && other.access_geom.cell_footprint && overlapsArea(*box, *other.access_geom.cell_footprint);
-        })) {
-      displacement_dbu += load.access_geom.movable_cell_span_dbu;
-    }
-  }
-  // Reserve translation for unresolved or overlapping footprints. The
-  // materialized trunk is checked again after joint placement.
-  return trunk ? routing.fullTrackExtensionCapPf(CellSpanDbu(geometry) + displacement_dbu) : 0.0;
-}
 
 auto DriverPlacement::pullTrunkTowardSource(const DriverChoice& current, std::span<const ClockLoad> loads, double target_skew_ns, double min_step_dbu,
                                             TrunkPull objective, double max_requested_pull_dbu, std::optional<ArrivalWindow> arrival_window) const
@@ -675,20 +646,18 @@ auto DriverPlacement::pullTrunkTowardSource(const DriverChoice& current, std::sp
   const bool wire_neutral = objective == TrunkPull::kWireNeutral;
   const bool radial_deficit = objective == TrunkPull::kRadialDeficit;
   const double safe_cap = LoadConstrainedCap(master.safe_cap_pf, master.driver.output_limits.cap_forced, loads);
-  const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads)
-                          - TrunkCapReservePf(*_routing, master.driver.geometry, loads, &current.placement);
-  const double routed_load = limits_trunk_pull ? RouteEstimator::projectedDetailedLoadPf(current.route, hard_cap, true) : current.route.fullTrackLoadPf();
+  const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
+  const double routed_load = current.route.loadPf();
   const double cap_headroom = std::min(safe_cap - std::max(current.route.physical_load_pf, current.route.timing_load_pf), hard_cap - routed_load);
-  const double full_track_cap_per_um = limits_trunk_pull ? _routing->promotedTrackExtensionCapPf(dbu) : _routing->fullTrackExtensionCapPf(dbu);
-  if (!(full_track_cap_per_um > 0.0)) {
+  const double routed_cap_per_um = _routing->extensionCapPf(dbu);
+  if (!(routed_cap_per_um > 0.0)) {
     return std::nullopt;
   }
-  const double wl_headroom_um = std::min(master.safe_wirelength_um - current.route.wirelength_um, cap_headroom / full_track_cap_per_um);
+  const double wl_headroom_um = std::min(master.safe_wirelength_um - current.route.wirelength_um, cap_headroom / routed_cap_per_um);
   const auto radial_headroom = [&](const MasterTiming& candidate) {
     const auto forced = candidate.driver.output_limits.cap_forced;
-    const auto cap = LoadConstrainedCap(candidate.hard_cap_pf, forced, loads)
-                     - TrunkCapReservePf(*_routing, candidate.driver.geometry, loads, &candidate == &master ? &current.placement : nullptr);
-    return (cap - current.route.fullTrackLoadPf()) / full_track_cap_per_um * dbu;
+    const auto cap = LoadConstrainedCap(candidate.hard_cap_pf, forced, loads);
+    return (cap - current.route.loadPf()) / routed_cap_per_um * dbu;
   };
   double radial_headroom_dbu = 0.0;
   if (radial_deficit) {
@@ -732,7 +701,7 @@ auto DriverPlacement::pullTrunkTowardSource(const DriverChoice& current, std::sp
       if ((!moved || (radial_deficit && pull_dbu > radial_headroom(*moved->master))) && !wire_neutral) {
         moved = selectMergeAt(loads, current.load.polarity, point);
       }
-      if (!moved || (limits_trunk_pull && RouteEstimator::projectedDetailedLoadPf(moved->route, hard_cap, true) > hard_cap)
+      if (!moved || (limits_trunk_pull && moved->route.loadPf() > hard_cap)
           || (radial_deficit && ManhattanDbu(current.output, moved->output) > std::min(max_pull_dbu, radial_headroom(*moved->master)))
           || moved->pin_access_detours > current.pin_access_detours || blocksTrunkAccessMove(current.output, moved->output)
           || (preserve_crossings && _routing->trunkPinAccessCrossingUm(moved->output, loads) > old_crossing_um)
@@ -848,7 +817,7 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
 {
   const bool leaf = std::ranges::all_of(loads, terminal);
   const double cap_limit = LoadConstrainedCap(robust ? master.loadLimitPf(leaf) : master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
-  const double full_track_limit = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
+  const double routed_limit = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
   int min_x = std::numeric_limits<int>::max();
   int min_y = min_x;
   int max_x = std::numeric_limits<int>::min();
@@ -873,9 +842,8 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
   if (pin_cap > cap_limit || (robust && load_span > master.wireLimitUm(leaf))) {
     return std::nullopt;
   }
-  const double min_full_track = has_built ? _routing->minFullTrackCapPerUm() : 0.0;
-  if (_certifications && min_full_track > 0.0
-      && pin_cap + load_span * min_full_track > full_track_limit - TrunkCapReservePf(*_routing, master.driver.geometry, loads)) {
+  const double min_routed = has_built ? _routing->minWireCapPerUm() : 0.0;
+  if (_certifications && min_routed > 0.0 && pin_cap + load_span * min_routed > routed_limit) {
     return std::nullopt;
   }
   const auto& pose = placeAnchor(anchor, master.driver.geometry);
@@ -887,14 +855,13 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
   if (!_routing->outsideObstructions(input) || !_routing->outsideObstructions(output)) {
     return std::nullopt;
   }
-  const double hard_cap_limit = full_track_limit - TrunkCapReservePf(*_routing, master.driver.geometry, loads, &*pose);
   const double slew_limit = robust ? std::min(master.slewLimitNs(leaf), _slew_limit_ns) : _slew_limit_ns;
   const double hpwl_um
       = hpwl(std::min(min_x, output.get_x()), std::max(max_x, output.get_x()), std::min(min_y, output.get_y()), std::max(max_y, output.get_y()));
   if (robust && hpwl_um > master.wireLimitUm(leaf)) {
     return std::nullopt;
   }
-  if (min_full_track > 0.0 && pin_cap + hpwl_um * min_full_track > hard_cap_limit) {
+  if (min_routed > 0.0 && pin_cap + hpwl_um * min_routed > routed_limit) {
     return std::nullopt;
   }
   PinAccess uncached;
@@ -909,28 +876,16 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
   if (!route || (robust && route->wirelength_um > master.wireLimitUm(leaf)) || std::max(route->physical_load_pf, route->timing_load_pf) > cap_limit) {
     return std::nullopt;
   }
-  if (has_built && route->fullTrackLoadPf() > hard_cap_limit) {
-    return std::nullopt;
-  }
-  // Reach recovery builds provisional groups before their drivers have
-  // row sites. Use the measured pin/wire load and the hard trunk track
-  // budget above for those anchors. The detailed detour and drop reserves
-  // depend on the eventual sites and are priced in assignDriverSites and
-  // rechecked on the materialized routes.
   const bool trunk = has_built || std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kExistingClockBranch; });
-  const bool provisional = usesPromotedReach() || _trunk_access == TrunkAccess::kDepthReach;
-  const bool checks_projected = (_routing->hasPinAccessObstructions() || _routing->hasTrackPromotion()) && _routing->hasSpatialCoupling() && !provisional;
-  const auto projected = checks_projected ? RouteEstimator::projectedDriverLoadPf(*route, full_track_limit, trunk, !trunk, _independent_route)
-                                          : (trunk ? route->fullTrackLoadPf() : std::max(route->physical_load_pf, route->timing_load_pf));
-  if (projected > full_track_limit) {
+  const double working_load = route->loadPf();
+  if (working_load > routed_limit) {
     return std::nullopt;
   }
   // A weaker master can run out of transition before the net runs out
   // of capacitance. Try the other legal strengths before asking the
   // clusterer to split. The parent is priced with this master's Cin.
-  const bool operating = master.reservesAccess();
-  const double working_load = operating ? master.operatingLoadPf(*route, projected, trunk ? 0U : loads.size()) : projected;
-  if (operating && working_load > std::min(full_track_limit, master.loadLimitPf(leaf)))
+  const bool operating = master.hasOperatingLimits();
+  if (operating && working_load > std::min(routed_limit, master.loadLimitPf(leaf)))
     return std::nullopt;
   const std::optional<double> trunk_wire_slew_limit
       = (robust && enforce_trunk_slew) ? std::optional{RobustTrunkWireSlewLimit(master.safe_slew_ns)} : std::nullopt;
@@ -944,7 +899,7 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
   // A repeater or a reach-limited trunk must propagate the projected
   // input budget immediately. Local forks can still redistribute loads.
   // Check those at site assignment once their children have row sites.
-  if ((operating || (checks_projected && trunk && (loads.size() == 1U || needsLongTrunk()))) && working_load > route->timing_load_pf) {
+  if ((operating || trunk) && working_load > route->timing_load_pf) {
     const auto worst = master.worstOutputSlew(working_load);
     const auto limit = std::min(operating ? master.operatingLimitNs(leaf) : _slew_limit_ns,
                                 UsableElectricalLimit(master.driver.liberty.output_slew_limit_ns).value_or(_slew_limit_ns));
@@ -1020,46 +975,6 @@ auto DriverPlacement::minSingleEntryCapFromSource() const -> std::optional<doubl
   return minimum;
 }
 
-auto DriverPlacement::minSingleEntrySourceCap(const std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>& placement_override, double cap_limit_pf,
-                                              bool independent_routes) const -> std::optional<SingleEntrySourceCap>
-{
-  std::optional<SingleEntrySourceCap> minimum;
-  const DriverAnchor source_anchor{AnchorKind::kExplicit, _source};
-  for (const auto* master : _masters_by_area) {
-    const auto& cell = master->driver.liberty;
-    if (!cell.timing_arc.positive_unate) {
-      continue;
-    }
-    const auto placed
-        = placement_override ? place(placement_override, source_anchor, master->driver.geometry) : placeAnchor(source_anchor, master->driver.geometry);
-    if (!placed) {
-      continue;
-    }
-    const auto input = terminalAt(*placed, placed->geometry.input_offset_dbu);
-    const ClockLoad load{
-        .kind = LoadKind::kBuiltBuffer,
-        .access_geom = {.point = input, .pin_layers = master->driver.input_layers},
-        .pin_cap_pf = cell.input_cap_pf,
-    };
-    const auto route = _routing->measure(_source, std::span(&load, 1U), _source_layers);
-    if (!route) {
-      continue;
-    }
-    const double actual = std::max(route->physical_load_pf, route->timing_load_pf);
-    if (cap_limit_pf > 0.0 && actual > cap_limit_pf) {
-      continue;
-    }
-    double full_track = route->fullTrackLoadPf();
-    if ((_routing->hasPinAccessObstructions() || _routing->hasTrackPromotion()) && _routing->hasSpatialCoupling() && cap_limit_pf > 0.0) {
-      full_track = std::max(full_track, RouteEstimator::projectedDriverLoadPf(*route, cap_limit_pf, true, false, independent_routes));
-    }
-    if (!minimum || full_track < minimum->full_track_pf || (full_track == minimum->full_track_pf && actual < minimum->actual_pf)) {
-      minimum = SingleEntrySourceCap{.actual_pf = actual, .full_track_pf = full_track};
-    }
-  }
-  return minimum;
-}
-
 auto DriverPlacement::selectRepeaterAt(const ClockLoad& child, const Point<int>& point, double input_cap_limit_pf, SingleLoadFallback fallback,
                                        const MasterTiming* required_master, bool optimize_delay) const -> std::optional<DriverChoice>
 {
@@ -1116,7 +1031,6 @@ auto DriverPlacement::selectFrom(std::span<const ClockLoad> loads, Polarity upst
   const bool aggregate_trunks = (selection == Selection::kPack || selection == Selection::kMerge)
                                 && std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; });
   // A packed trunk can use more of its characterized slew range while the
-  // driver, every receiver and the full-track route still pass their hard limits.
   return !choice && (loads.size() == 1U || aggregate_trunks) ? selectWithLimits(loads, upstream_polarity, anchors, selection, false) : std::move(choice);
 }
 
@@ -1178,8 +1092,7 @@ auto DriverPlacement::selectWithLimits(std::span<const ClockLoad> loads, Polarit
       const double stage_cost = load.arrival_max_ns + upstream_master.slope_ns_per_pf * cell.input_cap_pf;
       choice->score_ns = stage_cost + (load.arrival_max_ns - load.arrival_min_ns);
       if (upper_partition && (selection == Selection::kLevel || selection == Selection::kPack)) {
-        const double limit = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
-        const double projected = RouteEstimator::projectedDriverLoadPf(choice->route, limit, true, false, true);
+        const double projected = choice->route.loadPf();
         choice->score_ns += master.slope_ns_per_pf * std::max(0.0, projected - choice->route.timing_load_pf);
       }
       if (prices_source) {

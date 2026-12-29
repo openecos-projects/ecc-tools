@@ -5,10 +5,12 @@ add_library(
   ClusterInputPrep.cc
   ClusterLevel.cc
   ClusterSynthesizer.cc
+  ClusterSynthesizerHelpers.cc
   CostDrivenKMeans.cc
   DriverPlacement.cc
   RadialTopology.cc
   RootClosure.cc
+  RootClosureBoundaryAlign.cc
   TreeMaterializer.cc
 )
 

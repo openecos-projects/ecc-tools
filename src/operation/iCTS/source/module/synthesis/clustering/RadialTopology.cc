@@ -44,7 +44,7 @@ struct Reach
 
 auto estimateReach(const ClusterSynthInput& input, const StageTimingModel& timing, const RouteEstimator& routing) -> Reach
 {
-  const double rate = routing.minFullTrackCapPerUm();
+  const double rate = routing.minWireCapPerUm();
   double cap = 0.0;
   double pin_span = 0.0;
   double pin_cap = std::numeric_limits<double>::infinity();
@@ -54,7 +54,7 @@ auto estimateReach(const ClusterSynthInput& input, const StageTimingModel& timin
     const auto& geometry = master.driver.geometry;
     pin_span = std::max(pin_span, ManhattanDbu(geometry.input_offset_dbu, geometry.output_offset_dbu));
   }
-  const double source_cap = input.source.full_track_cap_limit_pf.value_or(input.source.cap_limit_pf);
+  const double source_cap = input.source.cap_limit_pf;
   const auto dbu = routing.rc().dbu_per_um;
   const bool has_wire_cap = rate > 0.0 && dbu > 0.0;
   const double unbounded = std::numeric_limits<double>::infinity();
@@ -155,10 +155,9 @@ struct PulledFrontier
   double stage_reach_um = 0.0;
 };
 
-auto pullOuterLeaves(const ClusterSynthInput& input, const StageTimingModel& timing, const DriverPlacement& placement, const RouteEstimator& routing,
-                     std::span<const ClusterNode> nodes, const LoadGroup& frontier, const Reach& reach, std::size_t depth, bool shallow,
-                     std::size_t incumbent_entries) -> PulledFrontier
-{
+static const auto pullOuterLeavesImpl = [](const ClusterSynthInput& input, const StageTimingModel& timing, const DriverPlacement& placement,
+                                           const RouteEstimator& routing, std::span<const ClusterNode> nodes, const LoadGroup& frontier, const Reach& reach,
+                                           std::size_t depth, bool shallow, std::size_t incumbent_entries) -> PulledFrontier {
   if (depth < 2U || !(reach.wire_pf_per_dbu > 0.0) || !std::isfinite(reach.stage_dbu)) {
     return {};
   }
@@ -192,7 +191,7 @@ auto pullOuterLeaves(const ClusterSynthInput& input, const StageTimingModel& tim
     return {};
   }
   auto stage_reach = qualified ? std::min(hop, RepeaterReachUm(timing, routing, input.max_slew_ns, outer / dbu) * dbu) : hop;
-  const double source_rate = routing.fullTrackExtensionCapPf(dbu) / dbu;
+  const double source_rate = routing.extensionCapPf(dbu) / dbu;
   auto source_reach = qualified && source_rate > 0.0 ? std::min(reach.source_dbu, reach.source_cap_pf / source_rate) : reach.source_dbu;
   if (qualified && incumbent_entries > 0U && source_rate > 0.0) {
     const double cap_share = reach.source_cap_pf / incumbent_entries;
@@ -225,7 +224,8 @@ auto pullOuterLeaves(const ClusterSynthInput& input, const StageTimingModel& tim
     }
     const auto median = spans.begin() + static_cast<std::ptrdiff_t>(spans.size() / 2U);
     std::ranges::nth_element(spans, median);
-    stage_reach = std::min(stage_reach, LoadedRadialAdvanceUm(timing, routing, input.max_slew_ns, outer / dbu, degree, degree * pin_cap, *median) * dbu);
+    stage_reach
+        = std::min(stage_reach, LoadedRadialAdvanceUm(timing, routing, input.max_slew_ns, outer / dbu, static_cast<double>(degree) * pin_cap, *median) * dbu);
     CTSLOG.info(Loc::current(), "Clock radial cluster load: root=", input.root_net->get_name(), ", depth=", depth, ", source_entries=", incumbent_entries,
                 ", trunk_fanout=", degree, ", trunk_pin_cap_pf=", degree * pin_cap, ", receiver_span_um=", *median / dbu);
   }
@@ -274,7 +274,7 @@ auto pullOuterLeaves(const ClusterSynthInput& input, const StageTimingModel& tim
       const auto at = [&](const Point<int>& anchor) -> std::optional<DriverChoice> {
         auto moved = shallow ? placement.repositionRobustAt(old, children, anchor)
                              : placement.selectRadialAt(children, old.load.polarity, anchor, timing.stageDelay(), timing.masters().front().slope_ns_per_pf);
-        if (!moved || moved->route.fullTrackLoadPf() > cap || moved_radius(*moved) >= radius(id)
+        if (!moved || moved->route.loadPf() > cap || moved_radius(*moved) >= radius(id)
             || (qualified && (ManhattanDbu(start, moved->output) > predicted * distance || routing.blocksPinAccessMove(old.output, moved->output)))
             || moved->load.arrival_max_ns > old.load.arrival_max_ns + timing.stageDelay()) {
           return std::nullopt;
@@ -305,8 +305,8 @@ auto pullOuterLeaves(const ClusterSynthInput& input, const StageTimingModel& tim
       }
       return std::nullopt;
     };
-    const double extension_cap = routing.fullTrackExtensionCapPf(ManhattanDbu(old.output, source));
-    const double headroom = extension_cap > 0.0 ? (cap - old.route.fullTrackLoadPf()) / extension_cap : 1.0;
+    const double extension_cap = routing.extensionCapPf(ManhattanDbu(old.output, source));
+    const double headroom = extension_cap > 0.0 ? (cap - old.route.loadPf()) / extension_cap : 1.0;
     auto moved = select(loads, old.output, headroom);
     const double best_radius = moved ? moved_radius(*moved) : radius(id);
     if (!shallow && best_radius > (qualified ? covered : shorter_boundary) && node.children.size() >= 2U && result.split < root_fanout) {
@@ -346,6 +346,13 @@ auto pullOuterLeaves(const ClusterSynthInput& input, const StageTimingModel& tim
     result.outer_radius_dbu = std::max(result.outer_radius_dbu, ManhattanDbu(source, result.nodes[id].load.access_geom.point));
   }
   return result;
+};
+
+auto pullOuterLeaves(const ClusterSynthInput& input, const StageTimingModel& timing, const DriverPlacement& placement, const RouteEstimator& routing,
+                     std::span<const ClusterNode> nodes, const LoadGroup& frontier, const Reach& reach, std::size_t depth, bool shallow,
+                     std::size_t incumbent_entries) -> PulledFrontier
+{
+  return pullOuterLeavesImpl(input, timing, placement, routing, nodes, frontier, reach, depth, shallow, incumbent_entries);
 }
 
 class RadialPlanner
@@ -402,11 +409,11 @@ class RadialPlanner
     double heaviest_l1 = 0.0;
     for (const auto root : roots) {
       if (const auto& driver = _nodes[root].driver) {
-        heaviest_l1 = std::max(heaviest_l1, driver->route.fullTrackLoadPf());
+        heaviest_l1 = std::max(heaviest_l1, driver->route.loadPf());
       }
     }
     if (const auto route = _routing.measure(_input.source.point, _entries, _input.source.pin_layers)) {
-      const double source_load = route->fullTrackLoadPf();
+      const double source_load = route->loadPf();
       work.minimum_source_load = std::min(work.minimum_source_load, source_load);
       work.minimum_heaviest_l1 = std::min(work.minimum_heaviest_l1, heaviest_l1);
       work.minimum_upper_peak_load = std::min(work.minimum_upper_peak_load, std::max(source_load, heaviest_l1));
@@ -542,7 +549,7 @@ class RadialPlanner
         auto entries = _entries;
         entries.push_back(driver.load);
         const auto route = _routing.measure(source, entries, _input.source.pin_layers);
-        source_cap = route ? route->fullTrackLoadPf() : std::numeric_limits<double>::infinity();
+        source_cap = route ? route->loadPf() : std::numeric_limits<double>::infinity();
       }
       const double limit = _reach.source_cap_pf;
       // A legal shared approach keeps the planned portal near the other
@@ -583,11 +590,7 @@ class RadialPlanner
           && std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; })) {
         const auto& master = *candidate->master;
         const auto limit = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, loads);
-        // An unbuffered port gives the radial builder freedom to
-        // redistribute wire without moving across a fixed source arc.
-        const auto& route = candidate->route;
-        const double projected = _input.source.default_port_cap_budget ? RouteEstimator::projectedDetailedLoadPf(route, limit, true)
-                                                                       : route.fullTrackLoadPf() + route.exterior_route_reserve_pf;
+        const double projected = candidate->route.loadPf();
         if (projected > limit) {
           return std::nullopt;
         }
@@ -658,8 +661,8 @@ class RadialPlanner
     const double distance = ManhattanDbu(begin, entrance);
     if (!_profile.mixed_depth && distance >= _input.minimum_route_pitch_dbu) {
       const auto owner_cap = LoadConstrainedCap(best->master->hard_cap_pf, best->master->driver.output_limits.cap_forced, loads);
-      const double per_leg = _routing.fullTrackExtensionCapPf(distance);
-      const double predicted = per_leg > 0.0 ? std::clamp((owner_cap - best->route.fullTrackLoadPf()) / per_leg, 0.0, 1.0) : 1.0;
+      const double per_leg = _routing.extensionCapPf(distance);
+      const double predicted = per_leg > 0.0 ? std::clamp((owner_cap - best->route.loadPf()) / per_leg, 0.0, 1.0) : 1.0;
       auto best_rank = rank(*best);
       const auto pull = [&](const auto& anchor_at) {
         double low = 0.0;
@@ -932,18 +935,15 @@ class RadialPlanner
 
 }  // namespace
 
-auto LoadedRadialAdvanceUm(const StageTimingModel& timing, const RouteEstimator& routing, double design_slew, double distance_um, std::size_t fanout,
-                           double pin_cap_pf, double receiver_span_dbu) -> double
+auto LoadedRadialAdvanceUm(const StageTimingModel& timing, const RouteEstimator& routing, double design_slew, double distance_um, double pin_cap_pf,
+                           double receiver_span_dbu) -> double
 {
-  const double wire_cap = routing.fullTrackExtensionCapPf(receiver_span_dbu);
-  const ClockLoad branch{
-      .kind = LoadKind::kBuiltBuffer, .pin_cap_pf = pin_cap_pf + wire_cap + routing.detailedTrunkReservePf(0.0, fanout), .slew_limit_ns = design_slew};
+  const double wire_cap = routing.extensionCapPf(receiver_span_dbu);
+  const ClockLoad branch{.kind = LoadKind::kBuiltBuffer, .pin_cap_pf = pin_cap_pf + wire_cap, .slew_limit_ns = design_slew, .late_arrivals = {}};
   const double dbu = routing.rc().dbu_per_um;
-  const double full_track_rate = routing.fullTrackExtensionCapPf(dbu) + routing.detailedTrunkReservePf(dbu, 0U);
+  const double routed_rate = routing.extensionCapPf(dbu);
   const double hard_cap = std::ranges::max(timing.masters(), {}, &MasterTiming::hard_cap_pf).hard_cap_pf;
-  const double routed_reach = full_track_rate > 0.0 ? std::max(0.0, hard_cap - branch.pin_cap_pf) / full_track_rate : distance_um;
-  // Reserve promoted-track capacitance on the through run and access drops
-  // before finding the remaining Liberty-legal wire reach.
+  const double routed_reach = routed_rate > 0.0 ? std::max(0.0, hard_cap - branch.pin_cap_pf) / routed_rate : distance_um;
   return RepeaterReachUm(timing, routing, design_slew, std::min(routed_reach, distance_um), branch);
 }
 
@@ -1171,8 +1171,8 @@ auto PlanRadialTree(const ClusterSynthInput& input, const StageTimingModel& timi
                 ", original_radius_um=", radius / dbu, ", pulled_radius_um=", (pulled.moved == 0U ? radius : pulled.outer_radius_dbu) / dbu,
                 ", pose_queries=", work.pose_queries, ", cap_pruned=", work.cap_pruned, ", partitions=", work.partitions, ", formed=", work.formed,
                 ", partial=", work.partial, ", unreachable=", work.unreachable, ", no_pose=", work.no_pose, ", exhausted=", work.exhausted,
-                ", minimum_source_full_track_pf=", work.minimum_source_load, ", minimum_heaviest_l1_full_track_pf=", work.minimum_heaviest_l1,
-                ", minimum_upper_peak_full_track_pf=", work.minimum_upper_peak_load, ", closest_over_cap_l1_lower_bound_pf=", work.closest_over_cap_l1_bound,
+                ", minimum_source_routed_pf=", work.minimum_source_load, ", minimum_heaviest_l1_routed_pf=", work.minimum_heaviest_l1,
+                ", minimum_upper_peak_routed_pf=", work.minimum_upper_peak_load, ", closest_over_cap_l1_lower_bound_pf=", work.closest_over_cap_l1_bound,
                 ", certified=", certified, ", fastest_mean_ns=", fastest_mean, ", competitive=", best.has_value());
     if (fastest_cost && incumbent && !best) {
       const auto& [area, latest, skew] = *fastest_cost;

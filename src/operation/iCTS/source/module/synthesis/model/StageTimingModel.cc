@@ -35,21 +35,6 @@
 
 namespace icts {
 
-auto NetParasitics::projectedTrunkLoadPf(double receiver_cap_pf, double span_um, double cap_limit_pf) const -> double
-{
-  const double full_track = fullTrackLoadPf();
-  const double wire_cap = full_track - receiver_cap_pf;
-  if (wirelength_um <= 0.0 || wire_cap <= receiver_cap_pf || wire_cap <= cap_limit_pf / 2.0) {
-    return full_track;
-  }
-  // Long source-to-receiver runs can move to neighboring tracks or pick up
-  // extra vias during detailed routing. Weight their exposure by the share
-  // of the tree on that run and by the wire share of the load. Include
-  // sidewall exposure on the displaced run and the measured via footprint.
-  const double exposure = std::clamp(span_um / wirelength_um, 0.0, 1.0) * wire_cap / full_track;
-  return full_track + exposure * (std::max(0.0, remaining_coupling.physicalPf()) + occupied_sidewall_cap_pf + via_cap_pf);
-}
-
 namespace {
 
 constexpr std::array kTransitions{FastStaTransition::kRise, FastStaTransition::kFall};
@@ -408,8 +393,7 @@ auto makeMaster(const DriverMaster& driver, const ClockRouteSegmentRc& rc, doubl
   }
   const double cap_per_um = std::max(rc.capacitance_per_um_pf, rc.timing_capacitance_per_um_pf);
   const double end_cap = std::max(rc.capacitance_end_pf, rc.timing_capacitance_end_pf);
-  const double access = guarded ? 2.0 * (station_um * cap_per_um + end_cap + rc.access_stack_pf.value_or(0.0)) : 0.0;
-  const double remaining_cap = std::max(0.0, safe_cap - cell.input_cap_pf - end_cap - access);
+  const double remaining_cap = std::max(0.0, safe_cap - cell.input_cap_pf - end_cap);
   MasterTiming master{
       .driver = driver,
       .intercept_ns = worst(unloaded->delay_ns),
@@ -421,10 +405,6 @@ auto makeMaster(const DriverMaster& driver, const ClockRouteSegmentRc& rc, doubl
       .safe_wirelength_um = cap_per_um > 0.0 ? remaining_cap / cap_per_um : std::numeric_limits<double>::infinity(),
   };
   if (guarded) {
-    master.access_pf = access;
-    // The fallback stack is supplied only if the router has no layer
-    // technology for explicit via pricing.
-    master.terminal_stack_pf = rc.access_stack_pf.value_or(0.0);
     master.transition_budget_ns = ceiling;
   }
   master.driver.input_limits.slew_ns = {input_limits[0], input_limits[1]};
@@ -457,32 +437,19 @@ auto makeMaster(const DriverMaster& driver, const ClockRouteSegmentRc& rc, doubl
       }
       break;
     }
-    // The perturbed corner must tolerate all legal input slews. The
-    // nominal chain reaches a fixed point at the load left after access
-    // at its two ends. Do not apply that nominal slew to the corner.
     master.safe_cap_pf = std::min(master.safe_cap_pf, master.terminal_cap_pf);
-    const double nominal = std::max(0.0, master.safe_cap_pf - access);
+    const double nominal = master.safe_cap_pf;
     const auto settled = fixedPoint(cell, nominal, ceiling);
     if (!settled)
       return std::nullopt;
     master.safe_slew_ns = *settled;
     master.safe_wirelength_um = std::max(0.0, nominal - cell.input_cap_pf - end_cap) / cap_per_um;
-    master.terminal_wirelength_um = std::max(0.0, master.terminal_cap_pf - end_cap - master.accessReservePf(1U)) / cap_per_um;
+    master.terminal_wirelength_um = std::max(0.0, master.terminal_cap_pf - end_cap) / cap_per_um;
   }
   return master;
 }
 
 }  // namespace
-
-auto MasterTiming::operatingLoadPf(const NetParasitics& route, double projected_pf, std::size_t terminal_drops) const -> double
-{
-  const double actual = std::max(route.physical_load_pf, route.timing_load_pf);
-  // Existing vias and routed detours are already in the measured load.
-  // Price alternate access and layer promotion as competing scenarios.
-  // Competing detour, promotion and displacement scenarios share wire.
-  const double access = route.wirelength_um > 0.0 ? accessReservePf(terminal_drops) : 0.0;
-  return std::max({projected_pf, route.fullTrackLoadPf(), actual + access});
-}
 
 auto MasterTiming::worstOutputSlew(double load_pf) const -> std::optional<EdgeValues>
 {
@@ -862,11 +829,11 @@ auto StageTimingModel::evaluateChild(const DriverTiming& driver, double elmore_n
   return result;
 }
 
-auto BalancingWorkpoints(const StageTimingModel& timing, const ClockRouteSegmentRc& rc, double full_track_cap_per_um, double slew_limit_ns,
+auto BalancingWorkpoints(const StageTimingModel& timing, const ClockRouteSegmentRc& rc, double routed_cap_per_um, double slew_limit_ns,
                          bool use_settled_waveform) -> std::vector<BalancingWorkpoint>
 {
   std::vector<BalancingWorkpoint> workpoints;
-  const double cap_rate = std::max({full_track_cap_per_um, rc.capacitance_per_um_pf, rc.timing_capacitance_per_um_pf});
+  const double cap_rate = std::max({routed_cap_per_um, rc.capacitance_per_um_pf, rc.timing_capacitance_per_um_pf});
   const double end_cap = std::max(rc.capacitance_end_pf, rc.timing_capacitance_end_pf);
   if (!(cap_rate > 0.0 && rc.dbu_per_um > 0.0)) {
     return workpoints;
@@ -936,7 +903,7 @@ auto BalancingWorkpoints(const StageTimingModel& timing, const ClockRouteSegment
     }
   }
   std::ranges::stable_sort(workpoints, [&timing](const auto& lhs, const auto& rhs) {
-    if (timing.reservesAccess()) {
+    if (timing.hasOperatingLimits()) {
       // Maximize delay per unit area, then delay per available stage.
       const auto cost = [](const auto& pad) { return std::pair{pad.master->driver.liberty.area_um2 / pad.delay_ns, -pad.delay_ns}; };
       return cost(lhs) < cost(rhs);

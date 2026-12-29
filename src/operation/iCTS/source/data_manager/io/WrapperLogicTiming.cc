@@ -609,8 +609,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
             continue;
           }
           const auto dir = inst_pin->get_term()->get_direction();
-          if (dir == idb::IdbConnectDirection::kOutput || dir == idb::IdbConnectDirection::kOutputTriState
-              || dir == idb::IdbConnectDirection::kInOut) {
+          if (dir == idb::IdbConnectDirection::kOutput || dir == idb::IdbConnectDirection::kOutputTriState || dir == idb::IdbConnectDirection::kInOut) {
             driver = inst_pin;
             break;
           }
@@ -1077,7 +1076,8 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
         continue;
       }
 
-      if ((timing_type == idb::LibArc::TimingType::kRisingEdge || timing_type == idb::LibArc::TimingType::kFallingEdge) && sink_live) {
+      if ((timing_type == idb::LibArc::TimingType::kRisingEdge || timing_type == idb::LibArc::TimingType::kFallingEdge) && sink_live
+          && (source_pin == nullptr || source_pin->get_net() != nullptr)) {
         if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {
           note_unsupported();
           continue;
@@ -1095,7 +1095,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
       }
 
       for (auto* check : entry.checks) {
-        if (!sink_live) {
+        if (!sink_live || (source_pin != nullptr && source_pin->get_net() == nullptr)) {
           continue;
         }
         if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {

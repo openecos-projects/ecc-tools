@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "ClockPlacementCacheDetails.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
@@ -105,22 +106,6 @@ auto BindingUnchanged(const Design& design, const ClockCellPlacementUpdate& upda
          && (update.inst->get_pin_geometry() == InstPinGeometry::kMaster) == update.original_master_geometry;
 }
 }  // namespace
-
-struct ClockPlacementCache::PlacementIndex
-{
-  using IndexPoint = boost::geometry::model::point<int, 2U, boost::geometry::cs::cartesian>;
-  using Box = boost::geometry::model::box<IndexPoint>;
-  using Entry = std::pair<Box, const PlacementInstance*>;
-  boost::geometry::index::rtree<Entry, boost::geometry::index::quadratic<16U>> boxes;
-
-  static auto box(const Rect<int>& rect) -> Box { return {{rect.get_min_x(), rect.get_min_y()}, {rect.get_max_x(), rect.get_max_y()}}; }
-
-  explicit PlacementIndex(std::span<const PlacementInstance> instances)
-  {
-    auto entries = instances | std::views::transform([](const auto& inst) { return Entry{box(inst.bounds), &inst}; });
-    boxes = decltype(boxes)(entries.begin(), entries.end());
-  }
-};
 
 auto ClockPlacementCache::environment(const Wrapper& wrapper) -> std::shared_ptr<const CellPlacementEnvironment>
 {
@@ -195,14 +180,6 @@ auto ClockPlacementCache::nearby(const Wrapper& wrapper, const Rect<int>& bounds
   }
   return result;
 }
-
-struct ClockPlacementCache::GeneratedPlacement
-{
-  const Design* design = nullptr;
-  std::vector<PlacementInstance> instances;
-  std::optional<PlacementIndex> index;
-  ClockCellPlacementStatus status;
-};
 
 auto ClockPlacementCache::nearbyGenerated(const Design& design, const Wrapper& wrapper, std::span<const Rect<int>> bounds,
                                           std::vector<const PlacementInstance*>& overlaps) -> ClockCellPlacementStatus
@@ -293,6 +270,9 @@ auto positiveOverlap(const Rect<int>& a, const Rect<int>& b) -> bool
   return a.get_min_x() < b.get_max_x() && b.get_min_x() < a.get_max_x() && a.get_min_y() < b.get_max_y() && b.get_min_y() < a.get_max_y();
 }
 
+}  // namespace
+
+namespace {
 struct RowSlots
 {
   const Design& design;
@@ -567,6 +547,22 @@ auto allocateRowSlots(const Design& design, const Wrapper& wrapper, ClockPlaceme
   return LocalLegalization::planCellAnchors(problem);
 }
 }  // namespace
+
+auto ClockPlacementCache::refreshOccupied(const Design& design, const Wrapper& wrapper) -> bool
+{
+  const auto input = environment(wrapper);
+  if (!input) {
+    return false;
+  }
+  ClockRowShiftPlan shifts;
+  RowSlots slots{design, wrapper, *this, *input, shifts};
+  if (!slots.reserveEdits()) {
+    return false;
+  }
+  _prepared_occupied = slots.updatedRows();
+  releaseGenerated();
+  return _prepared_occupied != nullptr;
+}
 
 struct ClockRowRepair::State
 {

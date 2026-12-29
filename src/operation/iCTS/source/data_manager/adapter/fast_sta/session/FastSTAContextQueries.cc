@@ -51,6 +51,7 @@
 #include "FastSTAConstraints.hh"
 #include "FastSTAElectrical.hh"
 #include "FastSTALiberty.hh"
+#include "FastSTALogicAnalysis.hh"
 #include "FastSTATimingLookup.hh"
 #include "liberty_model/FastSTACondition.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
@@ -389,72 +390,7 @@ auto QueryClockElectricalScope(const FastStaContext& context) -> std::optional<F
 
 auto CollectClockPathLimits(const FastStaContext& context) -> std::optional<FastStaClockPathLimits>
 {
-  return context.timing_valid ? std::optional{ProjectClockPathLimits(context)} : std::nullopt;
-}
-
-static auto projectClockPathLimits(const FastStaContext& context, const auto& relations, std::string_view clock_name) -> FastStaClockPathLimits
-{
-  FastStaClockPathLimits result;
-  std::unordered_map<FastStaNodeId, std::size_t> pins;
-  const auto pin = [&](FastStaNodeId id) -> std::size_t {
-    const auto [it, inserted] = pins.try_emplace(id, result.pins.size());
-    if (inserted) {
-      result.pins.push_back(context.nodes[id].name());
-    }
-    return it->second;
-  };
-  // Several data transitions/checks can impose the same signed clock bound.
-  // Preserve the tightest slack after removing the measured clock insertion.
-  result.checks.reserve(relations.size());
-  for (const auto& relation : relations) {
-    const bool same_clock = [&] {
-      if constexpr (std::is_same_v<std::remove_cvref_t<decltype(relation)>, FastStaStoredCheck>) {
-        return relation.launchClock(context) == clock_name && relation.captureClock(context) == clock_name;
-      } else {
-        return relation.launch_clock_name == clock_name && relation.capture_clock_name == clock_name;
-      }
-    }();
-    if (relation.launch_clock_node_id >= context.nodes.size() || relation.capture_clock_node_id >= context.nodes.size() || !same_clock) {
-      continue;
-    }
-    const bool setup = relation.check == FastStaTimingCheckKind::kSetup;
-    const auto launch = pin(relation.launch_clock_node_id);
-    const auto capture = pin(relation.capture_clock_node_id);
-    const double slack = relation.slack_ns + relation.adverse_clock_skew_ns;
-    result.checks.push_back(setup ? FastStaClockPathLimit{launch, capture, relation.launch_clock_transition, relation.capture_clock_transition, slack}
-                                  : FastStaClockPathLimit{capture, launch, relation.capture_clock_transition, relation.launch_clock_transition, slack,
-                                                          FastStaTimingCheckKind::kHold});
-  }
-  const auto ends = [](const FastStaClockPathLimit& check) { return std::tie(check.late_pin, check.early_pin, check.late_edge, check.early_edge, check.kind); };
-  auto& checks = result.checks;
-  std::ranges::stable_sort(checks, {}, ends);
-  auto output = checks.begin();
-  for (const auto& check : checks) {
-    if (output == checks.begin() || ends(*std::prev(output)) != ends(check)) {
-      *output++ = check;
-    } else {
-      auto& minimum = std::prev(output)->slack_at_zero_skew_ns;
-      minimum = std::min(minimum, check.slack_at_zero_skew_ns);
-    }
-  }
-  checks.erase(output, checks.end());
-  return result;
-}
-
-auto ProjectClockPathLimits(const FastStaContext& context, std::span<const FastStaTimingRelationFact> relations) -> FastStaClockPathLimits
-{
-  return projectClockPathLimits(context, relations, context.clock_name);
-}
-
-auto ProjectClockPathLimits(const FastStaContext& context) -> FastStaClockPathLimits
-{
-  return ProjectClockPathLimits(context, context.clock_name);
-}
-
-auto ProjectClockPathLimits(const FastStaContext& context, std::string_view clock_name) -> FastStaClockPathLimits
-{
-  return context.stored_checks.empty() ? projectClockPathLimits(context, context.timing_relations, clock_name)
-                                       : projectClockPathLimits(context, context.stored_checks, clock_name);
+  return context.timing_valid ? CollectDeferredClockPathLimits(context, {}, {}) : std::nullopt;
 }
 
 auto CollectClockGraph(const FastStaContext& context, bool include_topology) -> std::optional<FastStaClockGraph>

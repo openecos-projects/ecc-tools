@@ -70,6 +70,7 @@ struct FastStaTimingPoint
   bool driver_is_launch = false;
   bool slew_driver_is_launch = false;
   bool valid = false;
+  FastStaPointIndex window = 0U;
   // Owned by the context and shared by its transaction snapshots.
   const std::string* clock = nullptr;
   auto operator==(const FastStaTimingPoint&) const -> bool = default;

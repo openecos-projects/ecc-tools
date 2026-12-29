@@ -20,7 +20,6 @@
  * @date 2026-09-05
  * @brief Case propagation, clock-domain resolution, and event properties.
  */
-
 #include "FastSTAConstraints.hh"
 
 #include <omp.h>
@@ -49,10 +48,8 @@
 #include "TimingConstraints.hh"
 #include "liberty_model/FastSTACondition.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
-
 namespace icts {
 namespace {
-
 auto ensureGraphNameIndexes(FastStaContext& context) -> void
 {
   // Built contexts already maintain these indexes. Standalone graphs can
@@ -70,7 +67,6 @@ auto ensureGraphNameIndexes(FastStaContext& context) -> void
     }
   }
 }
-
 auto containsConstraintObject(const FastStaContext& context, const SdcObjectRef& object) -> bool
 {
   if (object.kind == SdcObjectKind::kClock)
@@ -79,7 +75,6 @@ auto containsConstraintObject(const FastStaContext& context, const SdcObjectRef&
     return context.findNetId(object.name) != kInvalidFastStaNetId;
   return FastStaConstraints::matches(context, object, context.findNodeId(object.name));
 }
-
 auto validateConstraintObjects(const FastStaContext& context) -> std::optional<std::string>
 {
   std::unordered_set<std::string_view> declarations;
@@ -111,7 +106,6 @@ auto validateConstraintObjects(const FastStaContext& context) -> std::optional<s
   validate(context.constraints.propagated_clocks, "set_propagated_clock", "objects");
   return failure;
 }
-
 auto expandedGateFunction(const FastStaClockGateModel& gate) -> std::string
 {
   std::string result;
@@ -138,7 +132,6 @@ auto expandedGateFunction(const FastStaClockGateModel& gate) -> std::string
   }
   return result;
 }
-
 auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_source) -> std::optional<std::string>
 {
   // Values outside a physical clock projection are already resolved by the
@@ -307,7 +300,6 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
   }
   return std::nullopt;
 }
-
 auto resetClockDomainState(FastStaContext& context) -> void
 {
   const auto clear_clock_facts = [](FastStaNode& node) {
@@ -356,17 +348,14 @@ auto resetClockDomainState(FastStaContext& context) -> void
     scope.has_resident_owned_nodes = false;
   }
 }
-
 using DeclaredClocks = std::map<FastStaNodeId, std::string>;
 using ClockAdjacency = FastStaLogicAdjacency<FastStaPointIndex>;
-
 auto declaredClock(const DeclaredClocks& declarations, FastStaNodeId id) -> const std::string&
 {
   static const std::string empty;
   const auto declaration = declarations.find(id);
   return declaration == declarations.end() ? empty : declaration->second;
 }
-
 auto buildClockAdjacency(std::size_t nodes, const auto& visit_edges) -> ClockAdjacency
 {
   ClockAdjacency result;
@@ -380,7 +369,6 @@ auto buildClockAdjacency(std::size_t nodes, const auto& visit_edges) -> ClockAdj
   result.offsets.front() = 0U;
   return result;
 }
-
 auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* complete_source, DeclaredClocks& declared_clock) -> std::optional<std::string>
 {
   const auto find_target = [&](const SdcObjectRef& target) -> FastStaNodeId {
@@ -443,7 +431,6 @@ auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* com
   }
   return std::nullopt;
 }
-
 auto recordClockCellArc(FastStaContext& context, FastStaNodeId input_id, FastStaNodeId output_id, const std::string& from_port, const std::string& to_port,
                         bool edge_triggered, FastStaTransition trigger_transition) -> void
 {
@@ -465,7 +452,6 @@ auto recordClockCellArc(FastStaContext& context, FastStaNodeId input_id, FastSta
   }
   context.clock_cell_output_by_input[input_id] = output_id;
 }
-
 auto findClockCellOutput(const FastStaContext& context, FastStaNodeId input_id, const FastStaNode& input_node) -> FastStaNodeId
 {
   if (const auto direct = context.clock_cell_output_by_input.find(input_id); direct != context.clock_cell_output_by_input.end()) {
@@ -476,7 +462,6 @@ auto findClockCellOutput(const FastStaContext& context, FastStaNodeId input_id, 
   }
   return kInvalidFastStaNodeId;
 }
-
 auto mergeSourceLibertyCell(const FastStaLibertyCell& source, FastStaContext& context) -> void
 {
   auto [iter, inserted] = context.liberty_cell_by_master.try_emplace(source.cell_master, source);
@@ -496,7 +481,6 @@ auto mergeSourceLibertyCell(const FastStaLibertyCell& source, FastStaContext& co
     }
   }
 }
-
 auto copyCompleteSourceClockArcs(FastStaContext& context, const FastStaContext& complete_source) -> void
 {
   for (const auto& [src_out_id, src_arcs] : complete_source.clock_cell_inputs_by_output) {
@@ -590,7 +574,6 @@ auto copyCompleteSourceClockArcs(FastStaContext& context, const FastStaContext& 
     }
   }
 }
-
 auto seedClockSourceNode(FastStaContext& context, const DeclaredClocks& declared_clock, std::vector<bool>& clock_sources, std::vector<bool>& reached,
                          std::queue<FastStaNodeId>& ready, FastStaNodeId node_id) -> void
 {
@@ -606,7 +589,6 @@ auto seedClockSourceNode(FastStaContext& context, const DeclaredClocks& declared
   ready.push(node_id);
   reached.at(node_id) = true;
 }
-
 auto reachClockNode(FastStaContext& context, const DeclaredClocks& declared_clock, const std::vector<bool>& clock_sources, std::vector<bool>& reached,
                     std::queue<FastStaNodeId>& ready, FastStaNodeId node_id, const std::string& parent_clock) -> void
 {
@@ -621,7 +603,6 @@ auto reachClockNode(FastStaContext& context, const DeclaredClocks& declared_cloc
     ready.push(node_id);
   }
 }
-
 auto propagateClockCellArcs(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& cell_arcs,
                             const std::vector<bool>& clock_sources, std::vector<bool>& reached, std::queue<FastStaNodeId>& ready, FastStaNodeId node_id,
                             FastStaNode& node) -> void
@@ -694,7 +675,6 @@ auto propagateClockCellArcs(FastStaContext& context, const DeclaredClocks& decla
     reachClockNode(context, declared_clock, clock_sources, reached, ready, arc.to_node_id, node.side().clock_name);
   }
 }
-
 auto propagateClockGraph(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& cell_arcs, const ClockAdjacency& launch_arcs,
                          const std::vector<bool>& clock_sources, std::vector<bool>& reached, std::queue<FastStaNodeId>& ready) -> std::optional<std::string>
 {
@@ -744,7 +724,6 @@ auto propagateClockGraph(FastStaContext& context, const DeclaredClocks& declared
   }
   return std::nullopt;
 }
-
 auto reportClockCycleDiagnostic(const FastStaContext& context, const ClockAdjacency& clock_edges, const std::vector<std::size_t>& indegree,
                                 std::size_t clock_node_count, std::size_t visited, std::size_t visited_all) -> void
 {
@@ -815,7 +794,6 @@ auto reportClockCycleDiagnostic(const FastStaContext& context, const ClockAdjace
   CTSLOG.warn(Loc::current(), "FastSTA clock cycle details unavailable: clock_nodes=", clock_node_count, ", visited_clock=", visited,
               ", visited_all=", visited_all, ", residual_clock_nodes=", residual_count, ", sample=", residual, ".");
 }
-
 auto buildAndValidateClockGraph(const FastStaContext& context, const std::vector<bool>& clock_sources, ClockAdjacency& clock_edges)
     -> std::optional<std::string>
 {
@@ -878,7 +856,6 @@ auto buildAndValidateClockGraph(const FastStaContext& context, const std::vector
   }
   return std::nullopt;
 }
-
 struct OwnedClockScopeScratch
 {
   std::vector<std::uint32_t> forward_mark;
@@ -889,7 +866,6 @@ struct OwnedClockScopeScratch
   std::vector<FastStaNodeId> additions;
   std::uint32_t generation = 0U;
 };
-
 auto expandOwnedClockScopeFor(const FastStaContext& context, const ClockAdjacency& clock_edges, const ClockAdjacency& reverse_edges,
                               OwnedClockScopeScratch& scratch, const std::string& clock_name, std::vector<FastStaNodeId>& owned_nodes) -> void
 {
@@ -917,7 +893,6 @@ auto expandOwnedClockScopeFor(const FastStaContext& context, const ClockAdjacenc
       scratch.owned_mark.at(id) = gen;
     }
   }
-
   scratch.forward_visited.clear();
   const auto run_bfs = [&](const ClockAdjacency& adj, std::vector<std::uint32_t>& mark, bool record_visited) -> void {
     scratch.queue.clear();
@@ -943,10 +918,8 @@ auto expandOwnedClockScopeFor(const FastStaContext& context, const ClockAdjacenc
       }
     }
   };
-
   run_bfs(clock_edges, scratch.forward_mark, true);
   run_bfs(reverse_edges, scratch.backward_mark, false);
-
   scratch.additions.clear();
   for (const auto id : scratch.forward_visited) {
     if (scratch.backward_mark.at(id) == gen && scratch.owned_mark.at(id) != gen) {
@@ -957,7 +930,6 @@ auto expandOwnedClockScopeFor(const FastStaContext& context, const ClockAdjacenc
   std::ranges::sort(scratch.additions);
   owned_nodes.insert(owned_nodes.end(), scratch.additions.begin(), scratch.additions.end());
 }
-
 auto expandOwnedClockScope(FastStaContext& context, const ClockAdjacency& clock_edges) -> void
 {
   const bool has_primary = context.owner_clock_scope_available && !context.owned_clock_node_ids.empty();
@@ -986,7 +958,6 @@ auto expandOwnedClockScope(FastStaContext& context, const ClockAdjacency& clock_
     expandOwnedClockScopeFor(context, clock_edges, reverse_edges, scratch, scope.clock_name, scope.owned_clock_node_ids);
   }
 }
-
 auto cacheResidentClockBridgeFacts(FastStaContext& context) -> void
 {
   context.clock_overlay_membership.reset();
@@ -1018,7 +989,6 @@ auto cacheResidentClockBridgeFacts(FastStaContext& context) -> void
     context.clock_overlay_membership = std::move(membership);
   }
 }
-
 auto resolveGeneratedClocks(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& clock_edges) -> std::optional<std::string>
 {
   std::queue<FastStaNodeId> ready;
@@ -1094,7 +1064,6 @@ auto resolveGeneratedClocks(FastStaContext& context, const DeclaredClocks& decla
   }
   return std::nullopt;
 }
-
 auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete_source) -> std::optional<std::string>
 {
   resetClockDomainState(context);
@@ -1192,9 +1161,7 @@ auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete
   cacheResidentClockBridgeFacts(context);
   return resolveGeneratedClocks(context, declared_clock, clock_edges);
 }
-
 }  // namespace
-
 auto FastStaConstraints::caseLookup(const FastStaContext& context, const std::string& inst_name) -> FastStaCondition::PinValueLookup
 {
   if (context.case_values.empty()) {
@@ -1206,7 +1173,6 @@ auto FastStaConstraints::caseLookup(const FastStaContext& context, const std::st
     return found == context.case_values.end() ? std::nullopt : std::optional<bool>{found->second};
   };
 }
-
 auto FastStaConstraints::gateActive(const FastStaContext& context, const std::string& inst_name, const FastStaClockGateModel& gate) -> FastStaLogicValue
 {
   // A valid CK-to-ECK timing arc can be available even when Liberty omits the
@@ -1220,12 +1186,10 @@ auto FastStaConstraints::gateActive(const FastStaContext& context, const std::st
   }
   return FastStaCondition::isSensitized(expandedGateFunction(gate), gate.clock_port, caseLookup(context, inst_name));
 }
-
 auto FastStaConstraints::transitionMatches(SdcTransition selection, FastStaTransition transition) -> bool
 {
   return selection == SdcTransition::kBoth || (selection == SdcTransition::kRise) == (transition == FastStaTransition::kRise);
 }
-
 auto FastStaConstraints::matches(const FastStaContext& context, const SdcObjectRef& object, FastStaNodeId node_id, const std::string& clock_name) -> bool
 {
   if (object.kind == SdcObjectKind::kClock) {
@@ -1250,26 +1214,22 @@ auto FastStaConstraints::matches(const FastStaContext& context, const SdcObjectR
   }
   return node.name() == object.name;
 }
-
 auto FastStaConstraints::clock(const FastStaContext& context, const std::string& name) -> const SdcClockDecl*
 {
   const auto found = std::ranges::find(context.constraints.clocks, name, &SdcClockDecl::clock_name);
   return found == context.constraints.clocks.end() ? nullptr : &*found;
 }
-
 auto FastStaConstraints::period(const FastStaContext& context, const std::string& name) -> double
 {
   const auto* declaration = clock(context, name);
   return declaration == nullptr ? context.clock_period_ns : declaration->period_ns;
 }
-
 auto FastStaConstraints::isPropagated(const FastStaContext& context, const std::string& name) -> bool
 {
   return context.propagate_all_clocks || context.constraints.clocks.empty()
          || std::ranges::any_of(context.constraints.propagated_clocks,
                                 [&](const auto& object) -> bool { return matches(context, object, kInvalidFastStaNodeId, name); });
 }
-
 auto FastStaConstraints::phase(const FastStaContext& context, const std::string& name, FastStaTransition transition) -> double
 {
   const auto* declaration = clock(context, name);
@@ -1278,7 +1238,6 @@ auto FastStaConstraints::phase(const FastStaContext& context, const std::string&
   }
   return transition == FastStaTransition::kRise ? 0.0 : 0.5 * context.clock_period_ns;
 }
-
 auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* complete_source, const std::function<void(FastStaNodeId)>& record)
     -> std::optional<std::string>
 {
@@ -1304,6 +1263,11 @@ auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* 
   for (const auto& clock : context.constraints.clocks) {
     if (clock.waveform_ns.size() > 2U) {
       return "unsupported_sdc_field:clock.waveform_ns:multiple_rise_fall_pairs";
+    }
+  }
+  for (const auto& delay : context.constraints.io_delays) {
+    if (!delay.input) {
+      context.timingClockName(delay.clock_name);
     }
   }
   // Collection syntax is normalized before the timing graph exists. Resolve
@@ -1387,5 +1351,4 @@ auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* 
   }
   return std::nullopt;
 }
-
 }  // namespace icts

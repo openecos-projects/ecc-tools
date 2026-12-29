@@ -43,7 +43,7 @@ struct AssignmentSplits
 {
   std::size_t fanout = 0U;
   std::size_t cap = 0U;
-  std::size_t full_track = 0U;
+  std::size_t routed = 0U;
 };
 
 auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& routing, const MasterTiming& capacity, unsigned max_fanout,

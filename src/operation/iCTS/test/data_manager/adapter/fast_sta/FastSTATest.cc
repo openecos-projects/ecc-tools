@@ -48,6 +48,7 @@
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockWire.hh"
 #include "FastSTADmpCeff.hh"
+#include "FastSTAEvents.hh"
 #include "FastSTALogicAnalysis.hh"
 #include "FastSTAParasitics.hh"
 #include "FastSTAPower.hh"
@@ -86,7 +87,6 @@
 
 namespace icts_test {
 namespace {
-
 auto MakeReferenceBufferTable(icts::FastStaLibertyTableKind kind, double low_slew_low_cap, double low_slew_high_cap, double high_slew_low_cap,
                               double high_slew_high_cap, icts::FastStaTransition transition = icts::FastStaTransition::kRise) -> icts::FastStaLibertyTable
 {
