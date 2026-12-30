@@ -27,7 +27,6 @@
 
 #include "ClockTreeModel.hh"
 #include "Logger.hh"
-
 namespace icts::optimization {
 auto CollectDownsizeSubtreeStages(std::span<const Branch> branches, NodeId root, std::vector<NodeId>& stages) -> void
 {
@@ -135,7 +134,7 @@ auto balanceShallowLeaves(ClockTreeModel& tree) -> void
     return;
   }
   const auto stages = tree.stageIds();
-  const double cap_rate = routing->minFullTrackCapPerUm();
+  const double cap_rate = routing->minWireCapPerUm();
   const double dbu = routing->rc().dbu_per_um;
   std::vector<std::pair<std::size_t, NodeId>> receivers;
   for (const auto id : stages) {
@@ -294,7 +293,7 @@ auto weakenLimitingTrunks(ClockTreeModel& tree, std::string_view clock_name) -> 
   std::size_t examined = 0U;
   std::size_t resized = 0U;
   std::size_t moved = 0U;
-  const double wire_cap_per_dbu = env.routing->fullTrackExtensionCapPf(1.0);
+  const double wire_cap_per_dbu = env.routing->extensionCapPf(1.0);
   for (std::size_t sweep = 0U; sweep < before.generated_depth; ++sweep) {
     const auto incumbent = tree.window();
     const auto initial_edits = tree.edits();
@@ -335,7 +334,7 @@ auto weakenLimitingTrunks(ClockTreeModel& tree, std::string_view clock_name) -> 
       const auto& source = tree.nodes()[node.parent].driverData();
       const auto& driver = node.driverData();
       const auto headroom
-          = [](const BranchDriverData& drive) { return drive.cap_limit_pf - std::max({drive.cap_pf, drive.timing_cap_pf, drive.full_track_trunk_load_pf}); };
+          = [](const BranchDriverData& drive) { return drive.cap_limit_pf - std::max({drive.cap_pf, drive.timing_cap_pf, drive.route_load_pf}); };
       // Use a lateral shift when the next Liberty drive step is too coarse.
       // Both adjoining nets pay the added wire from their own cap headroom.
       const double cap_per_step = wire_cap_per_dbu * std::max<std::size_t>(1U, driver.children.size());
@@ -501,7 +500,7 @@ auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double ar
   std::vector<std::optional<std::size_t>> late_depths(tree.nodes().size());
   for (const auto id : tree.stageIds()) {
     const auto& stage = tree.nodes()[id];
-    if (!stage.edit_net || tree.leaf(id)) {
+    if (!stage.edit_net || (tree.leaf(id) && (!connected || tree.environment().independent_routes))) {
       continue;
     }
     auto subtree = id;
@@ -515,8 +514,7 @@ auto padEarlyFrontier(ClockTreeModel& tree, const TimingWindow& clock, double ar
     const auto begin = children.size();
     bool limiting = false;
     for (const auto child : stage.driverData().children) {
-      const auto& branch = tree.nodes()[child];
-      if (!branch.generated || !branch.reconnect) {
+      if (!tree.canReconnect(child, id, true)) {
         continue;
       }
       const auto window = tree.window(child);
@@ -700,7 +698,59 @@ auto downsizeLimitingEarlyFrontier(ClockTreeModel& tree, double bound_ns, std::s
   CTSLOG.info(Loc::current(), "Clock early frontier downsize: clock=", clock_name, ", edits=", tree.edits() - initial_edits,
               ", skew_before_ps=", initial.skew() * 1000.0, ", skew_after_ps=", tree.window().skew() * 1000.0);
 }
-
+struct TimedPathPaddingState
+{
+  ClockTreeModel& tree;
+  double area_ceiling;
+  std::unordered_map<NodeId, bool>& rejected;
+  std::size_t &attempted_pads, &inserted_pads, &pruned, &revision;
+};
+auto tryTimedPathPad(TimedPathPaddingState& state, NodeId id, std::size_t late_depth) -> bool
+{
+  auto& tree = state.tree;
+  if (state.revision != tree.edits()) {
+    state.rejected.clear();
+    state.revision = tree.edits();
+  }
+  if (tree.area() >= state.area_ceiling || !tree.canPadToDepth(id, late_depth) || state.rejected.contains(id))
+    return false;
+  const auto parent = tree.nodes()[id].parent;
+  if (parent == kNoNode || !tree.canReconnect(id, parent, true))
+    return false;
+  ++state.attempted_pads;
+  const auto anchor = towards(tree.nodes()[parent].driverData().output, tree.nodes()[id].input, 0.5);
+  std::vector<NodeId> overflow;
+  bool inserted = tree.insert(parent, std::span(&id, 1U), anchor, Objective::kPadding, state.area_ceiling, {}, &overflow);
+  if (!inserted && overflow.empty() && anchor != tree.nodes()[id].input) {
+    inserted = tree.insert(parent, std::span(&id, 1U), tree.nodes()[id].input, Objective::kPadding, state.area_ceiling, {}, &overflow);
+  }
+  if (!inserted)
+    state.rejected.emplace(id, !overflow.empty());
+  state.inserted_pads += inserted;
+  return inserted;
+}
+auto padTimedPathLeg(TimedPathPaddingState& state, NodeId first, NodeId fork, std::size_t late_depth) -> bool
+{
+  auto& tree = state.tree;
+  // A divergent subtree can contain both shallow and full-depth sinks.
+  // Walk only the early leg and try the editable edges below that mix.
+  const auto stop = fork == kNoNode ? kNoNode : tree.nodes()[fork].parent;
+  for (auto id = first; id != stop && id != kNoNode; id = tree.nodes()[id].parent) {
+    // Every ancestor also feeds this subtree. A depth violation or a
+    // blocked endpoint cannot be resolved by padding still more loads.
+    if (tree.area() >= state.area_ceiling || !tree.canPadToDepth(id, late_depth)) {
+      ++state.pruned;
+      break;
+    }
+    if (tryTimedPathPad(state, id, late_depth))
+      return true;
+    if (const auto prior = state.rejected.find(id); prior != state.rejected.end() && prior->second) {
+      ++state.pruned;
+      break;
+    }
+  }
+  return false;
+}
 auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_view clock_name, bool allow_leaf_padding = true) -> void
 {
   const auto stages = tree.stageIds().size();
@@ -708,9 +758,7 @@ auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_vi
   balanceShallowLeaves(tree);
   auto candidates = tree.skewCandidates(budget);
   const auto prior_edits = tree.edits();
-  std::size_t shallow_pairs = 0U;
-  std::size_t attempted_pads = 0U;
-  std::size_t inserted_pads = 0U;
+  std::size_t shallow_pairs = 0U, attempted_pads = 0U, inserted_pads = 0U;
   // Several paths may point at the same early edge. A rejection only
   // applies to the current revision, before the next committed edit.
   std::unordered_map<NodeId, bool> rejected;
@@ -719,52 +767,7 @@ auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_vi
   std::unordered_map<NodeId, std::size_t> failed_shorten;
   auto revision = tree.edits();
   std::size_t pruned = 0U;
-  const auto try_pad = [&](NodeId id, std::size_t late_depth) {
-    if (revision != tree.edits()) {
-      rejected.clear();
-      revision = tree.edits();
-    }
-    if (!editable(tree.nodes()[id]) || tree.area() >= area_ceiling || !tree.canPadToDepth(id, late_depth) || rejected.contains(id)) {
-      return false;
-    }
-    const auto parent = tree.nodes()[id].parent;
-    if (parent == kNoNode || !tree.nodes()[parent].edit_net || !tree.nodes()[id].reconnect) {
-      return false;
-    }
-    ++attempted_pads;
-    const auto anchor = towards(tree.nodes()[parent].driverData().output, tree.nodes()[id].input, 0.5);
-    std::vector<NodeId> overflow;
-    bool inserted = tree.insert(parent, std::span(&id, 1U), anchor, Objective::kPadding, area_ceiling, {}, &overflow);
-    if (!inserted && overflow.empty() && anchor != tree.nodes()[id].input) {
-      inserted = tree.insert(parent, std::span(&id, 1U), tree.nodes()[id].input, Objective::kPadding, area_ceiling, {}, &overflow);
-    }
-    if (!inserted) {
-      rejected.emplace(id, !overflow.empty());
-    }
-    inserted_pads += inserted;
-    return inserted;
-  };
-  const auto pad_leg = [&](NodeId first, NodeId fork, std::size_t late_depth) {
-    // A divergent subtree can contain both shallow and full-depth sinks.
-    // Walk only the early leg and try the editable edges below that mix.
-    const auto stop = fork == kNoNode ? kNoNode : tree.nodes()[fork].parent;
-    for (auto id = first; id != stop && id != kNoNode; id = tree.nodes()[id].parent) {
-      // Every ancestor also feeds this subtree. A depth violation or a
-      // blocked endpoint cannot be resolved by padding still more loads.
-      if (tree.area() >= area_ceiling || !tree.canPadToDepth(id, late_depth)) {
-        ++pruned;
-        break;
-      }
-      if (try_pad(id, late_depth)) {
-        return true;
-      }
-      if (const auto prior = rejected.find(id); prior != rejected.end() && prior->second) {
-        ++pruned;
-        break;
-      }
-    }
-    return false;
-  };
+  TimedPathPaddingState padding{tree, area_ceiling, rejected, attempted_pads, inserted_pads, pruned, revision};
   const bool refresh_paths = tree.environment().routing->hasPinAccessObstructions();
   std::size_t next = 0U;
   for (std::size_t checked = 0U; next < candidates.size() && checked < budget; ++checked) {
@@ -778,12 +781,14 @@ auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_vi
     };
     const auto [late_fork, early_fork] = ClockForkLegs(path, tree.nodes(), [&](NodeId id) { return tree.depth(id) + 1U; });
     const auto early_parent = tree.nodes()[path.early].parent;
+    const auto first_early = tree.environment().independent_routes ? early_parent : path.early;
     const auto late_depth = tree.generatedDepth(path.late);
     const double pad_floor = std::max(tree.environment().min_stage_delay_ns, paddingTargetNs(tree));
     const bool shallow_early = tree.generatedDepth(path.early) < late_depth && path.timing.skew_ns > pad_floor;
     shallow_pairs += shallow_early ? 1U : 0U;
     const bool prefer_latency = tree.environment().independent_routes;
-    if (!prefer_latency && shallow_early && ((early_fork != kNoNode && try_pad(early_fork, late_depth)) || pad_leg(early_parent, early_fork, late_depth))) {
+    if (!prefer_latency && shallow_early
+        && ((early_fork != kNoNode && tryTimedPathPad(padding, early_fork, late_depth)) || padTimedPathLeg(padding, first_early, early_fork, late_depth))) {
       refresh();
       continue;
     }
@@ -829,7 +834,7 @@ auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_vi
       refresh();
       continue;
     }
-    if (prefer_latency && allow_leaf_padding && shallow_early && pad_leg(early_parent, early_fork, late_depth)) {
+    if (prefer_latency && allow_leaf_padding && shallow_early && padTimedPathLeg(padding, early_parent, early_fork, late_depth)) {
       refresh();
       continue;
     }
@@ -847,21 +852,19 @@ auto balanceTimedPaths(ClockTreeModel& tree, double area_ceiling, std::string_vi
   }
   std::size_t padding_pairs = 0U;
   if (hasFixedSubtreeBoundary(tree) && tree.window().skew() > tree.environment().target_ns && tree.area() < area_ceiling) {
-    const auto padding = tree.skewCandidates(budget, true);
-    padding_pairs = padding.size();
-    for (const auto& path : padding) {
-      const auto early = tree.nodes()[path.early].parent;
+    const auto padding_candidates = tree.skewCandidates(budget, true);
+    padding_pairs = padding_candidates.size();
+    for (const auto& path : padding_candidates) {
+      const auto early = tree.environment().independent_routes ? tree.nodes()[path.early].parent : path.early;
       const auto fork = ClockForkLegs(path, tree.nodes(), [&](NodeId id) { return tree.depth(id) + 1U; }).second;
-      pad_leg(early, fork, tree.generatedDepth(path.late));
+      padTimedPathLeg(padding, early, fork, tree.generatedDepth(path.late));
     }
   }
   CTSLOG.info(Loc::current(), "Timing-connected clock skew: clock=", clock_name, ", pruned_legs=", pruned, ", candidate_pairs=", candidates.size(),
               ", shallow_pairs=", shallow_pairs, ", padding_pairs=", padding_pairs, ", padding_sites=", attempted_pads, ", balancing_stages=", inserted_pads,
               ", edits=", tree.edits() - prior_edits);
 }
-
 }  // namespace
-
 auto ClockTreeModel::exchangeDriveForSkew(NodeId early, NodeId late) -> bool
 {
   if (early == kNoNode || late == kNoNode || early == late || leaf(early) || leaf(late)) {
@@ -894,7 +897,6 @@ auto ClockTreeModel::exchangeDriveForSkew(NodeId early, NodeId late) -> bool
   }
   return false;
 }
-
 auto AccelerateLateSubtrees(ClockTreeModel& tree, std::string_view clock_name, LateSubtreeSearch* search) -> void
 {
   const auto& env = tree.environment();
@@ -939,7 +941,7 @@ auto AccelerateLateSubtrees(ClockTreeModel& tree, std::string_view clock_name, L
     // When the feeder costs less capacitance than the pin it drives, the
     // repeater may contribute more cell delay than wire isolation.
     const auto feeder_dbu = env.routing->distance(parent.driverData().output, stage.input);
-    if (!tree.leaf(id) && parent.generated && env.routing->fullTrackExtensionCapPf(feeder_dbu) <= stage.inputData().pin_cap_pf
+    if (!tree.leaf(id) && parent.generated && env.routing->extensionCapPf(feeder_dbu) <= stage.inputData().pin_cap_pf
         && (tree.bypass(id, Objective::kLateSubtree) || tree.bypassWithParentRecenter(id, Objective::kLateSubtree))) {
       ++collapsed;
       continue;
@@ -968,7 +970,6 @@ auto AccelerateLateSubtrees(ClockTreeModel& tree, std::string_view clock_name, L
               ", rise_min_before_ps=", initial.min[2] * 1000.0, ", rise_min_after_ps=", final.min[2] * 1000.0, ", rise_max_before_ps=", initial.max[2] * 1000.0,
               ", rise_max_after_ps=", final.max[2] * 1000.0);
 }
-
 auto BalanceClockSkew(ClockTreeModel& tree, double area_ceiling, std::string_view clock_name, unsigned checkpoint, bool hidden_minimum) -> void
 {
   const bool connected = tree.hasConnectedClockPaths();
@@ -1078,7 +1079,6 @@ auto BalanceClockSkew(ClockTreeModel& tree, double area_ceiling, std::string_vie
     }
   }
 }
-
 auto BalanceUnpaddedClockFrontier(ClockTreeModel& tree, std::string_view clock_name, LateSubtreeSearch* search, bool hidden_minimum) -> void
 {
   const auto& env = tree.environment();
@@ -1095,5 +1095,4 @@ auto BalanceUnpaddedClockFrontier(ClockTreeModel& tree, std::string_view clock_n
     AccelerateLateSubtrees(tree, clock_name);
   }
 }
-
 }  // namespace icts::optimization

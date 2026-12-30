@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "liberty_model/FastSTALibertyModel.hh"
@@ -331,26 +332,142 @@ struct FastStaTimingRelationFact
 
 // For setup the late end is the launching clock, for hold it is the capturing
 // clock. The source transitions include the resolved clock path polarity.
+enum class FastStaLaunchRole : std::uint8_t
+{
+  kRegister,
+  kClockData,
+  kPort
+};
 struct FastStaClockPathLimit
 {
-  std::size_t late_pin;
-  std::size_t early_pin;
+  std::size_t late_pin{};
+  std::size_t early_pin{};
   FastStaTransition late_edge;
   FastStaTransition early_edge;
-  double slack_at_zero_skew_ns;
+  double slack_at_zero_skew_ns{};
   FastStaTimingCheckKind kind = FastStaTimingCheckKind::kSetup;
+  FastStaLaunchRole role = FastStaLaunchRole::kRegister;
+  bool gate_check = false;
+  bool asynchronous = false;
 };
+static_assert(sizeof(FastStaClockPathLimit) == 40U);
+
+struct CompactLaunchMerge
+{
+  static constexpr std::uint32_t kMerge = 1U << 31U;
+  std::uint32_t left_ref;
+  std::uint32_t right_ref;
+  double left_offset_ns;
+  double right_offset_ns;
+};
+static_assert(sizeof(CompactLaunchMerge) == 24U);
+
+struct FastStaWindowCheck
+{
+  std::uint32_t launch_ref{};
+  std::uint32_t capture{};
+  double offset_ns{};
+  FastStaTimingCheckKind kind;
+  FastStaTransition launch_edge;
+  FastStaTransition capture_edge;
+  bool output_delay{};
+  FastStaLaunchRole role = FastStaLaunchRole::kRegister;
+  bool gate_check = false;
+  bool asynchronous = false;
+};
+static_assert(sizeof(FastStaWindowCheck) == 24U);
 
 struct FastStaClockPathLimits
 {
   std::vector<std::string> pins;
   std::vector<FastStaClockPathLimit> checks;
+  std::vector<FastStaWindowCheck> windows;
+  std::vector<CompactLaunchMerge> window_merges;
+};
+
+struct FastStaContext;
+namespace fast_sta {
+struct LogicAnalysis;
+}
+
+struct FastStaGateBatch
+{
+  enum class Phase
+  {
+    kInput,
+    kReference,
+    kTrial,
+    kFinal
+  };
+  using Group = std::tuple<std::string, std::string, FastStaLaunchRole, FastStaTimingCheckKind, bool, bool, bool, std::size_t>;
+  struct Summary
+  {
+    double worst = 0, sum = 0, endpoints = 0, minimum = 0;
+    void add(double slack);
+    void flush();
+    auto preserves(const Summary& floor) const -> bool;
+  };
+  struct Witness
+  {
+    std::uint32_t ep = UINT32_MAX, launch = UINT32_MAX, capture = UINT32_MAX;
+  };
+  struct Page
+  {
+    std::vector<std::uint64_t> keys;
+    std::map<std::size_t, std::array<double, 2>> negatives;
+    std::size_t cursor = 0;
+  };
+  struct State
+  {
+    std::size_t id = 0;
+    std::map<unsigned, Page> pages;
+    std::array<Summary, 2> original{}, retained{}, trial{};
+    double bare = std::numeric_limits<double>::infinity();
+    double worst = std::numeric_limits<double>::infinity();
+    double delta = 0;
+    std::vector<Witness> losses;
+    Witness worst_event;
+    const Group* key = nullptr;
+    const char* status = "sync";
+  };
+  struct Event
+  {
+    State* state;
+    std::uint32_t ck;
+    unsigned edges;
+    double raw, corrected;
+    std::uint32_t launch;
+  };
+  using Controls = bool (*)(const FastStaContext&, const fast_sta::LogicAnalysis&, std::vector<FastStaTimingRelationFact>&);
+  Controls controls = nullptr;
+  std::size_t node_count = 0;
+  std::map<Group, State> groups;
+  std::vector<Event> events;
+  std::vector<std::pair<std::uint64_t*, unsigned>> recovered;
+  std::map<std::string, double> holds;
+  Phase phase = Phase::kInput;
+  std::uint32_t endpoint = UINT32_MAX;
+  std::size_t count = 0;
+  std::uint32_t failed = UINT32_MAX;
+  std::string failed_pin, reason, failed_group;
+  std::vector<Witness> failures;
+  std::vector<std::string> failed_clock_pins;
+  Group rejected{};
+  unsigned rejected_side = 0;
+  void reject(const char* why, const Group& group, Witness event, unsigned side = 0);
+  bool valid = true;
+  void begin(Phase next, std::size_t nodes);
+  void observe(const Group& group, std::uint32_t ep, std::uint32_t ck, unsigned edges, double raw, double corrected, double zero, double delta,
+               const char* status, std::uint32_t launch = UINT32_MAX);
+  void flush();
+  auto finish() -> bool;
 };
 
 struct FastStaClockPathCapture
 {
   std::string_view clock_name;
   FastStaClockPathLimits limits;
+  FastStaGateBatch* batch = nullptr;
 };
 
 enum class FastStaAnalysisKind
@@ -461,6 +578,8 @@ struct FastStaBuildResult
 {
   std::optional<FastStaContextId> context_id = std::nullopt;
   std::string failure_reason = "";
+  std::string diagnostic_code;
+  std::string diagnostic_message;
 
   auto ok() const -> bool { return context_id.has_value(); }
 };
@@ -487,6 +606,8 @@ enum class FastStaTimingStatus
 struct FastStaTimingSummary
 {
   FastStaTimingStatus status = FastStaTimingStatus::kNotRun;
+  std::string diagnostic_code;
+  std::string diagnostic_message;
   std::size_t node_count = 0U;
   std::size_t net_count = 0U;
   std::size_t relation_count = 0U;

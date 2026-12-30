@@ -24,11 +24,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,10 +44,12 @@
 #include "session/ChipSession.h"
 #include "SteinerTree.hh"
 #include "data_manager/io/Wrapper.hh"
+#include "flute3/flute.h"
 #include "geometry/Point.hh"
 #include "gtest/gtest.h"
 #include "routing/Router.hh"
 #include "routing/route_geometry/ClockRouteObstacles.hh"
+#include "toolkit/RootedFlute.hh"
 
 namespace icts_test {
 namespace {
@@ -95,7 +100,7 @@ auto ExpectSteinerNodeDefaults(const Router::ClockSteinerTreeType& clock_tree) -
   }
 }
 
-TEST(RouterClockTreeTest, FluteRootsADeepLinearChainIteratively)
+TEST(RouterClockTreeTest, FluteRootsLargeNetWithBoundedDepth)
 {
   constexpr int terminal_count = 100000;
   const Router::ClockTerminal driver{{"root", Point(0, 0)}};
@@ -110,10 +115,22 @@ TEST(RouterClockTreeTest, FluteRootsADeepLinearChainIteratively)
   ASSERT_EQ(tree.node_count(), terminal_count);
   ASSERT_EQ(tree.edge_count(), terminal_count - 1);
   ASSERT_EQ(tree.get_root(), 0U);
-  for (const auto& edge : tree.get_edges()) {
-    ASSERT_EQ(edge.source_node_id + 1U, edge.target_node_id);
-    ASSERT_EQ(edge.distance, 1);
+  std::vector<std::vector<std::size_t>> children(terminal_count);
+  for (const auto& edge : tree.get_edges())
+    children[edge.source_node_id].push_back(edge.target_node_id);
+  std::vector<std::size_t> depths(terminal_count, 0U);
+  std::vector<std::size_t> pending{tree.get_root()};
+  std::size_t max_depth = 0U;
+  while (!pending.empty()) {
+    const auto node = pending.back();
+    pending.pop_back();
+    max_depth = std::max(max_depth, depths[node]);
+    for (const auto child : children[node]) {
+      depths[child] = depths[node] + 1U;
+      pending.push_back(child);
+    }
   }
+  EXPECT_LT(max_depth, static_cast<std::size_t>(terminal_count / 4));
 }
 
 TEST(RouterClockTreeTest, FlutePreservesAllCoincidentTerminals)
@@ -460,6 +477,108 @@ TEST(RouterClockTreeTest, ClockRouteIsTheDirectConnectionWithoutObstructions)
   const std::vector<Point> direct{Point(200, 50), Point(250, 250)};
   EXPECT_EQ(ClockRoutePath(direct.front(), direct.back()), direct);
   EXPECT_EQ(ClockRouteLengthDbu(direct.front(), direct.back()), 250);
+}
+
+TEST(RouterClockTreeTest, ClockRouteResultCarriesAnExplicitRoutabilityStatus)
+{
+  const icts::ClockRouteObstacles enclosed({{-100, -100, 100, 100}}, {{-100, -100, 100, 100}});
+  const auto unroutable = enclosed.routeResult(Point(0, 0), Point(1, 1), false, false);
+  EXPECT_EQ(unroutable.status, icts::ClockRouteObstacles::RouteStatus::kUnroutable);
+  EXPECT_TRUE(unroutable.points.empty());
+
+  const icts::ClockRouteObstacles obstacles({{100, 100, 300, 200}}, {{100, 100, 300, 200}});
+  const auto result = obstacles.routeResult(Point(50, 50), Point(350, 250), false, false);
+  EXPECT_EQ(result.status, icts::ClockRouteObstacles::RouteStatus::kRouted);
+  ASSERT_TRUE(result.routed());
+  ASSERT_GE(result.points.size(), 2U);
+  EXPECT_EQ(result.points.front(), Point(50, 50));
+  EXPECT_EQ(result.points.back(), Point(350, 250));
+  for (std::size_t index = 1U; index < result.points.size(); ++index) {
+    EXPECT_TRUE(obstacles.direct(result.points[index - 1U], result.points[index]));
+  }
+}
+
+TEST(RouterClockTreeTest, MacroAccessObstructionsAreSelectedPerMacroTerminal)
+{
+  const icts::ClockRouteObstructions obstructions{.vertical_blocked = {kMacro},
+                                                  .horizontal_blocked = {kMacro},
+                                                  .physical_vertical_blocked = {},
+                                                  .physical_horizontal_blocked = {},
+                                                  .has_placement_halo_pinch = true};
+  Router::installClockRouteObstructions(obstructions);
+  struct ClearObstructions
+  {
+    ~ClearObstructions() { Router::clearClockRouteObstructions(); }
+  } clear;
+
+  icts::ClockSteinerTree<> topology;
+  const auto driver = topology.addNode("driver", Point(0, 0), true, 0.0, 0.0);
+  const auto macro = topology.addNode("macro/CLK", Point(200, 150), true, 0.0, 0.0);
+  const auto ordinary = topology.addNode("ordinary/CLK", Point(200, 250), true, 0.0, 0.0);
+  topology.setRoot(driver);
+  ASSERT_NE(topology.addEdge(driver, macro, 350, 350), icts::ClockSteinerTree<>::kInvalidId);
+  ASSERT_NE(topology.addEdge(driver, ordinary, 450, 450), icts::ClockSteinerTree<>::kInvalidId);
+
+  const auto routed = icts::RouteClockTree(topology, std::unordered_set<std::string>{"macro/CLK"});
+  ASSERT_TRUE(routed.validate());
+  const auto* macro_node = routed.findNode("macro/CLK");
+  ASSERT_NE(macro_node, nullptr);
+  EXPECT_EQ(macro_node->location, Point(200, 150));
+  EXPECT_GT(routed.edge_count(), topology.edge_count());
+}
+
+TEST(RouterClockTreeTest, FluteUses64BitWirelengthForLargeCoordinates)
+{
+  std::array<Flute::DTYPE, 2> x = {0, 3000000000LL};
+  std::array<Flute::DTYPE, 2> y = {0, 0};
+  const auto tree = Flute::flute(2, x.data(), y.data(), FLUTE_ACCURACY);
+  ASSERT_EQ(tree.deg, 2);
+  EXPECT_EQ(tree.length, 3000000000LL);
+  EXPECT_EQ(Flute::wirelength(tree), 3000000000LL);
+  Flute::free_tree(tree);
+}
+
+TEST(RouterClockTreeTest, FluteKeepsCoincidentLoadsWithoutPassingDuplicatesToTheCore)
+{
+  const Router::ClockTerminal driver{{"root", Point(0, 0)}};
+  std::vector<Router::ClockTerminal> loads;
+  loads.reserve(64);
+  for (int index = 0; index < 64; ++index) {
+    loads.push_back({{"same_" + std::to_string(index), Point(100, 100)}});
+  }
+  loads.push_back({{"other", Point(200, 100)}});
+  const auto tree = Router::buildFluteTree(driver, loads);
+  ASSERT_TRUE(tree.validate());
+  EXPECT_EQ(tree.node_count(), loads.size() + 1U);
+}
+
+TEST(RouterClockTreeTest, RootedFluteBranchesLargeTerminalSets)
+{
+  std::vector<icts::FluteCoordinate> terminals;
+  terminals.reserve(3000U);
+  terminals.emplace_back(0, 0);
+  for (std::size_t index = 1U; index < 3000U; ++index)
+    terminals.emplace_back(static_cast<Flute::DTYPE>((index % 75U) * 100), static_cast<Flute::DTYPE>((index / 75U) * 100));
+
+  std::vector<std::size_t> parents;
+  std::vector<std::size_t> depths;
+  std::vector<double> edge_lengths;
+  const auto ok
+      = icts::VisitRootedFluteTree(std::span<const icts::FluteCoordinate>(terminals), false,
+                                   [&](icts::FluteCoordinate point, std::size_t, std::size_t parent, icts::FluteCoordinate parent_point) -> std::size_t {
+                                     const auto id = parents.size();
+                                     parents.push_back(parent);
+                                     depths.push_back(parent == icts::kNoFluteNode ? 0U : depths.at(parent) + 1U);
+                                     edge_lengths.push_back(std::abs(static_cast<double>(point.first - parent_point.first))
+                                                            + std::abs(static_cast<double>(point.second - parent_point.second)));
+                                     return id;
+                                   });
+  ASSERT_TRUE(ok);
+  ASSERT_GE(parents.size(), terminals.size());
+  const auto total_wirelength = std::accumulate(edge_lengths.begin(), edge_lengths.end(), 0.0);
+  const auto max_depth = *std::ranges::max_element(depths);
+  EXPECT_GT(total_wirelength, 0.0);
+  EXPECT_LT(static_cast<double>(max_depth), static_cast<double>(parents.size()) / 8.0);
 }
 
 TEST(RouterClockTreeTest, ClockRouteRunsAroundARegionClosedToBothDirections)
@@ -1019,6 +1138,26 @@ TEST(RouterClockTreeTest, PlacementHaloPinchRetainsPhysicalChannelsWhileRouteHal
   EXPECT_FALSE(with_route_halo.has_placement_halo_pinch);
   const icts::ClockRouteObstacles route_blocked(with_route_halo.vertical_blocked, with_route_halo.horizontal_blocked, with_route_halo.via_blocked);
   EXPECT_FALSE(route_blocked.direct(Point(215, 50), Point(215, 250)));
+}
+
+TEST(RouterClockTreeTest, PinchedChannelSweepUsesIndexedMacroCandidates)
+{
+  RouteFixture db;
+  const auto vertical = db.layer("vertical");
+  ASSERT_TRUE(vertical);
+  const auto master = db.master("macro", {{vertical, {{0, 0, 100, 100}}}});
+  for (const auto [name, x] : {std::pair{"left", 100}, std::pair{"middle", 220}, std::pair{"right", 340}}) {
+    db.update(db.place(name, master, x, 100), [](auto& inst) {
+      inst.flags |= eccdb::DesignInstanceFlag::kHasHalo;
+      inst.halo = {.left = 15, .right = 15};
+    });
+  }
+  icts::Wrapper wrapper;
+  wrapper.init(db.source());
+  const auto obstructions = wrapper.queryClockRouteObstructions({1U});
+  const icts::ClockRouteObstacles route(obstructions.vertical_blocked, obstructions.horizontal_blocked, obstructions.via_blocked);
+  EXPECT_FALSE(route.direct(Point(210, 50), Point(210, 250)));
+  EXPECT_TRUE(route.direct(Point(500, 50), Point(500, 250)));
 }
 
 TEST(RouterClockTreeTest, EscapeCornersExposeBothSidesOfBlockingObstacle)

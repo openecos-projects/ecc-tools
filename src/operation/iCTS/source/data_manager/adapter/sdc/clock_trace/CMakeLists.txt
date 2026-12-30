@@ -4,6 +4,7 @@ add_library(
   ClockTraceOwnership.cc
   ClockTracePins.cc
   ClockTraceResolve.cc
+  ClockTraceSinkSearch.cc
   ClockTraceResolver.cc
 )
 

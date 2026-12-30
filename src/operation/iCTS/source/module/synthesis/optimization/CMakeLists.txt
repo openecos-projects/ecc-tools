@@ -3,10 +3,28 @@ add_library(
   STATIC
   AreaRecovery.cc
   ClockEditDelta.cc
+  ClockEditDeltaMove.cc
+  ClockEditDeltaMerge.cc
   ClockEvalState.cc
+  ClockEvalStateWindows.cc
   ClockOptimizer.cc
+  ClockOptFacts.cc
+  ClockOptReporting.cc
+  ClockOptAccept.cc
+  ClockOptAcceptSteps.cc
+  ClockGateTrial.cc
+  ClockOptPassRunner.cc
+  ClockOptPassRunnerPreCp2.cc
+  ClockOptPassRunnerSteps.cc
+  ClockOptTrial.cc
+  ClockOptTrialSteps.cc
+  ClockOptPass.cc
   ClockTreeEditor.cc
+  ClockTreeEditorJournal.cc
+  ClockTreeEditorPaths.cc
+  ClockTreeEditorReprice.cc
   ClockTreeTiming.cc
+  ClockTreeTimingPricing.cc
   ClockTreeUpdater.cc
   DelayOpt.cc
   SkewBalancer.cc

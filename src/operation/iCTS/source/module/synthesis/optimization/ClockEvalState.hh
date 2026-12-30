@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -83,7 +84,7 @@ struct ClockEvalState
   TimingWindow endpoints;
   Electrical violations;
   std::array<std::size_t, 3> native_violations{};
-  std::size_t full_track_violations = 0U;
+  std::size_t route_cap_violations = 0U;
   std::size_t projected_slew_violations = 0U;
   std::optional<std::vector<std::string>> external_pad_cap_violations = std::nullopt;
   double late_rise_sum_ns = 0.0;
@@ -94,6 +95,24 @@ struct ClockEvalState
   std::array<double, 2> slew_limit_by_edge_ns{0.0, 0.0};
   std::string clock_name = {};
   std::vector<ClockPathBudget> clock_paths;
+  struct WindowViolation
+  {
+    double slack_ns = 0.0;
+    double slack_at_zero_skew_ns = 0.0;
+    NodeId late = kNoNode;
+    NodeId early = kNoNode;
+    FastStaTimingCheckKind kind = FastStaTimingCheckKind::kSetup;
+    FastStaLaunchRole role = FastStaLaunchRole::kRegister;
+    bool gate_check = false;
+    bool raw_negative = false;
+    bool asynchronous = false;
+    std::uint8_t late_edge = 0;
+    std::uint8_t early_edge = 0;
+  };
+  static_assert(sizeof(WindowViolation) == 40U);
+  std::vector<WindowViolation> window_violations;
+  std::vector<double> raw_slack;
+  bool windows_complete = true;
   bool has_fixed_subtree_boundary = false;
   bool independent_routes = false;
   std::vector<EditableSubtreeTiming> editable_subtrees;
@@ -107,12 +126,15 @@ struct ClockWns
   bool valid = true;
 };
 
+auto EvaluateClockWindows(ClockEvalState& state, const FastStaClockPathLimits* paths) -> void;
 auto MeasureClockWns(std::span<const ClockEvalState> clocks) -> ClockWns;
 struct DelayConflict
 {
   NodeId early;
   NodeId late;
 };
+auto PreservesClockWindows(const ClockEvalState& before, const ClockEvalState& after, Checkpoint checkpoint, double target_ns,
+                           std::vector<DelayConflict>* conflicts = nullptr) -> bool;
 auto PreservesMainRise(Checkpoint checkpoint, const ClockEvalState& before, const ClockEvalState& after, double target_ns,
                        std::vector<DelayConflict>* conflicts = nullptr) -> bool;
 auto PreservesConnectedDelay(const ClockEvalState& before, const ClockEvalState& after, double target_ns, std::vector<DelayConflict>* conflicts = nullptr)
@@ -137,12 +159,19 @@ auto AcceptEditableSubtreeSkewBalance(const ClockEvalState& before, const ClockE
 auto PreservesEditableSubtreeSkew(const ClockEvalState& before, const ClockEvalState& after, double target_ns) -> bool;
 auto AcceptAreaRecovery(const ClockEvalState& before, const ClockEvalState& after, double delay_baseline_ns, double target_ns) -> bool;
 auto AcceptFinalAreaRecovery(const ClockEvalState& before, const ClockEvalState& after, double target_ns) -> bool;
+enum class SupplyTrace
+{
+  kNone,
+  kElectrical,
+  kWindow,
+};
+
 auto ExcludeRefinementCulprits(std::vector<ClockTreeEdit>& edits, const ClockEvalState& before, const ClockEvalState& after, double allowed_latest_ns,
                                double allowed_skew_ns, bool protects_clock_paths = false, double target_ns = 0.0,
-                               std::span<const std::size_t> failed_checks = {}, std::span<const DelayConflict> conflicts = {}, bool trace_supply = false)
-    -> void;
+                               std::span<const std::size_t> failed_checks = {}, std::span<const DelayConflict> conflicts = {},
+                               SupplyTrace trace_supply = SupplyTrace::kNone) -> void;
 
-using FullTrackLoads = std::unordered_map<std::string_view, double>;
+using RouteLoads = std::unordered_map<std::string_view, double>;
 
 struct ClockOptContext
 {
@@ -171,7 +200,7 @@ auto ClockSlewLimitByEdge(const Config& config, const SdcClockData& constraints,
 
 auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, const FastSTA& sta, FastStaContextId timing,
                         double slew_target_ns, const std::array<double, 2>& hard_slew_limit_by_edge_ns, const DesignNetOwnership* ownership = nullptr,
-                        const FullTrackLoads* unchanged_full_track = nullptr, const std::unordered_set<std::string>* dirty_nets = nullptr)
+                        const RouteLoads* unchanged_routed = nullptr, const std::unordered_set<std::string>* dirty_nets = nullptr)
     -> std::optional<ClockEvalState>;
 class ClockPlacementJournal
 {

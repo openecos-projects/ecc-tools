@@ -415,5 +415,105 @@ END DESIGN
   EXPECT_EQ(graph.arcs.size(), 1U);
 }
 
+TEST(WrapperTimingGraphTest, DisconnectedClockPinDoesNotCreateAnUnindexedLaunch)
+{
+  const ScopedTempDir sandbox("icts_wrapper_timing_graph_disconnected_clock");
+  const auto tech_lef = sandbox.dir / "tech.lef";
+  const auto cell_lef = sandbox.dir / "cells.lef";
+  const auto def_path = sandbox.dir / "design.def";
+  const auto lib_path = std::filesystem::path(__FILE__).parent_path() / "ClockGateResize.lib";
+
+  ASSERT_TRUE(writeText(tech_lef, R"lef(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.1 ;
+  WIDTH 0.05 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.001 ;
+  EDGECAPACITANCE 0.0001 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.1 ;
+  WIDTH 0.05 ;
+  RESISTANCE RPERSQ 0.1 ;
+  CAPACITANCE CPERSQDIST 0.001 ;
+  EDGECAPACITANCE 0.0001 ;
+END M2
+SITE CORE_SITE
+  CLASS CORE ;
+  SIZE 0.1 BY 1 ;
+  SYMMETRY X Y ;
+END CORE_SITE
+END LIBRARY
+)lef"));
+
+  ASSERT_TRUE(writeText(cell_lef, R"lef(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO CAPTURE_FF
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE CORE_SITE ;
+  PIN C
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END
+  END C
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.4 0.1 0.5 0.2 ; END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT LAYER M1 ; RECT 0.8 0.1 0.9 0.2 ; END
+  END Q
+END CAPTURE_FF
+END LIBRARY
+)lef"));
+
+  ASSERT_TRUE(writeText(def_path, R"def(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN disconnected_clock ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 4000 4000 ) ;
+ROW r0 CORE_SITE 0 0 N DO 40 BY 1 STEP 100 0 ;
+COMPONENTS 1 ;
+- sink CAPTURE_FF + PLACED ( 1000 0 ) N ;
+END COMPONENTS
+PINS 2 ;
+- in_p + NET in_net + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 10 10 ) + PLACED ( 0 0 ) N ;
+- out_p + NET out_net + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 10 10 ) + PLACED ( 3000 0 ) N ;
+END PINS
+NETS 2 ;
+- in_net ( PIN in_p ) ( sink D ) + USE SIGNAL ;
+- out_net ( sink Q ) ( PIN out_p ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)def"));
+
+  icts::test::EccdbFixture db;
+  ASSERT_TRUE(db.load({tech_lef, cell_lef}, def_path));
+  ASSERT_TRUE(db.loadLiberty({lib_path.string()}));
+  icts::Wrapper wrapper;
+  wrapper.init(db.source({}, "M1"));
+  const auto graph = wrapper.collectTimingGraph();
+  ASSERT_TRUE(graph.complete()) << graph.diagnostic;
+  EXPECT_TRUE(graph.launches.empty());
+  EXPECT_TRUE(graph.checks.empty());
+  EXPECT_EQ(graph.nets.size(), 2U);
+}
+
 }  // namespace
 }  // namespace icts_test

@@ -215,7 +215,7 @@ struct PlacementInstance
 struct PlacementFootprint
 {
   Rect<int> bounds;
-  bool hard_obstacle;
+  bool hard_obstacle{};
 };
 
 struct PlacementFenceRegion

@@ -261,6 +261,30 @@ TEST(ClockDAGTest, NestedBranchedTracedTopologyUsesOnlyDeterministicTopLevelAndU
   EXPECT_EQ(stats.ff_sink_terminal_count, 4U);
 }
 
+TEST(DesignIndexTest, SwapTransfersInputIdentitiesWithTheClockTopology)
+{
+  icts::Design original;
+  auto* inst = original.makeInst("stage");
+  auto* net = original.makeNet("clock");
+  const icts::Design::InputBypassPin endpoint{.net = 12, .term = 23, .is_instance = true};
+  original.rememberInputObjects({{"clock", {endpoint}}}, {{"stage/A", endpoint}});
+  icts::Design candidate;
+  candidate.rememberPublishedObjects({"other"}, {"other_net"});
+
+  original.swap(candidate);
+
+  EXPECT_EQ(candidate.findInst("stage"), inst);
+  EXPECT_EQ(candidate.findNet("clock"), net);
+  EXPECT_TRUE(candidate.isInputInst("stage"));
+  EXPECT_TRUE(candidate.isInputNet("clock"));
+  EXPECT_EQ(candidate.inputNetBypass().at("clock").at(0), endpoint);
+  EXPECT_EQ(candidate.inputStagePins().at("stage/A"), endpoint);
+  EXPECT_TRUE(original.isInputInst("other"));
+  EXPECT_TRUE(original.isInputNet("other_net"));
+  EXPECT_TRUE(original.inputNetBypass().empty());
+  EXPECT_TRUE(original.inputStagePins().empty());
+}
+
 TEST(DesignIndexTest, ClockIdentityIndexTracksMakeClearResetAndClone)
 {
   icts::Design design;

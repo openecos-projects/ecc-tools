@@ -49,43 +49,6 @@ auto requireWireRcQuery(const char* metric, int routing_layer, double length_um)
   }
 }
 
-// An unrelated uncharacterized routing plane can prevent construction
-// of the full spatial technology. Use the declared default vias up to
-// the selected layer for the pin-access sizing scenario only. On each
-// lower plane charge a single enclosed metal rectangle, never both
-// overlapping landings. The destination wire already owns its metal.
-auto accessStack(const CtsRoutingStack& stack, int layer, int dbu) -> std::optional<double>
-{
-  if (layer <= 1 || dbu <= 0 || static_cast<std::size_t>(layer) > stack.layers.size())
-    return std::nullopt;
-  double sum = 0.0;
-  for (int i = 1; i < layer; ++i) {
-    const auto& low = stack.layers[i - 1];
-    const auto area = wrapper_io::LefLayerCapacitanceOrZero(low.area_capacitance_pf_per_um2);
-    const auto edge = wrapper_io::LefLayerCapacitanceOrZero(low.edge_capacitance_pf_per_um);
-    if (!area || !edge)
-      return std::nullopt;
-    std::optional<double> best;
-    for (const auto& via : stack.vias) {
-      if (!via.is_default || via.bottom != static_cast<std::size_t>(i - 1))
-        continue;
-      double landing = 0.0;
-      for (const auto& rect : via.via.bottom_metal) {
-        const double w = (static_cast<double>(rect.xmax) - rect.xmin) / dbu;
-        const double h = (static_cast<double>(rect.ymax) - rect.ymin) / dbu;
-        if (w > 0.0 && h > 0.0)
-          landing = std::max(landing, w * h * *area + 2.0 * (w + h) * *edge);
-      }
-      if (landing > 0.0 && (!best || landing < *best))
-        best = landing;
-    }
-    if (!best)
-      return std::nullopt;
-    sum += *best;
-  }
-  return sum;
-}
-
 auto requireRoutingLayer(const Config& config) -> int
 {
   const auto& routing_layers = config.get_routing_layers();
@@ -250,8 +213,6 @@ auto Wrapper::queryConfiguredClockRouteSegmentRcAffine(const Config& config, con
   rc.timing_capacitance_end_pf = 2.0 * rc.capacitance_end_pf;
   rc.timing_capacitance_per_um_pf = rc.capacitance_per_um_pf + 2.0 * edge_capacitance;
   const auto index = static_cast<std::size_t>(routing_layer - 1);
-  if (!technology)
-    rc.access_stack_pf = accessStack(_source->queryRoutingStack(), routing_layer, rc.dbu_per_um);
   if (technology != nullptr && index < technology->layers.size()) {
     rc.configured_width_um = resolveWireWidth(config);
     rc.coupling_layer = DescribeClockWireCoupling(*technology, index);

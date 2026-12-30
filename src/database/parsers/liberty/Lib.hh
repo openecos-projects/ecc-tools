@@ -21,7 +21,6 @@
  * @version 0.1
  * @date 2020-11-28
  */
-
 #pragma once
 #include <array>
 #include <atomic>
@@ -37,18 +36,16 @@
 
 #include "Config.hh"
 #include "LibParserCpp.hh"
+#include "LibParserStateTable.hh"
 #include "LibSupply.hh"
 #include "Type.hh"
 #include "utility/logger/Logger.hpp"
-
 namespace eccdb {
-
 class LibType;
 class LibCell;
 class LibLibrary;
 class LibAttrValue;
 class LibAxis;
-
 enum class LibValueScale
 {
   kInternal = 0,
@@ -56,7 +53,6 @@ enum class LibValueScale
 };
 class LibLutTableTemplate;
 class LibVectorTable;
-
 /**
  * @brief The base object of the library.
  *
@@ -66,29 +62,22 @@ class LibObject
  public:
   LibObject() = default;
   virtual ~LibObject() = default;
-
   virtual void addAxis(std::unique_ptr<LibAxis>&& axis) { ECCLOG.error(ecc::Loc::current(), "not support"); }
   virtual void set_template_variable1(const char*) { ECCLOG.error(ecc::Loc::current(), "not support"); }
   virtual void set_template_variable2(const char*) { ECCLOG.error(ecc::Loc::current(), "not support"); }
   virtual void set_template_variable3(const char*) { ECCLOG.error(ecc::Loc::current(), "not support"); }
-
   virtual void set_template_variable4(const char*) { ECCLOG.error(ecc::Loc::current(), "not support"); }
-
   virtual unsigned isLibertyPortBus() { return 0; }
-
   void set_file_name(const char* file_name) { _file_name = file_name; }
   const char* get_file_name() { return _file_name.c_str(); }
-
   void set_line_no(unsigned line_no) { _line_no = line_no; }
   [[nodiscard]] unsigned get_line_no() const { return _line_no; }
 
  private:
   std::string _file_name;
   unsigned _line_no = 0;
-
   FORBIDDEN_COPY(LibObject);
 };
-
 /**
  * @brief The liberty axis, which the lut table consist of.
  *
@@ -98,19 +87,14 @@ class LibAxis : public LibObject
  public:
   explicit LibAxis(const char* axis_name);
   ~LibAxis() override = default;
-
   LibAxis(LibAxis&& other) noexcept;
   LibAxis& operator=(LibAxis&& rhs) noexcept;
-
   const char* get_axis_name() { return _axis_name.c_str(); }
-
   void set_axis_values(std::vector<double>&& table_values) { _axis_values = std::move(table_values); }
   void set_value_scale(LibValueScale value_scale) { _value_scale = value_scale; }
   LibValueScale get_value_scale() const { return _value_scale; }
-
   auto& get_axis_values() { return _axis_values; }
   std::size_t get_axis_size() { return _axis_values.size(); }
-
   double operator[](std::size_t index);
 
  private:
@@ -548,7 +532,8 @@ class LibPort : public LibObject
     kDefault = 0,
     kInput = 1,
     kOutput = 2,
-    kInOut = 3
+    kInOut = 3,
+    kInternal = 4
   };
   enum class LibertyCapIndex : int
   {
@@ -632,6 +617,10 @@ class LibPort : public LibObject
   }
   ::LibertyExpr* get_func_expr() { return _func_expr.get(); }
 
+  void set_internal_node(std::string value) { _internal_node = std::move(value); }
+  const std::string& get_internal_node() const { return _internal_node; }
+  void set_state_function(std::string value) { _state_function = std::move(value); }
+  const std::string& get_state_function() const { return _state_function; }
   void set_func_expr_str(const char* func_expr_str) { _func_expr_str = func_expr_str; }
   auto& get_func_expr_str() { return _func_expr_str; }
   void set_three_state_expr_str(const char* expression) { _three_state_expr_str = expression; }
@@ -647,6 +636,8 @@ class LibPort : public LibObject
       _port_type = LibertyPortType::kInput;
     } else if (std::string_view(port_type) == "output") {
       _port_type = LibertyPortType::kOutput;
+    } else if (std::string_view(port_type) == "internal") {
+      _port_type = LibertyPortType::kInternal;
     } else {
       _port_type = LibertyPortType::kInOut;
     }
@@ -681,6 +672,8 @@ class LibPort : public LibObject
   bool _clock_gate_out_pin = false;
   bool _is_clock = false;  //!< The explicit clock flag for emitted pins.
   std::shared_ptr<::LibertyExpr> _func_expr;
+  std::string _internal_node;
+  std::string _state_function;
   std::string _func_expr_str;  //!< store func expr string for debug.
   std::string _three_state_expr_str;
   double _port_cap = 0.0;  //!< The input pin corresponding to the port has capacitance.
@@ -1160,6 +1153,8 @@ class LibCell : public LibObject
   const std::string& get_cell_footprint() const { return _cell_footprint; }
   void set_threshold_voltage_group(std::string value) { _threshold_voltage_group = std::move(value); }
   const std::string& get_threshold_voltage_group() const { return _threshold_voltage_group; }
+  const std::optional<LibStateTable>& get_state_table() const { return _state_table; }
+  void set_state_table(LibStateTable table) { _state_table = std::move(table); }
   void set_unmodeled_resize_semantics() { _unmodeled_resize_semantics = true; }
   bool has_unmodeled_resize_semantics() const { return _unmodeled_resize_semantics; }
   std::map<std::string, LibSupplyPin>& get_supply_pins() { return _supply_pins; }
@@ -1250,6 +1245,7 @@ class LibCell : public LibObject
   std::string _cell_name;  //!< The liberty cell name.
   std::string _cell_footprint;
   std::string _threshold_voltage_group;
+  std::optional<LibStateTable> _state_table;
   bool _unmodeled_resize_semantics = false;
   std::map<std::string, LibSupplyPin> _supply_pins;
   double _cell_area;                              //!< The liberty cell area.

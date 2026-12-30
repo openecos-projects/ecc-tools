@@ -32,6 +32,7 @@ class Wrapper;
 struct PreexistingInstEdit;
 struct ClockCellPlacementStatus;
 struct ClockCellPlacementPlan;
+struct ClockCellPlacementTarget;
 struct ClockRowShiftPlan;
 
 class ClockPlacementCache
@@ -45,9 +46,11 @@ class ClockPlacementCache
   auto nearby(const Wrapper& wrapper, const Rect<int>& bounds) -> std::vector<const PlacementInstance*>;
   auto nearbyGenerated(const Design& design, const Wrapper& wrapper, std::span<const Rect<int>> bounds, std::vector<const PlacementInstance*>& overlaps)
       -> ClockCellPlacementStatus;
+  auto checkOccupancy(const Design& design, const Wrapper& wrapper, std::vector<ClockCellPlacementTarget>* conflicts = nullptr) -> ClockCellPlacementStatus;
   auto release() -> void;
   auto releaseInputInstances() -> void;
   auto releaseGenerated() -> void;
+  auto refreshOccupied(const Design& design, const Wrapper& wrapper) -> bool;
 
  private:
   friend auto ApplyClockCellPlacementPlan(Design&, const ClockCellPlacementPlan&, ClockPlacementCache*) -> ClockCellPlacementStatus;

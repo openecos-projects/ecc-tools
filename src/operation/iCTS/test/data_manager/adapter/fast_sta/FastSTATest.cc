@@ -48,6 +48,7 @@
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockWire.hh"
 #include "FastSTADmpCeff.hh"
+#include "FastSTAEvents.hh"
 #include "FastSTALogicAnalysis.hh"
 #include "FastSTAParasitics.hh"
 #include "FastSTAPower.hh"
@@ -76,7 +77,6 @@
 
 namespace icts_test {
 namespace {
-
 auto MakeReferenceBufferTable(icts::FastStaLibertyTableKind kind, double low_slew_low_cap, double low_slew_high_cap, double high_slew_low_cap,
                               double high_slew_high_cap, icts::FastStaTransition transition = icts::FastStaTransition::kRise) -> icts::FastStaLibertyTable
 {
@@ -1587,8 +1587,8 @@ TEST(FastSTATest, ReconvergentSameClockMuxPropagatesBothUnpinnedInputsAndBlocksC
     EXPECT_EQ(unpinned.clock_cell_inputs_by_output.at(5U).size(), 2U);
     EXPECT_NE(std::ranges::find(unpinned.owned_clock_node_ids, 2U), unpinned.owned_clock_node_ids.end());
     EXPECT_NE(std::ranges::find(unpinned.owned_clock_node_ids, 3U), unpinned.owned_clock_node_ids.end());
-    EXPECT_EQ(unpinned.clock_cell_output_by_input.at(3U), 5U);
-    EXPECT_EQ(unpinned.clock_cell_output_by_input.at(4U), 5U);
+    EXPECT_EQ(unpinned.clock_cell_output_by_input.at(3U).front(), 5U);
+    EXPECT_EQ(unpinned.clock_cell_output_by_input.at(4U).front(), 5U);
 
     icts::fast_sta::SeedClockSources(unpinned);
     std::queue<icts::FastStaNodeId> ready;

@@ -518,6 +518,39 @@ TEST_F(ClockTraceFixtureInterface, RejectsConflictingGeneratedClockOwnersRegardl
   }
 }
 
+TEST_F(ClockTraceFixtureInterface, AdditiveGeneratedClockSharesTheTargetInEitherDeclarationOrder)
+{
+  auto* master = addMaster("FF", {{"CK", icts::TraceDirection::kInput, Use::kClock, true}});
+  connect("leaf", {pin(addInst("sink", master, true), "CK")});
+  auto one = generatedClock("slow", "leaf", "master");
+  auto two = generatedClock("fast", "leaf", "master");
+  two.add = true;
+  for (const auto& data : {clockData({one, two}), clockData({two, one})}) {
+    const auto build = trace(data);
+    ASSERT_TRUE(build.ok()) << build.message;
+    EXPECT_EQ(build.output.clock_targets.size(), 2U);
+    EXPECT_NE(findRecord(build, "slow", "leaf", "accepted"), nullptr);
+    EXPECT_NE(findRecord(build, "fast", "leaf", "accepted"), nullptr);
+  }
+}
+
+TEST_F(ClockTraceFixtureInterface, MacroClockEvidenceCanComeFromAnEdgeOrCheckArc)
+{
+  for (const std::string name : {"rising_edge", "falling_edge", "setup_rising", "combinational"}) {
+    auto* master = addMaster(name, {{"CK"}, {"Q", icts::TraceDirection::kOutput}}, LogicKind::kPlain, true);
+    auto* cell = _lib_cells.at(name);
+    auto arc = std::make_unique<eccdb::LibArc>();
+    arc->set_src_port("CK");
+    arc->set_snk_port("Q");
+    arc->set_timing_type(name.c_str());
+    arc->set_owner_cell(cell);
+    cell->addLibertyArc(std::move(arc));
+    connect(name, {pin(addInst(name, master), "CK")});
+    const auto build = trace(clockData({primaryClock("clk", name)}));
+    EXPECT_EQ(findRecord(build, "clk", name, "accepted") != nullptr, name != "combinational") << name;
+  }
+}
+
 TEST_F(ClockTraceFixtureInterface, DoesNotClaimPhysicalClockGateWithTwoClockInputs)
 {
   auto* master = addMaster(

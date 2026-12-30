@@ -171,6 +171,21 @@ auto readInstances(const PhysicalDesignService& physical, bool footprints_only, 
     if (!orientation || !bounds) {
       return false;
     }
+    const auto& halo = instance.halo;
+    if ((instance.flags & DesignInstanceFlag::kHasHalo) && !(instance.flags & DesignInstanceFlag::kHaloSoft)
+        && (halo.left > 0 || halo.bottom > 0 || halo.right > 0 || halo.top > 0)) {
+      const auto min_x = int64_t{bounds->get_min_x()} - halo.left;
+      const auto min_y = int64_t{bounds->get_min_y()} - halo.bottom;
+      const auto max_x = int64_t{bounds->get_max_x()} + halo.right;
+      const auto max_y = int64_t{bounds->get_max_y()} + halo.top;
+      if (min_x < std::numeric_limits<int32_t>::min() || min_y < std::numeric_limits<int32_t>::min()
+          || max_x > std::numeric_limits<int32_t>::max() || max_y > std::numeric_limits<int32_t>::max()) {
+        return false;
+      }
+      result.blockages.push_back({.bounds = ::icts::Rect<int>(static_cast<int>(min_x), static_cast<int>(min_y), static_cast<int>(max_x), static_cast<int>(max_y)),
+                                  .soft = false,
+                                  .max_density = std::nullopt});
+    }
     const bool core = master.type >= LibraryCellMasterType::kCore && master.type <= LibraryCellMasterType::kEndcapBottomRight;
     const bool hard_obstacle = status != DesignPlacementStatus::kPlaced || !core;
     if (footprints_only) {

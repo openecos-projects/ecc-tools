@@ -55,6 +55,7 @@
 #include "RootedFlute.hh"
 #include "Type.hh"
 #include "Wrapper.hh"
+#include "WrapperLogicTimingHelpers.hh"
 #include "liberty/Lib.hh"
 
 namespace icts {
@@ -278,7 +279,8 @@ auto buildNetWireModel(const WrapperSignalRoutingAuthority& routing_authority, i
   if (locations.size() == 2U) {
     append_segment(locations.front().first, locations.front().second, locations.back().first, locations.back().second);
   } else if (locations.size() > 2U) {
-    if (!VisitRootedFluteEdges(locations, append_segment) || !valid_wirelength) {
+    const auto flute_locations = MakeFluteCoordinates(locations);
+    if (!VisitRootedFluteEdges(flute_locations, append_segment) || !valid_wirelength) {
       return false;
     }
   }
@@ -820,7 +822,8 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
         continue;
       }
 
-      if ((timing_type == eccdb::LibArc::TimingType::kRisingEdge || timing_type == eccdb::LibArc::TimingType::kFallingEdge) && sink_live) {
+      if ((timing_type == eccdb::LibArc::TimingType::kRisingEdge || timing_type == eccdb::LibArc::TimingType::kFallingEdge) && sink_live
+          && (source_pin == nullptr || source_pin->connected)) {
         if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {
           note_unsupported();
           continue;
@@ -838,7 +841,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
       }
 
       for (auto* check : entry.checks) {
-        if (!sink_live) {
+        if (!sink_live || (source_pin != nullptr && !source_pin->connected)) {
           continue;
         }
         if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {

@@ -38,6 +38,16 @@ auto hasState(unsigned mask, std::size_t index) -> bool
   return (mask & (1U << index)) != 0U;
 }
 
+auto applyEndpointOffset(const Branch& node, TimingValues& values) -> void
+{
+  if (!node.endpoint || node.virtual_delay_ns == 0.0F) {
+    return;
+  }
+  for (auto& value : values) {
+    value += static_cast<double>(node.virtual_delay_ns);
+  }
+}
+
 struct DriverWaveforms
 {
   icts::DriverTiming electrical;
@@ -121,7 +131,9 @@ auto PreservesCheckpointTiming(Checkpoint checkpoint, const TimingWindow& before
     return false;
   }
   for (std::size_t edge = 2U; edge < before.max.size(); ++edge) {
-    if (hasState(before.valid, edge) && after.max[edge] > before.max[edge] + kTimingEpsilonNs) {
+    if (hasState(before.valid, edge)
+        && (after.max[edge] > before.max[edge] + kTimingEpsilonNs
+            || (checkpoint == Checkpoint::kDelayReduction && after.max[edge] - after.min[edge] > before.max[edge] - before.min[edge] + kTimingEpsilonNs))) {
       return false;
     }
   }
@@ -165,7 +177,7 @@ auto ClockSkewGroups(std::span<const ClockPathBudget> paths, std::size_t nodes) 
 }
 
 static auto improvesPathGroups(std::span<const ClockPathBudget> before, std::span<const NodeId> groups, std::optional<double> improving_domain_target_ns,
-                               const auto& measure) -> bool
+                               bool improves_sinks, std::vector<std::size_t>* failed, const auto& measure) -> bool
 {
   if (groups.empty()) {
     return false;
@@ -178,7 +190,11 @@ static auto improvesPathGroups(std::span<const ClockPathBudget> before, std::spa
     if (!before[i].connectsSinks()) {
       continue;
     }
-    const double skew = measure(i);
+    const auto timing = measure(i);
+    if (before[i].maskGate(improves_sinks, before[i].timing.slack_ns, timing.slack_ns)) {
+      continue;
+    }
+    const double skew = timing.skew_ns;
     if (!std::isfinite(skew)) {
       return false;
     }
@@ -187,17 +203,25 @@ static auto improvesPathGroups(std::span<const ClockPathBudget> before, std::spa
     next[group] = std::max(next[group], skew);
     removed_excess += std::max(0.0, before[i].timing.skew_ns - target_ns) - std::max(0.0, skew - target_ns);
   }
-  // Several directed paths can share the limiting skew. When the measured
-  // domain also improves, reductions on a subset justify keeping the edits.
+  if (failed && !std::ranges::equal(previous, next, [](double a, double b) { return b <= a + kTimingEpsilonNs; })) {
+    for (std::size_t i = 0; i < before.size(); ++i) {
+      const auto& path = before[i];
+      if (!path.connectsSinks())
+        continue;
+      const auto current = measure(i);
+      if (!path.maskGate(improves_sinks, path.timing.slack_ns, current.slack_ns) && current.skew_ns > previous[groups[path.late]] + kTimingEpsilonNs)
+        failed->push_back(i);
+    }
+  }
   return (std::ranges::max(next) < std::ranges::max(previous) - kTimingEpsilonNs || (improving_domain_target_ns && removed_excess > kTimingEpsilonNs))
          && std::ranges::equal(previous, next, [](double old, double candidate) { return candidate <= old + kTimingEpsilonNs; });
 }
 
 auto ImprovesConnectedClockPathSkew(std::span<const ClockPathBudget> before, std::span<const ClockPathBudget> after, std::span<const NodeId> groups,
-                                    std::optional<double> improving_domain_target_ns) -> bool
+                                    std::optional<double> improving_domain_target_ns, bool improves_sinks, std::vector<std::size_t>* failed) -> bool
 {
-  return before.size() == after.size() && improvesPathGroups(before, groups, improving_domain_target_ns, [&](std::size_t i) {
-           return after[i].connectsSinks() ? after[i].timing.skew_ns : std::numeric_limits<double>::infinity();
+  return before.size() == after.size() && improvesPathGroups(before, groups, improving_domain_target_ns, improves_sinks, failed, [&](std::size_t i) {
+           return after[i].connectsSinks() ? after[i].timing : ClockPathTiming{.skew_ns = std::numeric_limits<double>::infinity()};
          });
 }
 
@@ -212,10 +236,14 @@ auto ClockTreeModel::hasDirectedSkewProgress(const ClockEvalState& before) const
   // The editable index drops inactive checks and recalculates its baseline.
   // Compare to the measured checkpoint in its original check order. A
   // common prefix affects slack, but cancels in both same-analysis skews.
-  return improvesPathGroups(before.clock_paths, index.sink_groups, std::nullopt, [&](std::size_t i) {
-    const auto& path = before.clock_paths[i];
-    return path.measure(arrival(path.late), arrival(path.early)).skew_ns;
-  });
+  return improvesPathGroups(before.clock_paths, index.sink_groups, before.sharedBoundary() ? std::optional{_environment->target_ns} : std::nullopt, false,
+                            nullptr, [&](std::size_t i) {
+                              const auto& path = before.clock_paths[i];
+                              const auto fork = FindClockFork(_nodes, path.late, pathArrival(path.late).depth, path.early, pathArrival(path.early).depth);
+                              return path.measure(
+                                  arrival(path.late), arrival(path.early),
+                                  fork.ancestor != kNoNode && path.sharesTransition(_nodes[fork.ancestor].signal) ? &arrival(fork.ancestor) : nullptr);
+                            });
 }
 
 auto TimingWindow::include(const TimingWindow& other, const TimingValues& offset) -> void
@@ -335,8 +363,7 @@ ClockTreeModel::ClockTreeModel(const ClockOptEnv& environment, std::vector<Branc
     if (node.generated && node.driverData().cell != nullptr) {
       _area += node.driverData().cell->area_um2;
     }
-    const bool spatial_driver
-        = (node.generated || RequiresFullTrackCap(node, _nodes)) && environment.routing != nullptr && environment.routing->hasSpatialCoupling();
+    const bool spatial_driver = (node.generated || IsSupplyBranch(node, _nodes)) && environment.routing != nullptr && environment.routing->hasSpatialCoupling();
     if (node.active && node.driver() && (node.driverData().timing_cap_pf <= 0.0 || spatial_driver || (price_coupling && node.generated))) {
       jobs.emplace_back(id, &(*_net_prices)[id]);
     }
@@ -347,7 +374,7 @@ ClockTreeModel::ClockTreeModel(const ClockOptEnv& environment, std::vector<Branc
     double timing_cap_pf;
     double cap_pf;
     double route_load_reserve_pf;
-    double full_track_load_pf;
+    double routed_load_pf;
   };
   std::vector<std::optional<Loads>> priced(jobs.size());
   std::exception_ptr error;
@@ -356,8 +383,7 @@ ClockTreeModel::ClockTreeModel(const ClockOptEnv& environment, std::vector<Branc
     const auto [id, prices] = jobs[index];
     try {
       if (const auto timing = price(id, *prices, nullptr)) {
-        priced[index] = Loads{timing->timing_cap_pf, timing->cap_pf, timing->route_load_reserve_pf,
-                              environment.checkpoint == Checkpoint::kInitial ? timing->full_track_load_pf : timing->projected_load_pf};
+        priced[static_cast<std::size_t>(index)] = Loads{timing->timing_cap_pf, timing->cap_pf, timing->route_load_reserve_pf, timing->projected_load_pf};
       }
     } catch (...) {
 #pragma omp critical(icts_clock_model_pricing_failure)
@@ -383,8 +409,8 @@ ClockTreeModel::ClockTreeModel(const ClockOptEnv& environment, std::vector<Branc
       if (node.generated) {
         driver.route_load_reserve_pf = timing->route_load_reserve_pf;
       }
-      if (RequiresFullTrackCap(node, _nodes) || environment.checkpoint != Checkpoint::kInitial) {
-        driver.full_track_trunk_load_pf = timing->full_track_load_pf;
+      if (IsSupplyBranch(node, _nodes) || environment.checkpoint != Checkpoint::kInitial) {
+        driver.route_load_pf = timing->routed_load_pf;
       }
     }
   }
@@ -461,13 +487,13 @@ auto ClockTreeModel::recalculate(NodeId id) const -> TimingWindow
   if (node.active && node.endpoint && node.signal.valid != 0U) {
     TimingValues v{};
     v.fill(node.virtual_delay_ns);
-    result = {.min = v,
-              .max = v,
-              .valid = node.signal.valid,
-              .endpoints = 1U,
-              .late_arrival_sum = {hasState(node.signal.valid, 2U) ? node.virtual_delay_ns : 0.0,
-                                   hasState(node.signal.valid, 3U) ? node.virtual_delay_ns : 0.0},
-              .late_samples = {hasState(node.signal.valid, 2U), hasState(node.signal.valid, 3U)}};
+    result
+        = {.min = v,
+           .max = v,
+           .valid = node.signal.valid,
+           .endpoints = 1U,
+           .late_arrival_sum = {hasState(node.signal.valid, 2U) ? node.virtual_delay_ns : 0.0, hasState(node.signal.valid, 3U) ? node.virtual_delay_ns : 0.0},
+           .late_samples = {hasState(node.signal.valid, 2U), hasState(node.signal.valid, 3U)}};
   }
   for (const auto child : node.driverData().children) {
     const auto& receiver = _nodes[child];
@@ -570,15 +596,9 @@ auto ClockTreeModel::couplingResponse(NodeId id, const FastStaLibertyCell& cell)
 auto ClockTreeModel::routeLoadResponse(NodeId id, const FastStaLibertyCell& cell) const -> std::optional<CouplingResponse>
 {
   const auto& stage = _nodes[id];
-  if (_environment->timing && _environment->timing->reservesAccess()) {
-    const auto* model = masterTiming(stage);
-    if (model && model->reservesAccess()) {
-      const auto& driver = stage.driverData();
-      const auto reserve = model->accessReservePf(DrivesOnlyTerminals(stage, _nodes) ? driver.children.size() : 0U);
-      return loadResponse(stage, cell, driver.timing_cap_pf,
-                          std::max({driver.full_track_trunk_load_pf, driver.timing_cap_pf + driver.route_load_reserve_pf,
-                                    std::max(driver.cap_pf, driver.timing_cap_pf) + reserve}));
-    }
+  if (_environment->timing && _environment->timing->hasOperatingLimits()) {
+    const auto& driver = stage.driverData();
+    return loadResponse(stage, cell, driver.timing_cap_pf, std::max({driver.route_load_pf, driver.cap_pf, driver.timing_cap_pf}));
   }
   if (_environment->routing != nullptr && _environment->routing->hasSpatialCoupling()) {
     // The measured late load already includes the modeled neighbors. Only the
@@ -796,11 +816,7 @@ auto ClockTreeModel::coupledSubtree(NodeId id, const CoupledArrival& arrival, bo
   TimingWindow result;
   if (node.endpoint) {
     auto shifted = arrival.values;
-    if (node.virtual_delay_ns != 0.0) {
-      for (auto& t : shifted) {
-        t += node.virtual_delay_ns;
-      }
-    }
+    applyEndpointOffset(node, shifted);
     result = {.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U};
     if (spatial) {
       for (std::size_t state = 2U; state < shifted.size(); ++state) {
@@ -865,11 +881,7 @@ auto ClockTreeModel::paddingSubtree(NodeId id, const PaddingArrival& arrival, bo
   PaddingWindowCache next{.revision = node.timing_revision, .arrival = arrival, .exposed = {}, .quiet = {}};
   if (node.endpoint) {
     auto shifted = arrival.values;
-    if (node.virtual_delay_ns != 0.0) {
-      for (auto& t : shifted) {
-        t += node.virtual_delay_ns;
-      }
-    }
+    applyEndpointOffset(node, shifted);
     next.exposed = {.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U};
     if (spatial) {
       next.quiet = next.exposed;
@@ -927,11 +939,7 @@ auto ClockTreeModel::coupledPaddingWindows(std::span<const NodeId> ids, std::vec
       if (spatial) {
         if (_nodes[parent].endpoint) {
           auto shifted = arrival.values;
-          if (_nodes[parent].virtual_delay_ns != 0.0) {
-            for (auto& t : shifted) {
-              t += _nodes[parent].virtual_delay_ns;
-            }
-          }
+          applyEndpointOffset(_nodes[parent], shifted);
           limit.include({.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U}, arrival.route_delay);
         }
         for (const auto sibling : _nodes[parent].driverData().children) {
@@ -1110,7 +1118,7 @@ auto ClockTreeModel::utilization(NodeId id, bool include_robust_slew) const -> d
   }
   const bool spatial = _environment->routing != nullptr && _environment->routing->hasSpatialCoupling();
   const double load_cap = spatial ? std::max(node.driverData().cap_pf, node.driverData().timing_cap_pf) : node.driverData().cap_pf;
-  double ratio = std::max(load_cap, node.driverData().full_track_trunk_load_pf) / node.driverData().cap_limit_pf;
+  double ratio = std::max(load_cap, node.driverData().route_load_pf) / node.driverData().cap_limit_pf;
   for (std::size_t edge = 0U; edge < node.driverData().output_slew.values.size(); ++edge) {
     const double limit_ns = node.outputLimitNs((edge & 1U) != 0U);
     if (hasState(node.driverData().output_slew.valid, edge) && limit_ns > 0.0) {
@@ -1141,236 +1149,6 @@ auto ClockTreeModel::utilization(NodeId id, bool include_robust_slew) const -> d
     }
   }
   return ratio;
-}
-
-auto ClockTreeModel::leaf(NodeId id) const -> bool
-{
-  return std::ranges::any_of(_nodes[id].driverData().children, [&](NodeId child) -> bool { return _nodes[child].endpoint && !_nodes[child].driver(); });
-}
-
-auto ClockTreeModel::stageIds() const -> std::vector<NodeId>
-{
-  std::vector<NodeId> stages;
-  for (NodeId id = 0; id < _nodes.size(); ++id) {
-    if (_nodes[id].active && _nodes[id].driver()) {
-      stages.push_back(id);
-    }
-  }
-  return stages;
-}
-
-auto ClockTreeModel::newInputPhase(NodeId id) const -> std::array<bool, 4>
-{
-  auto phase = _nodes[id].signal.falling;
-  if (_nodes[id].driverData().cell != nullptr && _nodes[id].driverData().cell->timing_arc.negative_unate) {
-    for (auto& falling : phase) {
-      falling = !falling;
-    }
-  }
-  return phase;
-}
-
-auto ClockTreeModel::price(NodeId id, SizingCache* cache) const -> std::shared_ptr<const NetTiming>
-{
-  return price(id, (*_net_prices)[id], cache);
-}
-
-auto ClockTreeModel::price(NodeId id, NetPrices& prices, SizingCache* cache) const -> std::shared_ptr<const NetTiming>
-{
-  const auto& driver = _nodes[id];
-  const auto load_kind = [](const Branch& load) -> LoadKind {
-    if (load.macro) {
-      return LoadKind::kSinkMacro;
-    }
-    return load.endpoint && !load.driver() ? LoadKind::kSinkFF : load.generated ? LoadKind::kBuiltBuffer : LoadKind::kExistingClockBranch;
-  };
-  const auto receiver_cell = [](const Branch& load) -> const FastStaLibertyCell* {
-    return load.inputData().receiver_cell != nullptr ? load.inputData().receiver_cell : load.driverData().cell;
-  };
-  // Compare the live branches directly. Cache hits need no temporary load
-  // roster, and placement/layer mutations invalidate the same keys as misses.
-  const auto matches_loads = [&](const std::vector<ClockLoad>& cached, bool compare_receivers) -> bool {
-    return std::ranges::equal(cached, driver.driverData().children, [&](const ClockLoad& old, NodeId child) -> bool {
-      const auto& load = _nodes[child];
-      return old.kind == load_kind(load) && old.access_geom.point == load.input && old.access_geom.pin_layers == load.inputData().input_layers.value()
-             && old.pin_cap_pf == load.inputData().pin_cap_pf && (!compare_receivers || old.receiver_cell == receiver_cell(load));
-    });
-  };
-  if (cache != nullptr) {
-    ++cache->price_queries;
-  }
-  auto& waveforms = prices.waveforms;
-  for (auto& entry : waveforms) {
-    // Stage response stores relative delays. The upstream arrival increment
-    // does not affect its electrical waveform or the extracted RC.
-    if (entry && entry->cell == driver.driverData().cell && entry->signal.slew == driver.signal.slew && entry->signal.falling == driver.signal.falling
-        && entry->signal.valid == driver.signal.valid && entry->signal.worst_slew == driver.signal.worst_slew && entry->output == driver.driverData().output
-        && entry->output_layers == driver.driverData().output_layers.value() && matches_loads(entry->loads, true)) {
-      if (cache != nullptr) {
-        ++cache->price_hits;
-      }
-      auto timing = entry->timing;
-      if (&entry != &waveforms.front()) {
-        std::swap(entry, waveforms.front());
-      }
-      return timing;
-    }
-  }
-  std::vector<ClockLoad> loads;
-  loads.reserve(driver.driverData().children.size());
-  double pin_cap_pf = 0.0;
-  double longest_span_dbu = 0.0;
-  for (const auto child : driver.driverData().children) {
-    const auto& load = _nodes[child];
-    pin_cap_pf += load.inputData().pin_cap_pf;
-    longest_span_dbu = std::max(longest_span_dbu, ManhattanDbu(driver.driverData().output, load.input));
-    loads.push_back({.kind = load_kind(load),
-                     .access_geom = {.point = load.input, .pin_layers = load.inputData().input_layers.value()},
-                     .pin_cap_pf = load.inputData().pin_cap_pf,
-                     .receiver_cell = receiver_cell(load)});
-  }
-  const bool detailed_trunk = RequiresDetailedTrunkCap(driver, _nodes);
-  const auto* operating_master = driver.generated && _environment->timing && _environment->timing->reservesAccess() ? masterTiming(driver) : nullptr;
-  const bool operating = operating_master && operating_master->reservesAccess();
-  const bool check_waveform = operating
-                              || (detailed_trunk && driver.driverData().cell && driver.hasOutputLimit()
-                                  && (_environment->checkpoint == Checkpoint::kDelayReduction || _environment->checkpoint == Checkpoint::kPowerAreaRecovery
-                                      || (_environment->checkpoint == Checkpoint::kElectricalClosure && _environment->independent_routes
-                                          && _environment->routing->hasTrackPromotion())));
-  const auto& route_price = [&]() -> const RoutePrice& {
-    // This geometry and RC calculation does not depend on the input
-    // waveform. The timing evaluation below still prices each waveform.
-    auto& routes = prices.routes;
-    for (auto& entry : routes) {
-      if (entry && entry->output == driver.driverData().output && entry->output_layers == driver.driverData().output_layers.value()
-          && matches_loads(entry->loads, false)) {
-        if (cache != nullptr) {
-          ++cache->route_hits;
-        }
-        if (&entry != &routes.front()) {
-          std::swap(entry, routes.front());
-        }
-        return routes.front().value().price;
-      }
-    }
-    const auto route_started = cache == nullptr ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
-    FastStaPiModel pi;
-    auto parasitics
-        = _environment->routing->measure(driver.driverData().output, loads, driver.driverData().output_layers.value(), check_waveform ? &pi : nullptr);
-    const auto detours = parasitics ? _environment->routing->pinAccessDetours(driver.driverData().output, loads, PinAccessLoads::kAll) : 0U;
-    if (cache != nullptr) {
-      cache->route_time += std::chrono::steady_clock::now() - route_started;
-    }
-    routes.back() = std::move(routes.front());
-    return routes.front()
-        .emplace(CachedRoute{driver.driverData().output, driver.driverData().output_layers.value(), loads, {std::move(parasitics), pi, detours}})
-        .price;
-  }();
-  const auto& route = route_price.parasitics;
-  if (!route) {
-    return nullptr;
-  }
-  const double longest_span_um = longest_span_dbu / _environment->routing->rc().dbu_per_um;
-  const double projected_load = ProjectedRouteLoad(driver, _nodes, *route, _environment->independent_routes);
-  NetTiming result{.cap_pf = route->physical_load_pf,
-                   .timing_cap_pf = route->timing_load_pf,
-                   .full_track_load_pf = route->fullTrackLoadPf(),
-                   .exposed_trunk_load_pf = route->projectedTrunkLoadPf(pin_cap_pf, longest_span_um, 0.0),
-                   .projected_load_pf = projected_load,
-                   .full_track_wire_cap_pf = route->fullTrackLoadPf() - pin_cap_pf,
-                   .route_load_reserve_pf = _environment->checkpoint == Checkpoint::kInitial
-                                                ? route->remaining_coupling.physicalPf() + route->remaining_coupling.coplanar_pf
-                                                : std::max(0.0, projected_load - route->timing_load_pf),
-                   .wire_cap_pf = route->physical_load_pf - pin_cap_pf,
-                   .wirelength_um = route->wirelength_um,
-                   .pin_access_detours = route_price.pin_access_detours,
-                   .output_slew = {},
-                   .projected_output_slew = {},
-                   .children = std::vector<Signal>(loads.size())};
-  const auto phase = newInputPhase(id);
-  const auto electrical = driver.signal.electricalSlew();
-  for (std::size_t analysis = 0; analysis < 2; ++analysis) {
-    const auto timing = priceDriver(driver.driverData().cell, driver.signal, electrical, route->timing_load_pf, analysis);
-    if (!timing) {
-      return nullptr;
-    }
-    for (std::size_t edge = 0; edge < 2; ++edge) {
-      const auto bin = 2U * analysis + edge;
-      if (hasState(timing->output_valid, bin)) {
-        result.output_slew.include(bin, timing->electrical.worst_slew_ns[edge]);
-      }
-    }
-    for (std::size_t k = 0; k < loads.size(); ++k) {
-      const auto* receiver = loads[k].receiver_cell;
-      const auto child = icts::StageTimingModel::evaluateChild(timing->electrical, route->elmore_ns[k], receiver);
-      for (std::size_t edge = 0; edge < 2; ++edge) {
-        const auto state = 2U * analysis + edge;
-        if (hasState(timing->output_valid, state)) {
-          result.children[k].worst_slew.include(state, child.worst_slew_ns[edge]);
-        }
-        if (!hasState(driver.signal.valid, state)) {
-          continue;
-        }
-        const auto local = phase[state] ? 1U : 0U;
-        const auto& nominal_timing = timing->nominal[edge];
-        if (nominal_timing) {
-          const auto transition = local == 0U ? FastStaTransition::kRise : FastStaTransition::kFall;
-          const auto nominal = FastStaDmpCeff::calcInputPortDelaySlew(nominal_timing->slew_ns[local], route->elmore_ns[k], transition, receiver);
-          result.children[k].arrival[state] = nominal_timing->delay_ns[local] + nominal.wire_delay_ns;
-          result.children[k].slew[state] = nominal.load_slew_ns;
-        } else {
-          result.children[k].arrival[state] = child.delay_ns[local];
-          result.children[k].slew[state] = child.slew_ns[local];
-        }
-      }
-    }
-  }
-  if (detailed_trunk && result.projected_load_pf > route->timing_load_pf && _environment->checkpoint != Checkpoint::kInitial) {
-    const auto projected = DetailedOutputSlew(driver, route->timing_load_pf, result.projected_load_pf, result.output_slew);
-    if (!projected) {
-      return nullptr;
-    }
-    result.projected_output_slew = *projected;
-    // A resize or a new route can change the distributed waveform even
-    // at equal lumped capacitance. Use the same Pi response as the site
-    // certificate, separately from the checkpoint-anchored Liberty delta.
-    if (check_waveform) {
-      for (const auto mode : {FastStaAnalysisKind::kEarly, FastStaAnalysisKind::kLate}) {
-        const auto base = mode == FastStaAnalysisKind::kEarly ? 0U : 2U;
-        const EdgeValues input{electrical.values[base], electrical.values[base + 1U]};
-        const auto response
-            = StageTimingModel::projectedDriverSlew(*driver.driverData().cell, input, route_price.pi, route->timing_load_pf, projected_load, mode);
-        if (!response) {
-          return nullptr;
-        }
-        for (std::size_t edge = 0U; edge < response->size(); ++edge) {
-          if (hasState(projected->valid, base + edge)) {
-            result.distributed_projected_slew.include(base + edge, (*response)[edge]);
-          }
-        }
-      }
-    }
-  }
-  // The operating scenario must not alter FastSTA capacitances or
-  // native/projected DRV counters. Price it on the same distributed Pi.
-  if (operating) {
-    result.operating_load_pf = operating_master->operatingLoadPf(*route, projected_load, DrivesOnlyTerminals(driver, _nodes) ? loads.size() : 0U);
-    const EdgeValues input{electrical.values[2], electrical.values[3]};
-    const auto wave = StageTimingModel::projectedDriverSlew(*driver.driverData().cell, input, route_price.pi, route->timing_load_pf, result.operating_load_pf,
-                                                            FastStaAnalysisKind::kLate);
-    if (!wave)
-      return nullptr;
-    result.operating_slew_ns = std::max((*wave)[0], (*wave)[1]);
-  }
-  for (auto& child : result.children) {
-    child.falling = phase;
-    child.valid = driver.signal.valid;
-  }
-  waveforms.back() = std::move(waveforms.front());
-  auto timing = std::make_shared<const NetTiming>(std::move(result));
-  waveforms.front()
-      = CachedNet{driver.driverData().cell, driver.signal, driver.driverData().output, driver.driverData().output_layers.value(), std::move(loads), timing};
-  return timing;
 }
 
 auto ClockTreeModel::occupied() const -> const LocalLegalization::OccupiedRows&
@@ -1414,10 +1192,14 @@ auto ClockTreeModel::pose(const icts::DriverMaster& master, const Point<int>& ou
   return placed.success && !placed.placements.empty() ? std::optional{placed.placements.front()} : std::nullopt;
 }
 
-auto ClockTreeModel::canReconnect(NodeId child, NodeId parent) const -> bool
+auto ClockTreeModel::canReconnect(NodeId child, NodeId parent, bool padding) const -> bool
 {
   const auto& load = _nodes[child];
-  if (!load.reconnect || load.signal.valid == 0U || !_nodes[parent].edit_net || newInputPhase(parent) != load.signal.falling) {
+  const bool series = padding && load.parent == parent && !_environment->independent_routes && hasConnectedClockPaths()
+                      && (load.clock_gate || _environment->has_fixed_subtree_boundary);
+  const bool preserved_gate = series && !load.generated && load.clock_gate && load.driver() && load.repair_reconnect;
+  if ((padding && !load.generated && !series) || (!load.reconnect && !preserved_gate) || load.signal.valid == 0U || !_nodes[parent].edit_net
+      || newInputPhase(parent) != load.signal.falling) {
     return false;
   }
   // Equal edge polarity does not make the upstream clock interchangeable
@@ -1431,15 +1213,6 @@ auto ClockTreeModel::canReconnect(NodeId child, NodeId parent) const -> bool
     return kNoNode;
   };
   return load.parent == parent || clock_boundary(load.parent) == clock_boundary(parent);
-}
-
-auto ClockTreeModel::balancingAncestors(NodeId id) const -> std::size_t
-{
-  std::size_t stages = 0U;
-  for (auto node = id; node != kNoNode; node = _nodes[node].parent) {
-    stages += static_cast<std::size_t>(_nodes[node].balancing);
-  }
-  return stages;
 }
 
 }  // namespace icts::optimization

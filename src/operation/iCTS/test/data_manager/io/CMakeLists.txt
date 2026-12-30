@@ -2,6 +2,7 @@ icts_add_test_executable(
   icts_test_data_manager_io
   SOURCES
     ${ICTS_TEST}/data_manager/io/ClockIgnoreLoadTest.cc
+    ${ICTS_TEST}/data_manager/io/ClockGateResizeSurgicalTest.cc
     ${ICTS_TEST}/data_manager/io/ClockTreeWritebackInstAttributesTest.cc
     ${ICTS_TEST}/data_manager/io/EccdbBulkDisconnectTest.cc
     ${ICTS_TEST}/data_manager/io/WrapperPinSlewLimitTest.cc
@@ -9,6 +10,7 @@ icts_add_test_executable(
     ${ICTS_TEST}/data_manager/io/WrapperPlacementTest.cc
     ${ICTS_TEST}/data_manager/io/WrapperRCTest.cc
     ${ICTS_TEST}/data_manager/io/WrapperTimingGraphTest.cc
+    ${ICTS_TEST}/data_manager/io/Audit19ShardCTest.cc
   LIBS
     icts_source_data_manager_adapter_fast_sta_builder
     icts_source_data_manager_adapter_fast_sta_state

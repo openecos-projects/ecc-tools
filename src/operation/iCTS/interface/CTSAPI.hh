@@ -47,7 +47,7 @@ struct CTSSummary
   std::int32_t clock_path_min_buffer = 0;
   std::int32_t clock_path_max_buffer = 0;
   std::int32_t max_level_of_clock_tree = 0;
-  std::int32_t max_clock_wirelength = 0;
+  std::int64_t max_clock_wirelength = 0;
   double total_clock_wirelength = 0.0;
 };
 

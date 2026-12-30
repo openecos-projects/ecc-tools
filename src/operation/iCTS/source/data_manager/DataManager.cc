@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string_view>
 #include <system_error>
@@ -39,6 +40,7 @@
 #include "ClockLayout.hh"
 #include "Config.hh"
 #include "ConstraintBudgets.hh"
+#include "DataManagerClockHelpers.hh"
 #include "Design.hh"
 #include "FastSTA.hh"
 #include "LogTable.hh"
@@ -329,17 +331,18 @@ void DataManager::destroyInst()
 
 auto DataManager::okStatus(std::string message) -> DataManagerStatus
 {
-  return DataManagerStatus{.code = DataManagerStatusCode::kOk, .message = std::move(message), .diagnostics = {}, .graph_issues = {}};
+  return DataManagerStatus{.code = DataManagerStatusCode::kOk, .message = message, .human_message = std::move(message), .diagnostics = {}, .graph_issues = {}};
 }
 
 auto DataManager::failureStatus(DataManagerStatusCode code, std::string message) -> DataManagerStatus
 {
-  return DataManagerStatus{.code = code, .message = std::move(message), .diagnostics = {}, .graph_issues = {}};
+  return DataManagerStatus{.code = code, .message = message, .human_message = std::move(message), .diagnostics = {}, .graph_issues = {}};
 }
 
 auto DataManager::makeClockGraphFailureStatus(DataManagerStatusCode code, std::string message, const ClockDAG& clock_dag) -> DataManagerStatus
 {
   DataManagerStatus status{.code = code, .message = std::move(message), .diagnostics = {}, .graph_issues = clock_dag.get_issues()};
+  status.human_message = status.message;
   status.diagnostics.reserve(status.graph_issues.size());
   for (const auto& issue : status.graph_issues) {
     status.diagnostics.push_back(FormatClockGraphIssue(issue));
@@ -392,7 +395,12 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
 
   auto status = readClockData();
   if (status.ok()) {
-    status = initializeTiming();
+    // Declaration-only clocks still need timing contexts at commit. Keep the trace
+    // result so callers can distinguish a clean no-op from a materialized clock.
+    auto timing_status = initializeTiming();
+    if (!timing_status.ok() || !_design->get_clocks().empty() || _timing_constraints.clocks.empty()) {
+      status = std::move(timing_status);
+    }
   }
   if (!status.ok()) {
     releaseTimingContexts(_timing_contexts);
@@ -467,47 +475,14 @@ auto DataManager::readClockData() -> DataManagerStatus
   }
 
   std::vector<ClockTraceClockTarget> clock_targets;
+  bool clean_empty_clock_targets = false;
   ClockTraceBuild trace;
   if (!sdc_clock_data.clocks.empty()) {
     trace = _wrapper.traceSdcClocks(SdcClockTraceInput{
         .clock_data = &sdc_clock_data,
         .max_fanout = _config.get_max_fanout(),
     });
-    // A stage whose select is not pinned can be driven by more than one declared clock.
-    // Ownership stays with the primary clock, but the tree downstream of that stage must
-    // satisfy the tightest clock that can reach it, so its budget is taken from the
-    // candidates the trace recorded stopping there.
-    for (const auto& record : trace.summary.records) {
-      // The transition's own reason lands in `target_kind`; `reason` carries the reader's
-      // classification of the stop.
-      if (record.status != "trace_stop" || record.target_kind != "clock_mux_select_undecidable_generated_clock" || record.net_name.empty()) {
-        continue;
-      }
-      const auto candidate = period_by_clock.find(record.clock_name);
-      if (candidate == period_by_clock.end() || candidate->second <= 0.0) {
-        continue;
-      }
-      // The owner of a net is the clock that accepted it; a clock target's `clock_net_name`
-      // is the clock's own source net, which is a different net.
-      for (const auto& accepted : trace.summary.records) {
-        if (accepted.status != "accepted" || accepted.net_name != record.net_name || accepted.clock_name == record.clock_name) {
-          continue;
-        }
-        auto& owner_period = period_by_clock[accepted.clock_name];
-        if (owner_period > 0.0 && candidate->second < owner_period) {
-          // fast_sta reads the declaration's period, synthesis reads the Clock's: tighten
-          // both, or the two models disagree about the same clock.
-          for (auto& declaration : sdc_clock_data.clocks) {
-            if (declaration.clock_name == accepted.clock_name) {
-              declaration.period_ns = candidate->second;
-            }
-          }
-          CTSLOG.warn(Loc::current(), "CTS data input: clock \"", accepted.clock_name, "\" budget tightened to ", candidate->second, " ns by \"",
-                      record.clock_name, "\" reaching \"", record.net_name, "\".");
-          owner_period = candidate->second;
-        }
-      }
-    }
+    tightenUndecidableClockPeriods(sdc_clock_data, trace, period_by_clock);
     logClockTraceSummary(sdc_clock_data, trace);
     if (!trace.ok()) {
       CTSLOG.warn(Loc::current(), "CTS data input rejected SDC clock ownership: ", trace.message);
@@ -518,25 +493,19 @@ auto DataManager::readClockData() -> DataManagerStatus
     for (const auto& target : clock_targets) {
       accepted_clock_names.insert(target.clock_name);
     }
-    for (const auto& clock_name : traceable_clock_names) {
-      if (!accepted_clock_names.contains(clock_name)) {
-        // Name what the trace actually saw, so an unreachable clock is diagnosable from
-        // the log instead of only from its count.
-        for (const auto& record : trace.summary.records) {
-          if (record.clock_name == clock_name) {
-            CTSLOG.warn(Loc::current(), "  ", clock_name, " trace record: status=", record.status, " net=", record.net_name, " kind=", record.target_kind,
-                        " reason=", record.reason);
-          }
-        }
-        // A declared clock with no reachable clock sink needs no tree: it may be a
-        // reference or generated clock whose only load is a macro. Report what the trace
-        // saw and keep going, as long as some clock is still traceable.
-        CTSLOG.warn(Loc::current(), "CTS data input found no target net for SDC clock \"", clock_name, "\"; it will not be synthesized.");
-      }
-    }
+    logUnacceptedTraceClocks(trace, traceable_clock_names, accepted_clock_names);
     if (accepted_clock_names.empty()) {
-      CTSLOG.warn(Loc::current(), "CTS data input found no traceable SDC clock with a target net.");
-      return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_trace_no_targets");
+      const bool has_unresolved_trace_error = std::ranges::any_of(trace.summary.records, [](const auto& record) -> bool {
+        return record.status == "rejected"
+               && (record.reason == "unresolved_sdc_object" || record.reason == "no_resolved_seed_net" || record.reason == "trace_net_visit_limit");
+      });
+      if (has_unresolved_trace_error) {
+        CTSLOG.warn(Loc::current(), "CTS data input found no traceable SDC clock and at least one clock source is unresolved.");
+        return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_trace_no_targets");
+      }
+
+      CTSLOG.info(Loc::current(), "CTS data input contains no physical clock targets, synthesis will be a no-op.");
+      clean_empty_clock_targets = true;
     }
   } else {
     logClockTraceSummary(sdc_clock_data, trace);
@@ -595,7 +564,7 @@ auto DataManager::readClockData() -> DataManagerStatus
   logDesignDistribution(*_design);
   _timing_constraints = std::move(sdc_clock_data);
   CTSLOG.info(Loc::current(), "CTS input clock preparation: wall_s=", trace_monitor.getElapsedSeconds(), ", cpu_s=", trace_monitor.getCPUSeconds());
-  return okStatus("CTS input data is ready.");
+  return okStatus(clean_empty_clock_targets ? "CTS input data is ready with no physical clock targets." : "CTS input data is ready.");
 }
 
 auto DataManager::initializeTiming() -> DataManagerStatus
@@ -731,7 +700,7 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_candidate_rejected:" + name + ":" + result.failure_reason);
     }
     if (live_graph_source == nullptr) {
-      // All scopes in this batch read the same pre-synthesis iDB and Liberty
+      // All scopes in this batch read the same pre-synthesis snapshot and Liberty
       // generation. Keep the first physical clock's canonical node IDs.
       live_graph_source = _fast_sta.queryContext(*result.context_id);
     }

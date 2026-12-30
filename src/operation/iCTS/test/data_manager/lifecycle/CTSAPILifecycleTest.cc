@@ -2875,6 +2875,18 @@ TEST(CTSAPILifecycleTest, OutputClockGraphRequiresInitialization)
   EXPECT_TRUE(exported.graph.clocks.empty());
 }
 
+TEST(CTSAPILifecycleTest, VirtualOnlyClockReportsNoPhysicalTargetsAtInitialization)
+{
+  const ScopedNativeClockEccdb external_db("virtual_only");
+  ASSERT_TRUE(external_db.ready());
+  ASSERT_TRUE(WriteTextFile(external_db.configPath().parent_path() / "native.sdc", "create_clock -name virtual_clk -period 20\n"));
+  const auto status = icts::CTSAPI::init(external_db.configPath().string(), external_db.workDir().string());
+  ASSERT_EQ(status.code, icts::CTSStatusCode::kNoOp) << status.message;
+  EXPECT_NE(status.machine_code.find("no physical clock targets"), std::string::npos);
+  EXPECT_TRUE(CTSDM.getDesign().get_clocks().empty());
+  EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNoOp);
+}
+
 TEST(CTSAPILifecycleTest, OutputClockGraphSucceedsForAnInitializedDesignWithoutClocks)
 {
   const ScopedMinimalEccdb external_db("clock_graph_no_clocks");

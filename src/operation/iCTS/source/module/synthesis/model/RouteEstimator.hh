@@ -53,16 +53,10 @@ class RouteEstimator
 
   [[nodiscard]] auto rc() const -> const ClockRouteSegmentRc& { return _rc; }
   [[nodiscard]] auto minimumRoutePitchDbu() const -> double;
-  [[nodiscard]] auto minFullTrackCapPerUm() const -> double;
   [[nodiscard]] auto minWireCapPerUm() const -> double;
   [[nodiscard]] auto minTimingCapPerUm() const -> double;
-  [[nodiscard]] auto fullTrackExtensionCapPf(double distance_dbu) const -> double;
-  [[nodiscard]] auto promotedTrackExtensionCapPf(double distance_dbu) const -> double;
-  [[nodiscard]] auto hasTrackPromotion() const -> bool { return _promoted_track_cap_rates.front() > 0.0 || _promoted_track_cap_rates.back() > 0.0; }
-  [[nodiscard]] static auto projectedDetailedLoadPf(const NetParasitics& route, double cap_limit_pf, bool independent_route = false) -> double;
-  [[nodiscard]] static auto projectedDriverLoadPf(const NetParasitics& route, double cap_limit_pf, bool trunk, bool leaf, bool independent_route) -> double;
-  [[nodiscard]] static auto projectedLeafLoadPf(const NetParasitics& route, double cap_limit_pf, bool independent_route) -> double;
-  [[nodiscard]] auto detailedTrunkReservePf(double longest_span_dbu, std::size_t receiver_drops) const -> double;
+  [[nodiscard]] auto extensionCapPf(double distance_dbu) const -> double;
+  [[nodiscard]] auto hasTrackPromotion() const -> bool { return _has_track_promotion; }
   [[nodiscard]] auto hasSpatialCoupling() const -> bool { return _occupancy != nullptr && _rc.coupling_layer.has_value(); }
   [[nodiscard]] auto hasPinAccessObstructions() const -> bool { return _pin_access != nullptr; }
   [[nodiscard]] auto hasRoutingObstructions() const -> bool { return !_router.empty() || (_macro_access_router && !_macro_access_router->empty()); }
@@ -106,6 +100,12 @@ class RouteEstimator
   [[nodiscard]] static auto buildTopology(const Point<int>& driver, std::span<const ClockLoad> loads) -> RouteTopology;
   [[nodiscard]] auto measureOn(const ClockRouteObstacles& router, const RouteTopology& topology, const Point<int>& driver, std::span<const ClockLoad> loads,
                                const std::optional<std::vector<int32_t>>& driver_layers, FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>;
+  static auto finalizeRouteMeasurement(const RouteTopology& topology, const std::vector<double>& delay, NetParasitics& net) -> void;
+  static auto propagateRouteDelays(const RouteTopology& topology, const std::vector<std::size_t>& order, std::vector<double>& delay) -> void;
+  [[nodiscard]] auto measureRouteLeg(const Point<int>& driver, const ClockLoad& load, const std::optional<std::vector<int32_t>>& driver_layers,
+                                     const ClockRouteObstacles& router, FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>;
+  [[nodiscard]] auto measureSingleLoad(const Point<int>& driver, const ClockLoad& load, const std::optional<std::vector<int32_t>>& driver_layers,
+                                       FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>;
 
   struct ViaFootprint
   {
@@ -121,16 +121,12 @@ class RouteEstimator
     ViaFootprint joined;
   };
 
-  [[nodiscard]] auto measureViaStack(const Point<int>& point, std::size_t low, std::size_t high, NetParasitics& net) const -> double;
+  [[nodiscard]] auto measureViaStack(const Point<int>& point, std::size_t low, std::size_t high, NetParasitics& net, double* via_resistance_ohm = nullptr) const
+      -> double;
 
-  double _upper_plane_cap_delta_per_um = 0.0;
-  std::array<double, 2U> _promoted_track_cap_rates{};
-  double _receiver_drop_cap_pf = 0.0;
-  double _upper_plane_pitch_dbu = 0.0;
-  bool _upper_plane_horizontal = false;
+  bool _has_track_promotion = false;
   ClockRouteSegmentRc _rc;
   std::array<ClockRouteSegmentRc, 2U> _leg_rc;
-  std::array<double, 2U> _full_track_cap_rates{};
   std::shared_ptr<const ClockWireOccupancyMap> _occupancy;
   std::shared_ptr<const ClockWireTechnology> _technology;
   std::vector<ViaLayerMetal> _via_metal;

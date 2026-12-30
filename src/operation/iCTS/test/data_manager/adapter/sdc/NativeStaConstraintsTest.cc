@@ -517,8 +517,8 @@ foreach name {C V} {
   set_max_transition 0.7 -data_path $timing_clock
 }
 set_max_capacitance -force 0.4 [get_ports out]
-set_timing_derate -late 1.0
-set_timing_derate -early 0.95
+set_timing_derate -clock -late -rise 1.07
+set_timing_derate -data -early -fall 0.95
 set_max_fanout 8 [current_design]
 )sdc";
   bind(path);
@@ -547,6 +547,10 @@ set_max_fanout 8 [current_design]
   const auto ports = icts::IstaConstraintReader::snapshot(STADM.getDatabase());
   sta.destroySTA();
   EXPECT_EQ(ports, linked);
+  EXPECT_EQ(ports.clock_path_derate[0], (std::array{1.0, 1.0}));
+  EXPECT_EQ(ports.clock_path_derate[1], (std::array{1.07, 1.0}));
+  EXPECT_EQ(ports.data_path_derate[0], (std::array{1.0, 0.95}));
+  EXPECT_EQ(ports.data_path_derate[1], (std::array{1.0, 1.0}));
   ASSERT_EQ(ports.io_delays.size(), 3U);
   EXPECT_EQ(ports.io_delays.front().clock_name, "V");
   EXPECT_DOUBLE_EQ(ports.io_delays.front().delay_ns, 0.5);

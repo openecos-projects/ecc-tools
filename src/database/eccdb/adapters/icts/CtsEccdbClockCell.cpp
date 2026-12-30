@@ -129,7 +129,7 @@ auto ClockCellReader::hasClockSink(DesignNetId net) const -> bool
     if (!cell) continue;
     auto* port = cell->get_cell_port_or_port_bus(term.name.c_str());
     const bool clock = port && (port->isClock() || port->get_is_clock_pin());
-    if ((isMacro(master.type) && clock) || (cell->isSequentialCell() && !cell->isICG() && (clock || clockEvidence(*cell, term.name)))) {
+    if ((isMacro(master.type) || (cell->isSequentialCell() && !cell->isICG())) && (clock || clockEvidence(*cell, term.name))) {
       return true;
     }
   }

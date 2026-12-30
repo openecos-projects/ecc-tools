@@ -599,6 +599,12 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
   return true;
 }
 
+void orderChecks(FastStaContext& context)
+{
+  std::ranges::stable_sort(context.editLogicGraph().checks, {},
+                           [](const auto& check) { return std::tuple{check.data_node_id, check.clock_node_id, check.clock_transition}; });
+}
+
 }  // namespace
 
 auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool
@@ -607,6 +613,7 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
   if (!appendTimingBatch(environment, graph, context, nodes, failure_reason)) {
     return false;
   }
+  orderChecks(context);
   for (auto& net : context.nets) {
     if (net.domain == FastStaNetDomain::kLogic && !net.signal_rc) {
       net.editClockState().max_fanout = std::max(0.0, environment.max_fanout);
@@ -639,6 +646,7 @@ auto AppendLiveTimingGraph(const FastStaEnvironment& environment, FastStaContext
     }
     return false;
   }
+  orderChecks(context);
   if (build_occupancy) {
     context.clock_wire_occupancy = environment.wrapper->buildClockWireOccupancy(*context.clock_wire_technology, signal_bounds);
   }

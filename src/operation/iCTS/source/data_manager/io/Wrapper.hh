@@ -45,6 +45,7 @@
 #include "constraints/ElectricalLimits.hh"
 #include "design/CellPlacement.hh"
 #include "geometry/Point.hh"
+#include "wire/ClockWireGeometry.hh"
 #include "wire/ClockWireTechnology.hh"
 
 namespace eccdb {

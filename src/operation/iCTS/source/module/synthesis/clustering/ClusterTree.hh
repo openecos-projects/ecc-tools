@@ -100,7 +100,6 @@ struct DirectClosureRejections
   std::size_t polarity = 0U;
   std::size_t route = 0U;
   std::size_t cap = 0U;
-  std::size_t projected_cap = 0U;
   std::size_t driver_model = 0U;
   std::size_t driver_slew = 0U;
   std::size_t child_slew = 0U;
@@ -122,6 +121,8 @@ struct DeliveredSlew
   EdgeValues late{};
   EdgeValues early{};
 };
+
+auto RefreshPlacedTiming(const ClusterSynthInput& input, const RouteEstimator& routing, const std::vector<ClusterNode>& nodes, ClosedTree& tree) -> bool;
 
 auto ClosedDriverSlews(const ClusterSynthInput& input, const RouteEstimator& routing, std::span<const ClusterNode> nodes, const LoadGroup& roots)
     -> std::vector<DeliveredSlew>;
@@ -197,8 +198,8 @@ auto AbsorbBuiltChildren(const DriverPlacement& placement, std::vector<ClusterNo
 
 auto RepeaterReachUm(const StageTimingModel& timing, const RouteEstimator& routing, double design_slew, double distance_um) -> double;
 auto RepeaterReachUm(const StageTimingModel& timing, const RouteEstimator& routing, double design_slew, double distance_um, const ClockLoad& child) -> double;
-auto LoadedRadialAdvanceUm(const StageTimingModel& timing, const RouteEstimator& routing, double design_slew, double distance_um, std::size_t fanout,
-                           double pin_cap_pf, double receiver_span_dbu) -> double;
+auto LoadedRadialAdvanceUm(const StageTimingModel& timing, const RouteEstimator& routing, double design_slew, double distance_um, double pin_cap_pf,
+                           double receiver_span_dbu) -> double;
 struct RadialPullCoverage
 {
   std::size_t depth;

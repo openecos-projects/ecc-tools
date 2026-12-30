@@ -151,7 +151,32 @@ auto IsMacroClockSinkPin(const TracePin* pin, eccdb::LibCell* lib_cell) -> bool
   }
   auto* inst = pin->instance;
   auto* port = FindLibPort(lib_cell, pin);
-  return inst && inst->macro && (pin->clock || (port && port->isClock()));
+  if (!inst || !inst->macro) {
+    return false;
+  }
+  if (pin->clock || (port && port->isClock())) {
+    return true;
+  }
+  const auto pin_name = TermName(pin);
+  if (lib_cell == nullptr || pin_name.empty()) {
+    return false;
+  }
+  for (const auto& arc_set : lib_cell->get_cell_arcs()) {
+    if (arc_set == nullptr) {
+      continue;
+    }
+    for (const auto& arc_holder : arc_set->get_arcs()) {
+      auto* arc = arc_holder.get();
+      if (arc == nullptr || arc->isDisableArc() != 0U || std::string(arc->get_src_port()) != pin_name) {
+        continue;
+      }
+      const auto type = arc->get_timing_type();
+      if (type == eccdb::LibArc::TimingType::kRisingEdge || type == eccdb::LibArc::TimingType::kFallingEdge || arc->isCheckArc() != 0U) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, const TraceNet* net) -> ClockSinkStats
