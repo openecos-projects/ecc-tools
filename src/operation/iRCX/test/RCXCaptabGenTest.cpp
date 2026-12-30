@@ -108,9 +108,9 @@ GLOBAL_TEMPERATURE = 25.0
 HALF_NODE_SCALE_FACTOR = 0.9
 
 DIELECTRIC PASS { THICKNESS = 0.50 ER = 4.0 }
-CONDUCTOR  M3   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 CAPACITIVE_ONLY_ETCH = -0.009 }
+CONDUCTOR  M3   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 ETCH = -0.0045 CAPACITIVE_ONLY_ETCH = -0.0045 }
 DIELECTRIC IMD2 { THICKNESS = 0.29 ER = 3.0 }
-CONDUCTOR  M2   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 CAPACITIVE_ONLY_ETCH = -0.009 }
+CONDUCTOR  M2   { THICKNESS = 0.22 WMIN = 0.09 SMIN = 0.09 RPSQ = 0.065 CRT1 = 3.1e-3 CRT2 = 2.3e-6 CAPACITIVE_ONLY_ETCH = -0.009 RESISTIVE_ONLY_ETCH = 0.018 }
 DIELECTRIC IMD1 { THICKNESS = 0.29 ER = 3.0 }
 CONDUCTOR  M1   { THICKNESS = 0.18 WMIN = 0.081 SMIN = 0.081 RPSQ = 0.083 CRT1 = 3.2e-3 CRT2 = 6.8e-6 CAPACITIVE_ONLY_ETCH = -0.008 }
 DIELECTRIC ILD1 { THICKNESS = 0.45 ER = 4.0 }
@@ -163,7 +163,7 @@ via_layers
   require(s1 == s4, "1-thread and 4-thread PreRoute outputs must be byte-identical");
 
   const auto tab = opencaptab::OpenCapTab::load(out_1t);
-  require(tab.format_version() == "OPEN_CAPTAB 1.0", "expected OPEN_CAPTAB 1.0");
+  require(tab.format() == "OPEN_CAPTAB", "expected OPEN_CAPTAB");
   require(tab.process() == "DEMO_55_Cworst", "unexpected process label: " + tab.process());
   require(tab.metals().size() == 3 && tab.vias().size() == 2, "expected 3 metals and 2 routing vias");
   // Verify lossless sub-nm spacing axis round-trip (3 finite knots + inf = 4 inv_spaces)
@@ -185,10 +185,25 @@ via_layers
   const auto [rv1, cv1] = tab.via_rc("VIA1", 25.0);
   require(nearVal(rv1, 2.0, 1e-6) && cv1 > 0.005 && cv1 < 0.1, "unexpected VIA1 RC");
 
+  // Verify drawn-scaled r_etch_um round-trip (resistive_etch / hns) and effective resistance calculation
+  require(nearVal(tab.metal("MET1").r_etch_um, 0.0, 1e-12), "MET1 r_etch_um must be 0");
+  require(nearVal(tab.metal("MET2").r_etch_um, 0.020, 1e-9), "MET2 r_etch_um must be 0.018 / 0.9 = 0.020");
+  require(nearVal(tab.metal("MET3").r_etch_um, -0.005, 1e-9), "MET3 r_etch_um must be -0.0045 / 0.9 = -0.005");
+  require(nearVal(tab.wire_resistance_per_um("MET2", 0.10, 25.0), 0.065 / (0.10 - 2.0 * 0.020), 1e-9),
+          "MET2 resistance must narrow width by 2 * r_etch_um");
+  require(nearVal(tab.wire_resistance_per_um("MET3", 0.10, 25.0), 0.065 / (0.10 + 2.0 * 0.005), 1e-9),
+          "MET3 resistance must widen width for negative r_etch_um");
+
   // Verify process_name header validation & missing resistance policy
   const auto parsed = ircx::readProcessFile(itf_path);
   const auto lmap = ircx::field_solver::FieldStackAdapter::readLayerMapFile(map_path);
   const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology, &lmap);
+
+  // Excessive resistive etch collapsing min_w must be rejected during generation
+  auto stack_bad_etch = stack;
+  stack_bad_etch.routing_layers[1].resistive_etch = 0.05;  // >= wmin / 2 = 0.045
+  requireThrows([&]() { (void)ircx::field_solver::PreRouteCaptabGenerator::generate(stack_bad_etch, {}); },
+                "resistive_etch collapsing min_w");
 
   ircx::field_solver::PreRouteCaptabOptions bad_opts;
   bad_opts.process_name = "BAD\nPROCESS";
