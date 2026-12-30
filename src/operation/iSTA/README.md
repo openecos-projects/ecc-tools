@@ -143,3 +143,12 @@ sums their capacitances, and retains each terminal and parallel conductive branc
   按 setup 或 hold 筛选时请使用 `analysis_type`。`check` 表示实际检查类型，
   包括 recovery、removal 和时钟门控检查。路径级 `arrival_ns` 直接取自分析结果，
   即使没有路径点也可读取。修改约束后需重新分析。
+
+### SDC 错误与查询归属
+
+使用 Tcl 的 `catch` 时，可以从返回选项的 `-errorcode` 获取错误类别。
+空选择和选项解析失败分别使用 `ISTA EMPTY_MATCH <command>` 和
+`ISTA OPTION_UNSUPPORTED <command>`。这两个错误码在关闭追踪时也可用。
+追踪中的 `resolved_count` 仅在命令因空选择失败时记录为零。
+成功命令、多次查询的中间结果和外层 `source` 不汇总匹配数量。
+没有明确类别的执行错误保留原始消息并标记为 `EXECUTION_ERROR`。

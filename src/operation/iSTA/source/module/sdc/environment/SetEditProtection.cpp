@@ -420,7 +420,7 @@ EditTargets resolveDontTouchTargets(Tcl_Interp* interp, Database& database, cons
     }
   }
   if (targets.insts.empty() && targets.nets.empty()) {
-    throw std::invalid_argument("set_dont_touch requires a non-empty object collection");
+    throw EmptySelection("set_dont_touch requires a non-empty object collection");
   }
   return targets;
 }
@@ -549,7 +549,7 @@ std::set<std::string> resolveSizeOnlyTargets(Tcl_Interp* interp, Database& datab
     }
   }
   if (insts.empty()) {
-    throw std::invalid_argument("set_size_only requires a non-empty cell or pin collection");
+    throw EmptySelection("set_size_only requires a non-empty cell or pin collection");
   }
   return insts;
 }
@@ -605,7 +605,7 @@ unsigned TclSetDontTouchNetwork::exec()
   const bool no_clocks = getOptionOrArg("-no_clocks")->is_set_val();
   const auto objects = getOptionObjects("objects");
   if (objects.empty()) {
-    throw std::invalid_argument("set_dont_touch_network requires a non-empty object collection");
+    throw EmptySelection("set_dont_touch_network requires a non-empty object collection");
   }
   const auto targets = resolveDontTouchNetworkTargets(interpreter(), database, objects, no_clocks);
   auto& sdc = database.sdc();

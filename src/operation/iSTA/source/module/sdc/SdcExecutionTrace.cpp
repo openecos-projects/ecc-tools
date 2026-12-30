@@ -5,10 +5,11 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include "SdcCommand.hpp"
-#include "query/SdcObject.hpp"
+#include "SdcError.hpp"
 
 namespace ista {
 namespace {
@@ -30,20 +31,33 @@ std::string collapseWhitespace(const std::string& text)
   return out;
 }
 
-std::string classifyReason(const std::string& message)
+// Read the return options of this failure without evaluating another script
+// or consulting the interpreter's global errorCode variable.
+std::string classifyReason(Tcl_Interp* interp, std::string_view command)
 {
-  if (message.find("invalid command name") != std::string::npos)
-    return trace_reason::kNoHandler;
-  // Empty-selector errors: the collection resolved to zero objects. Both the
-  // central ObjectQuery checks ("non-empty ... collection") and the per-handler
-  // checks ("requires at least one ...") signal an empty match.
-  if (sdc::SdcObject::lastResolvedCount() == 0
-      && (message.find("requires at least one") != std::string::npos || message.find("non-empty") != std::string::npos))
-    return trace_reason::kEmptyMatch;
-  if (message.starts_with("unexpected argument '") || message.starts_with("ambiguous option '")
-      || (message.starts_with("option '") && message.ends_with("requires a value")))
-    return trace_reason::kOptionUnsupported;
-  return trace_reason::kExecutionError;
+  Tcl_Obj* options = Tcl_GetReturnOptions(interp, TCL_ERROR);
+  Tcl_IncrRefCount(options);
+  Tcl_Obj* key = Tcl_NewStringObj("-errorcode", -1);
+  Tcl_IncrRefCount(key);
+  Tcl_Obj* code = nullptr;
+  Tcl_DictObjGet(nullptr, options, key, &code);
+  int count = 0;
+  Tcl_Obj** parts = nullptr;
+  const char* reason = trace_reason::kExecutionError;
+  if (code && Tcl_ListObjGetElements(nullptr, code, &count, &parts) == TCL_OK && count >= 3) {
+    const auto field = [&](int index) { return std::string_view(Tcl_GetString(parts[index])); };
+    if (field(0) == "TCL" && field(1) == "LOOKUP" && field(2) == "COMMAND")
+      reason = trace_reason::kNoHandler;
+    if (field(0) == sdc::kErrorDomain && field(2) == command) {
+      if (field(1) == sdc::EmptySelection::code)
+        reason = trace_reason::kEmptyMatch;
+      else if (field(1) == sdc::InvalidOption::code)
+        reason = trace_reason::kOptionUnsupported;
+    }
+  }
+  Tcl_DecrRefCount(key);
+  Tcl_DecrRefCount(options);
+  return reason;
 }
 
 struct CommandSpan
@@ -59,6 +73,7 @@ struct Script
   std::vector<CommandSpan> spans;
   size_t next = 0;
   size_t active = 0;
+  std::string invoked;
   bool rejected = false;
 
   void index(const std::string& name, const std::string& text)
@@ -106,11 +121,11 @@ struct Script
   }
 };
 
-void reject(SdcTraceRecord& record, Tcl_Interp* interp)
+void reject(SdcTraceRecord& record, Tcl_Interp* interp, std::string_view invoked = {})
 {
   record.execution_status = trace_status::kRejected;
   record.error = Tcl_GetStringResult(interp);
-  record.reason = record.command.empty() ? trace_reason::kParseError : classifyReason(record.error);
+  record.reason = record.command.empty() ? trace_reason::kParseError : classifyReason(interp, invoked);
   if (record.reason == trace_reason::kEmptyMatch)
     record.resolved_count = 0;
 }
@@ -162,7 +177,7 @@ class ExecutionTrace
       return TCL_OK;
     ++script.next;
     script.active = self._result.records.size();
-    sdc::SdcObject::recordResolvedCount(-1);
+    script.invoked = Tcl_GetString(objv[0]);
     self._result.records.push_back(std::move(record));
     // The callback runs when this command returns, before its caller resumes.
     // Only follow source invocations made by Tcl, with the resolved filename.
@@ -184,7 +199,7 @@ class ExecutionTrace
       record.execution_status = trace_status::kApplied;
     else {
       script.rejected = true;
-      reject(record, interp);
+      reject(record, interp, script.invoked);
     }
     return code;
   }
@@ -240,7 +255,6 @@ int SdcCommand::evaluate(const std::string& input, bool is_file)
       = [&] { return is_file ? Tcl_EvalFile(_interp, input.c_str()) : Tcl_EvalEx(_interp, input.c_str(), static_cast<int>(input.size()), TCL_EVAL_GLOBAL); };
   int code;
   if (_trace.enabled) {
-    sdc::SdcObject::recordResolvedCount(-1);
     ExecutionTrace observer(_interp, _trace, input, is_file);
     code = run();
     observer.finish(code);

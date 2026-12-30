@@ -311,6 +311,20 @@ void testReturnStopsTheFile()
 
 void testExecutionBoundaries()
 {
+  const auto multiple = runFile("set_input_delay 0.5 -clock [get_clocks master_clk] [get_ports missing]\n");
+  expectRecord(multiple, 0, 1, "set_input_delay", trace_status::kRejected, trace_reason::kEmptyMatch);
+  require(recordAt(multiple, 0).resolved_count == 0, "failed port selection lost after clock query");
+  const auto spoof = runFile("error {invalid command name fake}\n");
+  expectRecord(spoof, 0, 1, "error", trace_status::kRejected, trace_reason::kExecutionError);
+  const auto option = runFile("create_clock -period\n");
+  expectRecord(option, 0, 1, "create_clock", trace_status::kRejected, trace_reason::kOptionUnsupported);
+  const auto caught = runFile("catch {set_load 0.2 [get_ports missing]}\nerror {requires a non-empty collection}\n");
+  expectRecord(caught, 1, 2, "error", trace_status::kRejected, trace_reason::kExecutionError);
+  require(recordAt(caught, 1).resolved_count == -1, "caught selector escaped its command");
+  std::ofstream("empty.sdc") << "set_input_delay 0.5 -clock master_clk [get_ports missing]\n";
+  const auto nested = runFile("source empty.sdc\n");
+  expectRecord(nested, 1, 1, "set_input_delay", trace_status::kRejected, trace_reason::kEmptyMatch);
+  require(recordAt(nested, 1).resolved_count == 0 && recordAt(nested, 0).resolved_count == -1, "source inherited child selector");
   const auto failure = runFile("error boom\n");
   expectRecord(failure, 0, 1, "error", trace_status::kRejected, trace_reason::kExecutionError);
   std::ofstream("unreached.sdc") << "set x {";
