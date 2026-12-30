@@ -52,8 +52,7 @@ class SdcCommand
   static SdcCommand& getInst();
   static void destroyInst();
   static bool isInitialized();
-  // The trace is observability, not behaviour. It can be turned off so its
-  // cost and its non-interference can both be measured (plan §8).
+  // Opt in on the calling thread before loading constraints.
   static void setTraceEnabled(bool enabled);
   static bool isTraceEnabled();
 
@@ -75,8 +74,7 @@ class SdcCommand
   const std::vector<SdcError>& getErrors() const { return _errors; }
   void clearErrors() { _errors.clear(); }
 
-  // Structured execution trace for the fidelity harness (plan P1). Rebuilt on
-  // every eval* call; empty until an eval* has run. Captured in normal mode.
+  // Top-level commands from the most recent normal evaluation.
   const SdcTrace& getTrace() const { return _trace; }
   void clearTrace() { _trace = SdcTrace{}; }
 
@@ -87,9 +85,7 @@ class SdcCommand
   int evalScript(const std::string& script);
   void addError(unsigned line_number, std::string message);
 
-  // Reconstruct the per-command trace after evaluation from a read-only
-  // enumeration of the script plus the single failing line (plan §4.1).
-  void buildTrace(const std::string& script, bool success, int error_line, const std::string& error_msg);
+  int evaluate(const std::string& input, bool is_file);
 
   Tcl_Interp* _interp = nullptr;
   std::vector<SdcError> _errors;

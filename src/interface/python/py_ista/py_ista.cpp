@@ -177,6 +177,11 @@ pybind11::dict staClockGraph()
   return result;
 }
 
+void setSdcTraceEnabled(bool enabled)
+{
+  ista::STAInterface::setSdcTraceEnabled(enabled);
+}
+
 pybind11::str sdcTraceJson()
 {
   return pybind11::str(STAI.exportSdcTraceJson());

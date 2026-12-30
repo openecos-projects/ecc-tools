@@ -266,6 +266,26 @@ void testReturnStopsTheFile()
   require(!trace.aborted, "return is not a failure");
 }
 
+void testExecutionBoundaries()
+{
+  std::ofstream("unreached.sdc") << "set x {";
+  int code = TCL_ERROR;
+  const auto early = runFile("return\nsource unreached.sdc\n", &code);
+  require(code == TCL_OK && !early.aborted && early.records.size() == 2, "unexecuted source changed the trace");
+  const auto dynamic = runFile("set stop [join {ret urn} {}]\n$stop\nset skipped 1\n");
+  require(recordAt(dynamic, 2).execution_status != trace_status::kApplied, "computed return did not stop trace");
+  const auto comments = runFile("# heading\n\n  set a 1\nunknown_sdc_command\n");
+  expectRecord(comments, 0, 3, "set", trace_status::kApplied, trace_reason::kNone);
+  require(recordAt(comments, 0).source_offset == 13, "offset includes leading trivia");
+  expectRecord(comments, 1, 4, "unknown_sdc_command", trace_status::kRejected, trace_reason::kNoHandler);
+  std::ofstream("guard.sdc") << "if {[info exists loaded]} {return}\nset loaded 1\nsource guard.sdc\n";
+  const auto guarded = runFile("set nested guard.sdc\nsource $nested\nset after 1\n", &code);
+  require(code == TCL_OK && !guarded.aborted && guarded.records.size() == 9, "guarded source was not traced in execution order");
+  expectRecord(guarded, 8, 3, "set", trace_status::kApplied, trace_reason::kNone);
+  const auto malformed = runFile("unknown_sdc_command\nset x {\n");
+  expectRecord(malformed, 0, 1, "unknown_sdc_command", trace_status::kRejected, trace_reason::kNoHandler);
+}
+
 // F8 - two commands on one line, the first failing. Tcl reports a line, not a
 // command, so the trace must not guess which one failed: it locates both by
 // ordinal and offset and leaves both UNKNOWN.
@@ -318,16 +338,10 @@ void testNestedSourceFailureIsAttributedInOrder()
   }
   const SdcTrace trace = runFile("set_load 0.2 [get_ports reset]\nsource sdc_trace_nested.sdc\nset_load 0.8 [get_ports in]\n", nullptr);
   require(trace.aborted, "a failing nested command must abort the load");
-  const SdcTraceRecord& nested_bad = recordAt(trace, 2);
-  // The outer `source` and the nested failure share the reported line 2, so Tcl
-  // cannot say which of them failed. What the trace does prove is the ordering:
-  // the outer command before it ran, and nothing after it did.
-  require(nested_bad.execution_status == trace_status::kUnknown, "an unattributable nested failure must not be blamed on a command");
-  // The outer `source` and the nested failure share reported line 2, so the trace
-  // says which of them failed cannot be shown - and says so instead of picking.
-  require(recordAt(trace, 1).execution_status == trace_status::kUnknown, "an unattributable candidate must not be called APPLIED");
-  require(recordAt(trace, 1).uncertainty == trace_uncertainty::kNestedSource, "the ambiguity must name its cause");
-  // The command before the ambiguity provably ran, and nothing after it did.
+  // The source callback sees the child error before Tcl restores the parent line.
+  require(recordAt(trace, 1).execution_status == trace_status::kRejected, "source should propagate the nested failure");
+  expectRecord(trace, 2, 1, "set_load", trace_status::kApplied, trace_reason::kNone);
+  expectRecord(trace, 3, 2, "unknown_nested_command", trace_status::kRejected, trace_reason::kNoHandler);
   require(recordAt(trace, 0).execution_status == trace_status::kApplied, "the command before the failure provably ran");
   require(recordAt(trace, 4).execution_status == trace_status::kNotExecuted, "the rest of the nested file never ran");
   require(recordAt(trace, 5).execution_status == trace_status::kNotExecuted, "the outer command after source never ran");
@@ -365,6 +379,7 @@ void testTraceChangesNothingForCallers()
     SdcCommand::setTraceEnabled(false);
     interpreter.evalString(item.script);
     const int off_code = interpreter.evalString(item.script);
+    require(!interpreter.getTrace().enabled && interpreter.getTrace().records.empty(), "disabled trace retained a prior evaluation");
     const std::string off_result = Tcl_GetStringResult(interpreter.getInterp());
     const std::string off_errors = describeErrors(interpreter.getErrors());
     const std::string off_model = dumpSdcModel(STADM.getDatabase()).dump();
@@ -418,6 +433,8 @@ int main()
   sdc::registerSdcCommands(SdcCommand::getInst());
   int status = 0;
   try {
+    require(!SdcCommand::isTraceEnabled(), "tracing must be opt-in");
+    SdcCommand::setTraceEnabled(true);
     buildDesign();
     testGeneratedClock();
     testMulticycle();
@@ -428,6 +445,7 @@ int main()
     testTraceJson();
     testFalseIfBranch();
     testReturnStopsTheFile();
+    testExecutionBoundaries();
     testSameLineFailureIsNotGuessed();
     testNestedSourceKeepsItsOwnCoordinates();
     testNestedSourceFailureIsAttributedInOrder();

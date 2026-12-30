@@ -413,6 +413,11 @@ ClockTreeGraphData STAInterface::exportClockTreeGraph()
 // before the failure are already retained (plan F5), which is exactly the state
 // the comparator must see. An interpreter that never ran yields an empty trace,
 // whose mode is "" - rejected by the consumer rather than read as "clean".
+void STAInterface::setSdcTraceEnabled(bool enabled)
+{
+  SdcCommand::setTraceEnabled(enabled);
+}
+
 std::string STAInterface::exportSdcTraceJson()
 {
   return ista::traceToJson(SdcCommand::getInst().getTrace()).dump();

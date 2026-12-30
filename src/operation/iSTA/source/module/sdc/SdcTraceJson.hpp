@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-//
-// JSON projection of the structured execution trace (plan P1/P2).
-//
-// Kept separate from SdcTrace.hpp so SdcCommand.hpp - which is included across
-// the whole engine - does not pull in the JSON library. The fidelity harness
-// consumes two JSON documents produced by iSTA: this trace (what iSTA did) and
-// the retained-model dump (what iSTA kept). Neither is Tcl, so the Python side
-// never needs a Tcl parser (plan §5).
-
 #pragma once
 
 #include "SdcTrace.hpp"
@@ -18,6 +9,7 @@ namespace ista {
 inline nlohmann::json traceToJson(const SdcTrace& trace)
 {
   nlohmann::json root;
+  root["enabled"] = trace.enabled;
   root["mode"] = trace.mode;
   root["aborted"] = trace.aborted;
 
