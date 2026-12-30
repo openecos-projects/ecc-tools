@@ -1160,6 +1160,109 @@ TEST_F(NetworkPowerTest, WindowedPowerUsesDataSlews)
   EXPECT_NEAR(row->internal_power, 2.0 * 2.0 / kPeriod * 1E-3, 1E-12);
 }
 
+TEST(LeakagePowerUnitTest, ParsesCompleteLibertyPowerScaleTableAndVoltageUnitNomVoltage)
+{
+  char pattern[] = "/tmp/ipw-leak-unit-XXXXXX";
+  const std::filesystem::path dir = mkdtemp(pattern);
+  struct Cleanup
+  {
+    std::filesystem::path path;
+    ~Cleanup() { std::filesystem::remove_all(path); }
+  } cleanup{dir};
+
+  struct UnitCase
+  {
+    const char* unit_str;
+    double watts_per_unit;
+  };
+  const std::vector<UnitCase> valid_cases = {
+      {"1fW", 1e-15},     {"10fW", 1e-14},    {"100fW", 1e-13},
+      {"1pW", 1e-12},     {"10pW", 1e-11},    {"100pW", 1e-10},
+      {"1nW", 1e-9},      {"10nW", 1e-8},     {"100nW", 1e-7},
+      {"1uW", 1e-6},      {"10uW", 1e-5},     {"100uW", 1e-4},
+      {"1mW", 1e-3},      {"10mW", 1e-2},     {"100mW", 1e-1},
+      {"1W", 1.0},        {"10W", 10.0},      {"1kW", 1e3},
+      {"100 pW", 1e-10},  {"1 W", 1.0},       {"100pw", 1e-10},
+      {"10NW", 1e-8},     {"0.5nW", 5e-10},   {"1.5uW", 1.5e-6},
+  };
+
+  for (const auto& tc : valid_cases) {
+    SCOPED_TRACE(tc.unit_str);
+    const auto lib_path = dir / "unit.lib";
+    std::ofstream(lib_path) << "library(unit_test) {\n"
+                            << "  time_unit : \"1ns\";\n"
+                            << "  capacitive_load_unit(1, pf);\n"
+                            << "  voltage_unit : \"1mV\";\n"
+                            << "  nom_voltage : 800;\n"
+                            << "  leakage_power_unit : \"" << tc.unit_str << "\";\n"
+                            << "  cell(CELL_SCALAR) {\n"
+                            << "    area : 1.0;\n"
+                            << "    cell_leakage_power : 2.5;\n"
+                            << "    pin(A) { direction : input; }\n"
+                            << "  }\n"
+                            << "  cell(CELL_GROUP) {\n"
+                            << "    area : 1.0;\n"
+                            << "    pin(A) { direction : input; }\n"
+                            << "    leakage_power() { value : 4.0; }\n"
+                            << "  }\n"
+                            << "}\n";
+
+    idb::LibertyReader reader(lib_path.c_str());
+    ASSERT_TRUE(reader.readLib());
+    ASSERT_TRUE(reader.linkLib());
+    auto lib = reader.takeLib();
+    ASSERT_NE(lib, nullptr);
+
+    const double expected_mw_scale = tc.watts_per_unit * 1e3;
+    EXPECT_NEAR(lib->get_power_unit_mw_scale(), expected_mw_scale, expected_mw_scale * 1e-12);
+
+    ipw::DataManager::initInst();
+    ipw::PowerAnalyzer::initInst();
+    ipw::Utility::initInst();
+    PWI.wrapTimingLibraryInfo({lib.get()});
+    PWI.wrapTimingCell(lib->findCell("CELL_SCALAR"));
+    PWI.wrapTimingCell(lib->findCell("CELL_GROUP"));
+
+    auto& db = PWDM.getDatabase();
+    EXPECT_NEAR(db.get_timing_library().get_nom_voltage(), 0.8, 1e-12);
+    EXPECT_NEAR(db.get_timing_library().get_cell_map().at("CELL_SCALAR").get_nom_voltage(), 0.8, 1e-12);
+
+    auto& inst_scalar = db.get_instance_map()["u_scalar"];
+    inst_scalar.set_instance_name("u_scalar");
+    inst_scalar.set_cell_name("CELL_SCALAR");
+    auto& inst_group = db.get_instance_map()["u_group"];
+    inst_group.set_instance_name("u_group");
+    inst_group.set_cell_name("CELL_GROUP");
+
+    PWI.wrapPowerIndex();
+    PWPA.analyze();
+
+    // instance_map is alphabetically ordered: "u_group" -> 0, "u_scalar" -> 1.
+    ASSERT_EQ(db.get_instance_power_list().size(), 2U);
+    const double group_w = db.get_instance_power_list().at(0).get_power_value().get_leakage_power();
+    const double scalar_w = db.get_instance_power_list().at(1).get_power_value().get_leakage_power();
+    EXPECT_NEAR(scalar_w, 2.5 * tc.watts_per_unit, 2.5 * tc.watts_per_unit * 1e-12);
+    EXPECT_NEAR(group_w, 4.0 * tc.watts_per_unit, 4.0 * tc.watts_per_unit * 1e-12);
+
+    ipw::PowerAnalyzer::destroyInst();
+    ipw::DataManager::destroyInst();
+    ipw::Utility::destroyInst();
+  }
+
+  for (const char* invalid_unit : {"0pW", "-1nW", "100foo", "", "1pW extra"}) {
+    SCOPED_TRACE(invalid_unit);
+    const auto bad_path = dir / "bad_unit.lib";
+    std::ofstream(bad_path) << "library(bad) {\n"
+                            << "  time_unit : \"1ns\";\n"
+                            << "  capacitive_load_unit(1, pf);\n"
+                            << "  leakage_power_unit : \"" << invalid_unit << "\";\n"
+                            << "}\n";
+    idb::LibertyReader reader(bad_path.c_str());
+    ASSERT_TRUE(reader.readLib());
+    EXPECT_THROW(reader.linkLib(), std::invalid_argument);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv)

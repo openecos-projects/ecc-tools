@@ -334,20 +334,42 @@ unsigned LibertyReader::visitSimpleAttri(LibertySimpleAttrStmt* attri)
     liberty_free_string_value(attri_value_handle);
   } else if (is_attri("leakage_power_unit")) {
     auto* attri_value_handle = liberty_convert_string_value(attri_value);
-    const char* leakage_power_unit = attri_value_handle->value;
-    double power_unit_mw_scale = 1.0;
-    if (isNoCaseEqual(leakage_power_unit, "1pw")) {
-      power_unit_mw_scale = 1e-9;
-    } else if (isNoCaseEqual(leakage_power_unit, "1nw")) {
-      power_unit_mw_scale = 1e-6;
-    } else if (isNoCaseEqual(leakage_power_unit, "1uw")) {
-      power_unit_mw_scale = 1e-3;
-    } else if (isNoCaseEqual(leakage_power_unit, "1mw")) {
-      power_unit_mw_scale = 1.0;
+    const std::string leakage_power_unit = attri_value_handle->value ? attri_value_handle->value : "";
+    liberty_free_string_value(attri_value_handle);
+
+    std::istringstream input(leakage_power_unit);
+    double multiplier = 0.0;
+    std::string suffix;
+    std::string extra;
+    if (!(input >> multiplier >> suffix) || (input >> extra) || !std::isfinite(multiplier) || multiplier <= 0.0) {
+      throw std::invalid_argument("unsupported Liberty leakage_power_unit: " + leakage_power_unit);
+    }
+
+    double unit_mw_scale = 0.0;
+    if (isNoCaseEqual(suffix.c_str(), "fw")) {
+      unit_mw_scale = 1e-12;
+    } else if (isNoCaseEqual(suffix.c_str(), "pw")) {
+      unit_mw_scale = 1e-9;
+    } else if (isNoCaseEqual(suffix.c_str(), "nw")) {
+      unit_mw_scale = 1e-6;
+    } else if (isNoCaseEqual(suffix.c_str(), "uw")) {
+      unit_mw_scale = 1e-3;
+    } else if (isNoCaseEqual(suffix.c_str(), "mw")) {
+      unit_mw_scale = 1.0;
+    } else if (isNoCaseEqual(suffix.c_str(), "w")) {
+      unit_mw_scale = 1e3;
+    } else if (isNoCaseEqual(suffix.c_str(), "kw")) {
+      unit_mw_scale = 1e6;
+    } else {
+      throw std::invalid_argument("unsupported Liberty leakage_power_unit: " + leakage_power_unit);
+    }
+
+    const double power_unit_mw_scale = multiplier * unit_mw_scale;
+    if (!std::isfinite(power_unit_mw_scale) || power_unit_mw_scale <= 0.0) {
+      throw std::invalid_argument("unsupported Liberty leakage_power_unit: " + leakage_power_unit);
     }
     current_lib->set_leakage_power_unit(leakage_power_unit);
     current_lib->set_power_unit_mw_scale(power_unit_mw_scale);
-    liberty_free_string_value(attri_value_handle);
   } else if (is_attri("nom_voltage")) {
     auto* attri_value_handle = liberty_convert_float_value(attri_value);
     double nom_voltage = attri_value_handle->value;
