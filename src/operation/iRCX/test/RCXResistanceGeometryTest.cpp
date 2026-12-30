@@ -148,6 +148,7 @@ std::vector<Test> wireTests()
       {"silicon width for RPSQ table", [] {
          checkWire("RESISTIVE_ONLY_ETCH=0.02 RPSQ_VS_SI_WIDTH { (0.16,0.08) (0.20,0.12) }", 0.5);
        }},
+      {"sheet resistance stays linear in width", [] { checkWire("RPSQ_VS_SI_WIDTH { (0.1,0.08) (0.3,0.16) }", 0.6); }},
       {"silicon width for temperature table", [] {
          checkWire("RPSQ=0.12 RESISTIVE_ONLY_ETCH=0.02 CRT_VS_SI_WIDTH { (0.16,0.002,0) (0.20,0.004,0) }", 0.9, 1.0, 125.0);
        }},
@@ -379,6 +380,7 @@ std::vector<Test> viaTests()
            ETCH_VS_WIDTH_AND_LENGTH CAPACITIVE_ONLY { WIDTHS {0.1} LENGTHS {0.2} VALUES {(0.025,0.01)} })", 2.0);
        }},
       {"area table is not scaled again", [] { checkVia("AREA=0.01 RPV_VS_AREA { (0.01,4) (0.02,3) (0.04,1.5) }", 3.0); }},
+      {"via conductance uses adjacent area entries", [] { checkVia("AREA=0.01 RPV_VS_AREA { (0.005,6) (0.01,4) (0.03,2) }", 8.0 / 3.0); }},
   };
 }
 

@@ -69,7 +69,7 @@ Result<double> queryViaResistance(const itf::Via& via, double area)
       return "invalid area-scaled resistance for via " + via.name;
     return resistance;
   }
-  const auto resistance = via.resistance_by_area.query(area);
+  const auto resistance = via.resistance_by_area.queryReciprocal(area);
   if (!resistance)
     return "missing via resistance table: " + via.name;
   return *resistance;

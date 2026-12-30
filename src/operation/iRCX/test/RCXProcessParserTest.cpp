@@ -449,14 +449,14 @@ int main(int argc, char** argv)
          near(parse("VIA V1 { AREA=.01 RPV=4 }").vias[0].area, .01);
          const auto table = parse("VIA V1 { RPV_VS_AREA {(.01,4) (.03,2)} }");
          require(table.vias.size() == 1 && table.vias[0].name == "V1", "via table lost");
-         near(table.vias[0].resistance_by_area.query(.02).value(), 3.0);
+         near(table.vias[0].resistance_by_area.queryReciprocal(.02).value(), 8.0 / 3.0);
        }},
       {"ITF dollar comments before via-only documents",
        [] {
          for (const std::string prefix : {"$ \"unmatched\n", "$ CONDUCTOR fake {THICKNESS=3 RPSQ=4}\n"}) {
            const auto table = parse(prefix + "VIA V1 {RPV_VS_AREA {(.01,4)(.02,8)}}");
            require(table.vias.size() == 1 && table.vias[0].name == "V1", "comment changed via declarations");
-           near(table.vias[0].resistance_by_area.query(.02).value(), 8);
+           near(table.vias[0].resistance_by_area.queryReciprocal(.02).value(), 8);
            const auto scalar = parse(prefix + "VIA V1 {WIDTH=.1 RPV=4}");
            near(scalar.vias[0].resistance, 4);
            near(scalar.vias[0].area, .01);

@@ -109,7 +109,7 @@ CONDUCTOR  NPOLY  { LAYER_TYPE = GATE THICKNESS = 0.10 WMIN = 0.054 SMIN = 0.108
 DIELECTRIC GOX    { THICKNESS = 0.002 ER = 4.0 }
 DIELECTRIC FOX    { THICKNESS = 0.318 ER = 4.0 }
 
-VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
+VIA V1 { FROM = M1 TO = M2 AREA = 0.02 RPV_VS_AREA { (0.01,4) (0.03,2) } }
 )");
 
   const std::string map_path = tmp.write("cell.map", R"(
@@ -176,6 +176,7 @@ via_layers
   const auto* v1 = stack.findViaByProcessName("V1");
   require(v1 != nullptr && v1->design_name == "VIA1", "VIA1 must be resolved");
   require(nearVal(v1->z0, 0.810) && nearVal(v1->z1, 0.880), "VIA1 must span [M1.z1, M2.z0]");
+  require(v1->r_via_ohm && nearVal(*v1->r_via_ohm, 8.0 / 3.0), "VIA1 must interpolate conductance at its reference area");
 }
 
 void testCaptabGeneratorAndScaling()

@@ -284,7 +284,7 @@ FieldStack FieldStackAdapter::build(const itf::Technology& tech, const Standalon
     if (via.resistance > 0.0) {
       layer.r_via_ohm = via.resistance;
     } else if (via.area > 0.0) {
-      if (auto value = via.resistance_by_area.query(via.area); value && *value > 0.0)
+      if (auto value = via.resistance_by_area.queryReciprocal(via.area); value && *value > 0.0)
         layer.r_via_ohm = *value;
     }
     process::queryViaTmprCoeff(via, via.area, layer.crt1, layer.crt2);

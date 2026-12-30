@@ -45,6 +45,18 @@ struct Table1D
 
   [[nodiscard]] std::optional<double> query(double key) const
   {
+    return interpolate(key, [](double low, double high, double alpha) { return std::lerp(low, high, alpha); });
+  }
+
+  // RPV_VS_AREA stores positive resistances. Interpolate conductance and return resistance.
+  [[nodiscard]] std::optional<double> queryReciprocal(double key) const
+  {
+    return interpolate(key, [](double low, double high, double alpha) { return 1.0 / std::lerp(1.0 / low, 1.0 / high, alpha); });
+  }
+
+ private:
+  std::optional<double> interpolate(double key, auto between) const
+  {
     if (entries.empty() || std::isnan(key))
       return std::nullopt;
     if (key <= entries.front().key)
@@ -55,7 +67,7 @@ struct Table1D
     if (high->key == key)
       return high->value;
     const auto low = std::prev(high);
-    return std::lerp(low->value, high->value, (key - low->key) / (high->key - low->key));
+    return between(low->value, high->value, (key - low->key) / (high->key - low->key));
   }
 };
 

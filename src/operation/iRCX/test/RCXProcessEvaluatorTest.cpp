@@ -590,11 +590,32 @@ int main()
          const auto deferred = parse("VIA V {AREA=.1 RHO=.2}");
          rejects([&] { return queryViaResistance(deferred.vias.front(), .1); });
        }},
-      {"via area table clamps endpoints and scalar RPV scales with cut area",
+      {"RPV_VS_AREA interpolates conductance and clamps at both endpoints",
        [] {
-         auto table = parse("VIA V1 { RPV_VS_AREA {(.01,4) (.03,2)} }");
-         near(evaluateViaResistance(table.vias[0], .1, .2, 25, 25), 3);
-         near(evaluateViaResistance(table.vias[0], .1, .4, 25, 25), 2);
+         const auto table = parse("VIA V1 { RPV_VS_AREA {(.01,4) (.03,2)} }");
+         const auto& via = table.vias[0];
+         near(queryViaResistance(via, .005), 4);
+         near(queryViaResistance(via, .01), 4);
+         near(queryViaResistance(via, .015), 3.2);
+         near(evaluateViaResistance(via, .1, .2, 25, 25), 8.0 / 3.0);
+         near(queryViaResistance(via, .03), 2);
+         near(evaluateViaResistance(via, .1, .4, 25, 25), 2);
+
+         double previous = 4;
+         for (double area : {.015, .02, .025, .03}) {
+           const double resistance = checked(queryViaResistance(via, area));
+           ircx::test::require(resistance < previous, "via resistance must decrease across this interval");
+           previous = resistance;
+         }
+       }},
+      {"single-entry RPV_VS_AREA gives constant resistance",
+       [] {
+         const auto table = parse("VIA V1 { RPV_VS_AREA {(.02,5)} }");
+         for (double area : {.01, .02, .03})
+           near(queryViaResistance(table.vias[0], area), 5);
+       }},
+      {"scalar RPV scales with cut area",
+       [] {
          auto scalar = parse("VIA V1 { AREA=.01 RPV=4 }");
          near(evaluateViaResistance(scalar.vias[0], .1, .1, 25, 25), 4);
          near(evaluateViaResistance(scalar.vias[0], .1, .2, 25, 25), 2);
