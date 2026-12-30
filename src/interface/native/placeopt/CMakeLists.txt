@@ -2,6 +2,7 @@ set(PLACEDB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../python/py_imp/idb_to_imp_db)
 
 # Geometry and timing snapshots (PlaceDB, PlaceDBTiming) shared with PyPlaceDB.
 add_library(ecc_placedb
+    ${PLACEDB_DIR}/BufferMaster.cpp
     ${PLACEDB_DIR}/PlaceDB.cpp
     ${PLACEDB_DIR}/PlaceDBGeometry.cpp
     ${PLACEDB_DIR}/PlaceDBTiming.cpp
@@ -87,4 +88,8 @@ if(BUILD_TESTING AND UNIX)
     add_executable(test_placedb_sparse_timing test_placedb_sparse_timing.cpp)
     target_link_libraries(test_placedb_sparse_timing PRIVATE ecc_placedb)
     add_test(NAME placedb_sparse_timing COMMAND test_placedb_sparse_timing)
+
+    add_executable(test_placedb_mutation test_placedb_mutation.cpp)
+    target_link_libraries(test_placedb_mutation PRIVATE ecc_placedb)
+    add_test(NAME placedb_mutation COMMAND test_placedb_mutation)
 endif()
