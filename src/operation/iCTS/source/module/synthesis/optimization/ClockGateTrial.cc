@@ -110,6 +110,7 @@ auto certifyPreDelayGateResize(DataManager& manager, Design& design, ClockLayout
 
 struct SharedBufferUpgrade
 {
+  std::string inst_name;
   Inst* inst = nullptr;
   std::string master;
   Point<int> origin;
@@ -203,9 +204,13 @@ auto applyBufferState(Inst& inst, const std::string& master, const Point<int>& o
 
 auto rollbackSharedClockBuffer(SharedBufferUpgrade& saved, const Wrapper& wrapper, Design& design, ClockLayout& layout, ClockPlacementCache* cache) -> void
 {
-  if (saved.inst == nullptr || !saved.orientation)
+  if (saved.inst_name.empty() || !saved.orientation)
     return;
-  applyBufferState(*saved.inst, saved.master, saved.origin, *saved.orientation, wrapper);
+  auto* inst = design.findInst(saved.inst_name);
+  if (inst == nullptr)
+    return;
+  saved.inst = inst;
+  applyBufferState(*inst, saved.master, saved.origin, *saved.orientation, wrapper);
   (void) ClockLayoutProjection::refreshNetGeometry(layout, design);
   if (cache)
     cache->refreshOccupied(design, wrapper);
@@ -262,8 +267,10 @@ auto upgradeSharedClockBuffer(Design& design, ClockLayout& layout, const Design&
       continue;
     const auto net_key = net->get_name();
     if (!upgrades.contains(net_key))
-      upgrades.emplace(net_key, SharedBufferUpgrade{
-                                    .inst = inst, .master = inst->get_cell_master(), .origin = inst->get_location(), .orientation = inst->get_orientation()});
+      upgrades.emplace(
+          net_key,
+          SharedBufferUpgrade{
+              .inst_name = key, .inst = inst, .master = inst->get_cell_master(), .origin = inst->get_location(), .orientation = inst->get_orientation()});
     const auto& applied = plan->front();
     auto saved = upgrades.find(net_key);
     if (!applyBufferState(*inst, applied.new_master, applied.new_location, *applied.new_orientation, wrapper))
@@ -344,7 +351,7 @@ auto rollbackLastUpgrade(Design& design, ClockLayout& layout, const Wrapper& wra
   if (last_upgrade_net.empty() || !upgrades.contains(last_upgrade_net)) {
     return false;
   }
-  exhausted_buffers.insert(upgrades.at(last_upgrade_net).inst->get_name());
+  exhausted_buffers.insert(upgrades.at(last_upgrade_net).inst_name);
   rollbackSharedClockBuffer(upgrades.at(last_upgrade_net), wrapper, design, layout, cache);
   upgrades.erase(last_upgrade_net);
   last_upgrade_net.clear();
@@ -388,6 +395,14 @@ auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input,
     if (frozen.empty()) {
       if (rollbackLastUpgrade(design, layout, wrapper, cache, upgrades, exhausted_buffers, last_upgrade_net, last_shared, restore_frozen))
         continue;
+      if (!upgrades.empty()) {
+        for (auto& entry : upgrades)
+          rollbackSharedClockBuffer(entry.second, wrapper, design, layout, cache);
+        upgrades.clear();
+        last_upgrade_net.clear();
+        last_shared.clear();
+        continue;
+      }
       return fail("no resized supply");
     }
     if (rejected.empty() && !shared_nets.empty()
@@ -396,8 +411,6 @@ auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input,
       last_shared = shared;
       continue;
     }
-    last_upgrade_net.clear();
-    last_shared.clear();
     if (!restore_frozen(frozen, shared))
       return fail("restoreSources");
   }

@@ -29,6 +29,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ClockTrace.hh"
@@ -119,10 +120,11 @@ auto ResolvePortNet(idb::IdbDesign* idb_design, const std::string& port_name) ->
 auto ResolvePinNet(idb::IdbDesign* idb_design, const std::string& pin_name) -> idb::IdbNet*;
 auto ResolveRefNets(idb::IdbDesign* idb_design, const SdcObjectRef& ref) -> std::vector<idb::IdbNet*>;
 auto BuildCaseConstraintSet(idb::IdbDesign* design, const SdcClockData& clock_data) -> CaseConstraintSet;
-auto BuildGeneratedBoundaryOwners(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::unordered_map<idb::IdbNet*, std::string>;
+using ClockBoundaryOwners = std::unordered_map<idb::IdbNet*, std::unordered_set<std::string>>;
+
+auto BuildGeneratedBoundaryOwners(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> ClockBoundaryOwners;
 auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const SdcClockDecl& clock,
-                const CaseConstraintSet& case_constraints, const std::unordered_map<idb::IdbNet*, std::string>& generated_boundary_owner_by_net)
-    -> std::vector<ClockTraceRecord>;
+                const CaseConstraintSet& case_constraints, const ClockBoundaryOwners& generated_boundary_owner_by_net) -> std::vector<ClockTraceRecord>;
 
 auto BuildClockDeclViews(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::map<std::string, ClockDeclView>;
 auto AnnotateRecordOwnership(ClockTraceRecord& record, const std::map<std::string, ClockDeclView>& clock_view_by_name) -> void;

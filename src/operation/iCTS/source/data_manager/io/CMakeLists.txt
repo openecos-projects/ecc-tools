@@ -5,6 +5,7 @@ add_library(
   ${ICTS_DATA_MANAGER_IO}/WrapperClockSource.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockSourceHelpers.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperLogicTiming.cc
+  ${ICTS_DATA_MANAGER_IO}/WrapperLogicTimingHelpers.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperRC.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockWire.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockPinAccess.cc

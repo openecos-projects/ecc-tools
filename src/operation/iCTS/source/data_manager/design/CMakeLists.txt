@@ -5,6 +5,7 @@ add_library(
   ${ICTS_DATA_MANAGER_DESIGN}/ClockDAG.cc
   ${ICTS_DATA_MANAGER_DESIGN}/ClockLayout.cc
   ${ICTS_DATA_MANAGER_DESIGN}/Design.cc
+  ${ICTS_DATA_MANAGER_DESIGN}/DesignSwap.cc
   ${ICTS_DATA_MANAGER_DESIGN}/InstEditAuthority.cc
   ${ICTS_DATA_MANAGER_DESIGN}/InstEditAuthorityReport.cc
 )

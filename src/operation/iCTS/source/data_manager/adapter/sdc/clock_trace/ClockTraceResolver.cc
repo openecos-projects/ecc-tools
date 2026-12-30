@@ -130,7 +130,12 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
   std::vector<ClockTraceRecord> resolved_records;
   resolved_records.reserve(candidate_records.size());
   for (auto record : candidate_records) {
-    if (record.status == "accepted" && accepted_clock_names_by_net[record.net_name].size() > 1U) {
+    const auto shared_names = accepted_clock_names_by_net[record.net_name];
+    const bool additive_owners = shared_names.size() > 1U && std::ranges::any_of(shared_names, [&](const auto& name) -> auto {
+                                   const auto declaration = clock_decl_by_name.find(name);
+                                   return declaration != clock_decl_by_name.end() && declaration->second->add;
+                                 });
+    if (record.status == "accepted" && shared_names.size() > 1U && !additive_owners) {
       record.status = "ambiguous";
       record.reason = "target_net_reachable_from_multiple_sdc_clocks";
     }

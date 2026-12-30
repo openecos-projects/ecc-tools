@@ -7,15 +7,12 @@
 #include <vector>
 
 #include "ClockPlacementCacheDetails.hh"
+#include "ClockPlacementGeometry.hh"
 #include "design/Design.hh"
 #include "io/Wrapper.hh"
 
 namespace icts {
 namespace {
-auto positiveOverlap(const Rect<int>& a, const Rect<int>& b) -> bool
-{
-  return a.get_min_x() < b.get_max_x() && b.get_min_x() < a.get_max_x() && a.get_min_y() < b.get_max_y() && b.get_min_y() < a.get_max_y();
-}
 }  // namespace
 
 auto ClockPlacementCache::checkOccupancy(const Design& design, const Wrapper& wrapper, std::vector<ClockCellPlacementTarget>* conflicts)
@@ -31,12 +28,12 @@ auto ClockPlacementCache::checkOccupancy(const Design& design, const Wrapper& wr
   PlacementIndex placed({});
   auto collision = [&](const Rect<int>& bounds) {
     for (const auto* other : nearby(wrapper, bounds)) {
-      if (!edits.absorbed_insts.contains(other->name) && !edits.inst_edits.contains(other->name) && positiveOverlap(bounds, other->bounds))
+      if (!edits.absorbed_insts.contains(other->name) && !edits.inst_edits.contains(other->name) && positivePlacementOverlap(bounds, other->bounds))
         return true;
     }
     const auto box = PlacementIndex::box(bounds);
     for (auto it = placed.boxes.qbegin(boost::geometry::index::intersects(box)); it != placed.boxes.qend(); ++it)
-      if (positiveOverlap(bounds, it->second->bounds))
+      if (positivePlacementOverlap(bounds, it->second->bounds))
         return true;
     return false;
   };

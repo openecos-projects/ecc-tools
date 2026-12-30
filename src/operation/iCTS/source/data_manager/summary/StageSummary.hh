@@ -136,7 +136,7 @@ struct QorSummary
   int32_t clock_member_buffer_count = 0;
   double max_clock_net_wirelength_um = 0.0;
   double total_clock_network_wirelength_um = 0.0;
-  int32_t max_clock_net_wirelength_dbu = 0;
+  int64_t max_clock_net_wirelength_dbu = 0;
   double total_clock_network_wirelength_dbu = 0.0;
   std::optional<int32_t> design_dbu_per_um = std::nullopt;
   int32_t clock_path_min_buffer = 0;

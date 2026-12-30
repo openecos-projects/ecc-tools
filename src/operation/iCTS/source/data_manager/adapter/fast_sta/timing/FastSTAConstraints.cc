@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "FastSTAClockState.hh"
+#include "FastSTAConstraintHelpers.hh"
 #include "Logger.hh"
 #include "SDCGeneratedClockResolver.hh"
 #include "TimingConstraints.hh"
@@ -340,6 +341,7 @@ auto resetClockDomainState(FastStaContext& context) -> void
   context.clock_cell_inputs_by_output.clear();
   context.clock_cell_output_by_input.clear();
   context.clock_source_node_ids.clear();
+  context.clock_tags_by_node.clear();
   context.has_resident_owned_clock_nodes = false;
   context.has_reconvergent_clock_cells = false;
   context.active_clock_scope_index.reset();
@@ -369,51 +371,65 @@ auto buildClockAdjacency(std::size_t nodes, const auto& visit_edges) -> ClockAdj
   result.offsets.front() = 0U;
   return result;
 }
+auto appendClockTag(FastStaContext& context, DeclaredClocks& declared_clock, FastStaNodeId node_id, std::string_view clock_name, bool source) -> void
+{
+  auto& tags = context.clock_tags_by_node[node_id];
+  if (std::ranges::find(tags, clock_name) == tags.end()) {
+    tags.emplace_back(clock_name);
+  }
+  if (declaredClock(declared_clock, node_id).empty()) {
+    declared_clock[node_id] = clock_name;
+  }
+  if (source) {
+    context.clock_source_node_ids.push_back(node_id);
+  }
+}
+
+auto resolveDeclaredTarget(const FastStaContext& context, const SdcObjectRef& target) -> FastStaNodeId
+{
+  if (target.kind == SdcObjectKind::kNet) {
+    const auto net = context.findNetId(target.name);
+    return net == kInvalidFastStaNetId ? kInvalidFastStaNodeId : context.nets.at(net).driver_node_id;
+  }
+  const auto node = context.findNodeId(target.name);
+  return FastStaConstraints::matches(context, target, node) ? node : kInvalidFastStaNodeId;
+}
+
+auto bindDeclaredTarget(FastStaContext& context, const FastStaContext* complete_source, DeclaredClocks& declared_clock, const SdcClockDecl& declaration,
+                        const SdcObjectRef& target) -> std::optional<std::string>
+{
+  const auto node_id = resolveDeclaredTarget(context, target);
+  if (node_id < context.nodes.size()) {
+    appendClockTag(context, declared_clock, node_id, declaration.clock_name, declaration.kind == SdcClockDecl::Kind::kPrimary);
+    return std::nullopt;
+  }
+  if (!declaration.is_virtual && declaration.clock_name == context.clock_name && target.name == context.clock_net_name
+      && context.source_node_id < context.nodes.size()) {
+    appendClockTag(context, declared_clock, context.source_node_id, declaration.clock_name, true);
+    return std::nullopt;
+  }
+  if (!declaration.is_virtual) {
+    for (const auto& scope : context.clock_scopes) {
+      if (declaration.clock_name != scope.clock_name || target.name != scope.clock_net_name || scope.source_node_id >= context.nodes.size()) {
+        continue;
+      }
+      appendClockTag(context, declared_clock, scope.source_node_id, declaration.clock_name, true);
+      return std::nullopt;
+    }
+  }
+  if (!declaration.is_virtual && (complete_source == nullptr || !containsConstraintObject(*complete_source, target))) {
+    return "clock_target_unresolved:" + declaration.clock_name + ":" + target.name;
+  }
+  return std::nullopt;
+}
+
 auto bindDeclaredClockTargets(FastStaContext& context, const FastStaContext* complete_source, DeclaredClocks& declared_clock) -> std::optional<std::string>
 {
-  const auto find_target = [&](const SdcObjectRef& target) -> FastStaNodeId {
-    if (target.kind == SdcObjectKind::kNet) {
-      const auto net = context.findNetId(target.name);
-      return net == kInvalidFastStaNetId ? kInvalidFastStaNodeId : context.nets.at(net).driver_node_id;
-    }
-    const auto node = context.findNodeId(target.name);
-    return FastStaConstraints::matches(context, target, node) ? node : kInvalidFastStaNodeId;
-  };
   for (const auto& declaration : context.constraints.clocks) {
     for (const auto& target : declaration.targets) {
-      const auto node_id = find_target(target);
-      if (node_id < context.nodes.size()) {
-        if (!declaredClock(declared_clock, node_id).empty() && declaredClock(declared_clock, node_id) != declaration.clock_name) {
-          return "multiple_clocks_on_one_source:" + context.nodes.at(node_id).name();
-        }
-        declared_clock[node_id] = declaration.clock_name;
-        if (declaration.kind == SdcClockDecl::Kind::kPrimary) {
-          context.clock_source_node_ids.push_back(node_id);
-        }
-        continue;
-      }
-      if (!declaration.is_virtual && declaration.clock_name == context.clock_name && target.name == context.clock_net_name
-          && context.source_node_id < context.nodes.size()) {
-        // A clock sizing context intentionally omits the data-path timing
-        // graph. Preserve the already identified physical source when the
-        // source net is the declared clock target, so the clock-only context
-        // uses the same SDC authority as its complete parent context.
-        declared_clock[context.source_node_id] = declaration.clock_name;
-        context.clock_source_node_ids.push_back(context.source_node_id);
-        continue;
-      }
-      bool found = false;
-      if (!declaration.is_virtual) {
-        for (const auto& scope : context.clock_scopes) {
-          if (declaration.clock_name == scope.clock_name && target.name == scope.clock_net_name && scope.source_node_id < context.nodes.size()) {
-            declared_clock[scope.source_node_id] = declaration.clock_name;
-            context.clock_source_node_ids.push_back(scope.source_node_id);
-            found = true;
-          }
-        }
-      }
-      if (!found && !declaration.is_virtual && (complete_source == nullptr || !containsConstraintObject(*complete_source, target))) {
-        return "clock_target_unresolved:" + declaration.clock_name + ":" + target.name;
+      const auto error = bindDeclaredTarget(context, complete_source, declared_clock, declaration, target);
+      if (error.has_value()) {
+        return error;
       }
     }
   }
@@ -450,12 +466,15 @@ auto recordClockCellArc(FastStaContext& context, FastStaNodeId input_id, FastSta
     existing_arc->edge_triggered = edge_triggered;
     existing_arc->trigger_transition = trigger_transition;
   }
-  context.clock_cell_output_by_input[input_id] = output_id;
+  auto& outputs = context.clock_cell_output_by_input[input_id];
+  if (std::ranges::find(outputs, output_id) == outputs.end()) {
+    outputs.push_back(output_id);
+  }
 }
 auto findClockCellOutput(const FastStaContext& context, FastStaNodeId input_id, const FastStaNode& input_node) -> FastStaNodeId
 {
   if (const auto direct = context.clock_cell_output_by_input.find(input_id); direct != context.clock_cell_output_by_input.end()) {
-    return direct->second;
+    return direct->second.empty() ? kInvalidFastStaNodeId : direct->second.front();
   }
   if (const auto fallback = context.buffer_output_node_id_by_inst.find(input_node.instName()); fallback != context.buffer_output_node_id_by_inst.end()) {
     return fallback->second;
@@ -1162,82 +1181,6 @@ auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete
   return resolveGeneratedClocks(context, declared_clock, clock_edges);
 }
 }  // namespace
-auto FastStaConstraints::caseLookup(const FastStaContext& context, const std::string& inst_name) -> FastStaCondition::PinValueLookup
-{
-  if (context.case_values.empty()) {
-    return [](const std::string&) -> std::optional<bool> { return std::nullopt; };
-  }
-  return [&context, inst_name](const std::string& port) -> std::optional<bool> {
-    const auto name = inst_name.empty() ? port : inst_name + "/" + port;
-    const auto found = context.case_values.find(name);
-    return found == context.case_values.end() ? std::nullopt : std::optional<bool>{found->second};
-  };
-}
-auto FastStaConstraints::gateActive(const FastStaContext& context, const std::string& inst_name, const FastStaClockGateModel& gate) -> FastStaLogicValue
-{
-  // A valid CK-to-ECK timing arc can be available even when Liberty omits the
-  // Boolean/latch activity model. Keep timing propagation conservative instead
-  // of rejecting a gate whose exact activity cannot be evaluated.
-  if (gate.output_expression.empty() && !gate.clock_port.empty() && !gate.output_port.empty()) {
-    return FastStaLogicValue::kUnknown;
-  }
-  if (gate.latch_based && (gate.state.empty() || gate.data_expression.empty() || gate.latch_enable_expression.empty())) {
-    return FastStaLogicValue::kInvalid;
-  }
-  return FastStaCondition::isSensitized(expandedGateFunction(gate), gate.clock_port, caseLookup(context, inst_name));
-}
-auto FastStaConstraints::transitionMatches(SdcTransition selection, FastStaTransition transition) -> bool
-{
-  return selection == SdcTransition::kBoth || (selection == SdcTransition::kRise) == (transition == FastStaTransition::kRise);
-}
-auto FastStaConstraints::matches(const FastStaContext& context, const SdcObjectRef& object, FastStaNodeId node_id, const std::string& clock_name) -> bool
-{
-  if (object.kind == SdcObjectKind::kClock) {
-    return !clock_name.empty() && (object.name == clock_name);
-  }
-  if (node_id >= context.nodes.size()) {
-    return false;
-  }
-  const auto& node = context.nodes.at(node_id);
-  if (object.kind == SdcObjectKind::kPort && !node.top_level) {
-    return false;
-  }
-  if (object.kind == SdcObjectKind::kPin && node.top_level) {
-    return false;
-  }
-  if (object.kind == SdcObjectKind::kNet) {
-    if (node.incoming_net_id < context.nets.size() && (object.name == context.nets.at(node.incoming_net_id).name())) {
-      return true;
-    }
-    return std::ranges::any_of(node.output_net_ids,
-                               [&](auto net_id) -> bool { return net_id < context.nets.size() && (object.name == context.nets.at(net_id).name()); });
-  }
-  return node.name() == object.name;
-}
-auto FastStaConstraints::clock(const FastStaContext& context, const std::string& name) -> const SdcClockDecl*
-{
-  const auto found = std::ranges::find(context.constraints.clocks, name, &SdcClockDecl::clock_name);
-  return found == context.constraints.clocks.end() ? nullptr : &*found;
-}
-auto FastStaConstraints::period(const FastStaContext& context, const std::string& name) -> double
-{
-  const auto* declaration = clock(context, name);
-  return declaration == nullptr ? context.clock_period_ns : declaration->period_ns;
-}
-auto FastStaConstraints::isPropagated(const FastStaContext& context, const std::string& name) -> bool
-{
-  return context.propagate_all_clocks || context.constraints.clocks.empty()
-         || std::ranges::any_of(context.constraints.propagated_clocks,
-                                [&](const auto& object) -> bool { return matches(context, object, kInvalidFastStaNodeId, name); });
-}
-auto FastStaConstraints::phase(const FastStaContext& context, const std::string& name, FastStaTransition transition) -> double
-{
-  const auto* declaration = clock(context, name);
-  if (declaration != nullptr && declaration->waveform_ns.size() >= 2U) {
-    return declaration->waveform_ns.at(transition == FastStaTransition::kRise ? 0U : 1U);
-  }
-  return transition == FastStaTransition::kRise ? 0.0 : 0.5 * context.clock_period_ns;
-}
 auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* complete_source, const std::function<void(FastStaNodeId)>& record)
     -> std::optional<std::string>
 {
@@ -1279,67 +1222,9 @@ auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* 
   if (auto error = resolveCaseValues(context, complete_source); error.has_value()) {
     return error;
   }
-  // Invalid syntax or an incomplete gate model is a cell-model property.
-  // Keep actual case/sensitization evaluation in propagation, but do not repeat
-  // the identical validity check for every instance and every pin of a master.
-  const auto validate_model = [&](const FastStaNode& node) -> std::optional<std::string> {
-    const auto model = context.liberty_cell_by_master.find(node.cellMaster());
-    if (model == context.liberty_cell_by_master.end()) {
-      return std::nullopt;
-    }
-    const auto lookup = caseLookup(context, node.instName());
-    for (const auto& arc : model->second.timing_arcs) {
-      if (FastStaCondition::evaluate(arc.when, lookup) == FastStaLogicValue::kInvalid) {
-        return "invalid_liberty_when:" + node.name();
-      }
-    }
-    if (model->second.clock_gate && gateActive(context, node.instName(), *model->second.clock_gate) == FastStaLogicValue::kInvalid) {
-      return "invalid_liberty_clock_gate:" + node.name();
-    }
-    return std::nullopt;
-  };
-  const auto workers = !omp_in_parallel() && context.nodes.size() >= 65536U ? static_cast<int>(context.worker_count) : 1;
-  if (workers > 1) {
-    std::vector<std::unordered_map<std::string_view, FastStaNodeId>> first_models(workers);
-    std::vector<std::exception_ptr> errors(workers);
-#pragma omp parallel for schedule(static) num_threads(workers)
-    for (int shard = 0; shard < workers; ++shard) {
-      try {
-        const auto end = context.nodes.size() * (shard + 1U) / workers;
-        for (FastStaNodeId id = context.nodes.size() * shard / workers; id < end; ++id) {
-          first_models[shard].try_emplace(context.nodes[id].cellMaster(), id);
-        }
-      } catch (...) {
-        errors[shard] = std::current_exception();
-      }
-    }
-    std::unordered_set<std::string_view> seen;
-    std::vector<FastStaNodeId> first_nodes;
-    for (int shard = 0; shard < workers; ++shard) {
-      if (errors[shard]) {
-        std::rethrow_exception(errors[shard]);
-      }
-      for (const auto& [master, id] : first_models[shard]) {
-        if (seen.insert(master).second) {
-          first_nodes.push_back(id);
-        }
-      }
-    }
-    std::ranges::sort(first_nodes);
-    for (const auto id : first_nodes) {
-      if (auto error = validate_model(context.nodes[id])) {
-        return error;
-      }
-    }
-  } else {
-    std::unordered_set<std::string_view> seen;
-    for (const auto& node : context.nodes) {
-      if (seen.insert(node.cellMaster()).second) {
-        if (auto error = validate_model(node)) {
-          return error;
-        }
-      }
-    }
+  auto error = validateClockModels(context);
+  if (error.has_value()) {
+    return error;
   }
   for (const auto& [node_id, caps] : context.unconstrained_io_caps) {
     auto& node = context.editPreparedNode(node_id);

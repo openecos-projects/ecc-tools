@@ -38,6 +38,16 @@ auto hasState(unsigned mask, std::size_t index) -> bool
   return (mask & (1U << index)) != 0U;
 }
 
+auto applyEndpointOffset(const Branch& node, TimingValues& values) -> void
+{
+  if (!node.endpoint || node.virtual_delay_ns == 0.0F) {
+    return;
+  }
+  for (auto& value : values) {
+    value += static_cast<double>(node.virtual_delay_ns);
+  }
+}
+
 struct DriverWaveforms
 {
   icts::DriverTiming electrical;
@@ -806,11 +816,7 @@ auto ClockTreeModel::coupledSubtree(NodeId id, const CoupledArrival& arrival, bo
   TimingWindow result;
   if (node.endpoint) {
     auto shifted = arrival.values;
-    if (node.virtual_delay_ns != 0.0) {
-      for (auto& t : shifted) {
-        t += node.virtual_delay_ns;
-      }
-    }
+    applyEndpointOffset(node, shifted);
     result = {.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U};
     if (spatial) {
       for (std::size_t state = 2U; state < shifted.size(); ++state) {
@@ -875,11 +881,7 @@ auto ClockTreeModel::paddingSubtree(NodeId id, const PaddingArrival& arrival, bo
   PaddingWindowCache next{.revision = node.timing_revision, .arrival = arrival, .exposed = {}, .quiet = {}};
   if (node.endpoint) {
     auto shifted = arrival.values;
-    if (node.virtual_delay_ns != 0.0) {
-      for (auto& t : shifted) {
-        t += node.virtual_delay_ns;
-      }
-    }
+    applyEndpointOffset(node, shifted);
     next.exposed = {.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U};
     if (spatial) {
       next.quiet = next.exposed;
@@ -937,11 +939,7 @@ auto ClockTreeModel::coupledPaddingWindows(std::span<const NodeId> ids, std::vec
       if (spatial) {
         if (_nodes[parent].endpoint) {
           auto shifted = arrival.values;
-          if (_nodes[parent].virtual_delay_ns != 0.0) {
-            for (auto& t : shifted) {
-              t += _nodes[parent].virtual_delay_ns;
-            }
-          }
+          applyEndpointOffset(_nodes[parent], shifted);
           limit.include({.min = shifted, .max = shifted, .valid = arrival.valid, .endpoints = 1U}, arrival.route_delay);
         }
         for (const auto sibling : _nodes[parent].driverData().children) {

@@ -142,6 +142,7 @@ class Design
     kDeferRebuild,
   };
   auto clone(ClockGraphClone clock_graph = ClockGraphClone::kRebuild) const -> std::unique_ptr<Design>;
+  auto swap(Design& other) noexcept -> void;
 
   // Getter
   auto get_clocks() const -> std::vector<Clock*>;

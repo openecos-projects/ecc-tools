@@ -220,7 +220,33 @@ auto IsMacroClockSinkPin(idb::IdbPin* pin, idb::LibCell* lib_cell) -> bool
   }
   auto* term = pin->get_term();
   auto* lib_port = FindLibPort(lib_cell, pin);
-  return (term != nullptr && term->get_type() == idb::IdbConnectType::kClock) || (lib_port != nullptr && lib_port->isClock());
+  if (term != nullptr && term->get_type() == idb::IdbConnectType::kClock) {
+    return true;
+  }
+  if (lib_port != nullptr && lib_port->isClock()) {
+    return true;
+  }
+
+  const auto pin_name = TermName(pin);
+  if (lib_cell == nullptr || pin_name.empty()) {
+    return false;
+  }
+  for (const auto& arc_set : lib_cell->get_cell_arcs()) {
+    if (arc_set == nullptr) {
+      continue;
+    }
+    for (const auto& arc_holder : arc_set->get_arcs()) {
+      auto* arc = arc_holder.get();
+      if (arc == nullptr || arc->isDisableArc() != 0U || std::string(arc->get_src_port()) != pin_name) {
+        continue;
+      }
+      const auto type = arc->get_timing_type();
+      if (type == idb::LibArc::TimingType::kRisingEdge || type == idb::LibArc::TimingType::kFallingEdge || arc->isCheckArc() != 0U) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 auto CountDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net) -> ClockSinkStats

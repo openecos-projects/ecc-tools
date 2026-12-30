@@ -340,11 +340,11 @@ enum class FastStaLaunchRole : std::uint8_t
 };
 struct FastStaClockPathLimit
 {
-  std::size_t late_pin;
-  std::size_t early_pin;
+  std::size_t late_pin{};
+  std::size_t early_pin{};
   FastStaTransition late_edge;
   FastStaTransition early_edge;
-  double slack_at_zero_skew_ns;
+  double slack_at_zero_skew_ns{};
   FastStaTimingCheckKind kind = FastStaTimingCheckKind::kSetup;
   FastStaLaunchRole role = FastStaLaunchRole::kRegister;
   bool gate_check = false;
@@ -364,13 +364,13 @@ static_assert(sizeof(CompactLaunchMerge) == 24U);
 
 struct FastStaWindowCheck
 {
-  std::uint32_t launch_ref;
-  std::uint32_t capture;
-  double offset_ns;
+  std::uint32_t launch_ref{};
+  std::uint32_t capture{};
+  double offset_ns{};
   FastStaTimingCheckKind kind;
   FastStaTransition launch_edge;
   FastStaTransition capture_edge;
-  bool output_delay;
+  bool output_delay{};
   FastStaLaunchRole role = FastStaLaunchRole::kRegister;
   bool gate_check = false;
   bool asynchronous = false;
@@ -578,6 +578,8 @@ struct FastStaBuildResult
 {
   std::optional<FastStaContextId> context_id = std::nullopt;
   std::string failure_reason = "";
+  std::string diagnostic_code;
+  std::string diagnostic_message;
 
   auto ok() const -> bool { return context_id.has_value(); }
 };
@@ -604,6 +606,8 @@ enum class FastStaTimingStatus
 struct FastStaTimingSummary
 {
   FastStaTimingStatus status = FastStaTimingStatus::kNotRun;
+  std::string diagnostic_code;
+  std::string diagnostic_message;
   std::size_t node_count = 0U;
   std::size_t net_count = 0U;
   std::size_t relation_count = 0U;

@@ -73,15 +73,24 @@ auto buildFeatureSummary(const QorSummary& qor_summary) -> ecc_feature::CTSSumma
 
 auto buildOkStatus(std::string message, std::vector<std::string> diagnostics = {}) -> CTSStatus
 {
-  return CTSStatus{.code = CTSStatusCode::kOk, .message = std::move(message), .diagnostics = std::move(diagnostics)};
+  return CTSStatus{.code = CTSStatusCode::kOk, .machine_code = "ok", .message = std::move(message), .diagnostics = std::move(diagnostics)};
 }
 
 auto buildInputStatus(const DataManagerStatus& input_status) -> CTSStatus
 {
   if (input_status.ok()) {
+    if (input_status.message.find("no physical clock targets") != std::string::npos) {
+      return CTSStatus{.code = CTSStatusCode::kNoOp,
+                       .machine_code = input_status.message,
+                       .message = input_status.human_message.empty() ? input_status.message : input_status.human_message,
+                       .diagnostics = input_status.diagnostics};
+    }
     return buildOkStatus(input_status.message, input_status.diagnostics);
   }
-  return CTSStatus{.code = CTSStatusCode::kConfigError, .message = input_status.message, .diagnostics = input_status.diagnostics};
+  return CTSStatus{.code = CTSStatusCode::kConfigError,
+                   .machine_code = input_status.message,
+                   .message = input_status.human_message.empty() ? input_status.message : input_status.human_message,
+                   .diagnostics = input_status.diagnostics};
 }
 
 // Name the condition that stopped synthesis, so a caller that only sees the returned
@@ -138,7 +147,8 @@ auto CTSAPI::runCTS() -> CTSStatus
 {
   auto& api = getInst();
   if (!api._initialized) {
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kNotInitialized, .message = "CTS is not initialized.", .diagnostics = {}});
+    return api.setLastStatus(
+        CTSStatus{.code = CTSStatusCode::kNotInitialized, .machine_code = "not_initialized", .message = "CTS is not initialized.", .diagnostics = {}});
   }
 
   Monitor monitor;
@@ -150,13 +160,19 @@ auto CTSAPI::runCTS() -> CTSStatus
     if (synthesis.outcome == SynthesisOutcome::kNoOp) {
       logFlowRuntime(monitor);
       CTSLOG.info(Loc::current(), "Completed CTS flow with no work", monitor.getStatsInfo());
-      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kNoOp, .message = synthesis.no_op_reason, .diagnostics = {}});
+      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kNoOp,
+                                         .machine_code = synthesis.no_op_reason.empty() ? "no_op" : synthesis.no_op_reason,
+                                         .message = synthesis.no_op_reason,
+                                         .diagnostics = {}});
     }
     if (!synthesis.success || synthesis.outcome != SynthesisOutcome::kFinished) {
       logFlowRuntime(monitor);
       const auto reason = describeSynthesisFailure(synthesis);
       CTSLOG.warn(Loc::current(), "CTS flow failed during synthesis: ", reason, monitor.getStatsInfo());
-      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS synthesis failed: " + reason, .diagnostics = {}});
+      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError,
+                                         .machine_code = synthesis.failure_reason.empty() ? "synthesis_failed" : synthesis.failure_reason,
+                                         .message = "CTS synthesis failed: " + reason,
+                                         .diagnostics = {}});
     }
 
     // Unified synthesis completes its local optimization before publication.
@@ -164,7 +180,10 @@ auto CTSAPI::runCTS() -> CTSStatus
     if (!optimization.success) {
       const auto reason = optimization.reason.empty() ? std::string{"unspecified"} : optimization.reason;
       CTSLOG.warn(Loc::current(), "CTS flow failed during optimization: ", reason, monitor.getStatsInfo());
-      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS optimization failed: " + reason, .diagnostics = {}});
+      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError,
+                                         .machine_code = optimization.reason.empty() ? "optimization_failed" : optimization.reason,
+                                         .message = "CTS optimization failed: " + reason,
+                                         .diagnostics = {}});
     }
     ecc::replay::guarded([&] {
       ecc::replay::sample(
@@ -176,15 +195,18 @@ auto CTSAPI::runCTS() -> CTSStatus
     CTSLOG.info(Loc::current(), "CTS instantiation: wall_s=", instantiation_monitor.getElapsedSeconds(), ", cpu_s=", instantiation_monitor.getCPUSeconds());
     if (!instantiation.success) {
       CTSLOG.warn(Loc::current(), "CTS flow failed during instantiation: ", instantiation.failure_reason, monitor.getStatsInfo());
-      return api.setLastStatus(
-          CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS instantiation failed: " + instantiation.failure_reason, .diagnostics = {}});
+      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError,
+                                         .machine_code = instantiation.failure_reason.empty() ? "instantiation_failed" : instantiation.failure_reason,
+                                         .message = "CTS instantiation failed: " + instantiation.failure_reason,
+                                         .diagnostics = {}});
     }
     Monitor evaluation_monitor;
     const auto evaluation = Evaluation::run();
     CTSLOG.info(Loc::current(), "CTS evaluation: wall_s=", evaluation_monitor.getElapsedSeconds(), ", cpu_s=", evaluation_monitor.getCPUSeconds());
     if (!evaluation.summary.evaluation_ready) {
       CTSLOG.warn(Loc::current(), "CTS flow failed during evaluation", monitor.getStatsInfo());
-      return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS evaluation failed.", .diagnostics = {}});
+      return api.setLastStatus(
+          CTSStatus{.code = CTSStatusCode::kFlowError, .machine_code = "evaluation_not_ready", .message = "CTS evaluation failed.", .diagnostics = {}});
     }
 
     const auto& qor = CTSDM.getEvaluationState().summary;
@@ -214,13 +236,13 @@ auto CTSAPI::runCTS() -> CTSStatus
       CTSDM.markFailed();
     }
     CTSLOG.warn(Loc::current(), "CTS flow failed: ", ex.what());
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
+    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .machine_code = "exception", .message = ex.what(), .diagnostics = {}});
   } catch (const std::exception& ex) {
     if (DataManager::hasInst() && CTSDM.getState() >= CTSRunState::kSynthesisCommitted) {
       CTSDM.markFailed();
     }
     CTSLOG.warn(Loc::current(), "CTS flow threw an exception: ", ex.what());
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
+    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .machine_code = "exception", .message = ex.what(), .diagnostics = {}});
   }
 }
 
@@ -228,18 +250,22 @@ auto CTSAPI::report(const std::string& save_dir) -> CTSStatus
 {
   auto& api = getInst();
   if (!api._initialized) {
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kNotInitialized, .message = "CTS is not initialized.", .diagnostics = {}});
+    return api.setLastStatus(
+        CTSStatus{.code = CTSStatusCode::kNotInitialized, .machine_code = "not_initialized", .message = "CTS is not initialized.", .diagnostics = {}});
   }
   try {
     const auto report = Output::run(save_dir);
     return api.setLastStatus(report.success ? buildOkStatus("CTS reports emitted.")
-                                            : CTSStatus{.code = CTSStatusCode::kReportError, .message = "CTS report generation failed.", .diagnostics = {}});
+                                            : CTSStatus{.code = CTSStatusCode::kReportError,
+                                                        .machine_code = "report_generation_failed",
+                                                        .message = "CTS report generation failed.",
+                                                        .diagnostics = {}});
   } catch (const CtsError& ex) {
     CTSLOG.warn(Loc::current(), "CTS report failed: ", ex.what());
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kReportError, .message = ex.what(), .diagnostics = {}});
+    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kReportError, .machine_code = "exception", .message = ex.what(), .diagnostics = {}});
   } catch (const std::exception& ex) {
     CTSLOG.warn(Loc::current(), "CTS report threw an exception: ", ex.what());
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kReportError, .message = ex.what(), .diagnostics = {}});
+    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kReportError, .machine_code = "exception", .message = ex.what(), .diagnostics = {}});
   }
 }
 
@@ -270,7 +296,7 @@ auto CTSAPI::init(const std::string& config_file, const std::string& work_dir) -
   Logger::initInst();
   Monitor monitor;
   const auto handle_exception = [&](const char* message) {
-    auto status = CTSStatus{.code = CTSStatusCode::kConfigError, .message = message, .diagnostics = {}};
+    auto status = CTSStatus{.code = CTSStatusCode::kConfigError, .machine_code = "configuration_error", .message = message, .diagnostics = {}};
     if (DataManager::hasInst()) {
       status.diagnostics = CTSDM.getConfig().get_warnings();
     }
@@ -333,7 +359,8 @@ auto CTSAPI::outputSummaryResult() -> CTSSummaryResult
   const auto fail = [&api](std::string message) -> CTSSummaryResult {
     CTSLOG.warn(Loc::current(), "CTS outputSummary failed: ", message);
     return {
-        .status = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = std::move(message), .diagnostics = {}}),
+        .status
+        = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .machine_code = "output_failed", .message = std::move(message), .diagnostics = {}}),
         .summary = {},
     };
   };
@@ -355,7 +382,8 @@ auto CTSAPI::outputClockTimingResult() -> CTSClockTimingResult
   const auto fail = [&api](std::string message) -> CTSClockTimingResult {
     CTSLOG.warn(Loc::current(), "CTS outputClockTiming failed: ", message);
     return {
-        .status = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = std::move(message), .diagnostics = {}}),
+        .status
+        = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .machine_code = "output_failed", .message = std::move(message), .diagnostics = {}}),
         .clocks = {},
     };
   };
@@ -426,6 +454,71 @@ auto clockAnalysisName(FastStaClockGraphAnalysis analysis) -> std::string
   return analysis == FastStaClockGraphAnalysis::kEarly ? "early" : "late";
 }
 
+auto buildClockNetwork(const Clock& clock, const FastStaClockGraph& graph) -> CTSClockNetwork
+{
+  std::unordered_map<std::string, std::string> role_by_instance;
+  for (const auto& arc : clock.get_propagation_arcs()) {
+    if (arc.inst != nullptr) {
+      role_by_instance.emplace(arc.inst->get_name(), clockCellRoleName(arc.kind));
+    }
+  }
+  CTSClockNetwork network{.name = clock.get_clock_name(),
+                          .net_name = clock.get_clock_net_name(),
+                          .roots = graph.root_node_ids,
+                          .timing_available = graph.timing_available,
+                          .diagnostic = graph.diagnostic};
+  network.nodes.reserve(graph.nodes.size());
+  for (const auto& source : graph.nodes) {
+    CTSClockGraphNode node{.id = source.id,
+                           .name = source.name,
+                           .instance_name = source.instance_name,
+                           .pin_name = source.pin_name,
+                           .master = source.cell_master,
+                           .kind = clockPointKindName(source.kind),
+                           .x_dbu = source.location.x_dbu,
+                           .y_dbu = source.location.y_dbu,
+                           .position_valid = source.position_valid,
+                           .sink = source.sink,
+                           .inactive = source.inactive,
+                           .arrival_valid = source.arrival_ns.has_value(),
+                           .slew_valid = source.slew_ns.has_value(),
+                           .arrival_ns = source.arrival_ns.value_or(0.0),
+                           .slew_ns = source.slew_ns.value_or(0.0)};
+    const auto role = role_by_instance.find(source.instance_name);
+    if (role != role_by_instance.end()) {
+      node.cell_role = role->second;
+    } else if (source.kind == FastStaClockPointKind::kSource) {
+      node.cell_role = "source";
+    } else if (source.kind == FastStaClockPointKind::kSink) {
+      node.cell_role = "sink";
+    } else {
+      node.cell_role = "buffer";
+    }
+    node.timing_states.reserve(source.timing_states.size());
+    for (const auto& state : source.timing_states) {
+      node.timing_states.push_back(CTSClockGraphTimingState{.analysis = clockAnalysisName(state.analysis),
+                                                            .source_edge = clockTransitionName(state.source_transition),
+                                                            .local_edge = clockTransitionName(state.local_transition),
+                                                            .predecessor = state.predecessor_node_id,
+                                                            .arrival_ns = state.arrival_ns,
+                                                            .slew_ns = state.slew_ns,
+                                                            .arrival_valid = std::isfinite(state.arrival_ns),
+                                                            .slew_valid = std::isfinite(state.slew_ns)});
+    }
+    network.nodes.push_back(std::move(node));
+  }
+  network.edges.reserve(graph.edges.size());
+  for (const auto& source : graph.edges) {
+    network.edges.push_back(CTSClockGraphEdge{.from = source.from_node_id,
+                                              .to = source.to_node_id,
+                                              .cell_arc = source.cell_arc,
+                                              .negative_unate = source.negative_unate,
+                                              .net_name = source.net_name,
+                                              .cell_master = source.cell_master});
+  }
+  return network;
+}
+
 }  // namespace
 
 auto CTSAPI::outputClockGraph() -> CTSClockGraphResult
@@ -433,15 +526,18 @@ auto CTSAPI::outputClockGraph() -> CTSClockGraphResult
   auto& api = getInst();
   if (!api._initialized) {
     return {
-        .status = api.setLastStatus(
-            CTSStatus{.code = CTSStatusCode::kNotInitialized, .message = "CTS must be initialized before exporting the clock graph.", .diagnostics = {}}),
+        .status = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kNotInitialized,
+                                              .machine_code = "not_initialized",
+                                              .message = "CTS must be initialized before exporting the clock graph.",
+                                              .diagnostics = {}}),
         .graph = {},
     };
   }
   const auto fail = [&api](std::string message) -> CTSClockGraphResult {
     CTSLOG.warn(Loc::current(), "CTS outputClockGraph failed: ", message);
     return {
-        .status = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = std::move(message), .diagnostics = {}}),
+        .status
+        = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .machine_code = "output_failed", .message = std::move(message), .diagnostics = {}}),
         .graph = {},
     };
   };
@@ -461,73 +557,7 @@ auto CTSAPI::outputClockGraph() -> CTSClockGraphResult
         return fail("Unable to collect the graph for CTS clock '" + clock->get_clock_name() + "' on net '" + clock->get_clock_net_name() + "'.");
       }
 
-      std::unordered_map<std::string, std::string> role_by_instance;
-      for (const auto& arc : clock->get_propagation_arcs()) {
-        if (arc.inst != nullptr) {
-          role_by_instance.emplace(arc.inst->get_name(), clockCellRoleName(arc.kind));
-        }
-      }
-
-      CTSClockNetwork network;
-      network.name = clock->get_clock_name();
-      network.net_name = clock->get_clock_net_name();
-      network.timing_available = graph->timing_available;
-      network.diagnostic = graph->diagnostic;
-      network.roots = graph->root_node_ids;
-      network.nodes.reserve(graph->nodes.size());
-      for (const auto& source : graph->nodes) {
-        CTSClockGraphNode node;
-        node.id = source.id;
-        node.name = source.name;
-        node.instance_name = source.instance_name;
-        node.pin_name = source.pin_name;
-        node.master = source.cell_master;
-        node.kind = clockPointKindName(source.kind);
-        node.x_dbu = source.location.x_dbu;
-        node.y_dbu = source.location.y_dbu;
-        node.position_valid = source.position_valid;
-        node.sink = source.sink;
-        node.inactive = source.inactive;
-        node.arrival_valid = source.arrival_ns.has_value();
-        node.slew_valid = source.slew_ns.has_value();
-        node.arrival_ns = source.arrival_ns.value_or(0.0);
-        node.slew_ns = source.slew_ns.value_or(0.0);
-        if (const auto role = role_by_instance.find(source.instance_name); role != role_by_instance.end()) {
-          node.cell_role = role->second;
-        } else if (source.kind == FastStaClockPointKind::kSource) {
-          node.cell_role = "source";
-        } else if (source.kind == FastStaClockPointKind::kSink) {
-          node.cell_role = "sink";
-        } else {
-          node.cell_role = "buffer";
-        }
-        node.timing_states.reserve(source.timing_states.size());
-        for (const auto& state : source.timing_states) {
-          node.timing_states.push_back(CTSClockGraphTimingState{
-              .analysis = clockAnalysisName(state.analysis),
-              .source_edge = clockTransitionName(state.source_transition),
-              .local_edge = clockTransitionName(state.local_transition),
-              .predecessor = state.predecessor_node_id,
-              .arrival_ns = state.arrival_ns,
-              .slew_ns = state.slew_ns,
-              .arrival_valid = std::isfinite(state.arrival_ns),
-              .slew_valid = std::isfinite(state.slew_ns),
-          });
-        }
-        network.nodes.push_back(std::move(node));
-      }
-      network.edges.reserve(graph->edges.size());
-      for (const auto& source : graph->edges) {
-        network.edges.push_back(CTSClockGraphEdge{
-            .from = source.from_node_id,
-            .to = source.to_node_id,
-            .cell_arc = source.cell_arc,
-            .negative_unate = source.negative_unate,
-            .net_name = source.net_name,
-            .cell_master = source.cell_master,
-        });
-      }
-      result.clocks.push_back(std::move(network));
+      result.clocks.push_back(buildClockNetwork(*clock, *graph));
     }
     return {.status = buildOkStatus("CTS clock graph exported."), .graph = std::move(result)};
   } catch (const CtsError& ex) {

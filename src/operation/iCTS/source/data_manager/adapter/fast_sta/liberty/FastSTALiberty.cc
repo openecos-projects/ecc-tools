@@ -513,6 +513,12 @@ auto FastStaLiberty::extractReceiverCell(Wrapper& wrapper, const std::string& ce
   receiver.library_name = library.get_lib_name();
   receiver.cell_master = cell_master;
   applyWaveformConvention(receiver, library);
+  // A receiver-only record has no propagation tables, but it still needs to
+  // identify integrated clock gates so their latch-enable arcs are excluded
+  // from sequential trigger-edge inference.
+  if (lib_cell->isICG()) {
+    receiver.clock_gate.emplace();
+  }
   return receiver;
 }
 

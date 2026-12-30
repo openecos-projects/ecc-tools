@@ -44,6 +44,7 @@
 #include "constraints/ElectricalLimits.hh"
 #include "design/CellPlacement.hh"
 #include "geometry/Point.hh"
+#include "wire/ClockWireGeometry.hh"
 #include "wire/ClockWireTechnology.hh"
 
 namespace idb {
@@ -360,6 +361,7 @@ struct WrapperTimingGraph
 class Wrapper
 {
  public:
+  struct ClockRouteObstructionWork;
   Wrapper();
   ~Wrapper();
 
@@ -547,6 +549,12 @@ class Wrapper
   auto queryInstFenceRects(const std::string& inst_name) const -> std::optional<std::vector<Rect<int>>>;
 
  private:
+  auto prepareClockRouteObstructionWork(ClockRouteObstructionWork& work) const -> bool;
+  static auto collectClockRouteMacroObstructions(ClockRouteObstructionWork& work) -> void;
+  auto finalizeClockRouteObstructions(ClockRouteObstructionWork& work) const -> ClockRouteObstructions;
+  static auto isClockRouteMacro(idb::IdbInstance* inst) -> bool;
+  static auto collectClockRouteMacroMetal(ClockRouteObstructionWork& work, std::size_t index) -> void;
+
   class CtsClockReader;
   class CtsClockIdbWriter;
   friend class CtsClockReader;

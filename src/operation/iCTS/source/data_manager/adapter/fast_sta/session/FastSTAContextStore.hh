@@ -107,7 +107,7 @@ struct FastStaContextStore
     std::unordered_map<std::string, FastStaNodeId> inputs;
     std::unordered_map<std::string, FastStaNodeId> outputs;
     std::unordered_map<FastStaNodeId, std::vector<FastStaClockCellArc>> clock_cell_inputs;
-    std::unordered_map<FastStaNodeId, FastStaNodeId> clock_cell_outputs;
+    std::unordered_map<FastStaNodeId, FastStaClockOutputIds> clock_cell_outputs;
     std::unordered_map<std::string, bool> case_values;
     std::unordered_map<FastStaNodeId, std::array<std::array<double, 2U>, 2U>> io_caps;
     std::unordered_map<std::string, FastStaLibertyCell> clock_receiver_liberty_by_master;
@@ -129,6 +129,8 @@ struct FastStaContextStore
     std::shared_ptr<const FastStaClockOverlayMembership> clock_overlay_membership;
     std::vector<FastStaClockScope> clock_scopes;
     std::optional<std::size_t> active_clock_scope_index;
+    std::unordered_map<FastStaNodeId, std::vector<std::string>> clock_tags_by_node;
+    std::unordered_map<FastStaNodeId, std::array<double, 2U>> endpoint_insertion_delay_ns;
 
     explicit ClockTopologyState(const FastStaContext& context);
     void pruneUnchangedPreparation(const FastStaContext& context);
@@ -186,7 +188,7 @@ struct FastStaContextStore
   };
 
   std::shared_ptr<FastStaDriverResponseMemo> driver_response_memo;
-  std::vector<std::unique_ptr<FastStaContext>> contexts;
+  std::vector<std::shared_ptr<FastStaContext>> contexts;
   std::vector<bool> context_valid;
   struct ClockScopeHandle
   {

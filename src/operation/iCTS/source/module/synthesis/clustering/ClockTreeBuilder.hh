@@ -34,6 +34,10 @@ struct FastStaClockPathLimits;
 
 namespace icts::clustering {
 
+// Read a sequential receiver's required terminal transition without changing
+// the clock signal phase. Clock-gating latch arcs are intentionally ignored.
+auto clockLoadTriggerEdge(const FastStaLibertyCell* receiver) -> TriggerEdge;
+
 struct BoundaryArrivalWindow
 {
   double min_ns;

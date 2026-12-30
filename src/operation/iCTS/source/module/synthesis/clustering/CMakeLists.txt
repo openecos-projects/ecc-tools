@@ -2,6 +2,7 @@ add_library(
   icts_source_module_synthesis_clustering
   STATIC
   ClockTreeBuilder.cc
+  ClockLoadTrigger.cc
   ClusterInputPrep.cc
   ClusterLevel.cc
   ClusterSynthesizer.cc
@@ -10,6 +11,8 @@ add_library(
   DriverPlacement.cc
   RadialTopology.cc
   RootClosure.cc
+  RootClosureEscape.cc
+  RootClosureEscape.hh
   RootClosureBoundaryAlign.cc
   TreeMaterializer.cc
 )
@@ -29,4 +32,5 @@ target_link_libraries(
   icts_source_toolkit_monitor
 )
 
-target_include_directories(icts_source_module_synthesis_clustering PUBLIC ${ICTS_MODULE})
+target_include_directories(icts_source_module_synthesis_clustering PUBLIC ${ICTS_MODULE} ${PROJECT_SOURCE_DIR}/src
+                           ${PROJECT_SOURCE_DIR}/src/interface/tcl/tcl_engine)

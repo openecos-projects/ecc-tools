@@ -4,7 +4,9 @@ add_library(
   FastSTAClockGateResize.cc
   FastSTAClockGateResizeMeasurements.cc
   FastSTAClockPropagation.cc
+  FastSTAClockDiagnostics.cc
   FastSTAConstraints.cc
+  FastSTAConstraintHelpers.cc
   FastSTADmpCeff.cc
   FastSTADmpCeffEquations.cc
   FastSTADmpCeffShared.cc

@@ -51,6 +51,7 @@ class FastStaEvents
   {
     bool exempt = false;
     std::optional<double> budget;
+    double cycle_adjustment_ns = 0.0;
     std::size_t index = 0;
     const char* status = "sync";
   };
@@ -64,8 +65,13 @@ class FastStaEvents
     double adverse_clock_skew_ns;
   };
   static auto measure(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
-                      double requirement_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas, std::optional<double> budget = {})
-      -> RelationTiming;
+                      double requirement_ns, double cycle_adjustment_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas,
+                      std::optional<double> budget = {}) -> RelationTiming;
+  static auto measure(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
+                      double requirement_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas, std::optional<double> budget = {}) -> RelationTiming
+  {
+    return measure(context, check, data, capture, requirement_ns, 0.0, clock_deltas, budget);
+  }
   static auto relationIdentity(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition, const FastStaTimingPoint& data,
                                const FastStaTimingPoint& capture) -> std::string;
   static auto relation(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition, const FastStaTimingPoint& data,

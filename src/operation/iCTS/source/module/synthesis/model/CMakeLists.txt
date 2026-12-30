@@ -6,6 +6,7 @@ add_library(
   MacroCrossings.cc
   MacroCrossings.hh
   RouteEstimator.cc
+  RouteEstimatorVia.cc
   RouteEstimator.hh
   StageTimingModel.cc
   StageTimingModel.hh
