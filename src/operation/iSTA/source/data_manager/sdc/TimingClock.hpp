@@ -15,8 +15,6 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-#include "common/TimingValues.hpp"
-
 #include <cstddef>
 #include <map>
 #include <optional>
@@ -26,6 +24,7 @@
 #include <vector>
 
 #include "common/AnalysisType.hpp"
+#include "common/TimingValues.hpp"
 #include "common/TransType.hpp"
 
 namespace ista {
@@ -119,6 +118,7 @@ class TimingClock
   const std::string& get_comment() const { return _comment; }
   bool get_is_generated() const { return !_master_clock_name.empty(); }
   const std::optional<GeneratedClockDefinition>& get_generated_clock_definition() const { return _generated_clock_definition; }
+  const AnalysisEdgeValues& get_transition_map() const { return _transition_map; }
   AnalysisEdgeValues& get_transition_map() { return _transition_map; }
   double get_source_latency(AnalysisType analysis_type, ClockVariation variation, TransType trans_type) const
   {

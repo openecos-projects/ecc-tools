@@ -30,6 +30,17 @@ struct ReportEndpoint
   std::string name;
   std::string description;
 };
+struct PathSummary
+{
+  std::string analysis_type;
+  std::string check;
+  std::string launch_clock;
+  std::string capture_clock;
+  double slack;
+  double arrival;
+  double required;
+};
+
 class ReportPathContext
 {
  public:
@@ -40,6 +51,7 @@ class ReportPathContext
   bool isRegisterStartPoint(const std::string& pin_name);
   bool isRegisterEndPoint(const std::string& pin_name);
   bool isClockSourceStartPoint(const std::string& pin_name);
+  PathSummary summarize(TimingPath& path);
   ReportEndpoint startPoint(TimingPath& timing_path);
   ReportEndpoint endPoint(TimingPath& timing_path);
   bool shouldOutputTimingPoint(TimingPath& timing_path, TimingPathPoint& path_point, bool input_pins);

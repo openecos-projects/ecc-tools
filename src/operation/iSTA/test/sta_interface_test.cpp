@@ -67,6 +67,44 @@ struct DesignFixture
   }
 };
 
+static void checkSlackExport(STAInterface& sta)
+{
+  auto& groups = STADM.getDatabase().pathGroups();
+  auto& group = groups.emplace_back();
+  group.setName("async");
+  auto& paths = group.endpointPaths()["ff:RN"];
+  for (const auto check : {TimingCheckType::kRecovery, TimingCheckType::kRemoval, TimingCheckType::kClockGatingSetup, TimingCheckType::kClockGatingHold}) {
+    auto& path = paths.emplace_back();
+    path.set_start_point("in");
+    path.set_end_point("ff:RN");
+    path.set_clock_name("launch");
+    path.set_capture_clock_name("capture");
+    path.set_check_type(check);
+    path.set_analysis_type(check == TimingCheckType::kRecovery || check == TimingCheckType::kClockGatingSetup ? AnalysisType::kMax : AnalysisType::kMin);
+    path.set_path_delay(2.5);
+    path.set_required_time(3.);
+  }
+  paths.front().set_clock_name("");
+  auto storage = std::make_shared<TimingPathStorage>(std::make_shared<StringTable>());
+  TimingPathNode node;
+  node.arrival = 2.5;
+  node.arc_delay = 0.75;
+  paths.front().setTrace(storage, storage->append(node));
+  const auto rows = sta.exportSlackData();
+  require(rows.size() >= paths.size(), "missing retained paths");
+  const auto offset = rows.size() - paths.size();
+  require(rows[offset].launch_clock.empty(), "missing launch clock was invented during export");
+  require(rows[offset].check == "recovery" && rows[offset + 1].check == "removal" && rows[offset + 2].check == "clock_gating_setup"
+              && rows[offset + 3].check == "clock_gating_hold",
+          "slack export confused analysis mode with check type");
+  require(rows.back().analysis_type == "hold" && rows.back().path_group == "async" && rows.back().startpoint == "in" && rows.back().launch_clock == "launch"
+              && rows.back().capture_clock == "capture",
+          "path identity lost");
+  require(rows.back().arrival == 2.5 && rows.back().points.empty(), "summary arrival depended on an expanded trace");
+  require(paths.front().hasDeferredPoints() && rows[offset].points.at(0).arc_delay == 0.75, "slack export retained expanded points");
+  groups.pop_back();
+}
+
 int main()
 {
   setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
@@ -120,6 +158,7 @@ int main()
             "missing or invalid SDF");
   };
   check_sdf();
+  checkSlackExport(sta);
   const auto complete = sta.exportTimingData();
   require(complete.phase_calls
               == std::map<std::string, int64_t>{{"structural_preparation", 1},

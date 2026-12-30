@@ -38,12 +38,11 @@ bool isTimingReady();
 
 pybind11::dict staClockGraph();
 
-// Fidelity-harness channels [B] and [C] (plan §4.6): two JSON documents the
-// Python comparator parses. No verdict is produced here.
+void setSdcTraceEnabled(bool enabled);
 pybind11::str sdcTraceJson();
 pybind11::str sdcModelJson();
 
-// Per-path slack with its point decomposition (plan TA-1), as a list of dicts.
+// One dictionary per retained path, including all points.
 pybind11::list staSlack();
 
 }  // namespace python_interface

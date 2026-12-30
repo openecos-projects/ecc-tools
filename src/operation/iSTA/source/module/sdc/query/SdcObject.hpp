@@ -34,17 +34,6 @@ class SdcObject
   static void allowUnboundObjects(Tcl_Interp* interp, bool allow) { Tcl_SetAssocData(interp, "ista.sdc.unbound_objects", nullptr, allow ? interp : nullptr); }
   static bool allowsUnboundObjects(Tcl_Interp* interp) { return Tcl_GetAssocData(interp, "ista.sdc.unbound_objects", nullptr) != nullptr; }
 
-  // Fidelity capture (plan P1): size of the most recently resolved selector
-  // collection. The SDC trace records it as `resolved_count` for the command
-  // that fails on an empty selector (F4). -1 until a collection resolves.
-  static long& lastResolvedCountRef()
-  {
-    static thread_local long value = -1;
-    return value;
-  }
-  static long lastResolvedCount() { return lastResolvedCountRef(); }
-  static void recordResolvedCount(long count) { lastResolvedCountRef() = count; }
-
   static std::vector<Tcl_Obj*> collection(Tcl_Obj* object)
   {
     std::vector<Tcl_Obj*> result;
@@ -64,7 +53,6 @@ class SdcObject
         append(elements[index], false, depth + 1);
     };
     append(object, true, 0);
-    recordResolvedCount(static_cast<long>(result.size()));
     return result;
   }
 

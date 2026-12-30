@@ -52,36 +52,31 @@ unsigned TclSetClockLatency::exec()
   Database& database = STADM.getDatabase();
   std::vector<std::pair<QueryObjectType, std::string>> targets;
   std::set<std::string> selectors;
-  try {
-    targets = resolveClockTargets(interpreter(), database, getOptionObjects("objects"));
-    if (getOptionOrArg("-clock")->is_set_val()) {
-      for (const auto& [kind, name] : resolveClockTargets(interpreter(), database, getOptionObjects("-clock"), true))
-        selectors.insert(name);
-      for (const auto& [kind, name] : targets)
-        if (kind == QueryObjectType::kClock)
-          throw std::invalid_argument("-clock requires pin or port targets");
-    } else
-      selectors.insert("");
-    if (source) {
-      for (const auto& [kind, name] : targets) {
-        if (kind == QueryObjectType::kClock)
+  targets = resolveClockTargets(interpreter(), database, getOptionObjects("objects"));
+  if (getOptionOrArg("-clock")->is_set_val()) {
+    for (const auto& [kind, name] : resolveClockTargets(interpreter(), database, getOptionObjects("-clock"), true))
+      selectors.insert(name);
+    for (const auto& [kind, name] : targets)
+      if (kind == QueryObjectType::kClock)
+        throw std::invalid_argument("-clock requires pin or port targets");
+  } else
+    selectors.insert("");
+  if (source) {
+    for (const auto& [kind, name] : targets) {
+      if (kind == QueryObjectType::kClock)
+        continue;
+      bool is_source = false;
+      for (const auto& [clock_name, clock] : database.sdc().get_clock_map()) {
+        if (!selectors.contains("") && !selectors.contains(clock_name))
           continue;
-        bool is_source = false;
-        for (const auto& [clock_name, clock] : database.sdc().get_clock_map()) {
-          if (!selectors.contains("") && !selectors.contains(clock_name))
-            continue;
-          const bool matches = std::find(clock.get_source_list().begin(), clock.get_source_list().end(), name) != clock.get_source_list().end();
-          if (!matches && !selectors.contains(""))
-            throw std::invalid_argument("source latency target is not a source of clock " + clock_name);
-          is_source |= matches;
-        }
-        if (!is_source)
-          throw std::invalid_argument("source latency requires a clock source pin or port: " + name);
+        const bool matches = std::find(clock.get_source_list().begin(), clock.get_source_list().end(), name) != clock.get_source_list().end();
+        if (!matches && !selectors.contains(""))
+          throw std::invalid_argument("source latency target is not a source of clock " + clock_name);
+        is_source |= matches;
       }
+      if (!is_source)
+        throw std::invalid_argument("source latency requires a clock source pin or port: " + name);
     }
-  } catch (const std::exception& error) {
-    setTclError(error.what());
-    return 0;
   }
 
   const bool rise = getOptionOrArg("-rise")->is_set_val();

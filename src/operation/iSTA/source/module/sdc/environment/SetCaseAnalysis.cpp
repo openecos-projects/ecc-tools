@@ -74,8 +74,7 @@ unsigned TclSetCaseAnalysis::exec()
   auto& case_analysis_map = data_manager.getDatabase().sdc().get_case_analysis_map();
   const std::vector<std::string> objects = resolvePinTargets(interpreter(), data_manager.getDatabase(), getOptionObjects("objects"));
   if (objects.empty()) {
-    setTclError("set_case_analysis requires at least one pin or port object");
-    return 0;
+    throw EmptySelection("set_case_analysis requires at least one pin or port object");
   }
   for (const std::string& pin_name : objects) {
     case_analysis_map[pin_name] = *case_value;

@@ -39,29 +39,24 @@ unsigned TclSetPropagatedClock::exec()
     return 0;
   }
   Database& database = STADM.getDatabase();
-  try {
-    const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("clocks"));
-    for (const auto& [kind, name] : targets) {
-      if (kind == QueryObjectType::kClock) {
-        auto& clock = database.sdc().get_clock_map().at(name);
-        if (clock.get_source_list().empty()) {
-          warn("set_propagated_clock cannot be applied to virtual clock '" + name + "'");
-          continue;
-        }
-        clock.set_is_propagated(true);
-        clock.clear_network_latency();
-      } else {
-        auto& selectors = database.sdc().clockPinConstraints()[name];
-        selectors[""].propagated = true;
-        for (auto& [selector, value] : selectors) {
-          value.propagated = true;
-          value.network_latency.clear();
-        }
+  const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("clocks"));
+  for (const auto& [kind, name] : targets) {
+    if (kind == QueryObjectType::kClock) {
+      auto& clock = database.sdc().get_clock_map().at(name);
+      if (clock.get_source_list().empty()) {
+        warn("set_propagated_clock cannot be applied to virtual clock '" + name + "'");
+        continue;
+      }
+      clock.set_is_propagated(true);
+      clock.clear_network_latency();
+    } else {
+      auto& selectors = database.sdc().clockPinConstraints()[name];
+      selectors[""].propagated = true;
+      for (auto& [selector, value] : selectors) {
+        value.propagated = true;
+        value.network_latency.clear();
       }
     }
-  } catch (const std::exception& error) {
-    setTclError(error.what());
-    return 0;
   }
   return 1;
 }

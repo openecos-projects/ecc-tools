@@ -180,6 +180,49 @@ void testModelDump()
   require(!serialized.empty() && nlohmann::json::parse(serialized) == model, "model dump must round-trip through JSON");
 }
 
+void testRetainedSemantics()
+{
+  Database database;
+  auto& clock = database.sdc().get_clock_map()["generated"];
+  clock.set_master_clock_name("master");
+  clock.set_source_objects({"block:CK"});
+  clock.set_is_propagated(true);
+  clock.set_network_latency(AnalysisType::kMax, TransType::kFall, 0.0);
+  GeneratedClockDefinition definition;
+  definition.edges = {1., 3., 5.};
+  definition.edge_shifts = {0., 0.25, 0.};
+  definition.preinvert = true;
+  clock.set_generated_clock_definition(definition);
+  auto& exception = database.sdc().get_path_exception_list().emplace_back();
+  exception.set_type(TimingExceptionType::kMulticycle);
+  exception.set_setup_multiplier(3);
+  exception.set_setup_use_end_clock(false);
+  exception.set_hold_use_end_clock(true);
+  exception.set_from_trans_type(TransType::kRise);
+  exception.set_to_trans_type(TransType::kFall);
+
+  auto& input = database.sdc().get_port_constraint_map()["in"];
+  input.set_input_transition(AnalysisType::kMin, TransType::kFall, 0.25);
+  TimingDrivingCell driver;
+  driver.set_cell_name("BUF");
+  input.set_driving_cell(AnalysisType::kMax, TransType::kRise, driver);
+  const auto model = dumpSdcModel(database);
+  const auto& port = model.at("port_constraints").at("in");
+  require(port.at("input_transitions").at("min").at("fall") == 0.25, "fall transition lost");
+  require(port.at("driving_cells").at(0).at("cell") == "BUF", "driving cell lost");
+  const auto& kept = model.at("clocks").at("generated");
+  require(kept.at("source_objects").at(0) == "block:CK" && kept.at("propagated") == true, "clock boundary lost");
+  const auto& latency = kept.at("network_latency").at("max");
+  require(latency.at("fall") == 0.0 && !latency.contains("rise"), "explicit zero and unset latency were conflated");
+  const auto& generated = kept.at("generated");
+  require(generated.at("preinvert") == true && generated.at("edges") == *definition.edges && generated.at("edge_shifts") == *definition.edge_shifts,
+          "generated clock edge mapping lost");
+  require(generated.at("duty_cycle").is_null(), "missing duty cycle acquired a value");
+  const auto& path = model.at("path_exceptions").at(0);
+  require(path.at("setup_use_end_clock") == false && path.at("hold_use_end_clock") == true, "multicycle clock selection lost");
+  require(path.at("from_trans") == "rise" && path.at("to_trans") == "fall", "exception edge selection lost");
+}
+
 // Trace JSON: the projection the Python harness parses (plan P2). Asserts the
 // two facts a consumer must not confuse - mode is normal, and resolved_count
 // distinguishes "captured 0" (EMPTY_MATCH) from "not captured" (null).
@@ -266,6 +309,42 @@ void testReturnStopsTheFile()
   require(!trace.aborted, "return is not a failure");
 }
 
+void testExecutionBoundaries()
+{
+  const auto multiple = runFile("set_input_delay 0.5 -clock [get_clocks master_clk] [get_ports missing]\n");
+  expectRecord(multiple, 0, 1, "set_input_delay", trace_status::kRejected, trace_reason::kEmptyMatch);
+  require(recordAt(multiple, 0).resolved_count == 0, "failed port selection lost after clock query");
+  const auto spoof = runFile("error {invalid command name fake}\n");
+  expectRecord(spoof, 0, 1, "error", trace_status::kRejected, trace_reason::kExecutionError);
+  const auto option = runFile("create_clock -period\n");
+  expectRecord(option, 0, 1, "create_clock", trace_status::kRejected, trace_reason::kOptionUnsupported);
+  const auto caught = runFile("catch {set_load 0.2 [get_ports missing]}\nerror {requires a non-empty collection}\n");
+  expectRecord(caught, 1, 2, "error", trace_status::kRejected, trace_reason::kExecutionError);
+  require(recordAt(caught, 1).resolved_count == -1, "caught selector escaped its command");
+  std::ofstream("empty.sdc") << "set_input_delay 0.5 -clock master_clk [get_ports missing]\n";
+  const auto nested = runFile("source empty.sdc\n");
+  expectRecord(nested, 1, 1, "set_input_delay", trace_status::kRejected, trace_reason::kEmptyMatch);
+  require(recordAt(nested, 1).resolved_count == 0 && recordAt(nested, 0).resolved_count == -1, "source inherited child selector");
+  const auto failure = runFile("error boom\n");
+  expectRecord(failure, 0, 1, "error", trace_status::kRejected, trace_reason::kExecutionError);
+  std::ofstream("unreached.sdc") << "set x {";
+  int code = TCL_ERROR;
+  const auto early = runFile("return\nsource unreached.sdc\n", &code);
+  require(code == TCL_OK && !early.aborted && early.records.size() == 2, "unexecuted source changed the trace");
+  const auto dynamic = runFile("set stop [join {ret urn} {}]\n$stop\nset skipped 1\n");
+  require(recordAt(dynamic, 2).execution_status != trace_status::kApplied, "computed return did not stop trace");
+  const auto comments = runFile("# heading\n\n  set a 1\nunknown_sdc_command\n");
+  expectRecord(comments, 0, 3, "set", trace_status::kApplied, trace_reason::kNone);
+  require(recordAt(comments, 0).source_offset == 13, "offset includes leading trivia");
+  expectRecord(comments, 1, 4, "unknown_sdc_command", trace_status::kRejected, trace_reason::kNoHandler);
+  std::ofstream("guard.sdc") << "if {[info exists loaded]} {return}\nset loaded 1\nsource guard.sdc\n";
+  const auto guarded = runFile("set nested guard.sdc\nsource $nested\nset after 1\n", &code);
+  require(code == TCL_OK && !guarded.aborted && guarded.records.size() == 9, "guarded source was not traced in execution order");
+  expectRecord(guarded, 8, 3, "set", trace_status::kApplied, trace_reason::kNone);
+  const auto malformed = runFile("unknown_sdc_command\nset x {\n");
+  expectRecord(malformed, 0, 1, "unknown_sdc_command", trace_status::kRejected, trace_reason::kNoHandler);
+}
+
 // F8 - two commands on one line, the first failing. Tcl reports a line, not a
 // command, so the trace must not guess which one failed: it locates both by
 // ordinal and offset and leaves both UNKNOWN.
@@ -318,16 +397,10 @@ void testNestedSourceFailureIsAttributedInOrder()
   }
   const SdcTrace trace = runFile("set_load 0.2 [get_ports reset]\nsource sdc_trace_nested.sdc\nset_load 0.8 [get_ports in]\n", nullptr);
   require(trace.aborted, "a failing nested command must abort the load");
-  const SdcTraceRecord& nested_bad = recordAt(trace, 2);
-  // The outer `source` and the nested failure share the reported line 2, so Tcl
-  // cannot say which of them failed. What the trace does prove is the ordering:
-  // the outer command before it ran, and nothing after it did.
-  require(nested_bad.execution_status == trace_status::kUnknown, "an unattributable nested failure must not be blamed on a command");
-  // The outer `source` and the nested failure share reported line 2, so the trace
-  // says which of them failed cannot be shown - and says so instead of picking.
-  require(recordAt(trace, 1).execution_status == trace_status::kUnknown, "an unattributable candidate must not be called APPLIED");
-  require(recordAt(trace, 1).uncertainty == trace_uncertainty::kNestedSource, "the ambiguity must name its cause");
-  // The command before the ambiguity provably ran, and nothing after it did.
+  // The source callback sees the child error before Tcl restores the parent line.
+  require(recordAt(trace, 1).execution_status == trace_status::kRejected, "source should propagate the nested failure");
+  expectRecord(trace, 2, 1, "set_load", trace_status::kApplied, trace_reason::kNone);
+  expectRecord(trace, 3, 2, "unknown_nested_command", trace_status::kRejected, trace_reason::kNoHandler);
   require(recordAt(trace, 0).execution_status == trace_status::kApplied, "the command before the failure provably ran");
   require(recordAt(trace, 4).execution_status == trace_status::kNotExecuted, "the rest of the nested file never ran");
   require(recordAt(trace, 5).execution_status == trace_status::kNotExecuted, "the outer command after source never ran");
@@ -365,6 +438,7 @@ void testTraceChangesNothingForCallers()
     SdcCommand::setTraceEnabled(false);
     interpreter.evalString(item.script);
     const int off_code = interpreter.evalString(item.script);
+    require(!interpreter.getTrace().enabled && interpreter.getTrace().records.empty(), "disabled trace retained a prior evaluation");
     const std::string off_result = Tcl_GetStringResult(interpreter.getInterp());
     const std::string off_errors = describeErrors(interpreter.getErrors());
     const std::string off_model = dumpSdcModel(STADM.getDatabase()).dump();
@@ -418,6 +492,8 @@ int main()
   sdc::registerSdcCommands(SdcCommand::getInst());
   int status = 0;
   try {
+    require(!SdcCommand::isTraceEnabled(), "tracing must be opt-in");
+    SdcCommand::setTraceEnabled(true);
     buildDesign();
     testGeneratedClock();
     testMulticycle();
@@ -425,9 +501,11 @@ int main()
     testEmptySelector();
     testPartialApplication();
     testModelDump();
+    testRetainedSemantics();
     testTraceJson();
     testFalseIfBranch();
     testReturnStopsTheFile();
+    testExecutionBoundaries();
     testSameLineFailureIsNotGuessed();
     testNestedSourceKeepsItsOwnCoordinates();
     testNestedSourceFailureIsAttributedInOrder();

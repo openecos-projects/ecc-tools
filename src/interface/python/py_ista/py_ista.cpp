@@ -177,6 +177,11 @@ pybind11::dict staClockGraph()
   return result;
 }
 
+void setSdcTraceEnabled(bool enabled)
+{
+  ista::STAInterface::setSdcTraceEnabled(enabled);
+}
+
 pybind11::str sdcTraceJson()
 {
   return pybind11::str(STAI.exportSdcTraceJson());
@@ -191,10 +196,15 @@ pybind11::list staSlack()
 {
   namespace py = pybind11;
   py::list rows;
-  for (const ista::TimingSlackData& path : STAI.exportSlackData()) {
+  STAI.visitSlackData([&](ista::TimingSlackData&& path) {
     py::dict row;
     row["endpoint"] = path.endpoint;
     row["check"] = path.check;
+    row["analysis_type"] = path.analysis_type;
+    row["path_group"] = path.path_group;
+    row["startpoint"] = path.startpoint;
+    row["launch_clock"] = path.launch_clock;
+    row["capture_clock"] = path.capture_clock;
     row["slack_ns"] = path.slack;
     row["required_ns"] = path.required;
     row["arrival_ns"] = path.arrival;
@@ -210,7 +220,7 @@ pybind11::list staSlack()
     }
     row["points"] = std::move(points);
     rows.append(std::move(row));
-  }
+  });
   return rows;
 }
 

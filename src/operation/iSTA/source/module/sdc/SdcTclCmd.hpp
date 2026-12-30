@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "ScriptEngine.hh"
+#include "SdcError.hpp"
 #include "query/SdcObject.hpp"
 
 namespace ista::sdc {
@@ -97,6 +98,14 @@ int executeTclCommand(ClientData client_data, Tcl_Interp* interp, int objc, Tcl_
   try {
     Command command(Tcl_GetString(objv[0]), client_data);
     return command.execute(interp, objc, objv);
+  } catch (const EmptySelection& error) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(error.what(), -1));
+    Tcl_SetErrorCode(interp, kErrorDomain, EmptySelection::code, Tcl_GetString(objv[0]), nullptr);
+    return TCL_ERROR;
+  } catch (const InvalidOption& error) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(error.what(), -1));
+    Tcl_SetErrorCode(interp, kErrorDomain, InvalidOption::code, Tcl_GetString(objv[0]), nullptr);
+    return TCL_ERROR;
   } catch (const std::exception& error) {
     Tcl_SetObjResult(interp, Tcl_NewStringObj(error.what(), -1));
     return TCL_ERROR;
