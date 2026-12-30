@@ -19,6 +19,7 @@ target_include_directories(ircx_itf_model INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}
 
 add_library(ircx_itf_parser STATIC
   src/Reader.cpp src/Builder.cpp src/ConductorBuilder.cpp src/DielectricBuilder.cpp src/ViaBuilder.cpp
+  src/PatternBuilder.cpp src/ConductorGeometry.cpp src/CoverageBuilder.cpp src/TsvBuilder.cpp
   src/TableBuilder.cpp src/ThicknessModelBuilder.cpp src/Defaults.cpp src/StackResolver.cpp
   src/syntax/Syntax.cpp ${BISON_IRCXItfGrammar_OUTPUTS} ${FLEX_IRCXItfScanner_OUTPUTS})
 target_link_libraries(ircx_itf_parser PUBLIC ircx_itf_model)

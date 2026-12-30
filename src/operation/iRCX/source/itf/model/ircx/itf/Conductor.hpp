@@ -48,6 +48,58 @@ enum class WireResistanceModel
   kResistivityByWidthThickness
 };
 
+struct GapGeometry
+{
+  double spacing;
+  double width;
+  double thickness;
+  double bottom_height;
+};
+
+struct DielectricFill : GapGeometry
+{
+  double side_tangent;
+  double er;
+};
+
+struct MetalFill
+{
+  enum class Type
+  {
+    kGrounded,
+    kFloating
+  };
+  double ratio;
+  double width;
+  double spacing;
+  Type type = Type::kGrounded;
+};
+
+struct IldVariation
+{
+  std::string dielectric;
+  Table2D thickness_changes;
+};
+
+struct LineEndWidth
+{
+  double width;
+  Table2D extension;
+};
+
+struct LineEndExtension
+{
+  Orientation orientation;
+  std::optional<double> via_enclosure_distance;
+  MaskTables<std::vector<LineEndWidth>> widths;
+};
+
+struct CutEndExtension
+{
+  Orientation orientation;
+  MaskTables<Table1D> extensions;
+};
+
 struct Conductor
 {
   struct Temperature
@@ -88,6 +140,17 @@ struct Conductor
   std::vector<EtchTable> etch_tables;
   std::vector<EtchTable> thickness_change_tables;
   std::optional<ThicknessPolynomial> thickness_polynomial;
+  std::optional<Table2D> side_tangent_by_si_width_spacing;
+  std::optional<IldVariation> ild_variation;
+  std::vector<GapGeometry> air_gaps;
+  std::vector<DielectricFill> dielectric_fill;
+  std::optional<Table2D> dielectric_fill_emulation;
+  std::optional<MetalFill> metal_fill;
+  std::optional<LineEndExtension> line_end_extension;
+  std::optional<CutEndExtension> cut_end_extension;
+  std::optional<double> bottom_dielectric_er;
+  std::optional<double> bottom_dielectric_thickness;
+  std::string linked_to;
   std::vector<EvaluationIssue> evaluation_issues;
 };
 

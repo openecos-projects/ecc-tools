@@ -254,6 +254,38 @@ std::vector<Test> processInputTests()
              throw std::runtime_error("invalid mapping_file config was accepted: " + name);
          }
        }},
+      {"via coverage cannot fall back to scalar resistance during extraction",
+       [] {
+         for (const std::string entry :
+              {"RPV_VS_COVERAGE {VIA_SIZE {.1 .1} COV_X {.2} COV_Y {.2} VALUES {3}}", "RPV_VS_SI_COVERAGE {VIA_SIZE {.1 .1} COV_X {.2} COV_Y {.2} VALUES {3}}",
+               "VIA_COVERAGE {VIA_SIZE (.1 .2 .1 .2) {MODE {LANDING (0 0 0 0 0 0) COVERAGE (0 0 0 0 0 0)}}}"}) {
+           ResistanceFixture fixture;
+           fixture.loadInput("VIA via1 {AREA=.01 RPV=4 " + entry + "}");
+           fixture.addGeometry(true, 100, 100);
+           bool failed = false;
+           try {
+             fixture.extractAndExpect(4.0);
+           } catch (const std::runtime_error& error) {
+             failed = std::string(error.what()).find(entry.substr(0, entry.find(' '))) != std::string::npos;
+           }
+           require(failed, "ignored via coverage during resistance extraction");
+         }
+       }},
+      {"resistance extraction rejects missing wire mask assignments",
+       [] {
+         ResistanceFixture fixture;
+         fixture.loadInput(
+             "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12 ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY "
+             "{NUMBER_OF_MASKS=1 MASKS(1,1) {WIDTHS {.1} SPACINGS {.1} VALUES {.01}}}}");
+         bool failed = false;
+         try {
+           fixture.addGeometry();
+           fixture.extractAndExpect(.6);
+         } catch (const std::runtime_error& error) {
+           failed = std::string(error.what()).find("ETCH_VS_WIDTH_AND_SPACING") != std::string::npos;
+         }
+         require(failed, "ignored mask-dependent resistance");
+       }},
       {"deferred via model fails cleanly during extraction",
        [] {
          ResistanceFixture fixture;

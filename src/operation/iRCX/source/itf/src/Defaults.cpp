@@ -7,7 +7,7 @@ namespace ircx::itf::detail {
 Status applyDefaults(Technology& model, const Document& document)
 {
   const auto& globals = model.globals;
-  std::size_t conductor_index = 0, via_index = 0, dielectric_index = 0;
+  std::size_t conductor_index = 0, via_index = 0, dielectric_index = 0, tsv_index = 0;
   for (const auto& field : document) {
     if (field.key == "CONDUCTOR") {
       auto& conductor = model.conductors[conductor_index++];
@@ -22,6 +22,10 @@ Status applyDefaults(Technology& model, const Document& document)
       auto& temperature = model.vias[via_index++].temperature;
       if (!temperature.has_explicit_t0)
         temperature.nominal_c = globals.temperature_c;
+    } else if (field.key == "TSV") {
+      auto& tsv = model.tsvs[tsv_index++];
+      if (!find(field, "T0"))
+        tsv.nominal_c = globals.temperature_c;
     } else if (field.key == "DIELECTRIC") {
       auto& dielectric = model.dielectrics[dielectric_index++];
       if (dielectric.mode == DepositionMode::kTopOfChip) {

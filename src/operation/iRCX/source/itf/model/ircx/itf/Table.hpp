@@ -21,6 +21,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ircx::itf {
@@ -114,10 +115,36 @@ struct Table2D
   }
 };
 
+enum class Orientation
+{
+  kHorizontal,
+  kVertical
+};
+
+using MaskPair = std::pair<unsigned, unsigned>;
+
+template <class T>
+struct MaskGroup
+{
+  // An empty selection denotes the single table of an uncolored layer.
+  std::vector<MaskPair> pairs;
+  T data;
+};
+
+template <class T>
+struct MaskTables
+{
+  unsigned count = 0;
+  std::vector<MaskGroup<T>> groups;
+};
+
 struct EtchTable
 {
   EffectDomain effect = EffectDomain::kBoth;
   Table2D table;
+  std::optional<Orientation> orientation = std::nullopt;
+  MaskTables<Table2D> masks = {};
+  bool from_top = false;
 };
 
 struct ViaEtchTable
@@ -133,11 +160,20 @@ struct ViaEtch
   double width = 0.0;
 };
 
+// Some models still have a well-defined nominal cross section. Their constraints
+// must be enforced when the geometry is consumed for extraction.
+enum class EvaluationStage
+{
+  kNominalStack,
+  kExtraction
+};
+
 struct EvaluationIssue
 {
   std::string field;
   EffectDomain effect = EffectDomain::kBoth;
   std::string message;
+  EvaluationStage stage = EvaluationStage::kNominalStack;
 };
 
 }  // namespace ircx::itf

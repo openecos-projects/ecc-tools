@@ -30,6 +30,10 @@ struct FieldStack
 
   // Contiguous, non-overlapping, equal-er-merged planar dielectric slabs (um)
   std::vector<sfs::DielectricLayer> dielectric_layers;
+  // Nominal identity remains available independently of extraction limitations.
+  std::optional<std::string> capacitance_issue;  // Wires and the dielectric stack.
+  std::optional<std::string> resistance_issue;
+  std::optional<std::string> via_capacitance_issue;  // Additional check for solvers that model via geometry.
 
   const FieldLayer* findRoutingByDesignIdx(int32_t design_idx) const noexcept
   {

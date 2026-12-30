@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "ircx/itf/Table.hpp"
+
 namespace ircx::itf {
 
 struct LayerRef
@@ -12,7 +14,8 @@ struct LayerRef
   {
     kConductor,
     kDielectric,
-    kVia
+    kVia,
+    kTsv
   };
   Kind kind;
   std::size_t index;
@@ -43,6 +46,7 @@ struct NominalStack
   std::vector<std::size_t> dielectric_deposition_order;
   std::vector<Elevation> conductors;
   std::vector<ViaElevation> vias;
+  std::vector<EvaluationIssue> evaluation_issues;
 };
 
 }  // namespace ircx::itf

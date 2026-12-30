@@ -14,6 +14,7 @@
 #include "ircx/itf/Conductor.hpp"
 #include "ircx/itf/Table.hpp"
 #include "ircx/process/SpatialEvaluator.hpp"
+#include "ircx/process/Evaluator.hpp"
 
 namespace ircx::field_solver {
 
@@ -202,6 +203,10 @@ bool hasCapacitiveEtchTables(const itf::Conductor* conductor)
 
 LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& stack, int32_t corner_idx)
 {
+  if (stack.capacitance_issue)
+    throw std::runtime_error("LayoutSceneBuilder: " + *stack.capacitance_issue);
+  if (stack.via_capacitance_issue)
+    throw std::runtime_error("LayoutSceneBuilder: " + *stack.via_capacitance_issue);
   LayoutData& layout_data = database.get_layout_data();
   TopoPool& topo_pool = database.get_topo_pool();
 
@@ -218,6 +223,10 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
       (corner_idx >= 0 && corner_idx < static_cast<int32_t>(corner_list.size()))
           ? &corner_list[static_cast<std::size_t>(corner_idx)]
           : nullptr;
+  if (active_corner && active_corner->get_process_technology()) {
+    if (auto status = process::validateProcessEvaluation(*active_corner->get_process_technology(), itf::EffectDomain::kCapacitance); !status)
+      throw std::runtime_error("LayoutSceneBuilder: " + status.error);
+  }
   auto& etch_pool = database.get_corner_net_etch_profile_pool();
   const bool has_etch_pool =
       (active_corner != nullptr && corner_idx < etch_pool.get_corner_num() &&

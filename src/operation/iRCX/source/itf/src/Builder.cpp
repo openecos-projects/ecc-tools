@@ -46,7 +46,7 @@ Result<double> finiteValue(const Quantity& quantity, const Field& field)
 }
 Result<double> scalar(const Field& field)
 {
-  if (field.values.size() != 1 || field.reference || !field.children.empty() || !field.modifiers.empty())
+  if (field.is_tuple || field.is_block || field.values.size() != 1 || field.reference || !field.children.empty() || !field.modifiers.empty())
     return fail(field, "invalid_value", "expected one numeric value for " + field.key);
   return finiteValue(field.values.front(), field);
 }
@@ -61,9 +61,10 @@ void ignored(const Field& field, std::vector<Diagnostic>& diagnostics)
   diagnostics.push_back(
       {Severity::kWarning, "unused_metadata", {}, field.position, field.position, field.key, field.key + " is not used by the current evaluator"});
 }
-void deferEvaluation(const Field& field, EffectDomain effect, std::string message, std::vector<EvaluationIssue>& issues, std::vector<Diagnostic>& diagnostics)
+void deferEvaluation(const Field& field, EffectDomain effect, std::string message, std::vector<EvaluationIssue>& issues, std::vector<Diagnostic>& diagnostics,
+                     EvaluationStage stage)
 {
-  issues.push_back({field.key, effect, std::move(message)});
+  issues.push_back({field.key, effect, std::move(message), stage});
   diagnostics.push_back(
       {Severity::kWarning, "unevaluated_model", {}, field.position, field.position, field.key, field.key + " was validated but " + issues.back().message});
 }
@@ -183,26 +184,43 @@ Result<ProcessInfo> readProcessInfo(const Document& document, std::size_t start)
   return ProcessInfo{std::move(*foundry), *node, std::move(*type), *version, std::move(*corner)};
 }
 
+bool validLayerName(std::string_view name)
+{
+  const auto letter = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+  return !name.empty() && letter(name.front()) && std::ranges::all_of(name, [&](char c) { return letter(c) || (c >= '0' && c <= '9') || c == '_'; });
+}
+
 Status addLayer(Technology& model, const Field& field, bool strict, std::vector<Diagnostic>& diagnostics)
 {
   using Kind = LayerRef::Kind;
+  if (strict) {
+    for (const auto& property : field.children)
+      if (property.key.starts_with("GATE_TO_") || property.key == "ETCH_VS_CONTACT_AND_GATE_SPACINGS")
+        return fail(property, "unknown_field", "unsupported gate-level field " + property.key);
+  }
   if (field.key == "CONDUCTOR") {
     if (strict && (!find(field, "WMIN") || !find(field, "SMIN")))
       return fail(field, "missing_field", "conductor requires WMIN and SMIN");
-    auto conductor = buildConductor(field, diagnostics);
+    auto conductor = buildConductor(field, strict, model.globals.reference_direction, diagnostics);
     if (!conductor)
       return conductor.error;
     model.declaration_order.push_back({Kind::kConductor, model.conductors.size()});
     model.conductors.push_back(std::move(*conductor));
   } else if (field.key == "DIELECTRIC") {
-    auto dielectric = buildDielectric(field);
+    auto dielectric = buildDielectric(field, strict, diagnostics);
     if (!dielectric)
       return dielectric.error;
     model.declaration_order.push_back({Kind::kDielectric, model.dielectrics.size()});
     model.dielectrics.push_back(std::move(*dielectric));
+  } else if (field.key == "TSV") {
+    auto tsv = buildTsv(field, diagnostics);
+    if (!tsv)
+      return tsv.error;
+    model.declaration_order.push_back({Kind::kTsv, model.tsvs.size()});
+    model.tsvs.push_back(std::move(*tsv));
   } else {
-    if (strict && (!find(field, "FROM") || !find(field, "TO") || !find(field, "AREA")))
-      return fail(field, "missing_field", "via requires FROM, TO and AREA");
+    if (strict && (!find(field, "FROM") || !find(field, "TO") || (!find(field, "AREA") && !find(field, "RPV_VS_AREA"))))
+      return fail(field, "missing_field", "via requires FROM, TO and AREA or RPV_VS_AREA");
     auto via = buildVia(field, diagnostics);
     if (!via)
       return via.error;
@@ -216,12 +234,22 @@ Status addLayer(Technology& model, const Field& field, bool strict, std::vector<
 Result<Technology> buildTechnology(const Document& document, const ParseOptions& options, std::vector<Diagnostic>& diagnostics)
 {
   Technology model;
+  // Directional geometry can precede its global reference in an abbreviated file.
+  for (const auto& field : document) {
+    if (field.key == "REFERENCE_DIRECTION") {
+      if (auto status = readGlobal(field, model.globals); !status)
+        return status.error;
+      break;
+    }
+  }
   std::set<std::string> layers, globals;
   for (std::size_t i = 0; i < document.size(); ++i) {
     const auto& field = document[i];
-    if (isOneOf(field.key, {"CONDUCTOR", "DIELECTRIC", "VIA"})) {
+    if (isOneOf(field.key, {"CONDUCTOR", "DIELECTRIC", "VIA", "TSV"})) {
       if (field.name.empty())
         return fail(field, "invalid_layer", "layer name must not be empty");
+      if (options.strict && !validLayerName(field.name))
+        return fail(field, "invalid_layer", "layer name must match [A-Za-z][A-Za-z0-9_]*");
       if (!layers.insert(field.name).second)
         return fail(field, "duplicate_layer", "duplicate layer " + field.name);
       auto status = addLayer(model, field, options.strict, diagnostics);
@@ -240,8 +268,10 @@ Result<Technology> buildTechnology(const Document& document, const ParseOptions&
     } else {
       if (!globals.insert(field.key).second)
         return fail(field, "duplicate_field", "duplicate " + field.key);
-      if (auto status = readGlobal(field, model.globals); !status)
-        return status.error;
+      if (field.key != "REFERENCE_DIRECTION") {
+        if (auto status = readGlobal(field, model.globals); !status)
+          return status.error;
+      }
     }
   }
   if (model.conductors.empty() && model.vias.empty())

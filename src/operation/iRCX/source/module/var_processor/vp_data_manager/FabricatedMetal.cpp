@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "LayoutMetal.hpp"
+#include "ircx/process/Evaluator.hpp"
 
 #include <algorithm>
 #include <boost/icl/interval_set.hpp>
@@ -190,6 +191,8 @@ process::Result<MetalDensity> buildFabricatedMetalDensity(std::span<const Densit
 {
   if (effect != itf::EffectDomain::kResistance && effect != itf::EffectDomain::kCapacitance)
     return std::string("fabricated metal density requires one process domain");
+  if (const auto* issue = process::findEvaluationIssue(conductor.evaluation_issues, effect))
+    return "cannot evaluate density on " + conductor.name + ": " + issue->field + ": " + issue->message;
   const double scalar = conductor.etch + (effect == itf::EffectDomain::kResistance ? conductor.resistive_only_etch
                                                                                          : conductor.capacitive_only_etch);
   const auto& tables = conductor.etch_tables;

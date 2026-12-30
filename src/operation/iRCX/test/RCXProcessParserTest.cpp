@@ -44,6 +44,30 @@ void rejected(const std::string& text, const std::string& code = {})
     require(found, "expected diagnostic " + code + ", got " + result.diagnostics.front().code);
   }
 }
+
+const std::string header = "TECHNOLOGY=Stack REFERENCE_DIRECTION=VERTICAL ";
+const std::string metal = "CONDUCTOR M {THICKNESS=.2 WMIN=.1 SMIN=.1 RPSQ=1 ";
+const std::string grid = "{WIDTHS {.1 .2} SPACINGS {.1 .3} VALUES {.01 .02 .03 .04}}";
+
+itf::Technology validated(const std::string& text, std::initializer_list<std::string_view> deferred = {})
+{
+  auto result = itf::parse(header + text, {.strict = true});
+  if (!result)
+    throw std::runtime_error(result.diagnostics.back().message + " in " + text);
+  for (auto field : deferred) {
+    bool found = false;
+    for (const auto& diagnostic : result.diagnostics)
+      found |= diagnostic.severity == itf::Severity::kWarning && diagnostic.code == "unevaluated_model" && diagnostic.field_path == field;
+    require(found, "missing deferral for " + std::string(field));
+  }
+  return std::move(*result.technology);
+}
+
+void rejectStrict(const std::string& text)
+{
+  const auto result = itf::parse(header + text, {.strict = true});
+  require(!result && !result.diagnostics.empty() && result.diagnostics.back().severity == itf::Severity::kError, "accepted invalid input " + text);
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -63,6 +87,311 @@ int main(int argc, char** argv)
   }
   using Test = ircx::test::TestCase;
   const std::vector<Test> tests{
+      {"strict layer names and exclusive temperature models",
+       [] {
+         for (const std::string name : {"_bad", "1metal", "M-x", "M.2", "M/1", "\"two words\""}) {
+           const auto wire = "CONDUCTOR " + name + " {THICKNESS=.2 WMIN=.1 SMIN=.1 RPSQ=1}";
+           require(bool(itf::parse(wire)), "abbreviated identifier rejected");
+           rejectStrict(wire);
+           rejectStrict(metal + "} DIELECTRIC " + name + " {ER=4 THICKNESS=.2}");
+           rejectStrict(metal + "} VIA " + name + " {FROM=M TO=SUBSTRATE RPV=1 AREA=.1}");
+         }
+         validated(
+             "CONDUCTOR M_1 {THICKNESS=.2 WMIN=.1 SMIN=.1 RPSQ=1 CRT_VS_SI_WIDTH {(.1,0,0)}}"
+             "VIA V_1 {FROM=M_1 TO=SUBSTRATE AREA=.1 RPV=1 CRT_VS_AREA {(.1,0,0)}}");
+         for (const std::string coefficient : {"CRT1=0", "CRT2=.01"}) {
+           rejected(metal + coefficient + " CRT_VS_SI_WIDTH {(.1,0,0)}}", "conflicting_temperature");
+           rejected("VIA V {RPV=1 AREA=.1 CRT_VS_AREA {(.1,0,0)} " + coefficient + "}", "conflicting_temperature");
+         }
+         rejected(metal + "SIDE_TANGENT=(.2,.3)}");
+         rejected(metal + "SIDE_TANGENT={.2}}");
+         rejectStrict(metal + "FILL_RATIO (.5) FILL_WIDTH=.1 FILL_SPACING=.1}");
+         rejected("VIA V {AREA=.1 RPV=1 SIDE_TANGENT=(.2,.3)}");
+       }},
+      {"dielectric wall constraints and conductor-relative measurements",
+       [] {
+         const auto m = validated("DIELECTRIC D {ER=4 IS_CONFORMAL THICKNESS=0 MEASURED_FROM_CONDUCTOR ASSOCIATED_CONDUCTOR=M TW_T=.02}" + metal + "HEIGHT=.3}",
+                                  {"MEASURED_FROM_CONDUCTOR"});
+         near(m.stack->dielectrics.front().z0, .5);
+         near(m.stack->dielectrics.front().z1, .52);
+         const auto coating = validated(
+             "DIELECTRIC D {ER=4 IS_CONFORMAL ASSOCIATED_CONDUCTOR=M BW_T=.02 TW_T=0 SW_T=0}"
+             "DIELECTRIC E {ER=4 IS_CONFORMAL ASSOCIATED_CONDUCTOR=M BW_T=.03}"
+             + metal + "}");
+         near(coating.stack->dielectrics.front().z0, -.05);
+         for (const std::string spec :
+              {"THICKNESS=.1 BW_T=.02", "IS_CONFORMAL BW_T=0", "IS_CONFORMAL ASSOCIATED_CONDUCTOR=M BW_T=.02 TW_T=.02",
+               "IS_CONFORMAL ASSOCIATED_CONDUCTOR=M BW_T=.02 SW_T=.01", "THICKNESS=.1 TW_T=.1", "IS_CONFORMAL TW_T=.002", "IS_CONFORMAL SW_T=.002",
+               "IS_CONFORMAL THICKNESS=.01 MEASURED_FROM_CONDUCTOR", "IS_CONFORMAL MEASURED_FROM_CONDUCTOR", "THICKNESS=.1 MEASURED_FROM_CONDUCTOR",
+               "IS_CONFORMAL DAMAGE_ER=3 DAMAGE_THICKNESS=.01", "THICKNESS=.1 DAMAGE_ER=3 DAMAGE_THICKNESS=.0001"})
+           rejectStrict("DIELECTRIC D {ER=4 " + spec + "}" + metal + "}");
+         rejectStrict("DIELECTRIC D {ER=3 IS_CONFORMAL ASSOCIATED_CONDUCTOR=M BW_T=.01}" + metal + "BOTTOM_DIELECTRIC_ER=3 BOTTOM_DIELECTRIC_THICKNESS=.01}");
+       }},
+      {"variable dielectric tables retain rows and check their associated wire",
+       [] {
+         const std::string film = "DIELECTRIC D {ER=4 THICKNESS=.4 ";
+         const std::string coat = "DIELECTRIC C {ER=3 IS_CONFORMAL ASSOCIATED_CONDUCTOR=M ";
+         const std::string damage = "SIDE_DAMAGE_THICKNESS_VS_WIDTH_AND_SPACING " + grid;
+         const std::string side = "SW_T_VS_WIDTH_AND_SPACING " + grid;
+         const auto d = validated(film + "DAMAGE_ER=2.5 " + damage + "}" + metal + "}", {"SIDE_DAMAGE_THICKNESS_VS_WIDTH_AND_SPACING"});
+         near(d.dielectrics[0].side_damage_thickness->values.back(), .04);
+         const auto sw = validated(coat + side + " TW_T=0}" + metal + "}", {"SW_T_VS_WIDTH_AND_SPACING"});
+         near(sw.dielectrics[0].sidewall_thickness->values[1], .02);
+         const auto er = validated(film + "ER_VS_SI_SPACING {(.1,3) (.2,4)} ER_TABLE {(A 3.5) (B 4.5)}}" + metal + "}", {"ER_VS_SI_SPACING", "ER_TABLE"});
+         near(er.dielectrics[0].er_by_si_spacing.entries[1].value, 4);
+         near(er.dielectrics[0].er_table.at("A"), 3.5);
+         rejectStrict(film + damage + "}" + metal + "}");
+         rejectStrict(film + "DAMAGE_ER=3 DAMAGE_THICKNESS=.02 " + damage + "}" + metal + "}");
+         rejectStrict(film + "DAMAGE_ER=3 " + damage + "}" + coat + side + "}" + metal + "}");
+         for (const std::string extra : {"SW_T=0", "TW_T=.01", "BW_T=.01", "DAMAGE_ER=3"})
+           rejectStrict(coat + side + extra + "}" + metal + "}");
+         for (const std::string value : {"{SPACINGS {.1} VALUES {.01}}", "{WIDTHS {.2} SPACINGS {.1} VALUES {.01}}", "{WIDTHS {.1} SPACINGS {.2} VALUES {.01}}",
+                                         "{WIDTHS {.1} SPACINGS {.1} VALUES {-.1}}", "{WIDTHS {.1} SPACINGS {.1 .2} VALUES {.01}}"})
+           rejectStrict(coat + "SW_T_VS_WIDTH_AND_SPACING " + value + "}" + metal + "}");
+         for (const std::string value : {"ER_TABLE {}", "ER_TABLE {(x 4) (x 3)}", "ER_TABLE {(x 0)}", "ER_VS_SI_SPACING {(.1 0)}",
+                                         "ER_VS_SI_SPACING {(.1 3)(.1 4)}", "ER_VS_SI_SPACING {(.1)(4)}"})
+           rejectStrict(film + value + "}" + metal + "}");
+       }},
+      {"lateral scaling checks symmetric masks, factors and conductor-wide constraints",
+       [] {
+         for (const std::string key : {"LATERAL_CAP_SCALING_VS_SPACING", "LATERAL_CAP_SCALING_VS_SI_SPACING"}) {
+           const std::string film = "DIELECTRIC D {ER=4 THICKNESS=.2 " + key;
+           const auto m = validated(film + "{NUMBER_OF_MASKS=2 MASKS(2,1)(2,2){(.1 1.4)(.3 .9)}}}" + metal + "}", {key});
+           const auto& d = m.dielectrics.front();
+           require(d.lateral_cap_scaling->count == 2 && d.lateral_cap_scaling->groups[0].pairs.size() == 2, "lost mask grouping");
+           require(d.use_si_spacing == key.ends_with("SI_SPACING"), "wrong lateral basis");
+           for (const std::string values : {"(.1 .59)", "(.1 1.41)(.2 1)", "(.5 .9)", "(.1 1.01)", "(.3 .7)(.2 .9)", "NUMBER_OF_MASKS=2 MASKS(0,1){(.2 1)}",
+                                            "NUMBER_OF_MASKS=2 MASKS(1,2)(2,1){(.1 1)}", "NUMBER_OF_MASKS=2 MASKS(1,3){(.1 1)}", "MASKS(1,2){(.1 1)}"})
+             rejectStrict(film + "{" + values + "}}" + metal + "}");
+           rejectStrict(film + "{(.2 1)} ER_VS_SI_SPACING {(.2 3)}}" + metal + "}");
+           rejectStrict(film + "{(.2 1)}}" + metal + "DROP_FACTOR=0}");
+           rejectStrict(film + "{NUMBER_OF_MASKS=2 MASKS(1,1){(.2 1)}}}" + metal + "ETCH_VS_WIDTH_AND_SPACING {NUMBER_OF_MASKS=1 MASKS(1,1)" + grid + "}}");
+           rejectStrict(film + "{(.2 1)}}" + metal + "DIELECTRIC_FILL_EMULATION_VS_SI_SPACING {SI_SPACINGS {.1} LENGTHS {1} VALUES {3}}}");
+           rejectStrict(film + "{(.2 1)}} DIELECTRIC E {ER=4 THICKNESS=.1 " + key + "{(.1 1)}}" + metal + "}");
+         }
+       }},
+      {"directional stages and grouped etch masks",
+       [] {
+         const std::string etch = "ETCH_VS_WIDTH_AND_SPACING ";
+         const auto h = parse(metal + etch + "PARALLEL_TO_REFERENCE " + grid + etch
+                              + "{PERPENDICULAR_TO_REFERENCE SPACINGS {.1} WIDTHS {.1} VALUES {0}}} REFERENCE_DIRECTION=HORIZONTAL");
+         const auto& tables = h.conductors[0].etch_tables;
+         require(tables[0].orientation == itf::Orientation::kHorizontal && tables[1].orientation == itf::Orientation::kVertical, "orientation lost");
+         const auto masked = validated(metal + etch + "{RESISTIVE_ONLY NUMBER_OF_MASKS=2 MASKS(1,1)(2,2)" + grid + "MASKS(1,2)(2,1)(0,0)" + grid + "}}",
+                                       {"ETCH_VS_WIDTH_AND_SPACING"});
+         const auto& groups = masked.conductors[0].etch_tables[0].masks.groups;
+         require(groups.size() == 2 && groups[1].pairs.size() == 3, "mask pairs lost");
+         near(groups[1].data.values[3], .04);
+         validated(metal + etch + "NUMBER_OF_MASKS=2 MASKS(1,1)(1,2)(2,1)(2,2)" + grid + "}");
+         const auto parallel = etch + "PARALLEL_TO_REFERENCE " + grid;
+         const auto perpendicular = etch + "PERPENDICULAR_TO_REFERENCE " + grid;
+         rejected(metal + parallel + perpendicular + "}");
+         rejected("REFERENCE_DIRECTION=GATE " + metal + parallel + perpendicular + "}");
+         rejectStrict(metal + parallel + "}");
+         rejectStrict(metal + parallel + parallel + "}");
+         rejectStrict(metal + parallel + etch + "RESISTIVE_ONLY PERPENDICULAR_TO_REFERENCE " + grid + "}");
+         rejectStrict(metal + etch + "ETCH_FROM_TOP PARALLEL_TO_REFERENCE " + grid + perpendicular + "}");
+         for (const std::string masks :
+              {"MASKS(1,1)", "NUMBER_OF_MASKS=0 MASKS(0,0)", "NUMBER_OF_MASKS=2 MASKS(1,1)(1,2)(2,2)", "NUMBER_OF_MASKS=1 MASKS(1,1)(1,1)",
+               "NUMBER_OF_MASKS=1 MASKS(1,1)(1,2)", "NUMBER_OF_MASKS=1 MASKS(1.5,1)", "NUMBER_OF_MASKS=1.2 MASKS(1,1)", "NUMBER_OF_MASKS=2 MASKS(1,2,1)"})
+           rejectStrict(metal + etch + "{" + masks + grid + "}}");
+         rejectStrict(metal + etch + "{NUMBER_OF_MASKS=2 MASKS(1,2)" + grid + "MASKS(1,1)(2,1)(2,2){WIDTHS {.1} SPACINGS {.1} VALUES {0}}}}");
+         rejectStrict(metal + etch + "{NUMBER_OF_MASKS=1 MASKS(1,1)" + grid + "}" + etch + grid + "}");
+       }},
+      {"local conductor shape, fill and reference models",
+       [] {
+         const std::string air = "AIR_GAP_VS_SPACING {SPACINGS {.1 .2} AIR_GAP_WIDTHS {.05 .1} AIR_GAP_THICKNESSES {.1 .1} AIR_GAP_BOTTOM_HEIGHTS {0 .03}}";
+         const std::string fill
+             = "DIELECTRIC_FILL_VS_SI_SPACING {SPACINGS {.1 .3} WIDTHS {.04 .2} THICKNESSES {.1 .2} "
+               "BOTTOM_HEIGHTS {-.01 .05} SIDE_TANGENTS {-.1 .1} ERS {2 3}}";
+         const auto m = validated(metal + air + fill + "DIELECTRIC_FILL_EMULATION_VS_SI_SPACING {SI_SPACINGS {.1 .2} LENGTHS {1 2} VALUES {2 3 4 5}}"
+                                 "SIDE_TANGENT_VS_SI_WIDTH_AND_SPACING " + grid +
+                                 "FILL_RATIO=.5 FILL_WIDTH=.1 FILL_SPACING=.2 FILL_TYPE=FLOATING "
+                                 "BOTTOM_DIELECTRIC_ER=2 BOTTOM_DIELECTRIC_THICKNESS=.03 LINKED_TO=Other}"
+                                 "CONDUCTOR Other {THICKNESS=.1 WMIN=.1 SMIN=.1 RPSQ=1}",
+                                 {"AIR_GAP_VS_SPACING", "DIELECTRIC_FILL_VS_SI_SPACING", "DIELECTRIC_FILL_EMULATION_VS_SI_SPACING",
+                                  "SIDE_TANGENT_VS_SI_WIDTH_AND_SPACING", "FILL_RATIO", "BOTTOM_DIELECTRIC_ER"});
+         const auto& wire = m.conductors[0];
+         near(wire.air_gaps.at(1).bottom_height, .03);
+         near(wire.dielectric_fill.at(0).side_tangent, -.1);
+         near(wire.dielectric_fill_emulation->query(2, .1).value(), 4);
+         near(wire.side_tangent_by_si_width_spacing->values.back(), .04);
+         require(wire.linked_to == "Other" && wire.metal_fill->type == itf::MetalFill::Type::kFloating, "fill type or linked layer lost");
+         near(wire.metal_fill->ratio, .5);
+         near(m.stack->conductors.back().z0, .03);
+         for (const std::string spec :
+              {"LINKED_TO=M",
+               "LINKED_TO=unknown",
+               "BOTTOM_DIELECTRIC_ER=3",
+               "BOTTOM_DIELECTRIC_THICKNESS=.01",
+               "BOTTOM_DIELECTRIC_ER=0 BOTTOM_DIELECTRIC_THICKNESS=.1",
+               "BOTTOM_DIELECTRIC_ER=3 BOTTOM_DIELECTRIC_THICKNESS=-1",
+               "FILL_SPACING=.1",
+               "FILL_WIDTH=1",
+               "FILL_TYPE=FLOATING",
+               "FILL_RATIO=.5",
+               "FILL_RATIO=-.1 FILL_WIDTH=.1 FILL_SPACING=.1",
+               "FILL_RATIO=1.1 FILL_WIDTH=.1 FILL_SPACING=.1",
+               "FILL_RATIO=1 FILL_WIDTH=0 FILL_SPACING=.1",
+               "FILL_RATIO=1 FILL_WIDTH=.1 FILL_SPACING=0",
+               "FILL_RATIO=1 FILL_WIDTH=.1 FILL_SPACING=.1 FILL_TYPE=A",
+               "SIDE_TANGENT_VS_SI_WIDTH_AND_SPACING {WIDTHS {.1} VALUES {0}}",
+               "DIELECTRIC_FILL_EMULATION_VS_SI_SPACING {SI_SPACINGS {.1 .2} LENGTHS {1} VALUES {2}}",
+               "DIELECTRIC_FILL_EMULATION_VS_SI_SPACING {SI_SPACINGS {.1} LENGTHS {1} VALUES {0}}",
+               "AIR_GAP_VS_SPACING {SPACINGS {.2} AIR_GAP_WIDTHS {.1} AIR_GAP_THICKNESSES {.1} AIR_GAP_BOTTOM_HEIGHTS {0}}",
+               "AIR_GAP_VS_SPACING {SPACINGS {.1} AIR_GAP_WIDTHS {.1 .2} AIR_GAP_THICKNESSES {.1} AIR_GAP_BOTTOM_HEIGHTS {0}}",
+               "DIELECTRIC_FILL_VS_SI_SPACING {SPACINGS {.6} WIDTHS {.1} THICKNESSES {.1} BOTTOM_HEIGHTS {0} SIDE_TANGENTS {0} ERS {2}}"})
+           rejectStrict(metal + spec + "}");
+         rejectStrict(metal + "LINKED_TO=D} DIELECTRIC D {ER=3 THICKNESS=.1}");
+         rejectStrict(metal + "SIDE_TANGENT=.1 SIDE_TANGENT_VS_SI_WIDTH_AND_SPACING " + grid + "}");
+       }},
+      {"ILD variation validates the underlying dielectric and density model",
+       [] {
+         const std::string ild = "ILD_VS_WIDTH_AND_SPACING {DIELECTRIC=D SPACINGS {.1 .2} WIDTHS {.1} THICKNESS_CHANGES {-.2 .2}}";
+         const std::string density = "THICKNESS_VS_DENSITY_AND_WIDTH {WIDTHS {.1} DENSITIES {0 1} VALUES {0 .1}}";
+         const std::string base = "} DIELECTRIC D {THICKNESS=.5 ER=4}";
+         const auto m = validated(metal + density + ild + base, {"ILD_VS_WIDTH_AND_SPACING"});
+         near(m.conductors[0].ild_variation->thickness_changes.values.back(), .2);
+         rejectStrict(metal + ild + base);
+         rejectStrict(metal + density + ild + "}");
+         rejectStrict(metal + density + ild + "} DIELECTRIC X {THICKNESS=.2 ER=4" + base);
+         rejectStrict(metal + density + ild + "BOTTOM_THICKNESS_VS_SI_WIDTH {(.1 .1)}" + base);
+         rejectStrict(metal + density + "ILD_VS_WIDTH_AND_SPACING {DIELECTRIC=D SPACINGS {.1} WIDTHS {.1} THICKNESS_CHANGES {.21}}" + base);
+       }},
+      {"ILD reference spelling and extraction safeguards depend on parser mode",
+       [] {
+         const auto input = [](const std::string& reference, const std::string& changes = "-.2 .2") {
+           return metal + "POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {0}}"
+                          "ILD_VS_WIDTH_AND_SPACING {" + reference + " WIDTHS {.1} SPACINGS {.1 .2} THICKNESS_CHANGES {" + changes
+                  + "}}} DIELECTRIC D {THICKNESS=.5 ER=4}";
+         };
+         for (const std::string reference : {"DIELECTRIC=D", "DIELECTRIC_LAYER=D"}) {
+           const auto result = itf::parse(input(reference));
+           require(result && result.technology->stack, "missing nominal stack for compatible ILD reference " + reference);
+           const auto& wire = result.technology->conductors.front();
+           require(wire.ild_variation && wire.ild_variation->dielectric == "D", "lost ILD reference");
+           require(wire.ild_variation->thickness_changes.values == std::vector<double>{-.2, .2}, "lost ILD matrix");
+           require(wire.evaluation_issues.empty(), "compatible ILD blocked extraction");
+           near(result.technology->stack->conductors.front().z0, .5);
+           near(result.technology->stack->conductors.front().z1, .7);
+           bool warned = false;
+           for (const auto& d : result.diagnostics)
+             warned |= d.severity == itf::Severity::kWarning && d.code == "unevaluated_model" && d.field_path == "ILD_VS_WIDTH_AND_SPACING"
+                       && d.message.find("nominal") != std::string::npos;
+           require(warned, "missing nominal ILD warning");
+         }
+         const auto strict = validated(input("DIELECTRIC=D"), {"ILD_VS_WIDTH_AND_SPACING"});
+         const auto& issues = strict.conductors.front().evaluation_issues;
+         require(issues.size() == 1 && issues.front().field == "ILD_VS_WIDTH_AND_SPACING" && issues.front().effect == itf::EffectDomain::kCapacitance
+                     && issues.front().stage == itf::EvaluationStage::kExtraction,
+                 "strict ILD must only defer capacitance extraction");
+         rejectStrict(input("DIELECTRIC_LAYER=D"));
+         for (const std::string reference : {"", "DIELECTRIC=D DIELECTRIC_LAYER=D", "DIELECTRIC=D DIELECTRIC=D", "DIELECTRIC_LAYER=D DIELECTRIC_LAYER=D"}) {
+           rejected(input(reference), "invalid_table");
+           rejectStrict(input(reference));
+         }
+         rejected(input("DIELECTRIC_LAYER=X") + " DIELECTRIC X {THICKNESS=.1 ER=3}", "unresolved_reference");
+         rejected(input("DIELECTRIC_LAYER=D", ".1"), "invalid_table");
+         rejected(input("DIELECTRIC_LAYER=D", "-.21 .2"), "invalid_table");
+       }},
+      {"line and cut ends enforce directional and width groups",
+       [] {
+         const std::string line = "LINE_END_EXTENSION_TABLE PARALLEL_TO_REFERENCE ";
+         const std::string cut = "CUT_END_EXTENSION_TABLE PARALLEL_TO_REFERENCE {SPACINGS {.1 .2} VALUES {.001 .002}}";
+         const std::string width = "{SPACINGS {.1 .2} WIDTH2S {.1} VALUES {0 .003}}";
+         const std::string tables = "{NUMBER_OF_WIDTHS=2 WIDTH1=.1" + width + "WIDTH1=.2" + width + "}";
+         const auto m = validated(metal + cut + line + "{VIA_ENCLOSURE_DISTANCE=.1 NUMBER_OF_WIDTHS=2 WIDTH1=.1" + width + "WIDTH1=.2" + width + "}}",
+                                  {"LINE_END_EXTENSION_TABLE", "CUT_END_EXTENSION_TABLE"});
+         validated(metal + line + "{NUMBER_OF_MASKS=2 MASKS(1,1)(1,2)(2,1)(2,2)" + tables + "}}", {"LINE_END_EXTENSION_TABLE"});
+         near(m.conductors[0].line_end_extension->widths.groups[0].data.at(1).extension.values.back(), .003);
+         near(m.conductors[0].cut_end_extension->extensions.groups[0].data.entries.back().value, .002);
+         validated(metal + line + tables + "ETCH_VS_WIDTH_AND_SPACING PERPENDICULAR_TO_REFERENCE " + grid + "}");
+         rejectStrict(metal + cut + "}");
+         rejectStrict(metal + line + "{NUMBER_OF_WIDTHS=2 WIDTH1=.1" + width + "}}");
+         rejectStrict(metal + line + "{NUMBER_OF_WIDTHS=1 WIDTH1=.1{SPACINGS {.1} WIDTH2S {.1} VALUES {1 2}}}}");
+         rejectStrict(metal + line + "{NUMBER_OF_MASKS=1 MASKS(1,1)" + tables + "}}");
+         rejectStrict(metal + line + tables + "ETCH_VS_WIDTH_AND_SPACING PARALLEL_TO_REFERENCE " + grid + "}");
+         rejectStrict(metal + line + tables + "CUT_END_EXTENSION_TABLE PARALLEL_TO_REFERENCE {SPACINGS {.1 .2} VALUES {0}}}");
+         rejected(metal + line + tables + "}");
+       }},
+      {"coverage tables preserve via sizes, layer selectors and mode parameters",
+       [] {
+         const std::string via = metal + "} VIA V {FROM=M TO=SUBSTRATE RPV_VS_AREA {(.01 4)(.04 2)} ";
+         const std::string size = "VIA_SIZE {.1 .2} COV_X {.1 .2} COV_Y {.2 .3} VALUES {1 2 3 4}";
+         for (const std::string key : {"RPV_VS_COVERAGE", "RPV_VS_SI_COVERAGE"}) {
+           const auto m = validated(
+               via + key + " UPPER_LAYER_ONLY {" + size + " VIA_SIZE {.2 .2} COV_X {.2} COV_Y {.2} VALUES {2}}" + key + " LOWER_LAYER_ONLY {" + size + "}}",
+               {key});
+           const auto& data = m.vias[0].resistance_by_coverage;
+           require(data.size() == 2 && data[0].sizes.size() == 2 && data[1].layer == itf::CoverageLayer::kLower, "coverage selectors lost");
+           near(data[0].sizes[0].resistance.values[3], 4);
+           for (const std::string values : {"VIA_SIZE {.1} COV_X {.2} COV_Y {.2} VALUES {2}", "VIA_SIZE {.1 .2} COV_X {.2} COV_Y {.2} VALUES {-1}",
+                                            "VIA_SIZE {.1 .2} COV_X {.2 .1} COV_Y {.2} VALUES {2 3}", "VIA_SIZE {.1 .2} COV_X {.2 .3} COV_Y {.2} VALUES {2}"})
+             rejectStrict(via + key + "{" + values + "}}");
+           rejectStrict(via + key + "{" + size + " " + size + "}}");
+           rejectStrict(via + key + "{" + size + "}" + key + " LOWER_LAYER_ONLY {" + size + "}}");
+         }
+         rejectStrict(via + "RPV_VS_COVERAGE UPPER_LAYER_ONLY {" + size + "} RPV_VS_SI_COVERAGE LOWER_LAYER_ONLY {" + size + "}}");
+         const std::string mode = "MODE LANDING BIDIRECTIONAL {LANDING (0 .1 0 .2 0 .3) COVERAGE (-1 -1 -1 -1 -1 -1) ";
+         const auto m = validated(via + "VIA_COVERAGE {VIA_SIZE (.1 .2 .1 .2) {" + mode + "RPV (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)}}}}", {"VIA_COVERAGE"});
+         near(m.vias[0].coverage[0].modes[0].resistance.value()[15], 16);
+         rejectStrict(via + "VIA_COVERAGE {VIA_SIZE {.2 .1 .1 .2} {" + mode + "}}}}");
+         rejectStrict(via + "VIA_COVERAGE {VIA_SIZE {.1 .2 .1 .2} {" + mode + "RPV (1 2)}}}}");
+         rejectStrict(via + "VIA_COVERAGE {VIA_SIZE {.1 .2 .1 .2} {MODE {LANDING (1 2) COVERAGE (1 2 3 4 5 6)}}}}");
+       }},
+      {"through-substrate parameters, tables and reference validation",
+       [] {
+         const std::string front = metal + "} TSV T {FROM=M TO=B RHO=.05 AREA=1 THICKNESS=20 ";
+         const std::string insulation = "INSULATION_THICKNESS=.4 INSULATION_ER=5 ";
+         const std::string back = "} CONDUCTOR B {THICKNESS=.2 WMIN=.1 SMIN=.1 RPSQ=1} GLOBAL_TEMPERATURE=50";
+         const auto m = validated(front + insulation + "CRT1=.01 CRT2=-.02 CSUB_VS_SPACING {(1 .1)(2 .2)} RSUB_VS_SPACING {(1 5)(2 3)}"
+                                  "CEFF_VS_FREQUENCY_AND_SPACING {SPACINGS {1 2} FREQUENCY {10 20} VALUES {1 2 3 4}}" + back, {"TSV"});
+         const auto& t = m.tsvs.at(0);
+         near(t.nominal_c, 50);
+         near(t.insulation_thickness, .4);
+         near(t.substrate_resistance.query(1.5).value(), 4);
+         near(t.effective_capacitance->query(15, 1.5).value(), 2.5);
+         require(t.evaluation_issues.size() == 1 && m.stack->evaluation_issues.size() == 1, "missing TSV restriction");
+         rejectStrict(front + back);
+         rejectStrict(front + "INSULATION_THICKNESS=0 INSULATION_ER=1" + back);
+         rejectStrict(front + insulation + "CSUB_VS_SPACING {(1 2)}" + back);
+         rejectStrict(front + insulation + "CSUB_VS_SPACING {(1 2)} RSUB_VS_SPACING {(1 1)(2 2)(3 3)(4 4)(5 5)(6 6)(7 7)(8 8)(9 9)}" + back);
+         rejectStrict(front + insulation + "CEFF_VS_FREQUENCY_AND_SPACING {SPACINGS {1 2} FREQUENCY {10} VALUES {1}}" + back);
+         rejectStrict(front + insulation + "}");
+         rejectStrict(metal + "} CONDUCTOR B {THICKNESS=.2 WMIN=.1 SMIN=.1 RPSQ=1}"
+                       "TSV T {FROM=M TO=B RHO=.05 AREA=1 THICKNESS=20 " + insulation + "}");
+         rejectStrict(metal + "} TSV T {FROM=M TO=B RHO=0 AREA=1 THICKNESS=20 " + insulation + back);
+       }},
+      {"strict input excludes device-level statements",
+       [] {
+         for (const std::string key : {"MULTIGATE",
+                                       "DUAL_POLY",
+                                       "DEVICE_TYPE",
+                                       "RAISED_DIFFUSION_HEIGHT",
+                                       "GATE_PITCH",
+                                       "GATE_WIDTH",
+                                       "GATE_TO_CONTACT_SMIN",
+                                       "GATE_TO_DIFFUSION_CAP",
+                                       "TC_ETCH_WIDTH",
+                                       "TALL_VIA_CONFIG",
+                                       "TRENCH_CONTACT_EXTENSION",
+                                       "CONTACT_TO_CONTACT_SPACING",
+                                       "CONTACT_WIDTH_AND_LENGTH",
+                                       "USER_DEFINED_DIFFUSION_RESISTANCE",
+                                       "SPACER_ER_VS_WIDTH_AND_SPACING",
+                                       "SIDE_TANGENT_VS_SI_WIDTH_AND_CCO_SPACING",
+                                       "EXTENSIONMIN",
+                                       "RPSQ_VS_SI_WIDTH_AND_LENGTH",
+                                       "RPV_ADJUSTMENT_FACTOR_VS_VIA_COUNT",
+                                       "RPV_VS_SI_WIDTH_AND_LENGTH",
+                                       "RPV_VS_WIDTH_AND_LENGTH",
+                                       "THICKNESS_VARIATION_VS_MASK",
+                                       "VERTICAL_RESISTANCE_VS_SI_WIDTH_AND_LENGTH"}) {
+           rejectStrict(metal + key + "=1}");
+           rejectStrict(metal + "} VIA V {FROM=M TO=SUBSTRATE AREA=.1 RPV=1 " + key + grid + "}");
+         }
+         rejectStrict("DIELECTRIC D {ER=3 IS_CONFORMAL ASSOCIATED_CONDUCTOR=M SPACER_ER_VS_WIDTH_AND_SPACING " + grid + "}" + metal + "}");
+       }},
       {"abbreviated input resolves explicit defaults without metadata warnings",
        [] {
          const auto result = itf::parse("DIELECTRIC D {ER=4 THICKNESS=.2} CONDUCTOR M {THICKNESS=.1 RPSQ=.2} VIA V {AREA=.1 RPV=1}");

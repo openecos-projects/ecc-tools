@@ -181,7 +181,9 @@ Status resolveThicknessPolynomial(Conductor& conductor, const Field& layer, bool
   if (model.bounds_source == DensityBoundsSource::kExplicit)
     return {};
   const auto& tables = conductor.etch_tables;
-  if (conductor.has_top_etch || std::any_of(tables.begin(), tables.end(), [](const auto& table) { return table.effect != EffectDomain::kBoth; })) {
+  if (conductor.has_top_etch || std::any_of(tables.begin(), tables.end(), [](const auto& table) {
+        return table.effect != EffectDomain::kBoth || table.orientation || table.masks.count;
+      })) {
     model.bounds_source = DensityBoundsSource::kAmbiguous;
     return {};
   }

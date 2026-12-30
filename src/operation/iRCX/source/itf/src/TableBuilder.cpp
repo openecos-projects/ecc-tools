@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <set>
 
 #include "Builder.hpp"
 
@@ -14,8 +16,6 @@ Result<EffectDomain> effect(const Field& field)
   if (option == "RESISTIVE_ONLY")
     return EffectDomain::kResistance;
   if (option == "CAPACITIVE_ONLY")
-    return EffectDomain::kCapacitance;
-  if (option == "ETCH_FROM_TOP" && field.key == "ETCH_VS_WIDTH_AND_SPACING")
     return EffectDomain::kCapacitance;
   return fail(field, "invalid_option", "invalid effect option for " + field.key);
 }
@@ -135,6 +135,75 @@ Status numericRows(const Field& field, std::size_t stride, bool allow_modifiers)
       return value.error;
   }
   return {};
+}
+
+Result<Table2D> matrix(const Field& field, std::string_view row, std::string_view column, bool positive_values)
+{
+  if (!find(field, row) || !find(field, column) || !field.modifiers.empty())
+    return fail(field, "invalid_table", field.key + " requires both axes and VALUES");
+  for (const auto& child : field.children)
+    if (!child.is_block)
+      return fail(child, "invalid_table", child.key + " requires a numeric block");
+  return table2D(field, row, column, positive_values);
+}
+
+Result<Table1D> pairs(const Field& field)
+{
+  if (!field.is_block || field.row_sizes.size() != field.values.size() / 2 || std::ranges::any_of(field.row_sizes, [](auto size) { return size != 2; }))
+    return fail(field, "invalid_table", field.key + " requires pairs");
+  Table1D table;
+  if (auto status = table1D(field, table, nullptr, true); !status)
+    return status.error;
+  return table;
+}
+
+// Etch and extension depend on the ordered (self, neighbor) relation.
+// Lateral scaling is symmetric and only lists pairs with non-unit scaling.
+Result<MaskTables<const Field*>> maskGroups(const Field& field, MaskUse use)
+{
+  MaskTables<const Field*> result;
+  const auto* count = find(field, "NUMBER_OF_MASKS");
+  if (!count) {
+    if (const auto* group = find(field, "MASKS"))
+      return fail(*group, "missing_field", "MASKS requires NUMBER_OF_MASKS");
+    result.groups.push_back({{}, &field});
+    return result;
+  }
+  auto number = scalar(*count);
+  if (!number || *number < 1 || *number != std::floor(*number) || *number > std::numeric_limits<unsigned>::max()
+      || (use == MaskUse::kExtension && *number > 20))
+    return fail(*count, "invalid_value", "invalid NUMBER_OF_MASKS");
+  if (count != &field.children.front() || !field.values.empty() || field.reference)
+    return fail(field, "invalid_table", "expected NUMBER_OF_MASKS followed by MASKS groups");
+  result.count = static_cast<unsigned>(*number);
+  std::set<MaskPair> seen;
+  std::size_t colored = 0;
+  for (std::size_t i = 1; i < field.children.size(); ++i) {
+    const auto& child = field.children[i];
+    if (child.key != "MASKS" || child.mask_pairs.empty())
+      return fail(child, "invalid_table", "expected a MASKS group");
+    auto& group = result.groups.emplace_back();
+    group.data = &child;
+    for (const auto& [a, b] : child.mask_pairs) {
+      for (double id : {a.value, b.value})
+        if (id < 0 || id > *number || id != std::floor(id))
+          return fail(child, "invalid_table", "mask ID must be an integer from zero to NUMBER_OF_MASKS");
+      MaskPair pair{static_cast<unsigned>(a.value), static_cast<unsigned>(b.value)};
+      if (use == MaskUse::kScaling && pair.first > pair.second)
+        std::swap(pair.first, pair.second);
+      if (!seen.insert(pair).second)
+        return fail(child, "duplicate_field", "duplicate mask pair");
+      if (pair.first && pair.second)
+        ++colored;
+      group.pairs.push_back(pair);
+    }
+  }
+  const std::size_t n = result.count;
+  if (use == MaskUse::kScaling ? !colored : colored != n * n)
+    return fail(field, "invalid_table", "incomplete colored mask selection");
+  if (use == MaskUse::kExtension && n == 1 && seen.size() != 4)
+    return fail(field, "invalid_table", "single-mask extension requires all four pairs including zero");
+  return result;
 }
 
 namespace {
