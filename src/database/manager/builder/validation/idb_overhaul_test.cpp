@@ -12,7 +12,10 @@
 #include <string_view>
 #include <vector>
 
+#include "GeometryBuilder.h"
+#include "IdbBus.h"
 #include "IdbObs.h"
+#include "IdbRegularWire.h"
 #include "def_read.h"
 #include "def_write.h"
 #include "design_read.h"
@@ -417,6 +420,196 @@ void testReplaceInstanceMasterScale()
   std::cout << "replace_master_scale: 50k resizes on 100k instances completed in " << elapsed_s << "s\n";
 }
 
+void testBusLifecycle()
+{
+  IdbLayout layout;
+  IdbDesign design(&layout);
+  design.set_bus_bit_chars(new IdbBusBitChars());
+
+  auto* masters = layout.get_cell_master_list();
+  auto make_mem_master = [&](const std::string& name, int32_t width) {
+    auto* master = masters->set_cell_master(name);
+    master->set_width(width);
+    master->set_height(100);
+    master->set_type(CellMasterType::kCore);
+    for (const char* term_name : {"D[0]", "D[1]", "Q[0]", "Q[1]"}) {
+      auto* term = master->add_term(term_name);
+      term->set_type(IdbConnectType::kSignal);
+      term->set_direction(term_name[0] == 'D' ? IdbConnectDirection::kInput : IdbConnectDirection::kOutput);
+    }
+    return master;
+  };
+  auto* mem_a = make_mem_master("MEM_A", 200);
+  (void) make_mem_master("MEM_B", 240);
+
+  auto* io0 = design.createOrFindIoPin("port_in[0]");
+  auto* io1 = design.createOrFindIoPin("port_in[1]");
+  auto* net0 = design.createOrFindNet("data[0]", IdbConnectType::kSignal);
+  auto* net1 = design.createOrFindNet("data[1]", IdbConnectType::kSignal);
+  auto* net2 = design.createOrFindNet("data[2]", IdbConnectType::kSignal);
+  require(io0 != nullptr && io1 != nullptr && net0 != nullptr && net1 != nullptr && net2 != nullptr,
+          "failed to create bused IO pins and nets");
+  design.connectPinToNet(io0, net0);
+  design.connectPinToNet(io1, net1);
+
+  auto* inst1 = design.createInstance("u_mem1", mem_a, IdbInstanceType::kNetlist, IdbPlacementStatus::kPlaced, IdbOrient::kN_R0, 0, 0);
+  auto* inst2 = design.createInstance("u_mem2", mem_a, IdbInstanceType::kNetlist, IdbPlacementStatus::kPlaced, IdbOrient::kN_R0, 300, 0);
+  require(inst1 != nullptr && inst2 != nullptr, "failed to create bused instances");
+  design.connectPinToNet(inst1->get_pin("D[0]"), net0);
+  design.connectPinToNet(inst1->get_pin("D[1]"), net1);
+  design.connectPinToNet(inst1->get_pin("Q[0]"), net2);
+  design.connectPinToNet(inst2->get_pin("D[0]"), net0);
+  design.connectPinToNet(inst2->get_pin("D[1]"), net1);
+
+  auto* bus_list = design.get_bus_list();
+  const auto* chars = design.get_bus_bit_chars();
+  for (auto* net : design.get_net_list()->get_net_list()) {
+    if (auto info = IdbBus::parseBusName(net->get_net_name(), *chars)) {
+      bus_list->addOrUpdate(*info, [net, &info](IdbBus& bus) {
+        bus.set_type(IdbBus::kBusNet);
+        bus.addNet(net, info->second);
+      });
+    }
+    for (auto* io_pin : net->io_pins()) {
+      if (auto info = IdbBus::parseBusName(io_pin->get_pin_name(), *chars)) {
+        bus_list->addOrUpdate(*info, [io_pin, &info](IdbBus& bus) {
+          bus.set_type(IdbBus::kBusIo);
+          bus.addPin(io_pin, info->second);
+        });
+      }
+    }
+  }
+  for (auto* inst : design.get_instance_list()->get_instance_list()) {
+    for (auto* pin : inst->get_existing_pin_list()->get_pin_list()) {
+      if (auto info = IdbBus::parseBusName(pin->get_pin_name(), *chars)) {
+        info->first.insert(0, inst->get_name() + "/");
+        bus_list->addOrUpdate(*info, [pin, &info](IdbBus& bus) {
+          bus.set_type(IdbBus::kBusInstancePin);
+          bus.addPin(pin, info->second);
+        });
+      }
+    }
+  }
+
+  // Exercise all 5 mutation paths that delete pins or nets referenced by IdbBus.
+  require(design.replaceInstanceMaster("u_mem1", "MEM_B", true), "replaceInstanceMaster failed");
+  require(design.removeInstanceSafe("u_mem2"), "removeInstanceSafe failed");
+  require(design.removeIoPinSafe("port_in[0]"), "removeIoPinSafe failed");
+  require(design.removeNetSafe("data[0]"), "removeNetSafe failed");
+  require(design.mergeNetInto("data[2]", "data[1]", false), "mergeNetInto failed");
+
+  // Querying bus metadata must never dereference freed IdbPin*/IdbNet* pointers.
+  ecc::geometry::GeometryBuilder builder;
+  const auto buses = builder.collect_bus_metadata(design);
+  require(!buses.empty(), "expected non-empty bus metadata");
+
+  auto find_meta = [&](const std::string& name) -> const ecc::geometry::GeometryBusMetadata& {
+    for (const auto& entry : buses) {
+      if (entry.name == name) {
+        return entry;
+      }
+    }
+    throw std::runtime_error("missing bus metadata: " + name);
+  };
+
+  const auto& data_bus = find_meta("data");
+  require(data_bus.net_names == std::vector<std::string>{"data[2]"}, "data bus retained deleted/merged nets");
+  const auto& io_bus = find_meta("port_in");
+  require(io_bus.pin_names == std::vector<std::string>{"port_in[1]"}, "port_in bus retained deleted IO pin");
+  const auto& u1_d_bus = find_meta("u_mem1/D");
+  require(u1_d_bus.pin_names == std::vector<std::string>{"u_mem1/D[0]", "u_mem1/D[1]"},
+          "u_mem1/D bus lost re-bound pins after replaceInstanceMaster");
+  const auto& u2_d_bus = find_meta("u_mem2/D");
+  require(u2_d_bus.pin_names.empty(), "u_mem2/D bus retained pins after removeInstanceSafe");
+
+  auto u1_bus_ref = bus_list->findBus("u_mem1", "D");
+  require(u1_bus_ref.has_value(), "u_mem1/D bus disappeared");
+  require(u1_bus_ref->get().getPin(0) == inst1->get_pin("D[0]"), "u_mem1/D[0] pointer stale after master replace");
+  require(u1_bus_ref->get().getPin(1) == inst1->get_pin("D[1]"), "u_mem1/D[1] pointer stale after master replace");
+}
+
+void testMergeWireSegments()
+{
+  IdbLayerRouting m1;
+  m1.set_name("M1");
+  m1.set_order(1);
+
+  IdbNet net;
+  net.set_net_name("n_merge");
+  auto* wire = net.get_wire_list()->add_wire();
+
+  auto add_seg = [&](int32_t x1, int32_t y1, int32_t x2, int32_t y2, bool with_via = false, int32_t vx = 0, int32_t vy = 0) {
+    auto* seg = wire->add_segment();
+    seg->set_layer(&m1);
+    seg->set_layer_name("M1");
+    seg->add_point(x1, y1);
+    seg->add_point(x2, y2);
+    if (with_via) {
+      seg->set_is_via(true);
+      auto* via = new IdbVia();
+      auto* vm = new IdbViaMaster();
+      vm->set_name("VIA1");
+      via->set_instance(vm);
+      via->set_coordinate(vx, vy);
+      seg->set_via(via);
+    }
+    return seg;
+  };
+
+  // Case A: Reversed overlapping/abutting horizontal segments at y = 50 -> must merge to [0, 100].
+  add_seg(100, 50, 20, 50);
+  add_seg(100, 50, 80, 50);
+  add_seg(20, 50, 0, 50);
+
+  // Case B: Reversed abutting vertical segments at x = 30 with a via at (30, 120) -> must merge to [40, 200] + preserve via.
+  add_seg(30, 200, 30, 120, true, 30, 120);
+  add_seg(30, 120, 30, 40);
+
+  // Case C: Diagonal segments sharing start.x = 500 plus a vertical segment at x = 500 -> diagonals must stay untouched.
+  add_seg(500, 10, 540, 50);
+  add_seg(500, 30, 540, 70);
+  add_seg(500, 20, 500, 60);
+
+  net.mergeWireSegments();
+
+  std::vector<std::array<int32_t, 4>> horiz;
+  std::vector<std::array<int32_t, 4>> vert;
+  std::vector<std::array<int32_t, 4>> diag;
+  int via_count = 0;
+  for (auto* w : net.wires()) {
+    for (auto* seg : w->get_segment_list()) {
+      if (seg->is_via()) {
+        ++via_count;
+      }
+      if (seg->get_point_number() != 2) {
+        continue;
+      }
+      const int32_t x1 = seg->get_point_start()->get_x();
+      const int32_t y1 = seg->get_point_start()->get_y();
+      const int32_t x2 = seg->get_point_second()->get_x();
+      const int32_t y2 = seg->get_point_second()->get_y();
+      if (y1 == y2) {
+        horiz.push_back({std::min(x1, x2), y1, std::max(x1, x2), y2});
+      } else if (x1 == x2) {
+        vert.push_back({x1, std::min(y1, y2), x2, std::max(y1, y2)});
+      } else {
+        diag.push_back({x1, y1, x2, y2});
+      }
+    }
+  }
+  std::sort(horiz.begin(), horiz.end());
+  std::sort(vert.begin(), vert.end());
+  std::sort(diag.begin(), diag.end());
+
+  require(horiz == std::vector<std::array<int32_t, 4>>{{0, 50, 100, 50}},
+          "reversed horizontal segments did not merge cleanly to [0, 100]");
+  require(vert == std::vector<std::array<int32_t, 4>>{{30, 40, 30, 200}, {500, 20, 500, 60}},
+          "vertical segments were corrupted or merged with diagonal segments");
+  require(diag == std::vector<std::array<int32_t, 4>>{{500, 10, 540, 50}, {500, 30, 540, 70}},
+          "diagonal segments were misclassified or altered by mergeWireSegments");
+  require(via_count == 1, "via on merged reversed vertical segment was lost");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -435,6 +628,10 @@ int main(int argc, char** argv)
       testStreamingArchiveAndExport();
     } else if (test == "replace_master_scale") {
       testReplaceInstanceMasterScale();
+    } else if (test == "bus_lifecycle") {
+      testBusLifecycle();
+    } else if (test == "merge_wire_segments") {
+      testMergeWireSegments();
     } else {
       throw std::runtime_error("unknown iDB overhaul test");
     }

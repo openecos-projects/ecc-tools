@@ -45,7 +45,7 @@ target_include_directories(IdbBuilder
 if(BUILD_TESTING)
     add_executable(idb_overhaul_test validation/idb_overhaul_test.cpp)
     target_link_libraries(idb_overhaul_test PRIVATE IdbBuilder def_builder verilog_builder data_process idb ecc_logger)
-    foreach(case IN ITEMS fanout geometry_pg net_instances stream_archive_export replace_master_scale)
+    foreach(case IN ITEMS fanout geometry_pg net_instances stream_archive_export replace_master_scale bus_lifecycle merge_wire_segments)
         add_test(NAME idb_overhaul_${case} COMMAND idb_overhaul_test ${case})
     endforeach()
 endif()

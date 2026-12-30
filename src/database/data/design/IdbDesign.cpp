@@ -264,6 +264,9 @@ bool IdbDesign::removeIoPinSafe(IdbPin* pin)
 
   disconnectPinFromNet(pin);
   disconnectPinFromSpecialNet(pin);
+  if (_bus_list != nullptr) {
+    _bus_list->removePinRef(pin, _bus_bit_chars);
+  }
   return _io_pin_list->delete_pin(pin);
 }
 
@@ -384,6 +387,9 @@ bool IdbDesign::replaceInstanceMaster(const std::string& inst_name, const std::s
     for (auto* pin : old_pins) {
       disconnectPinFromNet(pin);
       disconnectPinFromSpecialNet(pin);
+      if (_bus_list != nullptr) {
+        _bus_list->removePinRef(pin, _bus_bit_chars);
+      }
     }
     instance->get_existing_pin_list()->reset();
   }
@@ -406,6 +412,21 @@ bool IdbDesign::replaceInstanceMaster(const std::string& inst_name, const std::s
       }
       if (connection.special_net != nullptr) {
         connectPinToSpecialNet(new_pin, connection.special_net);
+      }
+    }
+  }
+
+  if (_bus_list != nullptr && !_bus_list->get_bus_list().empty() && _bus_bit_chars != nullptr
+      && instance->get_existing_pin_list() != nullptr) {
+    for (auto* new_pin : instance->get_existing_pin_list()->get_pin_list()) {
+      if (new_pin == nullptr) {
+        continue;
+      }
+      if (auto info = IdbBus::parseBusName(new_pin->get_pin_name(), *_bus_bit_chars)) {
+        if (_bus_list->findBus(instance->get_name(), info->first).has_value()) {
+          _bus_list->addOrUpdate(instance->get_name() + "/" + info->first, info->second,
+                                 [new_pin, &info](IdbBus& bus) { bus.addPin(new_pin, info->second); });
+        }
       }
     }
   }
@@ -454,6 +475,9 @@ bool IdbDesign::removeInstanceSafe(const std::string& inst_name)
   for (auto* pin : pin_list) {
     disconnectPinFromNet(pin);
     disconnectPinFromSpecialNet(pin);
+    if (_bus_list != nullptr) {
+      _bus_list->removePinRef(pin, _bus_bit_chars);
+    }
   }
 
   if (_region_list != nullptr) {
@@ -673,6 +697,9 @@ bool IdbDesign::removeNetSafe(const std::string& net_name)
 
   disconnectAllPinsFromNet(net);
   net->clear_wire_list();
+  if (_bus_list != nullptr) {
+    _bus_list->removeNetRef(net, _bus_bit_chars);
+  }
 
   return _net_list->remove_net_only(net_name);
 }
