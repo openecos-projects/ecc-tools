@@ -30,6 +30,7 @@
 #include "IdbTerm.h"
 #include "IdbViaMaster.h"
 #include "IdbVias.h"
+#include "PGGeometry.hpp"
 #include "PGSegment.hpp"
 #include "PlanarRect.hpp"
 #include "Utility.hpp"
@@ -287,57 +288,121 @@ int32_t coreViaHeightLimit(idb::IdbLayerRouting* routing_layer, const std::vecto
   return max_height == INT32_MAX ? 0 : max_height;
 }
 
-inline bool extendStripeEnds(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y, int32_t enclosure_ur_x,
-                             int32_t enclosure_ur_y)
+// Build the index only when a via actually projects past a wire endpoint.
+class StripeExtensionCheck
+{
+ public:
+  explicit StripeExtensionCheck(std::vector<PGSegment>& segments) : _segments(segments) {}
+
+  bool accept(const PGSegment& line, const PlanarRect& added)
+  {
+    if (!_geometry) {
+      buildIndex();
+    }
+    const auto& layer = line.get_layer_name();
+    const int32_t net = netId(line.get_net_name());
+    const auto it = _database.get_routing_layer_name_to_idx_map().find(layer);
+    const int32_t spacing = it == _database.get_routing_layer_name_to_idx_map().end() ? 0 : _database.get_routing_layer_list()[it->second].get_spacing();
+    const int32_t length = (line.is_vertical() ? line.get_ur_y() - line.get_ll_y() + added.get_height()
+                                              : line.get_ur_x() - line.get_ll_x() + added.get_width());
+    const int32_t required = std::max(spacing, FPI.getRoutingLayerSpacing(layer, line.get_width(), length));
+    if (!_geometry->clear(layer, added, net, required) || !_halos->clear(layer, added, net, 0)) {
+      return false;
+    }
+    // Later extensions, including those on other nets, see the accepted increment.
+    _geometry->add(layer, added, net);
+    return true;
+  }
+
+ private:
+  Database& _database = FPDM.getDatabase();
+  std::vector<PGSegment>& _segments;
+  std::map<std::string, int32_t> _nets;
+  std::optional<PGGeometryIndex> _geometry;
+  std::optional<PGGeometryIndex> _halos;
+
+  int32_t netId(const std::string& name) { return _nets.try_emplace(name, _nets.size()).first->second; }
+
+  void buildIndex()
+  {
+    _nets = _database.get_pg_net_name_to_idx_map();
+    const int32_t bin = 32 * _database.get_micron_dbu();
+    _geometry.emplace(bin);
+    _halos.emplace(bin);
+    indexPlacedInstanceGeometry(*_geometry, _database);
+    indexRetainedRoutingGeometry(*_geometry, _database, replacedPGSpecialNetNames(_database, FPDM.getConfig()));
+    auto index_segments = [&](std::vector<PGSegment>& segments) {
+      for (auto& segment : segments) {
+        const int32_t net = netId(segment.get_net_name());
+        if (segment.is_line()) {
+          _geometry->add(segment.get_layer_name(), wireRect(segment), net);
+        } else if (segment.get_type() == PGSegmentType::kVia) {
+          for (const auto& shape : FPI.getPGViaShapes(segment)) {
+            _geometry->add(shape.get_layer_name(), shape, net);
+          }
+        }
+      }
+    };
+    index_segments(_database.get_pg_segment_list());
+    if (&_segments != &_database.get_pg_segment_list()) {
+      index_segments(_segments);
+    }
+    for (const auto& instance : _database.get_instance_list()) {
+      if (!instance.get_macro() || !instance.get_placed() || instance.is_delete_instance()) {
+        continue;
+      }
+      PlanarRect halo = instance.get_routing_halo_rect();
+      if (halo.get_width() <= 0 || halo.get_height() <= 0) {
+        const auto& body = instance.get_bounding_rect();
+        const int32_t margin = std::max(0, FPUTIL.transMicronToDBU(FPDM.getConfig().macro_routing_halo, _database.get_micron_dbu()));
+        halo.set_rect(body.get_ll_x() - margin, body.get_ll_y() - margin, body.get_ur_x() + margin, body.get_ur_y() + margin);
+      }
+      const int32_t top = macroTopRoutingOrder(_database, instance);
+      for (const auto& layer : _database.get_routing_layer_list()) {
+        if (top < 0 || layer.get_order() <= top) {
+          _halos->add(layer.get_name(), halo, -1);
+        }
+      }
+    }
+  }
+};
+
+bool extendStripeEnds(std::vector<PGSegment*>& lines, const PlanarRect& enclosure, StripeExtensionCheck& check)
 {
   bool covered = false;
-  for (PGSegment* line_segment : line_segment_list) {
-    if (line_segment->get_type() == PGSegmentType::kRing) {
+  for (auto* line : lines) {
+    if (line->get_type() == PGSegmentType::kRing || (!line->is_vertical() && !line->is_horizontal())) {
       continue;
     }
-    if (line_segment->is_vertical()) {
-      if (enclosure_ll_x < line_segment->get_ll_x() || line_segment->get_ur_x() < enclosure_ur_x || line_segment->get_ur_y() < enclosure_ll_y
-          || enclosure_ur_y < line_segment->get_ll_y()) {
-        continue;
-      }
-      if (line_segment->get_start_y() <= line_segment->get_end_y()) {
-        if (enclosure_ll_y < line_segment->get_ll_y()) {
-          line_segment->set_start_y(enclosure_ll_y);
-        }
-        if (line_segment->get_ur_y() < enclosure_ur_y) {
-          line_segment->set_end_y(enclosure_ur_y);
-        }
-      } else {
-        if (enclosure_ll_y < line_segment->get_ll_y()) {
-          line_segment->set_end_y(enclosure_ll_y);
-        }
-        if (line_segment->get_ur_y() < enclosure_ur_y) {
-          line_segment->set_start_y(enclosure_ur_y);
-        }
-      }
-      covered = (enclosure_ll_y >= line_segment->get_ll_y() && line_segment->get_ur_y() >= enclosure_ur_y) || covered;
-    } else if (line_segment->is_horizontal()) {
-      if (enclosure_ll_y < line_segment->get_ll_y() || line_segment->get_ur_y() < enclosure_ur_y || line_segment->get_ur_x() < enclosure_ll_x
-          || enclosure_ur_x < line_segment->get_ll_x()) {
-        continue;
-      }
-      if (line_segment->get_start_x() <= line_segment->get_end_x()) {
-        if (enclosure_ll_x < line_segment->get_ll_x()) {
-          line_segment->set_start_x(enclosure_ll_x);
-        }
-        if (line_segment->get_ur_x() < enclosure_ur_x) {
-          line_segment->set_end_x(enclosure_ur_x);
-        }
-      } else {
-        if (enclosure_ll_x < line_segment->get_ll_x()) {
-          line_segment->set_end_x(enclosure_ll_x);
-        }
-        if (line_segment->get_ur_x() < enclosure_ur_x) {
-          line_segment->set_start_x(enclosure_ur_x);
-        }
-      }
-      covered = (enclosure_ll_x >= line_segment->get_ll_x() && line_segment->get_ur_x() >= enclosure_ur_x) || covered;
+    const bool vertical = line->is_vertical();
+    auto low = [vertical](const PlanarRect& r) { return vertical ? r.get_ll_y() : r.get_ll_x(); };
+    auto high = [vertical](const PlanarRect& r) { return vertical ? r.get_ur_y() : r.get_ur_x(); };
+    const PlanarRect box = wireRect(*line);
+    if (low(box) > high(enclosure) || high(box) < low(enclosure)
+        || (vertical ? enclosure.get_ll_x() < box.get_ll_x() || enclosure.get_ur_x() > box.get_ur_x()
+                     : enclosure.get_ll_y() < box.get_ll_y() || enclosure.get_ur_y() > box.get_ur_y())) {
+      continue;
     }
+    const bool forward = vertical ? line->get_start_y() <= line->get_end_y() : line->get_start_x() <= line->get_end_x();
+    auto extend = [&](int32_t lo, int32_t hi, bool lower) {
+      if (lo >= hi) {
+        return;
+      }
+      const PlanarRect added = vertical ? PlanarRect(box.get_ll_x(), lo, box.get_ur_x(), hi) : PlanarRect(lo, box.get_ll_y(), hi, box.get_ur_y());
+      if (!check.accept(*line, added)) {
+        return;
+      }
+      const int32_t value = lower ? lo : hi;
+      if (vertical) {
+        lower == forward ? line->set_start_y(value) : line->set_end_y(value);
+      } else {
+        lower == forward ? line->set_start_x(value) : line->set_end_x(value);
+      }
+    };
+    extend(low(enclosure), low(box), true);
+    extend(high(box), high(enclosure), false);
+    const auto result = wireRect(*line);
+    covered |= low(result) <= low(enclosure) && high(result) >= high(enclosure);
   }
   return covered;
 }
@@ -379,6 +444,7 @@ void extendStripesForVias(std::vector<PGSegment>& pg_segment_list, size_t& adjus
     }
   }
 
+  StripeExtensionCheck check(pg_segment_list);
   size_t via_ordinal = 0;
   for (PGSegment& pg_segment : pg_segment_list) {
     if (pg_segment.get_type() != PGSegmentType::kVia) {
@@ -401,14 +467,14 @@ void extendStripesForVias(std::vector<PGSegment>& pg_segment_list, size_t& adjus
         const int32_t min_center = shape.get_ur_x() - index.max_vertical_half_width;
         const int32_t max_center = shape.get_ll_x() + index.max_vertical_half_width;
         for (auto it = index.vertical_by_x.lower_bound(min_center); it != index.vertical_by_x.end() && it->first <= max_center; ++it) {
-          extendStripeEnds(it->second, shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
+          extendStripeEnds(it->second, shape, check);
         }
       }
       if (!index.horizontal_by_y.empty()) {
         const int32_t min_center = shape.get_ur_y() - index.max_horizontal_half_width;
         const int32_t max_center = shape.get_ll_y() + index.max_horizontal_half_width;
         for (auto it = index.horizontal_by_y.lower_bound(min_center); it != index.horizontal_by_y.end() && it->first <= max_center; ++it) {
-          extendStripeEnds(it->second, shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
+          extendStripeEnds(it->second, shape, check);
         }
       }
     }
@@ -1432,7 +1498,8 @@ void FPInterface::applyViaEnclosureAdjustment(std::vector<PGSegment>& segments)
 bool FPInterface::adjustLineSegmentByViaEnclosure(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y,
                                                   int32_t enclosure_ur_x, int32_t enclosure_ur_y)
 {
-  return extendStripeEnds(line_segment_list, enclosure_ll_x, enclosure_ll_y, enclosure_ur_x, enclosure_ur_y);
+  StripeExtensionCheck check(FPDM.getDatabase().get_pg_segment_list());
+  return extendStripeEnds(line_segment_list, {enclosure_ll_x, enclosure_ll_y, enclosure_ur_x, enclosure_ur_y}, check);
 }
 
 bool FPInterface::outputPGVia(idb::IdbSpecialWire* idb_special_wire, PGSegment& pg_segment)

@@ -158,6 +158,34 @@ bool isUtilizationCell(const idb::IdbInstance& instance, const std::string& io_c
   return false;
 }
 
+// Without a definition, only infer an unambiguous single-terminal pad for a
+// configured core supply. Multi-terminal pads need an explicit package role.
+void discoverPowerPads(Config& config)
+{
+  std::set<std::string> supplies;
+  auto members = nlohmann::json::array();
+  for (auto* master : dmInst->get_idb_layout()->get_cell_master_list()->get_cell_master()) {
+    if (!master || !master->is_pad() || master->is_pad_filler() || isCornerMaster(*master) || master->get_term_num() != 1) {
+      continue;
+    }
+    auto* pin = master->get_term_list().front();
+    if (!pin || !(pin->is_power() || pin->is_ground())) {
+      continue;
+    }
+    const auto& net = pin->is_power() ? config.core_power_net : config.core_ground_net;
+    if (net.empty() || net != pin->get_name()) {
+      continue;
+    }
+    if (!supplies.insert(net).second) {
+      FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Multiple pad masters match supply '", net, "'. Specify io_placer.io_cell.definition.");
+    }
+    members.push_back({{"master", master->get_name()}, {"pin", pin->get_name()}, {"net_pattern", {net}}});
+  }
+  if (!members.empty()) {
+    config.io_cell_definition["power_members"] = std::move(members);
+  }
+}
+
 std::string configuredIOCorner(const Config& config)
 {
   if (config.io_placer_mode != IOPlacerMode::kIOCell || !hasIOCellDefinition(config)) {
@@ -172,11 +200,30 @@ std::string configuredIOCorner(const Config& config)
 void FPInterface::input(std::map<std::string, std::any>& config_map)
 {
   wrapConfig(config_map);
-  validateMicronRanges(checkedMicronDBU());
+  auto& config = FPDM.getConfig();
+  const int32_t dbu = checkedMicronDBU();
+  auto* design = dmInst->get_idb_design();
+  auto* instances = design ? design->get_instance_list() : nullptr;
+  if (config.io_placer_mode == IOPlacerMode::kIOPin && instances) {
+    for (auto* inst : instances->get_instance_list()) {
+      auto* master = inst ? inst->get_cell_master() : nullptr;
+      if (!master || (inst->has_placed() && !inst->is_unplaced()) || !(master->is_pad() || master->is_pad_filler())) {
+        continue;
+      }
+      if (config.io_placer_mode_auto && config.io_cell_configured && !hasIOCellDefinition(config)) {
+        discoverPowerPads(config);
+      }
+      if (!config.io_placer_mode_auto || !hasIOCellDefinition(config)) {
+        FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Netlist contains unplaced CLASS PAD instance '", inst->get_name(),
+                            "' while io_placer.mode resolved to io_pin. Configure io_placer.io_cell and select auto or io_cell.");
+      }
+      config.io_placer_mode = IOPlacerMode::kIOCell;
+      break;
+    }
+  }
+  validateMicronRanges(dbu);
   wrapDatabase();
-  const Config& config = FPDM.getConfig();
   if (config.io_placer_mode == IOPlacerMode::kIOCell) {
-    idb::IdbDesign* design = dmInst->get_idb_design();
     auto ensure_supply = [&](const std::string& name, idb::IdbConnectType type) {
       if (name.empty() || design->get_net_list()->find_net(name) != nullptr || design->get_special_net_list()->find_net(name) != nullptr) {
         return;
@@ -359,6 +406,10 @@ void FPInterface::wrapCellMasterMap()
     cell_master.set_block(idb_cell_master->is_block());
     cell_master.set_symmetry_x(idb_cell_master->is_symmetry_x());
     cell_master.set_symmetry_y(idb_cell_master->is_symmetry_y());
+    cell_master.set_symmetry_r90(idb_cell_master->is_symmetry_R90());
+    if (auto* site = idb_cell_master->get_site()) {
+      cell_master.set_site_name(site->get_name());
+    }
     cell_master.set_pad_filler(idb_cell_master->is_pad_filler());
     cell_master.set_spacer(idb_cell_master->is_spacer());
     cell_master.set_corner(isCornerMaster(*idb_cell_master) || idb_cell_master->get_name() == io_corner);

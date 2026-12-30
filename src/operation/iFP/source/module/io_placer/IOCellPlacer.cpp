@@ -1412,7 +1412,8 @@ std::array<IOCellPlacer::SideSignalPlan, 4> IOCellPlacer::planSideSignals(const 
 
 std::array<int64_t, 4> IOCellPlacer::sizePowerGroups(const std::array<std::vector<AtomicSignalUnit>, 4>& side_units,
                                                      const std::array<int64_t, 4>& side_line_len, const std::array<int64_t, 4>& side_sig_width,
-                                                     const std::array<int64_t, 4>& side_sig_count, int64_t single_pkg_span, int64_t spacing) const
+                                                     const std::array<int64_t, 4>& side_sig_count, int64_t single_pkg_span, int64_t spacing,
+                                                     const FillerSolver& filler_solver) const
 {
   const auto& db = FPDM.getDatabase();
   const int32_t max_sigs = _config.io_cell_power_max_signals_per_group;
@@ -1424,12 +1425,10 @@ std::array<int64_t, 4> IOCellPlacer::sizePowerGroups(const std::array<std::vecto
       ++netlist_power_counts[instance.get_master_name()];
     }
   }
-  int64_t netlist_complete_groups = std::numeric_limits<int64_t>::max();
+  // Each validated package contains one slot per distinct power master.
+  int64_t required_groups = 0;
   for (const auto& member : _definition.power_members) {
-    netlist_complete_groups = std::min(netlist_complete_groups, netlist_power_counts[member.master_name]);
-  }
-  if (_definition.power_members.empty() || netlist_complete_groups == std::numeric_limits<int64_t>::max()) {
-    netlist_complete_groups = 0;
+    required_groups = std::max(required_groups, netlist_power_counts[member.master_name]);
   }
 
   std::array<int64_t, 4> target_groups{};
@@ -1451,20 +1450,40 @@ std::array<int64_t, 4> IOCellPlacer::sizePowerGroups(const std::array<std::vecto
   }
 
   int64_t total_planned_groups = target_groups[0] + target_groups[1] + target_groups[2] + target_groups[3];
-  while (total_planned_groups < netlist_complete_groups) {
+  if (total_planned_groups >= required_groups) {
+    return target_groups;
+  }
+  const auto& masters = db.get_cell_master_map();
+  const int64_t corner = masters.at(_definition.corner_master_name).get_width();
+  std::array<int64_t, 4> depths{};
+  for (size_t s = 0; s < kEdges.size(); ++s) {
+    for (const auto& member : _definition.power_members) {
+      depths[s] = std::max<int64_t>(depths[s], masters.at(member.master_name).get_height());
+    }
+    for (const auto& unit : side_units[s]) {
+      for (const auto& slot : unit.slots) {
+        const auto& pad = db.get_instance_list()[slot.instance_idx];
+        depths[s] = std::max<int64_t>(depths[s], masters.at(pad.get_master_name()).get_height());
+      }
+    }
+  }
+  while (total_planned_groups < required_groups) {
     int32_t best_side = -1;
-    int64_t best_free = std::numeric_limits<int64_t>::lowest();
-    int64_t best_len_ratio = std::numeric_limits<int64_t>::lowest();
+    std::tuple<bool, int, int64_t, int64_t> best;
     for (size_t s = 0; s < kEdges.size(); ++s) {
       if (_config.io_cell_power_groups_per_side[s].has_value()) {
         continue;
       }
       const int64_t rem = side_line_len[s] - side_sig_width[s] - target_groups[s] * single_pkg_span;
-      const int64_t len_ratio = side_line_len[s] / (target_groups[s] + 1);
-      if (best_side < 0 || std::tie(rem, len_ratio) > std::tie(best_free, best_len_ratio)) {
+      const int64_t keepout = depths[s] > corner ? std::max<int64_t>(0, depths[(s + 1) % 4] - corner) : 0;
+      const int64_t after = rem - single_pkg_span;
+      // Prefer a side that closes exactly after adding the package. If all sides
+      // overflow, retain the deficit so the capacity report can request growth.
+      const int exact_gain = int(filler_solver.isExact(after)) - int(filler_solver.isExact(rem));
+      const auto score = std::tuple{after >= keepout, exact_gain, after - keepout, side_line_len[s] / (target_groups[s] + 1)};
+      if (best_side < 0 || score > best) {
         best_side = static_cast<int32_t>(s);
-        best_free = rem;
-        best_len_ratio = len_ratio;
+        best = score;
       }
     }
     if (best_side < 0) {
@@ -2431,12 +2450,11 @@ IOCellPlacer::IORingPlan IOCellPlacer::buildRingPlan() const
     }
   }
 
-  auto target_groups = sizePowerGroups(side_units, side_line_len, side_sig_width, side_sig_count, single_pkg_span, spacing);
+  const FillerSolver filler_solver = buildFillerSolver();
+  auto target_groups = sizePowerGroups(side_units, side_line_len, side_sig_width, side_sig_count, single_pkg_span, spacing, filler_solver);
   std::array<int64_t, 4> free{};
   const auto side_blocks = buildSideBlocks(signal_plans, side_units, side_line_len, side_sig_width, side_sig_count, target_groups, free, corner,
                                            single_pkg_span, spacing);
-  const FillerSolver filler_solver = buildFillerSolver();
-
   std::array<int64_t, 4> side_depths{};
   std::array<int64_t, 4> base_active_spans{};
   for (size_t i = 0; i < kEdges.size(); ++i) {
@@ -2540,7 +2558,6 @@ bool IOCellPlacer::place()
   verifyPlacement();
   normalizePowerInstanceNames();
   verifyAdjacencies();
-  warnUnusedPowerPads();
   bindIOPins();
   placeBondPads();
   return true;
@@ -2581,6 +2598,9 @@ void IOCellPlacer::resetExistingPlacement()
       instance.set_placed(false);
       instance.set_fixed(false);
       instance.set_placement_updated(false);
+      continue;
+    }
+    if (instance.is_from_netlist() && instance.is_delete_instance()) {
       continue;
     }
     if (powerMember(master)) {
@@ -2738,6 +2758,13 @@ void IOCellPlacer::placeFromFile(const IORingPlan& plan)
 void IOCellPlacer::verifyPlacement() const
 {
   auto& db = FPDM.getDatabase();
+  for (auto index : _power_instance_indices) {
+    const auto& pad = db.get_instance_list()[index];
+    if (pad.is_from_netlist() && !pad.is_delete_instance() && !pad.get_placed()) {
+      FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Unplaced netlist IO power pad '", pad.get_name(),
+                          "'. Provide enough power groups for each pad master.");
+    }
+  }
   for (auto index : _ring_instance_indices) {
     auto& cell = db.get_instance_list()[index];
     if (!cell.get_placed()) {
@@ -2756,8 +2783,12 @@ void IOCellPlacer::verifyPlacement() const
     if (!instance.get_placed() && isSignalMaster(instance.get_master_name())) {
       FPLOG.error(Loc::current(), "Missing placement for signal PAD '", instance.get_name(), "'.");
     }
-    if (instance.get_placed() && isIOMaster(instance.get_master_name())) {
-      placed.push_back(&instance);
+    if (isIOMaster(instance.get_master_name())) {
+      if (instance.get_placed()) {
+        placed.push_back(&instance);
+      } else if (instance.is_from_netlist()) {
+        FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Unplaced netlist IO cell '", instance.get_name(), "'.");
+      }
     }
   }
   std::ranges::sort(placed, {}, [](const Instance* cell) { return cell->get_bounding_rect().get_ll_x(); });
@@ -2867,16 +2898,6 @@ void IOCellPlacer::normalizePowerInstanceNames()
   }
   for (auto& pin : db.get_io_pin_list()) {
     rename_pin(pin);
-  }
-}
-
-void IOCellPlacer::warnUnusedPowerPads() const
-{
-  for (auto index : _power_instance_indices) {
-    const auto& pad = FPDM.getDatabase().get_instance_list()[index];
-    if (!pad.get_placed() && pad.is_from_netlist()) {
-      FPLOG.warn(Loc::current(), "Unused netlist IO power pad '", pad.get_name(), "' remains unplaced.");
-    }
   }
 }
 

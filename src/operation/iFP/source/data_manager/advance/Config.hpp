@@ -110,6 +110,8 @@ class Config
   double die_margin_top_micron;                       // optional
   double die_margin_bottom_micron;                    // optional
   IOPlacerMode io_placer_mode;                        // required
+  bool io_placer_mode_auto = false;
+  bool io_cell_configured = false;
   PlacementMode io_pin_placement_mode;                // required
   std::vector<std::string> io_pin_layer_name_list;    // optional
   std::string input_io_pin_path;                      // optional

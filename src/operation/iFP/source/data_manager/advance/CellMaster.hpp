@@ -66,6 +66,8 @@ class CellMaster
   const std::vector<InstancePinShape>& get_cut_obstruction_shapes() const { return _cut_obstruction_shapes; }
   bool get_symmetry_x() const { return _symmetry_x; }
   bool get_symmetry_y() const { return _symmetry_y; }
+  bool get_symmetry_r90() const { return _symmetry_r90; }
+  const std::string& get_site_name() const { return _site_name; }
 
   // const getter
   const std::string& get_name() const { return _name; }
@@ -96,6 +98,8 @@ class CellMaster
   void set_pin_centers_dbu(const std::map<std::string, std::pair<double, double>>& centers) { _pin_centers_dbu = centers; }
   void set_symmetry_x(bool value) { _symmetry_x = value; }
   void set_symmetry_y(bool value) { _symmetry_y = value; }
+  void set_symmetry_r90(bool value) { _symmetry_r90 = value; }
+  void set_site_name(const std::string& name) { _site_name = name; }
 
   // function
 
@@ -124,6 +128,8 @@ class CellMaster
   std::vector<InstancePinShape> _cut_obstruction_shapes;
   bool _symmetry_x = false;
   bool _symmetry_y = false;
+  bool _symmetry_r90 = false;
+  std::string _site_name;
 };
 
 }  // namespace ifp

@@ -288,21 +288,24 @@ bool testIOCoreStraightOnly(const std::string& directory)
     kBlocked,
     kOffset,
     kOutsideCore,
+    kPartialReach,
+    kBlockedJog,
     kTwoPorts,
     kSignalObstacle,
     kBlockedAdvisory
   };
   bool passed = true;
   for (const auto scenario : {Scenario::kBridge, Scenario::kExtension, Scenario::kDeferredDirect, Scenario::kDeferredBridge, Scenario::kBlocked,
-                              Scenario::kOffset, Scenario::kOutsideCore, Scenario::kTwoPorts, Scenario::kSignalObstacle, Scenario::kBlockedAdvisory}) {
+                              Scenario::kOffset, Scenario::kOutsideCore, Scenario::kPartialReach, Scenario::kBlockedJog, Scenario::kTwoPorts, Scenario::kSignalObstacle, Scenario::kBlockedAdvisory}) {
     const bool deferred = scenario == Scenario::kDeferredDirect || scenario == Scenario::kDeferredBridge;
     const bool extension = scenario == Scenario::kExtension || deferred;
     const bool blocked = scenario == Scenario::kBlocked || scenario == Scenario::kBlockedAdvisory;
     const bool offset = scenario == Scenario::kOffset;
-    const bool outside = scenario == Scenario::kOutsideCore;
+    const bool outside = scenario == Scenario::kOutsideCore || scenario == Scenario::kBlockedJog;
+    const bool partial = scenario == Scenario::kPartialReach;
     const bool signal_obstacle = scenario == Scenario::kSignalObstacle;
     const bool two_ports = scenario == Scenario::kTwoPorts || signal_obstacle;
-    const int expected_connected = two_ports ? (signal_obstacle ? 1 : 2) : (scenario == Scenario::kBridge || extension);
+    const int expected_connected = two_ports ? (signal_obstacle ? 1 : 2) : (scenario == Scenario::kBridge || extension || partial || scenario == Scenario::kOutsideCore);
     const int expected_unresolved = (two_ports ? 2 : 1) - expected_connected;
     initFixture(directory);
     auto& database = FPDM.getDatabase();
@@ -328,6 +331,22 @@ bool testIOCoreStraightOnly(const std::string& directory)
     rail.set_core_port(true);
     rail.set_rect(9000, 3000, 10000, 7000);
     pad.get_pg_pin_shapes().push_back(rail);
+    if (outside || partial) {
+      options.pin_layers = {"M99"};
+      addConnect("M99", "M10");
+      pad.get_pg_pin_shapes().front().set_layer_name("M99");
+      if (partial) {
+        options.max_contacts_per_port = 1;
+        options.pin_layers.push_back("M10");
+        rail.set_rect(9000, 8000, 10000, 10000);
+        pad.get_pg_pin_shapes().push_back(rail);
+      }
+      if (scenario == Scenario::kBlockedJog) {
+        auto& obs = pad.get_obstruction_shapes().emplace_back();
+        obs.set_layer_name("M99");
+        obs.set_rect(0, 500, 10000, 2000);
+      }
+    }
     if (deferred) {
       options.pin_layers.push_back("M2");
       options.require_each_pin_layer = true;
@@ -363,7 +382,7 @@ bool testIOCoreStraightOnly(const std::string& directory)
     Instance instance;
     instance.set_name("pad");
     instance.set_master_name(pad.get_name());
-    const int32_t pad_y = outside ? 85000 : 40000;
+    const int32_t pad_y = outside ? 85000 : partial ? 72500 : 40000;
     instance.set_coord(0, pad_y);
     instance.set_width(10000);
     instance.set_height(10000);
@@ -423,6 +442,25 @@ bool testIOCoreStraightOnly(const std::string& directory)
     const std::string expected = "Connected ports: " + std::to_string(expected_connected) + "\nUnresolved ports: " + std::to_string(expected_unresolved) + "\n";
     passed = check(text.find(expected) != std::string::npos, "IO report must distinguish straight connections from unresolved ports") && passed;
     passed = check(text.find("policy=straight") != std::string::npos, "IO report must state the active routing policy") && passed;
+    if (outside || partial) {
+      int32_t wires = 0;
+      bool via = false;
+      for (const auto& segment : database.get_pg_segment_list()) {
+        if (segment.get_net_name() != "VDD_A") continue;
+        wires += segment.get_type() == PGSegmentType::kIoWire;
+        via |= segment.get_type() == PGSegmentType::kVia && segment.get_bottom_layer_name() == "M99";
+      }
+      if (partial) {
+        passed = check(wires == 1 && via && text.find("outside_core_range=0") != std::string::npos,
+                       "A reachable rail on one pin layer must allow a straight bridge") && passed;
+      } else if (scenario == Scenario::kBlockedJog) {
+        passed = check(!wires && !via, "Blocked perimeter access must leave no partial wires or vias") && passed;
+      } else {
+        passed = check(wires == 2 && via && text.find("mode=perimeter_jog") != std::string::npos,
+                       "An outlying supply pad needs a perimeter jog and a legal crossing via") && passed;
+      }
+      continue;
+    }
     if (deferred) {
       const auto expected_direct = options.allow_bridge ? "Direct connections: 2" : "Direct connections: 3";
       passed = check(text.find(expected_direct) != std::string::npos && text.find("layer=M10 rails=1 routes=2 stripes=2") != std::string::npos
@@ -1573,7 +1611,7 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
                    "Blocked on-pin VIA4 must fall back to an inward MET4 stub with VIA4 placed outside pad cut OBS")
              && passed;
 
-    // 4c. Unsupported >2-terminal mixed PAD+Macro net must warn and skip without partial routing.
+    // Both pads must join the shared supply tree.
     setup_dedicated_case(false, true, false, false);
     FPI.resetPGViaAdjustment();
     FPPG.generate();
@@ -1583,7 +1621,7 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
       if (seg.get_net_name() == "PLL_AVSS") ++avss_segs;
       if (seg.get_net_name() == "DVDD_DRV") ++dvdd_segs;
     }
-    passed = check(avss_segs == 0 && dvdd_segs > 0, "3-terminal mixed PAD+macro net must not be partially routed while valid pairs still succeed") && passed;
+    passed = check(avss_segs > 0 && dvdd_segs > 0, "A two-pad supply and an independent supply must both be routed") && passed;
 
     // 4d. Pre-existing routed SPECIALNET must be preserved (unclaimed by dedicated router).
     setup_dedicated_case(false, false, false, true);
@@ -1597,7 +1635,7 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
                    "Pre-routed dedicated SPECIALNET must be preserved without generating replacement segments")
              && passed;
 
-    // 4e. Routing failure midway must fail fatally and commit zero dedicated segments (atomic rollback).
+    // A blocked supply must leave unrelated routes intact.
     setup_dedicated_case(false, false, true, false);
     FPI.resetPGViaAdjustment();
     bool threw_on_impossible = false;
@@ -1606,15 +1644,16 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     } catch (const std::runtime_error&) {
       threw_on_impossible = true;
     }
-    int32_t partial_dedicated = 0;
+    std::set<std::string> committed_supplies;
     for (const auto& seg : FPDM.getDatabase().get_pg_segment_list()) {
       const std::string& n = seg.get_net_name();
       if (n == "DVDD_DRV" || n == "DVSS_DRV" || n == "PLL_AVDD" || n == "PLL_AVSS") {
-        ++partial_dedicated;
+        committed_supplies.insert(n);
       }
     }
-    passed = check(threw_on_impossible && partial_dedicated == 0,
-                   "Dedicated routing failure must be fatal and commit zero partial dedicated segments")
+    passed = check(threw_on_impossible && committed_supplies.size() == 2
+                       && std::ranges::all_of(committed_supplies, [](const auto& name) { return name.find("VSS") != std::string::npos; }),
+                   "Only the two independent ground supplies should survive blocked power pad exits")
              && passed;
   }
 

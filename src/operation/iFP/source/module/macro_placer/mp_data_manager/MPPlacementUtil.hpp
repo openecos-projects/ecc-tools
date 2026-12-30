@@ -127,17 +127,44 @@ struct MPMacro
   double over_v_tracks_per_um = 0.0;
   bool unknown_over_h = false;
   bool unknown_over_v = false;
+  bool sym_x = true;
+  bool sym_y = true;
+  bool sym_r90 = false;
 
   double cx() const { return x + w / 2; }
   double cy() const { return y + h / 2; }
   double area() const { return w * h; }
-  void copySlot(const MPMacro& slot)
-  {
-    x = slot.x;
-    y = slot.y;
-    orient = slot.orient;
-  }
+  void copySlot(const MPMacro& slot);
 };
+
+inline bool isOrientationAllowed(const MPMacro& macro, PlacementOrientation orient)
+{
+  switch (orient) {
+    case PlacementOrientation::kN:
+      return true;
+    case PlacementOrientation::kFN:
+      return macro.sym_y;
+    case PlacementOrientation::kFS:
+      return macro.sym_x;
+    case PlacementOrientation::kS:
+      return (macro.sym_x && macro.sym_y) || macro.sym_r90;
+    case PlacementOrientation::kW:
+    case PlacementOrientation::kE:
+      return macro.sym_r90;
+    case PlacementOrientation::kFW:
+    case PlacementOrientation::kFE:
+      return macro.sym_r90 && (macro.sym_x || macro.sym_y);
+    default:
+      return false;
+  }
+}
+
+inline void MPMacro::copySlot(const MPMacro& slot)
+{
+  x = slot.x;
+  y = slot.y;
+  orient = isOrientationAllowed(*this, slot.orient) ? slot.orient : PlacementOrientation::kN;
+}
 
 using Macros = std::vector<MPMacro>;
 
@@ -352,12 +379,14 @@ inline PlacementOrientation orientPinToward(std::string_view local_pin_side, std
 inline PlacementOrientation orientMacroInward(const MPMacro& macro, const Box& core, std::optional<bool> on_top_wall = {},
                                               std::optional<bool> on_right_wall = {})
 {
-  if (macro.pin_side == "bottom" || macro.pin_side == "top") {
-    const bool top = on_top_wall.value_or(macro.cy() >= (core[1] + core[3]) / 2);
-    return orientPinToward(macro.pin_side, top ? "bottom" : "top");
-  }
+  const bool top = on_top_wall.value_or(macro.cy() >= (core[1] + core[3]) / 2);
   const bool right = on_right_wall.value_or(macro.cx() >= (core[0] + core[2]) / 2);
-  return orientPinToward(macro.pin_side, right ? "left" : "right");
+  const bool vertical = macro.pin_side == "bottom" || macro.pin_side == "top";
+  const auto orient = orientPinToward(macro.pin_side, vertical ? (top ? "bottom" : "top") : (right ? "left" : "right"));
+  if (isOrientationAllowed(macro, orient)) {
+    return orient;
+  }
+  return isOrientationAllowed(macro, PlacementOrientation::kS) ? PlacementOrientation::kS : PlacementOrientation::kN;
 }
 
 inline Ids sequence(int count)
@@ -421,12 +450,14 @@ struct PlacementPriors
 };
 
 std::string localPinSide(const CellMaster& master);
-AdaptiveHaloPlan deriveAdaptiveHaloAndSpacing(const Database& database, const Config& config);
+AdaptiveHaloPlan deriveAdaptiveHaloAndSpacing(const Database& database, const Config& config, const Core* sizing_core = nullptr);
+void configureMacroSpacing(DrcAwareOptions& opts, const AdaptiveHaloPlan& plan, const Config& config);
+int32_t minPGChannelWidth(const Database& database, const Config& config);
 std::map<int32_t, PlanarRect> computeDynamicMacroHalos(const Database& database, const Config& config, const AdaptiveHaloPlan& plan);
 std::vector<MacroRoutingBlockage> computeSoleLayerBlockages(const Database& database, const Config& config);
 void populateMacroRoutingCapacities(const Database& database, const Config& config, const AdaptiveHaloPlan& plan, Macros& macros, DrcAwareOptions& opts);
 std::shared_ptr<const BufferAccessContext> buildBufferAccessContext(const Database& database, const Config& config, const AdaptiveHaloPlan& plan,
-                                                                    int32_t min_pg_channel_width_dbu);
+                                                                    int32_t min_pg_channel_width_dbu, const Core* sizing_core = nullptr);
 std::optional<double> resolveBufferReach(const Config& config, const AdaptiveHaloPlan& plan, std::string* source = nullptr);
 BufferAccessMetrics evaluateBufferAccess(const Macros& placed, const BufferAccessContext& context, double reach_um, bool include_fixed = true);
 BufferAccessMetrics evaluateBufferAccessOnRows(const Macros& placed, const std::vector<Row>& usable_rows, const Database& database,
@@ -474,6 +505,53 @@ struct Block
 
 using Blocks = std::vector<Block>;
 
+struct ArrayPitch
+{
+  double size, gap;
+  int interval;
+  double channel;
+  int edge_limit;
+
+  double gapBefore(int index) const { return index && index % interval == 0 ? channel : gap; }
+  double gaps(int index, int count) const
+  {
+    int avenues = index / interval;
+    // Outermost rows can only reach the next live band from one direction.
+    if (edge_limit < interval) {
+      const int tail = (count - 1) % interval + 1;
+      avenues += index >= edge_limit;
+      avenues += count > interval && tail > edge_limit && index >= count - edge_limit;
+    }
+    return index * gap + avenues * (channel - gap);
+  }
+  double offset(int index, int count) const { return index * size + gaps(index, count); }
+  double span(int count) const { return offset(count - 1, count) + size; }
+  ArrayPitch aligned(double pitch) const
+  {
+    auto align = [&](double space) { return snapRowUp(size + space, 0, pitch) - size; };
+    return {size, align(gap), interval, align(channel), edge_limit};
+  }
+};
+
+struct ArrayChannels
+{
+  double reach = 0;
+  double gap_x = 0, gap_y = 0;
+
+  ArrayPitch pitch(double size, double spacing, bool vertical) const
+  {
+    auto banks = [&](double distance) {
+      const double count = std::floor(distance / std::max(1e-3, size + spacing));
+      return reach > 0 ? static_cast<int>(std::clamp(count, 1.0, double(INT_MAX))) : INT_MAX;
+    };
+    const int interval = banks(1.5 * reach);
+    return {size, spacing, interval, std::max(spacing, vertical ? gap_y : gap_x), vertical ? banks(reach) : interval};
+  }
+};
+
+ArrayChannels arrayChannels(const DrcAwareOptions& opts);
+Layout macroShelf(const std::vector<Point>& sizes, double limit, bool vertical, double spacing, const ArrayChannels& channels);
+
 struct BayShape
 {
   int rows = 0, cols = 0;
@@ -500,12 +578,13 @@ class ArrayPerimeter
   ArrayPerimeter(const Macros& macros, const DrcAwareOptions& options);
   ArrayPerimeter(const ArrayPerimeter&) = delete;
   ArrayPerimeter& operator=(const ArrayPerimeter&) = delete;
-  DrcAwareResult place();
+  DrcAwareResult place(bool allow_unbuffered = true);
 
  private:
   const Macros& original;
   const DrcAwareOptions& opts;
   const double spacing, halo, xl, yl, xh, yh, width, height, avenue;
+  const ArrayChannels channels;
   const std::vector<Box> keepouts;
   Groups groups;
   Coupling shared;
@@ -531,6 +610,7 @@ class ArrayPerimeter
   void placeHorizontalBay(const Rows& rows, const std::vector<double>& coords, bool top, bool align_right, bool split, bool spread);
   bool chooseShapes(const Sides& edges, std::vector<BayShape>& shapes);
   bool tryBays(const ArrayPlan& plan);
+  bool tryShelf(const Layout& layout, double x, double y);
   bool promoteWide(const Ids& targets, bool top, const Ids& opposing, Ids& spill, int& side);
   bool placeWallArray(int group, int side);
   Blocks buildBlocks(int group, const Ids& ids, int parent = -1, bool inward = false) const;

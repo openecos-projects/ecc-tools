@@ -326,9 +326,8 @@ struct CoreCells
   double core_area = 0;
 };
 
-CoreCells coreCells(const Database& database, bool placed_only)
+CoreCells coreCells(const Database& database, bool placed_only, const Core& core)
 {
-  const auto& core = database.get_core();
   const double dbu = database.get_micron_dbu();
   CoreCells result;
   result.core_area = (core.get_width() / dbu) * (core.get_height() / dbu);
@@ -543,18 +542,18 @@ std::string localPinSide(const CellMaster& master)
   return *dominant ? names[dominant - counts.begin()] : "";
 }
 
-AdaptiveHaloPlan deriveAdaptiveHaloAndSpacing(const Database& database, const Config& config)
+AdaptiveHaloPlan deriveAdaptiveHaloAndSpacing(const Database& database, const Config& config, const Core* sizing_core)
 {
   AdaptiveHaloPlan plan;
   plan.signal_layers = signalLayers(database, config);
-  const double row = plan.row_height_um = rowHeight(database);
+  const auto& core = sizing_core ? *sizing_core : database.get_core();
+  const double dbu = database.get_micron_dbu();
+  const double row = plan.row_height_um = sizing_core ? database.get_site_map().at(core.get_core_site_name()).get_height() / dbu : rowHeight(database);
   plan.routing = routingProfile(database, config, plan.signal_layers, row);
   plan.track_pitch_um = plan.routing.track_pitch_um;
   const HaloScale units{static_cast<double>(database.get_micron_dbu()), row};
   const double minimum = plan.min_halo_um = units.snap(4 * row);
-  const auto cells = coreCells(database, false);
-  const double dbu = database.get_micron_dbu();
-  const auto& core = database.get_core();
+  const auto cells = coreCells(database, false, core);
   const Box core_um{core.get_ll_x() / dbu, core.get_ll_y() / dbu, core.get_ur_x() / dbu, core.get_ur_y() / dbu};
   std::map<std::string, int> counts, movable_counts, automatic_counts;
   double occupied = 0;
@@ -1086,7 +1085,7 @@ std::map<int32_t, PlanarRect> computeDynamicMacroHalos(const Database& database,
 {
   const double dbu = database.get_micron_dbu();
   const auto& core = database.get_core();
-  const auto cells = coreCells(database, true);
+  const auto cells = coreCells(database, true, core);
   BufferAccessContext context;
   context.halo_plan = plan;
   context.physical_core_um = {core.get_ll_x() / dbu, core.get_ll_y() / dbu, core.get_ur_x() / dbu, core.get_ur_y() / dbu};
@@ -1125,11 +1124,11 @@ std::map<int32_t, PlanarRect> computeDynamicMacroHalos(const Database& database,
 }
 
 std::shared_ptr<const BufferAccessContext> buildBufferAccessContext(const Database& database, const Config& config, const AdaptiveHaloPlan& plan,
-                                                                    int32_t min_pg_channel_width_dbu)
+                                                                    int32_t min_pg_channel_width_dbu, const Core* sizing_core)
 {
   auto context = std::make_shared<BufferAccessContext>();
   const double dbu = static_cast<double>(database.get_micron_dbu());
-  const auto& core = database.get_core();
+  const auto& core = sizing_core ? *sizing_core : database.get_core();
   context->halo_plan = plan;
   if (!config.macro_adaptive_halo_spacing) {
     context->halo_plan.nonpin_halo_um = config.macro_placement_halo;
@@ -1149,7 +1148,9 @@ std::shared_ptr<const BufferAccessContext> buildBufferAccessContext(const Databa
     }
   }
 
-  context->row_runs = compressRowsToRuns(database.get_row_list(), database);
+  if (!sizing_core) {
+    context->row_runs = compressRowsToRuns(database.get_row_list(), database);
+  }
   if (!context->row_runs.empty()) {
     context->site_width_um = context->row_runs.front().site_pitch / dbu;
   } else if (auto it = database.get_site_map().find(core.get_core_site_name()); it != database.get_site_map().end() && it->second.get_width() > 0) {
@@ -1220,6 +1221,36 @@ std::shared_ptr<const BufferAccessContext> buildBufferAccessContext(const Databa
     }
   }
   return context;
+}
+
+ArrayChannels arrayChannels(const DrcAwareOptions& opts)
+{
+  if (!opts.buffer_access || !(opts.buffer_reach_um.value_or(0.0) > 0.0)) {
+    return {};
+  }
+  const auto& context = *opts.buffer_access;
+  const auto& plan = context.halo_plan;
+  const double dbu = context.grid.dbu_per_um;
+  const double row = opts.row_height_um;
+  const double site = std::max(context.site_width_um, opts.site_width_um);
+  double halo = std::max(opts.halo_um, context.static_halo_um);
+  double min_live = 2 * row;
+  if (context.dynamic_halo) {
+    // A seam at the closing threshold is consumed by the two facing halos.
+    min_live = std::max(min_live, plan.nonpin_seam_max_um - 2 * plan.nonpin_halo_um);
+    const HaloScale units{dbu, row};
+    for (const auto& [name, pins] : context.master_pin_demands) {
+      const double flux = *std::max_element(pins.side_flux.begin(), pins.side_flux.end());
+      if (flux > 0) {
+        // Include the wall penalty used by evaluateMacroHalos for a blocked escape direction.
+        halo = std::max(halo, units.snap((plan.nonpin_auto_um + 1.25 * flux) * plan.user_scale));
+      }
+    }
+  }
+  // One extra pitch absorbs outward site/row rounding at the two cut edges.
+  const double width = snapRowUp(std::max(min_live, context.min_buffer_width_dbu / dbu), 0, site) + site;
+  const double height = min_live + row + 2 * context.rail_margin_dbu / dbu;
+  return {*opts.buffer_reach_um, 2 * halo + width, 2 * halo + height};
 }
 
 std::optional<double> resolveBufferReach(const Config& config, const AdaptiveHaloPlan& plan, std::string* source)
@@ -1308,7 +1339,7 @@ std::vector<MacroRoutingBlockage> computeSoleLayerBlockages(const Database& data
   std::vector<MacroRoutingBlockage> result;
   const auto signal_layers = signalLayers(database, config);
   std::map<std::string, std::optional<std::string>> cache;
-  for (int idx : coreCells(database, true).macros) {
+  for (int idx : coreCells(database, true, database.get_core()).macros) {
     const auto& instance = database.get_instance_list()[idx];
     const auto& name = instance.get_master_name();
     auto [entry, inserted] = cache.try_emplace(name);

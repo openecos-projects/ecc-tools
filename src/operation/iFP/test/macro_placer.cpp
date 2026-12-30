@@ -125,6 +125,7 @@ void testCornerInsetsAndStripeIndependence()
   auto& config = FPDM.getConfig();
   const auto& site = database.get_site_map().at("SITE");
   auto& master = addMaster(database, "RAM", 60000, 40000, true);
+  master.set_symmetry_x(true);
   master.set_signal_pin_count(112);
   master.get_signal_pin_shapes().emplace_back().set_rect(29500, 0, 30500, 500);
   for (int idx = 1; idx <= 4; ++idx) {
@@ -537,10 +538,178 @@ void testBufferAccessUnfoldingFlow()
   check(fast_coords == off_coords && fast_access.has_capacity, "Fast path must not perturb an already-accessible placement");
 }
 
+void testMacroSymmetry()
+{
+  using O = PlacementOrientation;
+  MPMacro item;
+  item.sym_x = item.sym_y = false;
+  item.pin_side = "bottom";
+  const Box core{0, 0, 100, 100};
+  check(orientMacroInward(item, core, false) == O::kN, "A master without symmetry must stay unmirrored");
+  MPMacro slot;
+  slot.orient = O::kFS;
+  item.copySlot(slot);
+  check(item.orient == O::kN, "A slot cannot grant a disallowed orientation");
+  for (int mask = 0; mask < 8; ++mask) {
+    item.sym_x = mask & 1;
+    item.sym_y = mask & 2;
+    item.sym_r90 = mask & 4;
+    check(isOrientationAllowed(item, O::kN) && isOrientationAllowed(item, O::kFS) == item.sym_x
+              && isOrientationAllowed(item, O::kFN) == item.sym_y && isOrientationAllowed(item, O::kS) == (mask == 3 || mask >= 4)
+              && isOrientationAllowed(item, O::kW) == item.sym_r90 && isOrientationAllowed(item, O::kE) == item.sym_r90
+              && isOrientationAllowed(item, O::kFW) == (mask > 4) && isOrientationAllowed(item, O::kFE) == (mask > 4),
+          "Macro symmetry must constrain every orientation");
+  }
+}
+
+void testArrayChannels(bool auto_size, bool dynamic)
+{
+  PlacementFixture fixture(1000000, 1200000, 200);
+  auto& db = FPDM.getDatabase();
+  auto& config = FPDM.getConfig();
+  config.macro_dynamic_halo = dynamic;
+  for (auto& layer : db.get_routing_layer_list()) {
+    layer.set_wire_width(100);
+    layer.set_resistance_per_sq(1.0);
+    layer.set_capacitance_per_sq_um(100.0 / (120.0 * 120.0));
+  }
+  auto& master = addMaster(db, "SRAM_MACRO", 75000, 56000, true);
+  master.set_signal_pin_count(32);
+  master.get_signal_pin_shapes().emplace_back().set_rect(37000, 0, 38000, 500);
+  for (int i = 0; i < 48; ++i) {
+    addCell(db, "bank_" + std::to_string(i), "SRAM_MACRO");
+  }
+  if (auto_size) {
+    config.die_mode = DieMode::kDieUtil;
+    config.die_utilization = 0.95;
+    config.die_aspect_ratio = 1.0;
+    config.die_site_name = "SITE";
+    db.set_cell_area(48 * 75 * 56);
+    DieBuilder::initInst();
+    FPDB.build();
+    DieBuilder::destroyInst();
+  }
+  const auto plan = deriveAdaptiveHaloAndSpacing(db, config);
+  const double reach = resolveBufferReach(config, plan).value_or(0);
+  check(std::abs(reach - 120) < kEps, "Expected the synthetic array to need channels every two banks");
+  const auto access = buildBufferAccessContext(db, config, plan, 0);
+  FPMP.placeMacros();
+  Macros placed;
+  std::set<int> xs, ys;
+  for (const auto& cell : db.get_instance_list()) {
+    check(cell.get_placed() && cell.get_orient() == PlacementOrientation::kN, "Array placement must honor missing master symmetry");
+    xs.insert(cell.get_x());
+    ys.insert(cell.get_y());
+    auto& macro = placed.emplace_back();
+    macro.master_name = cell.get_master_name();
+    macro.x = cell.get_x() / 1000.;
+    macro.y = cell.get_y() / 1000.;
+    macro.w = 75;
+    macro.h = 56;
+    macro.pin_side = "bottom";
+  }
+  check(xs.size() >= 4 && ys.size() >= 4, "Expected a deep multi-column array");
+  FPMP.place();
+  const auto& rows = db.get_row_list();
+  const auto metrics = evaluateBufferAccessOnRows(placed, rows, db, *access, reach, false);
+  check(metrics.has_capacity && metrics.violating_count == 0, "Every macro must remain within reach of a live row");
+  auto liveGaps = [&](const std::set<int>& coords, bool vertical) {
+    int live = 0;
+    for (auto it = std::next(coords.begin()); it != coords.end(); ++it) {
+      int lo = *std::prev(it) + (vertical ? 56000 : 75000);
+      live += std::ranges::any_of(rows, [&](const Row& row) {
+        return vertical ? row.get_ll_y() >= lo && row.get_ur_y() <= *it && row.get_width() == db.get_core().get_width()
+                        : row.get_ll_x() >= lo && row.get_ur_x() <= *it && row.get_width() >= 2800;
+      });
+    }
+    return live;
+  };
+  check(liveGaps(xs, false) >= int(xs.size() - 1) / 2 && liveGaps(ys, true) >= int(ys.size() - 1) / 2,
+        "Both periodic avenues and horizontal channels must survive row cutting");
+}
+
+void testWallChannels()
+{
+  PlacementFixture fixture(900000, 600000, 200);
+  auto& db = FPDM.getDatabase();
+  auto& config = FPDM.getConfig();
+  addMaster(db, "MEM", 75000, 56000, true);
+  Macros macros;
+  for (int group = 0; group < 5; ++group) {
+    for (int bank = 0; bank < (group == 4 ? 4 : 8); ++bank) {
+      auto& item = macros.emplace_back();
+      item.name = "group" + std::to_string(group) + ".bank" + std::to_string(bank) + ".mem";
+      item.master_name = "MEM";
+      item.w = 75;
+      item.h = 56;
+      addCell(db, item.name, item.master_name);
+    }
+  }
+  const auto plan = deriveAdaptiveHaloAndSpacing(db, config);
+  const auto access = buildBufferAccessContext(db, config, plan, 30001);
+  DrcAwareOptions opts;
+  configureMacroSpacing(opts, plan, config);
+  opts.core_um = {0, 0, 900, 600};
+  opts.grid = {1000, 5};
+  opts.site_width_um = 0.2;
+  opts.buffer_reach_um = 120;
+  opts.buffer_access = access.get();
+  const auto result = placeDrcAware(macros, opts);
+  check(result.strategy == "k_array_wall_overflow", "Expected three overflow banks along the side walls");
+  const auto metrics = evaluateBufferAccess(result.macros, *access, 120, false);
+  check(metrics.has_capacity && metrics.violating_count == 0, "Wall arrays must retain buffer access after reserving the power channel");
+  const auto channels = arrayChannels(opts);
+  check(channels.gap_x >= 2 * opts.halo_um + 30.2, "Avenues must accommodate the power channel rounded up to whole sites");
+  for (int group : {2, 3}) {
+    std::set<double> levels;
+    for (int i = 8 * group; i < 8 * (group + 1); ++i) {
+      levels.insert(result.macros[i].y);
+    }
+    check(levels.size() == 4 && *std::next(levels.begin(), 2) - *std::next(levels.begin()) >= 56 + channels.gap_y - kEps,
+          "The middle seam in a four-row wall array must remain open");
+  }
+}
+
+void testDieUtilPlacedBounds()
+{
+  PlacementFixture fixture(100000, 100000, 200);
+  auto& db = FPDM.getDatabase();
+  auto& config = FPDM.getConfig();
+  config.die_mode = DieMode::kDieUtil;
+  config.die_site_name = "SITE";
+  config.die_utilization = 1;
+  config.die_aspect_ratio = 1;
+  config.die_margin_left_micron = config.die_margin_bottom_micron = 2.001;
+  config.macro_adaptive_halo_spacing = false;
+  config.macro_dynamic_halo = false;
+  db.set_manufacture_grid(5);
+  db.set_cell_area(10000);
+  addMaster(db, "SRAM_MACRO", 140000, 40000, true);
+  auto& macro = addCell(db, "bank", "SRAM_MACRO");
+  macro.set_placed(true);
+  macro.set_fixed(true);
+  macro.set_orient(PlacementOrientation::kW);
+  macro.set_coord(40000, 30000);
+  macro.set_bounding_rect(40000, 30000, 80000, 170000);
+  macro.set_has_imported_placement_halo(true);
+  macro.set_imported_placement_halo_rect(PlanarRect(38000, 28000, 82000, 175001));
+  addMaster(db, "BUF", 200, 1400);
+  place(addCell(db, "buf", "BUF"), 111000, 2005);
+  addMaster(db, "PAD_SIG", 20000, 20000).set_pad(true);
+  place(addCell(db, "pad", "PAD_SIG"), 220000, 220000);
+  DieBuilder::initInst();
+  FPDB.build();
+  DieBuilder::destroyInst();
+  const auto& core = db.get_core();
+  check(core.get_ur_x() >= 111200 && core.get_ur_x() < 111400 && core.get_ur_y() >= 175001 && core.get_ur_y() < 176401,
+        "Rebuilt core must cover the placed cell and rotated halo on the site grid, excluding pads");
+  FPMP.placeMacros();
+}
+
 void testDieUtilMacroCoreFit()
 {
   auto buildAndCheck = [](double cell_area_um2, double util, double aspect, double halo_um,
-                          const std::vector<std::tuple<std::string, int, int, bool>>& macro_specs) {
+                          const std::vector<std::tuple<std::string, int, int, bool>>& macro_specs, double spacing = -1, bool adaptive = false) {
     DataManager::initInst();
     DieBuilder::initInst();
     MacroPlacer::initInst();
@@ -568,6 +737,8 @@ void testDieUtilMacroCoreFit()
     config.die_margin_top_micron = 2.0;
     config.die_margin_bottom_micron = 2.0;
     config.macro_placement_halo = halo_um;
+    config.macro_spacing_micron = spacing;
+    config.macro_adaptive_halo_spacing = adaptive;
     config.macro_routing_halo = halo_um;
     config.macro_route_bottom_layer = "MET2";
     config.macro_route_top_layer = "MET5";
@@ -649,11 +820,22 @@ void testDieUtilMacroCoreFit()
           "Multi-macro shelf packing must expand core so both macros fit and place cleanly");
   }
 
+  for (bool adaptive : {false, true}) {
+    const auto [cw, ch] = buildAndCheck(10000, 1, 1, 2, {{"MEM", 47000, 60000, false}, {"MEM", 47000, 60000, false}}, 15, adaptive);
+    const int edge = adaptive ? 7200 : 2000;
+    check(cw >= 2 * edge + 94000 + 15000 || ch >= 2 * edge + 120000 + 15000,
+          "Multi-macro fit must reserve both edge halos and explicit spacing");
+  }
+  const auto [cw_row, ch_row] = buildAndCheck(10000, 1, 1, 0, {{"MEM", 50000, 60000, false}, {"MEM", 50000, 60000, false}});
+  check(cw_row >= 101800 || ch_row >= 121800, "Default static spacing must reserve at least one row");
+
   // 4. Already-fitting macro & peripheral-only pad must NOT perturb naive die_util dimensions.
   {
     const auto [cw_base, ch_base] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {});
     const auto [cw_fit, ch_fit] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {{"SMALL_ROM", 60000, 50000, false}});
     const auto [cw_pad, ch_pad] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {{"WIDE_PAD", 400000, 50000, true}});
+    const auto [cw_multi, ch_multi] = buildAndCheck(50000.0, 0.5, 1.0, 3.0, {{"MEM", 60000, 50000, false}, {"MEM", 60000, 50000, false}});
+    check(cw_multi == cw_base && ch_multi == ch_base, "An already fitting pair must preserve the initial dimensions");
     check(cw_fit == cw_base && ch_fit == ch_base,
           "Core that already fits all macros with halo must remain bit-identical");
     check(cw_pad == cw_base && ch_pad == ch_base,
@@ -710,7 +892,13 @@ int main()
     ifp::mp::testPreFixedPllWithHalo();
     ifp::mp::testCornerEscapeUnfoldingFlow();
     ifp::mp::testBufferAccessUnfoldingFlow();
+    ifp::mp::testMacroSymmetry();
     ifp::mp::testDieUtilMacroCoreFit();
+    ifp::mp::testDieUtilPlacedBounds();
+    ifp::mp::testArrayChannels(false, false);
+    ifp::mp::testArrayChannels(false, true);
+    ifp::mp::testArrayChannels(true, true);
+    ifp::mp::testWallChannels();
     ifp::mp::testAutoPlacedMacroTransformsPinShapes();
   } catch (const std::exception& error) {
     std::cerr << "Macro placer test failed: " << error.what() << '\n';

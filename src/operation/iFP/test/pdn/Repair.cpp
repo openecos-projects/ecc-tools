@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include "DataManager.hpp"
@@ -183,6 +184,132 @@ bool testCutClosure(const std::string& directory)
                      && hasVia("VSS_B", "MET3", "MET4", 9750, 10000),
                  "A retired VDD enclosure must not block a later legal VSS merge")
            && passed;
+
+  {
+    const PlanarRect pin(0, 0, 360, 180);
+    const PlanarRect landing(100, 10, 260, 170);
+    const PlanarRect exit(130, -500, 230, 90);
+    PGGeometryIndex geometry(1000);
+    geometry.addSpaced("MET3", {0, 230, 360, 600}, -1, 7, 150);
+    auto clear = [&](const PlanarRect& rect, int32_t owner) {
+      return geometry.clear("MET3", rect, 0, 100, nullptr, owner, nullptr, false, &pin);
+    };
+    passed = check(clear(landing, 7) && !clear(landing, 8), "Only the pin owner may reuse existing metal under a via landing") && passed;
+    geometry.addSpaced("MET3", {-200, 0, 0, 180}, -1, 7, 150);
+    passed = check(clear(exit, 7), "An abutting cutout ending at the pin edge must allow a straight exit") && passed;
+    geometry.addSpaced("MET3", {360, -200, 560, 180}, -1, 7, 150);
+    passed = check(!clear(exit, 7), "A wall projecting beyond the pin edge must retain lateral clearance") && passed;
+  }
+
+  // A pre-carved notch leaves a 50 nm gap around three sides of a perimeter pin.
+  for (const auto& [pin_width, stripe_y, expected_width] : {std::tuple{360, 6000, 100}, std::tuple{410, 6000, 180}, std::tuple{360, 13000, 0}}) {
+    init();
+    auto& database = FPDM.getDatabase();
+    database.set_micron_dbu(1000);
+    auto& layer = database.get_routing_layer_list()[database.get_routing_layer_name_to_idx_map().at("MET3")];
+    layer.set_min_width(100);
+    layer.set_spacing(100);
+    FPDM.getConfig().pg_require_connected_pins = expected_width > 0;
+    auto& macro = place(true);
+    macro.get_pg_pin_types()["PWR"] = PGNetType::kPower;
+    auto& pin = macro.get_pg_pin_shapes().emplace_back();
+    pin.set_pin_name("PWR");
+    pin.set_layer_name("MET3");
+    pin.set_rect(2000 - pin_width / 2, 0, 2000 + pin_width / 2, 180);
+    auto add_obs = [&](int32_t lx, int32_t ly, int32_t ux, int32_t uy) {
+      auto& obs = macro.get_obstruction_shapes().emplace_back();
+      obs.set_layer_name("MET3");
+      obs.set_obs_spacing(150);
+      obs.set_rect(lx, ly, ux, uy);
+    };
+    add_obs(0, 0, pin.get_ll_x() - 50, 230);
+    add_obs(pin.get_ur_x() + 50, 0, 4000, 230);
+    add_obs(0, 230, 4000, 4000);
+    addLine("VDD_A", "MET3", PGSegmentType::kStripe, 4000, stripe_y, 16000, stripe_y, 500);
+    FPPG.generate();
+    const auto& segments = database.get_pg_segment_list();
+    if (expected_width == 0) {
+      passed = check(segments.size() == 1, "A macro strap cannot cross the back wall of the notch") && passed;
+      continue;
+    }
+    if (segments.size() != 2) {
+      passed = check(false, "The notch must connect directly to the stripe with one strap") && passed;
+      continue;
+    }
+    const auto& strap = segments.back();
+    const auto rect = wireRect(strap);
+    passed = check(strap.get_type() == PGSegmentType::kBlockWire && strap.get_layer_name() == "MET3"
+                       && strap.is_vertical() && strap.get_start_x() == 10000 && strap.get_width() == expected_width
+                       && rect.get_ll_y() == stripe_y && rect.get_ur_y() > 8000 && rect.get_ur_y() <= 8180
+                       && rect.get_ll_x() - (10000 - pin_width / 2 - 50) >= 150 && (10000 + pin_width / 2 + 50) - rect.get_ur_x() >= 150,
+                   "A straight outward strap must use the preferred width when it clears the notch and the minimum width otherwise")
+             && passed;
+  }
+
+  // A blanket obstruction leaves only the west-facing power pin accessible.
+  for (int32_t target_x : {6000, 14000}) {
+    init();
+    FPDM.getConfig().pg_require_connected_pins = false;
+    auto& macro = place(true);
+    macro.get_pg_pin_types()["PWR"] = PGNetType::kPower;
+    auto& pin = macro.get_pg_pin_shapes().emplace_back();
+    pin.set_layer_name("MET3");
+    pin.set_pin_name("PWR");
+    pin.set_rect(0, 1000, 1000, 3000);
+    auto& obs = macro.get_obstruction_shapes().emplace_back();
+    obs.set_layer_name("MET3");
+    obs.set_rect(0, 0, 4000, 4000);
+    addLine("VDD_A", "MET3", PGSegmentType::kStripe, target_x, 0, target_x, 20000, 500);
+    FPPG.generate();
+    const auto& segments = FPDM.getDatabase().get_pg_segment_list();
+    const bool routed = std::ranges::any_of(segments, [](const auto& seg) { return seg.get_type() == PGSegmentType::kBlockWire; });
+    passed = check(routed == (target_x == 6000), "Macro access may leave an exposed pin edge but cannot traverse internal metal") && passed;
+  }
+
+  // A large upper-layer minimum width would push the bottom pad out of the pin.
+  init();
+  FPDM.getConfig().pg_require_connected_pins = false;
+  auto& db = FPDM.getDatabase();
+  db.get_routing_layer_list()[db.get_routing_layer_name_to_idx_map().at("MET4")].set_min_width(2000);
+  auto& guarded = place(true);
+  guarded.get_pg_pin_types()["PWR"] = PGNetType::kPower;
+  auto& recessed = guarded.get_pg_pin_shapes().emplace_back();
+  recessed.set_layer_name("MET3");
+  recessed.set_pin_name("PWR");
+  recessed.set_rect(1600, 1600, 2400, 2400);
+  auto& guard = guarded.get_obstruction_shapes().emplace_back();
+  guard.set_layer_name("MET3");
+  guard.set_rect(0, 0, 4000, 4000);
+  addLine("VDD_A", "MET4", PGSegmentType::kStripe, 15000, 0, 15000, 20000, 2000);
+  FPPG.generate();
+  passed = check(db.get_pg_segment_list().size() == 1, "An overhanging via must not escape a guarded pin") && passed;
+  addVia("VDD_A", "MET3", "MET4", 10000, 10000, 2000, 2000);
+  db.get_pg_segment_list().back().set_generated(true);
+  bool short_rejected = false;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    short_rejected = std::string(error.what()).find("overlaps macro OBS") != std::string::npos;
+  }
+  passed = check(short_rejected, "Final validation must detect an existing via enclosure inside macro metal") && passed;
+
+  init();
+  FPDM.getConfig().pg_require_connected_pins = false;
+  auto& crossing = place(true);
+  crossing.get_pg_pin_types()["PWR"] = PGNetType::kPower;
+  auto& wide_pin = crossing.get_pg_pin_shapes().emplace_back();
+  wide_pin.set_layer_name("MET3");
+  wide_pin.set_pin_name("PWR");
+  wide_pin.set_rect(0, 1000, 4000, 3000);
+  auto& blocked_cut = crossing.get_cut_obstruction_shapes().emplace_back();
+  blocked_cut.set_layer_name("VIA3");
+  blocked_cut.set_rect(0, 0, 1200, 4000);
+  addLine("VDD_A", "MET4", PGSegmentType::kStripe, 8500, 0, 8500, 20000, 500);
+  addLine("VDD_A", "MET5", PGSegmentType::kStripe, 0, 10000, 20000, 10000, 500);
+  FPPG.generate();
+  passed = check(std::ranges::any_of(db.get_pg_segment_list(), [](const auto& seg) {
+                   return seg.is_macro_pin_via() && seg.get_top_layer_name() == "MET5";
+                 }), "A blocked lower crossing must not suppress a legal upper crossing") && passed;
 
   for (bool blocked : {false, true}) {
     init();
@@ -581,8 +708,21 @@ bool testFloatingRailInMacroGap(const std::string& directory)
 {
   initFloatingRailFixture(directory, 160);
   addLine("VDD", "MET4", PGSegmentType::kStripe, 42000, 38000, 42000, 42000, 1000);
+  // A 1000-wide strap requires 100 clearance on both sides of the slot.
   addPlacementHaloMacro(20000, 46000, 42630, 50000, 0, 0);
   addPlacementHaloMacro(43690, 46000, 55000, 50000, 0, 0);
+  try {
+    FPPG.generate();
+    return check(false, "A gap narrower than the repair wire plus both spacings must be rejected");
+  } catch (const std::runtime_error& error) {
+    if (std::string(error.what()).find("without a physical connection") == std::string::npos) {
+      throw;
+    }
+  }
+  initFloatingRailFixture(directory, 160);
+  addLine("VDD", "MET4", PGSegmentType::kStripe, 42000, 38000, 42000, 42000, 1000);
+  addPlacementHaloMacro(20000, 46000, 42530, 50000, 0, 0);
+  addPlacementHaloMacro(43790, 46000, 55000, 50000, 0, 0);
   FPPG.generate();
   for (int32_t center = 43130; center <= 43190; center += 10) {
     if (hasVia("VDD", "MET1", "MET4", center, 40000) && hasVia("VDD", "MET4", "MET5", center, 60000)) {
@@ -848,14 +988,42 @@ bool testTechnologyEdgeStripe(const std::string& directory)
   }
   passed = checkNarrowGapRailRepair(directory, 2200, false) && passed;
 
+  // Neither the center nor either extreme is clean. Only the interior
+  // window between two boundary obstructions accepts a small stack.
+  initFloatingRailFixture(directory, 160);
+  FPI.resetPGViaAdjustment();
+  addLayer("MET2", 2, Direction::kVertical);
+  addLayer("MET3", 3, Direction::kHorizontal);
+  auto& db = FPDM.getDatabase();
+  const PlanarRect rail(40000, 39920, 48000, 40080);
+  const PlanarRect stripe(43500, 30000, 44500, 60000);
+  PGGeometryIndex metal(1000);
+  metal.add("MET1", {43500, 39920, 43600, 40080}, -1);
+  metal.add("MET1", {43850, 39920, 44500, 40080}, -1);
+  PGCutGeometryIndex cuts(db);
+  const auto landing = legalLayerCrossing("MET1", rail, "MET4", stripe, {43500, 39920, 44500, 40080}, 10, true, cuts, 0, [&](PGSegment& via) {
+    const auto shapes = FPI.getPGViaShapes(via);
+    return !shapes.empty() && std::ranges::all_of(shapes, [&](const auto& shape) {
+      return metal.clear(shape.get_layer_name(), shape, 0, 0);
+    });
+  }, &metal);
+  passed = check(landing && landing->x > 43600 && landing->x < 43850, "Followpin retries must find an interior metal-clear landing") && passed;
+
   // The center X of this rail is 44000. A DEF blockage covers the entire
   // centered crossing on either the rail stack or the supply transition.
-  for (const std::string layer : {"", "VIA3", "VIA4"}) {
+  for (const std::string layer : {"", "VIA3", "VIA4", "MET2", "MET4", "PORT"}) {
     initFloatingRailFixture(directory, 160);
     FPI.resetPGViaAdjustment();
     auto* blockages = def.get_design()->get_blockage_list();
-    if (!layer.empty()) {
-      const int32_t y = layer == "VIA4" ? 60000 : 40000;
+    if (layer == "PORT") {
+      auto& pin = FPDM.getDatabase().get_io_pin_list().emplace_back();
+      pin.set_name("DATA_IN");
+      pin.set_placed(true);
+      auto& port = pin.get_port_list().emplace_back();
+      port.set_layer_name("MET4");
+      port.set_rect(43450, 49000, 44550, 51000);
+    } else if (!layer.empty()) {
+      const int32_t y = layer == "VIA4" ? 60000 : layer == "MET4" ? 50000 : 40000;
       auto* blockage = blockages->add_blockage_routing(layer);
       blockage->set_layer(lef.get_layout()->get_layers()->find_layer(layer));
       blockage->add_rect(43450, y - 600, 44550, y + 600);
@@ -872,7 +1040,7 @@ bool testTechnologyEdgeStripe(const std::string& directory)
       }
     }
     passed = check(repair_x >= 40500 && repair_x <= 47500 && (repair_x == 44000) == layer.empty() && rail_via && supply_via,
-                   "Rail repair must avoid a cut-blocked preferred X and land on both the rail and the supply")
+                   "Rail repair must clear blocked metal, intermediate enclosures and cuts at both landings")
              && passed;
     blockages->clearRoutingBlockage();
   }
@@ -1014,6 +1182,53 @@ bool testDedicatedConnectivityValidation(const std::string& directory)
     }
   }
   passed = check(ana_vias >= 2, "Same-layer dedicated route must transition across layers via VIA4 to satisfy iLVS supply-reference") && passed;
+
+  // Two recessed terminals share the pad. Each has one cut-blocked port.
+  std::erase_if(db.get_pg_segment_list(), [](const auto& seg) { return seg.get_generated(); });
+  auto& master = db.get_cell_master_map().at(mac.get_master_name());
+  master.get_pg_pin_shapes().front().set_rect(2000, 6000, 6000, 10000);
+  mpin.set_port_idx(1);
+  mpin.set_rect(10000, 6000, 14000, 10000);
+  master.get_pg_pin_shapes().push_back(mpin);
+  auto& guard = master.get_obstruction_shapes().emplace_back();
+  guard.set_layer_name("MET4");
+  guard.set_rect(0, 0, 20000, 20000);
+  auto& blocked = master.get_cut_obstruction_shapes().emplace_back();
+  blocked.set_layer_name("VIA4");
+  blocked.set_rect(0, 0, 8000, 20000);
+  mac.set_name("z_second_macro");
+  mac.set_coord(74000, 35000);
+  mac.set_bounding_rect(74000, 35000, 94000, 55000);
+  mac.get_routing_halo_rect().set_rect(72000, 33000, 96000, 57000);
+  db.get_instance_name_to_idx_map()[mac.get_name()] = static_cast<int32_t>(db.get_instance_list().size());
+  db.get_instance_list().push_back(mac);
+  FPI.resetPGViaAdjustment();
+  try {
+    FPPG.generate();
+    for (int32_t x : {62000, 86000}) {
+      passed = check(hasVia("ANA_VDD", "MET4", "MET5", x, 43000),
+                     "Each macro must escape through the reachable recessed port on the shared supply") && passed;
+    }
+  } catch (const std::runtime_error& error) {
+    passed = check(false, std::string("Shared supply must reach both recessed terminals: ") + error.what());
+  }
+
+  // Block only the second branch after the seed route has succeeded.
+  std::erase_if(db.get_pg_segment_list(), [](const auto& seg) { return seg.get_generated(); });
+  auto sealed = master;
+  sealed.set_name("ANALOG_MACRO");
+  sealed.get_cut_obstruction_shapes().front().set_rect(0, 0, 20000, 20000);
+  db.get_cell_master_map()[sealed.get_name()] = sealed;
+  db.get_instance_list().back().set_master_name(sealed.get_name());
+  FPI.resetPGViaAdjustment();
+  bool failed = false;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    failed = std::string(error.what()).find("Dedicated PG routing failed") != std::string::npos;
+  }
+  passed = check(failed && std::ranges::none_of(db.get_pg_segment_list(), [](const auto& seg) { return seg.get_net_name() == "ANA_VDD"; }),
+                 "Failure of the second branch must roll back the whole shared supply") && passed;
 
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);

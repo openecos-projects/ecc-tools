@@ -120,26 +120,15 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
   }
   auto& database = FPDM.getDatabase();
   const bool technology_rules = hasTechnologyViaRules();
-  PGGeometryIndex repair_geometry(10 * database.get_micron_dbu());
+  PGGeometryIndex full_geometry(10 * database.get_micron_dbu());
   PGCutGeometryIndex cut_geometry(database);
-  indexPlacedInstanceCutGeometry(cut_geometry, database);
-  RepairObstacles obstacles;
+  const auto replaced = replacedPGSpecialNetNames(database, FPDM.getConfig(), &pg_model);
+  indexPlacedInstanceGeometry(full_geometry, database);
+  indexRetainedRoutingGeometry(full_geometry, database, replaced);
+  indexPlacedInstanceCutGeometry(cut_geometry, database, &replaced);
   for (auto& segment : database.get_pg_segment_list()) {
+    addPGSegmentGeometry(full_geometry, database, segment, technology_rules);
     addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules);
-    const auto net_it = database.get_pg_net_name_to_idx_map().find(segment.get_net_name());
-    const int32_t net_id = net_it == database.get_pg_net_name_to_idx_map().end() ? -1 : net_it->second;
-    if (segment.is_line() && segment.get_layer_name() == repair_layer_name) {
-      const PlanarRect rect = wireRect(segment);
-      repair_geometry.add(repair_layer_name, rect, net_id);
-      obstacles.emplace_back(net_id, rect);
-    } else if (segment.get_type() == PGSegmentType::kVia) {
-      for (const auto& shape : viaLayerShapes(segment, technology_rules)) {
-        if (shape.get_layer_name() == repair_layer_name) {
-          repair_geometry.add(repair_layer_name, shape, net_id);
-          obstacles.emplace_back(net_id, shape);
-        }
-      }
-    }
   }
   SupplyStripes supplies;
   for (size_t index = 0; index < segments.size(); ++index) {
@@ -150,7 +139,7 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
     }
   }
   for (PGRepairGroup& group : group_list) {
-    buildRepairCandidateList(group, repair_layer_name, top_layer_name, repair_width, supplies, repair_geometry, cut_geometry, obstacles);
+    buildRepairCandidateList(group, repair_layer_name, top_layer_name, repair_width, supplies, full_geometry, cut_geometry);
   }
   const int32_t spacing
       = std::max(repair_layer->get_spacing(), FPI.getRoutingLayerSpacing(repair_layer_name, repair_width, FPDM.getDatabase().get_core().get_height()));
@@ -173,8 +162,7 @@ void PDNGenerator::repairPGConnectivity(PGModel& pg_model)
       break;
     }
     // A shared corridor is only an optimization; individual rails may need different repair positions.
-    splitRepairGroupList(group_list, split_group_idx_set, repair_layer_name, top_layer_name, repair_width, supplies, repair_geometry, cut_geometry,
-                         obstacles);
+    splitRepairGroupList(group_list, split_group_idx_set, repair_layer_name, top_layer_name, repair_width, supplies, full_geometry, cut_geometry);
   }
   for (PGRepairGroup& group : group_list) {
     if (group.get_selected_idx() < 0) {
@@ -455,11 +443,12 @@ void PDNGenerator::repairDisconnectedSupplyStripes(PGModel& pg_model)
 
     // Build full obstacle geometry indexes once per pass.
     const int32_t bin_size = 10 * database.get_micron_dbu();
-    PGGeometryIndex repair_geometry(bin_size);
     PGGeometryIndex full_geometry(bin_size);
     PGCutGeometryIndex cut_geometry(database);
     indexPlacedInstanceGeometry(full_geometry, database);
-    indexPlacedInstanceCutGeometry(cut_geometry, database);
+    const auto replaced = replacedPGSpecialNetNames(database, FPDM.getConfig(), &pg_model);
+    indexRetainedRoutingGeometry(full_geometry, database, replaced);
+    indexPlacedInstanceCutGeometry(cut_geometry, database, &replaced);
     RepairObstacles obstacles;
     for (auto& segment : segments) {
       addPGSegmentGeometry(full_geometry, database, segment, technology_rules);
@@ -468,19 +457,15 @@ void PDNGenerator::repairDisconnectedSupplyStripes(PGModel& pg_model)
       const int32_t net_id = net_it == database.get_pg_net_name_to_idx_map().end() ? -1 : net_it->second;
       if (segment.is_line() && segment.get_layer_name() == bridge_layer_name) {
         const PlanarRect rect = wireRect(segment);
-        repair_geometry.add(bridge_layer_name, rect, net_id);
         obstacles.emplace_back(net_id, rect);
       } else if (segment.get_type() == PGSegmentType::kVia) {
         for (const auto& shape : viaLayerShapes(segment, technology_rules)) {
           if (shape.get_layer_name() == bridge_layer_name) {
-            repair_geometry.add(bridge_layer_name, shape, net_id);
             obstacles.emplace_back(net_id, shape);
           }
         }
       }
     }
-    PGGeometryIndex instance_geometry(bin_size);
-    indexPlacedInstanceGeometry(instance_geometry, database);
 
     auto macro_clearance_and_legal = [&](int32_t coord, int32_t s1, int32_t s2, int32_t tier, int32_t& out_clearance) -> bool {
       const int32_t lo = std::min(s1, s2);
@@ -536,14 +521,13 @@ void PDNGenerator::repairDisconnectedSupplyStripes(PGModel& pg_model)
         return legalLayerCrossing(supply_below ? supply_layer_name : bridge_layer_name, supply_below ? supply_rect : bridge_rect,
                                   supply_below ? bridge_layer_name : supply_layer_name, supply_below ? bridge_rect : supply_rect, overlap, grid, false,
                                   cut_geometry, group_net_id,
-                                  [&](PGSegment& via) { return viaClearsGeometry(via, full_geometry, group_net_id, technology_rules, &cut_geometry); })
+                                  [&](PGSegment& via) { return viaClearsGeometry(via, full_geometry, group_net_id, technology_rules, &cut_geometry); }, &full_geometry)
             .has_value();
       };
       auto segment_geometry_clear = [&](const PlanarRect& rect, int32_t span_len) {
         const int32_t spacing
             = std::max(bridge_layer->get_spacing(), FPI.getRoutingLayerSpacing(bridge_layer_name, bridge_width, span_len));
-        return repair_geometry.clear(bridge_layer_name, rect, group_net_id, spacing)
-               && instance_geometry.clear(bridge_layer_name, rect, group_net_id, spacing);
+        return full_geometry.clear(bridge_layer_name, rect, group_net_id, spacing);
       };
 
       // Priority 0: Collinear extension of an existing primary bridge_layer stripe on the same net.
@@ -904,7 +888,7 @@ void PDNGenerator::repairDisconnectedSupplyStripes(PGModel& pg_model)
         const PlanarRect& b_rect = other_below ? other_rect : full_bridge_rect;
         const PlanarRect& t_rect = other_below ? full_bridge_rect : other_rect;
         const auto landing = legalLayerCrossing(b_name, b_rect, t_name, t_rect, overlap, grid, is_followpin, cut_geometry, net_id,
-                                                [&](PGSegment& via) { return viaClearsGeometry(via, full_geometry, net_id, technology_rules, &cut_geometry); });
+                                                [&](PGSegment& via) { return viaClearsGeometry(via, full_geometry, net_id, technology_rules, &cut_geometry); }, &full_geometry);
         if (!landing) {
           continue;
         }
@@ -1082,8 +1066,8 @@ std::vector<PGRepairGroup> PDNGenerator::buildRepairGroupList(int32_t repair_wid
 }
 
 void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::string& repair_layer_name, const std::string& top_layer_name, int32_t repair_width,
-                                            const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry, const PGCutGeometryIndex& cut_geometry,
-                                            const RepairObstacles& obstacles, const std::vector<int32_t>& inherited_x_list)
+                                            const SupplyStripes& supplies, const PGGeometryIndex& full_geometry, const PGCutGeometryIndex& cut_geometry,
+                                            const std::vector<int32_t>& inherited_x_list)
 {
   Database& database = FPDM.getDatabase();
   RoutingLayer& layer = *findRoutingLayer(repair_layer_name);
@@ -1129,16 +1113,17 @@ void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::str
     x_list.push_back(max_x - offset);
   }
   // Include clearance boundaries so narrow legal slots do not depend on the sampling pitch.
-  auto add_clearance_edges = [&](const PlanarRect& rect) {
-    add_x(FPUTIL.alignDown(rect.get_ll_x() - max_spacing - repair_width / 2, grid));
-    add_x(FPUTIL.alignUp(rect.get_ur_x() + max_spacing + repair_width / 2, grid));
-  };
   const int32_t group_net_id = database.get_pg_net_name_to_idx_map().at(group.get_net_name());
-  for (const auto& [obs_net_id, rect] : obstacles) {
-    if (obs_net_id != group_net_id) {
-      add_clearance_edges(rect);
+  const auto& core = database.get_core();
+  const PlanarRect corridor(rail_rect.get_ll_x(), core.get_ll_y(), rail_rect.get_ur_x(), core.get_ur_y());
+  full_geometry.visitNearby(repair_layer_name, corridor, max_spacing, [&](const PGGeometryIndex::Obstacle& obstacle) {
+    if (obstacle.net != group_net_id) {
+      const int32_t clearance = std::max(max_spacing, obstacle.required_spacing) + repair_width / 2;
+      add_x(FPUTIL.alignDown(obstacle.rect.get_ll_x() - clearance, grid));
+      add_x(FPUTIL.alignUp(obstacle.rect.get_ur_x() + clearance, grid));
     }
-  }
+    return true;
+  });
   for (int32_t x = min_x; x <= max_x; x += FPUTIL.alignUp(repair_width, grid)) {
     x_list.push_back(x);
   }
@@ -1168,7 +1153,7 @@ void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::str
     const bool below = routing_layer->get_order() < layer.get_order();
     return legalLayerCrossing(below ? other_layer : repair_layer_name, below ? other : repair, below ? repair_layer_name : other_layer,
                               below ? repair : other, overlap, grid, followpin, cut_geometry, group_net_id,
-                              [&](PGSegment& via) { return viaCutsClear(via, cut_geometry, group_net_id, technology_rules); })
+                              [&](PGSegment& via) { return viaClearsGeometry(via, full_geometry, group_net_id, technology_rules, &cut_geometry); }, &full_geometry)
         .has_value();
   };
   for (int32_t x : x_list) {
@@ -1183,7 +1168,7 @@ void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::str
     }
     for (const auto& [length, y1] : spans) {
       const int32_t y2 = y1 + length;
-      if (!isRepairSegmentLegal(group.get_net_name(), repair_layer_name, repair_width, x, y1, y2, &repair_geometry)) {
+      if (!isRepairSegmentLegal(group.get_net_name(), repair_layer_name, repair_width, x, y1, y2, &full_geometry)) {
         continue;
       }
       auto& candidates = group.get_candidate_list();
@@ -1209,7 +1194,7 @@ void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::str
 }
 
 bool PDNGenerator::isRepairSegmentLegal(const std::string& net_name, const std::string& layer_name, int32_t width, int32_t x, int32_t y1, int32_t y2,
-                                        const PGGeometryIndex* repair_geometry)
+                                        const PGGeometryIndex* full_geometry)
 {
   if (y1 == y2 || width <= 0) {
     return false;
@@ -1222,10 +1207,10 @@ bool PDNGenerator::isRepairSegmentLegal(const std::string& net_name, const std::
       = std::max(routing_layer == nullptr ? 0 : routing_layer->get_spacing(), FPI.getRoutingLayerSpacing(layer_name, width, std::abs(y2 - y1)));
   const PlanarRect repair_rect(x - width / 2, std::min(y1, y2), x + width / 2, std::max(y1, y2));
   auto& database = FPDM.getDatabase();
-  if (repair_geometry != nullptr) {
+  if (full_geometry != nullptr) {
     const auto net_it = database.get_pg_net_name_to_idx_map().find(net_name);
     const int32_t net_id = net_it == database.get_pg_net_name_to_idx_map().end() ? -2 : net_it->second;
-    return repair_geometry->clear(layer_name, repair_rect, net_id, spacing);
+    return full_geometry->clear(layer_name, repair_rect, net_id, spacing);
   }
   const bool technology_rules = hasTechnologyViaRules();
   for (auto& segment : database.get_pg_segment_list()) {
@@ -1337,8 +1322,7 @@ bool PDNGenerator::isRepairCandidateCompatible(const PGSegment& candidate, const
 
 void PDNGenerator::splitRepairGroupList(std::vector<PGRepairGroup>& group_list, const std::set<int32_t>& split_group_idx_set,
                                         const std::string& repair_layer_name, const std::string& top_layer_name, int32_t repair_width,
-                                        const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry, const PGCutGeometryIndex& cut_geometry,
-                                        const RepairObstacles& obstacles)
+                                        const SupplyStripes& supplies, const PGGeometryIndex& full_geometry, const PGCutGeometryIndex& cut_geometry)
 {
   std::vector<PGRepairGroup> split_group_list;
   for (int32_t group_idx = 0; group_idx < static_cast<int32_t>(group_list.size()); group_idx++) {
@@ -1356,8 +1340,7 @@ void PDNGenerator::splitRepairGroupList(std::vector<PGRepairGroup>& group_list, 
       split_group.set_net_name(group.get_net_name());
       split_group.set_rail_rect(rail.second);
       split_group.get_rails().push_back(rail);
-      buildRepairCandidateList(split_group, repair_layer_name, top_layer_name, repair_width, supplies, repair_geometry, cut_geometry, obstacles,
-                               inherited_x_list);
+      buildRepairCandidateList(split_group, repair_layer_name, top_layer_name, repair_width, supplies, full_geometry, cut_geometry, inherited_x_list);
       split_group_list.push_back(std::move(split_group));
     }
   }
@@ -1476,6 +1459,8 @@ void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
   const bool technology_rules = hasTechnologyViaRules();
   const int32_t bin_size = 10 * database.get_micron_dbu();
   PGGeometryIndex final_geometry(bin_size);
+  PGGeometryIndex macro_geometry(bin_size);
+  indexPlacedInstanceGeometry(macro_geometry, database, /*macro_shorts_only=*/true);
   PGCutGeometryIndex cut_geometry(database);
   indexPlacedInstanceCutGeometry(cut_geometry, database);
   // Placed pin cuts already use the database PG net IDs.
@@ -1492,6 +1477,10 @@ void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
       int32_t other = -1;
       const RoutingLayer* routing_layer = findRoutingLayer(layer);
       const bool reject_touch = routing_layer == nullptr || routing_layer->get_spacing() > 0;
+      if (segment.get_generated() && !macro_geometry.clear(layer, rect, id->second, 0)) {
+        FPLOG.error(Loc::current(), "Generated PG metal on ", segment.get_net_name(), " overlaps macro OBS or foreign pin on ", layer,
+                    " at (", rect.get_ll_x(), ", ", rect.get_ll_y(), ")-(", rect.get_ur_x(), ", ", rect.get_ur_y(), ").");
+      }
       if (!final_geometry.clear(layer, rect, id->second, 0, nullptr, -1, &other, reject_touch)) {
         FPLOG.error(Loc::current(), "Cross-net PDN short on ", layer, " between ", segment.get_net_name(), " and ", net_names.at(other), " at rect (",
                     rect.get_ll_x(), ", ", rect.get_ll_y(), ")-(", rect.get_ur_x(), ", ", rect.get_ur_y(), ").");

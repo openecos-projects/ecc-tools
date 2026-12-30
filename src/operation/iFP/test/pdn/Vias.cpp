@@ -894,6 +894,26 @@ bool testOffCenterMacroViaPreservesStripeEnd(const std::string& directory)
     }
   }
 
+  // A narrow via pad clears the foreign wire, but the full stripe would not.
+  auto& segments = FPDM.getDatabase().get_pg_segment_list();
+  addLine("VSS_B", "M10", PGSegmentType::kStripe, 20032500, 142000, 20032500, 142700, 400);
+  for (auto& line : segments) {
+    if (line.is_line() && line.get_start_x() == 20035000) {
+      line.set_start_y(303000);
+      line.set_end_y(143000);
+    }
+  }
+  FPI.resetPGViaAdjustment();
+  FPI.adjustPGLineSegmentListByViaEnclosure();
+  for (const auto& line : segments) {
+    if (line.is_line() && line.get_start_x() == 20035000) {
+      passed = check(line.get_end_y() == 143000 && line.get_start_y() == 303680,
+                     "A blocked increment must preserve the clipped endpoint and allow the opposite end to grow") && passed;
+    }
+  }
+  segments.pop_back();
+  FPI.resetPGViaAdjustment();
+
   def.get_design()->get_special_net_list()->add_net("VDD_A");
   FPI.outputPGSegmentList();
   std::set<std::string> exported_vias;

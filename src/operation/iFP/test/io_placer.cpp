@@ -1793,6 +1793,64 @@ bool testBondPadPlacement(const std::string& directory)
   return passed;
 }
 
+bool testUnevenNetlistPowerPads(const std::string& directory)
+{
+  bool passed = true;
+  for (bool fixed_counts : {false, true}) {
+    initRing(directory, 180000, 100000, 10000, 10000, {1000});
+    auto& db = FPDM.getDatabase();
+    auto& config = FPDM.getConfig();
+    addMaster("PAD_VSS", 10000, 10000);
+    db.get_net_list().emplace_back().set_name("VSS");
+    auto definition = nlohmann::json::parse(std::ifstream(config.io_cell_definition_file));
+    definition["power_members"].push_back({{"master", "PAD_VSS"}, {"pin", "VSS"}, {"net_pattern", {"VSS"}}});
+    std::ofstream(config.io_cell_definition_file) << definition.dump();
+    for (int i = 0; i < 9; ++i) {
+      const std::string name = "supply_" + std::to_string(i);
+      db.get_instance_name_to_idx_map()[name] = db.get_instance_list().size();
+      auto& pad = db.get_instance_list().emplace_back();
+      pad.set_name(name);
+      pad.set_master_name(i < 8 ? "PAD_VSS" : "POWER");
+      pad.set_from_netlist(true);
+    }
+    if (fixed_counts) {
+      config.io_cell_power_groups_per_side = {1, 1, 1, 1};
+    }
+    IOCellPlacer placer(config);
+    if (!fixed_counts) {
+      const auto capacity = placer.checkCapacity();
+      int64_t groups = 0;
+      for (const auto& side : capacity.sides) {
+        groups += side.group_count;
+      }
+      passed = check(capacity.fits && groups == 8 && placer.place() && checkClosedRing(),
+                     "The most numerous power master must determine the minimum group count") && passed;
+      for (const auto& pad : db.get_instance_list()) {
+        passed = check(!pad.is_from_netlist() || (pad.get_placed() && !pad.is_delete_instance()), "Every netlist pad must be placed") && passed;
+      }
+    } else {
+      bool rejected = false;
+      try {
+        placer.place();
+      } catch (const std::runtime_error& error) {
+        rejected = std::string(error.what()).find("netlist IO power pad") != std::string::npos;
+      }
+      passed = check(rejected, "Insufficient explicit package counts must reject unused netlist power pads") && passed;
+    }
+  }
+  // Only the shorter sides can accept a second package and still close with whole fillers.
+  initRing(directory, 90000, 70000, 10000, 10000, {6000});
+  for (int i = 0; i < 6; ++i) {
+    addPad("power_" + std::to_string(i));
+    FPDM.getDatabase().get_instance_list().back().set_master_name("POWER");
+  }
+  IOCellPlacer placer(FPDM.getConfig());
+  const auto capacity = placer.checkCapacity();
+  passed = check(capacity.fits && capacity.sides[1].group_count == 2 && capacity.sides[3].group_count == 2 && placer.place() && checkClosedRing(),
+                 "Extra power packages must use sides with exact filler closure") && passed;
+  return passed;
+}
+
 bool testPowerGroupSizingAndDistribution(const std::string& directory)
 {
   bool passed = true;
@@ -2553,6 +2611,7 @@ int main(int argc, char* argv[])
   passed = ifp::testMacroAffiliatedPadClustering(directory) && passed;
   passed = ifp::testIOPadSourceValidation(directory) && passed;
   passed = ifp::testBondPadPlacement(directory) && passed;
+  passed = ifp::testUnevenNetlistPowerPads(directory) && passed;
   passed = ifp::testPowerGroupSizingAndDistribution(directory) && passed;
   ifp::FPInterface::destroyInst();
   ifp::DataManager::destroyInst();

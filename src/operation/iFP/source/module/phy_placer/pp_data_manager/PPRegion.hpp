@@ -31,6 +31,7 @@ class PPRegion
   int32_t get_start_coord() const { return _start_coord; }
   int32_t get_end_coord() const { return _end_coord; }
   int32_t get_site_origin_x() const { return _site_origin_x; }
+  const std::string& get_site_name() const { return _site_name; }
   int32_t get_site_width() const { return _site_width; }
   int32_t get_site_height() const { return _site_height; }
   int32_t get_y_coord() const { return _y_coord; }
@@ -43,6 +44,7 @@ class PPRegion
   void set_start_coord(int32_t start_coord) { _start_coord = start_coord; }
   void set_end_coord(int32_t end_coord) { _end_coord = end_coord; }
   void set_site_origin_x(int32_t site_origin_x) { _site_origin_x = site_origin_x; }
+  void set_site_name(const std::string& name) { _site_name = name; }
   void set_site_width(int32_t site_width) { _site_width = site_width; }
   void set_site_height(int32_t site_height) { _site_height = site_height; }
   void set_y_coord(int32_t y_coord) { _y_coord = y_coord; }
@@ -55,6 +57,7 @@ class PPRegion
   int32_t _start_coord = -1;
   int32_t _end_coord = -1;
   int32_t _site_origin_x = -1;
+  std::string _site_name;
   int32_t _site_width = -1;
   int32_t _site_height = -1;
   int32_t _y_coord = -1;

@@ -339,9 +339,8 @@ bool checkGeometry(const Macros& macros, const Box& core, double spacing, const 
 {
   for (size_t idx = 0; idx < macros.size(); ++idx) {
     const auto& item = macros[idx];
-    if ((item.orient != PlacementOrientation::kN && item.orient != PlacementOrientation::kFS && item.orient != PlacementOrientation::kFN
-         && item.orient != PlacementOrientation::kS)
-        || item.x < core[0] - kEps || item.y < core[1] - kEps || item.x + item.w > core[2] + kEps || item.y + item.h > core[3] + kEps) {
+    if (!isOrientationAllowed(item, item.orient) || item.x < core[0] - kEps || item.y < core[1] - kEps || item.x + item.w > core[2] + kEps
+        || item.y + item.h > core[3] + kEps) {
       return false;
     }
     const Box body{item.x, item.y, item.x + item.w, item.y + item.h};
@@ -400,12 +399,12 @@ struct AxisWindow
 {
   int64_t lo, hi, size;
   double target;
-  Ids successors;
-  Ids predecessors;
+  std::vector<std::pair<int, int64_t>> successors;
+  std::vector<std::pair<int, int64_t>> predecessors;
 };
 
 // Legalize inward from both core edges while reserving pairwise separation intervals.
-void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice hard, int64_t spacing, double mid, std::vector<DbuBox>& bodies, int axis)
+void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice hard, double mid, std::vector<DbuBox>& bodies, int axis)
 {
   auto order = sequence(windows.size());
   sortBy(order, [&](int i) { return windows[i].target; });
@@ -416,7 +415,7 @@ void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice 
     for (int i : order) {
       const auto& w = windows[i];
       int64_t lo = w.lo;
-      for (int p : w.predecessors) {
+      for (auto [p, spacing] : w.predecessors) {
         lo = std::max(lo, lower[p] + windows[p].size + spacing);
       }
       lower[i] = lattice.up(lo);
@@ -425,7 +424,7 @@ void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice 
       const auto i = *it;
       const auto& w = windows[i];
       int64_t hi = w.hi;
-      for (int j : w.successors) {
+      for (auto [j, spacing] : w.successors) {
         hi = std::min(hi, upper[j] - spacing - w.size);
       }
       upper[i] = lattice.down(hi);
@@ -445,7 +444,7 @@ void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice 
       bodies[i][axis] = coord;
       bodies[i][axis + 2] = coord + w.size;
       upper[i] = coord;
-      for (int p : w.predecessors) {
+      for (auto [p, spacing] : w.predecessors) {
         upper[p] = std::min(upper[p], lattice.down(coord - spacing - windows[p].size));
       }
     }
@@ -454,7 +453,7 @@ void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice 
       const int i = order[k];
       const auto& w = windows[i];
       int64_t hi = upper[i];
-      for (int j : w.successors) {
+      for (auto [j, spacing] : w.successors) {
         hi = std::min(hi, upper[j] - spacing - w.size);
       }
       upper[i] = lattice.down(hi);
@@ -466,7 +465,7 @@ void placeAxis(const std::vector<AxisWindow>& windows, Lattice aligned, Lattice 
       const auto coord = preferred.nearest(w.target, lower[i], upper[i]);
       bodies[i][axis] = coord;
       bodies[i][axis + 2] = coord + w.size;
-      for (int j : w.successors) {
+      for (auto [j, spacing] : w.successors) {
         lower[j] = std::max(lower[j], lattice.up(coord + w.size + spacing));
       }
     }
@@ -525,6 +524,7 @@ void legalizeDbu(DrcAwareResult& result, const DrcAwareOptions& opts)
       axes[axis].push_back({core[axis], core[axis + 2] - length, length, targets.back()[axis], {}, {}});
     }
   }
+  const auto channels = result.array_count > 0 ? arrayChannels(opts) : ArrayChannels{};
   // Preserve one separating axis for every pair, including diagonal neighbors.
   auto separation = [](const auto& a, const auto& b) {
     const Box gaps{b[0] - a[2], b[1] - a[3], a[0] - b[2], a[1] - b[3]};
@@ -547,8 +547,12 @@ void legalizeDbu(DrcAwareResult& result, const DrcAwareOptions& opts)
       if (targets[u][axis] >= targets[v][axis]) {
         throw InfeasiblePlacement("Overlapping macro targets");
       }
-      axes[axis][u].successors.push_back(v);
-      axes[axis][v].predecessors.push_back(u);
+      // Grid snapping must not consume an avenue selected by the array planner.
+      const double channel = (axis ? channels.gap_y : channels.gap_x) * dbu;
+      const double distance = targets[v][axis] - targets[u][axis + 2];
+      const int64_t gap = channel > spacing && distance + kEps >= channel ? std::llround(channel) : spacing;
+      axes[axis][u].successors.emplace_back(v, gap);
+      axes[axis][v].predecessors.emplace_back(u, gap);
     }
   }
   std::vector<DbuBox> bodies(macros.size());
@@ -564,7 +568,7 @@ void legalizeDbu(DrcAwareResult& result, const DrcAwareOptions& opts)
     const int64_t pitch = axis ? row : pitchDbu(opts.site_width_um);
     const auto aligned = alignedGrid(grid, core[axis], pitch);
     const double mid = 0.5 * (core[axis] + core[axis + 2]);
-    placeAxis(axes[axis], aligned, {0, grid}, spacing, mid, bodies, axis);
+    placeAxis(axes[axis], aligned, {0, grid}, mid, bodies, axis);
   }
 
   auto clear
