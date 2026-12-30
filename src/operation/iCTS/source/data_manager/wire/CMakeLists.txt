@@ -1,6 +1,6 @@
-add_library(icts_source_data_manager_wire ClockWireTechnology.cc)
+add_library(icts_source_data_manager_wire ClockWireTechnology.cc RcModelProvider.cc RcModelProvider.hh)
 
-target_link_libraries(icts_source_data_manager_wire PUBLIC icts_source_toolkit_geometry)
+target_link_libraries(icts_source_data_manager_wire PUBLIC icts_source_toolkit_geometry PRIVATE ircx_cap_table ircx_itf_parser ircx_process_evaluator)
 
 target_include_directories(icts_source_data_manager_wire PUBLIC ${ICTS_DATA_MANAGER_WIRE} ${ICTS_DATA_MANAGER})
 

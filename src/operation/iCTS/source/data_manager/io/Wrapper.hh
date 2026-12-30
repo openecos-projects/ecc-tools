@@ -46,6 +46,7 @@
 #include "geometry/Point.hh"
 #include "wire/ClockWireGeometry.hh"
 #include "wire/ClockWireTechnology.hh"
+#include "wire/RcModelProvider.hh"
 
 namespace idb {
 enum class IdbConnectDirection : std::uint8_t;
@@ -439,7 +440,9 @@ class Wrapper
   auto queryConfiguredClockRouteSegmentRc(const Config& config) const -> ClockRouteSegmentRc;
   auto queryConfiguredClockRouteSegmentRcAffine(const Config& config, const ClockWireTechnology* technology = nullptr) const -> ClockRouteSegmentRc;
   auto queryConfiguredSignalRoutingAuthority() const -> WrapperSignalRoutingAuthority;
-  auto queryClockWireTechnology(int configured_layer, const std::vector<unsigned>& clock_layers = {}) const -> std::optional<ClockWireTechnology>;
+  auto queryClockWireTechnology(int configured_layer, const std::vector<unsigned>& clock_layers = {}, const Config* config = nullptr) const
+      -> std::optional<ClockWireTechnology>;
+  auto setRcModelOptions(std::optional<RcModelOptions> options) -> void { _rc_model_options = std::move(options); }
   void releaseClockSignalBounds() const { _clock_signal_bounds.reset(); }
   void releaseClockSynthesisGeometry() const
   {
@@ -550,6 +553,7 @@ class Wrapper
   auto queryInstFenceRects(const std::string& inst_name) const -> std::optional<std::vector<Rect<int>>>;
 
  private:
+  auto queryLefClockRouteSegmentRc(const Config& config) const -> ClockRouteSegmentRc;
   auto prepareClockRouteObstructionWork(ClockRouteObstructionWork& work) const -> bool;
   static auto collectClockRouteMacroObstructions(ClockRouteObstructionWork& work) -> void;
   auto finalizeClockRouteObstructions(ClockRouteObstructionWork& work) const -> ClockRouteObstructions;
@@ -624,6 +628,7 @@ class Wrapper
   mutable std::uint64_t _liberty_revision = 0U;
   mutable std::shared_ptr<const idm::RawLibertyGeneration> _liberty_generation;
   std::shared_ptr<const idm::RawLibertyGeneration> _clock_liberty_generation;
+  mutable std::optional<RcModelOptions> _rc_model_options;
   mutable std::unordered_map<std::string, idb::LibCell*> _lib_cell_by_master;
   mutable std::vector<std::shared_ptr<const idm::RawLibertyGeneration>> _clock_replacement_liberty;
   void loadClockReplacementMasters(const std::set<std::string>& reference_masters) const;

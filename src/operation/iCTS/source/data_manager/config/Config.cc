@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -37,14 +38,21 @@
 
 #include "Logger.hh"
 #include "json.hpp"
+#include "wire/RcModelProvider.hh"
 
 namespace icts {
+
+auto Config::rcModelOptions() const -> RcModelOptions
+{
+  return {.captab_file = _captab_file, .itf_file = _itf_file, .layer_map_file = _layer_map_file, .corner = _rc_corner, .temperature_c = _rc_temperature_c};
+}
 namespace {
 
 // The externally configurable surface: the values a design owner decides.
 // Unrecognized keys are reported as warnings and ignored.
-constexpr std::array<std::string_view, 10> kSupportedConfigKeys = {
-    "skew_bound", "max_buf_tran", "root_input_slew", "max_sink_tran", "max_cap", "max_fanout", "routing_layer", "buffer_type", "wire_width", "sink_latency_file",
+constexpr std::array<std::string_view, 15> kSupportedConfigKeys = {
+    "skew_bound", "max_buf_tran",      "root_input_slew", "max_sink_tran", "max_cap",        "max_fanout", "routing_layer",    "buffer_type",
+    "wire_width", "sink_latency_file", "captab_file",     "itf_file",      "layer_map_file", "rc_corner",  "rc_temperature_c",
 };
 
 template <std::size_t N>
@@ -248,6 +256,45 @@ auto ApplyBufferTypesIfPresent(const nlohmann::json& json, Config& config) -> vo
   }
 }
 
+auto ParseRcModelConfig(const nlohmann::json& json, Config& config, const std::string& json_file) -> bool
+{
+  for (const auto& key : {"captab_file", "itf_file", "layer_map_file"}) {
+    if (json.contains(key)) {
+      const auto path = parse_string(json.at(key), "");
+      if (path.empty()) {
+        config.set_last_error(std::string("configured ") + key + " must not be empty");
+        return false;
+      }
+      if (key == std::string("captab_file"))
+        config.set_captab_file(path);
+      if (key == std::string("itf_file"))
+        config.set_itf_file(path);
+      if (key == std::string("layer_map_file"))
+        config.set_layer_map_file(path);
+    }
+  }
+  if (json.contains("rc_corner"))
+    config.set_rc_corner(parse_string(json.at("rc_corner"), "typ"));
+  if (json.contains("rc_temperature_c")) {
+    const auto temperature = parse_double(json.at("rc_temperature_c"));
+    if (!temperature.has_value() || !std::isfinite(*temperature)) {
+      config.set_last_error("invalid rc_temperature_c in " + json_file);
+      return false;
+    }
+    config.set_rc_temperature_c(*temperature);
+  }
+  if (RcModelProvider::hasExternalArtifact(config.rcModelOptions())) {
+    try {
+      (void) RcModelProvider::create(config.rcModelOptions());
+    } catch (const std::exception& error) {
+      config.set_last_error("invalid configured RC provider: " + std::string(error.what()));
+      CTSLOG.warn(Loc::current(), config.get_last_error());
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 auto Config::init(const std::string& config_file) -> bool
@@ -322,6 +369,9 @@ auto Config::parse(const std::string& json_file) -> bool
   if (!ApplyDoubleIfPresent(json, "wire_width", *this, &Config::set_wire_width, json_file)) {
     return false;
   }
+  if (!ParseRcModelConfig(json, *this, json_file))
+    return false;
+
   if (json.contains("sink_latency_file")) {
     const std::string latency_file = parse_string(json.at("sink_latency_file"), "");
     if (!latency_file.empty()) {

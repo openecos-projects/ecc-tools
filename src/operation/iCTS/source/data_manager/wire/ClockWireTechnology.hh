@@ -95,6 +95,7 @@ struct ClockWireLayer
   double sheet_resistance_ohm = 0.0;
   double area_capacitance_pf_per_um2 = 0.0;
   double edge_capacitance_pf_per_um = 0.0;
+  std::optional<double> sidewall_capacitance_pf_per_um = std::nullopt;
   std::optional<int32_t> spacing_dbu;
   std::optional<int32_t> thickness_dbu;
   std::optional<int32_t> height_dbu;
@@ -110,6 +111,7 @@ struct ClockWireVia
   double resistance_ohm = 0.0;
   std::vector<ClockWireRect> bottom_metal;
   std::vector<ClockWireRect> top_metal;
+  double capacitance_pf = 0.0;
 };
 
 struct ClockWireTechnology

@@ -36,6 +36,8 @@
 
 namespace icts {
 
+struct RcModelOptions;
+
 inline constexpr std::array<std::string_view, 13> kRetiredConfigKeys = {
     "wirelength_unit_um",
     "char_buf_redundancy_pct",
@@ -99,6 +101,11 @@ class Config
     _max_sink_latency_offset_ns = 0.0;
     _last_error.clear();
     _warnings.clear();
+    _captab_file.clear();
+    _itf_file.clear();
+    _layer_map_file.clear();
+    _rc_corner = "typ";
+    _rc_temperature_c.reset();
   }
 
   // algorithm
@@ -158,6 +165,12 @@ class Config
   auto get_statistics_dir() const -> const std::string& { return _statistics_dir; }
   auto get_last_error() const -> const std::string& { return _last_error; }
   auto get_warnings() const -> const std::vector<std::string>& { return _warnings; }
+  auto get_captab_file() const -> const std::string& { return _captab_file; }
+  auto get_itf_file() const -> const std::string& { return _itf_file; }
+  auto get_layer_map_file() const -> const std::string& { return _layer_map_file; }
+  auto get_rc_corner() const -> const std::string& { return _rc_corner; }
+  auto get_rc_temperature_c() const -> std::optional<double> { return _rc_temperature_c; }
+  auto rcModelOptions() const -> RcModelOptions;
   auto set_last_error(const std::string& error) -> void { _last_error = error; }
 
   // algorithm
@@ -202,6 +215,11 @@ class Config
   auto set_log_file(const std::string& file) -> void { _log_file = file; }
   auto set_visualization_dir(const std::string& dir) -> void { _visualization_dir = dir; }
   auto set_statistics_dir(const std::string& dir) -> void { _statistics_dir = dir; }
+  auto set_captab_file(const std::string& path) -> void { _captab_file = path; }
+  auto set_itf_file(const std::string& path) -> void { _itf_file = path; }
+  auto set_layer_map_file(const std::string& path) -> void { _layer_map_file = path; }
+  auto set_rc_corner(const std::string& corner) -> void { _rc_corner = corner; }
+  auto set_rc_temperature_c(double temperature_c) -> void { _rc_temperature_c = temperature_c; }
 
   // parse from json file
   auto parse(const std::string& json_file) -> bool;
@@ -242,6 +260,11 @@ class Config
 
   std::string _last_error;
   std::vector<std::string> _warnings;
+  std::string _captab_file;
+  std::string _itf_file;
+  std::string _layer_map_file;
+  std::string _rc_corner = "typ";
+  std::optional<double> _rc_temperature_c;
 };
 
 }  // namespace icts

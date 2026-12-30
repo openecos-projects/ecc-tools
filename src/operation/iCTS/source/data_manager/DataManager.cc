@@ -579,7 +579,7 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       || (_config.has_max_cap() && (!std::isfinite(_config.get_max_cap()) || _config.get_max_cap() <= 0.0))) {
     return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_environment_unavailable");
   }
-  auto technology = _wrapper.queryClockWireTechnology(static_cast<int>(routing_layers.front()), routing_layers);
+  auto technology = _wrapper.queryClockWireTechnology(static_cast<int>(routing_layers.front()), routing_layers, &_config);
   _fast_sta.bindEnvironment(FastStaEnvironment{
       .wrapper = &_wrapper,
       .dbu_per_um = *dbu_per_um,

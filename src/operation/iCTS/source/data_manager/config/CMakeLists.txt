@@ -3,6 +3,8 @@ add_library(icts_source_data_manager_config ${ICTS_DATA_MANAGER_CONFIG}/Config.c
 target_link_libraries(
   icts_source_data_manager_config
   PRIVATE
+  icts_source_data_manager_wire
+  PRIVATE
   icts_source_toolkit_logger
 )
 
