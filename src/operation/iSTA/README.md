@@ -154,6 +154,11 @@ sums their capacitances, and retains each terminal and parallel conductive branc
 路径例外和 `reset_path` 的选择器匹配为空时，Tcl 仍返回成功和结果
 `1`，不修改路径例外，追踪记录 `IGNORED`。以上两种空选择的
 `reason` 均为 `EMPTY_MATCH`，`resolved_count` 为零。
+`set_propagated_clock` 和 `set_clock_transition` 仅选中虚拟时钟时，
+追踪记录 `IGNORED` 和 `VIRTUAL_CLOCK`。若同时选中可用时钟，则处理
+有效目标并记录 `APPLIED`。`set_false_path` 过滤掉全部无效起点时记录
+`INVALID_STARTPOINT`，`set_units` 与当前单位不符时记录 `UNIT_MISMATCH`
+并保留原来的 Tcl 返回值 `0`。这些情况的 `resolved_count` 均为 `null`。
 多次查询的中间结果和外层 `source` 不汇总匹配数量。
 没有明确类别的执行错误保留原始消息并标记为 `EXECUTION_ERROR`。
 
@@ -164,6 +169,15 @@ sums their capacitances, and retains each terminal and parallel conductive branc
 已有时钟边界。仅在候选唯一时推断主时钟。没有候选或候选不唯一时，
 命令报错，不写入生成时钟。此处使用读入约束时的网络连接，实际的时钟
 传播和插入延迟由后续分析计算。
+
+修改时钟时，在候选时钟表中重新解析自动选择的主时钟，按依赖顺序
+更新后续生成时钟的周期和波形。用户指定的主时钟不会自动改绑。
+若发现歧义、依赖环或主时钟失效，保留原有约束。虚拟时钟不能作为
+生成时钟的主时钟。层次引脚的显式绑定仍由传播阶段校验跨层连接。
+
+`write_sdc` 保留可直接表达的自动绑定。若生成时钟与已写出的时钟
+共享目标，为避免覆盖已有时钟，导出时会同时指定 `-add` 和当前
+`-master_clock`，重新读取后该绑定为显式绑定。
 
 ## 时钟与频率报告
 

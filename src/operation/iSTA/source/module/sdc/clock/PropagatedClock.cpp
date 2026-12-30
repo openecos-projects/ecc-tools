@@ -39,6 +39,7 @@ unsigned TclSetPropagatedClock::exec()
     return 0;
   }
   Database& database = STADM.getDatabase();
+  bool applied = false;
   const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("clocks"));
   for (const auto& [kind, name] : targets) {
     if (kind == QueryObjectType::kClock) {
@@ -57,8 +58,9 @@ unsigned TclSetPropagatedClock::exec()
         value.network_latency.clear();
       }
     }
+    applied = true;
   }
-  return 1;
+  return applied ? 1 : ignoreCommand(SdcIgnoreReason::kVirtualClock);
 }
 
 }  // namespace ista::sdc

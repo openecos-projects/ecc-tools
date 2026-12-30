@@ -48,6 +48,7 @@ unsigned TclSetClockTransition::exec()
     return 0;
   }
   Database& database = STADM.getDatabase();
+  bool applied = false;
   const std::set<std::string> clocks = findClocks(interpreter(), database, getOptionObjects("clocks"));
   const bool rise = getOptionOrArg("-rise")->is_set_val();
   const bool fall = getOptionOrArg("-fall")->is_set_val();
@@ -70,8 +71,9 @@ unsigned TclSetClockTransition::exec()
         clock.get_transition_map()[analysis_type][TransType::kFall] = transition;
       }
     }
+    applied = true;
   }
-  return 1;
+  return applied ? 1 : ignoreCommand(SdcIgnoreReason::kVirtualClock);
 }
 
 }  // namespace ista::sdc

@@ -57,6 +57,7 @@ static void clocks()
   require(multiplied.get_period() == 10.0 && multiplied.get_rise_edge() == 0.5 && multiplied.get_fall_edge() == 3.0, "multiply/duty waveform changed");
 
   auto rejected = [&](const char* name, const GeneratedClockDefinition& invalid, const char* expected) {
+    const auto count = sdc.get_clock_map().size();
     bool failed = false;
     try {
       sdc.makeGeneratedClock(network, name, invalid, "");
@@ -64,7 +65,7 @@ static void clocks()
       failed = std::string(error.what()) == expected;
     }
     require(failed, expected);
-    require(sdc.get_clock_map().size() == 3 && sdc.get_clock_map().at("first").get_period() == 10.0, "failed evaluation changed constraints");
+    require(sdc.get_clock_map().size() == count && sdc.get_clock_map().at("first").get_period() == 10.0, "failed evaluation changed constraints");
   };
   rejected("first", definition, "generated clock dependency cycle");
   definition.master_clock = "";
@@ -84,14 +85,16 @@ static void clocks()
   definition.edge_shifts.reset();
   definition.divide_by = 2;
   definition.master_clock.reset();
-  sdc.defineClock(network, clock("ambiguous"), {"a"}, true);
   bool ambiguous = false;
   try {
-    sdc.makeGeneratedClock(network, "bad", definition, "");
+    sdc.defineClock(network, clock("ambiguous"), {"a"}, true);
   } catch (const std::invalid_argument& error) {
     ambiguous = std::string(error.what()) == "ambiguous master; specify -master_clock";
   }
-  require(ambiguous, "ambiguous master was silently selected");
+  require(ambiguous && !sdc.get_clock_map().contains("ambiguous"), "ambiguous master edit was not rolled back");
+  sdc.defineClock(network, clock("another"), {"c"}, true);
+  definition.master_source = "c";
+  rejected("bad", definition, "ambiguous master; specify -master_clock");
 }
 
 static void exceptions()

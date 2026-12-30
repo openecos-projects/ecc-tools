@@ -3,6 +3,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -63,7 +64,7 @@ std::string editProtectionQuery(const std::string& query, const std::string& nam
   return sdcQuery(query, {name});
 }
 
-void writeClock(Database& database, const std::string& name, std::ostream& out)
+void writeClock(Database& database, const std::string& name, const std::set<std::string>& written_sources, std::ostream& out)
 {
   auto& clock = database.sdc().get_clock_map().at(name);
   const auto& sources = clock.get_source_objects();
@@ -71,8 +72,14 @@ void writeClock(Database& database, const std::string& name, std::ostream& out)
     if (!clock.get_generated_clock_definition())
       throw std::runtime_error("missing generated clock definition: " + name);
     const auto& definition = *clock.get_generated_clock_definition();
-    out << "create_generated_clock -name " << sdcWord(name) << " -master_clock " << sdcWord(clock.get_master_clock_name()) << " -source "
-        << sdcObjects(database, {definition.master_source});
+    // Keep inferred masters editable on reload. A shared target already
+    // written needs -add, which also requires an explicit master.
+    const bool add = definition.master_clock.has_value()
+                     || std::any_of(sources.begin(), sources.end(), [&](const auto& source) { return written_sources.contains(source); });
+    out << "create_generated_clock -name " << sdcWord(name);
+    if (add)
+      out << " -master_clock " << sdcWord(clock.get_master_clock_name());
+    out << " -source " << sdcObjects(database, {definition.master_source});
     if (definition.preinvert)
       throw std::runtime_error("write_sdc cannot preserve -preinvert in standard SDC: " + name);
     if (definition.divide_by)
@@ -89,9 +96,8 @@ void writeClock(Database& database, const std::string& name, std::ostream& out)
       out << " -invert";
     if (definition.combinational)
       out << " -combinational";
-    // Always add when serializing a snapshot: creation order must not remove
-    // sources from another clock sharing the same object.
-    out << " -add";
+    if (add)
+      out << " -add";
     if (sources.empty())
       throw std::runtime_error("generated clock has no remaining targets: " + name);
   } else {
@@ -113,6 +119,7 @@ void writeClocks(Database& database, std::ostream& out)
   auto& map = database.sdc().get_clock_map();
   // Iterative topological traversal avoids recursion limits on deep chains.
   std::set<std::string> pending;
+  std::set<std::string> written_sources;
   for (const auto& [name, clock] : map)
     pending.insert(name);
   while (!pending.empty()) {
@@ -128,7 +135,8 @@ void writeClocks(Database& database, std::ostream& out)
           continue;
         }
       }
-      writeClock(database, *iter, out);
+      writeClock(database, *iter, written_sources, out);
+      written_sources.insert(clock.get_source_objects().begin(), clock.get_source_objects().end());
       iter = pending.erase(iter);
       progress = true;
     }

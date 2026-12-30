@@ -57,6 +57,63 @@ SdcTrace run(const std::string& script, bool expect_ok)
   return trace;
 }
 
+void testClockRebinding()
+{
+  auto& db = STADM.getDatabase();
+  const auto& clocks = db.sdc().get_clock_map();
+  run("create_clock -name root -period 10 [get_ports clk]", true);
+  run("create_generated_clock -name G -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_pins cdc/source_reg/Q]", true);
+  run("create_generated_clock -name H -source [get_pins cdc/source_reg/Q] -divide_by 3 [get_ports out]", true);
+  run("set_clock_transition 0.25 [get_clocks G]", true);
+  run("create_clock -name local -period 15 [get_pins cdc/source_reg/CK]", true);
+  require(clocks.at("G").get_master_clock_name() == "local" && clocks.at("G").get_period() == 30 && clocks.at("H").get_period() == 90,
+          "new clock boundary left stale generated clocks");
+  require(!clocks.at("G").get_generated_clock_definition()->master_clock && !clocks.at("G").get_transition_map().empty(), "lost inference or annotation");
+  const auto snapshot = dumpSdcModel(db);
+  run("create_clock -add -name conflict -period 8 [get_pins cdc/source_reg/CK]", false);
+  require(dumpSdcModel(db) == snapshot, "failed ambiguous rebind changed constraints");
+  db.sdc().clearConstraints();
+  run("create_clock -name root -period 10 [get_ports clk]", true);
+  run("create_generated_clock -name G -source [get_pins cdc/source_reg/CK] -master_clock root -divide_by 2 [get_pins cdc/source_reg/Q]", true);
+  run("create_clock -name local -period 15 [get_pins cdc/source_reg/CK]", false);
+  require(!clocks.contains("local") && clocks.at("G").get_master_clock_name() == "root", "explicit clock silently rebound");
+  run("create_clock -name V -period 8", true);
+  for (const auto* master : {"V", "root"})
+    run(std::string("create_generated_clock -name bad -source [get_ports in] -add -master_clock ") + master + " -divide_by 2 [get_ports out]", false);
+  require(!clocks.contains("bad"), "unrelated explicit master accepted");
+  db.sdc().clearConstraints();
+  run("create_clock -name root -period 10 [get_ports clk]", true);
+  run("create_generated_clock -name local -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_pins cdc/source_reg/CK]", true);
+  run("create_clock -name root -period 12 [get_ports clk]", true);
+  require(clocks.at("local").get_period() == 24, "generated clock masked its own input edge");
+  db.sdc().clearConstraints();
+}
+
+void testIgnoredTargets()
+{
+  auto& db = STADM.getDatabase();
+  run("create_clock -name V -period 10", true);
+  run("create_clock -name M -period 10 [get_ports clk]", true);
+  for (const auto* cmd : {"set_clock_transition 0.2", "set_propagated_clock"}) {
+    const auto before = dumpSdcModel(db);
+    auto trace = run(std::string(cmd) + " [get_clocks V]", true);
+    const auto& row = recordAt(trace, 0);
+    require(row.execution_status == trace_status::kIgnored && row.reason == "VIRTUAL_CLOCK" && row.resolved_count < 0 && dumpSdcModel(db) == before,
+            "virtual-only command marked applied or empty");
+    trace = run(std::string(cmd) + " [get_clocks {M V}]", true);
+    require(recordAt(trace, 0).execution_status == trace_status::kApplied && dumpSdcModel(db) != before, "mixed clock command lost valid targets");
+  }
+  const auto units = run("set_units -capacitance 0.5pF", true);
+  expectRecord(units, 0, 1, "set_units", trace_status::kIgnored, trace_reason::kUnitMismatch);
+  require(std::string(Tcl_GetStringResult(SdcCommand::getInst().getInterp())) == "0", "unit mismatch changed Tcl result");
+  const auto ignored = run("set_false_path -from [get_pins cdc/source_reg/Q]", true);
+  expectRecord(ignored, 0, 1, "set_false_path", trace_status::kIgnored, "INVALID_STARTPOINT");
+  require(recordAt(ignored, 0).resolved_count < 0 && db.sdc().get_path_exception_list().empty(), "invalid startpoint became a wildcard");
+  const auto mixed = run("set_false_path -from [list [get_ports in] [get_pins cdc/source_reg/Q]]", true);
+  require(recordAt(mixed, 0).execution_status == trace_status::kApplied && db.sdc().get_path_exception_list().size() == 1, "mixed startpoints ignored");
+  db.sdc().clearConstraints();
+}
+
 void testClockSelection()
 {
   auto& clocks = STADM.getDatabase().sdc().get_clock_map();
@@ -71,6 +128,10 @@ void testClockSelection()
   run("create_clock -name virtual_only -period 10", true);
   run("create_generated_clock -name G -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_ports out]", true);
   require(clocks.at("G").get_master_clock_name() == "root", "connected master not found");
+  run("create_clock -add -name other -period 11 [get_ports clk]", false);
+  require(!clocks.contains("other") && clocks.at("G").get_period() == 20, "ambiguous upstream clock was published");
+  STADM.getDatabase().sdc().clearConstraints();
+  run("create_clock -name root -period 10 [get_ports clk]", true);
   run("create_clock -add -name other -period 11 [get_ports clk]", true);
   run("create_generated_clock -name ambiguous -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_ports out]", false);
   require(!clocks.contains("ambiguous"), "ambiguous master selected");
@@ -547,6 +608,8 @@ int main()
     require(!SdcCommand::isTraceEnabled(), "tracing must be opt-in");
     SdcCommand::setTraceEnabled(true);
     buildDesign();
+    testClockRebinding();
+    testIgnoredTargets();
     testClockSelection();
     testIgnoredExceptions();
     testGeneratedClock();

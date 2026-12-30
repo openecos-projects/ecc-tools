@@ -7,6 +7,15 @@
 
 namespace ista {
 
+enum class SdcIgnoreReason
+{
+  kNone,
+  kEmptyMatch,
+  kInvalidStartpoint,
+  kVirtualClock,
+  kUnitMismatch
+};
+
 // Axis 1 - Execution Status.
 namespace trace_status {
 inline constexpr const char* kApplied = "APPLIED";
@@ -21,6 +30,9 @@ namespace trace_reason {
 inline constexpr const char* kNone = "";
 inline constexpr const char* kNoHandler = "NO_HANDLER";
 inline constexpr const char* kEmptyMatch = "EMPTY_MATCH";
+inline constexpr const char* kVirtualClock = "VIRTUAL_CLOCK";
+inline constexpr const char* kInvalidStartpoint = "INVALID_STARTPOINT";
+inline constexpr const char* kUnitMismatch = "UNIT_MISMATCH";
 inline constexpr const char* kParseError = "PARSE_ERROR";
 inline constexpr const char* kOptionUnsupported = "OPTION_UNSUPPORTED";
 inline constexpr const char* kExecutionError = "EXECUTION_ERROR";

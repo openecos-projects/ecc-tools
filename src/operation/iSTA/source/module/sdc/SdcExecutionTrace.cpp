@@ -71,7 +71,7 @@ struct CommandSpan
 struct Script
 {
   Tcl_Obj* const* arguments = nullptr;
-  bool ignored = false;
+  SdcIgnoreReason ignored = SdcIgnoreReason::kNone;
   std::vector<CommandSpan> spans;
   size_t next = 0;
   size_t active = 0;
@@ -160,12 +160,12 @@ class ExecutionTrace
       Tcl_DeleteAssocData(_interp, kTraceKey);
   }
 
-  void noteEmptySelection(Tcl_Obj* const objv[])
+  void noteIgnored(Tcl_Obj* const objv[], SdcIgnoreReason reason)
   {
     // Nested control-flow bodies have their own argument vector. Their
     // outcome must not be attributed to the enclosing Tcl command.
     if (!_scripts.empty() && _scripts.back().arguments == objv)
-      _scripts.back().ignored = true;
+      _scripts.back().ignored = reason;
   }
   ExecutionTrace(const ExecutionTrace&) = delete;
   ExecutionTrace& operator=(const ExecutionTrace&) = delete;
@@ -198,7 +198,7 @@ class ExecutionTrace
     ++script.next;
     script.active = self._result.records.size();
     script.arguments = objv;
-    script.ignored = false;
+    script.ignored = SdcIgnoreReason::kNone;
     script.invoked = Tcl_GetString(objv[0]);
     self._result.records.push_back(std::move(record));
     // The callback runs when this command returns, before its caller resumes.
@@ -218,10 +218,25 @@ class ExecutionTrace
     auto& script = self._scripts.back();
     auto& record = self._result.records[script.active];
     script.arguments = nullptr;
-    if (code == TCL_OK && script.ignored) {
+    if (code == TCL_OK && script.ignored != SdcIgnoreReason::kNone) {
       record.execution_status = trace_status::kIgnored;
-      record.reason = trace_reason::kEmptyMatch;
-      record.resolved_count = 0;
+      switch (script.ignored) {
+        case SdcIgnoreReason::kEmptyMatch:
+          record.reason = trace_reason::kEmptyMatch;
+          record.resolved_count = 0;
+          break;
+        case SdcIgnoreReason::kVirtualClock:
+          record.reason = trace_reason::kVirtualClock;
+          break;
+        case SdcIgnoreReason::kInvalidStartpoint:
+          record.reason = trace_reason::kInvalidStartpoint;
+          break;
+        case SdcIgnoreReason::kUnitMismatch:
+          record.reason = trace_reason::kUnitMismatch;
+          break;
+        case SdcIgnoreReason::kNone:
+          break;
+      }
     } else if (code == TCL_OK || code == TCL_RETURN) {
       record.execution_status = trace_status::kApplied;
     } else {
@@ -274,10 +289,10 @@ class ExecutionTrace
 };
 }  // namespace
 
-void SdcCommand::traceEmptySelection(Tcl_Interp* interp, Tcl_Obj* const objv[])
+void SdcCommand::traceIgnored(Tcl_Interp* interp, Tcl_Obj* const objv[], SdcIgnoreReason reason)
 {
   if (auto* observer = static_cast<ExecutionTrace*>(Tcl_GetAssocData(interp, kTraceKey, nullptr)))
-    observer->noteEmptySelection(objv);
+    observer->noteIgnored(objv, reason);
 }
 
 int SdcCommand::evaluate(const std::string& input, bool is_file)

@@ -136,6 +136,17 @@ void testNamesAndIdentity()
   require(first == snapshot(), "special-name snapshot changed after reimport");
 }
 
+void testInferredClockRoundTrip()
+{
+  reload(
+      "create_clock -name root -period 10 [get_ports clk]\n"
+      "create_generated_clock -name divided -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_pins cdc/source_reg/Q]");
+  reload(snapshot());
+  eval("create_clock -name local -period 15 [get_pins cdc/source_reg/CK]");
+  const auto& clock = STADM.getDatabase().sdc().get_clock_map().at("divided");
+  require(clock.get_master_clock_name() == "local" && clock.get_period() == 30, "snapshot pinned an inferred master");
+}
+
 void testGeneratedSnapshotAfterMasterChange()
 {
   STADM.getDatabase().sdc() = Sdc{};
@@ -420,6 +431,7 @@ int main(int argc, char** argv)
     buildDesign();
     testConstraintFamilies();
     testNamesAndIdentity();
+    testInferredClockRoundTrip();
     testGeneratedSnapshotAfterMasterChange();
     testMixedObjectCollections();
     testRemovedInterClockUncertainty();
