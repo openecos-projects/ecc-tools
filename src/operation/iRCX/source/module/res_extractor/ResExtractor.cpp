@@ -198,7 +198,13 @@ std::string extractNetResistance(Database& database, int32_t corner_idx, int32_t
 
 void extractCornerResistance(Database& database, int32_t corner_idx)
 {
-  const double scale = database.get_corner_data_list()[corner_idx].get_half_node_scale_factor();
+  const auto& corner = database.get_corner_data_list()[corner_idx];
+  const auto& stack = corner.get_process_technology()->stack;
+  if (stack) {
+    if (const auto* issue = process::findEvaluationIssue(stack->evaluation_issues, itf::EffectDomain::kResistance))
+      RCXLOG.error(Loc::current(), "Resistance extraction failed: ", issue->field, ": ", issue->message);
+  }
+  const double scale = corner.get_half_node_scale_factor();
   if (!std::isfinite(scale) || scale <= 0.0) {
     RCXLOG.error(Loc::current(), "invalid resistance HALF_NODE_SCALE_FACTOR");
   }

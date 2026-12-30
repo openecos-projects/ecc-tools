@@ -40,6 +40,106 @@ const itf::EvaluationIssue* findEvaluationIssue(std::span<const itf::EvaluationI
   return nullptr;
 }
 
+Result<void> validateProcessEvaluation(const itf::Technology& technology, itf::EffectDomain effect, itf::EvaluationStage stage)
+{
+  if (effect != itf::EffectDomain::kResistance && effect != itf::EffectDomain::kCapacitance)
+    return std::string("process validation requires one effect domain");
+  auto check = [&](const auto& layers) -> Result<void> {
+    for (const auto& layer : layers)
+      for (const auto& issue : layer.evaluation_issues)
+        if (applies(issue.effect, effect) && issue.stage <= stage)
+          return "cannot evaluate " + layer.name + ": " + issue.field + ": " + issue.message;
+    return {};
+  };
+  if (auto status = check(technology.tsvs); !status)
+    return status;
+  if (technology.stack) {
+    for (const auto& issue : technology.stack->evaluation_issues)
+      if (applies(issue.effect, effect) && issue.stage <= stage)
+        return "cannot evaluate stack: " + issue.field + ": " + issue.message;
+  }
+  if (auto status = check(technology.dielectrics); !status)
+    return status;
+  if (auto status = check(technology.conductors); !status)
+    return status;
+  return check(technology.vias);
+}
+
+Result<double> queryDielectricPermittivity(const itf::Dielectric& film, double si_spacing)
+{
+  if (!positive(si_spacing) || !positive(film.er))
+    return "invalid dielectric spacing or permittivity on " + film.name;
+  if (!film.er_table.empty())
+    return "ER_TABLE requires a device type on " + film.name;
+  // Each entry is an inclusive upper spacing bound. Beyond the last bound use ER.
+  const auto& entries = film.er_by_si_spacing.entries;
+  const auto entry = std::ranges::lower_bound(entries, si_spacing, {}, &itf::Table1D::Entry::key);
+  return entry == entries.end() ? film.er : entry->value;
+}
+
+Result<double> queryTsvResistance(const itf::Tsv& tsv, double temperature)
+{
+  if (!positive(tsv.resistivity) || !positive(tsv.thickness) || !positive(tsv.area))
+    return "invalid TSV dimensions or resistivity on " + tsv.name;
+  return temperatureAdjusted(tsv.resistivity * tsv.thickness / tsv.area, temperature, tsv.nominal_c, tsv.crt1, tsv.crt2, "TSV resistance on " + tsv.name);
+}
+
+Result<double> queryClassifiedViaResistance(const itf::ViaCoverageMode& mode, CoverageClass landing, CoverageClass coverage)
+{
+  const auto row = static_cast<std::size_t>(landing), column = static_cast<std::size_t>(coverage);
+  if (!mode.resistance || row >= 4 || column >= 4)
+    return std::string("missing VIA_COVERAGE resistance for this classification");
+  const double value = (*mode.resistance)[4 * row + column];
+  if (!positive(value))
+    return std::string("invalid VIA_COVERAGE resistance");
+  return value;
+}
+
+Result<double> queryViaCoverageResistance(const itf::Via& via, const ViaCoverageQuery& query)
+{
+  if (!positive(query.x) || !positive(query.y) || via.resistance_by_coverage.empty())
+    return "invalid coverage query or missing coverage tables for " + via.name;
+  if (!via.coverage.empty())
+    return "VIA_COVERAGE requires a classified mode for " + via.name;
+  double best = std::numeric_limits<double>::infinity();
+  for (const auto& table : via.resistance_by_coverage) {
+    if (table.post_etch != query.post_etch)
+      return "incorrect coverage geometry basis for " + via.name;
+    auto match = [&](double x, double y) { return std::ranges::find_if(table.sizes, [&](const auto& size) { return size.x == x && size.y == y; }); };
+    auto size = match(query.x, query.y);
+    const bool rotate = size == table.sizes.end();
+    if (rotate)
+      size = match(query.y, query.x);
+    if (size == table.sizes.end())
+      continue;
+    constexpr auto infinity = std::numeric_limits<double>::infinity();
+    CoverageBox box{infinity, infinity};
+    auto intersect = [&](const std::optional<CoverageBox>& enclosure) {
+      if (!enclosure || !positive(enclosure->x) || !positive(enclosure->y))
+        return false;
+      box.x = std::min(box.x, enclosure->x);
+      box.y = std::min(box.y, enclosure->y);
+      return true;
+    };
+    if ((table.layer != itf::CoverageLayer::kLower && !intersect(query.upper)) || (table.layer != itf::CoverageLayer::kUpper && !intersect(query.lower)))
+      return "missing or invalid enclosure for " + via.name;
+    if (rotate)
+      std::swap(box.x, box.y);
+    const auto resistance = size->resistance.query(box.x, box.y);
+    if (!resistance || !positive(*resistance))
+      return "invalid coverage resistance for " + via.name;
+    best = std::min(best, *resistance);
+  }
+  if (positive(best))
+    return best;
+  const double area = query.x * query.y;
+  if (positive(area)) {
+    if (auto fallback = via.resistance_by_area.queryReciprocal(area); fallback && positive(*fallback))
+      return *fallback;
+  }
+  return "no matching VIA_SIZE or RPV_VS_AREA fallback for " + via.name;
+}
+
 void queryConductorTmprCoeff(const itf::Conductor& conductor, double width, double& crt1, double& crt2)
 {
   const auto& t = conductor.temperature;

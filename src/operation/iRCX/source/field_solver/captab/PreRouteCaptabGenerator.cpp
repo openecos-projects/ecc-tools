@@ -152,6 +152,10 @@ PreRoutePlan buildJobsAndLayerMeta(const FieldStack& stack,
                                    double hns,
                                    PreRouteCaptabData& out_data)
 {
+  if (stack.capacitance_issue)
+    throw std::runtime_error("PreRouteCaptabGenerator: " + *stack.capacitance_issue);
+  if (stack.resistance_issue)
+    throw std::runtime_error("PreRouteCaptabGenerator: " + *stack.resistance_issue);
   const int n_layers = static_cast<int>(stack.routing_layers.size());
   PreRoutePlan plan;
   plan.layer_widths.resize(static_cast<std::size_t>(n_layers));

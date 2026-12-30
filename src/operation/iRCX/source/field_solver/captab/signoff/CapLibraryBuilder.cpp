@@ -798,6 +798,8 @@ ircx::signoff::CapLibrary CapLibraryBuilder::buildFromStack(const FieldStack& st
   using Clock = std::chrono::steady_clock;
   const auto t0 = Clock::now();
 
+  if (stack.capacitance_issue)
+    throw std::runtime_error("CapLibraryBuilder: " + *stack.capacitance_issue);
   if (stack.routing_layers.empty()) {
     throw std::runtime_error("CapLibraryBuilder: process stack contains no routing layers");
   }

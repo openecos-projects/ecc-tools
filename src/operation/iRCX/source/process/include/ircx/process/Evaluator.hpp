@@ -2,11 +2,43 @@
 
 #include <span>
 
-#include "ircx/itf/Via.hpp"
+#include "ircx/itf/Technology.hpp"
 #include "ircx/process/Geometry.hpp"
 #include "ircx/process/ThicknessEvaluator.hpp"
 
 namespace ircx::process {
+
+struct CoverageBox
+{
+  double x;
+  double y;
+};
+
+// Dimensions of centered rectangular enclosures in the selected geometry basis.
+// Via dimensions are always drawn. Results are at nominal temperature.
+struct ViaCoverageQuery
+{
+  double x;
+  double y;
+  std::optional<CoverageBox> upper = std::nullopt;
+  std::optional<CoverageBox> lower = std::nullopt;
+  bool post_etch = false;
+};
+
+enum class CoverageClass
+{
+  kFull,
+  kQuarter,
+  kSemi,
+  kPartial
+};
+// Local material and isolated via queries do not resolve a layout-dependent field or substrate network.
+Result<double> queryDielectricPermittivity(const itf::Dielectric& film, double si_spacing);
+Result<double> queryTsvResistance(const itf::Tsv& tsv, double temperature);
+Result<double> queryViaCoverageResistance(const itf::Via& via, const ViaCoverageQuery& query);
+Result<double> queryClassifiedViaResistance(const itf::ViaCoverageMode& mode, CoverageClass landing, CoverageClass coverage);
+Result<void> validateProcessEvaluation(const itf::Technology& technology, itf::EffectDomain effect,
+                                       itf::EvaluationStage stage = itf::EvaluationStage::kExtraction);
 
 Result<double> queryViaResistance(const itf::Via& via, double area);
 Result<itf::ViaEtch> queryViaEtch(const itf::Via& via, itf::EffectDomain effect, double width, double length);

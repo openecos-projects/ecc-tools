@@ -212,10 +212,16 @@ FieldStack FieldStackAdapter::buildFromLayerTable(const itf::Technology& tech, L
 
 FieldStack FieldStackAdapter::build(const itf::Technology& tech, const StandaloneLayerMap* layer_map)
 {
+  if (auto status = process::validateProcessEvaluation(tech, itf::EffectDomain::kCapacitance, itf::EvaluationStage::kNominalStack); !status)
+    throw std::runtime_error("FieldStackAdapter: " + status.error);
   if (!tech.stack)
     throw std::runtime_error("FieldStackAdapter: no nominal stack in " + tech.source_name);
 
   FieldStack stack;
+  if (auto status = process::validateProcessEvaluation(tech, itf::EffectDomain::kCapacitance); !status)
+    stack.capacitance_issue = std::move(status.error);
+  if (auto status = process::validateProcessEvaluation(tech, itf::EffectDomain::kResistance); !status)
+    stack.resistance_issue = std::move(status.error);
   stack.technology_name = tech.globals.technology;
   stack.nominal_temperature_c = tech.globals.temperature_c;
   stack.geometry_scale = tech.globals.half_node_scale;
@@ -265,6 +271,8 @@ FieldStack FieldStackAdapter::build(const itf::Technology& tech, const Standalon
       if (auto value = conductor.sheet_resistance_by_width.query(layer.wmin); value && *value > 0.0)
         layer.r_sheet_ohm = *value;
     }
+    if (process::findEvaluationIssue(conductor.evaluation_issues, itf::EffectDomain::kResistance))
+      layer.r_sheet_ohm.reset();
     process::queryConductorTmprCoeff(conductor, layer.wmin, layer.crt1, layer.crt2);
     max_routing_z1 = std::max(max_routing_z1, layer.z1);
     stack.routing_layers.push_back(std::move(layer));
@@ -287,6 +295,8 @@ FieldStack FieldStackAdapter::build(const itf::Technology& tech, const Standalon
       if (auto value = via.resistance_by_area.queryReciprocal(via.area); value && *value > 0.0)
         layer.r_via_ohm = *value;
     }
+    if (process::findEvaluationIssue(via.evaluation_issues, itf::EffectDomain::kResistance))
+      layer.r_via_ohm.reset();
     process::queryViaTmprCoeff(via, via.area, layer.crt1, layer.crt2);
     layer.is_inter_routing = stack.findRoutingByProcessName(span.lower_layer) && stack.findRoutingByProcessName(span.upper_layer);
     layer.design_name = via.name;
