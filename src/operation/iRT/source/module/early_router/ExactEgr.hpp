@@ -169,6 +169,7 @@ struct ExactEgrConfig
   // Topology & detour guardrails.
   int32_t flute_accuracy = 3;
   int32_t giant_net_threshold = 100;
+  int32_t max_routable_signal_fanout = 4096;  // 0 disables automatic exclusion of ultra-high-fanout signal nets.
   int32_t reroute_rounds = 2;
   int32_t max_detour_offset = 4;
   double max_detour_length_ratio = 0.25;

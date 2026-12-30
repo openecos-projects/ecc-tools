@@ -400,6 +400,7 @@ void testDeterminismAndFullFlowStress()
   giant_spec.nets.push_back(std::move(giant));
   ExactEgrConfig gcfg;
   gcfg.num_threads = 4;
+  gcfg.max_routable_signal_fanout = 0;  // Disable default 4096 cap to stress-test L1-MST giant-net routing.
   auto gs = ExactEgrSession::fromSpec(giant_spec, gcfg);
   const double t0 = omp_get_wtime();
   const auto gsum = gs->buildInitial();
@@ -506,6 +507,94 @@ void testIncrementalChecksumOverflowJournalAndSameGCellRefit()
   std::printf("[PASS] testIncrementalChecksumOverflowJournalAndSameGCellRefit\n");
 }
 
+void testMaxRoutableSignalFanoutExclusionAndPostSplitRouting()
+{
+  // Verify default max_routable_signal_fanout (4096):
+  // 1. Signal nets with <= 4096 pins are bit-identical whether a >4096 broadcast net is present or absent.
+  // 2. A >4096 non-clock signal net is excluded during buildInitial (status=kExcluded, zero overflow/usage).
+  // 3. Once split into <=32-pin subnets via applyChanges, 100% of resulting subnets route cleanly in 3D.
+  auto base_spec = makeBaseSpec(80000, 80000);
+  for (int32_t i = 0; i < 16; ++i) {
+    ExactEgrNetSpec ns;
+    ns.net_id = i;
+    ns.name = "normal_" + std::to_string(i);
+    const int32_t y = 4000 + i * 4000;
+    ns.pins = {
+        {"d_" + std::to_string(i), 4000, y, 0, true},
+        {"s1_" + std::to_string(i), 36000, y, 0, false},
+        {"s2_" + std::to_string(i), 72000, y + 1200, 0, false},
+    };
+    base_spec.nets.push_back(std::move(ns));
+  }
+
+  auto with_mega_spec = base_spec;
+  ExactEgrNetSpec mega;
+  mega.net_id = 16;
+  mega.name = "mega_broadcast_5000";
+  mega.pins.reserve(5000);
+  std::mt19937 rng(777);
+  std::uniform_int_distribution<int32_t> xd(2000, 78000);
+  std::uniform_int_distribution<int32_t> yd(2000, 78000);
+  for (int32_t i = 0; i < 5000; ++i) {
+    mega.pins.push_back({"mp_" + std::to_string(i), xd(rng), yd(rng), 0, i == 0});
+  }
+  with_mega_spec.nets.push_back(std::move(mega));
+
+  ExactEgrConfig cfg;
+  cfg.num_threads = 2;
+  check(cfg.max_routable_signal_fanout == 4096, "default max_routable_signal_fanout must be 4096");
+
+  auto s_base = ExactEgrSession::fromSpec(base_spec, cfg);
+  const auto sum_base = s_base->buildInitial();
+  auto s_mega = ExactEgrSession::fromSpec(with_mega_spec, cfg);
+  const auto sum_mega = s_mega->buildInitial();
+
+  check(sum_mega.routed_nets == sum_base.routed_nets, "mega net must not be routed");
+  check(sum_mega.excluded_nets == sum_base.excluded_nets + 1, "mega net must be counted as excluded");
+  check(s_mega->getNetRoute(16).status == ExactEgrNetStatus::kExcluded, "mega net status must be kExcluded");
+  check(s_mega->usageChecksum() == s_base->usageChecksum(), "excluded mega net must contribute zero grid demand");
+  check(s_mega->usageSnapshot() == s_base->usageSnapshot(), "normal nets must remain bit-identical");
+  check(std::abs(s_mega->totalOverflowTracks() - s_base->totalOverflowTracks()) <= 1e-9,
+        "excluded mega net must contribute zero overflow");
+  check(s_mega->verifyUsageZeroDrift(), "excluded mega net session must have zero drift");
+
+  // Trial-routing a >4096 signal net must also return kExcluded without mutating usage.
+  ExactEgrNetUpdate mega_upd;
+  mega_upd.net_id = 16;
+  mega_upd.name = "mega_broadcast_5000";
+  mega_upd.pins.reserve(4100);
+  for (int32_t i = 0; i < 4100; ++i) {
+    mega_upd.pins.push_back({"tp_" + std::to_string(i), xd(rng), yd(rng), 0, i == 0});
+  }
+  const auto trial_res = s_mega->trialRouteNets({mega_upd});
+  check(trial_res.size() == 1 && trial_res[0].status == ExactEgrNetStatus::kExcluded,
+        "trialRouteNets on >4096 signal net must return kExcluded");
+
+  // Simulate high-fanout synthesis splitting the mega net into 4 subnets of <=32 pins each.
+  std::vector<ExactEgrNetUpdate> split_upserts;
+  for (int32_t s = 0; s < 4; ++s) {
+    ExactEgrNetUpdate sub;
+    sub.net_id = (s == 0) ? 16 : (16 + s);
+    sub.name = (s == 0) ? "mega_broadcast_5000" : ("mega_sub_" + std::to_string(s));
+    sub.pins.reserve(16);
+    for (int32_t k = 0; k < 16; ++k) {
+      sub.pins.push_back({"sp_" + std::to_string(s) + "_" + std::to_string(k),
+                          6000 + s * 16000 + k * 600, 8000 + k * 3600, 0, k == 0});
+    }
+    split_upserts.push_back(std::move(sub));
+  }
+  const auto app = s_mega->applyChanges({}, split_upserts);
+  check(app.upserted_nets == 4, "all 4 post-split subnets must be upserted");
+  for (int32_t s = 0; s < 4; ++s) {
+    const int32_t nid = 16 + s;
+    const auto view = s_mega->getNetRoute(nid);
+    check(view.status == ExactEgrNetStatus::kRouted && view.num_edges > 0,
+          "every post-split <=32-pin subnet must route cleanly in 3D");
+  }
+  check(s_mega->verifyUsageZeroDrift(), "post-split routing must maintain zero usage drift");
+  std::printf("[PASS] testMaxRoutableSignalFanoutExclusionAndPostSplitRouting\n");
+}
+
 }  // namespace
 
 int main()
@@ -513,6 +602,7 @@ int main()
   testIncrementalZeroDriftAndConcurrentTrial();
   testDeterminismAndFullFlowStress();
   testIncrementalChecksumOverflowJournalAndSameGCellRefit();
+  testMaxRoutableSignalFanoutExclusionAndPostSplitRouting();
   std::printf("ALL ExactEgr C++ UNIT TESTS PASSED!\n");
   return 0;
 }

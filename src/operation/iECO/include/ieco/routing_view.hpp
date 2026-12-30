@@ -62,6 +62,11 @@ struct RoutingConfig {
   // 1D per-layer RC into TimingView so an external parasitic model (e.g. 3D CapTable)
   // retains exclusive ownership of TimingView RC and refreshes via lastTouchedNets().
   bool skip_timing_rc_extract = false;
+  // Skip 3D global routing of unbuffered non-clock signal nets whose alive pin count exceeds
+  // this threshold (0 = disabled). Nets at or below the threshold are routed identically;
+  // once high-fanout synthesis splits a broadcast net into smaller subnets, incremental
+  // dirty-net updates automatically route every resulting subnet.
+  uint32_t max_routable_signal_fanout = 4096;
 };
 
 /// Single-net 3D-segment RC extraction helper shared by placement Steiner RC

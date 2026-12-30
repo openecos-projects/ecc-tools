@@ -698,6 +698,7 @@ struct NetRouteInput
   std::string name;
   bool is_clock = false;
   bool is_excluded = false;
+  bool is_fanout_excluded = false;
   bool has_fixed_preroute = false;
   bool is_complete_preroute = false;
   bool is_partial_preroute = false;
@@ -5283,7 +5284,10 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
         auto* inst_pins = net->get_instance_pin_list();
         auto* io_pins = net->get_io_pins();
         const size_t est_pins = (inst_pins != nullptr ? inst_pins->get_pin_list().size() : 0) + (io_pins != nullptr ? io_pins->get_pin_list().size() : 0);
-        ns.pins.reserve(est_pins);
+        const bool cap_signal_fanout = (!ns.is_clock && cfg.max_routable_signal_fanout > 0);
+        const size_t max_pins_extract =
+            cap_signal_fanout ? (static_cast<size_t>(cfg.max_routable_signal_fanout) + 1u) : std::numeric_limits<size_t>::max();
+        ns.pins.reserve(std::min(est_pins, max_pins_extract));
 
         if (inst_pins != nullptr) {
           for (auto* pin : inst_pins->get_pin_list()) {
@@ -5317,9 +5321,12 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
               appendPinCopperShapes(pin, ps.shapes);
             }
             ns.pins.push_back(std::move(ps));
+            if (ns.pins.size() >= max_pins_extract) {
+              break;
+            }
           }
         }
-        if (io_pins != nullptr) {
+        if (io_pins != nullptr && ns.pins.size() < max_pins_extract) {
           for (auto* pin : io_pins->get_pin_list()) {
             if (pin == nullptr) {
               continue;
@@ -5341,6 +5348,9 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
               appendPinCopperShapes(pin, ps.shapes);
             }
             ns.pins.push_back(std::move(ps));
+            if (ns.pins.size() >= max_pins_extract) {
+              break;
+            }
           }
         }
       }
@@ -5900,7 +5910,9 @@ struct ExactEgrSession::Impl
       if (a == 0 && cfg.enable_pin_access_blockage && bot_layer > 0 && n_para_edges > 0) {
         std::vector<std::vector<std::pair<int32_t, int32_t>>> pin_buckets(static_cast<size_t>(n_perp));
         for (const auto& net : spec.nets) {
-          if (net.is_fixed_routed || net.pins.size() < 2) {
+          if (net.is_fixed_routed || net.pins.size() < 2
+              || (!net.is_clock && cfg.max_routable_signal_fanout > 0
+                  && static_cast<int32_t>(net.pins.size()) > cfg.max_routable_signal_fanout)) {
             continue;
           }
           for (const auto& pin : net.pins) {
@@ -6148,7 +6160,11 @@ struct ExactEgrSession::Impl
     in.is_clock = ns.is_clock;
     in.has_fixed_preroute = ns.has_fixed_preroute;
     in.is_complete_preroute = ns.is_complete_preroute;
-    in.is_excluded = ns.is_fixed_routed || ns.is_complete_preroute || excl_ids.contains(ns.net_id) || (!in.name.empty() && excl_names.contains(in.name));
+    const bool exceeds_signal_fanout =
+        (!in.is_clock && cfg.max_routable_signal_fanout > 0 && static_cast<int32_t>(ns.pins.size()) > cfg.max_routable_signal_fanout);
+    in.is_fanout_excluded = exceeds_signal_fanout;
+    in.is_excluded = ns.is_fixed_routed || ns.is_complete_preroute || exceeds_signal_fanout || excl_ids.contains(ns.net_id)
+                     || (!in.name.empty() && excl_names.contains(in.name));
     in.is_protected_preroute = ns.is_fixed_routed || ns.is_complete_preroute || (ns.is_clock && ns.has_fixed_preroute);
     in.track_demand_units = ns.track_demand_units > 0 ? ns.track_demand_units : static_cast<uint8_t>(kExactEgrTrackUnit);
     if (auto it = opts.net_track_demand_units.find(ns.net_id); it != opts.net_track_demand_units.end() && it->second > 0) {
@@ -6193,7 +6209,9 @@ struct ExactEgrSession::Impl
         in.is_protected_preroute = true;
       }
     }
-    in.pins = std::move(ns.pins);
+    if (!exceeds_signal_fanout) {
+      in.pins = std::move(ns.pins);
+    }
     return in;
   }
 
@@ -6203,7 +6221,10 @@ struct ExactEgrSession::Impl
     in.net_id = upd.net_id;
     in.name = upd.name;
     in.is_clock = upd.is_clock;
-    in.is_excluded = upd.is_excluded;
+    const bool exceeds_signal_fanout =
+        (!in.is_clock && cfg.max_routable_signal_fanout > 0 && static_cast<int32_t>(upd.pins.size()) > cfg.max_routable_signal_fanout);
+    in.is_fanout_excluded = exceeds_signal_fanout;
+    in.is_excluded = upd.is_excluded || exceeds_signal_fanout;
     in.track_demand_units = upd.track_demand_units > 0 ? upd.track_demand_units : static_cast<uint8_t>(kExactEgrTrackUnit);
     const int32_t bot_full = grid.info.bottom_active_layer;
     const int32_t max_a = grid.num_active_layers - 1;
@@ -6214,7 +6235,9 @@ struct ExactEgrSession::Impl
     in.min_active_layer = static_cast<int8_t>(min_l);
     in.max_active_layer = static_cast<int8_t>(max_l);
     in.criticality = upd.criticality;
-    in.pins = upd.pins;
+    if (!in.is_excluded) {
+      in.pins = upd.pins;
+    }
     return in;
   }
 
@@ -6475,6 +6498,7 @@ struct ExactEgrSession::Impl
     std::vector<ExactEgrNetSpec>().swap(pending_nets);
 
     int32_t high_fanout_warn_cnt = 0;
+    int32_t fanout_excluded_cnt = 0;
     int32_t max_signal_fanout = 0;
     std::vector<int32_t> clock_order;
     std::vector<int32_t> normal_order;
@@ -6485,6 +6509,9 @@ struct ExactEgrSession::Impl
         continue;
       }
       const auto& in = work[id];
+      if (in.is_fanout_excluded) {
+        ++fanout_excluded_cnt;
+      }
       if (in.is_excluded || in.pins.empty()) {
         continue;
       }
@@ -6502,6 +6529,12 @@ struct ExactEgrSession::Impl
       } else {
         normal_order.push_back(id);
       }
+    }
+    if (fanout_excluded_cnt > 0) {
+      std::fprintf(stderr,
+                   "[ExactEgr] Excluded %d non-clock signal net(s) with fanout > %d from 3D routing "
+                   "(deferred until high-fanout synthesis).\n",
+                   fanout_excluded_cnt, cfg.max_routable_signal_fanout);
     }
     if (high_fanout_warn_cnt > 0) {
       std::fprintf(stderr,

@@ -1082,6 +1082,81 @@ int main() {
           check(rv.edgeDemandChecksum() == chk_excl && rv.totalWirelengthDbu() == wl_excl,
                 "collateral kExcluded restore must leave zero phantom EGR demand & WL");
         }
+
+        // Verify RoutingConfig::max_routable_signal_fanout in ExactEgrAdapter:
+        // 1. Default max_routable_signal_fanout is 4096.
+        // 2. A signal net exceeding max_routable_signal_fanout is excluded on attach
+        //    (invalid netRouteTree, invalid trialRouteNet, zero demand contribution).
+        // 3. Once split into smaller subnets via insertBuffer and updateDirtyNets,
+        //    100% of resulting subnets route cleanly in 3D with valid RouteTree3D.
+        {
+          check(rv.handoffToDetailedRouter(/*run_detailed_route=*/false),
+                "mega-fanout pre-detach handoff failed");
+          ieco::RoutingConfig default_rcfg;
+          check(default_rcfg.max_routable_signal_fanout == 4096u,
+                "RoutingConfig::max_routable_signal_fanout must default to 4096");
+
+          ieco::EcoTransaction hfn_tx(dv);
+          const ieco::NetId n_mega = dv.createNet("n_mega_adapter");
+          check(n_mega != ieco::kInvalidId, "mega-fanout createNet failed");
+          const ieco::InstId drv_inst = dv.createInst("u_mega_drv", buf_m, {2000, 2000});
+          check(drv_inst != ieco::kInvalidId, "mega-fanout driver createInst failed");
+          check(dv.connectPin(dv.findInstPin(drv_inst, "Y"), n_mega),
+                "mega-fanout driver connectPin failed");
+          std::vector<ieco::PinId> mega_sinks;
+          for (int k = 0; k < 4; ++k) {
+            const ieco::InstId si = dv.createInst("u_mega_snk_" + std::to_string(k), buf_m,
+                                                  {6000 + k * 3600, 10000 + (k % 2) * 3200});
+            check(si != ieco::kInvalidId, "mega-fanout sink createInst failed");
+            const ieco::PinId sp = dv.findInstPin(si, "A");
+            check(dv.connectPin(sp, n_mega), "mega-fanout sink connectPin failed");
+            mega_sinks.push_back(sp);
+          }
+
+          // Attach with cap=3 -> 5-pin signal net n_mega must be excluded!
+          ieco::RoutingConfig cap_cfg = egr_cfg;
+          cap_cfg.max_routable_signal_fanout = 3u;
+          cap_cfg.skip_timing_rc_extract = true;
+          check(rv.attachFromGlobalRoute(cap_cfg), "mega-fanout ExactEgr attach failed");
+          check(!rv.netRouteTree(n_mega).valid(),
+                "ExactEgrAdapter must not route or buildLocalStarTree for >max_routable_signal_fanout net");
+          check(!rv.trialRouteNet(n_mega).valid(),
+                "ExactEgrAdapter trialRouteNet must return invalid tree for >max_routable_signal_fanout net");
+
+          // Split n_mega (5 pins -> two <=3-pin subnets) using insertBuffer:
+          // n_mega retains drv + 2 sinks + buf_A? Wait: move 2 sinks behind buf1 (n_mega has 4 pins -> still >3),
+          // then move remaining 2 sinks behind buf2 -> n_mega has 3 pins (drv + buf1:A + buf2:A),
+          // sub1 has 3 pins (buf1:Y + snk0 + snk1), sub2 has 3 pins (buf2:Y + snk2 + snk3).
+          const std::array<ieco::PinId, 2> grp1 = {mega_sinks[0], mega_sinks[1]};
+          const std::array<ieco::PinId, 2> grp2 = {mega_sinks[2], mega_sinks[3]};
+          ieco::BufferInsertionOptions bo1;
+          bo1.location = {8000, 6000};
+          bo1.buffer_name_prefix = "hfn_b1";
+          bo1.net_name_prefix = "hfn_sub1";
+          auto r1 = dv.insertBuffer(n_mega, grp1, buf_m, bo1);
+          check(r1.ok(), "mega-fanout split 1 insertBuffer failed");
+          ieco::BufferInsertionOptions bo2;
+          bo2.location = {14000, 6000};
+          bo2.buffer_name_prefix = "hfn_b2";
+          bo2.net_name_prefix = "hfn_sub2";
+          auto r2 = dv.insertBuffer(n_mega, grp2, buf_m, bo2);
+          check(r2.ok(), "mega-fanout split 2 insertBuffer failed");
+
+          check(rv.updateDirtyNets(/*max_overflow_iters=*/2) >= 3u,
+                "post-split updateDirtyNets must process trunk and both subnets");
+          check(rv.netRouteTree(n_mega).valid(),
+                "post-split trunk net (<=cap pins) must automatically route in 3D");
+          check(rv.netRouteTree(r1.output_net).valid(),
+                "post-split subnet 1 (<=cap pins) must automatically route in 3D");
+          check(rv.netRouteTree(r2.output_net).valid(),
+                "post-split subnet 2 (<=cap pins) must automatically route in 3D");
+
+          check(rv.handoffToDetailedRouter(/*run_detailed_route=*/false),
+                "mega-fanout post-detach handoff failed");
+          hfn_tx.rollback();
+          check(rv.attachFromGlobalRoute(egr_cfg), "mega-fanout restore re-attach failed");
+          std::cout << "ExactEgrAdapter max_routable_signal_fanout exclusion + post-split routing PASSED\n";
+        }
         check(rv.handoffToDetailedRouter(/*run_detailed_route=*/false),
               "ExactEgr detach handoff failed");
         check(!rv.isAttached(), "ExactEgr handoff must detach RoutingView");
