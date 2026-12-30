@@ -17,9 +17,9 @@
 
 #include <algorithm>
 #include <cfenv>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <ctime>
 #include <exception>
 #include <filesystem>
@@ -32,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "DataManager.hpp"
@@ -74,23 +75,28 @@ class ScopedNearestRounding
 constexpr std::int64_t kMicro = 1'000'000;
 using MicroSum = unsigned __int128;
 
-std::int64_t quantizeFixed6(double value, const char* label)
+std::uint64_t writeFixed6(std::ostream& out, double value, const char* label)
 {
   if (!std::isfinite(value) || value < 0.0 || value > 9e12) {
     throw std::runtime_error(std::string("Invalid SPEF ") + label);
   }
-  return std::llrint(value * kMicro);
-}
 
-void writeFixed6(std::ostream& out, std::int64_t scaled)
-{
+  // Scaling the double first can turn a value just above or below a midpoint into an exact tie.
   char buffer[32];
-  const int length = std::snprintf(buffer, sizeof(buffer), "%llu.%06llu", static_cast<unsigned long long>(scaled / kMicro),
-                                   static_cast<unsigned long long>(scaled % kMicro));
-  if (length < 0 || static_cast<std::size_t>(length) >= sizeof(buffer)) {
+  const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value == 0.0 ? 0.0 : value, std::chars_format::fixed, 6);
+  if (error != std::errc{}) {
     throw std::runtime_error("Cannot format fixed-six SPEF value");
   }
-  out.write(buffer, length);
+  out.write(buffer, end - buffer);
+
+  // The emitted digits give the exact micro-unit count, at most 9e18 per record.
+  std::uint64_t micro = 0;
+  for (const char* digit = buffer; digit != end; ++digit) {
+    if (*digit != '.') {
+      micro = micro * 10 + (*digit - '0');
+    }
+  }
+  return micro;
 }
 
 struct CornerElectricalSummary
@@ -126,14 +132,26 @@ double microToDouble(MicroSum micro)
   if (micro <= (MicroSum{1} << 53)) {
     return static_cast<double>(micro) / kMicro;
   }
-  const double result = static_cast<double>(micro / kMicro) + static_cast<double>(micro % kMicro) * 1e-6;
-  if (!std::isfinite(result)) {
-    throw std::runtime_error("Non-finite SPEF summary total");
+
+  // Even the whole part can exceed 2^53. Round the full decimal sum once per summary field.
+  char buffer[40];  // At most 39 digits in a 128-bit count, plus the decimal point.
+  char* const end = buffer + sizeof(buffer);
+  char* begin = end;
+  for (; micro != 0; micro /= 10) {
+    if (end - begin == 6) {
+      *--begin = '.';
+    }
+    *--begin = static_cast<char>('0' + micro % 10);
+  }
+  double result;
+  const auto [ptr, error] = std::from_chars(begin, end, result, std::chars_format::fixed);
+  if (error != std::errc{} || ptr != end || !std::isfinite(result)) {
+    throw std::runtime_error("Cannot convert SPEF summary total");
   }
   return result;
 }
 
-void writeSummaryJson(const std::filesystem::path& directory, const std::string& design, const std::vector<CornerElectricalSummary>& summaries)
+void writeSummaryJson(const std::filesystem::path& path, const std::string& design, const std::vector<CornerElectricalSummary>& summaries)
 {
   nlohmann::json corners = nlohmann::json::array();
   for (const auto& summary : summaries) {
@@ -152,7 +170,6 @@ void writeSummaryJson(const std::filesystem::path& directory, const std::string&
                        {"resistance_count", summary.resistance_count},
                        {"total_resistance_ohm", microToDouble(summary.total_resistance_micro_ohm)}});
   }
-  const auto path = directory / "rcx_summary.json";
   ecc::AtomicOutputPath output(path);
   std::ofstream stream(output.temporary());
   stream << nlohmann::json{{"schema_version", 1}, {"design", design}, {"corners", std::move(corners)}} << '\n';
@@ -414,15 +431,13 @@ void writeCapSection(std::ostream& out, Database& database, const SPEFNameMap& n
     if (coupling_cap <= 0.0) {
       continue;
     }
-    const auto scaled = quantizeFixed6(coupling_cap, "coupling capacitance");
     if (cap_idx == 1) {
       out << "\n*CAP\n";
     }
     out << cap_idx++ << " " << formatNodeSPEFName(database, name_map, node_list[key.local_node_idx]) << " " << key.peer_node_name << " ";
-    writeFixed6(out, scaled);
+    summary.coupling_capacitance_micro_ff += writeFixed6(out, coupling_cap, "coupling capacitance");
     out << '\n';
     ++summary.coupling_capacitance_count;
-    summary.coupling_capacitance_micro_ff += static_cast<MicroSum>(scaled);
   }
   for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(node_list.size()); ++node_idx) {
     const double ground_cap = capacitances.ground[node_idx];
@@ -432,15 +447,13 @@ void writeCapSection(std::ostream& out, Database& database, const SPEFNameMap& n
     if (ground_cap <= 0.0) {
       continue;
     }
-    const auto scaled = quantizeFixed6(ground_cap, "ground capacitance");
     if (cap_idx == 1) {
       out << "\n*CAP\n";
     }
     out << cap_idx++ << " " << formatNodeSPEFName(database, name_map, node_list[node_idx]) << " ";
-    writeFixed6(out, scaled);
+    summary.ground_capacitance_micro_ff += writeFixed6(out, ground_cap, "ground capacitance");
     out << '\n';
     ++summary.ground_capacitance_count;
-    summary.ground_capacitance_micro_ff += static_cast<MicroSum>(scaled);
   }
 }
 
@@ -460,11 +473,9 @@ void writeResSection(std::ostream& out, Database& database, const SPEFCornerMode
     }
     TopoNode& start_node = topo_pool.get_node(edge.get_start_node_idx());
     TopoNode& end_node = topo_pool.get_node(edge.get_end_node_idx());
-    const auto scaled = quantizeFixed6(resistance_list[edge_idx], "resistance");
     out << res_idx++ << " " << formatNodeSPEFName(database, name_map, start_node) << " " << formatNodeSPEFName(database, name_map, end_node) << " ";
-    writeFixed6(out, scaled);
+    summary.total_resistance_micro_ohm += writeFixed6(out, resistance_list[edge_idx], "resistance");
     ++summary.resistance_count;
-    summary.total_resistance_micro_ohm += static_cast<MicroSum>(scaled);
     writeResGeometry(out, database, model, corner_idx, edge, micron_per_dbu, report_geometry);
     out << "\n";
   }
@@ -645,6 +656,15 @@ void SPEFWriter::write()
       throw std::runtime_error("Invalid or duplicate SPEF corner name: " + name);
     }
   }
+
+  // A later corner can fail after an earlier SPEF has already replaced its previous version.
+  const auto summary_path = std::filesystem::path(config.sw_temp_directory_path) / "rcx_summary.json";
+  std::error_code error;
+  std::filesystem::remove(summary_path, error);
+  if (error) {
+    throw std::runtime_error("Failed to remove previous SPEF summary " + summary_path.string() + ": " + error.message());
+  }
+
   const SPEFNameMap name_map = buildSPEFNameMap(database);
   const int32_t corner_num = static_cast<int32_t>(database.get_corner_data_list().size());
   std::vector<CornerElectricalSummary> summaries;
@@ -652,7 +672,7 @@ void SPEFWriter::write()
   for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
     summaries.push_back(writeCornerSPEF(database, config, name_map, corner_idx));
   }
-  writeSummaryJson(config.sw_temp_directory_path, design, summaries);
+  writeSummaryJson(summary_path, design, summaries);
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
