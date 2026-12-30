@@ -36,6 +36,7 @@ using Box = std::array<double, 4>;
 using Rows = std::vector<Ids>;
 using Sides = std::array<Ids, 2>;
 constexpr double kEps = 1e-6;
+constexpr double kUsableTrackFraction = 0.50;
 
 struct RoutingLayerInfo
 {
@@ -560,7 +561,12 @@ struct BayShape
 
 struct ArrayPlan
 {
-  Sides edges;
+  struct Bay
+  {
+    int group = -1;
+    Ids ids;
+  };
+  std::array<std::vector<Bay>, 2> bays;
   Ids overflow;
   std::string strategy;
 };
@@ -596,20 +602,26 @@ class ArrayPerimeter
   std::array<Wall, 2> walls;
   Ids placed;
 
+  struct BayEval
+  {
+    double escape_ratio = 0.0;
+    bool split_eligible = false;
+  };
+
   double weight(const Ids& first, const Ids& second) const;
   Point preference(const Ids& ids, bool horizontal) const;
   std::array<double, 3> gravity(const Ids& ids) const;
   Ids collect(const Ids& gids) const;
   int prefixDepth(int first, int second) const;
   Ids chain(Ids ids) const;
-  Rows orderArrayIntoRows(int group, int cols, bool split) const;
-  double deepArrayRowGap(int count, double bank_height) const;
+  Rows orderArrayIntoRows(const Ids& ids, int cols, bool split) const;
+  double deepArrayRowGap(int count, double bank_height, bool opposite_free = false) const;
   std::vector<double> pickEdgeArrayYs(int count, double bank_height, bool top, double gap) const;
   Point edgeXSpan(double band_lo, double band_hi) const;
   void trimWalls(double max_wall_w);
   void placeHorizontalBay(const Rows& rows, const std::vector<double>& coords, bool top, bool align_right, bool split, bool spread);
-  bool chooseShapes(const Sides& edges, std::vector<BayShape>& shapes);
-  bool tryBays(const ArrayPlan& plan);
+  bool chooseShapes(const ArrayPlan& plan, std::array<std::vector<BayShape>, 2>& shapes);
+  bool tryBays(const ArrayPlan& plan, BayEval* eval = nullptr);
   bool tryShelf(const Layout& layout, double x, double y);
   bool promoteWide(const Ids& targets, bool top, const Ids& opposing, Ids& spill, int& side);
   bool placeWallArray(int group, int side);
