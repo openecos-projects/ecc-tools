@@ -54,6 +54,95 @@ int main()
 {
   using Test = ircx::test::TestCase;
   const std::vector<Test> tests{
+      {"coverage resistance uses drawn cut orientation, centered enclosures and area fallback",
+       [] {
+         const auto model = parse(R"(VIA V {AREA=.02 RPV_VS_AREA {(.01 8)(.04 2)}
+             RPV_VS_COVERAGE {VIA_SIZE {.1 .2} COV_X {.2 .4} COV_Y {.3 .5} VALUES {1 3 5 7}}})");
+         const auto& via = model.vias[0];
+         near(queryViaCoverageResistance(via, {.1, .2, CoverageBox{.4, .4}, CoverageBox{.3, .6}}), 4);
+         near(queryViaCoverageResistance(via, {.2, .1, CoverageBox{.5, .2}, CoverageBox{.6, .2}}), 3);
+         near(queryViaCoverageResistance(via, {.1, .2, CoverageBox{1, 1}, CoverageBox{1, 1}}), 7);
+         near(queryViaCoverageResistance(via, {.2, .2}), 2);
+         rejects([&] { return queryViaCoverageResistance(via, {.1, .2, CoverageBox{.4, .3}}); });
+         rejects([&] { return queryViaCoverageResistance(via, {.1, .2, CoverageBox{NAN, .3}, CoverageBox{.4, .3}}); });
+         rejects([&] { return queryViaResistance(via, .02); });
+         rejects([&] { return evaluateViaResistance(via, .1, .2, 25, 25); });
+         rejects([&] { return validateProcessEvaluation(model, itf::EffectDomain::kResistance); });
+         test::require(bool(validateProcessEvaluation(model, itf::EffectDomain::kCapacitance)), "coverage blocked capacitance");
+       }},
+      {"paired coverage tables use the smaller resistance in the requested geometry basis",
+       [] {
+         const auto model = parse(R"(VIA V {AREA=.01 RPV=10
+            RPV_VS_SI_COVERAGE UPPER_LAYER_ONLY {VIA_SIZE {.1 .1} COV_X {.2 .4} COV_Y {.2} VALUES {8 4}}
+            RPV_VS_SI_COVERAGE LOWER_LAYER_ONLY {VIA_SIZE {.1 .1} COV_X {.2 .4} COV_Y {.2} VALUES {7 2}}})");
+         const auto& via = model.vias[0];
+         ViaCoverageQuery query{.1, .1, CoverageBox{.3, .2}, CoverageBox{.2, .2}, true};
+         near(queryViaCoverageResistance(via, query), 6);
+         query.lower->x = .4;
+         near(queryViaCoverageResistance(via, query), 2);
+         query.post_etch = false;
+         rejects([&] { return queryViaCoverageResistance(via, query); });
+         rejects([&] { return evaluateViaResistance(via, .1, .1, 25, 25); });
+       }},
+      {"classified via resistance requires a known mode and both classes",
+       [] {
+         const auto model = parse(R"(VIA V {AREA=.01 RPV=10 VIA_COVERAGE {VIA_SIZE {.1 .2 .1 .2} {
+            MODE {LANDING (1 2 3 4 5 6) COVERAGE (1 2 3 4 5 6) RPV (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)}
+            MODE COVERAGE HORIZONTAL {LANDING (1 2 3 4 5 6) COVERAGE (1 2 3 4 5 6)}
+         }}})");
+         const auto& via = model.vias[0];
+         const auto& modes = via.coverage[0].modes;
+         near(queryClassifiedViaResistance(modes[0], CoverageClass::kQuarter, CoverageClass::kSemi), 7);
+         rejects([&] { return queryClassifiedViaResistance(modes[1], CoverageClass::kFull, CoverageClass::kFull); });
+         rejects([&] { return evaluateViaResistance(via, .1, .1, 25, 25); });
+       }},
+      {"directional and color-dependent etch never enter ordinary wire evaluation",
+       [] {
+         const auto model = parse(R"(REFERENCE_DIRECTION=VERTICAL CONDUCTOR R {THICKNESS=.2 RPSQ=1
+           ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY PARALLEL_TO_REFERENCE {WIDTHS {.1} SPACINGS {.1} VALUES {.01}}
+           ETCH_VS_WIDTH_AND_SPACING {RESISTIVE_ONLY PERPENDICULAR_TO_REFERENCE WIDTHS {.1} SPACINGS {.1} VALUES {.02}}}
+           CONDUCTOR C {THICKNESS=.2 RPSQ=1 ETCH_VS_WIDTH_AND_SPACING CAPACITIVE_ONLY {
+             NUMBER_OF_MASKS=2 MASKS(1,1)(1,2)(2,1)(2,2) {WIDTHS {.1} SPACINGS {.1} VALUES {.02}}}})");
+         const auto& r = model.conductors[0];
+         const auto& c = model.conductors[1];
+         test::require(r.etch_tables[0].orientation == itf::Orientation::kVertical, "reference not resolved");
+         near(checked(evaluateWireGeometry(r, {.2}, itf::EffectDomain::kCapacitance)).width, .2);
+         near(evaluateWireResistance(c, {.2}, 1, 25, 25), 5);
+         rejects([&] { return evaluateWireResistance(r, {.2}, 1, 25, 25); });
+         rejects([&] { return evaluateWireGeometry(c, {.2}, itf::EffectDomain::kCapacitance); });
+         const std::vector<WireGeometryInput> wires{{&r, 0, .2, {{0, 1}}}};
+         rejects([&] { return evaluateResistanceEtchProfiles(wires); });
+       }},
+      {"local sidewalls and film physics are isolated to capacitance",
+       [] {
+         const auto model = parse(R"(DIELECTRIC D {ER=5 THICKNESS=.4 ER_VS_SI_SPACING {(.1 3)(.2 4)}}
+            CONDUCTOR M {THICKNESS=.2 RPSQ=1 SIDE_TANGENT_VS_SI_WIDTH_AND_SPACING {WIDTHS {.1} SPACINGS {.1} VALUES {-.1}}})");
+         const auto& wire = model.conductors[0];
+         near(evaluateWireResistance(wire, {.2}, 1, 25, 25), 5);
+         rejects([&] { return evaluateWireGeometry(wire, {.2}, itf::EffectDomain::kCapacitance); });
+         const auto& film = model.dielectrics.front();
+         near(queryDielectricPermittivity(film, .1), 3);
+         near(queryDielectricPermittivity(film, .15), 4);
+         near(queryDielectricPermittivity(film, .5), film.er);
+         rejects([&] { return queryDielectricPermittivity(film, -1); });
+         const auto status = validateProcessEvaluation(model, itf::EffectDomain::kCapacitance);
+         test::require(!status && status.error.find("ER_VS_SI_SPACING") != std::string::npos, "lost dielectric restriction");
+         test::require(bool(validateProcessEvaluation(model, itf::EffectDomain::kResistance)), "film blocked resistance");
+       }},
+      {"stack evaluation guards both through-substrate domains",
+       [] {
+         auto model = parse(R"(CONDUCTOR A {THICKNESS=.1 RPSQ=1}
+           TSV T {FROM=A TO=B AREA=1 RHO=.1 THICKNESS=10 INSULATION_ER=4 INSULATION_THICKNESS=.2 T0=40 CRT1=.01}
+           CONDUCTOR B {THICKNESS=.1 RPSQ=1})");
+         near(queryTsvResistance(model.tsvs.front(), 60), 1.2);
+         rejects([&] { return queryTsvResistance(model.tsvs.front(), NAN); });
+         for (auto domain : {itf::EffectDomain::kCapacitance, itf::EffectDomain::kResistance}) {
+           const auto status = validateProcessEvaluation(model, domain);
+           test::require(!status && status.error.find("TSV") != std::string::npos, "missing TSV guard");
+         }
+         model.tsvs.clear();
+         rejects([&] { return validateProcessEvaluation(model, itf::EffectDomain::kResistance, itf::EvaluationStage::kNominalStack); });
+       }},
       {"interval etch advances each side through ordered tables before the scalar", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.1 RHO=.012 ETCH=.01
            ETCH_VS_WIDTH_AND_SPACING {SPACINGS {.1 .3} VALUES {.01 .03}}

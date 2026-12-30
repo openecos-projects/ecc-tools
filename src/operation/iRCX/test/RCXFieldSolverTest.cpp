@@ -85,6 +85,70 @@ class TempDir
   std::filesystem::path _dir;
 };
 
+void testProcessModelSafeguards()
+{
+  using Adapter = ircx::field_solver::FieldStackAdapter;
+  const std::string wire = "CONDUCTOR M {THICKNESS=.2 WMIN=.1 SMIN=.1 RPSQ=.1 ";
+  const std::string film = "DIELECTRIC D {THICKNESS=.4 ER=4 ";
+  const std::string grid = "{WIDTHS {.1} SPACINGS {.1} VALUES {.01}}";
+  const auto blocked = [&](const std::string& input, const std::string& field) {
+    auto parsed = ircx::itf::parse("REFERENCE_DIRECTION=HORIZONTAL " + input);
+    require(bool(parsed), "invalid safeguard fixture " + field);
+    try {
+      (void) Adapter::build(*parsed.technology);
+    } catch (const std::runtime_error& error) {
+      require(std::string(error.what()).find(field) != std::string::npos, "wrong field in stack error for " + field);
+      return;
+    }
+    throw std::runtime_error("field stack ignored " + field);
+  };
+
+  for (const std::string entry :
+       {"ER_TABLE {(A 4)}", "ER_VS_SI_SPACING {(.1 4)}", "LATERAL_CAP_SCALING_VS_SPACING {(.1 1)}", "LATERAL_CAP_SCALING_VS_SI_SPACING {(.1 1)}"})
+    blocked(film + entry + "}" + wire + "}", entry.substr(0, entry.find(' ')));
+  blocked(film + "DAMAGE_ER=3 SIDE_DAMAGE_THICKNESS_VS_WIDTH_AND_SPACING " + grid + "}" + wire + "}", "SIDE_DAMAGE_THICKNESS_VS_WIDTH_AND_SPACING");
+  const std::string coat = "DIELECTRIC C {IS_CONFORMAL ASSOCIATED_CONDUCTOR=M THICKNESS=0 ER=3 ";
+  blocked(coat + "SW_T_VS_WIDTH_AND_SPACING " + grid + "}" + film + "}" + wire + "}", "SW_T_VS_WIDTH_AND_SPACING");
+  blocked(coat + "MEASURED_FROM_CONDUCTOR TW_T=.01}" + film + "}" + wire + "}", "MEASURED_FROM_CONDUCTOR");
+  for (const std::string entry :
+       {"AIR_GAP_VS_SPACING {SPACINGS {.1} AIR_GAP_WIDTHS {.05} AIR_GAP_THICKNESSES {.1} AIR_GAP_BOTTOM_HEIGHTS {0}}",
+        "DIELECTRIC_FILL_VS_SI_SPACING {SPACINGS {.1} WIDTHS {.05} THICKNESSES {.1} BOTTOM_HEIGHTS {0} SIDE_TANGENTS {0} ERS {2}}",
+        "DIELECTRIC_FILL_EMULATION_VS_SI_SPACING {SI_SPACINGS {.1} LENGTHS {1} VALUES {2}}", "BOTTOM_DIELECTRIC_ER=4 BOTTOM_DIELECTRIC_THICKNESS=.02",
+        "FILL_RATIO=.3 FILL_WIDTH=.1 FILL_SPACING=.1", "SIDE_TANGENT_VS_SI_WIDTH_AND_SPACING {WIDTHS {.1} SPACINGS {.1} VALUES {.01}}",
+        "ETCH_VS_WIDTH_AND_SPACING {NUMBER_OF_MASKS=1 MASKS(1,1) {WIDTHS {.1} SPACINGS {.1} VALUES {0}}}",
+        "LINE_END_EXTENSION_TABLE PARALLEL_TO_REFERENCE {NUMBER_OF_WIDTHS=1 WIDTH1=.1 {SPACINGS {.1} WIDTH2S {.1} VALUES {.01}}}",
+        "CUT_END_EXTENSION_TABLE PARALLEL_TO_REFERENCE {SPACINGS {.1} VALUES {.01}} LINE_END_EXTENSION_TABLE PARALLEL_TO_REFERENCE "
+        "{NUMBER_OF_WIDTHS=1 WIDTH1=.1 {SPACINGS {.1} WIDTH2S {.1} VALUES {.01}}}"})
+    blocked(film + "}" + wire + entry + "}", entry.substr(0, entry.find_first_of(" =")));
+  blocked(film + "}" + wire + "ETCH_VS_WIDTH_AND_SPACING PARALLEL_TO_REFERENCE " + grid + "ETCH_VS_WIDTH_AND_SPACING PERPENDICULAR_TO_REFERENCE " + grid + "}",
+          "ETCH_VS_WIDTH_AND_SPACING");
+  blocked(wire + "ILD_VS_WIDTH_AND_SPACING {DIELECTRIC=D WIDTHS {.1} SPACINGS {.1} THICKNESS_CHANGES {.01}}"
+                 "POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {0}}}"
+          + film + "}", "ILD_VS_WIDTH_AND_SPACING");
+  blocked(film + "}" + wire + "} TSV T {FROM=M TO=B RHO=.1 AREA=1 THICKNESS=2 INSULATION_THICKNESS=.1 INSULATION_ER=4}"
+          "CONDUCTOR B {THICKNESS=.2 RPSQ=1}", "TSV");
+  const auto nominal = ircx::itf::parse(film + "}" + wire + "}");
+  const auto top = ircx::itf::parse(film + "}" + wire + "ETCH_VS_WIDTH_AND_SPACING ETCH_FROM_TOP " + grid + "}");
+  require(nominal && top, "failed to parse nominal stack fixtures");
+  const auto restricted = Adapter::build(*top.technology);
+  require(Adapter::processFingerprint(restricted) == Adapter::processFingerprint(Adapter::build(*nominal.technology)),
+          "extraction limitation changed the nominal stack fingerprint");
+  bool rejected = false;
+  try {
+    (void) ircx::field_solver::signoff::CapLibraryBuilder::buildFromStack(restricted, {});
+  } catch (const std::runtime_error& error) {
+    rejected = std::string(error.what()).find("ETCH_VS_WIDTH_AND_SPACING") != std::string::npos;
+  }
+  require(rejected, "unsupported top-edge etch escaped library characterization");
+
+  const auto via = ircx::itf::parse(film + "}" + wire + "} VIA V {FROM=SUBSTRATE TO=M AREA=.01 RPV=4 "
+                                    "RPV_VS_COVERAGE {VIA_SIZE {.1 .1} COV_X {.1} COV_Y {.1} VALUES {3}}}");
+  require(bool(via), "invalid via fixture");
+  const auto stack = Adapter::build(*via.technology);
+  require(!stack.via_layers.at(0).r_via_ohm && stack.resistance_issue && stack.resistance_issue->find("RPV_VS_COVERAGE") != std::string::npos,
+          "unavailable coverage resistance exposed as nominal");
+}
+
 void testFieldStackAdapter()
 {
   TempDir tmp;
@@ -1209,6 +1273,7 @@ VIA V2 { FROM = M2 TO = M3 AREA = 0.0081 RPV = 2.0 }
 
 int main()
 {
+  testProcessModelSafeguards();
   testFieldStackAdapter();
   testCaptabGeneratorAndScaling();
   testNativeSignoffFixture();
