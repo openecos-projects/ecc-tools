@@ -24,6 +24,15 @@ inline uint32_t bigEndian(std::string_view bytes)
   return value;
 }
 
+// Ignore only the BGNSTR timestamps. Compare every scaled record from STRNAME through ENDSTR.
+inline std::string_view structureBody(std::string_view structure)
+{
+  const auto header_size = bigEndian(structure.substr(0, 2));
+  if (header_size < 4 || header_size > structure.size() || bigEndian(structure.substr(2, 2)) != 0x0502)
+    throw std::runtime_error("invalid GDSII BGNSTR record");
+  return structure.substr(header_size);
+}
+
 inline int32_t coordinate(double value)
 {
   value = std::round(value);
@@ -53,6 +62,8 @@ struct Library
   {
     std::ifstream input(path, std::ios::binary);
     auto fail = [&] { throw std::runtime_error("invalid GDSII library: " + path.string()); };
+    decltype(structures) file_structures;
+    decltype(structure_references) file_references;
     double scale = 0;
     std::string structure;
     std::string name;
@@ -76,6 +87,15 @@ struct Library
       if (type == 0x0400) {
         if (!structure.empty() || scale == 0)
           fail();
+        // Hardened macros may embed the same library cells. Validate the entire file before publishing any of it.
+        for (const auto& [cell_name, cell_bytes] : file_structures) {
+          const auto existing = structures.find(cell_name);
+          if (existing != structures.end() && structureBody(existing->second) != structureBody(cell_bytes)) {
+            throw std::runtime_error("conflicting duplicate GDSII structure name: " + cell_name);
+          }
+        }
+        structures.merge(file_structures);
+        structure_references.merge(file_references);
         return;
       }
       if (type == 0x0502) {
@@ -112,11 +132,11 @@ struct Library
       structure.append(header, sizeof(header));
       structure += data;
       if (type == 0x0700) {
-        if (name.empty() || !structures.try_emplace(name, std::move(structure)).second) {
+        if (name.empty() || !file_structures.try_emplace(name, std::move(structure)).second) {
           throw std::runtime_error("missing or duplicate GDSII structure name: " + name);
         }
         structure.clear();
-        structure_references.emplace(std::move(name), std::move(references));
+        file_references.emplace(std::move(name), std::move(references));
         references.clear();
       }
     }

@@ -399,6 +399,8 @@ TEST(GdsDesignExporterTest, ReportsOverflowWhileRescalingLibraryCoordinates)
     SCOPED_TRACE(coordinate);
     std::ostringstream buffer;
     ecc::gds::GdsWriter writer(buffer, "overflow", 0.002, 2e-9, {});
+    writer.beginStructure("CHILD");
+    writer.endStructure();
     writer.beginStructure("INVX1");
     writer.sref("CHILD", {coordinate, 0});
     writer.endStructure();
@@ -864,7 +866,129 @@ TEST(GdsDesignExporterTest, MergesLibraryCellsAndScalesTheirCoordinates)
   const auto flattened = gds.flattened("top");
   EXPECT_EQ(flattened.count({17, 3, {{1940, 1060}, {1940, 1080}, {1960, 1080}, {1960, 1060}}}), 1);
   EXPECT_EQ(flattened.count({17, 3, {{1860, 1120}, {1860, 1140}, {1880, 1140}, {1880, 1120}}}), 1);
-  EXPECT_THROW(exportGds(lefs, def, {.layer_map = mapping, .lib_gds_paths = {library, library}}), std::runtime_error);
+  const auto repeated = exportGds(lefs, def, {.layer_map = mapping, .lib_gds_paths = {library, library}});
+  expectParity(repeated.flattened("top"), flattened);
+}
+
+TEST(GdsDesignExporterTest, MergesSharedStandardCellFromHardenedChildMacros)
+{
+  test::TemporaryDirectory files;
+  const auto stdcell = files.path("stdcell.gds");
+  {
+    std::ofstream stream(stdcell, std::ios::binary);
+    ecc::gds::GdsWriter writer(stream, "stdcell", 0.002, 2e-9, {});
+    writer.beginStructure("INVX1");
+    writer.boundary(17, 3, std::array{ecc::gds::Point{0, 0}, ecc::gds::Point{10, 0}, ecc::gds::Point{0, 20}});
+    writer.endStructure();
+    writer.finish();
+  }
+
+  std::string lef = test::kRoutedLef;
+  for (const std::string name : {"child_macro_a", "child_macro_b"}) {
+    lef.insert(lef.find("END LIBRARY"), "MACRO " + name + "\n CLASS BLOCK ;\n SIZE 4 BY 4 ;\nEND " + name + "\n");
+  }
+  const auto tech = files.write("tech.lef", lef);
+  const auto write_design = [&](const std::string& name, const std::string& body, const GdsDesignExportOptions& options) {
+    const auto def = files.write(
+        name + ".def", "VERSION 5.8 ;\nDESIGN " + name + " ;\nUNITS DISTANCE MICRONS 1000 ;\n" + body + "END COMPONENTS\nEND DESIGN\n");
+    const auto db = Database::open({.input = LefDefInput{{tech}, def}});
+    const auto& context = db.context();
+    const auto output = files.path(name + ".gds");
+    GdsDesignExporter(*context.technology(), *context.library(), context.design()).write(output, options);
+    return output;
+  };
+  const std::string child = "DIEAREA ( 0 0 ) ( 4000 4000 ) ;\nCOMPONENTS 1 ;\n- i INVX1 + PLACED ";
+  const auto a = write_design("child_macro_a", child + "( 100 200 ) N ;\n", {.lib_gds_paths = {stdcell}});
+  const auto b = write_design("child_macro_b", child + "( 300 400 ) N ;\n", {.lib_gds_paths = {stdcell}});
+  for (const auto& path : {a, b}) {
+    const Layout macro(test::read(path));
+    ASSERT_EQ(macro.cells.size(), 2);
+    ASSERT_TRUE(macro.cells.contains("INVX1"));
+    const auto& references = macro.cells.at(path.stem().string()).references;
+    ASSERT_EQ(references.size(), 1);
+    EXPECT_EQ(references.front().cell, "INVX1");
+  }
+
+  const auto top = R"(DIEAREA ( 0 0 ) ( 12000 4000 ) ;
+COMPONENTS 3 ;
+- i INVX1 + PLACED ( 1000 1000 ) N ;
+- a child_macro_a + PLACED ( 4000 0 ) N ;
+- b child_macro_b + PLACED ( 8000 0 ) N ;
+)";
+  // Include all three die outlines and the three placements of the 2 nm library triangle in 1 nm DBUs.
+  const Polygons expected{{0, 2, {{0, 0}, {0, 4000}, {12000, 4000}, {12000, 0}}},
+                          {0, 2, {{4000, 0}, {4000, 4000}, {8000, 4000}, {8000, 0}}},
+                          {0, 2, {{8000, 0}, {8000, 4000}, {12000, 4000}, {12000, 0}}},
+                          {17, 3, {{1000, 1000}, {1000, 1040}, {1020, 1000}}},
+                          {17, 3, {{4100, 200}, {4100, 240}, {4120, 200}}},
+                          {17, 3, {{8300, 400}, {8300, 440}, {8320, 400}}}};
+  for (const auto& paths : {std::vector{stdcell, a, b}, std::vector{a, stdcell, b}}) {
+    SCOPED_TRACE(paths.front().string());
+    const Layout layout(test::read(write_design("top_chip", top, {.lib_gds_paths = paths})));
+    ASSERT_EQ(layout.cells.size(), 4);
+    for (const auto* name : {"top_chip", "child_macro_a", "child_macro_b", "INVX1"}) {
+      ASSERT_TRUE(layout.cells.contains(name)) << name;
+    }
+    EXPECT_EQ(layout.cells.at("top_chip").references.size(), 3);
+    expectParity(layout.flattened("top_chip"), expected);
+  }
+}
+
+TEST(GdsDesignExporterTest, KeepsFirstStructureWhenOnlyTimestampsDiffer)
+{
+  test::TemporaryDirectory files;
+  const auto write_cell = [&](std::string_view path, int second) {
+    std::ostringstream stream;
+    std::tm timestamp{};
+    timestamp.tm_sec = second;
+    ecc::gds::GdsWriter writer(stream, "cells", 0.001, 1e-9, timestamp);
+    writer.beginStructure("CELL");
+    writer.sref("INVX1", {10, 20});
+    writer.endStructure();
+    writer.finish();
+    return files.write(path, stream.str());
+  };
+  gds_detail::Library library;
+  library.load(write_cell("first.gds", 1), 1e-9);
+  const auto original = library;
+  library.load(write_cell("second.gds", 2), 1e-9);
+  EXPECT_EQ(library.structures, original.structures);
+  EXPECT_EQ(library.structure_references, original.structure_references);
+}
+
+TEST(GdsDesignExporterTest, RejectsDuplicateOrConflictingStructuresWithoutChangingLibrary)
+{
+  test::TemporaryDirectory files;
+  std::ostringstream stream;
+  ecc::gds::GdsWriter writer(stream, "cells", 0.001, 1e-9, {});
+  const auto prefix = stream.str();
+  const auto end = gdsRecord(0x0400);
+  const auto cell = [](std::string_view name, std::string_view target, int32_t x) {
+    return gdsRecord(0x0502, std::string(24, '\0')) + gdsRecord(0x0606, name) + gdsRecord(0x0a00) + gdsRecord(0x1206, target)
+           + gdsRecord(0x1003, gdsInteger(x) + gdsInteger(0)) + gdsRecord(0x1100) + gdsRecord(0x0700);
+  };
+  gds_detail::Library library;
+  library.load(files.write("existing.gds", prefix + cell("CELL", "X1", 10) + end), 1e-9);
+  const auto original = library;
+  // This new cell precedes CELL in both stream and map order, exposing any partial commit.
+  const auto added = cell("AA", "CELL", 0);
+  const auto reject = [&](const std::string& tail, std::string_view expected) {
+    const auto path = files.write("rejected.gds", prefix + added + tail);
+    try {
+      library.load(path, 1e-9);
+      FAIL() << "accepted invalid library";
+    } catch (const std::runtime_error& error) {
+      EXPECT_EQ(error.what(), expected);
+    }
+    EXPECT_EQ(library.structures, original.structures);
+    EXPECT_EQ(library.structure_references, original.structure_references);
+  };
+  reject(added + end, "missing or duplicate GDSII structure name: AA");
+  reject(cell("CELL", "X1", 11) + end, "conflicting duplicate GDSII structure name: CELL");
+  reject(cell("CELL", "X2", 10) + end, "conflicting duplicate GDSII structure name: CELL");
+  const auto invalid = "invalid GDSII library: " + files.path("rejected.gds").string();
+  reject("", invalid);
+  reject(gdsRecord(0x0206, "odd") + end, invalid);
 }
 
 TEST(GdsDesignExporterTest, ExportsEveryViaArrayOriginWithNegativeAndPositiveSteps)
