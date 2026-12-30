@@ -13,6 +13,7 @@ add_library(
   ${ICTS_DATA_MANAGER_IO}/WrapperPlacement.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockReader.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockWriter.cc
+  ${ICTS_DATA_MANAGER_IO}/WrapperClockWriterRetire.cc
 )
 
 target_include_directories(

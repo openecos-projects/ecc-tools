@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -651,6 +652,13 @@ struct FastStaNet
   [[nodiscard]] auto name() const -> const std::string&;
   auto setDriver(FastStaNodeId id) -> void { driver_node_id = id == kInvalidFastStaNodeId ? kInvalidFastStaPointIndex : FastStaPointIndexOf(id); }
   auto setName(std::string name) -> void { editClockState().name = std::move(name); }
+  auto retainIdentity() -> void
+  {
+    if (source_net != nullptr) {
+      setName(name());
+      source_net = nullptr;
+    }
+  }
   [[nodiscard]] auto loads(std::span<const FastStaNodeId> signal_loads) const -> std::span<const FastStaNodeId>
   {
     return load_begin == kInvalidFastStaPointIndex ? std::span<const FastStaNodeId>(clockState().load_node_ids) : signal_loads.subspan(load_begin, load_count);
@@ -893,7 +901,12 @@ struct FastStaClockOverlayMembership
 };
 struct FastStaClockWirePhysicalEnvironment;
 class FastStaDriverResponseMemo;
-class FastStaLivePins;
+class FastStaLivePins
+{
+ public:
+  boost::unordered_flat_map<const idb::IdbPin*, FastStaPointIndex> ids;
+  boost::unordered_flat_map<const idb::IdbNet*, FastStaPointIndex> nets;
+};
 struct LogicTimingBuffers
 {
   std::vector<FastStaTimingEdges> early;

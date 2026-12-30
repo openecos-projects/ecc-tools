@@ -37,6 +37,11 @@
 
 #include "state/FastSTATypes.hh"
 
+namespace idb {
+class IdbNet;
+class IdbPin;
+}  // namespace idb
+
 namespace icts {
 
 struct FastStaContext;
@@ -156,6 +161,7 @@ class FastSTA
   auto collectSlewStatuses(FastStaContextId context_id, std::span<const FastStaNodeId> nodes) const -> std::optional<std::vector<FastStaSlewStatus>>;
   auto collectClockSlewLimits(FastStaContextId context_id, std::span<const FastStaNodeId> nodes) const -> std::optional<std::vector<FastStaClockSlewLimit>>;
   auto collectParasiticNetFacts(FastStaContextId context_id) const -> std::vector<FastStaParasiticNetFact>;
+  auto retainLiveIdbObjects(std::span<const idb::IdbPin* const> retiring_pins, std::span<const idb::IdbNet* const> retiring_nets) -> void;
 
   auto setEndpointInsertionDelay(FastStaContextId context_id, FastStaNodeId node_id, double early_ns, double late_ns) -> bool;
 

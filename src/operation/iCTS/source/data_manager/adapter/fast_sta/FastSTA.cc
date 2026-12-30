@@ -1123,4 +1123,126 @@ auto FastSTA::querySlewStatus(FastStaContextId context_id, FastStaNodeId node_id
   const auto* context = queryContext(context_id);
   return context != nullptr ? fast_sta::QuerySlewStatus(*context, node_id) : std::nullopt;
 }
+namespace {
+auto retainRetiringPin(FastStaContext& context, const idb::IdbPin* pin) -> void
+{
+  if (pin == nullptr) {
+    return;
+  }
+  FastStaNodeId id = kInvalidFastStaNodeId;
+  if (context.live_pins) {
+    const auto found = context.live_pins->ids.find(pin);
+    if (found != context.live_pins->ids.end()) {
+      id = static_cast<FastStaNodeId>(found->second);
+    }
+    if (id < context.nodes.size() && context.nodes[id].source_pin == pin) {
+      auto& node = context.nodes[id];
+      const auto name = node.name();
+      node.retainIdentity();
+      context.node_id_by_name.try_emplace(name, id);
+    }
+    return;
+  }
+  for (FastStaNodeId candidate = 0U; candidate < context.nodes.size(); ++candidate) {
+    auto& node = context.nodes[candidate];
+    if (node.source_pin == pin) {
+      const auto name = node.name();
+      node.retainIdentity();
+      context.node_id_by_name.try_emplace(name, candidate);
+    }
+  }
+}
+auto retainRetiringNet(FastStaContext& context, const idb::IdbNet* net) -> void
+{
+  if (net == nullptr) {
+    return;
+  }
+  FastStaNetId id = kInvalidFastStaNetId;
+  if (context.live_pins) {
+    const auto found = context.live_pins->nets.find(net);
+    if (found != context.live_pins->nets.end()) {
+      id = static_cast<FastStaNetId>(found->second);
+    }
+    if (id < context.nets.size() && context.nets[id].source_net == net) {
+      auto& timing_net = context.nets[id];
+      const auto name = timing_net.name();
+      timing_net.retainIdentity();
+      context.net_id_by_name.try_emplace(name, id);
+    }
+    return;
+  }
+  for (FastStaNetId candidate = 0U; candidate < context.nets.size(); ++candidate) {
+    auto& timing_net = context.nets[candidate];
+    if (timing_net.source_net == net) {
+      const auto name = timing_net.name();
+      timing_net.retainIdentity();
+      context.net_id_by_name.try_emplace(name, candidate);
+    }
+  }
+}
+auto retainTransactionEdit(FastStaContextStore::TimingEditState& edit, std::span<const idb::IdbPin* const> retiring_pins,
+                           std::span<const idb::IdbNet* const> retiring_nets) -> void
+{
+  for (auto& [id, node] : edit.nodes) {
+    static_cast<void>(id);
+    if (std::ranges::find(retiring_pins, node.source_pin) != retiring_pins.end()) {
+      node.retainIdentity();
+    }
+  }
+  for (auto& [id, net] : edit.nets) {
+    static_cast<void>(id);
+    if (std::ranges::find(retiring_nets, net.source_net) != retiring_nets.end()) {
+      net.retainIdentity();
+    }
+  }
+}
+auto retainTransactionEdits(FastStaContextStore::ContextTransaction& transaction, std::span<const idb::IdbPin* const> retiring_pins,
+                            std::span<const idb::IdbNet* const> retiring_nets) -> void
+{
+  for (auto& edit : transaction.edits) {
+    retainTransactionEdit(edit, retiring_pins, retiring_nets);
+  }
+}
+auto retainContextIdbObjects(FastStaContext& context, std::span<const idb::IdbPin* const> retiring_pins, std::span<const idb::IdbNet* const> retiring_nets,
+                             std::vector<FastStaLivePins*>& live_pin_sets) -> void
+{
+  if (context.live_pins && std::ranges::find(live_pin_sets, context.live_pins.get()) == live_pin_sets.end()) {
+    live_pin_sets.push_back(context.live_pins.get());
+  }
+  for (const auto* pin : retiring_pins) {
+    retainRetiringPin(context, pin);
+  }
+  for (const auto* net : retiring_nets) {
+    retainRetiringNet(context, net);
+  }
+}
+}  // namespace
+auto FastSTA::retainLiveIdbObjects(std::span<const idb::IdbPin* const> retiring_pins, std::span<const idb::IdbNet* const> retiring_nets) -> void
+{
+  if (retiring_pins.empty() && retiring_nets.empty()) {
+    return;
+  }
+  std::scoped_lock lock(_context_query_mutex);
+  std::vector<FastStaLivePins*> live_pin_sets;
+  for (const auto& context : _contexts->contexts) {
+    if (context) {
+      retainContextIdbObjects(*context, retiring_pins, retiring_nets, live_pin_sets);
+    }
+  }
+  for (auto& [_, transaction] : _contexts->transactions) {
+    retainTransactionEdits(transaction, retiring_pins, retiring_nets);
+  }
+  for (auto* live_pins : live_pin_sets) {
+    for (const auto* pin : retiring_pins) {
+      if (pin != nullptr) {
+        live_pins->ids.erase(pin);
+      }
+    }
+    for (const auto* net : retiring_nets) {
+      if (net != nullptr) {
+        live_pins->nets.erase(net);
+      }
+    }
+  }
+}
 }  // namespace icts

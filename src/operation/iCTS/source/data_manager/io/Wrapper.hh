@@ -70,6 +70,7 @@ namespace icts {
 
 class Clock;
 struct FastStaParasiticNetFact;
+using IdbObjectRetireCallback = std::function<void(std::span<const idb::IdbPin* const>, std::span<const idb::IdbNet* const>)>;
 class Config;
 class Design;
 class Inst;
@@ -530,7 +531,7 @@ class Wrapper
   auto readTraceClockTargets(Design& design, const std::vector<ClockTraceClockTarget>& clock_targets) -> bool;
   auto traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild;
   auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks, const ClockWireTechnology* technology = nullptr,
-                           std::span<const FastStaParasiticNetFact> routes = {}) -> WrapperWriteSummary;
+                           std::span<const FastStaParasiticNetFact> routes = {}, IdbObjectRetireCallback pre_retire = {}) -> WrapperWriteSummary;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
   auto queryInstOrientation(const std::string& name) const -> std::optional<CellOrientation>;

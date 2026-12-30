@@ -52,13 +52,6 @@
 
 namespace icts {
 
-class FastStaLivePins
-{
- public:
-  boost::unordered_flat_map<const idb::IdbPin*, FastStaPointIndex> ids;
-  boost::unordered_flat_map<const idb::IdbNet*, FastStaPointIndex> nets;
-};
-
 auto FastStaNode::name() const -> std::string
 {
   return source_pin ? Wrapper::timingPinName(source_pin) : side().name;

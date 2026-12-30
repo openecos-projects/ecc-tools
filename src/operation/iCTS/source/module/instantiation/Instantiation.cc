@@ -23,6 +23,7 @@
 
 #include "instantiation/Instantiation.hh"
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -31,13 +32,19 @@
 #include "Monitor.hh"
 #include "ReplayCapture.h"
 #include "data_manager/DataManager.hh"
-#include "design/Design.hh"
 #include "design/Clock.hh"
+#include "design/Design.hh"
 #include "design/Net.hh"
 #include "idm.h"
 #include "io/Wrapper.hh"
 
 namespace icts {
+namespace {
+auto retainFastStaIdbObjects(std::span<const idb::IdbPin* const> pins, std::span<const idb::IdbNet* const> nets) -> void
+{
+  CTSDM.getFastSTA().retainLiveIdbObjects(pins, nets);
+}
+}  // namespace
 
 auto Instantiation::run() -> InstantiationSummary
 {
@@ -78,7 +85,7 @@ auto Instantiation::run() -> InstantiationSummary
       }
     }
     const auto technology = routes.empty() ? std::nullopt : wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
-    write_summary = wrapper.writeClocksDetailed(design, design.get_clocks(), technology ? &*technology : nullptr, routes);
+    write_summary = wrapper.writeClocksDetailed(design, design.get_clocks(), technology ? &*technology : nullptr, routes, retainFastStaIdbObjects);
     summary.success = write_summary.success;
     summary.inserted_inst_count = write_summary.inserted_inst_count;
     summary.inserted_net_count = write_summary.inserted_net_count;
