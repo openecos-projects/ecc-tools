@@ -77,6 +77,7 @@ struct Script
   size_t active = 0;
   std::string invoked;
   bool rejected = false;
+  bool pending_completion = false;
 
   void index(const std::string& name, const std::string& text)
   {
@@ -237,8 +238,12 @@ class ExecutionTrace
         case SdcIgnoreReason::kNone:
           break;
       }
-    } else if (code == TCL_OK || code == TCL_RETURN) {
+    } else if (code == TCL_OK) {
       record.execution_status = trace_status::kApplied;
+    } else if (code != TCL_ERROR) {
+      // Tcl normalizes return, break and continue at the script boundary.
+      // The final result and diagnostic are not available on dispatch exit.
+      script.pending_completion = true;
     } else {
       script.rejected = true;
       reject(record, interp, script.invoked);
@@ -258,6 +263,15 @@ class ExecutionTrace
   void closeScript(int code)
   {
     auto& script = _scripts.back();
+    if (script.pending_completion) {
+      auto& record = _result.records[script.active];
+      if (code == TCL_OK || code == TCL_RETURN) {
+        record.execution_status = trace_status::kApplied;
+      } else {
+        script.rejected = true;
+        reject(record, _interp, script.invoked);
+      }
+    }
     const unsigned line = code == TCL_ERROR ? Tcl_GetErrorLine(_interp) : 0;
     const auto covers = [line](const CommandSpan& span) { return span.record.line <= line && line <= span.end_line; };
     const auto count = std::count_if(script.spans.begin() + script.next, script.spans.end(), covers);

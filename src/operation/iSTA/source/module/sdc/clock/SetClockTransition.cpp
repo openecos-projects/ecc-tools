@@ -56,7 +56,7 @@ unsigned TclSetClockTransition::exec()
   const bool max = getOptionOrArg("-max")->is_set_val();
   for (const std::string& name : clocks) {
     TimingClock& clock = database.sdc().get_clock_map().at(name);
-    if (clock.get_source_list().empty()) {
+    if (clock.isVirtual()) {
       warn("set_clock_transition cannot be specified for virtual clock '" + name + "'");
       continue;
     }

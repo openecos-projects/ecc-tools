@@ -55,7 +55,12 @@ std::set<std::string> findClocks(Tcl_Interp* interp, Database& database, const s
 std::set<std::string> findClocks(Tcl_Interp* interp, Database& database, const std::vector<Tcl_Obj*>& objects);
 std::vector<std::string> findClockSources(Tcl_Interp* interp, Database& database, const std::vector<Tcl_Obj*>& objects);
 std::set<std::string> findClocksFromObjects(Tcl_Interp* interp, Database& database, const std::vector<std::string>& objects);
-ExceptionObjects findExceptionObjects(Tcl_Interp* interp, Database& database, const std::vector<Tcl_Obj*>& objects);
+enum class ExceptionSelector
+{
+  kEndpoint,
+  kThrough
+};
+ExceptionObjects findExceptionObjects(Tcl_Interp* interp, Database& database, const std::vector<Tcl_Obj*>& objects, ExceptionSelector selector);
 std::vector<std::string> findClockSources(Tcl_Interp* interp, Database& database, const std::vector<std::string>& objects);
 std::vector<std::string> findObjectsByType(Tcl_Interp* interp, Database& database, const std::vector<std::string>& objects, QueryObjectType type);
 

@@ -512,7 +512,7 @@ std::set<std::string> findClocksFromObjects(Tcl_Interp* interp, Database& databa
   return result;
 }
 
-ExceptionObjects findExceptionObjects(Tcl_Interp* interp, Database& database, const std::vector<Tcl_Obj*>& objects)
+ExceptionObjects findExceptionObjects(Tcl_Interp* interp, Database& database, const std::vector<Tcl_Obj*>& objects, ExceptionSelector selector)
 {
   ExceptionObjects result;
   const std::vector<std::pair<QueryObjectType, ExceptionObjectType>> kinds{{QueryObjectType::kClock, ExceptionObjectType::kClock},
@@ -524,7 +524,11 @@ ExceptionObjects findExceptionObjects(Tcl_Interp* interp, Database& database, co
     const auto type = queryObjectType(object);
     const std::string name = Tcl_GetString(object);
     bool found = false;
+    if (selector == ExceptionSelector::kThrough && type == QueryObjectType::kClock)
+      throw std::invalid_argument("clock is not a valid through object: " + name);
     for (const auto& [query, kind] : kinds) {
+      if (selector == ExceptionSelector::kThrough && kind == ExceptionObjectType::kClock)
+        continue;
       if (SdcObject::getType(object) != SdcObjectType::kNone && type != query)
         continue;
       std::vector<std::string> names;

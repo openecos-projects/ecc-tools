@@ -97,6 +97,27 @@ static void clocks()
   rejected("bad", definition, "ambiguous master; specify -master_clock");
 }
 
+static void staleThrough()
+{
+  Sdc sdc;
+  Network network;
+  sdc.defineClock(network, clock("old"), {"a"}, false);
+  TimingException exception;
+  TimingExceptionThrough step;
+  step.set_objects({{ExceptionObjectType::kClock, "old"}});
+  exception.set_through_list({step});
+  sdc.get_path_exception_list().push_back(exception);
+  step.set_objects({{ExceptionObjectType::kClock, "old"}, {ExceptionObjectType::kPort, "old"}});
+  step.set_trans_type(TransType::kFall);
+  exception.set_through_list({step});
+  sdc.get_path_exception_list().push_back(exception);
+  sdc.defineClock(network, clock("new"), {"a"}, false);
+  require(sdc.get_path_exception_list().size() == 1, "lost through stage broadened an exception");
+  const auto& kept = sdc.get_path_exception_list().front().get_through_list().front();
+  require(kept.get_objects() == ExceptionObjects{{ExceptionObjectType::kPort, "old"}} && kept.get_trans_type() == TransType::kFall,
+          "through cleanup lost type or edge");
+}
+
 static void exceptions()
 {
   Sdc sdc;
@@ -144,5 +165,6 @@ int main()
 {
   // No Tcl interpreter, DataManager singleton or propagated timing is required.
   clocks();
+  staleThrough();
   exceptions();
 }

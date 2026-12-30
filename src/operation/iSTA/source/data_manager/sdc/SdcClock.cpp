@@ -77,7 +77,7 @@ std::string resolveMaster(const Sdc& constraints, const Network& network, const 
     if (it == clocks.end())
       throw std::invalid_argument("generated clock master does not exist");
     const auto& master = it->second;
-    if (master.get_source_objects().empty())
+    if (master.isVirtual())
       throw std::invalid_argument("virtual clock cannot drive generated clock: " + name);
     // Hierarchical crossings require the propagation graph. Unbound objects
     // may also be declared before the design is loaded.
@@ -320,18 +320,32 @@ void Sdc::removeClockReferences(const std::string& name)
       ++it;
     }
   }
+  const ExceptionObject clock{ExceptionObjectType::kClock, name};
   for (auto it = _path_exception_list.begin(); it != _path_exception_list.end();) {
     auto from = it->get_from_objects(), to = it->get_to_objects();
-    const ExceptionObject clock{ExceptionObjectType::kClock, name};
-    const bool from_empty = from.erase(clock) && from.empty();
-    const bool to_empty = to.erase(clock) && to.empty();
-    if (from_empty || to_empty)
-      it = _path_exception_list.erase(it);
-    else {
-      it->set_from_objects(from);
-      it->set_to_objects(to);
-      ++it;
+    bool invalid = (from.erase(clock) && from.empty()) || (to.erase(clock) && to.empty());
+    // Older models can contain clock objects in a through stage. Dropping
+    // the whole stage would silently widen the exception.
+    auto through = it->get_through_list();
+    for (auto& stage : through) {
+      if (!stage.get_objects().contains(clock))
+        continue;
+      auto objects = stage.get_objects();
+      objects.erase(clock);
+      if (objects.empty()) {
+        invalid = true;
+        break;
+      }
+      stage.set_objects(objects);
     }
+    if (invalid) {
+      it = _path_exception_list.erase(it);
+      continue;
+    }
+    it->set_from_objects(from);
+    it->set_to_objects(to);
+    it->set_through_list(through);
+    ++it;
   }
   for (auto it = _clock_group_list.begin(); it != _clock_group_list.end();) {
     auto groups = it->get_groups();

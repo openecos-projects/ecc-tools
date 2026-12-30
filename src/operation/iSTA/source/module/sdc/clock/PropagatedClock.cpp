@@ -44,7 +44,7 @@ unsigned TclSetPropagatedClock::exec()
   for (const auto& [kind, name] : targets) {
     if (kind == QueryObjectType::kClock) {
       auto& clock = database.sdc().get_clock_map().at(name);
-      if (clock.get_source_list().empty()) {
+      if (clock.isVirtual()) {
         warn("set_propagated_clock cannot be applied to virtual clock '" + name + "'");
         continue;
       }

@@ -162,6 +162,14 @@ sums their capacitances, and retains each terminal and parallel conductive branc
 多次查询的中间结果和外层 `source` 不汇总匹配数量。
 没有明确类别的执行错误保留原始消息并标记为 `EXECUTION_ERROR`。
 
+`-through`、`-rise_through` 和 `-fall_through` 支持引脚、端口、实例和网络。
+时钟可以用于端点选择。显式把时钟对象传给经过点选项会拒绝整条命令。
+裸名称只在该选项支持的对象类型中匹配。
+
+同名物理时钟改为虚拟时钟后，清除传播状态和转换时间，保留适用的延迟
+和不确定性。追踪按脚本结束时的 Tcl 状态判断 `return` 是否成功，
+在当前脚本内被 `catch` 捕获的错误不会使外层脚本中止。
+
 ### 生成时钟的主时钟选择
 
 未指定 `-master_clock` 时，先检查 `-source` 对象上直接定义的时钟。
