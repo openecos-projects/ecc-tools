@@ -1,5 +1,5 @@
 #pragma once
-// OpenCapTab 1.0 - Zero-dependency single-header C++17/20 reader & 3D PreRoute RC query library.
+// OpenCapTab - Zero-dependency single-header C++17/20 reader & 3D PreRoute RC query library.
 // Clean-room open format: multi-plate 4-component conserved capacitance + minimal process RC.
 // No external dependencies (C++ standard library only).
 
@@ -49,6 +49,7 @@ struct MetalLayer {
   double r_sheet_ohm = 0.0;
   double crt1 = 0.0;
   double crt2 = 0.0;
+  double r_etch_um = 0.0;      // Per-sidewall resistive etch in drawn um (positive narrows width)
 };
 
 struct ViaLayer {
@@ -114,12 +115,12 @@ class OpenCapTab {
 
       if (section.empty()) {
         if (tok == "FORMAT") {
-          std::string name, ver;
-          if (!(ss >> name >> ver) || name != "OPEN_CAPTAB" || ver != "1.0") {
+          std::string name;
+          if (!(ss >> name) || name != "OPEN_CAPTAB") {
             throw std::runtime_error("OpenCapTab: unsupported format header");
           }
           rejectTrailingTokens(ss, "FORMAT");
-          tab._format_version = name + " " + ver;
+          tab._format = name;
         } else if (tok == "PROCESS") {
           if (!(ss >> tab._process)) throw std::runtime_error("OpenCapTab: missing PROCESS value");
           rejectTrailingTokens(ss, "PROCESS");
@@ -134,9 +135,9 @@ class OpenCapTab {
       } else if (section == "LAYER_RC") {
         if (tok == "METAL") {
           MetalLayer ml;
-          std::string mw, ms, gb, ga, rs, c1, c2;
-          if (!(ss >> ml.name >> mw >> ms >> gb >> ga >> rs >> c1 >> c2)) {
-            throw std::runtime_error("OpenCapTab: malformed METAL row");
+          std::string mw, ms, gb, ga, rs, c1, c2, re;
+          if (!(ss >> ml.name >> mw >> ms >> gb >> ga >> rs >> c1 >> c2 >> re)) {
+            throw std::runtime_error("OpenCapTab: malformed METAL row (expected 9 columns including r_etch)");
           }
           rejectTrailingTokens(ss, "METAL " + ml.name);
           ml.min_w_um = parseStrictFiniteDouble(mw, "METAL min_w");
@@ -146,8 +147,10 @@ class OpenCapTab {
           ml.r_sheet_ohm = parseStrictFiniteDouble(rs, "METAL r_sheet");
           ml.crt1 = parseStrictFiniteDouble(c1, "METAL crt1");
           ml.crt2 = parseStrictFiniteDouble(c2, "METAL crt2");
+          ml.r_etch_um = parseStrictFiniteDouble(re, "METAL r_etch");
           if (ml.min_w_um <= 0.0 || ml.min_s_um <= 0.0 || ml.gap_below_um < 0.0 ||
-              (ga != "open" && ml.gap_above_um < 0.0) || ml.r_sheet_ohm < 0.0) {
+              (ga != "open" && ml.gap_above_um < 0.0) || ml.r_sheet_ohm < 0.0 ||
+              ml.min_w_um - 2.0 * ml.r_etch_um <= 0.0) {
             throw std::runtime_error("OpenCapTab: out-of-range METAL values on " + ml.name);
           }
           if (!tab._metal_index.emplace(ml.name, tab._metals.size()).second) {
@@ -219,7 +222,7 @@ class OpenCapTab {
     if (!section.empty() || !cur_layer.empty()) {
       throw std::runtime_error("OpenCapTab: unterminated section or LAYER block");
     }
-    if (tab._format_version != "OPEN_CAPTAB 1.0") {
+    if (tab._format != "OPEN_CAPTAB") {
       throw std::runtime_error("OpenCapTab: missing or unsupported FORMAT header");
     }
     if (tab._process.empty()) {
@@ -292,7 +295,7 @@ class OpenCapTab {
   }
 
   // Immutable validated accessors
-  const std::string& format_version() const noexcept { return _format_version; }
+  const std::string& format() const noexcept { return _format; }
   const std::string& process() const noexcept { return _process; }
   double corner_temp_c() const noexcept { return _corner_temp_c; }
   const std::vector<MetalLayer>& metals() const noexcept { return _metals; }
@@ -419,15 +422,20 @@ class OpenCapTab {
     return query_3d_congestion_components(layer, width_um, pitch_um, u_same, s_below, s_above, cluster_gamma).c_total;
   }
 
-  // Temperature-adjusted metal resistance per drawn um (ohm/um).
+  // Temperature-adjusted metal resistance per drawn um (ohm/um), honoring per-sidewall r_etch_um.
   double wire_resistance_per_um(const std::string& layer, double width_um, double temp_c) const {
     if (!std::isfinite(width_um) || width_um <= 0.0 || !std::isfinite(temp_c)) {
       throw std::invalid_argument("OpenCapTab::wire_resistance_per_um: invalid width_um or temp_c");
     }
     const auto& ml = metal(layer);
+    const double w_eff_um = width_um - 2.0 * ml.r_etch_um;
+    if (!std::isfinite(w_eff_um) || w_eff_um <= 0.0) {
+      throw std::invalid_argument(
+          "OpenCapTab::wire_resistance_per_um: effective width (width_um - 2 * r_etch_um) must be > 0");
+    }
     const double dt = temp_c - _corner_temp_c;
     const double r_sq = ml.r_sheet_ohm * (1.0 + ml.crt1 * dt + ml.crt2 * dt * dt);
-    return r_sq / width_um;
+    return r_sq / w_eff_um;
   }
 
   // Temperature-adjusted via (r_ohm, c_ff) pair.
@@ -442,7 +450,7 @@ class OpenCapTab {
   }
 
  private:
-  std::string _format_version;
+  std::string _format;
   std::string _process;
   double _corner_temp_c = 25.0;
   std::vector<MetalLayer> _metals;

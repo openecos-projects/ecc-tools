@@ -46,14 +46,14 @@ void testValidTwoLayerNoGateAndQueries()
   // Synthetic 2-layer stack where M1 has NO lower GATE plane (only open/above)
   // and M2 is top metal (only open/below).
   const std::string text = R"(
-# OpenCapTab 1.0 | Units: um, fF/um, fF/cut, ohm/sq, ohm, C
-FORMAT   OPEN_CAPTAB 1.0
+# OpenCapTab | Units: um, fF/um, fF/cut, ohm/sq, ohm, C
+FORMAT   OPEN_CAPTAB
 PROCESS  SYNTHETIC_NO_GATE_TYP
 TEMP_C   25.0
 
 BEGIN LAYER_RC
-  METAL MET1 0.100 0.100 0.50000 0.10000 0.10000 3.0000e-03 1.0000e-06
-  METAL MET2 0.100 0.100 0.10000    open 0.08000 3.0000e-03 1.0000e-06
+  METAL MET1 0.100 0.100 0.50000 0.10000 0.10000 3.0000e-03 1.0000e-06 0.000
+  METAL MET2 0.100 0.100 0.10000    open 0.08000 3.0000e-03 1.0000e-06 0.020
   VIA   VIA1 MET1 MET2 2.50000 0.02000 1.0000e-03 0.0000e+00
 END LAYER_RC
 
@@ -79,7 +79,7 @@ END PREROUTE_CAP_TABLE
 
   std::istringstream ss(text);
   const auto tab = opencaptab::OpenCapTab::load(ss);
-  require(tab.format_version() == "OPEN_CAPTAB 1.0", "format version mismatch");
+  require(tab.format() == "OPEN_CAPTAB", "format mismatch");
   require(tab.process() == "SYNTHETIC_NO_GATE_TYP", "process mismatch");
   require(tab.metals().size() == 2 && tab.vias().size() == 1, "metal/via count mismatch");
   require(tab.has_metal("MET1") && tab.has_via("VIA1") && !tab.has_metal("M99"), "accessor check failed");
@@ -110,24 +110,44 @@ END PREROUTE_CAP_TABLE
   require(std::abs(comp_m2.c_above) < 1e-12, "c_above must be 0 on top metal");
   require(comp_m2.c_below > 0.0, "c_below must be > 0 on M2");
 
-  // Temperature-adjusted wire resistance and via RC
+  // Temperature-adjusted wire resistance and via RC (strict 9-column METAL with r_etch_um)
+  require(std::abs(tab.metal("MET1").r_etch_um) < 1e-12, "MET1 r_etch_um must be 0");
+  require(std::abs(tab.metal("MET2").r_etch_um - 0.020) < 1e-12, "MET2 must parse r_etch_um");
   const double r_25 = tab.wire_resistance_per_um("MET1", 0.10, 25.0);
   const double r_125 = tab.wire_resistance_per_um("MET1", 0.10, 125.0);
   require(std::abs(r_25 - 1.0) < 1e-9, "unexpected r_25");
   require(std::abs(r_125 - (1.0 + 0.30 + 0.01)) < 1e-9, "unexpected r_125");
+  const double r_m2_25 = tab.wire_resistance_per_um("MET2", 0.10, 25.0);
+  require(std::abs(r_m2_25 - 0.08 / (0.10 - 2.0 * 0.020)) < 1e-9, "MET2 wire_resistance_per_um must apply r_etch_um");
+  requireThrows([&]() { (void)tab.wire_resistance_per_um("MET2", 0.04, 25.0); }, "non-positive effective width");
   const auto [rv, cv] = tab.via_rc("VIA1", 125.0);
   require(std::abs(rv - 2.5 * 1.1) < 1e-9 && std::abs(cv - 0.02) < 1e-9, "unexpected via_rc");
 }
 
 void testMalformedTablesRejected()
 {
-  requireLoadThrows("FORMAT UNKNOWN 1.0\n", "unsupported format");
+  requireLoadThrows("FORMAT UNKNOWN\n", "unsupported format");
   requireLoadThrows(R"(
 FORMAT OPEN_CAPTAB 1.0
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open 0.1 0.1 0.02 0 0 0.05
+    open 0.1 inf 0.04 0 0 0.00
+  END LAYER
+END PREROUTE_CAP_TABLE
+)",
+                    "legacy versioned FORMAT header");
+  requireLoadThrows(R"(
+FORMAT OPEN_CAPTAB
+PROCESS P
+TEMP_C 25.0
+BEGIN LAYER_RC
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
@@ -139,11 +159,27 @@ END PREROUTE_CAP_TABLE
                     "missing explicit inf knot");
 
   requireLoadThrows(R"(
-FORMAT OPEN_CAPTAB 1.0
+FORMAT OPEN_CAPTAB
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
   METAL M1 0.1 0.1 0.2 open 0.1 0 0
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open 0.1 0.1 0.02 0 0 0.05
+    open 0.1 inf 0.04 0 0 0.00
+  END LAYER
+END PREROUTE_CAP_TABLE
+)",
+                    "legacy 8-column METAL missing r_etch");
+
+  requireLoadThrows(R"(
+FORMAT OPEN_CAPTAB
+PROCESS P
+TEMP_C 25.0
+BEGIN LAYER_RC
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
@@ -155,11 +191,11 @@ END PREROUTE_CAP_TABLE
                     "malformed numeric suffix 0.12abc");
 
   requireLoadThrows(R"(
-FORMAT OPEN_CAPTAB 1.0
+FORMAT OPEN_CAPTAB
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
   VIA V1 M1 M2 2.0 0.02 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
@@ -172,11 +208,11 @@ END PREROUTE_CAP_TABLE
                     "VIA referencing undeclared metal M2");
 
   requireLoadThrows(R"(
-FORMAT OPEN_CAPTAB 1.0
+FORMAT OPEN_CAPTAB
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
@@ -192,11 +228,11 @@ END PREROUTE_CAP_TABLE
                     "table referencing undeclared layer UNKNOWN_M9");
 
   requireLoadThrows(R"(
-FORMAT OPEN_CAPTAB 1.0
+FORMAT OPEN_CAPTAB
 PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
-  METAL M1 0.1 0.1 0.2 open 0.1 0 0
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
 END LAYER_RC
 BEGIN PREROUTE_CAP_TABLE
   LAYER M1
@@ -206,6 +242,38 @@ BEGIN PREROUTE_CAP_TABLE
 END PREROUTE_CAP_TABLE
 )",
                     "negative capacitance");
+
+  requireLoadThrows(R"(
+FORMAT OPEN_CAPTAB
+PROCESS P
+TEMP_C 25.0
+BEGIN LAYER_RC
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0.05
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open 0.1 0.1 0.02 0 0 0.05
+    open 0.1 inf 0.04 0 0 0.00
+  END LAYER
+END PREROUTE_CAP_TABLE
+)",
+                    "r_etch collapsing min_w");
+
+  requireLoadThrows(R"(
+FORMAT OPEN_CAPTAB
+PROCESS P
+TEMP_C 25.0
+BEGIN LAYER_RC
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0 extra
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open 0.1 0.1 0.02 0 0 0.05
+    open 0.1 inf 0.04 0 0 0.00
+  END LAYER
+END PREROUTE_CAP_TABLE
+)",
+                    "extra trailing token on METAL row");
 }
 
 }  // namespace

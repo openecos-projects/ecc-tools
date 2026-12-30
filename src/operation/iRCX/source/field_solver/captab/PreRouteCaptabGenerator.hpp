@@ -17,7 +17,7 @@ class PreRouteCaptabGenerator
 
   static void writeStream(const PreRouteCaptabData& data, std::ostream& os);
 
-  // End-to-end generation + full OpenCapTab 1.0 round-trip verification + atomic file publication
+  // End-to-end generation + full OpenCapTab round-trip verification + atomic file publication
   static PreRouteCaptabStats generateToFile(const FieldStack& stack,
                                             const PreRouteCaptabOptions& options,
                                             const std::string& output_path);
