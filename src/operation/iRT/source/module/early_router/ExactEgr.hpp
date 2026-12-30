@@ -22,6 +22,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "Utilization.hpp"
+
 namespace irt {
 
 constexpr int16_t kExactEgrTrackUnit = 2;  // 0.5-track fixed-point unit for bit-exact reversibility.
@@ -119,7 +121,9 @@ struct ExactEgrPinSpec
   bool is_driver = false;
   bool is_macro_pin = false;
   bool is_io_pin = false;
-  std::vector<ExactEgrLayerRect> shapes;  // Optional pin copper rects for prerouted nets.
+  std::vector<ExactEgrLayerRect> shapes{};  // Optional pin copper rects for prerouted nets.
+  ExactEgrBBox access_box{};
+  bool has_access_box = false;
 };
 
 struct ExactEgrNetSpec
@@ -206,6 +210,9 @@ struct ExactEgrConfig
   int32_t clock_balance_min_gcells = kDefaultClockBalanceMinGcells;
   double criticality_upper_layer_bonus = 0.0;  // Upper-layer cost bonus for timing-critical nets.
   std::vector<double> layer_pref;              // Per-active-layer cost bias.
+
+  // Maximum length of a local wrong-way jog in bottom active track pitches. Nonpositive disables it.
+  double max_bottom_layer_wrong_way_pitches = 2.0;
 };
 
 // Choose the pin routing layer minimizing vertical via distance to [bot_layer, top_layer].
@@ -443,6 +450,43 @@ struct ExactEgrGridInfo
   std::vector<bool> all_layer_horizontal;
 };
 
+class ExactEgrSession;
+
+// Lightweight borrowed view, valid only while the owning ExactEgrSession is alive and unmutated.
+// Queries after a grid mutation throw std::logic_error. Create a new sampler after each mutation.
+// Builds exact SelfUsageDelta once for exclude_net_id (>= 0) so multi-segment nets avoid O(N^2).
+class ExactEgrUtilizationSampler
+{
+ public:
+  ~ExactEgrUtilizationSampler();
+  ExactEgrUtilizationSampler(const ExactEgrUtilizationSampler&) = delete;
+  ExactEgrUtilizationSampler& operator=(const ExactEgrUtilizationSampler&) = delete;
+  ExactEgrUtilizationSampler(ExactEgrUtilizationSampler&&) noexcept;
+  ExactEgrUtilizationSampler& operator=(ExactEgrUtilizationSampler&&) noexcept;
+
+  // Diagnostic point sample (zero length) or length-weighted mean over the in-grid segment.
+  // Physical RC integration is nonlinear and must use visitSegment() for each GCell contribution.
+  [[nodiscard]] ieda::routing::Utilization sampleSegment(int32_t full_layer_idx, int32_t x1_dbu, int32_t y1_dbu, int32_t x2_dbu, int32_t y2_dbu) const;
+
+  // Piecewise physical-length traversal: invokes fn(double length_um, ieda::routing::Utilization u)
+  // for each positive-length GCell overlap along the Manhattan segment.
+  template <typename Fn>
+  void visitSegment(int32_t full_layer_idx, int32_t x1_dbu, int32_t y1_dbu, int32_t x2_dbu, int32_t y2_dbu, Fn&& fn) const
+  {
+    auto adapter = [&fn](double len_um, ieda::routing::Utilization u) { fn(len_um, u); };
+    auto trampoline = [](void* ctx, double len_um, ieda::routing::Utilization u) { (*static_cast<decltype(adapter)*>(ctx))(len_um, u); };
+    visitSegmentRaw(full_layer_idx, x1_dbu, y1_dbu, x2_dbu, y2_dbu, trampoline, &adapter);
+  }
+
+ private:
+  friend class ExactEgrSession;
+  struct Impl;
+  explicit ExactEgrUtilizationSampler(std::unique_ptr<Impl> impl) noexcept;
+  void visitSegmentRaw(int32_t full_layer_idx, int32_t x1_dbu, int32_t y1_dbu, int32_t x2_dbu, int32_t y2_dbu,
+                       void (*cb)(void*, double, ieda::routing::Utilization), void* ctx) const;
+  std::unique_ptr<Impl> _impl;
+};
+
 class ExactEgrSession
 {
  public:
@@ -477,6 +521,11 @@ class ExactEgrSession
   // Query per-layer edge utilization and overflow within an optional ROI.
   ExactEgrCongestionView queryCongestion(const ExactEgrBBox* roi = nullptr) const;
 
+  // Zero-copy read-only utilization sampling for PreRoute RC estimation.
+  [[nodiscard]] ExactEgrUtilizationSampler makeUtilizationSampler(int32_t exclude_net_id = -1) const;
+  [[nodiscard]] ieda::routing::Utilization sampleSegmentUtilization(int32_t full_layer_idx, int32_t x1_dbu, int32_t y1_dbu, int32_t x2_dbu, int32_t y2_dbu,
+                                                                    int32_t exclude_net_id = -1) const;
+
   // Reroute overflowing nets intersecting the given ROI.
   // If `pre_repair_routes_out` is non-null, appends each candidate net's pre-repair route
   // before mutating it so transaction callers can journal collateral rollback state.
@@ -501,6 +550,7 @@ class ExactEgrSession
   uint64_t usageChecksum() const;
 
  private:
+  friend class ExactEgrUtilizationSampler;
   struct Impl;
   std::unique_ptr<Impl> _impl;
 };

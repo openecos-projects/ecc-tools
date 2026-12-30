@@ -353,6 +353,8 @@ inline double computeCongestionCost(double usable_tracks, double usage_tracks, d
 
 struct ExactGrid3D
 {
+  int32_t bottom_active_pitch_dbu = 0;
+  int64_t max_jog_dbu = 0;
   ExactEgrGridInfo info;
   std::vector<int32_t> x_centers;
   std::vector<int32_t> y_centers;
@@ -597,6 +599,130 @@ struct AStarState
   }
 };
 
+using LocalPoint = std::pair<int32_t, int32_t>;
+
+// Match coordToGCell: a lower edge belongs to this cell, the final cell includes the die edge.
+int32_t cellLo(const std::vector<int32_t>& edges, int32_t g)
+{
+  return edges[g];
+}
+
+int32_t cellHi(const std::vector<int32_t>& edges, int32_t g)
+{
+  const int32_t hi = edges[g + 1];
+  return g + 2 < static_cast<int32_t>(edges.size()) && int64_t{hi} - edges[g] >= 2 ? hi - 1 : hi;
+}
+
+LocalPoint nearestTap(const ExactEgrBBox& box, int32_t x, int32_t y)
+{
+  return {clampInt(x, box.xl, box.xh), clampInt(y, box.yl, box.yh)};
+}
+
+ExactEgrBBox pinCell(const ExactEgrPinSpec& p, const ExactEgrGridInfo& grid)
+{
+  const auto gx = coordToGCell(grid.x_edges, p.x_dbu), gy = coordToGCell(grid.y_edges, p.y_dbu);
+  return {cellLo(grid.x_edges, gx), cellLo(grid.y_edges, gy), cellHi(grid.x_edges, gx), cellHi(grid.y_edges, gy)};
+}
+
+bool clipAccessBox(ExactEgrBBox& b, const ExactEgrBBox& cell)
+{
+  b.xl = std::max(b.xl, cell.xl);
+  b.yl = std::max(b.yl, cell.yl);
+  b.xh = std::min(b.xh, cell.xh);
+  b.yh = std::min(b.yh, cell.yh);
+  return b.xl <= b.xh && b.yl <= b.yh;
+}
+
+// The midpoint fixes the grid assignment even in a gap between ports.
+// Rank only real rectangles reachable inside that cell, using uncut area for ties.
+void selectAccessBox(ExactEgrPinSpec& pin, const std::vector<ExactEgrLayerRect>& rects, const ExactEgrGridInfo& grid)
+{
+  const auto cell = pinCell(pin, grid);
+  std::tuple<int64_t, uint64_t, int32_t, int32_t, int32_t, int32_t> best{};
+  for (const auto& r : rects) {
+    ExactEgrBBox b{r.xl, r.yl, r.xh, r.yh};
+    if (r.layer != pin.physical_layer || !clipAccessBox(b, cell)) {
+      continue;
+    }
+    const auto [x, y] = nearestTap(b, pin.x_dbu, pin.y_dbu);
+    const int64_t distance = std::abs(int64_t{x} - pin.x_dbu) + std::abs(int64_t{y} - pin.y_dbu);
+    const uint64_t area = static_cast<uint64_t>(int64_t{r.xh} - r.xl) * static_cast<uint64_t>(int64_t{r.yh} - r.yl);
+    const auto rank = std::tuple{distance, UINT64_MAX - area, r.xl, r.yl, r.xh, r.yh};
+    if (!pin.has_access_box || rank < best) {
+      best = rank;
+      pin.access_box = b;
+      pin.has_access_box = true;
+    }
+  }
+}
+
+void prepareAccessBoxes(std::vector<ExactEgrPinSpec>& pins, const ExactEgrGridInfo& grid)
+{
+  for (auto& p : pins) {
+    if (!p.has_access_box && !p.shapes.empty()) {
+      selectAccessBox(p, p.shapes, grid);
+    }
+    if (p.has_access_box) {
+      p.has_access_box = clipAccessBox(p.access_box, pinCell(p, grid));
+    }
+    if (p.has_access_box) {
+      // Defer snapping until after grid supply and fixed geometry analysis.
+      std::tie(p.x_dbu, p.y_dbu) = nearestTap(p.access_box, p.x_dbu, p.y_dbu);
+    }
+  }
+}
+
+struct LocalSpan
+{
+  int32_t lo = INT32_MAX, hi = INT32_MIN;
+  void include(int32_t layer)
+  {
+    lo = std::min(lo, layer);
+    hi = std::max(hi, layer);
+  }
+  int32_t extra(int32_t layer) const { return std::abs(layer - clampInt(layer, lo, hi)); }
+};
+
+// One stack per planar junction. Its span depends only on incident wires, never on pin layers.
+struct FittedTree
+{
+  struct Junction
+  {
+    LocalPoint xy;
+    int32_t lo = INT32_MAX;
+    int32_t hi = INT32_MIN;
+    int32_t base = -1;
+    int32_t vertex(int32_t layer) const { return base + (layer - lo); }
+  };
+  struct Wire
+  {
+    int32_t u, v, layer;
+  };
+  std::vector<Junction> nodes;
+  std::vector<Wire> wires;
+  std::vector<int32_t> pin_nodes;
+
+  int32_t addNode(LocalPoint xy)
+  {
+    nodes.push_back({xy});
+    return static_cast<int32_t>(nodes.size()) - 1;
+  }
+
+  void connect(int32_t u, int32_t v, int32_t layer)
+  {
+    wires.push_back({u, v, layer});
+    for (int32_t i : {u, v}) {
+      nodes[i].lo = std::min(nodes[i].lo, layer);
+      nodes[i].hi = std::max(nodes[i].hi, layer);
+    }
+  }
+};
+
+struct PinProjection
+{
+  int32_t edge, axial, normal, pin;
+};
+
 struct RoutingScratch
 {
   struct TreeUnitEdge
@@ -689,7 +815,12 @@ struct RoutingScratch
   std::vector<int32_t> em_node_lo_a;
   std::vector<int32_t> em_node_hi_a;
   std::vector<uint32_t> em_node_wire_mask;
-  std::vector<int32_t> em_node_base_v;
+  FittedTree fitted;
+  std::vector<PinProjection> projections;
+  std::vector<LocalPoint> local_points;
+  std::vector<LocalPoint> local_taps;
+  std::vector<LocalSpan> local_spans;
+  std::vector<int32_t> local_ids;
 };
 
 struct NetRouteInput
@@ -2639,55 +2770,66 @@ void assignLayersTreeDP(const ExactGrid3D& grid, const ExactEgrConfig& cfg, cons
   }
 }
 
-void emitSingleGCellRoute(const ExactGrid3D& grid, const NetRouteInput& in, ExactEgrNetRoute& out)
+struct LocalLayers
 {
-  out.vertices.clear();
-  out.edges.clear();
-  out.pins.clear();
-  out.grid_segs.clear();
-  out.grid_vias.clear();
+  int32_t horizontal, vertical;
+  int64_t max_jog_dbu;
+};
 
-  const int32_t num_pins = static_cast<int32_t>(in.pins.size());
-  if (num_pins == 0) {
-    out.status = ExactEgrNetStatus::kExcluded;
+LocalLayers localLayers(const ExactGrid3D& grid, const NetRouteInput& in)
+{
+  const int32_t a0 = in.min_active_layer;
+  int32_t a1 = a0;
+  for (int32_t a = a0 + 1; a <= in.max_active_layer; ++a) {
+    if (grid.active_horizontal[a] != grid.active_horizontal[a0]) {
+      a1 = a;
+      break;
+    }
+  }
+  const int32_t l0 = grid.info.bottom_active_layer + a0;
+  const int32_t l1 = grid.info.bottom_active_layer + a1;
+  const int64_t max_jog_dbu = a0 == 0 && l1 > l0 ? grid.max_jog_dbu : 0;
+  return grid.active_horizontal[a0] ? LocalLayers{l0, l1, max_jog_dbu} : LocalLayers{l1, l0, max_jog_dbu};
+}
+
+// Append an orthogonal MST on sorted, unique terminals. Reuse the trunk junction when rooted.
+// On return ids maps each input terminal to its junction, including any shared bends.
+void appendLocalTree(const std::vector<LocalPoint>& uniq_xy, const std::vector<LocalSpan>& spans, LocalLayers layers, FittedTree& fitted,
+                     std::vector<int32_t>& ids, int32_t root = -1)
+{
+  auto junction = [&](LocalPoint xy) { return root >= 0 && fitted.nodes[root].xy == xy ? root : fitted.addNode(xy); };
+  // The bend stack is identical in both orientations. At each end the
+  // additional cuts are the distance to its existing pin and trunk span.
+  auto horizontalFirst = [&](int32_t u, int32_t v) {
+    auto cost = [&](int32_t a, int32_t b) {
+      int32_t trunk = 0;
+      if (root >= 0) {
+        const auto& r = fitted.nodes[root];
+        if (uniq_xy[u] == r.xy || uniq_xy[v] == r.xy) {
+          const int32_t leg = uniq_xy[u] == r.xy ? a : b;
+          trunk = std::abs(leg - clampInt(leg, r.lo, r.hi));
+        }
+      }
+      return std::pair{spans[u].extra(a) + spans[v].extra(b), trunk};
+    };
+    return cost(layers.horizontal, layers.vertical) <= cost(layers.vertical, layers.horizontal);
+  };
+  ids.resize(uniq_xy.size());
+  if (uniq_xy.size() == 2) {
+    ids[0] = junction(uniq_xy[0]);
+    ids[1] = junction(uniq_xy[1]);
+    const auto [x, y] = uniq_xy[0];
+    const auto [X, Y] = uniq_xy[1];
+    if (x == X || y == Y) {
+      fitted.connect(ids[0], ids[1], x == X ? layers.vertical : layers.horizontal);
+    } else {
+      const bool h = horizontalFirst(0, 1);
+      const int32_t bend = fitted.addNode(h ? LocalPoint{X, y} : LocalPoint{x, Y});
+      fitted.connect(ids[0], bend, h ? layers.horizontal : layers.vertical);
+      fitted.connect(bend, ids[1], h ? layers.vertical : layers.horizontal);
+    }
     return;
   }
-  const int16_t gx = static_cast<int16_t>(coordToGCell(grid.info.x_edges, in.pins[0].x_dbu));
-  const int16_t gy = static_cast<int16_t>(coordToGCell(grid.info.y_edges, in.pins[0].y_dbu));
-
-  std::vector<std::pair<int32_t, int32_t>> uniq_xy;
-  uniq_xy.reserve(static_cast<size_t>(num_pins));
-  for (const auto& p : in.pins) {
-    uniq_xy.emplace_back(p.x_dbu, p.y_dbu);
-  }
-  std::sort(uniq_xy.begin(), uniq_xy.end());
-  uniq_xy.erase(std::unique(uniq_xy.begin(), uniq_xy.end()), uniq_xy.end());
-
-  if (uniq_xy.size() <= 1) {
-    // Coincident pins: emit kCoincident with one vertex per distinct physical layer.
-    out.status = ExactEgrNetStatus::kCoincident;
-    std::vector<int8_t> layers;
-    layers.reserve(static_cast<size_t>(num_pins));
-    for (const auto& p : in.pins) {
-      layers.push_back(static_cast<int8_t>(clampInt(p.physical_layer, 0, static_cast<int32_t>(grid.info.all_layer_names.size()) - 1)));
-    }
-    std::sort(layers.begin(), layers.end());
-    layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
-    for (int8_t l : layers) {
-      out.vertices.push_back({uniq_xy[0].first, uniq_xy[0].second, l});
-    }
-    out.pins.reserve(static_cast<size_t>(num_pins));
-    for (const auto& p : in.pins) {
-      const int8_t pl = static_cast<int8_t>(clampInt(p.physical_layer, 0, static_cast<int32_t>(grid.info.all_layer_names.size()) - 1));
-      const int32_t vi = static_cast<int32_t>(std::lower_bound(layers.begin(), layers.end(), pl) - layers.begin());
-      out.pins.push_back({in.skip_pin_names ? std::string{} : p.name, p.x_dbu, p.y_dbu, gx, gy, pl, pl, vi, p.is_driver});
-    }
-    return;
-  }
-
-  // Single-GCell distinct pins: emit an acyclic orthogonal tree on a local routing layer.
-  out.status = ExactEgrNetStatus::kRouted;
-  const int8_t local_layer = static_cast<int8_t>(grid.info.bottom_active_layer + in.min_active_layer);
 
   std::vector<std::pair<int32_t, int32_t>> mst_edges;
   buildExactL1Mst(uniq_xy, mst_edges);
@@ -2706,7 +2848,8 @@ void emitSingleGCellRoute(const ExactGrid3D& grid, const NetRouteInput& in, Exac
     if (a.first == b.first || a.second == b.second) {
       raw_segs.push_back({a, b});
     } else {
-      const std::pair<int32_t, int32_t> bend{b.first, a.second};
+      const bool rooted = root >= 0 && (a == fitted.nodes[root].xy || b == fitted.nodes[root].xy);
+      const LocalPoint bend = !rooted || horizontalFirst(u, v) ? LocalPoint{b.first, a.second} : LocalPoint{a.first, b.second};
       verts.push_back(bend);
       raw_segs.push_back({a, bend});
       raw_segs.push_back({bend, b});
@@ -2763,8 +2906,8 @@ void emitSingleGCellRoute(const ExactGrid3D& grid, const NetRouteInput& in, Exac
     }
   }
   std::vector<uint8_t> is_pin_v(verts.size(), 0);
-  for (const auto& p : in.pins) {
-    is_pin_v[vid({p.x_dbu, p.y_dbu})] = 1;
+  for (const auto& xy : uniq_xy) {
+    is_pin_v[vid(xy)] = 1;
   }
   std::vector<std::vector<int32_t>> adj(verts.size());
   for (const auto& [u, v] : tree_edges) {
@@ -2793,23 +2936,197 @@ void emitSingleGCellRoute(const ExactGrid3D& grid, const NetRouteInput& in, Exac
     }
   }
 
-  std::vector<int32_t> remap(verts.size(), -1);
+  std::vector<int32_t> nodes(verts.size(), -1);
   for (size_t i = 0; i < verts.size(); ++i) {
     if (alive[i]) {
-      remap[i] = static_cast<int32_t>(out.vertices.size());
-      out.vertices.push_back({verts[i].first, verts[i].second, local_layer});
+      nodes[i] = junction(verts[i]);
     }
   }
   for (const auto& [u, v] : tree_edges) {
     if (alive[u] && alive[v]) {
-      out.edges.push_back({remap[u], remap[v], 0});
+      fitted.connect(nodes[u], nodes[v], verts[u].second == verts[v].second ? layers.horizontal : layers.vertical);
     }
   }
-  out.pins.reserve(static_cast<size_t>(num_pins));
+  for (size_t i = 0; i < uniq_xy.size(); ++i) {
+    ids[i] = nodes[vid(uniq_xy[i])];
+  }
+}
+
+// Only the wires just appended by the local MST are candidates. Terminal
+// spans include all coincident pins and, at a reused root, its trunk stack.
+void fitLocalTree(const std::vector<LocalPoint>& points, const std::vector<LocalSpan>& spans, LocalLayers layers, FittedTree& fitted, std::vector<int32_t>& ids,
+                  int32_t root = -1)
+{
+  const int32_t bottom = std::min(layers.horizontal, layers.vertical);
+  const int32_t upper = std::max(layers.horizontal, layers.vertical);
+  const size_t first_wire = fitted.wires.size();
+  const size_t first_node = fitted.nodes.size();
+  const bool bottom_root = root < 0 || (fitted.nodes[root].lo == bottom && fitted.nodes[root].hi == bottom);
+  appendLocalTree(points, spans, layers, fitted, ids, root);
+  if (layers.max_jog_dbu <= 0 || !bottom_root) {
+    return;
+  }
+
+  // Index only the new junctions plus the optional reused root. Count the
+  // original upper-layer degree before modifying any wire in a chain.
+  struct Endpoint
+  {
+    int32_t upper_degree = 0;
+    bool low_pin = false;
+    bool high_pin = false;
+  };
+  const size_t count = fitted.nodes.size() - first_node;
+  std::vector<Endpoint> endpoints(count + (root >= 0));
+  auto endpoint = [&](int32_t id) -> Endpoint& { return endpoints[id == root ? count : static_cast<size_t>(id) - first_node]; };
+  for (size_t i = 0; i < ids.size(); ++i) {
+    auto& end = endpoint(ids[i]);
+    end.low_pin = spans[i].lo <= bottom;
+    end.high_pin = spans[i].hi > bottom;
+  }
+  for (size_t i = first_wire; i < fitted.wires.size(); ++i) {
+    const auto& wire = fitted.wires[i];
+    if (wire.layer == upper) {
+      ++endpoint(wire.u).upper_degree;
+      ++endpoint(wire.v).upper_degree;
+    }
+  }
+  auto eligible = [&](int32_t id) {
+    const auto& end = endpoint(id);
+    return end.upper_degree == 1 && !end.high_pin && (end.low_pin || fitted.nodes[id].lo == bottom);
+  };
+  for (size_t i = first_wire; i < fitted.wires.size(); ++i) {
+    auto& wire = fitted.wires[i];
+    if (wire.layer != upper || !eligible(wire.u) || !eligible(wire.v)) {
+      continue;
+    }
+    auto& a = fitted.nodes[wire.u];
+    auto& b = fitted.nodes[wire.v];
+    const int64_t length = std::abs(int64_t{a.xy.first} - b.xy.first) + std::abs(int64_t{a.xy.second} - b.xy.second);
+    if (length <= layers.max_jog_dbu) {
+      wire.layer = bottom;
+      // This was the only upper leg at either end. All other incident
+      // wires, including any trunk at the root, are on the bottom layer.
+      a.lo = a.hi = bottom;
+      b.lo = b.hi = bottom;
+    }
+  }
+}
+
+void emitJunctions(FittedTree& fitted, ExactEgrNetRoute& out)
+{
+  size_t count = 0;
+  for (const auto& node : fitted.nodes) {
+    count += node.hi - node.lo + 1;
+  }
+  out.vertices.reserve(count);
+  out.edges.reserve(count - 1);
+  for (auto& node : fitted.nodes) {
+    node.base = static_cast<int32_t>(out.vertices.size());
+    for (int32_t l = node.lo; l <= node.hi; ++l) {
+      out.vertices.push_back({node.xy.first, node.xy.second, static_cast<int8_t>(l)});
+      if (l > node.lo) {
+        out.edges.push_back({node.vertex(l - 1), node.vertex(l), 1});
+      }
+    }
+  }
+  for (const auto& [u, v, layer] : fitted.wires) {
+    out.edges.push_back({fitted.nodes[u].vertex(layer), fitted.nodes[v].vertex(layer), 0});
+  }
+}
+
+void attachPin(const NetRouteInput& in, int32_t p, int32_t max_layer, int16_t gx, int16_t gy, const FittedTree::Junction& node, ExactEgrNetRoute& out)
+{
+  const auto& ps = in.pins[p];
+  const int8_t pl = static_cast<int8_t>(clampInt(ps.physical_layer, 0, max_layer));
+  const int8_t access = static_cast<int8_t>(clampInt(pl, node.lo, node.hi));
+  out.pins.push_back({in.skip_pin_names ? std::string{} : ps.name, node.xy.first, node.xy.second, gx, gy, pl, access, node.vertex(access), ps.is_driver});
+}
+
+void emitSingleGCellRoute(const ExactGrid3D& grid, const NetRouteInput& in, ExactEgrNetRoute& out)
+{
+  out.vertices.clear();
+  out.edges.clear();
+  out.pins.clear();
+  out.grid_segs.clear();
+  out.grid_vias.clear();
+
+  const int32_t num_pins = static_cast<int32_t>(in.pins.size());
+  if (num_pins == 0) {
+    out.status = ExactEgrNetStatus::kExcluded;
+    return;
+  }
+  const int16_t gx = static_cast<int16_t>(coordToGCell(grid.info.x_edges, in.pins[0].x_dbu));
+  const int16_t gy = static_cast<int16_t>(coordToGCell(grid.info.y_edges, in.pins[0].y_dbu));
+
+  // Intersect the cell-clipped copper independently on each axis. Even if
+  // the boxes are disjoint in X, they may admit a single horizontal run.
+  ExactEgrBBox common{INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX};
+  int64_t sx = 0, sy = 0;
   for (const auto& p : in.pins) {
-    const int8_t pl = static_cast<int8_t>(clampInt(p.physical_layer, 0, static_cast<int32_t>(grid.info.all_layer_names.size()) - 1));
-    const int32_t vi = remap[vid({p.x_dbu, p.y_dbu})];
-    out.pins.push_back({in.skip_pin_names ? std::string{} : p.name, p.x_dbu, p.y_dbu, gx, gy, pl, local_layer, vi, p.is_driver});
+    sx += p.x_dbu;
+    sy += p.y_dbu;
+    const auto box = p.has_access_box ? p.access_box : ExactEgrBBox{p.x_dbu, p.y_dbu, p.x_dbu, p.y_dbu};
+    common.xl = std::max(common.xl, box.xl);
+    common.yl = std::max(common.yl, box.yl);
+    common.xh = std::min(common.xh, box.xh);
+    common.yh = std::min(common.yh, box.yh);
+  }
+  auto target = [&](int64_t sum, int32_t lo, int32_t hi) {
+    // Preserve the two-box midpoint rule, including disjoint intervals.
+    if (num_pins == 2 && in.pins[0].has_access_box && in.pins[1].has_access_box) {
+      return static_cast<int32_t>((int64_t{lo} + hi) / 2);
+    }
+    const auto center = static_cast<int32_t>(sum / num_pins);
+    return lo <= hi ? clampInt(center, lo, hi) : center;
+  };
+  const int32_t x = target(sx, common.xl, common.xh), y = target(sy, common.yl, common.yh);
+  auto tap = [&](const ExactEgrPinSpec& p) { return p.has_access_box ? nearestTap(p.access_box, x, y) : LocalPoint{p.x_dbu, p.y_dbu}; };
+  std::vector<LocalPoint> uniq_xy;
+  uniq_xy.reserve(static_cast<size_t>(num_pins));
+  for (const auto& p : in.pins) {
+    uniq_xy.push_back(tap(p));
+  }
+  std::sort(uniq_xy.begin(), uniq_xy.end());
+  uniq_xy.erase(std::unique(uniq_xy.begin(), uniq_xy.end()), uniq_xy.end());
+
+  if (uniq_xy.size() <= 1) {
+    // Coincident pins: emit kCoincident with one vertex per distinct physical layer.
+    out.status = ExactEgrNetStatus::kCoincident;
+    std::vector<int8_t> layers;
+    layers.reserve(static_cast<size_t>(num_pins));
+    for (const auto& p : in.pins) {
+      layers.push_back(static_cast<int8_t>(clampInt(p.physical_layer, 0, static_cast<int32_t>(grid.info.all_layer_names.size()) - 1)));
+    }
+    std::sort(layers.begin(), layers.end());
+    layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+    for (int8_t l : layers) {
+      out.vertices.push_back({uniq_xy[0].first, uniq_xy[0].second, l});
+    }
+    out.pins.reserve(static_cast<size_t>(num_pins));
+    for (const auto& p : in.pins) {
+      const int8_t pl = static_cast<int8_t>(clampInt(p.physical_layer, 0, static_cast<int32_t>(grid.info.all_layer_names.size()) - 1));
+      const int32_t vi = static_cast<int32_t>(std::lower_bound(layers.begin(), layers.end(), pl) - layers.begin());
+      out.pins.push_back({in.skip_pin_names ? std::string{} : p.name, uniq_xy.front().first, uniq_xy.front().second, gx, gy, pl, pl, vi, p.is_driver});
+    }
+    return;
+  }
+
+  // Single-GCell distinct pins: build and prune an orthogonal tree before assigning layers.
+  out.status = ExactEgrNetStatus::kRouted;
+
+  FittedTree fitted;
+  std::vector<int32_t> ids;
+  std::vector<LocalSpan> spans(uniq_xy.size());
+  auto terminal = [&](const ExactEgrPinSpec& p) { return std::lower_bound(uniq_xy.begin(), uniq_xy.end(), tap(p)) - uniq_xy.begin(); };
+  for (const auto& p : in.pins)
+    spans[terminal(p)].include(p.physical_layer);
+  fitLocalTree(uniq_xy, spans, localLayers(grid, in), fitted, ids);
+  emitJunctions(fitted, out);
+  out.pins.reserve(in.pins.size());
+  for (int32_t p = 0; p < num_pins; ++p) {
+    const auto& ps = in.pins[p];
+    const auto i = terminal(ps);
+    attachPin(in, p, static_cast<int32_t>(grid.info.all_layer_names.size()) - 1, gx, gy, fitted.nodes[ids[i]], out);
   }
 }
 
@@ -2826,18 +3143,6 @@ void emitFitted3DRoute(const ExactGrid3D& grid, const CleanTree2D& tree, const s
   const int32_t m = static_cast<int32_t>(tree.nodes.size());
   const int32_t num_edges = static_cast<int32_t>(tree.edges.size());
   const int32_t bot_full = grid.info.bottom_active_layer;
-
-  // Clamp per-node DBU bounds to GCell interiors [lo+1, hi-1] to prevent cross-GCell boundary collisions.
-  auto cellLo = [](const std::vector<int32_t>& edges, int32_t g) -> int32_t {
-    const int32_t lo = edges[g];
-    const int32_t hi = edges[g + 1];
-    return (hi - lo >= 2) ? (lo + 1) : lo;
-  };
-  auto cellHi = [](const std::vector<int32_t>& edges, int32_t g) -> int32_t {
-    const int32_t lo = edges[g];
-    const int32_t hi = edges[g + 1];
-    return (hi - lo >= 2) ? (hi - 1) : hi;
-  };
 
   auto& nx_dbu = scratch.em_nx_dbu;
   auto& ny_dbu = scratch.em_ny_dbu;
@@ -2903,11 +3208,11 @@ void emitFitted3DRoute(const ExactGrid3D& grid, const CleanTree2D& tree, const s
   for (int32_t ei = 0; ei < num_edges; ++ei) {
     const auto& e = tree.edges[ei];
     if (e.horizontal) {
-      h_flat[h_cur[e.u]++] = e.v;
-      h_flat[h_cur[e.v]++] = e.u;
+      h_flat[h_cur[e.u]++] = ei;
+      h_flat[h_cur[e.v]++] = ei;
     } else {
-      v_flat[v_cur[e.u]++] = e.v;
-      v_flat[v_cur[e.v]++] = e.u;
+      v_flat[v_cur[e.u]++] = ei;
+      v_flat[v_cur[e.v]++] = ei;
     }
   }
 
@@ -2938,7 +3243,8 @@ void emitFitted3DRoute(const ExactGrid3D& grid, const CleanTree2D& tree, const s
         vals.push_back(in.pins[pin_flat[pi]].y_dbu);
       }
       for (int32_t hi = h_head[cur]; hi < h_head[cur + 1]; ++hi) {
-        const int32_t nb = h_flat[hi];
+        const auto& e = tree.edges[h_flat[hi]];
+        const int32_t nb = e.u == cur ? e.v : e.u;
         if (!vis[nb]) {
           vis[nb] = 1;
           comp.push_back(nb);
@@ -2968,7 +3274,8 @@ void emitFitted3DRoute(const ExactGrid3D& grid, const CleanTree2D& tree, const s
         vals.push_back(in.pins[pin_flat[pi]].x_dbu);
       }
       for (int32_t vi = v_head[cur]; vi < v_head[cur + 1]; ++vi) {
-        const int32_t nb = v_flat[vi];
+        const auto& e = tree.edges[v_flat[vi]];
+        const int32_t nb = e.u == cur ? e.v : e.u;
         if (!vis[nb]) {
           vis[nb] = 1;
           comp.push_back(nb);
@@ -3029,49 +3336,191 @@ void emitFitted3DRoute(const ExactGrid3D& grid, const CleanTree2D& tree, const s
                              static_cast<uint8_t>(e.horizontal ? 1 : 0)});
   }
 
-  // Emit per-node via stacks; only pass-through layers incur via demand.
-  auto& node_base_v = scratch.em_node_base_v;
-  node_base_v.assign(static_cast<size_t>(m), -1);
-  out.vertices.reserve(static_cast<size_t>(m) * 2);
-  out.edges.reserve(static_cast<size_t>(num_edges) + static_cast<size_t>(m));
+  // Compute pass-through demand from the original trunk alone, before any local wires.
+  auto& fitted = scratch.fitted;
+  fitted.nodes.clear();
+  fitted.wires.clear();
+  fitted.nodes.reserve(tree.nodes.size() + in.pins.size());
+  fitted.wires.reserve(tree.edges.size() + in.pins.size());
+  fitted.pin_nodes.resize(in.pins.size());
   for (int32_t u = 0; u < m; ++u) {
+    fitted.addNode({nx_dbu[u], ny_dbu[u]});
     if (node_lo_a[u] == INT32_MAX) {
-      node_lo_a[u] = in.min_active_layer;
-      node_hi_a[u] = in.min_active_layer;
+      fitted.nodes[u].lo = fitted.nodes[u].hi = bot_full + in.min_active_layer;
+      continue;
     }
-    node_base_v[u] = static_cast<int32_t>(out.vertices.size());
-    for (int32_t a = node_lo_a[u]; a <= node_hi_a[u]; ++a) {
-      out.vertices.push_back({nx_dbu[u], ny_dbu[u], static_cast<int8_t>(bot_full + a)});
-      if (a > node_lo_a[u]) {
-        const int32_t v_cur = static_cast<int32_t>(out.vertices.size()) - 1;
-        out.edges.push_back({v_cur - 1, v_cur, 1});
-      }
-      if (a > node_lo_a[u] && a < node_hi_a[u] && (a >= 32 || (node_wire_mask[u] & (1u << static_cast<uint32_t>(a))) == 0)) {
+    fitted.nodes[u].lo = bot_full + node_lo_a[u];
+    fitted.nodes[u].hi = bot_full + node_hi_a[u];
+    for (int32_t a = node_lo_a[u] + 1; a < node_hi_a[u]; ++a) {
+      if (a >= 32 || (node_wire_mask[u] & (1u << static_cast<uint32_t>(a))) == 0) {
         out.grid_vias.push_back({static_cast<uint16_t>(tree.nodes[u].first), static_cast<uint16_t>(tree.nodes[u].second), static_cast<int8_t>(a)});
       }
     }
   }
 
-  for (int32_t ei = 0; ei < num_edges; ++ei) {
-    const auto& e = tree.edges[ei];
-    const int32_t a = edge_active_layers[ei];
-    const int32_t vu = node_base_v[e.u] + (a - node_lo_a[e.u]);
-    const int32_t vv = node_base_v[e.v] + (a - node_lo_a[e.v]);
-    out.edges.push_back({vu, vv, 0});
+  const auto layers = localLayers(grid, in);
+  auto& projections = scratch.projections;
+  projections.clear();
+  auto& local = scratch.local_points;
+  auto& ids = scratch.local_ids;
+  for (int32_t u = 0; u < m; ++u) {
+    const auto [vx, vy] = fitted.nodes[u].xy;
+    local.clear();
+    auto& taps = scratch.local_taps;
+    taps.clear();
+    LocalSpan root_span{fitted.nodes[u].lo, fitted.nodes[u].hi};
+    int32_t local_end = pin_head[u];
+    for (int32_t i = pin_head[u]; i < pin_head[u + 1]; ++i) {
+      const int32_t p = pin_flat[i];
+      const auto& ps = in.pins[p];
+      const auto box = ps.has_access_box ? ps.access_box : ExactEgrBBox{ps.x_dbu, ps.y_dbu, ps.x_dbu, ps.y_dbu};
+      const auto [px, py] = nearestTap(box, vx, vy);
+      if (px == vx && py == vy) {
+        root_span.include(ps.physical_layer);
+        fitted.pin_nodes[p] = u;
+        continue;
+      }
+      std::tuple<int64_t, bool, int32_t, int32_t> best{INT64_MAX, true, INT32_MAX, -1};
+      int32_t best_axis = 0;
+      auto consider = [&](int32_t ei) {
+        const auto& e = tree.edges[ei];
+        // If copper already reaches the junction along this axis, clamping
+        // to the open interval would force a split. Still try the other axis.
+        if (e.horizontal ? px == vx : py == vy) {
+          return;
+        }
+        const int32_t w = e.u == u ? e.v : e.u;
+        const int32_t start = e.horizontal ? vx : vy;
+        const int32_t end = e.horizontal ? nx_dbu[w] : ny_dbu[w];
+        const int32_t lo = std::max(e.horizontal ? box.xl : box.yl, std::min(start, end) + 1);
+        const int32_t hi = std::min(e.horizontal ? box.xh : box.yh, std::max(start, end) - 1);
+        if (lo > hi) {
+          return;
+        }
+        const int64_t distance = std::abs(e.horizontal ? int64_t{py} - vy : int64_t{px} - vx);
+        const int32_t stub = e.horizontal ? layers.vertical : layers.horizontal;
+        const auto score = std::make_tuple(distance, stub > bot_full + edge_active_layers[ei], stub, ei);
+        if (score < best) {
+          best = score;
+          best_axis = clampInt(e.horizontal ? ps.x_dbu : ps.y_dbu, lo, hi);
+        }
+      };
+      for (int32_t j = h_head[u]; j < h_head[u + 1]; ++j) {
+        consider(h_flat[j]);
+      }
+      for (int32_t j = v_head[u]; j < v_head[u + 1]; ++j) {
+        consider(v_flat[j]);
+      }
+      const int32_t ei = std::get<3>(best);
+      if (ei >= 0) {
+        const bool h = tree.edges[ei].horizontal;
+        projections.push_back({ei, best_axis, h ? py : px, p});
+      } else {
+        pin_flat[local_end++] = p;
+        taps.emplace_back(px, py);
+        local.emplace_back(px, py);
+      }
+    }
+    if (!local.empty()) {
+      // Non-projecting terminals lie in the closed half-plane opposite each incident
+      // trunk ray. Their rectilinear bounding box therefore excludes all open rays
+      // and their perpendicular stubs. Only the root is shared with the trunk.
+      local.emplace_back(vx, vy);
+      std::sort(local.begin(), local.end());
+      local.erase(std::unique(local.begin(), local.end()), local.end());
+      auto& spans = scratch.local_spans;
+      spans.assign(local.size(), {});
+      auto terminal = [&](LocalPoint xy) { return static_cast<int32_t>(std::lower_bound(local.begin(), local.end(), xy) - local.begin()); };
+      spans[terminal({vx, vy})] = root_span;
+      for (int32_t i = pin_head[u]; i < local_end; ++i) {
+        const int32_t p = pin_flat[i];
+        const int32_t index = terminal(taps[i - pin_head[u]]);
+        spans[index].include(in.pins[p].physical_layer);
+        fitted.pin_nodes[p] = index;
+      }
+      fitLocalTree(local, spans, layers, fitted, ids, u);
+      for (int32_t i = pin_head[u]; i < local_end; ++i) {
+        auto& node = fitted.pin_nodes[pin_flat[i]];
+        node = ids[node];
+      }
+    }
   }
 
+  // Group both endpoints' projections together. Each distinct foot splits the trunk
+  // once, and each side of its normal is a single chain, even for coincident pins.
+  std::sort(projections.begin(), projections.end(),
+            [](const PinProjection& a, const PinProjection& b) { return std::tie(a.edge, a.axial, a.normal) < std::tie(b.edge, b.axial, b.normal); });
+  size_t i = 0;
+  for (int32_t ei = 0; ei < num_edges; ++ei) {
+    const auto& e = tree.edges[ei];
+    const int32_t trunk = bot_full + edge_active_layers[ei];
+    const int32_t stub = e.horizontal ? layers.vertical : layers.horizontal;
+    const int32_t normal = e.horizontal ? ny_dbu[e.u] : nx_dbu[e.u];
+    int32_t prev = e.u, end = e.v;
+    if (i < projections.size() && projections[i].edge == ei && (e.horizontal ? nx_dbu[prev] > nx_dbu[end] : ny_dbu[prev] > ny_dbu[end])) {
+      std::swap(prev, end);
+    }
+    while (i < projections.size() && projections[i].edge == ei) {
+      const int32_t axis = projections[i].axial;
+      const int32_t foot = fitted.addNode(e.horizontal ? LocalPoint{axis, normal} : LocalPoint{normal, axis});
+      fitted.connect(prev, foot, trunk);
+      prev = foot;
+      const size_t first = i;
+      while (i < projections.size() && projections[i].edge == ei && projections[i].axial == axis) {
+        ++i;
+      }
+      size_t mid = first;
+      while (mid < i && projections[mid].normal < normal) {
+        ++mid;
+      }
+      // A shared side is one stub. Never shorten a longer run by moving
+      // individual links, or let a distant pin on the other side veto it.
+      bool high_at_foot = false;
+      for (size_t j = mid; j < i && projections[j].normal == normal; ++j) {
+        high_at_foot |= in.pins[projections[j].pin].physical_layer > bot_full;
+      }
+      auto sideLayer = [&](size_t begin, size_t end) {
+        if (layers.max_jog_dbu <= 0 || trunk != bot_full || stub <= bot_full || high_at_foot) {
+          return stub;
+        }
+        for (size_t j = begin; j < end; ++j) {
+          const auto& tap = projections[j];
+          if (in.pins[tap.pin].physical_layer > bot_full || std::abs(int64_t{tap.normal} - normal) > layers.max_jog_dbu) {
+            return stub;
+          }
+        }
+        return bot_full;
+      };
+      auto extend = [&](size_t k, int32_t last, int32_t layer) {
+        const auto& projection = projections[k];
+        const LocalPoint xy = e.horizontal ? LocalPoint{axis, projection.normal} : LocalPoint{projection.normal, axis};
+        if (fitted.nodes[last].xy != xy) {
+          const int32_t next = fitted.addNode(xy);
+          fitted.connect(last, next, layer);
+          last = next;
+        }
+        fitted.pin_nodes[projection.pin] = last;
+        return last;
+      };
+      const int32_t negative_layer = sideLayer(first, mid);
+      const int32_t positive_layer = sideLayer(mid, i);
+      int32_t last = foot;
+      for (size_t k = mid; k > first; --k) {
+        last = extend(k - 1, last, negative_layer);
+      }
+      last = foot;
+      for (size_t k = mid; k < i; ++k) {
+        last = extend(k, last, positive_layer);
+      }
+    }
+    fitted.connect(prev, end, trunk);
+  }
+  emitJunctions(fitted, out);
   out.pins.reserve(in.pins.size());
-  const int32_t max_full_layer = static_cast<int32_t>(grid.info.all_layer_names.size()) - 1;
-  for (size_t p = 0; p < in.pins.size(); ++p) {
-    const auto& ps = in.pins[p];
-    const int32_t u = tree.pin_to_node[p];
-    const int32_t pl = clampInt(ps.physical_layer, 0, max_full_layer);
-    const int32_t lo_full = bot_full + node_lo_a[u];
-    const int32_t hi_full = bot_full + node_hi_a[u];
-    const int32_t access_full = clampInt(pl, lo_full, hi_full);
-    const int32_t vi = node_base_v[u] + (access_full - lo_full);
-    out.pins.push_back({in.skip_pin_names ? std::string{} : ps.name, ps.x_dbu, ps.y_dbu, static_cast<int16_t>(tree.nodes[u].first),
-                        static_cast<int16_t>(tree.nodes[u].second), static_cast<int8_t>(pl), static_cast<int8_t>(access_full), vi, ps.is_driver});
+  for (int32_t p = 0; p < num_pins; ++p) {
+    const auto [gx, gy] = tree.nodes[tree.pin_to_node[p]];
+    attachPin(in, p, static_cast<int32_t>(grid.info.all_layer_names.size()) - 1, static_cast<int16_t>(gx), static_cast<int16_t>(gy),
+              fitted.nodes[fitted.pin_nodes[p]], out);
   }
 }
 
@@ -4577,6 +5026,63 @@ void resolveActiveLayerRange(const std::vector<ExactEgrLayerSpec>& layers, const
   }
 }
 
+void buildCellEdges(const ExactEgrDesignSpec& spec, const ExactEgrConfig& cfg, int32_t bot_layer, int32_t top_layer, ExactEgrGridInfo& info)
+{
+  // Align GCell step and origin to bottom active vertical/horizontal track pitches.
+  int32_t bot_v_pitch = 0, bot_v_start = 0;
+  int32_t bot_h_pitch = 0, bot_h_start = 0;
+  for (int32_t l = bot_layer; l <= top_layer; ++l) {
+    const auto& ls = spec.layers[l];
+    if (!ls.horizontal && bot_v_pitch <= 0 && ls.pitch > 0) {
+      bot_v_pitch = ls.pitch;
+      bot_v_start = ls.track_offset;
+      for (const auto& tg : ls.track_grids) {
+        if (!tg.horizontal && tg.pitch > 0) {
+          bot_v_pitch = tg.pitch;
+          bot_v_start = tg.start;
+          break;
+        }
+      }
+    }
+    if (ls.horizontal && bot_h_pitch <= 0 && ls.pitch > 0) {
+      bot_h_pitch = ls.pitch;
+      bot_h_start = ls.track_offset;
+      for (const auto& tg : ls.track_grids) {
+        if (tg.horizontal && tg.pitch > 0) {
+          bot_h_pitch = tg.pitch;
+          bot_h_start = tg.start;
+          break;
+        }
+      }
+    }
+  }
+  if (bot_v_pitch <= 0) {
+    bot_v_pitch = bot_h_pitch > 0 ? bot_h_pitch : std::max(1, spec.layers[bot_layer].pitch);
+  }
+  if (bot_h_pitch <= 0) {
+    bot_h_pitch = bot_v_pitch > 0 ? bot_v_pitch : std::max(1, spec.layers[bot_layer].pitch);
+  }
+
+  const int32_t target_step = cfg.gcell_row_mult * spec.row_height;
+  const int32_t step_x
+      = std::max(bot_v_pitch, static_cast<int32_t>(std::max<int64_t>(1, std::llround(static_cast<double>(target_step) / bot_v_pitch))) * bot_v_pitch);
+  const int32_t step_y
+      = std::max(bot_h_pitch, static_cast<int32_t>(std::max<int64_t>(1, std::llround(static_cast<double>(target_step) / bot_h_pitch))) * bot_h_pitch);
+  auto snapOriginToHalfPitchGap = [](int32_t row_ll, int32_t track_start, int32_t pitch) -> int32_t {
+    if (pitch <= 0) {
+      return row_ll;
+    }
+    const double half = 0.5 * static_cast<double>(pitch);
+    const double k = std::round((static_cast<double>(row_ll) - static_cast<double>(track_start) - half) / static_cast<double>(pitch));
+    return static_cast<int32_t>(std::llround(static_cast<double>(track_start) + k * static_cast<double>(pitch) + half));
+  };
+  const int32_t anchor_x = snapOriginToHalfPitchGap(spec.row_ll_x, bot_v_start, bot_v_pitch);
+  const int32_t anchor_y = snapOriginToHalfPitchGap(spec.row_ll_y, bot_h_start, bot_h_pitch);
+
+  info.x_edges = buildAxisEdges(spec.die.xl, spec.die.xh, anchor_x, step_x);
+  info.y_edges = buildAxisEdges(spec.die.yl, spec.die.yh, anchor_y, step_y);
+}
+
 ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
 {
   auto* layout = dmInst->get_idb_layout();
@@ -4673,14 +5179,6 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
     return -1;
   };
 
-  int32_t bot_layer = 0;
-  int32_t top_layer = 0;
-  resolveActiveLayerRange(spec.layers, cfg, bot_layer, top_layer);
-  auto isActiveLayer = [&](idb::IdbLayer* layer) -> bool {
-    const int32_t id = findLayerId(layer);
-    return id >= bot_layer && id <= top_layer;
-  };
-
   if (auto* tg_list = layout->get_track_grid_list()) {
     for (auto* tg : tg_list->get_track_grid_list()) {
       if (tg == nullptr || tg->get_track() == nullptr) {
@@ -4699,6 +5197,16 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
       }
     }
   }
+
+  int32_t bot_layer = 0;
+  int32_t top_layer = 0;
+  resolveActiveLayerRange(spec.layers, cfg, bot_layer, top_layer);
+  ExactEgrGridInfo pin_grid;
+  buildCellEdges(spec, cfg, bot_layer, top_layer, pin_grid);
+  auto isActiveLayer = [&](idb::IdbLayer* layer) -> bool {
+    const int32_t id = findLayerId(layer);
+    return id >= bot_layer && id <= top_layer;
+  };
 
   auto pushRectTo = [&](std::vector<ExactEgrObstacleSpec>& dst, idb::IdbLayer* layer, const idb::IdbRect* rect, ExactEgrObstacleClass cls) {
     if (rect == nullptr || rect->get_high_x() <= rect->get_low_x() || rect->get_high_y() <= rect->get_low_y()) {
@@ -4954,7 +5462,11 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
   }
 
   // Extract pin physical layer and center coordinate from port shapes and pin vias.
-  auto extractPinGeom = [&](idb::IdbPin* pin, int32_t& out_x, int32_t& out_y, int8_t& out_layer) -> bool {
+  auto extractPinGeom = [&](idb::IdbPin* pin, ExactEgrPinSpec& ps, std::vector<ExactEgrLayerRect>& rects) -> bool {
+    rects.clear();
+    auto& out_x = ps.x_dbu;
+    auto& out_y = ps.y_dbu;
+    auto& out_layer = ps.physical_layer;
     if (!isPhysicalPin(pin)) {
       return false;
     }
@@ -4973,6 +5485,7 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
       }
       if (isBetterPinRoutingLayer(lid, best_layer, bot_layer, top_layer)) {
         best_layer = lid;
+        rects.clear();
         llx = INT32_MAX;
         lly = INT32_MAX;
         urx = INT32_MIN;
@@ -4983,6 +5496,7 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
           if (rect == nullptr) {
             continue;
           }
+          rects.push_back({static_cast<int8_t>(lid), rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
           llx = std::min(llx, rect->get_low_x());
           lly = std::min(lly, rect->get_low_y());
           urx = std::max(urx, rect->get_high_x());
@@ -5006,6 +5520,7 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
       out_x = static_cast<int32_t>((static_cast<int64_t>(llx) + urx) / 2);
       out_y = static_cast<int32_t>((static_cast<int64_t>(lly) + ury) / 2);
       out_layer = static_cast<int8_t>(best_layer);
+      selectAccessBox(ps, rects, pin_grid);
       return true;
     }
     if (auto* coord = pin->get_average_coordinate()) {
@@ -5078,6 +5593,7 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
     {
       const int32_t tid = (use_threads > 1) ? omp_get_thread_num() : 0;
       auto& local_obs = tls_obs[static_cast<size_t>(tid)];
+      std::vector<ExactEgrLayerRect> rects;
 #pragma omp for schedule(static)
       for (int32_t i = 0; i < n_valid; ++i) {
         auto* net = valid_nets[i];
@@ -5298,21 +5814,16 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
             if (inst == nullptr) {
               continue;
             }
-            int32_t px = 0, py = 0;
-            int8_t pl = 0;
-            if (!extractPinGeom(pin, px, py, pl)) {
+            ExactEgrPinSpec ps;
+            if (!extractPinGeom(pin, ps, rects)) {
               continue;
             }
-            ExactEgrPinSpec ps;
             const auto& iname = inst->get_name();
             const auto& pname = pin->get_pin_name();
             ps.name.reserve(iname.size() + 1 + pname.size());
             ps.name.append(iname);
             ps.name.push_back(':');
             ps.name.append(pname);
-            ps.x_dbu = px;
-            ps.y_dbu = py;
-            ps.physical_layer = pl;
             ps.is_driver = (pin == drv);
             auto* master = inst->get_cell_master();
             ps.is_macro_pin = (master != nullptr && master->is_block());
@@ -5331,16 +5842,11 @@ ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
             if (pin == nullptr) {
               continue;
             }
-            int32_t px = 0, py = 0;
-            int8_t pl = 0;
-            if (!extractPinGeom(pin, px, py, pl)) {
+            ExactEgrPinSpec ps;
+            if (!extractPinGeom(pin, ps, rects)) {
               continue;
             }
-            ExactEgrPinSpec ps;
             ps.name = pin->get_pin_name();
-            ps.x_dbu = px;
-            ps.y_dbu = py;
-            ps.physical_layer = pl;
             ps.is_driver = (pin == drv);
             ps.is_macro_pin = false;
             ps.is_io_pin = true;
@@ -5401,6 +5907,7 @@ struct ExactEgrSession::Impl
   int64_t total_overflow_units = 0;
   uint64_t epoch_dirty_log_base_epoch = 1;
   std::vector<std::pair<uint64_t, int32_t>> epoch_dirty_log;
+  uint64_t grid_generation = 0;
 
   // Pending net specs consumed and cleared by buildInitial.
   std::vector<ExactEgrNetSpec> pending_nets;
@@ -5618,6 +6125,7 @@ struct ExactEgrSession::Impl
 
   void initFromSpecImpl(const ExactEgrDesignSpec& spec, const ExactEgrConfig& input_cfg, std::vector<ExactEgrNetSpec>* movable_nets = nullptr)
   {
+    ++grid_generation;
     const double t0 = omp_get_wtime();
     cfg = input_cfg;
     if (cfg.gcell_row_mult < 1) {
@@ -5639,6 +6147,20 @@ struct ExactEgrSession::Impl
     grid.info.row_height = spec.row_height;
     grid.info.gcell_row_mult = cfg.gcell_row_mult;
     grid.info.bottom_active_layer = bot_layer;
+    const auto& bottom = spec.layers[bot_layer];
+    grid.bottom_active_pitch_dbu = bottom.pitch;
+    for (const auto& track : bottom.track_grids) {
+      if (track.horizontal == bottom.horizontal && track.count > 0 && track.pitch > 0) {
+        grid.bottom_active_pitch_dbu = track.pitch;
+        break;
+      }
+    }
+    grid.max_jog_dbu = 0;
+    if (cfg.max_bottom_layer_wrong_way_pitches > 0.0 && grid.bottom_active_pitch_dbu > 0) {
+      const double limit = std::floor(cfg.max_bottom_layer_wrong_way_pitches * static_cast<double>(grid.bottom_active_pitch_dbu) + 1e-9);
+      // Saturate before conversion even for an unbounded user-supplied limit.
+      grid.max_jog_dbu = limit >= static_cast<double>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(limit);
+    }
     grid.info.top_active_layer = top_layer;
     grid.info.all_layer_names.clear();
     grid.info.all_layer_horizontal.clear();
@@ -5660,59 +6182,7 @@ struct ExactEgrSession::Impl
       }
     }
 
-    // Align GCell step and origin to bottom active vertical/horizontal track pitches.
-    int32_t bot_v_pitch = 0, bot_v_start = 0;
-    int32_t bot_h_pitch = 0, bot_h_start = 0;
-    for (int32_t l = bot_layer; l <= top_layer; ++l) {
-      const auto& ls = spec.layers[l];
-      if (!ls.horizontal && bot_v_pitch <= 0 && ls.pitch > 0) {
-        bot_v_pitch = ls.pitch;
-        bot_v_start = ls.track_offset;
-        for (const auto& tg : ls.track_grids) {
-          if (!tg.horizontal && tg.pitch > 0) {
-            bot_v_pitch = tg.pitch;
-            bot_v_start = tg.start;
-            break;
-          }
-        }
-      }
-      if (ls.horizontal && bot_h_pitch <= 0 && ls.pitch > 0) {
-        bot_h_pitch = ls.pitch;
-        bot_h_start = ls.track_offset;
-        for (const auto& tg : ls.track_grids) {
-          if (tg.horizontal && tg.pitch > 0) {
-            bot_h_pitch = tg.pitch;
-            bot_h_start = tg.start;
-            break;
-          }
-        }
-      }
-    }
-    if (bot_v_pitch <= 0) {
-      bot_v_pitch = bot_h_pitch > 0 ? bot_h_pitch : std::max(1, spec.layers[bot_layer].pitch);
-    }
-    if (bot_h_pitch <= 0) {
-      bot_h_pitch = bot_v_pitch > 0 ? bot_v_pitch : std::max(1, spec.layers[bot_layer].pitch);
-    }
-
-    const int32_t target_step = cfg.gcell_row_mult * spec.row_height;
-    const int32_t step_x
-        = std::max(bot_v_pitch, static_cast<int32_t>(std::max<int64_t>(1, std::llround(static_cast<double>(target_step) / bot_v_pitch))) * bot_v_pitch);
-    const int32_t step_y
-        = std::max(bot_h_pitch, static_cast<int32_t>(std::max<int64_t>(1, std::llround(static_cast<double>(target_step) / bot_h_pitch))) * bot_h_pitch);
-    auto snapOriginToHalfPitchGap = [](int32_t row_ll, int32_t track_start, int32_t pitch) -> int32_t {
-      if (pitch <= 0) {
-        return row_ll;
-      }
-      const double half = 0.5 * static_cast<double>(pitch);
-      const double k = std::round((static_cast<double>(row_ll) - static_cast<double>(track_start) - half) / static_cast<double>(pitch));
-      return static_cast<int32_t>(std::llround(static_cast<double>(track_start) + k * static_cast<double>(pitch) + half));
-    };
-    const int32_t anchor_x = snapOriginToHalfPitchGap(spec.row_ll_x, bot_v_start, bot_v_pitch);
-    const int32_t anchor_y = snapOriginToHalfPitchGap(spec.row_ll_y, bot_h_start, bot_h_pitch);
-
-    grid.info.x_edges = buildAxisEdges(spec.die.xl, spec.die.xh, anchor_x, step_x);
-    grid.info.y_edges = buildAxisEdges(spec.die.yl, spec.die.yh, anchor_y, step_y);
+    buildCellEdges(spec, cfg, bot_layer, top_layer, grid.info);
     grid.info.nx = static_cast<int32_t>(grid.info.x_edges.size()) - 1;
     grid.info.ny = static_cast<int32_t>(grid.info.y_edges.size()) - 1;
     grid.x_centers.resize(static_cast<size_t>(grid.info.nx));
@@ -6211,6 +6681,7 @@ struct ExactEgrSession::Impl
     }
     if (!exceeds_signal_fanout) {
       in.pins = std::move(ns.pins);
+      prepareAccessBoxes(in.pins, grid.info);
     }
     return in;
   }
@@ -6237,6 +6708,7 @@ struct ExactEgrSession::Impl
     in.criticality = upd.criticality;
     if (!in.is_excluded) {
       in.pins = upd.pins;
+      prepareAccessBoxes(in.pins, grid.info);
     }
     return in;
   }
@@ -6348,12 +6820,11 @@ struct ExactEgrSession::Impl
       // Single-GCell net: rebuild intra-GCell tree with updated coordinates.
       emitSingleGCellRoute(grid, in, route);
     } else {
-      // Cross-GCell net: check if any exact pin coordinate moved; if so, refit trunk/leaf
-      // vertices from the invariant GCell topology (zero grid usage change, exact median-snapped
-      // 3D geometry parity with fresh routing!).
+      // Cross-GCell net: refit trunk/leaf vertices and local projections from the invariant
+      // GCell topology (zero grid usage change, exact 3D geometry parity with fresh routing).
       bool any_coord_changed = false;
       for (int32_t i = 0; i < old_p_cnt; ++i) {
-        if (route.pins[i].x_dbu != in.pins[i].x_dbu || route.pins[i].y_dbu != in.pins[i].y_dbu) {
+        if (route.pins[i].x_dbu != in.pins[i].x_dbu || route.pins[i].y_dbu != in.pins[i].y_dbu || in.pins[i].has_access_box) {
           any_coord_changed = true;
           break;
         }
@@ -6415,8 +6886,13 @@ struct ExactEgrSession::Impl
           }
           return true;
         };
-        auto sameGridVias = [](const std::vector<ExactEgrGridVia>& a, const std::vector<ExactEgrGridVia>& b) {
-          if (a.size() != b.size()) return false;
+        auto sameGridVias = [](std::vector<ExactEgrGridVia> a, std::vector<ExactEgrGridVia> b) {
+          if (a.size() != b.size())
+            return false;
+          auto cmp
+              = [](const ExactEgrGridVia& x, const ExactEgrGridVia& y) { return std::tie(x.gx, x.gy, x.active_layer) < std::tie(y.gx, y.gy, y.active_layer); };
+          std::sort(a.begin(), a.end(), cmp);
+          std::sort(b.begin(), b.end(), cmp);
           for (size_t k = 0; k < a.size(); ++k) {
             if (a[k].gx != b[k].gx || a[k].gy != b[k].gy || a[k].active_layer != b[k].active_layer) {
               return false;
@@ -6427,6 +6903,7 @@ struct ExactEgrSession::Impl
         if (!sameGridSegs(route.grid_segs, refitted.grid_segs) || !sameGridVias(route.grid_vias, refitted.grid_vias)) {
           return false;
         }
+        refitted.grid_vias = std::move(route.grid_vias);
         route = std::move(refitted);
       }
     }
@@ -6438,6 +6915,7 @@ struct ExactEgrSession::Impl
 
   ExactEgrSummary buildInitialImpl(const ExactEgrBuildOptions& opts)
   {
+    ++grid_generation;
     const double t_build0 = omp_get_wtime();
     std::fill(grid.usage.begin(), grid.usage.end(), 0);
     usage_hash = 0;
@@ -7153,6 +7631,7 @@ struct ExactEgrSession::Impl
         }
       }
     }
+    ++grid_generation;
     ++epoch;
     ExactEgrApplyStats stats;
     stats.new_epoch = epoch;
@@ -7582,6 +8061,7 @@ struct ExactEgrSession::Impl
       cands.resize(static_cast<size_t>(max_nets));
     }
 
+    ++grid_generation;
     ++epoch;
     stats.new_epoch = epoch;
     RoutingScratch scratch;
@@ -7693,6 +8173,7 @@ struct ExactEgrSession::Impl
     if (!built) {
       return false;
     }
+    ++grid_generation;
     ++epoch;
     for (int32_t nid : remove_net_ids) {
       if (nid < 0 || nid >= static_cast<int32_t>(metas.size()) || metas[nid].isDeleted()) {
@@ -7776,6 +8257,134 @@ struct ExactEgrSession::Impl
     return usage_hash ^ splitMix64(static_cast<uint64_t>(grid.usage.size()) ^ 0x1469598103934665ULL);
   }
 };
+
+struct ExactEgrUtilizationSampler::Impl
+{
+  const ExactEgrSession::Impl* session = nullptr;
+  uint64_t captured_generation = 0;
+  SelfUsageDelta self_delta;
+
+  double edgeUtil(int32_t active_layer, int32_t x, int32_t y, bool raw) const noexcept
+  {
+    const auto& grid = session->grid;
+    const uint32_t idx = grid.edgeIdx(active_layer, x, y);
+    const int32_t demand = std::max(0, grid.usage[idx] - self_delta.deltaFor(idx));
+    const int32_t supply = raw ? grid.raw_supply[idx] : grid.usableUnits(idx);
+    if (supply == 0) {
+      return demand > 0 ? 1.0 : 0.0;
+    }
+    return std::min(1.0, static_cast<double>(demand) / supply);
+  }
+
+  double sampleSignal(int32_t full_layer_idx, int32_t gx, int32_t gy, bool raw) const noexcept
+  {
+    const auto& grid = session->grid;
+    const int32_t a = full_layer_idx - grid.info.bottom_active_layer;
+    if (a < 0 || a >= grid.num_active_layers) {
+      return 0.0;
+    }
+    double sum = 0.0;
+    int32_t cnt = 0;
+    const bool horizontal = grid.active_horizontal[a];
+    auto add = [&](int32_t x, int32_t y) {
+      if (grid.hasEdge(a, x, y)) {
+        sum += edgeUtil(a, x, y, raw);
+        ++cnt;
+      }
+    };
+    add(gx - (horizontal ? 1 : 0), gy - (horizontal ? 0 : 1));
+    add(gx, gy);
+    return cnt > 0 ? (sum / static_cast<double>(cnt)) : 0.0;
+  }
+
+  ieda::routing::Utilization sampleGCell(int32_t full_layer_idx, int32_t gx, int32_t gy) const noexcept
+  {
+    return {
+        sampleSignal(full_layer_idx, gx, gy, false),
+        sampleSignal(full_layer_idx - 1, gx, gy, true),
+        sampleSignal(full_layer_idx + 1, gx, gy, true),
+    };
+  }
+
+  void traverse(int32_t layer, int32_t x1, int32_t y1, int32_t x2, int32_t y2, auto&& visit) const
+  {
+    if (session->grid_generation != captured_generation) {
+      throw std::logic_error("ExactEgrUtilizationSampler: grid changed since sampler creation");
+    }
+    const auto& info = session->grid.info;
+    if (layer < 0 || layer >= static_cast<int32_t>(info.all_layer_names.size())) {
+      throw std::out_of_range("ExactEgrUtilizationSampler: full_layer_idx out of range");
+    }
+    const bool horizontal = y1 == y2;
+    if (!horizontal && x1 != x2) {
+      throw std::invalid_argument("ExactEgrUtilizationSampler: non-Manhattan segment is not supported");
+    }
+
+    const auto& axis = horizontal ? info.x_edges : info.y_edges;
+    const auto& perp = horizontal ? info.y_edges : info.x_edges;
+    const int32_t fixed = horizontal ? y1 : x1;
+    const int32_t start = horizontal ? x1 : y1;
+    const int32_t end = horizontal ? x2 : y2;
+    const int32_t lo = std::max(axis.front(), std::min(start, end));
+    const int32_t hi = std::min(axis.back(), std::max(start, end));
+    if (fixed < perp.front() || fixed > perp.back() || lo > hi) {
+      return;
+    }
+
+    const int32_t row = coordToGCell(perp, fixed);
+    const int32_t first = coordToGCell(axis, lo);
+    if (start == end) {
+      visit(0.0, sampleGCell(layer, first, row));
+      return;
+    }
+    const double inv_dbu = 1.0 / info.micron_dbu;
+    for (int32_t i = first; axis[i] < hi; ++i) {
+      const int64_t overlap = static_cast<int64_t>(std::min(hi, axis[i + 1])) - std::max(lo, axis[i]);
+      if (overlap > 0) {
+        visit(overlap * inv_dbu, sampleGCell(layer, horizontal ? i : row, horizontal ? row : i));
+      }
+    }
+  }
+};
+
+ExactEgrUtilizationSampler::ExactEgrUtilizationSampler(std::unique_ptr<Impl> impl) noexcept : _impl(std::move(impl))
+{
+}
+ExactEgrUtilizationSampler::~ExactEgrUtilizationSampler() = default;
+ExactEgrUtilizationSampler::ExactEgrUtilizationSampler(ExactEgrUtilizationSampler&&) noexcept = default;
+ExactEgrUtilizationSampler& ExactEgrUtilizationSampler::operator=(ExactEgrUtilizationSampler&&) noexcept = default;
+
+void ExactEgrUtilizationSampler::visitSegmentRaw(int32_t full_layer_idx, int32_t x1_dbu, int32_t y1_dbu, int32_t x2_dbu, int32_t y2_dbu,
+                                                 void (*cb)(void*, double, ieda::routing::Utilization), void* ctx) const
+{
+  _impl->traverse(full_layer_idx, x1_dbu, y1_dbu, x2_dbu, y2_dbu, [&](double len_um, ieda::routing::Utilization u) {
+    if (len_um > 0.0) {
+      cb(ctx, len_um, u);
+    }
+  });
+}
+
+ieda::routing::Utilization ExactEgrUtilizationSampler::sampleSegment(int32_t full_layer_idx, int32_t x1_dbu, int32_t y1_dbu, int32_t x2_dbu,
+                                                                     int32_t y2_dbu) const
+{
+  double total_len = 0.0;
+  ieda::routing::Utilization acc{};
+  _impl->traverse(full_layer_idx, x1_dbu, y1_dbu, x2_dbu, y2_dbu, [&](double len_um, ieda::routing::Utilization u) {
+    if (len_um == 0.0) {
+      acc = u;
+      return;
+    }
+    total_len += len_um;
+    acc.same += len_um * u.same;
+    acc.below += len_um * u.below;
+    acc.above += len_um * u.above;
+  });
+  if (total_len == 0.0) {
+    return acc;
+  }
+  const double inv_len = 1.0 / total_len;
+  return {acc.same * inv_len, acc.below * inv_len, acc.above * inv_len};
+}
 
 ExactEgrSession::ExactEgrSession() : _impl(std::make_unique<Impl>())
 {
@@ -7869,6 +8478,23 @@ const ExactEgrGridInfo& ExactEgrSession::gridInfo() const
 ExactEgrCongestionView ExactEgrSession::queryCongestion(const ExactEgrBBox* roi) const
 {
   return _impl->queryCongestionImpl(roi);
+}
+
+ExactEgrUtilizationSampler ExactEgrSession::makeUtilizationSampler(int32_t exclude_net_id) const
+{
+  auto sampler_impl = std::make_unique<ExactEgrUtilizationSampler::Impl>();
+  sampler_impl->session = _impl.get();
+  sampler_impl->captured_generation = _impl->grid_generation;
+  if (exclude_net_id >= 0) {
+    sampler_impl->self_delta = _impl->buildSelfUsageDelta(exclude_net_id);
+  }
+  return ExactEgrUtilizationSampler(std::move(sampler_impl));
+}
+
+ieda::routing::Utilization ExactEgrSession::sampleSegmentUtilization(int32_t full_layer_idx, int32_t x1_dbu, int32_t y1_dbu, int32_t x2_dbu, int32_t y2_dbu,
+                                                                     int32_t exclude_net_id) const
+{
+  return makeUtilizationSampler(exclude_net_id).sampleSegment(full_layer_idx, x1_dbu, y1_dbu, x2_dbu, y2_dbu);
 }
 
 ExactEgrRepairStats ExactEgrSession::repairLocalOverflow(const ExactEgrBBox& roi, int32_t max_nets,

@@ -381,6 +381,8 @@ ExactEgrConfig parseExactEgrConfig(const py::dict& dict)
       assign(cfg.enable_pin_access_blockage);
     } else if (key == "bottom_layer_reserve_ratio") {
       assign(cfg.bottom_layer_reserve_ratio);
+    } else if (key == "max_bottom_layer_wrong_way_pitches") {
+      assign(cfg.max_bottom_layer_wrong_way_pitches);
     } else if (key == "unit_wire_cost") {
       assign(cfg.unit_wire_cost);
     } else if (key == "cost_weight") {
