@@ -128,3 +128,18 @@ SPEF import preserves finite nonnegative resistances and small positive
 capacitances. Negative or nonfinite resistance is rejected. Zero-resistance
 branches identify the same voltage: the reduced network contracts these nodes,
 sums their capacitances, and retains each terminal and parallel conductive branch.
+
+## Python 分析结果导出
+
+- 要记录 SDC 执行过程，在调用 `ecc_py.init_sta()` 前，先在同一线程调用
+  `ecc_py.set_sdc_trace_enabled(True)`。默认关闭。开关会影响该线程后续的求值，
+  用完后可调用 `ecc_py.set_sdc_trace_enabled(False)` 关闭。
+- `ecc_py.sdc_trace_json()` 返回最近一次求值的 JSON 字符串。先检查
+  `enabled` 和 `mode`。常规模式记录脚本顶层命令和执行到的嵌套
+  `source` 文件，不逐条展开控制流和命令替换。无法确定执行情况时保留
+  `UNKNOWN`。空的 `resolved_count` 表示未采集，零表示匹配结果为空。
+- `ecc_py.sdc_model_json()` 返回当前保留的约束模型，可用于核对命令执行后的状态。
+- 在 `ecc_py.run_sta()` 成功后调用 `ecc_py.sta_slack()`，获取保留的时序路径。
+  按 setup 或 hold 筛选时请使用 `analysis_type`。`check` 表示实际检查类型，
+  包括 recovery、removal 和时钟门控检查。路径级 `arrival_ns` 直接取自分析结果，
+  即使没有路径点也可读取。修改约束后需重新分析。

@@ -2,6 +2,7 @@
 #pragma once
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -59,6 +60,8 @@ class STAInterface
 
   // Paths retained by the most recent completed analysis.
   std::vector<TimingSlackData> exportSlackData();
+  // Consume one owned row at a time. The visitor must not mutate the STA session.
+  void visitSlackData(const std::function<void(TimingSlackData&&)>& visit);
 
  private:
   static STAInterface* _sta_interface_instance;

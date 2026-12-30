@@ -242,6 +242,17 @@ std::string ReportPathContext::getLaunchClockEdgeText(TimingPath& path)
   return GetTransTypeName()(edge == TransType::kNone ? _database.network().launchClockTransition(path.get_start_point()) : edge);
 }
 
+PathSummary ReportPathContext::summarize(TimingPath& path)
+{
+  return {.analysis_type = path.get_analysis_type() == AnalysisType::kMax ? "setup" : "hold",
+          .check = GetTimingCheckTypeName{}(path.get_check_type()),
+          .launch_clock = getClockName(path),
+          .capture_clock = path.get_capture_clock_name(),
+          .slack = path.get_slack(),
+          .arrival = path.get_path_delay(),
+          .required = path.get_required_time()};
+}
+
 std::string ReportPathContext::getClockName(TimingPath& timing_path)
 {
   const Database& database = _database;

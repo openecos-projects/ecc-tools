@@ -194,20 +194,21 @@ std::string TimingJsonWriter::getTimingPathsJsonFilePath()
 
 nlohmann::json TimingJsonWriter::timingPathValue(TimingPath& timing_path, std::string& path_group_name, DelayType delay_type)
 {
-  const auto clock_name = _report_path_context.getClockName(timing_path);
+  const auto summary = _report_path_context.summarize(timing_path);
+  const auto& clock_name = summary.launch_clock;
   nlohmann::json value = {{"path_id", getTimingPathId(timing_path, path_group_name, delay_type)},
-                          {"analysis_type", delay_type == DelayType::kMax ? "setup" : "hold"},
+                          {"analysis_type", summary.analysis_type},
                           {"path_group", path_group_name},
                           {"start_point", timing_path.get_start_point()},
                           {"end_point", timing_path.get_end_point()},
                           {"launch_clock", clock_name},
-                          {"capture_clock", timing_path.get_capture_clock_name()},
-                          {"check_type", GetTimingCheckTypeName()(timing_path.get_check_type())}};
+                          {"capture_clock", summary.capture_clock},
+                          {"check_type", summary.check}};
   auto norm = [](double x) { return x == 0.0 ? 0.0 : x; };
   auto number = [&](const char* key, double x) { value[key] = std::isfinite(x) ? nlohmann::json(norm(x)) : nlohmann::json(nullptr); };
-  number("slack_ns", timing_path.get_slack());
-  number("arrival_ns", timing_path.get_path_delay());
-  number("required_ns", timing_path.get_required_time());
+  number("slack_ns", summary.slack);
+  number("arrival_ns", summary.arrival);
+  number("required_ns", summary.required);
   number("cppr_ns", timing_path.get_clock_reconvergence_pessimism());
   number("launch_clock_source_latency_ns", timing_path.get_launch_clock_source_latency());
   number("launch_clock_network_delay_ns", timing_path.get_launch_clock_network_delay());
