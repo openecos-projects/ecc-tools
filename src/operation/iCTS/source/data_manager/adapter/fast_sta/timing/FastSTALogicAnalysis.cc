@@ -721,7 +721,9 @@ auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastSt
       result.diagnostic = "launch_window_node_index_overflow";
       return result;
     }
-    result.path_timing->merges.reserve(8U * context.logicGraph().arcs.size());
+    if (result.launch_merges) {
+      result.launch_merges->merges.reserve(8U * context.logicGraph().arcs.size());
+    }
   }
   if (!SeedLogicTiming(context, clock_deltas, result, cache) || !PropagateLogicTiming(context, traversal, result, cache, &slew_snapshot)) {
     return result;

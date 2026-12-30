@@ -523,6 +523,50 @@ auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
       data.ignored.push_back("scoped_electrical_limit_not_applied_to_global_budget:" + limit.name);
     }
   }
+  for (const auto& [key, factor] : sdc.timingDerates().entries()) {
+    const auto& [analysis, clock_path, edge, delay_kind, object_kind, object_name, increment] = key;
+    SdcDerateDelayKind mapped_delay = SdcDerateDelayKind::kCell;
+    switch (delay_kind) {
+      case ista::DerateDelay::kCell:
+        mapped_delay = SdcDerateDelayKind::kCell;
+        break;
+      case ista::DerateDelay::kNet:
+        mapped_delay = SdcDerateDelayKind::kNet;
+        break;
+      case ista::DerateDelay::kCheck:
+        mapped_delay = SdcDerateDelayKind::kCheck;
+        break;
+      case ista::DerateDelay::kPeriod:
+      case ista::DerateDelay::kWidth:
+        continue;
+    }
+    SdcDerateObjectKind mapped_object = SdcDerateObjectKind::kDesign;
+    switch (object_kind) {
+      case ista::DerateObject::kDesign:
+        mapped_object = SdcDerateObjectKind::kDesign;
+        break;
+      case ista::DerateObject::kHierarchy:
+        mapped_object = SdcDerateObjectKind::kHierarchy;
+        break;
+      case ista::DerateObject::kLibCell:
+        mapped_object = SdcDerateObjectKind::kLibCell;
+        break;
+      case ista::DerateObject::kCell:
+        mapped_object = SdcDerateObjectKind::kCell;
+        break;
+      case ista::DerateObject::kNet:
+        mapped_object = SdcDerateObjectKind::kNet;
+        break;
+    }
+    data.timing_derates.push_back({.early = analysis == ista::AnalysisType::kMin,
+                                   .clock_path = clock_path,
+                                   .transition = transitionKind(edge),
+                                   .delay_kind = mapped_delay,
+                                   .object_kind = mapped_object,
+                                   .object_name = object_name,
+                                   .factor = factor,
+                                   .increment = increment});
+  }
   return data;
 }
 

@@ -81,6 +81,13 @@ enum class FastStaTimingCheckKind : std::uint8_t
   kHold
 };
 
+enum class FastStaCrprMode : std::uint8_t
+{
+  kSamePin,
+  kSameTransition,
+  kDisabled
+};
+
 struct FastStaClockNetRouteGeometry
 {
   std::string net_name = "";
@@ -328,6 +335,7 @@ struct FastStaTimingRelationFact
   bool asynchronous = false;
   bool output_delay = false;
   double adverse_clock_skew_ns = 0.0;
+  double crpr_ns = 0.0;
 };
 
 // For setup the late end is the launching clock, for hold it is the capturing

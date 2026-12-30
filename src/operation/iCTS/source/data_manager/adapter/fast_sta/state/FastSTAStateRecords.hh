@@ -53,6 +53,8 @@ struct FastStaStoredCheck
   bool clock_gating : 1;
   bool asynchronous : 1;
   bool output_delay : 1 = false;
+  bool launch_clock_pin_fall : 1 = false;
+  bool has_launch_clock_pin_transition : 1 = false;
   auto launchClock(const FastStaContext& context) const -> const std::string&;
   auto captureClock(const FastStaContext& context) const -> const std::string&;
   auto identity(const FastStaContext& context) const -> std::string;

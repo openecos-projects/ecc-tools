@@ -310,7 +310,9 @@ auto FastSTA::gateBypassFailsSkewChecks(const FastStaContext& context, std::span
     // Signal propagation can change which paths survive. The full check
     // requires this identity to survive, and for any path with the identity
     // these two clock waveforms determine its adverse skew.
-    const double skew = (check.setup ? 1.0 : -1.0) * (from.arrival_ns - to.arrival_ns);
+    const double crpr_ns = FastStaEvents::crpr(context, launch.clock, check.launch_clock, check.launch_edge, launch.edge, check.capture, check.capture_clock,
+                                               check.capture_edge, check.reference_edge, check.setup);
+    const double skew = (check.setup ? 1.0 : -1.0) * (from.arrival_ns - to.arrival_ns) - crpr_ns;
     if (skew > check.allowed_ns) {
       CTSLOG.info(Loc::current(), "Clock gate bypass skew witness: launch=", output.name(), ", capture=", capture.name(), ", skew_ns=", skew,
                   ", limit_ns=", check.allowed_ns);

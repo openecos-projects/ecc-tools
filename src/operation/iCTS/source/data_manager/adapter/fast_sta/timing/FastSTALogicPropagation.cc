@@ -225,7 +225,7 @@ auto ProposedDelta(const std::unordered_map<FastStaNodeId, double>& deltas, Fast
   const auto iter = deltas.find(node_id); return iter == deltas.end() ? 0.0 : iter->second;
 }
 namespace {
-auto mergeTimingPoint(FastStaTimingPoint& target, const FastStaTimingPoint& candidate, bool early, LogicAnalysis::PathTiming* paths) -> void
+auto mergeTimingPoint(FastStaTimingPoint& target, const FastStaTimingPoint& candidate, bool early, LogicAnalysis::LaunchMergeStore* merges) -> void
 {
   if (!candidate.valid) {
     return;
@@ -233,15 +233,15 @@ auto mergeTimingPoint(FastStaTimingPoint& target, const FastStaTimingPoint& cand
   const auto slew_improves = !target.valid || (early ? candidate.slew_ns < target.slew_ns : candidate.slew_ns > target.slew_ns); const auto slew_source = slew_improves ? candidate : target; const auto improves = !target.valid || (early ? candidate.arrival_ns < target.arrival_ns : candidate.arrival_ns > target.arrival_ns)
                         || (candidate.arrival_ns == target.arrival_ns && candidate.launch_node_id < target.launch_node_id);
   FastStaPointIndex window = 0U;
-  if (paths != nullptr && target.valid && FastStaEvents::sameTag(target, candidate) && target.launch_clock_node_id != kInvalidFastStaPointIndex
+  if (merges != nullptr && target.valid && FastStaEvents::sameTag(target, candidate) && target.launch_clock_node_id != kInvalidFastStaPointIndex
       && candidate.launch_clock_node_id != kInvalidFastStaPointIndex
       && (target.window != candidate.window || target.launch_clock_node_id != candidate.launch_clock_node_id)) {
-    const auto cost = [early](const auto& point) -> double { return (early ? 1.0 : -1.0) * (point.arrival_ns - point.launch_clock_arrival_ns); }; const double selected = cost(improves ? candidate : target); const auto ref = [](const auto& point) -> FastStaPointIndex { return point.window ? point.window : point.launch_clock_node_id; }; const CompactLaunchMerge merge{ref(target), ref(candidate), cost(target) - selected, cost(candidate) - selected}; const std::scoped_lock lock(paths->merge_mutex);
-    if (paths->merges.size() >= CompactLaunchMerge::kMerge) {
+    const auto cost = [early](const auto& point) -> double { return (early ? 1.0 : -1.0) * (point.arrival_ns - point.launch_clock_arrival_ns); }; const double selected = cost(improves ? candidate : target); const auto ref = [](const auto& point) -> FastStaPointIndex { return point.window ? point.window : point.launch_clock_node_id; }; const CompactLaunchMerge merge{ref(target), ref(candidate), cost(target) - selected, cost(candidate) - selected}; const std::scoped_lock lock(merges->mutex);
+    if (merges->merges.size() >= CompactLaunchMerge::kMerge) {
       throw std::length_error("FastSTA launch merge index overflow");
     }
-    window = CompactLaunchMerge::kMerge | static_cast<FastStaPointIndex>(paths->merges.size());
-    paths->merges.push_back(merge);
+    window = CompactLaunchMerge::kMerge | static_cast<FastStaPointIndex>(merges->merges.size());
+    merges->merges.push_back(merge);
   }
   if (improves) {
     target = candidate;
@@ -322,7 +322,7 @@ auto mergeLogicPoint(LogicAnalysis& analysis, FastStaNodeId node, FastStaTransit
     }
     const auto separate = [&](FastStaPointIndex id) -> bool { return id < analysis.distinct_launch_clocks.size() && analysis.distinct_launch_clocks[id]; }; return !keep_launch && !separate(point.launch_clock_node_id) && !separate(candidate.launch_clock_node_id);
   }; const bool distinct_tag = analysis.tagged && aggregate.valid && !same_tag(aggregate); const bool split = analysis.tagged && (distinct_tag || !analysis.tagStates(node, early).at(index).empty());
-  auto* paths = analysis.capture_paths_only && !analysis.electrical_pass ? analysis.path_timing.get() : nullptr;
+  auto* merges = analysis.track_launch_merges && !analysis.electrical_pass ? analysis.launch_merges.get() : nullptr;
   if (split) {
     auto& states = analysis.mutableTagStates(node, early).at(index);
     if (states.empty()) {
@@ -333,10 +333,10 @@ auto mergeLogicPoint(LogicAnalysis& analysis, FastStaNodeId node, FastStaTransit
     if (found == states.end()) {
       states.push_back(candidate);
     } else {
-      mergeTimingPoint(*found, candidate, early, paths);
+      mergeTimingPoint(*found, candidate, early, merges);
     }
   }
-  mergeTimingPoint(aggregate, candidate, early, split ? nullptr : paths);
+  mergeTimingPoint(aggregate, candidate, early, split ? nullptr : merges);
   if (compact) {
     analysis.setPoint(node, early, index, aggregate);
   }
@@ -375,6 +375,8 @@ auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<Fas
         point.launch_clock_node_id = FastStaPointIndexOf(node_id);
         point.launch_clock_arrival_ns = point.arrival_ns + ProposedDelta(clock_deltas, node_id);
         point.arrival_ns = point.launch_clock_arrival_ns + FastStaConstraints::phase(context, point.clockName(), point.launch_clock_transition);
+        point.launch_clock_pin_fall = (transition == FastStaTransition::kFall);
+        point.has_launch_clock_pin_transition = true;
         mergeLogicPoint(result, node_id, transition, std::move(point), early);
       }
     }
@@ -439,9 +441,13 @@ auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<Fas
           if (!driver.valid) {
             continue;
           }
+          const auto& launch_node = context.nodes.at(launch.output_node_id);
+          const double launch_gate_delay_ns = FastStaConstraints::applyDerate(
+              driver.gate_delay_ns, context, early, false, launch.clock_transition, SdcDerateDelayKind::kCell, launch_node.instName(),
+              launch_node.cellMaster().empty() ? context.symbol(launch.cell_master) : launch_node.cellMaster());
           transition_valid = true; auto timing = FastStaTimingPoint{
               .arrival_ns = clock_timing.arrival_ns + ProposedDelta(clock_deltas, launch.clock_node_id)
-                            + FastStaConstraints::phase(context, clock_timing.clockName(), clock_timing.launch_clock_transition) + driver.gate_delay_ns,
+                            + FastStaConstraints::phase(context, clock_timing.clockName(), clock_timing.launch_clock_transition) + launch_gate_delay_ns,
               .slew_ns = driver.driver_slew_ns,
               .launch_node_id = FastStaPointIndexOf(launch.output_node_id),
               .launch_clock_node_id = FastStaPointIndexOf(launch.clock_node_id),
@@ -456,6 +462,8 @@ auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<Fas
               .launch_clock_transition = clock_timing.launch_clock_transition,
               .driver_is_launch = true,
               .slew_driver_is_launch = true,
+              .launch_clock_pin_fall = (launch.clock_transition == FastStaTransition::kFall),
+              .has_launch_clock_pin_transition = true,
               .valid = true,
               .clock = clock_timing.clock,
           };
@@ -829,7 +837,11 @@ const auto propagateLogicTimingImpl = [](const FastStaContext& context, const Lo
                   return fail("logic_load_timing_unavailable:" + context.nodes.at(edge.to_node_id).name());
                 }
                 auto candidate = source;
-                candidate.arrival_ns += load.wire_delay_ns;
+                if (!result.includes(node_id)) {
+                  candidate.window = 0U;
+                }
+                candidate.arrival_ns += FastStaConstraints::applyDerate(load.wire_delay_ns, context, early, false, transition, SdcDerateDelayKind::kNet, {}, {},
+                                                                        net.name());
                 candidate.slew_ns = load.load_slew_ns;
                 candidate.stage_input_node_id = FastStaPointIndexOf(node_id);
                 mergeLogicPoint(result, edge.to_node_id, transition, std::move(candidate), early);
@@ -840,7 +852,11 @@ const auto propagateLogicTimingImpl = [](const FastStaContext& context, const Lo
                 return fail("logic_load_timing_unavailable:" + context.nodes.at(edge.to_node_id).name());
               }
               auto candidate = source;
-              candidate.arrival_ns += delay;
+              if (!result.includes(node_id)) {
+                candidate.window = 0U;
+              }
+              candidate.arrival_ns += FastStaConstraints::applyDerate(delay, context, early, false, transition, SdcDerateDelayKind::kNet, {}, {},
+                                                                      context.nets[edge.model_index].name());
               candidate.slew_ns = slew_snapshot == nullptr ? response_cache->load_slews[load_slot][analysis_index][index] : 0.0;
               candidate.stage_input_node_id = FastStaPointIndexOf(node_id);
               mergeLogicPoint(result, edge.to_node_id, transition, std::move(candidate), early);
@@ -926,7 +942,13 @@ const auto propagateLogicTimingImpl = [](const FastStaContext& context, const Lo
                   continue;
                 }
                 auto candidate = source;
-                candidate.arrival_ns += gate_delay_ns;
+                if (!result.includes(node_id)) {
+                  candidate.window = 0U;
+                }
+                const auto& target_node = context.nodes[target_node_id];
+                candidate.arrival_ns += FastStaConstraints::applyDerate(
+                    gate_delay_ns, context, early, false, input_transition, SdcDerateDelayKind::kCell, target_node.instName(),
+                    target_node.cellMaster().empty() ? context.symbol(timing_arc.cell_master) : target_node.cellMaster());
                 candidate.slew_ns = driver_slew_ns;
                 candidate.driver_model_index = FastStaPointIndexOf(edge.model_index);
                 candidate.driver_arc_variant_index = FastStaPointIndexOf(arc_index);

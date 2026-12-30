@@ -26,21 +26,17 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "FastSTATypes.hh"
 #include "liberty_model/FastSTACondition.hh"
 
 namespace icts {
 struct SdcObjectRef;
-}
-
-namespace icts {
 struct SdcClockDecl;
-}
-
-namespace icts {
 enum class SdcTransition;
-}
+enum class SdcDerateDelayKind : std::uint8_t;
+}  // namespace icts
 
 namespace icts {
 
@@ -60,6 +56,10 @@ class FastStaConstraints
   static auto period(const FastStaContext& context, const std::string& name) -> double;
   static auto phase(const FastStaContext& context, const std::string& name, FastStaTransition transition) -> double;
   static auto isPropagated(const FastStaContext& context, const std::string& name) -> bool;
+  static auto derate(const FastStaContext& context, bool early, bool clock_path, FastStaTransition transition, SdcDerateDelayKind kind,
+                     std::string_view instance = {}, std::string_view lib_cell = {}, std::string_view net = {}) -> double;
+  static auto applyDerate(double nominal, const FastStaContext& context, bool early, bool clock_path, FastStaTransition transition, SdcDerateDelayKind kind,
+                          std::string_view instance = {}, std::string_view lib_cell = {}, std::string_view net = {}) -> double;
 };
 
 }  // namespace icts

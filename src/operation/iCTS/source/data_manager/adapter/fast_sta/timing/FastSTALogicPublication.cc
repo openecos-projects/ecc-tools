@@ -111,7 +111,8 @@ auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion&
 auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const std::vector<FastStaNodeId>* changed_launch_clocks,
                         std::span<FastStaClockPathCapture> path_limits, bool compact_checks) -> LogicAnalysis
 {
-  if (!path_limits.empty() || (changed_launch_clocks == nullptr && !context.logic_tags_valid)) {
+  if (!path_limits.empty() || (changed_launch_clocks == nullptr && !context.logic_tags_valid)
+      || (context.has_reconvergent_crpr_winners && FastStaEvents::hasClockCrprDivergence(context))) {
     return AnalyzeLogic(context, {}, path_limits, compact_checks);
   }
   const auto propagation_start = std::chrono::steady_clock::now();
@@ -488,10 +489,24 @@ auto publishLogicRows(FastStaContext& context, LogicAnalysis& analysis, bool com
     if (!dense && !compact) {
       context.logic_timing.early[node_id] = std::move(analysis.mutableStates(node_id, true));
       context.logic_timing.late[node_id] = std::move(analysis.mutableStates(node_id, false));
+      for (auto& pt : context.logic_timing.early[node_id]) {
+        pt.window = 0U;
+      }
+      for (auto& pt : context.logic_timing.late[node_id]) {
+        pt.window = 0U;
+      }
     }
     if (analysis.tagged) {
       FastStaNodeLogicTags tags{analysis.takeTagStates(node_id, true), analysis.takeTagStates(node_id, false)};
       if (tags.early.hasValue() || tags.late.hasValue()) {
+        for (std::size_t e = 0U; e < 2U; ++e) {
+          for (auto& pt : tags.early.at(e)) {
+            pt.window = 0U;
+          }
+          for (auto& pt : tags.late.at(e)) {
+            pt.window = 0U;
+          }
+        }
         tag_batches.at(static_cast<std::size_t>(omp_get_thread_num())).emplace_back(node_id, std::move(tags));
       }
     }
@@ -528,6 +543,8 @@ auto publishLogicRows(FastStaContext& context, LogicAnalysis& analysis, bool com
 
 void PendingLogicPublication::apply(FastStaContext& context) &&
 {
+  const bool clear_windows = analysis.track_launch_merges;
+  analysis.launch_merges.reset();
   if (analysis.baseline != nullptr) {
     const bool compact = analysis.compact_publication;
     const bool dense = analysis.dense_publication;
@@ -535,16 +552,49 @@ void PendingLogicPublication::apply(FastStaContext& context) &&
       context.logic_timing = {};
     } else if (dense) {
       context.logic_timing = std::move(static_cast<LogicTimingBuffers&>(analysis));
+      if (clear_windows) {
+        for (auto& edges : context.logic_timing.early) {
+          for (auto& pt : edges) {
+            pt.window = 0U;
+          }
+        }
+        for (auto& edges : context.logic_timing.late) {
+          for (auto& pt : edges) {
+            pt.window = 0U;
+          }
+        }
+      }
     } else if (context.logic_timing.early.size() < context.nodes.size()) {
       context.logic_timing.resize(context.nodes.size());
     }
     publishLogicRows(context, analysis, compact, dense);
   }
   context.logic_tags_valid = true;
+  context.has_reconvergent_crpr_winners = analysis.has_reconvergent_crpr_winners;
   context.timing_relations = std::move(analysis.relations);
   context.stored_checks = std::move(analysis.stored_checks);
   context.timing_relation_seeds = std::move(seeds);
   if (analysis.compact_publication) {
+    if (clear_windows && analysis.path_timing) {
+      for (std::size_t b = 0U; b < analysis.path_timing->points.blockCount(); ++b) {
+        if (analysis.path_timing->points.hasBlock(b)) {
+          for (auto& row : analysis.path_timing->points.block(b)) {
+            row.windows.fill(0U);
+          }
+        }
+      }
+      for (std::size_t b = 0U; b < analysis.path_timing->waveforms.blockCount(); ++b) {
+        if (analysis.path_timing->waveforms.hasBlock(b)) {
+          for (auto& row : analysis.path_timing->waveforms.block(b)) {
+            for (auto& edges : row) {
+              for (auto& pt : edges) {
+                pt.window = 0U;
+              }
+            }
+          }
+        }
+      }
+    }
     analysis.baseline = nullptr;
     analysis.tagged_early = {};
     analysis.tagged_late = {};

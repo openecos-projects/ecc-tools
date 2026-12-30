@@ -137,13 +137,6 @@ auto sourceLatency(const FastStaContext& context, const FastStaNode& node, bool 
   return declaration->source_latency_ns.at(analysis).at(edge);
 }
 
-auto deratedDelay(const FastStaContext& context, std::size_t analysis, std::size_t edge, double nominal, bool clock_path) -> double
-{
-  const auto& factors = clock_path ? context.constraints.clock_path_derate : context.constraints.data_path_derate;
-  const auto factor = factors.at(analysis).at(edge);
-  return factor == 1.0 ? nominal : nominal + (factor - 1.0) * std::abs(nominal);
-}
-
 auto findBufferOutputNodes(const FastStaContext& context, FastStaNodeId input_node_id, const FastStaNode& input_node) -> FastStaClockOutputIds
 {
   FastStaClockOutputIds outputs;
@@ -332,7 +325,9 @@ auto propagateBufferOutput(FastStaContext& context, FastStaNodeId output_node_id
               out_candidate.launch_clock_node_id = FastStaPointIndexOf(output_node_id);
               out_target_source_index = transition_index;
             }
-            out_candidate.arrival_ns += deratedDelay(context, analysis_index, transition_index, out_driver.gate_delay_ns, true);
+            out_candidate.arrival_ns += FastStaConstraints::applyDerate(
+                out_driver.gate_delay_ns, context, analysis_index == 0U, true, input_transition, SdcDerateDelayKind::kCell, output_node.instName(),
+                output_node.cellMaster());
             out_candidate.slew_ns = out_driver.driver_slew_ns;
             out_candidate.driver_arc_variant_index = FastStaPointIndexOf(arc_index);
             out_candidate.driver_input_slew_ns = input_timing.slew_ns;
@@ -479,7 +474,8 @@ auto propagateNetLoads(FastStaContext& context, FastStaNet& net, std::vector<Fas
           return false;
         }
         out_timing = driver_timing;
-        out_timing.arrival_ns += deratedDelay(context, analysis_index, transition_index, load_timing.wire_delay_ns, true);
+        out_timing.arrival_ns += FastStaConstraints::applyDerate(load_timing.wire_delay_ns, context, analysis_index == 0U, true, transition,
+                                                                 SdcDerateDelayKind::kNet, {}, {}, net.name());
         out_timing.slew_ns = std::max(0.0, load_timing.load_slew_ns);
         out_timing.stage_input_node_id = FastStaPointIndexOf(net.driver_node_id);
         return true;
