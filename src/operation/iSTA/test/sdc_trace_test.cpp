@@ -227,6 +227,9 @@ void testUnsupportedCommand()
 // rejects the command (verdict NOT_CHECKED is computed by the comparator).
 void testEmptySelector()
 {
+  const auto removal = run("remove_propagated_clock [get_clocks does_not_exist]", false);
+  expectRecord(removal, 0, 1, "remove_propagated_clock", trace_status::kRejected, trace_reason::kEmptyMatch);
+  require(recordAt(removal, 0).resolved_count == 0, "empty removal did not record zero matches");
   const SdcTrace trace = run("set_input_delay 0.5 -clock master_clk [get_ports does_not_exist]", false);
   require(trace.records.size() == 1, "F4 must produce exactly one record");
   expectRecord(trace, 0, 1, "set_input_delay", trace_status::kRejected, trace_reason::kEmptyMatch);

@@ -123,15 +123,12 @@ unsigned TclRemoveClockUncertainty::exec()
       if (remove_hold)
         clock.set_hold_uncertainty(0.0);
     } else {
-      auto found = database.sdc().clockPinConstraints().find(name);
-      if (found == database.sdc().clockPinConstraints().end())
-        continue;
-      for (auto& [selector, value] : found->second) {
+      database.sdc().editClockPinConstraints(name, [&](const std::string&, ClockPinConstraint& value) {
         if (remove_setup)
           value.setup_uncertainty.reset();
         if (remove_hold)
           value.hold_uncertainty.reset();
-      }
+      });
     }
   }
   return 1;

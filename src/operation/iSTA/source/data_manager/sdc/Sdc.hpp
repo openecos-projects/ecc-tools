@@ -178,6 +178,19 @@ class Sdc
     return resolve_clock_uncertainty_value(from_clock, from_trans_type, to_clock, to_trans_type, analysis_type).value_or(0.0);
   }
   // Definition/edit operations use this Sdc instance; no interpreter or session lookup.
+  template <typename Edit>
+  void editClockPinConstraints(const std::string& pin, Edit edit)
+  {
+    auto found = _clock_pin_constraints.find(pin);
+    if (found == _clock_pin_constraints.end())
+      return;
+    auto& selectors = found->second;
+    for (auto& [selector, value] : selectors)
+      edit(selector, value);
+    std::erase_if(selectors, [](const auto& entry) { return entry.second.empty(); });
+    if (selectors.empty())
+      _clock_pin_constraints.erase(found);
+  }
   std::map<std::string, std::map<std::string, ClockPinConstraint>>& clockPinConstraints() { return _clock_pin_constraints; }
   const std::map<std::string, std::map<std::string, ClockPinConstraint>>& clockPinConstraints() const { return _clock_pin_constraints; }
   void clearConstraints();

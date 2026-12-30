@@ -69,6 +69,7 @@ using ClockSourceLatency = EnumTable<double, AnalysisType, ClockVariation, Trans
 // Explicit pin/port annotations; an empty clock selector in Sdc means all clocks.
 struct ClockPinConstraint
 {
+  bool empty() const { return !propagated.has_value() && source_latency.empty() && network_latency.empty() && !setup_uncertainty && !hold_uncertainty; }
   std::optional<bool> propagated;
   ClockSourceLatency source_latency;
   AnalysisEdgeValues network_latency;

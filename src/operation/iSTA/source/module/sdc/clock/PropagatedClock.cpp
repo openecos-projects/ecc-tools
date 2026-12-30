@@ -51,12 +51,14 @@ unsigned TclSetPropagatedClock::exec()
       clock.set_is_propagated(true);
       clock.clear_network_latency();
     } else {
-      auto& selectors = database.sdc().clockPinConstraints()[name];
-      selectors[""].propagated = true;
-      for (auto& [selector, value] : selectors) {
-        value.propagated = true;
+      // Pin propagation applies to every clock. Scoped entries inherit it until a new network latency overrides it.
+      auto& sdc = database.sdc();
+      sdc.clockPinConstraints()[name][""].propagated = true;
+      sdc.editClockPinConstraints(name, [](const std::string& selector, ClockPinConstraint& value) {
+        if (!selector.empty())
+          value.propagated.reset();
         value.network_latency.clear();
-      }
+      });
     }
     applied = true;
   }

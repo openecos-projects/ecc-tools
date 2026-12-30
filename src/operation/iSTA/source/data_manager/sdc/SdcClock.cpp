@@ -365,6 +365,8 @@ void Sdc::removeClockReferences(const std::string& name)
     constraint.removeClock(name);
   for (auto& [pin, selectors] : _clock_pin_constraints)
     selectors.erase(name);
+  std::erase_if(_port_constraint_map, [](const auto& entry) { return entry.second.empty(); });
+  std::erase_if(_clock_pin_constraints, [](const auto& entry) { return entry.second.empty(); });
   _electrical_limits.removeClock(name);
 }
 }  // namespace ista
