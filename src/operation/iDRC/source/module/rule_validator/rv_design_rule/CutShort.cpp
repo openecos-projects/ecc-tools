@@ -40,16 +40,23 @@ void RuleValidator::verifyCutShort(RVCluster& rv_cluster)
       if (cut_data.isEnv) {
         continue;
       }
-      GTLRectInt curr_cut_gtl_rect = cut_data.rect;
-      PlanarRect cut_rect = DRCUTIL.convertToPlanarRect(curr_cut_gtl_rect);
+      const PlanarRect cut_rect = DRCUTIL.convertToPlanarRect(cut_data.rect);
       std::vector<CutData> overlap_cut_list;
       rv_layer_data.queryCuts(cut_data.rect, std::back_inserter(overlap_cut_list));
       for (const CutData& overlap_cut_data : overlap_cut_list) {
-        if (overlap_cut_data.net_idx > cut_data.net_idx) {
+        // Only deduplicate symmetric result-vs-result pairs; never skip result-vs-env by net_idx.
+        if (!overlap_cut_data.isEnv && overlap_cut_data.net_idx > cut_data.net_idx) {
           continue;
         }
-        PlanarRect env_rect = DRCUTIL.convertToPlanarRect(overlap_cut_data.rect);
-        if (cut_data.net_idx == overlap_cut_data.net_idx && cut_rect == env_rect) {
+        // Exempt valid same-net overlapping cuts while keeping net_idx == -1 obstructions non-exempt.
+        if (cut_data.net_idx >= 0 && cut_data.net_idx == overlap_cut_data.net_idx) {
+          continue;
+        }
+        const PlanarRect env_rect = DRCUTIL.convertToPlanarRect(overlap_cut_data.rect);
+        if (!DRCUTIL.isClosedOverlap(cut_rect, env_rect)) {
+          continue;
+        }
+        if (!overlap_cut_data.isEnv && cut_data.net_idx == overlap_cut_data.net_idx && cut_rect == env_rect) {
           continue;
         }
         Violation violation;
