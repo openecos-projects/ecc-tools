@@ -15,8 +15,6 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-#include "common/TimingValues.hpp"
-
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -26,6 +24,7 @@
 #include <vector>
 
 #include "common/AnalysisType.hpp"
+#include "common/TimingValues.hpp"
 #include "common/TransType.hpp"
 
 namespace ista {
@@ -138,6 +137,7 @@ class TimingPortConstraint
   double get_input_delay_min() const { return delaySummary(_input_delay_list, AnalysisType::kMin).value_or(0.0); }
   double get_output_delay_max() const { return delaySummary(_output_delay_list, AnalysisType::kMax).value_or(0.0); }
   double get_output_delay_min() const { return delaySummary(_output_delay_list, AnalysisType::kMin).value_or(0.0); }
+  const AnalysisEdgeValues& inputTransitions() const { return _input_transition_map; }
   double get_input_transition() const { return _input_transition; }
   double get_input_transition(AnalysisType analysis_type, TransType trans_type) const
   {
@@ -218,7 +218,8 @@ class TimingPortConstraint
     _driving_cell_map.clear();
     for (auto& [mode, edges] : _input_drive_type_map)
       for (auto edge : {TransType::kNone, TransType::kRise, TransType::kFall})
-        if (edges.contains(edge) && edges.at(edge) == TimingInputDriveType::kDrivingCell) edges.erase(edge);
+        if (edges.contains(edge) && edges.at(edge) == TimingInputDriveType::kDrivingCell)
+          edges.erase(edge);
     _input_transition = input_transition;
     _input_transition_map[analysis_type][trans_type] = input_transition;
     _input_drive_type_map[analysis_type][trans_type] = TimingInputDriveType::kInputTransition;

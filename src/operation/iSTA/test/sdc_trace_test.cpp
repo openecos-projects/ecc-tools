@@ -180,6 +180,49 @@ void testModelDump()
   require(!serialized.empty() && nlohmann::json::parse(serialized) == model, "model dump must round-trip through JSON");
 }
 
+void testRetainedSemantics()
+{
+  Database database;
+  auto& clock = database.sdc().get_clock_map()["generated"];
+  clock.set_master_clock_name("master");
+  clock.set_source_objects({"block:CK"});
+  clock.set_is_propagated(true);
+  clock.set_network_latency(AnalysisType::kMax, TransType::kFall, 0.0);
+  GeneratedClockDefinition definition;
+  definition.edges = {1., 3., 5.};
+  definition.edge_shifts = {0., 0.25, 0.};
+  definition.preinvert = true;
+  clock.set_generated_clock_definition(definition);
+  auto& exception = database.sdc().get_path_exception_list().emplace_back();
+  exception.set_type(TimingExceptionType::kMulticycle);
+  exception.set_setup_multiplier(3);
+  exception.set_setup_use_end_clock(false);
+  exception.set_hold_use_end_clock(true);
+  exception.set_from_trans_type(TransType::kRise);
+  exception.set_to_trans_type(TransType::kFall);
+
+  auto& input = database.sdc().get_port_constraint_map()["in"];
+  input.set_input_transition(AnalysisType::kMin, TransType::kFall, 0.25);
+  TimingDrivingCell driver;
+  driver.set_cell_name("BUF");
+  input.set_driving_cell(AnalysisType::kMax, TransType::kRise, driver);
+  const auto model = dumpSdcModel(database);
+  const auto& port = model.at("port_constraints").at("in");
+  require(port.at("input_transitions").at("min").at("fall") == 0.25, "fall transition lost");
+  require(port.at("driving_cells").at(0).at("cell") == "BUF", "driving cell lost");
+  const auto& kept = model.at("clocks").at("generated");
+  require(kept.at("source_objects").at(0) == "block:CK" && kept.at("propagated") == true, "clock boundary lost");
+  const auto& latency = kept.at("network_latency").at("max");
+  require(latency.at("fall") == 0.0 && !latency.contains("rise"), "explicit zero and unset latency were conflated");
+  const auto& generated = kept.at("generated");
+  require(generated.at("preinvert") == true && generated.at("edges") == *definition.edges && generated.at("edge_shifts") == *definition.edge_shifts,
+          "generated clock edge mapping lost");
+  require(generated.at("duty_cycle").is_null(), "missing duty cycle acquired a value");
+  const auto& path = model.at("path_exceptions").at(0);
+  require(path.at("setup_use_end_clock") == false && path.at("hold_use_end_clock") == true, "multicycle clock selection lost");
+  require(path.at("from_trans") == "rise" && path.at("to_trans") == "fall", "exception edge selection lost");
+}
+
 // Trace JSON: the projection the Python harness parses (plan P2). Asserts the
 // two facts a consumer must not confuse - mode is normal, and resolved_count
 // distinguishes "captured 0" (EMPTY_MATCH) from "not captured" (null).
@@ -442,6 +485,7 @@ int main()
     testEmptySelector();
     testPartialApplication();
     testModelDump();
+    testRetainedSemantics();
     testTraceJson();
     testFalseIfBranch();
     testReturnStopsTheFile();
