@@ -311,6 +311,13 @@ void testReturnStopsTheFile()
 
 void testExecutionBoundaries()
 {
+  for (const auto* group : {"{}", "[get_clocks missing]"}) {
+    const auto before = STADM.getDatabase().sdc().get_clock_group_list().size();
+    const auto rejected = run(std::string("set_clock_groups -asynchronous -group [get_clocks master_clk] -group ") + group, false);
+    expectRecord(rejected, 0, 1, "set_clock_groups", trace_status::kRejected, trace_reason::kEmptyMatch);
+    require(STADM.getDatabase().sdc().get_clock_group_list().size() == before, "partial group survived rejection");
+    require(recordAt(rejected, 0).resolved_count == 0, "empty clock group lost its selector count");
+  }
   const auto multiple = runFile("set_input_delay 0.5 -clock [get_clocks master_clk] [get_ports missing]\n");
   expectRecord(multiple, 0, 1, "set_input_delay", trace_status::kRejected, trace_reason::kEmptyMatch);
   require(recordAt(multiple, 0).resolved_count == 0, "failed port selection lost after clock query");
