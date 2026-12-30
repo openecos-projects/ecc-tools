@@ -103,6 +103,20 @@ class PhysicalGraph
     _net_routing_graph_list.emplace_back();
     return net_id;
   }
+  int32_t addUnconnectedPin(int32_t owner) { return addInternalConductor(owner, false); }
+  int32_t addPassiveOverlay(int32_t owner) { return addInternalConductor(owner, true); }
+  int32_t findTerminalOwner(const std::string& terminal) const
+  {
+    if (_obs_instance_id_map.empty() || terminal.starts_with("PIN/")) {
+      return -1;
+    }
+    const auto split = terminal.rfind('/');
+    if (split == std::string::npos) {
+      return -1;
+    }
+    auto it = _obs_instance_id_map.find(std::string_view(terminal).substr(0, split));
+    return it == _obs_instance_id_map.end() ? -1 : it->second;
+  }
   void reserveNetNum(size_t net_num)
   {
     _net_id_map.reserve(net_num);
@@ -181,7 +195,7 @@ class PhysicalGraph
     std::vector<std::string> net_name_list;
     net_name_list.reserve(component_iter->second.size());
     for (int32_t net_id : component_iter->second) {
-      if (net_id >= 0 && net_id < static_cast<int32_t>(_net_name_list.size())) {
+      if (net_id >= 0 && net_id < static_cast<int32_t>(_net_name_list.size()) && !_net_routing_graph_list[net_id].is_internal_conductor()) {
         net_name_list.push_back(_net_name_list[net_id]);
       }
     }
@@ -259,6 +273,17 @@ class PhysicalGraph
   }
 
  private:
+  // Internal conductors have no lookup name and never enter the logical net map.
+  int32_t addInternalConductor(int32_t owner, bool passive)
+  {
+    const int32_t id = static_cast<int32_t>(_net_name_list.size());
+    _net_name_list.emplace_back();
+    auto& routing = _net_routing_graph_list.emplace_back();
+    routing.set_conductor_owner(owner);
+    routing.set_passive_overlay(passive);
+    return id;
+  }
+
   // Only the compatibility getters materialize the full map. Production checks use the per-net index.
   void materializeTerminalComponentMap() const
   {
@@ -291,7 +316,12 @@ class PhysicalGraph
   std::set<std::string> _io_supply_terminal_set;
   std::unordered_map<std::string, int32_t> _net_id_map;
   std::vector<std::string> _net_name_list;
-  std::unordered_map<std::string, int32_t> _obs_instance_id_map;
+  struct NameHash
+  {
+    using is_transparent = void;
+    size_t operator()(std::string_view name) const { return std::hash<std::string_view>{}(name); }
+  };
+  std::unordered_map<std::string, int32_t, NameHash, std::equal_to<>> _obs_instance_id_map;
   std::vector<std::string> _obs_instance_name_list;
   std::vector<ObstacleShape> _obstacle_shape_list;
   std::unordered_map<int32_t, std::vector<int32_t>> _component_net_id_map;

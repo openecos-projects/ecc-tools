@@ -40,6 +40,7 @@ class Database
   void set_netlist_data(NetlistData&& netlist_data) { _netlist_data = std::move(netlist_data); }
   void set_def_data(DefData&& def_data) { _def_data = std::move(def_data); }
   // function
+  void reconcileSupplies();
   void reset()
   {
     _netlist_data.reset();

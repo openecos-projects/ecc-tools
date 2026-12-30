@@ -44,6 +44,128 @@ struct RoutingCheckTask
   int32_t net_id = -1;
 };
 
+// A dense strip may still contain thousands of overlapping rectangles.
+// Sweep in X and index the Y endpoints. Each tree node keeps the longest
+// active reach among full covers, and among all entries in its subtree.
+void sweepDenseStrip(const std::vector<RoutingShape>& shapes, const std::vector<int32_t>& sorted, DisjointSet& graph)
+{
+  auto rect = [&](int32_t idx) -> const Shape& { return shapes[idx].get_shape(); };
+  std::vector<int32_t> endpoints;
+  endpoints.reserve(2 * sorted.size());
+  for (int32_t idx : sorted) {
+    endpoints.push_back(rect(idx).get_ll_y());
+    endpoints.push_back(rect(idx).get_ur_y());
+  }
+  endpoints = Utility::getSortedUniqueList(std::move(endpoints));
+  struct Interval
+  {
+    int32_t cover = -1;
+    int32_t farthest = -1;
+    bool joined = true;
+  };
+  std::vector<Interval> tree(4 * endpoints.size());
+  auto extend = [&](int32_t& previous, int32_t idx) {
+    if (previous < 0 || rect(previous).get_ur_x() < rect(idx).get_ur_x()) {
+      previous = idx;
+    }
+  };
+  // After a full cover all active entries in the subtree are connected.
+  // Only partial insertions invalidate that fact, at most twice per level.
+  auto join = [&](auto&& self, size_t node, int32_t idx) -> void {
+    auto& interval = tree[node];
+    const auto active = [&](int32_t prev) { return prev >= 0 && rect(prev).get_ur_x() >= rect(idx).get_ll_x(); };
+    if (!active(interval.farthest)) {
+      return;
+    }
+    graph.unite(interval.farthest, idx);
+    if (!interval.joined) {
+      if (active(interval.cover)) {
+        graph.unite(interval.cover, idx);
+      }
+      self(self, 2 * node, idx);
+      self(self, 2 * node + 1, idx);
+      interval.joined = true;
+    }
+  };
+  auto insert = [&](auto&& self, size_t node, size_t lo, size_t hi, int32_t idx) -> void {
+    auto& interval = tree[node];
+    const auto& box = rect(idx);
+    if (box.get_ll_y() <= endpoints[lo] && endpoints[hi] <= box.get_ur_y()) {
+      join(join, node, idx);
+      extend(interval.cover, idx);
+      interval.joined = true;
+    } else {
+      if (interval.cover >= 0 && rect(interval.cover).get_ur_x() >= box.get_ll_x()) {
+        graph.unite(interval.cover, idx);
+      }
+      interval.joined = false;
+      const size_t mid = (lo + hi) / 2;
+      if (box.get_ll_y() <= endpoints[mid]) {
+        self(self, node * 2, lo, mid, idx);
+      }
+      if (box.get_ur_y() >= endpoints[mid + 1]) {
+        self(self, node * 2 + 1, mid + 1, hi, idx);
+      }
+    }
+    extend(interval.farthest, idx);
+  };
+  for (int32_t idx : sorted) {
+    insert(insert, 1, 0, endpoints.size() - 1, idx);
+  }
+}
+
+void connectLayer(const std::vector<RoutingShape>& shapes, std::vector<int32_t>& indices, DisjointSet& graph)
+{
+  auto rect = [&](int32_t idx) -> const Shape& { return shapes[idx].get_shape(); };
+  constexpr size_t kStripSize = 512;
+  auto sweep = [&](std::vector<int32_t>& entries) {
+    std::sort(entries.begin(), entries.end(), [&](auto a, auto b) { return rect(a).get_ll_x() < rect(b).get_ll_x(); });
+    if (entries.size() > kStripSize) {
+      sweepDenseStrip(shapes, entries, graph);
+      return;
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const auto& first = rect(entries[i]);
+      for (size_t j = i + 1; j < entries.size() && rect(entries[j]).get_ll_x() <= first.get_ur_x(); ++j) {
+        const auto& second = rect(entries[j]);
+        if (first.get_ll_y() <= second.get_ur_y() && second.get_ll_y() <= first.get_ur_y()) {
+          graph.unite(entries[i], entries[j]);
+        }
+      }
+    }
+  };
+  if (indices.size() <= kStripSize) {
+    sweep(indices);
+    return;
+  }
+  int32_t lower = INT32_MAX, upper = INT32_MIN;
+  int64_t height_sum = 0;
+  for (auto idx : indices) {
+    const auto& box = rect(idx);
+    lower = std::min(lower, box.get_ll_y());
+    upper = std::max(upper, box.get_ur_y());
+    height_sum += static_cast<int64_t>(box.get_ur_y()) - box.get_ll_y();
+  }
+  const int64_t height = static_cast<int64_t>(upper) - lower + 1;
+  const int64_t avg = std::max<int64_t>(1, height_sum / static_cast<int64_t>(indices.size()));
+  const int64_t count = std::max<int64_t>(1, std::min<int64_t>((indices.size() + kStripSize - 1) / kStripSize, height / avg));
+  if (count == 1) {
+    sweep(indices);
+    return;
+  }
+  const int64_t step = (height + count - 1) / count;
+  auto strip = [&](int64_t y) { return (y - lower) / step; };
+  std::vector<std::vector<int32_t>> strips(count);
+  for (auto idx : indices) {
+    for (auto bin = strip(rect(idx).get_ll_y()); bin <= strip(rect(idx).get_ur_y()); ++bin) {
+      strips[bin].push_back(idx);
+    }
+  }
+  for (auto& entries : strips) {
+    sweep(entries);
+  }
+}
+
 }  // namespace
 
 struct RoutingChecker::RCModel
@@ -113,7 +235,13 @@ RoutingChecker::RCModel RoutingChecker::initRCModel()
     int32_t net_id = physical_graph.getNetId(net_name);
     const NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_id);
     if (net.get_terminal_name_list().size() <= 1 && (routing_graph == nullptr || !routing_graph->has_unmodeled_routing())) {
-      continue;
+      if (net.get_terminal_name_list().empty() || routing_graph == nullptr) {
+        continue;
+      }
+      const auto* ports = routing_graph->findTerminalPorts(net.get_terminal_name_list().front());
+      if (!ports || !ports->must_join_all_ports) {
+        continue;
+      }
     }
     task_list.push_back({&net_name, &net, routing_graph, net_id});
   }
@@ -186,79 +314,63 @@ RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const s
   }
   const std::vector<RoutingShape>& routing_shape_list = routing_graph->get_routing_shape_list();
   // Global components can prove connectivity only when no foreign net can bridge a local open.
-  if (!routing_graph->has_unmodeled_routing() && !driver_terminal_name.empty() && shape_comp_ids != nullptr
-      && shape_comp_ids->size() == routing_shape_list.size() && std::all_of(shape_comp_ids->begin(), shape_comp_ids->end(), [&](int32_t component_id) {
-           return component_id >= 0 && (static_cast<size_t>(component_id) >= is_short_component.size() || !is_short_component[component_id]);
-         })) {
-    int32_t driver_idx = routing_graph->findTerminalShapeIdx(driver_terminal_name);
-    if (driver_idx >= 0) {
-      int32_t driver_component = (*shape_comp_ids)[driver_idx];
-      if (std::all_of(terminal_name_list.begin(), terminal_name_list.end(), [&](const std::string& terminal_name) {
-            int32_t shape_idx = routing_graph->findTerminalShapeIdx(terminal_name);
-            return shape_idx >= 0 && (*shape_comp_ids)[shape_idx] == driver_component;
-          })) {
-        return {};
+  const bool use_global
+      = shape_comp_ids != nullptr && shape_comp_ids->size() == routing_shape_list.size()
+        && std::all_of(shape_comp_ids->begin(), shape_comp_ids->end(), [&](int32_t component_id) {
+             return component_id >= 0 && (static_cast<size_t>(component_id) >= is_short_component.size() || !is_short_component[component_id]);
+           });
+  const int32_t size = static_cast<int32_t>(routing_shape_list.size());
+  DisjointSet graph(use_global ? 0 : size);
+  if (!use_global) {
+    std::map<int32_t, std::vector<int32_t>> layers;
+    for (int32_t idx = 0; idx < size; ++idx) {
+      layers[routing_shape_list[idx].get_shape().get_layer_idx()].push_back(idx);
+    }
+    for (auto& [layer, indices] : layers) {
+      connectLayer(routing_shape_list, indices, graph);
+    }
+    for (const auto& [bottom, top] : routing_graph->get_via_shape_idx_pair_list()) {
+      if (bottom >= 0 && top >= 0 && bottom < size && top < size) {
+        graph.unite(bottom, top);
       }
     }
+    for (const auto& [name, indices] : routing_graph->get_terminal_shape_idx_map()) {
+      routing_graph->visitPorts(name, indices, [&](const auto& group) {
+        const auto first = NetRoutingGraph::getFirstValidShapeIdx(group, size);
+        for (int32_t idx : group) {
+          if (idx >= 0 && idx < size && idx != first) {
+            graph.unite(first, idx);
+          }
+        }
+      });
+    }
   }
-
-  DisjointSet graph(static_cast<int32_t>(routing_shape_list.size()));
-  std::map<int32_t, std::vector<int32_t>> layer_shape_idx_map;
-  for (int32_t shape_idx = 0; shape_idx < static_cast<int32_t>(routing_shape_list.size()); shape_idx++) {
-    layer_shape_idx_map[routing_shape_list[shape_idx].get_shape().get_layer_idx()].push_back(shape_idx);
-  }
-  for (auto& [layer_idx, shape_idx_list] : layer_shape_idx_map) {
-    (void) layer_idx;
-    std::sort(shape_idx_list.begin(), shape_idx_list.end(), [&routing_shape_list](const int32_t first_shape_idx, const int32_t second_shape_idx) {
-      const Shape& first_shape = routing_shape_list[first_shape_idx].get_shape();
-      const Shape& second_shape = routing_shape_list[second_shape_idx].get_shape();
-      if (first_shape.get_ll_x() != second_shape.get_ll_x()) {
-        return first_shape.get_ll_x() < second_shape.get_ll_x();
-      }
-      if (first_shape.get_ll_y() != second_shape.get_ll_y()) {
-        return first_shape.get_ll_y() < second_shape.get_ll_y();
-      }
-      return first_shape_idx < second_shape_idx;
-    });
-    std::vector<int32_t> active_shape_idx_list;
-    for (int32_t shape_idx : shape_idx_list) {
-      const Shape& shape = routing_shape_list[shape_idx].get_shape();
-      active_shape_idx_list.erase(std::remove_if(active_shape_idx_list.begin(), active_shape_idx_list.end(),
-                                                 [&routing_shape_list, &shape](const int32_t active_shape_idx) {
-                                                   return routing_shape_list[active_shape_idx].get_shape().get_ur_x() < shape.get_ll_x();
-                                                 }),
-                                  active_shape_idx_list.end());
-      for (int32_t active_shape_idx : active_shape_idx_list) {
-        if (isIntersected(routing_shape_list[active_shape_idx].get_shape(), shape)) {
-          graph.unite(active_shape_idx, shape_idx);
+  auto root = [&](int32_t idx) { return use_global ? (*shape_comp_ids)[idx] : graph.find(idx); };
+  auto visit_roots = [&](const std::string& name, const auto& visit) {
+    const auto& terminals = routing_graph->get_terminal_shape_idx_map();
+    if (auto it = terminals.find(name); it != terminals.end()) {
+      routing_graph->visitPorts(name, it->second, [&](const auto& group) {
+        const auto idx = NetRoutingGraph::getFirstValidShapeIdx(group, size);
+        visit(idx < 0 ? -1 : root(idx));
+      });
+    }
+  };
+  // Select a single driver component. Count a weak terminal once per
+  // candidate, even if several ports reach the same component.
+  int32_t driver_root = -1;
+  std::vector<int32_t> candidates;
+  if (!driver_terminal_name.empty()) {
+    visit_roots(driver_terminal_name, [&](int32_t id) {
+      if (id >= 0) {
+        if (driver_root < 0) {
+          driver_root = id;
+        } else if (id != driver_root) {
+          candidates.push_back(id);
         }
       }
-      active_shape_idx_list.push_back(shape_idx);
-    }
+    });
   }
-  for (auto& [bottom_shape_idx, top_shape_idx] : routing_graph->get_via_shape_idx_pair_list()) {
-    if (bottom_shape_idx >= 0 && top_shape_idx >= 0 && bottom_shape_idx < static_cast<int32_t>(routing_shape_list.size())
-        && top_shape_idx < static_cast<int32_t>(routing_shape_list.size())) {
-      graph.unite(bottom_shape_idx, top_shape_idx);
-    }
-  }
-  for (auto& [terminal_name, shape_idx_list] : routing_graph->get_terminal_shape_idx_map()) {
-    (void) terminal_name;
-    int32_t first_shape_idx = -1;
-    for (int32_t shape_idx : shape_idx_list) {
-      if (shape_idx < 0 || shape_idx >= static_cast<int32_t>(routing_shape_list.size())) {
-        continue;
-      }
-      if (first_shape_idx == -1) {
-        first_shape_idx = shape_idx;
-      } else {
-        graph.unite(first_shape_idx, shape_idx);
-      }
-    }
-  }
-
-  int32_t driver_root = getTerminalRoot(*routing_graph, driver_terminal_name, graph);
-  if (driver_terminal_name.empty() || driver_root == -1) {
+  if (driver_root < 0) {
     routing_check.net_name = net_name;
     routing_check.driver_terminal_name = driver_terminal_name;
     routing_check.disconnected_terminal_name_list = terminal_name_list;
@@ -268,17 +380,40 @@ RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const s
     return routing_check;
   }
 
-  std::unordered_set<int32_t> disconnected_root_set;
-  for (const std::string& terminal_name : terminal_name_list) {
-    if (terminal_name == driver_terminal_name) {
-      continue;
-    }
-    int32_t terminal_root = getTerminalRoot(*routing_graph, terminal_name, graph);
-    if (terminal_root == -1 || terminal_root != driver_root) {
-      routing_check.disconnected_terminal_name_list.push_back(terminal_name);
-      if (terminal_root != -1) {
-        disconnected_root_set.insert(terminal_root);
+  if (!candidates.empty()) {
+    std::unordered_map<int32_t, size_t> coverage;
+    for (const auto& name : terminal_name_list) {
+      std::set<int32_t> roots;
+      visit_roots(name, [&](int32_t id) { roots.insert(id); });
+      auto* ports = routing_graph->findTerminalPorts(name);
+      if (!ports || !ports->must_join_all_ports || roots.size() == 1) {
+        for (int32_t id : roots) {
+          ++coverage[id];
+        }
       }
+    }
+    for (int32_t id : candidates) {
+      if (coverage[id] > coverage[driver_root]) {
+        driver_root = id;
+      }
+    }
+  }
+
+  std::unordered_set<int32_t> disconnected_root_set;
+  for (const auto& name : terminal_name_list) {
+    const auto* ports = routing_graph->findTerminalPorts(name);
+    bool matched = false, missed = false;
+    visit_roots(name, [&](int32_t id) {
+      matched |= id == driver_root;
+      missed |= id != driver_root;
+    });
+    if (!matched || (ports && ports->must_join_all_ports && missed)) {
+      routing_check.disconnected_terminal_name_list.push_back(name);
+      visit_roots(name, [&](int32_t id) {
+        if (id >= 0 && id != driver_root) {
+          disconnected_root_set.insert(id);
+        }
+      });
     }
   }
   if (routing_check.disconnected_terminal_name_list.empty()) {
@@ -293,23 +428,11 @@ RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const s
   routing_check.net_name = net_name;
   routing_check.driver_terminal_name = driver_terminal_name;
   for (int32_t shape_idx = 0; shape_idx < static_cast<int32_t>(routing_shape_list.size()); shape_idx++) {
-    if (LVSUTIL.exist(disconnected_root_set, graph.find(shape_idx))) {
+    if (disconnected_root_set.contains(root(shape_idx))) {
       routing_check.disconnected_shape_list.push_back(routing_shape_list[shape_idx].get_shape());
     }
   }
   return routing_check;
-}
-
-bool RoutingChecker::isIntersected(const Shape& first_shape, const Shape& second_shape)
-{
-  return first_shape.get_ll_x() <= second_shape.get_ur_x() && second_shape.get_ll_x() <= first_shape.get_ur_x()
-         && first_shape.get_ll_y() <= second_shape.get_ur_y() && second_shape.get_ll_y() <= first_shape.get_ur_y();
-}
-
-int32_t RoutingChecker::getTerminalRoot(const NetRoutingGraph& routing_graph, const std::string& terminal_name, DisjointSet& graph)
-{
-  int32_t shape_idx = routing_graph.findTerminalShapeIdx(terminal_name);
-  return shape_idx >= 0 ? graph.find(shape_idx) : -1;
 }
 
 void RoutingChecker::checkShort(RCModel& rc_model)
@@ -338,6 +461,7 @@ void RoutingChecker::updateSummary(RCModel& rc_model)
     violation.set_shape_list(std::move(routing_check.disconnected_shape_list));
     rc_summary.violation_list.push_back(std::move(violation));
   }
+  std::unordered_set<int32_t> shorted_nets;
   for (int32_t component_id : rc_model.short_component_id_list) {
     std::vector<std::string> net_name_list = physical_graph.get_component_net_name_list(component_id);
     if (net_name_list.empty()) {
@@ -346,9 +470,22 @@ void RoutingChecker::updateSummary(RCModel& rc_model)
     Violation violation;
     violation.set_violation_type(ViolationType::kRoutingShort);
     violation.get_component_id_list().push_back(component_id);
+    for (const auto& name : net_name_list) {
+      shorted_nets.insert(physical_graph.getNetId(name));
+    }
     violation.set_related_net_name_list(LVSUTIL.getSortedUniqueList(std::move(net_name_list)));
     rc_summary.short_net_num++;
     rc_summary.violation_list.push_back(std::move(violation));
+  }
+  for (const auto& marker : physical_graph.get_short_marker_list()) {
+    if (marker.second_net_id < 0 && shorted_nets.insert(marker.first_net_id).second) {
+      Violation violation;
+      violation.set_violation_type(ViolationType::kRoutingShort);
+      violation.set_related_net_name_list({physical_graph.get_net_name(marker.first_net_id)});
+      violation.get_shape_list().push_back(marker.bounds);
+      rc_summary.short_net_num++;
+      rc_summary.violation_list.push_back(std::move(violation));
+    }
   }
 }
 

@@ -240,6 +240,10 @@ std::vector<LVSReporter::LVSConnectivitySummaryRow> LVSReporter::getConnectivity
   const auto& power_net_set = physical_graph.get_power_net_name_set();
   const auto& ground_net_set = physical_graph.get_ground_net_name_set();
 
+  const auto open_nets = getRoutingOpenNetNameSet();
+  std::unordered_set<int32_t> shorted_signal_nets;
+  using ShortPair = std::tuple<int32_t, int32_t, int32_t>;
+  std::set<ShortPair> power_pairs, ground_pairs;
   int64_t routing_short_num = 0;
   int64_t power_short_num = 0;
   int64_t ground_short_num = 0;
@@ -249,32 +253,45 @@ std::vector<LVSReporter::LVSConnectivitySummaryRow> LVSReporter::getConnectivity
     bool touches_power = power_net_set.contains(first_net) || (second_net != nullptr && power_net_set.contains(*second_net));
     bool touches_ground = ground_net_set.contains(first_net) || (second_net != nullptr && ground_net_set.contains(*second_net));
     bool has_signal_net = def_net_map.contains(first_net) || (second_net != nullptr && def_net_map.contains(*second_net));
+    const ShortPair pair{std::min(marker.first_net_id, marker.second_net_id), std::max(marker.first_net_id, marker.second_net_id), marker.obs_instance_id};
     if (touches_power) {
+      power_pairs.insert(pair);
       ++power_short_num;
     }
     if (touches_ground) {
+      ground_pairs.insert(pair);
       ++ground_short_num;
     }
     if (!touches_power && !touches_ground && has_signal_net) {
       ++routing_short_num;
+      if (def_net_map.contains(first_net) && !open_nets.contains(first_net)) {
+        shorted_signal_nets.insert(marker.first_net_id);
+      }
+      if (second_net && def_net_map.contains(*second_net) && !open_nets.contains(*second_net)) {
+        shorted_signal_nets.insert(marker.second_net_id);
+      }
     }
   }
 
   std::vector<LVSConnectivitySummaryRow> row_list;
   int64_t routing_total_num = static_cast<int64_t>(def_net_map.size());
-  int64_t routing_open_num = static_cast<int64_t>(getRoutingOpenNetNameSet().size());
+  int64_t routing_open_num = static_cast<int64_t>(open_nets.size());
+  // Keep the site count visible while bounding the deduction for repeated contacts.
+  const auto routing_deduction = std::min<int64_t>(routing_short_num, shorted_signal_nets.size());
+  const auto power_deduction = std::min<int64_t>(power_short_num, power_pairs.size());
+  const auto ground_deduction = std::min<int64_t>(ground_short_num, ground_pairs.size());
   addConnectivitySummaryRow(row_list, "Routing", routing_open_num, routing_short_num,
-                            std::max<int64_t>(routing_total_num - routing_open_num - routing_short_num, 0), routing_total_num);
+                            std::max<int64_t>(routing_total_num - routing_open_num - routing_deduction, 0), routing_total_num);
 
   int64_t power_total_num = static_cast<int64_t>(physical_graph.get_power_instance_pin_net_map().size());
   int64_t power_open_num = static_cast<int64_t>(getPowerOpenTerminalNameSet(ConnectType::kPower).size());
-  addConnectivitySummaryRow(row_list, "Power VDD", power_open_num, power_short_num, std::max<int64_t>(power_total_num - power_open_num - power_short_num, 0),
+  addConnectivitySummaryRow(row_list, "Power VDD", power_open_num, power_short_num, std::max<int64_t>(power_total_num - power_open_num - power_deduction, 0),
                             power_total_num);
 
   int64_t ground_total_num = static_cast<int64_t>(physical_graph.get_ground_instance_pin_net_map().size());
   int64_t ground_open_num = static_cast<int64_t>(getPowerOpenTerminalNameSet(ConnectType::kGround).size());
   addConnectivitySummaryRow(row_list, "Power VSS", ground_open_num, ground_short_num,
-                            std::max<int64_t>(ground_total_num - ground_open_num - ground_short_num, 0), ground_total_num);
+                            std::max<int64_t>(ground_total_num - ground_open_num - ground_deduction, 0), ground_total_num);
   return row_list;
 }
 

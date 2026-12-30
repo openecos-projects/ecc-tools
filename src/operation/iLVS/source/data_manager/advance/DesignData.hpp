@@ -31,7 +31,10 @@ class DesignData
   std::string& get_design_name() { return _design_name; }
   std::vector<std::string>& get_io_terminal_name_list() { return _io_terminal_name_list; }
   std::unordered_map<std::string, ConnectType>& get_terminal_connect_type_map() { return _terminal_connect_type_map; }
+  std::unordered_map<std::string, ConnectType>& get_pg_net_type_map() { return _pg_net_type_map; }
   std::unordered_set<std::string>& get_instance_name_set() { return _instance_name_set; }
+  std::unordered_set<std::string>& get_passive_pad_terminal_name_set() { return _passive_pad_terminal_name_set; }
+  std::unordered_set<std::string>& get_physical_only_instance_name_set() { return _physical_only_instance_name_set; }
   std::unordered_map<std::string, std::string>& get_instance_master_map() { return _instance_master_map; }
   std::unordered_map<std::string, std::string>& get_pg_terminal_net_map() { return _pg_terminal_net_map; }
   std::unordered_map<std::string, Net>& get_net_map() { return _net_map; }
@@ -39,7 +42,10 @@ class DesignData
   const std::string& get_design_name() const { return _design_name; }
   const std::vector<std::string>& get_io_terminal_name_list() const { return _io_terminal_name_list; }
   const std::unordered_map<std::string, ConnectType>& get_terminal_connect_type_map() const { return _terminal_connect_type_map; }
+  const std::unordered_map<std::string, ConnectType>& get_pg_net_type_map() const { return _pg_net_type_map; }
   const std::unordered_set<std::string>& get_instance_name_set() const { return _instance_name_set; }
+  const std::unordered_set<std::string>& get_passive_pad_terminal_name_set() const { return _passive_pad_terminal_name_set; }
+  const std::unordered_set<std::string>& get_physical_only_instance_name_set() const { return _physical_only_instance_name_set; }
   const std::unordered_map<std::string, std::string>& get_instance_master_map() const { return _instance_master_map; }
   const std::unordered_map<std::string, std::string>& get_pg_terminal_net_map() const { return _pg_terminal_net_map; }
   const std::unordered_map<std::string, Net>& get_net_map() const { return _net_map; }
@@ -49,6 +55,8 @@ class DesignData
   // function
   void normalize()
   {
+    // Both instance sets already contain the same collision-checked names
+    // from the design wrapper and are unique by construction.
     _io_terminal_name_list = LVSUTIL.getSortedUniqueList(std::move(_io_terminal_name_list));
     for (auto& [net_name, net] : _net_map) {
       (void) net_name;
@@ -60,7 +68,10 @@ class DesignData
     _design_name.clear();
     _io_terminal_name_list.clear();
     _terminal_connect_type_map.clear();
+    _pg_net_type_map.clear();
     _instance_name_set.clear();
+    _passive_pad_terminal_name_set.clear();
+    _physical_only_instance_name_set.clear();
     _instance_master_map.clear();
     _pg_terminal_net_map.clear();
     _net_map.clear();
@@ -70,7 +81,10 @@ class DesignData
   std::string _design_name;
   std::vector<std::string> _io_terminal_name_list;
   std::unordered_map<std::string, ConnectType> _terminal_connect_type_map;
+  std::unordered_map<std::string, ConnectType> _pg_net_type_map;
   std::unordered_set<std::string> _instance_name_set;
+  std::unordered_set<std::string> _passive_pad_terminal_name_set;
+  std::unordered_set<std::string> _physical_only_instance_name_set;
   std::unordered_map<std::string, std::string> _instance_master_map;
   std::unordered_map<std::string, std::string> _pg_terminal_net_map;
   std::unordered_map<std::string, Net> _net_map;

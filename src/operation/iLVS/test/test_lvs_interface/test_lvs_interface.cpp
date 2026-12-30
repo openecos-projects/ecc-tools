@@ -27,6 +27,7 @@
 #include "IdbViaMaster.h"
 #include "LVSHeader.hpp"
 #include "LVSInterface.hpp"
+#include "LVSReporter.hpp"
 #include "NetlistData.hpp"
 #include "PDNChecker.hpp"
 #include "RoutingChecker.hpp"
@@ -136,11 +137,685 @@ void checkSpecialNetUse()
   check(Type::kGround, "", false, Type::kGround);
   check(Type::kSignal, "", true, Type::kPower);
 }
+
+void checkSupplyViews()
+{
+  using Type = idb::IdbConnectType;
+  idb::IdbLayout layout;
+  auto* master = layout.get_cell_master_list()->set_cell_master("PLL_MACRO");
+  master->set_type(idb::CellMasterType::kBlock);
+  master->add_term("AVDD")->set_type(Type::kPower);
+  master->add_term("EN")->set_type(Type::kSignal);
+  auto* pad = layout.get_cell_master_list()->set_cell_master("PAD_SUPPLY");
+  pad->set_type(idb::CellMasterType::kPad);
+  pad->add_term("PAD")->set_type(Type::kSignal);
+  idb::IdbDesign reference(&layout), physical(&layout);
+  for (auto* design : {&reference, &physical}) {
+    auto* rail = design->createOrFindNet("analog", Type::kSignal);
+    auto* pll = design->createInstance("U1", master);
+    auto* supply_pad = design->createInstance("U2", pad);
+    assert(design->connectPinToNet(pll->get_pin_by_term("AVDD"), rail));
+    assert(design->connectPinToNet(supply_pad->get_pin("PAD"), rail));
+    auto* io = design->createOrFindIoPin("analog");
+    io->set_term()->set_name("analog");
+    io->get_term()->set_type(Type::kSignal);
+    assert(design->connectPinToNet(io, rail));
+    auto* passive = design->createInstance("U3", pad)->get_pin("PAD");
+    auto* ground = design->createOrFindIoPin("return_io");
+    ground->set_term()->set_name("return_io");
+    auto* power = design->createOrFindIoPin("power_io");
+    power->set_term()->set_name("power_io");
+    if (design == &physical) {
+      auto* special = design->createOrFindSpecialNet("return_path", Type::kGround);
+      assert(design->connectPinToSpecialNet(ground, special));
+      assert(design->connectPinToSpecialNet(passive, special));
+      assert(design->connectPinToNet(power, design->createOrFindNet("supply")));
+      design->createOrFindSpecialNet("control", Type::kPower);
+    } else {
+      auto* regular = design->createOrFindNet("return_path");
+      assert(design->connectPinToNet(ground, regular));
+      assert(design->connectPinToNet(passive, regular));
+      assert(design->connectPinToNet(power, design->createOrFindNet("supply", Type::kPower)));
+      assert(design->connectPinToNet(pll->get_pin("EN"), design->createOrFindNet("control")));
+    }
+  }
+  ilvs::DataManager::initInst();
+  ilvs::EntityChecker::initInst();
+  auto& db = LVSDM.getDatabase();
+  db.set_netlist_data(LVSI.wrapNetlistData(&reference));
+  db.set_def_data(LVSI.wrapDefData(&physical));
+  auto& nl = db.get_netlist_data();
+  auto& def = db.get_def_data();
+  assert(!nl.get_net_map().contains("analog") && !def.get_net_map().contains("analog"));
+  assert(nl.get_terminal_connect_type_map().at("PIN/analog") == ilvs::ConnectType::kPower);
+  assert(def.get_physical_graph().get_power_instance_pin_net_map().at("U2/PAD") == "analog");
+  assert(nl.get_net_map().contains("return_path") && def.get_net_map().contains("supply"));
+  LVSEC.check();
+  assert(nl.get_terminal_connect_type_map().at("PIN/return_io") == ilvs::ConnectType::kGround);
+  assert(nl.get_pg_terminal_net_map().at("U3/PAD") == "return_path");
+  assert(def.get_terminal_connect_type_map().at("PIN/power_io") == ilvs::ConnectType::kPower);
+  assert(def.get_physical_graph().get_power_net_name_set().contains("supply"));
+  const auto& ec = db.get_summary().ec_summary;
+  assert(ec.io_difference_num == 0 && ec.instance_difference_num == 0 && ec.net_difference_num == 1);
+  assert(ec.violation_list.front().get_net_name() == "NETLIST/control");
+  ilvs::EntityChecker::destroyInst();
+  ilvs::DataManager::destroyInst();
+}
+
+void checkPhysicalOnlyInstances()
+{
+  idb::IdbLayout layout;
+  layout.initDie(0, 0, 2000, 2000);
+  auto* metal = layout.get_layers()->set_layer("M1", "ROUTING");
+  auto* well = layout.get_layers()->set_layer("WELL", "MASTERSLICE");
+  auto* master = layout.get_cell_master_list()->set_cell_master("TAP_1");
+  master->set_type(idb::CellMasterType::kCoreWelltap);
+  master->set_width(100);
+  master->set_height(100);
+  for (const auto* name : {"VDD", "BODY"}) {
+    auto* term = master->add_term(name);
+    term->set_type(idb::IdbConnectType::kPower);
+    auto* box = term->add_port()->add_layer_shape();
+    box->set_layer(name == std::string_view("VDD") ? metal : well);
+    box->add_rect(0, 0, 100, 10);
+  }
+  auto* spacer = layout.get_cell_master_list()->set_cell_master("SPACER_1");
+  spacer->set_type(idb::CellMasterType::kCoreSpacer);
+  auto* active = layout.get_cell_master_list()->set_cell_master("MACRO_A");
+  active->set_type(idb::CellMasterType::kCore);
+  active->add_term("A")->set_type(idb::IdbConnectType::kSignal);
+  idb::IdbDesign reference(&layout), physical(&layout);
+  physical.createInstance(R"(tap\[0\])", master, idb::IdbInstanceType::kNetlist, idb::IdbPlacementStatus::kPlaced, idb::IdbOrient::kN_R0, 100, 100);
+  physical.createInstance("fill", spacer);
+  physical.createInstance("logic", active);
+  auto* supply = physical.createOrFindSpecialNet("VDD", idb::IdbConnectType::kPower);
+  supply->add_wildcard_instance_pin("VDD");
+  supply->add_wildcard_instance_pin("BODY");
+  ilvs::DataManager::initInst();
+  ilvs::EntityChecker::initInst();
+  auto& db = LVSDM.getDatabase();
+  db.set_def_data(LVSI.wrapDefData(&physical));
+  auto& def = db.get_def_data();
+  def.normalize();
+  assert(def.get_physical_only_instance_name_set() == std::unordered_set<std::string>({"tap[0]", "fill"}));
+  assert(!def.get_pg_terminal_net_map().contains("tap[0]/VDD") && !def.get_terminal_connect_type_map().contains("tap[0]/VDD"));
+  assert(def.get_physical_graph().get_power_instance_pin_net_map().contains("tap[0]/VDD"));
+  assert(def.get_physical_graph().get_non_routing_supply_pin_net_map().contains("tap[0]/BODY"));
+  assert(def.get_physical_graph().getNetRoutingGraph("VDD")->findTerminalShapeIdx("tap[0]/VDD") >= 0);
+  LVSEC.check();
+  const auto& ec = db.get_summary().ec_summary;
+  assert(ec.instance_difference_num == 1 && ec.def_instance_num == 1);
+  reference.createInstance("logic", active);
+  db.set_netlist_data(LVSI.wrapNetlistData(&reference));
+  LVSEC.check();
+  assert(ec.violation_list.empty() && ec.netlist_instance_num == 1 && ec.def_instance_num == 1);
+  reference.createInstance("tap[0]", master);
+  reference.createInstance("fill", spacer);
+  db.set_netlist_data(LVSI.wrapNetlistData(&reference));
+  LVSEC.check();
+  assert(ec.violation_list.empty() && ec.netlist_instance_num == 3 && ec.def_instance_num == 3);
+  idb::IdbDesign connected(&layout);
+  auto* signal = connected.createOrFindNet("data", idb::IdbConnectType::kSignal);
+  assert(connected.connectPinToNet(connected.createInstance("logic", active)->get_pin("A"), signal));
+  assert(connected.connectPinToNet(connected.createInstance("wired", master)->get_pin_by_term("VDD"), signal));
+  auto* inferred = connected.createOrFindNet("rail");
+  assert(connected.connectPinToNet(connected.createInstance("supply_only", master)->get_pin_by_term("VDD"), inferred));
+  const auto wrapped = LVSI.wrapDefData(&connected);
+  assert(wrapped.get_physical_only_instance_name_set() == std::unordered_set<std::string>{"supply_only"});
+  assert(wrapped.get_physical_graph().get_power_instance_pin_net_map().at("supply_only/VDD") == "rail");
+  ilvs::EntityChecker::destroyInst();
+  ilvs::DataManager::destroyInst();
+}
+
+void checkBoundaryAccess()
+{
+  idb::IdbLayout layout;
+  layout.initDie(0, 0, 2000, 2000);
+  layout.set_manufacture_grid(2);
+  auto* opening = layout.get_layers()->set_layer("WINDOW", "MASTERSLICE");
+  auto* other = layout.get_layers()->set_layer("COATING", "OVERLAP");
+  auto* metal = layout.get_layers()->set_layer("M1", "ROUTING");
+  assert(opening && other && metal);
+  auto* pad = layout.get_cell_master_list()->set_cell_master("PAD_SIG");
+  auto* cover = layout.get_cell_master_list()->set_cell_master("BONDPAD_COVER");
+  pad->set_type(idb::CellMasterType::kPad);
+  cover->set_type(idb::CellMasterType::kCoverBump);
+  for (auto* cell : {pad, cover}) {
+    cell->set_width(100);
+    cell->set_height(100);
+    auto* box = cell->add_term("PAD")->add_port()->add_layer_shape();
+    box->set_layer(opening);
+    box->add_rect(10, 10, 30, 30);
+  }
+  auto* internal = pad->add_term("CORE")->add_port()->add_layer_shape();
+  internal->set_layer(metal);
+  internal->add_rect(60, 60, 70, 70);
+  auto* cover_shape = cover->get_term_list().front()->get_port_list().front()->get_layer_shape().front();
+  ilvs::DataManager::initInst();
+  ilvs::RoutingChecker::initInst();
+  const auto check = [&](int cover_x, idb::IdbLayer* layer, int io_x, bool routed, int expected) {
+    idb::IdbDesign design(&layout);
+    auto* net = design.createOrFindNet("boundary");
+    auto* io = design.createOrFindIoPin("input");
+    io->set_term()->set_name("input");
+    io->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+    if (io_x >= 0) {
+      auto* box = new idb::IdbLayerShape();
+      box->set_layer(metal);
+      box->add_rect(io_x, 140, io_x + 5, 145);
+      io->get_port_box_list().push_back(box);
+    }
+    assert(design.connectPinToNet(io, net));
+    auto attach = [&](const char* name, idb::IdbCellMaster* master, int x) {
+      auto* inst = design.createInstance(name, master, idb::IdbInstanceType::kNetlist, idb::IdbPlacementStatus::kPlaced, idb::IdbOrient::kN_R0, x, 100);
+      assert(design.connectPinToNet(inst->get_pin("PAD"), net));
+    };
+    attach("U1", pad, 100);
+    if (cover_x >= 0) {
+      cover_shape->set_layer(layer);
+      attach("U2", cover, cover_x);
+    }
+    if (routed) {
+      auto* segment = net->get_wire_list()->add_wire()->add_segment();
+      segment->set_layer(metal);
+      segment->add_point(600, 600);
+      segment->add_point(700, 600);
+    }
+    auto& db = LVSDM.getDatabase();
+    db.set_def_data(LVSI.wrapDefData(&design));
+    ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+    const auto* routing = db.get_def_data().get_physical_graph().getNetRoutingGraph("boundary");
+    const auto& pins = routing->get_terminal_shape_idx_map();
+    assert(routing->get_routing_shape_list().at(pins.at("U1/PAD").front()).get_shape().get_layer_idx() < -1);
+    if (io_x < 0) {
+      assert(pins.at("PIN/input") == pins.at(cover_x >= 0 ? "U2/PAD" : "U1/PAD"));
+    }
+    LVSRC.check();
+    assert(db.get_summary().rc_summary.open_net_num == expected);
+  };
+  check(120, opening, -1, false, 0);
+  check(121, opening, -1, false, 1);
+  check(100, other, -1, false, 1);
+  check(-1, nullptr, 150, false, 0);
+  check(-1, nullptr, 202, false, 0);
+  check(-1, nullptr, 203, false, 1);
+  check(-1, nullptr, 1500, false, 1);
+  check(-1, nullptr, 150, true, 1);
+  ilvs::RoutingChecker::destroyInst();
+  ilvs::DataManager::destroyInst();
+}
+
+void checkPassiveOverlays()
+{
+  using Cell = idb::CellMasterType;
+  using Type = idb::IdbConnectType;
+  idb::IdbLayout layout;
+  layout.initDie(0, 0, 4000, 4000);
+  auto* bottom = layout.get_layers()->set_layer("M1", "ROUTING");
+  auto* cut = layout.get_layers()->set_layer("V12", "CUT");
+  auto* top = layout.get_layers()->set_layer("M2", "ROUTING");
+  auto* higher = layout.get_layers()->set_layer("M3", "ROUTING");
+  auto cell = [&](const char* name, Cell type) {
+    auto* master = layout.get_cell_master_list()->set_cell_master(name);
+    master->set_type(type);
+    master->set_width(200);
+    master->set_height(200);
+    return master;
+  };
+  auto obs = [](idb::IdbCellMaster* master, idb::IdbLayer* layer) {
+    auto* shape = master->add_obs(nullptr)->add_obs_layer(nullptr)->get_shape();
+    shape->set_layer(layer);
+    return shape;
+  };
+  auto pin = [](idb::IdbCellMaster* master, const char* name, Type type, idb::IdbLayer* layer) {
+    auto* term = master->add_term(name);
+    term->set_type(type);
+    auto* shape = term->add_port()->add_layer_shape();
+    shape->set_layer(layer);
+    shape->add_rect(60, 60, 140, 140);
+  };
+  auto* signal = cell("IO_SIG_PAD", Cell::kPad);
+  pin(signal, "PAD", Type::kSignal, bottom);
+  obs(signal, bottom)->add_rect(10, 10, 190, 190);
+  auto* power = cell("IO_PWR_PAD", Cell::kPadPower);
+  pin(power, "VDD", Type::kPower, bottom);
+  auto* ground = cell("IO_GND_PAD", Cell::kPadPower);
+  pin(ground, "VSS", Type::kGround, top);
+  auto* upper_pad = cell("IO_SIG_TOP", Cell::kPad);
+  pin(upper_pad, "PAD", Type::kSignal, top);
+  auto* single = cell("BOND_OVERLAY_1P", Cell::kPad);
+  obs(single, bottom)->add_rect(20, 20, 180, 180);
+  obs(single, top)->add_rect(20, 20, 180, 180);
+  auto* cuts = obs(single, cut);
+  for (int x = 25; x < 175; x += 2) {
+    for (int y = 25; y < 175; y += 2) {
+      cuts->add_rect(x, y, x + 1, y + 1);
+    }
+  }
+  auto* dual = cell("BOND_OVERLAY_2P", Cell::kPad);
+  dual->set_width(400);
+  for (int x : {0, 200}) {
+    obs(dual, bottom)->add_rect(x + 20, 20, x + 180, 180);
+    obs(dual, top)->add_rect(x + 20, 20, x + 180, 180);
+    obs(dual, cut)->add_rect(x + 90, 90, x + 110, 110);
+  }
+  auto* cover = cell("COVER_BUMP_1P", Cell::kCoverBump);
+  pin(cover, "BUMP", Type::kSignal, bottom);
+  obs(cover, bottom)->add_rect(60, 60, 140, 140);
+  obs(cover, cut)->add_rect(90, 90, 110, 110);
+  obs(cover, top)->add_rect(20, 20, 180, 180);
+  auto* via_cover = cell("COVER_VIA", Cell::kCover);
+  auto* via = layout.get_via_list()->add_via("VIA_1");
+  auto* via_master = via->get_instance();
+  via_master->set_type_fixed();
+  via_master->get_bottom_layer_shape()->set_layer(bottom);
+  via_master->get_bottom_layer_shape()->add_rect(-10, -10, 10, 10);
+  via_master->get_top_layer_shape()->set_layer(top);
+  via_master->get_top_layer_shape()->add_rect(-10, -10, 10, 10);
+  via->set_coordinate(100, 100);
+  via_cover->add_term("BUMP")->add_port()->add_via(via->clone());
+
+  ilvs::DataManager::initInst();
+  ilvs::RoutingChecker::initInst();
+  ilvs::LVSReporter::initInst();
+  auto& db = LVSDM.getDatabase();
+  char directory[] = "/tmp/test_lvs_overlay_XXXXXX";
+  const auto* output = mkdtemp(directory);
+  assert(output);
+  LVSDM.getConfig().lr_temp_directory_path = std::string(output) + "/";
+  auto place = [](idb::IdbDesign& design, const char* name, idb::IdbCellMaster* master, int x, const char* net = nullptr) {
+    const auto type = net ? idb::IdbInstanceType::kNetlist : idb::IdbInstanceType::kDist;
+    auto* inst = design.createInstance(name, master, type, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, x, 100);
+    if (net) {
+      auto* term = master->get_term_list().front();
+      auto* contact = inst->get_pin_by_term(term->get_name());
+      if (term->is_power() || term->is_ground()) {
+        assert(design.connectPinToSpecialNet(contact, design.createOrFindSpecialNet(net, term->get_type())));
+      } else {
+        assert(design.connectPinToNet(contact, design.createOrFindNet(net, Type::kSignal)));
+      }
+    }
+  };
+  auto check = [&](idb::IdbDesign& design, int routing, int vdd, int vss) -> const ilvs::PhysicalGraph& {
+    db.set_def_data(LVSI.wrapDefData(&design));
+    ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+    LVSRC.check();
+    const auto& graph = db.get_def_data().get_physical_graph();
+    const int shorts = routing || vdd || vss ? 1 : 0;
+    assert(graph.get_short_marker_list().size() == static_cast<size_t>(shorts));
+    assert(db.get_summary().rc_summary.short_net_num == shorts);
+    LVSLR.report();
+    const auto report = nlohmann::json::parse(std::ifstream(std::filesystem::path(output) / "ilvs.json"));
+    const auto& rows = report.at("connectivity");
+    assert(rows.size() == 3);
+    for (const auto& row : rows) {
+      const auto& name = row.at("connectivity");
+      assert(row.at("short").at("count") == (name == "Routing" ? routing : name == "Power VDD" ? vdd : vss));
+    }
+    assert(report.at("violation_count") == shorts);
+    if (shorts) {
+      assert(report.at("violations").front().at("type") == "RoutingShort");
+    }
+    return graph;
+  };
+  {
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100, "data");
+    place(design, "U2", power, 400, "VDD");
+    place(design, "U3", ground, 700, "VSS");
+    place(design, "U4", signal, 1000, "a");
+    place(design, "U5", upper_pad, 1200, "b");
+    place(design, "U6", signal, 1500, "input");
+    place(design, "B1", single, 100);
+    place(design, "B2", single, 400);
+    place(design, "B3", single, 700);
+    place(design, "B4", dual, 1000);
+    place(design, "B5", cover, 1500);
+    const auto& graph = check(design, 0, 0, 0);
+    assert(graph.get_short_component_id_list().empty());
+    assert(db.get_def_data().get_net_map().size() == 4);
+    assert(db.get_def_data().get_physical_only_instance_name_set().size() == 5);
+    int overlays = 0;
+    for (const auto& routing : graph.get_net_routing_graph_list()) {
+      if (routing.is_passive_overlay()) {
+        ++overlays;
+        const auto stacks = graph.get_obs_instance_name(routing.get_conductor_owner()) == "B4" ? 2u : 1u;
+        assert(routing.get_via_shape_idx_pair_list().size() == stacks);
+        assert(routing.get_routing_shape_list().size() == 2 * stacks);
+      }
+    }
+    assert(overlays == 5);
+  }
+  for (auto* overlay : {single, cover, via_cover}) {
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100, "a");
+    place(design, "U2", upper_pad, 100, "b");
+    place(design, "B1", overlay, 100);
+    const auto& graph = check(design, 1, 0, 0);
+    assert(graph.get_short_component_id_list().size() == 1);
+    const auto nets = graph.get_component_net_name_list(graph.get_short_component_id_list().front());
+    assert(nets == std::vector<std::string>({"a", "b"}));
+    const auto& marker = graph.get_short_marker_list().front();
+    assert(marker.first_net_id == graph.getNetId("a") && marker.second_net_id == graph.getNetId("b"));
+    assert(!marker.is_obstacle_short() && marker.bounds.get_layer_idx() == top->get_id());
+  }
+  {
+    // The same cover master can be wired on one instance and floating on another.
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100, "a");
+    place(design, "B1", cover, 100, "b");
+    place(design, "U2", signal, 400, "c");
+    place(design, "B2", cover, 400);
+    const auto& graph = check(design, 1, 0, 0);
+    assert(db.get_def_data().get_physical_only_instance_name_set() == std::unordered_set<std::string>{"B2"});
+    assert(graph.get_short_marker_list().front().second_net_id == graph.getNetId("b"));
+  }
+  {
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100, "a");
+    place(design, "U2", signal, 100);
+    const auto& graph = check(design, 1, 0, 0);
+    const auto& marker = graph.get_short_marker_list().front();
+    assert(marker.is_obstacle_short() && graph.get_obs_instance_name(marker.obs_instance_id) == "U2");
+  }
+  {
+    idb::IdbDesign design(&layout);
+    place(design, "U1", power, 100, "VDD");
+    place(design, "U2", ground, 100, "VSS");
+    place(design, "B1", single, 100);
+    check(design, 0, 1, 1);
+  }
+  {
+    // A cut outside the landing or separated by an intervening metal layer cannot bridge the pads.
+    auto* isolated = cell("COVER_OPEN", Cell::kCover);
+    obs(isolated, bottom)->add_rect(60, 60, 140, 140);
+    obs(isolated, top)->add_rect(60, 60, 140, 140);
+    obs(isolated, cut)->add_rect(10, 10, 20, 20);
+    auto* gap = cell("COVER_GAP", Cell::kCover);
+    obs(gap, bottom)->add_rect(60, 60, 140, 140);
+    obs(gap, higher)->add_rect(60, 60, 140, 140);
+    obs(gap, cut)->add_rect(90, 90, 110, 110);
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100, "a");
+    place(design, "U2", upper_pad, 100, "b");
+    place(design, "B1", isolated, 100);
+    place(design, "B2", gap, 400);
+    const auto& graph = check(design, 0, 0, 0);
+    for (const auto& routing : graph.get_net_routing_graph_list()) {
+      assert(routing.get_via_shape_idx_pair_list().empty());
+    }
+  }
+  const std::pair<const char*, Cell> obstacles[] = {{"SPACER_1", Cell::kPadSpacer}, {"CORE_CELL", Cell::kCore}, {"MACRO_A", Cell::kBlock},
+                                                   {"END_1", Cell::kEndcap}, {"PAD_A", Cell::kPad}, {"COVER_A", Cell::kCover}};
+  for (const auto& [name, type] : obstacles) {
+    auto* blocker = cell(name, type);
+    obs(blocker, bottom)->add_rect(70, 70, 130, 130);
+    if (type == Cell::kPad || type == Cell::kCover) {
+      pin(blocker, "A", Type::kSignal, top);
+    }
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100, "a");
+    place(design, "U2", blocker, 100, type == Cell::kCover ? "b" : nullptr);
+    const auto& graph = check(design, 1, 0, 0);
+    const auto& marker = graph.get_short_marker_list().front();
+    assert(marker.is_obstacle_short() && graph.get_obs_instance_name(marker.obs_instance_id) == "U2");
+  }
+  std::filesystem::remove_all(output);
+  ilvs::LVSReporter::destroyInst();
+  ilvs::RoutingChecker::destroyInst();
+  ilvs::DataManager::destroyInst();
+}
+
+void checkSupplyPadFeedthrough()
+{
+  using Type = idb::IdbConnectType;
+  idb::IdbLayout layout;
+  layout.initDie(0, 0, 1000, 1000);
+  auto* m1 = layout.get_layers()->set_layer("M1", "ROUTING");
+  auto* m2 = layout.get_layers()->set_layer("M2", "ROUTING");
+  auto add_box = [](idb::IdbPort* port, idb::IdbLayer* layer, int x1, int y1, int x2, int y2) {
+    auto* shape = port->add_layer_shape();
+    shape->set_layer(layer);
+    shape->add_rect(x1, y1, x2, y2);
+  };
+  auto make_cell = [&](const char* name, idb::CellMasterType type, int size) {
+    auto* master = layout.get_cell_master_list()->set_cell_master(name);
+    master->set_type(type);
+    master->set_width(size);
+    master->set_height(size);
+    master->add_term("VDD")->set_type(Type::kPower);
+    return master;
+  };
+  auto* pad = make_cell("PAD_SUPPLY_VDD", idb::CellMasterType::kPad, 100);
+  auto* outer = pad->get_term_list().front()->add_port();
+  add_box(outer, m1, 0, 10, 100, 20);
+  add_box(outer, m1, 30, 10, 70, 40);
+  auto* tap = pad->get_term_list().front()->add_port();
+  tap->set_port_class(idb::IdbPortClass::kCore);
+  add_box(tap, m2, 40, 80, 60, 100);
+
+  // Each pass-through port is a single full-width bar, even when the
+  // two bars occupy different layers.
+  auto* passive = make_cell("PAD_SUPPLY_VSS", idb::CellMasterType::kPad, 100);
+  auto* rails = passive->get_term_list().front();
+  add_box(rails->add_port(), m1, 0, 10, 100, 20);
+  add_box(rails->add_port(), m2, 0, 80, 100, 90);
+  passive->add_term("VSS")->set_type(Type::kGround);
+  auto* core = make_cell("CORE_CELL", idb::CellMasterType::kCore, 20);
+  add_box(core->get_term_list().front()->add_port(), m2, 0, 0, 20, 20);
+
+  ilvs::DataManager::initInst();
+  ilvs::PDNChecker::initInst();
+  auto& db = LVSDM.getDatabase();
+  auto check = [&](bool island, const char* signal_net, bool conducts) {
+    idb::IdbDesign design(&layout);
+    auto* supply = design.createOrFindSpecialNet("VDD", Type::kPower);
+    auto* source = design.createOrFindIoPin("VDD");
+    source->set_term()->set_name("VDD");
+    source->get_term()->set_type(Type::kPower);
+    auto* marker = new idb::IdbLayerShape();
+    marker->set_layer(m1);
+    marker->add_rect(145, 125, 155, 135);
+    source->get_port_box_list().push_back(marker);
+    assert(design.connectPinToSpecialNet(source, supply));
+    auto place = [&](const char* name, idb::IdbCellMaster* master, int x, int y) {
+      auto* inst = design.createInstance(name, master, idb::IdbInstanceType::kNetlist, idb::IdbPlacementStatus::kFixed,
+                                         idb::IdbOrient::kN_R0, x, y);
+      assert(design.connectPinToSpecialNet(inst->get_pin_by_term("VDD"), supply));
+      return inst;
+    };
+    auto* driver = place("U_PAD", pad, 100, 100);
+    place("U_RING", passive, 200, 100);
+    place("U_CORE", core, 140, 300);
+    if (island) {
+      place("U_ISLAND", core, 300, 180);
+    }
+    if (signal_net) {
+      assert(design.connectPinToNet(driver->get_pin("A"), design.createOrFindNet(signal_net)));
+      if (signal_net == supply->get_net_name()) {
+        auto* link = supply->get_wire_list()->add_wire()->add_segment();
+        link->set_layer(m1);
+        link->set_route_width(4);
+        link->add_point(165, 130);
+        link->add_point(180, 130);
+      }
+    }
+    auto* strap = supply->get_wire_list()->add_wire()->add_segment();
+    strap->set_layer(m2);
+    strap->set_route_width(10);
+    strap->add_point(150, 190);
+    strap->add_point(150, 310);
+
+    db.set_def_data(LVSI.wrapDefData(&design));
+    ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+    LVSPC.check();
+    const auto& graph = db.get_def_data().get_physical_graph();
+    const auto& summary = db.get_summary().pc_summary;
+    assert(graph.get_short_marker_list().empty());
+    assert(summary.open_vdd_num == (conducts && !island ? 0 : 1));
+    assert(summary.violation_list.size() == (summary.open_vdd_num ? 1u : 0u));
+    if (summary.open_vdd_num) {
+      assert(summary.violation_list.front().get_terminal_name_list() == std::vector<std::string>{island ? "U_ISLAND/VDD" : "U_CORE/VDD"});
+    }
+    const auto* routing = graph.getNetRoutingGraph("VDD");
+    assert((routing->findTerminalPorts("U_PAD/VDD") == nullptr) == conducts);
+    const auto* bars = routing->findTerminalPorts("U_RING/VDD");
+    assert(bars && bars->groups.size() == 2);
+    const auto& ids = *graph.getPGNetRoutingShapeComponentIdList(graph.getNetId("VDD"));
+    assert(ids[bars->groups[0].front()] != ids[bars->groups[1].front()]);
+    assert((ids[routing->findTerminalShapeIdx("PIN/VDD")] == ids[routing->findTerminalShapeIdx("U_CORE/VDD")]) == conducts);
+  };
+  check(false, nullptr, true);
+  check(true, nullptr, true);
+  pad->set_type(idb::CellMasterType::kBlock);
+  check(false, nullptr, false);
+  pad->set_type(idb::CellMasterType::kPad);
+  auto* contact = pad->add_term("A");
+  contact->set_type(Type::kSignal);
+  add_box(contact->add_port(), m1, 75, 25, 85, 35);
+  check(false, nullptr, true);
+  check(false, "VDD", true);
+  check(false, "data", false);
+
+  // A stack within one port is a delivery path even with full-width metal.
+  pad = make_cell("PAD_SUPPLY_STACK", idb::CellMasterType::kPad, 100);
+  auto* stack = pad->get_term_list().front()->add_port();
+  add_box(stack, m1, 0, 10, 100, 40);
+  add_box(stack, m2, 0, 10, 100, 20);
+  add_box(pad->get_term_list().front()->add_port(), m2, 0, 95, 100, 100);
+  check(false, nullptr, true);
+  ilvs::PDNChecker::destroyInst();
+  ilvs::DataManager::destroyInst();
+}
+
+void checkPlacedPortsAndInlineVia()
+{
+  idb::IdbLayout layout;
+  layout.initDie(0, 0, 1000, 1000);
+  auto* m1 = layout.get_layers()->set_layer("M1", "ROUTING");
+  auto* m2 = layout.get_layers()->set_layer("M2", "ROUTING");
+  auto* master = layout.get_cell_master_list()->set_cell_master("MACRO_A");
+  master->set_width(100);
+  master->set_height(100);
+  auto* term = master->add_term("A");
+  for (int x : {0, 80}) {
+    auto* port = term->add_port();
+    for (auto* layer : {m1, m2}) {
+      auto* box = port->add_layer_shape();
+      box->set_layer(layer);
+      box->add_rect(x, 0, x + 10, 10);
+    }
+  }
+  idb::IdbDesign design(&layout);
+  auto* inst = design.createInstance("U1", master, idb::IdbInstanceType::kNetlist, idb::IdbPlacementStatus::kPlaced, idb::IdbOrient::kN_R0, 100, 100);
+  auto* net = design.createOrFindNet("data");
+  auto* io = design.createOrFindIoPin("data");
+  auto* io_term = io->set_term();
+  io_term->set_name("data");
+  io_term->set_direction(idb::IdbConnectDirection::kInput);
+  io_term->set_placement_status_place();
+  io_term->set_has_port(true);
+  for (int x : {100, 180}) {
+    auto* port = io_term->add_port();
+    port->set_coordinate(x, 100);
+    port->set_orient(idb::IdbOrient::kN_R0);
+    auto* box = port->add_layer_shape();
+    box->set_layer(m1);
+    box->add_rect(0, 0, 10, 10);
+  }
+  io->set_port_layer_shape();
+  assert(design.connectPinToNet(io, net));
+  assert(design.connectPinToNet(inst->get_pin("A"), net));
+
+  auto* supply = design.createOrFindSpecialNet("VDD", idb::IdbConnectType::kPower);
+  auto* segment = supply->get_wire_list()->add_wire()->add_segment();
+  segment->set_layer(m1);
+  segment->set_route_width(10);
+  segment->add_point(500, 500);
+  segment->add_point(600, 500);
+  auto* via = layout.get_via_list()->add_via("V12");
+  auto* via_master = via->get_instance();
+  via_master->set_type_fixed();
+  via_master->get_bottom_layer_shape()->set_layer(m1);
+  via_master->get_bottom_layer_shape()->add_rect(-5, -5, 5, 5);
+  via_master->get_top_layer_shape()->set_layer(m2);
+  via_master->get_top_layer_shape()->add_rect(-5, -5, 5, 5);
+  via->set_coordinate(600, 500);
+  segment->set_via(via->clone());
+  segment->set_is_via(false);
+
+  ilvs::DataManager::initInst();
+  ilvs::RoutingChecker::initInst();
+  auto& db = LVSDM.getDatabase();
+  for (bool cached : {false, true}) {
+    if (cached) {
+      inst->get_pin("A")->get_port_box_list();
+    }
+    db.set_def_data(LVSI.wrapDefData(&design));
+    ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+    const auto& graph = db.get_def_data().get_physical_graph();
+    assert(graph.getNetRoutingGraph("VDD")->get_via_shape_idx_pair_list().size() == 1);
+    const auto* routing = graph.getNetRoutingGraph("data");
+    const auto* ports = routing->findTerminalPorts("U1/A");
+    assert(ports && !ports->must_join_all_ports && ports->groups.size() == 2);
+    assert(ports->groups[0].size() == 2 && ports->groups[1].size() == 2);
+    assert(routing->get_routing_shape_list()[ports->groups[1][0]].get_shape().get_ll_x() == 180);
+    assert(routing->findTerminalPorts("PIN/data")->must_join_all_ports);
+    LVSRC.check();
+    const auto& summary = db.get_summary().rc_summary;
+    assert(summary.open_net_num == 1 && summary.violation_list.front().get_terminal_name_list() == std::vector<std::string>{"PIN/data"});
+  }
+  auto* wire = net->get_wire_list()->add_wire()->add_segment();
+  wire->set_layer(m1);
+  wire->add_point(105, 105);
+  wire->add_point(185, 105);
+  db.set_def_data(LVSI.wrapDefData(&design));
+  ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+  LVSRC.check();
+  assert(db.get_summary().rc_summary.open_net_num == 0);
+  ilvs::RoutingChecker::destroyInst();
+  ilvs::DataManager::destroyInst();
+}
+
+void checkConcurrentNormalization()
+{
+  idb::IdbLayout layout;
+  idb::IdbDesign a(&layout), b(&layout);
+  b.get_bus_bit_chars()->setLeftDelimiter('<');
+  b.get_bus_bit_chars()->setRightDelimter('>');
+  for (auto* design : {&a, &b}) {
+    design->set_design_name(R"(top\[0\]\<1\>)");
+    design->createOrFindNet(R"(net\[0\]\<1\>)");
+  }
+  auto& interface = LVSI;
+  std::thread first([&] {
+    for (int i = 0; i < 200; ++i) {
+      auto view = interface.wrapNetlistData(&a);
+      assert(view.get_design_name() == R"(top[0]\<1\>)" && view.get_net_map().contains(R"(net[0]\<1\>)"));
+    }
+  });
+  std::thread second([&] {
+    for (int i = 0; i < 200; ++i) {
+      auto view = interface.wrapDefData(&b);
+      assert(view.get_design_name() == R"(top\[0\]<1>)" && view.get_physical_graph().getNetId(R"(net\[0\]<1>)") >= 0);
+    }
+  });
+  first.join();
+  second.join();
+}
+
 }  // namespace
 
 int main()
 {
   checkSpecialNetUse();
+  checkSupplyViews();
+  checkPhysicalOnlyInstances();
+  checkConcurrentNormalization();
+  checkBoundaryAccess();
+  checkPassiveOverlays();
+  checkSupplyPadFeedthrough();
+  checkPlacedPortsAndInlineVia();
   assert(ilvs::Utility::getIOName("IN") == "PIN/IN");
   assert(ilvs::Utility::getInstancePinName("u0", "A") == "u0/A");
   assert(ilvs::Utility::isIOName("PIN/IN"));

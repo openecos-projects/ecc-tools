@@ -27,10 +27,13 @@ class Net
   std::vector<std::string>& get_terminal_name_list() { return _terminal_name_list; }
   // const getter
   const std::vector<std::string>& get_terminal_name_list() const { return _terminal_name_list; }
+  bool has_explicit_non_pg_use() const { return _explicit_non_pg_use; }
   // setter
+  void set_explicit_non_pg_use(bool value) { _explicit_non_pg_use = value; }
   void set_terminal_name_list(std::vector<std::string> terminal_name_list) { _terminal_name_list = std::move(terminal_name_list); }
 
  private:
+  bool _explicit_non_pg_use = false;
   std::vector<std::string> _terminal_name_list;
 };
 

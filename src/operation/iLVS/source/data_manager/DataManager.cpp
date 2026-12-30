@@ -29,10 +29,12 @@ namespace {
 
 struct PhysicalGraphBuildNode
 {
-  int32_t net_id;
   const Shape& shape;
-  bool is_terminal;
+  int32_t net_id;
   int32_t routing_shape_idx;
+  int32_t owner_id;
+  bool unconnected;
+  bool passive;
 };
 
 struct PhysicalGraphBuildData
@@ -66,10 +68,18 @@ void recordCrossNetOverlap(int32_t layer_idx, const PhysicalGraphBuildNode& firs
 {
   int32_t first_net_id = first_node.net_id;
   int32_t second_net_id = second_node.net_id;
-  if (first_net_id == second_net_id || first_net_id < 0 || second_net_id < 0) {
+  if (first_node.passive || second_node.passive || first_net_id == second_net_id || first_net_id < 0 || second_net_id < 0) {
     return;
   }
-  if (first_net_id > second_net_id) {
+  if (first_node.unconnected && second_node.unconnected) {
+    return;
+  }
+  int32_t owner = -1;
+  if (first_node.unconnected || second_node.unconnected) {
+    owner = first_node.unconnected ? first_node.owner_id : second_node.owner_id;
+    first_net_id = first_node.unconnected ? second_net_id : first_net_id;
+    second_net_id = -1;
+  } else if (first_net_id > second_net_id) {
     std::swap(first_net_id, second_net_id);
   }
   const Shape& a = first_node.shape;
@@ -77,7 +87,7 @@ void recordCrossNetOverlap(int32_t layer_idx, const PhysicalGraphBuildNode& firs
   int32_t ll_x = std::max(a.get_ll_x(), b.get_ll_x()), ll_y = std::max(a.get_ll_y(), b.get_ll_y());
   int32_t ur_x = std::min(a.get_ur_x(), b.get_ur_x()), ur_y = std::min(a.get_ur_y(), b.get_ur_y());
   if (ll_x <= ur_x && ll_y <= ur_y) {
-    sink.push_back({first_net_id, second_net_id, -1, makeOverlapShape(layer_idx, ll_x, ll_y, ur_x, ur_y)});
+    sink.push_back({first_net_id, second_net_id, owner, makeOverlapShape(layer_idx, ll_x, ll_y, ur_x, ur_y)});
   }
 }
 
@@ -150,14 +160,15 @@ void buildPhysicalGraphNode(PhysicalGraph& physical_graph, PhysicalGraphBuildDat
                             const NetRoutingGraph& routing_graph, std::vector<const std::pair<const std::string, std::vector<int32_t>>*>& multi_shape_terminals)
 {
   const std::vector<RoutingShape>& routing_shape_list = routing_graph.get_routing_shape_list();
-  int32_t terminal_routing_shape_num = routing_graph.get_terminal_routing_shape_num();
+  const int32_t conductor_owner = routing_graph.get_conductor_owner();
+  const bool unconnected = routing_graph.get_unconnected_pin_owner() >= 0;
   int32_t node_offset = static_cast<int32_t>(physical_graph_build_data.graph_node_list.size());
   int32_t shape_num = static_cast<int32_t>(routing_shape_list.size());
   physical_graph.getOrCreateNetRoutingShapeComponentIdList(net_id).assign(routing_shape_list.size(), -1);
   for (int32_t routing_shape_idx = 0; routing_shape_idx < shape_num; routing_shape_idx++) {
-    bool is_terminal = routing_shape_idx < terminal_routing_shape_num;
     const RoutingShape& routing_shape = routing_shape_list[routing_shape_idx];
-    physical_graph_build_data.graph_node_list.push_back({net_id, routing_shape.get_shape(), is_terminal, routing_shape_idx});
+    physical_graph_build_data.graph_node_list.push_back(
+        {routing_shape.get_shape(), net_id, routing_shape_idx, conductor_owner, unconnected, routing_graph.is_passive_overlay()});
   }
   for (const auto& [bottom_shape_idx, top_shape_idx] : routing_graph.get_via_shape_idx_pair_list()) {
     if (bottom_shape_idx >= 0 && bottom_shape_idx < shape_num && top_shape_idx >= 0 && top_shape_idx < shape_num) {
@@ -166,6 +177,16 @@ void buildPhysicalGraphNode(PhysicalGraph& physical_graph, PhysicalGraphBuildDat
   }
   multi_shape_terminals.clear();
   for (const auto& terminal : routing_graph.get_terminal_shape_idx_map()) {
+    if (!routing_graph.is_internal_conductor()) {
+      const int32_t owner = physical_graph.findTerminalOwner(terminal.first);
+      if (owner >= 0) {
+        for (int32_t idx : terminal.second) {
+          if (idx >= 0 && idx < shape_num) {
+            physical_graph_build_data.graph_node_list[node_offset + idx].owner_id = owner;
+          }
+        }
+      }
+    }
     if (terminal.second.size() >= 2) {
       multi_shape_terminals.push_back(&terminal);
     }
@@ -187,7 +208,7 @@ void buildPhysicalGraphNode(PhysicalGraph& physical_graph, PhysicalGraphBuildDat
     }
   };
   for (const auto* terminal : multi_shape_terminals) {
-    append_terminal_pairs(terminal->second);
+    routing_graph.visitPorts(terminal->first, terminal->second, append_terminal_pairs);
   }
 }
 
@@ -212,6 +233,7 @@ struct StripContacts
 {
   std::vector<std::pair<int32_t, int32_t>> node_pair_list;
   std::vector<std::pair<int32_t, int32_t>> pg_node_pair_list;  // contacts within one PG net
+  std::vector<std::pair<int32_t, int32_t>> overlay_landings;  // overlay node, external node
   std::vector<RawShortOverlap> raw_overlap_list;
 };
 
@@ -296,7 +318,7 @@ void findStripContacts(int32_t layer_idx, const LayerContactShapes& layer_shapes
   }
   std::sort(entry_list.begin(), entry_list.end(), [](const Entry& a, const Entry& b) { return a.ll_x < b.ll_x; });
 
-  // Only contacts that join two sets are kept, so a strip returns fewer pairs than it has shapes.
+  // Keep each overlay landing for marker placement. Other contacts only need a spanning forest.
   const int32_t entry_num = static_cast<int32_t>(entry_list.size());
   DisjointSet strip_graph(entry_num);
   DisjointSet strip_pg_graph(entry_num);
@@ -317,7 +339,7 @@ void findStripContacts(int32_t layer_idx, const LayerContactShapes& layer_shapes
         }
         const ObstacleShape* obstacle = first.obstacle ? first.obstacle : second.obstacle;
         const PhysicalGraphBuildNode& node = graph_node_list[first.obstacle ? second.node_idx : first.node_idx];
-        if (node.is_terminal || node.net_id < 0) {
+        if (node.unconnected || node.passive || (node.owner_id >= 0 && node.owner_id == obstacle->obs_instance_id)) {
           continue;
         }
         const int32_t ll_x = std::max(first.ll_x, second.ll_x), ll_y = std::max(first.ll_y, second.ll_y);
@@ -331,13 +353,59 @@ void findStripContacts(int32_t layer_idx, const LayerContactShapes& layer_shapes
       // Cross-net contacts must join the component so short detection can see both nets.
       const PhysicalGraphBuildNode& first_node = graph_node_list[first.node_idx];
       const PhysicalGraphBuildNode& second_node = graph_node_list[second.node_idx];
+      if ((first_node.unconnected || second_node.unconnected) && first_node.net_id != second_node.net_id && first_node.owner_id == second_node.owner_id) {
+        continue;
+      }
       recordCrossNetOverlap(layer_idx, first_node, second_node, contacts.raw_overlap_list);
-      if (strip_graph.unite(first_idx, second_idx)) {
+      const bool joined = strip_graph.unite(first_idx, second_idx);
+      if (first_node.passive != second_node.passive) {
+        contacts.overlay_landings.emplace_back(first_node.passive ? first.node_idx : second.node_idx,
+                                               first_node.passive ? second.node_idx : first.node_idx);
+      } else if (joined || first_node.passive) {
         contacts.node_pair_list.emplace_back(first.node_idx, second.node_idx);
       }
       const bool same_pg_net = first_node.net_id == second_node.net_id && pg_net_node_offset_list[first_node.net_id] >= 0;
       if (same_pg_net && strip_pg_graph.unite(first_idx, second_idx)) {
         contacts.pg_node_pair_list.emplace_back(first.node_idx, second.node_idx);
+      }
+    }
+  }
+}
+
+struct OverlayContact
+{
+  int32_t overlay_idx;
+  int32_t other_idx;
+  int32_t layer_work_idx;
+};
+
+void joinOverlayContacts(const std::vector<PhysicalGraphBuildNode>& nodes, const std::vector<OverlayContact>& contacts, DisjointSet& graph,
+                         std::vector<std::vector<RawShortOverlap>>& overlaps)
+{
+  // Group by the floating metal stack before joining it to any net. Two openings on one
+  // master can be independent, and a supply mesh can touch many unrelated stacks.
+  std::map<int32_t, std::map<int32_t, OverlayContact>> landings;
+  for (const auto& contact : contacts) {
+    const auto& other = nodes[contact.other_idx];
+    if (!other.unconnected) {
+      landings[graph.find(contact.overlay_idx)].try_emplace(other.net_id, contact);
+    }
+  }
+  for (const auto& contact : contacts) {
+    graph.unite(contact.overlay_idx, contact.other_idx);
+  }
+
+  // The reporter counts physical markers. Locate each bridged net pair at a real landing.
+  for (const auto& [root, nets] : landings) {
+    for (auto second = nets.begin(); second != nets.end(); ++second) {
+      const auto& contact = second->second;
+      const Shape& a = nodes[contact.overlay_idx].shape;
+      const Shape& b = nodes[contact.other_idx].shape;
+      for (auto first = nets.begin(); first != second; ++first) {
+        overlaps[contact.layer_work_idx].push_back(
+            {first->first, second->first, -1,
+             makeOverlapShape(a.get_layer_idx(), std::max(a.get_ll_x(), b.get_ll_x()), std::max(a.get_ll_y(), b.get_ll_y()),
+                              std::min(a.get_ur_x(), b.get_ur_x()), std::min(a.get_ur_y(), b.get_ur_y()))});
       }
     }
   }
@@ -427,10 +495,14 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
     findStripContacts(layer_idx, *layer_shapes, strip_idx, graph_node_list, pg_net_node_offset_list, strip_contacts_list[work_idx]);
   }
   std::vector<std::vector<RawShortOverlap>> layer_raw_overlap_list(layer_work_list.size());
+  std::vector<OverlayContact> overlay_contacts;
   for (size_t work_idx = 0; work_idx < strip_work_list.size(); work_idx++) {
     StripContacts& contacts = strip_contacts_list[work_idx];
     for (const auto& [first_node_idx, second_node_idx] : contacts.node_pair_list) {
       graph.unite(first_node_idx, second_node_idx);
+    }
+    for (const auto& [overlay_idx, other_idx] : contacts.overlay_landings) {
+      overlay_contacts.push_back({overlay_idx, other_idx, strip_work_list[work_idx].first});
     }
     for (const auto& [first_node_idx, second_node_idx] : contacts.pg_node_pair_list) {
       unite_pg(first_node_idx, second_node_idx);
@@ -438,7 +510,6 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
     std::vector<RawShortOverlap>& raw_overlap_list = layer_raw_overlap_list[strip_work_list[work_idx].first];
     raw_overlap_list.insert(raw_overlap_list.end(), contacts.raw_overlap_list.begin(), contacts.raw_overlap_list.end());
   }
-  physical_graph.get_short_marker_list() = clusterShortMarkers(layer_raw_overlap_list);
 
   LVSLOG.info(Loc::current(), "Building via connectivity...");
   for (auto& [bottom_node_idx, top_node_idx] : via_node_pair_list) {
@@ -452,20 +523,27 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
     unite_pg(first_node_idx, second_node_idx);
   }
 
+  joinOverlayContacts(graph_node_list, overlay_contacts, graph, layer_raw_overlap_list);
+  physical_graph.get_short_marker_list() = clusterShortMarkers(layer_raw_overlap_list);
+
   LVSLOG.info(Loc::current(), "Collecting physical graph components...");
   std::vector<int32_t> root_component_id_list(graph_node_list.size(), -1);
   int32_t component_id = 0;
+  std::vector<int32_t> component_first_net_id_list;
   // Number components by their first node, which does not depend on the order of the unions.
   for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(graph_node_list.size()); node_idx++) {
     int32_t& root_component_id = root_component_id_list[graph.find(node_idx)];
     if (root_component_id < 0) {
       root_component_id = component_id++;
+      component_first_net_id_list.push_back(-1);
+    }
+    if (!graph_node_list[node_idx].unconnected && !graph_node_list[node_idx].passive && component_first_net_id_list[root_component_id] < 0) {
+      component_first_net_id_list[root_component_id] = graph_node_list[node_idx].net_id;
     }
   }
   std::unordered_map<int32_t, std::vector<int32_t>>& component_net_id_map = physical_graph.get_component_net_id_map();
   std::unordered_map<int32_t, std::vector<PhysicalShapeRef>>& component_shape_ref_map = physical_graph.get_component_shape_ref_map();
   std::vector<int32_t>& short_component_id_list = physical_graph.get_short_component_id_list();
-  std::vector<int32_t> component_first_net_id_list(component_id, -1);
   std::vector<uint8_t> component_keep_shape_list(component_id, 0);
 
   LVSLOG.info(Loc::current(), "Uploading physical graph components...");
@@ -475,10 +553,8 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
     const PhysicalGraphBuildNode& graph_node = graph_node_list[node_idx];
     int32_t node_component_id = root_component_id_list[graph.find(node_idx)];
     int32_t net_id = graph_node.net_id;
-    int32_t& first_net_id = component_first_net_id_list[node_component_id];
-    if (first_net_id == -1) {
-      first_net_id = net_id;
-    } else if (first_net_id != net_id) {
+    const int32_t first_net_id = component_first_net_id_list[node_component_id];
+    if (!graph_node.passive && first_net_id >= 0 && first_net_id != net_id) {
       auto [component_iter, inserted] = component_net_id_map.try_emplace(node_component_id);
       std::vector<int32_t>& component_net_ids = component_iter->second;
       if (inserted) {
@@ -486,7 +562,7 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
         short_component_id_list.push_back(node_component_id);
         component_keep_shape_list[node_component_id] = 1;
       }
-      if (component_net_ids.back() != net_id) {
+      if (!graph_node.unconnected && component_net_ids.back() != net_id) {
         component_net_ids.push_back(net_id);
       }
     }
@@ -542,6 +618,63 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
 }  // namespace
 
 // public
+
+// Reconcile before extracting net-local PG components, and also for callers
+// that install the two design views directly before the entity comparison.
+void Database::reconcileSupplies()
+{
+  auto& graph = _def_data.get_physical_graph();
+  auto promote = [](DesignData& view, const std::string& name, ConnectType type, PhysicalGraph* physical) {
+    auto net = view.get_net_map().find(name);
+    if (net == view.get_net_map().end() || net->second.has_explicit_non_pg_use()) {
+      return;
+    }
+    const auto& terminals = net->second.get_terminal_name_list();
+    auto& types = view.get_terminal_connect_type_map();
+    auto& bindings = view.get_pg_terminal_net_map();
+    for (const auto& terminal : terminals) {
+      if (auto binding = bindings.find(terminal); binding != bindings.end() && binding->second != name) {
+        return;
+      }
+      auto it = types.find(terminal);
+      if (it != types.end() && it->second != ConnectType::kNone) {
+        if (it->second != type) {
+          return;
+        }
+      } else if (!Utility::isIOName(terminal) && !view.get_passive_pad_terminal_name_set().contains(terminal)) {
+        return;
+      }
+    }
+    if (terminals.empty()) {
+      return;
+    }
+    const bool power = type == ConnectType::kPower;
+    if (physical) {
+      (power ? physical->get_power_net_name_set() : physical->get_ground_net_name_set()).insert(name);
+    }
+    for (const auto& terminal : terminals) {
+      types[terminal] = type;
+      bindings[terminal] = name;
+      if (physical && !Utility::isIOName(terminal)) {
+        (power ? physical->get_power_instance_pin_net_map() : physical->get_ground_instance_pin_net_map())[terminal] = name;
+        if (view.get_passive_pad_terminal_name_set().contains(terminal)) {
+          physical->get_io_supply_terminal_set().insert(terminal);
+        }
+      }
+    }
+    view.get_pg_net_type_map()[name] = type;
+    view.get_net_map().erase(net);
+  };
+  for (const auto& name : graph.get_power_net_name_set()) {
+    promote(_netlist_data, name, ConnectType::kPower, nullptr);
+  }
+  for (const auto& name : graph.get_ground_net_name_set()) {
+    promote(_netlist_data, name, ConnectType::kGround, nullptr);
+  }
+  for (const auto& [name, type] : _netlist_data.get_pg_net_type_map()) {
+    promote(_def_data, name, type, &graph);
+  }
+}
 
 void DataManager::initInst()
 {
@@ -683,6 +816,7 @@ void DataManager::buildPhysicalGraph()
   LVSLOG.info(Loc::current(), "Starting...");
 
   PhysicalGraph& physical_graph = _database.get_def_data().get_physical_graph();
+  _database.reconcileSupplies();
   physical_graph.resetDerivedData();
 
   PhysicalGraphBuildData physical_graph_build_data;
