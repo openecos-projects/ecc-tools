@@ -81,16 +81,16 @@ std::vector<Test> intervalProcessTests()
          const double end = std::nextafter(1.0, 2.0);
          auto metal = MetalDensity::build(std::vector<DensityRect>{{0, 0, 3, 1}});
          require(bool(metal), "cannot build the density index");
-         ProcessConductor conductor;
-         conductor.set_thickness(.1);
-         auto& model = conductor.get_thickness_polynomial().emplace();
+         itf::Conductor conductor;
+         conductor.thickness = .1;
+         auto& model = conductor.thickness_polynomial.emplace();
          model.density_window = 2;
          model.density_orders = {0};
          model.width_orders = {0};
          model.coefficients = {{0}};
-         const WireGeometryInput wire{&conductor, 0, .1, {}};
-         const std::array<EffectiveWireSegment, 1> etched{{{0, .75, end, {.1, .1}}}};
-         const auto result = finalizeDensityGeometry(wire, etched, true, &*metal, nullptr, ProcessEffectType::kResistance);
+         const process::WireGeometryInput wire{&conductor, 0, .1, {}};
+         const std::array<process::EffectiveWireSegment, 1> etched{{{0, .75, end, {.1, .1}}}};
+         const auto result = finalizeDensityGeometry(wire, etched, true, &*metal, nullptr, itf::EffectDomain::kResistance);
          require(bool(result), result ? "" : result.error);
          require(result->size() == 2 && result->back().start == 1.0 && result->back().end == end,
                  "density profile lost the final interval");

@@ -785,7 +785,7 @@ void buildTransmissionStage(BuilderState& st, CharacterizationReport* report)
 
 }  // namespace
 
-ircx::signoff::CapLibrary CapLibraryBuilder::build(const ProcessTechnology& process, const CapLibraryBuildOptions& options,
+ircx::signoff::CapLibrary CapLibraryBuilder::build(const itf::Technology& process, const CapLibraryBuildOptions& options,
                                                    CharacterizationReport* report)
 {
   const FieldStack stack = FieldStackAdapter::build(process, /*layer_map=*/nullptr);

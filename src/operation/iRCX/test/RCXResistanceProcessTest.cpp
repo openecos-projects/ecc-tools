@@ -40,7 +40,7 @@ std::vector<Test> processInputTests()
          if (corners[0].get_process_technology() == corners[1].get_process_technology()
              || corners[0].get_process_technology() != corners[2].get_process_technology())
            throw std::runtime_error("cache ignored canonical process source");
-         expectNear(corners[1].get_process_conductor_list()[0].get_sheet_resistance(), .24);
+         expectNear(corners[1].get_process_conductor_list()[0].sheet_resistance, .24);
        }},
       {"extensionless process_file works and missing or legacy itf_file inputs fail",
        [] {
@@ -142,7 +142,7 @@ std::vector<Test> processInputTests()
              || RCXDM.getDatabase().get_layer_table().get_design_idx_to_name_map() != original_layers)
            throw std::runtime_error("failed load changed published state");
          fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.24}");
-         expectNear(RCXDM.getDatabase().get_corner_data_list()[0].get_process_conductor_list()[0].get_sheet_resistance(), .24);
+         expectNear(RCXDM.getDatabase().get_corner_data_list()[0].get_process_conductor_list()[0].sheet_resistance, .24);
          if (RCXDM.getDatabase().get_layout_data().get_regular_net_num() != 2)
            throw std::runtime_error("retry duplicated design data");
        }},

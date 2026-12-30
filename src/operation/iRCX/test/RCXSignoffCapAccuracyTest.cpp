@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "FieldStackAdapter.hpp"
-#include "ProcessReader.hpp"
+#include "ircx/itf/Reader.hpp"
 #include "RCXInterface.hpp"
 #include "signoff/CapLibraryBuilder.hpp"
 #include "signoff/CapLibraryIO.hpp"
@@ -112,7 +112,7 @@ VIA V2 { FROM=M2 TO=M3 AREA=0.0081 RPV=3.0 }
   const CapLibrary lib = readCapLibraryFile(gz_path);
   require(lib.layers.size() == 3, "expected 3 layers in signoff library");
 
-  const auto parsed = parseProcess(itf_3m, "test55_3m.itf");
+  const auto parsed = itf::parse(itf_3m, "test55_3m.itf");
   const FieldStack stack = FieldStackAdapter::build(*parsed.technology, /*layer_map=*/nullptr);
   const sfs::fdm::FDM2DConfig fdm_cfg;
 
@@ -222,7 +222,7 @@ DIELECTRIC IMD1 { THICKNESS=0.22 ER=3.1 }
 CONDUCTOR M1 { THICKNESS=0.18 WMIN=0.09 SMIN=0.09 RPSQ=0.12 }
 DIELECTRIC ILD0 { THICKNESS=0.55 ER=4.0 }
 )";
-  const auto p4 = parseProcess(itf_4m, "test4m.itf");
+  const auto p4 = itf::parse(itf_4m, "test4m.itf");
   const FieldStack s4 = FieldStackAdapter::build(*p4.technology, nullptr);
   const double t2_stag = solveTransmissionFactor(s4, 0, 3, 1, 0.30, 2, 0.30, 0.0, 1.5, fdm_cfg);
   const double t2_align = solveTransmissionFactor(s4, 0, 3, 1, 0.30, 2, 0.30, 1.0, 1.5, fdm_cfg);

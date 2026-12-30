@@ -5,7 +5,7 @@
 
 #include "Database.hpp"
 #include "ProcessBinding.hpp"
-#include "ProcessGeometry.hpp"
+#include "ircx/process/Geometry.hpp"
 
 namespace ircx {
 
@@ -29,11 +29,11 @@ class TopologyWires
     inputs[index].spans.push_back({start * _unit, end * _unit, low, high});
   }
 
-  WireGeometryQuery drawnQuery(std::size_t i, const WireGeometrySpan& span) const
+  process::WireGeometryQuery drawnQuery(std::size_t i, const process::WireGeometrySpan& span) const
   {
     const auto& wire = inputs[i];
     auto gap = [&](std::size_t neighbor, bool lower) {
-      if (neighbor == kNoWireNeighbor) return -1.0;
+      if (neighbor == process::kNoWireNeighbor) return -1.0;
       const auto& other = inputs[neighbor];
       const double distance = lower ? wire.center - other.center : other.center - wire.center;
       return std::max(0.0, distance - (wire.width + other.width) / 2);
@@ -42,16 +42,16 @@ class TopologyWires
   }
 
   std::vector<TopoEdge*> edges;
-  std::vector<WireGeometryInput> inputs;
+  std::vector<process::WireGeometryInput> inputs;
 
  private:
   std::size_t include(TopoEdge* edge)
   {
-    if (!edge || !edge->get_is_wire()) return kNoWireNeighbor;
+    if (!edge || !edge->get_is_wire()) return process::kNoWireNeighbor;
     const auto existing = _indices.find(edge);
     if (existing != _indices.end()) return existing->second;
     const auto* conductor = findProcessConductor(_corner, _database.get_layer_table(), edge->get_layer_idx());
-    if (!conductor) return kNoWireNeighbor;
+    if (!conductor) return process::kNoWireNeighbor;
     const auto& shape = edge->get_shape();
     const int32_t lower = edge->get_line_segment().get_is_horizontal() ? gtl::yl(shape) : gtl::xl(shape);
     const auto index = inputs.size();

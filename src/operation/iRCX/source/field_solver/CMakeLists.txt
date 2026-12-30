@@ -11,7 +11,8 @@ add_library(ircx_field_stack
 target_link_libraries(ircx_field_stack
     PUBLIC
     ircx_toolkit
-    ircx_process_model
+    ircx_itf_model
+    PRIVATE ircx_process_evaluator
 )
 
 target_include_directories(ircx_field_stack

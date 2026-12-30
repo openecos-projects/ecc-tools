@@ -28,7 +28,7 @@
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PreRouteCaptabGenerator.hpp"
-#include "ProcessReader.hpp"
+#include "ircx/itf/Reader.hpp"
 #include "RCXOptionParse.hpp"
 #include "signoff/CapLibraryBuilder.hpp"
 #include "signoff/CapLibraryIO.hpp"
@@ -179,15 +179,15 @@ CommonCaptabArgs parseCommonCaptabArgs(const std::map<std::string, std::any>& co
   return args;
 }
 
-ProcessTechnology parseProcessItf(const std::string& itf_path, const char* context_label)
+itf::Technology parseProcessItf(const std::string& itf_path, const char* context_label)
 {
-  auto parsed = readProcessFile(itf_path);
+  auto parsed = itf::readFile(itf_path);
   std::ostringstream errors;
   for (const auto& diagnostic : parsed.diagnostics) {
     const auto message = diagnostic.source_name + ":" + std::to_string(diagnostic.begin.line) + ":" +
                          std::to_string(diagnostic.begin.column) + " [" + diagnostic.code + "] " +
                          diagnostic.field_path + ": " + diagnostic.message;
-    if (diagnostic.severity == ProcessSeverity::kError) {
+    if (diagnostic.severity == itf::Severity::kError) {
       errors << message << '\n';
     } else {
       RCXLOG.warn(Loc::current(), message);
@@ -201,7 +201,7 @@ ProcessTechnology parseProcessItf(const std::string& itf_path, const char* conte
 
 field_solver::FieldStack loadFieldStack(const CommonCaptabArgs& args, bool has_dm)
 {
-  const ProcessTechnology tech = parseProcessItf(args.itf_path, "captab_gen");
+  const itf::Technology tech = parseProcessItf(args.itf_path, "captab_gen");
   if (!args.map_path.empty()) {
     const field_solver::StandaloneLayerMap layer_map = field_solver::FieldStackAdapter::readLayerMapFile(args.map_path);
     return field_solver::FieldStackAdapter::build(tech, &layer_map);
@@ -214,7 +214,7 @@ field_solver::FieldStack loadFieldStack(const CommonCaptabArgs& args, bool has_d
 
 void runSignoffCaptabGen(const CommonCaptabArgs& args, const std::map<std::string, std::any>& config_map, Monitor& monitor)
 {
-  const ProcessTechnology tech = parseProcessItf(args.itf_path, "captab_gen (mode=signoff)");
+  const itf::Technology tech = parseProcessItf(args.itf_path, "captab_gen (mode=signoff)");
   const field_solver::FieldStack stack = field_solver::FieldStackAdapter::build(tech, /*layer_map=*/nullptr);
 
   field_solver::signoff::CapLibraryBuildOptions opts;

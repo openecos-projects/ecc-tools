@@ -290,7 +290,7 @@ void testCrossLayerGroundDebit()
     double coupling, lower_ground, upper_ground;
   };
   auto run = [&](double upper_spacing, Expected expected, float multiplier = 1.f, float transmission = 1.f) {
-    const auto parsed = parseProcess(
+    const auto parsed = itf::parse(
         "DIELECTRIC ILD { HEIGHT=0 THICKNESS=3 ER=4 }\n"
         "CONDUCTOR M1 { HEIGHT=.4 THICKNESS=.1 WMIN=.1 SMIN=.1 RPSQ=.1 }\n"
         "CONDUCTOR M2 { HEIGHT=.8 THICKNESS=.1 WMIN=.1 SMIN=.1 RPSQ=.1 }\n"
@@ -298,7 +298,7 @@ void testCrossLayerGroundDebit()
             + std::to_string(upper_spacing) + " RPSQ=.1 }\n",
         "cross_layer.itf");
     assert(parsed);
-    auto process = std::make_shared<const ProcessTechnology>(*parsed.technology);
+    auto process = std::make_shared<const itf::Technology>(*parsed.technology);
     corner.set_process_technology(process);
     auto library = test::fixtureLibrary(field_solver::FieldStackAdapter::build(*process));
     for (auto& tensor : library.tensors) {
@@ -374,10 +374,10 @@ void testReciprocityAndLayerMapping()
     itf += "CONDUCTOR " + std::string(name) + " { HEIGHT=" + std::to_string(.05 * id)
            + " THICKNESS=.1 WMIN=.1 SMIN=.1 RPSQ=.1 SIDE_TANGENT=.1 }\n";
   }
-  const auto parsed = parseProcess(itf, "mapping.itf");
+  const auto parsed = itf::parse(itf, "mapping.itf");
   assert(parsed);
   auto process = *parsed.technology;
-  for (auto& layer : process.conductors) layer.get_thickness_polynomial().emplace();
+  for (auto& layer : process.conductors) layer.thickness_polynomial.emplace();
   const auto stack = field_solver::FieldStackAdapter::build(process);
 
   // Distinct coefficients catch a swapped plane even when both contexts are present.

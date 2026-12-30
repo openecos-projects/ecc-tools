@@ -19,7 +19,7 @@
 #include <string>
 
 #include "FieldStack.hpp"
-#include "ProcessTechnology.hpp"
+#include "ircx/itf/Technology.hpp"
 #include "SamplingPlan.hpp"
 #include "sfs/fdm/FDMConfig.hpp"
 #include "signoff/CapLibrary.hpp"
@@ -62,8 +62,8 @@ struct CharacterizationReport
 class CapLibraryBuilder
 {
  public:
-  // Build a process-only signoff capacitance library directly from a parsed ITF ProcessTechnology.
-  static ircx::signoff::CapLibrary build(const ProcessTechnology& process, const CapLibraryBuildOptions& options,
+  // Build a process-only signoff capacitance library directly from a parsed ITF itf::Technology.
+  static ircx::signoff::CapLibrary build(const itf::Technology& process, const CapLibraryBuildOptions& options,
                                          CharacterizationReport* report = nullptr);
 
   // Build directly from an already-constructed process-only FieldStack.

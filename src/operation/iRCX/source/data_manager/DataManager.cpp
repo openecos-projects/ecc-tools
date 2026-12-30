@@ -22,7 +22,7 @@
 #include "CornerData.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
-#include "ProcessReader.hpp"
+#include "ircx/itf/Reader.hpp"
 #include "ProcessBinding.hpp"
 #include "RCXHeader.hpp"
 #include "RCXInterface.hpp"
@@ -167,8 +167,8 @@ void DataManager::buildDatabase()
       layers.register_process_layer(static_cast<int32_t>(layers.get_process_name_to_idx_map().size()), name);
   };
   for (const auto& corner : corners) {
-    for (const auto& conductor : corner.get_process_conductor_list()) register_layer(conductor.get_layer_name());
-    for (const auto& via : corner.get_process_via_list()) register_layer(via.get_layer_name());
+    for (const auto& conductor : corner.get_process_conductor_list()) register_layer(conductor.name);
+    for (const auto& via : corner.get_process_via_list()) register_layer(via.name);
   }
   buildLayerMapping(layers);
   validateProcessBindings(corners, layers, _database->get_layout_data());
@@ -180,23 +180,23 @@ void DataManager::buildDatabase()
 std::vector<CornerData> DataManager::buildCornerDataList()
 {
   std::vector<CornerData> result;
-  std::map<std::string, std::shared_ptr<const ProcessTechnology>> sources;
+  std::map<std::string, std::shared_ptr<const itf::Technology>> sources;
   std::map<std::string, std::shared_ptr<const signoff::CapLibrary>> libraries;
   for (Corner& corner : _config.corner_list) {
     const auto path = std::filesystem::weakly_canonical(corner.get_process_file_path()).string();
     auto& model = sources[path];
     if (!model) {
-      auto parsed = readProcessFile(path);
+      auto parsed = itf::readFile(path);
       std::ostringstream errors;
       for (const auto& diagnostic : parsed.diagnostics) {
         const auto message = diagnostic.source_name + ":" + std::to_string(diagnostic.begin.line) + ":"
             + std::to_string(diagnostic.begin.column) + " [" + diagnostic.code + "] " + diagnostic.field_path + ": " + diagnostic.message;
-        if (diagnostic.severity == ProcessSeverity::kError) errors << message << '\n';
+        if (diagnostic.severity == itf::Severity::kError) errors << message << '\n';
         else RCXLOG.warn(Loc::current(), message);
       }
       if (!parsed)
         RCXLOG.error(Loc::current(), errors.str());
-      model = std::make_shared<const ProcessTechnology>(std::move(*parsed.technology));
+      model = std::make_shared<const itf::Technology>(std::move(*parsed.technology));
     }
     CornerData prototype;
     prototype.set_process_technology(model);
