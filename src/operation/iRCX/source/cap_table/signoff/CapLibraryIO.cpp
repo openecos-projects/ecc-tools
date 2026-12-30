@@ -256,14 +256,12 @@ std::string serializeToBytes(const CapLibrary& lib)
   lib.validate();
   ByteWriter w;
   w.writeBytes(kLibraryMagic.data(), kLibraryMagic.size());
-  w.writeU16(lib.header.major_version);
-  w.writeU16(lib.header.minor_version);
   w.writeF64(lib.header.lateral_window_um);
   w.writeF64(lib.header.half_node_scale);
   w.writeF64(lib.header.background_er);
   w.writeString(lib.header.process_fingerprint);
-  w.writeString(lib.header.process_model_version);
-  w.writeString(lib.header.sampling_spec_version);
+  w.writeString(lib.header.process_model);
+  w.writeString(lib.header.sampling_preset);
   w.writeString(lib.header.solver_info);
 
   // Layers
@@ -328,28 +326,26 @@ std::string serializeToBytes(const CapLibrary& lib)
 CapLibrary deserializeFromBytes(const std::string& raw_bytes)
 {
   if (!raw_bytes.starts_with(std::string_view(kLibraryMagic.data(), kLibraryMagic.size()))) {
-    throw std::runtime_error("signoff: invalid magic, expected an IRCX_CAPTAB 3.0 binary library (text is unsupported)");
+    throw std::runtime_error("signoff: invalid magic, expected an IRCX_CAPTAB binary library (text is unsupported)");
   }
-  if (raw_bytes.size() < kLibraryMagic.size() + 8) throw std::runtime_error("signoff: truncated header");
-  const std::size_t body_size = raw_bytes.size() - 4;
-  ByteReader footer_reader(raw_bytes.data() + body_size, 4);
+  constexpr std::size_t kCrcBytes = sizeof(std::uint32_t);
+  if (raw_bytes.size() < kLibraryMagic.size() + 3 * sizeof(double) + kCrcBytes) {
+    throw std::runtime_error("signoff: truncated header");
+  }
+  const std::size_t body_size = raw_bytes.size() - kCrcBytes;
+  ByteReader footer_reader(raw_bytes.data() + body_size, kCrcBytes);
   const std::uint32_t stored_crc = footer_reader.readU32();
   const std::uint32_t actual_crc = computeCrc32(raw_bytes.data(), body_size);
+  if (stored_crc != actual_crc) throw std::runtime_error("signoff: CRC32 integrity check failed");
+
   ByteReader r(raw_bytes.data() + kLibraryMagic.size(), body_size - kLibraryMagic.size());
   CapLibrary lib;
-  lib.header.major_version = r.readU16();
-  lib.header.minor_version = r.readU16();
-  if (lib.header.major_version != kFormatMajor || lib.header.minor_version != kFormatMinor) {
-    throw std::runtime_error("signoff: unsupported captab version " + std::to_string(lib.header.major_version) + "."
-                             + std::to_string(lib.header.minor_version) + ", expected 3.0");
-  }
-  if (stored_crc != actual_crc) throw std::runtime_error("signoff: CRC32 integrity check failed");
   lib.header.lateral_window_um = r.readF64();
   lib.header.half_node_scale = r.readF64();
   lib.header.background_er = r.readF64();
   lib.header.process_fingerprint = r.readString();
-  lib.header.process_model_version = r.readString();
-  lib.header.sampling_spec_version = r.readString();
+  lib.header.process_model = r.readString();
+  lib.header.sampling_preset = r.readString();
   lib.header.solver_info = r.readString();
 
   const std::uint32_t n_layers = r.readU32();

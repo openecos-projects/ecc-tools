@@ -33,8 +33,9 @@ library across temperatures. It checks every corner against the ITF conductor
 and dielectric geometry, capacitive etch and geometry scale, including when
 another corner already loaded that file.
 
-The reader detects gzip by signature regardless of the filename. It requires
-the 16-byte zero-padded `IRCX_CAPTAB` identifier, numeric version 3.0, a valid
+The reader detects gzip by signature regardless of the filename. The 16-byte
+zero-padded `IRCX_CAPTAB` identifier is immediately followed by the lateral
+window in micrometers, encoded as a little-endian double. The reader checks
 CRC32 and complete tensor coverage. Regenerate incompatible libraries from
 their ITFs. The builder and reader use the response definitions in
 `source/cap_table/signoff/CapLibrary.cpp`.
@@ -47,8 +48,9 @@ their ITFs. The builder and reader use the response definitions in
 2. Apply each corner's scale and capacitive etch. Evaluate isolated wires,
    lateral neighbors, adjacent finite conductors, screened coupling across
    two to four routing layers and via capacitance.
-3. Reconcile the directed observations for each pair. Each endpoint pays half
-   the final cross-layer coupling from its ground capacitance. If the requested
-   debits exceed an endpoint's available ground, scale incident pairs by the
-   tighter endpoint limit before recording either debit. This keeps ground
-   nonnegative and the total debit equal to the emitted cross-layer coupling.
+3. For each cross-layer observation between different signal nets, subtract
+   half the locally shielded coupling from the observing wire's ground and
+   clamp it to zero. A wire that does not observe the pair incurs no debit.
+4. Reconcile coupling independently of available ground. For a pair observed
+   from both sides, average the directional totals and apply both lateral
+   shields. For a one-sided pair, use the locally shielded total.

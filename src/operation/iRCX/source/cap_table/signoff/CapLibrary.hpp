@@ -38,8 +38,6 @@ namespace ircx::signoff {
 
 inline constexpr std::array<char, 16> kLibraryMagic
     = {'I', 'R', 'C', 'X', '_', 'C', 'A', 'P', 'T', 'A', 'B', '\0', '\0', '\0', '\0', '\0'};
-inline constexpr std::uint16_t kFormatMajor = 3;
-inline constexpr std::uint16_t kFormatMinor = 0;
 
 inline constexpr std::size_t kMaxTensorDims = 5;
 inline constexpr std::size_t kMaxTensorChannels = 6;
@@ -208,14 +206,12 @@ void forEachContext(ResponseKind kind, std::size_t layer_count, const std::funct
 
 struct LibraryHeader
 {
-  std::uint16_t major_version = kFormatMajor;
-  std::uint16_t minor_version = kFormatMinor;
   double lateral_window_um = 8.0;
   double half_node_scale = 1.0;
   double background_er = 1.0;
   std::string process_fingerprint;
-  std::string process_model_version = "physical-post-etch-v1";
-  std::string sampling_spec_version = "compact";
+  std::string process_model = "physical-post-etch";
+  std::string sampling_preset = "compact";
   std::string solver_info;
 };
 

@@ -256,7 +256,7 @@ void testSignoffEndToEnd()
   assert(threw);
 }
 
-void testCrossLayerConservation()
+void testCrossLayerGroundDebit()
 {
   Logger::initInst();
   Utility::initInst();
@@ -285,14 +285,18 @@ void testCrossLayerConservation()
   pool.add_net({}, {wire(0, 1, 0)});
   pool.add_net({}, {wire(1, 3, 400)});
   auto& corner = db.get_corner_data_list().emplace_back();
-  auto run = [&](double upper_spacing, double expected, float multiplier = 1.f, float transmission = 1.f) {
+  struct Expected
+  {
+    double coupling, lower_ground, upper_ground;
+  };
+  auto run = [&](double upper_spacing, Expected expected, float multiplier = 1.f, float transmission = 1.f) {
     const auto parsed = parseProcess(
         "DIELECTRIC ILD { HEIGHT=0 THICKNESS=3 ER=4 }\n"
         "CONDUCTOR M1 { HEIGHT=.4 THICKNESS=.1 WMIN=.1 SMIN=.1 RPSQ=.1 }\n"
         "CONDUCTOR M2 { HEIGHT=.8 THICKNESS=.1 WMIN=.1 SMIN=.1 RPSQ=.1 }\n"
         "CONDUCTOR M3 { HEIGHT=1.2 THICKNESS=.1 WMIN=.1 SMIN="
             + std::to_string(upper_spacing) + " RPSQ=.1 }\n",
-        "conservation.itf");
+        "cross_layer.itf");
     assert(parsed);
     auto process = std::make_shared<const ProcessTechnology>(*parsed.technology);
     corner.set_process_technology(process);
@@ -309,27 +313,40 @@ void testCrossLayerConservation()
     auto& rc = db.get_rc_data();
     const auto& pairs = rc.get_merged_coupling_capacitance_map();
     assert(pairs.size() == 1);
-    const double emitted = pairs.at(CouplingKey(0, 1)).front();
-    test::requireNear(emitted, expected);
-    double debit = 0.0;
-    for (int net : {0, 1}) {
-      const double ground = rc.get_corner_net_ground_capacitance_list({0, net}).front();
-      assert(ground >= 0.0);
-      test::requireNear(2.0 - ground, 0.5 * emitted);
-      debit += 2.0 - ground;
-    }
-    test::requireNear(debit, emitted);
+    test::requireNear(pairs.at(CouplingKey(0, 1)).front(), expected.coupling);
+    test::requireNear(rc.get_corner_net_ground_capacitance_list({0, 0}).front(), expected.lower_ground);
+    test::requireNear(rc.get_corner_net_ground_capacitance_list({0, 1}).front(), expected.upper_ground);
   };
-  run(.1, 1.5);       // Directed estimates of 1 and 2 fF.
-  run(.01, 1.0);      // Only the bottom wire sees the partner within its search window.
-  run(.1, 4.0, 4.f);  // Both ends reach their available ground limit.
+  // Each wire starts at 2 fF. Their directed estimates are 1 and 2 fF, respectively.
+  run(.1, {1.5, 1.5, 1.0});
+  run(.01, {1.0, 1.5, 2.0});      // Only the lower wire sees its partner.
+  run(.1, {6.0, 0.0, 0.0}, 4.f);  // Clamping ground leaves the emitted coupling intact.
   // The screen intersects the corridor but neither wire centerline. Only transmission changes.
   TopoEdge screen;
   screen.set_layer_idx(2);
   screen.set_shape(GTLRectInt(375, 100, 625, 400), false);
   pool.add_special_edge_list({screen});
-  run(.1, 1.5 * .25, 1.f, .25f);
-  run(.1, 1.5 * .75, 1.f, .75f);
+  run(.1, {1.5 * .25, 1.875, 1.75}, 1.f, .25f);
+  run(.1, {1.5 * .75, 1.625, 1.25}, 1.f, .75f);
+
+  // A same-net neighbor outside M1's search window shields only M3. M1's debit stays at 0.5 fF.
+  pool = TopoPool{};
+  pool.add_net({}, {wire(0, 1, 0)});
+  pool.add_net({}, {wire(1, 3, 400), wire(1, 3, 2400)});
+  constexpr double upper_shield = 1.75 / 2.0;
+  run(.1, {1.5 * upper_shield, 1.5, 1.75 - upper_shield});
+
+  // An unmapped routing layer covers half of M3 with no fringe extension.
+  // That half uses the fallback response and a unit shield.
+  layers.register_design_layer(4, "M4");
+  layout.get_routing_layer_map()[4].set_layer_idx(4);
+  TopoEdge crossing;
+  crossing.set_layer_idx(4);
+  crossing.set_shape(GTLRectInt(0, 300, 500, 900), false);
+  pool.add_special_edge_list({crossing});
+  constexpr double partial_shield = (1.0 + upper_shield) * 0.5;
+  run(.1, {1.5 * partial_shield, 1.5, 1.75 - partial_shield});
+
   DataManager::destroyInst();
   CapExtractor::destroyInst();
   Utility::destroyInst();
@@ -520,7 +537,7 @@ int main(int argc, char** argv)
   if (scenario == "all" || scenario == "end_to_end") {
     testSignoffEndToEnd();
   }
-  if (scenario == "all" || scenario == "conservation") testCrossLayerConservation();
+  if (scenario == "all" || scenario == "cross_layer_debit") testCrossLayerGroundDebit();
   if (scenario == "all" || scenario == "topology_and_shielding") {
     testReciprocityAndLayerMapping();
     testTopologyAndShielding();

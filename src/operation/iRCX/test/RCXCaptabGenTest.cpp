@@ -262,9 +262,10 @@ DIELECTRIC ILD0 { THICKNESS = 0.40 ER = 4.0 }
   require(s1 == s4, "2-thread and 8-thread signoff captab_gen outputs must be byte-identical");
 
   const auto lib = ircx::signoff::readCapLibraryFile(out_2t);
-  require(lib.header.major_version == 3 && lib.header.minor_version == 0 && lib.layers.size() == 1, "unexpected signoff library header/layers");
+  require(lib.layers.size() == 1, "unexpected signoff layer count");
   require(nearVal(lib.header.half_node_scale, 0.9, 1e-9), "signoff library must preserve HALF_NODE_SCALE_FACTOR");
-  require(lib.header.sampling_spec_version == "compact", "wrong default preset");
+  require(lib.header.process_model == "physical-post-etch", "wrong process model");
+  require(lib.header.sampling_preset == "compact", "wrong default preset");
   require(s1.starts_with("\x1f\x8b"), "default compression must ignore the filename");
   for (std::size_t i = 0; i < lib.axes.size(); ++i)
     for (std::size_t j = 0; j < i; ++j) require(!(lib.axes[i] == lib.axes[j]), "duplicate axis");

@@ -197,9 +197,6 @@ void forEachContext(ResponseKind kind, std::size_t count, const std::function<vo
 
 void CapLibrary::validate() const
 {
-  if (header.major_version != kFormatMajor || header.minor_version != kFormatMinor) {
-    throw std::runtime_error("signoff: unsupported captab version, expected 3.0");
-  }
   const auto positive_finite = [](double value) { return std::isfinite(value) && value > 0.0; };
   if (!positive_finite(header.lateral_window_um) || !positive_finite(header.half_node_scale)
       || !positive_finite(header.background_er) || header.process_fingerprint.empty()) {

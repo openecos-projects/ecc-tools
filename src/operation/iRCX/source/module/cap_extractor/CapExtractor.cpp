@@ -178,7 +178,8 @@ struct CornerGeometry
       order.push_back(id);
       layers[id] = &layer;
       etch_delta_dbu[id] = -std::llround(layer.capacitive_etch / micron_per_dbu);
-      cross_geom[id] = {std::max(0.001, layer.wmin - 2.0 * layer.capacitive_etch), layer.z0, layer.z1};
+      if (routing.contains(id))
+        cross_geom[id] = {std::max(0.001, layer.wmin - 2.0 * layer.capacitive_etch), layer.z0, layer.z1};
     }
     geometry.neighbors.setLayerOrder(order);
     for (const auto& [target, tg] : cross_geom) {
@@ -206,9 +207,9 @@ struct CornerGeometry
     };
 
     auto add_shape = [&](int32_t lid, const GTLRectInt& r, bool horizontal, bool same_orientation) {
-      std::int64_t x0 = gtl::xl(r), x1 = gtl::xh(r), y0 = gtl::yl(r), y1 = gtl::yh(r);
-      if (x1 <= x0 || y1 <= y0)
+      if (!routing.contains(lid))
         return;
+      std::int64_t x0 = gtl::xl(r), x1 = gtl::xh(r), y0 = gtl::yl(r), y1 = gtl::yh(r);
       const auto delta = etch_delta_dbu.contains(lid) ? etch_delta_dbu.at(lid) : 0;
       if (horizontal) {
         apply_etch(y0, y1, delta);
@@ -237,7 +238,10 @@ struct CornerGeometry
           if (shape.get_layer_idx() != first_layer)
             continue;
           const auto& r = shape.get_shape();
-          add_shape(first_layer, r, gtl::xh(r) - gtl::xl(r) >= gtl::yh(r) - gtl::yl(r), true);
+          const std::int64_t dx = std::int64_t{gtl::xh(r)} - gtl::xl(r);
+          const std::int64_t dy = std::int64_t{gtl::yh(r)} - gtl::yl(r);
+          if (dx > 0 && dy > 0)
+            add_shape(first_layer, r, dx >= dy, true);
         }
       }
     }
@@ -258,12 +262,11 @@ struct CornerGeometry
     const auto& same_indices = is_horz ? exact_same_for_horz : exact_same_for_vert;
     for (int32_t delta = 1; delta <= kCrossLayerDelta; ++delta) {
       const int32_t cand_lid = search_up ? (base_lid + delta) : (base_lid - delta);
-      if (!layers.count(cand_lid))
-        continue;
       std::vector<ExactCrossCoverage::Span> cov;
       if (const auto it = indices.find(cand_lid); it != indices.end()) {
-        const int32_t margin = process_margins.at({base_lid, cand_lid});
-        cov = it->second.query(edge_lo, edge_hi, edge_coord, margin);
+        // A design routing layer without process geometry still covers its drawn span.
+        const auto margin = process_margins.find({base_lid, cand_lid});
+        cov = it->second.query(edge_lo, edge_hi, edge_coord, margin == process_margins.end() ? 0 : margin->second);
       }
       if (delta == 1) {
         if (const auto sit = same_indices.find(cand_lid); sit != same_indices.end()) {
@@ -419,7 +422,9 @@ void evaluateCrossLayer(const MultiNeighborCache& multi, const CornerGeometry& g
 {
   const double unit = geometry.micron_per_dbu;
   const auto lid = edge.get_layer_idx();
-  const double max_gap = 15.0 * geometry.layers.at(lid)->smin;
+  const auto layer = geometry.layers.find(lid);
+  const double width = edge.get_width() * unit;
+  const double max_gap = 15.0 * (layer != geometry.layers.end() && layer->second->smin > 0.0 ? layer->second->smin : width);
   const auto partners = multi.crossLayerPartners(edge, cs.lo, cs.hi, unit, 2, signoff::kMaxPairSpan, max_gap);
   for (const auto& cp : partners) {
     const double length = static_cast<double>(cp.hi - cp.lo) * unit;
@@ -429,7 +434,7 @@ void evaluateCrossLayer(const MultiNeighborCache& multi, const CornerGeometry& g
     const auto partner = evaluator.toProcessLayer(other);
     if (!partner)
       continue;
-    const double per_um = evaluator.evaluateCrossLayerCoupling(lid, other, edge.get_width() * unit, cp.edge->get_width() * unit, cp.abs_offset_um);
+    const double per_um = evaluator.evaluateCrossLayerCoupling(lid, other, width, cp.edge->get_width() * unit, cp.abs_offset_um);
     if (!(per_um > 0.0))
       continue;
     const int dir = cp.signed_span < 0 ? -1 : 1;
@@ -454,6 +459,8 @@ void evaluateCrossLayer(const MultiNeighborCache& multi, const CornerGeometry& g
       ground += 0.5 * cap * shield;
     } else if (cp.edge->get_net_idx() != edge.get_net_idx()) {
       observations.push_back({global_id, static_cast<int32_t>(cp.edge - edge_base), cap, shield});
+      // Only the observing wire's shield applies to its ground debit.
+      ground = std::max(0.0, ground - 0.5 * cap * shield);
     }
   }
 }
@@ -513,8 +520,8 @@ CornerResult evaluateCorner(Database& db, SharedGeometry& shared, const CornerDa
                 const auto& r = nb->get_shape();
                 const bool horizontal = nb->get_line_segment().get_is_horizontal();
                 const auto& master = edge.get_shape();
-                const auto x0 = seg.get_is_horizontal() ? gtl::yl(master) : gtl::xl(master);
-                const auto x1 = seg.get_is_horizontal() ? gtl::yh(master) : gtl::xh(master);
+                const std::int64_t x0 = seg.get_is_horizontal() ? gtl::yl(master) : gtl::xl(master);
+                const std::int64_t x1 = seg.get_is_horizontal() ? gtl::yh(master) : gtl::xh(master);
                 const auto lo = horizontal ? gtl::yl(r) : gtl::xl(r);
                 const auto hi = horizontal ? gtl::yh(r) : gtl::xh(r);
                 return std::max(0.0, unit * (low ? x0 - hi : lo - x1));
@@ -572,9 +579,9 @@ double reconcilePair(std::span<const CrossObservation> observations)
     sum[direction] += obs.cap;
     weighted[direction] += obs.cap * obs.shield;
   }
-  if (sum[0] == 0.0 || sum[1] == 0.0)
-    return weighted[0] + weighted[1];
-  return 0.5 * (sum[0] + sum[1]) * ((weighted[0] / sum[0]) * (weighted[1] / sum[1]));
+  const double directions = sum[0] > 0.0 && sum[1] > 0.0 ? 2.0 : 1.0;
+  const auto shield = [&](int d) { return sum[d] > 0.0 ? weighted[d] / sum[d] : 1.0; };
+  return ((sum[0] + sum[1]) / directions) * (shield(0) * shield(1));
 }
 
 constexpr std::size_t kShards = 64;
@@ -646,38 +653,13 @@ void publishCorner(Database& db, const std::vector<int32_t>& owners, CornerResul
 {
   auto& pool = db.get_topo_pool();
   auto& rc = db.get_rc_data();
-  auto lateral = reconcile(result.lateral, owners, threads);
-  auto cross = reconcile(result.cross, owners, threads);
-
-  std::vector<double> ground(pool.get_edge_pool().size());
-  for (std::size_t i = 0; i < owners.size(); ++i)
-    ground[owners[i]] += result.ground[i];
-
-  // An owner can collect multiple pieces. Limit all its incident cross-layer pairs proportionally
-  // if their combined debit would exhaust its ground, independent of pair traversal order.
-  std::vector<double> scale(ground.size());
-  for (const auto& shard : cross) {
-    for (const auto& pair : shard) {
-      scale[pair.a] += 0.5 * pair.cap;
-      scale[pair.b] += 0.5 * pair.cap;
-    }
-  }
-  for (std::size_t i = 0; i < scale.size(); ++i) {
-    scale[i] = scale[i] > ground[i] ? ground[i] / scale[i] : 1.0;
-  }
-  for (auto& shard : cross) {
-    for (auto& pair : shard) {
-      pair.cap *= std::min(scale[pair.a], scale[pair.b]);
-      ground[pair.a] -= 0.5 * pair.cap;
-      ground[pair.b] -= 0.5 * pair.cap;
-    }
+  for (std::size_t i = 0; i < owners.size(); ++i) {
+    const auto& owner = pool.get_edge(owners[i]);
+    rc.get_corner_net_ground_capacitance_list({corner, owner.get_net_idx()})[owner.get_edge_idx()] += result.ground[i];
   }
 
-  for (const auto& edge : pool.get_edge_pool()) {
-    const auto id = pool.get_edge_idx(edge.get_net_idx(), edge.get_edge_idx());
-    rc.get_corner_net_ground_capacitance_list({corner, edge.get_net_idx()})[edge.get_edge_idx()] = std::max(0.0, ground[id]);
-  }
-
+  const auto lateral = reconcile(result.lateral, owners, threads);
+  const auto cross = reconcile(result.cross, owners, threads);
   auto& merged = rc.get_merged_coupling_capacitance_map();
   const auto count = db.get_corner_data_list().size();
   if (corner == 0) {
@@ -689,8 +671,6 @@ void publishCorner(Database& db, const std::vector<int32_t>& owners, CornerResul
   for (const auto* family : {&lateral, &cross}) {
     for (const auto& shard : *family) {
       for (const auto& pair : shard) {
-        if (pair.cap <= 0.0)
-          continue;
         auto& values = merged[CouplingKey(pair.a, pair.b)];
         if (values.empty())
           values.resize(count);

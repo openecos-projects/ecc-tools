@@ -8,7 +8,10 @@ import tempfile
 import unittest
 import zlib
 
-from native_fixture import check_nonzero_parasitics, prepare_rcx_config
+if __package__:
+    from .native_fixture import check_nonzero_parasitics, prepare_rcx_config
+else:
+    from native_fixture import check_nonzero_parasitics, prepare_rcx_config
 
 
 SPEF = '*SPEF "IEEE 1481-1998"\n*D_NET n 1\n*CAP\n1 n:1 1\n*RES\n1 n:1 n:2 2\n*END\n'
@@ -71,7 +74,15 @@ class NativeFixtureTest(unittest.TestCase):
         self.assertEqual(original[4:8], bytes(4))
         binary = gzip.decompress(original)
         self.assertEqual(binary[:16], b"IRCX_CAPTAB" + bytes(5))
-        self.assertEqual(struct.unpack_from("<HH", binary, 16), (3, 0))
+        # The lateral window, geometry scale and background permittivity follow the magic directly.
+        header = struct.Struct("<dddI")
+        window, scale, er, fingerprint_size = header.unpack_from(binary, 16)
+        self.assertEqual((window, scale, er), (8.0, 1.0, 1.0))
+        offset = 16 + header.size + fingerprint_size
+        for value in (b"physical-post-etch", b"fast"):
+            field = struct.pack("<I", len(value)) + value
+            self.assertEqual(binary[offset:offset + len(field)], field)
+            offset += len(field)
         self.assertEqual(zlib.crc32(binary[:-4]), int.from_bytes(binary[-4:], "little"))
         self.assertEqual(table(), original)
 

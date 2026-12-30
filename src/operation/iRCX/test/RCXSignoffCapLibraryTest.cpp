@@ -184,14 +184,18 @@ void testRoundTripAndIntegrity()
   };
 
   require(bytes.substr(0, 16) == std::string("IRCX_CAPTAB", 11) + std::string(5, '\0'), "wrong magic");
-  require(bytes.substr(16, 4) == std::string("\3\0\0\0", 4), "wrong version");
+  // The first field after the magic is the little-endian binary64 lateral window (8.0 um).
+  require(bytes.substr(16, 8) == std::string("\0\0\0\0\0\0\x20\x40", 8), "wrong lateral window offset or encoding");
   rejects("P metal1 SUBSTRATE - .2\n-1 -1 0 0 0\n", "magic");
   const auto body = bytes.substr(0, bytes.size() - 4);
-  for (int i = 0; i < 20; ++i) {
+  for (int i = 0; i < 16; ++i) {
     auto altered = body;
     altered[i] ^= 1;
-    rejects(with_crc(altered), i < 16 ? "magic" : "version");
+    rejects(with_crc(altered), "magic");
   }
+  auto zero_window = body;
+  zero_window.replace(16, 8, 8, '\0');
+  rejects(with_crc(zero_window), "invalid process metadata");
   rejects(bytes.substr(0, 20), "truncated");
   rejects(with_crc(body + "extra"), "trailing");
   bytes[bytes.size() / 2] ^= 0x55;

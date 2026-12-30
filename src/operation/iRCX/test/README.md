@@ -41,7 +41,7 @@ The GCD native smoke runs the module helper with actual extraction.
 | `RCXMetalDensityTest.cpp` | Density union | `unit` |
 | `RCXLayoutDensityTest.cpp` | Layout density | `integration` |
 | `RCXSignoffCapLibraryTest.cpp` | Binary schema, integrity checks and interpolation | `unit` |
-| `RCXSignoffCapEngineTest.cpp` | Layer mapping, shielding, reciprocal coupling and ground conservation | `unit` |
+| `RCXSignoffCapEngineTest.cpp` | Layer mapping, shielding, reciprocal coupling and per-observation ground debits | `unit` |
 | `RCXSignoffCapAccuracyTest.cpp` | Response accuracy and screen transmission | `integration` |
 | `RCXOpenCapTabTest.cpp` | PreRoute text format | `unit` |
 | `RCXCaptabGenTest.cpp`, `RCXFieldSolverTest.cpp` | Generator modes, field solves and process identity | `integration` |

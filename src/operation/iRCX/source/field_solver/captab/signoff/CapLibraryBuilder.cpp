@@ -809,7 +809,7 @@ ircx::signoff::CapLibrary CapLibraryBuilder::buildFromStack(const FieldStack& st
   lib.header.half_node_scale = stack.geometry_scale;
   lib.header.background_er = stack.background_er;
   lib.header.process_fingerprint = FieldStackAdapter::processFingerprint(stack);
-  lib.header.sampling_spec_version = presetTag(options.preset);
+  lib.header.sampling_preset = presetTag(options.preset);
   lib.header.solver_info = "sfs::fdm::FDM2DSolver";
 
   const std::size_t n_layers = stack.routing_layers.size();
