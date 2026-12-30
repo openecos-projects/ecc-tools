@@ -145,6 +145,20 @@ END PREROUTE_CAP_TABLE
   requireLoadThrows(R"(
 FORMAT OPEN_CAPTAB
 PROCESS P
+BEGIN LAYER_RC
+  METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
+END LAYER_RC
+BEGIN PREROUTE_CAP_TABLE
+  LAYER M1
+    open 0.1 0.1 0.02 0 0 0.05
+    open 0.1 inf 0.04 0 0 0.00
+  END LAYER
+END PREROUTE_CAP_TABLE
+)",
+                    "missing TEMP_C header");
+  requireLoadThrows(R"(
+FORMAT OPEN_CAPTAB
+PROCESS P
 TEMP_C 25.0
 BEGIN LAYER_RC
   METAL M1 0.1 0.1 0.2 open 0.1 0 0 0
