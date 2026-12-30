@@ -292,6 +292,11 @@ auto searchSourceCandidates(Design& design, Clock& clock, Wrapper& wrapper, Cloc
     }
     auto candidate = edit;
     candidate.new_master = master;
+    // A routed supply can require the replacement to preserve width and pin shapes.
+    // Reject incompatible masters before scoring, while the original is still an option.
+    if (!wrapper.captureClockResizePinBindings(candidate) || candidate.resize_pin_bindings != edit.resize_pin_bindings) {
+      continue;
+    }
     const auto width = geometry->footprint.width_dbu;
     if (width > original.footprint.width_dbu) {
       auto [pose, inserted] = result.poses.try_emplace(width);

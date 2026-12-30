@@ -14,6 +14,7 @@ void register_eccdb(pybind11::module_& module)
   sdk_module.attr("SUPPORTS_FAST_GR_PROBE") = true;
   sdk_module.attr("NATIVE_DEF_GZIP") = true;
   sdk_module.attr("NATIVE_THREAD_OVERRIDES") = true;
+  sdk_module.attr("LIBERTY_CACHE") = true;
   sdk_module.attr("GDS_EXPORT_REPORT") = true;
   sdk_module.attr("GDS_TRANSITIVE_LIBRARY_MERGE") = true;
   sdk::DatabaseClass database(sdk_module, "Database");

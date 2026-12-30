@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -19,6 +20,18 @@ class ClockTreePack;
 namespace ecc::scripting {
 
 [[nodiscard]] std::vector<std::string> supportedTools();
+
+struct LibertyCacheStats
+{
+  bool cached;
+  std::size_t file_count;
+  std::uint64_t hits;
+  std::uint64_t misses;
+};
+
+// Eviction releases the libraries. Counters cover all opt-in lookups in this process.
+void clearLibertyCache();
+[[nodiscard]] LibertyCacheStats libertyCacheStats();
 
 // Clock capture requires physical geometry even when STA can run from a logical read view.
 [[nodiscard]] bool staCapturesClockTree(const std::filesystem::path& config, const std::string& options_json);

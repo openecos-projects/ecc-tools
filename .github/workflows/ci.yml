@@ -26,12 +26,15 @@ jobs:
       - name: Build wheel
         uses: ./.github/actions/build-wheel
 
-      - name: Run process parser regression
+      - name: Run iRCX regressions
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          cmake --build build --target ircx_process_parser_test ircx_process_evaluator_test --parallel 2
-          ctest --test-dir build -R '^ircx_process_(parser|evaluator)_test$' --output-on-failure --no-tests=error
+          cmake --build build --target ircx_process_parser_test ircx_process_evaluator_test \
+            ircx_open_captab_test ircx_signoff_cap_library_test ircx_signoff_cap_engine_test \
+            ircx_captab_gen_test ircx_spef_test --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error \
+            -R '^ircx_((process_(parser|evaluator)|open_captab|signoff_cap_library|captab_gen|native_fixture)_test|signoff_cap_engine_.+|spef_.+)$'
 
       - name: Run EccDB and operation regressions
         env:
@@ -58,6 +61,13 @@ jobs:
           cmake --build build --target ista_native_adapter_test spef_name_expansion_test eccdb_emir_routed_via_test --parallel 2
           ctest --test-dir build -R '^(StaNativeAdapterTest[.]|spef_name_expansion_test$|EmirGeometryTest[.])' --output-on-failure --no-tests=error
 
+      - name: Run the SDC fidelity trace regressions
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          cmake --build build --target test_ista_sdc_trace --parallel 2
+          ctest --test-dir build -R '^ista_sdc_trace$' --output-on-failure --no-tests=error
+
       - name: Run iCTS regressions
         env:
           SCCACHE_GHA_ENABLED: "true"
@@ -66,9 +76,9 @@ jobs:
             icts_test_data_manager icts_test_data_manager_config icts_test_data_manager_lifecycle_exit \
             icts_test_data_manager_adapter_fast_sta icts_test_data_manager_adapter_sdc \
             icts_test_data_manager_design icts_test_data_manager_lifecycle icts_test_data_manager_io \
-            UnifiedClusterTest UnifiedOptTest icts_test_module_routing \
+            UnifiedClusterTest UnifiedOptTest Audit19SynthesisTest icts_test_toolkit_logger icts_test_module_routing \
             icts_test_module_synthesis icts_test_module_output --parallel 2
-          ctest --test-dir build -R '^(icts_test_data_manager(_(config|adapter_fast_sta|adapter_sdc|design|io|lifecycle|lifecycle_exit))?|icts_test_module_(routing|synthesis|output)|Unified(Cluster|Opt)Test)$' --output-on-failure --no-tests=error
+          ctest --test-dir build -R '^(icts_test_data_manager(_(config|adapter_fast_sta|adapter_sdc|design|io|lifecycle|lifecycle_exit))?|icts_test_module_(routing|synthesis|output)|icts_test_toolkit_logger|Unified(Cluster|Opt)Test|Audit19SynthesisTest)$' --output-on-failure --no-tests=error
 
       - name: Upload repaired wheel
         uses: actions/upload-artifact@v4

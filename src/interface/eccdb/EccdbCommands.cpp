@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cmath>
 #include <fstream>
@@ -27,6 +28,10 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include <json.hpp>
 
@@ -148,10 +153,10 @@ using ConfigMap = std::map<std::string, std::any>;
 [[nodiscard]] bool isFrontendKey(std::string_view key)
 {
   const auto plain = undashed(key);
-  return plain == "liberty_files" || plain == "sdc_file" || plain == "spef_file" || plain == "vcd_file" || plain == "work_dir"
-         || plain == "simple" || plain == "macro_only" || plain == "operation" || plain == "peak" || plain == "average" || plain == "reference_verilog"
-         || plain == "top_module" || plain == "extract_lib" || plain == "step_json" || plain == "timing_json"
-         || plain == "capture_clock_tree" || plain == "clock_tree_stage" || plain == "clock_tree_rc_corner"
+  return plain == "liberty_files" || plain == "reuse_liberty" || plain == "sdc_file" || plain == "spef_file" || plain == "vcd_file"
+         || plain == "work_dir" || plain == "simple" || plain == "macro_only" || plain == "operation" || plain == "peak"
+         || plain == "average" || plain == "reference_verilog" || plain == "top_module" || plain == "extract_lib" || plain == "step_json"
+         || plain == "timing_json" || plain == "capture_clock_tree" || plain == "clock_tree_stage" || plain == "clock_tree_rc_corner"
          || plain == "clock_tree_liberty_corner" || plain == "clock_tree_temperature_c" || plain == "clock_tree_diagnostics";
 }
 
@@ -422,6 +427,8 @@ using ConfigMap = std::map<std::string, std::any>;
 class LibertyInputs
 {
  public:
+  LibertyInputs() = default;
+
   explicit LibertyInputs(const std::vector<std::string>& paths) : _libraries(eccdb::adapters::loadLibertyLibrariesParallel(paths))
   {
     _raw.reserve(_libraries.size());
@@ -454,6 +461,102 @@ class LibertyInputs
   std::vector<std::unique_ptr<eccdb::LibLibrary>> _libraries;
   std::vector<eccdb::LibLibrary*> _raw;
 };
+
+struct LibertyFileKey
+{
+  std::string path;
+  std::uintmax_t device = 0;
+  std::uintmax_t inode = 0;
+  std::int64_t mtime_ns = 0;
+  std::int64_t ctime_ns = 0;
+  std::uintmax_t size = 0;
+
+  bool operator==(const LibertyFileKey&) const = default;
+};
+
+[[nodiscard]] std::optional<std::vector<LibertyFileKey>> libertySignature(const std::vector<std::string>& paths)
+{
+  if (paths.empty())
+    return std::nullopt;
+  std::vector<LibertyFileKey> signature;
+  signature.reserve(paths.size());
+  for (const auto& path : paths) {
+    std::error_code error;
+    const auto absolute = std::filesystem::absolute(path, error);
+    if (error)
+      return std::nullopt;
+    auto& key = signature.emplace_back();
+    key.path = absolute.lexically_normal().string();
+#ifndef _WIN32
+    struct stat info;
+    if (::stat(path.c_str(), &info) != 0)
+      return std::nullopt;
+    key.device = info.st_dev;
+    key.inode = info.st_ino;
+    key.size = info.st_size;
+    const auto nanos = [](const timespec& time) { return time.tv_sec * 1'000'000'000LL + time.tv_nsec; };
+#ifdef __APPLE__
+    key.mtime_ns = nanos(info.st_mtimespec);
+    key.ctime_ns = nanos(info.st_ctimespec);
+#else
+    key.mtime_ns = nanos(info.st_mtim);
+    key.ctime_ns = nanos(info.st_ctim);
+#endif
+#else
+    key.size = std::filesystem::file_size(path, error);
+    if (error)
+      return std::nullopt;
+    const auto modified = std::filesystem::last_write_time(path, error);
+    if (error)
+      return std::nullopt;
+    key.mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(modified.time_since_epoch()).count();
+#endif
+  }
+  return signature;
+}
+
+// All access, including the lifetime of borrowed pointers, is serialized by nativeStageMutex().
+// STA and PW copy the models they need during initialization and detach before execution.
+struct LibertyCache
+{
+  std::vector<LibertyFileKey> signature;
+  LibertyInputs inputs;
+  std::uint64_t hits = 0;
+  std::uint64_t misses = 0;
+
+  void clear() noexcept
+  {
+    signature.clear();
+    inputs.clear();
+  }
+
+  [[nodiscard]] const LibertyInputs& load(const Json& options, LibertyInputs& local)
+  {
+    const auto paths = stringList(options, "liberty_files");
+    const bool reuse = boolOption(options, "reuse_liberty", false);
+    auto key = reuse ? libertySignature(paths) : std::nullopt;
+    if (key && *key == signature) {
+      ++hits;
+      return inputs;
+    }
+    if (reuse)
+      ++misses;
+    // Evict before parsing to bound peak memory and leave the slot empty on failure.
+    clear();
+    if (paths.empty()) {
+      throw std::invalid_argument("EccDB native stage requires option 'liberty_files' with at least one path");
+    }
+    if (!key) {
+      local = LibertyInputs(paths);
+      return local;
+    }
+    inputs = LibertyInputs(paths);
+    signature = std::move(*key);
+    return inputs;
+  }
+};
+
+LibertyCache liberty_cache;
 
 [[nodiscard]] std::unique_ptr<spef::SpefReader> loadSpef(const Json& options)
 {
@@ -551,6 +654,7 @@ void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config
     throw std::invalid_argument("cts thread_number must be a signed 32-bit integer");
   }
   const auto workers = worker_option ? std::max(1, jsonInt32(*worker_option, "thread_number")) : 4;
+  liberty_cache.clear();
   LibertyInputs liberty{liberty_paths};
   auto source = std::make_shared<eccdb::adapter::icts::CtsEccdbAdapter>(
       context, [&liberty](const std::string& master_name) { return liberty.findCell(master_name); }, sdc_path, liberty.raw(), std::move(anchor), workers);
@@ -650,7 +754,8 @@ void runRcx(eccdb::DatabaseContext& context, const std::filesystem::path& config
 void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config,
             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree)
 {
-  LibertyInputs liberty{stringList(options, "liberty_files", true)};
+  LibertyInputs liberty;
+  const auto& inputs = liberty_cache.load(options, liberty);
   auto spef = loadSpef(options);
   const bool extract_lib = boolOption(options, "extract_lib");
   std::optional<ClockTreeMetadata> metadata;
@@ -670,7 +775,7 @@ void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
       [&] { eccdb::adapters::bindStaSource(interface, nullptr); },
       [&] {
         eccdb::adapters::bindStaSource(interface, &context,
-                                  {.liberty_libraries = liberty.raw(),
+                                  {.liberty_libraries = inputs.raw(),
                                    .spef_reader = spef.get(),
                                    .sdc_path = optionalString(options, "sdc_file").value_or(""),
                                    .spef_path = optionalString(options, "spef_file").value_or("")});
@@ -709,7 +814,8 @@ std::filesystem::path runPw(eccdb::DatabaseContext& context, const Json& options
     throw std::invalid_argument("Windowed power requires an existing vcd_file");
   }
   std::filesystem::path dataset;
-  LibertyInputs liberty{stringList(options, "liberty_files", true)};
+  LibertyInputs liberty;
+  const auto& inputs = liberty_cache.load(options, liberty);
   auto spef = loadSpef(options);
   // Windowed analysis streams the trace directly from the source path.
   auto vcd = mode == ecc::PowerMode::kAverage ? loadVcd(options) : nullptr;
@@ -719,7 +825,7 @@ std::filesystem::path runPw(eccdb::DatabaseContext& context, const Json& options
       [&] { eccdb::adapters::bindPwSource(interface, nullptr); },
       [&] {
         eccdb::adapters::bindPwSource(interface, &context,
-                                 {.liberty_libraries = liberty.raw(),
+                                 {.liberty_libraries = inputs.raw(),
                                   .spef_reader = spef.get(),
                                   .vcd_reader = vcd.get(),
                                   .sdc_path = optionalString(options, "sdc_file").value_or(""),
@@ -869,6 +975,18 @@ void runLvs(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
 }
 
 }  // namespace
+
+void clearLibertyCache()
+{
+  std::scoped_lock lock{eccdb::adapters::nativeStageMutex()};
+  liberty_cache.clear();
+}
+
+LibertyCacheStats libertyCacheStats()
+{
+  std::scoped_lock lock{eccdb::adapters::nativeStageMutex()};
+  return {!liberty_cache.signature.empty(), liberty_cache.signature.size(), liberty_cache.hits, liberty_cache.misses};
+}
 
 std::vector<std::string> supportedTools()
 {

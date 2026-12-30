@@ -109,6 +109,7 @@ test
 test/**
 !test/eccdb_python/
 !test/eccdb_python/test_eccdb_thread_options.py
+!test/eccdb_python/test_liberty_cache.py
 !test/eccdb_python/test_placement_usage.py
 !test/eccdb_python/test_buffer_actions.py
 !test/conftest.py

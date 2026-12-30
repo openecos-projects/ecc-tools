@@ -318,11 +318,11 @@ def test_large_diagonal_net_has_bounded_recursion(tmp_path, descending):
     assert _evaluate_wirelength(tmp_path, points)["Wirelength"] == {"HPWL": length, "FLUTE": length}
 
 
-def test_unsupported_tree_span_does_not_publish_a_partial_flute_total(tmp_path):
+def test_steiner_length_and_half_perimeter_exceed_signed_32_bit_range(tmp_path):
     side = 1_100_000_000
     report = _evaluate_wirelength(tmp_path, [(0, 0), (side, 0), (0, side), (side, side)])
-    assert report["Wirelength"] == {"HPWL": 2 * side}
-    assert "limits" in report["flute_unavailable_reason"]
+    assert report["Wirelength"] == {"HPWL": 2 * side, "FLUTE": 3 * side}
+    assert "flute_unavailable_reason" not in report
 
 
 def test_placement_dbu_precision_and_atomic_rejection(tmp_path):

@@ -97,6 +97,11 @@ void bindTools(py::module_& module, DatabaseClass& db)
 {
   using namespace py::literals;
   module.def("supported_tools", &ecc::scripting::supportedTools);
+  module.def("clear_liberty_cache", &ecc::scripting::clearLibertyCache, "Release cached STA/PW Liberty inputs without resetting counters.");
+  module.def("liberty_cache_stats", [] {
+    const auto stats = ecc::scripting::libertyCacheStats();
+    return py::dict("cached"_a = stats.cached, "file_count"_a = stats.file_count, "hits"_a = stats.hits, "misses"_a = stats.misses);
+  });
   module.def("run_tool", runTool, "database"_a, "tool"_a, "config"_a = "", "options"_a = py::none());
   db.def("run_tool", runTool, "tool"_a, "config"_a = "", "options"_a = py::none());
   module.def("check_global_route_region", checkRegion, "database"_a, "bbox_dbu"_a, "config"_a = "", "options"_a = py::none());

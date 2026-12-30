@@ -434,7 +434,7 @@ py::dict placementEval(Database& database)
     if (!flute_error.empty()) return;
     std::sort(pins.begin(), pins.end());
     pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
-    // FLUTE uses signed int for both 2*(degree+1) storage and per-tree length.
+    // FLUTE indexes 2*(degree+1) entries with int and stores lengths in DTYPE.
     if (pins.size() >= std::numeric_limits<int>::max() / 2 || span >= std::numeric_limits<Flute::DTYPE>::max()) {
       flute_error = "net exceeds FLUTE degree or coordinate limits";
       return;
