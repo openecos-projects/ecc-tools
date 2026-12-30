@@ -455,14 +455,20 @@ class GRRefinementTermination
     if (accepted == 0) {
       return "converged";
     }
-    const bool overflow_improved = previous_overflow >= 0.0 ? (previous_overflow - overflow > 1e-9) : (overflow > 1e-9);
+    const bool overflow_dropped = previous_overflow >= 0.0 && (previous_overflow - overflow > 1e-9);
+    const bool overflow_improved
+        = previous_overflow >= 0.0 ? (overflow_dropped && (overflow <= 1e-9 || relativeGain(previous_overflow, overflow) >= tolerance_)) : (overflow > 1e-9);
     if (tolerance_ == 0 || overflow_improved) {
       small_gain_sweeps_ = 0;
       return {};
     }
-    bool small = true;
+    const double total_before = before[0] + before[1];
+    const double total_after = after[0] + after[1];
+    bool small = relativeGain(total_before, total_after) < tolerance_;
     for (size_t i = 0; i < before.size(); ++i) {
-      small = small && relativeGain(before[i], after[i]) < tolerance_;
+      if (before[i] >= tolerance_ * total_before) {
+        small = small && relativeGain(before[i], after[i]) < tolerance_;
+      }
     }
     small_gain_sweeps_ = small ? small_gain_sweeps_ + 1 : 0;
     return small_gain_sweeps_ >= 2 ? "relative_stagnation" : std::string_view{};
@@ -523,14 +529,20 @@ struct GRRefinementProgress
         = [](double start, double last, double current) { return std::abs(last - current) <= 0.10 * std::max(0.0, start - current) + GRParams::kEpsilon; };
     const int64_t wire_gain = std::max<int64_t>(0, entry.wire - wire);
     const int64_t wire_change = std::abs(previous.wire - wire);
-    return small(entry.pressure, previous.pressure, pressure) && small(entry.overflow, previous.overflow, overflow) && wire_change <= wire_gain / 10;
+    const int64_t wire_tol = std::max<int64_t>(wire_gain / 10, entry.wire / 10000);
+    return small(entry.pressure, previous.pressure, pressure) && small(entry.overflow, previous.overflow, overflow) && wire_change <= wire_tol;
   }
 };
 
 inline bool grLowComponentGain(const GRRiskCost& before, const GRRiskCost& after, double tolerance)
 {
-  return GRRefinementTermination::relativeGain(before.native, after.native) < tolerance
-         && GRRefinementTermination::relativeGain(before.ap, after.ap) < tolerance;
+  const double total_before = before.total();
+  if (GRRefinementTermination::relativeGain(total_before, after.total()) >= tolerance) {
+    return false;
+  }
+  const bool native_small = before.native < tolerance * total_before || GRRefinementTermination::relativeGain(before.native, after.native) < tolerance;
+  const bool ap_small = before.ap < tolerance * total_before || GRRefinementTermination::relativeGain(before.ap, after.ap) < tolerance;
+  return native_small && ap_small;
 }
 
 // Estimate local sweep work from full-sweep reads and a one-GCell detour around each overloaded edge.
@@ -655,7 +667,11 @@ class GRFastRefinement
         // When overflow is clear, weak progress triggers a fresh global review that can reopen full sweeps.
         const bool clear_and_weak = now.overflow <= GRParams::kEpsilon && now.diminishingSince(previous_full, entry);
         phase_ = clear_and_weak ? GRRefinementPhase::Review : GRRefinementPhase::Exact;
-        termination = GRRefinementTermination(tolerance);
+        // Preserve a single stagnant live sweep in termination so one exact verification sweep
+        // suffices when the design has already plateaued; an improving exact sweep resets it.
+        if (!ordinary_stop.empty()) {
+          termination = GRRefinementTermination(tolerance);
+        }
       }
       return {};
     }

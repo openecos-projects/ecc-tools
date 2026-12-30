@@ -425,6 +425,30 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
   return true;
 }
 
+namespace {
+
+std::optional<GRSearchBounds> grPinSearchBounds(const GRGridGraph& grid, const GRNet& net, int32_t margin)
+{
+  if (margin <= 0 || net.get_pin_list().empty()) {
+    return std::nullopt;
+  }
+  GRSearchBounds box;
+  for (const auto& pin : net.get_pin_list()) {
+    box.include(pin.grid_coord.get_x(), pin.grid_coord.get_y());
+  }
+  GRSearchBounds expanded{
+      std::max<int32_t>(0, box.min_x - margin),
+      std::min<int32_t>(grid.getXSize() - 1, box.max_x + margin),
+      std::max<int32_t>(0, box.min_y - margin),
+      std::min<int32_t>(grid.getYSize() - 1, box.max_y + margin)};
+  if (expanded.min_x > 0 || expanded.max_x < grid.getXSize() - 1 || expanded.min_y > 0 || expanded.max_y < grid.getYSize() - 1) {
+    return expanded;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 bool GlobalRouter::incrementalRerouteNet(GRNet& net)
 {
   GRTree old_tree = net.release_tree();
@@ -445,8 +469,35 @@ bool GlobalRouter::incrementalRerouteNet(GRNet& net)
     return true;
   }
 
-  // 2. Real iRT 3D maze route (congestion + history + detour aware)
-  MazeCandidate candidate = buildMazeCandidate(net, params_, maze_workspace_);
+  // 2. Real iRT 3D maze route (congestion + history + detour aware).
+  // Try bounded search boxes around the pin bbox first to avoid full-chip A* expansion on
+  // large grids. On clean/low-overflow grids, fall back wider if a bounded path still
+  // overflows so macro-bank detours stay overflow-free; on congested grids, fall back only
+  // when disconnected.
+  const size_t grid_cells = static_cast<size_t>(grid_graph_.getXSize()) * static_cast<size_t>(grid_graph_.getYSize());
+  const bool large_grid = grid_cells > 65536;
+  const bool congested_grid = grid_graph_.getTotalOverflow() > 500.0;
+  MazeCandidate candidate;
+  const int32_t tight_margin = large_grid ? (congested_grid ? 24 : 64) : 32;
+  const auto tight_bounds = grPinSearchBounds(grid_graph_, net, tight_margin);
+  candidate = buildMazeCandidate(net, params_, maze_workspace_, tight_bounds ? &*tight_bounds : nullptr);
+  if (!candidate.built && tight_bounds) {
+    const auto wide_bounds = (large_grid && congested_grid) ? grPinSearchBounds(grid_graph_, net, 64) : std::nullopt;
+    if (wide_bounds) {
+      candidate = buildMazeCandidate(net, params_, maze_workspace_, &*wide_bounds);
+    }
+    if (!candidate.built) {
+      candidate = buildMazeCandidate(net, params_, maze_workspace_, nullptr);
+    }
+  } else if (candidate.built && tight_bounds && !congested_grid && !isEmpty(candidate.tree)
+             && net.getOverflow(grid_graph_, candidate.tree) > GRParams::kEpsilon) {
+    const double bounded_ovf = net.getOverflow(grid_graph_, candidate.tree);
+    MazeCandidate full_cand = buildMazeCandidate(net, params_, maze_workspace_, nullptr);
+    if (full_cand.built && !isEmpty(full_cand.tree)
+        && net.getOverflow(grid_graph_, full_cand.tree) + GRParams::kEpsilon < bounded_ovf) {
+      candidate = std::move(full_cand);
+    }
+  }
   if (candidate.built && !isEmpty(candidate.tree)) {
     GRCommittedUsage usage;
     finishMazeCandidate(net, params_, candidate, nullptr, nullptr, usage);
@@ -466,6 +517,134 @@ bool GlobalRouter::incrementalRerouteNet(GRNet& net)
   net.commitUsage(grid_graph_, params_, direct_tree);
   net.set_tree(std::move(direct_tree));
   return true;
+}
+
+void GlobalRouter::incrementalRerouteNets(const std::vector<size_t>& gr_indices)
+{
+  if (gr_indices.empty()) {
+    return;
+  }
+  const size_t num_threads = routingThreadCount();
+  if (gr_indices.size() < 16 || num_threads <= 1) {
+    for (size_t idx : gr_indices) {
+      if (idx < net_list_.size()) {
+        incrementalRerouteNet(net_list_[idx]);
+      }
+    }
+    return;
+  }
+
+  // 1. Rip up old trees and fast-commit zero-overflow pattern routes immediately.
+  std::vector<size_t> maze_indices;
+  maze_indices.reserve(gr_indices.size());
+  for (size_t idx : gr_indices) {
+    if (idx >= net_list_.size()) {
+      continue;
+    }
+    GRNet& net = net_list_[idx];
+    GRTree old_tree = net.release_tree();
+    if (!isEmpty(old_tree)) {
+      net.ripupUsage(grid_graph_, params_, old_tree);
+    }
+    if (net.get_pin_list().size() < 2) {
+      continue;
+    }
+    GRTree candidate_tree;
+    if (buildPatternTree(net, grid_graph_, params_, candidate_tree) && !isEmpty(candidate_tree)
+        && net.getOverflow(grid_graph_, candidate_tree) <= GRParams::kEpsilon) {
+      net.commitUsage(grid_graph_, params_, candidate_tree);
+      net.set_tree(std::move(candidate_tree));
+      continue;
+    }
+    maze_indices.push_back(idx);
+  }
+  if (maze_indices.empty()) {
+    return;
+  }
+
+  // 2. Parallel speculative 3D maze routing with shared planar prices and bounded search boxes.
+  struct IncMazeWork : SpeculativeSlot
+  {
+    MazeCandidate candidate;
+    GRDemandOverride demand;
+    GRCommittedUsage usage;
+  };
+  const size_t grid_cells = static_cast<size_t>(grid_graph_.getXSize()) * static_cast<size_t>(grid_graph_.getYSize());
+  const bool large_grid = grid_cells > 65536;
+  const bool congested_grid = grid_graph_.getTotalOverflow() > 500.0;
+  const int32_t tight_margin = large_grid ? (congested_grid ? 24 : 64) : 32;
+  GRBasePlanarPrices prices(grid_graph_, params_, num_threads);
+  auto netAt = [&](size_t i) -> GRNet& { return net_list_[maze_indices[i]]; };
+
+  auto evaluate = [&](size_t i, IncMazeWork& job, GRReadRecorder* recorder) {
+    auto& net = netAt(i);
+    auto& workspace = recorder ? workerMazeWorkspace(grid_graph_) : maze_workspace_;
+    job.demand.reset();
+    GRParams local_params = params_;
+    local_params.read_recorder = recorder;
+    local_params.demand_override = &job.demand;
+    local_params.base_planar_prices = &prices;
+    const auto tight_bounds = grPinSearchBounds(grid_graph_, net, tight_margin);
+    job.candidate = buildMazeCandidate(net, local_params, workspace, tight_bounds ? &*tight_bounds : nullptr);
+    if (!job.candidate.built && tight_bounds) {
+      const auto wide_bounds = (large_grid && congested_grid) ? grPinSearchBounds(grid_graph_, net, 64) : std::nullopt;
+      if (wide_bounds) {
+        job.candidate = buildMazeCandidate(net, local_params, workspace, &*wide_bounds);
+      }
+      if (!job.candidate.built) {
+        job.candidate = buildMazeCandidate(net, local_params, workspace, nullptr);
+      }
+    } else if (job.candidate.built && tight_bounds && !congested_grid && !isEmpty(job.candidate.tree)) {
+      const double bounded_ovf = net.getOverflow(grid_graph_, job.candidate.tree, &job.demand, recorder);
+      if (bounded_ovf > GRParams::kEpsilon) {
+        MazeCandidate full_cand = buildMazeCandidate(net, local_params, workspace, nullptr);
+        if (full_cand.built && !isEmpty(full_cand.tree)
+            && net.getOverflow(grid_graph_, full_cand.tree, &job.demand, recorder) + GRParams::kEpsilon < bounded_ovf) {
+          job.candidate = std::move(full_cand);
+        }
+      }
+    }
+    if (job.candidate.built && !isEmpty(job.candidate.tree)) {
+      finishMazeCandidate(net, local_params, job.candidate, &job.demand, recorder, job.usage);
+      job.demand.applyUsage(grid_graph_, job.usage, params_.via_demand, 1.0, recorder);
+    }
+    workspace.trimPages();
+  };
+
+  auto commit = [&](size_t i, IncMazeWork& job, EdgeEpoch* writes) {
+    auto& net = netAt(i);
+    if (job.candidate.built && !isEmpty(job.candidate.tree)) {
+      if (writes) {
+        writes->publish(grid_graph_, job.demand, &prices);
+      } else {
+        job.demand.publish(grid_graph_, {}, 0, &prices);
+      }
+      net.set_tree(std::move(job.candidate.tree));
+      return;
+    }
+    GRTree fallback_tree;
+    if (!buildPatternTree(net, grid_graph_, params_, fallback_tree) || isEmpty(fallback_tree)) {
+      buildDirectTree(net, grid_graph_, fallback_tree);
+    }
+    GRCommittedUsage fb_usage;
+    fb_usage.assign(net, grid_graph_, fallback_tree);
+    GRDemandOverride fb_demand;
+    fb_demand.applyUsage(grid_graph_, fb_usage, params_.via_demand, 1.0, nullptr);
+    if (writes) {
+      writes->publish(grid_graph_, fb_demand, &prices);
+    } else {
+      fb_demand.publish(grid_graph_, {}, 0, &prices);
+    }
+    net.set_tree(std::move(fallback_tree));
+  };
+
+  auto retry = [&](size_t i, IncMazeWork& job, EdgeEpoch& writes) {
+    evaluate(i, job, nullptr);
+    commit(i, job, &writes);
+  };
+
+  runSpeculativeRouting<IncMazeWork>(grid_graph_, maze_indices.size(), num_threads, mazeRoutingWindow(num_threads), "Incremental maze reroute", evaluate,
+                                     commit, retry, false, [&](size_t i) { return grMazeEstimatedWork(netAt(i)); });
 }
 
 void GlobalRouter::uploadGRResultPublic()
@@ -616,22 +795,61 @@ bool GlobalRouter::routeWithPreservedGuides(const std::unordered_map<std::string
     dirty_indices.push_back(i);
   }
 
-  for (size_t idx : dirty_indices) {
-    incrementalRerouteNet(net_list_[idx]);
-  }
-  if (grid_graph_.getTotalOverflow() > GRParams::kEpsilon) {
-    mazeRerouteOverflowNets();
-  }
-  const double residual_ovf = grid_graph_.getTotalOverflow();
-  if (residual_ovf > 500.0) {
-    RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff residual overflow=", residual_ovf,
-               " exceeds 500; falling back to full GlobalRouter::route() for congestion convergence.");
-    return route();
-  }
-  if (residual_ovf > 20.0) {
-    RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff residual overflow=", residual_ovf,
-               "; running refineGR() on preserved warm-start...");
-    refineGR(grid_graph_, net_list_, params_, maze_cost_context_, maze_workspace_);
+  const double preserved_ovf = grid_graph_.getTotalOverflow();
+  incrementalRerouteNets(dirty_indices);
+  const double after_dirty_ovf = grid_graph_.getTotalOverflow();
+  const bool high_baseline_warm_start = preserved_ovf > 500.0 && reused_cnt * 2 >= net_list_.size();
+  if (high_baseline_warm_start) {
+    // Preserved warm-start already converged on a structurally congested grid:
+    // confine overflow cleanup to dirty nets instead of discarding preserved routes.
+    if (!dirty_indices.empty() && after_dirty_ovf > preserved_ovf + GRParams::kEpsilon) {
+      GRParams local_params = params_;
+      local_params.cost_weight = params_.initial_cost_weight;
+      double prev_ovf = after_dirty_ovf;
+      for (int32_t iter = 0; iter < 3; ++iter) {
+        std::vector<size_t> dirty_ovf;
+        dirty_ovf.reserve(dirty_indices.size());
+        for (size_t idx : dirty_indices) {
+          if (net_list_[idx].hasOverflow(grid_graph_)) {
+            dirty_ovf.push_back(idx);
+          }
+        }
+        if (dirty_ovf.empty()) {
+          break;
+        }
+        grid_graph_.updateHistoryCost(grMazeHistoryStep(iter));
+        const int32_t margin = 32 + 8 * iter;
+        routeMazeCandidates(dirty_ovf, local_params, false, 0.0, "Preserved handoff dirty maze", margin);
+        const double cur_ovf = grid_graph_.getTotalOverflow();
+        if (cur_ovf <= preserved_ovf + GRParams::kEpsilon || prev_ovf - cur_ovf <= GRParams::kEpsilon) {
+          break;
+        }
+        prev_ovf = cur_ovf;
+      }
+      grid_graph_.clearHistoryCost();
+    }
+    const double residual_ovf = grid_graph_.getTotalOverflow();
+    const double added_ovf = std::max(0.0, residual_ovf - preserved_ovf);
+    if (added_ovf > std::max(20.0, preserved_ovf * 0.05)) {
+      RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff added overflow=", added_ovf,
+                 " above preserved baseline=", preserved_ovf, "; running refineGR() on preserved warm-start...");
+      refineGR(grid_graph_, net_list_, params_, maze_cost_context_, maze_workspace_);
+    }
+  } else {
+    if (after_dirty_ovf > GRParams::kEpsilon) {
+      mazeRerouteOverflowNets();
+    }
+    const double residual_ovf = grid_graph_.getTotalOverflow();
+    if (residual_ovf > 500.0) {
+      RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff residual overflow=", residual_ovf,
+                 " exceeds 500; falling back to full GlobalRouter::route() for congestion convergence.");
+      return route();
+    }
+    if (residual_ovf > 20.0) {
+      RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff residual overflow=", residual_ovf,
+                 "; running refineGR() on preserved warm-start...");
+      refineGR(grid_graph_, net_list_, params_, maze_cost_context_, maze_workspace_);
+    }
   }
 
   reportAndCheckRoutingOverflow();
@@ -1102,6 +1320,8 @@ void GlobalRouter::mazeRouteFailedNets()
   std::optional<GRBasePlanarPrices> prices;
   if (empty_trees)
     prices.emplace(grid_graph_, params_, num_threads);
+  const size_t grid_cells = static_cast<size_t>(grid_graph_.getXSize()) * static_cast<size_t>(grid_graph_.getYSize());
+  const bool large_grid = grid_cells > 65536;
   auto evaluate = [&](size_t i, FailedMazeWork& job, GRReadRecorder* recorder) {
     auto& net = netAt(i);
     if (!empty_trees) {
@@ -1114,7 +1334,17 @@ void GlobalRouter::mazeRouteFailedNets()
     local_params.read_recorder = recorder;
     local_params.demand_override = &job.demand;
     local_params.base_planar_prices = &*prices;
-    job.candidate = buildMazeCandidate(net, local_params, workspace);
+    const auto tight_bounds = large_grid ? grPinSearchBounds(grid_graph_, net, 48) : std::nullopt;
+    job.candidate = buildMazeCandidate(net, local_params, workspace, tight_bounds ? &*tight_bounds : nullptr);
+    if (!job.candidate.built && tight_bounds) {
+      const auto wide_bounds = grPinSearchBounds(grid_graph_, net, 112);
+      if (wide_bounds) {
+        job.candidate = buildMazeCandidate(net, local_params, workspace, &*wide_bounds);
+      }
+      if (!job.candidate.built) {
+        job.candidate = buildMazeCandidate(net, local_params, workspace, nullptr);
+      }
+    }
     if (job.candidate.built) {
       finishMazeCandidate(net, local_params, job.candidate, &job.demand, recorder, job.usage);
       job.demand.applyUsage(grid_graph_, job.usage, params_.via_demand, 1.0, recorder);
@@ -1195,7 +1425,25 @@ void GlobalRouter::mazeRerouteOverflowNets()
     for (const auto& entry : overflow_net_list) {
       indices.push_back(entry.second);
     }
-    const size_t accepted_num = routeMazeCandidates(indices, params_, false, 0.0, "Maze routed");
+    const size_t grid_cells = static_cast<size_t>(grid_graph_.getXSize()) * static_cast<size_t>(grid_graph_.getYSize());
+    int32_t bounds_margin = 0;
+    if (grid_cells > 65536) {
+      // Progressive expanding window: stay tight on early passes to prevent cross-chip detour
+      // cascades, expand around large macro banks, and lift the cap once the remaining
+      // overflowing set is modest (<= 4000 nets) so routable macro designs converge fully.
+      if (iteration == 0) {
+        bounds_margin = 32;
+      } else if (iteration == 1) {
+        bounds_margin = 48;
+      } else if (iteration == 2) {
+        bounds_margin = 80;
+      } else if (overflow_net_list.size() <= 4000) {
+        bounds_margin = 0;
+      } else {
+        bounds_margin = std::min<int32_t>(128, 80 + 16 * (iteration - 2));
+      }
+    }
+    const size_t accepted_num = routeMazeCandidates(indices, params_, false, 0.0, "Maze routed", bounds_margin);
     const double after_overflow = grid_graph_.getTotalOverflow();
     RTLOG.info(Loc::current(), "Maze reroute iteration ", iteration, ": nets ", overflow_net_list.size(), ", accepted ", accepted_num, ", overflow ",
                before_overflow, " -> ", after_overflow, ", cost_weight ", params_.cost_weight);
@@ -1214,7 +1462,8 @@ void GlobalRouter::mazeRerouteOverflowNets()
     if (after_overflow <= GRParams::kEpsilon) {
       break;
     }
-    if (iteration >= 3 && reduction < std::max(5.0, before_overflow * 0.005)) {
+    const double stall_ratio = before_overflow >= 5000.0 ? 0.01 : 0.005;
+    if (iteration >= 3 && reduction < std::max(5.0, before_overflow * stall_ratio)) {
       stall_rounds++;
     } else {
       stall_rounds = 0;
@@ -1261,12 +1510,13 @@ bool GlobalRouter::routeNetByMaze(GRNet& net)
   return true;
 }
 
-GlobalRouter::MazeCandidate GlobalRouter::buildMazeCandidate(const GRNet& net, const GRParams& params, GRMazeWorkspace& workspace) const
+GlobalRouter::MazeCandidate GlobalRouter::buildMazeCandidate(const GRNet& net, const GRParams& params, GRMazeWorkspace& workspace,
+                                                               const GRSearchBounds* bounds) const
 {
   MazeCandidate candidate;
   const double length_weight = maze_cost_context_.getLengthWeight(params);
   std::vector<std::vector<PlanarCoord>> paths;
-  candidate.built = buildMazePathList(net, grid_graph_, params, maze_cost_context_, length_weight, workspace, paths)
+  candidate.built = buildMazePathList(net, grid_graph_, params, maze_cost_context_, length_weight, workspace, paths, nullptr, bounds)
                     && buildTreeFromPaths(net, grid_graph_, params, paths, candidate.tree);
   if (!candidate.built) {
     return candidate;
@@ -1274,7 +1524,8 @@ GlobalRouter::MazeCandidate GlobalRouter::buildMazeCandidate(const GRNet& net, c
   const double reweight = maze_cost_context_.getReweightedLengthWeight(net, params, candidate.tree);
   if (reweight > length_weight) {
     GRTree reweighted_tree;
-    if (buildLimitedMazePathList(net, grid_graph_, params, maze_cost_context_, reweight, workspace, paths, nullptr, /*reuse_edge_costs=*/true)
+    if (buildLimitedMazePathList(net, grid_graph_, params, maze_cost_context_, reweight, workspace, paths, nullptr, /*reuse_edge_costs=*/true, nullptr,
+                                 bounds)
         && buildTreeFromPaths(net, grid_graph_, params, paths, reweighted_tree)) {
       candidate.reweighted = std::move(reweighted_tree);
     }
@@ -1335,7 +1586,7 @@ void GlobalRouter::finishMazeCandidate(const GRNet& net, const GRParams& params,
 }
 
 size_t GlobalRouter::routeMazeCandidates(const std::vector<size_t>& indices, const GRParams& search_params, bool cleanup, double accept_length_ratio,
-                                         const std::string& label)
+                                         const std::string& label, int32_t bounds_margin)
 {
   struct MazeWork : SpeculativeSlot
   {
@@ -1379,7 +1630,12 @@ size_t GlobalRouter::routeMazeCandidates(const std::vector<size_t>& indices, con
     const double old_cost = maze_cost_context_.getTreeCost(grid_graph_, net, local_params, old_tree);
 
     auto& workspace = recorder ? workerMazeWorkspace(grid_graph_) : maze_workspace_;
-    job.candidate = buildMazeCandidate(net, local_params, workspace);
+    const std::optional<GRSearchBounds> local_bounds =
+        (!cleanup && bounds_margin > 0) ? grPinSearchBounds(grid_graph_, net, bounds_margin) : std::nullopt;
+    job.candidate = buildMazeCandidate(net, local_params, workspace, local_bounds ? &*local_bounds : nullptr);
+    if (!job.candidate.built && local_bounds) {
+      job.candidate = buildMazeCandidate(net, local_params, workspace, nullptr);
+    }
     if (job.candidate.built) {
       finishMazeCandidate(net, local_params, job.candidate, demand, recorder, job.usage);
       GRTree& tree = job.candidate.tree;

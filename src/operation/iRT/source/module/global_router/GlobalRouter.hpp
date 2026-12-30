@@ -63,6 +63,7 @@ class GlobalRouter
   const std::vector<GRNet>& netList() const { return net_list_; }
   std::vector<GRNet>& netList() { return net_list_; }
   bool incrementalRerouteNet(GRNet& net);
+  void incrementalRerouteNets(const std::vector<size_t>& gr_indices);
   void uploadGRResultPublic();
 
  private:
@@ -103,11 +104,11 @@ class GlobalRouter
     bool built = false;
   };
   bool routeNetByMaze(GRNet& net);
-  MazeCandidate buildMazeCandidate(const GRNet& net, const GRParams& params, GRMazeWorkspace& workspace) const;
+  MazeCandidate buildMazeCandidate(const GRNet& net, const GRParams& params, GRMazeWorkspace& workspace, const GRSearchBounds* bounds = nullptr) const;
   void finishMazeCandidate(const GRNet& net, const GRParams& params, MazeCandidate& candidate, GRDemandOverride* demand, GRReadRecorder* recorder,
                            GRCommittedUsage& usage);
   size_t routeMazeCandidates(const std::vector<size_t>& indices, const GRParams& search_params, bool cleanup, double accept_length_ratio,
-                             const std::string& label);
+                             const std::string& label, int32_t bounds_margin = 0);
   void fallbackRoute();
   void cleanupDetourNets();
 

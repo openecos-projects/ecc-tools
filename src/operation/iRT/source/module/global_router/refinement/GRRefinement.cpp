@@ -688,6 +688,7 @@ class GRParallelCandidates
   std::vector<std::optional<Scratch>> workers_;
   RoutingSearchWorkers& team_;
   bool refill_;
+  bool congested_large_grid_;
   // Retain live issuance slots and validate lookahead against its snapshot before reuse.
   GRProposalSlots issued_;
   GRProposalSlots ready_;
@@ -714,6 +715,7 @@ GRParallelCandidates::GRParallelCandidates(RoutingSearchWorkers& team, const GRG
       workers_(team.size()),
       team_(team),
       refill_(team.size() > 1),
+      congested_large_grid_(static_cast<size_t>(grid.getXSize()) * static_cast<size_t>(grid.getYSize()) > 65536 && grid.getTotalOverflow() > 500.0),
       issued_(nets.size()),
       ready_(refill_ ? nets.size() : 0)
 {
@@ -787,8 +789,9 @@ GRParallelProposal GRParallelCandidates::generate(size_t index, size_t lane)
   const int64_t max_wire = entry_wire_[index] + net_growth_limit_;
   GRMazeWireLimit wire_limit(x_centers_, y_centers_, max_wire);
   std::optional<GRSearchBounds> bounds;
-  if (nets_.size() > kGRMegaNetThreshold && !net.get_pin_list().empty()) {
-    bounds = mazeSearchBounds(net.get_pin_list(), x_centers_, y_centers_, max_wire, net.get_pin_list().size() > 2);
+  if (!net.get_pin_list().empty()) {
+    const bool cap_margin = (nets_.size() > kGRMegaNetThreshold && net.get_pin_list().size() > 2) || congested_large_grid_;
+    bounds = mazeSearchBounds(net.get_pin_list(), x_centers_, y_centers_, max_wire, cap_margin);
   }
   for (int generation = 0; generation < 2; ++generation) {
     if (generation == 1 && paths.redundant) {
@@ -2074,9 +2077,10 @@ std::vector<GRTree> GRRefiner::worstCandidates(size_t i, WorkerScratch& worker, 
   const auto& net = nets_[i];
   const auto wire = current_wire_[i];
   const bool mega = nets_.size() > kGRMegaNetThreshold;
+  const bool congested_large_grid = static_cast<size_t>(grid_.getXSize()) * static_cast<size_t>(grid_.getYSize()) > 65536 && overflow_ > 500.0;
   std::optional<GRSearchBounds> bounds;
-  if (mega && !net.get_pin_list().empty()) {
-    bounds = mazeSearchBounds(net.get_pin_list(), x_centers_, y_centers_, wire - 1, true);
+  if (!net.get_pin_list().empty()) {
+    bounds = mazeSearchBounds(net.get_pin_list(), x_centers_, y_centers_, wire - 1, mega || congested_large_grid);
   }
   const auto* maze_bounds = bounds ? &*bounds : nullptr;
   ripInOverlay(i, worker.demand);
@@ -2149,7 +2153,8 @@ std::vector<GRTree> GRRefiner::worstCandidates(size_t i, WorkerScratch& worker, 
   if (!windows.empty()) {
     const auto& [lx, ly, ux, uy] = windows.front();
     const size_t grid_points = (size_t(ux) - lx + 1) * (size_t(uy) - ly + 1) * grActiveLayerCount(grid_);
-    if ((!mega || grid_points <= 200000) && buildCapacityTree(net, grid_, grid_, search, tree, 0, true, 1.0, &soft, nullptr, nullptr, &worker.capacity)) {
+    if ((!(mega || congested_large_grid) || grid_points <= 200000)
+        && buildCapacityTree(net, grid_, grid_, search, tree, 0, true, 1.0, &soft, nullptr, nullptr, &worker.capacity)) {
       add(std::move(tree));
     }
   }
