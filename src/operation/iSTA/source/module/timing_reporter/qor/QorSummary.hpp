@@ -17,6 +17,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -28,7 +29,7 @@ struct QorSummary
   std::map<std::string, double> setup_wns_map{};
   std::map<std::string, double> setup_tns_map{};
   std::map<std::string, int32_t> setup_nvp_map{};
-  std::map<std::string, double> setup_frequency_map{};
+  std::map<std::string, std::optional<double>> setup_frequency_map{};
   std::map<std::string, double> hold_wns_map{};
   std::map<std::string, double> hold_tns_map{};
   std::map<std::string, int32_t> hold_nvp_map{};

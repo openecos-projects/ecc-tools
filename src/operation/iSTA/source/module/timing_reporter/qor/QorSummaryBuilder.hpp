@@ -18,13 +18,13 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "Database.hpp"
 #include "QorSummary.hpp"
 #include "ReportOptions.hpp"
-#include "ReportPathContext.hpp"
 
 namespace ista {
 class ReportPathSelector;
@@ -32,15 +32,14 @@ class QorSummaryBuilder
 {
  public:
   QorSummary build(ReportPathSelector& selector);
-  explicit QorSummaryBuilder(Database& database) : _database(database), _report_path_context(database) {}
+  explicit QorSummaryBuilder(Database& database) : _database(database) {}
   int32_t getFanoutViolationNum();
   std::vector<std::string> getQorSortedGroupList(std::map<std::string, double>& value_map);
-  double getQorFrequency(TimingPath& timing_path);
+  std::optional<double> getQorFrequency(TimingPath& timing_path);
   int32_t getQorCellArea();
   int32_t getQorLeafCellK();
 
  private:
   Database& _database;
-  ReportPathContext _report_path_context;
 };
 }  // namespace ista

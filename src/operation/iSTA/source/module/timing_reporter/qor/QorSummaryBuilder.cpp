@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "ReportFormatter.hpp"
+#include "ReportPathContext.hpp"
 #include "ReportPathFilter.hpp"
 #include "ReportPathSelector.hpp"
 #include "TimingTolerance.hpp"
@@ -52,14 +53,24 @@ std::vector<std::string> QorSummaryBuilder::getQorSortedGroupList(std::map<std::
   return group_list;
 }
 
-double QorSummaryBuilder::getQorFrequency(TimingPath& timing_path)
+std::optional<double> QorSummaryBuilder::getQorFrequency(TimingPath& path)
 {
-  std::string clock_name = _report_path_context.getClockName(timing_path);
-  double clock_period = _report_path_context.getClockPeriod(clock_name);
-  double effective_period = clock_period - timing_path.get_slack();
-  if (effective_period <= ista::kTimingTolerance) {
-    return 0.0;
-  }
+  // Period minus slack is meaningful only for a single cycle of one clock.
+  const auto& name = path.get_clock_name();
+  if (name.empty() || name != path.get_capture_clock_name() || path.get_analysis_type() != AnalysisType::kMax)
+    return std::nullopt;
+  const auto& clocks = _database.sdc().get_clock_map();
+  const auto clock = clocks.find(name);
+  if (clock == clocks.end())
+    return std::nullopt;
+  const double period = clock->second.get_period();
+  const double interval = ReportPathContext::captureEdgeTime(path) - ReportPathContext::launchEdgeTime(path);
+  if (!std::isfinite(period) || period <= ista::kTimingTolerance || !std::isfinite(interval) || std::fabs(interval - period) > ista::kTimingTolerance
+      || std::fabs(path.get_required_time_adjustment()) > ista::kTimingTolerance)
+    return std::nullopt;
+  const double effective_period = period - path.get_slack();
+  if (!std::isfinite(effective_period) || effective_period <= ista::kTimingTolerance)
+    return std::nullopt;
   return 1000.0 / effective_period;
 }
 
@@ -83,11 +94,10 @@ int32_t QorSummaryBuilder::getQorLeafCellK()
   const auto& cells = _database.liberty().get_cell_map();
   const auto& pins = _database.network().pins();
   for (const auto& [name, instance] : _database.network().instances()) {
-    const bool connected = std::any_of(instance.get_pin_name_list().begin(), instance.get_pin_name_list().end(),
-                                       [&](const std::string& pin_name) {
-                                         const auto pin = pins.find(pin_name);
-                                         return pin != pins.end() && !pin->second.get_net_name(_database.strings()).empty();
-                                       });
+    const bool connected = std::any_of(instance.get_pin_name_list().begin(), instance.get_pin_name_list().end(), [&](const std::string& pin_name) {
+      const auto pin = pins.find(pin_name);
+      return pin != pins.end() && !pin->second.get_net_name(_database.strings()).empty();
+    });
     // Exclude empty unresolved physical fillers without altering the design.
     // Keep modeled instances and connected black boxes in the leaf inventory.
     if (cells.count(instance.get_cell_name()) > 0 || connected)

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "Config.hpp"
@@ -40,7 +41,7 @@ class QorReportWriter
   std::string getQorDoubleString(double value, int32_t width, int32_t precision);
   std::string getQorIntString(int32_t value, int32_t width);
   std::string getQorNilString(int32_t width);
-  std::string getQorFrequencyString(double frequency);
+  std::string getQorFrequencyString(std::optional<double> frequency);
   std::string getQorKString(int32_t value, int32_t width);
   const Config& _config;
   QorSummaryBuilder _qor_summary_builder;

@@ -125,14 +125,17 @@ ReportEndpoint ReportPathContext::startPoint(TimingPath& path)
   const auto pin = _database.network().pins().find(path.get_start_point());
   if (pin == _database.network().pins().end())
     return result;
-  const auto clock = getClockName(path);
+  const auto& clock = path.get_clock_name();
   const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (!pin->second.get_is_port() && instance != _database.network().instances().end()) {
     if (instance->second.get_is_sequential() && isInternalStartPoint(path))
-      return {getReportPinName(instance->second.get_clock_pin_name()), "(internal path startpoint clocked by " + clock + ")"};
+      return {getReportPinName(instance->second.get_clock_pin_name()),
+              clock.empty() ? "(internal path startpoint)" : "(internal path startpoint clocked by " + clock + ")"};
     result.name = pin->second.get_instance_name(_database.strings());
   }
-  if (isClockSourceStartPoint(path.get_start_point()))
+  if (clock.empty())
+    result.description = pin->second.get_is_port() ? "(input port)" : "";
+  else if (isClockSourceStartPoint(path.get_start_point()))
     result.description = "(clock source '" + clock + "')";
   else if (pin->second.get_is_port())
     result.description = "(input port clocked by " + clock + ")";
@@ -205,7 +208,7 @@ ReportEndpoint ReportPathContext::endPoint(TimingPath& path)
   if (pin == _database.network().pins().end())
     return result;
   if (pin->second.get_is_port())
-    result.description = "(output port clocked by " + path.get_capture_clock_name() + ")";
+    result.description = path.get_capture_clock_name().empty() ? "(output port)" : "(output port clocked by " + path.get_capture_clock_name() + ")";
   else {
     result.name = pin->second.get_instance_name(_database.strings());
     result.description = getEndPointCheckText(path);
@@ -217,6 +220,8 @@ std::string ReportPathContext::getEndPointCheckText(TimingPath& path)
 {
   const bool falling = path.get_capture_clock_pin_transition() == TransType::kFall;
   const auto& clock = path.get_capture_clock_name();
+  if (clock.empty())
+    return path.get_check_type() == TimingCheckType::kNone ? "" : "(" + std::string(GetTimingCheckTypeName{}(path.get_check_type())) + " check)";
   if (path.get_check_type() == TimingCheckType::kClockGatingSetup || path.get_check_type() == TimingCheckType::kClockGatingHold)
     return std::string("(clock gating check against ") + (falling ? "falling-edge clock " : "rising-edge clock ") + clock + ")";
   if (path.get_check_type() == TimingCheckType::kRecovery || path.get_check_type() == TimingCheckType::kRemoval)
@@ -253,17 +258,13 @@ PathSummary ReportPathContext::summarize(TimingPath& path)
           .required = path.get_required_time()};
 }
 
-std::string ReportPathContext::getClockName(TimingPath& timing_path)
+std::string ReportPathContext::clockEdgeLabel(TimingPath& path, bool capture)
 {
-  const Database& database = _database;
-  if (!timing_path.get_clock_name().empty()) {
-    return timing_path.get_clock_name();
-  }
-  const std::map<std::string, TimingClock>& clock_map = database.sdc().get_clock_map();
-  if (!clock_map.empty()) {
-    return clock_map.begin()->first;
-  }
-  return "clk";
+  const auto& name = capture ? path.get_capture_clock_name() : path.get_clock_name();
+  if (name.empty())
+    return {};
+  const std::string edge = capture ? GetTransTypeName()(path.get_capture_clock_transition()) : getLaunchClockEdgeText(path);
+  return "clock " + name + " (" + edge + " edge)";
 }
 
 std::string_view ReportPathContext::getClockNetworkDelayLabel(TimingPath& path, bool capture)
@@ -277,17 +278,14 @@ std::string_view ReportPathContext::getClockNetworkDelayLabel(TimingPath& path, 
                                                                                                       : "clock network delay (ideal)";
 }
 
-double ReportPathContext::getClockPeriod(const std::string& clock_name)
+double ReportPathContext::launchEdgeTime(const TimingPath& path)
 {
-  const Database& database = _database;
-  const std::map<std::string, TimingClock>& clock_map = database.sdc().get_clock_map();
-  if (clock_map.count(clock_name) > 0) {
-    return clock_map.at(clock_name).get_period();
-  }
-  if (!clock_map.empty()) {
-    return clock_map.begin()->second.get_period();
-  }
-  return 0.0;
+  return path.get_launch_time() - path.get_launch_clock_source_latency() - path.get_launch_clock_network_delay();
+}
+
+double ReportPathContext::captureEdgeTime(const TimingPath& path)
+{
+  return path.get_capture_time() - path.get_capture_clock_source_latency() - path.get_capture_clock_network_delay() - path.get_clock_reconvergence_pessimism();
 }
 
 std::string ReportPathContext::getStartClockPin(TimingPath& path)

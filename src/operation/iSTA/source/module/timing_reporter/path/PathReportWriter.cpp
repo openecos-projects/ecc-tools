@@ -163,18 +163,18 @@ std::size_t PathReportWriter::outputTimingPointList(std::ostream& report_file, T
 std::size_t PathReportWriter::getTimingLineLabelWidth(TimingPath& timing_path, DelayType delay_type)
 {
   std::size_t label_width = 35;
-  std::string clock_name = _report_path_context.getClockName(timing_path);
-  updateTimingLineLabelWidth(label_width, STAUTIL.getString("clock ", clock_name, " (rise edge)"));
-  updateTimingLineLabelWidth(label_width, _report_path_context.getClockNetworkDelayLabel(timing_path, false));
-
-  std::string start_clock_pin = _report_path_context.getStartClockPin(timing_path);
-  if (!start_clock_pin.empty() && start_clock_pin != timing_path.get_start_point()) {
-    updateTimingLineLabelWidth(label_width, _report_path_context.getPinLabel(start_clock_pin));
+  for (bool capture : {false, true}) {
+    const auto label = _report_path_context.clockEdgeLabel(timing_path, capture);
+    if (label.empty())
+      continue;
+    updateTimingLineLabelWidth(label_width, label);
+    updateTimingLineLabelWidth(label_width, _report_path_context.getClockNetworkDelayLabel(timing_path, capture));
+    const auto pin = capture ? timing_path.get_capture_clock_pin() : _report_path_context.getStartClockPin(timing_path);
+    if (!pin.empty() && (capture || pin != timing_path.get_start_point()))
+      updateTimingLineLabelWidth(label_width, _report_path_context.getPinLabel(pin));
   }
-
   if (timing_path.get_input_delay())
     updateTimingLineLabelWidth(label_width, "input external delay");
-  updateTimingLineLabelWidth(label_width, _report_path_context.getClockNetworkDelayLabel(timing_path, true));
 
   for (TimingPathPoint& path_point : timing_path.get_point_list()) {
     if (_report_path_context.shouldOutputTimingPoint(timing_path, path_point, _config.input_pins)) {
@@ -183,9 +183,6 @@ std::size_t PathReportWriter::getTimingLineLabelWidth(TimingPath& timing_path, D
   }
 
   updateTimingLineLabelWidth(label_width, "clock reconvergence pessimism");
-  if (!timing_path.get_capture_clock_pin().empty()) {
-    updateTimingLineLabelWidth(label_width, _report_path_context.getPinLabel(timing_path.get_capture_clock_pin()));
-  }
   if (std::fabs(timing_path.get_check_time()) > ista::kTimingTolerance) {
     updateTimingLineLabelWidth(label_width, _report_path_context.getLibraryCheckText(timing_path, delay_type));
   } else if (_report_path_context.isPort(timing_path.get_end_point())) {
@@ -208,30 +205,31 @@ void PathReportWriter::outputTimingPointHeader(std::ostream& report_file, std::s
 
 void PathReportWriter::outputLaunchClockInfo(std::ostream& report_file, TimingPath& timing_path, DelayType delay_type, std::size_t label_width)
 {
-  std::string clock_name = _report_path_context.getClockName(timing_path);
-  double launch_time = timing_path.get_launch_time();
-  double launch_clock_source_latency = timing_path.get_launch_clock_source_latency();
-  double launch_clock_network_delay = timing_path.get_launch_clock_network_delay();
-  double launch_clock_edge = launch_time - launch_clock_source_latency - launch_clock_network_delay;
-  outputTimingLine(report_file, STAUTIL.getString("clock ", clock_name, " (", _report_path_context.getLaunchClockEdgeText(timing_path), " edge)"),
-                   launch_clock_edge, launch_clock_edge, true, "", label_width);
-  double clock_path = launch_clock_edge;
-  if (std::fabs(launch_clock_source_latency) > ista::kTimingTolerance || _report_path_context.isClockSourceStartPoint(timing_path.get_start_point())) {
-    clock_path += launch_clock_source_latency;
-    outputTimingLine(report_file, "clock source latency", launch_clock_source_latency, clock_path, true, "", label_width);
-  }
-  if (!_report_path_context.isClockSourceStartPoint(timing_path.get_start_point())) {
-    clock_path += launch_clock_network_delay;
-    outputTimingLine(report_file, _report_path_context.getClockNetworkDelayLabel(timing_path, false), launch_clock_network_delay, clock_path, true, "",
-                     label_width);
-  }
+  const double launch_time = timing_path.get_launch_time();
+  const auto label = _report_path_context.clockEdgeLabel(timing_path, false);
+  if (!label.empty()) {
+    double launch_clock_source_latency = timing_path.get_launch_clock_source_latency();
+    double launch_clock_network_delay = timing_path.get_launch_clock_network_delay();
+    const double launch_clock_edge = ReportPathContext::launchEdgeTime(timing_path);
+    outputTimingLine(report_file, label, launch_clock_edge, launch_clock_edge, true, "", label_width);
+    double clock_path = launch_clock_edge;
+    if (std::fabs(launch_clock_source_latency) > ista::kTimingTolerance || _report_path_context.isClockSourceStartPoint(timing_path.get_start_point())) {
+      clock_path += launch_clock_source_latency;
+      outputTimingLine(report_file, "clock source latency", launch_clock_source_latency, clock_path, true, "", label_width);
+    }
+    if (!_report_path_context.isClockSourceStartPoint(timing_path.get_start_point())) {
+      clock_path += launch_clock_network_delay;
+      outputTimingLine(report_file, _report_path_context.getClockNetworkDelayLabel(timing_path, false), launch_clock_network_delay, clock_path, true, "",
+                       label_width);
+    }
 
-  std::string start_clock_pin = _report_path_context.getStartClockPin(timing_path);
-  if (!start_clock_pin.empty() && start_clock_pin != timing_path.get_start_point()) {
-    outputTimingLine(report_file, _report_path_context.getPinLabel(start_clock_pin), 0.0, launch_time, true,
-                     GetTransTypeInitial()(timing_path.get_launch_clock_pin_transition()), label_width);
-  }
-
+    std::string start_clock_pin = _report_path_context.getStartClockPin(timing_path);
+    if (!start_clock_pin.empty() && start_clock_pin != timing_path.get_start_point()) {
+      outputTimingLine(report_file, _report_path_context.getPinLabel(start_clock_pin), 0.0, launch_time, true,
+                       GetTransTypeInitial()(timing_path.get_launch_clock_pin_transition()), label_width);
+    }
+  } else if (std::fabs(launch_time) > ista::kTimingTolerance)
+    outputTimingLine(report_file, "launch time", launch_time, launch_time, true, "", label_width);
   if (const auto delay = timing_path.get_input_delay()) {
     const auto edge = timing_path.get_point_list().empty() ? timing_path.get_trans_type() : timing_path.get_point_list().front().get_trans_type();
     outputTimingLine(report_file, "input external delay", *delay, launch_time + *delay, true, GetTransTypeInitial()(edge), label_width);
@@ -257,25 +255,28 @@ void PathReportWriter::outputTimingSummaryLine(std::ostream& report_file, std::s
 
 void PathReportWriter::outputRequiredClockInfo(std::ostream& report_file, TimingPath& timing_path, DelayType delay_type, std::size_t label_width)
 {
-  const auto& clock_name = timing_path.get_capture_clock_name();
-  const double source = timing_path.get_capture_clock_source_latency();
-  const double network = timing_path.get_capture_clock_network_delay();
-  const double crpr = timing_path.get_clock_reconvergence_pessimism();
-  double path = timing_path.get_capture_time() - source - network - crpr;
-  outputTimingLine(report_file, STAUTIL.getString("clock ", clock_name, " (", GetTransTypeName()(timing_path.get_capture_clock_transition()), " edge)"), path,
-                   path, true, "", label_width);
-  if (std::fabs(source) > ista::kTimingTolerance) {
-    path += source;
-    outputTimingLine(report_file, "clock source latency", source, path, true, "", label_width);
-  } else
-    path += source;
-  path += network;
-  outputTimingLine(report_file, _report_path_context.getClockNetworkDelayLabel(timing_path, true), network, path, true, "", label_width);
-  path += crpr;
-  outputTimingLine(report_file, "clock reconvergence pessimism", crpr, path, true, "", label_width);
-  if (!timing_path.get_capture_clock_pin().empty())
-    outputTimingLine(report_file, _report_path_context.getPinLabel(timing_path.get_capture_clock_pin()), 0.0, path, false,
-                     GetTransTypeInitial()(timing_path.get_capture_clock_pin_transition()), label_width);
+  double path = timing_path.get_capture_time();
+  const auto label = _report_path_context.clockEdgeLabel(timing_path, true);
+  if (!label.empty()) {
+    const double source = timing_path.get_capture_clock_source_latency();
+    const double network = timing_path.get_capture_clock_network_delay();
+    const double crpr = timing_path.get_clock_reconvergence_pessimism();
+    path = ReportPathContext::captureEdgeTime(timing_path);
+    outputTimingLine(report_file, label, path, path, true, "", label_width);
+    if (std::fabs(source) > ista::kTimingTolerance) {
+      path += source;
+      outputTimingLine(report_file, "clock source latency", source, path, true, "", label_width);
+    } else
+      path += source;
+    path += network;
+    outputTimingLine(report_file, _report_path_context.getClockNetworkDelayLabel(timing_path, true), network, path, true, "", label_width);
+    path += crpr;
+    outputTimingLine(report_file, "clock reconvergence pessimism", crpr, path, true, "", label_width);
+    if (!timing_path.get_capture_clock_pin().empty())
+      outputTimingLine(report_file, _report_path_context.getPinLabel(timing_path.get_capture_clock_pin()), 0.0, path, false,
+                       GetTransTypeInitial()(timing_path.get_capture_clock_pin_transition()), label_width);
+  } else if (std::fabs(path) > ista::kTimingTolerance)
+    outputTimingLine(report_file, "capture time", path, path, true, "", label_width);
   const double adjustment = timing_path.get_required_time_adjustment();
   path += adjustment;
   if (std::fabs(adjustment) > ista::kTimingTolerance)

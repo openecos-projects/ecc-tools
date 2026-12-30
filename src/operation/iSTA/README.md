@@ -152,3 +152,14 @@ sums their capacitances, and retains each terminal and parallel conductive branc
 追踪中的 `resolved_count` 仅在命令因空选择失败时记录为零。
 成功命令、多次查询的中间结果和外层 `source` 不汇总匹配数量。
 没有明确类别的执行错误保留原始消息并标记为 `EXECUTION_ERROR`。
+
+## 时钟与频率报告
+
+路径报告分别使用路径上记录的发射和捕获时钟。某一侧没有时钟名时，
+省略该侧的时钟边沿与网络延迟行，保留非零的时间基准和端口外部延迟。
+
+QoR 的 `FREQ` 取各组最差 setup 路径的估计值。仅当两端属于同一个
+已定义的时钟、去除时钟延迟与公共路径修正后的边沿间隔为一个周期、
+且没有额外的路径例外调整时，才按 `1000 / (period_ns - slack_ns)`
+估算 MHz。周期或分母无效时也不估算。不可用的频率在文本中显示为
+`~`，在 JSON 中为 `null`。这些路径仍参与 WNS、TNS 和违例数统计。

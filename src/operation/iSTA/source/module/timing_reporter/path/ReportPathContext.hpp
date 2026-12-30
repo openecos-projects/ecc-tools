@@ -56,9 +56,10 @@ class ReportPathContext
   ReportEndpoint endPoint(TimingPath& timing_path);
   bool shouldOutputTimingPoint(TimingPath& timing_path, TimingPathPoint& path_point, bool input_pins);
   std::string getLaunchClockEdgeText(TimingPath& timing_path);
-  std::string getClockName(TimingPath& timing_path);
+  std::string clockEdgeLabel(TimingPath& path, bool capture);
   std::string_view getClockNetworkDelayLabel(TimingPath& path, bool capture);
-  double getClockPeriod(const std::string& clock_name);
+  static double launchEdgeTime(const TimingPath& path);
+  static double captureEdgeTime(const TimingPath& path);
   std::string getStartClockPin(TimingPath& timing_path);
   std::optional<std::size_t> getPinFanout(const std::string& pin_name);
   std::string getNumberString(double value);

@@ -12,6 +12,7 @@
 #include "PathChecker.hpp"
 #include "PathReportWriter.hpp"
 #include "PathSearcher.hpp"
+#include "QorSummaryBuilder.hpp"
 #include "ReportPathContext.hpp"
 using namespace ista;
 static void require(bool ok, const char* message)
@@ -103,6 +104,31 @@ int main(int argc, char** argv)
   path.set_check_type(TimingCheckType::kSetup);
   path.set_check_time(0.1);
   path.set_trans_type(TransType::kRise);
+  if (mode == "frequency") {
+    QorSummaryBuilder qor(db);
+    path.set_launch_clock_transition(TransType::kRise);
+    path.set_capture_time(10);
+    path.set_slack(-2);
+    require(!qor.getQorFrequency(path), "cross-clock frequency");
+    path.set_clock_name("");
+    require(!qor.getQorFrequency(path) && context.startPoint(path).description == "(input port)", "invented launch clock");
+    path.set_clock_name("missing");
+    path.set_capture_clock_name("missing");
+    require(!qor.getQorFrequency(path), "borrowed period for unresolved clock");
+    path.set_clock_name("launch");
+    path.set_capture_clock_name("launch");
+    path.set_capture_time(20);
+    require(!qor.getQorFrequency(path), "multicycle frequency");
+    path.set_capture_time(5);
+    require(!qor.getQorFrequency(path), "half-cycle frequency");
+    path.set_launch_time(1);
+    path.set_launch_clock_network_delay(1);
+    path.set_capture_time(12.5);
+    path.set_capture_clock_source_latency(2);
+    path.set_clock_reconvergence_pessimism(0.5);
+    require(qor.getQorFrequency(path) == 1000.0 / 12, "single-cycle frequency ignored clock latencies");
+    return 0;
+  }
   if (mode == "model") {
     PathGroup group;
     group.setName("capture");
