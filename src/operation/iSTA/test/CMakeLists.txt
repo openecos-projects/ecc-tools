@@ -170,9 +170,17 @@ set_tests_properties(ista_sdc_frontend PROPERTIES TIMEOUT 30)
 
 # Structured execution trace for the SDC fidelity harness (plan P1).
 add_executable(test_ista_sdc_trace EXCLUDE_FROM_ALL sdc_trace_test.cpp)
+add_executable(test_ista_sdc_selector_trace EXCLUDE_FROM_ALL sdc_selector_trace_test.cpp)
+add_executable(test_ista_sdc_applied_to EXCLUDE_FROM_ALL sdc_applied_to_test.cpp)
 target_link_libraries(test_ista_sdc_trace PRIVATE ista_sdc_frontend ista_data_manager)
+target_link_libraries(test_ista_sdc_selector_trace PRIVATE ista_sdc_frontend ista_data_manager)
 add_test(NAME ista_sdc_trace COMMAND test_ista_sdc_trace)
+add_test(NAME ista_sdc_selector_trace COMMAND test_ista_sdc_selector_trace)
+set_tests_properties(ista_sdc_selector_trace PROPERTIES TIMEOUT 30)
 set_tests_properties(ista_sdc_trace PROPERTIES TIMEOUT 30)
+target_link_libraries(test_ista_sdc_applied_to PRIVATE ista_sdc_frontend ista_data_manager)
+add_test(NAME ista_sdc_applied_to COMMAND test_ista_sdc_applied_to)
+set_tests_properties(ista_sdc_applied_to PROPERTIES TIMEOUT 30)
 
 # No coordinator, DataManager or graph target: numerical inputs are explicit.
 add_executable(test_ista_delay_calculators EXCLUDE_FROM_ALL delay_calculators_test.cpp)

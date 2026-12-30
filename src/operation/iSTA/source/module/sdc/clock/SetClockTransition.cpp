@@ -70,9 +70,13 @@ unsigned TclSetClockTransition::exec()
       if (!rise || fall) {
         clock.get_transition_map()[analysis_type][TransType::kFall] = transition;
       }
+      addAppliedTo("clock", name, "target");
+      applied = true;
     }
     applied = true;
   }
+  if (!applied)
+    markAppliedTo("PROVEN", "NONE");
   return applied ? 1 : ignoreCommand(SdcIgnoreReason::kVirtualClock);
 }
 

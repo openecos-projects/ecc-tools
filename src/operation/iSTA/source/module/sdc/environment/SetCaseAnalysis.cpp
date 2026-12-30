@@ -78,6 +78,7 @@ unsigned TclSetCaseAnalysis::exec()
   }
   for (const std::string& pin_name : objects) {
     case_analysis_map[pin_name] = *case_value;
+    addAppliedTo(appliedPinOrPortType(data_manager.getDatabase(), pin_name), pin_name, "target");
   }
   return 1;
 }

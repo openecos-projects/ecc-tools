@@ -146,6 +146,7 @@ unsigned TclSetInputDelay::exec()
   }
   for (const std::string& port_name : ports) {
     getOrCreatePortConstraint(database, port_name).set_input_delays(delays, getOptionOrArg("-add_delay")->is_set_val());
+    addAppliedTo("port", port_name, "target");
   }
   return 1;
 }

@@ -64,8 +64,10 @@ unsigned TclSetFalsePath::exec()
 {
   Database& database = STADM.getDatabase();
   TimingException exception = parsePathSelector(database, true);
-  if (hasEmptySelector())
+  if (hasEmptySelector()) {
+    markAppliedTo("PROVEN", "NONE");
     return ignoreCommand(SdcIgnoreReason::kEmptyMatch);
+  }
   auto from = exception.get_from_objects();
   const bool explicit_from = !from.empty();
   for (auto it = from.begin(); it != from.end();) {
@@ -78,15 +80,18 @@ unsigned TclSetFalsePath::exec()
   }
   // An empty stored selector means every startpoint. Never broaden an invalid
   // command into a global exception, including when -reset_path was requested.
-  if (explicit_from && from.empty())
+  if (explicit_from && from.empty()) {
+    markAppliedTo("PROVEN", "NONE");
     return ignoreCommand(SdcIgnoreReason::kInvalidStartpoint);
+  }
   exception.set_from_objects(from);
   exception.set_type(TimingExceptionType::kFalsePath);
   applyAnalysisQualifiers(exception);
   if (getOptionOrArg("-reset_path")->is_set_val()) {
     database.sdc().resetPathExceptions(exception);
   }
-  database.sdc().get_path_exception_list().push_back(std::move(exception));
+  database.sdc().get_path_exception_list().push_back(exception);
+  recordAppliedException(exception);
   return 1;
 }
 

@@ -50,6 +50,8 @@ unsigned TclSetPropagatedClock::exec()
       }
       clock.set_is_propagated(true);
       clock.clear_network_latency();
+      addAppliedTo("clock", name, "target");
+      applied = true;
     } else {
       // Pin propagation applies to every clock. Scoped entries inherit it until a new network latency overrides it.
       auto& sdc = database.sdc();
@@ -59,9 +61,12 @@ unsigned TclSetPropagatedClock::exec()
           value.propagated.reset();
         value.network_latency.clear();
       });
+      addAppliedTo(kind == QueryObjectType::kPin ? "pin" : "port", name, "target");
     }
     applied = true;
   }
+  if (!applied)
+    markAppliedTo("PROVEN", "NONE");
   return applied ? 1 : ignoreCommand(SdcIgnoreReason::kVirtualClock);
 }
 

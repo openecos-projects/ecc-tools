@@ -185,6 +185,7 @@ unsigned TclSetDrivingCell::exec()
       if (!rise || fall) {
         port_constraint.set_driving_cell(analysis_type, TransType::kFall, driving_cell);
       }
+      addAppliedTo("port", port_name, "target");
     }
   }
   return 1;

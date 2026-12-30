@@ -50,6 +50,7 @@ unsigned TclRemoveClockLatency::exec()
         clock.clear_source_latency();
       else
         clock.clear_network_latency();
+      addAppliedTo("clock", name, "cleared");
     } else {
       database.sdc().editClockPinConstraints(name, [&](const std::string& selector, ClockPinConstraint& value) {
         if (!selectors.empty() && !selectors.contains(selector))
@@ -62,6 +63,7 @@ unsigned TclRemoveClockLatency::exec()
             value.propagated.reset();
         }
       });
+      addAppliedTo(kind == QueryObjectType::kPin ? "pin" : "port", name, "cleared");
     }
   }
   return 1;

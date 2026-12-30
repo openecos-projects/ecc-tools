@@ -100,6 +100,13 @@ unsigned TclCreateGeneratedClock::exec()
   const std::string comment = getOptionOrArg("-comment")->is_set_val() ? getOptionOrArg("-comment")->getStringVal() : "";
   TimingClock generated = database.sdc().makeGeneratedClock(database.network(), name, definition, comment);
   database.sdc().defineClock(database.network(), std::move(generated), targets, definition.add);
+  addAppliedTo("clock", name, "created_clock", "CLOCK_DEFINITION");
+  for (std::size_t index = 0; index < targets.size(); ++index) {
+    const char* type = definition.target_kinds[index] == ClockSourceKind::kPort  ? "port"
+                       : definition.target_kinds[index] == ClockSourceKind::kPin ? "pin"
+                                                                                 : "net";
+    addAppliedTo(type, targets[index], "clock_target", "CLOCK_DEFINITION");
+  }
   return 1;
 }
 

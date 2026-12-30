@@ -18,6 +18,9 @@
 
 #include <initializer_list>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "SdcTrace.hpp"
@@ -64,6 +67,11 @@ class SdcCommand
 
   Tcl_Command createCmd(const char* cmd_name, Tcl_ObjCmdProc* proc, ClientData client_data = nullptr, Tcl_CmdDeleteProc* delete_proc = nullptr);
   void registerCommands(std::initializer_list<Command> commands);
+  void markSelectorCommand(const char* name);
+  bool isSelectorCommand(std::string_view name) const;
+  bool isSelectorInvocation(std::string_view name, Tcl_Command token) const;
+  void markConstraintCommand(const char* name);
+  bool isConstraintCommand(std::string_view name) const;
 
   int evalScriptFile(const std::string& file_name);
   int evalString(const std::string& command);
@@ -93,6 +101,8 @@ class SdcCommand
   std::vector<SdcError> _errors;
   bool _ignore_unknown_commands = false;
   std::vector<std::string> _ignored_commands;
+  std::unordered_map<std::string, Tcl_Command> _selector_tokens;
+  std::unordered_set<std::string> _constraint_commands;
   SdcTrace _trace;
 };
 

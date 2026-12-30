@@ -82,8 +82,14 @@ unsigned TclSetElectricalLimit::exec()
   }
   const auto rule = _transition ? ElectricalRule::kTransition : ElectricalRule::kCapacitance;
   for (const auto& [type, name] : targets) {
+    const char* applied_type = type == LimitObject::kDesign  ? "design"
+                               : type == LimitObject::kPort  ? "port"
+                               : type == LimitObject::kPin   ? "pin"
+                               : type == LimitObject::kClock ? "clock"
+                                                             : "library_pin";
     if (type != LimitObject::kClock) {
       db.sdc().electricalLimits().set({rule, type, name, false, TransType::kNone, value, force && type != LimitObject::kLibPin});
+      addAppliedTo(applied_type, name, "target");
       continue;
     }
     for (bool clock_path : {false, true}) {
@@ -95,6 +101,7 @@ unsigned TclSetElectricalLimit::exec()
         db.sdc().electricalLimits().set({rule, type, name, clock_path, edge, value});
       }
     }
+    addAppliedTo(applied_type, name, "target");
   }
   return 1;
 }

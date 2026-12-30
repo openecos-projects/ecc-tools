@@ -11,6 +11,13 @@ void registerCommand(SdcCommand& interpreter, const char* name)
 }
 
 template <typename Command>
+void registerSelectorCommand(SdcCommand& interpreter, const char* name)
+{
+  registerCommand<Command>(interpreter, name);
+  interpreter.markSelectorCommand(name);
+}
+
+template <typename Command>
 int executeConstraintCommand(ClientData data, Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
 {
   if (DataManager::isInitialized())
@@ -21,7 +28,8 @@ int executeConstraintCommand(ClientData data, Tcl_Interp* interp, int objc, Tcl_
 template <typename Command>
 void registerConstraintCommand(SdcCommand& interpreter, const char* name)
 {
+  interpreter.markConstraintCommand(name);
   interpreter.createCmd(name, &executeConstraintCommand<Command>);
 }
 
-}
+}  // namespace ista::sdc

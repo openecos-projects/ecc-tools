@@ -52,8 +52,10 @@ unsigned TclSetPathDelay::executePathDelay(TimingExceptionType type)
   }
   Database& database = STADM.getDatabase();
   TimingException exception = parsePathSelector(database, false);
-  if (hasEmptySelector())
+  if (hasEmptySelector()) {
+    markAppliedTo("PROVEN", "NONE");
     return ignoreCommand(SdcIgnoreReason::kEmptyMatch);
+  }
   exception.set_type(type);
   exception.set_setup(type == TimingExceptionType::kMaxDelay);
   exception.set_hold(type == TimingExceptionType::kMinDelay);
@@ -69,7 +71,8 @@ unsigned TclSetPathDelay::executePathDelay(TimingExceptionType type)
     reset_filter.set_hold(true);
     database.sdc().resetPathExceptions(reset_filter);
   }
-  database.sdc().get_path_exception_list().push_back(std::move(exception));
+  database.sdc().get_path_exception_list().push_back(exception);
+  recordAppliedException(exception);
   return 1;
 }
 

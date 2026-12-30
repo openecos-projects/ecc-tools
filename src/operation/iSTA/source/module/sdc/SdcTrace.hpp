@@ -60,11 +60,42 @@ inline constexpr const char* kParseError = "PARSE_ERROR";
 inline constexpr const char* kControlFlow = "CONTROL_FLOW";
 }  // namespace trace_uncertainty
 
+// Whether `resolved_objects` can be trusted for this command.
+namespace trace_attribution {
+inline constexpr const char* kProven = "PROVEN";
+inline constexpr const char* kUnattributed = "UNATTRIBUTED";
+inline constexpr const char* kNotApplicable = "NOT_APPLICABLE";
+}  // namespace trace_attribution
+
 // Only normal mode supports command tracing.
 namespace trace_mode {
 inline constexpr const char* kNormal = "normal";
 inline constexpr const char* kIgnoreUnknown = "ignore_unknown_commands";
 }  // namespace trace_mode
+
+struct SdcParsedOption
+{
+  std::string name;
+  std::string value;
+  bool is_switch = false;
+};
+
+struct SdcSelectorResolution
+{
+  std::string selector_expr;
+  std::vector<std::string> resolved_objects;
+  long resolved_count = -1;
+  std::string attribution;  // trace_attribution::k*
+};
+
+// A retained-model object written or erased by a constraint command. `role`
+// distinguishes direct targets from sources, path endpoints and relation sides.
+struct SdcAppliedObject
+{
+  std::string type;
+  std::string name;
+  std::string role;
+};
 
 struct SdcTraceRecord
 {
@@ -79,14 +110,33 @@ struct SdcTraceRecord
   std::string source_file;
   // 1-based line within source_file.
   unsigned line = 0;
-  std::string command;           // command name (first Tcl word)
-  std::string raw;               // raw command text, whitespace-collapsed
+  std::string command;  // command name (first Tcl word)
+  std::string raw;      // raw command text, whitespace-collapsed
+  std::vector<SdcParsedOption> options_parsed;
+  // Registered selector commands in the command's actual Tcl substitutions,
+  // verbatim from source. Brace-quoted literals, escaped brackets and dynamic
+  // command heads are not statically proven selectors.
+  std::vector<std::string> selector_exprs;
+  std::vector<SdcSelectorResolution> selector_resolutions;
+  // Flattened names from the selector rows, in evaluation order, and only when
+  // every row is PROVEN. UNATTRIBUTED never publishes command-level objects.
+  std::vector<std::string> resolved_objects;
+  std::string resolution_attribution = trace_attribution::kUnattributed;
+  std::vector<SdcAppliedObject> applied_to;
+  std::string applied_to_attribution = trace_attribution::kUnattributed;
+  // OBJECTS, DESIGN_WIDE, CLOCK_DEFINITION, CLOCK_RELATION, PATH_PREDICATE,
+  // TRANSITIVE_CLOSURE, NONE, UNBOUNDED_MUTATION, or empty when not applicable.
+  std::string applied_to_scope;
+  // Omitted wildcard sides for PATH_PREDICATE, e.g. {"from", "to"}.
+  std::vector<std::string> applied_to_wildcards;
   std::string execution_status;  // trace_status::k*
   std::string reason;            // trace_reason::k* ("" unless REJECTED or IGNORED)
   std::string uncertainty;       // trace_uncertainty::k* ("" unless UNKNOWN)
   std::string error;             // error message when REJECTED ("" otherwise)
-  // Resolved selector count; -1 = not captured. A captured 0 is the EMPTY_MATCH
-  // fact and must not be confused with "not captured".
+  // Number of objects returned by the last selector evaluated for this command.
+  // -1 = not captured. A captured 0 is a real empty result (including the
+  // EMPTY_MATCH fact), never "not captured". See selector_resolutions for every
+  // expression and its own count.
   long resolved_count = -1;
 };
 

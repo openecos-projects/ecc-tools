@@ -17,6 +17,7 @@
 #include "SdcTclCmd.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <functional>
 #include <iomanip>
@@ -30,8 +31,32 @@
 #include "DataManager.hpp"
 #include "Logger.hpp"
 #include "SdcCommand.hpp"
+#include "SdcTraceContext.hpp"
 
 namespace ista::sdc {
+namespace {
+
+// The direct Tcl invocation is already active when this guard is constructed.
+// Destruction on every return (including parse failures) captures exactly the
+// options that this command accepted, without perturbing interpreter state.
+struct ParsedOptionsGuard
+{
+  Tcl_Interp* interp;
+  const char* command;
+  int objc;
+  Tcl_Obj* const* objv;
+  const std::vector<SdcParsedOption>* options;
+
+  ~ParsedOptionsGuard()
+  {
+    try {
+      ista::SdcTraceContext::recordParsedOptions(interp, command, objc, objv, *options);
+    } catch (...) {
+    }
+  }
+};
+
+}  // namespace
 
 SdcTclCmd::SdcTclCmd(const char* cmd_name, ClientData client_data) : ecc::TclCmd(cmd_name), _client_data(client_data)
 {
@@ -64,6 +89,9 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
 {
   resetExecutionState();
   _interp = interp;
+  _invocation_objc = objc;
+  _invocation_objv = objv;
+  ParsedOptionsGuard parsed_options_guard{interp, get_cmd_name(), objc, objv, &_parsed_options};
 
   bool next_is_option_value = false;
   ecc::TclOption* current_option = nullptr;
@@ -73,7 +101,8 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
     if (next_is_option_value) {
       _option_object_map[current_option->get_option_name()] = objv[index];
       _option_object_value_list.emplace_back(current_option->get_option_name(), objv[index]);
-      setOptionValue(current_option, value);
+      const std::string parsed_value = setOptionValue(current_option, value);
+      _parsed_options.push_back({current_option->get_option_name(), parsed_value, false});
       next_is_option_value = false;
       continue;
     }
@@ -83,6 +112,7 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
       current_option = option;
       if (option->isSwitchOption()) {
         option->setVal(nullptr);
+        _parsed_options.push_back({option->get_option_name(), "", true});
       } else {
         next_is_option_value = true;
       }
@@ -95,7 +125,8 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
     }
     _option_object_map[argument->get_option_name()] = objv[index];
     _option_object_value_list.emplace_back(argument->get_option_name(), objv[index]);
-    setOptionValue(argument, value);
+    const std::string parsed_value = setOptionValue(argument, value);
+    _parsed_options.push_back({argument->get_option_name(), parsed_value, false});
   }
 
   if (next_is_option_value) {
@@ -134,6 +165,7 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
   } else if (_has_result) {
     Tcl_SetObjResult(interp, Tcl_NewStringObj(_result.c_str(), static_cast<int>(_result.size())));
   }
+  SdcTraceContext::recordResult(interp, get_cmd_name(), objc, objv, Tcl_GetObjResult(interp));
   return TCL_OK;
 }
 
@@ -163,7 +195,7 @@ std::vector<double> SdcTclCmd::timeValues(const std::string& option)
   return values;
 }
 
-void SdcTclCmd::setOptionValue(ecc::TclOption* option, const char* value)
+std::string SdcTclCmd::setOptionValue(ecc::TclOption* option, const char* value)
 {
   _option_value_list.emplace_back(option->get_option_name(), value);
   if (option->isDoubleOption()) {
@@ -171,10 +203,17 @@ void SdcTclCmd::setOptionValue(ecc::TclOption* option, const char* value)
     if (Tcl_GetDouble(nullptr, value, &number) != TCL_OK || !std::isfinite(number)) {
       throw std::invalid_argument(std::string(option->get_option_name()) + " requires a finite number: " + value);
     }
+    // The stored value keeps the interpreter's existing formatting so replayed
+    // output is unchanged; the trace reports the canonical shortest round-trip
+    // form the command actually accepted.
     std::ostringstream number_stream;
     number_stream << std::setprecision(std::numeric_limits<double>::max_digits10) << number;
     option->setVal(number_stream.str().c_str());
-    return;
+    char buffer[64];
+    const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), number);
+    if (converted.ec != std::errc{})
+      return number_stream.str();
+    return std::string(buffer, converted.ptr);
   }
   if (option->isIntOption()) {
     int number = 0;
@@ -183,9 +222,31 @@ void SdcTclCmd::setOptionValue(ecc::TclOption* option, const char* value)
     }
     const std::string canonical = std::to_string(number);
     option->setVal(canonical.c_str());
-    return;
+    return canonical;
   }
   option->setVal(value);
+  return value;
+}
+
+void SdcTclCmd::recordAppliedTo(std::vector<SdcAppliedObject> objects, std::string scope, std::vector<std::string> wildcards)
+{
+  ista::SdcTraceContext::recordAppliedTo(interpreter(), get_cmd_name(), _invocation_objc, _invocation_objv, objects, scope, wildcards);
+}
+
+void SdcTclCmd::addAppliedTo(std::string type, std::string name, std::string role, std::string scope)
+{
+  recordAppliedTo({{std::move(type), std::move(name), std::move(role)}}, std::move(scope));
+}
+
+void SdcTclCmd::markAppliedTo(std::string attribution, std::string scope, std::vector<std::string> wildcards)
+{
+  ista::SdcTraceContext::markAppliedTo(interpreter(), get_cmd_name(), _invocation_objc, _invocation_objv, attribution, scope, wildcards);
+}
+
+std::string SdcTclCmd::appliedPinOrPortType(const Database& database, const std::string& name) const
+{
+  const auto pin = database.network().pins().find(name);
+  return pin != database.network().pins().end() && pin->second.get_is_port() ? "port" : "pin";
 }
 
 void SdcTclCmd::warn(const std::string& message) const
@@ -242,6 +303,9 @@ void SdcTclCmd::resetExecutionState()
   _option_object_map.clear();
   _option_object_value_list.clear();
   _option_value_list.clear();
+  _parsed_options.clear();
+  _invocation_objc = 0;
+  _invocation_objv = nullptr;
   _has_result = false;
   _has_list_result = false;
 }

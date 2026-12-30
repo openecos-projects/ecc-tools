@@ -10,7 +10,9 @@ TclRemoveMaxArea::TclRemoveMaxArea(const char* cmd_name, ClientData client_data)
 
 unsigned TclRemoveMaxArea::exec()
 {
-  STADM.getDatabase().sdc().get_max_area().reset();
+  Database& database = STADM.getDatabase();
+  database.sdc().get_max_area().reset();
+  addAppliedTo("design", database.network().name(), "cleared", "DESIGN_WIDE");
   return 1;
 }
 

@@ -10,6 +10,7 @@
 
 #include "SdcCommand.hpp"
 #include "SdcError.hpp"
+#include "SdcTraceContext.hpp"
 
 namespace ista {
 namespace {
@@ -79,7 +80,7 @@ struct Script
   bool rejected = false;
   bool pending_completion = false;
 
-  void index(const std::string& name, const std::string& text)
+  void index(const SdcTraceContext& context, const std::string& name, const std::string& text)
   {
     if (text.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
       return;
@@ -101,7 +102,9 @@ struct Script
         if (status == TCL_OK) {
           record.command.assign(parse.tokenPtr->start, parse.tokenPtr->size);
           const auto length = parse.commandSize - (stop[-1] == '\n' || stop[-1] == ';');
-          record.raw = collapseWhitespace(std::string(start, length));
+          const std::string source_command(start, length);
+          record.raw = collapseWhitespace(source_command);
+          context.prepareRecord(record, source_command);
           last += std::count(start, start + length, '\n');
         }
       }
@@ -113,14 +116,14 @@ struct Script
     }
   }
 
-  void read(const std::string& file)
+  void read(const SdcTraceContext& context, const std::string& file)
   {
     std::error_code error;
     if (!std::filesystem::is_regular_file(file, error))
       return;
     std::ifstream input(file);
     if (input)
-      index(file, std::string(std::istreambuf_iterator<char>(input), {}));
+      index(context, file, std::string(std::istreambuf_iterator<char>(input), {}));
   }
 };
 
@@ -129,8 +132,12 @@ void reject(SdcTraceRecord& record, Tcl_Interp* interp, std::string_view invoked
   record.execution_status = trace_status::kRejected;
   record.error = Tcl_GetStringResult(interp);
   record.reason = record.command.empty() ? trace_reason::kParseError : classifyReason(interp, invoked);
-  if (record.reason == trace_reason::kEmptyMatch)
+  if (record.reason == trace_reason::kEmptyMatch) {
+    // A rejected empty match applied nothing, so it resolves no objects and
+    // records the captured zero rather than a selector count.
+    record.resolved_objects.clear();
     record.resolved_count = 0;
+  }
 }
 
 // One observer per evaluation. Only direct commands of the current file
@@ -139,14 +146,18 @@ constexpr auto kTraceKey = "ista.sdc.execution_trace";
 class ExecutionTrace
 {
  public:
-  ExecutionTrace(Tcl_Interp* interp, SdcTrace& result, const std::string& input, bool file)
-      : _interp(interp), _result(result), _root(file ? input : "<sdc>"), _source(Tcl_FindCommand(interp, "::source", nullptr, TCL_GLOBAL_ONLY))
+  ExecutionTrace(Tcl_Interp* interp, const SdcCommand& commands, SdcTrace& result, const std::string& input, bool file)
+      : _interp(interp),
+        _result(result),
+        _root(file ? input : "<sdc>"),
+        _source(Tcl_FindCommand(interp, "::source", nullptr, TCL_GLOBAL_ONLY)),
+        _context(interp, commands)
   {
     auto& root = _scripts.emplace_back();
     if (file)
-      root.read(input);
+      root.read(_context, input);
     else
-      root.index("<sdc>", input);
+      root.index(_context, "<sdc>", input);
     _previous = Tcl_GetAssocData(interp, kTraceKey, nullptr);
     Tcl_SetAssocData(interp, kTraceKey, nullptr, this);
     _token = Tcl_CreateObjTrace(interp, 0, 0, enter, this, nullptr);
@@ -174,6 +185,7 @@ class ExecutionTrace
   void finish(int code)
   {
     _result.aborted = code != TCL_OK;
+    _context.clearCompletedInvocations();
     closeScript(code);
     if (_result.aborted && _result.records.empty()) {
       auto& error = _result.records.emplace_back();
@@ -188,24 +200,28 @@ class ExecutionTrace
   static int enter(ClientData data, Tcl_Interp* interp, int level, const char* command, Tcl_Command token, int objc, Tcl_Obj* const objv[])
   {
     auto& self = *static_cast<ExecutionTrace*>(data);
-    if (level != static_cast<int>(self._scripts.size()))
-      return TCL_OK;
     auto& script = self._scripts.back();
-    if (script.next == script.spans.size())
+    // A direct row is a command at this script's own level whose text is the
+    // next expected span. Substitutions, control-flow bodies and commands from
+    // other levels are evidence for those rows, not rows themselves.
+    const bool top = level == static_cast<int>(self._scripts.size());
+    const bool direct = top && script.next < script.spans.size() && script.spans[script.next].record.raw == collapseWhitespace(command);
+    if (!direct) {
+      self._context.observeEnter(command, token, objc, objv);
       return TCL_OK;
+    }
     auto& record = script.spans[script.next].record;
-    if (record.raw != collapseWhitespace(command))
-      return TCL_OK;
     ++script.next;
     script.active = self._result.records.size();
     script.arguments = objv;
     script.ignored = SdcIgnoreReason::kNone;
     script.invoked = Tcl_GetString(objv[0]);
     self._result.records.push_back(std::move(record));
+    self._context.beginDirectCommand(self._result, script.active, std::string(command), token, objc, objv);
     // The callback runs when this command returns, before its caller resumes.
     // Only follow source invocations made by Tcl, with the resolved filename.
     if (token == self._source && (objc == 2 || objc == 4)) {
-      self._scripts.emplace_back().read(Tcl_GetString(objv[objc - 1]));
+      self._scripts.emplace_back().read(self._context, Tcl_GetString(objv[objc - 1]));
       Tcl_NRAddCallback(interp, leaveSource, data, nullptr, nullptr, nullptr);
     } else {
       Tcl_NRAddCallback(interp, leave, data, nullptr, nullptr, nullptr);
@@ -218,13 +234,21 @@ class ExecutionTrace
     auto& self = *static_cast<ExecutionTrace*>(data[0]);
     auto& script = self._scripts.back();
     auto& record = self._result.records[script.active];
+    self._context.endDirectCommand(self._result, script.active, code);
     script.arguments = nullptr;
     if (code == TCL_OK && script.ignored != SdcIgnoreReason::kNone) {
       record.execution_status = trace_status::kIgnored;
+      // An ignored command applied nothing, so it publishes no resolution. The
+      // empty-match fact is still a captured zero, and it stays consistent with
+      // an empty resolved_objects.
+      record.resolved_objects.clear();
+      record.resolved_count = -1;
+      record.resolution_attribution = trace_attribution::kUnattributed;
       switch (script.ignored) {
         case SdcIgnoreReason::kEmptyMatch:
           record.reason = trace_reason::kEmptyMatch;
           record.resolved_count = 0;
+          record.resolution_attribution = trace_attribution::kProven;
           break;
         case SdcIgnoreReason::kVirtualClock:
           record.reason = trace_reason::kVirtualClock;
@@ -300,6 +324,7 @@ class ExecutionTrace
   ClientData _previous = nullptr;
   Tcl_Trace _token;
   std::vector<Script> _scripts;
+  SdcTraceContext _context;
 };
 }  // namespace
 
@@ -318,7 +343,7 @@ int SdcCommand::evaluate(const std::string& input, bool is_file)
       = [&] { return is_file ? Tcl_EvalFile(_interp, input.c_str()) : Tcl_EvalEx(_interp, input.c_str(), static_cast<int>(input.size()), TCL_EVAL_GLOBAL); };
   int code;
   if (_trace.enabled) {
-    ExecutionTrace observer(_interp, _trace, input, is_file);
+    ExecutionTrace observer(_interp, *this, _trace, input, is_file);
     code = run();
     observer.finish(code);
   } else {

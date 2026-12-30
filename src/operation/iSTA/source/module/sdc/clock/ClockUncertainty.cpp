@@ -136,6 +136,10 @@ unsigned TclSetClockUncertainty::exec()
       return 0;
     }
     database.sdc().setClockUncertainty(pair_uncertainty);
+    for (const std::string& clock : pair_uncertainty.get_from_clocks())
+      addAppliedTo("clock", clock, "from", "CLOCK_RELATION");
+    for (const std::string& clock : pair_uncertainty.get_to_clocks())
+      addAppliedTo("clock", clock, "to", "CLOCK_RELATION");
     return 1;
   }
 
@@ -155,12 +159,14 @@ unsigned TclSetClockUncertainty::exec()
         clock.set_setup_uncertainty(uncertainty);
       if (!setup || hold)
         clock.set_hold_uncertainty(uncertainty);
+      addAppliedTo("clock", name, "target");
     } else {
       auto& value = database.sdc().clockPinConstraints()[name][""];
       if (!hold || setup)
         value.setup_uncertainty = uncertainty;
       if (!setup || hold)
         value.hold_uncertainty = uncertainty;
+      addAppliedTo(kind == QueryObjectType::kPin ? "pin" : "port", name, "target");
     }
   }
   return 1;

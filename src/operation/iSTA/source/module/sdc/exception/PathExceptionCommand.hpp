@@ -34,6 +34,7 @@ class TclPathException : public SdcTclCmd
   TimingException parsePathSelector(Database& database, bool require_selector);
   void applyAnalysisQualifiers(TimingException& exception);
   bool hasEmptySelector() const { return _empty_selector; }
+  void recordAppliedException(const TimingException& exception);
 
  private:
   bool acceptsPortView() override;

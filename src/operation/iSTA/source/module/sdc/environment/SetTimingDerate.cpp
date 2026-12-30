@@ -87,7 +87,9 @@ unsigned TclSetTimingDerate::exec()
       throw EmptySelection("derate requires a non-empty object collection");
   }
   // The entire command is validated before any factor is changed.
-  for (const auto& [object, name] : targets)
+  bool any_wrote = false;
+  for (const auto& [object, name] : targets) {
+    bool wrote = false;
     for (bool clock : {false, true}) {
       if ((check || pulse) && (clock || object == DerateObject::kNet))
         continue;
@@ -111,9 +113,25 @@ unsigned TclSetTimingDerate::exec()
               continue;
           }
           derates.set(analysis, clock, edge, kind, factor, object, name, increment);
+          wrote = true;
+          any_wrote = true;
         }
       }
     }
+    std::string applied_name = name;
+    const char* applied_type = object == DerateObject::kDesign      ? "design"
+                               : object == DerateObject::kCell      ? "cell"
+                               : object == DerateObject::kHierarchy ? "cell"
+                               : object == DerateObject::kLibCell   ? "library_cell"
+                                                                    : "net";
+    if (!wrote)
+      continue;
+    if (object == DerateObject::kDesign && applied_name.empty())
+      applied_name = database.network().name();
+    addAppliedTo(applied_type, applied_name, "target", object == DerateObject::kDesign ? "DESIGN_WIDE" : "OBJECTS");
+  }
+  if (!any_wrote)
+    markAppliedTo("PROVEN", "NONE");
   return 1;
 }
 }  // namespace ista::sdc
