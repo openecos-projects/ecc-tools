@@ -681,8 +681,9 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
   if (plan->arcs.empty())
     return true;
   auto& region_arcs = plan->arcs;
-  const auto choices = _clock_timing_context && _placement_cache ? ClockGateResize::prepare(*_design, *_wrapper, region_arcs)
-                                                                 : std::map<std::string, ClockGateResize::Choices>{};
+  const auto choices = _config->get_enable_clock_gate_resize() && _clock_timing_context && _placement_cache
+                           ? ClockGateResize::prepare(*_design, *_wrapper, region_arcs)
+                           : std::map<std::string, ClockGateResize::Choices>{};
   auto& remaining_children = plan->remaining_children;
   auto ready = plan->ready;
   const auto no_parent = plan->no_parent;

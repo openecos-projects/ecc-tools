@@ -53,7 +53,7 @@ struct ClockCheckpoint
 auto finalCulpritClocks(std::span<const std::string> names, std::string_view from, std::string_view to) -> std::vector<std::size_t>;
 auto applyFinalCulpritStep(std::vector<bool>& completed, std::vector<bool>& handled, std::span<const std::size_t> order, unsigned step) -> bool;
 
-auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input, const Wrapper& wrapper, ClockPlacementCache* cache,
+auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input, Wrapper& wrapper, ClockPlacementCache* cache,
                        const ClockGateResizeBaseline* baseline, std::span<const std::string> allowed_buffers, FastStaGateBatch& batch,
                        const std::function<bool()>& capture) -> bool;
 auto VerifyClockCheckpoints(std::unique_ptr<Design>& design, ClockLayout& layout, std::vector<ClockCheckpoint>& history, const std::function<bool()>& verify)

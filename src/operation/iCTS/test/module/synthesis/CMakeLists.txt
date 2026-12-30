@@ -12,6 +12,7 @@ icts_add_test_executable(
   SOURCES
     ${ICTS_TEST}/module/synthesis/UnifiedOptTest.cc
     ${ICTS_TEST}/module/synthesis/ClockGateTrialRecoveryTest.cc
+    ${ICTS_TEST}/module/synthesis/ClockGateTrialTest.cc
   LIBS
     icts_source_module_synthesis_clustering
     icts_source_module_synthesis_optimization

@@ -201,7 +201,8 @@ auto applyBufferState(Inst& inst, const std::string& master, const Point<int>& o
 {
   const auto geometry = wrapper.queryCellMasterGeometry(master);
   const auto oriented = geometry ? geometry->oriented(orientation) : std::nullopt;
-  if (!oriented)
+  if (!oriented
+      || !std::ranges::all_of(inst.get_pins(), [&](const Pin* pin) { return pin != nullptr && oriented->signal_pin_offsets.contains(pin->get_name()); }))
     return false;
   inst.set_cell_master(master);
   inst.set_location(origin);
@@ -227,7 +228,13 @@ auto rollbackSharedClockBuffer(SharedBufferUpgrade& saved, const Wrapper& wrappe
   saved = {};
 }
 
-auto upgradeSharedClockBuffer(Design& design, ClockLayout& layout, const Design& input, const Wrapper& wrapper, ClockPlacementCache* cache,
+auto isNonInvertingBufferCell(const FastStaLibertyCell& cell) -> bool
+{
+  return cell.timing_arc.positive_unate && !cell.timing_arc.negative_unate
+         && std::ranges::all_of(cell.timing_arcs, [](const auto& arc) { return arc.positive_unate && !arc.negative_unate; });
+}
+
+auto upgradeSharedClockBuffer(Design& design, ClockLayout& layout, const Design& input, Wrapper& wrapper, ClockPlacementCache* cache,
                               std::span<const Net* const> shared_nets, std::span<const std::string> allowed_buffers,
                               std::unordered_map<std::string, std::unordered_set<std::string>>& tried_masters,
                               std::unordered_set<std::string>& exhausted_buffers, std::unordered_map<std::string, SharedBufferUpgrade>& upgrades,
@@ -242,16 +249,30 @@ auto upgradeSharedClockBuffer(Design& design, ClockLayout& layout, const Design&
     const auto key = inst->get_name();
     if (exhausted_buffers.contains(key))
       continue;
+    const auto current_cell = FastStaLiberty::extractBufferCell(wrapper, inst->get_cell_master());
+    if (!current_cell || !isNonInvertingBufferCell(*current_cell))
+      continue;
     auto masters = std::vector<std::string>(allowed_buffers.begin(), allowed_buffers.end());
     std::ranges::stable_sort(masters, [&](const auto& a, const auto& b) {
       return wrapper.queryCellOutPinCapTableAxisMax(a).value_or(0.0) < wrapper.queryCellOutPinCapTableAxisMax(b).value_or(0.0);
     });
     const auto current_cap = wrapper.queryCellOutPinCapTableAxisMax(inst->get_cell_master()).value_or(0.0);
     const auto current_area = wrapper.queryCellAreaUm2(inst->get_cell_master()).value_or(0.0);
-    const auto found = std::ranges::find_if(masters, [&](const auto& master) {
-      return !tried_masters[key].contains(master) && wrapper.queryCellOutPinCapTableAxisMax(master).value_or(0.0) > current_cap
-             && wrapper.queryCellAreaUm2(master).value_or(0.0) > current_area;
-    });
+    const auto compatible_master = [&](const std::string& master) -> bool {
+      if (tried_masters[key].contains(master))
+        return false;
+      const auto cand_cell = FastStaLiberty::extractBufferCell(wrapper, master);
+      if (!cand_cell || !isNonInvertingBufferCell(*cand_cell) || cand_cell->input_port != current_cell->input_port
+          || cand_cell->output_port != current_cell->output_port)
+        return false;
+      const auto geometry = wrapper.queryCellMasterGeometry(master);
+      const auto oriented = geometry ? geometry->oriented(*inst->get_orientation()) : std::nullopt;
+      if (!oriented
+          || !std::ranges::all_of(inst->get_pins(), [&](const Pin* pin) { return pin != nullptr && oriented->signal_pin_offsets.contains(pin->get_name()); }))
+        return false;
+      return wrapper.queryCellOutPinCapTableAxisMax(master).value_or(0.0) > current_cap && wrapper.queryCellAreaUm2(master).value_or(0.0) > current_area;
+    };
+    const auto found = std::ranges::find_if(masters, compatible_master);
     if (found == masters.end()) {
       exhausted_buffers.insert(key);
       const auto net_key = net->get_name();
@@ -353,7 +374,7 @@ auto restoreFrozenSources(Design& design, ClockLayout& layout, const Design& inp
   return cache == nullptr || cache->refreshOccupied(design, wrapper);
 }
 
-auto rollbackLastUpgrade(Design& design, ClockLayout& layout, const Wrapper& wrapper, ClockPlacementCache* cache,
+auto rollbackLastUpgrade(Design& design, ClockLayout& layout, const Wrapper& wrapper, ClockPlacementCache* cache, const PreexistingClockEdits& edits,
                          std::unordered_map<std::string, SharedBufferUpgrade>& upgrades, std::unordered_set<std::string>& exhausted_buffers,
                          std::string& last_upgrade_net, std::unordered_set<std::string>& last_shared,
                          const std::function<bool(const std::unordered_set<std::string>&, const std::unordered_set<std::string>&)>& restore_frozen) -> bool
@@ -366,10 +387,16 @@ auto rollbackLastUpgrade(Design& design, ClockLayout& layout, const Wrapper& wra
   upgrades.erase(last_upgrade_net);
   last_upgrade_net.clear();
   auto previous = std::exchange(last_shared, {});
-  return !previous.empty() && restore_frozen(previous, previous);
+  std::unordered_set<std::string> active;
+  for (const auto& receipt : edits.gate_resizes) {
+    if (previous.contains(receipt.gate)) {
+      active.insert(receipt.gate);
+    }
+  }
+  return active.empty() || restore_frozen(active, active);
 }
 
-auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input, const Wrapper& wrapper, ClockPlacementCache* cache,
+auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input, Wrapper& wrapper, ClockPlacementCache* cache,
                        const ClockGateResizeBaseline* baseline, std::span<const std::string> allowed_buffers, FastStaGateBatch& batch,
                        const std::function<bool()>& capture) -> bool
 {
@@ -392,15 +419,29 @@ auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input,
     }
     return restore_frozen(remaining_sources, {});
   };
+  const auto rollback_all_upgrades = [&]() {
+    for (auto& entry : upgrades) {
+      rollbackSharedClockBuffer(entry.second, wrapper, design, layout, cache);
+    }
+    upgrades.clear();
+    last_upgrade_net.clear();
+    last_shared.clear();
+  };
   while (!capture()) {
     const auto fail = [&](const char* reason) {
+      rollback_all_upgrades();
       CTSLOG.info(Loc::current(), "Clock gate trial stopped: reason=", reason);
       return false;
     };
     if (batch.phase != FastStaGateBatch::Phase::kTrial)
       return fail("phase");
+    if (!last_upgrade_net.empty() && (batch.reason == "key_mismatch" || batch.reason == "group_missing")) {
+      if (rollbackLastUpgrade(design, layout, wrapper, cache, edits, upgrades, exhausted_buffers, last_upgrade_net, last_shared, restore_frozen))
+        continue;
+      return fail("rollbackLastUpgrade");
+    }
     if (batch.failed_clock_pins.empty()) {
-      if (rollbackLastUpgrade(design, layout, wrapper, cache, upgrades, exhausted_buffers, last_upgrade_net, last_shared, restore_frozen))
+      if (rollbackLastUpgrade(design, layout, wrapper, cache, edits, upgrades, exhausted_buffers, last_upgrade_net, last_shared, restore_frozen))
         continue;
       return fail("no clock witness");
     }
@@ -410,7 +451,7 @@ auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input,
     auto& shared_nets = witness.shared_nets;
     const auto& frozen = rejected.empty() ? shared : rejected;
     if (frozen.empty()) {
-      if (rollbackLastUpgrade(design, layout, wrapper, cache, upgrades, exhausted_buffers, last_upgrade_net, last_shared, restore_frozen))
+      if (rollbackLastUpgrade(design, layout, wrapper, cache, edits, upgrades, exhausted_buffers, last_upgrade_net, last_shared, restore_frozen))
         continue;
       if (!upgrades.empty()) {
         for (auto& entry : upgrades)

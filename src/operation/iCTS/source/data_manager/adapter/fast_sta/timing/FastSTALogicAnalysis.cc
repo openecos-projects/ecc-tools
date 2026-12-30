@@ -712,9 +712,9 @@ auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastSt
   trimLogicScratch(context, "electrical_to_arrival");
   LogicAnalysis result;
   const bool compact = path_limits.empty() && compact_checks && (compact_replacement || (context.logic_timing.early.empty() && !context.compact_logic_timing));
-  const auto complete_nets = cache == nullptr || (compact && !timing_only)
+  const auto complete_nets = cache == nullptr || (compact && !timing_only) || !response_cache.has_value()
                                  ? std::span<const unsigned char>{}
-                                 : std::span<const unsigned char>(response_cache.has_value() ? response_cache->complete_nets : std::vector<unsigned char>{});
+                                 : std::span<const unsigned char>(response_cache->complete_nets);
   result.initialize(context, !context.constraints.clocks.empty(), nullptr, false, timing_only, complete_nets, &traversal, compact);
   if (!path_limits.empty()) {
     if (context.nodes.size() > CompactLaunchMerge::kMerge) {
