@@ -573,9 +573,7 @@ float IstaIncBackend::evalEndpointCheckSec(
     return is_hold ? mm.hold_margin_s : mm.setup_margin_s;
   }
 
-  const auto& arcs =
-      (corner_m == 1 && !mm.check_arcs[1].empty()) ? mm.check_arcs[1] : mm.check_arcs[0];
-  if (arcs.empty()) {
+  if (mm.check_arcs[0].empty() && mm.check_arcs[1].empty()) {
     return is_hold ? mm.hold_margin_s : mm.setup_margin_s;
   }
 
@@ -586,31 +584,38 @@ float IstaIncBackend::evalEndpointCheckSec(
   const double cs_ns = std::max(0.0, static_cast<double>(clk_slew_s) * 1e9);
   const double ds_ns = std::max(0.0, static_cast<double>(data_slew_s) * 1e9);
 
-  bool found = false;
-  double best_ns = -1e30;
-  for (ista::TimingCheckArc* chk : arcs) {
-    if (!chk || chk->get_data_port() != data_term || chk->get_clock_trans_type() != clk_tr ||
-        (!clock_term.empty() && chk->get_clock_port() != clock_term)) continue;
-    const auto ct = chk->get_check_type();
-    bool match = false;
-    if (!is_hold) {
-      match = (!is_async_endpoint && (ct == ista::TimingCheckType::kSetup ||
-                                      ct == ista::TimingCheckType::kClockGatingSetup)) ||
-              (is_async_endpoint && ct == ista::TimingCheckType::kRecovery);
-    } else {
-      match = (!is_async_endpoint && (ct == ista::TimingCheckType::kHold ||
-                                      ct == ista::TimingCheckType::kClockGatingHold)) ||
-              (is_async_endpoint && ct == ista::TimingCheckType::kRemoval);
+  auto scan_arcs = [&](const std::vector<ista::TimingCheckArc*>& arcs) -> std::optional<double> {
+    bool found = false;
+    double best_ns = -1e30;
+    for (ista::TimingCheckArc* chk : arcs) {
+      if (!chk || chk->get_data_port() != data_term || chk->get_clock_trans_type() != clk_tr ||
+          (!clock_term.empty() && chk->get_clock_port() != clock_term)) continue;
+      const auto ct = chk->get_check_type();
+      bool match = false;
+      if (!is_hold) {
+        match = (!is_async_endpoint && (ct == ista::TimingCheckType::kSetup ||
+                                        ct == ista::TimingCheckType::kClockGatingSetup)) ||
+                (is_async_endpoint && ct == ista::TimingCheckType::kRecovery);
+      } else {
+        match = (!is_async_endpoint && (ct == ista::TimingCheckType::kHold ||
+                                        ct == ista::TimingCheckType::kClockGatingHold)) ||
+                (is_async_endpoint && ct == ista::TimingCheckType::kRemoval);
+      }
+      if (!match) continue;
+      const double val_ns =
+          check_calc.calculate(*chk, ista::AnalysisType::kMax, clk_tr, data_tr, cs_ns, ds_ns);
+      if (std::isfinite(val_ns)) {
+        best_ns = found ? std::max(best_ns, val_ns) : val_ns;
+        found = true;
+      }
     }
-    if (!match) continue;
-    const double val_ns =
-        check_calc.calculate(*chk, ista::AnalysisType::kMax, clk_tr, data_tr, cs_ns, ds_ns);
-    if (std::isfinite(val_ns)) {
-      best_ns = found ? std::max(best_ns, val_ns) : val_ns;
-      found = true;
-    }
+    return found ? std::optional<double>(best_ns) : std::nullopt;
+  };
+
+  if (corner_m == 1 && is_hold && !mm.check_arcs[1].empty()) {
+    if (auto val = scan_arcs(mm.check_arcs[1])) return static_cast<float>(*val * 1e-9);
   }
-  if (found) return static_cast<float>(best_ns * 1e-9);
+  if (auto val = scan_arcs(mm.check_arcs[0])) return static_cast<float>(*val * 1e-9);
   return is_hold ? mm.hold_margin_s : mm.setup_margin_s;
 }
 

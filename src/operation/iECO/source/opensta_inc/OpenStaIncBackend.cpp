@@ -964,10 +964,11 @@ void OpenStaIncBackend::restoreSpefSnapshotToParasitics(NetId nid, int corner_id
     for (const auto& ent : snap.spef_pi_elmore[corner_idx]) {
       if (ent.drvr_pin >= pin_to_sta_.size() || !pin_to_sta_[ent.drvr_pin]) continue;
       const sta::RiseFall* rf =
-          (ent.rf_idx == sta::RiseFall::fall()->index()) ? sta::RiseFall::fall()
-                                                         : sta::RiseFall::rise();
+          (ent.rf_idx == static_cast<int>(sta::RiseFall::fall()->index())) ? sta::RiseFall::fall()
+                                                                           : sta::RiseFall::rise();
       const sta::MinMax* mm =
-          (ent.mm_idx == sta::MinMax::min()->index()) ? sta::MinMax::min() : sta::MinMax::max();
+          (ent.mm_idx == static_cast<int>(sta::MinMax::min()->index())) ? sta::MinMax::min()
+                                                                        : sta::MinMax::max();
       sta::Parasitic* pi =
           parasitics->makePiElmore(pin_to_sta_[ent.drvr_pin], rf, mm, ent.c2, ent.rpi, ent.c1);
       if (!pi) continue;

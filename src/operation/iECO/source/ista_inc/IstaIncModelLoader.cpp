@@ -22,6 +22,28 @@ namespace ieco {
 
 namespace ista_inc_detail {
 
+bool isHoldCheckType(ista::TimingCheckType type) {
+  return type == ista::TimingCheckType::kHold ||
+         type == ista::TimingCheckType::kRemoval ||
+         type == ista::TimingCheckType::kClockGatingHold;
+}
+
+bool hasNonEmptyDelayTable(ista::TimingArc& variant) {
+  for (auto& [_, tbl] : variant.get_delay_table_map()) {
+    if (!tbl.get_value_list().empty()) return true;
+  }
+  return false;
+}
+
+bool hasNonEmptyCheckTable(ista::TimingCheckArc& check) {
+  for (auto& variant : check.get_timing_arc_list()) {
+    for (auto& [_, tbl] : variant.get_check_table_map()) {
+      if (!tbl.get_value_list().empty()) return true;
+    }
+  }
+  return false;
+}
+
 uint32_t computeStackDepthFromExpr(const ista::LogicExpression& expr) {
   if (expr.get_is_empty()) return 1u;
   struct DepthPair {
@@ -99,7 +121,26 @@ std::string buildCanonicalEquivSignature(const ista::LibertyCell& cell) {
     // sense, setup/hold check edge polarity, and sequential latch expressions) so
     // weak ICGs (e.g. ICGX0P5) can be cleanly upsized (e.g. to ICGX2/3/4) while never
     // mixing posedge/negedge or precontrol/postcontrol/test-enable variants.
-    std::string sig = "ICG|" + dir_sig + "|A:";
+    // iSTA does not model statetable-only ICGs as latch/ff groups.
+    const auto& groups = cell.get_sequential_groups();
+    if (groups.empty() || out_ports.empty()) return "";
+    std::string sig = "ICG|" + dir_sig;
+    auto append_expr = [&](const ista::LogicExpression& expr) {
+      for (const auto& t : expr.get_term_list()) {
+        sig += std::to_string(static_cast<int>(t.get_operation_type())) + ":" +
+               t.get_port_name() + ",";
+      }
+      sig += ";";
+    };
+    for (const auto& op : out_ports) {
+      const auto& port = cell.get_port_map().at(op);
+      if (port.get_function_expression().get_is_empty()) return "";
+      sig += "|O:" + op + "=";
+      append_expr(port.get_function_expression());
+      sig += "TS=";
+      append_expr(port.get_three_state_expression());
+    }
+    sig += "|A:";
     std::vector<std::string> arc_sigs;
     for (const auto& raw_arc : cell.get_cell_arc_list()) {
       auto& ma = const_cast<ista::TimingCellArc&>(raw_arc);
@@ -124,15 +165,14 @@ std::string buildCanonicalEquivSignature(const ista::LibertyCell& cell) {
     chk_sigs.erase(std::unique(chk_sigs.begin(), chk_sigs.end()), chk_sigs.end());
     for (const auto& s : chk_sigs) sig += s + ",";
     sig += "|S:";
-    for (const auto& g : cell.get_sequential_groups()) {
+    for (const auto& g : groups) {
       sig += g.is_latch ? "L:" : "F:";
+      for (const auto& var : g.state_variables) sig += var + ",";
+      sig += ";";
+      for (const auto& [k, value] : g.raw_attributes) sig += "raw:" + k + "=" + value + ";";
       for (const auto& [k, expr] : g.expressions) {
         sig += k + "=";
-        for (const auto& t : expr.get_term_list()) {
-          sig += std::to_string(static_cast<int>(t.get_operation_type())) + ":" +
-                 t.get_port_name() + ",";
-        }
-        sig += ";";
+        append_expr(expr);
       }
     }
     return sig;
@@ -612,7 +652,10 @@ void IstaIncBackend::buildMasterModels() {
         }
         populateArcLanesFromCell(mcell, mm, /*only_min_corner=*/true);
         for (auto& mchk : mcell.get_check_arc_list()) {
-          mm.check_arcs[1].push_back(&mchk);
+          if (ista_inc_detail::isHoldCheckType(mchk.get_check_type()) &&
+              ista_inc_detail::hasNonEmptyCheckTable(mchk)) {
+            mm.check_arcs[1].push_back(&mchk);
+          }
         }
       }
     }
@@ -1025,7 +1068,14 @@ void IstaIncBackend::pullSdcAndAuthoritativeBoundaries() {
                                      !mm->check_data_ports.contains(term);
         if (!ps.is_async_check_endpoint && !mm->check_data_ports.contains(term)) continue;
         for (int m = 0; m < 2; ++m) {
-          const auto& arcs = mm->check_arcs[m].empty() ? mm->check_arcs[0] : mm->check_arcs[m];
+          const bool use_min_checks =
+              m == 1 &&
+              std::any_of(mm->check_arcs[1].begin(), mm->check_arcs[1].end(), [&](auto* arc) {
+                return arc && arc->get_data_port() == term &&
+                       ista_inc_detail::isHoldCheckType(arc->get_check_type()) &&
+                       ista_inc_detail::hasNonEmptyCheckTable(*arc);
+              });
+          const auto& arcs = use_min_checks ? mm->check_arcs[1] : mm->check_arcs[0];
           for (auto* arc : arcs) {
             if (arc->get_data_port() != term) continue;
             using Type = ista::TimingCheckType;
@@ -1129,18 +1179,20 @@ bool IstaIncBackend::loadMinCornerLibertyImpl(const std::vector<std::string>& mi
       ++matched;
       for (auto& arc : it->second.get_cell_arc_list()) {
         if (arc.get_is_disable_arc() || arc.get_is_clear_preset_arc()) continue;
-        for (auto& variant : arc.get_timing_arc_list()) early += !variant.isRetaining();
+        for (auto& variant : arc.get_timing_arc_list()) {
+          early += (!variant.isRetaining() && ista_inc_detail::hasNonEmptyDelayTable(variant));
+        }
       }
       for (auto& check : it->second.get_check_arc_list()) {
-        const auto type = check.get_check_type();
-        hold += type == ista::TimingCheckType::kHold || type == ista::TimingCheckType::kRemoval ||
-                type == ista::TimingCheckType::kClockGatingHold;
+        hold += (ista_inc_detail::isHoldCheckType(check.get_check_type()) &&
+                 ista_inc_detail::hasNonEmptyCheckTable(check));
       }
     }
-    std::clog << "[iECO-IstaInc] min-corner Liberty " << (matched ? "loaded" : "rejected")
+    const bool usable = matched > 0 && (early > 0 || hold > 0);
+    std::clog << "[iECO-IstaInc] min-corner Liberty " << (usable ? "loaded" : "rejected")
               << ": matched_masters=" << matched << " early_arcs=" << early
               << " hold_check_arcs=" << hold << '\n';
-    if (!matched) return false;
+    if (!usable) return false;
     owned_min_liberty = std::move(library);
     rebuildAll();
     return true;

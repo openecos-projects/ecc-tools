@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "DataManager.hpp"
@@ -704,9 +705,91 @@ int main() {
       time_unit : "1ps"; capacitive_load_unit (1, pf);
       cell (UNUSED) { pin (A) { direction : input; capacitance : 0.001; } }
     })LIB");
-    for (int attempt = 0; attempt < 2; ++attempt)
+    const auto no_timing = work_dir / "no_timing.lib";
+    writeText(no_timing, R"LIB(library (no_timing) {
+      time_unit : "1ps"; capacitive_load_unit (1, pf);
+      cell (BUFX1) {
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (Y) { direction : output; function : "A"; }
+      }
+    })LIB");
+    const auto trans_only = work_dir / "trans_only.lib";
+    writeText(trans_only, R"LIB(library (trans_only) {
+      delay_model : table_lookup;
+      time_unit : "1ps"; capacitive_load_unit (1, pf);
+      lu_table_template (lut_2x2) {
+        variable_1 : input_net_transition;
+        variable_2 : total_output_net_capacitance;
+        index_1 ("10.0, 100.0");
+        index_2 ("0.005, 0.050");
+      }
+      cell (BUFX1) {
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (Y) { direction : output; function : "A";
+          timing () { related_pin : "A"; timing_sense : positive_unate; timing_type : combinational;
+            rise_transition (lut_2x2) { values ("10.0, 20.0", "15.0, 30.0"); }
+            fall_transition (lut_2x2) { values ("10.0, 20.0", "15.0, 30.0"); }
+          }
+        }
+      }
+    })LIB");
+    for (int attempt = 0; attempt < 2; ++attempt) {
       check(!tv.loadMinCornerLiberty({unrelated.string()}) && !tv.hasDualCorner(),
             "unmatched MIN library including cache hit must be rejected");
+      check(!tv.loadMinCornerLiberty({no_timing.string()}) && !tv.hasDualCorner(),
+            "matching MIN library without early arcs or hold checks must be rejected");
+      check(!tv.loadMinCornerLiberty({trans_only.string()}) && !tv.hasDualCorner(),
+            "transition-only MIN library without delay tables must be rejected");
+    }
+    const auto partial_setup_only_min = work_dir / "partial_setup_only_min.lib";
+    writeText(partial_setup_only_min, R"LIB(library (partial_setup_only_min) {
+      delay_model : table_lookup;
+      time_unit : "1ps"; capacitive_load_unit (1, pf);
+      lu_table_template (lut_2x2) {
+        variable_1 : input_net_transition;
+        variable_2 : total_output_net_capacitance;
+        index_1 ("10.0, 100.0");
+        index_2 ("0.005, 0.050");
+      }
+      lu_table_template (chk_2x2) {
+        variable_1 : related_pin_transition;
+        variable_2 : constrained_pin_transition;
+        index_1 ("10.0, 100.0");
+        index_2 ("10.0, 100.0");
+      }
+      cell (BUFX1) {
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (Y) { direction : output; function : "A";
+          timing () { related_pin : "A"; timing_sense : positive_unate; timing_type : combinational;
+            cell_rise (lut_2x2) { values ("20.0, 40.0", "25.0, 50.0"); }
+            cell_fall (lut_2x2) { values ("20.0, 40.0", "25.0, 50.0"); }
+            rise_transition (lut_2x2) { values ("10.0, 20.0", "15.0, 30.0"); }
+            fall_transition (lut_2x2) { values ("10.0, 20.0", "15.0, 30.0"); }
+          }
+        }
+      }
+      cell (DFFX1) {
+        pin (CK) { direction : input; clock : true; capacitance : 0.006; }
+        pin (D) { direction : input; capacitance : 0.003;
+          timing () { related_pin : "CK"; timing_type : setup_rising;
+            rise_constraint (chk_2x2) { values ("15.0, 20.0", "20.0, 25.0"); }
+            fall_constraint (chk_2x2) { values ("15.0, 20.0", "20.0, 25.0"); }
+          }
+        }
+        pin (Q) { direction : output; }
+      }
+    })LIB");
+    check(tv.loadMinCornerLiberty({partial_setup_only_min.string()}) && tv.hasDualCorner(),
+          "partial MIN library with usable early delay arcs must load");
+    {
+      const ieco::PinId ff2_d_partial = dv.findInstPin(dv.findInst("u_ff2"), "D");
+      const auto early_eps = tv.measuredEndpointPins().hold;
+      check(std::find(early_eps.begin(), early_eps.end(), ff2_d_partial) != early_eps.end(),
+            "partial MIN library lacking hold check on DFFX1 must preserve MAX hold endpoint");
+      const auto partial_m = tv.globalMetricsDetailed();
+      check(partial_m.measured_hold_endpoints > 0 && std::isfinite(partial_m.raw_hold_wns),
+            "partial MIN library lacking hold check on DFFX1 must keep measured hold WNS via MAX fallback");
+    }
     check(tv.loadMinCornerLiberty({min_lib.string()}), "loadMinCornerLiberty failed");
     check(tv.hasDualCorner(), "expected dual-corner active");
     check(std::abs(tv.pinInputCap(ck, early, rise) - 9e-15f) < 1e-18f &&
@@ -1174,6 +1257,36 @@ int main() {
       check(pos_has_icg4, "ICGX0P5 equiv group must include same-polarity ICGX4");
       check(!pos_has_neg, "ICGX0P5 equiv group must NOT include negedge ICGNX0P5");
       check(!neg_has_pos, "ICGNX0P5 equiv group must NOT include posedge ICGX*");
+
+      // Vary only the modeled logic of the otherwise compatible pair.
+      auto& cells = STADM.getDatabase().liberty().get_cell_map();
+      auto& weak = cells.at("ICGX0P5");
+      auto& strong = cells.at("ICGX4");
+      auto& weak_fn = weak.get_port_map().at("ECK").get_function_expression();
+      auto& strong_fn = strong.get_port_map().at("ECK").get_function_expression();
+      auto check_singletons = [&](const std::string& message) {
+        tv.syncFromAuthoritativeSta();
+        check(tv.equivMasters(m_icg05) == std::vector<ieco::MasterId>{m_icg05} &&
+                  tv.equivMasters(m_icg4) == std::vector<ieco::MasterId>{m_icg4}, message);
+      };
+      strong_fn.get_term_list().emplace_back().set_operation_type(ista::LogicOperationType::kNot);
+      check_singletons("ICGs with different output functions must not be equivalent");
+      strong_fn.get_term_list().pop_back();
+
+      const auto weak_output = std::exchange(weak_fn, {});
+      const auto strong_output = std::exchange(strong_fn, {});
+      check_singletons("ICGs without output functions must remain singletons");
+      weak_fn = weak_output;
+      strong_fn = strong_output;
+
+      // Simulate statetable-only ICGs by removing both modeled latch groups.
+      auto weak_groups = std::exchange(weak.get_sequential_groups(), {});
+      auto strong_groups = std::exchange(strong.get_sequential_groups(), {});
+      check_singletons("ICGs without modeled sequential groups must remain singletons");
+      weak.get_sequential_groups() = std::move(weak_groups);
+      strong.get_sequential_groups() = std::move(strong_groups);
+      tv.syncFromAuthoritativeSta();
+      check(tv.equivMasters(m_icg05) == pos_eq, "restored latch-based ICGs must be equivalent");
     }
 
     session.flushAllAndDetach();

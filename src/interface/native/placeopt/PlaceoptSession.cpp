@@ -124,6 +124,9 @@ python_interface::PlaceDB buildPlaceDB(const python_interface::PlaceDBOptions& o
 PlaceTimingSummary preparePlaceTiming(const PlaceTimingInputs& inputs)
 {
   destroyPlaceTiming();
+  if (inputs.timing_mode != "complete" && inputs.timing_mode != "model_only") {
+    throw std::invalid_argument("timing_mode must be complete or model_only");
+  }
   if (auto* design = dmInst->get_idb_design()) {
     design->canonicalizeNetNames();
   }
@@ -172,11 +175,10 @@ PlaceTimingSummary preparePlaceTiming(const PlaceTimingInputs& inputs)
     throw std::runtime_error("ECC placement timing STA initialization failed");
   }
   python_interface::initStaConfigMapByDict(config_dict, config_map);
-  STAI.initSTA(config_map);
-  if (inputs.timing_mode != "complete" && inputs.timing_mode != "model_only") {
-    throw std::invalid_argument("timing_mode must be complete or model_only");
-  }
   try {
+    if (!STAI.initSTA(config_map)) {
+      throw std::runtime_error("ECC placement timing STA initialization failed");
+    }
     if (inputs.timing_mode == "complete") {
       STAI.runSTA();
     } else {

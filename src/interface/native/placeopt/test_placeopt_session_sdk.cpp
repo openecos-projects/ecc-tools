@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <stdexcept>
+#include <string>
 
 #include "ClockTreeSchema.h"
 #include "GeometrySnapshotSchema.h"
@@ -19,6 +21,18 @@ static_assert(ECC_TOOLS_PLACEOPT_API_VERSION == 2);
 static_assert(sdk::placeoptApiVersion() == 2);
 
 namespace {
+
+void testInvalidTimingMode()
+{
+  assert(!sdk::placeTimingActive());
+  try {
+    sdk::preparePlaceTiming({.timing_mode = "invalid"});
+    assert(false && "invalid timing_mode must throw");
+  } catch (const std::invalid_argument& error) {
+    assert(std::string(error.what()).find("timing_mode") != std::string::npos);
+  }
+  assert(!sdk::placeTimingActive());
+}
 
 void loadDesign(const fs::path& dir)
 {
@@ -280,6 +294,7 @@ int main()
   const auto dir = fs::current_path() / ("placeopt_sdk_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   assert(fs::create_directory(dir));
   assert(!sdk::hasActiveDesign() && !sdk::queryRoutingResourceSnapshot().valid);
+  testInvalidTimingMode();
   loadDesign(dir);
   testResources();
   testClockExport(dir);

@@ -84,8 +84,9 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          cmake --build build --target test_placeopt_session_sdk --parallel 2
-          ctest --test-dir build -R '^test_placeopt_session_sdk$' --output-on-failure --no-tests=error
+          cmake --build build --target \
+            test_placeopt_session_sdk ieco_smoke_test ieco_idb_eco_test ieco_ista_inc_test --parallel 2
+          ctest --test-dir build -R '^(test_placeopt_session_sdk|ieco_smoke_test|ieco_idb_eco_test|ieco_ista_inc_test)$' --output-on-failure --no-tests=error
 
       - name: Upload repaired wheel
         uses: actions/upload-artifact@v4
