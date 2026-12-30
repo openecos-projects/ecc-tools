@@ -230,7 +230,9 @@ void compileSparse(TimingData& snapshot, bool force, bool structural_model, Anal
   for (auto& [name, instance] : database.network().instances()) {
     if (instance.get_is_sequential()) {
       ++view.sequential_instances;
-      sequential_clock_pins.insert(instance.get_clock_pin_name());
+      for (const auto& clk_pin : instance.allClockPins()) {
+        sequential_clock_pins.insert(clk_pin);
+      }
     }
   }
 

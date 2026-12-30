@@ -188,10 +188,7 @@ TransType Network::launchClockTransition(std::string_view start) const
   if (pin != pins().end() && !pin->second.get_is_port()) {
     const auto instance = instances().find(pin->second.get_instance_name(strings()));
     if (instance != instances().end() && instance->second.get_is_sequential()) {
-      const std::vector<TimingArc>& arcs = instance->second.get_clock_to_q_arc().get_timing_arc_list();
-      if (!arcs.empty() && arcs.front().get_trigger_trans_type() == TransType::kFall) {
-        return TransType::kFall;
-      }
+      return instance->second.triggerTransForPin(start);
     }
   }
   return TransType::kRise;

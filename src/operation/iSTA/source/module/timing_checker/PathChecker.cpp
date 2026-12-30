@@ -46,7 +46,7 @@ std::string_view PathChecker::getClockName(const std::string& pin_name)
   if (pin != pins.end() && !pin->second.get_is_port()) {
     const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
     if (instance != _database.network().instances().end() && instance->second.get_is_sequential()) {
-      const auto clock_point = points.find(instance->second.get_clock_pin_name());
+      const auto clock_point = points.find(instance->second.clockPinForPin(pin_name));
       if (clock_point != points.end() && !clock_point->second.launchClock().empty())
         return clock_point->second.launchClock();
     }
@@ -398,8 +398,27 @@ std::vector<PathCheck> PathChecker::evaluateOutput(const TimingPathState& path, 
         const auto clock = database.sdc().get_clock_map().find(candidate.capture_clock);
         if (clock != database.sdc().get_clock_map().end()) {
           const auto mode = getCaptureAnalysisType(analysis_type);
-          if (!delay->get_source_latency_included())
-            candidate.source_latency = clock->second.get_source_latency(mode, clockVariation(mode), candidate.capture_transition);
+          if (!delay->get_source_latency_included()) {
+            const TransType edge = candidate.capture_transition;
+            if (clock->second.has_source_latency(mode, clockVariation(mode), edge)) {
+              candidate.source_latency = clock->second.get_source_latency(mode, clockVariation(mode), edge);
+            } else if (clock->second.get_is_generated() && clock->second.get_is_propagated()) {
+              std::optional<double> insertion;
+              for (const std::string& source_pin : clock->second.get_source_list()) {
+                const TimingPoint* point = clockPoint(database, source_pin, candidate.capture_clock);
+                const ClockState* state = point != nullptr ? point->find_clock_state(candidate.capture_clock) : nullptr;
+                const ClockWaveform* wave = state != nullptr ? state->waveform(edge) : nullptr;
+                const auto arrival = wave != nullptr ? wave->arrival(mode, edge) : std::nullopt;
+                if (arrival.has_value() && std::isfinite(*arrival)
+                    && (!insertion.has_value() || (mode == AnalysisType::kMax ? *arrival > *insertion : *arrival < *insertion))) {
+                  insertion = *arrival;
+                }
+              }
+              candidate.source_latency = insertion.value_or(0.0);
+            } else {
+              candidate.source_latency = clock->second.get_source_latency(mode, clockVariation(mode), edge);
+            }
+          }
           if (!delay->get_network_latency_included() && !clock->second.get_is_propagated())
             candidate.network_delay = clock->second.get_network_latency(mode, candidate.capture_transition);
         }
@@ -436,7 +455,7 @@ double PathChecker::getClockReconvergencePessimism(const TimingPathState& path, 
     const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
     if (instance == _database.network().instances().end() || !instance->second.get_is_sequential())
       return 0.0;
-    launch_pin = instance->second.get_clock_pin_name();
+    launch_pin = instance->second.clockPinForPin(path.get_start_point());
     launch_transition = path.get_launch_clock_trans_type();
   }
   if (!_database.network().pins().contains(launch_pin))

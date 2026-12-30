@@ -84,9 +84,10 @@ bool ReportPathContext::isRegisterStartPoint(const std::string& name)
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return false;
   const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
-  if (instance == _database.network().instances().end() || !instance->second.get_is_sequential() || !hasClockPoint(instance->second.get_clock_pin_name()))
+  if (instance == _database.network().instances().end() || !instance->second.get_is_sequential())
     return false;
-  return name == instance->second.get_output_pin_name();
+  const std::string clk_pin = instance->second.clockPinForPin(name);
+  return instance->second.isOutputPin(name) && !clk_pin.empty() && hasClockPoint(clk_pin);
 }
 
 bool ReportPathContext::isRegisterEndPoint(const std::string& name)
@@ -95,11 +96,15 @@ bool ReportPathContext::isRegisterEndPoint(const std::string& name)
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return false;
   const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
-  if (instance == _database.network().instances().end() || !instance->second.get_is_sequential() || !hasClockPoint(instance->second.get_clock_pin_name()))
+  if (instance == _database.network().instances().end() || !instance->second.get_is_sequential())
     return false;
-  for (const auto& check : instance->second.get_check_arc_list())
-    if (check.get_data_port() == name)
-      return true;
+  for (const auto& check : instance->second.get_check_arc_list()) {
+    if (check.get_data_port() == name) {
+      const std::string& clk_pin = check.get_clock_port().empty() ? instance->second.get_clock_pin_name() : check.get_clock_port();
+      if (hasClockPoint(clk_pin))
+        return true;
+    }
+  }
   return false;
 }
 
@@ -129,7 +134,7 @@ ReportEndpoint ReportPathContext::startPoint(TimingPath& path)
   const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (!pin->second.get_is_port() && instance != _database.network().instances().end()) {
     if (instance->second.get_is_sequential() && isInternalStartPoint(path))
-      return {getReportPinName(instance->second.get_clock_pin_name()),
+      return {getReportPinName(getStartClockPin(path)),
               clock.empty() ? "(internal path startpoint)" : "(internal path startpoint clocked by " + clock + ")"};
     result.name = pin->second.get_instance_name(_database.strings());
   }
@@ -154,8 +159,8 @@ bool ReportPathContext::isInternalStartPoint(TimingPath& path)
   const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (instance == _database.network().instances().end())
     return false;
-  return path.get_start_point() == instance->second.get_clock_pin_name()
-         || (path.get_start_point() == instance->second.get_output_pin_name() && isTieDrivenConstantOutput(instance->second));
+  return instance->second.isClockPin(path.get_start_point())
+         || (instance->second.isOutputPin(path.get_start_point()) && isTieDrivenConstantOutput(instance->second));
 }
 
 bool ReportPathContext::isTieDrivenConstantOutput(const Instance& instance)
@@ -296,7 +301,7 @@ std::string ReportPathContext::getStartClockPin(TimingPath& path)
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return {};
   const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
-  return instance == _database.network().instances().end() ? std::string{} : instance->second.get_clock_pin_name();
+  return instance == _database.network().instances().end() ? std::string{} : instance->second.clockPinForPin(path.get_start_point());
 }
 
 std::optional<std::size_t> ReportPathContext::getPinFanout(const std::string& pin_name)

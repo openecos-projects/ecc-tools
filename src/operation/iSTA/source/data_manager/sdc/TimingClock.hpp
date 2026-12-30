@@ -123,6 +123,16 @@ class TimingClock
   const std::optional<GeneratedClockDefinition>& get_generated_clock_definition() const { return _generated_clock_definition; }
   const AnalysisEdgeValues& get_transition_map() const { return _transition_map; }
   AnalysisEdgeValues& get_transition_map() { return _transition_map; }
+  bool has_source_latency(AnalysisType analysis_type, ClockVariation variation, TransType trans_type) const
+  {
+    const auto analysis = _source_latency_map.find(analysis_type);
+    if (analysis == _source_latency_map.end())
+      return false;
+    const auto selected = analysis->second.find(variation);
+    if (selected == analysis->second.end())
+      return false;
+    return selected->second.contains(trans_type);
+  }
   double get_source_latency(AnalysisType analysis_type, ClockVariation variation, TransType trans_type) const
   {
     const auto analysis = _source_latency_map.find(analysis_type);

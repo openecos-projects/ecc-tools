@@ -489,3 +489,8 @@ add_executable(test_ista_path_storage EXCLUDE_FROM_ALL path_storage_test.cpp)
 target_link_libraries(test_ista_path_storage PRIVATE ista_path_analyzer ista_timing_reporter)
 add_test(NAME ista_path_storage COMMAND test_ista_path_storage)
 set_tests_properties(ista_path_storage PROPERTIES TIMEOUT 30)
+
+add_executable(test_ista_signoff_fixes EXCLUDE_FROM_ALL signoff_fixes_test.cpp)
+target_link_libraries(test_ista_signoff_fixes PRIVATE ista_timing_analyzer ista_sdc_frontend ista_delay_calculator ista_path_analyzer ista_reader ista_link_network ista_data_manager liberty idm)
+add_test(NAME ista_signoff_fixes COMMAND test_ista_signoff_fixes)
+set_tests_properties(ista_signoff_fixes PROPERTIES TIMEOUT 60)

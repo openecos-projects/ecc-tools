@@ -113,7 +113,7 @@ bool isClockGatingTriggerPin(Database& database, const Instance& instance, const
   if (!instance.get_is_clock_gating()) {
     return false;
   }
-  if (!instance.get_clock_pin_name().empty() && pin.get_full_name(database.strings()) == instance.get_clock_pin_name()) {
+  if (instance.isClockPin(pin.get_full_name(database.strings()))) {
     return true;
   }
   auto cell = database.liberty().get_cell_map().find(instance.get_cell_name());

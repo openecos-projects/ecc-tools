@@ -17,6 +17,7 @@
 #include "GeneratedClockSeeder.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -40,10 +41,42 @@ void GeneratedClockSeeder::seed(ClockSource& clock)
   if (definition.get_is_generated() && clock.get_is_propagated() && seedFromMaster(clock, definition)) {
     // A generated clock defines a new waveform at its target. Retain the
     // insertion trace, but rebase source-edge identity to that target's edges.
+    const auto& gen_def = definition.get_generated_clock_definition();
+    const bool filter_edges = gen_def.has_value() && gen_def->edges.has_value() && gen_def->edges->size() >= 2;
+    const bool filter_comb = gen_def.has_value() && !filter_edges && gen_def->combinational
+                             && (!gen_def->divide_by.has_value() || *gen_def->divide_by == 1.0)
+                             && !gen_def->multiply_by.has_value();
+    auto expectedMasterEdge = [&](TransType target_edge) -> std::optional<TransType> {
+      if (filter_edges) {
+        const size_t idx = target_edge == TransType::kFall ? 1 : 0;
+        const long long edge_num = static_cast<long long>(std::llround((*gen_def->edges)[idx]));
+        return ((edge_num - 1) % 2 != 0) ? TransType::kFall : TransType::kRise;
+      }
+      if (filter_comb) {
+        if (gen_def->invert) {
+          return target_edge == TransType::kRise ? TransType::kFall : TransType::kRise;
+        }
+        return target_edge;
+      }
+      return std::nullopt;
+    };
     for (const auto& pin : clock.get_source_list()) {
       auto& state = database.graph().driverPoint(pin).get_clock_state(clock.get_clock_name());
-      for (auto edge : {TransType::kRise, TransType::kFall})
-        state.waveforms[edge] = state.physicalEdge(edge);
+      SparseEnumTable<ClockWaveform, TransType> rebased;
+      for (auto edge : {TransType::kRise, TransType::kFall}) {
+        const auto required_master = expectedMasterEdge(edge);
+        if (required_master.has_value()) {
+          if (const auto* wave = state.waveform(*required_master); wave != nullptr) {
+            ClockWaveform selected = wave->physicalEdge(edge);
+            if (!selected.physical_arrival_map.empty()) {
+              rebased[edge] = std::move(selected);
+              continue;
+            }
+          }
+        }
+        rebased[edge] = state.physicalEdge(edge);
+      }
+      state.waveforms = std::move(rebased);
       state.summarize();
     }
     return;

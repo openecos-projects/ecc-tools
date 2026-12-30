@@ -88,6 +88,10 @@ std::uint64_t structureSignature(const Database& database)
     mixString(hash, instance.get_clock_pin_name());
     mixString(hash, instance.get_output_pin_name());
     mixString(hash, instance.get_data_pin_name());
+    for (const auto& port : instance.get_clock_ports()) {
+      mixString(hash, port.clock_pin);
+      mixString(hash, port.output_pin);
+    }
   }
 
   mixValue(hash, network.nets().size());

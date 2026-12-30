@@ -55,7 +55,7 @@ bool GraphEndpointClassifier::isRegisterClockStartPoint(const std::string& pin_n
     return false;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  return instance.get_is_sequential() && !instance.get_is_clock_gating() && pin_name == instance.get_clock_pin_name();
+  return instance.get_is_sequential() && !instance.get_is_clock_gating() && instance.isClockPin(pin_name);
 }
 
 bool GraphEndpointClassifier::isClockPin(const std::string& pin_name, Pin& pin)
@@ -64,7 +64,7 @@ bool GraphEndpointClassifier::isClockPin(const std::string& pin_name, Pin& pin)
   if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  return pin_name == database.network().instances()[pin.get_instance_name(database.strings())].get_clock_pin_name();
+  return database.network().instances()[pin.get_instance_name(database.strings())].isClockPin(pin_name);
 }
 
 bool GraphEndpointClassifier::isClockSource(const std::string& pin_name)

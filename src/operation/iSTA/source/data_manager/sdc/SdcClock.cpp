@@ -50,7 +50,7 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
     }
     if (!pin.get_is_port() && direction != PinDirection::kOutput) {
       const auto cell = network.instances().find(pin.get_instance_name(network.strings()));
-      if (cell == network.instances().end() || (cell->second.get_is_sequential() && cell->second.get_clock_pin_name() != name))
+      if (cell == network.instances().end() || (cell->second.get_is_sequential() && !cell->second.isClockPin(name)))
         continue;
       for (const auto& output_name : cell->second.get_pin_name_list()) {
         const auto output = network.pins().find(output_name);
@@ -130,8 +130,10 @@ TimingClock evaluateGeneratedClock(const std::map<std::string, TimingClock>& clo
     master_edges.push_back(master.edge(index).time);
   const auto invertWaveform = [](std::vector<double>& waveform, double period) {
     const double first = waveform.front();
-    std::rotate(waveform.begin(), waveform.begin() + 1, waveform.end());
-    waveform.back() = first + period;
+    const double offset = first >= period ? period : 0.0;
+    for (size_t i = 0; i + 1 < waveform.size(); ++i)
+      waveform[i] = waveform[i + 1] - offset;
+    waveform.back() = first - offset + period;
   };
   if (definition.preinvert)
     invertWaveform(master_edges, master_period);

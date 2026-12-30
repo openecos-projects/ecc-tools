@@ -122,7 +122,7 @@ bool ModelPathFinder::isRegisterStartPoint(const std::string& pin_name)
     return false;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  return instance.get_is_sequential() && pin_name == instance.get_output_pin_name();
+  return instance.get_is_sequential() && instance.isOutputPin(pin_name);
 }
 
 bool ModelPathFinder::isRegisterEndPoint(const std::string& pin_name)

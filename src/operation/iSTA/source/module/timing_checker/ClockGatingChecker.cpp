@@ -42,7 +42,8 @@ void ClockGatingChecker::infer()
     seeds.visit();
     if (!instance.get_is_sequential() && !instance.get_is_clock_gating())
       continue;
-    seed(instance.get_clock_pin_name());
+    for (const auto& clk_pin : instance.allClockPins())
+      seed(clk_pin);
     for (const auto& check : instance.get_check_arc_list())
       seed(check.get_clock_port());
   }
