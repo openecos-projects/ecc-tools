@@ -28,7 +28,7 @@
 #include "FRWCapExtractor.hpp"
 #include "FieldStackAdapter.hpp"
 #include "LayoutSceneBuilder.hpp"
-#include "ProcessReader.hpp"
+#include "ircx/itf/Reader.hpp"
 #include "RCXInterface.hpp"
 #include "Utility.hpp"
 #include "signoff/CapLibraryBuilder.hpp"
@@ -123,8 +123,18 @@ via_layers
   VIA1  V1
 )");
 
-  const auto parsed = ircx::readProcessFile(itf_path);
+  const auto parsed = ircx::itf::readFile(itf_path);
   require(static_cast<bool>(parsed), "failed to parse mock ITF");
+
+  // Once resolved, stack elevations are independent of the declaration records.
+  auto resolved = *parsed.technology;
+  resolved.declaration_order.clear();
+  resolved.globals.background_er = 1.25;
+  resolved.stack->conductors.back().z1 = 1.25;
+  resolved.stack->vias.front().z1 = .85;
+  const auto adapted = ircx::field_solver::FieldStackAdapter::build(resolved);
+  require(adapted.routing_layers.back().z1 == 1.25 && adapted.via_layers.front().z1 == .85 && adapted.background_er == 1.25,
+          "adapter did not use the resolved nominal stack");
 
   const auto map = ircx::field_solver::FieldStackAdapter::readLayerMapFile(map_path);
   require(map.process_to_design.at("M1") == "MET1", "M1 should map to MET1");
@@ -183,7 +193,7 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
 )");
   const std::string map_path = tmp.write("simple.map", "MET1 M1\nMET2 M2\nVIA1 V1\n");
 
-  const auto parsed = ircx::readProcessFile(itf_path);
+  const auto parsed = ircx::itf::readFile(itf_path);
   require(static_cast<bool>(parsed), "failed to parse simple.itf");
   const auto map = ircx::field_solver::FieldStackAdapter::readLayerMapFile(map_path);
   const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology, &map);
@@ -215,7 +225,7 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
 void testNativeSignoffFixture()
 {
   const auto dir = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "native";
-  const auto parsed = ircx::readProcessFile((dir / "nominal.itf").string());
+  const auto parsed = ircx::itf::readFile((dir / "nominal.itf").string());
   require(static_cast<bool>(parsed), "cannot read native test ITF");
   const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology);
   const auto lib = ircx::signoff::readCapLibraryFile((dir / "nominal.captab").string());
@@ -617,7 +627,7 @@ DIELECTRIC ILD0 { THICKNESS = 0.30 ER = 4.0 }
 VIA V1 { FROM = M1 TO = M2 AREA = 0.01 RPV = 2.0 }
 )");
 
-  const auto parsed = ircx::readProcessFile(itf_path);
+  const auto parsed = ircx::itf::readFile(itf_path);
   require(static_cast<bool>(parsed), "failed to parse lsb.itf");
 
   ircx::Database db;
@@ -763,7 +773,7 @@ DIELECTRIC IMD1 { THICKNESS = 0.20 ER = 3.5 }
 CONDUCTOR  M1   { THICKNESS = 0.18 WMIN = 0.10 SMIN = 0.10 RPSQ = 0.11 }
 DIELECTRIC ILD0 { THICKNESS = 0.30 ER = 4.0 }
 )");
-  const auto parsed = ircx::readProcessFile(itf_path);
+  const auto parsed = ircx::itf::readFile(itf_path);
   require(static_cast<bool>(parsed), "failed to parse asym.itf");
 
   // Extract a tiny 0.4um MET2 victim [14.8, 15.2] um adjacent (0.10um gap) to a 30um MET2 aggressor [0, 30] um,
@@ -788,7 +798,7 @@ DIELECTRIC ILD0 { THICKNESS = 0.30 ER = 4.0 }
     ircx::CornerData corner;
     corner.set_corner_name("TYP");
     corner.set_tmpr(25.0);
-    corner.set_process_technology(std::make_shared<const ircx::ProcessTechnology>(*parsed.technology));
+    corner.set_process_technology(std::make_shared<const ircx::itf::Technology>(*parsed.technology));
     db.get_corner_data_list().push_back(std::move(corner));
 
     auto& ld = db.get_layout_data();
@@ -1112,7 +1122,7 @@ CONDUCTOR  M2   { THICKNESS = 0.20 WMIN = 0.10 SMIN = 0.10 RPSQ = 0.09 }
 DIELECTRIC IMD1 { THICKNESS = 0.30 ER = 4.0 }
 VIA V2 { FROM = M2 TO = M3 AREA = 0.0081 RPV = 2.0 }
 )");
-  const auto parsed = ircx::readProcessFile(itf_path);
+  const auto parsed = ircx::itf::readFile(itf_path);
   require(static_cast<bool>(parsed), "failed to parse pin_via.itf");
 
   ircx::Database db;

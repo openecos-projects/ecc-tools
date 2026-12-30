@@ -414,8 +414,8 @@ std::vector<Test> invalidTests()
          ResistanceFixture fixture;
          fixture.loadProcess("VIA via1 { AREA=0.01 RPV=4 }");
          auto& corner = RCXDM.getDatabase().get_corner_data_list()[0];
-         auto model = std::make_shared<ProcessTechnology>(*corner.get_process_technology());
-         model->vias[0].set_area(std::numeric_limits<double>::infinity());
+         auto model = std::make_shared<itf::Technology>(*corner.get_process_technology());
+         model->vias[0].area = std::numeric_limits<double>::infinity();
          corner.set_process_technology(std::move(model));
          fixture.addGeometry(true);
          fixture.expectInvalidGeometry();
@@ -429,8 +429,8 @@ void checkExistingScaledGeometry(double scale)
   fixture.loadProcess(R"(CONDUCTOR metal1 { THICKNESS=0.1 RHO=0.02
     ETCH_VS_WIDTH_AND_SPACING { WIDTHS {0.05 0.4} SPACINGS {0.05 0.5} VALUES {0.02 0.02 0.02 0.02} } })");
   auto& corner = RCXDM.getDatabase().get_corner_data_list()[0];
-  auto model = std::make_shared<ProcessTechnology>(*corner.get_process_technology());
-  model->geometry_scale = scale;
+  auto model = std::make_shared<itf::Technology>(*corner.get_process_technology());
+  model->globals.half_node_scale = scale;
   corner.set_process_technology(std::move(model));
   fixture.defer_geometry = !std::isfinite(scale) || scale <= 0;
   fixture.addGeometry();

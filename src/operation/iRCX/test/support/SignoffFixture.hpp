@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "FieldStackAdapter.hpp"
-#include "ProcessReader.hpp"
+#include "ircx/itf/Reader.hpp"
 #include "signoff/CapLibraryIO.hpp"
 
 namespace ircx::test {
@@ -76,7 +76,7 @@ inline void writeSignoffFixture(const std::filesystem::path& itf, const std::fil
   }
   text += "\nDIELECTRIC ILD { HEIGHT=0 THICKNESS=5 ER=4 }\n";
   std::ofstream(itf) << text;
-  const auto parsed = readProcessFile(itf.string());
+  const auto parsed = itf::readFile(itf.string());
   // Invalid ITF tests exercise the normal DataManager diagnostic path.
   if (parsed && !parsed.technology->conductors.empty()) {
     const auto stack = field_solver::FieldStackAdapter::build(*parsed.technology);

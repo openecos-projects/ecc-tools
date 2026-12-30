@@ -5,7 +5,15 @@ in the build directory or a temporary directory, never in the source tree.
 
 ## Run tests
 
-The process tests build without the design database or the full extraction flow:
+The ITF reader builds and runs its parser tests independently.
+
+```sh
+cmake -S src/operation/iRCX/source/itf -B /tmp/ircx-itf -DBUILD_TESTING=ON
+cmake --build /tmp/ircx-itf --parallel 4
+ctest --test-dir /tmp/ircx-itf -L ircx --output-on-failure
+```
+
+The standalone process build also includes the reader and the evaluator tests.
 
 ```sh
 cmake -S src/operation/iRCX/source/process -B /tmp/ircx-process -DBUILD_TESTING=ON

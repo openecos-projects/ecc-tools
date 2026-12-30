@@ -32,7 +32,6 @@
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PlotSpefTool.hh"
-#include "ProcessReader.hpp"
 #include "RCXHeader.hpp"
 #include "RCXOptionParse.hpp"
 #include "RCXReplay.hpp"

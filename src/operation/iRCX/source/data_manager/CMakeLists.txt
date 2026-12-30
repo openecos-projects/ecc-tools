@@ -14,7 +14,8 @@ add_library(ircx_data_manager
 target_link_libraries(ircx_data_manager
     PUBLIC
     ircx_toolkit
-    ircx_process_parser
+    ircx_itf_parser
+    ircx_process_types
     ircx_cap_table
     PRIVATE ircx_field_stack
 )

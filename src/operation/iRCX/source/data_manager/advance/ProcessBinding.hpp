@@ -17,18 +17,18 @@ inline const std::string* findProcessLayerName(LayerTable& layers, int32_t desig
   const auto process = mapping.find(design->second);
   return process == mapping.end() ? nullptr : &process->second;
 }
-inline const ProcessConductor* findProcessConductor(const CornerData& corner, LayerTable& layers, int32_t design_index)
+inline const itf::Conductor* findProcessConductor(const CornerData& corner, LayerTable& layers, int32_t design_index)
 {
   const auto* name = findProcessLayerName(layers, design_index);
   if (name) for (const auto& conductor : corner.get_process_conductor_list())
-    if (conductor.get_layer_name() == *name) return &conductor;
+    if (conductor.name == *name) return &conductor;
   return nullptr;
 }
-inline const ProcessVia* findProcessVia(const CornerData& corner, LayerTable& layers, int32_t design_index)
+inline const itf::Via* findProcessVia(const CornerData& corner, LayerTable& layers, int32_t design_index)
 {
   const auto* name = findProcessLayerName(layers, design_index);
   if (name) for (const auto& via : corner.get_process_via_list())
-    if (via.get_layer_name() == *name) return &via;
+    if (via.name == *name) return &via;
   return nullptr;
 }
 }  // namespace ircx

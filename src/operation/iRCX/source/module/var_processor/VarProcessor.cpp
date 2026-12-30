@@ -29,14 +29,14 @@
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "ProcessBinding.hpp"
-#include "ProcessConductor.hpp"
-#include "ProcessEvaluator.hpp"
+#include "ircx/itf/Conductor.hpp"
+#include "ircx/process/Evaluator.hpp"
 #include "TopologyWires.hpp"
 
 namespace ircx {
 namespace {
 
-ProcessResult<void, std::string> collectWireEnvironments(Database& database, TopologyWires& wires, double unit)
+process::Result<void, std::string> collectWireEnvironments(Database& database, TopologyWires& wires, double unit)
 {
   const auto& special_env = database.get_special_edge_env_list();
   const auto* special_base = database.get_topo_pool().get_special_edge_pool().data();
@@ -64,20 +64,20 @@ ProcessResult<void, std::string> collectWireEnvironments(Database& database, Top
   return {};
 }
 
-ProcessResult<std::map<int32_t, MetalDensity>, std::string> buildRequiredDensities(
+process::Result<std::map<int32_t, MetalDensity>, std::string> buildRequiredDensities(
     LayoutData& layout, const CornerData& corner, const TopologyWires& wires,
-    const std::vector<std::vector<EffectiveWireSegment>>& etched, ProcessEffectType effect)
+    const std::vector<std::vector<process::EffectiveWireSegment>>& etched, itf::EffectDomain effect)
 {
-  std::map<int32_t, const ProcessConductor*> wanted;
+  std::map<int32_t, const itf::Conductor*> wanted;
   for (std::size_t i = 0; i < wires.inputs.size(); ++i) {
     const auto& wire = wires.inputs[i];
-    const auto& model = wire.conductor->get_thickness_polynomial();
+    const auto& model = wire.conductor->thickness_polynomial;
     if (!model) {
       continue;
     }
     for (const auto& segment : etched[i]) {
-      const auto width = model->width_basis == GeometryBasis::kDrawn ? wire.width : segment.geometry.width;
-      if (polynomialNeedsDensity(*model, width)) {
+      const auto width = model->width_basis == itf::GeometryBasis::kDrawn ? wire.width : segment.geometry.width;
+      if (process::polynomialNeedsDensity(*model, width)) {
         wanted.emplace(wires.edges[i]->get_layer_idx(), wire.conductor);
         break;
       }
@@ -96,20 +96,20 @@ ProcessResult<std::map<int32_t, MetalDensity>, std::string> buildRequiredDensiti
   for (const auto& [layer, conductor] : wanted) {
     const auto found = shapes->find(layer);
     const auto metal = found == shapes->end() ? std::span<const DensityRect>{} : std::span<const DensityRect>(found->second);
-    auto index = conductor->get_thickness_polynomial()->density_basis == GeometryBasis::kFabricated
+    auto index = conductor->thickness_polynomial->density_basis == itf::GeometryBasis::kFabricated
                      ? buildFabricatedMetalDensity(metal, *conductor, effect)
                      : MetalDensity::build(metal);
     if (!index) {
-      return index.error + " on " + conductor->get_layer_name();
+      return index.error + " on " + conductor->name;
     }
     densities.emplace(layer, std::move(*index));
   }
   return densities;
 }
 
-ProcessResult<std::vector<std::vector<EdgeEtchInterval>>, std::string> finalizeEtchIntervals(
-    const TopologyWires& wires, std::vector<std::vector<EffectiveWireSegment>>& etched,
-    const std::map<int32_t, MetalDensity>& densities, ProcessEffectType effect)
+process::Result<std::vector<std::vector<EdgeEtchInterval>>, std::string> finalizeEtchIntervals(
+    const TopologyWires& wires, std::vector<std::vector<process::EffectiveWireSegment>>& etched,
+    const std::map<int32_t, MetalDensity>& densities, itf::EffectDomain effect)
 {
   std::vector<std::vector<EdgeEtchInterval>> intervals(wires.inputs.size());
   bool has_taper = false;
@@ -119,8 +119,8 @@ ProcessResult<std::vector<std::vector<EdgeEtchInterval>>, std::string> finalizeE
     const bool horizontal = edge.get_line_segment().get_is_horizontal();
     const auto index = densities.find(edge.get_layer_idx());
     const MetalDensity* density = index == densities.end() ? nullptr : &index->second;
-    const auto& model = wire.conductor->get_thickness_polynomial();
-    const bool fabricated = model && model->density_basis == GeometryBasis::kFabricated;
+    const auto& model = wire.conductor->thickness_polynomial;
+    const bool fabricated = model && model->density_basis == itf::GeometryBasis::kFabricated;
     auto finalized = finalizeDensityGeometry(wire, etched[i], horizontal, fabricated ? nullptr : density,
                                              fabricated ? density : nullptr, effect);
     if (!finalized) {
@@ -135,7 +135,7 @@ ProcessResult<std::vector<std::vector<EdgeEtchInterval>>, std::string> finalizeE
     }
   }
   if (has_taper) {
-    const auto valid = validateWireGeometryProfiles(wires.inputs, etched, effect);
+    const auto valid = process::validateWireGeometryProfiles(wires.inputs, etched, effect);
     if (!valid) {
       return valid.error;
     }
@@ -143,7 +143,7 @@ ProcessResult<std::vector<std::vector<EdgeEtchInterval>>, std::string> finalizeE
   return intervals;
 }
 
-ProcessResult<void, std::string> buildCornerEtchProfiles(Database& database, int32_t corner_idx,
+process::Result<void, std::string> buildCornerEtchProfiles(Database& database, int32_t corner_idx,
                                                          CornerNetPool<NetEtchProfile>& profiles)
 {
   auto& layout = database.get_layout_data();
@@ -155,8 +155,8 @@ ProcessResult<void, std::string> buildCornerEtchProfiles(Database& database, int
     return collected.error;
   }
 
-  constexpr auto effect = ProcessEffectType::kResistance;
-  auto etched = evaluateResistanceEtchProfiles(wires.inputs);
+  constexpr auto effect = itf::EffectDomain::kResistance;
+  auto etched = process::evaluateResistanceEtchProfiles(wires.inputs);
   if (!etched) {
     return etched.error;
   }

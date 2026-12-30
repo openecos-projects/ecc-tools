@@ -27,15 +27,20 @@ function(ircx_test_case name target labels)
   set_tests_properties(${name} PROPERTIES LABELS "ircx;${labels}" TIMEOUT 120 WORKING_DIRECTORY "${work_dir}")
 endfunction()
 
-# These suites are available in both the standalone process and full builds.
+# The reader suite also runs with just the standalone ITF library.
 find_package(Threads REQUIRED)
 ircx_test_target(ircx_process_parser_test SOURCES RCXProcessParserTest.cpp
-  LIBRARIES ircx_process_parser Threads::Threads)
+  LIBRARIES ircx_itf_parser Threads::Threads)
+ircx_test_case(ircx_process_parser_test ircx_process_parser_test "process;unit")
+if(NOT TARGET ircx_process_evaluator)
+  return()
+endif()
+
 ircx_test_target(ircx_process_evaluator_test SOURCES RCXProcessEvaluatorTest.cpp
-  LIBRARIES ircx_process_parser ircx_process_evaluator)
+  LIBRARIES ircx_itf_parser ircx_process_evaluator)
 ircx_test_target(ircx_spatial_process_test SOURCES RCXSpatialProcessTest.cpp
   LIBRARIES ircx_process_evaluator)
-foreach(suite process_parser process_evaluator spatial_process)
+foreach(suite process_evaluator spatial_process)
   ircx_test_case(ircx_${suite}_test ircx_${suite}_test "process;unit")
 endforeach()
 
@@ -59,7 +64,7 @@ endforeach()
 
 # Integration tests use small, synthetic in-memory designs.
 ircx_test_target(ircx_layout_density_test SOURCES RCXLayoutDensityTest.cpp
-  LIBRARIES ircx_var_processor ircx_process_parser)
+  LIBRARIES ircx_var_processor ircx_itf_parser)
 ircx_test_case(ircx_layout_density_test ircx_layout_density_test integration)
 
 ircx_test_target(ircx_interface_test
@@ -104,17 +109,17 @@ ircx_test_case(ircx_signoff_cap_library_test ircx_signoff_cap_library_test unit)
 
 ircx_test_target(ircx_signoff_cap_accuracy_test
   SOURCES RCXSignoffCapAccuracyTest.cpp
-  LIBRARIES ircx_interface ircx_signoff_cap_table ircx_process_parser ircx_field_stack ircx_sfs_fdm2d)
+  LIBRARIES ircx_interface ircx_signoff_cap_table ircx_itf_parser ircx_field_stack ircx_sfs_fdm2d)
 ircx_test_case(ircx_signoff_cap_accuracy_test ircx_signoff_cap_accuracy_test integration)
 
 ircx_test_target(ircx_captab_gen_test
   SOURCES RCXCaptabGenTest.cpp
-  LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
+  LIBRARIES ircx_interface ircx_data_manager ircx_itf_parser ircx_cap_table ircx_utility idm)
 ircx_test_case(ircx_captab_gen_test ircx_captab_gen_test integration)
 
 ircx_test_target(ircx_field_solver_test
   SOURCES RCXFieldSolverTest.cpp
-  LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
+  LIBRARIES ircx_interface ircx_data_manager ircx_itf_parser ircx_cap_table ircx_utility idm)
 ircx_test_case(ircx_field_solver_test ircx_field_solver_test integration)
 
 ircx_test_target(ircx_signoff_cap_engine_test

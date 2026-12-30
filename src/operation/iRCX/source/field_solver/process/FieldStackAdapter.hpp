@@ -5,7 +5,7 @@
 
 #include "FieldStack.hpp"
 #include "LayerTable.hpp"
-#include "ProcessTechnology.hpp"
+#include "ircx/itf/Technology.hpp"
 
 namespace ircx::field_solver {
 
@@ -25,12 +25,12 @@ class FieldStackAdapter
   // Exact, process-only identity, independent of layout aliases and temperature.
   static std::string processFingerprint(const FieldStack& stack);
 
-  // Build normalized 2D/3D FieldStack from ProcessTechnology and an online LayerTable.
-  static FieldStack buildFromLayerTable(const ProcessTechnology& tech, LayerTable& layer_table);
+  // Build normalized 2D/3D FieldStack from itf::Technology and an online LayerTable.
+  static FieldStack buildFromLayerTable(const itf::Technology& tech, LayerTable& layer_table);
 
-  // Build normalized FieldStack from ProcessTechnology and an optional standalone layer map.
+  // Build normalized FieldStack from itf::Technology and an optional standalone layer map.
   // When layer_map is empty, design_name defaults to process_name.
-  static FieldStack build(const ProcessTechnology& tech, const StandaloneLayerMap* layer_map = nullptr);
+  static FieldStack build(const itf::Technology& tech, const StandaloneLayerMap* layer_map = nullptr);
 };
 
 }  // namespace ircx::field_solver

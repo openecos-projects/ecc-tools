@@ -1,37 +1,23 @@
-# This module also builds on its own, without the design database or extractor.
 cmake_minimum_required(VERSION 3.20)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   project(ircx_process LANGUAGES CXX)
   include(CTest)
 endif()
 
-find_package(FLEX 2.6 REQUIRED)
-find_package(BISON 3.7 REQUIRED)
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
-BISON_TARGET(IRCXItfGrammar parser/itf/syntax/itf_parser.y "${CMAKE_CURRENT_BINARY_DIR}/generated/itf_parser.cpp"
-  DEFINES_FILE "${CMAKE_CURRENT_BINARY_DIR}/generated/itf_parser.hpp"
-  COMPILE_FLAGS "-Wall -Werror=conflicts-sr -Werror=conflicts-rr")
-FLEX_TARGET(IRCXItfScanner parser/itf/syntax/itf_lexer.l "${CMAKE_CURRENT_BINARY_DIR}/generated/itf_scanner.cpp")
-ADD_FLEX_BISON_DEPENDENCY(IRCXItfScanner IRCXItfGrammar)
+if(NOT TARGET ircx_itf_model)
+  add_subdirectory(../itf itf)
+endif()
 
-add_library(ircx_process_model INTERFACE)
-target_compile_features(ircx_process_model INTERFACE cxx_std_20)
-target_include_directories(ircx_process_model INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/model")
+add_library(ircx_process_types INTERFACE)
+target_include_directories(ircx_process_types INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/types")
+target_link_libraries(ircx_process_types INTERFACE ircx_itf_model)
 
-add_library(ircx_process_parser
-  parser/ProcessReader.cpp
-  parser/ProcessBuilder.cpp parser/ConductorBuilder.cpp parser/ViaBuilder.cpp parser/DeferredModelValidation.cpp parser/ThicknessModelBuilder.cpp
-  parser/itf/ItfParser.cpp
-  parser/itf/syntax/ItfSyntax.cpp
-  ${BISON_IRCXItfGrammar_OUTPUTS} ${FLEX_IRCXItfScanner_OUTPUTS})
-target_link_libraries(ircx_process_parser PUBLIC ircx_process_model)
-target_include_directories(ircx_process_parser PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/parser")
-target_include_directories(ircx_process_parser PRIVATE parser/itf/syntax "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_compile_options(ircx_process_parser PRIVATE -Wall -Wextra -Wpedantic)
-
-add_library(ircx_process_evaluator evaluator/ProcessEvaluator.cpp evaluator/ProcessThicknessEvaluator.cpp evaluator/ProcessSpatialEvaluator.cpp evaluator/ProcessGeometryValidation.cpp)
-target_link_libraries(ircx_process_evaluator PUBLIC ircx_process_model)
-target_include_directories(ircx_process_evaluator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/evaluator")
+add_library(ircx_process_evaluator STATIC
+  src/ProcessEvaluator.cpp src/ProcessThicknessEvaluator.cpp
+  src/ProcessSpatialEvaluator.cpp src/ProcessGeometryValidation.cpp)
+target_link_libraries(ircx_process_evaluator PUBLIC ircx_process_types)
+target_include_directories(ircx_process_evaluator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_options(ircx_process_evaluator PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../test" "${CMAKE_CURRENT_BINARY_DIR}/test")

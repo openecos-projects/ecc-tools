@@ -27,8 +27,8 @@
 
 #include "LayerTable.hpp"
 #include "ProcessBinding.hpp"
-#include "ProcessEvaluator.hpp"
-#include "ProcessTechnology.hpp"
+#include "ircx/process/Evaluator.hpp"
+#include "ircx/itf/Technology.hpp"
 #include "signoff/CapLibrary.hpp"
 #include "signoff/CapResponse.hpp"
 
@@ -38,15 +38,15 @@ namespace ircx::pattern_cap {
 class CapResponseEvaluator
 {
  public:
-  CapResponseEvaluator(std::shared_ptr<const signoff::CapLibrary> lib, const ProcessTechnology& process,
+  CapResponseEvaluator(std::shared_ptr<const signoff::CapLibrary> lib, const itf::Technology& process,
                        LayerTable& layer_table)
       : lib_(std::move(lib))
   {
     if (!lib_) throw std::runtime_error("missing signoff capacitance library");
 
-    std::unordered_map<std::string, const ProcessConductor*> proc_conds;
+    std::unordered_map<std::string, const itf::Conductor*> proc_conds;
     for (const auto& c : process.conductors) {
-      proc_conds.emplace(c.get_layer_name(), &c);
+      proc_conds.emplace(c.name, &c);
     }
 
     for (const auto& [design_lid, _dname] : layer_table.get_design_idx_to_name_map()) {
@@ -57,10 +57,10 @@ class CapResponseEvaluator
       design_to_process_[design_lid] = *layer_idx;
       process_to_design_[*layer_idx] = design_lid;
       if (const auto cit = proc_conds.find(*proc_name); cit != proc_conds.end()) {
-        const ProcessConductor* cond = cit->second;
+        const itf::Conductor* cond = cit->second;
         design_to_cond_[design_lid] = cond;
-        const bool has_etch = (std::abs(cond->get_etch() + cond->get_capacitive_only_etch()) > 1e-12)
-                              || !cond->get_etch_table_list().empty();
+        const bool has_etch = (std::abs(cond->etch + cond->capacitive_only_etch) > 1e-12)
+                              || !cond->etch_tables.empty();
         design_has_etch_[design_lid] = has_etch;
       }
     }
@@ -149,27 +149,27 @@ class CapResponseEvaluator
     std::optional<signoff::LateralNeighbor> right_phys = drawn.right;
 
     if (const auto hit = design_has_etch_.find(drawn.master_lid); hit != design_has_etch_.end() && hit->second) {
-      const ProcessConductor* cond = design_to_cond_.at(drawn.master_lid);
-      std::vector<WireGeometryInput> wires;
+      const itf::Conductor* cond = design_to_cond_.at(drawn.master_lid);
+      std::vector<process::WireGeometryInput> wires;
       wires.reserve(3);
-      std::size_t idx_left = kNoWireNeighbor;
+      std::size_t idx_left = process::kNoWireNeighbor;
       std::size_t idx_master = 0;
-      std::size_t idx_right = kNoWireNeighbor;
+      std::size_t idx_right = process::kNoWireNeighbor;
       if (drawn.left.has_value()) {
         idx_left = wires.size();
         const double cx = -0.5 * drawn.master_width_um - drawn.left->gap_um - 0.5 * drawn.left->width_um;
-        WireGeometryInput wi{};
+        process::WireGeometryInput wi{};
         wi.conductor = cond;
         wi.center = cx;
         wi.width = drawn.left->width_um;
-        wi.spans = {{0.0, 1.0, kNoWireNeighbor, 1}};
+        wi.spans = {{0.0, 1.0, process::kNoWireNeighbor, 1}};
         wires.push_back(std::move(wi));
       }
       idx_master = wires.size();
       const std::size_t m_lo_nb = idx_left;
-      const std::size_t m_hi_nb = drawn.right.has_value() ? (idx_master + 1) : kNoWireNeighbor;
+      const std::size_t m_hi_nb = drawn.right.has_value() ? (idx_master + 1) : process::kNoWireNeighbor;
       {
-        WireGeometryInput wi{};
+        process::WireGeometryInput wi{};
         wi.conductor = cond;
         wi.center = 0.0;
         wi.width = drawn.master_width_um;
@@ -179,14 +179,14 @@ class CapResponseEvaluator
       if (drawn.right.has_value()) {
         idx_right = wires.size();
         const double cx = +0.5 * drawn.master_width_um + drawn.right->gap_um + 0.5 * drawn.right->width_um;
-        WireGeometryInput wi{};
+        process::WireGeometryInput wi{};
         wi.conductor = cond;
         wi.center = cx;
         wi.width = drawn.right->width_um;
-        wi.spans = {{0.0, 1.0, idx_master, kNoWireNeighbor}};
+        wi.spans = {{0.0, 1.0, idx_master, process::kNoWireNeighbor}};
         wires.push_back(std::move(wi));
       }
-      const auto prof = evaluateWireEtchProfiles(wires, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar);
+      const auto prof = process::evaluateWireEtchProfiles(wires, itf::EffectDomain::kCapacitance, process::EtchDimensions::kPlanar);
       if (!prof || prof->size() != wires.size()) {
         return {};
       }
@@ -195,14 +195,14 @@ class CapResponseEvaluator
       master_shift = mg.center_shift;
       const double m_xl = master_shift - 0.5 * mw;
       const double m_xr = master_shift + 0.5 * mw;
-      if (idx_left != kNoWireNeighbor) {
+      if (idx_left != process::kNoWireNeighbor) {
         const auto& lg = (*prof)[idx_left].front().geometry;
         const double l_xr = wires[idx_left].center + lg.center_shift + 0.5 * lg.width;
         const double g = m_xl - l_xr;
         if (!(lg.width > 0.0 && g > 0.0)) return {};
         left_phys = signoff::LateralNeighbor{lg.width, g};
       }
-      if (idx_right != kNoWireNeighbor) {
+      if (idx_right != process::kNoWireNeighbor) {
         const auto& rg = (*prof)[idx_right].front().geometry;
         const double r_xl = wires[idx_right].center + rg.center_shift - 0.5 * rg.width;
         const double g = r_xl - m_xr;
@@ -223,12 +223,12 @@ class CapResponseEvaluator
         double fw = drawn.finite_width_um;
         double f_shift = 0.0;
         if (const auto hit = design_has_etch_.find(drawn.finite_lid); hit != design_has_etch_.end() && hit->second) {
-          const ProcessConductor* ocond = design_to_cond_.at(drawn.finite_lid);
-          WireGeometryQuery fq{};
+          const itf::Conductor* ocond = design_to_cond_.at(drawn.finite_lid);
+          process::WireGeometryQuery fq{};
           fq.width = fw;
           fq.lower_spacing = -1.0;
           fq.upper_spacing = -1.0;
-          const auto fg = evaluateWireGeometry(*ocond, fq, ProcessEffectType::kCapacitance);
+          const auto fg = process::evaluateWireGeometry(*ocond, fq, itf::EffectDomain::kCapacitance);
           if (!fg || !(fg->width > 0.0)) {
             return {};
           }
@@ -286,11 +286,11 @@ class CapResponseEvaluator
 
     auto etch_width = [&](int32_t lid, double w) -> double {
       if (const auto hit = design_has_etch_.find(lid); hit != design_has_etch_.end() && hit->second) {
-        WireGeometryQuery q{};
+        process::WireGeometryQuery q{};
         q.width = w;
         q.lower_spacing = -1.0;
         q.upper_spacing = -1.0;
-        const auto g = evaluateWireGeometry(*design_to_cond_.at(lid), q, ProcessEffectType::kCapacitance);
+        const auto g = process::evaluateWireGeometry(*design_to_cond_.at(lid), q, itf::EffectDomain::kCapacitance);
         if (!g || !(g->width > 0.0)) return 0.0;
         return g->width;
       }
@@ -317,11 +317,11 @@ class CapResponseEvaluator
     if (!m_opt) return 0.0;
     double mw = master_width_um;
     if (const auto hit = design_has_etch_.find(master_lid); hit != design_has_etch_.end() && hit->second) {
-      WireGeometryQuery q{};
+      process::WireGeometryQuery q{};
       q.width = mw;
       q.lower_spacing = -1.0;
       q.upper_spacing = -1.0;
-      const auto g = evaluateWireGeometry(*design_to_cond_.at(master_lid), q, ProcessEffectType::kCapacitance);
+      const auto g = process::evaluateWireGeometry(*design_to_cond_.at(master_lid), q, itf::EffectDomain::kCapacitance);
       if (!g || !(g->width > 0.0)) return 0.0;
       mw = g->width;
     }
@@ -385,7 +385,7 @@ class CapResponseEvaluator
   std::shared_ptr<const signoff::CapLibrary> lib_;
   std::unordered_map<int32_t, std::uint16_t> design_to_process_;
   std::unordered_map<std::uint16_t, int32_t> process_to_design_;
-  std::unordered_map<int32_t, const ProcessConductor*> design_to_cond_;
+  std::unordered_map<int32_t, const itf::Conductor*> design_to_cond_;
   std::unordered_map<int32_t, bool> design_has_etch_;
 };
 

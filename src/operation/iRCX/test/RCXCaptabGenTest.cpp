@@ -11,7 +11,7 @@
 #include "CaptabCommon.hpp"
 #include "FieldStackAdapter.hpp"
 #include "PreRouteCaptabGenerator.hpp"
-#include "ProcessReader.hpp"
+#include "ircx/itf/Reader.hpp"
 #include "RCXInterface.hpp"
 #include "preroute/OpenCapTab.hpp"
 #include "signoff/CapLibraryIO.hpp"
@@ -195,7 +195,7 @@ via_layers
           "MET3 resistance must widen width for negative r_etch_um");
 
   // Verify process_name header validation & missing resistance policy
-  const auto parsed = ircx::readProcessFile(itf_path);
+  const auto parsed = ircx::itf::readFile(itf_path);
   const auto lmap = ircx::field_solver::FieldStackAdapter::readLayerMapFile(map_path);
   const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology, &lmap);
 
