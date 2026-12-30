@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "FastSTAClockTiming.hh"
 #include "FastSTATypes.hh"
 #include "design/CellPlacement.hh"
 

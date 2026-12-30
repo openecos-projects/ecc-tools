@@ -2104,8 +2104,7 @@ void write_svg(Tree t, const char* filename)
     for (int i = 0; i < 2 * t.deg - 2; i++) {
       fprintf(stream,
               "<line x1=\"%lld\" y1=\"%lld\" x2=\"%lld\" y2=\"%lld\" "
-              "style=\"stroke: black;"
-              " stroke-width: %lld\"/>\n",
+              "style=\"stroke: black; stroke-width: %lld\"/>\n",
               static_cast<long long>(t.branch[i].x), static_cast<long long>(t.branch[i].y),
               static_cast<long long>(t.branch[t.branch[i].n].x), static_cast<long long>(t.branch[t.branch[i].n].y),
               static_cast<long long>(hsz / 2));

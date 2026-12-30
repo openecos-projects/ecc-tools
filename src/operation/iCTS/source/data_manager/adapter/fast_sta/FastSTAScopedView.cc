@@ -1,3 +1,19 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 #include <omp.h>
 
 #include <algorithm>
@@ -198,20 +214,9 @@ auto FastSTA::queryContext(FastStaContextId context_id, std::optional<std::size_
       scope_index = scope->second;
     }
   }
-  // A single scope already describes the owning context. Reusing it avoids a
-  // full shared_ptr graph clone and leaves no per-scope view to retain.
-  if (scope_index && *scope_index < context->clock_scopes.size() && context->clock_scopes.size() > 1U) {
-    auto& views = context->scoped_view_cache.views;
-    if (views.size() <= *scope_index) {
-      views.resize(*scope_index + 1U);
-    }
-    if (views[*scope_index] == nullptr) {
-      auto view = std::make_shared<FastStaContext>(*context);
-      applyClockScope(*view, context->clock_scopes[*scope_index]);
-      view->active_clock_scope_index = scope_index;
-      views[*scope_index] = std::move(view);
-    }
-    return views[*scope_index].get();
+  if (scope_index && *scope_index < context->clock_scopes.size() && context->active_clock_scope_index != scope_index) {
+    applyClockScope(*context, context->clock_scopes[*scope_index]);
+    context->active_clock_scope_index = scope_index;
   }
   return context;
 }
