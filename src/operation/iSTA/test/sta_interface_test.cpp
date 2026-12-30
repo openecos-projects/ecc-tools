@@ -84,6 +84,7 @@ static void checkSlackExport(STAInterface& sta)
     path.set_path_delay(2.5);
     path.set_required_time(3.);
   }
+  paths.front().set_clock_name("");
   auto storage = std::make_shared<TimingPathStorage>(std::make_shared<StringTable>());
   TimingPathNode node;
   node.arrival = 2.5;
@@ -92,6 +93,7 @@ static void checkSlackExport(STAInterface& sta)
   const auto rows = sta.exportSlackData();
   require(rows.size() >= paths.size(), "missing retained paths");
   const auto offset = rows.size() - paths.size();
+  require(rows[offset].launch_clock.empty(), "missing launch clock was invented during export");
   require(rows[offset].check == "recovery" && rows[offset + 1].check == "removal" && rows[offset + 2].check == "clock_gating_setup"
               && rows[offset + 3].check == "clock_gating_hold",
           "slack export confused analysis mode with check type");

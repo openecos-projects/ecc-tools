@@ -40,8 +40,10 @@ std::string classifyReason(const std::string& message)
   if (sdc::SdcObject::lastResolvedCount() == 0
       && (message.find("requires at least one") != std::string::npos || message.find("non-empty") != std::string::npos))
     return trace_reason::kEmptyMatch;
-  // Option / argument problems surfaced by the option parser or handler.
-  return trace_reason::kOptionUnsupported;
+  if (message.starts_with("unexpected argument '") || message.starts_with("ambiguous option '")
+      || (message.starts_with("option '") && message.ends_with("requires a value")))
+    return trace_reason::kOptionUnsupported;
+  return trace_reason::kExecutionError;
 }
 
 struct CommandSpan

@@ -260,7 +260,7 @@ std::string TimingJsonWriter::getTimingPathId(TimingPath& timing_path, std::stri
 {
   const std::string analysis_type = delay_type == DelayType::kMax ? "setup" : "hold";
   const std::string corner = _config.timing_corner.empty() ? "unknown" : _config.timing_corner;
-  const std::string clock_name = _report_path_context.getClockName(timing_path);
+  const auto& clock_name = timing_path.get_clock_name();
   return stableTimingPathId(STAUTIL.getString(corner, "|", analysis_type, "|", path_group_name, "|", timing_path.get_start_point(), "|",
                                               timing_path.get_end_point(), "|", clock_name, "|", timing_path.get_capture_clock_name()));
 }

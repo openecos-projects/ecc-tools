@@ -246,7 +246,7 @@ PathSummary ReportPathContext::summarize(TimingPath& path)
 {
   return {.analysis_type = path.get_analysis_type() == AnalysisType::kMax ? "setup" : "hold",
           .check = GetTimingCheckTypeName{}(path.get_check_type()),
-          .launch_clock = getClockName(path),
+          .launch_clock = path.get_clock_name(),
           .capture_clock = path.get_capture_clock_name(),
           .slack = path.get_slack(),
           .arrival = path.get_path_delay(),

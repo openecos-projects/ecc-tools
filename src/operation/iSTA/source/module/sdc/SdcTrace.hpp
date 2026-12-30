@@ -22,6 +22,7 @@ inline constexpr const char* kNoHandler = "NO_HANDLER";
 inline constexpr const char* kEmptyMatch = "EMPTY_MATCH";
 inline constexpr const char* kParseError = "PARSE_ERROR";
 inline constexpr const char* kOptionUnsupported = "OPTION_UNSUPPORTED";
+inline constexpr const char* kExecutionError = "EXECUTION_ERROR";
 }  // namespace trace_reason
 
 // Why a command's outcome could not be established. Set only for UNKNOWN.

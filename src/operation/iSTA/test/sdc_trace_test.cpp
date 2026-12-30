@@ -311,6 +311,8 @@ void testReturnStopsTheFile()
 
 void testExecutionBoundaries()
 {
+  const auto failure = runFile("error boom\n");
+  expectRecord(failure, 0, 1, "error", trace_status::kRejected, trace_reason::kExecutionError);
   std::ofstream("unreached.sdc") << "set x {";
   int code = TCL_ERROR;
   const auto early = runFile("return\nsource unreached.sdc\n", &code);
