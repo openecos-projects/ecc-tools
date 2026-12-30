@@ -78,7 +78,6 @@ void DataManager::inputDatabase(std::map<std::string, std::any>& config_map, Dat
   _raw_def_blockages.clear();
   _def_blockage_layer_entries.clear();
   _def_blockage_layer_indexes.clear();
-  buildMacroObsLayerIndexes();
   wrapLayerInfo();
   buildConfig();
   buildDatabase();
@@ -144,7 +143,6 @@ void DataManager::wrapDatabase()
   wrapLayerList();
   wrapLayerInfo();
   wrapMacroObsList();
-  buildMacroObsLayerIndexes();
   wrapDefBlockageList();
 }
 
@@ -668,19 +666,56 @@ void DataManager::wrapLayerInfo()
 
 namespace {
 
-// 收集这个 macro 自己的 pin shape，按层索引
-std::map<int32_t, std::vector<PlanarRect>> collectMacroPinRectMap(idb::IdbInstance* idb_instance)
+using MacroPinRectMap = std::map<std::pair<bool, int32_t>, std::map<int32_t, std::vector<PlanarRect>>>;
+
+// Collect macro pin rectangles keyed by (is_routing, idb_layer_id) and net_idx.
+MacroPinRectMap collectMacroPinRectMap(idb::IdbInstance* idb_instance, idb::IdbDesign* idb_design,
+                                       const std::map<idb::IdbSpecialNet*, int32_t>& special_net_idx_map)
 {
-  std::map<int32_t, std::vector<PlanarRect>> pin_rect_map;
+  MacroPinRectMap pin_rect_map;
   for (idb::IdbPin* idb_pin : idb_instance->get_pin_list()->get_pin_list()) {
+    if (idb_pin == nullptr) {
+      continue;
+    }
+    int32_t net_idx = -1;
+    idb::IdbSpecialNet* special_net = idb_design != nullptr ? idb_design->findSpecialNetForInstancePin(idb_pin) : nullptr;
+    if (special_net == nullptr) {
+      special_net = idb_pin->get_special_net();
+    }
+    if (auto special_it = special_net_idx_map.find(special_net); special_it != special_net_idx_map.end()) {
+      net_idx = special_it->second;
+    } else if (idb::IdbNet* idb_net = idb_pin->get_net(); idb_net != nullptr) {
+      net_idx = static_cast<int32_t>(idb_net->get_id());
+    }
+    if (net_idx < 0) {
+      continue;
+    }
+    auto append_shape = [&](idb::IdbLayerShape& shape) {
+      if (shape.get_layer() == nullptr) {
+        return;
+      }
+      auto& pin_rect_list = pin_rect_map[{shape.get_layer()->is_routing(), shape.get_layer()->get_id()}][net_idx];
+      for (idb::IdbRect* rect : shape.get_rect_list()) {
+        if (rect != nullptr) {
+          pin_rect_list.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+        }
+      }
+    };
     for (idb::IdbLayerShape* port_box : idb_pin->get_port_box_list()) {
-      if (port_box->get_layer() == nullptr) {
+      if (port_box != nullptr) {
+        append_shape(*port_box);
+      }
+    }
+    for (idb::IdbVia* idb_via : idb_pin->get_via_list()) {
+      if (idb_via == nullptr) {
         continue;
       }
-      std::vector<PlanarRect>& pin_rect_list = pin_rect_map[port_box->get_layer()->get_id()];
-      for (idb::IdbRect* rect : port_box->get_rect_list()) {
-        pin_rect_list.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
-      }
+      auto top = idb_via->get_top_layer_shape();
+      auto bottom = idb_via->get_bottom_layer_shape();
+      auto cut = idb_via->get_cut_layer_shape();
+      append_shape(top);
+      append_shape(bottom);
+      append_shape(cut);
     }
   }
   return pin_rect_map;
@@ -692,6 +727,14 @@ void DataManager::wrapMacroObsList()
 {
   std::vector<MacroObs>& macro_obs_list = _database.get_macro_obs_list();
   auto* idb_design = dmInst->get_idb_def_service()->get_design();
+  std::map<idb::IdbSpecialNet*, int32_t> special_net_idx_map;
+  if (idb_design != nullptr && idb_design->get_net_list() != nullptr && idb_design->get_special_net_list() != nullptr) {
+    const int32_t regular_net_num = static_cast<int32_t>(idb_design->get_net_list()->get_net_list().size());
+    const auto& special_net_list = idb_design->get_special_net_list()->get_net_list();
+    for (size_t i = 0; i < special_net_list.size(); ++i) {
+      special_net_idx_map[special_net_list[i]] = regular_net_num + static_cast<int32_t>(i);
+    }
+  }
   std::vector<idb::IdbInstance*>& idb_instance_list = idb_design->get_instance_list()->get_instance_list();
   for (idb::IdbInstance* idb_instance : idb_instance_list) {
     if (idb_instance == nullptr || idb_instance->get_cell_master() == nullptr || !idb_instance->get_cell_master()->is_block()) {
@@ -701,7 +744,7 @@ void DataManager::wrapMacroObsList()
     if (!idb_cell_master->has_macro_property()) {
       continue;
     }
-    std::map<int32_t, std::vector<PlanarRect>> pin_rect_map = collectMacroPinRectMap(idb_instance);
+    MacroPinRectMap pin_rect_map = collectMacroPinRectMap(idb_instance, idb_design, special_net_idx_map);
 
     idb::macro::MacroProperty* macro_property = idb_cell_master->get_macro_property();
     MacroObs macro_obs;
@@ -723,9 +766,9 @@ void DataManager::wrapMacroObsList()
       for (idb::IdbRect* rect : obs_box->get_rect_list()) {
         macro_obs_layer.obs_rect_list.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
       }
-      auto pin_rect_iter = pin_rect_map.find(macro_obs_layer.layer_idx);
+      auto pin_rect_iter = pin_rect_map.find({macro_obs_layer.is_routing, macro_obs_layer.layer_idx});
       if (pin_rect_iter != pin_rect_map.end()) {
-        macro_obs_layer.pin_rect_list = pin_rect_iter->second;
+        macro_obs_layer.net_pin_rect_map = pin_rect_iter->second;
       }
       macro_obs.obs_layer_list.push_back(std::move(macro_obs_layer));
     }
@@ -1013,6 +1056,7 @@ void DataManager::buildDatabase()
   buildDesignRule();
   buildLayerList();
   buildLayerInfo();
+  buildMacroObsLayerIndexes();
   buildDefBlockageLayerIndexes();
 }
 
@@ -1063,6 +1107,13 @@ void DataManager::transLayerList()
   }
   for (CutLayer& cut_layer : _database.get_cut_layer_list()) {
     cut_layer.set_layer_idx(getLayerIdx(cut_idb_layer_id_to_idx_map, cut_layer.get_layer_idx(), "cut"));
+  }
+  for (MacroObs& macro_obs : _database.get_macro_obs_list()) {
+    for (MacroObsLayer& macro_obs_layer : macro_obs.obs_layer_list) {
+      macro_obs_layer.layer_idx = macro_obs_layer.is_routing
+                                      ? getLayerIdx(routing_idb_layer_id_to_idx_map, macro_obs_layer.layer_idx, "routing")
+                                      : getLayerIdx(cut_idb_layer_id_to_idx_map, macro_obs_layer.layer_idx, "cut");
+    }
   }
   for (DefBlockageEntry& entry : _raw_def_blockages) {
     entry.layer_idx = entry.is_routing ? getLayerIdx(routing_idb_layer_id_to_idx_map, entry.layer_idx, "routing")

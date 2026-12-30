@@ -321,20 +321,32 @@ std::vector<Violation> DRCInterface::getMacroViolationList(const std::vector<DRC
     }
 
     for (auto& [net_idx, net_polyset] : net_polyset_map) {
+      const auto pin_it = macro_obs_layer.net_pin_rect_map.find(net_idx);
+      const bool has_same_net_pins = pin_it != macro_obs_layer.net_pin_rect_map.end() && !pin_it->second.empty();
+      GTLPolySetInt checked_polyset = net_polyset;
+      if (has_same_net_pins) {
+        GTLPolySetInt same_net_pin_polyset;
+        for (const PlanarRect& pin_rect : pin_it->second) {
+          same_net_pin_polyset += DRCUTIL.convertToGTLRectInt(pin_rect);
+        }
+        // Only exempt geometry inside same-net macro pins, never entire wires or foreign-net pins.
+        checked_polyset -= same_net_pin_polyset;
+      }
+
       std::vector<GTLRectInt> max_rect_list;
-      gtl::get_max_rectangles(max_rect_list, net_polyset);
+      gtl::get_max_rectangles(max_rect_list, checked_polyset);
       std::vector<PlanarRect> violation_rect_list;
       for (const GTLRectInt& max_rect : max_rect_list) {
         PlanarRect result_rect = DRCUTIL.convertToPlanarRect(max_rect);
-        // exempt wires which are overlapped with macro pin
-        if (isMacroPinOverlapped(macro_obs_layer.pin_rect_list, result_rect)) {
-          continue;
-        }
         for (const PlanarRect& obs_rect : macro_obs_layer.obs_rect_list) {
           if (macro_obs_layer.min_spacing <= DRCUTIL.getEuclideanDistance(obs_rect, result_rect)) {
             continue;
           }
-          violation_rect_list.push_back(DRCUTIL.getSpacingRect(obs_rect, result_rect));
+          PlanarRect spacing_rect = DRCUTIL.getSpacingRect(obs_rect, result_rect);
+          if (has_same_net_pins && isShieldedBySameNetMacroPin(pin_it->second, obs_rect, result_rect, spacing_rect)) {
+            continue;
+          }
+          violation_rect_list.push_back(std::move(spacing_rect));
         }
       }
 
@@ -381,7 +393,7 @@ std::vector<Violation> DRCInterface::getMacroViolationList(const std::vector<DRC
       for (const PlanarRect& violation_rect : unique_violation_rect_list) {
         Violation violation;
         violation.set_violation_type(ViolationType::kMacroObsSpacing);
-        violation.set_is_routing(true);
+        violation.set_is_routing(macro_obs_layer.is_routing);
         violation.set_violation_net_set({net_idx});
         violation.set_required_size(macro_obs_layer.min_spacing);
         violation.set_layer_idx(macro_obs_layer.layer_idx);
@@ -400,11 +412,45 @@ std::vector<Violation> DRCInterface::getMacroViolationList(const std::vector<DRC
   return violation_list;
 }
 
-bool DRCInterface::isMacroPinOverlapped(const std::vector<PlanarRect>& pin_rect_list, const PlanarRect& rect)
+bool DRCInterface::isShieldedBySameNetMacroPin(const std::vector<PlanarRect>& same_net_pin_list, const PlanarRect& obs_rect,
+                                               const PlanarRect& result_rect, const PlanarRect& spacing_rect)
 {
-  for (const PlanarRect& pin_rect : pin_rect_list) {
-    if (DRCUTIL.isOpenOverlap(pin_rect, rect)) {
+  const double result_dist = DRCUTIL.getEuclideanDistance(obs_rect, result_rect);
+  const bool closed_overlap = DRCUTIL.isClosedOverlap(obs_rect, result_rect);
+  for (const PlanarRect& pin_rect : same_net_pin_list) {
+    // Only a same-net pin directly touching/abutting this checked piece can shield its escape.
+    if (!DRCUTIL.isClosedOverlap(pin_rect, result_rect)) {
+      continue;
+    }
+    // Never exempt a shape touching or overlapping OBS unless that contact lies entirely on the pin itself.
+    if (closed_overlap) {
+      if (DRCUTIL.isInside(pin_rect, spacing_rect)) {
+        return true;
+      }
+      continue;
+    }
+    // Never exempt a shape placed closer to OBS than the same-net pin itself.
+    if (result_dist < DRCUTIL.getEuclideanDistance(obs_rect, pin_rect)) {
+      continue;
+    }
+    if (DRCUTIL.isInside(pin_rect, spacing_rect)) {
       return true;
+    }
+    const PlanarRect pin_obs_gap = DRCUTIL.getSpacingRect(obs_rect, pin_rect);
+    if (DRCUTIL.isInside(pin_obs_gap, spacing_rect)) {
+      return true;
+    }
+    GTLPolySetInt shield_polyset;
+    shield_polyset += DRCUTIL.convertToGTLRectInt(pin_rect);
+    if (pin_obs_gap.getArea() > 0) {
+      shield_polyset += DRCUTIL.convertToGTLRectInt(pin_obs_gap);
+    }
+    std::vector<GTLRectInt> shield_rects;
+    gtl::get_max_rectangles(shield_rects, shield_polyset);
+    for (const GTLRectInt& shield_rect : shield_rects) {
+      if (DRCUTIL.isInside(DRCUTIL.convertToPlanarRect(shield_rect), spacing_rect)) {
+        return true;
+      }
     }
   }
   return false;

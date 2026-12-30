@@ -132,7 +132,8 @@ class DRCInterface
                                                std::shared_ptr<std::vector<DRCShape>> shared_env_shapes = {});
   std::vector<Violation> getMacroViolationList(const std::vector<DRCShape>& drc_result_shape_list, const std::vector<DRCShape>& drc_check_region_list,
                                                bool allow_parallel, int max_threads);
-  bool isMacroPinOverlapped(const std::vector<PlanarRect>& pin_rect_list, const PlanarRect& rect);
+  bool isShieldedBySameNetMacroPin(const std::vector<PlanarRect>& same_net_pin_list, const PlanarRect& obs_rect, const PlanarRect& result_rect,
+                                   const PlanarRect& spacing_rect);
 };
 
 }  // namespace idrc
