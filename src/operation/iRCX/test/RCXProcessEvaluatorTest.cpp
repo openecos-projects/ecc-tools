@@ -240,14 +240,14 @@ int main()
          rejects([&] { return evaluateWireGeometry(model.conductors[0], {.15}, itf::EffectDomain::kResistance); });
          rejects([&] { return evaluateWireGeometry(model.conductors[0], {.15,-1,-1,1.1}, itf::EffectDomain::kResistance); });
        }},
-      {"default density bounds use the query width for both limits", [] {
+      {"implicit density bounds use opposite etch axis extrema at query width .2", [] {
          const std::string polynomial = R"(POLYNOMIAL_BASED_THICKNESS_VARIATION {
              DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {1}})";
          const std::string table = "ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {0 0 0 0}}";
          const auto one = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 " + polynomial + table + "}");
-         // For W=.2 the density bounds are .2/(.2+.4) and .2/(.2+.1).
-         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,0}, itf::EffectDomain::kResistance)).thickness, .2666666666666667);
-         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .3333333333333333);
+         // Dmin = .1 / (.1 + .4) = .20, Dmax = .3 / (.3 + .1) = .75.
+         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,0}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + .20));
+         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + .75));
          const auto repeated = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 " + polynomial + table + table + "}");
          near(checked(evaluateWireGeometry(repeated.conductors[0], {.2,-1,-1,.5}, itf::EffectDomain::kResistance)).thickness, .3);
        }},
@@ -258,21 +258,21 @@ int main()
          const std::string second = "ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.05 .2} SPACINGS {.2 .8} VALUES {0 0 0 0}}";
          for (const auto& tables : {first + second, second + first}) {
            const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 " + polynomial + tables + "}");
-           for (const auto& [width, density, thickness] : std::vector<std::tuple<double, double, double>>{
-                    {.025, 0, .2117647058823529}, {.025, 1, .2666666666666667}, {.2, 0, .24},
-                    {.2, .5, .3}, {.2, 1, .3333333333333333}, {2, 0, .3428571428571429}, {2, 1, .3904761904761905}})
-             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,density}, itf::EffectDomain::kResistance)).thickness, thickness);
+           for (double width : {.025, .2, 2.0}) {
+             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,0}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + 1.0 / 17));
+             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,.5}, itf::EffectDomain::kResistance)).thickness, .3);
+             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .35);
+           }
          }
        }},
-      {"bound width floor does not replace the polynomial width", [] {
+      {"implicit density bounds preserve the query width in polynomial terms", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.05 .3} SPACINGS {.1 .8} VALUES {0 0 0 0}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1 0} WIDTH_POLYNOMIAL_ORDERS {0 1}
              POLYNOMIAL_COEFFICIENTS {1 0 0 1}}})");
-         // The bound uses W=.05, while the width term in the polynomial uses .025.
-         near(checked(evaluateWireGeometry(model.conductors[0], {.025,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .2716666666666667);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.025,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + .75 + .025));
        }},
-      {"default bounds follow the selected width basis and preserve original etch axes", [] {
+      {"implicit bounds use original etch axes for both drawn and fabricated widths", [] {
          const std::string body = R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {.01 .01 .01 .01}}
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.2 .4} SPACINGS {.2 .3} VALUES {.01 .01 .01 .01}}
@@ -282,10 +282,10 @@ int main()
                                     + " {0} POLYNOMIAL_COEFFICIENTS {1}}}");
            const auto geometry = evaluateWireGeometry(model.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance);
            near(checked(geometry).width, .16);
-           near(checked(geometry).thickness, fabricated_width ? .3230769230769231 : .3333333333333333);
+           near(checked(geometry).thickness, .36);
          }
          const auto model = parse(body + "WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {1}}} USE_SI_DENSITY=YES");
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.1,1}, itf::EffectDomain::kResistance)).thickness, .3333333333333333);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.1,1}, itf::EffectDomain::kResistance)).thickness, .36);
        }},
       {"explicit bounds override defaults and incomplete or qualified defaults remain checked", [] {
          const std::string start = "CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 ";
@@ -303,15 +303,31 @@ int main()
            rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.5}, itf::EffectDomain::kResistance); });
          }
        }},
+      {"implicit density bounds require ordered positive finite etch extrema", [] {
+         auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
+           ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1} SPACINGS {.3} VALUES {0}}
+           POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
+             POLYNOMIAL_COEFFICIENTS {1}}})");
+         auto& polynomial = *model.conductors[0].thickness_polynomial;
+         auto evaluate = [&] { return evaluatePolynomialThickness(polynomial, .2, {.2,-1,-1,.5}, {.2,.2}); };
+         near(evaluate(), .25);
+         const double infinity = std::numeric_limits<double>::infinity();
+         const double nan = std::numeric_limits<double>::quiet_NaN();
+         for (const auto& bounds : std::vector<itf::EtchDensityBounds>{
+                  {.3, .1, .1, .4}, {.1, .3, .4, .1}, {0, .3, .1, .4}, {.1, .3, -.1, .4},
+                  {nan, .3, .1, .4}, {.1, infinity, .1, .4}, {.1, .3, nan, .4}, {.1, .3, .1, infinity}}) {
+           polynomial.etch_density_bounds = bounds;
+           rejects(evaluate);
+         }
+       }},
       {"etch table defaults resolve density bounds in physical microns", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {0 0 0 0}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
              WIDTH_RANGES {.2} POLYNOMIAL_COEFFICIENTS {1} POLYNOMIAL_COEFFICIENTS {1}}})");
-         // For W=.2 the density upper bound is .2/(.2+.1) = 2/3, giving .2*(1+2/3).
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .3333333333333333);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .35);
        }},
-      {"spatial resistance resolves width dependent density clipping", [] {
+      {"spatial resistance clips density at etch extrema in both directions", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=2 RHO=2
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .5} SPACINGS {.5 1} VALUES {0 0 0 0}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
@@ -319,7 +335,8 @@ int main()
          EffectiveWireSegment segment{0, 0, 1, {1, 2}};
          for (const auto& endpoints : {std::pair{0.0, 1.0}, std::pair{1.0, 0.0}}) {
            segment.drawn_density = endpoints;
-           near(integrateWireResistance(model.conductors[0], {1}, segment, 0, 1, 25, 25), .6386938489911597);
+           // Integrate 1 / (1 + D) with D clipped to [1/11, 1/2].
+           near(integrateWireResistance(model.conductors[0], {1}, segment, 0, 1, 25, 25), 1.0 / 12 + std::log(11.0 / 8) + 1.0 / 3);
          }
        }},
       {"absolute thickness bounds apply after polynomial and side tangent uses final thickness", [] {

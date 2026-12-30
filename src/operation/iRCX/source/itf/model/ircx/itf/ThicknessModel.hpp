@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -29,8 +30,17 @@ struct DensityBounds
 struct EtchDensityBounds
 {
   double minimum_width;
+  double maximum_width;
   double minimum_spacing;
   double maximum_spacing;
+
+  [[nodiscard]] bool valid() const
+  {
+    const auto valid_axis = [](double minimum, double maximum) {
+      return std::isfinite(minimum) && std::isfinite(maximum) && minimum > 0 && minimum <= maximum;
+    };
+    return valid_axis(minimum_width, maximum_width) && valid_axis(minimum_spacing, maximum_spacing);
+  }
 };
 
 // Canonical units are micrometres. Coefficients retain the declared exponent

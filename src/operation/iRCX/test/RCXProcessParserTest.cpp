@@ -559,6 +559,24 @@ int main(int argc, char** argv)
          near(coefficients[0].back(), .1);
          near(coefficients[1].back(), .2);
        }},
+      {"implicit density bounds collect positive extrema across all unqualified etch tables",
+       [] {
+         const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
+           ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} VALUES {0 0}}
+           ETCH_VS_WIDTH_AND_SPACING {SPACINGS {.2 .4} VALUES {0 0}}
+           ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.2 .5} SPACINGS {.05 .3} VALUES {0 0 0 0}}
+           POLYNOMIAL_BASED_THICKNESS_VARIATION {
+             DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {1}
+           }})");
+         const auto& polynomial = model.conductors[0].thickness_polynomial;
+         require(polynomial && polynomial->bounds_source == itf::DensityBoundsSource::kEtchTable && polynomial->etch_density_bounds,
+                 "missing implicit etch bounds");
+         const auto& bounds = *polynomial->etch_density_bounds;
+         near(bounds.minimum_width, .1);
+         near(bounds.maximum_width, .5);
+         near(bounds.minimum_spacing, .05);
+         near(bounds.maximum_spacing, .4);
+       }},
       {"global density basis is resolved after every conductor declaration",
        [] {
          const std::string body

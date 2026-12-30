@@ -45,14 +45,10 @@ Result<double> boundedDensity(const itf::ThicknessPolynomial& model, double widt
     if (!model.etch_density_bounds)
       return std::string("missing etch axis extrema for polynomial density bounds");
     const auto& bounds = *model.etch_density_bounds;
-    if (!positive(bounds.minimum_width) || !positive(bounds.minimum_spacing) || !positive(bounds.maximum_spacing)
-        || bounds.minimum_spacing > bounds.maximum_spacing)
+    if (!bounds.valid())
       return std::string("invalid etch axis extrema for polynomial density bounds");
-    // Both limits use the selected wire width, floored at the smallest tabulated width.
-    const long double effective_width = std::max<long double>(bounds.minimum_width, width);
-    const double minimum = static_cast<double>(effective_width / (effective_width + bounds.maximum_spacing));
-    const double maximum = static_cast<double>(effective_width / (effective_width + bounds.minimum_spacing));
-    return std::clamp(*density, minimum, maximum);
+    const auto limit = [](long double w, long double s) { return static_cast<double>(w / (w + s)); };
+    return std::clamp(*density, limit(bounds.minimum_width, bounds.maximum_spacing), limit(bounds.maximum_width, bounds.minimum_spacing));
   }
   if (model.bounds_source != itf::DensityBoundsSource::kExplicit || model.density_bounds.empty())
     return std::string("polynomial density bounds require DENSITY_BOUNDS_VS_WIDTH or unqualified etch width and spacing axes");

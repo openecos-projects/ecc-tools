@@ -180,25 +180,26 @@ Status resolveThicknessPolynomial(Conductor& conductor, const Field& layer, bool
     return fail(field, "invalid_table", "thickness bounds must enclose the nominal thickness");
   if (model.bounds_source == DensityBoundsSource::kExplicit)
     return {};
-  // Keep source axis extrema: the two density limits depend on query width.
   const auto& tables = conductor.etch_tables;
   if (conductor.has_top_etch || std::any_of(tables.begin(), tables.end(), [](const auto& table) { return table.effect != EffectDomain::kBoth; })) {
     model.bounds_source = DensityBoundsSource::kAmbiguous;
     return {};
   }
-  EtchDensityBounds bounds{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), 0};
+  EtchDensityBounds bounds{std::numeric_limits<double>::infinity(), 0, std::numeric_limits<double>::infinity(), 0};
   for (const auto& table : tables) {
     const auto& widths = table.table.rows;
     const auto& spaces = table.table.columns;
     // A zero singleton is the normalized sentinel for an absent axis.
-    if (!widths.empty() && widths.front() > 0)
+    if (!widths.empty() && widths.front() > 0) {
       bounds.minimum_width = std::min(bounds.minimum_width, widths.front());
+      bounds.maximum_width = std::max(bounds.maximum_width, widths.back());
+    }
     if (!spaces.empty() && spaces.front() > 0) {
       bounds.minimum_spacing = std::min(bounds.minimum_spacing, spaces.front());
       bounds.maximum_spacing = std::max(bounds.maximum_spacing, spaces.back());
     }
   }
-  if (!std::isfinite(bounds.minimum_width) || !std::isfinite(bounds.minimum_spacing) || !std::isfinite(bounds.maximum_spacing) || bounds.maximum_spacing <= 0)
+  if (!bounds.valid())
     return {};
   model.etch_density_bounds = bounds;
   model.bounds_source = DensityBoundsSource::kEtchTable;

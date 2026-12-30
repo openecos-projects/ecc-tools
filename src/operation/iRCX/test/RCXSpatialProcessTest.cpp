@@ -3,6 +3,7 @@
 
 #include "ircx/process/Evaluator.hpp"
 #include "ircx/process/SpatialEvaluator.hpp"
+#include "ircx/process/ThicknessEvaluator.hpp"
 
 namespace {
 int failures = 0;
@@ -32,6 +33,20 @@ int main()
   polynomial.density_orders = {2};
   polynomial.width_orders = {0};
   polynomial.coefficients = {{1}};
+  {
+    auto implicit = polynomial;
+    implicit.bounds_source = itf::DensityBoundsSource::kEtchTable;
+    implicit.etch_density_bounds = itf::EtchDensityBounds{.1, .3, .1, .4};
+    const auto points = thicknessDensityBreakpoints(implicit, 2, {.2}, {.2, 2}, 0, 1);
+    check(points && points->size() == 4 && near((*points)[1], .20) && near((*points)[2], .75), "etch extrema set both density breakpoints");
+    // For T = 2(1 + D^2), the curvature on the unclipped interval is 4(.75 - .20)^2.
+    const auto curvature = thicknessCurvatureBound(implicit, 2, {.2}, {.2, 2}, .20, .75);
+    check(curvature && near(*curvature, 1.21), "curvature uses the full density interval between etch bounds");
+    for (const auto& [start, end] : {std::pair{0.0, .20}, std::pair{.75, 1.0}}) {
+      const auto flat = thicknessCurvatureBound(implicit, 2, {.2}, {.2, 2}, start, end);
+      check(flat && near(*flat, 0), "curvature vanishes where etch bounds hold density constant");
+    }
+  }
   polynomial.bounds_source = itf::DensityBoundsSource::kExplicit;
   polynomial.density_bounds = {{1, 0, 1}};
   conductor.thickness_polynomial = polynomial;
