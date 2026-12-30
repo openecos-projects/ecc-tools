@@ -102,6 +102,43 @@ bool sameTerminals(const std::vector<irt::GRPin>& a, const std::vector<irt::GRPi
   return sorted(a) == sorted(b);
 }
 
+// Compute the exact contribution of a committed tree to grid total overflow in O(|tree|)
+// time, without scanning the full routing grid.
+double committedTreeOverflowContribution(const irt::GRNet& gnet, const irt::GRGridGraph& grid,
+                                         const irt::GRParams& params, const irt::GRTree& tree) {
+  if (tree.wire_list.empty() && tree.via_list.empty()) return 0.0;
+  double contrib = 0.0;
+  auto accum = [&](const irt::GRWireEdgeId& edge_id, double amt) {
+    if (!grid.hasWireEdge(edge_id)) return;
+    const auto& edge = grid.getWireEdge(edge_id);
+    const double supply = edge.getUsableSupply();
+    const double d_with = edge.getDemand();
+    const double d_without = std::max(0.0, d_with - amt);
+    contrib += std::max(0.0, d_with - supply) - std::max(0.0, d_without - supply);
+  };
+  gnet.visitUsage(
+      grid, tree,
+      [&](const irt::GRWireEdgeId& e) { accum(e, 1.0); },
+      [&](const irt::GRWireEdgeId& e) { accum(e, params.via_demand); });
+  return contrib;
+}
+
+bool treeOverlapsBBox(const irt::GRTree& tree, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+  for (const auto& w : tree.wire_list) {
+    const int32_t lo_x = std::min(w.first.get_x(), w.second.get_x());
+    const int32_t hi_x = std::max(w.first.get_x(), w.second.get_x());
+    const int32_t lo_y = std::min(w.first.get_y(), w.second.get_y());
+    const int32_t hi_y = std::max(w.first.get_y(), w.second.get_y());
+    if (hi_x >= x0 && lo_x <= x1 && hi_y >= y0 && lo_y <= y1) return true;
+  }
+  for (const auto& v : tree.via_list) {
+    const int32_t vx = v.coord.get_x();
+    const int32_t vy = v.coord.get_y();
+    if (vx >= x0 && vx <= x1 && vy >= y0 && vy <= y1) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 struct IrtIncNativeAdapter::Impl {
@@ -119,11 +156,24 @@ struct IrtIncNativeAdapter::Impl {
 
   static constexpr size_t kMaxRetainedSnapshots = 64;
 
+  struct OrigInstState {
+    int32_t x = 0;
+    int32_t y = 0;
+    Orient orient = Orient::kN;
+    MasterId master = kInvalidId;
+  };
+
   std::vector<int32_t> net_to_gr_idx;
   std::vector<RouteTree3D> cached_trees;
   // Stable-address storage for newly created ECO nets not yet wrapped in RTDM
   std::deque<irt::Net> eco_synthetic_nets;
+  // Original PinAccessor access points and instance placements captured at attach() so
+  // pins (especially macro/pad pins with escape corridors) retain PA metadata when ECO
+  // buffering splits them onto newly created nets.
+  std::unordered_map<std::string, irt::GRPin> orig_pin_ap_by_name;
+  std::unordered_map<std::string, OrigInstState> orig_inst_state_by_name;
   size_t orig_gr_net_count = 0;
+  double baseline_overflow = 0.0;
   uint64_t attach_idb_write_epoch = 0;
   std::unordered_set<int32_t> mutated_gr_indices;
   std::vector<int32_t> free_eco_gr_indices;
@@ -465,19 +515,36 @@ struct IrtIncNativeAdapter::Impl {
       }
 
       std::string full_name;
+      InstId pin_iid = kInvalidId;
       if (design.pinIsIoPort(pid)) {
         full_name = std::string(design.pinName(pid));
       } else {
-        const InstId iid = design.pinInst(pid);
-        if (iid != kInvalidId) {
-          full_name = std::string(design.instName(iid)) + ":" + std::string(design.pinTermName(pid));
+        pin_iid = design.pinInst(pid);
+        if (pin_iid != kInvalidId) {
+          full_name = std::string(design.instName(pin_iid)) + ":" + std::string(design.pinTermName(pid));
         }
       }
+      const irt::GRPin* preserved_ap = nullptr;
       if (auto it = prev_by_name.find(full_name); it != prev_by_name.end()) {
-        const auto& old = it->second;
-        // Preserve the original PA point only while it is still on pin metal.
-        // For an invalidated point use the current center and layer above.
-        const bool valid_ap = std::any_of(shapes.begin(), shapes.end(), [&](const auto& shape) {
+        preserved_ap = &it->second;
+      } else if (auto oit = orig_pin_ap_by_name.find(full_name); oit != orig_pin_ap_by_name.end()) {
+        preserved_ap = &oit->second;
+      }
+      if (preserved_ap != nullptr) {
+        const auto& old = *preserved_ap;
+        bool inst_unmodified = design.pinIsIoPort(pid);
+        if (!inst_unmodified && pin_iid != kInvalidId) {
+          auto sit = orig_inst_state_by_name.find(std::string(design.instName(pin_iid)));
+          if (sit != orig_inst_state_by_name.end()) {
+            const PointDbu cur_loc = design.instLocation(pin_iid);
+            inst_unmodified = (cur_loc.x == sit->second.x && cur_loc.y == sit->second.y &&
+                               design.instOrient(pin_iid) == sit->second.orient &&
+                               design.instMaster(pin_iid) == sit->second.master);
+          }
+        }
+        // Preserve the original PA point while the instance is untouched or the AP still
+        // lies on current pin metal (critical for macro pins transferred onto new ECO nets).
+        const bool valid_ap = inst_unmodified || std::any_of(shapes.begin(), shapes.end(), [&](const auto& shape) {
           const auto& [layer, box] = shape;
           return std::clamp(layer, bl, tl) == old.layer_idx &&
                  box.xl <= old.real_coord.get_x() && old.real_coord.get_x() <= box.xh &&
@@ -488,7 +555,7 @@ struct IrtIncNativeAdapter::Impl {
           continue;
         }
         if (shapes.empty()) {
-          gp.layer_idx = std::clamp(it->second.layer_idx, bl, tl);
+          gp.layer_idx = std::clamp(old.layer_idx, bl, tl);
         }
       }
       out.push_back(gp);
@@ -559,7 +626,27 @@ bool IrtIncNativeAdapter::attach(const RoutingConfig& cfg) {
   impl_->net_to_gr_idx.assign(nn, -1);
   impl_->cached_trees.assign(nn, {});
   impl_->eco_synthetic_nets.clear();
+  impl_->orig_pin_ap_by_name.clear();
+  impl_->orig_inst_state_by_name.clear();
+  impl_->orig_pin_ap_by_name.reserve(gr_nets.size() * 4 + 32);
+  for (const auto& gnet : gr_nets) {
+    for (const auto& gp : gnet.get_pin_list()) {
+      if (gp.pin != nullptr) {
+        impl_->orig_pin_ap_by_name.try_emplace(gp.pin->get_pin_name(), gp);
+      }
+    }
+  }
+  const uint32_t ni = design_.numInstSlots();
+  impl_->orig_inst_state_by_name.reserve(ni + 16);
+  for (InstId iid = 0; iid < ni; ++iid) {
+    if (!design_.isInstAlive(iid)) continue;
+    const PointDbu loc = design_.instLocation(iid);
+    impl_->orig_inst_state_by_name.emplace(
+        std::string(design_.instName(iid)),
+        Impl::OrigInstState{loc.x, loc.y, design_.instOrient(iid), design_.instMaster(iid)});
+  }
   impl_->orig_gr_net_count = gr_nets.size();
+  impl_->baseline_overflow = RTGR.gridGraph().getTotalOverflow();
   impl_->attach_idb_write_epoch = design_.idbWriteEpoch();
   impl_->mutated_gr_indices.clear();
   impl_->free_eco_gr_indices.clear();
@@ -588,7 +675,7 @@ bool IrtIncNativeAdapter::attach(const RoutingConfig& cfg) {
 
   std::clog << "[iECO-iRT] Attached native resident iRT::GlobalRouter: grid=" << gridSizeX() << "x"
             << gridSizeY() << "x" << numRoutingLayers() << " gr_nets=" << gr_nets.size()
-            << " overflow=" << totalOverflow() << std::endl;
+            << " overflow=" << impl_->baseline_overflow << std::endl;
   return true;
 }
 
@@ -668,7 +755,10 @@ bool IrtIncNativeAdapter::handoffToDetailedRouter(bool run_detailed_route) {
   impl_->free_eco_gr_indices.clear();
   impl_->free_eco_gr_set.clear();
   impl_->eco_synthetic_nets.clear();
+  impl_->orig_pin_ap_by_name.clear();
+  impl_->orig_inst_state_by_name.clear();
   impl_->orig_gr_net_count = 0;
+  impl_->baseline_overflow = 0.0;
   impl_->mutated_gr_indices.clear();
 
   last_dr_summary_ = {};
@@ -708,7 +798,10 @@ void IrtIncNativeAdapter::detach() {
   impl_->free_eco_gr_indices.clear();
   impl_->free_eco_gr_set.clear();
   impl_->eco_synthetic_nets.clear();
+  impl_->orig_pin_ap_by_name.clear();
+  impl_->orig_inst_state_by_name.clear();
   impl_->orig_gr_net_count = 0;
+  impl_->baseline_overflow = 0.0;
 }
 
 void IrtIncNativeAdapter::markDirtyNet(NetId net) {
@@ -767,8 +860,36 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters,
   std::unordered_set<NetId> touched;
   std::vector<std::pair<NetId, size_t>> routed_gr_indices;
   routed_gr_indices.reserve(batch.size());
+  // Exact pre-batch overflow snapshot for every edge touched by Step 1 (O(|dirty_edges|)).
+  std::unordered_map<uint64_t, std::pair<irt::GRWireEdgeId, double>> edge_ovf_before;
+  auto recordBeforeRipup = [&](const irt::GRNet& gnet, const irt::GRTree& tree) {
+    if (tree.wire_list.empty() && tree.via_list.empty()) return;
+    auto rec = [&](const irt::GRWireEdgeId& e) {
+      if (!grid.hasWireEdge(e)) return;
+      const uint64_t key = irt::grPackCoord(e.x, e.y, e.layer_idx);
+      edge_ovf_before.try_emplace(key, e, grid.getWireEdge(e).getOverflow());
+    };
+    gnet.visitUsage(grid, tree, rec, rec);
+  };
+  auto recordAfterCommit = [&](const irt::GRNet& gnet, const irt::GRTree& tree) {
+    if (tree.wire_list.empty() && tree.via_list.empty()) return;
+    auto rec = [&](const irt::GRWireEdgeId& e, double amt) {
+      if (!grid.hasWireEdge(e)) return;
+      const uint64_t key = irt::grPackCoord(e.x, e.y, e.layer_idx);
+      if (edge_ovf_before.contains(key)) return;
+      const auto& edge = grid.getWireEdge(e);
+      const double d_before = std::max(0.0, edge.getDemand() - amt);
+      edge_ovf_before.emplace(key, std::make_pair(e, std::max(0.0, d_before - edge.getUsableSupply())));
+    };
+    gnet.visitUsage(
+        grid, tree,
+        [&](const irt::GRWireEdgeId& e) { rec(e, 1.0); },
+        [&](const irt::GRWireEdgeId& e) { rec(e, params.via_demand); });
+  };
 
   // 1. Incrementally rip up, update GRPins, and reroute each dirty net on live iRT GRGridGraph
+  std::vector<std::pair<NetId, size_t>> pending_reroute;
+  pending_reroute.reserve(batch.size());
   for (NetId nid : batch) {
     impl_->ensureNetSlot(nid);
     int32_t gidx = impl_->net_to_gr_idx[nid];
@@ -778,6 +899,7 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters,
         auto& gnet = gr_nets[static_cast<size_t>(gidx)];
         irt::GRTree old_tree = gnet.release_tree();
         if (!old_tree.wire_list.empty() || !old_tree.via_list.empty()) {
+          recordBeforeRipup(gnet, old_tree);
           gnet.ripupUsage(grid, params, old_tree);
           if (gidx < static_cast<int32_t>(impl_->orig_gr_net_count)) {
             impl_->mutated_gr_indices.insert(gidx);
@@ -807,15 +929,21 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters,
           (gnet.get_origin_net() != nullptr && gnet.get_origin_net()->get_net_name() == cur_name);
       auto pins = impl_->buildGrPinsForDesignNet(design_, nid, grid, name_matches ? &gnet : nullptr);
       const bool has_tree = !gnet.get_tree().wire_list.empty() || !gnet.get_tree().via_list.empty();
+      // Same-GCell edits (such as cell resizes or sub-GCell nudges) preserve terminal GCells
+      // and can safely reuse the existing 3D trunk even on already-congested nets.
       const bool reuse = name_matches && has_tree && gnet.isClock() == design_.isClockNet(nid) &&
-                         sameTerminals(pins, gnet.get_pin_list()) && !gnet.hasOverflow(grid);
+                         sameTerminals(pins, gnet.get_pin_list());
       irt::GRTree old_tree = gnet.release_tree();
-      if (has_tree) gnet.ripupUsage(grid, params, old_tree);
+      if (has_tree) {
+        recordBeforeRipup(gnet, old_tree);
+        gnet.ripupUsage(grid, params, old_tree);
+      }
       if (reuse) {
         // The trunk is reusable, but pin identity, real coordinates, escape
         // exemptions and bbox-clipped stubs may have changed within a GCell.
         gnet.initFromPins(gnet.get_origin_net(), design_.isClockNet(nid), std::move(pins), grid);
         gnet.commitUsage(grid, params, old_tree);
+        recordAfterCommit(gnet, old_tree);
         gnet.set_tree(std::move(old_tree));
         touched.insert(nid);
         continue;
@@ -848,61 +976,261 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters,
       impl_->net_to_gr_idx[nid] = gidx;
     }
 
-    RTGR.incrementalRerouteNet(gr_nets[static_cast<size_t>(gidx)]);
-    if (gidx < static_cast<int32_t>(impl_->orig_gr_net_count)) {
-      impl_->mutated_gr_indices.insert(gidx);
-    }
-    routed_gr_indices.emplace_back(nid, static_cast<size_t>(gidx));
-    touched.insert(nid);
+    pending_reroute.emplace_back(nid, static_cast<size_t>(gidx));
   }
 
-  // 2. Bounded overflow rip-up & maze reroute on overflowing dirty nets,
-  //    plus bounded neighbor-net rip-up fallback if residual overflow (e.g. 0.5 via demand)
-  //    persists on saturated edges shared with non-dirty nets.
-  if (max_overflow_iters > 0 && grid.getTotalOverflow() > irt::GRParams::kEpsilon) {
-    for (uint32_t iter = 0; iter < max_overflow_iters; ++iter) {
-      std::vector<std::pair<NetId, size_t>> ovf;
-      for (const auto& [nid, gidx] : routed_gr_indices) {
-        if (gr_nets[gidx].hasOverflow(grid)) {
-          ovf.emplace_back(nid, gidx);
-        }
+  if (!pending_reroute.empty()) {
+    std::vector<size_t> reroute_gr_indices;
+    reroute_gr_indices.reserve(pending_reroute.size());
+    for (const auto& [nid, gidx] : pending_reroute) {
+      (void)nid;
+      reroute_gr_indices.push_back(gidx);
+    }
+    RTGR.incrementalRerouteNets(reroute_gr_indices);
+    // Accumulate exact newly-committed demand across the whole batch before snapshotting
+    // pre-batch edge overflow for edges that were untouched prior to Step 1.
+    std::unordered_map<uint64_t, std::pair<irt::GRWireEdgeId, double>> committed_amt;
+    auto accEdge = [&](const irt::GRWireEdgeId& e, double amt) {
+      if (!grid.hasWireEdge(e)) return;
+      const uint64_t key = irt::grPackCoord(e.x, e.y, e.layer_idx);
+      if (edge_ovf_before.contains(key)) return;
+      auto [it, ins] = committed_amt.emplace(key, std::make_pair(e, amt));
+      if (!ins) it->second.second += amt;
+    };
+    for (const auto& [nid, gidx] : pending_reroute) {
+      auto& routed_gnet = gr_nets[gidx];
+      const auto& tree = routed_gnet.get_tree();
+      if (!tree.wire_list.empty() || !tree.via_list.empty()) {
+        routed_gnet.visitUsage(
+            grid, tree,
+            [&](const irt::GRWireEdgeId& e) { accEdge(e, 1.0); },
+            [&](const irt::GRWireEdgeId& e) { accEdge(e, params.via_demand); });
       }
-      if (ovf.empty()) break;
-      grid.updateHistoryCost(0.5);
-      for (const auto& [nid, gidx] : ovf) {
-        RTGR.incrementalRerouteNet(gr_nets[gidx]);
-        touched.insert(nid);
+      if (gidx < impl_->orig_gr_net_count) {
+        impl_->mutated_gr_indices.insert(static_cast<int32_t>(gidx));
+      }
+      routed_gr_indices.emplace_back(nid, gidx);
+      touched.insert(nid);
+    }
+    for (const auto& [key, entry] : committed_amt) {
+      const auto& edge = grid.getWireEdge(entry.first);
+      const double d_before = std::max(0.0, edge.getDemand() - entry.second);
+      edge_ovf_before.emplace(key, std::make_pair(entry.first, std::max(0.0, d_before - edge.getUsableSupply())));
+    }
+  }
+
+  // 2. Baseline-aware, locally-scoped, bounded overflow rip-up & maze reroute.
+  //    Clean (baseline_overflow == 0) grids keep full overflow resolution; structurally
+  //    congested grids focus strictly on newly-worsened overflow above pre-batch baseline
+  //    with local history updates and early zero-progress termination.
+  if (max_overflow_iters > 0 && !routed_gr_indices.empty()) {
+    const bool congested_baseline = impl_->baseline_overflow > irt::GRParams::kEpsilon;
+    double cur_batch_ovf_delta = 0.0;
+    for (const auto& [key, entry] : edge_ovf_before) {
+      (void)key;
+      cur_batch_ovf_delta += grid.getWireEdge(entry.first).getOverflow() - entry.second;
+    }
+    bool any_dirty_overflow = false;
+    for (const auto& [nid, gidx] : routed_gr_indices) {
+      (void)nid;
+      if (gr_nets[gidx].hasOverflow(grid)) {
+        any_dirty_overflow = true;
+        break;
       }
     }
-    if (grid.getTotalOverflow() > irt::GRParams::kEpsilon) {
-      const uint32_t nb_iters = std::min<uint32_t>(max_overflow_iters, 6u);
-      constexpr size_t kMaxNeighborReroutesPerIter = 64;
-      for (uint32_t iter = 0; iter < nb_iters; ++iter) {
-        if (grid.getTotalOverflow() <= irt::GRParams::kEpsilon) break;
-        std::vector<std::pair<NetId, size_t>> nb_ovf;
-        const size_t n_slots = impl_->net_to_gr_idx.size();
-        for (size_t nid = 0; nid < n_slots && nb_ovf.size() < kMaxNeighborReroutesPerIter; ++nid) {
-          const int32_t gidx = impl_->net_to_gr_idx[nid];
-          if (gidx < 0 || static_cast<size_t>(gidx) >= gr_nets.size()) continue;
-          if (!design_.isNetAlive(static_cast<NetId>(nid)) ||
-              design_.isClockNet(static_cast<NetId>(nid))) {
-            continue;
+    const bool run_step2 =
+        any_dirty_overflow && (!congested_baseline || cur_batch_ovf_delta > irt::GRParams::kEpsilon);
+
+    if (run_step2) {
+      std::vector<irt::GRWireEdgeId> history_edges;
+      std::unordered_set<uint64_t> history_edge_keys;
+      auto bumpLocalHistory = [&](const std::vector<std::pair<NetId, size_t>>& active_nets,
+                                  double alpha) {
+        std::unordered_set<uint64_t> iter_seen;
+        auto bumpEdge = [&](const irt::GRWireEdgeId& e) {
+          if (!grid.hasWireEdge(e)) return;
+          const uint64_t k = irt::grPackCoord(e.x, e.y, e.layer_idx);
+          if (!iter_seen.insert(k).second) return;
+          auto& edge = grid.getWireEdge(e);
+          const double ovf = edge.getOverflow();
+          if (ovf > irt::GRParams::kEpsilon) {
+            edge.history_cost += alpha * ovf;
+            if (history_edge_keys.insert(k).second) {
+              history_edges.push_back(e);
+            }
           }
-          auto& gnet = gr_nets[static_cast<size_t>(gidx)];
-          if (gnet.isClock()) continue;
-          if (gnet.hasOverflow(grid)) {
-            nb_ovf.emplace_back(static_cast<NetId>(nid), static_cast<size_t>(gidx));
+        };
+        for (const auto& [nid, gidx] : active_nets) {
+          (void)nid;
+          const auto& gn = gr_nets[gidx];
+          gn.visitUsage(grid, gn.get_tree(), bumpEdge, bumpEdge);
+        }
+      };
+
+      const uint32_t dirty_iters =
+          congested_baseline ? std::min<uint32_t>(max_overflow_iters, 2u) : max_overflow_iters;
+      constexpr size_t kMaxCongestedDirtyPerIter = 64;
+      uint32_t zero_progress_iters = 0;
+
+      for (uint32_t iter = 0; iter < dirty_iters; ++iter) {
+        std::vector<std::pair<NetId, size_t>> ovf;
+        if (congested_baseline && routed_gr_indices.size() > kMaxCongestedDirtyPerIter) {
+          std::vector<std::tuple<double, NetId, size_t>> ranked;
+          ranked.reserve(routed_gr_indices.size());
+          for (const auto& [nid, gidx] : routed_gr_indices) {
+            const double net_ovf = gr_nets[gidx].getOverflow(grid, gr_nets[gidx].get_tree());
+            if (net_ovf > irt::GRParams::kEpsilon) {
+              ranked.emplace_back(net_ovf, nid, gidx);
+            }
+          }
+          if (ranked.size() > kMaxCongestedDirtyPerIter) {
+            std::partial_sort(ranked.begin(), ranked.begin() + kMaxCongestedDirtyPerIter,
+                              ranked.end(), [](const auto& a, const auto& b) {
+                                return std::get<0>(a) != std::get<0>(b)
+                                           ? std::get<0>(a) > std::get<0>(b)
+                                           : std::get<1>(a) < std::get<1>(b);
+                              });
+            ranked.resize(kMaxCongestedDirtyPerIter);
+          }
+          ovf.reserve(ranked.size());
+          for (const auto& [w, nid, gidx] : ranked) {
+            (void)w;
+            ovf.emplace_back(nid, gidx);
+          }
+        } else {
+          for (const auto& [nid, gidx] : routed_gr_indices) {
+            if (gr_nets[gidx].hasOverflow(grid)) {
+              ovf.emplace_back(nid, gidx);
+            }
           }
         }
-        if (nb_ovf.empty()) break;
-        grid.updateHistoryCost(0.5);
-        for (const auto& [nid, gidx] : nb_ovf) {
-          RTGR.incrementalRerouteNet(gr_nets[gidx]);
+        if (ovf.empty()) {
+          any_dirty_overflow = false;
+          break;
+        }
+        bumpLocalHistory(ovf, 0.5);
+        double iter_delta = 0.0;
+        for (const auto& [nid, gidx] : ovf) {
+          auto& gn = gr_nets[gidx];
+          const double before_c = committedTreeOverflowContribution(gn, grid, params, gn.get_tree());
+          RTGR.incrementalRerouteNet(gn);
+          const double after_c = committedTreeOverflowContribution(gn, grid, params, gn.get_tree());
+          iter_delta += (after_c - before_c);
           touched.insert(nid);
         }
+        cur_batch_ovf_delta += iter_delta;
+        if (congested_baseline && cur_batch_ovf_delta <= irt::GRParams::kEpsilon) {
+          break;
+        }
+        if (iter_delta >= -irt::GRParams::kEpsilon) {
+          ++zero_progress_iters;
+          if (congested_baseline || zero_progress_iters >= 2) break;
+        } else {
+          zero_progress_iters = 0;
+        }
+      }
+
+      // Bounded local neighbor fallback only when no speculative snapshot is active (so
+      // un-snapshotted collateral nets never break rollback), targeting only nets touching
+      // edges where this batch has unresolved overflow.
+      const bool need_neighbors =
+          impl_->snapshots.empty() &&
+          (congested_baseline ? (cur_batch_ovf_delta > 2.0) : any_dirty_overflow);
+      if (need_neighbors) {
+        const uint32_t nb_iters =
+            congested_baseline ? 1u : std::min<uint32_t>(max_overflow_iters, 6u);
+        const size_t max_nb_per_iter = congested_baseline ? 16u : 64u;
+        uint32_t nb_zero_progress = 0;
+
+        for (uint32_t iter = 0; iter < nb_iters; ++iter) {
+          std::unordered_set<uint64_t> target_edge_keys;
+          int32_t tx0 = std::numeric_limits<int32_t>::max();
+          int32_t ty0 = std::numeric_limits<int32_t>::max();
+          int32_t tx1 = std::numeric_limits<int32_t>::min();
+          int32_t ty1 = std::numeric_limits<int32_t>::min();
+          auto collectTarget = [&](const irt::GRWireEdgeId& e) {
+            if (!grid.hasWireEdge(e)) return;
+            const double cur_ovf = grid.getWireEdge(e).getOverflow();
+            if (cur_ovf <= irt::GRParams::kEpsilon) return;
+            const uint64_t key = irt::grPackCoord(e.x, e.y, e.layer_idx);
+            if (congested_baseline) {
+              auto it = edge_ovf_before.find(key);
+              if (it != edge_ovf_before.end() && cur_ovf <= it->second.second + irt::GRParams::kEpsilon) {
+                return;
+              }
+            }
+            if (target_edge_keys.insert(key).second) {
+              tx0 = std::min(tx0, e.x);
+              ty0 = std::min(ty0, e.y);
+              tx1 = std::max(tx1, e.x + 1);
+              ty1 = std::max(ty1, e.y + 1);
+            }
+          };
+          for (const auto& [nid, gidx] : routed_gr_indices) {
+            (void)nid;
+            const auto& gn = gr_nets[gidx];
+            gn.visitUsage(grid, gn.get_tree(), collectTarget, collectTarget);
+          }
+          if (target_edge_keys.empty()) break;
+
+          std::vector<std::pair<NetId, size_t>> nb_ovf;
+          nb_ovf.reserve(max_nb_per_iter);
+          const size_t n_slots = impl_->net_to_gr_idx.size();
+          for (size_t nid = 0; nid < n_slots && nb_ovf.size() < max_nb_per_iter; ++nid) {
+            const int32_t gidx = impl_->net_to_gr_idx[nid];
+            if (gidx < 0 || static_cast<size_t>(gidx) >= gr_nets.size()) continue;
+            if (!design_.isNetAlive(static_cast<NetId>(nid)) ||
+                design_.isClockNet(static_cast<NetId>(nid))) {
+              continue;
+            }
+            const auto& gnet = gr_nets[static_cast<size_t>(gidx)];
+            if (gnet.isClock()) continue;
+            if (!treeOverlapsBBox(gnet.get_tree(), tx0, ty0, tx1, ty1)) continue;
+            bool touches_target = false;
+            auto probe = [&](const irt::GRWireEdgeId& e) {
+              if (!touches_target &&
+                  target_edge_keys.contains(irt::grPackCoord(e.x, e.y, e.layer_idx))) {
+                touches_target = true;
+              }
+            };
+            gnet.visitUsage(grid, gnet.get_tree(), probe, probe);
+            if (touches_target) {
+              nb_ovf.emplace_back(static_cast<NetId>(nid), static_cast<size_t>(gidx));
+            }
+          }
+          if (nb_ovf.empty()) break;
+
+          bumpLocalHistory(nb_ovf, 0.5);
+          double iter_delta = 0.0;
+          for (const auto& [nid, gidx] : nb_ovf) {
+            auto& gn = gr_nets[gidx];
+            const double before_c = committedTreeOverflowContribution(gn, grid, params, gn.get_tree());
+            RTGR.incrementalRerouteNet(gn);
+            const double after_c = committedTreeOverflowContribution(gn, grid, params, gn.get_tree());
+            iter_delta += (after_c - before_c);
+            if (gidx < impl_->orig_gr_net_count) {
+              impl_->mutated_gr_indices.insert(static_cast<int32_t>(gidx));
+            }
+            touched.insert(nid);
+          }
+          cur_batch_ovf_delta += iter_delta;
+          if (congested_baseline ? (cur_batch_ovf_delta <= 2.0)
+                                 : (cur_batch_ovf_delta <= irt::GRParams::kEpsilon)) {
+            break;
+          }
+          if (iter_delta >= -irt::GRParams::kEpsilon) {
+            ++nb_zero_progress;
+            if (congested_baseline || nb_zero_progress >= 2) break;
+          } else {
+            nb_zero_progress = 0;
+          }
+        }
+      }
+
+      for (const auto& e : history_edges) {
+        grid.getWireEdge(e).history_cost = 0.0;
       }
     }
-    grid.clearHistoryCost();
   }
 
   // 3. Refresh cached RouteTree3D & optionally extract RC directly into TimingView
