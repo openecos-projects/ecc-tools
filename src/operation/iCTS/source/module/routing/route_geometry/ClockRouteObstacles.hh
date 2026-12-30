@@ -27,6 +27,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "Point.hh"
@@ -39,12 +41,25 @@ namespace icts {
 class ClockRouteObstacles
 {
  public:
+  enum class RouteStatus : std::uint8_t
+  {
+    kRouted,
+    kUnroutable,
+  };
+
+  struct RouteResult
+  {
+    RouteStatus status = RouteStatus::kUnroutable;
+    std::vector<Point<int>> points;
+
+    [[nodiscard]] auto routed() const -> bool { return status == RouteStatus::kRouted; }
+  };
+
   ClockRouteObstacles(std::vector<ClockWireRect> vertical_blocked, std::vector<ClockWireRect> horizontal_blocked, std::vector<ClockWireRect> via_blocked = {});
   ~ClockRouteObstacles();
 
   // The obstructions every later clock-route query of this process runs around; nullptr removes them.
-  // An optional macro_access obstacle set omits placement-HALO channel pinching for dedicated
-  // single-macro leaves while preserving all metal, saturated-bypass, via, and ROUTEHALO blocks.
+
   static auto install(std::shared_ptr<const ClockRouteObstacles> obstacles, std::shared_ptr<const ClockRouteObstacles> macro_access = nullptr) -> void;
   static auto installed() -> const ClockRouteObstacles*;
   static auto installedMacroAccess() -> const ClockRouteObstacles*;
@@ -62,6 +77,7 @@ class ClockRouteObstacles
   // The corner points of the shortest route from one point to the other, both included; two points
   // that differ in both coordinates connect in either bend order. A pin inside a region is reached
   // from the nearest edge of that region; a junction is not.
+  [[nodiscard]] auto routeResult(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> RouteResult;
   auto route(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> std::vector<Point<int>>;
 
  private:
@@ -71,6 +87,7 @@ class ClockRouteObstacles
   auto needsDoor(const Point<int>& point, bool is_pin) const -> bool;
   auto bendClear(const Point<int>& from, const Point<int>& to, bool horizontal_first) const -> bool;
   auto search(const Point<int>& from, const Point<int>& to) const -> std::vector<Point<int>>;
+  auto routeBetween(const Point<int>& start, const Point<int>& goal) const -> std::vector<Point<int>>;
 
   // Search keys preserve direction, since equal-length paths can tie differently.
   using DetourKey = std::array<int, 4U>;
@@ -91,5 +108,7 @@ auto ClockRouteLengthDbu(const Point<int>& from, const Point<int>& to, bool from
 auto ConnectClockRoute(ClockSteinerTree<>& tree, std::size_t parent_id, std::size_t child_id) -> bool;
 // Project shared Steiner junctions before routing any of their incident edges.
 auto RouteClockTree(const ClockSteinerTree<>& topology, bool dedicated_macro_leaf = false) -> ClockSteinerTree<>;
+
+auto RouteClockTree(const ClockSteinerTree<>& topology, const std::unordered_set<std::string>& macro_terminal_names) -> ClockSteinerTree<>;
 
 }  // namespace icts

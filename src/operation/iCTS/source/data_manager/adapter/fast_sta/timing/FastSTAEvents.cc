@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,123 @@ auto delta(const std::unordered_map<FastStaNodeId, double>& deltas, FastStaNodeI
 {
   const auto found = deltas.find(node);
   return found == deltas.end() ? 0.0 : found->second;
+}
+
+auto clockPoint(const FastStaContext& context, FastStaNodeId node_id, bool early, FastStaTransition edge) -> const FastStaTimingPoint*
+{
+  if (node_id >= context.nodes.size()) {
+    return nullptr;
+  }
+  const auto& states = early ? context.nodes.at(node_id).side().early_timing : context.nodes.at(node_id).side().late_timing;
+  for (const auto& point : states.values()) {
+    if (point.valid && point.launch_clock_transition == edge) {
+      return &point;
+    }
+  }
+  return nullptr;
+}
+
+auto commonPathPessimism(const FastStaContext& context, FastStaNodeId launch, FastStaNodeId capture, FastStaTransition edge) -> double
+{
+  if (launch >= context.nodes.size() || capture >= context.nodes.size()) {
+    return 0.0;
+  }
+  const auto parent = [&](FastStaNodeId id) -> unsigned long {
+    const auto* point = clockPoint(context, id, false, edge);
+    return point != nullptr && point->stage_input_node_id != id ? point->stage_input_node_id : kInvalidFastStaNodeId;
+  };
+  std::unordered_set<FastStaNodeId> ancestors;
+  ancestors.reserve(32U);
+  for (auto current = launch; current != kInvalidFastStaNodeId && current < context.nodes.size() && ancestors.insert(current).second;
+       current = parent(current)) {
+  }
+  auto left = capture;
+  std::unordered_set<FastStaNodeId> visited;
+  visited.reserve(32U);
+  while (left != kInvalidFastStaNodeId && left < context.nodes.size() && visited.insert(left).second && !ancestors.contains(left)) {
+    left = parent(left);
+  }
+  const bool found = left != kInvalidFastStaNodeId && left < context.nodes.size() && ancestors.contains(left);
+  const auto* early = clockPoint(context, left, true, edge);
+  const auto* late = clockPoint(context, left, false, edge);
+  return found && early != nullptr && late != nullptr ? std::max(0.0, late->arrival_ns - early->arrival_ns) : 0.0;
+}
+
+auto endpointDelay(const FastStaContext& context, FastStaNodeId node_id, bool early) -> double
+{
+  const auto found = context.endpoint_insertion_delay_ns.find(node_id);
+  return found == context.endpoint_insertion_delay_ns.end() ? 0.0 : found->second.at(early ? 0U : 1U);
+}
+
+auto deratedDataDelay(const FastStaContext& context, bool setup, FastStaTransition transition, double nominal) -> double
+{
+  const auto analysis = setup ? 1U : 0U;
+  const auto edge = transition == FastStaTransition::kRise ? 0U : 1U;
+  const auto factor = context.constraints.data_path_derate.at(analysis).at(edge);
+  return factor == 1.0 ? nominal : nominal + (factor - 1.0) * std::abs(nominal);
+}
+
+auto timingCheckName(const FastStaTimingCheck& check, bool setup) -> const char*
+{
+  if (check.asynchronous) {
+    return setup ? "recovery" : "removal";
+  }
+  return setup ? "setup" : "hold";
+}
+
+auto clockConstraintUncertainty(const FastStaContext& context, const FastStaTimingPoint& data, const FastStaTimingPoint& capture, bool setup) -> double
+{
+  const auto transitionMatches = [](SdcTransition selected, FastStaTransition edge) -> bool {
+    return selected == SdcTransition::kBoth || (selected == SdcTransition::kRise && edge == FastStaTransition::kRise)
+           || (selected == SdcTransition::kFall && edge == FastStaTransition::kFall);
+  };
+  double result = 0.0;
+  for (const auto& uncertainty : context.constraints.clock_uncertainties) {
+    if ((setup ? !uncertainty.setup : !uncertainty.hold) || !transitionMatches(uncertainty.from_transition, data.launch_clock_transition)
+        || !transitionMatches(uncertainty.to_transition, capture.launch_clock_transition)
+        || (!uncertainty.from_clocks.empty() && !uncertainty.from_clocks.contains(data.clockName()))
+        || (!uncertainty.to_clocks.empty() && !uncertainty.to_clocks.contains(capture.clockName()))) {
+      continue;
+    }
+    result = std::max(result, uncertainty.value_ns);
+  }
+  return result;
+}
+
+auto pinConstraintUncertainty(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& capture, bool setup) -> double
+{
+  if (check.data_node_id >= context.nodes.size()) {
+    return 0.0;
+  }
+  const auto& pin_name = context.nodes.at(check.data_node_id).name();
+  double result = 0.0;
+  for (const auto& uncertainty : context.constraints.pin_uncertainties) {
+    if (uncertainty.pin.name != pin_name || uncertainty.clock_name != capture.clockName()) {
+      continue;
+    }
+    const auto value = setup ? uncertainty.setup_ns : uncertainty.hold_ns;
+    if (value.has_value()) {
+      result = std::max(result, *value);
+    }
+  }
+  return result;
+}
+
+auto clockUncertainty(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
+                      bool setup) -> double
+{
+  double result = 0.0;
+  const auto* launch = FastStaConstraints::clock(context, data.clockName());
+  if (launch != nullptr) {
+    result = std::max(result, setup ? launch->setup_uncertainty_ns : launch->hold_uncertainty_ns);
+  }
+  const auto* target = FastStaConstraints::clock(context, capture.clockName());
+  if (target != nullptr) {
+    result = std::max(result, setup ? target->setup_uncertainty_ns : target->hold_uncertainty_ns);
+  }
+  result = std::max(result, clockConstraintUncertainty(context, data, capture, setup));
+  result = std::max(result, pinConstraintUncertainty(context, check, capture, setup));
+  return result;
 }
 
 // A Euclidean clock-period lattice avoids enumerating the common hyperperiod.
@@ -141,7 +259,7 @@ void FastStaGateBatch::observe(const Group& group, std::uint32_t ep, std::uint32
     return;
   }
   auto& state = it->second;
-  if (!state.key)
+  if (state.key == nullptr)
     state.id = groups.size() - 1;
   state.key = &it->first;
   state.status = status;
@@ -157,7 +275,7 @@ void FastStaGateBatch::observe(const Group& group, std::uint32_t ep, std::uint32
 
 void FastStaGateBatch::flush()
 {
-  const auto order = [](const Event& e) { return std::tuple{e.state->id, e.ck, e.edges}; };
+  const auto order = [](const Event& e) -> std::tuple<unsigned long, unsigned int, unsigned int> { return std::tuple{e.state->id, e.ck, e.edges}; };
   std::ranges::sort(events, {}, order);
   for (std::size_t i = 0; i < events.size();) {
     auto row = events[i++];
@@ -183,16 +301,16 @@ void FastStaGateBatch::flush()
       continue;
     }
     auto& saved = it->second.keys[it->second.cursor++];
-    if ((saved & ~std::uint64_t{3}) != word || (phase != Phase::kReference && (flags & ~saved))) {
-      reject((saved & ~std::uint64_t{3}) != word ? "key_mismatch" : "new_negative", *state.key, event, (flags & ~saved & 1U) ? 0 : 1);
+    if ((saved & ~std::uint64_t{3}) != word || (phase != Phase::kReference && ((flags & ~saved) != 0U))) {
+      reject((saved & ~std::uint64_t{3}) != word ? "key_mismatch" : "new_negative", *state.key, event, ((flags & ~saved & 1U) != 0U) ? 0 : 1);
     } else if (phase == Phase::kReference) {
       saved = word | flags;
     } else if (phase == Phase::kTrial && (saved & 3U) != flags) {
       recovered.emplace_back(&saved, flags);
     }
-    if (flags && phase == Phase::kReference)
+    if ((flags != 0U) && phase == Phase::kReference)
       it->second.negatives[it->second.cursor] = {row.raw, row.corrected};
-    if (flags && phase == Phase::kTrial) {
+    if ((flags != 0U) && phase == Phase::kTrial) {
       const auto base = it->second.negatives.find(it->second.cursor);
       if (base != it->second.negatives.end() && (row.raw < base->second[0] || row.corrected < base->second[1]))
         state.losses.push_back(event);
@@ -209,7 +327,7 @@ void FastStaGateBatch::flush()
 auto FastStaGateBatch::finish() -> bool
 {
   flush();
-  if (!valid || !count || !holds.empty()) {
+  if (!valid || (count == 0U) || !holds.empty()) {
     if (reason.empty())
       reason = holds.empty() && valid ? "key_mismatch" : "unmatched_holds";
     return false;
@@ -265,32 +383,44 @@ auto FastStaEvents::rule(const FastStaContext& context, const FastStaTimingCheck
     return result;
   const auto& sdc = context.constraints;
   for (const auto& declaration : sdc.clock_groups) {
-    if (declaration.type != SdcClockGroupType::kAsynchronous || from == to)
+    if (from == to)
       continue;
-    const auto group = [&](const auto& name) { return std::ranges::find_if(declaration.groups, [&](const auto& names) { return names.contains(name); }); };
+    const auto group
+        = [&](const auto& name) -> auto { return std::ranges::find_if(declaration.groups, [&](const auto& names) -> auto { return names.contains(name); }); };
     const auto a = group(from);
     const auto b = group(to);
     if (a == b || (declaration.groups.size() != 1U && (a == declaration.groups.end() || b == declaration.groups.end())))
       continue;
-    if (!declaration.allow_paths)
-      return {.exempt = true, .budget = {}, .status = "asynchronous"};
+    if (!declaration.allow_paths) {
+      const auto* const status = declaration.type == SdcClockGroupType::kAsynchronous ? "asynchronous" : "exclusive_clock_group";
+      return {.exempt = true, .budget = {}, .status = status};
+    }
     result.status = "allow_paths";
   }
-  const auto matches = [&](const auto& objects, const auto& name) {
-    return !objects.empty()
-           && std::ranges::all_of(objects, [&](const auto& ref) { return ref.kind == SdcObjectKind::kClock && FastStaConstraints::clock(context, ref.name); })
-           && std::ranges::any_of(objects, [&](const auto& ref) { return ref.name == name; });
+  const auto matches = [&](const auto& objects, FastStaNodeId node_id, const auto& name) -> auto {
+    return objects.empty() || std::ranges::any_of(objects, [&](const auto& ref) -> auto {
+             return ref.kind == SdcObjectKind::kClock ? ref.name == name && FastStaConstraints::clock(context, ref.name)
+                                                      : FastStaConstraints::matches(context, ref, node_id);
+           });
   };
   const bool setup = check.kind == FastStaTimingCheckKind::kSetup;
   for (std::size_t i = 0; i < sdc.path_exceptions.size(); ++i) {
     const auto& ex = sdc.path_exceptions[i];
     if (ex.probe || !ex.through.empty() || !(setup ? ex.setup : ex.hold) || !(transition == FastStaTransition::kRise ? ex.rise : ex.fall)
         || !FastStaConstraints::transitionMatches(ex.from_transition, data.launch_clock_transition)
-        || !FastStaConstraints::transitionMatches(ex.to_transition, capture.launch_clock_transition) || !matches(ex.from_objects, from)
-        || !matches(ex.to_objects, to))
+        || !FastStaConstraints::transitionMatches(ex.to_transition, capture.launch_clock_transition) || !matches(ex.from_objects, data.launch_node_id, from)
+        || !matches(ex.to_objects, check.data_node_id, to))
       continue;
-    if (ex.type == SdcExceptionType::kFalsePath && !setup && !ex.setup)
-      return {.exempt = true, .budget = {}, .index = i + 1, .status = "false_path_hold"};
+    if (ex.type == SdcExceptionType::kFalsePath)
+      return {.exempt = true, .budget = {}, .cycle_adjustment_ns = 0.0, .index = i + 1, .status = setup ? "false_path_setup" : "false_path_hold"};
+    if (ex.type == SdcExceptionType::kMulticycle) {
+      const auto multiplier = setup ? ex.setup_multiplier : ex.hold_multiplier;
+      if (multiplier && *multiplier > 0) {
+        const auto period = FastStaConstraints::period(context, capture.clockName());
+        const auto adjustment = setup ? static_cast<double>(*multiplier - 1) * period : -static_cast<double>(*multiplier) * period;
+        result.cycle_adjustment_ns = setup ? std::max(result.cycle_adjustment_ns, adjustment) : std::min(result.cycle_adjustment_ns, adjustment);
+      }
+    }
     if (ex.type == SdcExceptionType::kMaxDelay && setup && ex.ignore_clock_latency && std::isfinite(ex.delay_ns)
         && (!result.budget || ex.delay_ns < *result.budget))
       result = {.budget = ex.delay_ns, .index = i + 1, .status = "max_delay_ignore_clock_latency"};
@@ -304,16 +434,21 @@ auto FastStaEvents::sameTag(const FastStaTimingPoint& lhs, const FastStaTimingPo
 }
 
 auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
-                            double requirement_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas, std::optional<double> budget)
-    -> RelationTiming
+                            double requirement_ns, double cycle_adjustment_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas,
+                            std::optional<double> budget) -> RelationTiming
 {
   const auto setup = check.kind == FastStaTimingCheckKind::kSetup;
+  const auto launch_clock_arrival = data.launch_clock_arrival_ns + endpointDelay(context, data.launch_clock_node_id, !setup);
+  const auto capture_clock_arrival = capture.arrival_ns + endpointDelay(context, check.clock_node_id, setup);
+  const auto uncertainty = clockUncertainty(context, check, data, capture, setup);
+  const auto effective_requirement = requirement_ns + uncertainty;
+  const auto crpr = commonPathPessimism(context, data.launch_clock_node_id, check.clock_node_id, data.launch_clock_transition);
   const auto launch_period = FastStaConstraints::period(context, data.clockName());
   const auto capture_period = FastStaConstraints::period(context, capture.clockName());
   const auto launch_phase = FastStaConstraints::phase(context, data.clockName(), data.launch_clock_transition);
   if (budget) {
-    const double delay = data.arrival_ns - launch_phase - data.launch_clock_arrival_ns;
-    return {delay, *budget - requirement_ns, *budget - delay - requirement_ns, 0.0};
+    const double delay = deratedDataDelay(context, setup, data.launch_clock_transition, data.arrival_ns - launch_phase - launch_clock_arrival);
+    return {delay, *budget - effective_requirement, *budget - delay - effective_requirement, 0.0};
   }
   const auto capture_phase = FastStaConstraints::phase(context, capture.clockName(), capture.launch_clock_transition);
   const auto lattice = periodLattice(launch_period, capture_period);
@@ -324,6 +459,7 @@ auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCh
   if (!setup) {
     separation -= lattice;
   }
+  separation += cycle_adjustment_ns;
   // Select the earliest non-negative pair on both actual event trains.  This
   // retains the launch-cycle shift for generated and inverted checks, instead
   // of reporting equivalent slack at a fictitious negative capture event.
@@ -339,10 +475,13 @@ auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCh
     capture_event += capture_period;
     launch_event = capture_event - separation;
   }
-  auto arrival = data.arrival_ns + launch_event - launch_phase;
-  auto required = launch_event + separation + capture.arrival_ns + delta(clock_deltas, check.clock_node_id) + (setup ? -requirement_ns : requirement_ns);
-  return {arrival, required, setup ? required - arrival : arrival - required,
-          (setup ? 1.0 : -1.0) * (data.launch_clock_arrival_ns - capture.arrival_ns - delta(clock_deltas, check.clock_node_id))};
+  const auto data_delay = deratedDataDelay(context, setup, data.launch_clock_transition, data.arrival_ns - launch_phase - launch_clock_arrival);
+  auto arrival = launch_event + launch_clock_arrival + data_delay;
+  auto required
+      = launch_event + separation + capture_clock_arrival + delta(clock_deltas, check.clock_node_id) + (setup ? -effective_requirement : effective_requirement);
+  const auto slack = setup ? required - arrival : arrival - required;
+  return {arrival, required, slack + crpr,
+          (setup ? 1.0 : -1.0) * (launch_clock_arrival - capture_clock_arrival - delta(clock_deltas, check.clock_node_id)) - crpr};
 }
 
 auto FastStaEvents::relationIdentity(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition,
@@ -353,7 +492,7 @@ auto FastStaEvents::relationIdentity(const FastStaContext& context, const FastSt
   const auto launch_clock_pin = data.launch_clock_node_id < context.nodes.size() ? context.nodes[data.launch_clock_node_id].name() : std::string{};
   const auto& endpoint_name = context.nodes.at(check.data_node_id).name();
   const auto edge_name = [](FastStaTransition edge) -> const char* { return edge == FastStaTransition::kRise ? "rise" : "fall"; };
-  const auto check_name = check.asynchronous ? (setup ? "recovery" : "removal") : (setup ? "setup" : "hold");
+  const auto* const check_name = timingCheckName(check, setup);
   const std::string_view prefix = check.clock_gating ? "gating_" : "";
   const auto clock_pin_name = check.output_delay ? std::string{} : context.nodes.at(check.clock_node_id).name();
   const std::string_view fields[] = {data.clockName(),
@@ -397,7 +536,7 @@ auto FastStaEvents::relation(const FastStaContext& context, const FastStaTimingC
   const auto exception = rule(context, check, transition, data, capture);
   if (exception.exempt)
     return std::nullopt;
-  const auto timing = measure(context, check, data, capture, requirement_ns, clock_deltas, exception.budget);
+  const auto timing = measure(context, check, data, capture, requirement_ns, exception.cycle_adjustment_ns, clock_deltas, exception.budget);
   return FastStaTimingRelationFact{
       .relation_id = relationIdentity(context, check, transition, data, capture),
       .launch_pin_name = context.nodes.at(data.launch_node_id).name(),

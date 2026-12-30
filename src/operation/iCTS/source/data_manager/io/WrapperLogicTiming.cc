@@ -66,13 +66,12 @@
 #include "Type.hh"
 #include "Wrapper.hh"
 #include "WrapperLayerCap.hh"
+#include "WrapperLogicTimingHelpers.hh"
 #include "dm_config.h"
 #include "idm.h"
 #include "liberty/Lib.hh"
-
 namespace icts {
 namespace {
-
 template <typename Item, typename Less>
 void sortTimingInput(std::vector<Item>& items, int workers, Less less)
 {
@@ -318,7 +317,8 @@ auto buildNetWireModel(const WrapperSignalRoutingAuthority& routing_authority, i
   if (locations.size() == 2U) {
     append_segment(locations.front().first, locations.front().second, locations.back().first, locations.back().second);
   } else if (locations.size() > 2U) {
-    if (!VisitRootedFluteEdges(locations, append_segment) || !valid_wirelength) {
+    const auto flute_locations = MakeFluteCoordinates(locations);
+    if (!VisitRootedFluteEdges(flute_locations, append_segment) || !valid_wirelength) {
       return false;
     }
   }

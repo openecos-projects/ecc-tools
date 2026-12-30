@@ -95,23 +95,29 @@ auto compressBase62(std::uint64_t value) -> std::string
 
 auto getThreadId() -> std::string
 {
-  const auto value = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-  return compressBase62(value);
+  thread_local const std::string id = []() -> std::string {
+    const auto value = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    return compressBase62(value);
+  }();
+  return id;
 }
 
 auto getSourceName(LogLevel log_level, Loc location) -> std::string
 {
-  std::filesystem::path file_path(location.file_name());
+  std::string_view file_path(location.file_name());
   if (log_level == LogLevel::kError) {
+    std::filesystem::path path(file_path);
     std::error_code error_code;
-    const auto absolute_path = std::filesystem::absolute(file_path, error_code);
+    const auto absolute_path = std::filesystem::absolute(path, error_code);
     if (!error_code) {
-      file_path = absolute_path;
+      return absolute_path.string() + ":" + std::to_string(location.line());
     }
-  } else {
-    file_path = file_path.filename();
   }
-  return file_path.string() + ":" + std::to_string(location.line());
+  const auto slash = file_path.find_last_of("/\\");
+  if (slash != std::string_view::npos) {
+    file_path.remove_prefix(slash + 1U);
+  }
+  return std::string(file_path) + ":" + std::to_string(location.line());
 }
 
 }  // namespace
@@ -198,11 +204,40 @@ void Logger::printLogFilePath()
 
 void Logger::writeLog(LogLevel log_level, Loc location, const std::string& message)
 {
-  const auto prefix = std::string{"[CTS "} + getTimestamp() + " " + getThreadId() + " " + getSourceName(log_level, location) + " ";
-  const auto suffix = std::string{" "} + location.function_name() + "] " + message + "\n";
-  const auto level_name = std::string{getLevelName(log_level)};
-  const auto plain_log = prefix + level_name + suffix;
-  const auto color_log = prefix + getLevelColor(log_level) + level_name + kColorEnd + suffix;
+  const auto timestamp = getTimestamp();
+  const auto thread_id = getThreadId();
+  const auto source = getSourceName(log_level, location);
+  const auto level_name = std::string_view(getLevelName(log_level));
+  std::string prefix;
+  prefix.reserve(32U + timestamp.size() + thread_id.size() + source.size());
+  prefix.append("[CTS ");
+  prefix.append(timestamp);
+  prefix.push_back(' ');
+  prefix.append(thread_id);
+  prefix.push_back(' ');
+  prefix.append(source);
+  prefix.push_back(' ');
+
+  std::string suffix;
+  suffix.reserve(4U + std::char_traits<char>::length(location.function_name()) + message.size());
+  suffix.append(" ");
+  suffix.append(location.function_name());
+  suffix.append("] ");
+  suffix.append(message);
+  suffix.push_back('\n');
+
+  std::string plain_log;
+  plain_log.reserve(prefix.size() + level_name.size() + suffix.size());
+  plain_log.append(prefix);
+  plain_log.append(level_name);
+  plain_log.append(suffix);
+  std::string color_log;
+  color_log.reserve(prefix.size() + level_name.size() + suffix.size() + 16U);
+  color_log.append(prefix);
+  color_log.append(getLevelColor(log_level));
+  color_log.append(level_name);
+  color_log.append(kColorEnd);
+  color_log.append(suffix);
 
   std::scoped_lock lock(_state_mutex);
   if (_log_file.is_open()) {

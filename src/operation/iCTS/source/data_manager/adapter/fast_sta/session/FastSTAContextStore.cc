@@ -163,7 +163,9 @@ FastStaContextStore::ClockTopologyState::ClockTopologyState(const FastStaContext
       has_reconvergent_clock_cells(context.has_reconvergent_clock_cells),
       clock_overlay_membership(context.clock_overlay_membership),
       clock_scopes(context.clock_scopes),
-      active_clock_scope_index(context.active_clock_scope_index)
+      active_clock_scope_index(context.active_clock_scope_index),
+      clock_tags_by_node(context.clock_tags_by_node),
+      endpoint_insertion_delay_ns(context.endpoint_insertion_delay_ns)
 {
 }
 
@@ -241,6 +243,8 @@ void FastStaContextStore::ClockTopologyState::swap(FastStaContext& context)
   std::swap(clock_overlay_membership, context.clock_overlay_membership);
   std::swap(clock_scopes, context.clock_scopes);
   std::swap(active_clock_scope_index, context.active_clock_scope_index);
+  std::swap(clock_tags_by_node, context.clock_tags_by_node);
+  std::swap(endpoint_insertion_delay_ns, context.endpoint_insertion_delay_ns);
 }
 
 FastStaContextStore::TimingEditState::TimingEditState(FastStaContext& context, const FastStaDirtyRegion* region, bool preserve_power,
@@ -294,6 +298,7 @@ FastStaContextStore::TimingEditState::TimingEditState(FastStaContext& context, c
 
 void FastStaContextStore::TimingEditState::swap(FastStaContext& context)
 {
+  context.scoped_view_cache.invalidate();
   if (cold_state != nullptr) {
     std::swap(context, *cold_state);
     return;
@@ -349,6 +354,7 @@ void FastStaContextStore::ContextTransaction::activate(FastStaContext& context, 
   if (pending == pending_active) {
     return;
   }
+  context.scoped_view_cache.invalidate();
   if (pending) {
     for (auto& edit : edits) {
       edit.swap(context);

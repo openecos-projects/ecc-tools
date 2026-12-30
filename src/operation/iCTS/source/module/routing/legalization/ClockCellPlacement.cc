@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "ClockPlacementCacheDetails.hh"
+#include "ClockPlacementGeometry.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
@@ -70,9 +71,12 @@ auto CollectGeneratedBindings(const Design& design, CellBindings& bindings) -> C
       if (arc.origin != ClockPropagationOrigin::kSynthesized)
         continue;
       auto* inst = arc.inst;
-      if (arc.kind != ClockPropagationKind::kBuffer || inst == nullptr || !inst->is_buffer() || arc.input_pin == nullptr || arc.output_pin == nullptr
-          || inst->get_pins().size() != 2U || arc.input_pin->get_inst() != inst || arc.output_pin->get_inst() != inst
-          || arc.input_pin->get_type() != PinType::kIn || arc.output_pin->get_type() != PinType::kOut || design.findInst(inst->get_name()) != inst
+      const bool generated_stage = arc.kind == ClockPropagationKind::kBuffer || arc.kind == ClockPropagationKind::kInverter;
+      const bool matching_type = (arc.kind == ClockPropagationKind::kBuffer && inst != nullptr && inst->is_buffer())
+                                 || (arc.kind == ClockPropagationKind::kInverter && inst != nullptr && inst->is_inverter());
+      if (!generated_stage || !matching_type || arc.input_pin == nullptr || arc.output_pin == nullptr || inst->get_pins().size() != 2U
+          || arc.input_pin->get_inst() != inst || arc.output_pin->get_inst() != inst || arc.input_pin->get_type() != PinType::kIn
+          || arc.output_pin->get_type() != PinType::kOut || design.findInst(inst->get_name()) != inst
           || design.findPin(Design::getPinFullName(arc.input_pin)) != arc.input_pin || design.findPin(Design::getPinFullName(arc.output_pin)) != arc.output_pin)
         return {.failure_reason = "clock_cell_generated_binding_invalid"};
       const auto [found, inserted] = bindings.emplace(inst->get_name(), CellBinding{inst, arc.input_pin, arc.output_pin});
@@ -265,11 +269,6 @@ namespace {
 using Placement = LocalLegalization::CellPlacement;
 using Request = LocalLegalization::CellRequest;
 
-auto positiveOverlap(const Rect<int>& a, const Rect<int>& b) -> bool
-{
-  return a.get_min_x() < b.get_max_x() && b.get_min_x() < a.get_max_x() && a.get_min_y() < b.get_max_y() && b.get_min_y() < a.get_max_y();
-}
-
 }  // namespace
 
 namespace {
@@ -363,7 +362,7 @@ struct RowSlots
     std::vector<Rect<int>> obstacles;
     for (const auto* cell : cache.nearby(wrapper, window)) {
       const auto& box = cell->bounds;
-      if (!positiveOverlap(box, window)) {
+      if (!positivePlacementOverlap(box, window)) {
         continue;
       }
       if (box.get_min_y() != y || box.get_max_y() != top || cell->origin != box.get_lower_left() || box.get_min_x() < row.origin.get_x()
@@ -385,10 +384,10 @@ struct RowSlots
     const auto distance
         = std::abs(int64_t{output.get_x()} - request.desired_output.get_x()) + std::abs(int64_t{output.get_y()} - request.desired_output.get_y());
     const Rect<int> footprint(inserted.origin, inserted.origin + Point<int>{width, slot.geometry.height_dbu});
-    const auto blocked = [&](const Rect<int>& box) {
+    const auto blocked = [&](const Rect<int>& box) -> bool {
       return box.get_min_x() < window.get_min_x() || box.get_max_x() > window.get_max_x()
-             || std::ranges::any_of(obstacles, [&](const auto& b) { return positiveOverlap(box, b); })
-             || std::ranges::any_of(input.blockages, [&](const auto& b) { return positiveOverlap(box, b.bounds); });
+             || std::ranges::any_of(obstacles, [&](const auto& b) -> bool { return positivePlacementOverlap(box, b); })
+             || std::ranges::any_of(input.blockages, [&](const auto& b) -> bool { return positivePlacementOverlap(box, b.bounds); });
     };
     if (distance >= limit || conflicts(inserted) || blocked(footprint)) {
       return std::nullopt;

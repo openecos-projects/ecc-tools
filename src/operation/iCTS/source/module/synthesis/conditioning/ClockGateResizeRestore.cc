@@ -6,6 +6,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -26,19 +27,14 @@
 #include "synthesis/realization/BufferInsertion.hh"
 #include "synthesis/realization/ClockLayoutProjection.hh"
 #include "synthesis/realization/ClockNetlistOps.hh"
-
 namespace icts {
-
 namespace detail {
-
 auto shouldRestoreBufferedBaseline(bool replaces_buffered, bool original_electrically_illegal, bool root_present, std::optional<double> max_cap_pf,
                                    double load_cap_pf) -> bool
 {
   return !replaces_buffered || original_electrically_illegal || !root_present || !max_cap_pf || load_cap_pf > *max_cap_pf;
 }
-
 }  // namespace detail
-
 auto ClockGateResize::detachSynthesizedSubtree(Design& draft, Clock& owner, Net& root) -> std::map<std::string, std::vector<std::string>>
 {
   std::vector<Net*> pending_nets{&root};
@@ -96,9 +92,7 @@ auto ClockGateResize::detachSynthesizedSubtree(Design& draft, Clock& owner, Net&
     draft.removeInst(inst);
   return preserved_loads;
 }
-
 namespace {
-
 auto makeBaselineObject(ClockBuildResult& recovered, const ClockGateResizeBaseline::Branch& branch, const Point<int>& root_origin) -> Pin*
 {
   const auto origin = root_origin + branch.origin;
@@ -112,12 +106,12 @@ auto makeBaselineObject(ClockBuildResult& recovered, const ClockGateResizeBaseli
   }
   return buffer.input_pin;
 }
-
 auto connectBaselinePins(const ClockGateResizeBaseline::Connection& plan, const std::map<std::string, Pin*>& inputs, Design& draft, Net* root,
                          ClockBuildResult& recovered) -> std::optional<std::string>
 {
-  const auto connect = [&](const auto& names) {
+  const auto connect = [&](const auto& names) -> auto {
     std::vector<Pin*> pins;
+    pins.reserve(names.size());
     for (const auto& name : names)
       pins.push_back(inputs.contains(name) ? inputs.at(name) : draft.findPin(name));
     return pins;
@@ -134,21 +128,19 @@ auto connectBaselinePins(const ClockGateResizeBaseline::Connection& plan, const 
   }
   return std::nullopt;
 }
-
 }  // namespace
-
 auto ClockGateResize::restoreBaseline(Design& draft, ClockLayout& projection, const ClockGateResizeBaseline::Connection& plan) -> std::optional<std::string>
 {
   auto* root = draft.findNet(plan.net);
   const auto clocks = draft.get_clocks();
-  const auto owner = std::ranges::find_if(
-      clocks, [&](const auto* clock) { return clock != nullptr && clock->get_clock_name() == plan.clock && clock->get_clock_net_name() == plan.source; });
+  const auto owner = std::ranges::find_if(clocks, [&](const auto* clock) -> auto {
+    return clock != nullptr && clock->get_clock_name() == plan.clock && clock->get_clock_net_name() == plan.source;
+  });
   if (root == nullptr || root->get_driver() == nullptr || owner == clocks.end())
     return "baseline owner or driver: " + plan.net;
-
   const auto preserved_loads = detachSynthesizedSubtree(draft, **owner, *root);
   auto& layout_clock = projection.get_clocks().at(static_cast<std::size_t>(owner - clocks.begin()));
-  std::erase_if(layout_clock.nets, [&](const auto& net) { return preserved_loads.contains(net.net_name); });
+  std::erase_if(layout_clock.nets, [&](const auto& net) -> auto { return preserved_loads.contains(net.net_name); });
   ClockBuildResult recovered;
   auto& out = recovered.output;
   out.tree_output.root_net = root;
@@ -159,13 +151,12 @@ auto ClockGateResize::restoreBaseline(Design& draft, ClockLayout& projection, co
   }
   if (const auto failure = connectBaselinePins(plan, inputs, draft, root, recovered); failure.has_value())
     return failure;
-
   ClockLayoutProjection::merge(
       projection, ClockLayoutProjection::makeMergeDomainLayout(**owner, static_cast<std::size_t>(owner - clocks.begin()), SinkDomainKind::kRegular, recovered));
   if (!out.inserted_insts.empty() || !out.inserted_pins.empty() || !out.inserted_nets.empty()) {
     std::vector<ClockPropagationArc> attach_arcs;
     for (const auto& arc : out.propagation_arcs) {
-      if (std::ranges::any_of(out.inserted_insts, [&](const auto& inst) { return inst.get() == arc.inst; }))
+      if (std::ranges::any_of(out.inserted_insts, [&](const auto& inst) -> auto { return inst.get() == arc.inst; }))
         attach_arcs.push_back(arc);
     }
     if (!ClockNetlistOps::attachInsertedObjects({&draft, *owner, &out.inserted_insts, &out.inserted_pins, &out.inserted_nets, &attach_arcs}))
@@ -173,9 +164,7 @@ auto ClockGateResize::restoreBaseline(Design& draft, ClockLayout& projection, co
   }
   return std::nullopt;
 }
-
 using ResizeMasterCache = std::map<std::tuple<std::string, std::string, std::string>, std::vector<std::string>>;
-
 auto collectMember(const Design& design, const Wrapper& wrapper, const ClockPropagationArc& arc, bool gate, std::map<std::string_view, std::size_t>& rejections)
     -> std::optional<PreexistingInstEdit>
 {
@@ -221,7 +210,6 @@ auto collectMember(const Design& design, const Wrapper& wrapper, const ClockProp
   }
   return edit;
 }
-
 auto ClockGateResize::prepare(Design& design, Wrapper& wrapper, std::span<const ClockPropagationArc> arcs) -> std::map<std::string, Choices>
 {
   std::map<std::string, Choices> choices;
@@ -229,7 +217,7 @@ auto ClockGateResize::prepare(Design& design, Wrapper& wrapper, std::span<const 
   ResizeMasterCache cache;
   std::vector<PreexistingInstEdit> preload;
   for (const auto& arc : arcs) {
-    if (arc.kind != ClockPropagationKind::kClockGate || !arc.inst) {
+    if (arc.kind != ClockPropagationKind::kClockGate || (arc.inst == nullptr)) {
       continue;
     }
     auto edit = collectMember(design, wrapper, arc, true, rejected);
@@ -258,10 +246,8 @@ auto ClockGateResize::prepare(Design& design, Wrapper& wrapper, std::span<const 
   CTSLOG.info(Loc::current(), "Clock gate construction: eligible=", choices.size(), ", families=", cache.size(), ", alternatives=", count);
   return choices;
 }
-
 using SourceScore = std::tuple<double, double, double, double>;
 using SourceProposal = std::pair<PreexistingInstEdit, clustering::SourceTiming>;
-
 struct SourceCandidateSearch
 {
   std::optional<SourceScore> best;
@@ -271,7 +257,6 @@ struct SourceCandidateSearch
   std::vector<SourceProposal> buffered;
   std::map<int, std::optional<std::vector<PreexistingInstEdit>>> poses;
 };
-
 struct BufferedSourceEvaluation
 {
   std::optional<ClockBuildResult> result;
@@ -279,7 +264,6 @@ struct BufferedSourceEvaluation
   clustering::SourceTiming selected;
   ClockGateResizeBaseline::Connection connection;
 };
-
 auto searchSourceCandidates(Design& design, Clock& clock, Wrapper& wrapper, ClockPlacementCache& placement, const Config& config, const FastSTA& sta,
                             FastStaContextId context, const ClockGateResize::Choices& choices, const ScopedElectricalLimits& limits,
                             clustering::ClusterSynthInput& input, const RouteEstimator& routing, const PreexistingInstEdit& edit,
@@ -287,7 +271,7 @@ auto searchSourceCandidates(Design& design, Clock& clock, Wrapper& wrapper, Cloc
     -> SourceCandidateSearch
 {
   SourceCandidateSearch result;
-  const auto score = [&](const auto& metrics, double displacement) {
+  const auto score = [&](const auto& metrics, double displacement) -> auto {
     const auto& cell = *input.source.liberty;
     const double reference = input.timing ? input.timing->referenceSlew().front() : 0.0;
     const auto excess = std::max(0.0, metrics.source_slew_ns - reference) / input.max_slew_ns;
@@ -335,7 +319,7 @@ auto searchSourceCandidates(Design& design, Clock& clock, Wrapper& wrapper, Cloc
     trial.cap_limit_pf = trial.electrical.cap_pf.value_or(input.max_cap_pf);
     const auto direct = clustering::ClusterSynthesizer::directClosure(input, routing);
     if (!direct) {
-      if (!result.best && input.defer_connections && drivers && !drivers->empty())
+      if (!result.best && input.defer_connections && (drivers != nullptr) && !drivers->empty())
         result.buffered.emplace_back(candidate, trial);
       continue;
     }
@@ -350,7 +334,6 @@ auto searchSourceCandidates(Design& design, Clock& clock, Wrapper& wrapper, Cloc
     result.selected = source;
   return result;
 }
-
 auto evaluateBufferedSource(Clock& clock, clustering::ClusterSynthInput& input, const RouteEstimator& routing, const SourceCandidateSearch& candidates,
                             const clustering::SourceTiming& source, clustering::ClusterSynthMetrics* delivered, clustering::DriverAnchorPullStats* pulls)
     -> BufferedSourceEvaluation
@@ -360,7 +343,6 @@ auto evaluateBufferedSource(Clock& clock, clustering::ClusterSynthInput& input, 
     return evaluation;
   if (!source.liberty)
     return evaluation;
-
   auto trial = input;
   Net preview(input.root_net->get_name());
   const auto* pin = input.root_net->get_driver();
@@ -380,7 +362,7 @@ auto evaluateBufferedSource(Clock& clock, clustering::ClusterSynthInput& input, 
     evaluation.result = std::move(initial);
     return evaluation;
   }
-  const auto capture_original = [&]() {
+  const auto capture_original = [&]() -> void {
     evaluation.connection.clock = clock.get_clock_name();
     evaluation.connection.source = clock.get_clock_net_name();
     evaluation.connection.net = input.root_net->get_name();
@@ -409,10 +391,9 @@ auto evaluateBufferedSource(Clock& clock, clustering::ClusterSynthInput& input, 
     capture_original();
   if (evaluation.winner)
     return evaluation;
-
   evaluation.connection.replaces_buffered = true;
   capture_original();
-  const auto price = [&](const SourceProposal& proposal) {
+  const auto price = [&](const SourceProposal& proposal) -> std::tuple<double, double, double> {
     const auto& drive = proposal.second;
     if (!drive.liberty)
       return std::tuple{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
@@ -430,16 +411,16 @@ auto evaluateBufferedSource(Clock& clock, clustering::ClusterSynthInput& input, 
   if (!drive.liberty)
     return evaluation;
   evaluation.result = std::move(initial);
-  if (delivered)
+  if (delivered != nullptr)
     *delivered = reference;
-  if (pulls)
+  if (pulls != nullptr)
     *pulls = stats;
   trial.source = drive;
   output.set_location(drive.point);
   clustering::ClusterSynthMetrics metrics;
   auto build = clustering::ClusterSynthesizer::build(trial, &metrics, &stats);
   build.output.tree_output.root_net = input.root_net;
-  const auto rank = [](const auto& tree, const auto& tree_metrics, const auto& cell) {
+  const auto rank = [](const auto& tree, const auto& tree_metrics, const auto& cell) -> auto {
     return std::tuple{tree_metrics.max_generated_depth, tree.output.inserted_insts.size(),
                       (tree_metrics.buffer_area_um2 + cell.area_um2) * (tree_metrics.arrival_max_ns + tree_metrics.source_slew_ns), cell.input_cap_pf};
   };
@@ -449,21 +430,20 @@ auto evaluateBufferedSource(Clock& clock, clustering::ClusterSynthInput& input, 
     evaluation.winner = challenger.first;
     evaluation.selected = drive;
     const double slew_limit = std::min(input.max_slew_ns, UsableElectricalLimit(source.liberty->output_slew_limit_ns).value_or(input.max_slew_ns));
-    const auto legal_at_input_slew = [&](const EdgeValues& input_slew) {
+    const auto legal_at_input_slew = [&](const EdgeValues& input_slew) -> bool {
       const auto wave = StageTimingModel::evaluateDriver(*source.liberty, input_slew, metrics.source_load_pf, FastStaAnalysisKind::kLate);
       return wave && wave->acceptsSlew(source.electrical.slew_ns, slew_limit);
     };
     evaluation.connection.original_electrically_illegal
         = metrics.source_load_pf > source.cap_limit_pf || !legal_at_input_slew(source.slew_ns)
           || (source.input_limit_ns && *source.input_limit_ns != source.slew_ns && !legal_at_input_slew(*source.input_limit_ns));
-    if (delivered)
+    if (delivered != nullptr)
       *delivered = std::move(metrics);
-    if (pulls)
+    if (pulls != nullptr)
       *pulls = stats;
   }
   return evaluation;
 }
-
 auto ClockGateResize::sizeSource(Design& design, Clock& clock, Wrapper& wrapper, ClockPlacementCache& placement, const Config& config, const FastSTA& sta,
                                  FastStaContextId context, const Choices& choices, const ScopedElectricalLimits& limits, clustering::ClusterSynthInput& input,
                                  clustering::ClusterSynthMetrics* delivered, clustering::DriverAnchorPullStats* pulls, ClockGateResizeBaseline* baseline)
@@ -515,7 +495,7 @@ auto ClockGateResize::sizeSource(Design& design, Clock& clock, Wrapper& wrapper,
         }
       }
     }
-    if (baseline && !connection.branches.empty())
+    if ((baseline != nullptr) && !connection.branches.empty())
       baseline->originals.emplace(edit.inst_name, std::move(connection));
     edits.gate_resizes.push_back(std::move(receipt));
     input.source = std::move(selected);
@@ -527,9 +507,7 @@ auto ClockGateResize::sizeSource(Design& design, Clock& clock, Wrapper& wrapper,
   }
   return result;
 }
-
 namespace {
-
 auto needsBufferedBaselineRestore(const Design& draft, const Wrapper& wrapper, const PreexistingInstEdit& edit, const ClockGateResizeBaseline::Connection& plan)
     -> bool
 {
@@ -546,91 +524,253 @@ auto needsBufferedBaselineRestore(const Design& draft, const Wrapper& wrapper, c
   }
   return detail::shouldRestoreBufferedBaseline(plan.replaces_buffered, plan.original_electrically_illegal, root != nullptr, limit, load_cap);
 }
+auto editFootprint(const Wrapper& wrapper, const PreexistingInstEdit& edit, bool original) -> std::optional<Rect<int>>
+{
+  const auto& master = original ? edit.original_master : edit.new_master;
+  const auto orientation = original ? edit.original_orientation : edit.new_orientation;
+  const auto location = original ? edit.original_location : edit.new_location;
+  if (!orientation)
+    return std::nullopt;
+  const auto geometry = wrapper.queryCellMasterGeometry(master);
+  const auto oriented = geometry ? geometry->oriented(*orientation) : std::nullopt;
+  if (!oriented)
+    return std::nullopt;
+  return Rect<int>{location, location + Point<int>{oriented->footprint.width_dbu, oriented->footprint.height_dbu}};
+}
+auto overlaps(const Rect<int>& lhs, const Rect<int>& rhs) -> bool
+{
+  return lhs.get_min_x() < rhs.get_max_x() && rhs.get_min_x() < lhs.get_max_x() && lhs.get_min_y() < rhs.get_max_y() && rhs.get_min_y() < lhs.get_max_y();
+}
+
+auto collectReceiptOwners(const PreexistingClockEdits& edits) -> std::unordered_map<std::string, std::string>
+{
+  std::unordered_map<std::string, std::string> owners;
+  for (const auto& receipt : edits.gate_resizes) {
+    for (const auto& name : receipt.resized_instances) {
+      owners.emplace(name, receipt.gate);
+    }
+    for (const auto& move : receipt.buffer_moves) {
+      owners.emplace(move.inst_name, receipt.gate);
+    }
+  }
+  return owners;
+}
+
+auto expandReceiptTargets(const PreexistingClockEdits& edits, const Wrapper& wrapper, const ClockGateResizeReceipt& receipt,
+                          std::unordered_set<std::string>& targets, const std::unordered_map<std::string, std::string>& owners) -> bool
+{
+  bool expanded = false;
+  for (const auto& name : receipt.resized_instances) {
+    const auto edit = edits.inst_edits.find(name);
+    if (edit == edits.inst_edits.end()) {
+      continue;
+    }
+    const auto original_box = editFootprint(wrapper, edit->second, true);
+    if (!original_box) {
+      continue;
+    }
+    for (const auto& [other_name, other_edit] : edits.inst_edits) {
+      const auto owner = owners.find(other_name);
+      if (other_name == name || (owner != owners.end() && targets.contains(owner->second))) {
+        continue;
+      }
+      const auto retained_box = editFootprint(wrapper, other_edit, false);
+      if (retained_box && overlaps(*original_box, *retained_box) && owner != owners.end() && targets.insert(owner->second).second) {
+        expanded = true;
+      }
+    }
+  }
+  return expanded;
+}
+
+auto expandRestoreTargets(const PreexistingClockEdits& edits, const Wrapper& wrapper, std::unordered_set<std::string>& targets,
+                          const std::unordered_map<std::string, std::string>& owners) -> void
+{
+  bool expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const auto& receipt : edits.gate_resizes) {
+      if (targets.contains(receipt.gate)) {
+        expanded |= expandReceiptTargets(edits, wrapper, receipt, targets, owners);
+      }
+    }
+  }
+}
+
+auto collectRetainedInstances(const PreexistingClockEdits& edits, const std::unordered_set<std::string>& targets) -> std::unordered_set<std::string>
+{
+  std::unordered_set<std::string> retained;
+  for (const auto& receipt : edits.gate_resizes) {
+    if (targets.contains(receipt.gate)) {
+      continue;
+    }
+    retained.insert(receipt.moved_neighbors.begin(), receipt.moved_neighbors.end());
+    for (const auto& move : receipt.buffer_moves) {
+      retained.insert(move.inst_name);
+    }
+  }
+  return retained;
+}
+
+auto restoreReceiptInstances(Design& trial, const Design& original, PreexistingClockEdits& edits, const ClockGateResizeReceipt& receipt,
+                             const std::unordered_set<std::string>& retained, const Wrapper& wrapper) -> std::optional<std::string>
+{
+  for (const auto& name : receipt.resized_instances) {
+    auto* inst = trial.findInst(name);
+    const auto* source = original.findInst(name);
+    if ((inst == nullptr) || (source == nullptr) || !edits.inst_edits.contains(name)) {
+      return "missing resize: " + name;
+    }
+    inst->set_location(source->get_location());
+    inst->set_cell_master(source->get_cell_master());
+    inst->set_orientation(source->get_orientation());
+    inst->set_pin_geometry(source->get_pin_geometry());
+    for (auto* pin : inst->get_pins()) {
+      const auto* initial = original.findPin(Design::getPinFullName(pin));
+      if (initial == nullptr) {
+        return "missing pin: " + Design::getPinFullName(pin);
+      }
+      pin->set_location(initial->get_location());
+    }
+    edits.inst_edits.erase(name);
+  }
+  for (const auto& name : receipt.moved_neighbors) {
+    const auto it = edits.inst_edits.find(name);
+    if (retained.contains(name) || it == edits.inst_edits.end() || !it->second.resize_input.empty()) {
+      continue;
+    }
+    const auto original_box = editFootprint(wrapper, it->second, true);
+    const bool overlaps_retained = original_box && std::ranges::any_of(edits.inst_edits, [&](const auto& entry) -> bool {
+                                     if (entry.first == name || !retained.contains(entry.first)) {
+                                       return false;
+                                     }
+                                     const auto retained_box = editFootprint(wrapper, entry.second, false);
+                                     return retained_box && overlaps(*original_box, *retained_box);
+                                   });
+    if (!overlaps_retained) {
+      edits.inst_edits.erase(it);
+    }
+  }
+  return std::nullopt;
+}
+
+auto restoreReceiptMoves(Design& trial, const ClockGateResizeReceipt& receipt, const std::unordered_set<std::string>& retained) -> std::optional<std::string>
+{
+  for (const auto& move : receipt.buffer_moves) {
+    auto* buffer = trial.findInst(move.inst_name);
+    if (retained.contains(move.inst_name) || ((buffer != nullptr) && buffer->get_location() == move.original_origin)) {
+      continue;
+    }
+    if ((buffer == nullptr) || buffer->get_location() != move.new_origin) {
+      return "buffer move: " + move.inst_name;
+    }
+    buffer->set_location(move.original_origin);
+    for (auto* pin : buffer->get_pins()) {
+      pin->set_location(pin->get_location() - move.new_origin + move.original_origin);
+    }
+  }
+  return std::nullopt;
+}
+template <typename Edits>
+struct RestoreReceiptContext
+{
+  Design* trial;
+  ClockLayout* trial_projection;
+  const Design* original;
+  const Wrapper* wrapper;
+  Edits* edits;
+  const std::unordered_set<std::string>* restore_targets;
+  const std::unordered_set<std::string>* retained;
+  const ClockGateResizeBaseline* baseline;
+};
+
+template <typename Edits>
+auto restoreGateReceipts(RestoreReceiptContext<Edits>& context) -> std::optional<std::string>
+{
+  auto& trial = *context.trial;
+  auto& trial_projection = *context.trial_projection;
+  const auto& original = *context.original;
+  const auto& wrapper = *context.wrapper;
+  auto& edits = *context.edits;
+  const auto& restore_targets = *context.restore_targets;
+  const auto& retained = *context.retained;
+  for (const auto& receipt : edits.gate_resizes) {
+    if (!restore_targets.contains(receipt.gate)) {
+      continue;
+    }
+    const auto saved_edit = edits.inst_edits.contains(receipt.gate) ? std::optional{edits.inst_edits.at(receipt.gate)} : std::nullopt;
+    if (const auto failure = restoreReceiptInstances(trial, original, edits, receipt, retained, wrapper); failure.has_value()) {
+      return failure;
+    }
+    if (const auto failure = restoreReceiptMoves(trial, receipt, retained); failure.has_value()) {
+      return failure;
+    }
+    if (context.baseline != nullptr && context.baseline->originals.contains(receipt.gate)) {
+      const auto& plan = context.baseline->originals.at(receipt.gate);
+      if (!saved_edit || needsBufferedBaselineRestore(trial, wrapper, *saved_edit, plan)) {
+        if (const auto failure = ClockGateResize::restoreBaseline(trial, trial_projection, plan); failure.has_value()) {
+          return failure;
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
 
 }  // namespace
-
 auto ClockGateResize::restoreSources(Design& draft, ClockLayout& projection, const Design& original, const Wrapper& wrapper,
                                      const std::unordered_set<std::string>& rejected, const ClockGateResizeBaseline* baseline) -> bool
 {
-  auto& edits = draft._preexisting_clock_edits;
-  const auto fail = [](std::string_view reason) {
+  auto fail = [](std::string_view reason) -> bool {
     CTSLOG.info(Loc::current(), "Clock gate restore failed: ", reason);
     return false;
   };
-  std::unordered_set<std::string> retained;
-  for (const auto& receipt : edits.gate_resizes) {
-    if (rejected.contains(receipt.gate))
-      continue;
-    retained.insert(receipt.moved_neighbors.begin(), receipt.moved_neighbors.end());
-    for (const auto& move : receipt.buffer_moves)
-      retained.insert(move.inst_name);
+  auto trial = draft.clone(Design::ClockGraphClone::kDeferRebuild);
+  if (!trial) {
+    return false;
   }
-  std::size_t restored = 0;
-  for (const auto& receipt : edits.gate_resizes) {
-    if (!rejected.contains(receipt.gate))
-      continue;
-    const auto saved_edit = edits.inst_edits.contains(receipt.gate) ? std::optional{edits.inst_edits.at(receipt.gate)} : std::nullopt;
-    for (const auto& name : receipt.resized_instances) {
-      auto* inst = draft.findInst(name);
-      const auto* source = original.findInst(name);
-      if (!inst || !source || !edits.inst_edits.contains(name))
-        return fail("missing resize: " + name);
-      inst->set_location(source->get_location());
-      inst->set_cell_master(source->get_cell_master());
-      inst->set_orientation(source->get_orientation());
-      inst->set_pin_geometry(source->get_pin_geometry());
-      for (auto* pin : inst->get_pins()) {
-        const auto* initial = original.findPin(Design::getPinFullName(pin));
-        if (!initial)
-          return fail("missing pin: " + Design::getPinFullName(pin));
-        pin->set_location(initial->get_location());
-      }
-      edits.inst_edits.erase(name);
-    }
-    for (const auto& name : receipt.moved_neighbors) {
-      const auto it = edits.inst_edits.find(name);
-      if (!retained.contains(name) && it != edits.inst_edits.end() && it->second.resize_input.empty())
-        edits.inst_edits.erase(it);
-    }
-    for (const auto& move : receipt.buffer_moves) {
-      auto* buffer = draft.findInst(move.inst_name);
-      if (retained.contains(move.inst_name) || (buffer && buffer->get_location() == move.original_origin))
-        continue;
-      if (!buffer || buffer->get_location() != move.new_origin)
-        return fail("buffer move: " + move.inst_name);
-      buffer->set_location(move.original_origin);
-      for (auto* pin : buffer->get_pins())
-        pin->set_location(pin->get_location() - move.new_origin + move.original_origin);
-    }
-    if (baseline && baseline->originals.contains(receipt.gate)) {
-      const auto& plan = baseline->originals.at(receipt.gate);
-      if (!saved_edit || needsBufferedBaselineRestore(draft, wrapper, *saved_edit, plan)) {
-        if (const auto failure = ClockGateResize::restoreBaseline(draft, projection, plan); failure.has_value())
-          return fail(*failure);
-      }
-    }
-    ++restored;
+  auto trial_projection = projection;
+  auto& edits = trial->_preexisting_clock_edits;
+  std::unordered_set<std::string> restore_targets = rejected;
+  const auto owners = collectReceiptOwners(edits);
+  expandRestoreTargets(edits, wrapper, restore_targets, owners);
+  const auto retained = collectRetainedInstances(edits, restore_targets);
+  RestoreReceiptContext receipt_context{trial.get(), &trial_projection, &original, &wrapper, &edits, &restore_targets, &retained, baseline};
+  if (const auto failure = restoreGateReceipts(receipt_context); failure.has_value()) {
+    return fail(*failure);
   }
-  if (restored != rejected.size())
+  const std::size_t restored = std::ranges::count_if(edits.gate_resizes, [&](const auto& receipt) -> bool { return restore_targets.contains(receipt.gate); });
+  if (restored != restore_targets.size()) {
     return fail("receipt count");
-  std::erase_if(edits.gate_resizes, [&](const auto& receipt) { return rejected.contains(receipt.gate); });
-  if (!draft.rebuildClockDAG())
+  }
+  std::erase_if(edits.gate_resizes, [&](const auto& receipt) -> bool { return restore_targets.contains(receipt.gate); });
+  if (!trial->rebuildClockDAG()) {
     return fail("clock DAG");
+  }
   ClockPlacementCache cache;
   std::vector<ClockCellPlacementTarget> collisions;
-  if (auto status = cache.checkOccupancy(draft, wrapper, &collisions); !status.valid)
+  if (auto status = cache.checkOccupancy(*trial, wrapper, &collisions); !status.valid) {
     return fail(status.failure_reason);
+  }
   if (!collisions.empty()) {
     std::ranges::sort(collisions, {}, &ClockCellPlacementTarget::inst_name);
-    auto plan = PlanClockCellPlacements(draft, wrapper, collisions, true);
-    if (!plan.success)
+    auto plan = PlanClockCellPlacements(*trial, wrapper, collisions, true);
+    if (!plan.success) {
       return fail(plan.failure_reason);
-    if (auto status = ApplyClockCellPlacementPlan(draft, plan); !status.valid)
+    }
+    if (auto status = ApplyClockCellPlacementPlan(*trial, plan); !status.valid) {
       return fail(status.failure_reason);
-    if (auto status = cache.checkOccupancy(draft, wrapper); !status.valid)
+    }
+    if (auto status = cache.checkOccupancy(*trial, wrapper); !status.valid) {
       return fail(status.failure_reason);
+    }
   }
-  return ClockLayoutProjection::refreshNetGeometry(projection, draft).ok() || fail("net geometry");
+  if (!ClockLayoutProjection::refreshNetGeometry(trial_projection, *trial).ok()) {
+    return fail("net geometry");
+  }
+  draft.swap(*trial);
+  using std::swap;
+  swap(projection, trial_projection);
+  return true;
 }
-
 }  // namespace icts

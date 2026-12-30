@@ -23,6 +23,8 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -42,6 +44,8 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockTiming.hh"
+#include "FastSTAScopedViewCache.hh"
+#include "FastSTAStateRecords.hh"
 #include "FastSTATypes.hh"
 #include "constraints/ElectricalLimits.hh"
 #include "constraints/TimingConstraints.hh"
@@ -72,6 +76,7 @@ enum class FastStaNetDomain : std::uint8_t
   kLogic,
   kAbsorbed
 };
+using FastStaClockOutputIds = boost::container::small_vector<FastStaNodeId, 2U>;
 // The outer vector allocates the early/late matrices only for clock propagation.
 template <typename State>
 using FastStaClockSlewStates = std::vector<std::array<std::array<State, 2U>, 2U>>;
@@ -647,6 +652,13 @@ struct FastStaNet
   [[nodiscard]] auto name() const -> const std::string&;
   auto setDriver(FastStaNodeId id) -> void { driver_node_id = id == kInvalidFastStaNodeId ? kInvalidFastStaPointIndex : FastStaPointIndexOf(id); }
   auto setName(std::string name) -> void { editClockState().name = std::move(name); }
+  auto retainIdentity() -> void
+  {
+    if (source_net != nullptr) {
+      setName(name());
+      source_net = nullptr;
+    }
+  }
   [[nodiscard]] auto loads(std::span<const FastStaNodeId> signal_loads) const -> std::span<const FastStaNodeId>
   {
     return load_begin == kInvalidFastStaPointIndex ? std::span<const FastStaNodeId>(clockState().load_node_ids) : signal_loads.subspan(load_begin, load_count);
@@ -889,7 +901,12 @@ struct FastStaClockOverlayMembership
 };
 struct FastStaClockWirePhysicalEnvironment;
 class FastStaDriverResponseMemo;
-class FastStaLivePins;
+class FastStaLivePins
+{
+ public:
+  boost::unordered_flat_map<const idb::IdbPin*, FastStaPointIndex> ids;
+  boost::unordered_flat_map<const idb::IdbNet*, FastStaPointIndex> nets;
+};
 struct LogicTimingBuffers
 {
   std::vector<FastStaTimingEdges> early;
@@ -909,47 +926,6 @@ namespace fast_sta {
 struct LogicAnalysis;
 }
 struct FastStaContext;
-struct FastStaStoredCheck
-{
-  double slack_ns;
-  double arrival_ns;
-  double required_ns;
-  double requirement_ns;
-  double adverse_clock_skew_ns;
-  FastStaPointIndex launch_node_id;
-  FastStaPointIndex capture_node_id;
-  FastStaPointIndex launch_clock_node_id;
-  FastStaPointIndex capture_clock_node_id;
-  std::uint32_t clocks;
-  FastStaTimingCheckKind check : 1;
-  FastStaTransition data_transition : 1;
-  FastStaTransition launch_clock_transition : 1;
-  FastStaTransition capture_clock_transition : 1;
-  FastStaTransition reference_transition : 1;
-  bool clock_gating : 1;
-  bool asynchronous : 1;
-  bool output_delay : 1 = false;
-  auto launchClock(const FastStaContext& context) const -> const std::string&;
-  auto captureClock(const FastStaContext& context) const -> const std::string&;
-  auto identity(const FastStaContext& context) const -> std::string;
-  auto materialize(const FastStaContext& context) const -> FastStaTimingRelationFact;
-};
-static_assert(sizeof(FastStaStoredCheck) <= 64U);
-struct FastStaRouteTerminal
-{
-  std::string name;
-  std::string master;
-  FastStaPoint location;
-  std::optional<CellOrientation> orientation;
-  FastStaNodeKind kind;
-};
-struct FastStaLogicGraph
-{
-  std::vector<FastStaTimingArc> arcs;
-  std::vector<FastStaTimingLaunch> launches;
-  std::vector<FastStaTimingCheck> checks;
-  std::vector<FastStaNodeId> signal_net_loads;
-};
 struct FastStaClockTerminalTiming
 {
   struct State
@@ -966,8 +942,13 @@ struct FastStaNodeLogicTags
   FastStaLogicTags early;
   FastStaLogicTags late;
 };
+
 struct FastStaContext
 {
+  // Scoped views belong to this context's lifetime. The wrapper deliberately
+  // drops entries on copy and move so a view never carries another context's
+  // cache into a new owner.
+  mutable FastStaScopedViewCache scoped_view_cache;
   [[nodiscard]] auto logicGraph() const -> const FastStaLogicGraph&
   {
     static const FastStaLogicGraph empty;
@@ -1140,7 +1121,8 @@ struct FastStaContext
   std::unordered_map<std::string, FastStaNodeId> buffer_input_node_id_by_inst;
   std::unordered_map<std::string, FastStaNodeId> buffer_output_node_id_by_inst;
   std::unordered_map<FastStaNodeId, std::vector<FastStaClockCellArc>> clock_cell_inputs_by_output;
-  std::unordered_map<FastStaNodeId, FastStaNodeId> clock_cell_output_by_input;
+
+  std::unordered_map<FastStaNodeId, FastStaClockOutputIds> clock_cell_output_by_input;
   std::unordered_map<std::string, FastStaNetId> net_id_by_name;
   [[nodiscard]] auto findNetId(const std::string& name) const -> FastStaNetId;
   std::unordered_map<std::string, FastStaLibertyCell> liberty_cell_by_master;
@@ -1215,6 +1197,10 @@ struct FastStaContext
   std::shared_ptr<const FastStaClockOverlayMembership> clock_overlay_membership;
   std::vector<FastStaClockScope> clock_scopes;
   std::optional<std::size_t> active_clock_scope_index = std::nullopt;
+
+  std::unordered_map<FastStaNodeId, std::vector<std::string>> clock_tags_by_node;
+
+  std::unordered_map<FastStaNodeId, std::array<double, 2U>> endpoint_insertion_delay_ns;
   bool propagate_all_clocks = false;
   // Original input objects retain their IDs; CTS-only objects occupy the suffix.
   std::size_t input_node_count = 0U;

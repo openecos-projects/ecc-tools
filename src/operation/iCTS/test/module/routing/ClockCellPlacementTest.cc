@@ -74,10 +74,10 @@ class ClockCellPlacementFixtureInterface : public testing::Test
     _clock->add_net(_root);
   }
 
-  auto addMaster(const std::string& name, int width) -> idb::IdbCellMaster*
+  auto addMaster(const std::string& name, int width, idb::CellMasterType type = idb::CellMasterType::kCore) -> idb::IdbCellMaster*
   {
     auto* master = _layout.get_cell_master_list()->set_cell_master(name);
-    master->set_type(idb::CellMasterType::kCore);
+    master->set_type(type);
     master->set_width(static_cast<std::uint32_t>(width));
     master->set_height(10);
     master->set_site(_site);
@@ -116,9 +116,10 @@ class ClockCellPlacementFixtureInterface : public testing::Test
     return neighbor;
   }
 
-  auto addGenerated(const std::string& name, icts::Point<int> origin) -> icts::Inst*
+  auto addGenerated(const std::string& name, icts::Point<int> origin, icts::InstType type = icts::InstType::kBuffer,
+                    icts::ClockPropagationKind propagation_kind = icts::ClockPropagationKind::kBuffer) -> icts::Inst*
   {
-    auto* inst = _design.commitInst(std::make_unique<icts::Inst>(name, "BUF", icts::InstType::kBuffer, origin));
+    auto* inst = _design.commitInst(std::make_unique<icts::Inst>(name, "BUF", type, origin));
     inst->set_placement_status(icts::PlacementStatus::kUnplaced);
     auto* input = _design.commitPin(std::make_unique<icts::Pin>("A", icts::PinType::kIn, origin, inst));
     auto* output = _design.commitPin(std::make_unique<icts::Pin>("Y", icts::PinType::kOut, origin, inst));
@@ -130,13 +131,11 @@ class ClockCellPlacementFixtureInterface : public testing::Test
     leaf->set_driver(output);
     output->set_net(leaf);
     _clock->add_net(leaf);
-    EXPECT_TRUE(_clock
-                    ->addPropagationArc({.inst = inst,
-                                         .input_pin = input,
-                                         .output_pin = output,
-                                         .kind = icts::ClockPropagationKind::kBuffer,
-                                         .origin = icts::ClockPropagationOrigin::kSynthesized})
-                    .ok());
+    EXPECT_TRUE(
+        _clock
+            ->addPropagationArc(
+                {.inst = inst, .input_pin = input, .output_pin = output, .kind = propagation_kind, .origin = icts::ClockPropagationOrigin::kSynthesized})
+            .ok());
     return inst;
   }
 
@@ -157,6 +156,35 @@ class ClockCellPlacementFixtureInterface : public testing::Test
   icts::Clock* _clock = nullptr;
   icts::Net* _root = nullptr;
 };
+
+TEST_F(ClockCellPlacementFixtureInterface, PlacementHaloIsReservedAsAClockCellBlockage)
+{
+  addMaster("MACRO", 20, idb::CellMasterType::kBlock);
+  auto* macro = addOriginal("macro", 40, 0, "MACRO");
+  auto* halo = macro->set_halo();
+  halo->set_extend_lef(5);
+  halo->set_extend_bottom(3);
+  halo->set_extend_right(7);
+  halo->set_extend_top(9);
+  halo->set_soft(false);
+
+  const auto environment = _wrapper.queryClockPlacementEnvironment();
+  ASSERT_TRUE(environment.has_value());
+  if (!environment.has_value()) {
+    return;
+  }
+  const auto& environment_value = *environment;
+  EXPECT_TRUE(std::ranges::any_of(environment_value.blockages,
+                                  [](const auto& blockage) -> bool { return blockage.bounds == icts::Rect<int>(35, -3, 67, 19) && !blockage.soft; }));
+}
+
+TEST_F(ClockCellPlacementFixtureInterface, SynthesizedInverterIsAcceptedByGeneratedCellPlacement)
+{
+  auto* inverter = addGenerated("inv", {18, 7}, icts::InstType::kInverter, icts::ClockPropagationKind::kInverter);
+  const auto plan = icts::PlanClockCellPlacements(_design, _wrapper, {{.inst_name = inverter->get_name()}});
+  ASSERT_TRUE(plan.success) << plan.failure_reason;
+  ASSERT_EQ(plan.updates.size(), 1U);
+}
 
 TEST_F(ClockCellPlacementFixtureInterface, DesiredAnchorAndDeclaredFacingArePlannedWithoutChangingTheLiveDesign)
 {

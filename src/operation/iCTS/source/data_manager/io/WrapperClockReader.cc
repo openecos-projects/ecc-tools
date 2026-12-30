@@ -420,7 +420,7 @@ auto countDirectClockSinks(const Wrapper& wrapper, idb::IdbNet* idb_net) -> std:
     auto* lib_cell = findLibCell(wrapper, inst);
     auto* cell_master = inst == nullptr ? nullptr : inst->get_cell_master();
     if ((lib_cell != nullptr && lib_cell->isSequentialCell() && !lib_cell->isICG() && hasSequentialClockPinEvidence(lib_cell, idb_pin))
-        || (cell_master != nullptr && cell_master->is_block() && isLibertyClockPin(lib_cell, idb_pin)) || idb_pin->is_flip_flop_clk()) {
+        || (cell_master != nullptr && cell_master->is_block() && hasSequentialClockPinEvidence(lib_cell, idb_pin)) || idb_pin->is_flip_flop_clk()) {
       ++sink_count;
     }
   }

@@ -65,7 +65,12 @@ class PreCp2Transaction
   FastStaGateBatch& batch_;
   std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>& gate_checks_;
   RouteLoads cp1_loads_;
-  std::unordered_map<std::string_view, const Branch*> cp1_drivers_;
+  struct Cp1Driver
+  {
+    const Branch* branch = nullptr;
+    const std::vector<Branch>* branches = nullptr;
+  };
+  std::unordered_map<std::string_view, Cp1Driver> cp1_drivers_;
 
   auto collectCp1Drivers() -> void
   {
@@ -73,16 +78,15 @@ class PreCp2Transaction
       return;
     }
     auto& retained = retained_.value();
-    if (retained.size() != 1U) {
-      return;
-    }
-    for (const auto& branch : retained.front().branches) {
-      if (!branch.driver()) {
-        continue;
-      }
-      cp1_drivers_.emplace(branch.netName(), &branch);
-      if (branch.driverData().route_load_pf > 0.0) {
-        cp1_loads_.emplace(branch.netName(), branch.driverData().route_load_pf);
+    for (const auto& clock : retained) {
+      for (const auto& branch : clock.branches) {
+        if (!branch.driver()) {
+          continue;
+        }
+        cp1_drivers_.try_emplace(branch.netName(), Cp1Driver{.branch = &branch, .branches = &clock.branches});
+        if (branch.driverData().route_load_pf > 0.0) {
+          cp1_loads_.emplace(branch.netName(), branch.driverData().route_load_pf);
+        }
       }
     }
   }
@@ -136,12 +140,10 @@ class PreCp2Transaction
     if (!retained_.has_value()) {
       return true;
     }
-    auto& retained = retained_.value();
     if (cp1_drivers_.empty() || !design_->preexisting_clock_edits().gate_resizes.empty()) {
       return true;
     }
     const auto& wrapper = manager_.getWrapper();
-    const auto& branches = retained.front().branches;
     for (const auto& edit : edits) {
       if (edit.placement_only) {
         continue;
@@ -158,7 +160,8 @@ class PreCp2Transaction
              })) {
         continue;
       }
-      if (!checkSupplyRoute(supply, *found->second, branches, edits, wrapper)) {
+      if (found->second.branch == nullptr || found->second.branches == nullptr
+          || !checkSupplyRoute(supply, *found->second.branch, *found->second.branches, edits, wrapper)) {
         return false;
       }
     }

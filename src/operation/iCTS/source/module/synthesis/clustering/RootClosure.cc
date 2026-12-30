@@ -49,9 +49,11 @@
 #include "FastSTAClockNetParasitic.hh"
 #include "Logger.hh"
 #include "RootClosureBoundaryAlign.hh"
+#include "RootClosureEscape.hh"
 #include "io/Wrapper.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 namespace icts::clustering {
+
 namespace {
 constexpr std::size_t kMinBranchFanout = 2U;
 class ClosureTimingCache;
@@ -1074,8 +1076,6 @@ auto placementRegionBounds(const CellPlacementEnvironment& env) -> std::optional
   return bounds;
 }
 
-auto macroEscapeObstacles(const CellPlacementEnvironment& placement, const StageTimingModel& timing) -> std::vector<Rect<int>>;
-
 template <typename Key, typename Value>
 class ClosureMemo
 {
@@ -1441,118 +1441,6 @@ auto segmentIntersectsBox(const Point<int>& a, const Point<int>& b, const Rect<i
   return max_x >= box.get_min_x() && min_x <= box.get_max_x() && max_y >= box.get_min_y() && min_y <= box.get_max_y();
 }
 
-auto pathIntersectsBox(std::span<const Point<int>> path, const Rect<int>& box) -> bool
-{
-  for (std::size_t i = 1U; i < path.size(); ++i) {
-    if (segmentIntersectsBox(path[i - 1U], path[i], box)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-auto macroEscapeObstacles(const CellPlacementEnvironment& placement, const StageTimingModel& timing) -> std::vector<Rect<int>>
-{
-  int stdcell_height = 0;
-  int min_cell_span = std::numeric_limits<int>::max();
-  for (const auto& row : placement.rows) {
-    stdcell_height = std::max(stdcell_height, row.site_height_dbu);
-  }
-  for (const auto& master : timing.masters()) {
-    stdcell_height = std::max(stdcell_height, master.driver.geometry.height_dbu);
-    min_cell_span = std::min(min_cell_span, std::min(master.driver.geometry.width_dbu, master.driver.geometry.height_dbu));
-  }
-  const int gap_pad = min_cell_span == std::numeric_limits<int>::max() ? 0 : min_cell_span;
-  std::vector<Rect<int>> obstacles;
-  const auto collect_box = [&](const Rect<int>& box) {
-    if (box.get_max_x() <= box.get_min_x() || box.get_max_y() <= box.get_min_y()) {
-      return;
-    }
-    if (stdcell_height > 0 && box.get_max_y() - box.get_min_y() <= stdcell_height) {
-      return;
-    }
-    obstacles.push_back(box);
-  };
-  placement.visitFootprints([&](const auto& bounds, bool hard_obstacle) {
-    if (hard_obstacle) {
-      collect_box(bounds);
-    }
-  });
-  for (const auto& blockage : placement.blockages) {
-    if (!blockage.soft) {
-      collect_box(blockage.bounds);
-    }
-  }
-  // Merge abutting/unplaceable-gap multi-row obstacles into composite banks so
-  // escape corners clear stacked macro arrays in one step.
-  bool merged = true;
-  while (merged) {
-    merged = false;
-    for (std::size_t i = 0U; i < obstacles.size(); ++i) {
-      for (std::size_t j = i + 1U; j < obstacles.size();) {
-        const auto& a = obstacles[i];
-        const auto& b = obstacles[j];
-        if (a.get_max_x() + gap_pad >= b.get_min_x() && b.get_max_x() + gap_pad >= a.get_min_x() && a.get_max_y() + gap_pad >= b.get_min_y()
-            && b.get_max_y() + gap_pad >= a.get_min_y()) {
-          obstacles[i] = Rect<int>{std::min(a.get_min_x(), b.get_min_x()), std::min(a.get_min_y(), b.get_min_y()), std::max(a.get_max_x(), b.get_max_x()),
-                                   std::max(a.get_max_y(), b.get_max_y())};
-          obstacles.erase(obstacles.begin() + static_cast<std::ptrdiff_t>(j));
-          merged = true;
-        } else {
-          ++j;
-        }
-      }
-    }
-  }
-  return obstacles;
-}
-
-auto macroEscapeCorners(const ClusterSynthInput& input, const RouteEstimator& routing, std::span<const Rect<int>> obstacles, const Point<int>& origin,
-                        const Point<int>& toward, const std::optional<Rect<int>>& placement_region, std::span<const Point<int>> blocked_path = {},
-                        double clearance_dbu = 0.0) -> std::vector<Point<int>>
-{
-  const Rect<int> span{std::min(origin.get_x(), toward.get_x()), std::min(origin.get_y(), toward.get_y()), std::max(origin.get_x(), toward.get_x()),
-                       std::max(origin.get_y(), toward.get_y())};
-  std::vector<Point<int>> corners;
-  const int margin = static_cast<int>(std::ceil(input.minimum_route_pitch_dbu));
-  const auto add_corner = [&](int x, int y) {
-    const Point<int> pt{x, y};
-    if (targetInPlacementRegion(placement_region, pt)) {
-      corners.push_back(pt);
-    }
-  };
-  for (const auto& box : obstacles) {
-    if (box.get_max_x() < span.get_min_x() - clearance_dbu || box.get_min_x() > span.get_max_x() + clearance_dbu
-        || box.get_max_y() < span.get_min_y() - clearance_dbu || box.get_min_y() > span.get_max_y() + clearance_dbu) {
-      continue;
-    }
-    if (blocked_path.size() >= 2U) {
-      const auto padding = static_cast<int>(std::ceil(clearance_dbu));
-      const Rect<int> corridor_box{box.get_min_x() - padding, box.get_min_y() - padding, box.get_max_x() + padding, box.get_max_y() + padding};
-      if (!pathIntersectsBox(blocked_path, corridor_box)) {
-        continue;
-      }
-    }
-    add_corner(box.get_min_x() - margin, box.get_min_y() - margin);
-    add_corner(box.get_min_x() - margin, box.get_max_y() + margin);
-    add_corner(box.get_max_x() + margin, box.get_min_y() - margin);
-    add_corner(box.get_max_x() + margin, box.get_max_y() + margin);
-  }
-  std::ranges::sort(corners, {}, pointKey);
-  corners.erase(std::unique(corners.begin(), corners.end()), corners.end());
-  std::vector<std::tuple<double, double, int, int>> ranked;
-  ranked.reserve(corners.size());
-  for (const auto& corner : corners) {
-    const double from = routing.distance(origin, corner);
-    ranked.emplace_back(from + routing.distance(corner, toward), from, corner.get_x(), corner.get_y());
-  }
-  std::ranges::sort(ranked);
-  for (std::size_t index = 0U; index < corners.size(); ++index) {
-    corners[index] = {std::get<2>(ranked[index]), std::get<3>(ranked[index])};
-  }
-  return corners;
-}
-
 class OccupiedLegs
 {
  public:
@@ -1849,7 +1737,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
       const auto corridor = search_feeder_box ? std::span<const Point<int>>{} : std::span<const Point<int>>(default_path);
       std::set<std::vector<Point<int>>> tried_paths{default_path};
       for (const auto& corner :
-           macroEscapeCorners(input, routing, obstacles, load.access_geom.point, input.source.point, placement_region, corridor, clearance_dbu)) {
+           macroEscapeCorners(input, routing, obstacles, load.access_geom.point, input.source.point, {placement_region, corridor, clearance_dbu})) {
         const double wire_bound_um = (ManhattanDbu(input.source.point, corner) + ManhattanDbu(corner, nodes[root].load.access_geom.point)) / dbu;
         if (best->all_clean && best->crossing_um == 0.0 && wire_bound_um >= best->total_wire_um + best->overlap_um) {
           continue;
@@ -1877,7 +1765,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
   if (!best && nodes[root].load.kind == LoadKind::kBuiltBuffer) {
     const auto& origin = nodes[root].load.access_geom.point;
     const auto blocked_path = routing.path(input.source.point, nodes[root].load);
-    for (const auto& corner : macroEscapeCorners(input, routing, repeater_reach.obstacles(), origin, input.source.point, placement_region, blocked_path)) {
+    for (const auto& corner : macroEscapeCorners(input, routing, repeater_reach.obstacles(), origin, input.source.point, {placement_region, blocked_path})) {
       const double corner_lb_um = (routing.distance(origin, corner) + routing.distance(corner, input.source.point)) / dbu;
       if (best && corner_lb_um >= best->total_wire_um) {
         break;
@@ -2680,6 +2568,9 @@ auto advanceEntranceAroundPlacement(const ClusterSynthInput& input, const RouteE
     -> std::optional<DriverChoice>
 {
   const auto path = guide.route(toward, load.access_geom.point, true, true);
+  if (path.size() < 2U) {
+    return std::nullopt;
+  }
   const auto distances = pathDistances(path);
   const double length = distances.back();
   const double min_step = input.minimum_route_pitch_dbu;
@@ -2700,6 +2591,9 @@ auto advanceEntranceAroundPlacement(const ClusterSynthInput& input, const RouteE
     // The guide prices placement detours. Each new net is still certified
     // with the original electrical router and the actual snapped pins.
     const auto remaining = guide.route(toward, hop->load.access_geom.point, true, true);
+    if (remaining.size() < 2U) {
+      continue;
+    }
     if (pathDistances(remaining).back() < length) {
       return hop;
     }
@@ -7155,7 +7049,7 @@ auto advanceIsolatedLoad(const ClusterSynthInput& input, const RouteEstimator& r
   std::tuple<bool, double, double> best_escape_key{};
   const auto fallback_obstacles = input.macro_escape_obstacles ? std::vector<Rect<int>>{} : macroEscapeObstacles(input.placementEnvironment(), timing);
   const auto& obstacles = input.macro_escape_obstacles ? *input.macro_escape_obstacles : fallback_obstacles;
-  for (const auto& corner : macroEscapeCorners(input, routing, obstacles, origin, toward, placement_region, path)) {
+  for (const auto& corner : macroEscapeCorners(input, routing, obstacles, origin, toward, {placement_region, path})) {
     const double dist_um = ManhattanDbu(origin, corner) / dbu;
     if (dist_um < min_progress_um || dist_um > hop) {
       continue;

@@ -655,6 +655,9 @@ auto PrepareLogicTopology(FastStaContext& context) -> bool
 
 auto trimLogicScratch(const FastStaContext& context, const char* phase) -> void
 {
+  // Scoped views share the full context graph. Drop them before releasing
+  // phase-local scratch so completed analysis phases do not retain clones.
+  context.scoped_view_cache.invalidate();
   if (context.nodes.size() < 65536U) {
     return;
   }

@@ -1,5 +1,5 @@
 add_library(
-    icts_source_module_routing_legalization STATIC CellLegalization.cc ClockCellPlacement.cc ClockPlacementOccupancy.cc LocalLegalization.cc RowReflow.cc)
+    icts_source_module_routing_legalization STATIC CellLegalization.cc ClockCellPlacement.cc ClockPlacementOccupancy.cc ClockPlacementGeometry.hh LocalLegalization.cc RowReflow.cc)
 
 target_link_libraries(icts_source_module_routing_legalization PUBLIC icts_source_data_manager_design icts_source_toolkit_geometry PRIVATE
                           icts_source_data_manager_io icts_source_toolkit_logger)

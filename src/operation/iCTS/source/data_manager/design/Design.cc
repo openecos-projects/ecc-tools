@@ -780,13 +780,11 @@ auto Design::commitPin(std::unique_ptr<Pin> pin) -> Pin*
   _clock_dag.invalidate("clock_topology_changed");
   return pin_ptr;
 }
-
 auto Design::findNet(const std::string& name) const -> Net*
 {
   const auto iter = _net_by_name.find(name);
   return iter == _net_by_name.end() ? nullptr : iter->second;
 }
-
 auto Design::makeNet(const std::string& name) -> Net*
 {
   auto* net = findNet(name);
@@ -796,19 +794,16 @@ auto Design::makeNet(const std::string& name) -> Net*
     net->_design_slot = _nets.size();
     _nets.push_back(std::move(net_owner));
   }
-
   const auto record = _net_name_by_net.try_emplace(net, name).first;
   _net_by_name[record->second] = net;
   _clock_dag.invalidate("clock_topology_changed");
   return net;
 }
-
 auto Design::commitNet(std::unique_ptr<Net> net) -> Net*
 {
   if (net == nullptr) {
     return nullptr;
   }
-
   if (findNet(net->get_name()) != nullptr) {
     CTSLOG.warn(Loc::current(), "Design: reject committing net \"", net->get_name(), "\" because a final net with the same name already exists.");
     return nullptr;
@@ -836,7 +831,6 @@ auto Design::commitNet(std::unique_ptr<Net> net) -> Net*
   _clock_dag.invalidate("clock_topology_changed");
   return net_ptr;
 }
-
 auto Design::clearTopologyObjects() -> void
 {
   for (auto* clock : get_clocks()) {
@@ -860,14 +854,12 @@ auto Design::clearTopologyObjects() -> void
   _net_name_by_net.clear();
   _clock_dag.invalidate("clock_topology_cleared");
 }
-
 auto Design::clearClocks() -> void
 {
   _clock_by_name_and_net.clear();
   _clocks.clear();
   _clock_dag.invalidate("clock_topology_cleared");
 }
-
 auto Design::retireDisconnectedClockBuffer(Clock& clock, Inst& inst, Net& output_net, const InstEditContext& constraints) -> DesignTopologyRetirementStatus
 {
   const auto* arc = clock.findPropagationArc(&inst);
@@ -912,8 +904,6 @@ auto Design::retireDisconnectedClockBuffer(Clock& clock, Inst& inst, Net& output
   if (input == output || !owns(_pins, *input) || !owns(_pins, *output) || inst._pin_back_references != inst.get_pins().size()
       || inst.get_pins().front() == inst.get_pins().back())
     return {.failure_reason = "topology_retirement_pin_ownership_unavailable"};
-  // All checks precede mutation. Moving unique_ptrs retains the actual objects,
-  // but excludes them from every active get_*/find*/clone/export traversal.
   _retired_clock_buffers.push_back(std::make_unique<RetiredClockBuffer>());
   auto& retired = *_retired_clock_buffers.back();
   clock.removePropagationArcsFor(&inst);
@@ -935,13 +925,11 @@ auto Design::retireDisconnectedClockBuffer(Clock& clock, Inst& inst, Net& output
   _clock_dag.invalidate("clock_topology_changed");
   return {.valid = true, .retirement_id = _retired_clock_buffers.size(), .failure_reason = {}};
 }
-
 auto Design::removePin(Pin* pin) -> void
 {
   if (pin == nullptr) {
     return;
   }
-
   if (auto* net = pin->get_net(); net != nullptr) {
     if (net->get_driver() == pin) {
       net->set_driver(nullptr);
@@ -954,13 +942,11 @@ auto Design::removePin(Pin* pin) -> void
     net->set_ignore_loads(std::move(ignored));
     pin->set_net(nullptr);
   }
-
   if (auto* inst = pin->get_inst(); inst != nullptr) {
     auto& pins = inst->get_pins();
     std::erase(pins, pin);
     pin->set_inst(nullptr);
   }
-
   for (auto* clock : get_clocks()) {
     if (clock != nullptr) {
       if (clock->get_clock_source() == pin) {
@@ -970,7 +956,6 @@ auto Design::removePin(Pin* pin) -> void
       clock->removePropagationArcsFor(pin);
     }
   }
-
   const auto full_name_iter = _pin_full_name_by_pin.find(pin);
   if (full_name_iter != _pin_full_name_by_pin.end()) {
     const auto pin_iter = _pin_by_full_name.find(full_name_iter->second);
@@ -984,13 +969,11 @@ auto Design::removePin(Pin* pin) -> void
   }
   _clock_dag.invalidate("clock_topology_changed");
 }
-
 auto Design::removeInst(Inst* inst) -> void
 {
   if (inst == nullptr) {
     return;
   }
-
   for (auto* clock : get_clocks()) {
     if (clock != nullptr) {
       clock->removePropagationArcsFor(inst);
@@ -1006,13 +989,11 @@ auto Design::removeInst(Inst* inst) -> void
   }
   _clock_dag.invalidate("clock_topology_changed");
 }
-
 auto Design::removeNet(Net* net) -> void
 {
   if (net == nullptr) {
     return;
   }
-
   auto* driver = net->get_driver();
   const auto loads = net->get_loads();
   const bool driver_still_connected = driver != nullptr && driver->get_net() == net;
@@ -1034,7 +1015,6 @@ auto Design::removeNet(Net* net) -> void
       }
     }
   }
-
   if (driver != nullptr && driver->get_net() == net) {
     driver->set_net(nullptr);
   }
@@ -1057,7 +1037,6 @@ auto Design::removeNet(Net* net) -> void
   }
   _clock_dag.invalidate("clock_topology_changed");
 }
-
 auto Design::removeClockSynthesizedObjects(Clock& clock) -> void
 {
   std::unordered_set<const Pin*> synthesized_outputs;
@@ -1073,7 +1052,6 @@ auto Design::removeClockSynthesizedObjects(Clock& clock) -> void
       synthesized_insts.push_back(arc.inst);
     }
   }
-
   std::vector<Net*> synthesized_nets;
   for (auto* net : clock.get_nets()) {
     if (net != nullptr && synthesized_outputs.contains(net->get_driver())) {
@@ -1087,10 +1065,8 @@ auto Design::removeClockSynthesizedObjects(Clock& clock) -> void
     removeInst(inst);
   }
 }
-
 auto Design::rebuildClockDAG() -> bool
 {
   return _clock_dag.rebuild(get_clocks());
 }
-
 }  // namespace icts

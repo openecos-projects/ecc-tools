@@ -46,6 +46,7 @@
 #include "io/Wrapper.hh"
 
 namespace icts::clustering {
+
 namespace {
 
 struct BoundaryTiming
@@ -588,6 +589,7 @@ static const auto buildForNetImpl
         .access_geom = {.point = pin->get_location()},
         .pin_cap_pf = *cap,
         .slew_limit_ns = *slew,
+        .trigger_edge = clockLoadTriggerEdge(entry.library->receiver),
         .pin = pin,
         .receiver_cell = entry.library->receiver,
         .electrical = electrical,
@@ -632,16 +634,7 @@ static const auto buildForNetImpl
     if (config.has_sink_latency_offsets() && (load.kind == LoadKind::kSinkFF || load.kind == LoadKind::kSinkMacro)) {
       const double virt_ns = config.virtualSinkDelayNs(pins[index].name);
       if (virt_ns > 0.0) {
-        load.arrival_min_ns += virt_ns;
-        load.arrival_max_ns += virt_ns;
-        for (std::size_t edge = 0U; edge < load.late_arrivals.min_ns.size(); ++edge) {
-          if (std::isfinite(load.late_arrivals.min_ns[edge])) {
-            load.late_arrivals.min_ns[edge] += virt_ns;
-          }
-          if (std::isfinite(load.late_arrivals.max_ns[edge])) {
-            load.late_arrivals.max_ns[edge] += virt_ns;
-          }
-        }
+        load.applyArrivalOffset(virt_ns);
         downstream_window_max_ns = std::max(downstream_window_max_ns, load.arrival_max_ns);
       }
     }

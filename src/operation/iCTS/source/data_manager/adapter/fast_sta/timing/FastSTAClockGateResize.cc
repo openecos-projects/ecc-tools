@@ -6,20 +6,25 @@ namespace icts {
 auto FastSTA::collectGateControls(const FastStaContext& context, const fast_sta::LogicAnalysis& result, std::vector<FastStaTimingRelationFact>& composed)
     -> bool
 {
-  for (const auto& [in, out] : context.clock_cell_output_by_input) {
-    const auto& cell = context.nodes[out];
-    if (cell.clock_inactive || cell.clock_edge_triggered || cell.instName().empty())
-      continue;
-    const auto& clock = context.nodes[in];
-    const auto control = context.wrapper->queryCombinationalClockGate(cell.cellMaster(), clock.portName(), cell.portName());
-    if (!control)
-      continue;
-    const auto id = context.findNodeId(cell.instName() + "/" + control->control_port);
-    if (id >= context.nodes.size() || context.nodes[id].domain != FastStaNodeDomain::kLogic || context.nodes[id].case_value)
-      continue;
-    FastStaGateResizeTarget target{clock.name(), cell.name(), {context.nodes[id].name()}, control->active_clock_level, control->active_control_level, {}};
-    if (!composedGateChecks(context, target, in, id, out, composed, &result)) {
-      return false;
+  for (const auto& [in, outputs] : context.clock_cell_output_by_input) {
+    for (const auto out : outputs) {
+      if (out >= context.nodes.size()) {
+        continue;
+      }
+      const auto& cell = context.nodes[out];
+      if (cell.clock_inactive || cell.clock_edge_triggered || cell.instName().empty())
+        continue;
+      const auto& clock = context.nodes[in];
+      const auto control = context.wrapper->queryCombinationalClockGate(cell.cellMaster(), clock.portName(), cell.portName());
+      if (!control)
+        continue;
+      const auto id = context.findNodeId(cell.instName() + "/" + control->control_port);
+      if (id >= context.nodes.size() || context.nodes[id].domain != FastStaNodeDomain::kLogic || context.nodes[id].case_value)
+        continue;
+      FastStaGateResizeTarget target{clock.name(), cell.name(), {context.nodes[id].name()}, control->active_clock_level, control->active_control_level, {}};
+      if (!composedGateChecks(context, target, in, id, out, composed, &result)) {
+        return false;
+      }
     }
   }
   return true;

@@ -35,6 +35,7 @@
 #include <limits.h>
 #include <math.h>
 #include <omp.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -291,9 +293,7 @@ LutLease::~LutLease()
   }
 }
 
-static void
-makeLUT(LUT_TYPE &LUT,
-	NUMSOLN_TYPE &numsoln)
+static void makeLUT(LUT_TYPE& LUT, NUMSOLN_TYPE& numsoln)
 {
   LUT = new struct csoln**[FLUTE_D + 1]();
   numsoln = new int*[FLUTE_D + 1]();
@@ -303,8 +303,7 @@ makeLUT(LUT_TYPE &LUT,
   }
 }
 
-void
-deleteLUT()
+void deleteLUT()
 {
   std::unique_lock<std::mutex> lock(lut_mutex);
   lut_idle.wait(lock, [] { return lut_readers == 0; });
@@ -316,9 +315,7 @@ deleteLUT()
   numsoln = nullptr;
 }
 
-static void
-deleteLUT(LUT_TYPE &LUT,
-	  NUMSOLN_TYPE &numsoln)
+static void deleteLUT(LUT_TYPE& LUT, NUMSOLN_TYPE& numsoln)
 {
   std::set<struct csoln*> ref_set;
   if (LUT != nullptr) {
@@ -334,7 +331,7 @@ deleteLUT(LUT_TYPE &LUT,
     }
   }
   for (struct csoln* ref : ref_set) {
-    delete [] ref;
+    delete[] ref;
   }
 
   for (int d = 4; d <= FLUTE_D; d++) {
@@ -345,8 +342,8 @@ deleteLUT(LUT_TYPE &LUT,
       delete[] numsoln[d];
     }
   }
-  delete [] numsoln;
-  delete [] LUT;
+  delete[] numsoln;
+  delete[] LUT;
 }
 
 static unsigned char charNum(unsigned char c)
@@ -953,7 +950,7 @@ DTYPE flutes_wl_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
       acc = nbp - 1;
   }
 
-  minl = (DTYPE) INT_MAX;
+  minl = std::numeric_limits<DTYPE>::max();
   for (i = 0; i < acc; i++) {
     maxbp = 0;
     for (bp = 1; bp < nbp; bp++)
@@ -1650,7 +1647,7 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
     return Candidate{t1, t2, ll};
   };
 
-  minl = (DTYPE) INT_MAX;
+  minl = std::numeric_limits<DTYPE>::max();
   bestt1.branch = bestt2.branch = NULL;
   const auto choose = [&](int breakpoint, Candidate candidate) {
     if (minl > candidate.length) {
@@ -1941,7 +1938,7 @@ void local_refinement(int deg, Tree* tp, int p)
   x = (DTYPE*) malloc(sizeof(DTYPE) * (degree));
   xs = (DTYPE*) malloc(sizeof(DTYPE) * (degree));
   ys = (DTYPE*) malloc(sizeof(DTYPE) * (degree));
-  ss = (DTYPE*) malloc(sizeof(DTYPE) * (degree));
+  ss = (int*) malloc(sizeof(int) * (degree));
 
   d = tp->deg;
   root = tp->branch[p].n;
@@ -2081,10 +2078,10 @@ void plottree(Tree t)
 // Write svg file viewable in a web browser.
 void write_svg(Tree t, const char* filename)
 {
-  int x_min = INT_MAX;
-  int y_min = INT_MAX;
-  int x_max = INT_MIN;
-  int y_max = INT_MIN;
+  DTYPE x_min = INT64_MAX;
+  DTYPE y_min = INT64_MAX;
+  DTYPE x_max = INT64_MIN;
+  DTYPE y_max = INT64_MIN;
   for (int i = 0; i < 2 * t.deg - 2; i++) {
     x_min = std::min(x_min, t.branch[i].x);
     y_min = std::min(y_min, t.branch[i].y);
@@ -2092,23 +2089,25 @@ void write_svg(Tree t, const char* filename)
     y_max = std::max(y_max, t.branch[i].y);
   }
 
-  int dx = x_max - x_min;
-  int dy = y_max - y_min;
-  const int sz = std::max(std::max(dx, dy) / 400, 1);
-  const int hsz = sz / 2;
+  DTYPE dx = x_max - x_min;
+  DTYPE dy = y_max - y_min;
+  const DTYPE sz = std::max(std::max(dx, dy) / 400, DTYPE{1});
+  const DTYPE hsz = sz / 2;
 
   FILE* stream = fopen(filename, "w");
   if (stream) {
     fprintf(stream,
             "<svg xmlns=\"http://www.w3.org/2000/svg\" "
-            "viewBox=\"%d %d %d %d\">\n",
-            x_min, y_min, dx, dy);
+            "viewBox=\"%lld %lld %lld %lld\">\n",
+            static_cast<long long>(x_min), static_cast<long long>(y_min), static_cast<long long>(dx), static_cast<long long>(dy));
 
     for (int i = 0; i < 2 * t.deg - 2; i++) {
       fprintf(stream,
-              "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" "
-              "style=\"stroke: black; stroke-width: %d\"/>\n",
-              t.branch[i].x, t.branch[i].y, t.branch[t.branch[i].n].x, t.branch[t.branch[i].n].y, hsz / 2);
+              "<line x1=\"%lld\" y1=\"%lld\" x2=\"%lld\" y2=\"%lld\" "
+              "style=\"stroke: black; stroke-width: %lld\"/>\n",
+              static_cast<long long>(t.branch[i].x), static_cast<long long>(t.branch[i].y),
+              static_cast<long long>(t.branch[t.branch[i].n].x), static_cast<long long>(t.branch[t.branch[i].n].y),
+              static_cast<long long>(hsz / 2));
     }
     fprintf(stream, "</svg>\n");
     fclose(stream);

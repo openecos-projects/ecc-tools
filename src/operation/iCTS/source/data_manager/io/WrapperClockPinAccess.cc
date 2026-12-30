@@ -53,6 +53,7 @@
 #include "IdbTerm.h"
 #include "IdbVias.h"
 #include "Wrapper.hh"
+#include "WrapperClockPinAccessChannels.hh"
 #include "boost/geometry/algorithms/intersects.hpp"
 #include "boost/geometry/geometries/box.hpp"
 #include "boost/geometry/geometries/point.hpp"
@@ -359,53 +360,6 @@ auto mergeCollinearObstructions(std::vector<ClockWireRect>& rects, bool horizont
   }
 }
 
-using LayerBoxes = std::vector<std::vector<ClockWireRect>>;
-
-// Halo bridging and the no-technology collinear merge use individual box
-// faces. A slab union can remove those faces, so retain the actual rectangle
-// intersections for these operations. Query only spatially intersecting boxes.
-auto intersectObstructionFaces(const LayerBoxes& layers) -> std::vector<ClockWireRect>
-{
-  auto common = layers.front();
-  for (std::size_t i = 1; i < layers.size() && !common.empty(); ++i) {
-    std::vector<IndexBox> boxes;
-    boxes.reserve(layers[i].size());
-    std::ranges::transform(layers[i], std::back_inserter(boxes), indexBox);
-    const BoxIndex index(boxes.begin(), boxes.end());
-    std::vector<ClockWireRect> overlap;
-    for (const auto& a : common) {
-      for (auto it = index.qbegin(bgi::intersects(indexBox(a))); it != index.qend(); ++it) {
-        const ClockWireRect rect{std::max(a.xmin, it->min_corner().get<0>()), std::max(a.ymin, it->min_corner().get<1>()),
-                                 std::min(a.xmax, it->max_corner().get<0>()), std::min(a.ymax, it->max_corner().get<1>())};
-        if (rect.xmin < rect.xmax && rect.ymin < rect.ymax) {
-          overlap.push_back(rect);
-        }
-      }
-    }
-    common = std::move(overlap);
-  }
-  return common;
-}
-
-struct MacroRouteObstructions
-{
-  ClockWireRect bounds;
-  LayerBoxes layers;
-  int64_t lower_halo;
-  int64_t upper_halo;
-  int64_t route_halo = 0;
-  std::vector<ClockWireRect> saturated_faces;
-
-  auto channelBoxes() -> const std::vector<ClockWireRect>&
-  {
-    if (layers.size() > 1) {
-      layers.front() = intersectObstructionFaces(layers);
-      layers.resize(1);
-    }
-    return layers.front();
-  }
-};
-
 auto obstructionBounds(std::span<const ClockWireRect> boxes) -> ClockWireRect
 {
   auto bounds = boxes.front();
@@ -430,48 +384,6 @@ auto routeHaloDistance(idb::IdbRouteHalo* halo, const std::vector<int32_t>& ids,
     });
   });
   return covers_direction ? std::max(0, halo->get_route_distance()) : 0;
-}
-
-auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool vertical, std::vector<ClockWireRect>& blocked, bool placement_halo_only) -> void
-{
-  const auto across_channel = [vertical](ClockWireRect box) -> ClockWireRect {
-    if (!vertical) {
-      std::swap(box.xmin, box.ymin);
-      std::swap(box.xmax, box.ymax);
-    }
-    return box;
-  };
-  for (auto& lower : macros) {
-    const auto lower_bounds = across_channel(lower.bounds);
-    for (auto& upper : macros) {
-      const auto route_reach = lower.route_halo + upper.route_halo;
-      const auto full_reach = std::max(lower.route_halo, lower.upper_halo) + std::max(upper.route_halo, upper.lower_halo);
-      const auto reach = placement_halo_only ? full_reach : route_reach;
-      if (&lower == &upper || reach <= 0 || (placement_halo_only && full_reach <= route_reach)) {
-        continue;
-      }
-      const auto upper_bounds = across_channel(upper.bounds);
-      if (lower_bounds.xmin >= upper_bounds.xmax || upper_bounds.xmin - lower_bounds.xmax > reach
-          || std::max(lower_bounds.ymin, upper_bounds.ymin) >= std::min(lower_bounds.ymax, upper_bounds.ymax)) {
-        continue;
-      }
-      const auto& upper_boxes = upper.channelBoxes();
-      for (const auto& first : lower.channelBoxes()) {
-        const auto a = across_channel(first);
-        for (const auto& second : upper_boxes) {
-          const auto b = across_channel(second);
-          const auto overlap_low = std::max(a.ymin, b.ymin);
-          const auto overlap_high = std::min(a.ymax, b.ymax);
-          const auto gap = b.xmin - a.xmax;
-          if (gap <= 0 || gap > reach || (placement_halo_only && gap <= route_reach) || overlap_low >= overlap_high)
-            continue;
-          // Include the already blocked faces in the shared strip. The route index uses
-          // open bounds, so a gap-only rectangle would leave a seam at either face.
-          blocked.push_back(across_channel({a.xmin, overlap_low, b.xmax, overlap_high}));
-        }
-      }
-    }
-  }
 }
 
 auto appendSaturatedSlits(std::span<const MacroRouteObstructions> macros, bool vertical, const ClockWireTechnology& technology, const std::vector<int32_t>& ids,

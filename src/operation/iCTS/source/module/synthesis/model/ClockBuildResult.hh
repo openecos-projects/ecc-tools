@@ -104,7 +104,7 @@ struct ClockBuildRequest
 {
   Wrapper* wrapper = nullptr;
   const Config* config = nullptr;
-  const FastSTA* fast_sta = nullptr;
+  FastSTA* fast_sta = nullptr;
   std::optional<std::size_t> timing_context;
   const Clock* timing_owner = nullptr;
   const Design* design = nullptr;

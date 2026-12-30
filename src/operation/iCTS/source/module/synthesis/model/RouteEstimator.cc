@@ -44,40 +44,55 @@
 #include "parasitics/FastSTAParasitics.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 #include "wire/ClockWireGeometry.hh"
-
 namespace icts {
 namespace {
-
+auto finishPi(FastStaPiModel* pi, FastStaRcMoments moments, double total_pf) -> bool;
+auto finishEmptyRouteMeasurement(NetParasitics& net, FastStaPiModel* driver_pi) -> std::optional<NetParasitics>
+{
+  if (driver_pi != nullptr) {
+    *driver_pi = {.near_cap_pf = net.timing_load_pf};
+  }
+  return net;
+}
+auto finishRouteTreeRoot(const auto& tree, const auto& node_via_res, const auto& subtree_cap, auto& delay, FastStaPiModel* driver_pi, auto& moments,
+                         NetParasitics& net) -> bool
+{
+  const auto root = tree.get_root();
+  delay[root] += node_via_res[root] * subtree_cap[root] * icts::kOhmPfToNs;
+  if (driver_pi != nullptr && node_via_res[root] > 0.0) {
+    FastStaRcMoments root_shifted;
+    root_shifted.merge(moments[root], node_via_res[root]);
+    moments[root] = root_shifted;
+  }
+  return driver_pi == nullptr || finishPi(driver_pi, moments[root], net.timing_load_pf);
+}
+}  // namespace
+namespace {
 auto pointKey(const Point<int>& point) -> std::uint64_t
 {
   return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(point.get_x())) << 32U) | static_cast<std::uint32_t>(point.get_y());
 }
-
 auto liesOnLeg(const Point<int>& from, const Point<int>& to, const Point<int>& point) -> bool
 {
   const bool horizontal = from.get_y() == to.get_y() && from.get_y() == point.get_y();
   const bool vertical = from.get_x() == to.get_x() && from.get_x() == point.get_x();
   return (horizontal || vertical) && Rect<int>(from, to).contains(point);
 }
-
 struct WireLeg
 {
   double resistance_ohm;
   double cap_pf;
   Point<int> end;
 };
-
 struct ViaSite
 {
   std::size_t low = std::numeric_limits<std::size_t>::max();
   std::size_t high = 0U;
-
   auto attach(std::size_t layer) -> void
   {
     low = std::min(low, layer);
     high = std::max(high, layer);
   }
-
   auto attachPin(const std::optional<std::vector<int32_t>>& pin_layers, const ClockWireTechnology& technology) -> void
   {
     if (low > high || !pin_layers) {
@@ -98,7 +113,6 @@ struct ViaSite
     }
   }
 };
-
 class ViaSites
 {
  public:
@@ -107,7 +121,6 @@ class ViaSites
     _local.clear();
     _overflow.clear();
   }
-
   auto find(std::uint64_t key) -> ViaSite*
   {
     if (_overflow.empty()) {
@@ -117,7 +130,6 @@ class ViaSites
     const auto site = _overflow.find(key);
     return site == _overflow.end() ? nullptr : &site->second;
   }
-
   auto operator[](std::uint64_t key) -> ViaSite&
   {
     if (auto* site = find(key)) {
@@ -138,7 +150,6 @@ class ViaSites
   boost::container::small_vector<Entry, 32U> _local;
   boost::unordered_flat_map<std::uint64_t, ViaSite> _overflow;
 };
-
 auto registerWire(ViaSites& sites, const ClockWireTechnology* technology, const Point<int>& a, const Point<int>& b) -> void
 {
   if (technology != nullptr) {
@@ -147,7 +158,6 @@ auto registerWire(ViaSites& sites, const ClockWireTechnology* technology, const 
     sites[pointKey(b)].attach(layer);
   }
 }
-
 auto measureLeg(const Point<int>& start, const Point<int>& end, const ClockRouteSegmentRc& rc, const ClockWireOccupancyMap* occupancy, NetParasitics& net)
     -> WireLeg
 {
@@ -170,10 +180,6 @@ auto measureLeg(const Point<int>& start, const Point<int>& end, const ClockRoute
   net.timing_load_pf += timing_cap;
   return {length * rc.resistance_per_um_ohm, timing_cap, end};
 }
-
-// Walk distributed segments towards the driver using the same three
-// admittance moments as FastSTA. Each leg has half its C at each end.
-// The Elmore traversal already counts the downstream pin and via loads.
 auto prependLeg(FastStaRcMoments& subtree, const WireLeg& leg, double downstream_pf) -> void
 {
   subtree.y1 = downstream_pf + leg.cap_pf * 0.5;
@@ -181,10 +187,9 @@ auto prependLeg(FastStaRcMoments& subtree, const WireLeg& leg, double downstream
   parent.merge(subtree, leg.resistance_ohm);
   subtree = parent;
 }
-
 auto finishPi(FastStaPiModel* pi, FastStaRcMoments moments, double total_pf) -> bool
 {
-  if (!pi) {
+  if (pi == nullptr) {
     return true;
   }
   moments.y1 = total_pf;
@@ -195,10 +200,7 @@ auto finishPi(FastStaPiModel* pi, FastStaRcMoments moments, double total_pf) -> 
   *pi = *reduced;
   return true;
 }
-
-// A direct rectilinear connection has at most one leg in each direction.
 using WireLegs = boost::container::small_vector<WireLeg, 2U>;
-
 auto wireLegs(const Point<int>& from, const Point<int>& to, const std::array<ClockRouteSegmentRc, 2U>& leg_rc, const ClockRouteObstacles& router, bool from_pin,
               bool to_pin, NetParasitics& net, const ClockWireOccupancyMap* occupancy, const ClockWireTechnology* technology, ViaSites& sites)
     -> std::optional<WireLegs>
@@ -215,7 +217,6 @@ auto wireLegs(const Point<int>& from, const Point<int>& to, const std::array<Clo
     const auto& a = path[index - 1U];
     const auto& b = path[index];
     if (!direct && !router.direct(a, b)) {
-      // Only the access leg inside the pin's own macro may be blocked.
       const auto start = index == 1U && from_pin ? router.projectOutside(a) : a;
       const auto end = index + 1U == path.size() && to_pin ? router.projectOutside(b) : b;
       if (!liesOnLeg(a, b, start) || !liesOnLeg(a, b, end) || !router.direct(start, end)) {
@@ -234,22 +235,17 @@ auto wireLegs(const Point<int>& from, const Point<int>& to, const std::array<Clo
   }
   return legs;
 }
-
 }  // namespace
-
 auto ManhattanDbu(const Point<int>& a, const Point<int>& b) -> double
 {
   return std::abs(static_cast<double>(a.get_x()) - b.get_x()) + std::abs(static_cast<double>(a.get_y()) - b.get_y());
 }
-
 auto RectilinearJunction(const Point<int>& source, const Point<int>& first, const Point<int>& second) -> Point<int>
 {
-  // The coordinate-wise median lies on a shortest path between each pair.
   return Rect<int>(std::min(first.get_x(), second.get_x()), std::min(first.get_y(), second.get_y()), std::max(first.get_x(), second.get_x()),
                    std::max(first.get_y(), second.get_y()))
       .clamp(source);
 }
-
 auto RoutePathDistances(std::span<const Point<int>> path) -> std::vector<double>
 {
   std::vector<double> distances(path.size(), 0.0);
@@ -258,7 +254,6 @@ auto RoutePathDistances(std::span<const Point<int>> path) -> std::vector<double>
   }
   return distances;
 }
-
 auto RoutePathPoint(std::span<const Point<int>> path, std::span<const double> distances, double position) -> Point<int>
 {
   if (position <= distances.front()) {
@@ -273,7 +268,6 @@ auto RoutePathPoint(std::span<const Point<int>> path, std::span<const double> di
   const double ratio = (position - distances[next - 1U]) / (distances[next] - distances[next - 1U]);
   return {static_cast<int>(std::round(std::lerp(a.get_x(), b.get_x(), ratio))), static_cast<int>(std::round(std::lerp(a.get_y(), b.get_y(), ratio)))};
 }
-
 RouteEstimator::RouteEstimator(const ClockRouteSegmentRc& rc, const ClockRouteObstructions& obstructions, const ClockRouteObstructions& pin_access,
                                std::shared_ptr<const ClockWireOccupancyMap> occupancy, std::shared_ptr<const ClockWireTechnology> technology)
     : _rc(rc),
@@ -326,7 +320,6 @@ RouteEstimator::RouteEstimator(const ClockRouteSegmentRc& rc, const ClockRouteOb
         metal.insert(bp::rectangle_data<int64_t>(rect.xmin, rect.ymin, rect.xmax, rect.ymax));
       }
     }
-    // Intermediate layers may share the adjacent vias' enclosures.
     const auto scale = static_cast<long double>(tech.dbu_per_um);
     std::vector<bp::polygon_90_with_holes_data<int64_t>> polygons;
     metal.get(polygons);
@@ -363,45 +356,30 @@ RouteEstimator::RouteEstimator(const ClockRouteSegmentRc& rc, const ClockRouteOb
     }
   }
 }
-
-auto RouteEstimator::measureViaStack(const Point<int>& point, std::size_t low, std::size_t high, NetParasitics& net) const -> double
-{
-  if (low >= high) {
-    return 0.0;
-  }
-  ClockWireOccupancy rho;
-  if (_occupancy) {
-    const auto& tech = *_technology;
-    const auto x = NearestClockTrack(tech.layers[tech.vertical_layer], true, point.get_x(), std::numeric_limits<int>::min(), std::numeric_limits<int>::max())
-                       .value_or(point.get_x());
-    const auto y = NearestClockTrack(tech.layers[tech.horizontal_layer], false, point.get_y(), std::numeric_limits<int>::min(), std::numeric_limits<int>::max())
-                       .value_or(point.get_y());
-    rho = _occupancy->querySegmentOccupancy({x, y, x, y});
-  }
-  double timing = 0.0;
-  for (std::size_t layer = low; layer <= high; ++layer) {
-    const auto& metal = _via_metal[layer];
-    const auto& below_high = layer == low ? metal.upper : metal.joined;
-    const auto& shape = layer == high ? metal.lower : below_high;
-    const auto& coefficients = metal.coupling;
-    const auto coupled = _occupancy ? MeasureClockWireCoupling(coefficients, rho, shape.area_um2, shape.perimeter_um) : ClockWireCoupling{};
-    const auto physical
-        = static_cast<double>(shape.area_um2 * coefficients.area_capacitance_pf_per_um2 + shape.perimeter_um * coefficients.edge_capacitance_pf_per_um)
-          + coupled.physicalPf();
-    net.physical_load_pf += physical;
-    timing += physical + coupled.coplanar_pf;
-  }
-  net.timing_load_pf += timing;
-  return timing;
-}
-
 struct RouteEstimator::RouteTopology
 {
   std::optional<FLUTERouter::ClockSteinerTreeType> tree;
   std::vector<std::size_t> load_nodes;
+  std::vector<bool> macro_nodes;
   double pin_cap_pf = 0.0;
 };
-
+auto RouteEstimator::propagateRouteDelays(const RouteTopology& topology, const std::vector<std::size_t>& order, std::vector<double>& delay) -> void
+{
+  if (!topology.tree.has_value()) {
+    return;
+  }
+  const auto& nodes = topology.tree->get_nodes();
+  const auto& edges = topology.tree->get_edges();
+  for (const auto child : std::span<const std::size_t>(order).subspan(1U)) {
+    delay[child] += delay[edges[nodes[child].parent_edge_id].source_node_id];
+  }
+}
+auto RouteEstimator::finalizeRouteMeasurement(const RouteTopology& topology, const std::vector<double>& delay, NetParasitics& net) -> void
+{
+  for (std::size_t index = 0U; index < topology.load_nodes.size(); ++index) {
+    net.elmore_ns[index] = delay[topology.load_nodes[index]];
+  }
+}
 auto RouteEstimator::buildTopology(const Point<int>& driver, std::span<const ClockLoad> loads) -> RouteTopology
 {
   RouteTopology topology;
@@ -421,87 +399,118 @@ auto RouteEstimator::buildTopology(const Point<int>& driver, std::span<const Clo
   }
   if (!terminals.empty()) {
     topology.tree.emplace(FLUTERouter::buildTree({{"driver", driver}, 0.0, 0.0}, terminals));
+    topology.macro_nodes.assign(topology.tree->node_count(), false);
+    for (std::size_t index = 0U; index < loads.size(); ++index) {
+      const auto node = topology.load_nodes.at(index);
+      if (node < topology.macro_nodes.size()) {
+        topology.macro_nodes.at(node) = topology.macro_nodes.at(node) || loads[index].kind == LoadKind::kSinkMacro;
+      }
+    }
   }
   return topology;
 }
+auto RouteEstimator::measureRouteLeg(const Point<int>& driver, const ClockLoad& load, const std::optional<std::vector<int32_t>>& driver_layers,
+                                     const ClockRouteObstacles& router, FastStaPiModel* pi) const -> std::optional<NetParasitics>
+{
+  const auto& target = load.access_geom.point;
+  NetParasitics net{.physical_load_pf = load.pin_cap_pf, .timing_load_pf = load.pin_cap_pf, .elmore_ns = {0.0}};
+  if (driver == target) {
+    if (pi != nullptr) {
+      *pi = {.near_cap_pf = net.timing_load_pf};
+    }
+    return net;
+  }
+  thread_local ViaSites sites;
+  sites.clear();
+  const auto legs = wireLegs(driver, target, _leg_rc, router, true, true, net, _occupancy.get(), _technology.get(), sites);
+  if (!legs) {
+    return std::nullopt;
+  }
+  const auto take_via = [&](const Point<int>& point) -> std::pair<double, double> {
+    auto* site = sites.find(pointKey(point));
+    if (site == nullptr || site->low > site->high) {
+      return {0.0, 0.0};
+    }
+    double resistance = 0.0;
+    const auto cap = measureViaStack(point, site->low, site->high, net, &resistance);
+    *site = {};
+    return {cap, resistance};
+  };
+  FastStaRcMoments moments;
+  double cap = load.pin_cap_pf;
+  if (_technology != nullptr) {
+    auto* driver_site = sites.find(pointKey(driver));
+    if (driver_site != nullptr) {
+      driver_site->attachPin(driver_layers, *_technology);
+    }
+    auto* target_site = sites.find(pointKey(target));
+    if (target_site != nullptr) {
+      target_site->attachPin(load.access_geom.pin_layers, *_technology);
+    }
+    const auto [target_via_cap, target_via_resistance] = take_via(target);
+    cap += target_via_cap;
+    net.elmore_ns.front() += target_via_resistance * cap * icts::kOhmPfToNs;
+  }
+  for (const auto& leg : *legs | std::views::reverse) {
+    if (_technology != nullptr) {
+      const auto [via_cap, via_resistance] = take_via(leg.end);
+      cap += via_cap;
+      net.elmore_ns.front() += via_resistance * cap * icts::kOhmPfToNs;
+      if (via_resistance > 0.0) {
+        FastStaRcMoments via_shifted;
+        via_shifted.merge(moments, via_resistance);
+        moments = via_shifted;
+      }
+    }
+    if (pi != nullptr) {
+      prependLeg(moments, leg, cap);
+    }
+    net.elmore_ns.front() += leg.resistance_ohm * (cap + leg.cap_pf * 0.5) * icts::kOhmPfToNs;
+    cap += leg.cap_pf;
+  }
+  if (_technology != nullptr) {
+    const auto [driver_via_cap, driver_via_resistance] = take_via(driver);
+    cap += driver_via_cap;
+    net.elmore_ns.front() += driver_via_resistance * cap * icts::kOhmPfToNs;
+    if (driver_via_resistance > 0.0) {
+      FastStaRcMoments via_shifted;
+      via_shifted.merge(moments, driver_via_resistance);
+      moments = via_shifted;
+    }
+  }
+  if (!finishPi(pi, moments, net.timing_load_pf)) {
+    return std::nullopt;
+  }
+  return net;
+}
 
+auto RouteEstimator::measureSingleLoad(const Point<int>& driver, const ClockLoad& load, const std::optional<std::vector<int32_t>>& driver_layers,
+                                       FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>
+{
+  const auto& target = load.access_geom.point;
+  const auto& active_router = singleLoadRouter(load);
+  auto route = measureRouteLeg(driver, load, driver_layers, active_router, driver_pi);
+  if (route && !_macro_access_router && _pin_access && load.kind == LoadKind::kSinkMacro) {
+    const auto pin_edge = _pin_access->projectOutside(target);
+    if (!_pin_access->containsWire(pin_edge) && active_router.containsWire(pin_edge)) {
+      FastStaPiModel access_pi;
+      auto access = measureRouteLeg(driver, load, driver_layers, *_pin_access, driver_pi != nullptr ? &access_pi : nullptr);
+      if (access) {
+        if (driver_pi != nullptr) {
+          *driver_pi = access_pi;
+        }
+        return access;
+      }
+    }
+  }
+  return route;
+}
 auto RouteEstimator::measure(const Point<int>& driver, std::span<const ClockLoad> loads, const std::optional<std::vector<int32_t>>& driver_layers,
                              FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>
 {
   if (loads.size() == 1U) {
-    const auto& load = loads.front();
-    const auto& target = load.access_geom.point;
-    const auto measure_leg = [&](const ClockRouteObstacles& router, FastStaPiModel* pi) -> std::optional<NetParasitics> {
-      NetParasitics net{.physical_load_pf = load.pin_cap_pf, .timing_load_pf = load.pin_cap_pf, .elmore_ns = {0.0}};
-      if (driver == target) {
-        if (pi) {
-          *pi = {.near_cap_pf = net.timing_load_pf};
-        }
-        return net;
-      }
-      // A two-terminal FLUTE tree has one edge. Use the same physical leg,
-      // pin vias and Elmore accumulation without allocating a Steiner tree.
-      thread_local ViaSites sites;
-      sites.clear();
-      const auto legs = wireLegs(driver, target, _leg_rc, router, true, true, net, _occupancy.get(), _technology.get(), sites);
-      if (!legs) {
-        return std::nullopt;
-      }
-      const auto take_via_cap = [&](const Point<int>& point) -> double {
-        auto* site = sites.find(pointKey(point));
-        if (site == nullptr || site->low > site->high) {
-          return 0.0;
-        }
-        const auto cap = measureViaStack(point, site->low, site->high, net);
-        *site = {};
-        return cap;
-      };
-      FastStaRcMoments moments;
-      double cap = load.pin_cap_pf;
-      if (_technology) {
-        if (auto* site = sites.find(pointKey(driver))) {
-          site->attachPin(driver_layers, *_technology);
-        }
-        if (auto* site = sites.find(pointKey(target))) {
-          site->attachPin(load.access_geom.pin_layers, *_technology);
-        }
-        (void) take_via_cap(driver);
-        cap += take_via_cap(target);
-      }
-      for (const auto& leg : *legs | std::views::reverse) {
-        if (_technology) {
-          cap += take_via_cap(leg.end);
-        }
-        if (pi) {
-          prependLeg(moments, leg, cap);
-        }
-        net.elmore_ns.front() += leg.resistance_ohm * (cap + leg.cap_pf * 0.5) * icts::kOhmPfToNs;
-        cap += leg.cap_pf;
-      }
-      if (!finishPi(pi, moments, net.timing_load_pf)) {
-        return std::nullopt;
-      }
-      return net;
-    };
-    const auto& active_router = singleLoadRouter(load);
-    auto route = measure_leg(active_router, driver_pi);
-    if (route && !_macro_access_router && _pin_access && load.kind == LoadKind::kSinkMacro) {
-      const auto pin_edge = _pin_access->projectOutside(target);
-      const bool buried = !_pin_access->containsWire(pin_edge) && active_router.containsWire(pin_edge);
-      if (buried) {
-        FastStaPiModel access_pi;
-        if (auto access = measure_leg(*_pin_access, driver_pi ? &access_pi : nullptr)) {
-          if (driver_pi) {
-            *driver_pi = access_pi;
-          }
-          return access;
-        }
-      }
-    }
-    return route;
+    return measureSingleLoad(driver, loads.front(), driver_layers, driver_pi);
   }
-  // Terminal ordering and capacitance determine the initial tree. The two
-  // obstruction models independently project and route that same topology.
   const auto topology = buildTopology(driver, loads);
   auto route = measureOn(_router, topology, driver, loads, driver_layers, driver_pi);
   if (!route || !_pin_access || loads.empty()) {
@@ -512,18 +521,16 @@ auto RouteEstimator::measure(const Point<int>& driver, std::span<const ClockLoad
   if (!has_macro && !all_flip_flops) {
     return route;
   }
-  // Price the base-pair detour for shared terminal leaves when it carries more load.
   FastStaPiModel access_pi;
-  auto access = measureOn(*_pin_access, topology, driver, loads, driver_layers, driver_pi ? &access_pi : nullptr);
+  auto access = measureOn(*_pin_access, topology, driver, loads, driver_layers, (driver_pi != nullptr) ? &access_pi : nullptr);
   if (access && std::max(access->physical_load_pf, access->timing_load_pf) > std::max(route->physical_load_pf, route->timing_load_pf)) {
-    if (driver_pi) {
+    if (driver_pi != nullptr) {
       *driver_pi = access_pi;
     }
     return access;
   }
   return route;
 }
-
 auto RouteEstimator::pinAccessCrossingUm(const Point<int>& from, const Point<int>& to) const -> double
 {
   if (!_pin_access_crossings) {
@@ -531,7 +538,6 @@ auto RouteEstimator::pinAccessCrossingUm(const Point<int>& from, const Point<int
   }
   return _pin_access_crossings->interiorLengthDbu(_pin_access->projectOutside(from), _pin_access->projectOutside(to)) / _rc.dbu_per_um;
 }
-
 auto RouteEstimator::trunkPinAccessCrossingUm(const Point<int>& from, std::span<const ClockLoad> loads) const -> double
 {
   if (!_pin_access_crossings) {
@@ -545,7 +551,6 @@ auto RouteEstimator::trunkPinAccessCrossingUm(const Point<int>& from, std::span<
   }
   return sum;
 }
-
 auto RouteEstimator::pinAccessDetourLowerBound(const Point<int>& from, const Point<int>& to) const -> double
 {
   if (!_pin_access) {
@@ -553,20 +558,14 @@ auto RouteEstimator::pinAccessDetourLowerBound(const Point<int>& from, const Poi
   }
   return std::max(_pin_access_horizontal->crossing(from, to).detour_dbu, _pin_access_vertical->crossing(from, to).detour_dbu);
 }
-
 auto RouteEstimator::blocksPinAccessMove(const Point<int>& from, const Point<int>& to) const -> bool
 {
   return _pin_access && (pinAccessDetourLowerBound(from, to) > 0.0 || (_pin_access->containsWire(to) && !_pin_access->containsWire(from)));
 }
-
 auto RouteEstimator::blocksTrunkAccessMove(const Point<int>& from, const Point<int>& to) const -> bool
 {
-  // The capacity-aware map keeps horizontal, vertical, and via obstacles
-  // separate. The pin-access map can close a corridor that still has
-  // an orthogonal route on an upper plane.
   return detourLowerBound(from, to) > 0.0 || (_router.contains(to) && !_router.contains(from));
 }
-
 auto RouteEstimator::trunkAccessTarget(const Point<int>& from, const Point<int>& to) const -> Point<int>
 {
   if (!blocksTrunkAccessMove(from, to)) {
@@ -581,7 +580,6 @@ auto RouteEstimator::trunkAccessTarget(const Point<int>& from, const Point<int>&
   }
   return vertical_clear ? vertical : from;
 }
-
 auto RouteEstimator::requiresPinAccessDetour(const Point<int>& from, const Point<int>& target) const -> bool
 {
   const auto to = _pin_access->projectOutside(target);
@@ -598,7 +596,6 @@ auto RouteEstimator::requiresPinAccessDetour(const Point<int>& from, const Point
   const auto distance = std::inner_product(points.begin(), std::prev(points.end()), std::next(points.begin()), 0.0, std::plus<>{}, ManhattanDbu);
   return distance > ManhattanDbu(from, to);
 }
-
 auto RouteEstimator::pinAccessDetours(const Point<int>& driver, std::span<const ClockLoad> loads, PinAccessLoads scope) const -> std::size_t
 {
   if (!_pin_access || loads.empty() || (loads.size() == 1U && loads.front().kind != LoadKind::kBuiltBuffer)) {
@@ -612,7 +609,6 @@ auto RouteEstimator::pinAccessDetours(const Point<int>& driver, std::span<const 
     return selected && requiresPinAccessDetour(from, load.access_geom.point);
   }));
 }
-
 auto RouteEstimator::hasPinAccessDetour(const Point<int>& driver, std::span<const ClockLoad> loads) const -> bool
 {
   if (_pin_access == nullptr || loads.size() <= 1U) {
@@ -623,70 +619,68 @@ auto RouteEstimator::hasPinAccessDetour(const Point<int>& driver, std::span<cons
     return (load.kind == LoadKind::kSinkFF || load.kind == LoadKind::kSinkMacro) && requiresPinAccessDetour(from, load.access_geom.point);
   });
 }
-
 auto RouteEstimator::measureOn(const ClockRouteObstacles& router, const RouteTopology& topology, const Point<int>& driver, std::span<const ClockLoad> loads,
                                const std::optional<std::vector<int32_t>>& driver_layers, FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>
 {
   NetParasitics net{.physical_load_pf = topology.pin_cap_pf, .timing_load_pf = topology.pin_cap_pf, .elmore_ns = std::vector<double>(loads.size())};
   if (!topology.tree) {
-    if (driver_pi) {
-      *driver_pi = {.near_cap_pf = net.timing_load_pf};
-    }
-    return net;
+    return finishEmptyRouteMeasurement(net, driver_pi);
   }
-
   const auto& tree = *topology.tree;
   const auto& nodes = tree.get_nodes();
   const auto& edges = tree.get_edges();
+  const auto macro_router = [&](std::size_t node_id) -> const ClockRouteObstacles* {
+    return &router == &_router && _macro_access_router && node_id < topology.macro_nodes.size() && topology.macro_nodes.at(node_id) ? _macro_access_router.get()
+                                                                                                                                    : &router;
+  };
   struct RouteScratch
   {
     std::vector<Point<int>> coordinates;
     std::vector<double> subtree_cap;
     std::vector<double> delay;
+    std::vector<double> node_via_res;
     std::vector<WireLegs> legs;
     std::vector<std::size_t> order;
     ViaSites sites;
   };
   thread_local RouteScratch scratch;
-  auto& [coordinates, subtree_cap, delay, legs, order, sites] = scratch;
-  coordinates.clear();
-  subtree_cap.clear();
-  coordinates.reserve(nodes.size());
-  subtree_cap.reserve(nodes.size());
+  auto& [coordinates, subtree_cap, delay, node_via_res, legs, order, sites] = scratch;
+  coordinates.clear(), subtree_cap.clear();
+  coordinates.reserve(nodes.size()), subtree_cap.reserve(nodes.size());
+  node_via_res.clear(), node_via_res.resize(nodes.size(), 0.0);
   for (const auto& node : nodes) {
     coordinates.push_back(node.is_terminal ? node.location : router.projectOutside(node.location));
     subtree_cap.push_back(node.pin_cap);
   }
-  sites.clear();
-  legs.resize(edges.size());
-  order.assign(1U, tree.get_root());
+  sites.clear(), legs.resize(edges.size()), order.assign(1U, tree.get_root());
   for (std::size_t index = 0U; index < order.size(); ++index) {
     const auto parent = order[index];
     for (const auto edge_id : nodes[parent].child_edge_ids) {
       const auto child = edges[edge_id].target_node_id;
-      auto segments = wireLegs(coordinates[parent], coordinates[child], _leg_rc, router, nodes[parent].is_terminal, nodes[child].is_terminal, net,
+      const auto* edge_router
+          = macro_router(parent) == _macro_access_router.get() || macro_router(child) == _macro_access_router.get() ? _macro_access_router.get() : &router;
+      auto segments = wireLegs(coordinates[parent], coordinates[child], _leg_rc, *edge_router, nodes[parent].is_terminal, nodes[child].is_terminal, net,
                                _occupancy.get(), _technology.get(), sites);
-      if (!segments) {
+      if (!segments)
         return std::nullopt;
-      }
       legs[edge_id] = std::move(*segments);
       order.push_back(child);
     }
   }
-
   const auto attach_pin = [&](const Point<int>& point, const std::optional<std::vector<int32_t>>& layers) -> void {
     if (auto* site = sites.find(pointKey(point))) {
       site->attachPin(layers, *_technology);
     }
   };
-  const auto take_via_cap = [&](const Point<int>& point) -> double {
+  const auto take_via = [&](const Point<int>& point) -> std::pair<double, double> {
     auto* site = sites.find(pointKey(point));
     if (site == nullptr || site->low > site->high) {
-      return 0.0;
+      return {0.0, 0.0};
     }
-    const double cap = measureViaStack(point, site->low, site->high, net);
+    double resistance = 0.0;
+    const double cap = measureViaStack(point, site->low, site->high, net, &resistance);
     *site = {};
-    return cap;
+    return {cap, resistance};
   };
   if (_technology) {
     attach_pin(driver, driver_layers);
@@ -694,48 +688,58 @@ auto RouteEstimator::measureOn(const ClockRouteObstacles& router, const RouteTop
       attach_pin(load.access_geom.point, load.access_geom.pin_layers);
     }
     for (const auto id : order) {
-      subtree_cap[id] += take_via_cap(coordinates[id]);
+      const auto [via_cap, via_res] = take_via(coordinates[id]);
+      subtree_cap[id] += via_cap;
+      node_via_res[id] = via_res;
     }
   }
-  std::vector<FastStaRcMoments> moments(driver_pi ? nodes.size() : 0U);
+  std::vector<FastStaRcMoments> moments(driver_pi != nullptr ? nodes.size() : 0U);
   delay.assign(nodes.size(), 0.0);
   for (std::size_t index = order.size(); index > 1U; --index) {
     const auto child = order[index - 1U];
     const auto edge = nodes[child].parent_edge_id;
     auto cap = subtree_cap[child];
+    delay[child] += node_via_res[child] * cap * icts::kOhmPfToNs;
+    if (driver_pi != nullptr && node_via_res[child] > 0.0) {
+      FastStaRcMoments via_shifted;
+      via_shifted.merge(moments[child], node_via_res[child]);
+      moments[child] = via_shifted;
+    }
     for (const auto& leg : legs[edge] | std::views::reverse) {
       if (_technology) {
-        cap += take_via_cap(leg.end);
+        const auto [via_cap, via_res] = take_via(leg.end);
+        cap += via_cap;
+        delay[child] += via_res * cap * icts::kOhmPfToNs;
+        if (driver_pi != nullptr && via_res > 0.0) {
+          FastStaRcMoments via_shifted;
+          via_shifted.merge(moments[child], via_res);
+          moments[child] = via_shifted;
+        }
       }
-      if (driver_pi) {
+      if (driver_pi != nullptr) {
         prependLeg(moments[child], leg, cap);
       }
       delay[child] += leg.resistance_ohm * (cap + leg.cap_pf * 0.5) * icts::kOhmPfToNs;
       cap += leg.cap_pf;
     }
+    subtree_cap[child] = cap;
     const auto parent = edges[edge].source_node_id;
-    subtree_cap[parent] += cap;
-    if (driver_pi) {
+    subtree_cap[parent] += subtree_cap[child];
+    if (driver_pi != nullptr) {
       moments[parent].merge(moments[child], 0.0);
     }
   }
-  if (driver_pi && !finishPi(driver_pi, moments[tree.get_root()], net.timing_load_pf)) {
+  if (!finishRouteTreeRoot(tree, node_via_res, subtree_cap, delay, driver_pi, moments, net)) {
     return std::nullopt;
   }
-  for (const auto child : std::span<const std::size_t>(order).subspan(1U)) {
-    delay[child] += delay[edges[nodes[child].parent_edge_id].source_node_id];
-  }
-  for (std::size_t index = 0U; index < topology.load_nodes.size(); ++index) {
-    net.elmore_ns[index] = delay[topology.load_nodes[index]];
-  }
+  propagateRouteDelays(topology, order, delay);
+  finalizeRouteMeasurement(topology, delay, net);
   return net;
 }
-
 auto RouteEstimator::singleLoadRouter(const ClockLoad& load) const -> const ClockRouteObstacles&
 {
   return _macro_access_router && load.kind == LoadKind::kSinkMacro ? *_macro_access_router : _router;
 }
-
 auto RouteEstimator::buildPath(const Point<int>& from, const ClockLoad& load, PathMode mode) const -> std::vector<Point<int>>
 {
   const auto& router = singleLoadRouter(load);
@@ -750,7 +754,6 @@ auto RouteEstimator::buildPath(const Point<int>& from, const ClockLoad& load, Pa
       }
       const bool keep_clear_diagonal = mode == PathMode::kClearDiagonal && !intersectsObstructions(Rect<int>{start, end});
       if (start.get_x() != end.get_x() && start.get_y() != end.get_y() && !keep_clear_diagonal) {
-        // Expand an obstructed or requested diagonal into a routed orthogonal bend.
         const Point<int> horizontal{end.get_x(), start.get_y()};
         const Point<int> vertical{start.get_x(), end.get_y()};
         const auto& first = mode == PathMode::kVerticalFirst ? vertical : horizontal;
@@ -768,42 +771,34 @@ auto RouteEstimator::buildPath(const Point<int>& from, const ClockLoad& load, Pa
   }
   return path;
 }
-
 auto RouteEstimator::path(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>
 {
   return buildPath(from, load, PathMode::kHorizontalFirst);
 }
-
 auto RouteEstimator::repeaterPath(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>
 {
   return buildPath(from, load, PathMode::kClearDiagonal);
 }
-
 auto RouteEstimator::alternatePath(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>
 {
   return buildPath(from, load, PathMode::kVerticalFirst);
 }
-
 auto RouteEstimator::detourLowerBound(const Point<int>& from, const Point<int>& to) const -> double
 {
   return std::max(_horizontal.crossing(from, to).detour_dbu, _vertical.crossing(from, to).detour_dbu);
 }
-
 auto RouteEstimator::distance(const Point<int>& from, const Point<int>& to) const -> double
 {
   return ManhattanDbu(from, to) + detourLowerBound(from, to);
 }
-
 auto RouteEstimator::intersectsObstructions(const Rect<int>& bounds) const -> bool
 {
   return _horizontal.intersects(bounds.get_lower_left(), bounds.get_upper_right()) || _vertical.intersects(bounds.get_lower_left(), bounds.get_upper_right());
 }
-
 auto RouteEstimator::outsideObstructions(const Point<int>& point) const -> bool
 {
   return !_router.contains(point);
 }
-
 auto RouteEstimator::minimumRoutePitchDbu() const -> double
 {
   double pitch = std::numeric_limits<double>::infinity();
@@ -817,10 +812,8 @@ auto RouteEstimator::minimumRoutePitchDbu() const -> double
       }
     }
   }
-  // The obstruction router also supports designs with only a DBU grid.
   return std::isfinite(pitch) ? pitch : 1.0;
 }
-
 auto RouteEstimator::wireCapFloors() const -> std::array<double, 2>
 {
   const auto floor = [&](const ClockRouteSegmentRc& leg) -> std::array<double, 2> {
@@ -835,22 +828,18 @@ auto RouteEstimator::wireCapFloors() const -> std::array<double, 2>
   const auto v = floor(_leg_rc.back());
   return {std::min(h[0], v[0]), std::min(h[1], v[1])};
 }
-
 auto RouteEstimator::minTimingCapPerUm() const -> double
 {
   return wireCapFloors()[1];
 }
-
 auto RouteEstimator::minWireCapPerUm() const -> double
 {
   return std::ranges::max(wireCapFloors());
 }
-
 auto RouteEstimator::extensionCapPf(double distance_dbu) const -> double
 {
   return _rc.dbu_per_um > 0.0 ? distance_dbu / _rc.dbu_per_um * std::max(_rc.capacitance_per_um_pf, _rc.timing_capacitance_per_um_pf) : 0.0;
 }
-
 auto RouteEstimator::escapeAnchor(const Point<int>& anchor, std::span<const ClockLoad> loads) const -> std::optional<Point<int>>
 {
   const auto escaped = _router.projectOutside(anchor);
@@ -871,7 +860,6 @@ auto RouteEstimator::escapeAnchor(const Point<int>& anchor, std::span<const Cloc
   }
   return route.size() > 2U ? std::optional{route[1]} : std::nullopt;
 }
-
 auto RouteEstimator::detourEscapeAnchors(const Point<int>& driver, std::span<const ClockLoad> loads) const -> std::vector<Point<int>>
 {
   if (loads.size() != 1U) {
@@ -910,5 +898,4 @@ auto RouteEstimator::detourEscapeAnchors(const Point<int>& driver, std::span<con
   }
   return candidates;
 }
-
 }  // namespace icts

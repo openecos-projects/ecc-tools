@@ -35,6 +35,7 @@
 #include "IdbDesign.h"
 #include "IdbEnum.h"
 #include "IdbGroup.h"
+#include "IdbHalo.h"
 #include "IdbInstance.h"
 #include "IdbLayout.h"
 #include "IdbRegion.h"
@@ -183,6 +184,80 @@ auto Wrapper::queryInstOrientation(const std::string& name) const -> std::option
   return inst == nullptr ? std::nullopt : ReadOrientation(inst->get_orient());
 }
 
+namespace {
+
+auto appendPlacementInstance(idb::IdbInstance* inst, bool footprints_only, CellPlacementEnvironment& result) -> bool
+{
+  if (inst == nullptr || inst->get_name().empty()) {
+    return false;
+  }
+  result.input_instance_names.push_back(inst->get_name());
+  const auto status = inst->get_status();
+  if (status != idb::IdbPlacementStatus::kPlaced && status != idb::IdbPlacementStatus::kFixed && status != idb::IdbPlacementStatus::kCover) {
+    return true;
+  }
+  const auto rect = CopyRect(inst->get_bounding_box());
+  if (!rect.has_value()) {
+    return false;
+  }
+  const auto orientation = ReadOrientation(inst->get_orient());
+  auto* origin = inst->get_coordinate();
+  if (!orientation.has_value() || origin == nullptr || inst->get_cell_master() == nullptr) {
+    return false;
+  }
+  const bool hard_obstacle = status != idb::IdbPlacementStatus::kPlaced || !inst->get_cell_master()->is_core();
+  auto* halo = inst->get_halo();
+  if (halo != nullptr && !halo->is_soft()) {
+    const auto left = std::max<int64_t>(0, halo->get_extend_lef());
+    const auto bottom = std::max<int64_t>(0, halo->get_extend_bottom());
+    const auto right = std::max<int64_t>(0, halo->get_extend_right());
+    const auto top = std::max<int64_t>(0, halo->get_extend_top());
+    if (left > 0 || bottom > 0 || right > 0 || top > 0) {
+      const auto min_x = static_cast<int64_t>(rect->get_min_x()) - left;
+      const auto min_y = static_cast<int64_t>(rect->get_min_y()) - bottom;
+      const auto max_x = static_cast<int64_t>(rect->get_max_x()) + right;
+      const auto max_y = static_cast<int64_t>(rect->get_max_y()) + top;
+      if (min_x < std::numeric_limits<int>::min() || min_y < std::numeric_limits<int>::min() || max_x > std::numeric_limits<int>::max()
+          || max_y > std::numeric_limits<int>::max() || min_x >= max_x || min_y >= max_y) {
+        return false;
+      }
+      result.blockages.push_back({.bounds = Rect<int>(static_cast<int>(min_x), static_cast<int>(min_y), static_cast<int>(max_x), static_cast<int>(max_y)),
+                                  .soft = false,
+                                  .max_density = std::nullopt});
+    }
+  }
+  if (footprints_only) {
+    result.footprints.push_back({*rect, hard_obstacle});
+    return true;
+  }
+  result.placed_instances.push_back({.name = inst->get_name(),
+                                     .cell_master = inst->get_cell_master()->get_name(),
+                                     .origin = Point<int>(origin->get_x(), origin->get_y()),
+                                     .orientation = *orientation,
+                                     .bounds = *rect,
+                                     .hard_obstacle = hard_obstacle});
+  return true;
+}
+
+auto appendPlacementInstances(idb::IdbDesign* design, bool footprints_only, CellPlacementEnvironment& result) -> bool
+{
+  const auto& instances = design->get_instance_list()->get_instance_list();
+  result.input_instance_names.reserve(instances.size());
+  if (footprints_only) {
+    result.footprints.reserve(instances.size());
+  } else {
+    result.placed_instances.reserve(instances.size());
+  }
+  for (auto* inst : instances) {
+    if (!appendPlacementInstance(inst, footprints_only, result)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 auto Wrapper::queryClockPlacementEnvironment(bool footprints_only) const -> std::optional<CellPlacementEnvironment>
 {
   if (_idb_layout == nullptr || _idb_design == nullptr || _idb_layout->get_rows() == nullptr || _idb_design->get_instance_list() == nullptr) {
@@ -229,42 +304,8 @@ auto Wrapper::queryClockPlacementEnvironment(bool footprints_only) const -> std:
   if (result.rows.empty()) {
     return std::nullopt;
   }
-  const auto& instances = _idb_design->get_instance_list()->get_instance_list();
-  result.input_instance_names.reserve(instances.size());
-  if (footprints_only) {
-    result.footprints.reserve(instances.size());
-  } else {
-    result.placed_instances.reserve(instances.size());
-  }
-  for (auto* inst : instances) {
-    if (inst == nullptr || inst->get_name().empty()) {
-      return std::nullopt;
-    }
-    result.input_instance_names.push_back(inst->get_name());
-    const auto status = inst->get_status();
-    if (status != idb::IdbPlacementStatus::kPlaced && status != idb::IdbPlacementStatus::kFixed && status != idb::IdbPlacementStatus::kCover) {
-      continue;
-    }
-    const auto rect = CopyRect(inst->get_bounding_box());
-    if (!rect.has_value()) {
-      return std::nullopt;
-    }
-    const auto orientation = ReadOrientation(inst->get_orient());
-    auto* origin = inst->get_coordinate();
-    if (!orientation.has_value() || origin == nullptr || inst->get_cell_master() == nullptr) {
-      return std::nullopt;
-    }
-    const bool hard_obstacle = status != idb::IdbPlacementStatus::kPlaced || !inst->get_cell_master()->is_core();
-    if (footprints_only) {
-      result.footprints.push_back({*rect, hard_obstacle});
-      continue;
-    }
-    result.placed_instances.push_back({.name = inst->get_name(),
-                                       .cell_master = inst->get_cell_master()->get_name(),
-                                       .origin = Point<int>(origin->get_x(), origin->get_y()),
-                                       .orientation = *orientation,
-                                       .bounds = *rect,
-                                       .hard_obstacle = hard_obstacle});
+  if (!appendPlacementInstances(_idb_design, footprints_only, result)) {
+    return std::nullopt;
   }
   if (auto* blockages = _idb_design->get_blockage_list(); blockages != nullptr) {
     for (auto* blockage : blockages->get_blockage_list()) {

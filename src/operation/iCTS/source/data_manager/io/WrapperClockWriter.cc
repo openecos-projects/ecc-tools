@@ -43,6 +43,7 @@
 #include "IdbTerm.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "WrapperClockWriterRetire.hh"
 #include "adapter/fast_sta/state/FastSTATypes.hh"
 #include "boost/geometry/geometries/box.hpp"
 #include "boost/geometry/geometries/point.hpp"
@@ -247,23 +248,6 @@ struct ClockTreeIdbPreexistingObjects
   std::map<idb::IdbSpecialNet*, ClockTreeIdbSpecialPins> special_pins;
 };
 
-auto AttachIdbPinToClockTreeNet(idb::IdbDesign* idb_design, idb::IdbNet* idb_net, idb::IdbPin* idb_pin) -> bool
-{
-  if (idb_design == nullptr || idb_net == nullptr || idb_pin == nullptr) {
-    return false;
-  }
-
-  return idb_design->connectPinToNet(idb_pin, idb_net);
-}
-
-auto DetachIdbNetPins(idb::IdbDesign* idb_design, idb::IdbNet* idb_net) -> void
-{
-  if (idb_design == nullptr || idb_net == nullptr) {
-    return;
-  }
-  idb_design->disconnectAllPinsFromNet(idb_net);
-}
-
 auto FindIdbInstPinByCtsPinName(idb::IdbInstance* idb_inst, const std::string& pin_name) -> idb::IdbPin*
 {
   if (idb_inst == nullptr || idb_inst->get_pin_list() == nullptr || pin_name.empty()) {
@@ -344,7 +328,10 @@ auto CollectClockTreeIdbNetPins(idb::IdbNet* idb_net) -> ClockTreeIdbNetPins
 class Wrapper::CtsClockIdbWriter
 {
  public:
-  CtsClockIdbWriter(Wrapper& wrapper, Design& design) : _wrapper(&wrapper), _design(&design) {}
+  CtsClockIdbWriter(Wrapper& wrapper, Design& design, IdbObjectRetireCallback pre_retire)
+      : _wrapper(&wrapper), _design(&design), _retire_notifier(std::move(pre_retire))
+  {
+  }
 
   auto writeClocksDetailed(const std::vector<Clock*>& clocks, const ClockWireTechnology* technology, std::span<const FastStaParasiticNetFact> routes)
       -> WrapperWriteSummary
@@ -913,13 +900,19 @@ class Wrapper::CtsClockIdbWriter
     auto* idb_design = _wrapper->_idb_design;
     const auto& edits = _design->preexisting_clock_edits();
     for (const auto& [name, edit] : edits.absorbed_insts) {
+      auto* inst = idb_design->get_instance_list()->find_instance(name);
+      _retire_notifier.notify(inst);
       if (!idb_design->removeInstanceSafe(name)) {
         return false;
       }
     }
     for (const auto& name : edits.absorbed_preexisting_net_names) {
       auto* net = idb_design->get_net_list()->find_net(name);
-      if (net == nullptr || net->get_pin_number() != 0 || !idb_design->removeNetSafe(name)) {
+      if (net == nullptr || net->get_pin_number() != 0) {
+        return false;
+      }
+      _retire_notifier.notify(net);
+      if (!idb_design->removeNetSafe(name)) {
         return false;
       }
     }
@@ -1162,6 +1155,7 @@ class Wrapper::CtsClockIdbWriter
       if (!_design->preexisting_clock_edits().inst_edits.contains(inst->get_name()) && idb_inst->get_type() != idb::IdbInstanceType::kTiming) {
         return nullptr;
       }
+      _retire_notifier.notify(idb_inst);
       if (!_wrapper->_idb_design->replaceInstanceMaster(inst->get_name(), inst->get_cell_master(), true)) {
         return nullptr;
       }
@@ -1405,6 +1399,7 @@ class Wrapper::CtsClockIdbWriter
         continue;
       }
       DetachIdbNetPins(_wrapper->_idb_design, created_net);
+      _retire_notifier.notify(created_net);
       restored = _wrapper->_idb_design->removeNetSafe(net_name) && restored;
     }
     return restored;
@@ -1420,6 +1415,7 @@ class Wrapper::CtsClockIdbWriter
       if (current == nullptr) {
         current = design->createInstance(name, state.master, state.type, state.status, state.orientation, state.origin.get_x(), state.origin.get_y());
       } else if (current->get_cell_master() == nullptr || current->get_cell_master()->get_name() != state.master) {
+        _retire_notifier.notify(current);
         restored = design->replaceInstanceMaster(name, state.master, true) && restored;
       }
       if (current == nullptr) {
@@ -1528,6 +1524,8 @@ class Wrapper::CtsClockIdbWriter
       if (restore_data.inst_names.contains(inst_name) || idb_inst_list->find_instance(inst_name) == nullptr) {
         continue;
       }
+      auto* inst = idb_inst_list->find_instance(inst_name);
+      _retire_notifier.notify(inst);
       restored = _wrapper->_idb_design->removeInstanceSafe(inst_name) && restored;
     }
     return restored;
@@ -1611,14 +1609,16 @@ class Wrapper::CtsClockIdbWriter
   std::map<idb::IdbNet*, idb::IdbRegularWireList> _replacement;
   Wrapper* _wrapper = nullptr;
   Design* _design = nullptr;
+  WrapperClockWriterRetire _retire_notifier;
+
   std::string _failed_net_name;
   std::string _failure_reason;
 };
 
 auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks, const ClockWireTechnology* technology,
-                                  std::span<const FastStaParasiticNetFact> routes) -> WrapperWriteSummary
+                                  std::span<const FastStaParasiticNetFact> routes, IdbObjectRetireCallback pre_retire) -> WrapperWriteSummary
 {
-  return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks, technology, routes);
+  return CtsClockIdbWriter(*this, design, std::move(pre_retire)).writeClocksDetailed(clocks, technology, routes);
 }
 
 }  // namespace icts

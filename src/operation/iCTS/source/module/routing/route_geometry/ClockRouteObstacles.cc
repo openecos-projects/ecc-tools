@@ -128,6 +128,7 @@ auto Corners(const std::vector<Point<int>>& points) -> std::vector<Point<int>>
 struct ClockRouteObstacles::RectangleIndex
 {
   bgi::rtree<IndexBox, bgi::quadratic<16>> tree;
+  std::vector<IndexBox> boxes;
 
   explicit RectangleIndex(const std::vector<ClockWireRect>& rects)
   {
@@ -136,12 +137,25 @@ struct ClockRouteObstacles::RectangleIndex
     for (const auto& rect : rects) {
       boxes.emplace_back(IndexPoint{rect.xmin, rect.ymin}, IndexPoint{rect.xmax, rect.ymax});
     }
+    this->boxes = boxes;
     tree = decltype(tree)(boxes.begin(), boxes.end());
   }
 
   [[nodiscard]] auto hits(const IndexBox& query, const auto& crosses) const -> bool
   {
-    return !tree.empty() && tree.qbegin(bgi::intersects(query) && bgi::satisfies(crosses)) != tree.qend();
+    if (tree.empty()) {
+      return false;
+    }
+    auto expanded = query;
+    if (expanded.min_corner().get<0>() == expanded.max_corner().get<0>()) {
+      expanded.min_corner().set<0>(expanded.min_corner().get<0>() - 1);
+      expanded.max_corner().set<0>(expanded.max_corner().get<0>() + 1);
+    }
+    if (expanded.min_corner().get<1>() == expanded.max_corner().get<1>()) {
+      expanded.min_corner().set<1>(expanded.min_corner().get<1>() - 1);
+      expanded.max_corner().set<1>(expanded.max_corner().get<1>() + 1);
+    }
+    return tree.qbegin(bgi::intersects(expanded) && bgi::satisfies(crosses)) != tree.qend();
   }
   auto appendWindowCoordinates(const IndexBox& window, std::vector<std::int64_t>& xs, std::vector<std::int64_t>& ys) const -> void
   {
@@ -160,10 +174,21 @@ struct ClockRouteObstacles::RectangleIndex
   }
   [[nodiscard]] auto contains(const Point<int>& point) const -> bool
   {
-    const IndexPoint index_point{point.get_x(), point.get_y()};
-    return hits(IndexBox{index_point, index_point}, [&](const IndexBox& box) -> bool {
-      return box.min_corner().get<0>() < point.get_x() && point.get_x() < box.max_corner().get<0>() && box.min_corner().get<1>() < point.get_y()
-             && point.get_y() < box.max_corner().get<1>();
+    return std::ranges::any_of(boxes, [&](const IndexBox& box) -> bool {
+      const auto xmin = box.min_corner().get<0>();
+      const auto xmax = box.max_corner().get<0>();
+      const auto ymin = box.min_corner().get<1>();
+      const auto ymax = box.max_corner().get<1>();
+      const bool inside_x = xmin == xmax ? point.get_x() == xmin : xmin < point.get_x() && point.get_x() < xmax;
+      const bool inside_y = ymin == ymax ? point.get_y() == ymin : ymin < point.get_y() && point.get_y() < ymax;
+      return inside_x && inside_y;
+    });
+  }
+  [[nodiscard]] auto containsInclusive(const Point<int>& point) const -> bool
+  {
+    return std::ranges::any_of(boxes, [&](const IndexBox& box) -> bool {
+      return box.min_corner().get<0>() <= point.get_x() && point.get_x() <= box.max_corner().get<0>() && box.min_corner().get<1>() <= point.get_y()
+             && point.get_y() <= box.max_corner().get<1>();
     });
   }
 };
@@ -171,10 +196,6 @@ struct ClockRouteObstacles::RectangleIndex
 ClockRouteObstacles::ClockRouteObstacles(std::vector<ClockWireRect> vertical_blocked, std::vector<ClockWireRect> horizontal_blocked,
                                          std::vector<ClockWireRect> via_blocked)
 {
-  const auto degenerate = [](const ClockWireRect& rect) -> bool { return rect.xmin >= rect.xmax || rect.ymin >= rect.ymax; };
-  std::erase_if(vertical_blocked, degenerate);
-  std::erase_if(horizontal_blocked, degenerate);
-  std::erase_if(via_blocked, degenerate);
   _vertical_blocked = std::make_unique<RectangleIndex>(vertical_blocked);
   _horizontal_blocked = std::make_unique<RectangleIndex>(horizontal_blocked);
   _via_blocked = std::make_unique<RectangleIndex>(via_blocked);
@@ -211,7 +232,10 @@ auto ClockRouteObstacles::verticalClear(std::int64_t x, std::int64_t y_first, st
   const auto low = std::min(y_first, y_second);
   const auto high = std::max(y_first, y_second);
   return low == high || !_vertical_blocked->hits(IndexBox{IndexPoint{x, low}, IndexPoint{x, high}}, [&](const IndexBox& box) -> bool {
-    return box.min_corner().get<0>() < x && x < box.max_corner().get<0>() && low < box.max_corner().get<1>() && high > box.min_corner().get<1>();
+    const auto xmin = box.min_corner().get<0>();
+    const auto xmax = box.max_corner().get<0>();
+    const bool crosses_x = xmin == xmax ? x == xmin : xmin < x && x < xmax;
+    return crosses_x && low < box.max_corner().get<1>() && high > box.min_corner().get<1>();
   });
 }
 
@@ -220,7 +244,10 @@ auto ClockRouteObstacles::horizontalClear(std::int64_t y, std::int64_t x_first, 
   const auto low = std::min(x_first, x_second);
   const auto high = std::max(x_first, x_second);
   return low == high || !_horizontal_blocked->hits(IndexBox{IndexPoint{low, y}, IndexPoint{high, y}}, [&](const IndexBox& box) -> bool {
-    return box.min_corner().get<1>() < y && y < box.max_corner().get<1>() && low < box.max_corner().get<0>() && high > box.min_corner().get<0>();
+    const auto ymin = box.min_corner().get<1>();
+    const auto ymax = box.max_corner().get<1>();
+    const bool crosses_y = ymin == ymax ? y == ymin : ymin < y && y < ymax;
+    return crosses_y && low < box.max_corner().get<0>() && high > box.min_corner().get<0>();
   });
 }
 
@@ -268,19 +295,21 @@ auto ClockRouteObstacles::containsWire(const Point<int>& point) const -> bool
 
 auto ClockRouteObstacles::contains(const Point<int>& point) const -> bool
 {
-  return containsWire(point) || !viaClear(point);
+  return _vertical_blocked->contains(point) || _horizontal_blocked->contains(point) || containsWire(point) || !viaClear(point);
 }
 
 auto ClockRouteObstacles::projectOutside(const Point<int>& point) const -> Point<int>
 {
-  if (!contains(point)) {
+  const auto blocked = [&](const Point<int>& candidate) -> bool {
+    return _vertical_blocked->contains(candidate) || _horizontal_blocked->contains(candidate) || containsWire(candidate) || !viaClear(candidate);
+  };
+  if (!blocked(point)) {
     return point;
   }
   const std::int64_t x = point.get_x();
   const std::int64_t y = point.get_y();
-  const auto column
-      = NearestClearCoordinate(_xs, x, x, [&](std::int64_t candidate) -> bool { return !contains({static_cast<int>(candidate), point.get_y()}); });
-  const auto row = NearestClearCoordinate(_ys, y, y, [&](std::int64_t candidate) -> bool { return !contains({point.get_x(), static_cast<int>(candidate)}); });
+  const auto column = NearestClearCoordinate(_xs, x, x, [&](std::int64_t candidate) -> bool { return !blocked({static_cast<int>(candidate), point.get_y()}); });
+  const auto row = NearestClearCoordinate(_ys, y, y, [&](std::int64_t candidate) -> bool { return !blocked({point.get_x(), static_cast<int>(candidate)}); });
   if (column && (!row || std::abs(*column - x) <= std::abs(*row - y))) {
     return {static_cast<int>(*column), point.get_y()};
   }
@@ -509,55 +538,55 @@ auto ClockRouteObstacles::escapeCorners(const Point<int>& from, const Point<int>
   return corners;
 }
 
-auto ClockRouteObstacles::route(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> std::vector<Point<int>>
+auto ClockRouteObstacles::routeBetween(const Point<int>& start, const Point<int>& goal) const -> std::vector<Point<int>>
 {
-  if (plainConnection(from, to, from_is_pin, to_is_pin)) {
-    return {from, to};
+  const bool horizontal_first = bendClear(start, goal, true);
+  const bool vertical_first = bendClear(start, goal, false);
+  if (horizontal_first && vertical_first) {
+    return {start, goal};
   }
-  const auto between = [&](const Point<int>& start, const Point<int>& goal) -> std::vector<Point<int>> {
-    const bool horizontal_first = bendClear(start, goal, true);
-    const bool vertical_first = bendClear(start, goal, false);
-    if (horizontal_first && vertical_first) {
-      return {start, goal};
+  if (horizontal_first) {
+    return {start, Point<int>(goal.get_x(), start.get_y()), goal};
+  }
+  if (vertical_first) {
+    return {start, Point<int>(start.get_x(), goal.get_y()), goal};
+  }
+  const DetourKey key{start.get_x(), start.get_y(), goal.get_x(), goal.get_y()};
+  {
+    const std::scoped_lock lock(_detour_mutex);
+    if (const auto found = _detours.find(key); found != _detours.end()) {
+      return found->second;
     }
-    if (horizontal_first) {
-      return {start, Point<int>(goal.get_x(), start.get_y()), goal};
+  }
+  auto path = search(start, goal);
+  {
+    const std::scoped_lock lock(_detour_mutex);
+    if (_detours.size() < kMaxCachedDetours) {
+      _detours.try_emplace(key, path);
     }
-    if (vertical_first) {
-      return {start, Point<int>(start.get_x(), goal.get_y()), goal};
-    }
-    const DetourKey key{start.get_x(), start.get_y(), goal.get_x(), goal.get_y()};
-    {
-      const std::scoped_lock lock(_detour_mutex);
-      if (const auto found = _detours.find(key); found != _detours.end()) {
-        return found->second;
-      }
-    }
-    auto path = search(start, goal);
-    // Bound the cache over a synthesis run. The obstacle snapshot owns it, so
-    // reinstalling obstacles cannot reuse paths computed for an earlier layout.
-    {
-      const std::scoped_lock lock(_detour_mutex);
-      if (_detours.size() < kMaxCachedDetours) {
-        _detours.try_emplace(key, path);
-      }
-    }
-    return path;
-  };
+  }
+  return path;
+}
+
+auto ClockRouteObstacles::routeResult(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> RouteResult
+{
+  if (!from_is_pin && !to_is_pin && (contains(from) || contains(to))) {
+    return {RouteStatus::kUnroutable, {}};
+  }
+  if (plainConnection(from, to, from_is_pin, to_is_pin)) {
+    return {RouteStatus::kRouted, {from, to}};
+  }
   const bool from_door = needsDoor(from, from_is_pin);
   const bool to_door = needsDoor(to, to_is_pin);
   const auto start = from_is_pin ? projectOutside(from) : from;
   const auto goal = to_is_pin ? projectOutside(to) : to;
-  auto middle = between(start, goal);
+  auto middle = routeBetween(start, goal);
   if (middle.empty() && !(from_is_pin && to_is_pin)) {
     // A junction enclosed by the regions of both directions has no leg of its own to leave on.
-    middle = between(projectOutside(from), projectOutside(to));
+    middle = routeBetween(projectOutside(from), projectOutside(to));
   }
   if (middle.empty()) {
-    if (!from_door && !to_door) {
-      return {from, to};
-    }
-    middle = {start, goal};
+    return {RouteStatus::kUnroutable, {}};
   }
   if (!from_door) {
     middle.insert(middle.begin(), from);
@@ -574,9 +603,15 @@ auto ClockRouteObstacles::route(const Point<int>& from, const Point<int>& to, bo
     corners.push_back(to);
   }
   if (corners.size() < 2U) {
-    return {from, to};
+    return {RouteStatus::kUnroutable, {}};
   }
-  return corners;
+  return {RouteStatus::kRouted, std::move(corners)};
+}
+
+auto ClockRouteObstacles::route(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> std::vector<Point<int>>
+{
+  auto result = routeResult(from, to, from_is_pin, to_is_pin);
+  return result.routed() ? std::move(result.points) : std::vector<Point<int>>{};
 }
 
 auto ClockRoutePath(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) -> std::vector<Point<int>>
@@ -595,6 +630,9 @@ auto ClockRouteLengthDbu(const Point<int>& from, const Point<int>& to, bool from
     return LengthDbu(from, to);
   }
   const auto path = obstacles->route(from, to, from_is_pin, to_is_pin);
+  if (path.size() < 2U) {
+    return -1;
+  }
   std::int64_t length = 0;
   for (std::size_t index = 1U; index < path.size(); ++index) {
     length += LengthDbu(path[index - 1U], path[index]);
@@ -612,8 +650,12 @@ auto ConnectClockRouteOn(ClockSteinerTree<>& tree, std::size_t parent_id, std::s
     return false;
   }
   const auto child_location = child->location;
-  const auto path = obstacles == nullptr ? std::vector<Point<int>>{parent->location, child_location}
-                                         : obstacles->route(parent->location, child_location, parent->is_terminal, child->is_terminal);
+  const auto route = obstacles == nullptr ? ClockRouteObstacles::RouteResult{ClockRouteObstacles::RouteStatus::kRouted, {parent->location, child_location}}
+                                          : obstacles->routeResult(parent->location, child_location, parent->is_terminal, child->is_terminal);
+  if (!route.routed()) {
+    return false;
+  }
+  const auto& path = route.points;
   auto last_id = parent_id;
   auto last_location = parent->location;
   // The nodes above are not read again: adding a corner may move them.
@@ -639,9 +681,12 @@ auto ConnectClockRoute(ClockSteinerTree<>& tree, std::size_t parent_id, std::siz
 
 auto RouteClockTree(const ClockSteinerTree<>& topology, bool dedicated_macro_leaf) -> ClockSteinerTree<>
 {
-  const auto* obstacles = dedicated_macro_leaf && ClockRouteObstacles::installedMacroAccess() != nullptr ? ClockRouteObstacles::installedMacroAccess()
-                                                                                                         : ClockRouteObstacles::installed();
-  if (obstacles == nullptr || topology.node_count() == 0U) {
+  if (!dedicated_macro_leaf) {
+    return RouteClockTree(topology, std::unordered_set<std::string>{});
+  }
+  const auto* macro_access = ClockRouteObstacles::installedMacroAccess();
+  const auto* obstacles = ClockRouteObstacles::installed();
+  if (macro_access == nullptr || obstacles == nullptr || topology.node_count() == 0U) {
     return topology;
   }
   ClockSteinerTree<> routed;
@@ -653,7 +698,36 @@ auto RouteClockTree(const ClockSteinerTree<>& topology, bool dedicated_macro_lea
   }
   routed.setRoot(topology.get_root());
   for (const auto& edge : topology.get_edges()) {
-    if (!ConnectClockRouteOn(routed, edge.source_node_id, edge.target_node_id, obstacles)) {
+    if (!ConnectClockRouteOn(routed, edge.source_node_id, edge.target_node_id, macro_access)) {
+      return {};
+    }
+  }
+  return routed;
+}
+
+auto RouteClockTree(const ClockSteinerTree<>& topology, const std::unordered_set<std::string>& macro_terminal_names) -> ClockSteinerTree<>
+{
+  const auto* obstacles = ClockRouteObstacles::installed();
+  if (obstacles == nullptr || topology.node_count() == 0U) {
+    return topology;
+  }
+  const auto* macro_access = ClockRouteObstacles::installedMacroAccess();
+  const auto obstacle_for_node = [&](const auto& node) -> const ClockRouteObstacles* {
+    return macro_access != nullptr && node.is_terminal && macro_terminal_names.contains(node.name) ? macro_access : obstacles;
+  };
+  ClockSteinerTree<> routed;
+  for (const auto& node : topology.get_nodes()) {
+    const auto location = node.is_terminal ? node.location : obstacles->projectOutside(node.location);
+    if (routed.addNode(node.name, location, node.is_terminal, node.pin_cap, node.insertion_delay) != node.id) {
+      return {};
+    }
+  }
+  routed.setRoot(topology.get_root());
+  for (const auto& edge : topology.get_edges()) {
+    const auto& source = topology.get_nodes().at(edge.source_node_id);
+    const auto& target = topology.get_nodes().at(edge.target_node_id);
+    const auto* edge_obstacles = obstacle_for_node(source) == macro_access || obstacle_for_node(target) == macro_access ? macro_access : obstacles;
+    if (!ConnectClockRouteOn(routed, edge.source_node_id, edge.target_node_id, edge_obstacles)) {
       return {};
     }
   }

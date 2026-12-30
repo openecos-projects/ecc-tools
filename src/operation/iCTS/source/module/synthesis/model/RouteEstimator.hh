@@ -100,6 +100,12 @@ class RouteEstimator
   [[nodiscard]] static auto buildTopology(const Point<int>& driver, std::span<const ClockLoad> loads) -> RouteTopology;
   [[nodiscard]] auto measureOn(const ClockRouteObstacles& router, const RouteTopology& topology, const Point<int>& driver, std::span<const ClockLoad> loads,
                                const std::optional<std::vector<int32_t>>& driver_layers, FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>;
+  static auto finalizeRouteMeasurement(const RouteTopology& topology, const std::vector<double>& delay, NetParasitics& net) -> void;
+  static auto propagateRouteDelays(const RouteTopology& topology, const std::vector<std::size_t>& order, std::vector<double>& delay) -> void;
+  [[nodiscard]] auto measureRouteLeg(const Point<int>& driver, const ClockLoad& load, const std::optional<std::vector<int32_t>>& driver_layers,
+                                     const ClockRouteObstacles& router, FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>;
+  [[nodiscard]] auto measureSingleLoad(const Point<int>& driver, const ClockLoad& load, const std::optional<std::vector<int32_t>>& driver_layers,
+                                       FastStaPiModel* driver_pi) const -> std::optional<NetParasitics>;
 
   struct ViaFootprint
   {
@@ -115,7 +121,8 @@ class RouteEstimator
     ViaFootprint joined;
   };
 
-  [[nodiscard]] auto measureViaStack(const Point<int>& point, std::size_t low, std::size_t high, NetParasitics& net) const -> double;
+  [[nodiscard]] auto measureViaStack(const Point<int>& point, std::size_t low, std::size_t high, NetParasitics& net, double* via_resistance_ohm = nullptr) const
+      -> double;
 
   bool _has_track_promotion = false;
   ClockRouteSegmentRc _rc;

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "CtsError.hh"
+#include "Diagnostic.hh"
 #include "LogLevel.hh"
 
 namespace icts {
@@ -70,6 +71,8 @@ class Logger final
     printLog(LogLevel::kWarn, location, std::forward<T>(value), std::forward<Args>(args)...);
   }
 
+  void warn(Loc location, const Diagnostic& diagnostic) { writeLog(LogLevel::kWarn, location, FormatDiagnostic(diagnostic)); }
+
   struct NonFatal
   {
   };
@@ -78,6 +81,15 @@ class Logger final
   void error(Loc location, NonFatal, Args&&... args)
   {
     writeLog(LogLevel::kError, location, buildString(std::forward<Args>(args)...));
+  }
+
+  void error(Loc location, NonFatal, const Diagnostic& diagnostic) { writeLog(LogLevel::kError, location, FormatDiagnostic(diagnostic)); }
+
+  [[noreturn]] void error(Loc location, const Diagnostic& diagnostic)
+  {
+    const auto message = FormatDiagnostic(diagnostic);
+    writeLog(LogLevel::kError, location, message);
+    throw CtsError(message);
   }
 
   template <typename T, typename... Args>

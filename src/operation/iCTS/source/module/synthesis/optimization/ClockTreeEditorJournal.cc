@@ -548,6 +548,9 @@ auto ClockTreeModel::pathArrival(NodeId id) const -> PathArrival
   for (auto cursor = id, receiver = id; cursor != kNoNode; receiver = cursor, cursor = _nodes[cursor].parent) {
     for (std::size_t edge = 0U; edge < arrival.values.size(); ++edge) {
       arrival.values[edge] += _nodes[cursor].signal.arrival[edge];
+      if (_nodes[cursor].endpoint) {
+        arrival.values[edge] += static_cast<double>(_nodes[cursor].virtual_delay_ns);
+      }
     }
     ++arrival.depth;
     if (!_path_route_delays.empty() && cursor != id) {
@@ -574,6 +577,9 @@ auto ClockTreeModel::extendPathArrival(NodeId id, PathArrival prefix) const -> P
   }
   for (std::size_t edge = 0; edge < prefix.values.size(); ++edge) {
     prefix.values[edge] += node.signal.arrival[edge];
+    if (node.endpoint) {
+      prefix.values[edge] += static_cast<double>(node.virtual_delay_ns);
+    }
   }
   ++prefix.depth;
   return prefix;

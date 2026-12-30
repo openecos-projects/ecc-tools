@@ -22,13 +22,17 @@
 #include <boost/functional/hash.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
-#include "flute3/flute.h"
+#include "../../../../third_party/flute3/flute.h"
 
 namespace icts {
 
@@ -54,6 +58,122 @@ struct FluteScratch
   boost::unordered_flat_map<FluteCoordinate, std::size_t, boost::hash<FluteCoordinate>> ids;
   std::vector<std::size_t> pending;
 };
+
+inline auto BuildLargeRootedFluteGraph(std::span<const FluteCoordinate> terminals, std::vector<FluteNode>& nodes,
+                                       boost::unordered_flat_map<FluteCoordinate, std::size_t, boost::hash<FluteCoordinate>>& ids) -> void
+{
+  const auto unique_terminals = nodes.size();
+  const auto node_id = [&](FluteCoordinate point) {
+    const auto [it, inserted] = ids.try_emplace(point, nodes.size());
+    if (inserted)
+      nodes.push_back({.point = point, .neighbors = {}});
+    return it->second;
+  };
+  constexpr std::size_t kLeafSize = 512U;
+  std::vector<std::vector<std::size_t>> buckets;
+  std::vector<std::size_t> all(unique_terminals);
+  std::iota(all.begin(), all.end(), 0U);
+  const auto partition = [&](auto&& self, std::vector<std::size_t> ids_for_partition, bool split_x) -> void {
+    if (ids_for_partition.size() <= kLeafSize) {
+      buckets.push_back(std::move(ids_for_partition));
+      return;
+    }
+    const auto middle = ids_for_partition.begin() + static_cast<std::ptrdiff_t>(ids_for_partition.size() / 2U);
+    std::ranges::nth_element(ids_for_partition, middle, [&](std::size_t a, std::size_t b) {
+      return split_x ? nodes[a].point.first < nodes[b].point.first : nodes[a].point.second < nodes[b].point.second;
+    });
+    std::vector<std::size_t> left(ids_for_partition.begin(), middle);
+    std::vector<std::size_t> right(middle, ids_for_partition.end());
+    self(self, std::move(left), !split_x);
+    self(self, std::move(right), !split_x);
+  };
+  partition(partition, std::move(all), true);
+  const auto add_edge = [&](std::size_t a, std::size_t b) {
+    if (a == b)
+      return;
+    const auto has_edge = [&](std::size_t from, std::size_t to) { return std::ranges::find(nodes[from].neighbors, to) != nodes[from].neighbors.end(); };
+    if (!has_edge(a, b))
+      nodes[a].neighbors.push_back(b);
+    if (!has_edge(b, a))
+      nodes[b].neighbors.push_back(a);
+  };
+  const auto add_rectilinear_edge = [&](FluteCoordinate from, FluteCoordinate to) {
+    const auto a = node_id(from);
+    const auto b = node_id(to);
+    if (from.first != to.first && from.second != to.second) {
+      const FluteCoordinate bend{to.first, from.second};
+      const auto junction = node_id(bend);
+      add_edge(a, junction);
+      add_edge(junction, b);
+    } else {
+      add_edge(a, b);
+    }
+  };
+  std::vector<std::size_t> bucket_roots;
+  bucket_roots.reserve(buckets.size());
+  const auto source = terminals.front();
+  for (const auto& bucket : buckets) {
+    std::size_t root = bucket.front();
+    for (const auto id : bucket)
+      if (std::tie(nodes[id].point.first, nodes[id].point.second) < std::tie(nodes[root].point.first, nodes[root].point.second))
+        root = id;
+    bucket_roots.push_back(root);
+    if (bucket.size() < 2U)
+      continue;
+    std::vector<Flute::DTYPE> bucket_x;
+    std::vector<Flute::DTYPE> bucket_y;
+    bucket_x.reserve(bucket.size());
+    bucket_y.reserve(bucket.size());
+    for (const auto id : bucket) {
+      bucket_x.push_back(nodes[id].point.first);
+      bucket_y.push_back(nodes[id].point.second);
+    }
+    Flute::LutLease leaf_lease;
+    const auto tree = Flute::flute(static_cast<int>(bucket.size()), bucket_x.data(), bucket_y.data(), 3);
+    for (int i = 0; i < 2 * tree.deg - 2; ++i) {
+      const auto& from = tree.branch[i];
+      const auto& to = tree.branch[from.n];
+      add_rectilinear_edge({from.x, from.y}, {to.x, to.y});
+    }
+    Flute::free_tree(tree);
+  }
+  // Connect bucket roots with a Prim minimum rectilinear spanning tree.
+  std::vector<bool> connected(bucket_roots.size(), false);
+  std::vector<std::size_t> parent(bucket_roots.size(), 0U);
+  std::vector<std::int64_t> distance(bucket_roots.size(), std::numeric_limits<std::int64_t>::max());
+  const auto source_bucket
+      = static_cast<std::size_t>(std::ranges::min_element(bucket_roots,
+                                                          [&](std::size_t a, std::size_t b) {
+                                                            const auto da = std::llabs(static_cast<long long>(nodes[a].point.first) - source.first)
+                                                                            + std::llabs(static_cast<long long>(nodes[a].point.second) - source.second);
+                                                            const auto db = std::llabs(static_cast<long long>(nodes[b].point.first) - source.first)
+                                                                            + std::llabs(static_cast<long long>(nodes[b].point.second) - source.second);
+                                                            return da < db;
+                                                          })
+                                 - bucket_roots.begin());
+  distance[source_bucket] = 0;
+  for (std::size_t iteration = 0; iteration < bucket_roots.size(); ++iteration) {
+    std::size_t next = kNoFluteNode;
+    for (std::size_t i = 0; i < bucket_roots.size(); ++i)
+      if (!connected[i] && (next == kNoFluteNode || distance[i] < distance[next]))
+        next = i;
+    if (next == kNoFluteNode)
+      break;
+    connected[next] = true;
+    if (next != source_bucket)
+      add_rectilinear_edge(nodes[bucket_roots[parent[next]]].point, nodes[bucket_roots[next]].point);
+    for (std::size_t i = 0; i < bucket_roots.size(); ++i) {
+      if (connected[i])
+        continue;
+      const auto cost = std::llabs(static_cast<long long>(nodes[bucket_roots[next]].point.first) - nodes[bucket_roots[i]].point.first)
+                        + std::llabs(static_cast<long long>(nodes[bucket_roots[next]].point.second) - nodes[bucket_roots[i]].point.second);
+      if (cost < distance[i]) {
+        distance[i] = cost;
+        parent[i] = next;
+      }
+    }
+  }
+}
 
 }  // namespace detail
 
@@ -83,9 +203,12 @@ auto VisitRootedFluteTree(std::span<const FluteCoordinate> terminals, bool inclu
   };
   for (std::size_t i = 0; i < terminals.size(); ++i) {
     const auto [px, py] = terminals[i];
-    x.push_back(px);
-    y.push_back(py);
+    const auto before = nodes.size();
     auto& node = nodes[node_id(terminals[i])];
+    if (nodes.size() != before) {
+      x.push_back(px);
+      y.push_back(py);
+    }
     // Preserve the source at index zero, and use the last terminal as the
     // representative of every other shared location.
     if (node.terminal != 0U) {
@@ -93,19 +216,29 @@ auto VisitRootedFluteTree(std::span<const FluteCoordinate> terminals, bool inclu
     }
   }
   const auto unique_terminals = nodes.size();
-  Flute::LutLease lease;
-  const auto tree = Flute::flute(static_cast<int>(terminals.size()), x.data(), y.data(), FLUTE_ACCURACY);
-  for (int i = 0; i < 2 * tree.deg - 2; ++i) {
-    const auto& from = tree.branch[i];
-    const auto& to = tree.branch[from.n];
-    if (from.x != to.x || from.y != to.y) {
-      const auto a = node_id({from.x, from.y});
-      const auto b = node_id({to.x, to.y});
-      nodes[a].neighbors.push_back(b);
-      nodes[b].neighbors.push_back(a);
-    }
+  if (unique_terminals < 2U) {
+    return false;
   }
-  Flute::free_tree(tree);
+
+  if (unique_terminals > 1024U) {
+    detail::BuildLargeRootedFluteGraph(terminals, nodes, ids);
+  }
+  if (unique_terminals <= 1024U) {
+    Flute::LutLease lease;
+    const int accuracy = unique_terminals > 1000U ? 3 : FLUTE_ACCURACY;
+    const auto tree = Flute::flute(static_cast<int>(unique_terminals), x.data(), y.data(), accuracy);
+    for (int i = 0; i < 2 * tree.deg - 2; ++i) {
+      const auto& from = tree.branch[i];
+      const auto& to = tree.branch[from.n];
+      if (from.x != to.x || from.y != to.y) {
+        const auto a = node_id({from.x, from.y});
+        const auto b = node_id({to.x, to.y});
+        nodes[a].neighbors.push_back(b);
+        nodes[b].neighbors.push_back(a);
+      }
+    }
+    Flute::free_tree(tree);
+  }
 
   const auto root = ids.at(terminals.front());
   nodes[root].parent = root;

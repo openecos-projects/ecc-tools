@@ -17,6 +17,15 @@ icts_add_test_executable(
 )
 
 icts_add_test_executable(
+  Audit19SynthesisTest
+  SOURCES
+    ${ICTS_TEST}/module/synthesis/Audit19SynthesisTest.cc
+  LIBS
+    icts_source_module_synthesis_clustering
+    icts_source_module_synthesis_optimization
+)
+
+icts_add_test_executable(
   icts_test_module_synthesis
   SOURCES
     ${ICTS_TEST}/module/synthesis/TopologyTest.cc

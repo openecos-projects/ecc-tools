@@ -207,7 +207,7 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
           return false;
         }
         if (!path_limits.empty()) {
-          const auto timing = FastStaEvents::measure(context, check, data, capture, *requirement, clock_deltas, rule.budget);
+          const auto timing = FastStaEvents::measure(context, check, data, capture, *requirement, rule.cycle_adjustment_ns, clock_deltas, rule.budget);
           const auto role = FastStaEvents::role(context, data);
           const auto edges = (static_cast<std::size_t>(data.launch_clock_transition) << 3) | (static_cast<std::size_t>(capture.launch_clock_transition) << 2)
                              | (static_cast<std::size_t>(check.clock_transition) << 1) | (transition == FastStaTransition::kRise ? 0U : 1U);
@@ -223,7 +223,6 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
             if (common) {
               const auto cppr = [&](FastStaPointIndex ref) { return sharedDelay(context, ref, check.clock_node_id, data.launch_clock_transition); };
               const auto gain = cppr(data.launch_clock_node_id);
-              corrected += gain;
               if (data.window && gain > 0.0) {
                 const auto insertion = [&](FastStaPointIndex ref) {
                   const auto& side = context.nodes.at(ref).side();
@@ -247,7 +246,14 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
                  timing.slack_ns,
                  corrected,
                  zero,
-                 capture.arrival_ns - data.launch_clock_arrival_ns,
+                 capture.arrival_ns
+                     + (context.endpoint_insertion_delay_ns.contains(check.clock_node_id)
+                            ? context.endpoint_insertion_delay_ns.at(check.clock_node_id).at(setup ? 0U : 1U)
+                            : 0.0)
+                     - data.launch_clock_arrival_ns
+                     - (context.endpoint_insertion_delay_ns.contains(data.launch_clock_node_id)
+                            ? context.endpoint_insertion_delay_ns.at(data.launch_clock_node_id).at(setup ? 1U : 0U)
+                            : 0.0),
                  rule.status});
             if (!setup && check.clock_gating && !batch->holds.empty()) {
               shard.holds.emplace_back(FastStaEvents::relationIdentity(context, check, transition, data, capture), timing.slack_ns);
@@ -256,15 +262,16 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
           if (stream || rule.budget)
             continue;
           const auto owner = clock_indices.find(data.clockName());
-          if (data.launch_clock_node_id < context.nodes.size() && (output != nullptr || data.clockName() == capture.clockName())
-              && owner != clock_indices.end()) {
-            auto& worst = shard.worst_setup[owner->second];
+          const auto capture_owner = clock_indices.find(capture.clockName());
+          const auto selected_owner = owner != clock_indices.end() ? owner : capture_owner;
+          if (data.launch_clock_node_id < context.nodes.size() && selected_owner != clock_indices.end()) {
+            auto& worst = shard.worst_setup[selected_owner->second];
             if (output == nullptr && setup && (!worst || timing.slack_ns < worst->slack_ns) && data.launch_node_id < context.nodes.size()) {
               worst = FastStaEvents::relation(context, check, transition, data, capture, *requirement, clock_deltas);
             }
             const auto kind = static_cast<unsigned>(setup | (check.output_delay << 1) | (check.clock_gating << 2) | (check.asynchronous << 3));
             shard.paths.push_back({{data.launch_node_id, check.data_node_id, data.launch_clock_node_id, check.clock_node_id, edges, kind, capture.clockName()},
-                                   owner->second,
+                                   selected_owner->second,
                                    timing.slack_ns,
                                    timing.adverse_clock_skew_ns,
                                    data.launch_clock_node_id,
@@ -279,7 +286,7 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
                                    data.window});
           }
         } else if (compact_checks) {
-          const auto timing = FastStaEvents::measure(context, check, data, capture, *requirement, clock_deltas, rule.budget);
+          const auto timing = FastStaEvents::measure(context, check, data, capture, *requirement, rule.cycle_adjustment_ns, clock_deltas, rule.budget);
           const auto clocks = static_cast<std::uint32_t>(context.timingClockIndex(data.clockName()))
                               | (static_cast<std::uint32_t>(context.timingClockIndex(capture.clockName())) << 16U);
           const FastStaStoredCheck stored{.slack_ns = timing.slack_ns,
@@ -453,11 +460,8 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
       const auto launch = FastStaPointIndexOf(fact.launch_clock_node_id);
       const auto capture = FastStaPointIndexOf(fact.capture_clock_node_id);
       const FastStaTimingPoint point{.launch_node_id = FastStaPointIndexOf(fact.launch_node_id), .launch_clock_node_id = launch};
-      const auto correction = fact.launch_clock_name == fact.capture_clock_name && fact.launch_clock_transition == fact.capture_clock_transition
-                                  ? sharedDelay(context, launch, capture, fact.launch_clock_transition)
-                                  : 0.0;
       batch->observe({fact.launch_clock_name, fact.capture_clock_name, FastStaEvents::role(context, point), fact.check, true, false, false, 0},
-                     FastStaPointIndexOf(fact.capture_node_id), capture + 1, static_cast<unsigned>(edges), fact.slack_ns, fact.slack_ns + correction,
+                     FastStaPointIndexOf(fact.capture_node_id), capture + 1, static_cast<unsigned>(edges), fact.slack_ns, fact.slack_ns,
                      fact.slack_ns + fact.adverse_clock_skew_ns,
                      fact.check == FastStaTimingCheckKind::kSetup ? -fact.adverse_clock_skew_ns : fact.adverse_clock_skew_ns, "composed", launch);
       if (auto it = batch->holds.find(fact.relation_id); it != batch->holds.end()) {

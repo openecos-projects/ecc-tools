@@ -44,6 +44,7 @@
 #include "constraints/ElectricalLimits.hh"
 #include "design/CellPlacement.hh"
 #include "geometry/Point.hh"
+#include "wire/ClockWireGeometry.hh"
 #include "wire/ClockWireTechnology.hh"
 
 namespace idb {
@@ -69,6 +70,7 @@ namespace icts {
 
 class Clock;
 struct FastStaParasiticNetFact;
+using IdbObjectRetireCallback = std::function<void(std::span<const idb::IdbPin* const>, std::span<const idb::IdbNet* const>)>;
 class Config;
 class Design;
 class Inst;
@@ -360,6 +362,7 @@ struct WrapperTimingGraph
 class Wrapper
 {
  public:
+  struct ClockRouteObstructionWork;
   Wrapper();
   ~Wrapper();
 
@@ -528,7 +531,7 @@ class Wrapper
   auto readTraceClockTargets(Design& design, const std::vector<ClockTraceClockTarget>& clock_targets) -> bool;
   auto traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild;
   auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks, const ClockWireTechnology* technology = nullptr,
-                           std::span<const FastStaParasiticNetFact> routes = {}) -> WrapperWriteSummary;
+                           std::span<const FastStaParasiticNetFact> routes = {}, IdbObjectRetireCallback pre_retire = {}) -> WrapperWriteSummary;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
   auto queryInstOrientation(const std::string& name) const -> std::optional<CellOrientation>;
@@ -547,6 +550,12 @@ class Wrapper
   auto queryInstFenceRects(const std::string& inst_name) const -> std::optional<std::vector<Rect<int>>>;
 
  private:
+  auto prepareClockRouteObstructionWork(ClockRouteObstructionWork& work) const -> bool;
+  static auto collectClockRouteMacroObstructions(ClockRouteObstructionWork& work) -> void;
+  auto finalizeClockRouteObstructions(ClockRouteObstructionWork& work) const -> ClockRouteObstructions;
+  static auto isClockRouteMacro(idb::IdbInstance* inst) -> bool;
+  static auto collectClockRouteMacroMetal(ClockRouteObstructionWork& work, std::size_t index) -> void;
+
   class CtsClockReader;
   class CtsClockIdbWriter;
   friend class CtsClockReader;
