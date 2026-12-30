@@ -46,6 +46,7 @@
 
 #include "ClockDAG.hh"
 #include "FastSTA.hh"
+#include "FastSTALiberty.hh"
 #include "InstEditAuthorityReport.hh"
 #include "LogTable.hh"
 #include "Logger.hh"
@@ -66,6 +67,7 @@
 #include "synthesis/conditioning/ClockConditioner.hh"
 #include "synthesis/conditioning/ClockGateResize.hh"
 #include "synthesis/conditioning/SinkClassifier.hh"
+#include "synthesis/model/RouteEstimator.hh"
 #include "synthesis/optimization/ClockOptimizer.hh"
 #include "synthesis/realization/ClockLayoutProjection.hh"
 #include "synthesis/realization/ClockNetlistOps.hh"
@@ -246,7 +248,7 @@ class ClockSynthesisRun
   std::size_t _valid_sinks = 0U;
   auto synthesizeBoundaryRegions() -> bool;
   auto prepareBoundaryRegion(const ClockPropagationArc& stage, BoundaryRegion& pending, const std::unordered_map<const Pin*, std::string>& suffixes,
-                             std::size_t region_count) -> bool;
+                             std::size_t region_count, const std::unordered_set<const Pin*>* region_output_pins = nullptr) -> bool;
   auto publishBoundaryRegion(BoundaryRegion& pending, const std::vector<ClockPropagationArc>& region_arcs, ClockLayoutProjection::Merger& layout_merger)
       -> bool;
   auto sizeBoundaryRegions(std::vector<std::unique_ptr<BoundaryRegion>>& wave, const std::vector<ClockPropagationArc>& region_arcs,
@@ -466,9 +468,10 @@ auto ClockSynthesisRun::sizeBoundaryRegions(std::vector<std::unique_ptr<Boundary
 }
 
 auto ClockSynthesisRun::prepareBoundaryRegion(const ClockPropagationArc& stage, BoundaryRegion& pending,
-                                              const std::unordered_map<const Pin*, std::string>& suffixes, std::size_t region_count) -> bool
+                                              const std::unordered_map<const Pin*, std::string>& suffixes, std::size_t region_count,
+                                              const std::unordered_set<const Pin*>* region_output_pins) -> bool
 {
-  if (!collectBoundaryRegion(*_clock, pending.clock, stage, suffixes.at(stage.output_pin)))
+  if (!collectBoundaryRegion(*_clock, pending.clock, stage, suffixes.at(stage.output_pin), region_output_pins))
     return false;
   auto& region = pending.clock;
   if (region.get_loads().empty() || SinkClassifier::partitionClockSinks(region).valid_sink_count == 0U)
@@ -534,7 +537,145 @@ auto ClockSynthesisRun::publishBoundaryRegion(BoundaryRegion& pending, const std
 
 auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
 {
-  auto plan = makeBoundaryRegionPlan(*_clock, *_design);
+  // An unabsorbed traced buffer/inverter whose output net already violates electrical
+  // limits (cap, fanout, or minimum-input driver slew) also starts its own downstream
+  // region so CTS buffers its loads rather than leaving residual clock DRVs.
+  const auto is_tree_stage = [](ClockPropagationKind kind) { return kind == ClockPropagationKind::kBuffer || kind == ClockPropagationKind::kInverter; };
+  const bool has_traced_tree_stage = std::ranges::any_of(_clock->get_propagation_arcs(), [&](const auto& arc) {
+    return arc.origin == ClockPropagationOrigin::kTracedInput && is_tree_stage(arc.kind);
+  });
+  std::unordered_map<std::string, FastStaCapStatus> cap_by_net;
+  std::unordered_map<std::string, FastStaFanoutStatus> fanout_by_net;
+  std::unordered_map<std::string, double> pin_slew_by_name;
+  std::unique_ptr<RouteEstimator> route_estimator;
+  if (has_traced_tree_stage && _clock_timing_context && _fast_sta != nullptr) {
+    if (const auto scope = _fast_sta->queryClockElectricalScope(*_clock_timing_context)) {
+      cap_by_net.reserve(scope->net_ids.size());
+      fanout_by_net.reserve(scope->net_ids.size());
+      for (const auto net_id : scope->net_ids) {
+        if (auto cap = _fast_sta->queryCapStatus(*_clock_timing_context, net_id)) {
+          cap_by_net.emplace(cap->net_name, std::move(*cap));
+        }
+        if (auto fanout = _fast_sta->queryFanoutStatus(*_clock_timing_context, net_id)) {
+          fanout_by_net.emplace(fanout->net_name, std::move(*fanout));
+        }
+      }
+      if (const auto slews = _fast_sta->collectSlewStatuses(*_clock_timing_context, scope->node_ids)) {
+        pin_slew_by_name.reserve(slews->size());
+        for (const auto& status : *slews) {
+          pin_slew_by_name.emplace(status.node_name, status.slew_ns);
+        }
+      }
+    }
+    if (const auto& layers = _config->get_routing_layers(); !layers.empty()) {
+      const auto width = _config->get_wire_width() > 0.0 ? std::optional{_config->get_wire_width()} : std::nullopt;
+      const auto technology = _wrapper->queryClockWireTechnology(static_cast<int>(layers.front()), layers, _config);
+      route_estimator = std::make_unique<RouteEstimator>(
+          _wrapper->queryConfiguredClockRouteSegmentRcAffine(*_config, technology ? &*technology : nullptr),
+          _wrapper->queryClockRouteObstructions(layers, width),
+          technology ? _wrapper->queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
+          technology ? _wrapper->queryClockWireOccupancy(*technology) : nullptr,
+          technology ? std::make_shared<const ClockWireTechnology>(*technology) : nullptr);
+    }
+  }
+  const auto needs_traced_tree_region = [&](const ClockPropagationArc& arc) -> bool {
+    if (arc.origin != ClockPropagationOrigin::kTracedInput || !is_tree_stage(arc.kind) || arc.inst == nullptr || arc.output_pin == nullptr) {
+      return false;
+    }
+    const auto* out_net = arc.output_pin->get_net();
+    if (out_net == nullptr || out_net->get_loads().empty() || _design->dont_touch_nets().contains(out_net->get_name())
+        || _wrapper->isPreexistingRoutedNet(out_net->get_name())) {
+      return false;
+    }
+    if (arc.kind == ClockPropagationKind::kInverter && out_net->get_loads().size() == 1U && out_net->get_ignore_loads().empty()) {
+      const auto* boundary = _clock->findPropagationArc(out_net->get_loads().front());
+      if (boundary != nullptr && boundary->input_pin == out_net->get_loads().front() && boundary->mode_selected_mux
+          && boundary->origin == ClockPropagationOrigin::kTracedInput) {
+        return false;
+      }
+    }
+    const auto cap_it = cap_by_net.find(out_net->get_name());
+    if (cap_it != cap_by_net.end() && cap_it->second.violated) {
+      return true;
+    }
+    const auto fo_it = fanout_by_net.find(out_net->get_name());
+    if (fo_it != fanout_by_net.end() && fo_it->second.violated) {
+      return true;
+    }
+    double effective_load_pf = cap_it == cap_by_net.end() ? 0.0 : cap_it->second.load_cap_pf;
+    if (route_estimator != nullptr) {
+      std::vector<ClockLoad> loads;
+      loads.reserve(out_net->get_loads().size() + out_net->get_ignore_loads().size());
+      const auto append_loads = [&](const auto& pins) {
+        for (auto* pin : pins) {
+          if (pin == nullptr) {
+            continue;
+          }
+          ClockLoad load{};
+          load.pin = pin;
+          load.access_geom = {.point = pin->get_location(), .pin_layers = _wrapper->queryClockPinLayers(*pin)};
+          load.pin_cap_pf = _wrapper->queryPinCapacitance(pin).value_or(0.0);
+          loads.push_back(std::move(load));
+        }
+      };
+      append_loads(out_net->get_loads());
+      append_loads(out_net->get_ignore_loads());
+      if (!loads.empty()) {
+        const auto driver_layers = _wrapper->queryClockPinLayers(*arc.output_pin);
+        if (const auto route = route_estimator->measure(arc.output_pin->get_location(), loads, driver_layers)) {
+          effective_load_pf = std::max(effective_load_pf, route->loadPf());
+        }
+      }
+    }
+    const auto cell = FastStaLiberty::extractBufferCell(*_wrapper, arc.inst->get_cell_master());
+    double cap_limit_pf = std::numeric_limits<double>::infinity();
+    if (cap_it != cap_by_net.end() && cap_it->second.constraint_available && cap_it->second.max_cap_pf > 0.0) {
+      cap_limit_pf = std::min(cap_limit_pf, cap_it->second.max_cap_pf);
+    }
+    if (cap_it != cap_by_net.end() && cap_it->second.driver_max_cap_pf && *cap_it->second.driver_max_cap_pf > 0.0) {
+      cap_limit_pf = std::min(cap_limit_pf, *cap_it->second.driver_max_cap_pf);
+    }
+    if (cell && cell->output_cap_limit_pf > 0.0) {
+      cap_limit_pf = std::min(cap_limit_pf, cell->output_cap_limit_pf);
+    }
+    if (std::isfinite(cap_limit_pf) && effective_load_pf > cap_limit_pf) {
+      return true;
+    }
+    if (effective_load_pf <= 0.0) {
+      return false;
+    }
+    double max_slew_ns = std::numeric_limits<double>::infinity();
+    const double buf_tran = _config->get_max_buf_tran();
+    const double sink_tran = _config->get_max_sink_tran();
+    if (buf_tran > 0.0) {
+      max_slew_ns = std::min(max_slew_ns, buf_tran);
+    }
+    if (sink_tran > 0.0) {
+      max_slew_ns = std::min(max_slew_ns, sink_tran);
+    }
+    if (!std::isfinite(max_slew_ns)) {
+      return false;
+    }
+    double probe_input_slew_ns = std::max(0.0, _config->get_root_input_slew());
+    if (arc.input_pin != nullptr && buf_tran > 0.0) {
+      if (const auto in_it = pin_slew_by_name.find(Design::getPinFullName(arc.input_pin));
+          in_it != pin_slew_by_name.end() && in_it->second > 0.0 && in_it->second <= buf_tran) {
+        probe_input_slew_ns = in_it->second;
+      }
+    }
+    if (cell) {
+      if (cell->output_slew_limit_ns > 0.0) {
+        max_slew_ns = std::min(max_slew_ns, cell->output_slew_limit_ns);
+      }
+      for (const auto& table : cell->timing_arc.slew_tables) {
+        if (const auto out_slew = table.lookup(probe_input_slew_ns, effective_load_pf); out_slew && *out_slew > max_slew_ns) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  auto plan = makeBoundaryRegionPlan(*_clock, *_design, needs_traced_tree_region);
   if (!plan)
     return false;
   if (plan->arcs.empty())
@@ -554,7 +695,7 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
     for (const auto index : ready) {
       auto region = std::make_unique<BoundaryRegion>(_clock->get_clock_name(), _clock->get_clock_net_name());
       region->index = index;
-      if (!prepareBoundaryRegion(region_arcs[index], *region, plan->suffixes, region_arcs.size()))
+      if (!prepareBoundaryRegion(region_arcs[index], *region, plan->suffixes, region_arcs.size(), &plan->region_output_pins))
         return false;
       wave.push_back(std::move(region));
     }
@@ -568,6 +709,7 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
       for (auto& request : region.requests) {
         request.concise = region_arcs.size() > 1U;
         request.defer_connections = true;
+        request.pending_region_nets = &plan->region_output_nets;
         region.builds.push_back(_clock_tree_builder->buildForNet(request));
       }
     };
