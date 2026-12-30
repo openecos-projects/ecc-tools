@@ -13,7 +13,8 @@ namespace ista {
 namespace {
 // Constraint installation precedes graph construction. Check structural reachability
 // from retained master roots without borrowing stale propagated clock states.
-bool masterReachesSource(const Network& network, const TimingClock& master, const std::string& source, const std::set<std::string>& displaced_roots)
+bool masterReachesSource(const Network& network, const TimingClock& master, const std::string& source, const std::set<std::string>& displaced_roots,
+                         const Sdc* constraints = nullptr)
 {
   const auto targets = network.isHierarchyPin(source) ? network.hierarchyDrivers(source) : std::vector<std::string>{source};
   auto pending = master.get_source_list();
@@ -21,6 +22,8 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
   for (size_t i = 0; i < pending.size(); ++i) {
     const auto name = pending[i];
     if (displaced_roots.contains(name) || !visited.insert(name).second)
+      continue;
+    if (constraints && !constraints->clockAllowsPin(master.get_clock_name(), master.get_source_list(), name))
       continue;
     if (std::find(targets.begin(), targets.end(), name) != targets.end())
       return true;
@@ -36,6 +39,8 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
         for (const auto& load_name : net->second.get_pin_name_list()) {
           const auto load = network.pins().find(load_name);
           if (load == network.pins().end() || load->second.get_net_name(network.strings()) != pin.get_net_name(network.strings()))
+            continue;
+          if (constraints && !constraints->clockAllowsNetArc(network, master.get_clock_name(), name, load_name))
             continue;
           const auto& value = load->second;
           if (value.get_direction() == PinDirection::kInout || value.get_direction() == (value.get_is_port() ? PinDirection::kOutput : PinDirection::kInput))
@@ -59,22 +64,7 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
 TimingClock evaluateGeneratedClock(const std::map<std::string, TimingClock>& clocks, const std::string& name, GeneratedClockDefinition definition,
                                    const std::string& comment)
 {
-  std::string master_name;
-  if (definition.master_clock.has_value()) {
-    master_name = *definition.master_clock;
-  } else {
-    for (auto& [candidate, clock] : clocks) {
-      if (std::find(clock.get_source_objects().begin(), clock.get_source_objects().end(), definition.master_source) != clock.get_source_objects().end()) {
-        if (!master_name.empty()) {
-          throw std::invalid_argument("ambiguous master; specify -master_clock");
-        }
-        master_name = candidate;
-      }
-    }
-    if (master_name.empty() && clocks.size() == 1) {
-      master_name = clocks.begin()->first;
-    }
-  }
+  const auto master_name = definition.master_clock.value_or("");
   if (name.empty() || !clocks.contains(master_name)) {
     throw std::invalid_argument("generated clock master does not exist");
   }
@@ -194,8 +184,29 @@ TimingClock evaluateGeneratedClock(const std::map<std::string, TimingClock>& clo
 }
 }  // namespace
 
-TimingClock Sdc::makeGeneratedClock(const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const
+TimingClock Sdc::makeGeneratedClock(const Network& network, const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const
 {
+  if (!definition.master_clock) {
+    const auto select = [&](const std::string& candidate) {
+      if (definition.master_clock)
+        throw std::invalid_argument("ambiguous master; specify -master_clock");
+      definition.master_clock = candidate;
+    };
+    // A declared root is a clock boundary. Check every clock sharing it
+    // before considering connectivity for a downstream source pin.
+    for (const auto& [candidate, clock] : _clock_map) {
+      const auto& objects = clock.get_source_objects();
+      if (std::find(objects.begin(), objects.end(), definition.master_source) != objects.end())
+        select(candidate);
+    }
+    if (!definition.master_clock) {
+      for (const auto& [candidate, clock] : _clock_map)
+        if (masterReachesSource(network, clock, definition.master_source, {}, this))
+          select(candidate);
+    }
+    if (!definition.master_clock)
+      throw std::invalid_argument("no master clock reaches source '" + definition.master_source + "'");
+  }
   return evaluateGeneratedClock(_clock_map, name, std::move(definition), comment);
 }
 

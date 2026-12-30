@@ -149,9 +149,21 @@ sums their capacitances, and retains each terminal and parallel conductive branc
 使用 Tcl 的 `catch` 时，可以从返回选项的 `-errorcode` 获取错误类别。
 空选择和选项解析失败分别使用 `ISTA EMPTY_MATCH <command>` 和
 `ISTA OPTION_UNSUPPORTED <command>`。这两个错误码在关闭追踪时也可用。
-追踪中的 `resolved_count` 仅在命令因空选择失败时记录为零。
-成功命令、多次查询的中间结果和外层 `source` 不汇总匹配数量。
+显式指定空时钟源或空生成时钟目标时，命令返回错误，追踪记录
+`REJECTED`。省略源对象的具名 `create_clock` 仍可定义虚拟时钟。
+路径例外和 `reset_path` 的选择器匹配为空时，Tcl 仍返回成功和结果
+`1`，不修改路径例外，追踪记录 `IGNORED`。以上两种空选择的
+`reason` 均为 `EMPTY_MATCH`，`resolved_count` 为零。
+多次查询的中间结果和外层 `source` 不汇总匹配数量。
 没有明确类别的执行错误保留原始消息并标记为 `EXECUTION_ERROR`。
+
+### 生成时钟的主时钟选择
+
+未指定 `-master_clock` 时，先检查 `-source` 对象上直接定义的时钟。
+若该对象是下游引脚，则沿设计连接查找能到达该引脚的时钟，并遵守
+已有时钟边界。仅在候选唯一时推断主时钟。没有候选或候选不唯一时，
+命令报错，不写入生成时钟。此处使用读入约束时的网络连接，实际的时钟
+传播和插入延迟由后续分析计算。
 
 ## 时钟与频率报告
 

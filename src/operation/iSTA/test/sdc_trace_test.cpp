@@ -57,6 +57,50 @@ SdcTrace run(const std::string& script, bool expect_ok)
   return trace;
 }
 
+void testClockSelection()
+{
+  auto& clocks = STADM.getDatabase().sdc().get_clock_map();
+  run("create_clock -name virtual_only -period 10", true);
+  const auto command = "create_generated_clock -name bad -source [get_ports in] -divide_by 2 [get_ports out]";
+  run(command, false);
+  require(!clocks.contains("bad"), "unrelated virtual master was accepted");
+  clocks.clear();
+  run("create_clock -name root -period 10 [get_ports clk]", true);
+  run(command, false);
+  require(!clocks.contains("bad"), "unconnected physical master was accepted");
+  run("create_clock -name virtual_only -period 10", true);
+  run("create_generated_clock -name G -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_ports out]", true);
+  require(clocks.at("G").get_master_clock_name() == "root", "connected master not found");
+  run("create_clock -add -name other -period 11 [get_ports clk]", true);
+  run("create_generated_clock -name ambiguous -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_ports out]", false);
+  require(!clocks.contains("ambiguous"), "ambiguous master selected");
+  run("create_generated_clock -name explicit_choice -add -master_clock other -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_ports out]", true);
+  require(clocks.at("explicit_choice").get_period() == 22, "explicit master lost");
+  for (const auto* script :
+       {"create_clock -name bad -period 10 [get_ports missing]", "create_generated_clock -name bad -source [get_ports missing] -divide_by 2 [get_ports out]",
+        "create_generated_clock -name bad -source [get_ports clk] -divide_by 2 [get_ports missing]"}) {
+    const auto trace = run(script, false);
+    require(recordAt(trace, 0).reason == trace_reason::kEmptyMatch && recordAt(trace, 0).resolved_count == 0, "empty clock selector lost");
+  }
+  clocks.clear();
+}
+
+void testIgnoredExceptions()
+{
+  for (const auto* script : {"set_false_path -from [get_ports missing]", "set_multicycle_path 2 -to [get_ports missing]",
+                             "set_min_delay 1 -through [get_pins missing]", "set_max_delay 1 -to {}", "reset_path -to {}"}) {
+    const auto trace = run(script, true);
+    const auto& row = recordAt(trace, 0);
+    require(row.execution_status == trace_status::kIgnored && row.reason == trace_reason::kEmptyMatch && row.resolved_count == 0 && row.error.empty(),
+            "empty path selector reported as applied");
+    require(std::string(Tcl_GetStringResult(SdcCommand::getInst().getInterp())) == "1", "ignored selector changed Tcl result");
+  }
+  const auto nested = run("if {1} {set_false_path -from {}}\nset x 1", true);
+  expectRecord(nested, 0, 1, "if", trace_status::kApplied, trace_reason::kNone);
+  expectRecord(nested, 1, 2, "set", trace_status::kApplied, trace_reason::kNone);
+  require(STADM.getDatabase().sdc().get_path_exception_list().empty(), "ignored selector created a constraint");
+}
+
 // F1 - generated clock: two commands applied, master + divide ratio retained.
 void testGeneratedClock()
 {
@@ -427,6 +471,7 @@ void testTraceChangesNothingForCallers()
       {"set_load 0.4 [get_ports out]"},
       {"set_load 0.4 [get_ports out]\nset_load 0.8 [get_ports in]\n"},
       {"unknown_sdc_command"},
+      {"set_false_path -from [get_ports missing]"},
       {"set_input_delay 0.5 -clock master_clk [get_ports does_not_exist]"},
       {"set_load 0.4 [get_ports out]; set_load 0.5 [get_ports in]"},
       {"if {0} { set_load 0.4 [get_ports out] }\nreturn\nset_load 0.8 [get_ports in]\n"},
@@ -502,6 +547,8 @@ int main()
     require(!SdcCommand::isTraceEnabled(), "tracing must be opt-in");
     SdcCommand::setTraceEnabled(true);
     buildDesign();
+    testClockSelection();
+    testIgnoredExceptions();
     testGeneratedClock();
     testMulticycle();
     testUnsupportedCommand();

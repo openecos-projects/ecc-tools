@@ -48,6 +48,7 @@ class SdcTclCmd : public ecc::TclCmd
   std::vector<Tcl_Obj*> getOptionObjects(const std::string& name);
 
  protected:
+  virtual bool hasEmptySelector() const { return false; }
   virtual bool acceptsPortView() { return false; }
   bool hasOnlyObjects(const std::string& argument, std::initializer_list<SdcObjectType> types);
   bool hasOnlyPortObjects(const std::string& argument) { return hasOnlyObjects(argument, {SdcObjectType::kPort}); }

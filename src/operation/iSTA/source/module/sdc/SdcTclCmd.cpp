@@ -29,6 +29,7 @@
 
 #include "DataManager.hpp"
 #include "Logger.hpp"
+#include "SdcCommand.hpp"
 
 namespace ista::sdc {
 
@@ -122,6 +123,8 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
     return TCL_ERROR;
   }
 
+  if (hasEmptySelector())
+    SdcCommand::traceEmptySelection(interp, objv);
   if (_has_list_result) {
     Tcl_Obj* list = Tcl_NewListObj(0, nullptr);
     for (const std::string& value : _list_result) {

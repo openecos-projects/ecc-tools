@@ -507,7 +507,7 @@ std::set<std::string> findClocksFromObjects(Tcl_Interp* interp, Database& databa
     }
   }
   if (result.empty()) {
-    throw std::invalid_argument("objects resolved to an empty clock collection");
+    throw EmptySelection("objects resolved to an empty clock collection");
   }
   return result;
 }
@@ -554,7 +554,7 @@ ExceptionObjects findExceptionObjects(Tcl_Interp* interp, Database& database, co
       throw std::invalid_argument("invalid timing exception object: " + name);
   }
   if (result.empty())
-    throw std::invalid_argument("empty timing exception collection");
+    throw EmptySelection("empty timing exception collection");
   return result;
 }
 

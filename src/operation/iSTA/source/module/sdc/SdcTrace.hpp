@@ -10,12 +10,13 @@ namespace ista {
 // Axis 1 - Execution Status.
 namespace trace_status {
 inline constexpr const char* kApplied = "APPLIED";
+inline constexpr const char* kIgnored = "IGNORED";
 inline constexpr const char* kRejected = "REJECTED";
 inline constexpr const char* kNotExecuted = "NOT_EXECUTED";
 inline constexpr const char* kUnknown = "UNKNOWN";
 }  // namespace trace_status
 
-// Axis 2 - Reason (why a command was rejected). Empty when the command applied.
+// Axis 2 - Reason (why a command was rejected or ignored). Empty when the command applied.
 namespace trace_reason {
 inline constexpr const char* kNone = "";
 inline constexpr const char* kNoHandler = "NO_HANDLER";
@@ -69,7 +70,7 @@ struct SdcTraceRecord
   std::string command;           // command name (first Tcl word)
   std::string raw;               // raw command text, whitespace-collapsed
   std::string execution_status;  // trace_status::k*
-  std::string reason;            // trace_reason::k* ("" unless REJECTED)
+  std::string reason;            // trace_reason::k* ("" unless REJECTED or IGNORED)
   std::string uncertainty;       // trace_uncertainty::k* ("" unless UNKNOWN)
   std::string error;             // error message when REJECTED ("" otherwise)
   // Resolved selector count; -1 = not captured. A captured 0 is the EMPTY_MATCH

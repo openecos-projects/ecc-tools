@@ -115,10 +115,8 @@ unsigned TclCreateClock::exec()
   std::vector<std::string> source_list;
   if (object_option->is_set_val()) {
     source_list = findClockSources(interpreter(), database, getOptionObjects("objects"));
-    if (source_list.empty()) {
-      setTclError("create_clock source collection resolved to empty");
-      return 0;
-    }
+    if (source_list.empty())
+      throw EmptySelection("create_clock source collection resolved to empty");
   }
 
   const std::string clock_name = name_option->is_set_val() ? std::string(name_option->getStringVal()) : deriveClockName(source_list);

@@ -43,7 +43,7 @@ static void clocks()
   definition.master_source = "a";
   definition.targets = {"div"};
   definition.divide_by = 2;
-  auto divided = sdc.makeGeneratedClock("divided", definition, "divide");
+  auto divided = sdc.makeGeneratedClock(network, "divided", definition, "divide");
   require(divided.get_master_clock_name() == "first" && divided.get_period() == 20.0 && divided.get_rise_edge() == 1.0 && divided.get_fall_edge() == 11.0
               && divided.get_comment() == "divide",
           "generated clock computation changed");
@@ -53,13 +53,13 @@ static void clocks()
   definition.divide_by.reset();
   definition.multiply_by = 2;
   definition.duty_cycle = 25;
-  const auto multiplied = sdc.makeGeneratedClock("multiplied", definition, "");
+  const auto multiplied = sdc.makeGeneratedClock(network, "multiplied", definition, "");
   require(multiplied.get_period() == 10.0 && multiplied.get_rise_edge() == 0.5 && multiplied.get_fall_edge() == 3.0, "multiply/duty waveform changed");
 
   auto rejected = [&](const char* name, const GeneratedClockDefinition& invalid, const char* expected) {
     bool failed = false;
     try {
-      sdc.makeGeneratedClock(name, invalid, "");
+      sdc.makeGeneratedClock(network, name, invalid, "");
     } catch (const std::invalid_argument& error) {
       failed = std::string(error.what()) == expected;
     }
@@ -78,7 +78,7 @@ static void clocks()
   definition.edge_shifts = std::vector<double>{};
   rejected("bad", definition, "-edges requires an odd number of at least three values and matching -edge_shift");
   definition.edge_shifts = std::vector<double>{0.5, 1.0, 2.0};
-  const auto shifted = sdc.makeGeneratedClock("shifted", definition, "");
+  const auto shifted = sdc.makeGeneratedClock(network, "shifted", definition, "");
   require(shifted.get_rise_edge() == 1.5 && shifted.get_fall_edge() == 5.0 && shifted.get_period() == 11.5, "edge transformation changed");
   definition.edges.reset();
   definition.edge_shifts.reset();
@@ -87,7 +87,7 @@ static void clocks()
   sdc.defineClock(network, clock("ambiguous"), {"a"}, true);
   bool ambiguous = false;
   try {
-    sdc.makeGeneratedClock("bad", definition, "");
+    sdc.makeGeneratedClock(network, "bad", definition, "");
   } catch (const std::invalid_argument& error) {
     ambiguous = std::string(error.what()) == "ambiguous master; specify -master_clock";
   }

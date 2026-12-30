@@ -74,6 +74,8 @@ class SdcCommand
   const std::vector<SdcError>& getErrors() const { return _errors; }
   void clearErrors() { _errors.clear(); }
 
+  static void traceEmptySelection(Tcl_Interp* interp, Tcl_Obj* const objv[]);
+
   // Top-level commands from the most recent normal evaluation.
   const SdcTrace& getTrace() const { return _trace; }
   void clearTrace() { _trace = SdcTrace{}; }

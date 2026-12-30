@@ -15,8 +15,6 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-#include "common/TimingValues.hpp"
-
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -28,6 +26,7 @@
 #include <vector>
 
 #include "common/TimingCaseValue.hpp"
+#include "common/TimingValues.hpp"
 #include "sdc/ElectricalLimits.hpp"
 #include "sdc/TimingClock.hpp"
 #include "sdc/TimingDerates.hpp"
@@ -187,7 +186,7 @@ class Sdc
   std::uint64_t revision() const { return _revision; }
   void markChanged() { ++_revision; }
   void defineClock(const Network& network, TimingClock clock, const std::vector<std::string>& sources, bool add);
-  TimingClock makeGeneratedClock(const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const;
+  TimingClock makeGeneratedClock(const Network& network, const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const;
   void resetPathExceptions(const TimingException& filter);
   // Constraint rules consume read-only connectivity, never propagated timing.
   void setClockSources(const Network& network, TimingClock& clock, const std::vector<std::string>& objects) const;

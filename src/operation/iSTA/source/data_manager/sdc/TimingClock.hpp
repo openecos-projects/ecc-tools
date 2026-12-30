@@ -97,6 +97,7 @@ class TimingClock
   void set_source_kinds(std::vector<ClockSourceKind> kinds) { _source_kinds = std::move(kinds); }
   // getter
   std::string& get_clock_name() { return _clock_name; }
+  const std::string& get_clock_name() const { return _clock_name; }
   std::vector<std::string>& get_source_list() { return _source_list; }
   const std::vector<std::string>& get_source_list() const { return _source_list; }
   double get_period() const { return _period; }

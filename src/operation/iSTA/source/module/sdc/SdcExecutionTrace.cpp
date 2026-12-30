@@ -70,6 +70,8 @@ struct CommandSpan
 // open another file. Tcl alone controls dispatch, substitutions and recursion.
 struct Script
 {
+  Tcl_Obj* const* arguments = nullptr;
+  bool ignored = false;
   std::vector<CommandSpan> spans;
   size_t next = 0;
   size_t active = 0;
@@ -132,6 +134,7 @@ void reject(SdcTraceRecord& record, Tcl_Interp* interp, std::string_view invoked
 
 // One observer per evaluation. Only direct commands of the current file
 // participate; substitutions and control-flow bodies are not separate rows.
+constexpr auto kTraceKey = "ista.sdc.execution_trace";
 class ExecutionTrace
 {
  public:
@@ -143,10 +146,27 @@ class ExecutionTrace
       root.read(input);
     else
       root.index("<sdc>", input);
+    _previous = Tcl_GetAssocData(interp, kTraceKey, nullptr);
+    Tcl_SetAssocData(interp, kTraceKey, nullptr, this);
     _token = Tcl_CreateObjTrace(interp, 0, 0, enter, this, nullptr);
   }
 
-  ~ExecutionTrace() { Tcl_DeleteTrace(_interp, _token); }
+  ~ExecutionTrace()
+  {
+    Tcl_DeleteTrace(_interp, _token);
+    if (_previous)
+      Tcl_SetAssocData(_interp, kTraceKey, nullptr, _previous);
+    else
+      Tcl_DeleteAssocData(_interp, kTraceKey);
+  }
+
+  void noteEmptySelection(Tcl_Obj* const objv[])
+  {
+    // Nested control-flow bodies have their own argument vector. Their
+    // outcome must not be attributed to the enclosing Tcl command.
+    if (!_scripts.empty() && _scripts.back().arguments == objv)
+      _scripts.back().ignored = true;
+  }
   ExecutionTrace(const ExecutionTrace&) = delete;
   ExecutionTrace& operator=(const ExecutionTrace&) = delete;
 
@@ -177,6 +197,8 @@ class ExecutionTrace
       return TCL_OK;
     ++script.next;
     script.active = self._result.records.size();
+    script.arguments = objv;
+    script.ignored = false;
     script.invoked = Tcl_GetString(objv[0]);
     self._result.records.push_back(std::move(record));
     // The callback runs when this command returns, before its caller resumes.
@@ -195,9 +217,14 @@ class ExecutionTrace
     auto& self = *static_cast<ExecutionTrace*>(data[0]);
     auto& script = self._scripts.back();
     auto& record = self._result.records[script.active];
-    if (code == TCL_OK || code == TCL_RETURN)
+    script.arguments = nullptr;
+    if (code == TCL_OK && script.ignored) {
+      record.execution_status = trace_status::kIgnored;
+      record.reason = trace_reason::kEmptyMatch;
+      record.resolved_count = 0;
+    } else if (code == TCL_OK || code == TCL_RETURN) {
       record.execution_status = trace_status::kApplied;
-    else {
+    } else {
       script.rejected = true;
       reject(record, interp, script.invoked);
     }
@@ -241,10 +268,17 @@ class ExecutionTrace
   SdcTrace& _result;
   const std::string _root;
   Tcl_Command _source;
+  ClientData _previous = nullptr;
   Tcl_Trace _token;
   std::vector<Script> _scripts;
 };
 }  // namespace
+
+void SdcCommand::traceEmptySelection(Tcl_Interp* interp, Tcl_Obj* const objv[])
+{
+  if (auto* observer = static_cast<ExecutionTrace*>(Tcl_GetAssocData(interp, kTraceKey, nullptr)))
+    observer->noteEmptySelection(objv);
+}
 
 int SdcCommand::evaluate(const std::string& input, bool is_file)
 {

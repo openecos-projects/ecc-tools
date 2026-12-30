@@ -56,11 +56,11 @@ unsigned TclCreateGeneratedClock::exec()
     setTclError("create_generated_clock requires -source and target pins/ports");
     return 0;
   }
-  std::vector<std::string> sources;
-  std::vector<std::string> targets;
-  sources = findClockSources(interpreter(), database, getOptionObjects("-source"));
-  targets = findClockSources(interpreter(), database, getOptionObjects("objects"));
-  if (sources.size() != 1 || targets.empty()) {
+  const auto sources = findClockSources(interpreter(), database, getOptionObjects("-source"));
+  const auto targets = findClockSources(interpreter(), database, getOptionObjects("objects"));
+  if (sources.empty() || targets.empty())
+    throw EmptySelection("invalid generated clock source or targets");
+  if (sources.size() != 1) {
     setTclError("invalid generated clock source or targets");
     return 0;
   }
@@ -98,7 +98,7 @@ unsigned TclCreateGeneratedClock::exec()
   definition.combinational = getOptionOrArg("-combinational")->is_set_val();
   definition.add = getOptionOrArg("-add")->is_set_val();
   const std::string comment = getOptionOrArg("-comment")->is_set_val() ? getOptionOrArg("-comment")->getStringVal() : "";
-  TimingClock generated = database.sdc().makeGeneratedClock(name, definition, comment);
+  TimingClock generated = database.sdc().makeGeneratedClock(database.network(), name, definition, comment);
   database.sdc().defineClock(database.network(), std::move(generated), targets, definition.add);
   return 1;
 }
