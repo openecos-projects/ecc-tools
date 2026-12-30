@@ -15,6 +15,7 @@
 // ***************************************************************************************
 #pragma once
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +24,58 @@
 #include "ircx/itf/Table.hpp"
 
 namespace ircx::itf {
+
+enum class CoverageLayer
+{
+  kBoth,
+  kUpper,
+  kLower
+};
+
+struct ViaSizeResistance
+{
+  double x;
+  double y;
+  Table2D resistance;
+};
+
+struct CoverageResistance
+{
+  CoverageLayer layer = CoverageLayer::kBoth;
+  bool post_etch = false;
+  std::vector<ViaSizeResistance> sizes;
+};
+
+struct ViaCoverageMode
+{
+  enum class Side
+  {
+    kBoth,
+    kLanding,
+    kCoverage
+  };
+  enum class Direction
+  {
+    kUnspecified,
+    kHorizontal,
+    kVertical,
+    kBidirectional
+  };
+  Side side = Side::kBoth;
+  Direction direction = Direction::kUnspecified;
+  std::array<double, 6> landing;
+  std::array<double, 6> coverage;
+  std::optional<std::array<double, 16>> resistance;
+};
+
+struct ViaCoverageRange
+{
+  double xmin;
+  double xmax;
+  double ymin;
+  double ymax;
+  std::vector<ViaCoverageMode> modes;
+};
 
 struct Via
 {
@@ -49,6 +102,8 @@ struct Via
   double resistivity = 0.0;
   Table1D resistance_by_area;
   std::vector<ViaEtchTable> etch_tables;
+  std::vector<CoverageResistance> resistance_by_coverage;
+  std::vector<ViaCoverageRange> coverage;
   std::vector<EvaluationIssue> evaluation_issues;
 };
 

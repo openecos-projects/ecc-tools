@@ -39,6 +39,25 @@ struct Globals
   std::optional<ProcessInfo> process_info;
 };
 
+struct Tsv
+{
+  std::string name;
+  std::string from_layer;
+  std::string to_layer;
+  double resistivity = 0;
+  double area = 0;
+  double thickness = 0;
+  double insulation_thickness = 0;
+  double insulation_er = 0;
+  double nominal_c = 25;
+  double crt1 = 0;
+  double crt2 = 0;
+  Table1D substrate_capacitance;
+  Table1D substrate_resistance;
+  std::optional<Table2D> effective_capacitance;
+  std::vector<EvaluationIssue> evaluation_issues;
+};
+
 // All dimensions are in micrometres, areas in square micrometres and resistance in ohms.
 struct Technology
 {
@@ -47,6 +66,7 @@ struct Technology
   std::vector<Conductor> conductors;
   std::vector<Dielectric> dielectrics;
   std::vector<Via> vias;
+  std::vector<Tsv> tsvs;
   std::vector<LayerRef> declaration_order;
   std::optional<NominalStack> stack;
 };

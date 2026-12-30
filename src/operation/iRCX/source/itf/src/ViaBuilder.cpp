@@ -20,9 +20,11 @@ Result<ViaEtchTable> viaEtch(const Field& field)
 }  // namespace
 Result<Via> buildVia(const Field& layer, std::vector<Diagnostic>& diagnostics)
 {
-  auto unique = uniqueFields(layer, {"ETCH_VS_WIDTH_AND_LENGTH"});
+  auto unique = uniqueFields(layer, {"ETCH_VS_WIDTH_AND_LENGTH", "RPV_VS_COVERAGE", "RPV_VS_SI_COVERAGE"});
   if (!unique)
     return unique.error;
+  if (find(layer, "CRT_VS_AREA") && (find(layer, "CRT1") || find(layer, "CRT2")))
+    return fail(layer, "conflicting_temperature", "CRT_VS_AREA excludes scalar CRT1 and CRT2");
   Via model;
   model.name = layer.name;
   const auto resistance_models
@@ -73,6 +75,11 @@ Result<Via> buildVia(const Field& layer, std::vector<Diagnostic>& diagnostics)
         model.temperature.crt1 = *value;
       else if (key == "CRT2")
         model.temperature.crt2 = *value;
+    } else if (isOneOf(key, {"RPV_VS_COVERAGE", "RPV_VS_SI_COVERAGE", "VIA_COVERAGE"})) {
+      if (auto status = buildViaCoverage(field, model); !status)
+        return status.error;
+      deferEvaluation(field, EffectDomain::kResistance, "via coverage requires enclosure geometry or classification", model.evaluation_issues, diagnostics,
+                      EvaluationStage::kExtraction);
     } else if (key == "RPV_VS_AREA") {
       auto status = table1D(field, model.resistance_by_area, nullptr, true);
       if (!status)
@@ -89,14 +96,16 @@ Result<Via> buildVia(const Field& layer, std::vector<Diagnostic>& diagnostics)
       // capacitance domain would be dropped silently. Report it instead of
       // leaving the ITF statement looking consumed.
       if (table->effect != EffectDomain::kResistance)
-        deferEvaluation(field, EffectDomain::kCapacitance, "evaluation of this via geometry model is not implemented", model.evaluation_issues, diagnostics);
+        deferEvaluation(field, EffectDomain::kCapacitance, "evaluation of this via geometry model is not implemented", model.evaluation_issues, diagnostics,
+                        EvaluationStage::kExtraction);
       model.etch_tables.push_back(std::move(*table));
     } else if (key == "CAPACITIVE_ONLY_ETCH") {
       auto value = scalar(field);
       if (!value)
         return value.error;
       if (*value != 0)
-        deferEvaluation(field, EffectDomain::kCapacitance, "evaluation of this via geometry model is not implemented", model.evaluation_issues, diagnostics);
+        deferEvaluation(field, EffectDomain::kCapacitance, "evaluation of this via geometry model is not implemented", model.evaluation_issues, diagnostics,
+                        EvaluationStage::kExtraction);
     } else if (key == "ETCH_VS_CONTACT_AND_GATE_SPACINGS") {
       auto domain = effect(field);
       if (!domain)
@@ -104,7 +113,8 @@ Result<Via> buildVia(const Field& layer, std::vector<Diagnostic>& diagnostics)
       auto valid = validateDeferredModel(field);
       if (!valid)
         return valid.error;
-      deferEvaluation(field, *domain, "evaluation of this via geometry model is not implemented", model.evaluation_issues, diagnostics);
+      deferEvaluation(field, *domain, "evaluation of this via geometry model is not implemented", model.evaluation_issues, diagnostics,
+                      EvaluationStage::kExtraction);
     } else if (key == "RPV_VS_NUM" || key == "RHO") {
       if (key == "RHO") {
         auto value = scalar(field);
@@ -119,7 +129,8 @@ Result<Via> buildVia(const Field& layer, std::vector<Diagnostic>& diagnostics)
         if (!valid)
           return valid.error;
       }
-      deferEvaluation(field, EffectDomain::kResistance, "evaluation of this via resistance model is not implemented", model.evaluation_issues, diagnostics);
+      deferEvaluation(field, EffectDomain::kResistance, "evaluation of this via resistance model is not implemented", model.evaluation_issues, diagnostics,
+                      EvaluationStage::kExtraction);
     } else if (key == "T")
       ignored(field, diagnostics);
     else
