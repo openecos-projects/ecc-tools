@@ -38,6 +38,7 @@
 #include "IdbRoutingLayerLef58Property.h"
 #include "IdbViaMaster.h"
 #include "PolygonDrcRules.hpp"
+#include "RowSiteGrid.hpp"
 #include "StubMazeSearch.hpp"
 
 namespace imj {
@@ -350,6 +351,8 @@ bool LocalStubRouter::init(idb::IdbDesign* design)
   _owner_to_special_net.clear();
   _special_net_owner_id.clear();
   _owner_pg_tag.clear();
+  _evictable_inst_owner_keys.clear();
+  _ignored_owners.clear();
   _next_commit_path = 1;
 
   if (!_design || !_design->get_layout() || !_design->get_layout()->get_layers()) {
@@ -911,6 +914,11 @@ void LocalStubRouter::buildOwnerMap(idb::IdbDesign* design)
       const ecc::geometry::OwnerId inst_owner_id =
           instance->get_id() != 0 ? static_cast<ecc::geometry::OwnerId>(instance->get_id())
                                   : static_cast<ecc::geometry::OwnerId>(instance_index);
+      const bool track_evictable = isEvictableFillerInstance(instance);
+      std::vector<ecc::geometry::OwnerIndexKey> evictable_keys;
+      if (track_evictable) {
+        evictable_keys.push_back({ecc::geometry::OwnerType::kObs, inst_owner_id});
+      }
       if (idb::IdbCellMaster* cm = instance->get_cell_master()) {
         if (auto* mprop = cm->get_macro_property(); mprop != nullptr && mprop->has_obs_spacing()) {
           for (idb::macro::ObsSpacing& osp : mprop->get_obs_spacing_list()) {
@@ -931,6 +939,12 @@ void LocalStubRouter::buildOwnerMap(idb::IdbDesign* design)
             const ecc::geometry::OwnerId pin_owner_id =
                 pin->get_id() != 0 ? static_cast<ecc::geometry::OwnerId>(pin->get_id())
                                    : ((static_cast<ecc::geometry::OwnerId>(instance_index) << 32U) | pin_index);
+            if (track_evictable) {
+              evictable_keys.push_back({ecc::geometry::OwnerType::kInstancePinPortShape, pin_owner_id});
+              evictable_keys.push_back(
+                  {ecc::geometry::OwnerType::kVia,
+                   makeDerivedOwnerId(ecc::geometry::OwnerType::kInstancePinPortShape, pin_owner_id)});
+            }
             if (idb::IdbNet* net = pin->get_net()) {
               registerNetOwner(ecc::geometry::OwnerType::kInstancePinPortShape, pin_owner_id, net);
               registerNetOwner(ecc::geometry::OwnerType::kVia,
@@ -941,6 +955,9 @@ void LocalStubRouter::buildOwnerMap(idb::IdbDesign* design)
           }
           ++pin_index;
         }
+      }
+      if (track_evictable) {
+        _evictable_inst_owner_keys.emplace(instance, std::move(evictable_keys));
       }
       ++instance_index;
     }
@@ -1140,6 +1157,9 @@ std::vector<RoutingObstacleBox> LocalStubRouter::queryMergedRoutingObstacles(int
       continue;
     }
     const ecc::geometry::OwnerIndexKey okey{owner.type, owner.owner_id};
+    if (!_ignored_owners.empty() && _ignored_owners.count(okey) > 0) {
+      continue;
+    }
     if (exempt_signal_net != nullptr) {
       auto it = _owner_to_net.find(okey);
       if (it != _owner_to_net.end() && it->second == exempt_signal_net) {
@@ -1483,6 +1503,9 @@ bool LocalStubRouter::checkCutSetValid(const std::vector<CutShapeBox>& proposed_
           continue;
         }
         const ecc::geometry::OwnerIndexKey okey{owner.type, owner.owner_id};
+        if (!_ignored_owners.empty() && _ignored_owners.count(okey) > 0) {
+          continue;
+        }
         const auto net_it = _owner_to_net.find(okey);
         const idb::IdbNet* existing_net = (net_it != _owner_to_net.end()) ? net_it->second : nullptr;
         if (exempt_pg != nullptr) {
@@ -2461,6 +2484,77 @@ void LocalStubRouter::removeCommittedShapes(const std::vector<ecc::geometry::Sha
   }
 }
 
+LocalStubRouter::ScopedIgnoredInstances::ScopedIgnoredInstances(LocalStubRouter& router,
+                                                                const std::vector<idb::IdbInstance*>& instances)
+    : _router(router), _prev(router._ignored_owners)
+{
+  if (instances.empty()) {
+    return;
+  }
+  for (idb::IdbInstance* inst : instances) {
+    auto it = _router._evictable_inst_owner_keys.find(inst);
+    if (it == _router._evictable_inst_owner_keys.end()) {
+      continue;
+    }
+    for (const ecc::geometry::OwnerIndexKey& key : it->second) {
+      _router._ignored_owners.insert(key);
+    }
+  }
+}
+
+LocalStubRouter::ScopedIgnoredInstances::~ScopedIgnoredInstances()
+{
+  _router._ignored_owners = std::move(_prev);
+}
+
+LocalStubRouter::SavedInstanceGeometry LocalStubRouter::removeEvictableInstanceShapes(idb::IdbInstance* inst)
+{
+  SavedInstanceGeometry saved;
+  if (inst == nullptr) {
+    return saved;
+  }
+  auto it = _evictable_inst_owner_keys.find(inst);
+  if (it == _evictable_inst_owner_keys.end()) {
+    return saved;
+  }
+  saved.owner_keys = std::move(it->second);
+  _evictable_inst_owner_keys.erase(it);
+
+  for (const ecc::geometry::OwnerIndexKey& key : saved.owner_keys) {
+    const std::vector<ecc::geometry::ShapeId> sids = _store.query_owner(key.type, key.owner_id);
+    for (ecc::geometry::ShapeId sid : sids) {
+      const ecc::geometry::ShapeRecord* rec = _store.find_shape(sid);
+      if (rec == nullptr || rec->state != ecc::geometry::ShapeState::kAlive || rec->kind != ecc::geometry::ShapeKind::kRect) {
+        continue;
+      }
+      int32_t obs_sp = 0;
+      if (auto cit = _committed_obs_spacing.find(sid); cit != _committed_obs_spacing.end()) {
+        obs_sp = cit->second;
+        _committed_obs_spacing.erase(cit);
+      }
+      saved.shapes.push_back({rec->layer_id, rec->bbox, _store.owner_of(sid), obs_sp});
+      _store.delete_shape(sid);
+    }
+  }
+  return saved;
+}
+
+void LocalStubRouter::restoreEvictableInstanceShapes(idb::IdbInstance* inst, const SavedInstanceGeometry& saved)
+{
+  if (inst == nullptr) {
+    return;
+  }
+  if (!saved.owner_keys.empty()) {
+    _evictable_inst_owner_keys[inst] = saved.owner_keys;
+  }
+  for (const SavedGeometryShape& sh : saved.shapes) {
+    const ecc::geometry::ShapeId sid = _store.add_rect(sh.layer_id, sh.rect, sh.owner);
+    if (sid != 0 && sh.obs_spacing > 0) {
+      _committed_obs_spacing[sid] = sh.obs_spacing;
+    }
+  }
+}
+
 RoutePlan LocalStubRouter::routeStub(idb::IdbNet* target_net, int max_route_order,
                                      const CandidateDiodeGeometry& geom,
                                      const std::vector<LayerShapeBox>& goal_shapes,
@@ -2630,6 +2724,9 @@ RoutePlan LocalStubRouter::routeStub(idb::IdbNet* target_net, int max_route_orde
         continue;
       }
       const ecc::geometry::OwnerIndexKey okey{owner.type, owner.owner_id};
+      if (!_ignored_owners.empty() && _ignored_owners.count(okey) > 0) {
+        continue;
+      }
       const auto net_it = _owner_to_net.find(okey);
       const bool is_same_net = (target_net != nullptr && net_it != _owner_to_net.end() && net_it->second == target_net);
       cut_obs_by_low_idx[l].push_back({idbRectFromRect32(rec->bbox), is_same_net ? same_sp : diff_sp});

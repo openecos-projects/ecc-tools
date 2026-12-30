@@ -333,6 +333,7 @@ ARSummary AntennaRepairer::repair(std::map<std::string, std::any> config_map)
     return summary;
   }
   const PGSpecialNets pg_nets = findDefaultPGSpecialNets(design);
+  const std::vector<idb::IdbCellMaster*> refill_spacers = discoverMetalCleanRefillSpacers(layout);
 
   LocalStubRouter router;
   if (!router.init(design)) {
@@ -395,18 +396,23 @@ ARSummary AntennaRepairer::repair(std::map<std::string, std::any> config_map)
           }
           const std::vector<SiteCandidate> sites = row_grid.findCandidates(dm, anchor_x, anchor_y, radius_dbu);
           for (const SiteCandidate& cand : sites) {
-            extractDiodeGeometry(dm, design, pg_nets, cand.inst_x, cand.inst_y, cand.orient, viol_order, orderToIdx,
-                                 diode_geom);
-            if (diode_geom.start_shapes.empty() || !router.validateCandidateCell(net, diode_geom)) {
-              continue;
+            const std::vector<idb::IdbInstance*> overlap_fillers = row_grid.collectOverlappingFillers(cand);
+            RoutePlan plan;
+            {
+              LocalStubRouter::ScopedIgnoredInstances ignore_fillers(router, overlap_fillers);
+              extractDiodeGeometry(dm, design, pg_nets, cand.inst_x, cand.inst_y, cand.orient, viol_order, orderToIdx,
+                                   diode_geom);
+              if (diode_geom.start_shapes.empty() || !router.validateCandidateCell(net, diode_geom)) {
+                continue;
+              }
+              plan = router.routeStub(net, viol_order, diode_geom, goal_shapes, radius_dbu);
             }
-            const RoutePlan plan = router.routeStub(net, viol_order, diode_geom, goal_shapes, radius_dbu);
             if (!plan.found) {
               continue;
             }
 
             RepairTransaction tx;
-            if (!tx.commit(design, net, dm, cand, diode_geom, plan, pg_nets, row_grid, router)) {
+            if (!tx.commit(design, net, dm, cand, diode_geom, plan, pg_nets, row_grid, router, &refill_spacers)) {
               continue;
             }
             const std::vector<ACViolation> after_viols =

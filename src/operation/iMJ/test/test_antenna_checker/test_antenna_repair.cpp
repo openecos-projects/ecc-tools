@@ -221,7 +221,23 @@ class AntennaRepairTest
     testDefRoutingBlockageAndMacroObsSpacing();
     testAdjacentCutsAndGridCompatibleViaSelection();
     testCrossLayerAntennaDiffAreaOriginAndDefRect();
+    testPostFillerAntennaRepairEvictsAndRefillsCleanly();
+    testPostFillerEvictionRollbackRestoresOriginalFillers();
+    testPostFillerDefRoundTripAndDecapEviction();
 
+    dmInst->reset();
+    std::filesystem::remove_all(_root);
+  }
+
+  void runPostFillerOnly()
+  {
+    setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+    std::filesystem::create_directories(_root);
+    writeText(_tech_lef, kTechLef);
+    writeText(_cell_lef, kCellLef);
+    testPostFillerAntennaRepairEvictsAndRefillsCleanly();
+    testPostFillerEvictionRollbackRestoresOriginalFillers();
+    testPostFillerDefRoundTripAndDecapEviction();
     dmInst->reset();
     std::filesystem::remove_all(_root);
   }
@@ -4980,14 +4996,435 @@ END DESIGN
       }
     }
   }
+
+  // Oracle B1: 100%-filled chip after insertFiller -> repairAntenna cleanly evicts wide fillers,
+  // inserts legal diode, re-fills leftover sub-gaps with 0 overlaps & 0 unfilled sites, keeps FIXED cells intact.
+  void testPostFillerAntennaRepairEvictsAndRefillsCleanly()
+  {
+    const std::string cell_lef = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+MACRO GATE_M1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNAGATEAREA 1 ;
+    PORT
+      LAYER M1 ;
+        RECT 0.5 2.5 1.5 3.5 ;
+    END
+  END A
+END GATE_M1
+MACRO TAP_FIX
+  CLASS CORE WELLTAP ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+END TAP_FIX
+MACRO FILL_CELL1
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+END FILL_CELL1
+MACRO FILL_CELL2
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 4 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+END FILL_CELL2
+MACRO FILL_CELL4
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 8 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+END FILL_CELL4
+MACRO ANTENNA_DIODE
+  CLASS CORE ANTENNACELL ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+  PIN DIODE
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNADIFFAREA 5 ;
+    PORT
+      LAYER M1 ;
+        RECT 0.5 2.5 1.5 3.5 ;
+    END
+  END DIODE
+END ANTENNA_DIODE
+END LIBRARY
+)";
+    const std::string def = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN post_fill_repair ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 24000 12000 ) ;
+ROW ROW_0 CORE 0 0 N DO 12 BY 1 STEP 2000 0 ;
+COMPONENTS 2 ;
+- u_tap TAP_FIX + SOURCE DIST + FIXED ( 0 0 ) N ;
+- u_gate GATE_M1 + PLACED ( 18000 0 ) N ;
+END COMPONENTS
+NETS 1 ;
+- viol_net ( u_gate A )
+  + USE SIGNAL
+  + ROUTED M1 ( 19000 3000 ) ( 19000 10000 ) ;
+END NETS
+END DESIGN
+)";
+    std::filesystem::path case_dir = _root / "post_fill_repair";
+    std::filesystem::path lcell = case_dir / "cells.lef";
+    std::filesystem::path ldef = case_dir / "input.def";
+    std::filesystem::path step_json = case_dir / "repair.step.json";
+    writeText(lcell, cell_lef);
+    writeText(ldef, def);
+
+    dmInst->reset();
+    require(dmInst->readLef(std::vector<std::string>{_tech_lef.string()}, true), "read tech LEF");
+    require(dmInst->readLef(std::vector<std::string>{lcell.string()}), "read cell LEF");
+    require(dmInst->readDef(ldef.string()), "read DEF");
+
+    MJI.initMJ({{"-temp_directory_path", (case_dir / "mj").string()}});
+    // Step 1: Fill 100% of core sites (places FILL_CELL4 across [2000..10000) and [10000..18000) and FILL_CELL2 at [20000..24000)).
+    const auto fill_stats = MJI.insertFiller({});
+    require(fill_stats.inserted >= 3 && fill_stats.unfilled_sites == 0,
+            "expected 100% core site fill before antenna repair");
+
+    // Step 2: Run antenna repair AFTER filler insertion.
+    require(MJI.repairAntenna({{"-max_iter", 2},
+                               {"-search_radius_um", 30.0},
+                               {"-step_json", step_json.string()}}),
+            "repairAntenna should return true on post-fill design");
+    MJI.destroyMJ();
+
+    nlohmann::json payload = nlohmann::json::parse(readText(step_json));
+    const auto& ar = payload.at("antenna_repair");
+    require(ar.at("violations_before").get<int>() > 0, "expected violations before post-fill repair");
+    require(ar.at("diodes_inserted").get<int>() >= 1,
+            "post-fill repairAntenna failed to evict filler and insert diode: " + payload.dump());
+    require(ar.at("violations_after").get<int>() == 0,
+            "expected 0 violations after post-fill repair: " + payload.dump());
+    require(ar.at("nets_unrepaired").get<int>() == 0, "expected 0 unrepaired nets");
+
+    // Verify u_tap FIXED cell untouched, 0 overlaps, and 100% exact site coverage (0 gaps from evicted wide fillers!).
+    idb::IdbDesign* design = dmInst->get_idb_design();
+    idb::IdbInstance* tap = design->get_instance_list()->find_instance("u_tap");
+    require(tap != nullptr && tap->is_fixed() && tap->get_coordinate()->get_x() == 0,
+            "FIXED tap cell must not be evicted");
+    std::vector<std::pair<int32_t, int32_t>> spans;
+    for (idb::IdbInstance* inst : design->get_instance_list()->get_instance_list()) {
+      const int32_t x0 = inst->get_coordinate()->get_x();
+      const int32_t w = static_cast<int32_t>(inst->get_cell_master()->get_width());
+      require(inst->get_coordinate()->get_y() == 0 && w > 0, "invalid post-fill instance geometry");
+      spans.emplace_back(x0, x0 + w);
+    }
+    std::sort(spans.begin(), spans.end());
+    require(!spans.empty() && spans.front().first == 0 && spans.back().second == 24000,
+            "row boundaries not covered after post-fill diode insertion");
+    for (size_t i = 1; i < spans.size(); ++i) {
+      require(spans[i].first >= spans[i - 1].second, "cell overlap detected after filler eviction");
+      require(spans[i].first == spans[i - 1].second,
+              "unfilled gap left behind after evicting wide filler: " + std::to_string(spans[i - 1].second) + ".."
+                  + std::to_string(spans[i].first));
+    }
+
+    verifyCustomRoundTripClean(_tech_lef, lcell, case_dir / "repaired.def", (case_dir / "mj_recheck").string());
+    std::cout << "PASS: testPostFillerAntennaRepairEvictsAndRefillsCleanly\n";
+  }
+
+  // Oracle B2: Failed repair transaction (no antenna progress -> rollback) must restore exact evicted fillers.
+  void testPostFillerEvictionRollbackRestoresOriginalFillers()
+  {
+    // Tech LEF with flat ANTENNADIFFAREARATIO equal to ANTENNAAREARATIO so connecting an M1 diode stub
+    // adds M1 area without increasing threshold, forcing RepairTransaction::rollback() after filler eviction.
+    const std::string rollback_tech_lef = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.001 ;
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 2 ;
+  WIDTH 1 ;
+  SPACING 1 ;
+  THICKNESS 0.1 ;
+  ANTENNAAREARATIO 2 ;
+  ANTENNACUMAREARATIO 3 ;
+  ANTENNADIFFAREARATIO 2 ;
+  ANTENNACUMDIFFAREARATIO 3 ;
+END M1
+SITE CORE
+  CLASS CORE ;
+  SIZE 2 BY 6 ;
+  SYMMETRY X Y ;
+END CORE
+END LIBRARY
+)";
+    const std::string cell_lef = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+MACRO GATE_M1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNAGATEAREA 1 ;
+    PORT
+      LAYER M1 ;
+        RECT 0.5 2.5 1.5 3.5 ;
+    END
+  END A
+END GATE_M1
+MACRO FILL_CELL1
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+END FILL_CELL1
+MACRO FILL_CELL4
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 8 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+END FILL_CELL4
+MACRO TINY_DIODE
+  CLASS CORE ANTENNACELL ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+  PIN DIODE
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNADIFFAREA 0.1 ;
+    PORT
+      LAYER M1 ;
+        RECT 0.5 2.5 1.5 3.5 ;
+    END
+  END DIODE
+END TINY_DIODE
+END LIBRARY
+)";
+    const std::string def = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN post_fill_rollback ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 16000 12000 ) ;
+ROW ROW_0 CORE 0 0 N DO 8 BY 1 STEP 2000 0 ;
+COMPONENTS 1 ;
+- u_gate GATE_M1 + PLACED ( 8000 0 ) N ;
+END COMPONENTS
+NETS 1 ;
+- viol_net ( u_gate A )
+  + USE SIGNAL
+  + ROUTED M1 ( 9000 3000 ) ( 9000 11000 ) ;
+END NETS
+END DESIGN
+)";
+    std::filesystem::path case_dir = _root / "post_fill_rollback";
+    std::filesystem::path ltech = case_dir / "tech.lef";
+    std::filesystem::path lcell = case_dir / "cells.lef";
+    std::filesystem::path ldef = case_dir / "input.def";
+    std::filesystem::path step_json = case_dir / "repair.step.json";
+    writeText(ltech, rollback_tech_lef);
+    writeText(lcell, cell_lef);
+    writeText(ldef, def);
+
+    dmInst->reset();
+    require(dmInst->readLef(std::vector<std::string>{ltech.string()}, true), "read rollback tech LEF");
+    require(dmInst->readLef(std::vector<std::string>{lcell.string()}), "read cell LEF");
+    require(dmInst->readDef(ldef.string()), "read DEF");
+
+    MJI.initMJ({{"-temp_directory_path", (case_dir / "mj").string()}});
+    const auto fill_stats = MJI.insertFiller({});
+    require(fill_stats.unfilled_sites == 0, "expected full fill before rollback test");
+
+    using InstSnapshot = std::vector<std::tuple<std::string, std::string, int32_t, int32_t>>;
+    auto snapshotInstances = [&]() {
+      InstSnapshot snap;
+      for (idb::IdbInstance* inst : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
+        snap.emplace_back(inst->get_name(), inst->get_cell_master()->get_name(),
+                          inst->get_coordinate()->get_x(), inst->get_coordinate()->get_y());
+      }
+      std::sort(snap.begin(), snap.end());
+      return snap;
+    };
+    const InstSnapshot before = snapshotInstances();
+
+    MJI.repairAntenna({{"-diode", "TINY_DIODE"},
+                       {"-max_iter", 1},
+                       {"-search_radius_um", 20.0},
+                       {"-step_json", step_json.string()}});
+    MJI.destroyMJ();
+
+    nlohmann::json payload = nlohmann::json::parse(readText(step_json));
+    require(payload.at("antenna_repair").at("diodes_inserted").get<int>() == 0,
+            "expected 0 diodes when rollback triggers");
+    const InstSnapshot after = snapshotInstances();
+    require(before == after, "rolled-back post-fill repair must restore exact original filler instances");
+    std::cout << "PASS: testPostFillerEvictionRollbackRestoresOriginalFillers\n";
+  }
+
+  // Oracle B3: DEF save/reload round-trip preserves SOURCE DIST + evicting OBS-bearing DECAP filler cleanly repairs net.
+  void testPostFillerDefRoundTripAndDecapEviction()
+  {
+    const std::string cell_lef = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+MACRO GATE_M1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNAGATEAREA 1 ;
+    PORT
+      LAYER M1 ;
+        RECT 0.5 2.5 1.5 3.5 ;
+    END
+  END A
+END GATE_M1
+MACRO FILL_CELL1
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+END FILL_CELL1
+MACRO DECAP_FILL4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 8 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+        RECT 0 0 8 0.5 ;
+    END
+  END VSS
+  OBS
+    LAYER M1 ;
+      RECT 0.2 1.0 7.8 5.0 ;
+  END
+END DECAP_FILL4
+MACRO ANTENNA_DIODE
+  CLASS CORE ANTENNACELL ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  SITE CORE ;
+  SYMMETRY X Y ;
+  PIN DIODE
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    ANTENNADIFFAREA 5 ;
+    PORT
+      LAYER M1 ;
+        RECT 0.5 2.5 1.5 3.5 ;
+    END
+  END DIODE
+END ANTENNA_DIODE
+END LIBRARY
+)";
+    const std::string def = R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN post_fill_decap_rt ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 24000 12000 ) ;
+ROW ROW_0 CORE 0 0 N DO 12 BY 1 STEP 2000 0 ;
+COMPONENTS 1 ;
+- u_gate GATE_M1 + PLACED ( 16000 0 ) N ;
+END COMPONENTS
+SPECIALNETS 1 ;
+- VSS + USE GROUND + ROUTED M1 500 ( 0 250 ) ( 24000 250 ) ;
+END SPECIALNETS
+NETS 1 ;
+- viol_net ( u_gate A )
+  + USE SIGNAL
+  + ROUTED M1 ( 17000 3000 ) ( 17000 10000 ) ;
+END NETS
+END DESIGN
+)";
+    std::filesystem::path case_dir = _root / "post_fill_decap_rt";
+    std::filesystem::path lcell = case_dir / "cells.lef";
+    std::filesystem::path ldef = case_dir / "input.def";
+    std::filesystem::path filled_def = case_dir / "filled.def";
+    std::filesystem::path step_json = case_dir / "repair.step.json";
+    writeText(lcell, cell_lef);
+    writeText(ldef, def);
+
+    dmInst->reset();
+    require(dmInst->readLef(std::vector<std::string>{_tech_lef.string()}, true), "read tech LEF");
+    require(dmInst->readLef(std::vector<std::string>{lcell.string()}), "read cell LEF");
+    require(dmInst->readDef(ldef.string()), "read DEF");
+
+    MJI.initMJ({{"-temp_directory_path", (case_dir / "mj_fill").string()}});
+    const auto fill_stats = MJI.insertFiller({{"-filler", std::string("DECAP_FILL4 FILL_CELL1")}});
+    require(fill_stats.unfilled_sites == 0, "expected 100% fill with DECAP_FILL4 + FILL_CELL1");
+    MJI.destroyMJ();
+
+    // Save filled DEF and reload in fresh IDB session (proves SOURCE DIST persists across DEF save/reload).
+    require(dmInst->saveDef(filled_def.string()), "save filled DEF");
+    dmInst->reset();
+    require(dmInst->readLef(std::vector<std::string>{_tech_lef.string()}, true), "reload tech LEF");
+    require(dmInst->readLef(std::vector<std::string>{lcell.string()}), "reload cell LEF");
+    require(dmInst->readDef(filled_def.string()), "reload filled DEF");
+
+    MJI.initMJ({{"-temp_directory_path", (case_dir / "mj_repair").string()}});
+    require(MJI.repairAntenna({{"-max_iter", 2},
+                               {"-search_radius_um", 30.0},
+                               {"-step_json", step_json.string()}}),
+            "post-DEF-reload repairAntenna should succeed even when evicting OBS-bearing DECAP_FILL4");
+    MJI.destroyMJ();
+
+    nlohmann::json payload = nlohmann::json::parse(readText(step_json));
+    const auto& ar = payload.at("antenna_repair");
+    require(ar.at("diodes_inserted").get<int>() >= 1 && ar.at("violations_after").get<int>() == 0,
+            "expected clean diode repair after DECAP_FILL4 eviction: " + payload.dump());
+
+    verifyCustomRoundTripClean(_tech_lef, lcell, case_dir / "repaired.def", (case_dir / "mj_recheck").string());
+    std::cout << "PASS: testPostFillerDefRoundTripAndDecapEviction\n";
+  }
 };
 
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
   try {
     AntennaRepairTest test;
+    if (argc > 1 && std::string(argv[1]) == "--post-filler") {
+      test.runPostFillerOnly();
+      return 0;
+    }
     test.run();
     return 0;
   } catch (const std::exception& ex) {

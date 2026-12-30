@@ -17,20 +17,58 @@
 #include "RowSiteGrid.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <tuple>
+#include <unordered_set>
 
 #include "IdbBlockages.h"
 #include "IdbHalo.h"
 #include "IdbInstance.h"
 #include "IdbLayout.h"
+#include "IdbPins.h"
 #include "IdbRegion.h"
 #include "IdbSite.h"
+#include "IdbTerm.h"
 
 namespace imj {
 
 namespace {
 
-bool macroSupportsOrient(idb::IdbCellMaster* master, idb::IdbOrient orient)
+bool hasDelimitedToken(const std::string& upper, const std::string& token)
+{
+  size_t pos = 0;
+  while ((pos = upper.find(token, pos)) != std::string::npos) {
+    const bool left_ok = (pos == 0) || !std::isalpha(static_cast<unsigned char>(upper[pos - 1]));
+    const size_t end = pos + token.size();
+    const bool right_ok = (end == upper.size()) || !std::isalpha(static_cast<unsigned char>(upper[end]));
+    if (left_ok && right_ok) {
+      return true;
+    }
+    pos += 1;
+  }
+  return false;
+}
+
+bool isTapName(const std::string& name)
+{
+  std::string upper = name;
+  for (char& ch : upper) {
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  }
+  if (upper.find("WELLTAP") != std::string::npos || upper.find("TAPCELL") != std::string::npos
+      || upper.find("SUBTAP") != std::string::npos) {
+    return true;
+  }
+  if (upper.rfind("TAP", 0) == 0 && (upper.size() == 3 || !std::isalpha(static_cast<unsigned char>(upper[3])) || upper[3] == 'X')) {
+    return true;
+  }
+  return hasDelimitedToken(upper, "TAP");
+}
+
+}  // namespace
+
+bool macroSupportsRowOrient(idb::IdbCellMaster* master, idb::IdbOrient orient)
 {
   if (!master) {
     return false;
@@ -60,25 +98,88 @@ bool macroSupportsOrient(idb::IdbCellMaster* master, idb::IdbOrient orient)
   }
 }
 
-}  // namespace
+bool isEvictableFillerInstance(idb::IdbInstance* inst)
+{
+  if (inst == nullptr || inst->get_cell_master() == nullptr) {
+    return false;
+  }
+  if (inst->is_unplaced() || !inst->has_placed() || inst->is_fixed() || inst->is_cover()) {
+    return false;
+  }
+  if (inst->get_type() != idb::IdbInstanceType::kDist) {
+    return false;
+  }
+  if (inst->get_halo() != nullptr) {
+    return false;
+  }
+  idb::IdbCellMaster* master = inst->get_cell_master();
+  if (!master->is_core() || master->is_endcap() || master->get_width() == 0 || master->get_height() == 0) {
+    return false;
+  }
+  const idb::CellMasterType mtype = master->get_type();
+  if (mtype != idb::CellMasterType::kCoreSpacer && mtype != idb::CellMasterType::kCore) {
+    return false;
+  }
+  if (isTapName(master->get_name())) {
+    return false;
+  }
+  const auto& terms = master->get_term_list();
+  if (terms.empty()) {
+    if (mtype != idb::CellMasterType::kCoreSpacer) {
+      return false;
+    }
+  } else {
+    for (idb::IdbTerm* term : terms) {
+      if (term == nullptr) {
+        continue;
+      }
+      if (term->get_type() != idb::IdbConnectType::kPower && term->get_type() != idb::IdbConnectType::kGround) {
+        return false;
+      }
+    }
+  }
+  if (idb::IdbPins* pins = inst->get_pin_list()) {
+    for (idb::IdbPin* pin : pins->get_pin_list()) {
+      if (pin != nullptr && pin->get_net() != nullptr) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
-void RowSiteGrid::RowOccupancy::blockRect(const idb::IdbRect& r)
+bool RowSiteGrid::RowOccupancy::siteRangeForRect(const idb::IdbRect& r, int32_t& first_site, int32_t& last_site) const
 {
   if (step_x <= 0 || height <= 0 || num_sites <= 0) {
-    return;
+    return false;
   }
   if (r.get_low_y() >= y0 + height || r.get_high_y() <= y0) {
-    return;
+    return false;
   }
   if (r.get_high_x() <= r.get_low_x()) {
-    return;
+    return false;
   }
   const int32_t sw = site_width > 0 ? site_width : step_x;
   const int64_t first_s =
       std::max<int64_t>(0, ceilDiv(static_cast<int64_t>(r.get_low_x()) - x0 - sw + 1, step_x));
   const int64_t last_s =
       std::min<int64_t>(num_sites - 1, floorDiv(static_cast<int64_t>(r.get_high_x()) - x0 - 1, step_x));
-  for (int64_t s = first_s; s <= last_s; ++s) {
+  if (first_s > last_s) {
+    return false;
+  }
+  first_site = static_cast<int32_t>(first_s);
+  last_site = static_cast<int32_t>(last_s);
+  return true;
+}
+
+void RowSiteGrid::RowOccupancy::blockRect(const idb::IdbRect& r)
+{
+  int32_t first_s = 0;
+  int32_t last_s = -1;
+  if (!siteRangeForRect(r, first_s, last_s)) {
+    return;
+  }
+  for (int32_t s = first_s; s <= last_s; ++s) {
     occupied[static_cast<size_t>(s)] = true;
   }
 }
@@ -105,11 +206,151 @@ void RowSiteGrid::blockRectAcrossRows(const idb::IdbRect& r)
   }
 }
 
+void RowSiteGrid::registerEvictableFiller(idb::IdbInstance* inst, const idb::IdbRect& bbox)
+{
+  if (inst == nullptr || _y_bands.empty() || bbox.get_high_x() <= bbox.get_low_x() || bbox.get_high_y() <= bbox.get_low_y()) {
+    return;
+  }
+  std::vector<FillerSiteSpan> spans;
+  const int64_t min_y0 = static_cast<int64_t>(bbox.get_low_y()) - static_cast<int64_t>(_max_row_height);
+  auto band_it = std::upper_bound(_y_bands.begin(), _y_bands.end(), min_y0,
+                                  [](int64_t threshold, const RowYBand& band) { return threshold < band.y0; });
+  for (; band_it != _y_bands.end() && band_it->y0 < bbox.get_high_y(); ++band_it) {
+    if (band_it->max_y1 <= bbox.get_low_y()) {
+      continue;
+    }
+    for (size_t k = band_it->begin_idx; k < band_it->end_idx; ++k) {
+      const size_t ridx = _sorted_row_indices[k];
+      RowOccupancy& ro = _rows[ridx];
+      if (ro.x0 >= bbox.get_high_x()) {
+        break;
+      }
+      int32_t first_s = 0;
+      int32_t last_s = -1;
+      if (!ro.siteRangeForRect(bbox, first_s, last_s)) {
+        continue;
+      }
+      if (ro.filler_at_site.empty()) {
+        ro.filler_at_site.assign(static_cast<size_t>(ro.num_sites), nullptr);
+      }
+      for (int32_t s = first_s; s <= last_s; ++s) {
+        ro.filler_at_site[static_cast<size_t>(s)] = inst;
+      }
+      spans.push_back({ridx, first_s, last_s});
+    }
+  }
+  if (!spans.empty()) {
+    _filler_spans[inst] = std::move(spans);
+  }
+}
+
+void RowSiteGrid::unregisterEvictableFiller(idb::IdbInstance* inst)
+{
+  if (inst == nullptr) {
+    return;
+  }
+  auto it = _filler_spans.find(inst);
+  if (it == _filler_spans.end()) {
+    return;
+  }
+  for (const FillerSiteSpan& span : it->second) {
+    if (span.row_idx >= _rows.size()) {
+      continue;
+    }
+    RowOccupancy& ro = _rows[span.row_idx];
+    if (ro.filler_at_site.empty()) {
+      continue;
+    }
+    const int32_t lo = std::max<int32_t>(0, span.begin_site);
+    const int32_t hi = std::min<int32_t>(ro.num_sites - 1, span.end_site);
+    for (int32_t s = lo; s <= hi; ++s) {
+      if (ro.filler_at_site[static_cast<size_t>(s)] == inst) {
+        ro.filler_at_site[static_cast<size_t>(s)] = nullptr;
+      }
+    }
+  }
+  _filler_spans.erase(it);
+}
+
+std::vector<FillerSiteSpan> RowSiteGrid::getFillerSpans(idb::IdbInstance* inst) const
+{
+  if (inst == nullptr) {
+    return {};
+  }
+  auto it = _filler_spans.find(inst);
+  if (it == _filler_spans.end()) {
+    return {};
+  }
+  return it->second;
+}
+
+std::vector<idb::IdbInstance*> RowSiteGrid::collectOverlappingFillers(const SiteCandidate& cand) const
+{
+  std::vector<idb::IdbInstance*> result;
+  if (cand.row_idx >= _rows.size() || cand.site_idx < 0 || cand.sites_needed <= 0) {
+    return result;
+  }
+  const RowOccupancy& target_ro = _rows[cand.row_idx];
+  const int32_t ll_x = target_ro.x0 + cand.site_idx * target_ro.step_x;
+  const int32_t ur_x = ll_x + (cand.sites_needed - 1) * target_ro.step_x + target_ro.site_width;
+  const idb::IdbRect cand_rect(ll_x, target_ro.y0, ur_x, target_ro.y0 + target_ro.height);
+
+  std::unordered_set<idb::IdbInstance*> seen;
+  const int64_t min_y0 = static_cast<int64_t>(cand_rect.get_low_y()) - static_cast<int64_t>(_max_row_height);
+  auto band_it = std::upper_bound(_y_bands.begin(), _y_bands.end(), min_y0,
+                                  [](int64_t threshold, const RowYBand& band) { return threshold < band.y0; });
+  for (; band_it != _y_bands.end() && band_it->y0 < cand_rect.get_high_y(); ++band_it) {
+    if (band_it->max_y1 <= cand_rect.get_low_y()) {
+      continue;
+    }
+    for (size_t k = band_it->begin_idx; k < band_it->end_idx; ++k) {
+      const RowOccupancy& ro = _rows[_sorted_row_indices[k]];
+      if (ro.x0 >= cand_rect.get_high_x()) {
+        break;
+      }
+      if (ro.filler_at_site.empty()) {
+        continue;
+      }
+      int32_t first_s = 0;
+      int32_t last_s = -1;
+      if (!ro.siteRangeForRect(cand_rect, first_s, last_s)) {
+        continue;
+      }
+      for (int32_t s = first_s; s <= last_s; ++s) {
+        idb::IdbInstance* f = ro.filler_at_site[static_cast<size_t>(s)];
+        if (f != nullptr && seen.insert(f).second) {
+          result.push_back(f);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+bool RowSiteGrid::isSiteFreeForRefill(size_t row_idx, int32_t site_idx) const
+{
+  if (row_idx >= _rows.size()) {
+    return false;
+  }
+  const RowOccupancy& ro = _rows[row_idx];
+  if (site_idx < 0 || site_idx >= ro.num_sites) {
+    return false;
+  }
+  if (ro.occupied[static_cast<size_t>(site_idx)]) {
+    return false;
+  }
+  if (!ro.filler_at_site.empty() && ro.filler_at_site[static_cast<size_t>(site_idx)] != nullptr) {
+    return false;
+  }
+  return true;
+}
+
 void RowSiteGrid::init(idb::IdbDesign* design)
 {
   _rows.clear();
   _sorted_row_indices.clear();
   _y_bands.clear();
+  _filler_spans.clear();
   _max_row_height = 0;
   if (!design || !design->get_layout() || !design->get_layout()->get_rows()) {
     return;
@@ -182,6 +423,10 @@ void RowSiteGrid::init(idb::IdbDesign* design)
       if (!bb) {
         continue;
       }
+      if (isEvictableFillerInstance(inst)) {
+        registerEvictableFiller(inst, *bb);
+        continue;
+      }
       blockRectAcrossRows(*bb);
       if (idb::IdbHalo* halo = inst->get_halo()) {
         const int32_t ext_l = std::max(0, halo->get_extend_lef());
@@ -237,7 +482,7 @@ bool RowSiteGrid::hasAnyFreeSiteForDiodes(const std::vector<DiodeCandidateMaster
       if (!master_site_name.empty() && ro.site_name != master_site_name) {
         continue;
       }
-      if (!macroSupportsOrient(dm.master, ro.orient)) {
+      if (!macroSupportsRowOrient(dm.master, ro.orient)) {
         continue;
       }
       if (dm.master->get_height() > static_cast<uint32_t>(ro.height)) {
@@ -269,9 +514,9 @@ bool RowSiteGrid::hasAnyFreeSiteForDiodes(const std::vector<DiodeCandidateMaster
 std::vector<SiteCandidate> RowSiteGrid::findCandidates(const DiodeCandidateMaster& dm, int32_t anchor_x,
                                                        int32_t anchor_y, int32_t radius_dbu, size_t max_candidates) const
 {
-  std::vector<SiteCandidate> candidates;
+  std::vector<std::pair<SiteCandidate, bool>> scored;
   if (!dm.master) {
-    return candidates;
+    return {};
   }
   const idb::IdbSite* master_site = dm.master->get_site();
   const std::string master_site_name = master_site ? master_site->get_name() : "";
@@ -284,7 +529,7 @@ std::vector<SiteCandidate> RowSiteGrid::findCandidates(const DiodeCandidateMaste
     if (!master_site_name.empty() && ro.site_name != master_site_name) {
       continue;
     }
-    if (!macroSupportsOrient(dm.master, ro.orient)) {
+    if (!macroSupportsRowOrient(dm.master, ro.orient)) {
       continue;
     }
     if (dm.master->get_height() > static_cast<uint32_t>(ro.height)) {
@@ -305,10 +550,15 @@ std::vector<SiteCandidate> RowSiteGrid::findCandidates(const DiodeCandidateMaste
 
     for (int32_t s = min_s; s <= max_s; ++s) {
       bool free_run = true;
+      bool needs_eviction = false;
       for (int32_t k = 0; k < sites_needed; ++k) {
-        if (ro.occupied[static_cast<size_t>(s + k)]) {
+        const size_t idx = static_cast<size_t>(s + k);
+        if (ro.occupied[idx]) {
           free_run = false;
           break;
+        }
+        if (!ro.filler_at_site.empty() && ro.filler_at_site[idx] != nullptr) {
+          needs_eviction = true;
         }
       }
       if (!free_run) {
@@ -317,14 +567,21 @@ std::vector<SiteCandidate> RowSiteGrid::findCandidates(const DiodeCandidateMaste
       const int32_t inst_x = ro.x0 + s * ro.step_x;
       const int32_t inst_y = ro.y0;
       const int64_t approx_dist = static_cast<int64_t>(std::abs(inst_x - anchor_x)) + std::abs(inst_y - anchor_y);
-      candidates.push_back({ri, s, sites_needed, inst_x, inst_y, ro.orient, approx_dist});
+      scored.push_back({{ri, s, sites_needed, inst_x, inst_y, ro.orient, approx_dist}, needs_eviction});
     }
   }
 
-  std::sort(candidates.begin(), candidates.end(),
-            [](const SiteCandidate& a, const SiteCandidate& b) { return a.dist < b.dist; });
-  if (candidates.size() > max_candidates) {
-    candidates.resize(max_candidates);
+  std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.first.dist, a.second, a.first.row_idx, a.first.site_idx)
+           < std::tie(b.first.dist, b.second, b.first.row_idx, b.first.site_idx);
+  });
+  if (scored.size() > max_candidates) {
+    scored.resize(max_candidates);
+  }
+  std::vector<SiteCandidate> candidates;
+  candidates.reserve(scored.size());
+  for (auto& entry : scored) {
+    candidates.push_back(entry.first);
   }
   return candidates;
 }
