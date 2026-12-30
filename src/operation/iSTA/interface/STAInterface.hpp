@@ -8,6 +8,7 @@
 
 #include "ClockTreeData.hpp"
 #include "TimingData.hpp"
+#include "TimingSlackData.hpp"
 
 namespace idm {
 class RawLibertyGeneration;
@@ -50,6 +51,22 @@ class STAInterface
   // Export the clock network and source-rise late physical timing from the
   // current completed timing run. The returned graph owns all strings.
   ClockTreeGraphData exportClockTreeGraph();
+
+  // Fidelity-harness exports (plan §4.6, channels [B] and [C]). Both need only
+  // a successful initSTA() - timing need not be run - and return a JSON document
+  // the Python comparator parses. They never expose a verdict: the third axis is
+  // computed independently against the hand-written oracle.
+  //
+  // [B] what iSTA did: per-command Execution Status + Reason + evaluation mode.
+  std::string exportSdcTraceJson();
+  // [C] what iSTA kept: the retained constraint model, without write_sdc text.
+  std::string exportSdcModelJson();
+
+  // Per-path slack with its point decomposition (plan TA-1). Requires a
+  // completed runSTA(). The numbers come from the analyzer's own TimingPath, not
+  // from a report rendering, and the points let a check verify the path
+  // decomposition rather than only its sum.
+  std::vector<TimingSlackData> exportSlackData();
 
  private:
   static STAInterface* _sta_interface_instance;
