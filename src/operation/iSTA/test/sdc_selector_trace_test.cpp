@@ -47,6 +47,8 @@ void expectProven(const SdcTraceRecord& record, const std::vector<std::string>& 
   expectStrings(record.resolved_objects, objects, "resolved objects");
   require(record.resolution_attribution == trace_attribution::kProven, "selector binding was not proven: " + record.raw);
   require(record.resolved_count == count, "unexpected resolved_count for " + record.raw);
+  require(record.resolved_count == static_cast<long>(record.resolved_objects.size()),
+          "resolved_count must equal the number of resolved objects for " + record.raw);
   require(record.selector_resolutions.size() == expressions.size(), "one resolution row is required per selector expression");
   for (const SdcSelectorResolution& resolution : record.selector_resolutions)
     require(resolution.attribution == trace_attribution::kProven, "selector row was not proven");
@@ -115,9 +117,9 @@ void testMultipleAndNestedSelectors()
     require(false, "multiple-selector fixture must evaluate: " + details);
   }
   const SdcTrace trace = interpreter.getTrace();
-  expectProven(command(trace, "set_input_delay"), {"[get_clocks master_clk]", "[get_ports in]"}, {"master_clk", "in"}, 1);
+  expectProven(command(trace, "set_input_delay"), {"[get_clocks master_clk]", "[get_ports in]"}, {"master_clk", "in"}, 2);
   expectProven(command(trace, "set_load"), {"[all_inputs]", "[get_ports clk]", "[remove_from_collection [all_inputs] [get_ports clk]]"},
-               {"clk", "in", "reset", "clk", "in", "reset"}, 2);
+               {"clk", "in", "reset", "clk", "in", "reset"}, 6);
   const auto& rows = command(trace, "set_load").selector_resolutions;
   expectStrings(rows[0].resolved_objects, {"clk", "in", "reset"}, "all_inputs row");
   expectStrings(rows[1].resolved_objects, {"clk"}, "get_ports row");

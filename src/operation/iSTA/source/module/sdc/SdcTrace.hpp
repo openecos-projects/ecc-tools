@@ -129,6 +129,26 @@ struct SdcTraceRecord
   std::string applied_to_scope;
   // Omitted wildcard sides for PATH_PREDICATE, e.g. {"from", "to"}.
   std::vector<std::string> applied_to_wildcards;
+  // Set when the command itself reported UNATTRIBUTED. Later PROVEN evidence
+  // must never silently upgrade such an explicit mark; a default UNATTRIBUTED,
+  // which every constraint record starts with, stays upgradeable.
+  bool applied_to_locked = false;
+
+  // Applies an applied_to attribution. Once the record is locked, PROVEN
+  // evidence is refused rather than applied. `apply` is false when an outer
+  // rule (a higher-priority scope) forbids the change; the lock is only taken
+  // when the mark is actually recorded.
+  bool applyAppliedAttribution(const std::string& attribution, bool apply)
+  {
+    if (applied_to_locked && attribution == trace_attribution::kProven)
+      return false;
+    if (!apply)
+      return false;
+    applied_to_attribution = attribution;
+    if (attribution == trace_attribution::kUnattributed)
+      applied_to_locked = true;
+    return true;
+  }
   std::string execution_status;  // trace_status::k*
   std::string reason;            // trace_reason::k* ("" unless REJECTED or IGNORED)
   std::string uncertainty;       // trace_uncertainty::k* ("" unless UNKNOWN)

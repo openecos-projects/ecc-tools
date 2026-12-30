@@ -292,6 +292,11 @@ void SdcTraceContext::recordResult(Tcl_Interp* interp, const char* command, int 
     context->recordInvocationResult(command, objc, objv, result);
 }
 
+bool SdcTraceContext::isCapturing(Tcl_Interp* interp)
+{
+  return current(interp) != nullptr;
+}
+
 void SdcTraceContext::recordInvocationResult(const char* command, int objc, Tcl_Obj* const objv[], Tcl_Obj* result)
 {
   const std::string invoked = normalizeCommand(command);
@@ -344,9 +349,9 @@ void SdcTraceContext::markAppliedObjects(const char* command, int objc, Tcl_Obj*
     if (!same_arguments)
       continue;
     SdcTraceRecord& record = (*active)->trace->records[(*active)->record_index];
-    if (record.applied_to_attribution != trace_attribution::kProven || record.applied_to.empty()
-        || scopePriority(scope) > scopePriority(record.applied_to_scope))
-      record.applied_to_attribution = attribution;
+    const bool apply = record.applied_to_attribution != trace_attribution::kProven || record.applied_to.empty()
+                       || scopePriority(scope) > scopePriority(record.applied_to_scope);
+    record.applyAppliedAttribution(attribution, apply);
     if (record.applied_to_scope.empty() || scopePriority(scope) > scopePriority(record.applied_to_scope))
       record.applied_to_scope = scope;
     for (const std::string& wildcard : wildcards) {
@@ -391,7 +396,7 @@ void SdcTraceContext::recordAppliedObjects(const char* command, int objc, Tcl_Ob
       record.applied_to_wildcards.push_back(wildcard);
   }
   if (record.applied_to_attribution != trace_attribution::kProven)
-    record.applied_to_attribution = trace_attribution::kProven;
+    record.applyAppliedAttribution(trace_attribution::kProven, true);
 }
 
 void SdcTraceContext::prepareRecord(SdcTraceRecord& record, const std::string& source) const
@@ -612,10 +617,11 @@ void SdcTraceContext::attributeSelectors(SdcTraceRecord& record, const std::stri
     return;
   }
   record.resolution_attribution = trace_attribution::kProven;
-  for (const SdcSelectorResolution& resolution : record.selector_resolutions) {
+  for (const SdcSelectorResolution& resolution : record.selector_resolutions)
     record.resolved_objects.insert(record.resolved_objects.end(), resolution.resolved_objects.begin(), resolution.resolved_objects.end());
-    record.resolved_count = resolution.resolved_count;
-  }
+  // The command-level count is the number of objects it resolved, so it always
+  // matches resolved_objects. Per-selector counts stay on their own rows.
+  record.resolved_count = static_cast<long>(record.resolved_objects.size());
 }
 
 void SdcTraceContext::bindDirectSelector(SdcTraceRecord& record, const std::string& source, int code) const
@@ -658,11 +664,14 @@ void SdcTraceContext::bindDirectSelector(SdcTraceRecord& record, const std::stri
   for (const SdcSelectorResolution& row : record.selector_resolutions) {
     all_proven = all_proven && row.attribution == trace_attribution::kProven;
     record.resolved_objects.insert(record.resolved_objects.end(), row.resolved_objects.begin(), row.resolved_objects.end());
-    record.resolved_count = row.resolved_count;
   }
   record.resolution_attribution = all_proven ? trace_attribution::kProven : trace_attribution::kUnattributed;
-  if (!all_proven)
+  if (all_proven)
+    record.resolved_count = static_cast<long>(record.resolved_objects.size());
+  else {
     record.resolved_objects.clear();
+    record.resolved_count = -1;
+  }
 }
 
 }  // namespace ista

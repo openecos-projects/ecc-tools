@@ -32,6 +32,9 @@ class SdcTraceContext
                               const std::string& scope, const std::vector<std::string>& wildcards);
   static void markAppliedTo(Tcl_Interp* interp, const char* command, int objc, Tcl_Obj* const objv[], const std::string& attribution, const std::string& scope,
                             const std::vector<std::string>& wildcards);
+  // True while a trace is capturing this interpreter, so callers can skip
+  // building evidence that nothing will read.
+  static bool isCapturing(Tcl_Interp* interp);
 
   void prepareRecord(SdcTraceRecord& record, const std::string& source) const;
   void observeEnter(const char* command, Tcl_Command token, int objc, Tcl_Obj* const objv[]);

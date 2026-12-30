@@ -65,7 +65,7 @@ class SdcTclCmd : public ecc::TclCmd
   double timeValue(const std::string& option);
   double capValue(const std::string& option);
   std::vector<double> timeValues(const std::string& option);
-  std::string setOptionValue(ecc::TclOption* option, const char* value);
+  std::string setOptionValue(ecc::TclOption* option, const char* value, bool capture);
   void setTclError(std::string error_message) { _error_message = std::move(error_message); }
   void warn(const std::string& message) const;
   void recordAppliedTo(std::vector<SdcAppliedObject> objects, std::string scope = "OBJECTS", std::vector<std::string> wildcards = {});
@@ -102,6 +102,9 @@ class SdcTclCmd : public ecc::TclCmd
   std::vector<SdcParsedOption> _parsed_options;
   int _invocation_objc = 0;
   Tcl_Obj* const* _invocation_objv = nullptr;
+  // Captured once per invocation: evidence hooks are skipped outright when no
+  // trace will read them, so tracing off costs nothing.
+  bool _capturing = false;
   bool _has_result = false;
   bool _has_list_result = false;
 };
