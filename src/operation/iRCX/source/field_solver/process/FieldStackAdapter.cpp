@@ -1,29 +1,21 @@
 #include "FieldStackAdapter.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <fstream>
-#include <map>
-#include <optional>
+#include <limits>
+#include <locale>
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <unordered_set>
+
+#include "ircx/process/Evaluator.hpp"
 
 namespace ircx::field_solver {
 
 namespace {
 
 constexpr double kEps = 1e-9;
-
-std::string toUpperAscii(std::string s)
-{
-  for (char& ch : s) {
-    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-  }
-  return s;
-}
 
 std::string stripMapComments(const std::string& raw)
 {
@@ -40,80 +32,6 @@ std::string stripMapComments(const std::string& raw)
     cut = cut_slash;
   }
   return (cut == std::string::npos) ? raw : raw.substr(0, cut);
-}
-
-double requireFiniteLengthUm(const ProcessQuantity& q)
-{
-  if (!std::isfinite(q.value)) {
-    throw std::runtime_error("FieldStackAdapter: non-finite length quantity");
-  }
-  return q.value;
-}
-
-enum class RawItemKind
-{
-  kDielectric,
-  kConductor
-};
-
-struct RawStackItem
-{
-  RawItemKind kind = RawItemKind::kDielectric;
-  std::size_t decl_order = 0;
-  std::string name;
-  double thickness = 0.0;
-  double er = 1.0;
-  double wmin = 0.0;
-  double smin = 0.0;
-  std::optional<double> explicit_height;
-  std::string measured_from;
-  std::string layer_type;
-  double z0 = 0.0;
-  double z1 = 0.0;
-  bool resolved = false;
-};
-
-bool detectTopToBottomOrder(const ProcessTechnology& tech, const std::vector<RawStackItem>& items)
-{
-  std::unordered_map<std::string, std::size_t> cond_order;
-  bool has_explicit_height = false;
-
-  for (const auto& item : items) {
-    if (item.explicit_height.has_value()) {
-      has_explicit_height = true;
-    }
-    if (item.kind == RawItemKind::kConductor) {
-      cond_order[item.name] = item.decl_order;
-    }
-  }
-
-  if (has_explicit_height) {
-    return false;
-  }
-
-  int top_to_bottom_votes = 0;
-  int bottom_to_top_votes = 0;
-  for (const auto& via : tech.vias) {
-    auto it_lo = cond_order.find(via.get_from_layer_name());
-    auto it_hi = cond_order.find(via.get_to_layer_name());
-    if (it_lo != cond_order.end() && it_hi != cond_order.end()) {
-      if (it_lo->second > it_hi->second) {
-        ++top_to_bottom_votes;
-      } else if (it_lo->second < it_hi->second) {
-        ++bottom_to_top_votes;
-      }
-    }
-  }
-
-  if (top_to_bottom_votes > 0 || bottom_to_top_votes > 0) {
-    return top_to_bottom_votes >= bottom_to_top_votes;
-  }
-
-  if (items.size() >= 2) {
-    // ITF declares cross-section layers from top passivation down to bottom oxide on substrate.
-    return items.back().kind == RawItemKind::kDielectric;
-  }
-  return false;
 }
 
 std::vector<sfs::DielectricLayer> buildDisjointPlanarSlabs(const std::vector<FieldDielectric>& raw_diels,
@@ -232,56 +150,46 @@ StandaloneLayerMap FieldStackAdapter::readLayerMapFile(const std::string& map_fi
     if (it_d != out.design_to_process.end() && it_d->second != col2) {
       throw std::runtime_error(map_file_path + ":" + std::to_string(line_no) + ": conflicting mapping for design layer " + col1);
     }
+    auto it_p = out.process_to_design.find(col2);
+    if (it_p != out.process_to_design.end() && it_p->second != col1) {
+      throw std::runtime_error(map_file_path + ":" + std::to_string(line_no) + ": ambiguous reverse mapping for process layer " + col2);
+    }
     out.design_to_process[col1] = col2;
     out.process_to_design[col2] = col1;
   }
   return out;
 }
 
-void FieldStackAdapter::applyWidthMapFile(const std::string& width_map_path, FieldStack& stack)
+std::string FieldStackAdapter::processFingerprint(const FieldStack& stack)
 {
-  std::ifstream in(width_map_path);
-  if (!in) {
-    throw std::runtime_error("FieldStackAdapter: cannot open width map file: " + width_map_path);
+  // Length-prefix names and encode exact binary64 values in a locale-independent canonical order.
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::hexfloat;
+  const auto name = [&](const std::string& value) { out << value.size() << ':' << value << ' '; };
+  name(stack.technology_name);
+  out << stack.geometry_scale << ' ' << stack.background_er << ' ' << stack.gate_plane.has_value() << ' ';
+  if (stack.gate_plane) {
+    name(stack.gate_plane->process_name);
+    out << stack.gate_plane->z0 << ' ' << stack.gate_plane->z1 << ' ';
   }
-
-  std::map<std::string, double> entries;
-  std::size_t line_no = 0;
-  for (std::string raw; std::getline(in, raw);) {
-    ++line_no;
-    const std::string cleaned = stripMapComments(raw);
-    std::istringstream iss(cleaned);
-    std::string layer_name;
-    std::string extra;
-    double width = 0.0;
-    if (!(iss >> layer_name)) {
-      continue;
-    }
-    if (!(iss >> width) || (iss >> extra) || !std::isfinite(width) || width <= 0.0 ||
-        !entries.emplace(layer_name, width).second) {
-      throw std::runtime_error(width_map_path + ":" + std::to_string(line_no) + ": invalid width map entry");
-    }
+  out << stack.routing_layers.size() << ' ';
+  for (const auto& layer : stack.routing_layers) {
+    name(layer.process_name);
+    out << layer.z0 << ' ' << layer.z1 << ' ' << layer.wmin << ' ' << layer.smin << ' '
+        << layer.nominal_width << ' ' << layer.side_tangent << ' ' << layer.capacitive_etch << ' ';
   }
-
-  std::set<std::string> consumed;
-  for (auto& layer : stack.routing_layers) {
-    if (auto it = entries.find(layer.design_name); it != entries.end()) {
-      layer.nominal_width = it->second;
-      consumed.insert(it->first);
-    } else if (auto it_p = entries.find(layer.process_name); it_p != entries.end()) {
-      layer.nominal_width = it_p->second;
-      consumed.insert(it_p->first);
-    } else {
-      throw std::runtime_error("FieldStackAdapter: width map missing routing layer " + layer.design_name +
-                               " (process: " + layer.process_name + ")");
-    }
+  out << stack.raw_dielectrics.size() << ' ';
+  for (const auto& slab : stack.raw_dielectrics) {
+    name(slab.name);
+    out << slab.z0 << ' ' << slab.z1 << ' ' << slab.er << ' ';
   }
-  if (consumed.size() != entries.size()) {
-    throw std::runtime_error("FieldStackAdapter: width map contains unknown or duplicate-alias layers");
-  }
+  out << stack.dielectric_layers.size() << ' ';
+  for (const auto& slab : stack.dielectric_layers) out << slab.z0 << ' ' << slab.z1 << ' ' << slab.er << ' ';
+  return out.str();
 }
 
-FieldStack FieldStackAdapter::buildFromLayerTable(const ProcessTechnology& tech, LayerTable& layer_table)
+FieldStack FieldStackAdapter::buildFromLayerTable(const itf::Technology& tech, LayerTable& layer_table)
 {
   StandaloneLayerMap map_adapter;
   map_adapter.design_to_process = layer_table.get_design_name_to_process_name_map();
@@ -302,245 +210,92 @@ FieldStack FieldStackAdapter::buildFromLayerTable(const ProcessTechnology& tech,
   return stack;
 }
 
-FieldStack FieldStackAdapter::build(const ProcessTechnology& tech, const StandaloneLayerMap* layer_map)
+FieldStack FieldStackAdapter::build(const itf::Technology& tech, const StandaloneLayerMap* layer_map)
 {
+  if (!tech.stack)
+    throw std::runtime_error("FieldStackAdapter: no nominal stack in " + tech.source_name);
+
   FieldStack stack;
-  stack.geometry_scale = tech.geometry_scale;
-  if (!std::isfinite(stack.geometry_scale) || stack.geometry_scale <= 0.0) {
+  stack.technology_name = tech.globals.technology;
+  stack.nominal_temperature_c = tech.globals.temperature_c;
+  stack.geometry_scale = tech.globals.half_node_scale;
+  stack.background_er = tech.globals.background_er;
+  if (!std::isfinite(stack.geometry_scale) || stack.geometry_scale <= 0.0)
     throw std::runtime_error("FieldStackAdapter: invalid HALF_NODE_SCALE_FACTOR");
-  }
 
-  std::unordered_map<std::string, const ProcessConductor*> norm_conductors;
-  for (const auto& c : tech.conductors) {
-    norm_conductors[c.get_layer_name()] = &c;
-  }
-
-  std::vector<RawStackItem> items;
-  std::size_t order_counter = 0;
-
-  for (const auto& prop : tech.properties) {
-    const std::string key_u = toUpperAscii(prop.key);
-    if (key_u == "TECHNOLOGY" && !prop.references.empty()) {
-      stack.technology_name = prop.references.front();
-      continue;
-    }
-    if ((key_u == "BACKGROUND_ER" || key_u == "AIR_ER") && !prop.values.empty()) {
-      stack.background_er = prop.values.front().value;
-      continue;
-    }
-
-    if (key_u == "DIELECTRIC") {
-      RawStackItem item;
-      item.kind = RawItemKind::kDielectric;
-      item.decl_order = order_counter++;
-      item.name = prop.name;
-      bool has_thickness = false;
-      bool has_er = false;
-
-      for (const auto& child : prop.children) {
-        const std::string ck = toUpperAscii(child.key);
-        if (ck == "THICKNESS" && !child.values.empty()) {
-          item.thickness = requireFiniteLengthUm(child.values.front());
-          has_thickness = true;
-        } else if (ck == "ER" && !child.values.empty()) {
-          item.er = child.values.front().value;
-          has_er = true;
-        } else if (ck == "MEASURED_FROM" && !child.references.empty()) {
-          item.measured_from = child.references.front();
-        } else if (ck == "HEIGHT" && !child.values.empty()) {
-          item.explicit_height = requireFiniteLengthUm(child.values.front());
-        }
-      }
-
-      if (!has_thickness || item.thickness < 0.0) {
-        throw std::runtime_error("FieldStackAdapter: DIELECTRIC '" + item.name + "' missing valid THICKNESS >= 0");
-      }
-      if (!has_er || !std::isfinite(item.er) || item.er <= 0.0) {
-        throw std::runtime_error("FieldStackAdapter: DIELECTRIC '" + item.name + "' missing valid ER > 0");
-      }
-      items.push_back(std::move(item));
-    } else if (key_u == "CONDUCTOR") {
-      RawStackItem item;
-      item.kind = RawItemKind::kConductor;
-      item.decl_order = order_counter++;
-      item.name = prop.name;
-
-      auto it_nc = norm_conductors.find(prop.name);
-      if (it_nc != norm_conductors.end()) {
-        item.thickness = it_nc->second->get_thickness();
-      }
-
-      for (const auto& child : prop.children) {
-        const std::string ck = toUpperAscii(child.key);
-        if (ck == "THICKNESS" && !child.values.empty() && item.thickness <= 0.0) {
-          item.thickness = requireFiniteLengthUm(child.values.front());
-        } else if (ck == "WMIN" && !child.values.empty()) {
-          item.wmin = requireFiniteLengthUm(child.values.front());
-        } else if (ck == "SMIN" && !child.values.empty()) {
-          item.smin = requireFiniteLengthUm(child.values.front());
-        } else if (ck == "MEASURED_FROM" && !child.references.empty()) {
-          item.measured_from = child.references.front();
-        } else if (ck == "HEIGHT" && !child.values.empty()) {
-          item.explicit_height = requireFiniteLengthUm(child.values.front());
-        } else if (ck == "LAYER_TYPE" && !child.references.empty()) {
-          item.layer_type = toUpperAscii(child.references.front());
-        }
-      }
-
-      if (item.thickness <= 0.0) {
-        throw std::runtime_error("FieldStackAdapter: CONDUCTOR '" + item.name + "' must have THICKNESS > 0");
-      }
-      items.push_back(std::move(item));
-    }
-  }
-
-  // Sort bottom-to-top if file declared cross-section top-to-bottom (ITF convention)
-  if (detectTopToBottomOrder(tech, items)) {
-    std::reverse(items.begin(), items.end());
-  }
-
-  std::unordered_map<std::string, std::size_t> name_to_item_idx;
-  for (std::size_t i = 0; i < items.size(); ++i) {
-    name_to_item_idx[items[i].name] = i;
-  }
-
-  const RawStackItem* last_diel = nullptr;
-  for (auto& item : items) {
-    if (item.kind == RawItemKind::kDielectric) {
-      if (item.explicit_height.has_value()) {
-        item.z0 = *item.explicit_height;
-      } else if (!item.measured_from.empty()) {
-        const std::string mf_upper = toUpperAscii(item.measured_from);
-        if (mf_upper == "TOP_OF_CHIP") {
-          item.z0 = (last_diel != nullptr) ? last_diel->z1 : 0.0;
-        } else if (mf_upper == "SUBSTRATE") {
-          item.z0 = 0.0;
-        } else {
-          auto it_ref = name_to_item_idx.find(item.measured_from);
-          if (it_ref == name_to_item_idx.end() || !items[it_ref->second].resolved) {
-            throw std::runtime_error("FieldStackAdapter: DIELECTRIC '" + item.name +
-                                     "' references unresolved MEASURED_FROM layer '" + item.measured_from + "'");
-          }
-          item.z0 = items[it_ref->second].z1;
-        }
-      } else if (last_diel != nullptr) {
-        item.z0 = last_diel->z1;
-      } else {
-        item.z0 = 0.0;
-      }
-      item.z1 = item.z0 + item.thickness;
-      item.resolved = true;
-      last_diel = &item;
-    } else {
-      if (item.explicit_height.has_value()) {
-        item.z0 = *item.explicit_height;
-      } else if (!item.measured_from.empty()) {
-        const std::string mf_upper = toUpperAscii(item.measured_from);
-        if (mf_upper == "SUBSTRATE") {
-          item.z0 = 0.0;
-        } else {
-          auto it_ref = name_to_item_idx.find(item.measured_from);
-          if (it_ref == name_to_item_idx.end() || !items[it_ref->second].resolved) {
-            throw std::runtime_error("FieldStackAdapter: CONDUCTOR '" + item.name +
-                                     "' references unresolved MEASURED_FROM layer '" + item.measured_from + "'");
-          }
-          item.z0 = items[it_ref->second].z1;
-        }
-      } else if (last_diel != nullptr) {
-        item.z0 = last_diel->z1;
-      } else {
-        item.z0 = 0.0;
-      }
-      item.z1 = item.z0 + item.thickness;
-      item.resolved = true;
-    }
+  const auto& nominal = *tech.stack;
+  // The raw slab sequence determines both overlap priority and process identity.
+  for (const auto slot : nominal.dielectric_deposition_order) {
+    const auto& span = nominal.dielectrics.at(slot);
+    const auto& film = tech.dielectrics.at(span.index);
+    if (!film.is_conformal && film.thickness > kEps)
+      stack.raw_dielectrics.push_back({film.name, span.z0, span.z1, film.er});
   }
 
   double max_routing_z1 = 0.0;
-  for (const auto& item : items) {
-    if (item.kind == RawItemKind::kDielectric) {
-      if (item.thickness > kEps) {
-        stack.raw_dielectrics.push_back({item.name, item.z0, item.z1, item.er});
-      }
-    } else {
-      // Skip non-routing device layers such as GATE (NPOLY/PPOLY) and DIFFUSION (NDIFF/PDIFF)
-      if (!item.layer_type.empty()) {
-        continue;
-      }
-      std::string design_name = item.name;
-      if (layer_map != nullptr) {
-        auto it_d = layer_map->process_to_design.find(item.name);
-        if (it_d == layer_map->process_to_design.end()) {
-          throw std::runtime_error("FieldStackAdapter: layer map missing routing conductor '" + item.name + "'");
-        }
-        design_name = it_d->second;
-      }
-
-      FieldLayer fl;
-      fl.design_name = std::move(design_name);
-      fl.process_name = item.name;
-      fl.wmin = item.wmin;
-      fl.smin = item.smin;
-      fl.nominal_width = item.wmin;
-      fl.z0 = item.z0;
-      fl.z1 = item.z1;
-      if (auto it_nc = norm_conductors.find(item.name); it_nc != norm_conductors.end()) {
-        fl.side_tangent = it_nc->second->get_side_tangent();
-        fl.capacitive_etch = it_nc->second->get_etch() + it_nc->second->get_capacitive_only_etch();
-      }
-      max_routing_z1 = std::max(max_routing_z1, fl.z1);
-      stack.routing_layers.push_back(std::move(fl));
-    }
-  }
-
-  if (stack.routing_layers.empty()) {
-    throw std::runtime_error("FieldStackAdapter: no routing conductors found in process technology");
-  }
-
-  // Ensure routing layers are strictly ordered by bottom elevation z0 ascending
-  std::stable_sort(stack.routing_layers.begin(), stack.routing_layers.end(),
-                   [](const FieldLayer& a, const FieldLayer& b) { return a.z0 < b.z0; });
-
-  // Resolve via elevations [z0, z1]
-  for (const auto& via : tech.vias) {
-    const std::string& lo_name = via.get_from_layer_name();
-    const std::string& hi_name = via.get_to_layer_name();
-
-    double vz0 = 0.0;
-    if (toUpperAscii(lo_name) != "SUBSTRATE") {
-      auto it_lo = name_to_item_idx.find(lo_name);
-      if (it_lo == name_to_item_idx.end()) {
-        continue;
-      }
-      vz0 = items[it_lo->second].z1;
-    }
-    auto it_hi = name_to_item_idx.find(hi_name);
-    if (it_hi == name_to_item_idx.end()) {
+  for (const auto& span : nominal.conductors) {
+    const auto& conductor = tech.conductors.at(span.index);
+    if (conductor.layer_type != itf::LayerType::kRouting) {
+      if (conductor.layer_type == itf::LayerType::kGate && !stack.gate_plane)
+        stack.gate_plane = FieldReferencePlane{conductor.name, span.z0, span.z1};
       continue;
     }
-    double vz1 = items[it_hi->second].z0;
-    if (vz1 < vz0) {
-      std::swap(vz0, vz1);
+    FieldLayer layer;
+    layer.design_name = conductor.name;
+    if (layer_map) {
+      const auto it = layer_map->process_to_design.find(conductor.name);
+      if (it == layer_map->process_to_design.end())
+        throw std::runtime_error("FieldStackAdapter: layer map missing routing conductor '" + conductor.name + "'");
+      layer.design_name = it->second;
     }
-
-    std::string design_name = via.get_layer_name();
-    if (layer_map != nullptr) {
-      auto it_d = layer_map->process_to_design.find(via.get_layer_name());
-      if (it_d == layer_map->process_to_design.end()) {
-        // Skip contact vias in remove_layers (e.g. CT_NP, CT_PP, NSUBCONT) that are not mapped in via_layers
-        continue;
-      }
-      design_name = it_d->second;
+    layer.process_name = conductor.name;
+    layer.wmin = conductor.wmin;
+    layer.smin = conductor.smin;
+    layer.nominal_width = conductor.wmin;
+    layer.z0 = span.z0;
+    layer.z1 = span.z1;
+    layer.side_tangent = conductor.side_tangent;
+    layer.capacitive_etch = conductor.etch + conductor.capacitive_only_etch;
+    layer.resistive_etch = conductor.etch + conductor.resistive_only_etch;
+    if (conductor.sheet_resistance > 0.0) {
+      layer.r_sheet_ohm = conductor.sheet_resistance;
+    } else if (conductor.resistivity > 0.0 && layer.thickness() > 0.0) {
+      layer.r_sheet_ohm = conductor.resistivity / layer.thickness();
+    } else if (layer.wmin > 0.0) {
+      if (auto value = conductor.sheet_resistance_by_width.query(layer.wmin); value && *value > 0.0)
+        layer.r_sheet_ohm = *value;
     }
+    process::queryConductorTmprCoeff(conductor, layer.wmin, layer.crt1, layer.crt2);
+    max_routing_z1 = std::max(max_routing_z1, layer.z1);
+    stack.routing_layers.push_back(std::move(layer));
+  }
+  if (stack.routing_layers.empty())
+    throw std::runtime_error("FieldStackAdapter: no routing conductors found in process technology");
 
-    FieldViaLayer fvl;
-    fvl.design_name = std::move(design_name);
-    fvl.process_name = via.get_layer_name();
-    fvl.lower_process_name = lo_name;
-    fvl.upper_process_name = hi_name;
-    fvl.z0 = vz0;
-    fvl.z1 = std::max(vz1, vz0 + 1e-4);
-    stack.via_layers.push_back(std::move(fvl));
+  for (const auto& span : nominal.vias) {
+    const auto& via = tech.vias.at(span.index);
+    FieldViaLayer layer;
+    layer.process_name = via.name;
+    layer.lower_process_name = span.lower_layer;
+    layer.upper_process_name = span.upper_layer;
+    layer.z0 = span.z0;
+    layer.z1 = std::max(span.z1, span.z0 + 1e-4);
+    layer.area_um2 = via.area;
+    if (via.resistance > 0.0) {
+      layer.r_via_ohm = via.resistance;
+    } else if (via.area > 0.0) {
+      if (auto value = via.resistance_by_area.queryReciprocal(via.area); value && *value > 0.0)
+        layer.r_via_ohm = *value;
+    }
+    process::queryViaTmprCoeff(via, via.area, layer.crt1, layer.crt2);
+    layer.is_inter_routing = stack.findRoutingByProcessName(span.lower_layer) && stack.findRoutingByProcessName(span.upper_layer);
+    layer.design_name = via.name;
+    if (layer_map) {
+      const auto it = layer_map->process_to_design.find(via.name);
+      layer.mapped_in_design = it != layer_map->process_to_design.end();
+      if (layer.mapped_in_design) layer.design_name = it->second;
+    }
+    if (layer.mapped_in_design || layer.is_inter_routing) stack.via_layers.push_back(std::move(layer));
   }
 
   stack.dielectric_layers = buildDisjointPlanarSlabs(stack.raw_dielectrics, max_routing_z1, stack.background_er);

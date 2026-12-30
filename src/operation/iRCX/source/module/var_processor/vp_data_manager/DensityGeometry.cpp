@@ -4,11 +4,11 @@
 #include <cmath>
 #include <numeric>
 
-#include "ProcessSpatialEvaluator.hpp"
+#include "ircx/process/SpatialEvaluator.hpp"
 
 namespace ircx {
 namespace {
-ProcessResult<std::pair<double, double>> endpointDensity(const std::vector<DensitySpan>& profile, double start, double end)
+process::Result<std::pair<double, double>> endpointDensity(const std::vector<DensitySpan>& profile, double start, double end)
 {
   // The piece starts in a half-open density span. Its midpoint can round
   // to the preceding span's end when two breakpoints are adjacent doubles.
@@ -20,22 +20,22 @@ ProcessResult<std::pair<double, double>> endpointDensity(const std::vector<Densi
 }
 }  // namespace
 
-ProcessResult<std::vector<EffectiveWireSegment>> finalizeDensityGeometry(const WireGeometryInput& wire, std::span<const EffectiveWireSegment> etched,
+process::Result<std::vector<process::EffectiveWireSegment>> finalizeDensityGeometry(const process::WireGeometryInput& wire, std::span<const process::EffectiveWireSegment> etched,
                                                                          bool horizontal, const MetalDensity* drawn, const MetalDensity* fabricated,
-                                                                         ProcessEffectType effect)
+                                                                         itf::EffectDomain effect)
 {
   if (!wire.conductor || etched.empty())
     return std::string("missing wire or etch snapshot for density finalization");
-  std::vector<EffectiveWireSegment> result;
+  std::vector<process::EffectiveWireSegment> result;
   for (const auto& segment : etched) {
     std::vector<DensitySpan> drawn_profile, fabricated_profile;
     std::vector<double> boundaries{segment.start, segment.end};
     for (bool silicon : {false, true}) {
       const auto* index = silicon ? fabricated : drawn;
-      if (!index || !wire.conductor->get_thickness_polynomial())
+      if (!index || !wire.conductor->thickness_polynomial)
         continue;
       const double center = wire.center + (silicon ? segment.geometry.center_shift : 0);
-      auto profile = index->profile(horizontal, center, segment.start, segment.end, wire.conductor->get_thickness_polynomial()->density_window);
+      auto profile = index->profile(horizontal, center, segment.start, segment.end, wire.conductor->thickness_polynomial->density_window);
       if (!profile)
         return profile.error;
       for (const auto& span : *profile) {
@@ -61,7 +61,7 @@ ProcessResult<std::vector<EffectiveWireSegment>> finalizeDensityGeometry(const W
       }
       // The stored sample is for constant-geometry consumers. Spatial consumers
       // reevaluate the polynomial from the retained density function.
-      auto geometry = evaluateSegmentGeometry(*wire.conductor, {wire.width}, piece, std::midpoint(piece.start, piece.end), effect);
+      auto geometry = process::evaluateSegmentGeometry(*wire.conductor, {wire.width}, piece, std::midpoint(piece.start, piece.end), effect);
       if (!geometry)
         return geometry.error;
       piece.geometry = *geometry;

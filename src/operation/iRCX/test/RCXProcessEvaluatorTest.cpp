@@ -6,31 +6,32 @@
 #include <limits>
 #include <stdexcept>
 
-#include "ProcessEvaluator.hpp"
-#include "ProcessReader.hpp"
-#include "ProcessSpatialEvaluator.hpp"
-#include "ProcessThicknessEvaluator.hpp"
+#include "ircx/process/Evaluator.hpp"
+#include "ircx/itf/Reader.hpp"
+#include "ircx/process/SpatialEvaluator.hpp"
+#include "ircx/process/ThicknessEvaluator.hpp"
 
 using namespace ircx;
+using namespace ircx::process;
 namespace {
 void near(double actual, double expected)
 {
   ircx::test::requireNear(actual, expected);
 }
 template <class T>
-const T& checked(const ProcessResult<T>& result)
+const T& checked(const Result<T>& result)
 {
   if (!result)
     throw std::runtime_error(result.error);
   return *result;
 }
-void near(const ProcessResult<double>& result, double expected)
+void near(const Result<double>& result, double expected)
 {
   near(checked(result), expected);
 }
-ProcessTechnology parse(const std::string& text)
+itf::Technology parse(const std::string& text)
 {
-  auto result = parseProcess(text);
+  auto result = itf::parse(text);
   if (!result) throw std::runtime_error(result.diagnostics.back().message);
   return std::move(*result.technology);
 }
@@ -62,13 +63,13 @@ int main()
          const std::vector<WireGeometryInput> wires{
              {conductor, -.3, .2, {{0,1,kNoWireNeighbor,1}}}, {conductor, 0, .2, {{0,1,0,2}}},
              {conductor, .5, .2, {{0,1,1,3}}}, {conductor, .8, .2, {{0,1,2,kNoWireNeighbor}}}};
-         const auto profiles = evaluateWireEtchProfiles(wires, ProcessEffectType::kResistance);
+         const auto profiles = evaluateWireEtchProfiles(wires, itf::EffectDomain::kResistance);
          const auto& master = checked(profiles)[1][0];
          near(master.geometry.width, .12);
          near(master.lower_spacing, .16);
          near(master.upper_spacing, .40);
          near(master.geometry.center_shift, -.01);
-         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2,.1,.3}, ProcessEffectType::kResistance);
+         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2,.1,.3}, itf::EffectDomain::kResistance);
          near(checked(geometry).width, .12);
          near(checked(geometry).thickness, .1);
        }},
@@ -78,21 +79,21 @@ int main()
              SI_DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
              POLYNOMIAL_COEFFICIENTS {-2} DENSITY_BOUNDS_VS_WIDTH {(.2 0 1)}}})");
          const auto& conductor = model.conductors[0];
-         rejects([&] { return evaluateWireGeometry(conductor, {.2,-1,-1,.25}, ProcessEffectType::kResistance); });
-         rejects([&] { return evaluateWireGeometry(conductor, {.2,-1,-1,0,.75}, ProcessEffectType::kResistance); });
-         const auto valid = evaluateWireGeometry(conductor, {.2,-1,-1,.75,.25}, ProcessEffectType::kResistance);
+         rejects([&] { return evaluateWireGeometry(conductor, {.2,-1,-1,.25}, itf::EffectDomain::kResistance); });
+         rejects([&] { return evaluateWireGeometry(conductor, {.2,-1,-1,0,.75}, itf::EffectDomain::kResistance); });
+         const auto valid = evaluateWireGeometry(conductor, {.2,-1,-1,.75,.25}, itf::EffectDomain::kResistance);
          near(checked(valid).thickness, .05);
        }},
       {"interval sidewalls must fit occupied gaps after thickness finalization", [] {
          for (const std::string tangent : {".1", "-.1"}) {
            const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=" + tangent + "}");
            const auto& conductor = model.conductors[0];
-           rejects([&] { return evaluateWireGeometry(conductor, {.2,.005,.005}, ProcessEffectType::kResistance); });
-           checked(evaluateWireGeometry(conductor, {.2,.01,.01}, ProcessEffectType::kResistance));
-           checked(evaluateWireGeometry(conductor, {.2}, ProcessEffectType::kResistance));
+           rejects([&] { return evaluateWireGeometry(conductor, {.2,.005,.005}, itf::EffectDomain::kResistance); });
+           checked(evaluateWireGeometry(conductor, {.2,.01,.01}, itf::EffectDomain::kResistance));
+           checked(evaluateWireGeometry(conductor, {.2}, itf::EffectDomain::kResistance));
            const std::vector<WireGeometryInput> touching{{&conductor, 0, .2, {{0,1,kNoWireNeighbor,1}}},
                                                        {&conductor, .2, .2, {{0,1,0,kNoWireNeighbor}}}};
-           checked(evaluateWireGeometryProfiles(touching, ProcessEffectType::kResistance));
+           checked(evaluateWireGeometryProfiles(touching, itf::EffectDomain::kResistance));
          }
        }},
       {"side tangent preserves wire resistance and center width", [] {
@@ -101,7 +102,7 @@ int main()
                 "CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=-.1}"}) {
            const auto model = parse(input);
            near(evaluateWireResistance(model.conductors[0], {.2}, 1, 25, 25), .6);
-           const auto geometry = evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kCapacitance);
+           const auto geometry = evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kCapacitance);
            near(checked(geometry).width, .2);
            near(checked(geometry).thickness, .2);
          }
@@ -113,8 +114,8 @@ int main()
              WIDTH_RANGES {.1} POLYNOMIAL_COEFFICIENTS {.1} POLYNOMIAL_COEFFICIENTS {.2}
            }})");
          const auto& conductor = model.conductors[0];
-         near(checked(evaluateWireGeometry(conductor, {.1}, ProcessEffectType::kResistance)).thickness, .22);
-         near(checked(evaluateWireGeometry(conductor, {.100001}, ProcessEffectType::kCapacitance)).thickness, .24);
+         near(checked(evaluateWireGeometry(conductor, {.1}, itf::EffectDomain::kResistance)).thickness, .22);
+         near(checked(evaluateWireGeometry(conductor, {.100001}, itf::EffectDomain::kCapacitance)).thickness, .24);
          near(evaluateWireResistance(conductor, {.2}, 1, 25, 25), .5);
        }},
       {"ordered profiles update both walls and are independent of wire order", [] {
@@ -130,7 +131,7 @@ int main()
              wires[0].spans[0].lower_neighbor = 1;
              wires[1].spans[0].upper_neighbor = 0;
            }
-           const auto result = evaluateWireGeometryProfiles(wires, ProcessEffectType::kResistance);
+           const auto result = evaluateWireGeometryProfiles(wires, itf::EffectDomain::kResistance);
            const auto& profiles = checked(result);
            for (const auto& profile : profiles) near(profile[0].geometry.width, .16);
            near(profiles[reverse ? 1 : 0][0].upper_spacing, .14);
@@ -143,7 +144,7 @@ int main()
              DENSITY_POLYNOMIAL_ORDERS {2 0} WIDTH_POLYNOMIAL_ORDERS {3 1 0}
              POLYNOMIAL_COEFFICIENTS {1 2 3 4 5 6} DENSITY_BOUNDS_VS_WIDTH {(.2,0,1)}
            }} USE_SI_DENSITY=YES)");
-         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2, -1, -1, .8, .5}, ProcessEffectType::kCapacitance);
+         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2, -1, -1, .8, .5}, itf::EffectDomain::kCapacitance);
          // r=.25*(.008+.4+3)+(.032+1+6)=7.884, with drawn W=.2.
          near(checked(geometry).thickness, 1.7768);
          near(checked(geometry).width, .16);
@@ -154,7 +155,7 @@ int main()
              DENSITY_POLYNOMIAL_ORDERS {0} SI_WIDTH_POLYNOMIAL_ORDERS {1}
              WIDTH_RANGES {.16} POLYNOMIAL_COEFFICIENTS {1} POLYNOMIAL_COEFFICIENTS {2}
            }})");
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kResistance)).thickness, .23);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kResistance)).thickness, .23);
        }},
       {"computed fabricated width stays in the lower interval at a threshold", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 ETCH=.025
@@ -163,8 +164,8 @@ int main()
              WIDTH_RANGES {.15} POLYNOMIAL_COEFFICIENTS {.1} POLYNOMIAL_COEFFICIENTS {.2}
            }})");
          for (double width : {.2-1e-12, .2})
-           near(checked(evaluateWireGeometry(model.conductors[0], {width}, ProcessEffectType::kResistance)).thickness, .22);
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2+1e-12}, ProcessEffectType::kResistance)).thickness, .24);
+           near(checked(evaluateWireGeometry(model.conductors[0], {width}, itf::EffectDomain::kResistance)).thickness, .22);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2+1e-12}, itf::EffectDomain::kResistance)).thickness, .24);
        }},
       {"exact width threshold takes precedence over nearby roundoff snapping", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
@@ -173,32 +174,26 @@ int main()
              WIDTH_RANGES {1 1.0000000000000002} POLYNOMIAL_COEFFICIENTS {.1}
              POLYNOMIAL_COEFFICIENTS {.2} POLYNOMIAL_COEFFICIENTS {.3}
            }})");
-         near(checked(evaluateWireGeometry(model.conductors[0], {1.0000000000000002}, ProcessEffectType::kResistance)).thickness, .24);
+         near(checked(evaluateWireGeometry(model.conductors[0], {1.0000000000000002}, itf::EffectDomain::kResistance)).thickness, .24);
        }},
-      {"capacitance grid preserves signed gaps from the final etch snapshot", [] {
+      {"planar capacitance detects etch overlap and preserves open gaps", [] {
          const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 ETCH=-.009}");
          const auto* c = &model.conductors[0];
          std::vector<WireGeometryInput> wires{{c, 0, .09, {{0, 1, kNoWireNeighbor, 1}, {1, 2}}},
                                               {c, .0945, .09, {{0, 1, 0, kNoWireNeighbor}}}};
-         auto grid = [&] { return evaluateCapacitanceGridProfiles(wires); };
-         const auto profiles = grid();
-         near(checked(profiles)[0][0].upper_spacing, -.0135);
-         near(checked(profiles)[1][0].lower_spacing, -.0135);
-         near(checked(profiles)[0][0].geometry.width, .108);
-         near(checked(profiles)[1][0].geometry.width, .108);
-         near(checked(profiles)[0][1].geometry.width, .108);
-         near(checked(profiles)[0][1].upper_spacing, -1);
-         rejects([&] { return evaluateWireEtchProfiles(wires, ProcessEffectType::kResistance); });
-         rejects([&] { return evaluateWireEtchProfiles(wires, ProcessEffectType::kCapacitance); });
+         auto planar = [&] { return evaluateWireEtchProfiles(wires, itf::EffectDomain::kCapacitance, EtchDimensions::kPlanar); };
+         rejects(planar);
+         rejects([&] { return evaluateWireEtchProfiles(wires, itf::EffectDomain::kResistance); });
+         rejects([&] { return evaluateWireEtchProfiles(wires, itf::EffectDomain::kCapacitance); });
          wires[1].center = .108;
-         near(checked(grid())[0][0].upper_spacing, 0);
-         near(checked(grid())[0][0].geometry.width, .108);
+         near(checked(planar())[0][0].upper_spacing, 0);
+         near(checked(planar())[0][0].geometry.width, .108);
          wires[1].center = .11;
-         near(checked(grid())[0][0].upper_spacing, .002);
-         near(checked(grid())[0][0].geometry.width, .108);
+         near(checked(planar())[0][0].upper_spacing, .002);
+         near(checked(planar())[0][0].geometry.width, .108);
          wires[0].center = -std::numeric_limits<double>::max();
          wires[1].center = std::numeric_limits<double>::max();
-         rejects(grid);
+         rejects(planar);
        }},
       {"a gap closed by a table is independent of unrelated layer stages", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
@@ -209,27 +204,28 @@ int main()
          const auto* c = &model.conductors[0];
          std::vector<WireGeometryInput> wires{{c, 0, .1, {{0, 1, kNoWireNeighbor, 1}}},
                                               {c, .105, .1, {{0, 1, 0, kNoWireNeighbor}}}, {&model.conductors[1], 0, .1, {{0, 1}}}};
-         const auto result = evaluateCapacitanceGridProfiles(wires);
-         near(checked(result)[0][0].upper_spacing, -.013);
-         near(checked(result)[1][0].lower_spacing, -.013);
+         auto planar = [&] { return evaluateWireEtchProfiles(wires, itf::EffectDomain::kCapacitance, EtchDimensions::kPlanar); };
+         rejects(planar);
+         wires.pop_back();
+         rejects(planar);
        }},
       {"finalized trapezoids cannot introduce overlap between separated wires", [] {
          const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=.1}");
          const auto* c = &model.conductors[0];
          std::vector<WireGeometryInput> wires{{c, 0, .2, {{0,1,kNoWireNeighbor,1}}}, {c, .21, .2, {{0,1,0,kNoWireNeighbor}}}};
-         rejects([&] { return evaluateWireGeometryProfiles(wires, ProcessEffectType::kCapacitance); });
+         rejects([&] { return evaluateWireGeometryProfiles(wires, itf::EffectDomain::kCapacitance); });
          wires[1].center = .22;
-         const auto touching = evaluateWireGeometryProfiles(wires, ProcessEffectType::kCapacitance);
+         const auto touching = evaluateWireGeometryProfiles(wires, itf::EffectDomain::kCapacitance);
          near(checked(touching)[0][0].geometry.top_width(), .22);
          wires[1].center = .19;  // Existing drawn overlap retains the contact convention.
-         checked(evaluateWireGeometryProfiles(wires, ProcessEffectType::kCapacitance));
+         checked(evaluateWireGeometryProfiles(wires, itf::EffectDomain::kCapacitance));
        }},
       {"standalone trapezoids respect fixed neighboring sidewalls", [] {
          for (const std::string tangent : {".1", "-.1"}) {
            const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=" + tangent + "}");
-           rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2,.005,.005}, ProcessEffectType::kCapacitance); });
-           checked(evaluateWireGeometry(model.conductors[0], {.2,.01,.01}, ProcessEffectType::kCapacitance));
-           checked(evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kCapacitance));
+           rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2,.005,.005}, itf::EffectDomain::kCapacitance); });
+           checked(evaluateWireGeometry(model.conductors[0], {.2,.01,.01}, itf::EffectDomain::kCapacitance));
+           checked(evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kCapacitance));
          }
        }},
       {"density bounds interpolate by width before clipping input density", [] {
@@ -240,20 +236,20 @@ int main()
            }})");
          for (const auto& [width, density, thickness] : std::vector<std::tuple<double, double, double>>{
                   {.15, 0, .212}, {.15, 1, .35}, {.05, 0, .21}, {.3, 1, .3}})
-           near(checked(evaluateWireGeometry(model.conductors[0], {width, -1, -1, density}, ProcessEffectType::kResistance)).thickness, thickness);
-         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.15}, ProcessEffectType::kResistance); });
-         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.15,-1,-1,1.1}, ProcessEffectType::kResistance); });
+           near(checked(evaluateWireGeometry(model.conductors[0], {width, -1, -1, density}, itf::EffectDomain::kResistance)).thickness, thickness);
+         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.15}, itf::EffectDomain::kResistance); });
+         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.15,-1,-1,1.1}, itf::EffectDomain::kResistance); });
        }},
-      {"default density bounds use the query width for both limits", [] {
+      {"implicit density bounds use opposite etch axis extrema at query width .2", [] {
          const std::string polynomial = R"(POLYNOMIAL_BASED_THICKNESS_VARIATION {
              DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {1}})";
          const std::string table = "ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {0 0 0 0}}";
          const auto one = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 " + polynomial + table + "}");
-         // For W=.2 the density bounds are .2/(.2+.4) and .2/(.2+.1).
-         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,0}, ProcessEffectType::kResistance)).thickness, .2666666666666667);
-         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,1}, ProcessEffectType::kResistance)).thickness, .3333333333333333);
+         // Dmin = .1 / (.1 + .4) = .20, Dmax = .3 / (.3 + .1) = .75.
+         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,0}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + .20));
+         near(checked(evaluateWireGeometry(one.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + .75));
          const auto repeated = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 " + polynomial + table + table + "}");
-         near(checked(evaluateWireGeometry(repeated.conductors[0], {.2,-1,-1,.5}, ProcessEffectType::kResistance)).thickness, .3);
+         near(checked(evaluateWireGeometry(repeated.conductors[0], {.2,-1,-1,.5}, itf::EffectDomain::kResistance)).thickness, .3);
        }},
       {"default density bounds combine source axes independently of table order", [] {
          const std::string polynomial = R"(POLYNOMIAL_BASED_THICKNESS_VARIATION {
@@ -262,21 +258,21 @@ int main()
          const std::string second = "ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.05 .2} SPACINGS {.2 .8} VALUES {0 0 0 0}}";
          for (const auto& tables : {first + second, second + first}) {
            const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 " + polynomial + tables + "}");
-           for (const auto& [width, density, thickness] : std::vector<std::tuple<double, double, double>>{
-                    {.025, 0, .2117647058823529}, {.025, 1, .2666666666666667}, {.2, 0, .24},
-                    {.2, .5, .3}, {.2, 1, .3333333333333333}, {2, 0, .3428571428571429}, {2, 1, .3904761904761905}})
-             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,density}, ProcessEffectType::kResistance)).thickness, thickness);
+           for (double width : {.025, .2, 2.0}) {
+             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,0}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + 1.0 / 17));
+             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,.5}, itf::EffectDomain::kResistance)).thickness, .3);
+             near(checked(evaluateWireGeometry(model.conductors[0], {width,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .35);
+           }
          }
        }},
-      {"bound width floor does not replace the polynomial width", [] {
+      {"implicit density bounds preserve the query width in polynomial terms", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.05 .3} SPACINGS {.1 .8} VALUES {0 0 0 0}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1 0} WIDTH_POLYNOMIAL_ORDERS {0 1}
              POLYNOMIAL_COEFFICIENTS {1 0 0 1}}})");
-         // The bound uses W=.05, while the width term in the polynomial uses .025.
-         near(checked(evaluateWireGeometry(model.conductors[0], {.025,-1,-1,1}, ProcessEffectType::kResistance)).thickness, .2716666666666667);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.025,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .2 * (1 + .75 + .025));
        }},
-      {"default bounds follow the selected width basis and preserve original etch axes", [] {
+      {"implicit bounds use original etch axes for both drawn and fabricated widths", [] {
          const std::string body = R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {.01 .01 .01 .01}}
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.2 .4} SPACINGS {.2 .3} VALUES {.01 .01 .01 .01}}
@@ -284,12 +280,12 @@ int main()
          for (bool fabricated_width : {false, true}) {
            const auto model = parse(body + (fabricated_width ? "SI_WIDTH_POLYNOMIAL_ORDERS" : "WIDTH_POLYNOMIAL_ORDERS")
                                     + " {0} POLYNOMIAL_COEFFICIENTS {1}}}");
-           const auto geometry = evaluateWireGeometry(model.conductors[0], {.2,-1,-1,1}, ProcessEffectType::kResistance);
+           const auto geometry = evaluateWireGeometry(model.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance);
            near(checked(geometry).width, .16);
-           near(checked(geometry).thickness, fabricated_width ? .3230769230769231 : .3333333333333333);
+           near(checked(geometry).thickness, .36);
          }
          const auto model = parse(body + "WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {1}}} USE_SI_DENSITY=YES");
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.1,1}, ProcessEffectType::kResistance)).thickness, .3333333333333333);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.1,1}, itf::EffectDomain::kResistance)).thickness, .36);
        }},
       {"explicit bounds override defaults and incomplete or qualified defaults remain checked", [] {
          const std::string start = "CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 ";
@@ -299,12 +295,29 @@ int main()
                   "ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {0 0 0 0}}",
                   "ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {0 0 0 0}}"}) {
            const auto explicit_model = parse(start + table + polynomial + "DENSITY_BOUNDS_VS_WIDTH {(.1,.1,.2)}}}");
-           near(checked(evaluateWireGeometry(explicit_model.conductors[0], {.2,-1,-1,1}, ProcessEffectType::kResistance)).thickness, .24);
+           near(checked(evaluateWireGeometry(explicit_model.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .24);
          }
          for (const std::string table : {"", "ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} VALUES {0 0}}",
                   "ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {0 0 0 0}}"}) {
            const auto model = parse(start + table + polynomial + "}}");
-           rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.5}, ProcessEffectType::kResistance); });
+           rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.5}, itf::EffectDomain::kResistance); });
+         }
+       }},
+      {"implicit density bounds require ordered positive finite etch extrema", [] {
+         auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
+           ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1} SPACINGS {.3} VALUES {0}}
+           POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
+             POLYNOMIAL_COEFFICIENTS {1}}})");
+         auto& polynomial = *model.conductors[0].thickness_polynomial;
+         auto evaluate = [&] { return evaluatePolynomialThickness(polynomial, .2, {.2,-1,-1,.5}, {.2,.2}); };
+         near(evaluate(), .25);
+         const double infinity = std::numeric_limits<double>::infinity();
+         const double nan = std::numeric_limits<double>::quiet_NaN();
+         for (const auto& bounds : std::vector<itf::EtchDensityBounds>{
+                  {.3, .1, .1, .4}, {.1, .3, .4, .1}, {0, .3, .1, .4}, {.1, .3, -.1, .4},
+                  {nan, .3, .1, .4}, {.1, infinity, .1, .4}, {.1, .3, nan, .4}, {.1, .3, .1, infinity}}) {
+           polynomial.etch_density_bounds = bounds;
+           rejects(evaluate);
          }
        }},
       {"etch table defaults resolve density bounds in physical microns", [] {
@@ -312,26 +325,26 @@ int main()
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} SPACINGS {.1 .4} VALUES {0 0 0 0}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
              WIDTH_RANGES {.2} POLYNOMIAL_COEFFICIENTS {1} POLYNOMIAL_COEFFICIENTS {1}}})");
-         // For W=.2 the density upper bound is .2/(.2+.1) = 2/3, giving .2*(1+2/3).
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,1}, ProcessEffectType::kResistance)).thickness, .3333333333333333);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,1}, itf::EffectDomain::kResistance)).thickness, .35);
        }},
-      {"spatial resistance resolves width dependent density clipping", [] {
+      {"spatial resistance clips density at etch extrema in both directions", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=2 RHO=2
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.1 .5} SPACINGS {.5 1} VALUES {0 0 0 0}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
              POLYNOMIAL_COEFFICIENTS {1}}})");
          EffectiveWireSegment segment{0, 0, 1, {1, 2}};
-         for (const auto endpoints : {std::pair{0.0, 1.0}, std::pair{1.0, 0.0}}) {
+         for (const auto& endpoints : {std::pair{0.0, 1.0}, std::pair{1.0, 0.0}}) {
            segment.drawn_density = endpoints;
-           near(integrateWireResistance(model.conductors[0], {1}, segment, 0, 1, 25, 25), .6386938489911597);
+           // Integrate 1 / (1 + D) with D clipped to [1/11, 1/2].
+           near(integrateWireResistance(model.conductors[0], {1}, segment, 0, 1, 25, 25), 1.0 / 12 + std::log(11.0 / 8) + 1.0 / 3);
          }
        }},
       {"absolute thickness bounds apply after polynomial and side tangent uses final thickness", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=-.1
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0}
              WIDTH_RANGES {.1} POLYNOMIAL_COEFFICIENTS {-2} POLYNOMIAL_COEFFICIENTS {3} THICKNESS_BOUNDS {.1 .3}}})");
-         near(checked(evaluateWireGeometry(model.conductors[0], {.1}, ProcessEffectType::kCapacitance)).thickness, .1);
-         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kCapacitance);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.1}, itf::EffectDomain::kCapacitance)).thickness, .1);
+         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kCapacitance);
          near(checked(geometry).thickness, .3);
          near(checked(geometry).top_width(), .17);
          near(checked(geometry).bottom_width(), .23);
@@ -343,38 +356,38 @@ int main()
              POLYNOMIAL_COEFFICIENTS {-2} DENSITY_BOUNDS_VS_WIDTH {(.1,0,1)}}})");
          const auto& conductor = model.conductors[0];
          const WireGeometryQuery query{.2,-1,-1,.75};
-         near(evaluatePolynomialThickness(*conductor.get_thickness_polynomial(), .1, query, {.2,.1}), -.05);
-         rejects([&] { return finalizeWireGeometry(conductor, query, {.2,.1}, ProcessEffectType::kResistance); });
+         near(evaluatePolynomialThickness(*conductor.thickness_polynomial, .1, query, {.2,.1}), -.05);
+         rejects([&] { return finalizeWireGeometry(conductor, query, {.2,.1}, itf::EffectDomain::kResistance); });
          rejects([&] { return evaluateWireResistance(conductor, query, 1, 25, 25); });
-         rejects([&] { return thicknessDensityBreakpoints(*conductor.get_thickness_polynomial(), .1, query, {.2,.1}, .75, .9); });
+         rejects([&] { return thicknessDensityBreakpoints(*conductor.thickness_polynomial, .1, query, {.2,.1}, .75, .9); });
        }},
       {"resistivity axis clipping does not clamp the geometric thickness", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.1
            RHO_VS_SI_WIDTH_AND_THICKNESS {WIDTH {.2} THICKNESS {.08 .12} VALUES {2 3}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0}
              WIDTH_RANGES {.2} POLYNOMIAL_COEFFICIENTS {1} POLYNOMIAL_COEFFICIENTS {-.5}}})");
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kResistance)).thickness, .2);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kResistance)).thickness, .2);
          near(evaluateWireResistance(model.conductors[0], {.2}, 1, 25, 25), 75);
-         near(checked(evaluateWireGeometry(model.conductors[0], {.4}, ProcessEffectType::kResistance)).thickness, .05);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.4}, itf::EffectDomain::kResistance)).thickness, .05);
          near(evaluateWireResistance(model.conductors[0], {.4}, 1, 25, 25), 100);
        }},
       {"polynomial width powers evaluate directly in microns", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {2 0}
              WIDTH_RANGES {.2} POLYNOMIAL_COEFFICIENTS {10 .1} POLYNOMIAL_COEFFICIENTS {10 .1}}})");
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kResistance)).thickness, .3);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kResistance)).thickness, .3);
        }},
       {"etch snapshot defers density dependent thickness until density is supplied", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 ETCH=.01 SIDE_TANGENT=.1
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
              POLYNOMIAL_COEFFICIENTS {1} DENSITY_BOUNDS_VS_WIDTH {(.1,0,1)}}})");
          const std::vector<WireGeometryInput> wires{{&model.conductors[0], 0, .2, {{0,1}}}};
-         const auto snapshot = evaluateWireEtchProfiles(wires, ProcessEffectType::kResistance);
+         const auto snapshot = evaluateWireEtchProfiles(wires, itf::EffectDomain::kResistance);
          near(checked(snapshot)[0][0].geometry.width, .18);
-         const auto geometry = finalizeWireGeometry(model.conductors[0], {.2,-1,-1,.5}, checked(snapshot)[0][0].geometry, ProcessEffectType::kResistance);
+         const auto geometry = finalizeWireGeometry(model.conductors[0], {.2,-1,-1,.5}, checked(snapshot)[0][0].geometry, itf::EffectDomain::kResistance);
          near(checked(geometry).thickness, .3);
          near(checked(geometry).top_width(), .21);
-         rejects([&] { return evaluateWireGeometryProfiles(wires, ProcessEffectType::kResistance); });
+         rejects([&] { return evaluateWireGeometryProfiles(wires, itf::EffectDomain::kResistance); });
        }},
       {"successive etch stages finalize polynomial thickness from the final width", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
@@ -382,7 +395,7 @@ int main()
            ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.18 .2} SPACINGS {.1} VALUES {.01 .02}}
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} SI_WIDTH_POLYNOMIAL_ORDERS {1}
              POLYNOMIAL_COEFFICIENTS {1}}})");
-         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2,.1,.1}, ProcessEffectType::kResistance);
+         const auto geometry = evaluateWireGeometry(model.conductors[0], {.2,.1,.1}, itf::EffectDomain::kResistance);
          near(checked(geometry).width, .16);
          near(checked(geometry).thickness, .232);
        }},
@@ -392,28 +405,28 @@ int main()
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1 0} WIDTH_POLYNOMIAL_ORDERS {2 1 0}
              WIDTH_RANGES {.3} POLYNOMIAL_COEFFICIENTS {1 2 3 4 5 6} POLYNOMIAL_COEFFICIENTS {1 2 3 4 5 6}}})");
          // r=.5*(.04+.4+3)+(.16+1+6)=8.88.
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.5}, ProcessEffectType::kResistance)).thickness, 1.976);
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.5}, itf::EffectDomain::kResistance)).thickness, 1.976);
        }},
       {"top etch overrides tangent without changing the resistance cross section", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=10
            ETCH_VS_WIDTH_AND_SPACING ETCH_FROM_TOP {WIDTHS {.1} VALUES {.01}}})");
          near(evaluateWireResistance(model.conductors[0], {.2}, 1, 25, 25), .6);
-         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kCapacitance); });
+         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kCapacitance); });
        }},
       {"negative polynomial powers check singular inputs", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12
            POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {-1} WIDTH_POLYNOMIAL_ORDERS {-2}
              POLYNOMIAL_COEFFICIENTS {.02} DENSITY_BOUNDS_VS_WIDTH {(.1,0,1)}}})");
-         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.5}, ProcessEffectType::kResistance)).thickness, .4);
-         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2,-1,-1,0}, ProcessEffectType::kResistance); });
+         near(checked(evaluateWireGeometry(model.conductors[0], {.2,-1,-1,.5}, itf::EffectDomain::kResistance)).thickness, .4);
+         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2,-1,-1,0}, itf::EffectDomain::kResistance); });
        }},
       {"finalization rejects deferred domains and invalid sidewall dimensions", [] {
          const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 SIDE_TANGENT=.2}");
-         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.03}, ProcessEffectType::kCapacitance); });
-         rejects([&] { return finalizeWireGeometry(model.conductors[0], {.2}, {.2,.2}, ProcessEffectType::kBoth); });
+         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.03}, itf::EffectDomain::kCapacitance); });
+         rejects([&] { return finalizeWireGeometry(model.conductors[0], {.2}, {.2,.2}, itf::EffectDomain::kBoth); });
          const auto deferred = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 THICKNESS_VS_DENSITY CAPACITIVE_ONLY {(.1,.2)}}");
-         rejects([&] { return finalizeWireGeometry(deferred.conductors[0], {.2}, {.2,.2}, ProcessEffectType::kCapacitance); });
-         near(checked(finalizeWireGeometry(deferred.conductors[0], {.2}, {.2,.2}, ProcessEffectType::kResistance)).thickness, .2);
+         rejects([&] { return finalizeWireGeometry(deferred.conductors[0], {.2}, {.2,.2}, itf::EffectDomain::kCapacitance); });
+         near(checked(finalizeWireGeometry(deferred.conductors[0], {.2}, {.2,.2}, itf::EffectDomain::kResistance)).thickness, .2);
        }},
       {"neighbor span boundaries propagate through successive etch stages", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12
@@ -426,7 +439,7 @@ int main()
              {c, -.3, .2, {{0, .5, kNoWireNeighbor, 0}, {.5, 1, 3, 0}}},
              {c, .3, .2, {{0, 1, 0, kNoWireNeighbor}}},
              {c, -.6, .2, {{.5, 1, kNoWireNeighbor, 1}}}};
-         const auto result = evaluateWireGeometryProfiles(wires, ProcessEffectType::kResistance);
+         const auto result = evaluateWireGeometryProfiles(wires, itf::EffectDomain::kResistance);
          const auto& master = checked(result)[0];
          if (master.size() != 2 || master[0].source_span != 0 || master[1].source_span != 0)
            throw std::runtime_error("effective spans lost their original environment ownership");
@@ -440,9 +453,9 @@ int main()
          const auto* c = &model.conductors[0];
          std::vector<WireGeometryInput> wires{{c, 0, .2, {{0, 1, kNoWireNeighbor, 1}}},
                                               {c, .3, .2, {{0, 1, 0, kNoWireNeighbor}}}};
-         rejects([&] { return evaluateWireGeometryProfiles(wires, ProcessEffectType::kResistance); });
+         rejects([&] { return evaluateWireGeometryProfiles(wires, itf::EffectDomain::kResistance); });
          wires[0].spans[0].upper_neighbor = 2;
-         rejects([&] { return evaluateWireGeometryProfiles(wires, ProcessEffectType::kResistance); });
+         rejects([&] { return evaluateWireGeometryProfiles(wires, itf::EffectDomain::kResistance); });
        }},
       {"existing overlapping rectangles use the contact table boundary", [] {
          const auto model = parse(R"(CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12
@@ -450,7 +463,7 @@ int main()
          const auto* c = &model.conductors[0];
          const std::vector<WireGeometryInput> wires{{c, 0, .2, {{0, 1, kNoWireNeighbor, 1}}},
                                                     {c, .05, .2, {{0, 1, 0, kNoWireNeighbor}}}};
-         const auto result = evaluateWireGeometryProfiles(wires, ProcessEffectType::kResistance);
+         const auto result = evaluateWireGeometryProfiles(wires, itf::EffectDomain::kResistance);
          near(checked(result)[0][0].geometry.width, .19);
          near(checked(result)[0][0].upper_spacing, 0);
        }},
@@ -459,7 +472,7 @@ int main()
          const auto* c = &model.conductors[0];
          const std::vector<WireGeometryInput> wires{{c, 0, .2, {{0, 1, kNoWireNeighbor, 1}}},
                                                     {c, .2, .2, {{0, 1, 0, kNoWireNeighbor}}}};
-         const auto result = evaluateWireGeometryProfiles(wires, ProcessEffectType::kResistance);
+         const auto result = evaluateWireGeometryProfiles(wires, itf::EffectDomain::kResistance);
          near(checked(result)[0][0].geometry.width, .24);
          near(checked(result)[0][0].upper_spacing, 0);
        }},
@@ -467,10 +480,10 @@ int main()
          for (bool thickness : {false, true}) {
            auto model = parse("CONDUCTOR M1 { THICKNESS=.1 RPSQ=.12 }");
            auto& conductor = model.conductors[0];
-           ProcessEtchTable table;
-           table.set_effect_type(ProcessEffectType::kBoth);
-           (thickness ? conductor.get_thickness_change_table_list() : conductor.get_etch_table_list()).push_back(table);
-           rejects([&] { return evaluateWireGeometry(conductor, {.2, .1, .1}, ProcessEffectType::kResistance); });
+           itf::EtchTable table;
+           table.effect = itf::EffectDomain::kBoth;
+           (thickness ? conductor.thickness_change_tables : conductor.etch_tables).push_back(table);
+           rejects([&] { return evaluateWireGeometry(conductor, {.2, .1, .1}, itf::EffectDomain::kResistance); });
          }
        }},
       {"readable physical models cannot silently use nominal geometry",
@@ -480,7 +493,7 @@ int main()
                                    "WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {.1}}}"}) {
            const auto model = parse(input);
            rejects([&] { return evaluateWireResistance(model.conductors[0], {.2}, 1, 25, 25); });
-           rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kCapacitance); });
+           rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kCapacitance); });
          }
        }},
       {"via capacitance etch queries cannot bypass deferred model checks",
@@ -489,8 +502,8 @@ int main()
                                          "ETCH_VS_CONTACT_AND_GATE_SPACINGS CAPACITIVE_ONLY {"
                                          "CONTACT_TO_CONTACT_SPACINGS {.1} GATE_TO_CONTACT_SPACINGS {.1} VALUES {0}}"}) {
            const auto model = parse("VIA V1 {AREA=.01 RPV=4 " + field + "}");
-           rejects([&] { return model.vias[0].query_etch(ProcessEffectType::kCapacitance, .1, .1); });
-           near(checked(model.vias[0].query_etch(ProcessEffectType::kResistance, .1, .1)).get_width(), 0);
+           rejects([&] { return queryViaEtch(model.vias[0], itf::EffectDomain::kCapacitance, .1, .1); });
+           near(checked(queryViaEtch(model.vias[0], itf::EffectDomain::kResistance, .1, .1)).width, 0);
            near(evaluateViaResistance(model.vias[0], .1, .1, 25, 25), 4);
          }
        }},
@@ -498,14 +511,14 @@ int main()
        [] {
          const auto model = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 ETCH_VS_WIDTH_AND_SPACING ETCH_FROM_TOP {WIDTHS {.1} VALUES {.01}}}");
          near(evaluateWireResistance(model.conductors[0], {.2}, 1, 25, 25), .6);
-         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2}, ProcessEffectType::kCapacitance); });
+         rejects([&] { return evaluateWireGeometry(model.conductors[0], {.2}, itf::EffectDomain::kCapacitance); });
        }},
       {"missing optional reference area is checked when evaluated",
        [] {
          auto model = parse("VIA V1 {RPV=4}");
          rejects([&] { return evaluateViaResistance(model.vias[0], .1, .1, 25, 25); });
-         rejects([&] { return model.vias[0].query_resistance(.01); });
-         model.vias[0].set_area(.01);
+         rejects([&] { return queryViaResistance(model.vias[0], .01); });
+         model.vias[0].area = .01;
          near(evaluateViaResistance(model.vias[0], .1, .1, 25, 25), 4);
        }},
       {"unsupported capacitance models do not block resistance",
@@ -517,7 +530,7 @@ int main()
          near(evaluateViaResistance(model.vias[0], .1, .1, 25, 25), 4);
          const auto wire = parse("CONDUCTOR M1 {THICKNESS=.2 RPSQ=.12 THICKNESS_VS_DENSITY CAPACITIVE_ONLY {(.1,.2)}}");
          near(evaluateWireResistance(wire.conductors[0], {.2}, 1, 25, 25), .6);
-         rejects([&] { return evaluateWireGeometry(wire.conductors[0], {.2}, ProcessEffectType::kCapacitance); });
+         rejects([&] { return evaluateWireGeometry(wire.conductors[0], {.2}, itf::EffectDomain::kCapacitance); });
        }},
       {"thickness-width resistivity table evaluates directly",
        [] {
@@ -542,28 +555,28 @@ int main()
        [] {
          auto m = parse("CONDUCTOR M1 { THICKNESS=.1 RPSQ=.12 RESISTIVE_ONLY_ETCH=.02 CAPACITIVE_ONLY_ETCH=.01 }");
          near(evaluateWireResistance(m.conductors[0], {.2, .1, .3}, 1, 25, 25), .75);
-         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, ProcessEffectType::kCapacitance)).width, .18);
+         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, itf::EffectDomain::kCapacitance)).width, .18);
        }},
       {"ITF etch accumulates domain table and scalar etch separately",
        [] {
          auto m = parse(R"(CONDUCTOR M1 { THICKNESS=.1 RPSQ=.12 RESISTIVE_ONLY_ETCH=.01 CAPACITIVE_ONLY_ETCH=.005
         ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.2} VALUES {.01}} })");
-         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, ProcessEffectType::kResistance)).width, .16);
-         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, ProcessEffectType::kCapacitance)).width, .17);
+         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, itf::EffectDomain::kResistance)).width, .16);
+         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, itf::EffectDomain::kCapacitance)).width, .17);
        }},
       {"fractional thickness affects only the selected domain",
        [] {
          auto m = parse(R"(CONDUCTOR M1 { THICKNESS=.1 RHO=.012
         THICKNESS_VS_WIDTH_AND_SPACING RESISTIVE_ONLY {WIDTHS {.2} VALUES {1}} })");
          near(evaluateWireResistance(m.conductors[0], {.2, .1, .3}, 1, 25, 25), .3);
-         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, ProcessEffectType::kCapacitance)).thickness, .1);
+         near(checked(evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, itf::EffectDomain::kCapacitance)).thickness, .1);
        }},
       {"width-spacing resistance and asymmetric etch",
        [] {
          auto m = parse(R"(CONDUCTOR M1 { THICKNESS=.1 RHO_VS_WIDTH_AND_SPACING { WIDTHS {.1 .3} SPACINGS {.1 .3}
         VALUES {(.01,.02) (.03,.04)} }
         ETCH_VS_WIDTH_AND_SPACING {SPACINGS {.1 .3} VALUES {.01 .03}} })");
-         const auto g = evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, ProcessEffectType::kResistance);
+         const auto g = evaluateWireGeometry(m.conductors[0], {.2, .1, .3}, itf::EffectDomain::kResistance);
          near(checked(g).width, .16);
          near(checked(g).center_shift, -.01);
          near(evaluateWireResistance(m.conductors[0], {.2, .1, .3}, 1, 25, 25), 1.0);
@@ -574,11 +587,52 @@ int main()
         CRT_VS_SI_WIDTH {(.1,.002,0) (.3,.004,0)} })");
          near(evaluateWireResistance(m.conductors[0], {.2, .1, .3}, 1, 125, 25), .78);
        }},
-      {"via area table clamps endpoints and scalar RPV scales with cut area",
+      {"temperature and etch queries operate on typed table coordinates",
        [] {
-         auto table = parse("VIA V1 { RPV_VS_AREA {(.01,4) (.03,2)} }");
-         near(evaluateViaResistance(table.vias[0], .1, .2, 25, 25), 3);
-         near(evaluateViaResistance(table.vias[0], .1, .4, 25, 25), 2);
+         const auto m = parse(R"(CONDUCTOR M {THICKNESS=.1 RPSQ=1 CRT1=.005 CRT2=.0001}
+           VIA V {AREA=.02 RPV=1 CRT_VS_AREA {(.01,.001,0) (.03,.003,.0002)}
+             ETCH_VS_WIDTH_AND_LENGTH RESISTIVE_ONLY {WIDTHS {.1 .3} LENGTHS {.4 .6}
+               VALUES {(.001,.002) (.003,.004) (.005,.006) (.007,.008)}}})");
+         double first = 0, second = 0;
+         queryConductorTmprCoeff(m.conductors[0], .2, first, second);
+         near(first, .005);
+         near(second, .0001);
+         queryViaTmprCoeff(m.vias[0], .02, first, second);
+         near(first, .002);
+         near(second, .0001);
+         const auto cut = queryViaEtch(m.vias[0], itf::EffectDomain::kResistance, .2, .5);
+         near(checked(cut).length, .004);
+         near(checked(cut).width, .005);
+         near(checked(queryViaEtch(m.vias[0], itf::EffectDomain::kCapacitance, .2, .5)).length, 0);
+         const auto deferred = parse("VIA V {AREA=.1 RHO=.2}");
+         rejects([&] { return queryViaResistance(deferred.vias.front(), .1); });
+       }},
+      {"RPV_VS_AREA interpolates conductance and clamps at both endpoints",
+       [] {
+         const auto table = parse("VIA V1 { RPV_VS_AREA {(.01,4) (.03,2)} }");
+         const auto& via = table.vias[0];
+         near(queryViaResistance(via, .005), 4);
+         near(queryViaResistance(via, .01), 4);
+         near(queryViaResistance(via, .015), 3.2);
+         near(evaluateViaResistance(via, .1, .2, 25, 25), 8.0 / 3.0);
+         near(queryViaResistance(via, .03), 2);
+         near(evaluateViaResistance(via, .1, .4, 25, 25), 2);
+
+         double previous = 4;
+         for (double area : {.015, .02, .025, .03}) {
+           const double resistance = checked(queryViaResistance(via, area));
+           ircx::test::require(resistance < previous, "via resistance must decrease across this interval");
+           previous = resistance;
+         }
+       }},
+      {"single-entry RPV_VS_AREA gives constant resistance",
+       [] {
+         const auto table = parse("VIA V1 { RPV_VS_AREA {(.02,5)} }");
+         for (double area : {.01, .02, .03})
+           near(queryViaResistance(table.vias[0], area), 5);
+       }},
+      {"scalar RPV scales with cut area",
+       [] {
          auto scalar = parse("VIA V1 { AREA=.01 RPV=4 }");
          near(evaluateViaResistance(scalar.vias[0], .1, .1, 25, 25), 4);
          near(evaluateViaResistance(scalar.vias[0], .1, .2, 25, 25), 2);
@@ -589,7 +643,7 @@ int main()
          rejects([&] { return evaluateWireResistance(m.conductors[0], {.2, .1, .3}, 1, 25, 25); });
          rejects([&] { return evaluateWireResistance(m.conductors[0], {.4, .1, .3}, 1, 125, 25); });
          const auto expansion = parse("CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12 ETCH=-.02}");
-         rejects([&] { return evaluateWireGeometry(expansion.conductors[0], {.2, .01, .01}, ProcessEffectType::kResistance); });
+         rejects([&] { return evaluateWireGeometry(expansion.conductors[0], {.2, .01, .01}, itf::EffectDomain::kResistance); });
        }},
       {"negative capacitive etch clamps same-net jog contact while rejecting different-net overlap",
        [] {
@@ -598,22 +652,15 @@ int main()
          // 5nm drawn gap between two 100nm wires closes under -0.0045um per-side capacitive etch (width -> 109nm).
          const std::vector<WireGeometryInput> different_nets{{conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{1}},
                                                              {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{2}}};
-         rejects([&] { return evaluateWireEtchProfiles(different_nets, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar); });
+         rejects([&] { return evaluateWireEtchProfiles(different_nets, itf::EffectDomain::kCapacitance, EtchDimensions::kPlanar); });
          const std::vector<WireGeometryInput> same_net{{conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{42}},
                                                        {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{42}}};
-         const auto profiles = checked(evaluateWireEtchProfiles(same_net, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar));
+         const auto profiles = checked(evaluateWireEtchProfiles(same_net, itf::EffectDomain::kCapacitance, EtchDimensions::kPlanar));
          near(profiles[0][0].geometry.width, .109);
          near(profiles[0][0].upper_spacing, 0.0);
          near(profiles[1][0].lower_spacing, 0.0);
-         if (const auto valid = validateWireGeometryProfiles(same_net, profiles, ProcessEffectType::kCapacitance); !valid)
+         if (const auto valid = validateWireGeometryProfiles(same_net, profiles, itf::EffectDomain::kCapacitance); !valid)
            throw std::runtime_error(valid.error);
-         // The same pair of walls closes by 4 nm in the grid model for
-         // either ownership. Neither lookup changes the electrical topology.
-         for (const auto* pair : {&same_net, &different_nets}) {
-           const auto grid = checked(evaluateCapacitanceGridProfiles(*pair));
-           near(grid[0][0].upper_spacing, -.004);
-           near(grid[1][0].lower_spacing, -.004);
-         }
        }},
   };
   return ircx::test::runTests(tests);

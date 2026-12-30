@@ -4,7 +4,7 @@
 #include <span>
 #include <vector>
 
-#include "ProcessResult.hpp"
+#include "ircx/process/Result.hpp"
 
 namespace ircx {
 
@@ -25,11 +25,11 @@ struct DensitySpan
 class MetalDensity
 {
  public:
-  static ProcessResult<MetalDensity> build(std::span<const DensityRect> shapes);
-  ProcessResult<double> density(double x, double y, double window = 50) const;
+  static process::Result<MetalDensity> build(std::span<const DensityRect> shapes);
+  process::Result<double> density(double x, double y, double window = 50) const;
   // The square window moves along the selected axis; center is the fixed
   // transverse coordinate. Density is linear on each returned interval.
-  ProcessResult<std::vector<DensitySpan>> profile(bool horizontal, double center, double start, double end, double window = 50) const;
+  process::Result<std::vector<DensitySpan>> profile(bool horizontal, double center, double start, double end, double window = 50) const;
 
  private:
   struct Index;

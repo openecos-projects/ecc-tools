@@ -1,11 +1,17 @@
 """Tests for the native RCX smoke fixture."""
 
+import gzip
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
+import zlib
 
-from native_fixture import check_nonzero_parasitics, prepare_rcx_config
+if __package__:
+    from .native_fixture import check_nonzero_parasitics, prepare_rcx_config
+else:
+    from native_fixture import check_nonzero_parasitics, prepare_rcx_config
 
 
 SPEF = '*SPEF "IEEE 1481-1998"\n*D_NET n 1\n*CAP\n1 n:1 1\n*RES\n1 n:1 n:2 2\n*END\n'
@@ -42,7 +48,7 @@ class NativeFixtureTest(unittest.TestCase):
         self.assertEqual(process, fixture / "nominal.itf")
         self.assertTrue(process.is_file())
         captab = Path(corner["captab_file"])
-        self.assertEqual(captab.parent, config_path.parent)
+        self.assertEqual(captab, fixture / "nominal.captab")
         self.assertTrue(captab.is_file())
 
     def test_rcx_smoke_requires_positive_capacitance_and_resistance(self):
@@ -58,26 +64,27 @@ class NativeFixtureTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, error):
                     check_nonzero_parasitics(spef_path)
 
-    def test_fixed_table_covers_the_stack_and_is_reproducible(self):
-        config = json.loads(prepare_rcx_config(self.manifest).read_text())
-        captab = Path(config["corners"][0]["captab_file"])
-        original = captab.read_text()
-        headers = [line for line in original.splitlines() if line.startswith("P ")]
-        self.assertEqual(len(headers), 168)
-        self.assertEqual(len(set(headers)), 168)
-        self.assertIn("P MET1 SUBSTRATE MET2 0.1", headers)
-        self.assertIn("P MET4 MET2 T4M2 1", headers)
-        self.assertIn("P RDL T4M2 - 1", headers)
-        for block in original.split("\n\n"):
-            rows = [line for line in block.splitlines() if line and not line.startswith(("#", "P "))]
-            self.assertEqual(len(rows), 16)
-            self.assertIn("-1 -1 0.142 0 0", rows)
-            self.assertIn("0.1 1 0.11 0.1 0.01", rows)
-            for row in rows:
-                self.assertEqual(len(row.split()), 5)
-                self.assertTrue(all(float(value) >= 0 for value in row.split()[2:]))
-        prepare_rcx_config(self.manifest)
-        self.assertEqual(captab.read_text(), original)
+    def test_signoff_fixture_is_reused_and_has_valid_integrity_checks(self):
+        def table():
+            config = json.loads(prepare_rcx_config(self.manifest).read_text())
+            return Path(config["corners"][0]["captab_file"]).read_bytes()
+
+        original = table()
+        self.assertEqual(original[:2], b"\x1f\x8b")
+        self.assertEqual(original[4:8], bytes(4))
+        binary = gzip.decompress(original)
+        self.assertEqual(binary[:16], b"IRCX_CAPTAB" + bytes(5))
+        # The lateral window, geometry scale and background permittivity follow the magic directly.
+        header = struct.Struct("<dddI")
+        window, scale, er, fingerprint_size = header.unpack_from(binary, 16)
+        self.assertEqual((window, scale, er), (8.0, 1.0, 1.0))
+        offset = 16 + header.size + fingerprint_size
+        for value in (b"physical-post-etch", b"fast"):
+            field = struct.pack("<I", len(value)) + value
+            self.assertEqual(binary[offset:offset + len(field)], field)
+            offset += len(field)
+        self.assertEqual(zlib.crc32(binary[:-4]), int.from_bytes(binary[-4:], "little"))
+        self.assertEqual(table(), original)
 
 
 if __name__ == "__main__":

@@ -38,18 +38,4 @@ struct EnvTrackOverlap
   TopoEdge* edge = nullptr;
 };
 
-struct EnvPixelOverlap
-{
-  int32_t start_coord = -1;
-  int32_t end_coord = -1;
-
-  bool empty() const { return !(start_coord < end_coord); }
-};
-
-struct EnvLayerPixelOverlapList
-{
-  int32_t layer_idx = -1;
-  std::vector<EnvPixelOverlap> pixel_overlaps;
-};
-
 }  // namespace ircx

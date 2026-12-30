@@ -16,7 +16,6 @@
 // ***************************************************************************************
 #pragma once
 
-#include "CrossLayerOverlap.hpp"
 #include "TopoEdge.hpp"
 
 namespace ircx {
@@ -33,7 +32,6 @@ class EdgeEnvInterval
   int32_t get_upper_spacing() const { return _upper_spacing; }
   TopoEdge* get_lower_adjacent_edge() const { return _lower_adjacent_edge; }
   TopoEdge* get_upper_adjacent_edge() const { return _upper_adjacent_edge; }
-  std::vector<CrossLayerOverlap>& get_cross_layer_overlap_list() { return _cross_layer_overlap_list; }
   // setter
   void set_start_coord(int32_t start_coord) { _start_coord = start_coord; }
   void set_end_coord(int32_t end_coord) { _end_coord = end_coord; }
@@ -41,7 +39,6 @@ class EdgeEnvInterval
   void set_upper_spacing(int32_t upper_spacing) { _upper_spacing = upper_spacing; }
   void set_lower_adjacent_edge(TopoEdge* lower_adjacent_edge) { _lower_adjacent_edge = lower_adjacent_edge; }
   void set_upper_adjacent_edge(TopoEdge* upper_adjacent_edge) { _upper_adjacent_edge = upper_adjacent_edge; }
-  void set_cross_layer_overlap_list(const std::vector<CrossLayerOverlap>& cross_layer_overlap_list) { _cross_layer_overlap_list = cross_layer_overlap_list; }
   // function
 
  private:
@@ -51,7 +48,6 @@ class EdgeEnvInterval
   int32_t _upper_spacing = -1;
   TopoEdge* _lower_adjacent_edge = nullptr;
   TopoEdge* _upper_adjacent_edge = nullptr;
-  std::vector<CrossLayerOverlap> _cross_layer_overlap_list;
 };
 
 }  // namespace ircx

@@ -2,15 +2,16 @@ find_package(Eigen3 REQUIRED NO_MODULE)
 
 set(IRCX_FIELD_SOLVER_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
-# Process-to-field-stack adapter shared by cap_extractor, interface, and pattern_lib_builder.
+# Process-to-field-stack adapter shared by cap_extractor and interface.
 add_library(ircx_field_stack
     ${IRCX_FIELD_SOLVER_DIR}/process/FieldStackAdapter.cpp
 )
 
 target_link_libraries(ircx_field_stack
     PUBLIC
-    ircx_data_manager
-    ircx_process_model
+    ircx_toolkit
+    ircx_itf_model
+    PRIVATE ircx_process_evaluator ircx_itf_parser
 )
 
 target_include_directories(ircx_field_stack
@@ -18,9 +19,10 @@ target_include_directories(ircx_field_stack
     ${IRCX_FIELD_SOLVER_DIR}/sfs/include
     ${IRCX_FIELD_SOLVER_DIR}/model
     ${IRCX_FIELD_SOLVER_DIR}/process
+    ${IRCX_DATA_MANAGER}/advance
 )
 
-# Standalone 2D FDM core library (shared by interface and pattern_lib_builder).
+# Standalone 2D FDM core library (used by interface and tests).
 add_library(ircx_sfs_fdm2d
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/core/Status.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/core/Config.cpp

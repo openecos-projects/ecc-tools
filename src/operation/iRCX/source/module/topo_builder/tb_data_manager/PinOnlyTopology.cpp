@@ -63,10 +63,10 @@ void collectPinVias(Database& database, Pin& pin, std::vector<Via>& vias)
       if (!name) {
         continue;
       }
-      if (*name == process->get_from_layer_name()) {
+      if (*name == process->from_layer) {
         bottom = index;
       }
-      if (*name == process->get_to_layer_name()) {
+      if (*name == process->to_layer) {
         top = index;
       }
     }

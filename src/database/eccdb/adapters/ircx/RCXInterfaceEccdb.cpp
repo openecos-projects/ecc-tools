@@ -7,7 +7,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include "DataManager.hpp"
 #include "Database.hpp"
 #include "RCXInterface.hpp"
 #include "SPEFSanitizer.hpp"
@@ -335,21 +334,19 @@ void RcxProjection::loadWires(DesignNetId net_id, ircx::Net& net, bool special)
 void RcxProjection::loadDensityGeometry()
 {
   auto& layout = _output.get_layout_data();
-  auto& pin_context = layout.get_grounded_pin_context_shapes();
   auto& obs_context = layout.get_obs_context_shapes();
-  pin_context.clear();
   obs_context.clear();
-  const auto& corners = RCXDM.getConfig().corner_list;
-  const bool collect_pattern_context = std::any_of(corners.begin(), corners.end(), [](const auto& corner) {
-    return corner.get_pattern_cap_config().enabled();
-  });
-
-  auto* context = collect_pattern_context ? &pin_context : nullptr;
   bool grounded = false;
   bool obstruction = false;
   const auto append = [&](TechLayerId layer, Rect rect) {
-    if (!obstruction) appendDensity(layer, rect);
-    if (grounded) appendGround(layer, rect, context);
+    if (obstruction) {
+      appendGround(layer, rect, &obs_context);
+      return;
+    }
+    appendDensity(layer, rect);
+    if (grounded) {
+      appendGround(layer, rect);
+    }
   };
   const PhysicalGeometryVisitor shapes{
       .rectangle = [&](const auto& shape) { append(shape.layer, shape.rectangle); },
@@ -367,19 +364,16 @@ void RcxProjection::loadDensityGeometry()
       _physical.forEachPlacedInstancePinGeometry(id, visitor);
     }
   });
-  context = nullptr;
   _physical.forEachBlockTerm([&](auto id, const auto& pin) {
     grounded = isGrounded(pin.net, pin.special_net);
     _physical.forEachIoPinGeometry(id, visitor);
   });
-  grounded = true;
   obstruction = true;
-  context = collect_pattern_context ? &obs_context : nullptr;
   _physical.forEachInstance([&](auto id, const auto&, auto) {
     if (_physical.isPlaced(id)) _physical.forEachPlacedMasterObstructionGeometry(id, visitor);
   });
-  context = nullptr;
   obstruction = false;
+  grounded = true;
   const auto& fills = _physical.design().fillStorage();
   for (const auto id : fills.fills()) {
     const auto& fill = fills.fill(id);

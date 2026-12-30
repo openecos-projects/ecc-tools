@@ -17,7 +17,6 @@
 
 #include "DataManager.hpp"
 #include "DrawnRoutingShortChecker.hpp"
-#include "EnvOverlapMerger.hpp"
 #include "EnvironmentIndex.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
@@ -53,18 +52,7 @@ bool buildNetEnvironments()
         continue;
       }
 
-      const int32_t layer_idx = edge.get_layer_idx();
-      const auto query_line = edge.get_capacitance_line();
-      auto intervals = index.querySameLayerEnv(edge);
-      const auto lower_pixels = index.queryCrossLayerPixels(query_line, layer_idx, false);
-      const auto upper_pixels = index.queryCrossLayerPixels(query_line, layer_idx, true);
-      const auto cross_overlaps = mergePixelOverlaps(query_line.get_lower(), query_line.get_upper(), lower_pixels, upper_pixels);
-
-      for (EdgeEnvInterval& interval : intervals) {
-        const auto [lo, hi] = edge.get_capacitance_span(interval.get_start_coord(), interval.get_end_coord());
-        interval.set_cross_layer_overlap_list(clipCrossLayerOverlaps(cross_overlaps, lo, hi));
-      }
-      net_env.append_edge_interval_list(std::move(intervals));
+      net_env.append_edge_interval_list(index.querySameLayerEnv(edge));
     }
   }
 

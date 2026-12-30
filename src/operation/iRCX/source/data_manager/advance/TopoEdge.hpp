@@ -44,19 +44,6 @@ class TopoEdge
   GTLPointInt& get_center() { return _center; }
   LineSegment& get_line_segment() { return _line_segment; }
   const LineSegment& get_line_segment() const { return _line_segment; }
-  // The capacitance projection may continue through an elbow. The original
-  // rectangle and line segment remain the inputs to resistance extraction.
-  LineSegment get_capacitance_line() const
-  {
-    auto line = _line_segment;
-    line.set_lower(_cap_lower);
-    line.set_upper(_cap_upper);
-    return line;
-  }
-  std::pair<int32_t, int32_t> get_capacitance_span(int32_t lo, int32_t hi) const
-  {
-    return {lo == _line_segment.get_lower() ? _cap_lower : lo, hi == _line_segment.get_upper() ? _cap_upper : hi};
-  }
   // setter
   void set_via_name(const std::string& via_name) { _via_name = via_name; }
   void set_start_node_idx(int32_t start_node_idx) { _start_node_idx = start_node_idx; }
@@ -87,8 +74,6 @@ class TopoEdge
     _line_segment.set_coord(is_horizontal ? lower_y + y_span / 2 : lower_x + x_span / 2);
     _line_segment.set_lower(is_horizontal ? lower_x : lower_y);
     _line_segment.set_upper(is_horizontal ? upper_x : upper_y);
-    _cap_lower = _line_segment.get_lower();
-    _cap_upper = _line_segment.get_upper();
   }
   // function
   bool get_is_via() const { return !_via_name.empty(); }
@@ -98,23 +83,6 @@ class TopoEdge
 
  private:
   friend class TopoPool;
-
-  void project_capacitance_end(const TopoEdge& turn)
-  {
-    const bool horizontal = _line_segment.get_is_horizontal();
-    if (_layer_idx != turn._layer_idx || horizontal == turn._line_segment.get_is_horizontal()) return;
-    const auto transverse = [](const TopoEdge& e) {
-      const auto lo = e._line_segment.get_coord() - e._half_width;
-      return std::pair{lo, lo + e._width};
-    };
-    const auto [low, high] = transverse(*this);
-    const auto& cross = turn._line_segment;
-    // Require a continuous outside edge and full coverage of the arm.
-    if (cross.get_lower() > low || cross.get_upper() < high || (cross.get_lower() != low && cross.get_upper() != high)) return;
-    const auto [near, far] = transverse(turn);
-    if (_line_segment.get_lower() < near && _line_segment.get_upper() >= near) _cap_upper = std::max(_cap_upper, far);
-    if (_line_segment.get_upper() > far && _line_segment.get_lower() <= far) _cap_lower = std::min(_cap_lower, near);
-  }
 
   void set_edge_idx(int32_t edge_idx) { _edge_idx = edge_idx; }
   void set_is_special_net(bool is_special_net) { _is_special_net = is_special_net; }
@@ -133,8 +101,6 @@ class TopoEdge
   int32_t _length = -1;
   GTLPointInt _center;
   LineSegment _line_segment;
-  int32_t _cap_lower = -1;
-  int32_t _cap_upper = -1;
 };
 
 }  // namespace ircx

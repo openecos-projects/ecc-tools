@@ -27,11 +27,11 @@
 #include "Monitor.hpp"
 #include "NetResistanceContext.hpp"
 #include "ProcessBinding.hpp"
-#include "ProcessConductor.hpp"
-#include "ProcessEffectType.hpp"
-#include "ProcessEvaluator.hpp"
-#include "ProcessSpatialEvaluator.hpp"
-#include "ProcessVia.hpp"
+#include "ircx/itf/Conductor.hpp"
+#include "ircx/itf/Table.hpp"
+#include "ircx/process/Evaluator.hpp"
+#include "ircx/process/SpatialEvaluator.hpp"
+#include "ircx/itf/Via.hpp"
 #include "TopoEdge.hpp"
 #include "Utility.hpp"
 #include "WireResistanceGeometry.hpp"
@@ -42,12 +42,12 @@ namespace {
 constexpr double kMinPinPadResOhm = 1e-3;
 constexpr double kViaLandingSquares = 0.425;
 
-ProcessResult<double> evaluateWireResistance(Database& database, CornerData& corner_data, const ProcessConductor& conductor,
+process::Result<double> evaluateWireResistance(Database& database, CornerData& corner_data, const itf::Conductor& conductor,
                                              TopoEdge& edge, std::span<EdgeEtchInterval> edge_intervals,
                                              const WireEndpoints& endpoints, std::span<const GTLRectInt> stdcell_pins)
 {
-  const auto model = conductor.get_resistance_model();
-  if (model == WireResistanceModel::kNone) {
+  const auto model = conductor.resistance_model;
+  if (model == itf::WireResistanceModel::kNone) {
     return 0.0;
   }
 
@@ -81,10 +81,10 @@ ProcessResult<double> evaluateWireResistance(Database& database, CornerData& cor
         continue;
       }
       had_active_overlap = true;
-      const auto value = conductor.get_thickness_polynomial()
-                             ? integrateWireResistance(conductor, drawn, segment, sub_lo, sub_hi, corner_data.get_tmpr(),
+      const auto value = conductor.thickness_polynomial
+                             ? process::integrateWireResistance(conductor, drawn, segment, sub_lo, sub_hi, corner_data.get_tmpr(),
                                                        corner_data.get_global_tmpr(), model)
-                             : evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, sub_hi - sub_lo,
+                             : process::evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, sub_hi - sub_lo,
                                                                   corner_data.get_tmpr(), corner_data.get_global_tmpr(), model);
       if (!value) {
         return value.error;
@@ -93,10 +93,10 @@ ProcessResult<double> evaluateWireResistance(Database& database, CornerData& cor
     }
 
     if (!had_active_overlap) {
-      const auto check_val = conductor.get_thickness_polynomial()
-                                 ? integrateWireResistance(conductor, drawn, segment, overlap_start, overlap_end,
+      const auto check_val = conductor.thickness_polynomial
+                                 ? process::integrateWireResistance(conductor, drawn, segment, overlap_start, overlap_end,
                                                            corner_data.get_tmpr(), corner_data.get_global_tmpr(), model)
-                                 : evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, overlap_end - overlap_start,
+                                 : process::evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, overlap_end - overlap_start,
                                                                       corner_data.get_tmpr(), corner_data.get_global_tmpr(), model);
       if (!check_val) {
         return check_val.error;
@@ -104,16 +104,16 @@ ProcessResult<double> evaluateWireResistance(Database& database, CornerData& cor
       continue;
     }
 
-    auto add_via_pad_spreading = [&](double endpoint_pos) -> ProcessResult<double> {
-      EffectiveWireGeometry pad_geom = segment.geometry;
-      if (conductor.get_thickness_polynomial()) {
-        auto g = evaluateSegmentGeometry(conductor, drawn, segment, endpoint_pos, ProcessEffectType::kResistance);
+    auto add_via_pad_spreading = [&](double endpoint_pos) -> process::Result<double> {
+      process::EffectiveWireGeometry pad_geom = segment.geometry;
+      if (conductor.thickness_polynomial) {
+        auto g = process::evaluateSegmentGeometry(conductor, drawn, segment, endpoint_pos, itf::EffectDomain::kResistance);
         if (!g) {
           return g.error;
         }
         pad_geom = *g;
       }
-      return evaluateWireResistanceFromGeometry(conductor, drawn, pad_geom, kViaLandingSquares * pad_geom.width,
+      return process::evaluateWireResistanceFromGeometry(conductor, drawn, pad_geom, kViaLandingSquares * pad_geom.width,
                                                 corner_data.get_tmpr(), corner_data.get_global_tmpr(), model);
     };
 
@@ -141,7 +141,7 @@ ProcessResult<double> evaluateWireResistance(Database& database, CornerData& cor
   return resistance;
 }
 
-ProcessResult<double> evaluateViaResistanceNative(Database& database, CornerData& corner_data, const ProcessVia& via, TopoEdge& edge)
+process::Result<double> evaluateViaResistanceNative(Database& database, CornerData& corner_data, const itf::Via& via, TopoEdge& edge)
 {
   const double micron_per_dbu = 1.0 / database.get_layout_data().get_dbu_per_micron();
   GTLRectInt& via_shape = edge.get_shape();
@@ -149,7 +149,7 @@ ProcessResult<double> evaluateViaResistanceNative(Database& database, CornerData
   const double y_span = (RCXUTIL.maxY(via_shape) - RCXUTIL.minY(via_shape)) * micron_per_dbu;
   const double length = std::max(x_span, y_span) * corner_data.get_half_node_scale_factor();
   const double width = std::min(x_span, y_span) * corner_data.get_half_node_scale_factor();
-  return evaluateViaResistance(via, width, length, corner_data.get_tmpr(), corner_data.get_global_tmpr());
+  return process::evaluateViaResistance(via, width, length, corner_data.get_tmpr(), corner_data.get_global_tmpr());
 }
 
 std::string extractNetResistance(Database& database, int32_t corner_idx, int32_t net_idx)
@@ -168,7 +168,7 @@ std::string extractNetResistance(Database& database, int32_t corner_idx, int32_t
       continue;
     }
     if (edge.get_is_via()) {
-      const ProcessVia* via = findProcessVia(corner_data, layer_table, edge.get_layer_idx());
+      const itf::Via* via = findProcessVia(corner_data, layer_table, edge.get_layer_idx());
       if (!via) {
         return "missing via process binding for design layer " + std::to_string(edge.get_layer_idx());
       }
@@ -180,7 +180,7 @@ std::string extractNetResistance(Database& database, int32_t corner_idx, int32_t
       continue;
     }
 
-    const ProcessConductor* conductor = findProcessConductor(corner_data, layer_table, edge.get_layer_idx());
+    const itf::Conductor* conductor = findProcessConductor(corner_data, layer_table, edge.get_layer_idx());
     if (!conductor) {
       return "missing conductor process binding for design layer " + std::to_string(edge.get_layer_idx());
     }

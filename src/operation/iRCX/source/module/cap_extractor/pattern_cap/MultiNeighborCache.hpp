@@ -17,8 +17,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -26,18 +24,12 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "CapResponseEvaluator.hpp"
 #include "FiniteNeighbors.hpp"
-#include "FinitePatternTable.hpp"
-#include "LayerTable.hpp"
-#include "PatternCapConfig.hpp"
-#include "PatternCapacitanceTable.hpp"
-#include "ProcessBinding.hpp"
 #include "RankedNeighbors.hpp"
 #include "TopoPool.hpp"
 
@@ -91,56 +83,18 @@ class MultiNeighborCache
 
   std::vector<Entry> entries_;
   std::unordered_map<const TopoEdge*, std::size_t> entry_ids_;
-  std::atomic<std::int64_t> spans_{0}, total_dbu_{0}, duplicate_dbu_{0}, overlap_spans_{0}, overlap_dbu_{0},
-      field_fallback_spans_{0}, field_fallback_dbu_{0};
   std::map<std::pair<int32_t, bool>, LayerIndex> index_;
-  std::unordered_map<int32_t, std::string> design_names_;
   std::unordered_map<int32_t, int> design_ordinals_;
   std::unordered_map<int, int32_t> ordinal_to_design_;
-  int rank_ = 1;
-  bool shielded_xlayer_ = true;
-  bool full_shield_xlayer_ = true;
-  std::shared_ptr<const PatternCapLibrary> library_;
-  std::shared_ptr<const FinitePatternLibrary> finite_library_;
-  LayerTable* layers_ = nullptr;
-  std::atomic<std::int64_t> finite_dbu_{0}, multiple_finite_dbu_{0};
-  mutable std::array<std::atomic<std::int64_t>, 3> finite_queries_{}, finite_query_dbu_{};
-  mutable std::array<std::atomic<std::int64_t>, 3> library_queries_{};
-  mutable std::array<std::atomic<std::int64_t>, 3> library_dbu_{};
-
   static std::size_t ownerId(const TopoEdge& e)
   {
     return e.get_is_special_net() ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(e.get_net_idx());
-  }
-
-  std::string designName(int32_t lid) const
-  {
-    const auto it = design_names_.find(lid);
-    return it == design_names_.end() ? std::string{} : it->second;
   }
 
   int designOrdinal(int32_t lid) const
   {
     const auto it = design_ordinals_.find(lid);
     return it == design_ordinals_.end() ? 0 : it->second;
-  }
-
-  std::string processNameForDesign(int32_t lid) const
-  {
-    if (!layers_) return {};
-    const auto* p = findProcessLayerName(*layers_, lid);
-    return p ? *p : std::string{};
-  }
-
-  int32_t processNameToDesignId(const std::string& proc_name) const
-  {
-    if (!layers_) return -1;
-    const auto& p2d = layers_->get_process_name_to_design_name_map();
-    const auto it_d = p2d.find(proc_name);
-    if (it_d == p2d.end()) return -1;
-    const auto& d2i = layers_->get_design_name_to_idx_map();
-    const auto it_i = d2i.find(it_d->second);
-    return it_i == d2i.end() ? -1 : it_i->second;
   }
 
   template <typename Fn>
@@ -170,14 +124,21 @@ class MultiNeighborCache
   }
 
  public:
+  enum class PieceKind : std::uint8_t
+  {
+    kNormal = 0,
+    kZero = 1,
+    kFallback = 2,
+  };
+
   struct Piece
   {
     std::int64_t lo, hi;
-    std::vector<const TopoEdge*> neighbors;
-    std::string key;
-    std::size_t nleft = 0;
+    PieceKind kind = PieceKind::kNormal;
+    const TopoEdge* left = nullptr;
+    const TopoEdge* right = nullptr;
     const TopoEdge* finite = nullptr;
-    std::string finite_key;
+    CapResponseEvaluator::PieceGeometry geom{};
   };
 
   struct CrossPartner
@@ -185,13 +146,13 @@ class MultiNeighborCache
     const TopoEdge* edge;
     std::int64_t lo, hi;
     double gap_um;
-    std::string pair;
+    double abs_offset_um;
     int span;
     int signed_span = 0;
     double unshielded = 1.0;
   };
 
-  MultiNeighborCache(TopoPool& pool, LayerTable* layers) : layers_(layers)
+  explicit MultiNeighborCache(TopoPool& pool)
   {
     namespace gtl = boost::polygon;
     const std::size_t total_est = pool.get_edge_pool().size() + pool.get_special_edge_pool().size();
@@ -264,16 +225,6 @@ class MultiNeighborCache
       }
       index_.emplace(key, std::move(lidx));
     }
-
-    if (layers_) {
-      std::vector<int32_t> sorted_lids;
-      for (const auto& [lid, nm] : layers_->get_design_idx_to_name_map()) {
-        design_names_[lid] = nm;
-        if (lid > 0) sorted_lids.push_back(lid);
-      }
-      std::sort(sorted_lids.begin(), sorted_lids.end());
-      setLayerOrder(sorted_lids);
-    }
   }
 
   // Assign physical bottom-to-top 1-based ordinals from FieldStack z-order (works cleanly
@@ -291,32 +242,13 @@ class MultiNeighborCache
     }
   }
 
-  void bindCorner(const PatternCapConfig& cfg, std::shared_ptr<const PatternCapLibrary> base_lib,
-                  std::shared_ptr<const FinitePatternLibrary> finite_lib)
+  int32_t layerAtSpan(int32_t base_lid, int signed_span) const
   {
-    if (!base_lib) {
-      throw std::runtime_error("missing base PatternCapLibrary");
-    }
-    if (cfg.multi_rank < 1 || cfg.multi_rank > 3) {
-      throw std::runtime_error("invalid multi_rank: must be in [1, 3]");
-    }
-    if (finite_lib && base_lib->separatedCrossing() != finite_lib->separatedCrossing()) {
-      throw std::runtime_error("base and finite tables use different crossing-component formats");
-    }
-    rank_ = cfg.multi_rank;
-    shielded_xlayer_ = cfg.xlayer_shielded;
-    full_shield_xlayer_ = (cfg.xlayer_shield_mode == "full");
-    library_ = std::move(base_lib);
-    finite_library_ = std::move(finite_lib);
+    const int mo = designOrdinal(base_lid);
+    if (mo == 0) return -1;
+    const auto it = ordinal_to_design_.find(mo + signed_span);
+    return it == ordinal_to_design_.end() ? -1 : it->second;
   }
-
-  void recordFieldFallback(std::int64_t length)
-  {
-    ++field_fallback_spans_;
-    field_fallback_dbu_ += length;
-  }
-
-  bool separatedCrossing() const { return library_ && library_->separatedCrossing(); }
 
   std::vector<CrossPartner> crossLayerPartners(const TopoEdge& master, std::int64_t lo, std::int64_t hi,
                                                double micron_per_dbu, int min_span, int max_span,
@@ -324,10 +256,8 @@ class MultiNeighborCache
   {
     namespace gtl = boost::polygon;
     std::vector<CrossPartner> out;
-    if (!layers_ || micron_per_dbu <= 0.0) return out;
-    const bool shielded = shielded_xlayer_;
+    if (micron_per_dbu <= 0.0) return out;
 
-    const std::string mname = designName(master.get_layer_idx());
     const int mo = designOrdinal(master.get_layer_idx());
     if (mo == 0) return out;
 
@@ -379,40 +309,32 @@ class MultiNeighborCache
       if (oo == 0) continue;
       const int d = (oo > mo) ? (oo - mo) : (mo - oo);
       if (d < min_span || d > max_span) continue;
-      const std::string oname = designName(key.first);
-      const std::string pair = (oo > mo) ? (mname + "-" + oname) : (oname + "-" + mname);
 
       forEachInWindow(idx, center, c_hspan, lo, hi, [&](const BucketItem& item) {
         if (item.lo >= hi || item.hi <= lo) return;
         const double gap = std::max({0.0, static_cast<double>(mx0 - item.x1) * micron_per_dbu,
                                      static_cast<double>(item.x0 - mx1) * micron_per_dbu});
         if (gap > max_gap) return;
-        if (shielded && gap <= 0.0) return;
         const std::int64_t a = std::max<std::int64_t>(lo, item.lo);
         const std::int64_t b = std::min<std::int64_t>(hi, item.hi);
         if (b <= a) return;
         const auto& e = entries_[item.id];
         if (e.edge == &master || e.owner == m_owner) return;
         double unsh = 1.0;
-        if (shielded) {
-          if (full_shield_xlayer_) {
-            const std::int64_t m_lo = (item.x1 <= mx0) ? item.x0 : mx1;
-            const std::int64_t m_hi = (item.x1 <= mx0) ? mx0 : item.x1;
-            const std::int64_t o_lo = (item.x1 <= mx0) ? item.x1 : mx0;
-            const std::int64_t o_hi = (item.x1 <= mx0) ? mx1 : item.x0;
-            const double c_m = sameLayerClear(m_idx, m_lo, m_hi, a, b, &master, e.edge);
-            const double c_o = sameLayerClear(idx, o_lo, o_hi, a, b, &master, e.edge);
-            unsh = c_m * c_o;
-          } else {
-            const std::int64_t gx0 = (item.x1 <= mx0) ? item.x1 : mx1;
-            const std::int64_t gx1 = (item.x1 <= mx0) ? mx0 : item.x0;
-            const double c_m = sameLayerClear(m_idx, gx0, gx1, a, b, &master, e.edge);
-            const double c_o = sameLayerClear(idx, gx0, gx1, a, b, &master, e.edge);
-            unsh = c_m * c_o;
-          }
+        if (gap > 0.0) {
+          const std::int64_t m_lo = (item.x1 <= mx0) ? item.x0 : mx1;
+          const std::int64_t m_hi = (item.x1 <= mx0) ? mx0 : item.x1;
+          const std::int64_t o_lo = (item.x1 <= mx0) ? item.x1 : mx0;
+          const std::int64_t o_hi = (item.x1 <= mx0) ? mx1 : item.x0;
+          const double c_m = sameLayerClear(m_idx, m_lo, m_hi, a, b, &master, e.edge);
+          const double c_o = sameLayerClear(idx, o_lo, o_hi, a, b, &master, e.edge);
+          unsh = c_m * c_o;
           if (unsh <= 0.0) return;
         }
-        out.push_back({e.edge, a, b, gap, pair, d, oo - mo, unsh});
+        const double abs_off =
+            0.5 * std::abs(static_cast<double>((std::int64_t(item.x0) + std::int64_t(item.x1)) - (mx0 + mx1))) *
+            micron_per_dbu;
+        out.push_back({e.edge, a, b, gap, abs_off, d, oo - mo, unsh});
       });
     }
     return out;
@@ -422,7 +344,8 @@ class MultiNeighborCache
                           double micron_per_dbu, int span,
                           const std::unordered_map<int32_t, std::int64_t>* etch_delta_dbu = nullptr) const
   {
-    if (!layers_ || micron_per_dbu <= 0.0 || hi <= lo) return 0.0;
+    namespace gtl = boost::polygon;
+    if (micron_per_dbu <= 0.0 || hi <= lo) return 0.0;
     const int mo = designOrdinal(master.get_layer_idx());
     if (mo == 0) return 0.0;
     const int target = mo + span;
@@ -435,8 +358,10 @@ class MultiNeighborCache
     const auto found = index_.find({tid, !m_horz});
     if (found == index_.end()) return 0.0;
 
-    const std::int64_t lo_c = std::min(master.get_line_segment().get_coord(), partner.get_line_segment().get_coord());
-    const std::int64_t hi_c = std::max(master.get_line_segment().get_coord(), partner.get_line_segment().get_coord());
+    const auto& mr = master.get_shape();
+    const auto& pr = partner.get_shape();
+    const std::int64_t lo_c = std::min(m_horz ? gtl::yl(mr) : gtl::xl(mr), m_horz ? gtl::yl(pr) : gtl::xl(pr));
+    const std::int64_t hi_c = std::max(m_horz ? gtl::yh(mr) : gtl::xh(mr), m_horz ? gtl::yh(pr) : gtl::xh(pr));
     const double corridor = static_cast<double>(hi_c - lo_c);
     if (corridor <= 0.0) return 0.0;
 
@@ -480,131 +405,17 @@ class MultiNeighborCache
     return std::min(1.0, cov / static_cast<double>(hi - lo));
   }
 
-  double layerCoverage(const TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu, int span,
-                       const std::unordered_map<int32_t, std::int64_t>* etch_delta_dbu = nullptr) const
-  {
-    if (!layers_ || micron_per_dbu <= 0.0 || hi <= lo) return 0.0;
-    const int mo = designOrdinal(master.get_layer_idx());
-    if (mo == 0) return 0.0;
-    const int target = mo + span;
-    if (target < 1) return 0.0;
-    const auto it_tid = ordinal_to_design_.find(target);
-    if (it_tid == ordinal_to_design_.end()) return 0.0;
-    return layerCoverageForDesignId(master, lo, hi, micron_per_dbu, it_tid->second, etch_delta_dbu);
-  }
-
-  double layerCoverageForDesignId(const TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu,
-                                  int32_t tid,
-                                  const std::unordered_map<int32_t, std::int64_t>* etch_delta_dbu = nullptr) const
-  {
-    namespace gtl = boost::polygon;
-    if (!layers_ || micron_per_dbu <= 0.0 || hi <= lo || tid <= 0) return 0.0;
-
-    std::int64_t d_etch = 0;
-    if (etch_delta_dbu) {
-      if (auto it_e = etch_delta_dbu->find(tid); it_e != etch_delta_dbu->end()) d_etch = it_e->second;
-    }
-
-    const bool m_horz = master.get_line_segment().get_is_horizontal();
-    const double my = static_cast<double>(master.get_line_segment().get_coord());
-    const auto& mr = master.get_shape();
-    const std::int64_t mx0 = m_horz ? gtl::yl(mr) : gtl::xl(mr);
-    const std::int64_t mx1 = m_horz ? gtl::yh(mr) : gtl::xh(mr);
-    std::vector<std::pair<std::int64_t, std::int64_t>> bands;
-
-    if (const auto found = index_.find({tid, !m_horz}); found != index_.end()) {
-      const double c_mid = 0.5 * (static_cast<double>(lo) + static_cast<double>(hi));
-      const double c_half = 0.5 * (static_cast<double>(hi) - static_cast<double>(lo)) +
-                            static_cast<double>(std::max<std::int64_t>(0, d_etch));
-      forEachInWindow(found->second, c_mid, c_half, mx0, mx1, [&](const BucketItem& e) {
-        if (!(e.lo <= mx1 && mx0 <= e.hi)) return;
-        const auto half = std::max<std::int64_t>(1, (std::int64_t(e.x1) - std::int64_t(e.x0)) / 2 + d_etch);
-        const std::int64_t c = static_cast<std::int64_t>(e.coord);
-        const auto a = std::max<std::int64_t>(lo, c - half);
-        const auto b = std::min<std::int64_t>(hi, c + half);
-        if (b > a) bands.emplace_back(a, b);
-      });
-    }
-    if (const auto found = index_.find({tid, m_horz}); found != index_.end()) {
-      const double half_m = static_cast<double>(mx1 - mx0) * 0.5 +
-                            static_cast<double>(std::max<std::int64_t>(0, d_etch));
-      forEachInWindow(found->second, my, half_m, lo, hi, [&](const BucketItem& e) {
-        std::int64_t ex0 = std::int64_t(e.x0) - d_etch;
-        std::int64_t ex1 = std::int64_t(e.x1) + d_etch;
-        if (ex1 <= ex0) {
-          const std::int64_t mid = (std::int64_t(e.x0) + std::int64_t(e.x1)) / 2;
-          ex0 = mid;
-          ex1 = mid + 1;
-        }
-        if (ex1 < mx0 || ex0 > mx1) return;
-        const auto a = std::max<std::int64_t>(lo, e.lo);
-        const auto b = std::min<std::int64_t>(hi, e.hi);
-        if (b > a) bands.emplace_back(a, b);
-      });
-    }
-    if (bands.empty()) return 0.0;
-    std::sort(bands.begin(), bands.end());
-    std::int64_t cov = 0, cs = bands[0].first, ce = bands[0].second;
-    for (std::size_t i = 1; i < bands.size(); ++i) {
-      if (bands[i].first > ce) {
-        cov += ce - cs;
-        cs = bands[i].first;
-        ce = bands[i].second;
-      } else {
-        ce = std::max(ce, bands[i].second);
-      }
-    }
-    cov += ce - cs;
-    return std::min(1.0, static_cast<double>(cov) / static_cast<double>(hi - lo));
-  }
-
-  std::vector<double> caps(const std::string& key, std::int64_t length = 0) const
-  {
-    static const std::vector<double> zero{0.0}, fallback{};
-    if (key == "__ZERO") return zero;
-    if (key == "__FALLBACK") return fallback;
-    if (library_) {
-      auto result = library_->query(key);
-      const auto status = static_cast<std::size_t>(result.status);
-      library_queries_[status].fetch_add(1, std::memory_order_relaxed);
-      library_dbu_[status].fetch_add(length, std::memory_order_relaxed);
-      return std::move(result.caps);
-    }
-    throw std::runtime_error("capacitance table not initialized");
-  }
-
-  std::vector<double> caps(const Piece& part) const
-  {
-    auto result = caps(part.key, part.hi - part.lo);
-    if (result.empty() || !part.finite) return result;
-    auto correction = finite_library_->query(part.finite_key);
-    const auto status = static_cast<std::size_t>(correction.status);
-    finite_queries_[status].fetch_add(1, std::memory_order_relaxed);
-    finite_query_dbu_[status].fetch_add(part.hi - part.lo, std::memory_order_relaxed);
-    if (correction.status != TableStatus::ok) {
-      result.push_back(0.0);
-      return result;
-    }
-    if (correction.caps.size() != result.size() + 1) {
-      throw std::runtime_error("finite correction count mismatch");
-    }
-    for (std::size_t i = 0; i < result.size(); ++i) result[i] *= correction.caps[i];
-    result.push_back(correction.caps.back());
-    return result;
-  }
-
   std::vector<Piece> pieces(const TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu,
-                            const std::string& layer, const std::string& below, const std::string& above)
+                            int32_t below_lid, int32_t above_lid, const CapResponseEvaluator& evaluator) const
   {
     namespace gtl = boost::polygon;
-    spans_.fetch_add(1, std::memory_order_relaxed);
-    total_dbu_.fetch_add(hi - lo, std::memory_order_relaxed);
     const auto& r = master.get_shape();
     const bool m_horz = master.get_line_segment().get_is_horizontal();
     const std::int64_t mx0 = m_horz ? gtl::yl(r) : gtl::xl(r);
     const std::int64_t mx1 = m_horz ? gtl::yh(r) : gtl::xh(r);
     const auto& idx = index_.at({master.get_layer_idx(), m_horz});
-    const double range = 8.0 / micron_per_dbu;
+    const double win_um = evaluator.lateralWindowUm();
+    const double range = win_um / micron_per_dbu;
     const double center = static_cast<double>(master.get_line_segment().get_coord());
     const double c_hspan = range + static_cast<double>(mx1 - mx0) * 0.5;
 
@@ -640,8 +451,28 @@ class MultiNeighborCache
         if (!(side_mask & (1 << side))) return;
         const double gap = static_cast<double>(side == 0 ? mx0 - item.x1 : item.x0 - mx1);
         if (gap > r_limit) return;
-        sides[side].push_back({item.lo, item.hi, item.id, entries_[item.id].owner, item.x0, item.x1});
+        sides[side].push_back({item.lo, item.hi, item.id, item.x0, item.x1});
       });
+      if (const auto p_it = index_.find({master.get_layer_idx(), !m_horz}); p_it != index_.end()) {
+        const double lon_mid = 0.5 * static_cast<double>(lo + hi);
+        const double lon_half = 0.5 * static_cast<double>(hi - lo);
+        const std::int64_t t_lo = mx0 - static_cast<std::int64_t>(std::ceil(r_limit));
+        const std::int64_t t_hi = mx1 + static_cast<std::int64_t>(std::ceil(r_limit));
+        forEachInWindow(p_it->second, lon_mid, lon_half, t_lo, t_hi, [&](const BucketItem& item) {
+          if (item.id == master_id) return;
+          const std::int64_t p_lo = item.x0;
+          const std::int64_t p_hi = item.x1;
+          if (p_lo >= hi || p_hi <= lo) return;
+          const std::int64_t p_x0 = item.lo;
+          const std::int64_t p_x1 = item.hi;
+          // Strictly non-touching perpendicular segments act as lateral shields and sidewall targets.
+          const int side = p_x1 < mx0 ? 0 : (p_x0 > mx1 ? 1 : -1);
+          if (side < 0 || !(side_mask & (1 << side))) return;
+          const double gap = static_cast<double>(side == 0 ? mx0 - p_x1 : p_x0 - mx1);
+          if (gap > r_limit) return;
+          sides[side].push_back({p_lo, p_hi, item.id, p_x0, p_x1});
+        });
+      }
     };
 
     auto build_side = [&](int s) -> std::vector<RankedRun> {
@@ -654,57 +485,25 @@ class MultiNeighborCache
           return a.x0 != b.x0 ? a.x0 < b.x0 : a.id < b.id;
         });
       }
-      return rankedRuns(lo, hi, sides[s], static_cast<std::size_t>(rank_));
+      return rankedRuns(lo, hi, sides[s]);
     };
 
-    std::vector<RankedRun> left, right;
-    if (rank_ == 1) {
-      const double fast_range = std::min(range, 1.0 / micron_per_dbu);
-      collect_within(fast_range, 3, true);
-      left = build_side(0);
-      right = build_side(1);
-      auto fully_covered = [](const std::vector<RankedRun>& runs) {
-        for (const auto& rr : runs) {
-          if (rr.ids.empty()) return false;
-        }
-        return !runs.empty();
-      };
-      const int missing = (!fully_covered(left) ? 1 : 0) | (!fully_covered(right) ? 2 : 0);
-      if (missing != 0) {
-        collect_within(range, missing, false);
-        if (missing & 1) left = build_side(0);
-        if (missing & 2) right = build_side(1);
+    const double fast_range = std::min(range, 1.0 / micron_per_dbu);
+    collect_within(fast_range, 3, true);
+    std::vector<RankedRun> left = build_side(0);
+    std::vector<RankedRun> right = build_side(1);
+    auto fully_covered = [](const std::vector<RankedRun>& runs) {
+      for (const auto& rr : runs) {
+        if (rr.id == kNoNeighbor) return false;
       }
-    } else {
-      collect_within(range, 3, true);
-      left = build_side(0);
-      right = build_side(1);
-    }
-
-    if (overlap) {
-      overlap_spans_.fetch_add(1, std::memory_order_relaxed);
-      overlap_dbu_.fetch_add(hi - lo, std::memory_order_relaxed);
-    }
-
-    auto append_int = [](std::string& dst, std::int64_t v) {
-      char buf[32];
-      auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-      (void) ec;
-      dst.push_back(' ');
-      dst.append(buf, ptr);
+      return !runs.empty();
     };
-
-    const std::int64_t inv_scale_2x = 2 * std::llround(1.0 / micron_per_dbu);
-    const std::string_view abv_sv = above.empty() ? std::string_view("-") : std::string_view(above);
-    std::string prefix;
-    prefix.reserve(layer.size() + below.size() + abv_sv.size() + 48);
-    prefix.append(layer);
-    prefix.push_back(' ');
-    prefix.append(below);
-    prefix.push_back(' ');
-    prefix.append(abv_sv);
-    append_int(prefix, inv_scale_2x);
-    append_int(prefix, 2 * (mx1 - mx0));
+    const int missing = (!fully_covered(left) ? 1 : 0) | (!fully_covered(right) ? 2 : 0);
+    if (missing != 0) {
+      collect_within(range, missing, false);
+      if (missing & 1) left = build_side(0);
+      if (missing & 2) right = build_side(1);
+    }
 
     std::vector<Piece> out;
     out.reserve(left.size() + right.size());
@@ -713,33 +512,24 @@ class MultiNeighborCache
       const auto a = std::max(left[i].lo, right[j].lo);
       const auto b = std::min(left[i].hi, right[j].hi);
       if (a < b) {
-        Piece piece{a, b, {}, {}, 0, nullptr, {}};
-        piece.nleft = left[i].ids.size();
-        piece.neighbors.reserve(left[i].ids.size() + right[j].ids.size());
-        if (overlap) {
-          for (auto id : left[i].ids) piece.neighbors.push_back(entries_[id].edge);
-          for (auto id : right[j].ids) piece.neighbors.push_back(entries_[id].edge);
-          piece.key = "__FALLBACK";
-        } else {
-          std::string key;
-          key.reserve(prefix.size() + 64);
-          key.append(prefix);
-          append_int(key, static_cast<std::int64_t>(left[i].ids.size()));
-          append_int(key, static_cast<std::int64_t>(right[j].ids.size()));
-          for (auto id : left[i].ids) {
-            const auto& e = entries_[id];
-            append_int(key, 2 * e.x0 - (mx0 + mx1));
-            append_int(key, 2 * e.x1 - (mx0 + mx1));
-            piece.neighbors.push_back(e.edge);
-          }
-          for (auto id : right[j].ids) {
-            const auto& e = entries_[id];
-            append_int(key, 2 * e.x0 - (mx0 + mx1));
-            append_int(key, 2 * e.x1 - (mx0 + mx1));
-            piece.neighbors.push_back(e.edge);
-          }
-          piece.key = std::move(key);
-        }
+        Piece piece{a, b};
+        piece.kind = overlap ? PieceKind::kFallback : PieceKind::kNormal;
+        piece.geom.master_lid = master.get_layer_idx();
+        piece.geom.below_lid = below_lid;
+        piece.geom.above_lid = above_lid;
+        piece.geom.master_width_um = static_cast<double>(mx1 - mx0) * micron_per_dbu;
+        auto bind = [&](std::size_t id, bool low) {
+          if (id == kNoNeighbor) return;
+          const auto& entry = entries_[id];
+          (low ? piece.left : piece.right) = entry.edge;
+          const bool parallel = entry.edge->get_line_segment().get_is_horizontal() == m_horz;
+          const auto x0 = parallel ? entry.x0 : entry.lo;
+          const auto x1 = parallel ? entry.x1 : entry.hi;
+          (low ? piece.geom.left : piece.geom.right) = signoff::LateralNeighbor{
+              static_cast<double>(x1 - x0) * micron_per_dbu, static_cast<double>(low ? mx0 - x1 : x0 - mx1) * micron_per_dbu};
+        };
+        bind(left[i].id, true);
+        bind(right[j].id, false);
         out.push_back(std::move(piece));
       }
       const auto end = std::min(left[i].hi, right[j].hi);
@@ -757,7 +547,6 @@ class MultiNeighborCache
           merged.push_back(m);
         }
       }
-      for (auto m : merged) duplicate_dbu_.fetch_add(m.second - m.first, std::memory_order_relaxed);
       std::vector<Piece> owned;
       for (const auto& part : out) {
         auto cursor = part.lo;
@@ -771,68 +560,58 @@ class MultiNeighborCache
             copy.hi = a;
             owned.push_back(std::move(copy));
           }
-          owned.push_back({a, b, {}, "__ZERO", 0, nullptr, {}});
+          owned.push_back({a, b, PieceKind::kZero});
           cursor = b;
         }
         if (cursor < part.hi) {
           auto copy = part;
           copy.lo = cursor;
+          copy.hi = part.hi;
           owned.push_back(std::move(copy));
         }
       }
       out = std::move(owned);
     }
 
-    if (finite_library_) {
-      std::vector<FiniteItem> candidates;
-      for (const auto& [name, height] : finite_library_->adjacent(layer, below, above)) {
-        const int32_t layer_id = processNameToDesignId(name);
-        if (layer_id <= 0) continue;
-        const auto found = index_.find({layer_id, m_horz});
-        if (found == index_.end()) continue;
-        forEachInWindow(found->second, center, c_hspan, lo, hi, [&](const BucketItem& item) {
-          if (item.lo >= hi || item.hi <= lo) return;
-          const double gap = static_cast<double>(std::max({std::int64_t(0), mx0 - item.x1, item.x0 - mx1}));
-          if (gap > range) return;
-          candidates.push_back({item.lo, item.hi, item.id, entries_[item.id].owner, static_cast<std::size_t>(layer_id),
-                                item.x0, item.x1, gap, height});
-        });
-      }
-      const auto runs = finiteRuns(lo, hi, candidates);
-      std::vector<Piece> split;
-      std::size_t pi = 0, rj = 0;
-      while (pi < out.size() && rj < runs.size()) {
-        const auto& rn = runs[rj];
-        const auto a = std::max(out[pi].lo, rn.lo);
-        const auto b = std::min(out[pi].hi, rn.hi);
-        if (a < b) {
-          auto part = out[pi];
-          part.lo = a;
-          part.hi = b;
-          if (rn.id != kNoFiniteNeighbor && part.key != "__ZERO" && part.key != "__FALLBACK") {
-            const auto& e = entries_[rn.id];
-            part.finite = e.edge;
-            const std::string fname = processNameForDesign(e.edge->get_layer_idx());
-            std::string fkey;
-            fkey.reserve(part.key.size() + fname.size() + 48);
-            fkey.append(part.key);
-            fkey.append(" | ");
-            fkey.append(fname);
-            append_int(fkey, inv_scale_2x);
-            append_int(fkey, 2 * e.x0 - (mx0 + mx1));
-            append_int(fkey, 2 * e.x1 - (mx0 + mx1));
-            part.finite_key = std::move(fkey);
-            finite_dbu_.fetch_add(b - a, std::memory_order_relaxed);
-            if (rn.count > 1) multiple_finite_dbu_.fetch_add(b - a, std::memory_order_relaxed);
-          }
-          split.push_back(std::move(part));
-        }
-        const auto end = std::min(out[pi].hi, rn.hi);
-        if (out[pi].hi == end) ++pi;
-        if (rn.hi == end) ++rj;
-      }
-      out = std::move(split);
+    std::vector<FiniteItem> candidates;
+    const auto adj_layers = evaluator.adjacentFiniteLayers(master.get_layer_idx(), below_lid, above_lid);
+    for (const auto& [layer_id, height] : adj_layers) {
+      const auto found = index_.find({layer_id, m_horz});
+      if (found == index_.end()) continue;
+      forEachInWindow(found->second, center, c_hspan, lo, hi, [&](const BucketItem& item) {
+        if (item.lo >= hi || item.hi <= lo) return;
+        const double gap = static_cast<double>(std::max({std::int64_t(0), mx0 - item.x1, item.x0 - mx1}));
+        if (gap > range) return;
+        candidates.push_back({item.lo, item.hi, item.id, entries_[item.id].owner, static_cast<std::size_t>(layer_id),
+                              item.x0, item.x1, gap, height});
+      });
     }
+    const auto runs = finiteRuns(lo, hi, candidates);
+    std::vector<Piece> split;
+    std::size_t pi = 0, rj = 0;
+    while (pi < out.size() && rj < runs.size()) {
+      const auto& rn = runs[rj];
+      const auto a = std::max(out[pi].lo, rn.lo);
+      const auto b = std::min(out[pi].hi, rn.hi);
+      if (a < b) {
+        auto part = out[pi];
+        part.lo = a;
+        part.hi = b;
+        if (rn.id != kNoFiniteNeighbor && part.kind == PieceKind::kNormal) {
+          const auto& e = entries_[rn.id];
+          part.finite = e.edge;
+          part.geom.finite_lid = e.edge->get_layer_idx();
+          part.geom.finite_width_um = static_cast<double>(e.x1 - e.x0) * micron_per_dbu;
+          part.geom.finite_offset_um =
+              0.5 * static_cast<double>((e.x0 + e.x1) - (mx0 + mx1)) * micron_per_dbu;
+        }
+        split.push_back(std::move(part));
+      }
+      const auto end = std::min(out[pi].hi, rn.hi);
+      if (out[pi].hi == end) ++pi;
+      if (rn.hi == end) ++rj;
+    }
+    out = std::move(split);
     return out;
   }
 };
