@@ -130,6 +130,8 @@ void markSourceNodeId(NetGrid& net_grid, NetBuildScratch& scratch, std::size_t n
 Point projectOntoWireCenterline(const WireSegment& segment, Point pt);
 bool isPointOnWireSegment(const WireSegment& segment, Point pt);
 bool wireIntersectionPoint(const WireSegment& first, const WireSegment& second, Point& out);
+bool parallelWireAbutmentBridge(const WireSegment& first, const WireSegment& second, Point& out_first,
+                                Point& out_second, int32_t& out_bridge_width);
 bool projectPointToWireSegment(const WireSegment& segment, Point pt, Point& out);
 bool pinWireConnectionPoint(const WireSegment& segment, const PinShape& pin, Point& out);
 bool pinViaLandingOverlaps(const PhysicalVia& via, int32_t layer_id, const PinShape& pin);

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -28,18 +29,78 @@ Point projectOntoWireCenterline(const WireSegment& segment, Point pt)
 
 bool isPointOnWireSegment(const WireSegment& segment, Point pt)
 {
-  const int64_t half_width = segment.width / 2;
+  const int64_t lo_half = segment.width / 2;
+  const int64_t hi_half = (static_cast<int64_t>(segment.width) + 1) / 2;
   const int64_t min_x = std::min(segment.start.x, segment.end.x);
   const int64_t max_x = std::max(segment.start.x, segment.end.x);
   const int64_t min_y = std::min(segment.start.y, segment.end.y);
   const int64_t max_y = std::max(segment.start.y, segment.end.y);
   if (segment.start.y == segment.end.y) {
-    return min_x <= pt.x && pt.x <= max_x && std::abs(static_cast<int64_t>(pt.y) - segment.start.y) <= half_width;
+    return min_x <= pt.x && pt.x <= max_x
+           && static_cast<int64_t>(segment.start.y) - lo_half <= pt.y
+           && pt.y <= static_cast<int64_t>(segment.start.y) + hi_half;
   }
   if (segment.start.x == segment.end.x) {
-    return min_y <= pt.y && pt.y <= max_y && std::abs(static_cast<int64_t>(pt.x) - segment.start.x) <= half_width;
+    return min_y <= pt.y && pt.y <= max_y
+           && static_cast<int64_t>(segment.start.x) - lo_half <= pt.x
+           && pt.x <= static_cast<int64_t>(segment.start.x) + hi_half;
   }
   throw std::runtime_error("The power wire segment is oblique!");
+}
+
+bool parallelWireAbutmentBridge(const WireSegment& first, const WireSegment& second, Point& out_first,
+                                Point& out_second, int32_t& out_bridge_width)
+{
+  const bool first_h = first.start.y == first.end.y;
+  const bool first_v = first.start.x == first.end.x;
+  const bool second_h = second.start.y == second.end.y;
+  const bool second_v = second.start.x == second.end.x;
+  if (!((first_h || first_v) && (second_h || second_v))) {
+    throw std::runtime_error("The power wire segment is oblique!");
+  }
+  if (first_h && second_h && first.start.y != second.start.y) {
+    const int64_t overlap_lo = std::max<int64_t>(std::min(first.start.x, first.end.x), std::min(second.start.x, second.end.x));
+    const int64_t overlap_hi = std::min<int64_t>(std::max(first.start.x, first.end.x), std::max(second.start.x, second.end.x));
+    if (overlap_lo > overlap_hi) {
+      return false;
+    }
+    const int64_t f_lo_y = static_cast<int64_t>(first.start.y) - first.width / 2;
+    const int64_t f_hi_y = static_cast<int64_t>(first.start.y) + (static_cast<int64_t>(first.width) + 1) / 2;
+    const int64_t s_lo_y = static_cast<int64_t>(second.start.y) - second.width / 2;
+    const int64_t s_hi_y = static_cast<int64_t>(second.start.y) + (static_cast<int64_t>(second.width) + 1) / 2;
+    if (f_hi_y < s_lo_y || s_hi_y < f_lo_y) {
+      return false;
+    }
+    const int32_t mid_x = static_cast<int32_t>((overlap_lo + overlap_hi) / 2);
+    out_first = {mid_x, first.start.y};
+    out_second = {mid_x, second.start.y};
+    const int64_t seam = overlap_hi - overlap_lo;
+    out_bridge_width = seam > 0 ? static_cast<int32_t>(std::min<int64_t>(seam, std::numeric_limits<int32_t>::max()))
+                                : std::max(first.width, second.width);
+    return true;
+  }
+  if (first_v && second_v && first.start.x != second.start.x) {
+    const int64_t overlap_lo = std::max<int64_t>(std::min(first.start.y, first.end.y), std::min(second.start.y, second.end.y));
+    const int64_t overlap_hi = std::min<int64_t>(std::max(first.start.y, first.end.y), std::max(second.start.y, second.end.y));
+    if (overlap_lo > overlap_hi) {
+      return false;
+    }
+    const int64_t f_lo_x = static_cast<int64_t>(first.start.x) - first.width / 2;
+    const int64_t f_hi_x = static_cast<int64_t>(first.start.x) + (static_cast<int64_t>(first.width) + 1) / 2;
+    const int64_t s_lo_x = static_cast<int64_t>(second.start.x) - second.width / 2;
+    const int64_t s_hi_x = static_cast<int64_t>(second.start.x) + (static_cast<int64_t>(second.width) + 1) / 2;
+    if (f_hi_x < s_lo_x || s_hi_x < f_lo_x) {
+      return false;
+    }
+    const int32_t mid_y = static_cast<int32_t>((overlap_lo + overlap_hi) / 2);
+    out_first = {first.start.x, mid_y};
+    out_second = {second.start.x, mid_y};
+    const int64_t seam = overlap_hi - overlap_lo;
+    out_bridge_width = seam > 0 ? static_cast<int32_t>(std::min<int64_t>(seam, std::numeric_limits<int32_t>::max()))
+                                : std::max(first.width, second.width);
+    return true;
+  }
+  return false;
 }
 
 bool wireIntersectionPoint(const WireSegment& first, const WireSegment& second, Point& out)
@@ -200,6 +261,24 @@ void addWireEndpointAndIntersectionNodes(const PhysicalNet& phys_net, const Wire
       Point cross;
       if (wireIntersectionPoint(wires[i], wires[j], cross)) {
         tryAttachShared(i, j, cross);
+      }
+      Point pi_abut;
+      Point pj_abut;
+      int32_t abut_width = 0;
+      if (parallelWireAbutmentBridge(wires[i], wires[j], pi_abut, pj_abut, abut_width)) {
+        const std::size_t ni = getOrCreateNode(net_grid, scratch, wires[i].layer_id, pi_abut, false);
+        const std::size_t nj = getOrCreateNode(net_grid, scratch, wires[j].layer_id, pj_abut, false);
+        appendSegmentNode(scratch, i, ni);
+        appendSegmentNode(scratch, j, nj);
+        if (ni != nj) {
+          scratch.transverse_bridges.push_back(TransverseBridge{
+              ni,
+              nj,
+              wires[i].layer_id,
+              wires[i].layer_name,
+              abut_width,
+          });
+        }
       }
     }
   }

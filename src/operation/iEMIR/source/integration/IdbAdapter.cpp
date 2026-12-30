@@ -178,10 +178,39 @@ void wrapWireSegment(Design& design, PhysicalNet& net, idb::IdbSpecialWireSegmen
     wire.layer_name = layer->get_name();
     wire.start = {first->get_x(), first->get_y()};
     wire.end = {second->get_x(), second->get_y()};
-    wire.width = segment->get_route_width();
+    wire.width = segment->get_effective_width();
     wire.em_checkable = true;
     net.wires.push_back(std::move(wire));
   }
+}
+
+void wrapMetalRect(Design& design, PhysicalNet& net, idb::IdbLayerRouting* layer, const idb::IdbRect& rect)
+{
+  const int64_t dx = static_cast<int64_t>(rect.get_high_x()) - static_cast<int64_t>(rect.get_low_x());
+  const int64_t dy = static_cast<int64_t>(rect.get_high_y()) - static_cast<int64_t>(rect.get_low_y());
+  if (dx <= 0 || dy <= 0) {
+    return;
+  }
+  const int64_t width64 = dx >= dy ? dy : dx;
+  if (width64 > std::numeric_limits<int32_t>::max()) {
+    throw std::overflow_error("Power rect width exceeds 32-bit DBU range on net " + net.name);
+  }
+  rememberLayer(design, layer->get_id(), layer->get_name());
+  WireSegment wire;
+  wire.layer_id = layer->get_id();
+  wire.layer_name = layer->get_name();
+  if (dx >= dy) {
+    const int32_t mid_y = safeMidpoint(rect.get_low_y(), rect.get_high_y());
+    wire.start = {rect.get_low_x(), mid_y};
+    wire.end = {rect.get_high_x(), mid_y};
+  } else {
+    const int32_t mid_x = safeMidpoint(rect.get_low_x(), rect.get_high_x());
+    wire.start = {mid_x, rect.get_low_y()};
+    wire.end = {mid_x, rect.get_high_y()};
+  }
+  wire.width = static_cast<int32_t>(width64);
+  wire.em_checkable = true;
+  net.wires.push_back(std::move(wire));
 }
 
 void wrapVia(Design& design, PhysicalNet& net, idb::IdbVia* idb_via)
@@ -418,8 +447,30 @@ Design extractDesignFromIdb()
 
     for (idb::IdbSpecialWire* wire : special_net->get_wire_list()->get_wire_list()) {
       for (idb::IdbSpecialWireSegment* segment : wire->segments()) {
-        if (segment->get_point_num() >= 2) {
-          wrapWireSegment(design, net, segment);
+        if (segment == nullptr) {
+          continue;
+        }
+        if (segment->is_polygon()) {
+          auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
+          if (layer == nullptr) {
+            throw std::runtime_error("Power polygon segment has an invalid routing layer on net " + net.name);
+          }
+          for (const idb::IdbRect& rect : segment->get_metal_rects()) {
+            wrapMetalRect(design, net, layer, rect);
+          }
+        } else {
+          if (segment->get_point_num() >= 2) {
+            wrapWireSegment(design, net, segment);
+          }
+          if (segment->is_rect()) {
+            auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
+            if (layer == nullptr) {
+              throw std::runtime_error("Power rect segment has an invalid routing layer on net " + net.name);
+            }
+            if (const idb::IdbRect* rect = segment->get_delta_rect(); rect != nullptr) {
+              wrapMetalRect(design, net, layer, *rect);
+            }
+          }
         }
         for (idb::IdbVia* via : segment->get_via_list()) {
           if (via != nullptr) {
