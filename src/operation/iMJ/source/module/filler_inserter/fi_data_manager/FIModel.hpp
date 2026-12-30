@@ -50,6 +50,7 @@ class FIModel
   std::vector<FIRow>& get_row_list() { return _row_list; }
   const std::vector<FIRowYBand>& get_row_y_band_list() const { return _row_y_band_list; }
   int32_t get_max_row_height() const { return _max_row_height; }
+  bool has_overlapping_rows() const { return _has_overlapping_rows; }
   int32_t get_min_filler_site_count() const { return _min_filler_site_count; }
   int32_t get_inserted_filler_num() const { return _stats.inserted; }
   // setter
@@ -72,8 +73,13 @@ class FIModel
   {
     _row_y_band_list.clear();
     _max_row_height = 0;
+    _has_overlapping_rows = false;
+    int32_t prev_band_max_end_y = std::numeric_limits<int32_t>::min();
     for (size_t idx = 0; idx < _row_list.size();) {
       const int32_t y = _row_list[idx].get_origin_y();
+      if (!_row_y_band_list.empty() && y < prev_band_max_end_y) {
+        _has_overlapping_rows = true;
+      }
       FIRowYBand band;
       band.origin_y = y;
       band.max_end_y = _row_list[idx].get_end_y();
@@ -87,11 +93,13 @@ class FIModel
         band.max_end_y = std::max(band.max_end_y, _row_list[idx].get_end_y());
         if (_row_list[idx].get_origin_x() < prev_end_x) {
           band.disjoint_x = false;
+          _has_overlapping_rows = true;
         }
         prev_end_x = std::max(prev_end_x, _row_list[idx].get_end_x());
         ++idx;
       }
       band.end_idx = idx;
+      prev_band_max_end_y = std::max(prev_band_max_end_y, band.max_end_y);
       _row_y_band_list.push_back(band);
     }
   }
@@ -101,6 +109,7 @@ class FIModel
   std::vector<FIRow> _row_list;
   std::vector<FIRowYBand> _row_y_band_list;
   int32_t _max_row_height = 0;
+  bool _has_overlapping_rows = false;
   int32_t _min_filler_site_count = 1;
   FillerStats _stats;
 };

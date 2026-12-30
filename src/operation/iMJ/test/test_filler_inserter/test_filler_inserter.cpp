@@ -241,10 +241,565 @@ END LIBRARY
   dmInst->reset();
   std::filesystem::remove_all(work_dir);
 }
+
+// Oracle A1: Auto-discovery excludes WELLTAP, disguised TAP, DECAP/FILLCAP, and interior-metal/OBS cells.
+void testAutoDiscoveryExcludesTapAndDecapAndInteriorMetal()
+{
+  setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+  const auto work_dir = std::filesystem::temp_directory_path() / ("test_imj_filler_filter_" + std::to_string(getpid()));
+  std::filesystem::remove_all(work_dir);
+  std::filesystem::create_directories(work_dir);
+  const auto lef_path = work_dir / "filter.lef";
+  const auto def_path = work_dir / "filter.def";
+
+  {
+    std::ofstream lef(lef_path);
+    require(lef.is_open(), "write filter.lef");
+    lef << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END M1
+SITE CoreSite
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+  SYMMETRY X Y ;
+END CoreSite
+MACRO SPACER1
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+END SPACER1
+MACRO SPACER2
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 2 0.1 ;
+    END
+  END VSS
+END SPACER2
+MACRO WELLTAP_CELL
+  CLASS CORE WELLTAP ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 2 0.1 ;
+    END
+  END VSS
+END WELLTAP_CELL
+MACRO TAP_PG_CELL
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 2 0.1 ;
+    END
+  END VSS
+END TAP_PG_CELL
+MACRO DECAP_OBS_CELL
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 4 0.1 ;
+    END
+  END VSS
+  OBS
+    LAYER M1 ;
+      RECT 0.2 0.3 3.8 0.7 ;
+  END
+END DECAP_OBS_CELL
+MACRO GEN_PG_OBS4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 4 0.1 ;
+    END
+  END VSS
+  OBS
+    LAYER M1 ;
+      RECT 0.2 0.3 3.8 0.7 ;
+  END
+END GEN_PG_OBS4
+MACRO STUB_PG_CELL
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M1 ;
+      RECT 0.05 0.4 0.2 1.0 ;
+    END
+  END VDD
+END STUB_PG_CELL
+END LIBRARY
+)";
+  }
+  {
+    std::ofstream def(def_path);
+    require(def.is_open(), "write filter.def");
+    def << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN filler_filter_test ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 4000 ) ;
+ROW core_row CoreSite 0 0 N DO 7 BY 1 STEP 1000 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 0 ;
+END PINS
+NETS 0 ;
+END NETS
+END DESIGN
+)";
+  }
+
+  dmInst->reset();
+  require(dmInst->readLef(std::vector<std::string>{lef_path.string()}, true), "read filter.lef");
+  require(dmInst->readDef(def_path.string()), "read filter.def");
+  MJI.initMJ({{"-temp_directory_path", (work_dir / "mj").string()}});
+
+  const auto stats = MJI.insertFiller({});
+  require(stats.unfilled_sites == 0, "expected 0 unfilled sites");
+  std::map<std::string, int> counts;
+  for (idb::IdbInstance* inst : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
+    counts[inst->get_cell_master()->get_name()]++;
+  }
+  require(counts == (std::map<std::string, int>{{"SPACER2", 3}, {"SPACER1", 1}}),
+          "auto-discovery admitted unsafe non-spacer/tap/decap/OBS cell; counts mismatch");
+
+  for (const char* bad_tap_cstr : {"WELLTAP_CELL", "TAP_PG_CELL"}) {
+    const std::string bad_tap(bad_tap_cstr);
+    bool rejected = false;
+    try {
+      MJI.insertFiller({{"-filler", bad_tap}});
+    } catch (const std::runtime_error& err) {
+      rejected = std::string(err.what()).find("The master is not a core filler") != std::string::npos;
+      imj::FillerInserter::destroyInst();
+    }
+    require(rejected, "explicit tap master must be rejected: " + bad_tap);
+  }
+
+  imj::MJInterface::destroyInst();
+  dmInst->reset();
+  std::filesystem::remove_all(work_dir);
+  std::cout << "PASS: testAutoDiscoveryExcludesTapAndDecapAndInteriorMetal\n";
+}
+
+// Oracle A2: Decap/metal-bearing explicit fillers respect routed M1/V1, routing blockages,
+// neighbor edge-stub spacing, bind PG pins to SPECIALNETS, and safely fall back to spacers.
+void testDecapDrcSafetyAndFallback()
+{
+  setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+  const auto work_dir = std::filesystem::temp_directory_path() / ("test_imj_decap_drc_" + std::to_string(getpid()));
+  std::filesystem::remove_all(work_dir);
+  std::filesystem::create_directories(work_dir);
+  const auto lef_path = work_dir / "decap.lef";
+  const auto def_path = work_dir / "decap.def";
+
+  {
+    std::ofstream lef(lef_path);
+    require(lef.is_open(), "write decap.lef");
+    lef << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END M1
+LAYER V1
+  TYPE CUT ;
+  SPACING 0.1 ;
+END V1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END M2
+SITE CoreSite
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+  SYMMETRY X Y ;
+END CoreSite
+MACRO FILL1
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+END FILL1
+MACRO DECAP4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 4 0.1 ;
+    END
+  END VSS
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0.9 4 1.0 ;
+      RECT 0.03 0.55 0.15 0.95 ;
+    END
+  END VDD
+  OBS
+    LAYER M1 ;
+      RECT 0.2 0.3 3.8 0.7 ;
+    LAYER V1 ;
+      RECT 1.5 0.45 1.65 0.55 ;
+  END
+END DECAP4
+END LIBRARY
+)";
+  }
+  {
+    std::ofstream def(def_path);
+    require(def.is_open(), "write decap.def");
+    // 20 sites: x = 0..20000
+    // [0..4000): clean -> DECAP4 legal!
+    // [4000..8000): routed M1 signal wire at (5000 500)-(6000 500) -> DECAP4 conflicts with OBS M1 -> fallback FILL1!
+    // [8000..12000): routing blockage LAYER M1 at (9000 350)(10000 650) -> DECAP4 conflicts -> fallback FILL1!
+    // [12000..16000): routed M1 signal wire at (11960 600)-(11960 800) (40 DBU left of x=12000; DECAP4 VDD stub at +30 DBU => 70 DBU < 100 DBU M1 spacing!) -> DECAP4 rejected at x=12000!
+    // [16000..20000): clean -> DECAP4 legal at x=16000!
+    def << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN decap_drc_test ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 22000 4000 ) ;
+ROW core_row CoreSite 0 0 N DO 20 BY 1 STEP 1000 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 0 ;
+END PINS
+BLOCKAGES 1 ;
+- LAYER M1
+  RECT ( 9000 350 ) ( 10000 650 ) ;
+END BLOCKAGES
+SPECIALNETS 2 ;
+- VDD + USE POWER + ROUTED M1 100 ( 0 950 ) ( 20000 950 ) ;
+- VSS + USE GROUND + ROUTED M1 100 ( 0 50 ) ( 20000 50 ) ;
+END SPECIALNETS
+NETS 2 ;
+- sig_m1
+  + USE SIGNAL
+  + ROUTED M1 ( 5000 500 ) ( 6000 500 ) ;
+- sig_edge
+  + USE SIGNAL
+  + ROUTED M1 ( 11920 600 ) ( 11920 800 ) ;
+END NETS
+END DESIGN
+)";
+  }
+
+  dmInst->reset();
+  require(dmInst->readLef(std::vector<std::string>{lef_path.string()}, true), "read decap.lef");
+  require(dmInst->readDef(def_path.string()), "read decap.def");
+  MJI.initMJ({{"-temp_directory_path", (work_dir / "mj").string()}});
+
+  const auto stats = MJI.insertFiller({{"-filler", std::string("DECAP4 FILL1")}});
+  require(stats.unfilled_sites == 0, "expected 0 unfilled sites with decap fallback");
+
+  idb::IdbDesign* design = dmInst->get_idb_design();
+  bool has_decap_at_0 = false;
+  bool has_decap_after_edge = false;
+  int decap_count = 0;
+  for (idb::IdbInstance* inst : design->get_instance_list()->get_instance_list()) {
+    const std::string mname = inst->get_cell_master()->get_name();
+    const int32_t x = inst->get_coordinate()->get_x();
+    if (mname == "DECAP4") {
+      ++decap_count;
+      // [x..x+4000) must never overlap M1 signal wire [4950..6050], M1 blockage [9000..10000],
+      // or violate M1 spacing against sig_edge [11870..11970] (DECAP4 VDD stub starts at x+30).
+      require(x + 4000 <= 4850 || x >= 6150, "DECAP4 placed over routed M1 signal wire at x=" + std::to_string(x));
+      require(x + 4000 <= 8900 || x >= 10100, "DECAP4 placed over M1 routing blockage at x=" + std::to_string(x));
+      require(x != 12000, "DECAP4 placed violating M1 spacing to adjacent signal wire at x=12000");
+      if (x == 0) {
+        has_decap_at_0 = true;
+      }
+      if (x >= 13000) {
+        has_decap_after_edge = true;
+      }
+      // Verify PG pins bound to SPECIALNETS VDD/VSS.
+      idb::IdbPin* vdd_pin = inst->get_pin("VDD");
+      idb::IdbPin* vss_pin = inst->get_pin("VSS");
+      require(vdd_pin != nullptr && vdd_pin->get_special_net() != nullptr
+                  && vdd_pin->get_special_net()->get_net_name() == "VDD",
+              "DECAP4 VDD pin not connected to SPECIALNETS VDD");
+      require(vss_pin != nullptr && vss_pin->get_special_net() != nullptr
+                  && vss_pin->get_special_net()->get_net_name() == "VSS",
+              "DECAP4 VSS pin not connected to SPECIALNETS VSS");
+    }
+  }
+  require(has_decap_at_0 && has_decap_after_edge && decap_count >= 2,
+          "expected DECAP4 in clean spans (x=0 and x>=13000), got count=" + std::to_string(decap_count));
+
+  // Also verify decap-only pass advances past DRC-blocked sites and fills subsequent clean spans.
+  MJI.destroyMJ();
+  dmInst->reset();
+  require(dmInst->readLef(std::vector<std::string>{lef_path.string()}, true), "re-read decap.lef");
+  require(dmInst->readDef(def_path.string()), "re-read decap.def");
+  MJI.initMJ({{"-temp_directory_path", (work_dir / "mj2").string()}});
+  const auto decap_only_stats = MJI.insertFiller({{"-filler", std::string("DECAP4")}});
+  require(decap_only_stats.unfilled_sites > 0, "expected DRC-blocked sites left unfilled in decap-only pass");
+  int decap_only_count = 0;
+  bool decap_only_after_edge = false;
+  for (idb::IdbInstance* inst : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
+    if (inst->get_cell_master()->get_name() == "DECAP4") {
+      ++decap_only_count;
+      const int32_t x = inst->get_coordinate()->get_x();
+      require(x + 4000 <= 4850 || x >= 6150, "decap-only overlapped M1 wire");
+      require(x + 4000 <= 8900 || x >= 10100, "decap-only overlapped M1 blockage");
+      require(x != 12000, "decap-only violated edge spacing");
+      if (x >= 13000) {
+        decap_only_after_edge = true;
+      }
+    }
+  }
+  require(decap_only_count >= 2 && decap_only_after_edge,
+          "expected decap-only pass to skip blocked sites and place DECAP4 after x=13000");
+  const auto spacer_pass_stats = MJI.insertFiller({{"-filler", std::string("FILL1")}});
+  require(spacer_pass_stats.unfilled_sites == 0, "expected second spacer pass to fill all remaining sites");
+
+  MJI.destroyMJ();
+  dmInst->reset();
+  std::filesystem::remove_all(work_dir);
+  std::cout << "PASS: testDecapDrcSafetyAndFallback (decap_count=" << decap_count
+            << ", decap_only_count=" << decap_only_count << ")\n";
+}
+
+// Oracle A3: Component HALO, placement blockages, FENCE regions, site/height/symmetry matching.
+void testHaloFenceSiteHeightSymmetryRespect()
+{
+  setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+  const auto work_dir = std::filesystem::temp_directory_path() / ("test_imj_halo_sym_" + std::to_string(getpid()));
+  std::filesystem::remove_all(work_dir);
+  std::filesystem::create_directories(work_dir);
+  const auto lef_path = work_dir / "halo_sym.lef";
+  const auto def_path = work_dir / "halo_sym.def";
+
+  {
+    std::ofstream lef(lef_path);
+    require(lef.is_open(), "write halo_sym.lef");
+    lef << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END M1
+SITE CoreSite
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+  SYMMETRY X Y ;
+END CoreSite
+SITE AltSite
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+  SYMMETRY X Y ;
+END AltSite
+MACRO BLK_MACRO
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 1 ;
+END BLK_MACRO
+MACRO ASYM_FILL2
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY Y ;
+END ASYM_FILL2
+MACRO TALL_FILL2
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 2 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+END TALL_FILL2
+MACRO ALT_FILL2
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 1 ;
+  SITE AltSite ;
+  SYMMETRY X Y ;
+END ALT_FILL2
+MACRO SYM_FILL1
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+END SYM_FILL1
+END LIBRARY
+)";
+  }
+  {
+    std::ofstream def(def_path);
+    require(def.is_open(), "write halo_sym.def");
+    // Row 0 (y=0, orient N): 10 sites [0..10000).
+    //   - Macro at [2000..4000) with + HALO 1000 0 1000 0 => blocks [1000..5000)!
+    //   - PLACEMENT blockage at [6000..7000).
+    //   - FENCE region at [8000..9000).
+    //   Free sites on Row 0: {0}, {5}, {7}, {9} -> 4 sites.
+    // Row 1 (y=1000, orient FS): 4 sites [0..4000).
+    //   - ASYM_FILL2 has SYMMETRY Y only (illegal on FS!) -> MUST use SYM_FILL1 on Row 1!
+    def << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN halo_sym_test ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 12000 4000 ) ;
+ROW row_0 CoreSite 0 0 N DO 10 BY 1 STEP 1000 0 ;
+ROW row_1 CoreSite 0 1000 FS DO 4 BY 1 STEP 1000 0 ;
+COMPONENTS 1 ;
+- u_macro BLK_MACRO + FIXED ( 2000 0 ) N + HALO 1000 0 1000 0 ;
+END COMPONENTS
+PINS 0 ;
+END PINS
+BLOCKAGES 1 ;
+- PLACEMENT
+  RECT ( 6000 0 ) ( 7000 1000 ) ;
+END BLOCKAGES
+REGIONS 1 ;
+- fence_zone ( 8000 0 ) ( 9000 1000 ) + TYPE FENCE ;
+END REGIONS
+NETS 0 ;
+END NETS
+END DESIGN
+)";
+  }
+
+  dmInst->reset();
+  require(dmInst->readLef(std::vector<std::string>{lef_path.string()}, true), "read halo_sym.lef");
+  require(dmInst->readDef(def_path.string()), "read halo_sym.def");
+  MJI.initMJ({{"-temp_directory_path", (work_dir / "mj").string()}});
+
+  const auto stats = MJI.insertFiller({});
+  require(stats.unfilled_sites == 0, "expected 0 unfilled legal sites");
+
+  int row0_fillers = 0;
+  int row1_fillers = 0;
+  for (idb::IdbInstance* inst : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
+    if (inst->get_name() == "u_macro") {
+      continue;
+    }
+    const std::string mname = inst->get_cell_master()->get_name();
+    const int32_t x0 = inst->get_coordinate()->get_x();
+    const int32_t y0 = inst->get_coordinate()->get_y();
+    const int32_t x1 = x0 + static_cast<int32_t>(inst->get_cell_master()->get_width());
+    require(mname != "TALL_FILL2", "double-height filler must not be placed in single-height row");
+    require(mname != "ALT_FILL2", "wrong-site filler must not be placed in CoreSite row");
+    if (y0 == 0) {
+      ++row0_fillers;
+      require(x1 <= 1000 || x0 >= 5000, "filler invaded macro HALO [1000..5000) at x=" + std::to_string(x0));
+      require(x1 <= 6000 || x0 >= 7000, "filler invaded placement blockage [6000..7000) at x=" + std::to_string(x0));
+      require(x1 <= 8000 || x0 >= 9000, "filler invaded FENCE region [8000..9000) at x=" + std::to_string(x0));
+    } else if (y0 == 1000) {
+      ++row1_fillers;
+      require(mname != "ASYM_FILL2", "SYMMETRY-Y-only filler must not be placed in FS row");
+      require(mname == "SYM_FILL1", "expected SYM_FILL1 on FS row, got " + mname);
+    } else {
+      require(false, "unexpected filler y=" + std::to_string(y0));
+    }
+  }
+  require(row0_fillers == 4 && row1_fillers == 4,
+          "expected 4 fillers on row0 and 4 on row1, got " + std::to_string(row0_fillers) + " and "
+              + std::to_string(row1_fillers));
+
+  imj::MJInterface::destroyInst();
+  dmInst->reset();
+  std::filesystem::remove_all(work_dir);
+  std::cout << "PASS: testHaloFenceSiteHeightSymmetryRespect\n";
+}
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+  const std::string mode = (argc > 1) ? argv[1] : "all";
+  if (mode == "--filter") {
+    testAutoDiscoveryExcludesTapAndDecapAndInteriorMetal();
+    return 0;
+  }
+  if (mode == "--decap") {
+    testDecapDrcSafetyAndFallback();
+    return 0;
+  }
+  if (mode == "--halo") {
+    testHaloFenceSiteHeightSymmetryRespect();
+    return 0;
+  }
+
   imj::FIRow fi_row;
   fi_row.set_site_count(8);
   fi_row.initSiteAvailableList();
@@ -273,5 +828,8 @@ int main()
   imj::FillerInserter::destroyInst();
   testFillerSelection();
   testLargeScaleFillerScaling();
+  testAutoDiscoveryExcludesTapAndDecapAndInteriorMetal();
+  testDecapDrcSafetyAndFallback();
+  testHaloFenceSiteHeightSymmetryRespect();
   return 0;
 }
