@@ -68,6 +68,8 @@ int main()
          rejects([&] { return queryViaResistance(via, .02); });
          rejects([&] { return evaluateViaResistance(via, .1, .2, 25, 25); });
          rejects([&] { return validateProcessEvaluation(model, itf::EffectDomain::kResistance); });
+         rejects(
+             [&] { return validateProcessEvaluation(model, itf::EffectDomain::kResistance, itf::EvaluationStage::kExtraction, CapacitanceScope::kWiresOnly); });
          test::require(bool(validateProcessEvaluation(model, itf::EffectDomain::kCapacitance)), "coverage blocked capacitance");
        }},
       {"paired coverage tables use the smaller resistance in the requested geometry basis",
@@ -83,6 +85,7 @@ int main()
          query.post_etch = false;
          rejects([&] { return queryViaCoverageResistance(via, query); });
          rejects([&] { return evaluateViaResistance(via, .1, .1, 25, 25); });
+         rejects([&] { return validateProcessEvaluation(model, itf::EffectDomain::kResistance); });
        }},
       {"classified via resistance requires a known mode and both classes",
        [] {
@@ -95,6 +98,33 @@ int main()
          near(queryClassifiedViaResistance(modes[0], CoverageClass::kQuarter, CoverageClass::kSemi), 7);
          rejects([&] { return queryClassifiedViaResistance(modes[1], CoverageClass::kFull, CoverageClass::kFull); });
          rejects([&] { return evaluateViaResistance(via, .1, .1, 25, 25); });
+         rejects([&] { return validateProcessEvaluation(model, itf::EffectDomain::kResistance); });
+       }},
+      {"ILD elevation variation leaves wire thickness and resistance unchanged",
+       [] {
+         const std::string input = R"(TECHNOLOGY=Stack REFERENCE_DIRECTION=VERTICAL
+           CONDUCTOR M {THICKNESS=.2 WMIN=.1 SMIN=.1 RHO=.02
+             POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {0}}
+             ILD_VS_WIDTH_AND_SPACING {DIELECTRIC=D WIDTHS {.1} SPACINGS {.1} THICKNESS_CHANGES {.1}}}
+           DIELECTRIC D {ER=4 THICKNESS=.5})";
+         for (bool strict : {false, true}) {
+           const auto parsed = itf::parse(input, {.strict = strict});
+           test::require(bool(parsed), "invalid ILD fixture");
+           const auto& model = *parsed.technology;
+           const auto& wire = model.conductors.front();
+           const WireGeometryQuery drawn{.1, .1, .1};
+           test::require(bool(validateProcessEvaluation(model, itf::EffectDomain::kCapacitance, itf::EvaluationStage::kNominalStack)), "ILD blocked stack");
+           test::require(bool(validateProcessEvaluation(model, itf::EffectDomain::kResistance)), "ILD blocked resistance");
+           near(evaluateWireResistance(wire, drawn, 1, 25, 25), 1);
+           const auto cap = validateProcessEvaluation(model, itf::EffectDomain::kCapacitance);
+           const auto geometry = evaluateWireGeometry(wire, drawn, itf::EffectDomain::kCapacitance);
+           if (strict) {
+             test::require(!cap && !geometry && cap.error.find("ILD_VS_WIDTH_AND_SPACING") != std::string::npos, "strict ILD guard lost");
+           } else {
+             test::require(bool(cap), "compatible ILD blocked capacitance");
+             near(checked(geometry).thickness, .2);
+           }
+         }
        }},
       {"directional and color-dependent etch never enter ordinary wire evaluation",
        [] {
@@ -588,9 +618,14 @@ int main()
       {"via capacitance etch queries cannot bypass deferred model checks",
        [] {
          for (const std::string field : {"CAPACITIVE_ONLY_ETCH=.002",
+                                         "ETCH_VS_WIDTH_AND_LENGTH CAPACITIVE_ONLY {WIDTHS {.1} LENGTHS {.1} VALUES {(.001 .002)}}",
                                          "ETCH_VS_CONTACT_AND_GATE_SPACINGS CAPACITIVE_ONLY {"
                                          "CONTACT_TO_CONTACT_SPACINGS {.1} GATE_TO_CONTACT_SPACINGS {.1} VALUES {0}}"}) {
            const auto model = parse("VIA V1 {AREA=.01 RPV=4 " + field + "}");
+           rejects([&] { return validateProcessEvaluation(model, itf::EffectDomain::kCapacitance); });
+           const auto wires
+               = validateProcessEvaluation(model, itf::EffectDomain::kCapacitance, itf::EvaluationStage::kExtraction, CapacitanceScope::kWiresOnly);
+           test::require(bool(wires), "via etch blocked wire characterization");
            rejects([&] { return queryViaEtch(model.vias[0], itf::EffectDomain::kCapacitance, .1, .1); });
            near(checked(queryViaEtch(model.vias[0], itf::EffectDomain::kResistance, .1, .1)).width, 0);
            near(evaluateViaResistance(model.vias[0], .1, .1, 25, 25), 4);

@@ -172,7 +172,9 @@ void testSignoffEndToEnd()
                              "GLOBAL_TEMPERATURE = 25\n"
                              "DIELECTRIC PASS { THICKNESS=0.80 ER=4.0 }\n"
                              "CONDUCTOR metal1 { THICKNESS=0.20 WMIN=0.10 SMIN=0.10 RPSQ=0.12 CAPACITIVE_ONLY_ETCH=0.005 }\n"
-                             "DIELECTRIC ILD0 { THICKNESS=0.50 ER=4.0 }\n";
+                             "DIELECTRIC ILD0 { THICKNESS=0.50 ER=4.0 }\n"
+                             "VIA V { FROM=SUBSTRATE TO=metal1 AREA=.01 RPV=4 ETCH_VS_WIDTH_AND_LENGTH CAPACITIVE_ONLY "
+                             "{ WIDTHS {.1} LENGTHS {.1} VALUES {(.001 .002)} } }\n";
 
   // Default captab_gen mode generates unified binary IRCX_CAPTAB directly from ITF.
   const auto signoff_path = fdir / "signoff_1m.captab.gz";

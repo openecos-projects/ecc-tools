@@ -28,6 +28,7 @@
 #include "FRWCapExtractor.hpp"
 #include "FieldStackAdapter.hpp"
 #include "LayoutSceneBuilder.hpp"
+#include "PreRouteCaptabGenerator.hpp"
 #include "ircx/itf/Reader.hpp"
 #include "RCXInterface.hpp"
 #include "Utility.hpp"
@@ -122,9 +123,24 @@ void testProcessModelSafeguards()
     blocked(film + "}" + wire + entry + "}", entry.substr(0, entry.find_first_of(" =")));
   blocked(film + "}" + wire + "ETCH_VS_WIDTH_AND_SPACING PARALLEL_TO_REFERENCE " + grid + "ETCH_VS_WIDTH_AND_SPACING PERPENDICULAR_TO_REFERENCE " + grid + "}",
           "ETCH_VS_WIDTH_AND_SPACING");
-  blocked(wire + "ILD_VS_WIDTH_AND_SPACING {DIELECTRIC=D WIDTHS {.1} SPACINGS {.1} THICKNESS_CHANGES {.01}}"
-                 "POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {0}}}"
-          + film + "}", "ILD_VS_WIDTH_AND_SPACING");
+  const auto ild = [&](const std::string& key, bool strict) {
+    const auto input = "TECHNOLOGY=Stack REFERENCE_DIRECTION=HORIZONTAL " + wire
+                       + "POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {0}}"
+                         "ILD_VS_WIDTH_AND_SPACING {" + key + "=D WIDTHS {.1} SPACINGS {.1} THICKNESS_CHANGES {.01}}}" + film + "}";
+    const auto parsed = ircx::itf::parse(input, {.strict = strict});
+    require(bool(parsed), "invalid ILD fixture for " + key);
+    return Adapter::build(*parsed.technology);
+  };
+  const auto strict = ild("DIELECTRIC", true);
+  require(strict.capacitance_issue && strict.capacitance_issue->find("ILD_VS_WIDTH_AND_SPACING") != std::string::npos && !strict.via_capacitance_issue
+              && !strict.resistance_issue,
+          "strict ILD must only restrict wire capacitance extraction");
+  for (const auto* key : {"DIELECTRIC", "DIELECTRIC_LAYER"}) {
+    const auto compatible = ild(key, false);
+    require(!compatible.capacitance_issue && !compatible.resistance_issue && nearVal(compatible.routing_layers.front().z0, .4),
+            "compatible ILD must use nominal elevations");
+    require(Adapter::processFingerprint(compatible) == Adapter::processFingerprint(strict), "ILD parser mode changed the nominal fingerprint");
+  }
   blocked(film + "}" + wire + "} TSV T {FROM=M TO=B RHO=.1 AREA=1 THICKNESS=2 INSULATION_THICKNESS=.1 INSULATION_ER=4}"
           "CONDUCTOR B {THICKNESS=.2 RPSQ=1}", "TSV");
   const auto nominal = ircx::itf::parse(film + "}" + wire + "}");
@@ -141,10 +157,11 @@ void testProcessModelSafeguards()
   }
   require(rejected, "unsupported top-edge etch escaped library characterization");
 
-  const auto via = ircx::itf::parse(film + "}" + wire + "} VIA V {FROM=SUBSTRATE TO=M AREA=.01 RPV=4 "
+  const auto via = ircx::itf::parse(film + "}" + wire + "} VIA V {FROM=SUBSTRATE TO=M AREA=.01 RPV=4 CAPACITIVE_ONLY_ETCH=.002 "
                                     "RPV_VS_COVERAGE {VIA_SIZE {.1 .1} COV_X {.1} COV_Y {.1} VALUES {3}}}");
   require(bool(via), "invalid via fixture");
   const auto stack = Adapter::build(*via.technology);
+  require(!stack.capacitance_issue && stack.via_capacitance_issue, "via etch must be isolated from wire characterization");
   require(!stack.via_layers.at(0).r_via_ohm && stack.resistance_issue && stack.resistance_issue->find("RPV_VS_COVERAGE") != std::string::npos,
           "unavailable coverage resistance exposed as nominal");
 }
@@ -246,7 +263,7 @@ via_layers
 void testCaptabGeneratorAndScaling()
 {
   TempDir tmp;
-  const std::string itf_path = tmp.write("simple.itf", R"(
+  const std::string process = R"(
 TECHNOLOGY = SIMPLE
 HALF_NODE_SCALE_FACTOR = 0.9
 DIELECTRIC TOP  { THICKNESS = 0.40 ER = 4.0 }
@@ -254,14 +271,35 @@ CONDUCTOR  M2   { THICKNESS = 0.20 WMIN = 0.09  SMIN = 0.09  RPSQ = 0.08 }
 DIELECTRIC IMD1 { THICKNESS = 0.20 ER = 3.5 }
 CONDUCTOR  M1   { THICKNESS = 0.18 WMIN = 0.081 SMIN = 0.081 RPSQ = 0.11 }
 DIELECTRIC ILD0 { THICKNESS = 0.30 ER = 4.0 }
-VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
-)");
+VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0
+)";
+  const auto nominal = ircx::itf::parse(process + "}");
+  const std::string itf_path
+      = tmp.write("simple.itf", process + "ETCH_VS_WIDTH_AND_LENGTH CAPACITIVE_ONLY {WIDTHS {.081} LENGTHS {.081} VALUES {(.001 .002)}}}");
   const std::string map_path = tmp.write("simple.map", "MET1 M1\nMET2 M2\nVIA1 V1\n");
 
   const auto parsed = ircx::itf::readFile(itf_path);
-  require(static_cast<bool>(parsed), "failed to parse simple.itf");
+  require(nominal && parsed, "failed to parse simple.itf");
   const auto map = ircx::field_solver::FieldStackAdapter::readLayerMapFile(map_path);
   const auto stack = ircx::field_solver::FieldStackAdapter::build(*parsed.technology, &map);
+  require(!stack.capacitance_issue && !stack.resistance_issue && stack.via_layers.at(0).r_via_ohm == 2.0, "via etch blocked wire or resistance evaluation");
+  ircx::Database db;
+  db.get_layout_data().set_dbu_per_micron(1000);
+  bool rejected = false;
+  try {
+    (void) ircx::field_solver::LayoutSceneBuilder::build(db, stack);
+  } catch (const std::runtime_error& error) {
+    rejected = std::string(error.what()).find("ETCH_VS_WIDTH_AND_LENGTH") != std::string::npos;
+  }
+  require(rejected, "3D scene lost the via etch restriction without an active corner");
+
+  ircx::field_solver::PreRouteCaptabOptions pre_route;
+  pre_route.full_widths = false;
+  pre_route.spacing_ratios = {1.0, 4.0};
+  pre_route.fdm_config = sfs::fdm::FDM2DConfig::fast();
+  pre_route.num_threads = 2;
+  const auto table = ircx::field_solver::PreRouteCaptabGenerator::generate(stack, pre_route);
+  require(table.vias.size() == 1 && table.vias.front().r_via_ohm == 2.0, "via etch changed pre-route resistance");
 
   ircx::field_solver::signoff::CapLibraryBuildOptions options;
   options.preset = ircx::field_solver::signoff::SamplingPreset::kFast;
@@ -271,6 +309,8 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
   require(lib.header.half_node_scale == .9, "scale lost");
   require(lib.header.process_fingerprint == ircx::field_solver::FieldStackAdapter::processFingerprint(stack),
           "design aliases affected process fingerprint");
+  const auto plain = ircx::field_solver::FieldStackAdapter::build(*nominal.technology);
+  require(lib.header.process_fingerprint == ircx::field_solver::FieldStackAdapter::processFingerprint(plain), "via etch changed wire fingerprint");
   auto modified = stack;
   auto& layer = modified.routing_layers.front();
   auto& dielectric = modified.raw_dielectrics.front();

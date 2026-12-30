@@ -205,6 +205,8 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
 {
   if (stack.capacitance_issue)
     throw std::runtime_error("LayoutSceneBuilder: " + *stack.capacitance_issue);
+  if (stack.via_capacitance_issue)
+    throw std::runtime_error("LayoutSceneBuilder: " + *stack.via_capacitance_issue);
   LayoutData& layout_data = database.get_layout_data();
   TopoPool& topo_pool = database.get_topo_pool();
 

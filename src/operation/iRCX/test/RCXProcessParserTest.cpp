@@ -258,6 +258,42 @@ int main(int argc, char** argv)
          rejectStrict(metal + density + ild + "BOTTOM_THICKNESS_VS_SI_WIDTH {(.1 .1)}" + base);
          rejectStrict(metal + density + "ILD_VS_WIDTH_AND_SPACING {DIELECTRIC=D SPACINGS {.1} WIDTHS {.1} THICKNESS_CHANGES {.21}}" + base);
        }},
+      {"ILD reference spelling and extraction safeguards depend on parser mode",
+       [] {
+         const auto input = [](const std::string& reference, const std::string& changes = "-.2 .2") {
+           return metal + "POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {0} WIDTH_POLYNOMIAL_ORDERS {0} POLYNOMIAL_COEFFICIENTS {0}}"
+                          "ILD_VS_WIDTH_AND_SPACING {" + reference + " WIDTHS {.1} SPACINGS {.1 .2} THICKNESS_CHANGES {" + changes
+                  + "}}} DIELECTRIC D {THICKNESS=.5 ER=4}";
+         };
+         for (const std::string reference : {"DIELECTRIC=D", "DIELECTRIC_LAYER=D"}) {
+           const auto result = itf::parse(input(reference));
+           require(result && result.technology->stack, "missing nominal stack for compatible ILD reference " + reference);
+           const auto& wire = result.technology->conductors.front();
+           require(wire.ild_variation && wire.ild_variation->dielectric == "D", "lost ILD reference");
+           require(wire.ild_variation->thickness_changes.values == std::vector<double>{-.2, .2}, "lost ILD matrix");
+           require(wire.evaluation_issues.empty(), "compatible ILD blocked extraction");
+           near(result.technology->stack->conductors.front().z0, .5);
+           near(result.technology->stack->conductors.front().z1, .7);
+           bool warned = false;
+           for (const auto& d : result.diagnostics)
+             warned |= d.severity == itf::Severity::kWarning && d.code == "unevaluated_model" && d.field_path == "ILD_VS_WIDTH_AND_SPACING"
+                       && d.message.find("nominal") != std::string::npos;
+           require(warned, "missing nominal ILD warning");
+         }
+         const auto strict = validated(input("DIELECTRIC=D"), {"ILD_VS_WIDTH_AND_SPACING"});
+         const auto& issues = strict.conductors.front().evaluation_issues;
+         require(issues.size() == 1 && issues.front().field == "ILD_VS_WIDTH_AND_SPACING" && issues.front().effect == itf::EffectDomain::kCapacitance
+                     && issues.front().stage == itf::EvaluationStage::kExtraction,
+                 "strict ILD must only defer capacitance extraction");
+         rejectStrict(input("DIELECTRIC_LAYER=D"));
+         for (const std::string reference : {"", "DIELECTRIC=D DIELECTRIC_LAYER=D", "DIELECTRIC=D DIELECTRIC=D", "DIELECTRIC_LAYER=D DIELECTRIC_LAYER=D"}) {
+           rejected(input(reference), "invalid_table");
+           rejectStrict(input(reference));
+         }
+         rejected(input("DIELECTRIC_LAYER=X") + " DIELECTRIC X {THICKNESS=.1 ER=3}", "unresolved_reference");
+         rejected(input("DIELECTRIC_LAYER=D", ".1"), "invalid_table");
+         rejected(input("DIELECTRIC_LAYER=D", "-.21 .2"), "invalid_table");
+       }},
       {"line and cut ends enforce directional and width groups",
        [] {
          const std::string line = "LINE_END_EXTENSION_TABLE PARALLEL_TO_REFERENCE ";

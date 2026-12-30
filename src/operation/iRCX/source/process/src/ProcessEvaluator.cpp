@@ -40,7 +40,7 @@ const itf::EvaluationIssue* findEvaluationIssue(std::span<const itf::EvaluationI
   return nullptr;
 }
 
-Result<void> validateProcessEvaluation(const itf::Technology& technology, itf::EffectDomain effect, itf::EvaluationStage stage)
+Result<void> validateProcessEvaluation(const itf::Technology& technology, itf::EffectDomain effect, itf::EvaluationStage stage, CapacitanceScope scope)
 {
   if (effect != itf::EffectDomain::kResistance && effect != itf::EffectDomain::kCapacitance)
     return std::string("process validation requires one effect domain");
@@ -51,6 +51,8 @@ Result<void> validateProcessEvaluation(const itf::Technology& technology, itf::E
           return "cannot evaluate " + layer.name + ": " + issue.field + ": " + issue.message;
     return {};
   };
+  if (effect == itf::EffectDomain::kCapacitance && scope == CapacitanceScope::kViasOnly)
+    return check(technology.vias);
   if (auto status = check(technology.tsvs); !status)
     return status;
   if (technology.stack) {
@@ -62,6 +64,8 @@ Result<void> validateProcessEvaluation(const itf::Technology& technology, itf::E
     return status;
   if (auto status = check(technology.conductors); !status)
     return status;
+  if (effect == itf::EffectDomain::kCapacitance && scope == CapacitanceScope::kWiresOnly)
+    return {};
   return check(technology.vias);
 }
 

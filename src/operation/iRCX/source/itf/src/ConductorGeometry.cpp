@@ -78,15 +78,22 @@ Status gapGeometry(const Field& field, Conductor& model)
   return {};
 }
 
-Result<IldVariation> ildVariation(const Field& field, const Field& layer)
+Result<IldVariation> ildVariation(const Field& field, const Field& layer, bool strict)
 {
   const auto* dielectric = find(field, "DIELECTRIC");
+  if (const auto* alias = find(field, "DIELECTRIC_LAYER")) {
+    if (strict)
+      return fail(*alias, "invalid_table", "ILD variation requires DIELECTRIC in strict mode");
+    if (dielectric)
+      return fail(field, "invalid_table", "ILD variation requires exactly one of DIELECTRIC or DIELECTRIC_LAYER");
+    dielectric = alias;
+  }
   if (!dielectric || !dielectric->reference || dielectric->reference->empty() || field.children.size() != 4 || !find(field, "THICKNESS_CHANGES"))
     return fail(field, "invalid_table", "ILD variation requires DIELECTRIC, WIDTHS, SPACINGS and THICKNESS_CHANGES");
   if ((!find(layer, "POLYNOMIAL_BASED_THICKNESS_VARIATION") && !find(layer, "THICKNESS_VS_DENSITY_AND_WIDTH")) || find(layer, "BOTTOM_THICKNESS_VS_SI_WIDTH"))
     return fail(field, "conflicting_thickness", "ILD variation requires density-dependent thickness and excludes bottom thickness variation");
   Field grid = field;
-  std::erase_if(grid.children, [](const Field& child) { return child.key == "DIELECTRIC"; });
+  std::erase_if(grid.children, [dielectric](const Field& child) { return child.key == dielectric->key; });
   for (auto& child : grid.children)
     if (child.key == "THICKNESS_CHANGES")
       child.key = "VALUES";
@@ -119,7 +126,6 @@ Status buildConductorGeometry(const Field& layer, Conductor& model, bool strict,
     deferEvaluation(*er, EffectDomain::kCapacitance, "local bottom dielectric regions are unavailable", model.evaluation_issues, diagnostics);
   }
   for (const auto& field : layer.children) {
-    auto domain = EffectDomain::kCapacitance;
     if (isOneOf(field.key, {"AIR_GAP_VS_SPACING", "DIELECTRIC_FILL_VS_SI_SPACING"})) {
       if (auto status = gapGeometry(field, model); !status)
         return status;
@@ -138,15 +144,23 @@ Status buildConductorGeometry(const Field& layer, Conductor& model, bool strict,
         return table.error;
       model.side_tangent_by_si_width_spacing = std::move(*table);
     } else if (field.key == "ILD_VS_WIDTH_AND_SPACING") {
-      auto variation = ildVariation(field, layer);
+      auto variation = ildVariation(field, layer, strict);
       if (!variation)
         return variation.error;
       model.ild_variation = std::move(*variation);
-      domain = EffectDomain::kBoth;
+      // ILD variation shifts dielectric elevations without changing the conductor thickness.
+      if (strict) {
+        deferEvaluation(field, EffectDomain::kCapacitance, "local dielectric elevation shifts are unavailable", model.evaluation_issues, diagnostics,
+                        EvaluationStage::kExtraction);
+      } else {
+        diagnostics.push_back(
+            {Severity::kWarning, "unevaluated_model", {}, field.position, field.position, field.key, field.key + " is unevaluated. Using nominal elevations."});
+      }
+      continue;
     } else {
       continue;
     }
-    deferEvaluation(field, domain, "evaluation of this local geometry is unavailable", model.evaluation_issues, diagnostics);
+    deferEvaluation(field, EffectDomain::kCapacitance, "evaluation of this local geometry is unavailable", model.evaluation_issues, diagnostics);
   }
   return {};
 }

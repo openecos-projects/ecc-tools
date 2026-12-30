@@ -42,7 +42,9 @@ class CapResponseEvaluator
                        LayerTable& layer_table)
       : lib_(std::move(lib))
   {
-    if (auto status = process::validateProcessEvaluation(process, itf::EffectDomain::kCapacitance); !status)
+    if (auto status = process::validateProcessEvaluation(process, itf::EffectDomain::kCapacitance, itf::EvaluationStage::kExtraction,
+                                                         process::CapacitanceScope::kWiresOnly);
+        !status)
       throw std::runtime_error("CapResponseEvaluator: " + status.error);
     if (!lib_) throw std::runtime_error("missing signoff capacitance library");
 

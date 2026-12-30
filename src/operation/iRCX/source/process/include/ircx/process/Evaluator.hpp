@@ -37,8 +37,17 @@ Result<double> queryDielectricPermittivity(const itf::Dielectric& film, double s
 Result<double> queryTsvResistance(const itf::Tsv& tsv, double temperature);
 Result<double> queryViaCoverageResistance(const itf::Via& via, const ViaCoverageQuery& query);
 Result<double> queryClassifiedViaResistance(const itf::ViaCoverageMode& mode, CoverageClass landing, CoverageClass coverage);
+
+// Wire capacitance includes the dielectric stack. Resistance always checks all layers and vias.
+enum class CapacitanceScope
+{
+  kWiresAndVias,
+  kWiresOnly,
+  kViasOnly
+};
 Result<void> validateProcessEvaluation(const itf::Technology& technology, itf::EffectDomain effect,
-                                       itf::EvaluationStage stage = itf::EvaluationStage::kExtraction);
+                                       itf::EvaluationStage stage = itf::EvaluationStage::kExtraction,
+                                       CapacitanceScope scope = CapacitanceScope::kWiresAndVias);
 
 Result<double> queryViaResistance(const itf::Via& via, double area);
 Result<itf::ViaEtch> queryViaEtch(const itf::Via& via, itf::EffectDomain effect, double width, double length);

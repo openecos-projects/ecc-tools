@@ -212,14 +212,20 @@ FieldStack FieldStackAdapter::buildFromLayerTable(const itf::Technology& tech, L
 
 FieldStack FieldStackAdapter::build(const itf::Technology& tech, const StandaloneLayerMap* layer_map)
 {
-  if (auto status = process::validateProcessEvaluation(tech, itf::EffectDomain::kCapacitance, itf::EvaluationStage::kNominalStack); !status)
+  using process::CapacitanceScope;
+  const auto validateCapacitance = [&](CapacitanceScope scope, itf::EvaluationStage stage = itf::EvaluationStage::kExtraction) {
+    return process::validateProcessEvaluation(tech, itf::EffectDomain::kCapacitance, stage, scope);
+  };
+  if (auto status = validateCapacitance(CapacitanceScope::kWiresOnly, itf::EvaluationStage::kNominalStack); !status)
     throw std::runtime_error("FieldStackAdapter: " + status.error);
   if (!tech.stack)
     throw std::runtime_error("FieldStackAdapter: no nominal stack in " + tech.source_name);
 
   FieldStack stack;
-  if (auto status = process::validateProcessEvaluation(tech, itf::EffectDomain::kCapacitance); !status)
+  if (auto status = validateCapacitance(CapacitanceScope::kWiresOnly); !status)
     stack.capacitance_issue = std::move(status.error);
+  if (auto status = validateCapacitance(CapacitanceScope::kViasOnly); !status)
+    stack.via_capacitance_issue = std::move(status.error);
   if (auto status = process::validateProcessEvaluation(tech, itf::EffectDomain::kResistance); !status)
     stack.resistance_issue = std::move(status.error);
   stack.technology_name = tech.globals.technology;
