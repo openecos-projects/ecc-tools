@@ -53,7 +53,7 @@ ecc::TclOption* SdcTclCmd::findOption(const std::string& name) const
   ecc::TclOption* match = nullptr;
   for (auto it = _named_options.lower_bound(name); it != _named_options.end() && it->first.starts_with(name); ++it) {
     if (match != nullptr)
-      throw std::invalid_argument("ambiguous option '" + name + "': " + match->get_option_name() + " or " + it->first);
+      throw InvalidOption("ambiguous option '" + name + "': " + match->get_option_name() + " or " + it->first);
     match = it->second;
   }
   return match;
@@ -90,9 +90,7 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
 
     ecc::TclOption* argument = getArg(argument_index++);
     if (argument == nullptr) {
-      setTclError(std::string("unexpected argument '") + value + "'");
-      setInterpreterError(interp);
-      return TCL_ERROR;
+      throw InvalidOption(std::string("unexpected argument '") + value + "'");
     }
     _option_object_map[argument->get_option_name()] = objv[index];
     _option_object_value_list.emplace_back(argument->get_option_name(), objv[index]);
@@ -100,9 +98,7 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
   }
 
   if (next_is_option_value) {
-    setTclError(std::string("option '") + current_option->get_option_name() + "' requires a value");
-    setInterpreterError(interp);
-    return TCL_ERROR;
+    throw InvalidOption(std::string("option '") + current_option->get_option_name() + "' requires a value");
   }
   if (!check()) {
     setTclError(std::string("invalid ") + get_cmd_name() + " command");

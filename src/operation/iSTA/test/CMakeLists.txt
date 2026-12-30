@@ -131,6 +131,11 @@ target_link_libraries(test_ista_sdc_frontend PRIVATE ista_sdc_frontend)
 add_test(NAME ista_sdc_frontend COMMAND test_ista_sdc_frontend)
 set_tests_properties(ista_sdc_frontend PROPERTIES TIMEOUT 30)
 
+add_executable(test_ista_sdc_trace sdc_trace_test.cpp)
+target_link_libraries(test_ista_sdc_trace PRIVATE ista_sdc_frontend ista_data_manager)
+add_test(NAME ista_sdc_trace COMMAND test_ista_sdc_trace)
+set_tests_properties(ista_sdc_trace PROPERTIES TIMEOUT 30)
+
 # No coordinator, DataManager or graph target: numerical inputs are explicit.
 add_executable(test_ista_delay_calculators delay_calculators_test.cpp)
 target_link_libraries(test_ista_delay_calculators PRIVATE ista_arnoldi_delay_calculator ista_dmp_delay_calculator)

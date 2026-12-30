@@ -8,6 +8,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -18,17 +19,18 @@
 #include "LibParserCpp.hh"
 #include "Logger.hpp"
 #include "STAInterface.hpp"
+#include "SpefParser.hh"
 #include "adapters/ista/STAInterfaceEccdb.h"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "design/netlist/model/NetlistComponents.h"
+#include "json.hpp"
 #include "library/LibraryStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "service/connectivity/ConnectivityService.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/instance/InstanceService.h"
-#include "SpefParser.hh"
 #include "tech/TechStore.h"
 
 namespace {
@@ -147,6 +149,7 @@ class StaNativeAdapterTest : public testing::Test
 
   void TearDown() override
   {
+    ista::STAInterface::setSdcTraceEnabled(false);
     auto& interface = ista::STAInterface::getInst();
     eccdb::adapters::bindStaSource(interface, nullptr);
     ista::STAInterface::destroyInst();
@@ -425,6 +428,61 @@ TEST_F(StaNativeAdapterTest, EscapedDefNamesMatchActualSpefConnections)
   EXPECT_EQ(parasitic_net.resistors()[1].v, sink);
 }
 
+void checkSlackExport(ista::STAInterface& sta)
+{
+  using ista::AnalysisType;
+  using ista::TimingCheckType;
+  auto& groups = STADM.getDatabase().pathGroups();
+  auto& group = groups.emplace_back();
+  group.setName("async");
+  auto& paths = group.endpointPaths()["ff:RN"];
+  for (const auto check :
+       {TimingCheckType::kRecovery, TimingCheckType::kRemoval, TimingCheckType::kClockGatingSetup, TimingCheckType::kClockGatingHold}) {
+    auto& path = paths.emplace_back();
+    path.set_start_point("in");
+    path.set_end_point("ff:RN");
+    path.set_clock_name("launch");
+    path.set_capture_clock_name("capture");
+    path.set_check_type(check);
+    const bool is_max = check == TimingCheckType::kRecovery || check == TimingCheckType::kClockGatingSetup;
+    path.set_analysis_type(is_max ? AnalysisType::kMax : AnalysisType::kMin);
+    path.set_path_delay(2.5);
+    path.set_required_time(3.0);
+    path.set_slack(is_max ? 0.5 : -0.5);
+  }
+  paths.front().set_clock_name("");
+  auto storage = std::make_shared<ista::TimingPathStorage>(std::make_shared<ista::StringTable>());
+  ista::TimingPathNode node;
+  node.arrival = 2.5;
+  node.arc_delay = 0.75;
+  paths.front().setTrace(storage, storage->append(node));
+
+  const auto rows = sta.exportSlackData();
+  EXPECT_TRUE(paths.front().hasDeferredPoints());
+  const auto count = paths.size();
+  groups.pop_back();
+
+  ASSERT_GE(rows.size(), count);
+  const auto offset = rows.size() - count;
+  EXPECT_TRUE(rows[offset].launch_clock.empty());
+  EXPECT_EQ(rows[offset].check, "recovery");
+  EXPECT_EQ(rows[offset + 1].check, "removal");
+  EXPECT_EQ(rows[offset + 2].check, "clock_gating_setup");
+  EXPECT_EQ(rows[offset + 3].check, "clock_gating_hold");
+  EXPECT_EQ(rows.back().analysis_type, "hold");
+  EXPECT_EQ(rows.back().path_group, "async");
+  EXPECT_EQ(rows.back().startpoint, "in");
+  EXPECT_EQ(rows.back().endpoint, "ff:RN");
+  EXPECT_EQ(rows.back().launch_clock, "launch");
+  EXPECT_EQ(rows.back().capture_clock, "capture");
+  EXPECT_DOUBLE_EQ(rows.back().arrival, 2.5);
+  EXPECT_DOUBLE_EQ(rows.back().required, 3.0);
+  EXPECT_DOUBLE_EQ(rows.back().slack, -0.5);
+  EXPECT_TRUE(rows.back().points.empty());
+  ASSERT_EQ(rows[offset].points.size(), 1u);
+  EXPECT_DOUBLE_EQ(rows[offset].points.front().arc_delay, 0.75);
+}
+
 TEST_F(StaNativeAdapterTest, RunsTimingAfterLibertyAndSpefInputsAreDestroyed)
 {
   TemporarySpef fixture{kEscapedSpef};
@@ -463,13 +521,29 @@ library(test) {
       EXPECT_EQ(STADM.getConfig().input_pins, expected);
       interface.destroySTA();
     }
+    ista::STAInterface::setSdcTraceEnabled(true);
     ASSERT_TRUE(interface.initSTA({{"-temp_directory_path", run_dir.string()}, {"-thread_number", 1}}));
     EXPECT_FALSE(STADM.getConfig().input_pins);
     interface.releaseTransientInputs();
   }
 
+  const auto trace = nlohmann::json::parse(interface.exportSdcTraceJson());
+  EXPECT_EQ(trace.at("enabled"), true);
+  EXPECT_EQ(trace.at("mode"), "normal");
+  EXPECT_EQ(trace.at("aborted"), false);
+  ASSERT_EQ(trace.at("records").size(), 2u);
+  for (const auto& record : trace.at("records")) {
+    EXPECT_EQ(record.at("command"), "create_clock");
+    EXPECT_EQ(record.at("execution_status"), "APPLIED");
+  }
+  const auto model = nlohmann::json::parse(interface.exportSdcModelJson());
+  EXPECT_EQ(model.at("clocks").at("root").at("period"), 10.0);
+  EXPECT_EQ(model.at("clocks").at("virtual").at("period"), 20.0);
+  EXPECT_THROW(interface.exportSlackData(), std::runtime_error);
+
   ASSERT_NO_THROW(interface.runSTA());
   EXPECT_TRUE(interface.isTimingReady());
+  checkSlackExport(interface);
   for (const auto* key : {"-input_pins", "-include_input_pins", "-output_sdf", "-check_constant_capacitance"}) {
     EXPECT_THROW(interface.initSTA({{key, int32_t{2}}}), std::invalid_argument);
     EXPECT_TRUE(interface.isTimingReady());

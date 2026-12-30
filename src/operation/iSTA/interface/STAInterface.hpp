@@ -9,6 +9,7 @@
 
 #include "ClockTreeData.hpp"
 #include "TimingData.hpp"
+#include "TimingSlackData.hpp"
 
 namespace eccdb {
 class LibLibrary;
@@ -84,6 +85,16 @@ class STAInterface
   // Export the clock network and source-rise late physical timing from the
   // current completed timing run. The returned graph owns all strings.
   ClockTreeGraphData exportClockTreeGraph();
+
+  // Enable on the calling thread before loading the SDC.
+  static void setSdcTraceEnabled(bool enabled);
+  std::string exportSdcTraceJson();
+  std::string exportSdcModelJson();
+
+  // Paths retained by the most recent completed analysis.
+  std::vector<TimingSlackData> exportSlackData();
+  // Consume one owned row at a time. The visitor must not mutate the STA session.
+  void visitSlackData(const std::function<void(TimingSlackData&&)>& visit);
 
  private:
   static STAInterface* _sta_interface_instance;

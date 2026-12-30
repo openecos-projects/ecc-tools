@@ -107,7 +107,7 @@ LoadTargets findLoadTargets(Tcl_Interp* interp, Database& database, const std::v
       targets.nets.insert(database.network().physicalNet(net));
   }
   if (targets.ports.empty() && targets.nets.empty()) {
-    throw std::invalid_argument("set_load requires a non-empty port or net collection");
+    throw EmptySelection("set_load requires a non-empty port or net collection");
   }
   return targets;
 }
@@ -198,12 +198,7 @@ unsigned TclSetLoad::exec()
   }
   Database& database = data_manager.getDatabase();
   LoadTargets targets;
-  try {
-    targets = findLoadTargets(interpreter(), database, getOptionObjects("objects"));
-  } catch (const std::exception& error) {
-    setTclError(error.what());
-    return 0;
-  }
+  targets = findLoadTargets(interpreter(), database, getOptionObjects("objects"));
   if (!targets.nets.empty()) {
     if (getOptionOrArg("-rise")->is_set_val() || getOptionOrArg("-fall")->is_set_val()) {
       warn("set_load -rise/-fall are ignored for net objects");

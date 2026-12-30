@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "ObjectFilter.hpp"
+#include "SdcError.hpp"
 #include "network/Network.hpp"
 #include "query/SdcObject.hpp"
 
@@ -483,7 +484,7 @@ std::set<std::string> findClocks(Tcl_Interp* interp, Database& database, const s
     clocks.insert(matches.begin(), matches.end());
   }
   if (clocks.empty()) {
-    throw std::invalid_argument("a non-empty clock collection is required");
+    throw EmptySelection("a non-empty clock collection is required");
   }
   return clocks;
 }
@@ -590,7 +591,7 @@ std::vector<std::string> resolvePinTargets(Tcl_Interp* interp, Database& databas
     }
   }
   if (targets.empty())
-    throw std::invalid_argument("constraint requires a non-empty pin or port collection");
+    throw EmptySelection("constraint requires a non-empty pin or port collection");
   return {targets.begin(), targets.end()};
 }
 
@@ -623,7 +624,7 @@ std::vector<std::pair<QueryObjectType, std::string>> resolveClockTargets(Tcl_Int
     }
   }
   if (result.empty())
-    throw std::invalid_argument("constraint requires a non-empty clock, pin or port collection");
+    throw EmptySelection("constraint requires a non-empty clock, pin or port collection");
   return {result.begin(), result.end()};
 }
 

@@ -47,10 +47,12 @@
 #include "PathChecker.hpp"
 #include "SdcCommand.hpp"
 #include "SdcReader.hpp"
+#include "SdcTraceJson.hpp"
 #include "SdfWriter.hpp"
 #include "TimingAnalyzer.hpp"
 #include "TimingReporter.hpp"
 #include "Utility.hpp"
+#include "sdc/SdcModelDump.hpp"
 #include "sdc/TimingClock.hpp"
 #include "sdc/TimingPortConstraint.hpp"
 
@@ -428,6 +430,26 @@ ClockTreeGraphData STAInterface::exportClockTreeGraph()
     throw std::runtime_error("clock-tree graph export requires initialized and executed current-main STA");
   }
   return ista::exportClockTreeGraph(STADM.getDatabase());
+}
+
+void STAInterface::setSdcTraceEnabled(bool enabled)
+{
+  SdcCommand::setTraceEnabled(enabled);
+}
+
+// Keep the trace available for diagnostics even when SDC loading failed.
+std::string STAInterface::exportSdcTraceJson()
+{
+  if (!SdcCommand::isInitialized())
+    throw std::runtime_error("SDC trace export requires an initialized command interpreter");
+  return ista::traceToJson(SdcCommand::getInst().getTrace()).dump();
+}
+
+std::string STAInterface::exportSdcModelJson()
+{
+  if (!DataManager::isInitialized())
+    throw std::runtime_error("SDC model export requires an initialized design");
+  return ista::dumpSdcModel(STADM.getDatabase()).dump();
 }
 
 void STAInterface::wrapDatabase()

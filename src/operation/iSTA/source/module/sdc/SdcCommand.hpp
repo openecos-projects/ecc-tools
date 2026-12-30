@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "SdcTrace.hpp"
+
 #if __has_include(<tcl8.6/tcl.h>)
 #include <tcl8.6/tcl.h>
 #else
@@ -50,6 +52,9 @@ class SdcCommand
   static SdcCommand& getInst();
   static void destroyInst();
   static bool isInitialized();
+  // Opt in on the calling thread before loading constraints.
+  static void setTraceEnabled(bool enabled);
+  static bool isTraceEnabled();
 
   SdcCommand();
   SdcCommand(std::initializer_list<Command> commands);
@@ -69,6 +74,10 @@ class SdcCommand
   const std::vector<SdcError>& getErrors() const { return _errors; }
   void clearErrors() { _errors.clear(); }
 
+  // Top-level commands from the most recent normal evaluation.
+  const SdcTrace& getTrace() const { return _trace; }
+  void clearTrace() { _trace = SdcTrace{}; }
+
  private:
   SdcCommand(const SdcCommand&) = delete;
   SdcCommand& operator=(const SdcCommand&) = delete;
@@ -76,10 +85,13 @@ class SdcCommand
   int evalScript(const std::string& script);
   void addError(unsigned line_number, std::string message);
 
+  int evaluate(const std::string& input, bool is_file);
+
   Tcl_Interp* _interp = nullptr;
   std::vector<SdcError> _errors;
   bool _ignore_unknown_commands = false;
   std::vector<std::string> _ignored_commands;
+  SdcTrace _trace;
 };
 
 namespace sdc {

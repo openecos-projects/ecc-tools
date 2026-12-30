@@ -33,6 +33,7 @@ class SdcObject
   // The option belongs to this interpreter; normal STA queries remain strict.
   static void allowUnboundObjects(Tcl_Interp* interp, bool allow) { Tcl_SetAssocData(interp, "ista.sdc.unbound_objects", nullptr, allow ? interp : nullptr); }
   static bool allowsUnboundObjects(Tcl_Interp* interp) { return Tcl_GetAssocData(interp, "ista.sdc.unbound_objects", nullptr) != nullptr; }
+
   static std::vector<Tcl_Obj*> collection(Tcl_Obj* object)
   {
     std::vector<Tcl_Obj*> result;
