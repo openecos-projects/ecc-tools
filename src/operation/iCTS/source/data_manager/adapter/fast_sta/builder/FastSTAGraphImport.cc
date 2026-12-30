@@ -46,11 +46,20 @@
 #include "FastSTATypes.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
+#include "io/CtsTimingSource.hh"
 #include "io/Wrapper.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
 #include "utility/Utility.hh"
 
 namespace icts {
+
+class FastStaLivePins
+{
+ public:
+  std::shared_ptr<const CtsTimingSnapshot> snapshot;
+  boost::unordered_flat_map<const CtsTimingPin*, FastStaPointIndex> ids;
+  boost::unordered_flat_map<const CtsTimingNet*, FastStaPointIndex> nets;
+};
 
 auto FastStaNode::name() const -> std::string
 {
@@ -72,8 +81,8 @@ auto FastStaContext::findNodeId(const std::string& name) const -> FastStaNodeId
   if (const auto named = node_id_by_name.find(name); named != node_id_by_name.end()) {
     return named->second;
   }
-  if (live_pins && wrapper) {
-    const auto found = live_pins->ids.find(wrapper->findTimingPin(name));
+  if (live_pins && live_pins->snapshot) {
+    const auto found = live_pins->ids.find(live_pins->snapshot->findPin(name));
     if (found != live_pins->ids.end() && nodes.at(found->second).domain != FastStaNodeDomain::kAbsorbed) {
       return found->second;
     }
@@ -86,8 +95,8 @@ auto FastStaContext::findNetId(const std::string& name) const -> FastStaNetId
   if (const auto named = net_id_by_name.find(name); named != net_id_by_name.end()) {
     return named->second;
   }
-  if (live_pins && wrapper) {
-    const auto* source = wrapper->findTimingNet(name);
+  if (live_pins && live_pins->snapshot) {
+    const auto* source = live_pins->snapshot->findNet(name);
     const auto found = live_pins->nets.find(source);
     if (found != live_pins->nets.end() && nets[found->second].source_net == source && nets[found->second].domain != FastStaNetDomain::kAbsorbed) {
       return found->second;
@@ -119,7 +128,7 @@ struct SnapshotNodes
   std::unordered_map<FastStaNodeId, FastStaPoint> overlapped;
   std::unordered_map<std::string, std::unordered_map<std::string, const FastStaPinModel*>> live_pin_models;
 
-  auto idOf(const std::string& name, const idb::IdbPin* pin = nullptr) const -> FastStaNodeId
+  auto idOf(const std::string& name, const CtsTimingPin* pin = nullptr) const -> FastStaNodeId
   {
     if (pin && context.live_pins) {
       const auto found = context.live_pins->ids.find(pin);
@@ -130,7 +139,7 @@ struct SnapshotNodes
     return context.findNodeId(name);
   }
 
-  auto find(const std::string& name, const idb::IdbPin* pin = nullptr) const -> std::optional<SnapshotNode>
+  auto find(const std::string& name, const CtsTimingPin* pin = nullptr) const -> std::optional<SnapshotNode>
   {
     const auto id = idOf(name, pin);
     if (id == kInvalidFastStaNodeId) {
@@ -146,7 +155,7 @@ struct SnapshotNodes
     return SnapshotNode{input->second, id};
   }
 
-  auto contains(const std::string& name, const idb::IdbPin* pin) const -> bool { return find(name, pin).has_value(); }
+  auto contains(const std::string& name, const CtsTimingPin* pin) const -> bool { return find(name, pin).has_value(); }
 };
 
 auto matchesSnapshotNet(const WrapperTimingNet& snapshot, const FastStaNet& net, const FastStaContext& context, const SnapshotNodes& snapshot_nodes) -> bool
@@ -273,6 +282,13 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
   if (!graph.complete()) {
     failure_reason = graph.diagnostic.empty() ? "timing_graph_unavailable" : graph.diagnostic;
     return false;
+  }
+  if (context.live_pins) {
+    if (!graph.snapshot || (context.live_pins->snapshot && context.live_pins->snapshot != graph.snapshot)) {
+      failure_reason = "timing_graph_snapshot_mismatch";
+      return false;
+    }
+    context.live_pins->snapshot = graph.snapshot;
   }
   auto& wrapper = *environment.wrapper;
   if (!graph.nodes.empty()) {
@@ -583,12 +599,6 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
   return true;
 }
 
-void orderChecks(FastStaContext& context)
-{
-  std::ranges::stable_sort(context.editLogicGraph().checks, {},
-                           [](const auto& check) { return std::tuple{check.data_node_id, check.clock_node_id, check.clock_transition}; });
-}
-
 }  // namespace
 
 auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool
@@ -597,7 +607,6 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
   if (!appendTimingBatch(environment, graph, context, nodes, failure_reason)) {
     return false;
   }
-  orderChecks(context);
   for (auto& net : context.nets) {
     if (net.domain == FastStaNetDomain::kLogic && !net.signal_rc) {
       net.editClockState().max_fanout = std::max(0.0, environment.max_fanout);
@@ -630,7 +639,6 @@ auto AppendLiveTimingGraph(const FastStaEnvironment& environment, FastStaContext
     }
     return false;
   }
-  orderChecks(context);
   if (build_occupancy) {
     context.clock_wire_occupancy = environment.wrapper->buildClockWireOccupancy(*context.clock_wire_technology, signal_bounds);
   }

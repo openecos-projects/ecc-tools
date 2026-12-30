@@ -86,7 +86,7 @@ struct SolvedGeometryResult
 };
 
 SolvedGeometryResult solveUniqueProcessGeometry(Database& database,
-                                                const itf::Technology& tech,
+                                                const ProcessTechnology& tech,
                                                 const FieldSolverConfig& fs_cfg,
                                                 int32_t thread_num,
                                                 int32_t corner_idx)
@@ -419,11 +419,11 @@ void FRWCapExtractor::extract()
 
   rc_data.initCapacitance(corner_num, net_num, database.get_topo_pool());
 
-  // Group corners by underlying itf::Technology pointer so temperature corners sharing
+  // Group corners by underlying ProcessTechnology pointer so temperature corners sharing
   // the same physical dielectric/conductor stack reuse the exact 3D electrostatic solution.
-  std::map<const itf::Technology*, std::vector<int32_t>> tech_to_corners;
+  std::map<const ProcessTechnology*, std::vector<int32_t>> tech_to_corners;
   for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
-    const itf::Technology* tech_ptr =
+    const ProcessTechnology* tech_ptr =
         database.get_corner_data_list()[static_cast<std::size_t>(corner_idx)].get_process_technology().get();
     tech_to_corners[tech_ptr].push_back(corner_idx);
   }

@@ -78,7 +78,12 @@ unsigned TclSetClockGroups::exec()
       return 0;
     }
     std::set<std::string> group;
-    group = findClocks(interpreter(), database, names);
+    try {
+      group = findClocks(interpreter(), database, names);
+    } catch (const std::exception& error) {
+      setTclError(error.what());
+      return 0;
+    }
     for (const std::string& name : group) {
       if (seen.contains(name)) {
         setTclError("clock belongs to multiple groups: " + name);

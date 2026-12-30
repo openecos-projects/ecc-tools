@@ -203,18 +203,6 @@ class Utility
     }
   }
 
-  static void removeOutputFile(const std::filesystem::path& path)
-  {
-    std::error_code error;
-    if (std::filesystem::is_directory(std::filesystem::symlink_status(path, error))) {
-      LVSLOG.error(Loc::current(), "Output path is a directory: ", path.string());
-    }
-    std::filesystem::remove(path, error);
-    if (error) {
-      LVSLOG.error(Loc::current(), "Failed to remove output file '", path.string(), "': ", error.message());
-    }
-  }
-
   static std::string getSpaceByTabNum(int32_t tab_num)
   {
     std::string all = "";

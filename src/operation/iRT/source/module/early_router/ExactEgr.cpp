@@ -36,9 +36,7 @@
 #include <utility>
 
 #include "../global_router/GRParams.hpp"
-#include "FixedRouting.h"
 #include "flute.h"
-#include "idm.h"
 
 namespace irt {
 
@@ -4576,821 +4574,15 @@ void resolveActiveLayerRange(const std::vector<ExactEgrLayerSpec>& layers, const
   }
 }
 
-ExactEgrDesignSpec readDesignSpecFromIdb(const ExactEgrConfig& cfg)
-{
-  auto* layout = dmInst->get_idb_layout();
-  auto* design = dmInst->get_idb_design();
-  if (layout == nullptr || design == nullptr) {
-    throw std::invalid_argument("ExactEgr::fromIdb requires a loaded LEF and DEF in iDB");
-  }
-  auto* die = layout->get_die();
-  if (die == nullptr) {
-    throw std::invalid_argument("ExactEgr::fromIdb requires valid die bounds");
-  }
-  auto* rows = layout->get_rows();
-  if (rows == nullptr || rows->get_row_list().empty() || rows->get_row_height() <= 0) {
-    throw std::invalid_argument("ExactEgr::fromIdb requires valid standard-cell ROW definitions");
-  }
-
-  ExactEgrDesignSpec spec;
-  spec.micron_dbu = (design->get_units() != nullptr && design->get_units()->get_micron_dbu() > 0) ? design->get_units()->get_micron_dbu() : 1000;
-  spec.die = {die->get_llx(), die->get_lly(), die->get_urx(), die->get_ury()};
-  spec.row_height = rows->get_row_height();
-  int32_t min_row_x = INT32_MAX;
-  int32_t min_row_y = INT32_MAX;
-  for (auto* row : rows->get_row_list()) {
-    if (row != nullptr && row->get_original_coordinate() != nullptr) {
-      min_row_x = std::min(min_row_x, row->get_original_coordinate()->get_x());
-      min_row_y = std::min(min_row_y, row->get_original_coordinate()->get_y());
-    }
-  }
-  spec.row_ll_x = (min_row_x == INT32_MAX) ? spec.die.xl : min_row_x;
-  spec.row_ll_y = (min_row_y == INT32_MAX) ? spec.die.yl : min_row_y;
-
-  if (layout->get_layers() == nullptr) {
-    throw std::invalid_argument("ExactEgr::fromIdb requires routing layers");
-  }
-  std::vector<idb::IdbLayerRouting*> routing_layers;
-  for (auto* layer : layout->get_layers()->get_layers()) {
-    if (layer != nullptr && layer->is_routing()) {
-      routing_layers.push_back(static_cast<idb::IdbLayerRouting*>(layer));
-    }
-  }
-  std::stable_sort(routing_layers.begin(), routing_layers.end(),
-                   [](idb::IdbLayerRouting* a, idb::IdbLayerRouting* b) { return a->get_order() < b->get_order(); });
-
-  std::vector<std::pair<idb::IdbLayer*, int32_t>> layer_vec;
-  layer_vec.reserve(routing_layers.size());
-  for (auto* rl : routing_layers) {
-    ExactEgrLayerSpec ls;
-    ls.name = rl->get_name();
-    ls.horizontal = rl->is_horizontal();
-    ls.min_width = std::max(0, rl->get_min_width());
-    int32_t spacing = 0;
-    auto table = rl->get_spacing_table();
-    auto parallel = (table != nullptr && table->is_parallel()) ? table->get_parallel() : nullptr;
-    if (parallel != nullptr && !parallel->get_spacing_table().empty() && !parallel->get_spacing_table()[0].empty()) {
-      const auto& prl_list = parallel->get_parallel_length_list();
-      const size_t n_cols = parallel->get_spacing_table()[0].size();
-      size_t prl_col = 0;
-      for (size_t c = 0; c < prl_list.size() && c < n_cols; ++c) {
-        if (prl_list[c] >= 0) {
-          prl_col = c;
-          break;
-        }
-      }
-      spacing = parallel->get_spacing_table()[0][prl_col];
-    } else if (rl->get_spacing_list() != nullptr) {
-      spacing = rl->get_spacing_list()->get_spacing(rl->get_min_width());
-    }
-    ls.spacing = std::max(0, spacing);
-    int32_t pitch = rl->get_pitch_prefer();
-    if (pitch <= 0) {
-      pitch = ls.horizontal ? rl->get_pitch_y() : rl->get_pitch_x();
-    }
-    if (pitch <= 0) {
-      pitch = ls.horizontal ? rl->get_pitch_x() : rl->get_pitch_y();
-    }
-    if (pitch <= 0) {
-      pitch = std::max(1, ls.min_width + ls.spacing);
-    }
-    ls.pitch = pitch;
-    ls.track_offset = ls.horizontal ? rl->get_offset_y() : rl->get_offset_x();
-    layer_vec.emplace_back(rl, static_cast<int32_t>(spec.layers.size()));
-    spec.layers.push_back(std::move(ls));
-  }
-  if (spec.layers.empty()) {
-    throw std::invalid_argument("ExactEgr::fromIdb found zero routing layers");
-  }
-
-  auto findLayerId = [&](idb::IdbLayer* layer) -> int32_t {
-    for (const auto& [ptr, id] : layer_vec) {
-      if (ptr == layer) {
-        return id;
-      }
-    }
-    return -1;
-  };
-
-  int32_t bot_layer = 0;
-  int32_t top_layer = 0;
-  resolveActiveLayerRange(spec.layers, cfg, bot_layer, top_layer);
-  auto isActiveLayer = [&](idb::IdbLayer* layer) -> bool {
-    const int32_t id = findLayerId(layer);
-    return id >= bot_layer && id <= top_layer;
-  };
-
-  if (auto* tg_list = layout->get_track_grid_list()) {
-    for (auto* tg : tg_list->get_track_grid_list()) {
-      if (tg == nullptr || tg->get_track() == nullptr) {
-        continue;
-      }
-      auto* tr = tg->get_track();
-      const bool horiz = tr->is_track_horizontal();
-      const int32_t start = static_cast<int32_t>(tr->get_start());
-      const int32_t pitch = static_cast<int32_t>(tr->get_pitch());
-      const int32_t count = static_cast<int32_t>(tg->get_track_num());
-      for (auto* layer : tg->get_layer_list()) {
-        const int32_t id = findLayerId(layer);
-        if (id >= 0) {
-          spec.layers[id].track_grids.push_back({horiz, start, pitch, count});
-        }
-      }
-    }
-  }
-
-  auto pushRectTo = [&](std::vector<ExactEgrObstacleSpec>& dst, idb::IdbLayer* layer, const idb::IdbRect* rect, ExactEgrObstacleClass cls) {
-    if (rect == nullptr || rect->get_high_x() <= rect->get_low_x() || rect->get_high_y() <= rect->get_low_y()) {
-      return;
-    }
-    const int32_t id = findLayerId(layer);
-    if (id >= bot_layer && id <= top_layer) {
-      dst.push_back({id, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(), cls});
-    }
-  };
-  auto pushShape = [&](idb::IdbLayerShape* shape, ExactEgrObstacleClass cls) {
-    if (shape == nullptr) {
-      return;
-    }
-    const int32_t id = findLayerId(shape->get_layer());
-    if (id < bot_layer || id > top_layer) {
-      return;
-    }
-    for (auto* rect : shape->get_rect_list()) {
-      if (rect != nullptr && rect->get_high_x() > rect->get_low_x() && rect->get_high_y() > rect->get_low_y()) {
-        spec.static_obstacles.push_back({id, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(), cls});
-      }
-    }
-  };
-  auto pushVia = [&](idb::IdbVia* via, ExactEgrObstacleClass cls) {
-    if (via == nullptr || via->peek_instance() == nullptr) {
-      return;
-    }
-    auto top_shape = via->get_top_layer_shape();
-    auto bot_shape = via->get_bottom_layer_shape();
-    pushShape(&top_shape, cls);
-    pushShape(&bot_shape, cls);
-  };
-  auto pushWireListGeometry = [&](std::vector<ExactEgrObstacleSpec>& dst, auto* wires, ExactEgrObstacleClass cls) -> bool {
-    if (wires == nullptr) {
-      return false;
-    }
-    bool added = false;
-    for (auto* wire : wires->get_wire_list()) {
-      if (wire == nullptr) {
-        continue;
-      }
-      for (auto* seg : wire->get_segment_list()) {
-        if (seg == nullptr) {
-          continue;
-        }
-        const idb::IdbRoutingGeometry geometry(seg);
-        for (const auto& [layer, rect] : geometry.rectangles()) {
-          added = true;
-          pushRectTo(dst, layer, &rect, cls);
-        }
-      }
-    }
-    return added;
-  };
-  auto isPhysicalPin = [](idb::IdbPin* pin) -> bool { return pin != nullptr && pin->get_term() != nullptr && pin->get_term()->get_port_number() > 0; };
-  auto hasAtLeastTwoPhysicalPins = [&](idb::IdbNet* net) -> bool {
-    int32_t count = 0;
-    for (auto* pl : {net->get_instance_pin_list(), net->get_io_pins()}) {
-      if (pl == nullptr) {
-        continue;
-      }
-      for (auto* pin : pl->get_pin_list()) {
-        if (!isPhysicalPin(pin)) {
-          continue;
-        }
-        if (++count >= 2) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  std::unordered_map<idb::IdbNet*, bool> two_phys_pin_cache;
-  auto hasAtLeastTwoPhysicalPinsCached = [&](idb::IdbNet* net) -> bool {
-    if (net == nullptr) {
-      return false;
-    }
-    auto [it, inserted] = two_phys_pin_cache.emplace(net, false);
-    if (inserted) {
-      it->second = hasAtLeastTwoPhysicalPins(net);
-    }
-    return it->second;
-  };
-  auto isIoPadDirectNet = [](idb::IdbNet* net) -> bool {
-    if (net == nullptr || !net->has_io_pins() || net->get_io_pins() == nullptr || net->get_io_pins()->get_pin_num() != 1
-        || net->get_instance_list() == nullptr) {
-      return false;
-    }
-    const auto& insts = net->get_instance_list()->get_instance_list();
-    if (insts.size() != 1 || insts.front() == nullptr) {
-      return false;
-    }
-    auto* master = insts.front()->get_cell_master();
-    return master != nullptr && master->is_pad();
-  };
-  auto isPreservedFixedNet = [](idb::IdbNet* net) -> bool {
-    return net != nullptr && net->get_wire_list() != nullptr && net->get_io_pins() != nullptr && net->get_instance_pin_list() != nullptr
-           && preserveFixedRouting(*net);
-  };
-  std::unordered_map<idb::IdbNet*, bool> preserved_net_cache;
-  auto isPreservedFixedCached = [&](idb::IdbNet* net) -> bool {
-    if (net == nullptr || net->get_wire_list() == nullptr || !net->get_wire_list()->has_fixed_wire()) {
-      return false;
-    }
-    auto [it, inserted] = preserved_net_cache.emplace(net, false);
-    if (inserted) {
-      it->second = isPreservedFixedNet(net);
-    }
-    return it->second;
-  };
-  auto pushInactivePin = [&](idb::IdbPin* pin, ExactEgrObstacleClass cls) {
-    if (pin == nullptr) {
-      return;
-    }
-    auto* net = pin->get_net();
-    if (net != nullptr && !net->is_pdn() && !isIoPadDirectNet(net) && !isPreservedFixedCached(net) && hasAtLeastTwoPhysicalPinsCached(net)) {
-      return;
-    }
-    for (auto* shape : pin->get_port_box_list()) {
-      pushShape(shape, cls);
-    }
-    for (auto* via : pin->get_via_list()) {
-      pushVia(via, cls);
-    }
-  };
-
-  // Special net obstacles (PG stripes, rails, vias, polygons).
-  if (auto* special_nets = design->get_special_net_list()) {
-    for (auto* net : special_nets->get_net_list()) {
-      if (net != nullptr) {
-        pushWireListGeometry(spec.static_obstacles, net->get_wire_list(), ExactEgrObstacleClass::kPdn);
-      }
-    }
-  }
-
-  // Stationary macro/cell OBS and inactive pin obstacles.
-  // Cache per-master active-layer geometry to skip non-active fixed cells in O(1).
-  struct MasterActiveFlags
-  {
-    bool has_active_obs = true;
-    bool has_active_pin = true;
-  };
-  std::unordered_map<idb::IdbCellMaster*, MasterActiveFlags> master_active_cache;
-  idb::IdbCellMaster* last_master = nullptr;
-  MasterActiveFlags last_master_flags{true, true};
-  auto queryMasterActive = [&](idb::IdbCellMaster* master) -> MasterActiveFlags {
-    if (master == nullptr) {
-      return {true, true};
-    }
-    if (master == last_master) {
-      return last_master_flags;
-    }
-    auto it = master_active_cache.find(master);
-    if (it != master_active_cache.end()) {
-      last_master = master;
-      last_master_flags = it->second;
-      return it->second;
-    }
-    MasterActiveFlags fl{false, false};
-    for (auto* obs : master->get_obs_list()) {
-      if (obs == nullptr) {
-        continue;
-      }
-      for (auto* obs_layer : obs->get_obs_layer_list()) {
-        if (obs_layer != nullptr && obs_layer->get_shape() != nullptr && isActiveLayer(obs_layer->get_shape()->get_layer())) {
-          fl.has_active_obs = true;
-          break;
-        }
-      }
-      if (fl.has_active_obs) {
-        break;
-      }
-    }
-    for (auto* term : master->get_term_list()) {
-      if (term == nullptr) {
-        continue;
-      }
-      for (auto* port : term->get_port_list()) {
-        if (port == nullptr) {
-          continue;
-        }
-        if (!port->get_via_list().empty()) {
-          fl.has_active_pin = true;
-          break;
-        }
-        for (auto* shape : port->get_layer_shape()) {
-          if (shape != nullptr && isActiveLayer(shape->get_layer())) {
-            fl.has_active_pin = true;
-            break;
-          }
-        }
-        if (fl.has_active_pin) {
-          break;
-        }
-      }
-      if (fl.has_active_pin) {
-        break;
-      }
-    }
-    master_active_cache.emplace(master, fl);
-    last_master = master;
-    last_master_flags = fl;
-    return fl;
-  };
-
-  if (auto* inst_list = design->get_instance_list()) {
-    for (auto* inst : inst_list->get_instance_list()) {
-      if (inst == nullptr) {
-        continue;
-      }
-      auto* master = inst->get_cell_master();
-      const bool is_macro = master != nullptr && master->is_block();
-      const bool is_io_cell = master != nullptr && master->is_io_cell();
-      const bool is_static = inst->is_fixed() || inst->is_cover() || (inst->is_placed() && (is_macro || is_io_cell));
-      if (is_static) {
-        const MasterActiveFlags fl = queryMasterActive(master);
-        if (!fl.has_active_obs && !fl.has_active_pin) {
-          continue;
-        }
-        const auto cls = is_macro ? ExactEgrObstacleClass::kMacroObs : ExactEgrObstacleClass::kBlockage;
-        if (fl.has_active_obs) {
-          for (auto* shape : inst->get_obs_box_list()) {
-            pushShape(shape, cls);
-          }
-        }
-        if (fl.has_active_pin) {
-          if (auto* pin_list = inst->get_pin_list()) {
-            for (auto* pin : pin_list->get_pin_list()) {
-              pushInactivePin(pin, cls);
-            }
-          }
-        }
-      }
-    }
-  }
-  if (auto* io_pins = design->get_io_pin_list()) {
-    for (auto* pin : io_pins->get_pin_list()) {
-      pushInactivePin(pin, ExactEgrObstacleClass::kBlockage);
-    }
-  }
-
-  // DEF routing blockages.
-  if (auto* blockages = design->get_blockage_list()) {
-    for (auto* blockage : blockages->get_blockage_list()) {
-      if (blockage != nullptr && blockage->is_routing_blockage()) {
-        auto* rb = static_cast<idb::IdbRoutingBlockage*>(blockage);
-        for (auto* rect : rb->get_rect_list()) {
-          pushRectTo(spec.static_obstacles, rb->get_layer(), rect, ExactEgrObstacleClass::kBlockage);
-        }
-      }
-    }
-  }
-
-  // Extract pin physical layer and center coordinate from port shapes and pin vias.
-  auto extractPinGeom = [&](idb::IdbPin* pin, int32_t& out_x, int32_t& out_y, int8_t& out_layer) -> bool {
-    if (!isPhysicalPin(pin)) {
-      return false;
-    }
-    int32_t best_layer = -1;
-    int32_t llx = INT32_MAX;
-    int32_t lly = INT32_MAX;
-    int32_t urx = INT32_MIN;
-    int32_t ury = INT32_MIN;
-    auto accumulateShape = [&](idb::IdbLayerShape* shape) {
-      if (shape == nullptr) {
-        return;
-      }
-      const int32_t lid = findLayerId(shape->get_layer());
-      if (lid < 0) {
-        return;
-      }
-      if (isBetterPinRoutingLayer(lid, best_layer, bot_layer, top_layer)) {
-        best_layer = lid;
-        llx = INT32_MAX;
-        lly = INT32_MAX;
-        urx = INT32_MIN;
-        ury = INT32_MIN;
-      }
-      if (lid == best_layer) {
-        for (auto* rect : shape->get_rect_list()) {
-          if (rect == nullptr) {
-            continue;
-          }
-          llx = std::min(llx, rect->get_low_x());
-          lly = std::min(lly, rect->get_low_y());
-          urx = std::max(urx, rect->get_high_x());
-          ury = std::max(ury, rect->get_high_y());
-        }
-      }
-    };
-    for (auto* shape : pin->get_port_box_list()) {
-      accumulateShape(shape);
-    }
-    for (auto* via : pin->get_via_list()) {
-      if (via == nullptr || via->peek_instance() == nullptr) {
-        continue;
-      }
-      auto top_shape = via->get_top_layer_shape();
-      auto bot_shape = via->get_bottom_layer_shape();
-      accumulateShape(&top_shape);
-      accumulateShape(&bot_shape);
-    }
-    if (best_layer >= 0 && llx <= urx && lly <= ury) {
-      out_x = static_cast<int32_t>((static_cast<int64_t>(llx) + urx) / 2);
-      out_y = static_cast<int32_t>((static_cast<int64_t>(lly) + ury) / 2);
-      out_layer = static_cast<int8_t>(best_layer);
-      return true;
-    }
-    if (auto* coord = pin->get_average_coordinate()) {
-      out_x = coord->get_x();
-      out_y = coord->get_y();
-      out_layer = (best_layer >= 0) ? static_cast<int8_t>(best_layer) : 0;
-      return true;
-    }
-    return false;
-  };
-
-  // Thread-safe read-only driver pin lookup.
-  auto findDrivingPin = [](idb::IdbNet* net) -> idb::IdbPin* {
-    auto* inst_pins = net->get_instance_pin_list();
-    auto* io_pins = net->get_io_pins();
-    if (inst_pins != nullptr) {
-      for (auto* pin : inst_pins->get_pin_list()) {
-        if (pin != nullptr && pin->get_term() != nullptr
-            && (pin->get_term()->get_direction() == idb::IdbConnectDirection::kOutput
-                || pin->get_term()->get_direction() == idb::IdbConnectDirection::kOutputTriState)) {
-          return pin;
-        }
-      }
-    }
-    if (io_pins != nullptr) {
-      for (auto* io_pin : io_pins->get_pin_list()) {
-        if (io_pin != nullptr && io_pin->get_term() != nullptr && io_pin->get_term()->get_direction() == idb::IdbConnectDirection::kInput) {
-          return io_pin;
-        }
-      }
-      for (auto* io_pin : io_pins->get_pin_list()) {
-        if (io_pin != nullptr && io_pin->get_term() != nullptr && io_pin->get_term()->get_direction() == idb::IdbConnectDirection::kInOut) {
-          return io_pin;
-        }
-      }
-      if (!io_pins->get_pin_list().empty()) {
-        return io_pins->get_pin_list().front();
-      }
-    }
-    if (inst_pins != nullptr && !inst_pins->get_pin_list().empty()) {
-      return inst_pins->get_pin_list().front();
-    }
-    return nullptr;
-  };
-
-  // Signal netlist and FIXED/COVER/SPECIAL (or preserved ROUTED) preroute obstacles.
-  if (auto* net_list = design->get_net_list()) {
-    const auto& nets = net_list->get_net_list();
-    std::vector<idb::IdbNet*> valid_nets;
-    valid_nets.reserve(nets.size());
-    for (auto* net : nets) {
-      if (net == nullptr) {
-        continue;
-      }
-      if (net->is_pdn()) {
-        pushWireListGeometry(spec.static_obstacles, net->get_special_wire_list(), ExactEgrObstacleClass::kPdn);
-        pushWireListGeometry(spec.static_obstacles, net->get_wire_list(), ExactEgrObstacleClass::kPdn);
-        continue;
-      }
-      valid_nets.push_back(net);
-    }
-    const int32_t n_valid = static_cast<int32_t>(valid_nets.size());
-    spec.nets.resize(static_cast<size_t>(n_valid));
-
-    const int32_t idb_threads = cfg.num_threads > 0 ? cfg.num_threads : std::max(1, omp_get_max_threads());
-    const int32_t use_threads = (n_valid > 4096 && idb_threads > 1) ? idb_threads : 1;
-    std::vector<std::vector<ExactEgrObstacleSpec>> tls_obs(static_cast<size_t>(use_threads));
-
-#pragma omp parallel num_threads(use_threads) if (use_threads > 1)
-    {
-      const int32_t tid = (use_threads > 1) ? omp_get_thread_num() : 0;
-      auto& local_obs = tls_obs[static_cast<size_t>(tid)];
-#pragma omp for schedule(static)
-      for (int32_t i = 0; i < n_valid; ++i) {
-        auto* net = valid_nets[i];
-        bool has_fixed_wire = false;
-        const bool has_special_wire = pushWireListGeometry(local_obs, net->get_special_wire_list(), ExactEgrObstacleClass::kPreroute);
-        bool has_routed_preroute = false;
-        const bool io_pad_direct = isIoPadDirectNet(net);
-        const bool preserve_fixed = isPreservedFixedNet(net);
-        const bool single_or_empty = !hasAtLeastTwoPhysicalPins(net);
-        const bool skip_routed_net = io_pad_direct || preserve_fixed || single_or_empty || (net->is_clock() && !cfg.route_clock_nets);
-        if (auto* wl = net->get_wire_list()) {
-          visitFixedGeometry(*net, [&](idb::IdbLayer* layer, const idb::IdbRect& rect, size_t) {
-            has_fixed_wire = true;
-            if (layer != nullptr && layer->is_routing()) {
-              pushRectTo(local_obs, layer, &rect, ExactEgrObstacleClass::kPreroute);
-            }
-          });
-          if (cfg.respect_routed_wires || skip_routed_net) {
-            for (auto* wire : wl->get_wire_list()) {
-              if (wire == nullptr || wire->get_wire_statement() != idb::IdbWiringStatement::kRouted) {
-                continue;
-              }
-              for (auto* seg : wire->get_segment_list()) {
-                if (seg == nullptr) {
-                  continue;
-                }
-                const idb::IdbRoutingGeometry geometry(seg);
-                for (const auto& [layer, rect] : geometry.rectangles()) {
-                  has_routed_preroute = true;
-                  pushRectTo(local_obs, layer, &rect, ExactEgrObstacleClass::kPreroute);
-                }
-              }
-            }
-          }
-        }
-
-        auto& ns = spec.nets[static_cast<size_t>(i)];
-        ns.net_id = i;
-        ns.name = net->get_net_name();
-        ns.is_clock = net->is_clock();
-        ns.has_fixed_preroute = has_fixed_wire || has_special_wire || has_routed_preroute;
-        ns.is_fixed_routed = preserve_fixed || io_pad_direct;
-        ns.is_complete_preroute = preserve_fixed && !net->is_clock() && !io_pad_direct && fixedGeometryConnectsPins(*net);
-        const bool need_partial_geom = !ns.is_clock && !ns.is_fixed_routed && !single_or_empty && (has_fixed_wire || has_special_wire);
-
-        if (need_partial_geom) {
-          auto addFixedMetalRect = [&](idb::IdbLayer* layer, const idb::IdbRect& rect) {
-            const int32_t lid = findLayerId(layer);
-            if (lid >= 0) {
-              ns.fixed_metal_rects.push_back({static_cast<int8_t>(lid), rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y()});
-            }
-          };
-          auto addFixedVia = [&](idb::IdbVia* via) {
-            if (via == nullptr || via->peek_instance() == nullptr) {
-              ns.has_unsupported_fixed_geometry = true;
-              return;
-            }
-            auto top_shape = via->get_top_layer_shape();
-            auto bot_shape = via->get_bottom_layer_shape();
-            auto cut_shape = via->get_cut_layer_shape();
-            int32_t top_lid = findLayerId(top_shape.get_layer());
-            int32_t bot_lid = findLayerId(bot_shape.get_layer());
-            if (top_lid < 0 || bot_lid < 0 || top_lid == bot_lid) {
-              ns.has_unsupported_fixed_geometry = true;
-              return;
-            }
-            idb::IdbRect top_bb = top_shape.get_bounding_box();
-            idb::IdbRect bot_bb = bot_shape.get_bounding_box();
-            if (bot_lid > top_lid) {
-              std::swap(bot_lid, top_lid);
-              std::swap(bot_bb, top_bb);
-            }
-            if (top_lid - bot_lid != 1) {
-              ns.has_unsupported_fixed_geometry = true;
-              return;
-            }
-            if (cut_shape.get_rect_list().size() > 1) {
-              ns.has_approximate_fixed_geometry = true;
-            }
-            int32_t vx = static_cast<int32_t>((static_cast<int64_t>(bot_bb.get_low_x()) + bot_bb.get_high_x()) / 2);
-            int32_t vy = static_cast<int32_t>((static_cast<int64_t>(bot_bb.get_low_y()) + bot_bb.get_high_y()) / 2);
-            if (auto* coord = via->get_coordinate()) {
-              vx = coord->get_x();
-              vy = coord->get_y();
-            }
-            ExactEgrFixedVia fv;
-            fv.x_dbu = vx;
-            fv.y_dbu = vy;
-            fv.bottom_layer = static_cast<int8_t>(bot_lid);
-            fv.top_layer = static_cast<int8_t>(top_lid);
-            fv.bottom_box = {bot_bb.get_low_x(), bot_bb.get_low_y(), bot_bb.get_high_x(), bot_bb.get_high_y()};
-            fv.top_box = {top_bb.get_low_x(), top_bb.get_low_y(), top_bb.get_high_x(), top_bb.get_high_y()};
-            fv.has_boxes = true;
-            ns.fixed_vias.push_back(fv);
-          };
-
-          if (auto* wl = net->get_wire_list()) {
-            for (auto* wire : wl->get_wire_list()) {
-              if (wire == nullptr || !wire->is_fixed()) {
-                continue;
-              }
-              for (auto* seg : wire->get_segment_list()) {
-                if (seg == nullptr) {
-                  continue;
-                }
-                const auto& pts = seg->get_point_list();
-                for (size_t k = 1; k < pts.size(); ++k) {
-                  if (pts[k - 1] != nullptr && pts[k] != nullptr && pts[k - 1]->get_x() != pts[k]->get_x() && pts[k - 1]->get_y() != pts[k]->get_y()) {
-                    ns.has_unsupported_fixed_geometry = true;
-                  }
-                }
-                if (auto* layer = dynamic_cast<idb::IdbLayerRouting*>(seg->get_layer())) {
-                  if (seg->is_rect() && seg->get_delta_rect()) {
-                    addFixedMetalRect(layer, seg->get_segment_rect());
-                  }
-                  seg->for_each_wire_rect([&](size_t, const idb::IdbRect& rect) { addFixedMetalRect(layer, rect); });
-                }
-                for (auto* via : seg->get_via_list()) {
-                  addFixedVia(via);
-                }
-              }
-            }
-          }
-          if (auto* swl = net->get_special_wire_list()) {
-            for (auto* wire : swl->get_wire_list()) {
-              if (wire == nullptr) {
-                continue;
-              }
-              for (auto* seg : wire->get_segment_list()) {
-                if (seg == nullptr) {
-                  continue;
-                }
-                if (seg->is_polygon()) {
-                  const auto& poly = seg->get_polygon();
-                  bool ortho = poly.size() >= 4;
-                  size_t distinct = 0;
-                  if (!poly.empty()) {
-                    const auto* prev = &poly.back();
-                    for (const auto& pt : poly) {
-                      if (prev->get_x() != pt.get_x() && prev->get_y() != pt.get_y()) {
-                        ortho = false;
-                      }
-                      if (!(pt == *prev)) {
-                        ++distinct;
-                      }
-                      prev = &pt;
-                    }
-                  }
-                  if (!ortho || distinct < 4) {
-                    ns.has_unsupported_fixed_geometry = true;
-                  }
-                } else {
-                  const auto& pts = seg->get_point_list();
-                  for (size_t k = 1; k < pts.size(); ++k) {
-                    if (pts[k - 1] != nullptr && pts[k] != nullptr && pts[k - 1]->get_x() != pts[k]->get_x() && pts[k - 1]->get_y() != pts[k]->get_y()) {
-                      ns.has_unsupported_fixed_geometry = true;
-                    }
-                  }
-                }
-                if (auto* layer = dynamic_cast<idb::IdbLayerRouting*>(seg->get_layer())) {
-                  for (const auto& rect : seg->get_metal_rects()) {
-                    addFixedMetalRect(layer, rect);
-                  }
-                }
-                for (auto* via : seg->get_via_list()) {
-                  addFixedVia(via);
-                }
-              }
-            }
-          }
-        }
-
-        auto appendPinCopperShapes = [&](idb::IdbPin* pin, std::vector<ExactEgrLayerRect>& dst) {
-          auto pushPinShape = [&](idb::IdbLayerShape* shape) {
-            if (shape == nullptr) {
-              return;
-            }
-            const int32_t lid = findLayerId(shape->get_layer());
-            if (lid < 0) {
-              return;
-            }
-            for (auto* rect : shape->get_rect_list()) {
-              if (rect != nullptr) {
-                dst.push_back({static_cast<int8_t>(lid), rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-              }
-            }
-          };
-          for (auto* shape : pin->get_port_box_list()) {
-            pushPinShape(shape);
-          }
-          for (auto* via : pin->get_via_list()) {
-            if (via == nullptr || via->peek_instance() == nullptr) {
-              continue;
-            }
-            auto top_shape = via->get_top_layer_shape();
-            auto bot_shape = via->get_bottom_layer_shape();
-            pushPinShape(&top_shape);
-            pushPinShape(&bot_shape);
-          }
-        };
-
-        idb::IdbPin* drv = findDrivingPin(net);
-
-        auto* inst_pins = net->get_instance_pin_list();
-        auto* io_pins = net->get_io_pins();
-        const size_t est_pins = (inst_pins != nullptr ? inst_pins->get_pin_list().size() : 0) + (io_pins != nullptr ? io_pins->get_pin_list().size() : 0);
-        ns.pins.reserve(est_pins);
-
-        if (inst_pins != nullptr) {
-          for (auto* pin : inst_pins->get_pin_list()) {
-            if (pin == nullptr) {
-              continue;
-            }
-            auto* inst = pin->get_instance();
-            if (inst == nullptr) {
-              continue;
-            }
-            int32_t px = 0, py = 0;
-            int8_t pl = 0;
-            if (!extractPinGeom(pin, px, py, pl)) {
-              continue;
-            }
-            ExactEgrPinSpec ps;
-            const auto& iname = inst->get_name();
-            const auto& pname = pin->get_pin_name();
-            ps.name.reserve(iname.size() + 1 + pname.size());
-            ps.name.append(iname);
-            ps.name.push_back(':');
-            ps.name.append(pname);
-            ps.x_dbu = px;
-            ps.y_dbu = py;
-            ps.physical_layer = pl;
-            ps.is_driver = (pin == drv);
-            auto* master = inst->get_cell_master();
-            ps.is_macro_pin = (master != nullptr && master->is_block());
-            ps.is_io_pin = false;
-            if (need_partial_geom) {
-              appendPinCopperShapes(pin, ps.shapes);
-            }
-            ns.pins.push_back(std::move(ps));
-          }
-        }
-        if (io_pins != nullptr) {
-          for (auto* pin : io_pins->get_pin_list()) {
-            if (pin == nullptr) {
-              continue;
-            }
-            int32_t px = 0, py = 0;
-            int8_t pl = 0;
-            if (!extractPinGeom(pin, px, py, pl)) {
-              continue;
-            }
-            ExactEgrPinSpec ps;
-            ps.name = pin->get_pin_name();
-            ps.x_dbu = px;
-            ps.y_dbu = py;
-            ps.physical_layer = pl;
-            ps.is_driver = (pin == drv);
-            ps.is_macro_pin = false;
-            ps.is_io_pin = true;
-            if (need_partial_geom) {
-              appendPinCopperShapes(pin, ps.shapes);
-            }
-            ns.pins.push_back(std::move(ps));
-          }
-        }
-      }
-    }
-
-    size_t extra_obs = 0;
-    for (const auto& lo : tls_obs) {
-      extra_obs += lo.size();
-    }
-    if (extra_obs > 0) {
-      spec.static_obstacles.reserve(spec.static_obstacles.size() + extra_obs);
-      for (const auto& lo : tls_obs) {
-        spec.static_obstacles.insert(spec.static_obstacles.end(), lo.begin(), lo.end());
-      }
-    }
-  }
-
-  return spec;
-}
-
 }  // namespace
 
 struct ExactEgrSession::Impl
 {
-  static inline uint64_t splitMix64(uint64_t x)
-  {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-  }
-
-  static inline uint64_t usageEdgeZobrist(uint32_t idx, int16_t u)
-  {
-    if (u == 0) {
-      return 0ULL;
-    }
-    return splitMix64((static_cast<uint64_t>(idx) << 16) ^ static_cast<uint64_t>(static_cast<uint16_t>(u)) ^ 0xa5a5a5a55a5a5a5aULL);
-  }
-
   ExactEgrConfig cfg;
   ExactGrid3D grid;
-  Flute::LutLease flute_lease;
   int32_t num_threads = 1;
   double init_ms = 0.0;
   uint64_t epoch = 0;
-  uint64_t usage_hash = 0;
-  int64_t total_overflow_units = 0;
-  uint64_t epoch_dirty_log_base_epoch = 1;
-  std::vector<std::pair<uint64_t, int32_t>> epoch_dirty_log;
 
   // Pending net specs consumed and cleared by buildInitial.
   std::vector<ExactEgrNetSpec> pending_nets;
@@ -5442,39 +4634,11 @@ struct ExactEgrSession::Impl
     return string_pool.substr(off, len);
   }
 
-  void recordDirtyNet(int32_t net_id, uint64_t ep)
-  {
-    if (net_id < 0 || net_id >= static_cast<int32_t>(metas.size())) {
-      return;
-    }
-    metas[net_id].dirty_epoch = ep;
-    epoch_dirty_log.emplace_back(ep, net_id);
-    if (epoch_dirty_log.size() > std::max<size_t>(4096, metas.size() * 4)) {
-      epoch_dirty_log.clear();
-      epoch_dirty_log.reserve(metas.size());
-      for (int32_t id = 0; id < static_cast<int32_t>(metas.size()); ++id) {
-        if (metas[id].dirty_epoch > epoch_dirty_log_base_epoch) {
-          epoch_dirty_log.emplace_back(metas[id].dirty_epoch, id);
-        }
-      }
-      std::sort(epoch_dirty_log.begin(), epoch_dirty_log.end());
-    }
-  }
-
   void applyUsageDelta(const ExactEgrGridSeg* segs, int32_t n_segs, const ExactEgrGridVia* vias, int32_t n_vias, int16_t wire_units, int16_t sign)
   {
     visitRouteUsage(grid, segs, n_segs, vias, n_vias, wire_units, cfg.via_demand_units, [&](uint32_t idx, int16_t units) {
-      const int16_t prev = grid.usage[idx];
-      const int32_t updated = static_cast<int32_t>(prev) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
-      const int16_t next = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
-      if (next != prev) {
-        grid.usage[idx] = next;
-        usage_hash ^= usageEdgeZobrist(idx, prev) ^ usageEdgeZobrist(idx, next);
-        const int32_t usable = grid.usableUnits(idx);
-        const int32_t old_ov = prev > usable ? (static_cast<int32_t>(prev) - usable) : 0;
-        const int32_t new_ov = next > usable ? (static_cast<int32_t>(next) - usable) : 0;
-        total_overflow_units += static_cast<int64_t>(new_ov - old_ov);
-      }
+      const int32_t updated = static_cast<int32_t>(grid.usage[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
+      grid.usage[idx] = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
     });
   }
 
@@ -5490,15 +4654,6 @@ struct ExactEgrSession::Impl
           return;
         }
         if (__atomic_compare_exchange_n(&grid.usage[idx], &prev, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-          const uint64_t h_delta = usageEdgeZobrist(idx, prev) ^ usageEdgeZobrist(idx, next);
-          __atomic_fetch_xor(&usage_hash, h_delta, __ATOMIC_RELAXED);
-          const int32_t usable = grid.usableUnits(idx);
-          const int32_t old_ov = prev > usable ? (static_cast<int32_t>(prev) - usable) : 0;
-          const int32_t new_ov = next > usable ? (static_cast<int32_t>(next) - usable) : 0;
-          const int64_t ov_delta = static_cast<int64_t>(new_ov - old_ov);
-          if (ov_delta != 0) {
-            __atomic_fetch_add(&total_overflow_units, ov_delta, __ATOMIC_RELAXED);
-          }
           cost_cache.markDirtyAtomic(horiz, ex, ey, tls_hb2, tls_vb2);
           return;
         }
@@ -5533,17 +4688,8 @@ struct ExactEgrSession::Impl
   void applyNetUsage(int32_t net_id, int16_t sign)
   {
     visitNetUsage(net_id, [&](uint32_t idx, int16_t units) {
-      const int16_t prev = grid.usage[idx];
-      const int32_t updated = static_cast<int32_t>(prev) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
-      const int16_t next = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
-      if (next != prev) {
-        grid.usage[idx] = next;
-        usage_hash ^= usageEdgeZobrist(idx, prev) ^ usageEdgeZobrist(idx, next);
-        const int32_t usable = grid.usableUnits(idx);
-        const int32_t old_ov = prev > usable ? (static_cast<int32_t>(prev) - usable) : 0;
-        const int32_t new_ov = next > usable ? (static_cast<int32_t>(next) - usable) : 0;
-        total_overflow_units += static_cast<int64_t>(new_ov - old_ov);
-      }
+      const int32_t updated = static_cast<int32_t>(grid.usage[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(units);
+      grid.usage[idx] = static_cast<int16_t>(clampInt(updated, 0, INT16_MAX));
     });
   }
 
@@ -5575,23 +4721,13 @@ struct ExactEgrSession::Impl
     const int32_t gy_lo = coordToGCell(grid.info.y_edges, box.yl);
     const int32_t gy_hi = coordToGCell(grid.info.y_edges, box.yh);
     const int32_t a = 0;
-    auto updateCellBlocked = [&](uint32_t idx) {
-      const int32_t old_usable = grid.usableUnits(idx);
-      const int32_t v = static_cast<int32_t>(grid.cell_blocked[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(blockage_units);
-      grid.cell_blocked[idx] = static_cast<uint16_t>(clampInt(v, 0, UINT16_MAX));
-      const int32_t new_usable = grid.usableUnits(idx);
-      if (new_usable != old_usable) {
-        const int32_t u = static_cast<int32_t>(grid.usage[idx]);
-        const int32_t old_ov = u > old_usable ? (u - old_usable) : 0;
-        const int32_t new_ov = u > new_usable ? (u - new_usable) : 0;
-        total_overflow_units += static_cast<int64_t>(new_ov - old_ov);
-      }
-    };
     if (grid.active_horizontal[a]) {
       for (int32_t gy = gy_lo; gy <= gy_hi; ++gy) {
         for (int32_t gx = gx_lo; gx <= gx_hi; ++gx) {
           if (grid.hasEdge(a, gx, gy)) {
-            updateCellBlocked(grid.edgeIdx(a, gx, gy));
+            const uint32_t idx = grid.edgeIdx(a, gx, gy);
+            const int32_t v = static_cast<int32_t>(grid.cell_blocked[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(blockage_units);
+            grid.cell_blocked[idx] = static_cast<uint16_t>(clampInt(v, 0, UINT16_MAX));
           }
         }
       }
@@ -5599,7 +4735,9 @@ struct ExactEgrSession::Impl
       for (int32_t gx = gx_lo; gx <= gx_hi; ++gx) {
         for (int32_t gy = gy_lo; gy <= gy_hi; ++gy) {
           if (grid.hasEdge(a, gx, gy)) {
-            updateCellBlocked(grid.edgeIdx(a, gx, gy));
+            const uint32_t idx = grid.edgeIdx(a, gx, gy);
+            const int32_t v = static_cast<int32_t>(grid.cell_blocked[idx]) + static_cast<int32_t>(sign) * static_cast<int32_t>(blockage_units);
+            grid.cell_blocked[idx] = static_cast<uint16_t>(clampInt(v, 0, UINT16_MAX));
           }
         }
       }
@@ -5736,8 +4874,6 @@ struct ExactEgrSession::Impl
     grid.static_blocked.assign(total_edges, 0);
     grid.cell_blocked.assign(total_edges, 0);
     grid.usage.assign(total_edges, 0);
-    usage_hash = 0;
-    total_overflow_units = 0;
     grid.edge_flags.assign(total_edges, 0);
 
     std::vector<std::vector<const ExactEgrObstacleSpec*>> obs_by_layer(static_cast<size_t>(grid.num_active_layers));
@@ -6325,90 +5461,14 @@ struct ExactEgrSession::Impl
       // Single-GCell net: rebuild intra-GCell tree with updated coordinates.
       emitSingleGCellRoute(grid, in, route);
     } else {
-      // Cross-GCell net: check if any exact pin coordinate moved; if so, refit trunk/leaf
-      // vertices from the invariant GCell topology (zero grid usage change, exact median-snapped
-      // 3D geometry parity with fresh routing!).
-      bool any_coord_changed = false;
+      // Cross-GCell net: update leaf pin coordinates in place without changing topology or grid usage.
       for (int32_t i = 0; i < old_p_cnt; ++i) {
-        if (route.pins[i].x_dbu != in.pins[i].x_dbu || route.pins[i].y_dbu != in.pins[i].y_dbu) {
-          any_coord_changed = true;
-          break;
-        }
-      }
-      if (any_coord_changed) {
-        CleanTree2D tree;
-        std::unordered_map<uint64_t, int32_t> node_map;
-        node_map.reserve(route.grid_segs.size() * 2 + 8);
-        auto getNode = [&](int32_t gx, int32_t gy) -> int32_t {
-          const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(gx)) << 32) | static_cast<uint32_t>(gy);
-          auto [it, inserted] = node_map.emplace(key, static_cast<int32_t>(tree.nodes.size()));
-          if (inserted) {
-            tree.nodes.emplace_back(gx, gy);
-          }
-          return it->second;
-        };
-        std::vector<int32_t> edge_layers;
-        edge_layers.reserve(route.grid_segs.size());
-        tree.edges.reserve(route.grid_segs.size());
-        for (const auto& s : route.grid_segs) {
-          const int32_t u = getNode(static_cast<int32_t>(s.gx1), static_cast<int32_t>(s.gy1));
-          const int32_t v = getNode(static_cast<int32_t>(s.gx2), static_cast<int32_t>(s.gy2));
-          tree.edges.push_back({u, v, s.is_horizontal != 0});
-          edge_layers.push_back(static_cast<int32_t>(s.active_layer));
-        }
-        tree.pin_to_node.assign(static_cast<size_t>(old_p_cnt), -1);
-        bool all_pins_mapped = true;
-        for (int32_t i = 0; i < old_p_cnt; ++i) {
-          const int32_t gx = coordToGCell(grid.info.x_edges, in.pins[i].x_dbu);
-          const int32_t gy = coordToGCell(grid.info.y_edges, in.pins[i].y_dbu);
-          const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(gx)) << 32) | static_cast<uint32_t>(gy);
-          auto it = node_map.find(key);
-          if (it == node_map.end()) {
-            all_pins_mapped = false;
-            break;
-          }
-          tree.pin_to_node[static_cast<size_t>(i)] = it->second;
-        }
-        if (!all_pins_mapped) {
-          return false;
-        }
-        ExactEgrNetRoute refitted;
-        refitted.net_id = route.net_id;
-        refitted.name = route.name;
-        refitted.is_clock = route.is_clock;
-        refitted.is_giant = route.is_giant;
-        refitted.track_demand_units = route.track_demand_units;
-        RoutingScratch scratch;
-        emitFitted3DRoute(grid, tree, edge_layers, in, scratch, refitted);
-        // Guardrail: only accept fast-path refit if emitted GCell segments & pass-through vias
-        // match the existing usage footprint exactly (zero usage drift).
-        auto sameGridSegs = [](const std::vector<ExactEgrGridSeg>& a, const std::vector<ExactEgrGridSeg>& b) {
-          if (a.size() != b.size()) return false;
-          for (size_t k = 0; k < a.size(); ++k) {
-            if (a[k].gx1 != b[k].gx1 || a[k].gy1 != b[k].gy1 || a[k].gx2 != b[k].gx2 || a[k].gy2 != b[k].gy2 || a[k].active_layer != b[k].active_layer
-                || a[k].is_horizontal != b[k].is_horizontal) {
-              return false;
-            }
-          }
-          return true;
-        };
-        auto sameGridVias = [](const std::vector<ExactEgrGridVia>& a, const std::vector<ExactEgrGridVia>& b) {
-          if (a.size() != b.size()) return false;
-          for (size_t k = 0; k < a.size(); ++k) {
-            if (a[k].gx != b[k].gx || a[k].gy != b[k].gy || a[k].active_layer != b[k].active_layer) {
-              return false;
-            }
-          }
-          return true;
-        };
-        if (!sameGridSegs(route.grid_segs, refitted.grid_segs) || !sameGridVias(route.grid_vias, refitted.grid_vias)) {
-          return false;
-        }
-        route = std::move(refitted);
+        route.pins[i].x_dbu = in.pins[i].x_dbu;
+        route.pins[i].y_dbu = in.pins[i].y_dbu;
       }
     }
     route.dirty_epoch = new_epoch;
-    recordDirtyNet(net_id, new_epoch);
+    meta.dirty_epoch = new_epoch;
     meta.criticality = in.criticality;
     return true;
   }
@@ -6417,10 +5477,6 @@ struct ExactEgrSession::Impl
   {
     const double t_build0 = omp_get_wtime();
     std::fill(grid.usage.begin(), grid.usage.end(), 0);
-    usage_hash = 0;
-    total_overflow_units = 0;
-    epoch_dirty_log.clear();
-    epoch_dirty_log_base_epoch = 1;
     arena_vertices.clear();
     arena_edges.clear();
     arena_pins.clear();
@@ -7148,7 +6204,7 @@ struct ExactEgrSession::Impl
       metas[nid].setBit(1u << 4, false);
       metas[nid].setBit(1u << 5, true);
       metas[nid].status = ExactEgrNetStatus::kExcluded;
-      recordDirtyNet(nid, epoch);
+      metas[nid].dirty_epoch = epoch;
       ++stats.removed_nets;
     }
 
@@ -7252,7 +6308,7 @@ struct ExactEgrSession::Impl
       meta.min_active_layer = in.min_active_layer;
       meta.max_active_layer = in.max_active_layer;
       meta.criticality = in.criticality;
-      recordDirtyNet(nid, epoch);
+      meta.dirty_epoch = epoch;
       r.dirty_epoch = epoch;
       if (r.status == ExactEgrNetStatus::kRouted) {
         applyUsageDelta(r.grid_segs.data(), static_cast<int32_t>(r.grid_segs.size()), r.grid_vias.data(), static_cast<int32_t>(r.grid_vias.size()),
@@ -7437,8 +6493,7 @@ struct ExactEgrSession::Impl
     return out;
   }
 
-  ExactEgrRepairStats repairLocalOverflowImpl(const ExactEgrBBox& roi, int32_t max_nets,
-                                              std::vector<ExactEgrNetRoute>* pre_repair_routes_out = nullptr)
+  ExactEgrRepairStats repairLocalOverflowImpl(const ExactEgrBBox& roi, int32_t max_nets)
   {
     const double t0 = omp_get_wtime();
     ExactEgrRepairStats stats;
@@ -7571,15 +6626,12 @@ struct ExactEgrSession::Impl
       for (const auto& rp : view.pins) {
         in.pins.push_back({rp.name, rp.x_dbu, rp.y_dbu, rp.physical_layer, rp.is_driver, false, false, {}});
       }
-      if (pre_repair_routes_out != nullptr) {
-        pre_repair_routes_out->push_back(exportNetRouteImpl(nid));
-      }
       applyNetUsage(nid, -1);
       ExactEgrNetRoute nr = routeNetWithFixedModel(grid, cfg, in, getFixedModel(nid), nullptr, /*allow_outbox=*/true, /*allow_macro_astar=*/true, scratch);
       nr.dirty_epoch = epoch;
       meta.status = nr.status;
       meta.setBit(1u << 4, true);
-      recordDirtyNet(nid, epoch);
+      meta.dirty_epoch = epoch;
       if (nr.status == ExactEgrNetStatus::kRouted) {
         applyUsageDelta(nr.grid_segs.data(), static_cast<int32_t>(nr.grid_segs.size()), nr.grid_vias.data(), static_cast<int32_t>(nr.grid_vias.size()),
                         static_cast<int16_t>(nr.track_demand_units), +1);
@@ -7616,132 +6668,6 @@ struct ExactEgrSession::Impl
     }
     return max_diff == 0 && neg == 0;
   }
-
-  ExactEgrNetRoute exportNetRouteImpl(int32_t net_id) const
-  {
-    ExactEgrNetRoute out;
-    out.net_id = net_id;
-    if (net_id < 0 || net_id >= static_cast<int32_t>(metas.size())) {
-      out.status = ExactEgrNetStatus::kExcluded;
-      return out;
-    }
-    const auto& meta = metas[net_id];
-    out.name = readString(meta.name_off, meta.name_len);
-    out.status = meta.isDeleted() ? ExactEgrNetStatus::kExcluded : meta.status;
-    out.is_clock = meta.isClock();
-    out.is_giant = meta.isGiant();
-    out.track_demand_units = meta.track_demand_units;
-    out.dirty_epoch = meta.dirty_epoch;
-    if (meta.isDeleted()) {
-      return out;
-    }
-    if (meta.inDynamic()) {
-      auto it = dynamic_routes.find(net_id);
-      if (it != dynamic_routes.end()) {
-        out = it->second;
-      }
-      return out;
-    }
-    out.vertices.assign(arena_vertices.begin() + meta.v_off, arena_vertices.begin() + meta.v_off + meta.v_cnt);
-    out.edges.assign(arena_edges.begin() + meta.e_off, arena_edges.begin() + meta.e_off + meta.e_cnt);
-    out.pins.reserve(meta.p_cnt);
-    for (uint32_t i = 0; i < meta.p_cnt; ++i) {
-      const auto& ap = arena_pins[meta.p_off + i];
-      out.pins.push_back(
-          {readString(ap.name_off, ap.name_len), ap.x_dbu, ap.y_dbu, ap.gx, ap.gy, ap.physical_layer, ap.access_layer, ap.vertex_idx, ap.is_driver != 0});
-    }
-    out.grid_segs.assign(arena_segs.begin() + meta.s_off, arena_segs.begin() + meta.s_off + meta.s_cnt);
-    out.grid_vias.assign(arena_vias.begin() + meta.via_off, arena_vias.begin() + meta.via_off + meta.via_cnt);
-    return out;
-  }
-
-  bool restoreNetRoutesImpl(const std::vector<ExactEgrNetRoute>& saved_routes, const std::vector<int32_t>& remove_net_ids)
-  {
-    if (!built) {
-      return false;
-    }
-    ++epoch;
-    for (int32_t nid : remove_net_ids) {
-      if (nid < 0 || nid >= static_cast<int32_t>(metas.size()) || metas[nid].isDeleted()) {
-        continue;
-      }
-      applyNetUsage(nid, -1);
-      dynamic_routes.erase(nid);
-      metas[nid].setBit(1u << 4, false);
-      metas[nid].setBit(1u << 5, true);
-      metas[nid].status = ExactEgrNetStatus::kExcluded;
-      recordDirtyNet(nid, epoch);
-    }
-    for (const auto& saved : saved_routes) {
-      const int32_t nid = saved.net_id;
-      if (nid < 0 || nid >= static_cast<int32_t>(metas.size())) {
-        continue;
-      }
-      auto& meta = metas[nid];
-      if (!meta.isDeleted()) {
-        applyNetUsage(nid, -1);
-      }
-      if (saved.status == ExactEgrNetStatus::kExcluded) {
-        dynamic_routes.erase(nid);
-        meta.setBit(1u << 4, false);
-        meta.setBit(1u << 5, true);
-        meta.status = ExactEgrNetStatus::kExcluded;
-        recordDirtyNet(nid, epoch);
-        continue;
-      }
-      meta.setBit(1u << 0, saved.is_clock);
-      meta.setBit(1u << 2, saved.is_giant);
-      meta.setBit(1u << 4, true);
-      meta.setBit(1u << 5, false);
-      meta.status = saved.status;
-      meta.track_demand_units = saved.track_demand_units;
-      recordDirtyNet(nid, epoch);
-      dynamic_routes[nid] = saved;
-      applyNetUsage(nid, +1);
-    }
-    return true;
-  }
-
-  double totalOverflowTracksImpl() const
-  {
-    return static_cast<double>(total_overflow_units) / static_cast<double>(kExactEgrTrackUnit);
-  }
-
-  float cellOverflowAtImpl(int32_t x_dbu, int32_t y_dbu) const
-  {
-    if (grid.num_active_layers <= 0 || grid.info.nx <= 0 || grid.info.ny <= 0) {
-      return 0.0f;
-    }
-    const int32_t gx = coordToGCell(grid.info.x_edges, x_dbu);
-    const int32_t gy = coordToGCell(grid.info.y_edges, y_dbu);
-    double ovfl_units = 0.0;
-    auto addEdge = [&](int32_t a, int32_t ex, int32_t ey) {
-      if (!grid.hasEdge(a, ex, ey)) {
-        return;
-      }
-      const uint32_t idx = grid.edgeIdx(a, ex, ey);
-      const int32_t usable = static_cast<int32_t>(grid.usableUnits(idx));
-      const int32_t usage = static_cast<int32_t>(grid.usage[idx]);
-      if (usage > usable) {
-        ovfl_units += static_cast<double>(usage - usable);
-      }
-    };
-    for (int32_t a = 0; a < grid.num_active_layers; ++a) {
-      if (grid.active_horizontal[a]) {
-        if (gx > 0) addEdge(a, gx - 1, gy);
-        addEdge(a, gx, gy);
-      } else {
-        if (gy > 0) addEdge(a, gx, gy - 1);
-        addEdge(a, gx, gy);
-      }
-    }
-    return static_cast<float>(ovfl_units / static_cast<double>(kExactEgrTrackUnit));
-  }
-
-  uint64_t usageChecksumImpl() const
-  {
-    return usage_hash ^ splitMix64(static_cast<uint64_t>(grid.usage.size()) ^ 0x1469598103934665ULL);
-  }
 };
 
 ExactEgrSession::ExactEgrSession() : _impl(std::make_unique<Impl>())
@@ -7750,19 +6676,6 @@ ExactEgrSession::ExactEgrSession() : _impl(std::make_unique<Impl>())
 ExactEgrSession::~ExactEgrSession() = default;
 ExactEgrSession::ExactEgrSession(ExactEgrSession&&) noexcept = default;
 ExactEgrSession& ExactEgrSession::operator=(ExactEgrSession&&) noexcept = default;
-
-ExactEgrDesignSpec ExactEgrSession::extractSpecFromIdb(const ExactEgrConfig& cfg)
-{
-  return readDesignSpecFromIdb(cfg);
-}
-
-std::unique_ptr<ExactEgrSession> ExactEgrSession::fromIdb(const ExactEgrConfig& cfg)
-{
-  ExactEgrDesignSpec spec = readDesignSpecFromIdb(cfg);
-  auto session = std::make_unique<ExactEgrSession>();
-  session->_impl->initFromSpecImpl(spec, cfg, &spec.nets);
-  return session;
-}
 
 std::unique_ptr<ExactEgrSession> ExactEgrSession::fromSpec(const ExactEgrDesignSpec& spec, const ExactEgrConfig& cfg)
 {
@@ -7773,17 +6686,21 @@ std::unique_ptr<ExactEgrSession> ExactEgrSession::fromSpec(const ExactEgrDesignS
 
 ExactEgrSummary ExactEgrSession::buildInitial(const ExactEgrBuildOptions& opts)
 {
+  // A dormant session must not block TOPOBuilder from retiring the shared LUT.
+  const Flute::LutLease lease;
   return _impl->buildInitialImpl(opts);
 }
 
 ExactEgrApplyStats ExactEgrSession::applyChanges(const std::vector<int32_t>& remove_net_ids, const std::vector<ExactEgrNetUpdate>& upsert_nets,
                                                  const std::vector<ExactEgrCellDelta>* cell_deltas)
 {
+  const Flute::LutLease lease;
   return _impl->applyChangesImpl(remove_net_ids, upsert_nets, cell_deltas);
 }
 
 std::vector<ExactEgrNetRoute> ExactEgrSession::trialRouteNets(const std::vector<ExactEgrNetUpdate>& candidates) const
 {
+  const Flute::LutLease lease;
   return _impl->trialRouteNetsImpl(candidates);
 }
 
@@ -7795,26 +6712,11 @@ ExactEgrNetRouteView ExactEgrSession::getNetRoute(int32_t net_id) const
 std::vector<int32_t> ExactEgrSession::dirtyNetIds(uint64_t since_epoch) const
 {
   std::vector<int32_t> out;
-  if (since_epoch < _impl->epoch_dirty_log_base_epoch) {
-    for (int32_t id = 0; id < static_cast<int32_t>(_impl->metas.size()); ++id) {
-      if (_impl->metas[id].dirty_epoch > since_epoch) {
-        out.push_back(id);
-      }
-    }
-    return out;
-  }
-  const auto& log = _impl->epoch_dirty_log;
-  for (auto it = log.rbegin(); it != log.rend(); ++it) {
-    if (it->first <= since_epoch) {
-      break;
-    }
-    const int32_t id = it->second;
-    if (id >= 0 && id < static_cast<int32_t>(_impl->metas.size()) && _impl->metas[id].dirty_epoch > since_epoch) {
+  for (int32_t id = 0; id < static_cast<int32_t>(_impl->metas.size()); ++id) {
+    if (_impl->metas[id].dirty_epoch > since_epoch) {
       out.push_back(id);
     }
   }
-  std::sort(out.begin(), out.end());
-  out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
 }
 
@@ -7838,10 +6740,10 @@ ExactEgrCongestionView ExactEgrSession::queryCongestion(const ExactEgrBBox* roi)
   return _impl->queryCongestionImpl(roi);
 }
 
-ExactEgrRepairStats ExactEgrSession::repairLocalOverflow(const ExactEgrBBox& roi, int32_t max_nets,
-                                                         std::vector<ExactEgrNetRoute>* pre_repair_routes_out)
+ExactEgrRepairStats ExactEgrSession::repairLocalOverflow(const ExactEgrBBox& roi, int32_t max_nets)
 {
-  return _impl->repairLocalOverflowImpl(roi, max_nets, pre_repair_routes_out);
+  const Flute::LutLease lease;
+  return _impl->repairLocalOverflowImpl(roi, max_nets);
 }
 
 bool ExactEgrSession::verifyUsageZeroDrift(int64_t* max_abs_diff, int32_t* negative_edges) const
@@ -7852,32 +6754,6 @@ bool ExactEgrSession::verifyUsageZeroDrift(int64_t* max_abs_diff, int32_t* negat
 std::vector<int16_t> ExactEgrSession::usageSnapshot() const
 {
   return _impl->grid.usage;
-}
-
-ExactEgrNetRoute ExactEgrSession::exportNetRoute(int32_t net_id) const
-{
-  return _impl->exportNetRouteImpl(net_id);
-}
-
-bool ExactEgrSession::restoreNetRoutes(const std::vector<ExactEgrNetRoute>& saved_routes,
-                                       const std::vector<int32_t>& remove_net_ids)
-{
-  return _impl->restoreNetRoutesImpl(saved_routes, remove_net_ids);
-}
-
-double ExactEgrSession::totalOverflowTracks() const
-{
-  return _impl->totalOverflowTracksImpl();
-}
-
-float ExactEgrSession::cellOverflowAt(int32_t x_dbu, int32_t y_dbu) const
-{
-  return _impl->cellOverflowAtImpl(x_dbu, y_dbu);
-}
-
-uint64_t ExactEgrSession::usageChecksum() const
-{
-  return _impl->usageChecksumImpl();
 }
 
 }  // namespace irt

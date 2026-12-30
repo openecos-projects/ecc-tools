@@ -3,7 +3,6 @@ icts_add_test_executable(
   SOURCES
     ${ICTS_TEST}/toolkit/logger/LogTableTest.cc
     ${ICTS_TEST}/toolkit/logger/LoggerTest.cc
-    ${ICTS_TEST}/toolkit/logger/DiagnosticTest.cc
   LIBS
     icts_source_toolkit_logger
 )

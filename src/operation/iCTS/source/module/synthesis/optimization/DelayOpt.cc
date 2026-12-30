@@ -66,7 +66,7 @@ auto midpoint(const Point<int>& a, const Point<int>& b) -> Point<int>
 auto marginObjective(const ClockTreeModel& tree, NodeId id) -> std::optional<Objective>
 {
   const auto& stage = tree.nodes()[id];
-  if (std::max({stage.driverData().cap_pf, stage.driverData().timing_cap_pf, stage.driverData().route_load_pf}) > stage.driverData().cap_limit_pf
+  if (std::max({stage.driverData().cap_pf, stage.driverData().timing_cap_pf, stage.driverData().full_track_trunk_load_pf}) > stage.driverData().cap_limit_pf
       || tree.utilization(id, false) > 1.0) {
     return Objective::kMargin;
   }
@@ -103,7 +103,7 @@ auto contractSharedEdge(ClockTreeModel& tree, NodeId id, double excess) -> bool
       const auto span = next - std::max(first, driver);
       if (span <= 0)
         continue;
-      const auto cap = tree.environment().routing->extensionCapPf(static_cast<double>(span));
+      const auto cap = tree.environment().routing->fullTrackExtensionCapPf(span);
       const auto needed = cap > 0.0 ? static_cast<int64_t>(std::ceil(span * std::min(1.0, excess / cap))) : span;
       const auto shifted = [&](Point<int> p, int64_t step) {
         const auto value = static_cast<int>(axis(p) + sign * step);
@@ -125,7 +125,7 @@ auto relieveElectricalOnce(ClockTreeModel& tree, NodeId id, Objective objective,
   if (!incumbent.edit_net || incumbent.driverData().cap_limit_pf <= 0.0 || incumbent.driverData().children.empty()) {
     return false;
   }
-  if (incumbent.driverData().route_load_pf > incumbent.driverData().cap_limit_pf
+  if (incumbent.driverData().full_track_trunk_load_pf > incumbent.driverData().cap_limit_pf
       || (repair && incumbent.materialized_output_drv && (incumbent.conditional_output_repair || RequiresDetailedTrunkCap(incumbent, tree.nodes())))) {
     if (!incumbent.move) {
       for (const auto child : incumbent.driverData().children) {
@@ -157,15 +157,15 @@ auto relieveElectricalOnce(ClockTreeModel& tree, NodeId id, Objective objective,
                         static_cast<int>(std::lround(std::lerp(point.get_y(), target.get_y(), fraction)))};
     };
     const auto& driver = incumbent.driverData();
-    const double excess = std::max(0.0, driver.route_load_pf - driver.cap_limit_pf);
+    const double excess = std::max(0.0, driver.full_track_trunk_load_pf - driver.cap_limit_pf);
     const auto& placement = incumbent.driverData().placement;
     const auto site_span = placement ? static_cast<double>(placement->geometry.width_dbu) + placement->geometry.height_dbu : 0.0;
     const auto extension_cap = [&](double distance_dbu) {
       const auto& routing = *tree.environment().routing;
-      return routing.extensionCapPf(distance_dbu);
+      return tree.environment().independent_routes ? routing.promotedTrackExtensionCapPf(distance_dbu) : routing.fullTrackExtensionCapPf(distance_dbu);
     };
     const double placement_margin = tree.environment().preserve_closure_depth ? extension_cap(site_span) : 0.0;
-    const double wire = driver.route_load_pf - std::accumulate(children.begin(), children.end(), 0.0, [&](double sum, NodeId child) {
+    const double wire = driver.full_track_trunk_load_pf - std::accumulate(children.begin(), children.end(), 0.0, [&](double sum, NodeId child) {
                           return sum + tree.nodes()[child].inputData().pin_cap_pf;
                         });
     const auto requested = wire > 0.0 ? std::clamp((excess + placement_margin) / wire, 0.0, 1.0) : 0.0;
@@ -482,7 +482,8 @@ auto tryReparent(ClockTreeModel& tree, NodeId child, Objective objective) -> boo
   // terminal to use spare capacitance on a same-depth leaf. The editor
   // still certifies the gate boundary, phase, placement and both loads.
   const auto& donor = tree.nodes()[parent].driverData();
-  const bool repair_leaf = terminal && tree.environment().row_repair && tree.environment().preserve_closure_depth && donor.route_load_pf > donor.cap_limit_pf;
+  const bool repair_leaf
+      = terminal && tree.environment().row_repair && tree.environment().preserve_closure_depth && donor.full_track_trunk_load_pf > donor.cap_limit_pf;
   const bool can_transfer = donor.children.size() > 1U;
   if (!electrical && !can_transfer) {
     return false;
@@ -504,9 +505,9 @@ auto tryReparent(ClockTreeModel& tree, NodeId child, Objective objective) -> boo
     }
     const auto distance = ManhattanDbu(point, receiver.driverData().output);
     const auto& driver = receiver.driverData();
-    const double headroom = driver.cap_limit_pf - driver.route_load_pf;
+    const double headroom = driver.cap_limit_pf - driver.full_track_trunk_load_pf;
     const bool room_for_access = electrical && (tree.environment().independent_routes || repair_leaf)
-                                 && headroom > tree.nodes()[child].inputData().pin_cap_pf + tree.environment().routing->extensionCapPf(distance);
+                                 && headroom > tree.nodes()[child].inputData().pin_cap_pf + tree.environment().routing->fullTrackExtensionCapPf(distance);
     if (electrical ? tree.depth(peer) == parent_depth && (distance < current_span || room_for_access) : tree.window(peer).latest() < cutoff) {
       if (tree.environment().row_repair && electrical && !tree.canReconnect(child, peer)) {
         continue;
@@ -555,9 +556,10 @@ auto tryReparent(ClockTreeModel& tree, NodeId child, Objective objective) -> boo
       const double outgoing = ManhattanDbu(position, origin);
       const double gain = current_span + ManhattanDbu(position, output) - incoming - outgoing;
       const auto& stage = other.driverData();
-      const auto headroom = stage.cap_limit_pf - stage.route_load_pf;
+      const auto headroom = stage.cap_limit_pf - stage.full_track_trunk_load_pf;
       const auto extension = std::max(0.0, incoming - ManhattanDbu(position, output));
-      const auto extra = tree.environment().routing->extensionCapPf(extension);
+      const auto extra = tree.environment().independent_routes ? tree.environment().routing->promotedTrackExtensionCapPf(extension)
+                                                               : tree.environment().routing->fullTrackExtensionCapPf(extension);
       if (outgoing < current_span && (gain > 0.0 || extra < headroom)) {
         exchanges.emplace_back(-gain, choice);
       }
@@ -751,7 +753,7 @@ auto ClockTreeModel::sizeDetailedRouteTrunks(double area_ceiling) -> void
       const auto& node = _nodes[id];
       const auto& driver = node.driverData();
       if (!node.generated || !node.resize || leaf(id) || driver.cell == nullptr
-          || (independent ? !RequiresDetailedTrunkCap(node, _nodes) : !wireDominates(id, driver.route_load_pf))) {
+          || (independent ? !RequiresDetailedTrunkCap(node, _nodes) : !wireDominates(id, driver.full_track_trunk_load_pf))) {
         continue;
       }
       const auto baseline = routeLoadResponse(id, *driver.cell);
@@ -855,7 +857,7 @@ auto ClockTreeModel::operatingUpgradeArea() const -> double
     if (!stage.generated || !stage.resize || stage.balancing || stage.parent == kNoNode)
       continue;
     const auto* model = masterTiming(stage);
-    if (!model || !model->hasOperatingLimits())
+    if (!model || !model->reservesAccess())
       continue;
     const auto& cell = *stage.driverData().cell;
     const auto before = routeLoadResponse(id, cell);
@@ -901,7 +903,7 @@ auto ClockTreeModel::recoverCouplingSensitivity(double area_ceiling) -> double
   const auto masters = environment().masters;
   const auto* routing = environment().routing;
   const bool spatial = routing != nullptr && routing->hasSpatialCoupling();
-  const bool guarded = environment().timing && environment().timing->hasOperatingLimits();
+  const bool guarded = environment().timing && environment().timing->reservesAccess();
   SizingCache cache;
   std::vector<StagePrices> stages;
   for (const auto id : stageIds()) {
@@ -1004,7 +1006,7 @@ auto ClockTreeModel::recoverCouplingSensitivity(double area_ceiling) -> double
       const double slack = latest - quote.latest;
       const double excess_risk = std::max(0.0, before->delay_penalty_ns - slack);
       const auto* model = guarded ? masterTiming(stage) : nullptr;
-      const bool exposed = model && model->hasOperatingLimits() && before->output_slew_ns > model->operatingLimitNs(DrivesOnlyTerminals(stage, _nodes));
+      const bool exposed = model && model->reservesAccess() && before->output_slew_ns > model->operatingLimitNs(DrivesOnlyTerminals(stage, _nodes));
       if (!exposed && excess_risk == 0.0 && slack >= environment().target_ns) {
         continue;
       }
@@ -1109,12 +1111,12 @@ void ClockTreeModel::recoverTrunkHeadroom()
   constexpr double cap_epsilon_pf = 1e-10;
   const auto exposure = [&](NodeId id) {
     const auto& branch = _nodes[id];
-    if (!branch.generated || !branch.edit_net || branch.driverData().children.empty() || !IsSupplyBranch(branch, _nodes)
-        || branch.driverData().route_load_pf <= branch.driverData().cap_limit_pf / 2.0) {
+    if (!branch.generated || !branch.edit_net || branch.driverData().children.empty() || !RequiresFullTrackCap(branch, _nodes)
+        || branch.driverData().full_track_trunk_load_pf <= branch.driverData().cap_limit_pf / 2.0) {
       return 0.0;
     }
     const auto route = price(id);
-    return route ? route->projected_load_pf - branch.driverData().cap_limit_pf : 0.0;
+    return route ? route->projectedTrunkLoadPf(branch.driverData().cap_limit_pf) - branch.driverData().cap_limit_pf : 0.0;
   };
   std::vector<std::pair<double, NodeId>> exposed;
   std::map<std::size_t, std::vector<NodeId>> stages_by_depth;
@@ -1147,7 +1149,7 @@ void ClockTreeModel::recoverTrunkHeadroom()
     const auto route = price(id);
     // Estimate the distance that needs to move from this trunk onto
     // adjoining nets. The transaction prices the actual legalized route.
-    const auto trim_fraction = std::clamp(excess / route->wire_cap_pf, 0.0, 1.0);
+    const auto trim_fraction = std::clamp(excess / route->full_track_wire_cap_pf, 0.0, 1.0);
     const auto along = [](const Point<int>& start, const Point<int>& end, double fraction) {
       return Point<int>{static_cast<int>(std::lround(std::lerp(start.get_x(), end.get_x(), fraction))),
                         static_cast<int>(std::lround(std::lerp(start.get_y(), end.get_y(), fraction)))};
@@ -1212,8 +1214,7 @@ void ClockTreeModel::recoverTrunkHeadroom()
   }
 }
 
-auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only,
-                    const std::unordered_set<std::string>* skip_nets, std::unordered_set<std::string>* stalled_nets_out) -> void
+auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only) -> void
 {
   std::vector<bool> targeted(tree.nodes().size());
   for (const auto id : materialized_violating_nodes) {
@@ -1230,18 +1231,14 @@ auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_v
     if (measured_only && !targeted[id]) {
       continue;
     }
-    const auto& net_name = tree.nodes()[id].netName();
-    if (skip_nets != nullptr && !net_name.empty() && skip_nets->contains(net_name)) {
-      continue;
-    }
-    const bool trace = targeted[id] && tree.environment().row_repair != nullptr && tree.environment().preserve_closure_depth;
+    const bool trace = targeted[id] && tree.environment().row_repair && tree.environment().preserve_closure_depth;
     const auto initial_edits = tree.edits();
     if (trace) {
       tree._repair_rejections.fill(0U);
     }
     const auto exposed_trunk = [&] {
       const auto& driver = tree.nodes()[id].driverData();
-      return driver.route_load_pf > driver.cap_limit_pf && !tree.leaf(id);
+      return driver.full_track_trunk_load_pf > driver.cap_limit_pf && !tree.leaf(id);
     };
     if (targeted[id] && tree.environment().preserve_closure_depth && (exposed_trunk() || tree.utilization(id, false) <= 1.0)) {
       // An exposed trunk needs the materialized policy even if it is
@@ -1299,9 +1296,6 @@ auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_v
       } else if (!tree.leaf(id) && tree.downsizeTrunkReceiver(id)) {
         CTSLOG.info(Loc::current(), "Clock electrical receiver downsize: net=", tree.nodes()[id].netName());
       }
-    }
-    if (stalled_nets_out != nullptr && targeted[id] && tree.edits() == initial_edits && !net_name.empty()) {
-      stalled_nets_out->insert(net_name);
     }
     if (trace) {
       using Reason = ClockTreeModel::EditRejection;
@@ -1954,7 +1948,7 @@ auto RecoverCouplingMargin(ClockTreeModel& tree, double area_ceiling) -> Couplin
 {
   const double before_funding = tree.area();
   const auto edits_before = tree.edits();
-  if (tree.environment().timing && tree.environment().timing->hasOperatingLimits()) {
+  if (tree.environment().timing && tree.environment().timing->reservesAccess()) {
     const auto demand = tree.operatingUpgradeArea();
     const auto funding = std::max(0.0, demand - (area_ceiling - before_funding));
     CTSLOG.info(Loc::current(), "Clock operating margin: clock=", tree.environment().clock_name, ", upgrade_area_um2=", demand, ", funding_um2=", funding);

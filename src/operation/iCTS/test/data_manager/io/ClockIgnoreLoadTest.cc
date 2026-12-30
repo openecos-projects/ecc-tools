@@ -29,17 +29,11 @@
 #include <utility>
 #include <vector>
 
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbEnum.h"
-#include "IdbInstance.h"
-#include "IdbLayout.h"
-#include "IdbNet.h"
-#include "IdbPins.h"
-#include "IdbTerm.h"
+#include "data_manager/PhysicalFixture.hh"
 #include "data_manager/adapter/sdc/clock_trace/ClockTrace.hh"
 #include "data_manager/design/Clock.hh"
 #include "data_manager/design/Design.hh"
+#include "data_manager/design/Inst.hh"
 #include "data_manager/design/Net.hh"
 #include "data_manager/design/Pin.hh"
 #include "data_manager/io/Wrapper.hh"
@@ -48,95 +42,44 @@
 namespace icts_test {
 namespace {
 
-using PortSpec = std::pair<std::string, idb::IdbConnectDirection>;
+using PortDirection = eccdb::DesignBlockTermDirection;
+using PortSpec = std::pair<std::string, PortDirection>;
 
 class ClockIgnoreLoadFixtureInterface : public testing::Test
 {
  protected:
-  ClockIgnoreLoadFixtureInterface() : _idb_design(&_layout) {}
-
-  auto addMaster(const std::string& name, const std::vector<PortSpec>& ports) -> idb::IdbCellMaster*
+  auto buildPassThroughDesign(std::size_t flip_flop_count, const std::vector<PortSpec>& extra_ports) -> eccdb::DesignNetId
   {
-    auto* master = _layout.get_cell_master_list()->set_cell_master(name);
-    EXPECT_NE(master, nullptr);
-    if (master == nullptr) {
-      return nullptr;
+    const auto metal = _database.layer("M1");
+    const auto dff = _database.master("DFF_X1", 100, 100);
+    EXPECT_TRUE(dff);
+    using Direction = eccdb::LibraryMasterTermDirection;
+    for (const auto& [name, direction] : {std::pair{"CLK", Direction::kInput}, {"D", Direction::kInput}, {"Q", Direction::kOutput}}) {
+      const auto use = std::string_view(name) == "CLK" ? eccdb::LibraryMasterTermUse::kClock : eccdb::LibraryMasterTermUse::kSignal;
+      EXPECT_TRUE(_database.pin(dff, name, direction, metal, {-1, -1, 1, 1}, use));
     }
-    master->set_type(idb::CellMasterType::kCore);
-    for (const auto& [port_name, direction] : ports) {
-      auto* term = master->add_term(port_name);
-      EXPECT_NE(term, nullptr);
-      if (term != nullptr) {
-        term->set_direction(direction);
-        term->set_type(idb::IdbConnectType::kSignal);
-      }
-    }
-    return master;
-  }
-
-  auto addFlipFlop(const std::string& name, idb::IdbCellMaster* master) -> idb::IdbInstance*
-  {
-    auto* inst = _idb_design.get_instance_list()->add_instance(name);
-    EXPECT_NE(inst, nullptr);
-    if (inst != nullptr) {
-      inst->set_cell_master(master);
-      inst->set_coodinate(static_cast<int32_t>(_idb_design.get_instance_list()->get_instance_list().size() * 100), 0, false);
-      inst->set_as_flip_flop_flag();
-    }
-    return inst;
-  }
-
-  auto addPort(const std::string& name, idb::IdbConnectDirection direction, int32_t x, int32_t y) -> idb::IdbPin*
-  {
-    auto* pin = _idb_design.createOrFindIoPin(name);
-    EXPECT_NE(pin, nullptr);
-    if (pin == nullptr) {
-      return nullptr;
-    }
-    auto* term = pin->set_term();
-    term->set_name(name);
-    term->set_direction(direction);
-    term->set_type(idb::IdbConnectType::kSignal);
-    pin->set_average_coordinate(x, y);
-    return pin;
-  }
-
-  auto connect(const std::string& net_name, const std::vector<idb::IdbPin*>& pins) -> idb::IdbNet*
-  {
-    auto* net = _idb_design.createOrFindNet(net_name, idb::IdbConnectType::kClock);
-    EXPECT_NE(net, nullptr);
-    for (auto* pin : pins) {
-      EXPECT_NE(pin, nullptr);
-      EXPECT_TRUE(_idb_design.connectPinToNet(pin, net));
-    }
-    return net;
-  }
-
-  static auto instPin(idb::IdbInstance* inst, const std::string& name) -> idb::IdbPin* { return inst == nullptr ? nullptr : inst->get_pin_by_term(name); }
-
-  // clk_in drives net "clk" with flip_flop_count sequential sinks plus the given extra top-level ports.
-  auto buildPassThroughDesign(std::size_t flip_flop_count, const std::vector<PortSpec>& extra_ports) -> idb::IdbNet*
-  {
-    auto* dff
-        = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput}, {"D", idb::IdbConnectDirection::kInput}, {"Q", idb::IdbConnectDirection::kOutput}});
-    std::vector<idb::IdbPin*> pins;
-    pins.push_back(addPort("clk_in", idb::IdbConnectDirection::kInput, 0, 0));
+    const auto clock = _database.nets().createNet({.name = "clk", .use = eccdb::DesignSignalUse::kClock});
+    EXPECT_TRUE(clock);
+    EXPECT_TRUE(_database.io("clk_in", clock, {0, 0}, metal, 1));
     for (std::size_t index = 0; index < flip_flop_count; ++index) {
-      auto* flip_flop = addFlipFlop("ff" + std::to_string(index), dff);
-      pins.push_back(instPin(flip_flop, "CLK"));
+      const auto inst = _database.place("ff" + std::to_string(index), dff, static_cast<int>((index + 1) * 100), 0);
+      EXPECT_TRUE(inst);
+      const auto clk = _database.nets().findInstanceTerm(inst, "CLK");
+      EXPECT_TRUE(clk);
+      _database.nets().connect(clk, clock);
+      EXPECT_EQ(_database.nets().instanceTerm(clk).net, clock);
     }
     int32_t port_y = 1000;
-    for (const auto& [port_name, direction] : extra_ports) {
-      pins.push_back(addPort(port_name, direction, 1000, port_y));
+    for (const auto& [name, direction] : extra_ports) {
+      EXPECT_TRUE(_database.io(name, clock, {1000, port_y}, metal, 1, direction));
       port_y += 100;
     }
-    return connect("clk", pins);
+    return clock;
   }
 
   auto readClock(const icts::ClockTraceClockTarget& target) -> icts::Clock*
   {
-    _wrapper.set_idb_layout(&_layout);
-    _wrapper.set_idb_design(&_idb_design);
+    _wrapper.init(_database.source());
     if (!_wrapper.readTraceClockTargets(_design, {target})) {
       return nullptr;
     }
@@ -164,33 +107,26 @@ class ClockIgnoreLoadFixtureInterface : public testing::Test
     return names;
   }
 
-  static auto ioPinNames(idb::IdbNet* net) -> std::vector<std::string>
+  auto ioPinNames(eccdb::DesignNetId net) -> std::vector<std::string>
   {
     std::vector<std::string> names;
-    if (net == nullptr || net->get_io_pins() == nullptr) {
-      return names;
-    }
-    for (auto* pin : net->get_io_pins()->get_pin_list()) {
-      names.push_back(pin->get_pin_name());
+    for (const auto pin : _database.nets().blockTerms(net)) {
+      names.push_back(_database.nets().blockTerm(pin).name);
     }
     std::ranges::sort(names);
     return names;
   }
 
-  static auto instPinCount(idb::IdbNet* net) -> std::size_t
-  {
-    return net == nullptr || net->get_instance_pin_list() == nullptr ? 0U : net->get_instance_pin_list()->get_pin_list().size();
-  }
+  auto instPinCount(eccdb::DesignNetId net) -> std::size_t { return _database.nets().instanceTerms(net).size(); }
 
-  idb::IdbLayout _layout;
-  idb::IdbDesign _idb_design;
+  icts::test::PhysicalFixture _database{1000};
   icts::Wrapper _wrapper;
   icts::Design _design;
 };
 
 TEST_F(ClockIgnoreLoadFixtureInterface, OutputPortOnClockNetIsAnIgnoreLoadNotASink)
 {
-  buildPassThroughDesign(3U, {{"adc_clk", idb::IdbConnectDirection::kOutput}});
+  buildPassThroughDesign(3U, {{"adc_clk", PortDirection::kOutput}});
 
   auto* clock = readClock(target());
   ASSERT_NE(clock, nullptr);
@@ -198,6 +134,11 @@ TEST_F(ClockIgnoreLoadFixtureInterface, OutputPortOnClockNetIsAnIgnoreLoadNotASi
   EXPECT_EQ(clock->get_clock_source()->get_name(), "clk_in");
   EXPECT_TRUE(clock->get_clock_source()->is_io());
   EXPECT_EQ(sortedPinNames(clock->get_loads()), (std::vector<std::string>{"ff0/CLK", "ff1/CLK", "ff2/CLK"}));
+
+  for (auto* load : clock->get_loads()) {
+    ASSERT_NE(load->get_inst(), nullptr);
+    EXPECT_TRUE(load->get_inst()->is_flipflop());
+  }
 
   auto* source_net = clock->get_clock_source_net();
   ASSERT_NE(source_net, nullptr);
@@ -212,21 +153,24 @@ TEST_F(ClockIgnoreLoadFixtureInterface, OutputPortOnClockNetIsAnIgnoreLoadNotASi
 
 TEST_F(ClockIgnoreLoadFixtureInterface, EveryNonDriverTopLevelPinIsAnIgnoreLoadRegardlessOfDirection)
 {
-  buildPassThroughDesign(
-      2U,
-      {{"adc_clk", idb::IdbConnectDirection::kOutput}, {"tri_clk", idb::IdbConnectDirection::kOutputTriState}, {"pad_clk", idb::IdbConnectDirection::kInOut}});
+  // EccDB top-level terms have no separate tri-state direction. Both
+  // output ports must survive alongside inout and feedthrough ports.
+  buildPassThroughDesign(2U, {{"adc_clk", PortDirection::kOutput},
+                              {"tri_clk", PortDirection::kOutput},
+                              {"pad_clk", PortDirection::kInOut},
+                              {"through_clk", PortDirection::kFeedThru}});
 
   auto* clock = readClock(target());
   ASSERT_NE(clock, nullptr);
   EXPECT_EQ(clock->get_clock_source()->get_name(), "clk_in");
   EXPECT_EQ(clock->get_loads().size(), 2U);
   ASSERT_NE(clock->get_clock_source_net(), nullptr);
-  EXPECT_EQ(sortedPinNames(clock->get_clock_source_net()->get_ignore_loads()), (std::vector<std::string>{"adc_clk", "pad_clk", "tri_clk"}));
+  EXPECT_EQ(sortedPinNames(clock->get_clock_source_net()->get_ignore_loads()), (std::vector<std::string>{"adc_clk", "pad_clk", "through_clk", "tri_clk"}));
 }
 
 TEST_F(ClockIgnoreLoadFixtureInterface, TracedTargetKeepsThePortOnTheSourceNetWithoutDuplicates)
 {
-  buildPassThroughDesign(3U, {{"adc_clk", idb::IdbConnectDirection::kOutput}});
+  buildPassThroughDesign(3U, {{"adc_clk", PortDirection::kOutput}});
 
   // The source net is also its own terminal net, so both traced attach points run.
   auto* clock = readClock(target({"clk"}));
@@ -239,7 +183,7 @@ TEST_F(ClockIgnoreLoadFixtureInterface, TracedTargetKeepsThePortOnTheSourceNetWi
 
 TEST_F(ClockIgnoreLoadFixtureInterface, PortOnlyClockNetHasNoBalanceLoads)
 {
-  buildPassThroughDesign(0U, {{"adc_clk", idb::IdbConnectDirection::kOutput}});
+  buildPassThroughDesign(0U, {{"adc_clk", PortDirection::kOutput}});
 
   auto* clock = readClock(target());
   ASSERT_NE(clock, nullptr);
@@ -250,7 +194,7 @@ TEST_F(ClockIgnoreLoadFixtureInterface, PortOnlyClockNetHasNoBalanceLoads)
 
 TEST_F(ClockIgnoreLoadFixtureInterface, ClonePreservesIgnoreLoadsAndTheirNet)
 {
-  buildPassThroughDesign(2U, {{"adc_clk", idb::IdbConnectDirection::kOutput}});
+  buildPassThroughDesign(2U, {{"adc_clk", PortDirection::kOutput}});
   ASSERT_NE(readClock(target()), nullptr);
 
   const auto cloned = _design.clone();
@@ -268,22 +212,22 @@ TEST_F(ClockIgnoreLoadFixtureInterface, ClonePreservesIgnoreLoadsAndTheirNet)
 
 TEST_F(ClockIgnoreLoadFixtureInterface, WritebackKeepsThePortConnectedToTheClockNet)
 {
-  auto* idb_net = buildPassThroughDesign(3U, {{"adc_clk", idb::IdbConnectDirection::kOutput}});
+  const auto native_net = buildPassThroughDesign(3U, {{"adc_clk", PortDirection::kOutput}});
   auto* clock = readClock(target());
   ASSERT_NE(clock, nullptr);
 
   const auto summary = _wrapper.writeClocksDetailed(_design, {clock});
   EXPECT_TRUE(summary.success) << summary.reason;
-  EXPECT_EQ(ioPinNames(idb_net), (std::vector<std::string>{"adc_clk", "clk_in"}));
-  EXPECT_EQ(instPinCount(idb_net), 3U);
-  auto* port = _idb_design.get_io_pin_list()->find_pin("adc_clk");
-  ASSERT_NE(port, nullptr);
-  EXPECT_EQ(port->get_net(), idb_net);
+  EXPECT_EQ(ioPinNames(native_net), (std::vector<std::string>{"adc_clk", "clk_in"}));
+  EXPECT_EQ(instPinCount(native_net), 3U);
+  const auto port = _database.nets().findBlockTerm("adc_clk");
+  ASSERT_TRUE(port);
+  EXPECT_EQ(_database.nets().blockTerm(port).net, native_net);
 }
 
-TEST_F(ClockIgnoreLoadFixtureInterface, WritebackRejectsADroppedPreexistingPinAndRestoresIdb)
+TEST_F(ClockIgnoreLoadFixtureInterface, WritebackRejectsADroppedPreexistingPinAndRestoresDatabase)
 {
-  auto* idb_net = buildPassThroughDesign(3U, {{"adc_clk", idb::IdbConnectDirection::kOutput}});
+  const auto native_net = buildPassThroughDesign(3U, {{"adc_clk", PortDirection::kOutput}});
   auto* clock = readClock(target());
   ASSERT_NE(clock, nullptr);
   ASSERT_NE(clock->get_clock_source_net(), nullptr);
@@ -296,8 +240,8 @@ TEST_F(ClockIgnoreLoadFixtureInterface, WritebackRejectsADroppedPreexistingPinAn
   EXPECT_EQ(summary.failed_net, "clk");
   EXPECT_EQ(summary.failed_clock, "clk");
   EXPECT_TRUE(summary.idb_clock_tree_restored);
-  EXPECT_EQ(ioPinNames(idb_net), (std::vector<std::string>{"adc_clk", "clk_in"}));
-  EXPECT_EQ(instPinCount(idb_net), 3U);
+  EXPECT_EQ(ioPinNames(native_net), (std::vector<std::string>{"adc_clk", "clk_in"}));
+  EXPECT_EQ(instPinCount(native_net), 3U);
 }
 
 }  // namespace

@@ -24,10 +24,11 @@
 #include <cmath>
 #include <optional>
 
+#include "Wrapper.hh"
+
 namespace icts::wrapper_io {
 
-// iDB keeps the LEF "attribute not specified" sentinel (-1) when a routing layer
-// LEF omits CAPACITANCE or EDGECAPACACITANCE. Treat that sentinel as "not modelled" (0),
+// An omitted LEF CAPACITANCE or EDGECAPACITANCE can carry a -1 sentinel. Treat that sentinel as "not modelled" (0),
 // while rejecting any other negative or non-finite value.
 inline auto LefLayerCapacitanceOrZero(double value) -> std::optional<double>
 {
@@ -38,6 +39,22 @@ inline auto LefLayerCapacitanceOrZero(double value) -> std::optional<double>
     return 0.0;
   }
   return std::nullopt;
+}
+
+// The LEF perimeter capacitance is grounded. FastSTA and the affine segment
+// timing model apply their late-corner interpretation at the point of use.
+inline auto GroundedWireProfile(double area, double edge, double length, double width) -> Wrapper::WireCapacitanceProfile
+{
+  const double area_pf = area * length * width;
+  const double edge_pf = edge * 2.0 * (length + width);
+  const double ground = area_pf + edge_pf;
+  return {.area_cap_pf = area_pf,
+          .edge_cap_pf = edge_pf,
+          .ground_cap_pf = ground,
+          .coupling_cap_pf = 0.0,
+          .timing_coupling_factor = 0.0,
+          .total_cap_pf = ground,
+          .timing_effective_cap_pf = ground};
 }
 
 }  // namespace icts::wrapper_io

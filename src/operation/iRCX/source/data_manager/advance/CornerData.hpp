@@ -19,11 +19,12 @@
 #include <stdexcept>
 
 #include "Logger.hpp"
-#include "ircx/itf/Technology.hpp"
+#include "PatternCapConfig.hpp"
+#include "ProcessTechnology.hpp"
 
 namespace ircx {
 
-namespace signoff { class CapLibrary; }
+namespace pattern { class PatternGrid; }
 
 class CornerData
 {
@@ -33,18 +34,21 @@ class CornerData
   // getter
   std::string& get_corner_name() { return _corner_name; }
   double get_tmpr() const { return _tmpr; }
-  double get_global_tmpr() const { return _process_technology->globals.temperature_c; }
-  double get_half_node_scale_factor() const { return _process_technology->globals.half_node_scale; }
-  const std::shared_ptr<const itf::Technology>& get_process_technology() const { return _process_technology; }
+  double get_global_tmpr() const { return _process_technology->nominal_temperature; }
+  double get_half_node_scale_factor() const { return _process_technology->geometry_scale; }
+  const std::shared_ptr<const ProcessTechnology>& get_process_technology() const { return _process_technology; }
   // const getter
-  const std::vector<itf::Conductor>& get_process_conductor_list() const { return _process_technology->conductors; }
-  const std::vector<itf::Via>& get_process_via_list() const { return _process_technology->vias; }
-  const std::shared_ptr<const signoff::CapLibrary>& get_cap_library() const { return _cap_library; }
+  const std::vector<ProcessConductor>& get_process_conductor_list() const { return _process_technology->conductors; }
+  const std::vector<ProcessVia>& get_process_via_list() const { return _process_technology->vias; }
+  const std::shared_ptr<const pattern::PatternGrid>& get_pattern_grid() const { return _pattern_grid; }
+  const PatternCapConfig& get_pattern_cap_config() const { return _pattern_cap_config; }
+  PatternCapConfig& get_pattern_cap_config() { return _pattern_cap_config; }
   // setter
   void set_corner_name(const std::string& corner_name) { _corner_name = corner_name; }
   void set_tmpr(double tmpr) { _tmpr = tmpr; }
-  void set_cap_library(std::shared_ptr<const signoff::CapLibrary> library) { _cap_library = std::move(library); }
-  void set_process_technology(std::shared_ptr<const itf::Technology> model)
+  void set_pattern_grid(std::shared_ptr<const pattern::PatternGrid> grid) { _pattern_grid = std::move(grid); }
+  void set_pattern_cap_config(const PatternCapConfig& cfg) { _pattern_cap_config = cfg; }
+  void set_process_technology(std::shared_ptr<const ProcessTechnology> model)
   {
     if (!model)
       RCXLOG.error(Loc::current(), "process technology must not be null");
@@ -53,10 +57,11 @@ class CornerData
   // function
 
  private:
-  std::shared_ptr<const itf::Technology> _process_technology = std::make_shared<const itf::Technology>();
+  std::shared_ptr<const ProcessTechnology> _process_technology = std::make_shared<const ProcessTechnology>();
   std::string _corner_name;
   double _tmpr = -1.0;
-  std::shared_ptr<const signoff::CapLibrary> _cap_library;
+  std::shared_ptr<const pattern::PatternGrid> _pattern_grid;
+  PatternCapConfig _pattern_cap_config;
 };
 
 }  // namespace ircx

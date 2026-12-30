@@ -13,14 +13,12 @@
 #include "Analysis.hpp"
 #include "Design.hpp"
 #include "GridBuilder.hpp"
-#include "IdbAdapter.hpp"
+#include "IRLinearSolver.hpp"
 #include "InstancePowerReader.hpp"
 #include "PowerSources.hpp"
 #include "Reports.hpp"
 #include "RunOutput.hpp"
-#include "SupplyBinding.hpp"
 #include "Technology.hpp"
-#include "utility/ecos_diag/NativeToolError.hpp"
 
 namespace iemir {
 namespace {
@@ -46,12 +44,11 @@ std::filesystem::path normalizeOutputDirectory(const std::filesystem::path& raw)
   return resolved;
 }
 
-void validateInputPathOutsideOutput(const std::filesystem::path& input_path, const std::filesystem::path& output_dir, const char* label,
-                                    const char* missing_code)
+void validateInputPathOutsideOutput(const std::filesystem::path& input_path, const std::filesystem::path& output_dir)
 {
   namespace fs = std::filesystem;
   if (input_path.empty()) {
-    throw ecos::diag::NativeArgumentError(missing_code, "init_emir", std::string("empty ") + label + " input path");
+    throw std::invalid_argument("empty input path");
   }
   const fs::path resolved_target = fs::weakly_canonical(fs::absolute(input_path));
   for (fs::path entry = fs::absolute(input_path); !entry.empty();) {
@@ -67,21 +64,20 @@ void validateInputPathOutsideOutput(const std::filesystem::path& input_path, con
     entry = parent;
   }
   if (!fs::is_regular_file(resolved_target)) {
-    throw ecos::diag::NativeArgumentError(missing_code, "init_emir", std::string("cannot read ") + label + " input file: " + input_path.string());
+    throw std::invalid_argument("cannot read input file: " + input_path.string());
   }
 }
 
 void validateConfig(Config& config)
 {
   if (config.power.empty()) {
-    throw ecos::diag::NativeArgumentError("artifact.missing", "init_emir", "power is required");
+    throw std::invalid_argument("power is required");
   }
   if (config.technology_file.empty()) {
-    throw ecos::diag::NativeArgumentError("pdk.tech_file_missing", "init_emir",
-                                          "technology_file_path is required for internal power-grid resistance extraction!");
+    throw std::invalid_argument("technology_file_path is required for internal power-grid resistance extraction!");
   }
   if (config.ploc_files.empty()) {
-    throw ecos::diag::NativeArgumentError("artifact.missing", "init_emir", "ploc_files is required and must contain at least one supply input file");
+    throw std::invalid_argument("ploc_files is required and must contain at least one supply input file");
   }
   if (!std::isfinite(config.temperature_c)) {
     throw std::invalid_argument("temperature_c must be finite");
@@ -92,14 +88,17 @@ void validateConfig(Config& config)
   if (config.thread_number < 1) {
     throw std::invalid_argument("thread_number must be >= 1");
   }
-  validateSupplyGroundNets(config.supply_ground_nets);
+  validateSupplyGroundPins(config.supply_ground_pins);
   validateIRSolverConfig(config.solver);
 
   const auto output_dir = normalizeOutputDirectory(config.output_directory);
-  validateInputPathOutsideOutput(config.power, output_dir, "power", "artifact.missing");
-  validateInputPathOutsideOutput(config.technology_file, output_dir, "technology", "pdk.tech_file_missing");
+  validateInputPathOutsideOutput(config.power, output_dir);
+  validateInputPathOutsideOutput(config.technology_file, output_dir);
   for (const auto& path : config.ploc_files) {
-    validateInputPathOutsideOutput(path, output_dir, "PLOC", "artifact.missing");
+    if (path.empty()) {
+      throw std::invalid_argument("empty supply input path");
+    }
+    validateInputPathOutsideOutput(path, output_dir);
   }
 
   config.output_directory = output_dir;
@@ -107,20 +106,6 @@ void validateConfig(Config& config)
   config.technology_file = std::filesystem::absolute(config.technology_file);
   for (auto& path : config.ploc_files) {
     path = std::filesystem::absolute(path);
-  }
-}
-
-// Only attribute parser failures to an input artifact. Database extraction,
-// solver and output errors have different causes.
-template <typename Read>
-auto readInput(Read read)
-{
-  try {
-    return read();
-  } catch (const ecos::diag::NativeToolError&) {
-    throw;
-  } catch (const std::runtime_error& e) {
-    throw ecos::diag::NativeToolError("artifact.corrupt_or_stale", "init_emir", e.what());
   }
 }
 
@@ -149,30 +134,21 @@ struct Session::Impl
     output.prepare();
     output.info("Initialized EMIR session for design '", design.name, "', power_nets=", design.nets.size(),
                 ", power_windows=", windows.size(), ", ploc_sources=", sources.size(),
-                ", io_instances=", design.io_instances.size(), ", tech_metals=", technology.metalRuleCount(),
-                ", tech_vias=", technology.viaRuleCount());
-    if (!design.io_instances.empty()) {
-      output.info("IO-ring resistance is estimated from LEF PG pin terminal geometry; internal IO-cell current-density "
-                  "limits are outside EM evaluation scope.");
-    }
+                ", tech_metals=", technology.metalRuleCount(), ", tech_vias=", technology.viaRuleCount());
     if (!technology.hasAnyEmRule()) {
       output.warn("No EM rule was parsed from ", technology.sourcePath().string(), "; EM_Ratio will be reported as N/A.");
     }
   }
 };
 
-Session::Session(Config config)
+Session::Session(Config config, Design design)
 {
   validateConfig(config);
-  auto windows = readInput([&] { return InstancePowerReader::readWindowIndex(config.power.string()); });
-  Design design = extractDesignFromIdb();
-  Technology technology = readInput([&] { return Technology::parseFile(config.technology_file); });
-  auto sources = readInput([&] {
-    auto parsed = readPlocFiles(config.ploc_files, design.micron_dbu);
-    validatePowerSources(parsed, design);
-    return parsed;
-  });
-  validateSupplyGroundNetsAgainstDesign(config.supply_ground_nets, buildPGConnectivityIndex(design));
+  auto windows = InstancePowerReader::readWindowIndex(config.power.string());
+  if (design.micron_dbu <= 0) throw std::invalid_argument("Invalid design DBU units");
+  Technology technology = Technology::parseFile(config.technology_file);
+  std::vector<PowerSource> sources = readPlocFiles(config.ploc_files, design.micron_dbu);
+  validatePowerSources(sources, design);
 
   _impl = std::make_unique<Impl>(std::move(config), std::move(windows), std::move(design), std::move(technology),
                                  std::move(sources));
@@ -201,17 +177,19 @@ void Session::run()
                   ", elapsed=", grid_timer.elapsedSeconds(), " s");
   }
 
-  ScopedTimer ir_timer;
-  if (!std::filesystem::is_regular_file(s.config.power)) {
-    throw ecos::diag::NativeToolError("artifact.missing", "run_emir", "cannot read power input file: " + s.config.power.string());
+  if (!s.prepared_ir) {
+    ScopedTimer prep_timer;
+    s.prepared_ir = prepareIR(*s.grid, s.config.solver);
+    s.output.info("Prepared IR solver (", solverMethodName(s.config.solver.method), "), elapsed=",
+                  prep_timer.elapsedSeconds(), " s");
   }
-  auto stream = InstancePowerReader::openStream(s.config.power.string(), s.windows);
-  const WindowAnalysisResult ir_result
-      = analyzeIRFrames(s.design, *s.grid, s.prepared_ir, s.config.solver, stream, s.config.power,
-                        s.config.supply_ground_nets, s.config.allow_unmapped_pg_pins);
+
+  ScopedTimer ir_timer;
+  auto stream = InstancePowerReader::openStream(s.config.power.string(), s.windows, s.config.supply_ground_pins);
+  const WindowAnalysisResult ir_result = analyzeIRFrames(s.design, *s.grid, *s.prepared_ir, stream, s.config.power,
+                                                         s.config.allow_unmapped_pg_pins);
   s.output.info("Solved IR frames=", s.windows.size(), ", selected_window=", ir_result.selected_snapshot.window.index,
-                ", max_drop=", ir_result.selected_snapshot.maxDrop(), " V, solver=",
-                solverMethodName(s.config.solver.method), ", elapsed=", ir_timer.elapsedSeconds(), " s");
+                ", max_drop=", ir_result.selected_snapshot.maxDrop(), " V, elapsed=", ir_timer.elapsedSeconds(), " s");
 
   if (ir_result.selected_snapshot.coverage.supplies_without_both_contacts > 0) {
     const auto& cov = ir_result.selected_snapshot.coverage;

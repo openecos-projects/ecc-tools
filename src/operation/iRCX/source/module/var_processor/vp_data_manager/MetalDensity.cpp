@@ -18,7 +18,7 @@ bool intersects(const DensityRect& a, const DensityRect& b)
 {
   return a.x_min < b.x_max && b.x_min < a.x_max && a.y_min < b.y_max && b.y_min < a.y_max;
 }
-process::Result<double> fraction(long double value)
+ProcessResult<double> fraction(long double value)
 {
   if (!std::isfinite(value) || value < -1e-12L || value > 1 + 1e-12L)
     return std::string("invalid metal union fraction");
@@ -112,7 +112,7 @@ struct MetalDensity::Index
   }
 };
 
-process::Result<MetalDensity> MetalDensity::build(std::span<const DensityRect> shapes)
+ProcessResult<MetalDensity> MetalDensity::build(std::span<const DensityRect> shapes)
 {
   for (const auto& shape : shapes)
     if (!valid(shape))
@@ -126,7 +126,7 @@ process::Result<MetalDensity> MetalDensity::build(std::span<const DensityRect> s
   return MetalDensity(std::move(index));
 }
 
-process::Result<double> MetalDensity::density(double x, double y, double window) const
+ProcessResult<double> MetalDensity::density(double x, double y, double window) const
 {
   if (!std::isfinite(window) || window <= 0)
     return std::string("invalid density window size");
@@ -142,7 +142,7 @@ process::Result<double> MetalDensity::density(double x, double y, double window)
   return fraction(area / (static_cast<long double>(window) * window));
 }
 
-process::Result<std::vector<DensitySpan>> MetalDensity::profile(bool horizontal, double center, double start, double end, double window) const
+ProcessResult<std::vector<DensitySpan>> MetalDensity::profile(bool horizontal, double center, double start, double end, double window) const
 {
   if (!std::isfinite(window) || window <= 0 || !std::isfinite(start) || !std::isfinite(end) || start >= end)
     return std::string("invalid density profile interval or window");

@@ -15,7 +15,6 @@ enum class EdgeKind
 {
   kWire,
   kVia,
-  kIOModel,
 };
 
 struct GridNode

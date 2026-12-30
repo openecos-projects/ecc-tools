@@ -65,6 +65,7 @@ class TopoPool
 
     assign_node_idx(node_list);
     assign_edge_idx(edge_list, false);
+    project_capacitance_turns(edge_list, node_list.size());
     _net_node_range_list.emplace_back(node_offset, node_count);
     _net_edge_range_list.emplace_back(edge_offset, edge_count);
     _node_pool.insert(_node_pool.end(), std::make_move_iterator(node_list.begin()), std::make_move_iterator(node_list.end()));
@@ -77,6 +78,34 @@ class TopoPool
   }
 
  private:
+  // Node indices are still local here. Only a two-wire joint defines a
+  // unique turn. A branch must not project one of its arms onto another.
+  static void project_capacitance_turns(std::vector<TopoEdge>& edges, std::size_t node_count)
+  {
+    struct Joint
+    {
+      TopoEdge* arms[2]{};
+      int count = 0;
+    };
+    if (!node_count || edges.size() < 2) return;
+    std::vector<Joint> joints(node_count);
+    for (auto& edge : edges) {
+      if (!edge.get_is_wire()) continue;
+      for (auto node : {edge.get_start_node_idx(), edge.get_end_node_idx()}) {
+        if (node < 0) continue;
+        auto& joint = joints.at(node);
+        if (joint.count < 2) joint.arms[joint.count] = &edge;
+        ++joint.count;
+      }
+    }
+    for (const auto& joint : joints) {
+      if (joint.count != 2) continue;
+      auto [a, b] = joint.arms;
+      a->project_capacitance_end(*b);
+      b->project_capacitance_end(*a);
+    }
+  }
+
   void assign_node_idx(std::vector<TopoNode>& node_list)
   {
     for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(node_list.size()); ++node_idx) {

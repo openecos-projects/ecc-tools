@@ -17,7 +17,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -31,19 +30,11 @@
 #include "EXTLayerCoord.hpp"
 #include "LayerCoord.hpp"
 #include "Orientation.hpp"
-#include "PlanarRect.hpp"
 #include "RTHeader.hpp"
 #include "SortStatus.hpp"
 #include "ViaMasterIdx.hpp"
 
 namespace irt {
-
-enum class PALandingTier : uint8_t
-{
-  kEnclosureInPin = 0,
-  kCutInPin = 1,
-  kUncertifiedFallback = 2
-};
 
 class AccessPoint : public EXTLayerCoord
 {
@@ -58,13 +49,11 @@ class AccessPoint : public EXTLayerCoord
   ~AccessPoint() = default;
   // getter
   int32_t get_pin_idx() const { return _pin_idx; }
-  PALandingTier get_landing_tier() const { return _landing_tier; }
   double get_init_cost() const { return _init_cost; }
   std::vector<ViaMasterIdx>& get_candidate_via_list() { return _candidate_via_list; }
   const std::vector<ViaMasterIdx>& get_candidate_via_list() const { return _candidate_via_list; }
   // setter
   void set_pin_idx(const int32_t pin_idx) { _pin_idx = pin_idx; }
-  void set_landing_tier(const PALandingTier landing_tier) { _landing_tier = landing_tier; }
   void set_init_cost(const double init_cost) { _init_cost = init_cost; }
   void set_candidate_via_list(const std::vector<ViaMasterIdx>& candidate_via_list) { _candidate_via_list = candidate_via_list; }
   // function
@@ -73,7 +62,6 @@ class AccessPoint : public EXTLayerCoord
 
  private:
   int32_t _pin_idx = -1;
-  PALandingTier _landing_tier = PALandingTier::kEnclosureInPin;
   double _init_cost = 0.0;
   std::vector<ViaMasterIdx> _candidate_via_list;
 };
@@ -132,41 +120,6 @@ inline int32_t selectDefaultEscapeTargetLayer(int32_t curr_layer_idx, int32_t bo
     return curr_layer_idx + 1;
   }
   return curr_layer_idx > effective_bottom ? curr_layer_idx - 1 : curr_layer_idx;
-}
-
-struct PinEscapePlan
-{
-  int32_t target_layer_idx = -1;
-  std::optional<int32_t> first_via_below_layer_idx;
-  bool isPlanar() const { return !first_via_below_layer_idx.has_value(); }
-};
-
-inline PinEscapePlan selectPinEscapePlan(bool is_core, int32_t curr_layer_idx, int32_t bottom_routing_layer_idx, int32_t top_routing_layer_idx,
-                                         int32_t layer_num)
-{
-  if (layer_num <= 1)
-    return {curr_layer_idx, std::nullopt};
-
-  const int32_t bottom = std::clamp(bottom_routing_layer_idx, 0, layer_num - 1);
-  const int32_t top = std::clamp(top_routing_layer_idx, bottom, layer_num - 1);
-  if (!is_core) {
-    const int32_t target = std::clamp(curr_layer_idx, bottom, top);
-    if (target == curr_layer_idx)
-      return {target, std::nullopt};
-    return {target, curr_layer_idx < target ? curr_layer_idx : curr_layer_idx - 1};
-  }
-
-  int32_t target = curr_layer_idx < top ? curr_layer_idx + 1 : curr_layer_idx - 1;
-  if (curr_layer_idx < bottom)
-    target = bottom + 1;
-  else if (curr_layer_idx > top)
-    target = top - 1;
-
-  int32_t adjacent = selectDefaultEscapeTargetLayer(curr_layer_idx, bottom, top, layer_num);
-  // A single-layer routing window requires an adjacent layer for core-pin escape.
-  if (adjacent == curr_layer_idx)
-    adjacent = curr_layer_idx > 0 ? curr_layer_idx - 1 : curr_layer_idx + 1;
-  return {std::clamp(target, 0, layer_num - 1), std::min(curr_layer_idx, adjacent)};
 }
 
 struct StratifiedPlanarCoord
@@ -325,12 +278,7 @@ inline PreferredCandidateVia selectPreferredCandidateVia(const AccessPoint& cand
 inline void appendOnTrackAlternates(const AccessPoint& primary, const std::vector<AccessPoint>& candidates, size_t max_candidates,
                                     int32_t min_routing_layer_idx, int32_t max_routing_layer_idx, bool clean_only, std::vector<AccessPoint>& selected)
 {
-  struct Alternate
-  {
-    std::optional<ViaMasterIdx> via;
-    PALandingTier tier;
-  };
-  std::map<PlanarCoord, Alternate, CmpPlanarCoordByXASC> alternates;
+  std::map<PlanarCoord, std::optional<ViaMasterIdx>, CmpPlanarCoordByXASC> alternates;
   for (const AccessPoint& candidate : candidates) {
     if (candidate.get_layer_idx() != primary.get_layer_idx() || candidate.get_init_cost() != 0.0
         || candidate.get_grid_coord() != primary.get_grid_coord()
@@ -342,9 +290,9 @@ inline void appendOnTrackAlternates(const AccessPoint& primary, const std::vecto
     if (!valid) {
       continue;
     }
-    auto [it, inserted] = alternates.try_emplace(candidate.get_real_coord(), Alternate{via, candidate.get_landing_tier()});
-    if (!inserted && it->second.via && (!via || candidateViaRank(*via) < candidateViaRank(*it->second.via))) {
-      it->second = {via, candidate.get_landing_tier()};
+    auto [it, inserted] = alternates.try_emplace(candidate.get_real_coord(), via);
+    if (!inserted && it->second && (!via || candidateViaRank(*via) < candidateViaRank(*it->second))) {
+      it->second = via;
     }
   }
 
@@ -354,8 +302,8 @@ inline void appendOnTrackAlternates(const AccessPoint& primary, const std::vecto
       auto farthest = alternates.end();
       int64_t farthest_distance = -1;
       for (auto it = alternates.begin(); it != alternates.end(); ++it) {
-        const auto& [coord, alt] = *it;
-        if ((alt.via && alt.via->get_via_idx() > 0) != non_default) {
+        const auto& [coord, via] = *it;
+        if ((via && via->get_via_idx() > 0) != non_default) {
           continue;
         }
         int64_t nearest_distance = std::numeric_limits<int64_t>::max();
@@ -374,9 +322,8 @@ inline void appendOnTrackAlternates(const AccessPoint& primary, const std::vecto
       }
       AccessPoint& alternate = selected.emplace_back(primary.get_pin_idx(), LayerCoord(farthest->first, primary.get_layer_idx()));
       alternate.set_grid_coord(primary.get_grid_coord());
-      alternate.set_landing_tier(farthest->second.tier);
-      if (farthest->second.via) {
-        alternate.get_candidate_via_list().push_back(*farthest->second.via);
+      if (farthest->second) {
+        alternate.get_candidate_via_list().push_back(*farthest->second);
       }
       alternates.erase(farthest);
     }
@@ -481,29 +428,5 @@ struct CmpAccessPoint
 
   bool operator()(const AccessPoint* a, const AccessPoint* b) const { return operator()(*a, *b); }
 };
-
-/// Compute relaxed pin-shrink insets for manufacturing-grid micro-shifted via
-/// landings when every strict cut-in-pin landing is clipped by adjacent obstacles.
-/// Keeps every inset non-negative so the via center stays strictly inside the pin
-/// span while allowing enough shift to clear via-enclosure overhang past the cut.
-inline std::array<int32_t, 4> computeCutMicroShiftInsets(const std::array<int32_t, 4>& cut_insets,
-                                                         const PlanarRect& enclosure,
-                                                         int32_t manufacture_grid)
-{
-  const int32_t mfg_grid = std::max(1, manufacture_grid);
-  const std::array<int32_t, 4> overhang{
-      std::max(0, -enclosure.get_ll_x() - cut_insets[0]),
-      std::max(0, -enclosure.get_ll_y() - cut_insets[1]),
-      std::max(0, enclosure.get_ur_x() - cut_insets[2]),
-      std::max(0, enclosure.get_ur_y() - cut_insets[3]),
-  };
-  std::array<int32_t, 4> relaxed = cut_insets;
-  for (size_t side = 0; side < 4; ++side) {
-    const int32_t cut_i = std::max(0, cut_insets[side]);
-    const int32_t max_shift = std::min(cut_i, std::max({mfg_grid, overhang[side], cut_i / 2}));
-    relaxed[side] = cut_i - max_shift;
-  }
-  return relaxed;
-}
 
 }  // namespace irt

@@ -31,7 +31,7 @@ namespace {
 
 auto electricalPort(const FastStaNode& node) -> std::string
 {
-  if (node.source_model != nullptr && !node.portName().empty()) {
+  if (node.source_pin != nullptr && node.source_model != nullptr && !node.portName().empty()) {
     return node.portName();
   }
   const auto name = node.name();

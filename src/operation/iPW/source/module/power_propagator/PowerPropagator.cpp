@@ -723,15 +723,7 @@ bool PowerPropagator::shouldLimitDataActivity(Database& database, const uint32_t
       || activity.get_origin() == PowerActivityOrigin::kConstant) {
     return false;
   }
-  // The limit is for driven signals. A bidirectional pin keeps its driver state
-  // apart, so a clock received on a pad does not mark the data it drives.
-  const Database::PinStaticContext& pin_static_context = database.get_pin_static_context_list()[pin_index];
-  const TimingPoint* timing_point = pin_static_context.timing_point;
-  auto driver_iter = database.get_driver_timing_point_map().find(*pin_static_context.full_name);
-  if (driver_iter != database.get_driver_timing_point_map().end()) {
-    timing_point = &driver_iter->second;
-  }
-  return timing_point == nullptr || !timing_point->get_is_clock_point();
+  return !database.get_pin_static_context_list()[pin_index].is_clock_point;
 }
 
 double PowerPropagator::getProbabilityLimitedTransitionDensity(PowerActivity& activity, double minimum_clock_period)

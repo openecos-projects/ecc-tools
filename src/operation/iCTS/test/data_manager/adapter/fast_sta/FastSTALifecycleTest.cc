@@ -24,7 +24,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <ranges>
@@ -33,12 +32,10 @@
 #include <utility>
 #include <vector>
 
+#include "EccdbFixture.hh"
 #include "FastSTA.hh"
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTATiming.hh"
-#include "IdbCellMaster.h"
-#include "IdbLayout.h"
-#include "IdbUnits.h"
 #include "Point.hh"
 #include "TimingConstraints.hh"
 #include "builder/FastSTABuilder.hh"
@@ -47,9 +44,7 @@
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
 #include "gtest/gtest.h"
-#include "idm.h"
 #include "io/Wrapper.hh"
 #include "liberty/FastSTALiberty.hh"
 #include "liberty/Lib.hh"
@@ -62,17 +57,12 @@ namespace {
 TEST(FastSTATest, ClockTopologySpliceRetainsLogicIdentityAndRollsBackWithoutRebuild)
 {
   const auto path = (std::filesystem::path(__FILE__).parent_path() / "FastSTAContracts.lib").string();
-  dmInst->get_config().set_lib_paths({path});
-  ASSERT_TRUE(dmInst->readLib({path}));
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(1000);
-  for (const auto* name : {"GOODBUF", "SLOWBUF", "BADBUF", "SEQ"}) {
-    auto* master = layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(1000U);
-    master->set_height(1000U);
-  }
+  icts::test::EccdbFixture database;
+  ASSERT_TRUE(database.loadLiberty({path}));
+  database.setDbUnit(1000);
+  database.addUnitCells({"GOODBUF", "SLOWBUF", "BADBUF", "SEQ"});
   icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(database.source());
   icts::Pin source("clk", icts::PinType::kIn, {0, 0}, nullptr, nullptr, true);
   icts::Inst sink_inst("end", "SEQ", icts::InstType::kFlipFlop, {2000, 0});
   icts::Pin sink("CLK", icts::PinType::kIn, {2000, 0}, &sink_inst);
@@ -510,211 +500,6 @@ TEST(FastSTATest, SpliceRetiresOnlyManifestPinsAndNetsWithoutShiftingResidentInd
   EXPECT_TRUE(resident.logicGraph().arcs.empty());
   EXPECT_FALSE(resident.node_id_by_name.contains("buffer/A"));
   EXPECT_FALSE(resident.net_id_by_name.contains("retired"));
-}
-
-TEST(FastSTATest, OptionalPowerDegradesOnMixedPrimaryInputSuppliesAndRecoversAfterBuffering)
-{
-  const auto base_lib = (std::filesystem::path(__FILE__).parent_path() / "FastSTAContracts.lib").string();
-  const auto alt_lib_path = std::filesystem::temp_directory_path() / "icts_fast_sta_alt_supply_test.lib";
-  {
-    std::ofstream out(alt_lib_path);
-    ASSERT_TRUE(out.is_open());
-    out << R"(library(FastSTAAltSupply) {
-  delay_model : table_lookup;
-  time_unit : "1ns";
-  capacitive_load_unit(1, pf);
-  voltage_unit : "1V";
-  current_unit : "1mA";
-  leakage_power_unit : "1nW";
-  nom_voltage : 1.2;
-  nom_temperature : 25;
-  nom_process : 1;
-  input_threshold_pct_rise : 50;
-  input_threshold_pct_fall : 50;
-  output_threshold_pct_rise : 50;
-  output_threshold_pct_fall : 50;
-  slew_lower_threshold_pct_rise : 20;
-  slew_upper_threshold_pct_rise : 80;
-  slew_lower_threshold_pct_fall : 20;
-  slew_upper_threshold_pct_fall : 80;
-  cell(ALT_SEQ) {
-    area : 10;
-    cell_leakage_power : 0;
-    pin(CLK) { direction : input; clock : true; capacitance : 0.02; }
-  }
-}
-)";
-  }
-  struct Cleanup {
-    std::filesystem::path path;
-    ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
-  } cleanup{alt_lib_path};
-
-  dmInst->get_config().set_lib_paths({base_lib, alt_lib_path.string()});
-  ASSERT_TRUE(dmInst->readLib({base_lib, alt_lib_path.string()}));
-
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(1000);
-  for (const auto* name : {"GOODBUF", "SEQ", "ALT_SEQ"}) {
-    auto* master = layout.get_cell_master_list()->set_cell_master(name);
-    master->set_width(1000U);
-    master->set_height(1000U);
-  }
-  icts::Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
-
-  icts::Pin source("clk", icts::PinType::kIn, {0, 0}, nullptr, nullptr, true);
-  icts::Inst seq_inst("end", "SEQ", icts::InstType::kFlipFlop, {2000, 0});
-  icts::Pin seq_clk("CLK", icts::PinType::kIn, {2000, 0}, &seq_inst);
-  seq_inst.add_pin(&seq_clk);
-  icts::Inst alt_inst("mem", "ALT_SEQ", icts::InstType::kFlipFlop, {2000, 1000});
-  icts::Pin alt_clk("CLK", icts::PinType::kIn, {2000, 1000}, &alt_inst);
-  alt_inst.add_pin(&alt_clk);
-
-  icts::Net root("root");
-  root.set_driver(&source);
-  root.set_loads({&seq_clk, &alt_clk});
-  icts::Clock mixed_clock("ROOT", "root");
-  mixed_clock.set_clock_period_ns(1.0);
-  mixed_clock.set_clock_source(&source);
-  mixed_clock.set_clock_source_net(&root);
-  mixed_clock.add_load(&seq_clk);
-  mixed_clock.add_load(&alt_clk);
-  mixed_clock.add_net(&root);
-
-  const icts::FastStaClockRouteGeometry mixed_route{
-      .design_dbu_per_um = 1000,
-      .clock_nets = {{.net_name = "root",
-                      .routed_segments = {{.begin = {0, 0}, .end = {2000, 0}, .resistance_ohm = 20, .capacitance_pf = .02, .electrical_values_valid = true},
-                                          {.begin = {2000, 0}, .end = {2000, 1000}, .resistance_ohm = 10, .capacitance_pf = .01, .electrical_values_valid = true}}}}};
-
-  icts::WrapperTimingGraph graph;
-  graph.status = icts::WrapperTimingGraphStatus::kComplete;
-  graph.nodes = {{.pin_name = "clk", .input = true, .top_level = true},
-                 {.pin_name = "end/CLK",
-                  .inst_name = "end",
-                  .cell_master = "SEQ",
-                  .x_dbu = 2000,
-                  .input_cap_pf = .01,
-                  .input_cap_pf_by_timing = {{{.01, .01}, {.01, .01}}},
-                  .input = true,
-                  .port_name = "CLK",
-                  .clock_pin = true,
-                  .input_cap_profile_available = true},
-                 {.pin_name = "mem/CLK",
-                  .inst_name = "mem",
-                  .cell_master = "ALT_SEQ",
-                  .x_dbu = 2000,
-                  .y_dbu = 1000,
-                  .input_cap_pf = .02,
-                  .input_cap_pf_by_timing = {{{.02, .02}, {.02, .02}}},
-                  .input = true,
-                  .port_name = "CLK",
-                  .clock_pin = true,
-                  .input_cap_profile_available = true}};
-  graph.nets = {{.net_name = "root",
-                 .driver_pin = "clk",
-                 .load_pins = {"end/CLK", "mem/CLK"},
-                 .rc_segments = {{.begin_x_dbu = 0, .end_x_dbu = 2000, .resistance_ohm = 20, .capacitance_pf = .02},
-                                 {.begin_x_dbu = 2000, .end_x_dbu = 2000, .end_y_dbu = 1000, .resistance_ohm = 10, .capacitance_pf = .01}}}};
-
-  icts::SdcClockData constraints;
-  constraints.clocks.push_back({.clock_name = "ROOT",
-                                .targets = {{.kind = icts::SdcObjectKind::kPort, .name = "clk"}},
-                                .generated_sources = {},
-                                .period_ns = 1.0,
-                                .period_resolved = true,
-                                .waveform_ns = {0.0, 0.5},
-                                .generated_edges = {},
-                                .generated_edge_shifts_ns = {},
-                                .waveform_resolved = true});
-  constraints.propagated_clocks.push_back({.kind = icts::SdcObjectKind::kClock, .name = "ROOT"});
-
-  const icts::FastStaEnvironment environment{.wrapper = &wrapper, .dbu_per_um = 1000, .routing_layer = 1, .root_input_slew_ns = .03, .max_cap_pf = 3.0};
-  icts::FastSTA authority;
-  authority.bindEnvironment(environment);
-
-  // Strict require_power=true still fails closed on mixed primary-input supplies.
-  const auto strict = authority.buildContext({.clock = &mixed_clock,
-                                              .route_geometry = &mixed_route,
-                                              .timing_graph = &graph,
-                                              .constraints = &constraints,
-                                              .require_power = true});
-  EXPECT_FALSE(strict.ok());
-  EXPECT_EQ(strict.failure_reason, "power_analysis_unavailable:ROOT");
-
-  // Best-effort optional_power=true degrades cleanly to timing-only instead of aborting.
-  const auto degraded = authority.buildContext({.clock = &mixed_clock,
-                                                .route_geometry = &mixed_route,
-                                                .timing_graph = &graph,
-                                                .constraints = &constraints,
-                                                .require_power = false,
-                                                .optional_power = true});
-  ASSERT_TRUE(degraded.ok()) << degraded.failure_reason;
-  ASSERT_TRUE(degraded.context_id.has_value());
-  ASSERT_TRUE(authority.collectClockGraph(*degraded.context_id).has_value());
-
-  // Buffering the primary-input root onto a uniform-supply driver lets optional_power recover power cleanly.
-  icts::Inst buffer("cts_root", "GOODBUF", icts::InstType::kBuffer, {1000, 0});
-  icts::Pin buffer_in("A", icts::PinType::kIn, {1000, 0}, &buffer);
-  icts::Pin buffer_out("Y", icts::PinType::kOut, {1000, 0}, &buffer);
-  buffer.add_pin(&buffer_in);
-  buffer.add_pin(&buffer_out);
-  icts::Net buf_root("root");
-  buf_root.set_driver(&source);
-  buf_root.set_loads({&buffer_in});
-  icts::Net buf_leaf("leaf");
-  buf_leaf.set_driver(&buffer_out);
-  buf_leaf.set_loads({&seq_clk, &alt_clk});
-  icts::Clock buffered_clock("ROOT", "root");
-  buffered_clock.set_clock_period_ns(1.0);
-  buffered_clock.set_clock_source(&source);
-  buffered_clock.set_clock_source_net(&buf_root);
-  buffered_clock.add_load(&seq_clk);
-  buffered_clock.add_load(&alt_clk);
-  buffered_clock.add_net(&buf_root);
-  buffered_clock.add_net(&buf_leaf);
-  ASSERT_TRUE(buffered_clock.addPropagationArc({.inst = &buffer, .input_pin = &buffer_in, .output_pin = &buffer_out}).ok());
-  const icts::FastStaClockRouteGeometry buffered_route{
-      .design_dbu_per_um = 1000,
-      .clock_nets = {{.net_name = "root",
-                      .routed_segments = {{.begin = {0, 0}, .end = {1000, 0}, .resistance_ohm = 10, .capacitance_pf = .01, .electrical_values_valid = true}}},
-                     {.net_name = "leaf",
-                      .routed_segments = {{.begin = {1000, 0}, .end = {2000, 0}, .resistance_ohm = 10, .capacitance_pf = .01, .electrical_values_valid = true},
-                                          {.begin = {2000, 0}, .end = {2000, 1000}, .resistance_ohm = 10, .capacitance_pf = .01, .electrical_values_valid = true}}}}};
-
-  const auto pending = authority.beginContextTransaction(*degraded.context_id);
-  ASSERT_TRUE(pending.ok()) << pending.failure_reason;
-  const auto synced = authority.synchronizeClockContext(*pending.context_id,
-                                                        {.clock = &buffered_clock,
-                                                         .route_geometry = &buffered_route,
-                                                         .timing_graph = &graph,
-                                                         .constraints = &constraints,
-                                                         .require_power = false,
-                                                         .optional_power = true});
-  ASSERT_TRUE(synced.ok()) << synced.failure_reason;
-  ASSERT_TRUE(authority.commitContextTransaction(*pending.context_id));
-  ASSERT_TRUE(authority.collectClockGraph(*pending.context_id).has_value());
-
-  // Confirm power_valid actually recovered to true on the committed buffered context.
-  const auto verify_power = authority.beginContextTransaction(*pending.context_id);
-  ASSERT_TRUE(verify_power.ok()) << verify_power.failure_reason;
-  const auto power_ready = authority.synchronizeClockContext(*verify_power.context_id,
-                                                             {.clock = &buffered_clock,
-                                                              .route_geometry = &buffered_route,
-                                                              .timing_graph = &graph,
-                                                              .constraints = &constraints,
-                                                              .require_power = true});
-  ASSERT_TRUE(power_ready.ok()) << power_ready.failure_reason;
-  ASSERT_TRUE(authority.discardContextTransaction(*verify_power.context_id));
-
-  // Uniform-supply buffered tree also passes strict require_power=true with identical timing.
-  const auto strict_buffered = authority.buildContext({.clock = &buffered_clock,
-                                                       .route_geometry = &buffered_route,
-                                                       .timing_graph = &graph,
-                                                       .constraints = &constraints,
-                                                       .require_power = true});
-  ASSERT_TRUE(strict_buffered.ok()) << strict_buffered.failure_reason;
 }
 
 }  // namespace

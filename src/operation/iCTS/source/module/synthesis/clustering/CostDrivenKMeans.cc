@@ -117,7 +117,8 @@ struct AssignmentCost
   double cap_per_dbu;
   double delay_per_dbu;
   double safe_cap_pf;
-  double routed_cap_per_dbu;
+  double terminal_stack_pf;
+  double full_track_cap_per_dbu;
   double hard_cap_pf;
   unsigned max_fanout;
   bool local_access;
@@ -125,10 +126,14 @@ struct AssignmentCost
   bool promoted_partitions;
   bool promoted_reach;
 
-  [[nodiscard]] auto load(const GroupStats& group, double hpwl) const -> double { return group.cap_pf + hpwl * cap_per_dbu; }
+  [[nodiscard]] auto load(const GroupStats& group, double hpwl) const -> double
+  {
+    const auto extra = group.count > 0U ? group.count - 1U : 0U;
+    return group.cap_pf + hpwl * cap_per_dbu + (hpwl > 0.0 ? terminal_stack_pf * extra : 0.0);
+  }
   [[nodiscard]] auto feasible(const GroupStats& group, double hpwl) const -> bool
   {
-    return group.count <= max_fanout && load(group, hpwl) <= safe_cap_pf && (!group.has_built || group.cap_pf + hpwl * routed_cap_per_dbu <= hard_cap_pf);
+    return group.count <= max_fanout && load(group, hpwl) <= safe_cap_pf && (!group.has_built || group.cap_pf + hpwl * full_track_cap_per_dbu <= hard_cap_pf);
   }
 
   [[nodiscard]] auto feasible(const GroupStats& group) const -> bool { return feasible(group, group.hpwl()); }
@@ -210,7 +215,7 @@ auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std:
       } else if (cost.load(stats, hpwl) > cost.safe_cap_pf) {
         ++splits->cap;
       } else {
-        ++splits->routed;
+        ++splits->full_track;
       }
     }
     groups = std::max(groups, std::size_t{2U});
@@ -588,8 +593,9 @@ auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& ro
       &routing,
       cap_per_um / rc.dbu_per_um,
       std::max(delay_per_um / rc.dbu_per_um, std::numeric_limits<double>::epsilon()),
-      capacity.loadLimitPf(all_terminal),
-      routing.minWireCapPerUm() / rc.dbu_per_um,
+      capacity.loadLimitPf(all_terminal) - (all_terminal ? capacity.accessReservePf(1U) : 0.0),
+      all_terminal ? capacity.terminal_stack_pf : 0.0,
+      routing.minFullTrackCapPerUm() / rc.dbu_per_um,
       capacity.hard_cap_pf,
       max_fanout,
       !promoted_reach && (all_terminal || (leaf_adjacent && !promoted_trunks && !promoted_partitions)) && routing.hasPinAccessObstructions(),

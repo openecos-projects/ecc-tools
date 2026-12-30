@@ -124,6 +124,7 @@ void PowerReporter::outputInstancePowerGeometry()
             {"coordinate_unit", "dbu"},
             {"component", components[i]},
             {"rows", matched_rows.size()},
+            {"unresolved_instances", reported - matched_rows.size()},
             {"columns", 1},
             {"basis", windowed ? "per_instance_peak" : "average"}
         },

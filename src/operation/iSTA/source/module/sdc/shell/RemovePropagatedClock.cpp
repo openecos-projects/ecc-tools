@@ -39,18 +39,23 @@ unsigned TclRemovePropagatedClock::exec()
     return 0;
   }
   Database& database = STADM.getDatabase();
-  const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("objects"));
-  for (const auto& [kind, name] : targets) {
-    if (kind == QueryObjectType::kClock)
-      database.sdc().get_clock_map().at(name).set_is_propagated(false);
-    else {
-      auto found = database.sdc().clockPinConstraints().find(name);
-      if (found == database.sdc().clockPinConstraints().end())
-        continue;
-      for (auto& [selector, value] : found->second)
-        if (value.propagated == true)
-          value.propagated.reset();
+  try {
+    const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("objects"));
+    for (const auto& [kind, name] : targets) {
+      if (kind == QueryObjectType::kClock)
+        database.sdc().get_clock_map().at(name).set_is_propagated(false);
+      else {
+        auto found = database.sdc().clockPinConstraints().find(name);
+        if (found == database.sdc().clockPinConstraints().end())
+          continue;
+        for (auto& [selector, value] : found->second)
+          if (value.propagated == true)
+            value.propagated.reset();
+      }
     }
+  } catch (const std::exception& error) {
+    setTclError(error.what());
+    return 0;
   }
   return 1;
 }

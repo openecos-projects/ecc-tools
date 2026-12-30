@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -18,7 +17,6 @@
 #include "InstancePowerReader.hpp"
 #include "LoadMapping.hpp"
 #include "PowerGrid.hpp"
-#include "SupplyBinding.hpp"
 #include "Technology.hpp"
 
 namespace iemir {
@@ -27,7 +25,7 @@ class IRLinearSolver;
 
 struct SupplyLookup
 {
-  PGConnectivityIndex connectivity;
+  std::map<PinKey, std::pair<std::string, NetType>> pin_connections;
   std::unordered_map<uint64_t, int32_t> power_graph_counts;
   std::unordered_map<uint64_t, int32_t> ground_graph_counts;
 };
@@ -64,12 +62,9 @@ void buildNetCurrentVector(const PowerGrid& grid, const NetGrid& net_grid, const
 
 PreparedIR prepareIR(const PowerGrid& grid, const SolverConfig& solver_config);
 Snapshot solveIRSnapshot(const Design& design, const PowerGrid& grid, PreparedIR& prepared, const FrameLoads& loads,
-                         bool allow_unmapped_pg_pins, const SupplyLookup* lookup = nullptr,
-                         const SupplyCoverage* precomputed_coverage = nullptr);
-WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid, std::optional<PreparedIR>& prepared,
-                                     const SolverConfig& solver_config, InstancePowerStream& stream,
-                                     const std::filesystem::path& power_path,
-                                     const std::map<std::string, std::string>& supply_ground_nets,
+                         bool allow_unmapped_pg_pins, const SupplyLookup* lookup = nullptr);
+WindowAnalysisResult analyzeIRFrames(const Design& design, const PowerGrid& grid, PreparedIR& prepared,
+                                     InstancePowerStream& stream, const std::filesystem::path& power_path,
                                      bool allow_unmapped_pg_pins);
 EMResult evaluateEM(const Design& design, const PowerGrid& grid, const Technology& technology, const Snapshot& snapshot,
                     double threshold_percent);

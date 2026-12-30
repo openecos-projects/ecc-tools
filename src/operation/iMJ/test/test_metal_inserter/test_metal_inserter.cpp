@@ -18,7 +18,6 @@
 #include "MILayer.hpp"
 #include "MIModel.hpp"
 #include "MIRect.hpp"
-#include "MetalInserter.hpp"
 
 int main()
 {
@@ -63,12 +62,5 @@ int main()
     return 1;
   }
 
-  imj::MetalInserter::initInst();
-  imj::MetalInserter* mi_instance = &MJMI;
-  imj::MetalInserter::initInst();
-  if (mi_instance != &MJMI) {
-    return 1;
-  }
-  imj::MetalInserter::destroyInst();
   return 0;
 }

@@ -16,24 +16,17 @@
 #include "SPEFWriter.hpp"
 
 #include <algorithm>
-#include <cfenv>
-#include <charconv>
 #include <cmath>
-#include <cstdint>
 #include <ctime>
-#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <memory>
 #include <ostream>
-#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <system_error>
-#include <vector>
 
 #include "DataManager.hpp"
 #include "GeometryDisplayWriter.h"
@@ -46,138 +39,9 @@
 #include "SPEFNameMap.hpp"
 #include "SPEFSanitizer.hpp"
 #include "Utility.hpp"
-#include "json.hpp"
 
 namespace ircx {
 namespace {
-
-// Rounding mode is thread-local. OpenMP can reuse workers with a different mode from the caller.
-class ScopedNearestRounding
-{
- public:
-  ScopedNearestRounding()
-  {
-    if (_previous == -1 || (_previous != FE_TONEAREST && std::fesetround(FE_TONEAREST) != 0)) {
-      throw std::runtime_error("Cannot select round-to-nearest for SPEF output");
-    }
-  }
-  ~ScopedNearestRounding()
-  {
-    if (_previous != FE_TONEAREST) {
-      std::fesetround(_previous);
-    }
-  }
-
- private:
-  const int _previous = std::fegetround();
-};
-
-constexpr std::int64_t kMicro = 1'000'000;
-using MicroSum = unsigned __int128;
-
-std::uint64_t writeFixed6(std::ostream& out, double value, const char* label)
-{
-  if (!std::isfinite(value) || value < 0.0 || value > 9e12) {
-    throw std::runtime_error(std::string("Invalid SPEF ") + label);
-  }
-
-  // Scaling the double first can turn a value just above or below a midpoint into an exact tie.
-  char buffer[32];
-  const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value == 0.0 ? 0.0 : value, std::chars_format::fixed, 6);
-  if (error != std::errc{}) {
-    throw std::runtime_error("Cannot format fixed-six SPEF value");
-  }
-  out.write(buffer, end - buffer);
-
-  // The emitted digits give the exact micro-unit count, at most 9e18 per record.
-  std::uint64_t micro = 0;
-  for (const char* digit = buffer; digit != end; ++digit) {
-    if (*digit != '.') {
-      micro = micro * 10 + (*digit - '0');
-    }
-  }
-  return micro;
-}
-
-struct CornerElectricalSummary
-{
-  std::string corner;
-  std::string stem;
-  std::string file;
-  bool compressed = false;
-  std::uint64_t size_bytes = 0;
-  std::uint64_t net_count = 0;
-  std::uint64_t ground_capacitance_count = 0;
-  MicroSum ground_capacitance_micro_ff = 0;
-  std::uint64_t coupling_capacitance_count = 0;
-  MicroSum coupling_capacitance_micro_ff = 0;
-  std::uint64_t resistance_count = 0;
-  MicroSum total_resistance_micro_ohm = 0;
-
-  void merge(const CornerElectricalSummary& other)
-  {
-    net_count += other.net_count;
-    ground_capacitance_count += other.ground_capacitance_count;
-    ground_capacitance_micro_ff += other.ground_capacitance_micro_ff;
-    coupling_capacitance_count += other.coupling_capacitance_count;
-    coupling_capacitance_micro_ff += other.coupling_capacitance_micro_ff;
-    resistance_count += other.resistance_count;
-    total_resistance_micro_ohm += other.total_resistance_micro_ohm;
-  }
-};
-
-double microToDouble(MicroSum micro)
-{
-  // A single division rounds exactly representable micro-unit counts only once (e.g. 1234568 -> 1.234568).
-  if (micro <= (MicroSum{1} << 53)) {
-    return static_cast<double>(micro) / kMicro;
-  }
-
-  // Even the whole part can exceed 2^53. Round the full decimal sum once per summary field.
-  char buffer[40];  // At most 39 digits in a 128-bit count, plus the decimal point.
-  char* const end = buffer + sizeof(buffer);
-  char* begin = end;
-  for (; micro != 0; micro /= 10) {
-    if (end - begin == 6) {
-      *--begin = '.';
-    }
-    *--begin = static_cast<char>('0' + micro % 10);
-  }
-  double result;
-  const auto [ptr, error] = std::from_chars(begin, end, result, std::chars_format::fixed);
-  if (error != std::errc{} || ptr != end || !std::isfinite(result)) {
-    throw std::runtime_error("Cannot convert SPEF summary total");
-  }
-  return result;
-}
-
-void writeSummaryJson(const std::filesystem::path& path, const std::string& design, const std::vector<CornerElectricalSummary>& summaries)
-{
-  nlohmann::json corners = nlohmann::json::array();
-  for (const auto& summary : summaries) {
-    const MicroSum total_cap_micro = summary.ground_capacitance_micro_ff + summary.coupling_capacitance_micro_ff;
-    corners.push_back({{"corner", summary.corner},
-                       {"stem", summary.stem},
-                       {"file", summary.file},
-                       {"compressed", summary.compressed},
-                       {"size_bytes", summary.size_bytes},
-                       {"net_count", summary.net_count},
-                       {"ground_capacitance_count", summary.ground_capacitance_count},
-                       {"ground_capacitance_ff", microToDouble(summary.ground_capacitance_micro_ff)},
-                       {"coupling_capacitance_count", summary.coupling_capacitance_count},
-                       {"coupling_capacitance_ff", microToDouble(summary.coupling_capacitance_micro_ff)},
-                       {"total_capacitance_ff", microToDouble(total_cap_micro)},
-                       {"resistance_count", summary.resistance_count},
-                       {"total_resistance_ohm", microToDouble(summary.total_resistance_micro_ohm)}});
-  }
-  ecc::AtomicOutputPath output(path);
-  std::ofstream stream(output.temporary());
-  stream << nlohmann::json{{"schema_version", 1}, {"design", design}, {"corners", std::move(corners)}} << '\n';
-  stream.close();
-  if (!stream.good() || !output.publish()) {
-    throw std::runtime_error("Failed to publish SPEF summary: " + path.string());
-  }
-}
 
 class DisplayRecorder
 {
@@ -187,9 +51,13 @@ class DisplayRecorder
   void open(const std::filesystem::path& path, const std::string& stem, const std::string& corner_name)
   {
     ecc::replay::guarded([&] {
-      _display = std::make_unique<Display>(
-          path, nlohmann::json{{"kind", "rcx"}, {"key", "rcx:" + stem}, {"label", stem + " · SPEF extraction"}, {"corner", corner_name}, {"unit", "fF"}},
-          Display::Encoding::kRecords);
+      _display = std::make_unique<Display>(path,
+                                           nlohmann::json{{"kind", "rcx"},
+                                                          {"key", "rcx:" + stem},
+                                                          {"label", stem + " · SPEF extraction"},
+                                                          {"corner", corner_name},
+                                                          {"unit", "fF"}},
+                                           Display::Encoding::kRecords);
     });
   }
 
@@ -317,19 +185,20 @@ void writeLayerMap(std::ostream& out, const SPEFCornerModel& model, bool report_
   }
 }
 
-void writeNodeGeometry(std::ostream& out, const SPEFCornerModel& model, TopoNode& node, double micron_per_dbu, bool report_geometry)
+void writeNodeGeometry(std::ostream& out, const SPEFCornerModel& model, TopoNode& node, double micron_per_dbu,
+                       bool report_geometry)
 {
   if (!report_geometry) {
     return;
   }
   const GTLRectInt& shape = node.get_shape();
-  out << " // $llx=" << std::fixed << std::setprecision(3) << RCXUTIL.minX(shape) * micron_per_dbu << " $lly=" << RCXUTIL.minY(shape) * micron_per_dbu
-      << " $urx=" << RCXUTIL.maxX(shape) * micron_per_dbu << " $ury=" << RCXUTIL.maxY(shape) * micron_per_dbu
-      << " $lvl=" << model.reportLayerLevel(node.get_layer_idx());
+  out << " // $llx=" << std::fixed << std::setprecision(3) << RCXUTIL.minX(shape) * micron_per_dbu
+      << " $lly=" << RCXUTIL.minY(shape) * micron_per_dbu << " $urx=" << RCXUTIL.maxX(shape) * micron_per_dbu
+      << " $ury=" << RCXUTIL.maxY(shape) * micron_per_dbu << " $lvl=" << model.reportLayerLevel(node.get_layer_idx());
 }
 
-void writeResGeometry(std::ostream& out, Database& database, const SPEFCornerModel& model, int32_t corner_idx, TopoEdge& edge, double micron_per_dbu,
-                      bool report_geometry)
+void writeResGeometry(std::ostream& out, Database& database, const SPEFCornerModel& model, int32_t corner_idx,
+                      TopoEdge& edge, double micron_per_dbu, bool report_geometry)
 {
   if (!report_geometry) {
     return;
@@ -345,9 +214,9 @@ void writeResGeometry(std::ostream& out, Database& database, const SPEFCornerMod
   out << " // ";
   if (edge.get_is_via()) {
     const double area = delta_x * delta_y * micron_per_dbu * micron_per_dbu;
-    out << " $a=" << std::fixed << std::setprecision(6) << area << " $lvl=" << model.reportLayerLevel(edge.get_layer_idx()) << " $llx=" << std::setprecision(3)
-        << RCXUTIL.minX(shape) * micron_per_dbu << " $lly=" << RCXUTIL.minY(shape) * micron_per_dbu << " $urx=" << RCXUTIL.maxX(shape) * micron_per_dbu
-        << " $ury=" << RCXUTIL.maxY(shape) * micron_per_dbu;
+    out << " $a=" << std::fixed << std::setprecision(6) << area << " $lvl=" << model.reportLayerLevel(edge.get_layer_idx())
+        << " $llx=" << std::setprecision(3) << RCXUTIL.minX(shape) * micron_per_dbu << " $lly=" << RCXUTIL.minY(shape) * micron_per_dbu
+        << " $urx=" << RCXUTIL.maxX(shape) * micron_per_dbu << " $ury=" << RCXUTIL.maxY(shape) * micron_per_dbu;
     return;
   }
 
@@ -356,7 +225,8 @@ void writeResGeometry(std::ostream& out, Database& database, const SPEFCornerMod
   TopoNode& end_node = topo_pool.get_node(edge.get_end_node_idx());
   const int32_t node_delta_x = std::abs(RCXUTIL.x(start_node.get_point()) - RCXUTIL.x(end_node.get_point()));
   const int32_t node_delta_y = std::abs(RCXUTIL.y(start_node.get_point()) - RCXUTIL.y(end_node.get_point()));
-  const bool is_horizontal = (node_delta_x == 0 && node_delta_y == 0) ? edge.get_line_segment().get_is_horizontal() : (node_delta_x >= node_delta_y);
+  const bool is_horizontal = (node_delta_x == 0 && node_delta_y == 0) ? edge.get_line_segment().get_is_horizontal()
+                                                                      : (node_delta_x >= node_delta_y);
   const int32_t axis_distance = is_horizontal ? node_delta_x : node_delta_y;
   const int32_t shape_axis_distance = is_horizontal ? delta_x : delta_y;
   const int32_t shape_width = is_horizontal ? delta_y : delta_x;
@@ -364,17 +234,19 @@ void writeResGeometry(std::ostream& out, Database& database, const SPEFCornerMod
   const double length = (axis_distance > 0 ? axis_distance : shape_axis_distance) * micron_per_dbu * scale;
   const double width = shape_width * micron_per_dbu;
   const bool is_virtual_overlap = (node_delta_x == 0 && node_delta_y == 0) || delta_x == 0 || delta_y == 0;
-  out << " $l=" << std::fixed << std::setprecision(3) << length << " $w=" << width << " $lvl=" << model.reportLayerLevel(edge.get_layer_idx());
+  out << " $l=" << std::fixed << std::setprecision(3) << length << " $w=" << width
+      << " $lvl=" << model.reportLayerLevel(edge.get_layer_idx());
   if (is_virtual_overlap) {
     return;
   }
 
   out << " $llx=" << RCXUTIL.minX(shape) * micron_per_dbu << " $lly=" << RCXUTIL.minY(shape) * micron_per_dbu
-      << " $urx=" << RCXUTIL.maxX(shape) * micron_per_dbu << " $ury=" << RCXUTIL.maxY(shape) * micron_per_dbu << " $dir=" << (is_horizontal ? 0 : 1);
+      << " $urx=" << RCXUTIL.maxX(shape) * micron_per_dbu << " $ury=" << RCXUTIL.maxY(shape) * micron_per_dbu
+      << " $dir=" << (is_horizontal ? 0 : 1);
 }
 
-void writeConnSection(std::ostream& out, Database& database, const SPEFCornerModel& model, const SPEFNameMap& name_map, Net& net, std::span<TopoNode> node_list,
-                      double micron_per_dbu, bool report_geometry)
+void writeConnSection(std::ostream& out, Database& database, const SPEFCornerModel& model, const SPEFNameMap& name_map,
+                      Net& net, std::span<TopoNode> node_list, double micron_per_dbu, bool report_geometry)
 {
   // IEEE 1481-1998 requires *CONN to contain at least one *P or *I connection; omit *CONN on pinless nets.
   if (std::ranges::none_of(node_list, [](const TopoNode& node) { return node.get_is_pin_node(); })) {
@@ -402,8 +274,9 @@ void writeConnSection(std::ostream& out, Database& database, const SPEFCornerMod
     }
     const double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
     const double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
-    out << "*I " << formatNodeSPEFName(database, name_map, node) << " " << getSPEFDirection(findNetPinDirection(net, node.get_pin_name())) << " *C "
-        << std::fixed << std::setprecision(3) << x << " " << y;
+    out << "*I " << formatNodeSPEFName(database, name_map, node) << " "
+        << getSPEFDirection(findNetPinDirection(net, node.get_pin_name())) << " *C " << std::fixed << std::setprecision(3) << x
+        << " " << y;
     writeNodeGeometry(out, model, node, micron_per_dbu, report_geometry);
     out << "\n";
   }
@@ -421,44 +294,34 @@ void writeConnSection(std::ostream& out, Database& database, const SPEFCornerMod
 }
 
 void writeCapSection(std::ostream& out, Database& database, const SPEFNameMap& name_map, std::span<TopoNode> node_list,
-                     const NetCapacitanceSummary& capacitances, CornerElectricalSummary& summary)
+                     const NetCapacitanceSummary& capacitances)
 {
   int32_t cap_idx = 1;
   for (const auto& [key, coupling_cap] : capacitances.coupling) {
-    if (!std::isfinite(coupling_cap)) {
-      throw std::runtime_error("Invalid SPEF coupling capacitance");
-    }
     if (coupling_cap <= 0.0) {
       continue;
     }
     if (cap_idx == 1) {
       out << "\n*CAP\n";
     }
-    out << cap_idx++ << " " << formatNodeSPEFName(database, name_map, node_list[key.local_node_idx]) << " " << key.peer_node_name << " ";
-    summary.coupling_capacitance_micro_ff += writeFixed6(out, coupling_cap, "coupling capacitance");
-    out << '\n';
-    ++summary.coupling_capacitance_count;
+    out << cap_idx++ << " " << formatNodeSPEFName(database, name_map, node_list[key.local_node_idx]) << " "
+        << key.peer_node_name << " " << std::setprecision(6) << coupling_cap << "\n";
   }
   for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(node_list.size()); ++node_idx) {
-    const double ground_cap = capacitances.ground[node_idx];
-    if (!std::isfinite(ground_cap)) {
-      throw std::runtime_error("Invalid SPEF ground capacitance");
-    }
-    if (ground_cap <= 0.0) {
+    if (capacitances.ground[node_idx] <= 0.0) {
       continue;
     }
     if (cap_idx == 1) {
       out << "\n*CAP\n";
     }
-    out << cap_idx++ << " " << formatNodeSPEFName(database, name_map, node_list[node_idx]) << " ";
-    summary.ground_capacitance_micro_ff += writeFixed6(out, ground_cap, "ground capacitance");
-    out << '\n';
-    ++summary.ground_capacitance_count;
+    out << cap_idx++ << " " << formatNodeSPEFName(database, name_map, node_list[node_idx]) << " " << std::setprecision(6)
+        << capacitances.ground[node_idx] << "\n";
   }
 }
 
-void writeResSection(std::ostream& out, Database& database, const SPEFCornerModel& model, const SPEFNameMap& name_map, int32_t corner_idx, int32_t net_idx,
-                     std::span<TopoEdge> edge_list, double micron_per_dbu, bool report_geometry, CornerElectricalSummary& summary)
+void writeResSection(std::ostream& out, Database& database, const SPEFCornerModel& model, const SPEFNameMap& name_map,
+                     int32_t corner_idx, int32_t net_idx, std::span<TopoEdge> edge_list, double micron_per_dbu,
+                     bool report_geometry)
 {
   TopoPool& topo_pool = database.get_topo_pool();
   const auto& resistance_list = database.get_rc_data().get_corner_net_resistance_list(CornerNetIdx(corner_idx, net_idx));
@@ -473,16 +336,15 @@ void writeResSection(std::ostream& out, Database& database, const SPEFCornerMode
     }
     TopoNode& start_node = topo_pool.get_node(edge.get_start_node_idx());
     TopoNode& end_node = topo_pool.get_node(edge.get_end_node_idx());
-    out << res_idx++ << " " << formatNodeSPEFName(database, name_map, start_node) << " " << formatNodeSPEFName(database, name_map, end_node) << " ";
-    summary.total_resistance_micro_ohm += writeFixed6(out, resistance_list[edge_idx], "resistance");
-    ++summary.resistance_count;
+    out << res_idx++ << " " << formatNodeSPEFName(database, name_map, start_node) << " "
+        << formatNodeSPEFName(database, name_map, end_node) << " " << std::setprecision(6) << resistance_list[edge_idx];
     writeResGeometry(out, database, model, corner_idx, edge, micron_per_dbu, report_geometry);
     out << "\n";
   }
 }
 
-void writeDNet(std::ostream& out, DisplayRecorder& display, Database& database, const SPEFCornerModel& model, const SPEFNameMap& name_map, int32_t corner_idx,
-               int32_t net_idx, bool report_geometry, CornerElectricalSummary& summary)
+void writeDNet(std::ostream& out, DisplayRecorder& display, Database& database, const SPEFCornerModel& model,
+               const SPEFNameMap& name_map, int32_t corner_idx, int32_t net_idx, bool report_geometry)
 {
   Net& net = database.get_layout_data().get_net_list()[net_idx];
   TopoPool& topo_pool = database.get_topo_pool();
@@ -492,11 +354,8 @@ void writeDNet(std::ostream& out, DisplayRecorder& display, Database& database, 
     return;
   }
 
-  const NetCapacitanceSummary capacitances = collectNetCapacitances(database, model, name_map, corner_idx, net_idx, node_list, edge_list);
-  if (!std::isfinite(capacitances.total) || capacitances.total < 0.0) {
-    throw std::runtime_error("Invalid SPEF net capacitance: " + net.get_net_name());
-  }
-  ++summary.net_count;
+  const NetCapacitanceSummary capacitances
+      = collectNetCapacitances(database, model, name_map, corner_idx, net_idx, node_list, edge_list);
   display.recordNet(net.get_net_name(), capacitances.total);
 
   const auto net_spef_idx = name_map.findNetIdx(net.get_net_name());
@@ -505,14 +364,13 @@ void writeDNet(std::ostream& out, DisplayRecorder& display, Database& database, 
 
   out << "\n*D_NET " << dnet_name << " " << std::fixed << std::setprecision(6) << capacitances.total << "\n\n";
   writeConnSection(out, database, model, name_map, net, node_list, micron_per_dbu, report_geometry);
-  writeCapSection(out, database, name_map, node_list, capacitances, summary);
-  writeResSection(out, database, model, name_map, corner_idx, net_idx, edge_list, micron_per_dbu, report_geometry, summary);
+  writeCapSection(out, database, name_map, node_list, capacitances);
+  writeResSection(out, database, model, name_map, corner_idx, net_idx, edge_list, micron_per_dbu, report_geometry);
   out << "*END\n";
 }
 
-CornerElectricalSummary writeCornerSPEF(Database& database, const Config& config, const SPEFNameMap& name_map, int32_t corner_idx)
+void writeCornerSPEF(Database& database, const Config& config, const SPEFNameMap& name_map, int32_t corner_idx)
 {
-  CornerElectricalSummary summary;
   CornerData& corner_data = database.get_corner_data_list()[corner_idx];
   const std::string stem = RCXUTIL.getString(database.get_design_name(), "_", corner_data.get_corner_name());
   const std::filesystem::path directory(config.sw_temp_directory_path);
@@ -534,7 +392,7 @@ CornerElectricalSummary writeCornerSPEF(Database& database, const Config& config
     const int32_t thread_num = RCXUTIL.getThreadNum(net_num, config.thread_number);
     if (display.active() || thread_num <= 1 || net_num < 1024) {
       for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-        writeDNet(stream, display, database, model, name_map, corner_idx, net_idx, config.report_geometry, summary);
+        writeDNet(stream, display, database, model, name_map, corner_idx, net_idx, config.report_geometry);
       }
     } else {
       constexpr int32_t kChunkNets = 512;
@@ -544,35 +402,22 @@ CornerElectricalSummary writeCornerSPEF(Database& database, const Config& config
       for (int32_t wave_start = 0; wave_start < num_chunks; wave_start += wave_chunks) {
         const int32_t wave_end = std::min(num_chunks, wave_start + wave_chunks);
         const int32_t count = wave_end - wave_start;
-        std::vector<std::string> bufs(count);
-        std::vector<CornerElectricalSummary> chunk_summaries(count);
-        std::vector<std::exception_ptr> chunk_errors(count);
+        std::vector<std::string> bufs(static_cast<std::size_t>(count));
 #pragma omp parallel for schedule(dynamic) num_threads(thread_num)
         for (int32_t idx = 0; idx < count; ++idx) {
-          try {
-            ScopedNearestRounding rounding;
-            const int32_t n0 = (wave_start + idx) * kChunkNets;
-            const int32_t n1 = std::min(net_num, n0 + kChunkNets);
-            std::ostringstream oss;
-            oss.exceptions(std::ios::badbit | std::ios::failbit);
-            for (int32_t net_idx = n0; net_idx < n1; ++net_idx) {
-              writeDNet(oss, dummy_display, database, model, name_map, corner_idx, net_idx, config.report_geometry, chunk_summaries[idx]);
-            }
-            bufs[idx] = std::move(oss).str();
-          } catch (...) {
-            chunk_errors[idx] = std::current_exception();
+          const int32_t c = wave_start + idx;
+          const int32_t n0 = c * kChunkNets;
+          const int32_t n1 = std::min(net_num, n0 + kChunkNets);
+          std::ostringstream oss;
+          for (int32_t net_idx = n0; net_idx < n1; ++net_idx) {
+            writeDNet(oss, dummy_display, database, model, name_map, corner_idx, net_idx, config.report_geometry);
           }
+          bufs[static_cast<std::size_t>(idx)] = std::move(oss).str();
         }
-        // Only the serial thread may throw, after the implicit barrier and before writing any part of this wave.
-        for (const auto& error : chunk_errors) {
-          if (error) {
-            std::rethrow_exception(error);
+        for (const auto& s : bufs) {
+          if (!s.empty()) {
+            stream.write(s.data(), static_cast<std::streamsize>(s.size()));
           }
-        }
-        for (int32_t idx = 0; idx < count; ++idx) {
-          const auto& buf = bufs[idx];
-          stream.write(buf.data(), static_cast<std::streamsize>(buf.size()));
-          summary.merge(chunk_summaries[idx]);
         }
       }
     }
@@ -596,17 +441,8 @@ CornerElectricalSummary writeCornerSPEF(Database& database, const Config& config
   if (!published) {
     throw std::runtime_error("Failed to publish SPEF: " + spef_file_path.string());
   }
-  summary.corner = corner_data.get_corner_name();
-  summary.stem = stem;
-  summary.file = spef_file_path.filename().string();
-  summary.compressed = config.compress_spef;
-  summary.size_bytes = std::filesystem::file_size(spef_file_path);
-  if (summary.size_bytes == 0) {
-    throw std::runtime_error("Empty SPEF: " + spef_file_path.string());
-  }
   display.finish();
   RCXLOG.info(Loc::current(), "Wrote SPEF: ", spef_file_path.string());
-  return summary;
 }
 
 }  // namespace
@@ -641,38 +477,13 @@ void SPEFWriter::write()
   Monitor monitor;
   RCXLOG.info(Loc::current(), "Starting...");
 
-  ScopedNearestRounding rounding;
   Database& database = RCXDM.getDatabase();
   const Config& config = RCXDM.getConfig();
-  const auto& design = database.get_design_name();
-  if (design.empty() || std::filesystem::path(design).has_parent_path()) {
-    throw std::runtime_error("Invalid SPEF design name: " + design);
-  }
-  // Each summary entry must identify one distinct file in the writer directory.
-  std::set<std::string> corner_names;
-  for (auto& corner : database.get_corner_data_list()) {
-    const auto& name = corner.get_corner_name();
-    if (name.empty() || std::filesystem::path(name).has_parent_path() || !corner_names.insert(name).second) {
-      throw std::runtime_error("Invalid or duplicate SPEF corner name: " + name);
-    }
-  }
-
-  // A later corner can fail after an earlier SPEF has already replaced its previous version.
-  const auto summary_path = std::filesystem::path(config.sw_temp_directory_path) / "rcx_summary.json";
-  std::error_code error;
-  std::filesystem::remove(summary_path, error);
-  if (error) {
-    throw std::runtime_error("Failed to remove previous SPEF summary " + summary_path.string() + ": " + error.message());
-  }
-
   const SPEFNameMap name_map = buildSPEFNameMap(database);
   const int32_t corner_num = static_cast<int32_t>(database.get_corner_data_list().size());
-  std::vector<CornerElectricalSummary> summaries;
-  summaries.reserve(corner_num);
   for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
-    summaries.push_back(writeCornerSPEF(database, config, name_map, corner_idx));
+    writeCornerSPEF(database, config, name_map, corner_idx);
   }
-  writeSummaryJson(summary_path, design, summaries);
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }

@@ -84,7 +84,7 @@ unsigned TclSetTimingDerate::exec()
         throw std::invalid_argument("derate requires existing cells, library cells or nets: " + name);
     }
     if (targets.empty())
-      throw EmptySelection("derate requires a non-empty object collection");
+      throw std::invalid_argument("derate requires a non-empty object collection");
   }
   // The entire command is validated before any factor is changed.
   for (const auto& [object, name] : targets)

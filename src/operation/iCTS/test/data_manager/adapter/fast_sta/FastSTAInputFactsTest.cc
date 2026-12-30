@@ -41,6 +41,7 @@
 
 #include "DataManager.hpp"
 #include "Database.hpp"
+#include "EccdbFixture.hh"
 #if __has_include(<tcl8.6/tcl.h>)
 #include <tcl8.6/tcl.h>
 #else
@@ -50,15 +51,10 @@
 #include "FastSTA.hh"
 #include "FastSTAConstraints.hh"
 #include "FastSTAPower.hh"
-#include "IdbCellMaster.h"
-#include "IdbLayout.h"
-#include "IdbUnits.h"
 #include "IstaConstraintReader.hh"
 #include "SdcCommand.hpp"
 #include "TimingConstraints.hh"
-#include "dm_config.h"
 #include "gtest/gtest.h"
-#include "idm.h"
 #include "io/Wrapper.hh"
 #include "liberty/FastSTALiberty.hh"
 #include "liberty/Lib.hh"
@@ -157,11 +153,18 @@ class FastSTAInputFactsTestInterface : public ::testing::Test
     std::ifstream stream(std::filesystem::path(__FILE__).parent_path() / "FastSTAContracts.lib");
     ASSERT_TRUE(stream.good());
     _library.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
-    _layout.get_units()->set_microns_dbu(1000);
-    auto* master = _layout.get_cell_master_list()->set_cell_master("GOODBUF");
-    master->set_width(1000U);
-    master->set_height(1000U);
-    _wrapper.set_idb_layout(&_layout);
+    _database.setDbUnit(1000);
+    _database.addUnitCells({"GOODBUF"});
+    _wrapper.init(_database.source());
+  }
+
+  auto loadLiberty(const std::vector<std::string>& paths) -> bool
+  {
+    if (!_database.loadLiberty(paths)) {
+      return false;
+    }
+    _wrapper.init(_database.source());
+    return true;
   }
 
   auto loadModel(const std::string& text) -> std::optional<icts::FastStaLibertyCell>
@@ -171,8 +174,7 @@ class FastSTAInputFactsTestInterface : public ::testing::Test
       ADD_FAILURE() << "Could not write Liberty input";
       return std::nullopt;
     }
-    dmInst->get_config().set_lib_paths({input.path()});
-    if (!dmInst->readLib({input.path()})) {
+    if (!loadLiberty({input.path()})) {
       ADD_FAILURE() << "Could not parse Liberty input";
       return std::nullopt;
     }
@@ -180,7 +182,7 @@ class FastSTAInputFactsTestInterface : public ::testing::Test
   }
 
   std::string _library;
-  idb::IdbLayout _layout;
+  icts::test::EccdbFixture _database;
   icts::Wrapper _wrapper;
 };
 
@@ -242,8 +244,7 @@ TEST_F(FastSTAInputFactsTestInterface, SourceToSequentialPinsUsesTheirLibraryWit
   // Loading order must not select a different supply for the same clock net.
   for (const auto& paths :
        {std::vector<std::string>{standard_cells.path(), io_cells.path()}, std::vector<std::string>{io_cells.path(), standard_cells.path()}}) {
-    dmInst->get_config().set_lib_paths(paths);
-    ASSERT_TRUE(dmInst->readLib(paths));
+    ASSERT_TRUE(loadLiberty(paths));
     ASSERT_TRUE(icts::FastStaPower::update(context));
     EXPECT_NEAR(context.power.switching_power_w, 0.01e-12 * 1.08 * 1.08 / 10e-9, 1e-18);
   }
@@ -322,7 +323,7 @@ TEST_F(FastSTAInputFactsTestInterface, ExplicitSdcUnitsCannotSupplyMissingLibert
   // Unsupported multipliers are rejected by the shared parser before model extraction.
   const ScopedTimingInput unsupported_units(ReplaceInput(_library, "capacitive_load_unit(1, pf);", "capacitive_load_unit(1.5, pf);"));
   ASSERT_TRUE(unsupported_units.ready());
-  EXPECT_FALSE(dmInst->readLib({unsupported_units.path()}));
+  EXPECT_THROW(_database.loadLiberty({unsupported_units.path()}), std::invalid_argument);
   EXPECT_TRUE(loadModel(_library).has_value());
 }
 
@@ -530,11 +531,8 @@ TEST_F(FastSTAInputFactsTestInterface, ResolveClockArcCellSelectsActiveCondition
 )lib";
   const ScopedTimingInput lib_file(ReplaceInput(_library, "  cell(GOODBUF) {", cond_cell + "\n  cell(GOODBUF) {"));
   ASSERT_TRUE(lib_file.ready());
-  dmInst->get_config().set_lib_paths({lib_file.path()});
-  ASSERT_TRUE(dmInst->readLib({lib_file.path()}));
-  auto* pad_master = _layout.get_cell_master_list()->set_cell_master("CONDPAD");
-  pad_master->set_width(1000U);
-  pad_master->set_height(1000U);
+  _database.addUnitCells({"CONDPAD"});
+  ASSERT_TRUE(loadLiberty({lib_file.path()}));
 
   icts::WrapperTimingGraph graph;
   graph.status = icts::WrapperTimingGraphStatus::kComplete;
@@ -647,11 +645,8 @@ TEST_F(FastSTAInputFactsTestInterface, ResolveClockArcCellKeepsOneEdgeClockGateA
 )lib";
   const ScopedTimingInput lib_file(ReplaceInput(_library, "  cell(GOODBUF) {", icg_cell + "\n  cell(GOODBUF) {"));
   ASSERT_TRUE(lib_file.ready());
-  dmInst->get_config().set_lib_paths({lib_file.path()});
-  ASSERT_TRUE(dmInst->readLib({lib_file.path()}));
-  auto* icg_master = _layout.get_cell_master_list()->set_cell_master("CONDICG");
-  icg_master->set_width(1000U);
-  icg_master->set_height(1000U);
+  _database.addUnitCells({"CONDICG"});
+  ASSERT_TRUE(loadLiberty({lib_file.path()}));
 
   icts::WrapperTimingGraph graph;
   graph.status = icts::WrapperTimingGraphStatus::kComplete;

@@ -1,0 +1,5 @@
+find_package(GTest REQUIRED)
+include(GoogleTest)
+add_executable(eccdb_macro_tcl_export_test MacroTclExporterTest.cpp)
+target_link_libraries(eccdb_macro_tcl_export_test PRIVATE eccdb_macro_tcl_export eccdb_session GTest::gtest_main)
+gtest_discover_tests(eccdb_macro_tcl_export_test)

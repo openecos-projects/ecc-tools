@@ -8,14 +8,13 @@ endif()
 
 add_library(irt_interface
     ${IRT_INTERFACE}/RTInterface.cpp
+    ${IRT_INTERFACE}/RoutingStages.cpp
 )
 
 target_link_libraries(irt_interface
     PRIVATE
     irt_source
     idrc_interface
-    ecc_feature
-    idm
 )
 
 target_include_directories(irt_interface

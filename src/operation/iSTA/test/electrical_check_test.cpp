@@ -110,6 +110,14 @@ void checkViolationReports()
     require(text.find("Clock check violations") == std::string::npos, "QoR text contains an extra clock-check section");
     for (const auto* rule : {"cap", "tran", "fanout"})
       require(jsonNumber(qor, rule) == count, std::string("QoR lost ") + rule + " violation");
+    ElectricalReportWriter(db, config).write(ElectricalReportWriter::Scope::kViolations);
+    for (const auto* rule : {"max_capacitance", "max_transition"}) {
+      const auto json = readReport(dir / (std::string(rule) + ".json"));
+      require(jsonNumber(json, "violation_count") == count, "filtered report changed counts");
+      require((json.find("\"pin\"") != std::string::npos) == (count != 0), "filtered report contains the wrong pins");
+      const auto report = readReport(dir / (std::string(rule) + ".rpt"));
+      require(report.find(" MET") == std::string::npos, "filtered report contains passing pins");
+    }
   }
   std::filesystem::remove_all(dir);
 }

@@ -16,12 +16,10 @@
 // ***************************************************************************************
 #pragma once
 
-#include <compare>
 #include <optional>
 
 #include "ChangeType.hpp"
 #include "Config.hpp"
-#include "CutSpacingGeometry.hpp"
 #include "DataManager.hpp"
 #include "Database.hpp"
 #include "Net.hpp"
@@ -44,17 +42,10 @@ namespace irt {
 
 class DETask;
 
-enum class PALandingMode
-{
-  kPlanarWire,
-  kViaMaster
-};
-
 struct PALegalShape
 {
   LayerRect shape;
   ViaMasterIdx via_master_idx;
-  PALandingTier tier = PALandingTier::kEnclosureInPin;
 };
 
 class PinAccessor
@@ -84,9 +75,7 @@ class PinAccessor
   void routePABox(PAModel& pa_model, PABox& pa_box, PAWorkerScratch& scratch);
   void routePABox(PABox& pa_box, PAWorkerScratch& scratch);
   bool tryDirectVerticalRoute(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch);
-  bool routePATask(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch);
-  std::vector<std::vector<AccessPoint>> getJointAccessCombinations(PABox& pa_box, const std::vector<int32_t>& cluster);
-  void repairAccessConflicts(PABox& pa_box);
+  void routePATask(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch);
   bool tryFastPatchPATask(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch);
   void patchPATask(PABox& pa_box, PATask* pa_task, PAWorkerScratch& scratch);
 
@@ -101,18 +90,20 @@ class PinAccessor
   std::vector<AccessPoint> buildPinAccessPoints(PAModel& pa_model, int32_t net_idx, PAPin& pin, bool expand_vias);
   void updateNetAccessPointGrid(PANet& net, std::vector<PlanarCoord>& coords);
   void updatePinKeyGrid(PAPin& pin, std::vector<PlanarCoord>& owner_grids);
+  std::vector<PALegalShape> getLegalShapeList(int32_t net_idx, PAPin& pa_pin,
+                                             const std::map<int32_t, std::vector<ViaMaster*>>& selected_via_master_list_map,
+                                             bool allow_raw_fallback = true);
+  std::vector<PALegalShape> getRawPinShapeList(PAPin& pa_pin);
   struct APGeometryCache;
   std::vector<PALegalShape> getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* via_master,
-                                                    PALandingMode mode, APGeometryCache* cache = nullptr, PALandingTier tier = PALandingTier::kEnclosureInPin,
-                                                    const PlanarRect* core_cell_bbox = nullptr, bool allow_cut_micro_shift = false);
-  PlanarRect getAccessEnclosure(int32_t curr_layer_idx, int32_t target_layer_idx, ViaMaster* via_master, PALandingMode mode);
-  std::vector<int32_t> getAccessObstacleLayerList(int32_t curr_layer_idx, ViaMaster* via_master, PALandingMode mode);
+                                                   bool use_exact_enclosure, APGeometryCache* cache = nullptr);
+  PlanarRect getDefaultAccessEnclosure(int32_t curr_layer_idx, int32_t target_layer_idx);
+  std::array<int32_t, 2> getAccessObstacleLayerList(int32_t curr_layer_idx, ViaMaster* via_master);
   std::vector<PlanarRect> getAccessObstacleList(int32_t curr_net_idx, int32_t curr_layer_idx, int32_t obs_layer_idx,
                                                 const std::vector<EXTLayerRect>& pin_shape_list, bool enclosure_contained_in_pin,
-                                                const std::vector<PlanarRect>& shrinked_rect_list, ViaMaster* via_master, PALandingMode mode,
-                                                APGeometryCache* cache = nullptr);
-  std::vector<AccessPoint> getAccessPointList(PAModel& pa_model, int32_t net_idx, int32_t pin_idx, const std::vector<PALegalShape>& legal_shape_list,
-                                              PALandingMode mode, bool all_tracks = false);
+                                                const std::vector<PlanarRect>& shrinked_rect_list, ViaMaster* via_master, APGeometryCache* cache = nullptr);
+  std::vector<AccessPoint> getAccessPointList(PAModel& pa_model, int32_t net_idx, int32_t pin_idx, std::vector<PALegalShape>& legal_shape_list,
+                                               bool* default_blocked = nullptr);
   std::vector<int32_t> getCandidateAxisCoordList(int32_t ll, int32_t ur, int32_t manufacture_grid, const std::vector<int32_t>& track_list);
   std::vector<AccessPoint> selectViaAccessPointList(
       int32_t pin_idx, int32_t ap_per_via_master, double violation_unit,
@@ -142,7 +133,8 @@ class PinAccessor
   void updatePAEnvironmentIndex(PAModel& pa_model, const std::vector<PABoxId>& pa_box_id_list);
   void initCutLayerInteractions();
   void initActiveLayers(PABox& pa_box);
-  void markSegmentLayers(const Segment<LayerCoord>& segment, std::vector<bool>& cut_mask, std::vector<bool>& routing_mask, std::vector<NetShape>& shapes);
+  void markSegmentLayers(const Segment<LayerCoord>& segment, std::vector<bool>& cut_mask, std::vector<bool>& routing_mask,
+                         std::vector<NetShape>& shapes);
   void buildFixedRect(PABox& pa_box, PAWorkerScratch& scratch);
   void buildAccessPoint(PAModel& pa_model, PABox& pa_box);
   void initPATaskList(PAModel& pa_model, PABox& pa_box);
@@ -161,8 +153,8 @@ class PinAccessor
   std::vector<int32_t> initTaskSchedule(PABox& pa_box);
   void removeTaskResult(PABox& pa_box, PATask* pa_task);
   void initSingleRouteTask(PABox& pa_box, PATask* pa_task);
-  [[nodiscard]] bool routeSinglePath(PABox& pa_box, PAWorkerScratch& scratch);
-  void expandSearching(PABox& pa_box, PAWorkerScratch& scratch);
+  [[nodiscard]] bool routeSinglePath(PABox& pa_box);
+  void expandSearching(PABox& pa_box);
   std::vector<Segment<LayerCoord>> getRoutingSegmentListByNode(PANode* node);
   void updateSegmentViaMaster(Segment<LayerCoord>& segment);
   void selectAccessPoint(PABox& pa_box);
@@ -174,29 +166,10 @@ class PinAccessor
   double getKnownWireCost(PABox& pa_box, PANode* start_node, PANode* end_node);
   double getKnownViaCost(PABox& pa_box, PANode* start_node, PANode* end_node);
   double getKnownSelfCost(PABox& pa_box, PANode* start_node, PANode* end_node);
-  struct ViaConflictCost
-  {
-    int32_t conflicts = 0;
-    int64_t overlap_area = 0;
-
-    bool isZero() const { return conflicts == 0 && overlap_area == 0; }
-    ViaConflictCost& operator+=(const ViaConflictCost& rhs)
-    {
-      conflicts += rhs.conflicts;
-      overlap_area += rhs.overlap_area;
-      return *this;
-    }
-    auto operator<=>(const ViaConflictCost&) const = default;
-  };
-  struct ViaCostScratch
-  {
-    std::vector<NetShape> candidate;
-    std::vector<NetShape> result;
-    std::vector<size_t> fixed_hits;
-  };
-  ViaMasterIdx getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& access_point, const LayerCoord& via_coord, ViaCostScratch& scratch);
-  ViaConflictCost getViaMasterCost(PABox& pa_box, int32_t net_idx, const Segment<LayerCoord>& via_segment, ViaCostScratch& scratch);
-  ViaConflictCost getViaShapeCost(const std::vector<NetShape>& query_shape_list, bool is_routing, int32_t layer_idx, const PlanarRect& rect);
+  ViaMasterIdx getSelectedViaMasterIdx(PABox& pa_box, AccessPoint& access_point, const LayerCoord& via_coord);
+  double getViaMasterCost(PABox& pa_box, int32_t net_idx, const Segment<LayerCoord>& via_segment);
+  double getViaShapeCost(std::vector<NetShape>& query_shape_list, bool is_routing, int32_t layer_idx, const PlanarRect& rect);
+  double getViaResultCost(std::vector<NetShape>& query_shape_list, int32_t net_idx, Segment<LayerCoord>& segment);
   double getEstimateCostToEnd(PABox& pa_box, PANode* curr_node);
   double getEstimateCost(PABox& pa_box, PANode* start_node, PANode* end_node);
   double getEstimateWireCost(PABox& pa_box, PANode* start_node, PANode* end_node);
@@ -207,10 +180,11 @@ class PinAccessor
   bool isBoxMinAreaViolation(PABox& pa_box, const Violation& violation);
   GTLPolyInt getViolationOverlapPoly(PABox& pa_box, Violation& violation);
   void patchSingleViolation(PABox& pa_box, const GTLPolyInt& patch_poly, PAWorkerScratch& scratch);
-  std::optional<size_t> selectPatch(PABox& pa_box, const GTLPolyInt& patch_poly, std::vector<PAPatch>& candidate_patch_list, PAWorkerScratch& scratch);
+  std::optional<size_t> selectPatch(PABox& pa_box, const GTLPolyInt& patch_poly, std::vector<PAPatch>& candidate_patch_list,
+                                    PAWorkerScratch& scratch);
   std::vector<PAPatch> getCandidatePatchList(PABox& pa_box, const GTLPolyInt& patch_poly);
-  std::vector<PAPatch> getCandidatePatchList(PABox& pa_box, int32_t violation_layer_idx, int64_t poly_area, const std::vector<GTLRectInt>& h_gtl_rect_list,
-                                             const std::vector<GTLRectInt>& v_gtl_rect_list);
+  std::vector<PAPatch> getCandidatePatchList(PABox& pa_box, int32_t violation_layer_idx, int64_t poly_area,
+                                            const std::vector<GTLRectInt>& h_gtl_rect_list, const std::vector<GTLRectInt>& v_gtl_rect_list);
   std::vector<PAPatch> getCompactPatchList(PABox& pa_box, const GTLPolyInt& patch_poly, const std::vector<PAPatch>& candidate_patch_list);
   void updatePatchCost(PABox& pa_box, PAPatch& pa_patch, const std::vector<GTLRectInt>& poly_rect_list);
   std::vector<PAPatch> selectCandidatePatchList(PABox& pa_box, int32_t layer_idx, std::vector<PAPatch>& pa_patch_list);
@@ -226,12 +200,12 @@ class PinAccessor
   void updateTaskPatch(PABox& pa_box, PAWorkerScratch& scratch);
 
   // Results, convergence and publication.
-  void updateRouteViolationList(PABox& pa_box, PAWorkerScratch& scratch, bool add_history = true);
+  void updateRouteViolationList(PABox& pa_box, PAWorkerScratch& scratch);
   std::vector<Violation> getRouteViolationList(PABox& pa_box, PAWorkerScratch& scratch);
   int32_t getViolationScore(const std::vector<Violation>& violation_list);
   bool isAPViaSegment(const Segment<LayerCoord>& segment, const LayerCoord& access_coord);
-  void updateAccessPoint(PABox& pa_box, const std::vector<int32_t>& task_ids);
-  void updateBestResult(PABox& pa_box, bool require_improvement = false);
+  void updateAccessPoint(PABox& pa_box);
+  void updateBestResult(PABox& pa_box);
   void updateTaskSchedule(PABox& pa_box, std::vector<int32_t>& routing_task_list, int32_t routing_rounds);
   void selectBestResult(PABox& pa_box);
   void uploadPABoxResult(PAModel& pa_model, PABox& pa_box);
@@ -245,13 +219,11 @@ class PinAccessor
   void selectBestResult(PAModel& pa_model);
   using MacroObsRTree = bgi::rtree<std::pair<BGRectInt, std::pair<const MacroObsLayer*, int32_t>>, bgi::quadratic<16>>;
   std::vector<MacroObsRTree> buildMacroObsRTreeList();
-  std::vector<MacroObsRTree> _macro_obs_trees;
-  std::vector<AccessPoint> getViaLegalOnTrackAccessPoints(PAModel& pa_model, int32_t net_idx, const PAPin& pa_pin, const AccessPoint& primary_ap,
-                                                          const BoundingBox& bounding_box);
-  void tagConflictRisk(PAModel& pa_model);
   void uploadAccessPoint(PAModel& pa_model);
-  std::vector<AccessPoint> getWireLegalOnTrackAccessPoints(int32_t net_idx, const PAPin& pa_pin, const AccessPoint& primary_ap, const BoundingBox& bounding_box,
-                                                           int32_t primary_lb_x, int32_t primary_lb_y, const PlanarRect& die_valid_rect);
+  std::vector<AccessPoint> getWireLegalOnTrackAccessPoints(int32_t net_idx, const PAPin& pa_pin, const AccessPoint& primary_ap,
+                                                           const BoundingBox& bounding_box, int32_t primary_lb_x, int32_t primary_lb_y,
+                                                          const PlanarRect& die_valid_rect,
+                                                          const std::vector<MacroObsRTree>& macro_obs_rtree_list);
   void uploadAccessResult(PAModel& pa_model);
   void uploadAccessPatch(PAModel& pa_model);
   void uploadViolation(PAModel& pa_model);
@@ -264,10 +236,10 @@ class PinAccessor
   bool shapeOverlapsCheckRegion(bool is_routing, int32_t layer_idx, const PlanarRect& rect, const std::vector<LayerRect>& regions);
   std::vector<Violation> getRouteViolationList(DETask& route_task, DETask& ap_via_task);
   void prepareTaskDRCShapes(PABox& pa_box, PATask& task, PAWorkerScratch& scratch);
-  void flattenPAResults(PABox& pa_box, PAWorkerScratch& scratch, std::vector<ids::Shape>& output, const std::vector<LayerRect>& regions, PATask* patch_task,
-                        const std::vector<EXTLayerRect>& live_patches, size_t* candidate_slot);
-  void flattenFixedToIDS(const PAFixedGeometry& fixed_geometry, const std::vector<LayerRect>& regions, bool include_cut, std::vector<ids::Shape>& output,
-                         std::vector<std::pair<int32_t, size_t>>& pin_order);
+  void flattenPAResults(PABox& pa_box, PAWorkerScratch& scratch, std::vector<ids::Shape>& output, const std::vector<LayerRect>& regions,
+                        PATask* patch_task, const std::vector<EXTLayerRect>& live_patches, size_t* candidate_slot);
+  void flattenFixedToIDS(const PAFixedGeometry& fixed_geometry, const std::vector<LayerRect>& regions, bool include_cut,
+                         std::vector<ids::Shape>& output, std::vector<std::pair<int32_t, size_t>>& pin_order);
   void preparePatchDRCInputs(PABox& pa_box, PAWorkerScratch& scratch, bool include_cut, const std::vector<LayerRect>& regions,
                              size_t* candidate_slot = nullptr);
 
@@ -292,15 +264,9 @@ class PinAccessor
 
   struct CutLayerTargetSpacing
   {
-    struct ViaTarget
-    {
-      int32_t below;
-      int32_t above;
-      std::vector<PlanarRect> cuts;
-    };
-    int32_t cut_layer_idx;
-    CutSpacingRules rules;
-    std::vector<ViaTarget> vias;
+    int32_t below_routing_layer_idx = -1;
+    int32_t above_routing_layer_idx = -1;
+    std::vector<std::pair<int32_t, int32_t>> enlarged_pair_list;
   };
   std::vector<std::vector<CutLayerTargetSpacing>> _cut_layer_spacing_table;
   std::vector<PACutLayerInteraction> _cut_layer_interactions;

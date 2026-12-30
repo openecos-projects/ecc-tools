@@ -64,10 +64,13 @@ void appendReplayViolations(nlohmann::json& objects, const std::vector<Violation
 
 void captureReplayRouting(std::string_view phase, const std::map<int32_t, std::vector<Segment<LayerCoord>>>& routes,
                           const std::map<int32_t, std::vector<EXTLayerRect>>& patches, int iteration, int violations,
-                          const std::vector<Violation>* violation_shapes, nlohmann::json extras)
+                          const std::vector<Violation>* violation_shapes, nlohmann::json extras, nlohmann::json observations)
 {
   ecc::replay::guarded([&] {
     auto objects = replayRoutingObjects(routes, patches);
+    if (observations.is_object()) {
+      objects.update(observations);
+    }
     if (violation_shapes)
       appendReplayViolations(objects, *violation_shapes);
     auto metrics = extras.is_null() ? nlohmann::json::object() : std::move(extras);

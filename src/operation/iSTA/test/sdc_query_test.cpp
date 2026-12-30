@@ -43,6 +43,12 @@ int main(int, char** argv)
   ObjectQueryOptions exact;
   exact.exact = true;
   const std::vector<std::string> expected_nets{"DATA", "output_net"};
+  if (findObjects(interp, db, {"DATA", "dout"}, QueryObjectType::kNet) != expected_nets)
+    throw std::runtime_error("a port alias shadowed a physical net or an unambiguous alias was lost");
+  if (findObjects(interp, db, {"DAT*"}, QueryObjectType::kNet) != std::vector<std::string>{"DATA"})
+    throw std::runtime_error("a wildcard also matched the opposite side of a buffered port");
+  if (findObjects(interp, db, {"port_net"}, QueryObjectType::kNet) != std::vector<std::string>{"port_net"})
+    throw std::runtime_error("the port's physical net is no longer addressable");
   if (findObjects(interp, db, {"output_net", "DATA", "output_net"}, QueryObjectType::kNet, exact) != expected_nets)
     throw std::runtime_error("canonical exact net queries changed precedence, order or deduplication");
   if (findObjects(interp, db, {"dout", "DATA", "missing", "dout"}, QueryObjectType::kNet, exact) != expected_nets)

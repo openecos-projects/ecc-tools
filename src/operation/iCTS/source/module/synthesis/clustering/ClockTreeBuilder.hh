@@ -17,7 +17,6 @@
 #pragma once
 
 #include <cstddef>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,10 +32,6 @@ struct FastStaClockPathLimits;
 }
 
 namespace icts::clustering {
-
-// Read a sequential receiver's required terminal transition without changing
-// the clock signal phase. Clock-gating latch arcs are intentionally ignored.
-auto clockLoadTriggerEdge(const FastStaLibertyCell* receiver) -> TriggerEdge;
 
 struct BoundaryArrivalWindow
 {
@@ -57,13 +52,11 @@ class ClockTreeBuilder
       : _limits(constraints), _preparation(preparation), _preparation_lock(shared_preparation ? shared_preparation : &_preparation_mutex), _paths(paths)
   {
   }
-  using SourceSizing
-      = std::function<std::optional<ClockBuildResult>(ClusterSynthInput&, const ScopedElectricalLimits&, ClusterSynthMetrics&, DriverAnchorPullStats&)>;
-  auto buildForNet(const ClockBuildRequest& request, const SourceSizing& size_source = {}) -> ClockBuildResult;
+  auto buildForNet(const ClockBuildRequest& request) -> ClockBuildResult;
   void publishBoundaryWindows();
   auto logDriverPulls(const std::string& clock_name) const -> void;
 
-  std::unordered_set<std::string> _hold_captures;
+ private:
   struct LoadLibraryFacts
   {
     std::optional<double> capacitance;

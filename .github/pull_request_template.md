@@ -33,7 +33,7 @@ List the commands you ran. Mark checks that are not applicable as N/A.
 - [ ] C++ formatting: `uvx prek run --config .pre-commit-config.yaml --files <changed C/C++ files>`
 - [ ] Native build: `bash build.sh` or an equivalent CMake command
 - [ ] Wheel build: `uv build --wheel --no-build-isolation --verbose`
-- [ ] Python API integration: `python -m pytest data operations -v --maxfail=1`
+- [ ] Python API integration: `python -m pytest test/eccdb_python/ -v --maxfail=1`
 - [ ] Focused unit or scenario tests:
 - [ ] Manual native/Python smoke test:
 - [ ] Other:

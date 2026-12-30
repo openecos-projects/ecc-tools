@@ -88,6 +88,8 @@ struct DriverChoice
 auto physicallyCongruentLoad(const ClockLoad& a, const ClockLoad& b) -> bool;
 auto MakeDriverAnchors(std::span<const ClockLoad> loads, const RouteEstimator& routing) -> std::vector<DriverAnchor>;
 auto CellSpanDbu(const ClockCellGeometry& geometry) -> double;
+auto TrunkCapReservePf(const RouteEstimator& routing, const ClockCellGeometry& geometry, std::span<const ClockLoad> loads,
+                       const LocalLegalization::CellPlacement* parent = nullptr) -> double;
 
 auto EvaluateNet(const DriverTiming& driver, const NetParasitics& route, std::span<const ClockLoad> loads) -> std::optional<ArrivalWindow>;
 auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driver, const NetParasitics& route, std::span<const ClockLoad> loads,
@@ -161,7 +163,6 @@ class DriverPlacement
       -> std::optional<DriverChoice>;
   [[nodiscard]] auto selectRobustAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point) const -> std::optional<DriverChoice>;
   [[nodiscard]] auto withCertificationReuse() const -> DriverPlacement;
-  [[nodiscard]] auto withoutCertificationReuse() const -> DriverPlacement;
   [[nodiscard]] auto repositionRobustAt(const DriverChoice& driver, std::span<const ClockLoad> loads, const Point<int>& point,
                                         std::vector<ArrivalWindow>* child_delays = nullptr, const DriverChoice* other_legal_pose = nullptr) const
       -> std::optional<DriverChoice>;
@@ -174,7 +175,15 @@ class DriverPlacement
   [[nodiscard]] auto selectRepeaterAt(const ClockLoad& child, const Point<int>& point, double input_cap_limit_pf,
                                       SingleLoadFallback fallback = SingleLoadFallback::kAllow, const MasterTiming* required_master = nullptr,
                                       bool optimize_delay = false) const -> std::optional<DriverChoice>;
+  struct SingleEntrySourceCap
+  {
+    double actual_pf = 0.0;
+    double full_track_pf = 0.0;
+  };
+
   [[nodiscard]] auto minSingleEntryCapFromSource() const -> std::optional<double>;
+  [[nodiscard]] auto minSingleEntrySourceCap(const std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>& placement_override = nullptr,
+                                             double cap_limit_pf = 0.0, bool independent_routes = false) const -> std::optional<SingleEntrySourceCap>;
   [[nodiscard]] auto recertifyAt(const DriverChoice& current, const MasterTiming& master, std::span<const ClockLoad> loads) const
       -> std::optional<DriverChoice>;
   [[nodiscard]] auto exteriorPull() const -> ExteriorPull { return _exterior_pull; }

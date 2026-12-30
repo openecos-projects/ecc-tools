@@ -9,6 +9,7 @@ target_link_libraries(ilvs_toolkit
     ilvs_logger
     ilvs_monitor
     ilvs_utility
+    ilvs_interface
 )
 
 target_include_directories(ilvs_toolkit

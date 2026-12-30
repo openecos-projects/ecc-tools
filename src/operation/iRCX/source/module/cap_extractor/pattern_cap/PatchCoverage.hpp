@@ -19,13 +19,13 @@
 #include <cstdint>
 #include <limits>
 #include <map>
-#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include "LayoutData.hpp"
+#include "PatternCapConfig.hpp"
 #include "TopoPool.hpp"
 
 namespace ircx::pattern_cap {
@@ -35,19 +35,39 @@ struct PatchTopology
   TopoPool topology;
   // Capacitance geometry global edge index -> original electrical global edge index.
   std::vector<int32_t> owners;
+  std::int64_t added_area_dbu2{0};
+  std::size_t changed_layers{0};
+  std::size_t patches{0};
+  std::size_t added_obs_edges{0};
+  std::size_t added_pvia_edges{0};
 };
 
-inline PatchTopology buildCapTopology(LayoutData& layout, TopoPool& original, int32_t thread_num = 1)
+inline PatchTopology buildCapTopology(LayoutData& layout, TopoPool& original, const PatternCapConfig& cfg,
+                                      int32_t thread_num = 1)
 {
   namespace gtl = boost::polygon;
 
+  const bool add_patches = cfg.patch_coverage;
+  const bool add_via_pads = cfg.via_pad_union;
+  const bool skip_pin_via_pad = cfg.via_pad_skip_pin;
+  const bool add_pin_metal = cfg.pin_metal_union;
+  const bool add_power_vias = cfg.power_via_context;
+  const bool add_pg_pins = cfg.stdcell_pg_pin_context;
+  const bool add_obs = !cfg.stdcell_obs_context.empty() && cfg.stdcell_obs_context != "0" &&
+                       cfg.stdcell_obs_context != "off";
+  const bool obs_m1_only = add_obs && (cfg.stdcell_obs_context == "m1");
+
   const int32_t net_count = layout.get_regular_net_num();
   const auto& routing_layers = layout.get_routing_layer_map();
+  const int32_t min_routing_lid = routing_layers.empty() ? -1 : routing_layers.begin()->first;
 
   struct NetResult
   {
     std::vector<TopoEdge> edges;
     std::vector<int32_t> owners;
+    std::int64_t added_area{0};
+    std::size_t changed_layers{0};
+    std::size_t patches{0};
   };
   std::vector<NetResult> per_net(static_cast<std::size_t>(net_count));
 
@@ -59,67 +79,69 @@ inline PatchTopology buildCapTopology(LayoutData& layout, TopoPool& original, in
     auto& net = layout.get_net_list()[static_cast<std::size_t>(net_idx)];
 
     std::map<int32_t, std::vector<GTLRectInt>> patches;
-    for (auto& p : net.get_patch_list()) {
-      const auto& r = p.get_shape();
-      if (gtl::xh(r) <= gtl::xl(r) || gtl::yh(r) <= gtl::yl(r)) continue;
-      if (!routing_layers.count(p.get_layer_idx())) continue;
-      patches[p.get_layer_idx()].push_back(r);
+    if (add_patches) {
+      for (auto& p : net.get_patch_list()) {
+        const auto& r = p.get_shape();
+        if (gtl::xh(r) <= gtl::xl(r) || gtl::yh(r) <= gtl::yl(r)) continue;
+        if (!routing_layers.count(p.get_layer_idx())) continue;
+        patches[p.get_layer_idx()].push_back(r);
+        ++nr.patches;
+      }
     }
-    for (auto& v : net.get_via_list()) {
-      v.for_each_enclosure([&](const LayerShape& ls) {
-        const int32_t lid = ls.get_layer_idx();
-        const auto& r = ls.get_shape();
-        if (lid > 0 && routing_layers.count(lid) && gtl::xh(r) > gtl::xl(r) && gtl::yh(r) > gtl::yl(r)) {
-          patches[lid].push_back(r);
-        }
-      });
+    if (add_via_pads) {
+      for (auto& v : net.get_via_list()) {
+        const int32_t btm_lid = v.get_bottom_layer_shape().get_layer_idx();
+        v.for_each_enclosure([&](const LayerShape& ls) {
+          const int32_t lid = ls.get_layer_idx();
+          const auto& r = ls.get_shape();
+          if (lid > 0 && routing_layers.count(lid) && gtl::xh(r) > gtl::xl(r) && gtl::yh(r) > gtl::yl(r)) {
+            if (skip_pin_via_pad && lid == btm_lid) {
+              const int32_t vx = (gtl::xl(r) + gtl::xh(r)) / 2;
+              const int32_t vy = (gtl::yl(r) + gtl::yh(r)) / 2;
+              bool on_pin = false;
+              for (auto& pin : net.get_pin_list()) {
+                if (pin.get_is_port()) continue;
+                for (const auto& pls : pin.get_layer_shape_list()) {
+                  if (pls.get_layer_idx() != lid) continue;
+                  const auto& pr = pls.get_shape();
+                  if (vx >= gtl::xl(pr) - 20 && vx <= gtl::xh(pr) + 20 &&
+                      vy >= gtl::yl(pr) - 20 && vy <= gtl::yh(pr) + 20) {
+                    on_pin = true;
+                    break;
+                  }
+                }
+                if (on_pin) break;
+              }
+              if (on_pin) return;
+            }
+            patches[lid].push_back(r);
+            ++nr.patches;
+          }
+        });
+      }
     }
-
-    std::map<int32_t, std::vector<GTLRectInt>> pin_exclusions;
-    const bool is_pin_only_net = net.get_segment_list().empty() && net.get_via_list().empty();
-    if (!is_pin_only_net) {
+    if (add_pin_metal) {
       for (auto& pin : net.get_pin_list()) {
-        if (pin.get_is_port()) continue;
         for (const auto& ls : pin.get_layer_shape_list()) {
           const int32_t lid = ls.get_layer_idx();
           const auto& r = ls.get_shape();
           if (lid > 0 && routing_layers.count(lid) && gtl::xh(r) > gtl::xl(r) && gtl::yh(r) > gtl::yl(r)) {
-            pin_exclusions[lid].push_back(r);
+            patches[lid].push_back(r);
+            ++nr.patches;
           }
         }
       }
     }
 
-    std::map<int32_t, std::vector<int32_t>> layer_wire_indices;
-    for (int32_t i = 0; i < static_cast<int32_t>(edges.size()); ++i) {
-      const auto& e = edges[static_cast<std::size_t>(i)];
-      if (e.get_is_wire() && routing_layers.count(e.get_layer_idx())) {
-        layer_wire_indices[e.get_layer_idx()].push_back(i);
-      }
-    }
-
-    std::set<int32_t> candidate_layers;
-    for (const auto& [lid, _] : patches) candidate_layers.insert(lid);
-    for (const auto& [lid, idxs] : layer_wire_indices) {
-      if (idxs.size() >= 2 || pin_exclusions.count(lid)) {
-        candidate_layers.insert(lid);
-      }
-    }
-
     std::map<int32_t, std::vector<GTLRectInt>> replacements;
-    for (int32_t layer : candidate_layers) {
+    for (const auto& [layer, rects] : patches) {
       gtl::polygon_90_set_data<int32_t> metal;
       std::int64_t horizontal = 0;
       std::int64_t vertical = 0;
-      std::int64_t raw_wire_area = 0;
-      if (auto wit = layer_wire_indices.find(layer); wit != layer_wire_indices.end()) {
-        for (int32_t wi : wit->second) {
-          const auto& e = edges[static_cast<std::size_t>(wi)];
-          const auto& r = e.get_shape();
-          metal.insert(r);
-          const std::int64_t area
-              = static_cast<std::int64_t>(gtl::xh(r) - gtl::xl(r)) * static_cast<std::int64_t>(gtl::yh(r) - gtl::yl(r));
-          raw_wire_area += area;
+      for (const auto& e : edges) {
+        if (e.get_is_wire() && e.get_layer_idx() == layer) {
+          metal.insert(e.get_shape());
+          const std::int64_t area = static_cast<std::int64_t>(e.get_width()) * e.get_length();
           if (e.get_line_segment().get_is_horizontal()) {
             horizontal += area;
           } else {
@@ -127,42 +149,25 @@ inline PatchTopology buildCapTopology(LayoutData& layout, TopoPool& original, in
           }
         }
       }
-      const auto union_wire_area = static_cast<std::int64_t>(gtl::area(metal));
-      const bool had_wire_overlap = (union_wire_area < raw_wire_area);
-      const bool has_patches = patches.count(layer) > 0;
-      if (has_patches) {
-        for (const auto& r : patches.at(layer)) {
-          metal.insert(r);
-        }
+      const auto before = gtl::area(metal);
+      for (const auto& r : rects) {
+        metal.insert(r);
       }
-      const auto after_patch = static_cast<std::int64_t>(gtl::area(metal));
-      const bool patch_changed = (after_patch != union_wire_area);
-
-      bool pin_changed = false;
-      if (auto pit = pin_exclusions.find(layer); pit != pin_exclusions.end() && after_patch > 0) {
-        gtl::polygon_90_set_data<int32_t> pin_set;
-        for (const auto& pr : pit->second) {
-          pin_set.insert(pr);
-        }
-        metal -= pin_set;
-        const auto after_pin = static_cast<std::int64_t>(gtl::area(metal));
-        pin_changed = (after_pin != after_patch);
-      }
-
-      if (!had_wire_overlap && !patch_changed && !pin_changed) {
+      const auto after = gtl::area(metal);
+      if (after == before) {
         continue;
       }
-      bool horizontal_slice = routing_layers.at(layer).get_is_prefer_horizontal();
-      if (horizontal > 0 && vertical == 0) {
-        horizontal_slice = true;
-      } else if (vertical > 0 && horizontal == 0) {
-        horizontal_slice = false;
+      nr.added_area += static_cast<std::int64_t>(after - before);
+      ++nr.changed_layers;
+      bool horizontal_slice = horizontal >= vertical;
+      if (horizontal + vertical == 0) {
+        horizontal_slice = routing_layers.at(layer).get_is_prefer_horizontal();
       }
       auto& pieces = replacements[layer];
       metal.get_rectangles(pieces, horizontal_slice ? gtl::HORIZONTAL : gtl::VERTICAL);
       std::sort(pieces.begin(), pieces.end(), [](const GTLRectInt& a, const GTLRectInt& b) {
-        return std::make_tuple(gtl::xl(a), gtl::yl(a), gtl::xh(a), gtl::yh(a))
-               < std::make_tuple(gtl::xl(b), gtl::yl(b), gtl::xh(b), gtl::yh(b));
+        return std::make_tuple(gtl::xl(a), gtl::yl(a), gtl::xh(a), gtl::yh(a)) <
+               std::make_tuple(gtl::xl(b), gtl::yl(b), gtl::xh(b), gtl::yh(b));
       });
     }
 
@@ -220,14 +225,10 @@ inline PatchTopology buildCapTopology(LayoutData& layout, TopoPool& original, in
       for (int32_t i : cands) {
         const auto& e = edges[static_cast<std::size_t>(i)];
         const auto& q = e.get_shape();
-        const std::int64_t ox
-            = std::max<std::int64_t>(0, std::min(gtl::xh(r), gtl::xh(q)) - std::max(gtl::xl(r), gtl::xl(q)));
-        const std::int64_t oy
-            = std::max<std::int64_t>(0, std::min(gtl::yh(r), gtl::yh(q)) - std::max(gtl::yl(r), gtl::yl(q)));
-        const std::int64_t dx
-            = std::max({std::int64_t(0), std::int64_t(gtl::xl(r)) - gtl::xh(q), std::int64_t(gtl::xl(q)) - gtl::xh(r)});
-        const std::int64_t dy
-            = std::max({std::int64_t(0), std::int64_t(gtl::yl(r)) - gtl::yh(q), std::int64_t(gtl::yl(q)) - gtl::yh(r)});
+        const std::int64_t ox = std::max<std::int64_t>(0, std::min(gtl::xh(r), gtl::xh(q)) - std::max(gtl::xl(r), gtl::xl(q)));
+        const std::int64_t oy = std::max<std::int64_t>(0, std::min(gtl::yh(r), gtl::yh(q)) - std::max(gtl::yl(r), gtl::yl(q)));
+        const std::int64_t dx = std::max({std::int64_t(0), std::int64_t(gtl::xl(r)) - gtl::xh(q), std::int64_t(gtl::xl(q)) - gtl::xh(r)});
+        const std::int64_t dy = std::max({std::int64_t(0), std::int64_t(gtl::yl(r)) - gtl::yh(q), std::int64_t(gtl::yl(q)) - gtl::yh(r)});
         const Score sc{e.get_layer_idx() == layer, ox * oy, -dx - dy};
         if (owner < 0 || sc > best) {
           owner = i;
@@ -299,6 +300,9 @@ inline PatchTopology buildCapTopology(LayoutData& layout, TopoPool& original, in
   int32_t total_edges = 0;
   for (const auto& nr : per_net) {
     total_edges += static_cast<int32_t>(nr.edges.size());
+    out.added_area_dbu2 += nr.added_area;
+    out.changed_layers += nr.changed_layers;
+    out.patches += nr.patches;
   }
   out.topology.reserve(net_count, 0, total_edges);
   out.owners.reserve(static_cast<std::size_t>(total_edges));
@@ -309,27 +313,47 @@ inline PatchTopology buildCapTopology(LayoutData& layout, TopoPool& original, in
   }
 
   std::vector<TopoEdge> special_edges = original.get_special_edge_pool();
-  for (const auto& v : layout.get_special_net().get_via_list()) {
-    v.for_each_enclosure([&](const LayerShape& ls) {
+  if (add_power_vias) {
+    for (const auto& v : layout.get_special_net().get_via_list()) {
+      v.for_each_enclosure([&](const LayerShape& ls) {
+        const int32_t lid = ls.get_layer_idx();
+        const auto& r = ls.get_shape();
+        if (lid > 0 && routing_layers.count(lid) && gtl::xh(r) > gtl::xl(r) && gtl::yh(r) > gtl::yl(r)) {
+          TopoEdge e;
+          e.set_layer_idx(lid);
+          e.set_shape(r);
+          special_edges.push_back(std::move(e));
+          ++out.added_pvia_edges;
+        }
+      });
+    }
+  }
+  if (add_obs) {
+    for (const auto& ls : layout.get_obs_context_shapes()) {
       const int32_t lid = ls.get_layer_idx();
       const auto& r = ls.get_shape();
-      if (lid > 0 && routing_layers.count(lid) && gtl::xh(r) > gtl::xl(r) && gtl::yh(r) > gtl::yl(r)) {
-        TopoEdge e;
-        e.set_layer_idx(lid);
-        e.set_shape(r);
-        special_edges.push_back(std::move(e));
-      }
-    });
+      if (lid <= 0 || !routing_layers.count(lid)) continue;
+      if (obs_m1_only && lid != min_routing_lid) continue;
+      if (gtl::xh(r) <= gtl::xl(r) || gtl::yh(r) <= gtl::yl(r)) continue;
+      TopoEdge e;
+      e.set_layer_idx(lid);
+      e.set_shape(r);
+      special_edges.push_back(std::move(e));
+      ++out.added_obs_edges;
+    }
   }
-  for (const auto& ls : layout.get_obs_context_shapes()) {
-    const int32_t lid = ls.get_layer_idx();
-    const auto& r = ls.get_shape();
-    if (lid <= 0 || !routing_layers.count(lid)) continue;
-    if (gtl::xh(r) <= gtl::xl(r) || gtl::yh(r) <= gtl::yl(r)) continue;
-    TopoEdge e;
-    e.set_layer_idx(lid);
-    e.set_shape(r);
-    special_edges.push_back(std::move(e));
+  if (add_pg_pins) {
+    for (const auto& ls : layout.get_grounded_pin_context_shapes()) {
+      const int32_t lid = ls.get_layer_idx();
+      const auto& r = ls.get_shape();
+      if (lid <= 0 || !routing_layers.count(lid)) continue;
+      if (gtl::xh(r) <= gtl::xl(r) || gtl::yh(r) <= gtl::yl(r)) continue;
+      TopoEdge e;
+      e.set_layer_idx(lid);
+      e.set_shape(r);
+      special_edges.push_back(std::move(e));
+      ++out.added_obs_edges;
+    }
   }
   out.topology.add_special_edge_list(std::move(special_edges));
   return out;

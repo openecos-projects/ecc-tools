@@ -16,7 +16,10 @@
 #pragma once
 
 #include "DFPGConnect.hpp"
-#include "MJHeader.hpp"
+#include <any>
+#include <map>
+#include <string>
+#include <vector>
 
 namespace imj {
 
@@ -51,5 +54,7 @@ class DFConfig
   std::vector<std::string> _hierarchy_def_path_list;
   std::vector<DFPGConnect> _pg_connect_list;
 };
+
+bool readFlattenDefConfig(DFConfig& config, const std::map<std::string, std::any>& options);
 
 }  // namespace imj

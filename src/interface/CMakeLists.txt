@@ -1,5 +1,6 @@
-add_subdirectory(tcl)
-add_subdirectory(native)
+if(TARGET eccdb_database_owner)
+    add_subdirectory(eccdb)
+endif()
 
 if(BUILD_PYTHON)
     add_subdirectory(python)

@@ -49,39 +49,23 @@ struct PlacedCluster
 class ClusterHuddler
 {
  public:
-  struct MoveCache
-  {
-    Point<int> target;
-    bool extend_leaves = false;
-    std::array<std::vector<std::optional<std::pair<double, std::optional<DriverChoice>>>>, 2U> furthest{};
-  };
-
   ClusterHuddler(std::span<const ClusterNode> nodes, std::span<const std::size_t> ids, const StageTimingModel& timing, const RouteEstimator& routing,
                  double minimum_route_pitch_dbu);
 
   [[nodiscard]] auto leafAdjacent() const -> bool { return _leaf_adjacent; }
   [[nodiscard]] auto pullBudgetsDbu() const -> std::span<const double> { return _pull_budgets_dbu; }
   [[nodiscard]] auto huddleCluster(const LoadGroup& members, const DriverPlacement& placement, Polarity upstream_polarity, bool extend_leaves = false,
-                                   std::optional<Point<int>> toward = std::nullopt, MoveCache* move_cache = nullptr) const -> std::optional<PlacedCluster>;
+                                   std::optional<Point<int>> toward = std::nullopt) const -> std::optional<PlacedCluster>;
 
  private:
-  struct MemberSnapshot
-  {
-    ClockLoad load;
-    std::optional<DriverChoice> driver;
-    std::vector<ClockLoad> child_loads;
-    Rect<int> child_bounds;
-    bool trunk = false;
-  };
-
-  std::vector<MemberSnapshot> _members;
+  std::span<const ClusterNode> _nodes;
+  std::span<const std::size_t> _ids;
   std::vector<double> _own_budgets_dbu;
   std::vector<double> _electrical_budgets_dbu;
   std::vector<double> _pull_budgets_dbu;
   double _min_step_dbu;
   bool _leaf_adjacent = true;
   double _min_full_track_cap_per_um = 0.0;
-  double _min_routed_cap_per_um = 0.0;
   double _max_hard_cap_pf = 0.0;
   double _dbu_per_um = 0.0;
 };

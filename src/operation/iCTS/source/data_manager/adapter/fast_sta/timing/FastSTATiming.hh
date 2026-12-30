@@ -84,7 +84,7 @@ class FastStaTiming
                                   const std::function<void(const fast_sta::LogicAnalysis&)>& before_publish = {},
                                   std::span<FastStaClockPathCapture> inspect = {}, fast_sta::PendingLogicPublication* deferred = nullptr,
                                   bool defer_logic_timing = false, const std::function<const FastStaTimingSummary*()>& reuse_logic = {},
-                                  bool compact_trial_timing = false, const std::function<bool()>& reject_clock_trial = {}, bool require_power = true) -> bool;
+                                  bool compact_trial_timing = false, const std::function<bool()>& reject_clock_trial = {}) -> bool;
   static auto calcSkew(const FastStaContext& context) -> FastStaSkewSummary;
 
  private:

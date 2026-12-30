@@ -20,4 +20,7 @@ target_include_directories(ilvs_data_manager
     ${ILVS_DATA_MANAGER}/advance
     ${ILVS_DATA_MANAGER}/basic
     ${ILVS_DATA_MANAGER}
+    ${ILVS_MODULE}/entity_checker/ec_data_manager
+    ${ILVS_MODULE}/routing_checker/rc_data_manager
+    ${ILVS_MODULE}/pdn_checker/pc_data_manager
 )

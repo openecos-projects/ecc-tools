@@ -16,6 +16,9 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
+#include <filesystem>
+#include <stdexcept>
+
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PWInterface.hpp"
@@ -23,6 +26,41 @@
 #include "Utility.hpp"
 
 namespace ipw {
+
+namespace {
+
+// Each native call initializes iPW afresh, but EMIR can still hold a dataset
+// from any earlier call. Only the single-run reports belong to this run.
+void resetPowerReports(std::filesystem::path root)
+{
+  namespace fs = std::filesystem;
+  while (root.has_relative_path() && (!root.has_filename() || root.filename() == ".")) {
+    root = root.parent_path();
+  }
+  if (!root.has_relative_path() || root.filename() == "..") {
+    throw std::invalid_argument("Expected a dedicated power output directory");
+  }
+  const auto reports = root / "power_reporter";
+  if (fs::is_symlink(root) || fs::is_symlink(reports)) {
+    throw std::invalid_argument("Power output directories must not be symbolic links");
+  }
+  const auto clear = [](const fs::path& file) {
+    const auto status = fs::symlink_status(file);
+    if (!fs::exists(status)) return;
+    if (!fs::is_regular_file(status)) {
+      throw std::invalid_argument("Expected a regular power report: " + file.string());
+    }
+    fs::remove(file);
+  };
+  clear(root / "pw.log");
+  for (const char* name : {"power.rpt", "cell_power.rpt", "net_power.rpt", "power_peaks.tsv", "peak_windows.tsv",
+                           "power-instances.gdisplay", "internal-power.gdisplay", "switching-power.gdisplay",
+                           "leakage-power.gdisplay", "total-power.gdisplay"}) {
+    clear(reports / name);
+  }
+}
+
+}  // namespace
 
 // public
 
@@ -81,6 +119,9 @@ void DataManager::buildConfig()
 {
   /////////////////////////////////////////////
   // **********        PW        ********** //
+  if (_config.temp_directory_path.empty()) {
+    throw std::invalid_argument("Power output directory cannot be empty");
+  }
   _config.temp_directory_path = std::filesystem::absolute(_config.temp_directory_path);
   _config.temp_directory_path += "/";
   _config.log_file_path = _config.temp_directory_path + "pw.log";
@@ -102,7 +143,7 @@ void DataManager::buildConfig()
   _config.pr_temp_directory_path = _config.temp_directory_path + "power_reporter/";
   /////////////////////////////////////////////
   // **********        PW        ********** //
-  PWUTIL.removeDir(_config.temp_directory_path);
+  resetPowerReports(_config.temp_directory_path);
   PWUTIL.createDir(_config.temp_directory_path);
   PWUTIL.createDirByFile(_config.log_file_path);
   // **********    DataManager    ********** //

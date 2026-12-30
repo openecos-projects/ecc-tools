@@ -14,9 +14,12 @@ add_library(ilvs_routing_checker
 target_link_libraries(ilvs_routing_checker
     PUBLIC
     ilvs_data_manager
+    ilvs_module
+    ilvs_toolkit
 )
 
 target_include_directories(ilvs_routing_checker
     PUBLIC
+    ${ILVS_MODULE}/routing_checker/rc_data_manager
     ${ILVS_MODULE}/routing_checker
 )

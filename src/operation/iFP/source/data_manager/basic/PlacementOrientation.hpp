@@ -77,28 +77,28 @@ struct GetPlacementOrientationByName
 {
   PlacementOrientation operator()(std::string placement_orientation_name) const
   {
-    if (placement_orientation_name == "N" || placement_orientation_name == "R0") {
+    if (placement_orientation_name == "N") {
       return PlacementOrientation::kN;
     }
-    if (placement_orientation_name == "W" || placement_orientation_name == "R90") {
+    if (placement_orientation_name == "W") {
       return PlacementOrientation::kW;
     }
-    if (placement_orientation_name == "S" || placement_orientation_name == "R180") {
+    if (placement_orientation_name == "S") {
       return PlacementOrientation::kS;
     }
-    if (placement_orientation_name == "E" || placement_orientation_name == "R270") {
+    if (placement_orientation_name == "E") {
       return PlacementOrientation::kE;
     }
-    if (placement_orientation_name == "FN" || placement_orientation_name == "MY") {
+    if (placement_orientation_name == "FN") {
       return PlacementOrientation::kFN;
     }
-    if (placement_orientation_name == "FE" || placement_orientation_name == "MY90") {
+    if (placement_orientation_name == "FE") {
       return PlacementOrientation::kFE;
     }
-    if (placement_orientation_name == "FS" || placement_orientation_name == "MX") {
+    if (placement_orientation_name == "FS") {
       return PlacementOrientation::kFS;
     }
-    if (placement_orientation_name == "FW" || placement_orientation_name == "MX90") {
+    if (placement_orientation_name == "FW") {
       return PlacementOrientation::kFW;
     }
     return PlacementOrientation::kNone;

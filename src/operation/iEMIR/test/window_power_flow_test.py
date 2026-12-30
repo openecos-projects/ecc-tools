@@ -1,8 +1,7 @@
-"""Run Liberty + VCD through native iPW and pass the returned dataset directly to iEMIR."""
+"""Keep published iPW datasets usable by iEMIR across native ECCDB runs."""
 import csv
 import math
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
@@ -73,54 +72,33 @@ $enddefinitions $end
 """)
 
 
-def run_tcl(binary):
-    with tempfile.TemporaryDirectory(prefix="ipw_iemir_tcl_") as directory:
-        root = Path(directory)
-        write_waveform_case(root)
-        script = root / "run.tcl"
-        script.write_text("""tech_lef_init -path pads.lef
-def_init -path io.def
-lib_init -path {pad.lib}
-sdc_init -path test.sdc
-vcd_init -path test.vcd
-init_pw -temp_directory_path pw -thread_number 2
-if {![catch {run_pw -mode average -window_ns 10}]} {error "accepted averaging with a window"}
-if {![catch {run_pw -mode windowed}]} {error "accepted missing window_ns"}
-set power [run_pw -mode windowed -window_ns 10]
-set average [run_pw]
-if {$average eq $power || ![file exists $average]} {error "missing average dataset"}
-destroy_pw
-init_emir -temp_directory_path emir -power $power -technology_file_path tech.txt -ploc_files {origin.ploc} -thread_number 1
-run_emir
-destroy_emir
-flow_exit
-""")
-        result = subprocess.run([binary, "-script", script], cwd=root, capture_output=True, text=True, timeout=60)
-        report = root / "emir/emir_reporter/ir.rpt"
-        assert result.returncode == 0 and report.is_file(), result.stdout + result.stderr
-        assert "IR window 2 [20, 30)" in report.read_text()
-
-
-def main():
-    if sys.argv[1] == "--tcl":
-        run_tcl(Path(sys.argv[2]).resolve())
-        return
-    sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
-    import ecc_py
-
+def check_flow(eccdb, reopen):
     with tempfile.TemporaryDirectory(prefix="ipw_iemir_windows_") as directory:
         root = Path(directory)
         write_waveform_case(root)
-        ecc_py.tech_lef_init(str(root / "pads.lef"))
-        ecc_py.def_init(str(root / "io.def"))
-        ecc_py.lib_init([str(root / "pad.lib")])
-        ecc_py.sdc_init(str(root / "test.sdc"))
-        ecc_py.vcd_init(str(root / "test.vcd"))
-        assert ecc_py.init_pw(config_dict={"-temp_directory_path": str(root / "pw"), "-thread_number": "2"})
-        power = ecc_py.run_pw(mode="windowed", window_ns=10.0)
-        assert isinstance(power, ecc_py.PowerDataset)
-        assert power.mode == "windowed" and power.window_count == 3
-        with power.path.open() as stream:
+        db = eccdb.Database.open_lef_def([root / "pads.lef"], root / "io.def")
+        if reopen:
+            db.write_binary(root / "io.edb")
+            db = eccdb.Database.open_binary(root / "io.edb")
+
+        options = {
+            "temp_directory_path": str(root / "pw"),
+            "thread_number": 2,
+            "liberty_files": [str(root / "pad.lib")],
+            "sdc_file": str(root / "test.sdc"),
+            "vcd_file": str(root / "test.vcd"),
+        }
+
+        def pw(**kwargs):
+            return Path(db.run_pw(options={**options, **kwargs}))
+
+        power = pw(mode="windowed", window_ns=10.0)
+        original = power.read_bytes()
+        marker = root / "pw" / "keep.txt"
+        marker.write_text("unrelated")
+        stale = power.parent / "peak_windows.tsv"
+        stale.write_text("stale")
+        with power.open() as stream:
             assert stream.readline().strip() == "# mode=windowed"
             reader = csv.DictReader(stream, delimiter="\t")
             assert reader.fieldnames == ["window_index", "begin_time_ns", "end_time_ns", "instance_name",
@@ -130,11 +108,15 @@ def main():
         assert [int(r["window_index"]) for r in records] == [0, 0, 1, 1, 2, 2]
         assert all((r["power_pin"], r["ground_pin"]) == ("VP", "VG") for r in records)
         # The SDC clock is 10 ns. Explicit 5 ns windows must override it.
-        finer = ecc_py.run_pw(mode="windowed", window_ns=5)
-        assert finer.window_count == 6
-        average = ecc_py.run_pw(mode="average")
-        assert average.mode == "average" and average.window_count == 1
-        with average.path.open() as stream:
+        finer = pw(mode="windowed", window_ns=5)
+        assert marker.read_text() == "unrelated"
+        assert not stale.exists()
+        assert finer != power
+        assert power.read_bytes() == original
+        assert len(finer.read_text().splitlines()) == 14
+        average = pw(mode="average")
+        assert len({power, finer, average}) == 3
+        with average.open() as stream:
             assert stream.readline().strip() == "# mode=average"
             data = list(csv.DictReader(stream, delimiter="\t"))
             assert len(data) == 2
@@ -148,41 +130,39 @@ def main():
                      dict(mode="windowed", window_ns=0.5), dict(mode="windowed", window_ns=3.4),
                      dict(mode="windowed", window_ns=math.inf), dict(mode="windowed", window_ns=33)):
             try:
-                ecc_py.run_pw(**args)
+                pw(**args)
             except ValueError:
                 continue
             raise AssertionError(f"unexpectedly accepted {args}")
-        assert set(power.path.parent.glob("power*.tsv")) == {power.path, finer.path, average.path}
-        retry = ecc_py.run_pw(mode="windowed", window_ns=10)
-        assert retry.window_count == 3 and retry.path.read_bytes() == power.path.read_bytes()
+        assert set(power.parent.glob("power*.tsv")) == {power, finer, average}
+        retry = pw(mode="windowed", window_ns=10)
+        assert retry != power and retry.read_bytes() == power.read_bytes() == original
         # Loading another trace with an equal signal count must replace both
         # the whole-trace activities and each worker's signal-to-pin mapping.
         changed = root / "changed.vcd"
         vcd = (root / "test.vcd").read_text().split("#20\n")[0]
         changed.write_text(vcd.replace("! A $", "! B $").replace("% B $", "% unused $") + "#40\n")
-        assert ecc_py.vcd_init(changed)
-        changed_avg = ecc_py.run_pw()
-        changed_windows = ecc_py.run_pw(mode="windowed", window_ns=10)
-        with changed_avg.path.open() as stream:
+        options["vcd_file"] = str(changed)
+        changed_avg = pw()
+        changed_windows = pw(mode="windowed", window_ns=10)
+        with changed_avg.open() as stream:
             next(stream)
             samples = list(csv.DictReader(stream, delimiter="\t"))
             assert all(r["end_time_ns"] == "40" for r in samples)
             activity = {r["instance_name"]: float(r["internal_power_w"]) for r in samples}
             assert math.isclose(activity["u1"], 2 * 0.010 / 40), activity
-        with changed_windows.path.open() as stream:
+        with changed_windows.open() as stream:
             next(stream)
             activity = {int(r["window_index"]): float(r["internal_power_w"])
                         for r in csv.DictReader(stream, delimiter="\t") if r["instance_name"] == "u1"}
             assert activity == {0: 0.0, 1: 0.002, 2: 0.0, 3: 0.0}, activity
-        ecc_py.destroy_pw()
 
         # A new session may keep the design name and instance count but use a
         # different clock. The fallback activity of unannotated A must follow it.
         (root / "slower.sdc").write_text("create_clock -name clk -period 20\n")
-        assert ecc_py.sdc_init(root / "slower.sdc")
-        assert ecc_py.init_pw(config_dict={"-temp_directory_path": str(root / "slower"), "-thread_number": "2"})
-        slower = ecc_py.run_pw(mode="windowed", window_ns=10)
-        with slower.path.open() as stream:
+        options["sdc_file"] = str(root / "slower.sdc")
+        slower = pw(mode="windowed", window_ns=10)
+        with slower.open() as stream:
             next(stream)
             estimated = [float(r["internal_power_w"]) for r in csv.DictReader(stream, delimiter="\t")
                          if r["instance_name"] == "u0"]
@@ -191,22 +171,37 @@ def main():
         # serialize as the same ns value. Never publish this as an untimed load.
         late = root / "late.vcd"
         late.write_text(vcd.split("#0\n")[0] + "#9007199254740992\n0!\n0%\n#9007199254740993\n")
-        assert ecc_py.vcd_init(late)
+        options["vcd_file"] = str(late)
         try:
-            ecc_py.run_pw(mode="windowed", window_ns=1)
+            pw(mode="windowed", window_ns=1)
         except ValueError as error:
             assert "bounds" in str(error), error
         else:
             raise AssertionError("accepted indistinguishable VCD window bounds")
-        ecc_py.destroy_pw()
 
-        # The first handle must still refer to the original samples after other runs and destroy_pw.
+        # An output path supplied by a caller must never redirect report cleanup.
+        options["vcd_file"] = str(root / "test.vcd")
+        redirected = root / "redirected"
+        redirected.mkdir()
+        (redirected / "power_reporter").symlink_to(power.parent, target_is_directory=True)
+        options["temp_directory_path"] = str(redirected)
+        try:
+            pw()
+        except ValueError as error:
+            assert "symbolic links" in str(error), error
+        else:
+            raise AssertionError("accepted redirected report directory")
+
+        # EMIR must still receive the original samples after failed and successful reruns.
+        assert power.read_bytes() == original
         for case, dataset in (("windows", power), ("average", average)):
-            assert ecc_py.init_emir(power=dataset, temp_directory_path=str(root / case),
-                                    technology_file_path=str(root / "tech.txt"),
-                                    ploc_files=[str(root / "origin.ploc")], thread_number=1)
-            assert ecc_py.run_emir()
-            ecc_py.destroy_emir()
+            db.run_emir(options={
+                "power": str(dataset),
+                "temp_directory_path": str(root / case),
+                "technology_file_path": str(root / "tech.txt"),
+                "ploc_files": [str(root / "origin.ploc")],
+                "thread_number": 1,
+            })
         assert (root / "average/emir_reporter/ir.rpt").exists()
         assert not (root / "average/emir_reporter/ir_windows.tsv").exists()
         with (root / "windows/emir_reporter/ir_windows.tsv").open() as stream:
@@ -225,4 +220,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+    from ecc_py import eccdb
+
+    check_flow(eccdb, reopen=False)
+    check_flow(eccdb, reopen=True)

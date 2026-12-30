@@ -27,6 +27,7 @@ class DataManager
 {
  public:
   static void initInst();
+  static bool isInitialized() noexcept { return _dm_instance != nullptr; }
   static DataManager& getInst();
   static void destroyInst();
   // function

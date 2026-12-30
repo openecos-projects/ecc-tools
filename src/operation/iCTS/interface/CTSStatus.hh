@@ -40,7 +40,6 @@ enum class CTSStatusCode
 struct CTSStatus
 {
   CTSStatusCode code = CTSStatusCode::kOk;
-  std::string machine_code;
   std::string message;
   std::vector<std::string> diagnostics;
 

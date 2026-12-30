@@ -24,6 +24,7 @@ class Config
 {
  public:
   Config() = default;
+  ~Config() = default;
   /////////////////////////////////////////////
   // **********       LVS        ********** //
   std::string temp_directory_path;  // required

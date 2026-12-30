@@ -58,8 +58,13 @@ unsigned TclCreateGeneratedClock::exec()
   }
   std::vector<std::string> sources;
   std::vector<std::string> targets;
-  sources = findClockSources(interpreter(), database, getOptionObjects("-source"));
-  targets = findClockSources(interpreter(), database, getOptionObjects("objects"));
+  try {
+    sources = findClockSources(interpreter(), database, getOptionObjects("-source"));
+    targets = findClockSources(interpreter(), database, getOptionObjects("objects"));
+  } catch (const std::exception& error) {
+    setTclError(error.what());
+    return 0;
+  }
   if (sources.size() != 1 || targets.empty()) {
     setTclError("invalid generated clock source or targets");
     return 0;
@@ -97,9 +102,14 @@ unsigned TclCreateGeneratedClock::exec()
   definition.preinvert = getOptionOrArg("-preinvert")->is_set_val();
   definition.combinational = getOptionOrArg("-combinational")->is_set_val();
   definition.add = getOptionOrArg("-add")->is_set_val();
-  const std::string comment = getOptionOrArg("-comment")->is_set_val() ? getOptionOrArg("-comment")->getStringVal() : "";
-  TimingClock generated = database.sdc().makeGeneratedClock(name, definition, comment);
-  database.sdc().defineClock(database.network(), std::move(generated), targets, definition.add);
+  try {
+    const std::string comment = getOptionOrArg("-comment")->is_set_val() ? getOptionOrArg("-comment")->getStringVal() : "";
+    TimingClock generated = database.sdc().makeGeneratedClock(name, definition, comment);
+    database.sdc().defineClock(database.network(), std::move(generated), targets, definition.add);
+  } catch (const std::exception& error) {
+    setTclError(error.what());
+    return 0;
+  }
   return 1;
 }
 

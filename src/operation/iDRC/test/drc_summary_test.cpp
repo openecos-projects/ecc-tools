@@ -8,16 +8,12 @@
 #include "DRCInterface.hpp"
 #include "DataManager.hpp"
 #include "Utility.hpp"
-#include "idm.h"
 #include "json.hpp"
 
 int main()
 {
   const auto directory = std::filesystem::temp_directory_path() / ("idrc-summary-" + std::to_string(getpid()));
   std::filesystem::create_directories(directory);
-  idb::IdbLefService lef;
-  idb::IdbDefService def(lef.get_layout());
-  dmInst->set_idb_def_service(&def);
   idrc::DataManager::initInst();
   DRCDM.getConfig().temp_directory_path = directory.string() + "/";
   DRCDM.getDatabase().get_routing_layer_list().emplace_back().set_layer_name("M1");
@@ -38,7 +34,6 @@ int main()
   if (drc.at("number") != 2 || drc.at("sample_violation") != expected || drc.at("distribution").at("MetalShort").at("layers").at("M1").at("number") != 2)
     throw std::runtime_error("First violation or distribution was lost");
 
-  dmInst->set_idb_def_service(nullptr);
   idrc::DRCInterface::destroyInst();
   idrc::DataManager::destroyInst();
   idrc::Utility::destroyInst();

@@ -26,7 +26,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -40,7 +39,6 @@
 #include <utility>
 #include <vector>
 
-#include "ClockTreeModelDetails.hh"
 #include "FastSTAClockNetParasitic.hh"
 #include "routing/legalization/LocalLegalization.hh"
 #include "synthesis/model/RouteEstimator.hh"
@@ -50,6 +48,503 @@ class ClockRowRepair;
 }
 
 namespace icts::optimization {
+
+using NodeId = std::size_t;
+inline constexpr NodeId kNoNode = std::numeric_limits<NodeId>::max();
+inline constexpr double kTimingEpsilonNs = 1e-6;
+inline constexpr double kFigureOfMeritTolerance = 1e-9;
+
+using TimingValues = std::array<double, 4>;  // early rise/fall, late rise/fall, by source edge
+
+struct ElectricalSlew
+{
+  std::array<double, 4> values{};  // early rise/fall, late rise/fall, by local edge
+  unsigned valid = 0U;
+  auto operator==(const ElectricalSlew&) const -> bool = default;
+
+  auto include(std::size_t edge, double slew) -> void
+  {
+    values[edge] = std::max(values[edge], slew);
+    valid |= 1U << edge;
+  }
+};
+
+struct Signal
+{
+  TimingValues arrival{};
+  TimingValues slew{};
+  std::array<bool, 4> falling{};
+  unsigned valid = 0U;
+  ElectricalSlew worst_slew{};
+  auto operator==(const Signal&) const -> bool = default;
+
+  [[nodiscard]] auto electricalSlew() const -> ElectricalSlew
+  {
+    auto result = worst_slew;
+    for (std::size_t state = 0; state < slew.size(); ++state) {
+      if ((valid & (1U << state)) != 0U) {
+        result.include((state & 2U) + static_cast<std::size_t>(falling[state]), slew[state]);
+      }
+    }
+    return result;
+  }
+};
+
+struct TimingWindow
+{
+  TimingValues min{};
+  TimingValues max{};
+  unsigned valid = 0U;
+  std::size_t endpoints = 0U;
+  std::size_t leaf_stages = 0U;
+  std::array<double, 2U> late_arrival_sum{};
+  std::array<std::size_t, 2U> late_samples{};
+  std::size_t generated_depth = 0U;
+
+  auto include(const TimingWindow& other, const TimingValues& offset) -> void;
+  [[nodiscard]] auto latest() const -> double;
+  [[nodiscard]] auto skew() const -> double;
+  [[nodiscard]] auto preservesEarlyEdges(const TimingWindow& next) const -> bool;
+  [[nodiscard]] auto firstDelaySkewBudgetViolation(const TimingWindow& next, bool allow_delay_gain = true) const -> std::optional<std::size_t>;
+  [[nodiscard]] auto preservesDelaySkewBudget(const TimingWindow& next, bool allow_delay_gain = true) const -> bool;
+  [[nodiscard]] auto acceptsFinalAreaRecovery(const TimingWindow& next, double target_ns, bool require_per_edge = false) const -> bool;
+};
+
+class BranchPlacement
+{
+ public:
+  using Placement = LocalLegalization::CellPlacement;
+
+  BranchPlacement() = default;
+  BranchPlacement(Placement placement) : _value(std::make_shared<Placement>(std::move(placement))) {}
+  BranchPlacement(std::nullopt_t) {}
+
+  auto has_value() const -> bool { return static_cast<bool>(_value); }
+  explicit operator bool() const { return has_value(); }
+  auto reset() -> void { _value.reset(); }
+
+  auto operator->() const -> const Placement* { return _value.get(); }
+  auto operator*() const -> const Placement& { return *_value; }
+  auto operator->() -> Placement*
+  {
+    if (_value && !_value.unique()) {
+      _value = std::make_shared<Placement>(*_value);
+    }
+    return _value.get();
+  }
+
+ private:
+  std::shared_ptr<Placement> _value;
+};
+
+class BranchPinLayers
+{
+ public:
+  BranchPinLayers() = default;
+  BranchPinLayers(std::vector<int32_t> layers) : BranchPinLayers(std::optional{std::move(layers)}) {}
+  BranchPinLayers(std::optional<std::vector<int32_t>> layers)
+  {
+    if (layers) {
+      _layers = std::make_shared<const std::optional<std::vector<int32_t>>>(std::move(layers));
+    }
+  }
+
+  auto value() const -> const std::optional<std::vector<int32_t>>&
+  {
+    static const std::optional<std::vector<int32_t>> absent;
+    return _layers ? *_layers : absent;
+  }
+
+ private:
+  std::shared_ptr<const std::optional<std::vector<int32_t>>> _layers;
+};
+
+class BranchName
+{
+ public:
+  using Table = std::unordered_set<std::string>;
+
+  BranchName() = default;
+  BranchName(const char* text) : BranchName(std::string(text)) {}
+  BranchName(std::string text) : _name(text.empty() ? nullptr : std::make_shared<const std::string>(std::move(text))) {}
+
+  static auto intern(const std::shared_ptr<Table>& names, std::string text) -> BranchName
+  {
+    BranchName result;
+    if (!text.empty()) {
+      result._name = std::shared_ptr<const std::string>(names, &*names->insert(std::move(text)).first);
+    }
+    return result;
+  }
+
+  auto value() const -> const std::string&
+  {
+    static const std::string empty;
+    return _name ? *_name : empty;
+  }
+  auto empty() const -> bool { return !_name; }
+  void clear() { _name.reset(); }
+
+ private:
+  std::shared_ptr<const std::string> _name;
+};
+
+struct BranchDriverData : boost::intrusive_ref_counter<BranchDriverData>
+{
+  BranchName net;
+  BranchName instance;
+  std::vector<NodeId> children;
+  const FastStaLibertyCell* cell = nullptr;
+  Point<int> output;
+  BranchPinLayers output_layers;
+  BranchPlacement placement;
+  double cap_limit_pf = 0.0;
+  std::optional<double> driver_cap_limit_pf = std::nullopt;
+  double cap_pf = 0.0;
+  double timing_cap_pf = 0.0;
+  double full_track_trunk_load_pf = 0.0;
+  double full_track_cap_floor_pf = 0.0;
+  double route_load_reserve_pf = 0.0;
+  double output_limit_ns = 0.0;
+  std::array<double, 2> output_limit_by_edge_ns{0.0, 0.0};
+  ElectricalSlew output_slew{};
+  std::size_t fanout_limit = 0;
+  bool driver_cap_forced = false;
+  bool output_edge_limits_resolved = false;
+
+  [[nodiscard]] auto fullTrackCapLimitPf() const -> double { return std::max(cap_limit_pf, full_track_cap_floor_pf); }
+};
+
+struct BranchInputData
+{
+  const FastStaLibertyCell* receiver_cell = nullptr;
+  BranchPinLayers input_layers;
+  double pin_cap_pf = 0.0;
+  std::optional<double> receiver_cap_limit_pf = std::nullopt;
+  double input_limit_ns = 0.0;
+  std::array<double, 2> input_limit_by_edge_ns{0.0, 0.0};
+  bool input_edge_limits_resolved = false;
+};
+
+struct Branch
+{
+  BranchName input_pin;
+  NodeId parent = kNoNode;
+  std::uint64_t timing_revision = 0U;
+  Signal signal;  // Absolute at forest roots; incoming delay and input slew elsewhere.
+  Point<int> input;
+  std::shared_ptr<const TimingWindow> downstream_window;
+
+  [[nodiscard]] auto driverData() const -> const BranchDriverData&
+  {
+    static const BranchDriverData empty;
+    return _driver ? *_driver : empty;
+  }
+  auto editDriver() -> BranchDriverData&
+  {
+    if (!_driver || _driver->use_count() != 1U) {
+      _driver.reset(new BranchDriverData(driverData()));
+    }
+    return *_driver;
+  }
+
+  [[nodiscard]] auto inputData() const -> const BranchInputData&
+  {
+    static const BranchInputData empty;
+    return _input ? *_input : empty;
+  }
+  auto editInput() -> BranchInputData&
+  {
+    if (!_input || !_input.unique()) {
+      _input = std::make_shared<BranchInputData>(inputData());
+    }
+    return *_input;
+  }
+  auto setInputData(std::shared_ptr<BranchInputData> input_data) -> void { _input = std::move(input_data); }
+
+  [[nodiscard]] auto inputLimitNs(bool falling) const -> double
+  {
+    const double edge_limit = inputData().input_limit_by_edge_ns[falling ? 1U : 0U];
+    return inputData().input_edge_limits_resolved || edge_limit > 0.0 ? edge_limit : inputData().input_limit_ns;
+  }
+  [[nodiscard]] auto outputLimitNs(bool falling) const -> double
+  {
+    const double edge_limit = driverData().output_limit_by_edge_ns[falling ? 1U : 0U];
+    return driverData().output_edge_limits_resolved || edge_limit > 0.0 ? edge_limit : driverData().output_limit_ns;
+  }
+  [[nodiscard]] auto hasInputLimit() const -> bool
+  {
+    return inputData().input_edge_limits_resolved || inputData().input_limit_ns > 0.0 || inputData().input_limit_by_edge_ns[0] > 0.0
+           || inputData().input_limit_by_edge_ns[1] > 0.0;
+  }
+  [[nodiscard]] auto hasOutputLimit() const -> bool
+  {
+    return driverData().output_edge_limits_resolved || driverData().output_limit_ns > 0.0 || driverData().output_limit_by_edge_ns[0] > 0.0
+           || driverData().output_limit_by_edge_ns[1] > 0.0;
+  }
+  bool endpoint : 1 = false;
+  bool macro : 1 = false;
+  bool mux_output : 1 = false;
+  bool clock_gate : 1 = false;
+  bool active : 1 = true;
+  bool generated : 1 = false;
+  bool source_net : 1 = false;
+  bool balancing : 1 = false;
+  bool boundary_delay : 1 = false;
+  bool resize : 1 = false;
+  bool move : 1 = false;
+  bool remove : 1 = false;
+  bool reconnect : 1 = false;
+  bool repair_reconnect : 1 = false;
+  bool edit_net : 1 = false;
+  bool new_buffer : 1 = false;
+  bool materialized_input_drv : 1 = false;
+  bool materialized_output_drv : 1 = false;
+  bool conditional_output_repair : 1 = false;
+  bool resized_chain_net : 1 = false;
+
+  [[nodiscard]] auto localWindow() const -> TimingWindow
+  {
+    if (downstream_window) {
+      return *downstream_window;
+    }
+    return active && endpoint && signal.valid != 0U
+               ? TimingWindow{.valid = signal.valid, .endpoints = 1U, .late_samples = {(signal.valid & 4U) != 0U, (signal.valid & 8U) != 0U}}
+               : TimingWindow{};
+  }
+
+  auto setLocalWindow(TimingWindow window) -> void
+  {
+    // Terminal windows have zero local delay. Their only state is already
+    // present in the endpoint flag and the incoming signal.
+    downstream_window = !driverData().children.empty() || generated ? std::make_shared<const TimingWindow>(std::move(window)) : nullptr;
+  }
+
+  [[nodiscard]] auto driver() const -> bool { return !driverData().net.empty() || new_buffer; }
+  [[nodiscard]] auto netName() const -> const std::string& { return driverData().net.value(); }
+  [[nodiscard]] auto inputPinName() const -> const std::string& { return input_pin.value(); }
+
+ private:
+  boost::intrusive_ptr<BranchDriverData> _driver;
+  std::shared_ptr<BranchInputData> _input;
+};
+
+static_assert(sizeof(Branch) <= 200U);
+
+inline auto RequiresFullTrackCap(const Branch& branch, std::span<const Branch> nodes) -> bool
+{
+  return branch.source_net || branch.resized_chain_net
+         || std::ranges::any_of(branch.driverData().children, [&](NodeId child) { return nodes[child].generated; });
+}
+
+inline auto DriverExteriorDbu(std::span<const Branch> nodes, NodeId id) -> double
+{
+  const auto& branch = nodes[id];
+  const auto& driver = branch.driverData();
+  if (!branch.generated || driver.children.empty()) {
+    return 0.0;
+  }
+  auto low = nodes[driver.children.front()].input;
+  auto high = low;
+  for (const auto child : driver.children) {
+    const auto& point = nodes[child].input;
+    low = {std::min(low.get_x(), point.get_x()), std::min(low.get_y(), point.get_y())};
+    high = {std::max(high.get_x(), point.get_x()), std::max(high.get_y(), point.get_y())};
+  }
+  return ManhattanDbu(driver.output, Rect<int>{low, high}.clamp(driver.output));
+}
+
+inline auto RequiresDetailedTrunkCap(const Branch& branch, std::span<const Branch> nodes) -> bool
+{
+  return !branch.clock_gate && !branch.mux_output && !branch.resized_chain_net
+         && std::ranges::any_of(branch.driverData().children, [&](NodeId child) { return nodes[child].driver(); });
+}
+
+inline auto RequiresDetailedLeafCap(const Branch& branch, std::span<const Branch> nodes) -> bool
+{
+  return branch.generated && std::ranges::any_of(branch.driverData().children, [&](NodeId child) { return nodes[child].endpoint; });
+}
+
+inline auto DrivesOnlyTerminals(const Branch& branch, std::span<const Branch> nodes) -> bool
+{
+  return branch.generated && std::ranges::all_of(branch.driverData().children, [&](NodeId child) { return nodes[child].endpoint && !nodes[child].driver(); });
+}
+
+inline auto ProjectedRouteLoad(const Branch& branch, std::span<const Branch> nodes, const NetParasitics& route, bool independent_route) -> double
+{
+  return RouteEstimator::projectedDriverLoadPf(route, branch.driverData().cap_limit_pf, RequiresDetailedTrunkCap(branch, nodes),
+                                               RequiresDetailedLeafCap(branch, nodes), independent_route);
+}
+
+auto DetailedOutputSlew(const Branch& driver, double nominal_load_pf, double projected_load_pf, const ElectricalSlew& nominal_slew)
+    -> std::optional<ElectricalSlew>;
+
+struct CouplingResponse
+{
+  double delay_penalty_ns{};
+  double output_slew_ns{};
+  TimingValues delay_by_state_ns{};
+  double projected_delay_ns = 0.0;
+};
+
+auto DetailedRouteDelay(const Branch& branch, double reserve_pf) -> TimingValues;
+auto DetailedRouteWireDelay(const ClockRouteSegmentRc& rc, const Branch& driver, const Branch& receiver, double reserve_pf) -> double;
+
+struct CoupledTimingWindows
+{
+  TimingWindow clock;
+  std::vector<TimingWindow> branch_windows;
+  std::vector<TimingWindow> padding_limits;
+};
+
+struct ClockPathTiming
+{
+  double skew_ns = 0.0;
+  double slack_ns = 0.0;
+
+  [[nodiscard]] auto preserves(const ClockPathTiming& next, double target_ns) const -> bool
+  {
+    return next.slack_ns >= std::min(0.0, slack_ns) - kTimingEpsilonNs && next.skew_ns <= std::max(target_ns, skew_ns) + kTimingEpsilonNs;
+  }
+
+  // A measured edit may move a routed edge by a track relative to its
+  // local estimate. This only applies to already over-target pairs with
+  // positive reserve. It never funds a new violation or a negative slack.
+  [[nodiscard]] auto coversRoutedDrift(const ClockPathTiming& next, double ceiling, double target, double track_delay) const -> bool
+  {
+    return skew_ns > target && slack_ns > 0.0 && next.slack_ns > 0.0 && track_delay > 0.0 && std::isfinite(track_delay) && next.skew_ns - skew_ns <= track_delay
+           && slack_ns - next.slack_ns <= track_delay && next.slack_ns >= next.skew_ns - ceiling;
+  }
+
+  [[nodiscard]] auto preservesWithWideFork(const ClockPathTiming& next) const -> bool
+  {
+    return next.slack_ns >= std::min(0.0, slack_ns) - kTimingEpsilonNs
+           && (next.skew_ns <= skew_ns + kTimingEpsilonNs || next.slack_ns >= slack_ns - kTimingEpsilonNs);
+  }
+
+  [[nodiscard]] auto coversForkSpread(double fork_bound_ns, double target_ns) const -> bool
+  {
+    // Keep the directed pair within target and cover the pessimistic
+    // difference between its measured skew and the whole fork.
+    return skew_ns <= target_ns + kTimingEpsilonNs && slack_ns >= fork_bound_ns - skew_ns + kTimingEpsilonNs;
+  }
+};
+
+struct ClockFork
+{
+  NodeId ancestor = kNoNode;
+  NodeId late_leg = kNoNode;
+  NodeId early_leg = kNoNode;
+};
+
+template <typename Parent>
+[[nodiscard]] inline auto FindClockForkByParent(NodeId late, std::size_t late_depth, NodeId early, std::size_t early_depth, Parent parent) -> ClockFork
+{
+  ClockFork fork;
+  while (late != early) {
+    const bool up_late = late_depth >= early_depth;
+    const bool up_early = early_depth >= late_depth;
+    if (up_late) {
+      fork.late_leg = late;
+      late = parent(late);
+      --late_depth;
+    }
+    if (up_early) {
+      fork.early_leg = early;
+      early = parent(early);
+      --early_depth;
+    }
+  }
+  fork.ancestor = late;
+  return fork;
+}
+
+[[nodiscard]] inline auto FindClockFork(std::span<const Branch> branches, NodeId late, std::size_t late_depth, NodeId early, std::size_t early_depth)
+    -> ClockFork
+{
+  return FindClockForkByParent(late, late_depth, early, early_depth, [&](NodeId id) { return branches[id].parent; });
+}
+
+struct ClockPathBudget
+{
+  NodeId late = kNoNode;
+  NodeId early = kNoNode;
+  std::uint8_t late_edge = 0U;
+  std::uint8_t early_edge = 0U;
+  double slack_at_zero_skew_ns = 0.0;
+  ClockPathTiming timing;
+  double fork_bound_ns = 0.0;
+  FastStaTimingCheckKind kind = FastStaTimingCheckKind::kSetup;
+
+  [[nodiscard]] auto connectsSinks() const -> bool { return late != kNoNode && early != kNoNode && late != early; }
+
+  [[nodiscard]] auto needsBalance(const ClockPathTiming& current, double target_ns) const -> bool
+  {
+    return connectsSinks()
+           && (current.skew_ns > target_ns + kTimingEpsilonNs || (kind == FastStaTimingCheckKind::kHold && current.slack_ns < -kTimingEpsilonNs));
+  }
+
+  NodeId common_ancestor = kNoNode;
+  [[nodiscard]] auto measure(const TimingValues& from, const TimingValues& to, const TimingValues* common = nullptr) const -> ClockPathTiming
+  {
+    // The clock skew target compares insertions in the same analysis. Setup
+    // and hold use opposite analyses, with the vulnerable end oriented first.
+    const auto late_state = 2U + late_edge;
+    if (late != kNoNode && late == early && late_edge == early_edge) {
+      return {.slack_ns = slack_at_zero_skew_ns};
+    }
+    double cross_skew = from[late_state] - to[early_edge];
+    if (common != nullptr && (*common)[late_state] > (*common)[early_edge]) {
+      // Subtract the shared prefix from each arrival before comparing the
+      // divergent legs. A same-edge check at one pin has no divergent leg.
+      cross_skew = (from[late_state] - (*common)[late_state]) - (to[early_edge] - (*common)[early_edge]);
+    }
+    return {.skew_ns = std::max(from[late_edge] - to[early_edge], from[2U + late_edge] - to[2U + early_edge]), .slack_ns = slack_at_zero_skew_ns - cross_skew};
+  }
+
+  [[nodiscard]] auto sharesTransition(const Signal& ancestor) const -> bool
+  {
+    // Timing states are indexed by source edge. The stored falling flags
+    // carry the local polarity through every inverting arc.
+    return late_edge == early_edge && (ancestor.valid & (5U << late_edge)) == (5U << late_edge)
+           && ancestor.falling[2U + late_edge] == ancestor.falling[early_edge];
+  }
+
+  [[nodiscard]] auto preservesAtCheckpoint(const ClockPathBudget& next, double target_ns, bool use_fork_slack = false) const -> bool
+  {
+    if (!timing.preserves(next.timing, target_ns)) {
+      return false;
+    }
+    if (next.fork_bound_ns <= target_ns + kTimingEpsilonNs) {
+      return true;
+    }
+    // A wide fork has no routing headroom in this direction. Its nominal
+    // clock pair can still sit below target while a physical edit worsens
+    // both the directed skew and the data path's projected setup/hold slack.
+    return timing.preservesWithWideFork(next.timing) || (use_fork_slack && next.timing.coversForkSpread(next.fork_bound_ns, target_ns));
+  }
+};
+
+auto ClockSkewGroups(std::span<const ClockPathBudget> paths, std::size_t nodes) -> std::vector<NodeId>;
+auto ImprovesConnectedClockPathSkew(std::span<const ClockPathBudget> before, std::span<const ClockPathBudget> after, std::span<const NodeId> groups,
+                                    std::optional<double> improving_domain_target_ns) -> bool;
+
+template <typename Depth>
+auto ClockForkLegs(const ClockPathBudget& path, std::span<const Branch> branches, Depth depth) -> std::pair<NodeId, NodeId>
+{
+  const auto fork = FindClockFork(branches, path.late, depth(path.late), path.early, depth(path.early));
+  return {fork.late_leg, fork.early_leg};
+}
+
+template <typename Depth, typename Window>
+auto ClockForkBound(const ClockPathBudget& path, std::span<const Branch> branches, const TimingValues& late_arrival, const TimingValues& early_arrival,
+                    Depth depth, Window window) -> double
+{
+  const auto [high_leg, low_leg] = ClockForkLegs(path, branches, depth);
+  const auto latest = high_leg == kNoNode ? late_arrival : window(high_leg, true);
+  const auto earliest = low_leg == kNoNode ? early_arrival : window(low_leg, false);
+  return std::max(latest[path.late_edge] - earliest[path.early_edge], latest[2U + path.late_edge] - earliest[2U + path.early_edge]);
+}
 
 enum class Checkpoint : unsigned
 {
@@ -81,7 +576,6 @@ struct ClockOptEnv
   double robust_slew_limit_ns = std::numeric_limits<double>::infinity();
   double nominal_slew_ns = std::numeric_limits<double>::infinity();
   double min_stage_delay_ns = 0.0;
-  double unit_buffer_delay_ns = 0.0;
   std::size_t fanout_limit = 0;
   double target_ns = 0.0;
   const ScopedElectricalLimits* electrical_limits = nullptr;
@@ -132,7 +626,6 @@ enum class Objective
 
 enum class EditKind
 {
-  kPadding,
   kResize,
   kResizeBatch,
   kReparent,
@@ -212,7 +705,7 @@ class ClockTreeModel
   [[nodiscard]] auto takeCapturedEdits() -> std::vector<ClockTreeEdit>;
   auto replayEdit(const ClockTreeEdit& saved_edit, const TimingWindow* baseline) -> bool;
 
-  [[nodiscard]] auto canReconnect(NodeId child, NodeId parent, bool padding = false) const -> bool;
+  [[nodiscard]] auto canReconnect(NodeId child, NodeId parent) const -> bool;
   [[nodiscard]] auto canResize(NodeId id, const icts::DriverMaster& master) const -> bool;
   [[nodiscard]] auto lastDownsizeReason() const -> std::string_view { return _downsize_reason; }
   auto resize(NodeId id, const icts::DriverMaster& master, Objective objective, const TimingWindow* recovery_baseline = nullptr) -> bool;
@@ -296,15 +789,21 @@ class ClockTreeModel
   [[nodiscard]] auto stageRouteDelay(NodeId id) const -> TimingValues;
   [[nodiscard]] static auto loadResponse(const Branch& stage, const FastStaLibertyCell& cell, double from_pf, double to_pf) -> std::optional<CouplingResponse>;
 
- public:
   struct NetTiming
   {
-    TimingValues output_delay{};
     double cap_pf = 0.0;
     double timing_cap_pf = 0.0;
+    double full_track_load_pf = 0.0;
+    double exposed_trunk_load_pf = 0.0;
     double projected_load_pf = 0.0;
     double operating_load_pf = 0.0;
     double operating_slew_ns = 0.0;
+    double full_track_wire_cap_pf = 0.0;
+
+    auto projectedTrunkLoadPf(double hard_cap_pf) const -> double
+    {
+      return full_track_wire_cap_pf > hard_cap_pf / 2.0 ? exposed_trunk_load_pf : full_track_load_pf;
+    }
     double route_load_reserve_pf = 0.0;
     double wire_cap_pf = 0.0;
     double wirelength_um = 0.0;
@@ -342,8 +841,6 @@ class ClockTreeModel
     std::array<std::optional<CachedNet>, 2> waveforms;
     std::array<std::optional<CachedRoute>, 2> routes;
   };
-
- private:
   enum class EditRejection
   {
     kNone,
@@ -365,8 +862,7 @@ class ClockTreeModel
   auto repairDriverPair(NodeId focus) -> bool;
   auto editChain(std::span<const NodeId> chain, std::span<const Point<int>> desired_outputs, Objective objective, std::span<const DriverMaster* const> masters)
       -> bool;
-  friend auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only,
-                             const std::unordered_set<std::string>* skip_nets, std::unordered_set<std::string>* stalled_nets_out) -> void;
+  friend auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes, bool measured_only) -> void;
   std::array<std::size_t, static_cast<std::size_t>(EditRejection::kCount)> _repair_rejections{};
   struct SlewRejection
   {
@@ -396,12 +892,9 @@ class ClockTreeModel
     std::chrono::steady_clock::duration route_time{};
   };
 
- private:
   [[nodiscard]] auto extendPathArrival(NodeId id, PathArrival prefix) const -> PathArrival;
   struct Trial;
   struct EditContext;
-
- public:
   struct ClockPathIndex
   {
     std::vector<ClockPathBudget> paths;
@@ -419,8 +912,6 @@ class ClockTreeModel
     double target_ns = 0.0;
     double hold_floor_ns = -std::numeric_limits<double>::infinity();
     double projected_hold_floor_ns = -std::numeric_limits<double>::infinity();
-    double setup_wns_floor_ns = 0.0;
-    double projected_setup_wns_floor_ns = 0.0;
   };
   [[nodiscard]] auto preservesClockPaths(Trial* trial, const TimingWindow& clock, Objective objective, std::vector<std::size_t>* newly_drifted = nullptr,
                                          std::vector<NodeId>* padding_blocked = nullptr, SizingCache* sizing_cache = nullptr,
@@ -515,7 +1006,6 @@ class ClockTreeModel
   auto insertStage(std::vector<std::pair<NodeId, Branch>>& changes, NodeId focus, const Point<int>& anchor, Objective objective, double area_ceiling,
                    std::span<const NodeId> padded = {}, std::span<const TimingWindow> padding_limits = {}, std::vector<NodeId>* late_overflow = nullptr,
                    const InsertionObserver* observe = nullptr) -> bool;
-  auto trySplitBranchWithSmaller(std::vector<std::pair<NodeId, Branch>>& changes, NodeId donor, const Point<int>& anchor, Objective objective) -> bool;
   auto mergeImpl(NodeId donor, NodeId keeper, Objective objective, const TimingWindow* recovery_baseline, std::optional<std::size_t> forced_master,
                  std::optional<Point<int>> anchor = std::nullopt) -> bool;
 
@@ -618,8 +1108,7 @@ class ClockTreeModel
   std::shared_ptr<std::unordered_map<NodeId, NetPrices>> _net_prices = std::make_shared<std::unordered_map<NodeId, NetPrices>>();
 };
 
-auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes = {}, bool measured_only = false,
-                    const std::unordered_set<std::string>* skip_nets = nullptr, std::unordered_set<std::string>* stalled_nets_out = nullptr) -> void;
+auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes = {}, bool measured_only = false) -> void;
 struct CouplingSizingResult
 {
   std::size_t funding_downsizes = 0U;

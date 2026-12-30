@@ -5,7 +5,6 @@
 // ***************************************************************************************
 #pragma once
 
-#include "ACShape.hpp"
 #include "MJHeader.hpp"
 
 namespace imj {
@@ -27,7 +26,6 @@ class ACGraphNode
   bool provides_diff = false;
   std::string pin_name;
   std::string instance_name;
-  std::vector<ACShape> shapes;
 };
 
 }  // namespace imj

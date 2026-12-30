@@ -26,14 +26,13 @@
 #include <utility>
 #include <vector>
 
+#include "EccdbFixture.hh"
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockWire.hh"
 #include "FastSTAParasitics.hh"
-#include "IdbLayer.h"
-#include "IdbLayout.h"
-#include "IdbUnits.h"
 #include "gtest/gtest.h"
 #include "io/Wrapper.hh"
+#include "session/ChipSession.h"
 #include "state/FastSTAClockState.hh"
 
 namespace icts {
@@ -116,22 +115,20 @@ TEST(ClockWireGeometry, MissingTracksRemainUnavailableAndDeclaredCountIsRespecte
 
 TEST(ClockWireGeometry, MissingUnconfiguredLayerRcCanonicalizesAffineSegments)
 {
-  idb::IdbLayout layout;
-  layout.get_units()->set_microns_dbu(1000);
+  icts::test::EccdbFixture database;
+  database.setDbUnit(1000);
   for (const auto* name : {"M1", "M2", "M3", "M4", "M5"}) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(name, "ROUTING"));
-    ASSERT_NE(layer, nullptr);
-    layer->set_width(100);
+    eccdb::TechRoutingLayer layer{.width = 100};
     if (std::string_view(name) == "M4" || std::string_view(name) == "M5") {
-      layer->set_resistance(0.1);
-      layer->set_capacitance(0.001);
-      layer->set_edge_capacitance(0.0);
+      layer.resistance = 0.1;
+      layer.capacitance = 0.001;
+      layer.edge_capacitance = 0.0;
     }
-    layout.get_layers()->add_routing_layer(layer);
+    ASSERT_TRUE(database.technology().createRoutingLayer({.name = name}, layer));
   }
 
   Wrapper wrapper;
-  wrapper.set_idb_layout(&layout);
+  wrapper.init(database.source());
   FastStaContext context;
   context.wrapper = &wrapper;
   context.dbu_per_um = 1000;

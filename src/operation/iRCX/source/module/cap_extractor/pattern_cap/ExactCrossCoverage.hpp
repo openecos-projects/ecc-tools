@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -74,6 +75,18 @@ class ExactCrossCoverage
     for (auto it = first; it != vec.end() && it->lo < hi + extension; ++it) {
       if (it->hi + extension <= lo || fixed < it->flo || fixed > it->fhi) continue;
       spans.emplace_back(std::max(lo, it->lo - extension), std::min(hi, it->hi + extension));
+    }
+  }
+
+  static void collectPhysicalFromVec(const std::vector<Rect>& vec, Coordinate max_w, Coordinate lo, Coordinate hi,
+                                     Coordinate fixed, Coordinate reach, std::vector<Span>& raw)
+  {
+    if (vec.empty()) return;
+    auto first = std::lower_bound(vec.begin(), vec.end(), lo - max_w - reach,
+                                  [](const Rect& r, Coordinate x) { return r.lo < x; });
+    for (auto it = first; it != vec.end() && it->lo < hi + reach; ++it) {
+      if (it->hi <= lo - reach || fixed < it->flo || fixed > it->fhi) continue;
+      raw.emplace_back(it->lo, it->hi);
     }
   }
 
@@ -168,6 +181,51 @@ class ExactCrossCoverage
       }
     }
     return merged;
+  }
+
+  std::vector<Span> queryFringe(Coordinate lo, Coordinate hi, Coordinate fixed, Coordinate extension) const
+  {
+    if (!built_) throw std::logic_error("exact crossing index not built");
+    if (extension < 0 || extension > std::numeric_limits<std::int32_t>::max())
+      throw std::invalid_argument("fringe extension outside DBU range");
+    if (extension == 0) return query(lo, hi, fixed);
+    if (hi <= lo || strips_.empty() || fixed < min_f_ || fixed > max_f_) return {};
+
+    const Coordinate reach = 4 * extension;
+    std::vector<Span> raw;
+    const auto& st = strips_[stripIdx(fixed)];
+    collectPhysicalFromVec(st.short_rects, st.short_max_w, lo, hi, fixed, reach, raw);
+    collectPhysicalFromVec(st.long_rects, st.long_max_w, lo, hi, fixed, reach, raw);
+    collectPhysicalFromVec(wide_rects_, wide_max_w_, lo, hi, fixed, reach, raw);
+    if (raw.empty()) return {};
+
+    std::sort(raw.begin(), raw.end(), [](const Span& a, const Span& b) { return a.first < b.first; });
+    std::vector<Span> physical;
+    physical.reserve(raw.size());
+    for (const auto& iv : raw) {
+      if (physical.empty() || physical.back().second < iv.first) {
+        physical.push_back(iv);
+      } else {
+        physical.back().second = std::max(physical.back().second, iv.second);
+      }
+    }
+
+    auto margin = [&](Coordinate gap) -> Coordinate {
+      if (gap >= reach) return extension;
+      const long double g = static_cast<long double>(gap);
+      return std::llround(g * 0.5L - g * g / (16.0L * static_cast<long double>(extension)));
+    };
+    std::vector<Span> out;
+    out.reserve(physical.size());
+    for (std::size_t i = 0; i < physical.size(); ++i) {
+      const auto& interval = physical[i];
+      const Coordinate left = i ? margin(interval.first - physical[i - 1].second) : extension;
+      const Coordinate right = i + 1 < physical.size() ? margin(physical[i + 1].first - interval.second) : extension;
+      const Coordinate a = std::max(lo, interval.first - left);
+      const Coordinate b = std::min(hi, interval.second + right);
+      if (a < b) out.emplace_back(a, b);
+    }
+    return out;
   }
 };
 

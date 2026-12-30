@@ -16,14 +16,16 @@
 // ***************************************************************************************
 #pragma once
 
+#include "EarlyRouteCongestionGrid.hpp"
+
 #include <any>
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -31,19 +33,6 @@
 
 #if 1  // 前向声明
 
-namespace idb {
-class IdbLayer;
-class IdbTrackGridList;
-class IdbVia;
-class IdbLayerRouting;
-class IdbLayerCut;
-class IdbNet;
-class IdbPin;
-class IdbInstance;
-enum class IdbLayerDirection : uint8_t;
-enum class IdbConnectType : uint8_t;
-class IdbRegularWireSegment;
-}  // namespace idb
 
 namespace irt {
 class Database;
@@ -53,7 +42,8 @@ struct DRCheckpointMetadata;
 struct DRMiddleCheckpoint;
 class Config;
 class GlobalRouter;
-struct GRTree;
+class RTDesignSource;
+class Summary;
 class RoutingLayer;
 class CutLayer;
 class Violation;
@@ -94,14 +84,12 @@ class RTInterface
 #if 1  // iRT
   void initRT(std::map<std::string, std::any> config_map);
   void runERT(std::map<std::string, std::any> config_map);
+  // Available after EGR 2D or later, until the next initialization or abort.
+  [[nodiscard]] const EarlyRouteCongestionGrid& exportEarlyRouteCongestionGrid() const noexcept
+  {
+    return _early_route_congestion;
+  }
   bool runRT();
-  // Resident GlobalRoute lifecycle for iECO (runs PA -> GR and keeps RTDM + RTGR alive in memory,
-  // then hands off directly to TA -> DR -> SO without repeating full-chip GR).
-  bool initAndRunGlobalRouteResident(std::map<std::string, std::any> config_map);
-  bool finishDetailedRouteFromResidentGr(const std::unordered_map<std::string, GRTree>& preserved_trees,
-                                         bool netlist_or_placement_mutated);
-  void abortResidentGlobalRoute();
-  bool hasResidentGlobalRoute() const { return _resident_gr_active; }
   std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox);
   std::string checkGlobalRouteRegions(const std::vector<std::array<int32_t, 4>>& bboxes, bool export_overflow_maps = false);
   enum class CheckpointStage : uint32_t
@@ -113,7 +101,11 @@ class RTInterface
   };
   static void saveStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
   static void loadStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
+  [[nodiscard]] const Summary& summary() const;
   void destroyRT();
+  // Releases a partially initialized run without publishing routing results.
+  // Callers use this after an algorithm failure before detaching the source.
+  void abortRT();
 #endif
 
 #endif
@@ -123,46 +115,21 @@ class RTInterface
 #if 1  // TopData
 
 #if 1  // input
+  // The source and its backing database outlive the routing session.
+  void setDesignSource(std::shared_ptr<RTDesignSource> source);
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
-  void wrapDBInfo();
-  void wrapMicronDBU();
-  void wrapManufactureGrid();
-  void wrapDie();
-  void wrapRow();
-  void wrapLayerList();
-  void wrapTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapRoutingDesignRule(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_layer);
   void wrapLayerInfo();
-  void wrapLayerViaMasterList();
-  void wrapObstacleList();
-  void wrapMacroList();
-  void wrapMacroObsList();
-  void wrapNetList();
-  bool isSkipping(idb::IdbNet* idb_net, bool with_log);
-  void wrapPinList(Net& net, idb::IdbNet* idb_net);
-  void wrapPinShapeList(Pin& pin, idb::IdbPin* idb_pin);
   MacroPinEdge getMacroPinEdge(Pin& pin);
   int32_t getPreferredConnLayerIdx(Pin& pin);
-  void wrapDrivenPin(Net& net, idb::IdbNet* idb_net);
-  Direction getRTDirectionByDB(idb::IdbLayerDirection idb_direction);
-  ConnectType getRTConnectTypeByDB(idb::IdbConnectType idb_connect_type);
 #endif
 
 #if 1  // output
-  void output(bool release_routes = false);
+  void output();
   void outputTrackGrid();
   void outputGCellGrid();
-  void outputNetList(bool release_routes = false);
-  void outputSummary();
-#endif
-
-#if 1  // convert idb
-  idb::IdbRegularWireSegment* getIDBSegmentByNetPatch(const EXTLayerRect& patch, idb::IdbLayer* layer);
-  idb::IdbRegularWireSegment* getIDBWire(const Segment<LayerCoord>& segment, idb::IdbLayer* layer);
-  idb::IdbRegularWireSegment* getIDBVia(const Segment<LayerCoord>& segment, idb::IdbVia* via, idb::IdbLayer* top_layer);
+  void outputNetList();
 #endif
 
 #endif
@@ -191,8 +158,6 @@ class RTInterface
 #endif
 
  private:
-  static void importTrackAxis(RoutingLayer& layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList* records);
-  static void backfillTrackAxis(RoutingLayer& layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList& records);
   friend class GlobalRouter;
   friend class DetailedRouter;
   friend struct DRRefinementImpl;
@@ -204,25 +169,29 @@ class RTInterface
   static void loadBaseGRCheckpoint(const std::filesystem::path& directory, GlobalRouter& router);
 
   static RTInterface* _rt_interface_instance;
-  bool _rt_initialized = false;
+  const std::unordered_set<std::string>* ecoDirtyNets() const { return _eco_dirty_nets_enabled ? &_eco_dirty_nets : nullptr; }
   bool _eco_dirty_nets_enabled = false;
   bool _eco_routing_succeeded = false;
   std::unordered_set<std::string> _eco_dirty_nets;
-  bool _resident_gr_active = false;
-  std::map<std::string, std::any> _resident_config_map;
+  std::shared_ptr<RTDesignSource> _design_source;
+  EarlyRouteCongestionGrid _early_route_congestion;
 
   RTInterface() = default;
   RTInterface(const RTInterface& other) = delete;
   RTInterface(RTInterface&& other) = delete;
-  ~RTInterface() = default;
+  ~RTInterface();
   RTInterface& operator=(const RTInterface& other) = delete;
   RTInterface& operator=(RTInterface&& other) = delete;
+  void abortIDRC();
   // function
+  bool _rt_initialized = false;
+  bool _topo_initialized = false;
+  bool _drc_engine_initialized = false;
+  bool _idrc_initialized = false;
   void initRegionRoute();
   bool runRouting(const std::vector<std::array<int32_t, 4>>* bboxes, std::string& evidence, bool export_overflow_maps = false);
   void initNetSteinerLengthMap();
   void destroyRT(bool write_result);
-  void outputDef(const std::string& def_name);
 };
 
 }  // namespace irt

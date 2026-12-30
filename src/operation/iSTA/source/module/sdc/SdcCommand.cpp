@@ -134,20 +134,6 @@ bool SdcCommand::isInitialized()
   return Singleton<SdcCommand>::isInitialized();
 }
 
-namespace {
-thread_local bool g_trace_enabled = false;
-}
-
-void SdcCommand::setTraceEnabled(bool enabled)
-{
-  g_trace_enabled = enabled;
-}
-
-bool SdcCommand::isTraceEnabled()
-{
-  return g_trace_enabled;
-}
-
 Tcl_Command SdcCommand::createCmd(const char* cmd_name, Tcl_ObjCmdProc* proc, ClientData client_data, Tcl_CmdDeleteProc* delete_proc)
 {
   return Tcl_CreateObjCommand(_interp, cmd_name, proc, client_data, delete_proc);
@@ -172,10 +158,14 @@ int SdcCommand::evalScriptFile(const std::string& file_name)
   _ignored_commands.clear();
   setScreenVariables(_interp);
   if (!_ignore_unknown_commands) {
-    return evaluate(file_name, true);
+    // Preserve Tcl's file context for [info script], nested source, return,
+    // and file/line diagnostics. Evaluating individual strings loses it.
+    const int result = Tcl_EvalFile(_interp, file_name.c_str());
+    if (result != TCL_OK)
+      addError(Tcl_GetErrorLine(_interp), Tcl_GetStringResult(_interp));
+    return result;
   }
-  clearTrace();
-  _trace.mode = trace_mode::kIgnoreUnknown;
+
   std::ifstream script_file(file_name);
   if (!script_file.is_open()) {
     addError(0, "failed to open SDC file '" + file_name + "'");
@@ -189,7 +179,11 @@ int SdcCommand::evalScriptFile(const std::string& file_name)
 int SdcCommand::evalString(const std::string& command)
 {
   clearErrors();
-  return evaluate(command, false);
+  const int result = Tcl_EvalEx(_interp, command.c_str(), static_cast<int>(command.size()), TCL_EVAL_GLOBAL);
+  if (result != TCL_OK) {
+    addError(Tcl_GetErrorLine(_interp), Tcl_GetStringResult(_interp));
+  }
+  return result;
 }
 
 int SdcCommand::evalScript(const std::string& script)

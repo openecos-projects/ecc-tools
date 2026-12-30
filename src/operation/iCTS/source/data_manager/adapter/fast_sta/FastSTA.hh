@@ -27,7 +27,6 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -37,19 +36,12 @@
 
 #include "state/FastSTATypes.hh"
 
-namespace idb {
-class IdbNet;
-class IdbPin;
-}  // namespace idb
-
 namespace icts {
 
 struct FastStaContext;
 struct FastStaContextStore;
 struct FastStaNode;
 struct FastStaClockScope;
-struct FastStaDirtyRegion;
-struct PreexistingClockEdits;
 
 struct FastStaClockSlewLimit
 {
@@ -64,7 +56,6 @@ struct FastStaClockPinTiming
   bool sink = false;
 
   [[nodiscard]] auto active() const -> bool;
-  [[nodiscard]] auto name() const -> std::string;
   auto visitStates(const std::function<void(const FastStaClockGraphTimingState&)>& visit) const -> void;
 };
 
@@ -74,7 +65,6 @@ class FastStaClockTimingView
 {
  public:
   explicit FastStaClockTimingView(const FastStaContext& context);
-  explicit FastStaClockTimingView(std::shared_ptr<const FastStaContext> context);
   [[nodiscard]] auto find(const std::string& name) const -> FastStaClockPinTiming;
   [[nodiscard]] auto nodeId(const std::string& name) const -> FastStaNodeId;
   [[nodiscard]] auto netId(const std::string& name) const -> FastStaNetId;
@@ -84,7 +74,6 @@ class FastStaClockTimingView
   [[nodiscard]] auto isOwned(FastStaNodeId id) const -> bool;
   [[nodiscard]] auto isSink(FastStaNodeId id) const -> bool;
 
-  std::shared_ptr<const FastStaContext> _owner;
   const FastStaContext* _context;
   const FastStaClockScope* _scope;
   std::vector<bool> _indexed_nodes;
@@ -153,22 +142,16 @@ class FastSTA
   auto collectSharedClockPathLimits(std::span<const FastStaContextId> contexts, std::span<FastStaClockPathCapture> captures) const -> bool;
   auto resolveClockArcCell(FastStaContextId context_id, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
                            const std::string& output_port, FastStaLibertyCell& out) const -> bool;
-  // The cell that carries another clock into this clock root, such as a divider flop.
-  auto resolveClockRootCell(FastStaContextId context_id, const std::string& output_pin) const -> std::optional<FastStaClockRootCell>;
   auto queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>;
   auto queryFanoutStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaFanoutStatus>;
   auto querySlewStatus(FastStaContextId context_id, FastStaNodeId node_id) const -> std::optional<FastStaSlewStatus>;
   auto collectSlewStatuses(FastStaContextId context_id, std::span<const FastStaNodeId> nodes) const -> std::optional<std::vector<FastStaSlewStatus>>;
   auto collectClockSlewLimits(FastStaContextId context_id, std::span<const FastStaNodeId> nodes) const -> std::optional<std::vector<FastStaClockSlewLimit>>;
   auto collectParasiticNetFacts(FastStaContextId context_id) const -> std::vector<FastStaParasiticNetFact>;
-  auto retainLiveIdbObjects(std::span<const idb::IdbPin* const> retiring_pins, std::span<const idb::IdbNet* const> retiring_nets) -> void;
-
-  auto setEndpointInsertionDelay(FastStaContextId context_id, FastStaNodeId node_id, double early_ns, double late_ns) -> bool;
 
  private:
   friend class DataManager;
   friend struct FastSTAClockGraphTestAccess;
-  friend struct FastSTAAudit19TestAccess;
 
   auto buildContextImpl(const FastStaBuildInput& input, std::optional<FastStaContextId> prepared_context,
                         std::optional<FastStaContextId> constraint_source = std::nullopt, const FastStaContext* live_graph_source = nullptr)
@@ -177,45 +160,16 @@ class FastSTA
                                    std::span<FastStaClockPathCapture> inspect_paths, bool defer_logic_until_commit = false,
                                    std::unique_ptr<FastStaContext>* captured_routes = nullptr, ScopedFastStaContext* last_route_owner = nullptr,
                                    std::optional<FastStaContextId> shared_logic_source = std::nullopt) -> FastStaBuildResult;
-  struct ClockContextBuildOptions
-  {
-    std::optional<FastStaContextId> route_source_context;
-    std::span<FastStaClockPathCapture> inspect_paths;
-    bool defer_logic_until_commit = false;
-    std::unique_ptr<FastStaContext>* captured_routes = nullptr;
-    ScopedFastStaContext* last_route_owner = nullptr;
-    std::optional<FastStaContextId> shared_logic_source;
-  };
-  auto synchronizeClockContextBuild(FastStaContextId pending_id, FastStaContext& context, const FastStaBuildInput& input,
-                                    const ClockContextBuildOptions& options) -> FastStaBuildResult;
-  auto synchronizeClockContextBuildNormalized(FastStaContextId pending_id, FastStaContext& context, const FastStaBuildInput& input,
-                                              std::span<FastStaClockPathCapture> inspect_paths, std::optional<FastStaContext>& build_context,
-                                              std::optional<FastStaBuildResult>& result) -> bool;
-  struct ClockContextFinishState;
-  auto finishClockContextBuild(FastStaContextId pending_id, FastStaContext& context, const FastStaBuildInput& input, const ClockContextFinishState& state)
-      -> FastStaBuildResult;
-  auto prepareClockContextBuild(FastStaContextId pending_id, FastStaContext& context, const FastStaBuildInput& input,
-                                std::optional<FastStaContextId> route_source_context, std::unique_ptr<FastStaContext>* captured_routes,
-                                ScopedFastStaContext* last_route_owner, std::optional<FastStaContext>& build_context) -> std::optional<FastStaBuildResult>;
-  static auto collectClockContextBuildInputs(FastStaContext& context, const FastStaContext& built, const FastStaBuildInput& input, std::vector<bool>& nodes,
-                                             std::unordered_set<FastStaNetId>& nets, std::unordered_set<FastStaNetId>& edited_signal_nets) -> bool;
-  static auto rejectClockTrial(const FastStaContext& context, const FastStaBuildInput& input, std::span<const FastStaClockPathCapture> inspect_paths,
-                               const FastStaDirtyRegion& region, const PreexistingClockEdits* source_edits, bool& bypass_skew_rejected) -> bool;
-  static auto collectGateControls(const FastStaContext& context, const fast_sta::LogicAnalysis& result, std::vector<FastStaTimingRelationFact>& composed)
-      -> bool;
-  static auto validateReceipts(const FastStaContext& context, const Design& design) -> bool;
   static auto gateBypassFailsSkewChecks(const FastStaContext& context, std::span<const FastStaGateResizeMeasurements::SkewWitness> witnesses) -> bool;
   static auto gateTrialFailsPulseChecks(const FastStaContext& context, std::span<const FastStaNodeId> clock_nodes,
                                         const FastStaGateResizeMeasurements& baseline, std::span<const std::string> resized_instances) -> bool;
   auto makeClockScopeHandle(FastStaContextId owner, std::size_t scope) -> FastStaContextId;
   auto prepareClockScopes(FastStaContextId owner, bool include_declarations) -> bool;
   auto queryContext(FastStaContextId context_id, std::optional<std::size_t> scope = std::nullopt) const -> const FastStaContext*;
-  auto queryContextShared(FastStaContextId context_id, std::optional<std::size_t> scope = std::nullopt) const -> std::shared_ptr<const FastStaContext>;
   auto mutableContext(FastStaContextId context_id) -> FastStaContext*;
 
   std::unique_ptr<FastStaContextStore> _contexts;
   std::optional<FastStaEnvironment> _environment = std::nullopt;
-  mutable std::recursive_mutex _context_query_mutex;
 };
 
 class ScopedFastStaContext

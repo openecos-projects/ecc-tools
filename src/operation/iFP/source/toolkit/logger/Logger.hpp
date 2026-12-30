@@ -16,21 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
-#include <algorithm>
-#include <cstdint>
-#include <cstdlib>
-#include <ctime>
-#include <experimental/source_location>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <sstream>
-#include <string>
-#include <thread>
-#include <vector>
-
+#include "FPHeader.hpp"
 #include "LogLevel.hpp"
-#include "utility/logger/NativeOperation.hpp"
 
 namespace ifp {
 
@@ -41,8 +28,6 @@ using Loc = std::experimental::source_location;
 class Logger
 {
  public:
-  static constexpr const char* kInfeasible = "placement.area_or_density_infeasible";
-
   static void initInst();
   static Logger& getInst();
   static void destroyInst();
@@ -82,18 +67,14 @@ class Logger
   }
 
   template <typename T, typename... Args>
-  [[noreturn]] void error(Loc location, const T& value, const Args&... args)
-  {
-    errorWithCode("ecc_tools.logger_error", location, value, args...);
-  }
-
-  template <typename T, typename... Args>
-  [[noreturn]] void errorWithCode(const char* code, Loc location, const T& value, const Args&... args)
+  void error(Loc location, const T& value, const Args&... args)
   {
     std::string message = getString(value, args...);
     printLog(LogLevel::kError, location, value, args...);
-    if (ecc::NativeOperation::throwOnError()) {
-      throw ecos::diag::NativeToolError(code, ecc::NativeOperation::nameOr("iFP"), message);
+    // Hosts embedding ecc-tools (the Python module) set ECC_LOGGER_THROW_ON_ERROR
+    // so that errors surface as exceptions instead of terminating the host process.
+    if (std::getenv("ECC_LOGGER_THROW_ON_ERROR") != nullptr) {
+      throw std::runtime_error(message);
     }
     closeLogFileStream();
     std::exit(EXIT_FAILURE);

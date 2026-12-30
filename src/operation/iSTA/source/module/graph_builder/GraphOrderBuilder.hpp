@@ -15,28 +15,18 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-#include <cstdint>
-#include <string>
-#include <vector>
-
-#include "Database.hpp"
+#include "graph/Graph.hpp"
 namespace ista {
 // Owns no graph data. Keeps the existing vertex DFS and FIFO order.
 class GraphOrderBuilder
 {
  public:
-  explicit GraphOrderBuilder(Database& database) : _database(database), _graph(database.graph()) {}
+  explicit GraphOrderBuilder(Graph& graph) : _graph(graph) {}
   void build();
 
  private:
-  Database& _database;
   Graph& _graph;
   void cutLoops();
-  // Vertices that carry a clock to a sequential or clock-gating cell.
-  std::vector<char> findClockTree();
-  bool isRegisterClockPin(const std::string& pin_name, bool include_clock_gating);
-  bool isClockGateEnable(const Arc& arc, const std::vector<char>& clock_tree) const;
-  bool isLatchData(const Arc& arc) const;
   void sortVertices();
   void checkComplete();
 };

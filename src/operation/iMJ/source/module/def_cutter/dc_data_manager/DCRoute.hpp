@@ -25,14 +25,6 @@ class DCRoute
  public:
   DCRoute() = default;
   ~DCRoute() = default;
-  bool is_clipped() const { return _clipped; }
-  int32_t get_mask() const { return _mask; }
-  void set_mask(int32_t mask) { _mask = mask; }
-  void set_clipped(bool clipped) { _clipped = clipped; }
-  bool is_special_wire() const { return _special_wire; }
-  void set_special_wire(bool special) { _special_wire = special; }
-  int32_t get_edge_idx() const { return _edge_idx; }
-  void set_edge_idx(int32_t edge) { _edge_idx = edge; }
   // getter
   int32_t get_wire_idx() { return _wire_idx; }
   int32_t get_segment_idx() { return _segment_idx; }
@@ -60,11 +52,6 @@ class DCRoute
   // function
 
  private:
-  // Source section is independent of whether the owning net is a PG net.
-  bool _special_wire = false;
-  bool _clipped = false;
-  int32_t _mask = 0;
-  int32_t _edge_idx = -1;
   int32_t _wire_idx = -1;
   int32_t _segment_idx = -1;
   int32_t _via_idx = -1;

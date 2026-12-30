@@ -1,56 +1,60 @@
-# Signoff capacitance extraction
+# PatternGrid capacitance extraction
 
-## Generate a library
+## Input and module ownership
 
-Run the Tcl command once for each process stack.
+Each process corner's `captab_file` is a P grid. `DataManager` loads it once
+and shares the immutable grid across that corner's temperatures. Extraction
+uses the corresponding corner's grid without mode environment variables.
+A/B tables and the multi-neighbor prebuilt calculation have been removed.
+Invalid, empty and mixed-format tables fail during initialization.
 
-```tcl
-captab_gen -itf nominal.itf -out nominal.captab
+- `source/cap_table/grid/PatternGrid.hpp` owns parsing, validation and width/gap
+  interpolation, exported through the `ircx_cap_table` CMake target.
+- `GridNeighborhood.hpp` selects the nearest physical neighbor on each side
+  within 8 um and assigns duplicate metal to one owner.
+- `CapExtractor` applies the corner's capacitive etch to the neighboring wires.
+  It queries the grid with the resulting planar width and the gap between facing
+  sidewalls, then assembles ground and reciprocal coupling capacitance. The
+  grid uses nominal thickness.
+
+A section starts with `P master below above width`. All three layer fields use
+LEF/DEF design names (the mapping file's left column), with `SUBSTRATE` for an
+absent lower plane and `-` for an absent upper plane. ITF names remain in the
+mapping file's right column and are resolved separately for process evaluation.
+Widths and gaps use micrometers; coefficients use fF/um. The rows contain
+`left_gap right_gap ground left right`. Gap `-1` means no neighbor on that side,
+whose coupling must be zero. Each section must contain a complete Cartesian
+grid with absent and present samples on both gap axes. Queries interpolate the
+two gaps and width; out-of-range positive coordinates clamp to the sampled
+range. Missing layer contexts fail explicitly.
+
+Rows may append `ground_low ground_high`; both must be nonnegative and sum to
+`ground`. These are directional portions of the aggregate ground coefficient.
+Without them, each portion defaults to half of `ground`. V2 files are rejected.
+
+For example:
+
+```text
+P M1 SUBSTRATE - 0.1
+-1 -1 0.08 0 0
+-1 0.1 0.05 0 0.03
+0.1 -1 0.05 0.03 0
+0.1 0.1 0.02 0.03 0.03
 ```
 
-The defaults are `-mode signoff -preset compact -compress 1`. Use `-preset fast`
-for small test fixtures or `-preset accurate` for denser sampling. Use
-`-compress 0` to inspect a raw binary. Both modes require an explicit `-out`.
-The separate `-mode preroute` generator writes OpenCapTab text.
+`IRCX_PATTERN_GRID=/absolute/path/to/grid.captab` can override the configured
+grid for an extraction with exactly one corner.
+Set `IRCX_MULTI_OUTPUT` to an existing directory to write `grid_stats.txt`,
+including queried, duplicate, overlapping and clamped lengths.
 
-## Configure a corner
+All coefficients must come from process data and predetermined synthetic
+geometry samples. The same grid is reusable across designs. No target layout
+or reference extraction is used to construct or tune the table, and no field
+solver runs during extraction.
 
-```json
-{
-  "name": "nominal",
-  "temperature": [25, 85],
-  "process_file": "nominal.itf",
-  "captab_file": "nominal.captab"
-}
+Build `ircx_interface_test`, `ircx_pattern_test`,
+`ircx_grid_layer_names_test`, and `ircx_resistance_geometry_test`. Run:
+
+```sh
+ctest --test-dir build -R '^ircx_' --output-on-failure
 ```
-
-Put this object in the configuration's `corners` array. Paths are relative to
-the configuration file. The library uses process layer names. The layer map
-binds design names at extraction time.
-
-`DataManager` reads each canonical table path once and shares the immutable
-library across temperatures. It checks every corner against the ITF conductor
-and dielectric geometry, capacitive etch and geometry scale, including when
-another corner already loaded that file.
-
-The reader detects gzip by signature regardless of the filename. The 16-byte
-zero-padded `IRCX_CAPTAB` identifier is immediately followed by the lateral
-window in micrometers, encoded as a little-endian double. The reader checks
-CRC32 and complete tensor coverage. Regenerate incompatible libraries from
-their ITFs. The builder and reader use the response definitions in
-`source/cap_table/signoff/CapLibrary.cpp`.
-
-## Extraction
-
-1. Build a shared topology from the union of route and via metal, excluding
-   standard-cell pin overlaps. Index the nearest lateral neighbors and
-   cross-layer geometry.
-2. Apply each corner's scale and capacitive etch. Evaluate isolated wires,
-   lateral neighbors, adjacent finite conductors, screened coupling across
-   two to four routing layers and via capacitance.
-3. For each cross-layer observation between different signal nets, subtract
-   half the locally shielded coupling from the observing wire's ground and
-   clamp it to zero. A wire that does not observe the pair incurs no debit.
-4. Reconcile coupling independently of available ground. For a pair observed
-   from both sides, average the directional totals and apply both lateral
-   shields. For a one-sided pair, use the locally shielded total.

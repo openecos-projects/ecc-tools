@@ -31,7 +31,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <ranges>
 #include <set>
 #include <string_view>
 #include <system_error>
@@ -40,7 +39,6 @@
 #include "ClockLayout.hh"
 #include "Config.hh"
 #include "ConstraintBudgets.hh"
-#include "DataManagerClockHelpers.hh"
 #include "Design.hh"
 #include "FastSTA.hh"
 #include "LogTable.hh"
@@ -49,13 +47,11 @@
 #include "QOR.hh"
 #include "Wrapper.hh"
 #include "adapter/sdc/clock_trace/ClockTrace.hh"
-#include "adapter/sdc/reader/IstaConstraintReader.hh"
 #include "design/Clock.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
-#include "idm.h"
+#include "io/CtsDesignSource.hh"
 #include "toolkit/utility/Utility.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 
@@ -333,18 +329,17 @@ void DataManager::destroyInst()
 
 auto DataManager::okStatus(std::string message) -> DataManagerStatus
 {
-  return DataManagerStatus{.code = DataManagerStatusCode::kOk, .message = message, .human_message = std::move(message), .diagnostics = {}, .graph_issues = {}};
+  return DataManagerStatus{.code = DataManagerStatusCode::kOk, .message = std::move(message), .diagnostics = {}, .graph_issues = {}};
 }
 
 auto DataManager::failureStatus(DataManagerStatusCode code, std::string message) -> DataManagerStatus
 {
-  return DataManagerStatus{.code = code, .message = message, .human_message = std::move(message), .diagnostics = {}, .graph_issues = {}};
+  return DataManagerStatus{.code = code, .message = std::move(message), .diagnostics = {}, .graph_issues = {}};
 }
 
 auto DataManager::makeClockGraphFailureStatus(DataManagerStatusCode code, std::string message, const ClockDAG& clock_dag) -> DataManagerStatus
 {
   DataManagerStatus status{.code = code, .message = std::move(message), .diagnostics = {}, .graph_issues = clock_dag.get_issues()};
-  status.human_message = status.message;
   status.diagnostics.reserve(status.graph_issues.size());
   for (const auto& issue : status.graph_issues) {
     status.diagnostics.push_back(FormatClockGraphIssue(issue));
@@ -388,13 +383,11 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error()));
   }
 
-  auto* idb_builder = dmInst->get_idb_builder();
-  if (idb_builder == nullptr) {
+  if (!_design_source || !_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
     _state = CTSRunState::kFailed;
-    CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-    return with_config_warnings(failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable."));
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready"));
   }
-  _wrapper.init(idb_builder);
+  _wrapper.init(_design_source);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
 
   auto status = readClockData();
@@ -416,15 +409,18 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
   return with_config_warnings(std::move(status));
 }
 
+auto DataManager::setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void
+{
+  _design_source = std::move(source);
+}
+
 auto DataManager::readClockData() -> DataManagerStatus
 {
   SdcClockData sdc_clock_data;
-  const auto sdc_path = dmInst->get_config().get_sdc_path();
-  if (!sdc_path.empty()) {
-    const auto liberty = _wrapper.prepareClockLiberty(_config);
+  {
     (void) Utility::releaseMemory();
     Monitor sdc_monitor;
-    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir(), liberty);
+    sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
     (void) Utility::releaseMemory();
     CTSLOG.info(Loc::current(), "CTS SDC read: wall_s=", sdc_monitor.getElapsedSeconds(), ", cpu_s=", sdc_monitor.getCPUSeconds());
     if (!sdc_clock_data.ok()) {
@@ -471,14 +467,47 @@ auto DataManager::readClockData() -> DataManagerStatus
   }
 
   std::vector<ClockTraceClockTarget> clock_targets;
-  bool clean_empty_clock_targets = false;
   ClockTraceBuild trace;
   if (!sdc_clock_data.clocks.empty()) {
     trace = _wrapper.traceSdcClocks(SdcClockTraceInput{
         .clock_data = &sdc_clock_data,
         .max_fanout = _config.get_max_fanout(),
     });
-    tightenUndecidableClockPeriods(sdc_clock_data, trace, period_by_clock);
+    // A stage whose select is not pinned can be driven by more than one declared clock.
+    // Ownership stays with the primary clock, but the tree downstream of that stage must
+    // satisfy the tightest clock that can reach it, so its budget is taken from the
+    // candidates the trace recorded stopping there.
+    for (const auto& record : trace.summary.records) {
+      // The transition's own reason lands in `target_kind`; `reason` carries the reader's
+      // classification of the stop.
+      if (record.status != "trace_stop" || record.target_kind != "clock_mux_select_undecidable_generated_clock" || record.net_name.empty()) {
+        continue;
+      }
+      const auto candidate = period_by_clock.find(record.clock_name);
+      if (candidate == period_by_clock.end() || candidate->second <= 0.0) {
+        continue;
+      }
+      // The owner of a net is the clock that accepted it; a clock target's `clock_net_name`
+      // is the clock's own source net, which is a different net.
+      for (const auto& accepted : trace.summary.records) {
+        if (accepted.status != "accepted" || accepted.net_name != record.net_name || accepted.clock_name == record.clock_name) {
+          continue;
+        }
+        auto& owner_period = period_by_clock[accepted.clock_name];
+        if (owner_period > 0.0 && candidate->second < owner_period) {
+          // fast_sta reads the declaration's period, synthesis reads the Clock's: tighten
+          // both, or the two models disagree about the same clock.
+          for (auto& declaration : sdc_clock_data.clocks) {
+            if (declaration.clock_name == accepted.clock_name) {
+              declaration.period_ns = candidate->second;
+            }
+          }
+          CTSLOG.warn(Loc::current(), "CTS data input: clock \"", accepted.clock_name, "\" budget tightened to ", candidate->second, " ns by \"",
+                      record.clock_name, "\" reaching \"", record.net_name, "\".");
+          owner_period = candidate->second;
+        }
+      }
+    }
     logClockTraceSummary(sdc_clock_data, trace);
     if (!trace.ok()) {
       CTSLOG.warn(Loc::current(), "CTS data input rejected SDC clock ownership: ", trace.message);
@@ -489,19 +518,25 @@ auto DataManager::readClockData() -> DataManagerStatus
     for (const auto& target : clock_targets) {
       accepted_clock_names.insert(target.clock_name);
     }
-    logUnacceptedTraceClocks(trace, traceable_clock_names, accepted_clock_names);
-    if (accepted_clock_names.empty()) {
-      const bool has_unresolved_trace_error = std::ranges::any_of(trace.summary.records, [](const auto& record) -> bool {
-        return record.status == "rejected"
-               && (record.reason == "unresolved_sdc_object" || record.reason == "no_resolved_seed_net" || record.reason == "trace_net_visit_limit");
-      });
-      if (has_unresolved_trace_error) {
-        CTSLOG.warn(Loc::current(), "CTS data input found no traceable SDC clock and at least one clock source is unresolved.");
-        return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_trace_no_targets");
+    for (const auto& clock_name : traceable_clock_names) {
+      if (!accepted_clock_names.contains(clock_name)) {
+        // Name what the trace actually saw, so an unreachable clock is diagnosable from
+        // the log instead of only from its count.
+        for (const auto& record : trace.summary.records) {
+          if (record.clock_name == clock_name) {
+            CTSLOG.warn(Loc::current(), "  ", clock_name, " trace record: status=", record.status, " net=", record.net_name, " kind=", record.target_kind,
+                        " reason=", record.reason);
+          }
+        }
+        // A declared clock with no reachable clock sink needs no tree: it may be a
+        // reference or generated clock whose only load is a macro. Report what the trace
+        // saw and keep going, as long as some clock is still traceable.
+        CTSLOG.warn(Loc::current(), "CTS data input found no target net for SDC clock \"", clock_name, "\"; it will not be synthesized.");
       }
-
-      CTSLOG.info(Loc::current(), "CTS data input contains no physical clock targets, synthesis will be a no-op.");
-      clean_empty_clock_targets = true;
+    }
+    if (accepted_clock_names.empty()) {
+      CTSLOG.warn(Loc::current(), "CTS data input found no traceable SDC clock with a target net.");
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_trace_no_targets");
     }
   } else {
     logClockTraceSummary(sdc_clock_data, trace);
@@ -512,7 +547,7 @@ auto DataManager::readClockData() -> DataManagerStatus
     return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_materialization_failed");
   }
   _design->applyEditConstraints(sdc_clock_data);
-  if (!sdc_path.empty()) {
+  {
     CTSLOG.info(Loc::current(), "CTS SDC edit constraints: resolved=", sdc_clock_data.edit_constraints_resolved,
                 ", dont_touch_insts=", sdc_clock_data.dont_touch_insts.size(), ", size_only_insts=", sdc_clock_data.size_only_insts.size(),
                 ", dont_touch_nets=", sdc_clock_data.dont_touch_nets.size(), ", constrained_nets=", sdc_clock_data.constrained_nets.size());
@@ -560,7 +595,7 @@ auto DataManager::readClockData() -> DataManagerStatus
   logDesignDistribution(*_design);
   _timing_constraints = std::move(sdc_clock_data);
   CTSLOG.info(Loc::current(), "CTS input clock preparation: wall_s=", trace_monitor.getElapsedSeconds(), ", cpu_s=", trace_monitor.getCPUSeconds());
-  return okStatus(clean_empty_clock_targets ? "CTS input data is ready with no physical clock targets." : "CTS input data is ready.");
+  return okStatus("CTS input data is ready.");
 }
 
 auto DataManager::initializeTiming() -> DataManagerStatus
@@ -598,13 +633,13 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       .worker_count = Wrapper::queryParallelWorkerCount(),
       .clock_wire_technology = technology ? std::make_shared<const ClockWireTechnology>(std::move(*technology)) : nullptr,
   });
-  const auto status = buildTimingContexts(*_design, _clock_layout, false, _timing_contexts, true);
+  const auto status = buildTimingContexts(*_design, _clock_layout, true, _timing_contexts);
   if (!status.ok()) {
     releaseTimingContexts(_timing_contexts);
     return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_initial_timing_failed:" + status.message);
   }
   (void) Utility::releaseMemory();
-  return okStatus("FastSTA initial clock timing is ready.");
+  return okStatus("FastSTA initial clock timing and power are ready.");
 }
 
 namespace {
@@ -620,8 +655,8 @@ auto canShareClockScopes(const std::vector<Clock*>& clocks, const SdcClockData& 
 
 }  // namespace
 
-auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts,
-                                      bool optional_power) -> DataManagerStatus
+auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts)
+    -> DataManagerStatus
 {
   TimingContextSet candidate;
   const auto& clocks = design.get_clocks();
@@ -635,8 +670,7 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
                                                 .read_live_timing_graph = true,
                                                 .defer_logic_timing = true,
                                                 .use_design_clock_order = true,
-                                                .collect_clock_scopes = true,
-                                                .optional_power = optional_power});
+                                                .collect_clock_scopes = true});
     if (!shared.ok() || !shared.context_id) {
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_shared_candidate_rejected:" + shared.failure_reason);
     }
@@ -685,12 +719,10 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
             .propagate_all_clocks = true,
             .read_live_timing_graph = true,
             .defer_logic_timing = clock != nullptr || !clocks.empty(),
-            .optional_power = optional_power,
         },
         std::nullopt, std::nullopt, live_graph_source);
     CTSLOG.info(Loc::current(), "FastSTA complete context build: clock=", name.empty() ? "unclocked" : name, ", require_power=", require_power,
-                ", optional_power=", optional_power, ", wall_s=", build_monitor.getElapsedSeconds(), ", cpu_s=", build_monitor.getCPUSeconds(),
-                ", success=", result.ok(), ".");
+                ", wall_s=", build_monitor.getElapsedSeconds(), ", cpu_s=", build_monitor.getCPUSeconds(), ", success=", result.ok(), ".");
     if (!result.ok()) {
       releaseTimingContexts(candidate);
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_candidate_rejected:" + name + ":" + result.failure_reason);
@@ -776,11 +808,10 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
       const auto result = _fast_sta.synchronizeClockContext(*id,
                                                             {.clock = owner,
                                                              .constraints = &_timing_constraints,
-                                                             .require_power = false,
+                                                             .require_power = true,
                                                              .committed_design = &design,
                                                              .committed_layout = &clock_layout,
-                                                             .propagate_all_clocks = true,
-                                                             .optional_power = true},
+                                                             .propagate_all_clocks = true},
                                                             reusable_routes == nullptr ? std::nullopt : reusable_routes->id());
       if (result.ok()) {
         if (const auto released = verified_timing->release()) {
@@ -810,13 +841,12 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
         = _fast_sta.synchronizeClockContextImpl(id,
                                                 {.clock = owner,
                                                  .constraints = &_timing_constraints,
-                                                 .require_power = false,
+                                                 .require_power = true,
                                                  .committed_design = &design,
                                                  .committed_layout = &clock_layout,
                                                  .propagate_all_clocks = true,
                                                  .use_design_clock_order = true,
-                                                 .collect_clock_scopes = true,
-                                                 .optional_power = true},
+                                                 .collect_clock_scopes = true},
                                                 reusable_routes == nullptr ? std::nullopt : reusable_routes->id(), {}, true, nullptr, reusable_routes);
     if (!update.ok() || !_fast_sta.prepareClockScopes(id, declarations)) {
       (void) _fast_sta.discardContextTransaction(id);
@@ -851,13 +881,12 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
     const auto result = _fast_sta.synchronizeClockContextImpl(*pending.context_id,
                                                               {.clock = owner,
                                                                .constraints = &_timing_constraints,
-                                                               .require_power = false,
+                                                               .require_power = true,
                                                                .committed_design = &design,
                                                                .committed_layout = &clock_layout,
                                                                .propagate_all_clocks = true,
                                                                .defer_logic_timing = owner == nullptr && !design.get_clocks().empty(),
-                                                               .use_design_clock_order = multi_clock,
-                                                               .optional_power = true},
+                                                               .use_design_clock_order = multi_clock},
                                                               reusable_routes == nullptr ? std::nullopt : reusable_routes->id(), {}, true, nullptr,
                                                               --remaining == 0U ? reusable_routes : nullptr, logic_source);
     if (!result.context_id.has_value()) {

@@ -16,13 +16,12 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
-#include "FieldStackAdapter.hpp"
-#include "signoff/CapLibraryIO.hpp"
+#include "grid/PatternGrid.hpp"
 #include "Corner.hpp"
 #include "CornerData.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
-#include "ircx/itf/Reader.hpp"
+#include "ProcessReader.hpp"
 #include "ProcessBinding.hpp"
 #include "RCXHeader.hpp"
 #include "RCXInterface.hpp"
@@ -167,8 +166,8 @@ void DataManager::buildDatabase()
       layers.register_process_layer(static_cast<int32_t>(layers.get_process_name_to_idx_map().size()), name);
   };
   for (const auto& corner : corners) {
-    for (const auto& conductor : corner.get_process_conductor_list()) register_layer(conductor.name);
-    for (const auto& via : corner.get_process_via_list()) register_layer(via.name);
+    for (const auto& conductor : corner.get_process_conductor_list()) register_layer(conductor.get_layer_name());
+    for (const auto& via : corner.get_process_via_list()) register_layer(via.get_layer_name());
   }
   buildLayerMapping(layers);
   validateProcessBindings(corners, layers, _database->get_layout_data());
@@ -180,48 +179,29 @@ void DataManager::buildDatabase()
 std::vector<CornerData> DataManager::buildCornerDataList()
 {
   std::vector<CornerData> result;
-  std::map<std::string, std::shared_ptr<const itf::Technology>> sources;
-  std::map<std::string, std::shared_ptr<const signoff::CapLibrary>> libraries;
+  std::map<std::string, std::shared_ptr<const ProcessTechnology>> sources;
   for (Corner& corner : _config.corner_list) {
     const auto path = std::filesystem::weakly_canonical(corner.get_process_file_path()).string();
     auto& model = sources[path];
     if (!model) {
-      auto parsed = itf::readFile(path);
+      auto parsed = readProcessFile(path);
       std::ostringstream errors;
       for (const auto& diagnostic : parsed.diagnostics) {
         const auto message = diagnostic.source_name + ":" + std::to_string(diagnostic.begin.line) + ":"
             + std::to_string(diagnostic.begin.column) + " [" + diagnostic.code + "] " + diagnostic.field_path + ": " + diagnostic.message;
-        if (diagnostic.severity == itf::Severity::kError) errors << message << '\n';
+        if (diagnostic.severity == ProcessSeverity::kError) errors << message << '\n';
         else RCXLOG.warn(Loc::current(), message);
       }
       if (!parsed)
         RCXLOG.error(Loc::current(), errors.str());
-      model = std::make_shared<const itf::Technology>(std::move(*parsed.technology));
+      model = std::make_shared<const ProcessTechnology>(std::move(*parsed.technology));
     }
     CornerData prototype;
     prototype.set_process_technology(model);
-    const auto table_path = std::filesystem::weakly_canonical(corner.get_captab_file_path()).string();
-    auto& library = libraries[table_path];
-    if (!library) {
-      library = std::make_shared<const signoff::CapLibrary>(signoff::readCapLibraryFile(table_path));
+    prototype.set_pattern_cap_config(corner.get_pattern_cap_config());
+    if (!corner.get_pattern_cap_config().enabled()) {
+      prototype.set_pattern_grid(std::make_shared<const pattern::PatternGrid>(corner.get_captab_file_path()));
     }
-    // Even cache hits must match this corner's process.
-    const auto stack = field_solver::FieldStackAdapter::build(*model);
-    if (library->header.process_fingerprint != field_solver::FieldStackAdapter::processFingerprint(stack)
-        || library->header.half_node_scale != stack.geometry_scale || library->header.background_er != stack.background_er
-        || library->layers.size() != stack.routing_layers.size()) {
-      RCXLOG.error(Loc::current(), "Signoff captab process fingerprint mismatch for ", table_path, " and ", path);
-    }
-    for (std::size_t i = 0; i < library->layers.size(); ++i) {
-      const auto& layer = library->layers[i];
-      const auto& expected = stack.routing_layers[i];
-      if (layer.name != expected.process_name || layer.z0_um != expected.z0 || layer.z1_um != expected.z1
-          || layer.wmin_um != expected.wmin || layer.smin_um != expected.smin || layer.side_tangent != expected.side_tangent
-          || layer.nominal_width_um != expected.nominal_width) {
-        RCXLOG.error(Loc::current(), "Signoff captab layer mismatch for ", expected.process_name, " in ", table_path);
-      }
-    }
-    prototype.set_cap_library(library);
     for (double temperature : corner.get_tmpr_list()) {
       auto data = prototype;
       data.set_corner_name(getTmprCornerName(corner.get_corner_name(), temperature));
@@ -307,6 +287,12 @@ void DataManager::printConfig()
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_process_file_path());
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "captab_file_path");
     RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_captab_file_path());
+    if (corner.get_pattern_cap_config().enabled()) {
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "pattern_library_dir");
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_pattern_cap_config().pattern_library_dir);
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), "pattern_table_path");
+      RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(3), corner.get_pattern_cap_config().pattern_table_path);
+    }
   }
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(0), "RCX_CONFIG_BUILD");
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "temp_directory_path");

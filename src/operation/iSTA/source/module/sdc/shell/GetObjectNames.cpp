@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "DataManager.hpp"
-#include "query/ObjectQuery.hpp"
 #include "shell/ObjectCommands.hpp"
+#include "query/ObjectQuery.hpp"
 
 namespace ista::sdc {
 TclGetFullName::TclGetFullName(const char* cmd_name, ClientData client_data) : SdcTclCmd(cmd_name, client_data)
@@ -27,8 +27,13 @@ unsigned TclGetFullName::exec()
     return 0;
   }
 
-  setResult(getFullNames(interpreter(), STADM.getDatabase(), getOptionObjects("object")));
+  try {
+    setResult(getFullNames(interpreter(), STADM.getDatabase(), getOptionObjects("object")));
+  } catch (const std::exception& error) {
+    setTclError(error.what());
+    return 0;
+  }
   return 1;
 }
 
-}  // namespace ista::sdc
+}

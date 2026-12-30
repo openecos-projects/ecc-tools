@@ -16,6 +16,12 @@
 # ***************************************************************************************
 
 cmake_minimum_required(VERSION 3.11)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    message(FATAL_ERROR
+        "In-source builds are not supported. Use cmake -S . -B build/tools instead.")
+endif()
+
 project(ecc)
 
 include(CTest)
@@ -51,12 +57,12 @@ else()
 endif()
 option(USE_PROFILER "Enable performance profiling (default OFF)" OFF)
 option(SANITIZER "Enable address sanitizer (default OFF)" OFF)
-option(COMPATIBILITY_MODE "Enable compatibility mode (disable aggressive optimizations)" ON)
-# Shadow any stale COMPATIBILITY_MODE=OFF in restored CMakeCache.txt so portable
-# builds never silently turn on -march=native / -flto=auto across CI runners.
+option(COMPATIBILITY_MODE "Enable compatibility mode (disable aggressive optimizations)" OFF)
+
+
+set(BUILD_PYTHON ON)
+set(BUILD_STATIC_LIB OFF)
 set(COMPATIBILITY_MODE ON)
-option(IECO_ENABLE_OPENSTA "Enable optional OpenSTA timing backend in iECO (GPLv3)" OFF)
-set(IECO_OPENSTA_SOURCE_DIR "" CACHE PATH "Optional external path to OpenSTA source tree (defaults to src/third_party/OpenSTA)")
 
 if(LINKER_CHOICE STREQUAL "lld")
     find_program(LLD_PATH NAMES "ld.lld" "lld")
@@ -107,9 +113,9 @@ endif()
 if(BUILD_PYTHON)
     set(BUILD_STATIC_LIB OFF)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
-    set(ECC_INSTALL_LIB_DIR ${CMAKE_INSTALL_PREFIX}/ecc_tools_bin/lib)
+    set(ECC_INSTALL_LIB_DIR ecc_tools_bin/lib)
 else()
-    set(ECC_INSTALL_LIB_DIR ${CMAKE_INSTALL_PREFIX})
+    set(ECC_INSTALL_LIB_DIR .)
 endif()
 
 if (BUILD_STATIC_LIB)
@@ -152,8 +158,6 @@ set(HOME_UTILITY ${PROJECT_SOURCE_DIR}/src/utility)
 set(HOME_DATABASE ${PROJECT_SOURCE_DIR}/src/database)
 set(HOME_INTERFACE ${PROJECT_SOURCE_DIR}/src/interface)
 set(HOME_OPERATION ${PROJECT_SOURCE_DIR}/src/operation)
-set(HOME_PLATFORM ${PROJECT_SOURCE_DIR}/src/platform)
-set(HOME_EVALUATION ${PROJECT_SOURCE_DIR}/src/feature/evaluation)
 set(HOME_THIRDPARTY ${PROJECT_SOURCE_DIR}/src/third_party)
 
 SET(THIRD_PARTY_HOME ${HOME_THIRDPARTY})
@@ -187,11 +191,15 @@ endif()
 # Disable building tests and examples in libfort project
 set(FORT_ENABLE_TESTING OFF CACHE INTERNAL "")
 
+if(BUILD_PYTHON)
+    # Extension modules need headers and module support, not libpython embedding.
+    find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+endif()
+
 add_subdirectory(src/third_party)
 add_subdirectory(src/utility)
-add_subdirectory(src/apps)
+add_subdirectory(src/utility/sdc_tcl)
 add_subdirectory(src/database)
+add_subdirectory(src/replay)
 add_subdirectory(src/interface)
 add_subdirectory(src/operation)
-add_subdirectory(src/platform)
-add_subdirectory(src/feature)

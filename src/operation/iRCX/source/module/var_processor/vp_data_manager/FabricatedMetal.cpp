@@ -38,7 +38,7 @@ void markSection(const Section& section, const Interval& change, std::set<double
   }
 }
 
-process::Result<WallMap> measureWalls(const std::vector<Rectangle>& tiles, bool horizontal, const itf::Table2D& table)
+ProcessResult<WallMap> measureWalls(const std::vector<Rectangle>& tiles, bool horizontal, const ProcessTable2D& table)
 {
   struct Event { Interval band; bool begin; };
   std::map<double, std::vector<Event>> events;
@@ -98,7 +98,7 @@ struct MovedEdge
 };
 
 template <class Ring>
-process::Result<void, std::string> moveContour(const Ring& ring, bool hole, const WallMap& horizontal, const WallMap& vertical, Mask& result)
+ProcessResult<void, std::string> moveContour(const Ring& ring, bool hole, const WallMap& horizontal, const WallMap& vertical, Mask& result)
 {
   std::vector<Point> original(gtl::begin_points(ring), gtl::end_points(ring));
   if (original.size() > 1 && original.back() == original.front()) original.pop_back();
@@ -161,7 +161,7 @@ process::Result<void, std::string> moveContour(const Ring& ring, bool hole, cons
   return {};
 }
 
-process::Result<Mask> etchMask(const Mask& mask, const itf::Table2D& table)
+ProcessResult<Mask> etchMask(const Mask& mask, const ProcessTable2D& table)
 {
   std::vector<Rectangle> tiles;
   mask.get_rectangles(tiles);
@@ -186,13 +186,13 @@ process::Result<Mask> etchMask(const Mask& mask, const itf::Table2D& table)
 }
 }  // namespace
 
-process::Result<MetalDensity> buildFabricatedMetalDensity(std::span<const DensityRect> metal, const itf::Conductor& conductor, itf::EffectDomain effect)
+ProcessResult<MetalDensity> buildFabricatedMetalDensity(std::span<const DensityRect> metal, const ProcessConductor& conductor, ProcessEffectType effect)
 {
-  if (effect != itf::EffectDomain::kResistance && effect != itf::EffectDomain::kCapacitance)
+  if (effect != ProcessEffectType::kResistance && effect != ProcessEffectType::kCapacitance)
     return std::string("fabricated metal density requires one process domain");
-  const double scalar = conductor.etch + (effect == itf::EffectDomain::kResistance ? conductor.resistive_only_etch
-                                                                                         : conductor.capacitive_only_etch);
-  const auto& tables = conductor.etch_tables;
+  const double scalar = conductor.get_etch() + (effect == ProcessEffectType::kResistance ? conductor.get_resistive_only_etch()
+                                                                                         : conductor.get_capacitive_only_etch());
+  const auto& tables = conductor.get_etch_table_list();
   if (metal.empty() || (scalar == 0 && tables.empty())) return MetalDensity::build(metal);
   Mask mask;
   for (const auto& r : metal) {
@@ -202,8 +202,8 @@ process::Result<MetalDensity> buildFabricatedMetalDensity(std::span<const Densit
     mask.insert(Rectangle(r.x_min, r.y_min, r.x_max, r.y_max));
   }
   for (const auto& table : tables) {
-    if (table.effect != itf::EffectDomain::kBoth && table.effect != effect) continue;
-    auto next = etchMask(mask, table.table);
+    if (table.get_effect_type() != ProcessEffectType::kBoth && table.get_effect_type() != effect) continue;
+    auto next = etchMask(mask, table.get_table());
     if (!next) return next.error;
     mask = std::move(*next);
   }

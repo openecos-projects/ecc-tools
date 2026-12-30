@@ -200,10 +200,12 @@ std::vector<ObjectMatch> collectObjectMatches(Database& database, QueryObjectTyp
       for (auto& [name, net] : database.network().nets()) {
         addObjectMatch(matches, name, name, "net", {{"fanout", std::to_string(net.get_load_pin_list().size())}});
         // Flattening can choose an inner segment as the physical net name.
-        // Top-level port declarations still name the same connected net in SDC.
+        // A port can name its connected net unless a different physical
+        // wire owns that name, e.g. after buffering an ECCDB output.
         for (const auto& pin_name : net.get_pin_name_list()) {
           const auto pin = database.network().pins().find(pin_name);
-          if (pin != database.network().pins().end() && pin->second.get_is_port() && pin->second.get_net_name(database.strings()) == name && pin_name != name)
+          if (pin != database.network().pins().end() && pin->second.get_is_port() && pin->second.get_net_name(database.strings()) == name
+              && !database.network().nets().contains(pin_name))
             matches.back().names.push_back(pin_name);
         }
       }

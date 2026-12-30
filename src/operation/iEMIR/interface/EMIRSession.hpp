@@ -7,10 +7,12 @@
 
 namespace iemir {
 
+struct Design;
+
 class Session
 {
  public:
-  explicit Session(Config config);
+  Session(Config config, Design design);
   ~Session();
 
   Session(const Session&) = delete;

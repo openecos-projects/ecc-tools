@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/@ECCDB_PC_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@/eccdb_c
+
+Name: eccdb_c
+Description: EccDB C ABI
+Version: 1.0.0
+Libs: -L${libdir} -leccdb_c
+Cflags: -I${includedir}

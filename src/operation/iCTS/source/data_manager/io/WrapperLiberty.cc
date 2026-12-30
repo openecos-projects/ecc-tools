@@ -39,20 +39,15 @@
 #include <utility>
 #include <vector>
 
-#include "IdbCellMaster.h"
-#include "IdbLayout.h"
-#include "IdbUnits.h"
 #include "Logger.hh"
 #include "Monitor.hh"
 #include "Type.hh"
-#include "Wrapper.hh"
+#include "CtsDesignSource.hh"
 #include "config/Config.hh"
 #include "constraints/ElectricalLimits.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
-#include "idm.h"
 #include "liberty/Lib.hh"
 
 namespace icts {
@@ -274,85 +269,11 @@ auto queryConfiguredMaxCapBoundaryPf(std::optional<double> configured_max_cap_pf
 auto Wrapper::queryParallelWorkerCount() -> std::size_t
 {
   constexpr int max_workers = 16;
-  return static_cast<std::size_t>(std::clamp(dmInst->get_config().get_thread_number(), 1, max_workers));
-}
-
-auto Wrapper::prepareClockLiberty(const Config& config) -> std::shared_ptr<const idm::RawLibertyGeneration>
-{
-  auto generation = dmInst->get_liberty_generation();
-  const auto& paths = dmInst->get_config().get_lib_paths();
-  _clock_liberty_generation.reset();
-  if (!paths.empty() && (generation == nullptr || generation->get_paths() != paths)) {
-    _clock_liberty_generation = dmInst->loadLiberty(paths, clockLibertyMasters(config));
-  }
-  loadLibertyIfNeeded();
-  return _liberty_generation;
-}
-
-auto Wrapper::loadLibertyIfNeeded() const -> void
-{
-  const auto& configured_paths = dmInst->get_config().get_lib_paths();
-  const auto current_generation
-      = _clock_liberty_generation && _clock_liberty_generation->get_paths() == configured_paths ? _clock_liberty_generation : dmInst->get_liberty_generation();
-  if (_liberty_loaded && current_generation == _liberty_generation
-      && (_liberty_generation == nullptr ? configured_paths.empty() : _liberty_generation->get_paths() == configured_paths)) {
-    return;
-  }
-  ++_liberty_revision;
-  _lib_cell_by_master.clear();
-  _clock_replacement_liberty.clear();
-  _loaded_replacement_signatures.clear();
-  _requested_clock_replacement_masters.clear();
-  _liberty_electrical_pins.clear();
-  _liberty_generation.reset();
-
-  auto& lib_paths = dmInst->get_config().get_lib_paths();
-  if (lib_paths.empty()) {
-    _liberty_loaded = true;
-    CTSLOG.warn(Loc::current(), "Wrapper: no Liberty files are configured; Liberty-backed CTS queries will return empty values.");
-    return;
-  }
-
-  auto generation = current_generation;
-  if (generation == nullptr || generation->get_paths() != lib_paths) {
-    if (!dmInst->readLib(lib_paths)) {
-      CTSLOG.warn(Loc::current(), "Wrapper: central Liberty generation load failed; Liberty-backed CTS queries will return empty values.");
-      return;
-    }
-    generation = dmInst->get_liberty_generation();
-  }
-  if (generation == nullptr) {
-    _liberty_loaded = true;
-    CTSLOG.warn(Loc::current(), "Wrapper: central Liberty generation is unavailable; Liberty-backed CTS queries will return empty values.");
-    return;
-  }
-
-  Monitor index_monitor;
-  const auto index_start = std::chrono::steady_clock::now();
-  size_t cell_count = 0U;
-  for (const auto& library : generation->get_libraries()) {
-    if (library == nullptr) {
-      continue;
-    }
-    for (const auto& cell : library->get_cells()) {
-      if (cell == nullptr) {
-        continue;
-      }
-      _lib_cell_by_master[cell->get_cell_name()] = cell.get();
-      ++cell_count;
-    }
-  }
-  _liberty_generation = std::move(generation);
-  _liberty_loaded = true;
-  const double index_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - index_start).count();
-  CTSLOG.info(Loc::current(), "Wrapper: indexed central Liberty generation: libraries=", _liberty_generation->get_libraries().size(),
-              ", configured_workers=", _liberty_generation->get_configured_workers(), ", active_workers=", _liberty_generation->get_active_workers(),
-              ", cells=", cell_count, ", index_seconds=", index_seconds, index_monitor.getStatsInfo());
+  return static_cast<std::size_t>(std::clamp(_worker_count.load(std::memory_order_relaxed), 1, max_workers));
 }
 
 auto Wrapper::queryLibertyRevision() const -> std::uint64_t
 {
-  loadLibertyIfNeeded();
   return _liberty_revision;
 }
 
@@ -371,9 +292,7 @@ auto Wrapper::findLibertyCell(const std::string& cell_master) const -> idb::LibC
   if (cell_master.empty()) {
     return nullptr;
   }
-  loadLibertyIfNeeded();
-  const auto iter = _lib_cell_by_master.find(cell_master);
-  return iter == _lib_cell_by_master.end() ? nullptr : iter->second;
+  return _source ? _source->findLibertyCell(cell_master) : nullptr;
 }
 
 auto Wrapper::queryCellOutPinCapTableAxisMax(const std::string& cell_master) const -> std::optional<double>
@@ -507,7 +426,7 @@ auto Wrapper::queryLibertyElectricalPin(std::string_view master, std::string_vie
   if (master.empty()) {
     return empty;
   }
-  loadLibertyIfNeeded();
+  const std::scoped_lock guard(_liberty_cache_mutex);
   if (const auto cell_iter = _liberty_electrical_pins.find(master); cell_iter != _liberty_electrical_pins.end()) {
     if (const auto port_iter = cell_iter->second.find(port); port_iter != cell_iter->second.end()) {
       return port_iter->second;
@@ -518,9 +437,7 @@ auto Wrapper::queryLibertyElectricalPin(std::string_view master, std::string_vie
 
 auto Wrapper::readLibertyElectricalPin(std::string_view master, std::string_view port) const -> LibertyElectricalPin
 {
-  const auto& cells = std::as_const(_lib_cell_by_master);
-  const auto lib_iter = cells.find(std::string(master));
-  auto* cell = lib_iter == cells.end() ? nullptr : lib_iter->second;
+  auto* cell = findLibertyCell(std::string(master));
   auto* library = cell == nullptr ? nullptr : cell->get_owner_lib();
   LibertyElectricalPin facts;
   if (library != nullptr) {
@@ -550,24 +467,7 @@ auto Wrapper::queryPinSlewLimit(const Config& config, const Pin* pin) const -> s
 
 auto Wrapper::queryCellAreaUm2(const std::string& cell_master) const -> std::optional<double>
 {
-  if (_idb_layout == nullptr || _idb_layout->get_cell_master_list() == nullptr || _idb_layout->get_units() == nullptr) {
-    return std::nullopt;
-  }
-
-  auto* idb_master = _idb_layout->get_cell_master_list()->find_cell_master(cell_master);
-  if (idb_master == nullptr) {
-    return std::nullopt;
-  }
-
-  const int dbu_per_micron = _idb_layout->get_units()->get_micron_dbu();
-  if (dbu_per_micron <= 0) {
-    return std::nullopt;
-  }
-
-  const auto dbu_per_micron_double = static_cast<double>(dbu_per_micron);
-  const double area_um2
-      = (static_cast<double>(idb_master->get_width()) * static_cast<double>(idb_master->get_height())) / (dbu_per_micron_double * dbu_per_micron_double);
-  return std::isfinite(area_um2) && area_um2 > 0.0 ? std::optional<double>{area_um2} : std::nullopt;
+  return _source ? _source->queryCellAreaUm2(cell_master) : std::nullopt;
 }
 
 auto Wrapper::queryLibertyFanoutLoad(const std::string& master, const std::string& port) const -> std::optional<double>

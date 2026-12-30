@@ -27,7 +27,6 @@
 #include <string>
 #include <unordered_set>
 
-#include "Diagnostic.hh"
 #include "FastSTATypes.hh"
 
 namespace icts {
@@ -37,7 +36,6 @@ namespace fast_sta {
 auto ResetTiming(FastStaContext& context) -> void;
 auto ResetTiming(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> void;
 auto HasCompleteSinkTiming(const FastStaContext& context) -> bool;
-auto DiagnoseIncompleteSinkTiming(const FastStaContext& context) -> Diagnostic;
 auto HasTimingPropagationState(const FastStaContext& context) -> bool;
 auto PropagateReadyQueue(FastStaContext& context, std::queue<FastStaNodeId>& ready_nodes, bool clock_only = false) -> void;
 auto CompactClockProjectionTiming(FastStaContext& context) -> void;

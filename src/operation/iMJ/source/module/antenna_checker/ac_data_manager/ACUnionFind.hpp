@@ -16,7 +16,6 @@
 // ***************************************************************************************
 #pragma once
 
-#include "ACGraphNode.hpp"
 #include "ACUFNode.hpp"
 #include "Utility.hpp"
 
@@ -25,7 +24,8 @@ namespace imj {
 class ACUnionFind
 {
  public:
-  ACUnionFind(const int node_num, const std::vector<ACGraphNode>& nodes)
+  template <typename Node>
+  ACUnionFind(const int node_num, const std::vector<Node>& nodes)
   {
     d.resize(node_num);
 

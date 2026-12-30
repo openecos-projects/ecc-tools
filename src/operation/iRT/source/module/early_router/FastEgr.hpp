@@ -59,7 +59,6 @@ struct FastEgrInitConfig
   std::string top_routing_layer;
   bool skip_bottom_layer = false;
   int32_t num_threads = 0;
-  bool build_netlist_from_idb = true;
   float local_route_span_tracks = 15.0f;
 };
 
@@ -305,7 +304,6 @@ inline FastEgrInitConfig fastEgrInitOptions(const FastEgrOptions& options)
   readOption(options, "top_routing_layer", config.top_routing_layer);
   readOption(options, "skip_bottom_layer", config.skip_bottom_layer);
   readOption(options, "num_threads", config.num_threads);
-  readOption(options, "build_netlist_from_idb", config.build_netlist_from_idb);
   readOption(options, "uniform_mode", config.grid_spec.uniform_mode);
   readOption(options, "xl", config.grid_spec.xl);
   readOption(options, "yl", config.grid_spec.yl);
@@ -457,8 +455,6 @@ struct FastEgrSupply : FastEgrResult
 
 struct FastEgrSupplyBuilder
 {
-  static void readIdb(FastEgrInitConfig& config, std::vector<FastEgrStaticLayerSpec>& layers, std::vector<FastEgrStaticObsRect>& rects,
-                      FastEgrNetlist& netlist);
   static FastEgrSupply buildFromSynthetic(const FastEgrGrid& grid, const std::vector<FastEgrStaticLayerSpec>& layers,
                                           const std::vector<FastEgrStaticObsRect>& obstacles, int32_t num_threads = 1);
 };
@@ -475,7 +471,6 @@ struct FastEgrFluteManager
 class FastEgrSession
 {
  public:
-  static std::unique_ptr<FastEgrSession> initFromIdb(const FastEgrInitConfig& config);
   static std::unique_ptr<FastEgrSession> initSynthetic(const FastEgrInitConfig& config, const std::vector<FastEgrStaticLayerSpec>& layers,
                                                        const std::vector<FastEgrStaticObsRect>& obstacles, FastEgrNetlist netlist = {});
   ~FastEgrSession();

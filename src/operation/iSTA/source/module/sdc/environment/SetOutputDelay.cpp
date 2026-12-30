@@ -115,7 +115,8 @@ unsigned TclSetOutputDelay::exec()
   }
   const std::vector<std::string> ports = resolvePinTargets(interpreter(), database, getOptionObjects("objects"), true);
   if (ports.empty()) {
-    throw EmptySelection("set_output_delay requires at least one output port");
+    setTclError("set_output_delay requires at least one output port");
+    return 0;
   }
   for (const std::string& port_name : ports) {
     Pin& pin = database.network().pins().at(port_name);

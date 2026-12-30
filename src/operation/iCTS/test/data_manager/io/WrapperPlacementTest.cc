@@ -20,28 +20,20 @@
  */
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
-#include "IdbBlockages.h"
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbGroup.h"
-#include "IdbInstance.h"
-#include "IdbLayout.h"
-#include "IdbOrientTransform.h"
-#include "IdbRegion.h"
-#include "IdbRow.h"
-#include "IdbSite.h"
+#include "data_manager/PhysicalFixture.hh"
 #include "data_manager/io/Wrapper.hh"
-#include "def_read.h"
-#include "def_service.h"
 #include "design/CellPlacement.hh"
+#include "design/GeometryTransform.h"
 
 namespace icts_test {
 namespace {
@@ -49,25 +41,21 @@ namespace {
 class WrapperPlacementTestInterface : public testing::Test
 {
  protected:
-  WrapperPlacementTestInterface() : _design(&_layout) {}
-
   auto SetUp() -> void override
   {
-    _wrapper.set_idb_layout(&_layout);
-    _wrapper.set_idb_design(&_design);
-    auto* site = _layout.get_sites()->add_site_list("CORE_200");
-    site->set_type_core();
-    site->set_width(200);
-    site->set_height(1000);
-    _row = _layout.get_rows()->createRow("ROW_0", site, 100, 200, idb::IdbOrient::kN_R0, 20, 1, 200, 0);
-    ASSERT_NE(_row, nullptr);
-    ASSERT_NE(_layout.get_rows()->createRow("ROW_1", site, 100, 1200, idb::IdbOrient::kFS_MX, 20, 1, 200, 0), nullptr);
+    _wrapper.init(_db.source());
+    _site = _db.library().siteStorage().createSite({.name = "CORE_200", .width = 200, .height = 1000, .site_class = eccdb::LibrarySiteClass::kCore});
+    _row = floorplan().createRow({.name = "ROW_0", .site = _site, .origin = {100, 200}, .repeat_count_x = 20, .step_x = 200});
+    ASSERT_TRUE(_row);
+    ASSERT_TRUE(floorplan().createRow(
+        {.name = "ROW_1", .site = _site, .origin = {100, 1200}, .orientation = eccdb::DesignOrientation::kFS, .repeat_count_x = 20, .step_x = 200}));
   }
 
-  idb::IdbLayout _layout;
-  idb::IdbDesign _design;
+  auto floorplan() -> eccdb::DesignFloorplanStorage& { return _db.design().floorplanStorage(); }
+  icts::test::PhysicalFixture _db{1000};
   icts::Wrapper _wrapper;
-  idb::IdbRow* _row = nullptr;
+  eccdb::LibrarySiteId _site;
+  eccdb::DesignRowId _row;
 };
 
 TEST_F(WrapperPlacementTestInterface, CopiesRealRowOriginPitchSiteAndOrientation)
@@ -100,9 +88,10 @@ TEST_F(WrapperPlacementTestInterface, ReturnsCurrentOwnedValuesWithoutChangingTh
   if (!before.has_value()) {
     FAIL() << "Expected initial placement environment.";
   }
-  _row->set_original_coordinate(300, 400);
-  _row->set_row_num_x(16);
-  _row->set_bounding_box();
+  auto row = floorplan().row(_row);
+  row.origin = {300, 400};
+  row.repeat_count_x = 16;
+  floorplan().updateRow(_row, row);
   const auto after = _wrapper.queryClockPlacementEnvironment();
   if (!after.has_value()) {
     FAIL() << "Expected updated placement environment.";
@@ -111,7 +100,7 @@ TEST_F(WrapperPlacementTestInterface, ReturnsCurrentOwnedValuesWithoutChangingTh
   EXPECT_EQ(after->rows[0].count_x, 16);
   EXPECT_EQ(before->rows[0].origin.get_x(), 100);
   EXPECT_EQ(before->rows[0].count_x, 20);
-  EXPECT_EQ(_row->get_row_num_x(), 16);
+  EXPECT_EQ(floorplan().row(_row).repeat_count_x, 16);
   _wrapper.reset();
   EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
   EXPECT_EQ(after->rows[0].origin.get_x(), 300);
@@ -119,32 +108,15 @@ TEST_F(WrapperPlacementTestInterface, ReturnsCurrentOwnedValuesWithoutChangingTh
 
 TEST_F(WrapperPlacementTestInterface, PreservesActualPlacedFootprintsAndHardSoftPartialSemantics)
 {
-  auto* master = _layout.get_cell_master_list()->set_cell_master("CELL");
-  master->set_width(600);
-  master->set_height(800);
-  auto* inst = _design.get_instance_list()->add_instance("placed");
-  inst->set_cell_master(master);
-  inst->set_orient(idb::IdbOrient::kW_R90);
-  inst->set_status(idb::IdbPlacementStatus::kPlaced);
-  inst->set_coodinate(800, 400, false);
-  auto* unplaced = _design.get_instance_list()->add_instance("unplaced");
-  unplaced->set_cell_master(master);
-  unplaced->set_status(idb::IdbPlacementStatus::kUnplaced);
-  auto* hard = _design.get_blockage_list()->add_blockage_placement();
-  hard->add_rect(100, 200, 500, 1200);
-  auto* soft = _design.get_blockage_list()->add_blockage_placement();
-  soft->set_soft(true);
-  soft->add_rect(500, 200, 700, 1200);
-  auto* partial = _design.get_blockage_list()->add_blockage_placement();
-  partial->set_fills(true);
-  partial->set_max_density(50);
-  partial->add_rect(1700, 200, 2100, 1200);
-  auto* fence = _design.get_region_list()->add_region("reserved");
-  fence->set_type(idb::IdbRegionType::kFence);
-  fence->add_boundary(2100, 200, 2500, 1200);
-  auto* guide = _design.get_region_list()->add_region("guide");
-  guide->set_type(idb::IdbRegionType::kGuide);
-  guide->add_boundary(2500, 200, 2900, 1200);
+  const auto master = _db.master("CELL", 600, 800);
+  const auto inst = _db.place("placed", master, 800, 400, eccdb::DesignPlacementStatus::kPlaced, eccdb::DesignOrientation::kW);
+  ASSERT_TRUE(_db.place("unplaced", master, 0, 0, eccdb::DesignPlacementStatus::kUnplaced));
+  auto& constraints = _db.design().constraintStorage();
+  ASSERT_TRUE(constraints.createBlockage({.geometry = {.rects = {{100, 200, 500, 1200}}}}));
+  ASSERT_TRUE(constraints.createBlockage({.flags = eccdb::DesignBlockageFlag::kSoft, .geometry = {.rects = {{500, 200, 700, 1200}}}}));
+  ASSERT_TRUE(constraints.createBlockage({.flags = eccdb::DesignBlockageFlag::kHasPartial, .partial = 50, .geometry = {.rects = {{1700, 200, 2100, 1200}}}}));
+  ASSERT_TRUE(constraints.createRegion({.name = "reserved", .type = eccdb::DesignRegionType::kFence, .rectangles = {{2100, 200, 2500, 1200}}}));
+  ASSERT_TRUE(constraints.createRegion({.name = "guide", .type = eccdb::DesignRegionType::kGuide, .rectangles = {{2500, 200, 2900, 1200}}}));
   const auto environment = _wrapper.queryClockPlacementEnvironment();
   if (!environment.has_value()) {
     FAIL() << "Expected placement environment.";
@@ -157,8 +129,7 @@ TEST_F(WrapperPlacementTestInterface, PreservesActualPlacedFootprintsAndHardSoft
   EXPECT_EQ(environment->placed_instances[0].origin.get_y(), 400);
   EXPECT_EQ(environment->placed_instances[0].orientation, icts::CellOrientation::kW);
   ASSERT_EQ(environment->reserved_rects.size(), 1U);
-  auto* actual = inst->get_bounding_box();
-  EXPECT_EQ(environment->placed_instances[0].bounds, icts::Rect<int>(actual->get_low_x(), actual->get_low_y(), actual->get_high_x(), actual->get_high_y()));
+  EXPECT_EQ(environment->placed_instances[0].bounds, icts::Rect<int>(800, 400, 1600, 1000));
   EXPECT_EQ(environment->reserved_rects[0], icts::Rect<int>(2100, 200, 2500, 1200));
   ASSERT_EQ(environment->blockages.size(), 3U);
   EXPECT_FALSE(environment->blockages[0].soft);
@@ -170,43 +141,38 @@ TEST_F(WrapperPlacementTestInterface, PreservesActualPlacedFootprintsAndHardSoft
     FAIL() << "Expected max_density on partial blockage.";
   }
   EXPECT_DOUBLE_EQ(*partial_density, 50);
-  EXPECT_EQ(inst->get_status(), idb::IdbPlacementStatus::kPlaced);
-  EXPECT_EQ(inst->get_orient(), idb::IdbOrient::kW_R90);
+  EXPECT_EQ(_db.nets().instance(inst).placement_status, eccdb::DesignPlacementStatus::kPlaced);
+  EXPECT_EQ(_db.nets().instance(inst).orientation, eccdb::DesignOrientation::kW);
 }
 
 TEST_F(WrapperPlacementTestInterface, RejectsMissingAndMalformedGridRatherThanInventingAPitch)
 {
   icts::Wrapper missing;
   EXPECT_FALSE(missing.queryClockPlacementEnvironment().has_value());
-  _row->set_step_x(0);
+  // Native storage rejects these malformed rows before the wrapper can consume them.
+  auto row = floorplan().row(_row);
+  row.step_x = 0;
+  EXPECT_THROW(floorplan().updateRow(_row, row), std::invalid_argument);
+  EXPECT_EQ(floorplan().row(_row).step_x, 200);
+  row.step_x = 200;
+  row.orientation = static_cast<eccdb::DesignOrientation>(255);
+  EXPECT_THROW(floorplan().updateRow(_row, row), std::invalid_argument);
+  EXPECT_EQ(floorplan().row(_row).orientation, eccdb::DesignOrientation::kN);
+  auto site = _db.library().siteStorage().site(_site);
+  site.width = 0;
+  _db.library().siteStorage().updateSite(_site, site);
   EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
-  _row->set_step_x(200);
-  _row->set_orient(idb::IdbOrient::kNone);
-  EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
-  _row->set_orient(idb::IdbOrient::kN_R0);
-  _row->get_site()->set_width(0);
-  EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
-  _layout.get_rows()->reset();
+  static_cast<void>(floorplan().replaceRows({}));
   EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
 }
 
 TEST_F(WrapperPlacementTestInterface, OnlyOrdinaryPlacedCoreCellsAreDeferredToExternalLegalization)
 {
-  auto* core = _layout.get_cell_master_list()->set_cell_master("CORE");
-  core->set_type(idb::CellMasterType::kCore);
-  core->set_width(200);
-  core->set_height(1000);
-  auto* macro = _layout.get_cell_master_list()->set_cell_master("MACRO");
-  macro->set_type(idb::CellMasterType::kBlock);
-  macro->set_width(400);
-  macro->set_height(1000);
-  for (const auto& [name, master, status] :
-       {std::tuple{"movable", core, idb::IdbPlacementStatus::kPlaced}, std::tuple{"fixed", core, idb::IdbPlacementStatus::kFixed},
-        std::tuple{"macro", macro, idb::IdbPlacementStatus::kPlaced}}) {
-    auto* inst = _design.get_instance_list()->add_instance(name);
-    inst->set_cell_master(master);
-    ASSERT_TRUE(_design.placeInstance(name, 100, 200, idb::IdbOrient::kN_R0, status));
-  }
+  const auto core = _db.master("CORE", 200, 1000);
+  const auto macro = _db.master("MACRO", 400, 1000, eccdb::LibraryCellMasterType::kBlock);
+  ASSERT_TRUE(_db.place("movable", core, 100, 200));
+  ASSERT_TRUE(_db.place("fixed", core, 100, 200, eccdb::DesignPlacementStatus::kFixed));
+  ASSERT_TRUE(_db.place("macro", macro, 100, 200));
   const auto environment = _wrapper.queryClockPlacementEnvironment();
   if (!environment.has_value()) {
     FAIL() << "Expected an owned placement environment.";
@@ -216,19 +182,22 @@ TEST_F(WrapperPlacementTestInterface, OnlyOrdinaryPlacedCoreCellsAreDeferredToEx
   EXPECT_FALSE(environment->placed_instances[0].hard_obstacle);
   EXPECT_TRUE(environment->placed_instances[1].hard_obstacle);
   EXPECT_TRUE(environment->placed_instances[2].hard_obstacle);
-  EXPECT_EQ(_design.get_instance_list()->find_instance("movable")->get_status(), idb::IdbPlacementStatus::kPlaced);
+  EXPECT_EQ(_db.nets().instance(_db.nets().findInstance("movable")).placement_status, eccdb::DesignPlacementStatus::kPlaced);
 }
 
 TEST_F(WrapperPlacementTestInterface, RejectsMalformedPlacedFootprintAndPartialDensity)
 {
-  auto* inst = _design.get_instance_list()->add_instance("unresolved_placed");
-  inst->set_status(idb::IdbPlacementStatus::kFixed);
+  // A dangling master is rejected by storage. A live zero-size master
+  // exercises the wrapper's malformed placed-footprint guard.
+  EXPECT_THROW(static_cast<void>(_db.place("unresolved", {}, 0, 0, eccdb::DesignPlacementStatus::kFixed)), std::invalid_argument);
+  const auto inst = _db.place("unresolved_placed", _db.master("invalid", 0, 0), 0, 0, eccdb::DesignPlacementStatus::kFixed);
   EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
-  inst->set_status(idb::IdbPlacementStatus::kUnplaced);
-  auto* partial = _design.get_blockage_list()->add_blockage_placement();
-  partial->set_fills(true);
-  partial->set_max_density(std::numeric_limits<double>::quiet_NaN());
-  partial->add_rect(100, 200, 500, 1200);
+  auto unplaced = _db.nets().instance(inst);
+  unplaced.placement_status = eccdb::DesignPlacementStatus::kUnplaced;
+  _db.nets().updateInstance(inst, unplaced);
+  ASSERT_TRUE(_wrapper.queryClockPlacementEnvironment().has_value());
+  ASSERT_TRUE(_db.design().constraintStorage().createBlockage(
+      {.flags = eccdb::DesignBlockageFlag::kHasPartial, .partial = std::numeric_limits<double>::quiet_NaN(), .geometry = {.rects = {{100, 200, 500, 1200}}}}));
   EXPECT_FALSE(_wrapper.queryClockPlacementEnvironment().has_value());
 }
 
@@ -243,27 +212,24 @@ TEST(ClockCellGeometryTest, AllEightTerminalTransformsMatchTheDatabaseConvention
                                          .symmetry_x = true,
                                          .symmetry_y = true,
                                          .symmetry_r90 = true};
-  for (const auto& [orientation, native] : {std::pair{O::kN, idb::IdbOrient::kN_R0},
-                                            {O::kS, idb::IdbOrient::kS_R180},
-                                            {O::kFN, idb::IdbOrient::kFN_MY},
-                                            {O::kFS, idb::IdbOrient::kFS_MX},
-                                            {O::kE, idb::IdbOrient::kE_R270},
-                                            {O::kW, idb::IdbOrient::kW_R90},
-                                            {O::kFE, idb::IdbOrient::kFE_MY90},
-                                            {O::kFW, idb::IdbOrient::kFW_MX90}}) {
+  for (const auto& [orientation, native] : {std::pair{O::kN, eccdb::DesignOrientation::kN},
+                                            {O::kS, eccdb::DesignOrientation::kS},
+                                            {O::kFN, eccdb::DesignOrientation::kFN},
+                                            {O::kFS, eccdb::DesignOrientation::kFS},
+                                            {O::kE, eccdb::DesignOrientation::kE},
+                                            {O::kW, eccdb::DesignOrientation::kW},
+                                            {O::kFE, eccdb::DesignOrientation::kFE},
+                                            {O::kFW, eccdb::DesignOrientation::kFW}}) {
     const auto oriented = icts::OrientClockCellGeometry(geometry, orientation);
     if (!oriented.has_value()) {
       FAIL() << "Expected oriented clock cell geometry.";
     }
-    idb::IdbCoordinate<int32_t> origin(0, 0);
-    idb::IdbOrientTransform transform(native, &origin, geometry.width_dbu, geometry.height_dbu);
     for (const bool input : {true, false}) {
       const auto point = input ? geometry.input_offset_dbu : geometry.output_offset_dbu;
-      idb::IdbCoordinate<int32_t> expected(point.get_x(), point.get_y());
-      ASSERT_TRUE(transform.transformCoordinate(&expected));
+      const auto expected = eccdb::placeMasterPoint({point.get_x(), point.get_y()}, {}, native, geometry.width_dbu, geometry.height_dbu);
       const auto actual = input ? oriented->input_offset_dbu : oriented->output_offset_dbu;
-      EXPECT_EQ(actual.get_x(), expected.get_x());
-      EXPECT_EQ(actual.get_y(), expected.get_y());
+      EXPECT_EQ(actual.get_x(), expected.x);
+      EXPECT_EQ(actual.get_y(), expected.y);
     }
     const bool swaps_axes = orientation == O::kE || orientation == O::kW || orientation == O::kFE || orientation == O::kFW;
     EXPECT_EQ(oriented->width_dbu, swaps_axes ? 900 : 1200);
@@ -292,30 +258,15 @@ TEST(ClockCellGeometryTest, RespectsMasterSymmetryAndRejectsUnrepresentableOffse
 
 TEST_F(WrapperPlacementTestInterface, ExtractsFenceRegionsAndInstFenceMembershipFromRegionAndGroup)
 {
-  auto* fence = _design.get_region_list()->add_region("blk_fence");
-  ASSERT_NE(fence, nullptr);
-  fence->set_type(idb::IdbRegionType::kFence);
-  fence->add_boundary(200, 200, 1000, 1200);
-  fence->add_boundary(200, 1200, 600, 1600);
-
-  auto* master = _layout.get_cell_master_list()->set_cell_master("CELL");
-  master->set_type(idb::CellMasterType::kCore);
-  master->set_width(200);
-  master->set_height(200);
-  auto* direct_inst = _design.get_instance_list()->add_instance("direct_fenced");
-  direct_inst->set_cell_master(master);
-  direct_inst->set_region(fence);
-  fence->add_instance(direct_inst);
-
-  auto* group_inst = _design.get_instance_list()->add_instance("group_fenced");
-  group_inst->set_cell_master(master);
-  auto* group = _design.get_group_list()->add_group("fence_group");
-  ASSERT_NE(group, nullptr);
-  group->set_region(fence);
-  group->add_instance(group_inst);
-
-  auto* free_inst = _design.get_instance_list()->add_instance("free_inst");
-  free_inst->set_cell_master(master);
+  auto& constraints = _db.design().constraintStorage();
+  const auto fence = constraints.createRegion(
+      {.name = "blk_fence", .type = eccdb::DesignRegionType::kFence, .rectangles = {{200, 200, 1000, 1200}, {200, 1200, 600, 1600}}});
+  ASSERT_TRUE(fence);
+  const auto master = _db.master("CELL", 200, 200);
+  ASSERT_TRUE(_db.nets().createInstance({.name = "direct_fenced", .master = master, .flags = eccdb::DesignInstanceFlag::kHasRegion, .region = fence}));
+  const auto group_inst = _db.nets().createInstance({.name = "group_fenced", .master = master});
+  ASSERT_TRUE(constraints.createGroup({.name = "fence_group", .flags = eccdb::DesignGroupFlag::kHasRegion, .region = fence, .instances = {group_inst}}));
+  ASSERT_TRUE(_db.nets().createInstance({.name = "free_inst", .master = master}));
 
   const auto env = _wrapper.queryClockPlacementEnvironment();
   ASSERT_TRUE(env.has_value());
@@ -340,18 +291,41 @@ TEST_F(WrapperPlacementTestInterface, ExtractsFenceRegionsAndInstFenceMembership
 
 TEST_F(WrapperPlacementTestInterface, ExtractsGroupFenceMembershipFromParsedDefGroups)
 {
-  auto* master = _layout.get_cell_master_list()->set_cell_master("CELL");
-  master->set_type(idb::CellMasterType::kCore);
-  master->set_width(200);
-  master->set_height(200);
-
-  const auto def_path = std::filesystem::temp_directory_path() / "icts_wrapper_group_fence_test.def";
+  auto pattern = (std::filesystem::temp_directory_path() / "icts-fence-XXXXXX").string();
+  ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+  struct TemporaryDirectory
+  {
+    std::filesystem::path path;
+    ~TemporaryDirectory()
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  } directory{pattern};
+  const auto def_path = directory.path / "design.def";
+  const auto lef_path = directory.path / "library.lef";
+  std::ofstream(lef_path) << R"(VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE CORE_200
+  CLASS CORE ;
+  SIZE 0.2 BY 1 ;
+END CORE_200
+MACRO CELL
+  CLASS CORE ;
+  SIZE 0.2 BY 0.2 ;
+END CELL
+END LIBRARY
+)";
   {
     std::ofstream def_file(def_path);
     def_file << "VERSION 5.8 ;\n"
                 "DESIGN group_fence_design ;\n"
                 "UNITS DISTANCE MICRONS 1000 ;\n"
                 "DIEAREA ( 0 0 ) ( 4000 4000 ) ;\n"
+                "ROW ROW_0 CORE_200 100 200 N DO 20 BY 1 STEP 200 0 ;\n"
+                "ROW ROW_1 CORE_200 100 1200 FS DO 20 BY 1 STEP 200 0 ;\n"
                 "REGIONS 1 ;\n"
                 "- blk_fence ( 200 200 ) ( 1000 1200 ) + TYPE FENCE ;\n"
                 "END REGIONS\n"
@@ -365,15 +339,9 @@ TEST_F(WrapperPlacementTestInterface, ExtractsGroupFenceMembershipFromParsedDefG
                 "END DESIGN\n";
   }
 
-  idb::IdbDefService parsed_def(&_layout);
-  idb::DefRead reader(&parsed_def);
-  const bool ok = reader.createDb(def_path.c_str());
-  std::filesystem::remove(def_path);
-  ASSERT_TRUE(ok);
-
+  ASSERT_TRUE(_db.load({lef_path}, def_path));
   icts::Wrapper def_wrapper;
-  def_wrapper.set_idb_layout(&_layout);
-  def_wrapper.set_idb_design(parsed_def.get_design());
+  def_wrapper.init(_db.source());
 
   const auto env = def_wrapper.queryClockPlacementEnvironment();
   ASSERT_TRUE(env.has_value());

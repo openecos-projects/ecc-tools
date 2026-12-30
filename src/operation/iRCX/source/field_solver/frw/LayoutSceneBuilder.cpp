@@ -11,9 +11,9 @@
 
 #include "EdgeEtchInterval.hpp"
 #include "ProcessBinding.hpp"
-#include "ircx/itf/Conductor.hpp"
-#include "ircx/itf/Table.hpp"
-#include "ircx/process/SpatialEvaluator.hpp"
+#include "ProcessConductor.hpp"
+#include "ProcessEffectType.hpp"
+#include "ProcessSpatialEvaluator.hpp"
 
 namespace ircx::field_solver {
 
@@ -185,13 +185,13 @@ bool touchesAnyRect(const GTLRectInt& r, const std::vector<GTLRectInt>& rects)
   return false;
 }
 
-bool hasCapacitiveEtchTables(const itf::Conductor* conductor)
+bool hasCapacitiveEtchTables(const ProcessConductor* conductor)
 {
   if (conductor == nullptr) {
     return false;
   }
-  for (const auto& etch : conductor->etch_tables) {
-    if (etch.effect != itf::EffectDomain::kResistance) {
+  for (const auto& etch : conductor->get_etch_table_list()) {
+    if (etch.get_effect_type() != ProcessEffectType::kResistance) {
       return true;
     }
   }
@@ -328,14 +328,14 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
 
       edge_spans.clear();
       const bool is_horiz = !edge.get_is_via() && edge.get_line_segment().get_is_horizontal();
-      const itf::Conductor* conductor =
+      const ProcessConductor* conductor =
           (!elev.is_via && active_corner != nullptr)
               ? findProcessConductor(*active_corner, database.get_layer_table(), lidx)
               : nullptr;
       const bool use_interval_profile =
           (net_etch_profile != nullptr && !elev.is_via &&
            (hasCapacitiveEtchTables(conductor) ||
-            (conductor != nullptr && conductor->thickness_polynomial.has_value())));
+            (conductor != nullptr && conductor->get_thickness_polynomial().has_value())));
 
       if (use_interval_profile && xy_scale > 0.0) {
         std::span<const EdgeEtchInterval> iv_list = net_etch_profile->get_edge_interval_list(local_idx);
@@ -357,12 +357,12 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
           double c_si = static_cast<double>(edge.get_line_segment().get_coord()) * xy_scale;
           const double lo_sp_si = iv.get_lower_spacing();
           const double hi_sp_si = iv.get_upper_spacing();
-          for (const auto& etch : conductor->etch_tables) {
-            if (etch.effect == itf::EffectDomain::kResistance) {
+          for (const auto& etch : conductor->get_etch_table_list()) {
+            if (etch.get_effect_type() == ProcessEffectType::kResistance) {
               continue;
             }
-            double lo_e = etch.table.query(w_si, lo_sp_si).value_or(0.0);
-            double hi_e = etch.table.query(w_si, hi_sp_si).value_or(0.0);
+            double lo_e = etch.get_table().query(w_si, lo_sp_si).value_or(0.0);
+            double hi_e = etch.get_table().query(w_si, hi_sp_si).value_or(0.0);
             if (lo_sp_si >= 0.0 && lo_e < -0.5 * lo_sp_si) {
               lo_e = -0.5 * lo_sp_si;
             }
@@ -379,10 +379,10 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
           const int32_t t_lo = static_cast<int32_t>(std::llround((c_si - 0.5 * w_si) / xy_scale));
           const int32_t t_hi = std::max(t_lo + 1, static_cast<int32_t>(std::llround((c_si + 0.5 * w_si) / xy_scale)));
           double iv_thick = iv.get_resistance_geometry().thickness;
-          if (conductor != nullptr && conductor->thickness_polynomial) {
+          if (conductor != nullptr && conductor->get_thickness_polynomial()) {
             const double mid_pos = 0.5 * (iv.get_start_coord() + iv.get_end_coord());
-            if (auto cap_g = process::evaluateSegmentGeometry(*conductor, iv.get_drawn_geometry(), iv.get_resistance_segment(),
-                                                     mid_pos, itf::EffectDomain::kCapacitance)) {
+            if (auto cap_g = evaluateSegmentGeometry(*conductor, iv.get_drawn_geometry(), iv.get_resistance_segment(),
+                                                     mid_pos, ProcessEffectType::kCapacitance)) {
               iv_thick = cap_g->thickness;
             }
           }

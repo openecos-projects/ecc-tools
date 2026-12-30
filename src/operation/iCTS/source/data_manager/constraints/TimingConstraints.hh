@@ -84,8 +84,6 @@ struct SdcClockDecl
   double setup_uncertainty_ns = 0.0;
   double hold_uncertainty_ns = 0.0;
 
-  std::array<std::array<double, 2U>, 2U> source_latency_ns{};
-
   auto operator==(const SdcClockDecl&) const -> bool = default;
 };
 
@@ -301,9 +299,6 @@ struct SdcClockData
   // cannot degrade the clock model. Reported once by the reader; never fatal.
   std::vector<std::string> ignored;
   std::array<double, 2U> main_slew_range{};
-
-  std::array<std::array<double, 2U>, 2U> clock_path_derate{{{1.0, 1.0}, {1.0, 1.0}}};
-  std::array<std::array<double, 2U>, 2U> data_path_derate{{{1.0, 1.0}, {1.0, 1.0}}};
 
   auto operator==(const SdcClockData&) const -> bool = default;
   [[nodiscard]] auto ok() const -> bool { return status == SdcConstraintStatusCode::kOk; }

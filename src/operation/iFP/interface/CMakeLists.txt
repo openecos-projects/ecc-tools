@@ -6,17 +6,11 @@ else()
     set(CMAKE_BUILD_TYPE "Release")
 endif()
 
-add_library(ifp_interface
-    ${IFP_INTERFACE}/FPInterface.cpp
-    ${IFP_INTERFACE}/idb/Import.cpp
-    ${IFP_INTERFACE}/idb/Export.cpp
-    ${IFP_INTERFACE}/idb/Vias.cpp
-)
+add_library(ifp_interface ${IFP_INTERFACE}/FPInterface.cpp)
 
 target_link_libraries(ifp_interface
     PRIVATE
     ifp_source
-    idm
 )
 
 target_include_directories(ifp_interface

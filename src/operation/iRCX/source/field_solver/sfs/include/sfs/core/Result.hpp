@@ -34,7 +34,6 @@ struct SolveStats {
 
   bool converged = true;
   double achieved_error = 0.0;
-  double charge_closure_error = 0.0;
   std::size_t truncated_walks = 0;
   std::uint32_t warning_flags = 0;
 

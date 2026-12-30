@@ -43,8 +43,6 @@ class DelayCache
   ~DelayCache() = default;
 
   static DelayCache& threadCache();
-  // Clear the caller now and each worker on its next threadCache() access.
-  static void invalidateAllThreads();
 
   void clear();
 

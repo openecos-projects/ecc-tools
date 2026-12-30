@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "EdgeEnvInterval.hpp"
+#include "EnvPixelGrid.hpp"
 #include "EnvTrackIdx.hpp"
 #include "EnvTypes.hpp"
 #include "LayoutData.hpp"
@@ -27,7 +28,8 @@
 
 namespace ircx {
 
-// Same-layer track indices for process and resistance queries.
+// Owns per-layer track and pixel spatial indices built from layout routing
+// layers and topology edges, exposing same-layer and cross-layer queries.
 class EnvironmentIndex
 {
  public:
@@ -37,15 +39,20 @@ class EnvironmentIndex
     int32_t search_track_num = 10;
     EnvTrackIdx prefer_track;
     EnvTrackIdx nonprefer_track;
+    EnvPixelGrid prefer_pixel;
+    EnvPixelGrid nonprefer_pixel;
   };
 
-  bool build(LayoutData& layout_data, TopoPool& topo_pool, double bucket_size_um = 5.0);
+  bool build(LayoutData& layout_data, TopoPool& topo_pool, double bucket_size_um = 5.0, int32_t cross_layer_num = 3);
 
   std::vector<EdgeEnvInterval> querySameLayerEnv(TopoEdge& edge) const;
+  std::vector<EnvLayerPixelOverlapList> queryCrossLayerPixels(const LineSegment& line_segment, int32_t base_layer_idx,
+                                                              bool is_upper_layer) const;
 
  private:
   bool addEdge(TopoEdge& edge);
 
+  int32_t _cross_layer_num = 3;
   std::map<int32_t, LayerIndex> _layers;
 };
 

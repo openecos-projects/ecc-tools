@@ -158,6 +158,7 @@ int main(int argc, char** argv)
   PathReportWriter(db, config).write(DelayType::kMax, StartEndType::kNone);
   std::ifstream report(directory / "timing_max.rpt");
   std::string text{std::istreambuf_iterator<char>(report), {}};
+  report.close();
   std::filesystem::remove_all(directory);
   require(text.find("clock uncertainty") != std::string::npos && text.find("-0.700") != std::string::npos, "report omitted the selected pair uncertainty");
 }

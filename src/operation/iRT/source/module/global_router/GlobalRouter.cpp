@@ -26,8 +26,6 @@
 #include <set>
 #include <string>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -425,222 +423,6 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
   return true;
 }
 
-bool GlobalRouter::incrementalRerouteNet(GRNet& net)
-{
-  GRTree old_tree = net.release_tree();
-  if (!isEmpty(old_tree)) {
-    net.ripupUsage(grid_graph_, params_, old_tree);
-  }
-  const auto& pins = net.get_pin_list();
-  if (pins.size() < 2) {
-    return true;
-  }
-
-  // 1. Fast pattern route if it yields zero overflow
-  GRTree candidate_tree;
-  if (buildPatternTree(net, grid_graph_, params_, candidate_tree) && !isEmpty(candidate_tree)
-      && net.getOverflow(grid_graph_, candidate_tree) <= GRParams::kEpsilon) {
-    net.commitUsage(grid_graph_, params_, candidate_tree);
-    net.set_tree(std::move(candidate_tree));
-    return true;
-  }
-
-  // 2. Real iRT 3D maze route (congestion + history + detour aware)
-  MazeCandidate candidate = buildMazeCandidate(net, params_, maze_workspace_);
-  if (candidate.built && !isEmpty(candidate.tree)) {
-    GRCommittedUsage usage;
-    finishMazeCandidate(net, params_, candidate, nullptr, nullptr, usage);
-    usage.apply(grid_graph_, params_.via_demand, 1.0);
-    net.set_tree(std::move(candidate.tree));
-    return true;
-  }
-
-  // 3. Fallback: commit pattern tree if built, otherwise direct rectilinear tree
-  if (!isEmpty(candidate_tree)) {
-    net.commitUsage(grid_graph_, params_, candidate_tree);
-    net.set_tree(std::move(candidate_tree));
-    return true;
-  }
-  GRTree direct_tree;
-  buildDirectTree(net, grid_graph_, direct_tree);
-  net.commitUsage(grid_graph_, params_, direct_tree);
-  net.set_tree(std::move(direct_tree));
-  return true;
-}
-
-void GlobalRouter::uploadGRResultPublic()
-{
-  RTDM.getDatabase().get_net_global_result_map().clear();
-  uploadGRResult();
-  RTDM.rebuildGlobalResultRTree();
-}
-
-bool GlobalRouter::routeWithPreservedGuides(const std::unordered_map<std::string, GRTree>& preserved_trees)
-{
-  params_.enable_layer_balance = false;
-  params_.trial_usage_prior = nullptr;
-  params_.trial_prior_remaining_ratio = 0.0;
-  supply_trial_.clear();
-
-  Monitor monitor;
-  RTLOG.info(Loc::current(), "Starting incremental Post-ECO GR handoff (preserved=", preserved_trees.size(), ")...");
-
-  initGridGraph();
-  analyzeSupply();
-  initNetList();
-  grid_graph_.buildStaticConnectivity();
-  refreshNetExemptEdgeSet();
-  params_.cost_weight = params_.initial_cost_weight;
-
-  auto isPreservedTreeValidForNet = [&](const GRNet& net, const GRTree& tree) -> bool {
-    const auto& pins = net.get_pin_list();
-    if (pins.size() < 2) {
-      return true;
-    }
-    const bool all_same_gcell = std::all_of(
-        pins.begin() + 1, pins.end(), [&](const GRPin& p) { return p.grid_coord == pins.front().grid_coord; });
-    if (all_same_gcell) {
-      return false;  // Let direct/pattern tree handle 1-gcell local nets cleanly
-    }
-    if (isEmpty(tree)) {
-      return false;
-    }
-    const int32_t nx = grid_graph_.getXSize();
-    const int32_t ny = grid_graph_.getYSize();
-    const int32_t bl = grid_graph_.getBottomLayerIdx();
-    const int32_t tl = grid_graph_.getTopLayerIdx();
-
-    std::unordered_map<uint64_t, std::vector<uint64_t>> adj;
-    auto addEdge = [&](uint64_t a, uint64_t b) {
-      adj[a].push_back(b);
-      adj[b].push_back(a);
-    };
-
-    for (const GRWireSegment& w : tree.wire_list) {
-      const int32_t l = w.first.get_layer_idx();
-      if (l != w.second.get_layer_idx() || l < bl || l > tl) {
-        return false;
-      }
-      int32_t x1 = w.first.get_x(), y1 = w.first.get_y();
-      int32_t x2 = w.second.get_x(), y2 = w.second.get_y();
-      if (x1 < 0 || x1 >= nx || x2 < 0 || x2 >= nx || y1 < 0 || y1 >= ny || y2 < 0 || y2 >= ny) {
-        return false;
-      }
-      if (x1 == x2 && y1 == y2) {
-        continue;
-      }
-      const bool horiz = grid_graph_.isHorizontalLayer(l);
-      if (horiz) {
-        if (y1 != y2) {
-          return false;
-        }
-        if (x1 > x2) {
-          std::swap(x1, x2);
-        }
-        for (int32_t x = x1; x < x2; ++x) {
-          addEdge(grPackCoord(x, y1, l), grPackCoord(x + 1, y1, l));
-        }
-      } else {
-        if (x1 != x2) {
-          return false;
-        }
-        if (y1 > y2) {
-          std::swap(y1, y2);
-        }
-        for (int32_t y = y1; y < y2; ++y) {
-          addEdge(grPackCoord(x1, y, l), grPackCoord(x1, y + 1, l));
-        }
-      }
-    }
-    for (const GRViaStack& v : tree.via_list) {
-      const int32_t x = v.coord.get_x();
-      const int32_t y = v.coord.get_y();
-      if (x < 0 || x >= nx || y < 0 || y >= ny || v.bottom_layer_idx < bl || v.top_layer_idx > tl
-          || v.bottom_layer_idx >= v.top_layer_idx) {
-        return false;
-      }
-      for (int32_t l = v.bottom_layer_idx; l < v.top_layer_idx; ++l) {
-        addEdge(grPackCoord(x, y, l), grPackCoord(x, y, l + 1));
-      }
-    }
-
-    // Verify all pins exist in tree AND form a single connected component
-    std::vector<uint64_t> pin_keys;
-    pin_keys.reserve(pins.size());
-    for (const GRPin& p : pins) {
-      const uint64_t k = grPackCoord(p.grid_coord.get_x(), p.grid_coord.get_y(), p.layer_idx);
-      if (adj.find(k) == adj.end()) {
-        return false;
-      }
-      pin_keys.push_back(k);
-    }
-    std::unordered_set<uint64_t> vis;
-    std::vector<uint64_t> stk = {pin_keys.front()};
-    vis.insert(pin_keys.front());
-    while (!stk.empty()) {
-      const uint64_t cur = stk.back();
-      stk.pop_back();
-      auto it = adj.find(cur);
-      if (it == adj.end()) {
-        continue;
-      }
-      for (uint64_t nxt : it->second) {
-        if (vis.insert(nxt).second) {
-          stk.push_back(nxt);
-        }
-      }
-    }
-    for (uint64_t pk : pin_keys) {
-      if (!vis.contains(pk)) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  size_t reused_cnt = 0;
-  std::vector<size_t> dirty_indices;
-  dirty_indices.reserve(net_list_.size() / 10 + 16);
-
-  for (size_t i = 0; i < net_list_.size(); ++i) {
-    GRNet& net = net_list_[i];
-    if (net.get_origin_net() != nullptr) {
-      auto it = preserved_trees.find(net.get_origin_net()->get_net_name());
-      if (it != preserved_trees.end() && isPreservedTreeValidForNet(net, it->second)) {
-        net.set_tree(it->second);
-        net.commitUsage(grid_graph_, params_, net.get_tree());
-        ++reused_cnt;
-        continue;
-      }
-    }
-    dirty_indices.push_back(i);
-  }
-
-  for (size_t idx : dirty_indices) {
-    incrementalRerouteNet(net_list_[idx]);
-  }
-  if (grid_graph_.getTotalOverflow() > GRParams::kEpsilon) {
-    mazeRerouteOverflowNets();
-  }
-  const double residual_ovf = grid_graph_.getTotalOverflow();
-  if (residual_ovf > 500.0) {
-    RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff residual overflow=", residual_ovf,
-               " exceeds 500; falling back to full GlobalRouter::route() for congestion convergence.");
-    return route();
-  }
-  if (residual_ovf > 20.0) {
-    RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff residual overflow=", residual_ovf,
-               "; running refineGR() on preserved warm-start...");
-    refineGR(grid_graph_, net_list_, params_, maze_cost_context_, maze_workspace_);
-  }
-
-  reportAndCheckRoutingOverflow();
-  uploadGRResultPublic();
-  RTLOG.info(Loc::current(), "Incremental Post-ECO GR handoff completed: reused ", reused_cnt, "/", net_list_.size(),
-             " preserved trees, rerouted ", dirty_indices.size(), " nets, overflow=", grid_graph_.getTotalOverflow(), monitor.getStatsInfo());
-  return true;
-}
-
 void GlobalRouter::initGridGraph()
 {
   Database& database = RTDM.getDatabase();
@@ -737,7 +519,22 @@ EXTLayerRect GlobalRouter::getSearchRect(const LayerCoord& first_coord, const La
 
 std::vector<LayerRect> GlobalRouter::getCrossingWireList(const EXTLayerRect& search_rect)
 {
-  return RTDM.getCrossingWireList(search_rect);
+  RoutingLayer& routing_layer = RTDM.getDatabase().get_routing_layer_list()[search_rect.get_layer_idx()];
+  const PlanarRect& real_rect = search_rect.get_real_rect();
+  int32_t layer_idx = search_rect.get_layer_idx();
+  int32_t half_wire_width = routing_layer.get_min_width() / 2;
+
+  std::vector<LayerRect> wire_list;
+  if (routing_layer.isPreferH()) {
+    for (int32_t y : RTUTIL.getScaleList(real_rect.get_ll_y(), real_rect.get_ur_y(), routing_layer.getYTrackGridList())) {
+      wire_list.emplace_back(real_rect.get_ll_x(), y - half_wire_width, real_rect.get_ur_x(), y + half_wire_width, layer_idx);
+    }
+  } else {
+    for (int32_t x : RTUTIL.getScaleList(real_rect.get_ll_x(), real_rect.get_ur_x(), routing_layer.getXTrackGridList())) {
+      wire_list.emplace_back(x - half_wire_width, real_rect.get_ll_y(), x + half_wire_width, real_rect.get_ur_y(), layer_idx);
+    }
+  }
+  return wire_list;
 }
 
 void GlobalRouter::initNetList()
@@ -1560,10 +1357,35 @@ void GlobalRouter::uploadGRResult()
     }
   }
 
-  auto& map = RTDM.getDatabase().get_net_global_result_map();
+  auto& database = RTDM.getDatabase();
+  auto& summary = database.get_summary().la_summary;
+  auto& gcell_map = database.get_gcell_map();
+  auto& via_masters = database.get_layer_via_master_list();
+  const double dbu = database.get_micron_dbu();
+  auto& map = database.get_net_global_result_map();
   auto next = map.begin();
   auto last = map.end();
   for (size_t slot = 0; slot < count; ++slot) {
+    // Count only newly routed segments, before moving each slot into the shared map.
+    for (const auto& segment : results[slot]) {
+      const auto& first = segment.get_first();
+      const auto& second = segment.get_second();
+      if (first.get_layer_idx() == second.get_layer_idx()) {
+        auto first_center = gcell_map[first.get_x()][first.get_y()].getMidPoint();
+        auto second_center = gcell_map[second.get_x()][second.get_y()].getMidPoint();
+        const double length = RTUTIL.getManhattanDistance(first_center, second_center) / dbu;
+        summary.routing_wire_length_map[first.get_layer_idx()] += length;
+        summary.total_wire_length += length;
+      } else {
+        for (int32_t layer = first.get_layer_idx(); layer < second.get_layer_idx(); ++layer) {
+          if (layer < 0 || static_cast<std::size_t>(layer) >= via_masters.size() || via_masters[layer].empty()) {
+            continue;
+          }
+          ++summary.cut_via_num_map[via_masters[layer].front().get_cut_layer_idx()];
+          ++summary.total_via_num;
+        }
+      }
+    }
     const int32_t net_idx = order[slot].first;
     while (next != map.end() && next->first < net_idx)
       ++next;
@@ -1599,78 +1421,6 @@ void GlobalRouter::reportDetourStat(const std::string& stage)
   const auto unique_end = std::unique(lengths.rbegin(), lengths.rend(), [](const auto& a, const auto& b) { return a.first == b.first; });
   const auto ordered = std::span<const std::pair<int32_t, double>>(lengths).last(unique_end - lengths.rbegin());
   DetourStat::reportLengths(ordered, RTDM.getDatabase().get_net_steiner_length_map(), RTDM.getDatabase().get_net_list(), stage);
-}
-
-bool GlobalRouter::reportAndCheckRoutingOverflow() const
-{
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-
-  double total_supply = 0.0;
-  double total_demand = 0.0;
-  double total_overflow = 0.0;
-  double max_overflow = 0.0;
-  int32_t overflow_edge_num = 0;
-
-  fort::char_table summary_table;
-  summary_table.set_cell_text_align(fort::text_align::right);
-  summary_table << fort::header << "routing"
-                << "supply"
-                << "demand"
-                << "overflow"
-                << "max_overflow"
-                << "overflow_edge" << fort::endr;
-
-  for (int32_t layer_idx = grid_graph_.getBottomLayerIdx(); layer_idx <= grid_graph_.getTopLayerIdx(); layer_idx++) {
-    GRLayerUsage layer_usage = grid_graph_.getLayerUsage(layer_idx);
-    summary_table << routing_layer_list[layer_idx].get_layer_name() << layer_usage.supply << layer_usage.demand << layer_usage.overflow
-                  << layer_usage.max_overflow << layer_usage.overflow_edge_num << fort::endr;
-    total_supply += layer_usage.supply;
-    total_demand += layer_usage.demand;
-    total_overflow += layer_usage.overflow;
-    max_overflow = std::max(max_overflow, layer_usage.max_overflow);
-    overflow_edge_num += layer_usage.overflow_edge_num;
-  }
-  summary_table << fort::header << "Total" << total_supply << total_demand << total_overflow << max_overflow << overflow_edge_num << fort::endr;
-
-  RTUTIL.printTableList({summary_table});
-  return true;
-}
-
-void GlobalRouter::reportSupplyReserve(const std::string& stage) const
-{
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-
-  double total_raw_supply = 0.0;
-  double total_blocked_demand = 0.0;
-  double total_reserved_supply = 0.0;
-  double total_usable_supply = 0.0;
-  int32_t total_reserved_edge_num = 0;
-
-  fort::char_table reserve_table;
-  reserve_table.set_cell_text_align(fort::text_align::right);
-  reserve_table << fort::header << "routing"
-                << "raw_supply"
-                << "blocked"
-                << "reserved"
-                << "usable"
-                << "reserved_edge" << fort::endr;
-
-  for (int32_t layer_idx = grid_graph_.getBottomLayerIdx(); layer_idx <= grid_graph_.getTopLayerIdx(); layer_idx++) {
-    GRLayerUsage layer_usage = grid_graph_.getLayerUsage(layer_idx);
-    reserve_table << routing_layer_list[layer_idx].get_layer_name() << layer_usage.raw_supply << layer_usage.blocked_demand << layer_usage.reserved_supply
-                  << layer_usage.supply << layer_usage.reserved_edge_num << fort::endr;
-    total_raw_supply += layer_usage.raw_supply;
-    total_blocked_demand += layer_usage.blocked_demand;
-    total_reserved_supply += layer_usage.reserved_supply;
-    total_usable_supply += layer_usage.supply;
-    total_reserved_edge_num += layer_usage.reserved_edge_num;
-  }
-  reserve_table << fort::header << "Total" << total_raw_supply << total_blocked_demand << total_reserved_supply << total_usable_supply
-                << total_reserved_edge_num << fort::endr;
-
-  RTUTIL.printTableList({reserve_table});
-  RTLOG.info(Loc::current(), stage, ": raw supply ", total_raw_supply, ", blocked ", total_blocked_demand, ", reserved ", total_reserved_supply, ", usable ",
-             total_usable_supply, ", reserved edge num ", total_reserved_edge_num);
 }
 
 bool GlobalRouter::isLayerInRange(int32_t layer_idx) const

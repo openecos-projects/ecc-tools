@@ -32,9 +32,7 @@ void PDNGenerator::buildRail(PGModel& pg_model)
   FPLOG.info(Loc::current(), "Starting...");
 
   Database& database = FPDM.getDatabase();
-  const auto& pg_rail_list = FPDM.getConfig().pg_rail_list;
-  for (size_t rail_spec_idx = 0; rail_spec_idx < pg_rail_list.size(); ++rail_spec_idx) {
-    const PGRail& pg_rail = pg_rail_list[rail_spec_idx];
+  for (PGRail& pg_rail : FPDM.getConfig().pg_rail_list) {
     RoutingLayer* routing_layer = findRoutingLayer(pg_rail.get_layer_name());
     if (routing_layer == nullptr || routing_layer->get_prefer_direction() != Direction::kHorizontal) {
       continue;
@@ -63,34 +61,16 @@ void PDNGenerator::buildRail(PGModel& pg_model)
       auto& covered = covered_by_edge[edge];
       mergePGIntervals(rows);
       mergePGIntervals(covered);
-      if (rows.empty()) {
-        continue;
-      }
-      const int32_t edge_min_x = rows.front().first;
-      const int32_t edge_max_x = rows.back().second;
       for (const auto& [low, high] : rows) {
         int32_t x = low;
         for (auto it = firstOverlappingInterval(covered, low); it != covered.end() && it->first < high; ++it) {
           if (x < it->first) {
-            const size_t before = database.get_pg_segment_list().size();
-            addLineSegment(net, routing_layer->get_name(), PGSegmentType::kFollowPin, width, x, y, it->first, y, false,
-                           static_cast<int32_t>(rail_spec_idx));
-            for (size_t k = before; k < database.get_pg_segment_list().size(); ++k) {
-              auto& seg = database.get_pg_segment_list()[k];
-              seg.mark_core_low_end(seg.has_core_low_end() && seg.get_ll_x() == edge_min_x);
-              seg.mark_core_high_end(seg.has_core_high_end() && seg.get_ur_x() == edge_max_x);
-            }
+            addLineSegment(net, routing_layer->get_name(), PGSegmentType::kFollowPin, width, x, y, it->first, y);
           }
           x = std::max(x, it->second);
         }
         if (x < high) {
-          const size_t before = database.get_pg_segment_list().size();
-          addLineSegment(net, routing_layer->get_name(), PGSegmentType::kFollowPin, width, x, y, high, y, false, static_cast<int32_t>(rail_spec_idx));
-          for (size_t k = before; k < database.get_pg_segment_list().size(); ++k) {
-            auto& seg = database.get_pg_segment_list()[k];
-            seg.mark_core_low_end(seg.has_core_low_end() && seg.get_ll_x() == edge_min_x);
-            seg.mark_core_high_end(seg.has_core_high_end() && seg.get_ur_x() == edge_max_x);
-          }
+          addLineSegment(net, routing_layer->get_name(), PGSegmentType::kFollowPin, width, x, y, high, y);
         }
       }
     }
@@ -108,13 +88,11 @@ void PDNGenerator::mergeRailSegmentList()
     return;
   }
 
-  using RailKey = std::tuple<std::string, std::string, int32_t, int32_t, int32_t>;
+  using RailKey = std::tuple<std::string, std::string, int32_t, int32_t>;
   struct RailGroup
   {
     PGSegment prototype;
     std::vector<std::pair<int32_t, int32_t>> intervals;
-    std::set<int32_t> core_low_coords;
-    std::set<int32_t> core_high_coords;
   };
   std::map<RailKey, RailGroup> groups;
   std::vector<PGSegment> merged_pg_segment_list;
@@ -124,22 +102,12 @@ void PDNGenerator::mergeRailSegmentList()
       merged_pg_segment_list.push_back(segment);
       continue;
     }
-    const RailKey key{segment.get_net_name(), segment.get_layer_name(), segment.get_width(), segment.get_start_y(), segment.get_spec_idx()};
+    const RailKey key{segment.get_net_name(), segment.get_layer_name(), segment.get_width(), segment.get_start_y()};
     auto [iter, inserted] = groups.try_emplace(key);
     if (inserted) {
       iter->second.prototype = segment;
-      iter->second.prototype.mark_core_low_end(false);
-      iter->second.prototype.mark_core_high_end(false);
     }
-    const int32_t lo = std::min(segment.get_start_x(), segment.get_end_x());
-    const int32_t hi = std::max(segment.get_start_x(), segment.get_end_x());
-    iter->second.intervals.emplace_back(lo, hi);
-    if (segment.has_core_low_end()) {
-      iter->second.core_low_coords.insert(lo);
-    }
-    if (segment.has_core_high_end()) {
-      iter->second.core_high_coords.insert(hi);
-    }
+    iter->second.intervals.emplace_back(std::min(segment.get_start_x(), segment.get_end_x()), std::max(segment.get_start_x(), segment.get_end_x()));
   }
 
   for (auto& [key, group] : groups) {
@@ -148,8 +116,6 @@ void PDNGenerator::mergeRailSegmentList()
       PGSegment merged = group.prototype;
       merged.set_start_coord(low, group.prototype.get_start_y());
       merged.set_end_coord(high, group.prototype.get_start_y());
-      merged.mark_core_low_end(group.core_low_coords.contains(low));
-      merged.mark_core_high_end(group.core_high_coords.contains(high));
       merged_pg_segment_list.push_back(merged);
     }
   }
@@ -165,9 +131,7 @@ void PDNGenerator::buildStripe(PGModel& pg_model)
   const size_t first_stripe = database.get_pg_segment_list().size();
   const int32_t grid = std::max(1, database.get_manufacture_grid());
   const Core& core = database.get_core();
-  const auto& pg_stripe_list = FPDM.getConfig().pg_stripe_list;
-  for (size_t stripe_spec_idx = 0; stripe_spec_idx < pg_stripe_list.size(); ++stripe_spec_idx) {
-    const PGStripe& pg_stripe = pg_stripe_list[stripe_spec_idx];
+  for (const PGStripe& pg_stripe : FPDM.getConfig().pg_stripe_list) {
     RoutingLayer* layer = findRoutingLayer(pg_stripe.get_layer_name());
     if (layer == nullptr) {
       continue;
@@ -208,11 +172,9 @@ void PDNGenerator::buildStripe(PGModel& pg_model)
         return;
       }
       if (horizontal) {
-        addLineSegment(net, layer->get_name(), PGSegmentType::kStripe, width, core.get_ll_x(), coord, core.get_ur_x(), coord, true,
-                       static_cast<int32_t>(stripe_spec_idx));
+        addLineSegment(net, layer->get_name(), PGSegmentType::kStripe, width, core.get_ll_x(), coord, core.get_ur_x(), coord, true);
       } else {
-        addLineSegment(net, layer->get_name(), PGSegmentType::kStripe, width, coord, core.get_ll_y(), coord, core.get_ur_y(), true,
-                       static_cast<int32_t>(stripe_spec_idx));
+        addLineSegment(net, layer->get_name(), PGSegmentType::kStripe, width, coord, core.get_ll_y(), coord, core.get_ur_y(), true);
       }
     };
 
@@ -368,8 +330,7 @@ void PDNGenerator::addUncoveredEdgeStripes(PGModel& pg_model)
     return entry->second;
   };
   int32_t added = 0;
-  for (size_t stripe_spec_idx = 0; stripe_spec_idx < config.pg_stripe_list.size(); ++stripe_spec_idx) {
-    const PGStripe& pg_stripe = config.pg_stripe_list[stripe_spec_idx];
+  for (const PGStripe& pg_stripe : config.pg_stripe_list) {
     RoutingLayer* routing_layer = findRoutingLayer(pg_stripe.get_layer_name());
     if (routing_layer == nullptr || routing_layer->get_prefer_direction() != Direction::kVertical) {
       continue;
@@ -482,8 +443,7 @@ void PDNGenerator::addUncoveredEdgeStripes(PGModel& pg_model)
         }
 
         const size_t before = segments.size();
-        addLineSegment(net_name, layer_name, PGSegmentType::kStripe, candidate_width, x, core.get_ll_y(), x, core.get_ur_y(), false,
-                       static_cast<int32_t>(stripe_spec_idx));
+        addLineSegment(net_name, layer_name, PGSegmentType::kStripe, candidate_width, x, core.get_ll_y(), x, core.get_ur_y());
         if (segments.size() == before) {
           FPLOG.warn(Loc::current(), "Uncovered ", net_name, " edge stripe on ", layer_name, " at ", (left_edge ? "left" : "right"),
                      " core edge was fully blocked by placements.");
@@ -501,7 +461,7 @@ void PDNGenerator::addUncoveredEdgeStripes(PGModel& pg_model)
 }
 
 void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y,
-                                  int32_t end_x, int32_t end_y, bool mark_macro_cut_candidates, int32_t spec_idx)
+                                  int32_t end_x, int32_t end_y, bool mark_macro_gap_candidates)
 {
   if (width <= 0 || (start_x == end_x && start_y == end_y)) {
     return;
@@ -511,15 +471,30 @@ void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, 
   std::vector<std::pair<int32_t, int32_t>> blockage_interval_list
       = getMacroBlockageIntervalList(layer_name, width, start_x, start_y, end_x, end_y, allow_perimeter_channel);
   if (blockage_interval_list.empty()) {
-    addUnblockedLineSegment(net_name, layer_name, segment_type, width, start_x, start_y, end_x, end_y, false, spec_idx, true, true);
+    addUnblockedLineSegment(net_name, layer_name, segment_type, width, start_x, start_y, end_x, end_y);
     return;
   }
 
-  const bool macro_cut_candidate = mark_macro_cut_candidates && segment_type == PGSegmentType::kStripe;
+  RoutingLayer* routing_layer = findRoutingLayer(layer_name);
+  auto inside_macro_placement_halo = [&](int32_t sx, int32_t sy, int32_t ex, int32_t ey) {
+    const PlanarRect box(std::min(sx, ex) - width / 2, std::min(sy, ey) - width / 2, std::max(sx, ex) + width / 2, std::max(sy, ey) + width / 2);
+    for (Instance* inst : _placed_macro_list) {
+      if (routing_layer != nullptr && routing_layer->get_order() > getMacroTopLayerOrder(*inst)) {
+        continue;
+      }
+      const PlanarRect& halo = inst->get_placement_halo_rect();
+      if (halo.get_ll_x() <= box.get_ll_x() && box.get_ur_x() <= halo.get_ur_x() && halo.get_ll_y() <= box.get_ll_y() && box.get_ur_y() <= halo.get_ur_y()) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   bool horizontal = start_y == end_y;
   int32_t line_begin = horizontal ? std::min(start_x, end_x) : std::min(start_y, end_y);
   int32_t line_end = horizontal ? std::max(start_x, end_x) : std::max(start_y, end_y);
   int32_t current_coord = line_begin;
+  bool has_previous_blockage = false;
   for (std::pair<int32_t, int32_t>& blockage_interval : blockage_interval_list) {
     if (blockage_interval.second <= current_coord) {
       continue;
@@ -529,10 +504,12 @@ void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, 
       const int32_t sy = horizontal ? start_y : current_coord;
       const int32_t ex = horizontal ? blockage_interval.first : start_x;
       const int32_t ey = horizontal ? start_y : blockage_interval.first;
-      addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_cut_candidate, spec_idx, current_coord == line_begin,
-                              blockage_interval.first == line_end);
+      const bool macro_gap_candidate
+          = mark_macro_gap_candidates && segment_type == PGSegmentType::kStripe && (has_previous_blockage || inside_macro_placement_halo(sx, sy, ex, ey));
+      addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_gap_candidate);
     }
     current_coord = std::max(current_coord, blockage_interval.second);
+    has_previous_blockage = true;
     if (current_coord >= line_end) {
       return;
     }
@@ -542,13 +519,13 @@ void PDNGenerator::addLineSegment(std::string net_name, std::string layer_name, 
     const int32_t sy = horizontal ? start_y : current_coord;
     const int32_t ex = horizontal ? line_end : start_x;
     const int32_t ey = horizontal ? start_y : line_end;
-    addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_cut_candidate, spec_idx, current_coord == line_begin, true);
+    const bool macro_gap_candidate = mark_macro_gap_candidates && segment_type == PGSegmentType::kStripe && inside_macro_placement_halo(sx, sy, ex, ey);
+    addUnblockedLineSegment(net_name, layer_name, segment_type, width, sx, sy, ex, ey, macro_gap_candidate);
   }
 }
 
 void PDNGenerator::addUnblockedLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x,
-                                           int32_t start_y, int32_t end_x, int32_t end_y, bool macro_cut_candidate, int32_t spec_idx, bool core_low_end,
-                                           bool core_high_end)
+                                           int32_t start_y, int32_t end_x, int32_t end_y, bool macro_gap_candidate)
 {
   if (start_x == end_x && start_y == end_y) {
     return;
@@ -561,11 +538,8 @@ void PDNGenerator::addUnblockedLineSegment(std::string net_name, std::string lay
   pg_segment.set_start_coord(start_x, start_y);
   pg_segment.set_end_coord(end_x, end_y);
   pg_segment.set_generated(true);
-  pg_segment.set_spec_idx(spec_idx);
-  pg_segment.mark_core_low_end(core_low_end);
-  pg_segment.mark_core_high_end(core_high_end);
-  if (macro_cut_candidate) {
-    pg_segment.mark_macro_cut_stripe();
+  if (macro_gap_candidate) {
+    pg_segment.mark_macro_gap_stripe();
   }
   FPDM.getDatabase().get_pg_segment_list().push_back(pg_segment);
 }
@@ -586,7 +560,7 @@ std::vector<std::pair<int32_t, int32_t>> PDNGenerator::getMacroBlockageIntervalL
     if (routing_layer != nullptr && routing_layer->get_order() > getMacroTopLayerOrder(instance)) {
       continue;
     }
-    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, layer_spacing, allow_perimeter_channel, layer_name);
+    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, layer_spacing, allow_perimeter_channel);
     if (horizontal) {
       if (line_coord + half_width <= pg_blockage_rect.get_ll_y() || pg_blockage_rect.get_ur_y() <= line_coord - half_width) {
         continue;
@@ -612,57 +586,17 @@ std::vector<std::pair<int32_t, int32_t>> PDNGenerator::getMacroBlockageIntervalL
   return blockage_interval_list;
 }
 
-PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing, bool allow_perimeter_channel, const std::string& layer_name)
+PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing, bool allow_perimeter_channel)
 {
-  Database& database = FPDM.getDatabase();
-  const PlanarRect& body = instance.get_bounding_rect();
-  PlanarRect obs_bounds = body;
-  int32_t macro_obs_spacing = 0;
-  if (!layer_name.empty()) {
-    const auto master_it = database.get_cell_master_map().find(instance.get_master_name());
-    if (master_it != database.get_cell_master_map().end()) {
-      const CellMaster& master = master_it->second;
-      bool protrudes = false;
-      for (const auto& shape : master.get_obstruction_shapes()) {
-        if (shape.get_layer_name() != layer_name) {
-          continue;
-        }
-        macro_obs_spacing = std::max(macro_obs_spacing, shape.get_obs_spacing());
-        if (shape.get_ll_x() < 0 || shape.get_ll_y() < 0 || shape.get_ur_x() > master.get_width() || shape.get_ur_y() > master.get_height()) {
-          protrudes = true;
-        }
-      }
-      if (protrudes) {
-        for (const auto& placed : FPI.getPlacedShapes(instance, master.get_obstruction_shapes())) {
-          if (placed.get_layer_name() != layer_name) {
-            continue;
-          }
-          obs_bounds.set_rect(std::min(obs_bounds.get_ll_x(), placed.get_ll_x()), std::min(obs_bounds.get_ll_y(), placed.get_ll_y()),
-                              std::max(obs_bounds.get_ur_x(), placed.get_ur_x()), std::max(obs_bounds.get_ur_y(), placed.get_ur_y()));
-        }
-      }
-    } else {
-      for (const auto& shape : instance.get_pin_shape_list()) {
-        if (shape.get_layer_name() == layer_name) {
-          macro_obs_spacing = std::max(macro_obs_spacing, shape.get_obs_spacing());
-        }
-      }
-    }
-  }
-
   PlanarRect rect = instance.get_placement_halo_rect();
-  if (macro_obs_spacing > 0) {
-    rect.set_rect(std::min(rect.get_ll_x(), obs_bounds.get_ll_x() - macro_obs_spacing),
-                  std::min(rect.get_ll_y(), obs_bounds.get_ll_y() - macro_obs_spacing),
-                  std::max(rect.get_ur_x(), obs_bounds.get_ur_x() + macro_obs_spacing),
-                  std::max(rect.get_ur_y(), obs_bounds.get_ur_y() + macro_obs_spacing));
-  }
   const Config& config = FPDM.getConfig();
   if (!allow_perimeter_channel || !config.pg_io_core_connect.enabled) {
     return rect;
   }
 
+  Database& database = FPDM.getDatabase();
   const Core& core = database.get_core();
+  const PlanarRect& body = instance.get_bounding_rect();
   auto valid_routing_halo = [](const Instance& inst) {
     const PlanarRect& b = inst.get_bounding_rect();
     const PlanarRect& r = inst.get_routing_halo_rect();
@@ -673,11 +607,11 @@ PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t laye
     return r;
   };
   PlanarRect routing_rect = valid_routing_halo(instance);
-  const int32_t spacing = std::max({0, layer_spacing, macro_obs_spacing});
-  routing_rect.set_rect(std::clamp(std::min(routing_rect.get_ll_x(), obs_bounds.get_ll_x() - spacing), rect.get_ll_x(), rect.get_ur_x()),
-                        std::clamp(std::min(routing_rect.get_ll_y(), obs_bounds.get_ll_y() - spacing), rect.get_ll_y(), rect.get_ur_y()),
-                        std::clamp(std::max(routing_rect.get_ur_x(), obs_bounds.get_ur_x() + spacing), rect.get_ll_x(), rect.get_ur_x()),
-                        std::clamp(std::max(routing_rect.get_ur_y(), obs_bounds.get_ur_y() + spacing), rect.get_ll_y(), rect.get_ur_y()));
+  const int32_t spacing = std::max(0, layer_spacing);
+  routing_rect.set_rect(std::clamp(std::min(routing_rect.get_ll_x(), body.get_ll_x() - spacing), rect.get_ll_x(), rect.get_ur_x()),
+                        std::clamp(std::min(routing_rect.get_ll_y(), body.get_ll_y() - spacing), rect.get_ll_y(), rect.get_ur_y()),
+                        std::clamp(std::max(routing_rect.get_ur_x(), body.get_ur_x() + spacing), rect.get_ll_x(), rect.get_ur_x()),
+                        std::clamp(std::max(routing_rect.get_ur_y(), body.get_ur_y() + spacing), rect.get_ll_y(), rect.get_ur_y()));
 
   const int32_t dbu = std::max(1, database.get_micron_dbu());
   const int32_t top_macro_order = getMacroTopLayerOrder(instance);
@@ -858,7 +792,7 @@ void PDNGenerator::alignStripeSegment(PGSegment& stripe_segment, const PGAlignme
       continue;
     }
 
-    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, stripe_spacing, true, stripe_segment.get_layer_name());
+    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, stripe_spacing);
     if (vertical) {
       if (stripe_segment.get_ur_x() <= pg_blockage_rect.get_ll_x() || pg_blockage_rect.get_ur_x() <= stripe_segment.get_ll_x()) {
         continue;

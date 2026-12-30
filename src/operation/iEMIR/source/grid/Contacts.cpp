@@ -14,8 +14,8 @@ namespace iemir {
 
 void connectDeviceLayerPins(const PhysicalNet& phys_net, NetGrid& net_grid)
 {
-  for (const auto& [key, conn] : phys_net.pin_connections) {
-    if (conn.has_non_device_geometry) {
+  for (const auto& [key, has_geometry] : phys_net.pin_has_geometry) {
+    if (has_geometry) {
       continue;  // Never repair a disconnected metal pin by aliasing it.
     }
     const auto contacts = net_grid.instance_nodes.find(key.instance_id);
@@ -229,8 +229,7 @@ void attachConfiguredSources(const PhysicalNet& phys_net, const WireSpatialIndex
 }
 
 void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& wire_index, const ViaSpatialIndex& via_index,
-                    NetGrid& net_grid, NetBuildScratch& scratch,
-                    const std::unordered_set<uint64_t>* skip_instances)
+                    NetGrid& net_grid, NetBuildScratch& scratch)
 {
   constexpr std::size_t kHashSetThreshold = 16;
   std::vector<std::size_t> candidates;
@@ -256,9 +255,6 @@ void attachPinNodes(const PhysicalNet& phys_net, const WireSpatialIndex& wire_in
   };
 
   for (const auto& pin : phys_net.pin_shapes) {
-    if (skip_instances != nullptr && skip_instances->contains(pin.instance_id)) {
-      continue;
-    }
     std::set<std::size_t> pin_nodes;
     wire_index.queryBox(pin.layer_id, pin.box.low_x, pin.box.low_y, pin.box.high_x, pin.box.high_y, candidates);
     for (std::size_t seg_idx : candidates) {

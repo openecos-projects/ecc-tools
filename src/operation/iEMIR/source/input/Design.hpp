@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <limits>
 #include <map>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace iemir {
@@ -35,182 +30,6 @@ struct Rect
   int32_t high_y = 0;
   bool operator==(const Rect&) const = default;
 };
-
-enum class Orient : uint8_t
-{
-  kN = 0,   // R0
-  kW,       // R90
-  kS,       // R180
-  kE,       // R270
-  kFN,      // MY
-  kFE,      // MY90
-  kFS,      // MX
-  kFW,      // MX90
-};
-
-enum class IOMasterRole : uint8_t
-{
-  kPad = 0,
-  kSpacer,
-  kCorner,
-};
-
-struct LocalPinRect
-{
-  std::string pin_name;
-  std::string layer_name;
-  int32_t layer_id = -1;
-  NetType pin_type = NetType::kPower;
-  int32_t port_index = 0;
-  Rect box;
-};
-
-struct PlacedIOInstance
-{
-  uint64_t instance_id = 0;
-  std::string instance_name;
-  std::string master_name;
-  IOMasterRole role = IOMasterRole::kPad;
-  Point origin;
-  Orient orient = Orient::kN;
-  int32_t master_width = 0;
-  int32_t master_height = 0;
-};
-
-struct PointD
-{
-  double x = 0.0;
-  double y = 0.0;
-};
-
-inline PointD transformLocalPointD(PointD local, const PlacedIOInstance& inst)
-{
-  const double w = static_cast<double>(inst.master_width);
-  const double h = static_cast<double>(inst.master_height);
-  double tx = local.x;
-  double ty = local.y;
-  switch (inst.orient) {
-    case Orient::kN:
-      tx = local.x;
-      ty = local.y;
-      break;
-    case Orient::kW:
-      tx = h - local.y;
-      ty = local.x;
-      break;
-    case Orient::kS:
-      tx = w - local.x;
-      ty = h - local.y;
-      break;
-    case Orient::kE:
-      tx = local.y;
-      ty = w - local.x;
-      break;
-    case Orient::kFN:
-      tx = w - local.x;
-      ty = local.y;
-      break;
-    case Orient::kFS:
-      tx = local.x;
-      ty = h - local.y;
-      break;
-    case Orient::kFW:
-      tx = local.y;
-      ty = local.x;
-      break;
-    case Orient::kFE:
-      tx = h - local.y;
-      ty = w - local.x;
-      break;
-  }
-  return PointD{static_cast<double>(inst.origin.x) + tx, static_cast<double>(inst.origin.y) + ty};
-}
-
-inline std::pair<int, int> transformLocalNormal(int nx, int ny, Orient orient)
-{
-  switch (orient) {
-    case Orient::kN:
-      return {nx, ny};
-    case Orient::kW:
-      return {-ny, nx};
-    case Orient::kS:
-      return {-nx, -ny};
-    case Orient::kE:
-      return {ny, -nx};
-    case Orient::kFN:
-      return {-nx, ny};
-    case Orient::kFS:
-      return {nx, -ny};
-    case Orient::kFW:
-      return {ny, nx};
-    case Orient::kFE:
-      return {-ny, -nx};
-  }
-  return {nx, ny};
-}
-
-inline Point transformLocalPoint(Point local, const PlacedIOInstance& inst)
-{
-  const int64_t x = local.x;
-  const int64_t y = local.y;
-  const int64_t w = inst.master_width;
-  const int64_t h = inst.master_height;
-  int64_t tx = x;
-  int64_t ty = y;
-  switch (inst.orient) {
-    case Orient::kN:
-      tx = x;
-      ty = y;
-      break;
-    case Orient::kW:
-      tx = h - y;
-      ty = x;
-      break;
-    case Orient::kS:
-      tx = w - x;
-      ty = h - y;
-      break;
-    case Orient::kE:
-      tx = y;
-      ty = w - x;
-      break;
-    case Orient::kFN:
-      tx = w - x;
-      ty = y;
-      break;
-    case Orient::kFS:
-      tx = x;
-      ty = h - y;
-      break;
-    case Orient::kFW:
-      tx = y;
-      ty = x;
-      break;
-    case Orient::kFE:
-      tx = h - y;
-      ty = w - x;
-      break;
-  }
-  const int64_t ox = static_cast<int64_t>(inst.origin.x) + tx;
-  const int64_t oy = static_cast<int64_t>(inst.origin.y) + ty;
-  if (ox < std::numeric_limits<int32_t>::min() || ox > std::numeric_limits<int32_t>::max()
-      || oy < std::numeric_limits<int32_t>::min() || oy > std::numeric_limits<int32_t>::max()) {
-    throw std::overflow_error("Transformed IO coordinate overflows int32_t DBU range");
-  }
-  return Point{static_cast<int32_t>(ox), static_cast<int32_t>(oy)};
-}
-
-inline Rect transformLocalRect(const Rect& local, const PlacedIOInstance& inst)
-{
-  const Point p0 = transformLocalPoint(Point{local.low_x, local.low_y}, inst);
-  const Point p1 = transformLocalPoint(Point{local.high_x, local.high_y}, inst);
-  return Rect{
-      std::min(p0.x, p1.x),
-      std::min(p0.y, p1.y),
-      std::max(p0.x, p1.x),
-      std::max(p0.y, p1.y),
-  };
-}
 
 struct WireSegment
 {
@@ -258,13 +77,6 @@ struct PinShape
   Rect box;
 };
 
-struct PGPinConnection
-{
-  bool has_non_device_geometry = false;  // Routing, cut, via, or unresolved shapes (blocks well-contact inheritance).
-  bool has_routing_metal = false;        // Explicit routing-metal pin rectangles exist in LEF.
-  bool is_pg_use = true;                 // LEF pin USE matches POWER/GROUND (false for tied-off SIGNAL pins).
-};
-
 struct PhysicalNet
 {
   std::string name;
@@ -273,7 +85,7 @@ struct PhysicalNet
   std::vector<PhysicalVia> vias;
   std::vector<PinShape> pin_shapes;
   // DEF membership is retained even for LEF device-layer pins without metal.
-  std::map<PinKey, PGPinConnection> pin_connections;
+  std::map<PinKey, bool> pin_has_geometry;
 };
 
 struct Design
@@ -282,29 +94,8 @@ struct Design
   int32_t micron_dbu = 0;
   std::unordered_map<std::string, uint64_t> instance_name_to_id;
   std::unordered_map<uint64_t, std::string> instance_id_to_name;
-  std::unordered_map<uint64_t, std::string> instance_id_to_master;
   std::map<int32_t, std::string> layer_names;
-  std::vector<PlacedIOInstance> io_instances;
-  std::map<std::string, std::vector<LocalPinRect>> io_master_pins;
   std::vector<PhysicalNet> nets;
-
-  std::string formatInstance(uint64_t instance_id) const
-  {
-    const auto name_it = instance_id_to_name.find(instance_id);
-    const auto master_it = instance_id_to_master.find(instance_id);
-    const bool has_name = name_it != instance_id_to_name.end() && !name_it->second.empty();
-    const bool has_master = master_it != instance_id_to_master.end() && !master_it->second.empty();
-    if (has_name && has_master) {
-      return name_it->second + " (id=" + std::to_string(instance_id) + ", master=" + master_it->second + ")";
-    }
-    if (has_name) {
-      return name_it->second + " (id=" + std::to_string(instance_id) + ")";
-    }
-    if (has_master) {
-      return "instance " + std::to_string(instance_id) + " (master=" + master_it->second + ")";
-    }
-    return "instance " + std::to_string(instance_id);
-  }
 
   double dbuToMicron(int32_t value) const
   {

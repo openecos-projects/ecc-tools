@@ -4,12 +4,9 @@ target_include_directories(icts_interface PUBLIC ${ICTS_INTERFACE})
 
 target_link_libraries(
   icts_interface
-  PUBLIC
-  feature_db
   PRIVATE
   icts_source
-  geometry_builder
-  idm
+  ecc_replay_capture
 )
 
 if(DEBUG_ICTS_INTERFACE)

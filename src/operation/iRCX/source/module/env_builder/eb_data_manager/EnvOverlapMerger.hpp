@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "CrossLayerOverlap.hpp"
 #include "EdgeEnvInterval.hpp"
 #include "EnvTypes.hpp"
 
@@ -26,5 +27,12 @@ namespace ircx {
 std::vector<EdgeEnvInterval> mergeTrackOverlaps(int32_t start_coord, int32_t end_coord,
                                                 const std::vector<EnvTrackOverlap>& lower_overlaps,
                                                 const std::vector<EnvTrackOverlap>& upper_overlaps);
+
+std::vector<CrossLayerOverlap> mergePixelOverlaps(int32_t start_coord, int32_t end_coord,
+                                                  const std::vector<EnvLayerPixelOverlapList>& lower_layers,
+                                                  const std::vector<EnvLayerPixelOverlapList>& upper_layers);
+
+std::vector<CrossLayerOverlap> clipCrossLayerOverlaps(const std::vector<CrossLayerOverlap>& overlaps,
+                                                      int32_t start_coord, int32_t end_coord);
 
 }  // namespace ircx

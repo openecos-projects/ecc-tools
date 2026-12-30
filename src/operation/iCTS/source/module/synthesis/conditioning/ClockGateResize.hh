@@ -15,41 +15,15 @@
 #include "FastSTA.hh"
 #include "design/ClockLayout.hh"
 #include "design/Design.hh"
-#include "synthesis/model/ClockBuildResult.hh"
 
 namespace icts {
 
 class Wrapper;
-class Config;
-class ScopedElectricalLimits;
-struct ClockPropagationArc;
-namespace clustering {
-struct ClusterSynthInput;
-struct ClusterSynthMetrics;
-struct DriverAnchorPullStats;
-}  // namespace clustering
 class ClockPlacementCache;
 struct SdcClockData;
 
 struct ClockGateResizeBaseline
 {
-  struct Branch
-  {
-    std::string instance, master, input, output, net;
-    Point<int> origin, input_offset, output_offset;
-    CellOrientation orientation;
-    bool inverted;
-    std::vector<std::string> loads;
-  };
-  struct Connection
-  {
-    std::string clock, source, net;
-    bool replaces_buffered = false;
-    bool original_electrically_illegal = false;
-    std::vector<std::string> roots;
-    std::vector<Branch> branches;
-  };
-  std::map<std::string, Connection> originals;
   std::unique_ptr<Design> design;
   ClockLayout layout;
   ScopedFastStaContext routes;
@@ -64,22 +38,6 @@ struct ClockGateHoldCheck
 class ClockGateResize
 {
  public:
-  struct Choices
-  {
-    PreexistingInstEdit edit;
-    std::vector<std::string> masters;
-  };
-
-  static auto detachSynthesizedSubtree(Design& draft, Clock& owner, Net& root) -> std::map<std::string, std::vector<std::string>>;
-  static auto restoreBaseline(Design& draft, ClockLayout& projection, const ClockGateResizeBaseline::Connection& plan) -> std::optional<std::string>;
-  static auto restoreSources(Design& draft, ClockLayout& projection, const Design& original, const Wrapper& wrapper,
-                             const std::unordered_set<std::string>& rejected, const ClockGateResizeBaseline* baseline = nullptr) -> bool;
-  static auto prepare(Design& design, Wrapper& wrapper, std::span<const ClockPropagationArc> arcs) -> std::map<std::string, Choices>;
-  static auto sizeSource(Design& design, Clock& clock, Wrapper& wrapper, ClockPlacementCache& placement, const Config& config, const FastSTA& sta,
-                         FastStaContextId context, const Choices& choices, const ScopedElectricalLimits& limits, clustering::ClusterSynthInput& input,
-                         clustering::ClusterSynthMetrics* metrics = nullptr, clustering::DriverAnchorPullStats* pulls = nullptr,
-                         ClockGateResizeBaseline* baseline = nullptr) -> std::optional<ClockBuildResult>;
-
   using RouteCertification = std::function<bool(Design&, ClockLayout&, ScopedFastStaContext&, const std::unordered_set<std::string>&)>;
   using ResizeCertification = std::function<bool(Design&, ClockLayout&, ScopedFastStaContext&, const std::unordered_set<std::string>&, bool& modified)>;
   using SupplyPrecheck = std::function<bool(std::span<const PreexistingInstEdit>)>;
@@ -89,8 +47,9 @@ class ClockGateResize
                   const std::string& clock_net_name, std::unique_ptr<Design>& retained, ClockLayout& layout, ScopedFastStaContext& reusable_routes,
                   ClockGateResizeBaseline* fallback = nullptr, ClockPlacementCache* session_placement = nullptr, const RouteCertification& certify_bypass = {},
                   const std::unordered_set<std::string>& balancing_cells = {}, const ResizeCertification& certify_resize = {},
-                  std::vector<ClockGateHoldCheck>* hold_checks = nullptr, const SupplyHeadroom& supply_headroom = {},
-                  ScopedFastStaContext incumbent_timing = {}, const SupplyPrecheck& supply_precheck = {}) -> std::size_t;
+                  std::vector<ClockGateHoldCheck>* hold_checks = nullptr, std::optional<FastStaClockPathLimits>* retained_paths = nullptr,
+                  const SupplyHeadroom& supply_headroom = {}, ScopedFastStaContext incumbent_timing = {}, const SupplyPrecheck& supply_precheck = {})
+      -> std::size_t;
 
   static auto verifyHold(FastSTA& sta, FastStaContextId source, const SdcClockData& constraints, const Design& design, const ClockLayout& layout,
                          const std::string& clock_name, const std::string& net_name, std::span<const ClockGateHoldCheck> checks,

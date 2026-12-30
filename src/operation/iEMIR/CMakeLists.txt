@@ -27,14 +27,10 @@ target_link_libraries(iemir_data_manager
 add_library(iemir_core STATIC
     ${IEMIR_SOURCE}/input/Technology.cpp
     ${IEMIR_SOURCE}/input/PowerSources.cpp
-    ${IEMIR_SOURCE}/input/SupplyBinding.cpp
     ${IEMIR_SOURCE}/input/LoadMapping.cpp
     ${IEMIR_SOURCE}/grid/SpatialIndex.cpp
     ${IEMIR_SOURCE}/grid/Geometry.cpp
     ${IEMIR_SOURCE}/grid/Contacts.cpp
-    ${IEMIR_SOURCE}/grid/IORingMaster.cpp
-    ${IEMIR_SOURCE}/grid/IORingTopology.cpp
-    ${IEMIR_SOURCE}/grid/IORingBuilder.cpp
     ${IEMIR_SOURCE}/grid/GridBuilder.cpp
     ${IEMIR_SOURCE}/analysis/IRLinearSolver.cpp
     ${IEMIR_SOURCE}/analysis/SupplyCurrent.cpp
@@ -56,10 +52,9 @@ target_link_libraries(iemir_core
         Eigen3::Eigen
 )
 
-# 3. Session orchestration, IDB extraction, canonical reports, and binary displays.
+# 3. Session orchestration, canonical reports, and binary displays.
 add_library(iemir_interface STATIC
     ${IEMIR_INTERFACE}/EMIRSession.cpp
-    ${IEMIR_SOURCE}/integration/IdbAdapter.cpp
     ${IEMIR_SOURCE}/report/RunOutput.cpp
     ${IEMIR_SOURCE}/report/TextReports.cpp
     ${IEMIR_SOURCE}/report/Diagnostics.cpp
@@ -75,11 +70,9 @@ target_include_directories(iemir_interface
 )
 target_link_libraries(iemir_interface
     PRIVATE
-        ecos_diag
         iemir_core
-        idm
-        geometry_data
         OpenMP::OpenMP_CXX
+        ecc_replay_capture
 )
 
 if(BUILD_TESTING)

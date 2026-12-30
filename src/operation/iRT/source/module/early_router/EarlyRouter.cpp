@@ -95,7 +95,7 @@ void EarlyRouter::destroyInst()
 
 // function
 
-void EarlyRouter::route(std::map<std::string, std::any> config_map)
+EarlyRouteCongestionGrid EarlyRouter::route(std::map<std::string, std::any> config_map)
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
@@ -172,6 +172,66 @@ void EarlyRouter::route(std::map<std::string, std::any> config_map)
   }
   uploadERModel(er_model);
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  EarlyRouteCongestionGrid grid;
+  if (er_model.get_er_com_param().get_stage() < ERStage::kEgr2D) {
+    return grid;
+  }
+  const auto& gcells = RTDM.getDatabase().get_gcell_map();
+  const auto& horizontal = er_model.get_planar_h_edge_map();
+  const auto& vertical = er_model.get_planar_v_edge_map();
+  grid.gcell_x = gcells.get_x_size();
+  grid.gcell_y = gcells.get_y_size();
+  for (int32_t x = 0; x < grid.gcell_x; ++x) {
+    grid.x_boundaries.push_back(gcells[x][0].get_ll_x());
+  }
+  grid.x_boundaries.push_back(gcells[grid.gcell_x - 1][0].get_ur_x());
+  for (int32_t y = 0; y < grid.gcell_y; ++y) {
+    grid.y_boundaries.push_back(gcells[0][y].get_ll_y());
+  }
+  grid.y_boundaries.push_back(gcells[0][grid.gcell_y - 1].get_ur_y());
+  const auto& die = RTDM.getDatabase().get_die();
+  grid.die_bounds = {die.get_real_ll_x(), die.get_real_ll_y(), die.get_real_ur_x(), die.get_real_ur_y()};
+  const EREdge boundary;
+  const auto cells = static_cast<size_t>(grid.gcell_x) * grid.gcell_y;
+  grid.supply.reserve(cells);
+  grid.demand.reserve(cells);
+  grid.overflow.reserve(cells);
+  for (int32_t y = 0; y < grid.gcell_y; ++y) {
+    for (int32_t x = 0; x < grid.gcell_x; ++x) {
+      const EREdge& h = horizontal.isInside(x, y) ? horizontal[x][y] : boundary;
+      const EREdge& v = vertical.isInside(x, y) ? vertical[x][y] : boundary;
+      grid.supply.push_back(h.get_supply() + v.get_supply());
+      grid.demand.push_back(h.get_demand() + v.get_demand());
+      grid.overflow.push_back(h.get_overflow() + v.get_overflow());
+    }
+  }
+  if (const auto option = config_map.find("-collect_egr_metrics");
+      er_model.get_er_com_param().get_stage() >= ERStage::kEgr3D && option != config_map.end()
+      && std::any_cast<bool>(option->second)) {
+    grid.reported_horizontal_overflow.resize(cells);
+    grid.reported_vertical_overflow.resize(cells);
+    for (auto& layer : RTDM.getDatabase().get_routing_layer_list()) {
+      const auto index = layer.get_layer_idx();
+      const auto& edges = layer.isPreferH() ? er_model.get_layer_h_edge_map()[index] : er_model.get_layer_v_edge_map()[index];
+      auto& overflow = layer.isPreferH() ? grid.reported_horizontal_overflow : grid.reported_vertical_overflow;
+      for (int32_t y = 0; y < edges.get_y_size(); ++y) {
+        for (int32_t x = 0; x < edges.get_x_size(); ++x) {
+          overflow[static_cast<std::size_t>(y) * grid.gcell_x + x] += getReportedOverflow(edges, x, y);
+        }
+      }
+    }
+    for (auto& entry : RTDM.getDatabase().get_net_global_result_map()) {
+      for (auto& segment : entry.second) {
+        const auto& first = segment.get_first();
+        const auto& second = segment.get_second();
+        if (first.get_layer_idx() == second.get_layer_idx()) {
+          grid.wire_length_dbu += RTUTIL.getManhattanDistance(gcells[first.get_x()][first.get_y()].getMidPoint(),
+                                                            gcells[second.get_x()][second.get_y()].getMidPoint());
+        }
+      }
+    }
+  }
+  return grid;
 }
 
 // private
@@ -411,8 +471,9 @@ std::vector<LayerCoord> EarlyRouter::getAccessCoordList(ERModel& er_model, std::
     while (ur_y % manufacture_grid != 0) {
       ur_y--;
     }
-    const auto x_track_list = RTDM.getLandingTracks(curr_layer_idx, true, ll_x, ur_x);
-    const auto y_track_list = RTDM.getLandingTracks(curr_layer_idx, false, ll_y, ur_y);
+    RoutingLayer& curr_routing_layer = routing_layer_list[curr_layer_idx];
+    std::vector<int32_t> x_track_list = RTUTIL.getScaleList(ll_x, ur_x, curr_routing_layer.getXTrackGridList());
+    std::vector<int32_t> y_track_list = RTUTIL.getScaleList(ll_y, ur_y, curr_routing_layer.getYTrackGridList());
     std::vector<int32_t> x_shape_list;
     {
       x_shape_list.emplace_back(ll_x);
@@ -463,9 +524,9 @@ std::vector<LayerCoord> EarlyRouter::getAccessCoordList(ERModel& er_model, std::
   }
   {
     PlanarRect die_valid_rect = die.get_real_rect();
-    const auto pitch = RTDM.getLayerPitch(curr_layer_idx);
-    if (RTUTIL.hasShrinkedRect(die_valid_rect, pitch)) {
-      die_valid_rect = RTUTIL.getShrinkedRect(die_valid_rect, pitch);
+    int32_t shrinked_size = RTDM.getOnlyPitch();
+    if (RTUTIL.hasShrinkedRect(die_valid_rect, shrinked_size)) {
+      die_valid_rect = RTUTIL.getShrinkedRect(die_valid_rect, shrinked_size);
     }
     std::vector<LayerCoord> new_layer_coord_list;
     for (LayerCoord& layer_coord : layer_coord_list) {
@@ -771,13 +832,33 @@ void EarlyRouter::uploadAccessPatch(ERModel& er_model)
   std::map<int32_t, PlanarRect>& layer_enclosure_map = RTDM.getDatabase().get_layer_enclosure_map();
   int32_t bottom_routing_layer_idx = RTDM.getConfig().bottom_routing_layer_idx;
   int32_t top_routing_layer_idx = RTDM.getConfig().top_routing_layer_idx;
+  int32_t only_pitch = RTDM.getOnlyPitch();
 
   for (ERNet& er_net : er_model.get_er_net_list()) {
     for (ERPin& er_pin : er_net.get_er_pin_list()) {
       PlanarCoord access_coord = er_pin.get_access_point().get_real_coord();
       int32_t curr_layer_idx = er_pin.get_access_point().get_layer_idx();
-      access_coord.set_x(RTDM.getNearestLandingTrack(curr_layer_idx, true, access_coord.get_x()));
-      access_coord.set_y(RTDM.getNearestLandingTrack(curr_layer_idx, false, access_coord.get_y()));
+      {
+        RoutingLayer& routing_layer = routing_layer_list[curr_layer_idx];
+        std::vector<int32_t> x_track_list
+            = RTUTIL.getScaleList(access_coord.get_x() - only_pitch, access_coord.get_x() + only_pitch, routing_layer.getXTrackGridList());
+        std::vector<int32_t> y_track_list
+            = RTUTIL.getScaleList(access_coord.get_y() - only_pitch, access_coord.get_y() + only_pitch, routing_layer.getYTrackGridList());
+
+        int32_t min_distance = INT_MAX;
+        PlanarCoord best_coord = access_coord;
+        for (int32_t x : x_track_list) {
+          for (int32_t y : y_track_list) {
+            PlanarCoord track_coord(x, y);
+            int32_t distance = RTUTIL.getManhattanDistance(access_coord, track_coord);
+            if (distance < min_distance) {
+              min_distance = distance;
+              best_coord = track_coord;
+            }
+          }
+        }
+        access_coord = best_coord;
+      }
       int32_t min_layer_idx = curr_layer_idx;
       int32_t max_layer_idx = curr_layer_idx;
       {
@@ -1105,7 +1186,27 @@ EXTLayerRect EarlyRouter::getSearchRect(LayerCoord& first_coord, LayerCoord& sec
 
 std::vector<LayerRect> EarlyRouter::getCrossingWireList(EXTLayerRect& search_rect)
 {
-  return RTDM.getCrossingWireList(search_rect);
+  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
+
+  RoutingLayer& routing_layer = routing_layer_list[search_rect.get_layer_idx()];
+  int32_t half_wire_width = routing_layer.get_min_width() / 2;
+
+  int32_t real_ll_x = search_rect.get_real_ll_x();
+  int32_t real_ll_y = search_rect.get_real_ll_y();
+  int32_t real_ur_x = search_rect.get_real_ur_x();
+  int32_t real_ur_y = search_rect.get_real_ur_y();
+
+  std::vector<LayerRect> wire_list;
+  if (routing_layer.isPreferH()) {
+    for (int32_t y : RTUTIL.getScaleList(real_ll_y, real_ur_y, routing_layer.getYTrackGridList())) {
+      wire_list.emplace_back(real_ll_x, y - half_wire_width, real_ur_x, y + half_wire_width, search_rect.get_layer_idx());
+    }
+  } else {
+    for (int32_t x : RTUTIL.getScaleList(real_ll_x, real_ur_x, routing_layer.getXTrackGridList())) {
+      wire_list.emplace_back(x - half_wire_width, real_ll_y, x + half_wire_width, real_ur_y, search_rect.get_layer_idx());
+    }
+  }
+  return wire_list;
 }
 
 bool EarlyRouter::isAccess(LayerRect& wire, std::vector<PlanarRect>& obs_rect_list)
@@ -1721,11 +1822,11 @@ void EarlyRouter::updateERCandidate(ERModel& er_model, ERCandidate& er_candidate
       if (!edge_map.isInside(edge_x, edge_y)) {
         RTLOG.error(Loc::current(), "The planar routing edge is outside the map!");
       }
-      EREdge* edge = &edge_map[edge_x][edge_y];
-      if (candidate_edge_set.insert(edge).second) {
-        total_overflow_cost += getEdgeCost(*edge, curr_net_idx, overflow_unit, is_path_blocked);
-      }
+      candidate_edge_set.insert(&edge_map[edge_x][edge_y]);
     }
+  }
+  for (EREdge* edge : candidate_edge_set) {
+    total_overflow_cost += getEdgeCost(*edge, curr_net_idx, overflow_unit, is_path_blocked);
   }
   er_candidate.set_total_wire_length(total_wire_length);
   er_candidate.set_is_path_blocked(is_path_blocked);
@@ -2330,13 +2431,18 @@ void EarlyRouter::routeERPanel(ERModel& er_model, ERPanel& er_panel)
       RTUTIL.swapByCMP(ll_rect, ur_rect, [](PlanarRect& a, PlanarRect& b) { return CmpPlanarCoordByXASC()(a.getMidPoint(), b.getMidPoint()); });
       std::vector<int32_t> ll_scale_list = RTUTIL.getScaleList(ll_rect.get_ll_x(), ll_rect.get_ur_x(), x_track_grid_list);
       std::vector<int32_t> ur_scale_list = RTUTIL.getScaleList(ur_rect.get_ll_x(), ur_rect.get_ur_x(), x_track_grid_list);
-      const auto endpoints = RTUTIL.getTrackEndpoints(ll_scale_list, ur_scale_list);
-      if (!endpoints)
-        continue;
-      const auto [ll_x, ur_x] = *endpoints;
+      auto ll_iter = ll_scale_list.rbegin();
+      auto ur_iter = ur_scale_list.begin();
+      while (ll_iter != ll_scale_list.rend() && ur_iter != ur_scale_list.end()) {
+        if (*ll_iter != *ur_iter) {
+          break;
+        }
+        ++ll_iter;
+        ++ur_iter;
+      }
+      int32_t ll_x = *ll_iter;
+      int32_t ur_x = *ur_iter;
       std::vector<int32_t> scale_list = RTUTIL.getScaleList(ll_rect.get_ll_y(), ll_rect.get_ur_y(), y_track_grid_list);
-      if (scale_list.empty())
-        continue;
       int32_t y = scale_list[ll_x % scale_list.size()];
       er_panel.get_net_detailed_result_map()[net_idx].emplace_back(LayerCoord(ll_x, y, layer_idx), LayerCoord(ur_x, y, layer_idx));
 
@@ -2344,13 +2450,18 @@ void EarlyRouter::routeERPanel(ERModel& er_model, ERPanel& er_panel)
       RTUTIL.swapByCMP(ll_rect, ur_rect, [](PlanarRect& a, PlanarRect& b) { return CmpPlanarCoordByYASC()(a.getMidPoint(), b.getMidPoint()); });
       std::vector<int32_t> ll_scale_list = RTUTIL.getScaleList(ll_rect.get_ll_y(), ll_rect.get_ur_y(), y_track_grid_list);
       std::vector<int32_t> ur_scale_list = RTUTIL.getScaleList(ur_rect.get_ll_y(), ur_rect.get_ur_y(), y_track_grid_list);
-      const auto endpoints = RTUTIL.getTrackEndpoints(ll_scale_list, ur_scale_list);
-      if (!endpoints)
-        continue;
-      const auto [ll_y, ur_y] = *endpoints;
+      auto ll_iter = ll_scale_list.rbegin();
+      auto ur_iter = ur_scale_list.begin();
+      while (ll_iter != ll_scale_list.rend() && ur_iter != ur_scale_list.end()) {
+        if (*ll_iter != *ur_iter) {
+          break;
+        }
+        ++ll_iter;
+        ++ur_iter;
+      }
+      int32_t ll_y = *ll_iter;
+      int32_t ur_y = *ur_iter;
       std::vector<int32_t> scale_list = RTUTIL.getScaleList(ll_rect.get_ll_x(), ll_rect.get_ur_x(), x_track_grid_list);
-      if (scale_list.empty())
-        continue;
       int32_t x = scale_list[ll_y % scale_list.size()];
       er_panel.get_net_detailed_result_map()[net_idx].emplace_back(LayerCoord(x, ll_y, layer_idx), LayerCoord(x, ur_y, layer_idx));
     }

@@ -26,11 +26,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <set>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -107,8 +105,7 @@ auto HasOverlappingTerminalLocation(const Router::ClockTerminal& driver_terminal
 auto LegalizeFluteLoadTerminals(const Router::ClockTerminal& driver_terminal, const std::vector<Router::ClockTerminal>& load_terminals)
     -> std::vector<Router::ClockTerminal>
 {
-  const bool driver_overlap = std::ranges::any_of(load_terminals, [&](const auto& terminal) -> auto { return terminal.location == driver_terminal.location; });
-  if (!driver_overlap) {
+  if (!HasOverlappingTerminalLocation(driver_terminal, load_terminals)) {
     return load_terminals;
   }
 
@@ -237,22 +234,10 @@ auto Router::buildRoutedClockNetTree(const Net& net) -> ClockSteinerTreeType
   const auto driver = MakeTerminal(net.get_driver());
   std::set<std::pair<int, int>> locations{{driver.location.get_x(), driver.location.get_y()}};
   std::vector<ClockTerminal> loads;
-  std::unordered_set<std::string> macro_terminal_names;
-  std::map<std::pair<int, int>, std::string> terminal_names_by_location;
   loads.reserve(net.get_loads().size());
   for (const auto* load : net.get_loads()) {
     if (load != nullptr && locations.emplace(load->get_location().get_x(), load->get_location().get_y()).second) {
-      const auto terminal = MakeTerminal(load);
-      terminal_names_by_location.emplace(std::pair{load->get_location().get_x(), load->get_location().get_y()}, terminal.name);
-      if (load->get_inst() != nullptr && load->get_inst()->is_macro_block()) {
-        macro_terminal_names.insert(terminal.name);
-      }
-      loads.push_back(terminal);
-    } else if (load != nullptr && load->get_inst() != nullptr && load->get_inst()->is_macro_block()) {
-      if (const auto found = terminal_names_by_location.find({load->get_location().get_x(), load->get_location().get_y()});
-          found != terminal_names_by_location.end()) {
-        macro_terminal_names.insert(found->second);
-      }
+      loads.push_back(MakeTerminal(load));
     }
   }
   // FastSTA attaches co-located terminals to the same route vertex. Moving
@@ -260,12 +245,7 @@ auto Router::buildRoutedClockNetTree(const Net& net) -> ClockSteinerTreeType
   const auto topology = loads.size() < 2U ? BuildClockStarTree(driver, loads) : FLUTERouter::buildTree(driver, loads);
   const bool dedicated_macro_leaf = net.get_loads().size() == 1U && net.get_loads().front() != nullptr && net.get_loads().front()->get_inst() != nullptr
                                     && net.get_loads().front()->get_inst()->is_macro_block();
-
-  const auto routed = RouteClockTree(topology, dedicated_macro_leaf);
-  if (routed.node_count() == 0U && topology.node_count() != 0U) {
-    CTSLOG.warn(Loc::current(), "Router: clock net is unroutable around the installed obstructions.");
-  }
-  return routed;
+  return RouteClockTree(topology, dedicated_macro_leaf);
 }
 
 auto Router::legalizePins(std::vector<Pin*>& movable_pins, const std::vector<Pin*>& fixed_pins, const LegalizationRegion& feasible_region,

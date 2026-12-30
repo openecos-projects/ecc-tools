@@ -30,8 +30,7 @@
 #include <string>
 #include <vector>
 
-#include "IdbDesign.h"
-#include "IdbUnits.h"
+#include "EccdbFixture.hh"
 #include "QOR.hh"
 #include "data_manager/DataManager.hh"
 #include "data_manager/design/Clock.hh"
@@ -54,12 +53,12 @@ namespace {
 class ScopedDesignReset
 {
  public:
-  ScopedDesignReset() : _idb_design(std::make_unique<idb::IdbDesign>())
+  ScopedDesignReset()
   {
     CTSDM.getWrapper().reset();
     CTSDM.getDesign().reset();
-    _idb_design->get_units()->set_microns_dbu(1000);
-    CTSDM.getWrapper().set_idb_design(_idb_design.get());
+    _database.setDbUnit(1000);
+    CTSDM.getWrapper().init(_database.source());
   }
   ~ScopedDesignReset()
   {
@@ -68,7 +67,7 @@ class ScopedDesignReset
   }
 
  private:
-  std::unique_ptr<idb::IdbDesign> _idb_design;
+  icts::test::EccdbFixture _database;
 };
 
 struct BufferPins

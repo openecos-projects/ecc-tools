@@ -5,7 +5,7 @@ target_include_directories(
   PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   PRIVATE
-  ${HOME_DATABASE}/manager/parser
+  ${HOME_DATABASE}/parsers
 )
 
 target_link_libraries(

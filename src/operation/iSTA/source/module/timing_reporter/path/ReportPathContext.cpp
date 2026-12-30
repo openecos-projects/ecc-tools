@@ -225,10 +225,8 @@ std::string ReportPathContext::getEndPointCheckText(TimingPath& path)
   return std::string(falling ? "(falling edge-triggered flip-flop clocked by " : "(rising edge-triggered flip-flop clocked by ") + clock + ")";
 }
 
-bool ReportPathContext::shouldOutputTimingPoint(TimingPath& path, TimingPathPoint& point, bool input_pins)
+bool ReportPathContext::shouldOutputTimingPoint(TimingPath& path, TimingPathPoint& point)
 {
-  if (input_pins)
-    return true;
   const auto pin = _database.network().pins().find(point.get_pin_name());
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return true;
@@ -240,17 +238,6 @@ std::string ReportPathContext::getLaunchClockEdgeText(TimingPath& path)
 {
   const auto edge = path.get_launch_clock_transition();
   return GetTransTypeName()(edge == TransType::kNone ? _database.network().launchClockTransition(path.get_start_point()) : edge);
-}
-
-PathSummary ReportPathContext::summarize(TimingPath& path)
-{
-  return {.analysis_type = path.get_analysis_type() == AnalysisType::kMax ? "setup" : "hold",
-          .check = GetTimingCheckTypeName{}(path.get_check_type()),
-          .launch_clock = path.get_clock_name(),
-          .capture_clock = path.get_capture_clock_name(),
-          .slack = path.get_slack(),
-          .arrival = path.get_path_delay(),
-          .required = path.get_required_time()};
 }
 
 std::string ReportPathContext::getClockName(TimingPath& timing_path)

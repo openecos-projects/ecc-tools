@@ -31,18 +31,7 @@
 #include <utility>
 #include <vector>
 
-#include "IdbCellMaster.h"
-#include "IdbDesign.h"
-#include "IdbInstance.h"
-#include "IdbLayer.h"
-#include "IdbLayerShape.h"
-#include "IdbLayout.h"
-#include "IdbPins.h"
-#include "IdbTerm.h"
-#include "IdbTrackGrid.h"
-#include "IdbUnits.h"
-#include "IdbViaMaster.h"
-#include "IdbVias.h"
+#include "CtsDesignSource.hh"
 #include "Wrapper.hh"
 #include "WrapperLayerCap.hh"
 #include "design/Inst.hh"
@@ -72,33 +61,6 @@ auto completeSignalRoute(const WrapperTimingNet& route, const ClockWireRect& bou
   return remaining_length == 0;
 }
 
-auto copyMetal(idb::IdbLayerShape* shape) -> std::vector<ClockWireRect>
-{
-  std::vector<ClockWireRect> result;
-  if (shape == nullptr) {
-    return result;
-  }
-  for (const auto* rect : shape->get_rect_list()) {
-    if (rect != nullptr && rect->get_low_x() < rect->get_high_x() && rect->get_low_y() < rect->get_high_y()) {
-      result.push_back({rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()});
-    }
-  }
-  return result;
-}
-
-auto layerIndex(const ClockWireTechnology& technology, const idb::IdbLayer* layer) -> std::optional<std::size_t>
-{
-  if (layer == nullptr) {
-    return std::nullopt;
-  }
-  for (std::size_t i = 0; i < technology.layers.size(); ++i) {
-    if (technology.layers[i].name == layer->get_name()) {
-      return i;
-    }
-  }
-  return std::nullopt;
-}
-
 auto metalArea(const ClockWireVia& via) -> long double
 {
   long double result = 0;
@@ -121,68 +83,21 @@ auto metalDirectionPenalty(const std::vector<ClockWireRect>& metal, const ClockW
   return result;
 }
 
-auto appendLayer(std::vector<int32_t>& result, idb::IdbLayerShape* shape) -> void
-{
-  if (shape != nullptr && shape->get_layer() != nullptr && shape->get_layer()->is_routing() && !shape->get_rect_list().empty()) {
-    result.push_back(static_cast<int32_t>(static_cast<unsigned char>(shape->get_layer()->get_id())));
-  }
-}
-
 }  // namespace
 
-auto Wrapper::appendSignalNetBounds(idb::IdbNet* net, const WrapperTimingNet* route, std::vector<ClockWireRect>& signal_bounds) const -> void
+auto Wrapper::appendSignalNetBounds(const std::string& name, const WrapperTimingNet* route, std::vector<ClockWireRect>& signal_bounds) const -> void
 {
-  if (net == nullptr || _idb2cts_net_map.contains(net) || (!net->is_signal() && net->get_connect_type() != idb::IdbConnectType::kNone)) {
+  if (!_source || _clock_net_names.contains(name))
     return;
-  }
-  ClockWireRect bounds;
-  std::size_t placed_pins = 0;
-  using Pins = std::span<idb::IdbPin* const>;
-  for (const auto pins : {Pins(net->get_instance_pin_list()->get_pin_list()), Pins(net->io_pins())}) {
-    for (auto* pin : pins) {
-      if (pin == nullptr) {
-        continue;
-      }
-      auto* coordinate = pin->get_average_coordinate();
-      const auto has_port_shape = [&] {
-        bool has_shape = false;
-        pin->visit_port_shapes([&](const idb::IdbPin::PortShape&) { has_shape = true; });
-        return has_shape;
-      };
-      if (auto* instance = pin->get_instance(); instance != nullptr) {
-        if (!instance->is_placed() && !instance->is_fixed() && !instance->is_cover()) {
-          continue;
-        }
-        if (coordinate == nullptr || !has_port_shape()) {
-          coordinate = instance->get_coordinate();
-        }
-      } else {
-        const auto* term = pin->get_term();
-        if (term == nullptr
-            || (term->get_placement_status() != idb::IdbPlacementStatus::kPlaced && term->get_placement_status() != idb::IdbPlacementStatus::kFixed
-                && term->get_placement_status() != idb::IdbPlacementStatus::kCover)) {
-          continue;
-        }
-        if (coordinate == nullptr || !has_port_shape()) {
-          coordinate = pin->get_location();
-        }
-      }
-      if (coordinate == nullptr) {
-        continue;
-      }
-      const int64_t pin_x = coordinate->get_x();
-      const int64_t pin_y = coordinate->get_y();
-      if (placed_pins++ == 0U) {
-        bounds = {pin_x, pin_y, pin_x, pin_y};
-      } else {
-        bounds = {std::min(bounds.xmin, pin_x), std::min(bounds.ymin, pin_y), std::max(bounds.xmax, pin_x), std::max(bounds.ymax, pin_y)};
-      }
-    }
-  }
+  const auto data = _source->querySignalBounds(name);
+  if (!data)
+    return;
+  const auto& bounds = data->box;
+  const auto placed_pins = data->placed;
   if (placed_pins < 2U || (bounds.xmin == bounds.xmax && bounds.ymin == bounds.ymax)) {
     return;
   }
-  if (route == nullptr || !std::cmp_equal(placed_pins, net->get_pin_number()) || !completeSignalRoute(*route, bounds, placed_pins)) {
+  if (route == nullptr || placed_pins != data->total || !completeSignalRoute(*route, bounds, placed_pins)) {
     signal_bounds.push_back(bounds);
     return;
   }
@@ -196,7 +111,7 @@ auto Wrapper::appendSignalNetBounds(idb::IdbNet* net, const WrapperTimingNet* ro
 
 auto Wrapper::collectSignalNetBounds(const WrapperTimingGraph* signal_graph) const -> std::vector<ClockWireRect>
 {
-  if (_idb_design == nullptr || _idb_design->get_net_list() == nullptr) {
+  if (!_source) {
     return {};
   }
   std::unordered_map<std::string_view, const WrapperTimingNet*> signal_routes;
@@ -207,8 +122,8 @@ auto Wrapper::collectSignalNetBounds(const WrapperTimingGraph* signal_graph) con
     }
   }
   std::vector<ClockWireRect> signal_bounds;
-  for (auto* net : _idb_design->get_net_list()->get_net_list()) {
-    const auto route = net == nullptr ? signal_routes.end() : signal_routes.find(net->get_net_name());
+  for (const auto& net : _source->querySignalNetNames()) {
+    const auto route = signal_routes.find(net);
     appendSignalNetBounds(net, route == signal_routes.end() ? nullptr : route->second, signal_bounds);
   }
   return signal_bounds;
@@ -228,7 +143,7 @@ auto Wrapper::queryClockWireOccupancy(const ClockWireTechnology& technology, con
   if (_clock_wire_occupancy && signal_graph == nullptr) {
     return *_clock_wire_occupancy;
   }
-  if (_idb_design == nullptr || _idb_layout == nullptr || _idb_design->get_net_list() == nullptr || _idb_layout->get_die() == nullptr) {
+  if (!_source) {
     return nullptr;
   }
   if (signal_graph == nullptr) {
@@ -240,11 +155,13 @@ auto Wrapper::queryClockWireOccupancy(const ClockWireTechnology& technology, con
 auto Wrapper::buildClockWireOccupancy(const ClockWireTechnology& technology, std::span<const ClockWireRect> signal_bounds) const
     -> std::shared_ptr<const ClockWireOccupancyMap>
 {
-  if (_idb_design == nullptr || _idb_layout == nullptr || _idb_design->get_net_list() == nullptr || _idb_layout->get_die() == nullptr) {
+  if (!_source) {
     return nullptr;
   }
-  auto* die = _idb_layout->get_die();
-  const ClockWireRect die_bounds{die->get_llx(), die->get_lly(), die->get_urx(), die->get_ury()};
+  const auto die = _source->queryDieBounds();
+  if (!die)
+    return nullptr;
+  const auto& die_bounds = *die;
   const auto authority = queryConfiguredSignalRoutingAuthority();
   const auto signal_anchor_order = authority.complete() ? std::optional{authority.anchor_order} : std::nullopt;
   auto obstructions = collectFixedMacroObstructions();
@@ -258,30 +175,22 @@ auto Wrapper::buildClockWireOccupancy(const ClockWireTechnology& technology, std
 
 auto Wrapper::queryClockWireTechnology(int configured_layer, const std::vector<unsigned>& clock_layers) const -> std::optional<ClockWireTechnology>
 {
-  if (_idb_layout == nullptr || _idb_layout->get_units() == nullptr || _idb_layout->get_layers() == nullptr || configured_layer <= 0) {
+  if (!_source || configured_layer <= 0)
     return std::nullopt;
-  }
   ClockWireTechnology result;
-  result.dbu_per_um = _idb_layout->get_units()->get_micron_dbu();
-  if (result.dbu_per_um <= 0) {
+  result.dbu_per_um = queryDbUnit().value_or(0);
+  auto stack = _source->queryRoutingStack();
+  auto& layers = stack.layers;
+  if (result.dbu_per_um <= 0 || static_cast<std::size_t>(configured_layer) > layers.size() || layers.size() != stack.min_width.size())
     return std::nullopt;
-  }
-  std::vector<idb::IdbLayerRouting*> layers;
-  for (auto* raw : _idb_layout->get_layers()->get_routing_layers()) {
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(raw);
-    if (layer == nullptr || layer->get_width() <= 0 || !std::isfinite(layer->get_resistance()) || layer->get_resistance() <= 0
-        || !wrapper_io::LefLayerCapacitanceOrZero(layer->get_capacitance()).has_value()
-        || !wrapper_io::LefLayerCapacitanceOrZero(layer->get_edge_capacitance()).has_value()) {
+  for (auto& layer : layers) {
+    const auto area = wrapper_io::LefLayerCapacitanceOrZero(layer.area_capacitance_pf_per_um2);
+    const auto edge = wrapper_io::LefLayerCapacitanceOrZero(layer.edge_capacitance_pf_per_um);
+    if (layer.width_dbu <= 0 || !std::isfinite(layer.sheet_resistance_ohm) || layer.sheet_resistance_ohm <= 0 || !area || !edge)
       return std::nullopt;
-    }
-    layers.push_back(layer);
+    layer.area_capacitance_pf_per_um2 = *area;
+    layer.edge_capacitance_pf_per_um = *edge;
   }
-  std::ranges::sort(layers, {}, &idb::IdbLayerRouting::get_order);
-  if (static_cast<std::size_t>(configured_layer) > layers.size()) {
-    return std::nullopt;
-  }
-  const auto lef_pitch = [](idb::IdbLayerRouting* layer) -> int32_t { return layer->is_horizontal() ? layer->get_pitch_y() : layer->get_pitch_x(); };
-  const auto lef_min_width = [](idb::IdbLayerRouting* layer) -> int32_t { return layer->get_min_width() > 0 ? layer->get_min_width() : layer->get_width(); };
   std::vector<bool> configured(layers.size(), false);
   configured[static_cast<std::size_t>(configured_layer - 1)] = true;
   for (const auto index : clock_layers) {
@@ -293,49 +202,10 @@ auto Wrapper::queryClockWireTechnology(int configured_layer, const std::vector<u
   for (std::size_t i = 0; i < layers.size(); ++i) {
     if (configured[i]) {
       first_clock_layer = std::min(first_clock_layer, i);
-      result.clock_stack_top_order = layers[i]->get_order();
+      result.clock_stack_top_order = layers[i].order;
     }
   }
-  for (auto* layer : layers) {
-    const double area_cap = wrapper_io::LefLayerCapacitanceOrZero(layer->get_capacitance()).value_or(0.0);
-    const double edge_cap = wrapper_io::LefLayerCapacitanceOrZero(layer->get_edge_capacitance()).value_or(0.0);
-    result.layers.push_back({.name = layer->get_name(),
-                             .id = static_cast<int32_t>(static_cast<unsigned char>(layer->get_id())),
-                             .order = layer->get_order(),
-                             .horizontal = layer->is_horizontal(),
-                             .width_dbu = layer->get_width(),
-                             .sheet_resistance_ohm = layer->get_resistance(),
-                             .area_capacitance_pf_per_um2 = area_cap,
-                             .edge_capacitance_pf_per_um = edge_cap,
-                             .spacing_dbu = std::nullopt,
-                             .thickness_dbu = std::nullopt,
-                             .height_dbu = std::nullopt,
-                             .tracks = {}});
-    auto& facts = result.layers.back();
-    // Compare LEF pitch across preferred tracks. DEF track grids govern
-    // placement and can be sparser than the technology pitch.
-    facts.preferred_pitch_dbu = lef_pitch(layer);
-    const auto spacing = layer->get_spacing(layer->get_width());
-    if (spacing >= 0)
-      facts.spacing_dbu = spacing;
-    if (layer->get_thickness() > 0)
-      facts.thickness_dbu = layer->get_thickness();
-    if (layer->get_height() > 0)
-      facts.height_dbu = layer->get_height();
-    for (auto* grid : layer->get_track_grid_list()) {
-      auto* track = grid == nullptr ? nullptr : grid->get_track();
-      if (track != nullptr && track->get_pitch() > 0 && grid->get_track_num() > 0) {
-        facts.tracks.push_back({track->is_track_vertical(), track->get_start(), track->get_pitch(), grid->get_track_num()});
-      }
-    }
-    for (const bool vertical : {false, true}) {
-      const auto found = std::ranges::any_of(facts.tracks, [vertical](const auto& track) -> bool { return track.vertical == vertical; });
-      const auto pitch = vertical ? layer->get_pitch_x() : layer->get_pitch_y();
-      if (!found && pitch > 0) {
-        facts.tracks.push_back({vertical, vertical ? layer->get_offset_x() : layer->get_offset_y(), pitch, std::nullopt});
-      }
-    }
-  }
+  result.layers = std::move(layers);
   // Detailed-route prediction uses the declared platform routing anchor, also used
   // by the signal RC authority. The CTS characterization layer remains separate.
   const auto authority = queryConfiguredSignalRoutingAuthority();
@@ -366,31 +236,23 @@ auto Wrapper::queryClockWireTechnology(int configured_layer, const std::vector<u
   }
   result.vias.resize(result.layers.size() - 1);
   std::vector<std::tuple<bool, bool, int, long double, std::string>> preference(result.vias.size(), {true, true, 0, 0, ""});
-  if (auto* vias = _idb_layout->get_via_list(); vias != nullptr) {
-    for (auto* via : vias->get_via_list()) {
-      auto* master = via == nullptr ? nullptr : via->get_instance();
-      if (master == nullptr || !std::isfinite(master->get_resistance()) || master->get_resistance() <= 0)
-        continue;
-      auto* bottom = master->get_bottom_layer_shape();
-      auto* top = master->get_top_layer_shape();
-      auto low = layerIndex(result, bottom == nullptr ? nullptr : bottom->get_layer());
-      auto high = layerIndex(result, top == nullptr ? nullptr : top->get_layer());
-      if (!low || !high || *high != *low + 1)
-        continue;
-      ClockWireVia value{master->get_name(), master->get_resistance(), copyMetal(bottom), copyMetal(top)};
-      if (value.bottom_metal.empty() || value.top_metal.empty())
-        continue;
-      const auto direction_penalty
-          = metalDirectionPenalty(value.bottom_metal, result.layers[*low]) + metalDirectionPenalty(value.top_metal, result.layers[*high]);
-      const auto rank = std::tuple{!master->is_default(), !master->isOneCut(), direction_penalty, metalArea(value), value.name};
-      if (!result.vias[*low] || rank < preference[*low]) {
-        result.vias[*low] = std::move(value);
-        preference[*low] = rank;
-      }
+  for (const auto& candidate : stack.vias) {
+    const auto low = candidate.bottom;
+    const auto& value = candidate.via;
+    if (low >= result.vias.size() || !std::isfinite(value.resistance_ohm) || value.resistance_ohm <= 0)
+      continue;
+    if (value.bottom_metal.empty() || value.top_metal.empty())
+      continue;
+    const auto direction_penalty
+        = metalDirectionPenalty(value.bottom_metal, result.layers[low]) + metalDirectionPenalty(value.top_metal, result.layers[low + 1]);
+    const auto rank = std::tuple{!candidate.is_default, !candidate.one_cut, direction_penalty, metalArea(value), value.name};
+    if (!result.vias[low] || rank < preference[low]) {
+      result.vias[low] = std::move(value);
+      preference[low] = rank;
     }
   }
   bool contiguous = true;
-  for (std::size_t index = 0; index < layers.size(); ++index) {
+  for (std::size_t index = 0; index < result.layers.size(); ++index) {
     auto& facts = result.layers[index];
     facts.clock_configured = configured[index];
     facts.macro_bypass_eligible = configured[index];
@@ -400,7 +262,7 @@ auto Wrapper::queryClockWireTechnology(int configured_layer, const std::vector<u
     const auto& incoming = result.vias[index - 1U];
     contiguous = contiguous && incoming && std::isfinite(incoming->resistance_ohm) && incoming->resistance_ohm > 0;
     const auto pitch = facts.preferred_pitch_dbu;
-    if (configured[index] || !contiguous || pitch <= 0 || lef_min_width(layers[index]) > pitch) {
+    if (configured[index] || !contiguous || pitch <= 0 || stack.min_width[index] > pitch) {
       continue;
     }
     const auto low_across = [&](const ClockWireRect& rect) -> int64_t { return facts.horizontal ? rect.ymin : rect.xmin; };
@@ -410,39 +272,6 @@ auto Wrapper::queryClockWireTechnology(int configured_layer, const std::vector<u
     const auto high = std::ranges::max(top, {}, high_across);
     facts.macro_bypass_eligible = high_across(high) - low_across(low) <= pitch;
   }
-  return result;
-}
-
-auto Wrapper::queryClockPinLayers(const Pin& pin) const -> std::vector<int32_t>
-{
-  const auto* instance = pin.get_inst();
-  const bool placed_port = pin.is_io() || instance == nullptr;
-  return queryPinRoutingLayers(placed_port ? std::string{} : instance->get_cell_master(), pin.get_name());
-}
-
-auto Wrapper::queryPinRoutingLayers(const std::string& master_name, const std::string& pin_name) const -> std::vector<int32_t>
-{
-  std::vector<int32_t> result;
-  if (master_name.empty()) {
-    auto* pin = _idb_design == nullptr ? nullptr : _idb_design->get_io_pin_list()->find_pin(pin_name);
-    if (pin != nullptr) {
-      pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) { appendLayer(result, port.shape); });
-    }
-  } else {
-    auto* master = _idb_layout == nullptr ? nullptr : _idb_layout->get_cell_master_list()->find_cell_master(master_name);
-    auto* term = master == nullptr ? nullptr : master->findTerm(pin_name);
-    if (term != nullptr) {
-      for (auto* port : term->get_port_list()) {
-        if (port == nullptr)
-          continue;
-        for (auto* shape : port->get_layer_shape())
-          appendLayer(result, shape);
-      }
-    }
-  }
-  std::ranges::sort(result);
-  const auto duplicates = std::ranges::unique(result);
-  result.erase(duplicates.begin(), duplicates.end());
   return result;
 }
 

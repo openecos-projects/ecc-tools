@@ -19,6 +19,7 @@
 #include "Config.hpp"
 #include "DataManager.hpp"
 #include "Database.hpp"
+#include "ECModel.hpp"
 #include "LVSHeader.hpp"
 #include "Monitor.hpp"
 
@@ -36,8 +37,6 @@ class EntityChecker
   void check();
 
  private:
-  struct ECModel;
-
   // self
   static EntityChecker* _ec_instance;
 

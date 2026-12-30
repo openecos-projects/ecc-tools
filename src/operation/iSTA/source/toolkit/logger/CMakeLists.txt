@@ -4,7 +4,6 @@ add_library(ista_logger
 
 target_link_libraries(ista_logger
     PUBLIC
-    ecos_diag
     ista_common
 )
 

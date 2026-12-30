@@ -53,6 +53,7 @@ class Database
     TimingCell* timing_cell = nullptr;    // 黑盒 -> nullptr
     TimingCellPort* cell_port = nullptr;  // 该 pin 对应的 cell port
     bool is_output_pin = false;           // == 原 isOutputPin(pin_name)
+    bool is_clock_point = false;          // 建图时的快照（ClockPropagator 之后会改写，读者请走 timing_point）
     TimingPoint* timing_point = nullptr;  // 指向 timing_point_map 内的实点（地址稳定，读到的是实时值）
   };
 

@@ -111,32 +111,37 @@ unsigned TclSetClockUncertainty::exec()
   const bool setup = getOptionOrArg("-setup")->is_set_val();
   const bool hold = getOptionOrArg("-hold")->is_set_val();
   if (hasPairSelector(*this)) {
-    if (clock_option->is_set_val()) {
-      setTclError("set_clock_uncertainty inter-clock form does not accept an object list");
+    try {
+      if (clock_option->is_set_val()) {
+        setTclError("set_clock_uncertainty inter-clock form does not accept an object list");
+        return 0;
+      }
+      if (getOptionOrArg("-rise")->is_set_val() && getOptionOrArg("-fall")->is_set_val()) {
+        setTclError("set_clock_uncertainty accepts only one of -rise and -fall");
+        return 0;
+      }
+      TimingClockUncertainty pair_uncertainty;
+      pair_uncertainty.set_from_clocks(findClockSet(database, *this, {"-from", "-rise_from", "-fall_from"}));
+      pair_uncertainty.set_to_clocks(findClockSet(database, *this, {"-to", "-rise_to", "-fall_to"}));
+      pair_uncertainty.set_from_trans_type(getTransitionType(*this, "-rise_from", "-fall_from"));
+      TransType to_trans_type = getTransitionType(*this, "-rise_to", "-fall_to");
+      if (to_trans_type == TransType::kNone && getOptionOrArg("-to")->is_set_val()) {
+        to_trans_type = getTransitionType(*this, "-rise", "-fall");
+      }
+      pair_uncertainty.set_to_trans_type(to_trans_type);
+      pair_uncertainty.set_setup(setup || !hold);
+      pair_uncertainty.set_hold(hold || !setup);
+      pair_uncertainty.set_value(uncertainty);
+      if (pair_uncertainty.get_from_clocks().empty() || pair_uncertainty.get_to_clocks().empty()) {
+        setTclError("set_clock_uncertainty requires both -from and -to clock selectors");
+        return 0;
+      }
+      database.sdc().setClockUncertainty(pair_uncertainty);
+      return 1;
+    } catch (const std::exception& error) {
+      setTclError(error.what());
       return 0;
     }
-    if (getOptionOrArg("-rise")->is_set_val() && getOptionOrArg("-fall")->is_set_val()) {
-      setTclError("set_clock_uncertainty accepts only one of -rise and -fall");
-      return 0;
-    }
-    TimingClockUncertainty pair_uncertainty;
-    pair_uncertainty.set_from_clocks(findClockSet(database, *this, {"-from", "-rise_from", "-fall_from"}));
-    pair_uncertainty.set_to_clocks(findClockSet(database, *this, {"-to", "-rise_to", "-fall_to"}));
-    pair_uncertainty.set_from_trans_type(getTransitionType(*this, "-rise_from", "-fall_from"));
-    TransType to_trans_type = getTransitionType(*this, "-rise_to", "-fall_to");
-    if (to_trans_type == TransType::kNone && getOptionOrArg("-to")->is_set_val()) {
-      to_trans_type = getTransitionType(*this, "-rise", "-fall");
-    }
-    pair_uncertainty.set_to_trans_type(to_trans_type);
-    pair_uncertainty.set_setup(setup || !hold);
-    pair_uncertainty.set_hold(hold || !setup);
-    pair_uncertainty.set_value(uncertainty);
-    if (pair_uncertainty.get_from_clocks().empty() || pair_uncertainty.get_to_clocks().empty()) {
-      setTclError("set_clock_uncertainty requires both -from and -to clock selectors");
-      return 0;
-    }
-    database.sdc().setClockUncertainty(pair_uncertainty);
-    return 1;
   }
 
   if (!clock_option->is_set_val()) {
@@ -147,21 +152,26 @@ unsigned TclSetClockUncertainty::exec()
     setTclError("set_clock_uncertainty -rise/-fall are only allowed with inter-clock -to");
     return 0;
   }
-  const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("clocks"));
-  for (const auto& [kind, name] : targets) {
-    if (kind == QueryObjectType::kClock) {
-      auto& clock = database.sdc().get_clock_map().at(name);
-      if (!hold || setup)
-        clock.set_setup_uncertainty(uncertainty);
-      if (!setup || hold)
-        clock.set_hold_uncertainty(uncertainty);
-    } else {
-      auto& value = database.sdc().clockPinConstraints()[name][""];
-      if (!hold || setup)
-        value.setup_uncertainty = uncertainty;
-      if (!setup || hold)
-        value.hold_uncertainty = uncertainty;
+  try {
+    const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("clocks"));
+    for (const auto& [kind, name] : targets) {
+      if (kind == QueryObjectType::kClock) {
+        auto& clock = database.sdc().get_clock_map().at(name);
+        if (!hold || setup)
+          clock.set_setup_uncertainty(uncertainty);
+        if (!setup || hold)
+          clock.set_hold_uncertainty(uncertainty);
+      } else {
+        auto& value = database.sdc().clockPinConstraints()[name][""];
+        if (!hold || setup)
+          value.setup_uncertainty = uncertainty;
+        if (!setup || hold)
+          value.hold_uncertainty = uncertainty;
+      }
     }
+  } catch (const std::exception& error) {
+    setTclError(error.what());
+    return 0;
   }
   return 1;
 }

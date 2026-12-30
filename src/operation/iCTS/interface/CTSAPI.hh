@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -32,6 +33,10 @@
 #include "CTSStatus.hh"
 
 namespace icts {
+
+struct QorSummary;
+
+class CtsDesignSource;
 
 #define CTS_API_INST (icts::CTSAPI::getInst())
 
@@ -54,6 +59,10 @@ struct CTSTimingClock
   double max_insertion_latency_ns = 0.0;
   double mean_insertion_latency_ns = 0.0;
   bool target_met = false;
+  std::size_t leaf_sink_count = 0U;
+  std::size_t gate_input_count = 0U;
+  double leaf_skew_ns = 0.0;
+  bool leaf_target_met = false;
 };
 
 struct CTSClockTimingResult
@@ -154,13 +163,20 @@ class CTSAPI
   static auto report(const std::string& save_dir) -> CTSStatus;
 
   // Lifecycle API
+  // A source and its Liberty data stay fixed for one CTS session. Replacing
+  // this setting while initialized affects the next init() call only.
+  auto setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void;
   static auto destroyCTS() -> CTSStatus;
+  // Destroy transient CTS state and release the configured input source.
+  static auto abortCTS() -> CTSStatus;
   static auto init(const std::string& config_file, const std::string& work_dir = "") -> CTSStatus;
   static auto lastStatus() -> CTSStatus;
   static auto lastStatusSnapshot() -> CTSStatusSnapshot;
   static auto initDiagnostics() -> std::vector<std::string>;
 
   // Feature API
+  static auto outputSummary() -> QorSummary;
+  static auto outputClockTiming() -> std::vector<CTSTimingClock>;
   static auto outputSummaryResult() -> CTSSummaryResult;
   static auto outputClockTimingResult() -> CTSClockTimingResult;
   static auto outputClockGraph() -> CTSClockGraphResult;
@@ -174,11 +190,13 @@ class CTSAPI
   ~CTSAPI();
 
   auto setLastStatus(CTSStatus status) -> CTSStatus;
+
   auto setLifecycleStatus(CTSStatus status) -> CTSStatus;
 
   mutable std::mutex _status_mutex;
   CTSStatus _last_status;
   std::vector<std::string> _init_diagnostics;
+  std::shared_ptr<CtsDesignSource> _design_source;
   bool _initialized = false;
 };
 

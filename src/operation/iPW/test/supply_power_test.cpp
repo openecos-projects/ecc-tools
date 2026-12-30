@@ -24,7 +24,6 @@
 #include "PWInterface.hpp"
 #include "SupplyPower.hpp"
 #include "Utility.hpp"
-#include "idm.h"
 
 namespace {
 
@@ -126,7 +125,6 @@ TEST_F(SupplyPowerTest, LibertyRailsDriveVoltageAndPerRailLeakageExport)
 class PeakSupplyTest : public SupplyPowerTest
 {
  protected:
-  std::string previous_vcd_path;
 
   void SetUp() override
   {
@@ -172,8 +170,7 @@ class PeakSupplyTest : public SupplyPowerTest
     })");
     ipw::DelayCalculator::initInst();
     ipw::LogicExpression::invalidateThreadBddCache();
-    previous_vcd_path = dmInst->get_config().get_vcd_path();
-    dmInst->get_config().set_vcd_path((directory / "activity.vcd").string());
+    PWI.setPowerInputs({.vcd_path = (directory / "activity.vcd").string()});
     PWDM.getConfig().pr_temp_directory_path = directory.string() + "/";
     PWDM.getConfig().include_initial_x_transitions = false;
     auto& database = PWDM.getDatabase();
@@ -183,7 +180,7 @@ class PeakSupplyTest : public SupplyPowerTest
 
   void TearDown() override
   {
-    dmInst->get_config().set_vcd_path(previous_vcd_path);
+    PWI.setPowerInputs({});
     ipw::DelayCalculator::destroyInst();
     SupplyPowerTest::TearDown();
   }
@@ -216,12 +213,16 @@ class PeakSupplyTest : public SupplyPowerTest
                                                  "$upscope $end\n$enddefinitions $end\n#0\n0!\n#1\n1!\n#9\n0!\n#10\n";
   }
 
-  std::vector<iemir::InstancePowerRecord> readExport(const ecc::PowerDataset& data, std::size_t index = 0)
+  std::vector<iemir::InstancePowerRecord> readExport(
+      const ecc::PowerDataset& data,
+      std::size_t index = 0,
+      const std::map<std::string, std::string>& returns = {}
+  )
   {
     const auto windows = iemir::InstancePowerReader::readWindowIndex(data.path.string());
     EXPECT_EQ(windows.size(), data.window_count);
     EXPECT_EQ(windows.at(index).mode, data.mode);
-    return iemir::InstancePowerReader::read(data.path.string(), windows.at(index));
+    return iemir::InstancePowerReader::read(data.path.string(), windows.at(index), returns);
   }
 };
 
@@ -386,7 +387,7 @@ TEST_F(PeakSupplyTest, WindowExportPreservesSimultaneousLoadsAndSkipsPartialTail
   }
 }
 
-TEST_F(PeakSupplyTest, SingleSupplyWithTwoGroundsLeavesReturnBlankForNetBinding)
+TEST_F(PeakSupplyTest, SingleSupplyWithTwoGroundsRequiresAnExplicitReturn)
 {
   addInstance("io", "SINGLE");
   addInstance("macro", "MACRO");
@@ -397,10 +398,11 @@ TEST_F(PeakSupplyTest, SingleSupplyWithTwoGroundsLeavesReturnBlankForNetBinding)
   // The second worker gets no complete window.
   PWDM.getConfig().thread_number = 2;
   const auto power = PWI.runPW(ecc::PowerMode::kWindowed, 10);
-  const auto rows = readExport(power);
+  EXPECT_THROW(readExport(power), std::runtime_error);
+  const auto rows = readExport(power, 0, {{"VC", "GC"}});
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0].power_pin, "VC");
-  EXPECT_TRUE(rows[0].ground_pin.empty());
+  EXPECT_EQ(rows[0].ground_pin, "GC");
   EXPECT_DOUBLE_EQ(rows[0].voltage, 1.2);
   EXPECT_NEAR(rows[0].leakage_power, 0.001, 1E-15);
   EXPECT_NEAR(rows[0].averageCurrent(), 0.001 / 1.2, 1E-15);
@@ -532,6 +534,22 @@ TEST_F(SupplyPowerTest, InvalidGeometryDestinationPreservesDisplays)
   EXPECT_TRUE(std::filesystem::exists(directory / "total-power.gdisplay"));
 }
 
+TEST_F(SupplyPowerTest, AttributeGroundReferencedPowerToItsSupply)
+{
+  ipw::TimingCell cell;
+  ipw::wrapLibertySupplies(cell, *library->findCell("PAD"));
+  cell.get_port_map()["C"].set_related_power_pin("VC");
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GC", "C"), "VC");
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GI"), "VI");
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "unknown", "C"), std::runtime_error);
+
+  cell.get_power_supplies().at("VI").ground_pin = "GC";
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GC", "C"), "VC");
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "GC"), std::runtime_error);
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "GI", "C"), std::runtime_error);
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "VI", "C"), "VI");
+}
+
 TEST_F(SupplyPowerTest, RejectMissingVoltageAndPreserveUnknownGround)
 {
   auto* raw = library->findCell("PAD");
@@ -542,26 +560,6 @@ TEST_F(SupplyPowerTest, RejectMissingVoltageAndPreserveUnknownGround)
   raw->get_cell_ports().front()->set_related_ground_pin("");
   ipw::wrapLibertySupplies(cell, *raw);
   EXPECT_TRUE(cell.get_power_supplies().at("VC").ground_pin.empty());
-
-  // Conflicting explicit related_ground_pin values for the same power pin must throw
-  // instead of silently collapsing to an unspecified return.
-  raw->get_cell_ports().front()->set_related_ground_pin("GC");
-  raw->get_cell_ports().back()->set_related_power_pin("VC");
-  raw->get_cell_ports().back()->set_related_ground_pin("GI");
-  ipw::TimingCell conflict_cell;
-  EXPECT_THROW(ipw::wrapLibertySupplies(conflict_cell, *raw), std::runtime_error);
-
-  // Even when a port omits related_power_pin on a single-power cell, its related_ground_pin
-  // still applies to that sole supply and conflicts with any other port's ground pin.
-  raw->get_supply_pins().erase("VI");
-  raw->get_cell_ports().back()->set_related_power_pin("");
-  ipw::TimingCell implicit_conflict_cell;
-  EXPECT_THROW(ipw::wrapLibertySupplies(implicit_conflict_cell, *raw), std::runtime_error);
-
-  raw->get_cell_ports().front()->set_related_ground_pin("");
-  ipw::TimingCell implicit_single_ground;
-  ipw::wrapLibertySupplies(implicit_single_ground, *raw);
-  EXPECT_EQ(implicit_single_ground.get_power_supplies().at("VC").ground_pin, "GI");
 }
 
 TEST_F(SupplyPowerTest, VoltageUnitsAndPortMetadataSurviveMovesAndBusInheritance)
@@ -921,243 +919,6 @@ TEST_F(GroundPowerTest, RejectNonzeroUnmatchedPwellLeakage)
   auto* raw = library->findCell("INV");
   ASSERT_NE(raw, nullptr);
   EXPECT_THROW(PWI.wrapTimingCell(raw), std::runtime_error);
-}
-
-struct LibertyUnits
-{
-  std::string capacitance;
-  std::string voltage;
-  double units_per_volt;
-  double units_per_pj;
-};
-
-class LibertyUnitsTest : public SupplyPowerTest, public testing::WithParamInterface<LibertyUnits>
-{
- protected:
-  void SetUp() override
-  {
-    const auto& units = GetParam();
-    std::ostringstream lib;
-    lib << "library(units) { time_unit : \"1ns\"; capacitive_load_unit(1, " << units.capacitance << ");\n"
-        << "voltage_unit : \"" << units.voltage << "\"; nom_voltage : " << 1.2 * units.units_per_volt << ";\n"
-        << "cell(GATE) { pin(A) { direction : input; internal_power() {\n"
-        << "rise_power(scalar) { values(\"" << 2.0 * units.units_per_pj << "\"); }\n"
-        << "fall_power(scalar) { values(\"" << 4.0 * units.units_per_pj << "\"); } } } } }\n";
-    setUpWithLibrary(lib.str());
-    ipw::DelayCalculator::initInst();
-  }
-
-  void TearDown() override
-  {
-    ipw::DelayCalculator::destroyInst();
-    SupplyPowerTest::TearDown();
-  }
-};
-
-TEST_P(LibertyUnitsTest, InternalPowerDoesNotDependOnLibraryUnits)
-{
-  auto* raw = library->findCell("GATE");
-  ASSERT_NE(raw, nullptr);
-  // Shared with the clock tree power estimate.
-  EXPECT_NEAR(raw->convertInternalPowerTableToMwNs(2.0 * GetParam().units_per_pj), 2.0, 1E-12);
-
-  PWI.wrapTimingCell(raw);
-  auto& database = PWDM.getDatabase();
-  auto& instance = database.get_instance_map()["u"];
-  instance.set_instance_name("u");
-  instance.set_cell_name("GATE");
-  instance.get_pin_name_list().push_back("u:A");
-  auto& pin = database.get_pin_map()["u:A"];
-  pin.set_instance_name("u");
-  pin.set_pin_name("A");
-  pin.set_direction(ipw::PinDirection::kInput);
-  PWI.wrapPowerIndex();
-  auto& activity = database.getOrCreatePowerActivity(pin.get_index());
-  activity.set_is_valid(true);
-  activity.set_transition_density(0.2);
-  activity.set_static_probability(0.5);
-  PWPA.analyze();
-  EXPECT_NEAR(database.get_instance_power_list().at(0).get_power_value().get_internal_power(), 0.0006, 1E-12);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    Units,
-    LibertyUnitsTest,
-    testing::Values(
-        LibertyUnits{"pf", "1V", 1.0, 1.0},
-        LibertyUnits{"ff", "1V", 1.0, 1E3},
-        LibertyUnits{"pf", "1mV", 1E3, 1E6},
-        LibertyUnits{"ff", "100mV", 10.0, 1E5}
-    )
-);
-
-class NetworkPowerTest : public PeakSupplyTest
-{
- protected:
-  static constexpr double kPeriod = 10.0;
-  static constexpr double kClockDensity = 2.0 / kPeriod;
-  static constexpr double kDataLimit = 0.1 / kPeriod;
-
-  void SetUp() override
-  {
-    PeakSupplyTest::SetUp();
-    const auto path = directory / "network.lib";
-    std::ofstream(path) << R"(library(network) {
-      time_unit : "1ns"; capacitive_load_unit(1, pf); voltage_unit : "1V"; nom_voltage : 1.0;
-      power_lut_template(slew) { variable_1 : input_transition_time; index_1("0, 1"); }
-      cell(BUF) {
-        pin(A) { direction : input; internal_power() {
-          rise_power(slew) { index_1("0, 1"); values("1, 3"); }
-          fall_power(slew) { index_1("0, 1"); values("1, 3"); }
-        } }
-        pin(Y) { direction : output; function : "A"; timing() { related_pin : "A"; timing_sense : positive_unate;
-          cell_rise(scalar) { values("0.1"); } cell_fall(scalar) { values("0.1"); }
-          rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); }
-        } }
-      }
-      cell(PADIO) {
-        pin(I) { direction : input; }
-        pin(P) { direction : inout; function : "I"; timing() { related_pin : "I"; timing_sense : positive_unate;
-          cell_rise(scalar) { values("0.1"); } cell_fall(scalar) { values("0.1"); }
-          rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); }
-        } }
-        pin(C) { direction : output; function : "P"; timing() { related_pin : "P"; timing_sense : positive_unate;
-          cell_rise(scalar) { values("0.1"); } cell_fall(scalar) { values("0.1"); }
-          rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); }
-        } }
-      }
-    })";
-    idb::LibertyReader reader(path.c_str());
-    ASSERT_TRUE(reader.readLib());
-    ASSERT_TRUE(reader.linkLib());
-    library = reader.takeLib();
-    PWDM.getConfig().thread_number = 1;
-  }
-
-  void connect(const std::string& pin_name, const std::string& net_name, ipw::PinDirection direction)
-  {
-    auto& database = PWDM.getDatabase();
-    auto& pin = database.get_pin_map()[pin_name];
-    pin.set_direction(direction);
-    pin.set_net_name(net_name);
-    pin.set_is_port(pin_name.find(':') == std::string::npos);
-    pin.set_pin_name(pin_name.substr(pin_name.find(':') + 1));
-    database.get_net_map()[net_name].get_pin_name_list().push_back(pin_name);
-  }
-
-  void addGate(const std::string& name, const std::string& cell, const std::map<std::string, std::string>& nets)
-  {
-    PWI.wrapTimingCell(library->findCell(cell.c_str()));
-    auto& database = PWDM.getDatabase();
-    auto& instance = database.get_instance_map()[name];
-    instance.set_instance_name(name);
-    instance.set_cell_name(cell);
-    auto& ports = database.get_timing_library().get_cell_map().at(cell).get_port_map();
-    for (const auto& [port, net] : nets) {
-      const auto pin_name = name + ":" + port;
-      connect(
-          pin_name,
-          net,
-          !ports.at(port).get_is_output()  ? ipw::PinDirection::kInput
-          : ports.at(port).get_is_input() ? ipw::PinDirection::kInout
-                                          : ipw::PinDirection::kOutput
-      );
-      database.get_pin_map().at(pin_name).set_instance_name(name);
-      instance.get_pin_name_list().push_back(pin_name);
-    }
-  }
-
-  void setClock(const std::string& port)
-  {
-    auto& clock = PWDM.getDatabase().get_timing_constraint().get_clock_map()["clk"];
-    clock.set_period(kPeriod);
-    clock.get_source_list().push_back(port);
-  }
-
-  void annotate(const std::map<std::string, double>& net_density)
-  {
-    std::map<std::string, vcd::VcdSignalActivity> signals;
-    for (const auto& [net, density] : net_density) {
-      signals["top/" + net].set_transition_density(density);
-      signals["top/" + net].set_static_probability(0.5);
-    }
-    ASSERT_EQ(ipw::PowerPropagator::annotateVcdActivity(signals), signals.size());
-  }
-
-  static double density(const std::string& pin_name)
-  {
-    auto& database = PWDM.getDatabase();
-    const auto* activity = database.findPowerActivity(database.get_pin_map().at(pin_name).get_index());
-    return activity == nullptr ? 0.0 : activity->get_transition_density();
-  }
-
-  void addClockAndDataBuffers()
-  {
-    connect("clk", "clk", ipw::PinDirection::kInput);
-    connect("d", "d", ipw::PinDirection::kInput);
-    addGate("ck1", "BUF", {{"A", "clk"}, {"Y", "clk1"}});
-    addGate("ck2", "BUF", {{"A", "clk1"}, {"Y", "clk2"}});
-    addGate("data", "BUF", {{"A", "d"}, {"Y", "q"}});
-    setClock("clk");
-  }
-};
-
-TEST_F(NetworkPowerTest, PartialVcdLimitsDataButNotClockBuffers)
-{
-  addClockAndDataBuffers();
-  PWI.wrapPowerIndex();
-  annotate({{"clk", kClockDensity}, {"d", kClockDensity}});
-  PWI.runPW();
-  EXPECT_DOUBLE_EQ(density("ck1:Y"), kClockDensity);
-  EXPECT_DOUBLE_EQ(density("ck2:Y"), kClockDensity);
-  EXPECT_DOUBLE_EQ(density("data:Y"), kDataLimit);
-}
-
-TEST_F(NetworkPowerTest, BidirectionalPortDoesNotLimitClockBuffers)
-{
-  addClockAndDataBuffers();
-  connect("io", "q", ipw::PinDirection::kInout);
-  PWI.wrapPowerIndex();
-  PWI.runPW();
-  EXPECT_DOUBLE_EQ(density("ck1:Y"), kClockDensity);
-  EXPECT_DOUBLE_EQ(density("ck2:Y"), kClockDensity);
-}
-
-TEST_F(NetworkPowerTest, PadReceivingAClockStillLimitsTheDataItDrives)
-{
-  connect("io", "pad", ipw::PinDirection::kInout);
-  connect("d", "d", ipw::PinDirection::kInput);
-  addGate("pad", "PADIO", {{"I", "d"}, {"P", "pad"}, {"C", "clk1"}});
-  addGate("ck", "BUF", {{"A", "clk1"}, {"Y", "clk2"}});
-  setClock("io");
-  PWI.wrapPowerIndex();
-  annotate({{"pad", kClockDensity}, {"d", kClockDensity}});
-  PWI.runPW();
-  EXPECT_DOUBLE_EQ(density("pad:C"), kClockDensity);
-  EXPECT_DOUBLE_EQ(density("ck:Y"), kClockDensity);
-  auto& database = PWDM.getDatabase();
-  auto& driver = database.get_workspace().driver_activity_map.at(database.get_pin_map().at("pad:P").get_index());
-  EXPECT_DOUBLE_EQ(driver.get_transition_density(), kDataLimit);
-}
-
-TEST_F(NetworkPowerTest, WindowedPowerUsesDataSlews)
-{
-  addClockAndDataBuffers();
-  auto& port = PWDM.getDatabase().get_timing_constraint().get_port_constraint_map()["d"];
-  for (auto trans : {ipw::TransType::kRise, ipw::TransType::kFall}) {
-    port.set_input_transition(ipw::AnalysisType::kMax, trans, 0.5);
-    port.set_input_transition(ipw::AnalysisType::kMin, trans, 0.5);
-  }
-  PWI.wrapPowerIndex();
-  std::ofstream(directory / "activity.vcd")
-      << "$timescale 1ns $end\n$scope module top $end\n$var wire 1 ! clk $end\n$var wire 1 % d $end\n"
-         "$upscope $end\n$enddefinitions $end\n#0\n0!\n0%\n#1\n1!\n1%\n#9\n0!\n0%\n#10\n";
-  const auto rows = readExport(PWI.runPW(ecc::PowerMode::kWindowed, kPeriod));
-  const auto is_data = [](const auto& item) { return item.instance_name == "data"; };
-  const auto row = std::find_if(rows.begin(), rows.end(), is_data);
-  ASSERT_NE(row, rows.end());
-  // One rise and one fall per window, 2 pJ each at a 0.5 ns input slew.
-  EXPECT_NEAR(row->internal_power, 2.0 * 2.0 / kPeriod * 1E-3, 1E-12);
 }
 
 }  // namespace

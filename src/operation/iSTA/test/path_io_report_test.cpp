@@ -16,6 +16,7 @@
 #include "PathReportWriter.hpp"
 #include "TimingAnalyzer.hpp"
 #include "TimingJsonWriter.hpp"
+#include "json.hpp"
 using namespace ista;
 static void require(bool ok, const char* message)
 {
@@ -117,6 +118,7 @@ static void failedReceiverPath()
   TimingJsonWriter(db, config).write();
   std::ifstream input(directory / "timing_paths.json");
   std::string json((std::istreambuf_iterator<char>(input)), {});
+  input.close();
   require(json.find("\"rc_nonbounding\":true") != std::string::npos && json.find("\"rc_failed\":true") != std::string::npos,
           "reported fallback path lost failure provenance");
   std::filesystem::remove_all(directory);
@@ -208,6 +210,7 @@ static void clockPathJson()
   require(!std::filesystem::exists(directory / "timing_paths.gdisplay.tmp"), "failed timing display left a temporary file");
   std::ifstream input(directory / "timing_paths.json");
   std::string json((std::istreambuf_iterator<char>(input)), {});
+  input.close();
   require(json.find("\"launch_clock_source_pin\":\"clk\"") != std::string::npos && json.find("\"launch_clock_endpoint_pin\":\"ff:CK\"") != std::string::npos
               && json.find("\"capture_clock_source_pin\":\"clk\"") != std::string::npos
               && json.find("\"capture_clock_endpoint_pin\":\"ff:CK\"") != std::string::npos,
@@ -224,64 +227,8 @@ static void clockPathJson()
   std::filesystem::remove_all(directory);
 }
 
-static void visiblePointIncrements()
-{
-  Database db;
-  Config config;
-  const auto directory = std::filesystem::temp_directory_path() / ("ista-incr-" + std::to_string(getpid()));
-  std::filesystem::create_directories(directory);
-  config.tr_temp_directory_path = directory.string() + "/";
-  config.path_report_number = config.endpoint_path_report_number = 1;
-  TimingPath path;
-  path.set_start_point("in");
-  path.set_end_point("out");
-  path.set_analysis_type(AnalysisType::kMax);
-  path.set_launch_time(2.);
-  path.set_input_delay(1.);
-  path.set_path_delay(3.13);
-  path.set_launch_clock_transition(TransType::kRise);
-  path.set_capture_clock_transition(TransType::kRise);
-  const auto add = [&](const std::string& name, PinDirection direction, double delay, double arrival) {
-    auto& pin = db.network().pins()[name];
-    pin.set_full_name(db.strings(), name);
-    pin.set_is_port(name == "in" || name == "out");
-    pin.set_direction(direction);
-    auto& point = path.get_point_list().emplace_back();
-    point.set_pin_name(name);
-    point.set_trans_type(TransType::kRise);
-    point.set_arc_delay(delay);
-    point.set_arrival(arrival);
-  };
-  add("in", PinDirection::kInput, 0., 3.);
-  add("u:A", PinDirection::kInput, .02, 3.02);
-  add("u:Y", PinDirection::kOutput, .08, 3.10);
-  add("out", PinDirection::kOutput, .03, 3.13);
-  PathGroup group;
-  group.setName("clk");
-  group.endpointPaths()["out"].push_back(path);
-  db.pathGroups().push_back(std::move(group));
-  PathReportWriter(db, config).write(DelayType::kMax, StartEndType::kNone);
-  std::ifstream report(directory / "timing_max.rpt");
-  const std::string text{std::istreambuf_iterator<char>(report), {}};
-  require(text.find("u/A") == std::string::npos, "intermediate input pin should be hidden");
-  checkLine(text, "in (in)", 0., 3.);
-  checkLine(text, "u/Y", .10, 3.10);
-  checkLine(text, "out (out)", .03, 3.13);
-
-  config.input_pins = true;
-  PathReportWriter(db, config).write(DelayType::kMax, StartEndType::kNone);
-  std::ifstream expanded_report(directory / "timing_max.rpt");
-  const std::string expanded{std::istreambuf_iterator<char>(expanded_report), {}};
-  checkLine(expanded, "in (in)", 0., 3.);
-  checkLine(expanded, "u/A", .02, 3.02);
-  checkLine(expanded, "u/Y", .08, 3.10);
-  checkLine(expanded, "out (out)", .03, 3.13);
-  std::filesystem::remove_all(directory);
-}
-
 int main()
 {
-  visiblePointIncrements();
   failedReceiverPath();
   clockPathJson();
   for (int choice : {0, 1})
@@ -373,6 +320,7 @@ int main()
       PathReportWriter(db, config).write(DelayType::kMax, StartEndType::kNone);
       std::ifstream report(directory / "timing_max.rpt");
       std::string text{std::istreambuf_iterator<char>(report), {}};
+      report.close();
       std::filesystem::remove_all(directory);
       checkLine(text, "input external delay", in, launch + in);
       checkLine(text, "output external delay", -out, capture - out);

@@ -150,7 +150,8 @@ unsigned TclSetDrivingCell::exec()
 
   const auto port_list = resolvePinTargets(interpreter(), database, getOptionObjects("objects"), true, true);
   if (port_list.empty()) {
-    throw EmptySelection("set_driving_cell requires at least one input port");
+    setTclError("set_driving_cell requires at least one input port");
+    return 0;
   }
   for (const std::string& port_name : port_list) {
     Pin& pin = database.network().pins().at(port_name);

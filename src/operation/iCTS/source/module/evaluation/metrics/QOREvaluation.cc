@@ -82,7 +82,7 @@ auto QorEvaluation::evaluate(QorEvaluationModel& model) -> void
 
     int32_t clock_member_buffer_count = 0;
     for (auto* inst : clock->get_insts()) {
-      if (inst == nullptr || (!inst->is_buffer() && !inst->is_inverter())) {
+      if (inst == nullptr || !inst->is_buffer()) {
         continue;
       }
       ++clock_member_buffer_count;

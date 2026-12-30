@@ -3,7 +3,7 @@
 #include <cmath>
 
 namespace ircx {
-process::Result<LayerMetalShapes> collectLayoutMetal(LayoutData& layout, double scale)
+ProcessResult<LayerMetalShapes> collectLayoutMetal(LayoutData& layout, double scale)
 {
   if (!std::isfinite(scale) || scale <= 0 || layout.get_dbu_per_micron() <= 0)
     return std::string("invalid metal density layout scale or database unit");

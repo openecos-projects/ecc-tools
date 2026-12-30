@@ -23,7 +23,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -51,16 +50,6 @@ enum class Polarity
 {
   kNonInverted,
   kInverted,
-};
-
-// The terminal transition required by a sequential receiver.  This is kept
-// separate from Polarity because a falling-edge receiver still consumes the
-// original clock signal phase.
-enum class TriggerEdge : std::uint8_t
-{
-  kRise,
-  kFall,
-  kBoth,
 };
 
 // Extrema in one timing analysis, indexed by the transition at the input.
@@ -108,11 +97,8 @@ struct ClockLoad
   double slew_limit_ns = 0.0;
   double arrival_min_ns = 0.0;
   double arrival_max_ns = 0.0;
-
-  double insertion_offset_ns = 0.0;
   // Upstream phase needed to produce the intended terminal phase.
   Polarity polarity = Polarity::kNonInverted;
-  TriggerEdge trigger_edge = TriggerEdge::kRise;
   std::size_t sink_weight = 1U;
   Pin* pin = nullptr;
   const FastStaLibertyCell* receiver_cell = nullptr;
@@ -132,24 +118,6 @@ struct ClockLoad
       }
     }
     return window;
-  }
-
-  auto applyArrivalOffset(double offset_ns) -> void
-  {
-    if (!std::isfinite(offset_ns)) {
-      return;
-    }
-    insertion_offset_ns += offset_ns;
-    arrival_min_ns += offset_ns;
-    arrival_max_ns += offset_ns;
-    for (std::size_t edge = 0U; edge < late_arrivals.min_ns.size(); ++edge) {
-      if (std::isfinite(late_arrivals.min_ns[edge])) {
-        late_arrivals.min_ns[edge] += offset_ns;
-      }
-      if (std::isfinite(late_arrivals.max_ns[edge])) {
-        late_arrivals.max_ns[edge] += offset_ns;
-      }
-    }
   }
 
   [[nodiscard]] auto acceptsSlew(const std::array<double, 2U>& slew) const -> bool

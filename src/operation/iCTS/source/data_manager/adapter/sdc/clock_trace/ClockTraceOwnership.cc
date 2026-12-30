@@ -34,14 +34,12 @@
 #include <vector>
 
 #include "ClockTrace.hh"
-#include "IdbDesign.h"
-#include "IdbNet.h"
 #include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
 
 namespace icts::clock_trace {
 
-auto BuildClockDeclViews(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::map<std::string, ClockDeclView>
+auto BuildClockDeclViews(const ClockTraceNetlist& design, const SdcClockData& clock_data) -> std::map<std::string, ClockDeclView>
 {
   std::map<std::string, ClockDeclView> clock_view_by_name;
   for (const auto& clock : clock_data.clocks) {
@@ -49,9 +47,9 @@ auto BuildClockDeclViews(idb::IdbDesign* idb_design, const SdcClockData& clock_d
     view.clock_kind = ClockKindName(clock);
     view.master_clock_name = MasterClockName(clock);
     for (const auto& target : clock.targets) {
-      for (auto* net : ResolveRefNets(idb_design, target)) {
+      for (auto* net : ResolveRefNets(design, target)) {
         if (net != nullptr) {
-          view.sdc_target_net_names.insert(net->get_net_name());
+          view.sdc_target_net_names.insert(net->name);
         }
       }
     }
@@ -81,21 +79,16 @@ auto CollectTracedNetNames(const std::vector<ClockTraceRecord>& records) -> std:
   return traced_net_names;
 }
 
-auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const std::vector<ClockTraceRecord>& records,
-                                    std::size_t workers) -> std::vector<ClockTraceRecord>
+auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_lookup, const ClockTraceNetlist& design,
+                                    const std::vector<ClockTraceRecord>& records, std::size_t workers) -> std::vector<ClockTraceRecord>
 {
   std::vector<ClockTraceRecord> unowned_records;
-  auto* net_list = idb_design == nullptr ? nullptr : idb_design->get_net_list();
-  if (net_list == nullptr) {
-    return unowned_records;
-  }
-
   const auto traced_net_names = CollectTracedNetNames(records);
-  const auto& nets = net_list->get_net_list();
+  const auto& nets = design.nets();
   const auto collect = [&](std::size_t begin, std::size_t end, std::vector<ClockTraceRecord>& output) {
     for (auto index = begin; index < end; ++index) {
       auto* net = nets[index];
-      if (net == nullptr || traced_net_names.contains(net->get_net_name())) {
+      if (net == nullptr || traced_net_names.contains(net->name)) {
         continue;
       }
       const auto stats = CountDirectClockSinksForOwnership(liberty_cell_lookup, net);
@@ -104,7 +97,7 @@ auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_loo
       }
       ClockTraceRecord record;
       record.clock_name = "unowned";
-      record.net_name = net->get_net_name();
+      record.net_name = net->name;
       record.status = "warning";
       record.target_kind = TargetKind(stats);
       record.sequential_clock_sinks = stats.sequential_clock_sinks;
@@ -122,7 +115,7 @@ auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_loo
   } else {
     std::vector<std::vector<ClockTraceRecord>> shards(count);
     std::vector<std::exception_ptr> failures(count);
-#pragma omp parallel for schedule(static) num_threads(static_cast<int>(count)) if (!omp_in_parallel())
+#pragma omp parallel for schedule(static) num_threads(static_cast <int>(count)) if (!omp_in_parallel())
     for (std::ptrdiff_t shard = 0; shard < std::ssize(shards); ++shard) {
       try {
         collect(nets.size() * shard / count, nets.size() * (shard + 1U) / count, shards[shard]);

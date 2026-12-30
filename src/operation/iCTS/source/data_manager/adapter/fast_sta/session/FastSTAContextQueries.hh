@@ -41,10 +41,12 @@ auto IsNegativeClockCellArc(const FastStaContext& context, FastStaNodeId input_i
     -> bool;
 auto QueryClockElectricalScope(const FastStaContext& context) -> std::optional<FastStaClockElectricalScope>;
 auto CollectClockGraph(const FastStaContext& context, bool include_topology = true) -> std::optional<FastStaClockGraph>;
+auto ProjectClockPathLimits(const FastStaContext& context) -> FastStaClockPathLimits;
+auto ProjectClockPathLimits(const FastStaContext& context, std::string_view clock_name) -> FastStaClockPathLimits;
+auto ProjectClockPathLimits(const FastStaContext& context, std::span<const FastStaTimingRelationFact> relations) -> FastStaClockPathLimits;
 auto CollectClockPathLimits(const FastStaContext& context) -> std::optional<FastStaClockPathLimits>;
 auto ResolveClockArcCell(const FastStaContext& context, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
                          const std::string& output_port, FastStaLibertyCell& out) -> bool;
-auto ResolveClockRootCell(const FastStaContext& context, const std::string& output_pin) -> std::optional<FastStaClockRootCell>;
 auto QueryCapStatus(const FastStaContext& context, FastStaNetId net_id) -> std::optional<FastStaCapStatus>;
 auto QueryFanoutStatus(const FastStaContext& context, FastStaNetId net_id) -> std::optional<FastStaFanoutStatus>;
 auto QuerySlewStatus(const FastStaContext& context, FastStaNodeId node_id, LibertyElectricalLookup* lookup = nullptr, bool include_name = true)

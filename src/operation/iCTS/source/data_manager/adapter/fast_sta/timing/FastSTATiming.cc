@@ -248,7 +248,7 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
                                         const std::function<void(const fast_sta::LogicAnalysis&)>& before_publish, std::span<FastStaClockPathCapture> inspect,
                                         fast_sta::PendingLogicPublication* deferred, bool defer_logic_timing,
                                         const std::function<const FastStaTimingSummary*()>& reuse_logic, bool compact_trial_timing,
-                                        const std::function<bool()>& reject_clock_trial, bool require_power) -> bool
+                                        const std::function<bool()>& reject_clock_trial) -> bool
 {
   if (!dirty_region.valid) {
     return false;
@@ -312,7 +312,7 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
                   ", rss_after_trim_mib=", memory.rss_after_mb);
     }
     const auto logic_started = std::chrono::steady_clock::now();
-    auto analysis = compact_trial_timing ? AnalyzeLogic(context, {}, inspect, true, true, require_power)
+    auto analysis = compact_trial_timing ? AnalyzeLogic(context, {}, inspect, true, true)
                                          : AnalyzeLogicRegion(context, dirty_region, changed ? &*changed : nullptr, inspect, deferred != nullptr);
     if (!analysis.complete()) {
       context.timing_summary = {.status = FastStaTimingStatus::kUnsupported, .fallback_reason = analysis.diagnostic};
@@ -354,10 +354,39 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
   context.clock_timing_valid = context.timing_valid;
   summary.status = context.timing_valid ? FastStaTimingStatus::kComplete : FastStaTimingStatus::kInvalidInput;
   if (!context.timing_valid) {
-    const auto diagnostic = fast_sta::DiagnoseIncompleteSinkTiming(context);
-    summary.diagnostic_code = diagnostic.code;
-    summary.diagnostic_message = FormatDiagnostic(diagnostic);
-    summary.fallback_reason = "clock_topology_incomplete_timing:" + diagnostic.code;
+    std::size_t invalid_count = 0U;
+    std::string invalid_sample;
+    const auto valid_point
+        = [](const auto& point) -> bool { return point.valid && std::isfinite(point.arrival_ns) && std::isfinite(point.slew_ns) && point.slew_ns >= 0.0; };
+    for (const auto& node : context.nodes) {
+      if (node.domain != FastStaNodeDomain::kClock || node.clock_inactive) {
+        continue;
+      }
+      const auto has_sparse_local = [&](const auto& table) -> bool {
+        for (std::size_t local_index = 0U; local_index < 2U; ++local_index) {
+          if (!valid_point(table.at(0U).at(local_index)) && !valid_point(table.at(1U).at(local_index))) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const bool valid = valid_point(node.clockTiming()) && has_sparse_local(node.side().clock_early_timing) && has_sparse_local(node.side().clock_late_timing);
+      if (valid) {
+        continue;
+      }
+      ++invalid_count;
+      if (invalid_count > 16U) {
+        continue;
+      }
+      if (!invalid_sample.empty()) {
+        invalid_sample += " -> ";
+      }
+      invalid_sample += node.name() + "[kind=" + std::to_string(static_cast<int>(node.kind)) + ",clock=" + node.side().clock_name
+                        + ",timing_valid=" + std::to_string(static_cast<int>(node.clockTiming().valid))
+                        + ",arrival_ns=" + std::to_string(node.clockTiming().arrival_ns) + ",slew_ns=" + std::to_string(node.clockTiming().slew_ns)
+                        + ",early=" + std::to_string(node.side().early_timing.size()) + ",late=" + std::to_string(node.side().late_timing.size()) + "]";
+    }
+    summary.fallback_reason = "clock_topology_incomplete_timing:" + std::to_string(invalid_count) + ":" + invalid_sample;
   }
   summary.max_skew_ns = context.skew.valid ? context.skew.skew_ns : 0.0;
   summary.runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag to release (e.g., v0.2.0-alpha.1)'
+        description: 'Tag to release (e.g., v0.1.0-alpha.13)'
         required: true
-        default: 'v0.2.0-alpha.1'
+        default: 'v0.1.0-alpha.13'
       publish_target:
         description: 'Artifacts to publish'
         required: true
@@ -105,14 +105,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          FULL_TAG="${{ steps.version.outputs.full_tag }}"
-          RELEASE_FLAGS=()
-          if [[ "${FULL_TAG}" == *-* ]]; then
-            RELEASE_FLAGS+=(--prerelease --latest=false)
-          fi
-          gh release create "${FULL_TAG}" \
-            "${RELEASE_FLAGS[@]}" \
-            --title "ecc-tools ${FULL_TAG}" \
+          gh release create "${{ steps.version.outputs.full_tag }}" \
+            --title "ecc-tools ${{ steps.version.outputs.full_tag }}" \
             --notes-file release-notes.md \
             dist/wheel/repaired/*.whl
 

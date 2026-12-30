@@ -23,6 +23,7 @@ class Shape
 {
  public:
   Shape() = default;
+  ~Shape() = default;
   // getter
   int32_t get_layer_idx() const { return _layer_idx; }
   int32_t get_ll_x() const { return _ll_x; }

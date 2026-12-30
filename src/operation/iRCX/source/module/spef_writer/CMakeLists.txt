@@ -16,12 +16,11 @@ find_package(OpenMP REQUIRED)
 
 target_link_libraries(ircx_spef_writer
     PUBLIC
-    geometry_data
+    ecc_replay_capture
     ircx_data_manager
     ircx_toolkit
     PRIVATE
     OpenMP::OpenMP_CXX
-    geometry_builder
     ecc_gzip
 )
 

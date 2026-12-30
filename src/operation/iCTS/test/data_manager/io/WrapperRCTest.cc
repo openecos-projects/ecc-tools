@@ -18,7 +18,7 @@
  * @file WrapperRCTest.cc
  * @author Dawn Li (dawnli619215645@gmail.com)
  * @date 2026-06-12
- * @brief Unit-contract tests for Wrapper wire RC queries: iDB stores LEF values
+ * @brief Unit-contract tests for Wrapper wire RC queries: EccDB stores LEF values
  *        verbatim (RPERSQ in ohm/sq), so per-length queries must return ohms /
  *        picofarads with no further unit scaling. Guards the historical 1000x
  *        resistance underestimation regression (task 06-12-fix-wire-res-unit).
@@ -31,14 +31,12 @@
 #include <string>
 #include <vector>
 
-#include "IdbDesign.h"
-#include "IdbLayer.h"
-#include "IdbLayout.h"
-#include "IdbUnits.h"
+#include "EccdbFixture.hh"
 #include "data_manager/config/Config.hh"
 #include "data_manager/io/Wrapper.hh"
 #include "data_manager/wire/ClockRouteSegmentRC.hh"
 #include "gtest/gtest.h"
+#include "session/ChipSession.h"
 
 namespace icts_test {
 namespace {
@@ -65,36 +63,19 @@ class WrapperRcTestInterface : public ::testing::Test
  protected:
   void SetUp() override
   {
-    _layout = std::make_unique<idb::IdbLayout>();
-    auto layout_units = std::make_unique<idb::IdbUnits>();
-    layout_units->set_microns_dbu(kDbuPerUm);
-    _layout->set_units(layout_units.release());
-
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(_layout->get_layers()->set_layer("MET4", "ROUTING"));
-    ASSERT_NE(layer, nullptr);
-    layer->set_width(kWidthDbu);
-    layer->set_resistance(kRPerSqOhm);
-    layer->set_capacitance(kCPerSqDistPf);
-    layer->set_edge_capacitance(kEdgeCapPf);
-    // set_layer registers into the flat layer list only; the routing-layer
-    // index used by Wrapper::queryRoutingLayer is maintained separately.
-    _layout->get_layers()->add_routing_layer(layer);
-    ASSERT_EQ(_layout->get_layers()->get_routing_layers_number(), 1);
-
-    _design = std::make_unique<idb::IdbDesign>(_layout.get());
-    auto design_units = std::make_unique<idb::IdbUnits>();
-    design_units->set_microns_dbu(kDbuPerUm);
-    _design->set_units(design_units.release());
-
-    _wrapper.set_idb_layout(_layout.get());
-    _wrapper.set_idb_design(_design.get());
+    database.setDbUnit(kDbuPerUm);
+    const auto layer = database.technology().createRoutingLayer({.name = "MET4"}, {.direction = eccdb::TechRoutingDirection::kHorizontal,
+                                                                                   .width = kWidthDbu,
+                                                                                   .resistance = kRPerSqOhm,
+                                                                                   .capacitance = kCPerSqDistPf,
+                                                                                   .edge_capacitance = kEdgeCapPf});
+    ASSERT_TRUE(layer);
+    ASSERT_EQ(database.technology().layerSequence().size(), 1U);
+    _wrapper.init(database.source());
   }
 
-  void TearDown() override { _layout.reset(); }
-
+  icts::test::EccdbFixture database;
   icts::Wrapper _wrapper;
-  std::unique_ptr<idb::IdbLayout> _layout;
-  std::unique_ptr<idb::IdbDesign> _design;
 };
 
 TEST_F(WrapperRcTestInterface, RequiredWireResistanceReturnsOhmsFromLefSheetResistance)
@@ -199,12 +180,12 @@ TEST_F(WrapperRcTestInterface, ExplicitWireWidthOverridesLayerWidth)
 
 TEST_F(WrapperRcTestInterface, LefLayerCapacitanceSentinelAcceptsMissingEdgeAndRejectsNegative)
 {
-  auto* layer = dynamic_cast<idb::IdbLayerRouting*>(_layout->get_layers()->find_layer("MET4"));
-  ASSERT_NE(layer, nullptr);
-  layer->set_direction(idb::IdbLayerDirection::kHorizontal);
-  layer->set_edge_capacitance(-1.0);
+  const auto id = database.technology().findLayer("MET4");
+  ASSERT_TRUE(id);
+  auto& layer = database.technology().routingLayerStorage().routingLayer(eccdb::TechRoutingLayerId{id.entity()});
+  layer.edge_capacitance = -1.0;
 
-  const auto signal_layer = icts::Wrapper::deriveSignalRoutingLayer(*layer, kDbuPerUm);
+  const auto signal_layer = _wrapper.querySignalRoutingAuthority("MET4").horizontal;
   if (!signal_layer.has_value()) {
     FAIL() << "Expected derived signal routing layer.";
   }
@@ -229,8 +210,8 @@ TEST_F(WrapperRcTestInterface, LefLayerCapacitanceSentinelAcceptsMissingEdgeAndR
   EXPECT_NEAR(affine.capacitance_per_um_pf, kCPerSqDistPf * kWidthUm, (kCPerSqDistPf * kWidthUm) * kRelTol);
   EXPECT_DOUBLE_EQ(affine.timing_capacitance_per_um_pf, affine.capacitance_per_um_pf);
 
-  layer->set_edge_capacitance(-2.0);
-  EXPECT_FALSE(icts::Wrapper::deriveSignalRoutingLayer(*layer, kDbuPerUm).has_value());
+  layer.edge_capacitance = -2.0;
+  EXPECT_FALSE(_wrapper.querySignalRoutingAuthority("MET4").horizontal.has_value());
   EXPECT_FALSE(_wrapper.queryClockWireTechnology(1, {1U}).has_value());
 }
 

@@ -449,6 +449,7 @@ void GraphBuilder::buildPowerIndex()
     }
     auto timing_point_iter = database.get_timing_point_map().find(pin_pair.first);
     if (timing_point_iter != database.get_timing_point_map().end()) {
+      pin_static_context.is_clock_point = timing_point_iter->second.get_is_clock_point();
       // 取地址：std::map 的节点地址稳定，ClockPropagator 之后原地改写也读得到实时值
       pin_static_context.timing_point = &timing_point_iter->second;
     }

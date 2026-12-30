@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "ReadLiberty.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -12,18 +13,14 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "Lib.hh"
 #include "Logger.hpp"
 #include "Monitor.hpp"
-#include "ReadNetwork.hpp"
 #include "Utility.hpp"
-#include "idm.h"
 #include "liberty/LibertyLibrary.hpp"
 #include "network/Network.hpp"
 
@@ -65,36 +62,21 @@ double nominalVoltage(idb::LibLibrary& library)
 }
 }  // namespace
 
-void ReadLiberty::read(const std::vector<std::string>& min_lib_paths, std::shared_ptr<const idm::RawLibertyGeneration> generation)
+void ReadLiberty::read(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths)
 {
-  Monitor monitor;
-  const auto conversion_start = std::chrono::steady_clock::now();
-  auto liberty_generation = generation ? std::move(generation) : dmInst->get_liberty_generation();
   std::vector<idb::LibLibrary*> lib_list;
-  int32_t configured_workers = 0;
-  size_t active_workers = 0U;
-  if (liberty_generation != nullptr) {
-    configured_workers = liberty_generation->get_configured_workers();
-    active_workers = liberty_generation->get_active_workers();
-    lib_list.reserve(liberty_generation->get_libraries().size());
-    for (const auto& library : liberty_generation->get_libraries()) {
-      if (library != nullptr) {
-        lib_list.push_back(library.get());
-      }
+  lib_list.reserve(libraries.size());
+  for (auto* library : libraries) {
+    if (library != nullptr) {
+      lib_list.push_back(library);
     }
   }
-  STALOG.info(Loc::current(), "Liberty conversion starting: libraries=", lib_list.size(), ", configured_workers=", configured_workers,
-              ", active_workers=", active_workers, ".");
   readCells(lib_list, min_lib_paths);
-  checkCellReferences();
   MasterCounts counts;
   for (const auto& [name, instance] : _network.instances()) {
     ++counts[instance.get_cell_name()];
   }
   readLibraryInfo(lib_list, counts);
-  const double conversion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - conversion_start).count();
-  STALOG.info(Loc::current(), "Liberty conversion completed: libraries=", lib_list.size(), ", configured_workers=", configured_workers,
-              ", active_workers=", active_workers, ", conversion_seconds=", conversion_seconds, monitor.getStatsInfo());
 }
 
 void ReadLiberty::checkCellReferences() const
@@ -130,42 +112,13 @@ void ReadLiberty::checkCellReferences() const
   throw std::runtime_error(message.str());
 }
 
-bool ReadLiberty::readMetadataFromIdb(std::shared_ptr<const idm::RawLibertyGeneration> generation)
+bool ReadLiberty::readMetadata(const std::vector<idb::LibLibrary*>& libraries, const MasterCounts& counts, const std::set<std::string>& signal_masters)
 {
-  if (!generation) {
-    generation = dmInst->get_liberty_generation();
-  }
-  if (!generation) {
+  if (libraries.empty() || std::ranges::find(libraries, nullptr) != libraries.end())
     return false;
-  }
-  std::vector<idb::LibLibrary*> libraries;
-  std::unordered_set<std::string_view> modeled_cells;
-  for (const auto& library : generation->get_libraries()) {
-    if (library) {
-      libraries.push_back(library.get());
-      for (const auto& cell : library->get_cells()) {
-        modeled_cells.insert(cell->get_cell_name());
-      }
-    }
-  }
-  MasterCounts counts;
-  for (auto* instance : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
-    auto* master = instance->get_cell_master();
-    if (master == nullptr) {
+  for (const auto& name : signal_masters) {
+    if (std::ranges::none_of(libraries, [&](auto* lib) { return lib->findCell(name.c_str()) != nullptr; }))
       return false;
-    }
-    ++counts[master->get_name()];
-    for (auto* pin : instance->get_pin_list()->get_pin_list()) {
-      if (!read_network_detail::isSignalPin(pin)) {
-        continue;
-      }
-      const auto direction = pin->get_term()->get_direction();
-      if (!modeled_cells.contains(master->get_name())
-          || (direction != idb::IdbConnectDirection::kInput && direction != idb::IdbConnectDirection::kOutput
-              && direction != idb::IdbConnectDirection::kOutputTriState && direction != idb::IdbConnectDirection::kInOut)) {
-        return false;
-      }
-    }
   }
   readLibraryInfo(libraries, counts);
   return true;
@@ -351,8 +304,8 @@ LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
     group.is_latch = sequential.is_latch;
     group.state_variables = sequential.state_variables;
     for (const auto& [name, value] : sequential.attributes) {
-      if (name == "clocked_on" || name == "clocked_on_also" || name == "next_state" || name == "data_in" || name == "enable" || name == "enable_also"
-          || name == "clear" || name == "preset" || name == "power_down_function") {
+      if (name == "clocked_on" || name == "clocked_on_also" || name == "next_state" || name == "data_in" || name == "enable"
+          || name == "enable_also" || name == "clear" || name == "preset" || name == "power_down_function") {
         LogicExpression expression = readLogicExpression(value);
         if (!expression.get_is_empty()) {
           group.expressions.emplace(name, std::move(expression));

@@ -33,39 +33,44 @@ unsigned TclRemoveClockLatency::exec()
     return 0;
   }
   Database& database = STADM.getDatabase();
-  const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("objects"));
-  std::set<std::string> selectors;
-  if (getOptionOrArg("-clock")->is_set_val()) {
-    for (const auto& [kind, name] : resolveClockTargets(interpreter(), database, getOptionObjects("-clock"), true))
-      selectors.insert(name);
-    for (const auto& [kind, name] : targets)
-      if (kind == QueryObjectType::kClock)
-        throw std::invalid_argument("-clock requires pin or port targets");
-  }
-  const bool source = getOptionOrArg("-source")->is_set_val();
-  for (const auto& [kind, name] : targets) {
-    if (kind == QueryObjectType::kClock) {
-      auto& clock = database.sdc().get_clock_map().at(name);
-      if (source)
-        clock.clear_source_latency();
-      else
-        clock.clear_network_latency();
-    } else {
-      auto found = database.sdc().clockPinConstraints().find(name);
-      if (found == database.sdc().clockPinConstraints().end())
-        continue;
-      for (auto& [selector, value] : found->second) {
-        if (!selectors.empty() && !selectors.contains(selector))
-          continue;
+  try {
+    const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("objects"));
+    std::set<std::string> selectors;
+    if (getOptionOrArg("-clock")->is_set_val()) {
+      for (const auto& [kind, name] : resolveClockTargets(interpreter(), database, getOptionObjects("-clock"), true))
+        selectors.insert(name);
+      for (const auto& [kind, name] : targets)
+        if (kind == QueryObjectType::kClock)
+          throw std::invalid_argument("-clock requires pin or port targets");
+    }
+    const bool source = getOptionOrArg("-source")->is_set_val();
+    for (const auto& [kind, name] : targets) {
+      if (kind == QueryObjectType::kClock) {
+        auto& clock = database.sdc().get_clock_map().at(name);
         if (source)
-          value.source_latency.clear();
-        else {
-          value.network_latency.clear();
-          if (value.propagated == false)
-            value.propagated.reset();
+          clock.clear_source_latency();
+        else
+          clock.clear_network_latency();
+      } else {
+        auto found = database.sdc().clockPinConstraints().find(name);
+        if (found == database.sdc().clockPinConstraints().end())
+          continue;
+        for (auto& [selector, value] : found->second) {
+          if (!selectors.empty() && !selectors.contains(selector))
+            continue;
+          if (source)
+            value.source_latency.clear();
+          else {
+            value.network_latency.clear();
+            if (value.propagated == false)
+              value.propagated.reset();
+          }
         }
       }
     }
+  } catch (const std::exception& error) {
+    setTclError(error.what());
+    return 0;
   }
   return 1;
 }

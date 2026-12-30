@@ -47,6 +47,8 @@ void TimingReporter::writeReports()
   }
   if (output_reports || output_features) {
     _qor_report_writer.write();
+    // Publish actionable pin/net details without duplicating every passing check per corner.
+    _electrical_report_writer.write(ElectricalReportWriter::Scope::kViolations);
   }
   if (output_features) {
     _timing_json_writer.write();

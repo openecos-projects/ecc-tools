@@ -105,7 +105,7 @@ struct PlacementBounds
   double dbu;
   double min_track_cap;
 
-  PlacementBounds(const StageTimingModel& timing, const RouteEstimator& routing) : dbu(routing.rc().dbu_per_um), min_track_cap(routing.minWireCapPerUm())
+  PlacementBounds(const StageTimingModel& timing, const RouteEstimator& routing) : dbu(routing.rc().dbu_per_um), min_track_cap(routing.minFullTrackCapPerUm())
   {
     for (const auto& master : timing.masters()) {
       safe_wire = std::max({safe_wire, master.safe_wirelength_um, master.wireLimitUm(true)});
@@ -177,12 +177,12 @@ auto pullBudgetDbu(const DriverChoice& driver, const MasterTiming& master, const
   const bool forced = master.driver.output_limits.cap_forced;
   const bool leaf = std::ranges::all_of(loads, terminal);
   const double safe_cap = LoadConstrainedCap(master.loadLimitPf(leaf), forced, loads);
-  const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, forced, loads);
+  const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, forced, loads) - TrunkCapReservePf(routing, master.driver.geometry, loads);
   const double wire_margin = master.wireLimitUm(leaf) - route.wirelength_um;
   const auto budget = rc.dbu_per_um
                       * std::min({wire_margin, length(safe_cap - route.physical_load_pf, rc.capacitance_per_um_pf),
                                   length(safe_cap - route.timing_load_pf, rc.timing_capacitance_per_um_pf),
-                                  length(hard_cap - route.loadPf(), routing.extensionCapPf(rc.dbu_per_um))});
+                                  length(hard_cap - route.fullTrackLoadPf(), routing.fullTrackExtensionCapPf(rc.dbu_per_um))});
   return std::isfinite(budget) ? std::max(0.0, budget) : 0.0;
 }
 
@@ -1264,69 +1264,65 @@ auto splitStretchedLeaves(std::span<const ClockLoad> loads, std::vector<PlacedCl
 
 ClusterHuddler::ClusterHuddler(std::span<const ClusterNode> nodes, std::span<const std::size_t> ids, const StageTimingModel& timing,
                                const RouteEstimator& routing, double minimum_route_pitch_dbu)
-    : _min_step_dbu(std::max(1.0, minimum_route_pitch_dbu)),
-      _min_full_track_cap_per_um(routing.minWireCapPerUm()),
-      _min_routed_cap_per_um(routing.minWireCapPerUm()),
+    : _nodes(nodes),
+      _ids(ids),
+      _min_step_dbu(std::max(1.0, minimum_route_pitch_dbu)),
+      _min_full_track_cap_per_um(routing.minFullTrackCapPerUm()),
       _max_hard_cap_pf(timing.masters().empty() ? 0.0 : std::ranges::max_element(timing.masters(), {}, &MasterTiming::hard_cap_pf)->hard_cap_pf),
       _dbu_per_um(routing.rc().dbu_per_um)
 {
+  std::vector<ClockLoad> loads;
   for (std::size_t member = 0U; member < ids.size(); ++member) {
     const auto& child = nodes[ids[member]];
     if (child.load.kind != LoadKind::kBuiltBuffer || !child.driver || child.children.empty()) {
       continue;
     }
     if (_pull_budgets_dbu.empty()) {
-      _members.resize(ids.size());
-      for (std::size_t index = 0U; index < ids.size(); ++index) {
-        _members[index].load = nodes[ids[index]].load;
-      }
       _own_budgets_dbu.resize(ids.size());
       _electrical_budgets_dbu.resize(ids.size());
       _pull_budgets_dbu.resize(ids.size());
     }
-    auto& snapshot = _members[member];
-    snapshot.driver = child.driver;
-    snapshot.child_loads.reserve(child.children.size());
-    auto lower = nodes[child.children.front()].load.access_geom.point;
-    auto upper = lower;
-    for (const auto grandchild : child.children) {
-      const auto& load = nodes[grandchild].load;
-      snapshot.child_loads.push_back(load);
-      const auto& p = load.access_geom.point;
-      lower = {std::min(lower.get_x(), p.get_x()), std::min(lower.get_y(), p.get_y())};
-      upper = {std::max(upper.get_x(), p.get_x()), std::max(upper.get_y(), p.get_y())};
-    }
-    snapshot.child_bounds = {lower, upper};
     const auto& current = *child.driver->master;
-    _own_budgets_dbu[member] = pullBudgetDbu(*child.driver, current, routing, snapshot.child_loads);
+    loads.clear();
+    for (const auto grandchild : child.children) {
+      loads.push_back(nodes[grandchild].load);
+    }
+    _own_budgets_dbu[member] = pullBudgetDbu(*child.driver, current, routing, loads);
     _electrical_budgets_dbu[member] = _own_budgets_dbu[member];
-    snapshot.trunk = !drivesTerminal(nodes, child);
-    _leaf_adjacent &= !snapshot.trunk;
-    if (!snapshot.trunk) {
-      const double span = ManhattanDbu(snapshot.child_bounds.get_lower_left(), snapshot.child_bounds.get_upper_right());
-      const double outside = outsideSpanDbu(snapshot.child_bounds, child.driver->output);
+    const bool trunk = !drivesTerminal(nodes, child);
+    _leaf_adjacent &= !trunk;
+    if (!trunk) {
+      const auto first = loads.front().access_geom.point;
+      Rect<int> bounds{first, first};
+      for (const auto& load : loads) {
+        const auto& point = load.access_geom.point;
+        bounds = {std::min(bounds.get_min_x(), point.get_x()), std::min(bounds.get_min_y(), point.get_y()), std::max(bounds.get_max_x(), point.get_x()),
+                  std::max(bounds.get_max_y(), point.get_y())};
+      }
+      const double span = ManhattanDbu(bounds.get_lower_left(), bounds.get_upper_right());
+      const double outside = outsideSpanDbu(bounds, child.driver->output);
       // The longest allowed move crosses the whole sink box and reaches the farthest allowed edge.
       _own_budgets_dbu[member] = std::min(_own_budgets_dbu[member], outside + span + std::max(outside, span));
     }
     _pull_budgets_dbu[member] = _own_budgets_dbu[member];
-    if (snapshot.trunk) {
+    if (trunk) {
       const auto strongest = std::find_if(timing.masters().rbegin(), timing.masters().rend(), [&](const auto& master) -> bool {
         return master.driver.liberty.timing_arc.negative_unate == current.driver.liberty.timing_arc.negative_unate;
       });
       if (strongest != timing.masters().rend()) {
-        _pull_budgets_dbu[member] = std::max(_pull_budgets_dbu[member], pullBudgetDbu(*child.driver, *strongest, routing, snapshot.child_loads));
+        _pull_budgets_dbu[member] = std::max(_pull_budgets_dbu[member], pullBudgetDbu(*child.driver, *strongest, routing, loads));
       }
     }
   }
 }
 
 auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlacement& placement, Polarity upstream_polarity, bool extend_leaves,
-                                   std::optional<Point<int>> toward, MoveCache* move_cache) const -> std::optional<PlacedCluster>
+                                   std::optional<Point<int>> toward) const -> std::optional<PlacedCluster>
 {
   if (_pull_budgets_dbu.empty()) {
     return std::nullopt;
   }
-  const auto point = [&](auto member) -> Point<int> { return _members[member].load.access_geom.point; };
+  const auto point = [&](auto member) { return _nodes[_ids[member]].load.access_geom.point; };
   auto low = point(members.front());
   auto high = low;
   std::vector<ClockLoad> original_loads;
@@ -1335,7 +1331,7 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
     const auto p = point(member);
     low = {std::min(low.get_x(), p.get_x()), std::min(low.get_y(), p.get_y())};
     high = {std::max(high.get_x(), p.get_x()), std::max(high.get_y(), p.get_y())};
-    original_loads.push_back(_members[member].load);
+    original_loads.push_back(_nodes[_ids[member]].load);
   }
   const Point<int> center{std::midpoint(low.get_x(), high.get_x()), std::midpoint(low.get_y(), high.get_y())};
   const auto target = toward.value_or(center);
@@ -1345,7 +1341,7 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
   {
     std::size_t index;
     const DriverChoice* original;
-    std::span<const ClockLoad> loads;
+    std::vector<ClockLoad> loads;
     bool trunk;
     Rect<int> child_bounds;
   };
@@ -1355,8 +1351,19 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
     if (std::max(_pull_budgets_dbu[member], extend_leaves ? _electrical_budgets_dbu[member] : 0.0) < 1.0 || point(member) == target) {
       continue;
     }
-    const auto& snapshot = _members[member];
-    movable.push_back(MovableChild{index, &*snapshot.driver, snapshot.child_loads, snapshot.trunk, snapshot.child_bounds});
+    const auto& child = _nodes[_ids[member]];
+    auto& entry = movable.emplace_back(MovableChild{index, &*child.driver, {}, !drivesTerminal(_nodes, child), {}});
+    auto lower = _nodes[child.children.front()].load.access_geom.point;
+    auto upper = lower;
+    entry.loads.reserve(child.children.size());
+    for (const auto grandchild : child.children) {
+      const auto& load = _nodes[grandchild].load;
+      entry.loads.push_back(load);
+      const auto& p = load.access_geom.point;
+      lower = {std::min(lower.get_x(), p.get_x()), std::min(lower.get_y(), p.get_y())};
+      upper = {std::max(upper.get_x(), p.get_x()), std::max(upper.get_y(), p.get_y())};
+    }
+    entry.child_bounds = {lower, upper};
   }
   if (movable.empty()) {
     return std::nullopt;
@@ -1381,7 +1388,7 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
       double opt_min_y = opt_min_x;
       double opt_max_y = opt_max_x;
       for (const auto member : members) {
-        const auto& load = _members[member].load;
+        const auto& load = _nodes[_ids[member]].load;
         pin_cap += load.pin_cap_pf;
         has_built = has_built || load.kind == LoadKind::kBuiltBuffer;
         const auto p = load.access_geom.point;
@@ -1395,7 +1402,8 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
         opt_max_y = std::max(opt_max_y, oy);
       }
       const double opt_hpwl_um = ((opt_max_x - opt_min_x) + (opt_max_y - opt_min_y)) / _dbu_per_um;
-      if (pin_cap > _max_hard_cap_pf || (has_built && _min_routed_cap_per_um > 0.0 && pin_cap + opt_hpwl_um * _min_routed_cap_per_um > _max_hard_cap_pf)) {
+      if (pin_cap > _max_hard_cap_pf
+          || (has_built && _min_full_track_cap_per_um > 0.0 && pin_cap + opt_hpwl_um * _min_full_track_cap_per_um > _max_hard_cap_pf)) {
         continue;
       }
     }
@@ -1435,7 +1443,9 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
         const auto moved = driver->load.access_geom.point;
         const auto& master = *driver->master;
         const auto hard_cap = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, child.loads);
-        const double routed_load = driver->route.loadPf();
+        const auto routed_load = !(child.trunk ? compact_trunks : compact_leaves) ? driver->route.fullTrackLoadPf()
+                                 : child.trunk ? RouteEstimator::projectedDetailedLoadPf(driver->route, hard_cap, true)
+                                               : std::max(driver->route.fullTrackLoadPf(), RouteEstimator::projectedLeafLoadPf(driver->route, hard_cap, true));
         if (routed_load <= hard_cap && ManhattanDbu(origin, moved) <= step && ManhattanDbu(moved, target) < ManhattanDbu(origin, target)
             && (!bounded_leaf || outsideSpanDbu(box, driver->output) <= leaf_extension_dbu)) {
           return driver;
@@ -1456,32 +1466,20 @@ auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlaceme
       const auto& geom = child.original->placement.geometry;
       const double child_step_floor = std::max(_min_step_dbu, static_cast<double>(std::min(geom.width_dbu, geom.height_dbu)));
       max_cell_step_dbu = std::max(max_cell_step_dbu, static_cast<double>(geom.width_dbu + geom.height_dbu));
+      double hi = std::min(budget, ManhattanDbu(point(member), target));
       double lo = 0.0;
-      std::optional<DriverChoice> furthest;
-      const std::size_t cache_slot = allow_trunk_upsize ? 1U : 0U;
-      const bool use_cache = toward.has_value() && move_cache != nullptr && move_cache->target == *toward && move_cache->extend_leaves == extend_leaves
-                             && member < move_cache->furthest[cache_slot].size();
-      if (use_cache && move_cache->furthest[cache_slot][member].has_value()) {
-        lo = move_cache->furthest[cache_slot][member]->first;
-        furthest = move_cache->furthest[cache_slot][member]->second;
+      auto furthest = move(child, hi);
+      if (furthest) {
+        lo = hi;
       } else {
-        double hi = std::min(budget, ManhattanDbu(point(member), target));
-        furthest = move(child, hi);
-        if (furthest) {
-          lo = hi;
-        } else {
-          while (hi - lo > child_step_floor) {
-            const auto mid = std::midpoint(lo, hi);
-            if (auto trial = move(child, mid)) {
-              lo = mid;
-              furthest = std::move(trial);
-            } else {
-              hi = mid;
-            }
+        while (hi - lo > child_step_floor) {
+          const auto mid = std::midpoint(lo, hi);
+          if (auto trial = move(child, mid)) {
+            lo = mid;
+            furthest = std::move(trial);
+          } else {
+            hi = mid;
           }
-        }
-        if (use_cache) {
-          move_cache->furthest[cache_slot][member] = std::pair{lo, furthest};
         }
       }
       max_steps.push_back(lo);
@@ -1545,14 +1543,11 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   if (loads.empty()) {
     return std::vector<PlacedCluster>{};
   }
-  // OpenMP certification, repair, rebalance, and leaf-splitting workers must
-  // not share a non-thread-safe CertificationCache.
-  const auto parallel_placement = placement.withoutCertificationReuse();
   const bool invert = loads.front().polarity != options.upstream_polarity;
   const bool all_terminal = std::ranges::all_of(loads, terminal);
-  const double routed_rate = routing.minWireCapPerUm();
+  const double full_track_rate = routing.minFullTrackCapPerUm();
   const auto capacity_rank = [&](const MasterTiming& master) {
-    const double wire_reach = routed_rate > 0.0 ? master.hard_cap_pf / routed_rate : master.safe_wirelength_um;
+    const double wire_reach = full_track_rate > 0.0 ? master.hard_cap_pf / full_track_rate : master.safe_wirelength_um;
     return std::tuple{master.driver.liberty.timing_arc.negative_unate == invert, std::min(master.loadLimitPf(all_terminal), master.hard_cap_pf),
                       all_terminal ? master.wireLimitUm(true) : std::min(master.safe_wirelength_um, wire_reach)};
   };
@@ -1583,7 +1578,7 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   // The uncongested level retains the leaf-adjacent, minimum input-cap
   // solution. Drive alternatives belong where the frontier runs out of reach.
   auto certification_options = options;
-  certification_options.price_trunk_depth &= options.compression_target.has_value() || splits.cap + splits.routed > 0U;
+  certification_options.price_trunk_depth &= options.compression_target.has_value() || splits.cap + splits.full_track > 0U;
   const auto assigned = std::chrono::steady_clock::now();
   const auto needs_driver = [&](const auto& members) -> bool { return members.size() != 1U || invert || terminal(loads[members.front()]); };
   struct CertifiedGroup
@@ -1603,10 +1598,10 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
         certified.clusters.push_back({std::move(members), std::nullopt});
         continue;
       }
-      auto driver = select(loads, members, parallel_placement, options.upstream_polarity, certification_options.price_trunk_depth);
+      auto driver = select(loads, members, placement, options.upstream_polarity, certification_options.price_trunk_depth);
       if (huddler && options.compression_target && members.size() >= kMinBranchFanout) {
-        auto shared = huddler->huddleCluster(members, parallel_placement, options.upstream_polarity, true, options.compression_target);
-        if (shared && (!driver || parallel_placement.sourceDistanceUm(shared->driver->load) < parallel_placement.sourceDistanceUm(driver->load))) {
+        auto shared = huddler->huddleCluster(members, placement, options.upstream_polarity, true, options.compression_target);
+        if (shared && (!driver || placement.sourceDistanceUm(shared->driver->load) < placement.sourceDistanceUm(driver->load))) {
           std::ranges::move(shared->pulled_children, std::back_inserter(certified.pulled_children));
           certified.clusters.push_back({std::move(shared->members), std::move(shared->driver)});
           continue;
@@ -1615,7 +1610,7 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
       if (driver) {
         if (!sizing.compact && members.size() >= 2U && sizing.upsized(*driver)
             && (all_terminal || std::ranges::all_of(members, [&](auto id) -> bool { return terminal(loads[id]); }))) {
-          if (auto leaves = splitLeaf(loads, members, *driver, parallel_placement, options.upstream_polarity)) {
+          if (auto leaves = splitLeaf(loads, members, *driver, placement, options.upstream_polarity)) {
             groups.push_back(std::move(leaves->back()));
             groups.push_back(std::move(leaves->front()));
             continue;
@@ -1626,7 +1621,7 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
       }
       if (members.size() <= 1U) {
         if (members.size() == 1U && invert) {
-          if (auto buffered = select(loads, members, parallel_placement, loads[members.front()].polarity)) {
+          if (auto buffered = select(loads, members, placement, loads[members.front()].polarity)) {
             certified.clusters.push_back({std::move(members), std::move(buffered)});
             continue;
           }
@@ -1635,9 +1630,9 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
         break;
       }
       if (huddler) {
-        auto huddled = huddler->huddleCluster(members, parallel_placement, options.upstream_polarity);
+        auto huddled = huddler->huddleCluster(members, placement, options.upstream_polarity);
         if (!huddled) {
-          huddled = huddler->huddleCluster(members, parallel_placement, options.upstream_polarity, true);
+          huddled = huddler->huddleCluster(members, placement, options.upstream_polarity, true);
         }
         if (huddled) {
           std::ranges::move(huddled->pulled_children, std::back_inserter(certified.pulled_children));
@@ -1689,9 +1684,9 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
   const auto certified_clusters = result.size();
   const auto certified_at = std::chrono::steady_clock::now();
   const PlacementBounds limits(timing, routing);
-  repair(loads, result, parallel_placement, routing, certification_options, all_terminal, sizing, timing.stageDelay(), limits);
+  repair(loads, result, placement, routing, certification_options, all_terminal, sizing, timing.stageDelay(), limits);
   const auto repaired = std::chrono::steady_clock::now();
-  rebalance(loads, result, parallel_placement, routing, options, sizing, all_terminal, limits);
+  rebalance(loads, result, placement, routing, options, sizing, all_terminal, limits);
   const auto rebalanced = std::chrono::steady_clock::now();
   if (!pulled_children.empty()) {
     std::vector<PlacedCluster*> owners(loads.size());
@@ -1705,11 +1700,11 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
     }
   }
   if (all_terminal && !sizing.compact) {
-    splitStretchedLeaves(loads, result, parallel_placement, routing, options.upstream_polarity, minimum_input_cap);
+    splitStretchedLeaves(loads, result, placement, routing, options.upstream_polarity, minimum_input_cap);
   }
   CTSLOG.info(Loc::current(), "Clock cluster level: loads=", loads.size(), ", clusters=", result.size(), ", compact_leaves=", sizing.compact,
               ", assigned_clusters=", pending.size(), ", certified_clusters=", certified_clusters, ", assignment_fanout_splits=", splits.fanout,
-              ", assignment_cap_splits=", splits.cap, ", assignment_routed_splits=", splits.routed,
+              ", assignment_cap_splits=", splits.cap, ", assignment_full_track_splits=", splits.full_track,
               ", assignment_s=", std::chrono::duration<double>(assigned - started).count(),
               ", certification_s=", std::chrono::duration<double>(certified_at - assigned).count(),
               ", repair_s=", std::chrono::duration<double>(repaired - certified_at).count(),

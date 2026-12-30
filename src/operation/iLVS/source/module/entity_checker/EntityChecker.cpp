@@ -16,23 +16,64 @@
 // ***************************************************************************************
 #include "EntityChecker.hpp"
 
+#include <map>
+
+#include "ECSummary.hpp"
 #include "LVSHeader.hpp"
 #include "Logger.hpp"
-#include "Summary.hpp"
 #include "Utility.hpp"
 
 namespace ilvs {
 
-struct EntityChecker::ECModel
+namespace {
+
+// Apply the same one-to-one alias rule as signal nets. Only instance pins
+// participate in supply comparison. Keep their supply types in the signature.
+std::unordered_map<std::string, std::string> matchSupplyAliases(const NetlistData& logical, const DefData& physical,
+                                                              const std::unordered_map<std::string, std::string>& owners)
 {
-  std::vector<std::string> netlist_io_name_list;
-  std::vector<std::string> def_io_name_list;
-  std::vector<std::string> netlist_instance_name_list;
-  std::vector<std::string> def_instance_name_list;
-  std::vector<std::string> netlist_net_name_list;
-  std::vector<std::string> def_net_name_list;
-  std::vector<Violation> violation_list;
-};
+  std::unordered_map<std::string, std::string> matches;
+  if (owners.empty()) return matches;
+  const auto& aliases = logical.get_net_alias_map();
+  const auto signatures = [&](const DesignData& data) {
+    std::unordered_map<std::string, std::map<std::string, ConnectType>> result;
+    const auto& types = data.get_terminal_connect_type_map();
+    for (const auto& [terminal, net] : data.get_pg_terminal_net_map()) {
+      if (!owners.contains(net) && !aliases.contains(net)) continue;
+      auto& pins = result[net];
+      if (LVSUTIL.isIOName(terminal)) continue;
+      const auto type = types.find(terminal);
+      pins.emplace(terminal, type == types.end() ? ConnectType::kNone : type->second);
+    }
+    return result;
+  };
+  const auto expected = signatures(logical);
+  if (expected.empty()) return matches;
+  const auto actual = signatures(physical);
+  const auto& graph = physical.get_physical_graph();
+  const auto present = [&](const std::string& name) {
+    return physical.get_net_map().contains(name) || actual.contains(name) || physical.get_pg_net_name_set().contains(name)
+           || graph.get_power_net_name_set().contains(name) || graph.get_ground_net_name_set().contains(name);
+  };
+  for (const auto& [net, pins] : expected) {
+    const auto group = aliases.find(net);
+    if (group == aliases.end() || pins.empty() || present(net)) continue;
+    std::unordered_set<std::string> candidates;
+    for (const auto& alias : group->second) {
+      if (present(alias)) candidates.insert(alias);
+    }
+    if (candidates.size() != 1u) continue;
+    const auto& alias = *candidates.begin();
+    const auto found = actual.find(alias);
+    if (owners.at(alias) == net && !expected.contains(alias) && !logical.get_net_map().contains(alias)
+        && found != actual.end() && pins == found->second) {
+      matches.emplace(net, alias);
+    }
+  }
+  return matches;
+}
+
+}  // namespace
 
 // public
 
@@ -75,21 +116,21 @@ void EntityChecker::check()
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-EntityChecker::ECModel EntityChecker::initECModel()
+ECModel EntityChecker::initECModel()
 {
   Database& database = LVSDM.getDatabase();
   NetlistData& netlist_data = database.get_netlist_data();
   DefData& def_data = database.get_def_data();
 
   ECModel ec_model;
-  ec_model.netlist_io_name_list = getComparedIONameList(netlist_data);
-  ec_model.def_io_name_list = getComparedIONameList(def_data);
-  ec_model.netlist_instance_name_list
-      = LVSUTIL.getSortedUniqueList(std::vector<std::string>(netlist_data.get_instance_name_set().begin(), netlist_data.get_instance_name_set().end()));
-  ec_model.def_instance_name_list
-      = LVSUTIL.getSortedUniqueList(std::vector<std::string>(def_data.get_instance_name_set().begin(), def_data.get_instance_name_set().end()));
-  ec_model.netlist_net_name_list = LVSUTIL.getSortedKeyNameList(netlist_data.get_net_map());
-  ec_model.def_net_name_list = LVSUTIL.getSortedKeyNameList(def_data.get_net_map());
+  ec_model.set_netlist_io_name_list(getComparedIONameList(netlist_data));
+  ec_model.set_def_io_name_list(getComparedIONameList(def_data));
+  ec_model.set_netlist_instance_name_list(
+      LVSUTIL.getSortedUniqueList(std::vector<std::string>(netlist_data.get_instance_name_set().begin(), netlist_data.get_instance_name_set().end())));
+  ec_model.set_def_instance_name_list(
+      LVSUTIL.getSortedUniqueList(std::vector<std::string>(def_data.get_instance_name_set().begin(), def_data.get_instance_name_set().end())));
+  ec_model.set_netlist_net_name_list(LVSUTIL.getSortedKeyNameList(netlist_data.get_net_map()));
+  ec_model.set_def_net_name_list(LVSUTIL.getSortedKeyNameList(def_data.get_net_map()));
   return ec_model;
 }
 
@@ -128,9 +169,9 @@ bool EntityChecker::isPowerGroundIO(const DesignData& design_data, const std::st
 
 void EntityChecker::checkIO(ECModel& ec_model)
 {
-  std::vector<std::string>& netlist_io_name_list = ec_model.netlist_io_name_list;
-  std::vector<std::string>& def_io_name_list = ec_model.def_io_name_list;
-  std::vector<Violation>& violation_list = ec_model.violation_list;
+  std::vector<std::string>& netlist_io_name_list = ec_model.get_netlist_io_name_list();
+  std::vector<std::string>& def_io_name_list = ec_model.get_def_io_name_list();
+  std::vector<Violation>& violation_list = ec_model.get_violation_list();
 
   std::vector<std::string> missing_io_name_list = getDifference(netlist_io_name_list, def_io_name_list);
   std::vector<std::string> unexpected_io_name_list = getDifference(def_io_name_list, netlist_io_name_list);
@@ -158,9 +199,9 @@ std::vector<std::string> EntityChecker::getDifference(const std::vector<std::str
 
 void EntityChecker::checkInstance(ECModel& ec_model)
 {
-  std::vector<std::string>& netlist_instance_name_list = ec_model.netlist_instance_name_list;
-  std::vector<std::string>& def_instance_name_list = ec_model.def_instance_name_list;
-  std::vector<Violation>& violation_list = ec_model.violation_list;
+  std::vector<std::string>& netlist_instance_name_list = ec_model.get_netlist_instance_name_list();
+  std::vector<std::string>& def_instance_name_list = ec_model.get_def_instance_name_list();
+  std::vector<Violation>& violation_list = ec_model.get_violation_list();
 
   std::vector<std::string> missing_instance_name_list = getDifference(netlist_instance_name_list, def_instance_name_list);
   std::vector<std::string> unexpected_instance_name_list = getDifference(def_instance_name_list, netlist_instance_name_list);
@@ -176,7 +217,7 @@ void EntityChecker::checkInstance(ECModel& ec_model)
     violation.set_instance_name(LVSUTIL.getString("DEF/", instance_name));
     violation_list.push_back(std::move(violation));
   }
-  const Database& database = LVSDM.getDatabase();
+  auto& database = LVSDM.getDatabase();
   const auto& netlist_masters = database.get_netlist_data().get_instance_master_map();
   const auto& def_data = database.get_def_data();
   const auto& def_masters = def_data.get_instance_master_map();
@@ -200,13 +241,56 @@ void EntityChecker::checkNet(ECModel& ec_model)
   Database& database = LVSDM.getDatabase();
   NetlistData& netlist_data = database.get_netlist_data();
   DefData& def_data = database.get_def_data();
-  std::vector<std::string>& netlist_net_name_list = ec_model.netlist_net_name_list;
-  std::vector<std::string>& def_net_name_list = ec_model.def_net_name_list;
-  std::vector<Violation>& violation_list = ec_model.violation_list;
+  std::vector<std::string>& netlist_net_name_list = ec_model.get_netlist_net_name_list();
+  std::vector<std::string>& def_net_name_list = ec_model.get_def_net_name_list();
+  std::vector<Violation>& violation_list = ec_model.get_violation_list();
 
   std::vector<std::string> missing_net_name_list = getDifference(netlist_net_name_list, def_net_name_list);
   std::vector<std::string> unexpected_net_name_list = getDifference(def_net_name_list, netlist_net_name_list);
+  // Exact names remain authoritative. Alias fallback only pairs two unmatched
+  // names with identical terminals; it never merges physical nets or repairs
+  // connectivity. A split alias group or ambiguous provenance stays a failure.
+  std::unordered_map<std::string, std::string> alias_owner;
+  for (const auto& [canonical, aliases] : netlist_data.get_net_alias_map()) {
+    for (const auto& alias : aliases) {
+      const auto [owner, inserted] = alias_owner.emplace(alias, canonical);
+      if (!inserted && owner->second != canonical) {
+        owner->second.clear();
+      }
+    }
+  }
+  std::unordered_set<std::string> matched_logical_aliases;
+  std::unordered_set<std::string> matched_physical_aliases;
+  for (const auto& name : missing_net_name_list) {
+    const auto aliases = netlist_data.get_net_alias_map().find(name);
+    if (aliases == netlist_data.get_net_alias_map().end()) {
+      continue;
+    }
+    std::unordered_set<std::string> physical_matches;
+    for (const auto& alias : aliases->second) {
+      if (def_data.get_net_map().contains(alias)) {
+        physical_matches.insert(alias);
+      }
+    }
+    if (physical_matches.size() != 1u) {
+      continue;
+    }
+    const auto& physical = *physical_matches.begin();
+    if (alias_owner.at(physical) != name || matched_physical_aliases.contains(physical)
+        || !std::binary_search(unexpected_net_name_list.begin(), unexpected_net_name_list.end(), physical)) {
+      continue;
+    }
+    if (LVSUTIL.getSortedUniqueList(netlist_data.get_net_map().at(name).get_terminal_name_list())
+        != LVSUTIL.getSortedUniqueList(def_data.get_net_map().at(physical).get_terminal_name_list())) {
+      continue;
+    }
+    matched_logical_aliases.insert(name);
+    matched_physical_aliases.insert(physical);
+  }
   for (std::string& net_name : missing_net_name_list) {
+    if (matched_logical_aliases.contains(net_name)) {
+      continue;
+    }
     Violation violation;
     violation.set_violation_type(ViolationType::kNet);
     violation.set_net_name(LVSUTIL.getString("NETLIST/", net_name));
@@ -214,6 +298,9 @@ void EntityChecker::checkNet(ECModel& ec_model)
     violation_list.push_back(std::move(violation));
   }
   for (std::string& net_name : unexpected_net_name_list) {
+    if (matched_physical_aliases.contains(net_name)) {
+      continue;
+    }
     Violation violation;
     violation.set_violation_type(ViolationType::kNet);
     violation.set_net_name(LVSUTIL.getString("DEF/", net_name));
@@ -245,6 +332,7 @@ void EntityChecker::checkNet(ECModel& ec_model)
   if (def_pg_bindings.empty()) {
     return;
   }
+  const auto supply_aliases = matchSupplyAliases(netlist_data, def_data, alias_owner);
   std::map<std::string, std::vector<std::string>> mismatched_pg_terminals;
   for (const auto& [terminal, net] : netlist_data.get_pg_terminal_net_map()) {
     // DEF top-level supply ports can be represented differently in NETS and SPECIALNETS.
@@ -252,7 +340,9 @@ void EntityChecker::checkNet(ECModel& ec_model)
       continue;
     }
     const auto def_binding = def_pg_bindings.find(terminal);
-    if (def_binding == def_pg_bindings.end() || def_binding->second != net) {
+    const auto alias = supply_aliases.find(net);
+    if (def_binding == def_pg_bindings.end()
+        || (def_binding->second != net && (alias == supply_aliases.end() || alias->second != def_binding->second))) {
       mismatched_pg_terminals[net].push_back(terminal);
     }
   }
@@ -276,14 +366,14 @@ void EntityChecker::updateSummary(ECModel& ec_model)
   ECSummary& ec_summary = LVSDM.getDatabase().get_summary().ec_summary;
   ec_summary.reset();
 
-  ec_summary.netlist_io_num = ec_model.netlist_io_name_list.size();
-  ec_summary.def_io_num = ec_model.def_io_name_list.size();
-  ec_summary.netlist_instance_num = ec_model.netlist_instance_name_list.size();
-  ec_summary.def_instance_num = ec_model.def_instance_name_list.size();
-  ec_summary.netlist_net_num = ec_model.netlist_net_name_list.size();
-  ec_summary.def_net_num = ec_model.def_net_name_list.size();
+  ec_summary.netlist_io_num = ec_model.get_netlist_io_name_list().size();
+  ec_summary.def_io_num = ec_model.get_def_io_name_list().size();
+  ec_summary.netlist_instance_num = ec_model.get_netlist_instance_name_list().size();
+  ec_summary.def_instance_num = ec_model.get_def_instance_name_list().size();
+  ec_summary.netlist_net_num = ec_model.get_netlist_net_name_list().size();
+  ec_summary.def_net_num = ec_model.get_def_net_name_list().size();
 
-  std::vector<Violation>& violation_list = ec_model.violation_list;
+  std::vector<Violation>& violation_list = ec_model.get_violation_list();
   for (Violation& violation : violation_list) {
     if (violation.get_violation_type() == ViolationType::kIO) {
       ec_summary.io_difference_num++;

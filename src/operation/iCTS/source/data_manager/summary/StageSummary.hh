@@ -78,7 +78,8 @@ struct ClockElectricalViolations
   std::size_t cap = 0U;
   std::size_t slew = 0U;
   std::size_t fanout = 0U;
-  std::size_t routed = 0U;
+  // Full-track violations are already included in the capacitance count.
+  std::size_t full_track = 0U;
 
   [[nodiscard]] auto total() const -> std::size_t { return cap + slew + fanout; }
 };
@@ -136,7 +137,7 @@ struct QorSummary
   int32_t clock_member_buffer_count = 0;
   double max_clock_net_wirelength_um = 0.0;
   double total_clock_network_wirelength_um = 0.0;
-  int64_t max_clock_net_wirelength_dbu = 0;
+  int32_t max_clock_net_wirelength_dbu = 0;
   double total_clock_network_wirelength_dbu = 0.0;
   std::optional<int32_t> design_dbu_per_um = std::nullopt;
   int32_t clock_path_min_buffer = 0;

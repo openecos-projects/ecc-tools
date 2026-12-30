@@ -46,7 +46,7 @@ std::vector<std::pair<LimitObject, std::string>> resolveTargets(Tcl_Interp* inte
       throw std::invalid_argument("electrical limit requires design, port, pin, lib_pin or clock objects: " + name);
   }
   if (targets.empty())
-    throw EmptySelection("electrical limit requires a non-empty collection");
+    throw std::invalid_argument("electrical limit requires a non-empty collection");
   return targets;
 }
 }  // namespace

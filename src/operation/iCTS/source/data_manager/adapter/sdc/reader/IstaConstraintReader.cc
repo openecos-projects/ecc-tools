@@ -20,32 +20,21 @@
  */
 #include "IstaConstraintReader.hh"
 
-#include <any>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <map>
-#include <memory>
 #include <optional>
 #include <set>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "Database.hpp"
 #include "ElectricalLimits.hh"
-#include "Logger.hh"
-#include "Monitor.hh"
-#include "STAInterface.hpp"
 #include "TimingConstraints.hh"
 #include "common/AnalysisType.hpp"
 #include "common/TimingCaseValue.hpp"
 #include "common/TransType.hpp"
-#include "data_manager/DataManager.hpp"
-#include "dm_config.h"
-#include "idm.h"
 #include "network/Network.hpp"
 #include "network/Pin.hpp"
 #include "sdc/ElectricalLimits.hpp"
@@ -218,14 +207,6 @@ auto clockDeclaration(const ista::Database& database, const std::string& name, c
   decl.clock_name = name;
   decl.setup_uncertainty_ns = clock.get_setup_uncertainty();
   decl.hold_uncertainty_ns = clock.get_hold_uncertainty();
-  for (const auto analysis : {ista::AnalysisType::kMin, ista::AnalysisType::kMax}) {
-    const auto analysis_index = analysis == ista::AnalysisType::kMin ? 0U : 1U;
-    const auto variation = analysis == ista::AnalysisType::kMin ? ista::ClockVariation::kEarly : ista::ClockVariation::kLate;
-    for (const auto transition : {ista::TransType::kRise, ista::TransType::kFall}) {
-      const auto transition_index = transition == ista::TransType::kRise ? 0U : 1U;
-      decl.source_latency_ns.at(analysis_index).at(transition_index) = clock.get_source_latency(analysis, variation, transition);
-    }
-  }
   decl.period_ns = clock.get_period();
   decl.period_resolved = decl.period_ns > 0.0;
   decl.is_virtual = clock.get_source_objects().empty();
@@ -260,120 +241,6 @@ auto clockDeclaration(const ista::Database& database, const std::string& name, c
   return decl;
 }
 
-auto rejected(SdcConstraintStatusCode status, const std::string& detail) -> SdcClockData
-{
-  SdcClockData data;
-  data.status = status;
-  data.issues.push_back({status, "native_sta_import", detail});
-  data.diagnostics.push_back("native_sta_import:" + detail);
-  return data;
-}
-
-struct OwnedStaSession
-{
-  ista::STAInterface* sta = nullptr;
-  ~OwnedStaSession() { sta->destroySTA(); }
-};
-
-}  // namespace
-
-auto IstaConstraintReader::read(const std::string& work_dir, std::shared_ptr<const idm::RawLibertyGeneration> liberty) -> SdcClockData
-{
-  // Check ownership before even initializing the shared STA logger/database.
-  auto& sta = ista::STAInterface::getInst();
-  if (ista::DataManager::isInitialized() || sta.isInitialized()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "ista_session_in_use");
-  }
-  const auto& path = dmInst->get_config().get_sdc_path();
-  std::error_code error;
-  if (path.empty() || !std::filesystem::is_regular_file(path, error)) {
-    return rejected(SdcConstraintStatusCode::kFileError, "missing_sdc_file:" + path);
-  }
-  if (dmInst->get_idb_design() == nullptr || dmInst->get_idb_layout() == nullptr) {
-    return rejected(SdcConstraintStatusCode::kFileError, "loaded_idb_design_required");
-  }
-  const auto generation = liberty ? std::move(liberty) : dmInst->get_liberty_generation();
-  if (generation == nullptr || generation->get_libraries().empty()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "loaded_liberty_generation_required");
-  }
-  if (generation->get_paths() != dmInst->get_config().get_lib_paths()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "stale_liberty_generation");
-  }
-  const OwnedStaSession owned{&sta};
-  std::string diagnostic;
-  const std::map<std::string, std::any> config = {
-      {"-temp_directory_path", (std::filesystem::path(work_dir) / "native_sta_constraints").string()},
-      {"-thread_number", dmInst->get_config().get_thread_number()},
-      {"-output_timing_reports", int32_t{0}},
-      {"-output_timing_features", int32_t{0}},
-  };
-  Monitor monitor;
-  const bool loaded = sta.tryInitConstraints(config, diagnostic, true, generation);
-  if (ista::DataManager::isInitialized()) {
-    const auto& native = ista::DataManager::getInst();
-    const auto& command = native.firstSdcNetworkPromotionCommand();
-    CTSLOG.info(Loc::current(), "SDC port-view promoted to full network: ", command.empty() ? 0 : 1, ", first_command=", command.empty() ? "<none>" : command,
-                ", ensure_calls=", native.sdcNetworkRequests(), ", wall_s=", monitor.getElapsedSeconds());
-  }
-  if (!loaded) {
-    return rejected(SdcConstraintStatusCode::kUnsupported, diagnostic);
-  }
-  return snapshot(ista::DataManager::getInst().getDatabase());
-}
-
-namespace {
-
-auto appendTransitionValues(const std::string& name, ista::AnalysisType analysis, const auto& transitions, SdcClockData& data) -> void
-{
-  for (const auto& [transition, value] : transitions) {
-    data.clock_transitions.push_back({.clocks = {{.kind = SdcObjectKind::kClock, .name = name}},
-                                      .value_ns = value,
-                                      .transition = transitionKind(transition),
-                                      .min = analysis == ista::AnalysisType::kMin,
-                                      .max = analysis == ista::AnalysisType::kMax});
-  }
-}
-
-auto appendClockTransitions(const std::string& name, auto& clock, SdcClockData& data) -> void
-{
-  for (const auto& [analysis, transitions] : clock.get_transition_map()) {
-    appendTransitionValues(name, analysis, transitions, data);
-  }
-}
-
-auto appendClockSources(ista::Database& database, auto& clock, SdcClockData& data) -> void
-{
-  const auto& generated = clock.get_generated_clock_definition();
-  const auto& kinds = generated.has_value() ? generated->target_kinds : clock.get_source_kinds();
-  const auto& objects = clock.get_source_objects();
-  std::set<std::string> declared_objects;
-  for (std::size_t index = 0U; index < objects.size(); ++index) {
-    const auto kind = index < kinds.size() ? objectKind(kinds[index]) : SdcObjectKind::kUnknown;
-    addPinOrNet(database, kind, objects[index], data.constrained_nets);
-    declared_objects.insert(objects[index]);
-  }
-  for (const auto& source_pin : clock.get_source_list()) {
-    if (!declared_objects.contains(source_pin)) {
-      addPinOrNet(database, SdcObjectKind::kPin, source_pin, data.constrained_nets);
-    }
-  }
-  if (generated.has_value() && !generated->master_source.empty()) {
-    addPinOrNet(database, objectKind(generated->master_source_kind), generated->master_source, data.constrained_nets);
-  }
-}
-
-auto appendClockFacts(ista::Database& database, auto& sdc, SdcClockData& data) -> void
-{
-  for (auto& [name, clock] : sdc.get_clock_map()) {
-    data.clocks.push_back(clockDeclaration(database, name, clock));
-    if (clock.get_is_propagated()) {
-      data.propagated_clocks.push_back({.kind = SdcObjectKind::kClock, .name = name});
-    }
-    appendClockTransitions(name, clock, data);
-    appendClockSources(database, clock, data);
-  }
-}
-
 }  // namespace
 
 auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
@@ -386,17 +253,38 @@ auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
   data.size_only_insts = sdc.sizeOnlyInsts();
   data.constrained_nets = data.dont_touch_nets;
 
-  appendClockFacts(database, sdc, data);
-  const auto derate = [&](bool clock_path, ista::AnalysisType analysis, ista::TransType transition) -> double {
-    const auto value = sdc.timingDerates().factor(analysis, clock_path, transition, ista::DerateDelay::kCell);
-    return std::isfinite(value) && value > 0.0 ? value : 1.0;
-  };
-  for (const auto analysis : {ista::AnalysisType::kMin, ista::AnalysisType::kMax}) {
-    const auto analysis_index = analysis == ista::AnalysisType::kMin ? 0U : 1U;
-    for (const auto transition : {ista::TransType::kRise, ista::TransType::kFall}) {
-      const auto transition_index = transition == ista::TransType::kRise ? 0U : 1U;
-      data.clock_path_derate.at(analysis_index).at(transition_index) = derate(true, analysis, transition);
-      data.data_path_derate.at(analysis_index).at(transition_index) = derate(false, analysis, transition);
+  for (auto& [name, clock] : sdc.get_clock_map()) {
+    data.clocks.push_back(clockDeclaration(database, name, clock));
+    if (clock.get_is_propagated()) {
+      data.propagated_clocks.push_back({.kind = SdcObjectKind::kClock, .name = name});
+    }
+    for (const auto& [analysis, transitions] : clock.get_transition_map()) {
+      for (const auto& [transition, value] : transitions) {
+        data.clock_transitions.push_back({.clocks = {{.kind = SdcObjectKind::kClock, .name = name}},
+                                          .value_ns = value,
+                                          .transition = transitionKind(transition),
+                                          .min = analysis == ista::AnalysisType::kMin,
+                                          .max = analysis == ista::AnalysisType::kMax});
+      }
+    }
+    const auto& generated = clock.get_generated_clock_definition();
+    const auto& kinds = generated.has_value() ? generated->target_kinds : clock.get_source_kinds();
+    const auto& objects = clock.get_source_objects();
+    std::set<std::string> declared_objects;
+    for (std::size_t index = 0U; index < objects.size(); ++index) {
+      const auto kind = index < kinds.size() ? objectKind(kinds[index]) : SdcObjectKind::kUnknown;
+      addPinOrNet(database, kind, objects[index], data.constrained_nets);
+      declared_objects.insert(objects[index]);
+    }
+    for (const auto& source_pin : clock.get_source_list()) {
+      // A direct source has already been resolved with its declared type. Additional
+      // roots are the leaf pins of hierarchical sources.
+      if (!declared_objects.contains(source_pin)) {
+        addPinOrNet(database, SdcObjectKind::kPin, source_pin, data.constrained_nets);
+      }
+    }
+    if (generated.has_value() && !generated->master_source.empty()) {
+      addPinOrNet(database, objectKind(generated->master_source_kind), generated->master_source, data.constrained_nets);
     }
   }
   for (const auto& [name, value] : sdc.get_case_analysis_map()) {

@@ -24,10 +24,8 @@
 #include <limits>
 #include <string>
 
-#include "IdbCellMaster.h"
-#include "IdbDie.h"
-#include "IdbLayout.h"
-#include "IdbTerm.h"
+#include "data_manager/PhysicalFixture.hh"
+#include "data_manager/io/CtsGeometrySource.hh"
 #include "data_manager/io/Wrapper.hh"
 
 namespace icts_test {
@@ -38,30 +36,36 @@ class WrapperClockBufferGeometryTestInterface : public testing::Test
  protected:
   auto SetUp() -> void override
   {
-    _wrapper.set_idb_layout(&_layout);
-    _master = _layout.get_cell_master_list()->set_cell_master("BUF");
-    ASSERT_NE(_master, nullptr);
-    _master->set_width(1200);
-    _master->set_height(900);
-    _input = makePhysicalTerm("A", idb::IdbConnectDirection::kInput, 135, 210);
-    _output = makePhysicalTerm("Y", idb::IdbConnectDirection::kOutput, 817, 680);
+    _layer = db.layer("M1", {.width = 100});
+    _master = db.master("BUF", 1200, 900);
+    ASSERT_TRUE(_master);
+    _input = db.pin(_master, "A", eccdb::LibraryMasterTermDirection::kInput, _layer, {115, 190, 155, 230});
+    _output = db.pin(_master, "Y", eccdb::LibraryMasterTermDirection::kOutput, _layer, {797, 660, 837, 700});
+    _wrapper.init(db.source());
   }
 
-  auto makePhysicalTerm(const std::string& name, idb::IdbConnectDirection direction, int32_t x, int32_t y) -> idb::IdbTerm*
+  auto setWidth(uint32_t width) -> void
   {
-    auto* term = _master->add_term(name);
-    term->set_direction(direction);
-    term->set_average_position(x, y);
-    term->set_bounding_box(x - 20, y - 20, x + 20, y + 20);
-    term->add_port()->add_layer_shape()->add_rect(x - 20, y - 20, x + 20, y + 20);
-    return term;
+    auto& storage = db.library().cellMasterStorage();
+    auto master = storage.cellMaster(_master);
+    master.width = width;
+    storage.updateCellMaster(_master, std::move(master));
   }
 
-  idb::IdbLayout _layout;
+  auto inputPort() -> eccdb::LibraryMasterPortId { return db.library().masterPortStorage().masterPorts(_input).at(0); }
+
+  auto setInput(eccdb::Rect box) -> void
+  {
+    db.library().masterPortStorage().updateMasterPort(inputPort(),
+                                                      {.layer_clauses = {{.layer = eccdb::TechLayerId{_layer.entity()}, .geometry = {.rects = {box}}}}});
+  }
+
+  icts::test::PhysicalFixture db{1000};
   icts::Wrapper _wrapper;
-  idb::IdbCellMaster* _master = nullptr;
-  idb::IdbTerm* _input = nullptr;
-  idb::IdbTerm* _output = nullptr;
+  eccdb::TechRoutingLayerId _layer;
+  eccdb::LibraryCellMasterId _master;
+  eccdb::LibraryMasterTermId _input;
+  eccdb::LibraryMasterTermId _output;
 };
 
 TEST_F(WrapperClockBufferGeometryTestInterface, KeepsDistinctPhysicalTerminalOffsets)
@@ -76,9 +80,13 @@ TEST_F(WrapperClockBufferGeometryTestInterface, KeepsDistinctPhysicalTerminalOff
   EXPECT_EQ(geometry->input_offset_dbu.get_y(), 210);
   EXPECT_EQ(geometry->output_offset_dbu.get_x(), 817);
   EXPECT_EQ(geometry->output_offset_dbu.get_y(), 680);
-  EXPECT_EQ(_master->get_term_list().size(), 2U);
-  EXPECT_EQ(_input->get_average_position().get_x(), 135);
-  EXPECT_EQ(_output->get_average_position().get_x(), 817);
+  EXPECT_EQ(db.library().cellMasterStorage().cellMaster(_master).terms.size(), 2U);
+  const auto& ports = db.library().masterPortStorage();
+  const auto in = ports.boundingBox(inputPort());
+  const auto out = ports.boundingBox(ports.masterPorts(_output).at(0));
+  ASSERT_TRUE(in && out);
+  EXPECT_EQ(in->center().x, 135);
+  EXPECT_EQ(out->center().x, 817);
 }
 
 TEST_F(WrapperClockBufferGeometryTestInterface, RejectsUnresolvedNamesDirectionsAndFootprint)
@@ -90,31 +98,43 @@ TEST_F(WrapperClockBufferGeometryTestInterface, RejectsUnresolvedNamesDirections
   EXPECT_FALSE(_wrapper.queryClockBufferGeometry("BUF", "A", "missing").has_value());
   EXPECT_FALSE(_wrapper.queryClockBufferGeometry("BUF", "A", "A").has_value());
   EXPECT_FALSE(_wrapper.queryClockBufferGeometry("BUF", "Y", "A").has_value());
-  _master->set_width(0);
+  setWidth(0);
   EXPECT_FALSE(_wrapper.queryClockBufferGeometry("BUF", "A", "Y").has_value());
 }
 
 TEST_F(WrapperClockBufferGeometryTestInterface, DoesNotFabricateOffsetsForEmptyPhysicalPorts)
 {
-  _input->clear_port_list();
+  ASSERT_TRUE(db.library().masterPortStorage().destroyMasterPort(inputPort()));
   EXPECT_FALSE(_wrapper.queryClockBufferGeometry("BUF", "A", "Y").has_value());
-  auto* port = _input->add_port();
+  ASSERT_TRUE(db.library().masterPortStorage().createMasterPort(_input));
   EXPECT_FALSE(_wrapper.queryClockBufferGeometry("BUF", "A", "Y").has_value());
-  port->add_layer_shape()->add_rect(115, 190, 155, 230);
+  setInput({115, 190, 155, 230});
   EXPECT_TRUE(_wrapper.queryClockBufferGeometry("BUF", "A", "Y").has_value());
 }
 
 TEST_F(WrapperClockBufferGeometryTestInterface, RejectsAverageOutsidePhysicalBounds)
 {
-  _input->set_average_position(9000, 9000);
-  EXPECT_FALSE(_wrapper.queryClockBufferGeometry("BUF", "A", "Y").has_value());
+  // ECCDB derives the average directly from the rectangles. Exercise
+  // the same validation boundary with a deliberately stale average.
+  EXPECT_FALSE(icts::CheckedClockPinOffset({9000, 9000}, {115, 190, 155, 230}));
+  EXPECT_FALSE(icts::CheckedClockPinOffset({135, 210}, {115, 190, 115, 230}));
+}
+
+TEST_F(WrapperClockBufferGeometryTestInterface, PreservesMultiplePortsAndExternalPins)
+{
+  setInput({-60, 0, -40, 20});
+  ASSERT_TRUE(db.library().masterPortStorage().createMasterPort(_input));
+  ASSERT_TRUE(db.library().masterPortStorage().createMasterPort(
+      _input, {.layer_clauses = {{.layer = eccdb::TechLayerId{_layer.entity()}, .geometry = {.rects = {{-30, 20, -10, 40}}}}}}));
+  const auto geometry = _wrapper.queryClockBufferGeometry("BUF", "A", "Y");
+  ASSERT_TRUE(geometry);
+  EXPECT_EQ(geometry->input_offset_dbu.get_x(), -35);
+  EXPECT_EQ(geometry->input_offset_dbu.get_y(), 20);
 }
 
 TEST_F(WrapperClockBufferGeometryTestInterface, AcceptsARealZeroOffsetWithPhysicalGeometry)
 {
-  _input->set_average_position(0, 0);
-  _input->set_bounding_box(-20, -20, 20, 20);
-  _input->get_port_list().front()->get_layer_shape().front()->get_rect_list().front()->set_rect(-20, -20, 20, 20);
+  setInput({-20, -20, 20, 20});
   const auto geometry = _wrapper.queryClockBufferGeometry("BUF", "A", "Y");
   if (!geometry.has_value()) {
     FAIL() << "Expected BUF clock buffer geometry with zero offset.";
@@ -129,10 +149,8 @@ TEST_F(WrapperClockBufferGeometryTestInterface, ReadsCurrentPhysicalMasterAndRet
   if (!before.has_value()) {
     FAIL() << "Expected initial BUF clock buffer geometry.";
   }
-  _master->set_width(1600);
-  _input->set_average_position(245, 335);
-  _input->set_bounding_box(225, 315, 265, 355);
-  _input->get_port_list().front()->get_layer_shape().front()->get_rect_list().front()->set_rect(225, 315, 265, 355);
+  setWidth(1600);
+  setInput({225, 315, 265, 355});
   const auto after = _wrapper.queryClockBufferGeometry("BUF", "A", "Y");
   if (!after.has_value()) {
     FAIL() << "Expected updated BUF clock buffer geometry.";

@@ -17,7 +17,7 @@ add_subdirectory(power)
 add_subdirectory(builder)
 add_subdirectory(session)
 
-add_library(icts_source_data_manager_adapter_fast_sta STATIC FastSTA.cc FastSTAScopedView.cc)
+add_library(icts_source_data_manager_adapter_fast_sta STATIC FastSTA.cc FastSTAClockGateResize.cc)
 
 target_include_directories(icts_source_data_manager_adapter_fast_sta PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 

@@ -50,11 +50,6 @@ struct DriverMaster
   ClockPinElectricalLimits output_limits{};
 };
 
-inline auto PaddingCeiling(double base, double minimum_area) -> double
-{
-  return minimum_area > 0.0 ? base + std::max(0.05 * base, minimum_area) : base;
-}
-
 struct LibraryStageTiming
 {
   double median_load_pf;
@@ -62,7 +57,6 @@ struct LibraryStageTiming
   double median_delay_ns;
   double fastest_delay_ns;
   double robust_slew_limit_ns;
-  double unit_buffer_delay_ns = 0.0;
 };
 
 auto MeasureLibraryStageTiming(std::span<const DriverMaster> masters, double cap_limit_pf, double slew_limit_ns, const ClockRouteSegmentRc* rc = nullptr)
@@ -74,7 +68,24 @@ struct NetParasitics
   double physical_load_pf = 0.0;
   double timing_load_pf = 0.0;
   std::vector<double> elmore_ns;
-  [[nodiscard]] auto loadPf() const -> double { return std::max(physical_load_pf, timing_load_pf); }
+  // Additional physical coupling if all neighboring tracks along this route are occupied.
+  ClockWireCoupling remaining_coupling{};
+  double via_cap_pf = 0.0;
+  double occupied_sidewall_cap_pf = 0.0;
+  double detailed_route_reserve_pf = 0.0;
+  double macro_escape_reserve_pf = 0.0;
+  double exterior_route_reserve_pf = 0.0;
+  double promoted_exterior_load_pf = 0.0;
+  double preferred_run_cap_pf = 0.0;
+  double preferred_wire_cap_pf = 0.0;
+  double receiver_cap_pf = 0.0;
+  double dense_drop_reserve_pf = 0.0;
+  double competing_access_reserve_pf = 0.0;
+  double terminal_escape_cap_pf = 0.0;
+  double access_detour_reserve_pf = 0.0;
+  double terminal_detour_reserve_pf = 0.0;
+  [[nodiscard]] auto fullTrackLoadPf() const -> double { return physical_load_pf + remaining_coupling.physicalPf(); }
+  [[nodiscard]] auto projectedTrunkLoadPf(double receiver_cap_pf, double span_um, double cap_limit_pf) const -> double;
 };
 
 using EdgeValues = std::array<double, 2U>;  // rise, fall
@@ -105,13 +116,29 @@ struct MasterTiming
   double terminal_cap_pf = 0.0;
   double terminal_slew_ns = 0.0;
   double terminal_wirelength_um = 0.0;
+  double access_pf = 0.0;
+  double terminal_stack_pf = 0.0;
   double transition_budget_ns = 0.0;
 
-  [[nodiscard]] auto hasOperatingLimits() const -> bool { return transition_budget_ns > 0.0; }
-  [[nodiscard]] auto loadLimitPf(bool leaf) const -> double { return leaf && hasOperatingLimits() ? terminal_cap_pf : safe_cap_pf; }
-  [[nodiscard]] auto wireLimitUm(bool leaf) const -> double { return leaf && hasOperatingLimits() ? terminal_wirelength_um : safe_wirelength_um; }
-  [[nodiscard]] auto slewLimitNs(bool leaf) const -> double { return leaf && hasOperatingLimits() ? terminal_slew_ns : safe_slew_ns; }
-  [[nodiscard]] auto operatingLimitNs(bool leaf) const -> double { return leaf && hasOperatingLimits() ? terminal_slew_ns : transition_budget_ns; }
+  [[nodiscard]] auto reservesAccess() const -> bool { return transition_budget_ns > 0.0; }
+  [[nodiscard]] auto loadLimitPf(bool leaf) const -> double { return leaf && reservesAccess() ? terminal_cap_pf : safe_cap_pf; }
+  [[nodiscard]] auto wireLimitUm(bool leaf) const -> double { return leaf && reservesAccess() ? terminal_wirelength_um : safe_wirelength_um; }
+  [[nodiscard]] auto slewLimitNs(bool leaf) const -> double { return leaf && reservesAccess() ? terminal_slew_ns : safe_slew_ns; }
+  [[nodiscard]] auto operatingLimitNs(bool leaf) const -> double { return leaf && reservesAccess() ? terminal_slew_ns : transition_budget_ns; }
+  [[nodiscard]] auto accessReservePf(std::size_t terminal_drops) const -> double
+  {
+    // Only the driver can move on a leaf net. Pin geometry already
+    // includes the receiver row. Count only missing terminal vias.
+    if (terminal_drops == 0U)
+      return access_pf;
+    const double one_way = access_pf / 2.0;
+    // Without resolved pin layers a transition-limited driver must also
+    // survive a lateral escape returning to the original track. Only the
+    // horizontal/vertical run returns. Each stack is still counted once.
+    const double escape = terminal_stack_pf > 0.0 && terminal_cap_pf < hard_cap_pf ? one_way - terminal_stack_pf : 0.0;
+    return one_way + escape + terminal_drops * terminal_stack_pf;
+  }
+  [[nodiscard]] auto operatingLoadPf(const NetParasitics& route, double projected_pf, std::size_t terminal_drops) const -> double;
 
   [[nodiscard]] auto worstOutputSlew(double load_pf) const -> std::optional<EdgeValues>;
   [[nodiscard]] auto constrainInputSlew(double load_pf, const EdgeValues& output_limits) const -> std::optional<EdgeValues>;
@@ -155,7 +182,7 @@ struct BalancingWorkpoint
   double delay_ns;
 };
 
-auto BalancingWorkpoints(const StageTimingModel& timing, const ClockRouteSegmentRc& rc, double routed_cap_per_um, double slew_limit_ns,
+auto BalancingWorkpoints(const StageTimingModel& timing, const ClockRouteSegmentRc& rc, double full_track_cap_per_um, double slew_limit_ns,
                          bool use_settled_waveform = true) -> std::vector<BalancingWorkpoint>;
 auto BalancingAnchors(const Point<int>& source, const Point<int>& sink, std::size_t stages, double reach_dbu, double direction) -> std::vector<Point<int>>;
 
@@ -168,7 +195,7 @@ class StageTimingModel
                                 std::optional<double> design_slew_ns = std::nullopt) -> std::optional<StageTimingModel>;
 
   [[nodiscard]] auto referenceSlew() const -> EdgeValues { return {_reference_slew_ns, _reference_slew_ns}; }
-  [[nodiscard]] auto hasOperatingLimits() const -> bool { return _station_span_um > 0.0; }
+  [[nodiscard]] auto reservesAccess() const -> bool { return _station_span_um > 0.0; }
   [[nodiscard]] auto robustSlewLimit() const -> double { return _robust_slew_limit_ns; }
   [[nodiscard]] auto stageDelay() const -> double { return _stage_delay_ns; }
   [[nodiscard]] auto bufferedDelayPerUm() const -> double { return _buffered_delay_ns_per_um; }

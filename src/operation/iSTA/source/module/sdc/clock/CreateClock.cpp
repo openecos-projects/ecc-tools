@@ -114,7 +114,12 @@ unsigned TclCreateClock::exec()
   auto& clock_map = database.sdc().get_clock_map();
   std::vector<std::string> source_list;
   if (object_option->is_set_val()) {
-    source_list = findClockSources(interpreter(), database, getOptionObjects("objects"));
+    try {
+      source_list = findClockSources(interpreter(), database, getOptionObjects("objects"));
+    } catch (const std::exception& error) {
+      setTclError(error.what());
+      return 0;
+    }
     if (source_list.empty()) {
       setTclError("create_clock source collection resolved to empty");
       return 0;

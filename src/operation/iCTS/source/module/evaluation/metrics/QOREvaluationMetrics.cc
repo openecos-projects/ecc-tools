@@ -260,7 +260,7 @@ auto ClockCellMetricIssueName(ClockCellMetricIssue issue) -> const char*
 
 auto AccumulateInstStatistics(Wrapper& wrapper, const Inst& inst, const ClockPropagationArc* propagation_arc, Qor& statistics) -> ClockCellMetricStatus
 {
-  if (!inst.is_buffer() && !inst.is_inverter()) {
+  if (!inst.is_buffer()) {
     return {};
   }
 
@@ -353,7 +353,7 @@ auto AppendClockNetStatistics(const std::vector<ClockNetMeasurement>& measuremen
     summary.total_clock_network_wirelength_um += wirelength_um;
     summary.max_clock_net_wirelength_um = std::max(summary.max_clock_net_wirelength_um, wirelength_um);
     summary.total_clock_network_wirelength_dbu += static_cast<double>(wirelength);
-    summary.max_clock_net_wirelength_dbu = std::max(summary.max_clock_net_wirelength_dbu, wirelength);
+    summary.max_clock_net_wirelength_dbu = std::max(summary.max_clock_net_wirelength_dbu, static_cast<int32_t>(wirelength));
     addWirelengthByRole(statistics, measurement.role, wirelength_um, hpwl_um);
   }
 }

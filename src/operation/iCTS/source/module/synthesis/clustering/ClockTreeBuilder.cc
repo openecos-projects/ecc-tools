@@ -46,7 +46,6 @@
 #include "io/Wrapper.hh"
 
 namespace icts::clustering {
-
 namespace {
 
 struct BoundaryTiming
@@ -294,13 +293,6 @@ struct BoundaryTiming
   std::unordered_map<FastStaNodeId, Summary> summaries;
 };
 
-auto clockOwner(const Design& design, const Net* net) -> const Clock*
-{
-  const auto clocks = design.get_clocks();
-  const auto owner = std::ranges::find_if(clocks, [&](const Clock* clock) { return net != nullptr && clock != nullptr && clock->containsNet(net); });
-  return owner == clocks.end() ? nullptr : *owner;
-}
-
 auto failure(std::string reason) -> ClockBuildResult
 {
   ClockBuildResult result;
@@ -498,22 +490,24 @@ struct ClockTreeBuilder::TimingSnapshot
   std::vector<Path> paths_by_late;
 };
 
-static const auto buildForNetImpl
-    = [](ClockTreeBuilder& self, const ClockBuildRequest& request, const ClockTreeBuilder::SourceSizing& size_source) -> ClockBuildResult {
-  if (request.root_net == nullptr || request.wrapper == nullptr || request.config == nullptr || request.fast_sta == nullptr || request.timing_owner == nullptr)
+auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBuildResult
+{
+  if (request.root_net == nullptr || request.wrapper == nullptr || request.config == nullptr || request.fast_sta == nullptr
+      || request.timing_owner == nullptr) {
     return failure("unified clock domain dependencies are unavailable");
+  }
   const auto* source = request.root_net->get_driver();
-  if (source == nullptr || request.sinks.empty())
+  if (source == nullptr || request.sinks.empty()) {
     return failure("unified clock domain has no driver or loads");
+  }
   Monitor monitor;
-  std::unique_lock preparation_lock(*self._preparation_lock);
+  std::unique_lock preparation_lock(*_preparation_lock);
   if (request.timing_context
-      && (self._timing_snapshot == nullptr || self._timing_snapshot->context_id != *request.timing_context
-          || self._timing_snapshot->authority != request.fast_sta)) {
-    self._timing_snapshot = std::make_shared<ClockTreeBuilder::TimingSnapshot>(*request.fast_sta, *request.timing_context, self._paths);
+      && (_timing_snapshot == nullptr || _timing_snapshot->context_id != *request.timing_context || _timing_snapshot->authority != request.fast_sta)) {
+    _timing_snapshot = std::make_shared<TimingSnapshot>(*request.fast_sta, *request.timing_context, _paths);
   }
   BoundaryTiming empty_boundary(std::nullopt);
-  auto& boundary = !request.timing_context ? empty_boundary : self._timing_snapshot->boundary;
+  auto& boundary = !request.timing_context ? empty_boundary : _timing_snapshot->boundary;
   const auto* source_arc = request.timing_owner->findPropagationArc(source);
   if (source_arc != nullptr && (source_arc->output_pin != source || source_arc->origin != ClockPropagationOrigin::kTracedInput)) {
     source_arc = nullptr;
@@ -522,7 +516,7 @@ static const auto buildForNetImpl
   {
     Pin* pin;
     std::string name;
-    const ClockTreeBuilder::LoadLibraryFacts* library;
+    const LoadLibraryFacts* library;
   };
   std::vector<LoadPin> pins;
   pins.reserve(request.root_net->get_loads().size());
@@ -530,14 +524,14 @@ static const auto buildForNetImpl
   const auto sdc_max_tran = config.has_sdc_max_transition() ? std::optional<double>{config.get_sdc_max_transition_ns()} : std::nullopt;
   const std::array transition_limits{config.get_max_sink_tran(), config.get_max_buf_tran()};
   const std::string empty_master;
-  std::map<std::pair<std::string, std::string>, ClockTreeBuilder::LoadLibraryFacts> port_facts;
+  std::map<std::pair<std::string, std::string>, LoadLibraryFacts> port_facts;
   for (auto* pin : request.root_net->get_loads()) {
     if (pin == nullptr || pin->get_net() != request.root_net) {
       continue;
     }
     const auto* inst = pin->get_inst();
     const auto& master = inst == nullptr ? empty_master : inst->get_cell_master();
-    auto& library_facts = pin->is_io() ? port_facts : self._library_facts;
+    auto& library_facts = pin->is_io() ? port_facts : _library_facts;
     auto [found, inserted] = library_facts.try_emplace({master, pin->get_name()});
     auto& facts = found->second;
     if (inserted) {
@@ -547,19 +541,20 @@ static const auto buildForNetImpl
             = request.wrapper->queryPinSlewLimit({.pin = pin, .configured_max_sink_tran_ns = transition_limits[role], .sdc_max_transition_ns = sdc_max_tran});
       }
       facts.electrical = &request.wrapper->queryLibertyElectricalPin(master, pin->get_name());
-      facts.receiver = inst == nullptr ? nullptr : self._receiver_cells.get(*request.wrapper, master);
+      facts.receiver = inst == nullptr ? nullptr : _receiver_cells.get(*request.wrapper, master);
     }
     pins.push_back({pin, Design::getPinFullName(pin), &facts});
   }
   std::ranges::sort(pins, {}, &LoadPin::name);
   const auto& clock_name = request.timing_owner->get_clock_name();
+  const auto clock_tran = config.get_sdc_clock_transition_ns(clock_name);
+  const bool has_clock_tran_budget = clock_tran.has_value() && std::isfinite(*clock_tran) && *clock_tran > 0.0;
   std::vector<ClockLoad> loads(pins.size());
   std::vector<std::exception_ptr> errors(pins.size());
-  std::exception_ptr parallel_error;
-  std::mutex parallel_error_mutex;
   std::vector<unsigned char> unavailable(pins.size());
+  int clock_tran_tightened_load = 0;
   std::size_t rebuilt_boundary_loads = 0U;
-  const auto prepare_load = [&](std::size_t index) {
+  const auto prepare_load = [&](std::size_t index, int& tightened) {
     const auto& entry = pins[index];
     auto* pin = entry.pin;
     const auto* inst = pin->get_inst();
@@ -575,10 +570,10 @@ static const auto buildForNetImpl
       unavailable[index] = true;
       return;
     }
-    const auto electrical
-        = self._limits.clockPin({entry.name, master, pin->get_name(), pin->is_io()}, *entry.library->electrical, clock_name,
-                                pin->is_io() ? std::nullopt : UsableElectricalLimit(configured_tran), std::nullopt,
-                                UsableElectricalLimit(config.get_sdc_max_transition_ns()), UsableElectricalLimit(config.get_sdc_max_cap_pf()));
+    tightened |= has_clock_tran_budget && *clock_tran < *slew;
+    const auto electrical = _limits.clockPin({entry.name, master, pin->get_name(), pin->is_io()}, *entry.library->electrical, clock_name,
+                                             pin->is_io() ? std::nullopt : UsableElectricalLimit(configured_tran), std::nullopt,
+                                             UsableElectricalLimit(config.get_sdc_max_transition_ns()), UsableElectricalLimit(config.get_sdc_max_cap_pf()));
     auto kind = inst != nullptr && inst->is_macro_block() ? LoadKind::kSinkMacro : LoadKind::kSinkFF;
     if (traced) {
       kind = LoadKind::kExistingClockBranch;
@@ -589,27 +584,20 @@ static const auto buildForNetImpl
         .access_geom = {.point = pin->get_location()},
         .pin_cap_pf = *cap,
         .slew_limit_ns = *slew,
-        .trigger_edge = clockLoadTriggerEdge(entry.library->receiver),
         .pin = pin,
         .receiver_cell = entry.library->receiver,
         .electrical = electrical,
     };
   };
   const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
-#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && pins.size() > 1024U)
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && pins.size() > 1024U) \
+    reduction(| : clock_tran_tightened_load)
   for (std::ptrdiff_t index = 0; index < std::ssize(pins); ++index) {
     try {
-      prepare_load(static_cast<std::size_t>(index));
+      prepare_load(index, clock_tran_tightened_load);
     } catch (...) {
       errors[index] = std::current_exception();
-      std::scoped_lock lock(parallel_error_mutex);
-      if (!parallel_error) {
-        parallel_error = errors[index];
-      }
     }
-  }
-  if (parallel_error) {
-    std::rethrow_exception(parallel_error);
   }
   for (std::size_t index = 0; index < pins.size(); ++index) {
     if (errors[index]) {
@@ -631,35 +619,26 @@ static const auto buildForNetImpl
       }
       downstream_window_max_ns = std::max(downstream_window_max_ns, load.arrival_max_ns);
     }
-    if (config.has_sink_latency_offsets() && (load.kind == LoadKind::kSinkFF || load.kind == LoadKind::kSinkMacro)) {
-      const double virt_ns = config.virtualSinkDelayNs(pins[index].name);
-      if (virt_ns > 0.0) {
-        load.applyArrivalOffset(virt_ns);
-        downstream_window_max_ns = std::max(downstream_window_max_ns, load.arrival_max_ns);
-      }
-    }
   }
   const double port_slew = request.config->get_root_input_slew();
   const auto* arrival_reference = source;
-  bool root_cell_modeled = false;
   std::string preparation_failure;
-  const auto build = [&](ClusterSynthMetrics& out_metrics, DriverAnchorPullStats& out_pulls) -> std::optional<ClockBuildResult> {
-    auto input = ClusterSynthesizer::prepare(*request.wrapper, *request.config, *request.root_net, loads, {port_slew, port_slew}, request.name_prefix,
-                                             self._limits, clock_name, false, self._preparation, &preparation_failure);
+  const auto build_with = [&](const std::vector<ClockLoad>& attempt_loads, bool use_slew_target, ClusterSynthMetrics& out_metrics,
+                              DriverAnchorPullStats& out_pulls) -> std::optional<ClockBuildResult> {
+    auto input = ClusterSynthesizer::prepare(*request.wrapper, *request.config, *request.root_net, attempt_loads, {port_slew, port_slew}, request.name_prefix,
+                                             _limits, clock_name, use_slew_target, _preparation, &preparation_failure);
     if (!input) {
       return std::nullopt;
     }
     input->concise = request.concise;
     input->defer_connections = request.defer_connections;
-    input->report_failure = true;
+    input->report_failure = !use_slew_target;
     input->source.preserved_cell = source_arc != nullptr;
-    input->single_gate_tier
-        = source_arc && source_arc->kind == ClockPropagationKind::kClockGate && request.timing_owner->get_propagation_arcs().size() <= input->max_fanout;
     const auto* clock_source = request.timing_owner->get_clock_source_net();
     input->align_boundary_latency = input->source.preserved_cell || request.root_net == clock_source;
-    if (input->align_boundary_latency && request.timing_context && self._timing_snapshot) {
+    if (input->align_boundary_latency && request.timing_context && _timing_snapshot) {
       input->timed_early_loads
-          = [snapshot = self._timing_snapshot](std::span<const ClockLoad> loads, std::size_t late) { return snapshot->timedEarlyLoads(loads, late); };
+          = [snapshot = _timing_snapshot](std::span<const ClockLoad> loads, std::size_t late) { return snapshot->timedEarlyLoads(loads, late); };
     }
     if (source_arc != nullptr && source_arc->input_pin != nullptr) {
       const auto* upstream = source_arc->input_pin->get_net();
@@ -670,13 +649,13 @@ static const auto buildForNetImpl
         }
       }
     }
-    const auto set_source_slews = [&](const Pin& slew_pin, const Clock& input_owner, bool root_cell_input) -> void {
+    const auto set_source_slews = [&](const Pin& slew_pin) -> void {
       input->source.slew_ns = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kLate);
       auto early_slew = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kEarly);
-      if (root_cell_input && request.design != nullptr) {
+      if (source_arc != nullptr && source_arc->input_pin == &slew_pin && request.design != nullptr) {
         const auto* upstream = slew_pin.get_net();
         const auto* driver = upstream == nullptr ? nullptr : upstream->get_driver();
-        const auto* driver_arc = driver == nullptr ? nullptr : input_owner.findPropagationArc(driver);
+        const auto* driver_arc = driver == nullptr ? nullptr : request.timing_owner->findPropagationArc(driver);
         const bool built_upstream = driver_arc != nullptr && driver_arc->output_pin == driver && driver_arc->origin == ClockPropagationOrigin::kSynthesized;
         const bool boundary_driver = driver_arc != nullptr && driver_arc->output_pin == driver && driver_arc->kind != ClockPropagationKind::kBuffer
                                      && driver_arc->kind != ClockPropagationKind::kInverter;
@@ -685,29 +664,23 @@ static const auto buildForNetImpl
                                     && upstream->get_loads().size() + upstream->get_ignore_loads().size() > config.get_max_fanout();
         // A boundary's input is priced before its upstream region is built.
         // Only use the CTS delivery budget on a net that CTS will drive.
-        if (upstream != nullptr && input_owner.containsNet(upstream)
-            && (built_upstream || boundary_driver || oversized_tree || upstream == input_owner.get_clock_source_net())
-            && !input_owner.isExternalPadBoundaryNet(*upstream) && !request.design->dont_touch_nets().contains(upstream->get_name())
+        if (upstream != nullptr && request.timing_owner->containsNet(upstream)
+            && (built_upstream || boundary_driver || oversized_tree || upstream == request.timing_owner->get_clock_source_net())
+            && !request.timing_owner->isExternalPadBoundaryNet(*upstream) && !request.design->dont_touch_nets().contains(upstream->get_name())
             && !request.wrapper->isPreexistingRoutedNet(upstream->get_name())) {
           const auto budget = request.wrapper->queryPinSlewLimit(
               {.pin = &slew_pin, .configured_max_sink_tran_ns = config.get_max_buf_tran(), .sdc_max_transition_ns = sdc_max_tran});
           const auto& master = slew_pin.get_inst()->get_cell_master();
-          const auto limits = self._limits.clockPin({Design::getPinFullName(&slew_pin), master, slew_pin.get_name(), slew_pin.is_io()},
-                                                    request.wrapper->queryLibertyElectricalPin(master, slew_pin.get_name()), input_owner.get_clock_name(),
-                                                    budget, std::nullopt, sdc_max_tran);
+          const auto limits
+              = _limits.clockPin({Design::getPinFullName(&slew_pin), master, slew_pin.get_name(), slew_pin.is_io()},
+                                 request.wrapper->queryLibertyElectricalPin(master, slew_pin.get_name()), clock_name, budget, std::nullopt, sdc_max_tran);
           for (std::size_t edge = 0U; edge < early_slew.size(); ++edge) {
             double limit = budget.value_or(std::numeric_limits<double>::infinity());
             limit = std::min(limit, limits.slew_ns[edge].value_or(limit));
-            if (source_arc && source_arc->kind == ClockPropagationKind::kClockGate && input->timing && std::isfinite(limit)) {
-              if (!input->source.input_limit_ns) {
-                input->source.input_limit_ns = input->source.slew_ns;
-              }
-              (*input->source.input_limit_ns)[edge] = limit;
-              input->source.slew_ns[edge] = std::min(input->timing->referenceSlew()[edge], limit);
-              early_slew[edge] = std::min(early_slew[edge], input->source.slew_ns[edge]);
-            } else {
-              input->source.slew_ns[edge] = std::min(input->source.slew_ns[edge], limit);
+            if (use_slew_target && has_clock_tran_budget) {
+              limit = std::min(limit, *clock_tran);
             }
+            input->source.slew_ns[edge] = std::min(input->source.slew_ns[edge], limit);
             if (early_slew[edge] > limit) {
               early_slew[edge] = input->source.slew_ns[edge];
             }
@@ -735,32 +708,16 @@ static const auto buildForNetImpl
       }
       // The closure's arrival is relative to the exact pin whose waveform it priced.
       arrival_reference = input->source.liberty ? source_arc->input_pin : source;
-      set_source_slews(*arrival_reference, *request.timing_owner, arrival_reference != source);
+      set_source_slews(*arrival_reference);
     } else if (input->source.liberty && source->get_inst() != nullptr) {
       for (const auto* pin : source->get_inst()->get_pins()) {
         if (pin->get_name() == input->source.liberty->input_port) {
-          set_source_slews(*pin, *request.timing_owner, false);
+          set_source_slews(*pin);
           break;
         }
       }
     } else {
-      // A generated clock starts at a cell that another clock drives. Its
-      // propagated output slew describes the net before buffering, so price
-      // the cell itself on the load this tree gives it.
-      auto root_cell = request.timing_context ? request.fast_sta->resolveClockRootCell(*request.timing_context, Design::getPinFullName(source)) : std::nullopt;
-      const auto* input_pin = root_cell && request.design != nullptr ? request.design->findPin(root_cell->input_pin) : nullptr;
-      const auto* input_owner = input_pin == nullptr ? nullptr : clockOwner(*request.design, input_pin->get_net());
-      if (input_owner != nullptr) {
-        input->source.liberty = std::move(root_cell->cell);
-        root_cell_modeled = true;
-        set_source_slews(*input_pin, *input_owner, true);
-      } else {
-        set_source_slews(*source, *request.timing_owner, false);
-      }
-    }
-    if (size_source && input->source.liberty) {
-      if (auto selected = size_source(*input, self._limits, out_metrics, out_pulls))
-        return selected;
+      set_source_slews(*source);
     }
     preparation_lock.unlock();
     auto result = ClusterSynthesizer::build(*input, &out_metrics, &out_pulls);
@@ -772,15 +729,34 @@ static const auto buildForNetImpl
   ClusterSynthMetrics metrics;
   std::optional<ClockBuildResult> build_result;
   DriverAnchorPullStats accepted_pulls;
-  build_result = build(metrics, accepted_pulls);
+  const double hard_slew = config.has_sdc_max_transition() ? config.get_sdc_max_transition_ns() : config.get_max_buf_tran();
+  if (has_clock_tran_budget && (clock_tran_tightened_load || *clock_tran < hard_slew)) {
+    auto budget_loads = loads;
+    for (auto& load : budget_loads) {
+      load.slew_limit_ns = std::min(load.slew_limit_ns, *clock_tran);
+      for (auto& edge : load.electrical.slew_ns) {
+        edge = std::min(edge.value_or(*clock_tran), *clock_tran);
+      }
+    }
+    DriverAnchorPullStats budget_pulls;
+    build_result = build_with(budget_loads, true, metrics, budget_pulls);
+    if (build_result && build_result->summary.success) {
+      accepted_pulls = budget_pulls;
+    } else {
+      metrics = {};
+      build_result = build_with(loads, false, metrics, accepted_pulls);
+    }
+  } else {
+    build_result = build_with(loads, false, metrics, accepted_pulls);
+  }
   if (!build_result) {
     return failure(std::move(preparation_failure));
   }
   auto result = std::move(*build_result);
-  self._driver_pulls += accepted_pulls;
+  _driver_pulls += accepted_pulls;
   const auto publish = [&](const Pin& pin, BoundaryArrivalWindow window) {
     if (request.defer_connections) {
-      self._pending_windows[request.name_prefix].emplace_back(&pin, window);
+      _pending_windows[request.name_prefix].emplace_back(&pin, window);
     } else {
       boundary.publish(pin, window);
     }
@@ -792,13 +768,9 @@ static const auto buildForNetImpl
     }
     const EdgeArrivalWindow late{metrics.edge_arrival_min_ns, metrics.edge_arrival_max_ns};
     const auto reference_depth = metrics.max_path_depth + static_cast<std::size_t>(arrival_reference != source);
-    // The cell driving a generated root belongs to its master clock's tree.
-    // Only the arrivals after that cell describe this root.
-    if (!root_cell_modeled) {
-      publish(*arrival_reference,
-              {metrics.arrival_min_ns, metrics.arrival_max_ns, metrics.terminal_count, reference_depth, buffer_count, late, metrics.max_generated_depth});
-    }
-    if (arrival_reference != source || root_cell_modeled) {
+    publish(*arrival_reference,
+            {metrics.arrival_min_ns, metrics.arrival_max_ns, metrics.terminal_count, reference_depth, buffer_count, late, metrics.max_generated_depth});
+    if (arrival_reference != source) {
       const double post_min = std::max(0.0, metrics.arrival_min_ns - metrics.source_cell_delay_min_ns);
       const double post_max = std::max(post_min, metrics.arrival_max_ns - metrics.source_cell_delay_max_ns);
       EdgeArrivalWindow post;
@@ -818,11 +790,6 @@ static const auto buildForNetImpl
               ", clustering_cpu_s=", build_monitor.getCPUSeconds(), ", clustering_wall_s=", build_monitor.getElapsedSeconds(),
               ", success=", result.summary.success);
   return result;
-};
-
-auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request, const SourceSizing& size_source) -> ClockBuildResult
-{
-  return buildForNetImpl(*this, request, size_source);
 }
 
 void ClockTreeBuilder::publishBoundaryWindows()

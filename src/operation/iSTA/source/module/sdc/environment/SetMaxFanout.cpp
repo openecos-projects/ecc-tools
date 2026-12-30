@@ -47,7 +47,8 @@ unsigned TclSetMaxFanout::exec()
   Database& database = STADM.getDatabase();
   const auto objects = getOptionObjects("objects");
   if (objects.empty()) {
-    throw EmptySelection("set_max_fanout requires a non-empty collection");
+    setTclError("set_max_fanout requires a non-empty collection");
+    return 0;
   }
   bool design = false;
   std::set<std::string> ports;

@@ -1,6 +1,5 @@
 add_library(ista_data_manager
     ${ISTA_DATA_MANAGER}/DataManager.cpp
-    sdc/SdcModelDump.cpp
 )
 
 target_link_libraries(ista_data_manager

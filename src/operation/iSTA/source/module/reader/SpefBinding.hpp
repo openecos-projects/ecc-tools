@@ -61,7 +61,6 @@ struct SpefNameSyntax
   char pin = ':';
   std::string bus = "[]";
   std::span<const std::string> literal_prefixes;
-  std::unordered_set<std::string_view> declared_nets;
 
   bool read(const spef::Exchange& file);
   std::string couplingName(const std::string& name, spef::NameOrigin origin) const;

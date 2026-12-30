@@ -1,0 +1,5 @@
+find_package(GTest REQUIRED)
+include(GoogleTest)
+add_executable(eccdb_hierarchy_test DesignHierarchyStorageTest.cpp)
+target_link_libraries(eccdb_hierarchy_test PRIVATE eccdb_hierarchy eccdb_session GTest::gtest_main)
+gtest_discover_tests(eccdb_hierarchy_test)

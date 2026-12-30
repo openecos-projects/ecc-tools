@@ -3,7 +3,7 @@
 
 #include "LayoutMetal.hpp"
 #include "DensityGeometry.hpp"
-#include "ircx/itf/Reader.hpp"
+#include "ProcessReader.hpp"
 
 int main()
 {
@@ -60,7 +60,7 @@ int main()
     return 1;
   }
   for (const bool custom_window : {false, true}) {
-    const auto process = itf::parse(std::string("CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12 ")
+    const auto process = parseProcess(std::string("CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12 ")
         + (custom_window ? "DENSITY_BOX_WEIGHTING_FACTOR {(20,1)} " : "")
         + R"(POLYNOMIAL_BASED_THICKNESS_VARIATION {DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
               POLYNOMIAL_COEFFICIENTS {1} DENSITY_BOUNDS_VS_WIDTH {(.1,0,1)}}})");
@@ -72,9 +72,9 @@ int main()
     auto metal = MetalDensity::build(rectangles);
     if (!metal)
       return 1;
-    const process::WireGeometryInput input{&process.technology->conductors[0], 0, 2, {{0,10}}};
-    const std::vector<process::EffectiveWireSegment> snapshot{{0,0,10,{2,.1}}};
-    const auto profile = finalizeDensityGeometry(input, snapshot, true, &*metal, nullptr, itf::EffectDomain::kResistance);
+    const WireGeometryInput input{&process.technology->conductors[0], 0, 2, {{0,10}}};
+    const std::vector<EffectiveWireSegment> snapshot{{0,0,10,{2,.1}}};
+    const auto profile = finalizeDensityGeometry(input, snapshot, true, &*metal, nullptr, ProcessEffectType::kResistance);
     if (!profile || profile->empty()) {
       std::cerr << "FAIL: density window finalization failed\n";
       return 1;

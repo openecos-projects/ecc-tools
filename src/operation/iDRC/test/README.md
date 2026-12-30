@@ -102,14 +102,10 @@ Each case is run several times, each run with a fresh `DataManager` and
   exactly the required spacing.
 - Test one rule per case, and use `check` to keep other enabled rules out.
 
-## Known failing cases
+## Cluster boundary regressions
 
-These four cases fail on `d4b6f0a`. They show two defects in how
-`RuleValidator` partitions the layout into clusters.
-
-| Case | Failure |
-|---|---|
-| `metal_short_on_cluster_boundary` | The zero-area short between two abutting nets is dropped, because `processRVCluster()` keeps a violation only if it open-overlaps a cluster. A zero-width rectangle on a boundary open-overlaps neither neighbour. `metal_short_on_cluster_boundary_control` differs only by not moving the cluster origin, and passes. |
-| `metal_short_abutting` | Same defect, triggered through `vary pitch=10`. |
-| `minimum_area_split_polygon` | A cluster receives only some rectangles of a legal net polygon, measures the fragment and reports `minimum_area`. `minimum_area_split_polygon_control` lets the cluster see the whole polygon, and passes. |
-| `minimum_area_cluster_split` | Same defect, triggered through `vary pitch=20`. |
+The metal short cases check that abutting nets produce a zero-width violation
+even on a cluster boundary. The minimum area cases vary the cluster pitch and
+segment endpoints to exercise partial views of the same polygon. A legal
+polygon must remain legal, and an undersized polygon must produce one
+violation with its full bounds.

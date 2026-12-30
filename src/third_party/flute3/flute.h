@@ -32,10 +32,6 @@
 #ifndef __FLUTE_H__
 #define __FLUTE_H__
 
-#include <stdint.h>
-
-#include <vector>
-
 namespace Flute {
 
 /*****************************/
@@ -50,19 +46,17 @@ namespace Flute {
 #define FLUTE_POSTFILE "POST9.dat"  // LUT for POST (Steiner Tree)
 #define FLUTE_D 9                   // LUT is used for d <= FLUTE_D, FLUTE_D <= 9
 
-typedef int64_t DTYPE;
+typedef int DTYPE;
 
-typedef struct
-{
-  DTYPE x, y;  // starting point of the branch
-  int n;       // index of neighbor
+typedef struct {
+        DTYPE x, y;  // starting point of the branch
+        int n;       // index of neighbor
 } Branch;
 
-typedef struct
-{
-  int deg;         // degree
-  DTYPE length;    // total wirelength
-  Branch* branch;  // array of tree branches
+typedef struct {
+        int deg;         // degree
+        DTYPE length;    // total wirelength
+        Branch *branch;  // array of tree branches
 } Tree;
 
 // User-Callable Functions
@@ -79,21 +73,10 @@ void readLUT();
 void deleteLUT();
 DTYPE flute_wl(int d, DTYPE x[], DTYPE y[], int acc);
 Tree flute(int d, DTYPE x[], DTYPE y[], int acc);
-
-inline Tree flute(int d, int x[], int y[], int acc)
-{
-  std::vector<DTYPE> wide_x(static_cast<std::size_t>(d));
-  std::vector<DTYPE> wide_y(static_cast<std::size_t>(d));
-  for (int index = 0; index < d; ++index) {
-    wide_x.at(static_cast<std::size_t>(index)) = x[index];
-    wide_y.at(static_cast<std::size_t>(index)) = y[index];
-  }
-  return flute(d, wide_x.data(), wide_y.data(), acc);
-}
 DTYPE wirelength(Tree t);
 void printtree(Tree t);
 void plottree(Tree t);
-void write_svg(Tree t, const char* filename);
+void write_svg(Tree t, const char *filename);
 void free_tree(Tree t);
 
 // Other useful functions
@@ -105,54 +88,48 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc);
 Tree flutes_HD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc);
 Tree flutes_RDP(int d, DTYPE xs[], DTYPE ys[], int s[], int acc);
 
-inline DTYPE flutes_wl_LMD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
-{
-  if (d <= FLUTE_D) {
-    return flutes_wl_LD(d, xs, ys, s);
-  } else {
-    return flutes_wl_MD(d, xs, ys, s, acc);
-  }
+inline DTYPE flutes_wl_LMD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
+        if (d <= FLUTE_D) {
+                return flutes_wl_LD(d, xs, ys, s);
+        } else {
+                return flutes_wl_MD(d, xs, ys, s, acc);
+        }
 }
 
-inline DTYPE flutes_wl_ALLD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
-{
-  return flutes_wl_LMD(d, xs, ys, s, acc);
+inline DTYPE flutes_wl_ALLD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
+        return flutes_wl_LMD(d, xs, ys, s, acc);
 }
 
-inline DTYPE flutes_wl(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
-{
-  if (FLUTE_REMOVE_DUPLICATE_PIN == 1) {
-    return flutes_wl_RDP(d, xs, ys, s, acc);
-  } else {
-    return flutes_wl_ALLD(d, xs, ys, s, acc);
-  }
+inline DTYPE flutes_wl(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
+        if (FLUTE_REMOVE_DUPLICATE_PIN == 1) {
+                return flutes_wl_RDP(d, xs, ys, s, acc);
+        } else {
+                return flutes_wl_ALLD(d, xs, ys, s, acc);
+        }
 }
 
-inline Tree flutes_ALLD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
-{
-  if (d <= FLUTE_D) {
-    return flutes_LD(d, xs, ys, s);
-  } else {
-    return flutes_MD(d, xs, ys, s, acc);
-  }
+inline Tree flutes_ALLD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
+        if (d <= FLUTE_D) {
+                return flutes_LD(d, xs, ys, s);
+        } else {
+                return flutes_MD(d, xs, ys, s, acc);
+        }
 }
 
-inline Tree flutes(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
-{
-  if (FLUTE_REMOVE_DUPLICATE_PIN == 1) {
-    return flutes_RDP(d, xs, ys, s, acc);
-  } else {
-    return flutes_ALLD(d, xs, ys, s, acc);
-  }
+inline Tree flutes(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
+        if (FLUTE_REMOVE_DUPLICATE_PIN == 1) {
+                return flutes_RDP(d, xs, ys, s, acc);
+        } else {
+                return flutes_ALLD(d, xs, ys, s, acc);
+        }
 }
 
-inline Tree flutes_LMD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
-{
-  if (d <= FLUTE_D) {
-    return flutes_LD(d, xs, ys, s);
-  } else {
-    return flutes_MD(d, xs, ys, s, acc);
-  }
+inline Tree flutes_LMD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
+        if (d <= FLUTE_D) {
+                return flutes_LD(d, xs, ys, s);
+        } else {
+                return flutes_MD(d, xs, ys, s, acc);
+        }
 }
 }  // namespace Flute
 #endif /* __FLUTE_H__ */

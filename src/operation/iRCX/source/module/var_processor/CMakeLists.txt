@@ -7,7 +7,7 @@ else()
 endif()
 
 add_library(ircx_metal_density vp_data_manager/MetalDensity.cpp)
-target_link_libraries(ircx_metal_density PUBLIC ircx_process_types)
+target_link_libraries(ircx_metal_density PUBLIC ircx_process_model)
 target_include_directories(ircx_metal_density PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vp_data_manager)
 
 add_library(ircx_var_processor
