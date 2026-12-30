@@ -18,6 +18,7 @@
 #include <compare>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -58,6 +59,49 @@ class NetNodeRegistry
   int32_t nodeIdx(int32_t layer_idx, const GTLPointInt& point) const
   {
     return _key_to_idx.at(NodeKey{layer_idx, point.x(), point.y()});
+  }
+
+  std::optional<int32_t> findNodeIdx(int32_t layer_idx, const GTLPointInt& point) const
+  {
+    const auto it = _key_to_idx.find(NodeKey{layer_idx, RCXUTIL.x(point), RCXUTIL.y(point)});
+    if (it == _key_to_idx.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  bool isPinConsumed(const std::string& pin_name) const { return _consumed_pins.contains(pin_name); }
+
+  bool bindPinToNode(int32_t node_idx, const std::string& pin_name, const GTLRectInt& shape, bool shape_valid)
+  {
+    if (_consumed_pins.contains(pin_name) || _nodes[node_idx].get_is_pin_node()) {
+      return false;
+    }
+    _consumed_pins.insert(pin_name);
+    _nodes[node_idx].set_pin_name(pin_name);
+    if (shape_valid) {
+      mergeShape(node_idx, shape);
+    }
+    return true;
+  }
+
+  int32_t addDedicatedPinNode(const std::string& pin_name, int32_t layer_idx, const GTLPointInt& point,
+                              const GTLRectInt& shape, bool shape_valid)
+  {
+    TopoNode node(_net.get_net_idx());
+    node.set_layer_idx(layer_idx);
+    node.set_point(point);
+    node.set_pin_name(pin_name);
+    node.set_shape(shape);
+    node.set_is_shape_valid(shape_valid);
+    _consumed_pins.insert(pin_name);
+
+    const int32_t idx = static_cast<int32_t>(_nodes.size());
+    _nodes.push_back(std::move(node));
+    if (layer_idx >= 0) {
+      _key_to_idx.try_emplace(NodeKey{layer_idx, RCXUTIL.x(point), RCXUTIL.y(point)}, idx);
+    }
+    return idx;
   }
 
   void mergeShape(int32_t node_idx, const GTLRectInt& shape)

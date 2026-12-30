@@ -668,6 +668,8 @@ int main(int argc, char** argv)
       checkSpefWriter(false);
     } else if (scenario == "spef_writer_names") {
       checkSpefWriter(true);
+    } else if (scenario == "spef_open_pin_only") {
+      checkSpefOpenAndPinOnlyNets();
     } else {
       throw std::runtime_error("unknown interface test scenario: " + scenario);
     }
