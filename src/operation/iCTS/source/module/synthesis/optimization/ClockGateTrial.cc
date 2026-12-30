@@ -52,6 +52,16 @@
 #include "utility/Utility.hh"
 
 namespace icts::optimization {
+
+auto CollectRemainingGateResizeSources(const PreexistingClockEdits& edits) -> std::unordered_set<std::string>
+{
+  std::unordered_set<std::string> remaining_sources;
+  for (const auto& receipt : edits.gate_resizes) {
+    remaining_sources.insert(receipt.gate);
+  }
+  return remaining_sources;
+}
+
 auto ExceedsSkewTarget(const TimingWindow& endpoints, double target_ns) -> bool
 {
   return endpoints.skew() > target_ns;
@@ -375,6 +385,13 @@ auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input,
           return restoreFrozenSources(design, layout, input, wrapper, cache, baseline, batch, edits, targets, shared, upgrades, last_upgrade_net, last_shared,
                                       round);
         };
+  const auto restore_remaining_gate_resizes = [&]() -> std::optional<bool> {
+    auto remaining_sources = CollectRemainingGateResizeSources(edits);
+    if (remaining_sources.empty()) {
+      return std::nullopt;
+    }
+    return restore_frozen(remaining_sources, {});
+  };
   while (!capture()) {
     const auto fail = [&](const char* reason) {
       CTSLOG.info(Loc::current(), "Clock gate trial stopped: reason=", reason);
@@ -401,6 +418,11 @@ auto RunClockGateTrial(Design& design, ClockLayout& layout, const Design& input,
         upgrades.clear();
         last_upgrade_net.clear();
         last_shared.clear();
+        continue;
+      }
+      if (const auto restored = restore_remaining_gate_resizes(); restored.has_value()) {
+        if (!*restored)
+          return fail("restoreSources");
         continue;
       }
       return fail("no resized supply");

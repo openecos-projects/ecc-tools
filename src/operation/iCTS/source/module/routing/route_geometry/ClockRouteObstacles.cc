@@ -128,7 +128,6 @@ auto Corners(const std::vector<Point<int>>& points) -> std::vector<Point<int>>
 struct ClockRouteObstacles::RectangleIndex
 {
   bgi::rtree<IndexBox, bgi::quadratic<16>> tree;
-  std::vector<IndexBox> boxes;
 
   explicit RectangleIndex(const std::vector<ClockWireRect>& rects)
   {
@@ -137,7 +136,6 @@ struct ClockRouteObstacles::RectangleIndex
     for (const auto& rect : rects) {
       boxes.emplace_back(IndexPoint{rect.xmin, rect.ymin}, IndexPoint{rect.xmax, rect.ymax});
     }
-    this->boxes = boxes;
     tree = decltype(tree)(boxes.begin(), boxes.end());
   }
 
@@ -174,22 +172,26 @@ struct ClockRouteObstacles::RectangleIndex
   }
   [[nodiscard]] auto contains(const Point<int>& point) const -> bool
   {
-    return std::ranges::any_of(boxes, [&](const IndexBox& box) -> bool {
-      const auto xmin = box.min_corner().get<0>();
-      const auto xmax = box.max_corner().get<0>();
-      const auto ymin = box.min_corner().get<1>();
-      const auto ymax = box.max_corner().get<1>();
-      const bool inside_x = xmin == xmax ? point.get_x() == xmin : xmin < point.get_x() && point.get_x() < xmax;
-      const bool inside_y = ymin == ymax ? point.get_y() == ymin : ymin < point.get_y() && point.get_y() < ymax;
-      return inside_x && inside_y;
-    });
+    const auto query = IndexBox{IndexPoint{point.get_x(), point.get_y()}, IndexPoint{point.get_x(), point.get_y()}};
+    return tree.qbegin(bgi::intersects(query) && bgi::satisfies([&](const IndexBox& box) -> bool {
+                         const auto xmin = box.min_corner().get<0>();
+                         const auto xmax = box.max_corner().get<0>();
+                         const auto ymin = box.min_corner().get<1>();
+                         const auto ymax = box.max_corner().get<1>();
+                         const bool inside_x = xmin == xmax ? point.get_x() == xmin : xmin < point.get_x() && point.get_x() < xmax;
+                         const bool inside_y = ymin == ymax ? point.get_y() == ymin : ymin < point.get_y() && point.get_y() < ymax;
+                         return inside_x && inside_y;
+                       }))
+           != tree.qend();
   }
   [[nodiscard]] auto containsInclusive(const Point<int>& point) const -> bool
   {
-    return std::ranges::any_of(boxes, [&](const IndexBox& box) -> bool {
-      return box.min_corner().get<0>() <= point.get_x() && point.get_x() <= box.max_corner().get<0>() && box.min_corner().get<1>() <= point.get_y()
-             && point.get_y() <= box.max_corner().get<1>();
-    });
+    const auto query = IndexBox{IndexPoint{point.get_x(), point.get_y()}, IndexPoint{point.get_x(), point.get_y()}};
+    return tree.qbegin(bgi::intersects(query) && bgi::satisfies([&](const IndexBox& box) -> bool {
+                         return box.min_corner().get<0>() <= point.get_x() && point.get_x() <= box.max_corner().get<0>()
+                                && box.min_corner().get<1>() <= point.get_y() && point.get_y() <= box.max_corner().get<1>();
+                       }))
+           != tree.qend();
   }
 };
 

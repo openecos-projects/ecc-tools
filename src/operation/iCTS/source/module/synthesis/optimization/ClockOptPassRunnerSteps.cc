@@ -2,6 +2,17 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 /** @file ClockOptPassRunnerSteps.cc @brief Clock optimization pass transaction steps. */
 #include <algorithm>
@@ -125,6 +136,8 @@ class PassRunnerTransaction
   std::unique_ptr<ClockOptTrialState> trial_;
   std::unique_ptr<ClockOptPassState> pass_;
   std::vector<ClockCheckpoint> history_;
+  std::unique_ptr<Design> original_design_;
+  std::optional<ClockLayout> original_layout_;
 
   auto prepareInputs() -> std::optional<OptimizationSummary>
   {
@@ -151,6 +164,8 @@ class PassRunnerTransaction
       return makeFailureSummary("unified_opt_original_gate_timing");
     path_limits_.clear();
     batch_.phase = Phase::kTrial;
+    original_design_ = std::move(original);
+    original_layout_ = std::move(projection);
     return std::nullopt;
   }
 
@@ -240,6 +255,10 @@ class PassRunnerTransaction
 
   auto captureInitial() -> std::optional<OptimizationSummary>
   {
+    const auto clear_original = [&]() -> void {
+      original_design_.reset();
+      original_layout_.reset();
+    };
     const auto clocks = retained_design_->get_clocks();
     const auto capture = [&]() {
       path_limits_.clear();
@@ -252,7 +271,24 @@ class PassRunnerTransaction
     };
     if (!RunClockGateTrial(*retained_design_, layout_, manager_.getDesign(), manager_.getWrapper(), placement_cache_, before_gate_resizes_,
                            manager_.getConfig().get_buffer_types(), batch_, capture)) {
-      return makeFailureSummary("unified_opt_clock_path_capture_unavailable");
+      if (original_design_ == nullptr || !original_layout_.has_value()) {
+        clear_original();
+        return makeFailureSummary("unified_opt_clock_path_capture_unavailable");
+      }
+      retained_design_ = std::move(original_design_);
+      layout_ = std::move(*original_layout_);
+      if (placement_cache_ != nullptr && !placement_cache_->refreshOccupied(*retained_design_, manager_.getWrapper())) {
+        clear_original();
+        return makeFailureSummary("unified_opt_clock_path_capture_unavailable");
+      }
+      CTSLOG.info(Loc::current(), "Clock gate trial fallback: restored verified pre-trial baseline");
+      const bool recaptured = capture();
+      clear_original();
+      if (!recaptured) {
+        return makeFailureSummary("unified_opt_clock_path_capture_unavailable");
+      }
+    } else {
+      clear_original();
     }
     if (before_gate_resizes_)
       before_gate_resizes_->originals.clear();

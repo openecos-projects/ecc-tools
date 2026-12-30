@@ -41,6 +41,8 @@ class ClockPlacementCache;
 
 namespace icts::optimization {
 
+auto CollectRemainingGateResizeSources(const PreexistingClockEdits& edits) -> std::unordered_set<std::string>;
+
 struct ClockCheckpoint
 {
   unsigned pass;
