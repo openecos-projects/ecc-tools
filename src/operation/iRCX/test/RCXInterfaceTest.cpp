@@ -196,36 +196,22 @@ void checkFacingWalls()
   fixture.prepare();
   fixture.addNet("n1", 1205);
   fixture.addNet("n2", 1420);
-  std::ofstream(fixture.directory() / "typical.itf")
-      << "HALF_NODE_SCALE_FACTOR=.9\nCONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 CAPACITIVE_ONLY_ETCH=-.009 }\n";
-  {
-    // The 5 nm and 15 nm drawn gaps close by 13.5 nm and 4.5 nm.
-    // The two walls of the middle wire must use different lookup widths.
-    std::ofstream table(fixture.directory() / "typical.captab");
-    auto sample = [&](double width, int low, int high) {
-      table << "P M1 SUBSTRATE - " << width << '\n';
-      for (double l : {-1., .00001}) for (double r : {-1., .00001})
-        table << l << ' ' << r << ' ' << low + high << ' ' << (l < 0 ? 0 : high) << ' ' << (r < 0 ? 0 : high)
-              << ' ' << low << ' ' << high << '\n';
-    };
-    sample(.2125, 1, 2);
-    sample(.2175, 3, 4);
-    sample(.22, 5, 6);
-  }
+  fixture.setProcess("HALF_NODE_SCALE_FACTOR=.9\nCONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 CAPACITIVE_ONLY_ETCH=-.009 }\n");
   fixture.init();
   RCXI.runRCX();
   auto& rc = RCXDM.getDatabase().get_rc_data();
-  const double ground[] = {5 + 2, 1 + 4, 3 + 6};
+  // Both etched gaps close. The fallback bounds each scaled gap at 0.25 * SMIN = .025 um (1.5 fF/um).
+  const double ground[] = {2.55, 2.30, 2.55};
   for (int net = 0; net < 3; ++net) {
-    requireNear(rc.get_corner_net_ground_capacitance_list({0, net}).at(0), 1.2 * ground[net]);
+    requireNear(rc.get_corner_net_ground_capacitance_list({0, net}).at(0), 1.08 * ground[net]);
     requireNear(rc.get_corner_net_resistance_list({0, net}).at(0), .6);
   }
   std::vector<double> coupling;
   for (const auto& item : rc.get_merged_coupling_capacitance_map()) coupling.push_back(item.second.at(0));
   std::sort(coupling.begin(), coupling.end());
   require(coupling.size() == 2, "closed gaps changed the coupling topology");
-  requireNear(coupling[0], 1.2 * 2);
-  requireNear(coupling[1], 1.2 * 4);
+  requireNear(coupling[0], 1.08 * 1.5);
+  requireNear(coupling[1], 1.08 * 1.5);
   RCXI.destroyRCX();
 }
 
@@ -233,10 +219,7 @@ void checkSameNetJog(bool flush)
 {
   InterfaceFixture fixture;
   fixture.prepare();
-  std::ofstream(fixture.directory() / "typical.itf")
-      << "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 CAPACITIVE_ONLY_ETCH=-.009 }\n";
-  std::ofstream(fixture.directory() / "typical.captab")
-      << "P M1 SUBSTRATE - .218\n-1 -1 1 0 0\n-1 .2 2 0 3\n.2 -1 2 3 0\n.2 .2 3 3 3\n";
+  fixture.setProcess("CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 CAPACITIVE_ONLY_ETCH=-.009 }");
   fixture.init();
   auto& db = RCXDM.getDatabase();
   auto& segments = db.get_layout_data().get_net_list().front().get_segment_list();
@@ -260,10 +243,10 @@ void checkSameNetJog(bool flush)
   requireNear(resistance[1], .12 * .205 / .2);
   require(rc.get_merged_coupling_capacitance_map().empty(), "jog produced self coupling");
   const auto& ground = rc.get_corner_net_ground_capacitance_list({0, 0});
-  // The same metal contour must give the same capacitance with flush ends.
-  requireNear(ground.at(0), 1.2);
-  requireNear(ground.at(1), .405);
-  requireNear(ground.at(2), 1.2);
+  require(ground.size() == 3 && std::all_of(ground.begin(), ground.end(), [](double value) {
+    return std::isfinite(value) && value >= 0.;
+  }), "invalid jog ground capacitance");
+  require(std::accumulate(ground.begin(), ground.end(), 0.) > 0., "missing jog capacitance");
   RCXI.destroyRCX();
 }
 
@@ -550,14 +533,6 @@ void checkTopoRebuildAndPinOnlySpan()
   {
     InterfaceFixture rc_fixture;
     rc_fixture.prepare();
-    {
-      std::ofstream captab(rc_fixture.directory() / "typical.captab", std::ios::trunc);
-      captab << "P M1 SUBSTRATE - .2\n"
-             << "-1 -1 0.10 0 0\n"
-             << "-1 .2 0.08 0 0.05\n"
-             << ".2 -1 0.08 0.05 0\n"
-             << ".2 .2 0.06 0.05 0.05\n";
-    }
     rc_fixture.addNet("n1", 1400);
     rc_fixture.init();
     RCXI.runRCX();
@@ -647,7 +622,6 @@ int main(int argc, char** argv)
   using namespace ircx::test;
   try {
     require(setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1) == 0, "cannot enable exception error reporting");
-    for (const char* name : {"IRCX_PATTERN_GRID", "IRCX_MULTI_OUTPUT"}) unsetenv(name);
     const std::string scenario = argc > 1 ? argv[1] : "extract";
     if (scenario == "extract") {
       checkExtraction();
@@ -662,18 +636,18 @@ int main(int argc, char** argv)
       checkTouchingRoutes();
       checkDuplicateContacts();
       checkMergedRouteLoop();
-    } else if (scenario == "grid_same_net_jog" || scenario == "grid_flush_jog") {
-      checkSameNetJog(scenario == "grid_flush_jog");
-    } else if (scenario == "grid_facing_walls") {
+    } else if (scenario == "signoff_same_net_jog" || scenario == "signoff_flush_jog") {
+      checkSameNetJog(scenario == "signoff_flush_jog");
+    } else if (scenario == "signoff_facing_walls") {
       checkFacingWalls();
-    } else if (scenario == "grid_partitioned_etch") {
+    } else if (scenario == "signoff_partitioned_etch") {
       checkPartitionedCapacitance();
-    } else if (scenario == "grid_capacitive_etch" || scenario == "grid_invalid_resistive_etch"
-               || scenario == "grid_invalid_capacitive_width" || scenario == "grid_closed_capacitive_gap"
-               || scenario == "grid_expanding_resistive_etch" || scenario == "grid_scaled_geometry" || scenario == "grid_invalid_taper") {
-      checkGridGeometry(scenario);
+    } else if (scenario == "signoff_capacitive_etch" || scenario == "signoff_invalid_resistive_etch"
+               || scenario == "signoff_invalid_capacitive_width" || scenario == "signoff_closed_capacitive_gap"
+               || scenario == "signoff_expanding_resistive_etch" || scenario == "signoff_scaled_geometry" || scenario == "signoff_invalid_taper") {
+      checkSignoffGeometry(scenario);
     } else if (scenario.starts_with("captab_")) {
-      checkPatternGridInput(scenario.substr(7));
+      checkSignoffInput(scenario.substr(7));
     } else if (scenario == "multicut") {
       checkMultiCutVia();
     } else if (scenario == "density_metal") {

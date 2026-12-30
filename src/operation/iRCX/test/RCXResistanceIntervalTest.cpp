@@ -181,8 +181,8 @@ std::vector<Test> intervalProcessTests()
          fixture.defer_geometry = true;
          fixture.writeProcess("first.itf", "CONDUCTOR metal1 { THICKNESS=.1 RHO=.012 }");
          fixture.writeProcess("second.itf", "CONDUCTOR metal1 { THICKNESS=.1 RHO=.012 " + density_polynomial + "}");
-         fixture.loadConfiguration(R"([{"name":"FIRST","process_file":"first.itf","captab_file":"zero.captab","temperature":[25]},
-           {"name":"SECOND","process_file":"second.itf","captab_file":"zero.captab","temperature":[25]}])");
+         fixture.loadConfiguration(R"([{"name":"FIRST","process_file":"first.itf","captab_file":"fixture.captab","temperature":[25]},
+           {"name":"SECOND","process_file":"second.itf","captab_file":"fixture.captab","temperature":[25]}])");
          addDensityRectangle();
          fixture.addGeometry();
          translateDensityQuery();
@@ -199,9 +199,9 @@ std::vector<Test> intervalProcessTests()
          fixture.defer_geometry = true;
          const auto conductor = "CONDUCTOR metal1 { THICKNESS=.1 RHO=.012 " + density_polynomial + "}";
          fixture.writeProcess("first.itf", "HALF_NODE_SCALE_FACTOR=1\n" + conductor);
-         fixture.writeProcess("second.itf", "HALF_NODE_SCALE_FACTOR=.5\n" + conductor);
-         fixture.loadConfiguration(R"([{"name":"FIRST","process_file":"first.itf","captab_file":"zero.captab","temperature":[25]},
-           {"name":"SECOND","process_file":"second.itf","captab_file":"zero.captab","temperature":[25]}])");
+         fixture.writeProcess("second.itf", "HALF_NODE_SCALE_FACTOR=.5\n" + conductor, "scaled.captab");
+         fixture.loadConfiguration(R"([{"name":"FIRST","process_file":"first.itf","captab_file":"fixture.captab","temperature":[25]},
+           {"name":"SECOND","process_file":"second.itf","captab_file":"scaled.captab","temperature":[25]}])");
          addDensityRectangle();
          fixture.addGeometry();
          translateDensityQuery();

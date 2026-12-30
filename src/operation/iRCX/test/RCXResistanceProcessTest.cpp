@@ -33,9 +33,9 @@ std::vector<Test> processInputTests()
          ResistanceFixture fixture;
          fixture.writeProcess("a", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          fixture.writeProcess("b", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.24}");
-         fixture.loadConfiguration(R"([{"name":"A","process_file":"a","captab_file":"zero.captab"},
-           {"name":"B","process_file":"b","captab_file":"zero.captab"},
-           {"name":"C","process_file":"./a","captab_file":"zero.captab"}])");
+         fixture.loadConfiguration(R"([{"name":"A","process_file":"a","captab_file":"fixture.captab"},
+           {"name":"B","process_file":"b","captab_file":"fixture.captab"},
+           {"name":"C","process_file":"./a","captab_file":"fixture.captab"}])");
          const auto& corners = RCXDM.getDatabase().get_corner_data_list();
          if (corners[0].get_process_technology() == corners[1].get_process_technology()
              || corners[0].get_process_technology() != corners[2].get_process_technology())
@@ -46,9 +46,9 @@ std::vector<Test> processInputTests()
        [] {
          ResistanceFixture fixture;
          fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}", "process");
-         for (const auto& corner : {R"([{"name":"A","captab_file":"zero.captab"}])",
-                                   R"([{"name":"A","itf_file":"process","captab_file":"zero.captab"}])",
-                                   R"([{"name":"A","process_file":"missing","captab_file":"zero.captab"}])"}) {
+         for (const auto& corner : {R"([{"name":"A","captab_file":"fixture.captab"}])",
+                                   R"([{"name":"A","itf_file":"process","captab_file":"fixture.captab"}])",
+                                   R"([{"name":"A","process_file":"missing","captab_file":"fixture.captab"}])"}) {
            bool failed = false;
            try {
              fixture.loadConfiguration(corner);
@@ -118,8 +118,8 @@ std::vector<Test> processInputTests()
        [] {
          ResistanceFixture fixture;
          fixture.writeProcess("process.data", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
-         fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":[25,125]},
-                                       {"name":"B","process_file":"process.data","captab_file":"zero.captab"}])");
+         fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"fixture.captab","temperature":[25,125]},
+                                       {"name":"B","process_file":"process.data","captab_file":"fixture.captab"}])");
          const auto& corners = RCXDM.getDatabase().get_corner_data_list();
          if (corners.size() != 3 || corners[0].get_process_technology() != corners[1].get_process_technology()
              || corners[0].get_process_technology() != corners[2].get_process_technology())
@@ -153,9 +153,9 @@ std::vector<Test> processInputTests()
          const auto model = RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology();
          for (const auto& corners :
               {std::string("["), std::string("null"), std::string("[7]"),
-               std::string(R"([{"name":7,"process_file":"process.data","captab_file":"zero.captab"}])"),
-               std::string(R"([{"name":"A","process_file":7,"captab_file":"zero.captab"}])"),
-               std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":["hot"]}])")}) {
+               std::string(R"([{"name":7,"process_file":"process.data","captab_file":"fixture.captab"}])"),
+               std::string(R"([{"name":"A","process_file":7,"captab_file":"fixture.captab"}])"),
+               std::string(R"([{"name":"A","process_file":"process.data","captab_file":"fixture.captab","temperature":["hot"]}])")}) {
            bool logged_error = false;
            try {
              fixture.loadConfiguration(corners);
@@ -174,7 +174,7 @@ std::vector<Test> processInputTests()
          fixture.writeProcess("process.data", "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          bool failed = false;
          try {
-           fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":25}])");
+           fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"fixture.captab","temperature":25}])");
          } catch (const std::runtime_error&) {
            failed = true;
          }
@@ -229,18 +229,16 @@ std::vector<Test> processInputTests()
          fixture.loadInput("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          TemporaryDirectory temp("ircx-invalid-map");
          {
-           std::ofstream itf(temp.path() / "process.itf");
-           itf << "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}\n";
-           std::ofstream cap(temp.path() / "zero.captab");
-           cap << "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n";
+           writeSignoffFixture(temp.path() / "process.itf", temp.path() / "fixture.captab",
+                                "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12}");
          }
          for (const auto& [name, payload] : std::vector<std::pair<std::string, std::string>>{
                   {"empty_map.json",
-                   R"({"thread_num":1,"output":"out","mapping_file":"","corners":[{"name":"A","process_file":"process.itf","captab_file":"zero.captab"}]})"},
+                   R"({"thread_num":1,"output":"out","mapping_file":"","corners":[{"name":"A","process_file":"process.itf","captab_file":"fixture.captab"}]})"},
                   {"missing_map.json",
-                   R"({"thread_num":1,"output":"out","corners":[{"name":"A","process_file":"process.itf","captab_file":"zero.captab"}]})"},
+                   R"({"thread_num":1,"output":"out","corners":[{"name":"A","process_file":"process.itf","captab_file":"fixture.captab"}]})"},
                   {"non_string_map.json",
-                   R"({"thread_num":1,"output":"out","mapping_file":123,"corners":[{"name":"A","process_file":"process.itf","captab_file":"zero.captab"}]})"},
+                   R"({"thread_num":1,"output":"out","mapping_file":123,"corners":[{"name":"A","process_file":"process.itf","captab_file":"fixture.captab"}]})"},
               }) {
            {
              std::ofstream cfg(temp.path() / name);

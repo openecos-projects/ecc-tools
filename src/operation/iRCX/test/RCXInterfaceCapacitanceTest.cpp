@@ -18,146 +18,107 @@
 
 namespace ircx::test {
 
-void checkPatternGridInput(const std::string& scenario)
+void checkSignoffInput(const std::string& scenario)
 {
   InterfaceFixture fixture;
   fixture.prepare();
-  const std::string grid = "P M1 SUBSTRATE - .2\n"
-                           "-1 -1 8 0 0\n-1 .2 5 0 3\n.2 -1 5 3 0\n.2 .2 2 3 3\n";
-  const std::string v2_grid = "IRCX_PATTERN_GRID_V2\nP M1 SUBSTRATE - .2\n"
-                              "-1 -1 8 0 0 0 0\n-1 .2 5 0 3 0 0\n.2 -1 5 3 0 0 0\n.2 .2 2 3 3 0 0\n";
-  const std::string a_table = "A metal1 OVER SUBSTRATE\n.1 0 2\n2 0 3\n";
-  const std::string b_table = "B metal1 OVER SUBSTRATE UNDER metal2\n.1 0 2\n2 0 3\n";
-  const bool invalid = scenario.starts_with("reject_");
-  std::ofstream(fixture.directory() / "typical.captab")
-      << (scenario == "reject_a" ? a_table : scenario == "reject_b" ? b_table
-          : scenario == "reject_empty" ? "" : scenario == "reject_mixed" ? grid + a_table
-          : scenario == "reject_v2" ? v2_grid : grid);
-  if (scenario == "override" || scenario == "override_corners" || scenario == "override_v2") {
-    const auto path = fixture.directory() / "explicit-grid.captab";
-    std::ofstream(path) << (scenario == "override_v2" ? v2_grid
-        : "P M1 SUBSTRATE - .2\n-1 -1 4 0 0\n-1 .2 4 0 0\n.2 -1 4 0 0\n.2 .2 4 0 0\n");
-    setenv("IRCX_PATTERN_GRID", path.c_str(), 1);
-  }
-  if (scenario == "corners" || scenario == "override_corners") {
-    std::ofstream(fixture.directory() / "other.captab")
-        << "P M1 SUBSTRATE - .2\n-1 -1 4 0 0\n-1 .2 4 0 0\n.2 -1 4 0 0\n.2 .2 4 0 0\n";
-    std::ofstream(fixture.directory() / "ircx.config") << R"({
-      "thread_num": 2, "output":"output", "mapping_file":"mapping.map",
-      "corners":[
-        {"name":"TYPICAL", "process_file":"typical.itf", "captab_file":"typical.captab", "temperature":[25,125]},
-        {"name":"OTHER", "process_file":"typical.itf", "captab_file":"other.captab"}]
-    })";
-  }
+  const auto dir = fixture.directory();
+  const auto config = dir / "ircx.config";
+  auto json = nlohmann::json::parse(std::ifstream(config));
+  auto& corners = json["corners"];
+  const bool coupled = scenario == "coupling" || scenario == "corners";
+  if (coupled) fixture.addNet("n1", 1400);
   if (scenario == "overlap") fixture.addNet("n1", 1050);
-  if (scenario == "coupling" || scenario == "corners") fixture.addNet("n1", 1400);
-  if (scenario == "process_names") {
-    auto process_grid = grid;
-    process_grid.replace(process_grid.find("M1"), 2, "metal1");
-    std::ofstream(fixture.directory() / "typical.captab") << process_grid;
+  if (scenario == "corners" || scenario == "wrong_process") {
+    corners[0]["temperature"] = {25, 125};
+    auto second = corners[0];
+    second["name"] = "OTHER";
+    second["temperature"] = {50};
+    second["captab_file"] = "./typical.captab";
+    if (scenario == "wrong_process") {
+      // Cache hits must be checked too. Only the capacitive etch differs.
+      writeSignoffFixture(dir / "other.itf", dir / "unused.captab",
+                          "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 CAPACITIVE_ONLY_ETCH=.001 }");
+      second["process_file"] = "other.itf";
+    }
+    corners.push_back(second);
   }
-  if (invalid) {
-    bool rejected = false;
+  std::string diagnostic;
+  if (scenario == "wrong_process") diagnostic = "fingerprint mismatch";
+  if (scenario == "reject_options" || scenario == "reject_alias") {
+    diagnostic = scenario == "reject_options" ? "pattern_cap" : "pattern_table_file";
+    corners[0][diagnostic] = scenario == "reject_options" ? nlohmann::json::object() : nlohmann::json("typical.captab");
+  }
+  if (scenario == "reject_text" || scenario == "reject_empty") {
+    std::ofstream(dir / "typical.captab") << (scenario == "reject_text" ? "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n" : "");
+    diagnostic = "magic";
+  }
+  std::ofstream(config) << json;
+  if (!diagnostic.empty()) {
     try {
       fixture.init();
-    } catch (const std::runtime_error& error) {
-      rejected = std::string(error.what()).find("grid") != std::string::npos;
+    } catch (const std::exception& error) {
+      require(std::string(error.what()).find(diagnostic) != std::string::npos, error.what());
+      return;
     }
-    require(rejected, "non-P captab input must fail during initialization: " + scenario);
-    return;
+    throw std::runtime_error("accepted invalid corner " + scenario);
   }
   fixture.init();
-  if (scenario == "process_names") {
-    bool rejected = false;
-    try {
-      RCXI.runRCX();
-    } catch (const std::runtime_error& error) {
-      rejected = std::string(error.what()).find("missing pattern grid context: M1|SUBSTRATE|-") != std::string::npos;
-    }
-    require(rejected, "captab must use design layer names without a process-name fallback");
-    return;
-  }
-  if (scenario == "override_corners" || scenario == "override_v2") {
-    bool rejected = false;
-    try {
-      RCXI.runRCX();
-    } catch (const std::runtime_error& error) {
-      const std::string diagnostic(error.what());
-      rejected = diagnostic.find(scenario == "override_corners" ? "exactly one process corner" : "grid") != std::string::npos;
-    }
-    require(rejected, "unsupported extraction setting did not fail explicitly: " + scenario);
-    return;
+  auto& db = RCXDM.getDatabase();
+  const auto& loaded = db.get_corner_data_list();
+  require(loaded.size() == (scenario == "corners" ? 3 : 1), "wrong number of signoff corners");
+  for (const auto& corner : loaded) {
+    require(corner.get_cap_library() == loaded.front().get_cap_library(), "canonical captab was loaded twice");
+    require(corner.get_cap_library()->layerIndex("metal1") == 0, "process name not preserved");
   }
   RCXI.runRCX();
-  auto& database = RCXDM.getDatabase();
-  const int corners = scenario == "corners" ? 3 : 1;
-  require(database.get_corner_data_list().size() == static_cast<std::size_t>(corners), "unexpected number of P-grid corners");
-  for (int corner = 0; corner < corners; ++corner) {
-    for (int net = 0; net < database.get_layout_data().get_regular_net_num(); ++net) {
-      const auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(corner, net));
-      // The 1 um route has 0.1 um metal extensions at both ends.
-      const double expected = scenario == "override" || corner == 2 ? 4.8 : scenario == "coupling" || scenario == "corners" ? 6.0 : 9.6;
-      require(ground.size() == 1 && std::isfinite(ground.front()) && std::abs(ground.front() - expected) < 1e-10,
-              "unexpected P-grid capacitance: got " + (ground.empty() ? std::string("no edges") : std::to_string(ground.front())));
+  for (std::size_t c = 0; c < loaded.size(); ++c) {
+    for (int net = 0; net < db.get_layout_data().get_regular_net_num(); ++net) {
+      const auto& ground = db.get_rc_data().get_corner_net_ground_capacitance_list({static_cast<int>(c), net});
+      require(ground.size() == 1, "unexpected edge count");
+      requireNear(ground[0], 1.2 * (coupled ? 2.75 : 3.0));
     }
-  }
-  if (scenario == "coupling" || scenario == "corners") {
-    const auto& coupling = database.get_rc_data().get_merged_coupling_capacitance_map();
-    require(coupling.size() == 1, "grid coupling must be assembled once per reciprocal pair");
-    for (int corner = 0; corner < corners; ++corner)
-      require(std::abs(coupling.begin()->second.at(corner) - (corner == 2 ? 0.0 : 3.6)) < 1e-10,
-              "coupling used the wrong corner grid");
+    const auto& coupling = db.get_rc_data().get_merged_coupling_capacitance_map();
+    require(coupling.size() == (coupled ? 1 : 0), "wrong reciprocal pair count");
+    if (coupled) requireNear(coupling.begin()->second.at(c), 3.6);
   }
   RCXI.destroyRCX();
 }
 
-void checkGridGeometry(const std::string& scenario)
+void checkSignoffGeometry(const std::string& scenario)
 {
   InterfaceFixture fixture;
   fixture.prepare();
-  const bool invalid_taper = scenario == "grid_invalid_taper";
+  const bool invalid_taper = scenario == "signoff_invalid_taper";
   fixture.addNet("n1", invalid_taper ? 1205 : 1400);
-  const bool invalid_resistance = scenario == "grid_invalid_resistive_etch";
-  const bool expanded_resistance = scenario == "grid_expanding_resistive_etch";
-  const bool invalid_capacitance = scenario == "grid_invalid_capacitive_width";
-  const bool closed_gap = scenario == "grid_closed_capacitive_gap";
-  const bool scaled = scenario == "grid_scaled_geometry";
-  const bool capacitive_etch = scenario == "grid_capacitive_etch" || scaled;
+  const bool invalid_resistance = scenario == "signoff_invalid_resistive_etch";
+  const bool expanded_resistance = scenario == "signoff_expanding_resistive_etch";
+  const bool invalid_capacitance = scenario == "signoff_invalid_capacitive_width";
+  const bool closed_gap = scenario == "signoff_closed_capacitive_gap";
+  const bool scaled = scenario == "signoff_scaled_geometry";
+  const bool capacitive_etch = scenario == "signoff_capacitive_etch" || scaled;
   // Drawn width and gap are .2 um. Each domain changes its own geometry.
-  std::ofstream(fixture.directory() / "typical.itf")
-      << "HALF_NODE_SCALE_FACTOR=" << (scaled ? ".5" : "1")
-      << "\nCONDUCTOR metal1 { THICKNESS=" << (invalid_taper ? ".2 SIDE_TANGENT=.1" : ".1")
-      << " RPSQ=0.12 RESISTIVE_ONLY_ETCH="
-      << (invalid_taper ? "0 CAPACITIVE_ONLY_ETCH=0"
-          : invalid_resistance ? "0.15 CAPACITIVE_ONLY_ETCH=0"
-          : expanded_resistance ? "-0.05 CAPACITIVE_ONLY_ETCH=0"
-          : scenario == "grid_invalid_capacitive_width" ? "0.02 CAPACITIVE_ONLY_ETCH=.15"
-          : closed_gap ? "0.02 CAPACITIVE_ONLY_ETCH=-.15"
-          : "0.02 CAPACITIVE_ONLY_ETCH=.01") << " }\n";
-  {
-    const double tight = .12, nominal = .2, wide = .22;
-    std::ofstream table(fixture.directory() / "typical.captab");
-    for (double width : {.08, .18, .2}) {
-      table << "P M1 SUBSTRATE - " << width << '\n';
-      for (double lower : {-1., tight, nominal, wide}) for (double upper : {-1., tight, nominal, wide}) {
-        const auto addition = [=](double gap) { return gap < 0 ? 0 : gap == tight ? .5 : gap == nominal ? 1 : 2; };
-        const auto coupling = [=](double gap) { return gap < 0 ? 0 : gap == tight ? 2 : gap == nominal ? 3 : 4; };
-        table << lower << ' ' << upper << ' ' << (width == .08 ? 2 : width == .18 ? 4 : 6) + addition(lower) + addition(upper)
-              << ' ' << coupling(lower) << ' ' << coupling(upper) << '\n';
-      }
-    }
-  }
+  std::ostringstream process;
+  process << "HALF_NODE_SCALE_FACTOR=" << (scaled ? ".5" : "1")
+          << "\nCONDUCTOR metal1 { THICKNESS=" << (invalid_taper ? ".2 SIDE_TANGENT=.1" : ".1")
+          << " RPSQ=0.12 RESISTIVE_ONLY_ETCH="
+          << (invalid_taper ? "0 CAPACITIVE_ONLY_ETCH=0"
+              : invalid_resistance ? "0.15 CAPACITIVE_ONLY_ETCH=0"
+              : expanded_resistance ? "-0.05 CAPACITIVE_ONLY_ETCH=0"
+              : invalid_capacitance ? "0.02 CAPACITIVE_ONLY_ETCH=.15"
+              : closed_gap ? "0.02 CAPACITIVE_ONLY_ETCH=-.15"
+              : "0.02 CAPACITIVE_ONLY_ETCH=.01") << " }\n";
+  fixture.setProcess(process.str());
   fixture.init();
   const auto path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
-  if (invalid_resistance || invalid_capacitance || invalid_taper) {
+  if (invalid_resistance || invalid_taper) {
     bool rejected = false;
     try {
       RCXI.runRCX();
     } catch (const std::runtime_error& error) {
       const std::string message = error.what();
       rejected = invalid_taper ? message.find("sidewalls overlap") != std::string::npos
-          : invalid_resistance ? message.find("invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH") != std::string::npos
-          : message.find("capacitance") != std::string::npos;
+          : message.find("invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH") != std::string::npos;
     }
     require(rejected, "invalid domain geometry was accepted");
     require(!std::filesystem::exists(path), "invalid geometry published a SPEF");
@@ -168,28 +129,28 @@ void checkGridGeometry(const std::string& scenario)
   auto& rc = RCXDM.getDatabase().get_rc_data();
   for (int net = 0; net < 2; ++net) {
     const auto& resistance = rc.get_corner_net_resistance_list(ircx::CornerNetIdx(0, net));
-    // The resistance-only expansion changes R, while the capacitive grid stays unchanged.
+    // The resistance-only expansion changes R, while the capacitance query uses drawn geometry.
     const double expected_resistance = scaled ? 1.0 : expanded_resistance ? 0.4 : 0.75;
     require(resistance.size() == 1 && std::abs(resistance.front() - expected_resistance) < 1e-10,
-            "P-grid resistance mismatched: actual=" + std::to_string(resistance.empty() ? -1.0 : resistance.front())
+            "Signoff resistance mismatched: actual=" + std::to_string(resistance.empty() ? -1.0 : resistance.front())
                 + " expected=" + std::to_string(expected_resistance));
     const auto& ground = rc.get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, net));
-    // At half scale the etched width and spacing are .08 and .12 um.
-    // These correspond to .16 and .24 um on the layout grid.
-    const double expected_ground = scaled ? 6.72 : closed_gap ? 7.8 : capacitive_etch ? 7.2 : 8.4;
+    // Degenerate etched geometry falls back to drawn width and spacing.
+    const double width = scaled ? .08 : capacitive_etch ? .18 : .2;
+    const double expected_ground = (scaled ? .6 : 1.2) * (1. + 10. * width - .25);
     require(ground.size() == 1 && std::abs(ground.front() - expected_ground) < 1e-10,
-            "P-grid ground capacitance mismatched: actual=" + std::to_string(ground.empty() ? -1.0 : ground.front())
+            "Signoff ground capacitance mismatched: actual=" + std::to_string(ground.empty() ? -1.0 : ground.front())
                 + " expected=" + std::to_string(expected_ground));
   }
   const auto& coupling = rc.get_merged_coupling_capacitance_map();
-  const double expected_coupling = closed_gap ? 2.4 : capacitive_etch ? 4.8 : 3.6;
+  const double expected_coupling = scaled ? 1.2 : capacitive_etch ? 4.8 : 3.6;
   require(coupling.size() == 1 && std::abs(coupling.begin()->second.at(0) - expected_coupling) < 1e-10,
-          "P-grid coupling mismatched: actual=" + std::to_string(coupling.empty() ? -1.0 : coupling.begin()->second.at(0))
+          "Signoff coupling mismatched: actual=" + std::to_string(coupling.empty() ? -1.0 : coupling.begin()->second.at(0))
               + " expected=" + std::to_string(expected_coupling));
   RCXI.destroyRCX();
   spef::SpefReader reader;
   require(reader.read(path.string()) && reader.getSpefFile()->nets.size() == 2,
-          "P-grid extraction did not publish a readable two-net SPEF");
+          "Signoff extraction did not publish a readable two-net SPEF");
 }
 
 void checkPartitionedCapacitance()
@@ -198,19 +159,8 @@ void checkPartitionedCapacitance()
   fixture.prepare();
   fixture.addNet("n1", 1400, 1000, 1400);
   fixture.addNet("n2", 1600, 1600, 2000);
-  std::ofstream(fixture.directory() / "typical.itf") << R"(CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12
-    ETCH_VS_WIDTH_AND_SPACING CAPACITIVE_ONLY {SPACINGS {.2 .4} VALUES {.01 .03}}})";
-  {
-    std::ofstream table(fixture.directory() / "typical.captab");
-    for (double width : {.14, .16}) {
-      table << "P M1 SUBSTRATE - " << width << '\n';
-      for (double lower : {-1., .22, .46}) for (double upper : {-1., .22, .46}) {
-        const auto coupling = [](double gap) { return gap < 0 ? 0 : gap == .22 ? 2 : 4; };
-        table << lower << ' ' << upper << ' ' << (width == .14 ? 10 : 20)
-              << ' ' << coupling(lower) << ' ' << coupling(upper) << '\n';
-      }
-    }
-  }
+  fixture.setProcess(R"(CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12
+    ETCH_VS_WIDTH_AND_SPACING CAPACITIVE_ONLY {SPACINGS {.2 .4} VALUES {.01 .03}}})");
   fixture.init();
   ircx::TopoBuilder::initInst();
   RCXTB.build();
@@ -244,12 +194,12 @@ void checkPartitionedCapacitance()
   auto& rc = database.get_rc_data();
   require(std::abs(rc.get_corner_net_resistance_list({0, 0}).at(0) - .6) < 1e-10,
           "capacitance-only table changed resistance");
-  for (const auto& [net, expected] : {std::pair{0,18.}, std::pair{1,12.}, std::pair{2,6.}})
+  for (const auto& [net, expected] : {std::pair{0,2.70}, std::pair{1,1.41}, std::pair{2,1.29}})
     require(std::abs(rc.get_corner_net_ground_capacitance_list({0, net}).at(0) - expected) < 1e-10,
             "capacitance piece reused its enclosing interval geometry");
   std::multiset<double> coupling;
   for (const auto& [key, values] : rc.get_merged_coupling_capacitance_map()) coupling.insert(values.at(0));
-  require(coupling.size() == 2 && std::abs(*coupling.begin() - 1.2) < 1e-10 && std::abs(*coupling.rbegin() - 2.4) < 1e-10,
+  require(coupling.size() == 2 && std::abs(*coupling.begin() - 2.4) < 1e-10 && std::abs(*coupling.rbegin() - 3.) < 1e-10,
           "piece coupling did not follow the changing neighbor gap");
 }
 

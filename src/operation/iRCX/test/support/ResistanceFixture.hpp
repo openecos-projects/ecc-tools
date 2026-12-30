@@ -28,6 +28,7 @@
 #include "ResExtractor.hpp"
 #include "Utility.hpp"
 #include "VarProcessor.hpp"
+#include "SignoffFixture.hpp"
 #include "idm.h"
 
 namespace ircx::test {
@@ -76,15 +77,18 @@ class ResistanceFixture
 
   void loadInput(const std::string& text, const std::string& filename = "process.data", double temperature = 25.0)
   {
-    write(filename, text);
+    writeProcess(filename, text);
     loadConfiguration(std::string(R"([{"name":"TEST","process_file":")") + filename
-                      + R"(","captab_file":"zero.captab","temperature":[)" + std::to_string(temperature) + "]}]");
+                      + R"(","captab_file":"fixture.captab","temperature":[)" + std::to_string(temperature) + "]}]");
     if (RCXDM.getDatabase().get_corner_data_list().size() != 1) {
       throw std::runtime_error("process was not loaded");
     }
   }
 
-  void writeProcess(const std::string& name, const std::string& text) { write(name, text); }
+  void writeProcess(const std::string& name, const std::string& text, const std::string& captab = "fixture.captab")
+  {
+    writeSignoffFixture(_temporary.path() / name, _temporary.path() / captab, text);
+  }
   void addRoutingLayer(const std::string& name)
   {
     auto* layers = _lef_service.get_layout()->get_layers();
@@ -94,7 +98,6 @@ class ResistanceFixture
   void loadConfiguration(const std::string& corners)
   {
     write("mapping.map", mapping_text);
-    write("zero.captab", "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n-1 .2 0 0 0\n.2 -1 0 0 0\n.2 .2 0 0 0\n");
     write("rcx.json", R"({"thread_num":2,"mapping_file":"mapping.map","output":"output","corners":)" + corners + "}");
     std::map<std::string, std::any> config{{"-config", (_temporary.path() / "rcx.json").string()}};
     RCXDM.input(config);

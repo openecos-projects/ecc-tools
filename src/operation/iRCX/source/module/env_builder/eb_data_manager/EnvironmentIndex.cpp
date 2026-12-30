@@ -66,16 +66,10 @@ bool initTrackIndex(EnvTrackIdx& track_idx, TrackInfo& track_info, const GTLRect
 
 }  // namespace
 
-bool EnvironmentIndex::build(LayoutData& layout_data, TopoPool& topo_pool, double bucket_size_um, int32_t cross_layer_num)
+bool EnvironmentIndex::build(LayoutData& layout_data, TopoPool& topo_pool, double bucket_size_um)
 {
-  _cross_layer_num = cross_layer_num;
   _layers.clear();
-
   const GTLRectInt& die_shape = layout_data.get_die_shape();
-  const int32_t die_x_min = RCXUTIL.minX(die_shape);
-  const int32_t die_y_min = RCXUTIL.minY(die_shape);
-  const int32_t die_x_max = RCXUTIL.maxX(die_shape);
-  const int32_t die_y_max = RCXUTIL.maxY(die_shape);
   const int32_t bucket_step = static_cast<int32_t>(bucket_size_um * layout_data.get_dbu_per_micron());
 
   for (auto& [layer_idx, layer] : layout_data.get_routing_layer_map()) {
@@ -86,12 +80,6 @@ bool EnvironmentIndex::build(LayoutData& layout_data, TopoPool& topo_pool, doubl
 
     if (!initTrackIndex(entry.prefer_track, track_info, die_shape, bucket_step, entry.is_prefer_horizontal)
         || !initTrackIndex(entry.nonprefer_track, track_info, die_shape, bucket_step, !entry.is_prefer_horizontal)) {
-      return false;
-    }
-
-    const EnvAxis x_axis = getCoveredAxis(track_info.get_x_origin(), track_info.get_x_count(), track_info.get_x_step(), die_x_min, die_x_max);
-    const EnvAxis y_axis = getCoveredAxis(track_info.get_y_origin(), track_info.get_y_count(), track_info.get_y_step(), die_y_min, die_y_max);
-    if (!entry.prefer_pixel.init(x_axis, y_axis) || !entry.nonprefer_pixel.init(x_axis, y_axis)) {
       return false;
     }
 
@@ -123,7 +111,6 @@ bool EnvironmentIndex::addEdge(TopoEdge& edge)
   LayerIndex& layer = it->second;
   const bool is_prefer = edge.get_line_segment().get_is_horizontal() == layer.is_prefer_horizontal;
   (is_prefer ? layer.prefer_track : layer.nonprefer_track).addTopoEdge(edge);
-  (is_prefer ? layer.prefer_pixel : layer.nonprefer_pixel).addTopoEdge(edge);
   return true;
 }
 
@@ -140,46 +127,6 @@ std::vector<EdgeEnvInterval> EnvironmentIndex::querySameLayerEnv(TopoEdge& edge)
   const auto upper = track.getOverlapList(edge.get_line_segment(), layer.search_track_num);
   const auto lower = track.getOverlapList(edge.get_line_segment(), -layer.search_track_num);
   return mergeTrackOverlaps(edge.get_line_segment().get_lower(), edge.get_line_segment().get_upper(), lower, upper);
-}
-
-std::vector<EnvLayerPixelOverlapList> EnvironmentIndex::queryCrossLayerPixels(const LineSegment& line_segment, int32_t base_layer_idx,
-                                                                              bool is_upper_layer) const
-{
-  if (_layers.empty()) {
-    return {};
-  }
-  const int32_t min_layer_idx = _layers.begin()->first;
-  const int32_t max_layer_idx = _layers.rbegin()->first;
-
-  std::vector<EnvLayerPixelOverlapList> result;
-  for (int32_t delta = 1; delta <= _cross_layer_num; ++delta) {
-    int32_t candidate_layer_idx = 0;
-    if (is_upper_layer) {
-      if (base_layer_idx > max_layer_idx || max_layer_idx - base_layer_idx < delta) {
-        break;
-      }
-      candidate_layer_idx = base_layer_idx + delta;
-    } else {
-      if (base_layer_idx < min_layer_idx || base_layer_idx - min_layer_idx < delta) {
-        break;
-      }
-      candidate_layer_idx = base_layer_idx - delta;
-    }
-
-    const auto it = _layers.find(candidate_layer_idx);
-    if (it == _layers.end()) {
-      continue;
-    }
-    const LayerIndex& layer = it->second;
-    const EnvPixelGrid& pixel_grid = (layer.is_prefer_horizontal != line_segment.get_is_horizontal())
-                                         ? layer.prefer_pixel
-                                         : layer.nonprefer_pixel;
-    auto overlaps = pixel_grid.getOverlapList(line_segment);
-    if (!overlaps.empty()) {
-      result.push_back(EnvLayerPixelOverlapList{candidate_layer_idx, std::move(overlaps)});
-    }
-  }
-  return result;
 }
 
 }  // namespace ircx

@@ -38,8 +38,6 @@ class LayoutData
   std::vector<LayerShape>& get_env_ground_shapes() { return _env_ground_shapes; }
   std::vector<LayerShape>& get_obs_context_shapes() { return _obs_context_shapes; }
   const std::vector<LayerShape>& get_obs_context_shapes() const { return _obs_context_shapes; }
-  std::vector<LayerShape>& get_grounded_pin_context_shapes() { return _grounded_pin_context_shapes; }
-  const std::vector<LayerShape>& get_grounded_pin_context_shapes() const { return _grounded_pin_context_shapes; }
   // setter
   void set_design_name(const std::string& design_name) { _design_name = design_name; }
   void set_die_shape(const GTLRectInt& die_shape) { _die_shape = die_shape; }
@@ -70,8 +68,6 @@ class LayoutData
   std::vector<LayerShape> _env_ground_shapes;
   // Standard-cell LEF OBS routing shapes captured for capacitance context (separate from special_net).
   std::vector<LayerShape> _obs_context_shapes;
-  // Placed-instance VDD/VSS & unconnected pin routing shapes captured for capacitance context.
-  std::vector<LayerShape> _grounded_pin_context_shapes;
 };
 
 }  // namespace ircx

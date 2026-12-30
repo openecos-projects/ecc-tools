@@ -20,7 +20,6 @@
 #include <unordered_set>
 
 #include "CapExtractor.hpp"
-#include "CaptabGenerator.hpp"
 #include "CompareSpefTool.hh"
 #include "Corner.hpp"
 #include "CornerData.hpp"
@@ -35,6 +34,7 @@
 #include "PlotSpefTool.hh"
 #include "ProcessReader.hpp"
 #include "RCXHeader.hpp"
+#include "RCXOptionParse.hpp"
 #include "RCXReplay.hpp"
 #include "ResExtractor.hpp"
 #include "RunRCXFromTopologyTool.hh"
@@ -53,179 +53,13 @@ namespace ircx {
 
 namespace {
 
-std::string stripLeadingDashes(std::string_view raw_key)
-{
-  while (!raw_key.empty() && raw_key.front() == '-') {
-    raw_key.remove_prefix(1);
-  }
-  return std::string(raw_key);
-}
-
-const std::any* findOptionValue(const std::map<std::string, std::any>& config_map, std::string_view bare_key)
-{
-  const std::string k1 = "-" + std::string(bare_key);
-  if (auto it = config_map.find(k1); it != config_map.end() && it->second.has_value()) {
-    return &it->second;
-  }
-  const std::string k2 = "--" + std::string(bare_key);
-  if (auto it = config_map.find(k2); it != config_map.end() && it->second.has_value()) {
-    return &it->second;
-  }
-  const std::string k3(bare_key);
-  if (auto it = config_map.find(k3); it != config_map.end() && it->second.has_value()) {
-    return &it->second;
-  }
-  return nullptr;
-}
-
-bool parseAnyBool(const std::any& val, bool& out)
-{
-  if (val.type() == typeid(bool)) {
-    out = std::any_cast<bool>(val);
-    return true;
-  }
-  if (val.type() == typeid(int)) {
-    const int v = std::any_cast<int>(val);
-    if (v == 0 || v == 1) {
-      out = (v != 0);
-      return true;
-    }
-    return false;
-  }
-  if (val.type() == typeid(std::string)) {
-    std::string s = std::any_cast<std::string>(val);
-    for (char& ch : s) {
-      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    if (s == "1" || s == "true" || s == "on" || s == "yes") {
-      out = true;
-      return true;
-    }
-    if (s == "0" || s == "false" || s == "off" || s == "no") {
-      out = false;
-      return true;
-    }
-  }
-  return false;
-}
-
-bool parseAnyInt(const std::any& val, int& out)
-{
-  if (val.type() == typeid(int)) {
-    out = std::any_cast<int>(val);
-    return true;
-  }
-  if (val.type() == typeid(std::int64_t)) {
-    const auto v = std::any_cast<std::int64_t>(val);
-    if (v >= std::numeric_limits<int>::min() && v <= std::numeric_limits<int>::max()) {
-      out = static_cast<int>(v);
-      return true;
-    }
-    return false;
-  }
-  if (val.type() == typeid(std::string)) {
-    const std::string& s = std::any_cast<std::string>(val);
-    try {
-      std::size_t idx = 0;
-      const long long v = std::stoll(s, &idx);
-      if (idx == s.size() && v >= std::numeric_limits<int>::min() && v <= std::numeric_limits<int>::max()) {
-        out = static_cast<int>(v);
-        return true;
-      }
-    } catch (...) {
-      return false;
-    }
-  }
-  return false;
-}
-
-bool parseAnyUInt64(const std::any& val, std::uint64_t& out)
-{
-  if (val.type() == typeid(std::uint64_t)) {
-    out = std::any_cast<std::uint64_t>(val);
-    return true;
-  }
-  if (val.type() == typeid(std::size_t)) {
-    out = static_cast<std::uint64_t>(std::any_cast<std::size_t>(val));
-    return true;
-  }
-  if (val.type() == typeid(int)) {
-    const int v = std::any_cast<int>(val);
-    if (v >= 0) {
-      out = static_cast<std::uint64_t>(v);
-      return true;
-    }
-    return false;
-  }
-  if (val.type() == typeid(std::int64_t)) {
-    const auto v = std::any_cast<std::int64_t>(val);
-    if (v >= 0) {
-      out = static_cast<std::uint64_t>(v);
-      return true;
-    }
-    return false;
-  }
-  if (val.type() == typeid(std::string)) {
-    const std::string& s = std::any_cast<std::string>(val);
-    if (s.empty() || s.find('-') != std::string::npos) {
-      return false;
-    }
-    try {
-      std::size_t idx = 0;
-      const unsigned long long v = std::stoull(s, &idx);
-      if (idx == s.size()) {
-        out = static_cast<std::uint64_t>(v);
-        return true;
-      }
-    } catch (...) {
-      return false;
-    }
-  }
-  return false;
-}
-
-bool parseAnyDouble(const std::any& val, double& out)
-{
-  if (val.type() == typeid(double)) {
-    out = std::any_cast<double>(val);
-    return std::isfinite(out);
-  }
-  if (val.type() == typeid(int)) {
-    out = static_cast<double>(std::any_cast<int>(val));
-    return true;
-  }
-  if (val.type() == typeid(std::int64_t)) {
-    out = static_cast<double>(std::any_cast<std::int64_t>(val));
-    return true;
-  }
-  if (val.type() == typeid(std::uint64_t)) {
-    out = static_cast<double>(std::any_cast<std::uint64_t>(val));
-    return true;
-  }
-  if (val.type() == typeid(std::string)) {
-    const std::string& s = std::any_cast<std::string>(val);
-    try {
-      std::size_t idx = 0;
-      const double v = std::stod(s, &idx);
-      if (idx == s.size() && std::isfinite(v)) {
-        out = v;
-        return true;
-      }
-    } catch (...) {
-      return false;
-    }
-  }
-  return false;
-}
-
-bool parseAnyString(const std::any& val, std::string& out)
-{
-  if (val.type() == typeid(std::string)) {
-    out = std::any_cast<std::string>(val);
-    return true;
-  }
-  return false;
-}
+using detail::findOptionValue;
+using detail::parseAnyBool;
+using detail::parseAnyDouble;
+using detail::parseAnyInt;
+using detail::parseAnyString;
+using detail::parseAnyUInt64;
+using detail::stripLeadingDashes;
 
 }  // namespace
 
@@ -512,136 +346,7 @@ void RCXInterface::setFS(std::map<std::string, std::any> config_map)
   RCXLOG.info(Loc::current(), "Field solver configuration updated (", config_map.size(), " attribute(s)).");
 }
 
-void RCXInterface::captabGen(std::map<std::string, std::any> config_map)
-{
-  Logger::initInst();
-  Monitor monitor;
-  RCXLOG.info(Loc::current(), "Starting captab_gen...");
-
-  const bool has_dm = DataManager::hasInst();
-  field_solver::FieldSolverConfig fs_cfg = activeFieldSolverConfig();
-
-  if (const std::any* preset_val = findOptionValue(config_map, "preset")) {
-    std::string preset_str;
-    if (!parseAnyString(*preset_val, preset_str)) {
-      RCXLOG.error(Loc::current(), "captab_gen: -preset expects a string");
-    }
-    if (sfs::Status st = fs_cfg.applyPreset(preset_str); !st.ok()) {
-      RCXLOG.error(Loc::current(), "captab_gen: ", st.message);
-    }
-  }
-
-  std::string itf_path;
-  if (const std::any* v = findOptionValue(config_map, "itf")) {
-    parseAnyString(*v, itf_path);
-  } else if (has_dm && !RCXDM.getConfig().corner_list.empty()) {
-    itf_path = RCXDM.getConfig().corner_list.front().get_process_file_path();
-  }
-  if (itf_path.empty()) {
-    RCXLOG.error(Loc::current(), "captab_gen requires -itf <process_file> (or an initialized RCX corner)");
-  }
-
-  std::string map_path;
-  if (const std::any* v = findOptionValue(config_map, "map")) {
-    parseAnyString(*v, map_path);
-  } else if (has_dm && !RCXDM.getConfig().mapping_file_path.empty()) {
-    map_path = RCXDM.getConfig().mapping_file_path;
-  }
-
-  std::string width_map_path;
-  if (const std::any* v = findOptionValue(config_map, "width_map")) {
-    parseAnyString(*v, width_map_path);
-  }
-
-  std::string out_path;
-  if (const std::any* v = findOptionValue(config_map, "out")) {
-    parseAnyString(*v, out_path);
-  } else if (has_dm && !RCXDM.getConfig().corner_list.empty()) {
-    out_path = RCXDM.getConfig().corner_list.front().get_captab_file_path();
-  }
-  if (out_path.empty()) {
-    RCXLOG.error(Loc::current(), "captab_gen requires -out <captab_file>");
-  }
-
-  field_solver::CaptabOptions opts;
-  opts.fdm_config = fs_cfg.fdm2d;
-
-  if (const std::any* v = findOptionValue(config_map, "plane")) {
-    if (!parseAnyDouble(*v, opts.plane_width_um) || opts.plane_width_um <= 0.0) {
-      RCXLOG.error(Loc::current(), "captab_gen: -plane must be > 0 (um)");
-    }
-  }
-
-  if (const std::any* v = findOptionValue(config_map, "ratios")) {
-    std::string ratios_csv;
-    if (!parseAnyString(*v, ratios_csv)) {
-      RCXLOG.error(Loc::current(), "captab_gen: -ratios expects a comma-separated string");
-    }
-    opts.spacing_ratios = field_solver::CaptabGenerator::parseSpacingRatios(ratios_csv);
-  }
-
-  if (const std::any* v = findOptionValue(config_map, "threads")) {
-    if (!parseAnyInt(*v, opts.num_threads) || opts.num_threads <= 0) {
-      RCXLOG.error(Loc::current(), "captab_gen: -threads must be a positive integer");
-    }
-  } else if (has_dm) {
-    opts.num_threads = fs_cfg.resolveThreads(RCXDM.getConfig().thread_number);
-  } else if (fs_cfg.has_thread_override) {
-    opts.num_threads = fs_cfg.resolveThreads(1);
-  } else {
-    opts.num_threads = std::max(1, omp_get_max_threads());
-  }
-
-  if (const std::any* v = findOptionValue(config_map, "apply_scale")) {
-    if (!parseAnyBool(*v, opts.apply_half_node_scale)) {
-      RCXLOG.error(Loc::current(), "captab_gen: -apply_scale expects 0/1 or false/true");
-    }
-  }
-
-  auto parsed = readProcessFile(itf_path);
-  std::ostringstream errors;
-  for (const auto& diagnostic : parsed.diagnostics) {
-    const auto message = diagnostic.source_name + ":" + std::to_string(diagnostic.begin.line) + ":"
-        + std::to_string(diagnostic.begin.column) + " [" + diagnostic.code + "] " + diagnostic.field_path + ": " + diagnostic.message;
-    if (diagnostic.severity == ProcessSeverity::kError) {
-      errors << message << '\n';
-    } else {
-      RCXLOG.warn(Loc::current(), message);
-    }
-  }
-  if (!parsed) {
-    RCXLOG.error(Loc::current(), "captab_gen failed to parse process file '", itf_path, "':\n", errors.str());
-  }
-
-  field_solver::FieldStack stack;
-  if (!map_path.empty()) {
-    const field_solver::StandaloneLayerMap layer_map = field_solver::FieldStackAdapter::readLayerMapFile(map_path);
-    stack = field_solver::FieldStackAdapter::build(*parsed.technology, &layer_map);
-  } else if (has_dm && !RCXDM.getDatabase().get_layer_table().get_design_name_to_process_name_map().empty()) {
-    stack = field_solver::FieldStackAdapter::buildFromLayerTable(*parsed.technology, RCXDM.getDatabase().get_layer_table());
-  } else {
-    stack = field_solver::FieldStackAdapter::build(*parsed.technology, nullptr);
-  }
-
-  if (!width_map_path.empty()) {
-    field_solver::FieldStackAdapter::applyWidthMapFile(width_map_path, stack);
-  }
-
-  const field_solver::CaptabGenStats stats = field_solver::CaptabGenerator::generateToFile(stack, opts, out_path);
-  RCXLOG.info(Loc::current(),
-              "Completed captab_gen -> '",
-              out_path,
-              "' (rows=",
-              stats.total_rows,
-              ", solved_2d_fdm=",
-              stats.solved_patterns,
-              ", threads=",
-              opts.num_threads,
-              ", elapsed_s=",
-              stats.elapsed_sec,
-              ")",
-              monitor.getStatsInfo());
-}
+// RCXInterface::captabGen() is implemented in RCXCaptabGen.cpp.
 
 void RCXInterface::runFSFRW()
 {
@@ -920,115 +625,15 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     const auto process_path = std::filesystem::path(RCXUTIL.getAbsolutePath(config_directory_path, raw_process_path)).lexically_normal().string();
     corner.set_process_file_path(process_path);
 
-    auto optional_path_field = [&](const nlohmann::json& obj, const char* key) -> std::string {
-      if (!obj.contains(key)) {
-        return {};
-      }
-      if (!obj.at(key).is_string()) {
-        RCXLOG.error(Loc::current(), std::string(key) + " must be a string");
-      }
-      const auto raw = obj.at(key).get<std::string>();
-      if (raw.empty()) {
-        return {};
-      }
-      return std::filesystem::path(RCXUTIL.getAbsolutePath(config_directory_path, raw)).lexically_normal().string();
-    };
-
-    PatternCapConfig pattern_cap;
-    pattern_cap.pattern_library_dir = optional_path_field(corner_json, "pattern_library_dir");
-    pattern_cap.pattern_table_path = optional_path_field(corner_json, "pattern_table_file");
-    pattern_cap.finite_table_path = optional_path_field(corner_json, "finite_table_file");
-    pattern_cap.fallback_grid_path = optional_path_field(corner_json, "fallback_grid_file");
-    pattern_cap.xlayer_table_path = optional_path_field(corner_json, "xlayer_table_file");
-    pattern_cap.retention_file_path = optional_path_field(corner_json, "retention_file");
-
-    if (corner_json.contains("pattern_cap")) {
-      const auto& pc = corner_json.at("pattern_cap");
-      if (!pc.is_object()) {
-        RCXLOG.error(Loc::current(), "pattern_cap must be an object");
-      }
-      auto opt_bool = [&](const char* key, bool& dst) {
-        if (!pc.contains(key)) return;
-        if (!pc.at(key).is_boolean()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be a boolean");
-        dst = pc.at(key).get<bool>();
-      };
-      auto opt_int = [&](const char* key, int32_t& dst) {
-        if (!pc.contains(key)) return;
-        if (!pc.at(key).is_number_integer()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be an integer");
-        dst = pc.at(key).get<int32_t>();
-      };
-      auto opt_double = [&](const char* key, double& dst) {
-        if (!pc.contains(key)) return;
-        if (!pc.at(key).is_number()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be numeric");
-        const double v = pc.at(key).get<double>();
-        if (!std::isfinite(v)) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be finite");
-        dst = v;
-      };
-      auto opt_str = [&](const char* key, std::string& dst) {
-        if (!pc.contains(key)) return;
-        if (!pc.at(key).is_string()) RCXLOG.error(Loc::current(), std::string("pattern_cap.") + key + " must be a string");
-        dst = pc.at(key).get<std::string>();
-      };
-      if (const auto d = optional_path_field(pc, "pattern_library_dir"); !d.empty()) pattern_cap.pattern_library_dir = d;
-      if (const auto p = optional_path_field(pc, "pattern_table_file"); !p.empty()) pattern_cap.pattern_table_path = p;
-      if (const auto p = optional_path_field(pc, "finite_table_file"); !p.empty()) pattern_cap.finite_table_path = p;
-      if (const auto p = optional_path_field(pc, "fallback_grid_file"); !p.empty()) pattern_cap.fallback_grid_path = p;
-      if (const auto p = optional_path_field(pc, "xlayer_table_file"); !p.empty()) pattern_cap.xlayer_table_path = p;
-      if (const auto p = optional_path_field(pc, "retention_file"); !p.empty()) pattern_cap.retention_file_path = p;
-      opt_int("multi_rank", pattern_cap.multi_rank);
-      opt_bool("green_coords", pattern_cap.green_coords);
-      opt_str("finite_interpolation", pattern_cap.finite_interpolation);
-      opt_bool("half_node_scale", pattern_cap.half_node_scale);
-      opt_bool("patch_coverage", pattern_cap.patch_coverage);
-      opt_bool("via_pad_union", pattern_cap.via_pad_union);
-      opt_bool("via_pad_skip_pin", pattern_cap.via_pad_skip_pin);
-      opt_bool("pin_metal_union", pattern_cap.pin_metal_union);
-      opt_str("stdcell_obs_context", pattern_cap.stdcell_obs_context);
-      opt_bool("power_via_context", pattern_cap.power_via_context);
-      opt_bool("stdcell_pg_pin_context", pattern_cap.stdcell_pg_pin_context);
-      opt_str("cross_extension", pattern_cap.cross_extension);
-      opt_double("cross_fringe_factor", pattern_cap.cross_fringe_factor);
-      opt_str("cross_same_orient", pattern_cap.cross_same_orient);
-      opt_bool("etched_cross", pattern_cap.etched_cross);
-      opt_str("pin_cross_context", pattern_cap.pin_cross_context);
-      opt_bool("xlayer_shielded", pattern_cap.xlayer_shielded);
-      opt_str("xlayer_shield_mode", pattern_cap.xlayer_shield_mode);
-      opt_bool("xlayer_special_full", pattern_cap.xlayer_special_full);
-      opt_bool("corridor_signed", pattern_cap.corridor_signed);
-      opt_int("xlayer_min_span", pattern_cap.xlayer_min_span);
-      opt_int("xlayer_max_span", pattern_cap.xlayer_max_span);
-      opt_double("xlayer_max_gap", pattern_cap.xlayer_max_gap);
-      opt_double("xlayer_max_gap_smin_ratio", pattern_cap.xlayer_max_gap_smin_ratio);
-      opt_double("xlayer_gnd_sub", pattern_cap.xlayer_gnd_sub);
-      opt_bool("via_3d_cap", pattern_cap.via_3d_cap);
-      opt_bool("via_3d_skip_pin_via", pattern_cap.via_3d_skip_pin_via);
-      opt_double("via_3d_scale", pattern_cap.via_3d_scale);
-      opt_double("eol_3d_scale", pattern_cap.eol_3d_scale);
-      opt_bool("crossing_transmission", pattern_cap.crossing_transmission);
-      opt_bool("retention_upper", pattern_cap.retention_upper);
-      opt_bool("retention_exact_layer", pattern_cap.retention_exact_layer);
-      opt_int("search_tracks", pattern_cap.search_tracks);
-    }
-
-    pattern_cap.resolveLibraryPaths();
-    if (!pattern_cap.enabled() && corner_json.contains("captab_file")) {
-      const auto captab_path = RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file"));
-      corner.set_captab_file_path(captab_path);
-      if (PatternCapConfig::isUnifiedCaptabFile(captab_path)) {
-        pattern_cap.pattern_table_path = captab_path;
+    for (const auto& [key, value] : corner_json.items()) {
+      if (key != "name" && key != "temperature" && key != "process_file" && key != "captab_file") {
+        RCXLOG.error(Loc::current(), "Unsupported signoff corner field '", key,
+                     "'. Use name, temperature, process_file and captab_file.");
       }
     }
-    if (pattern_cap.enabled()) {
-      if (corner_json.contains("captab_file") && corner.get_captab_file_path().empty()) {
-        corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file")));
-      }
-      if (pattern_cap.multi_rank < 1 || pattern_cap.multi_rank > 3) {
-        RCXLOG.error(Loc::current(), "pattern_cap.multi_rank must be in [1, 3]");
-      }
-      corner.set_pattern_cap_config(pattern_cap);
-    } else if (corner.get_captab_file_path().empty()) {
-      corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file")));
-    }
+    const auto captab = string_field(corner_json, "captab_file");
+    if (captab.empty()) RCXLOG.error(Loc::current(), "captab_file must not be empty");
+    corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, captab));
     if (corner.get_tmpr_list().empty())
       RCXLOG.error(Loc::current(), "corner temperature list must not be empty");
     for (double temperature : corner.get_tmpr_list())

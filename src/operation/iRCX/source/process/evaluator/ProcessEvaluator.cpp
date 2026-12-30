@@ -117,7 +117,7 @@ const EffectiveWireSegment* segmentAt(const std::vector<EffectiveWireSegment>& s
   return it != segments.end() && it->start <= coordinate ? &*it : nullptr;
 }
 
-enum class ProfileView { kDrawn, kEtched, kCapacitanceGrid, kResistanceClamped };
+enum class ProfileView { kDrawn, kEtched, kResistanceClamped };
 
 ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput> wires, const WireGeometryProfiles& profiles,
     std::size_t wire_index, const EffectiveWireSegment& segment, ProfileView view)
@@ -140,13 +140,10 @@ ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput>
     const double neighbor_width = adjacent ? adjacent->geometry.width : neighbor.width;
     const double gap = (lower ? center - neighbor_center : neighbor_center - center) - (segment.geometry.width + neighbor_width) / 2;
     const double drawn_gap = (lower ? wire.center - neighbor.center : neighbor.center - wire.center) - (wire.width + neighbor.width) / 2;
-    const bool grid = view == ProfileView::kCapacitanceGrid;
-    const bool clamp_closed = grid || view == ProfileView::kResistanceClamped;
+    const bool clamp_closed = view == ProfileView::kResistanceClamped;
     if (!std::isfinite(gap) || (!clamp_closed && drawn_gap > 1e-12 && gap < -1e-12 && !sameWireOwner(wire, neighbor)))
       return std::string("etch creates overlapping or nonfinite adjacent wire geometry");
-    // Only a spacing closed by the capacitance model needs a wall correction.
-    // Existing contacts keep their zero boundary in both representations.
-    (lower ? query.lower_spacing : query.upper_spacing) = grid && drawn_gap > 1e-12 ? gap : std::max(0.0, gap);
+    (lower ? query.lower_spacing : query.upper_spacing) = std::max(0.0, gap);
   }
   return query;
 }
@@ -244,11 +241,6 @@ ProcessResult<WireGeometryProfiles> etchProfiles(std::span<const WireGeometryInp
 ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain, EtchDimensions dimensions)
 {
   return etchProfiles(wires, domain, dimensions, ProfileView::kEtched);
-}
-
-ProcessResult<WireGeometryProfiles> evaluateCapacitanceGridProfiles(std::span<const WireGeometryInput> wires)
-{
-  return etchProfiles(wires, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar, ProfileView::kCapacitanceGrid);
 }
 
 ProcessResult<WireGeometryProfiles> evaluateResistanceEtchProfiles(std::span<const WireGeometryInput> wires)
