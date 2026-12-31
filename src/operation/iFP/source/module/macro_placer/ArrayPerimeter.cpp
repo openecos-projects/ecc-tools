@@ -29,6 +29,47 @@ double span(int count, double dimension, double gap)
 {
   return count * dimension + (count - 1) * gap;
 }
+
+double bufferBandWidth(double row_height_um, double bank_height)
+{
+  return std::max(16.0 * row_height_um, std::min(30.0 * row_height_um, 0.85 * bank_height));
+}
+
+double bayVerticalEscapeRatio(const Rows& rows, const Macros& items, double bay_width, std::optional<double> v_tracks)
+{
+  if (rows.size() < 2 || !v_tracks || *v_tracks <= kEps) {
+    return 0.0;
+  }
+  const double v_cap = *v_tracks;
+  double buried_pins = 0.0;
+  double worst = 0.0;
+  for (size_t r = 1; r < rows.size(); ++r) {
+    for (int mid : rows[r - 1]) {
+      buried_pins += items[mid].pin_count;
+    }
+    if (buried_pins <= kEps) {
+      continue;
+    }
+    double blocked_w = 0.0;
+    double over_v = 0.0;
+    bool unknown_v = false;
+    for (int mid : rows[r]) {
+      blocked_w += items[mid].w;
+      over_v += items[mid].w * std::min(v_cap, items[mid].over_v_tracks_per_um);
+      unknown_v |= items[mid].unknown_over_v;
+    }
+    if (unknown_v) {
+      continue;
+    }
+    const double free_w = std::max(0.0, bay_width - blocked_w);
+    const double supply_v = kUsableTrackFraction * (free_w * v_cap + over_v);
+    if (supply_v <= kEps) {
+      return INFINITY;
+    }
+    worst = std::max(worst, buried_pins / supply_v);
+  }
+  return worst;
+}
 }  // namespace
 
 // Pack the same shelves used by die sizing and the dense-array placement fallback.
@@ -183,9 +224,9 @@ Ids ArrayPerimeter::chain(Ids ids) const
   return ordered;
 }
 
-Rows ArrayPerimeter::orderArrayIntoRows(int group, int cols, bool split) const
+Rows ArrayPerimeter::orderArrayIntoRows(const Ids& ids, int cols, bool split) const
 {
-  auto ordered = chain(banks[group]);
+  auto ordered = chain(ids);
   Ids sizes;
   int half = 0;
   for (int remaining = ordered.size(); remaining > 0; remaining -= cols) {
@@ -208,14 +249,18 @@ Rows ArrayPerimeter::orderArrayIntoRows(int group, int cols, bool split) const
   return rows;
 }
 
-double ArrayPerimeter::deepArrayRowGap(int count, double bank_height) const
+double ArrayPerimeter::deepArrayRowGap(int count, double bank_height, bool opposite_free) const
 {
   // pickEdgeArrayYs adds the required live bands independently of the depth cap.
   if (count <= 1 || count > channels.pitch(bank_height, spacing, true).edge_limit) {
     return spacing;
   }
-  double maximum = (0.24 * height - count * bank_height) / (count - 1);
-  const double live_band = std::max(16.0 * opts.row_height_um, std::min(30.0 * opts.row_height_um, 0.85 * bank_height));
+  // Single-edge arrays with an open opposite edge can use a deeper span while leaving ~2/3 core height open.
+  constexpr double kDualEdgeRowBudget = 0.24;
+  constexpr double kSingleEdgeRowBudget = 0.36;
+  const double max_span = (opposite_free ? kSingleEdgeRowBudget : kDualEdgeRowBudget) * height;
+  double maximum = (max_span - count * bank_height) / (count - 1);
+  const double live_band = bufferBandWidth(opts.row_height_um, bank_height);
   const double desired = halo + std::max(halo, opts.pin_halo_um) + live_band;
   double target = std::min(maximum, desired);
   if (target <= spacing + kEps) {
@@ -223,7 +268,7 @@ double ArrayPerimeter::deepArrayRowGap(int count, double bank_height) const
   }
   const double pitch = opts.row_height_um;
   double gap = std::ceil((bank_height + target - 1e-9) / pitch) * pitch - bank_height;
-  if (span(count, bank_height, gap) > 0.24 * height + kEps) {
+  if (span(count, bank_height, gap) > max_span + kEps) {
     gap = std::floor((bank_height + maximum + 1e-9) / pitch) * pitch - bank_height;
   }
   return gap >= spacing - kEps ? gap : target;
@@ -268,8 +313,28 @@ void ArrayPerimeter::placeHorizontalBay(const Rows& rows, const std::vector<doub
   if (slack < (cols - 1) * spacing - kEps) {
     throw InfeasiblePlacement("Array bay exceeds the free edge span");
   }
-  if (split && spread && slack > (cols - 1) * spacing) {
-    gap = std::max(spacing, std::min({2.5 * spacing, slack / cols, (slack - spacing) / (cols - 2)}));
+  if (spread && slack > (cols - 1) * spacing) {
+    if (split) {
+      gap = std::max(spacing, std::min({2.5 * spacing, slack / cols, (slack - spacing) / (cols - 2)}));
+    } else if (cols > 1) {
+      double max_gap = 2.0 * halo + bufferBandWidth(opts.row_height_um, bank.h);
+      if (opts.v_tracks_per_um && *opts.v_tracks_per_um > kEps) {
+        const double v_cap = *opts.v_tracks_per_um;
+        int outer_col_pins = 0;
+        for (size_t r = 0; r + 1 < rows.size(); ++r) {
+          int row_max = 0;
+          for (int mid : rows[r]) {
+            row_max = std::max(row_max, items[mid].pin_count);
+          }
+          outer_col_pins += row_max;
+        }
+        const double over_v = bank.unknown_over_v ? 0.0 : std::min(v_cap, bank.over_v_tracks_per_um);
+        const double net_pins = std::max(0.0, outer_col_pins - kUsableTrackFraction * bank.w * over_v);
+        max_gap = std::max(max_gap, net_pins / (kUsableTrackFraction * v_cap));
+      }
+      max_gap = std::max(spacing, std::min(2.5 * spacing, max_gap));
+      gap = std::clamp(slack / (cols - 1), spacing, max_gap);
+    }
   }
   std::vector<double> positions(cols);
   int left_cols = split ? cols / 2 : (align_right ? 0 : cols);
@@ -278,6 +343,9 @@ void ArrayPerimeter::placeHorizontalBay(const Rows& rows, const std::vector<doub
   }
   for (int col = cols - 1; col >= left_cols; --col) {
     positions[col] = (col == cols - 1 ? exh : positions[col + 1] - std::max(gap, pitch.gapBefore(col + 1))) - bank_width;
+  }
+  for (double& pos : positions) {
+    pos = std::clamp(pos, exl, std::max(exl, exh - bank_width));
   }
   for (int row : sequence(rows.size())) {
     int count = rows[row].size();
@@ -295,13 +363,15 @@ void ArrayPerimeter::placeHorizontalBay(const Rows& rows, const std::vector<doub
   }
 }
 
-bool ArrayPerimeter::chooseShapes(const Sides& edges, std::vector<BayShape>& shapes)
+bool ArrayPerimeter::chooseShapes(const ArrayPlan& plan, std::array<std::vector<BayShape>, 2>& shapes)
 {
   auto depthOf = [&](int rows, double h) { return channels.pitch(h, spacing, true).span(rows); };
   auto widthOf = [&](int cols, double w) { return channels.pitch(w, spacing, false).span(cols); };
-  double max_height = (height - 2 * spacing) * (!edges[0].empty() && !edges[1].empty() ? 0.45 : 0.55);
+  const auto& bays = plan.bays;
+  double max_height = (height - 2 * spacing) * (!bays[0].empty() && !bays[1].empty() ? 0.45 : 0.55);
   for (int top : {0, 1}) {
-    const auto& edge = edges[top];
+    const auto& edge = bays[top];
+    shapes[top].assign(edge.size(), BayShape{});
     if (edge.empty()) {
       continue;
     }
@@ -309,9 +379,9 @@ bool ArrayPerimeter::chooseShapes(const Sides& edges, std::vector<BayShape>& sha
       auto [exl, exh] = edgeXSpan(top ? yh - depth : yl, top ? yh : yl + depth);
       return exh - exl;
     };
-    auto choose = [&](int idx, double reserved, double other_depth) {
-      int count = banks[idx].size();
-      const auto& bank = items[banks[idx].front()];
+    auto choose = [&](const Ids& ids, double reserved, double other_depth) {
+      int count = ids.size();
+      const auto& bank = items[ids.front()];
       for (int rows = 1; rows <= count; ++rows) {
         int cols = ceilDiv(count, rows);
         const double depth = depthOf(rows, bank.h);
@@ -324,12 +394,12 @@ bool ArrayPerimeter::chooseShapes(const Sides& edges, std::vector<BayShape>& sha
       }
       return BayShape{};
     };
-    int first = edge.front();
-    const auto& bank = items[banks[first].front()];
+    const auto& first_ids = edge.front().ids;
+    const auto& bank = items[first_ids.front()];
     double bank_width = bank.w;
     if (edge.size() == 1) {
-      auto& shape = shapes[first];
-      shape = choose(first, 0, 0);
+      auto& shape = shapes[top][0];
+      shape = choose(first_ids, 0, 0);
       if (!shape.rows) {
         return false;
       }
@@ -337,20 +407,20 @@ bool ArrayPerimeter::chooseShapes(const Sides& edges, std::vector<BayShape>& sha
       shape.split
           = shape.rows >= 2 && shape.cols >= 4 && shape.cols % 2 == 0 && available - widthOf(shape.cols, bank_width) + spacing >= avenue - kEps;
     } else {
-      int second = edge.back();
+      const auto& second_ids = edge.back().ids;
       std::optional<std::tuple<int, int, double>> best;
-      for (int rows = 1; rows <= int(banks[first].size()); ++rows) {
-        BayShape lhs{rows, ceilDiv(banks[first].size(), rows)};
+      for (int rows = 1; rows <= int(first_ids.size()); ++rows) {
+        BayShape lhs{rows, ceilDiv(first_ids.size(), rows)};
         const double depth = depthOf(rows, bank.h);
         if (depth > max_height + kEps) {
           break;
         }
         const double used = widthOf(lhs.cols, bank_width);
-        auto rhs = choose(second, used + spacing, depth);
+        auto rhs = choose(second_ids, used + spacing, depth);
         if (!rhs.rows) {
           continue;
         }
-        const auto& other = items[banks[second].front()];
+        const auto& other = items[second_ids.front()];
         const double available = edgeWidth(std::max(depth, depthOf(rhs.rows, other.h)));
         double gap = available - used - widthOf(rhs.cols, other.w);
         if (gap < spacing - kEps) {
@@ -359,8 +429,8 @@ bool ArrayPerimeter::chooseShapes(const Sides& edges, std::vector<BayShape>& sha
         auto score = std::tuple{std::max(lhs.rows, rhs.rows), lhs.rows + rhs.rows, -rounded(std::min(gap, avenue), 10)};
         if (!best || score < *best) {
           best = score;
-          shapes[first] = lhs;
-          shapes[second] = rhs;
+          shapes[top][0] = lhs;
+          shapes[top][1] = rhs;
         }
       }
       if (!best) {
@@ -602,17 +672,24 @@ bool ArrayPerimeter::promoteWide(const Ids& targets, bool top, const Ids& opposi
   return false;
 }
 
-bool ArrayPerimeter::tryBays(const ArrayPlan& plan)
+bool ArrayPerimeter::tryBays(const ArrayPlan& plan, BayEval* eval)
 {
-  const auto& edges = plan.edges;
+  const auto& bays = plan.bays;
+  Sides edges;
+  for (int edge : {0, 1}) {
+    for (const auto& bay : bays[edge]) {
+      edges[edge].push_back(bay.group);
+    }
+  }
+  BayEval local_eval;
   result = {};
   items = original;
   placed.clear();
   walls.fill({yl, yh});
   result.strategy = plan.strategy;
   result.array_count = arrays.size();
-  std::vector<BayShape> shapes(groups.size());
-  if (!chooseShapes(edges, shapes)) {
+  std::array<std::vector<BayShape>, 2> shapes;
+  if (!chooseShapes(plan, shapes)) {
     return false;
   }
   // Wide peripherals can exceed side-wall clearance and need a horizontal bay.
@@ -625,24 +702,34 @@ bool ArrayPerimeter::tryBays(const ArrayPlan& plan)
   }
   if (wide >= 4 && plan.overflow.empty() && subs.empty()) {
     for (int edge : {0, 1}) {
-      if (edges[1 - edge].size() != 1) {
+      if (bays[1 - edge].size() != 1) {
         continue;
       }
-      if (edges[edge].empty() || (edges[edge].size() == 1 && shapes[edges[edge].front()].rows == 1 && shapes[edges[1 - edge].front()].rows >= 2)) {
+      if (bays[edge].empty() || (bays[edge].size() == 1 && shapes[edge][0].rows == 1 && shapes[1 - edge][0].rows >= 2)) {
         promo = edge;
       }
     }
   }
+  const bool split_opposing = bays[0].size() == 1 && bays[1].size() == 1 && bays[0][0].group == bays[1][0].group;
   auto primary = [&](int edge) {
-    bool single = edges[edge].size() == 1;
-    for (int pos : sequence(edges[edge].size())) {
-      int idx = edges[edge][pos];
-      auto shape = shapes[idx];
-      auto rows = orderArrayIntoRows(idx, shape.cols, shape.split);
+    bool single = bays[edge].size() == 1;
+    bool opposite_free = bays[1 - edge].empty() && promo != (1 - edge);
+    for (int pos : sequence(bays[edge].size())) {
+      const auto& bay = bays[edge][pos];
+      auto shape = shapes[edge][pos];
+      auto rows = orderArrayIntoRows(bay.ids, shape.cols, shape.split);
       bool deep = single && rows.size() >= 3 && plan.overflow.empty();
-      double bank_height = items[banks[idx].front()].h;
-      auto coords = pickEdgeArrayYs(rows.size(), bank_height, edge, deep ? deepArrayRowGap(rows.size(), bank_height) : spacing);
-      placeHorizontalBay(rows, coords, edge, single ? edge : pos, shape.split, deep);
+      bool spread = deep || (split_opposing && rows.size() >= 2 && !shape.split && plan.overflow.empty());
+      double bank_height = items[bay.ids.front()].h;
+      auto coords = pickEdgeArrayYs(rows.size(), bank_height, edge, deep ? deepArrayRowGap(rows.size(), bank_height, opposite_free) : spacing);
+      placeHorizontalBay(rows, coords, edge, single ? edge : pos, shape.split, spread);
+      const auto [low_y, high_y] = std::minmax_element(coords.begin(), coords.end());
+      const auto [exl, exh] = edgeXSpan(*low_y, *high_y + bank_height);
+      const double ratio = bayVerticalEscapeRatio(rows, items, exh - exl, opts.v_tracks_per_um);
+      local_eval.escape_ratio = std::max(local_eval.escape_ratio, ratio);
+      if (single && opposite_free && plan.overflow.empty() && rows.size() >= 3 && bay.ids.size() >= 4 && ratio > 1.0 + kEps) {
+        local_eval.split_eligible = true;
+      }
       for (int side : {0, 1}) {
         if (single || side == pos) {
           if (edge) {
@@ -664,7 +751,7 @@ bool ArrayPerimeter::tryBays(const ArrayPlan& plan)
   if (promo >= 0) {
     targets = edges[promo];
     targets.insert(targets.end(), others.begin(), others.end());
-    if (!promoteWide(targets, promo, banks[edges[1 - promo].front()], spill, spill_side)) {
+    if (!promoteWide(targets, promo, bays[1 - promo].front().ids, spill, spill_side)) {
       primary(promo);
       promo = -1;
     }
@@ -674,12 +761,12 @@ bool ArrayPerimeter::tryBays(const ArrayPlan& plan)
     return false;
   }
   for (auto& wall : walls) {
-    wall.open_bottom = edges[0].empty() && promo != 0;
-    wall.open_top = edges[1].empty() && promo != 1;
+    wall.open_bottom = bays[0].empty() && promo != 0;
+    wall.open_top = bays[1].empty() && promo != 1;
   }
-  for (auto& edge : edges) {
-    for (int idx : edge) {
-      placed.insert(placed.end(), banks[idx].begin(), banks[idx].end());
+  for (int edge : {0, 1}) {
+    for (const auto& bay : bays[edge]) {
+      placed.insert(placed.end(), bay.ids.begin(), bay.ids.end());
     }
   }
   if (!keepouts.empty()) {
@@ -771,7 +858,13 @@ bool ArrayPerimeter::tryBays(const ArrayPlan& plan)
     return false;
   }
   optimizeIntraGroupSlots(items, groups, opts, priors);
-  return checkGeometry(items, opts.core_um, spacing, keepouts);
+  if (!checkGeometry(items, opts.core_um, spacing, keepouts)) {
+    return false;
+  }
+  if (eval) {
+    *eval = local_eval;
+  }
+  return true;
 }
 
 bool ArrayPerimeter::tryShelf(const Layout& layout, double x, double y)
@@ -814,7 +907,17 @@ DrcAwareResult ArrayPerimeter::place(bool allow_unbuffered)
     return result;
   }
   std::vector<ArrayPlan> plans;
-  auto add = [&](Ids bottom, Ids top, const std::string& strategy, Ids overflow = Ids{}) { plans.push_back({{bottom, top}, overflow, strategy}); };
+  auto makeBays = [&](const Ids& gids) {
+    std::vector<ArrayPlan::Bay> out;
+    out.reserve(gids.size());
+    for (int idx : gids) {
+      out.push_back({idx, banks[idx]});
+    }
+    return out;
+  };
+  auto add = [&](Ids bottom, Ids top, const std::string& strategy, Ids overflow = Ids{}) {
+    plans.push_back({{makeBays(bottom), makeBays(top)}, overflow, strategy});
+  };
   auto pref = [&](int idx, bool horizontal = false) { return preference(banks[idx], horizontal); };
   auto ordered = [&](int first, int second, bool horizontal) {
     auto lhs = pref(first, horizontal), rhs = pref(second, horizontal);
@@ -862,13 +965,54 @@ DrcAwareResult ArrayPerimeter::place(bool allow_unbuffered)
     }
   }
   for (auto& plan : plans) {
-    if (feasible([&] { return tryBays(plan); })) {
+    BayEval eval;
+    if (feasible([&] { return tryBays(plan, &eval); })) {
+      if (arrays.size() == 1 && eval.split_eligible) {
+        auto single_result = result;
+        auto ordered = chain(banks[primary]);
+        const int bottom_count = low < high ? (int(ordered.size()) + 1) / 2 : int(ordered.size()) / 2;
+        ArrayPlan split_plan{
+            {{
+                {ArrayPlan::Bay{primary, Ids(ordered.begin(), ordered.begin() + bottom_count)}},
+                {ArrayPlan::Bay{primary, Ids(ordered.begin() + bottom_count, ordered.end())}},
+            }},
+            {},
+            "k_array_split_opposing",
+        };
+        BayEval split_eval;
+        if (feasible([&] { return tryBays(split_plan, &split_eval); }) && split_eval.escape_ratio < eval.escape_ratio - kEps) {
+          bool access_ok = true;
+          if (opts.buffer_access && opts.buffer_reach_um && *opts.buffer_reach_um > kEps) {
+            const auto single_access = evaluateBufferAccess(single_result.macros, *opts.buffer_access, *opts.buffer_reach_um, true);
+            const auto split_access = evaluateBufferAccess(result.macros, *opts.buffer_access, *opts.buffer_reach_um, true);
+            access_ok = (split_access.has_capacity || !single_access.has_capacity) && split_access.excess <= single_access.excess + kEps;
+          }
+          if (access_ok) {
+            return result;
+          }
+        }
+        result = std::move(single_result);
+      }
       return result;
     }
   }
   // Dense arrays can occupy more than the perimeter depth budget. Try the same
   // two buffered shelf directions used to size the core before relaxing the bays.
   if (channels.reach > 0) {
+    // Multi-group designs prefer hierarchy- and connectivity-aware corner packing when buffer access holds.
+    std::optional<DrcAwareResult> corner_fallback;
+    if (groups.size() > 1) {
+      try {
+        auto candidate = placeDrcAwareCornerGroups(original, opts);
+        candidate.array_count = arrays.size();
+        const auto access = opts.buffer_access ? evaluateBufferAccess(candidate.macros, *opts.buffer_access, channels.reach, true) : BufferAccessMetrics{};
+        if (!opts.buffer_access || (access.has_capacity && access.violating_count == 0)) {
+          return candidate;
+        }
+        corner_fallback = std::move(candidate);
+      } catch (const InfeasiblePlacement&) {
+      }
+    }
     std::vector<Point> sizes;
     for (const auto& item : original) {
       sizes.emplace_back(item.w, item.h);
@@ -888,6 +1032,12 @@ DrcAwareResult ArrayPerimeter::place(bool allow_unbuffered)
     }
     if (!allow_unbuffered) {
       throw InfeasiblePlacement("Buffered arrays exceed the inset core");
+    }
+    if (groups.size() > 1) {
+      if (corner_fallback) {
+        return *corner_fallback;
+      }
+      throw InfeasiblePlacement("No feasible corner-group or buffered-shelf placement");
     }
   }
   auto fallback = placeDrcAwareCornerGroups(original, opts);

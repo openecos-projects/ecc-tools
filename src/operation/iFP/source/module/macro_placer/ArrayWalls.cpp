@@ -340,7 +340,7 @@ bool ArrayPerimeter::placeWallArray(int group, int side)
   if (columns > count) {
     return false;
   }
-  auto ordered = orderArrayIntoRows(group, columns, false);
+  auto ordered = orderArrayIntoRows(ids, columns, false);
   const double row_h = opts.row_height_um;
   if (vertical.aligned(row_h).span(rows) <= high - low + kEps) {
     vertical = vertical.aligned(row_h);
@@ -449,10 +449,10 @@ bool ArrayPerimeter::distribute(const Sides& edges)
       parent = edges[0].empty() || !edges[1].empty();
     }
     if (sub) {
-      for (int edge : {0, 1}) {
-        if (std::find(edges[edge].begin(), edges[edge].end(), idx) != edges[edge].end()) {
-          parent = edge;
-        }
+      const bool on_bottom = std::find(edges[0].begin(), edges[0].end(), idx) != edges[0].end();
+      const bool on_top = std::find(edges[1].begin(), edges[1].end(), idx) != edges[1].end();
+      if (on_bottom != on_top) {
+        parent = on_top ? 1 : 0;
       }
       if (total > kEps && horizontal < mid_x - tolerance && available[0] > 0) {
         side = 0;

@@ -885,7 +885,6 @@ EscapeCut evaluateCornerEscape(const Layout& layout, const Macros& macros, std::
   }
 
   // Reserve half of gross directional tracks for PG, standard cells, and through-routing.
-  constexpr double kUsableTrackFraction = 0.50;
   EscapeCut worst;
   bool any_positive_valid = false;
   bool saw_unbounded_demand = false;
@@ -1426,17 +1425,6 @@ double span(const Layout& layout, bool vertical)
   return vertical ? layout.height : layout.width;
 }
 
-void appendBlock(Layout& layout, const Layout& block, bool vertical, double gap)
-{
-  const double offset = layout.positions.empty() ? 0 : span(layout, vertical) + gap;
-  const double x = vertical ? 0 : offset, y = vertical ? offset : 0;
-  for (const auto& [idx, xy] : block.positions) {
-    layout.positions.emplace(idx, Point{x + xy.first, y + xy.second});
-  }
-  layout.width = std::max(layout.width, x + block.width);
-  layout.height = std::max(layout.height, y + block.height);
-}
-
 using GroupShapes = std::vector<const Layout*>;
 
 enum class PackPreference
@@ -1453,31 +1441,38 @@ GroupShapes fitBlocks(const Ids& ids, const std::vector<Layouts>& options, const
   GroupShapes blocks;
   blocks.reserve(ids.size());
   for (int idx : ids) {
+    double min_cross = INFINITY;
+    for (const auto& block : options[idx]) {
+      if (span(block, vertical) <= limit + kEps) {
+        min_cross = std::min(min_cross, span(block, !vertical));
+      }
+    }
     const Layout* best = nullptr;
     std::array<double, 5> best_score{};
     for (size_t pos = 0; pos < options[idx].size(); ++pos) {
       const auto& block = options[idx][pos];
-      if (span(block, vertical) > limit + kEps) {
+      const double primary = span(block, vertical);
+      const double cross = span(block, !vertical);
+      if (primary > limit + kEps) {
         continue;
       }
-      // Penalize blocks whose cross-axis span exceeds their primary strip axis.
-      const double cross_axis_penalty = span(block, !vertical) > span(block, vertical) + kEps ? 1.0 : 0.0;
+      // Penalize blocks whose cross-axis span exceeds their primary strip axis, scaling with excess cross-axis protrusion.
+      const double cross_axis_penalty = cross <= primary + kEps ? 0.0 : std::max(1.0, std::floor(cross / std::max(min_cross, primary) + kEps));
       std::array<double, 5> score{};
       switch (preference) {
         case PackPreference::kGeometry:
-          score = {0.0, 0.0, span(block, !vertical), span(block, vertical), 0.0};
+          score = {0.0, 0.0, cross, primary, 0.0};
           break;
         case PackPreference::kAlignedEscape:
           if (use_2d_escape) {
-            score = {cross_axis_penalty, rounded(option_risks[idx][pos], 1e6), span(block, !vertical), span(block, vertical), 0.0};
+            score = {cross_axis_penalty, rounded(option_risks[idx][pos], 1e6), cross, primary, 0.0};
           } else {
             const auto s = escapeScore(block, macros).rank();
             score = {0.0, s[0], s[1], s[2], 0.0};
           }
           break;
         case PackPreference::kBufferAccess:
-          score = {rounded(option_access_risks[idx][pos], 1e6), cross_axis_penalty, rounded(option_risks[idx][pos], 1e6), span(block, !vertical),
-                   span(block, vertical)};
+          score = {rounded(option_access_risks[idx][pos], 1e6), cross_axis_penalty, rounded(option_risks[idx][pos], 1e6), cross, primary};
           break;
       }
       if (!best || score < best_score) {
@@ -1493,24 +1488,107 @@ GroupShapes fitBlocks(const Ids& ids, const std::vector<Layouts>& options, const
   return blocks;
 }
 
-Layouts packStrips(const GroupShapes& blocks, bool vertical, double limit, double gap, const Macros& macros)
+bool placeBlockAgainstContour(Layout& layout, const Layout& block, bool vertical, double limit, double cross_limit, double gap, const Macros& macros)
 {
-  Layouts strips;
+  const double b_prim = span(block, vertical);
+  const double b_cross = span(block, !vertical);
+  if (b_prim > limit + kEps || b_cross > cross_limit + kEps) {
+    return false;
+  }
+  std::vector<double> candidates{0.0};
+  candidates.reserve(layout.positions.size() + 1);
+  for (const auto& [emid, exy] : layout.positions) {
+    const auto& em = macros[emid];
+    const double next = (vertical ? exy.second + em.h : exy.first + em.w) + gap;
+    if (next + b_prim <= limit + kEps) {
+      candidates.push_back(next);
+    }
+  }
+  std::sort(candidates.begin(), candidates.end());
+  candidates.erase(std::unique(candidates.begin(), candidates.end(), [](double a, double b) { return std::abs(a - b) <= kEps; }), candidates.end());
+
+  bool found = false;
+  std::tuple<double, double, double, double> best_score{};
+  double best_p = 0.0, best_c = 0.0;
+  for (double p : candidates) {
+    double c = 0.0;
+    for (const auto& [bmid, bxy] : block.positions) {
+      const auto& bm = macros[bmid];
+      const double b_lo = p + (vertical ? bxy.second : bxy.first);
+      const double b_hi = b_lo + (vertical ? bm.h : bm.w);
+      const double b_cross_lo = vertical ? bxy.first : bxy.second;
+      for (const auto& [emid, exy] : layout.positions) {
+        const auto& em = macros[emid];
+        const double e_lo = vertical ? exy.second : exy.first;
+        const double e_hi = e_lo + (vertical ? em.h : em.w);
+        if (b_lo < e_hi + gap - kEps && e_lo < b_hi + gap - kEps) {
+          const double e_cross_hi = vertical ? exy.first + em.w : exy.second + em.h;
+          c = std::max(c, e_cross_hi + gap - b_cross_lo);
+          if (c + b_cross > cross_limit + kEps) {
+            break;
+          }
+        }
+      }
+      if (c + b_cross > cross_limit + kEps) {
+        break;
+      }
+    }
+    if (c + b_cross > cross_limit + kEps) {
+      continue;
+    }
+    const double new_w = std::max(layout.width, (vertical ? c : p) + block.width);
+    const double new_h = std::max(layout.height, (vertical ? p : c) + block.height);
+    const double new_cross = vertical ? new_w : new_h;
+    const auto score = std::tuple{rounded(new_cross, 10), rounded(new_w * new_h, 10), rounded(c, 10), rounded(p, 10)};
+    if (!found || score < best_score) {
+      found = true;
+      best_score = score;
+      best_p = p;
+      best_c = c;
+    }
+  }
+  if (!found) {
+    return false;
+  }
+  const double dx = vertical ? best_c : best_p;
+  const double dy = vertical ? best_p : best_c;
+  for (const auto& [bmid, bxy] : block.positions) {
+    layout.positions.emplace(bmid, Point{dx + bxy.first, dy + bxy.second});
+  }
+  layout.width = std::max(layout.width, dx + block.width);
+  layout.height = std::max(layout.height, dy + block.height);
+  return true;
+}
+
+Layouts packStrips(const GroupShapes& blocks, bool vertical, double limit, double cross_limit, double gap, const Macros& macros)
+{
+  struct Strip
+  {
+    double extent = 0.0;
+    GroupShapes blocks;
+  };
+  std::vector<Strip> strips;
   for (const auto* block : blocks) {
-    if (span(*block, vertical) > limit + kEps) {
+    const double len = span(*block, vertical);
+    if (len > limit + kEps) {
       return {};
     }
-    auto strip
-        = std::find_if(strips.begin(), strips.end(), [&](const Layout& item) { return span(item, vertical) + gap + span(*block, vertical) <= limit + kEps; });
+    auto strip = std::find_if(strips.begin(), strips.end(), [&](const Strip& item) { return item.extent + gap + len <= limit + kEps; });
     auto& target = strip == strips.end() ? strips.emplace_back() : *strip;
-    appendBlock(target, *block, vertical, gap);
+    target.extent += (target.blocks.empty() ? 0.0 : gap) + len;
+    target.blocks.push_back(block);
   }
   Layouts variants;
   auto stack = [&](const Ids& order) {
-    auto& layout = variants.emplace_back();
+    Layout layout;
     for (int idx : order) {
-      appendBlock(layout, strips[idx], !vertical, gap);
+      for (const auto* block : strips[idx].blocks) {
+        if (!placeBlockAgainstContour(layout, *block, vertical, limit, cross_limit, gap, macros)) {
+          return;
+        }
+      }
     }
+    variants.push_back(std::move(layout));
   };
   auto order = sequence(strips.size());
   if (vertical || strips.size() < 2) {
@@ -1520,15 +1598,17 @@ Layouts packStrips(const GroupShapes& blocks, bool vertical, double limit, doubl
   std::vector<double> density(strips.size());
   for (int idx : order) {
     double pins = 0, area = 0;
-    for (const auto& [mid, xy] : strips[idx].positions) {
-      pins += std::max(0, macros[mid].pin_count);
-      area += macros[mid].area();
+    for (const auto* block : strips[idx].blocks) {
+      for (const auto& [mid, xy] : block->positions) {
+        pins += std::max(0, macros[mid].pin_count);
+        area += macros[mid].area();
+      }
     }
     density[idx] = pins / std::max(kEps, area);
   }
-  sortBy(order, [&](int idx) { return Point{density[idx], -strips[idx].width}; });
+  sortBy(order, [&](int idx) { return Point{density[idx], -strips[idx].extent}; });
   auto pyramid = order;
-  sortBy(pyramid, [&](int idx) { return -strips[idx].width; });
+  sortBy(pyramid, [&](int idx) { return -strips[idx].extent; });
   stack(order);
   if (pyramid != order) {
     stack(pyramid);
@@ -1578,12 +1658,13 @@ Layouts cornerOptions(Ids ids, const Groups& groups, const Macros& macros, const
   } else {
     for (bool vertical : {false, true}) {
       const double axis_limit = vertical ? height : width;
+      const double cross_limit = vertical ? width : height;
       for (double ratio : {0.35, 0.50, 0.70, 1.0}) {
         const double limit = axis_limit * ratio;
         const auto geom = fitBlocks(ids, options, option_risks, option_access_risks, macros, vertical, limit, PackPreference::kGeometry, use_2d);
         const auto open = fitBlocks(ids, options, option_risks, option_access_risks, macros, vertical, limit, PackPreference::kAlignedEscape, use_2d);
         auto pack = [&](const GroupShapes& blocks) {
-          for (auto& layout : packStrips(blocks, vertical, limit, spacing, macros)) {
+          for (auto& layout : packStrips(blocks, vertical, limit, cross_limit, spacing, macros)) {
             accept(std::move(layout));
           }
         };
