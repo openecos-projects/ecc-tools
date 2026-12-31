@@ -4,6 +4,7 @@ add_library(
   BoundaryRegionSynthesis.cc
   ClockConditioner.cc
   ClockGateResize.cc
+  ClockGateResizeHold.cc
   ClockGateResizeRestore.cc
   SinkClassifier.cc
 )

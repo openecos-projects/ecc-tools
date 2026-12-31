@@ -17,8 +17,11 @@ add_subdirectory(${ICTS_DATA_MANAGER_WIRE})
 add_library(
   icts_source_data_manager
   DataManager.cc
+  DataManagerTimingCommit.cc
   DataManagerClockHelpers.cc
   DataManager.hh
+  FastStaTimingPolicy.cc
+  PostIcgTransaction.cc
 )
 
 target_include_directories(

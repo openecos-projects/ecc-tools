@@ -24,6 +24,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include "ClockDAG.hh"
+#include "PostIcgTransaction.hh"
 #include "TimingConstraints.hh"
 #include "adapter/fast_sta/FastSTA.hh"
 #include "config/Config.hh"
@@ -115,6 +117,11 @@ class DataManager final
   auto getTimingConstraints() const -> const SdcClockData& { return _timing_constraints; }
   auto getClockLayout() -> ClockLayout& { return _clock_layout; }
   auto getClockLayout() const -> const ClockLayout& { return _clock_layout; }
+  auto getDesignGeneration() const -> std::uint64_t { return _design_generation; }
+  auto getTimingContextPolicy() const -> TimingContextPolicy { return {.require_power = false, .optional_power = true}; }
+  auto prepareVerifiedTimingContext(const Design& design, const ClockLayout& clock_layout, ScopedFastStaContext& verified_timing) -> bool;
+  auto adoptVerifiedTimingContext(const Design& design, const ClockLayout& clock_layout, ScopedFastStaContext& verified_timing) -> bool;
+  auto adoptOrPrepareVerifiedTimingContext(const Design& design, const ClockLayout& clock_layout, ScopedFastStaContext& verified_timing) -> bool;
 
   auto getClockTimingContext(std::string_view clock_name, std::string_view clock_net_name) const -> std::optional<FastStaContextId>;
   auto getUnclockedTimingContext() const -> std::optional<FastStaContextId> { return _timing_contexts.unclocked; }
@@ -184,6 +191,14 @@ class DataManager final
   OptimizationSummary _optimization_summary;
   InstantiationSummary _instantiation_summary;
   EvaluationState _evaluation_state;
+  std::uint64_t _design_generation = 1U;
+  struct VerifiedTimingStamp
+  {
+    std::uint64_t generation = 0U;
+    std::size_t layout_digest = 0U;
+    TimingContextPolicy policy;
+  };
+  std::optional<VerifiedTimingStamp> _verified_timing_stamp;
   CTSRunState _state = CTSRunState::kEmpty;
 };
 

@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -85,6 +86,19 @@ class ClockGateResize
   using SupplyPrecheck = std::function<bool(std::span<const PreexistingInstEdit>)>;
   using SupplyHeadroom = std::function<std::optional<double>(std::string_view)>;
 
+  struct HoldVerificationInput
+  {
+    FastStaContextId source;
+    const SdcClockData& constraints;
+    const Design& design;
+    const ClockLayout& layout;
+    std::string_view clock_name;
+    std::string_view net_name;
+    std::span<const ClockGateHoldCheck> checks;
+    std::optional<FastStaContextId> reusable_routes;
+    ScopedFastStaContext* verified_timing = nullptr;
+  };
+
   static auto run(Wrapper& wrapper, FastSTA& sta, FastStaContextId source, const SdcClockData& constraints, double skew_bound_ns, const std::string& clock_name,
                   const std::string& clock_net_name, std::unique_ptr<Design>& retained, ClockLayout& layout, ScopedFastStaContext& reusable_routes,
                   ClockGateResizeBaseline* fallback = nullptr, ClockPlacementCache* session_placement = nullptr, const RouteCertification& certify_bypass = {},
@@ -92,9 +106,28 @@ class ClockGateResize
                   std::vector<ClockGateHoldCheck>* hold_checks = nullptr, const SupplyHeadroom& supply_headroom = {},
                   ScopedFastStaContext incumbent_timing = {}, const SupplyPrecheck& supply_precheck = {}) -> std::size_t;
 
-  static auto verifyHold(FastSTA& sta, FastStaContextId source, const SdcClockData& constraints, const Design& design, const ClockLayout& layout,
-                         const std::string& clock_name, const std::string& net_name, std::span<const ClockGateHoldCheck> checks,
-                         std::optional<FastStaContextId> reusable_routes, ScopedFastStaContext* verified_timing = nullptr) -> bool;
+  static auto verifyHold(FastSTA& sta, const HoldVerificationInput& input) -> bool;
+
+  template <typename... Args>
+  static auto verifyHold(FastSTA& sta, FastStaContextId source, Args&&... args) -> bool
+  {
+    static_assert(sizeof...(Args) == 7U || sizeof...(Args) == 8U);
+    auto values = std::forward_as_tuple(std::forward<Args>(args)...);
+    const HoldVerificationInput input{source,
+                                      std::get<0>(values),
+                                      std::get<1>(values),
+                                      std::get<2>(values),
+                                      std::get<3>(values),
+                                      std::get<4>(values),
+                                      std::get<5>(values),
+                                      std::get<6>(values),
+                                      [&]() -> ScopedFastStaContext* {
+                                        if constexpr (sizeof...(Args) == 8U)
+                                          return std::get<7>(values);
+                                        return nullptr;
+                                      }()};
+    return verifyHold(sta, input);
+  }
 };
 
 }  // namespace icts

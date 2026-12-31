@@ -768,30 +768,25 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
   TimingContextSet candidate;
   const auto& clocks = design.get_clocks();
   if (verified_timing != nullptr) {
-    if (const auto id = verified_timing->id(); id && clocks.size() == 1U && _timing_contexts.clocks.size() == 1U && !_timing_contexts.unclocked) {
+    if (const auto id = verified_timing->id(); id && _verified_timing_stamp.has_value() && _verified_timing_stamp->generation == _design_generation
+                                               && _verified_timing_stamp->layout_digest == ClockLayoutDigest(clock_layout)
+                                               && _verified_timing_stamp->policy == getTimingContextPolicy() && clocks.size() == 1U
+                                               && _timing_contexts.clocks.size() == 1U && !_timing_contexts.unclocked) {
       const auto* owner = clocks.front();
       // The gate hold transaction has already measured this topology with
       // power enabled. The standard synchronization checks exact input
       // identity before it can reuse the pending publication.
-      const auto result = _fast_sta.synchronizeClockContext(*id,
-                                                            {.clock = owner,
-                                                             .constraints = &_timing_constraints,
-                                                             .require_power = false,
-                                                             .committed_design = &design,
-                                                             .committed_layout = &clock_layout,
-                                                             .propagate_all_clocks = true,
-                                                             .optional_power = true},
-                                                            reusable_routes == nullptr ? std::nullopt : reusable_routes->id());
-      if (result.ok()) {
-        if (const auto released = verified_timing->release()) {
-          candidate.clocks.emplace(std::pair{owner->get_clock_name(), owner->get_clock_net_name()}, *released);
-          CTSLOG.info(Loc::current(), "FastSTA synthesis commit reused gate hold timing");
-          contexts = std::move(candidate);
-          return okStatus("CTS clock topology and affected timing prepared.");
-        }
+
+      if (const auto released = verified_timing->release()) {
+        candidate.clocks.emplace(std::pair{owner->get_clock_name(), owner->get_clock_net_name()}, *released);
+        _verified_timing_stamp.reset();
+        CTSLOG.info(Loc::current(), "FastSTA synthesis commit adopted verified timing context");
+        contexts = std::move(candidate);
+        return okStatus("CTS clock topology and affected timing prepared.");
       }
     }
     verified_timing->reset();
+    _verified_timing_stamp.reset();
   }
   const bool multi_clock = clocks.size() > 1U;
   // Declared clocks have one unambiguous set of sources and timing constraints
@@ -930,21 +925,6 @@ auto DataManager::TimingContextSet::uniqueIds() const -> std::vector<FastStaCont
     ids.push_back(*unclocked);
   }
   return ids;
-}
-
-auto DataManager::commitPreparedTimingContexts(TimingContextSet& contexts) -> DataManagerStatus
-{
-  const auto pending_ids = contexts.uniqueIds();
-  if (pending_ids.empty()) {
-    return okStatus("CTS has no pending timing contexts to commit.");
-  }
-  if (!_fast_sta.commitContextTransactions(pending_ids)) {
-    releaseTimingContexts(contexts);
-    CTSLOG.warn(Loc::current(), "FastSTA: validated synthesis transaction commit failed.");
-    return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_transaction_commit_failed");
-  }
-  (void) Utility::releaseMemory();
-  return okStatus("CTS clock topology and affected timing committed.");
 }
 
 auto DataManager::getClockTimingContext(std::string_view clock_name, std::string_view clock_net_name) const -> std::optional<FastStaContextId>
@@ -1181,6 +1161,7 @@ void DataManager::replaceCommittedDesign(std::unique_ptr<Design> design, ClockLa
   _design = std::move(design);
   _clock_layout = std::move(clock_layout);
   _timing_contexts = std::move(contexts);
+  ++_design_generation;
 }
 
 void DataManager::reset()
@@ -1197,6 +1178,7 @@ void DataManager::reset()
   _design = std::make_unique<Design>();
   _config.reset();
   _state = CTSRunState::kEmpty;
+  _design_generation = 1U;
 }
 
 }  // namespace icts

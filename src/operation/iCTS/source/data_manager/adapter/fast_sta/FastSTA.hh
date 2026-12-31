@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../FastStaTimingPolicy.hh"
 #include "state/FastSTATypes.hh"
 
 namespace idb {
@@ -49,6 +50,7 @@ struct FastStaContextStore;
 struct FastStaNode;
 struct FastStaClockScope;
 struct FastStaDirtyRegion;
+struct FastStaHoldCoiCertificate;
 struct PreexistingClockEdits;
 
 struct FastStaClockSlewLimit
@@ -139,6 +141,10 @@ class FastSTA
       -> std::optional<std::array<double, 3U>>;
   auto measureClockGateResize(FastStaContextId context_id, const FastStaGateResizeTarget& target,
                               std::optional<double> bypass_skew_bound_ns = std::nullopt) const -> std::optional<FastStaGateResizeMeasurements>;
+  auto collectHoldCoi(FastStaContextId context_id, std::span<const FastStaGateResizeTarget> targets, std::span<const std::string> required_relations = {}) const
+      -> FastStaHoldCoiCertificate;
+  auto contextRequiresPower(FastStaContextId context_id) const -> bool;
+  auto contextTimingPolicy(FastStaContextId context_id) const -> std::optional<TimingContextPolicy>;
   [[nodiscard]] auto hasCombinationalClockGateTiming(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> bool;
   auto queryClockElectricalScope(FastStaContextId context_id) const -> std::optional<FastStaClockElectricalScope>;
   // Owned clock topology and committed early/late timing states. The graph is
